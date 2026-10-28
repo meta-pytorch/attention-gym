@@ -1,7 +1,7 @@
 # Attention Gym
 
 Examples and tools for PyTorch's `flex_attention` API. Code lives in `attn_gym/`: `masks/`,
-`mods/`, `linear/` (KDA, GDN, short convolution), `sparse/`, `distributed/` and `warpdrive/`
+`mods/`, `linear/` (KDA, GDN, Mamba2 SSD, short convolution), `sparse/`, `distributed/` and `warpdrive/`
 (the CuTeDSL authoring layer). Most mask and mod files run standalone to show
 visualizations. See `README.md` and `docs/` for the map.
 
