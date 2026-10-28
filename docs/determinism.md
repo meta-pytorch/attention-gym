@@ -121,7 +121,7 @@ Every operation that tunes can also launch pinned configurations chosen without 
   `gather_attn` resolves it inside its CUDA op implementations at launch.
 - `kernel_options={"autotune": False}` pins one call of any operation that tunes: `chunk_kda`,
   `paged_chunk_kda`, `recurrent_kda`, `chunk_gdn`, `paged_chunk_gdn`, `recurrent_gdn`,
-  `l2norm`, the context-parallel and staged chunk operations, and `gather_attn`.
+  `chunk_mamba2`, `l2norm`, the context-parallel and staged chunk operations, and `gather_attn`.
   `paged_mla_decode` tunes only with `{"autotune": True}`.
 
 Tuning needs one eager call per workload before CUDA graph capture: a capture that reaches an
