@@ -295,6 +295,9 @@ before changing the covered subsystem:
   every new CuTeDSL kernel, warp-specialized or one uniform role, and ports to warpdrive.
 - [`adding-megakernel-model`](.agents/skills/adding-megakernel-model/SKILL.md) —
   a new model on the shared decode megakernel package (`attn_gym/warpdrive/examples/megakernel/`).
+- [`adding-linear-attention-variants`](.agents/skills/adding-linear-attention-variants/SKILL.md) —
+  GDN/KDA parity checklist, landing order, numerical contract, and kernel pitfalls for a new
+  `attn_gym.linear` variant or execution path.
 
 ## Agent Scratch Space
 
