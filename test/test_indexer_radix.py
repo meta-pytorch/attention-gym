@@ -210,28 +210,47 @@ def test_radix_rejects_non_tma_layout(radix_impl, operand, layout):
         lightning_indexer(*inputs, 16, kernel_options={"backend": "cute"})
 
 
-def _lowest_index_topk(rows: torch.Tensor, topk: int) -> torch.Tensor:
+def _lowest_index_topk(rows: torch.Tensor, topk: int, paged: bool = False) -> torch.Tensor:
     """Exact CuTe selection contract: highest ordered FP32 keys, lowest index on ties."""
+    if paged:
+        rows = rows + 0.0  # The paged selector's key ranks -0.0 with +0.0.
     bits = rows.view(torch.int32).long()
-    # Same monotonic key as the kernel, so -0.0 ranks below +0.0.
+    # The document selector's monotonic key, under which -0.0 ranks below +0.0.
     keys = torch.where(bits < 0, ~bits & 0xFFFFFFFF, bits + 2**31)
     ranked = keys.sort(dim=-1, descending=True, stable=True).indices
     return ranked[:, :topk].sort(-1).values
 
 
 @pytest.mark.parametrize(
-    "distribution", ["random", "ties", "few_values", "clustered", "signed_zero"]
+    "distribution",
+    [
+        "random",
+        "ties",
+        "few_values",
+        "clustered",
+        "signed_zero",
+        "near_ties",
+        "whole_bucket",
+        "tail_ties",
+        "needed_ties",
+        "late_winner",
+    ],
 )
 @pytest.mark.parametrize("topk", [1, 37, 512, 1024, 4096])
 @pytest.mark.parametrize("tokens", [4097, 65536 + 97])
 @pytest.mark.parametrize("deterministic", [False, True])
-def test_radix_threshold_and_overflow(radix_impl, distribution, topk, tokens, deterministic):
+@pytest.mark.parametrize("paged", [False, True], ids=["document", "paged"])
+def test_radix_threshold_and_overflow(
+    radix_impl, distribution, topk, tokens, deterministic, paged
+):
     """Selection is exact across ties and shrink overflow; deterministic mode is repeatable.
 
     The deterministic kernel must return the ascending lowest-index selection on every
     call; the fast kernel must return some valid Top-K set. ``few_values`` leaves
     ambiguous ties inside the shrink buffer; ``ties`` and ``clustered`` overflow it.
-    Rows above 65536 candidates take the multi-window sort.
+    Rows above 65536 candidates take the multi-window sort. The paged decode selector
+    (1024 threads, row bounds) finishes homogeneous or fully needed boundary buckets
+    without refining them; ``near_ties`` shares a coarse bin without being homogeneous.
     """
     import cutlass
 
@@ -239,6 +258,8 @@ def test_radix_threshold_and_overflow(radix_impl, distribution, topk, tokens, de
 
     generator = torch.Generator(device="cuda").manual_seed(32)
     scores = torch.randn(2, 2, tokens, device="cuda", generator=generator)
+    ids = torch.arange(tokens, device="cuda")
+    ones = torch.ones_like(scores)
     match distribution:
         case "ties":
             scores.fill_(-1)
@@ -250,21 +271,57 @@ def test_radix_threshold_and_overflow(radix_impl, distribution, topk, tokens, de
             scores = 1 + scores.abs() * 1e-5
         case "signed_zero":
             scores = torch.copysign(torch.zeros_like(scores), scores)
+        case "near_ties":
+            scores = torch.where(ids < tokens // 2, ones, torch.nextafter(ones, 2 * ones))
+        case "whole_bucket":
+            # The whole boundary bucket is needed, although it is not homogeneous.
+            scores = torch.where(
+                ids < topk // 2,
+                torch.nextafter(2 * ones, 3 * ones),
+                torch.where(ids < topk, 2 * ones, -ones),
+            )
+        case "tail_ties":
+            # The tie budget isn't met until the tail, potentially in the next bitmap window.
+            scores = torch.where(ids >= tokens - topk - 1, ones, -ones)
+        case "needed_ties":
+            # Exactly K tied candidates, so the homogeneous boundary bin is wholly needed.
+            scores = torch.where(ids >= tokens - topk, ones, -ones)
+        case "late_winner":
+            # Satisfying the tie budget early must not lose a later strict winner.
+            scores = torch.where(ids == tokens - 1, 2 * ones, torch.where(ids <= topk, 1, -1))
     # Four query rows rank all candidates; only the score slab needs the long dimension.
     rows = scores.view(4, tokens)
     output = torch.empty((1, rows.size(0), topk), device="cuda", dtype=torch.int32)
+    visible = torch.full((rows.size(0),), tokens, device="cuda", dtype=torch.int32)
+    bounds = None
     with compile_target_scope(detect_compile_target()):
-        kernel = radix_impl._compile_topk(topk, False, 1, False, deterministic, False)
-    expected = _lowest_index_topk(rows, topk)
+        if paged:
+            visible[1] -= 1  # Unaligned visible tail; every row keeps at least K candidates.
+            bounds = torch.stack([torch.zeros_like(visible), visible], 1)
+            kernel = radix_impl._compile_topk(
+                topk,
+                False,
+                1,
+                False,
+                deterministic,
+                True,
+                block_threads=1024,
+                exact_buckets=True,
+                paged=True,
+            )
+        else:
+            kernel = radix_impl._compile_topk(topk, False, 1, False, deterministic, False)
+    valid = rows.masked_fill(ids >= visible[:, None], -torch.inf)
+    expected = _lowest_index_topk(valid, topk, paged)
     for _ in range(3 if deterministic else 1):
         # The deterministic kernel may overwrite its score slab, so use fresh scores.
-        kernel(scores.clone(), output, cutlass.Int32(0), None)
+        kernel(scores.clone(), output, cutlass.Int32(0), bounds)
         actual = output[0].long()
         if deterministic:
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
         else:
             ordered = actual.sort(-1).values
-            assert ((ordered >= 0) & (ordered < tokens)).all()
+            assert ((ordered >= 0) & (ordered < visible[:, None])).all()
             assert not (ordered[:, 1:] == ordered[:, :-1]).any()
             torch.testing.assert_close(
                 rows.gather(1, ordered).sort(-1).values,

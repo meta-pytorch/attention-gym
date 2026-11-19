@@ -8,7 +8,9 @@ Adapted from NVIDIA cuDNN Frontend's ``compress_top_k_sm100.py`` at
 (1) histogram the highest 11 ordered-float bits; (2) emit strict winners and
 stage the boundary bin; (3) refine its next 11 bits; (4) refine the final 10
 bits and emit the final winners. The fixed shared shrink buffer avoids
-full-row refinement scans unless its boundary bin overflows.
+full-row refinement scans unless its boundary bin overflows. With ``exact_buckets``,
+pass 2 also tracks the boundary bin's exact key extrema: a homogeneous bin, or one whose
+every member is needed, finishes without passes 3 and 4.
 
 By default winners take output slots from a shared atomic counter, so index
 order and the choice among exact cutoff ties depend on thread timing. The
@@ -32,7 +34,15 @@ from cutlass import Float32, Int32, Int64, Uint32, cute
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import dsl_user_op
 
-from attn_gym.warpdrive import Local, OneShot, SmemPlan, WarpSpecialized, WorkStream, role
+from attn_gym.warpdrive import (
+    Local,
+    OneShot,
+    RoleConfig,
+    SmemPlan,
+    WarpSpecialized,
+    WorkStream,
+    role,
+)
 
 from .cute_kernel_base import IndexerKernelBase
 
@@ -172,8 +182,15 @@ class IndexerTopKKernel(IndexerRadixPrimitives, WarpSpecialized):
         *,
         compress_ratio: int = 1,
         deterministic: bool = False,
+        block_threads: int = 512,
+        exact_buckets: bool = False,
         paged: bool = False,
     ):
+        if block_threads not in (512, 1024):
+            raise ValueError("radix selection requires 512 or 1024 threads")
+        self.block_threads = block_threads
+        self.roles = {"select": RoleConfig(range(block_threads // 32), raw=True)}
+        self.exact_buckets = exact_buckets
         self.paged = paged
         self.topk = topk
         self.deterministic = deterministic
@@ -194,6 +211,8 @@ class IndexerTopKKernel(IndexerRadixPrimitives, WarpSpecialized):
             ("shrink_keys", Uint32, _SHRINK_MAX),
             ("shrink_indices", Int32, _SHRINK_MAX),
         )
+        if self.exact_buckets:
+            buffers += (("boundary_range", Uint32, 2),)  # boundary bin's ordered-key extrema
         return buffers + (("selected", Int32, _NUM_BINS_11),) if self.deterministic else buffers
 
     def get_name(self) -> str:
@@ -201,7 +220,7 @@ class IndexerTopKKernel(IndexerRadixPrimitives, WarpSpecialized):
         return (
             f"indexer_topk_k{self.topk}_c{int(self.causal)}_r{self.compress_ratio}_"
             f"i64{int(self.use_int64_offsets)}_d{int(self.deterministic)}_th{self.block_threads}"
-            f"_paged{int(self.paged)}"
+            f"_eb{int(self.exact_buckets)}_paged{int(self.paged)}"
         )
 
     @cute.jit
@@ -230,18 +249,34 @@ class IndexerTopKKernel(IndexerRadixPrimitives, WarpSpecialized):
         """Select the ``need`` lowest-index exact ties by rescanning the row.
 
         Used when the boundary bin overflowed the shrink buffer or the row spans
-        several bitmap windows. Each bitmap window marks
-        its ties in the zeroed ``scratch`` and keeps them in index order, into
-        ``selected`` or after the ``topk - need`` strict winners in ``row_output``.
+        several bitmap windows, and by the unordered ``exact_buckets`` finish for a
+        homogeneous bin larger than the shrink buffer (``selected`` is None). Each bitmap
+        window marks its ties in the zeroed ``scratch`` and keeps them in index order, into
+        ``selected`` or after the ``topk - need`` strict winners in ``row_output``. The scan
+        stops at the first window by which ``need`` ties are kept.
         """
         seen = Int32(0)
-        for window in range(0, seg_len, _BITMAP_BITS):
+        window = Int32(0)
+        # Every lane reads the same CTA count after compaction, so all lanes
+        # stop scanning together once enough of the lowest ties are selected.
+        while window < seg_len and seen < need:
             span = cutlass.min(seg_len - window, _BITMAP_BITS)
             for i in range(tidx, span, self.block_threads):
                 if self.ordered_key(row[window + i]) == tie_key:
                     self.mark(scratch, i)
             cute.arch.barrier()
-            if use_bitmap:
+            if cutlass.const_expr(selected is None):
+                self.compact_bitmap(
+                    scratch,
+                    row_output,
+                    warp_sums,
+                    span,
+                    window,
+                    Int32(self.topk) - need + seen,
+                    tidx,
+                    limit=Int32(self.topk),
+                )
+            elif use_bitmap:
                 self.compact_bitmap(
                     scratch,
                     selected,
@@ -270,6 +305,7 @@ class IndexerTopKKernel(IndexerRadixPrimitives, WarpSpecialized):
             for i in range(tidx, _NUM_BINS_11, self.block_threads):
                 scratch[i] = Int32(0)
             cute.arch.barrier()
+            window += _BITMAP_BITS
 
     @cute.jit
     def mark(self, bitmap: cute.Tensor, idx: Int32):
@@ -407,6 +443,9 @@ class IndexerTopKKernel(IndexerRadixPrimitives, WarpSpecialized):
         shrink_keys = self.buffer("shrink_keys")
         shrink_indices = self.buffer("shrink_indices")
         selected = self.buffer("selected") if cutlass.const_expr(self.deterministic) else None
+        boundary_range = None
+        if cutlass.const_expr(self.exact_buckets):
+            boundary_range = self.buffer("boundary_range")
 
         if batch < output.shape[0] and q < num_queries:
             row_output = output[batch, q, None]
@@ -428,6 +467,9 @@ class IndexerTopKKernel(IndexerRadixPrimitives, WarpSpecialized):
                     counters[0] = Int32(0)
                     counters[1] = Int32(0)
                     counters[2] = Int32(0)
+                    if cutlass.const_expr(self.exact_buckets):
+                        boundary_range[0] = Uint32(0xFFFFFFFF)
+                        boundary_range[1] = Uint32(0)
                 use_bitmap = False
                 if cutlass.const_expr(self.deterministic):
                     use_bitmap = seg_len <= _BITMAP_BITS
@@ -449,13 +491,19 @@ class IndexerTopKKernel(IndexerRadixPrimitives, WarpSpecialized):
                     histogram, _NUM_BINS_11, Int32(self.topk), warp_sums, threshold, tidx
                 )
 
-                # Pass 2: emit strict winners and stage the first boundary bin.
+                low = Uint32(0xFFFFFFFF)
+                high = Uint32(0)
+                # Pass 2: stage the boundary bucket and track its actual extrema.
+                # Equal coarse radix bins alone do not establish a tie.
                 for i in range(tidx, seg_len, self.block_threads):
                     key = self.ordered_key(row[i])
                     bin0 = Int32((key >> 21) & Uint32(0x7FF))
                     if bin0 > bin0_threshold:
                         self.emit(Int32(i), use_bitmap, selected, counters, row_output)
                     elif bin0 == bin0_threshold:
+                        if cutlass.const_expr(self.exact_buckets):
+                            low = min(low, key)
+                            high = max(high, key)
                         bin1 = Int32((key >> 10) & Uint32(0x7FF))
                         cute.arch.atomic_add(
                             histogram.iterator + bin1, Int32(1), sem="relaxed", scope="cta"
@@ -466,98 +514,167 @@ class IndexerTopKKernel(IndexerRadixPrimitives, WarpSpecialized):
                         if slot < _SHRINK_MAX:
                             shrink_keys[slot] = key
                             shrink_indices[slot] = Int32(i)
+                if cutlass.const_expr(self.exact_buckets):
+                    low = cute.arch.warp_redux_sync(low, "umin")
+                    high = cute.arch.warp_redux_sync(high, "umax")
+                    if tidx % 32 == 0:
+                        cute.arch.atomic_min(
+                            boundary_range.iterator, low, sem="relaxed", scope="cta"
+                        )
+                        cute.arch.atomic_max(
+                            boundary_range.iterator + 1, high, sem="relaxed", scope="cta"
+                        )
                 cute.arch.barrier()
-                bin1_threshold, need1, _ = self.find_threshold(
-                    histogram, _NUM_BINS_11, need0, warp_sums, threshold, tidx
-                )
-
                 # Derive overflow from the atomic count after the barrier: no
                 # concurrently written non-atomic overflow flag is necessary.
                 shrink_count = counters[2]
                 use_shrink = shrink_count <= _SHRINK_MAX
                 scan_len = shrink_count if use_shrink else seg_len
-
-                # Pass 3: refine the middle 11 bits, falling back to a full scan.
-                for i in range(tidx, scan_len, self.block_threads):
-                    key = Uint32(0)
-                    idx = Int32(0)
-                    if use_shrink:
-                        key = shrink_keys[i]
-                        idx = shrink_indices[i]
-                    else:
-                        key = self.ordered_key(row[i])
-                        idx = Int32(i)
-                    bin0 = Int32((key >> 21) & Uint32(0x7FF))
-                    if bin0 == bin0_threshold:
-                        bin1 = Int32((key >> 10) & Uint32(0x7FF))
-                        if bin1 > bin1_threshold:
-                            self.emit(idx, use_bitmap, selected, counters, row_output)
-                        elif bin1 == bin1_threshold:
-                            bin2 = Int32(key & Uint32(0x3FF))
-                            cute.arch.atomic_add(
-                                histogram.iterator + bin2, Int32(1), sem="relaxed", scope="cta"
-                            )
-                cute.arch.barrier()
-                bin2_threshold, need2, tie_count = self.find_threshold(
-                    histogram,
-                    _NUM_BINS_10,
-                    need1,
-                    warp_sums,
-                    threshold,
-                    tidx,
-                    publish_count=self.deterministic,
-                )
-
-                # Pass 4: emit the final strict winners and exact ties. Deterministic
-                # mode emits ties here only when all are needed and otherwise chooses
-                # them by index afterwards.
-                take_all_ties = tie_count == need2
-                tie_budget = need2
-                if cutlass.const_expr(self.deterministic):
-                    tie_budget = need2 if take_all_ties else Int32(0)
-                for i in range(tidx, scan_len, self.block_threads):
-                    key = Uint32(0)
-                    idx = Int32(0)
-                    if use_shrink:
-                        key = shrink_keys[i]
-                        idx = shrink_indices[i]
-                    else:
-                        key = self.ordered_key(row[i])
-                        idx = Int32(i)
-                    bin0 = Int32((key >> 21) & Uint32(0x7FF))
-                    bin1 = Int32((key >> 10) & Uint32(0x7FF))
-                    if bin0 == bin0_threshold and bin1 == bin1_threshold:
-                        bin2 = Int32(key & Uint32(0x3FF))
-                        if bin2 > bin2_threshold:
-                            self.emit(idx, use_bitmap, selected, counters, row_output)
-                        elif bin2 == bin2_threshold:
-                            slot = cute.arch.atomic_add(
-                                counters.iterator + 1, Int32(1), sem="relaxed", scope="cta"
-                            )
-                            if slot < tie_budget:
-                                self.emit(idx, use_bitmap, selected, counters, row_output)
-
-                if cutlass.const_expr(self.deterministic):
-                    cute.arch.barrier()
-                    self.order_selection(
-                        row,
-                        row_output,
-                        histogram,
-                        warp_sums,
-                        selected,
-                        shrink_keys,
-                        shrink_indices,
-                        seg_len,
-                        scan_len,
-                        use_bitmap,
-                        use_shrink,
-                        take_all_ties,
-                        need2,
-                        (Uint32(bin0_threshold) << 21)
-                        | (Uint32(bin1_threshold) << 10)
-                        | Uint32(bin2_threshold),
-                        tidx,
+                finished = False
+                if cutlass.const_expr(self.exact_buckets):
+                    take_all = shrink_count == need0
+                    finished = take_all or boundary_range[0] == boundary_range[1]
+                    if finished:
+                        # A proven tie, or a bin whose every member is needed.
+                        direct = False
+                        if cutlass.const_expr(not self.deterministic):
+                            # Strict winners occupy [0, K - need0). Any need0 members of a
+                            # tie suffice, and all members are staged when all are needed.
+                            direct = need0 <= _SHRINK_MAX
+                        if direct:
+                            for i in range(tidx, need0, self.block_threads):
+                                row_output[self.topk - need0 + i] = shrink_indices[i]
+                        else:
+                            # Zero the scratch that tie selection and sorting expect.
+                            for i in range(tidx, _NUM_BINS_11, self.block_threads):
+                                histogram[i] = Int32(0)
+                            if take_all:
+                                for i in range(tidx, scan_len, self.block_threads):
+                                    idx = shrink_indices[i] if use_shrink else Int32(i)
+                                    value = (
+                                        shrink_keys[i] if use_shrink else self.ordered_key(row[i])
+                                    )
+                                    if Int32(value >> 21) == bin0_threshold:
+                                        self.emit(idx, use_bitmap, selected, counters, row_output)
+                            cute.arch.barrier()
+                            if cutlass.const_expr(self.deterministic):
+                                self.order_selection(
+                                    row,
+                                    row_output,
+                                    histogram,
+                                    warp_sums,
+                                    selected,
+                                    shrink_keys,
+                                    shrink_indices,
+                                    seg_len,
+                                    scan_len,
+                                    use_bitmap,
+                                    use_shrink,
+                                    take_all,
+                                    need0,
+                                    boundary_range[0],
+                                    tidx,
+                                )
+                            else:
+                                if not take_all:
+                                    self.select_lowest_ties(
+                                        row,
+                                        row_output,
+                                        boundary_range[0],
+                                        need0,
+                                        seg_len,
+                                        histogram,
+                                        warp_sums,
+                                        False,
+                                        None,
+                                        tidx,
+                                    )
+                if not finished:
+                    bin1_threshold, need1, _ = self.find_threshold(
+                        histogram, _NUM_BINS_11, need0, warp_sums, threshold, tidx
                     )
+
+                    # Pass 3: refine the middle 11 bits, falling back to a full scan.
+                    for i in range(tidx, scan_len, self.block_threads):
+                        key = Uint32(0)
+                        idx = Int32(0)
+                        if use_shrink:
+                            key = shrink_keys[i]
+                            idx = shrink_indices[i]
+                        else:
+                            key = self.ordered_key(row[i])
+                            idx = Int32(i)
+                        bin0 = Int32((key >> 21) & Uint32(0x7FF))
+                        if bin0 == bin0_threshold:
+                            bin1 = Int32((key >> 10) & Uint32(0x7FF))
+                            if bin1 > bin1_threshold:
+                                self.emit(idx, use_bitmap, selected, counters, row_output)
+                            elif bin1 == bin1_threshold:
+                                bin2 = Int32(key & Uint32(0x3FF))
+                                cute.arch.atomic_add(
+                                    histogram.iterator + bin2, Int32(1), sem="relaxed", scope="cta"
+                                )
+                    cute.arch.barrier()
+                    bin2_threshold, need2, tie_count = self.find_threshold(
+                        histogram,
+                        _NUM_BINS_10,
+                        need1,
+                        warp_sums,
+                        threshold,
+                        tidx,
+                        publish_count=self.deterministic,
+                    )
+
+                    # Pass 4: emit the final strict winners and exact ties. Deterministic
+                    # mode emits ties here only when all are needed and otherwise chooses
+                    # them by index afterwards.
+                    take_all_ties = tie_count == need2
+                    tie_budget = need2
+                    if cutlass.const_expr(self.deterministic):
+                        tie_budget = need2 if take_all_ties else Int32(0)
+                    for i in range(tidx, scan_len, self.block_threads):
+                        key = Uint32(0)
+                        idx = Int32(0)
+                        if use_shrink:
+                            key = shrink_keys[i]
+                            idx = shrink_indices[i]
+                        else:
+                            key = self.ordered_key(row[i])
+                            idx = Int32(i)
+                        bin0 = Int32((key >> 21) & Uint32(0x7FF))
+                        bin1 = Int32((key >> 10) & Uint32(0x7FF))
+                        if bin0 == bin0_threshold and bin1 == bin1_threshold:
+                            bin2 = Int32(key & Uint32(0x3FF))
+                            if bin2 > bin2_threshold:
+                                self.emit(idx, use_bitmap, selected, counters, row_output)
+                            elif bin2 == bin2_threshold:
+                                slot = cute.arch.atomic_add(
+                                    counters.iterator + 1, Int32(1), sem="relaxed", scope="cta"
+                                )
+                                if slot < tie_budget:
+                                    self.emit(idx, use_bitmap, selected, counters, row_output)
+
+                    if cutlass.const_expr(self.deterministic):
+                        cute.arch.barrier()
+                        self.order_selection(
+                            row,
+                            row_output,
+                            histogram,
+                            warp_sums,
+                            selected,
+                            shrink_keys,
+                            shrink_indices,
+                            seg_len,
+                            scan_len,
+                            use_bitmap,
+                            use_shrink,
+                            take_all_ties,
+                            need2,
+                            (Uint32(bin0_threshold) << 21)
+                            | (Uint32(bin1_threshold) << 10)
+                            | Uint32(bin2_threshold),
+                            tidx,
+                        )
 
     @cute.jit
     def order_selection(
@@ -582,9 +699,10 @@ class IndexerTopKKernel(IndexerRadixPrimitives, WarpSpecialized):
 
         Every strict winner is already recorded: as ``selected`` bits for rows
         within one bitmap window, otherwise in the first ``topk - need2`` slots
-        of ``row_output``. ``histogram`` serves as zeroed scratch: pass 3's
-        ``find_threshold`` cleared bins below 1024 and pass 2's cleared the rest,
-        which pass 3 never increments.
+        of ``row_output``. ``histogram`` must be zeroed scratch. After pass 4, pass 3's
+        ``find_threshold`` cleared bins below 1024 and pass 2's cleared the rest, which
+        pass 3 never increments. The ``exact_buckets`` finish skips passes 3 and 4, so it
+        clears ``histogram`` itself.
         """
         if not take_all_ties:
             if use_bitmap and use_shrink:
@@ -647,7 +765,7 @@ class IndexerTopKKernel(IndexerRadixPrimitives, WarpSpecialized):
         candidate_bounds: cute.Tensor | None,
         stream: cuda.CUstream,
     ):
-        """Launch one 512-thread CTA per physical query row in the score slab.
+        """Launch one CTA per physical query row in the score slab.
 
         ``candidate_bounds`` selects the packed specialization; None selects from each
         query's full or causal candidate prefix.
