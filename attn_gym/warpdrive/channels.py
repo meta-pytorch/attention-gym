@@ -67,11 +67,11 @@ from dataclasses import dataclass, field
 from enum import Enum
 
 import cutlass
-from cutlass import Int32, cute, pipeline
+from cutlass import Boolean, Int32, cute, pipeline
 from cutlass._mlir import ir
+from cutlass._mlir.dialects import llvm, scf
 from cutlass._mlir.dialects import nvvm as _nvvm
-from cutlass._mlir.dialects import scf
-from cutlass.cutlass_dsl import if_generate
+from cutlass.cutlass_dsl import dsl_user_op, if_generate
 
 from attn_gym.warpdrive.cluster import (
     ALL,
@@ -209,7 +209,7 @@ class RoundRobin:
 
 
 SYNC_KINDS = ("mbarrier", "named")
-WAIT_KINDS = ("suspend", "spin")
+WAIT_KINDS = ("suspend", "spin", "reuse")
 SIDES = ("producer", "consumer")
 SIDE_COUNTS = {"producer": "full_counts", "consumer": "empty_counts"}  # each side's override key
 
@@ -285,7 +285,9 @@ class Channel:
     a hint-less ``try_wait`` (the C++ ``ClusterBarrier::wait`` loop). Spinning can shorten a
     serial handoff chain whose waits are usually satisfied quickly, but it competes for issue
     slots with co-resident warps, so measure per channel. Probes, tails and named channels are
-    unaffected.
+    unaffected by ``"spin"``. The experimental ``"reuse"`` mode uses an ordinary predicated
+    retry branch and skips the producer's EMPTY wait on each stage's first use. It is limited
+    to a managed, CTA-local two-stage Tma -> Threads ring (see the wait-mode guide).
 
     ``external``: ``"producer"`` or ``"consumer"`` when raw code (a raw role, or kernel code)
     drives that side through ``WarpSpecialized.barrier_ptr``. No role binds that side, so
@@ -397,7 +399,9 @@ class Channel:
         if self.wait not in WAIT_KINDS:
             raise ValueError(f"channel wait must be one of {WAIT_KINDS}, got {self.wait!r}")
         if self.wait != "suspend" and self.sync == "named":
-            raise ValueError("wait='spin' selects an mbarrier wait; named channels have none")
+            raise ValueError(
+                f"wait={self.wait!r} selects an mbarrier wait; named channels have none"
+            )
         if self.per_role:
             self._check_per_role()
         if self.turnstile is not None and not (self.named and self.rotates):
@@ -485,6 +489,21 @@ class Channel:
             self.release_fence = self.derived_release_fence
         if not self.commit_fence_overridden:
             self.commit_fence = self.derived_commit_fence
+        if self.wait == "reuse" and (
+            not isinstance(self, Ring)
+            or self.n != 2
+            or not isinstance(self.producer, Tma)
+            or self.producer.multicast
+            or self.consumer is not Threads
+            or self.owned_epochs
+            or self.external is not None
+            or self.override
+            or self.release_fence != ("smem_async",)
+        ):
+            raise ValueError(
+                "wait='reuse' needs a managed two-stage Ring(Tma(...), Threads) with JOIN "
+                "sharing, no multicast or barrier overrides, and the smem_async release fence"
+            )
 
     def _check_per_role(self):
         """Check a ``{role: mechanism}`` consumer and set ``consumer_roles`` to its keys."""
@@ -953,6 +972,8 @@ class Handle(_Stage):
         stage stays readable afterwards; writing it raises (``_check_live``).
         ``skip_fence="before"`` (``"after"``/``"both"`` with ``wait=True``) and ``reason``
         drop the tcgen05 thread-sync fences this signal emits (``thread_sync.py``)."""
+        if not signal:
+            self._end._reject_reuse("commit(signal=False)")
         if wait and not self._end._chan.named:
             raise ProtocolError(
                 f"{self._end._trace.role_name}: commit(wait=True) on {self.describe()}: only a "
@@ -974,6 +995,7 @@ class Handle(_Stage):
     def retire(self):
         """Producer: close without publishing, for a final acquire whose stage is never filled
         (e.g. the MMA's last S/P/O acquire, which only waits for P and O)."""
+        self._end._reject_reuse("retire()")
         if self._end._chan.scope is not None and self._end._chan.scope.tail:
             raise ProtocolError(
                 f"{self._end._trace.role_name}: retire() on {self.describe()}: producers of this "
@@ -986,6 +1008,8 @@ class Handle(_Stage):
         """Consumer: hand the stage back by signalling empty. ``signal=False``: the caller
         signals the empty barrier itself, with the derived (or overridden) counts.
         ``skip_fence="before"`` and ``reason`` as for ``commit``."""
+        if not signal:
+            self._end._reject_reuse("release(signal=False)")
         skip = self._close_skip(skip_fence, reason, "release")
         self._close(False, "release" if signal else "release(raw signal)")
         if signal:
@@ -1346,7 +1370,8 @@ class _EndRecord:
 
 class _End:
     """One role instance's end of a channel. A DSL value whose only runtime state is phases:
-    a ``PipelineState`` for rings, an Int32 phase-bit mask for slots.
+    a ``PipelineState`` for rings, an Int32 phase-bit mask for slots. A ``reuse`` producer
+    additionally remembers whether it has wrapped past the first visit to every stage.
 
     ``cta``: the owning role's placement. With the channel's derived scope it selects local or
     remote arrivals and which CTA arms transaction barriers. ``role``: the owning role's name,
@@ -1362,6 +1387,9 @@ class _End:
         self._trace = trace
         self._bound = bound_slot
         self._state = state
+        self._wrapped = (
+            Boolean(False) if chan.wait == "reuse" and isinstance(self, ProducerEnd) else None
+        )
         self._cta = cta
         self._rec = _EndRecord()
         self._views = {}  # {buffer name: StageView} registered with views()
@@ -1370,14 +1398,22 @@ class _End:
     def __extract_mlir_values__(self):
         if self._chan.fixed:
             return [self._state.ir_value()]
-        return self._state.__extract_mlir_values__()
+        values = self._state.__extract_mlir_values__()
+        if self._wrapped is not None:
+            values.append(self._wrapped.ir_value())
+        return values
 
     def __new_from_mlir_values__(self, values):
         if self._chan.fixed:
             state = Int32(values[0])
         else:
-            state = self._state.__new_from_mlir_values__(values)
-        return self._rebuilt(state, self._views)
+            state = self._state.__new_from_mlir_values__(
+                values if self._wrapped is None else values[:-1]
+            )
+        new = self._rebuilt(state, self._views)
+        if self._wrapped is not None:
+            new._wrapped = Boolean(values[-1])
+        return new
 
     def _rebuilt(self, state, views):
         """A new copy of this end with ``state`` and ``views``, registered in the shared
@@ -1415,7 +1451,16 @@ class _End:
                 )
         return self._rebuilt(self._state, {**self._views, **named})
 
+    def _reject_reuse(self, op: str):
+        if self._chan.wait == "reuse":
+            raise ProtocolError(
+                f"{self._trace.role_name}: {self._chan.name}.{op} at {user_site()} is not "
+                "supported with wait='reuse'; use ordinary managed acquire/commit and wait/release"
+            )
+
     def _mbarriers(self, what: str, handle=None):
+        if handle is None:
+            self._reject_reuse(what)
         if self._chan.named:
             raise ProtocolError(
                 f"{self._trace.role_name}: {self._chan.name} is a named-barrier channel and has no "
@@ -1526,10 +1571,11 @@ class _End:
 
     @state.setter
     def state(self, value):
-        self._state = value
         self._raw_state_access()
+        self._state = value
 
     def _raw_state_access(self):
+        self._reject_reuse("state")
         self._rec.resets += 1  # outstanding tokens no longer name the end's epoch
         self._rec.lineage.advanced(self._copy)
         # Raw code may advance it: the end's epochs are unknown from here on.
@@ -1765,6 +1811,7 @@ class _End:
         return self._rec.resets, self._rec.taken(key)
 
     def _probeable(self, op: str):
+        self._reject_reuse(f"{op}()")
         if self._chan.named:
             raise ProtocolError(
                 f"{self._trace.role_name}: {self._chan.name}.{op}() at {user_site()}: a "
@@ -1785,6 +1832,7 @@ class _End:
     def _take_token(self, token, slot, op: str):
         """Check that ``token`` is this end's probe of the epoch ``op`` is about to take, and
         return its readiness."""
+        self._reject_reuse(f"{op}(token=...)")
         chan, who, site = self._chan, self._trace.role_name, user_site()
         probe = "try_acquire" if isinstance(self, ProducerEnd) else "try_wait"
         where = f"{who}: {chan.name}.{op}(token=...) at {site}"
@@ -1837,6 +1885,7 @@ class _End:
 
     def _span(self, slot, op: str, skip) -> Span:
         """Take the next stage for ``span``, without waiting for it."""
+        self._reject_reuse("span()")
         chan, producer = self._chan, isinstance(self, ProducerEnd)
         if chan.named or (producer and isinstance(chan.producer, Tma)):
             kind = "a named-barrier channel" if chan.named else "a Tma producer"
@@ -1870,7 +1919,13 @@ class _End:
         else:
             with wait_range(self._trace, f"{chan.name}.{op}"):
                 bar = self._empty(index) if producer else self._full(index)
-                _wait(bar, phase, ready, chan.wait, _wait_scope(chan))
+                if self._wrapped is None:
+                    _wait(bar, phase, ready, chan.wait, _wait_scope(chan))
+                else:
+                    # An initialized EMPTY has no just-completed phase. Wait only after a
+                    # full lap, when this slot has actually been handed to the consumer.
+                    if_generate(self._wrapped, lambda: _reuse_wait(bar, phase))
+                    self._wrapped = self._wrapped | (index == chan.n - 1)
             after_sync(self._trace, skip)
         return index, phase, label
 
@@ -1933,6 +1988,7 @@ class ProducerEnd(_End):
         ``skip_fence="after"`` and ``reason`` as for ``acquire``."""
         if self._chan.named:
             raise ProtocolError(f"{self._chan.name}.tail() needs empty mbarriers, not sync='named'")
+        self._reject_reuse("tail()")
         skip = fence_skip(skip_fence, reason, f"{self._chan.name}.tail", ("after",))
         self._check_current()
         self._trace.record(self._chan.name, "tail", None)
@@ -1978,6 +2034,7 @@ class ConsumerEnd(_End):
         peeks at this ring (or fixed slot), the pass omits the channel's release fences. If it
         can peek, every pass keeps them: a different trip or branch may have read this epoch.
         ``skip_fence`` as for ``wait``."""
+        self._reject_reuse("consume_unread()")
         handle = self.wait(slot, skip_fence=skip_fence, reason=reason)
         close = handle._close(False, "release")
         # A peek traced *later* may reach this release across a loop backedge. Start fenced;
@@ -2136,6 +2193,24 @@ def _wait_scope(chan: Channel):
     return _nvvm.MemScopeKind.CLUSTER if (chan.scope.pair and chan.remote_scope == "cluster") else None
 
 
+@dsl_user_op
+def _reuse_wait(bar: cute.Pointer, phase: Int32, *, loc=None, ip=None) -> None:
+    # The native suspend wait lowers to bra.uni, but a timed try_wait's result need not
+    # be uniform across lanes. Keep its instruction and hint, with an ordinary retry.
+    llvm.inline_asm(
+        None,
+        [bar.toint(loc=loc, ip=ip).ir_value(), phase.ir_value(loc=loc, ip=ip)],
+        "{\n\t.reg .pred P1;\nLAB_WAIT:\n\t"
+        "mbarrier.try_wait.parity.shared.b64 P1, [$0], $1, 10000000;\n\t"
+        "@!P1 bra LAB_WAIT;\n\t}",
+        "r,r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        loc=loc,
+        ip=ip,
+    )
+
+
 @cute.jit
 def _arrive_local_or_remote(bar, target, scope: cutlass.Constexpr):
     """Local CTA-scope arrival when ``cluster_rank() == target``, else remote arrival with ``scope``."""
@@ -2155,9 +2230,12 @@ def _wait(bar, phase, ready, mode: str, scope=None):
 
 def _parity_wait(bar, phase, mode: str, scope=None):
     """Wait for ``bar`` to complete phase ``phase``: ``"suspend"`` with the suspend-time hint,
-    ``"spin"`` by retrying a hint-less ``try_wait`` (``Channel.wait``)."""
+    ``"spin"`` by retrying a hint-less ``try_wait``, ``"reuse"`` with an ordinary predicated
+    retry (``Channel.wait``)."""
     if mode == "spin":
         _spin_wait(bar, phase, scope)
+    elif mode == "reuse":
+        _reuse_wait(bar, phase)
     else:
         mbarrier_wait(bar, phase, scope=scope)
 
