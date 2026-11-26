@@ -137,10 +137,12 @@ and [audit of PTX ordering rules](OrderAudit.md) implement the restricted model.
 model proves all three endpoint directions and has a nonvacuous wrap with two outstanding
 copies and reverse completion order. The compiled unfenced profile fails the read→refill
 certificate. The [README](README.md) separates machine-checked deductions from remaining
-conformance obligations. In particular, recognition of a CFG does not execute its PTX:
-actual launch and descriptor preconditions, fixed-width register evolution, uniform
-predicates at both `@P1 bra.uni` waits, initialization visibility and the first EMPTY
-credit are still needed for an end-to-end PTX verdict.
+conformance obligations. The typed cursor/address instructions now execute with fixed-width
+arithmetic, and the [physical execution theorem](Warpdrive/Admission.lean) projects per-lane
+and per-element actions into the abstract proof. The [launch](Launch.md) and [first-wait](Bootstrap.md)
+checks give a precise verdict: even for valid positive launch metadata, the first EMPTY
+operand is outside the two documented cases. Initialization visibility, guard uniformity,
+actual descriptor binding and ISA conformance are not inferred from the CFG.
 
 [ptx]: https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#ptx-isa-version-9-5
 [ptx94]: https://docs.nvidia.com/cuda/archive/13.4.1/parallel-thread-execution/index.html

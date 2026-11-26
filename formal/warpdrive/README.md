@@ -5,7 +5,9 @@ its role bindings, control flow, and a conservative account of its actual memory
 effects. It should not need a new proof that a correctly used ring can wrap safely.
 The prototype checks one captured PTX module and proves payload race freedom **in a
 restricted model of its handoff**. It is not an unconditional PTX, compiler or hardware
-certificate. No kernel code changes.
+certificate. In fact the captured kernel is **not admitted under the documented wait
+window alone**: its first producer wait asks for parity 1 on a phase-0 barrier. See
+[the bootstrap result](Bootstrap.md). No kernel code changes.
 
 ## Run
 
@@ -14,7 +16,13 @@ With [elan](https://github.com/leanprover/elan) installed, from the repository r
 ```sh
 cd formal/warpdrive
 lake clean && lake build
+lake exe warpdrive-check --self-test
+lake exe warpdrive-check --model fixtures/tma-toy.ptx
 ```
+
+Without `--model`, the checker returns exit 1 for the baseline (conditional only).
+The compiled no-fence profile also returns 1, even in model mode; an unknown file
+returns 2. Exact profile recognition is not a general-purpose PTX verifier.
 
 The pin is Lean 4.19.0, using only its standard library. On the original aarch64
 worktree an isolated release is available without changing the system toolchain:
@@ -55,17 +63,32 @@ the fence was unverified: the actual reader was missing from the annotations.
    exact rendering. The baseline CFG forces the reader through the fence; the compiled
    mutant bypasses it. Wrong barriers, predicates and extra loads are rejected. This
    recognizer deliberately rejects even equivalent compiler listings.
-2. [TmaPhase](Warpdrive/TmaPhase.lean) proves matching phases for independently advancing
+2. [CursorLowering](Warpdrive/CursorLowering.lean) executes the same typed PTX arithmetic
+   used by the recognizer. For every successful local iteration the cursor, backedge,
+   byte addresses and parity match the plan, with signed/unsigned width bounds proved.
+   The [launch checks](Launch.md) cover the source, output, descriptor schema and
+   16,512-byte shared allocation. The actual driver tensor map is opaque.
+3. [TmaPhase](Warpdrive/TmaPhase.lean) proves matching phases for independently advancing
    lanes. Arm and issue may elect different lanes. A checked execution has both stages in
    flight, reverse completion order and reuse of stage zero. No progress assumption is needed.
-3. [TmaPayload](Warpdrive/TmaPayload.lean) assigns the 4,096 BF16 fill effects and two loads
+4. [TmaPayload](Warpdrive/TmaPayload.lean) assigns the 4,096 BF16 fill effects and two loads
    physical byte footprints. [TmaWitness](Warpdrive/TmaWitness.lean) recovers the matched
    instructions in the executed prefix for every conflicting pair.
-4. [BulkModel.baseline](Warpdrive/BulkModel.lean) proves ordered conflicts for the model.
+5. [BulkModel.baseline](Warpdrive/BulkModel.lean) proves ordered conflicts for the model.
    Chapter 8 alone does not specify a generic↔async proxy-preserved edge. The proof uses
    separate rules for observing *this copy's* completion and for the reader fencing before
    a later refill. [The ISA audit](OrderAudit.md) identifies exactly where those rules come
    from and what their interpretation assumes. Causality is not assumed transitive.
+6. [The top-level theorem](Warpdrive/Admission.lean), `checkedPayload`, starts with an
+   operational execution, **not a phase witness supplied by the caller**. It joins
+   [per-lane grants](Warpdrive/ProducerPoll.lean), permits [independent BF16 writes](Warpdrive/Beats.lean)
+   in any order within or between outstanding copies, and reconstructs a phase witness
+   for each physical cell. Completion requires all 4,096 beats, not just issue. The
+   [device simulation](Warpdrive/Device.lean) uses actual phase bits and signed byte counts;
+   the separate [queue proof](Warpdrive/Transactions.lean) does not assume FIFO delivery.
+   The native self-test replays three fills (12,288 writes), reverse completion order,
+   32 producer and 32 consumer contributions per tile, and a stage wrap. It rejects a
+   premature join, premature completion and duplicate beat.
 
 ### What extends to FA4 TMEM
 
@@ -93,10 +116,13 @@ for production observations and mutants.
    qualifiers; reject unsupported lowerings. CUTracer can disprove an assumed
    correspondence or expose a missing case, not prove it for all executions.
 
-**Remaining boundary:** connect actual PTX executions to the phase-machine steps,
-including initialization/first EMPTY credit, elections, predicate uniformity at the
-`@P1 bra.uni` waits, per-lane PCs, fixed-width
-arithmetic and valid tensor-map/launch inputs. Exact byte identity does not prove that
-simulation. The ISA-to-model bridge also depends on the explicit [ordering interpretations](OrderAudit.md),
-not just a clean trace or a Lean build. Numerical correctness, global-memory safety,
-liveness and TMEM teardown are separate properties.
+**Strict verdict and next engineering step.** The instruction slice and the operational
+model are not a whole-ISA interpreter. Even with the launch and address checks, the
+captured positive-trip entry asks for an undocumented first-use credit and assumes
+uniform predicates at its timed `@P1 bra.uni` retries. The [bootstrap audit](Bootstrap.md)
+gives the evidence and a candidate that avoids both obligations: skip EMPTY on each
+slot's first use and use an ordinary predicated branch for polling. The model proves
+the first-use substitution; no changed kernel was compiled or timed. A production
+certificate should also bind the actual descriptor and operands, account for every
+raw access, and explicitly adopt or further validate the [PTX interpretation](OrderAudit.md).
+CUTracer is complementary binary evidence, not the missing universal proof.
