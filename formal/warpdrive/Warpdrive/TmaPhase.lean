@@ -57,7 +57,7 @@ theorem visits_succ (stage : Stage) (tile : Nat) :
   · have ne : stage.val ≠ tile % 2 := fun eq => h (Fin.ext eq)
     simp [h, visits]; omega
 
-private def update {ι α : Type} [DecidableEq ι] (f : ι → α) (i : ι) (a : α) : ι → α :=
+def update {ι α : Type} [DecidableEq ι] (f : ι → α) (i : ι) (a : α) : ι → α :=
   fun j => if j = i then a else f j
 
 /-- Endpoint counters track the next tile for each static instruction site.

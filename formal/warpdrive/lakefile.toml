@@ -1,6 +1,10 @@
 name = "warpdrive"
 version = "0.1.0"
-defaultTargets = ["Warpdrive"]
+defaultTargets = ["Warpdrive", "warpdrive-check"]
 
 [[lean_lib]]
 name = "Warpdrive"
+
+[[lean_exe]]
+name = "warpdrive-check"
+root = "Check"
