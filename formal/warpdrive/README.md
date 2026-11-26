@@ -7,7 +7,9 @@ The prototype checks one captured PTX module and proves payload race freedom **i
 restricted model of its handoff**. It is not an unconditional PTX, compiler or hardware
 certificate. In fact the captured kernel is **not admitted under the documented wait
 window alone**: its first producer wait asks for parity 1 on a phase-0 barrier. See
-[the bootstrap result](Bootstrap.md). No kernel code changes.
+[the bootstrap result](Bootstrap.md). The [second-kernel reuse experiment](Reuse.md)
+adds an opt-in lowering that avoids those two wait assumptions and checks two real users
+with a single reader contract. Existing kernels keep the original lowering by default.
 
 ## Run
 
@@ -122,7 +124,8 @@ captured positive-trip entry asks for an undocumented first-use credit and assum
 uniform predicates at its timed `@P1 bra.uni` retries. The [bootstrap audit](Bootstrap.md)
 gives the evidence and a candidate that avoids both obligations: skip EMPTY on each
 slot's first use and use an ordinary predicated branch for polling. The model proves
-the first-use substitution; no changed kernel was compiled or timed. A production
+the first-use substitution. The [follow-up](Reuse.md) compiles and times that option,
+checks two independently written consumers and rejects a real compiled use after release. A production
 certificate should also bind the actual descriptor and operands, account for every
 raw access, and explicitly adopt or further validate the [PTX interpretation](OrderAudit.md).
 CUTracer is complementary binary evidence, not the missing universal proof.
