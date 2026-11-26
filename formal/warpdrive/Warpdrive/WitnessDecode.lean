@@ -73,12 +73,83 @@ private def label : Block → Option Nat
 
 private def labelText (n : Nat) := "$L__BB0_" ++ toString n
 
-private def ins (text : String) := ["\t" ++ text ++ ";"]
-private def ops (xs : List (String × String)) := xs.flatMap fun (op, args) => ins (op ++ " \t" ++ args)
+abbrev Reg32 := Fin 45
+abbrev Pred := Fin 19
+
+private def regText (r : Reg32) := "%r" ++ toString r.val
+private def predText (p : Pred) := "%p" ++ toString p.val
+
+inductive Operand32 where
+  | reg (r : Reg32)
+  | imm (n : Nat)
+
+private def Operand32.text : Operand32 → String
+  | .reg r => regText r
+  | .imm n => toString n
+
+inductive Compare32 where
+  | eq | ne | ltSigned
+
+private def Compare32.mnemonic : Compare32 → String
+  | .eq => "setp.eq.b32" | .ne => "setp.ne.b32" | .ltSigned => "setp.lt.s32"
+
+/-- The register-only fragment used by the staged cursor and its address calculations. -/
+inductive Instr32 where
+  | mov (dst : Reg32) (src : Operand32)
+  | neg (dst src : Reg32)
+  | add (dst lhs : Reg32) (rhs : Operand32)
+  | shl (dst src : Reg32) (bits : Fin 32)
+  | setp (test : Compare32) (dst : Pred) (lhs : Reg32) (rhs : Operand32)
+  | orPred (dst lhs rhs : Pred)
+  | select (dst : Reg32) (yes no : Operand32) (guard : Pred)
+  | xor (dst lhs rhs : Reg32)
+
+private def Instr32.asm : Instr32 → String × List String
+  | .mov d s => ("mov.b32", [regText d, s.text])
+  | .neg d s => ("neg.s32", [regText d, regText s])
+  | .add d l r => ("add.s32", [regText d, regText l, r.text])
+  | .shl d s n => ("shl.b32", [regText d, regText s, toString n.val])
+  | .setp c d l r => (c.mnemonic, [predText d, regText l, r.text])
+  | .orPred d l r => ("or.pred", [predText d, predText l, predText r])
+  | .select d y n p => ("selp.b32", [regText d, y.text, n.text, predText p])
+  | .xor d l r => ("xor.b32", [regText d, regText l, regText r])
+
+structure Address32 where
+  base : Reg32
+  displacement : Nat := 0
+
+private def Address32.text (a : Address32) :=
+  "[" ++ regText a.base ++ (if a.displacement = 0 then "" else "+" ++ toString a.displacement) ++ "]"
+
+inductive StageAccess where
+  | initFull | initEmpty | armFull | issueFull | issuePayload | readFirst | readLast | arriveEmpty
+
+def stageAddress : StageAccess → Address32
+  | .initFull => ⟨14, 0⟩ | .initEmpty => ⟨14, 16⟩
+  | .armFull | .issueFull => ⟨4, 0⟩ | .issuePayload => ⟨25, 128⟩
+  | .readFirst => ⟨31, 128⟩ | .readLast => ⟨31, 8318⟩ | .arriveEmpty => ⟨6, 16⟩
+
+private def addrText (site : StageAccess) := (stageAddress site).text
+
+private def asmLine (text : String) := "\t" ++ text ++ ";"
+private def opLine (op args : String) := asmLine (op ++ " \t" ++ args)
+
+private inductive Line where
+  | raw (text : String)
+  | arith (i : Instr32)
+
+private def Line.render : Line → String
+  | .raw text => text
+  | .arith i => let (op, args) := i.asm; opLine op (String.intercalate ", " args)
+
+@[simp] private def ins (text : String) : List Line := [.raw (asmLine text)]
+@[simp] private def ops (xs : List (String × String)) : List Line :=
+  xs.map fun (op, args) => .raw (opLine op args)
+@[simp] private def arith (xs : List Instr32) : List Line := xs.map Line.arith
 
 /-- Straight-line instructions only. Branches (including inline assembly) are rendered
 exclusively from `tail`, so a typed edge and its PTX target cannot drift independently. -/
-private def body : Block → List String
+@[simp] private def body : Block → List Line
   | .dispatch => ops [
       ("mov.b64", "%rd1, " ++ param 0), ("ld.param.b64", "%rd3, [" ++ param 3 ++ "]"),
       ("ld.param.b32", "%r7, [" ++ param 4 ++ "]"), ("ld.param.b32", "%r8, [" ++ param 5 ++ "]"),
@@ -87,62 +158,73 @@ private def body : Block → List String
       ("shr.u32", "%r11, %r10, 5"), ("shfl.sync.idx.b32", "%r12, %r11, 0, 31, -1"),
       ("shfl.sync.idx.b32", "%r2, %r12, 0, 31, -1"), ("setp.ne.b32", "%p1, %r2, 0")]
   | .initLane => ops [("mov.u32", "%r3, %laneid"), ("setp.gt.u32", "%p2, %r3, 1")]
-  | .init => ops [("shl.b32", "%r13, %r3, 3"), ("add.s32", "%r14, %r1, %r13"),
-      ("mov.b32", "%r15, 1"), ("mbarrier.init.shared.b64", "[%r14], %r15"),
-      ("mov.b32", "%r16, 32"), ("mbarrier.init.shared.b64", "[%r14+16], %r16")]
+  | .init => arith [.shl 13 3 3, .add 14 1 (.reg 13)] ++
+      ops [("mov.b32", "%r15, 1"), ("mbarrier.init.shared.b64", addrText .initFull ++ ", %r15"),
+        ("mov.b32", "%r16, 32"), ("mbarrier.init.shared.b64", addrText .initEmpty ++ ", %r16")]
   | .joinInit => ins "fence.mbarrier_init.release.cluster" ++
       ops [("bar.sync", "0"), ("setp.gt.u32", "%p3, %r2, 3")]
-  | .chooseProducer => ops [("setp.ne.b32", "%p4, %r2, 0"), ("setp.lt.s32", "%p5, %r7, 1"),
-      ("or.pred", "%p6, %p4, %p5")]
-  | .startProducer => ops [("neg.s32", "%r38, %r7"), ("mov.b32", "%r40, 0"),
-      ("mov.b32", "%r39, 1"), ("mov.b32", "%r41, %r40")]
-  | .emptyAddr => ins ".pragma \"nounroll\"" ++ ops [("shl.b32", "%r18, %r40, 3"),
-      ("add.s32", "%r4, %r1, %r18"), ("add.s32", "%r17, %r4, 16")]
+  | .chooseProducer => arith [.setp .ne 4 2 (.imm 0), .setp .ltSigned 5 7 (.imm 1), .orPred 6 4 5]
+  | .startProducer => arith [.neg 38 7, .mov 40 (.imm 0), .mov 39 (.imm 1), .mov 41 (.reg 40)]
+  | .emptyAddr => ins ".pragma \"nounroll\"" ++
+      arith [.shl 18 40 3, .add 4 1 (.reg 18), .add 17 4 (.imm 16)]
   | .electArm => ops [("elect.sync", "%r19|%p7, -1"), ("not.pred", "%p8, %p7")]
-  | .arm => ops [("mov.b32", "%r20, 8192")] ++ ins "mbarrier.arrive.expect_tx.shared.b64 %rd5, [%r4], %r20"
+  | .arm => ops [("mov.b32", "%r20, 8192")] ++
+      ins ("mbarrier.arrive.expect_tx.shared.b64 %rd5, " ++ addrText .armFull ++ ", %r20")
   | .electCopy => ops [("elect.sync", "%r21|%p9, -1"), ("not.pred", "%p10, %p9")]
   | .copy => ops [("rem.s32", "%r22, %r41, %r8"), ("shl.b32", "%r23, %r22, 6"),
-      ("cvta.param.u64", "%rd6, %rd1"), ("shl.b32", "%r24, %r40, 13"),
-      ("add.s32", "%r25, %r1, %r24"), ("mov.b64", "%rd7, 0"), ("mov.b32", "%r26, 0")] ++
-      ins "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes.L2::cache_hint [%r25+128], [%rd6, {%r26, %r23}], [%r4], %rd7"
-  | .stepProducer => ops [("add.s32", "%r27, %r40, 1"), ("setp.eq.b32", "%p11, %r27, 2"),
-      ("add.s32", "%r41, %r41, 1"), ("add.s32", "%r38, %r38, 1"), ("setp.ne.b32", "%p12, %r38, 0"),
-      ("selp.b32", "%r28, 1, 0, %p11"), ("xor.b32", "%r39, %r39, %r28"),
-      ("selp.b32", "%r40, 0, %r27, %p11")]
-  | .chooseConsumer => ops [("setp.ne.b32", "%p13, %r2, 1")]
-  | .hasTiles => ops [("setp.lt.s32", "%p14, %r7, 1")]
-  | .startConsumer => ops [("mov.b32", "%r42, 0"), ("mov.u32", "%r5, %laneid"),
-      ("mov.b32", "%r43, %r42"), ("mov.b32", "%r44, %r42")]
+      ("cvta.param.u64", "%rd6, %rd1")] ++ arith [.shl 24 40 13, .add 25 1 (.reg 24)] ++
+      ops [("mov.b64", "%rd7, 0"), ("mov.b32", "%r26, 0")] ++
+      ins ("cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes.L2::cache_hint " ++
+        addrText .issuePayload ++ ", [%rd6, {%r26, %r23}], " ++ addrText .issueFull ++ ", %rd7")
+  | .stepProducer => arith [.add 27 40 (.imm 1), .setp .eq 11 27 (.imm 2),
+      .add 41 41 (.imm 1), .add 38 38 (.imm 1), .setp .ne 12 38 (.imm 0),
+      .select 28 (.imm 1) (.imm 0) 11, .xor 39 39 28, .select 40 (.imm 0) (.reg 27) 11]
+  | .chooseConsumer => arith [.setp .ne 13 2 (.imm 1)]
+  | .hasTiles => arith [.setp .ltSigned 14 7 (.imm 1)]
+  | .startConsumer => arith [.mov 42 (.imm 0)] ++ ops [("mov.u32", "%r5, %laneid")] ++
+      arith [.mov 43 (.reg 42), .mov 44 (.reg 42)]
   | .clockStart => ins ".pragma \"nounroll\"" ++ ops [("mov.u64", "%rd2, %clock64")]
   | .delay => ops [("mov.u64", "%rd8, %clock64"), ("sub.s64", "%rd9, %rd8, %rd2"),
       ("setp.lt.s64", "%p15, %rd9, %rd4")]
-  | .fullAddr => ops [("setp.ne.b32", "%p16, %r5, 0"), ("shl.b32", "%r29, %r43, 3"),
-      ("add.s32", "%r6, %r1, %r29")]
-  | .readTile => ops [("shl.b32", "%r30, %r43, 13"), ("add.s32", "%r31, %r1, %r30"),
-      ("ld.shared.b16", "%rs1, [%r31+128]"), ("cvt.f32.bf16", "%r32, %rs1"),
-      ("ld.shared.b16", "%rs2, [%r31+8318]"), ("sub.rn.f32.bf16", "%r33, %rs2, %r32"),
-      ("fma.rn.f32", "%r34, %r33, 0f447A0000, %r32"), ("mul.wide.u32", "%rd10, %r44, 4"),
-      ("add.s64", "%rd11, %rd3, %rd10"), ("st.global.b32", "[%rd11], %r34")]
-  | .joinReaders => ops [("add.s32", "%r35, %r43, 1"), ("setp.eq.b32", "%p17, %r35, 2")]
+  | .fullAddr => ops [("setp.ne.b32", "%p16, %r5, 0")] ++ arith [.shl 29 43 3, .add 6 1 (.reg 29)]
+  | .readTile => arith [.shl 30 43 13, .add 31 1 (.reg 30)] ++
+      ops [("ld.shared.b16", "%rs1, " ++ addrText .readFirst), ("cvt.f32.bf16", "%r32, %rs1"),
+        ("ld.shared.b16", "%rs2, " ++ addrText .readLast), ("sub.rn.f32.bf16", "%r33, %rs2, %r32"),
+        ("fma.rn.f32", "%r34, %r33, 0f447A0000, %r32"), ("mul.wide.u32", "%rd10, %r44, 4"),
+        ("add.s64", "%rd11, %rd3, %rd10"), ("st.global.b32", "[%rd11], %r34")]
+  | .joinReaders => arith [.add 35 43 (.imm 1), .setp .eq 17 35 (.imm 2)]
   | .proxyFence => ins "fence.proxy.async.shared::cta"
-  | .arriveEmpty => ops [("mov.b32", "%r36, 1")] ++ ins "mbarrier.arrive.shared.b64 %rd12, [%r6+16], %r36"
-  | .stepConsumer => ops [("add.s32", "%r44, %r44, 1"), ("setp.ne.b32", "%p18, %r44, %r7"),
-      ("selp.b32", "%r37, 1, 0, %p17"), ("xor.b32", "%r42, %r42, %r37"),
-      ("selp.b32", "%r43, 0, %r35, %p17")]
+  | .arriveEmpty => ops [("mov.b32", "%r36, 1")] ++
+      ins ("mbarrier.arrive.shared.b64 %rd12, " ++ addrText .arriveEmpty ++ ", %r36")
+  | .stepConsumer => arith [.add 44 44 (.imm 1), .setp .ne 18 44 (.reg 7),
+      .select 37 (.imm 1) (.imm 0) 17, .xor 42 42 37, .select 43 (.imm 0) (.reg 35) 17]
   | .emptyWait | .fullWait | .chooseReader | .exit => []
 
-private inductive Tail where
-  | next | branch (pred : String) (target : Block) | wait (addr parity : String) | ret
+/-- Projection to cursor arithmetic, not a semantics for the omitted instructions. -/
+def cursorCode (b : Block) : List Instr32 := (body b).filterMap fun
+  | .arith i => some i
+  | .raw _ => none
 
-private def tail : Block → Tail
-  | .dispatch => .branch "%p1" .joinInit | .initLane => .branch "%p2" .joinInit
-  | .joinInit => .branch "%p3" .exit | .chooseProducer => .branch "%p6" .chooseConsumer
-  | .emptyWait => .wait "%r17" "%r39" | .electArm => .branch "%p8" .electCopy
-  | .electCopy => .branch "%p10" .stepProducer | .stepProducer => .branch "%p12" .emptyAddr
-  | .chooseConsumer => .branch "%p13" .exit | .hasTiles => .branch "%p14" .exit
-  | .delay => .branch "%p15" .delay | .fullWait => .wait "%r6" "%r42"
-  | .chooseReader => .branch "%p16" .joinReaders | .stepConsumer => .branch "%p18" .clockStart
+private inductive Tail where
+  | next | branch (guard : Pred) (target : Block) | wait (addr : Address32) (parity : Reg32) | ret
+
+@[simp] private def tail : Block → Tail
+  | .dispatch => .branch 1 .joinInit | .initLane => .branch 2 .joinInit
+  | .joinInit => .branch 3 .exit | .chooseProducer => .branch 6 .chooseConsumer
+  | .emptyWait => .wait ⟨17, 0⟩ 39 | .electArm => .branch 8 .electCopy
+  | .electCopy => .branch 10 .stepProducer | .stepProducer => .branch 12 .emptyAddr
+  | .chooseConsumer => .branch 13 .exit | .hasTiles => .branch 14 .exit
+  | .delay => .branch 15 .delay | .fullWait => .wait ⟨6, 0⟩ 42
+  | .chooseReader => .branch 16 .joinReaders | .stepConsumer => .branch 18 .clockStart
   | .exit => .ret | _ => .next
+
+def branchOperands (b : Block) : Option (Pred × Block) := match tail b with
+  | .branch guard target => some (guard, target)
+  | _ => none
+
+def waitOperands (b : Block) : Option (Address32 × Reg32) := match tail b with
+  | .wait addr parity => some (addr, parity)
+  | _ => none
 
 /-- All branch targets exist and are uniquely labeled in both profiles. The inline
 `LAB_WAIT` and `DONE` labels are scoped by a distinct pair of braces at each wait. -/
@@ -154,15 +236,15 @@ private theorem validLabels (s : Shape) :
 
 private def renderTail : Tail → List String
   | .next => []
-  | .branch p b => ops [("@" ++ p ++ " bra", labelText (label b).get!)]
+  | .branch p b => [opLine ("@" ++ predText p ++ " bra") (labelText (label b).get!)]
   | .wait addr parity => ["\t// begin inline asm", "\t{",
       "\t.reg .pred       P1; ", "\tLAB_WAIT: ",
-      "\tmbarrier.try_wait.parity.shared.b64 P1, [" ++ addr ++ "], " ++ parity ++ ", 10000000; ",
+      "\tmbarrier.try_wait.parity.shared.b64 P1, " ++ addr.text ++ ", " ++ regText parity ++ ", 10000000; ",
       "\t@P1 bra.uni DONE; ", "\tbra.uni     LAB_WAIT; ", "\tDONE: ", "\t}", "\t// end inline asm"]
-  | .ret => ins "ret"
+  | .ret => [asmLine "ret"]
 
 private def blockLines (b : Block) :=
-  ((label b).map (fun n => labelText n ++ ":")).toList ++ body b ++ renderTail (tail b)
+  ((label b).map (fun n => labelText n ++ ":")).toList ++ (body b).map Line.render ++ renderTail (tail b)
 
 private def lines (s : Shape) := header ++ (blocks s).flatMap blockLines ++ ["", "}"]
 
