@@ -211,9 +211,12 @@ for the selection rule. Set `kernel_options={"backend": "fused"}` to use Triton 
 
 ## Sparse batch invariance
 
-`lightning_indexer` and `paged_lightning_indexer` accept `kernel_options={"batch_invariant": True}`
-for matching FP16/BF16 selections across packing and between APIs. Deterministic mode alone does
-not guarantee this. See [Sparse attention](sparse.md#batch-invariance) for the input contract.
+`lightning_indexer`, `paged_lightning_indexer`, `gather_attn` and `paged_sparse_decode` accept
+`kernel_options={"batch_invariant": True}`. This fixes the forward arithmetic across packing and
+between whole-document/paged index selection or gather/paged attention for identical logical
+inputs on one GPU model and software stack. Deterministic mode or disabling autotuning alone does
+not guarantee this. Gather backward is supported, without a bitwise-gradient guarantee. See
+[Sparse attention](sparse.md#batch-invariance) for the input contract.
 
 ## References
 

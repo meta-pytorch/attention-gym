@@ -668,7 +668,8 @@ def test_triton_fp32_row_reductions(heads, head_dim, share_kv):
     )
 
 
-def test_triton_gather_large_batch():
+@pytest.mark.parametrize("batch_invariant", [False, True])
+def test_triton_gather_large_batch(batch_invariant):
     _skip_no_cuda()
     batch = 65536
     query = torch.zeros(batch, 1, 1, 16, device="cuda", dtype=torch.float16)
@@ -682,7 +683,11 @@ def test_triton_gather_large_batch():
         indices,
         sink,
         sliding_window_size=0,
-        kernel_options={"backend": "triton", "autotune": False},
+        kernel_options={
+            "backend": "triton",
+            "autotune": False,
+            "batch_invariant": batch_invariant,
+        },
     )
     assert torch.equal(actual, 0.5 * kv)
     # dSink = -0.25 * sum_d(dO) per row: the two slab partials (-65535, +65536)
@@ -694,8 +699,9 @@ def test_triton_gather_large_batch():
     assert dsink.item() == 1
 
 
+@pytest.mark.parametrize("batch_invariant", [False, True])
 @pytest.mark.parametrize("pool", ["sparse", "local", "strided-local"])
-def test_triton_dominant_sink_preserves_fp16_gradient(pool):
+def test_triton_dominant_sink_preserves_fp16_gradient(pool, batch_invariant):
     _skip_no_cuda()
     local = pool != "sparse"
     query = torch.zeros(1, 1, 1, 16, device="cuda", dtype=torch.float16, requires_grad=True)
@@ -710,7 +716,11 @@ def test_triton_dominant_sink_preserves_fp16_gradient(pool):
         ids,
         sink,
         sliding_window_size=int(local),
-        kernel_options={"backend": "triton", "autotune": False},
+        kernel_options={
+            "backend": "triton",
+            "autotune": False,
+            "batch_invariant": batch_invariant,
+        },
     )
     dq, dkv, dsink = torch.autograd.grad(actual, (query, kv, sink), torch.full_like(actual, 65504))
     # The key probability underflows FP16, but its product with dO is representable.
@@ -720,8 +730,9 @@ def test_triton_dominant_sink_preserves_fp16_gradient(pool):
     assert torch.count_nonzero(dsink) == 0
 
 
+@pytest.mark.parametrize("batch_invariant", [False, True])
 @pytest.mark.parametrize("same_pool", [True, False], ids=["one-leaf", "distinct-leaves"])
-def test_triton_fp16_same_pool_combines_local_and_sparse_gradients(same_pool):
+def test_triton_fp16_same_pool_combines_local_and_sparse_gradients(same_pool, batch_invariant):
     _skip_no_cuda()
     query = torch.zeros(1, 1, 5, 16, device="cuda", dtype=torch.float16)
     kv = torch.zeros_like(query, requires_grad=True)
@@ -734,7 +745,11 @@ def test_triton_fp16_same_pool_combines_local_and_sparse_gradients(same_pool):
         kv,
         indices,
         sliding_window_size=2,
-        kernel_options={"backend": "triton", "autotune": False},
+        kernel_options={
+            "backend": "triton",
+            "autotune": False,
+            "batch_invariant": batch_invariant,
+        },
     )
     grad = torch.full_like(out, 65504)
     grad[:, :, 2:] *= -1
