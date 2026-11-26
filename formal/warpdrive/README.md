@@ -11,6 +11,10 @@ window alone**: its first producer wait asks for parity 1 on a phase-0 barrier. 
 adds an opt-in lowering that avoids those two wait assumptions and checks two real users
 with a single reader contract. Existing kernels keep the original lowering by default.
 
+The [broader proof portfolio](Portfolio.md) collects the multi-reader ring, warp return,
+exclusive ownership, swizzled SMEM aliases, TMEM retirement, bulk stores and straight-line
+liveness. Its JointGemm and FA4 cases separate reusable theorems from artifact-specific evidence.
+
 ## Run
 
 With [elan](https://github.com/leanprover/elan) installed, from the repository root:
