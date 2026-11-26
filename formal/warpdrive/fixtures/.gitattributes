@@ -1,0 +1,2 @@
+# Verbatim NVVM output: the final spaces inside the wait scopes are part of the capture.
+*.ptx -text -whitespace

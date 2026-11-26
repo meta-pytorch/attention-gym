@@ -49,7 +49,7 @@ structure Slot (uses : E → Prop) extends Handoffs m o uses where
 
 variable {m o} {uses : E → Prop}
 
-private theorem between (s : Slot m o uses) {i j : Nat} (lt : i < j) (bound : j < s.count) :
+private theorem between (s : Handoffs m o uses) {i j : Nat} (lt : i < j) (bound : j < s.count) :
     o.before (s.closed i) (s.opened j) := by
   induction j with
   | zero => omega
@@ -59,8 +59,10 @@ private theorem between (s : Slot m o uses) {i j : Nat} (lt : i < j) (bound : j 
     · exact o.trans (ih (by omega) (by omega))
         (o.trans (s.span j (by omega)) (s.handoff j bound))
 
-/-- No comparison of logical generations is inferred from hardware parity. -/
-theorem Slot.raceFree (s : Slot m o uses) : RaceFree m o uses := by
+/-- A mixed read/write lease can discharge its own intra-lease conflicts using
+a domain-specific primitive. The ring then adds the cross-lease result. -/
+theorem Handoffs.raceFree (s : Handoffs m o uses)
+    (inside : ∀ i, RaceFree m o (fun e => uses e ∧ s.epoch e = i)) : RaceFree m o uses := by
   intro a b ha hb ne shared wr
   obtain ⟨c, ac, bc⟩ := shared
   have ordered (x y : E) (hx : uses x) (hy : uses y) (lt : s.epoch x < s.epoch y) :=
@@ -68,10 +70,17 @@ theorem Slot.raceFree (s : Slot m o uses) : RaceFree m o uses := by
     o.trans (s.ends x hx (by omega)) (o.trans (between s lt bound) (s.starts y hy))
   rcases Nat.lt_trichotomy (s.epoch a) (s.epoch b) with lt | eq | gt
   · exact Or.inl (ordered a b ha hb lt)
-  · rcases s.lease (s.epoch b) with readOnly | single
-    · exact False.elim (wr.elim (readOnly a ⟨ha, eq⟩) (readOnly b ⟨hb, rfl⟩))
-    · exact False.elim (ne (single a b c ⟨ha, eq⟩ ⟨hb, rfl⟩ ac bc))
+  · exact inside _ a b ⟨ha, eq⟩ ⟨hb, rfl⟩ ne ⟨c, ac, bc⟩ wr
   · exact Or.inr (ordered b a hb ha gt)
+
+/-- Read-only or single-access leases need no intra-lease ordering rule. -/
+theorem Slot.raceFree (s : Slot m o uses) : RaceFree m o uses := by
+  apply s.toHandoffs.raceFree
+  intro i a b ha hb ne shared wr
+  obtain ⟨c, ac, bc⟩ := shared
+  rcases s.lease i with readOnly | single
+  · exact False.elim (wr.elim (readOnly a ha) (readOnly b hb))
+  · exact False.elim (ne (single a b c ha hb ac bc))
 
 /-- Two independently proved components may share a kernel either by spatial
 separation or by an ordered retirement point before the second component uses the alias. -/
