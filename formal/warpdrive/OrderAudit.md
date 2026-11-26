@@ -125,7 +125,8 @@ Endpoint premises (stated by §8.8, so obligations rather than gaps):
 
 ## Not covered
 
-- Initial EMPTY credit and `mbarrier.init` publication (`fence.mbarrier_init.release.cluster;
+- The [first EMPTY bootstrap](Bootstrap.md) cannot be justified by the documented window.
+  This audit does not prove `mbarrier.init` publication (`fence.mbarrier_init.release.cluster;
   bar.sync`), tensormap-proxy acquisition of the descriptor, and global-memory accesses.
 - Clusters, remote barriers, `.cta_group::2`, multicast, `.layout::v1` and report-on.
 - tcgen05/TMEM. The bulk-specific X1b does not transfer: the UMMA SMEM section has no corresponding implicit-fence sentence.
