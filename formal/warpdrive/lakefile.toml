@@ -1,0 +1,6 @@
+name = "warpdrive"
+version = "0.1.0"
+defaultTargets = ["Warpdrive"]
+
+[[lean_lib]]
+name = "Warpdrive"
