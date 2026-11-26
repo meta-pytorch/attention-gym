@@ -209,6 +209,12 @@ for the selection rule. Set `kernel_options={"backend": "fused"}` to use Triton 
   replayed size bit for bit.
 
 
+## Sparse batch invariance
+
+`lightning_indexer` and `paged_lightning_indexer` accept `kernel_options={"batch_invariant": True}`
+for matching FP16/BF16 selections across packing and between APIs. Deterministic mode alone does
+not guarantee this. See [Sparse attention](sparse.md#batch-invariance) for the input contract.
+
 ## References
 
 - [FlexAttention API reference](https://docs.pytorch.org/docs/stable/nn.attention.flex_attention.html)
