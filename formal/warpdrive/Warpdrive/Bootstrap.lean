@@ -46,8 +46,8 @@ theorem virginCredit {d s n} (rel : Related d s) (reach : TmaPhase.Reach s)
   change (d.bars.empty _).phase.val ≠ (cursorAt 1 d.actors.fill.tile).2
   rw [bit, cursorExact 1 _ (by decide), show d.actors.fill.tile / 2 = 0 from gen]; simp
 
-/-- Candidate source change (not the checked-in PTX): avoid the underspecified
-phase -1 convention. After the prologue, keep exactly the same wait. -/
+/-- The opt-in reuse lowering, unlike the original witness, avoids the
+underspecified phase -1 convention. After the prologue it keeps a real wait. -/
 def skipVirginEnabled (n : Nat) (d : State) (a : Action) : Prop := match a with
   | .role .acquire => Actors.atPC n d.actors .acquire ∧
       (d.actors.fill.tile < 2 ∨ Device.waitOK d (Actors.emit d.actors .acquire))
@@ -64,6 +64,24 @@ theorem skipVirginRefines {n d s a} (rel : Related d s) (reach : TmaPhase.Reach 
       · exact ⟨pc,wait⟩
     | _ => exact ok
   | _ => exact ok
+
+/-- The producer carries one sticky bit, not an unbounded device trip count.
+On a two-stage ring, crossing the last stage of the first lap sets it forever. -/
+def wrapped : Nat → Bool
+  | 0 => false
+  | n + 1 => wrapped n || decide (n % 2 = 1)
+
+theorem wrapped_iff (n : Nat) : wrapped n = true ↔ 2 ≤ n := by
+  induction n with
+  | zero => decide
+  | succ n ih => simp only [wrapped, Bool.or_eq_true, decide_eq_true_eq, ih]; omega
+
+/-- Any EMPTY wait actually reached by this lowering has a current/previous
+phase operand. The true first-use grants instead follow from virginCredit. -/
+theorem wrappedOperandValid {s n} (reach : TmaPhase.Reach s) (pc : n = s.producer)
+    (issued : n = s.issued) (waited : wrapped n = true) :
+    NamesPhase (s.released (TmaPhase.slot n)) (cursorAt 1 n).2 :=
+  reuseOperandValid reach pc issued ((wrapped_iff n).mp waited)
 
 private def issueOne : List Action := [.role .acquire,.role (.arm 0),.role (.issue 1)]
 
