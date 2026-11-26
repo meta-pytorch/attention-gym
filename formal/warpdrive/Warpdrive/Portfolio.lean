@@ -1,0 +1,9 @@
+/- Broader research portfolio. Keep these modules in the default Lake build:
+a failing control in a peripheral primitive is not an optional diagnostic. -/
+import Warpdrive.JointReplay
+import Warpdrive.MergedWitness
+import Warpdrive.FA4Overlap
+import Warpdrive.ExclusiveEpoch
+import Warpdrive.BulkStore
+import Warpdrive.TmemRetire
+import Warpdrive.Liveness
