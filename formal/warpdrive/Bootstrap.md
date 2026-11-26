@@ -32,9 +32,10 @@ not elect one waiting lane and silently give all the others its acquire semantic
 individual successful polls, the modeled producer may join and elect its issuer. An
 arriving ticket or asynchronous completion cannot steal that credit in between. This
 also holds with software first-use credits. The combined bit-level and instruction
-ordering assumptions in [OrderAudit.md](OrderAudit.md) are separate. We did not modify
-or run a production kernel, and the exact recognizer does **not** accept a hypothetical
-modified binary. Capturing and independently checking a new lowering would be required.
+ordering assumptions in [OrderAudit.md](OrderAudit.md) are separate. The original exact
+recognizer deliberately does not accept a changed binary. The [reuse experiment](Reuse.md)
+now implements this option and checks the emitted effects of two new captures using
+a separate bounded translation validator.
 
 [init]: https://docs.nvidia.com/cuda/archive/13.4.1/parallel-thread-execution/index.html#parallel-synchronization-and-communication-instructions-mbarrier-init
 [phases]: https://docs.nvidia.com/cuda/archive/13.4.1/parallel-thread-execution/index.html#parallel-synchronization-and-communication-instructions-mbarrier-primary-phase
