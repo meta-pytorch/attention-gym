@@ -3,8 +3,9 @@
 **Prove the protocol once; check how each kernel uses it.** A kernel should supply
 its role bindings, control flow, and a conservative account of its actual memory
 effects. It should not need a new proof that a correctly used ring can wrap safely.
-This prototype proves that separation of responsibilities in Lean. **It does not
-certify warpdrive, the emitted PTX, or a GPU execution.** It changes no kernel code.
+The prototype checks one captured PTX module and proves payload race freedom **in a
+restricted model of its handoff**. It is not an unconditional PTX, compiler or hardware
+certificate. No kernel code changes.
 
 ## Run
 
@@ -12,7 +13,7 @@ With [elan](https://github.com/leanprover/elan) installed, from the repository r
 
 ```sh
 cd formal/warpdrive
-lake build
+lake clean && lake build
 ```
 
 The pin is Lean 4.19.0, using only its standard library. On the original aarch64
@@ -30,7 +31,7 @@ PATH="$PWD/../../agent_space/toolchains/lean-4.19.0-linux_aarch64/bin:$PATH" lak
 | One physical slot, any finite prefix of leases | [`Slot.raceFree`](Warpdrive/Protocol.lean): if each lease is read-only or has at most one accessor per physical cell, sound publication and return order every conflicting pair across leases. No final drain required for the last open lease. | Complete effect/participant coverage; every relevant access really falls between its bookends, including **asynchronous effects**, not merely issue sites. |
 | Ring wrap | [`oneOutstanding`, `producerWaitExact`, `consumerWaitExact`](Warpdrive/Parity.lean): at most one FULL is outstanding per slot. For the two-stage advancing cursor, both local wait bits match the intended generation across any number of wraps. | Show the actual instructions refine those transitions and cursors, that waiter counts correspond to completed generations, and that the initial EMPTY credit is valid. A missing return gate breaks the argument. |
 | Barrier accounting | [`fullReady`, `allArrived`](Warpdrive/Barrier.lean): with one matched transaction per FULL phase, zero pending arrivals **and** zero signed transaction bytes require both arming and completion, in either order. An EMPTY count backed by one ticket per participant cannot complete with a missing participant. | Establish matching, bounded counters, phase validity, and actual per-lane tickets. The hardware does not authenticate lane identity. |
-| Storage and alias reuse | [`StageLayout.separate`](Warpdrive/Storage.lean) derives disjointness from physical extents/strides. [`compose`](Warpdrive/Protocol.lean) combines safe components with disjoint footprints **or** an ordered retirement before reuse of the same cells. | Justify physical footprints, root identity and bounds. For TMEM that includes lane/column mapping, outstanding accesses and allocation lifetime; none of those Blackwell-specific rules are proved here. |
+| Storage and alias reuse | [`StageLayout.separate`](Warpdrive/Storage.lean) derives disjointness from physical extents/strides. [`compose`](Warpdrive/Protocol.lean) combines safe components with disjoint footprints **or** an ordered retirement before reuse of the same cells. | Justify physical footprints, root identity and bounds. See the [TMEM lane/column, slot and allocation proofs](Warpdrive/TmemPlan.lean). Actual accesses, outstanding operations and safe teardown still need independent evidence. |
 | Kernel inheritance | [`Realizes.inheritSafety`](Warpdrive/Refinement.lean) transfers the result if extraction conservatively covers conflicting effects and the abstract order really protects their concrete endpoints. | Give this refinement for **every legal execution**, not one recorded schedule. The concrete endpoint relation is deliberately **not** assumed transitive across proxies. |
 
 ### Worked case: one producer, two stages, generic SMEM readers
@@ -47,16 +48,35 @@ both FULL publication and EMPTY return; the consumer's proxy fence is on the
 return path before refill. Compiling with an empty release-fence override removed
 **only that instruction**. Warpdrive still verified the TMA byte count but said
 the fence was unverified: the actual reader was missing from the annotations.
-We have not proved that either handoff implements the
-Lean order. The [PTX analysis](PTX.md) spells out the missing instruction rules,
-including exact-phase observation and transaction completion. The
-[warpdrive/CUTracer integration study](Integration.md) maps the next obligations
-to the implementation.
 
-The [negative controls](Warpdrive/Litmus.lean) distinguish missing FULL, missing
-EMPTY, and intact control synchronization without the required endpoint proxy
-protection. These are checked countermodels to *abstract* claims, not executions
-of faulty hardware or evidence that a missing fence always changes a read's value.
+**The checked chain:**
+
+1. [WitnessDecode](Warpdrive/WitnessDecode.lean) recognizes both complete PTX files by
+   exact rendering. The baseline CFG forces the reader through the fence; the compiled
+   mutant bypasses it. Wrong barriers, predicates and extra loads are rejected. This
+   recognizer deliberately rejects even equivalent compiler listings.
+2. [TmaPhase](Warpdrive/TmaPhase.lean) proves matching phases for independently advancing
+   lanes. Arm and issue may elect different lanes. A checked execution has both stages in
+   flight, reverse completion order and reuse of stage zero. No progress assumption is needed.
+3. [TmaPayload](Warpdrive/TmaPayload.lean) assigns the 4,096 BF16 fill effects and two loads
+   physical byte footprints. [TmaWitness](Warpdrive/TmaWitness.lean) recovers the matched
+   instructions in the executed prefix for every conflicting pair.
+4. [BulkModel.baseline](Warpdrive/BulkModel.lean) proves ordered conflicts for the model.
+   Chapter 8 alone does not specify a generic↔async proxy-preserved edge. The proof uses
+   separate rules for observing *this copy's* completion and for the reader fencing before
+   a later refill. [The ISA audit](OrderAudit.md) identifies exactly where those rules come
+   from and what their interpretation assumes. Causality is not assumed transitive.
+
+### What extends to FA4 TMEM
+
+The [TMEM plan](Warpdrive/TmemPlan.lean) resolves nested aliases and proves bounds and
+separation at physical lane/column granularity. S[1] and P[1] really overlap at column
+192; using P's width as its stride would put it at 128. [TmemLease.slotSafe](Warpdrive/TmemLease.lean)
+uses the same ring proof for mixed read/write leases. It credits the specific MMA A-read →
+D-write and aligned load → store pairs, not a blanket same-warp order. Issuing QK before
+PV fails this positive certificate. FA4's emitted operand mapping, completion, 256-participant
+handoff and deallocation are **not** verified. See the [CUTracer study](Integration.md)
+for production observations and mutants.
 
 ## Admission rule for a kernel
 
@@ -73,10 +93,10 @@ of faulty hardware or evidence that a missing fence always changes a read's valu
    qualifiers; reject unsupported lowerings. CUTracer can disprove an assumed
    correspondence or expose a missing case, not prove it for all executions.
 
-**Next acceptance test:** for the captured PTX, justify the first
-FULL publication and subsequent EMPTY return to the *same* physical slot under
-PTX 9.4, including write→read, read→refill and write→refill. Keep the control barriers
-but remove the reader's proxy fence: certification must fail for read→refill. Do not
-extend the verdict to UMMA/TMEM until its distinct completion, handoff and teardown
-rules have their own proofs. Numerical correctness, liveness, address bounds and
-global-memory races are separate properties.
+**Remaining boundary:** connect actual PTX executions to the phase-machine steps,
+including initialization/first EMPTY credit, elections, predicate uniformity at the
+`@P1 bra.uni` waits, per-lane PCs, fixed-width
+arithmetic and valid tensor-map/launch inputs. Exact byte identity does not prove that
+simulation. The ISA-to-model bridge also depends on the explicit [ordering interpretations](OrderAudit.md),
+not just a clean trace or a Lean build. Numerical correctness, global-memory safety,
+liveness and TMEM teardown are separate properties.
