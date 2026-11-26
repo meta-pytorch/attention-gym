@@ -113,6 +113,25 @@ Choose it per channel and measure. It applies to `acquire`/`wait`, span `begin` 
 `peek`; probes, producer tails and named channels are unaffected. `describe()` lists
 `wait spin` under the channel.
 
+### Experimental first-use bypass
+
+`Ring(2, Tma(tx_bytes), Threads, wait="reuse")` is an opt-in, CTA-local prototype. The
+producer skips the EMPTY poll for the first visit to each physical stage: no consumer has
+held that slot yet, and a newly initialized mbarrier has no preceding completed phase.
+After the first lap it polls for the prior consumer release, even after later parity wraps.
+Consumers always poll FULL. Both polls use the suspend-time hint with an ordinary predicated
+retry branch, so they do not assume that different lanes get the same timed-poll result.
+
+This mode requires a one-CTA cluster, distinct single-warp managed roles (one per side),
+`JOIN` sharing, unmodified barrier counts and the `smem_async` release fence. Use ordinary
+`acquire`/`commit` with the producer handle's TMA barrier and ordinary `wait`/`release`;
+all of each role's lanes must participate, and the roles must take the same number of epochs.
+Tokens, previews, spans, tails, and raw state or barrier access are not supported in this mode.
+The producer handle exposes an actual barrier pointer. Use it only as the completion
+barrier of the declared TMA copy: source checks do not catch all other uses, such as an extra
+raw arrival on that pointer. Selecting this wait mode alone is not a safety certificate.
+The default `"suspend"` behavior is unchanged.
+
 ## CUTLASS crosswalk
 
 CUTLASS's state-taking calls leave advancement to the caller. Warpdrive's `acquire()`/`wait()`

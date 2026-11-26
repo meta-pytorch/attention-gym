@@ -969,6 +969,20 @@ class WarpSpecialized(metaclass=_KernelType):
                     "leader-only"
                 )
         for name, ch in chans.items():
+            if ch.wait == "reuse":
+                ends = [ch.bound(side) for side in SIDES]
+                if (
+                    cluster.size != 1
+                    or any(
+                        len(bound) != 1 or bound[0][0].num_warps != 1 or bound[0][0].raw
+                        for bound in ends
+                    )
+                    or ends[0][0][0] is ends[1][0][0]
+                ):
+                    raise ProtocolError(
+                        f"channel {name}: wait='reuse' needs one CTA and distinct single-warp "
+                        "managed roles for its producer and consumer"
+                    )
             ch.cluster = cluster
             ch.derived_scope = derive_scope(ch, cluster)
             ch.scope = apply_overrides(ch, ch.derived_scope, cluster)
@@ -1368,6 +1382,11 @@ class WarpSpecialized(metaclass=_KernelType):
         ``begin_roles()``; every CTA of a cluster has them at the same offsets."""
         if name not in self._ws_bars:
             raise ProtocolError(f"no barriers named {name!r} (have {sorted(self._ws_bars)})")
+        ch = self._ws_chans.get(name)
+        if ch is not None and ch.wait == "reuse":
+            raise ProtocolError(
+                f"channel {name}: barrier_ptr() is not supported with wait='reuse'"
+            )
         self._ws_raw_barrier_access = f"{name} at {user_site()}"
         return self._ws_bars[name]
 

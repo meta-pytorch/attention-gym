@@ -27,6 +27,7 @@ from attn_gym.warpdrive import (
     Producer,
     ProtocolError,
     Ring,
+    RoleConfig,
     SingleCta,
     Slots,
     StaticPersistent,
@@ -48,6 +49,7 @@ from attn_gym.warpdrive.examples.raw_interop import (
     compile_raw_interop,
     raw_interop,
 )
+from attn_gym.warpdrive.ptx_check import capture_ptx, read_ptx
 
 TILE_ROWS = 64  # one 64x64 bf16 TMA tile per stage
 TILE_BYTES = TILE_ROWS * 64 * 2
@@ -69,11 +71,15 @@ def spin(cycles):
 
 
 class _TmaToy(WarpSpecialized):
-    def __init__(self, cluster, group="ONE", tx=TILE_BYTES, mode="plain"):
+    def __init__(
+        self, cluster, group="ONE", tx=TILE_BYTES, mode="plain", wait="suspend", roles=None
+    ):
         self.cluster = cluster
+        self.roles = roles
         self.group, self.mode = group, mode
-        self.ld = Ring(2, Tma(tx), Threads)
-        self.key = f"{cluster.get_key()}_{self.consumer_cta}_{group.lower()}_{tx}_{mode}"
+        self.ld = Ring(2, Tma(tx), Threads, wait=wait)
+        suffix = "" if wait == "suspend" else f"_{wait}"
+        self.key = f"{cluster.get_key()}_{self.consumer_cta}_{group.lower()}_{tx}_{mode}{suffix}"
 
     @role(warps=0)
     @cute.jit
@@ -144,6 +150,8 @@ class _TmaToy(WarpSpecialized):
             if cutlass.const_expr(self.mode == "token"):
                 if cute.arch.lane_idx() == 0:  # the probe's readiness, after the tiles
                     ctx.out[ctx.n + i] = cutlass.Float32(cutlass.Int32(token.ready))
+        if cutlass.const_expr(self.mode == "tail"):
+            ld.tail()
         return ld
 
     @cute.jit
@@ -159,6 +167,8 @@ class _TmaToy(WarpSpecialized):
         rank = self.cluster.rank()  # warp-uniform: not inside the lane-0 branch
         for i in cutlass.range(ctx.n, unroll=1):
             spin(ctx.delay)
+            if cutlass.const_expr(self.mode == "preview"):
+                ld.peek()
             with ld.consume() as h:
                 if cute.arch.lane_idx() == 0:
                     first = ctx.s[0, 0, h.index].to(cutlass.Float32)
@@ -216,9 +226,11 @@ class _TmaToyLeader(_TmaToy):
         return ld
 
 
-def make_tma_toy(cluster, consumer_cta="all", group="ONE", tx=TILE_BYTES, mode="plain"):
+def make_tma_toy(
+    cluster, consumer_cta="all", group="ONE", tx=TILE_BYTES, mode="plain", wait="suspend"
+):
     cls = _TmaToyLeader if consumer_cta == "leader" else _TmaToyAll
-    return cls(cluster, group, tx, mode)
+    return cls(cluster, group, tx, mode, wait)
 
 
 @jit_cache
@@ -274,6 +286,60 @@ def test_tma_try_acquire_arms_once(requires_blackwell):
     op = make_tma_toy(SingleCta(), mode="token")
     run_tma_toy(op)
     assert run_tma_toy(op, delay=DELAY) == [1.0, 1.0] + [0.0] * 5
+
+
+def test_tma_reuse_wait_across_wraps(requires_blackwell):
+    op = _TmaToyAll(SingleCta(), wait="reuse", checked=True, alias_check="strict")
+    # Empty, only virgin stages, first refill, and multiple parity wraps with a slow reader.
+    for n in (0, 1, 2, 3, 9):
+        run_tma_toy(op, n=n, delay=DELAY)
+    assert op.checks().channels["ld"].tma == "verified"
+
+
+def test_tma_reuse_wait_ptx(tmp_path):
+    op = make_tma_toy(SingleCta(), wait="reuse")
+    with capture_ptx(tmp_path) as out:
+        compile_tma_toy.__wrapped__(op)
+    (artifact,) = out.glob("*.ptx")
+    ptx = read_ptx(artifact)
+    polls = re.findall(r"mbarrier\.try_wait\.parity\.[^;]+;\s*([^;]+);", ptx)
+    assert len(polls) == 2
+    assert all(re.fullmatch(r"@!\w+ bra \w+", op.strip()) for op in polls)
+    # Only EMPTY has a forward branch bypassing its wait and rejoining before TMA arming.
+    assert re.search(
+        r"@%p\d+\s+bra\s+(\$\w+);[^@]*mbarrier\.try_wait\.parity\.[^;]+;"
+        r"\s*@!\w+ bra \w+;\s*}\s*// end inline asm\s*\1:\s*elect\.sync",
+        ptx,
+    )
+
+
+@pytest.mark.parametrize(
+    "mode, op", [("token", "try_acquire"), ("preview", "peek"), ("tail", "tail")]
+)
+def test_tma_reuse_rejects_other_wait_paths(mode, op):
+    toy = make_tma_toy(SingleCta(), mode=mode, wait="reuse")
+    raises_protocol(
+        rf"ld\.{op}\(\).*not supported with wait='reuse'", lambda: compile_tma_toy(toy)
+    )
+
+
+def test_tma_reuse_requires_two_stage_ring():
+    with pytest.raises(ValueError, match="wait='reuse' needs a managed two-stage Ring"):
+        Slots(2, Tma(TILE_BYTES), Threads, wait="reuse")
+    with pytest.raises(ValueError, match="wait='reuse' needs a managed two-stage Ring"):
+        Ring(3, Tma(TILE_BYTES), Threads, wait="reuse")
+
+
+@pytest.mark.parametrize(
+    "cluster, roles",
+    [(CtaPair(), None), (SingleCta(), {"use": RoleConfig(range(1, 3))})],
+    ids=["pair", "multiwarp"],
+)
+def test_tma_reuse_rejects_unsupported_placement(cluster, roles):
+    with pytest.raises(
+        ProtocolError, match="needs one CTA and distinct single-warp managed roles"
+    ):
+        _TmaToyAll(cluster, wait="reuse", roles=roles).describe()
 
 
 PAIR = {"cluster": CtaPair(), "consumer_cta": "leader", "group": "TWO"}
