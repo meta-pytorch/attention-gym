@@ -289,11 +289,13 @@ those inputs.
 Here `H` is the query head count, `D` the latent width, `R` the rotary width, and `W` the local
 window size. All query/KV components must share a dtype and device; the optional sink can
 also use FP32. Local and sparse pools must have the same KV head count: one shared head or
-`H` per-head operands.
+`H` per-head operands. For a nonempty selection or local window the Triton call supports at most
+65,535 query heads, the CUDA grid Y/Z limit. A batch with `batch_size * H > 65535` and `H <= 65535`
+runs in batch slabs; it does not split a single sequence's heads.
 
 | Input form | CuTe (FA4 sparse MLA) | Triton |
 |---|---|---|
-| Bare tensors | SM100-family GPU, BF16, one shared KV head, `1 <= H <= 128`, `D = 512`; no additional window-size bound in the adapter | Generic CUDA path for FP16/BF16/FP32, shared or per-head KV; no fixed `H`, `D`, or `W` eligibility bounds in the generic launcher. A specialized BF16 shared-KV schedule uses the same GPU, `H`, `D`, `W`, and latent-stride constraints as nonempty pairs below, without rotary requirements. |
+| Bare tensors | SM100-family GPU, BF16, one shared KV head, `1 <= H <= 128`, `D = 512`; no additional window-size bound in the adapter | Generic CUDA path for FP16/BF16/FP32, shared or per-head KV; `H <= 65535` for nonempty launches; no fixed `D` or `W` eligibility bounds in the generic launcher. A specialized BF16 shared-KV schedule uses the same GPU, `H`, `D`, `W`, and latent-stride constraints as nonempty pairs below, without rotary requirements. |
 | Nonempty `(latent, rope)` pairs (`R > 0`) | Same CuTe constraints as bare, with `R = 64` | Compute capability major >= 8 (Ampere or newer, including Hopper and SM120), BF16, one shared KV head, `16 <= H <= 128`, `D` in `{16, 32, ..., 128, 512}`, `R` in `{16, 32, 64, 128}`, `0 <= W <= 2048`; shared-schedule stride requirements below must hold. No generic paired path. |
 | Zero-width pairs (`R = 0`) | Same eligibility as bare tensors | Same eligibility as bare tensors; rotary operands are omitted from the kernels and their gradients have empty feature dimensions. |
 
