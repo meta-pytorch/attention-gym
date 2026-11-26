@@ -131,41 +131,16 @@ one-CTA path. The GEMM `ab` channel hands off directly to UMMA and is not the fi
 | `R_g` → reader's SMEM `fence.proxy.async` → release arrive on `EMPTY,g` | Per accessing lane, not just a designated signaling lane. With `Threads`, count all participating arrivals; `Warps` would need its own lane-to-signaler argument. Neither the old copy's implicit fence nor a later fence in the producer substitutes for this edge. |
 | `EMPTY` phase transition → issuer's true acquire of `EMPTY,g` → next issue `I_(g+1)` → next async write `W_(g+1)` | This return path protects the overlapping read→overwrite, not only publish→read. Issue may follow a valid wait; it cannot create a completion edge to some other waiter. |
 
-**Deliverable for the next change (not implemented here):** CPU-only `TmaHandoff.lean`
-refining the [captured production-PTX witness](Witness.md).
-Restrict to one CTA, v0, one publisher, fixed footprints, one transaction per
-publication and one aggregate consumer release. Use two publications of the same
-physical slot; prove a transition invariant usable at each subsequent lap.
-
-1. **Decode and check the witness.** Record `.version`, `.target`, compile provenance,
-   instruction sites and guards, actual lanes/arrival counts, `(CTA, barrier address,
-   full phase)`, copy identity/bytes, storage intervals, and fence domains. Build
-   distinct issue/effect/completion/phase/true-observation nodes. Verify these facts
-   against emitted PTX (including initialization and the first empty acquire); a
-   trace declaration or a SASS timestamp cannot supply missing phase or effect facts.
-2. **Refine to the existing proofs.** Show that legal concrete FULL and EMPTY phase
-   completions project to the [`Reachable`](Warpdrive/Parity.lean) transitions (other steps
-   stutter), and that each credited wait names the intended phase in the legal window.
-   Establish the bookends for one alternating producer/consumer [`Slot`](Warpdrive/Protocol.lean)
-   with the two paths above. Discharge [`Realizes`](Warpdrive/Refinement.lean):
-   cover every actual effect, distinguish conflicting effects, preserve physical overlap and writes,
-   and justify the plan’s effect order concretely. Prove **separately** that the
-   ordered overlapping payload endpoints have the requisite PTX ordering, including
-   their proxy transition and async-write → next async-write. Do not
-   instantiate `Order` with unrestricted PTX causality or declare arbitrary reachable
-   paths to be proxy-preserved. If instruction clauses are encoded as hypotheses,
-   list them explicitly. Lean checks deductions from the encoding, not agreement
-   between that encoding and the ISA.
-3. **Acceptance.** Show a nonvacuous good execution reusing the same physical slot;
-   prove both effect orders for *every admitted execution* of the witness, not just
-   that execution. If proving value visibility, also pin immutable input and exclude
-   other overlapping writers; derive the matching per-element `rf`. Reject witnesses
-   with missing/wrong release fence, successful but relaxed/incorrect-phase waits,
-   wrong byte count or barrier address, or issue substituted for completion. Rejection
-   means the requested proof is not justified, not necessarily hardware failure.
-   Keep UB, PTX extraction fidelity, unsupported instructions, compiler/hardware
-   mapping and liveness explicit in the verdict. No arbitrary-kernel checker or TMEM
-   proof is needed for this milestone.
+**Status of this proof slice:** the [exact textual recognizer](Warpdrive/WitnessDecode.lean),
+[inductive phase machine](Warpdrive/TmaPhase.lean), [all-prefix payload theorem](Warpdrive/BulkModel.lean)
+and [audit of PTX ordering rules](OrderAudit.md) implement the restricted model. The
+model proves all three endpoint directions and has a nonvacuous wrap with two outstanding
+copies and reverse completion order. The compiled unfenced profile fails the read→refill
+certificate. The [README](README.md) separates machine-checked deductions from remaining
+conformance obligations. In particular, recognition of a CFG does not execute its PTX:
+actual launch and descriptor preconditions, fixed-width register evolution, uniform
+predicates at both `@P1 bra.uni` waits, initialization visibility and the first EMPTY
+credit are still needed for an end-to-end PTX verdict.
 
 [ptx]: https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#ptx-isa-version-9-5
 [ptx94]: https://docs.nvidia.com/cuda/archive/13.4.1/parallel-thread-execution/index.html
