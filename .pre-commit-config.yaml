@@ -5,8 +5,8 @@ repos:
     rev: v6.0.0
     hooks:
       - id: trailing-whitespace
-        # Upstream license and notice texts are copied verbatim.
-        exclude: '^attn_gym/linear/_delta_rule/warpdrive/(LICENSE[^/]*|NOTICE)$'
+        # Preserve verbatim licenses and the bytes of the compiled PTX proof witnesses.
+        exclude: '^(attn_gym/linear/_delta_rule/warpdrive/(LICENSE[^/]*|NOTICE)|formal/warpdrive/fixtures/.*.ptx)$'
       - id: end-of-file-fixer
         exclude: '^attn_gym/linear/_delta_rule/warpdrive/(LICENSE[^/]*|NOTICE)$'
       - id: check-yaml

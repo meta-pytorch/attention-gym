@@ -205,13 +205,14 @@ Ordered by how early they block an admission of H-KV, then H-SP.
    the lowering ([PTX.md](PTX.md)), supplied once per mechanism pair: `Tma → Umma` for H-KV,
    `Umma → Threads` with `tmem_store` for H-SP, `Threads → Threads` with `smem_async` and
    a TMA store for H-EPI.
-7. **`Lease` is too strong for H-SP.** It allows a read-only lease or at most one effect
+7. **The original read-only/exclusive `Lease` is too strong for H-SP.** It allows a read-only lease or at most one effect
    per cell. In one consumer lease softmax loads `S_j` columns [64,128) and stores `P_j` to
    the same cells; in one producer lease `mma` reads `P_j` (PV) and then overwrites it (QK).
    Both are safe only by an *intra-lease* order: same-thread issue order plus the PTX
-   pipelining table (`ld → st`, MMA A read → MMA D write). The contract needs a third
-   disjunct (conflicting effects inside a lease are ordered), and `QkBeforePv` is its negative
-   control: D write → A read is not in the table and must fail.
+   pipelining table (`ld → st`, MMA A read → MMA D write). The [general handoff theorem](Warpdrive/Protocol.lean) now accepts an intra-lease
+   conflict proof. [TmemLease](Warpdrive/TmemLease.lean) supplies it for the two supported
+   operand pairs; the D-write → A-read direction of `QkBeforePv` has no certificate.
+   Mapping every actual instruction into these abstract occurrences remains open.
 8. **A role is not a participant.** `s[j]`'s EMPTY joins 256 arrivals from two roles and
    eight warps; one cell of `S_j` is loaded by one lane (`me.tmem_row`). The alias model
    treats a role's SMEM accesses as one thread set and TMEM lanes as `32 * (warp % 4)` by
@@ -223,7 +224,7 @@ Ordered by how early they block an admission of H-KV, then H-SP.
    over-approximation of races, so none can discharge `Realizes.sound`. They are refuters
    and coverage reporters for an assumed correspondence.
 
-## Proposed order of work (nothing here is implemented)
+## Route from the model to a production certificate
 
 1. **Export, read-only.** A function next to `describe()` that serializes, for a traced
    instance: roles (warps, raw), channels (mechanisms, counts, fences, barrier offsets),
@@ -234,7 +235,7 @@ Ordered by how early they block an admission of H-KV, then H-SP.
    producer lease, read-only consumer lease), `StageLayout` ⟨0, 32768, 32768⟩ for the three
    stages, `K`/`V` as two names for one root. Negative control: a layout with width > stride
    and a consumer that reads after `release`.
-3. **Extend `Lease`** with ordered intra-lease conflicts, then state H-SP with
+3. **Refine real H-SP effects** into the ordered intra-lease contract, using
    `QkBeforePv` and PTX mutant M1 as the two controls that must fail (wrong pipelining order;
    missing store completion before the release).
 4. **One dynamic conformance run** (needs a GPU, request-only): `cutracer races-run` on the
