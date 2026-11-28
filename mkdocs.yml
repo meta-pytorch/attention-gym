@@ -75,6 +75,7 @@ nav:
   - Reference:
       - Masks: masks.md
       - Score Mods: mods.md
+      - Dense Attention: dense.md
       - Linear Attention: linear.md
       - Sparse Attention: sparse.md
       - Utilities: utilities.md
