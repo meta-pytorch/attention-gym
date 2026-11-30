@@ -100,6 +100,7 @@ class PagedScoreParams:
     ctas_per_row: Int32
     topk: Int32
     ratio: Int32
+    score_scale: Float32
 
 
 @dataclass(frozen=True)
@@ -116,9 +117,10 @@ class RowWork:
 
 
 class PagedWarpdriveScore(IndexerScoreKernelBase):
-    """Paged score kernel for one FP16/BF16 ``(heads, head_dim, page_size)`` specialization.
+    """Paged FP16/BF16 scorer with runtime H (4, 8, 12 or 16) in one N16 MMA tile.
 
-    Reuses the dense score kernels' TMEM epilogue helpers; its own launch replaces theirs.
+    Q's TMA descriptor clips its head dimension, and the epilogue zero-pads the weights to
+    match. Reuses the dense score kernels' TMEM epilogue helpers; its launch replaces theirs.
 
     ``explicit_positions`` selects the kernel that reads ``query_positions``; the other takes
     None and infers suffix positions. Q and K require TMA-compatible layouts; weights and
@@ -134,20 +136,16 @@ class PagedWarpdriveScore(IndexerScoreKernelBase):
     def __init__(
         self,
         dtype: str,
-        heads: int,
         head_dim: int,
         page_size: int,
         explicit_positions: bool,
         use_int64_offsets: bool,
     ):
-        if heads > _HEAD_TILE or heads % 4:
-            raise ValueError(f"PagedWarpdriveScore requires H in 4..{_HEAD_TILE}, H % 4 == 0")
         if head_dim % 64:
             raise ValueError("PagedWarpdriveScore requires D divisible by 64")
         if page_size not in (32, 64, 128):
             raise ValueError("PagedWarpdriveScore requires page_size 32, 64 or 128")
         self.dtype = cutlass.BFloat16 if dtype == "bfloat16" else cutlass.Float16
-        self.heads = heads
         self.head_dim = head_dim
         self.page_size = page_size
         self.explicit_positions = explicit_positions
@@ -185,7 +183,7 @@ class PagedWarpdriveScore(IndexerScoreKernelBase):
 
     def get_name(self) -> str:
         return (
-            f"{self.name_prefix}_{self.dtype.__name__.lower()}_h{self.heads}_d{self.head_dim}"
+            f"{self.name_prefix}_{self.dtype.__name__.lower()}_d{self.head_dim}"
             f"_p{self.page_size}_pos{int(self.explicit_positions)}_i64{int(self.use_int64_offsets)}"
         )
 
@@ -382,8 +380,8 @@ class PagedWarpdriveScore(IndexerScoreKernelBase):
         accumulator, tmem_copy, tmem_thread, tile_candidate, logits = self.accumulator_reader(
             params, tmem, me
         )
-        rW = cute.make_rmem_tensor((self.heads,), Float32)
-        score_scale = Float32(1.0 / math.sqrt(self.heads * self.head_dim))
+        heads = params.weights.shape[1]
+        rW = cute.make_rmem_tensor((_HEAD_TILE,), Float32)
         lane = cute.arch.lane_idx()
         while work.valid:
             share = self.row_work(params, work.item, lane)
@@ -393,8 +391,10 @@ class PagedWarpdriveScore(IndexerScoreKernelBase):
                 params.bounds[row, 0] = Int32(0)
                 params.bounds[row, 1] = share.visible
             if share.tiles > 0:
-                for head in cutlass.range_constexpr(self.heads):
-                    rW[head] = Float32(params.weights[share.row, head])
+                for head in cutlass.range_constexpr(_HEAD_TILE):
+                    rW[head] = Float32(0.0)
+                    if head < heads:
+                        rW[head] = Float32(params.weights[share.row, head])
             for i in cutlass.range(share.tiles, unroll=0):
                 acc_full = acc.wait()
                 cute.copy(
@@ -406,10 +406,10 @@ class PagedWarpdriveScore(IndexerScoreKernelBase):
                 tile = share.first + i * share.stride
                 candidate = tile * _TILE_CANDIDATES + tile_candidate
                 if candidate < share.visible:
-                    sums = self.add_weighted_relu((Float32(0.0),) * 4, logits, rW, 0, self.heads)
+                    sums = self.add_weighted_relu((Float32(0.0),) * 4, logits, rW, 0, _HEAD_TILE)
                     params.scores[local_row, candidate] = (
                         (sums[0] + sums[1]) + (sums[2] + sums[3])
-                    ) * score_scale
+                    ) * params.score_scale
             work.advance()
         return acc, work
 
@@ -437,6 +437,7 @@ class PagedWarpdriveScore(IndexerScoreKernelBase):
         ctas_per_row: Int32,
         topk: Int32,
         ratio: Int32,
+        score_scale: Float32,
         bound,
     ):
         self.begin_roles(work=bound, layouts={"K": k_layout, "Q": q_layout})
@@ -466,6 +467,7 @@ class PagedWarpdriveScore(IndexerScoreKernelBase):
             ctas_per_row=ctas_per_row,
             topk=topk,
             ratio=ratio,
+            score_scale=score_scale,
         )
         self.run_roles(params)
 
@@ -486,6 +488,7 @@ class PagedWarpdriveScore(IndexerScoreKernelBase):
         ctas_per_row: Int32,
         topk: Int32,
         ratio: Int32,
+        score_scale: Float32,
         stream: cuda.CUstream,
     ):
         """Launch ``(ctas_per_row, rows)`` CTAs for global rows ``row_start + [0, rows)``."""
@@ -560,18 +563,20 @@ class PagedWarpdriveScore(IndexerScoreKernelBase):
             ctas_per_row,
             topk,
             ratio,
+            score_scale,
             bound,
         ).launch(**self.launch_config(bound), stream=stream)
 
 
 @jit_cache
 def compile_paged_score(operation: PagedWarpdriveScore) -> Callable[..., None]:
-    """Compile the constructor-keyed kernel with symbolic T, B, pages, capacity and slab rows."""
+    """Compile with symbolic H, T, B, page count, capacity, strides and slab rows."""
     wide = operation.use_int64_offsets
     sym_offset = cute.sym_int64 if wide else cute.sym_int
     sequences, cu_size = sym_offset(), sym_offset()
     tokens, pages, table_pages, capacity, slab_rows = (cute.sym_int() for _ in range(5))
     io_dtype = operation.dtype
+    heads = cute.sym_int(divisibility=4)
 
     def tma(shape):
         return make_fake_strided_tensor(
@@ -595,9 +600,9 @@ def compile_paged_score(operation: PagedWarpdriveScore) -> Callable[..., None]:
 
     return compile_tvm_ffi(
         operation,
-        tma((tokens, operation.heads, operation.head_dim)),
+        tma((tokens, heads, operation.head_dim)),
         tma((pages, operation.page_size, operation.head_dim)),
-        strided(io_dtype, (tokens, operation.heads)),
+        strided(io_dtype, (tokens, heads)),
         strided(Int32, (sequences, table_pages)),
         compact(Int32, (cu_size,), 4),
         strided(Int32, (sequences,)),
@@ -609,6 +614,7 @@ def compile_paged_score(operation: PagedWarpdriveScore) -> Callable[..., None]:
         Int32(1),
         Int32(0),
         Int32(1),
+        Float32(1.0),
         gpu_arch=get_compile_target().gpu_arch,
     )
 
@@ -645,6 +651,9 @@ def get_paged_score_runner(
     Call inside the caller's compile-target scope, on the query's device and stream.
     ``checked`` builds warpdrive's bounds-checked variant, for tests.
     """
+    _, heads, head_dim = query.shape
+    if not 0 < heads <= _HEAD_TILE or heads % 4:
+        raise ValueError(f"PagedWarpdriveScore requires H in 4..{_HEAD_TILE}, H % 4 == 0")
     capacity = scores.shape[-1]
     slab = scores.view(-1, capacity)
     # B + 1 must fit as a shape, even when the last reachable cu_seqlens offset still fits.
@@ -661,8 +670,7 @@ def get_paged_score_runner(
     )
     operation = PagedWarpdriveScore.get_or_build(
         _IO_DTYPES[query.dtype],
-        query.shape[1],
-        query.shape[2],
+        head_dim,
         key_cache.shape[1],
         query_positions is not None,
         wide,
@@ -671,6 +679,7 @@ def get_paged_score_runner(
     compiled = compile_paged_score(operation)
     query, key_cache, weights = query.detach(), key_cache.detach(), weights.detach()
     resident_ctas = operation.resident_ctas(query.device)
+    score_scale = 1.0 / math.sqrt(heads * head_dim)
 
     def run(start: int, rows: int) -> None:
         compiled(
@@ -688,6 +697,7 @@ def get_paged_score_runner(
             _ctas_per_row(rows, capacity, resident_ctas),
             topk,
             compress_ratio,
+            score_scale,
         )
 
     return run

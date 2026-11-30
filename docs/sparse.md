@@ -169,6 +169,7 @@ for both stages and covers general strides on SM80+. `{"backend": "cute"}` (the
 SM100-family default) keeps the Warpdrive radix selector. When the compile target, layout and
 workload support Warpdrive scoring, it scores the visible candidates; otherwise Triton does so
 without copying the cache. Dispatch does not benchmark.
+Supported head counts share a compiled scorer per dtype, position mode and address width.
 Order and ties are unspecified unless deterministic algorithms are enabled.
 
 A **slab** holds FP32 scores for a batch of packed query rows. Its columns span one request’s

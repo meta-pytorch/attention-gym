@@ -86,6 +86,27 @@ def test_compiled_score_finds_last_sequence_after_empty_sequences(score_cache):
     assert score_cache.cache_info().currsize == 1
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_compiled_heads_share_one_scorer_and_select_partial_page(dtype, score_cache):
+    select = torch.compile(paged_lightning_indexer, fullgraph=True, dynamic=True)
+    for heads in (4, 8, 12, 16):
+        args = make_paged_indexer_test_inputs(
+            (1,) * 15 + (0,), (4 * 8193,) * 16, heads=heads, dtype=dtype, tail=1
+        )
+        q, cache, weights, table, _, _ = args
+        q.zero_()
+        weights.zero_()
+        q[:, -1, 0] = 1
+        weights[:, -1] = 1
+        cache.zero_()
+        # Only the last head and the single live key on the partial page can win.
+        cache[table[:, -1].long(), 0, 0] = 1
+        output = select(*args, topk=1)
+        assert output.tolist() == [[8192]] * 15 + [[-1]]
+    info = score_cache.cache_info()
+    assert info.currsize == 1 and info.hits + info.misses == 4
+
+
 def test_checked_score_slab_with_partial_last_page(
     requires_blackwell, native_paged_indexer_target
 ):
@@ -250,6 +271,7 @@ def test_compression_ratio_above_int32_yields_no_blocks(requires_blackwell):
     [
         "explicit-triton",
         "other-shape",
+        "short-batch-large-heads",
         "misaligned-query",
         "small-grid",
         "illegal-tma-stride",
@@ -259,6 +281,8 @@ def test_compression_ratio_above_int32_yields_no_blocks(requires_blackwell):
 )
 def test_triton_scoring_remains_available(route, score_cache, triton_compiles):
     heads, dim = (3, 16) if route == "other-shape" else (4, 128)
+    if route == "short-batch-large-heads":
+        heads = 16
     args = list(
         make_inputs(heads=heads, dim=dim, reserved=8192 if route == "small-grid" else 8256)
     )
