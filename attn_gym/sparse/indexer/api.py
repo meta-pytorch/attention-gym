@@ -9,7 +9,7 @@ from attn_gym._cu_seqlens import validate_cu_seqlens_pair
 from attn_gym.types import Impl, KernelOptionSpec, resolve_impl, validate_kernel_options
 
 from .ops import _indexer_op
-from .validation import validate_precision
+from .validation import unpack_block_scales, validate_precision
 
 
 class BlockScales(NamedTuple):
@@ -242,13 +242,7 @@ def lightning_indexer(
     """
 
     selected_impl = resolve_impl(impl)
-    if scales is not None and not (
-        isinstance(scales, tuple)
-        and len(scales) == 2
-        and all(isinstance(s, Tensor) for s in scales)
-    ):
-        raise TypeError("scales must be a (q_scale, k_scale) tuple of tensors.")
-    q_scale, k_scale = (None, None) if scales is None else scales
+    q_scale, k_scale = unpack_block_scales(scales)
     _validate_inputs(
         q, k, weights, topk, causal, compress_ratio, cu_seqlens, cu_seqlens_k, q_scale, k_scale
     )

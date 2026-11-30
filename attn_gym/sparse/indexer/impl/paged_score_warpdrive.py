@@ -259,6 +259,21 @@ class PagedWarpdriveScore(IndexerScoreKernelBase):
             tiles = cute.ceil_div(total_tiles - c, params.ctas_per_row)
         return RowWork(row, sequence, visible, Int32(c), params.ctas_per_row, tiles)
 
+    @cute.jit
+    def batch_pages(self, params: PagedScoreParams, share: RowWork, i: Int32, lane: Int32, page):
+        """Look up the physical pages of tiles ``i .. i + 32 // pages_per_tile`` of a share.
+
+        Lane ``l`` returns page slot ``l % pages_per_tile`` of tile ``i + l // pages_per_tile``;
+        a slot past the visible prefix takes the tile's last visible page, so no unreferenced
+        table entry or page is read, and a lane past the share's tiles keeps ``page``.
+        """
+        tile = share.first + (i + lane // self.pages_per_tile) * share.stride
+        candidate = tile * _TILE_CANDIDATES + (lane % self.pages_per_tile) * self.page_size
+        candidate = cutlass.min(candidate, share.visible - 1)
+        if i + lane // self.pages_per_tile < share.tiles:
+            page = params.table[share.sequence, candidate // self.page_size]
+        return page
+
     # ------------------------------------------------------------------ roles
 
     @role(warps=5)
@@ -299,16 +314,7 @@ class PagedWarpdriveScore(IndexerScoreKernelBase):
                 for i in cutlass.range(share.tiles, unroll=0):
                     slot = i % tiles_per_batch
                     if slot == 0:
-                        # Lane l looks up page slot l % pages_per_tile of the batch's tile
-                        # l // pages_per_tile; a slot past the visible prefix takes the tile's
-                        # last visible page, so no unreferenced table entry or page is read.
-                        tile = share.first + (i + lane // self.pages_per_tile) * share.stride
-                        candidate = tile * _TILE_CANDIDATES + (lane % self.pages_per_tile) * (
-                            self.page_size
-                        )
-                        candidate = cutlass.min(candidate, share.visible - 1)
-                        if i + lane // self.pages_per_tile < share.tiles:
-                            page = params.table[share.sequence, candidate // self.page_size]
+                        page = self.batch_pages(params, share, i, lane, page)
                     with k.produce() as h:
                         for slot_page in cutlass.range_constexpr(self.pages_per_tile):
                             physical = cute.arch.shuffle_sync(
@@ -381,7 +387,9 @@ class PagedWarpdriveScore(IndexerScoreKernelBase):
             params, tmem, me
         )
         heads = params.weights.shape[1]
-        rW = cute.make_rmem_tensor((_HEAD_TILE,), Float32)
+        # A statically shaped weight tensor needs no padded head arithmetic.
+        head_tile = heads if cutlass.const_expr(cute.is_static(heads)) else _HEAD_TILE
+        rW = cute.make_rmem_tensor((head_tile,), Float32)
         lane = cute.arch.lane_idx()
         while work.valid:
             share = self.row_work(params, work.item, lane)
@@ -391,7 +399,7 @@ class PagedWarpdriveScore(IndexerScoreKernelBase):
                 params.bounds[row, 0] = Int32(0)
                 params.bounds[row, 1] = share.visible
             if share.tiles > 0:
-                for head in cutlass.range_constexpr(_HEAD_TILE):
+                for head in cutlass.range_constexpr(head_tile):
                     rW[head] = Float32(0.0)
                     if head < heads:
                         rW[head] = Float32(params.weights[share.row, head])
@@ -406,7 +414,7 @@ class PagedWarpdriveScore(IndexerScoreKernelBase):
                 tile = share.first + i * share.stride
                 candidate = tile * _TILE_CANDIDATES + tile_candidate
                 if candidate < share.visible:
-                    sums = self.add_weighted_relu((Float32(0.0),) * 4, logits, rW, 0, _HEAD_TILE)
+                    sums = self.add_weighted_relu((Float32(0.0),) * 4, logits, rW, 0, head_tile)
                     params.scores[local_row, candidate] = (
                         (sums[0] + sums[1]) + (sums[2] + sums[3])
                     ) * params.score_scale

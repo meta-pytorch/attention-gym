@@ -351,6 +351,34 @@ def can_use_warpdrive_score(
     )
 
 
+def compact_mxfp8_layout(
+    query: torch.Tensor,
+    key_cache: torch.Tensor,
+    weights: torch.Tensor,
+    block_table: torch.Tensor,
+    seqused_k: torch.Tensor,
+    query_positions: torch.Tensor | None,
+) -> bool:
+    """Compact H4/D128/P64 payload ABI of the native block-scaled scorer."""
+    _, heads, dim = query.shape
+    return (
+        heads == 4
+        and dim == 128
+        and key_cache.shape[1] == 64
+        # TVM-FFI checks even the stride of a singleton dimension. is_contiguous()
+        # alone would admit an unrepresentable stride for a one-query decode.
+        and query.stride() == (heads * dim, dim, 1)
+        and key_cache.stride() == (64 * dim, dim, 1)
+        and weights.stride() == (heads, 1)
+        # Both table strides are symbolic int32; score_wide covers reachable offsets.
+        and max(block_table.stride()) < 2**31
+        and seqused_k.stride(0) == 1
+        and (query_positions is None or query_positions.stride(0) == 1)
+        and query.data_ptr() % 16 == 0
+        and key_cache.data_ptr() % 16 == 0
+    )
+
+
 def launch(
     query,
     key_cache,
@@ -362,16 +390,46 @@ def launch(
     compress_ratio,
     query_positions,
     backend,
+    q_scale=None,
+    k_scale=None,
     *,
     batch_invariant=False,
     key_offsets=None,
     causal=True,
 ):
     """Score paged keys in slabs and return sequence-local Top-K IDs with -1 padding."""
-    if torch.version.hip or torch.cuda.get_device_capability(query.device)[0] < 8:
+    capability = torch.cuda.get_device_capability(query.device)
+    if torch.version.hip or capability[0] < 8:
         raise ValueError("paged_lightning_indexer requires an SM80+ NVIDIA GPU.")
-    if query.dtype not in (torch.float16, torch.bfloat16):
-        raise TypeError("the fused paged indexer requires FP16 or BF16 inputs.")
+    mxfp8 = q_scale is not None or k_scale is not None
+    if mxfp8:
+        from ..validation import validate_precision
+
+        validate_precision(
+            query, key_cache, weights, q_scale, k_scale, batch_invariant=batch_invariant
+        )
+        if backend != "cute" or capability not in ((10, 0), (10, 3)):
+            raise ValueError(
+                "fused paged MXFP8 scoring requires the CuTe backend on SM100 or SM103."
+            )
+        if not compact_mxfp8_layout(
+            query, key_cache, weights, block_table, seqused_k, query_positions
+        ):
+            raise ValueError(
+                "fused paged MXFP8 requires compact H4/D128 inputs, aligned Q/K, and 64-candidate pages."
+            )
+        if (
+            q_scale.stride() != (16, 4, 1)
+            or k_scale.stride() != (256, 4, 1)
+            or (q_scale.data_ptr() | k_scale.data_ptr()) % 4
+        ):
+            raise ValueError("fused paged MXFP8 requires compact, four-byte-aligned E8M0 scales.")
+    elif query.dtype == torch.float8_e4m3fn:
+        raise ValueError("fused E4M3FN scoring requires both q_scale and k_scale.")
+    elif query.dtype not in (torch.float16, torch.bfloat16):
+        raise TypeError(
+            "the fused paged indexer requires FP16, BF16 or explicit-scale MXFP8 inputs."
+        )
     if block_table is None:
         batch, seq_len, heads, dim = query.shape
         tokens = batch * seq_len
@@ -409,11 +467,21 @@ def launch(
 
         from .cute import _compile_topk
 
-        if not runs_sm100_kernels(torch.cuda.get_device_capability(query.device)):
+        if not runs_sm100_kernels(capability):
             raise ValueError("the CuTe paged selector requires an SM100-family GPU.")
         cute_output = output.unsqueeze(0)
         select_wide = requires_int64_abi(scores, cute_output, bounds)
         target = detect_compile_target(query.device.index)
+        if mxfp8 and target.configured_arch is not None:
+            from cutlass.cute.nvgpu import tcgen05
+
+            from attn_gym.warpdrive.compat import Arch
+
+            if Arch.from_string(target.gpu_arch) not in tcgen05.MmaMXF8F6F4Op.admissible_archs:
+                raise ValueError(
+                    f"CUTE_DSL_ARCH={target.gpu_arch} does not support paged MXFP8 scoring; "
+                    "unset the override to use the query device's native target."
+                )
         with compile_target_scope(target):
             topk_kernel = _compile_topk(
                 topk,
@@ -424,12 +492,33 @@ def launch(
                 True,
                 paged=True,
             )
-            if not batch_invariant and can_use_warpdrive_score(
-                query, key_cache, block_table, target.gpu_arch
+            if mxfp8 or (
+                not batch_invariant
+                and can_use_warpdrive_score(query, key_cache, block_table, target.gpu_arch)
             ):
-                from .paged_score_warpdrive import get_paged_score_runner
+                if mxfp8:
+                    from .paged_score_mxfp8 import get_paged_mxfp8_score_runner as prepare_score
 
-                warpdrive_score = get_paged_score_runner(
+                    if cu_seqlens_q.numel() >= 2**31 or requires_int64_abi(
+                        query,
+                        key_cache,
+                        weights,
+                        block_table,
+                        cu_seqlens_q,
+                        seqused_k,
+                        query_positions,
+                        scores,
+                        bounds,
+                        q_scale,
+                        k_scale,
+                    ):
+                        raise ValueError("fused paged MXFP8 scoring requires int32 input offsets.")
+                    scales = (q_scale, k_scale)
+                else:
+                    from .paged_score_warpdrive import get_paged_score_runner as prepare_score
+
+                    scales = ()
+                warpdrive_score = prepare_score(
                     query,
                     key_cache,
                     weights,
@@ -441,6 +530,7 @@ def launch(
                     bounds,
                     topk,
                     compress_ratio,
+                    *scales,
                 )
         integer = cutlass.Int64 if select_wide else cutlass.Int32
     if warpdrive_score is None:

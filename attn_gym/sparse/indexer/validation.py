@@ -4,6 +4,20 @@ import torch
 from torch import Tensor
 
 
+def unpack_block_scales(
+    scales: tuple[Tensor, Tensor] | None,
+) -> tuple[Tensor | None, Tensor | None]:
+    if scales is None:
+        return None, None
+    if not (
+        isinstance(scales, tuple)
+        and len(scales) == 2
+        and all(isinstance(s, Tensor) for s in scales)
+    ):
+        raise TypeError("scales must be a (q_scale, k_scale) tuple of tensors.")
+    return scales
+
+
 def validate_precision(
     q: Tensor,
     k: Tensor,

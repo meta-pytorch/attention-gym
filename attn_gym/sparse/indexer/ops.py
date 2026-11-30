@@ -126,7 +126,8 @@ torch.library.define(
     "attn_gym::_paged_indexer",
     "(Tensor query, Tensor key_cache, Tensor weights, Tensor block_table, "
     "Tensor cu_seqlens_q, Tensor seqused_k, int topk, int compress_ratio, "
-    "Tensor? query_positions, str backend, *, bool batch_invariant=False) -> Tensor",
+    "Tensor? query_positions, str backend, Tensor? q_scale=None, Tensor? k_scale=None, "
+    "*, bool batch_invariant=False) -> Tensor",
 )
 
 
@@ -141,6 +142,8 @@ def _paged_indexer_cuda(
     compress_ratio,
     query_positions,
     backend,
+    q_scale=None,
+    k_scale=None,
     *,
     batch_invariant=False,
 ):
@@ -163,6 +166,8 @@ def _paged_indexer_cuda(
         compress_ratio,
         query_positions,
         backend,
+        q_scale,
+        k_scale,
         batch_invariant=batch_invariant,
     )
 
@@ -182,6 +187,8 @@ def _paged_indexer_fake(
     compress_ratio,
     query_positions,
     backend,
+    q_scale=None,
+    k_scale=None,
     *,
     batch_invariant=False,
 ):

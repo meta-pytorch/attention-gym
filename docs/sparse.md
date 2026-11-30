@@ -272,6 +272,35 @@ A **slab** holds FP32 scores for a batch of packed query rows. Its columns span 
 The selector consumes the slab before the next rows reuse it. Score scratch is capped at
 32 MiB and capacity at `2**22` candidates per request. The CuTe selector also reads row bounds.
 
+### Paged MXFP8 scoring
+
+The caller can supply prequantized E4M3FN queries and cached keys with two E8M0 scale tensors:
+`q_scale[t, h, g]` and `k_scale[physical_page, slot, g]`, where `g` is a 32-channel group.
+Pass `scales=(q_scale, k_scale)` or `scales=BlockScales(q=q_scale, k=k_scale)`, as for the
+dense indexer. Weights are BF16 or FP32.
+The cache owner quantizes each finished key and stores its scales in the same page and slot.
+The operation neither quantizes inputs nor changes the cache. Live scale values and FP32
+scoring intermediates must be finite; the launcher does not read them back to check.
+Each pair of scale factors applies inside its group's dot product, before ReLU. Top-K still
+consumes FP32 scores and returns the same sequence-local ID format as the BF16 path.
+
+The fused MXFP8 implementation targets compact H4/D128 decode with 64-candidate pages on
+SM100/SM103. It requires narrow scorer addressing, 16-byte-aligned payloads, and compact
+scale rows with a 4-byte-aligned base. There is no implicit BF16 conversion or Triton MXFP8
+scorer. Use `impl="reference"` for general scale layouts and head counts, or for unscaled
+E4M3FN with matching weights.
+
+**Scale-copy completion.** A CTA with no tiles issues no scale copies. For tile `i` (zero-based),
+warp 4's elected lane issues the K-scale copy and commits to accumulator FULL slot `i % 2` after
+issuing the MMAs. The epilogue waits on that slot at parity `(i // 2) % 2` before releasing it.
+This includes the last tile: an odd tail waits on slot 0. Only after the epilogue and MMA warp
+rendezvous can the allocator free TMEM.
+
+CuTeDSL can unroll the epilogue into fixed-slot waits that the PTX checker cannot match to the
+indexed commit. The two scale copies use `unchecked("copy-drain", reason=...)` for this handoff;
+recheck the issuing lane, slot and parity if the protocol changes. Other copies and the TMEM
+load/store drain and fence checks remain active.
+
 ::: attn_gym.sparse.indexer.paged_lightning_indexer
 
 
