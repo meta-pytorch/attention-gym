@@ -1,9 +1,8 @@
 """Paged scoring parallel across candidates, followed by exact radix selection.
 
-Both backends score in Triton: aligned pages can use Hopper+ TMA, other
-layouts use strided pointer loads on SM80+. The selector is a separate stage:
-Triton radix selection is portable, and SM100-family GPUs can use the CuTe
-selector. Both consume the same FP32 scores, reusing at most 32 MiB across query slabs.
+Triton covers general layouts on SM80+. The SM100-family route can use a Warpdrive
+scorer for decode inputs with TMA-addressable queries and keys. Both scorers write the
+same bounded FP32 slab; the selector returns sequence-local IDs without a dense KV pool.
 """
 
 import torch
@@ -35,15 +34,16 @@ def paged_candidate_bounds(
     sequence = _document_ids(CuQ, row, sequences, WIDE)
     if WIDE:
         sequence = sequence.to(tl.int64)
-    length = tl.load(Lengths + sequence, sequence < sequences, 0)
-    end = tl.load(CuQ + tl.minimum(sequence + 1, sequences))
+    active = sequence < sequences
+    length = tl.load(Lengths + sequence, active, 0)
+    end = tl.load(CuQ + sequence + 1, active, 0)
     position = length - end + row
     if EXPLICIT:
         # Clamp before adding one: an explicit INT32_MAX position must not
         # wrap around while applying the visible cached-prefix cap.
         position = tl.minimum(tl.load(Positions + row), length - 1)
     visible = tl.minimum(tl.maximum((position + 1) // RATIO, 0), length // RATIO)
-    visible = tl.where(sequence < sequences, visible, 0)
+    visible = tl.where(active, visible, 0)
     if Bounds is not None:  # noqa: SIM102 — discard None pointer arithmetic at compile time
         if tl.program_id(1) == 0:
             tl.store(Bounds + ptr_offset((row, 0), (2, 1)), 0)
@@ -294,6 +294,30 @@ def paged_radix_topk_kernel(
         ties_seen += tl.sum(ties.to(tl.int32), 0)
 
 
+def can_use_warpdrive_score(
+    query: torch.Tensor,
+    key_cache: torch.Tensor,
+    block_table: torch.Tensor,
+    gpu_arch: str,
+) -> bool:
+    """Select the small-head scorer when its MMA is available and its CTAs can be filled."""
+    from cutlass.cute.nvgpu import tcgen05
+
+    from attn_gym.warpdrive.compat import Arch
+
+    _, heads, dim = query.shape
+    return (
+        heads == 4
+        and dim == 128
+        and key_cache.shape[1] == 64
+        # Below this grid size, the Triton register dot avoids TMEM/pipeline setup.
+        and query.shape[0] * block_table.shape[1] * 64 > 32768
+        and can_use_tma(query)
+        and can_use_tma(key_cache)
+        and Arch.from_string(gpu_arch) in tcgen05.MmaF16BF16Op.admissible_archs
+    )
+
+
 def launch(
     query,
     key_cache,
@@ -322,6 +346,9 @@ def launch(
         return output.fill_(-1)
     if capacity > 2**22:
         raise ValueError("candidate capacity must be <= 2**22 (bounded score workspace).")
+    # Raw lengths are int32: a larger ratio can never form even one completed block.
+    if compress_ratio > 2**31 - 1:
+        return output.fill_(-1)
     # Pair-shaped scratch shares the existing cached CuTe radix kernel's ABI.
     pairs = min(triton.cdiv(tokens, 2), (32 * 1024 * 1024) // (8 * capacity))
     slab = 2 * pairs
@@ -330,13 +357,7 @@ def launch(
     )
     use_cute = backend == "cute" and capacity > topk
     bounds = query.new_empty((tokens, 2), dtype=torch.int32) if use_cute else None
-    # The absolute row index can exceed int32 even when query and weights are broadcast.
-    shared_wide = tokens > 2**31 or requires_int64_offsets(
-        scores, cu_seqlens_q, seqused_k, query_positions
-    )
-    score_wide = capacity > topk and (
-        shared_wide or requires_int64_offsets(query, key_cache, weights, block_table, bounds)
-    )
+    warpdrive_score = None
     if use_cute:
         import cutlass
 
@@ -350,7 +371,8 @@ def launch(
             raise ValueError("the CuTe paged selector requires an SM100-family GPU.")
         cute_output = output.unsqueeze(0)
         select_wide = requires_int64_abi(scores, cute_output, bounds)
-        with compile_target_scope(detect_compile_target(query.device.index)):
+        target = detect_compile_target(query.device.index)
+        with compile_target_scope(target):
             topk_kernel = _compile_topk(
                 topk,
                 False,
@@ -358,13 +380,38 @@ def launch(
                 select_wide,
                 torch.are_deterministic_algorithms_enabled(),
                 True,
-                True,
+                paged=True,
             )
+            if can_use_warpdrive_score(query, key_cache, block_table, target.gpu_arch):
+                from .paged_score_warpdrive import get_paged_score_runner
+
+                warpdrive_score = get_paged_score_runner(
+                    query,
+                    key_cache,
+                    weights,
+                    block_table,
+                    cu_seqlens_q,
+                    seqused_k,
+                    query_positions,
+                    scores,
+                    bounds,
+                    topk,
+                    compress_ratio,
+                )
         integer = cutlass.Int64 if select_wide else cutlass.Int32
-    else:
-        select_wide = shared_wide or requires_int64_offsets(output)
+    if warpdrive_score is None:
+        # The absolute row index can exceed int32 even with broadcast query and weights.
+        shared_wide = tokens > 2**31 or requires_int64_offsets(
+            scores, cu_seqlens_q, seqused_k, query_positions
+        )
+        score_wide = capacity > topk and (
+            shared_wide or requires_int64_offsets(query, key_cache, weights, block_table, bounds)
+        )
+        if not use_cute:
+            select_wide = shared_wide or requires_int64_offsets(output)
     tma = (
-        capacity > topk
+        warpdrive_score is None
+        and capacity > topk
         and key_cache.shape[1] % 32 == 0
         and can_use_tma(query)
         and can_use_tma(key_cache)
@@ -383,7 +430,9 @@ def launch(
     with torch.cuda.device(query.device):
         for start in range(0, tokens, slab):
             rows = min(slab, tokens - start)
-            if tma:
+            if warpdrive_score is not None:
+                warpdrive_score(start, rows)
+            elif tma:
                 paged_score_tma_kernel[(rows, triton.cdiv(capacity, bn * tiles))](
                     query_desc,
                     key_desc,
