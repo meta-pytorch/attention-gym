@@ -144,7 +144,7 @@ def test_raw_kv_decode_integration():
     v = torch.randn_like(k)
     table = torch.randperm(12, device="cuda").int().reshape(2, 6)
     kv = PagedKV(k, v, table)
-    kwargs = {"max_seqlen_q": 2, "index_block_size": 4}
+    kwargs = {"index_block_size": 4}
     actual = paged_sparse_decode(query, kv, indices, args[4], args[5], **kwargs)
     reference = paged_sparse_decode(
         query, kv, indices, args[4], args[5], impl="reference", **kwargs
@@ -173,7 +173,6 @@ def test_completed_blocks_and_raw_tail_at_decode_boundary():
         ids,
         cu,
         lengths,
-        max_seqlen_q=3,
         index_block_size=4,
         window_size=0,
     )

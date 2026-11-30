@@ -136,7 +136,6 @@ output = paged_sparse_decode(
     block_ids,          # int32 [tokens, 512], sequence-local blocks; -1 padding
     cu_seqlens_q,
     seqused_k,
-    max_seqlen_q=1,      # increase for speculative query suffixes
     index_block_size=4,
     window_size=0,      # shared raw KV still includes the incomplete causal block
 )
@@ -400,7 +399,6 @@ out = paged_sparse_decode(
     indices,            # int32 [tokens, topk] logical block ids
     cu_seqlens_q,       # int32 [num_sequences + 1]
     seqused_k,          # int32 [num_sequences], key counts within the window source
-    max_seqlen_q=1,
     topk_length=topk_length,  # optional int32 [tokens]: prefix lengths to read
     index_block_size=4,
 )
@@ -417,6 +415,10 @@ out = paged_sparse_decode(
 - `impl="reference"` materializes each row's key sets on CPU or CUDA as a correctness oracle.
   It accepts head dimensions outside the fused kernel's restrictions below.
 - `impl="fused"` (default) runs a Triton producer and, when splitting, a merge kernel on CUDA.
+  The producer launches over packed query rows and looks up each row’s request in
+  `cu_seqlens_q` on the GPU. The same CUDA Graph can replay different mixtures of prefill and
+  decode at fixed capacities without a host-side length bound.
+  To migrate an existing call, drop the `max_seqlen_q` keyword; do not compute a replacement.
   It supports `torch.compile(fullgraph=True, dynamic=True)` and CUDA graph capture. Batch,
   sequence count, split count, sparse capacity, and block-table widths are runtime values.
   Tile width and warp count depend on the number of (row, KV head) pairs, head dimensions,
@@ -439,8 +441,9 @@ choices fixed, sparse capacities within the same tile and offset-width classes r
 kernel; the merge specializes on a power-of-two split bucket. Oversized positive block ids are
 masked out before block-to-entry multiplication can overflow.
 
-On B200 with Qwen3.8-Flash-Next QSA shapes (24/2 heads per rank at TP1, 6/1 at TP4, BF16,
-head dim 256, four-token index blocks, page 64, context 32,771), cold-cache batch-1 timings are:
+The B200 measurements reported in `fcd43a0a` used the earlier rectangular launch. For
+Qwen3.8-Flash-Next QSA (24/2 heads per rank at TP1, 6/1 at TP4, BF16, head dim 256,
+four-token index blocks, page 64, context 32,771), cold-cache batch-1 timings were:
 
 | Per-rank shape | Selected blocks | Fused | vLLM attention | Speedup |
 |---|---:|---:|---:|---:|
@@ -449,9 +452,9 @@ head dim 256, four-token index blocks, page 64, context 32,771), cold-cache batc
 | TP4, 6/1 heads | 2048 | 9.18 us | 18.08 us | 1.97x |
 | TP1, 24/2 heads | 2048 | 11.71 us | 23.63 us | 2.02x |
 
-The comparison uses vLLM's native QSA kernel at commit `9f03b510c335` and excludes its
-index-expansion kernel. With 512-block budgets at batch 256, both reach roughly 5 TB/s and
-perform within 2% of each other; this is about 63% of advertised B200 bandwidth and 72% of a
+That comparison used vLLM's native QSA kernel at commit `9f03b510c335` and excluded its
+index-expansion kernel. With 512-block budgets at batch 256, both reached roughly 5 TB/s and
+performed within 2% of each other, about 63% of advertised B200 bandwidth and 72% of a
 separately measured 6.95 TB/s streaming-read ceiling. Timings depend on the cache state and
 whether the context ends on a complete index block.
 
@@ -473,6 +476,34 @@ python benchmarks/sparse/paged_sparse_decode_benchmark.py \
   --heads 6 --kv-heads 1 --context 32771 --cold \
   --vllm-root /path/to/vllm --peak-bandwidth-tbps 8 \
   --json agent_space/paged_decode_cold.json
+```
+
+To reproduce the **mixed prefill/decode layouts** measured in [#1032](https://github.com/meta-pytorch/attention-gym/pull/1032),
+run this from the repo root on each revision. The baseline is `861643b4`; its input factory supplies
+that batch's exact host maximum. The length vectors and padded row capacities below are fixed;
+only the live rows belong to requests. The timings exclude input generation and graph capture.
+
+```python
+from functools import partial
+
+import torch.nn.functional as F
+
+from attn_gym.sparse import paged_sparse_decode
+from attn_gym.testing.paged_decode import make_paged_sparse_decode_inputs
+from benchmarks.sparse.paged_sparse_decode_benchmark import replay_times
+
+cases = [
+    ([0, 1, 1, 64, 0, 1, 1, 1], [0, 257, 2048, 1024, 0, 127, 8192, 513], 96),
+    ([0, 1, 1, 1] * 15 + [1, 96, 0, 1], [0, 128, 2048, 4096] * 15 + [1024, 2048, 0, 257], 160),
+]
+for queries, keys, capacity in cases:
+    inputs = make_paged_sparse_decode_inputs(keys, queries, seed=15433)
+    pad = capacity - sum(queries)
+    inputs["query"] = F.pad(inputs["query"], (0, 0, 0, 0, 0, pad))
+    inputs["indices"] = F.pad(inputs["indices"], (0, 0, 0, pad), value=-1)
+    inputs["topk_length"] = F.pad(inputs["topk_length"], (0, pad))
+    (elapsed_us,) = replay_times([partial(paged_sparse_decode, **inputs)], replays=64, rounds=9)
+    print(f"{len(queries)} requests, {sum(queries)}/{capacity} live rows: {elapsed_us:.2f} us")
 ```
 
 ::: attn_gym.sparse.paged_decode.paged_sparse_decode
