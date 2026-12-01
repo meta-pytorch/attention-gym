@@ -1,5 +1,7 @@
 """Autograd integration for graph-specialized gather-attention backends."""
 
+from itertools import repeat
+
 import torch
 from torch import Tensor
 
@@ -32,7 +34,7 @@ class _GatherAttnFunction(torch.autograd.Function):
         output, lse, state = _gather_attn_fwd_op(
             query,
             sparse_kv,
-            local_kv,
+            sparse_kv if local_kv is None and sliding_window_size else local_kv,
             kv_indices,
             attention_sink,
             cu_seqlens,
@@ -146,36 +148,69 @@ def gather_attn(
     the inputs run on the Triton grouped schedule. ``autotune`` lets Triton kernels benchmark
     candidate configurations; the CuTe backend has one schedule and ignores it.
     """
-    if backend == "triton" and (sliding_window_size or kv_indices.shape[-1]):
+    batch, heads = query.shape[:2]
+    grid_yz_limit = 65535
+    triton_work = backend == "triton" and (sliding_window_size or kv_indices.shape[-1])
+    if triton_work:
+        if heads > grid_yz_limit:
+            raise ValueError(
+                "Triton gather_attn supports at most 65535 query heads (CUDA grid Y/Z limit); "
+                "use impl='reference' for larger head counts."
+            )
         query = query.contiguous()
     kv_indices = kv_indices.contiguous()
     if attention_sink is not None:
         attention_sink = attention_sink.contiguous()
-    tensors = (query, sparse_kv, local_kv, kv_indices, attention_sink, cu_seqlens, cu_seqlens_k)
-    ropes = (query_rope, sparse_rope, local_rope)
-    options = (sliding_window_size, share_kv, scale, backend, bwd_recompute_p)
-    values = (sparse_v, local_v)
-    requires_grad = torch.is_grad_enabled() and any(
-        tensor is not None and tensor.requires_grad for tensor in (*tensors, *ropes, *values)
+    if (
+        backend == "triton"
+        and local_kv is sparse_kv
+        and sparse_kv.dtype == torch.float16
+        and torch.is_grad_enabled()
+        and sparse_kv.requires_grad
+        and sliding_window_size
+        and kv_indices.shape[-1]
+    ):
+        # Pass the pool just once, before splitting or making autograd views. With a nonzero
+        # window the missing local operand means backward owes one combined FP16 gradient.
+        local_kv = None
+    batched = (
+        query,
+        sparse_kv,
+        local_kv,
+        kv_indices,
+        query_rope,
+        sparse_rope,
+        local_rope,
+        sparse_v,
+        local_v,
     )
-    if requires_grad:
+    shared = (attention_sink, cu_seqlens, cu_seqlens_k)
+    needs_tape = torch.is_grad_enabled() and any(
+        x is not None and x.requires_grad for x in (*batched, *shared)
+    )
+    if needs_tape:
         # Distinct views avoid duplicate HOP inputs while preserving leaf accumulation.
-        inputs = tuple(None if tensor is None else tensor.view_as(tensor) for tensor in tensors)
-        rope_inputs = tuple(None if tensor is None else tensor.view_as(tensor) for tensor in ropes)
-        value_inputs = tuple(
-            None if tensor is None else tensor.view_as(tensor) for tensor in values
+        batched = tuple(x.view_as(x) if x is not None else None for x in batched)
+        shared = tuple(x.view_as(x) if x is not None else None for x in shared)
+
+    def run(slab, shared):
+        q, sparse, local, indices, *extras = slab
+        inputs = (q, sparse, local, indices, *shared, sliding_window_size, share_kv, scale)
+        if needs_tape:
+            return _GatherAttnFunction.apply(*inputs, backend, bwd_recompute_p, *extras, autotune)
+        output, lse, _ = _gather_attn_fwd_op(
+            *inputs, False, backend, bwd_recompute_p, *extras, autotune=autotune
         )
-        return _GatherAttnFunction.apply(*inputs, *options, *rope_inputs, *value_inputs, autotune)
-    output, lse, _ = _gather_attn_fwd_op(
-        *tensors,
-        sliding_window_size,
-        share_kv,
-        scale,
-        False,
-        backend,
-        bwd_recompute_p,
-        *ropes,
-        *values,
-        autotune=autotune,
-    )
-    return output, lse
+        return output, lse
+
+    if not triton_work or batch * heads <= grid_yz_limit:
+        return run(batched, shared)
+
+    # Split each batched tensor once so its backward concatenates slab gradients. The sink is
+    # shared, so accumulate its slab gradients in FP32 before casting to the caller's dtype.
+    max_batch = grid_yz_limit // heads
+    sink, cu_q, cu_k = shared
+    shared = (None if sink is None else sink.float(), cu_q, cu_k)
+    slabs = zip(*(repeat(None) if x is None else x.split(max_batch) for x in batched))
+    outputs, lses = zip(*(run(slab, shared) for slab in slabs))
+    return torch.cat(outputs), torch.cat(lses)

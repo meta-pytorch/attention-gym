@@ -261,6 +261,7 @@ def test_fp32_window_training_matches_reference(head_dim):
         (256, 64, torch.float32),
         (384, 64, torch.float32),
         (512, 64, torch.float32),
+        (512, 64, torch.float16),
     ],
 )
 def test_sm86_tiles_match_reference(head_dim, window, dtype):
@@ -276,7 +277,9 @@ def test_sm86_tiles_match_reference(head_dim, window, dtype):
 
 
 @pytest.mark.parametrize("head_dim", [64, 128, 256, 512])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32], ids=["bf16", "fp32"])
+@pytest.mark.parametrize(
+    "dtype", [torch.float16, torch.bfloat16, torch.float32], ids=["fp16", "bf16", "fp32"]
+)
 def test_sm100_launches_fit_shared_and_tensor_memory(dtype, head_dim):
     """Every generic-schedule launch has a config within SM100 shared and tensor memory."""
     if not torch.cuda.is_available():

@@ -326,7 +326,9 @@ def gather_attn(
             RopePair(latent, rope). In paired form the RoPE tensor has shape
             (batch_size, num_heads, sequence_length, rope_dim); rope_dim may be zero.
             All query latent dimensions must be positive. Every component of query
-            and the KV pools must share the query latent tensor's dtype and device.
+            and the KV pools must share the query latent tensor's dtype and device. The Triton
+            backend supports at most 65535 query heads for nonempty selections or windows; it
+            splits large batches when their combined batch and head count exceeds 65535.
 
         local_kv: Keys and values for the causal local window, as a bare tensor or
             (latent, rope) pair matching query's form. The latent shape is
