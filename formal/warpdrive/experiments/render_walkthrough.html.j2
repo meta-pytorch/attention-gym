@@ -50,32 +50,30 @@ try {
 <span class="masthead-name">{{ resources.walkthrough.notebook_name | escape_html }}</span>
 <button class="theme-toggle" id="theme-toggle" type="button" hidden></button>
 </header>
-<div class="page">
-<header class="hero">
+<main class="page">
+<div class="hero">
 <p class="hero-meta">{{ resources.walkthrough.facts | join(" · ") | escape_html }}</p>
 <p class="hero-actions">
 <a class="button" href="{{ resources.walkthrough.download_href }}" download="{{ resources.walkthrough.notebook_name | escape_html }}">Download notebook</a>
 <a href="{{ resources.walkthrough.notebook_href | escape_html }}">{{ resources.walkthrough.notebook_name | escape_html }}</a>
 </p>
-</header>
+</div>
 <nav class="toc" aria-label="Contents">
 <details open>
 <summary>Contents</summary>
 <ul></ul>
 </details>
 </nav>
-<main id="article">
-<article>
+<article id="article">
 {%- endblock body_header -%}
 
 {%- block body_footer %}
 </article>
-</main>
 <footer class="colophon">
 <p>Rendered from <a href="{{ resources.walkthrough.notebook_href | escape_html }}">{{ resources.walkthrough.notebook_name | escape_html }}</a>.
 The outputs are the ones saved in the notebook; nothing was run to build this page.</p>
 </footer>
-</div>
+</main>
 <script>
 (() => {
   const root = document.documentElement;

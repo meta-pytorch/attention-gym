@@ -224,13 +224,13 @@ a:hover {
   margin: 0;
 }
 
-/* Prose: text keeps a reading measure while rules, tables and code cells use the full column. */
+/* Prose: text keeps a reading measure while rules, tables and code use the full column. */
 
 .nb-prose > * {
   max-width: var(--measure);
 }
 
-.nb-prose > :is(h1, h2, .table-scroll, figure) {
+.nb-prose > :is(h1, h2, .table-scroll, figure, .highlight, pre) {
   max-width: none;
 }
 
@@ -582,7 +582,7 @@ details:not([open]) > summary.nb-caption {
   }
 
   .hero,
-  main,
+  article,
   .colophon {
     grid-column: 2;
   }

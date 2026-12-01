@@ -19,6 +19,6 @@
     <text x="227" y="73" class="label">ab FULL</text><text x="470" y="73" class="label">acc FULL</text>
     <path d="M312 121v24H141v-16 M556 121v24H387v-16" class="back"/><path d="m136 131 5-8 5 8z M382 131l5-8 5 8z" class="return"/>
     <text x="226" y="166" class="label">ab EMPTY</text><text x="472" y="166" class="label">acc EMPTY</text>
-    <text x="226" y="199" class="note">3 A/B stages in shared memory</text><text x="472" y="199" class="note">1 accumulator stage in tensor memory</text>
+    <text x="226" y="199" class="note">Shared memory · 3 stages</text><text x="472" y="199" class="note">Tensor memory · 1 stage</text>
   </g>
 </svg>
