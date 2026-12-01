@@ -1,0 +1,70 @@
+{
+  "scope": "Two separate instrumented native launches of unmodified production Gemm(), not a certificate. One complete CTA out of four was traced per launch. Unless marked CTA 0, indices below refer to the corner CTA (linear 3). Byte addresses below are CTA shared-memory offsets, not offsets relative to the PTX dynamic arena (whose base here is 1024).",
+  "source_commit": "deaf41a45a56f621758ff502b986258de6e0ed79",
+  "device": "NVIDIA GB300; driver 580.126.20; sm_103a",
+  "environment": "Python 3.13.13, torch 2.16.0.dev20261126+cu134, nvidia-cutlass-dsl 4.8.1",
+  "cutracer": {
+    "fork": "drisspg/CUTracer",
+    "revision": "911dba6e902a132fd5092d0c2f7b5ef888db2166",
+    "so_sha256": "0fa76de9240e623e29290a25ddf3c2dea2f7bd48f3cb4c97449fcc8a7bd44117",
+    "raw_ndjson_zst_sha256": "666f5bff7cdc759879030ef09ac36702147a2fa6bbb9cd89c3ee33abcaa716c0",
+    "traced_cubin_and_compiler_dump_sha256": "4c3ff7b6f7ba658c629d3d75e2ce6ad29340c447e4d39e4182f04902a0447611"
+  },
+  "capture": {
+    "kernel": "warpdrive_gemm_ab3_acc1",
+    "sm_100a_cold_ptx_sha256": "0747a2a8d5471ceabff3879bd888f071b75723b3a3c84cd51b4e91e2a509e33d",
+    "sm_103a_cold_and_traced_ptx_sha256": "fcb8ba70dc4e6a47dc121b058beb5e51744aad07a5d4dfcd987fe5f9602e4efe",
+    "comparison": "sm_100a bytes match gemm-default.ptx, sm_103a differs only in .target. races-run pairs the launched cubin by SHA-256 with its compiler-dumped PTX.",
+    "shape_mnk": [160, 288, 256],
+    "oracle": "gemm_capture.run_native: CPU int32 A @ B.T, 46080 BF16 outputs compared, zero mismatches on both uninstrumented and instrumented calls.",
+    "grid": [2, 2, 1], "block": [256, 1, 1], "cluster": [1, 1, 1], "sample_cta": [1, 1, 0],
+    "trace_status": "Complete; channel drained; 6659 records, none dropped. Direct launch; full reg_trace (BEFORE), mem_addr_trace and tma_trace in selected CTA. No delay injection."
+  },
+  "observations": {
+    "index_unit": "CUTracer trace_index of a before-instruction reg_trace record, except pass_bound which is a later result-dependent issue bound. Not timestamps of asynchronous completion or a global happens-before relation.",
+    "local_warp": "global warp - 24 for linear CTA 3 with 8 warps. Warp 28 is load (4), warp 29 is MMA (5).",
+    "barriers": "FULL 1024/1032/1040, EMPTY 1048/1056/1064 initialized with count 1 (trace_index 288). ACC FULL 1072 count 1, ACC EMPTY 1080 count 128 (288/293).",
+    "load": "Warp 4: ELECT at PC 0x6c50, then @P0 SYNCS.ARRIVE.TRANS64 at 0x6cf0 with mask 0x1 and expect_tx 49152 every slab. UTMALDG.2D at 0x6d20/0x6d30 targets that same FULL. Corner coords [64*slab,128] (A), [64*slab,256] (B); both report only 4096 in-bounds global bytes. The decoder counts padded shared boxes of 16384/32768 bytes toward FULL, not 4096+4096.",
+    "mma": "Warp 5 issued four unpredicated UTCHMMA instructions at PCs 0x7100,0x7150,0x71b0,0x71c0, then one unpredicated UTCBAR at 0x71e0 to the slab's EMPTY. Every issue and commit reg_trace has active_mask 0xffffffff. This identifies the warp, not a lane: SASS has no observed singleton mask or ELECT on warp 5. PTX has distinct elect.sync instructions; neither the SASS trace nor the common full mask identifies a single PTX thread across the five sites.",
+    "operands": "MMA idesc UR29=0x08400490 (negate A/B bits 13/14 clear), disable-output masks UR4..UR7 all zero, D address 0. For both A and B and each successive K16 issue, descriptor start = that slab's TMA base + [0,32,64,96] bytes. All 32 shared operands fully decoded. Each A/B K16 byte-set has 4096/8192 bytes, generally noncontiguous. Within each slab the four sets for each operand are pairwise disjoint and their union equals that operand's full padded TMA destination. These are register/descriptor-derived byte sets, not traced physical read transactions.",
+    "slab_columns": ["slab", "slot", "A_base", "B_base", "FULL_addr", "EMPTY_addr", "load_EMPTY_parity", "load_EMPTY_pass", "load_EMPTY_pass_bound", "arm", "A_issue", "B_issue", "mma_FULL_parity", "mma_FULL_pass", "mma_FULL_pass_bound", "mma_issues", "EMPTY_commit"],
+    "slabs": [
+      [0, 0, 2048, 51200, 1024, 1048, 1, 586, 592, 672, 699, 706, 0, 726, 736, [869, 909, 960, 973], 991],
+      [1, 1, 18432, 83968, 1032, 1056, 1, 823, 833, 920, 942, 953, 0, 1024, 1030, [1157, 1198, 1249, 1262], 1279],
+      [2, 2, 34816, 116736, 1040, 1064, 1, 1073, 1079, 1164, 1190, 1199, 0, 1312, 1319, [1446, 1487, 1537, 1549], 1564],
+      [3, 0, 2048, 51200, 1024, 1048, 0, 1318, 1328, 1412, 1434, 1447, 1, 1593, 1598, [1708, 1743, 1787, 1798], 1813]
+    ],
+    "retry": "The first warp-5 FULL polls (indices 666,690,708) decoded false before the passing poll at 726. All pass entries in the table decoded true, not merely polls of the expected address.",
+    "last_commit": "Distinct warp-5 UTCBAR at 0x7200 (index 1819, mask 0xffffffff) targets ACC FULL 1072. Warps 0,1,2,3 each decoded a true parity-0 wait on 1072 and later returned 32 tickets each on 1080."
+  },
+  "cta0": {
+    "sample_cta": [0, 0, 0],
+    "raw_ndjson_zst_sha256": "28145984d3379de992c3b4254275c64a7623ab740fe972a4a5a144872c594a3b",
+    "comparison": "Same cubin, global warps 4/5 now equal CTA-local 4/5. Same MMA/commit PCs, masks, descriptor values and physical shared ranges. Both entire TMA boxes are in bounds, coords [64*slab,0]. Complete capture, 3315 records, none dropped. Exact oracle still passed.",
+    "slabs_same_columns_as_observations": [
+      [0, 0, 2048, 51200, 1024, 1048, 1, 589, 594, 673, 700, 711, 0, 725, 736, [871, 912, 964, 975], 992],
+      [1, 1, 18432, 83968, 1032, 1056, 1, 823, 833, 924, 948, 957, 0, 1025, 1033, [1159, 1203, 1253, 1264], 1281],
+      [2, 2, 34816, 116736, 1040, 1064, 1, 1075, 1083, 1174, 1198, 1209, 0, 1314, 1322, [1453, 1495, 1542, 1556], 1571],
+      [3, 0, 2048, 51200, 1024, 1048, 0, 1329, 1335, 1421, 1444, 1456, 1, 1598, 1605, [1716, 1752, 1795, 1805], 1821]
+    ],
+    "last_acc_full_commit": 1829,
+    "reproduction": "Repeat the races-run and coverage commands below with --trace-ctas 0:1, a fresh $D/rr0 output directory, and a separate cachetrace0."
+  },
+  "checker": {
+    "static": "Native PTX: repo check_bulk_copies and check_tcgen05_sync(teardown_barrier=TMEM_TEARDOWN_BARRIER_ID) found nothing. CUTracer lint: zero errors, one generic-read-async-reuse candidate; PTX line 144 reads the TMEM allocation pointer at arena+64, not an A or B copy destination, before the ACC.EMPTY arrival at line 2684.",
+    "races_run": "Per capture: 1 clean launch (selected CTA), 0 races/suppressed/unreported. races-coverage: races, completion, counters and init all enabled; 8 async data ops, 55 tcgen05 instructions, 32 full MMA operands (none partial/unchecked), 8 mbarrier lifetimes accounted for; unwritten reads checked.",
+    "limits": "Lane identity, internal asynchronous read/complete instants, PTX-to-SASS refinement, causality guaranteed by the ISA, bootstrap legality, propagation to other paths/schedules/inputs and universal numerical correctness are not established by this observation. A passing first-use EMPTY parity-1 poll is not proof that the parity operand is within the PTX phase window."
+  },
+  "reproduction_from_checkout_root": [
+    "D=$(mktemp -d \"$PWD/agent_space/gemm-handoff.XXXXXXXX\"); F=$PWD/agent_space/reuse-second/cutracer-911dba6; E=$HOME/.venvs/cutracer-cli/bin/python; P=$PWD/.venv/bin/python; G=formal/warpdrive/experiments/gemm_capture.py",
+    "gpu-run --timeout 30 auto -- timeout --signal=TERM --kill-after=5s 60s env CUTE_DSL_ARCH=sm_100a CUTE_DSL_NO_CACHE=1 WARPDRIVE_CACHE_DIR=$D/cache100 $P $G --output $D/cold.ptx && cmp $D/cold.ptx formal/warpdrive/fixtures/gemm-default.ptx",
+    "gpu-run --timeout 30 auto -- timeout --signal=TERM --kill-after=5s 60s env -u CUTE_DSL_ARCH CUTE_DSL_NO_CACHE=1 WARPDRIVE_CACHE_DIR=$D/cache103 $P $G --run --output $D/native.json",
+    "gpu-run --timeout 30 auto -- timeout --signal=TERM --kill-after=5s 90s env -u CUTE_DSL_ARCH PYTHONPATH=$F/python CUTE_DSL_NO_CACHE=1 WARPDRIVE_CACHE_DIR=$D/cachetrace $E -m cutracer races-run -o $D/rr --cutracer-so $F/lib/cutracer.so --max-launches-per-kernel 1 --trace-ctas 3:1 --timeout 60 -k warpdrive_gemm_ab3_acc1 -- $P -c 'import os,sys;from pathlib import Path;sys.path.insert(0,\"formal/warpdrive/experiments\");from gemm_capture import Gemm,compile_gemm,run_native;fn=compile_gemm.__wrapped__(Gemm());(ptx,)=Path(os.environ[\"CUTE_DSL_DUMP_DIR\"]).glob(\"*.ptx\");assert \".target sm_103a\" in ptx.read_text();print(run_native(fn,\"sm_103a\",ptx.read_bytes()))'",
+    "PYTHONPATH=$F/python $E -m cutracer races-coverage $D/rr --json; zstd -qdc $D/rr/traces/*.ndjson.zst > $D/records.ndjson"
+  ],
+  "decoder": [
+    "Read NDJSON kernel_metadata.instructions[str(record.opcode_id)].sass. Select reg_trace, sort by trace_index, restrict CTA [1,1,0]. For UTCHMMA/UTCBAR report record.warp, pc, active_mask; do not convert the full warp mask to a lane identity. For UTCBAR read the single active address from the same warp and PC's preceding mem_addr_trace.",
+    "For each UTCHMMA use cutracer.check.sass.split_sass(sass) then cutracer.check.tmem.mma(mnemonic,record,operands); require unchecked_operands==partial_operands==0. shared_reads lists A,B as (byte_start,byte_length) ranges. Equivalently for this one idesc/observed K-major 128B swizzle: d=(UR[n+1]<<32)|UR[n] for gdesc[URn], start=(d & 0x3fff)<<4. For row r in [0,128) A or [0,256) B, q=start+(r//8)*1024+(r%8)*128+c, c in {0,16}; include 16 bytes at q^(((q>>7)&7)<<4). Compare these sets against the TMA boxes, not the convex hull of each K16 slice.",
+    "Use tma_trace.tma_transfer_info.dst.{data_address_offset,mbar_address_offset}; tensor.coords indexes K then row. For waits/arrivals use the same revision's cutracer.check.mbarrier_events.collect_mbarrier_events as called in cutracer.check.races._analyze. Map each Event.position and Event.completes_at (when present) back to instances[position][0]['trace_index']; select EventKind.WAIT with passed is True for the 'pass' rows. The fork's wait_outcome uses subsequent predicate-dependent control flow for passed, not an observed physical mbarrier counter transition."
+  ]
+}

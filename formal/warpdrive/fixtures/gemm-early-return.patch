@@ -1,0 +1,31 @@
+--- a/formal/warpdrive/fixtures/gemm-default.ptx
++++ b/formal/warpdrive/fixtures/gemm-early-return.ptx
+@@ -2859,0 +2860 @@
++	add.s32 	%r159, %r999, 24;
+@@ -2863,13 +2863,0 @@
+-	mov.b64 	{_, %r1031}, %rd7;
+-	mov.b64 	%rd153, {%r158, %r1031};
+-	mov.b64 	{_, %r1032}, %rd6;
+-	mov.b64 	%rd154, {%r157, %r1032};
+-	mov.b64 	{%r1033, %r1034}, %rd8;
+-	mov.b64 	{%r1035, %r1036}, %rd9;
+-	mov.pred 	%p809, -1;
+-	tcgen05.mma.cta_group::1.kind::f16.collector::a::discard [%r150], %rd154, %rd153, %r156, {%r1033, %r1034, %r1035, %r1036}, %p809;
+-$L__BB0_565:
+-	add.s32 	%r159, %r999, 24;
+-	elect.sync 	%r1037|%p810, -1;
+-	not.pred 	%p811, %p810;
+-	@%p811 bra 	$L__BB0_567;
+@@ -2876,0 +2865,12 @@
++$L__BB0_565:
++	elect.sync 	%r1031|%p809, -1;
++	not.pred 	%p810, %p809;
++	@%p810 bra 	$L__BB0_567;
++	mov.b64 	{_, %r1032}, %rd7;
++	mov.b64 	%rd153, {%r158, %r1032};
++	mov.b64 	{_, %r1033}, %rd6;
++	mov.b64 	%rd154, {%r157, %r1033};
++	mov.b64 	{%r1034, %r1035}, %rd8;
++	mov.b64 	{%r1036, %r1037}, %rd9;
++	mov.pred 	%p811, -1;
++	tcgen05.mma.cta_group::1.kind::f16.collector::a::discard [%r150], %rd154, %rd153, %r156, {%r1034, %r1035, %r1036, %r1037}, %p811;
