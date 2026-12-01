@@ -1,4 +1,7 @@
-# Compositional race freedom for warpdrive
+# Kernel contracts for Warpdrive
+
+Start with [what you can prove about a kernel](KernelContracts.md): work coverage, token
+freshness, publication and safe reuse, progress, and what remains the role body’s job.
 
 **Prove the protocol once; check how each kernel uses it.** A kernel should supply
 its role bindings, control flow, and a conservative account of its actual memory
@@ -10,6 +13,9 @@ window alone**: its first producer wait asks for parity 1 on a phase-0 barrier. 
 [the bootstrap result](Bootstrap.md). The [second-kernel reuse experiment](Reuse.md)
 adds an opt-in lowering that avoids those two wait assumptions and checks two real users
 with a single reader contract. Existing kernels keep the original lowering by default.
+
+For memory ordering, the [primitive-by-primitive map](Primitives.md) lists the public handoffs,
+the bugs they should rule out, and which have model proofs or emitted-PTX checks.
 
 The [broader proof portfolio](Portfolio.md) collects the multi-reader ring, warp return,
 exclusive ownership, swizzled SMEM aliases, TMEM retirement, bulk stores and straight-line
