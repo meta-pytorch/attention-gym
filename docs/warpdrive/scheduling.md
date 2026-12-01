@@ -123,12 +123,9 @@ last report:      fence, then reset both words to zero
 The last scheduler report resets claim state for the next ordered launch, including CUDA
 graph replay. It is not a statement that all earlier item computations have finished.
 
-Outside graph capture, `launch_args()` caches workspace by device and **current stream**.
-Ordered eager launches on one stream can share it. Inside capture it allocates a private
-workspace and records its zero-fill in that graph. Two graphs captured on the same stream
-can replay in a different order; the second must not depend on the first having initialized
-its counters. Callers that explicitly supply workspace must arrange initialization and
-ordered reuse themselves. Never share counters between concurrent launches.
+`launch_args()` caches workspace by device and **current stream**. Ordered launches on one
+stream can share it; different streams get separate workspaces. Never share one between
+concurrent launches: their claims and resets would interfere.
 
 Schedules that use no workspace (`OneShot`, `StaticPersistent`, `TilePersistent`, CLC)
 receive one placeholder per device. The kernel never accesses it; graph

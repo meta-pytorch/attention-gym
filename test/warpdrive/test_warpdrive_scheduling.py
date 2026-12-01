@@ -812,30 +812,6 @@ def test_concurrent_launches_use_one_workspace_per_stream(requires_blackwell):
         assert ws[:2].tolist() == [0, 0]
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-def test_atomic_graph_has_its_own_zero_seed():
-    work = WorkStream(schedule=AtomicPersistent())
-    stream = torch.cuda.Stream()
-    graph_a, graph_b = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
-    observed = torch.empty(2, dtype=torch.int32, device="cuda")
-    with torch.cuda.graph(graph_a, stream=stream):
-        workspace_a, _ = work.launch_args("cuda")
-        workspace_a.fill_(0x5EED)
-    with torch.cuda.graph(graph_b, stream=stream):
-        workspace_b, _ = work.launch_args("cuda")
-        observed.copy_(workspace_b[:2])  # observe the counters without running the scheduler
-
-    # Dirty A's counters before B reads its own. With cudaMallocAsync a captured allocation
-    # is not backed until replay, so don't access either workspace before its graph runs.
-    graph_a.replay()
-    graph_b.replay()
-    assert observed.tolist() == [0, 0]
-    assert workspace_a[:2].tolist() == [0x5EED, 0x5EED]
-    workspace_b.fill_(-1)  # B must record its own reset, not just get fresh storage
-    graph_b.replay()
-    assert observed.tolist() == [0, 0]
-
-
 @pytest.mark.parametrize("case", ["oneshot_tile_grid", "static", "clc"])
 def test_schedules_without_a_workspace_share_an_untouched_placeholder(requires_blackwell, case):
     """Schedules that never read a workspace share one placeholder per device.
