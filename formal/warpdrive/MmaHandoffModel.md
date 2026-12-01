@@ -37,8 +37,8 @@ The three bold laws are switches of `Laws`. Each theorem names the ones it uses,
 | --- | --- | --- |
 | **tracks** | PTX 9.4 §9.7.18.12.1: the commit tracks "all prior asynchronous tcgen05 operations … initiated by the executing thread" and signals on their completion | instruction text |
 | **reads** | §9.7.18.6.5 takes MMA shared-memory reads out of the pipelining rules and gives no end point | **assumed**: a read is over when its own micro-op completes |
-| **lands** | §8.9.1.1: `complete_tx` is ordered with the memory operations of its own copy | instruction text, endpoint only |
-| effect after issue | §8.9.1.1 | built into the guards |
+| **lands** | §8.9.1.1: complete-tx "is ordered only with respect to the memory operations performed by the same asynchronous instruction" | read as: after that copy's payload effect |
+| effect after issue | §8.9.1.1 for a copy; taken as given for an MMA read | built into the guards |
 | true wait | §9.7.15.16: parity names the current or the preceding phase | built in; see below |
 
 ## What is derived
@@ -79,13 +79,13 @@ regions. `of_check` gives `Certified`, whose byte-level theorems are
 | `wrongParity` | refill waits with the stale parity | refill enabled, no commit signalled |
 | `aliased` | slab A over the EMPTY word | refused by `check` |
 
-The three mutants fail `check` and run in the same machine with every law on.
+The three protocol mutants fail `check` and run in the same machine with every law on.
 
 ## Not covered
 
-- **Footprints.** A read is taken to stay in the slab its descriptor starts in, and a copy to
-  write exactly its slab. [`MmaBytes.inFill`](Warpdrive/MmaBytes.lean) and the host tensor
-  map carry those.
+- **Footprints.** A read is taken to stay in the slab its descriptor starts in, and a copy
+  to write exactly its slab. [`MmaBytes.inFill`](Warpdrive/MmaBytes.lean) and the host
+  tensor map carry those.
 - **Extraction.** That the manifest is what the PTX executes, including one thread per
   full-mask election and uniform retry of each wait.
 - **First EMPTY wait.** Parity 1 on a fresh phase-0 barrier passes by bit test. PTX does not
