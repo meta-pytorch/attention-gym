@@ -114,13 +114,10 @@ def _validate_inputs(
     topk_length: Tensor | None,
     window_kv: PagedKV | None,
     attention_sink: Tensor | None,
-    max_seqlen_q: int,
     index_block_size: int,
     window_size: int,
 ) -> None:
     """Validate metadata only: reading tensor contents would synchronize CUDA execution."""
-    if type(max_seqlen_q) is not int or max_seqlen_q < 1:
-        raise ValueError(f"max_seqlen_q must be a positive Python int, got {max_seqlen_q!r}.")
     if type(index_block_size) is not int or index_block_size < 1:
         raise ValueError(
             f"index_block_size must be a positive Python int, got {index_block_size!r}."
@@ -192,7 +189,6 @@ def paged_sparse_decode(
     cu_seqlens_q: Tensor,
     seqused_k: Tensor,
     *,
-    max_seqlen_q: int,
     topk_length: Tensor | None = None,
     index_block_size: int = 1,
     window_size: int = 0,
@@ -212,7 +208,6 @@ def paged_sparse_decode(
     cu_seqlens_q: Tensor,
     seqused_k: Tensor,
     *,
-    max_seqlen_q: int,
     topk_length: Tensor | None = None,
     index_block_size: int = 1,
     window_size: int = 0,
@@ -231,7 +226,6 @@ def paged_sparse_decode(
     cu_seqlens_q: Tensor,
     seqused_k: Tensor,
     *,
-    max_seqlen_q: int,
     topk_length: Tensor | None = None,
     index_block_size: int = 1,
     window_size: int = 0,
@@ -280,8 +274,6 @@ def paged_sparse_decode(
         cu_seqlens_q: Contiguous int32 ``[num_sequences + 1]`` packed query offsets.
         seqused_k: Contiguous int32 ``[num_sequences]`` key count per sequence within the
             window source, including the current queries; it determines their positions.
-        max_seqlen_q: Host-side upper bound on any sequence's query count, such as
-            ``1 + num_speculative_tokens``. Queries past it produce undefined output.
         topk_length: Optional contiguous int32 ``[tokens]`` prefix lengths, clamped to
             ``[0, topk]``. Only this prefix of each row is read, so short rows can skip trailing
             padding. Defaults to all ``topk`` columns.
@@ -314,7 +306,6 @@ def paged_sparse_decode(
         topk_length,
         window_kv,
         attention_sink,
-        max_seqlen_q,
         index_block_size,
         window_size,
     )
@@ -351,7 +342,6 @@ def paged_sparse_decode(
                 topk_length,
                 *_tensors(window_kv),
                 attention_sink,
-                max_seqlen_q,
                 index_block_size,
                 window_size,
                 scale,

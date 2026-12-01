@@ -1,13 +1,14 @@
 """Key-set semantics, fused numerical accuracy, and kernel reuse for paged sparse decode."""
 
 import dataclasses
+import os
 
 import pytest
 import torch
 
 from attn_gym.sparse import AuxRequest, PagedKV, paged_sparse_decode
 from attn_gym.sparse.paged_decode.ops import decode_op, decode_with_lse_op
-from attn_gym.testing.kda import assert_relative_rms_within
+from attn_gym.testing.kda import assert_relative_rms_within, cumulative_sequence_offsets
 from attn_gym.testing.paged_decode import make_paged_sparse_decode_inputs
 
 CUDA = torch.cuda.is_available() and not torch.version.hip
@@ -30,9 +31,18 @@ def _fp64_reference(inputs):
 
 def _assert_matches_reference(inputs, **kwargs):
     out, aux = paged_sparse_decode(**inputs, return_aux=AuxRequest(lse=True), **kwargs)
+    _assert_reference_result(inputs, out, aux.lse)
+
+
+def _assert_reference_result(
+    inputs: dict, out: torch.Tensor, lse: torch.Tensor, *, live_rows: int | None = None
+) -> None:
     expected, expected_aux = _fp64_reference(inputs)
     low, _ = paged_sparse_decode(**inputs, impl="reference", return_aux=AuxRequest(lse=True))
     assert out.shape == expected.shape and out.dtype == inputs["query"].dtype
+    assert lse.shape == expected_aux.lse.shape and lse.dtype == torch.float32
+    out, expected, low = out[:live_rows], expected[:live_rows], low[:live_rows]
+    lse, expected_lse = lse[:live_rows], expected_aux.lse[:live_rows]
     # Allow twice the sum of the reference error and a BF16-sized rounding allowance.
     error = (out.double() - expected).abs().max().item()
     budget = 2 * (
@@ -40,10 +50,10 @@ def _assert_matches_reference(inputs, **kwargs):
     )
     assert error <= budget, f"max error {error:.3e} exceeds {budget:.3e}"
     assert_relative_rms_within(out, expected, "output", max_eps=2.0)
-    lse, expected_lse = aux.lse, expected_aux.lse
-    assert torch.equal(torch.isneginf(lse), torch.isneginf(expected_lse))
-    finite = torch.isfinite(expected_lse)
-    torch.testing.assert_close(lse[finite], expected_lse[finite].float(), atol=1e-4, rtol=1e-5)
+    empty = torch.isneginf(expected_lse)
+    assert torch.equal(torch.isneginf(lse), empty)
+    torch.testing.assert_close(out[empty], expected[empty].to(out.dtype), atol=0, rtol=0)
+    torch.testing.assert_close(lse[~empty], expected_lse[~empty], atol=1e-4, rtol=1e-5)
 
 
 def test_reference_matches_explicit_key_sets():
@@ -64,7 +74,6 @@ def test_reference_matches_explicit_key_sets():
         indices,
         torch.tensor([0, 1], dtype=torch.int32),
         torch.tensor([9], dtype=torch.int32),
-        max_seqlen_q=1,
         index_block_size=block,
         window_size=2,
         attention_sink=sink,
@@ -101,7 +110,6 @@ def test_reference_separate_window_source():
         torch.tensor([[5, 1]], dtype=torch.int32),
         torch.tensor([0, 1], dtype=torch.int32),
         torch.tensor([7], dtype=torch.int32),
-        max_seqlen_q=1,
         window_size=3,
         window_kv=window,
         impl="reference",
@@ -308,18 +316,99 @@ def test_cuda_graph_replay_tracks_new_inputs(small):
 
 
 @requires_cuda
+@pytest.mark.parametrize("splits", [1, 3], ids=["no-split", "split"])
+def test_cuda_graph_replay_reassigns_packed_rows(splits: int, monkeypatch: pytest.MonkeyPatch):
+    from attn_gym.sparse.paged_decode.impl import triton
+
+    inputs = make_paged_sparse_decode_inputs(
+        [260, 0, 197, 3],
+        [4, 0, 0, 5],
+        heads=6,
+        kv_heads=2,
+        head_dim=32,
+        topk=193,
+        index_block_size=1,
+        window_size=3,
+    )
+    monkeypatch.setattr(triton, "_choose_splits", lambda *args: splits)
+    # Keep the same block IDs as rows move; their logical pages depend on the current owner.
+    topk = inputs["indices"].shape[-1]
+    inputs["indices"].copy_(torch.arange(topk, device="cuda", dtype=torch.int32))
+    inputs["topk_length"].fill_(topk)
+    offsets = inputs["cu_seqlens_q"]
+    query = inputs["query"]
+    original_query = query.clone()
+    offsets.copy_(cumulative_sequence_offsets([1, 1, 1, 1], device=offsets.device))
+    request = AuxRequest(lse=True)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        paged_sparse_decode(**inputs, return_aux=request)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out, aux = paged_sparse_decode(**inputs, return_aux=request)
+
+    # A poisoned capacity tail must not affect live rows, and new owners can activate it again.
+    for lengths in ([0, 5, 2, 0], [0, 0, 0, 0], [4, 0, 0, 5], [0, 0, 7, 1]):
+        live_rows = sum(lengths)
+        offsets.copy_(cumulative_sequence_offsets(lengths, device=offsets.device))
+        query.copy_(original_query)
+        query[live_rows:].fill_(float("nan"))
+        graph.replay()
+        # Tail output is undefined, so an all-empty replay only needs to complete safely.
+        if live_rows:
+            _assert_reference_result(inputs, out, aux.lse, live_rows=live_rows)
+        else:
+            torch.cuda.synchronize()
+
+
+@requires_cuda
+@pytest.mark.parametrize("sequences", [1, 2, 65])
+def test_small_split_decode_replay_skips_empty_requests(sequences):
+    # Two rows, one KV head: one tile per split. Reassign both rows without recapture.
+    inputs = make_paged_sparse_decode_inputs(
+        [4] * sequences,
+        [2] + [0] * (sequences - 1),
+        heads=1,
+        kv_heads=1,
+        head_dim=16,
+        topk=33,
+        index_block_size=1,
+    )
+    inputs["indices"].fill_(-1)
+    inputs["indices"][:, 0] = 0
+    inputs["topk_length"].fill_(1)
+    offsets = inputs["cu_seqlens_q"]
+    request = AuxRequest(lse=True)
+    paged_sparse_decode(**inputs, return_aux=request)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out, aux = paged_sparse_decode(**inputs, return_aux=request)
+    for owners in ([sequences - 1], [0, sequences - 1], [sequences - 1] * 2):
+        lengths = [owners.count(i) for i in range(sequences)]
+        offsets.copy_(cumulative_sequence_offsets(lengths, device=offsets.device))
+        graph.replay()
+        _assert_reference_result(inputs, out, aux.lse, live_rows=len(owners))
+
+
+@requires_cuda
 @pytest.mark.parametrize("topk", [512, 1024, 2048])
 def test_compiled_calls_reuse_kernels(triton_compiles, topk):
     """Changing runtime sizes must reuse producer kernels within each tile configuration."""
     compiled = torch.compile(paged_sparse_decode, fullgraph=True, dynamic=True)
-    # Cross both tile-configuration boundaries and Triton's usual integer specialization classes.
-    for rows in (1, 2, 3, 4, 16, 17, 48, 5):
+    # Vary row capacity and request count independently across Triton's specialization classes.
+    for rows, sequences in ((1, 16), (2, 2), (3, 3), (4, 4), (16, 17), (17, 1), (48, 16), (5, 5)):
+        base, extra = divmod(rows, sequences)
         inputs = make_paged_sparse_decode_inputs(
-            [2100 + 7 * i for i in range(rows)], [1] * rows, heads=6, kv_heads=1, topk=topk
+            [2100 + 7 * i for i in range(sequences)],
+            [base + (i < extra) for i in range(sequences)],
+            heads=6,
+            kv_heads=1,
+            topk=topk,
         )
-        out = compiled(**inputs)
-        expected = paged_sparse_decode(**inputs, impl="reference")
-        assert_relative_rms_within(out, expected.double(), f"rows={rows}", max_eps=2.0)
+        out, aux = compiled(**inputs, return_aux=AuxRequest(lse=True))
+        _assert_reference_result(inputs, out, aux.lse)
     # For these large budgets, one/two pairs use 8 warps and three pairs use 4; larger grids
     # share a 2-warp kernel. The 512-block budget needs only two configurations.
     assert triton_compiles["_paged_sparse_decode_kernel"] == (2 if topk == 512 else 3)
@@ -430,6 +519,65 @@ def test_forced_int64_matches_default(name, monkeypatch):
 
 
 @requires_cuda
+def test_compile_with_int64_sequence_count():
+    from attn_gym.sparse.paged_decode.impl import triton
+    from attn_gym.testing.triton_budget import compile_only_for_target
+
+    # Meta tensors give the real launcher a wide request count without allocating the offsets.
+    offsets = torch.empty(2**31 + 1, device="meta", dtype=torch.int32)
+    used = offsets[1:]
+    query = torch.empty((1, 1, 16), device="meta", dtype=torch.bfloat16)
+    cache = query.unsqueeze(0)
+    props = torch.cuda.get_device_properties()
+    with compile_only_for_target(
+        (props.major, props.minor), props.shared_memory_per_block_optin
+    ) as launches:
+        triton.paged_sparse_decode(
+            query,
+            cache,
+            cache,
+            used[:, None],
+            used[:1, None],
+            offsets,
+            used,
+            None,
+            None,
+            None,
+            None,
+            None,
+            1,
+            0,
+            1.0,
+            return_lse=False,
+        )
+    assert launches
+
+
+@requires_cuda
+@pytest.mark.skipif(
+    os.environ.get("ATTN_GYM_RUN_LARGE_DECODE_TESTS") != "1",
+    reason="set ATTN_GYM_RUN_LARGE_DECODE_TESTS=1 for the 8 GiB request-offset test",
+)
+def test_last_request_across_int32_sequence_bound():
+    if torch.cuda.mem_get_info()[0] < 10 * 2**30:
+        pytest.skip("wide request-offset test needs 8 GiB plus headroom")
+    offsets = torch.zeros(2**31 + 2, device="cuda", dtype=torch.int32)
+    offsets[-1] = 1
+    query = torch.zeros((2, 1, 16), device="cuda", dtype=torch.bfloat16)
+    cache = torch.ones_like(query).unsqueeze(1)
+    cache[0] = -1
+    indices = offsets.new_zeros((2, 1))
+    for sequences in (2**31 - 1, 2**31, 2**31 + 1):
+        cu_q = offsets[-(sequences + 1) :]
+        # Only the last request owns a query, has a key, and maps to physical page 1.
+        used = cu_q[1:]
+        kv = PagedKV(cache, cache, used[:, None])
+        out = paged_sparse_decode(query, kv, indices, cu_q, used)
+        # Row 1 is the inactive capacity tail; its output is unspecified.
+        torch.testing.assert_close(out[0], cache[1, 0], rtol=0, atol=0)
+
+
+@requires_cuda
 def test_cache_offsets_beyond_int32():
     """Keep correct and wrapped addresses allocated, with a sentinel to expose int32 overflow."""
     if torch.cuda.mem_get_info()[0] < 10 * 2**30:
@@ -469,7 +617,6 @@ def test_shared_window_start_near_int32_max():
         "indices": torch.zeros((1, 1), device="cuda", dtype=torch.int32),
         "cu_seqlens_q": torch.tensor([0, 1], device="cuda", dtype=torch.int32),
         "seqused_k": torch.tensor([seqused], device="cuda", dtype=torch.int32),
-        "max_seqlen_q": 1,
         "index_block_size": index_block_size,
     }
     # The aligned, size-zero window contributes nothing, so block id 0 supplies all three keys.
@@ -530,7 +677,6 @@ def test_opcheck(dtype, permuted, return_lse):
             None,
             None,
             None,
-            inputs["max_seqlen_q"],
             inputs["index_block_size"],
             inputs["window_size"],
             query.shape[-1] ** -0.5,

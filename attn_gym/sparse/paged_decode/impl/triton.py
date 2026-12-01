@@ -1,9 +1,7 @@
 """Paged sparse decode without materializing expanded entries or physical addresses.
 
-The producer grid is ``(num_sequences, max_seqlen_q * kv_heads, num_splits)``. Its middle axis
-packs ``query_within_sequence * kv_heads + kv_head``. Each program serves one query row and one
-KV head's consecutive query-head group. Programs beyond a sequence's query count read metadata
-but write no results.
+The producer grid is ``(packed_row_capacity, kv_heads, num_splits)``. A program finds its row's
+request from the device-resident query offsets and serves one KV head's query-head group.
 
 A row's key tiles are ordered sparse first, window second. Split ``s`` takes tiles
 ``s, s + num_splits, ...``. Sparse columns expand block ids into logical entries; window columns
@@ -28,7 +26,12 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
-from attn_gym._backends.triton.utils import offset_strides, ptr_offset, requires_int64_offsets
+from attn_gym._backends.triton.utils import (
+    _document_ids,
+    offset_strides,
+    ptr_offset,
+    requires_int64_offsets,
+)
 
 # log2(e) and ln(2) stay literals: Triton rechecks every module global a kernel reads on each
 # launch, and reading the shared LOG2_E/LN_2 constexprs added about 5 us of host time per call
@@ -129,6 +132,7 @@ def _natural_lse(m, l):
 @triton.jit(
     do_not_specialize=[
         "num_rows",
+        "num_sequences",
         "num_splits",
         "topk",
         "stride_table",
@@ -156,6 +160,7 @@ def _paged_sparse_decode_kernel(
     PartialOut,
     PartialStats,
     num_rows,
+    num_sequences,
     num_splits,
     stride_q_row,
     stride_q_head,
@@ -192,7 +197,6 @@ def _paged_sparse_decode_kernel(
     HEAD_DIM: tl.constexpr,
     HEAD_DIM_V: tl.constexpr,
     NUM_HEADS: tl.constexpr,
-    KV_HEADS: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     K_ROWS: tl.constexpr,
@@ -200,21 +204,23 @@ def _paged_sparse_decode_kernel(
     USE_PDL: tl.constexpr,
     USE_INT64_OFFSETS: tl.constexpr,
 ):
-    # A sequence-based grid avoids searching cu_seqlens_q to map a packed row to its sequence.
-    sequence = tl.program_id(0)
-    query = tl.program_id(1) // KV_HEADS
-    kv_head = tl.program_id(1) % KV_HEADS
+    row = tl.program_id(0)
+    kv_head = tl.program_id(1)
     split = tl.program_id(2)
     if USE_PDL:
         tl.extra.cuda.gdc_launch_dependents()
 
+    # One-token decode commonly puts row r in request r. Verify its bounds on the
+    # device: equal row and request capacities alone do not establish ownership.
+    sequence = tl.minimum(row, num_sequences - 1)
     query_start = tl.load(CuQ + sequence)
     query_end = tl.load(CuQ + sequence + 1)
-    row = query_start + query
-    position = tl.load(SeqUsed + sequence) - (query_end - row)
-    has_row = row < query_end
+    if (row < query_start) | (row >= query_end):
+        sequence = _document_ids(CuQ, row, num_sequences, USE_INT64_OFFSETS)
+        query_end = tl.load(CuQ + sequence + 1, mask=sequence < num_sequences, other=0)
+    has_row = sequence < num_sequences
+    position = tl.load(SeqUsed + sequence, mask=has_row, other=0) - (query_end - row)
     active = has_row & (position >= 0)
-    row = tl.where(has_row, row, 0)
     if USE_INT64_OFFSETS:
         table_width = table_width.to(tl.int64)
         wtable_width = wtable_width.to(tl.int64)
@@ -226,7 +232,9 @@ def _paged_sparse_decode_kernel(
     window_end = tl.minimum(position + 1, wtable_width * WINDOW_PAGE_SIZE)
     num_window = tl.where(active, tl.maximum(window_end - window_start, 0), 0)
     if HAS_TOPK_LENGTH:
-        num_blocks = tl.minimum(tl.maximum(tl.load(TopkLength + row), 0), topk)
+        num_blocks = tl.minimum(
+            tl.maximum(tl.load(TopkLength + row, mask=has_row, other=0), 0), topk
+        )
     else:
         num_blocks = topk
     if USE_INT64_OFFSETS:
@@ -242,8 +250,7 @@ def _paged_sparse_decode_kernel(
     if USE_INT64_OFFSETS:
         heads = heads.to(tl.int64)
         kv_head = kv_head.to(tl.int64)
-    # Padded query slots may read metadata, but must not load Q or write outputs/partials.
-    head_mask = (heads < GROUP) & has_row
+    head_mask = heads < GROUP
     first_head = kv_head * GROUP
     dims = tl.arange(0, HEAD_DIM)
     q = tl.load(
@@ -251,7 +258,7 @@ def _paged_sparse_decode_kernel(
         + row.to(tl.int64) * stride_q_row
         + (first_head + heads[:, None]) * stride_q_head
         + dims[None, :],
-        mask=head_mask[:, None],
+        mask=head_mask[:, None] & has_row,
         other=0.0,
     )
 
@@ -556,7 +563,6 @@ def paged_sparse_decode(
     window_value_cache: Tensor | None,
     window_block_table: Tensor | None,
     attention_sink: Tensor | None,
-    max_seqlen_q: int,
     index_block_size: int,
     window_size: int,
     scale: float,
@@ -635,7 +641,7 @@ def paged_sparse_decode(
     sink_arg = attention_sink if attention_sink is not None else query
     lse_arg = lse if lse is not None else out
 
-    _paged_sparse_decode_kernel[(seqused_k.shape[0], max_seqlen_q * kv_heads, num_splits)](
+    _paged_sparse_decode_kernel[(num_rows, kv_heads, num_splits)](
         query,
         key_cache,
         value_cache,
@@ -653,6 +659,7 @@ def paged_sparse_decode(
         partial_out,
         partial_stats,
         num_rows,
+        seqused_k.shape[0],
         num_splits,
         *query.stride()[:2],
         *key_cache.stride()[:3],
@@ -679,7 +686,6 @@ def paged_sparse_decode(
         HEAD_DIM=head_dim,
         HEAD_DIM_V=head_dim_v,
         NUM_HEADS=num_heads,
-        KV_HEADS=kv_heads,
         BLOCK_M=block_m,
         BLOCK_N=block_n,
         K_ROWS=k_rows,
