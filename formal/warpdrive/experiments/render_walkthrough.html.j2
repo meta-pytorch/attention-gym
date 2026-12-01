@@ -1,0 +1,161 @@
+{#- Page and cell layout for render_walkthrough.py. Output rendering (streams, images,
+    tracebacks, HTML) is inherited from nbconvert's classic template. -#}
+{%- extends 'classic/base.html.j2' -%}
+
+{#- A captioned source or output block; `folded` renders it as a closed disclosure. -#}
+{%- macro panel(kind, label, note, folded) -%}
+{%- if folded %}
+<details class="nb-{{ kind }}">
+<summary class="nb-caption"><span class="nb-prompt">{{ label }}</span><span class="nb-note">{{ note }}</span></summary>
+{{ caller() }}
+</details>
+{%- else %}
+<div class="nb-{{ kind }}">
+<div class="nb-caption"><span class="nb-prompt">{{ label }}</span>{% if note %}<span class="nb-note">{{ note }}</span>{% endif %}</div>
+{{ caller() }}
+</div>
+{%- endif %}
+{%- endmacro -%}
+
+{%- macro prompt(direction, cell) -%}
+{{ direction }} [{{ cell.execution_count if cell.execution_count is not none else " " }}]
+{%- endmacro -%}
+
+{%- macro line_count(count) -%}
+{{ count }} line{{ "" if count == 1 else "s" }}
+{%- endmacro -%}
+
+{%- block header -%}
+<!doctype html>
+<html lang="{{ resources.language_code }}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title></title>
+{{ resources.include_css("render_walkthrough.css") }}
+<script>
+try {
+  const saved = localStorage.getItem("walkthrough-theme");
+  if (saved) document.documentElement.dataset.theme = saved;
+} catch (error) {}
+</script>
+</head>
+{%- endblock header -%}
+
+{%- block body_header %}
+<body>
+<a class="skip-link" href="#article">Skip to article</a>
+<header class="masthead">
+<span class="masthead-name">{{ resources.walkthrough.notebook_name | escape_html }}</span>
+<button class="theme-toggle" id="theme-toggle" type="button" hidden></button>
+</header>
+<div class="page">
+<header class="hero">
+<p class="hero-meta">{{ resources.walkthrough.facts | join(" · ") | escape_html }}</p>
+<p class="hero-actions">
+<a class="button" href="{{ resources.walkthrough.download_href }}" download="{{ resources.walkthrough.notebook_name | escape_html }}">Download notebook</a>
+<a href="{{ resources.walkthrough.notebook_href | escape_html }}">{{ resources.walkthrough.notebook_name | escape_html }}</a>
+</p>
+</header>
+<nav class="toc" aria-label="Contents">
+<details open>
+<summary>Contents</summary>
+<ul></ul>
+</details>
+</nav>
+<main id="article">
+<article>
+{%- endblock body_header -%}
+
+{%- block body_footer %}
+</article>
+</main>
+<footer class="colophon">
+<p>Rendered from <a href="{{ resources.walkthrough.notebook_href | escape_html }}">{{ resources.walkthrough.notebook_name | escape_html }}</a>.
+The outputs are the ones saved in the notebook; nothing was run to build this page.</p>
+</footer>
+</div>
+<script>
+(() => {
+  const root = document.documentElement;
+  const toggle = document.getElementById("theme-toggle");
+  const systemDark = matchMedia("(prefers-color-scheme: dark)");
+  const other = () =>
+    (root.dataset.theme || (systemDark.matches ? "dark" : "light")) === "dark" ? "light" : "dark";
+  const label = () => {
+    toggle.textContent = other() === "dark" ? "Dark mode" : "Light mode";
+  };
+  toggle.addEventListener("click", () => {
+    root.dataset.theme = other();
+    try {
+      localStorage.setItem("walkthrough-theme", root.dataset.theme);
+    } catch (error) {}
+    label();
+  });
+  systemDark.addEventListener("change", label);
+  toggle.hidden = false;
+  label();
+
+  const wide = matchMedia("(min-width: 75rem)");
+  const contents = document.querySelector(".toc details");
+  contents.open = wide.matches;
+  wide.addEventListener("change", () => {
+    contents.open = wide.matches;
+  });
+
+  const links = new Map(
+    [...contents.querySelectorAll("a")].map((a) => [a.getAttribute("href").slice(1), a]),
+  );
+  const observer = new IntersectionObserver(
+    (entries) => {
+      const entry = entries.find((e) => e.isIntersecting);
+      if (!entry) return;
+      links.forEach((a) => a.removeAttribute("aria-current"));
+      links.get(entry.target.id).setAttribute("aria-current", "location");
+    },
+    { rootMargin: "0px 0px -70% 0px" },
+  );
+  links.forEach((_, id) => observer.observe(document.getElementById(id)));
+})();
+</script>
+</body>
+{%- endblock body_footer -%}
+
+{%- block footer %}
+</html>
+{% endblock footer -%}
+
+{%- block markdowncell scoped %}
+<div class="nb-prose">
+{{ cell.source | markdown2html | strip_files_prefix }}
+</div>
+{%- endblock markdowncell -%}
+
+{%- block input_group -%}
+{%- set setup = "setup" in cell.metadata.get("tags", []) -%}
+{%- set note = "setup · " ~ line_count(cell.source.splitlines() | length) if setup else "" -%}
+{%- call panel("input", prompt("In", cell), note, setup) %}
+{{ cell.source | highlight_code(metadata=cell.metadata) }}
+{%- endcall -%}
+{%- endblock input_group -%}
+
+{%- block output_group -%}
+{%- set outputs = super() -%}
+{%- set lines = cell.outputs | text_line_count -%}
+{%- call panel("output", prompt("Out", cell), line_count(lines) if lines else "", "collapse-output" in cell.metadata.get("tags", [])) %}
+{{ outputs }}
+{%- endcall -%}
+{%- endblock output_group -%}
+
+{#- Each output is one block under the cell's caption, so it carries no prompt of its own. -#}
+{%- block output_area_prompt -%}{%- endblock output_area_prompt -%}
+
+{#- The page ships no script runtime, so outputs that need one are named instead of run. -#}
+{%- block data_javascript scoped %}
+<p class="nb-omitted">Scripted output omitted from this static page.</p>
+{%- endblock data_javascript -%}
+
+{%- block data_widget_view scoped %}
+<p class="nb-omitted">Interactive widget omitted from this static page.</p>
+{%- endblock data_widget_view -%}

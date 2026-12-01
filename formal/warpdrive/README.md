@@ -1,6 +1,6 @@
 # Kernel contracts for Warpdrive
 
-**Start here: [the executed verification notebook](verified.ipynb).** Follow an actual ring through a valid load, a late load, and a copy of the wrong tile. [Bring your own claim](Extend.md) shows how to specialize a theorem without changing the runtime. The [kernel contract map](KernelContracts.md) covers work assignment, token freshness, publication, safe reuse and progress.
+**Start here: [Warpdrive GEMM Walkthrough](gemm_walkthrough.html) ([run the notebook](gemm_walkthrough.ipynb)).** Follow one real output tile from the TMA load through MMA to the predicated store, and test what it means for both input copies to have completed. The [companion proof walkthrough](verified.html) ([notebook](verified.ipynb)) compares a valid reader, a late load and a copy of the wrong tile. [Bring your own claim](Extend.md) shows how to specialize a theorem without changing the runtime. The [kernel contract map](KernelContracts.md) covers work assignment, token freshness, publication, safe reuse and progress.
 
 **Prove the protocol once; check how each kernel uses it.** A kernel should supply
 its role bindings, control flow, and a conservative account of its actual memory
@@ -19,6 +19,15 @@ the bugs they should rule out, and which have model proofs or emitted-PTX checks
 The [broader proof portfolio](Portfolio.md) collects the multi-reader ring, warp return,
 exclusive ownership, swizzled SMEM aliases, TMEM retirement, bulk stores and straight-line
 liveness. Its JointGemm and FA4 cases separate reusable theorems from artifact-specific evidence.
+
+## Rebuild the reading pages
+
+The HTML files are offline reading copies of the executed notebooks. From the repository root, in a notebook environment with `nbconvert` installed, regenerate them in this order (the GEMM page links to the other output):
+
+```sh
+python -m formal.warpdrive.experiments.render_walkthrough formal/warpdrive/verified.ipynb formal/warpdrive/verified.html
+python -m formal.warpdrive.experiments.render_walkthrough formal/warpdrive/gemm_walkthrough.ipynb formal/warpdrive/gemm_walkthrough.html
+```
 
 ## Run
 
