@@ -28,6 +28,8 @@ from attn_gym.linear.kda.stages import (
 from attn_gym.linear.kda.validation import DEFAULT_INTRA_CHUNK_DTYPES
 from attn_gym.testing.kda import (
     assert_matches_low_precision_reference,
+    assert_rms_matches_low_precision_reference,
+    clone_kda_inputs,
     cumulative_sequence_offsets,
     kda_reference,
     make_kda_test_inputs,
@@ -65,22 +67,28 @@ def backward_pieces(request, monkeypatch) -> int:
 
 
 def _make_inputs(
-    lengths: list[int], *, heads: int, gate_scale: float, seed: int
+    lengths: list[int],
+    *,
+    heads: int,
+    gate_scale: float,
+    seed: int,
+    dtype: torch.dtype = torch.bfloat16,
+    tail_capacity: int = 0,
 ) -> tuple[torch.Tensor, ...]:
     """Public warpdrive operands, a nonzero FP32 entry state, and an output cotangent per token."""
     q, k, value, gate, beta = make_kda_test_inputs(
-        sum(lengths),
+        sum(lengths) + tail_capacity,
         heads=heads,
         seed=seed,
         gate_scale=gate_scale,
         sigmoid_beta=True,
         normalize_qk=True,
-        dtype=torch.bfloat16,
+        dtype=dtype,
     )
     generator = torch.Generator(device="cuda").manual_seed(seed + 1)
     initial_state = torch.randn(len(lengths), heads, D, D, device="cuda", generator=generator)
     d_output = torch.randn(value.shape, device="cuda", generator=generator).to(value.dtype)
-    d_final_state = torch.randn_like(initial_state)
+    d_final_state = torch.randn(initial_state.shape, device="cuda", generator=generator)
     return q, k, value, gate, beta, initial_state, d_output, d_final_state
 
 
@@ -325,6 +333,57 @@ def test_stateful_backward_matches_fp64_reference_including_d_initial_state(
         assert_matches_low_precision_reference(actual_grad, high_grad, low_grad, name)
     # The entry state must actually reach the gradient: a dead state makes the check vacuous.
     assert high[5].abs().max() > 1e-3
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_stateful_backward_ignores_poison_past_terminal_offset(
+    backward_pieces: int, dtype: torch.dtype
+) -> None:
+    """Ragged TMA loads must ignore in-bounds storage past a document's terminal token."""
+    lengths = [1, 0, 257]
+    tokens = sum(lengths)
+    q, k, value, gate, beta, initial_state, d_output, d_final_state = _make_inputs(
+        lengths, heads=1, gate_scale=MILD_GATE, seed=7, dtype=dtype, tail_capacity=15
+    )
+    inputs = (q, k, value, gate, beta)
+    offsets = cumulative_sequence_offsets(lengths)
+
+    # Poison the output cotangent as well as the forward operands. Zero-valued padded
+    # factors do not protect a valid gradient from a NaN cotangent in a TMA tile.
+    for tensor in (*inputs, d_output):
+        tensor[:, tokens:] = torch.nan
+    leaves = clone_kda_inputs((*inputs, initial_state), requires_grad=True)
+    output, final_state = chunk_kda(
+        *leaves,
+        cu_seqlens=offsets,
+        output_final_state=True,
+        kernel_options={"backend": "warpdrive", "exact_recompute": True},
+    )
+    assert final_state is not None
+    grads = torch.autograd.grad((output, final_state), leaves, (d_output, d_final_state))
+    valid_grads = (*[grad[:, :tokens] for grad in grads[:5]], grads[5])
+    torch.testing.assert_close(final_state[1], initial_state[1], atol=0, rtol=0)
+    torch.testing.assert_close(grads[5][1], d_final_state[1], atol=0, rtol=0)
+
+    references = []
+    for precision in (torch.float64, torch.float32):
+        ref_leaves = clone_kda_inputs(
+            (*[tensor[:, :tokens] for tensor in inputs], initial_state),
+            dtype=precision,
+            requires_grad=True,
+        )
+        ref_output, ref_final = kda_reference(*ref_leaves, cu_seqlens=offsets)
+        assert ref_final is not None
+        references.append(
+            torch.autograd.grad(
+                (ref_output, ref_final),
+                ref_leaves,
+                (d_output[:, :tokens].to(precision), d_final_state.to(precision)),
+            )
+        )
+    for name, actual, high, low in zip(GRADIENT_NAMES, valid_grads, *references, strict=True):
+        assert_matches_low_precision_reference(actual, high, low, name, source_dtype=dtype)
+        assert_rms_matches_low_precision_reference(actual, high, low, name, source_dtype=dtype)
 
 
 def _public_gradients(inputs, entry_state, offsets, loss: str, *, compile_fn=None):
