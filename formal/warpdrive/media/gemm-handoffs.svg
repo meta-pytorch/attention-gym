@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 700 224" role="img" aria-labelledby="title desc">
+  <title id="title">Two rings inside one GEMM thread block</title>
+  <desc id="desc">Warp 4 fills three shared-memory stages. Warp 5 consumes the inputs, releases their stage and publishes an accumulator in tensor memory. Warps 0 to 3 consume that accumulator and store D.</desc>
+  <style>
+    svg{--bg:#f4f0e8;--ink:#203428;--muted:#53645b;--green:#486f54;--accent:#935317;--wash:#e8e9df}
+    @media(prefers-color-scheme:dark){svg{--bg:#151715;--ink:#e3e5dd;--muted:#b3bcb1;--green:#a2c3a9;--accent:#ebaf69;--wash:#252c25}}
+    .bg{fill:var(--bg)} .box{fill:var(--wash);stroke:var(--green);stroke-width:1.5}
+    text{fill:var(--ink);font:600 20px 'IBM Plex Sans',system-ui,sans-serif}.label{font:13px 'IBM Plex Mono',monospace;fill:var(--muted)}.note{font:14px 'IBM Plex Sans',system-ui,sans-serif;fill:var(--muted)}
+    .path{fill:none;stroke:var(--green);stroke-width:2}.back{fill:none;stroke:var(--accent);stroke-width:1.5;stroke-dasharray:4 3}.arrow{fill:var(--green)}.return{fill:var(--accent)}
+  </style>
+  <rect width="700" height="224" rx="4" class="bg"/>
+  <g text-anchor="middle">
+    <text x="107" y="35" class="label">WARP 4</text><text x="349" y="35" class="label">WARP 5</text><text x="591" y="35" class="label">WARPS 0–3</text>
+    <rect x="35" y="56" width="144" height="64" rx="5" class="box"/><rect x="277" y="56" width="144" height="64" rx="5" class="box"/><rect x="519" y="56" width="144" height="64" rx="5" class="box"/>
+    <text x="107" y="84">load</text><text x="107" y="106" class="note">A and B via TMA</text>
+    <text x="349" y="84">mma</text><text x="349" y="106" class="note">accumulate in FP32</text>
+    <text x="591" y="84">epilogue</text><text x="591" y="106" class="note">store D in BF16</text>
+    <path d="M180 87 H267 M422 87 H509" class="path"/><path d="m265 82 9 5-9 5z M507 82l9 5-9 5z" class="arrow"/>
+    <text x="227" y="73" class="label">ab FULL</text><text x="470" y="73" class="label">acc FULL</text>
+    <path d="M312 121v24H141v-16 M556 121v24H387v-16" class="back"/><path d="m136 131 5-8 5 8z M382 131l5-8 5 8z" class="return"/>
+    <text x="226" y="166" class="label">ab EMPTY</text><text x="472" y="166" class="label">acc EMPTY</text>
+    <text x="226" y="199" class="note">3 A/B stages in shared memory</text><text x="472" y="199" class="note">1 accumulator stage in tensor memory</text>
+  </g>
+</svg>
