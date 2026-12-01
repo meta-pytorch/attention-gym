@@ -163,13 +163,18 @@ completed blocks must have valid pages. Device metadata values are caller invari
 The fused operation supports FP16/BF16 on SM80+ NVIDIA GPUs, arbitrary nonnegative
 tensor strides, `torch.compile(fullgraph=True)`, and CUDA Graph replay with updated
 query offsets, lengths, positions, and page tables. `impl="reference"` supplies an eager
-CPU/CUDA oracle. On SM100-family GPUs the default combines paged Triton scoring with
-the existing cached CuTe radix selector; other GPUs use Triton selection. Override with
-`kernel_options={"backend": "triton"}` or `{"backend": "cute"}`. Order and ties are
-unspecified unless deterministic algorithms are enabled. No benchmarking occurs in the
-launch path. Scores use at most 32 MiB of per-call scratch, plus an int32 `[tokens, 2]`
-bounds buffer; query slabs reuse that allocation. Candidate capacity
-per sequence is limited to `2**22`.
+CPU/CUDA oracle. The fused indexer has two stages: first score visible cached keys, then
+select Top-K from the FP32 scores. `kernel_options={"backend": "triton"}` uses Triton
+for both stages and covers general strides on SM80+. `{"backend": "cute"}` (the
+SM100-family default) keeps the Warpdrive radix selector. When the compile target, layout and
+workload support Warpdrive scoring, it scores the visible candidates; otherwise Triton does so
+without copying the cache. Dispatch does not benchmark.
+Order and ties are unspecified unless deterministic algorithms are enabled.
+
+A **slab** holds FP32 scores for a batch of packed query rows. Its columns span one request’s
+**candidate capacity**: the block-table width times the page size, including unused slots.
+The selector consumes the slab before the next rows reuse it. Score scratch is capped at
+32 MiB and capacity at `2**22` candidates per request. The CuTe selector also reads row bounds.
 
 ::: attn_gym.sparse.indexer.paged_lightning_indexer
 
