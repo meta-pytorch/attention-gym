@@ -68,6 +68,19 @@ def test_kda_ops_reject_unsupported_geometry(op, invalid):
         OPS[op]("bf16", gate, dim)
 
 
+@needs_cuda
+def test_standalone_compile_rejects_bundle_only_records():
+    operands = {"precision": OperandDtypes("tf32", "bf16"), "beta_dtype": "fp32"}
+    prep = kda_prep.KdaPrep("bf16", "fp32", DIM, 148, shared_factors=True, **operands)
+    prefill = kda_prefill.KdaFactorPrefill(
+        "bf16", "fp32", DIM, 64, 2, False, False, 0, 148, entry_states=True, **operands
+    )
+    with pytest.raises(ValueError, match="shared factors require the KDA forward bundle"):
+        kda_prep.compile_kda_prep(prep)
+    with pytest.raises(ValueError, match="piece entry states require the KDA forward bundle"):
+        kda_prefill.compile_kda_prefill(prefill)
+
+
 def test_kda_bprop_summary_rejects_unsupported_geometry():
     import cutlass
 

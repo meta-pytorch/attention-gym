@@ -23,6 +23,16 @@ rows past the sequence end carry no gate increment and zero Q / K / beta)::
 32-byte-swizzled 16-bit operands, or 256 words for K-major TF32. ``diag`` is FP32 with shape
 ``[row, head, d_k]``. Each record uses row ``batch_start // 16 + batch + chunk``.
 
+``shared_factors=True`` (BF16 io, ``tf32+bf16`` operands) instead writes the two factors of ``t``
+and ``a`` that every value tile shares, for the factor-fed prefill (``kda_prefill``)::
+
+    factors[row, head, :128] = (I + L)^-1                (beta not applied)
+    factors[row, head, 128:] = lower(q_decay K_inv^T)
+
+each a 32-byte-swizzled BF16 16 x 16 tile (``FACTOR_RECORD_WORDS`` int32 words per row and
+head) written with generic stores. That mode has no ``k_decay`` / ``q_decay`` / ``t`` / ``diag``
+records and no K restore, inverse_beta or record SMEM tiles.
+
 Work: the row table ``rows[r] = (chunk, batch, batch_start, batch_end)`` and ``row_count[0]``
 come from the caller (``work_tables`` in the launch bundle, ``prep_rows``
 standalone); items ``r * heads + head`` split into contiguous blocks, one per CTA, with the
@@ -38,6 +48,9 @@ Q / K / gate TMA loads is managed on its consumer side, and warp 0 drives its pr
 (a TMA side binds a single-warp role, and a role cannot hold both ends of a channel)::
 
     compute warp 0 (raw producer) --raw: 2 x Q,K,Gate (TMA)--> compute (all four warps)
+
+Under ``shared_factors`` warp 0 stores (I + L)^-1, warp 2 the A factor, warps 1 and 3 share only
+phase 1, and the warps sync three times per item.
 """
 
 import itertools
@@ -76,6 +89,8 @@ from .contract import tma_divisibility
 from .kda_common import (
     B_T,
     CUTE_DTYPES,
+    FACTOR_RECORD_WORDS,
+    INTRA_CHUNK_DTYPES,
     TORCH_NAMES,
     OperandDtypes,
     a_record_words,
@@ -135,17 +150,18 @@ class KdaPrepParams:
     q_load: RaggedTma  # (token, dim, head) loads, zero past each sequence end
     k_load: RaggedTma
     g_load: RaggedTma
-    tma_kd: cute.CopyAtom  # record stores
-    tma_qd: cute.CopyAtom
-    tma_t: cute.CopyAtom
-    mKdecay: cute.Tensor  # TMA store views (16, d_k, head, row)
-    mQdecay: cute.Tensor
-    mT: cute.Tensor
+    # The record stores and SMEM tiles that shared factors drop are None in that mode.
+    tma_kd: cute.CopyAtom | None  # record stores
+    tma_qd: cute.CopyAtom | None
+    tma_t: cute.CopyAtom | None
+    mKdecay: cute.Tensor | None  # TMA store views (16, d_k, head, row)
+    mQdecay: cute.Tensor | None
+    mT: cute.Tensor | None
     box_io: cute.ComposedLayout  # one 16 x 64 16-bit swizzled box
     box_g: cute.ComposedLayout  # one 16 x 128-byte gate box
     beta: cute.Tensor  # (token, head)
-    a: cute.Tensor  # (row, head, a_record_words) int32
-    diag: cute.Tensor  # (row, head, d_k) fp32
+    a: cute.Tensor  # (row, head, a_record_words or FACTOR_RECORD_WORDS) int32
+    diag: cute.Tensor | None  # (row, head, d_k) fp32
     rows: cute.Tensor  # (row, 4) row table
     row_count: cute.Tensor  # (1,)
     heads: cute.FastDivmodDivisorV2
@@ -157,15 +173,15 @@ class KdaPrepParams:
     s_g: Int32
     s_ex: Int32
     s_kinv: Int32  # fp32 (tf32) under tf32 decay products
-    s_krestore: Int32
-    s_inter: Int32
-    s_inter32: Int32  # fp32 row-major inverse_beta under tf32 solve operands
+    s_krestore: Int32 | None
+    s_inter: Int32 | None
+    s_inter32: Int32 | None  # fp32 row-major inverse_beta under tf32 solve operands
     s_beta: Int32
-    s_kdecay: Int32
-    s_qdecay: Int32
-    s_t: Int32
-    s_kdecay32: Int32  # tf32 decay products only: tf32 copies of K_decay / Q_decay
-    s_qdecay32: Int32
+    s_kdecay: Int32 | None
+    s_qdecay: Int32 | None
+    s_t: Int32 | None
+    s_kdecay32: Int32 | None  # tf32 decay products only: tf32 copies of K_decay / Q_decay
+    s_qdecay32: Int32 | None
 
 
 class KdaPrep(WarpSpecialized):
@@ -173,7 +189,9 @@ class KdaPrep(WarpSpecialized):
     any float dtype (its loads follow the traced tensor). ``num_sm`` sizes the grid.
     ``fastmath=False`` exponentiates the gates with the non-flushing ``exp2`` and reciprocal.
     Build KK and A with the decay dtype; use the solve dtype for the inverse and the ``a``
-    record. The ``t`` record feeds the state update and stays in the input dtype."""
+    record. The ``t`` record feeds the state update and stays in the input dtype.
+    ``shared_factors`` writes the factor records instead (module docstring); it requires bf16
+    io and ``tf32+bf16`` operands."""
 
     def __init__(
         self,
@@ -185,7 +203,12 @@ class KdaPrep(WarpSpecialized):
         *,
         precision: OperandDtypes,
         beta_dtype: str | None = None,
+        shared_factors: bool = False,
     ):
+        if shared_factors and (io != "bf16" or precision != INTRA_CHUNK_DTYPES["tf32+bf16"]):
+            raise ValueError(
+                f"shared factors serve bf16 io with tf32+bf16 operands, got {io} {precision}"
+            )
         if d_k not in HEAD_DIMS:
             raise ValueError(f"the KDA prep serves d_k in {HEAD_DIMS}, got {d_k}")
         if gate not in ("fp32", io):
@@ -193,6 +216,7 @@ class KdaPrep(WarpSpecialized):
         check_operand_dtypes(io, precision)
         self.io, self.gate, self.d_k, self.num_sm = io, gate, d_k, num_sm
         self.fastmath = fastmath
+        self.shared_factors = shared_factors
         self.precision = precision
         self.solve_type = solve_type(precision)
         self.tf32_solve = precision.solve_dtype == "tf32"
@@ -217,14 +241,17 @@ class KdaPrep(WarpSpecialized):
         if gate != "fp32":
             buf["Exchange"] = plan.buffer("Exchange", f32, align=1024)
         buf["Kinv"] = plan.buffer("Kinv", self.decay_t, align=1024)
-        buf["Krestore"] = plan.buffer("Krestore", io_t, align=1024)
-        buf["Inter"] = plan.buffer("Inter", io_t, align=1024)
-        if self.tf32_solve:  # the a record's operand
-            buf["Inter32"] = plan.buffer("Inter32", Float32, align=1024)
-        buf["Beta"] = plan.buffer("Beta", f32, align=128)
-        buf["Kdecay"] = plan.buffer("Kdecay", io_t, align=1024)
-        buf["Qdecay"] = plan.buffer("Qdecay", io_t, align=1024)
-        buf["T"] = plan.buffer("T", io_t, align=1024)
+        if shared_factors:  # no K restore, inverse_beta or record tiles
+            buf["Beta"] = plan.buffer("Beta", f32, align=128)
+        else:
+            buf["Krestore"] = plan.buffer("Krestore", io_t, align=1024)
+            buf["Inter"] = plan.buffer("Inter", io_t, align=1024)
+            if self.tf32_solve:  # the a record's operand
+                buf["Inter32"] = plan.buffer("Inter32", Float32, align=1024)
+            buf["Beta"] = plan.buffer("Beta", f32, align=128)
+            buf["Kdecay"] = plan.buffer("Kdecay", io_t, align=1024)
+            buf["Qdecay"] = plan.buffer("Qdecay", io_t, align=1024)
+            buf["T"] = plan.buffer("T", io_t, align=1024)
         if self.tf32_decay:
             for name in ("Kdecay32", "Qdecay32"):
                 buf[name] = plan.buffer(name, f32, align=1024)
@@ -252,7 +279,8 @@ class KdaPrep(WarpSpecialized):
         return tma_slot_rows(3, B_T, heads)
 
     def get_name(self) -> str:
-        name = f"wd_kda_prep_{self.io}_g{self.gate}_k{self.d_k}_sm{self.num_sm}"
+        kind = "prep_factors" if self.shared_factors else "prep"
+        name = f"wd_kda_{kind}_{self.io}_g{self.gate}_k{self.d_k}_sm{self.num_sm}"
         name += precision_suffix(self.io, self.precision)
         return name if self.fastmath else f"{name}_nofm"
 
@@ -426,11 +454,11 @@ class KdaPrep(WarpSpecialized):
             inverse_idx,
             ki_offs,
             kd_offs,
-            [
+            [  # the t fragments
                 opaque_i32(
                     (n // 4) * (B_T * 64) + a_row * 64 + swz128(a_row, (n % 4) * 16 + a_col)
                 )
-                for n in range(d_k // 16)
+                for n in range(0 if self.shared_factors else d_k // 16)
             ],
         )
         n_done = Int32(0)  # items (raw epochs) this CTA has consumed
@@ -444,7 +472,11 @@ class KdaPrep(WarpSpecialized):
                 raw = self.item_body(params, raw, begin, j, n_items, n_done + j, geo)
             n_done += n_items
             work.advance()
-        if warp == 1:
+        if cutlass.const_expr(self.shared_factors):
+            # The factor-fed prefill TMA-loads the generic factor stores.
+            cute.arch.fence_proxy("async.global")
+            self.item_sync.sync()
+        elif warp == 1:
             bulk_wait_group(0, read=True)
         cute.arch.griddepcontrol_launch_dependents()
         return raw, work
@@ -474,7 +506,6 @@ class KdaPrep(WarpSpecialized):
         channel_rows = d_k // 4
         store_rows = B_T * channel_rows // 32
         store_row_base = (lane // channel_rows) * store_rows
-        t_groups = d_k // 16
         row_lo = lane // 4
         row_hi = row_lo + 8
         col_pair = 2 * (lane % 4)
@@ -533,14 +564,17 @@ class KdaPrep(WarpSpecialized):
                 value = g[row_off]
                 idx = prefix_offsets[row_off % 8] + row_off * 32
             sts_f32(s_ex + 4 * idx, value)
-        if warp == 1:  # the previous item's record stores have read the record tiles
-            bulk_wait_group(0, read=True)
+        records = not self.shared_factors
+        if cutlass.const_expr(records):  # noqa: SIM102 (static, then dynamic)
+            if warp == 1:  # the previous item's record stores have read the record tiles
+                bulk_wait_group(0, read=True)
         # Publishes the exchange rows; orders the previous item's record TMA reads before this
         # item's record stores.
         self.item_sync.sync()
 
         # ---- diag record: exp2(g[15, d]) per key channel ------------------------------------
-        params.diag[tile_row, head, channel] = g[B_T - 1]
+        if cutlass.const_expr(records):
+            params.diag[tile_row, head, channel] = g[B_T - 1]
 
         # ---- raw Q / K rows (zeroed past the sequence end), exp2(g) of the row ---------------
         qk_stage = rh.index * (d_k * B_T * 2)
@@ -582,7 +616,7 @@ class KdaPrep(WarpSpecialized):
         for half in cutlass.range_constexpr(dk_halves):
             dim_base = half * 64 + lane_in_row * 8
             exp_last = []
-            for grp in cutlass.range_constexpr(2):
+            for grp in cutlass.range_constexpr(2 if records else 0):
                 f_dim = dim_base + grp * 4
                 f_seg = f_dim // 32
                 idx = (
@@ -598,7 +632,8 @@ class KdaPrep(WarpSpecialized):
             for p in cutlass.range_constexpr(4):
                 r0 = half * 8 + 2 * p
                 kd0, kd1 = fmul2(raw_k[r0], raw_k[r0 + 1], exp_g[r0], exp_g[r0 + 1])
-                kd_pack.append(fp32_to_fp16(kd0, kd1, dtype=io))
+                if cutlass.const_expr(records):
+                    kd_pack.append(fp32_to_fp16(kd0, kd1, dtype=io))
                 inv0 = cute.math.rcp(exp_g[r0], approx=True, ftz=self.fastmath)
                 inv1 = cute.math.rcp(exp_g[r0 + 1], approx=True, ftz=self.fastmath)
                 ki0, ki1 = fmul2(raw_k[r0], raw_k[r0 + 1], inv0, inv1)
@@ -607,15 +642,17 @@ class KdaPrep(WarpSpecialized):
                     ki32 += [ki0, ki1]
                 else:
                     ki_pack.append(fp32_to_fp16(ki0, ki1, dtype=io))
-                kr0, kr1 = fmul2(ki0, ki1, exp_last[2 * p], exp_last[2 * p + 1])
-                kr_pack.append(fp32_to_fp16(kr0, kr1, dtype=io))
+                if cutlass.const_expr(records):
+                    kr0, kr1 = fmul2(ki0, ki1, exp_last[2 * p], exp_last[2 * p + 1])
+                    kr_pack.append(fp32_to_fp16(kr0, kr1, dtype=io))
             off = 2 * box128(decay_row, dim_base)
             if cutlass.const_expr(self.tf32_decay):
                 sts_tf32x8(params.s_kinv, decay_row, dim_base, ki32, d_k)
                 sts_tf32x8(params.s_kdecay32, decay_row, dim_base, kd32, d_k)
             else:
                 st_shared_v4(params.s_kinv + off, ki_pack)
-            st_shared_v4(params.s_kdecay + off, kd_pack)
+            if cutlass.const_expr(records):
+                st_shared_v4(params.s_kdecay + off, kd_pack)
 
         # ---- Q decay, K restore --------------------------------------------------------------
         for half in cutlass.range_constexpr(dk_halves):
@@ -624,14 +661,16 @@ class KdaPrep(WarpSpecialized):
             for p in cutlass.range_constexpr(4):
                 r0 = half * 8 + 2 * p
                 qd0, qd1 = fmul2(raw_q[r0], raw_q[r0 + 1], exp_g[r0], exp_g[r0 + 1])
-                qd_pack.append(fp32_to_fp16(qd0, qd1, dtype=io))
                 qd32 += [qd0, qd1]
-            st_shared_v4(
-                params.s_qdecay + 2 * box128(decay_row, half * 64 + lane_in_row * 8), qd_pack
-            )
+                if cutlass.const_expr(records):
+                    qd_pack.append(fp32_to_fp16(qd0, qd1, dtype=io))
+            if cutlass.const_expr(records):
+                st_shared_v4(
+                    params.s_qdecay + 2 * box128(decay_row, half * 64 + lane_in_row * 8), qd_pack
+                )
             if cutlass.const_expr(self.tf32_decay):
                 sts_tf32x8(params.s_qdecay32, decay_row, half * 64 + lane_in_row * 8, qd32, d_k)
-        for half in cutlass.range_constexpr(dk_halves):
+        for half in cutlass.range_constexpr(dk_halves if records else 0):
             off = 2 * box128(decay_row, half * 64 + lane_in_row * 8)
             st_shared_v4(params.s_krestore + off, kr_pack[4 * half : 4 * half + 4])
 
@@ -663,15 +702,20 @@ class KdaPrep(WarpSpecialized):
                 bs = beta_hi if cutlass.const_expr(p % 2 == 1) else beta_lo
                 l_regs[2 * p], l_regs[2 * p + 1] = fmul2(l_regs[2 * p], l_regs[2 * p + 1], bs, bs)
             inv = invert_solve(l_regs, lane, self.solve_type)
-            for p in cutlass.range_constexpr(4):
-                cc = (p // 2) * 8 + col_pair
-                beta_c0 = lds_f32(params.s_beta + 4 * cc)
-                beta_c1 = lds_f32(params.s_beta + 4 * (cc + 1))
-                inv[2 * p], inv[2 * p + 1] = fmul2(inv[2 * p], inv[2 * p + 1], beta_c0, beta_c1)
-            stmatrix(
-                params.s_inter + 2 * inverse_idx,
-                [fp32_to_fp16(inv[2 * i], inv[2 * i + 1], dtype=io) for i in range(4)],
-            )
+            if cutlass.const_expr(self.shared_factors):
+                self.store_factor(params, inv, lane, head, tile_row, 0)
+            else:
+                for p in cutlass.range_constexpr(4):
+                    cc = (p // 2) * 8 + col_pair
+                    beta_c0 = lds_f32(params.s_beta + 4 * cc)
+                    beta_c1 = lds_f32(params.s_beta + 4 * (cc + 1))
+                    inv[2 * p], inv[2 * p + 1] = fmul2(
+                        inv[2 * p], inv[2 * p + 1], beta_c0, beta_c1
+                    )
+                stmatrix(
+                    params.s_inter + 2 * inverse_idx,
+                    [fp32_to_fp16(inv[2 * i], inv[2 * i + 1], dtype=io) for i in range(4)],
+                )
             if cutlass.const_expr(self.tf32_solve):  # the a record's operand, row-major fp32
                 for p in cutlass.range_constexpr(4):
                     rr = row_hi if cutlass.const_expr(p % 2 == 1) else row_lo
@@ -693,6 +737,37 @@ class KdaPrep(WarpSpecialized):
                 rr = row_hi if cutlass.const_expr(i % 4 >= 2) else row_lo
                 cc = (i // 4) * 8 + col_pair + (i % 2)
                 a_acc[i] = a_acc[i] if rr >= cc else Float32(0.0)
+            if cutlass.const_expr(self.shared_factors):
+                self.store_factor(params, a_acc, lane, head, tile_row, FACTOR_RECORD_WORDS // 2)
+
+        if cutlass.const_expr(self.shared_factors):
+            # K_inv / K_decay / Q_decay / beta reads are done before the next item rewrites them.
+            self.item_sync.sync()
+        else:
+            self.finish_records(params, a_acc, lane, warp, inverse_idx, t_offs, head, tile_row)
+        return raw
+
+    @cute.jit
+    def store_factor(self, params: KdaPrepParams, acc, lane, head, tile_row, first_word):
+        """Pack a 16 x 16 accumulator at ``first_word`` in the swizzled 16-bit solve layout."""
+        row_lo = lane // 4
+        col_pair = 2 * (lane % 4)
+        for p in cutlass.range_constexpr(4):
+            rr = row_lo + (8 if p % 2 == 1 else 0)
+            cc = (p // 2) * 8 + col_pair
+            word = (rr * B_T + swz32(rr, cc)) // 2
+            params.a[tile_row, head, first_word + word] = fp32_to_fp16(
+                acc[2 * p], acc[2 * p + 1], dtype=self.solve_type
+            )
+
+    @cute.jit
+    def finish_records(
+        self, params: KdaPrepParams, a_acc, lane, warp, inverse_idx, t_offs, head, tile_row
+    ):
+        """Phase 2 after KK and A: warps 1 and 3 form t, warp 2 the a record, warp 1 stores the
+        record tiles."""
+        io = self.io_dtype
+        t_groups = self.d_k // 16
 
         # ---- phase 2, warps 1 and 3: K restore fragments, transposed -----------------------
         kr_b = [Int32(0) for _ in range(4 * (t_groups // 2))]
@@ -727,13 +802,7 @@ class KdaPrep(WarpSpecialized):
                     N=16,
                     dtype=solve,
                 )
-                for p in cutlass.range_constexpr(4):
-                    rr = row_hi if cutlass.const_expr(p % 2 == 1) else row_lo
-                    cc = (p // 2) * 8 + col_pair
-                    word = (rr * B_T + swz32(rr, cc)) // 2
-                    params.a[tile_row, head, word] = fp32_to_fp16(
-                        a_rec[2 * p], a_rec[2 * p + 1], dtype=solve
-                    )
+                self.store_factor(params, a_rec, lane, head, tile_row, 0)
 
         # ---- warps 1 and 3: t = inverse_beta^T @ K restore, key halves ----------------------
         for half in cutlass.range_constexpr(2):
@@ -755,7 +824,6 @@ class KdaPrep(WarpSpecialized):
         self.item_sync.sync()
         if warp == 1:
             self.store_records(params, head, tile_row)
-        return raw
 
     @cute.jit
     def store_a_tf32(self, params, a_acc, lane, head, tile_row):
@@ -831,15 +899,15 @@ class KdaPrep(WarpSpecialized):
             s_g=addr["Gate"],
             s_ex=addr["Exchange"] if "Exchange" in addr else addr["Gate"],
             s_kinv=addr["Kinv"],
-            s_krestore=addr["Krestore"],
-            s_inter=addr["Inter"],
-            s_inter32=addr.get("Inter32", addr["Inter"]),
+            s_krestore=addr.get("Krestore"),
+            s_inter=addr.get("Inter"),
+            s_inter32=addr.get("Inter32"),
             s_beta=addr["Beta"],
-            s_kdecay=addr["Kdecay"],
-            s_qdecay=addr["Qdecay"],
-            s_t=addr["T"],
-            s_kdecay32=addr.get("Kdecay32", addr["Kinv"]),
-            s_qdecay32=addr.get("Qdecay32", addr["Kinv"]),
+            s_kdecay=addr.get("Kdecay"),
+            s_qdecay=addr.get("Qdecay"),
+            s_t=addr.get("T"),
+            s_kdecay32=addr.get("Kdecay32"),
+            s_qdecay32=addr.get("Qdecay32"),
         )
         self.run_roles(params)
 
@@ -850,18 +918,24 @@ class KdaPrep(WarpSpecialized):
         k: cute.Tensor,  # (tokens, k heads, d_k)
         gate: cute.Tensor,  # (tokens, heads, d_k) natural-log decay
         beta: cute.Tensor,  # (tokens, heads)
-        k_decay: cute.Tensor,  # (rows, heads, 16, d_k)
-        q_decay: cute.Tensor,
-        t: cute.Tensor,
-        a: cute.Tensor,  # (rows, heads, 128) int32
-        diag: cute.Tensor,  # (rows, heads, d_k) fp32
+        k_decay: cute.Tensor | None,  # (rows, heads, 16, d_k)
+        q_decay: cute.Tensor | None,
+        t: cute.Tensor | None,
+        a: cute.Tensor,  # (rows, heads, a_record_words or FACTOR_RECORD_WORDS) int32
+        diag: cute.Tensor | None,  # (rows, heads, d_k) fp32
         rows: cute.Tensor,  # (rows, 4) int32 row table
         row_count: cute.Tensor,  # (1,) int32 valid rows
         tma_slots: cute.Tensor,  # (>= self.tma_slot_rows(heads), 16) int64
         stream: cuda.CUstream,
     ):
-        """Launch (PDL) on up to ``num_sm * 4`` CTAs; callable from another ``@cute.jit`` host
-        such as a launch bundle, after a kernel that wrote ``rows``/``row_count``."""
+        """Launch (PDL) on up to ``num_sm * ctas_per_sm`` CTAs; callable from another
+        ``@cute.jit`` host such as a launch bundle, after a kernel that wrote
+        ``rows``/``row_count``. Under ``shared_factors`` ``a`` holds the factor records and
+        ``k_decay``, ``q_decay``, ``t`` and ``diag`` are None."""
+        absent = (k_decay is None, q_decay is None, t is None, diag is None)
+        assert absent == (self.shared_factors,) * 4, (
+            "the k_decay / q_decay / t / diag records follow the op's shared_factors"
+        )
         io, gdt = self.io_dtype, self.gate_dtype
         heads = Int32(gate.shape[1])
         box_io = cute.select(
@@ -889,22 +963,23 @@ class KdaPrep(WarpSpecialized):
         q_load = ragged(g2s, q, box_io, 64, 0)
         k_load = ragged(g2s, k, box_io, 64, 1)
         g_load = ragged(g2s, gate, box_g, g_cols, 2)
-        tma_kd, mKdecay = cpasync.make_tiled_tma_atom(s2g, rec(k_decay), box_io, (B_T, 64))
-        tma_qd, mQdecay = cpasync.make_tiled_tma_atom(s2g, rec(q_decay), box_io, (B_T, 64))
-        tma_t, mT = cpasync.make_tiled_tma_atom(s2g, rec(t), box_io, (B_T, 64))
+        tma_kd = tma_qd = tma_t = mKdecay = mQdecay = mT = None
+        if cutlass.const_expr(not self.shared_factors):
+            tma_kd, mKdecay = cpasync.make_tiled_tma_atom(s2g, rec(k_decay), box_io, (B_T, 64))
+            tma_qd, mQdecay = cpasync.make_tiled_tma_atom(s2g, rec(q_decay), box_io, (B_T, 64))
+            tma_t, mT = cpasync.make_tiled_tma_atom(s2g, rec(t), box_io, (B_T, 64))
         tile = self.d_k * B_T
         layouts = {
             "Q": cute.make_layout((tile, RAW_STAGES)),
             "K": cute.make_layout((tile, RAW_STAGES)),
             "Gate": cute.make_layout((tile, RAW_STAGES)),
             "Kinv": cute.make_layout((tile, 1)),
-            "Krestore": cute.make_layout((tile, 1)),
-            "Inter": cute.make_layout((B_T * B_T, 1)),
             "Beta": cute.make_layout((B_T, 1)),
-            "Kdecay": cute.make_layout((tile, 1)),
-            "Qdecay": cute.make_layout((tile, 1)),
-            "T": cute.make_layout((tile, 1)),
         }
+        if cutlass.const_expr(not self.shared_factors):
+            for name in ("Krestore", "Kdecay", "Qdecay", "T"):
+                layouts[name] = cute.make_layout((tile, 1))
+            layouts["Inter"] = cute.make_layout((B_T * B_T, 1))
         if cutlass.const_expr(self.tf32_decay):
             for name in ("Kdecay32", "Qdecay32"):
                 layouts[name] = cute.make_layout((tile, 1))
@@ -913,7 +988,7 @@ class KdaPrep(WarpSpecialized):
         if cutlass.const_expr(self.gate != "fp32"):
             layouts["Exchange"] = cute.make_layout((tile, 1))
         units = cutlass.max(
-            cutlass.min(Int32(self.num_sm * self.ctas_per_sm), Int32(k_decay.shape[0]) * heads), 1
+            cutlass.min(Int32(self.num_sm * self.ctas_per_sm), Int32(a.shape[0]) * heads), 1
         )
         bound = self.work.bind((units, 1, 1))
         self.kernel.set_name_prefix(self.get_name())
@@ -953,11 +1028,11 @@ class KdaPrep(WarpSpecialized):
         k: cute.Tensor,
         gate: cute.Tensor,
         beta: cute.Tensor,
-        k_decay: cute.Tensor,
-        q_decay: cute.Tensor,
-        t: cute.Tensor,
+        k_decay: cute.Tensor | None,
+        q_decay: cute.Tensor | None,
+        t: cute.Tensor | None,
         a: cute.Tensor,
-        diag: cute.Tensor,
+        diag: cute.Tensor | None,
         rows: cute.Tensor,
         row_count: cute.Tensor,
         tma_slots: cute.Tensor,
@@ -996,6 +1071,8 @@ def prep_rows(cu_seqlens: torch.Tensor, capacity: int):
 @jit_cache
 def compile_kda_prep(op: KdaPrep):
     """Compile for dynamic tokens, heads and record rows."""
+    if op.shared_factors:
+        raise ValueError("shared factors require the KDA forward bundle")
     io, i32 = op.io_dtype, cutlass.Int32
     tokens, hq, hk, heads, rows = (cute.sym_int() for _ in range(5))
 
@@ -1060,7 +1137,7 @@ def kda_prep(
         TORCH_NAMES[gate.dtype],
         d_k,
         torch.cuda.get_device_properties(dev).multi_processor_count,
-        precision=operand_dtypes(TORCH_NAMES[q.dtype], intra_chunk_dtypes),
+        precision=precision,
         beta_dtype=TORCH_NAMES[beta.dtype],
     )
     fn = compile_kda_prep(op)

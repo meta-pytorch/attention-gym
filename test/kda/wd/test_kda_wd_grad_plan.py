@@ -1,8 +1,8 @@
 """A differentiated warpdrive KDA forward runs the kernels its backward recomputes.
 
-Small packs share a decay/factor prep pass between the d_v split's two value tiles when the
-forward is inference-only. The backward recomputes the per-tile formulation, which rounds the
-chunk states apart from the shared prep, so a forward that records a graph runs per-tile.
+Small packs can use folded decay/factor records for inference. Training must reproduce the
+per-tile formulation, whether it computes factors inline or shares the exact inverse and score
+tiles between value tiles.
 ``kernel_options["exact_recompute"]`` overrides the inference, for ``chunk_kda`` and for the
 staged handles that context parallelism differentiates inside its own autograd function.
 """
@@ -555,7 +555,7 @@ def test_only_a_recorded_forward_stores_entry_states(monkeypatch) -> None:
 
 
 @pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
-def test_only_inference_forwards_share_the_prep(compiled, monkeypatch) -> None:
+def test_only_inference_forwards_use_folded_prep_by_default(compiled, monkeypatch) -> None:
     """Under grad the forward returns the per-tile bits; under ``no_grad``, ``inference_mode``
     or without inputs that require grad it keeps the shared prep's. ``torch.compile`` decides
     while tracing."""

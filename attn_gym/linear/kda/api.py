@@ -155,8 +155,9 @@ def chunk_kda(
             choices raise on every implementation. See "Operand precision" in ``docs/linear.md``.
             With explicit warpdrive, ``"batch_invariant": True`` keeps each sequence's outputs,
             final state and gradients bitwise independent of its neighbors.
-            ``"exact_recompute"`` (omit to infer it from grad mode) keeps a warpdrive forward
-            off the shared prep that the backward's recompute does not reproduce.
+            ``"exact_recompute": True`` (the default when autograd records the forward) preserves
+            the rounded operands used by warpdrive backward. Exact forwards may share factors,
+            but do not use the folded inference prep.
 
     Returns:
         The output in ``q.dtype`` and either an FP32 final state with one entry

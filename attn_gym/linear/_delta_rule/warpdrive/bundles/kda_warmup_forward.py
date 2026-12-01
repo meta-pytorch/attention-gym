@@ -54,6 +54,7 @@ from ..contract import (
 )
 from ..kda_common import (
     B_T,
+    FACTOR_RECORD_WORDS,
     TORCH_NAMES,
     OperandDtypes,
     a_record_words,
@@ -175,6 +176,7 @@ def warmup_forward_host(
             tma_slots,
             stream,
         )
+    if cutlass.const_expr(prep_k_decay is not None):
         prefill_op.launch(
             v,
             prep_k_decay,
@@ -215,6 +217,7 @@ def warmup_forward_host(
             stream,
             entries=entries,
             checkpoints=checkpoints,
+            factors=prep_a,
         )
 
 
@@ -269,15 +272,15 @@ def _compile_warmup_forward(
     without paged routing, 1 with per-sequence routes and 2 with routes plus the fresh-slot byte
     mask; ``state_align`` is the state rows' byte alignment (``paged_state_align``).
     ``precision`` holds the resolved operand dtypes (``kda_common.operand_dtypes``).
-    ``entry_states`` stores a chain backward's piece entry states (per-tile prefill only)."""
-    if entry_states and (prep or split is not None or paged_state):
-        raise ValueError("only the uncut per-tile prefill stores piece entry states")
+    ``entry_states`` stores a chain backward's piece entry states. When it shares prep, only
+    the inverse and attention tiles are precomputed, so the per-tile recurrence stays exact."""
+    if entry_states and (split is not None or paged_state):
+        raise ValueError("only an uncut, unpaged prefill stores piece entry states")
+    shared_factors = prep and entry_states
     i64 = use_int64_offsets
     io, gate_name = op_dtype_name(io_dtype), op_dtype_name(gate_dtype)
     states = (state_in_dtype is not None, state_out_dtype is not None, paged_state, num_sms)
-    prep_op = None
-    prep_signatures = [None] * 7
-    if prep:
+    if prep and not entry_states:
         if d_v // tiles_per_head != kda_prep_prefill.D_V:
             raise ValueError("the KDA prep prefill runs 64-column value tiles")
         prefill_op = kda_prep_prefill.KdaPrepPrefill(
@@ -288,16 +291,9 @@ def _compile_warmup_forward(
             state_align=state_align,
             solve_dtype=precision.solve_dtype,
         )
-        prep_op = kda_prep.KdaPrep(
-            io,
-            gate_name,
-            d_k,
-            num_sms,
-            fastmath,
-            precision=precision,
-        )
     else:
-        prefill_op = kda_prefill.KdaPrefill(
+        prefill = kda_prefill.KdaFactorPrefill if shared_factors else kda_prefill.KdaPrefill
+        prefill_op = prefill(
             io,
             gate_name,
             d_k,
@@ -310,15 +306,26 @@ def _compile_warmup_forward(
             entry_states=entry_states,
         )
     if prep:
+        prep_op = kda_prep.KdaPrep(
+            io,
+            gate_name,
+            d_k,
+            num_sms,
+            fastmath,
+            precision=precision,
+            shared_factors=shared_factors,
+        )
         prep_signatures = [
-            _dynamic(io_dtype, 4, 128, i64),  # prep_k_decay
-            _dynamic(io_dtype, 4, 128, i64),  # prep_q_decay
-            _dynamic(io_dtype, 4, 128, i64),  # prep_t
-            _dynamic(cutlass.Int32, 3, 16, i64),  # prep_a
-            _dynamic(cutlass.Float32, 3, 16, i64),  # prep_diag
+            # Full prep publishes three decay tiles (k_decay, q_decay, t) and the state diagonal.
+            *(None if shared_factors else _dynamic(io_dtype, 4, 128, i64) for _ in range(3)),
+            _dynamic(cutlass.Int32, 3, 16, i64),  # prep_a: one or two packed solve tiles
+            None if shared_factors else _dynamic(cutlass.Float32, 3, 16, i64),  # prep_diag
             _dynamic(cutlass.Int32, 2, 16, i64),  # prep_rows
             _dynamic(cutlass.Int32, 1, 4, i64),  # prep_row_count
         ]
+    else:
+        prep_op = None
+        prep_signatures = [None] * 7
     static = (
         num_sms,
         d_k,
@@ -435,11 +442,12 @@ def _validate_launch(
     prep_diag,
     prep_rows,
     prep_row_count,
-    a_words,
+    precision,
+    entry_states,
     state_indices,
 ):
     """Check the warmup / uncut forward buffers of one plan (``n_tiles`` = sequences x heads x
-    value tiles; ``a_words`` int32 words per ``a`` record)."""
+    value tiles)."""
     if b_t != B_T:
         raise ValueError(f"the KDA forward runs b_t={B_T} chunks, got {b_t}")
     tokens, heads_out, num_seqs = validate_kda_forward_operands(q, k, v, gate, beta, o, cu_seqlens)
@@ -518,13 +526,27 @@ def _validate_launch(
             q.shape[2],
             (str(q.dtype).removeprefix("torch."),),
         )
-        for name, tensor in (
-            ("prep_k_decay", prep_k_decay),
-            ("prep_q_decay", prep_q_decay),
-            ("prep_t", prep_t),
-        ):
+        if entry_states:
+            if any(t is not None for t in (prep_k_decay, prep_q_decay, prep_t, prep_diag)):
+                raise ValueError("the exact factor prep does not use decay tiles or a diagonal")
+            a_words = FACTOR_RECORD_WORDS
+        else:
+            a_words = a_record_words(precision)
+            for name, tensor in (
+                ("prep_k_decay", prep_k_decay),
+                ("prep_q_decay", prep_q_decay),
+                ("prep_t", prep_t),
+            ):
+                validate_tensor(
+                    name, tensor, (None, heads_out, b_t, dim_k), io, tma=True, min_rows=rows
+                )
             validate_tensor(
-                name, tensor, (None, heads_out, b_t, dim_k), io, tma=True, min_rows=rows
+                "prep_diag",
+                prep_diag,
+                (None, heads_out, dim_k),
+                ("float32",),
+                tma=True,
+                min_rows=rows,
             )
         validate_tensor(
             "prep_a",
@@ -533,9 +555,6 @@ def _validate_launch(
             ("int32",),
             tma=True,
             min_rows=rows,
-        )
-        validate_tensor(
-            "prep_diag", prep_diag, (None, heads_out, dim_k), ("float32",), tma=True, min_rows=rows
         )
         validate_tensor("prep_rows", prep_rows, (None, 4), ("int32",), compact=True, min_rows=rows)
         validate_tensor("prep_row_count", prep_row_count, (None,), ("int32",), align=4, min_rows=1)
@@ -596,7 +615,8 @@ def build_warmup_forward(
     gate exponentials. The requested operand precision selects the kernel variant.
     ``entry_states`` stores the state entering each piece of a ``pieces``-piece chain backward
     (``pieces`` is a launch argument)."""
-    del pieces
+    if entry_states is not None and pieces <= 0:
+        raise ValueError("entry_states require a positive piece count")
     if not log_gate:
         raise ValueError("the warpdrive KDA prefills take natural-log gates")
     if seed_indices is not None or final_indices is not None:
@@ -604,6 +624,7 @@ def build_warmup_forward(
     if int(checkpoint_every_n_tokens) > 0:
         raise ValueError("the warpdrive KDA prefills do not write periodic checkpoints")
     # Attention Gym modification: validate the launch contract before selecting a compiled ABI.
+    precision = operand_dtypes(TORCH_NAMES[q.dtype], intra_chunk_dtypes)
     _validate_launch(
         q=q,
         k=k,
@@ -633,7 +654,8 @@ def build_warmup_forward(
         prep_diag=prep_diag,
         prep_rows=prep_rows,
         prep_row_count=prep_row_count,
-        a_words=a_record_words(operand_dtypes(TORCH_NAMES[q.dtype], intra_chunk_dtypes)),
+        precision=precision,
+        entry_states=entry_states is not None,
         state_indices=state_indices,
     )
     facts = None
@@ -693,7 +715,7 @@ def build_warmup_forward(
         int(tiles_per_head),
         bool(prep),
         use_int64_offsets,
-        operand_dtypes(TORCH_NAMES[q.dtype], intra_chunk_dtypes),
+        precision,
         paged_state,
         bool(fastmath),
         state_align,

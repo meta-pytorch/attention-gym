@@ -784,17 +784,25 @@ backward on the three BF16 shapes. Dashes mean native FP16 is outside this BF16 
 native FP16 included, although its error and speed fall outside the BF16 comparison.
 Backward keeps the output scale outside the rounded query and score tiles and multiplies the
 unscaled state cotangent by the same rounded `K_restore` used in the forward state update.
-The shared-prep forward is an exception for every choice: it folds the inverse and beta into
-records for both the output and state updates. Backward recomputes the per-tile formula and can
-round differently. `kernel_options["exact_recompute"]` chooses between them. Omitted, it is
-inferred from grad mode: a forward that autograd records (`torch.compile` decides while
-tracing) runs per-tile, while `torch.no_grad`, `torch.inference_mode` and inputs without
-`requires_grad` keep the shared prep. Per-tile costs the small packs that would share the prep
-1.1-1.9x forward time and up to 1.3x forward + backward. `True` runs per-tile even without
-autograd; `False` keeps the shared prep under autograd, trading exact gradients for speed.
-`chunk_kda_prepare` infers the option at `prepare`. A caller that differentiates `run` inside
-its own autograd function, where grad mode is off, passes `True` to keep its staged forward
-off the shared prep; `context_parallel_kda` does.
+The inference prep is an exception: it folds the inverse and beta into records used by the
+output and state updates. Backward recomputes the per-tile formula, which can round differently.
+`kernel_options["exact_recompute"]` defaults to whether autograd records the call (`torch.compile`
+decides while tracing). `True` preserves the per-tile arithmetic even without autograd; `False`
+allows the folded inference prep even under autograd. `chunk_kda_prepare` infers this option
+at `prepare`. A caller that differentiates `run` inside its own autograd function, where grad
+mode is off, passes `True` to keep its staged forward off the folded inference prep;
+`context_parallel_kda` does.
+
+An exact forward can share the 16 × 16 inverse and causal score tiles without changing rounding
+order. The measured path uses BF16 `"tf32+bf16"`, FP32 gates, matching head counts and 128-wide
+heads. On eligible uncut forwards that write piece entries, a separate kernel prepares the
+factors before the two value tiles consume them. At 16 heads the temporary costs about 1 KiB
+per packed token; it is not saved for backward. Other exact forwards compute these tiles inline.
+On a GB300 with 16 heads and 8,192 tokens, the prepass cut graph-replayed forward from 280 to
+252 µs for lengths 193/1,023/2,501/4,475, but increased it from 134 to 141 µs for four equal
+sequences. Eager forward took about 25 µs more CPU time to submit on both packs, including
+workspace allocation and launch setup. Graph replay does not repeat that host work.
+
 Forward and backward may also choose their piece-chain plans independently. When an uncut
 forward meets a chain backward, the forward stores its FP32 state at each backward piece start
 (one `[H, V, K]` state per piece, 64 KiB per head: 8 MiB at 1 x 2048 tokens and eight heads)
