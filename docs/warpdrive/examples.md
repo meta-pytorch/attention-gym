@@ -911,6 +911,16 @@ reference for the megakernel backends, not a fast path: the eager activation qua
 the torch step launch-bound, so at ``k`` = 4 it decodes at 26-30 tok/s against 17 tok/s for
 ``--backend torch`` (GB300, low effort, 128 tokens, two prompts, 2026-11-24).
 
+**Serving a coding agent (demo).** ``inkling_megakernel.serve`` puts one conversation behind a
+minimal OpenAI-compatible ``/v1/chat/completions`` endpoint (streaming, tool calls,
+``megakernel-spec``); each turn of an agent's tool loop prefills only the new tool result.
+``pi/run.sh`` starts [pi](https://pi.dev) on it without extensions, skills or context files:
+
+```bash
+gpu-run auto -- python -m attn_gym.warpdrive.examples.inkling_megakernel.serve
+attn_gym/warpdrive/examples/inkling_megakernel/pi/run.sh
+```
+
 ## Shared megakernel package
 
 `examples/megakernel/` holds what the decode megakernels share: the tile geometry, the epoch-tagged

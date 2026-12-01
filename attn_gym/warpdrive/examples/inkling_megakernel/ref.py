@@ -362,11 +362,20 @@ def checkpoint_dir(
     )
 
 
-def chat_prompt_ids(tokenizer, messages: list[dict], reasoning_effort: str | float) -> list[int]:
-    """The token ids of ``messages`` in the checkpoint's chat template, ending where the
-    model's reply starts."""
+def chat_prompt_ids(
+    tokenizer,
+    messages: list[dict],
+    reasoning_effort: str | float,
+    tools: list[dict] | None = None,
+) -> list[int]:
+    """The token ids of ``messages`` in the checkpoint's chat template, which declares
+    ``tools`` (OpenAI function specs), ending where the model's reply starts."""
     text = tokenizer.apply_chat_template(
-        messages, tokenize=False, add_generation_prompt=True, reasoning_effort=reasoning_effort
+        messages,
+        tools=tools,
+        tokenize=False,
+        add_generation_prompt=True,
+        reasoning_effort=reasoning_effort,
     )
     return tokenizer(text, add_special_tokens=False).input_ids
 
