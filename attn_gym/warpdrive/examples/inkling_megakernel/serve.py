@@ -230,14 +230,24 @@ def make_handler(server: Server):
     return Handler
 
 
+MODEL = "thinkingmachines/Inkling-2-Mini"
+# A LoRA of MODEL's attention trained with RL for pi at reasoning effort high.
+PI_ADAPTER = "harness-hub/Inkling-2-Mini-pi-adapted"
+
+
 def main(
-    model: str = "thinkingmachines/Inkling-2-Mini",
+    model: str = MODEL,
     backend: str = "megakernel-spec",
     max_len: int = 524288,  # 96 GiB of target caches: 1M (192 GiB) does not fit a GB200
     port: int = 8765,
+    # A LoRA merged into the attention weights (inkling_megakernel.chat): PI_ADAPTER for MODEL,
+    # none for another model; "" serves the model alone.
+    adapter: str | None = None,
 ):
     quiet_libraries()
-    options = ChatOptions(backend=backend, max_len=max_len)
+    if adapter is None:
+        adapter = PI_ADAPTER if model == MODEL else ""
+    options = ChatOptions(backend=backend, max_len=max_len, adapter=adapter or None)
     server = Server(load_chat(inkling_chat, model, options))
     httpd = HTTPServer(("127.0.0.1", port), make_handler(server))
     print(f"{model} on {backend}: http://127.0.0.1:{port}/v1", file=sys.stderr)  # listening

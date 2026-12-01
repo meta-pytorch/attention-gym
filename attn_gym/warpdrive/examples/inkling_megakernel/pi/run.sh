@@ -5,6 +5,8 @@
 # Unless a server already listens on port 8765 (models.json), it starts one, through gpu-run when
 # available, and stops it when pi exits. Run it from the directory pi should work in; arguments go
 # to pi. The agent's shell gets the repo's .venv first on PATH, so its python has torch.
+# The server merges a pi-adapted LoRA (serve.py --adapter), trained at reasoning effort high, so
+# pi starts at --thinking high.
 #
 # pi's agent directory (sessions, settings) is INKLING_PI_HOME, outside the repo; models.json is
 # copied there on every run. pi needs Node 22 or newer: the first such node among PI_NODE and
@@ -64,4 +66,4 @@ if ! (exec 3<> /dev/tcp/127.0.0.1/$port) 2> /dev/null; then
   done
 fi
 PATH="$repo/.venv/bin:$PATH" "$node" "$pi" --no-extensions -e "$here/tok_s.ts" --no-skills --no-context-files \
-  --no-prompt-templates --no-themes --offline --model inkling/inkling-2-mini --thinking low "$@"
+  --no-prompt-templates --no-themes --offline --model inkling/inkling-2-mini --thinking high "$@"
