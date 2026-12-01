@@ -246,7 +246,20 @@ The caller owns the persistent cache and partial-block state:
 3. Run selection for every query, including when all indexer parameters are frozen.
    The integer selection result is nondifferentiable.
 
-For example, the DeepSeek `compress` function in `examples/sparse/compressed_sparse_attention.py`
+For QSA's nonoverlapping mean-pooled blocks, `paged_indexer_key_update` performs step 2
+and maintains the incomplete block in a per-request raw-key ring. Call it before selection:
+
+```python
+from attn_gym.sparse import paged_indexer_key_update
+
+paged_indexer_key_update(
+    raw_index_keys, index_key_cache, raw_key_ring, candidate_table, ring_table,
+    cu_seqlens_q, seqused_k, norm_weight, rope_cache, compress_ratio=4,
+)
+```
+
+The update applies offset RMSNorm and rotate-half RoPE after pooling. It is not a
+generic compressor. For example, the DeepSeek `compress` function in `examples/sparse/compressed_sparse_attention.py`
 weights projections from the current and previous blocks together. Keeping only the
 incomplete block would lose inputs needed for the next candidate.
 
@@ -302,6 +315,8 @@ recheck the issuing lane, slot and parity if the protocol changes. Other copies 
 load/store drain and fence checks remain active.
 
 ::: attn_gym.sparse.indexer.paged_lightning_indexer
+
+::: attn_gym.sparse.indexer.paged_indexer_key_update
 
 
 ## Gather attention and sparse MLA

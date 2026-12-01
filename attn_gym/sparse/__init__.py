@@ -13,6 +13,7 @@ from .indexer import (
     IndexerKernelOptions,
     PagedIndexerKernelOptions,
     lightning_indexer,
+    paged_indexer_key_update,
     paged_lightning_indexer,
 )
 from .paged_decode import (
@@ -36,6 +37,7 @@ __all__ = [
     "RopePair",
     "gather_attn",
     "lightning_indexer",
+    "paged_indexer_key_update",
     "paged_lightning_indexer",
     "paged_sparse_decode",
 ]
