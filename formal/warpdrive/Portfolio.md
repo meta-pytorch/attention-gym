@@ -3,7 +3,8 @@
 This is the broad first pass. These are proofs about named contracts, not a list
 of kernels certified on hardware. All modules in [Portfolio.lean](Warpdrive/Portfolio.lean)
 are imported by the default Lake build, including their negative controls.
-No production kernel or existing admission policy changes in this pass.
+For the current coverage of each API operation, including the preview fence and scheduler
+fixes prompted by these proofs, see the [primitive contract map](Primitives.md).
 
 ## One example that ties the pieces together
 
