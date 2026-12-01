@@ -25,7 +25,7 @@
             "high": "high",
             "xhigh": "xhigh"
           },
-          "contextWindow": 32768,
+          "contextWindow": 524288,
           "maxTokens": 8192,
           "cost": {
             "input": 0,

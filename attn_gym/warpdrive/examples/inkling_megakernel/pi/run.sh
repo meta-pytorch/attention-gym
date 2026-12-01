@@ -32,8 +32,12 @@ for candidate in "${pis[@]}"; do
     pi="$candidate"
   fi
 done
-if [ -z "$node" ] || [ -z "$pi" ]; then
-  echo "pi needs Node >= 22 and the npm pi: set PI_NODE and PI_BIN" >&2
+if [ -z "$node" ]; then
+  echo "pi needs Node >= 22; PATH has none: set PI_NODE to one" >&2
+  exit 1
+fi
+if [ -z "$pi" ]; then
+  echo "no npm pi (a Node script) on PATH: set PI_BIN to one" >&2
   exit 1
 fi
 

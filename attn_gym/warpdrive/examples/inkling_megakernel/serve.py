@@ -203,7 +203,7 @@ def make_handler(server: Server):
 def main(
     model: str = "thinkingmachines/Inkling-2-Mini",
     backend: str = "megakernel-spec",
-    max_len: int = 32768,
+    max_len: int = 524288,  # 96 GiB of target caches: 1M (192 GiB) does not fit a GB200
     port: int = 8765,
 ):
     quiet_libraries()
