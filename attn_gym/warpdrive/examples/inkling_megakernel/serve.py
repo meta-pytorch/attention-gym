@@ -1,8 +1,8 @@
 """Inkling 2 Mini behind a minimal OpenAI-compatible ``/v1/chat/completions`` endpoint, so a
 coding agent such as pi (``pi/run.sh``) can drive the megakernel decode. A demo for one user.
 
-    gpu-run auto -- python -m attn_gym.warpdrive.examples.inkling_megakernel.serve
-    attn_gym/warpdrive/examples/inkling_megakernel/pi/run.sh
+    attn_gym/warpdrive/examples/inkling_megakernel/pi/run.sh  # starts this server, then pi
+    python -m attn_gym.warpdrive.examples.inkling_megakernel.serve  # the server alone
 
 One conversation's caches stay on the GPU (``megakernel.chat.Chat``): a request extending the
 cached tokens prefills only the new ones, so each turn of an agent's tool loop prefills just the
@@ -209,8 +209,9 @@ def main(
     quiet_libraries()
     options = ChatOptions(backend=backend, max_len=max_len)
     server = Server(load_chat(inkling_chat, model, options))
-    print(f"{model} on {backend}: http://127.0.0.1:{port}/v1", file=sys.stderr)
-    HTTPServer(("127.0.0.1", port), make_handler(server)).serve_forever()
+    httpd = HTTPServer(("127.0.0.1", port), make_handler(server))
+    print(f"{model} on {backend}: http://127.0.0.1:{port}/v1", file=sys.stderr)  # listening
+    httpd.serve_forever()
 
 
 if __name__ == "__main__":

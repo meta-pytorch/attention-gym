@@ -914,10 +914,10 @@ the torch step launch-bound, so at ``k`` = 4 it decodes at 26-30 tok/s against 1
 **Serving a coding agent (demo).** ``inkling_megakernel.serve`` puts one conversation behind a
 minimal OpenAI-compatible ``/v1/chat/completions`` endpoint (streaming, tool calls,
 ``megakernel-spec``); each turn of an agent's tool loop prefills only the new tool result.
-``pi/run.sh`` starts [pi](https://pi.dev) on it without extensions, skills or context files:
+``pi/run.sh`` starts the server (unless one is running) and [pi](https://pi.dev) on it, without
+extensions, skills or context files, in the current directory, and stops the server when pi exits:
 
 ```bash
-gpu-run auto -- python -m attn_gym.warpdrive.examples.inkling_megakernel.serve
 attn_gym/warpdrive/examples/inkling_megakernel/pi/run.sh
 ```
 
