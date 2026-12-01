@@ -566,9 +566,17 @@ def _kda_paged(paged_state: int, tiles_per_head: int, state_dtype=FP32) -> tuple
     )
 
 
-# (bundle module, _compile_warmup_forward arguments[, keyword arguments]): the paged prefill
-# states.
+# (bundle module, _compile_warmup_forward arguments[, keyword arguments])
 BUNDLES = [
+    # Piece entries are supplied by the training bundle, not by the standalone prefill.
+    pytest.param(
+        (
+            "kda_warmup_forward",
+            (None, 152, BF16, FP32, FP32, I32, None, None, 128, 128, 2, False, False),
+            {"entry_states": True, **TF32_BF16},
+        ),
+        id="kda_paired_inverse",
+    ),
     ("gdn_warmup_forward", _gdn_paged(True, 1)),
     ("gdn_warmup_forward", _gdn_paged(False, 2)),
     ("kda_warmup_forward", _kda_paged(2, 1)),

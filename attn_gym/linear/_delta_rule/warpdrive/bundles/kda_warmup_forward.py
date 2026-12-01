@@ -297,7 +297,17 @@ def _compile_warmup_forward(
             precision=precision,
         )
     else:
-        prefill_op = kda_prefill.KdaPrefill(
+        # Entry states imply two 64-wide value tiles. Limit the overlap to the precision tested
+        # against 2753d5ce on GB300 (H16, balanced and skewed 8K packs); leave inference alone.
+        load_pair = (
+            entry_states
+            and io == "bf16"
+            and gate_name == "fp32"
+            and d_k == 128
+            and precision == OperandDtypes("tf32", "bf16")
+        )
+        prefill_cls = kda_prefill.KdaLoadPairPrefill if load_pair else kda_prefill.KdaPrefill
+        prefill_op = prefill_cls(
             io,
             gate_name,
             d_k,
