@@ -5,7 +5,8 @@
 # and the table phase of kernel/{gdn,kda}_chain_prologue_f16.py), rewritten by Attention Gym in
 # 2026 on CuTeDSL 4.6.2 APIs (cute.arch shuffles and barriers, SmemAllocator tensors, the raw
 # NVVM cp.async op, inline PTX vector loads and stores) in place of cutlass.experimental. The
-# piece tables, work tables and the 8-row fp32 state chain are the upstream ones bit for bit; the
+# piece boundaries, work-item fields and 8-row fp32 state chain match upstream. A KDA backward
+# that fits in one wave keeps piece/head order instead of sorting work items by length. The
 # per-piece TMA-descriptor arrays the upstream chain prologues also built are gone. Attention Gym
 # added the 3xTF32 tensor-core walk of 16-row blocks and the paired forward/transposed launch.
 #
@@ -381,6 +382,7 @@ def piece_table_body(
 def chain_table_kernel(
     b_t: cutlass.Constexpr[int],
     rows_b_t: cutlass.Constexpr[int],
+    num_ctas: cutlass.Constexpr[int],
     pieces: Int32,
     heads_out: Int32,
     num_seqs: Int32,
@@ -411,6 +413,7 @@ def chain_table_kernel(
         chain_tables_body(
             b_t,
             rows_b_t,
+            num_ctas,
             tidx,
             pieces,
             heads_out,
@@ -437,6 +440,7 @@ def chain_table_kernel(
             chain_tables_body(
                 b_t,
                 rows_b_t,
+                num_ctas,
                 tidx,
                 pieces,
                 heads_out,
@@ -459,6 +463,7 @@ def chain_table_kernel(
 def chain_tables_body(
     b_t: cutlass.Constexpr[int],
     rows_b_t: cutlass.Constexpr[int],
+    num_ctas: cutlass.Constexpr[int],
     tidx,
     pieces: Int32,
     heads_out: Int32,
@@ -498,6 +503,7 @@ def chain_tables_body(
             sKey,
             sIdx,
             sSpread,
+            num_ctas=num_ctas,
             mRowBase=main_rows,
         )
         if cutlass.const_expr(work_items_summary is not None):
@@ -516,6 +522,7 @@ def chain_tables_body(
                 sKey,
                 sIdx,
                 sSpread,
+                num_ctas=num_ctas,
                 mRowBase=summary_rows,
                 mSlotRows=main_rows,
             )
@@ -545,16 +552,19 @@ def launch_chain_tables(
     rows: cute.Tensor | None = None,
     row_count: cute.Tensor | None = None,
     rows_b_t: cutlass.Constexpr[int] = 0,
+    num_ctas: cutlass.Constexpr[int] = 0,
     tail_rows: cute.Tensor | None = None,
 ) -> None:
     """The chain prologue: check ``cu_seqlens`` against the ``tokens`` packed tokens
-    (:func:`~work_tables.check_packed_offsets`), then the piece table of ``cu_seqlens``, its
-    work tables, with ``rows`` the chunk row table of ``rows_b_t``-token chunks of the pieces,
-    and with ``tail_rows`` the zeroed inactive rows of a backward's gate cotangent. Callable
+    (:func:`~work_tables.check_packed_offsets`), then the piece table of ``cu_seqlens`` and its
+    work tables. With at most one row per consuming CTA (``num_ctas``), keep piece/head order
+    rather than sorting by length. ``rows`` optionally lists the pieces' ``rows_b_t``-token
+    chunks; ``tail_rows`` zeroes the inactive rows of a backward's gate cotangent. Callable
     from a launch bundle's ``@cute.jit`` host; the next launch waits on it through PDL."""
     chain_table_kernel(
         b_t,
         rows_b_t,
+        num_ctas,
         pieces,
         heads_out,
         Int32(cu_seqlens.shape[0] - 1),

@@ -59,6 +59,7 @@ def chain_backward_host(
     dim_v: cutlass.Constexpr[int],
     dim_k: cutlass.Constexpr[int],
     chain_rows: cutlass.Constexpr[int],
+    num_sm: cutlass.Constexpr[int],
     seeded: cutlass.Constexpr[bool],
     pieces: cutlass.Int32,
     heads_out: cutlass.Int32,
@@ -114,6 +115,7 @@ def chain_backward_host(
         work_items_summary,
         scheduler_all,
         stream,
+        num_ctas=num_sm,
         tail_rows=dgate,
     )
     summary_op.launch(
@@ -298,6 +300,7 @@ def _compile_chain_backward(
         d_v,
         d_k,
         chain_rows,
+        num_sm,
         seeded,
         *(cutlass.Int32(0) for _ in range(3)),
         cutlass.Float32(0),
