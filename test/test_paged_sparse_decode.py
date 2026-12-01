@@ -280,6 +280,235 @@ def test_split_counts_agree(splits, monkeypatch):
     _assert_matches_reference(inputs)
 
 
+@pytest.fixture
+def compact_single_split(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise selection and tiling with compact inputs below the profitable budget."""
+    from attn_gym.sparse.paged_decode.impl import triton, triton_tiles
+
+    if torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("Query tiling is enabled on the SM100 family")
+    monkeypatch.setattr(triton, "_choose_splits", lambda *args: 1)
+    monkeypatch.setattr(triton_tiles, "_MIN_SPARSE_ENTRIES", 0)
+
+
+@requires_cuda
+def test_query_tiles_use_default_budget_threshold(triton_compiles):
+    # Many row/head pairs make it profitable to run without splitting even at the large budget.
+    inputs = make_paged_sparse_decode_inputs(
+        [768], [768], heads=4, kv_heads=4, head_dim=16, topk=256
+    )
+    small = {**inputs, "indices": inputs["indices"][:, :16].contiguous()}
+    _assert_matches_reference(small)
+    assert triton_compiles["_query_tile_kernel"] == 0
+    assert triton_compiles["_selection_bitmap_kernel"] == 0
+
+    _assert_matches_reference(inputs)
+    expected = int(torch.cuda.get_device_capability()[0] == 10)
+    assert triton_compiles["_query_tile_kernel"] == expected
+    assert triton_compiles["_selection_bitmap_kernel"] == expected
+
+
+@requires_cuda
+@pytest.mark.usefixtures("fresh_compile_cache", "compact_single_split")
+def test_query_tiles_reuse_kernels_and_reclassify_selections_on_replay(
+    triton_compiles, monkeypatch
+):
+    from attn_gym.sparse.paged_decode.impl import triton_tiles
+
+    request = AuxRequest(lse=True)
+    decode = torch.compile(paged_sparse_decode, fullgraph=True, dynamic=True)
+    for lengths, counts, topk in (
+        ([133], [137], 7),
+        ([533] + [0] * 14 + [309], [10] + [0] * 14 + [297], 16),
+    ):
+        # The first prompt starts before position zero, covers the dense prefix, then has
+        # holes in the sparse selection and finishes past the query-tile scan limit.
+        inputs = make_paged_sparse_decode_inputs(
+            lengths, counts, topk=topk, head_dim=64, attention_sink=True
+        )
+        # Select complete blocks before adding the window, so some selections overlap it.
+        inputs["window_size"] = 5
+        out, aux = decode(**inputs, return_aux=request)
+        _assert_reference_result(inputs, out, aux.lse)
+
+    launch = triton_tiles.launch
+    handled_tensors = []
+
+    def record_handled(*args, **kwargs) -> torch.Tensor:
+        handled = launch(*args, **kwargs)
+        handled_tensors.append(handled)
+        return handled
+
+    with monkeypatch.context() as capture_patch:
+        capture_patch.setattr(triton_tiles, "launch", record_handled)
+        with torch.cuda.graph(graph := torch.cuda.CUDAGraph()):
+            out, aux = paged_sparse_decode(**inputs, return_aux=request)
+    (handled,) = handled_tensors
+    indices, budgets = inputs["indices"], inputs["topk_length"]
+    rows = slice(counts[0], counts[0] + 7)
+    # The first request fills a tile, leaving the next tile to serve these rows. Positions
+    # 12..15 all align the window to entry 8. Replay the same pointers with full, hole,
+    # repeated old, and repeated window-block selections. Only the old duplicate contributes twice.
+    graph.replay()
+    assert handled[rows].bool().all()
+    indices[rows].fill_(-1)
+    indices[rows, :5] = indices.new_tensor(
+        [
+            [1, 0, -1, -1, -1],
+            [1, -1, -1, -1, -1],
+            [1, 1, -1, -1, -1],
+            [1, 0, 3, 3, 2],
+            [0, 1, 2, -1, -1],
+            [2, 0, 2**31 - 1, -(2**31), -1],
+            [2, 0, 1, 1, -1],
+        ]
+    )
+    # Empty when clamped to zero, full when clamped to width, and ignore a duplicate
+    # beyond the effective budget. The last column matters in the over-width case.
+    indices[counts[0] + 5, -1] = 1
+    budgets[rows] = budgets.new_tensor([2, 2, 2, 5, -3, topk + 100, 3])
+    graph.replay()
+    _assert_reference_result(inputs, out, aux.lse)
+    # Unique and holey selections stay tiled; only the repeated old block uses the row kernel.
+    expected_handled = handled.new_tensor([1, 1, 0, 1, 1, 1, 1])[:, None]
+    torch.testing.assert_close(handled[rows], expected_handled.expand_as(handled[rows]))
+
+    # Reassign the shortened suffix to a formerly empty request: same positions, different
+    # physical pages. Vary its effective selections without changing the graph.
+    live_rows = sum(counts) - 3
+    inputs["cu_seqlens_q"][-2:] = live_rows
+    inputs["seqused_k"][-2] = lengths[-1] - 3
+    budgets[::3] = -2
+    budgets[1::3] = topk + 100
+    budgets[2::3] = 1
+    graph.replay()
+    _assert_reference_result(inputs, out, aux.lse, live_rows=live_rows)
+    assert triton_compiles["_query_tile_kernel"] == 1
+    assert triton_compiles["_selection_bitmap_kernel"] == 1
+
+
+@requires_cuda
+@pytest.mark.usefixtures("compact_single_split")
+def test_query_tiles_only_visible_nonfinite_values_propagate(triton_compiles):
+    rows, topk = 80, 16
+    inputs = make_paged_sparse_decode_inputs(
+        [rows], [rows], topk=topk, head_dim=64, topk_length=False
+    )
+    # Select the most recent complete blocks, including window overlap. Row 72 selects the
+    # first block instead of its oldest selection; neighboring sparse rows skip that block.
+    complete = (torch.arange(rows, device="cuda", dtype=torch.int32) + 1) // 4
+    columns = torch.arange(topk, device="cuda", dtype=torch.int32)
+    inputs["indices"] = (complete[:, None] - 1 - columns).clamp_min(-1)
+    inputs["indices"][72, -1] = 0
+    inputs["window_size"] = 5
+    inputs["query"].zero_()  # Uniform weights: every finite output component is exactly one.
+    kv = inputs["kv"]
+    kv.value_cache.fill_(1)
+    poison = kv.value_cache.new_tensor([float("nan"), float("inf")])
+    for position, kv_head in ((0, 0), (75, 1)):
+        page, slot = divmod(position, kv.value_cache.shape[1])
+        kv.value_cache[kv.block_table[0, page], slot, kv_head, :2] = poison
+
+    out, aux = paged_sparse_decode(**inputs, return_aux=AuxRequest(lse=True))
+    expected, expected_aux = _fp64_reference(inputs)
+    assert torch.isfinite(out[73:75]).all()  # Neither the unselected past nor the future.
+    assert torch.isnan(out[72, :12, 0]).all() and torch.isposinf(out[75, 12:, 1]).all()
+    torch.testing.assert_close(out, expected.to(out.dtype), atol=0, rtol=0, equal_nan=True)
+    assert aux.lse.dtype == torch.float32
+    torch.testing.assert_close(aux.lse, expected_aux.lse, atol=1e-4, rtol=1e-5)
+    assert triton_compiles["_query_tile_kernel"] == 1
+
+
+@requires_cuda
+@pytest.mark.usefixtures("compact_single_split")
+def test_query_tiles_sparse_rows_skip_unmapped_pages(triton_compiles, monkeypatch):
+    from attn_gym.sparse.paged_decode.impl import triton_tiles
+
+    for keys in (3064, 3104):
+        inputs = make_paged_sparse_decode_inputs(
+            [keys],
+            [48],
+            heads=2,
+            kv_heads=1,
+            head_dim=32,
+            page_size=8,
+            topk=272,
+            index_block_size=3,
+        )
+        # One block stays in bitmap word 31. The newest complete block crosses into word 32,
+        # which needs a second pass. No query selects either unmapped page.
+        complete = torch.arange(keys - 47, keys + 1, device="cuda", dtype=torch.int32) // 3
+        inputs["indices"][:, 0] = 1000
+        inputs["indices"][:, 1] = complete - 1
+        inputs["topk_length"].fill_(2)
+        kv = inputs["kv"]
+        kv.block_table[0, 0] = -1
+        kv.block_table[0, 1] = kv.key_cache.shape[0]
+        _assert_matches_reference(inputs)
+    assert triton_compiles["_selection_bitmap_kernel"] == 1
+
+    narrow = paged_sparse_decode(**inputs)
+    monkeypatch.setattr(triton_tiles, "requires_int64_offsets", lambda *args: True)
+    assert torch.equal(paged_sparse_decode(**inputs), narrow)
+
+
+@requires_cuda
+@pytest.mark.usefixtures("compact_single_split")
+def test_decode_preserves_fp16_probability_range(triton_compiles):
+    inputs = make_paged_sparse_decode_inputs([20], [20], topk=1, head_dim=32, dtype=torch.float16)
+    kv = inputs["kv"]
+    page = kv.block_table[0, 0]
+    inputs["query"].zero_()[..., 0] = 1
+    inputs["scale"] = 1.0
+    kv.key_cache.zero_()
+    kv.value_cache.zero_()
+    # For row 5 the row kernel processes block 0 before the incomplete window [4, 5].
+    # Regrouping them can round a visible FP16 probability to zero before multiplying V.
+    kv.key_cache[page, 4, :, 0] = kv.key_cache.new_tensor([18, 32])
+    kv.value_cache[page, 0, :, 0] = kv.value_cache.new_tensor([65504, float("inf")])
+    out = paged_sparse_decode(**inputs)
+    expected, _ = _fp64_reference(inputs)
+    torch.testing.assert_close(
+        out[5], expected[5].to(out.dtype), atol=0, rtol=2 * torch.finfo(out.dtype).eps
+    )
+    assert triton_compiles["_query_tile_kernel"] == 0
+
+
+@requires_cuda
+@pytest.mark.parametrize("head_dim", [64, 256])
+@pytest.mark.usefixtures("compact_single_split")
+def test_query_tiles_rescale_bf16_softmax_across_chunks(triton_compiles, head_dim):
+    """Tile rows keep their FP32 numerator and denominator in step as the maximum grows."""
+    smem = torch.cuda.get_device_properties(
+        torch.cuda.current_device()
+    ).shared_memory_per_block_optin
+    if head_dim == 256 and smem < 192 * 1024:
+        pytest.skip("The D256 query tile needs 192 KiB of shared memory")
+    # Every row has at most 64 complete blocks, so all 128 rows are dense tile rows.
+    keys, chunk = 256, 64
+    inputs = make_paged_sparse_decode_inputs(
+        [keys], [128], heads=2, kv_heads=1, head_dim=head_dim, topk=64
+    )
+    # Logits in log2 units: about 0 in the first chunk, a small rise to about 3 in the next,
+    # then sparse peaks above 13 in the last. Rows past the first peak still give the 3-unit
+    # entries about 2^-10 relative weight each, roughly a sixth of their total mass.
+    logits = torch.rand(keys, generator=torch.Generator().manual_seed(0))
+    logits[chunk:] += 3
+    logits[3 * chunk + 8 :: 8] += 10
+    inputs["query"].zero_()[..., 0] = 1
+    inputs["scale"] = 1.0
+    kv = inputs["kv"]
+    entries = torch.arange(keys, device="cuda")
+    pages = kv.block_table[0, entries // kv.key_cache.shape[1]].long()
+    kv.key_cache[pages, entries % kv.key_cache.shape[1], 0, 0] = (logits * 0.6931471805599453).to(
+        device="cuda", dtype=kv.key_cache.dtype
+    )
+    out, aux = paged_sparse_decode(**inputs, return_aux=AuxRequest(lse=True))
+    _assert_reference_result(inputs, out, aux.lse)
+    assert torch.equal(paged_sparse_decode(**inputs), out)
+    assert triton_compiles["_query_tile_kernel"] == 2
+
+
 @requires_cuda
 def test_empty_batches_and_selections():
     inputs = make_paged_sparse_decode_inputs([100], [1])
@@ -394,6 +623,7 @@ def test_small_split_decode_replay_skips_empty_requests(sequences):
 
 @requires_cuda
 @pytest.mark.parametrize("topk", [512, 1024, 2048])
+@pytest.mark.usefixtures("fresh_compile_cache")
 def test_compiled_calls_reuse_kernels(triton_compiles, topk):
     """Changing runtime sizes must reuse producer kernels within each tile configuration."""
     compiled = torch.compile(paged_sparse_decode, fullgraph=True, dynamic=True)
@@ -420,6 +650,7 @@ def test_compiled_calls_reuse_kernels(triton_compiles, topk):
 @pytest.mark.parametrize("rows", [1, 4])
 @pytest.mark.parametrize("topk_length", [False, True])
 @pytest.mark.parametrize("separate_window", [False, True])
+@pytest.mark.usefixtures("fresh_compile_cache")
 def test_capacity_changes_reuse_kernels(triton_compiles, topk_length, separate_window, rows):
     """Changing sparse/table capacities must not specialize the fixed producer tile shape."""
     compiled = torch.compile(paged_sparse_decode, fullgraph=True, dynamic=True)

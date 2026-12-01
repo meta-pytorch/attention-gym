@@ -516,6 +516,15 @@ out = paged_sparse_decode(
 | DeepSeek V3.2 DSA | token ids, `index_block_size=1`, values as `key_cache[..., :512]` |
 | DeepSeek V4 / V4.1 | compressed-entry ids into `kv`, raw cache as `window_kv`, `window_size=128`, `attention_sink` |
 
+### Reusing K/V during prefill
+
+On SM100-family GPUs, eligible BF16 prefills with a shared cache reuse K/V across queries.
+The GPU checks each query’s selection before its causal window. If every earlier block appears
+once, the query attends to the full prefix. If some are missing, their values are masked out.
+If an earlier block appears twice, the per-row kernel counts it twice, as usual. No caller flag
+or host-side check is needed. The tile can sum in a different order; batch-invariant attention
+keeps its original order.
+
 ### Implementations
 
 - `impl="reference"` materializes each row's key sets on CPU or CUDA as a correctness oracle.
