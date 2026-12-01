@@ -131,19 +131,35 @@ The outputs are the ones saved in the notebook; nothing was run to build this pa
 {%- endblock markdowncell -%}
 
 {%- block input_group -%}
+{%- if cell.source.splitlines() and cell.source.splitlines()[0].split()[:1] == ['%%lean'] -%}
+{%- set proof = cell | saved_lean -%}
+<section class="lean-cell" id="lean-cell-{{ cell.execution_count }}" aria-labelledby="lean-title-{{ cell.execution_count }}">
+<header class="lean-head"><div><span class="lean-kicker">Lean 4 · Cell {{ cell.execution_count }}</span><div class="lean-title" id="lean-title-{{ cell.execution_count }}">{{ cell.metadata.get('lean_title', 'Checked Lean program') | escape_html }}</div></div><span class="lean-status" title="Lean accepted this file in the saved run">Checked</span></header>
+{%- if proof.inputs %}<p class="lean-values">{% for name, value in proof.inputs.items() %}<span><code>{{ name | escape_html }}</code> {{ '{:,}'.format(value) }} B</span>{% endfor %}</p>{% endif %}
+{%- for kind, label, code, folded in proof.blocks %}
+{% if folded %}<details class="lean-block" data-kind="{{ kind | escape_html }}"><summary class="lean-label">{{ label | escape_html }}</summary>{% else %}<div class="lean-block" data-kind="{{ kind | escape_html }}"><div class="lean-label">{{ label | escape_html }}</div>{% endif %}
+<div class="highlight lean-code"><pre><code>{{ code | highlight_lean }}</code></pre></div>
+{% if folded %}</details>{% else %}</div>{% endif %}
+{%- endfor %}
+<details class="lean-log"{% if cell.metadata.get('lean_show_messages') %} open{% endif %}><summary>Lean messages</summary><pre>{{ proof.messages | escape_html }}</pre></details>
+</section>
+{%- else -%}
 {%- set setup = "setup" in cell.metadata.get("tags", []) -%}
 {%- set note = "setup · " ~ line_count(cell.source.splitlines() | length) if setup else "" -%}
 {%- call panel("input", prompt("In", cell), note, setup) %}
 {{ cell.source | highlight_code(metadata=cell.metadata) }}
 {%- endcall -%}
+{%- endif -%}
 {%- endblock input_group -%}
 
 {%- block output_group -%}
+{%- if not (cell.source.splitlines() and cell.source.splitlines()[0].split()[:1] == ['%%lean']) -%}
 {%- set outputs = super() -%}
 {%- set lines = cell.outputs | text_line_count -%}
 {%- call panel("output", prompt("Out", cell), line_count(lines) if lines else "", "collapse-output" in cell.metadata.get("tags", [])) %}
-{{ outputs }}
+{% if 'lean-excerpt' in cell.metadata.get('tags', []) %}<div class="highlight lean-code"><pre><code>{{ cell.outputs[0].text | highlight_lean }}</code></pre></div>{% else %}{{ outputs }}{% endif %}
 {%- endcall -%}
+{%- endif -%}
 {%- endblock output_group -%}
 
 {#- Each output is one block under the cell's caption, so it carries no prompt of its own. -#}
