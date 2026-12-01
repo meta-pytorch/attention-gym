@@ -9,9 +9,9 @@
 # pi starts at --thinking high.
 #
 # pi's agent directory (sessions, settings) is INKLING_PI_HOME, outside the repo; models.json is
-# copied there on every run. pi needs Node 22 or newer: the first such node among PI_NODE and
-# PATH runs PI_BIN, else the first pi on PATH that is a Node script (a native pi build may come
-# first on PATH).
+# copied there on every run. pi is PI_BIN, else the first runnable pi on PATH: a native build (Pi
+# at Meta, /usr/local/bin/pi on devservers) runs as is, the npm build under the first Node 22+
+# among PI_NODE and PATH.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(cd "$here/../../../../.." && pwd)"
@@ -21,7 +21,6 @@ mkdir -p "$PI_CODING_AGENT_DIR"
 cp "$here/models.json" "$PI_CODING_AGENT_DIR/models.json"
 
 mapfile -t nodes < <(type -ap node)
-mapfile -t pis < <(type -ap pi)
 node=""
 for candidate in ${PI_NODE:+"$PI_NODE"} "${nodes[@]}"; do
   if "$candidate" -e 'process.exit(process.versions.node.split(".")[0] < 22 ? 1 : 0)' 2> /dev/null; then
@@ -29,18 +28,28 @@ for candidate in ${PI_NODE:+"$PI_NODE"} "${nodes[@]}"; do
     break
   fi
 done
-pi="${PI_BIN:-}"
+mapfile -t pis < <(if [ -n "${PI_BIN:-}" ]; then printf '%s\n' "$PI_BIN"; else type -ap pi; fi)
+launch_pi=()
+skipped=""
 for candidate in "${pis[@]}"; do
-  if [ -z "$pi" ] && [[ "$(head -c 32 "$candidate" | tr -d '\0')" == '#!'*node* ]]; then
-    pi="$candidate"
+  shebang=""
+  IFS= read -r shebang < "$candidate" 2> /dev/null || true
+  if [[ "$shebang" != '#!'*node* ]]; then
+    launch_pi=("$candidate")  # a native build
+  elif [ -n "$node" ]; then
+    launch_pi=("$node" "$candidate")  # the npm build
+  else
+    skipped="$candidate"
+    continue
   fi
+  break
 done
-if [ -z "$node" ]; then
-  echo "pi needs Node >= 22; PATH has none: set PI_NODE to one" >&2
-  exit 1
-fi
-if [ -z "$pi" ]; then
-  echo "no npm pi (a Node script) on PATH: set PI_BIN to one" >&2
+if [ ${#launch_pi[@]} -eq 0 ]; then
+  if [ -n "$skipped" ]; then
+    echo "$skipped needs Node >= 22: set PI_NODE to one (or PI_BIN to another pi)" >&2
+  else
+    echo "no pi on PATH: install Pi at Meta or the npm pi, or set PI_BIN" >&2
+  fi
   exit 1
 fi
 
@@ -65,5 +74,5 @@ if ! (exec 3<> /dev/tcp/127.0.0.1/$port) 2> /dev/null; then
     sleep 1
   done
 fi
-PATH="$repo/.venv/bin:$PATH" "$node" "$pi" --no-extensions -e "$here/tok_s.ts" --no-skills --no-context-files \
+PATH="$repo/.venv/bin:$PATH" "${launch_pi[@]}" --no-extensions -e "$here/tok_s.ts" --no-skills --no-context-files \
   --no-prompt-templates --no-themes --offline --model inkling/inkling-2-mini --thinking high "$@"

@@ -918,7 +918,10 @@ merges [``harness-hub/Inkling-2-Mini-pi-adapted``](https://huggingface.co/harnes
 a LoRA of the attention projections trained with RL for pi, into the weights at load
 (``--adapter`` on ``serve`` and the chat; ``--adapter ""`` serves the base model).
 ``pi/run.sh`` starts the server (unless one is running) and [pi](https://pi.dev) on it, without
-extensions, skills or context files, in the current directory, and stops the server when pi exits:
+extensions, skills or context files, in the current directory, and stops the server when pi exits.
+It runs the first usable ``pi`` on ``PATH``: Pi at Meta (``/usr/local/bin/pi`` on devservers) or
+the npm build (``npm install -g @earendil-works/pi-coding-agent``, Node 22+); ``PI_BIN`` and
+``PI_NODE`` override the choice:
 
 ```bash
 attn_gym/warpdrive/examples/inkling_megakernel/pi/run.sh
