@@ -160,11 +160,8 @@ def _seed_probe(tokens, heads, dtype):
     return (q, k, v, gate, beta), d_output, state, eps
 
 
-@pytest.mark.parametrize("dtype, value", PRECISIONS)
-def test_fp32_initial_state_reaches_the_chain_backward(dtype, value) -> None:
-    """``_seed_probe`` through ``chunk_kda``."""
-    lengths, heads, _ = _paired("one_sequence")
-    (q, k, v, gate, beta), d_output, state, eps = _seed_probe(lengths[0], heads, dtype)
+def _check_fp32_entry_gradient(tokens, heads, dtype, value) -> None:
+    (q, k, v, gate, beta), d_output, state, eps = _seed_probe(tokens, heads, dtype)
     leaves = _leaves((q, k, v))
     output, _ = chunk_kda(
         *leaves, gate, beta, initial_state=state, scale=1.0, kernel_options=_options(value)
@@ -173,6 +170,20 @@ def test_fp32_initial_state_reaches_the_chain_backward(dtype, value) -> None:
 
     assert output[0, -1, :, 0].eq(eps).all()
     assert torch.equal(dq[0, -1, :, 0], output[0, -1, :, 0])
+
+
+@pytest.mark.parametrize("dtype, value", PRECISIONS)
+def test_fp32_initial_state_reaches_the_chain_backward(dtype, value) -> None:
+    """``_seed_probe`` through ``chunk_kda``."""
+    lengths, heads, _ = _paired("one_sequence")
+    _check_fp32_entry_gradient(lengths[0], heads, dtype, value)
+
+
+def test_two_piece_backward_reads_the_forwards_fp32_state() -> None:
+    """The last query gradient must retain the forward's sub-BF16-ulp carry in piece two."""
+    heads = torch.cuda.get_device_properties("cuda").multi_processor_count // 2
+    assert _paired_pieces([2048], heads) == 2
+    _check_fp32_entry_gradient(2048, heads, torch.bfloat16, None)
 
 
 def test_fp32_initial_state_reaches_a_staged_fallback_backward() -> None:
@@ -288,7 +299,7 @@ def test_entry_state_buffer_holds_one_state_per_backward_piece(batch, tokens, he
     rows = entry_state_rows(gate, v, cu)
     device = q.device
     forward = kda.ForwardPlan.build(batch * tokens, batch, heads, 128, device)
-    backward = kda.BackwardPlan.build(batch * tokens, batch, heads, 128, device)
+    backward = kda.BackwardPlan.build(batch * tokens, batch, heads, 128, device, with_entries=True)
     if forward.chain or not backward.chain:
         assert rows is None
         return
@@ -297,6 +308,17 @@ def test_entry_state_buffer_holds_one_state_per_backward_piece(batch, tokens, he
     )
     assert entry.dtype == torch.float32
     assert entry.numel() * 4 == batch * backward.pieces * heads * 128 * 128 * 4
+
+
+def test_two_slot_pack_only_chains_with_saved_entries(monkeypatch) -> None:
+    """Keep the below-threshold and no-tape routes uncut at the same wave geometry."""
+    from attn_gym.linear._delta_rule.warpdrive.drivers import kda, plan
+
+    monkeypatch.setattr(plan, "_num_sm", lambda device: 152)
+    device = torch.device("cuda")
+    assert kda.entry_state_pieces(8192, 4, 16, 128, device) == 2
+    assert not kda.BackwardPlan.build(8192, 4, 16, 128, device).chain
+    assert kda.entry_state_pieces(8191, 4, 16, 128, device) == 0
 
 
 @pytest.mark.parametrize("num_sm", [16, 20, 24, 32, 48, 64, 96, 120, 132, 148, 152, 160])
@@ -323,7 +345,7 @@ def test_compiled_entry_state_rows_hold_every_backward_piece() -> None:
     for num_seqs, heads in ((1, 8), (1, 16), (1, 64), (4, 8), (8, 16)):
         rows = kda.entry_state_rows_bound(num_seqs, heads, device)
         for tokens in (96, 512, 1040, 2048, 8192, 32768):
-            pieces = kda.BackwardPlan.build(num_seqs * tokens, num_seqs, heads, 128, device).pieces
+            pieces = kda.entry_state_pieces(num_seqs * tokens, num_seqs, heads, 128, device)
             assert num_seqs * pieces <= rows, (num_seqs, heads, tokens)
         if num_sm // (num_seqs * heads) < piece_chain.CHAIN_MIN_PIECES_REVERSE:
             assert rows == 0, (num_seqs, heads)
