@@ -33,6 +33,10 @@ from .plan import ForwardPlan as _ForwardPlan
 # strong enough that three forward pieces on a full grid never beat it.
 CHAIN_COST_FWD = {128: ChainCost(piece=1.5, overhead_tokens=2560)}
 CHAIN_COST_BWD = {128: ChainCost(piece=1.0, overhead_tokens=256)}
+# The unseeded cost above rejects two slots per sequence/head even on long packs. With saved
+# entries the backward skips the H summary and forward state chain. A GB300 BF16 sweep found
+# two slots profitable from this mean length (4 x 2048, 16 heads: 768 -> 694 us fwd+bwd).
+TWO_PIECE_MIN_MEAN_TOKENS = 2048
 PREP_TILE_FRACTION = 0.475
 _GATE_FLAGS = {"log_gate": True}
 
@@ -290,15 +294,26 @@ def _prep_buffers(
 
 class BackwardPlan(_BackwardPlan):
     @classmethod
-    def build(cls, tokens: int, num_seqs: int, heads_out: int, dim_v: int, device) -> BackwardPlan:
-        return cls.for_shape(
-            tokens,
-            num_seqs,
-            heads_out,
-            device,
-            b_t=B_T,
-            chain_cost=CHAIN_COST_BWD[dim_v],
+    def build(
+        cls,
+        tokens: int,
+        num_seqs: int,
+        heads_out: int,
+        dim_v: int,
+        device,
+        with_entries: bool = False,
+    ) -> BackwardPlan:
+        plan = cls.for_shape(
+            tokens, num_seqs, heads_out, device, b_t=B_T, chain_cost=CHAIN_COST_BWD[dim_v]
         )
+        tiles = num_seqs * heads_out
+        if (
+            with_entries
+            and tokens >= TWO_PIECE_MIN_MEAN_TOKENS * num_seqs
+            and 2 * tiles <= plan.num_sm < 3 * tiles
+        ):
+            return cls(2, plan.num_sm)
+        return plan
 
 
 def entry_state_pieces(tokens: int, num_seqs: int, heads_out: int, dim_v: int, device) -> int:
@@ -306,7 +321,7 @@ def entry_state_pieces(tokens: int, num_seqs: int, heads_out: int, dim_v: int, d
     entry states (NOTE [Piece entry states]), 0 when the plans do not pair that way."""
     if ForwardPlan.build(tokens, num_seqs, heads_out, dim_v, device).chain:
         return 0
-    return BackwardPlan.build(tokens, num_seqs, heads_out, dim_v, device).pieces
+    return BackwardPlan.build(tokens, num_seqs, heads_out, dim_v, device, True).pieces
 
 
 def entry_state_rows_bound(num_seqs, heads_out: int, device):
@@ -382,7 +397,9 @@ def kda_backward(
     if batch_invariant:
         plan = BackwardPlan.invariant(device)
     else:
-        plan = BackwardPlan.build(tokens, num_seqs, heads_out, dim_v, device)
+        plan = BackwardPlan.build(
+            tokens, num_seqs, heads_out, dim_v, device, entry_states is not None
+        )
     if split:
         plan = replace(plan, pieces=0)
     num_pieces = num_seqs * plan.pieces if plan.chain else num_seqs
