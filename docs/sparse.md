@@ -16,6 +16,50 @@ entire `k.shape[1]`, including padding, not the longest document. The 32 MiB sco
 uses that full row width: at 131,072 query rows and 32,768 packed candidates, scoring and selection
 each launch 512 times when `0 < topk < 32,768`.
 
+`gather_attn` and `paged_sparse_decode` also accept `batch_invariant`. They preserve output and
+LSE bits for identical Q/K/V, scale, sink, and ordered keys, including across the two APIs.
+Each CTA owns up to 16 query heads; tiles depend on the device, dtype and feature widths, not
+batch shape. Selection padding is compacted, preserving order and duplicates, followed by the
+local window. Qwen's caller expands four-token block IDs and appends the incomplete tail on the
+gather side.
+
+Batch-invariant paged decode allocates scratch for `tokens × topk × index_block_size`
+expanded entry IDs, even when `topk_length` is small or the selection is all padding.
+For a nonempty launch, `topk × index_block_size` must fit in the per-query signed int32 count.
+Each ID costs 4 bytes (8 if a sparse page-table row can address at least `2**31` entries),
+plus 28 bytes per query row for its count and window metadata. For example, 131,072 rows,
+512 selected blocks per row and four entries per block need 1 GiB for int32 IDs alone.
+
+```python
+options = {"batch_invariant": True}
+blocks = paged_lightning_indexer(
+    query, key_cache, weights, block_table, cu_seqlens_q, seqused_k,
+    topk=512, compress_ratio=4, kernel_options=options,
+)
+output = paged_sparse_decode(
+    attention_query, kv, blocks, cu_seqlens_q, seqused_k,
+    index_block_size=4, kernel_options=options,
+)
+```
+
+Gather uses Triton and rejects an explicit CuTe request in this mode. It supports FP16/BF16/FP32,
+head dimensions up to 512, and nonempty key-only RoPE up to 128 on the existing BF16 shared-KV
+schedule. Separate values or `1 < kv_heads < heads` still require SM100-family hardware, BF16,
+head dimensions divisible by 16 and at most 256, unit inner KV strides, and a window of at most
+2048. The gather backward follows `autotune` as usual; **only forward is bitwise invariant**.
+Paged attention and indexer selection remain nondifferentiable.
+
+The FP16 invariant path keeps small attention weights through the value product instead of
+rounding the weights to FP16 first. On GB300, warm CUDA Graph medians before and after this
+precision fix (`c2b5138c` vs. `64b90a13`) were 16.55 → 22.20 µs for gather with 128 query
+tokens, 256 selected keys and head dimension 128. A paged batch of 16 at head dimension 256
+changed from 5.317 to 5.319 ms. These compare two opt-in implementations, not the default path.
+
+All four options default to false. Reference implementations validate and ignore them. The
+fixed arithmetic and extra selection metadata need not match the default kernels' output bits
+or throughput. CUDA Graphs retain the mode chosen at capture. Pass the option on both training
+and generation calls: a model's global batch-invariance flag does not configure these kernels.
+
 ## Lightning indexer
 
 `lightning_indexer` selects a shared pool of key positions using multi-head weighted

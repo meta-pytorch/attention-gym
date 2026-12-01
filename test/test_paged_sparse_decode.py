@@ -558,7 +558,8 @@ def test_compile_with_int64_sequence_count():
     os.environ.get("ATTN_GYM_RUN_LARGE_DECODE_TESTS") != "1",
     reason="set ATTN_GYM_RUN_LARGE_DECODE_TESTS=1 for the 8 GiB request-offset test",
 )
-def test_last_request_across_int32_sequence_bound():
+@pytest.mark.parametrize("batch_invariant", [False, True])
+def test_last_request_across_int32_sequence_bound(batch_invariant):
     if torch.cuda.mem_get_info()[0] < 10 * 2**30:
         pytest.skip("wide request-offset test needs 8 GiB plus headroom")
     offsets = torch.zeros(2**31 + 2, device="cuda", dtype=torch.int32)
@@ -572,7 +573,9 @@ def test_last_request_across_int32_sequence_bound():
         # Only the last request owns a query, has a key, and maps to physical page 1.
         used = cu_q[1:]
         kv = PagedKV(cache, cache, used[:, None])
-        out = paged_sparse_decode(query, kv, indices, cu_q, used)
+        out = paged_sparse_decode(
+            query, kv, indices, cu_q, used, kernel_options={"batch_invariant": batch_invariant}
+        )
         # Row 1 is the inactive capacity tail; its output is unspecified.
         torch.testing.assert_close(out[0], cache[1, 0], rtol=0, atol=0)
 

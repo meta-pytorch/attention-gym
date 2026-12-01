@@ -30,6 +30,7 @@ class _GatherAttnFunction(torch.autograd.Function):
         sparse_v: Tensor | None,
         local_v: Tensor | None,
         autotune: bool,
+        batch_invariant: bool,
     ) -> tuple[Tensor, Tensor]:
         output, lse, state = _gather_attn_fwd_op(
             query,
@@ -51,6 +52,7 @@ class _GatherAttnFunction(torch.autograd.Function):
             sparse_v,
             local_v,
             autotune=autotune,
+            batch_invariant=batch_invariant,
         )
         ctx.save_for_backward(
             query,
@@ -118,6 +120,7 @@ class _GatherAttnFunction(torch.autograd.Function):
             *(dq, ds, dl, None, dsink, None, None, None, None, None, None, None),
             *(dqr, dsr, dlr, dsv, dlv),
             None,
+            None,
         )
 
 
@@ -136,6 +139,7 @@ def gather_attn(
     backend: str,
     bwd_recompute_p: bool = True,
     autotune: bool,
+    batch_invariant: bool,
     query_rope: Tensor | None = None,
     sparse_rope: Tensor | None = None,
     local_rope: Tensor | None = None,
@@ -197,9 +201,17 @@ def gather_attn(
         q, sparse, local, indices, *extras = slab
         inputs = (q, sparse, local, indices, *shared, sliding_window_size, share_kv, scale)
         if needs_tape:
-            return _GatherAttnFunction.apply(*inputs, backend, bwd_recompute_p, *extras, autotune)
+            return _GatherAttnFunction.apply(
+                *inputs, backend, bwd_recompute_p, *extras, autotune, batch_invariant
+            )
         output, lse, _ = _gather_attn_fwd_op(
-            *inputs, False, backend, bwd_recompute_p, *extras, autotune=autotune
+            *inputs,
+            False,
+            backend,
+            bwd_recompute_p,
+            *extras,
+            autotune=autotune,
+            batch_invariant=batch_invariant,
         )
         return output, lse
 
