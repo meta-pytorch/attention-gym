@@ -1,5 +1,21 @@
 # Sparse attention
 
+## Batch invariance
+
+Set `kernel_options={"batch_invariant": True}` on `lightning_indexer` and `paged_lightning_indexer`
+for identical selections across batch composition, document packing and query chunking on the
+same GPU model and software stack. Both APIs use the same fixed 32-candidate Triton scoring tile
+and deterministic Top-K, with lower IDs winning equal scores and valid IDs ascending. `backend`
+chooses only the selector. This opt-in is independent of global deterministic mode. It requires
+identical queries, weights and transformed candidate keys; it does not change upstream projections.
+
+Scoring supports FP16/BF16 on SM80+, H <= 128, D <= 256 and candidate capacity <= 2**22.
+For nonzero `topk`, each unpacked document's uncompressed length must fit in int32;
+the batch total can exceed that limit. For packed `lightning_indexer`, capacity is the
+entire `k.shape[1]`, including padding, not the longest document. The 32 MiB score workspace
+uses that full row width: at 131,072 query rows and 32,768 packed candidates, scoring and selection
+each launch 512 times when `0 < topk < 32,768`.
+
 ## Lightning indexer
 
 `lightning_indexer` selects a shared pool of key positions using multi-head weighted
@@ -28,7 +44,10 @@ whose tokens all lie at positions `<= t` (candidates `0..t` with the default rat
 rows with fewer than `topk` candidates contain `-1` padding. `compress_ratio != 1` requires
 `causal=True`. Mask padding before gathering: a raw PyTorch index of `-1` selects the last
 position rather than an invalid position. `topk=0` returns an empty last dimension.
-Output order and tie-breaking are unspecified, including between repeated calls.
+Outside [batch-invariant mode](#batch-invariance), output order and tie-breaking are unspecified,
+including between repeated calls, unless `torch.use_deterministic_algorithms(True)` is enabled:
+fused backends are repeatable, and CuTe returns ascending indices with equal ordered-FP32
+scores resolved toward lower indices.
 
 ### Implementations and device dispatch
 
@@ -170,7 +189,7 @@ SM100-family default) keeps the Warpdrive radix selector. When the compile targe
 workload support Warpdrive scoring, it scores the visible candidates; otherwise Triton does so
 without copying the cache. Dispatch does not benchmark.
 Supported head counts share a compiled scorer per dtype, position mode and address width.
-Order and ties are unspecified unless deterministic algorithms are enabled.
+Order and ties are unspecified unless deterministic algorithms or [batch invariance](#batch-invariance) are enabled.
 
 A **slab** holds FP32 scores for a batch of packed query rows. Its columns span one request’s
 **candidate capacity**: the block-table width times the page size, including unused slots.
