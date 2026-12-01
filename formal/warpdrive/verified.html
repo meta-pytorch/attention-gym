@@ -1,0 +1,1322 @@
+<!DOCTYPE html>
+
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1" name="viewport"/>
+<meta content="light dark" name="color-scheme"/>
+<title>Is my Warpdrive kernel "verified"?</title>
+<style type="text/css">
+/* Reading-page styles for render_walkthrough.py. Classes prefixed nb- and the page chrome are
+   emitted by render_walkthrough.html.j2; code_cell, output_*, highlight and ansi-* come from
+   nbconvert's classic template and Pygments. */
+
+:root {
+  color-scheme: light dark;
+  --paper: light-dark(#f4f0e8, #151715);
+  --panel: light-dark(#ebe6dc, #1c1f1c);
+  --rule: light-dark(#d0ccc4, #2e342e);
+  --ink: light-dark(#1a2e22, #e3e5dd);
+  --heading: light-dark(#2c3f32, #eceee6);
+  --muted: light-dark(#53645b, #a9b3a8);
+  --source: light-dark(#3f6a4d, #a2c3a9);
+  --result: light-dark(#8a4d14, #ebaf69);
+  --error: light-dark(#a3362f, #ef8f86);
+  --syntax-comment: light-dark(#5c6b62, #8f9b90);
+  --syntax-keyword: var(--result);
+  --syntax-string: light-dark(#3b6648, #a2c3a9);
+  --syntax-number: light-dark(#2b5f80, #8fbfe0);
+  --syntax-name: light-dark(#6a3d78, #cdaadd);
+  --sans: "IBM Plex Sans", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Helvetica, Arial,
+    sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  --measure: 44rem;
+  --gutter: clamp(1rem, 4vw, 3rem);
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--paper);
+  color: var(--ink);
+  font: 1.0625rem/1.65 var(--sans);
+}
+
+a {
+  color: var(--source);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.18em;
+}
+
+a:hover {
+  color: var(--ink);
+}
+
+:focus-visible {
+  outline: 2px solid var(--result);
+  outline-offset: 2px;
+}
+
+.skip-link {
+  position: absolute;
+  left: var(--gutter);
+  top: -4rem;
+  z-index: 1;
+  padding: 0.4rem 0.8rem;
+  background: var(--ink);
+  color: var(--paper);
+}
+
+.skip-link:focus {
+  top: 0.5rem;
+  color: var(--paper);
+}
+
+/* Page chrome */
+
+.masthead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 0.7rem var(--gutter);
+  border-bottom: 1px solid var(--rule);
+  color: var(--muted);
+  font: 0.74rem/1.6 var(--mono);
+  letter-spacing: 0.04em;
+}
+
+.masthead-name {
+  overflow-wrap: anywhere;
+}
+
+.theme-toggle,
+.button {
+  flex: none;
+  padding: 0.3rem 0.75rem;
+  border: 1px solid var(--rule);
+  border-radius: 2px;
+  background: var(--panel);
+  color: var(--ink);
+  font: 0.74rem/1.6 var(--mono);
+  letter-spacing: 0.04em;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.theme-toggle:hover,
+.button:hover {
+  border-color: var(--result);
+}
+
+.page {
+  max-width: 94rem;
+  margin: 0 auto;
+  padding: 0 var(--gutter);
+}
+
+.hero {
+  padding: clamp(2rem, 6vw, 4rem) 0 1.5rem;
+}
+
+.hero h1 {
+  max-width: 20em;
+  margin: 0;
+  color: var(--heading);
+  font-size: clamp(2rem, 1.4rem + 2.6vw, 2.9rem);
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  line-height: 1.15;
+  text-wrap: balance;
+}
+
+.hero .dek {
+  max-width: var(--measure);
+  margin: 1rem 0 0;
+  font-size: 1.2rem;
+  line-height: 1.55;
+}
+
+.hero-meta {
+  margin: 1.5rem 0 0;
+  color: var(--muted);
+  font: 0.74rem/1.6 var(--mono);
+  letter-spacing: 0.04em;
+}
+
+.hero-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem 1rem;
+  margin: 0.8rem 0 0;
+  font: 0.74rem/1.6 var(--mono);
+}
+
+.button::before {
+  content: "\2193";
+  margin-right: 0.5rem;
+  color: var(--result);
+}
+
+.toc {
+  padding: 0.6rem 0;
+  border-block: 1px solid var(--rule);
+  font-size: 0.9rem;
+  line-height: 1.4;
+}
+
+.toc summary {
+  color: var(--muted);
+  font: 0.74rem/1.6 var(--mono);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  cursor: pointer;
+}
+
+.toc ul {
+  margin: 0.6rem 0 0.2rem;
+  padding: 0;
+  list-style: none;
+}
+
+.toc li {
+  margin: 0;
+  padding-left: calc(var(--depth) * 0.9rem);
+}
+
+.toc a {
+  display: block;
+  padding: 0.28rem 0 0.28rem 0.7rem;
+  border-left: 2px solid transparent;
+  color: var(--muted);
+  text-decoration: none;
+}
+
+.toc a:hover {
+  color: var(--ink);
+}
+
+.toc a[aria-current] {
+  border-left-color: var(--result);
+  color: var(--ink);
+}
+
+.colophon {
+  margin-top: 4rem;
+  padding: 1.2rem 0 3rem;
+  border-top: 1px solid var(--rule);
+  color: var(--muted);
+  font: 0.74rem/1.6 var(--mono);
+}
+
+.colophon p {
+  max-width: var(--measure);
+  margin: 0;
+}
+
+/* Prose: text keeps a reading measure while rules, tables and code cells use the full column. */
+
+.nb-prose > * {
+  max-width: var(--measure);
+}
+
+.nb-prose > :is(h1, h2, .table-scroll, figure) {
+  max-width: none;
+}
+
+h1,
+h2,
+h3,
+h4 {
+  margin: 2rem 0 0.8rem;
+  color: var(--heading);
+  line-height: 1.3;
+  scroll-margin-top: 1rem;
+}
+
+article h1 {
+  margin-top: 3.5rem;
+  font-size: 1.75rem;
+  letter-spacing: -0.015em;
+}
+
+h2 {
+  margin-top: 3.5rem;
+  padding-bottom: 0.35rem;
+  border-bottom: 1px solid var(--rule);
+  font-size: 1.5rem;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+h3 {
+  font-size: 1.2rem;
+  font-weight: 600;
+}
+
+h4 {
+  font-size: 1rem;
+}
+
+.nb-prose:first-child > :first-child {
+  margin-top: 1rem;
+}
+
+.anchor-link {
+  margin-left: 0.4rem;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-weight: 400;
+  text-decoration: none;
+  opacity: 0;
+}
+
+:is(h1, h2, h3, h4):hover .anchor-link,
+.anchor-link:focus-visible {
+  opacity: 1;
+}
+
+p,
+ul,
+ol,
+blockquote,
+figure {
+  margin: 1.1rem 0;
+}
+
+li {
+  margin: 0.3rem 0;
+}
+
+li > :is(ul, ol) {
+  margin: 0.3rem 0;
+}
+
+strong {
+  font-weight: 650;
+}
+
+hr {
+  height: 1px;
+  margin: 2.5rem 0;
+  border: 0;
+  background: var(--rule);
+}
+
+blockquote {
+  padding: 0.1rem 1.2rem;
+  border: 1px solid var(--rule);
+  border-left: 3px solid var(--source);
+  background: var(--panel);
+}
+
+img,
+svg {
+  max-width: 100%;
+  height: auto;
+}
+
+figure {
+  margin-block: 1.8rem;
+}
+
+figure img {
+  display: block;
+}
+
+figcaption {
+  max-width: var(--measure);
+  margin-top: 0.65rem;
+  color: var(--muted);
+  font: 0.74rem/1.5 var(--mono);
+  letter-spacing: 0.02em;
+}
+
+.table-scroll {
+  margin: 1.6rem 0;
+  border: 1px solid var(--rule);
+  overflow-x: auto;
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.95rem;
+  line-height: 1.5;
+}
+
+th,
+td {
+  padding: 0.55rem 0.8rem;
+  border-bottom: 1px solid var(--rule);
+  text-align: left;
+  vertical-align: top;
+}
+
+th {
+  background: var(--panel);
+  color: var(--heading);
+  font-weight: 600;
+}
+
+tr:last-child > td {
+  border-bottom: 0;
+}
+
+/* Code */
+
+code,
+pre {
+  font-family: var(--mono);
+}
+
+code {
+  padding: 0.08em 0.3em;
+  border-radius: 3px;
+  background: var(--panel);
+  font-size: 0.86em;
+}
+
+a > code {
+  color: inherit;
+}
+
+:is(h1, h2, h3, h4) code {
+  font-size: 0.9em;
+}
+
+pre {
+  margin: 0;
+  padding: 0.85rem 1rem;
+  border: 1px solid var(--rule);
+  border-radius: 2px;
+  background: var(--panel);
+  font-size: 0.8rem;
+  line-height: 1.6;
+  overflow-x: auto;
+  tab-size: 4;
+}
+
+pre code {
+  padding: 0;
+  background: none;
+  font-size: inherit;
+}
+
+.nb-prose pre {
+  margin: 1.2rem 0;
+}
+
+/* Code cells: the source and what it printed read as one unit. */
+
+.code_cell {
+  --tone: var(--source);
+  margin: 1.6rem 0 2rem;
+}
+
+.nb-output {
+  --tone: var(--result);
+}
+
+.nb-caption {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 0.3rem 0;
+  color: var(--muted);
+  font: 0.72rem/1.6 var(--mono);
+  letter-spacing: 0.02em;
+}
+
+.nb-prompt {
+  color: var(--tone);
+}
+
+.nb-input + .nb-output {
+  margin-top: 0.25rem;
+}
+
+:is(.nb-input, .nb-output) pre {
+  border-left: 3px solid color-mix(in srgb, var(--tone) 60%, transparent);
+}
+
+.nb-output pre {
+  max-height: 32rem;
+  background: color-mix(in srgb, var(--tone) 5%, var(--paper));
+  font-size: 0.76rem;
+  line-height: 1.55;
+  overflow: auto;
+}
+
+.output_area + .output_area {
+  margin-top: 0.4rem;
+}
+
+.output_stderr pre,
+.output_error pre {
+  --tone: var(--error);
+}
+
+:is(.output_png, .output_jpeg, .output_svg, .output_html, .output_markdown, .output_latex) {
+  padding: 0.8rem 0;
+  overflow-x: auto;
+}
+
+.nb-omitted {
+  margin: 0;
+  color: var(--muted);
+  font: 0.74rem/1.6 var(--mono);
+}
+
+summary.nb-caption {
+  list-style: none;
+  cursor: pointer;
+}
+
+summary.nb-caption::-webkit-details-marker {
+  display: none;
+}
+
+summary.nb-caption .nb-note::after {
+  content: "show";
+  margin-left: 0.8rem;
+  padding: 0 0.45rem;
+  border: 1px solid var(--rule);
+  border-radius: 2px;
+}
+
+details[open] > summary.nb-caption .nb-note::after {
+  content: "hide";
+}
+
+summary.nb-caption:hover .nb-note::after {
+  border-color: var(--result);
+  color: var(--ink);
+}
+
+details:not([open]) > summary.nb-caption {
+  padding-inline: 0.8rem;
+  border: 1px solid var(--rule);
+  border-left: 3px solid color-mix(in srgb, var(--tone) 60%, transparent);
+  border-radius: 2px;
+}
+
+/* Syntax: Pygments token classes mapped onto the page palette. */
+
+.highlight :is(.c, .ch, .cm, .c1, .cs, .cp, .cpf) {
+  color: var(--syntax-comment);
+  font-style: italic;
+}
+
+.highlight :is(.k, .kc, .kd, .kn, .kp, .kr, .kt, .ow) {
+  color: var(--syntax-keyword);
+}
+
+.highlight :is(.s, .s1, .s2, .sa, .sb, .sc, .sd, .dl, .sh, .sx, .sr, .ss) {
+  color: var(--syntax-string);
+}
+
+.highlight :is(.si, .se, .m, .mi, .mf, .mh, .mo, .mb, .il, .nb, .bp) {
+  color: var(--syntax-number);
+}
+
+.highlight :is(.nf, .fm, .nc, .nd, .ne, .nn) {
+  color: var(--syntax-name);
+}
+
+.highlight .err {
+  color: inherit;
+}
+
+/* Terminal colors in streams and tracebacks. */
+
+.ansi-bold {
+  font-weight: 700;
+}
+
+.ansi-red-fg,
+.ansi-red-intense-fg {
+  color: var(--error);
+}
+
+.ansi-green-fg,
+.ansi-green-intense-fg {
+  color: var(--syntax-string);
+}
+
+.ansi-yellow-fg,
+.ansi-yellow-intense-fg {
+  color: var(--result);
+}
+
+.ansi-blue-fg,
+.ansi-blue-intense-fg,
+.ansi-cyan-fg,
+.ansi-cyan-intense-fg {
+  color: var(--syntax-number);
+}
+
+.ansi-magenta-fg,
+.ansi-magenta-intense-fg {
+  color: var(--syntax-name);
+}
+
+/* A contents rail beside the article once there is room for both. */
+
+@media (min-width: 75rem) {
+  .page {
+    display: grid;
+    grid-template-columns: 14rem minmax(0, 1fr);
+    column-gap: 3.5rem;
+  }
+
+  .hero,
+  main,
+  .colophon {
+    grid-column: 2;
+  }
+
+  .toc {
+    position: sticky;
+    top: 0;
+    grid-area: 1 / 1 / span 3;
+    align-self: start;
+    max-height: 100vh;
+    padding: clamp(2rem, 6vw, 4rem) 0 2rem;
+    border: 0;
+    overflow-y: auto;
+  }
+}
+
+@media (max-width: 40rem) {
+  body {
+    font-size: 1rem;
+  }
+
+  pre {
+    padding: 0.7rem 0.75rem;
+    font-size: 0.74rem;
+  }
+
+  .nb-output pre {
+    max-height: 24rem;
+    font-size: 0.72rem;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  html {
+    scroll-behavior: smooth;
+  }
+}
+
+@media print {
+  .masthead,
+  .skip-link,
+  .toc,
+  .hero-actions {
+    display: none;
+  }
+
+  .nb-output pre {
+    max-height: none;
+  }
+
+  pre {
+    white-space: pre-wrap;
+  }
+}
+</style>
+<script>
+try {
+  const saved = localStorage.getItem("walkthrough-theme");
+  if (saved) document.documentElement.dataset.theme = saved;
+} catch (error) {}
+</script>
+</head>
+<body>
+<a class="skip-link" href="#article">Skip to article</a>
+<header class="masthead">
+<span class="masthead-name">verified.ipynb</span>
+<button class="theme-toggle" hidden="" id="theme-toggle" type="button"></button>
+</header>
+<div class="page">
+<header class="hero"><h1>Is my Warpdrive kernel "verified"?</h1><p class="dek"><strong>There is no single verified bit.</strong> There are separate promises. Each is about one thing your
+kernel holds, and each rests on a stated assumption. This notebook works through a realistic
+double buffer and shows three compiled kernels: one keeps both of its promises, and the other
+two each break a different one.</p>
+<p class="hero-meta">9 code cells · saved outputs · Python 3.13.13</p>
+<p class="hero-actions">
+<a class="button" download="verified.ipynb" href="data:application/x-ipynb+json;base64,ewogImNlbGxzIjogWwogIHsKICAgImNlbGxfdHlwZSI6ICJtYXJrZG93biIsCiAgICJpZCI6ICJpbnRybyIsCiAgICJtZXRhZGF0YSI6IHt9LAogICAic291cmNlIjogWwogICAgIiMgSXMgbXkgV2FycGRyaXZlIGtlcm5lbCBcInZlcmlmaWVkXCI/XG4iLAogICAgIlxuIiwKICAgICIqKlRoZXJlIGlzIG5vIHNpbmdsZSB2ZXJpZmllZCBiaXQuKiogVGhlcmUgYXJlIHNlcGFyYXRlIHByb21pc2VzLiBFYWNoIGlzIGFib3V0IG9uZSB0aGluZyB5b3VyXG4iLAogICAgImtlcm5lbCBob2xkcywgYW5kIGVhY2ggcmVzdHMgb24gYSBzdGF0ZWQgYXNzdW1wdGlvbi4gVGhpcyBub3RlYm9vayB3b3JrcyB0aHJvdWdoIGEgcmVhbGlzdGljXG4iLAogICAgImRvdWJsZSBidWZmZXIgYW5kIHNob3dzIHRocmVlIGNvbXBpbGVkIGtlcm5lbHM6IG9uZSBrZWVwcyBib3RoIG9mIGl0cyBwcm9taXNlcywgYW5kIHRoZSBvdGhlclxuIiwKICAgICJ0d28gZWFjaCBicmVhayBhIGRpZmZlcmVudCBvbmUuXG4iLAogICAgIlxuIiwKICAgICJZb3UgbmVlZCBubyBHUFUgYW5kIG5vIExlYW4gZXhwZXJpZW5jZS4gVGhlIG91dHB1dHMgYXJlIHNhdmVkLCBzbyB5b3UgY2FuIHNpbXBseSByZWFkLiBUb1xuIiwKICAgICJyZS1ydW4gdGhlIGNlbGxzIHlvdSBuZWVkIFB5dGhvbiAzLjEwKywgdGhlIHBpbm5lZCBMZWFuIG9uIGBQQVRIYCwgYW5kIG9uZSBgbGFrZSBidWlsZGAgaW5cbiIsCiAgICAiYGZvcm1hbC93YXJwZHJpdmVgIChzZWUgdGhlIFtSRUFETUVdKFJFQURNRS5tZCkpLiBTdGFydCBKdXB5dGVyIGZyb20gdGhlIHJlcG9zaXRvcnkgcm9vdCBvclxuIiwKICAgICJmcm9tIHRoaXMgZGlyZWN0b3J5LiIKICAgXQogIH0sCiAgewogICAiY2VsbF90eXBlIjogImNvZGUiLAogICAiZXhlY3V0aW9uX2NvdW50IjogMSwKICAgImlkIjogInNldHVwIiwKICAgIm1ldGFkYXRhIjoge30sCiAgICJvdXRwdXRzIjogWwogICAgewogICAgICJuYW1lIjogInN0ZG91dCIsCiAgICAgIm91dHB1dF90eXBlIjogInN0cmVhbSIsCiAgICAgInRleHQiOiBbCiAgICAgICJcIkxlYW4gNC4xOS4wIHNlZXMgdGhlIGJ1aWx0IFdhcnBkcml2ZSBsaWJyYXJ5XCJcbiIKICAgICBdCiAgICB9CiAgIF0sCiAgICJzb3VyY2UiOiBbCiAgICAiaW1wb3J0IGpzb25cbiIsCiAgICAiaW1wb3J0IHNodXRpbFxuIiwKICAgICJpbXBvcnQgc3VicHJvY2Vzc1xuIiwKICAgICJpbXBvcnQgc3lzXG4iLAogICAgImltcG9ydCB0ZW1wZmlsZVxuIiwKICAgICJmcm9tIHBhdGhsaWIgaW1wb3J0IFBhdGhcbiIsCiAgICAiXG4iLAogICAgIiMgV29ya3Mgd2hlbiBKdXB5dGVyIHdhcyBzdGFydGVkIGZyb20gdGhlIHJlcG9zaXRvcnkgcm9vdCBvciBmcm9tIGZvcm1hbC93YXJwZHJpdmUuXG4iLAogICAgIlJPT1QgPSBuZXh0KFxuIiwKICAgICIgICAgKHAgZm9yIHAgaW4gKFBhdGguY3dkKCksICpQYXRoLmN3ZCgpLnBhcmVudHMpIGlmIChwIC8gXCJmb3JtYWwvd2FycGRyaXZlL2xha2VmaWxlLnRvbWxcIikuaXNfZmlsZSgpKSxcbiIsCiAgICAiICAgIE5vbmUsXG4iLAogICAgIilcbiIsCiAgICAiYXNzZXJ0IFJPT1QsIFwic3RhcnQgSnVweXRlciBpbnNpZGUgdGhlIHJlcG9zaXRvcnlcIlxuIiwKICAgICJhc3NlcnQgc2h1dGlsLndoaWNoKFwibGFrZVwiKSwgXCJwdXQgdGhlIHBpbm5lZCBMZWFuIHRvb2xjaGFpbiBvbiBQQVRIIChzZWUgUkVBRE1FLm1kKVwiXG4iLAogICAgIlBLRyA9IFJPT1QgLyBcImZvcm1hbFwiIC8gXCJ3YXJwZHJpdmVcIlxuIiwKICAgICJGSVhUVVJFUyA9IFBLRyAvIFwiZml4dHVyZXNcIlxuIiwKICAgICJcbiIsCiAgICAiXG4iLAogICAgImRlZiBsZWFuKHNvdXJjZTogc3RyKSAtPiBOb25lOlxuIiwKICAgICIgICAgXCJcIlwiQ2hlY2sgYSBMZWFuIHNuaXBwZXQgYWdhaW5zdCB0aGUgYnVpbHQgV2FycGRyaXZlIGxpYnJhcnkgYW5kIHByaW50IExlYW4ncyBhbnN3ZXIuXCJcIlwiXG4iLAogICAgIiAgICBydW4gPSBzdWJwcm9jZXNzLnJ1bihcbiIsCiAgICAiICAgICAgICBbXCJsYWtlXCIsIFwiZW52XCIsIFwibGVhblwiLCBcIi0tc3RkaW5cIl0sIGlucHV0PXNvdXJjZSwgdGV4dD1UcnVlLCBjYXB0dXJlX291dHB1dD1UcnVlLCBjd2Q9UEtHLCB0aW1lb3V0PTYwXG4iLAogICAgIiAgICApXG4iLAogICAgIiAgICBwcmludCgocnVuLnN0ZG91dCArIHJ1bi5zdGRlcnIpLnN0cmlwKCkgb3IgXCJMZWFuIGFjY2VwdGVkIHRoaXMuXCIpXG4iLAogICAgIiAgICBydW4uY2hlY2tfcmV0dXJuY29kZSgpXG4iLAogICAgIlxuIiwKICAgICJcbiIsCiAgICAiZGVmIGNoZWNrKHRvb2w6IHN0ciwgcHR4OiBQYXRoLCAqb3B0aW9uczogc3RyKTpcbiIsCiAgICAiICAgIFwiXCJcIlJ1biBvbmUgUFRYIGNoZWNrZXIgb24gYSBzZXZlbi10aWxlIGxhdW5jaDogKGV4aXQgY29kZSwgaXRzIEpTT04gb3IgaXRzIHJlZnVzYWwpLlwiXCJcIlxuIiwKICAgICIgICAgbW9kdWxlID0gZlwiZm9ybWFsLndhcnBkcml2ZS5leHBlcmltZW50cy57dG9vbH1cIlxuIiwKICAgICIgICAgbGF1bmNoID0gW1wiLS1hYmlcIiwgXCJpbnRlcmlvclwiLCBcIi0taXRlcmF0aW9uc1wiLCBcIjdcIiwgXCItLXNvdXJjZS10aWxlc1wiLCBcIjdcIl1cbiIsCiAgICAiICAgIHJ1biA9IHN1YnByb2Nlc3MucnVuKFxuIiwKICAgICIgICAgICAgIFtzeXMuZXhlY3V0YWJsZSwgXCItbVwiLCBtb2R1bGUsIHN0cihwdHgpLCAqbGF1bmNoLCAqb3B0aW9uc10sXG4iLAogICAgIiAgICAgICAgdGV4dD1UcnVlLFxuIiwKICAgICIgICAgICAgIGNhcHR1cmVfb3V0cHV0PVRydWUsXG4iLAogICAgIiAgICAgICAgY3dkPVJPT1QsIHRpbWVvdXQ9OTAsXG4iLAogICAgIiAgICApXG4iLAogICAgIiAgICBpZiBydW4uc3Rkb3V0LnN0YXJ0c3dpdGgoXCJ7XCIpOlxuIiwKICAgICIgICAgICAgIHJldHVybiBydW4ucmV0dXJuY29kZSwganNvbi5sb2FkcyhydW4uc3Rkb3V0KVxuIiwKICAgICIgICAgcmV0dXJuIHJ1bi5yZXR1cm5jb2RlLCAocnVuLnN0ZGVyci5zdHJpcCgpIG9yIFwibm8gb3V0cHV0XCIpLnNwbGl0bGluZXMoKVstMV1cbiIsCiAgICAiXG4iLAogICAgIlxuIiwKICAgICJsZWFuKCdpbXBvcnQgV2FycGRyaXZlXFxuI2V2YWwgcyFcIkxlYW4ge0xlYW4udmVyc2lvblN0cmluZ30gc2VlcyB0aGUgYnVpbHQgV2FycGRyaXZlIGxpYnJhcnlcIicpIgogICBdCiAgfSwKICB7CiAgICJjZWxsX3R5cGUiOiAibWFya2Rvd24iLAogICAiaWQiOiAibm91bnMiLAogICAibWV0YWRhdGEiOiB7fSwKICAgInNvdXJjZSI6IFsKICAgICIjIyAxLiBOb3VucywgdmVyYnMsIHByb21pc2VzXG4iLAogICAgIlxuIiwKICAgICJXYXJwZHJpdmUgZ2l2ZXMgYSBrZXJuZWwgYXV0aG9yIGEgZmV3ICoqbm91bnMqKiB0byBob2xkIGFuZCAqKnZlcmJzKiogdG8gY2FsbCBvbiB0aGVtLiBBIHByb29mXG4iLAogICAgImlzIGFsd2F5cyBhYm91dCBvbmUgcm93IG9mIHRoaXMgdGFibGU6XG4iLAogICAgIlxuIiwKICAgICJ8IE5vdW4geW91IGhvbGQgfCBWZXJicyB5b3UgY2FsbCB8IFByb21pc2UgeW91IHdhbnQgfCBQcm92ZWQgb25jZSBpbiB8XG4iLAogICAgInwgLS0tIHwgLS0tIHwgLS0tIHwgLS0tIHxcbiIsCiAgICAifCBhIGBXb3JrQ3Vyc29yYCBmcm9tIGEgYFdvcmtTdHJlYW1gIHwgYC52YWxpZGAsIGAuaXRlbWAsIGAuYWR2YW5jZSgpYCB8IGV2ZXJ5IHRpbGUgZ29lcyB0byBleGFjdGx5IG9uZSB0dXJuIHwgW2BSYXN0ZXJXb3JrLmVhY2hUaWxlT25jZWBdKFdhcnBkcml2ZS9SYXN0ZXJXb3JrLmxlYW4pIHxcbiIsCiAgICAifCBhIGBUb2tlbmAgfCBgdHJ5X3dhaXQoKWAsIHRoZW4gYHdhaXQodG9rZW49Li4uKWAgfCBhbiBvbGQgcGVybWlzc2lvbiBpcyBuZXZlciBzcGVudCB8IFtgUHJvYmVUb2tlbi5mYXN0X2lmZmBdKFdhcnBkcml2ZS9Qcm9iZVRva2VuLmxlYW4pIHxcbiIsCiAgICAifCBhIHJpbmcgc3RhZ2UgKGBSaW5nYCwgYEhhbmRsZWApIHwgYHByb2R1Y2UoKWAsIGB3YWl0KClgLCBgdmlldygpYCwgYHJlbGVhc2UoKWAgfCBub2JvZHkgcmVhZHMgYSBzdGFnZSB3aGlsZSBpdCBpcyByZWZpbGxlZCB8IFtgU2hhcmVkUmVhZGVyUnVuLmJhc2VsaW5lYF0oV2FycGRyaXZlL1NoYXJlZFJlYWRlclJ1bi5sZWFuKSB8XG4iLAogICAgInwgdGhlIHNhbWUgcmluZyBzdGFnZSB8IGBwcm9kdWNlKClgIHdpdGggYSBzb3VyY2UgdGlsZSB8IHRoZSBtYXRjaGluZyBmaWxsIHJlcXVlc3RlZCB0aGUgaW50ZW5kZWQgc291cmNlIHRpbGUgfCBbYEl0ZW1Sb3V0ZS5vZl9jaGVja2BdKFdhcnBkcml2ZS9JdGVtUm91dGUubGVhbikgfFxuIiwKICAgICJcbiIsCiAgICAiVGhlIGZpcnN0IHR3byByb3dzIHRha2Ugb25lIGNlbGwgZWFjaC4gVGhlIGxhc3QgdHdvIGFyZSB0aGUgaGVhZGxpbmUuXG4iLAogICAgIlxuIiwKICAgICIjIyMgV2FybS11cDogaXMgZXZlcnkgdGlsZSBoYW5kZWQgb3V0IGV4YWN0bHkgb25jZT9cbiIsCiAgICAiXG4iLAogICAgIlNpeCB0aWxlcyBvbiBmb3VyIENUQXMuIEVhY2ggQ1RBIHN0YXJ0cyBhdCBpdHMgb3duIG51bWJlciBhbmQgYWRkcyB0aGUgZ3JpZCBzaXplIG9uIGV2ZXJ5XG4iLAogICAgImBhZHZhbmNlKClgLiBMZWFuIGV2YWx1YXRlcyB0aGF0IHNjaGVkdWxlLCB0aGVuIGEgd3Jvbmcgb25lIGZvciBjb21wYXJpc29uLiIKICAgXQogIH0sCiAgewogICAiY2VsbF90eXBlIjogImNvZGUiLAogICAiZXhlY3V0aW9uX2NvdW50IjogMiwKICAgImlkIjogImNvdmVyYWdlIiwKICAgIm1ldGFkYXRhIjoge30sCiAgICJvdXRwdXRzIjogWwogICAgewogICAgICJuYW1lIjogInN0ZG91dCIsCiAgICAgIm91dHB1dF90eXBlIjogInN0cmVhbSIsCiAgICAgInRleHQiOiBbCiAgICAgICJbWzAsIDRdLCBbMSwgNV0sIFsyXSwgWzNdXVxuIiwKICAgICAgIltbMCwgMiwgNCwgNl0sIFsxLCAzLCA1XSwgWzIsIDQsIDZdXVxuIiwKICAgICAgIidXYXJwZHJpdmUuUmFzdGVyV29yay5lYWNoVGlsZU9uY2UnIGRlcGVuZHMgb24gYXhpb21zOiBbcHJvcGV4dCwgUXVvdC5zb3VuZF1cbiIKICAgICBdCiAgICB9CiAgIF0sCiAgICJzb3VyY2UiOiBbCiAgICAibGVhbihcIlwiXCJcbiIsCiAgICAiaW1wb3J0IFdhcnBkcml2ZS5SYXN0ZXJXb3JrXG4iLAogICAgIm9wZW4gV2FycGRyaXZlIFdhcnBkcml2ZS5Xb3JrQ292ZXJhZ2UgV2FycGRyaXZlLlJhc3RlcldvcmtcbiIsCiAgICAiXG4iLAogICAgImRlZiBzaGFwZSA6IFNoYXBlIDo9IOKfqDMsIDIsIDHin6kgICAtLSAzIMOXIDIgw5cgMSA9IDYgdGlsZXNcbiIsCiAgICAiXG4iLAogICAgIi0tIFdhcnBkcml2ZSdzIHNjaGVkdWxlIG9uIDQgQ1RBcy4gT25lIHJvdyBwZXIgQ1RBOiB0aGUgdGlsZXMgaXQgaXMgaGFuZGVkLlxuIiwKICAgICIjZXZhbCAoTGlzdC5maW5SYW5nZSA0KS5tYXAgZnVuIGN0YSA9PlxuIiwKICAgICIgIChMaXN0LnJhbmdlICh0cmlwQ291bnQgc2hhcGUuY291bnQgY3RhKSkubWFwIGZ1biB0dXJuID0+IHNoYXBlLmxpbmVhciAoc2hhcGUuaXRlbSAoaW5kZXggY3RhIHR1cm4pKVxuIiwKICAgICJcbiIsCiAgICAiLS0gQSB3cm9uZyBzY2hlZHVsZTogNyB0aWxlcyBvbiAzIENUQXMsIGJ1dCBldmVyeSBDVEEgc3RlcHMgYnkgMi5cbiIsCiAgICAiI2V2YWwgKExpc3QucmFuZ2UgMykubWFwIGZ1biBjdGEgPT4gKChMaXN0LnJhbmdlIDcpLm1hcCAoY3RhICsgwrcgKiAyKSkuZmlsdGVyICjCtyA8IDcpXG4iLAogICAgIlxuIiwKICAgICIjcHJpbnQgYXhpb21zIGVhY2hUaWxlT25jZVxuIiwKICAgICJcIlwiXCIpIgogICBdCiAgfSwKICB7CiAgICJjZWxsX3R5cGUiOiAibWFya2Rvd24iLAogICAiaWQiOiAiY292ZXJhZ2UtcmVhZCIsCiAgICJtZXRhZGF0YSI6IHt9LAogICAic291cmNlIjogWwogICAgIlRoZSBmaXJzdCBzY2hlZHVsZSBoYW5kcyBvdXQgZWFjaCBvZiB0aGUgc2l4IHRpbGVzIG9uY2UuIFRoZSB3cm9uZyBvbmUgZ2l2ZXMgdGlsZXMgMiwgNCBhbmQgNlxuIiwKICAgICJ0byB0d28gQ1RBcy4gVGhlIHRoZW9yZW0gYGVhY2hUaWxlT25jZWAgc2F5cyB0aGUgZmlyc3QgcGF0dGVybiBob2xkcyBmb3IgYWxsIGluLWRvbWFpbiB0aWxlcyBvZiBhIHBsYWluIG0tZmFzdCBgUmFzdGVyYCwgb24gYW55IHBvc2l0aXZlIGdyaWQgdXNpbmcgdGhlIG1vZGVsZWRcbiIsCiAgICAibG9jYWwgYFN0YXRpY1BlcnNpc3RlbnRgIHNjaGVkdWxlLCBhbmQgdGhlIGxhc3QgbGluZSBzaG93cyBMZWFuIGNoZWNrZWQgaXQgZnJvbSBzdGFuZGFyZCBheGlvbXMgb25seSAoYW4gdW5maW5pc2hlZFxuIiwKICAgICJwcm9vZiB3b3VsZCBsaXN0IGBzb3JyeUF4YCkuIEl0IGlzIGEgc3RhdGVtZW50IGFib3V0IHRoZSBzY2hlZHVsZSdzIGFyaXRobWV0aWMuIEl0IGRvZXMgbm90XG4iLAogICAgInNheSB5b3VyIGNvbXBpbGVkIGxvb3AgcGVyZm9ybWVkIGVhY2ggdHVybi5cbiIsCiAgICAiXG4iLAogICAgIiMjIyBXYXJtLXVwOiBjYW4gYSBzdGFsZSB0b2tlbiBiZSBzcGVudD9cbiIsCiAgICAiXG4iLAogICAgImB0cnlfd2FpdCgpYCByZXR1cm5zIGEgYFRva2VuYC4gQSBsYXRlciBgd2FpdCh0b2tlbj0uLi4pYCBtYXkgc2tpcCB0aGUgYmxvY2tpbmcgd2FpdCBpZiB0aGVcbiIsCiAgICAidG9rZW4gaXMgc3RpbGwgZ29vZC4iCiAgIF0KICB9LAogIHsKICAgImNlbGxfdHlwZSI6ICJjb2RlIiwKICAgImV4ZWN1dGlvbl9jb3VudCI6IDMsCiAgICJpZCI6ICJ0b2tlbiIsCiAgICJtZXRhZGF0YSI6IHt9LAogICAib3V0cHV0cyI6IFsKICAgIHsKICAgICAibmFtZSI6ICJzdGRvdXQiLAogICAgICJvdXRwdXRfdHlwZSI6ICJzdHJlYW0iLAogICAgICJ0ZXh0IjogWwogICAgICAiXCJza2lwIHRoZSB3YWl0XCJcbiIsCiAgICAgICJcIlJFSkVDVEVEXCJcbiIKICAgICBdCiAgICB9CiAgIF0sCiAgICJzb3VyY2UiOiBbCiAgICAibGVhbihcIlwiXCJcbiIsCiAgICAiaW1wb3J0IFdhcnBkcml2ZS5Qcm9iZVRva2VuXG4iLAogICAgIm9wZW4gV2FycGRyaXZlLlByb2JlVG9rZW5cbiIsCiAgICAiXG4iLAogICAgImRlZiBzYXkgOiBQYXRoIOKGkiBTdHJpbmdcbiIsCiAgICAiICB8IC5mYXN0ID0+IFwic2tpcCB0aGUgd2FpdFwiIHwgLmJsb2NraW5nID0+IFwid2FpdCBub3JtYWxseVwiIHwgLnJlamVjdCA9PiBcIlJFSkVDVEVEXCJcbiIsCiAgICAiXG4iLAogICAgImRlZiByaW5nIDogS2V5IDo9IOKfqDAsIG5vbmXin6kgICAgICAgICAgLS0gdGhlIGNvbnN1bWVyIGVuZCBvZiBhIHR3by1zdGFnZSByaW5nXG4iLAogICAgImRlZiB0b2tlbiA6PSB0cnlXYWl0IFtdIHJpbmcgdHJ1ZSAgICAtLSBwcm9iZSBub3c7IHRoZSBzdGFnZSBpcyByZWFkeVxuIiwKICAgICJcbiIsCiAgICAiI2V2YWwgc2F5ICh3YWl0IFtdIHJpbmcgdG9rZW4pICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAtLSBzcGVuZCBpdCBhdCBvbmNlXG4iLAogICAgIiNldmFsIHNheSAod2FpdCAoTGlzdC5yZXBsaWNhdGUgNCAoLnRha2UgcmluZykpIHJpbmcgdG9rZW4pICAgLS0gc3BlbmQgaXQgZm91ciBhZHZhbmNlcyBsYXRlclxuIiwKICAgICJcIlwiXCIpIgogICBdCiAgfSwKICB7CiAgICJjZWxsX3R5cGUiOiAibWFya2Rvd24iLAogICAiaWQiOiAiZG91YmxlLWJ1ZmZlciIsCiAgICJtZXRhZGF0YSI6IHt9LAogICAic291cmNlIjogWwogICAgIkFmdGVyIGZvdXIgYWR2YW5jZXMgYSB0d28tc3RhZ2UgcmluZyBpcyBiYWNrIG9uIHRoZSBzYW1lIHNsb3Qgd2l0aCB0aGUgc2FtZSBwaGFzZSBiaXQsIHNvIGFcbiIsCiAgICAiY2hlY2sgdGhhdCBjb21wYXJlZCBjdXJzb3JzIHdvdWxkIGFjY2VwdCB0aGUgb2xkIHRva2VuLiBUaGUgdG9rZW4gY291bnRzIHN0ZXBzIGluc3RlYWQgYW5kIGlzXG4iLAogICAgInJlamVjdGVkIChgd3JhcHBlZF9jdXJzb3JfcmVqZWN0c2ApLlxuIiwKICAgICJcbiIsCiAgICAiIyMgMi4gVGhlIGRvdWJsZSBidWZmZXI6IGlzIGl0IHNhZmUgdG8gcmVhZD9cbiIsCiAgICAiXG4iLAogICAgImBJbnRlcmlvclNhbXBsZWAgKFtzb3VyY2VdKGV4cGVyaW1lbnRzL3NlY29uZC5weSkpIHN0cmVhbXMgNjTDlzY0IEJGMTYgdGlsZXMgdGhyb3VnaCBhXG4iLAogICAgInR3by1zdGFnZSByaW5nLiBPbmUgd2FycCBmaWxscyBhIHN0YWdlIHdpdGggYSBUTUEgY29weS4gTGFuZSAwIG9mIHRoZSBvdGhlciB3YXJwIHJlYWRzIG9uZVxuIiwKICAgICJlbGVtZW50LCBgKDE3LCA1KWAsIGFuZCB0aGVuIHRoZSB3YXJwIGhhbmRzIHRoZSBzdGFnZSBiYWNrLlxuIiwKICAgICJcbiIsCiAgICAiYGBgdGV4dFxuIiwKICAgICJwcm9kdWNlciAgIGZpbGwgdGlsZSAwIOKGkiBzdGFnZSAwICAgICBmaWxsIHRpbGUgMSDihpIgc3RhZ2UgMSAgICAgZmlsbCB0aWxlIDIg4oaSIHN0YWdlIDAgKHJldXNlZClcbiIsCiAgICAicmVhZGVyICAgICAgICAgIHdhaXQgwrcgbG9hZCDCtyByZWxlYXNlICAgICB3YWl0IMK3IGxvYWQgwrcgcmVsZWFzZSAgICAgd2FpdCDCtyBsb2FkIMK3IHJlbGVhc2VcbiIsCiAgICAiYGBgXG4iLAogICAgIlxuIiwKICAgICIqKlByb21pc2U6KiogdGhlIHJlYWRlcidzIGxvYWQgb2YgYSBjZWxsIGlzIG9yZGVyZWQgYmVmb3JlIGEgbGF0ZXIgcmVmaWxsIG9mIHRoYXQgc2FtZSBjZWxsLiBUaGlzIGlzIGEgbWVtb3J5LW9yZGVyIGNsYWltLCBub3QgYSBtZWFzdXJlbWVudCBvZiB3YWxsLWNsb2NrIHRpbWUuIEhlcmVcbiIsCiAgICAiYXJlIHR3byB3YXlzIHRvIHdyaXRlIHRoZSByZWFkZXI6XG4iLAogICAgIlxuIiwKICAgICJgYGBweXRob25cbiIsCiAgICAiIyBzYWZlICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICMgbGF0ZSBsb2FkXG4iLAogICAgImggPSB0aWxlcy53YWl0KCkgICAgICAgICAgICAgICAgICAgICAgICBoID0gdGlsZXMud2FpdCgpXG4iLAogICAgInggPSBoLnZpZXcocmVhZD1UcnVlKVsxNywgNV0gICAgICAgICAgICBzdGFnZSA9IGgudmlldyhyZWFkPVRydWUpXG4iLAogICAgImgucmVsZWFzZSgpICAgICAgICAgICAgICAgICAgICAgICAgICAgICBoLnJlbGVhc2UoKVxuIiwKICAgICIgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgeCA9IHN0YWdlWzE3LCA1XSAgICMgdGhlIHN0YWdlIGlzIG5vIGxvbmdlciBvdXJzXG4iLAogICAgImBgYFxuIiwKICAgICJcbiIsCiAgICAiQm90aCBjb21waWxlLCBhbmQgdGhlIG9yaWdpbmFsIFRNQSBieXRlLWNvdW50IGFuZCBsaXZlbmVzcyBkaWFnbm9zdGljcyBkaWQgbm90IGRpc3Rpbmd1aXNoIHRoZW0uIGB2aWV3KHJlYWQ9VHJ1ZSlgIHNpdHMgaW5zaWRlIHRoZSBsZWFzZVxuIiwKICAgICJpbiBib3RoIHZlcnNpb25zLiBXaGF0IG1hdHRlcnMgaXMgd2hlcmUgdGhlIGNvbXBpbGVkICoqbG9hZCBpbnN0cnVjdGlvbioqIGxhbmRzLCBzbyBsb29rIGF0XG4iLAogICAgIm9uZSByZWFkZXIgbGFwIGluIGVhY2ggUFRYIGZpbGU6IgogICBdCiAgfSwKICB7CiAgICJjZWxsX3R5cGUiOiAiY29kZSIsCiAgICJleGVjdXRpb25fY291bnQiOiA0LAogICAiaWQiOiAidGltZWxpbmUiLAogICAibWV0YWRhdGEiOiB7fSwKICAgIm91dHB1dHMiOiBbCiAgICB7CiAgICAgIm5hbWUiOiAic3Rkb3V0IiwKICAgICAib3V0cHV0X3R5cGUiOiAic3RyZWFtIiwKICAgICAidGV4dCI6IFsKICAgICAgInJldXNlLXNlY29uZC5wdHggICAgICAgICB3YWl0IEZVTEwgKGxpbmUgMTI0KSAg4oaSICBMT0FEIChsaW5lIDEzMSkgIOKGkiAgZmVuY2UgKGxpbmUgMTM3KSAg4oaSICByZXR1cm4gRU1QVFkgKGxpbmUgMTM5KVxuIiwKICAgICAgInJldXNlLWFmdGVyLXJlbGVhc2UucHR4ICB3YWl0IEZVTEwgKGxpbmUgMTI0KSAg4oaSICBmZW5jZSAobGluZSAxMjgpICDihpIgIHJldHVybiBFTVBUWSAobGluZSAxMzApICDihpIgIExPQUQgKGxpbmUgMTM0KVxuIgogICAgIF0KICAgIH0KICAgXSwKICAgInNvdXJjZSI6IFsKICAgICJTVEVQUyA9IHtcbiIsCiAgICAiICAgIFwibWJhcnJpZXIudHJ5X3dhaXRcIjogXCJ3YWl0IEZVTExcIixcbiIsCiAgICAiICAgIFwibGQuc2hhcmVkLmIxNlwiOiBcIkxPQURcIixcbiIsCiAgICAiICAgIFwiZmVuY2UucHJveHkuYXN5bmNcIjogXCJmZW5jZVwiLFxuIiwKICAgICIgICAgXCJtYmFycmllci5hcnJpdmUuc2hhcmVkXCI6IFwicmV0dXJuIEVNUFRZXCIsXG4iLAogICAgIn1cbiIsCiAgICAiXG4iLAogICAgIlxuIiwKICAgICJkZWYgcmVhZGVyX2xhcChuYW1lOiBzdHIpIC0+IHN0cjpcbiIsCiAgICAiICAgIGxpbmVzID0gKEZJWFRVUkVTIC8gbmFtZSkucmVhZF90ZXh0KCkuc3BsaXRsaW5lcygpXG4iLAogICAgIiAgICAjIFRoZSBwcm9kdWNlcidzIHdhaXQgY29tZXMgZmlyc3QgaW4gdGhlIGZpbGU7IHRoZSByZWFkZXIncyB3YWl0IGlzIHRoZSBsYXN0IG9uZS5cbiIsCiAgICAiICAgIHN0YXJ0ID0gbWF4KG4gZm9yIG4sIGxpbmUgaW4gZW51bWVyYXRlKGxpbmVzKSBpZiBcIm1iYXJyaWVyLnRyeV93YWl0XCIgaW4gbGluZSlcbiIsCiAgICAiICAgIGZvdW5kID0gW1xuIiwKICAgICIgICAgICAgIGZcIntsYWJlbH0gKGxpbmUge24gKyAxfSlcIlxuIiwKICAgICIgICAgICAgIGZvciBuLCBsaW5lIGluIGVudW1lcmF0ZShsaW5lcylcbiIsCiAgICAiICAgICAgICBmb3Iga2V5LCBsYWJlbCBpbiBTVEVQUy5pdGVtcygpXG4iLAogICAgIiAgICAgICAgaWYgbiA+PSBzdGFydCBhbmQga2V5IGluIGxpbmVcbiIsCiAgICAiICAgIF1cbiIsCiAgICAiICAgIHJldHVybiBcIiAg4oaSICBcIi5qb2luKGZvdW5kKVxuIiwKICAgICJcbiIsCiAgICAiXG4iLAogICAgImZvciBuYW1lIGluIChcInJldXNlLXNlY29uZC5wdHhcIiwgXCJyZXVzZS1hZnRlci1yZWxlYXNlLnB0eFwiKTpcbiIsCiAgICAiICAgIHByaW50KGZcIntuYW1lOjI0fVwiLCByZWFkZXJfbGFwKG5hbWUpKSIKICAgXQogIH0sCiAgewogICAiY2VsbF90eXBlIjogIm1hcmtkb3duIiwKICAgImlkIjogImFzc3VtcHRpb24iLAogICAibWV0YWRhdGEiOiB7fSwKICAgInNvdXJjZSI6IFsKICAgICIjIyMgT25lIFBUWCBhc3N1bXB0aW9uIGluIGRldGFpbFxuIiwKICAgICJcbiIsCiAgICAiYHJlbGVhc2UoKWAgY29tcGlsZXMgdG8gYSAqKmZlbmNlKiogZm9sbG93ZWQgYnkgYW4gYXJyaXZhbCBvbiB0aGUgc3RhZ2UncyBFTVBUWSBiYXJyaWVyLiBXaHlcbiIsCiAgICAiZG9lcyB0aGF0IG1ha2UgdGhlIGVhcmxpZXIgbG9hZCBzYWZlPyBMZWFuIGNhbm5vdCBrbm93IGhvdyBhIEdQVSBiZWhhdmVzLCBzbyB0aGUgaGFyZHdhcmUgcnVsZVxuIiwKICAgICJpcyB3cml0dGVuIGRvd24gYXMgYW4gZXhwbGljaXQgYXNzdW1wdGlvbi4gVGhpcyBpcyBpdHMgYWN0dWFsIHRleHQsIGFuZCB0aGUgb25lIGxpbmUgb2YgdGhlXG4iLAogICAgImdlbmVyYWwgcHJvb2YgdGhhdCBjYWxscyBpdDoiCiAgIF0KICB9LAogIHsKICAgImNlbGxfdHlwZSI6ICJjb2RlIiwKICAgImV4ZWN1dGlvbl9jb3VudCI6IDUsCiAgICJpZCI6ICJleHBsaWNpdC1wcm94eSIsCiAgICJtZXRhZGF0YSI6IHt9LAogICAib3V0cHV0cyI6IFsKICAgIHsKICAgICAibmFtZSI6ICJzdGRvdXQiLAogICAgICJvdXRwdXRfdHlwZSI6ICJzdHJlYW0iLAogICAgICJ0ZXh0IjogWwogICAgICAiICAtLSBYMWE6IHRoZSByZWFkaW5nIGxhbmUgZmVuY2VzIGl0cyBvd24gbG9hZCBpbiB0aGUgY292ZXJlZCBzdGF0ZSBzcGFjZS5cbiIsCiAgICAgICIgIGV4cGxpY2l0UHJveHkgOiDiiIAge2cgaCBrfSwgbG9hZHNba10/ID0gc29tZSBpIOKGkiBtLnBvIOKfqGcsLmxvYWQga+KfqSDin6hnLC5mZW5jZeKfqSDihpIgbS5jb3ZlcnMg4p+oZywuZmVuY2Xin6kg4oaSXG4iLAogICAgICAiICAgIENvbnRyb2wgbSDin6hnLC5mZW5jZeKfqSDin6hoLC5pc3N1ZeKfqSDihpIgbS5pc3N1ZWQg4p+oaCwuaXNzdWXin6kg4p+oaCwud3JpdGXin6kg4oaSIG0uY2F1c2FsIOKfqGcsLmxvYWQga+KfqSDin6hoLC53cml0ZeKfqVxuIiwKICAgICAgIiAg4ouuXG4iLAogICAgICAiICAgICAgZXhhY3QgbGF3cy5leHBsaWNpdFByb3h5IGFjIChtLnJlYWRlciAoZmlyc3RTZWVuIHAgKGJ5IHNpbXApKSBmZW5jZSBzZXEpIChtLnNoYXJlZEZlbmNlIGZlbmNlKVxuIiwKICAgICAgIiAgICAgICAgdGFpbCBpc3N1ZWRcbiIKICAgICBdCiAgICB9CiAgIF0sCiAgICJzb3VyY2UiOiBbCiAgICAicHJvb2YgPSAoUEtHIC8gXCJXYXJwZHJpdmVcIiAvIFwiU2hhcmVkUmVhZGVyUnVuLmxlYW5cIikucmVhZF90ZXh0KCkuc3BsaXRsaW5lcygpXG4iLAogICAgInN0YXRlZCA9IG5leHQobiBmb3IgbiwgbGluZSBpbiBlbnVtZXJhdGUocHJvb2YpIGlmIGxpbmUubHN0cmlwKCkuc3RhcnRzd2l0aChcImV4cGxpY2l0UHJveHkgOlwiKSlcbiIsCiAgICAidXNlZCA9IG5leHQobiBmb3IgbiwgbGluZSBpbiBlbnVtZXJhdGUocHJvb2YpIGlmIFwiZXhhY3QgbGF3cy5leHBsaWNpdFByb3h5XCIgaW4gbGluZSlcbiIsCiAgICAicHJpbnQoKnByb29mW3N0YXRlZCAtIDEgOiBzdGF0ZWQgKyAyXSwgXCIgIOKLrlwiLCAqcHJvb2ZbdXNlZCA6IHVzZWQgKyAyXSwgc2VwPVwiXFxuXCIpIgogICBdCiAgfSwKICB7CiAgICJjZWxsX3R5cGUiOiAibWFya2Rvd24iLAogICAiaWQiOiAiYXNzdW1wdGlvbi1yZWFkIiwKICAgIm1ldGFkYXRhIjoge30sCiAgICJzb3VyY2UiOiBbCiAgICAiUmVhZCB0aGUgcnVsZSBhcyBcImlmIHRoZXNlIGZpdmUgdGhpbmdzIGhvbGQsIHRoZSBsb2FkIGhhcHBlbnMgYmVmb3JlIHRoZSByZWZpbGxcIi4gSGVyZSBgZ2BcbiIsCiAgICAiYW5kIGBoYCBjb3VudCB0aGUgbGFwcyBvZiBvbmUgc3RhZ2U6XG4iLAogICAgIlxuIiwKICAgICJ8IExlYW4gfCBJbiBwbGFpbiB3b3JkcyB8IEluIHRoZSBzYWZlIGtlcm5lbCB8XG4iLAogICAgInwgLS0tIHwgLS0tIHwgLS0tIHxcbiIsCiAgICAifCBgbG9hZHNba10/ID0gc29tZSBpYCB8IGxvYWQgbnVtYmVyIGBrYCByZWFkcyBlbGVtZW50IGBpYCB8IGBrID0gMGAsIGBpID0gMTA5M2AgKHJvdyAxNyDDlyA2NCArIGNvbHVtbiA1KSB8XG4iLAogICAgInwgYG0ucG8g4p+oZywubG9hZCBr4p+pIOKfqGcsLmZlbmNl4p+pYCB8IGluIGxhcCBgZ2AgdGhlIHJlYWRpbmcgdGhyZWFkIHJ1bnMgaXRzIGxvYWQgKipiZWZvcmUqKiBpdHMgb3duIGZlbmNlIHwgbGluZSAxMzEgYmVmb3JlIGxpbmUgMTM3IHxcbiIsCiAgICAifCBgbS5jb3ZlcnMg4p+oZywuZmVuY2Xin6lgIHwgdGhhdCBmZW5jZSBjb3ZlcnMgdGhpcyBzaGFyZWQtbWVtb3J5IGNlbGwgfCBgZmVuY2UucHJveHkuYXN5bmMuc2hhcmVkOjpjdGFgIHxcbiIsCiAgICAifCBgQ29udHJvbCBtIOKfqGcsLmZlbmNl4p+pIOKfqGgsLmlzc3Vl4p+pYCB8IGEgY2hhaW4gb2Ygc2FtZS10aHJlYWQgb3JkZXIgYW5kIG1hdGNoZWQgYmFycmllciBoYW5kb2ZmcyBsZWFkcyBmcm9tIHRoZSBmZW5jZSB0byBhIGxhdGVyIGNvcHkgYmVpbmcgaXNzdWVkIHwgZmVuY2UsIEVNUFRZIHJldHVybiwgcHJvZHVjZXIncyBFTVBUWSB3YWl0LCBjb3B5IGlzc3VlZCB8XG4iLAogICAgInwgYG0uaXNzdWVkIOKfqGgsLmlzc3Vl4p+pIOKfqGgsLndyaXRl4p+pYCB8IHRoYXQgY29weSBpcyB3aGF0IHdyaXRlcyB0aGUgYnl0ZXMgfCB0aGUgVE1BIGNvcHkgb2YgbGFwIGBoYCB8XG4iLAogICAgInwg4oeSIGBtLmNhdXNhbCDin6hnLC5sb2FkIGvin6kg4p+oaCwud3JpdGXin6lgIHwgKip0aGUgbG9hZCBpcyBvcmRlcmVkIGJlZm9yZSB0aGUgcmVmaWxsKiogfCBubyByYWNlIHxcbiIsCiAgICAiXG4iLAogICAgImBgYHRleHRcbiIsCiAgICAicmVhZGVyOiAgIGxvYWQg4oaSIGl0cyBjb3ZlcmluZyBmZW5jZSDihpIgRU1QVFkgYXJyaXZhbFxuIiwKICAgICIgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICDihpMgbWF0Y2hpbmcgYWNxdWlyZVxuIiwKICAgICJwcm9kdWNlcjogICAgICAgICAgICAgICAgICAgICAgICAgICBFTVBUWSB3YWl0IOKGkiBpc3N1ZSByZWZpbGwg4oaSIGFzeW5jIHdyaXRlXG4iLAogICAgImBgYFxuIiwKICAgICJcbiIsCiAgICAiVGhlIHJ1bGUgaXMgbmFycm93IG9uIHB1cnBvc2U6IHRoaXMgdGhyZWFkJ3MgbG9hZCwgdGhpcyB0aHJlYWQncyBmZW5jZSwgdGhpcyBjZWxsLiBJdCBjb21lc1xuIiwKICAgICJmcm9tIHRoZSBQVFggbWFudWFsJ3MgZGVzY3JpcHRpb24gb2YgYGZlbmNlLnByb3h5LmFzeW5jYCAocnVsZSBYMWEgaW4gdGhlXG4iLAogICAgIlthdWRpdF0oT3JkZXJBdWRpdC5tZCkpLiBMZWFuIGRvZXMgbm90IHByb3ZlIHRoYXQgYSBHUFUgb2JleXMgaXQuXG4iLAogICAgIlxuIiwKICAgICIjIyMgT25lIHByb29mIHN0ZXAgdGhhdCB1c2VzIGl0XG4iLAogICAgIlxuIiwKICAgICJUaGUgbGluZSBgZXhhY3QgbGF3cy5leHBsaWNpdFByb3h5IOKApmAgYWJvdmUgaXMgdGhlIGdlbmVyYWwgcHJvb2YgKGBpbnRlcnByZXRgLCBjYXNlIGByZXR1cm5lZGApXG4iLAogICAgImNhbGxpbmcgdGhlIGFzc3VtcHRpb24uIEl0cyBmaXZlIGFyZ3VtZW50cyBhcmUgdGhlIGZpdmUgcHJlbWlzZXMsIGluIG9yZGVyOlxuIiwKICAgICJcbiIsCiAgICAiMS4gYGFjYDogdGhlIGxvYWQgbGlzdCBzYXlzIG9jY3VycmVuY2UgYGtgIHJlYWRzIHRoaXMgZWxlbWVudC4gKipUaGUga2VybmVsIHN1cHBsaWVzIHRoaXMuKipcbiIsCiAgICAiMi4gYG0ucmVhZGVyIOKApiBzZXFgOiB0aGUgbG9hZCBhbmQgdGhlIGZlbmNlIGFyZSBpbiB0aGUgc2FtZSByZWFkZXIgbGFwLCBsb2FkIGZpcnN0LlxuIiwKICAgICIzLiBgbS5zaGFyZWRGZW5jZSBmZW5jZWA6IHRoZSBmZW5jZSByZWFsbHkgb2NjdXJzIGluIHRoZSBydW4uXG4iLAogICAgIjQuIGB0YWlsYDogc3RhcnQgYXQgdGhlIHJlZmlsbCBhbmQgd2FsayBiYWNrd2FyZHMuIEEgd3JpdGUgbmVlZHMgYW4gaXNzdWVkIGNvcHkuIFRoZSBpc3N1ZVxuIiwKICAgICIgICBuZWVkcyB0aGUgcHJvZHVjZXIncyBzdWNjZXNzZnVsIEVNUFRZIHdhaXQuIFRoYXQgd2FpdCBuZWVkcyB0aGUgcmVhZGVyJ3MgRU1QVFkgYXJyaXZhbC4gVGhlXG4iLAogICAgIiAgIGFycml2YWwgY29tZXMgYWZ0ZXIgdGhlIGZlbmNlIGluIHRoZSByZWFkZXIncyBvd24gY29kZS5cbiIsCiAgICAiNS4gYGlzc3VlZGA6IHRoZSBzYW1lIHdhbGsgZm91bmQgdGhlIGNvcHkgdGhhdCB3cm90ZSB0aGUgYnl0ZXMuXG4iLAogICAgIlxuIiwKICAgICJUaGUgcHJvb2Ygb2YgdGhpcyBtb2RlbCBpcyBzaGFyZWQgYWNyb3NzIGxvYWQgbGlzdHMgYW5kIGxhcHMuIEEga2VybmVsIGF1dGhvciBuZWVkIG5vdFxuIiwKICAgICJyZS1wcm92ZSB0aGUgZml2ZS1zdGVwIGFyZ3VtZW50LiBUaGUgY29tcGlsZXItc2lkZSBjaGVjayBtdXN0IHN0aWxsIHNob3cgdGhhdCB0aGUgYWN0dWFsXG4iLAogICAgImxvYWRzLCBsYW5lcywgd2FpdHMsIGFkZHJlc3NlcyBhbmQgZmVuY2VzIGZpdCB0aGlzIG1vZGVsIGZvciB0aGUgc3BlY2lmaWVkIGxhdW5jaC5cbiIsCiAgICAiRm9yIHRoaXMgcmVhZGVyIHRoZSBleHRyYWN0ZWQgbG9hZCBsaXN0IGlzIGBbMTA5M11gOiIKICAgXQogIH0sCiAgewogICAiY2VsbF90eXBlIjogImNvZGUiLAogICAiZXhlY3V0aW9uX2NvdW50IjogNiwKICAgImlkIjogImFwcGx5IiwKICAgIm1ldGFkYXRhIjoge30sCiAgICJvdXRwdXRzIjogWwogICAgewogICAgICJuYW1lIjogInN0ZG91dCIsCiAgICAgIm91dHB1dF90eXBlIjogInN0cmVhbSIsCiAgICAgInRleHQiOiBbCiAgICAgICJXYXJwZHJpdmUuU2hhcmVkUmVhZGVyLlJlcG9ydC5jb25kaXRpb25hbFxuIiwKICAgICAgIldhcnBkcml2ZS5TaGFyZWRSZWFkZXIuUmVwb3J0Lm1pc3NpbmdGZW5jZVxuIiwKICAgICAgIidXYXJwZHJpdmUuU2hhcmVkUmVhZGVyLmJhc2VsaW5lJyBkZXBlbmRzIG9uIGF4aW9tczogW3Byb3BleHQsIENsYXNzaWNhbC5jaG9pY2UsIFF1b3Quc291bmRdXG4iCiAgICAgXQogICAgfQogICBdLAogICAic291cmNlIjogWwogICAgImxlYW4oXCJcIlwiXG4iLAogICAgImltcG9ydCBXYXJwZHJpdmUuU2hhcmVkUmVhZGVyUnVuXG4iLAogICAgIm9wZW4gV2FycGRyaXZlIFdhcnBkcml2ZS5TaGFyZWRSZWFkZXJcbiIsCiAgICAiXG4iLAogICAgImRlZiBsb2FkcyA6IExpc3QgTmF0IDo9IFsxMDkzXSAgIC0tIG9uZSBsb2FkIHBlciBsYXA6IGVsZW1lbnQgKDE3LCA1KVxuIiwKICAgICJcbiIsCiAgICAiI2V2YWwgYXNzZXNzICh3aXRuZXNzUmluZyAxMjgpIOKfqGxvYWRzLCB0cnVl4p+pICAgIC0tIGxvYWRzIGZlbmNlZCBiZWZvcmUgdGhlIHN0YWdlIGlzIHJldHVybmVkXG4iLAogICAgIiNldmFsIGFzc2VzcyAod2l0bmVzc1JpbmcgMTI4KSDin6hsb2FkcywgZmFsc2Xin6kgICAtLSB0aGUgc2FtZSBsb2FkcyB3aXRoIG5vIGZlbmNlIGJlZm9yZSByZXR1cm5cbiIsCiAgICAiXG4iLAogICAgIi0tIFRoZSByZXVzYWJsZSB0aGVvcmVtIGFwcGxpZWQgdG8gdGhpcyBrZXJuZWw6IGluIGV2ZXJ5IHJ1biBvZiB0aGUgcmluZywgb2YgYW55IGxlbmd0aCxcbiIsCiAgICAiLS0gZWFjaCBsb2FkIGFuZCBlYWNoIGZpbGwgb2YgdGhlIHNhbWUgYnl0ZXMgYXJlIG9yZGVyZWQuIGJ5IGRlY2lkZSByZS1jaGVja3MgdGhlIGZpcnN0IGFuc3dlci5cbiIsCiAgICAiZXhhbXBsZSB7ZXMgdH0gKHJ1biA6IE1hY2hpbmUuU3RlcHMgbG9hZHMubGVuZ3RoIE1hY2hpbmUuaW5pdGlhbCBlcyB0KSA6PVxuIiwKICAgICIgIGNoZWNrZWRSdW4gKHIgOj0gd2l0bmVzc1JpbmcgMTI4KSAocmQgOj0g4p+obG9hZHMsIHRydWXin6kpIChieSBkZWNpZGUpIHJmbCBydW5cbiIsCiAgICAiXG4iLAogICAgIiNwcmludCBheGlvbXMgYmFzZWxpbmVcbiIsCiAgICAiXCJcIlwiKSIKICAgXQogIH0sCiAgewogICAiY2VsbF90eXBlIjogIm1hcmtkb3duIiwKICAgImlkIjogImxhdGUtbG9hZCIsCiAgICJtZXRhZGF0YSI6IHt9LAogICAic291cmNlIjogWwogICAgImBjb25kaXRpb25hbGAgaXMgYSBtb2RlbCB2ZXJkaWN0LiBVc2luZyBpdCBmb3IgYW4gYWN0dWFsIGtlcm5lbCBhZGRpdGlvbmFsbHkgbmVlZHMgdGhlIFBUWCBydWxlcywgaG9zdC9kZXNjcmlwdG9yIGJpbmRpbmcsIGFuZCBlbWl0dGVkLWNvZGUgY2hlY2tzIGRlc2NyaWJlZCBiZWxvdy4gRm9yXG4iLAogICAgImBtaXNzaW5nRmVuY2VgLCBMZWFuIHByb3ZlcyB0aGF0IG5vIGNlcnRpZmljYXRlIGV4aXN0cyAoYHJlZnVzZWRgKS5cbiIsCiAgICAiXG4iLAogICAgIioqVGhlIGxhdGUgbG9hZC4qKiBJbiB0aGUgc2Vjb25kIGtlcm5lbCBwcmVtaXNlIDIgaXMgZmFsc2U6IHRoZSBsb2FkIChsaW5lIDEzNCkgY29tZXMgYWZ0ZXJcbiIsCiAgICAidGhlIGZlbmNlICgxMjgpIGFuZCBhZnRlciB0aGUgc3RhZ2Ugd2FzIHJldHVybmVkICgxMzApLiBObyBydWxlIG9yZGVycyBpdCBhZ2FpbnN0IHRoZSByZWZpbGwsXG4iLAogICAgInNvIHRoZSB0aGVvcmVtIGRvZXMgbm90IGRlc2NyaWJlIHRoaXMga2VybmVsLiBEZWNpZGluZyB3aGV0aGVyIGNvbXBpbGVkIGNvZGUgaXMgYSBrZXJuZWwgdGhlXG4iLAogICAgInRoZW9yZW0gZGVzY3JpYmVzIGlzIHRoZSBqb2Igb2YgYSBQeXRob24gY2hlY2tlciwgd2hpY2ggcmVhZHMgdGhlIFBUWCBhbmQgbmV2ZXIgdGhlIHNvdXJjZVxuIiwKICAgICJhbm5vdGF0aW9uczoiCiAgIF0KICB9LAogIHsKICAgImNlbGxfdHlwZSI6ICJjb2RlIiwKICAgImV4ZWN1dGlvbl9jb3VudCI6IDcsCiAgICJpZCI6ICJsZWFzZSIsCiAgICJtZXRhZGF0YSI6IHt9LAogICAib3V0cHV0cyI6IFsKICAgIHsKICAgICAibmFtZSI6ICJzdGRvdXQiLAogICAgICJvdXRwdXRfdHlwZSI6ICJzdHJlYW0iLAogICAgICJ0ZXh0IjogWwogICAgICAicmV1c2Utc2Vjb25kLnB0eCAgICAgICAgIGV4aXQgMCAgeydiZjE2X3JlYWRzJzogWzEwOTNdLCAnaXRlcmF0aW9ucyc6IDcsICdsZWFuX21vZGVsX2NoZWNrZWQnOiBUcnVlfVxuIiwKICAgICAgInJldXNlLWFmdGVyLXJlbGVhc2UucHR4ICBleGl0IDEgIE5PVCBDRVJUSUZJRUQ6IFBUWCBsaW5lIDEzNCwgdGhyZWFkIDMyLCAoJ2Z1bGwnLCAxKTogc2hhcmVkIHJlYWQgb3V0c2lkZSBhY3F1aXJlZCByZWFkZXIgbGVhc2VcbiIKICAgICBdCiAgICB9CiAgIF0sCiAgICJzb3VyY2UiOiBbCiAgICAiZm9yIG5hbWUgaW4gKFwicmV1c2Utc2Vjb25kLnB0eFwiLCBcInJldXNlLWFmdGVyLXJlbGVhc2UucHR4XCIpOlxuIiwKICAgICIgICAgY29kZSwgYW5zd2VyID0gY2hlY2soXCJyZXVzZVwiLCBGSVhUVVJFUyAvIG5hbWUsIFwiLS1jaGVjay1sZWFuXCIpXG4iLAogICAgIiAgICBpZiBjb2RlID09IDA6XG4iLAogICAgIiAgICAgICAgYW5zd2VyID0ge2tleTogYW5zd2VyW2tleV0gZm9yIGtleSBpbiAoXCJiZjE2X3JlYWRzXCIsIFwiaXRlcmF0aW9uc1wiLCBcImxlYW5fbW9kZWxfY2hlY2tlZFwiKX1cbiIsCiAgICAiICAgIHByaW50KGZcIntuYW1lOjI0fSBleGl0IHtjb2RlfSAge2Fuc3dlcn1cIikiCiAgIF0KICB9LAogIHsKICAgImNlbGxfdHlwZSI6ICJtYXJrZG93biIsCiAgICJpZCI6ICJyb3V0ZSIsCiAgICJtZXRhZGF0YSI6IHt9LAogICAic291cmNlIjogWwogICAgIiMjIDMuIEEgc2Vjb25kIHByb21pc2U6IGlzIGl0IHRoZSByaWdodCB0aWxlP1xuIiwKICAgICJcbiIsCiAgICAiQSBzYWZlIGhhbmRvZmYgc2F5cyBub3RoaW5nIGFib3V0ICoqd2hhdCoqIHdhcyBoYW5kZWQgb3Zlci4gQSB0aGlyZCBjb21waWxlZCBrZXJuZWwsXG4iLAogICAgImByZXVzZS13cm9uZy1zb3VyY2UucHR4YCwga2VlcHMgdGhlIHNhZmUgcmVhZGVyLCBidXQgaXRzIHByb2R1Y2VyIGNvcGllcyB0aWxlIDAgb24gZXZlcnkgdHVyblxuIiwKICAgICIoYHBhcmFtcy5zcmNbTm9uZSwgMF1gIGluc3RlYWQgb2YgYHBhcmFtcy5zcmNbTm9uZSwgaV1gKS4gVGlsZSAwIGlzIGluIGJvdW5kcywgZXZlcnkgYmFycmllclxuIiwKICAgICJpcyB1c2VkIGNvcnJlY3RseSwgYW5kIHRoZSByZWFkZXIgbG9hZHMgaW5zaWRlIGl0cyBsZWFzZS4gQSBudW1lcmljYWwgdGVzdCB3aG9zZSB0aWxlcyBhbGxcbiIsCiAgICAiaG9sZCB0aGUgc2FtZSBkYXRhIHdvdWxkIHBhc3MgdG9vLlxuIiwKICAgICJcbiIsCiAgICAiQ2F0Y2hpbmcgdGhpcyBuZWVkcyBhIG5ldywgaW5kZXBlbmRlbnQgaW5wdXQ6ICoqd2hhdCB0aGUgYWxnb3JpdGhtIGludGVuZHMqKi4gRm9yXG4iLAogICAgImBJbnRlcmlvclNhbXBsZWAsIHR1cm4gYGtgIGNvcGllcyB0aWxlIGBrYCwgc28gYSBzZXZlbi10aWxlIGxhdW5jaCB3YW50cyBgMCwxLDIsMyw0LDUsNmAuIFRoZVxuIiwKICAgICJjaGVja2VyIGBpdGVtX3JvdXRlYCByZWFkcyB0aGUgc291cmNlIGNvb3JkaW5hdGVzIG9mIGVhY2ggY29tcGlsZWQgY29weS4gTGVhbiB0aGVuIGNoZWNrcyB0aGVcbiIsCiAgICAiY29tcGFyaXNvbiB3aXRoIHRoZSBpbnRlbnQgYW5kIHRpZXMgZWFjaCByZWFkZXIgbG9hZCB0byB0aGUgY29weSB0aGF0IGxhc3QgZmlsbGVkIGl0cyBzdGFnZVxuIiwKICAgICIoW2BJdGVtUm91dGVgXShXYXJwZHJpdmUvSXRlbVJvdXRlLmxlYW4pKS4gTm93IHJ1biBib3RoIGNoZWNrcyBvbiBhbGwgdGhyZWUga2VybmVsczoiCiAgIF0KICB9LAogIHsKICAgImNlbGxfdHlwZSI6ICJjb2RlIiwKICAgImV4ZWN1dGlvbl9jb3VudCI6IDgsCiAgICJpZCI6ICJtYXRyaXgiLAogICAibWV0YWRhdGEiOiB7fSwKICAgIm91dHB1dHMiOiBbCiAgICB7CiAgICAgIm5hbWUiOiAic3Rkb3V0IiwKICAgICAib3V0cHV0X3R5cGUiOiAic3RyZWFtIiwKICAgICAidGV4dCI6IFsKICAgICAgInJldXNlLXNlY29uZC5wdHhcbiIsCiAgICAgICIgIHNhZmUgdG8gcmVhZD8gIGV4aXQgMCAgcGFzczogZWFjaCBsYXAgbG9hZHMgQkYxNiBlbGVtZW50IFsxMDkzXSBpbnNpZGUgaXRzIGxlYXNlXG4iLAogICAgICAiICByaWdodCB0aWxlPyAgICBleGl0IDAgIG1hdGNoOiBpbnRlbnQgWzAsIDEsIDIsIDMsIDQsIDUsIDZdLCBQVFggcmVxdWVzdHMgWzAsIDEsIDIsIDMsIDQsIDUsIDZdXG4iCiAgICAgXQogICAgfSwKICAgIHsKICAgICAibmFtZSI6ICJzdGRvdXQiLAogICAgICJvdXRwdXRfdHlwZSI6ICJzdHJlYW0iLAogICAgICJ0ZXh0IjogWwogICAgICAicmV1c2UtYWZ0ZXItcmVsZWFzZS5wdHhcbiIsCiAgICAgICIgIHNhZmUgdG8gcmVhZD8gIGV4aXQgMSAgTk9UIENFUlRJRklFRDogUFRYIGxpbmUgMTM0LCB0aHJlYWQgMzIsICgnZnVsbCcsIDEpOiBzaGFyZWQgcmVhZCBvdXRzaWRlIGFjcXVpcmVkIHJlYWRlciBsZWFzZVxuIiwKICAgICAgIiAgcmlnaHQgdGlsZT8gICAgZXhpdCAyICBOT1QgQ0VSVElGSUVEOiBQVFggbGluZSAxMzQsIHRocmVhZCAzMiwgKCdmdWxsJywgMSk6IHNoYXJlZCByZWFkIG91dHNpZGUgYWNxdWlyZWQgcmVhZGVyIGxlYXNlXG4iCiAgICAgXQogICAgfSwKICAgIHsKICAgICAibmFtZSI6ICJzdGRvdXQiLAogICAgICJvdXRwdXRfdHlwZSI6ICJzdHJlYW0iLAogICAgICJ0ZXh0IjogWwogICAgICAicmV1c2Utd3Jvbmctc291cmNlLnB0eFxuIiwKICAgICAgIiAgc2FmZSB0byByZWFkPyAgZXhpdCAwICBwYXNzOiBlYWNoIGxhcCBsb2FkcyBCRjE2IGVsZW1lbnQgWzEwOTNdIGluc2lkZSBpdHMgbGVhc2VcbiIsCiAgICAgICIgIHJpZ2h0IHRpbGU/ICAgIGV4aXQgMSAgbWlzbWF0Y2g6IGludGVudCBbMCwgMSwgMiwgMywgNCwgNSwgNl0sIFBUWCByZXF1ZXN0cyBbMCwgMCwgMCwgMCwgMCwgMCwgMF0sIGZpcnN0IGRpZmZlcnMgYXQgdHVybiAxXG4iCiAgICAgXQogICAgfQogICBdLAogICAic291cmNlIjogWwogICAgImRlZiByZXBvcnQocHR4OiBQYXRoLCBpbnRlbnQ6IHN0ciA9IFwiMCwxLDIsMyw0LDUsNlwiLCAqLCBleHBlY3RlZF9jb2Rlcz1Ob25lKSAtPiBzdHI6XG4iLAogICAgIiAgICBzYWZlLCBsZWFzZSA9IGNoZWNrKFwicmV1c2VcIiwgcHR4LCBcIi0tY2hlY2stbGVhblwiKVxuIiwKICAgICIgICAgaWYgc2FmZSA9PSAwOlxuIiwKICAgICIgICAgICAgIGxlYXNlID0gZlwicGFzczogZWFjaCBsYXAgbG9hZHMgQkYxNiBlbGVtZW50IHtsZWFzZVsnYmYxNl9yZWFkcyddfSBpbnNpZGUgaXRzIGxlYXNlXCJcbiIsCiAgICAiICAgIHJpZ2h0LCByb3V0ZSA9IGNoZWNrKFwiaXRlbV9yb3V0ZVwiLCBwdHgsIFwiLS1leHBlY3RcIiwgaW50ZW50KVxuIiwKICAgICIgICAgaWYgZXhwZWN0ZWRfY29kZXMgaXMgbm90IE5vbmU6XG4iLAogICAgIiAgICAgICAgYXNzZXJ0IChzYWZlLCByaWdodCkgPT0gZXhwZWN0ZWRfY29kZXMsIChwdHgubmFtZSwgc2FmZSwgbGVhc2UsIHJpZ2h0LCByb3V0ZSlcbiIsCiAgICAiICAgICAgICBpZiByaWdodCA9PSAxOlxuIiwKICAgICIgICAgICAgICAgICBhc3NlcnQgcm91dGVbXCJmaXJzdF9taXNtYXRjaFwiXSA9PSAxIGFuZCByb3V0ZVtcIm9ic2VydmVkXCJdID09IFswXSAqIDdcbiIsCiAgICAiICAgICAgICBpZiBzYWZlICE9IDA6XG4iLAogICAgIiAgICAgICAgICAgIGFzc2VydCBcIm91dHNpZGUgYWNxdWlyZWQgcmVhZGVyIGxlYXNlXCIgaW4gbGVhc2VcbiIsCiAgICAiICAgIGlmIHJpZ2h0IGluICgwLCAxKTpcbiIsCiAgICAiICAgICAgICBkaWZmZXJzID0gZlwiLCBmaXJzdCBkaWZmZXJzIGF0IHR1cm4ge3JvdXRlWydmaXJzdF9taXNtYXRjaCddfVwiIGlmIHJpZ2h0IGVsc2UgXCJcIlxuIiwKICAgICIgICAgICAgIHJvdXRlID0gZlwie3JvdXRlWyd2ZXJkaWN0J119OiBpbnRlbnQge3JvdXRlWydleHBlY3RlZCddfSwgUFRYIHJlcXVlc3RzIHtyb3V0ZVsnb2JzZXJ2ZWQnXX17ZGlmZmVyc31cIlxuIiwKICAgICIgICAgcmV0dXJuIGZcIiAgc2FmZSB0byByZWFkPyAgZXhpdCB7c2FmZX0gIHtsZWFzZX1cXG4gIHJpZ2h0IHRpbGU/ICAgIGV4aXQge3JpZ2h0fSAge3JvdXRlfVwiXG4iLAogICAgIlxuIiwKICAgICJcbiIsCiAgICAiZm9yIG5hbWUsIGNvZGVzIGluIFsoXCJyZXVzZS1zZWNvbmQucHR4XCIsICgwLCAwKSksIChcInJldXNlLWFmdGVyLXJlbGVhc2UucHR4XCIsICgxLCAyKSksXG4iLAogICAgIiAgICAgICAgICAgICAgICAgICAgKFwicmV1c2Utd3Jvbmctc291cmNlLnB0eFwiLCAoMCwgMSkpXTpcbiIsCiAgICAiICAgIHByaW50KG5hbWUsIHJlcG9ydChGSVhUVVJFUyAvIG5hbWUsIGV4cGVjdGVkX2NvZGVzPWNvZGVzKSwgc2VwPVwiXFxuXCIpIgogICBdCiAgfSwKICB7CiAgICJjZWxsX3R5cGUiOiAibWFya2Rvd24iLAogICAiaWQiOiAibWF0cml4LXJlYWQiLAogICAibWV0YWRhdGEiOiB7fSwKICAgInNvdXJjZSI6IFsKICAgICIjIyMgV2hhdCBwYXNzZXMgd2hlbiwgYW5kIHdoeVxuIiwKICAgICJcbiIsCiAgICAifCBDb21waWxlZCBrZXJuZWwgfCBTYWZlIHRvIHJlYWQ/IHwgUmlnaHQgdGlsZT8gfCBXaHkgfFxuIiwKICAgICJ8IC0tLSB8IC0tLSB8IC0tLSB8IC0tLSB8XG4iLAogICAgInwgYHJldXNlLXNlY29uZC5wdHhgIHwgcGFzcyB8IG1hdGNoIHwgVGhlIGxvYWQgc2l0cyBiZXR3ZWVuIHRoZSB3YWl0IGFuZCB0aGUgZmVuY2UsIGFuZCB0dXJuIGBrYCByZXF1ZXN0cyB0aWxlIGBrYC4gfFxuIiwKICAgICJ8IGByZXVzZS1hZnRlci1yZWxlYXNlLnB0eGAgfCAqKnJlZnVzZWQqKiBhdCBsaW5lIDEzNCB8IG5vIGNsYWltIHwgVGhlIGxvYWQgaXMgb3V0c2lkZSB0aGUgbGVhc2UuIFwiV2hpY2ggdGlsZSBkaWQgdGhlIHJlYWRlciBzZWU/XCIgaGFzIG5vIGFuc3dlciBmb3IgYSByZWFkIHRoYXQgY2FuIHJhY2UgdGhlIHJlZmlsbCwgc28gdGhlIHRvb2wgcmVmdXNlcyBpbnN0ZWFkIG9mIHJlcG9ydGluZyBhIG1hdGNoLiB8XG4iLAogICAgInwgYHJldXNlLXdyb25nLXNvdXJjZS5wdHhgIHwgcGFzcyB8ICoqbWlzbWF0Y2gqKiBhdCB0dXJuIDEgfCBUaGUgaGFuZG9mZiBpcyBwZXJmZWN0IGFuZCB0aWxlIDAgaXMgYSBsZWdhbCB0aWxlLiBPbmx5IHRoZSBpbmRlcGVuZGVudCBpbnRlbnQgY2F0Y2hlcyBpdC4gVHVybiAwIGFncmVlcywgc28gYSBvbmUtdGlsZSBsYXVuY2ggY291bGQgbm90IHRlbGwgdGhlIHR3byBrZXJuZWxzIGFwYXJ0LiB8XG4iLAogICAgIlxuIiwKICAgICJgaXRlbV9yb3V0ZWAgZXhpdHMgMCBmb3IgYSBtYXRjaCwgMSBmb3IgYSBjaGVja2VkIG1pc21hdGNoLCBhbmQgMiB3aGVuIGl0IGNhbiBtYWtlIG5vIGNsYWltLlxuIiwKICAgICJBIGhhbmRvZmYgcGFzcyBkb2VzIG5vdCBpbXBseSBhIHNvdXJjZSBtYXRjaC4gVGhlIHJvdXRlIGNoZWNrZXIgcmVxdWlyZXMgYSB2YWxpZCBoYW5kb2ZmIGJlZm9yZSBpbnRlcnByZXRpbmcgd2hhdCBhIHJlYWRlciBpcyBlbnRpdGxlZCB0byByZWFkLlxuIiwKICAgICJcbiIsCiAgICAiIyMgNC4gWW91ciB0dXJuXG4iLAogICAgIlxuIiwKICAgICJUaGUgbmV4dCBjZWxsIGVkaXRzIGEgdGVtcG9yYXJ5IGNvcHkgb2YgdGhlIHNhZmUga2VybmVsJ3MgUFRYLCBhcyBpZiB0aGUgY29tcGlsZXIgaGFkIGVtaXR0ZWRcbiIsCiAgICAic29tZXRoaW5nIGVsc2UsIGFuZCBydW5zIGJvdGggY2hlY2tzLiBVbmVkaXRlZCwgYm90aCBwYXNzLiBDaGFuZ2Ugb25lIGtub2IgYXQgYSB0aW1lIGFuZFxuIiwKICAgICJwcmVkaWN0IHRoZSBhbnN3ZXIgYmVmb3JlIHlvdSBydW4gaXQ6XG4iLAogICAgIlxuIiwKICAgICIxLiBgTE9BRF9BVCA9IDgzMThgLCB0aGUgbGFzdCBlbGVtZW50IG9mIHRoZSBzdGFnZS4gVGhlbiBgODMyMGAuXG4iLAogICAgIjIuIGBST1dfU1RFUCA9IDBgLiBUaGVuIGAxMjhgLlxuIiwKICAgICIzLiBgSU5URU5UID0gXCIwLDEsMiwzLDQsNSw1XCJgLiBXaGljaCBjaGVjayBjaGFuZ2VzIGl0cyBhbnN3ZXIsIGFuZCB3aGljaCBkb2VzIG5vdD9cbiIsCiAgICAiNC4gSW4gdGhlIExlYW4gY2VsbCBvZiBzZWN0aW9uIDIsIGNoYW5nZSBgbG9hZHNgIHRvIGBbNywgNywgMTA5M11gLCB0aGVuIHRvIGBbNDA5Nl1gLiIKICAgXQogIH0sCiAgewogICAiY2VsbF90eXBlIjogImNvZGUiLAogICAiZXhlY3V0aW9uX2NvdW50IjogOSwKICAgImlkIjogImV4ZXJjaXNlIiwKICAgIm1ldGFkYXRhIjoge30sCiAgICJvdXRwdXRzIjogWwogICAgewogICAgICJuYW1lIjogInN0ZG91dCIsCiAgICAgIm91dHB1dF90eXBlIjogInN0cmVhbSIsCiAgICAgInRleHQiOiBbCiAgICAgICJMT0FEX0FUPTIzMTQgIFJPV19TVEVQPTY0ICBJTlRFTlQ9MCwxLDIsMyw0LDUsNlxuIiwKICAgICAgIiAgc2FmZSB0byByZWFkPyAgZXhpdCAwICBwYXNzOiBlYWNoIGxhcCBsb2FkcyBCRjE2IGVsZW1lbnQgWzEwOTNdIGluc2lkZSBpdHMgbGVhc2VcbiIsCiAgICAgICIgIHJpZ2h0IHRpbGU/ICAgIGV4aXQgMCAgbWF0Y2g6IGludGVudCBbMCwgMSwgMiwgMywgNCwgNSwgNl0sIFBUWCByZXF1ZXN0cyBbMCwgMSwgMiwgMywgNCwgNSwgNl1cbiIKICAgICBdCiAgICB9CiAgIF0sCiAgICJzb3VyY2UiOiBbCiAgICAiTE9BRF9BVCA9IDIzMTQgICAgICAgICAgICAgIyBieXRlIHRoZSByZWFkZXIgbG9hZHMsIGZyb20gdGhlIHN0YWdlIHBvaW50ZXI6IDEyOCArIDIgKiAxMDkzXG4iLAogICAgIlJPV19TVEVQID0gNjQgICAgICAgICAgICAgICMgc291cmNlIHJvd3MgdGhlIHByb2R1Y2VyIGFkdmFuY2VzIHBlciB0dXJuOyBvbmUgdGlsZSBpcyA2NCByb3dzXG4iLAogICAgIklOVEVOVCA9IFwiMCwxLDIsMyw0LDUsNlwiICAgIyB0aGUgc291cmNlIHRpbGUgeW91IGludGVuZCBvbiBlYWNoIG9mIHRoZSBzZXZlbiB0dXJuc1xuIiwKICAgICJcbiIsCiAgICAicHR4ID0gKEZJWFRVUkVTIC8gXCJyZXVzZS1zZWNvbmQucHR4XCIpLnJlYWRfdGV4dCgpXG4iLAogICAgImZvciBvbGQsIG5ldyBpbiAoKFwiKzIzMTRdXCIsIGZcIit7TE9BRF9BVH1dXCIpLCAoXCIlcjM0LCAlcjM0LCA2NDtcIiwgZlwiJXIzNCwgJXIzNCwge1JPV19TVEVQfTtcIikpOlxuIiwKICAgICIgICAgYXNzZXJ0IHB0eC5jb3VudChvbGQpID09IDEsIGZcInRoZSBmaXh0dXJlIGNoYW5nZWQ6IHtvbGR9XCJcbiIsCiAgICAiICAgIHB0eCA9IHB0eC5yZXBsYWNlKG9sZCwgbmV3KVxuIiwKICAgICJ3aXRoIHRlbXBmaWxlLlRlbXBvcmFyeURpcmVjdG9yeSgpIGFzIHNjcmF0Y2g6XG4iLAogICAgIiAgICBlZGl0ZWQgPSBQYXRoKHNjcmF0Y2gpIC8gXCJlZGl0ZWQucHR4XCJcbiIsCiAgICAiICAgIGVkaXRlZC53cml0ZV90ZXh0KHB0eClcbiIsCiAgICAiICAgIHByaW50KGZcIkxPQURfQVQ9e0xPQURfQVR9ICBST1dfU1RFUD17Uk9XX1NURVB9ICBJTlRFTlQ9e0lOVEVOVH1cIiwgcmVwb3J0KGVkaXRlZCwgSU5URU5UKSwgc2VwPVwiXFxuXCIpIgogICBdCiAgfSwKICB7CiAgICJjZWxsX3R5cGUiOiAibWFya2Rvd24iLAogICAiaWQiOiAiY2xhaW1zIiwKICAgIm1ldGFkYXRhIjoge30sCiAgICJzb3VyY2UiOiBbCiAgICAiIyMgV2hhdCB5b3UgY2FuIG5vdyBjbGFpbVxuIiwKICAgICJcbiIsCiAgICAiRm9yIGBJbnRlcmlvclNhbXBsZWAgbGF1bmNoZWQgb24gc2V2ZW4gdGlsZXM6XG4iLAogICAgIlxuIiwKICAgICItICoqUHJvdmVkIGluIExlYW4sIGZvciBldmVyeSBydW4gb2YgdGhlIHJpbmcgbW9kZWw6KiogYSBsb2FkIG1hZGUgYmVmb3JlIGl0cyBmZW5jZSBpcyBvcmRlcmVkXG4iLAogICAgIiAgYWdhaW5zdCBldmVyeSByZWZpbGwgb2YgaXRzIHN0YWdlLCBhbmQgZWFjaCBsb2FkIGZvbGxvd3MgdGhlIHdyaXRlIG9mIGl0cyBvd24gdHVybidzIGNvcHlcbiIsCiAgICAiICB3aXRoIG5vIGxhdGVyIHdyaXRlIHRvIHRoYXQgc3RhZ2UgaW4gYmV0d2Vlbi5cbiIsCiAgICAiLSAqKkNoZWNrZWQgYnkgYSB0cnVzdGVkIFB5dGhvbiBwcm9ncmFtLCBmb3IgdGhpcyBQVFggZmlsZSBhbmQgdGhpcyBsYXVuY2ggc2l6ZToqKiB0aGUgY29tcGlsZWRcbiIsCiAgICAiICBsb2FkcyBhcmUgd2hlcmUgdGhlIG1vZGVsIHB1dHMgdGhlbSwgYW5kIGVhY2ggcmVhY2hlZCBjb3B5IGNhbiByZXF1ZXN0IG9ubHkgdGhlIHJlcG9ydGVkIHRpbGUgZm9yIHRoYXQgdHVybi4gQSBwYXRoIGV4cGxvcmVkIGJ5IHRoZSBjaGVja2VyIG5lZWQgbm90IGJlIGEgZmVhc2libGUgR1BVIGV4ZWN1dGlvbi5cbiIsCiAgICAiLSAqKkFzc3VtZWQ6KiogYGV4cGxpY2l0UHJveHlgIGFuZCBpdHMgdHdvIHNpYmxpbmcgcnVsZXMgbWF0Y2ggdGhlIGhhcmR3YXJlLCB0aGUgdGVuc29yXG4iLAogICAgIiAgZGVzY3JpcHRvciBtYXBzIGEgcmVxdWVzdGVkIHRpbGUgdG8gdGhlIHJpZ2h0IG1lbW9yeSwgYW5kIHRoZSBhc3NlbWJsZXIgcHJlc2VydmVzIHRoZSBQVFguXG4iLAogICAgIi0gKipOb3QgY2xhaW1lZDoqKiBvdXRwdXQgdmFsdWVzLCBwcm9ncmVzcywgb3IgYW55IG90aGVyIGtlcm5lbCBvciBsYXVuY2ggc2l6ZS5cbiIsCiAgICAiXG4iLAogICAgIkZvciBvdGhlciBwcmltaXRpdmVzOiBbam9pbmVkIHJldHVybnNdKFBvcnRmb2xpby5tZCkgZGlzdGluZ3Vpc2ggMTI5IHJlcXVpcmVkIGNvbnRyaWJ1dGlvbnMgZnJvbSBhIHNob3J0IGNvdW50IG9mIDEyODsgW1NNRU0gZ2VvbWV0cnldKFNtZW1QbGFuLm1kKSBkaXN0aW5ndWlzaGVzIHNhZmVseSBzZXBhcmF0ZSBzdGFnZXMgZnJvbSBhIGNyb3NzLXN0YWdlIGFsaWFzIGF0IGJ5dGUgMTYsMzg0IGluIGEgbW9kaWZpZWQgbGF5b3V0OyBbVE1FTSByZXRpcmVtZW50XShUbWVtUmV0aXJlLm1kKSBhc2tzIGlmIG9sZCBvcGVyYXRpb25zIGNhbiBzdXJ2aXZlIGRlYWxsb2NhdGlvbi4gVGhlc2UgYXJlIGNvbXBvbmVudCByZXN1bHRzLCBub3Qgd2hvbGUtRkE0IHByb29mcy5cbiIsCiAgICAiXG4iLAogICAgIlRvIGFkZCBhIHByb21pc2Ugb2YgeW91ciBvd24sIGZvbGxvdyBbRXh0ZW5kLm1kXShFeHRlbmQubWQpLiBGb3IgbW9yZSBkZXB0aCBzZWVcbiIsCiAgICAiW0tlcm5lbENvbnRyYWN0cy5tZF0oS2VybmVsQ29udHJhY3RzLm1kKSwgW1JldXNlLm1kXShSZXVzZS5tZCkgYW5kIFtPcmRlckF1ZGl0Lm1kXShPcmRlckF1ZGl0Lm1kKS4iCiAgIF0KICB9LAogIHsKICAgImNlbGxfdHlwZSI6ICJtYXJrZG93biIsCiAgICJpZCI6ICJhbnN3ZXJzIiwKICAgIm1ldGFkYXRhIjoge30sCiAgICJzb3VyY2UiOiBbCiAgICAiIyMjIEV4ZXJjaXNlIGFuc3dlcnNcbiIsCiAgICAiXG4iLAogICAgIjEuIGA4MzE4YCBwYXNzZXMgYW5kIHJlcG9ydHMgZWxlbWVudCBgWzQwOTVdYDogYW55IGxvYWQgaW5zaWRlIHRoZSBoZWxkIHN0YWdlIGlzIGZpbmUuIGA4MzIwYFxuIiwKICAgICIgICBpcyB0aGUgZmlyc3QgYnl0ZSBwYXN0IHRoZSBzdGFnZSwgc28gdGhlIHJlYWQgaXMgcmVmdXNlZC5cbiIsCiAgICAiMi4gYDBgIHJlcHJvZHVjZXMgdGhlIHJlcGVhdGVkIHNlbGVjdGlvbiBpbiBhIHRlbXBvcmFyeSBQVFggZWRpdDogc2FmZSB0byByZWFkLCBtaXNtYXRjaCBhdCB0dXJuIDEuIFdpdGggYDEyOGAgdGhlXG4iLAogICAgIiAgIHByb2R1Y2VyIHNraXBzIHRpbGVzIGFuZCB0dXJuIDQgYXNrcyBmb3IgdGlsZSA4IG9mIDcsIHNvIG5laXRoZXIgdG9vbCBtYWtlcyBhIGNsYWltLlxuIiwKICAgICIzLiBPbmx5IHRoZSB0aWxlIGNoZWNrIGNoYW5nZXMgKG1pc21hdGNoIGF0IHR1cm4gNikuIFRoZSBsZWFzZSBjaGVjayBuZXZlciBzZWVzIHRoZSBpbnRlbnQuXG4iLAogICAgIjQuIGBbNywgNywgMTA5M11gIHN0aWxsIHBhc3NlcywgYmVjYXVzZSByZXBlYXRlZCBsb2FkcyBhcmUgYWxsb3dlZC4gYFs0MDk2XWAgbGllcyBvdXRzaWRlIHRoZVxuIiwKICAgICIgICA0LDA5Ni1lbGVtZW50IHRpbGU6IGBhc3Nlc3NgIGFuc3dlcnMgYG91dHNpZGVUaWxlYCBhbmQgYGJ5IGRlY2lkZWAgZmFpbHMuIgogICBdCiAgfQogXSwKICJtZXRhZGF0YSI6IHsKICAia2VybmVsc3BlYyI6IHsKICAgImRpc3BsYXlfbmFtZSI6ICJQeXRob24gMyIsCiAgICJsYW5ndWFnZSI6ICJweXRob24iLAogICAibmFtZSI6ICJweXRob24zIgogIH0sCiAgImxhbmd1YWdlX2luZm8iOiB7CiAgICJjb2RlbWlycm9yX21vZGUiOiB7CiAgICAibmFtZSI6ICJpcHl0aG9uIiwKICAgICJ2ZXJzaW9uIjogMwogICB9LAogICAiZmlsZV9leHRlbnNpb24iOiAiLnB5IiwKICAgIm1pbWV0eXBlIjogInRleHQveC1weXRob24iLAogICAibmFtZSI6ICJweXRob24iLAogICAibmJjb252ZXJ0X2V4cG9ydGVyIjogInB5dGhvbiIsCiAgICJweWdtZW50c19sZXhlciI6ICJpcHl0aG9uMyIsCiAgICJ2ZXJzaW9uIjogIjMuMTMuMTMiCiAgfQogfSwKICJuYmZvcm1hdCI6IDQsCiAibmJmb3JtYXRfbWlub3IiOiA1Cn0K">Download notebook</a>
+<a href="../../agent_space/render-walkthrough/mirror/formal/warpdrive/verified.ipynb">verified.ipynb</a>
+</p>
+</header>
+<nav aria-label="Contents" class="toc">
+<details open="">
+<summary>Contents</summary>
+<ul><li style="--depth: 0"><a href="#1.-Nouns,-verbs,-promises">1. Nouns, verbs, promises</a></li><li style="--depth: 1"><a href="#Warm-up:-is-every-tile-handed-out-exactly-once?">Warm-up: is every tile handed out exactly once?</a></li><li style="--depth: 1"><a href="#Warm-up:-can-a-stale-token-be-spent?">Warm-up: can a stale token be spent?</a></li><li style="--depth: 0"><a href="#2.-The-double-buffer:-is-it-safe-to-read?">2. The double buffer: is it safe to read?</a></li><li style="--depth: 1"><a href="#One-PTX-assumption-in-detail">One PTX assumption in detail</a></li><li style="--depth: 1"><a href="#One-proof-step-that-uses-it">One proof step that uses it</a></li><li style="--depth: 0"><a href="#3.-A-second-promise:-is-it-the-right-tile?">3. A second promise: is it the right tile?</a></li><li style="--depth: 1"><a href="#What-passes-when,-and-why">What passes when, and why</a></li><li style="--depth: 0"><a href="#4.-Your-turn">4. Your turn</a></li><li style="--depth: 0"><a href="#What-you-can-now-claim">What you can now claim</a></li><li style="--depth: 1"><a href="#Exercise-answers">Exercise answers</a></li></ul>
+</details>
+</nav>
+<main id="article">
+<article>
+<div class="nb-prose">
+
+<p>You need no GPU and no Lean experience. The outputs are saved, so you can simply read. To
+re-run the cells you need Python 3.10+, the pinned Lean on <code>PATH</code>, and one <code>lake build</code> in
+<code>formal/warpdrive</code> (see the <a href="../../agent_space/render-walkthrough/mirror/formal/warpdrive/README.md">README</a>). Start Jupyter from the repository root or
+from this directory.</p>
+</div>
+<div class="cell border-box-sizing code_cell rendered" id="cell-id=setup">
+<div class="nb-input">
+<div class="nb-caption"><span class="nb-prompt">In [1]</span></div>
+<div class="highlight hl-ipython3"><pre tabindex="0"><span></span><span class="kn">import</span><span class="w"> </span><span class="nn">json</span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">shutil</span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">subprocess</span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">sys</span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">tempfile</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">pathlib</span><span class="w"> </span><span class="kn">import</span> <span class="n">Path</span>
+
+<span class="c1"># Works when Jupyter was started from the repository root or from formal/warpdrive.</span>
+<span class="n">ROOT</span> <span class="o">=</span> <span class="nb">next</span><span class="p">(</span>
+    <span class="p">(</span><span class="n">p</span> <span class="k">for</span> <span class="n">p</span> <span class="ow">in</span> <span class="p">(</span><span class="n">Path</span><span class="o">.</span><span class="n">cwd</span><span class="p">(),</span> <span class="o">*</span><span class="n">Path</span><span class="o">.</span><span class="n">cwd</span><span class="p">()</span><span class="o">.</span><span class="n">parents</span><span class="p">)</span> <span class="k">if</span> <span class="p">(</span><span class="n">p</span> <span class="o">/</span> <span class="s2">"formal/warpdrive/lakefile.toml"</span><span class="p">)</span><span class="o">.</span><span class="n">is_file</span><span class="p">()),</span>
+    <span class="kc">None</span><span class="p">,</span>
+<span class="p">)</span>
+<span class="k">assert</span> <span class="n">ROOT</span><span class="p">,</span> <span class="s2">"start Jupyter inside the repository"</span>
+<span class="k">assert</span> <span class="n">shutil</span><span class="o">.</span><span class="n">which</span><span class="p">(</span><span class="s2">"lake"</span><span class="p">),</span> <span class="s2">"put the pinned Lean toolchain on PATH (see README.md)"</span>
+<span class="n">PKG</span> <span class="o">=</span> <span class="n">ROOT</span> <span class="o">/</span> <span class="s2">"formal"</span> <span class="o">/</span> <span class="s2">"warpdrive"</span>
+<span class="n">FIXTURES</span> <span class="o">=</span> <span class="n">PKG</span> <span class="o">/</span> <span class="s2">"fixtures"</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">lean</span><span class="p">(</span><span class="n">source</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Check a Lean snippet against the built Warpdrive library and print Lean's answer."""</span>
+    <span class="n">run</span> <span class="o">=</span> <span class="n">subprocess</span><span class="o">.</span><span class="n">run</span><span class="p">(</span>
+        <span class="p">[</span><span class="s2">"lake"</span><span class="p">,</span> <span class="s2">"env"</span><span class="p">,</span> <span class="s2">"lean"</span><span class="p">,</span> <span class="s2">"--stdin"</span><span class="p">],</span> <span class="nb">input</span><span class="o">=</span><span class="n">source</span><span class="p">,</span> <span class="n">text</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span> <span class="n">capture_output</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span> <span class="n">cwd</span><span class="o">=</span><span class="n">PKG</span><span class="p">,</span> <span class="n">timeout</span><span class="o">=</span><span class="mi">60</span>
+    <span class="p">)</span>
+    <span class="nb">print</span><span class="p">((</span><span class="n">run</span><span class="o">.</span><span class="n">stdout</span> <span class="o">+</span> <span class="n">run</span><span class="o">.</span><span class="n">stderr</span><span class="p">)</span><span class="o">.</span><span class="n">strip</span><span class="p">()</span> <span class="ow">or</span> <span class="s2">"Lean accepted this."</span><span class="p">)</span>
+    <span class="n">run</span><span class="o">.</span><span class="n">check_returncode</span><span class="p">()</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">check</span><span class="p">(</span><span class="n">tool</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">ptx</span><span class="p">:</span> <span class="n">Path</span><span class="p">,</span> <span class="o">*</span><span class="n">options</span><span class="p">:</span> <span class="nb">str</span><span class="p">):</span>
+<span class="w">    </span><span class="sd">"""Run one PTX checker on a seven-tile launch: (exit code, its JSON or its refusal)."""</span>
+    <span class="n">module</span> <span class="o">=</span> <span class="sa">f</span><span class="s2">"formal.warpdrive.experiments.</span><span class="si">{</span><span class="n">tool</span><span class="si">}</span><span class="s2">"</span>
+    <span class="n">launch</span> <span class="o">=</span> <span class="p">[</span><span class="s2">"--abi"</span><span class="p">,</span> <span class="s2">"interior"</span><span class="p">,</span> <span class="s2">"--iterations"</span><span class="p">,</span> <span class="s2">"7"</span><span class="p">,</span> <span class="s2">"--source-tiles"</span><span class="p">,</span> <span class="s2">"7"</span><span class="p">]</span>
+    <span class="n">run</span> <span class="o">=</span> <span class="n">subprocess</span><span class="o">.</span><span class="n">run</span><span class="p">(</span>
+        <span class="p">[</span><span class="n">sys</span><span class="o">.</span><span class="n">executable</span><span class="p">,</span> <span class="s2">"-m"</span><span class="p">,</span> <span class="n">module</span><span class="p">,</span> <span class="nb">str</span><span class="p">(</span><span class="n">ptx</span><span class="p">),</span> <span class="o">*</span><span class="n">launch</span><span class="p">,</span> <span class="o">*</span><span class="n">options</span><span class="p">],</span>
+        <span class="n">text</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
+        <span class="n">capture_output</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
+        <span class="n">cwd</span><span class="o">=</span><span class="n">ROOT</span><span class="p">,</span> <span class="n">timeout</span><span class="o">=</span><span class="mi">90</span><span class="p">,</span>
+    <span class="p">)</span>
+    <span class="k">if</span> <span class="n">run</span><span class="o">.</span><span class="n">stdout</span><span class="o">.</span><span class="n">startswith</span><span class="p">(</span><span class="s2">"{"</span><span class="p">):</span>
+        <span class="k">return</span> <span class="n">run</span><span class="o">.</span><span class="n">returncode</span><span class="p">,</span> <span class="n">json</span><span class="o">.</span><span class="n">loads</span><span class="p">(</span><span class="n">run</span><span class="o">.</span><span class="n">stdout</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">run</span><span class="o">.</span><span class="n">returncode</span><span class="p">,</span> <span class="p">(</span><span class="n">run</span><span class="o">.</span><span class="n">stderr</span><span class="o">.</span><span class="n">strip</span><span class="p">()</span> <span class="ow">or</span> <span class="s2">"no output"</span><span class="p">)</span><span class="o">.</span><span class="n">splitlines</span><span class="p">()[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span>
+
+
+<span class="n">lean</span><span class="p">(</span><span class="s1">'import Warpdrive</span><span class="se">\n</span><span class="s1">#eval s!"Lean </span><span class="si">{Lean.versionString}</span><span class="s1"> sees the built Warpdrive library"'</span><span class="p">)</span>
+</pre></div>
+</div>
+<div class="nb-output">
+<div class="nb-caption"><span class="nb-prompt">Out [1]</span><span class="nb-note">1 line</span></div>
+<div class="output_wrapper">
+<div class="output">
+<div class="output_area">
+<div class="output_subarea output_stream output_stdout output_text">
+<pre tabindex="0">"Lean 4.19.0 sees the built Warpdrive library"
+</pre>
+</div>
+</div>
+</div>
+</div>
+</div>
+</div>
+<div class="nb-prose">
+<h2 id="1.-Nouns,-verbs,-promises">1. Nouns, verbs, promises<a aria-label="Link to “1. Nouns, verbs, promises”" class="anchor-link" href="#1.-Nouns,-verbs,-promises">¶</a></h2><p>Warpdrive gives a kernel author a few <strong>nouns</strong> to hold and <strong>verbs</strong> to call on them. A proof
+is always about one row of this table:</p>
+<div class="table-scroll" tabindex="0"><table>
+<thead>
+<tr>
+<th>Noun you hold</th>
+<th>Verbs you call</th>
+<th>Promise you want</th>
+<th>Proved once in</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>a <code>WorkCursor</code> from a <code>WorkStream</code></td>
+<td><code>.valid</code>, <code>.item</code>, <code>.advance()</code></td>
+<td>every tile goes to exactly one turn</td>
+<td><a href="../../agent_space/render-walkthrough/mirror/formal/warpdrive/Warpdrive/RasterWork.lean"><code>RasterWork.eachTileOnce</code></a></td>
+</tr>
+<tr>
+<td>a <code>Token</code></td>
+<td><code>try_wait()</code>, then <code>wait(token=...)</code></td>
+<td>an old permission is never spent</td>
+<td><a href="../../agent_space/render-walkthrough/mirror/formal/warpdrive/Warpdrive/ProbeToken.lean"><code>ProbeToken.fast_iff</code></a></td>
+</tr>
+<tr>
+<td>a ring stage (<code>Ring</code>, <code>Handle</code>)</td>
+<td><code>produce()</code>, <code>wait()</code>, <code>view()</code>, <code>release()</code></td>
+<td>nobody reads a stage while it is refilled</td>
+<td><a href="../../agent_space/render-walkthrough/mirror/formal/warpdrive/Warpdrive/SharedReaderRun.lean"><code>SharedReaderRun.baseline</code></a></td>
+</tr>
+<tr>
+<td>the same ring stage</td>
+<td><code>produce()</code> with a source tile</td>
+<td>the matching fill requested the intended source tile</td>
+<td><a href="../../agent_space/render-walkthrough/mirror/formal/warpdrive/Warpdrive/ItemRoute.lean"><code>ItemRoute.of_check</code></a></td>
+</tr>
+</tbody>
+</table></div>
+<p>The first two rows take one cell each. The last two are the headline.</p>
+<h3 id="Warm-up:-is-every-tile-handed-out-exactly-once?">Warm-up: is every tile handed out exactly once?<a aria-label="Link to “Warm-up: is every tile handed out exactly once?”" class="anchor-link" href="#Warm-up:-is-every-tile-handed-out-exactly-once?">¶</a></h3><p>Six tiles on four CTAs. Each CTA starts at its own number and adds the grid size on every
+<code>advance()</code>. Lean evaluates that schedule, then a wrong one for comparison.</p>
+</div>
+<div class="cell border-box-sizing code_cell rendered" id="cell-id=coverage">
+<div class="nb-input">
+<div class="nb-caption"><span class="nb-prompt">In [2]</span></div>
+<div class="highlight hl-ipython3"><pre tabindex="0"><span></span><span class="n">lean</span><span class="p">(</span><span class="s2">"""</span>
+<span class="s2">import Warpdrive.RasterWork</span>
+<span class="s2">open Warpdrive Warpdrive.WorkCoverage Warpdrive.RasterWork</span>
+
+<span class="s2">def shape : Shape := ⟨3, 2, 1⟩   -- 3 × 2 × 1 = 6 tiles</span>
+
+<span class="s2">-- Warpdrive's schedule on 4 CTAs. One row per CTA: the tiles it is handed.</span>
+<span class="s2">#eval (List.finRange 4).map fun cta =&gt;</span>
+<span class="s2">  (List.range (tripCount shape.count cta)).map fun turn =&gt; shape.linear (shape.item (index cta turn))</span>
+
+<span class="s2">-- A wrong schedule: 7 tiles on 3 CTAs, but every CTA steps by 2.</span>
+<span class="s2">#eval (List.range 3).map fun cta =&gt; ((List.range 7).map (cta + · * 2)).filter (· &lt; 7)</span>
+
+<span class="s2">#print axioms eachTileOnce</span>
+<span class="s2">"""</span><span class="p">)</span>
+</pre></div>
+</div>
+<div class="nb-output">
+<div class="nb-caption"><span class="nb-prompt">Out [2]</span><span class="nb-note">3 lines</span></div>
+<div class="output_wrapper">
+<div class="output">
+<div class="output_area">
+<div class="output_subarea output_stream output_stdout output_text">
+<pre tabindex="0">[[0, 4], [1, 5], [2], [3]]
+[[0, 2, 4, 6], [1, 3, 5], [2, 4, 6]]
+'Warpdrive.RasterWork.eachTileOnce' depends on axioms: [propext, Quot.sound]
+</pre>
+</div>
+</div>
+</div>
+</div>
+</div>
+</div>
+<div class="nb-prose">
+<p>The first schedule hands out each of the six tiles once. The wrong one gives tiles 2, 4 and 6
+to two CTAs. The theorem <code>eachTileOnce</code> says the first pattern holds for all in-domain tiles of a plain m-fast <code>Raster</code>, on any positive grid using the modeled
+local <code>StaticPersistent</code> schedule, and the last line shows Lean checked it from standard axioms only (an unfinished
+proof would list <code>sorryAx</code>). It is a statement about the schedule's arithmetic. It does not
+say your compiled loop performed each turn.</p>
+<h3 id="Warm-up:-can-a-stale-token-be-spent?">Warm-up: can a stale token be spent?<a aria-label="Link to “Warm-up: can a stale token be spent?”" class="anchor-link" href="#Warm-up:-can-a-stale-token-be-spent?">¶</a></h3><p><code>try_wait()</code> returns a <code>Token</code>. A later <code>wait(token=...)</code> may skip the blocking wait if the
+token is still good.</p>
+</div>
+<div class="cell border-box-sizing code_cell rendered" id="cell-id=token">
+<div class="nb-input">
+<div class="nb-caption"><span class="nb-prompt">In [3]</span></div>
+<div class="highlight hl-ipython3"><pre tabindex="0"><span></span><span class="n">lean</span><span class="p">(</span><span class="s2">"""</span>
+<span class="s2">import Warpdrive.ProbeToken</span>
+<span class="s2">open Warpdrive.ProbeToken</span>
+
+<span class="s2">def say : Path → String</span>
+<span class="s2">  | .fast =&gt; "skip the wait" | .blocking =&gt; "wait normally" | .reject =&gt; "REJECTED"</span>
+
+<span class="s2">def ring : Key := ⟨0, none⟩          -- the consumer end of a two-stage ring</span>
+<span class="s2">def token := tryWait [] ring true    -- probe now; the stage is ready</span>
+
+<span class="s2">#eval say (wait [] ring token)                                -- spend it at once</span>
+<span class="s2">#eval say (wait (List.replicate 4 (.take ring)) ring token)   -- spend it four advances later</span>
+<span class="s2">"""</span><span class="p">)</span>
+</pre></div>
+</div>
+<div class="nb-output">
+<div class="nb-caption"><span class="nb-prompt">Out [3]</span><span class="nb-note">2 lines</span></div>
+<div class="output_wrapper">
+<div class="output">
+<div class="output_area">
+<div class="output_subarea output_stream output_stdout output_text">
+<pre tabindex="0">"skip the wait"
+"REJECTED"
+</pre>
+</div>
+</div>
+</div>
+</div>
+</div>
+</div>
+<div class="nb-prose">
+<p>After four advances a two-stage ring is back on the same slot with the same phase bit, so a
+check that compared cursors would accept the old token. The token counts steps instead and is
+rejected (<code>wrapped_cursor_rejects</code>).</p>
+<h2 id="2.-The-double-buffer:-is-it-safe-to-read?">2. The double buffer: is it safe to read?<a aria-label="Link to “2. The double buffer: is it safe to read?”" class="anchor-link" href="#2.-The-double-buffer:-is-it-safe-to-read?">¶</a></h2><p><code>InteriorSample</code> (<a href="../../agent_space/render-walkthrough/mirror/formal/warpdrive/experiments/second.py">source</a>) streams 64×64 BF16 tiles through a
+two-stage ring. One warp fills a stage with a TMA copy. Lane 0 of the other warp reads one
+element, <code>(17, 5)</code>, and then the warp hands the stage back.</p>
+<div class="highlight"><pre tabindex="0"><span></span>producer   fill tile 0 → stage 0     fill tile 1 → stage 1     fill tile 2 → stage 0 (reused)
+reader          wait · load · release     wait · load · release     wait · load · release
+</pre></div>
+<p><strong>Promise:</strong> the reader's load of a cell is ordered before a later refill of that same cell. This is a memory-order claim, not a measurement of wall-clock time. Here
+are two ways to write the reader:</p>
+<div class="highlight"><pre tabindex="0"><span></span><span class="c1"># safe                                  # late load</span>
+<span class="n">h</span> <span class="o">=</span> <span class="n">tiles</span><span class="o">.</span><span class="n">wait</span><span class="p">()</span>                        <span class="n">h</span> <span class="o">=</span> <span class="n">tiles</span><span class="o">.</span><span class="n">wait</span><span class="p">()</span>
+<span class="n">x</span> <span class="o">=</span> <span class="n">h</span><span class="o">.</span><span class="n">view</span><span class="p">(</span><span class="n">read</span><span class="o">=</span><span class="kc">True</span><span class="p">)[</span><span class="mi">17</span><span class="p">,</span> <span class="mi">5</span><span class="p">]</span>            <span class="n">stage</span> <span class="o">=</span> <span class="n">h</span><span class="o">.</span><span class="n">view</span><span class="p">(</span><span class="n">read</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+<span class="n">h</span><span class="o">.</span><span class="n">release</span><span class="p">()</span>                             <span class="n">h</span><span class="o">.</span><span class="n">release</span><span class="p">()</span>
+                                        <span class="n">x</span> <span class="o">=</span> <span class="n">stage</span><span class="p">[</span><span class="mi">17</span><span class="p">,</span> <span class="mi">5</span><span class="p">]</span>   <span class="c1"># the stage is no longer ours</span>
+</pre></div>
+<p>Both compile, and the original TMA byte-count and liveness diagnostics did not distinguish them. <code>view(read=True)</code> sits inside the lease
+in both versions. What matters is where the compiled <strong>load instruction</strong> lands, so look at
+one reader lap in each PTX file:</p>
+</div>
+<div class="cell border-box-sizing code_cell rendered" id="cell-id=timeline">
+<div class="nb-input">
+<div class="nb-caption"><span class="nb-prompt">In [4]</span></div>
+<div class="highlight hl-ipython3"><pre tabindex="0"><span></span><span class="n">STEPS</span> <span class="o">=</span> <span class="p">{</span>
+    <span class="s2">"mbarrier.try_wait"</span><span class="p">:</span> <span class="s2">"wait FULL"</span><span class="p">,</span>
+    <span class="s2">"ld.shared.b16"</span><span class="p">:</span> <span class="s2">"LOAD"</span><span class="p">,</span>
+    <span class="s2">"fence.proxy.async"</span><span class="p">:</span> <span class="s2">"fence"</span><span class="p">,</span>
+    <span class="s2">"mbarrier.arrive.shared"</span><span class="p">:</span> <span class="s2">"return EMPTY"</span><span class="p">,</span>
+<span class="p">}</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">reader_lap</span><span class="p">(</span><span class="n">name</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
+    <span class="n">lines</span> <span class="o">=</span> <span class="p">(</span><span class="n">FIXTURES</span> <span class="o">/</span> <span class="n">name</span><span class="p">)</span><span class="o">.</span><span class="n">read_text</span><span class="p">()</span><span class="o">.</span><span class="n">splitlines</span><span class="p">()</span>
+    <span class="c1"># The producer's wait comes first in the file; the reader's wait is the last one.</span>
+    <span class="n">start</span> <span class="o">=</span> <span class="nb">max</span><span class="p">(</span><span class="n">n</span> <span class="k">for</span> <span class="n">n</span><span class="p">,</span> <span class="n">line</span> <span class="ow">in</span> <span class="nb">enumerate</span><span class="p">(</span><span class="n">lines</span><span class="p">)</span> <span class="k">if</span> <span class="s2">"mbarrier.try_wait"</span> <span class="ow">in</span> <span class="n">line</span><span class="p">)</span>
+    <span class="n">found</span> <span class="o">=</span> <span class="p">[</span>
+        <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">label</span><span class="si">}</span><span class="s2"> (line </span><span class="si">{</span><span class="n">n</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="mi">1</span><span class="si">}</span><span class="s2">)"</span>
+        <span class="k">for</span> <span class="n">n</span><span class="p">,</span> <span class="n">line</span> <span class="ow">in</span> <span class="nb">enumerate</span><span class="p">(</span><span class="n">lines</span><span class="p">)</span>
+        <span class="k">for</span> <span class="n">key</span><span class="p">,</span> <span class="n">label</span> <span class="ow">in</span> <span class="n">STEPS</span><span class="o">.</span><span class="n">items</span><span class="p">()</span>
+        <span class="k">if</span> <span class="n">n</span> <span class="o">&gt;=</span> <span class="n">start</span> <span class="ow">and</span> <span class="n">key</span> <span class="ow">in</span> <span class="n">line</span>
+    <span class="p">]</span>
+    <span class="k">return</span> <span class="s2">"  →  "</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="n">found</span><span class="p">)</span>
+
+
+<span class="k">for</span> <span class="n">name</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">"reuse-second.ptx"</span><span class="p">,</span> <span class="s2">"reuse-after-release.ptx"</span><span class="p">):</span>
+    <span class="nb">print</span><span class="p">(</span><span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">name</span><span class="si">:</span><span class="s2">24</span><span class="si">}</span><span class="s2">"</span><span class="p">,</span> <span class="n">reader_lap</span><span class="p">(</span><span class="n">name</span><span class="p">))</span>
+</pre></div>
+</div>
+<div class="nb-output">
+<div class="nb-caption"><span class="nb-prompt">Out [4]</span><span class="nb-note">2 lines</span></div>
+<div class="output_wrapper">
+<div class="output">
+<div class="output_area">
+<div class="output_subarea output_stream output_stdout output_text">
+<pre tabindex="0">reuse-second.ptx         wait FULL (line 124)  →  LOAD (line 131)  →  fence (line 137)  →  return EMPTY (line 139)
+reuse-after-release.ptx  wait FULL (line 124)  →  fence (line 128)  →  return EMPTY (line 130)  →  LOAD (line 134)
+</pre>
+</div>
+</div>
+</div>
+</div>
+</div>
+</div>
+<div class="nb-prose">
+<h3 id="One-PTX-assumption-in-detail">One PTX assumption in detail<a aria-label="Link to “One PTX assumption in detail”" class="anchor-link" href="#One-PTX-assumption-in-detail">¶</a></h3><p><code>release()</code> compiles to a <strong>fence</strong> followed by an arrival on the stage's EMPTY barrier. Why
+does that make the earlier load safe? Lean cannot know how a GPU behaves, so the hardware rule
+is written down as an explicit assumption. This is its actual text, and the one line of the
+general proof that calls it:</p>
+</div>
+<div class="cell border-box-sizing code_cell rendered" id="cell-id=explicit-proxy">
+<div class="nb-input">
+<div class="nb-caption"><span class="nb-prompt">In [5]</span></div>
+<div class="highlight hl-ipython3"><pre tabindex="0"><span></span><span class="n">proof</span> <span class="o">=</span> <span class="p">(</span><span class="n">PKG</span> <span class="o">/</span> <span class="s2">"Warpdrive"</span> <span class="o">/</span> <span class="s2">"SharedReaderRun.lean"</span><span class="p">)</span><span class="o">.</span><span class="n">read_text</span><span class="p">()</span><span class="o">.</span><span class="n">splitlines</span><span class="p">()</span>
+<span class="n">stated</span> <span class="o">=</span> <span class="nb">next</span><span class="p">(</span><span class="n">n</span> <span class="k">for</span> <span class="n">n</span><span class="p">,</span> <span class="n">line</span> <span class="ow">in</span> <span class="nb">enumerate</span><span class="p">(</span><span class="n">proof</span><span class="p">)</span> <span class="k">if</span> <span class="n">line</span><span class="o">.</span><span class="n">lstrip</span><span class="p">()</span><span class="o">.</span><span class="n">startswith</span><span class="p">(</span><span class="s2">"explicitProxy :"</span><span class="p">))</span>
+<span class="n">used</span> <span class="o">=</span> <span class="nb">next</span><span class="p">(</span><span class="n">n</span> <span class="k">for</span> <span class="n">n</span><span class="p">,</span> <span class="n">line</span> <span class="ow">in</span> <span class="nb">enumerate</span><span class="p">(</span><span class="n">proof</span><span class="p">)</span> <span class="k">if</span> <span class="s2">"exact laws.explicitProxy"</span> <span class="ow">in</span> <span class="n">line</span><span class="p">)</span>
+<span class="nb">print</span><span class="p">(</span><span class="o">*</span><span class="n">proof</span><span class="p">[</span><span class="n">stated</span> <span class="o">-</span> <span class="mi">1</span> <span class="p">:</span> <span class="n">stated</span> <span class="o">+</span> <span class="mi">2</span><span class="p">],</span> <span class="s2">"  ⋮"</span><span class="p">,</span> <span class="o">*</span><span class="n">proof</span><span class="p">[</span><span class="n">used</span> <span class="p">:</span> <span class="n">used</span> <span class="o">+</span> <span class="mi">2</span><span class="p">],</span> <span class="n">sep</span><span class="o">=</span><span class="s2">"</span><span class="se">\n</span><span class="s2">"</span><span class="p">)</span>
+</pre></div>
+</div>
+<div class="nb-output">
+<div class="nb-caption"><span class="nb-prompt">Out [5]</span><span class="nb-note">6 lines</span></div>
+<div class="output_wrapper">
+<div class="output">
+<div class="output_area">
+<div class="output_subarea output_stream output_stdout output_text">
+<pre tabindex="0">  -- X1a: the reading lane fences its own load in the covered state space.
+  explicitProxy : ∀ {g h k}, loads[k]? = some i → m.po ⟨g,.load k⟩ ⟨g,.fence⟩ → m.covers ⟨g,.fence⟩ →
+    Control m ⟨g,.fence⟩ ⟨h,.issue⟩ → m.issued ⟨h,.issue⟩ ⟨h,.write⟩ → m.causal ⟨g,.load k⟩ ⟨h,.write⟩
+  ⋮
+      exact laws.explicitProxy ac (m.reader (firstSeen p (by simp)) fence seq) (m.sharedFence fence)
+        tail issued
+</pre>
+</div>
+</div>
+</div>
+</div>
+</div>
+</div>
+<div class="nb-prose">
+<p>Read the rule as "if these five things hold, the load happens before the refill". Here <code>g</code>
+and <code>h</code> count the laps of one stage:</p>
+<div class="table-scroll" tabindex="0"><table>
+<thead>
+<tr>
+<th>Lean</th>
+<th>In plain words</th>
+<th>In the safe kernel</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>loads[k]? = some i</code></td>
+<td>load number <code>k</code> reads element <code>i</code></td>
+<td><code>k = 0</code>, <code>i = 1093</code> (row 17 × 64 + column 5)</td>
+</tr>
+<tr>
+<td><code>m.po ⟨g,.load k⟩ ⟨g,.fence⟩</code></td>
+<td>in lap <code>g</code> the reading thread runs its load <strong>before</strong> its own fence</td>
+<td>line 131 before line 137</td>
+</tr>
+<tr>
+<td><code>m.covers ⟨g,.fence⟩</code></td>
+<td>that fence covers this shared-memory cell</td>
+<td><code>fence.proxy.async.shared::cta</code></td>
+</tr>
+<tr>
+<td><code>Control m ⟨g,.fence⟩ ⟨h,.issue⟩</code></td>
+<td>a chain of same-thread order and matched barrier handoffs leads from the fence to a later copy being issued</td>
+<td>fence, EMPTY return, producer's EMPTY wait, copy issued</td>
+</tr>
+<tr>
+<td><code>m.issued ⟨h,.issue⟩ ⟨h,.write⟩</code></td>
+<td>that copy is what writes the bytes</td>
+<td>the TMA copy of lap <code>h</code></td>
+</tr>
+<tr>
+<td>⇒ <code>m.causal ⟨g,.load k⟩ ⟨h,.write⟩</code></td>
+<td><strong>the load is ordered before the refill</strong></td>
+<td>no race</td>
+</tr>
+</tbody>
+</table></div>
+<div class="highlight"><pre tabindex="0"><span></span>reader:   load → its covering fence → EMPTY arrival
+                                          ↓ matching acquire
+producer:                           EMPTY wait → issue refill → async write
+</pre></div>
+<p>The rule is narrow on purpose: this thread's load, this thread's fence, this cell. It comes
+from the PTX manual's description of <code>fence.proxy.async</code> (rule X1a in the
+<a href="../../agent_space/render-walkthrough/mirror/formal/warpdrive/OrderAudit.md">audit</a>). Lean does not prove that a GPU obeys it.</p>
+<h3 id="One-proof-step-that-uses-it">One proof step that uses it<a aria-label="Link to “One proof step that uses it”" class="anchor-link" href="#One-proof-step-that-uses-it">¶</a></h3><p>The line <code>exact laws.explicitProxy …</code> above is the general proof (<code>interpret</code>, case <code>returned</code>)
+calling the assumption. Its five arguments are the five premises, in order:</p>
+<ol>
+<li><code>ac</code>: the load list says occurrence <code>k</code> reads this element. <strong>The kernel supplies this.</strong></li>
+<li><code>m.reader … seq</code>: the load and the fence are in the same reader lap, load first.</li>
+<li><code>m.sharedFence fence</code>: the fence really occurs in the run.</li>
+<li><code>tail</code>: start at the refill and walk backwards. A write needs an issued copy. The issue
+needs the producer's successful EMPTY wait. That wait needs the reader's EMPTY arrival. The
+arrival comes after the fence in the reader's own code.</li>
+<li><code>issued</code>: the same walk found the copy that wrote the bytes.</li>
+</ol>
+<p>The proof of this model is shared across load lists and laps. A kernel author need not
+re-prove the five-step argument. The compiler-side check must still show that the actual
+loads, lanes, waits, addresses and fences fit this model for the specified launch.
+For this reader the extracted load list is <code>[1093]</code>:</p>
+</div>
+<div class="cell border-box-sizing code_cell rendered" id="cell-id=apply">
+<div class="nb-input">
+<div class="nb-caption"><span class="nb-prompt">In [6]</span></div>
+<div class="highlight hl-ipython3"><pre tabindex="0"><span></span><span class="n">lean</span><span class="p">(</span><span class="s2">"""</span>
+<span class="s2">import Warpdrive.SharedReaderRun</span>
+<span class="s2">open Warpdrive Warpdrive.SharedReader</span>
+
+<span class="s2">def loads : List Nat := [1093]   -- one load per lap: element (17, 5)</span>
+
+<span class="s2">#eval assess (witnessRing 128) ⟨loads, true⟩    -- loads fenced before the stage is returned</span>
+<span class="s2">#eval assess (witnessRing 128) ⟨loads, false⟩   -- the same loads with no fence before return</span>
+
+<span class="s2">-- The reusable theorem applied to this kernel: in every run of the ring, of any length,</span>
+<span class="s2">-- each load and each fill of the same bytes are ordered. by decide re-checks the first answer.</span>
+<span class="s2">example {es t} (run : Machine.Steps loads.length Machine.initial es t) :=</span>
+<span class="s2">  checkedRun (r := witnessRing 128) (rd := ⟨loads, true⟩) (by decide) rfl run</span>
+
+<span class="s2">#print axioms baseline</span>
+<span class="s2">"""</span><span class="p">)</span>
+</pre></div>
+</div>
+<div class="nb-output">
+<div class="nb-caption"><span class="nb-prompt">Out [6]</span><span class="nb-note">3 lines</span></div>
+<div class="output_wrapper">
+<div class="output">
+<div class="output_area">
+<div class="output_subarea output_stream output_stdout output_text">
+<pre tabindex="0">Warpdrive.SharedReader.Report.conditional
+Warpdrive.SharedReader.Report.missingFence
+'Warpdrive.SharedReader.baseline' depends on axioms: [propext, Classical.choice, Quot.sound]
+</pre>
+</div>
+</div>
+</div>
+</div>
+</div>
+</div>
+<div class="nb-prose">
+<p><code>conditional</code> is a model verdict. Using it for an actual kernel additionally needs the PTX rules, host/descriptor binding, and emitted-code checks described below. For
+<code>missingFence</code>, Lean proves that no certificate exists (<code>refused</code>).</p>
+<p><strong>The late load.</strong> In the second kernel premise 2 is false: the load (line 134) comes after
+the fence (128) and after the stage was returned (130). No rule orders it against the refill,
+so the theorem does not describe this kernel. Deciding whether compiled code is a kernel the
+theorem describes is the job of a Python checker, which reads the PTX and never the source
+annotations:</p>
+</div>
+<div class="cell border-box-sizing code_cell rendered" id="cell-id=lease">
+<div class="nb-input">
+<div class="nb-caption"><span class="nb-prompt">In [7]</span></div>
+<div class="highlight hl-ipython3"><pre tabindex="0"><span></span><span class="k">for</span> <span class="n">name</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">"reuse-second.ptx"</span><span class="p">,</span> <span class="s2">"reuse-after-release.ptx"</span><span class="p">):</span>
+    <span class="n">code</span><span class="p">,</span> <span class="n">answer</span> <span class="o">=</span> <span class="n">check</span><span class="p">(</span><span class="s2">"reuse"</span><span class="p">,</span> <span class="n">FIXTURES</span> <span class="o">/</span> <span class="n">name</span><span class="p">,</span> <span class="s2">"--check-lean"</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">code</span> <span class="o">==</span> <span class="mi">0</span><span class="p">:</span>
+        <span class="n">answer</span> <span class="o">=</span> <span class="p">{</span><span class="n">key</span><span class="p">:</span> <span class="n">answer</span><span class="p">[</span><span class="n">key</span><span class="p">]</span> <span class="k">for</span> <span class="n">key</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">"bf16_reads"</span><span class="p">,</span> <span class="s2">"iterations"</span><span class="p">,</span> <span class="s2">"lean_model_checked"</span><span class="p">)}</span>
+    <span class="nb">print</span><span class="p">(</span><span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">name</span><span class="si">:</span><span class="s2">24</span><span class="si">}</span><span class="s2"> exit </span><span class="si">{</span><span class="n">code</span><span class="si">}</span><span class="s2">  </span><span class="si">{</span><span class="n">answer</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
+</pre></div>
+</div>
+<div class="nb-output">
+<div class="nb-caption"><span class="nb-prompt">Out [7]</span><span class="nb-note">2 lines</span></div>
+<div class="output_wrapper">
+<div class="output">
+<div class="output_area">
+<div class="output_subarea output_stream output_stdout output_text">
+<pre tabindex="0">reuse-second.ptx         exit 0  {'bf16_reads': [1093], 'iterations': 7, 'lean_model_checked': True}
+reuse-after-release.ptx  exit 1  NOT CERTIFIED: PTX line 134, thread 32, ('full', 1): shared read outside acquired reader lease
+</pre>
+</div>
+</div>
+</div>
+</div>
+</div>
+</div>
+<div class="nb-prose">
+<h2 id="3.-A-second-promise:-is-it-the-right-tile?">3. A second promise: is it the right tile?<a aria-label="Link to “3. A second promise: is it the right tile?”" class="anchor-link" href="#3.-A-second-promise:-is-it-the-right-tile?">¶</a></h2><p>A safe handoff says nothing about <strong>what</strong> was handed over. A third compiled kernel,
+<code>reuse-wrong-source.ptx</code>, keeps the safe reader, but its producer copies tile 0 on every turn
+(<code>params.src[None, 0]</code> instead of <code>params.src[None, i]</code>). Tile 0 is in bounds, every barrier
+is used correctly, and the reader loads inside its lease. A numerical test whose tiles all
+hold the same data would pass too.</p>
+<p>Catching this needs a new, independent input: <strong>what the algorithm intends</strong>. For
+<code>InteriorSample</code>, turn <code>k</code> copies tile <code>k</code>, so a seven-tile launch wants <code>0,1,2,3,4,5,6</code>. The
+checker <code>item_route</code> reads the source coordinates of each compiled copy. Lean then checks the
+comparison with the intent and ties each reader load to the copy that last filled its stage
+(<a href="../../agent_space/render-walkthrough/mirror/formal/warpdrive/Warpdrive/ItemRoute.lean"><code>ItemRoute</code></a>). Now run both checks on all three kernels:</p>
+</div>
+<div class="cell border-box-sizing code_cell rendered" id="cell-id=matrix">
+<div class="nb-input">
+<div class="nb-caption"><span class="nb-prompt">In [8]</span></div>
+<div class="highlight hl-ipython3"><pre tabindex="0"><span></span><span class="k">def</span><span class="w"> </span><span class="nf">report</span><span class="p">(</span><span class="n">ptx</span><span class="p">:</span> <span class="n">Path</span><span class="p">,</span> <span class="n">intent</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s2">"0,1,2,3,4,5,6"</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">expected_codes</span><span class="o">=</span><span class="kc">None</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
+    <span class="n">safe</span><span class="p">,</span> <span class="n">lease</span> <span class="o">=</span> <span class="n">check</span><span class="p">(</span><span class="s2">"reuse"</span><span class="p">,</span> <span class="n">ptx</span><span class="p">,</span> <span class="s2">"--check-lean"</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">safe</span> <span class="o">==</span> <span class="mi">0</span><span class="p">:</span>
+        <span class="n">lease</span> <span class="o">=</span> <span class="sa">f</span><span class="s2">"pass: each lap loads BF16 element </span><span class="si">{</span><span class="n">lease</span><span class="p">[</span><span class="s1">'bf16_reads'</span><span class="p">]</span><span class="si">}</span><span class="s2"> inside its lease"</span>
+    <span class="n">right</span><span class="p">,</span> <span class="n">route</span> <span class="o">=</span> <span class="n">check</span><span class="p">(</span><span class="s2">"item_route"</span><span class="p">,</span> <span class="n">ptx</span><span class="p">,</span> <span class="s2">"--expect"</span><span class="p">,</span> <span class="n">intent</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">expected_codes</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="k">assert</span> <span class="p">(</span><span class="n">safe</span><span class="p">,</span> <span class="n">right</span><span class="p">)</span> <span class="o">==</span> <span class="n">expected_codes</span><span class="p">,</span> <span class="p">(</span><span class="n">ptx</span><span class="o">.</span><span class="n">name</span><span class="p">,</span> <span class="n">safe</span><span class="p">,</span> <span class="n">lease</span><span class="p">,</span> <span class="n">right</span><span class="p">,</span> <span class="n">route</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">right</span> <span class="o">==</span> <span class="mi">1</span><span class="p">:</span>
+            <span class="k">assert</span> <span class="n">route</span><span class="p">[</span><span class="s2">"first_mismatch"</span><span class="p">]</span> <span class="o">==</span> <span class="mi">1</span> <span class="ow">and</span> <span class="n">route</span><span class="p">[</span><span class="s2">"observed"</span><span class="p">]</span> <span class="o">==</span> <span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">*</span> <span class="mi">7</span>
+        <span class="k">if</span> <span class="n">safe</span> <span class="o">!=</span> <span class="mi">0</span><span class="p">:</span>
+            <span class="k">assert</span> <span class="s2">"outside acquired reader lease"</span> <span class="ow">in</span> <span class="n">lease</span>
+    <span class="k">if</span> <span class="n">right</span> <span class="ow">in</span> <span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="mi">1</span><span class="p">):</span>
+        <span class="n">differs</span> <span class="o">=</span> <span class="sa">f</span><span class="s2">", first differs at turn </span><span class="si">{</span><span class="n">route</span><span class="p">[</span><span class="s1">'first_mismatch'</span><span class="p">]</span><span class="si">}</span><span class="s2">"</span> <span class="k">if</span> <span class="n">right</span> <span class="k">else</span> <span class="s2">""</span>
+        <span class="n">route</span> <span class="o">=</span> <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">route</span><span class="p">[</span><span class="s1">'verdict'</span><span class="p">]</span><span class="si">}</span><span class="s2">: intent </span><span class="si">{</span><span class="n">route</span><span class="p">[</span><span class="s1">'expected'</span><span class="p">]</span><span class="si">}</span><span class="s2">, PTX requests </span><span class="si">{</span><span class="n">route</span><span class="p">[</span><span class="s1">'observed'</span><span class="p">]</span><span class="si">}{</span><span class="n">differs</span><span class="si">}</span><span class="s2">"</span>
+    <span class="k">return</span> <span class="sa">f</span><span class="s2">"  safe to read?  exit </span><span class="si">{</span><span class="n">safe</span><span class="si">}</span><span class="s2">  </span><span class="si">{</span><span class="n">lease</span><span class="si">}</span><span class="se">\n</span><span class="s2">  right tile?    exit </span><span class="si">{</span><span class="n">right</span><span class="si">}</span><span class="s2">  </span><span class="si">{</span><span class="n">route</span><span class="si">}</span><span class="s2">"</span>
+
+
+<span class="k">for</span> <span class="n">name</span><span class="p">,</span> <span class="n">codes</span> <span class="ow">in</span> <span class="p">[(</span><span class="s2">"reuse-second.ptx"</span><span class="p">,</span> <span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="mi">0</span><span class="p">)),</span> <span class="p">(</span><span class="s2">"reuse-after-release.ptx"</span><span class="p">,</span> <span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="mi">2</span><span class="p">)),</span>
+                    <span class="p">(</span><span class="s2">"reuse-wrong-source.ptx"</span><span class="p">,</span> <span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="mi">1</span><span class="p">))]:</span>
+    <span class="nb">print</span><span class="p">(</span><span class="n">name</span><span class="p">,</span> <span class="n">report</span><span class="p">(</span><span class="n">FIXTURES</span> <span class="o">/</span> <span class="n">name</span><span class="p">,</span> <span class="n">expected_codes</span><span class="o">=</span><span class="n">codes</span><span class="p">),</span> <span class="n">sep</span><span class="o">=</span><span class="s2">"</span><span class="se">\n</span><span class="s2">"</span><span class="p">)</span>
+</pre></div>
+</div>
+<div class="nb-output">
+<div class="nb-caption"><span class="nb-prompt">Out [8]</span><span class="nb-note">9 lines</span></div>
+<div class="output_wrapper">
+<div class="output">
+<div class="output_area">
+<div class="output_subarea output_stream output_stdout output_text">
+<pre tabindex="0">reuse-second.ptx
+  safe to read?  exit 0  pass: each lap loads BF16 element [1093] inside its lease
+  right tile?    exit 0  match: intent [0, 1, 2, 3, 4, 5, 6], PTX requests [0, 1, 2, 3, 4, 5, 6]
+reuse-after-release.ptx
+  safe to read?  exit 1  NOT CERTIFIED: PTX line 134, thread 32, ('full', 1): shared read outside acquired reader lease
+  right tile?    exit 2  NOT CERTIFIED: PTX line 134, thread 32, ('full', 1): shared read outside acquired reader lease
+reuse-wrong-source.ptx
+  safe to read?  exit 0  pass: each lap loads BF16 element [1093] inside its lease
+  right tile?    exit 1  mismatch: intent [0, 1, 2, 3, 4, 5, 6], PTX requests [0, 0, 0, 0, 0, 0, 0], first differs at turn 1
+</pre>
+</div>
+</div>
+</div>
+</div>
+</div>
+</div>
+<div class="nb-prose">
+<h3 id="What-passes-when,-and-why">What passes when, and why<a aria-label="Link to “What passes when, and why”" class="anchor-link" href="#What-passes-when,-and-why">¶</a></h3><div class="table-scroll" tabindex="0"><table>
+<thead>
+<tr>
+<th>Compiled kernel</th>
+<th>Safe to read?</th>
+<th>Right tile?</th>
+<th>Why</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>reuse-second.ptx</code></td>
+<td>pass</td>
+<td>match</td>
+<td>The load sits between the wait and the fence, and turn <code>k</code> requests tile <code>k</code>.</td>
+</tr>
+<tr>
+<td><code>reuse-after-release.ptx</code></td>
+<td><strong>refused</strong> at line 134</td>
+<td>no claim</td>
+<td>The load is outside the lease. "Which tile did the reader see?" has no answer for a read that can race the refill, so the tool refuses instead of reporting a match.</td>
+</tr>
+<tr>
+<td><code>reuse-wrong-source.ptx</code></td>
+<td>pass</td>
+<td><strong>mismatch</strong> at turn 1</td>
+<td>The handoff is perfect and tile 0 is a legal tile. Only the independent intent catches it. Turn 0 agrees, so a one-tile launch could not tell the two kernels apart.</td>
+</tr>
+</tbody>
+</table></div>
+<p><code>item_route</code> exits 0 for a match, 1 for a checked mismatch, and 2 when it can make no claim.
+A handoff pass does not imply a source match. The route checker requires a valid handoff before interpreting what a reader is entitled to read.</p>
+<h2 id="4.-Your-turn">4. Your turn<a aria-label="Link to “4. Your turn”" class="anchor-link" href="#4.-Your-turn">¶</a></h2><p>The next cell edits a temporary copy of the safe kernel's PTX, as if the compiler had emitted
+something else, and runs both checks. Unedited, both pass. Change one knob at a time and
+predict the answer before you run it:</p>
+<ol>
+<li><code>LOAD_AT = 8318</code>, the last element of the stage. Then <code>8320</code>.</li>
+<li><code>ROW_STEP = 0</code>. Then <code>128</code>.</li>
+<li><code>INTENT = "0,1,2,3,4,5,5"</code>. Which check changes its answer, and which does not?</li>
+<li>In the Lean cell of section 2, change <code>loads</code> to <code>[7, 7, 1093]</code>, then to <code>[4096]</code>.</li>
+</ol>
+</div>
+<div class="cell border-box-sizing code_cell rendered" id="cell-id=exercise">
+<div class="nb-input">
+<div class="nb-caption"><span class="nb-prompt">In [9]</span></div>
+<div class="highlight hl-ipython3"><pre tabindex="0"><span></span><span class="n">LOAD_AT</span> <span class="o">=</span> <span class="mi">2314</span>             <span class="c1"># byte the reader loads, from the stage pointer: 128 + 2 * 1093</span>
+<span class="n">ROW_STEP</span> <span class="o">=</span> <span class="mi">64</span>              <span class="c1"># source rows the producer advances per turn; one tile is 64 rows</span>
+<span class="n">INTENT</span> <span class="o">=</span> <span class="s2">"0,1,2,3,4,5,6"</span>   <span class="c1"># the source tile you intend on each of the seven turns</span>
+
+<span class="n">ptx</span> <span class="o">=</span> <span class="p">(</span><span class="n">FIXTURES</span> <span class="o">/</span> <span class="s2">"reuse-second.ptx"</span><span class="p">)</span><span class="o">.</span><span class="n">read_text</span><span class="p">()</span>
+<span class="k">for</span> <span class="n">old</span><span class="p">,</span> <span class="n">new</span> <span class="ow">in</span> <span class="p">((</span><span class="s2">"+2314]"</span><span class="p">,</span> <span class="sa">f</span><span class="s2">"+</span><span class="si">{</span><span class="n">LOAD_AT</span><span class="si">}</span><span class="s2">]"</span><span class="p">),</span> <span class="p">(</span><span class="s2">"</span><span class="si">%r</span><span class="s2">34, </span><span class="si">%r</span><span class="s2">34, 64;"</span><span class="p">,</span> <span class="sa">f</span><span class="s2">"%r34, %r34, </span><span class="si">{</span><span class="n">ROW_STEP</span><span class="si">}</span><span class="s2">;"</span><span class="p">)):</span>
+    <span class="k">assert</span> <span class="n">ptx</span><span class="o">.</span><span class="n">count</span><span class="p">(</span><span class="n">old</span><span class="p">)</span> <span class="o">==</span> <span class="mi">1</span><span class="p">,</span> <span class="sa">f</span><span class="s2">"the fixture changed: </span><span class="si">{</span><span class="n">old</span><span class="si">}</span><span class="s2">"</span>
+    <span class="n">ptx</span> <span class="o">=</span> <span class="n">ptx</span><span class="o">.</span><span class="n">replace</span><span class="p">(</span><span class="n">old</span><span class="p">,</span> <span class="n">new</span><span class="p">)</span>
+<span class="k">with</span> <span class="n">tempfile</span><span class="o">.</span><span class="n">TemporaryDirectory</span><span class="p">()</span> <span class="k">as</span> <span class="n">scratch</span><span class="p">:</span>
+    <span class="n">edited</span> <span class="o">=</span> <span class="n">Path</span><span class="p">(</span><span class="n">scratch</span><span class="p">)</span> <span class="o">/</span> <span class="s2">"edited.ptx"</span>
+    <span class="n">edited</span><span class="o">.</span><span class="n">write_text</span><span class="p">(</span><span class="n">ptx</span><span class="p">)</span>
+    <span class="nb">print</span><span class="p">(</span><span class="sa">f</span><span class="s2">"LOAD_AT=</span><span class="si">{</span><span class="n">LOAD_AT</span><span class="si">}</span><span class="s2">  ROW_STEP=</span><span class="si">{</span><span class="n">ROW_STEP</span><span class="si">}</span><span class="s2">  INTENT=</span><span class="si">{</span><span class="n">INTENT</span><span class="si">}</span><span class="s2">"</span><span class="p">,</span> <span class="n">report</span><span class="p">(</span><span class="n">edited</span><span class="p">,</span> <span class="n">INTENT</span><span class="p">),</span> <span class="n">sep</span><span class="o">=</span><span class="s2">"</span><span class="se">\n</span><span class="s2">"</span><span class="p">)</span>
+</pre></div>
+</div>
+<div class="nb-output">
+<div class="nb-caption"><span class="nb-prompt">Out [9]</span><span class="nb-note">3 lines</span></div>
+<div class="output_wrapper">
+<div class="output">
+<div class="output_area">
+<div class="output_subarea output_stream output_stdout output_text">
+<pre tabindex="0">LOAD_AT=2314  ROW_STEP=64  INTENT=0,1,2,3,4,5,6
+  safe to read?  exit 0  pass: each lap loads BF16 element [1093] inside its lease
+  right tile?    exit 0  match: intent [0, 1, 2, 3, 4, 5, 6], PTX requests [0, 1, 2, 3, 4, 5, 6]
+</pre>
+</div>
+</div>
+</div>
+</div>
+</div>
+</div>
+<div class="nb-prose">
+<h2 id="What-you-can-now-claim">What you can now claim<a aria-label="Link to “What you can now claim”" class="anchor-link" href="#What-you-can-now-claim">¶</a></h2><p>For <code>InteriorSample</code> launched on seven tiles:</p>
+<ul>
+<li><strong>Proved in Lean, for every run of the ring model:</strong> a load made before its fence is ordered
+against every refill of its stage, and each load follows the write of its own turn's copy
+with no later write to that stage in between.</li>
+<li><strong>Checked by a trusted Python program, for this PTX file and this launch size:</strong> the compiled
+loads are where the model puts them, and each reached copy can request only the reported tile for that turn. A path explored by the checker need not be a feasible GPU execution.</li>
+<li><strong>Assumed:</strong> <code>explicitProxy</code> and its two sibling rules match the hardware, the tensor
+descriptor maps a requested tile to the right memory, and the assembler preserves the PTX.</li>
+<li><strong>Not claimed:</strong> output values, progress, or any other kernel or launch size.</li>
+</ul>
+<p>For other primitives: <a href="../../agent_space/render-walkthrough/mirror/formal/warpdrive/Portfolio.md">joined returns</a> distinguish 129 required contributions from a short count of 128; <a href="../../agent_space/render-walkthrough/mirror/formal/warpdrive/SmemPlan.md">SMEM geometry</a> distinguishes safely separate stages from a cross-stage alias at byte 16,384 in a modified layout; <a href="../../agent_space/render-walkthrough/mirror/formal/warpdrive/TmemRetire.md">TMEM retirement</a> asks if old operations can survive deallocation. These are component results, not whole-FA4 proofs.</p>
+<p>To add a promise of your own, follow <a href="../../agent_space/render-walkthrough/mirror/formal/warpdrive/Extend.md">Extend.md</a>. For more depth see
+<a href="../../agent_space/render-walkthrough/mirror/formal/warpdrive/KernelContracts.md">KernelContracts.md</a>, <a href="../../agent_space/render-walkthrough/mirror/formal/warpdrive/Reuse.md">Reuse.md</a> and <a href="../../agent_space/render-walkthrough/mirror/formal/warpdrive/OrderAudit.md">OrderAudit.md</a>.</p>
+</div>
+<div class="nb-prose">
+<h3 id="Exercise-answers">Exercise answers<a aria-label="Link to “Exercise answers”" class="anchor-link" href="#Exercise-answers">¶</a></h3><ol>
+<li><code>8318</code> passes and reports element <code>[4095]</code>: any load inside the held stage is fine. <code>8320</code>
+is the first byte past the stage, so the read is refused.</li>
+<li><code>0</code> reproduces the repeated selection in a temporary PTX edit: safe to read, mismatch at turn 1. With <code>128</code> the
+producer skips tiles and turn 4 asks for tile 8 of 7, so neither tool makes a claim.</li>
+<li>Only the tile check changes (mismatch at turn 6). The lease check never sees the intent.</li>
+<li><code>[7, 7, 1093]</code> still passes, because repeated loads are allowed. <code>[4096]</code> lies outside the
+4,096-element tile: <code>assess</code> answers <code>outsideTile</code> and <code>by decide</code> fails.</li>
+</ol>
+</div>
+</article>
+</main>
+<footer class="colophon">
+<p>Rendered from <a href="../../agent_space/render-walkthrough/mirror/formal/warpdrive/verified.ipynb">verified.ipynb</a>.
+The outputs are the ones saved in the notebook; nothing was run to build this page.</p>
+</footer>
+</div>
+<script>
+(() => {
+  const root = document.documentElement;
+  const toggle = document.getElementById("theme-toggle");
+  const systemDark = matchMedia("(prefers-color-scheme: dark)");
+  const other = () =>
+    (root.dataset.theme || (systemDark.matches ? "dark" : "light")) === "dark" ? "light" : "dark";
+  const label = () => {
+    toggle.textContent = other() === "dark" ? "Dark mode" : "Light mode";
+  };
+  toggle.addEventListener("click", () => {
+    root.dataset.theme = other();
+    try {
+      localStorage.setItem("walkthrough-theme", root.dataset.theme);
+    } catch (error) {}
+    label();
+  });
+  systemDark.addEventListener("change", label);
+  toggle.hidden = false;
+  label();
+
+  const wide = matchMedia("(min-width: 75rem)");
+  const contents = document.querySelector(".toc details");
+  contents.open = wide.matches;
+  wide.addEventListener("change", () => {
+    contents.open = wide.matches;
+  });
+
+  const links = new Map(
+    [...contents.querySelectorAll("a")].map((a) => [a.getAttribute("href").slice(1), a]),
+  );
+  const observer = new IntersectionObserver(
+    (entries) => {
+      const entry = entries.find((e) => e.isIntersecting);
+      if (!entry) return;
+      links.forEach((a) => a.removeAttribute("aria-current"));
+      links.get(entry.target.id).setAttribute("aria-current", "location");
+    },
+    { rootMargin: "0px 0px -70% 0px" },
+  );
+  links.forEach((_, id) => observer.observe(document.getElementById(id)));
+})();
+</script>
+</body>
+</html>
