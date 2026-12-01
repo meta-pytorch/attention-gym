@@ -1,7 +1,6 @@
 # Kernel contracts for Warpdrive
 
-Start with [what you can prove about a kernel](KernelContracts.md): work coverage, token
-freshness, publication and safe reuse, progress, and what remains the role body’s job.
+**Start here: [the executed verification notebook](verified.ipynb).** Follow an actual ring through a valid load, a late load, and a copy of the wrong tile. [Bring your own claim](Extend.md) shows how to specialize a theorem without changing the runtime. The [kernel contract map](KernelContracts.md) covers work assignment, token freshness, publication, safe reuse and progress.
 
 **Prove the protocol once; check how each kernel uses it.** A kernel should supply
 its role bindings, control flow, and a conservative account of its actual memory

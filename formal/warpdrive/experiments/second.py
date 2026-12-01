@@ -2,7 +2,7 @@
 
 One CTA owns the vector. Its load warp transfers a whole tile per epoch; lane 0 of its
 reader warp samples the tile, and all 32 lanes release it. There are two disjoint stages.
-``read_after_release`` deliberately violates that lifetime and is for compile-only use.
+The compile-only mutants either read after release or copy source tile zero every epoch.
 
 Capture raw production PTX without launching (from the repository root):
     CUTE_DSL_ARCH=sm_100a CUTE_DSL_NO_CACHE=1 .venv/bin/python -m \
@@ -50,8 +50,11 @@ class TileStream:
 
 
 class InteriorSample(WarpSpecialized):
-    def __init__(self, wait: str = "reuse", read_after_release: bool = False):
+    def __init__(
+        self, wait: str = "reuse", read_after_release: bool = False, wrong_source: bool = False
+    ):
         self.read_after_release = read_after_release
+        self.wrong_source = wrong_source
         self.smem_plan = SmemPlan()
         tile = self.smem_plan.buffer("tile", cutlass.BFloat16, align=128)
         self.tiles = Ring(STAGES, Tma(TILE[0] * TILE[1] * 2), Threads, buffer=tile, wait=wait)
@@ -63,7 +66,8 @@ class InteriorSample(WarpSpecialized):
         for i in cutlass.range(params.n, unroll=1):
             with tiles.produce() as h:
                 dest = h.view(write=True, by="tma")
-                cute.copy(params.tma, params.src[None, i], dest, tma_bar_ptr=h.barrier)
+                src_tile = 0 if cutlass.const_expr(self.wrong_source) else i
+                cute.copy(params.tma, params.src[None, src_tile], dest, tma_bar_ptr=h.barrier)
         return tiles
 
     @role(warps=1)
@@ -131,8 +135,11 @@ def main() -> None:
     parser.add_argument("output", type=Path)
     parser.add_argument("--wait", choices=("suspend", "reuse"), default="reuse")
     parser.add_argument("--read-after-release", action="store_true")
+    parser.add_argument("--wrong-source", action="store_true", help="copy tile zero every epoch")
     args = parser.parse_args()
-    op = InteriorSample(wait=args.wait, read_after_release=args.read_after_release)
+    op = InteriorSample(
+        wait=args.wait, read_after_release=args.read_after_release, wrong_source=args.wrong_source
+    )
     with TemporaryDirectory() as tmp, capture_ptx(tmp) as out:
         compile_interior_sample.__wrapped__(op)
         (ptx,) = out.glob("*.ptx")
