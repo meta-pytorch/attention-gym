@@ -23,3 +23,5 @@ import Warpdrive.HandleUse
 import Warpdrive.NamedRound
 import Warpdrive.DynamicWork
 import Warpdrive.CancelWork
+import Warpdrive.MmaBytes
+import Warpdrive.MmaObservedPhase
