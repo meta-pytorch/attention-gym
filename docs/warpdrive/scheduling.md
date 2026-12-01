@@ -123,9 +123,12 @@ last report:      fence, then reset both words to zero
 The last scheduler report resets claim state for the next ordered launch, including CUDA
 graph replay. It is not a statement that all earlier item computations have finished.
 
-`launch_args()` caches workspace by device and **current stream**. Ordered launches on one
-stream can share it; different streams get separate workspaces. Never share one between
-concurrent launches: their claims and resets would interfere.
+Outside graph capture, `launch_args()` caches workspace by device and **current stream**.
+Ordered eager launches on one stream can share it. Inside capture it allocates a private
+workspace and records its zero-fill in that graph. Two graphs captured on the same stream
+can replay in a different order; the second must not depend on the first having initialized
+its counters. Callers that explicitly supply workspace must arrange initialization and
+ordered reuse themselves. Never share counters between concurrent launches.
 
 Schedules that use no workspace (`OneShot`, `StaticPersistent`, `TilePersistent`, CLC)
 receive one placeholder per device. The kernel never accesses it; graph
@@ -188,8 +191,11 @@ role as usual.
 ### What the scheduler warp buffers
 
 Atomic claims are unique but have no fixed inter-unit order. CLC gets the canceled work
-index from its CTA x coordinate divided by cluster size. It waits for every cancellation
-response and never queries again after failure.
+index from its CTA x coordinate divided by cluster size. It must first test whether the
+cancellation succeeded: [PTX 9.4](https://docs.nvidia.com/cuda/archive/13.4.1/parallel-thread-execution/index.html#parallel-synchronization-and-communication-instructions-clusterlaunchcontrol-query-cancel)
+defines `get_first_ctaid` only on success. Selecting the terminal index *after* an
+unconditional coordinate query is too late. A failure ends that unit's stream; it must not
+issue another cancellation request.
 
 Local schedules compute and decode indices in each role. Atomic and CLC schedules add a
 scheduler warp that claims, decodes and broadcasts items through a work ring. In a cluster,

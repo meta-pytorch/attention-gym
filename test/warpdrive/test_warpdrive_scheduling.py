@@ -1,5 +1,6 @@
 import itertools
 import math
+import re
 from dataclasses import dataclass
 from types import SimpleNamespace
 
@@ -31,7 +32,8 @@ from attn_gym.warpdrive import (
     scheduling,
 )
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
-from attn_gym.warpdrive.examples.persistent_gemm import PersistentGemm
+from attn_gym.warpdrive.examples.persistent_gemm import PersistentGemm, compile_persistent_gemm
+from attn_gym.warpdrive.ptx_check import capture_ptx, read_ptx
 from attn_gym.warpdrive.scheduling import tile_grid_dims
 
 SCHEDULES = {
@@ -810,6 +812,30 @@ def test_concurrent_launches_use_one_workspace_per_stream(requires_blackwell):
         assert ws[:2].tolist() == [0, 0]
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_atomic_graph_has_its_own_zero_seed():
+    work = WorkStream(schedule=AtomicPersistent())
+    stream = torch.cuda.Stream()
+    graph_a, graph_b = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
+    observed = torch.empty(2, dtype=torch.int32, device="cuda")
+    with torch.cuda.graph(graph_a, stream=stream):
+        workspace_a, _ = work.launch_args("cuda")
+        workspace_a.fill_(0x5EED)
+    with torch.cuda.graph(graph_b, stream=stream):
+        workspace_b, _ = work.launch_args("cuda")
+        observed.copy_(workspace_b[:2])  # observe the counters without running the scheduler
+
+    # Dirty A's counters before B reads its own. With cudaMallocAsync a captured allocation
+    # is not backed until replay, so don't access either workspace before its graph runs.
+    graph_a.replay()
+    graph_b.replay()
+    assert observed.tolist() == [0, 0]
+    assert workspace_a[:2].tolist() == [0x5EED, 0x5EED]
+    workspace_b.fill_(-1)  # B must record its own reset, not just get fresh storage
+    graph_b.replay()
+    assert observed.tolist() == [0, 0]
+
+
 @pytest.mark.parametrize("case", ["oneshot_tile_grid", "static", "clc"])
 def test_schedules_without_a_workspace_share_an_untouched_placeholder(requires_blackwell, case):
     """Schedules that never read a workspace share one placeholder per device.
@@ -991,6 +1017,25 @@ def check_gemm(schedule, m, n, k, *, max_ctas=None, mapping=None, cluster=None, 
         first = out
 
 
+@pytest.mark.parametrize("cluster", [SingleCta(), CtaPair()], ids=["single", "pair"])
+def test_clc_coordinate_query_is_guarded(requires_blackwell, tmp_path, cluster):
+    """PTX forbids executing get_first_ctaid on a failed cancel, even if its result is unused."""
+    op = PersistentGemm(schedule=ClusterLaunchControl(), cluster=cluster)
+    with capture_ptx(tmp_path) as out:
+        compile_persistent_gemm.__wrapped__(op)
+    (artifact,) = out.glob("*.ptx")
+    ptx = read_ptx(artifact)
+    query = r"clusterlaunchcontrol\.query_cancel\."
+    # Both queries must consume the same opaque response, with its success predicate on the
+    # coordinate instruction itself. A later selp on the returned coordinate is too late.
+    guarded = re.findall(
+        rf"(?m)^[ \t]*{query}is_canceled\.pred\.b128\s+([%\w]+),\s*([%\w]+);\s*"
+        rf"@\1\s+{query}get_first_ctaid::x\.b32\.b128\s+[%\w]+,\s*\2;",
+        ptx,
+    )
+    assert len(guarded) == ptx.count("clusterlaunchcontrol.query_cancel.get_first_ctaid") > 0
+
+
 @pytest.mark.parametrize("m,n,k", GEMM_SHAPES)
 @pytest.mark.parametrize("schedule", ["oneshot", "static", "atomic", "clc"])
 def test_persistent_gemm(requires_blackwell, schedule, m, n, k):
@@ -1012,8 +1057,6 @@ def test_persistent_gemm_mappings(requires_blackwell, mapping):
 @pytest.mark.parametrize("cluster", [SingleCta(), CtaPair()], ids=["single", "pair"])
 def test_persistent_gemm_compiles_once_across_shapes(requires_blackwell, cluster):
     """Tile counts, K, and the grid cap are runtime values: one compile per (schedule, mapping)."""
-    from attn_gym.warpdrive.examples.persistent_gemm import compile_persistent_gemm
-
     compile_persistent_gemm.cache_clear()
     op = PersistentGemm(schedule=AtomicPersistent(stages=3), ab_stages=3, cluster=cluster)
     fns = set()
