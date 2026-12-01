@@ -10,10 +10,10 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import re
 import subprocess
 from pathlib import Path
 
+from .lean_certificate import check_module, module_name
 from .reuse import BINDINGS, NotCertified, analyze_uses
 
 
@@ -34,16 +34,10 @@ def main() -> None:
     parser.add_argument("--emit-lean", type=Path, help="save checked Lean to a new file")
     args = parser.parse_args()
     expected = args.expect
-    namespace = "CapturedRoute"
-    if args.emit_lean is not None:
-        namespace = args.emit_lean.stem
-        if args.emit_lean.suffix != ".lean" or not re.fullmatch(
-            r"[A-Za-z][A-Za-z0-9_]*", namespace
-        ):
-            parser.error("--emit-lean needs a Lean module filename such as Interior.lean")
     if len(expected) != args.iterations or not all(0 <= i < args.source_tiles for i in expected):
         parser.error("specify one in-bounds expected source tile per launch iteration")
     try:
+        namespace = module_name(args.emit_lean, "CapturedRoute")
         raw = args.ptx.read_bytes()
         uses = analyze_uses(
             raw.decode("ascii"), BINDINGS[args.abi], args.iterations, args.source_tiles
@@ -75,32 +69,7 @@ theorem checked : check expected observed = {result} := by decide
                 f"theorem differentAt : expected[{first}]? ≠ observed[{first}]? := by decide\n"
             )
         source += f"end «{namespace}»\n"
-        package = Path(__file__).resolve().parents[1]
-        fresh = subprocess.run(
-            ["lake", "build", "--no-build", "+Warpdrive.ItemRoute"],
-            cwd=package,
-            capture_output=True,
-            timeout=60,
-            check=False,
-        )
-        if fresh.returncode:
-            raise NotCertified(
-                "Lean artifacts are missing or stale; run `lake build` in formal/warpdrive"
-            )
-        lean = subprocess.run(
-            ["lake", "env", "lean", "--stdin"],
-            cwd=package,
-            input=source,
-            text=True,
-            capture_output=True,
-            timeout=60,
-            check=False,
-        )
-        if lean.returncode:
-            raise NotCertified(f"Lean did not check the claim:\n{lean.stdout}{lean.stderr}")
-        if args.emit_lean is not None:
-            with args.emit_lean.open("x", encoding="utf-8") as f:
-                f.write(source)
+        check_module(source, ("Warpdrive.ItemRoute",), args.emit_lean)
     except (
         ValueError,
         OSError,

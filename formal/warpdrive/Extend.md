@@ -2,6 +2,34 @@
 
 A kernel does not get a global “verified” sticker. Start with one sentence about an operation you call. Keep three things separate: **what the algorithm wants**, **what the compiled code actually requests**, and **the primitive theorem that connects those facts to a particular use**. The [executed notebook](verified.ipynb) works through an example.
 
+## Start with managed use. Add a proof only if you want one.
+
+For the supported two-stage `Tma → Threads` ring, **correct use of the handoff is the default claim**. From the repository root, with the pinned Lake/Lean on `PATH`:
+
+```sh
+(cd formal/warpdrive && lake build)
+python -m formal.warpdrive.experiments.reuse formal/warpdrive/fixtures/reuse-second.ptx \
+  --abi interior --iterations 7 --source-tiles 7
+```
+
+No `--expect`, user theorem or Lean source is needed. The offline checker inspects the actual uses of `.produce()`, `.wait()`, `.view()` and `.release()` in the emitted PTX and instantiates the library handoff theorem. `handoff: checked_in_model` means conflicting shared stage payload effects are ordered under the [profile and PTX assumptions](Reuse.md); it says nothing about whether the author computed or stored the intended answer. This is **not** run by every Warpdrive compile. `--extract-only` inspects uses without claiming a checked theorem.
+
+**Optionally import the result into your project.** Here's one stronger contract: my completed reader turn `i` stores to `out[i]`. That is *my* algorithm; it isn't essential to a safe ring. Ask for evidence of store addresses, then check the separate [author file](clients/OwnOutput.lean):
+
+```sh
+out=$(mktemp -d)
+python -m formal.warpdrive.experiments.reuse formal/warpdrive/fixtures/reuse-second.ptx \
+  --abi interior --iterations 7 --source-tiles 7 --with-stores --emit-lean "$out/Capture.lean"
+(cd formal/warpdrive && lake env lean -R "$out" -o "$out/Capture.olean" "$out/Capture.lean" && \
+  LEAN_PATH="$out${LEAN_PATH:+:$LEAN_PATH}" lake env lean -DwarningAsError=true clients/OwnOutput.lean)
+```
+
+`import Capture` brings in **`Capture.handoff`** unchanged. `--with-stores` additionally checks a narrower use pattern: one aligned FP32 store in lane 32 of every completed reader turn, after its loads and before its fence, with a unique address over explored alternatives. The export includes `Capture.outputSlots`, `Capture.storeCount`, and `Capture.inBounds`. The author's only kernel-specific proof for placement is `theorem placed : Follows id Capture.outputSlots := by decide`. The [library](Warpdrive/OutputUse.lean) derives unique coverage from placement and length; injective mappings can also give byte-disjointness. Neither proves the data value written or that the launch terminates.
+
+Try the same commands in a **fresh output directory** with `reuse-wrong-output.ptx`: the capture still imports, `handoff` and `inBounds` still hold, but `placed` fails. The stores all target slot zero. Move the shared load after release instead (`reuse-after-release.ptx`), and the **default** handoff check refuses before there is anything to import.
+
+`unchecked(..., reason=...)` still suppresses a Python trace check; it does not submit a proof. A downstream theorem is about the PTX effects, allocation assumptions and launch in its capture. It does not automatically change a trace diagnostic or excuse unchecked accesses elsewhere. Keep the generated file unchanged, regenerate it when the artifact or inputs change, and review the client's assumptions/axioms. The prototype trusts extraction and the host binding; it does not certify arbitrary Warpdrive nouns or kernels.
+
 ## Reuse the existing source-item contract
 
 **Promise.** On `tiles.produce()` turn `k`, the TMA engine is asked for the intended source tile. A `tiles.wait()` reader of that generation should not be attributed to the fill of an earlier turn just because the same physical slot is reused. This is a route through a ring, **not a theorem about the values computed**, a proof of GPU progress, or an implementation of the whole PTX memory model.
@@ -55,7 +83,7 @@ The [supported bounded profile](Reuse.md) has one CTA, two producer/consumer war
 | If the question is… | Reuse this inner piece | New evidence the kernel must supply |
 | --- | --- | --- |
 | Does `work.advance()` cover the whole output? | [`eachTileOnce` / `ofBody`](Warpdrive/RasterWork.lean) for local static scheduling and plain Raster. | Match the actual loop and grid to that schedule; show what the body writes at each turn. |
-| Does `out[k]` receive the sample from turn `k`? | Reuse the checked source route and stage/reader contract. | New obligation: bind the actual store's address **and its value dependency** to that turn's load. A correct source route and an in-bounds store do not do that. |
+| Does `out[k]` receive the sample from turn `k`? | Reuse the checked source route and stage/reader contract. | `--with-stores` supplies output addresses for the supported pattern. Add your placement proof; **the value dependency on that turn's load** is still open. |
 | Is it safe to alias two stage views? | [Physical spans](SmemPlan.md) and [handoff](Reuse.md). | Cover all emitted accesses. For overlapping bytes identify the last old effect and the matched return before the new write, including asynchronous effects. |
 | Is a `Token` permission for this `wait`? | [`ProbeToken.fast_iff`](Warpdrive/ProbeToken.lean) for straight-line probe uses. | Bind the end, slot, intervening operations and phase observation. The theorem does not authenticate arbitrary tokens or model all loop-carried tokens. |
 
