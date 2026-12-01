@@ -12,6 +12,8 @@ Pick a promise an author cares about, not a list of PTX instructions. Name the *
 | Can my protocol get stuck even if every access is safe? | Bound producer/consumer roles → sequences of acquire, commit, wait, release | [Finite liveness](Liveness.md) of normalized straight-line graphs. Does not establish GPU scheduling fairness or termination of user work. |
 | Could two turns write the same output byte? | `.item` → role body → output store | [`RasterWork.outputSeparated`](Warpdrive/RasterWork.lean) proves disjointness between distinct turns if stores stay within their tile's interval and width ≤ stride. The kernel must justify those footprints. This says nothing about the values stored. |
 
+[Default and optional proofs](Extend.md): for the supported `Tma → Threads` profile the offline checker supplies the managed handoff with no user-written Lean. Authors may import `Capture.handoff` and prove properties of their own stores in a [separate file](clients/OwnOutput.lean).
+
 ## Worked composition: work assignment is not tile identity
 
 Consider one `SingleCta` work **unit** per CTA (not one CTA in the entire launch). Use a local `StaticPersistent()` schedule and `Raster(along="m", swizzle=1)` with no dropped items. Each role starts a local cursor and runs `while work.valid: body(work.item); work.advance()`; `body` neither changes the cursor nor exits early.

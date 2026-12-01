@@ -19,6 +19,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from .lean_certificate import check_module, module_name
 from .ptx_program import Instr, Program
 from .ptx_types import TMA, check_types
 
@@ -120,7 +121,7 @@ class Cursor:
     reads: tuple[int, ...] = ()
 
 
-def contract(tid: int, n: int) -> list[tuple[str, int]]:
+def contract(tid: int, n: int, *, track_stores: bool = False) -> list[tuple[str, int]]:
     events = []
     if tid < 2:
         events += [("initFull", tid), ("initEmpty", tid)]
@@ -131,7 +132,10 @@ def contract(tid: int, n: int) -> list[tuple[str, int]]:
                 events.append(("empty", tile))
             events += [("electArm", tile), ("arm", tile), ("electCopy", tile), ("copy", tile)]
         else:
-            events += [("full", tile), ("fence", tile), ("return", tile)]
+            events.append(("full", tile))
+            if track_stores and tid == 32:
+                events.append(("store", tile))
+            events += [("fence", tile), ("return", tile)]
     return events + [("exit", n)]
 
 
@@ -146,10 +150,11 @@ class Explorer:
     read_prefixes: set[tuple[int, ...]]
     collectives: dict[tuple[str, int], int]
     sources: dict[int, set[int]]  # producer lap -> row // 64 of every admitted TMA issue
+    stores: dict[int, int] | None  # optional reader lap -> unique output slot
 
     def lane(self, tid: int, entry: int, registers: dict[str, Value]) -> None:
         program = self.program
-        spec = contract(tid, self.n)
+        spec = contract(tid, self.n, track_stores=self.stores is not None)
         work = []
         states = {}
         previous: list[list[int]] = []
@@ -303,7 +308,11 @@ class Explorer:
             require(value(a[3]) == 0, "unsupported cache hint")
             self.sources.setdefault(tile, set()).add(y // 64)
         elif op == "ld.shared.b16":
-            require(tid == 32 and kind == "fence", "shared read outside acquired reader lease")
+            require(
+                tid == 32 and kind in ("store", "fence"),
+                "shared read outside acquired reader lease",
+            )
+            require(self.stores is None or kind == "store", "payload load follows output store")
             offset = pointer(a[1], "smem") - 128 - stage * 8192
             require(
                 0 <= offset < 8192 and offset % 2 == 0,
@@ -332,6 +341,14 @@ class Explorer:
                 "store outside private output",
             )
             value(a[1])
+            if self.stores is not None:
+                take("store")
+                require(bool(cur.reads), "output store precedes payload load")
+                slot = out // 4
+                require(
+                    self.stores.setdefault(tile, slot) == slot,
+                    f"output slot of lap {tile} depends on the path",
+                )
         else:
             scalar(ins, regs, tid, self)
         yield pc + 1, regs, cur
@@ -452,8 +469,28 @@ def analyze_uses(text: str, abi: Binding, n: int, source_tiles: int) -> Uses:
     return Uses(reads, tuple(items))
 
 
+@dataclass(frozen=True)
+class StoreUses:
+    """Common BF16 load footprint and the FP32 output slot for each logical reader turn."""
+
+    reads: tuple[int, ...]
+    output_slots: tuple[int, ...]
+
+
+def analyze_stores(text: str, abi: Binding, n: int, source_tiles: int) -> StoreUses:
+    """Require one lane-32 store per completed turn, after its loads and before its fence.
+
+    The store is an event in the per-path contract, not a count of distinct addresses.
+    Every reached store for a turn must agree on its slot. This does not guarantee any
+    turn completes, different turns use different slots, or which value a store writes.
+    """
+    stores: dict[int, int] = {}
+    reads, _ = _explore(text, abi, n, source_tiles, stores=stores)
+    return StoreUses(reads, tuple(stores[lap] for lap in range(n)))
+
+
 def _explore(
-    text: str, abi: Binding, n: int, source_tiles: int
+    text: str, abi: Binding, n: int, source_tiles: int, *, stores: dict[int, int] | None = None
 ) -> tuple[tuple[int, ...], dict[int, set[int]]]:
     require(
         0 < n <= 32 and 0 < source_tiles < 2**25, "outside supported positive-trip launch range"
@@ -471,7 +508,7 @@ def _explore(
         args["ld.param.b32", bound["tiles"]] = source_tiles
     if "delay" in bound:
         args["ld.param.b64", bound["delay"]] = None  # arbitrary defined 64-bit scalar
-    e = Explorer(p, args, bound["descriptor"], n, source_tiles, set(), set(), {}, {})
+    e = Explorer(p, args, bound["descriptor"], n, source_tiles, set(), set(), {}, {}, stores)
     lanes: list[dict[str, Value]] = [{} for _ in range(64)]
     # Interpret converged lane-0 broadcasts in lockstep until the first branch.
     pc = 0
@@ -513,32 +550,49 @@ def _explore(
     return reads, e.sources
 
 
-def lean_instance(reads: tuple[int, ...], n: int, digest: str) -> str:
-    """Specialize the shared theorem, not a kernel-specific synchronization proof.
+def lean_instance(
+    reads: tuple[int, ...],
+    n: int,
+    digest: str,
+    *,
+    namespace: str = "ManagedUse",
+    launch: str = "",
+    stores: tuple[int, ...] | None = None,
+) -> str:
+    """Export the managed handoff separately from any optional client claim.
 
-    The comment is provenance, not a Lean-verified link to the bytes. Sound
-    translation from that module to the bounded reader contract is trusted.
+    Concrete data is the trusted translation of one capture/launch, not a proof of extraction.
     """
-    return f"""-- PTX SHA-256 {digest}. Trusted extraction for n={n}.
+    extra_import = "import Warpdrive.OutputUse\n" if stores is not None else ""
+    source = f"""-- PTX SHA-256 {digest}; iterations {n}. {launch}
+-- Conditional on the supported launch, descriptor, PTX interpretation and extraction.
 import Warpdrive.SharedReaderRun
+{extra_import}namespace «{namespace}»
 open Warpdrive Warpdrive.SharedReader
-private def ring := witnessRing 128
-private def loads : List Nat := {list(reads)}
-example {{es t}} (run : Machine.Steps loads.length Machine.initial es t) :
-    OrderedConflicts (scalar ring loads id)
-      (fun a b => Protected loads true (TmaPhase.slot a.tile) es true (element loads a) (ring.node a) (ring.node b))
-      (fun a => (covers ring loads a ∧ executed ring es a) ∧ a.tile < {n}) := by
-  have all := checkedRun (r := ring) (rd := ⟨loads, true⟩) (by decide) rfl run
+def iterations : Nat := {n}
+def ring := witnessRing 128
+def bf16Reads : List Nat := {list(reads)}
+theorem handoff {{es t}} (run : Machine.Steps bf16Reads.length Machine.initial es t) :
+    OrderedConflicts (scalar ring bf16Reads id)
+      (fun a b => Protected bf16Reads true (TmaPhase.slot a.tile) es true (element bf16Reads a) (ring.node a) (ring.node b))
+      (fun a => (covers ring bf16Reads a ∧ executed ring es a) ∧ a.tile < iterations) := by
+  have all := checkedRun (r := ring) (rd := ⟨bf16Reads, true⟩) (by decide) rfl run
   intro a b ha hb
   exact all a b ha.1 hb.1
 
--- A model witness with the first listed load actually reached on both sides of
--- a wrap; deleting its return fence loses protection, even with the same waits.
-example : ∃ es state, Machine.Steps loads.length Machine.initial es state ∧
+-- Non-vacuity of the model, not a progress claim about this launch.
+theorem modelWrap : ∃ es state, Machine.Steps bf16Reads.length Machine.initial es state ∧
     .load 0 0 ∈ es ∧ .protocol (.write 2) ∈ es ∧ .load 2 0 ∈ es ∧
-    ∀ i, ¬ Protected loads false 0 es true i ⟨0,.load 0⟩ ⟨1,.write⟩ :=
-  mutantAtWrap loads (by decide)
+    ∀ i, ¬ Protected bf16Reads false 0 es true i ⟨0,.load 0⟩ ⟨1,.write⟩ :=
+  mutantAtWrap bf16Reads (by decide)
 """
+    if stores is not None:
+        source += f"def outputSlots : List Nat := {list(stores)}\n"
+        source += "theorem storeCount : outputSlots.length = iterations := by decide\n"
+        source += (
+            "theorem inBounds : Warpdrive.OutputUse.InBounds iterations outputSlots := by decide\n"
+        )
+    return source + f"end «{namespace}»\n"
 
 
 def main() -> None:
@@ -547,50 +601,71 @@ def main() -> None:
     parser.add_argument("--abi", choices=BINDINGS, required=True)
     parser.add_argument("--iterations", type=int, required=True)
     parser.add_argument("--source-tiles", type=int, required=True)
-    parser.add_argument(
-        "--check-lean",
-        action="store_true",
-        help="typecheck the extracted model instance (requires lake build)",
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--check-lean", action="store_true", help="check the primitive theorem (default)"
+    )
+    mode.add_argument(
+        "--extract-only", action="store_true", help="inspect PTX without a Lean verdict"
     )
     parser.add_argument(
-        "--emit-lean", type=Path, metavar="PATH", help="save the reproducible model instance"
+        "--with-stores",
+        action="store_true",
+        help="also extract one FP32 output slot per reader turn for custom claims",
+    )
+    parser.add_argument(
+        "--emit-lean",
+        type=Path,
+        metavar="FILE.lean",
+        help="export a checked, importable certificate to a new file",
     )
     ns = parser.parse_args()
+    if ns.extract_only and ns.emit_lean is not None:
+        parser.error("--emit-lean requires a checked module; omit --extract-only")
     try:
+        namespace = module_name(ns.emit_lean, "ManagedUse")
         raw = ns.ptx.read_bytes()
-        reads = analyze(raw.decode("ascii"), BINDINGS[ns.abi], ns.iterations, ns.source_tiles)
-    except (ValueError, KeyError, IndexError, TypeError) as exc:
+        text = raw.decode("ascii")
+        args = (text, BINDINGS[ns.abi], ns.iterations, ns.source_tiles)
+        slots = None
+        if ns.with_stores:
+            use = analyze_stores(*args)
+            reads, slots = use.reads, use.output_slots
+        else:
+            reads = analyze(*args)
+        digest = hashlib.sha256(raw).hexdigest()
+        if not ns.extract_only:
+            launch = f"ABI {ns.abi}; source tiles {ns.source_tiles}."
+            instance = lean_instance(
+                reads, ns.iterations, digest, namespace=namespace, launch=launch, stores=slots
+            )
+            deps = ("Warpdrive.SharedReaderRun",)
+            if slots is not None:
+                deps += ("Warpdrive.OutputUse",)
+            check_module(instance, deps, ns.emit_lean)
+    except (
+        ValueError,
+        OSError,
+        KeyError,
+        IndexError,
+        TypeError,
+        subprocess.TimeoutExpired,
+    ) as exc:
         parser.exit(1, f"NOT CERTIFIED: {exc}\n")
-    digest = hashlib.sha256(raw).hexdigest()
-    instance = lean_instance(reads, ns.iterations, digest)
-    if ns.check_lean:
-        # Always use the pinned package imports; never accept source from the PTX.
-        src_root = Path(__file__).resolve().parents[1]
-        result = subprocess.run(
-            ["lake", "env", "lean", "--stdin"],
-            input=instance,
-            text=True,
-            cwd=src_root,
-            check=False,
-        )
-        if result.returncode:
-            parser.exit(1, "Model instantiation failed; no certificate.\n")
-    if ns.emit_lean:
-        ns.emit_lean.write_text(instance)
-    print(
-        json.dumps(
-            {
-                "iterations": ns.iterations,
-                "bf16_reads": reads,
-                "scope": "extracted effects for one CTA-local launch",
-                "abi": ns.abi,
-                "delay": "any" if "delay" in BINDINGS[ns.abi].roles else "not an argument",
-                "source_tiles": ns.source_tiles,
-                "ptx_sha256": digest,
-                "lean_model_checked": ns.check_lean,
-            }
-        )
-    )
+    report = {
+        "iterations": ns.iterations,
+        "bf16_reads": reads,
+        "scope": "two-stage TMA-to-Threads shared payload for one CTA-local launch",
+        "abi": ns.abi,
+        "delay": "any" if "delay" in BINDINGS[ns.abi].roles else "not an argument",
+        "source_tiles": ns.source_tiles,
+        "ptx_sha256": digest,
+        "lean_model_checked": not ns.extract_only,
+        "handoff": "not_checked" if ns.extract_only else "checked_in_model",
+    }
+    if slots is not None:
+        report["output_slots"] = slots
+    print(json.dumps(report))
 
 
 if __name__ == "__main__":
