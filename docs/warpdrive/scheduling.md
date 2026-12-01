@@ -188,8 +188,11 @@ role as usual.
 ### What the scheduler warp buffers
 
 Atomic claims are unique but have no fixed inter-unit order. CLC gets the canceled work
-index from its CTA x coordinate divided by cluster size. It waits for every cancellation
-response and never queries again after failure.
+index from its CTA x coordinate divided by cluster size. It must first test whether the
+cancellation succeeded: [PTX 9.4](https://docs.nvidia.com/cuda/archive/13.4.1/parallel-thread-execution/index.html#parallel-synchronization-and-communication-instructions-clusterlaunchcontrol-query-cancel)
+defines `get_first_ctaid` only on success. Selecting the terminal index *after* an
+unconditional coordinate query is too late. A failure ends that unit's stream; it must not
+issue another cancellation request.
 
 Local schedules compute and decode indices in each role. Atomic and CLC schedules add a
 scheduler warp that claims, decodes and broadcasts items through a work ring. In a cluster,

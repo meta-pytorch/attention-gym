@@ -92,9 +92,10 @@ from dataclasses import dataclass, field, fields, is_dataclass
 
 import cutlass
 from cutlass import Int32, Int64, Uint32, cute
+from cutlass._mlir.dialects import llvm
 
 from attn_gym.warpdrive.channels import Ring, Slots, Threads, Tma
-from attn_gym.warpdrive.compat import store_async_dsmem
+from attn_gym.warpdrive.compat import dsl_user_op, store_async_dsmem
 from attn_gym.warpdrive.protocol import (
     Lineage,
     ProtocolError,
@@ -886,6 +887,30 @@ class AtomicPersistent(IndexSchedule):
         _report_finished(problem.workspace, problem.units())
 
 
+@dsl_user_op
+def _canceled_cta_x(slot: cute.Pointer, fallback: Int32, *, loc=None, ip=None) -> Int32:
+    """Return the canceled cluster's first CTA x, or ``fallback`` on failure."""
+    # CuTeDSL 4.8.1's clc_response extracts coordinates unconditionally. PTX makes the
+    # instruction itself undefined on failure, not just the value it returns.
+    return Int32(
+        llvm.inline_asm(
+            Int32.mlir_type,
+            [slot.toint(loc=loc, ip=ip).ir_value(), fallback.ir_value(loc=loc, ip=ip)],
+            "{\n\t.reg .b128 response;\n\t.reg .pred canceled;\n\t"
+            "ld.shared.b128 response, [$1];\n\t"
+            "mov.b32 $0, $2;\n\t"
+            "clusterlaunchcontrol.query_cancel.is_canceled.pred.b128 canceled, response;\n\t"
+            "@canceled clusterlaunchcontrol.query_cancel.get_first_ctaid::x.b32.b128 $0, response;"
+            "\n\t}",
+            "=r,r,r,~{memory}",
+            has_side_effects=True,
+            is_align_stack=False,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
 @dataclass(frozen=True)
 class ClusterLaunchControl(IndexSchedule):
     """Blackwell cluster launch control: ``grid = total``. A running CTA cancels a CTA that has
@@ -922,11 +947,10 @@ class ClusterLaunchControl(IndexSchedule):
             cute.arch.issue_clc_query(h.barrier, h.data.iterator, multicast=False)
         h.commit()  # TMA-like producer: completed by the response bytes
         r = cons.wait(0)
-        x, _, _, ok = cute.arch.clc_response(r.data.iterator)
+        # Express the terminal index in CTA coordinates too (index_limit bounds the product).
+        x = _canceled_cta_x(r.data.iterator, Int32(problem.total * problem.cs))
         r.release()
-        if cutlass.const_expr(problem.cs > 1):
-            x = x // problem.cs  # first CTA of the canceled cluster -> cluster index
-        return x * ok + problem.total * (1 - ok)
+        return problem._in_units(x)
 
 
 # --------------------------------------------------------------------------- #

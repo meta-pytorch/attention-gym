@@ -1,5 +1,6 @@
 import itertools
 import math
+import re
 from dataclasses import dataclass
 from types import SimpleNamespace
 
@@ -31,7 +32,8 @@ from attn_gym.warpdrive import (
     scheduling,
 )
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
-from attn_gym.warpdrive.examples.persistent_gemm import PersistentGemm
+from attn_gym.warpdrive.examples.persistent_gemm import PersistentGemm, compile_persistent_gemm
+from attn_gym.warpdrive.ptx_check import capture_ptx, read_ptx
 from attn_gym.warpdrive.scheduling import tile_grid_dims
 
 SCHEDULES = {
@@ -991,6 +993,25 @@ def check_gemm(schedule, m, n, k, *, max_ctas=None, mapping=None, cluster=None, 
         first = out
 
 
+@pytest.mark.parametrize("cluster", [SingleCta(), CtaPair()], ids=["single", "pair"])
+def test_clc_coordinate_query_is_guarded(requires_blackwell, tmp_path, cluster):
+    """PTX forbids executing get_first_ctaid on a failed cancel, even if its result is unused."""
+    op = PersistentGemm(schedule=ClusterLaunchControl(), cluster=cluster)
+    with capture_ptx(tmp_path) as out:
+        compile_persistent_gemm.__wrapped__(op)
+    (artifact,) = out.glob("*.ptx")
+    ptx = read_ptx(artifact)
+    query = r"clusterlaunchcontrol\.query_cancel\."
+    # Both queries must consume the same opaque response, with its success predicate on the
+    # coordinate instruction itself. A later selp on the returned coordinate is too late.
+    guarded = re.findall(
+        rf"(?m)^[ \t]*{query}is_canceled\.pred\.b128\s+([%\w]+),\s*([%\w]+);\s*"
+        rf"@\1\s+{query}get_first_ctaid::x\.b32\.b128\s+[%\w]+,\s*\2;",
+        ptx,
+    )
+    assert len(guarded) == ptx.count("clusterlaunchcontrol.query_cancel.get_first_ctaid") > 0
+
+
 @pytest.mark.parametrize("m,n,k", GEMM_SHAPES)
 @pytest.mark.parametrize("schedule", ["oneshot", "static", "atomic", "clc"])
 def test_persistent_gemm(requires_blackwell, schedule, m, n, k):
@@ -1012,8 +1033,6 @@ def test_persistent_gemm_mappings(requires_blackwell, mapping):
 @pytest.mark.parametrize("cluster", [SingleCta(), CtaPair()], ids=["single", "pair"])
 def test_persistent_gemm_compiles_once_across_shapes(requires_blackwell, cluster):
     """Tile counts, K, and the grid cap are runtime values: one compile per (schedule, mapping)."""
-    from attn_gym.warpdrive.examples.persistent_gemm import compile_persistent_gemm
-
     compile_persistent_gemm.cache_clear()
     op = PersistentGemm(schedule=AtomicPersistent(stages=3), ab_stages=3, cluster=cluster)
     fns = set()

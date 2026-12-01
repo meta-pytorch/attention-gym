@@ -118,8 +118,9 @@ What the layer supplies, checks and leaves to you:
     time.
 
 7. <a id="fences"></a>**Fences.** Managed signals emit the declared fences, except the release
-    of `consume_unread()`, which follows its wait with nothing in between and so has no access
-    to order ([storage and fences](channels.md#storage-and-fences)). Defaults order
+    of `consume_unread()` on a ring (or fixed slot) this end never peeks at. Otherwise the
+    pass keeps its release fences, including across loop trips and skipped branches
+    ([storage and fences](channels.md#storage-and-fences)). Defaults order
     generic SMEM reads before a TMA refill and generic SMEM writes before an UMMA read;
     [explicit values replace defaults](channels.md#storage-and-fences). The fence check compares
     explicit overrides against annotated accesses while handles were open, including a ring
