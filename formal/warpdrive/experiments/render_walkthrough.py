@@ -22,14 +22,22 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import os
+import re
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 import nbformat
 from bs4 import BeautifulSoup, Tag
 from nbconvert import HTMLExporter
+from pygments import highlight
+from pygments.formatters import HtmlFormatter
+from pygments.lexers import get_lexer_by_name
+from pygments.token import Keyword, Name
 from traitlets.config import Config
+
+from .notebook_lean import lean_source
 
 TEMPLATE = Path(__file__).with_suffix(".html.j2")
 
@@ -50,6 +58,48 @@ def text_line_count(outputs: list[nbformat.NotebookNode]) -> int:
             case _:
                 texts.append(output.data.get("text/plain", ""))
     return sum(len(text.splitlines()) for text in texts)
+
+
+def highlight_lean(source: str) -> str:
+    """Lex real Lean, preserving symbols, spacing and HTML escaping for the reading page."""
+    lexer = get_lexer_by_name("lean4")
+    lexer.add_filter(
+        "highlight",
+        names=["Nat", "Bool", "Int", "List", "Copy", "Phase", "Prop"],
+        tokentype=Keyword.Type,
+    )
+    lexer.add_filter(
+        "highlight",
+        names=re.findall(r"^(?:theorem|def|abbrev)\s+(\w+)", source, re.MULTILINE),
+        tokentype=Name.Function,
+    )
+    return highlight(source, lexer, HtmlFormatter(nowrap=True)).rstrip("\n")
+
+
+def saved_lean(cell: nbformat.NotebookNode) -> dict:
+    """Only label a cell checked if the current source matches a successful saved run."""
+    head, _, body = cell.source.partition("\n")
+    if len(cell.outputs) != 1 or "warpdrive_lean" not in cell.outputs[0].get("metadata", {}):
+        raise RenderError("missing Lean result: run the notebook before rendering")
+    output = cell.outputs[0]
+    receipt = output.metadata.warpdrive_lean
+    names = head.split()[1:]
+    if set(names) != set(receipt.inputs):
+        raise RenderError("Lean inputs changed: rerun the notebook")
+    inputs = {name: receipt.inputs[name] for name in names}
+    source = lean_source(body, inputs)
+    if hashlib.sha256(source.encode()).hexdigest() != receipt.sha256:
+        raise RenderError("Lean source changed: rerun the notebook")
+    # Lean comments mark reading sections without changing the file Lean checked.
+    pieces = re.split(r"^-- ## (.+)\n", source, flags=re.MULTILINE)
+    sections = [("Code", pieces[0]), *zip(pieces[1::2], pieces[2::2], strict=True)]
+    blocks = []
+    for label, code in sections:
+        if not code.strip():
+            continue
+        kind = label.split(":", 1)[0].lower()
+        blocks.append((kind, label, code.strip(), kind in {"definitions", "inspection"}))
+    return {"blocks": blocks, "messages": output.data["text/plain"], "inputs": inputs}
 
 
 def page_facts(nb: nbformat.NotebookNode) -> list[str]:
@@ -153,7 +203,11 @@ def render(notebook: Path, output: Path) -> str:
         template_name="classic",
         template_file=str(TEMPLATE),
         embed_images=True,
-        filters={"text_line_count": text_line_count},
+        filters={
+            "text_line_count": text_line_count,
+            "saved_lean": saved_lean,
+            "highlight_lean": highlight_lean,
+        },
     )
     nb = nbformat.read(notebook, as_version=4)
     encoded = base64.b64encode(notebook.read_bytes()).decode("ascii")
