@@ -84,14 +84,13 @@ From the repo root with the worktree environment and the pinned Lean/Lake on PAT
 
 ```sh
 (cd formal/warpdrive && lake build)
-.venv/bin/python -m formal.warpdrive.experiments.reuse formal/warpdrive/fixtures/reuse-second.ptx --abi interior --iterations 7 --source-tiles 7 --check-lean
+.venv/bin/python -m formal.warpdrive.experiments.reuse formal/warpdrive/fixtures/reuse-second.ptx --abi interior --iterations 7 --source-tiles 7
 ```
 
 To reproduce the negative control, run the same command with
 `formal/warpdrive/fixtures/reuse-after-release.ptx`. For the first fixture use `--abi toy`
 and e.g. `--source-tiles 3 --iterations 7`. The JSON identifies the PTX digest, ABI,
-launch and BF16 indices. `--emit-lean PATH` saves the generated application; the hash
-is provenance, **not** a Lean-checked proof of extraction.
+launch and BF16 indices. Lean checking is the default; `--extract-only` inspects the emitted footprint with no checked verdict. `--emit-lean File.lean` exports a named `handoff` theorem to a new file. See the [optional author contract](Extend.md) for separately checked output placement; neither the file nor its hash proves extraction sound.
 
 ## Does it cost anything?
 

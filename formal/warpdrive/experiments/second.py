@@ -2,7 +2,7 @@
 
 One CTA owns the vector. Its load warp transfers a whole tile per epoch; lane 0 of its
 reader warp samples the tile, and all 32 lanes release it. There are two disjoint stages.
-The compile-only mutants either read after release or copy source tile zero every epoch.
+The compile-only mutants read after release, repeat source tile zero, or overwrite output slot zero.
 
 Capture raw production PTX without launching (from the repository root):
     CUTE_DSL_ARCH=sm_100a CUTE_DSL_NO_CACHE=1 .venv/bin/python -m \
@@ -51,10 +51,15 @@ class TileStream:
 
 class InteriorSample(WarpSpecialized):
     def __init__(
-        self, wait: str = "reuse", read_after_release: bool = False, wrong_source: bool = False
+        self,
+        wait: str = "reuse",
+        read_after_release: bool = False,
+        wrong_source: bool = False,
+        wrong_output: bool = False,
     ):
         self.read_after_release = read_after_release
         self.wrong_source = wrong_source
+        self.wrong_output = wrong_output
         self.smem_plan = SmemPlan()
         tile = self.smem_plan.buffer("tile", cutlass.BFloat16, align=128)
         self.tiles = Ring(STAGES, Tma(TILE[0] * TILE[1] * 2), Threads, buffer=tile, wait=wait)
@@ -75,15 +80,16 @@ class InteriorSample(WarpSpecialized):
     def sample(self, params: TileStream, tiles: Consumer, me: Local):
         for i in cutlass.range(params.n, unroll=1):
             h = tiles.wait()
+            out_slot = 0 if cutlass.const_expr(self.wrong_output) else i
             if cutlass.const_expr(self.read_after_release):
                 # Retain the view across release. Its annotation cannot certify the later load.
                 stage = h.view(read=True)
                 h.release()
                 if me.lane == 0:
-                    params.out[i] = stage[SAMPLE].to(cutlass.Float32)
+                    params.out[out_slot] = stage[SAMPLE].to(cutlass.Float32)
             else:
                 if me.lane == 0:
-                    params.out[i] = h.view(read=True)[SAMPLE].to(cutlass.Float32)
+                    params.out[out_slot] = h.view(read=True)[SAMPLE].to(cutlass.Float32)
                 h.release()
         return tiles
 
@@ -136,9 +142,13 @@ def main() -> None:
     parser.add_argument("--wait", choices=("suspend", "reuse"), default="reuse")
     parser.add_argument("--read-after-release", action="store_true")
     parser.add_argument("--wrong-source", action="store_true", help="copy tile zero every epoch")
+    parser.add_argument("--wrong-output", action="store_true", help="write out[0] every epoch")
     args = parser.parse_args()
     op = InteriorSample(
-        wait=args.wait, read_after_release=args.read_after_release, wrong_source=args.wrong_source
+        wait=args.wait,
+        read_after_release=args.read_after_release,
+        wrong_source=args.wrong_source,
+        wrong_output=args.wrong_output,
     )
     with TemporaryDirectory() as tmp, capture_ptx(tmp) as out:
         compile_interior_sample.__wrapped__(op)
