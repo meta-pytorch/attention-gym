@@ -31,6 +31,10 @@ two-warp producer/consumer kernel to the pipelined GEMM, then schedules, cluster
 aliases and the checkers, with saved `describe()` output, PTX excerpts and checks against
 PyTorch.
 
+**To verify one part of a kernel,** open the [executed proof notebook](../../formal/warpdrive/verified.ipynb).
+It follows a `Ring` from `.produce()` to `.wait()` and shows why a safe handoff can still carry the
+wrong input tile. The [author handoff](../../formal/warpdrive/Extend.md) uses the same Lean result on another kernel.
+
 ## A GEMM
 
 [gemm.py](examples/gemm.py) computes BF16 `D = A @ B.T`. Warp 4 loads A/B, warp 5 issues MMA,

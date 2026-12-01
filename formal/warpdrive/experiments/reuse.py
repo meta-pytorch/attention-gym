@@ -145,6 +145,7 @@ class Explorer:
     footprints: set[tuple[int, ...]]
     read_prefixes: set[tuple[int, ...]]
     collectives: dict[tuple[str, int], int]
+    sources: dict[int, set[int]]  # producer lap -> row // 64 of every admitted TMA issue
 
     def lane(self, tid: int, entry: int, registers: dict[str, Value]) -> None:
         program = self.program
@@ -290,12 +291,9 @@ class Explorer:
                 "undeclared tensor map",
             )
             x, y = value(source[2]), value(source[3])
+            require(isinstance(y, int), "unknown TMA source coordinate")
             require(
-                x == 0
-                and isinstance(y, int)
-                and 0 <= y < 2**31
-                and y % 64 == 0
-                and y // 64 < self.source_tiles,
+                x == 0 and 0 <= y < 2**31 and y % 64 == 0 and y // 64 < self.source_tiles,
                 "out-of-domain TMA box",
             )
             require(
@@ -303,6 +301,7 @@ class Explorer:
                 "wrong copy stage/FULL",
             )
             require(value(a[3]) == 0, "unsupported cache hint")
+            self.sources.setdefault(tile, set()).add(y // 64)
         elif op == "ld.shared.b16":
             require(tid == 32 and kind == "fence", "shared read outside acquired reader lease")
             offset = pointer(a[1], "smem") - 128 - stage * 8192
@@ -402,8 +401,60 @@ def scalar(ins: Instr, regs: dict[str, Value], tid: int, e: Explorer) -> None:
     regs[a[0]] = v
 
 
+@dataclass(frozen=True)
+class Uses:
+    """What the emitted code of one bounded launch uses of the ring, by logical lap.
+
+    ``reads`` is the ordered BF16 index list every reader lap loads from its stage.
+    ``source_items[lap]`` is the TMA source row // 64 of producer lap ``lap``, computed
+    from the PTX coordinate operand. A declared ``params.src[None, i]`` is never
+    consulted: an in-bounds but wrong row is reported as the row it is.
+
+    The explorer runs each lane alone and forks every election both ways, although
+    exactly one lane wins a real election. The rows collected for a lap therefore
+    over-approximate the rows a reached issue may request under the supported
+    semantics. A single collected row covers all explored alternatives. When a
+    predicate is unknown, repeated branches may lose their correlation: a path
+    need not be feasible even for one lane. We do not prove that a particular
+    election, issue, consumer load, or terminating joint execution occurs.
+
+    The claim stops at source selection: box (0, 64 * item) of the caller's opaque
+    tensor map is requested into stage ``lap % 2``. It says nothing about what the
+    descriptor maps that box to, the bytes delivered, the output address, or the
+    values the kernel computes.
+    """
+
+    reads: tuple[int, ...]
+    source_items: tuple[int, ...]
+
+
 def analyze(text: str, abi: Binding, n: int, source_tiles: int) -> tuple[int, ...]:
-    """Return the ordered static BF16 indices for every reader lap of this launch."""
+    """Return the ordered static BF16 indices for every reader lap of this launch.
+
+    Synchronization and footprint only: any in-domain TMA box is accepted, even one
+    that differs between paths. Use ``analyze_uses`` to learn which rows are loaded.
+    """
+    return _explore(text, abi, n, source_tiles)[0]
+
+
+def analyze_uses(text: str, abi: Binding, n: int, source_tiles: int) -> Uses:
+    """Admit as ``analyze`` does and require one emitted source row per producer lap."""
+    reads, sources = _explore(text, abi, n, source_tiles)
+    items = []
+    for lap in range(n):
+        rows = sorted(sources.get(lap, ()))
+        require(bool(rows), f"no TMA issue explored for lap {lap}")
+        require(
+            len(rows) == 1,
+            f"TMA source item of lap {lap} depends on the path or elected lane: {rows}",
+        )
+        items += rows
+    return Uses(reads, tuple(items))
+
+
+def _explore(
+    text: str, abi: Binding, n: int, source_tiles: int
+) -> tuple[tuple[int, ...], dict[int, set[int]]]:
     require(
         0 < n <= 32 and 0 < source_tiles < 2**25, "outside supported positive-trip launch range"
     )
@@ -420,7 +471,7 @@ def analyze(text: str, abi: Binding, n: int, source_tiles: int) -> tuple[int, ..
         args["ld.param.b32", bound["tiles"]] = source_tiles
     if "delay" in bound:
         args["ld.param.b64", bound["delay"]] = None  # arbitrary defined 64-bit scalar
-    e = Explorer(p, args, bound["descriptor"], n, source_tiles, set(), set(), {})
+    e = Explorer(p, args, bound["descriptor"], n, source_tiles, set(), set(), {}, {})
     lanes: list[dict[str, Value]] = [{} for _ in range(64)]
     # Interpret converged lane-0 broadcasts in lockstep until the first branch.
     pc = 0
@@ -459,7 +510,7 @@ def analyze(text: str, abi: Binding, n: int, source_tiles: int) -> tuple[int, ..
         all(reads[: len(prefix)] == prefix for prefix in e.read_prefixes),
         "partial or stalled reader path has a different footprint",
     )
-    return reads
+    return reads, e.sources
 
 
 def lean_instance(reads: tuple[int, ...], n: int, digest: str) -> str:
