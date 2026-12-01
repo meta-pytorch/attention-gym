@@ -17,3 +17,9 @@ import Warpdrive.RolePlacement
 import Warpdrive.LocalWork
 import Warpdrive.RasterBand
 import Warpdrive.GemmRetirementReplay
+import Warpdrive.FencePolicy
+import Warpdrive.BarrierArena
+import Warpdrive.HandleUse
+import Warpdrive.NamedRound
+import Warpdrive.DynamicWork
+import Warpdrive.CancelWork

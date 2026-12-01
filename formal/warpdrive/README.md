@@ -17,6 +17,10 @@ with a single reader contract. Existing kernels keep the original lowering by de
 
 [Who still owns this GEMM stage?](PrimitiveContracts.md) checks the actual clustered `PersistentGemm` host plan, then composes target identities, numeric return counts and tail drainage. The [primitive map](Primitives.md) lists the public contracts, which have proofs, and which still need a device binding.
 
+[When can an unread pass skip the fence?](HandleUse.md#two-rules-for-the-pass-fence) A role can read a tile through `peek()` in one iteration and release it with `consume_unread()` in the next. The old lowering dropped the fence needed before refill. The corrected rule covers every modeled trip count, including zero, without adding a fence to ends that never peek.
+
+Two scheduler contracts also exposed implementation bugs. [Cancellation](CancelWork.md) has no coordinate on failure: the fixed helper predicates the PTX coordinate query itself, rather than selecting its result afterwards. [Atomic work assignment](DynamicWork.md) needs fresh zero counters: two independent graphs captured on one stream must not share the first graph’s initialization. The [device regression](../../test/warpdrive/test_atomic_workspace_graph.py) checks that the second graph can replay first. These are specific fixes and contracts, not whole-kernel proofs.
+
 The [broader proof portfolio](Portfolio.md) collects the multi-reader ring, warp return,
 exclusive ownership, swizzled SMEM aliases, TMEM retirement, bulk stores and straight-line
 liveness. Its JointGemm and FA4 cases separate reusable theorems from artifact-specific evidence.
