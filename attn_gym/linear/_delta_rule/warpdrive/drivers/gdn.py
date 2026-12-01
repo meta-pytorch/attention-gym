@@ -83,10 +83,12 @@ def gdn_forward(
     has_initial_state: torch.Tensor | None = None,
     state_checkpoints: StateCheckpoints | None = None,
     batch_invariant: bool = False,
+    nonempty: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Packed ``[T, H, D]`` scalar-GDN forward. ``gate`` is the natural-log decay ``[T, HO]``.
     ``batch_invariant`` pins the plan (``ForwardPlan``) so a sequence's bits do not depend on
-    the rest of the pack.
+    the rest of the pack. ``nonempty`` promises that every sequence has tokens, so each one
+    writes its whole final state and the final state needs no seeding.
 
     ``state_indices`` switches to paged state: ``initial_state`` is a ``[slots, HO, V, K]`` pool
     that sequence ``b`` reads from and writes back to slot ``state_indices[b]`` in place (see
@@ -128,12 +130,15 @@ def gdn_forward(
     o = torch.empty(tokens, heads_out, dim_v, dtype=q.dtype, device=device)
     final_state = None
     if output_final_state:
-        # Empty sequences emit no work item (compacted table), so seed their exit state here.
-        final_state = (
-            initial_state.clone(memory_format=torch.contiguous_format)
-            if initial_state is not None
-            else torch.zeros(num_seqs, heads_out, dim_v, dim_k, dtype=torch.float32, device=device)
-        )
+        shape = (num_seqs, heads_out, dim_v, dim_k)
+        # A chain emits a final slot even for an empty sequence. Only the compacted uncut
+        # table can skip rows, which must then start at the entry state (or zero).
+        if plan.chain or nonempty:
+            final_state = torch.empty(shape, dtype=torch.float32, device=device)
+        elif initial_state is not None:
+            final_state = initial_state.clone(memory_format=torch.contiguous_format)
+        else:
+            final_state = torch.zeros(shape, dtype=torch.float32, device=device)
     common = {
         "q": q,
         "k": k,

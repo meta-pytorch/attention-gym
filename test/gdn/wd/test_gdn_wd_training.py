@@ -24,6 +24,7 @@ from attn_gym.testing import make_gdn_test_inputs
 from attn_gym.testing.kda import (
     assert_matches_low_precision_reference,
     clone_kda_inputs,
+    cumulative_sequence_offsets,
     relative_rms_error,
 )
 
@@ -203,12 +204,15 @@ def test_public_gdn_warpdrive_h64_custom_scale_forward_backward() -> None:
         )
 
 
-def test_public_gdn_warpdrive_dense_batch_lowers_to_packed() -> None:
+@pytest.mark.parametrize("permuted", [False, True], ids=["compact", "batch-token-permuted"])
+def test_public_gdn_warpdrive_dense_batch_lowers_to_packed(permuted: bool) -> None:
     """Dense B>1 calls must preserve reference outputs, states, and gradients."""
     packed = make_gdn_test_inputs(
         (65, 65), key_heads=1, value_heads=2, dtype=torch.float16, requires_grad=True, seed=313
     )
     dense = tuple(tensor.reshape(2, 65, *tensor.shape[2:]) for tensor in packed[:5])
+    if permuted:
+        dense = tuple(t.transpose(0, 1).contiguous().transpose(0, 1) for t in dense)
     state = packed[5]
     expected = chunk_gdn(*dense, state, output_final_state=True, impl="reference")
     actual = chunk_gdn(*dense, state, output_final_state=True, impl="fused")
@@ -224,6 +228,56 @@ def test_public_gdn_warpdrive_dense_batch_lowers_to_packed() -> None:
         actual_gradients, expected_gradients, strict=True
     ):
         torch.testing.assert_close(actual_gradient, expected_gradient, rtol=5e-2, atol=5e-2)
+
+
+def _poisoned_final_state(inputs, options):
+    """An unwritten row can look zero until its actual output allocation is poisoned."""
+    graph = torch.cuda.CUDAGraph()
+    with torch.no_grad(), torch.cuda.graph(graph):
+        _, final_state = public_chunk_gdn(*inputs, **options)
+    final_state.fill_(torch.nan)
+    graph.replay()
+    return final_state
+
+
+@pytest.mark.parametrize(
+    ("packed", "invariant"),
+    [(False, True), (True, False)],
+    ids=["dense-invariant", "packed-with-empties"],
+)
+def test_final_state_from_implicit_zero(packed: bool, invariant: bool) -> None:
+    """The final state and its VJP match an explicit zero seed, including empty documents."""
+    inputs = make_gdn_test_inputs(
+        (0, 65, 0, 63) if packed else 65, batch=1 if packed else 3, seed=341, requires_grad=True
+    )
+    *operands, state, cu_seqlens = inputs
+    options = {
+        "cu_seqlens": cu_seqlens,
+        "output_final_state": True,
+        "kernel_options": {**_WARPDRIVE_KERNEL_OPTIONS, "batch_invariant": invariant},
+    }
+    expected = public_chunk_gdn(*operands, torch.zeros_like(state), **options)
+    compiled = torch.compile(public_chunk_gdn, fullgraph=True, dynamic=True)
+    actual = compiled(*operands, **options)
+    for got, want in zip(actual, expected, strict=True):
+        torch.testing.assert_close(got, want, rtol=0, atol=0)
+    final_state, zero_seed_final = actual[1], expected[1]
+    assert final_state is not None and zero_seed_final is not None
+    for seed in (None, state):
+        _, reference = public_chunk_gdn(*operands, seed, **options)
+        replayed = _poisoned_final_state((*operands, seed), options)
+        torch.testing.assert_close(replayed, reference, rtol=0, atol=0)
+        if packed:
+            empty = cu_seqlens[1:] == cu_seqlens[:-1]
+            entry = torch.zeros_like(state[empty]) if seed is None else seed[empty]
+            torch.testing.assert_close(replayed[empty], entry, rtol=0, atol=0)
+
+    # No output cotangent: all nonzero gradients must come from the final state alone.
+    d_state = state.detach()  # Nonuniform across documents, heads and state coordinates.
+    got = torch.autograd.grad(final_state, operands, d_state)
+    want = torch.autograd.grad(zero_seed_final, operands, d_state)
+    for gradient, reference in zip(got, want, strict=True):
+        torch.testing.assert_close(gradient, reference, rtol=0, atol=0)
 
 
 def test_gdn_wd_raw_operator_registration() -> None:
@@ -251,9 +305,27 @@ def test_gdn_wd_raw_operator_registration() -> None:
         (q, k, value, gate, beta, state, cu_seqlens, scale),
         test_utils=test_utils,
     )
+    for entry_state in (state, None):
+        torch.library.opcheck(
+            chunk_gdn_warpdrive_packed_fwd_with_state_op,
+            (q, k, value, gate, beta, entry_state, cu_seqlens, scale),
+            test_utils=test_utils,
+        )
+    # The dense overload produces the canonical offsets that backward will reuse.
+    dense_op = torch.ops.attn_gym.gdn_chunk_cudnn_packed_fwd_with_state.dense
+    permuted = tuple(
+        t.movedim(1, -1).contiguous().movedim(-1, 1) for t in (q, k, value, gate, beta)
+    )
+    for operands, seed in (((q, k, value, gate, beta), None), (permuted, state.transpose(-2, -1))):
+        torch.library.opcheck(dense_op, (*operands, seed, 2, scale), test_utils=test_utils)
+    _, _, offsets = dense_op(q, k, value, gate, beta, None, 2, scale)
+    torch.testing.assert_close(offsets, cu_seqlens.new_tensor([0, 64, 128]))
+    with pytest.raises(ValueError):
+        dense_op(q, k, value, gate, beta, None, 3, scale)
+    # A final state without an entry state routes its cotangent through the no-state backward.
     torch.library.opcheck(
-        chunk_gdn_warpdrive_packed_fwd_with_state_op,
-        (q, k, value, gate, beta, state, cu_seqlens, scale),
+        chunk_gdn_warpdrive_packed_bwd_op,
+        (q, k, value, gate, beta, d_output, cu_seqlens, False, scale, False, d_state),
         test_utils=test_utils,
     )
     for state_cotangent in (None, d_state):
@@ -530,48 +602,48 @@ def test_public_gdn_warpdrive_fullgraph_output_arities(mode: str) -> None:
 
 
 def test_public_gdn_warpdrive_dense_batch_fullgraph() -> None:
-    """Dense B>1 packing and output reshaping must remain inside one strict graph."""
-    packed = make_gdn_test_inputs(
-        (65, 65), key_heads=1, value_heads=2, dtype=torch.bfloat16, seed=335
-    )
-    dense = tuple(tensor.reshape(2, 65, *tensor.shape[2:]) for tensor in packed[:5])
+    """Equal packed token counts with different dense boundaries must share one correct graph."""
+    from torch._dynamo.testing import CompileCounterWithBackend
 
-    @torch.compile(fullgraph=True)
-    def compiled(q, k, value, gate, beta, state):
-        return chunk_gdn(
-            q,
-            k,
-            value,
-            gate,
-            beta,
-            state,
-            output_final_state=True,
-            impl="fused",
+    counter = CompileCounterWithBackend("inductor")
+    compiled = torch.compile(public_chunk_gdn, backend=counter, fullgraph=True, dynamic=True)
+    for batch, tokens in ((3, 65), (5, 39), (2, 64)):
+        *operands, state, _ = make_gdn_test_inputs(
+            tokens, batch=batch, key_heads=1, value_heads=2, seed=335, requires_grad=True
         )
-
-    expected = chunk_gdn(*dense, packed[5], output_final_state=True, impl="fused")
-    actual = compiled(*dense, packed[5])
-    for actual_tensor, expected_tensor in zip(actual, expected, strict=True):
-        assert actual_tensor is not None and expected_tensor is not None
-        torch.testing.assert_close(actual_tensor, expected_tensor, rtol=0, atol=0)
-
-
-def test_public_gdn_warpdrive_dynamic_packed_sequence_count() -> None:
-    """One dynamic strict graph must accept changing packed sequence counts."""
-    inputs = make_gdn_test_inputs((128,), key_heads=2, value_heads=2, seed=336)
-
-    @torch.compile(fullgraph=True, dynamic=True)
-    def compiled(q, k, value, gate, beta, cu_seqlens):
-        return chunk_gdn(q, k, value, gate, beta, cu_seqlens=cu_seqlens, impl="fused")[0]
-
-    for lengths in ((64, 64), (31, 0, 33, 64)):
-        offsets = [0]
-        for length in lengths:
-            offsets.append(offsets[-1] + length)
-        cu_seqlens = torch.tensor(offsets, dtype=torch.int32, device="cuda")
-        expected = chunk_gdn(*inputs[:5], cu_seqlens=cu_seqlens, impl="fused")[0]
-        actual = compiled(*inputs[:5], cu_seqlens)
+        options = {"output_final_state": True, "kernel_options": _WARPDRIVE_KERNEL_OPTIONS}
+        inputs = (*operands, state)
+        expected = public_chunk_gdn(*inputs, **options)
+        actual = compiled(*inputs, **options)
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        cotangents = tuple(torch.randn_like(t) for t in expected)
+        actual_grads = torch.autograd.grad(actual, inputs, cotangents)
+        expected_grads = torch.autograd.grad(expected, inputs, cotangents)
+        torch.testing.assert_close(actual_grads, expected_grads, rtol=0, atol=0)
+    assert counter.frame_count == 1
+
+
+@pytest.mark.parametrize("return_state", [False, True])
+def test_public_gdn_warpdrive_dynamic_packed_sequence_count(return_state: bool) -> None:
+    """One dynamic strict graph must accept changing packed sequence counts."""
+    from torch._dynamo.testing import CompileCounterWithBackend
+
+    inputs = make_gdn_test_inputs((128,), key_heads=2, value_heads=2, seed=336)
+    counter = CompileCounterWithBackend("inductor")
+    compiled = torch.compile(public_chunk_gdn, backend=counter, fullgraph=True, dynamic=True)
+    for lengths in ((64, 64), (31, 0, 33, 64)):
+        offsets = cumulative_sequence_offsets(lengths)
+        options = {
+            "cu_seqlens": offsets,
+            "output_final_state": return_state,
+            "kernel_options": _WARPDRIVE_KERNEL_OPTIONS,
+        }
+        expected = public_chunk_gdn(*inputs[:5], **options)
+        actual = compiled(*inputs[:5], **options)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        if return_state:
+            assert actual[1].shape[0] == len(lengths)
+    assert counter.frame_count == 1
 
 
 def test_public_gdn_warpdrive_dynamic_dense_tokens() -> None:
@@ -891,35 +963,58 @@ def test_gdn_wd_token_count_across_scan_buckets_reuses_uncut_compiles(monkeypatc
     assert [a.currsize - b.currsize for a, b in zip(after, before, strict=True)] == [1, 1]
 
 
-def test_gdn_wd_exact_chain_matches_uncut_with_state(monkeypatch) -> None:
+@pytest.mark.parametrize(
+    ("lengths", "key_heads", "value_heads", "dim", "seeded"),
+    [
+        pytest.param(24576, 16, 48, 128, True, id="dense-grouped"),
+        pytest.param((0, 4095, 0, 4097, 0), 1, 2, 64, True, id="empty-seeded"),
+        pytest.param((0, 4095, 0, 4097, 0), 1, 2, 64, False, id="empty-implicit"),
+    ],
+)
+def test_gdn_wd_exact_chain_matches_uncut_with_state(
+    monkeypatch, lengths, key_heads, value_heads, dim, seeded
+) -> None:
     """A long stream on few tiles runs as an exact piece chain in both directions; it must agree
     with the uncut plan on output, final state, and every gradient, including the state ones."""
     from attn_gym.linear._delta_rule.warpdrive.drivers import gdn as gdn_driver
 
     q, k, value, gate, beta, state, cu_seqlens = make_gdn_test_inputs(
-        24576, key_heads=16, value_heads=48, seed=449
+        lengths, key_heads=key_heads, value_heads=value_heads, key_dim=dim, seed=449
     )
-    tokens, heads = q.shape[1], value.shape[2]
-    if not gdn_driver.ForwardPlan.build(tokens, 1, heads, value.shape[3], q.device).chain:
+    if cu_seqlens is not None:
+        from attn_gym.linear._delta_rule.warpdrive.drivers import plan
+
+        # Test empty slots in the chain even on devices that would choose the uncut schedule.
+        monkeypatch.setattr(plan, "_chain_pieces", lambda *args, **kwargs: 2)
+    plan_args = (q.shape[1], state.shape[0], value_heads, dim, q.device)
+    if not gdn_driver.ForwardPlan.build(*plan_args).chain:
         pytest.skip("this device has too many (sequence, head) tiles per SM to chain")
-    assert gdn_driver.BackwardPlan.build(tokens, 1, heads, value.shape[3], q.device).chain
-    inputs = (q, k, value, gate, beta, state)
+    assert gdn_driver.BackwardPlan.build(*plan_args).chain
+    inputs = (q, k, value, gate, beta, state) if seeded else (q, k, value, gate, beta)
     cotangents = (torch.randn_like(value), torch.randn_like(state))
 
-    def run() -> tuple[torch.Tensor, ...]:
+    options = {"cu_seqlens": cu_seqlens, "output_final_state": True}
+
+    def run(*, invariant: bool = False) -> tuple[torch.Tensor, ...]:
         leaves = tuple(t.detach().clone().requires_grad_() for t in inputs)
         output = public_chunk_gdn(
             *leaves,
-            cu_seqlens=cu_seqlens,
-            output_final_state=True,
-            kernel_options=_WARPDRIVE_KERNEL_OPTIONS,
+            **options,
+            kernel_options={**_WARPDRIVE_KERNEL_OPTIONS, "batch_invariant": invariant},
         )
         return (*output, *torch.autograd.grad(output, leaves, cotangents))
 
     chain = run()
-    for costs in (gdn_driver.CHAIN_COST_FWD, gdn_driver.CHAIN_COST_BWD):
-        monkeypatch.setitem(costs, 128, costs[128]._replace(overhead_tokens=1 << 40))
-    uncut = run()
+    if cu_seqlens is not None:
+        final_state = _poisoned_final_state(
+            inputs, {**options, "kernel_options": _WARPDRIVE_KERNEL_OPTIONS}
+        )
+        empty = cu_seqlens[1:] == cu_seqlens[:-1]
+        expected = state[empty] if seeded else torch.zeros_like(state[empty])
+        torch.testing.assert_close(final_state[empty], expected, rtol=0, atol=0)
+        if seeded:
+            torch.testing.assert_close(chain[-1][empty], cotangents[1][empty], rtol=0, atol=0)
+    uncut = run(invariant=True)
     for actual, expected in zip(chain, uncut, strict=True):
         assert actual.isfinite().all()
         error = (actual.float() - expected.float()).norm() / expected.float().norm()
