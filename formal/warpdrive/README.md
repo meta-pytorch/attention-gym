@@ -15,6 +15,8 @@ window alone**: its first producer wait asks for parity 1 on a phase-0 barrier. 
 adds an opt-in lowering that avoids those two wait assumptions and checks two real users
 with a single reader contract. Existing kernels keep the original lowering by default.
 
+[Does EMPTY cover the fourth MMA?](MmaHandoff.md) follows the last use of a real A/B stage before the producer refills it. Moving `release()` before one `cute.gemm` keeps every barrier count and the instruction histogram intact. The instruction order and operand descriptors, not the counts, distinguish the two programs.
+
 [Who still owns this GEMM stage?](PrimitiveContracts.md) checks the actual clustered `PersistentGemm` host plan, then composes target identities, numeric return counts and tail drainage. The [primitive map](Primitives.md) lists the public contracts, which have proofs, and which still need a device binding.
 
 [When can an unread pass skip the fence?](HandleUse.md#two-rules-for-the-pass-fence) A role can read a tile through `peek()` in one iteration and release it with `consume_unread()` in the next. The old lowering dropped the fence needed before refill. The corrected rule covers every modeled trip count, including zero, without adding a fence to ends that never peek.
