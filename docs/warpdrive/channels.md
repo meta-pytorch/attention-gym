@@ -274,11 +274,12 @@ Explicit values **replace**, not extend, defaults. Include `"smem_async"` when a
 
 A joining consumer that does not read an epoch (another instance or role processes it) can
 pass over it with `end.consume_unread()`: it waits for the epoch and releases it at once,
-without the release fences. Nothing runs between that wait and release, so the end's reads
-of the stage all precede an earlier release, whose fence ordered them; a previewed epoch
-keeps its fences. Accesses to the same storage through another channel (aliased buffers)
-are not covered: order those yourself. The fence check and alias diagnostic treat the pass
-as an unfenced release. The KDA prefill's two `cg0` instances join every `raw` epoch but
+without the release fences **if this end never peeks at the ring (or that fixed slot)**.
+If it can peek, every pass keeps the configured release fences: a preview made on the
+previous loop trip can be this pass's last read, even when tracing saw no outstanding
+preview here. The fence and alias diagnostics use the same decision. Access through another
+channel aliasing this storage is not covered: order that access yourself.
+The KDA prefill's two `cg0` instances join every `raw` epoch but
 read alternate ones; passing over the other instance's epochs this way dropped one
 `fence.proxy.async` per chunk and made the kernel 0.9-1.7% faster (GB300, CuTeDSL 4.8.1,
 8x4096 H32: 451.3 → 447.1 us with per-instance bodies, 453.5 → 445.9 us with a shared body).
