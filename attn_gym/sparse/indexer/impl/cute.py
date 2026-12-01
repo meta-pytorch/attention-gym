@@ -7,22 +7,29 @@ array. Slabs contain whole query pairs, including a masked second row for odd T.
 The registered operator calls this launcher; there is no backend fallback.
 """
 
+import importlib
 import math
 from collections.abc import Callable
 
 import torch
 
 from attn_gym._backends.arch import SM100_KERNELS_REQUIREMENT, runs_sm100_kernels
-from attn_gym._backends.cute import TMA_ALIGNMENT_BYTES, get_device_properties, tensor_supports_tma
+from attn_gym._backends.cute import (
+    TMA_ALIGNMENT_BYTES,
+    get_device_properties,
+    tensor_supports_contiguous_dim,
+    tensor_supports_tma,
+)
 from attn_gym._backends.cute.utils import initialized_cuda_device, requires_int64_abi
 from attn_gym.utils import cdiv
 from attn_gym.warpdrive.cache import (
     compile_tvm_ffi,
     get_compile_target,
     jit_cache,
-    make_fake_strided_tensor,
 )
 from attn_gym.warpdrive.cache.target import compile_target_scope, detect_compile_target
+
+from ..validation import validate_precision
 
 _HEAD_DIM_GRANULARITY = 16
 _MAX_SEQUENCE = 1 << 20
@@ -55,10 +62,10 @@ def _compile_scores(
     otherwise the compiled kernel takes None for ``candidate_bounds``.
     """
     import cutlass
-    from cutlass import cute
 
     from .cute_score import IndexerScoreKernel
     from .cute_score_generic import IndexerGenericScoreKernel
+    from .cute_score_inputs import fake_score_operands
 
     io_dtype = cutlass.BFloat16 if dtype == torch.bfloat16 else cutlass.Float16
     operation = (
@@ -72,33 +79,9 @@ def _compile_scores(
         contiguous_weight_heads=contiguous_weight_heads,
         dtype=io_dtype,
     )
-    sym = cute.sym_int64 if use_int64_offsets else cute.sym_int
     integer = cutlass.Int64 if use_int64_offsets else cutlass.Int32
-    batch, tokens, candidates, pairs = sym(), sym(), sym(), sym()
-    q = make_fake_strided_tensor(
-        io_dtype,
-        (batch, tokens, heads, head_dim),
-        stride_divisibility=TMA_ALIGNMENT_BYTES // (io_dtype.width // 8),
-        use_int64_strides=use_int64_offsets,
-    )
-    k = make_fake_strided_tensor(
-        io_dtype,
-        (batch, candidates, head_dim),
-        stride_divisibility=TMA_ALIGNMENT_BYTES // (io_dtype.width // 8),
-        use_int64_strides=use_int64_offsets,
-    )
-    weights = make_fake_strided_tensor(
-        io_dtype,
-        (batch, tokens, heads),
-        contiguous_dim=-1 if contiguous_weight_heads else None,
-        use_int64_strides=use_int64_offsets,
-    )
-    scores = cute.runtime.make_fake_compact_tensor(
-        cutlass.Float32,
-        (pairs, 2, candidates),
-        stride_order=(2, 1, 0),
-        assumed_align=TMA_ALIGNMENT_BYTES,
-        use_32bit_stride=not use_int64_offsets,
+    q, k, weights, scores = fake_score_operands(
+        io_dtype, io_dtype, heads, head_dim, use_int64_offsets, contiguous_weight_heads
     )
     return compile_tvm_ffi(
         operation,
@@ -108,7 +91,7 @@ def _compile_scores(
         scores,
         integer(0),
         cutlass.Float32(1.0),
-        _fake_candidate_bounds(has_candidate_bounds, tokens, use_int64_offsets),
+        _fake_candidate_bounds(has_candidate_bounds, q.shape[1], use_int64_offsets),
         gpu_arch=get_compile_target().gpu_arch,
         name=operation.get_name() + ("_packed" if has_candidate_bounds else ""),
     )
@@ -203,8 +186,11 @@ def _validate(q: torch.Tensor, k: torch.Tensor) -> None:
             "head dimension must be positive and divisible by "
             f"{_HEAD_DIM_GRANULARITY}, got {head_dim}"
         )
-    if q.dtype not in (torch.float16, torch.bfloat16):
-        raise TypeError(f"q must be float16 or bfloat16, got {q.dtype}")
+    scaled = q.dtype == torch.float8_e4m3fn
+    if scaled and (heads not in (32, 64) or head_dim != 128):
+        raise ValueError("MXFP8 CuTe indexing requires H in {32, 64} and D=128")
+    if q.dtype not in (torch.float16, torch.bfloat16, torch.float8_e4m3fn):
+        raise TypeError(f"q must be float16, bfloat16 or float8_e4m3fn, got {q.dtype}")
     # Singleton strides do not address another slice; TVM-FFI normalizes them for TMA.
     if any(tensor.numel() and not tensor_supports_tma(tensor.squeeze()) for tensor in (q, k)):
         raise ValueError(
@@ -212,7 +198,10 @@ def _validate(q: torch.Tensor, k: torch.Tensor) -> None:
             "bases and non-singleton outer strides"
         )
     properties = get_device_properties(q.device)
-    if not runs_sm100_kernels((properties.major, properties.minor)):
+    capability = (properties.major, properties.minor)
+    if scaled and capability not in ((10, 0), (10, 3)):
+        raise RuntimeError("MXFP8 CuTe indexing requires an SM100 or SM103 GPU")
+    if not runs_sm100_kernels(capability):
         raise RuntimeError(f"this tcgen05 kernel requires {SM100_KERNELS_REQUIREMENT}")
 
 
@@ -225,6 +214,8 @@ def launch(
     compress_ratio: int = 1,
     deterministic: bool = False,
     candidate_bounds: torch.Tensor | None = None,
+    q_scale: torch.Tensor | None = None,
+    k_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Compute weighted-ReLU Top-K with bounded per-call score storage.
 
@@ -237,6 +228,13 @@ def launch(
     """
     import cutlass
 
+    validate_precision(q, k, weights, q_scale, k_scale)
+    scaled = q_scale is not None
+    if q.dtype == torch.float8_e4m3fn and not scaled:
+        raise ValueError("fused E4M3FN scoring requires both q_scale and k_scale.")
+    packed = candidate_bounds is not None
+    if scaled and packed:
+        raise ValueError("MXFP8 indexing does not support packed cu_seqlens.")
     _validate(q, k)
     batch, tokens, heads, head_dim = q.shape
     candidates = k.shape[1]
@@ -250,24 +248,34 @@ def launch(
     if pairs == 0:
         raise ValueError("CuTe candidate capacity is too large for the 32 MiB score workspace")
     scores = torch.empty((pairs, 2, candidates), dtype=torch.float32, device=q.device)
-    use_int64_offsets = requires_int64_abi(q, k, weights, scores, output, candidate_bounds)
+    use_int64_offsets = requires_int64_abi(
+        q, k, weights, scores, output, candidate_bounds, q_scale, k_scale
+    )
     integer = cutlass.Int64 if use_int64_offsets else cutlass.Int32
     with compile_target_scope(detect_compile_target(q.device.index)):
-        packed = candidate_bounds is not None
         # Packed bounds already contain both mask decisions; neither kernel reads these flags.
         if packed:
             causal, compress_ratio = False, 1
-        score_kernel = _compile_scores(
-            q.dtype,
+        score_args = (
+            weights.dtype,
             heads,
             head_dim,
             causal,
             compress_ratio,
             use_int64_offsets,
-            # A unit head stride avoids the generic reducer's measured strided-load overhead.
-            weights.stride(-1) == 1,
-            packed,
         )
+        if scaled:
+            assert q_scale is not None and k_scale is not None
+            # Host dispatch only: the ordinary score and selector compiles never trace MX.
+            mx = importlib.import_module(".cute_score_mxfp8", __package__)
+            score_kernel = mx._compile_mxfp8_scores(
+                *score_args,
+                tensor_supports_contiguous_dim(q_scale, alignment_bytes=4),
+                tensor_supports_contiguous_dim(k_scale, alignment_bytes=4),
+            )
+        else:
+            # A unit head stride avoids the generic reducer's measured strided-load overhead.
+            score_kernel = _compile_scores(*score_args, weights.stride(-1) == 1, packed)
         topk_kernel = _compile_topk(
             topk, causal, compress_ratio, use_int64_offsets, deterministic, packed
         )
@@ -275,10 +283,12 @@ def launch(
     q, k, weights = q.detach(), k.detach(), weights.detach()
     scale = cutlass.Float32(1.0 / math.sqrt(heads * head_dim))
     total_pairs = batch * cdiv(tokens, 2)
+    operands = (q, k, weights, q_scale, k_scale) if scaled else (q, k, weights)
+    bounds = () if scaled else (candidate_bounds,)
     with initialized_cuda_device(q):
         for start in range(0, total_pairs, pairs):
             active_scores = scores[: min(pairs, total_pairs - start)]
-            score_kernel(q, k, weights, active_scores, integer(start), scale, candidate_bounds)
+            score_kernel(*operands, active_scores, integer(start), scale, *bounds)
             topk_kernel(active_scores, output, integer(start), candidate_bounds)
     return output
 

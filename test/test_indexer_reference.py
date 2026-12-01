@@ -6,7 +6,9 @@ import torch
 from attn_gym.sparse.indexer import lightning_indexer
 
 
-def test_basic_correctness():
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float8_e4m3fn])
+@pytest.mark.parametrize("packed", [False, True])
+def test_basic_correctness(dtype, packed):
     """Tiny case with hardcoded expected winner.
 
     q[0,0,0,:] = [1, 0], one head, two candidates:
@@ -18,7 +20,11 @@ def test_basic_correctness():
     k = torch.tensor([[[1.0, 0.0], [0.0, 1.0]]])  # [1,2,2]
     w = torch.tensor([[[1.0], [1.0]]])  # [1,2,1]
 
-    actual = lightning_indexer(q, k, w, topk=1, impl="reference")
+    offsets = torch.tensor([0, 2], dtype=torch.int32)
+    metadata = {"cu_seqlens": offsets, "cu_seqlens_k": offsets} if packed else {}
+    actual = lightning_indexer(
+        q.to(dtype), k.to(dtype), w.to(dtype), 1, impl="reference", **metadata
+    )
 
     assert actual.shape == (1, 2, 1)
     # t=0: dot with k0=1, k1=0 -> winner is 0

@@ -9,9 +9,9 @@ and deterministic Top-K, with lower IDs winning equal scores and valid IDs ascen
 chooses only the selector. This opt-in is independent of global deterministic mode. It requires
 identical queries, weights and transformed candidate keys; it does not change upstream projections.
 
-Scoring supports FP16/BF16 on SM80+, H <= 128, D <= 256 and candidate capacity <= 2**22.
-For nonzero `topk`, each unpacked document's uncompressed length must fit in int32;
-the batch total can exceed that limit. For packed `lightning_indexer`, capacity is the
+Scoring supports FP16/BF16 on SM80+, H <= 128, D <= 256 and candidate capacity <= 2**22,
+not native MXFP8. For nonzero `topk`, each unpacked document's uncompressed length must fit in
+int32; the batch total can exceed that limit. For packed `lightning_indexer`, capacity is the
 entire `k.shape[1]`, including padding, not the longest document. The 32 MiB score workspace
 uses that full row width: at 131,072 query rows and 32,768 packed candidates, scoring and selection
 each launch 512 times when `0 < topk < 32,768`.
@@ -114,7 +114,7 @@ scores resolved toward lower indices.
 | Restriction | CuTe | Triton |
 |---|---|---|
 | GPU | SM100, SM103, or SM107 | SM90 or newer |
-| Input dtype | FP16 or BF16, shared by all inputs | FP16 or BF16, shared by all inputs |
+| Input dtype | FP16 or BF16, shared by all inputs; [MXFP8](#explicit-scale-mxfp8-scoring) on SM100/SM103 | FP16 or BF16, shared by all inputs |
 | Heads `H` | Positive and even | `1..256` |
 | Head dimension `D` | Positive, divisible by 16 | `8..256`, divisible by 8 |
 | Sequence length `T` | `1..2**20` | `1..2**20` |
@@ -130,6 +130,39 @@ materializing contiguous copies. Weights need only element alignment, not TMA al
 CuTe additionally requires the optional `linear` dependencies. It supports the SM100 family
 (SM100, SM103 including GB300, and Rubin SM107 with CuTeDSL 4.8+), not every Blackwell variant;
 other supported devices use Triton by default.
+
+### Explicit-scale MXFP8 scoring
+
+For prequantized `torch.float8_e4m3fn` Q/K, supply `torch.float8_e8m0fnu` scales for
+32-channel groups and BF16 or FP32 head weights:
+
+```python
+from attn_gym.sparse import BlockScales, lightning_indexer
+
+indices = lightning_indexer(
+    q8, k8, weights, topk=512, causal=True, compress_ratio=4,
+    scales=BlockScales(q=q_scale, k=k_scale),
+)
+# q8: [B,T,H,128], k8: [B,T//4,128]
+# q_scale: [B,T,H,4], k_scale: [B,T//4,4], weights: [B,T,H]
+```
+
+Each pair of scales multiplies its 32-element dot product before groups are summed
+and ReLU is applied. Scales cannot generally be folded into the head weights. The caller
+owns quantization: to represent an all-zero group, pass zero data with a positive scale
+(E8M0 has no zero). Scale values and FP32 scoring intermediates, including the head sum
+before normalization, must be finite. The operation does not check values on device.
+
+The only fused dense MXFP8 scorer is Warpdrive on SM100/SM103, with `H` in `{32, 64}`
+and `D=128`. On GB300, CuTeDSL 4.8.1 supports the default `sm_103a` target for MXFP8,
+not `CUTE_DSL_ARCH=sm_103f`. Q/K have the same alignment requirements as the CuTe FP16/BF16 path;
+scale tensors may have arbitrary nonnegative strides. The MMA warp consumes both the TMA-loaded
+Q/K and the packed scale blocks; the existing radix Top-K reads the resulting FP32 scores.
+Deterministic mode changes selection, not scoring. Triton does not support MXFP8.
+`impl="reference"` evaluates scaled scores in PyTorch on CPU or CUDA for any `D` divisible
+by 32. MXFP8 rejects packed `cu_seqlens` in both implementations. Without scales,
+the reference treats matching E4M3FN Q, K and weights as ordinary floating-point inputs,
+including in packed mode; fused E4M3FN always requires scales.
 
 ### Compilation and training scope
 
@@ -148,7 +181,7 @@ indices = compiled_indexer(q, k, weights, 128, causal=True)
 **Selection is nondifferentiable.** Inputs may require gradients, but the integer result
 has no gradient function. Gather attention can train its own Q/K/V computation with
 these indices held fixed. It does **not** propagate gradients through the selection step
-into the indexer's queries, keys, or scoring weights. This API supplies no surrogate gradient
+into the indexer's queries, keys, scoring weights, or scales. This API supplies no surrogate gradient
 or indexer-training loss.
 
 Selection with NaN/Inf scores is unspecified and may differ across backends.

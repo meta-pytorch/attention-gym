@@ -15,7 +15,7 @@ torch.library.define(
     "attn_gym::_indexer",
     "(Tensor q, Tensor k, Tensor weights, int topk, bool causal, int compress_ratio, "
     "str backend, Tensor? cu_seqlens=None, Tensor? cu_seqlens_k=None, "
-    "*, bool batch_invariant=False) -> Tensor",
+    "Tensor? q_scale=None, Tensor? k_scale=None, *, bool batch_invariant=False) -> Tensor",
 )
 
 
@@ -29,6 +29,8 @@ def _indexer_cuda(
     backend: str,
     cu_seqlens: Tensor | None = None,
     cu_seqlens_k: Tensor | None = None,
+    q_scale: Tensor | None = None,
+    k_scale: Tensor | None = None,
     *,
     batch_invariant: bool = False,
 ) -> Tensor:
@@ -37,12 +39,14 @@ def _indexer_cuda(
     Deterministic mode is read when this implementation executes, so compiled
     calls see the current setting; CUDA Graph replay keeps the kernel captured.
     """
+    if q.dtype == torch.float8_e4m3fn and (cu_seqlens is not None or cu_seqlens_k is not None):
+        raise ValueError("MXFP8 indexing does not support packed cu_seqlens.")
     if backend == "auto":
         capability = torch.cuda.get_device_capability(q.device)
         backend = "cute" if runs_sm100_kernels(capability) else "triton"
     match backend:
         case "cute" | "triton" if batch_invariant:
-            validate_precision(q, k, weights, batch_invariant=True)
+            validate_precision(q, k, weights, q_scale, k_scale, batch_invariant=True)
             from .impl.batch_invariant import launch
 
             return launch(
@@ -59,11 +63,17 @@ def _indexer_cuda(
         case "cute":
             from .impl.cute import launch
         case "triton":
+            if q.dtype == torch.float8_e4m3fn:
+                raise ValueError(
+                    "Triton does not support MXFP8; fused MXFP8 scoring requires the CuTe "
+                    "backend (SM100 or SM103)."
+                )
+            validate_precision(q, k, weights, q_scale, k_scale)
             from .impl.triton import launch
+
+            return launch(q, k, weights, topk, causal, compress_ratio, cu_seqlens, cu_seqlens_k)
         case _:
             raise ValueError(f"unknown indexer backend {backend!r}")
-    if backend == "triton":
-        return launch(q, k, weights, topk, causal, compress_ratio, cu_seqlens, cu_seqlens_k)
     candidate_bounds = None
     if cu_seqlens is not None:
         from .impl.triton import prepare_candidate_bounds
@@ -72,7 +82,18 @@ def _indexer_cuda(
             cu_seqlens, cu_seqlens_k, q.shape[1], causal, compress_ratio
         )
     deterministic = torch.are_deterministic_algorithms_enabled()
-    return launch(q, k, weights, topk, causal, compress_ratio, deterministic, candidate_bounds)
+    return launch(
+        q,
+        k,
+        weights,
+        topk,
+        causal,
+        compress_ratio,
+        deterministic,
+        candidate_bounds,
+        q_scale,
+        k_scale,
+    )
 
 
 torch.library.impl("attn_gym::_indexer", "CUDA", _indexer_cuda)
@@ -89,6 +110,8 @@ def _indexer_fake(
     backend: str,
     cu_seqlens: Tensor | None = None,
     cu_seqlens_k: Tensor | None = None,
+    q_scale: Tensor | None = None,
+    k_scale: Tensor | None = None,
     *,
     batch_invariant: bool = False,
 ) -> Tensor:
