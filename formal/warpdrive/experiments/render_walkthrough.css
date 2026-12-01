@@ -637,3 +637,169 @@ details:not([open]) > summary.nb-caption {
     white-space: pre-wrap;
   }
 }
+
+/* Lean notebook: keep the claim in the foreground and its supporting material close by. */
+
+.lean-cell {
+  --inset: clamp(0.85rem, 2.2vw, 1.5rem);
+  --sheet: light-dark(#faf8f2, #191d1a);
+  margin: 1.8rem 0 2.2rem;
+  border: 1px solid var(--rule);
+  border-top: 3px solid var(--source);
+  border-radius: 3px;
+  background: var(--sheet);
+}
+
+.lean-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.65rem 1rem;
+  padding: 1rem var(--inset);
+}
+
+.lean-kicker,
+.lean-label,
+.lean-log summary,
+.lean-status {
+  font: 0.73rem/1.5 var(--mono);
+}
+
+.lean-kicker {
+  display: block;
+  color: var(--source);
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+}
+
+.lean-title {
+  margin-top: 0.35rem;
+  color: var(--heading);
+  font: 600 clamp(1.2rem, 1rem + 0.8vw, 1.6rem)/1.2 Georgia, ui-serif, serif;
+  overflow-wrap: anywhere;
+  text-wrap: balance;
+}
+
+.lean-status {
+  flex: none;
+  padding: 0.12rem 0.55rem;
+  border: 1px solid color-mix(in srgb, var(--source) 45%, var(--sheet));
+  border-radius: 1rem;
+  background: color-mix(in srgb, var(--source) 8%, var(--sheet));
+  color: var(--source);
+}
+
+.lean-summary {
+  max-width: var(--measure);
+  margin: -0.25rem var(--inset) 1rem;
+  color: var(--muted);
+  font-size: 0.95rem;
+  line-height: 1.5;
+}
+
+.lean-block,
+.lean-log {
+  border-top: 1px solid var(--rule);
+}
+
+.lean-block:is([data-kind="theorem"], [data-kind="counterexample"]) {
+  --accent: var(--source);
+  background: color-mix(in srgb, var(--accent) 6%, var(--sheet));
+  box-shadow: inset 3px 0 var(--accent);
+}
+
+.lean-block[data-kind="counterexample"] {
+  --accent: var(--result);
+}
+
+.lean-label,
+.lean-log summary {
+  padding: 0.65rem var(--inset);
+  color: var(--accent, var(--muted));
+}
+
+div.lean-label {
+  padding-bottom: 0;
+  font-weight: 600;
+}
+
+.lean-cell summary {
+  cursor: pointer;
+}
+
+.lean-cell summary::marker {
+  color: var(--source);
+}
+
+.lean-cell summary:hover {
+  background: var(--panel);
+  color: var(--heading);
+}
+
+.lean-cell summary:focus-visible {
+  outline-offset: -3px;
+}
+
+.lean-code pre,
+.lean-log pre {
+  margin: 0;
+  padding: 0.45rem var(--inset) 0.85rem;
+  border: 0;
+  background: none;
+  font-size: clamp(0.79rem, 0.74rem + 0.2vw, 0.9rem);
+  line-height: 1.55;
+}
+
+.lean-log {
+  background: var(--panel);
+}
+
+.lean-log pre {
+  max-height: 24rem;
+  color: var(--muted);
+  font-size: 0.78rem;
+  overflow: auto;
+}
+
+.lean-code :is(.ow, .o) {
+  color: var(--muted);
+}
+
+.lean-code :is(.kd, .kn, .lean-name) {
+  font-weight: 650;
+}
+
+.lean-code .lean-name {
+  color: var(--syntax-name);
+}
+
+.lean-code :is(.kt, .lean-type) {
+  color: var(--syntax-number);
+}
+
+.lean-code .lean-tactic {
+  color: var(--source);
+}
+
+@media (max-width: 30rem) {
+  .lean-head {
+    flex-wrap: wrap;
+    padding-block: 0.8rem;
+  }
+
+  .lean-code pre,
+  .lean-log pre {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+}
+
+.lean-values {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem 1.25rem;
+  margin: 0 var(--inset) 0.8rem;
+  color: var(--muted);
+  font: 0.78rem/1.5 var(--mono);
+}
+.lean-values code { color: var(--heading); }
