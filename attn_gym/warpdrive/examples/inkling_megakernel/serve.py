@@ -9,10 +9,12 @@ cached tokens prefills only the new ones, so each turn of an agent's tool loop p
 tool result. The client sends the last reply back as the message this server returned, which the
 chat template can render as other tokens than the model generated; the server swaps the generated
 tokens back in (``EchoedReply``). Thinking streams as ``reasoning_content``, text as ``content``,
-and each closed ``<|content_invoke_tool_json|>`` part as one ``tool_calls`` entry.
+and each ``<|content_invoke_tool_json|>`` part as one ``tool_calls`` entry, its arguments as they
+are written.
 """
 
 import json
+import re
 import sys
 import uuid
 from dataclasses import dataclass
@@ -29,6 +31,9 @@ from attn_gym.warpdrive.examples.megakernel.chat import (
     load_chat,
     quiet_libraries,
 )
+
+# The opening of a tool call body in the chat template's form.
+CALL_PREFIX = re.compile(r'\{"name":\s*"([^"]*)",\s*"args":\s*')
 
 
 def parse_json(text: str | None) -> dict:
@@ -79,40 +84,63 @@ class ReplyParser:
     """OpenAI deltas of a growing reply decoded with its special tokens."""
 
     def __init__(self):
-        self.sent: dict[int, int] = {}  # part index -> characters sent
+        self.sent: dict[int, int] = {}  # text part index -> characters sent
+        self.calls: dict[int, tuple[int, dict]] = {}  # tool part index -> (position, call)
         self.message = {"role": "assistant", "content": None}
 
     def deltas(self, decoded: str) -> list[dict]:
         deltas = []
         for index, match in enumerate(PART.finditer(decoded)):
             name, kind, body, closed = match[1] or "", match[2], match[3], bool(match[4])
+            # A multi-byte character split across tokens decodes as U+FFFD until complete.
+            body = body if closed else body.rstrip("\ufffd")
             if kind in ("thinking", "text"):
-                # A multi-byte character split across tokens decodes as U+FFFD until complete.
-                visible = body if closed else body.rstrip("\ufffd")
-                new = visible[self.sent.get(index, 0) :]
+                new = body[self.sent.get(index, 0) :]
                 if new:
-                    self.sent[index] = len(visible)
+                    self.sent[index] = len(body)
                     key = "content" if kind == "text" else "reasoning_content"
                     self.message[key] = (self.message.get(key) or "") + new
                     deltas.append({key: new})
-            elif kind == "invoke_tool_json" and closed and index not in self.sent:
-                self.sent[index] = len(body)
-                call = parse_json(body)
-                args = call["args"] if isinstance(call.get("args"), dict) else {"_unparsed": body}
-                calls = self.message.setdefault("tool_calls", [])
-                function = {
-                    "name": call.get("name") or name.strip(),
-                    "arguments": json.dumps(args),
-                }
-                calls.append(
-                    {
-                        "id": f"call_{uuid.uuid4().hex[:24]}",
-                        "type": "function",
-                        "function": function,
-                    }
-                )
-                deltas.append({"tool_calls": [{"index": len(calls) - 1, **calls[-1]}]})
+            elif kind == "invoke_tool_json" and (
+                delta := self.tool_delta(index, name, body, closed)
+            ):
+                deltas.append({"tool_calls": [delta]})
         return deltas
+
+    def tool_delta(self, index: int, name: str, body: str, closed: bool) -> dict | None:
+        """The call's next arguments, streamed as the model writes them: the body is the
+        template's ``{"name":NAME,"args":ARGS}``, so ARGS streams minus the last character,
+        which may be the closing brace. A closed body in another form is sent whole."""
+        prefix = CALL_PREFIX.match(body)
+        parsed = {} if prefix else parse_json(body)
+        if index not in self.calls:
+            if prefix is None and not closed:
+                return None  # the name is still being written
+            calls = self.message.setdefault("tool_calls", [])
+            function = {
+                "name": (prefix[1] if prefix else parsed.get("name")) or name.strip(),
+                "arguments": "",
+            }
+            call = {
+                "id": f"call_{uuid.uuid4().hex[:24]}",
+                "type": "function",
+                "function": function,
+            }
+            calls.append(call)
+            self.calls[index] = (len(calls) - 1, call)
+            delta = {"index": len(calls) - 1, **call, "function": dict(function)}
+        else:
+            position, call = self.calls[index]
+            delta = {"index": position, "function": {}}
+        if prefix:
+            args = body[prefix.end() :].rstrip()[:-1]  # without the call's closing brace
+        else:
+            args = parsed["args"] if isinstance(parsed.get("args"), dict) else {"_unparsed": body}
+            args = json.dumps(args)
+        sent = call["function"]["arguments"]
+        call["function"]["arguments"] = args
+        delta["function"]["arguments"] = args[len(sent) :]
+        return delta if delta["function"]["arguments"] or "id" in delta else None
 
 
 class Server:
@@ -174,7 +202,7 @@ def make_handler(server: Server):
             reply = server.chat.generate(ids, cap, 0.0, on_token)
             if reply.stopped:
                 server.remember(body, ids, reply.tokens, parser.message)
-            else:  # a cut reply may end inside a tool call the client never received
+            else:  # a cut reply may end inside a tool call the client will not run
                 server.echo = None
             finish = "tool_calls" if "tool_calls" in parser.message else "stop"
             cached = len(ids) - reply.prompt_tokens
