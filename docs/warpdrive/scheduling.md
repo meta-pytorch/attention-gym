@@ -302,6 +302,8 @@ checked while tracing. Dropping an index permanently removes it from every role'
 
 The [work contract](guarantees.md#work) requires agreement, stable tables and complete,
 distinct items. Each skipping decoder runs once per visited index at each decoding site.
+If your map uses full-warp collectives, all lanes must call `decode` together on the same
+index. This also applies when a raw role drives the cursor itself.
 
 ### Guarded versus speculative decode
 

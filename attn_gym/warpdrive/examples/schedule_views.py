@@ -114,9 +114,9 @@ def grouped_gemm_view(sizes: list[int], n: int, ctas: int) -> str:
         kinds=[f"group {g}" for g in range(len(sizes))],
         notes=[
             (
-                "Each CTA is one persistent thread block. The work-index space reserves one "
-                "extra row tile per group because the host does not know each group's tile "
-                "count before launch. Padding indices are skipped, so some CTAs get fewer tiles."
+                "Each CTA is one persistent thread block. The grid reserves the maximum number "
+                "of row tiles for these row and group counts; it does not read group offsets. "
+                "Unused slots follow the real tiles and are skipped."
             ),
             (
                 "This page uses grouped_tiles_decode on the host to walk the same group "
