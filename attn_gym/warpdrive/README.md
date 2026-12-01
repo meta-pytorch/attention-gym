@@ -31,7 +31,9 @@ two-warp producer/consumer kernel to the pipelined GEMM, then schedules, cluster
 aliases and the checkers, with saved `describe()` output, PTX excerpts and checks against
 PyTorch.
 
-**To verify one part of a kernel,** open the [executed proof notebook](../../formal/warpdrive/verified.ipynb).
+**To see what happens inside a real kernel,** read the [GEMM walkthrough](../../formal/warpdrive/gemm_walkthrough.html) or [run its notebook](../../formal/warpdrive/gemm_walkthrough.ipynb).
+
+**To verify one part of a kernel,** open the [companion proof walkthrough](../../formal/warpdrive/verified.html) ([notebook](../../formal/warpdrive/verified.ipynb)).
 It follows a `Ring` from `.produce()` to `.wait()` and shows why a safe handoff can still carry the
 wrong input tile. The [author handoff](../../formal/warpdrive/Extend.md) uses the same Lean result on another kernel.
 
