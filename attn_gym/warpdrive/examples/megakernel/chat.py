@@ -271,12 +271,14 @@ class CacheFull(typer.BadParameter):
 
 
 @dataclass
-class Turn:
-    text: str
-    prompt_tokens: int  # tokens prefilled this turn (past the cached prefix)
+class Reply:
+    """A decoded reply (``Chat.generate``)."""
+
+    tokens: list[int]  # stop token excluded
+    prompt_tokens: int  # tokens prefilled (past the cached prefix)
     prefill_s: float
-    tokens: int
     decode_s: float
+    stopped: bool  # ended at a stop token, not at max_new_tokens or by the caller
 
 
 class Chat:
@@ -357,21 +359,41 @@ class Chat:
             raise typer.BadParameter("multi-token (speculative) backends decode greedily only")
         return per_step
 
-    def reply(self, prompt: str, max_new_tokens: int | None, temperature: float, on_token) -> Turn:
-        """Answer ``prompt``, streaming through ``on_token(ids, elapsed)``. ``max_new_tokens``:
-        None decodes until a stop token or full caches. A rejected turn leaves the history
-        unchanged."""
+    def reply(
+        self, prompt: str, max_new_tokens: int | None, temperature: float, on_token
+    ) -> Reply:
+        """Answer ``prompt`` (``generate``). A rejected turn leaves the history unchanged."""
+        model = self.model
+        self.messages.append({"role": "user", "content": prompt})
+        try:
+            reply = self.generate(
+                model.prompt_ids(self.messages), max_new_tokens, temperature, on_token
+            )
+        except Exception:
+            self.messages.pop()
+            raise
+        self.messages.append(model.assistant_message(reply.tokens))
+        return reply
+
+    def room(self, ids: list[int]) -> int:
+        """The most tokens a reply to the prompt ``ids`` may have. A run feeds up to SYNC_EVERY
+        positions, writing cache rows past the last kept token; this much room keeps every row
+        inside the caches."""
+        return self.model.max_len - len(ids) - SYNC_EVERY - 1
+
+    def generate(
+        self, ids: list[int], max_new_tokens: int | None, temperature: float, on_token
+    ) -> Reply:
+        """Decode a reply to the rendered prompt ``ids``, streaming through
+        ``on_token(ids, elapsed)``, which may return False to end the reply early (any other
+        value continues).
+        ``max_new_tokens``: None decodes until a stop token or full caches."""
         model = self.model
         check_temperature(temperature)
         self.tokens_per_step(temperature)
-        self.messages.append({"role": "user", "content": prompt})
-        ids = model.prompt_ids(self.messages)
-        # A run feeds up to SYNC_EVERY positions, writing cache rows past the last kept token;
-        # this much room keeps every row inside the caches.
-        room = model.max_len - len(ids) - SYNC_EVERY - 1
+        room = self.room(ids)
         max_new_tokens = room if max_new_tokens is None else max_new_tokens
         if not 0 < max_new_tokens <= room:
-            self.messages.pop()
             raise CacheFull(f"the conversation would pass max_len = {model.max_len}")
         run, fed, rows = self.decoder(temperature)  # before prefill: warm-up writes caches
         start = time.perf_counter()
@@ -390,27 +412,28 @@ class Chat:
         tokens = [int(fed.item())]  # the prefill's token leads
         start = time.perf_counter()
         run()
-        fed_count, done = 0, False  # tokens the runs fed
+        fed_count, done, stopped = 0, False, False  # tokens the runs fed
         while not done:
             for count, *committed in rows.tolist():  # waits for the run
                 tokens += committed[:count]
                 fed_count += count  # a step feeds as many tokens as it commits
             for t in tokens:
-                if t in model.stops or len(out) == max_new_tokens:
+                stopped = t in model.stops
+                if stopped or len(out) == max_new_tokens:
                     done = True
                     break
                 out.append(t)
             tokens = []
-            if stream_first:
-                on_token(out, time.perf_counter() - start)
+            if stream_first and on_token(out, time.perf_counter() - start) is False:
+                done = True
             if not done:  # its buffers were read: the next run may overwrite them
                 run()
-            if not stream_first:
-                on_token(out, time.perf_counter() - start)
+            # A run in flight when the caller ends the reply over-runs as a run past a stop.
+            if not stream_first and on_token(out, time.perf_counter() - start) is False:
+                done = True
         decode_s = time.perf_counter() - start
         self.cached += out[:fed_count]  # the last run's final token was not fed
-        self.messages.append(model.assistant_message(out))
-        return Turn(model.reply_text(out), prefilled, prefill_s, len(out), decode_s)
+        return Reply(out, prefilled, prefill_s, decode_s, stopped)
 
     def restart(self):
         self.messages, self.cached = [], []
@@ -514,10 +537,26 @@ def run_turn(chat: Chat, prompt: str, max_new_tokens: int | None, temperature: f
         if not text.endswith("\ufffd"):  # wait for the rest of a multi-byte character
             write(text)
 
-    turn = chat.reply(prompt, max_new_tokens, temperature, on_token)
-    write(turn.text)
+    reply = chat.reply(prompt, max_new_tokens, temperature, on_token)
+    write(chat.model.reply_text(reply.tokens))
     console.print()
-    console.print(stats_line(turn.tokens, turn.decode_s, turn.prompt_tokens, turn.prefill_s))
+    console.print(
+        stats_line(len(reply.tokens), reply.decode_s, reply.prompt_tokens, reply.prefill_s)
+    )
+
+
+def load_chat(family, model: str, options: ChatOptions) -> Chat:
+    """The chat on ``family``'s model ``model`` (a Hub repo or checkpoint directory), its
+    kernels compiled and its decode step captured (``prepare``)."""
+    check_options(family, options)
+    # Before the spinner (it garbles bars); the backend chooses the checkpoint files.
+    checkpoint = download(model, partial(family.checkpoint_dir, options=options))
+    with console.status(f"loading {model} for the {options.backend} backend"):
+        chat_model = family.load_chat_model(checkpoint, options)
+        torch.cuda.synchronize()
+    chat = Chat(chat_model)
+    prepare(chat, options.temperature)
+    return chat
 
 
 @app.command()
@@ -573,19 +612,12 @@ def main(
         verify_tokens=verify_tokens,
         loops=loops,
     )
-    check_options(family, options)
-    # Before the spinner (it garbles bars); the backend chooses the checkpoint files.
-    checkpoint = download(model, partial(family.checkpoint_dir, options=options))
-    with console.status(f"loading {model} for the {backend} backend"):
-        chat_model = family.load_chat_model(checkpoint, options)
-        torch.cuda.synchronize()
-    chat = Chat(chat_model)
-    prepare(chat, temperature)
+    chat = load_chat(family, model, options)
     if prompt is not None:
         run_turn(chat, prompt, max_new_tokens, temperature)
         return
     console.print(
-        f"[bold]{model}[/] on {chat_model.label}, {max_len} tokens. Empty line or Ctrl-D to quit."
+        f"[bold]{model}[/] on {chat.model.label}, {max_len} tokens. Empty line or Ctrl-D to quit."
     )
     while True:
         try:

@@ -79,8 +79,10 @@ __all__ = ["DEFAULT_BACKEND", "OPTIONS", "check_options", "checkpoint_dir", "loa
 
 DEFAULT_EFFORT = "low"
 EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+# A reply part: its author (a tool call's names the tool), kind (thinking, text, invoke_tool_json)
+# and body, closed by <|end_message|> or still streaming.
 PART = re.compile(
-    r"(?:<\|message_model\|>)?<\|content_(thinking|text)\|>(.*?)(<\|end_message\|>|$)", re.DOTALL
+    r"(?:<\|message_model\|>([^<]*))?<\|content_(\w+)\|>(.*?)(<\|end_message\|>|$)", re.DOTALL
 )
 
 
@@ -306,7 +308,8 @@ OPTIONS = frozenset({"reasoning_effort", "verify_tokens", "loops"})
 def reply_parts(text: str) -> list[tuple[str, str, bool]]:
     """``(kind, text, closed)`` parts of a reply decoded with its special tokens, kind
     ``thinking`` or ``text``; only the last part may be unclosed (still streaming)."""
-    return [(match[1], match[2], bool(match[3])) for match in PART.finditer(text)]
+    parts = [(match[2], match[3], bool(match[4])) for match in PART.finditer(text)]
+    return [part for part in parts if part[0] in ("thinking", "text")]
 
 
 def assistant_message(text: str) -> dict:
