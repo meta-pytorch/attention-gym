@@ -1,0 +1,36 @@
+{
+  "device": "NVIDIA GB300",
+  "target": "sm_103a",
+  "native_ptx_sha256": "fcb8ba70dc4e6a47dc121b058beb5e51744aad07a5d4dfcd987fe5f9602e4efe",
+  "capture_target": "sm_100a",
+  "capture_sha256": "0747a2a8d5471ceabff3879bd888f071b75723b3a3c84cd51b4e91e2a509e33d",
+  "same_ptx_except_target": true,
+  "cutlass": "4.8.1",
+  "torch": "2.16.0.dev20261126+cu134",
+  "shape": [
+    160,
+    288,
+    256
+  ],
+  "oracle": {
+    "A[m,k]": "1+k//64 if k%16 == (m%16 + (m//16)*(k//16))%16 else 0",
+    "B[n,k]": "(((n+1)*(k+1))%293)%5 - 2",
+    "reference": "CPU int32 A @ B.T; all partial sums in [-80,80]"
+  },
+  "compared_elements": 46080,
+  "mismatches": 0,
+  "samples": {
+    "0,0": -5,
+    "31,31": -5,
+    "32,32": -6,
+    "0,256": 72,
+    "127,255": -7,
+    "127,256": 14,
+    "128,0": 0,
+    "128,255": 5,
+    "128,256": 72,
+    "31,287": 4,
+    "159,31": -34,
+    "159,287": 2
+  }
+}
