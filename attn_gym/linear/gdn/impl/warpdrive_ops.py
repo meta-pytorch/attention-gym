@@ -46,11 +46,6 @@ torch.library.define(
     "Tensor cu_seqlens, float scale, bool batch_invariant=False) -> (Tensor, Tensor)",
 )
 torch.library.define(
-    "attn_gym::gdn_chunk_cudnn_packed_fwd_with_state.dense",
-    "(Tensor q, Tensor k, Tensor value, Tensor gate, Tensor beta, Tensor? initial_state, "
-    "SymInt num_sequences, float scale, bool batch_invariant=False) -> (Tensor, Tensor, Tensor)",
-)
-torch.library.define(
     "attn_gym::gdn_chunk_cudnn_packed_fwd_paged",
     "(Tensor q, Tensor k, Tensor value, Tensor gate, Tensor beta, Tensor(a!) state_cache, "
     "Tensor state_indices, Tensor? has_initial_state, Tensor cu_seqlens, float scale, "
@@ -187,7 +182,7 @@ def _packed_fwd_with_initial_state_cuda(
     return _copy_to_layout(output, value_template)
 
 
-def _run_fwd_with_state(
+def _packed_fwd_with_state_cuda(
     q: Tensor,
     k: Tensor,
     value: Tensor,
@@ -197,12 +192,8 @@ def _run_fwd_with_state(
     cu_seqlens: Tensor,
     scale: float,
     batch_invariant: bool = False,
-    *,
-    nonempty: bool = False,
 ) -> tuple[Tensor, Tensor]:
-    """Run the packed forward with device-side offset checks. Only the dense overload
-    constructs the offsets itself and can guarantee every row is written.
-    """
+    """Run the fixed-arity forward launcher; its prologue kernel checks the packed boundaries."""
     value_template, state_template = value, initial_state
     q, k, value = (normalize_tma_tensor(tensor) for tensor in (q, k, value))
     if initial_state is not None:
@@ -221,45 +212,11 @@ def _run_fwd_with_state(
         scale=scale,
         output_final_state=True,
         batch_invariant=batch_invariant,
-        nonempty=nonempty,
     )
     assert final_state is not None
     if state_template is not None:
         final_state = _copy_to_layout(final_state, state_template)
     return _copy_to_layout(output, value_template), final_state
-
-
-def _dense_row_length(q: Tensor, num_sequences: int) -> int:
-    if q.ndim != 4 or q.shape[0] != 1:
-        raise ValueError("dense state forward expects packed q with shape [1, T, HK, K]")
-    total = q.shape[1]
-    if (
-        not 0 < total <= torch.iinfo(torch.int32).max
-        or num_sequences <= 0
-        or total % num_sequences
-    ):
-        raise ValueError("dense packed tokens must fit int32 and divide into equal nonempty rows")
-    return total // num_sequences
-
-
-def _dense_fwd_with_state_cuda(
-    q: Tensor,
-    k: Tensor,
-    value: Tensor,
-    gate: Tensor,
-    beta: Tensor,
-    initial_state: Tensor | None,
-    num_sequences: int,
-    scale: float,
-    batch_invariant: bool = False,
-) -> tuple[Tensor, Tensor, Tensor]:
-    """Generate canonical offsets once for both the forward launch and the backward tape."""
-    row_length = _dense_row_length(q, num_sequences)
-    offsets = torch.arange(0, q.shape[1] + 1, row_length, device=q.device, dtype=torch.int32)
-    output, final_state = _run_fwd_with_state(
-        q, k, value, gate, beta, initial_state, offsets, scale, batch_invariant, nonempty=True
-    )
-    return output, final_state, offsets
 
 
 def _packed_fwd_paged_cuda(
@@ -401,10 +358,7 @@ torch.library.impl(
 torch.library.impl(
     "attn_gym::gdn_chunk_cudnn_packed_fwd_with_state",
     "CUDA",
-    _run_fwd_with_state,
-)
-torch.library.impl(
-    "attn_gym::gdn_chunk_cudnn_packed_fwd_with_state.dense", "CUDA", _dense_fwd_with_state_cuda
+    _packed_fwd_with_state_cuda,
 )
 torch.library.impl("attn_gym::gdn_chunk_cudnn_packed_fwd_paged", "CUDA", _packed_fwd_paged_cuda)
 torch.library.impl("attn_gym::gdn_chunk_cudnn_packed_bwd", "CUDA", _run_packed_bwd)
@@ -466,26 +420,6 @@ def _packed_fwd_with_state_fake(
     else:
         final_state = _empty_with_layout(initial_state)
     return _empty_with_layout(value), final_state
-
-
-@torch.library.register_fake("attn_gym::gdn_chunk_cudnn_packed_fwd_with_state.dense")
-def _dense_fwd_with_state_fake(
-    q: Tensor,
-    k: Tensor,
-    value: Tensor,
-    gate: Tensor,
-    beta: Tensor,
-    initial_state: Tensor | None,
-    num_sequences: int,
-    scale: float,
-    batch_invariant: bool = False,
-) -> tuple[Tensor, Tensor, Tensor]:
-    _dense_row_length(q, num_sequences)
-    offsets = q.new_empty((num_sequences + 1,), dtype=torch.int32)
-    output, final_state = _packed_fwd_with_state_fake(
-        q, k, value, gate, beta, initial_state, offsets, scale, batch_invariant
-    )
-    return output, final_state, offsets
 
 
 @torch.library.register_fake("attn_gym::gdn_chunk_cudnn_packed_fwd_paged")
@@ -560,9 +494,6 @@ chunk_gdn_warpdrive_packed_fwd_with_initial_state_op = (
 chunk_gdn_warpdrive_packed_fwd_with_state_op = (
     torch.ops.attn_gym.gdn_chunk_cudnn_packed_fwd_with_state.default
 )
-chunk_gdn_warpdrive_dense_fwd_with_state_op = (
-    torch.ops.attn_gym.gdn_chunk_cudnn_packed_fwd_with_state.dense
-)
 chunk_gdn_warpdrive_packed_fwd_paged_op = (
     torch.ops.attn_gym.gdn_chunk_cudnn_packed_fwd_paged.default
 )
@@ -573,7 +504,6 @@ chunk_gdn_warpdrive_packed_bwd_with_state_op = (
 
 
 __all__ = [
-    "chunk_gdn_warpdrive_dense_fwd_with_state_op",
     "chunk_gdn_warpdrive_packed_bwd_op",
     "chunk_gdn_warpdrive_packed_bwd_with_state_op",
     "chunk_gdn_warpdrive_packed_fwd_op",

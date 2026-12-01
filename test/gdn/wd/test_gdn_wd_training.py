@@ -64,7 +64,8 @@ def reference_results(
     return output, final_state
 
 
-def test_public_gdn_warpdrive_packed_forward_and_six_gradients() -> None:
+@pytest.mark.parametrize("final_state_only", [False, True], ids=["both", "final-state-only"])
+def test_public_gdn_warpdrive_packed_forward_and_six_gradients(final_state_only: bool) -> None:
     """Public fused execution must match eager output, state, and every gradient."""
     inputs = make_gdn_test_inputs(
         (65, 0, 63),
@@ -96,7 +97,11 @@ def test_public_gdn_warpdrive_packed_forward_and_six_gradients() -> None:
 
     torch.manual_seed(311)
     cotangents = (torch.randn_like(actual[0]), torch.randn_like(actual[1]))
-    actual_gradients = torch.autograd.grad(actual, inputs[:6], cotangents)
+    if final_state_only:
+        cotangents[0].zero_()
+        actual_gradients = torch.autograd.grad(actual[1], inputs[:6], cotangents[1])
+    else:
+        actual_gradients = torch.autograd.grad(actual, inputs[:6], cotangents)
     low_targets = tuple(tensor.detach().float().requires_grad_() for tensor in inputs[:6])
     high_targets = tuple(tensor.detach().double().requires_grad_() for tensor in inputs[:6])
     low_result = chunk_gdn(
@@ -305,27 +310,18 @@ def test_gdn_wd_raw_operator_registration() -> None:
         (q, k, value, gate, beta, state, cu_seqlens, scale),
         test_utils=test_utils,
     )
-    for entry_state in (state, None):
+    operands = (q, k, value, gate, beta)
+    permuted = tuple(t.movedim(1, -1).contiguous().movedim(-1, 1) for t in operands)
+    for entry_state in (None, state.transpose(-2, -1)):
         torch.library.opcheck(
             chunk_gdn_warpdrive_packed_fwd_with_state_op,
-            (q, k, value, gate, beta, entry_state, cu_seqlens, scale),
+            (*permuted, entry_state, cu_seqlens, scale),
             test_utils=test_utils,
         )
-    # The dense overload produces the canonical offsets that backward will reuse.
-    dense_op = torch.ops.attn_gym.gdn_chunk_cudnn_packed_fwd_with_state.dense
-    permuted = tuple(
-        t.movedim(1, -1).contiguous().movedim(-1, 1) for t in (q, k, value, gate, beta)
-    )
-    for operands, seed in (((q, k, value, gate, beta), None), (permuted, state.transpose(-2, -1))):
-        torch.library.opcheck(dense_op, (*operands, seed, 2, scale), test_utils=test_utils)
-    _, _, offsets = dense_op(q, k, value, gate, beta, None, 2, scale)
-    torch.testing.assert_close(offsets, cu_seqlens.new_tensor([0, 64, 128]))
-    with pytest.raises(ValueError):
-        dense_op(q, k, value, gate, beta, None, 3, scale)
     # A final state without an entry state routes its cotangent through the no-state backward.
     torch.library.opcheck(
         chunk_gdn_warpdrive_packed_bwd_op,
-        (q, k, value, gate, beta, d_output, cu_seqlens, False, scale, False, d_state),
+        (*permuted, d_output, cu_seqlens, False, scale, False, d_state.transpose(-2, -1)),
         test_utils=test_utils,
     )
     for state_cotangent in (None, d_state):
@@ -338,7 +334,7 @@ def test_gdn_wd_raw_operator_registration() -> None:
                 gate,
                 beta,
                 d_output,
-                state,
+                state.transpose(-2, -1),
                 state_cotangent,
                 cu_seqlens,
                 scale,
@@ -602,7 +598,7 @@ def test_public_gdn_warpdrive_fullgraph_output_arities(mode: str) -> None:
 
 
 def test_public_gdn_warpdrive_dense_batch_fullgraph() -> None:
-    """Equal packed token counts with different dense boundaries must share one correct graph."""
+    """Reuse one graph across dense shapes, even when only the partition changes."""
     from torch._dynamo.testing import CompileCounterWithBackend
 
     counter = CompileCounterWithBackend("inductor")
@@ -909,7 +905,10 @@ def test_gdn_wd_changing_batch_shape_in_one_process_matches_fused(split: bool) -
             torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
 
 
-def test_gdn_wd_token_count_across_scan_buckets_reuses_uncut_compiles(monkeypatch) -> None:
+@pytest.mark.parametrize("return_state", [False, True])
+def test_gdn_wd_token_count_across_scan_buckets_reuses_uncut_compiles(
+    monkeypatch, return_state: bool
+) -> None:
     """The uncut (``split=False``) hosts never launch the split-table scan, so the scan's
     per-warp row bucket, which grows with the token count, must not key their compiles."""
     from attn_gym.linear._delta_rule.warpdrive.bundles import (
@@ -941,17 +940,22 @@ def test_gdn_wd_token_count_across_scan_buckets_reuses_uncut_compiles(monkeypatc
 
     before = [fn.cache_info() for fn in compile_fns]
     for lengths in lengths_by_total:
-        q, k, value, gate, beta, _, cu_seqlens = make_gdn_test_inputs(
+        q, k, value, gate, beta, state, cu_seqlens = make_gdn_test_inputs(
             lengths, key_heads=2, value_heads=2, seed=715
         )
         inputs = tuple(t.requires_grad_() for t in (q, k, value, gate, beta))
         d_output = torch.randn_like(value)
+        cotangents = (d_output, state) if return_state else (d_output,)
         results = []
         for kernel_options in (_FUSED_KERNEL_OPTIONS, _WARPDRIVE_KERNEL_OPTIONS):
-            output, _ = public_chunk_gdn(
-                *inputs, cu_seqlens=cu_seqlens, kernel_options=kernel_options
+            output, final = public_chunk_gdn(
+                *inputs,
+                cu_seqlens=cu_seqlens,
+                output_final_state=return_state,
+                kernel_options=kernel_options,
             )
-            results.append((output, *torch.autograd.grad(output, inputs, d_output)))
+            outputs = (output, final) if return_state else (output,)
+            results.append((*outputs, *torch.autograd.grad(outputs, inputs, cotangents)))
         for actual, expected in zip(results[1], results[0], strict=True):
             torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
     after = [fn.cache_info() for fn in compile_fns]
@@ -1010,6 +1014,7 @@ def test_gdn_wd_exact_chain_matches_uncut_with_state(
             inputs, {**options, "kernel_options": _WARPDRIVE_KERNEL_OPTIONS}
         )
         empty = cu_seqlens[1:] == cu_seqlens[:-1]
+        torch.testing.assert_close(final_state, chain[1], rtol=0, atol=0)
         expected = state[empty] if seeded else torch.zeros_like(state[empty])
         torch.testing.assert_close(final_state[empty], expected, rtol=0, atol=0)
         if seeded:

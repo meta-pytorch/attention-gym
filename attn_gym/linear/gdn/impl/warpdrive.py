@@ -7,12 +7,11 @@ from __future__ import annotations
 import torch
 from torch import Tensor
 
-from attn_gym.linear._delta_rule.span import flatten_dense_batch, pack_dense_batch
+from attn_gym.linear._delta_rule.span import pack_dense_batch
 from attn_gym.linear._delta_rule.state_checkpoints import state_checkpoint_op_args
 from attn_gym.linear._delta_rule.validation import require_inference_only
 from attn_gym.linear._delta_rule.wd_support import HEAD_DIMS, IO_DTYPE_NAMES
 from attn_gym.linear.gdn.impl.warpdrive_ops import (
-    chunk_gdn_warpdrive_dense_fwd_with_state_op,
     chunk_gdn_warpdrive_packed_bwd_op,
     chunk_gdn_warpdrive_packed_bwd_with_state_op,
     chunk_gdn_warpdrive_packed_fwd_op,
@@ -75,7 +74,7 @@ class ChunkGdnWarpdrivePacked(torch.autograd.Function):
         gate: Tensor,
         beta: Tensor,
         initial_state: Tensor | None,
-        offsets_or_batch: Tensor | int,
+        cu_seqlens: Tensor,
         scale: float,
         output_final_state: bool,
         split_backward: bool,
@@ -85,23 +84,19 @@ class ChunkGdnWarpdrivePacked(torch.autograd.Function):
         ctx.scale = scale
         ctx.split_backward = split_backward
         ctx.batch_invariant = batch_invariant
-        if not isinstance(offsets_or_batch, Tensor):
-            output, final_state, offsets_or_batch = chunk_gdn_warpdrive_dense_fwd_with_state_op(
-                q, k, value, gate, beta, initial_state, offsets_or_batch, scale, batch_invariant
-            )
-        elif output_final_state:
+        if output_final_state:
             output, final_state = chunk_gdn_warpdrive_packed_fwd_with_state_op(
-                q, k, value, gate, beta, initial_state, offsets_or_batch, scale, batch_invariant
+                q, k, value, gate, beta, initial_state, cu_seqlens, scale, batch_invariant
             )
         elif initial_state is None:
             output = chunk_gdn_warpdrive_packed_fwd_op(
-                q, k, value, gate, beta, offsets_or_batch, split_forward, scale, batch_invariant
+                q, k, value, gate, beta, cu_seqlens, split_forward, scale, batch_invariant
             )
         else:
             output = chunk_gdn_warpdrive_packed_fwd_with_initial_state_op(
-                q, k, value, gate, beta, initial_state, offsets_or_batch, scale, batch_invariant
+                q, k, value, gate, beta, initial_state, cu_seqlens, scale, batch_invariant
             )
-        ctx.save_for_backward(q, k, value, gate, beta, initial_state, offsets_or_batch)
+        ctx.save_for_backward(q, k, value, gate, beta, initial_state, cu_seqlens)
         ctx.set_materialize_grads(False)
         if output_final_state:
             return output, final_state
@@ -160,10 +155,7 @@ def chunk_forward(
     batch = q.shape[0]
     output_shape = value.shape
     if cu_seqlens is None:
-        if output_final_state:
-            q, k, value, gate, beta = flatten_dense_batch(q, k, value, gate, beta)
-        else:
-            cu_seqlens, q, k, value, gate, beta = pack_dense_batch(q, k, value, gate, beta)
+        cu_seqlens, q, k, value, gate, beta = pack_dense_batch(q, k, value, gate, beta)
     elif batch != 1:
         raise ValueError("packed cu_seqlens require q to have batch size one")
 
@@ -174,7 +166,7 @@ def chunk_forward(
         gate,
         beta,
         initial_state,
-        batch if cu_seqlens is None else cu_seqlens,
+        cu_seqlens,
         scale,
         output_final_state,
         split_backward,
