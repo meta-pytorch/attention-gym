@@ -913,7 +913,10 @@ the torch step launch-bound, so at ``k`` = 4 it decodes at 26-30 tok/s against 1
 
 **Serving a coding agent (demo).** ``inkling_megakernel.serve`` puts one conversation behind a
 minimal OpenAI-compatible ``/v1/chat/completions`` endpoint (streaming, tool calls,
-``megakernel-spec``); each turn of an agent's tool loop prefills only the new tool result.
+``megakernel-spec``); each turn of an agent's tool loop prefills only the new tool result. It
+merges [``harness-hub/Inkling-2-Mini-pi-adapted``](https://huggingface.co/harness-hub/Inkling-2-Mini-pi-adapted),
+a LoRA of the attention projections trained with RL for pi, into the weights at load
+(``--adapter`` on ``serve`` and the chat; ``--adapter ""`` serves the base model).
 ``pi/run.sh`` starts the server (unless one is running) and [pi](https://pi.dev) on it, without
 extensions, skills or context files, in the current directory, and stops the server when pi exits:
 

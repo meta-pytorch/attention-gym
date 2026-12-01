@@ -145,6 +145,7 @@ class ChatOptions:
     reasoning_effort: str | None = None  # Inkling
     verify_tokens: int | None = None  # Inkling speculative verify block
     loops: int | None = None  # Inkling target core passes
+    adapter: str | None = None  # Inkling LoRA adapter merged into the attention weights
 
 
 def quiet_libraries():
@@ -592,6 +593,11 @@ def main(
         min=1,
         help="Inkling target core passes (checkpoint default; Varloop trained with 1–5)",
     ),
+    adapter: str | None = typer.Option(
+        None,
+        help="Inkling LoRA adapter (Hub repo or directory) merged into the attention weights, "
+        "e.g. harness-hub/Inkling-2-Mini-pi-adapted",
+    ),
     verify_tokens: int | None = typer.Option(
         None, help="Inkling speculative backends' verify block k (default 4)"
     ),
@@ -611,6 +617,7 @@ def main(
         reasoning_effort=reasoning_effort,
         verify_tokens=verify_tokens,
         loops=loops,
+        adapter=adapter,
     )
     chat = load_chat(family, model, options)
     if prompt is not None:
