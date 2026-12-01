@@ -305,13 +305,13 @@ def can_use_warpdrive_score(
 
     from attn_gym.warpdrive.compat import Arch
 
-    _, heads, dim = query.shape
+    tokens, heads, dim = query.shape
     return (
-        heads == 4
+        (heads == 4 or (heads in (8, 12, 16) and tokens >= 16))
         and dim == 128
         and key_cache.shape[1] == 64
         # Below this grid size, the Triton register dot avoids TMEM/pipeline setup.
-        and query.shape[0] * block_table.shape[1] * 64 > 32768
+        and tokens * block_table.shape[1] * 64 > 32768
         and can_use_tma(query)
         and can_use_tma(key_cache)
         and Arch.from_string(gpu_arch) in tcgen05.MmaF16BF16Op.admissible_archs
