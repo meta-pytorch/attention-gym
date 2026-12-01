@@ -111,6 +111,44 @@ theorem wrapSignal {t : Timeline} (h : Laws t) (exclusive : t.extraSignals = 0)
     exclusive, Nat.add_zero] at odd
   split at odd <;> omega
 
+/-- At the first returning FULL poll, bound all transaction credits it could have seen,
+without assuming which dynamic copy paid which phase. The same physical FULL word is
+used twice, so the inventory includes the two later credits as well. -/
+structure FirstCredits (t : Timeline) where
+  oldA : Nat
+  oldB : Nat
+  paid : t.oldFullWait < t.stop → 49152 * t.oldFullPhases ≤
+    (if oldA < t.oldFullWait then 16384 else 0) + (if oldB < t.oldFullWait then 32768 else 0) +
+    (if t.laterLandA < t.oldFullWait then 16384 else 0) +
+    (if t.laterLandB < t.oldFullWait then 32768 else 0)
+
+/-- On the reached wrap neither later copy could have funded the first FULL wait. Its
+odd completed-phase count then requires *both* old payload completions. -/
+theorem firstPublished {t : Timeline} (h : Laws t) (exclusive : t.extraSignals = 0)
+    (passed : TrueEmpty t) (f : FirstCredits t) :
+    f.oldA < t.oldFullWait ∧ f.oldB < t.oldFullWait := by
+  have old := (wrapSignal h exclusive passed).1
+  have committed := h.deferred.1 (by omega)
+  have waited := h.mmaOrder.1 (by omega)
+  have oldReached : t.oldFullWait < t.stop := by omega
+  have futureA : ¬ t.laterLandA < t.oldFullWait := by
+    intro le
+    have issued := h.land.1 (by omega)
+    have armed := h.loadOrder.2.1 (by omega)
+    have wrapped := h.loadOrder.1 (by omega)
+    omega
+  have futureB : ¬ t.laterLandB < t.oldFullWait := by
+    intro le
+    have issued := h.land.2 (by omega)
+    have a := h.loadOrder.2.2 (by omega)
+    have armed := h.loadOrder.2.1 (by omega)
+    have wrapped := h.loadOrder.1 (by omega)
+    omega
+  have odd := h.oldFull oldReached
+  have paid := f.paid oldReached
+  simp only [if_neg futureA, if_neg futureB, Nat.add_zero] at paid
+  split at paid <;> split at paid <;> omega
+
 /-- Instruction-local completion rules at the old commit. `covered` is its statically
 computed set of earlier same-issuer MMA occurrences, not a list of readers known to be
 retired. Ranks are logical; no physical timestamp or per-byte bus transaction is implied. -/
@@ -153,6 +191,10 @@ private def good : Timeline := {
   extraSignals := 0, passed := true }
 
 private theorem goodLaws : Laws good := by constructor <;> decide
+
+private def paid : FirstCredits good := ⟨5, 6, by decide⟩
+example : paid.oldA < good.oldFullWait ∧ paid.oldB < good.oldFullWait :=
+  firstPublished goodLaws rfl (by decide) paid
 
 example : good.oldSignal < good.wrapWait ∧ good.wrapWait < good.laterCommit ∧
     good.wrapWait < good.laterSignal := wrapSignal goodLaws rfl (by decide)
