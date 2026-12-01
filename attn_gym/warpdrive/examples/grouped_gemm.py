@@ -71,7 +71,6 @@ from attn_gym.warpdrive.examples.tma_tiles import tma_partition_tiles
 
 RAGGED_SELECT = 2**31 - 1  # extent of the ragged output view's row-selecting third mode
 INT32_MAX = 2**31 - 1
-LOOKAHEAD = 8  # groups a decode tests at once past its last group
 MAX_TILE_M = 2 * CTA_TILE_M  # a CTA pair's MMA tile
 EDGE_ROWS = MAX_TILE_M  # the ragged output view's row extent; TMA clips there
 
@@ -90,8 +89,8 @@ class Window(NamedTuple):
 def _seek(window: Window, mt: Int32, offsets: cute.Tensor, total_m: Int32, tile_m: int):
     """Find the group owning m-tile ``mt``, reusing ``window`` without loads if it owns it.
 
-    Walk forward from ``window``, or restart at group 0 for a backward index. Each round
-    loads ``LOOKAHEAD`` independent offsets and sums ``ceil(size_g / tile_m)`` tile counts.
+    Walk forward from ``window``, or restart at group 0 for a backward index. Each warp
+    loads 32 group ends in parallel and prefix-sums their ``ceil(size_g / tile_m)`` tile counts.
     Past the last group, return an empty window covering the rest of the index space.
 
     Clamp each group end to ``[previous_end, total_m]``. Invalid offsets give wrong routing,
@@ -104,23 +103,42 @@ def _seek(window: Window, mt: Int32, offsets: cute.Tensor, total_m: Int32, tile_
         g = cutlass.select_(back, Int32(0), window.group + 1)
         tile = cutlass.select_(back, Int32(0), window.tile_hi)
         row = cutlass.select_(back, Int32(0), window.row_hi)
+        lane = cute.arch.lane_idx()
         found = cutlass.Boolean(False)
         while ~found & (g < G):
-            for j in cutlass.range_constexpr(LOOKAHEAD):
-                end = cutlass.min(cutlass.max(offsets[cutlass.min(g + j, G - 1)], row), total_m)
-                next_tile = tile + (end - row + tile_m - 1) // tile_m
-                owns = (g + j < G) & (tile <= mt) & (mt < next_tile)
-                window = Window(
-                    *(
-                        cutlass.select_(owns, new, old)
-                        for new, old in zip(
-                            (g + j, tile, next_tile, row, end), window, strict=True
-                        )
-                    )
-                )
-                found = found | owns
-                tile, row = next_tile, end
-            g = g + LOOKAHEAD
+            end = cutlass.min(cutlass.max(offsets[cutlass.min(g + lane, G - 1)], row), total_m)
+            prev = cute.arch.shuffle_sync_up(end, offset=1, mask_and_clamp=0)
+            start = cutlass.select_(lane == 0, row, prev)
+            if cute.arch.vote_any_sync(end < start):
+                # For malformed offsets the serial walk clips to the running max, not just
+                # the previous lane. On valid offsets the neighboring ends already suffice.
+                for step in cutlass.range_constexpr(5):
+                    other = cute.arch.shuffle_sync_up(end, offset=1 << step, mask_and_clamp=0)
+                    end = cutlass.max(end, other)
+                prev = cute.arch.shuffle_sync_up(end, offset=1, mask_and_clamp=0)
+                start = cutlass.select_(lane == 0, row, prev)
+            count = (end - start + tile_m - 1) // tile_m
+            inclusive = count
+            for step in cutlass.range_constexpr(5):
+                delta = cute.arch.shuffle_sync_up(inclusive, offset=1 << step, mask_and_clamp=0)
+                inclusive += cutlass.select_(lane >= (1 << step), delta, Int32(0))
+            # Tile ends are nondecreasing: the first end > mt owns it, skipping empty groups.
+            hi = tile + inclusive
+            first = Int32(cute.arch.popc(cute.arch.vote_ballot_sync(hi <= mt)))
+            found = first < 32
+            # On a miss, continue from the last lane's row and tile prefix. Duplicate
+            # offsets in the tail contribute zero tiles, so no padding lane can own mt.
+            src = cutlass.min(first, 31)
+            tile = cute.arch.shuffle_sync(hi, src)
+            row = cute.arch.shuffle_sync(end, src)
+            window = Window(
+                g + src,
+                cute.arch.shuffle_sync(hi - count, src),
+                tile,
+                cute.arch.shuffle_sync(start, src),
+                row,
+            )
+            g += 32
         if ~found:
             window = Window(G - 1, tile, Int32(INT32_MAX), row, row)
     return window
@@ -132,14 +150,14 @@ class GroupedTiles(WorkMap):
 
     The space is ``(offsets, total_m, n_tiles)`` with G >= 1. Group m-tiles are numbered
     back to back, with n fastest so consecutive items reuse A rows. The host cannot read
-    ``sum(ceil(size_g / tile_m))``, so it uses the upper bound ``ceil(total_m / tile_m) + G``
-    and drops indices past the last real tile. Keeping padding at the end avoids holes
-    that would unbalance static persistence.
+    ``sum(ceil(size_g / tile_m))``, so it reserves the most tiles possible for ``G`` groups
+    and ``total_m`` rows. Padding comes after the last real tile, avoiding holes that would
+    unbalance static persistence.
 
-    Decode state is the last group's ``Window`` (5 Int32 per decoding warp), including
-    the prefix sum of group tile counts. Increasing indices resume that walk; backward
-    indices restart at group 0. A fresh or restarted decode takes up to
-    ``ceil(G / LOOKAHEAD)`` rounds of offset loads.
+    All lanes of a warp decode the same index together. Their state is the last group's
+    ``Window`` (5 Int32), including the prefix sum of group tile counts. Increasing indices
+    resume the walk; backward indices restart at group 0. A fresh or restarted decode takes
+    up to ``ceil(G / 32)`` rounds of offset loads.
     """
 
     tile_m: int = CTA_TILE_M
@@ -152,7 +170,9 @@ class GroupedTiles(WorkMap):
 
     def count64(self, space):
         offsets, total_m, n_tiles = space
-        m_tiles = (Int64(total_m) + self.tile_m - 1) // self.tile_m + offsets.shape[0]
+        # The first tile in each nonempty group needs one row, each extra tile needs tile_m.
+        active = cutlass.min(Int64(total_m), Int64(offsets.shape[0]))
+        m_tiles = active + (Int64(total_m) - active) // self.tile_m
         return m_tiles * Int64(n_tiles)
 
     def start(self, space):

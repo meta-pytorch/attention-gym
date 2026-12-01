@@ -162,7 +162,8 @@ class WorkMap:
       a cache, never an input to the answer: from any state reachable from ``start``,
       ``decode`` must return the ``keep`` and kept words that ``start``'s state would, for
       indices in any order (schedules jump; CLC and custom schedules may go backwards). Make it
-      fast for increasing indices and correct for the rest.
+      fast for increasing indices and correct for the rest. If the decoder uses full-warp
+      collectives, every lane must call it together on the same index, including in a raw role.
     * ``decodes_any_index`` (class attribute, default ``False``): set it only when ``decode`` is
       a pure function of launch-time data, defined for every nonnegative Int32 index including
       ``index >= total`` and empty spaces (no table reads, no division by a runtime value that
