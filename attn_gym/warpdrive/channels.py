@@ -66,6 +66,7 @@ import cutlass
 from cutlass import Int32, cute, pipeline
 from cutlass._mlir import ir
 from cutlass._mlir.dialects import nvvm as _nvvm
+from cutlass._mlir.dialects import scf
 from cutlass.cutlass_dsl import if_generate
 
 from attn_gym.warpdrive.cluster import (
@@ -940,7 +941,6 @@ class Handle(_Stage):
         op: str,
         once: str | None = None,
         hint: str = "",
-        fenced: bool = True,
     ):
         trace = self._end._trace
         if producer != self._is_producer:
@@ -952,16 +952,17 @@ class Handle(_Stage):
         if op in ("commit", "release") and self.rec.held_across is not None:
             self._end._hold_error(self.rec, *self.rec.held_across)
         trace.record(self._end._chan.name, op, self._label, order=self.rec.order)
-        trace.event(
+        close = trace.event(
             "close",
             handle=self.rec,
             signal=op in ("commit", "release"),
             retire=op == "retire",
             once=once,
-            fenced=fenced,  # False: the signal runs without the channel's fences
+            fenced=True,  # consume_unread clears this if it elides the release fences
         )
         if producer and isinstance(self._end._chan.producer, Tma):
             stage_closed(trace, self.rec)
+        return close
 
     def __enter__(self):
         return self
@@ -1288,6 +1289,7 @@ class _EndRecord:
     steps: dict = field(default_factory=dict)
     spans: list = field(default_factory=list)  # HandleRecords of the spans this end took
     previews: list = field(default_factory=list)
+    peeked_slots: set = field(default_factory=set)  # anywhere in the role, even after adoption
     # (block, slot, why stale or None, probe site) of each token crossing a region boundary.
     token_exports: list = field(default_factory=list)
     lineage: Lineage = field(default_factory=Lineage)
@@ -1918,15 +1920,31 @@ class ConsumerEnd(_End):
 
     def consume_unread(self, slot=None, *, skip_fence=None, reason=None):
         """Wait for the next epoch and release it at once, without accessing it: a joining
-        consumer passing over an epoch another role or instance processes. The release runs
-        no fence, because the end made no access to order: between the wait and the release
-        nothing runs, so this end's reads of the stage all precede an earlier, fenced release.
-        A previewed epoch was read through its preview, so its release keeps the fences.
+        consumer passing over an epoch another role or instance processes. If this end never
+        peeks at this ring (or fixed slot), the pass omits the channel's release fences. If it
+        can peek, every pass keeps them: a different trip or branch may have read this epoch.
         ``skip_fence`` as for ``wait``."""
-        previewed = any(p._key == slot for p in self._rec.previews)
         handle = self.wait(slot, skip_fence=skip_fence, reason=reason)
-        handle._close(False, "release", fenced=previewed)
-        self._signal(handle.index, fenced=previewed, skip=handle._skip)
+        close = handle._close(False, "release")
+        # A peek traced *later* may reach this release across a loop backedge. Start fenced;
+        # elide only once the entire role proves this end/slot preview-free. Group just the
+        # optional fences, never the thread-sync or the EMPTY arrival, in removable host IR.
+        kinds = self._chan.fences("consumer", self._role)
+        region = None
+        if kinds:
+            region = scf.ExecuteRegionOp([])
+            with ir.InsertionPoint(region.region.blocks.append()):
+                _fence(kinds)
+                scf.YieldOp([])
+
+        def elide_if_never_peeked():
+            if slot not in self._rec.peeked_slots:
+                if region is not None:
+                    region.erase()
+                close.data["fenced"] = False
+
+        self._trace.checks.append(elide_if_never_peeked)
+        self._signal(handle.index, fenced=False, skip=handle._skip)
 
     def span(self, slot=None, *, skip_fence=None, reason=None) -> Span:
         """Take the next stage without waiting, to read it across the iterations of a counted
@@ -1981,6 +1999,7 @@ class ConsumerEnd(_End):
         after_sync(self._trace, skip)
         preview = Preview(self, index, phase, slot)
         self._rec.previews.append(preview)
+        self._rec.peeked_slots.add(slot)
         self._trace.opened(preview._life)
         return preview
 
