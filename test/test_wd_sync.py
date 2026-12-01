@@ -579,6 +579,30 @@ BUNDLES = [
     ("kda_warmup_forward", _kda_paged(2, 1, BF16)),
     ("kda_warmup_forward", _kda_paged(1, 2, BF16)),
     ("kda_warmup_forward", _kda_paged(2, 2, BF16)),
+    # Exact unpaged training: the factor producer and its TMA-to-UMMA prefill consumer.
+    *[
+        (
+            "kda_warmup_forward",
+            (
+                None,
+                152,
+                BF16,
+                FP32,
+                FP32,
+                I32,
+                seed,
+                seed,
+                128,
+                128,
+                2,
+                True,
+                False,
+                TF32_BF16["precision"],
+            ),
+            {"entry_states": True},
+        )
+        for seed in (None, FP32)
+    ],
     # Exercise the checkpoint TMEM read after each prefill variant's state handoff.
     ("gdn_warmup_forward", _gdn_paged(True, 1), {"checkpoint_dtype": BF16}),
     ("kda_warmup_forward", _kda_paged(2, 1), {"checkpoint_dtype": FP32}),

@@ -42,9 +42,9 @@ class ChunkKdaWarpdrive(torch.autograd.Function):
     Optional entry and exit states determine which operator is called. Forward and backward
     normally choose their own plans from the packed shape. When the forward pins its plan with
     ``batch_invariant``, the backward also runs unchained. ``exact_recompute`` keeps the forward
-    off the shared prep, so the backward recomputes the forward's states bit for bit: an uncut
-    forward hands a chain backward the states entering its pieces (NOTE [Piece entry states] in
-    the warpdrive KDA driver), when autograd records the call (``differentiated``): no backward
+    off the folded inference prep, so backward recomputes the forward's states bit for bit. An
+    uncut forward hands a chain backward its piece entry states (NOTE [Piece entry states] in the
+    warpdrive KDA driver) only when autograd records the call (``differentiated``): no backward
     reads them otherwise. With an entry state the backward carries the state cotangent in
     FP32 across chunks, pieces and work items.
     """

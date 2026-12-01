@@ -21,7 +21,7 @@ from ..bundles.kda_chain_backward import build_chain_backward, run_chain_backwar
 from ..bundles.kda_chain_forward import build_chain_forward, run_chain_forward
 from ..bundles.kda_warmup_backward import build_warmup_backward, run_warmup_backward
 from ..bundles.kda_warmup_forward import build_warmup_forward, run_warmup_forward
-from ..kda_common import B_T, TORCH_NAMES, a_record_words, operand_dtypes
+from ..kda_common import B_T, FACTOR_RECORD_WORDS, TORCH_NAMES, a_record_words, operand_dtypes
 from ..piece_chain import CHAIN_MAX_PIECES, CHAIN_MIN_PIECES_REVERSE, chain_rows_per_cta
 from ..work_tables import WORK_ITEM_FIELDS
 from .entry_states import entry_state_shape
@@ -88,9 +88,9 @@ def kda_forward(
     ``fastmath=False`` selects the non-flushing gate exponentials. ``intra_chunk_dtypes`` is
     the public operand-precision option (NOTE [KDA operand precision] in ``kda_common``).
     ``batch_invariant`` pins the plan (``ForwardPlan``) so a sequence's bits do not depend on
-    the rest of the pack. ``exact_recompute`` keeps small packs off the shared prep, whose
-    states the backward's per-tile recompute does not reproduce: set it for a forward that
-    ``kda_backward`` will differentiate.
+    the rest of the pack. ``exact_recompute`` preserves the backward's per-tile arithmetic:
+    it may share the inverse and attention tiles across value tiles, but not the full prep,
+    which rounds differently. Set it for a forward that ``kda_backward`` will differentiate.
 
     With ``state_indices`` the call is paged: ``initial_state`` is a ``[P,H,V,K]`` pool updated in
     place through the routes (non-positive routes are null; the optional uint8
@@ -196,13 +196,6 @@ def kda_forward(
         )
         return o, final_state
 
-    # The shared prep rounds differently from per-tile prep, and the pack selects it.
-    prep = (
-        plan.tiles_per_head > 1
-        and not batch_invariant
-        and not exact_recompute
-        and num_seqs * heads_out <= int(PREP_TILE_FRACTION * plan.num_sm)
-    )
     n_tiles = num_seqs * heads_out * plan.tiles_per_head
     ideal, rows, item_scratch, chunk_scratch = split_scratch(
         split, tokens, num_seqs, heads_out, plan.num_sm, n_tiles, B_T, device
@@ -213,6 +206,23 @@ def kda_forward(
     if pieces:
         _check_entry_states(entry_states, num_seqs * pieces, heads_out, dim_v, dim_k, device)
         entries = {"pieces": pieces, "entry_states": entry_states}
+    # Limit factor sharing to the measured two-tile training geometry. Only an actual
+    # piece plan writes entries; torch.compile may allocate their capacity even without one.
+    shared_factors = (
+        pieces > 0
+        and plan.tiles_per_head == 2
+        and dim_k == dim_v == 128
+        and k.shape[1] == v.shape[1] == gate.shape[1] == heads_out
+        and q.dtype == torch.bfloat16
+        and gate.dtype == torch.float32
+        and intra_chunk_dtypes == "tf32+bf16"
+    )
+    prep = (
+        plan.tiles_per_head > 1
+        and not batch_invariant
+        and num_seqs * heads_out <= int(PREP_TILE_FRACTION * plan.num_sm)
+        and (not exact_recompute or shared_factors)
+    )
     buffers = dict(
         common,
         state_in=initial_state,
@@ -224,18 +234,10 @@ def kda_forward(
         item_scratch=item_scratch,
         chunk_scratch=chunk_scratch,
         scheduler=int32(2, device),
-        **_prep_buffers(
-            tokens,
-            num_seqs,
-            heads_out,
-            dim_k,
-            q.dtype,
-            device,
-            prep,
-            a_record_words(operand_dtypes(TORCH_NAMES[q.dtype], intra_chunk_dtypes)),
-        ),
         **entries,
     )
+    if prep:
+        buffers.update(_prep_buffers(q, num_seqs, intra_chunk_dtypes, shared_factors))
     launch = build_warmup_forward(
         **buffers,
         split=split,
@@ -256,40 +258,24 @@ def kda_forward(
 
 
 def _prep_buffers(
-    tokens: int,
-    num_seqs: int,
-    heads_out: int,
-    dim_k: int,
-    dtype,
-    device,
-    prep: bool,
-    a_words: int,
-) -> dict:
-    """The d_v split shares its decay/factor prep across the two value tiles (``a_words``
-    int32 words per ``a`` record)."""
-    names = (
-        "prep_k_decay",
-        "prep_q_decay",
-        "prep_t",
-        "prep_a",
-        "prep_diag",
-        "prep_rows",
-        "prep_row_count",
-    )
-    if not prep:
-        return dict.fromkeys(names)
+    q: torch.Tensor, num_seqs: int, intra_chunk_dtypes: str, shared_factors: bool
+) -> dict[str, torch.Tensor]:
+    """Allocate the chunk row table and just the records this prep publishes."""
+    tokens, heads_out, dim_k = q.shape
     rows = tokens // B_T + num_seqs  # one row per chunk plus one padding row per sequence
     buffers = {
-        name: torch.empty(rows, heads_out, B_T, dim_k, dtype=dtype, device=device)
-        for name in ("prep_k_decay", "prep_q_decay", "prep_t")
+        "prep_rows": q.new_empty((rows, 4), dtype=torch.int32),
+        "prep_row_count": int32(1, q.device),
     }
-    return dict(
-        buffers,
-        prep_a=torch.empty(rows, heads_out, a_words, dtype=torch.int32, device=device),
-        prep_diag=torch.empty(rows, heads_out, dim_k, dtype=torch.float32, device=device),
-        prep_rows=torch.empty(rows, 4, dtype=torch.int32, device=device),
-        prep_row_count=int32(1, device),
-    )
+    if shared_factors:
+        words = FACTOR_RECORD_WORDS
+    else:
+        words = a_record_words(operand_dtypes(TORCH_NAMES[q.dtype], intra_chunk_dtypes))
+        for name in ("prep_k_decay", "prep_q_decay", "prep_t"):
+            buffers[name] = q.new_empty((rows, heads_out, B_T, dim_k))
+        buffers["prep_diag"] = q.new_empty((rows, heads_out, dim_k), dtype=torch.float32)
+    buffers["prep_a"] = q.new_empty((rows, heads_out, words), dtype=torch.int32)
+    return buffers
 
 
 class BackwardPlan(_BackwardPlan):

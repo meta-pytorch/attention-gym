@@ -46,6 +46,8 @@ from .umma import (
 )
 
 B_T = 16
+# Exact prep: two B_T x B_T BF16 tiles, packed two elements per int32 word.
+FACTOR_RECORD_WORDS = B_T * B_T
 CUTE_DTYPES = {"fp16": cutlass.Float16, "bf16": cutlass.BFloat16, "fp32": cutlass.Float32}
 TORCH_NAMES = {torch.float16: "fp16", torch.bfloat16: "bf16", torch.float32: "fp32"}
 # Work-item row (bounds in chunks): batch, head x value tile, write_start, write_end,
