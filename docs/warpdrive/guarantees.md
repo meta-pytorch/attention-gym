@@ -183,11 +183,12 @@ What the layer supplies, checks and leaves to you:
     `skip_fence=...` and `skip_teardown_drain(...)` drop redundant `tcgen05` thread-sync work
     ([thread-sync](#thread-sync)); they need a reason and change no check.
 
-    `unchecked(check, reason=...)` accepts exactly `"tma"`, `"fence"`, `"liveness"` and
-    `"bounds"`. Respectively, it excludes copies through barrier pointers obtained inside the
+    `unchecked(check, reason=...)` accepts `"tma"`, `"fence"`, `"liveness"`, `"bounds"` and
+    `"copy-drain"`. The first four respectively exclude copies through barrier pointers obtained inside the
     block, annotated accesses from the fence check, channel/barrier ops from liveness (making
     the kernel unverified), or the indices and view offsets inside the block from a checked
-    build's checks. It records the reason, site and suppressed findings in `describe()`.
+    build's checks. `"copy-drain"` waives the PTX copy-completion diagnostic for one SMEM-to-TMEM
+    copy whose handoff was verified separately. `describe()` records the reason and site.
     Other checks stay active. Leave an access unannotated to exclude it from alias analysis;
     use a span, carried token or raw protocol where the managed form does not fit. None of
     these adds ordering. Trace bookkeeping is process-global: compile in isolated processes,

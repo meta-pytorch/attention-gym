@@ -60,11 +60,14 @@ one-dimensional ``.reqntid`` is checked on every path.
 from __future__ import annotations
 
 import re
+from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
+
+from attn_gym.warpdrive._copy_drain import UNCHECKED_COPY_DRAIN_FILE
 
 RULES = ("after", "before", "drain", "copy-drain", "proxy", "exit")
 
@@ -97,7 +100,22 @@ _RELEASE = re.compile(r"^(?:st|red|atom)\..*\.release\b|^(?:st|red|atom)\.releas
 _COMMITTED = ("tcgen05.mma", "tcgen05.cp", "tcgen05.shift")  # what a tcgen05.commit tracks
 _NORETURN = ("__assertfail",)  # a failed device assert traps
 _LABEL = re.compile(r"^([A-Za-z_$][\w$]*):(?!:)\s*(.*)$")
-_LINE_END = re.compile(r"^(?:[A-Za-z_$][\w$]*:(?!:)\s*$|\.(?:loc|file)\b)")
+_LINE_END = re.compile(r"^(?:[A-Za-z_$][\w$]*:(?!:)\s*$|\.file\b)")
+_UINT = r"(?:0[xX][0-9a-fA-F]+|0[bB][01]+|0[0-7]*|[1-9]\d*)"
+_POSITION = rf"({_UINT}U?)\s+({_UINT}U?)\s+({_UINT}U?)"
+_INLINED_AT = (
+    rf"\s*,\s*function_name\s+[\w.$%]+(?:\s*\+\s*{_UINT}U?)?\s*,\s*inlined_at\s+{_POSITION}"
+)
+# Also match a bare directive name so unsupported operands raise rather than hiding code.
+_LOC = re.compile(
+    rf"(?<![\w$.])\.(loc(?:_intermediate)?)\b(?:\s+{_POSITION}(?:{_INLINED_AT})?(?![\w$]|\s*,))?"
+)
+
+# The next statement may start on this line. Reject unknown operands rather than letting
+# them masquerade as an opcode and absorb the instruction that follows them.
+_AFTER_LOC = re.compile(
+    r"[ \t]*(?:$|[;{}@.]|[\w$]+[.:]|\w+\s*;|(?:bra|call|pmevent)\s)", re.MULTILINE
+)
 
 
 @dataclass(frozen=True)
@@ -145,6 +163,7 @@ class _Instr:
     guard: tuple[str, bool] | None  # the predicate and the value it runs the instruction on
     scopes: tuple[int, ...]  # enclosing brace scopes, innermost last
     source: str = ""  # file:line of the latest .loc directive
+    unchecked_copy_drain: bool = False  # this instruction has its own audit .loc
 
 
 def _statements(lines: list[str], first: int):
@@ -181,7 +200,7 @@ def _statements(lines: list[str], first: int):
                 yield from flush()
                 text = ""
             elif ch == "\n" and depth == 0 and _LINE_END.match(text.strip() or "-"):
-                yield from flush()  # a label or a ;-less directive (.loc, .file) ends its line
+                yield from flush()  # a label or a .file directive ends its line
                 text = ""
             else:
                 text += ch
@@ -189,9 +208,17 @@ def _statements(lines: list[str], first: int):
 
 _FUNCTION = re.compile(r"(?<![\w$.])\.(?:entry|func)\b")
 _HEADER = re.compile(r"\.(entry|func)\s*(?:\([^()]*\)\s*)?([A-Za-z_$%][\w$]*)\s*\(")
-_COMMENTS_AND_STRINGS = re.compile(r'(")(?:[^"\\\n]|\\.)*"|//[^\n]*')
-_BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.DOTALL)
+_COMMENTS_AND_STRINGS = re.compile(r'("(?:[^"\\\n]|\\.)*")|//[^\n]*|/\*.*?\*/', re.DOTALL)
 _BRACES = re.compile(r"[{};]")
+
+
+def _strip_comments(ptx: str, *, keep_strings: bool) -> str:
+    def replace(match):
+        if match[1] is not None:
+            return match[1] if keep_strings else '""'
+        return " " + "\n" * match[0].count("\n")
+
+    return _COMMENTS_AND_STRINGS.sub(replace, ptx)
 
 
 def _kernels(ptx: str) -> Iterator[tuple[str, int, list[str], str]]:
@@ -202,9 +229,7 @@ def _kernels(ptx: str) -> Iterator[tuple[str, int, list[str], str]]:
     header may span lines and a body may share its braces' lines. A function header that does
     not parse, unbalanced braces, or a module without an ``.entry`` body raise."""
     # Drop comments and string contents (.file paths, pragmas), keeping every line break.
-    text = _COMMENTS_AND_STRINGS.sub(r"\1\1", ptx)
-    if "/*" in text:
-        text = _BLOCK_COMMENT.sub(lambda m: "\n" * m.group().count("\n"), text)
+    text = _strip_comments(ptx, keep_strings=False)
     start, opened, depth, head, has_entry = 0, 0, 0, None, False
     for token in _BRACES.finditer(text):
         at, char = token.start(), token.group()
@@ -212,7 +237,8 @@ def _kernels(ptx: str) -> Iterator[tuple[str, int, list[str], str]]:
             depth += {"{": 1, "}": -1}.get(char, 0)
             if depth == 0 and head:  # a body closes; after an initializer the statement goes on
                 has_entry = has_entry or head.group(1) == "entry"
-                body = text[opened + 1 : at].split("\n")
+                # .loc has no terminator: split off its operands, not the rest of its line.
+                body = _LOC.sub(_end_location, text[opened + 1 : at]).split("\n")
                 yield head.group(2), _line(text, opened), body, text[head.end() : opened]
                 start = at + 1
         elif char == ";":
@@ -244,7 +270,7 @@ def _line(text: str, index: int) -> int:
 
 _GUARD = re.compile(r"@\s*(!?)\s*(\S+)\s+(.*)")
 _RETURNS = ("ret", "ret.uni", "exit")
-_INTEGER = re.compile(r"(-?)(0[xX][0-9a-fA-F]+|0[bB][01]+|0[0-7]*|[1-9]\d*)U?$")
+_INTEGER = re.compile(rf"(-?)({_UINT})U?$")
 
 
 def _integer(text: str) -> int | None:
@@ -256,6 +282,23 @@ def _integer(text: str) -> int | None:
     prefixed = {"0x": 16, "0b": 2}.get(digits[:2].lower())
     value = int(digits[2:], prefixed) if prefixed else int(digits, 8 if digits[0] == "0" else 10)
     return -value if literal.group(1) else value
+
+
+def _end_location(match: re.Match[str]) -> str:
+    """Terminate a primary location (or discard an intermediate one), preserving PTX lines."""
+    intermediate = match[1] == "loc_intermediate"
+    if (
+        match[2] is None
+        or (intermediate and match[5])
+        or not _AFTER_LOC.match(match.string, match.end())
+    ):
+        fragment = match.string[match.start() : match.start() + 80]
+        raise ValueError(f"unparsed PTX .{match[1]} directive: {fragment!r}")
+    newlines = "\n" * match[0].count("\n")
+    if intermediate:
+        return newlines + ";"  # The secondary debug table does not change the primary location.
+    file, line, column = map(_integer, match.group(2, 3, 4))
+    return f".loc {file} {line} {column};{newlines}"
 
 
 def _operands(text: str) -> tuple[str, ...]:
@@ -274,14 +317,18 @@ def _operands(text: str) -> tuple[str, ...]:
 def _parse(body: list[str], first: int, files: dict[str, str]):
     """The instructions and labels of a kernel body. Raises for a call or an indirect branch."""
     instrs, labels, source = [], {}, ""
+    unchecked_copy_drain = False
     for number, kind, text, scopes in _statements(body, first):
         if kind == "label":
             labels[(scopes[-1], text)] = len(instrs)
             continue
-        loc = re.match(r"\.loc\s+(\d+)\s+(\d+)", text)
-        if loc:
-            path = files.get(loc.group(1), loc.group(1))
-            source = f"{path.rsplit('/', 1)[-1]}:{loc.group(2)}"
+        if text.startswith(".loc "):
+            _, file, line, column = text.split()
+            path = files.get(file, file)
+            source = f"{path.rsplit('/', 1)[-1]}:{line}"
+            unchecked_copy_drain = (
+                path == UNCHECKED_COPY_DRAIN_FILE and line != "0" and column == "1"
+            )
             continue
         if text.startswith("."):  # a declaration (.reg, .shared, .pragma, ...)
             continue
@@ -290,7 +337,13 @@ def _parse(body: list[str], first: int, files: dict[str, str]):
             negated, predicate, text = _GUARD.match(text + " ").groups()
             guard, text = (predicate, not negated), text.strip()
         opcode = text.split(None, 1)[0] if text else ""
-        instrs.append(_Instr(number, text, opcode, _operands(text), guard, scopes, source))
+        instrs.append(
+            _Instr(
+                number, text, opcode, _operands(text), guard, scopes, source, unchecked_copy_drain
+            )
+        )
+        # A waiver needs its own .loc on the copy; ordinary source attribution can carry on.
+        unchecked_copy_drain = False
     last = instrs[-1] if instrs else None
     falls = last and (last.guard or last.opcode not in (*_RETURNS, "trap", "bra", "bra.uni"))
     if falls or len(instrs) in labels.values():
@@ -428,7 +481,14 @@ def _findings(name: str, instrs, found: dict) -> list[Finding]:
 
 
 def _files(ptx: str) -> dict[str, str]:
-    return dict(re.findall(r'^\s*\.file\s+(\d+)\s+"([^"]+)"', ptx, flags=re.MULTILINE))
+    return {
+        str(_integer(index)): path
+        for index, path in re.findall(
+            rf'^\s*\.file\s+({_UINT}U?)\s+"([^"]+)"',
+            _strip_comments(ptx, keep_strings=True),
+            flags=re.MULTILINE,
+        )
+    }
 
 
 def check_tcgen05_sync(ptx: str, *, teardown_barrier: int | None = None) -> list[Finding]:
@@ -837,6 +897,12 @@ def _copy_drains(instrs, labels, directives, teardown):
     )
     publications = _publication_waits(instrs, labels, waits)
     copies = {i for i, ins in enumerate(instrs) if ins.opcode.startswith("tcgen05.cp.")}
+    # Exclude a uniquely attributed origin *before* findings at a common sink are merged.
+    # Missing or ambiguous attribution leaves the copy checked.
+    sites = Counter(instrs[i].source for i in copies)
+    copies = {
+        i for i in copies if not instrs[i].unchecked_copy_drain or sites[instrs[i].source] != 1
+    }
     stops = ends.union(i for i, ins in enumerate(instrs) if ins.opcode in _RETURNS)
     # A commit tracks only its issuing thread's operations. Repeated full-mask elect.sync
     # picks the same leader; neither lane zero nor any other lane is specified by PTX.
