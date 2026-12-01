@@ -190,8 +190,10 @@ def make_handler(server: Server):
             def on_token(out: list[int], _elapsed: float) -> bool:
                 try:
                     deltas = parser.deltas(server.decode(out))
+                    # The running count lets a client show decode speed (pi/tok_s.ts).
+                    usage = {"prompt_tokens": len(ids), "completion_tokens": len(out)}
                     for delta in deltas:
-                        send({"index": 0, "delta": delta})
+                        send({"index": 0, "delta": delta}, usage=usage)
                     if not deltas:  # a comment, so a closed connection fails mid tool call too
                         self.wfile.write(b": \n\n")
                         self.wfile.flush()

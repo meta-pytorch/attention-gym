@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# The demo in one command: pi, with no extensions, skills, context files, prompt templates or
-# themes, on the Inkling server (python -m attn_gym.warpdrive.examples.inkling_megakernel.serve).
+# The demo in one command: pi, with no skills, context files, prompt templates, themes or
+# extensions but tok_s.ts (decode speed in the footer), on the Inkling server
+# (python -m attn_gym.warpdrive.examples.inkling_megakernel.serve).
 # Unless a server already listens on port 8765 (models.json), it starts one, through gpu-run when
 # available, and stops it when pi exits. Run it from the directory pi should work in; arguments go
 # to pi. The agent's shell gets the repo's .venv first on PATH, so its python has torch.
@@ -62,5 +63,5 @@ if ! (exec 3<> /dev/tcp/127.0.0.1/$port) 2> /dev/null; then
     sleep 1
   done
 fi
-PATH="$repo/.venv/bin:$PATH" "$node" "$pi" --no-extensions --no-skills --no-context-files \
+PATH="$repo/.venv/bin:$PATH" "$node" "$pi" --no-extensions -e "$here/tok_s.ts" --no-skills --no-context-files \
   --no-prompt-templates --no-themes --offline --model inkling/inkling-2-mini --thinking low "$@"
