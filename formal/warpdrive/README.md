@@ -15,8 +15,7 @@ window alone**: its first producer wait asks for parity 1 on a phase-0 barrier. 
 adds an opt-in lowering that avoids those two wait assumptions and checks two real users
 with a single reader contract. Existing kernels keep the original lowering by default.
 
-For memory ordering, the [primitive-by-primitive map](Primitives.md) lists the public handoffs,
-the bugs they should rule out, and which have model proofs or emitted-PTX checks.
+[Who still owns this GEMM stage?](PrimitiveContracts.md) checks the actual clustered `PersistentGemm` host plan, then composes target identities, numeric return counts and tail drainage. The [primitive map](Primitives.md) lists the public contracts, which have proofs, and which still need a device binding.
 
 The [broader proof portfolio](Portfolio.md) collects the multi-reader ring, warp return,
 exclusive ownership, swizzled SMEM aliases, TMEM retirement, bulk stores and straight-line

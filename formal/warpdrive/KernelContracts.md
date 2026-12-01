@@ -29,7 +29,7 @@ For a `(3, 2, 1)` tile space on four CTAs, both roles should see:
 CTA 0: tiles 0, 4    CTA 1: tiles 1, 5    CTA 2: tile 2    CTA 3: tile 3
 ```
 
-Two different mistakes: use stride 2 on a three-CTA launch and two CTAs get tile 2; keep the correct schedule but write `out[m]` instead of `out[l,n,m]` and `(0,0,0)` and `(0,1,0)` still collide. Both distinctions are checked in Lean. No theorem here covers swizzled `Raster`, atomic/CLC scheduling, program progress, or the actual output stores. The [safe device replay](experiments/work_replay.py) compares both roles' complete tile-ID logs (including unused entries) and per-tile hit counts from the repository's `ScheduleToy` with Lean's schedule on three small launches. This is sampled implementation evidence, not PTX refinement.
+Two different mistakes: use stride 2 on a three-CTA launch and two CTAs get tile 2; keep the correct schedule but write `out[m]` instead of `out[l,n,m]` and `(0,0,0)` and `(0,1,0)` still collide. Both distinctions are checked in Lean. For the production swizzled decoder, see the [ragged-band bijection](RasterBand.md). This plain static-assignment theorem does not prove progress or anything about the actual output stores. The [safe device replay](experiments/work_replay.py) compares both roles' complete tile-ID logs (including unused entries) and per-tile hit counts from the repository's `ScheduleToy` with Lean's schedule on three small launches. This is sampled implementation evidence, not PTX refinement.
 
 ## Worked authority check: can this `Token` skip this wait?
 
