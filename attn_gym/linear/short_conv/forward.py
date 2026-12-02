@@ -4,9 +4,12 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Short-convolution forward, paged history updates and single-token decode kernels."""
+"""Short-convolution forward, paged history updates, and single-token and speculative decode
+kernels."""
 
 from __future__ import annotations
+
+from dataclasses import dataclass
 
 import cutlass
 from cuda.bindings import driver as cuda
@@ -30,6 +33,8 @@ from attn_gym.linear.short_conv._common import (
     unrolled_dot,
 )
 from attn_gym.linear.short_conv.activations import Activation
+from attn_gym.utils import cdiv
+from attn_gym.warpdrive import Local, OneShot, RoleConfig, WarpSpecialized, WorkStream, role
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache
 from attn_gym.warpdrive.scheduling import BoundWork
 
@@ -705,4 +710,207 @@ def _compile_decode(
         _fake_decode_state(dtype, width, channels),
         _fake_indices(paged),
         _fake_has_initial_state(use_has_initial_state),
+    )
+
+
+@dataclass(frozen=True)
+class SpecDecodeParams:
+    """The tensors one launch reads and writes."""
+
+    x: cute.Tensor
+    weight: cute.Tensor
+    output: cute.Tensor
+    state: cute.Tensor
+    state_indices: cute.Tensor
+    num_accepted_tokens: cute.Tensor
+    cu_seqlens: cute.Tensor
+
+
+class CausalConv1dSpecDecode(WarpSpecialized):
+    """Convolve speculative verify rows over each slot's sliding history.
+
+    CTA ``(channel_block, sequence)`` owns ``threads * channels_per_thread`` channels of row
+    ``sequence``: tokens ``cu_seqlens[sequence] .. cu_seqlens[sequence + 1]`` of ``x``, whose
+    history is rows ``num_accepted_tokens[sequence] - 1 ..`` of slot
+    ``state_indices[sequence]``, a ``[rows, C]`` slot with ``rows = W - 1 + k``. Each thread
+    keeps its channels' ``W - 1`` history rows and the row's first ``rows - W + 2`` inputs in
+    registers (inputs are loaded before anything is stored), writes every output, and rewrites
+    the slot from row zero as the last ``W - 2`` history rows followed by the inputs. Inputs
+    past ``rows - W + 2`` still produce outputs from a rolling register window but are not
+    saved. Non-positive slots and accepted counts outside ``[1, rows - W + 2]`` produce zero
+    output and leave the pool untouched; empty rows are untouched. Each CTA also zeroes every
+    ``N``-th output row outside ``[cu_seqlens[0], cu_seqlens[-1])`` for its channels.
+
+    Not warp-specialized: one raw role of all the CTA's warps. warpdrive supplies the work item
+    (one per CTA from a ``OneShot`` stream) and the constructor-keyed compile. There is no
+    shared memory and no cross-thread communication: each thread reads and writes only its own
+    channel group, and the slot's reads all precede its writes in that thread's program order.
+    """
+
+    def __init__(
+        self,
+        channels: int,
+        width: int,
+        rows: int,
+        dtype: CuteDType,
+        activation: Activation,
+        threads: int,
+        channels_per_thread: int,
+        input_alignment: int,
+        grid: str,
+    ):
+        if width < 2 or rows < width - 1:
+            raise ValueError(f"need W >= 2 and rows >= W - 1, got W={width}, rows={rows}")
+        if threads % 32 or not 32 <= threads <= 1024:
+            raise ValueError(f"threads must be a warp multiple in [32, 1024], got {threads}")
+        if channels % channels_per_thread:
+            raise ValueError(f"{channels} channels do not split into {channels_per_thread}")
+        self.channels, self.width, self.rows = channels, width, rows
+        self.saved_tokens = rows - width + 2
+        self.dtype, self.activation = dtype, activation
+        self.threads, self.channels_per_thread = threads, channels_per_thread
+        self.input_alignment = input_alignment
+        self.channel_blocks = cdiv(channels, threads * channels_per_thread)
+        self.roles = {"convolve": RoleConfig(range(threads // 32), raw=True)}
+        self.work = WorkStream(schedule=OneShot(grid=grid))
+
+    def get_name(self) -> str:
+        return (
+            f"short_conv_spec_decode_{self.dtype.name}_c{self.channels}_w{self.width}"
+            f"_r{self.rows}_th{self.threads}_v{self.channels_per_thread}"
+            f"_a{self.input_alignment}_{self.work.schedule.grid}"
+        )
+
+    @role(warps=range(4), raw=True)
+    @cute.jit
+    def convolve(self, params: SpecDecodeParams, me: Local):
+        """Every warp: one channel group per thread of this CTA's row (see the class docstring)."""
+        W, cpt, saved = self.width, self.channels_per_thread, self.saved_tokens
+        _, (channel_block, _, sequence) = self.work.single_item()
+        group = channel_block * self.threads + me.tid
+        if group * cpt < self.channels:
+            x = cute.zipped_divide(params.x, (1, cpt))
+            output = cute.zipped_divide(params.output, (1, cpt))
+            state = cute.zipped_divide(params.state, (1, 1, cpt))
+            tokens = cute.size(params.x, mode=[0])
+            sequences = cute.size(params.cu_seqlens) - 1
+            bos = Int32(params.cu_seqlens[sequence])
+            eos = cutlass.min(Int32(params.cu_seqlens[sequence + 1]), tokens)
+            length = eos - bos
+            slot = Int32(params.state_indices[sequence])
+            offset = Int32(params.num_accepted_tokens[sequence]) - 1
+            zeros = cute.make_rmem_tensor((cpt,), self.dtype.cute_type)
+            zeros.fill(self.dtype.cute_type(0.0))
+
+            if (slot <= 0) | (offset < 0) | (offset > saved - 1):
+                for token in cutlass.range(bos, eos, unroll=1):
+                    output[((0, None), (token, group))].store(zeros.load())
+            elif length > 0:
+                weights = cute.make_rmem_tensor((cpt, W), Float32)
+                for channel in cutlass.range_constexpr(cpt):
+                    for tap in cutlass.range_constexpr(W):
+                        weights[channel, tap] = Float32(params.weight[group * cpt + channel, tap])
+                # Columns 0 .. W - 2: history rows offset ..; then the row's saved inputs. Every
+                # load issues before any store; rows past the end repeat the last input.
+                window = cute.make_rmem_tensor((cpt, W - 1 + saved), self.dtype.cute_type)
+                for row in cutlass.range_constexpr(W - 1):
+                    window[(None, row)].store(
+                        state[((0, 0, None), (slot, offset + row, group))].load()
+                    )
+                for index in cutlass.range_constexpr(saved):
+                    token = bos + cutlass.min(Int32(index), length - 1)
+                    window[(None, W - 1 + index)].store(x[((0, None), (token, group))].load())
+
+                for row in cutlass.range_constexpr(W - 2):
+                    state[((0, 0, None), (slot, row, group))].store(window[(None, row + 1)].load())
+                for index in cutlass.range_constexpr(saved):
+                    if index < length:
+                        state[((0, 0, None), (slot, W - 2 + index, group))].store(
+                            window[(None, W - 1 + index)].load()
+                        )
+                        value = unrolled_dot(window, weights, index, W, explicit_fma=True)
+                        output[((0, None), (bos + index, group))].store(
+                            self.activation.forward(value).to(self.dtype.cute_type)
+                        )
+
+                if length > saved:
+                    # Longer rows: roll the last W - 1 inputs and save nothing past the slot.
+                    ring = cute.make_rmem_tensor((cpt, W), self.dtype.cute_type)
+                    for column in cutlass.range_constexpr(W - 1):
+                        ring[(None, column)].store(window[(None, saved + column)].load())
+                    for token in cutlass.range(bos + saved, eos, unroll=1):
+                        ring[(None, W - 1)].store(x[((0, None), (token, group))].load())
+                        value = unrolled_dot(ring, weights, 0, W, explicit_fma=True)
+                        output[((0, None), (token, group))].store(
+                            self.activation.forward(value).to(self.dtype.cute_type)
+                        )
+                        for column in cutlass.range_constexpr(W - 1):
+                            ring[(None, column)].store(ring[(None, column + 1)].load())
+
+            # Padding rows before the first and after the last packed token.
+            first = Int32(params.cu_seqlens[0])
+            last = Int32(params.cu_seqlens[sequences])
+            for token in cutlass.range(sequence, first, sequences, unroll=1):
+                output[((0, None), (token, group))].store(zeros.load())
+            for token in cutlass.range(last + sequence, tokens, sequences, unroll=1):
+                output[((0, None), (token, group))].store(zeros.load())
+
+    @cute.kernel
+    def kernel(
+        self,
+        x: cute.Tensor,
+        weight: cute.Tensor,
+        output: cute.Tensor,
+        state: cute.Tensor,
+        state_indices: cute.Tensor,
+        num_accepted_tokens: cute.Tensor,
+        cu_seqlens: cute.Tensor,
+        bound,
+    ):
+        self.begin_roles(work=bound)
+        self.run_roles(
+            SpecDecodeParams(
+                x, weight, output, state, state_indices, num_accepted_tokens, cu_seqlens
+            )
+        )
+
+    @cute.jit
+    def __call__(
+        self,
+        x: cute.Tensor,
+        weight: cute.Tensor,
+        output: cute.Tensor,
+        state: cute.Tensor,
+        state_indices: cute.Tensor,
+        num_accepted_tokens: cute.Tensor,
+        cu_seqlens: cute.Tensor,
+        stream,
+    ):
+        bound = self.work.bind((self.channel_blocks, 1, cute.size(cu_seqlens) - 1))
+        self.kernel.set_name_prefix(self.get_name())
+        self.kernel(
+            x, weight, output, state, state_indices, num_accepted_tokens, cu_seqlens, bound
+        ).launch(**self.launch_config(bound), stream=stream)
+
+
+@jit_cache
+def _compile_spec_decode(op: CausalConv1dSpecDecode):
+    """Compile one specialization, shared across token, sequence and slot counts."""
+    return compile_tvm_ffi(
+        op,
+        _fake_input(op.dtype, op.channels, op.input_alignment, outer_modes=1),
+        _fake_matrix(op.dtype, op.channels, op.width),
+        _fake_dynamic_rows(op.dtype, op.channels),
+        cute.runtime.make_fake_tensor(
+            op.dtype.cute_type,
+            (cute.sym_int32(), op.rows, op.channels),
+            stride=(cute.sym_int64(), op.channels, 1),
+            assumed_align=16,
+        ),
+        cute.runtime.make_fake_tensor(
+            Int32, (cute.sym_int32(),), stride=(cute.sym_int32(),), assumed_align=4
+        ),
+        _fake_indices(True),
+        _fake_indices(True),
+        name=op.get_name(),
     )
