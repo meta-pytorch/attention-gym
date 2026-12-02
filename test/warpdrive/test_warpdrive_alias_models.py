@@ -19,6 +19,7 @@ from attn_gym.warpdrive import (
     Consumer,
     Producer,
     Ring,
+    RoundRobin,
     Sharing,
     Slots,
     SmemPlan,
@@ -29,6 +30,7 @@ from attn_gym.warpdrive import (
     Umma,
     Warps,
     WarpSpecialized,
+    advance_state,
     fence_async_shared,
     named_barrier,
     role,
@@ -986,6 +988,145 @@ class RoundRobinRoundTrip(Model):
             with back.produce():
                 pass
         return s, back
+
+
+class JoinedRawEpoch(Model):
+    """Three epochs on a two-stage ring. The joiner's first wait follows the producer's
+    first commit (publish); its first release precedes the producer's third acquire (reuse).
+    X/Y/Z alias one stage. The consumer writing Z is unordered against the joiner reading Y;
+    raw state cannot hide this conflict. The TMEM pairs rely on the channel edges alone.
+    """
+
+    def __init__(self, raw: str):
+        self.raw = raw
+        self.smem_plan = SmemPlan()
+        x = self.smem_plan.buffer("X", cutlass.Int32)
+        y = self.smem_plan.buffer("Y", cutlass.Int32, overlaps=x)
+        z = self.smem_plan.buffer("Z", cutlass.Int32, overlaps=x)
+        self.ch = Ring(
+            2,
+            consumer_sharing=RoundRobin("even", "odd"),
+            buffer={"X": x, "Y": y, "Z": z},
+            commit_fence="tmem_store",
+            release_fence="tmem_load",
+        )
+        self.other = Ring(1)
+        self.tmem_plan = (
+            TmemPlan()
+            .region("sent", 32)
+            .alias("received", of="sent", offset=0, cols=32)
+            .region("released", 32)
+            .alias("reused", of="released", offset=0, cols=32)
+        )
+
+    def layouts(self):
+        return {name: cute.make_layout((32, 2)) for name in ("X", "Y", "Z")}
+
+    @role(warps=0)
+    @cute.jit
+    def prod(self, ctx, *, ch: Producer, other: Producer, tmem: Tmem):
+        if cutlass.const_expr(self.raw == "prod"):
+            advance_state(ch.state, 2)  # same stage, opposite phase
+        if cutlass.const_expr(self.raw == "other"):
+            other.state.advance()
+        with ch.produce() as h:
+            tmem.access("sent", write=True)
+            h.access("X", write=True)
+        ch.acquire().commit()
+        with ch.produce():
+            tmem.access("reused", write=True)
+        return ch, other
+
+    @role(warps=4)  # same TMEM lanes as warp 0
+    @cute.jit
+    def tap(self, ctx, *, ch: Consumer, tmem: Tmem):
+        if cutlass.const_expr(self.raw == "tap"):
+            advance_state(ch.state, 2)
+        with ch.consume() as h:
+            tmem.access("received", read=True)
+            tmem.access("released", read=True)
+            h.access("Y", read=True)
+        for _ in cutlass.range_constexpr(2):
+            ch.wait().release()
+        return ch
+
+    @role(warps=2)
+    @cute.jit
+    def even(self, ctx, *, ch: Consumer, other: Consumer):
+        for _ in cutlass.range_constexpr(2):
+            with ch.consume() as h:
+                h.access("Z", write=True)
+        return ch, other
+
+    @role(warps=3)
+    @cute.jit
+    def odd(self, ctx, *, ch: Consumer):
+        if cutlass.const_expr(self.raw == "odd"):
+            ch.state.advance()  # redirect this rotator's arrival to an even stage
+        ch.wait().release()
+        return ch
+
+
+@pytest.mark.parametrize("raw", ["prod", "tap", "odd", "other"])
+def test_joined_handoffs_require_known_channel_epochs(raw):
+    op = JoinedRawEpoch(raw)
+    compile_quietly(op, f"joined_raw_{raw}")
+    expected = "no hazard found" if raw == "other" else "unverified"
+    assert op.checks().aliases == {
+        ("received", "sent"): expected,
+        ("reused", "released"): expected,
+        ("Y", "X"): expected,
+        ("Z", "X"): expected,
+        ("Z", "Y"): "potential hazard",
+    }, alias_section(op)
+
+
+class InitialCredit(Model):
+    """Two consumers write the same TMEM lanes under a single publication. The initial
+    producer acquire doesn't wait for either reader, even if a third consumer moves its end."""
+
+    def __init__(self, guarded: bool):
+        self.guarded = guarded
+        self.ch = Ring(1)
+        self.tmem_plan = TmemPlan().region("S", 32).alias("P", of="S", offset=0, cols=32)
+
+    @role(warps=0)
+    @cute.jit
+    def prod(self, ctx, *, ch: Producer):
+        if cutlass.const_expr(not self.guarded) or ctx.n > 0:
+            ch.acquire().commit()
+        return ch
+
+    @role(warps=1)
+    @cute.jit
+    def left(self, ctx, *, ch: Consumer, tmem: Tmem):
+        if cutlass.const_expr(not self.guarded) or ctx.n > 0:
+            with ch.consume():
+                tmem.access("S", write=True)
+        return ch
+
+    @role(warps=5)  # Same TMEM lanes as warp 1.
+    @cute.jit
+    def right(self, ctx, *, ch: Consumer, tmem: Tmem):
+        if cutlass.const_expr(not self.guarded) or ctx.n > 0:
+            with ch.consume():
+                tmem.access("P", write=True)
+        return ch
+
+    @role(warps=2)
+    @cute.jit
+    def third(self, ctx, *, ch: Consumer):
+        if cutlass.const_expr(not self.guarded) or ctx.n > 0:
+            ch.state.advance()
+            ch.wait().release()
+        return ch
+
+
+@pytest.mark.parametrize("guarded", [False, True])
+def test_initial_empty_stage_does_not_order_two_readers(guarded):
+    op = InitialCredit(guarded)
+    compile_quietly(op, "initial_credit")
+    assert op.checks().aliases[("P", "S")] == "potential hazard", alias_section(op)
 
 
 HAZARD, UNVERIFIED, SAFE = "potential hazard", "unverified", "no hazard found"

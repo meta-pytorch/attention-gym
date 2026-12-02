@@ -514,9 +514,9 @@ class _RawWithEnd(WarpSpecialized):
 
 
 class _RawInPersistent(WarpSpecialized):
-    def __init__(self):
+    def __init__(self, labels=None, *, user_init=False):
         self.work = WorkStream(schedule=StaticPersistent())
-        self.bars = Barriers(2, counts=[32, 1])
+        self.bars = Barriers(2, counts=None if user_init else [32, 1], labels=labels)
 
     @role(warps=0)
     @cute.jit
@@ -535,6 +535,18 @@ def test_raw_role_declarations():
     assert op.num_warps == 8  # padded to whole warpgroups
     assert "  4-7    side        200  all  raw\n" in text
     assert "  bars  2 mbarriers  layer-initialized [32, 1]  user-driven (unchecked)" in text
+
+
+@pytest.mark.parametrize("user_init", [False, True])
+def test_describe_labels_raw_slots_with_their_arrival_counts(user_init):
+    text = _RawInPersistent(labels=("readers_done", "tile_ready"), user_init=user_init).describe()
+    assert "user-driven (unchecked)" in text
+    assert "slot 0: readers_done" in text and "slot 1: tile_ready" in text
+    if user_init:
+        assert "user-initialized" in text and "(arrivals:" not in text
+    else:
+        assert "slot 0: readers_done (arrivals: 32)" in text
+        assert "slot 1: tile_ready (arrivals: 1)" in text
 
 
 class RawCountToy(WarpSpecialized):
@@ -633,12 +645,23 @@ def test_pair_mask_override_wins():
     [
         (lambda: _RawWithEnd().describe(), ProtocolError, "raw role prod: parameter ch is Prod"),
         (lambda: Barriers(2, counts=[1]), ValueError, "Barriers counts must be 2 positive ints"),
+        (lambda: Barriers(2, labels=("ready",)), ValueError, "2 non-empty single-line labels"),
+        (lambda: Barriers(1, labels=("row\nbreak",)), ValueError, "1 non-empty single-line"),
         (lambda: Ring(2, Threads, Threads, override={"x": 1}), ValueError, "unknown override"),
         (lambda: _Overrides(full_counts=[1, 2, 3]).describe(), ProtocolError, "2 positive cou"),
         (lambda: unchecked("tma", reason=" ").__enter__(), ValueError, "non-empty reason"),
         (lambda: unchecked("arrivals", reason="x").__enter__(), ValueError, "unknown check"),
     ],
-    ids=["raw_role_end", "barrier_counts", "override_key", "override_counts", "reason", "check"],
+    ids=[
+        "raw_role_end",
+        "barrier_counts",
+        "barrier_labels",
+        "multiline_label",
+        "override_key",
+        "override_counts",
+        "reason",
+        "check",
+    ],
 )
 def test_escape_hatch_declaration_errors(make, error, message):
     with pytest.raises(error, match=message):

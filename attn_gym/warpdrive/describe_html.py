@@ -22,8 +22,23 @@ import itertools
 import statistics
 from dataclasses import dataclass, field
 
-from attn_gym.warpdrive.channels import SIDES, Channel, Sharing, Tma, Umma, Warps
-from attn_gym.warpdrive.describe import _overrides, channel_barriers, is_pair, rank_label
+from attn_gym.warpdrive.channels import (
+    SIDES,
+    Channel,
+    RoundRobin,
+    Sharing,
+    Threads,
+    Tma,
+    Umma,
+    Warps,
+)
+from attn_gym.warpdrive.describe import (
+    _overrides,
+    channel_barriers,
+    is_pair,
+    named_rotation,
+    rank_label,
+)
 from attn_gym.warpdrive.describe_graph import (
     Graph,
     _warps,
@@ -351,9 +366,13 @@ def _chip_guide(ch, cluster, grouped: bool) -> dict[str, str]:
             said = [
                 f"{role}: {_signal_description(ch, side, m)}" for role, m in ch.consumer.items()
             ]
-            guide[heading] = " ".join(said) + " Every role must signal."
+            guide[heading] = " ".join(said)
+            if _joins(ch, side):
+                guide[heading] += " Every role must signal."
         else:
             guide[heading] = _signal_description(ch, side, ch.mechanisms(side)[0])
+        if note := named_rotation(ch, side):
+            guide[heading] += f" {note[0].upper()}{note[1:]}."
         if any(slot is not None for _, slot in ch.bound(side)):
             guide[heading] += " An instance bound to one slot signals only that slot."
     if ch.commit_fence:
@@ -382,7 +401,7 @@ def _side(ch, side: str, count: str) -> dict[str, str]:
         return {"by": "raw code", "color": "raw", "count": count}
     mechs = ch.mechanisms(side)
     if side == "consumer" and ch.per_role and not ch.counts_overridden(side):
-        named = [f"{role}: {_signal_name(ch, side, m)}" for role, m in ch.consumer.items()]
+        named = [f"{role}: {_signal_name(ch, side, m, role)}" for role, m in ch.consumer.items()]
         by = " · ".join(named)
     else:
         by = _signal_name(ch, side, mechs[0])
@@ -394,7 +413,7 @@ def _joins(ch, side: str) -> bool:
     return ch.sharing(side) is Sharing.JOIN
 
 
-def _signal_name(ch, side: str, mech) -> str:
+def _signal_name(ch, side: str, mech, role: str | None = None) -> str:
     if ch.counts_overridden(side):
         return "author-set count"
     if ch.named:
@@ -402,6 +421,13 @@ def _signal_name(ch, side: str, mech) -> str:
     if isinstance(mech, Tma):
         return "the scheduler, no TMA copy" if ch.internal else f"TMA {mech.tx_bytes:,} B per CTA"
     name = "UMMA commit" if mech is Umma else "one lane per warp" if mech is Warps else "threads"
+    sharing = ch.sharing(side)
+    if isinstance(sharing, RoundRobin):
+        if role is None:
+            return name + " of participating roles"
+        if role in sharing.roles:
+            return name + f" on turn {sharing.roles.index(role)} of {len(sharing.roles)}"
+        return name + " every epoch"
     return name + ("" if _joins(ch, side) else " of the epoch's owner")
 
 
@@ -427,6 +453,10 @@ def _signal_description(ch, side: str, mech) -> str:
         total = f"; {tx:,} B expected at the barrier" if tx and tx != mech.tx_bytes else ""
         return f"the TMA copies land ({mech.tx_bytes:,} B per CTA{total})."
     join = _joins(ch, side)
+    if isinstance(ch.sharing(side), RoundRobin) and mech in (Warps, Threads):
+        if mech is Warps:
+            return f"each participating {doing} warp is done. One elected lane per warp arrives."
+        return f"each participating {doing} thread arrives."
     if mech is Umma:
         said = f"the MMAs {doing} it finish. One elected lane issues tcgen05.commit."
     elif mech is Warps:
@@ -477,7 +507,7 @@ def _handoffs(boxes: dict[str, _Box], links: list[_Wire]) -> None:
             "waits": {"word": theirs.upper(), **handshake[theirs]},
             "signals": {
                 "word": mine.upper(),
-                "by": _signal_name(ch, side, ch.mechanism(side, bound[0][0])),
+                "by": _signal_name(ch, side, ch.mechanism(side, bound[0][0]), bound[0][0]),
                 "color": w.color,
                 "count": handshake[mine]["count"],
             },

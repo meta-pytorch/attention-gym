@@ -104,10 +104,27 @@ def test_static_slot_owners_and_round_robin_epochs():
     slots = Channel(2, ((("q0", 0), ("q1", 1)), (("p", None),)), fixed=True)
     ops = publish(slot=0) + publish(slot=1) + consume("q0", slot=0) + consume("q1", slot=1)
     assert analyze({"a": slots}, ops).verdict == "verified"
-    ring = channel(consumers=("q0", "q1"), turns=(2, 1))
+    ring = channel(consumers=("q0", "q1"), walks={"q0": (0, 2), "q1": (1, 2)})
     ring.stages = 2
     ops = publish() + publish(epoch=1) + consume("q0") + consume("q1", epoch=1)
     assert analyze({"a": ring}, ops).verdict == "verified"
+
+
+@pytest.mark.parametrize(
+    "joiner_epochs, verdict", [((0, 1), "verified"), ((0,), "error")], ids=["every", "missing"]
+)
+def test_named_rotation_joiner_takes_every_epoch(joiner_epochs, verdict):
+    """Rotating ``q0``/``q1`` take one epoch each; joiner ``j`` must release both before the
+    producer can refill a one-stage ring."""
+    ring = channel(consumers=("q0", "q1", "j"), walks={"q0": (0, 2), "q1": (1, 2)})
+    ops = publish() + consume("q0")
+    ops += consume("j") + publish(epoch=1) + consume("q1", epoch=1)
+    if 1 in joiner_epochs:
+        ops += consume("j", epoch=1)
+    result = analyze({"a": ring}, ops)
+    assert result.verdict == verdict
+    if verdict == "error":
+        assert "unbalanced epochs" in result.findings[0] and "'j'" in result.findings[0]
 
 
 @pytest.mark.parametrize("missing", ["acquire", "commit", "wait", "release"])
@@ -126,7 +143,8 @@ def test_both_graph_budgets_leave_unverified(monkeypatch, budget):
 
 
 def test_unknown_epoch_correspondence_and_ops_are_unverified():
-    a = channel(("p0", "p1"), ("q0", "q1"), turns=(2, 2))
+    walks = {"p0": (0, 2), "p1": (1, 2), "q0": (0, 2), "q1": (1, 2)}
+    a = channel(("p0", "p1"), ("q0", "q1"), walks=walks)
     a.stages = 2
     assert (
         analyze({"a": a}, publish("p1", epoch=1) + consume("q1", epoch=1)).verdict == "unverified"
@@ -164,6 +182,7 @@ def fixture_trace(events=(), peer_events=None, tma_verdict="verified", **changes
         mechanism=lambda *args: Threads,
         sharing=lambda *args: Sharing.JOIN,
         turns=lambda *args: 1,
+        epoch_walk=lambda side, ri: (0, 1),
     )
     chan.__dict__.update(changes)
     kernel = SimpleNamespace(

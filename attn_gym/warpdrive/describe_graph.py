@@ -24,6 +24,8 @@ from attn_gym.warpdrive.describe import (
     channel_scope,
     channel_signal,
     channel_storage,
+    named_rotation,
+    raw_barrier_details,
 )
 from attn_gym.warpdrive.scheduling import scheduler_role
 
@@ -241,7 +243,7 @@ def _channel_facts(kernel, name: str, ch) -> tuple[str, ...]:
         lines.append("exclusive consumers")
     for side in SIDES:
         if ch.turns(side) > 1:
-            lines.append(f"{side}s round-robin x{ch.turns(side)}")
+            lines.append(named_rotation(ch, side) or f"{side}s round-robin x{ch.turns(side)}")
     if ch.external is not None:
         lines.append(f"external {ch.external} (counts unverified)")
     scope = channel_scope(ch, cluster)
@@ -305,9 +307,9 @@ def _hubs(kernel, graph: Graph, roles: dict) -> None:
             for i, r in enumerate(ts.parties)
         ]
     for name, b in kernel._ws_raw_bars.items():
-        init = "user-initialized" if b.counts is None else f"layer-initialized {b.counts}"
+        init, slots = raw_barrier_details(b)
         users = [r.name for r in kernel._ws_roles if (name, Barriers) in r.params]
-        lines = [name, f"Barriers: {b.n} mbarriers, {init}", "user-driven (unchecked)"]
+        lines = [name, f"Barriers: {b.n} mbarriers, {init}", "user-driven (unchecked)", *slots]
         if not users:
             lines.append("roles reach it through barrier_ptr")
         hub = graph.add("barriers", name, lines, name)

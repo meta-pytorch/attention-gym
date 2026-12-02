@@ -11,7 +11,7 @@ import textwrap
 from dataclasses import dataclass
 from typing import Literal
 
-from attn_gym.warpdrive.channels import SIDES, Threads, Tma, Umma, Warps
+from attn_gym.warpdrive.channels import SIDES, Barriers, RoundRobin, Threads, Tma, Umma, Warps
 from attn_gym.warpdrive.fences import FenceStatus
 from attn_gym.warpdrive.protocol import FenceSkip, OptOut
 from attn_gym.warpdrive.scheduling import _tile_grid, scheduler_role
@@ -223,6 +223,17 @@ def channel_kind(ch) -> str:
     return f"Slots({ch.n})" if ch.fixed else f"Ring({ch.n})"
 
 
+def named_rotation(ch, side: str) -> str:
+    """The ordered group and any always-participating ends, or empty for other policies."""
+    sharing = ch.sharing(side)
+    if not isinstance(sharing, RoundRobin):
+        return ""
+    members = ", ".join(sharing.roles)
+    joined = [ri.name for ri, _ in ch.bound(side) if ch.epoch_walk(side, ri)[1] == 1]
+    note = f"{side} round-robin: {members} take turns in that order"
+    return note + (f"; every epoch also includes {', '.join(joined)}" if joined else "")
+
+
 def channel_signal(ch) -> str:
     return f"{_mech(ch.producer)} -> {_mech(ch.consumer)}"
 
@@ -337,7 +348,9 @@ def _channels(kernel) -> str:
                 )
             )
         for side in ("producer", "consumer"):
-            if ch.turns(side) > 1:
+            if note := named_rotation(ch, side):
+                details.append(("turns", note))
+            elif ch.turns(side) > 1:
                 details.append(
                     (
                         "turns",
@@ -425,13 +438,27 @@ def _turnstiles(kernel) -> str:
     return "\n".join(["Turnstiles", *_table(rows)])
 
 
+def raw_barrier_details(b: Barriers) -> tuple[str, list[str]]:
+    init = "user-initialized" if b.counts is None else "layer-initialized"
+    if b.labels is None:
+        if b.counts is not None:
+            init += f" {b.counts}"
+        return init, []
+    slots = []
+    for i, label in enumerate(b.labels):
+        count = "" if b.counts is None else f" (arrivals: {b.counts[i]})"
+        slots.append(f"slot {i}: {label}{count}")
+    return init, slots
+
+
 def _raw_barriers(kernel) -> str:
     if not kernel._ws_raw_bars:
         return ""
     rows = []
     for name, b in kernel._ws_raw_bars.items():
-        init = "user-initialized" if b.counts is None else f"layer-initialized {b.counts}"
+        init, slots = raw_barrier_details(b)
         rows.append([name, f"{b.n} mbarriers", init, "user-driven (unchecked)"])
+        rows.extend(["", "", slot, ""] for slot in slots)
     return "\n".join(["Raw barriers", *_table(rows)])
 
 
