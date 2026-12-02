@@ -116,7 +116,7 @@ performance:
 - Put kernel choices (`backend`, `schedule`, `autotune`, `bwd_recompute_p`, `batch_invariant`,
   short-convolution schedule configs) in the operation's typed `kernel_options` dict, not keyword
   arguments: `attn_gym/types.py`, `attn_gym/linear/types.py`,
-  `attn_gym/linear/short_conv/cute.py`. Every implementation must reject unknown keys and wrongly
+  `attn_gym/linear/short_conv/types.py`. Every implementation must reject unknown keys and wrongly
   typed values through `validate_kernel_options` (`attn_gym/types.py`), with a `KernelOptionSpec`
   beside the options' `TypedDict`; `impl="reference"` then ignores the options, so one dict
   serves both.
