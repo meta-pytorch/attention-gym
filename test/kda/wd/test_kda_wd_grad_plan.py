@@ -298,6 +298,7 @@ def test_entry_states_are_the_forward_states(pool, dtype, value, monkeypatch) ->
                 *(t[prefix] for t in (q, k, v, gate, beta)),
                 torch.tensor([0, stop - start], dtype=torch.int32, device="cuda"),
                 initial_state=state[seq : seq + 1].clone(),
+                batch_invariant=True,  # the reference is an uncut scan of this prefix
                 **options,
             )
             assert torch.equal(bits(entry[slot]), bits(want[0])), (seq, slot)
