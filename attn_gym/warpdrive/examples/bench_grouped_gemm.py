@@ -1,4 +1,4 @@
-"""Compare grouped GEMM backends with CUDA graphs on skewed MoE routing.
+"""Compare grouped GEMM backends with CUDA graphs on skewed or sparse MoE routing.
 
 Baselines: ``torch._grouped_mm``, ``F.grouped_mm``, per-group ``torch.mm``, Inductor's Triton
 grouped GEMM template and FlexGEMM's QUACK backend.
@@ -165,10 +165,10 @@ def variants_for(a, b, offsets, labels: list[str]) -> dict:
     return calls
 
 
-def run_shape(groups, tokens, n, k, labels, samples, rounds) -> dict:
+def run_shape(sizes: list[int], n, k, labels, samples, rounds) -> dict:
     torch._dynamo.reset()  # each shape recompiles the static-shape variants; stay under the limit
     torch.manual_seed(0)
-    sizes = skewed_sizes(groups, tokens)
+    groups, tokens = len(sizes), sum(sizes)
     offsets = torch.tensor(sizes, device="cuda").cumsum(0).to(torch.int32)
     a = torch.randn(tokens, k, device="cuda", dtype=torch.bfloat16)
     b = torch.randn(groups, n, k, device="cuda", dtype=torch.bfloat16) / k**0.5
@@ -224,7 +224,11 @@ def run_shape(groups, tokens, n, k, labels, samples, rounds) -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--shape", type=int, nargs="*", choices=range(len(SHAPES)))
+    workload = parser.add_mutually_exclusive_group()
+    workload.add_argument("--shape", type=int, nargs="*", choices=range(len(SHAPES)))
+    workload.add_argument(
+        "--sparse-decode", action="store_true", help="route 32 rows uniformly across 256 experts"
+    )
     parser.add_argument(
         "--variants",
         nargs="+",
@@ -238,8 +242,13 @@ def main() -> None:
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     sys.argv = sys.argv[:1]  # Keep application flags out of CuTeDSL's diagnostic parser.
-    shapes = SHAPES if not args.shape else [SHAPES[i] for i in args.shape]
-    results = [run_shape(*shape, args.variants, args.samples, args.rounds) for shape in shapes]
+    if args.sparse_decode:
+        experts = torch.randint(256, (32,), generator=torch.Generator().manual_seed(0))
+        cases = [(experts.bincount(minlength=256).tolist(), 256, 128)]
+    else:
+        shapes = SHAPES if not args.shape else [SHAPES[i] for i in args.shape]
+        cases = [(skewed_sizes(g, m), n, k) for g, m, n, k in shapes]
+    results = [run_shape(*case, args.variants, args.samples, args.rounds) for case in cases]
     if args.output is not None:
         args.output.write_text(
             json.dumps({"gpu": torch.cuda.get_device_name(), "results": results}, indent=2)

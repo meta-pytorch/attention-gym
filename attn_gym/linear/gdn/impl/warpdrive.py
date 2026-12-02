@@ -36,11 +36,33 @@ def validate_warpdrive_constraints(q: Tensor, k: Tensor, value: Tensor) -> None:
         raise TypeError("q, k, and value must share dtype float16 or bfloat16")
 
 
+def packed_backward(
+    operands: tuple[Tensor, ...],
+    cu_seqlens: Tensor,
+    initial_state: Tensor | None,
+    d_final_state: Tensor | None,
+    *,
+    scale: float,
+    batch_invariant: bool,
+    split: bool = False,
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor | None]:
+    """Return the five token gradients and the optional entry-state gradient."""
+    if initial_state is None:
+        grads = chunk_gdn_warpdrive_packed_bwd_op(
+            *operands, cu_seqlens, split, scale, batch_invariant, d_final_state
+        )
+        return (*grads, None)
+    return chunk_gdn_warpdrive_packed_bwd_with_state_op(
+        *operands, initial_state, d_final_state, cu_seqlens, scale, batch_invariant
+    )
+
+
 class ChunkGdnWarpdrivePacked(torch.autograd.Function):
     """Attach autograd to packed scalar-GDN warpdrive calls with optional recurrent state.
 
     Forward and backward normally choose their own plans from the packed shape. When forward
-    sets ``batch_invariant``, both run unchained.
+    sets ``batch_invariant``, both run unchained. An absent initial state is an implicit zero,
+    independent of whether the caller requests or differentiates the final state.
     """
 
     @staticmethod
@@ -59,44 +81,24 @@ class ChunkGdnWarpdrivePacked(torch.autograd.Function):
         split_forward: bool,
         batch_invariant: bool,
     ) -> Tensor | tuple[Tensor, Tensor]:
-        ctx.has_initial_state = initial_state is not None
         ctx.scale = scale
         ctx.split_backward = split_backward
         ctx.batch_invariant = batch_invariant
-        if initial_state is None:
+        if output_final_state:
+            output, final_state = chunk_gdn_warpdrive_packed_fwd_with_state_op(
+                q, k, value, gate, beta, initial_state, cu_seqlens, scale, batch_invariant
+            )
+        elif initial_state is None:
             output = chunk_gdn_warpdrive_packed_fwd_op(
                 q, k, value, gate, beta, cu_seqlens, split_forward, scale, batch_invariant
             )
-            ctx.save_for_backward(q, k, value, gate, beta, cu_seqlens)
-        elif output_final_state:
-            output, final_state = chunk_gdn_warpdrive_packed_fwd_with_state_op(
-                q,
-                k,
-                value,
-                gate,
-                beta,
-                initial_state,
-                cu_seqlens,
-                scale,
-                batch_invariant,
-            )
-            ctx.save_for_backward(q, k, value, gate, beta, initial_state, cu_seqlens)
         else:
             output = chunk_gdn_warpdrive_packed_fwd_with_initial_state_op(
-                q,
-                k,
-                value,
-                gate,
-                beta,
-                initial_state,
-                cu_seqlens,
-                scale,
-                batch_invariant,
+                q, k, value, gate, beta, initial_state, cu_seqlens, scale, batch_invariant
             )
-            ctx.save_for_backward(q, k, value, gate, beta, initial_state, cu_seqlens)
+        ctx.save_for_backward(q, k, value, gate, beta, initial_state, cu_seqlens)
         ctx.set_materialize_grads(False)
         if output_final_state:
-            assert initial_state is not None
             return output, final_state
         return output
 
@@ -107,39 +109,19 @@ class ChunkGdnWarpdrivePacked(torch.autograd.Function):
         d_output: Tensor | None,
         d_final_state: Tensor | None = None,
     ) -> tuple[Tensor | None, ...]:
-        if not ctx.has_initial_state:
-            q, k, value, gate, beta, cu_seqlens = ctx.saved_tensors
-            gradients = chunk_gdn_warpdrive_packed_bwd_op(
-                q,
-                k,
-                value,
-                gate,
-                beta,
-                torch.zeros_like(value) if d_output is None else d_output,
-                cu_seqlens,
-                ctx.split_backward,
-                ctx.scale,
-                ctx.batch_invariant,
-            )
-            return *gradients, *(None,) * 7
-
         q, k, value, gate, beta, initial_state, cu_seqlens = ctx.saved_tensors
-        return (
-            *chunk_gdn_warpdrive_packed_bwd_with_state_op(
-                q,
-                k,
-                value,
-                gate,
-                beta,
-                torch.zeros_like(value) if d_output is None else d_output,
-                initial_state,
-                d_final_state,
-                cu_seqlens,
-                ctx.scale,
-                ctx.batch_invariant,
-            ),
-            *(None,) * 6,
+        if d_output is None:
+            d_output = torch.zeros_like(value)
+        gradients = packed_backward(
+            (q, k, value, gate, beta, d_output),
+            cu_seqlens,
+            initial_state,
+            d_final_state,
+            scale=ctx.scale,
+            batch_invariant=ctx.batch_invariant,
+            split=ctx.split_backward,
         )
+        return *gradients, *(None,) * 6
 
 
 def chunk_forward(
@@ -176,16 +158,6 @@ def chunk_forward(
         cu_seqlens, q, k, value, gate, beta = pack_dense_batch(q, k, value, gate, beta)
     elif batch != 1:
         raise ValueError("packed cu_seqlens require q to have batch size one")
-
-    if initial_state is None and output_final_state:
-        initial_state = torch.zeros(
-            cu_seqlens.shape[0] - 1,
-            value.shape[2],
-            value.shape[3],
-            q.shape[3],
-            dtype=torch.float32,
-            device=q.device,
-        )
 
     result = ChunkGdnWarpdrivePacked.apply(
         q,
@@ -257,4 +229,9 @@ def paged_chunk_forward(
     return output.reshape(output_shape)
 
 
-__all__ = ["chunk_forward", "paged_chunk_forward", "validate_warpdrive_constraints"]
+__all__ = [
+    "chunk_forward",
+    "packed_backward",
+    "paged_chunk_forward",
+    "validate_warpdrive_constraints",
+]

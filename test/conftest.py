@@ -121,6 +121,12 @@ def requires_blackwell() -> None:
 
 
 @pytest.fixture
+def native_paged_indexer_target(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Let paged scorer dispatch and compilation use the query device's native ISA."""
+    monkeypatch.delenv("CUTE_DSL_ARCH", raising=False)
+
+
+@pytest.fixture
 def fp32_bf16_matmul_reductions() -> Iterator[None]:
     """Match bf16-input kernels that accumulate in fp32 before rounding their output."""
     matmul = torch.backends.cuda.matmul

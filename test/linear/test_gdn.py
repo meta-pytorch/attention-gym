@@ -5,6 +5,7 @@ import torch.nn.functional as F
 from attn_gym.linear import Impl
 from attn_gym.linear import chunk_gdn as _chunk_gdn
 from attn_gym.linear import recurrent_gdn as _recurrent_gdn
+from attn_gym.linear._delta_rule.span import pack_dense_batch
 from attn_gym.linear._delta_rule.validation import validate_paged_state
 from attn_gym.testing import cumulative_sequence_offsets
 
@@ -66,6 +67,16 @@ def test_chunk_matches_recurrent(sequence, use_initial_state):
         None,
         torch.arange(inputs[0].shape[0], dtype=torch.int32),
     )
+
+
+def test_dense_packed_offsets_fit_int32() -> None:
+    # Expanded inputs exercise the endpoint without allocating their logical token count.
+    limit = torch.iinfo(torch.int32).max
+    scalar = torch.zeros(1)
+    offsets, _ = pack_dense_batch(scalar.expand(1, limit))
+    assert offsets.tolist() == [0, limit]
+    with pytest.raises(ValueError, match="fit int32"):
+        pack_dense_batch(scalar.expand(2, limit // 2 + 1))
 
 
 def test_segmented_recurrent_execution_matches_full_sequence():

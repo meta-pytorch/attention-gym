@@ -46,6 +46,7 @@ Replies are sequences of ``<|message_model|><|content_X|>...<|end_message|>`` pa
 parts between ``[thinking]`` markers and keeps both for the next turn's history.
 """
 
+import json
 import re
 from dataclasses import replace
 from pathlib import Path
@@ -79,8 +80,10 @@ __all__ = ["DEFAULT_BACKEND", "OPTIONS", "check_options", "checkpoint_dir", "loa
 
 DEFAULT_EFFORT = "low"
 EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+# A reply part: its author (a tool call's names the tool), kind (thinking, text, invoke_tool_json)
+# and body, closed by <|end_message|> or still streaming.
 PART = re.compile(
-    r"(?:<\|message_model\|>)?<\|content_(thinking|text)\|>(.*?)(<\|end_message\|>|$)", re.DOTALL
+    r"(?:<\|message_model\|>([^<]*))?<\|content_(\w+)\|>(.*?)(<\|end_message\|>|$)", re.DOTALL
 )
 
 
@@ -300,13 +303,14 @@ BACKENDS = {
     "megakernel-spec-bf16": MegakernelSpecBf16,
 }
 DEFAULT_BACKEND = "megakernel"
-OPTIONS = frozenset({"reasoning_effort", "verify_tokens", "loops"})
+OPTIONS = frozenset({"reasoning_effort", "verify_tokens", "loops", "adapter"})
 
 
 def reply_parts(text: str) -> list[tuple[str, str, bool]]:
     """``(kind, text, closed)`` parts of a reply decoded with its special tokens, kind
     ``thinking`` or ``text``; only the last part may be unclosed (still streaming)."""
-    return [(match[1], match[2], bool(match[3])) for match in PART.finditer(text)]
+    parts = [(match[2], match[3], bool(match[4])) for match in PART.finditer(text)]
+    return [part for part in parts if part[0] in ("thinking", "text")]
 
 
 def assistant_message(text: str) -> dict:
@@ -322,6 +326,44 @@ def assistant_message(text: str) -> dict:
     return message
 
 
+# A LoRA tensor of the language model's attention projections in a PEFT adapter.
+LORA_A = re.compile(
+    r"language_model\.layers\.(\d+)\.self_attn\.([qkvo])_proj\.linear\.lora_A\.weight$"
+)
+
+
+@torch.no_grad()
+def merge_lora(weights, adapter: str | Path):
+    """Merge a PEFT LoRA adapter of the attention projections (q, k, v, o: the checkpoint's
+    ``wq``, ``wk``, ``wv``, ``wo``, as transformers names them) into ``weights`` in place, in
+    fp32 and rounded to the weights' bf16. ``adapter`` is a Hub repo or a directory; an adapter
+    with other target modules, rsLoRA, DoRA or a rank pattern is rejected."""
+    from huggingface_hub import snapshot_download
+    from safetensors import safe_open
+
+    path = Path(adapter)
+    if not path.is_dir():
+        path = Path(snapshot_download(str(adapter), allow_patterns=["adapter_*"]))
+    config = json.loads((path / "adapter_config.json").read_text())
+    if config.get("use_rslora") or config.get("use_dora") or config.get("rank_pattern"):
+        raise ValueError(f"{adapter}: only plain LoRA adapters merge")
+    scale = config["lora_alpha"] / config["r"]
+    merged = 0
+    with safe_open(str(path / "adapter_model.safetensors"), "pt", device="cuda") as f:
+        for name in f.keys():  # noqa: SIM118 (safe_open is not a dict)
+            if not (match := LORA_A.search(name)):
+                if "lora_B" not in name:
+                    raise ValueError(f"{adapter}: {name} adapts a module the megakernel lacks")
+                continue
+            a = f.get_tensor(name).float()
+            b = f.get_tensor(name.replace("lora_A", "lora_B")).float()
+            weight = getattr(weights.layers[int(match[1])], f"w{match[2]}")
+            weight.copy_(weight.float().addmm_(b, a, alpha=scale))
+            merged += 1
+    if merged != 4 * len(weights.layers):
+        raise ValueError(f"{adapter}: merged {merged} projections, expected q, k, v, o per layer")
+
+
 class InklingChatModel:
     def __init__(self, checkpoint: Path, options: ChatOptions):
         from transformers import AutoTokenizer
@@ -330,6 +372,8 @@ class InklingChatModel:
         backend = BACKENDS[options.backend]
         load = quant.load_quantized_inkling_weights if backend.quantized else load_inkling_weights
         self.weights = load(checkpoint)
+        if options.adapter is not None:
+            merge_lora(self.weights, options.adapter)
         if options.loops is not None:
             check_loops(options)
             self.weights = replace(

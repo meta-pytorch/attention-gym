@@ -322,6 +322,76 @@ def test_triton_forward_half_precision(dtype):
     torch.testing.assert_close(actual, expected, atol=5e-2, rtol=5e-2)
 
 
+def test_triton_rejects_unlaunchable_head_count():
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    with FakeTensorMode():
+        query = torch.empty(1, 65536, 1, 16, device="cuda", dtype=torch.float16)
+        kv = torch.empty_like(query[:, :1])
+        ids = torch.zeros(1, 1, 1, device="cuda", dtype=torch.int32)
+        with pytest.raises(ValueError, match="at most 65535 query heads"):
+            gather_attn(
+                query, None, kv, ids, sliding_window_size=0, kernel_options={"backend": "triton"}
+            )
+
+
+@pytest.mark.parametrize("local", [False, True])
+def test_triton_sink_preserves_fp16_score_gradients(local):
+    _skip_no_cuda()
+    # The last query scores both signed keys at zero. Their values cancel exactly, so
+    # dS is +/-8P and underflows FP16, but dS*K and dS*Q are representable.
+    q = torch.zeros(1, 1, 2, 16, device="cuda", dtype=torch.float16)
+    q[0, 0, 1, 0] = 8
+    kv = torch.zeros_like(q)
+    kv[0, 0, :, 1] = torch.tensor([8, -8], device=q.device, dtype=q.dtype)
+    q.requires_grad_()
+    kv.requires_grad_()
+    ids = torch.tensor([[[-1, -1], [0, 1]]], device=q.device, dtype=torch.int32)
+    sink = torch.tensor([20.0], device=q.device, requires_grad=True)
+    out = gather_attn(
+        q,
+        kv if local else None,
+        kv,
+        ids[..., :0] if local else ids,
+        sink,
+        sliding_window_size=2 if local else 0,
+        scale=1,
+        kernel_options={"backend": "triton", "autotune": False},
+    )
+    grad = torch.zeros_like(out)
+    grad[0, 0, 1, 1] = 1
+    dq, dkv, dsink = torch.autograd.grad(out, (q, kv, sink), grad)
+    p = 1 / (math.exp(20) + 2)
+    expected_dq = torch.zeros_like(q)
+    expected_dq[0, 0, 1, 1] = 128 * p
+    expected_dkv = torch.zeros_like(kv)
+    expected_dkv[0, 0, :, 0] = torch.tensor([64 * p, -64 * p], device=q.device, dtype=q.dtype)
+    assert torch.equal(dq, expected_dq)
+    assert torch.equal(dkv, expected_dkv)
+    assert torch.count_nonzero(dsink) == 0
+
+
+@pytest.mark.parametrize("local", [False, True])
+def test_triton_shared_fp16_kv_rounds_after_heads(local):
+    _skip_no_cuda()
+    q = torch.zeros(1, 2, 1, 16, device="cuda", dtype=torch.float16)
+    kv = torch.zeros_like(q[:, :1], requires_grad=True)
+    ids = torch.zeros(1, 1, 0 if local else 1, device=q.device, dtype=torch.int32)
+    sink = torch.full((2,), 20.0, device=q.device)
+    out = gather_attn(
+        q,
+        kv if local else None,
+        kv,
+        ids,
+        sink,
+        sliding_window_size=int(local),
+        kernel_options={"backend": "triton", "autotune": False},
+    )
+    (dkv,) = torch.autograd.grad(out, kv, torch.full_like(out, 12))
+    # Each head's 12P rounds to zero. Their sum rounds to the smallest FP16 subnormal.
+    assert torch.equal(dkv, torch.full_like(kv, 24 / (math.exp(20) + 1)))
+
+
 def test_triton_larger_sequence():
     """Triton handles larger sequence lengths correctly."""
     _skip_no_cuda()
@@ -596,6 +666,128 @@ def test_triton_fp32_row_reductions(heads, head_dim, share_kv):
     assert_sink_gradient_fp32(
         inputs["attention_sink"], aux.lse, output, grad_output, inputs["attention_sink"].grad
     )
+
+
+@pytest.mark.parametrize("batch_invariant", [False, True])
+def test_triton_gather_large_batch(batch_invariant):
+    _skip_no_cuda()
+    batch = 65536
+    query = torch.zeros(batch, 1, 1, 16, device="cuda", dtype=torch.float16)
+    kv = torch.ones_like(query, requires_grad=True)
+    indices = torch.zeros(batch, 1, 1, device="cuda", dtype=torch.int32)
+    sink = query.new_zeros(1, requires_grad=True)
+    actual = gather_attn(
+        query,
+        None,
+        kv,
+        indices,
+        sink,
+        sliding_window_size=0,
+        kernel_options={
+            "backend": "triton",
+            "autotune": False,
+            "batch_invariant": batch_invariant,
+        },
+    )
+    assert torch.equal(actual, 0.5 * kv)
+    # dSink = -0.25 * sum_d(dO) per row: the two slab partials (-65535, +65536)
+    # overflow FP16 individually but cancel to exactly one.
+    grad = torch.full_like(actual, 0.25)
+    grad[-1].fill_(-16384)
+    dkv, dsink = torch.autograd.grad(actual, (kv, sink), grad)
+    assert torch.equal(dkv, 0.5 * grad)
+    assert dsink.item() == 1
+
+
+@pytest.mark.parametrize("batch_invariant", [False, True])
+@pytest.mark.parametrize("pool", ["sparse", "local", "strided-local"])
+def test_triton_dominant_sink_preserves_fp16_gradient(pool, batch_invariant):
+    _skip_no_cuda()
+    local = pool != "sparse"
+    query = torch.zeros(1, 1, 1, 16, device="cuda", dtype=torch.float16, requires_grad=True)
+    stride = 2 if pool == "strided-local" else 1
+    kv = query.new_zeros(1, 1, 1, 16 * stride)[..., ::stride].requires_grad_()
+    ids = torch.zeros(1, 1, 0 if local else 1, device=query.device, dtype=torch.int32)
+    sink = torch.tensor([20.0], device=query.device, requires_grad=True)
+    actual = gather_attn(
+        query,
+        kv if local else None,
+        kv,
+        ids,
+        sink,
+        sliding_window_size=int(local),
+        kernel_options={
+            "backend": "triton",
+            "autotune": False,
+            "batch_invariant": batch_invariant,
+        },
+    )
+    dq, dkv, dsink = torch.autograd.grad(actual, (query, kv, sink), torch.full_like(actual, 65504))
+    # The key probability underflows FP16, but its product with dO is representable.
+    expected = (65504 * torch.sigmoid(-sink.detach().double())).half()
+    assert torch.equal(dkv, expected.expand_as(dkv))
+    assert torch.count_nonzero(dq) == 0
+    assert torch.count_nonzero(dsink) == 0
+
+
+@pytest.mark.parametrize("batch_invariant", [False, True])
+@pytest.mark.parametrize("same_pool", [True, False], ids=["one-leaf", "distinct-leaves"])
+def test_triton_fp16_same_pool_combines_local_and_sparse_gradients(same_pool, batch_invariant):
+    _skip_no_cuda()
+    query = torch.zeros(1, 1, 5, 16, device="cuda", dtype=torch.float16)
+    kv = torch.zeros_like(query, requires_grad=True)
+    local = kv if same_pool else kv.detach().requires_grad_()
+    indices = torch.full((1, 5, 2), -1, device=query.device, dtype=torch.int32)
+    indices[:, 2:] = 0
+    out = gather_attn(
+        query,
+        local,
+        kv,
+        indices,
+        sliding_window_size=2,
+        kernel_options={
+            "backend": "triton",
+            "autotune": False,
+            "batch_invariant": batch_invariant,
+        },
+    )
+    grad = torch.full_like(out, 65504)
+    grad[:, :, 2:] *= -1
+    # Row 0 gets +65504 * (1 + 1/2) locally and -65504 * (3 * 2/4) sparsely.
+    if same_pool:
+        (dkv,) = torch.autograd.grad(out, kv, grad)
+        expected = kv.new_tensor([0, 16376, -32752, -32752, -16376]).view(1, 1, 5, 1)
+        torch.testing.assert_close(dkv, expected.expand_as(dkv), rtol=0, atol=0)
+    else:
+        dl, ds = torch.autograd.grad(out, (local, kv), grad)
+        assert dl[:, :, 0].isposinf().all() and ds[:, :, 0].isneginf().all()
+
+
+@pytest.mark.parametrize(
+    "heads,kv_heads,dim,tokens,width",
+    [(128, 1, 512, 1, 131072), (256, 2, 64, 1, 65536), (16, 1, 16, 65537, 1)],
+    ids=["wide-shared", "wide-grouped", "long-query"],
+)
+def test_triton_atomic_sparse_gradient_large_grid(heads, kv_heads, dim, tokens, width):
+    _skip_no_cuda()
+    major = torch.cuda.get_device_capability()[0]
+    if major < 8 or (kv_heads != 1 and major != 10):
+        pytest.skip("requires the shared or SM100-family grouped BF16 backward")
+    query = torch.zeros(1, heads, tokens, dim, device="cuda", dtype=torch.bfloat16)
+    kv = query.new_ones(1, kv_heads, 1, dim, requires_grad=True)
+    indices = torch.full((1, tokens, width), -1, device=query.device, dtype=torch.int32)
+    indices[:, -1, -1] = 0
+    out = gather_attn(
+        query,
+        None,
+        kv,
+        indices,
+        sliding_window_size=0,
+        kernel_options={"backend": "triton", "autotune": False},
+    )
+    (dkv,) = torch.autograd.grad(out, kv, torch.ones_like(out))
+    # Only the last query's last selection tile contains a key. Each head owes it one.
+    torch.testing.assert_close(dkv, torch.full_like(kv, heads // kv_heads), rtol=0, atol=0)
 
 
 def test_triton_deterministic_sink_gradient():

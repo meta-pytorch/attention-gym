@@ -106,6 +106,10 @@ V reuses the root allocation from its first byte, with V's dtype, swizzle and la
 It adds no storage, must fit, and cannot require stricter alignment. Allocation checks
 static byte sizes, not dynamic ones. Multiple channels can bind a buffer without reallocating.
 
+The alias checker can separate rotating roles by their stages only when the stage spans are
+known in *physical bytes*. If a pointer swizzle could move an address into a neighboring stage,
+the outer-layout stride alone cannot establish that the stages are disjoint.
+
 **Sharing bytes does not order accesses.** Keep K reads separate from V writes through
 channel epochs. Ordinary ring reuse is not enough when different stages overlap:
 

@@ -23,8 +23,9 @@ it does not recover execution state from Python frames.
 Channels support these handoffs (``channels.py``):
 
 * ``consumer_sharing=Sharing.ROUND_ROBIN`` or ``producer_sharing=Sharing.ROUND_ROBIN`` lets
-  instances of one role take a side's epochs in turn. ``Sharing.EXCLUSIVE`` gives one
-  consumer role ownership per epoch; the others ``skip()`` it.
+  instances of one role take a side's epochs in turn. ``RoundRobin("a", "b")`` alternates
+  the named roles; other participants on that side join every epoch. ``Sharing.EXCLUSIVE``
+  gives one consumer role ownership per epoch; the others ``skip()`` it.
 * ``Channel(external="consumer", override=...)`` leaves one side to raw code.
 * ``sync="named"`` uses CTA named barriers for Threads-to-Threads handoffs.
 * ``try_wait()``/``try_acquire()`` probe readiness; ``wait``/``acquire(token=...)`` skip the
@@ -110,6 +111,7 @@ _EXPORTS = {
         "Handle",
         "Preview",
         "Ring",
+        "RoundRobin",
         "Sharing",
         "Slots",
         "Span",
@@ -193,6 +195,7 @@ __all__ = [
     "Readiness",
     "Ring",
     "RoleConfig",
+    "RoundRobin",
     "Sharing",
     "SingleCta",
     "Slots",

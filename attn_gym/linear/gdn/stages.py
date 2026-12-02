@@ -50,10 +50,8 @@ from attn_gym.linear.gdn.impl.chunk import (
     reject_int64_offsets,
     resolve_backward_metadata,
 )
-from attn_gym.linear.gdn.impl.warpdrive import validate_warpdrive_constraints
+from attn_gym.linear.gdn.impl.warpdrive import packed_backward, validate_warpdrive_constraints
 from attn_gym.linear.gdn.impl.warpdrive_ops import (
-    chunk_gdn_warpdrive_packed_bwd_op,
-    chunk_gdn_warpdrive_packed_bwd_with_state_op,
     chunk_gdn_warpdrive_packed_fwd_op,
     chunk_gdn_warpdrive_packed_fwd_with_initial_state_op,
     chunk_gdn_warpdrive_packed_fwd_with_state_op,
@@ -121,13 +119,6 @@ class ChunkGDNWarpdriveInvariantSaved(ChunkGDNWarpdriveSaved):
 
     __slots__ = ()
     batch_invariant = True
-
-
-def _zero_states(saved: ChunkGDNWarpdriveSaved) -> torch.Tensor:
-    """FP32 ``[N, HV, V, K]`` zeros, one per packed sequence."""
-    q, v = saved.q, saved.v
-    sequences = saved.cu_seqlens.shape[0] - 1
-    return q.new_zeros(sequences, v.shape[2], v.shape[-1], q.shape[-1], dtype=torch.float32)
 
 
 def _normalize_warpdrive_state(state: torch.Tensor | None) -> torch.Tensor | None:
@@ -263,8 +254,6 @@ class ChunkGDNWarpdrivePrepared:
             return chunk_gdn_warpdrive_packed_fwd_op(
                 *inputs, saved.cu_seqlens, False, self.scale, self.batch_invariant
             ), None
-        if initial_state is None:
-            initial_state = _zero_states(saved)
         state = _normalize_warpdrive_state(initial_state)
         args = (*inputs, state, saved.cu_seqlens, self.scale, self.batch_invariant)
         if output_final_state:
@@ -485,12 +474,12 @@ class ChunkGDNWarpdriveBackward:
         Returns ``(dq, dk, dv, dgate, dbeta, d_initial_state)``; the last is ``None`` when the
         forward ran without an entry state. An absent ``d_final_state`` skips the cotangent load
         and gives the token gradients of an explicit zero. Dispatches as the public warpdrive
-        ``chunk_gdn`` backward does: without an entry state or a state cotangent it runs the
-        no-state kernel (the public op's when its forward returned no final state), otherwise the
-        stateful one, from a zero entry state if the forward had none.
+        ``chunk_gdn`` backward does: the no-entry-state path accepts an exit cotangent without
+        computing an entry-state gradient.
         """
         saved = self.saved
         operands = (saved.q, saved.k, saved.v, saved.gate, saved.beta, self.d_output)
+        d_final_state = _normalize_warpdrive_state(d_final_state)
         if self.pieces is not None:
             from attn_gym.linear._delta_rule.warpdrive.drivers import staged
 
@@ -499,25 +488,18 @@ class ChunkGDNWarpdriveBackward:
                 saved.cu_seqlens,
                 self.pieces,
                 scale=self.scale,
-                d_final_state=_normalize_warpdrive_state(d_final_state),
+                d_final_state=d_final_state,
                 d_initial_state=self.initial_state is not None,
             )
             return (*(grad.unsqueeze(0) for grad in grads), d_initial_state)
-        if self.initial_state is None and d_final_state is None:
-            grads = chunk_gdn_warpdrive_packed_bwd_op(
-                *operands, saved.cu_seqlens, False, self.scale, self.batch_invariant
-            )
-            return (*grads, None)
-        initial_state = _zero_states(saved) if self.initial_state is None else self.initial_state
-        *grads, d_initial_state = chunk_gdn_warpdrive_packed_bwd_with_state_op(
-            *operands,
-            initial_state,
-            _normalize_warpdrive_state(d_final_state),
+        return packed_backward(
+            operands,
             saved.cu_seqlens,
-            self.scale,
-            self.batch_invariant,
+            self.initial_state,
+            d_final_state,
+            scale=self.scale,
+            batch_invariant=self.batch_invariant,
         )
-        return (*grads, None if self.initial_state is None else d_initial_state)
 
 
 def chunk_gdn_prepare_backward(

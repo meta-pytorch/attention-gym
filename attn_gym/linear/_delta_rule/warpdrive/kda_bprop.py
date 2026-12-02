@@ -148,7 +148,6 @@ from .kda_common import (
     lds_v4,
     lds_v4_f32,
     load_rows,
-    mask_pair,
     mma_decay_16x16,
     operand_dtypes,
     precision_suffix,
@@ -845,8 +844,6 @@ class KdaBprop(WarpSpecialized):
                         tsig,
                         n,
                         chunk,
-                        chunk_start,
-                        seqlen,
                         lane,
                         warp,
                         channel,
@@ -871,8 +868,6 @@ class KdaBprop(WarpSpecialized):
         tsig,
         n,
         chunk,
-        chunk_start,
-        seqlen,
         lane,
         warp,
         channel,
@@ -884,7 +879,6 @@ class KdaBprop(WarpSpecialized):
         d_k, d_v = self.d_k, self.d_v
         dk_halves = d_k // 64
         channel_rows = d_k // 4
-        valid = seqlen - chunk_start
         rh = raw.wait(skip_fence="after", reason=AFTER_FENCE_COVERED)
         s_q = params.s_q + rh.index * (d_k * B_T * 2)
         s_k = params.s_k + rh.index * (d_k * B_T * 2)
@@ -905,8 +899,8 @@ class KdaBprop(WarpSpecialized):
                 g1 = lds_f32(
                     s_ex + 4 * (f32_seg * (B_T * 32) + row1 * 32 + swz128(row1, f32_dim, 4))
                 )
-                g0 = g0 * Float32(LOG2_E) if chunk_start + row0 < seqlen else Float32(0.0)
-                g1 = g1 * Float32(LOG2_E) if chunk_start + row1 < seqlen else Float32(0.0)
+                g0 = g0 * Float32(LOG2_E)
+                g1 = g1 * Float32(LOG2_E)
                 p0, pair_sum = fadd2(prefix, g0, g0, g1)
                 p1 = prefix + pair_sum
                 e0 = cute.math.exp2(p0, fastmath=self.fastmath)
@@ -938,7 +932,7 @@ class KdaBprop(WarpSpecialized):
                     s_ex + 2 * (raw_seg * (B_T * 64) + row * 64 + swz128(row, raw_col)),
                     self.gate_dtype,
                 )
-                graw[row] = g * Float32(LOG2_E) if chunk_start + row < seqlen else Float32(0.0)
+                graw[row] = g * Float32(LOG2_E)
             # Every raw gate is read before the exchange stores.
             self.cg0_sync.sync(aligned=True, skip_fence="both", reason=BOTH_FENCES_COVERED)
             for pair in cutlass.range_constexpr(B_T // 2):
@@ -983,13 +977,6 @@ class KdaBprop(WarpSpecialized):
             a1 = 2 * (r_seg * (B_T * 64) + (t0 + 1) * 64 + swz128(t0 + 1, r_dim))
             q_words[t2] = _lds_u16_pair(s_q + a0, s_q + a1)
             k_words[t2] = _lds_u16_pair(s_k + a0, s_k + a1)
-        # Q/K rows past the sequence end load as zeros; a tail chunk also masks them, behind
-        # one uniform branch.
-        ragged = valid < B_T
-        if ragged:
-            for t2 in cutlass.range_constexpr(B_T // 2):
-                q_words[t2] = mask_pair(q_words[t2], Int32(2 * t2), valid)
-                k_words[t2] = mask_pair(k_words[t2], Int32(2 * t2), valid)
         qslot = qh.index * (B_T // 2)
         tmem_st("32x32b", lane_base + tmem.cols("qraw") + qslot, [q_words[i] for i in range(8)])
         tmem_st("32x32b", lane_base + tmem.cols("kraw") + qslot, [k_words[i] for i in range(8)])
@@ -1009,11 +996,6 @@ class KdaBprop(WarpSpecialized):
             for i in cutlass.range_constexpr(4):
                 q_rows[half * 4 + i] = qw[i]
                 k_rows[half * 4 + i] = kw[i]
-        if ragged:
-            row_valid = decay_row < valid
-            for i in cutlass.range_constexpr(dk_halves * 4):
-                q_rows[i] = q_rows[i] if row_valid else Int32(0)
-                k_rows[i] = k_rows[i] if row_valid else Int32(0)
         raw_q = []
         raw_k = []
         for i in cutlass.range_constexpr(dk_halves * 4):
@@ -1280,8 +1262,8 @@ class KdaBprop(WarpSpecialized):
         return dstate
 
     @cute.jit
-    def store_dstate_words(self, params, value_dim, d_base: cutlass.Constexpr, words):
-        """Eight fp16 dS values ``[value_dim, d_base : d_base + 8]`` into the swizzled tile."""
+    def store_dstate_words(self, params, value_dim, d_base, words):
+        """Store eight packed 16-bit dS values in the swizzled tile at ``(value_dim, d_base)``."""
         addr = (d_base // 64) * (self.d_v * 64) + value_dim * 64 + swz128(value_dim, d_base % 64)
         st_shared_v4(params.s_dstate + 2 * addr, [words[0], words[1], words[2], words[3]])
 
@@ -1321,18 +1303,6 @@ class KdaBprop(WarpSpecialized):
         v_hi = [Int32(0)] * 4
         if cutlass.const_expr(wide):
             v_hi = ldmatrix(s_v + 2 * ov_hi, 4, trans=True)
-        v_words = cute.make_rmem_tensor((8,), Int32)
-        for r in cutlass.range_constexpr(4):
-            v_words[r] = v_lo[r]
-            v_words[4 + r] = v_hi[r]
-        if valid < B_T:  # V past the sequence end reads as upstream's zeros (a tail chunk only)
-            for r in cutlass.range_constexpr(4):
-                token0 = ((r // 2) * 4 + (lane & 3)) * 2
-                v_words[r] = mask_pair(v_words[r], Int32(token0), valid)
-                if cutlass.const_expr(wide):
-                    v_words[4 + r] = mask_pair(v_words[4 + r], Int32(token0), valid)
-        v_lo = [v_words[r] for r in range(4)]
-        v_hi = [v_words[4 + r] for r in range(4)]
         rh.release()
         bh = beta.wait()
         s_beta = params.s_beta + bh.index * (B_T * 4)
@@ -1547,19 +1517,11 @@ class KdaBprop(WarpSpecialized):
                     lane_base + tmem.cols("dstate") + i * 32,
                     [scaled[j] for j in range(32)],
                 )
-            cute.arch.fence_view_async_tmem_store()
-            before_sync_and_arrive(tsig + DSTATE_IN)
-            for i in cutlass.range(self.d_k // 32, unroll=1):
-                words = tmem_ld("32x32b", 16, lane_base + tmem.cols("dstate_in") + i * 16, Int32)
                 if row_valid:
                     for q in cutlass.range_constexpr(4):
-                        d_base = i * 32 + q * 8
-                        addr = (
-                            (d_base // 64) * (self.d_v * 64)
-                            + value_dim * 64
-                            + swz128(value_dim, d_base % 64)
-                        )
-                        st_shared_v4(params.s_dstate + 2 * addr, words[4 * q : 4 * q + 4])
+                        self.store_dstate_words(params, value_dim, i * 32 + q * 8, words[4 * q :])
+            cute.arch.fence_view_async_tmem_store()
+            before_sync_and_arrive(tsig + DSTATE_IN)
             dsh.commit()
         return raw, beta, dv, dstate, n_ks
 

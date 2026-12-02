@@ -37,7 +37,16 @@ from .shared_backward import (
     BWD_DQ_SHARED,
     BWD_DSPARSE_KV_SHARED,
     BWD_DSPARSE_KV_SHARED_ATOMIC,
+    sparse_atomic_grid,
 )
+
+
+@triton.jit
+def _weighted_grad_dot(weights, values, PRECISION: tl.constexpr):
+    # A sink can make P smaller than the smallest FP16 subnormal even when P*dO fits.
+    if values.dtype == tl.float16:
+        return tl.dot(weights, values.to(tl.float32), input_precision="ieee")
+    return tl.dot(weights.to(values.dtype), values, input_precision=PRECISION)
 
 
 # Counts drop only the multiple-of-16 hint; == 1 folds the single-document search.
@@ -151,8 +160,7 @@ def _gather_attn_bwd_dq(
         grad_query += grad_scores[:, None] * sparse_value * SCALE
 
     if WINDOW:
-        # FP32 runs these dots only on the 16x16 tile, where exact dots fit and are faster
-        # than tf32x3 (see GENERIC_DQ_TILES); other dtypes ignore the precision.
+        # The 16x16 tile fits the FP32-weighted local gradient (see GENERIC_DQ_TILES).
         first_key = query_block * BLOCK_M - WINDOW + 1
         offsets_n_base = tl.arange(0, BLOCK_N)
         for key_tile in tl.range(0, NUM_LOCAL_TILES):
@@ -179,14 +187,7 @@ def _gather_attn_bwd_dq(
                 grad_output, tl.trans(local_values), input_precision="ieee"
             )
             grad_scores = probabilities * (grad_probabilities - delta[:, None])
-            grad_query += (
-                tl.dot(
-                    grad_scores.to(local_values.dtype),
-                    local_values,
-                    input_precision="ieee",
-                )
-                * SCALE
-            )
+            grad_query += _weighted_grad_dot(grad_scores, local_values, "ieee") * SCALE
 
     store_bhsd(
         grad_query_ptr,
@@ -378,19 +379,8 @@ def _gather_attn_bwd_dlocal_kv(
         grad_probabilities = tl.dot(grad_output, tl.trans(local_v), input_precision=DOT_PRECISION)
         # A masked query may have a nonfinite delta from another document.
         grad_scores = tl.where(valid, probabilities * (grad_probabilities - delta[:, None]), 0.0)
-        grad_values += tl.dot(
-            tl.trans(probabilities.to(grad_output.dtype)),
-            grad_output,
-            input_precision=DOT_PRECISION,
-        )
-        grad_key_tile = (
-            tl.dot(
-                tl.trans(grad_scores.to(query.dtype)),
-                query,
-                input_precision=DOT_PRECISION,
-            )
-            * SCALE
-        )
+        grad_values += _weighted_grad_dot(tl.trans(probabilities), grad_output, DOT_PRECISION)
+        grad_key_tile = _weighted_grad_dot(tl.trans(grad_scores), query, DOT_PRECISION) * SCALE
         if V_IS_K:
             grad_values += grad_key_tile
         else:
@@ -519,19 +509,8 @@ def _gather_attn_bwd_dlocal_kv_tma(
         grad_probabilities = tl.dot(grad_output, tl.trans(local_values), input_precision="tf32x3")
         # A masked query may have a nonfinite delta from another document.
         grad_scores = tl.where(valid, probabilities * (grad_probabilities - delta[:, None]), 0.0)
-        grad_values += tl.dot(
-            tl.trans(probabilities.to(grad_output.dtype)),
-            grad_output,
-            input_precision="tf32x3",
-        )
-        grad_values += (
-            tl.dot(
-                tl.trans(grad_scores.to(query.dtype)),
-                query,
-                input_precision="tf32x3",
-            )
-            * SCALE
-        )
+        grad_values += _weighted_grad_dot(tl.trans(probabilities), grad_output, "tf32x3")
+        grad_values += _weighted_grad_dot(tl.trans(grad_scores), query, "tf32x3") * SCALE
 
     grad_local_desc.store(
         [batch, head, key_block * BLOCK_N, 0],
@@ -605,7 +584,10 @@ def _gather_attn_bwd_dsparse_kv(
         sparse_value[:, None],
         0.0,
     )
-    grad_value = tl.zeros((16, BLOCK_D), tl.float32)
+    if query_ptr.dtype.element_ty == tl.float16:
+        grad_value = tl.zeros((BLOCK_D,), tl.float32)
+    else:
+        grad_value = tl.zeros((16, BLOCK_D), tl.float32)
     if ROPE_DIM:
         QUERY_ROPE_STRIDES = offset_strides(QUERY_ROPE_STRIDES, USE_INT64_OFFSETS)
         SPARSE_ROPE_STRIDES = offset_strides(SPARSE_ROPE_STRIDES, USE_INT64_OFFSETS)
@@ -678,19 +660,21 @@ def _gather_attn_bwd_dsparse_kv(
         delta = tl.sum(grad_output.to(tl.float32) * output.to(tl.float32), axis=1)
         probabilities = tl.where(query_mask, tl.exp(scores - lse), 0.0)
         grad_scores = probabilities * (grad_probabilities - delta)
-        combined_weights = tl.cat(probabilities, grad_scores * SCALE, dim=0)
-        combined_values = tl.cat(grad_output, query, dim=0)
-        combined_weight_tile = tl.where(
-            dot_rows[:, None] == 0,
-            combined_weights[None, :],
-            0.0,
-        )
-        grad_value = tl.dot(
-            combined_weight_tile.to(query.dtype),
-            combined_values,
-            acc=grad_value,
-            input_precision="tf32x3",
-        )
+        if query_ptr.dtype.element_ty == tl.float16:
+            # Only one key owns this gradient. Accumulate P*dO and dS*Q before rounding.
+            grad_value += tl.sum(
+                probabilities[:, None] * grad_output + (grad_scores * SCALE)[:, None] * query, 0
+            )
+        else:
+            combined_weights = tl.cat(probabilities, grad_scores * SCALE, dim=0)
+            combined_values = tl.cat(grad_output, query, dim=0)
+            combined_weight_tile = tl.where(dot_rows[:, None] == 0, combined_weights[None, :], 0.0)
+            grad_value = tl.dot(
+                combined_weight_tile.to(query.dtype),
+                combined_values,
+                acc=grad_value,
+                input_precision="tf32x3",
+            )
 
         if ROPE_DIM:
             score_weight_tile = tl.where(dot_rows[:, None] == 0, grad_scores[None, :], 0.0)
@@ -701,13 +685,15 @@ def _gather_attn_bwd_dsparse_kv(
                 input_precision="tf32x3",
             )
 
+    if query_ptr.dtype.element_ty != tl.float16:
+        grad_value = tl.sum(grad_value * (dot_rows[:, None] == 0), axis=0)
     tl.store(
         grad_sparse_kv_ptr
         + batch * GRAD_SPARSE_KV_STRIDES[0]
         + head * GRAD_SPARSE_KV_STRIDES[1]
         + sparse_index * GRAD_SPARSE_KV_STRIDES[2]
         + offsets_d * GRAD_SPARSE_KV_STRIDES[3],
-        tl.sum(grad_value * (dot_rows[:, None] == 0), axis=0),
+        grad_value,
         mask=dimension_mask,
     )
 
@@ -837,8 +823,8 @@ def _build_index_query_map(
 # The 16x16 tiles (tl.dot's minimum) run FP32 dots as "ieee": tf32x3 dots do not fit 99 KiB of
 # shared memory at BLOCK_D=512. The TMA local-KV kernel keeps tf32x3, which is faster there.
 #
-# FP32 with a local window always takes the last dQ tile, so the other dQ entries' shared_rows
-# hold for BF16 and FP16 only.
+# The FP32-weighted local dots (FP16 and FP32 inputs) use the last tile for their larger
+# operand footprint; only BF16 uses the larger dQ tiles with a local window.
 GENERIC_DQ_TILES = (
     TileConfig(64, 32, 8, 3, shared_rows=208, tmem_cols=512),
     TileConfig(64, 32, 8, 2, shared_rows=192, tmem_cols=512),
@@ -961,6 +947,9 @@ def _launch_backward(
     grad_output = grad_output.contiguous()
     if query_rope is not None:
         query_rope = query_rope.contiguous()
+    combined_pool = local_kv is None and window != 0
+    if combined_pool:
+        local_kv = sparse_kv
     # Kernels never read local tensors without a window; return zeros in the KV-head shape.
     kernel_local_kv = local_kv if window else None
     kernel_local_rope = local_rope if window else None
@@ -970,8 +959,16 @@ def _launch_backward(
 
     grad_query = torch.empty_like(query)
     grad_query_rope = None if query_rope is None else torch.empty_like(query_rope)
-    # Shared KV needs one partial gradient per query head before this launcher sums them.
-    grad_local_kv = local_kv.new_empty(local_kv.shape) if window else zero_local_grad(local_kv)
+    # Keep FP16 partials in FP32 until every use of the KV row has contributed.
+    reduce_partials = combined_pool or (share_kv and heads > 1)
+    partial_dtype = (
+        torch.float32 if reduce_partials and query.dtype == torch.float16 else query.dtype
+    )
+    grad_local_kv = (
+        local_kv.new_empty(local_kv.shape, dtype=partial_dtype)
+        if window
+        else zero_local_grad(local_kv)
+    )
     grad_local_rope = (
         local_rope.new_empty(local_rope.shape)
         if window and rope_dim
@@ -1065,11 +1062,10 @@ def _launch_backward(
             autotune=autotune,
         )
     else:
-        # Full-width D=512 operands otherwise exceed per-block shared-memory limits. FP32 window
-        # dots on the larger tiles stage more shared memory than shared_rows estimates.
+        # Full-width D=512 operands and FP32-weighted window dots need the small tiles.
         block_m, block_n, num_warps, num_stages, *_ = (
             GENERIC_DQ_TILES[-1]
-            if head_dim == 512 or (window and query.dtype == torch.float32)
+            if head_dim == 512 or (window and query.dtype in (torch.float16, torch.float32))
             else select_tiles(GENERIC_DQ_TILES, block_d, query.element_size(), query.device)
         )
         num_local_key_tiles = triton.cdiv(window + block_m - 1, block_n) if window else 0
@@ -1121,7 +1117,7 @@ def _launch_backward(
         # Key-only RoPE adds a second operand tile; size the tiles for both.
         local_tile = (
             GENERIC_DLOCAL_KV_TILES[-1]
-            if head_dim == 512
+            if head_dim == 512 or query.dtype == torch.float16
             else select_tiles(
                 GENERIC_DLOCAL_KV_TILES, block_d + rope_dim, query.element_size(), query.device
             )
@@ -1219,12 +1215,7 @@ def _launch_backward(
             if rope_dim
             else None
         )
-        sparse_grid = lambda meta: (
-            seq_len,
-            batch,
-            triton.cdiv(heads, meta["BLOCK_H"]) * triton.cdiv(topk, meta["BLOCK_K"]),
-        )
-        BWD_DSPARSE_KV_SHARED_ATOMIC[sparse_grid](
+        BWD_DSPARSE_KV_SHARED_ATOMIC[sparse_atomic_grid](
             query,
             sparse_kv,
             sparse_kv,
@@ -1294,10 +1285,8 @@ def _launch_backward(
                 triton.cdiv(heads, meta["BLOCK_H"]),
             )
         else:
-            grad_sparse_kv_partials = torch.empty(
-                sparse_kv.shape,
-                device=sparse_kv.device,
-                dtype=torch.float32 if rope_dim else sparse_kv.dtype,
+            grad_sparse_kv_partials = sparse_kv.new_empty(
+                sparse_kv.shape, dtype=torch.float32 if rope_dim else partial_dtype
             )
             grad_sparse_rope_partials = (
                 torch.empty(sparse_rope.shape, device=sparse_rope.device, dtype=torch.float32)
@@ -1345,6 +1334,9 @@ def _launch_backward(
             autotune=autotune,
             **rope_args,
         )
+        if combined_pool:
+            grad_sparse_kv_partials.add_(grad_local_kv)
+            grad_local_kv = None
         grad_sparse_kv = (
             grad_sparse_kv_partials.sum(dim=1, keepdim=True)
             if share_kv
@@ -1355,8 +1347,8 @@ def _launch_backward(
                 sparse_rope.dtype
             )
 
-    if share_kv and window:
-        grad_local_kv = grad_local_kv.sum(dim=1, keepdim=True)
+    if share_kv and window and not combined_pool:
+        grad_local_kv = grad_local_kv.sum(dim=1, keepdim=True).to(local_kv.dtype)
         if rope_dim:
             grad_local_rope = grad_local_rope.sum(dim=1, keepdim=True)
 
@@ -1738,15 +1730,7 @@ def _launch_grouped_backward(
                 if v_is_k
                 else torch.zeros(sparse_shape, dtype=torch.float32, device=sparse_kv.device)
             )
-        BWD_DSPARSE_KV_SHARED_ATOMIC[
-            lambda meta: (
-                seq_len,
-                batch,
-                kv_heads
-                * triton.cdiv(group, meta["BLOCK_H"])
-                * triton.cdiv(topk, meta["BLOCK_K"]),
-            )
-        ](
+        BWD_DSPARSE_KV_SHARED_ATOMIC[sparse_atomic_grid](
             query,
             sparse_kv,
             sparse_values,

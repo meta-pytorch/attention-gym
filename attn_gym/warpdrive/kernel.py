@@ -29,6 +29,7 @@ from attn_gym.warpdrive.channels import (
     Channel,
     ConsumerEnd,
     ProducerEnd,
+    RoundRobin,
     Sharing,
     StageBuffer,
     Threads,
@@ -1019,12 +1020,15 @@ class WarpSpecialized(metaclass=_KernelType):
                             f"but roles {[r.name for r, _ in bound]} take a {side.title()} end"
                         )
                     continue
+                sharing = chan.sharing(side)
+                if isinstance(sharing, RoundRobin):
+                    _check_role_rotation(chan, side, sharing)
                 counts = chan.slot_counts(side)
                 if 0 in counts:
                     raise ProtocolError(
                         f"channel {name}: slot {counts.index(0)} has no {side} role"
                     )
-                if chan.sharing(side) is Sharing.ROUND_ROBIN:
+                if sharing is Sharing.ROUND_ROBIN:
                     if len(bound) < 2:
                         raise ProtocolError(
                             f"channel {name}: {side}_sharing=Sharing.ROUND_ROBIN needs at least "
@@ -1953,12 +1957,10 @@ class WarpSpecialized(metaclass=_KernelType):
         ri = unit[0]
         chan = self._ws_chans[pname]
         side = "producer" if is_prod else "consumer"
-        # Round-robin: instance j of k starts at epoch j and steps k epochs per operation.
-        turns = chan.turns(side)
-        turn = 0
-        if turns > 1:
-            bound_roles = [r for r, _ in chan.bound(side)]
-            turn = _by_instance(instance, [bound_roles.index(u) for u in unit])
+        # A shared body runs instances of one role: same stride, possibly different starts.
+        turn, turns = chan.epoch_walk(side, ri)
+        if instance is not None and turns > 1:
+            turn = _by_instance(instance, [chan.epoch_walk(side, u)[0] for u in unit])
         if chan.fixed:
             # Producers start each slot at phase 1 (a fresh empty barrier passes).
             state = Int32((1 << chan.n) - 1 if is_prod else 0)
@@ -2062,7 +2064,10 @@ def _check_signal_once(name: str, side: str, chan, bound):
     if mech is Threads or mech is Warps:
         return
     how = getattr(mech, "__name__", repr(mech))  # Umma, or Tma(tx_bytes=...)
-    if len(bound) > 1 and chan.sharing(side) is Sharing.JOIN:
+    if (
+        chan.sharing(side) is not Sharing.EXCLUSIVE
+        and sum(chan.epoch_walk(side, ri)[0] == 0 for ri, _ in bound) > 1
+    ):
         raise ProtocolError(
             f"channel {name}: {side} side signals once ({how}) but has several "
             f"roles {[r.name for r, _ in bound]}"
@@ -2085,6 +2090,32 @@ def _check_turns(name: str, side: str, bound):
         raise ProtocolError(
             f"channel {name}: round-robin {side}s {[r.name for r, _ in bound]} must be "
             "instances of one role with the same width (each epoch counts one instance)"
+        )
+
+
+def _check_role_rotation(chan: Channel, side: str, sharing: RoundRobin) -> None:
+    """Every named turn has one instance and the same warp width and barrier contribution."""
+    members = []
+    for role_name in sharing.roles:
+        matches = [ri for ri, _ in chan.bound(side) if ri.role == role_name]
+        if len(matches) != 1:
+            raise ProtocolError(
+                f"channel {chan.name}: round-robin {side} role {role_name!r} must bind exactly "
+                f"one instance, got {len(matches)}"
+            )
+        members.append(matches[0])
+    if len({ri.num_threads for ri in members}) > 1:
+        raise ProtocolError(
+            f"channel {chan.name}: round-robin {side} roles {sharing.roles} "
+            "must have the same width"
+        )
+    contributions = {
+        ri.role: arrivals(chan.mechanism(side, ri.role), ri.num_threads) for ri in members
+    }
+    if len(set(contributions.values())) > 1:
+        raise ProtocolError(
+            f"channel {chan.name}: round-robin {side} roles must contribute equal arrivals, "
+            f"got {contributions}"
         )
 
 

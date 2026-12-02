@@ -122,7 +122,6 @@ def make_paged_sparse_decode_inputs(
         "indices": indices.to(device),
         "cu_seqlens_q": cumulative_sequence_offsets(query_lens, device=device),
         "seqused_k": torch.tensor(seqlens, dtype=torch.int32, device=device),
-        "max_seqlen_q": max(query_lens, default=1),
         "topk_length": lengths.to(device) if topk_length else None,
         "index_block_size": index_block_size,
         "window_size": window_size,

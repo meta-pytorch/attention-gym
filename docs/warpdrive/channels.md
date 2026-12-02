@@ -180,7 +180,8 @@ for i in cutlass.range(n_blocks - 1, unroll=1):
 Follow the [lifetime rule](guarantees.md#lifetimes) and
 [held-stage check](guarantees.md#participation). A [span](#spans) holds a stage from a loop's
 first iteration to its last. `h.retire()` closes a final unused producer acquire without
-publication; automatically tailed pair channels reject it because that stage cannot drain.
+publication. Do not call the producer’s `tail()` after `retire()`: an unpublished stage is never
+released, so it cannot drain. Automatically tailed pair channels reject `retire()`.
 
 ## Storage and fences
 
@@ -255,11 +256,12 @@ Explicit values **replace**, not extend, defaults. Include `"smem_async"` when a
 
 A joining consumer that does not read an epoch (another instance or role processes it) can
 pass over it with `end.consume_unread()`: it waits for the epoch and releases it at once,
-without the release fences. Nothing runs between that wait and release, so the end's reads
-of the stage all precede an earlier release, whose fence ordered them; a previewed epoch
-keeps its fences. Accesses to the same storage through another channel (aliased buffers)
-are not covered: order those yourself. The fence check and alias diagnostic treat the pass
-as an unfenced release. The KDA prefill's two `cg0` instances join every `raw` epoch but
+without the release fences **if this end never peeks at the ring (or that fixed slot)**.
+If it can peek, every pass keeps the configured release fences: a preview made on the
+previous loop trip can be this pass's last read, even when tracing saw no outstanding
+preview here. The fence and alias diagnostics use the same decision. Access through another
+channel aliasing this storage is not covered: order that access yourself.
+The KDA prefill's two `prepare_qk` instances join every `input_tiles` epoch but
 read alternate ones; passing over the other instance's epochs this way dropped one
 `fence.proxy.async` per chunk and made the kernel 0.9-1.7% faster (GB300, CuTeDSL 4.8.1,
 8x4096 H32: 451.3 → 447.1 us with per-instance bodies, 453.5 → 445.9 us with a shared body).
@@ -344,13 +346,14 @@ softmax[1] -> slot 1 -> phase 0, 1, 0, ...   (independent)
 
 `producer_sharing=` and `consumer_sharing=` independently select who takes each epoch:
 
-| `Sharing` | Who takes an epoch? | Supported sides |
+| Sharing policy | Who takes an epoch? | Supported sides |
 |---|---|---|
 | `JOIN` (default) | Every bound instance; counts sum | Either side of `Ring` or `Slots` |
-| [`ROUND_ROBIN`](#round-robin-instances) | Instances take turns; one instance's count | Either side of `Ring` |
+| [`ROUND_ROBIN`](#round-robin-instances) | Instances of one role take turns | Either side of `Ring` |
+| [`RoundRobin(*roles)`](#round-robin-across-roles) | One named role takes its turn; other bound roles join every epoch | Either side of a CTA-local mbarrier `Ring` |
 | [`EXCLUSIVE`](#exclusive-consumers) | One declared consumer owns it; others skip it | Consumers of an mbarrier `Ring` |
 
-For `Slots`, “bound” means bound to that slot. Non-join sides give each epoch one owner.
+For `Slots`, “bound” means bound to that slot.
 When their acquire/wait/skip sequences are static, collection checks
 [ownership](#static-ownership-check).
 
@@ -364,8 +367,9 @@ self.h = Ring(2, Tma(stage_bytes), {"mma": Umma, "cuda": Threads}, buffer=h_buf)
 ```
 
 The dict names every consumer role and its mechanism; it implies `consumer_roles`.
-Every key must bind a consumer end, and no consumer role may be omitted. Both roles
-take every epoch. Each instance contributes its role's [count](#counts-come-from-the-roles).
+Every key must bind a consumer end, and no consumer role may be omitted. With the default
+`JOIN`, both roles take every epoch. Each instance contributes its role's
+[count](#counts-come-from-the-roles).
 With a one-warp `mma` and an eight-warp `cuda`:
 
 | Role | Mechanism | Release | Fence before it | EMPTY arrivals |
@@ -384,8 +388,9 @@ as does an explicit `release_fence=`. Declare `release_fence=()` only if the thr
 generic access to what the producer fills; the alias diagnostic checks each handle against its
 own role's mechanism and fences.
 
-This requires a CTA-local mbarrier `JOIN` side, with no multicast.
-Round-robin, exclusive and named channels reject a dict. Each `Umma` role must have one
+A consumer dict requires a CTA-local mbarrier with no multicast. It supports `JOIN` or an
+explicit [rotation across roles](#round-robin-across-roles); instance `ROUND_ROBIN`, `EXCLUSIVE`,
+and named-barrier channels reject a dict. Each `Umma` role must have one
 single-warp instance. Producers take one mechanism.
 
 ## Round-robin instances
@@ -424,6 +429,38 @@ Constraints:
   epoch. With three instances on two stages, instance 2's first wait could pass before any fill.
 
 The [decode example](https://github.com/meta-pytorch/attention-gym/blob/main/attn_gym/warpdrive/examples/fa4_decode_swapab.py) alternates KV blocks this way.
+
+## Round-robin across roles
+
+Use `RoundRobin(*roles)` when different role bodies take turns on a ring. In KDA's split-value
+prefill, warp 12 builds the inverse on even CTA epochs. Warp 14 loads inputs on every epoch
+and also builds the inverse on odd epochs. Epochs continue across work items:
+
+```python
+solvers = RoundRobin("invert_chunk", "load_inputs")
+self.decay_keys = Ring(
+    2, Warps,
+    {"invert_chunk": Warps, "load_inputs": Warps, "recurrent_mma": Umma, "score_and_store": Warps},
+    producer_sharing=Sharing.ROUND_ROBIN, consumer_sharing=solvers,
+    commit_fence="smem_async", buffer=key_tiles,
+)
+self.chunk_inverse = Ring(
+    2, Warps, Umma, producer_sharing=solvers, commit_fence="smem_async", buffer=tinv,
+)
+```
+
+For each epoch `recurrent_mma` and `score_and_store` both read `decay_keys`. The third reader
+is the solver: `invert_chunk` on epochs 0, 2, 4, …; `load_inputs` on 1, 3, 5, …. That solver
+publishes `chunk_inverse` for the same epoch. So a key stage needs three releases before reuse,
+and an inverse stage needs one publication before `recurrent_mma` can read it.
+
+Each end carries its **own** stage and phase across work items. Reusing `solvers` shares the
+ownership rule, not a live cursor: waiting on `decay_keys` doesn't advance `chunk_inverse`.
+The role body still chooses when to process its work; there's no extra turn-taking barrier.
+
+Choose at least two distinct roles with one instance each. Members must have equal width and
+contribute the same number of arrivals; the ring depth must be divisible by the group size.
+Other bound roles take every epoch. The group is CTA-local and uses no multicast.
 
 ## Exclusive consumers
 
@@ -469,8 +506,9 @@ or assigning `end.state`, make ownership `unverified`. Skips stale outstanding
 
 ### Static ownership check
 
-Use static acquires, waits and skips consistently per item or per launch, with one joining
-instance opposite the shared side. For round-robin instance `j` to resume at `j` next item,
+Use static acquires, waits and skips consistently per item or per launch. The rotating group
+must cover every published epoch once, and each joined end must cover all of them. For the
+same round-robin member to take the same position on the next persistent work item,
 `k` must divide the item's epoch count. `describe()` reports `epochs  verified: ...` or
 `unverified (...)`; see [ownership coverage](guarantees.md#participation).
 
