@@ -332,7 +332,9 @@ layer, channel and `NamedBarrier` IDs; native `cute.arch` calls do not. See
 
 `Barriers(n, counts=...)` reserves mbarriers initialized and fenced with the layer's barriers.
 Access them through a `name: Barriers` role parameter or `self.barrier_ptr(name)`.
-There are no protocol checks.
+To identify raw slots in `describe()`, pass one label per pointer offset, for example
+`Barriers(2, counts=[32, 1], labels=("readers_done", "tile_ready"))`. Labels do not change
+initialization or add protocol checks.
 
 With `counts=None`, initialize them yourself **between `begin_roles()` and `run_roles()`**.
 For example, a CUTLASS pipeline can take the storage with

@@ -671,12 +671,12 @@ FENCE_UNVERIFIED = {
         _GENERIC_TO_TMA + "; sO is allocated ahead of the layer for the SMEM order, so o binds "
         "no buffer"
     ),
-    ("kda_prefill", "kk commit_fence smem_async"): (
-        _GENERIC_TO_UMMA + " (Kdecay); the epilogue consumer reads only Kinv, which the check "
+    ("kda_prefill", "decay_keys commit_fence smem_async"): (
+        _GENERIC_TO_UMMA + " (Kdecay); score_and_store reads only Kinv, which the check "
         "reports as a missing Kdecay access"
     ),
-    ("kda_prefill", "qk commit_fence smem_async"): (
-        _GENERIC_TO_UMMA + " (Krestore); the epilogue reads only Qdecay"
+    ("kda_prefill", "q_decay_k_restore commit_fence smem_async"): (
+        _GENERIC_TO_UMMA + " (Krestore); score_and_store reads the decayed query, not Krestore"
     ),
     ("kda_recompute", "kk commit_fence smem_async"): (
         _GENERIC_TO_UMMA
@@ -766,6 +766,30 @@ def _check(tmp_path, build, *args, **kwargs):
     findings = check_tcgen05_sync(ptx, teardown_barrier=TMEM_TEARDOWN_BARRIER_ID)
     findings += check_bulk_copies(ptx)
     assert not findings, "\n".join(f.describe() for f in findings)
+
+
+@pytest.mark.parametrize("solve_dtype", ["bf16", "tf32"])
+def test_kda_prefill_graph_labels_raw_state_signals(solve_dtype):
+    from attn_gym.linear._delta_rule.warpdrive.kda_prefill import KdaLoadPairPrefill
+
+    op = KdaLoadPairPrefill(
+        "bf16",
+        "fp32",
+        128,
+        64,
+        2,
+        False,
+        False,
+        0,
+        1,
+        precision=OperandDtypes("tf32", solve_dtype),
+    )
+    graph = op.describe(format="mermaid")
+    assert "user-driven (unchecked)" in graph
+    assert "slot 5: state_update_inputs_ready (arrivals: 8)" in graph
+    assert "slot 6: left_state_updated_even (arrivals: 1)" in graph
+    assert "slot 7: left_state_updated_odd (arrivals: 1)" in graph
+    assert ("slot 10: tf32_output_operand_ready (arrivals: 4)" in graph) == (solve_dtype == "tf32")
 
 
 @pytest.mark.parametrize("case", KERNELS, ids=_kernel_id)

@@ -11,7 +11,7 @@ import textwrap
 from dataclasses import dataclass
 from typing import Literal
 
-from attn_gym.warpdrive.channels import SIDES, RoundRobin, Threads, Tma, Umma, Warps
+from attn_gym.warpdrive.channels import SIDES, Barriers, RoundRobin, Threads, Tma, Umma, Warps
 from attn_gym.warpdrive.fences import FenceStatus
 from attn_gym.warpdrive.protocol import FenceSkip, OptOut
 from attn_gym.warpdrive.scheduling import _tile_grid, scheduler_role
@@ -438,13 +438,27 @@ def _turnstiles(kernel) -> str:
     return "\n".join(["Turnstiles", *_table(rows)])
 
 
+def raw_barrier_details(b: Barriers) -> tuple[str, list[str]]:
+    init = "user-initialized" if b.counts is None else "layer-initialized"
+    if b.labels is None:
+        if b.counts is not None:
+            init += f" {b.counts}"
+        return init, []
+    slots = []
+    for i, label in enumerate(b.labels):
+        count = "" if b.counts is None else f" (arrivals: {b.counts[i]})"
+        slots.append(f"slot {i}: {label}{count}")
+    return init, slots
+
+
 def _raw_barriers(kernel) -> str:
     if not kernel._ws_raw_bars:
         return ""
     rows = []
     for name, b in kernel._ws_raw_bars.items():
-        init = "user-initialized" if b.counts is None else f"layer-initialized {b.counts}"
+        init, slots = raw_barrier_details(b)
         rows.append([name, f"{b.n} mbarriers", init, "user-driven (unchecked)"])
+        rows.extend(["", "", slot, ""] for slot in slots)
     return "\n".join(["Raw barriers", *_table(rows)])
 
 

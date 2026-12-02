@@ -703,10 +703,12 @@ class Barriers:
     kernel between ``begin_roles()`` and ``run_roles()``, for example with
     ``cutlass.pipeline.PipelineUmmaAsync.create(barrier_storage=self.barrier_ptr(name),
     defer_sync=True)``. Roles receive the base pointer through a ``name: Barriers`` parameter.
+    Optional single-line ``labels`` name the slots in pointer-offset order for ``describe()``.
     """
 
     n: int
     counts: int | list[int] | None = None
+    labels: tuple[str, ...] | list[str] | None = field(default=None, kw_only=True, compare=False)
     name: str = field(default="", init=False)
 
     def __post_init__(self):
@@ -722,6 +724,19 @@ class Barriers:
             or any(type(c) is not int or c <= 0 for c in self.counts)
         ):
             raise ValueError(f"Barriers counts must be {self.n} positive ints, got {self.counts}")
+        if self.labels is not None:
+            if (
+                not isinstance(self.labels, (list, tuple))
+                or len(self.labels) != self.n
+                or any(
+                    not isinstance(s, str) or not s.strip() or s.splitlines() != [s]
+                    for s in self.labels
+                )
+            ):
+                raise ValueError(
+                    f"Barriers needs {self.n} non-empty single-line labels, got {self.labels!r}"
+                )
+            self.labels = tuple(self.labels)
 
 
 # --------------------------------------------------------------------------- #

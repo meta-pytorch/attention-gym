@@ -261,7 +261,7 @@ If it can peek, every pass keeps the configured release fences: a preview made o
 previous loop trip can be this pass's last read, even when tracing saw no outstanding
 preview here. The fence and alias diagnostics use the same decision. Access through another
 channel aliasing this storage is not covered: order that access yourself.
-The KDA prefill's two `cg0` instances join every `raw` epoch but
+The KDA prefill's two `prepare_qk` instances join every `input_tiles` epoch but
 read alternate ones; passing over the other instance's epochs this way dropped one
 `fence.proxy.async` per chunk and made the kernel 0.9-1.7% faster (GB300, CuTeDSL 4.8.1,
 8x4096 H32: 451.3 → 447.1 us with per-instance bodies, 453.5 → 445.9 us with a shared body).
@@ -433,24 +433,30 @@ The [decode example](https://github.com/meta-pytorch/attention-gym/blob/main/att
 ## Round-robin across roles
 
 Use `RoundRobin(*roles)` when different role bodies take turns on a ring. In KDA's split-value
-prefill the register-MMA warp owns even inverses, and the input warp owns odd ones:
+prefill, warp 12 builds the inverse on even CTA epochs. Warp 14 loads inputs on every epoch
+and also builds the inverse on odd epochs. Epochs continue across work items:
 
 ```python
-solvers = RoundRobin("regmma", "load")
-self.kk = Ring(
-    2, Warps, {"regmma": Warps, "load": Warps, "mma": Umma, "epilogue": Warps},
+solvers = RoundRobin("invert_chunk", "load_inputs")
+self.decay_keys = Ring(
+    2, Warps,
+    {"invert_chunk": Warps, "load_inputs": Warps, "recurrent_mma": Umma, "score_and_store": Warps},
     producer_sharing=Sharing.ROUND_ROBIN, consumer_sharing=solvers,
     commit_fence="smem_async", buffer=key_tiles,
 )
-self.tinv = Ring(2, Warps, Umma, producer_sharing=solvers, commit_fence="smem_async", buffer=tinv)
+self.chunk_inverse = Ring(
+    2, Warps, Umma, producer_sharing=solvers, commit_fence="smem_async", buffer=tinv,
+)
 ```
 
-The tuple order sets each member's first epoch. Here `regmma` takes 0, 2, 4, … and `load`
-takes 1, 3, 5, … on each ring. The KK stage needs three releases: MMA, epilogue, and whichever
-solver read that stage. Tinv needs one publication. Each channel end carries its **own** stage
-and phase across work items. Reusing `solvers` shares the ownership rule, not a live cursor:
-waiting on KK does not advance Tinv. The role body still chooses when to process its work;
-the channel doesn't add a turnstile or make an idle member run.
+For each epoch `recurrent_mma` and `score_and_store` both read `decay_keys`. The third reader
+is the solver: `invert_chunk` on epochs 0, 2, 4, …; `load_inputs` on 1, 3, 5, …. That solver
+publishes `chunk_inverse` for the same epoch. So a key stage needs three releases before reuse,
+and an inverse stage needs one publication before `recurrent_mma` can read it.
+
+Each end carries its **own** stage and phase across work items. Reusing `solvers` shares the
+ownership rule, not a live cursor: waiting on `decay_keys` doesn't advance `chunk_inverse`.
+The role body still chooses when to process its work; there's no extra turn-taking barrier.
 
 Choose at least two distinct roles with one instance each. Members must have equal width and
 contribute the same number of arrivals; the ring depth must be divisible by the group size.
