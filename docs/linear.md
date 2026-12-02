@@ -391,6 +391,17 @@ Positive `state_indices` must be unique and within the pool; non-positive routes
 touching it. `has_initial_state=False` gives paged prefill a zero history before it overwrites a
 fresh slot.
 
+For speculative decoding, `causal_conv1d_decode(..., cu_seqlens=..., num_accepted_tokens=...)`
+verifies ragged rows of a token and its `k` drafts against a `[num_slots, W - 1 + k, C]` pool.
+Each row reads the history after its accepted prefix, then rewrites the slot as the last `W - 2`
+history rows followed by its inputs, so a rejected draft needs no rollback:
+
+```
+slot (W = 4, k = 3)   [h1 h2 x0 x1 x2 x3]   last step verified x0..x3 and accepted 2
+history read          [   h2 x0 x1      ]   rows num_accepted - 1 .. num_accepted + W - 3
+slot after y0..y3     [x0 x1 y0 y1 y2 y3]
+```
+
 `causal_conv1d` and `causal_conv1d_decode` never benchmark; `kernel_options` can override their
 default schedules. To tune `causal_conv1d` explicitly, call `tune_causal_conv1d` and pass its
 result as `kernel_options=tuned.kernel_options()`.
