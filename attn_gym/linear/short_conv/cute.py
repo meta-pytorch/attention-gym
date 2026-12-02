@@ -46,11 +46,14 @@ from attn_gym.linear.short_conv.backward import (
     _compile_weight_gradient,
 )
 from attn_gym.linear.short_conv.forward import (
+    CausalConv1dSpecDecode,
     _compile_decode,
     _compile_forward,
     _compile_paged_forward,
     _compile_paged_state_update,
+    _compile_spec_decode,
 )
+from attn_gym.linear.types import SpecDecodeHistory
 from attn_gym.types import KernelOptionSpec, validate_kernel_options
 from attn_gym.utils import cdiv
 from attn_gym.warpdrive.scheduling import OneShot
@@ -247,14 +250,14 @@ def _validate_inputs(
             raise ValueError("initial_state must match x dtype and be contiguous on x.device")
 
 
-def _validate_state_pool(x: torch.Tensor, weight: torch.Tensor, state: torch.Tensor) -> None:
-    """Validate a mutable history pool of compact, non-overlapping ``[W - 1, C]`` slots."""
+def _validate_state_pool(x: torch.Tensor, state: torch.Tensor, slot_rows: int) -> None:
+    """Validate a mutable history pool of compact, non-overlapping ``[slot_rows, C]`` slots."""
     channels = x.shape[-1]
     if state.dtype != x.dtype or state.device != x.device:
         raise ValueError("state must match x dtype and be on x.device")
     if state.stride()[1:] != (channels, 1):
-        raise ValueError("state must be contiguous within each [W - 1, C] slot")
-    if state.stride(0) < (weight.shape[1] - 1) * channels:
+        raise ValueError(f"state must be contiguous within each [{slot_rows}, {channels}] slot")
+    if state.stride(0) < slot_rows * channels:
         raise ValueError("state slots must not overlap")
 
 
@@ -307,9 +310,49 @@ def _validate_decode_inputs(
     expected_state = (slots, weight.shape[1] - 1, channels)
     if slots < 1 or state.ndim != 3 or state.shape != expected_state:
         raise ValueError(f"state must have shape {expected_state}, got {tuple(state.shape)}")
-    _validate_state_pool(x, weight, state)
+    _validate_state_pool(x, state, weight.shape[1] - 1)
     _validate_sequence_vector(x, state_indices, sequences, torch.int32, "state_indices")
     _validate_sequence_vector(x, has_initial_state, sequences, torch.bool, "has_initial_state")
+
+
+def _validate_spec_decode_inputs(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    state: torch.Tensor,
+    state_indices: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    num_accepted_tokens: torch.Tensor,
+    *,
+    allow_meta: bool = False,
+) -> None:
+    """Validate the speculative verify-row tensor contract of the custom op."""
+    if x.ndim != 2 or x.shape[1] < 1:
+        raise ValueError(f"x must have shape [T, C], got {tuple(x.shape)}")
+    _validate_channel_contiguous_input(x, allow_meta=allow_meta)
+    channels = x.shape[1]
+    if weight.ndim != 2 or weight.shape[0] != channels or weight.shape[1] < 2:
+        raise ValueError(
+            f"weight must have shape [{channels}, W] with W >= 2, got {tuple(weight.shape)}"
+        )
+    if weight.dtype != x.dtype or weight.device != x.device or not weight.is_contiguous():
+        raise ValueError("weight must match x dtype and be contiguous on x.device")
+    validate_packed_offsets(cu_seqlens, x.device)
+    sequences = cu_seqlens.shape[0] - 1
+    if (
+        state_indices.shape != (sequences,)
+        or state_indices.dtype != torch.int32
+        or state_indices.device != x.device
+    ):
+        raise ValueError(f"state_indices must be int32 with shape ({sequences},) on x.device")
+    _validate_sequence_vector(
+        x, num_accepted_tokens, sequences, torch.int32, "num_accepted_tokens"
+    )
+    if state.ndim != 3 or state.shape[2] != channels or state.shape[1] < weight.shape[1] - 1:
+        raise ValueError(
+            f"state must have shape [num_slots, L, {channels}] with L >= {weight.shape[1] - 1}, "
+            f"got {tuple(state.shape)}"
+        )
+    _validate_state_pool(x, state, state.shape[1])
 
 
 def _validate_paged_inputs(
@@ -335,7 +378,7 @@ def _validate_paged_inputs(
             f"state must have shape [num_slots, {expected_tail[0]}, {channels}], "
             f"got {tuple(state.shape)}"
         )
-    _validate_state_pool(x, weight, state)
+    _validate_state_pool(x, state, weight.shape[1] - 1)
     _validate_sequence_vector(x, state_indices, sequences, torch.int32, "state_indices")
     _validate_sequence_vector(x, has_initial_state, sequences, torch.bool, "has_initial_state")
 
@@ -914,6 +957,73 @@ def _cute_short_conv_decode_cuda(
 torch.library.impl("attn_gym::_cute_short_conv_decode", "CUDA", _cute_short_conv_decode_cuda)
 
 
+def _spec_decode_config(channels: int, sequences: int, element_size: int) -> ShortConvConfig:
+    """Select 256 threads with one channel each for small grids, 4-byte channel groups after.
+
+    Measured on B200 (BF16, W = 4, C = 4096/8192, N = 1-256, L2-cold state): switching above
+    ``sequences * channels = 65536`` averages within 1.6% of the best configuration (worst 8%).
+    """
+    channels_per_thread = 1 if sequences * channels <= 65536 else max(1, 4 // element_size)
+    while channels % channels_per_thread:
+        channels_per_thread //= 2
+    return ShortConvConfig(256, channels_per_thread, 1)
+
+
+def _cute_short_conv_spec_decode_cuda(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    state: torch.Tensor,
+    state_indices: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    num_accepted_tokens: torch.Tensor,
+    schedule: list[int] | None,
+    activation: str | None,
+) -> torch.Tensor:
+    """Allocate a contiguous output and launch the compiled speculative decode."""
+    _validate_spec_decode_inputs(x, weight, state, state_indices, cu_seqlens, num_accepted_tokens)
+    if any(
+        torch._C._overlaps(state, tensor)
+        for tensor in (x, weight, state_indices, cu_seqlens, num_accepted_tokens)
+    ):
+        raise ValueError("state must not alias any other causal_conv1d_decode input")
+    channels, width = weight.shape
+    sequences = cu_seqlens.shape[0] - 1
+    if schedule is None:
+        config = _spec_decode_config(channels, sequences, x.element_size())
+    else:
+        config = ShortConvConfig(*schedule)
+        _validate_config(config, channels, "forward_config")
+    if state.data_ptr() % 16:
+        raise ValueError("state storage must be 16-byte aligned for the in-place advance")
+    vector_bytes = min(16, config.channels_per_thread * x.element_size())
+    alignment = (
+        vector_bytes
+        if tensor_supports_contiguous_dim(x, alignment_bytes=vector_bytes)
+        else x.element_size()
+    )
+    output = x.new_empty(x.shape)
+    op = CausalConv1dSpecDecode.get_or_build(
+        channels,
+        width,
+        state.shape[1],
+        SHORT_CONV_DTYPES[x.dtype],
+        resolve_activation(activation),
+        config.threads,
+        config.channels_per_thread,
+        alignment,
+        OneShot.grid_for((1, 1, sequences)),
+    )
+    _compile_spec_decode(op)(
+        x, align_tensor_base(weight), output, state, state_indices, cu_seqlens, num_accepted_tokens
+    )
+    return output
+
+
+torch.library.impl(
+    "attn_gym::_cute_short_conv_spec_decode", "CUDA", _cute_short_conv_spec_decode_cuda
+)
+
+
 def _cute_short_conv_bwd_cuda(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -992,6 +1102,18 @@ def _decode_fake(
     x, weight, state, state_indices, schedule=None, *, activation=None, has_initial_state=None
 ):
     _validate_decode_inputs(x, weight, state, state_indices, has_initial_state, allow_meta=True)
+    if schedule is not None:
+        _validate_config(ShortConvConfig(*schedule), x.shape[1], "forward_config")
+    return x.new_empty(x.shape)
+
+
+@torch.library.register_fake("attn_gym::_cute_short_conv_spec_decode")
+def _cute_short_conv_spec_decode_fake(
+    x, weight, state, state_indices, cu_seqlens, num_accepted_tokens, schedule, activation
+):
+    _validate_spec_decode_inputs(
+        x, weight, state, state_indices, cu_seqlens, num_accepted_tokens, allow_meta=True
+    )
     if schedule is not None:
         _validate_config(ShortConvConfig(*schedule), x.shape[1], "forward_config")
     return x.new_empty(x.shape)
@@ -1313,6 +1435,7 @@ def causal_conv1d_decode(
     activation: str | None = None,
     state_indices: torch.Tensor | None = None,
     has_initial_state: torch.Tensor | None = None,
+    spec_decode: SpecDecodeHistory | None = None,
     kernel_options: ShortConvDecodeKernelOptions | None = None,
 ) -> torch.Tensor:
     """Advance the convolution by one token per sequence over a paged history.
@@ -1343,10 +1466,24 @@ def causal_conv1d_decode(
             reading that slot, even if it contains NaNs. ``None`` resumes every live
             slot. Non-positive explicit indices remain inactive regardless of this mask;
             without ``state_indices``, slot zero is a valid sequence slot.
+        spec_decode: Optional :class:`SpecDecodeHistory` selecting speculative decode:
+            ``x`` is ``[T, C]`` holding ``N`` ragged rows (a token and its drafts) packed by
+            ``cu_seqlens``, and ``state`` is ``[num_slots, L, C]`` with ``L >= W - 1``.
+            ``state_indices`` is required and names one slot per row (``[N]``, may be
+            strided, such as column zero of a vLLM-style slot table). A row reads its history
+            from rows ``num_accepted_tokens[i] - 1`` onward and rewrites the slot from row
+            zero as the last ``W - 2`` history rows followed by its inputs, so the next step
+            can resume after any accepted prefix. Rows should hold at most ``L - W + 2``
+            tokens; inputs past the slot are not saved. Non-positive slots, and accepted
+            counts outside ``[1, L - W + 2]``, produce zero output and leave the pool
+            untouched; empty rows are untouched. Output rows outside
+            ``[cu_seqlens[0], cu_seqlens[-1])``, such as CUDA Graph padding, are zero.
+            ``has_initial_state`` is not supported.
         kernel_options: Optional :class:`ShortConvDecodeKernelOptions` selecting the schedule.
 
     Returns:
-        The activated contiguous output ``[num_sequences, C]``, same dtype as ``x``.
+        The activated contiguous output ``[num_sequences, C]`` (``[T, C]`` in speculative
+        decode), same dtype as ``x``.
 
     Inference-only: the single-token step has no backward, so gradient-tracking inputs
     are rejected when autograd is enabled.
@@ -1355,6 +1492,26 @@ def causal_conv1d_decode(
         kernel_options, DECODE_KERNEL_OPTION_SPEC, op_name="causal_conv1d_decode"
     )
     resolve_activation(activation)
+    if spec_decode is not None:
+        if has_initial_state is not None:
+            raise ValueError("speculative decode does not support has_initial_state")
+        if state_indices is None:
+            raise ValueError("speculative decode needs int32 state_indices, one slot per row")
+        forward_config = options["forward_config"]
+        if torch.is_grad_enabled() and any(t.requires_grad for t in (x, weight, state)):
+            raise RuntimeError(
+                "causal_conv1d_decode is inference-only and has no backward; use "
+                "causal_conv1d for training or call under torch.no_grad()"
+            )
+        return short_conv_ops.short_conv_spec_decode_op(
+            x,
+            weight,
+            state,
+            state_indices,
+            *spec_decode,
+            None if forward_config is None else forward_config.as_tuple(),
+            activation,
+        )
     if not x.is_cuda or (
         torch.is_grad_enabled() and any(tensor.requires_grad for tensor in (x, weight, state))
     ):

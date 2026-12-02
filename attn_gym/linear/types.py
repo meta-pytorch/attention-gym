@@ -66,6 +66,22 @@ class SpecDecodeCheckpoints(NamedTuple):
     checkpoint_slots: torch.Tensor
 
 
+class SpecDecodeHistory(NamedTuple):
+    """Select speculative decode in ``causal_conv1d_decode`` over sliding history slots.
+
+    ``x`` holds ``N`` ragged verify rows (a token and its drafts) packed by the int32
+    ``[N + 1]`` offsets ``cu_seqlens``. ``num_accepted_tokens`` is a contiguous int32 ``[N]``
+    vector of read-only metadata from the previous step's verification: how many of the tokens
+    that step saved into the slot were accepted. Row ``i`` resumes after them, reading its
+    history from slot rows ``num_accepted_tokens[i] - 1`` onward. Unlike GDN's
+    :class:`SpecDecodeCheckpoints`, one slot holds every checkpoint, because a convolution's
+    state after token ``t`` is just the slot rows that follow it.
+    """
+
+    cu_seqlens: torch.Tensor
+    num_accepted_tokens: torch.Tensor
+
+
 class ReplayState(NamedTuple):
     """Persistent token cache used by replay-backed paged KDA.
 
@@ -240,6 +256,7 @@ __all__ = [
     "RecurrentKernelOptions",
     "ReplayState",
     "SpecDecodeCheckpoints",
+    "SpecDecodeHistory",
     "SplitOptions",
     "StateCheckpoints",
     "TuningOptions",

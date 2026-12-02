@@ -35,6 +35,12 @@ _BACKWARD_ARGS = (
     " *, str? activation=None)"
 )
 torch.library.define(
+    "attn_gym::_cute_short_conv_spec_decode",
+    "(Tensor x, Tensor weight, Tensor(a!) state, Tensor state_indices,"
+    " Tensor cu_seqlens, Tensor num_accepted_tokens, int[3]? schedule, str? activation)"
+    " -> Tensor",
+)
+torch.library.define(
     "attn_gym::_cute_short_conv_bwd",
     _BACKWARD_ARGS.format(initial_state="Tensor? initial_state") + " -> (Tensor, Tensor)",
 )
@@ -50,11 +56,12 @@ short_conv_backward_with_state_grad_op = (
 )
 short_conv_decode_op = torch.ops.attn_gym._cute_short_conv_decode.default
 short_conv_paged_forward_op = torch.ops.attn_gym._cute_short_conv_paged_fwd.default
-
+short_conv_spec_decode_op = torch.ops.attn_gym._cute_short_conv_spec_decode.default
 __all__ = [
     "short_conv_backward_op",
     "short_conv_backward_with_state_grad_op",
     "short_conv_decode_op",
     "short_conv_forward_op",
     "short_conv_paged_forward_op",
+    "short_conv_spec_decode_op",
 ]

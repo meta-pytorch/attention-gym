@@ -15,6 +15,7 @@ import torch.nn.functional as F
 pytest.importorskip("cutlass")
 
 import attn_gym.linear.short_conv.cute as cute_backend
+from attn_gym.linear import SpecDecodeHistory
 from attn_gym.linear.short_conv import activations, backward, forward
 from attn_gym.linear.short_conv.cute import (
     ShortConvConfig,
@@ -41,6 +42,9 @@ from attn_gym.linear.short_conv.ops import (
 )
 from attn_gym.linear.short_conv.ops import (
     short_conv_paged_forward_op as _paged_forward_op,
+)
+from attn_gym.linear.short_conv.ops import (
+    short_conv_spec_decode_op as _spec_decode_op,
 )
 from attn_gym.testing.kda import assert_relative_rms_within, relative_rms_error
 
@@ -3365,3 +3369,389 @@ def test_short_conv_initial_state_gradient_folds_sequences_past_grid_limit(monke
     forced = gradient(x, weight, offsets, initial_state, incoming)
     torch.testing.assert_close(forced, actual, rtol=0, atol=0)
     assert compile_fn.cache_info().currsize == specializations + 1
+
+
+# Speculative-decoding verify rows: ragged rows of a token and its drafts over a sliding history.
+
+
+def _spec_inputs(
+    *,
+    dtype: torch.dtype,
+    width: int,
+    num_drafts: int,
+    sequences: int = 9,
+    channels: int = 80,
+    slots: int = 16,
+    slot_padding: int = 8,
+    seed: int = 0,
+):
+    """Ragged verify rows with mixed accepted counts and edge rows.
+
+    Row 2 has a null slot, rows 3 and 4 accepted counts outside ``[1, num_drafts + 1]``, row 5
+    two tokens more than its slot holds, and the last row is empty. One padding token precedes
+    the first row and two follow the last. Slots are ``slot_padding`` elements apart.
+    """
+    generator = torch.Generator(device="cpu").manual_seed(seed)
+    state_rows = width - 1 + num_drafts
+    lengths = torch.randint(1, num_drafts + 2, (sequences,), generator=generator)
+    lengths[0] = num_drafts + 1
+    lengths[5] = num_drafts + 3
+    lengths[-1] = 0
+    cu_seqlens = torch.ones(sequences + 1, dtype=torch.int32)
+    cu_seqlens[1:] += lengths.cumsum(0).int()
+    accepted = torch.randint(1, num_drafts + 2, (sequences,), generator=generator)
+    accepted[0] = num_drafts + 1
+    accepted[1] = 1
+    accepted[3] = 0
+    accepted[4] = num_drafts + 2
+    slot_table = torch.zeros(sequences, num_drafts + 1, dtype=torch.int32)
+    slot_table[:, 0] = torch.randperm(slots - 1, generator=generator)[:sequences] + 1
+    slot_table[2, 0] = 0
+    tokens = int(cu_seqlens[-1]) + 2
+    x = torch.randn(tokens, channels, generator=generator).to("cuda", dtype)
+    weight = (torch.randn(channels, width, generator=generator) * 0.5).to("cuda", dtype)
+    storage = torch.randn(slots, state_rows * channels + slot_padding, generator=generator)
+    storage = storage.to("cuda", dtype)
+    state = storage[:, : state_rows * channels].view(slots, state_rows, channels)
+    return (
+        x,
+        weight,
+        state,
+        storage,
+        slot_table.cuda(),
+        accepted.to("cuda", torch.int32),
+        cu_seqlens.cuda(),
+    )
+
+
+def _spec_reference(x, weight, state, slots, accepted, cu_seqlens, activation):
+    """Convolve each row over its accepted history and roll the window in float64.
+
+    Null slots, accepted counts outside the history, and padding rows produce zeros; inputs
+    past the slot's ``L`` rows are not saved.
+    """
+    width, state_rows = weight.shape[1], state.shape[1]
+    output = torch.zeros(x.shape, dtype=torch.float64, device=x.device)
+    expected_state = state.clone()
+    w = weight.double()
+    bounds = cu_seqlens.tolist()
+    for sequence, slot in enumerate(slots.tolist()):
+        start, end = bounds[sequence], bounds[sequence + 1]
+        offset = int(accepted[sequence]) - 1
+        if slot <= 0 or start == end or not 0 <= offset <= state_rows - width + 1:
+            continue
+        history = state[slot, offset : offset + width - 1]
+        window = torch.cat([history, x[start:end]]).double()
+        for position in range(end - start):
+            output[start + position] = (window[position : position + width].T * w).sum(-1)
+        kept = state[slot, offset + 1 : offset + width - 1]
+        rolled = torch.cat([kept, x[start:end]])[:state_rows]
+        expected_state[slot, : rolled.shape[0]] = rolled
+    if activation == "silu":
+        output = F.silu(output)
+    return output, expected_state
+
+
+@pytest.mark.parametrize("activation", ["silu", None])
+@pytest.mark.parametrize("num_drafts", [1, 3])
+@pytest.mark.parametrize("width", [2, 3, 4])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_short_conv_spec_decode_matches_reference(
+    deterministic_algorithms, monkeypatch, dtype, width, num_drafts, activation
+):
+    """Rows resume after any accepted prefix; edge rows zero their output and never write
+    outside their slot."""
+    # The output starts as NaN, so a row the kernel leaves unwritten cannot match the zeros.
+    monkeypatch.setattr(torch.utils.deterministic, "fill_uninitialized_memory", True)
+    x, weight, state, storage, slot_table, accepted, cu_seqlens = _spec_inputs(
+        dtype=dtype, width=width, num_drafts=num_drafts
+    )
+    expected, expected_state = _spec_reference(
+        x, weight, state, slot_table[:, 0], accepted, cu_seqlens, activation
+    )
+    initial_storage = storage.clone()
+
+    # Column zero of a strided slot table names each row's conv slot.
+    actual = causal_conv1d_decode(
+        x,
+        weight,
+        state,
+        activation=activation,
+        state_indices=slot_table[:, 0],
+        spec_decode=SpecDecodeHistory(cu_seqlens, accepted),
+    )
+
+    tolerance = 2e-2 if dtype == torch.bfloat16 else 2e-3
+    torch.testing.assert_close(actual.double(), expected, rtol=tolerance, atol=tolerance)
+    torch.testing.assert_close(state, expected_state, rtol=0, atol=0)
+    state_elements = state.shape[1] * state.shape[2]
+    torch.testing.assert_close(
+        storage[:, state_elements:], initial_storage[:, state_elements:], rtol=0, atol=0
+    )
+
+
+def _uniform_spec_reference(x, weight, state, slots, accepted, activation):
+    """Vectorized ``_spec_reference`` for rows that each hold ``L - W + 2`` tokens."""
+    width, state_rows = weight.shape[1], state.shape[1]
+    sequences, row_tokens = slots.shape[0], state_rows - width + 2
+    rows = (accepted.long() - 1)[:, None] + torch.arange(width - 1, device=x.device)
+    history = state[slots.long()[:, None], rows]
+    inputs = x[: sequences * row_tokens].view(sequences, row_tokens, -1)
+    window = torch.cat([history, inputs], 1).double()
+    output = (window.unfold(1, width, 1) * weight.double()).sum(-1).flatten(0, 1)
+    expected_state = state.clone()
+    expected_state[slots.long()] = torch.cat([history[:, 1:], inputs], 1)
+    return (F.silu(output) if activation == "silu" else output), expected_state
+
+
+@pytest.mark.parametrize(
+    ("dtype", "channels", "config", "slot_padding"),
+    [
+        pytest.param(torch.bfloat16, 4096, None, 8, id="default-channel-pairs"),
+        pytest.param(
+            torch.bfloat16, 4096, ShortConvConfig(128, 8, 1), 1, id="16B-odd-slot-stride"
+        ),
+        pytest.param(torch.float32, 4096, ShortConvConfig(128, 4, 1), 8, id="fp32-16B"),
+        pytest.param(torch.bfloat16, 96, ShortConvConfig(64, 8, 1), 8, id="partial-block"),
+    ],
+)
+def test_short_conv_spec_decode_channel_groups(dtype, channels, config, slot_padding):
+    """Vector channel groups over many channel blocks, including the default schedule once
+    ``N * C > 65536`` and 16-byte groups over slots whose stride is not a vector multiple."""
+    sequences = 24
+    if config is None:
+        assert cute_backend._spec_decode_config(channels, sequences, 2).channels_per_thread == 2
+    x, weight, state, storage, slot_table, accepted, cu_seqlens = _spec_inputs(
+        dtype=dtype,
+        width=4,
+        num_drafts=3,
+        sequences=sequences,
+        channels=channels,
+        slots=32,
+        slot_padding=slot_padding,
+    )
+    expected, expected_state = _spec_reference(
+        x, weight, state, slot_table[:, 0], accepted, cu_seqlens, "silu"
+    )
+    initial_storage = storage.clone()
+    actual = causal_conv1d_decode(
+        x,
+        weight,
+        state,
+        activation="silu",
+        state_indices=slot_table[:, 0],
+        spec_decode=SpecDecodeHistory(cu_seqlens, accepted),
+        kernel_options=None if config is None else {"forward_config": config},
+    )
+    tolerance = 2e-2 if dtype == torch.bfloat16 else 2e-3
+    torch.testing.assert_close(actual.double(), expected, rtol=tolerance, atol=tolerance)
+    torch.testing.assert_close(state, expected_state, rtol=0, atol=0)
+    state_elements = state.shape[1] * state.shape[2]
+    torch.testing.assert_close(
+        storage[:, state_elements:], initial_storage[:, state_elements:], rtol=0, atol=0
+    )
+
+
+def test_short_conv_spec_decode_reuses_compile_across_counts():
+    """Token, row and slot counts are runtime values: one compile per grid variant, correct on
+    both sides of the 65535-row grid limit."""
+    compile_fn = forward._compile_spec_decode
+    compile_fn.cache_clear()
+    width, num_drafts, channels = 4, 1, 32
+    row_tokens = num_drafts + 1
+    weight = torch.randn(channels, width, device="cuda", dtype=torch.bfloat16) * 0.5
+    options = {"forward_config": ShortConvConfig(32, 1, 1)}
+    for sequences, specializations in _SEQUENCE_COUNT_CLASSES:
+        slots = sequences + 1 + sequences % 5
+        state = torch.randn(slots, width - 1 + num_drafts, channels, device="cuda").bfloat16()
+        slot_ids = (torch.randperm(slots - 1, device="cuda")[:sequences] + 1).int()
+        accepted = torch.randint(1, row_tokens + 1, (sequences,), device="cuda").int()
+        cu_seqlens = torch.arange(sequences + 1, device="cuda", dtype=torch.int32) * row_tokens
+        rows = sequences * row_tokens
+        x = torch.randn(rows + sequences % 3, channels, device="cuda").bfloat16()
+        expected, expected_state = _uniform_spec_reference(
+            x, weight, state, slot_ids, accepted, "silu"
+        )
+        actual = causal_conv1d_decode(
+            x,
+            weight,
+            state,
+            activation="silu",
+            state_indices=slot_ids,
+            spec_decode=SpecDecodeHistory(cu_seqlens, accepted),
+            kernel_options=options,
+        )
+        torch.testing.assert_close(actual[:rows].double(), expected, rtol=2e-2, atol=2e-2)
+        assert not actual[rows:].any(), sequences
+        torch.testing.assert_close(state, expected_state, rtol=0, atol=0)
+        assert compile_fn.cache_info().currsize == specializations, sequences
+
+
+def test_short_conv_spec_decode_fullgraph(fresh_compile_cache):
+    """The speculative path traces into one dynamic graph that matches eager bitwise."""
+    compiled = torch.compile(causal_conv1d_decode, fullgraph=True, dynamic=True)
+    with torch._dynamo.config.patch(error_on_recompile=True):
+        for sequences in (7, 11):  # neither equals L = 6, which duck sizing would tie
+            x, weight, state, _, slot_table, accepted, cu_seqlens = _spec_inputs(
+                dtype=torch.bfloat16, width=4, num_drafts=3, sequences=sequences, seed=sequences
+            )
+            kwargs = {
+                "activation": "silu",
+                "state_indices": slot_table[:, 0],
+                "spec_decode": SpecDecodeHistory(cu_seqlens, accepted),
+            }
+            expected_state = state.clone()
+            expected = causal_conv1d_decode(x, weight, expected_state, **kwargs)
+            actual = compiled(x, weight, state, **kwargs)
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+            torch.testing.assert_close(state, expected_state, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("width", [2, 4])
+def test_short_conv_spec_decode_checked_build(monkeypatch, width):
+    """A bounds-checked build (warpdrive ``checked=True``) matches the reference on rows with no,
+    one, partial, full and past-the-slot token counts, plus padding rows."""
+    build = forward.CausalConv1dSpecDecode.get_or_build
+    monkeypatch.setattr(
+        forward.CausalConv1dSpecDecode,
+        "get_or_build",
+        lambda *args, **kwargs: build(*args, checked=True, **kwargs),
+    )
+    x, weight, state, _, slot_table, accepted, cu_seqlens = _spec_inputs(
+        dtype=torch.bfloat16, width=width, num_drafts=3
+    )
+    expected, expected_state = _spec_reference(
+        x, weight, state, slot_table[:, 0], accepted, cu_seqlens, "silu"
+    )
+    actual = causal_conv1d_decode(
+        x,
+        weight,
+        state,
+        activation="silu",
+        state_indices=slot_table[:, 0],
+        spec_decode=SpecDecodeHistory(cu_seqlens, accepted),
+    )
+    torch.testing.assert_close(actual.double(), expected, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(state, expected_state, rtol=0, atol=0)
+
+
+def test_short_conv_spec_decode_steps_equal_dense_conv_over_accepted_tokens():
+    """Chained verify steps reproduce one dense convolution over the accepted stream."""
+    torch.manual_seed(3)
+    width, num_drafts, channels, steps = 4, 3, 64, 6
+    weight = torch.randn(channels, width, device="cuda", dtype=torch.float32) * 0.5
+    state = torch.zeros(2, width - 1 + num_drafts, channels, device="cuda")
+    slots = torch.tensor([1], device="cuda", dtype=torch.int32)
+    cu_seqlens = torch.tensor([0, num_drafts + 1], device="cuda", dtype=torch.int32)
+    accepted = torch.tensor([width - 1], device="cuda", dtype=torch.int32)
+    stream, outputs = [], []
+    for step in range(steps):
+        x = torch.randn(num_drafts + 1, channels, device="cuda")
+        out = causal_conv1d_decode(
+            x,
+            weight,
+            state,
+            activation="silu",
+            state_indices=slots,
+            spec_decode=SpecDecodeHistory(cu_seqlens, accepted),
+        )
+        keep = 1 + step % (num_drafts + 1)
+        stream.append(x[:keep])
+        outputs.append(out[:keep])
+        accepted.fill_(keep)
+
+    dense = causal_conv1d(torch.cat(stream).unsqueeze(0), weight, activation="silu")[0]
+    torch.testing.assert_close(torch.cat(outputs), dense, rtol=2e-3, atol=2e-3)
+
+
+def test_short_conv_spec_decode_cuda_graph_replays_new_routing():
+    """Slots, accepted counts, and row offsets are read on device at replay."""
+    x, weight, state, _, slot_table, accepted, cu_seqlens = _spec_inputs(
+        dtype=torch.bfloat16, width=4, num_drafts=3
+    )
+    slots = slot_table[:, 0].clone()
+    kwargs = {
+        "activation": "silu",
+        "state_indices": slots,
+        "spec_decode": SpecDecodeHistory(cu_seqlens, accepted),
+    }
+    causal_conv1d_decode(x, weight, state.clone(), **kwargs)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = causal_conv1d_decode(x, weight, state, **kwargs)
+
+    slots.copy_(slots.flip(0))
+    accepted.copy_(torch.ones_like(accepted))
+    initial_state = state.clone()
+    graph.replay()
+
+    expected, expected_state = _spec_reference(
+        x, weight, initial_state, slots, accepted, cu_seqlens, "silu"
+    )
+    torch.testing.assert_close(captured.double(), expected, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(state, expected_state, rtol=0, atol=0)
+
+
+def test_short_conv_spec_decode_custom_op_registration():
+    x, weight, state, _, slot_table, accepted, cu_seqlens = _spec_inputs(
+        dtype=torch.bfloat16, width=4, num_drafts=3
+    )
+    torch.library.opcheck(
+        _spec_decode_op,
+        (x, weight, state.clone(), slot_table[:, 0], cu_seqlens, accepted, None, "silu"),
+    )
+
+
+def test_short_conv_spec_decode_validates_inputs():
+    x, weight, state, storage, slot_table, accepted, cu_seqlens = _spec_inputs(
+        dtype=torch.bfloat16, width=4, num_drafts=3
+    )
+    slots = slot_table[:, 0]
+    with pytest.raises(ValueError, match="has_initial_state"):
+        causal_conv1d_decode(
+            x,
+            weight,
+            state,
+            state_indices=slots,
+            spec_decode=SpecDecodeHistory(cu_seqlens, accepted),
+            has_initial_state=torch.ones_like(slots, dtype=torch.bool),
+        )
+    with pytest.raises(ValueError, match="state_indices"):
+        causal_conv1d_decode(x, weight, state, spec_decode=SpecDecodeHistory(cu_seqlens, accepted))
+    # The custom op validates on its own, including one slot per row rather than a table.
+    with pytest.raises(ValueError, match="state_indices must be int32"):
+        causal_conv1d_decode(
+            x,
+            weight,
+            state,
+            state_indices=slot_table,
+            spec_decode=SpecDecodeHistory(cu_seqlens, accepted),
+        )
+    with pytest.raises(ValueError, match="forward_config"):
+        _spec_decode_op(x, weight, state, slots, cu_seqlens, accepted, [48, 1, 1], None)
+    with pytest.raises(ValueError, match="state must have shape"):
+        causal_conv1d_decode(
+            x,
+            weight,
+            state[:, :2],
+            state_indices=slots,
+            spec_decode=SpecDecodeHistory(cu_seqlens, accepted),
+        )
+    with pytest.raises(ValueError, match="must not alias"):
+        causal_conv1d_decode(
+            storage.flatten()[: x.numel()].view_as(x),
+            weight,
+            state,
+            state_indices=slots,
+            spec_decode=SpecDecodeHistory(cu_seqlens, accepted),
+        )
+    with pytest.raises(ValueError, match="activation"):
+        causal_conv1d_decode(
+            x,
+            weight,
+            state,
+            activation="relu",
+            state_indices=slots,
+            spec_decode=SpecDecodeHistory(cu_seqlens, accepted),
+        )

@@ -29,6 +29,7 @@ from attn_gym.linear.types import (
     Impl,
     RecurrentKernelOptions,
     SpecDecodeCheckpoints,
+    SpecDecodeHistory,
     StateCheckpoints,
     TuningOptions,
 )
@@ -68,6 +69,7 @@ GENERIC_OPS = [
     "RecurrentKernelOptions",
     "ReplayState",
     "SpecDecodeCheckpoints",
+    "SpecDecodeHistory",
     "StateCheckpoints",
     "TuningOptions",
     "active_token_mask",
