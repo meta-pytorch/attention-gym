@@ -9,6 +9,8 @@ staged handles that context parallelism differentiates inside its own autograd f
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -17,6 +19,7 @@ pytest.importorskip("cutlass.cute", reason="the warpdrive backend requires CuTeD
 
 from attn_gym._backends.arch import cuda_runs_sm100_kernels
 from attn_gym.linear import chunk_kda
+from attn_gym.testing.kda import cumulative_sequence_offsets
 
 pytestmark = pytest.mark.skipif(
     not cuda_runs_sm100_kernels(),
@@ -109,7 +112,8 @@ def _respans(lengths, pieces):
 # (test_every_sm_budget_has_fixtures).
 ONE_SEQUENCE = [([512], heads) for heads in (8, 4, 2, 1)]
 LONG_SEQUENCE = [([2048], heads) for heads in (8, 4, 2, 1)]
-RAGGED = [*(([300, 700, 0, 1000], heads) for heads in (4, 2, 1)), ([600, 1400, 0, 2000], 1)]
+# Repeated one-token rows exercise both chunk parities when one CTA processes the pack.
+RAGGED = [*(([300, 1, 0, 1699], heads) for heads in (4, 2, 1)), ([592, 1, 0, 3407], 1)]
 # A long sequence behind empty ones, whose slot ceilings overflow the wave (``_respans``): the
 # forward's serial mirror (``piece_chain.sequence_pieces``) must respan as the table does.
 RESPAN = [*(([0, 0, 0, 1792], heads) for heads in (4, 2, 1)), ([0, 0, 0, 3584], 1)]
@@ -219,12 +223,13 @@ def test_fp32_initial_state_reaches_a_staged_fallback_backward() -> None:
         )
 
 
-@pytest.mark.parametrize("dtype, value", [PRECISIONS[1], PRECISIONS[3]])
+@pytest.mark.parametrize("dtype, value", PRECISIONS)
 @pytest.mark.parametrize("pool", ["one_sequence", "ragged", "respan"])
-def test_entry_states_are_the_forward_states(pool, dtype, value) -> None:
-    """The forward stores, for each piece of the chain backward's piece table, the FP32 state
-    of the prefix before it: the final state of a forward over that prefix. The ``respan``
-    pack checks the forward's serial span against the table's overflow correction."""
+def test_entry_states_are_the_forward_states(pool, dtype, value, monkeypatch) -> None:
+    """Saving piece entries preserves outputs and final states; each entry is the FP32 final
+    state of its prefix. One CTA processes the ragged pack, including one-token rows after the
+    rings wrap; an empty sequence keeps its seed. The respan pack exercises table overflow.
+    """
     from attn_gym.linear._delta_rule.warpdrive import piece_chain
     from attn_gym.linear._delta_rule.warpdrive.drivers import kda
 
@@ -233,16 +238,32 @@ def test_entry_states_are_the_forward_states(pool, dtype, value) -> None:
     q, k, v, gate, beta = (t[0] for t in _inputs(tokens, heads, dtype, gate_scale=0.01))
     gen = torch.Generator(device="cuda").manual_seed(1)
     state = torch.randn(num_seqs, heads, 128, 128, device="cuda", generator=gen)
-    cu = torch.tensor([0, *torch.tensor(lengths).cumsum(0).tolist()], device="cuda")
-    cu = cu.to(torch.int32)
-    options = {"scale": 128**-0.5, "intra_chunk_dtypes": value or "bf16", "exact_recompute": True}
+    cu = cumulative_sequence_offsets(lengths)
+    options = {
+        "scale": 128**-0.5,
+        "intra_chunk_dtypes": value or "bf16",
+        "exact_recompute": True,
+        "output_final_state": True,
+    }
     rows = num_seqs * pieces
     entry = torch.full(kda.entry_state_shape(rows, heads, 128, 128), torch.nan, device="cuda")
-    output, _ = kda.kda_forward(q, k, v, gate, beta, cu, initial_state=state, **options)
-    stored, _ = kda.kda_forward(
-        q, k, v, gate, beta, cu, initial_state=state, entry_states=entry, **options
-    )
-    assert torch.equal(stored, output)
+    operands = q, k, v, gate, beta, cu
+    output, final = kda.kda_forward(*operands, initial_state=state, **options)
+    with monkeypatch.context() as patch:
+        if pool == "ragged":
+            # Keep the value tiles and pieces; shrink only the entry-saving grid so one CTA
+            # crosses every row boundary regardless of the GPU's SM count.
+            plan = kda.ForwardPlan.build(tokens, num_seqs, heads, 128, q.device)
+            patch.setattr(kda.ForwardPlan, "build", lambda *args: replace(plan, num_sm=1))
+        stored, stored_final = kda.kda_forward(
+            *operands, initial_state=state, entry_states=entry, **options
+        )
+
+    def bits(x: torch.Tensor) -> torch.Tensor:
+        return x.contiguous().view(torch.uint8)
+
+    assert torch.equal(bits(stored), bits(output))
+    assert torch.equal(bits(stored_final), bits(final))
 
     table = piece_chain.piece_table_layout(num_seqs, pieces, heads)
     words = torch.zeros(table.nbytes // 4, dtype=torch.int32, device="cuda")
@@ -268,6 +289,7 @@ def test_entry_states_are_the_forward_states(pool, dtype, value) -> None:
         first, last = (main_rows[seq : seq + 2] // heads).tolist()
         start = int(cu[seq])
         if int(cu[seq + 1]) == start:
+            assert torch.equal(bits(stored_final[seq]), bits(state[seq]))
             continue  # an empty sequence runs no piece
         for slot in range(first, last):
             stop = int(cu_pieces[slot])
@@ -276,10 +298,10 @@ def test_entry_states_are_the_forward_states(pool, dtype, value) -> None:
                 *(t[prefix] for t in (q, k, v, gate, beta)),
                 torch.tensor([0, stop - start], dtype=torch.int32, device="cuda"),
                 initial_state=state[seq : seq + 1].clone(),
-                output_final_state=True,
+                batch_invariant=True,  # the reference is an uncut scan of this prefix
                 **options,
             )
-            assert torch.equal(entry[slot], want[0]), (seq, slot)
+            assert torch.equal(bits(entry[slot]), bits(want[0])), (seq, slot)
 
 
 @pytest.mark.parametrize(
