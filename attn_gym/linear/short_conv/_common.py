@@ -8,7 +8,6 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import ClassVar
 
 import cutlass
@@ -16,22 +15,11 @@ from cutlass import Float32, Int32, Int64, cute
 
 from attn_gym._backends.cute.device import upper_bound
 from attn_gym._backends.cute.utils import CuteDType
+from attn_gym.linear.short_conv.types import ShortConvConfig
 from attn_gym.utils import cdiv
 from attn_gym.warpdrive.cache import make_fake_strided_tensor
 from attn_gym.warpdrive.kernel import WARP_SIZE, Local, RoleConfig, WarpSpecialized, role
 from attn_gym.warpdrive.scheduling import BoundWork, OneShot, WorkStream
-
-
-@dataclass(frozen=True)
-class ShortConvConfig:
-    """Compile-time launch and register-tiling specialization."""
-
-    threads: int
-    channels_per_thread: int
-    times_per_block: int
-
-    def as_tuple(self) -> tuple[int, int, int]:
-        return self.threads, self.channels_per_thread, self.times_per_block
 
 
 @cute.jit

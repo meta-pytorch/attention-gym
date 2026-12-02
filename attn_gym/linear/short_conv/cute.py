@@ -22,7 +22,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from numbers import Integral
-from typing import NamedTuple, TypedDict
+from typing import NamedTuple
 
 import torch
 
@@ -37,7 +37,7 @@ from attn_gym._backends.cute.utils import (
 from attn_gym._backends.tune import tune
 from attn_gym._cu_seqlens import validate_packed_offsets
 from attn_gym.linear.short_conv import ops as short_conv_ops
-from attn_gym.linear.short_conv._common import ShortConvConfig, ShortConvKernel
+from attn_gym.linear.short_conv._common import ShortConvKernel
 from attn_gym.linear.short_conv.activations import Activation, resolve_activation
 from attn_gym.linear.short_conv.backward import (
     CausalConv1dSiluInitialStateGradient,
@@ -60,7 +60,14 @@ from attn_gym.linear.short_conv.forward import (
     _compile_paged_forward,
     _compile_paged_state_update,
 )
-from attn_gym.types import KernelOptionSpec, validate_kernel_options
+from attn_gym.linear.short_conv.types import (
+    DECODE_KERNEL_OPTION_SPEC,
+    KERNEL_OPTION_SPEC,
+    ShortConvConfig,
+    ShortConvDecodeKernelOptions,
+    ShortConvKernelOptions,
+)
+from attn_gym.types import validate_kernel_options
 from attn_gym.utils import cdiv
 from attn_gym.warpdrive.scheduling import INT32_MAX, OneShot
 
@@ -132,44 +139,6 @@ _DEFAULT_SCHEDULES = {
         ShortConvConfig(128, 2, 16),
         ShortConvConfig(128, 4, 32),
     ),
-}
-
-
-class ShortConvDecodeKernelOptions(TypedDict, total=False):
-    """Kernel options of :func:`causal_conv1d_decode`."""
-
-    forward_config: ShortConvConfig
-    """Forward schedule specialization. Defaults to a measured schedule for the inputs and
-    device."""
-
-
-class ShortConvKernelOptions(ShortConvDecodeKernelOptions, total=False):
-    """Kernel options of :func:`causal_conv1d`.
-
-    An absent schedule uses the measured default for the dtype and layout. The operation never
-    benchmarks on its own, so there is no ``autotune`` key; :func:`tune_causal_conv1d` selects
-    schedules explicitly.
-    """
-
-    input_grad_config: ShortConvConfig
-    """Input-gradient schedule specialization."""
-
-    weight_grad_config: ShortConvConfig
-    """Weight-gradient schedule specialization."""
-
-    persistent_tma_input_gradient: bool
-    """Use an explicit machine-bounded persistent worker grid for packed TMA input gradients.
-    Defaults to ``False`` because it favors overcaptured replays and can regress full-capacity
-    backward. Requires ``x``'s base and outer strides to be 16-byte aligned; backward raises
-    otherwise."""
-
-
-DECODE_KERNEL_OPTION_SPEC: KernelOptionSpec = {"forward_config": (ShortConvConfig, None)}
-KERNEL_OPTION_SPEC: KernelOptionSpec = {
-    **DECODE_KERNEL_OPTION_SPEC,
-    "input_grad_config": (ShortConvConfig, None),
-    "weight_grad_config": (ShortConvConfig, None),
-    "persistent_tma_input_gradient": (bool, False),
 }
 
 

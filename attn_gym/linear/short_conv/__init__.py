@@ -19,20 +19,22 @@ from attn_gym.linear.short_conv import ops as _ops
 if TYPE_CHECKING:
     from attn_gym.linear.short_conv.activations import register_activation
     from attn_gym.linear.short_conv.cute import (
-        ShortConvConfig,
-        ShortConvDecodeKernelOptions,
-        ShortConvKernelOptions,
         ShortConvTunedConfig,
         causal_conv1d,
         causal_conv1d_decode,
         paged_causal_conv1d,
         tune_causal_conv1d,
     )
+    from attn_gym.linear.short_conv.types import (
+        ShortConvConfig,
+        ShortConvDecodeKernelOptions,
+        ShortConvKernelOptions,
+    )
 
 _BACKEND_EXPORTS = {
-    "ShortConvConfig": "attn_gym.linear.short_conv.cute",
-    "ShortConvDecodeKernelOptions": "attn_gym.linear.short_conv.cute",
-    "ShortConvKernelOptions": "attn_gym.linear.short_conv.cute",
+    "ShortConvConfig": "attn_gym.linear.short_conv.types",
+    "ShortConvDecodeKernelOptions": "attn_gym.linear.short_conv.types",
+    "ShortConvKernelOptions": "attn_gym.linear.short_conv.types",
     "ShortConvTunedConfig": "attn_gym.linear.short_conv.cute",
     "causal_conv1d": "attn_gym.linear.short_conv.cute",
     "causal_conv1d_decode": "attn_gym.linear.short_conv.cute",
