@@ -7,9 +7,10 @@ from pathlib import Path
 
 import pytest
 
+import attn_gym.warpdrive
 from attn_gym.warpdrive.cache._key import _direct_imports, module_closure
 
-EXAMPLES = Path(__file__).resolve().parents[2] / "attn_gym" / "warpdrive" / "examples"
+EXAMPLES = Path(attn_gym.warpdrive.__file__).resolve().parent / "examples"
 PACKAGE = EXAMPLES / "megakernel"
 MODELS = sorted(EXAMPLES.glob("*_megakernel"))
 MODULES = [path for model in MODELS for path in sorted(model.glob("*.py"))]
