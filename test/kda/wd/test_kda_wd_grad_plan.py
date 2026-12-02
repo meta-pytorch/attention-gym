@@ -9,7 +9,6 @@ staged handles that context parallelism differentiates inside its own autograd f
 
 from __future__ import annotations
 
-from contextlib import nullcontext
 from dataclasses import replace
 
 import pytest
@@ -21,7 +20,6 @@ pytest.importorskip("cutlass.cute", reason="the warpdrive backend requires CuTeD
 from attn_gym._backends.arch import cuda_runs_sm100_kernels
 from attn_gym.linear import chunk_kda
 from attn_gym.testing.kda import cumulative_sequence_offsets
-from attn_gym.utils import cuda_kernel_profiler
 
 pytestmark = pytest.mark.skipif(
     not cuda_runs_sm100_kernels(),
@@ -114,7 +112,8 @@ def _respans(lengths, pieces):
 # (test_every_sm_budget_has_fixtures).
 ONE_SEQUENCE = [([512], heads) for heads in (8, 4, 2, 1)]
 LONG_SEQUENCE = [([2048], heads) for heads in (8, 4, 2, 1)]
-RAGGED = [*(([300, 700, 0, 1000], heads) for heads in (4, 2, 1)), ([600, 1400, 0, 2000], 1)]
+# Repeated one-token rows exercise both chunk parities when one CTA processes the pack.
+RAGGED = [*(([300, 1, 0, 1699], heads) for heads in (4, 2, 1)), ([592, 1, 0, 3407], 1)]
 # A long sequence behind empty ones, whose slot ceilings overflow the wave (``_respans``): the
 # forward's serial mirror (``piece_chain.sequence_pieces``) must respan as the table does.
 RESPAN = [*(([0, 0, 0, 1792], heads) for heads in (4, 2, 1)), ([0, 0, 0, 3584], 1)]
@@ -224,12 +223,12 @@ def test_fp32_initial_state_reaches_a_staged_fallback_backward() -> None:
         )
 
 
-@pytest.mark.parametrize("dtype, value", [PRECISIONS[1], PRECISIONS[3]])
+@pytest.mark.parametrize("dtype, value", PRECISIONS)
 @pytest.mark.parametrize("pool", ["one_sequence", "ragged", "respan"])
 def test_entry_states_are_the_forward_states(pool, dtype, value, monkeypatch) -> None:
     """Saving piece entries preserves outputs and final states; each entry is the FP32 final
-    state of its prefix. The ragged pack reuses one CTA across odd-length rows after the rings
-    wrap. The respan pack checks the forward's serial span against the table's overflow correction.
+    state of its prefix. One CTA processes the ragged pack, including one-token rows after the
+    rings wrap; an empty sequence keeps its seed. The respan pack exercises table overflow.
     """
     from attn_gym.linear._delta_rule.warpdrive import piece_chain
     from attn_gym.linear._delta_rule.warpdrive.drivers import kda
@@ -249,23 +248,16 @@ def test_entry_states_are_the_forward_states(pool, dtype, value, monkeypatch) ->
     rows = num_seqs * pieces
     entry = torch.full(kda.entry_state_shape(rows, heads, 128, 128), torch.nan, device="cuda")
     operands = q, k, v, gate, beta, cu
-    profile = cuda_kernel_profiler("wd_kda_prefill_") if pool == "ragged" else nullcontext()
-    with profile as trace, monkeypatch.context() as patch:
-        output, final = kda.kda_forward(*operands, initial_state=state, **options)
-        if trace is not None:
-            # Keep the value tiles and pieces; shrink only the entry-writing grid so one CTA
-            # crosses an odd row boundary regardless of the GPU's SM count.
+    output, final = kda.kda_forward(*operands, initial_state=state, **options)
+    with monkeypatch.context() as patch:
+        if pool == "ragged":
+            # Keep the value tiles and pieces; shrink only the entry-saving grid so one CTA
+            # crosses every row boundary regardless of the GPU's SM count.
             plan = kda.ForwardPlan.build(tokens, num_seqs, heads, 128, q.device)
             patch.setattr(kda.ForwardPlan, "build", lambda *args: replace(plan, num_sm=1))
         stored, stored_final = kda.kda_forward(
             *operands, initial_state=state, entry_states=entry, **options
         )
-    if trace is not None:
-        plain, saving_entries = [
-            n for n in trace["kernel_names"] if n.startswith("wd_kda_prefill_")
-        ]
-        assert "_loadpair" not in plain
-        assert ("_loadpair" in saving_entries) == (dtype == torch.bfloat16)
 
     def bits(x: torch.Tensor) -> torch.Tensor:
         return x.contiguous().view(torch.uint8)

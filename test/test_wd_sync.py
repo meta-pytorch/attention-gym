@@ -226,7 +226,7 @@ KERNELS = [
     ],
     (
         "kda_prefill",
-        "KdaPrefill",
+        "KdaLoadPairPrefill",
         ("bf16", "bf16", 128, 64, 2, True, True, 0, 152),
         {"beta_dtype": "fp32", "state_dtype": "fp32", **TF32},
     ),
@@ -268,22 +268,25 @@ KERNELS = [
     ),
     (
         "kda_prefill",
-        "KdaPrefill",
+        "KdaLoadPairPrefill",
         ("bf16", "fp32", 128, 64, 2, False, False, 0, 152),
         {"beta_dtype": "fp32", "state_dtype": None, **TF32},
     ),
     (
         "kda_prefill",
-        "KdaPrefill",
+        "KdaLoadPairPrefill",
         ("bf16", "fp32", 128, 64, 2, True, False, 0, 152),
         {"beta_dtype": "fp32", "state_dtype": "fp32", **TF32},
     ),
-    (
-        "kda_prefill",
-        "KdaPrefill",
-        ("bf16", "fp32", 128, 64, 2, True, True, 0, 152),
-        {"beta_dtype": "fp32", "state_dtype": "fp32", **TF32},
-    ),
+    *[
+        (
+            "kda_prefill",
+            "KdaLoadPairPrefill",
+            ("bf16", "fp32", 128, 64, 2, True, True, 0, 152),
+            {"beta_dtype": "fp32", "state_dtype": "fp32", **precision},
+        )
+        for precision in (BF16_OPERANDS, TF32_BF16, TF32)
+    ],
     (
         "kda_prefill",
         "KdaPrefill",
@@ -298,7 +301,7 @@ KERNELS = [
     ),
     (
         "kda_prefill",
-        "KdaPrefill",
+        "KdaLoadPairPrefill",
         ("fp16", "fp32", 128, 64, 2, True, True, 0, 152),
         {"beta_dtype": "fp32", "state_dtype": "fp32", **TF32_FP16},
     ),
@@ -521,7 +524,7 @@ KERNELS += [
     ),
     (
         "kda_prefill",
-        "KdaPrefill",
+        "KdaLoadPairPrefill",
         ("bf16", "fp32", 128, 64, 2, True, True, 2, 152),
         {"beta_dtype": "fp32", "state_dtype": "bf16", **TF32},
     ),
@@ -569,13 +572,10 @@ def _kda_paged(paged_state: int, tiles_per_head: int, state_dtype=FP32) -> tuple
 # (bundle module, _compile_warmup_forward arguments[, keyword arguments])
 BUNDLES = [
     # Piece entries are supplied by the training bundle, not by the standalone prefill.
-    pytest.param(
-        (
-            "kda_warmup_forward",
-            (None, 152, BF16, FP32, FP32, I32, None, None, 128, 128, 2, False, False),
-            {"entry_states": True, **TF32_BF16},
-        ),
-        id="kda_paired_inverse",
+    (
+        "kda_warmup_forward",
+        (None, 152, BF16, FP32, FP32, I32, None, None, 128, 128, 2, False, False),
+        {"entry_states": True, **TF32_BF16},
     ),
     ("gdn_warmup_forward", _gdn_paged(True, 1)),
     ("gdn_warmup_forward", _gdn_paged(False, 2)),

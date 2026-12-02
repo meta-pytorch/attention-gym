@@ -45,7 +45,7 @@ The TMEM state recurrence between the MMA warp and the compute groups (fp16 stat
 KS / U accumulators, Y / U operands, state-update completion) uses the upstream signal-only
 barriers (``tstate``, ``TSTATE``): every stage they guard is reused only after a later handoff
 of the same recurrence, so a channel's reuse wait would only lengthen the per-chunk critical
-path. In the paired training schedule, regmma builds even inverses and load builds odd ones.
+path. With split value tiles, regmma builds even inverses and load builds odd ones.
 Parity spans every work-table row in the CTA's single OneShot unit. One solver releases KK and
 publishes T_inv per chunk; MMA reads them in order. Regmma and CG1 release beta on both schedules.
 CG1 drives its ``raw`` and ``beta`` consumer ends with one shared chunk counter through
@@ -193,7 +193,7 @@ INVERSE_LOAD_AHEAD = 2
 # Each solver must revisit its own KK/Tinv slots. The loader must reach the inverse before
 # blocking on the raw/beta stage whose release depends on that inverse's U.
 assert DECAY_STAGES % 2 == INTER_STAGES % 2 == 0
-assert INVERSE_LOAD_AHEAD < TF32_RAW_STAGES
+assert INVERSE_LOAD_AHEAD < min(RAW_STAGES, TF32_RAW_STAGES)
 O_STAGES = 2
 # CG1 releases chunk c-1's O accumulator only after staging Y(c), while the MMA warp claims
 # chunk c's slot before KS/QS/U(c): with one slot that would cycle, so keep two or more.
@@ -276,7 +276,7 @@ class KdaPrefill(WarpSpecialized):
     kda_common (``operand_dtypes`` resolves the public options). ``entry_states`` stores the
     fp32 state entering every piece of a chain backward's piece table (``store_entry``)."""
 
-    load_pair = False
+    inverse_load_ahead = 0
 
     def __init__(
         self,
@@ -387,11 +387,11 @@ class KdaPrefill(WarpSpecialized):
                 "mma": Umma,
                 "regmma": Warps,
                 "epilogue": Warps,
-                **({"load": Warps} if self.load_pair else {}),
+                **({"load": Warps} if self.inverse_load_ahead else {}),
             },
             # In the paired schedule exactly one of regmma/load reads each KK stage, alongside
             # mma and epilogue. Warpdrive derives counts for joins, not this partial rotation.
-            override={"empty_counts": 3} if self.load_pair else None,
+            override={"empty_counts": 3} if self.inverse_load_ahead else None,
             producer_sharing=rr,
             commit_fence=smem_commit,
             buffer={k: buf[k] for k in ("Kdecay", "Kinv", "Kdecay32") if k in buf},
@@ -414,7 +414,7 @@ class KdaPrefill(WarpSpecialized):
             commit_fence=smem_commit,
             buffer=buf["Tinv"],
             wait="spin",
-            override={"full_counts": 1} if self.load_pair else None,
+            override={"full_counts": 1} if self.inverse_load_ahead else None,
         )
         self.a = Ring(
             INTER_STAGES, Warps, Umma, commit_fence=smem_commit, buffer=buf["A"], wait="spin"
@@ -471,7 +471,6 @@ class KdaPrefill(WarpSpecialized):
             f"_t{self.tiles_per_head}_f{flags}{state_align_suffix(self.state_align)}"
             + ("_e" if self.entry_states else "")
             + precision_suffix(self.io, self.precision)
-            + ("_loadpair" if self.load_pair else "")
             + ("" if self.fastmath else "_nofm")
         )
 
@@ -596,7 +595,7 @@ class KdaPrefill(WarpSpecialized):
     @cute.jit
     def load_items(self, params, raw, beta, sched, work, lane, kk, tinv):
         offsets = None
-        if cutlass.const_expr(self.load_pair):
+        if cutlass.const_expr(self.inverse_load_ahead):
             offsets = self.inverse_offsets(lane)
         while work.valid:
             unit, _, _ = work.item
@@ -637,9 +636,9 @@ class KdaPrefill(WarpSpecialized):
         if lane < B_T and token < seqlen:
             carry = params.beta[start + token, head_o].to(Float32)
         # Load two epochs ahead of the odd inverse, then drain it before broadcasting a new row.
-        lag = INVERSE_LOAD_AHEAD if self.load_pair else 0
+        lag = self.inverse_load_ahead
         for chunk in cutlass.range(compute_start, write_end + lag, 1, unroll=1):
-            if cutlass.const_expr(not self.load_pair) or chunk < write_end:
+            if cutlass.const_expr(not self.inverse_load_ahead) or chunk < write_end:
                 with beta.produce() as bh:
                     bh.access(write=True, by="threads")
                     if lane < B_T:
@@ -652,13 +651,13 @@ class KdaPrefill(WarpSpecialized):
                 raw = self.load_chunk(
                     params, raw, rows, head_q, head_k, head_v, head_o, v_offset, descs
                 )
-            if cutlass.const_expr(self.load_pair):
+            if cutlass.const_expr(self.inverse_load_ahead):
                 local = chunk - compute_start - lag
                 if local >= 0 and (epoch + local) & 1:
                     kk, _, tinv = self.inverse_chunk(
                         params, kk, None, tinv, epoch + local, lane, offsets
                     )
-        if cutlass.const_expr(self.load_pair):
+        if cutlass.const_expr(self.inverse_load_ahead):
             epoch += write_end - compute_start
         return raw, beta, kk, tinv, epoch
 
@@ -1659,21 +1658,6 @@ class KdaPrefill(WarpSpecialized):
 
     # ---- register MMA (warp 12): KK, L, T_inv ---------------------------------------------
 
-    @role(warps=12, regs=56)
-    @cute.jit
-    def regmma(
-        self,
-        params: KdaPrefillParams,
-        *,
-        kk: Consumer,
-        beta: Consumer,
-        tinv: Producer,
-        sched: Consumer,
-        work: WorkCursor,
-        me: Local,
-    ):
-        return self.inverse_items(params, kk, beta, tinv, sched, work, me.lane)
-
     @cute.jit
     def inverse_offsets(self, lane):
         t_row = (lane & 7) + (8 if (lane // 8) & 1 else 0)
@@ -1688,8 +1672,20 @@ class KdaPrefill(WarpSpecialized):
         beta_hi_off = opaque_i32(4 * row_hi)
         return kd_offs, ki_offs, t_idx, row_lo, beta_lo_off, beta_hi_off
 
+    @role(warps=12, regs=56)
     @cute.jit
-    def inverse_items(self, params, kk, beta, tinv, sched, work, lane):
+    def regmma(
+        self,
+        params: KdaPrefillParams,
+        *,
+        kk: Consumer,
+        beta: Consumer,
+        tinv: Producer,
+        sched: Consumer,
+        work: WorkCursor,
+        me: Local,
+    ):
+        lane = me.lane
         offsets = self.inverse_offsets(lane)
         while work.valid:
             unit, _, _ = work.item
@@ -1699,13 +1695,16 @@ class KdaPrefill(WarpSpecialized):
             while tile < total:
                 _b, _h, _v, _ws, write_end, compute_start, _s, _len, _t = self.item(params, tile)
                 for local in cutlass.range(write_end - compute_start, unroll=1):
-                    if cutlass.const_expr(not self.load_pair) or ((epoch + local) & 1) == 0:
+                    if (
+                        cutlass.const_expr(not self.inverse_load_ahead)
+                        or ((epoch + local) & 1) == 0
+                    ):
                         kk, beta, tinv = self.inverse_chunk(
                             params, kk, beta, tinv, epoch + local, lane, offsets
                         )
                     else:
                         beta.consume_unread()
-                if cutlass.const_expr(self.load_pair):
+                if cutlass.const_expr(self.inverse_load_ahead):
                     epoch += write_end - compute_start
                 sched, tile = self.next_tile(sched)
             work.advance()
@@ -1714,7 +1713,7 @@ class KdaPrefill(WarpSpecialized):
     @cute.jit
     def inverse_chunk(self, params, kk, beta, tinv, epoch, lane, offsets):
         kd_offs, ki_offs, t_idx, row_lo, beta_lo_off, beta_hi_off = offsets
-        if cutlass.const_expr(self.load_pair):
+        if cutlass.const_expr(self.inverse_load_ahead):
             # The two roles visit disjoint parity slots. Seek their managed ends by CTA epoch,
             # not row-local chunk: an odd-length work item swaps which warp starts the next.
             kk.state = advance_state(
@@ -2267,7 +2266,7 @@ class KdaPrefill(WarpSpecialized):
 class KdaLoadPairPrefill(KdaPrefill):
     """The input warp issues TMA two chunks ahead, then builds odd chunks' inverses."""
 
-    load_pair = True
+    inverse_load_ahead = INVERSE_LOAD_AHEAD
 
     @role(warps=14, regs=56)
     @cute.jit
@@ -2284,6 +2283,12 @@ class KdaLoadPairPrefill(KdaPrefill):
         me: Local,
     ):
         return self.load_items(params, raw, beta, sched, work, me.lane, kk, tinv)
+
+
+def prefill_for_tiles(tiles_per_head: int) -> type[KdaPrefill]:
+    # The uncut planner splits V when both tiles fit in one wave. Keep the loader issuing
+    # transfers on unsplit packs: giving it inverse work slowed persistent one-chunk rows.
+    return KdaLoadPairPrefill if tiles_per_head == 2 else KdaPrefill
 
 
 # ---- standalone entry point (tests) ---------------------------------------------------------
@@ -2387,7 +2392,7 @@ def kda_prefill(
     for t in (initial_state, final):
         if t is not None:
             state_name = TORCH_NAMES[t.dtype]
-    op = KdaPrefill.get_or_build(
+    op = prefill_for_tiles(tiles_per_head).get_or_build(
         TORCH_NAMES[q.dtype],
         TORCH_NAMES[gate.dtype],
         d_k,
