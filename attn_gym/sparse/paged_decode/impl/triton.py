@@ -33,6 +33,9 @@ from attn_gym._backends.triton.utils import (
     requires_int64_offsets,
 )
 
+from . import triton_tiles
+from ._triton_common import finish_attention, natural_lse, selection_budget, window_start
+
 # log2(e) and ln(2) stay literals: Triton rechecks every module global a kernel reads on each
 # launch, and reading the shared LOG2_E/LN_2 constexprs added about 5 us of host time per call
 # (producer plus merge launch) on B200.
@@ -122,12 +125,6 @@ def _attend_tile(
     return acc, m_new, l_i
 
 
-@triton.jit
-def _natural_lse(m, l):
-    """Convert base-2 softmax statistics to natural-log LSE; an empty sum gives ``-inf``."""
-    return tl.where(l > 0, (m + tl.math.log2(l)) * 0.6931471805599453, float("-inf"))
-
-
 @triton.heuristics({"USE_INT64_OFFSETS": _requires_int64_decode_offsets})
 @triton.jit(
     do_not_specialize=[
@@ -159,6 +156,7 @@ def _paged_sparse_decode_kernel(
     Lse,
     PartialOut,
     PartialStats,
+    Handled,
     num_rows,
     num_sequences,
     num_splits,
@@ -210,6 +208,12 @@ def _paged_sparse_decode_kernel(
     if USE_PDL:
         tl.extra.cuda.gdc_launch_dependents()
 
+    if Handled is not None:  # noqa: SIM102 (compile-time guard for the optional pointer)
+        # Query tiles run first. Reuse a finite tile result, otherwise evaluate the exact
+        # selection here without reading unselected values.
+        if tl.load(Handled + row.to(tl.int64) * tl.num_programs(1) + kv_head):
+            return
+
     # One-token decode commonly puts row r in request r. Verify its bounds on the
     # device: equal row and request capacities alone do not establish ownership.
     sequence = tl.minimum(row, num_sequences - 1)
@@ -225,24 +229,19 @@ def _paged_sparse_decode_kernel(
         table_width = table_width.to(tl.int64)
         wtable_width = wtable_width.to(tl.int64)
 
-    window_start = tl.maximum(position + 1 - WINDOW, 0)
+    start = window_start(position, WINDOW)
     if SHARED_WINDOW:
         # Alignment gives the window ownership of the query's incomplete block, even at WINDOW=0.
-        window_start -= window_start % INDEX_BLOCK
+        start -= start % INDEX_BLOCK
     window_end = tl.minimum(position + 1, wtable_width * WINDOW_PAGE_SIZE)
-    num_window = tl.where(active, tl.maximum(window_end - window_start, 0), 0)
-    if HAS_TOPK_LENGTH:
-        num_blocks = tl.minimum(
-            tl.maximum(tl.load(TopkLength + row, mask=has_row, other=0), 0), topk
-        )
-    else:
-        num_blocks = topk
+    num_window = tl.where(active, tl.maximum(window_end - start, 0), 0)
+    num_blocks = selection_budget(TopkLength + row, topk, has_row, HAS_TOPK_LENGTH)
     if USE_INT64_OFFSETS:
         num_blocks = num_blocks.to(tl.int64)
     num_sparse = tl.where(active, num_blocks * INDEX_BLOCK, 0)
     if SHARED_WINDOW:
         # The int32 window start may fit while cdiv's intermediate addition overflows.
-        sparse_limit = window_start.to(tl.int64) if USE_INT64_OFFSETS else window_start
+        sparse_limit = start.to(tl.int64) if USE_INT64_OFFSETS else start
     else:
         sparse_limit = table_width * PAGE_SIZE
 
@@ -310,7 +309,7 @@ def _paged_sparse_decode_kernel(
             sparse_entry = block * INDEX_BLOCK + column % INDEX_BLOCK
             sparse_tile_offset = sparse_tiles.to(tl.int64) if USE_INT64_OFFSETS else sparse_tiles
             window_column = column - sparse_tile_offset * BLOCK_N
-            entry = tl.where(is_sparse, sparse_entry, window_start + window_column)
+            entry = tl.where(is_sparse, sparse_entry, start + window_column)
             valid = tl.where(
                 is_sparse,
                 (block >= 0) & (sparse_entry < sparse_limit),
@@ -372,7 +371,7 @@ def _paged_sparse_decode_kernel(
             first = (split - sparse_tiles % num_splits + num_splits) % num_splits
             for tile in range(first, window_tiles, num_splits):
                 column = tile * BLOCK_N + columns
-                entry = window_start + column
+                entry = start + column
                 valid = column < num_window
                 acc, m_i, l_i = _attend_tile(
                     q,
@@ -393,15 +392,9 @@ def _paged_sparse_decode_kernel(
 
     dims_v = tl.arange(0, HEAD_DIM_V)
     if num_splits == 1:
-        if HAS_SINK:
-            sink = tl.load(Sink + first_head + heads, mask=head_mask, other=0.0).to(tl.float32)
-            sink = sink * 1.4426950408889634
-            m_new = tl.maximum(m_i, sink)
-            alpha = tl.math.exp2(m_i - m_new)
-            l_i = l_i * alpha + tl.math.exp2(sink - m_new)
-            acc = acc * alpha[:, None]
-            m_i = m_new
-        out = tl.where(l_i[:, None] > 0, acc / l_i[:, None], 0.0)
+        out, m_i, l_i = finish_attention(
+            acc, m_i, l_i, Sink + first_head + heads, head_mask, HAS_SINK
+        )
         tl.store(
             Out
             + row.to(tl.int64) * stride_out_row
@@ -411,7 +404,7 @@ def _paged_sparse_decode_kernel(
             mask=head_mask[:, None],
         )
         if RETURN_LSE:
-            lse = _natural_lse(m_i, l_i)
+            lse = natural_lse(m_i, l_i)
             tl.store(Lse + row.to(tl.int64) * NUM_HEADS + first_head + heads, lse, mask=head_mask)
     else:
         partial_row = (split.to(tl.int64) * num_rows + row) * NUM_HEADS + first_head + heads
@@ -480,7 +473,7 @@ def _merge_splits_kernel(
     )
     # All value tiles compute the same denominator; only tile zero may write the shared LSE.
     if RETURN_LSE and tl.program_id(2) == 0:
-        lse = _natural_lse(m_safe, denominator)
+        lse = natural_lse(m_safe, denominator)
         tl.store(Lse + row.to(tl.int64) * NUM_HEADS + head, lse)
 
 
@@ -640,6 +633,28 @@ def paged_sparse_decode(
     # Compile-time flags suppress all accesses through placeholders for absent sink/LSE tensors.
     sink_arg = attention_sink if attention_sink is not None else query
     lse_arg = lse if lse is not None else out
+    handled = None
+    if num_splits == 1 and triton_tiles.supported(
+        query, value_cache, block_table, shared_window, topk, index_block_size
+    ):
+        handled = triton_tiles.launch(
+            query,
+            key_cache,
+            value_cache,
+            block_table,
+            indices,
+            cu_seqlens_q,
+            seqused_k,
+            topk_length,
+            sink_arg,
+            out,
+            lse_arg,
+            index_block_size=index_block_size,
+            window_size=window_size,
+            scale=scale,
+            has_sink=attention_sink is not None,
+            return_lse=return_lse,
+        )
 
     _paged_sparse_decode_kernel[(num_rows, kv_heads, num_splits)](
         query,
@@ -658,6 +673,7 @@ def paged_sparse_decode(
         lse_arg,
         partial_out,
         partial_stats,
+        handled,
         num_rows,
         seqused_k.shape[0],
         num_splits,
