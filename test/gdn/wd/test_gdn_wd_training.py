@@ -938,6 +938,8 @@ def test_gdn_wd_token_count_across_scan_buckets_reuses_uncut_compiles(
         gdn_warmup_backward._compile_warmup_backward,
     )
 
+    for fn in compile_fns:
+        fn.cache_clear()
     before = [fn.cache_info() for fn in compile_fns]
     for lengths in lengths_by_total:
         q, k, value, gate, beta, state, cu_seqlens = make_gdn_test_inputs(
