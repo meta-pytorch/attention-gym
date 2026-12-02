@@ -86,13 +86,13 @@ def test_stop_incremental_prefill_and_graph_rebuild():
     chat = Chat(model)
     turn = chat.reply("hi", None, 0.0, lambda *_: None)
     # Prompt positions 0-2; the prefill samples 3, then steps feed 3, 4, ... until the stop.
-    assert turn.text.split() == [str(t) for t in range(3, 13)]
+    assert turn.tokens == list(range(3, 13))
     assert model.prefills == [(0, 3)]
 
     model.backend.stop_at.fill_(20)
     turn = chat.reply("again", None, 0.0, lambda *_: None)
     assert model.prefills[-1] == (13, 3), "same graph: only the new prompt is prefilled"
-    assert turn.text.split() == [str(t) for t in range(16, 21)]
+    assert turn.tokens == list(range(16, 21))
 
     chat.reply("hot", 3, 0.5, lambda *_: None)  # a new graph: warm-up ran at positions 1-8
     assert model.prefills[-1][0] == 0, "the cached prefix must be rebuilt after warm-up"
@@ -161,7 +161,7 @@ def test_multi_token_steps_commit_variable_counts():
     model.backend = backend = SpecCountingBackend(7, [1, 3, 2])
     chat = Chat(model)
     turn = chat.reply("hi", None, 0.0, lambda *_: None)  # stops in a run's first step
-    assert turn.text.split() == [str(t) for t in range(3, 8)]
+    assert turn.tokens == list(range(3, 8))
     assert len(chat.cached) == 8
     assert not backend.written[len(chat.cached) + SYNC_EVERY :].any()
 
@@ -169,7 +169,7 @@ def test_multi_token_steps_commit_variable_counts():
     backend.calls.zero_()
     turn = chat.reply("again", 4, 0.0, lambda *_: None)  # the first run commits 1 + 3 tokens
     assert model.prefills[-1] == (8, 3)
-    assert turn.text.split() == ["11", "12", "13", "14"]
+    assert turn.tokens == [11, 12, 13, 14]
     chat.reply("more", 2, 0.0, lambda *_: None)
     assert model.prefills[-1] == (15, 3), "the reply's 4 tokens were all fed"
 

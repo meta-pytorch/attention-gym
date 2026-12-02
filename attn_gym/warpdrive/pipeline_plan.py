@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from attn_gym.warpdrive.channels import SIDES, RoundRobin
 from attn_gym.warpdrive.describe import is_pair, rank_label
 from attn_gym.warpdrive.profiler.pipeline.plan import (
     Dependency,
@@ -27,7 +28,9 @@ def plan_from_warpdrive(kernel, *, cta: int = 0, name: str | None = None) -> Pip
     the holding region ends.
 
     Before compilation, each channel is assumed to be used once per item. Compile the
-    kernel to obtain traced reuse distances.
+    kernel to obtain traced reuse distances. Named round-robin groups are recorded as
+    per-end ``Resource.epoch_walks``. Only pairs of joining ends contribute uniform edges on
+    such a ring; ``schedule`` cannot turn the rotating ends' role ranges into epoch timings.
     """
     kernel._collect()
     cluster = kernel.cluster
@@ -46,8 +49,18 @@ def plan_from_warpdrive(kernel, *, cta: int = 0, name: str | None = None) -> Pip
         producers = [p.name for p, _ in ch.producers if p.name in in_cta]
         consumers = [c.name for c, _ in ch.consumers if c.name in in_cta]
         if any(p != c for p in producers for c in consumers):
+            walks = ()
+            if any(isinstance(ch.sharing(s), RoundRobin) for s in SIDES):
+                walks = tuple(
+                    (side, ri.name, *ch.epoch_walk(side, ri))
+                    for side in SIDES
+                    for ri, _ in ch.bound(side)
+                )
+                joined = {who for _, who, _, step in walks if step == 1}
+                producers = [p for p in producers if p in joined]
+                consumers = [c for c in consumers if c in joined]
             channels[cname] = (ch, producers, consumers)
-            plan.add_resource(Resource(cname, cname, ch.n))
+            plan.add_resource(Resource(cname, cname, ch.n, epoch_walks=walks))
     downstream: dict[str, set[str]] = {r: set() for r in in_cta}
     for cname, (_, producers, consumers) in channels.items():
         for prod in producers:

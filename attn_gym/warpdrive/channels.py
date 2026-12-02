@@ -23,8 +23,8 @@ A joining consumer side may give each role its own mechanism, ``{"mma": Umma, "c
 the dict names the consumer roles, and each role's instances signal and fence with their own
 mechanism, so the count sums 1 for the MMA warp and every thread of the ``cuda`` role.
 
-Each side shares the channel's epochs among its role instances in one of three ways
-(``producer_sharing=``/``consumer_sharing=``, a ``Sharing``):
+Each side shares the channel's epochs among its role instances through
+``producer_sharing=``/``consumer_sharing=``:
 
 * ``JOIN`` (the default): every instance takes every epoch it is bound to, and the counts sum.
 * ``ROUND_ROBIN`` (``Ring`` only, either side): the instances take the epochs in turn. With
@@ -32,6 +32,10 @@ Each side shares the channel's epochs among its role instances in one of three w
   one instance's contribution. On an mbarrier ring ``k`` must divide the stage count: a parity
   wait is only exact when the waiter itself saw the stage's previous epoch, and with
   ``n % k != 0`` another instance did.
+* ``RoundRobin("a", "b", ...)`` (CTA-local mbarrier ``Ring`` only): the named roles take
+  epochs in the given order, one role per epoch; every other bound instance joins every epoch.
+  Each named role must have one instance, with the same width and arrival contribution as the
+  other members. As above, the number of members must divide the stage count.
 * ``EXCLUSIVE`` (consumers of a ``Ring`` only): each epoch belongs to exactly one of the
   declared ``consumer_roles``, which waits and releases it; the other consumers ``skip()`` it,
   advancing their end without waiting or arriving. Each epoch counts one consumer's
@@ -66,6 +70,7 @@ import cutlass
 from cutlass import Int32, cute, pipeline
 from cutlass._mlir import ir
 from cutlass._mlir.dialects import nvvm as _nvvm
+from cutlass._mlir.dialects import scf
 from cutlass.cutlass_dsl import if_generate
 
 from attn_gym.warpdrive.cluster import (
@@ -191,6 +196,24 @@ class Sharing(Enum):
     EXCLUSIVE = "exclusive"
 
 
+@dataclass(frozen=True)
+class RoundRobin:
+    """Ordered roles taking turns on one side of an mbarrier ring; other roles join each epoch."""
+
+    roles: tuple[str, ...]
+
+    def __init__(self, *roles: str):
+        if (
+            len(roles) < 2
+            or any(not isinstance(role, str) or not role for role in roles)
+            or len(set(roles)) != len(roles)
+        ):
+            raise ValueError(
+                f"RoundRobin needs at least two distinct nonempty role names, got {roles!r}"
+            )
+        object.__setattr__(self, "roles", roles)
+
+
 SYNC_KINDS = ("mbarrier", "named")
 WAIT_KINDS = ("suspend", "spin")
 SIDES = ("producer", "consumer")
@@ -205,13 +228,13 @@ class Channel:
     checked against the role annotations.
 
     ``consumer`` may be a ``{role: mechanism}`` dict (``Threads``, ``Warps`` or ``Umma``) for a
-    joining consumer side whose roles signal differently, e.g. an MMA warp and CUDA threads
+    consumer side whose roles signal differently, e.g. an MMA warp and CUDA threads
     that both read each stage. The keys are the consumer roles (``consumer_roles`` is implied)
     and each must bind a consumer end. Each instance contributes its own role's arrivals and
     signals with its own mechanism; ``release_fence`` (derived or declared) applies to the
     ``Threads``/``Warps`` roles, and ``Umma`` roles, which read through the async proxy, emit
-    none. The side must be an mbarrier ``JOIN`` side of a CTA-local channel; each ``Umma`` role
-    is a single-warp, single-instance role.
+    none. The side must be CTA-local and use mbarriers, with ``Sharing.JOIN`` or a named
+    ``RoundRobin`` group. Each ``Umma`` role is a single-warp, single-instance role.
 
     ``payload=(dtype, shape)``: a per-slot SMEM buffer the layer owns, exposed as
     ``handle.data``. ``buffer=`` binds buffers of the kernel's ``SmemPlan`` instead (one
@@ -257,8 +280,8 @@ class Channel:
     needs ``empty_counts=1`` and closes with ``handle.release(signal=False)``; per-warp
     elected releases are the ``Warps`` mechanism (``docs/warpdrive/dropping-down.md``).
 
-    ``producer_sharing``/``consumer_sharing`` (a ``Sharing``) and ``sync`` are described in the
-    module docstring. A named channel takes no override and must stay CTA-local; after
+    The module docstring describes ``producer_sharing``/``consumer_sharing`` (a ``Sharing`` or
+    ``RoundRobin``) and ``sync``. A named channel takes no override and must stay CTA-local; after
     collection, ``full_barriers``/``empty_barriers`` hold its ``NamedBarrier`` per slot.
 
     ``wait``: how this channel's blocking acquires, waits, span begins and previews poll their
@@ -288,8 +311,8 @@ class Channel:
     release_fence: str | tuple[str, ...] | None = None
     remote_scope: str | None = None
     override: dict | None = None
-    producer_sharing: Sharing = Sharing.JOIN
-    consumer_sharing: Sharing = Sharing.JOIN
+    producer_sharing: Sharing | RoundRobin = Sharing.JOIN
+    consumer_sharing: Sharing | RoundRobin = Sharing.JOIN
     sync: str = "mbarrier"
     turnstile: str | None = None
     external: str | None = None
@@ -370,11 +393,26 @@ class Channel:
                 )
             self.buffers = dict(named)
         for side in SIDES:
-            if not isinstance(self.sharing(side), Sharing):
+            sharing = self.sharing(side)
+            if not isinstance(sharing, (Sharing, RoundRobin)):
                 raise ValueError(  # noqa: TRY004 (an invalid channel setting, like the rest)
-                    f"{side}_sharing must be a Sharing (JOIN, ROUND_ROBIN, EXCLUSIVE), got "
-                    f"{self.sharing(side)!r}"
+                    f"{side}_sharing must be a Sharing (JOIN, ROUND_ROBIN, EXCLUSIVE) or "
+                    f"RoundRobin(...), got {sharing!r}"
                 )
+            if isinstance(sharing, RoundRobin):
+                if self.named:
+                    raise ValueError(
+                        f"{side}_sharing=RoundRobin(...) needs an mbarrier ring, not sync='named'"
+                    )
+                if isinstance(self.producer, Tma) and self.producer.multicast:
+                    raise ValueError(
+                        f"{side}_sharing=RoundRobin(...) needs CTA-local TMA without multicast"
+                    )
+                if {"full_mask", "empty_mask"}.intersection(self.override or {}):
+                    raise ValueError(
+                        f"{side}_sharing=RoundRobin(...) is CTA-local; multicast mask overrides "
+                        "are not supported"
+                    )
         if self.sync not in SYNC_KINDS:
             raise ValueError(f"channel sync must be one of {SYNC_KINDS}, got {self.sync!r}")
         if self.wait not in WAIT_KINDS:
@@ -486,10 +524,12 @@ class Channel:
             raise ValueError(
                 "a per-role consumer dict names the consumer roles itself; drop consumer_roles="
             )
-        if self.consumer_sharing is not Sharing.JOIN:
+        if self.consumer_sharing is not Sharing.JOIN and not isinstance(
+            self.consumer_sharing, RoundRobin
+        ):
             raise ValueError(
-                f"per-role consumer mechanisms need consumer_sharing=Sharing.JOIN, got "
-                f"{self.consumer_sharing}: every role takes every epoch and the counts sum"
+                f"per-role consumer mechanisms need consumer_sharing=Sharing.JOIN or "
+                f"RoundRobin(...), got {self.consumer_sharing}"
             )
         if self.sync != "mbarrier":
             raise ValueError(
@@ -550,7 +590,7 @@ class Channel:
         """Bound ``(role instance, slot)`` pairs on ``side`` ('producer' or 'consumer')."""
         return self.producers if side == "producer" else self.consumers
 
-    def sharing(self, side: str) -> Sharing:
+    def sharing(self, side: str) -> Sharing | RoundRobin:
         return self.producer_sharing if side == "producer" else self.consumer_sharing
 
     @property
@@ -559,13 +599,15 @@ class Channel:
 
     @property
     def rotates(self) -> bool:
-        """Some side is ``Sharing.ROUND_ROBIN``."""
-        return Sharing.ROUND_ROBIN in (self.producer_sharing, self.consumer_sharing)
+        """Some side rotates among role instances or named roles."""
+        return any(
+            s is Sharing.ROUND_ROBIN or isinstance(s, RoundRobin)
+            for s in (self.producer_sharing, self.consumer_sharing)
+        )
 
     @property
     def owned_epochs(self) -> bool:
-        """Some side gives each epoch one owner (round-robin or exclusive) instead of joining;
-        the kernel checks the traced ownership (``ownership.check``)."""
+        """Some participants take turns or skip; the kernel checks their traced ownership."""
         return (self.producer_sharing, self.consumer_sharing) != (Sharing.JOIN, Sharing.JOIN)
 
     def counts_overridden(self, side: str) -> bool:
@@ -579,9 +621,20 @@ class Channel:
         return self.counts_overridden("consumer")
 
     def turns(self, side: str) -> int:
-        """Instances taking turns on ``side``: ``k`` for a round-robin side, else 1."""
-        bound = self.bound(side)
-        return len(bound) if self.sharing(side) is Sharing.ROUND_ROBIN and bound else 1
+        """Number of rotating participants on ``side``, or 1 without rotation."""
+        sharing = self.sharing(side)
+        if isinstance(sharing, RoundRobin):
+            return len(sharing.roles)
+        return max(1, len(self.bound(side))) if sharing is Sharing.ROUND_ROBIN else 1
+
+    def epoch_walk(self, side: str, ri) -> tuple[int, int]:
+        """First epoch and epochs per acquire/wait for a bound role instance. Skips are explicit."""
+        sharing = self.sharing(side)
+        if sharing is Sharing.ROUND_ROBIN:
+            return ri.index, self.turns(side)
+        if isinstance(sharing, RoundRobin) and ri.role in sharing.roles:
+            return sharing.roles.index(ri.role), len(sharing.roles)
+        return 0, 1
 
     def slot_counts(self, side: str) -> list[int]:
         bound = self.bound(side)
@@ -589,9 +642,11 @@ class Channel:
         def contribution(ri):
             return arrivals(self.mechanism(side, ri.role), ri.num_threads)
 
-        if self.sharing(side) is not Sharing.JOIN and bound:
-            # One instance signals each epoch (the layer checks that they contribute equally).
+        if self.sharing(side) is Sharing.EXCLUSIVE and bound:
             return [contribution(bound[0][0])] * self.n
+        if self.turns(side) > 1:
+            # Rotating instances contribute equally: count epoch 0's owner and all joiners.
+            bound = [(ri, slot) for ri, slot in bound if self.epoch_walk(side, ri)[0] == 0]
         return [
             sum(contribution(ri) for ri, slot in bound if slot in (None, j)) for j in range(self.n)
         ]
@@ -648,10 +703,12 @@ class Barriers:
     kernel between ``begin_roles()`` and ``run_roles()``, for example with
     ``cutlass.pipeline.PipelineUmmaAsync.create(barrier_storage=self.barrier_ptr(name),
     defer_sync=True)``. Roles receive the base pointer through a ``name: Barriers`` parameter.
+    Optional single-line ``labels`` name the slots in pointer-offset order for ``describe()``.
     """
 
     n: int
     counts: int | list[int] | None = None
+    labels: tuple[str, ...] | list[str] | None = field(default=None, kw_only=True, compare=False)
     name: str = field(default="", init=False)
 
     def __post_init__(self):
@@ -667,6 +724,19 @@ class Barriers:
             or any(type(c) is not int or c <= 0 for c in self.counts)
         ):
             raise ValueError(f"Barriers counts must be {self.n} positive ints, got {self.counts}")
+        if self.labels is not None:
+            if (
+                not isinstance(self.labels, (list, tuple))
+                or len(self.labels) != self.n
+                or any(
+                    not isinstance(s, str) or not s.strip() or s.splitlines() != [s]
+                    for s in self.labels
+                )
+            ):
+                raise ValueError(
+                    f"Barriers needs {self.n} non-empty single-line labels, got {self.labels!r}"
+                )
+            self.labels = tuple(self.labels)
 
 
 # --------------------------------------------------------------------------- #
@@ -940,7 +1010,6 @@ class Handle(_Stage):
         op: str,
         once: str | None = None,
         hint: str = "",
-        fenced: bool = True,
     ):
         trace = self._end._trace
         if producer != self._is_producer:
@@ -952,16 +1021,17 @@ class Handle(_Stage):
         if op in ("commit", "release") and self.rec.held_across is not None:
             self._end._hold_error(self.rec, *self.rec.held_across)
         trace.record(self._end._chan.name, op, self._label, order=self.rec.order)
-        trace.event(
+        close = trace.event(
             "close",
             handle=self.rec,
             signal=op in ("commit", "release"),
             retire=op == "retire",
             once=once,
-            fenced=fenced,  # False: the signal runs without the channel's fences
+            fenced=True,  # consume_unread clears this if it elides the release fences
         )
         if producer and isinstance(self._end._chan.producer, Tma):
             stage_closed(trace, self.rec)
+        return close
 
     def __enter__(self):
         return self
@@ -1288,6 +1358,7 @@ class _EndRecord:
     steps: dict = field(default_factory=dict)
     spans: list = field(default_factory=list)  # HandleRecords of the spans this end took
     previews: list = field(default_factory=list)
+    peeked_slots: set = field(default_factory=set)  # anywhere in the role, even after adoption
     # (block, slot, why stale or None, probe site) of each token crossing a region boundary.
     token_exports: list = field(default_factory=list)
     lineage: Lineage = field(default_factory=Lineage)
@@ -1613,6 +1684,11 @@ class _End:
         index, phase, label = self._current(slot, op)
         if self._chan.fixed:
             self._state = self._state ^ (1 << slot)
+        elif self._stride == self._chan.n > 1 and not self._rec.resets:
+            # A full lap keeps the stage. After raw state access, preserve in-place advance.
+            self._state = pipeline.PipelineState(
+                self._stride, self._state.count + self._stride, index, phase ^ 1
+            )
         else:
             advance_state(self._state, self._stride)
         self._advanced(slot, 1 if self._chan.fixed else self._stride)
@@ -1879,6 +1955,10 @@ class ProducerEnd(_End):
         """Wait until every stage this end filled has been released. The layer emits this at
         role exit on pair-scoped channels whose consumer signals from another CTA.
         ``skip_fence="after"`` and ``reason`` as for ``acquire``."""
+        if self._chan.named:
+            raise ProtocolError(
+                f"{self._chan.name}.tail() needs empty mbarriers, not sync='named'"
+            )
         skip = fence_skip(skip_fence, reason, f"{self._chan.name}.tail", ("after",))
         self._check_current()
         self._trace.record(self._chan.name, "tail", None)
@@ -1890,9 +1970,10 @@ class ProducerEnd(_End):
                     cute.arch.mbarrier_wait(self._empty(j), (self._state >> j) & 1)
             else:
                 st = self._state.clone()
-                for _ in range(n):
+                # Only drain this producer's stages, even when another producer ends earlier.
+                for _ in range(n // self._stride):
                     cute.arch.mbarrier_wait(self._empty(st.index), st.phase)
-                    st.advance()
+                    advance_state(st, self._stride)
         after_sync(self._trace, skip)
 
 
@@ -1918,15 +1999,31 @@ class ConsumerEnd(_End):
 
     def consume_unread(self, slot=None, *, skip_fence=None, reason=None):
         """Wait for the next epoch and release it at once, without accessing it: a joining
-        consumer passing over an epoch another role or instance processes. The release runs
-        no fence, because the end made no access to order: between the wait and the release
-        nothing runs, so this end's reads of the stage all precede an earlier, fenced release.
-        A previewed epoch was read through its preview, so its release keeps the fences.
+        consumer passing over an epoch another role or instance processes. If this end never
+        peeks at this ring (or fixed slot), the pass omits the channel's release fences. If it
+        can peek, every pass keeps them: a different trip or branch may have read this epoch.
         ``skip_fence`` as for ``wait``."""
-        previewed = any(p._key == slot for p in self._rec.previews)
         handle = self.wait(slot, skip_fence=skip_fence, reason=reason)
-        handle._close(False, "release", fenced=previewed)
-        self._signal(handle.index, fenced=previewed, skip=handle._skip)
+        close = handle._close(False, "release")
+        # A peek traced *later* may reach this release across a loop backedge. Start fenced;
+        # elide only once the entire role proves this end/slot preview-free. Group just the
+        # optional fences, never the thread-sync or the EMPTY arrival, in removable host IR.
+        kinds = self._chan.fences("consumer", self._role)
+        region = None
+        if kinds:
+            region = scf.ExecuteRegionOp([])
+            with ir.InsertionPoint(region.region.blocks.append()):
+                _fence(kinds)
+                scf.YieldOp([])
+
+        def elide_if_never_peeked():
+            if slot not in self._rec.peeked_slots:
+                if region is not None:
+                    region.erase()
+                close.data["fenced"] = False
+
+        self._trace.checks.append(elide_if_never_peeked)
+        self._signal(handle.index, fenced=False, skip=handle._skip)
 
     def span(self, slot=None, *, skip_fence=None, reason=None) -> Span:
         """Take the next stage without waiting, to read it across the iterations of a counted
@@ -1944,7 +2041,7 @@ class ConsumerEnd(_End):
         (at least 0); a dynamic count leaves the ring's ownership check unverified."""
         chan, who, site = self._chan, self._trace.role_name, user_site()
         if not chan.exclusive:
-            mode = "round-robin" if chan.turns("consumer") > 1 else "joining"
+            mode = "round-robin" if self._stride > 1 else "joining"
             raise ProtocolError(
                 f"{who}: {chan.name}.skip() at {site}: only consumers of an exclusive ring "
                 f"(consumer_sharing=Sharing.EXCLUSIVE) skip epochs; {mode} consumers take every "
@@ -1981,6 +2078,7 @@ class ConsumerEnd(_End):
         after_sync(self._trace, skip)
         preview = Preview(self, index, phase, slot)
         self._rec.previews.append(preview)
+        self._rec.peeked_slots.add(slot)
         self._trace.opened(preview._life)
         return preview
 

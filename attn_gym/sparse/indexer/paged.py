@@ -8,6 +8,7 @@ from torch import Tensor
 from attn_gym.types import Impl, KernelOptionSpec, resolve_impl, validate_kernel_options
 
 from .ops import _paged_indexer_op
+from .validation import unpack_block_scales, validate_precision
 
 
 class PagedIndexerKernelOptions(TypedDict, total=False):
@@ -15,8 +16,14 @@ class PagedIndexerKernelOptions(TypedDict, total=False):
 
     backend: Literal["cute", "triton"]
 
+    batch_invariant: bool
+    """Use fixed FP16/BF16 scoring and deterministic selection shared with the whole-document API."""
 
-PAGED_KERNEL_OPTION_SPEC: KernelOptionSpec = {"backend": (("cute", "triton"), None)}
+
+PAGED_KERNEL_OPTION_SPEC: KernelOptionSpec = {
+    "backend": (("cute", "triton"), None),
+    "batch_invariant": (bool, False),
+}
 
 
 def paged_lightning_indexer(
@@ -30,6 +37,7 @@ def paged_lightning_indexer(
     topk: int,
     compress_ratio: int = 4,
     query_positions: Tensor | None = None,
+    scales: tuple[Tensor, Tensor] | None = None,
     impl: Impl | str = Impl.FUSED,
     kernel_options: PagedIndexerKernelOptions | None = None,
 ) -> Tensor:
@@ -48,8 +56,8 @@ def paged_lightning_indexer(
             across heads, in the query dtype. Logical candidate ``b`` is at
             ``key_cache[block_table[s, b // candidate_page_size],
             b % candidate_page_size]``. Pages count *candidates*, not raw tokens.
-        weights: ``[tokens, heads]`` per-query weights, in the query dtype.
-            Negative weights are supported.
+        weights: ``[tokens, heads]`` per-query weights, in the query dtype (BF16 or
+            FP32 for MXFP8). Negative weights are supported.
         block_table: int32 ``[num_sequences, max_candidate_pages]`` page mapping.
             Referenced pages must be valid; unused entries may contain -1.
         cu_seqlens_q: Contiguous int32 ``[num_sequences + 1]`` packed query
@@ -65,14 +73,25 @@ def paged_lightning_indexer(
         query_positions: Optional contiguous int32 ``[tokens]`` absolute,
             zero-based sequence positions, replacing the appended-query rule.
             Negative positions select nothing.
+        scales: Optional ``(q_scale, k_scale)`` tuple or :class:`BlockScales` for MXFP8.
+            The E8M0 scales have shapes ``[tokens, heads, head_dim // 32]`` for queries and
+            ``[pages, candidate_page_size, head_dim // 32]`` for cached keys, in the same
+            physical pages and slots as the FP8 data. Each pair scales its 32-channel dot
+            before per-head ReLU. No implicit quantization.
         impl: ``"reference"`` runs eager PyTorch on CPU or CUDA; ``"fused"``
-            runs Triton on NVIDIA CUDA devices (SM80+), supporting FP16/BF16,
+            runs on NVIDIA CUDA devices (SM80+), supporting FP16/BF16,
             heads <= 128 and head_dim <= 256. Arbitrary nonnegative strides
-            are supported.
-        kernel_options: ``backend="cute"`` uses the cached CuTe radix selector
-            on SM100-family GPUs (default there); ``"triton"`` uses Triton
-            throughout (default on other GPUs). Both score paged keys with
-            Triton. Reference validates and ignores these choices.
+            are supported for FP16/BF16. The native MXFP8 scorer requires SM100/103,
+            compact H4/D128 inputs and 64-candidate pages. Its selector uses FP32 scores.
+        kernel_options: ``backend="cute"`` (default on SM100-family GPUs) uses the
+            Warpdrive radix selector, with Warpdrive scoring for eligible decode
+            inputs and Triton scoring otherwise. ``"triton"`` uses Triton for both
+            stages (default on other GPUs). ``batch_invariant=True`` fixes the FP16/BF16
+            Triton scoring tiles and uses deterministic radix selection, independently of
+            global deterministic mode. This matches batch-invariant whole-document indexing
+            for identical query, weight and transformed key values on one GPU/software stack.
+            Fused MXFP8 scoring does not support this mode. Reference validates and ignores
+            these options.
 
     Offset values, nonnegative sequence lengths, cache capacity for completed
     blocks, and referenced page IDs are caller invariants, never read on the host
@@ -94,9 +113,9 @@ def paged_lightning_indexer(
     overrides this indexer only.
     """
     selected_impl = resolve_impl(impl)
-    backend = validate_kernel_options(
+    options = validate_kernel_options(
         kernel_options, PAGED_KERNEL_OPTION_SPEC, op_name="paged_lightning_indexer"
-    )["backend"]
+    )
     operands = {
         "query": query,
         "key_cache": key_cache,
@@ -122,9 +141,12 @@ def paged_lightning_indexer(
         raise ValueError("key_cache must have shape [pages, candidate_page_size > 0, head_dim].")
     if weights.shape != (tokens, heads):
         raise ValueError("weights must have shape [tokens, heads].")
-    if not query.is_floating_point():
+    q_scale, k_scale = unpack_block_scales(scales)
+    if scales is not None:
+        validate_precision(query, key_cache, weights, q_scale, k_scale)
+    elif not query.is_floating_point():
         raise TypeError("query must have a floating-point dtype.")
-    if key_cache.dtype != query.dtype or weights.dtype != query.dtype:
+    elif key_cache.dtype != query.dtype or weights.dtype != query.dtype:
         raise TypeError("query, key_cache, and weights must have the same dtype.")
     if seqused_k.ndim != 1:
         raise ValueError("seqused_k must have shape [num_sequences].")
@@ -156,6 +178,7 @@ def paged_lightning_indexer(
             topk,
             compress_ratio,
             query_positions,
+            scales,
         )
     if not query.is_cuda:
         raise ValueError("the fused paged_lightning_indexer requires CUDA tensors.")
@@ -169,5 +192,8 @@ def paged_lightning_indexer(
         topk,
         compress_ratio,
         query_positions,
-        backend or "auto",
+        options["backend"] or "auto",
+        q_scale,
+        k_scale,
+        batch_invariant=options["batch_invariant"],
     )

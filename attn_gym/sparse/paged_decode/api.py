@@ -1,15 +1,29 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import overload
+from typing import TypedDict, overload
 
 import torch
 from torch import Tensor
 
-from attn_gym.types import AuxRequest, Impl, resolve_impl
+from attn_gym.types import (
+    AuxRequest,
+    Impl,
+    KernelOptionSpec,
+    resolve_impl,
+    validate_kernel_options,
+)
 
 from .impl import reference
 from .ops import decode_op, decode_with_lse_op
+
+
+class PagedSparseDecodeKernelOptions(TypedDict, total=False):
+    batch_invariant: bool
+    """Use fixed forward arithmetic shared with batch-invariant gather_attn. Defaults to False."""
+
+
+KERNEL_OPTION_SPEC: KernelOptionSpec = {"batch_invariant": (bool, False)}
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,13 +128,10 @@ def _validate_inputs(
     topk_length: Tensor | None,
     window_kv: PagedKV | None,
     attention_sink: Tensor | None,
-    max_seqlen_q: int,
     index_block_size: int,
     window_size: int,
 ) -> None:
     """Validate metadata only: reading tensor contents would synchronize CUDA execution."""
-    if type(max_seqlen_q) is not int or max_seqlen_q < 1:
-        raise ValueError(f"max_seqlen_q must be a positive Python int, got {max_seqlen_q!r}.")
     if type(index_block_size) is not int or index_block_size < 1:
         raise ValueError(
             f"index_block_size must be a positive Python int, got {index_block_size!r}."
@@ -192,7 +203,6 @@ def paged_sparse_decode(
     cu_seqlens_q: Tensor,
     seqused_k: Tensor,
     *,
-    max_seqlen_q: int,
     topk_length: Tensor | None = None,
     index_block_size: int = 1,
     window_size: int = 0,
@@ -200,6 +210,7 @@ def paged_sparse_decode(
     attention_sink: Tensor | None = None,
     scale: float | None = None,
     impl: Impl | str = Impl.FUSED,
+    kernel_options: PagedSparseDecodeKernelOptions | None = None,
     return_aux: None = ...,
 ) -> Tensor: ...
 
@@ -212,7 +223,6 @@ def paged_sparse_decode(
     cu_seqlens_q: Tensor,
     seqused_k: Tensor,
     *,
-    max_seqlen_q: int,
     topk_length: Tensor | None = None,
     index_block_size: int = 1,
     window_size: int = 0,
@@ -220,6 +230,7 @@ def paged_sparse_decode(
     attention_sink: Tensor | None = None,
     scale: float | None = None,
     impl: Impl | str = Impl.FUSED,
+    kernel_options: PagedSparseDecodeKernelOptions | None = None,
     return_aux: AuxRequest,
 ) -> tuple[Tensor, PagedSparseDecodeAux]: ...
 
@@ -231,7 +242,6 @@ def paged_sparse_decode(
     cu_seqlens_q: Tensor,
     seqused_k: Tensor,
     *,
-    max_seqlen_q: int,
     topk_length: Tensor | None = None,
     index_block_size: int = 1,
     window_size: int = 0,
@@ -239,6 +249,7 @@ def paged_sparse_decode(
     attention_sink: Tensor | None = None,
     scale: float | None = None,
     impl: Impl | str = Impl.FUSED,
+    kernel_options: PagedSparseDecodeKernelOptions | None = None,
     return_aux: AuxRequest | None = None,
 ) -> Tensor | tuple[Tensor, PagedSparseDecodeAux]:
     """Attend decode queries to selected entries of a paged cache plus a causal window.
@@ -280,8 +291,6 @@ def paged_sparse_decode(
         cu_seqlens_q: Contiguous int32 ``[num_sequences + 1]`` packed query offsets.
         seqused_k: Contiguous int32 ``[num_sequences]`` key count per sequence within the
             window source, including the current queries; it determines their positions.
-        max_seqlen_q: Host-side upper bound on any sequence's query count, such as
-            ``1 + num_speculative_tokens``. Queries past it produce undefined output.
         topk_length: Optional contiguous int32 ``[tokens]`` prefix lengths, clamped to
             ``[0, topk]``. Only this prefix of each row is read, so short rows can skip trailing
             padding. Defaults to all ``topk`` columns.
@@ -297,6 +306,14 @@ def paged_sparse_decode(
         scale: Positive logit multiplier. Defaults to ``1 / sqrt(head_dim)``.
         impl: ``Impl.FUSED`` (default) runs the Triton kernel on CUDA. ``Impl.REFERENCE`` runs
             eager PyTorch on CPU or CUDA.
+        kernel_options: ``{"batch_invariant": True}`` uses fixed tiles without
+            split reductions, independent of batch size and graph padding. It preserves
+            output/LSE bits and matches batch-invariant ``gather_attn`` for the same
+            ordered selected tokens followed by the window, Q/K/V, scale and sink.
+            Head dimensions must be <= 512, and the expanded selection width
+            (``indices.shape[1] * index_block_size``) must fit in int32 for nonempty launches.
+            Defaults to False. Reference validates and
+            ignores this option. The guarantee assumes one GPU model and software stack.
         return_aux: If None (default), return only the output. If an AuxRequest, return
             ``(output, PagedSparseDecodeAux)`` with the requested outputs.
 
@@ -305,6 +322,9 @@ def paged_sparse_decode(
         ``PagedSparseDecodeAux`` when ``return_aux`` is given.
     """
     selected_impl = resolve_impl(impl)
+    options = validate_kernel_options(
+        kernel_options, KERNEL_OPTION_SPEC, op_name="paged_sparse_decode"
+    )
     _validate_inputs(
         query,
         kv,
@@ -314,7 +334,6 @@ def paged_sparse_decode(
         topk_length,
         window_kv,
         attention_sink,
-        max_seqlen_q,
         index_block_size,
         window_size,
     )
@@ -351,15 +370,14 @@ def paged_sparse_decode(
                 topk_length,
                 *_tensors(window_kv),
                 attention_sink,
-                max_seqlen_q,
                 index_block_size,
                 window_size,
                 scale,
             )
             if return_lse:
-                out, lse = decode_with_lse_op(*args)
+                out, lse = decode_with_lse_op(*args, batch_invariant=options["batch_invariant"])
             else:
-                out, lse = decode_op(*args), None
+                out, lse = decode_op(*args, batch_invariant=options["batch_invariant"]), None
 
     if return_aux is None:
         return out

@@ -169,8 +169,16 @@ of which lane is elected. This conservative rule can miss a legal elected-only p
 Unsupported pointer
 arithmetic, multicast commits, indirect handoffs (e.g. a waiter signals a third warp), and
 conditions computed differently on equivalent paths can leave valid handoffs unrecognized.
-Always inspect the named copy, commit and wait. Passing `checked=True` enables index bounds
-checks; it does not run this PTX analysis.
+Always inspect the named copy, commit and wait. If the checker cannot recognize a handoff
+you have verified, enclose just its SMEM-to-TMEM `cute.copy` (or the helper issuing it) in
+`with unchecked("copy-drain", reason=...):`. Name the issuing thread’s commit and the wait
+that observes it before teardown. The waiver is attached to the native copy, not its role,
+helper name, or teardown barrier. Capture PTX with line information (`CUTE_DSL_LINEINFO=1`
+before compilation) so the checker can identify that instruction. Without an unambiguous
+location it checks the copy as usual. Other copies and fence and load/store checks are
+unaffected. This is a manual audit, not a synchronization primitive.
+
+Passing `checked=True` enables index bounds checks; it does not run this PTX analysis.
 
 ### Skip a redundant thread-sync fence
 
@@ -324,7 +332,9 @@ layer, channel and `NamedBarrier` IDs; native `cute.arch` calls do not. See
 
 `Barriers(n, counts=...)` reserves mbarriers initialized and fenced with the layer's barriers.
 Access them through a `name: Barriers` role parameter or `self.barrier_ptr(name)`.
-There are no protocol checks.
+To identify raw slots in `describe()`, pass one label per pointer offset, for example
+`Barriers(2, counts=[32, 1], labels=("readers_done", "tile_ready"))`. Labels do not change
+initialization or add protocol checks.
 
 With `counts=None`, initialize them yourself **between `begin_roles()` and `run_roles()`**.
 For example, a CUTLASS pipeline can take the storage with

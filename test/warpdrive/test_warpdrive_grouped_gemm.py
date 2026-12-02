@@ -1,4 +1,3 @@
-import math
 import random
 
 import pytest
@@ -159,6 +158,12 @@ def test_grouped_gemm_unaligned_epilogue(requires_blackwell):
     _check([1000, 24, 0, 129, 128, 1, 256, 300], 520, 136, roles=roles)
 
 
+def _launch_count(groups: int, total_m: int, n_tiles: int, tile_m: int) -> int:
+    mapping = gg.GroupedTiles(tile_m)
+    offsets = torch.empty(groups, device="meta", dtype=torch.int32)  # only shape is known
+    return int(mapping.count64(mapping.bind((offsets, total_m, n_tiles))))
+
+
 def _reference_tiles(sizes: list[int], tile_m: int) -> set[tuple[int, int, int]]:
     tiles, start = set(), 0
     for g, size in enumerate(sizes):
@@ -197,16 +202,22 @@ def _python_locate_tile(mt: int, offsets: list[int], tile_m: int, total_m: int |
     ids=["one", "ragged", "empty_runs", "last_only", "small_64", "mixed_128"],
 )
 def test_grouped_tiles_decode_is_a_bijection(sizes, tile_m):
-    """Every (group, row0, rows) tile of the work appears exactly once among the
-    ``ceil(total_M / tile_m) + G`` m-tile slots the host launches, in order; the slots past
-    them are dropped."""
-    offsets = list(torch.tensor(sizes).cumsum(0).tolist())
-    slots = math.ceil(sum(sizes) / tile_m) + len(sizes)
+    """The host's launch space covers every real tile exactly once, followed only by drops."""
+    offsets = torch.tensor(sizes).cumsum(0, dtype=torch.int32).tolist()
+    slots = _launch_count(len(sizes), sum(sizes), 1, tile_m)
     kept = [_python_locate_tile(mt, offsets, tile_m) for mt in range(slots)]
     found = [f for f, *_ in kept]
     assert found == sorted(found, reverse=True), "a dropped slot before a kept one"
     kept = [(g, row0, rows) for f, g, row0, rows in kept if f]
     assert kept == sorted(_reference_tiles(sizes, tile_m))
+
+
+@pytest.mark.parametrize("sizes", [[0] * 253 + [1, 1, 1], [1, 1, 257]], ids=["sparse", "dense"])
+def test_grouped_tiles_worst_case_routing_fills_the_launch(sizes):
+    """One row per active group, then whole extra tiles: no unused slots are necessary."""
+    tile_m, n_tiles = 128, 3
+    slots = _launch_count(len(sizes), sum(sizes), n_tiles, tile_m)
+    assert slots == n_tiles * len(_reference_tiles(sizes, tile_m))
 
 
 class DecodeProbe:
@@ -271,8 +282,10 @@ def _index_orders(count: int, units: int, seed: int) -> dict[str, list[int]]:
         ([0, 0, 200, 0, 50, 0, 0, 7], 1, 131),  # rows past the last offset: trailing slots
         ([37] * 64, 5, -400),  # offsets past A: clamped
         ([300, -100, 50, 400, -500, 90, 0, 7], 2, 0),  # out of order: clamped to the last end
+        # A dip at group 31 stays below the carried row for two full warp-sized stripes.
+        ([0] * 30 + [513, -450] + [0] * 94 + [100, 500, -80, 2, 700], 2, 0),
     ],
-    ids=["ragged", "empty_runs", "clamped", "unordered"],
+    ids=["ragged", "empty_runs", "clamped", "unordered", "unordered_long_empty_run"],
 )
 def test_grouped_tiles_state_never_changes_the_item(
     requires_blackwell, sizes, n_tiles, extra_rows, tile_m
@@ -283,7 +296,7 @@ def test_grouped_tiles_state_never_changes_the_item(
     """
     offsets = list(torch.tensor(sizes).cumsum(0).tolist())
     total_m = offsets[-1] + extra_rows
-    count = (math.ceil(total_m / tile_m) + len(sizes)) * n_tiles
+    count = _launch_count(len(sizes), total_m, n_tiles, tile_m)
     fn = compile_decode_probe(DecodeProbe(tile_m))
     offsets_t = torch.tensor(offsets, dtype=torch.int32, device="cuda")
     want = []
@@ -309,7 +322,7 @@ def test_grouped_tiles_extreme_offsets_stay_in_int32(requires_blackwell, tile_m)
     G, n_tiles = 6, 3
     total_m = 2**31 - 1 - (G + 1) * gg.MAX_TILE_M
     offsets = [2**31 - 1, -(2**31), 5, 2**30, 2**30 + 7, 2**31 - 1]
-    count = (math.ceil(total_m / tile_m) + G) * n_tiles
+    count = _launch_count(G, total_m, n_tiles, tile_m)
     rng = random.Random(tile_m)
     order = [0, 1, 2, 3, count - 1, count - 2, 3 * (2**30 // tile_m), count // 2, 0]
     order += [rng.randrange(count) for _ in range(40)]

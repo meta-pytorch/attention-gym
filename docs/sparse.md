@@ -1,5 +1,65 @@
 # Sparse attention
 
+## Batch invariance
+
+Set `kernel_options={"batch_invariant": True}` on `lightning_indexer` and `paged_lightning_indexer`
+for identical selections across batch composition, document packing and query chunking on the
+same GPU model and software stack. Both APIs use the same fixed 32-candidate Triton scoring tile
+and deterministic Top-K, with lower IDs winning equal scores and valid IDs ascending. `backend`
+chooses only the selector. This opt-in is independent of global deterministic mode. It requires
+identical queries, weights and transformed candidate keys; it does not change upstream projections.
+
+Scoring supports FP16/BF16 on SM80+, H <= 128, D <= 256 and candidate capacity <= 2**22,
+not native MXFP8. For nonzero `topk`, each unpacked document's uncompressed length must fit in
+int32; the batch total can exceed that limit. For packed `lightning_indexer`, capacity is the
+entire `k.shape[1]`, including padding, not the longest document. The 32 MiB score workspace
+uses that full row width: at 131,072 query rows and 32,768 packed candidates, scoring and selection
+each launch 512 times when `0 < topk < 32,768`.
+
+`gather_attn` and `paged_sparse_decode` also accept `batch_invariant`. They preserve output and
+LSE bits for identical Q/K/V, scale, sink, and ordered keys, including across the two APIs.
+Each CTA owns up to 16 query heads; tiles depend on the device, dtype and feature widths, not
+batch shape. Selection padding is compacted, preserving order and duplicates, followed by the
+local window. Qwen's caller expands four-token block IDs and appends the incomplete tail on the
+gather side.
+
+Batch-invariant paged decode allocates scratch for `tokens × topk × index_block_size`
+expanded entry IDs, even when `topk_length` is small or the selection is all padding.
+For a nonempty launch, `topk × index_block_size` must fit in the per-query signed int32 count.
+Each ID costs 4 bytes (8 if a sparse page-table row can address at least `2**31` entries),
+plus 28 bytes per query row for its count and window metadata. For example, 131,072 rows,
+512 selected blocks per row and four entries per block need 1 GiB for int32 IDs alone.
+
+```python
+options = {"batch_invariant": True}
+blocks = paged_lightning_indexer(
+    query, key_cache, weights, block_table, cu_seqlens_q, seqused_k,
+    topk=512, compress_ratio=4, kernel_options=options,
+)
+output = paged_sparse_decode(
+    attention_query, kv, blocks, cu_seqlens_q, seqused_k,
+    index_block_size=4, kernel_options=options,
+)
+```
+
+Gather uses Triton and rejects an explicit CuTe request in this mode. It supports FP16/BF16/FP32,
+head dimensions up to 512, and nonempty key-only RoPE up to 128 on the existing BF16 shared-KV
+schedule. Separate values or `1 < kv_heads < heads` still require SM100-family hardware, BF16,
+head dimensions divisible by 16 and at most 256, unit inner KV strides, and a window of at most
+2048. The gather backward follows `autotune` as usual; **only forward is bitwise invariant**.
+Paged attention and indexer selection remain nondifferentiable.
+
+The FP16 invariant path keeps small attention weights through the value product instead of
+rounding the weights to FP16 first. On GB300, warm CUDA Graph medians before and after this
+precision fix (`c2b5138c` vs. `64b90a13`) were 16.55 → 22.20 µs for gather with 128 query
+tokens, 256 selected keys and head dimension 128. A paged batch of 16 at head dimension 256
+changed from 5.317 to 5.319 ms. These compare two opt-in implementations, not the default path.
+
+All four options default to false. Reference implementations validate and ignore them. The
+fixed arithmetic and extra selection metadata need not match the default kernels' output bits
+or throughput. CUDA Graphs retain the mode chosen at capture. Pass the option on both training
+and generation calls: a model's global batch-invariance flag does not configure these kernels.
+
 ## Lightning indexer
 
 `lightning_indexer` selects a shared pool of key positions using multi-head weighted
@@ -28,7 +88,10 @@ whose tokens all lie at positions `<= t` (candidates `0..t` with the default rat
 rows with fewer than `topk` candidates contain `-1` padding. `compress_ratio != 1` requires
 `causal=True`. Mask padding before gathering: a raw PyTorch index of `-1` selects the last
 position rather than an invalid position. `topk=0` returns an empty last dimension.
-Output order and tie-breaking are unspecified, including between repeated calls.
+Outside [batch-invariant mode](#batch-invariance), output order and tie-breaking are unspecified,
+including between repeated calls, unless `torch.use_deterministic_algorithms(True)` is enabled:
+fused backends are repeatable, and CuTe returns ascending indices with equal ordered-FP32
+scores resolved toward lower indices.
 
 ### Implementations and device dispatch
 
@@ -51,7 +114,7 @@ Output order and tie-breaking are unspecified, including between repeated calls.
 | Restriction | CuTe | Triton |
 |---|---|---|
 | GPU | SM100, SM103, or SM107 | SM90 or newer |
-| Input dtype | FP16 or BF16, shared by all inputs | FP16 or BF16, shared by all inputs |
+| Input dtype | FP16 or BF16, shared by all inputs; [MXFP8](#explicit-scale-mxfp8-scoring) on SM100/SM103 | FP16 or BF16, shared by all inputs |
 | Heads `H` | Positive and even | `1..256` |
 | Head dimension `D` | Positive, divisible by 16 | `8..256`, divisible by 8 |
 | Sequence length `T` | `1..2**20` | `1..2**20` |
@@ -67,6 +130,39 @@ materializing contiguous copies. Weights need only element alignment, not TMA al
 CuTe additionally requires the optional `linear` dependencies. It supports the SM100 family
 (SM100, SM103 including GB300, and Rubin SM107 with CuTeDSL 4.8+), not every Blackwell variant;
 other supported devices use Triton by default.
+
+### Explicit-scale MXFP8 scoring
+
+For prequantized `torch.float8_e4m3fn` Q/K, supply `torch.float8_e8m0fnu` scales for
+32-channel groups and BF16 or FP32 head weights:
+
+```python
+from attn_gym.sparse import BlockScales, lightning_indexer
+
+indices = lightning_indexer(
+    q8, k8, weights, topk=512, causal=True, compress_ratio=4,
+    scales=BlockScales(q=q_scale, k=k_scale),
+)
+# q8: [B,T,H,128], k8: [B,T//4,128]
+# q_scale: [B,T,H,4], k_scale: [B,T//4,4], weights: [B,T,H]
+```
+
+Each pair of scales multiplies its 32-element dot product before groups are summed
+and ReLU is applied. Scales cannot generally be folded into the head weights. The caller
+owns quantization: to represent an all-zero group, pass zero data with a positive scale
+(E8M0 has no zero). Scale values and FP32 scoring intermediates, including the head sum
+before normalization, must be finite. The operation does not check values on device.
+
+The only fused dense MXFP8 scorer is Warpdrive on SM100/SM103, with `H` in `{32, 64}`
+and `D=128`. On GB300, CuTeDSL 4.8.1 supports the default `sm_103a` target for MXFP8,
+not `CUTE_DSL_ARCH=sm_103f`. Q/K have the same alignment requirements as the CuTe FP16/BF16 path;
+scale tensors may have arbitrary nonnegative strides. The MMA warp consumes both the TMA-loaded
+Q/K and the packed scale blocks; the existing radix Top-K reads the resulting FP32 scores.
+Deterministic mode changes selection, not scoring. Triton does not support MXFP8.
+`impl="reference"` evaluates scaled scores in PyTorch on CPU or CUDA for any `D` divisible
+by 32. MXFP8 rejects packed `cu_seqlens` in both implementations. Without scales,
+the reference treats matching E4M3FN Q, K and weights as ordinary floating-point inputs,
+including in packed mode; fused E4M3FN always requires scales.
 
 ### Compilation and training scope
 
@@ -85,7 +181,7 @@ indices = compiled_indexer(q, k, weights, 128, causal=True)
 **Selection is nondifferentiable.** Inputs may require gradients, but the integer result
 has no gradient function. Gather attention can train its own Q/K/V computation with
 these indices held fixed. It does **not** propagate gradients through the selection step
-into the indexer's queries, keys, or scoring weights. This API supplies no surrogate gradient
+into the indexer's queries, keys, scoring weights, or scales. This API supplies no surrogate gradient
 or indexer-training loss.
 
 Selection with NaN/Inf scores is unspecified and may differ across backends.
@@ -117,7 +213,6 @@ output = paged_sparse_decode(
     block_ids,          # int32 [tokens, 512], sequence-local blocks; -1 padding
     cu_seqlens_q,
     seqused_k,
-    max_seqlen_q=1,      # increase for speculative query suffixes
     index_block_size=4,
     window_size=0,      # shared raw KV still includes the incomplete causal block
 )
@@ -163,13 +258,48 @@ completed blocks must have valid pages. Device metadata values are caller invari
 The fused operation supports FP16/BF16 on SM80+ NVIDIA GPUs, arbitrary nonnegative
 tensor strides, `torch.compile(fullgraph=True)`, and CUDA Graph replay with updated
 query offsets, lengths, positions, and page tables. `impl="reference"` supplies an eager
-CPU/CUDA oracle. On SM100-family GPUs the default combines paged Triton scoring with
-the existing cached CuTe radix selector; other GPUs use Triton selection. Override with
-`kernel_options={"backend": "triton"}` or `{"backend": "cute"}`. Order and ties are
-unspecified unless deterministic algorithms are enabled. No benchmarking occurs in the
-launch path. Scores use at most 32 MiB of per-call scratch, plus an int32 `[tokens, 2]`
-bounds buffer; query slabs reuse that allocation. Candidate capacity
-per sequence is limited to `2**22`.
+CPU/CUDA oracle. The fused indexer has two stages: first score visible cached keys, then
+select Top-K from the FP32 scores. `kernel_options={"backend": "triton"}` uses Triton
+for both stages and covers general strides on SM80+. `{"backend": "cute"}` (the
+SM100-family default) keeps the Warpdrive radix selector. When the compile target, layout and
+workload support Warpdrive scoring, it scores the visible candidates; otherwise Triton does so
+without copying the cache. Dispatch does not benchmark.
+Supported head counts share a compiled scorer per dtype, position mode and address width.
+Order and ties are unspecified unless deterministic algorithms or [batch invariance](#batch-invariance) are enabled.
+
+A **slab** holds FP32 scores for a batch of packed query rows. Its columns span one request’s
+**candidate capacity**: the block-table width times the page size, including unused slots.
+The selector consumes the slab before the next rows reuse it. Score scratch is capped at
+32 MiB and capacity at `2**22` candidates per request. The CuTe selector also reads row bounds.
+
+### Paged MXFP8 scoring
+
+The caller can supply prequantized E4M3FN queries and cached keys with two E8M0 scale tensors:
+`q_scale[t, h, g]` and `k_scale[physical_page, slot, g]`, where `g` is a 32-channel group.
+Pass `scales=(q_scale, k_scale)` or `scales=BlockScales(q=q_scale, k=k_scale)`, as for the
+dense indexer. Weights are BF16 or FP32.
+The cache owner quantizes each finished key and stores its scales in the same page and slot.
+The operation neither quantizes inputs nor changes the cache. Live scale values and FP32
+scoring intermediates must be finite; the launcher does not read them back to check.
+Each pair of scale factors applies inside its group's dot product, before ReLU. Top-K still
+consumes FP32 scores and returns the same sequence-local ID format as the BF16 path.
+
+The fused MXFP8 implementation targets compact H4/D128 decode with 64-candidate pages on
+SM100/SM103. It requires narrow scorer addressing, 16-byte-aligned payloads, and compact
+scale rows with a 4-byte-aligned base. There is no implicit BF16 conversion or Triton MXFP8
+scorer. Use `impl="reference"` for general scale layouts and head counts, or for unscaled
+E4M3FN with matching weights.
+
+**Scale-copy completion.** A CTA with no tiles issues no scale copies. For tile `i` (zero-based),
+warp 4's elected lane issues the K-scale copy and commits to accumulator FULL slot `i % 2` after
+issuing the MMAs. The epilogue waits on that slot at parity `(i // 2) % 2` before releasing it.
+This includes the last tile: an odd tail waits on slot 0. Only after the epilogue and MMA warp
+rendezvous can the allocator free TMEM.
+
+CuTeDSL can unroll the epilogue into fixed-slot waits that the PTX checker cannot match to the
+indexed commit. The two scale copies use `unchecked("copy-drain", reason=...)` for this handoff;
+recheck the issuing lane, slot and parity if the protocol changes. Other copies and the TMEM
+load/store drain and fence checks remain active.
 
 ::: attn_gym.sparse.indexer.paged_lightning_indexer
 
@@ -283,11 +413,13 @@ those inputs.
 Here `H` is the query head count, `D` the latent width, `R` the rotary width, and `W` the local
 window size. All query/KV components must share a dtype and device; the optional sink can
 also use FP32. Local and sparse pools must have the same KV head count: one shared head or
-`H` per-head operands.
+`H` per-head operands. For a nonempty selection or local window the Triton call supports at most
+65,535 query heads, the CUDA grid Y/Z limit. A batch with `batch_size * H > 65535` and `H <= 65535`
+runs in batch slabs; it does not split a single sequence's heads.
 
 | Input form | CuTe (FA4 sparse MLA) | Triton |
 |---|---|---|
-| Bare tensors | SM100-family GPU, BF16, one shared KV head, `1 <= H <= 128`, `D = 512`; no additional window-size bound in the adapter | Generic CUDA path for FP16/BF16/FP32, shared or per-head KV; no fixed `H`, `D`, or `W` eligibility bounds in the generic launcher. A specialized BF16 shared-KV schedule uses the same GPU, `H`, `D`, `W`, and latent-stride constraints as nonempty pairs below, without rotary requirements. |
+| Bare tensors | SM100-family GPU, BF16, one shared KV head, `1 <= H <= 128`, `D = 512`; no additional window-size bound in the adapter | Generic CUDA path for FP16/BF16/FP32, shared or per-head KV; `H <= 65535` for nonempty launches; no fixed `D` or `W` eligibility bounds in the generic launcher. A specialized BF16 shared-KV schedule uses the same GPU, `H`, `D`, `W`, and latent-stride constraints as nonempty pairs below, without rotary requirements. |
 | Nonempty `(latent, rope)` pairs (`R > 0`) | Same CuTe constraints as bare, with `R = 64` | Compute capability major >= 8 (Ampere or newer, including Hopper and SM120), BF16, one shared KV head, `16 <= H <= 128`, `D` in `{16, 32, ..., 128, 512}`, `R` in `{16, 32, 64, 128}`, `0 <= W <= 2048`; shared-schedule stride requirements below must hold. No generic paired path. |
 | Zero-width pairs (`R = 0`) | Same eligibility as bare tensors | Same eligibility as bare tensors; rotary operands are omitted from the kernels and their gradients have empty feature dimensions. |
 
@@ -373,7 +505,6 @@ out = paged_sparse_decode(
     indices,            # int32 [tokens, topk] logical block ids
     cu_seqlens_q,       # int32 [num_sequences + 1]
     seqused_k,          # int32 [num_sequences], key counts within the window source
-    max_seqlen_q=1,
     topk_length=topk_length,  # optional int32 [tokens]: prefix lengths to read
     index_block_size=4,
 )
@@ -385,11 +516,24 @@ out = paged_sparse_decode(
 | DeepSeek V3.2 DSA | token ids, `index_block_size=1`, values as `key_cache[..., :512]` |
 | DeepSeek V4 / V4.1 | compressed-entry ids into `kv`, raw cache as `window_kv`, `window_size=128`, `attention_sink` |
 
+### Reusing K/V during prefill
+
+On SM100-family GPUs, eligible BF16 prefills with a shared cache reuse K/V across queries.
+The GPU checks each query’s selection before its causal window. If every earlier block appears
+once, the query attends to the full prefix. If some are missing, their values are masked out.
+If an earlier block appears twice, the per-row kernel counts it twice, as usual. No caller flag
+or host-side check is needed. The tile can sum in a different order; batch-invariant attention
+keeps its original order.
+
 ### Implementations
 
 - `impl="reference"` materializes each row's key sets on CPU or CUDA as a correctness oracle.
   It accepts head dimensions outside the fused kernel's restrictions below.
 - `impl="fused"` (default) runs a Triton producer and, when splitting, a merge kernel on CUDA.
+  The producer launches over packed query rows and looks up each row’s request in
+  `cu_seqlens_q` on the GPU. The same CUDA Graph can replay different mixtures of prefill and
+  decode at fixed capacities without a host-side length bound.
+  To migrate an existing call, drop the `max_seqlen_q` keyword; do not compute a replacement.
   It supports `torch.compile(fullgraph=True, dynamic=True)` and CUDA graph capture. Batch,
   sequence count, split count, sparse capacity, and block-table widths are runtime values.
   Tile width and warp count depend on the number of (row, KV head) pairs, head dimensions,
@@ -412,8 +556,9 @@ choices fixed, sparse capacities within the same tile and offset-width classes r
 kernel; the merge specializes on a power-of-two split bucket. Oversized positive block ids are
 masked out before block-to-entry multiplication can overflow.
 
-On B200 with Qwen3.8-Flash-Next QSA shapes (24/2 heads per rank at TP1, 6/1 at TP4, BF16,
-head dim 256, four-token index blocks, page 64, context 32,771), cold-cache batch-1 timings are:
+The B200 measurements reported in `fcd43a0a` used the earlier rectangular launch. For
+Qwen3.8-Flash-Next QSA (24/2 heads per rank at TP1, 6/1 at TP4, BF16, head dim 256,
+four-token index blocks, page 64, context 32,771), cold-cache batch-1 timings were:
 
 | Per-rank shape | Selected blocks | Fused | vLLM attention | Speedup |
 |---|---:|---:|---:|---:|
@@ -422,9 +567,9 @@ head dim 256, four-token index blocks, page 64, context 32,771), cold-cache batc
 | TP4, 6/1 heads | 2048 | 9.18 us | 18.08 us | 1.97x |
 | TP1, 24/2 heads | 2048 | 11.71 us | 23.63 us | 2.02x |
 
-The comparison uses vLLM's native QSA kernel at commit `9f03b510c335` and excludes its
-index-expansion kernel. With 512-block budgets at batch 256, both reach roughly 5 TB/s and
-perform within 2% of each other; this is about 63% of advertised B200 bandwidth and 72% of a
+That comparison used vLLM's native QSA kernel at commit `9f03b510c335` and excluded its
+index-expansion kernel. With 512-block budgets at batch 256, both reached roughly 5 TB/s and
+performed within 2% of each other, about 63% of advertised B200 bandwidth and 72% of a
 separately measured 6.95 TB/s streaming-read ceiling. Timings depend on the cache state and
 whether the context ends on a complete index block.
 
@@ -446,6 +591,34 @@ python benchmarks/sparse/paged_sparse_decode_benchmark.py \
   --heads 6 --kv-heads 1 --context 32771 --cold \
   --vllm-root /path/to/vllm --peak-bandwidth-tbps 8 \
   --json agent_space/paged_decode_cold.json
+```
+
+To reproduce the **mixed prefill/decode layouts** measured in [#1032](https://github.com/meta-pytorch/attention-gym/pull/1032),
+run this from the repo root on each revision. The baseline is `861643b4`; its input factory supplies
+that batch's exact host maximum. The length vectors and padded row capacities below are fixed;
+only the live rows belong to requests. The timings exclude input generation and graph capture.
+
+```python
+from functools import partial
+
+import torch.nn.functional as F
+
+from attn_gym.sparse import paged_sparse_decode
+from attn_gym.testing.paged_decode import make_paged_sparse_decode_inputs
+from benchmarks.sparse.paged_sparse_decode_benchmark import replay_times
+
+cases = [
+    ([0, 1, 1, 64, 0, 1, 1, 1], [0, 257, 2048, 1024, 0, 127, 8192, 513], 96),
+    ([0, 1, 1, 1] * 15 + [1, 96, 0, 1], [0, 128, 2048, 4096] * 15 + [1024, 2048, 0, 257], 160),
+]
+for queries, keys, capacity in cases:
+    inputs = make_paged_sparse_decode_inputs(keys, queries, seed=15433)
+    pad = capacity - sum(queries)
+    inputs["query"] = F.pad(inputs["query"], (0, 0, 0, 0, 0, pad))
+    inputs["indices"] = F.pad(inputs["indices"], (0, 0, 0, pad), value=-1)
+    inputs["topk_length"] = F.pad(inputs["topk_length"], (0, pad))
+    (elapsed_us,) = replay_times([partial(paged_sparse_decode, **inputs)], replays=64, rounds=9)
+    print(f"{len(queries)} requests, {sum(queries)}/{capacity} live rows: {elapsed_us:.2f} us")
 ```
 
 ::: attn_gym.sparse.paged_decode.paged_sparse_decode

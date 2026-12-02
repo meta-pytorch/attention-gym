@@ -226,7 +226,7 @@ KERNELS = [
     ],
     (
         "kda_prefill",
-        "KdaPrefill",
+        "KdaLoadPairPrefill",
         ("bf16", "bf16", 128, 64, 2, True, True, 0, 152),
         {"beta_dtype": "fp32", "state_dtype": "fp32", **TF32},
     ),
@@ -268,22 +268,25 @@ KERNELS = [
     ),
     (
         "kda_prefill",
-        "KdaPrefill",
+        "KdaLoadPairPrefill",
         ("bf16", "fp32", 128, 64, 2, False, False, 0, 152),
         {"beta_dtype": "fp32", "state_dtype": None, **TF32},
     ),
     (
         "kda_prefill",
-        "KdaPrefill",
+        "KdaLoadPairPrefill",
         ("bf16", "fp32", 128, 64, 2, True, False, 0, 152),
         {"beta_dtype": "fp32", "state_dtype": "fp32", **TF32},
     ),
-    (
-        "kda_prefill",
-        "KdaPrefill",
-        ("bf16", "fp32", 128, 64, 2, True, True, 0, 152),
-        {"beta_dtype": "fp32", "state_dtype": "fp32", **TF32},
-    ),
+    *[
+        (
+            "kda_prefill",
+            "KdaLoadPairPrefill",
+            ("bf16", "fp32", 128, 64, 2, True, True, 0, 152),
+            {"beta_dtype": "fp32", "state_dtype": "fp32", **precision},
+        )
+        for precision in (BF16_OPERANDS, TF32_BF16, TF32)
+    ],
     (
         "kda_prefill",
         "KdaPrefill",
@@ -298,7 +301,7 @@ KERNELS = [
     ),
     (
         "kda_prefill",
-        "KdaPrefill",
+        "KdaLoadPairPrefill",
         ("fp16", "fp32", 128, 64, 2, True, True, 0, 152),
         {"beta_dtype": "fp32", "state_dtype": "fp32", **TF32_FP16},
     ),
@@ -521,7 +524,7 @@ KERNELS += [
     ),
     (
         "kda_prefill",
-        "KdaPrefill",
+        "KdaLoadPairPrefill",
         ("bf16", "fp32", 128, 64, 2, True, True, 2, 152),
         {"beta_dtype": "fp32", "state_dtype": "bf16", **TF32},
     ),
@@ -566,9 +569,14 @@ def _kda_paged(paged_state: int, tiles_per_head: int, state_dtype=FP32) -> tuple
     )
 
 
-# (bundle module, _compile_warmup_forward arguments[, keyword arguments]): the paged prefill
-# states.
+# (bundle module, _compile_warmup_forward arguments[, keyword arguments])
 BUNDLES = [
+    # Piece entries are supplied by the training bundle, not by the standalone prefill.
+    (
+        "kda_warmup_forward",
+        (None, 152, BF16, FP32, FP32, I32, None, None, 128, 128, 2, False, False),
+        {"entry_states": True, **TF32_BF16},
+    ),
     ("gdn_warmup_forward", _gdn_paged(True, 1)),
     ("gdn_warmup_forward", _gdn_paged(False, 2)),
     ("kda_warmup_forward", _kda_paged(2, 1)),
@@ -663,12 +671,12 @@ FENCE_UNVERIFIED = {
         _GENERIC_TO_TMA + "; sO is allocated ahead of the layer for the SMEM order, so o binds "
         "no buffer"
     ),
-    ("kda_prefill", "kk commit_fence smem_async"): (
-        _GENERIC_TO_UMMA + " (Kdecay); the epilogue consumer reads only Kinv, which the check "
+    ("kda_prefill", "decay_keys commit_fence smem_async"): (
+        _GENERIC_TO_UMMA + " (Kdecay); score_and_store reads only Kinv, which the check "
         "reports as a missing Kdecay access"
     ),
-    ("kda_prefill", "qk commit_fence smem_async"): (
-        _GENERIC_TO_UMMA + " (Krestore); the epilogue reads only Qdecay"
+    ("kda_prefill", "q_decay_k_restore commit_fence smem_async"): (
+        _GENERIC_TO_UMMA + " (Krestore); score_and_store reads the decayed query, not Krestore"
     ),
     ("kda_recompute", "kk commit_fence smem_async"): (
         _GENERIC_TO_UMMA
@@ -758,6 +766,30 @@ def _check(tmp_path, build, *args, **kwargs):
     findings = check_tcgen05_sync(ptx, teardown_barrier=TMEM_TEARDOWN_BARRIER_ID)
     findings += check_bulk_copies(ptx)
     assert not findings, "\n".join(f.describe() for f in findings)
+
+
+@pytest.mark.parametrize("solve_dtype", ["bf16", "tf32"])
+def test_kda_prefill_graph_labels_raw_state_signals(solve_dtype):
+    from attn_gym.linear._delta_rule.warpdrive.kda_prefill import KdaLoadPairPrefill
+
+    op = KdaLoadPairPrefill(
+        "bf16",
+        "fp32",
+        128,
+        64,
+        2,
+        False,
+        False,
+        0,
+        1,
+        precision=OperandDtypes("tf32", solve_dtype),
+    )
+    graph = op.describe(format="mermaid")
+    assert "user-driven (unchecked)" in graph
+    assert "slot 5: state_update_inputs_ready (arrivals: 8)" in graph
+    assert "slot 6: left_state_updated_even (arrivals: 1)" in graph
+    assert "slot 7: left_state_updated_odd (arrivals: 1)" in graph
+    assert ("slot 10: tf32_output_operand_ready (arrivals: 4)" in graph) == (solve_dtype == "tf32")
 
 
 @pytest.mark.parametrize("case", KERNELS, ids=_kernel_id)

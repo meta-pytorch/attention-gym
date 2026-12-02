@@ -139,12 +139,12 @@ starting turns, named-channel seeding, `Local` indices, the TMEM allocator warp'
 and per-instance trace ranges. With one instance the flag changes nothing.
 
 ```python
-self.exchange = NamedBarriers(2, threads=128)  # one barrier per instance, by runtime index
+self.gate_prefix_sync = NamedBarriers(2, threads=128)  # one barrier per instance, by runtime index
 
 @role(warps=[range(4), range(4, 8)], regs=160, shared_body=True)
 @cute.jit
-def cg0(self, params, *, stage: Instance, raw: Consumer, kk: Producer, me: Local):
-    barrier = self.exchange[stage]  # not `self.ex0 if stage == 0 else self.ex1`
+def prepare_qk(self, params, *, stage: Instance, input_tiles: Consumer, decay_keys: Producer):
+    barrier = self.gate_prefix_sync[stage]  # not `self.ex0 if stage == 0 else self.ex1`
     for local in cutlass.range(stage, n_chunks, 2, unroll=1):  # runtime arithmetic is fine
         ...
 ```
@@ -161,12 +161,12 @@ instances differ in ways a runtime index cannot express:
 
 **Checks still see every instance.** The single trace is registered under each instance
 name, so `describe()`, the epoch-ownership check, the protocol log, alias and fence
-diagnostics and `NamedBarrier` participation list `cg0[0]`, `cg0[1]`, ... as before. A
-`NamedBarriers` index that is the `Instance` value itself counts barrier `i` as used by
+diagnostics and `NamedBarrier` participation list `prepare_qk[0]`, `prepare_qk[1]`, and so on.
+A `NamedBarriers` index that is the `Instance` value itself counts barrier `i` as used by
 instance `i`; any other runtime index counts as native use of every barrier (participation
 unverified). A body that branches on `stage` has dynamic regions, which the checks treat as
 they do any other dynamic control flow. Errors raised while tracing the body and `unchecked`
-opt-out records name the shared trace, `cg0[*]`, since no single instance is being traced.
+opt-out records name the shared trace, `prepare_qk[*]`, since no single instance is being traced.
 
 **When it pays.** Each copy of a role's loop occupies instruction cache while its instance
 runs it, and all instances run at once. One copy halves that footprint for two instances,

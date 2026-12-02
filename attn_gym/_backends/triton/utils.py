@@ -120,8 +120,9 @@ def fixed_tree_sum(x):
 
 @triton.jit
 def _document_ids(CuQ, query, num_documents, USE_INT64_OFFSETS: tl.constexpr):
-    low = tl.full(query.shape, 0, tl.int32)
-    high = tl.full(query.shape, num_documents, tl.int32)
+    # The document count can exceed int32 even when the packed token offsets fit.
+    high = tl.full(query.shape, 0, tl.int32) + num_documents
+    low = tl.zeros_like(high)
     remaining = num_documents
     # A runtime logarithmic loop works for both scalar queries and vectorized bounds.
     # Right-sided search skips empty documents and returns N for inactive capacity.

@@ -136,12 +136,14 @@ One compiled kernel handles dynamic `G`, `total_M`, `N`, `K` and routing. Option
 <details markdown="1">
 <summary>How grouped work and ragged stores are handled</summary>
 
-**Finding work.** The host reserves an upper bound of
-`ceil(total_M / tile_m) + G` m-tiles, since each ragged group adds at most one. `GroupedTiles`
+**Finding work.** At most `active = min(total_M, G)` groups can be nonempty. The first tile
+of each needs one row; each additional tile needs `tile_m` more. The host therefore reserves
+`active + (total_M - active) // tile_m` m-tiles without reading offsets. `GroupedTiles`
 numbers real tiles back to back, dropping only indices after the last tile. Its
 [decode state](scheduling.md#decode-state) carries the prefix-sum walk between items,
-testing eight groups per round trip instead of restarting. Consecutive real-tile indices keep
-dropped entries from unbalancing static units' strided sequences.
+loading one group end per warp lane on a miss. A warp prefix sum of the 32 tile counts
+and a ballot identify the group that owns the requested tile. Consecutive real-tile indices
+keep dropped entries from unbalancing static units' strided sequences.
 
 **Stopping stores at a group boundary.** A/out each use one descriptor plus
 `cute.domain_offset`; B is `(N, K, G)`, with group as a TMA coordinate. The output's ragged
@@ -159,9 +161,10 @@ gpu-run --timeout 1800 auto -- timeout --signal=TERM --kill-after=5s 900s \
   --output agent_space/grouped_gemm.json
 ```
 
-The bench uses skewed routing with 1/8 of the experts idle and compares `torch._grouped_mm`,
-a `torch.mm` loop, Inductor's Triton template and FlexGEMM's QUACK backend (`--help` lists
-variants).
+The default shapes use skewed routing with 1/8 of the experts idle. To measure sparse work
+lookup, pass `--sparse-decode --variants single`: 32 rows route to 256 experts at N=256, K=128.
+The bench also compares `torch._grouped_mm`, a `torch.mm` loop, Inductor's Triton template and
+FlexGEMM's QUACK backend (`--help` lists variants).
 
 ## Attention forward
 
@@ -910,6 +913,22 @@ keep ``0 <= pos < max_len``; positions are read on the device.
 reference for the megakernel backends, not a fast path: the eager activation quantizers make
 the torch step launch-bound, so at ``k`` = 4 it decodes at 26-30 tok/s against 17 tok/s for
 ``--backend torch`` (GB300, low effort, 128 tokens, two prompts, 2026-11-24).
+
+**Serving a coding agent (demo).** ``inkling_megakernel.serve`` puts one conversation behind a
+minimal OpenAI-compatible ``/v1/chat/completions`` endpoint (streaming, tool calls,
+``megakernel-spec``); each turn of an agent's tool loop prefills only the new tool result. It
+merges [``harness-hub/Inkling-2-Mini-pi-adapted``](https://huggingface.co/harness-hub/Inkling-2-Mini-pi-adapted),
+a LoRA of the attention projections trained with RL for pi, into the weights at load
+(``--adapter`` on ``serve`` and the chat; ``--adapter ""`` serves the base model).
+``pi/run.sh`` starts the server (unless one is running) and [pi](https://pi.dev) on it, without
+extensions, skills or context files, in the current directory, and stops the server when pi exits.
+It runs the first usable ``pi`` on ``PATH``: Pi at Meta (``/usr/local/bin/pi`` on devservers) or
+the npm build (``npm install -g @earendil-works/pi-coding-agent``, Node 22+); ``PI_BIN`` and
+``PI_NODE`` override the choice:
+
+```bash
+attn_gym/warpdrive/examples/inkling_megakernel/pi/run.sh
+```
 
 ## Shared megakernel package
 

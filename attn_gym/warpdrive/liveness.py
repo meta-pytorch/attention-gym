@@ -42,16 +42,21 @@ class Channel:
 
     stages: int
     bound: tuple[tuple[tuple[str, int | None], ...], ...]
-    turns: tuple[int, int] = (1, 1)
+    walks: dict[str, tuple[int, int]] = field(default_factory=dict)
     fixed: bool = False
     named: bool = False
     tma: bool = False
 
     def owners(self, producer: bool, slot: int | None, epoch: int) -> set[str]:
-        side = self.bound[producer]
-        if self.turns[producer] > 1:
-            side = (side[epoch % self.turns[producer]],)
-        return {role for role, bound in side if bound is None or bound == slot}
+        return {
+            role
+            for role, bound in self.bound[producer]
+            if (bound is None or bound == slot) and self._owns_epoch(role, epoch)
+        }
+
+    def _owns_epoch(self, role: str, epoch: int) -> bool:
+        first, stride = self.walks.get(role, (0, 1))
+        return epoch % stride == first
 
 
 @dataclass
@@ -160,7 +165,7 @@ def _channels(kernel) -> dict[str, Channel]:
         channels[name] = Channel(
             ch.n,
             tuple(tuple((ri.name, slot) for ri, slot in bound) for _, bound in sides),
-            tuple(ch.turns(side) for side, _ in sides),
+            {ri.name: ch.epoch_walk(side, ri) for side, bound in sides for ri, _ in bound},
             ch.fixed,
             ch.named,
             isinstance(ch.producer, Tma),
@@ -212,7 +217,7 @@ def _events(role, channels: dict[str, Channel], barrier_users: dict) -> list:
                         raise Unsupported(f"{name}.{kind} or span: {site}")
                     case "tma pointer" if ch.tma:
                         copied.add(stage)
-                    case "tail" if ch.named or ch.turns[True] > 1:
+                    case "tail" if ch.named or ch.walks.get(role.name, (0, 1))[1] > 1:
                         raise Unsupported(f"named or rotating tail: {site}")
                     case "commit" if ch.tma and stage not in copied:
                         raise Unsupported(
@@ -264,10 +269,8 @@ def _ops(channels: dict[str, Channel], events: dict[str, list], trips: int) -> l
             slot = d["slot"] if ch.fixed else None
             producer = kind in ("acquire", "commit", "tail", "rendezvous", "tma pointer")
             key = (name, slot, producer)
-            if key not in next_epoch:
-                names = [r for r, _ in ch.bound[producer]]
-                next_epoch[key] = names.index(role) if ch.turns[producer] > 1 else 0
-            epoch = next_epoch[key]
+            first, stride = ch.walks.get(role, (0, 1))
+            epoch = next_epoch.setdefault(key, first)
             match kind:
                 case "tail":  # waits every stage the end still has out
                     for (n, s, p), end in list(next_epoch.items()):
@@ -278,7 +281,7 @@ def _ops(channels: dict[str, Channel], events: dict[str, list], trips: int) -> l
                 case "acquire" | "wait":
                     # A handle closes in the region that opened it, so within one trip.
                     taken[(*key, d["order"])] = epoch
-                    next_epoch[key] += 1 if ch.fixed else ch.turns[producer]
+                    next_epoch[key] += stride
                 case "peek":
                     pass  # looks at the next epoch without taking it
                 case "tma pointer":

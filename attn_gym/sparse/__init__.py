@@ -9,15 +9,22 @@ from .gather_attn import (
     gather_attn,
 )
 from .indexer import (
+    BlockScales,
     IndexerKernelOptions,
     PagedIndexerKernelOptions,
     lightning_indexer,
     paged_lightning_indexer,
 )
-from .paged_decode import PagedKV, PagedSparseDecodeAux, paged_sparse_decode
+from .paged_decode import (
+    PagedKV,
+    PagedSparseDecodeAux,
+    PagedSparseDecodeKernelOptions,
+    paged_sparse_decode,
+)
 
 __all__ = [
     "AuxRequest",
+    "BlockScales",
     "GatherAttnAux",
     "GatherAttnKernelOptions",
     "Impl",
@@ -25,6 +32,7 @@ __all__ = [
     "PagedIndexerKernelOptions",
     "PagedKV",
     "PagedSparseDecodeAux",
+    "PagedSparseDecodeKernelOptions",
     "RopePair",
     "gather_attn",
     "lightning_indexer",

@@ -222,7 +222,9 @@ def _other_handoff(s: alias.Access, t: alias.Access | None, chan, kind: str) -> 
     return False
 
 
-def _counterparts(s: alias.Access, rec, other: str, theirs, pairs, res: FenceResult):
+def _counterparts(
+    kernel, roles, s: alias.Access, rec, other: str, theirs, pairs, res: FenceResult
+):
     chan = rec.chan
     matches = []
     for ri, slot in chan.bound(other):
@@ -247,7 +249,13 @@ def _counterparts(s: alias.Access, rec, other: str, theirs, pairs, res: FenceRes
             and any(s.storage[1] == b.name for b in chan.buffers.values())
         )
         if implied:
-            matches.append((default, None))
+            # The default TMA/UMMA access is to the peer's stages of this buffer, not all
+            # stages when that peer takes turns. Joined peers still cover the whole ring.
+            other_parts = alias.smem_stage_parts(
+                kernel._ws_smem[s.storage[1]], roles[ri.name], chan, other == "producer"
+            )
+            if any(alias._overlap(a, b) for _, _, a in s.parts for _, _, b in other_parts):
+                matches.append((default, None))
         elif not same_storage and not (s.storage[0] == "tmem" and default.agent == "tma"):
             res.unverified.append(f"{s.describe()}: no annotated {other} access by {ri.name}")
     return matches
@@ -311,6 +319,7 @@ def _check_side(kernel, chan, side: str, roles: list[alias.RoleEvents], pairs) -
     for name in signalling:
         if not any(s.role.name == name for s in mine):
             res.unverified.append(f"no recorded access by {name} while holding {chan.name}")
+    by_name = {role.name: role for role in roles}
     for s in mine:
         if s.agent != "threads" or s.role.raw:
             continue
@@ -318,7 +327,7 @@ def _check_side(kernel, chan, side: str, roles: list[alias.RoleEvents], pairs) -
         for rec in held:
             if rec.chan is not chan or rec.producer != producer:
                 continue
-            matches = _counterparts(s, rec, other, theirs, pairs, res)
+            matches = _counterparts(kernel, by_name, s, rec, other, theirs, pairs, res)
             _check_handoff(s, rec, other, matches, res)
     involved = signalling | {ri.name for ri, _ in chan.bound(other)}
     for role in roles:

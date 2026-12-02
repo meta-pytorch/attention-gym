@@ -37,6 +37,7 @@ from attn_gym.warpdrive import (
     WarpSpecialized,
     WorkCursor,
     WorkStream,
+    ptx_check,
     role,
     unchecked,
 )
@@ -206,6 +207,38 @@ class _TmaToyAll(_TmaToy):
         return ld
 
 
+class _PreviewPassToy(_TmaToyAll):
+    """Read a sample through a preview before the producer reuses its SMEM stage."""
+
+    @cute.jit
+    def sample(self, ctx, stage, i):
+        if cute.arch.lane_idx() == 0:
+            ctx.out[i] = ctx.s[0, 0, stage].to(cutlass.Float32)
+
+    @cute.jit
+    def consume(self, ld, ctx):
+        if cutlass.const_expr(self.mode == "backedge"):
+            for i in cutlass.range(ctx.n - 1, unroll=1):
+                ld.consume_unread()  # releases the preview from the previous trip
+                self.sample(ctx, ld.peek().index, i + 1)
+            with ld.consume():  # releases the final preview
+                pass
+        elif cutlass.const_expr(self.mode == "zero_trip"):
+            self.sample(ctx, ld.peek().index, 0)
+            for _ in cutlass.range(ctx.n - 3, unroll=1):
+                with ld.consume():  # traced even when the loop never runs
+                    pass
+            ld.consume_unread()  # releases the preview when n == 3
+            for _ in cutlass.range_constexpr(2):  # tile 2 refills tile 0's stage
+                with ld.consume():
+                    pass
+        else:
+            for i in cutlass.range(ctx.n, unroll=1):
+                self.sample(ctx, ld.peek().index, i)
+                ld.consume_unread()
+        return ld
+
+
 class _TmaToyLeader(_TmaToy):
     consumer_cta = "leader"
 
@@ -227,6 +260,34 @@ def compile_tma_toy(op):
     out = make_fake_compact_tensor(cutlass.Float32, (cute.sym_int(),), assumed_align=4)
     name = f"warpdrive_tma_toy_{op.key}"
     return compile_tvm_ffi(op, src, out, cutlass.Int32(1), cutlass.Int64(0), name=name)
+
+
+@pytest.mark.parametrize("mode", ["backedge", "zero_trip", "straight_line"])
+def test_preview_read_fenced_on_every_releasing_path(requires_blackwell, mode, tmp_path):
+    with ptx_check.capture_ptx(tmp_path):
+        compile_tma_toy.__wrapped__(_PreviewPassToy(SingleCta(), mode=mode))
+    (path,) = tmp_path.glob("*.ptx")
+    ((_, first, body, _),) = ptx_check._kernels(ptx_check.read_ptx(path))
+    code, labels = ptx_check._parse(body, first, {})
+    reads = [pc for pc, ins in enumerate(code) if ins.opcode.startswith("ld.shared.")]
+    # The only ordinary arrivals are the consumer's EMPTY signals. The producer arms FULL
+    # with arrive.expect_tx and completes it through the TMA copy.
+    releases = {pc for pc, ins in enumerate(code) if ins.opcode == "mbarrier.arrive.shared.b64"}
+    assert reads and releases
+    assert any(ins.opcode.startswith("cp.async.bulk.tensor.") for ins in code)
+    for pc in reads:
+        work = [pc + 1]
+        seen = set()
+        while work:
+            i = work.pop()
+            if i in seen:
+                continue
+            seen.add(i)
+            ins = code[i]
+            if ins.opcode == "fence.proxy.async.shared::cta" and not ins.guard:
+                continue
+            assert i not in releases, f"{path}:{ins.line}: unfenced read at line {code[pc].line}"
+            work.extend(ptx_check._next(code, labels, i, None if ins.guard else True))
 
 
 def run_tma_toy(op, n=7, tiles=3, delay=0):
@@ -453,9 +514,9 @@ class _RawWithEnd(WarpSpecialized):
 
 
 class _RawInPersistent(WarpSpecialized):
-    def __init__(self):
+    def __init__(self, labels=None, *, user_init=False):
         self.work = WorkStream(schedule=StaticPersistent())
-        self.bars = Barriers(2, counts=[32, 1])
+        self.bars = Barriers(2, counts=None if user_init else [32, 1], labels=labels)
 
     @role(warps=0)
     @cute.jit
@@ -474,6 +535,18 @@ def test_raw_role_declarations():
     assert op.num_warps == 8  # padded to whole warpgroups
     assert "  4-7    side        200  all  raw\n" in text
     assert "  bars  2 mbarriers  layer-initialized [32, 1]  user-driven (unchecked)" in text
+
+
+@pytest.mark.parametrize("user_init", [False, True])
+def test_describe_labels_raw_slots_with_their_arrival_counts(user_init):
+    text = _RawInPersistent(labels=("readers_done", "tile_ready"), user_init=user_init).describe()
+    assert "user-driven (unchecked)" in text
+    assert "slot 0: readers_done" in text and "slot 1: tile_ready" in text
+    if user_init:
+        assert "user-initialized" in text and "(arrivals:" not in text
+    else:
+        assert "slot 0: readers_done (arrivals: 32)" in text
+        assert "slot 1: tile_ready (arrivals: 1)" in text
 
 
 class RawCountToy(WarpSpecialized):
@@ -572,12 +645,23 @@ def test_pair_mask_override_wins():
     [
         (lambda: _RawWithEnd().describe(), ProtocolError, "raw role prod: parameter ch is Prod"),
         (lambda: Barriers(2, counts=[1]), ValueError, "Barriers counts must be 2 positive ints"),
+        (lambda: Barriers(2, labels=("ready",)), ValueError, "2 non-empty single-line labels"),
+        (lambda: Barriers(1, labels=("row\nbreak",)), ValueError, "1 non-empty single-line"),
         (lambda: Ring(2, Threads, Threads, override={"x": 1}), ValueError, "unknown override"),
         (lambda: _Overrides(full_counts=[1, 2, 3]).describe(), ProtocolError, "2 positive cou"),
         (lambda: unchecked("tma", reason=" ").__enter__(), ValueError, "non-empty reason"),
         (lambda: unchecked("arrivals", reason="x").__enter__(), ValueError, "unknown check"),
     ],
-    ids=["raw_role_end", "barrier_counts", "override_key", "override_counts", "reason", "check"],
+    ids=[
+        "raw_role_end",
+        "barrier_counts",
+        "barrier_labels",
+        "multiline_label",
+        "override_key",
+        "override_counts",
+        "reason",
+        "check",
+    ],
 )
 def test_escape_hatch_declaration_errors(make, error, message):
     with pytest.raises(error, match=message):
