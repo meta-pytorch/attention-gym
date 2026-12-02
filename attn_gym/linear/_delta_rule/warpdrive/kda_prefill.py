@@ -47,7 +47,7 @@ barriers (``tstate``, ``TSTATE``): every stage they guard is reused only after a
 of the same recurrence, so a channel's reuse wait would only lengthen the per-chunk critical
 path. In the paired training schedule, regmma builds even inverses and load builds odd ones.
 Parity spans every work-table row in the CTA's single OneShot unit. One solver releases KK and
-publishes T_inv per chunk; MMA reads them in order. Only CG1 releases beta on this schedule.
+publishes T_inv per chunk; MMA reads them in order. Regmma and CG1 release beta on both schedules.
 CG1 drives its ``raw`` and ``beta`` consumer ends with one shared chunk counter through
 the end accessors (``raw_beta_wait``), as upstream shares one stage index between them.
 """
@@ -1698,13 +1698,13 @@ class KdaPrefill(WarpSpecialized):
             epoch = Int32(0)
             while tile < total:
                 _b, _h, _v, _ws, write_end, compute_start, _s, _len, _t = self.item(params, tile)
-                start = (epoch & 1) if cutlass.const_expr(self.load_pair) else 0
-                for local in cutlass.range(
-                    start, write_end - compute_start, 2 if self.load_pair else 1, unroll=1
-                ):
-                    kk, beta, tinv = self.inverse_chunk(
-                        params, kk, beta, tinv, epoch + local, lane, offsets
-                    )
+                for local in cutlass.range(write_end - compute_start, unroll=1):
+                    if cutlass.const_expr(not self.load_pair) or ((epoch + local) & 1) == 0:
+                        kk, beta, tinv = self.inverse_chunk(
+                            params, kk, beta, tinv, epoch + local, lane, offsets
+                        )
+                    else:
+                        beta.consume_unread()
                 if cutlass.const_expr(self.load_pair):
                     epoch += write_end - compute_start
                 sched, tile = self.next_tile(sched)
@@ -1733,10 +1733,8 @@ class KdaPrefill(WarpSpecialized):
             kh, "Kdecay", kh, params.s_kdecay, params.s_kinv, self.d_k, self.tf32_decay
         )
         mma_decay_16x16(acc, *operands, kd_offs, ki_offs, self.d_k, self.decay_t)
-        if cutlass.const_expr(self.load_pair):
-            # Load publishes beta before arming raw; CG0 waits on raw before publishing KK.
-            # MMA's T_inv wait observes the solver's beta reads complete. Only after U = T_inv Y
-            # completes does CG1 release this beta stage to the loader.
+        if cutlass.const_expr(beta is None):
+            # The load warp reads its own published stage before wrapping to overwrite it.
             beta_stage = epoch % self.raw_stages
         else:
             bh = beta.wait()
@@ -1753,7 +1751,9 @@ class KdaPrefill(WarpSpecialized):
         for p in cutlass.range_constexpr(4):
             bs = beta_hi if cutlass.const_expr(p % 2 == 1) else beta_lo
             l_regs[2 * p], l_regs[2 * p + 1] = fmul2(l_regs[2 * p], l_regs[2 * p + 1], bs, bs)
-        if cutlass.const_expr(not self.load_pair):
+        if cutlass.const_expr(beta is None):
+            cute.arch.sync_warp()
+        else:
             bh.release()
         t = invert_solve(l_regs, lane, self.solve_type)
         with tinv.produce() as th:
@@ -2284,21 +2284,6 @@ class KdaLoadPairPrefill(KdaPrefill):
         me: Local,
     ):
         return self.load_items(params, raw, beta, sched, work, me.lane, kk, tinv)
-
-    @role(warps=12, regs=56)
-    @cute.jit
-    def regmma(
-        self,
-        params: KdaPrefillParams,
-        *,
-        kk: Consumer,
-        tinv: Producer,
-        sched: Consumer,
-        work: WorkCursor,
-        me: Local,
-    ):
-        kk, _, tinv, sched, work = self.inverse_items(params, kk, None, tinv, sched, work, me.lane)
-        return kk, tinv, sched, work
 
 
 # ---- standalone entry point (tests) ---------------------------------------------------------
