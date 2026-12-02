@@ -106,6 +106,12 @@ number of items that the selected CTA processed. `join` matches recordings by re
 The report shows region durations and scheduling findings; the Perfetto export adds dependency
 arrows and buffer occupancy.
 
+A declared `RoundRobin("role_a", "role_b")` alternates **channel epochs**, not whole work
+items. `plan_from_warpdrive` records the per-end rotation, but `schedule()` does not infer an
+epoch timeline from whole-role ranges. The `schedule` → `join` → `analyze_pipeline` / timeline
+Perfetto workflow above is therefore unavailable for such a plan (including split-value KDA).
+The trace itself is unchanged: inspect or export the recorded role and wait ranges directly.
+
 For exact matching rules, measured versus inferred waits, and scheduling limits, see the
 [pipeline reference](profiler-reference.md#pipeline-matching-and-analysis).
 

@@ -12,6 +12,8 @@ from types import FrameType
 import cutlass
 from cutlass._mlir import ir
 
+from attn_gym.warpdrive._copy_drain import mark_copy_drain_site
+
 _PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__))
 _CONTEXTLIB = os.path.abspath(contextlib.__file__)  # frames of @contextmanager wrappers
 # CuTeDSL calls into this package when it carries a value through a dynamic region.
@@ -31,9 +33,10 @@ class ProtocolError(Exception):
 #   liveness  channel and barrier ops inside the block are invisible to the liveness check,
 #             which reports the kernel unverified instead of checking them
 #   bounds    tensor indices inside the block are not checked in a checked=True build
+#   copy-drain  one native S-to-T copy is identified in line-info PTX for the teardown check
 # Use a span across a counted loop. ``signal=False`` omits the signal, not the handle close.
 # Leave alias accesses unannotated, carry a Token, or use raw barriers.
-CHECKS = ("tma", "fence", "liveness", "bounds")
+CHECKS = ("tma", "fence", "liveness", "bounds", "copy-drain")
 
 
 @dataclass
@@ -121,11 +124,21 @@ def unchecked(check: str, *, reason: str):
         raise ValueError(f"unknown check {check!r}; one of {CHECKS}")
     if not isinstance(reason, str) or not reason.strip():
         raise ValueError("unchecked(...) needs a non-empty reason")
+    if check == "copy-drain" and active_opt_out(check) is not None:
+        raise ProtocolError("unchecked('copy-drain') sites cannot be nested")
     opt = OptOut(check, reason, user_site())
     _SEEN.append(opt)
     _ACTIVE.append(opt)
     try:
-        yield opt
+        if check == "copy-drain":
+            line = len(_SEEN)
+            with mark_copy_drain_site(opt.site, line):
+                yield opt
+            if trace := current_trace():
+                opt.role = trace.role_name
+            opt.suppressed.append(f"tcgen05.cp (PTX audit site {line})")
+        else:
+            yield opt
     finally:
         _ACTIVE.remove(opt)
 

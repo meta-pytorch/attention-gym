@@ -506,14 +506,17 @@ def _gather_attn_bwd_dsparse_kv_shared_atomic(
         SPARSE_ROPE_STRIDES = offset_strides(SPARSE_ROPE_STRIDES, USE_INT64_OFFSETS)
         GRAD_SPARSE_ROPE_STRIDES = offset_strides(GRAD_SPARSE_ROPE_STRIDES, USE_INT64_OFFSETS)
 
-    query_position = tl.program_id(0)
-    batch = tl.program_id(1)
-    tile = tl.program_id(2)
+    num_selected_tiles: tl.constexpr = tl.cdiv(TOPK, BLOCK_K)
+    num_head_blocks: tl.constexpr = KV_HEADS * tl.cdiv(H // KV_HEADS, BLOCK_H)
+    selected_block = tl.program_id(0) % num_selected_tiles
+    query_slab = tl.program_id(0) // num_selected_tiles
+    query_position = query_slab.to(S.dtype) * tl.num_programs(1) + tl.program_id(1)
+    batch = tl.program_id(2) // num_head_blocks
+    head_block = tl.program_id(2) % num_head_blocks
+    if query_position >= S:
+        return
     if in_dense_tile(tile_spans_ptr, batch, query_position, S, DENSE_TILE_QUERIES):
         return
-    num_selected_tiles = tl.cdiv(TOPK, BLOCK_K)
-    head_block = tile // num_selected_tiles
-    selected_block = tile % num_selected_tiles
 
     kv_head, offsets_h, head_mask = head_block_heads(head_block, H, KV_HEADS, BLOCK_H)
     offsets_k = selected_block * BLOCK_K + tl.arange(0, BLOCK_K)
@@ -916,6 +919,22 @@ BWD_DQ_GROUPED = TritonTuner(
     ),
     prune=prune_grouped_dq_configs,
 )
+
+
+def sparse_atomic_grid(args: dict) -> tuple[int, int, int]:
+    """Keep selection tiles on X; fold long query sequences onto X in slabs of grid Y."""
+    queries = args["S"]
+    query_slabs = triton.cdiv(queries, 65535)
+    selected_tiles = triton.cdiv(args["TOPK"], args["BLOCK_K"])
+    head_blocks = args["KV_HEADS"] * triton.cdiv(args["H"] // args["KV_HEADS"], args["BLOCK_H"])
+    # Batch slabbing already bounds batch * heads, hence batch * head_blocks as well.
+    return (
+        query_slabs * selected_tiles,
+        triton.cdiv(queries, query_slabs),
+        args["query_ptr"].shape[0] * head_blocks,
+    )
+
+
 # Atomic configs accumulate into the same FP32 output, so it is cleared between trials.
 BWD_DSPARSE_KV_SHARED_ATOMIC = TritonTuner(
     _gather_attn_bwd_dsparse_kv_shared_atomic,

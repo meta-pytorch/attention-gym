@@ -25,6 +25,7 @@ from attn_gym.warpdrive import (
     OneShot,
     Producer,
     Ring,
+    RoundRobin,
     Sharing,
     StaticPersistent,
     Threads,
@@ -50,11 +51,13 @@ class Probe(WarpSpecialized):
         self.work = WorkStream(schedule=schedule or OneShot())
 
     @cute.jit
-    def fill(self, ch, work, count: int):
+    def fill(self, ch, work, count: int, retire_last: bool = False):
         while work.valid:
             for _ in cutlass.range_constexpr(count):
                 with ch.produce():
                     pass
+            if cutlass.const_expr(retire_last):
+                ch.acquire().retire()
             work.advance()
         return ch, work
 
@@ -111,16 +114,42 @@ class Producers(Probe):
 
 
 class BothSides(Producers):
-    """Round-robin producers and consumers: the check needs a joining side to count against."""
+    """Two instances per side. A count override lets just one joining instance participate."""
 
-    def __init__(self):
-        super().__init__((2, 2), (2, 2))
-        self.ch = Ring(2, Threads, Threads, producer_sharing=RR, consumer_sharing=RR)
+    def __init__(self, prod=RR, cons=RR, fills=(2, 2), waits=(2, 2), override=None):
+        super().__init__(fills, waits)
+        self.ch = Ring(
+            2, Threads, Threads, producer_sharing=prod, consumer_sharing=cons, override=override
+        )
 
     @role(warps=[range(2, 3), range(3, 4)])
     @cute.jit
     def cons(self, ctx, *, stage: Instance, ch: Consumer, work: WorkCursor):
         return self.drain(ch, work, self.waits[stage])
+
+
+class RetiringProducers(Producers):
+    """Even and odd producers share three epochs with a joiner. Even retires epoch 2."""
+
+    def __init__(self, join_retires=True, schedule=None):
+        super().__init__((), (2,), schedule)
+        self.join_retires = join_retires
+        self.ch = Ring(2, Threads, Threads, producer_sharing=RoundRobin("prod", "odd"))
+
+    @role(warps=0)
+    @cute.jit
+    def prod(self, ctx, *, ch: Producer, work: WorkCursor):
+        return self.fill(ch, work, 1, retire_last=True)
+
+    @role(warps=1)
+    @cute.jit
+    def odd(self, ctx, *, ch: Producer, work: WorkCursor):
+        return self.fill(ch, work, 1)
+
+    @role(warps=3)
+    @cute.jit
+    def join(self, ctx, *, ch: Producer, work: WorkCursor):
+        return self.fill(ch, work, 2 if self.join_retires else 3, retire_last=self.join_retires)
 
 
 @jit_cache
@@ -148,6 +177,16 @@ def epochs(op) -> str:
             "unverified (cons[0]'s wait runs inside a dynamic loop or branch)",
         ),
         (BothSides(), "unverified (both sides take turns)"),
+        (BothSides(cons=Sharing.JOIN, waits=(4, 4)), "unverified (several joining consumers)"),
+        (
+            BothSides(cons=Sharing.JOIN, waits=(4, 0), override={"empty_counts": 32}),
+            "unverified (several joining consumers)",
+        ),
+        (
+            BothSides(prod=Sharing.JOIN, fills=(4, 0), override={"full_counts": 32}),
+            "unverified (several joining producers)",
+        ),
+        (RetiringProducers(), "verified: 2 epochs per work item"),
     ],
 )
 def test_round_robin_ownership_verdicts(op, verdict):
@@ -165,6 +204,14 @@ def test_round_robin_ownership_verdicts(op, verdict):
             ),
         ),
         (Consumers((4,), (3, 2)), r"cons\[0\] waits on epoch 4, but prod fills only 4 per"),
+        (
+            RetiringProducers(join_retires=False),
+            r"producers must agree on which epochs are retired",
+        ),
+        (
+            RetiringProducers(schedule=StaticPersistent()),
+            r"of the 3 epochs per work item; a round-robin producer continues into the next item",
+        ),
         # A persistent instance continues into the next item, where the odd epoch out would
         # shift every instance's turn.
         (
@@ -188,7 +235,7 @@ def test_round_robin_ownership_verdicts(op, verdict):
         ),
     ],
 )
-def test_round_robin_trip_counts_that_do_not_add_up_raise(op, error):
+def test_round_robin_invalid_ownership_raises(op, error):
     _raises_protocol(error, lambda: compile_probe(op))
 
 

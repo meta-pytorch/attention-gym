@@ -38,6 +38,7 @@ from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compa
 from attn_gym.warpdrive.named import TMEM_TEARDOWN_BARRIER_ID
 from attn_gym.warpdrive.protocol import fence_skip, teardown_skip
 from attn_gym.warpdrive.ptx_check import (
+    UNCHECKED_COPY_DRAIN_FILE,
     capture_ptx,
     check_bulk_copies,
     check_tcgen05_sync,
@@ -159,6 +160,41 @@ def test_checker_drain_at_the_teardown_barrier():
 _COPY = "tcgen05.cp.cta_group::1.32x128b.warpx4 [%r7], %rd1;"
 _TEARDOWN = "barrier.sync 2, 64;"
 _FULL_WAIT = WAIT.replace("%r2, 10000000", "0, 10000000")
+
+
+def test_unchecked_copy_drain_only_waives_its_own_origin():
+    mark = ".loc 1 7 1"
+    other = _COPY.replace("%r7", "%r8")
+
+    def check(body):
+        ptx = f'.file 1 "{UNCHECKED_COPY_DRAIN_FILE}"\n.file 2 "kernel.py"\n' + _entry(body)
+        return check_tcgen05_sync(ptx, teardown_barrier=2)
+
+    # Two orphaned copies can share a sink. Waiving its first origin must expose the other.
+    for loc in (
+        ".loc/* comment */2 42 1 pmevent 0;",
+        ".loc 0x2 052 1, function_name .debug_str+16, inlined_at 1 7 1",
+    ):
+        (finding,) = check(f"{mark} {_COPY}\n{loc} {other}\n{BEFORE}{_TEARDOWN}")
+        assert (finding.rule, finding.origin_text, finding.origin_source) == (
+            "copy-drain",
+            other.rstrip(";"),
+            "kernel.py:42",
+        )
+    # A repeated or inherited .loc is ambiguous, even with another integer spelling.
+    # The first copy shares its .loc's physical line; neither copy may disappear.
+    for second_loc in (mark, ".loc 1 07 1", ""):
+        (finding,) = check(f"{mark} {_COPY}\n{second_loc}\n{other}\n{BEFORE}{_TEARDOWN}")
+        assert (finding.rule, finding.origin_text) == ("copy-drain", _COPY.rstrip(";"))
+    for tail in (", unknown 1", " is_stmt 0"):
+        with pytest.raises(ValueError, match=r"\.loc"):
+            check(f"{mark}{tail}\n{_COPY}\n{BEFORE}{_TEARDOWN}")
+    # A commented-out .file directive must not turn an ordinary source line into an opt-out.
+    bogus_file = f'/*\n.file 2 "{UNCHECKED_COPY_DRAIN_FILE}"\n*/'
+    assert [f.rule for f in check(f"{bogus_file}\n.loc 2 7 1\n{_COPY}\n{BEFORE}{_TEARDOWN}")] == [
+        "copy-drain"
+    ]
+    assert [f.rule for f in check(f"{WAIT}\n{mark}\n{_COPY}\n{BEFORE}{_TEARDOWN}")] == ["after"]
 
 
 def test_checker_tmem_copy_needs_a_completion_witness_on_the_empty_path():

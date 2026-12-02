@@ -30,6 +30,8 @@ def pack_dense_batch(
     Returns ``(cu_seqlens, *packed)`` with one logical sequence per batch row.
     """
     batch, tokens = tensors[0].shape[:2]
+    if batch * tokens > torch.iinfo(torch.int32).max:
+        raise ValueError("dense token count must fit int32 packed offsets")
     cu_seqlens = torch.arange(batch + 1, dtype=torch.int32, device=tensors[0].device) * tokens
     if batch == 1:  # already one packed row: skip a host-side view per tensor
         return cu_seqlens, *tensors

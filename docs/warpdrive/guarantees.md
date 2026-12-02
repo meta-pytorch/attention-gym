@@ -50,7 +50,8 @@ What the layer supplies, checks and leaves to you:
     end still holds (one epoch for a `Slots` slot), using statically known advances in enclosing
     regions. It does not count later loop trips and permits TMA commits, raw signals and
     external sides that could complete earlier. Static exclusive/round-robin ownership checks
-    require one owner per published epoch and compatible per-item advancement. Dynamic skips,
+    require one owner per published epoch in the rotating or exclusive group, every joining
+    end to participate, and compatible per-item advancement. Dynamic skips,
     raw state and unmatched sequences remain unverified. After skipping past a stage's previous
     use, an exclusive consumer may need a [rendezvous](channels.md#static-ownership-check):
     ownership alone does not make its phase wait exact.
@@ -118,8 +119,9 @@ What the layer supplies, checks and leaves to you:
     time.
 
 7. <a id="fences"></a>**Fences.** Managed signals emit the declared fences, except the release
-    of `consume_unread()`, which follows its wait with nothing in between and so has no access
-    to order ([storage and fences](channels.md#storage-and-fences)). Defaults order
+    of `consume_unread()` on a ring (or fixed slot) this end never peeks at. Otherwise the
+    pass keeps its release fences, including across loop trips and skipped branches
+    ([storage and fences](channels.md#storage-and-fences)). Defaults order
     generic SMEM reads before a TMA refill and generic SMEM writes before an UMMA read;
     [explicit values replace defaults](channels.md#storage-and-fences). The fence check compares
     explicit overrides against annotated accesses while handles were open, including a ring
@@ -183,11 +185,12 @@ What the layer supplies, checks and leaves to you:
     `skip_fence=...` and `skip_teardown_drain(...)` drop redundant `tcgen05` thread-sync work
     ([thread-sync](#thread-sync)); they need a reason and change no check.
 
-    `unchecked(check, reason=...)` accepts exactly `"tma"`, `"fence"`, `"liveness"` and
-    `"bounds"`. Respectively, it excludes copies through barrier pointers obtained inside the
+    `unchecked(check, reason=...)` accepts `"tma"`, `"fence"`, `"liveness"`, `"bounds"` and
+    `"copy-drain"`. The first four respectively exclude copies through barrier pointers obtained inside the
     block, annotated accesses from the fence check, channel/barrier ops from liveness (making
     the kernel unverified), or the indices and view offsets inside the block from a checked
-    build's checks. It records the reason, site and suppressed findings in `describe()`.
+    build's checks. `"copy-drain"` waives the PTX copy-completion diagnostic for one SMEM-to-TMEM
+    copy whose handoff was verified separately. `describe()` records the reason and site.
     Other checks stay active. Leave an access unannotated to exclude it from alias analysis;
     use a span, carried token or raw protocol where the managed form does not fit. None of
     these adds ordering. Trace bookkeeping is process-global: compile in isolated processes,

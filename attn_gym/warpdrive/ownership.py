@@ -1,10 +1,9 @@
 """Verify epoch ownership on channels whose epochs have owners.
 
 Those are the channels with a round-robin side or exclusive consumers. Verification requires
-acquires, waits and skips to be static per work item: every epoch must be filled once and waited
-by exactly one consumer; the others skip it. Round-robin instance ``j`` of ``k`` takes epochs
-``j, j + k, ...``: an owner that skips the other instances' epochs after each of its own. A
-static violation raises; dynamic sequences stay unverified.
+acquires, waits and skips to be static per work item or launch. Every epoch needs one member of
+its rotating group and every joined end. Exclusive consumers instead skip epochs they do not
+own. A static violation raises; dynamic sequences stay unverified.
 
 A verdict also names the first wait whose parity test is exact only behind a rendezvous. A
 wait of epoch ``e`` is exact once epoch ``e - n`` was filled, which the waiter saw itself only
@@ -13,7 +12,7 @@ if its previous wait was of epoch ``e - n`` or later (``docs/warpdrive/channels.
 
 from __future__ import annotations
 
-from attn_gym.warpdrive.channels import SIDES, Sharing
+from attn_gym.warpdrive.channels import SIDES, RoundRobin, Sharing
 from attn_gym.warpdrive.protocol import ProtocolError
 
 
@@ -30,13 +29,17 @@ def check(kernel, epoch_seqs: dict) -> dict[str, str]:
 
 def _epoch_ownership(name: str, ch, epoch_seqs: dict, persistent: bool) -> str:
     """``check``'s verdict for one channel."""
-    joined = [side for side in SIDES if ch.sharing(side) is Sharing.JOIN]
-    if not joined:
-        return "unverified (both sides take turns)"
-    if len(ch.bound(joined[0])) != 1:
-        return f"unverified (several joining {joined[0]}s)"
-    names = {side: [ri.name for ri, _ in ch.bound(side)] for side in SIDES}
-    traced = {who: epoch_seqs[(name, who)] for who in names["producer"] + names["consumer"]}
+    if not any(isinstance(ch.sharing(side), RoundRobin) for side in SIDES):
+        joined = [side for side in SIDES if ch.sharing(side) is Sharing.JOIN]
+        if not joined:
+            return "unverified (both sides take turns)"
+        # Legacy rings may override the barrier count and drive it from fewer joining ends.
+        if len(ch.bound(joined[0])) != 1:
+            return f"unverified (several joining {joined[0]}s)"
+    walks = {
+        side: [(ri.name, *ch.epoch_walk(side, ri)) for ri, _ in ch.bound(side)] for side in SIDES
+    }
+    traced = {who: epoch_seqs[(name, who)] for side in SIDES for who, _, _ in walks[side]}
     dynamic = [seq for seq in traced.values() if isinstance(seq, str)]
     if dynamic:
         return f"unverified ({dynamic[0]})"
@@ -47,50 +50,63 @@ def _epoch_ownership(name: str, ch, epoch_seqs: dict, persistent: bool) -> str:
     seqs = {who: seq for who, (_, seq) in traced.items()}
     continues = persistent and per_item  # each end carries on into the next work item
 
-    def walk(side):
-        """(who, first epoch, epochs per acquire/wait) of each instance on ``side``."""
-        k = ch.turns(side)
-        return [(who, j if k > 1 else 0, k) for j, who in enumerate(names[side])]
-
-    # The producers' epochs: a round-robin instance's m-th acquire takes start + m * k.
-    filled, retired, acquired = [], set(), {}
-    for who, start, step in walk("producer"):
-        acquires = [op for op, _ in seqs[who] if op == "acquire"]
-        filled += [(start + m * step, who) for m in range(len(acquires))]
-        # A retired acquire publishes nothing: its epoch has no owner, only skips.
-        retired |= {start + order * step for op, order in seqs[who] if op == "retire"}
-        acquired[who] = (start, step, len(acquires))
-    total = len(filled)
-    fillers = [[] for _ in range(total)]
-    for e, who in filled:
-        if e < total:
-            fillers[e].append(who)
-    producer = " and ".join(names["producer"])
+    producers = walks["producer"]
+    acquired = {who: sum(op == "acquire" for op, _ in seqs[who]) for who, _, _ in producers}
+    # Count the logical epochs once: either the rotating group or one of the joining ends.
+    total = (
+        sum(acquired[who] for who, _, step in producers if step > 1)
+        if ch.turns("producer") > 1
+        else acquired[producers[0][0]]
+    )
+    retired_by = {}
+    for who, start, step in producers:
+        epochs = range(start, total, step)
+        count = acquired[who]
+        if count < len(epochs):
+            e = epochs[count]
+            if step == 1:
+                raise ProtocolError(
+                    f"channel {name}: joining producer {who} does not acquire epoch {e} "
+                    f"of {total} per {unit}"
+                )
+            raise ProtocolError(
+                f"channel {name}: epoch {e} of {total} per {unit} is acquired by no producer; "
+                "round-robin producers take epochs j, j + k, ... in turn, so their acquires "
+                "must add up to every epoch once"
+            )
+        if step == 1 and count > total:
+            raise ProtocolError(
+                f"channel {name}: joining producer {who} acquires {count} epochs per {unit}, "
+                f"expected {total}"
+            )
+        # A retire records the handle's local acquire ordinal, not the channel epoch.
+        retired_by[who] = {start + order * step for op, order in seqs[who] if op == "retire"}
+    retired = set().union(*retired_by.values())
+    for who, start, step in producers:
+        if any(e % step == start and e not in retired_by[who] for e in retired):
+            raise ProtocolError(
+                f"channel {name}: producers must agree on which epochs are retired; "
+                f"{who} does not retire every such epoch it acquires"
+            )
+    producer = " and ".join(acquired)
 
     def verb(word):  # agrees with ``producer``
-        return word if len(names["producer"]) > 1 else f"{word}s"
+        return word if len(acquired) > 1 else f"{word}s"
 
-    gap = next(((e, f) for e, f in enumerate(fillers) if len(f) != 1), None)
-    if gap is not None:  # round-robin producers whose trip counts do not add up
-        e, f = gap
-        who = "no producer" if not f else " and ".join(f)
-        raise ProtocolError(
-            f"channel {name}: epoch {e} of {total} per {unit} is acquired by {who}; "
-            "round-robin producers take epochs j, j + k, ... in turn, so their acquires "
-            "must add up to every epoch once"
-        )
     if continues:
-        for who, (start, step, count) in acquired.items():
+        for who, _, step in producers:
+            count = acquired[who]
             if step > 1 and count * step != total:
                 raise ProtocolError(
                     f"channel {name}: {who} acquires {count} of the {total} epochs per "
                     f"{unit}; a round-robin producer continues into the next item, so each "
                     f"of the {step} instances must take {total} / {step}"
                 )
-    owners: list[list[str]] = [[] for _ in range(total)]
-    waited = {who: [] for who in names["consumer"]}
+    shared = ch.exclusive or ch.turns("consumer") > 1
+    owners: list[list[str]] = [[] for _ in range(total)] if shared else []
+    waited = {who: [] for who, _, _ in walks["consumer"]}
     blind = None  # (consumer, epoch) of the first wait that needs a rendezvous
-    for who, start, step in walk("consumer"):
+    for who, start, step in walks["consumer"]:
         e, seen = start, -1  # the next epoch; the last one this consumer waited for
         for op, count in seqs[who]:
             if op == "wait":
@@ -103,7 +119,8 @@ def _epoch_ownership(name: str, ch, epoch_seqs: dict, persistent: bool) -> str:
                             else f"{verb('fill')} only {total} per {unit}"
                         )
                     )
-                owners[e].append(who)
+                if ch.exclusive or step > 1:
+                    owners[e].append(who)
                 waited[who].append(e)
                 if e - ch.n > seen and blind is None and not ch.named:
                     blind = (who, e)
@@ -122,6 +139,14 @@ def _epoch_ownership(name: str, ch, epoch_seqs: dict, persistent: bool) -> str:
                 + ("waits and skips" if step == 1 else f"{step} per wait")
                 + f"), but {producer} {verb('acquire')} {total}"
             )
+        if step == 1 and not ch.exclusive:
+            # Each joiner owes its own wait; a rotating peer cannot supply that arrival.
+            missing = next((i for i in range(e, total) if i not in retired), None)
+            if missing is not None:
+                raise ProtocolError(
+                    f"channel {name}: joining consumer {who} does not wait on epoch {missing} "
+                    f"of {total} per {unit}"
+                )
     bad = next(((e, o) for e, o in enumerate(owners) if len(o) != 1 and e not in retired), None)
     if bad is not None:
         e, o = bad
@@ -132,18 +157,15 @@ def _epoch_ownership(name: str, ch, epoch_seqs: dict, persistent: bool) -> str:
             if ch.exclusive
             else "round-robin consumers take epochs j, j + k, ... in turn, so their waits "
             "must add up to every epoch once"
-            if ch.turns("consumer") > 1
-            else "the consumer must wait for every epoch the round-robin producers fill"
         )
         raise ProtocolError(
             f"channel {name}: epoch {e} of {total} per {unit} is waited by {who}; {rule}"
         )
-    owned = "producer" if ch.turns("producer") > 1 else "consumer"
-    counts = (
-        {who: count for who, (_, _, count) in acquired.items()}
-        if owned == "producer"
-        else {who: len(mine) for who, mine in waited.items()}
-    )
+    counts = {}
+    if ch.turns("producer") > 1:
+        counts.update(acquired)
+    if ch.turns("consumer") > 1 or ch.exclusive:
+        counts.update((who, len(mine)) for who, mine in waited.items())
     share = ", ".join(f"{who} {count}" for who, count in counts.items())
     verdict = f"verified: {total - len(retired)} epochs per {unit} ({share})"
     if blind is not None:

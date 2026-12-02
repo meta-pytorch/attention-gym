@@ -297,7 +297,8 @@ def _compile_warmup_forward(
             precision=precision,
         )
     else:
-        prefill_op = kda_prefill.KdaPrefill(
+        prefill_cls = kda_prefill.prefill_for_tiles(tiles_per_head)
+        prefill_op = prefill_cls(
             io,
             gate_name,
             d_k,

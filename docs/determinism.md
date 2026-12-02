@@ -209,6 +209,15 @@ for the selection rule. Set `kernel_options={"backend": "fused"}` to use Triton 
   replayed size bit for bit.
 
 
+## Sparse batch invariance
+
+`lightning_indexer`, `paged_lightning_indexer`, `gather_attn` and `paged_sparse_decode` accept
+`kernel_options={"batch_invariant": True}`. This fixes the forward arithmetic across packing and
+between whole-document/paged index selection or gather/paged attention for identical logical
+inputs on one GPU model and software stack. Deterministic mode or disabling autotuning alone does
+not guarantee this. Gather backward is supported, without a bitwise-gradient guarantee. See
+[Sparse attention](sparse.md#batch-invariance) for the input contract.
+
 ## References
 
 - [FlexAttention API reference](https://docs.pytorch.org/docs/stable/nn.attention.flex_attention.html)

@@ -245,7 +245,9 @@ def causal_window_mask(
 
 
 @triton.jit
-def online_softmax_update(accumulator, running_max, running_sum, logits, values):
+def online_softmax_update(
+    accumulator, running_max, running_sum, logits, values, WIDE_FP16_PV: tl.constexpr = False
+):
     """Merge one gather-attention tile into FP32 online-softmax state."""
     tile_max = tl.max(logits, axis=1)
     new_max = tl.maximum(running_max, tile_max)
@@ -255,15 +257,28 @@ def online_softmax_update(accumulator, running_max, running_sum, logits, values)
     alpha = tl.exp(running_max - safe_max)
     probabilities = tl.exp(logits - safe_max[:, None])
     accumulator *= alpha[:, None]
-    accumulator += tl.dot(probabilities.to(values.dtype), values, input_precision="tf32x3")
+    if WIDE_FP16_PV and values.dtype == tl.float16:
+        # A weight smaller than FP16's exponent range can still have a representable
+        # weighted value. BF16x3 retains the range of FP32 and the precision of FP16 inputs.
+        accumulator += tl.dot(probabilities, values.to(tl.float32), input_precision="bf16x3")
+    else:
+        accumulator += tl.dot(probabilities.to(values.dtype), values, input_precision="tf32x3")
     running_sum = running_sum * alpha + tl.sum(probabilities, axis=1)
     return accumulator, new_max, running_sum
 
 
-# Sizes and the batch stride of ``kv_indices`` only feed bounds, offsets, and loop trip counts.
-# A constexpr TOPK measured no faster on B200 (QSA top-k 2051), so top-k widths share a kernel.
+# A constexpr TOPK measured no faster on B200 (QSA top-k 2051). Contiguous
+# indices' query and batch strides also depend on top-k, so pass them as scalars:
+# tuple members still specialize in Triton 3.9.
 @triton.jit(
-    do_not_specialize=["num_documents", "KV_INDICES_BATCH_STRIDE", "S", "SPARSE_SEQ_LEN", "TOPK"]
+    do_not_specialize=[
+        "num_documents",
+        "KV_INDICES_BATCH_STRIDE",
+        "KV_INDICES_QUERY_STRIDE",
+        "S",
+        "SPARSE_SEQ_LEN",
+        "TOPK",
+    ]
 )
 def _resolve_selected_rows(
     kv_indices_ptr,
@@ -275,7 +290,8 @@ def _resolve_selected_rows(
     cu_seqlens_k_ptr,
     num_documents,
     KV_INDICES_BATCH_STRIDE,
-    KV_INDICES_STRIDES,
+    KV_INDICES_QUERY_STRIDE,
+    KV_INDICES_SLOT_STRIDE,
     S,
     SPARSE_SEQ_LEN,
     TOPK,
@@ -292,7 +308,7 @@ def _resolve_selected_rows(
     repeated selection or one past the bitmap.
     """
     KV_INDICES_STRIDES = offset_strides(
-        (KV_INDICES_BATCH_STRIDE, KV_INDICES_STRIDES[0], KV_INDICES_STRIDES[1]),
+        (KV_INDICES_BATCH_STRIDE, KV_INDICES_QUERY_STRIDE, KV_INDICES_SLOT_STRIDE),
         USE_INT64_OFFSETS,
     )
     row = tl.program_id(0).to(tl.int64)
@@ -397,7 +413,8 @@ def resolve_selected_rows(
         cu_seqlens_k,
         cu_seqlens.numel() - 1 if has_cu_seqlens else 0,
         KV_INDICES_BATCH_STRIDE=kv_indices.stride(0),
-        KV_INDICES_STRIDES=kv_indices.stride()[1:],
+        KV_INDICES_QUERY_STRIDE=kv_indices.stride(1),
+        KV_INDICES_SLOT_STRIDE=kv_indices.stride(2),
         S=seq_len,
         SPARSE_SEQ_LEN=sparse_seq_len,
         TOPK=topk,

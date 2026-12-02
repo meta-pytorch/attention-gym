@@ -1031,16 +1031,13 @@ def test_unselected_keys_get_zero_gradients(monkeypatch, separate_values, path, 
 def test_resolver_reuses_one_binary_across_shapes(triton_compiles):
     """Sequence lengths, pool lengths, document counts, batch strides, and top-k widths reuse
     one resolver binary across Triton's == 1 and multiple-of-16 classes.
-
-    Top-k widths stay off both classes because the query stride, kept specialized, equals the
-    top-k width of contiguous indices.
     """
     from attn_gym.sparse.gather_attn.impl.triton.primitives import resolve_selected_rows
 
     for batch, documents, topk in (
-        (1, [1], 23),
-        (2, [8, 8], 37),
-        (1, [3] * 16, 131),
+        (1, [1], 1),
+        (2, [8, 8], 16),
+        (1, [3] * 16, 17),
         (3, [5, 0, 24], 2051),
     ):
         tokens = sum(documents)
