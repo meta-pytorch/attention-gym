@@ -24,6 +24,7 @@ from attn_gym.warpdrive.describe import (
     channel_scope,
     channel_signal,
     channel_storage,
+    named_rotation,
 )
 from attn_gym.warpdrive.scheduling import scheduler_role
 
@@ -241,7 +242,7 @@ def _channel_facts(kernel, name: str, ch) -> tuple[str, ...]:
         lines.append("exclusive consumers")
     for side in SIDES:
         if ch.turns(side) > 1:
-            lines.append(f"{side}s round-robin x{ch.turns(side)}")
+            lines.append(named_rotation(ch, side) or f"{side}s round-robin x{ch.turns(side)}")
     if ch.external is not None:
         lines.append(f"external {ch.external} (counts unverified)")
     scope = channel_scope(ch, cluster)

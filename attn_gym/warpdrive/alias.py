@@ -14,8 +14,8 @@ Reports distinguish:
 
 * ``potential hazard``: a conflicting pair with an established missing edge;
 * ``unverified``: an invisible access or edge, a cluster, or unknown epoch correspondence.
-  Prologues, peeled iterations, exclusive-ring skips and round-robin instances can make
-  traced epoch counts incomparable;
+  Prologues, peeled iterations, raw state, exclusive-ring skips and round-robin instances
+  can make traced epochs incomparable;
 * ``no hazard found``: no hazard among annotated accesses, not a proof.
 
 ``alias_check="warn"`` adds the report to ``describe()`` and warns once about findings.
@@ -29,7 +29,7 @@ from __future__ import annotations
 import warnings
 from collections import deque
 from dataclasses import dataclass, field
-from functools import cache
+from functools import cache, cached_property
 from itertools import combinations
 
 from cutlass import cute
@@ -188,6 +188,16 @@ class RoleEvents:
     raw: bool
     events: list
     item_key: int | None
+
+    @cached_property
+    def raw_state_channels(self) -> set[str]:
+        # A raw access later in the trace may already have run on a previous loop trip.
+        return {e.data["chan"] for e in self.events if e.kind == "op" and e.data["op"] == "state"}
+
+    def epoch_walk(self, chan, producer: bool) -> tuple[int, int]:
+        side = "producer" if producer else "consumer"
+        ri = next(ri for ri, _ in chan.bound(side) if ri.name == self.name)
+        return chan.epoch_walk(side, ri)
 
     @classmethod
     def from_trace(cls, trace, ri) -> RoleEvents:
@@ -355,9 +365,22 @@ def _parts(kernel, ev, role: RoleEvents) -> list:
             parts.append((w, lanes, range(base + cols.start, base + cols.stop)))
         return parts
     res = kernel._ws_smem[name]
-    # None for a dynamic ring stage or a layout without static stage spans.
-    span = res.stage_span(ev.data["slot"]) if ev.data["slot"] is not None else None
+    rec = ev.data.get("handle")
+    slot = ev.data["slot"]
+    if slot is None and rec is not None:
+        return smem_stage_parts(res, role, rec.chan, rec.producer)
+    span = res.stage_span(slot) if slot is not None else None
     return [(None, None, range(*span) if span is not None else None)]
+
+
+def smem_stage_parts(res, role: RoleEvents, chan, producer: bool) -> list:
+    """Physical spans a rotating end can address, or an unknown SMEM footprint."""
+    if chan.rotates and res.stage_span(0) is not None:
+        first, stride = role.epoch_walk(chan, producer)
+        # A dynamic trip count changes the ordinal, not its residue. Raw state can change both.
+        if stride > 1 and chan.n % stride == 0 and chan.name not in role.raw_state_channels:
+            return [(None, None, range(*res.stage_span(s))) for s in range(first, chan.n, stride)]
+    return [(None, None, None)]
 
 
 def _conflicts(a: Access, b: Access) -> list[tuple]:
@@ -678,6 +701,17 @@ def _handoff(a: Access, b: Access, chan, slot, warp_pairs) -> list[Finding]:
             if found is not None:
                 return [found]
     elif ha.producer == hb.producer and not (chan.exclusive and not ha.producer):
+        # Distinct rotators do not join the same epoch. _parts already excludes statically
+        # disjoint stages; do not diagnose an unordered join from an unknown footprint.
+        if chan.rotates and all(x.role.epoch_walk(chan, ha.producer)[1] > 1 for x in (a, b)):
+            return [
+                Finding(
+                    UNVERIFIED,
+                    f"{a.describe()} and {b.describe()}: distinct rotating ends of {chan.name}; "
+                    "stage footprints are not known to be disjoint",
+                    "stages",
+                )
+            ]
         # Exclusive consumers own separate epochs. Producer reuse orders them once each
         # access completes before its handle closes.
         side = "producers" if ha.producer else "consumers"
@@ -785,7 +819,7 @@ def _unroll(role: RoleEvents, items: int) -> list[tuple[int, int]]:
 
 
 class _Graph:
-    def __init__(self, roles: list[RoleEvents], items: int):
+    def __init__(self, roles: list[RoleEvents], items: int, raw_epochs: dict[str, str]):
         self.roles = roles
         self.seq = {id(r): _unroll(r, items) for r in roles}
         self.pos = {}  # (role id, event index) -> positions
@@ -802,7 +836,7 @@ class _Graph:
         self.guess_edges: dict = {}  # (role id, pos) -> [(role, pos, reason)]
         self.steps = 0  # search work, bounded by SEARCH_LIMIT
         self.cache: dict = {}  # (access, position, other agent) -> (reachable, failures, any)
-        self._link(items)
+        self._link(items, raw_epochs)
         self._prune_guesses()
 
     def _ops(self, role, want):
@@ -824,7 +858,7 @@ class _Graph:
             out.setdefault(key, {}).setdefault(item, []).append(p)
         return out
 
-    def _link(self, items: int):
+    def _link(self, items: int, raw_epochs: dict[str, str]):
         opens = {id(r): self._ops(r, "open") for r in self.roles}
         closes = {id(r): self._ops(r, "close") for r in self.roles}
         chans = {
@@ -844,14 +878,22 @@ class _Graph:
                     if not waits:
                         continue
                     label = name if slot is None else f"{name}[{slot}]"
-                    if chan.exclusive or chan.rotates:
-                        # Runtime skips choose exclusive owners; round-robin instances
-                        # interleave epochs j, j + k, ... . Traced counts cannot match either.
-                        why = (
-                            f"{label}: exclusive ring, epoch owners follow runtime skips"
-                            if chan.exclusive
-                            else f"{label}: round-robin ring, epochs alternate between instances"
-                        )
+                    if name in raw_epochs:
+                        why = raw_epochs[name]
+                        if not producer and not chan.named and name not in dst.raw_state_channels:
+                            # The untouched producer starts with an empty ring. A consumer
+                            # release can order a refill, never its initial acquire of a stage.
+                            waits = self._refills(chan, dst, waits)
+                    elif chan.exclusive:
+                        why = f"{label}: exclusive ring, epoch owners follow runtime skips"
+                    elif chan.rotates and (
+                        src.epoch_walk(chan, producer)[1] > 1
+                        or dst.epoch_walk(chan, not producer)[1] > 1
+                    ):
+                        why = f"{label}: round-robin ring, epochs alternate between instances"
+                    else:
+                        why = None
+                    if why is not None:
                         for item in span:
                             self._guess(src, by_item.get(item, []), dst, waits, item, why)
                     elif producer:  # publication: commit k -> wait k of the same item
@@ -871,6 +913,24 @@ class _Graph:
                                 self._edge(src, c, dst, w)
                     else:
                         self._reuse(src, by_item, dst, waits, chan, label, span)
+
+    def _refills(self, chan, producer, acquires):
+        stride = producer.epoch_walk(chan, True)[1]
+        credits = 1 if chan.fixed else chan.n // stride  # _ops groups Slots by literal slot
+        refills = {}
+        for item, positions in acquires.items():
+            refills[item] = []
+            for p in positions:
+                event = producer.events[self.seq[id(producer)][p][0]]
+                # A conditional executes at most once. A loop (or an unmodeled region)
+                # may have run enough times to use the initial credits already.
+                if any(kind != "if" or key == producer.item_key for key, kind in event.where):
+                    credits = 0
+                if credits:
+                    credits -= 1
+                else:
+                    refills[item].append(p)
+        return refills
 
     def _reuse(self, src, releases, dst, acquires, chan, label, span):
         """Link release of epoch e to acquire of e + stages (one stage per Slots slot)."""
@@ -1138,8 +1198,8 @@ def _graph_order(graph: _Graph, x: Access, px: int, y: Access, py: int) -> tuple
             UNVERIFIED,
             f"{x.describe()} before {y.describe()}: ordered only through channel epochs the "
             f"trace does not match ({'; '.join(reasons)}): unknown epoch correspondence "
-            "(prologues, peeled iterations, exclusive-ring skips or round-robin turns change the "
-            "traced counts), not an established missing edge",
+            "(prologues, peeled iterations, raw state, exclusive-ring skips or round-robin turns "
+            "can change the epochs), not an established missing edge",
             EPOCHS,
         )
     ]
@@ -1194,7 +1254,14 @@ def check(kernel, roles: list[RoleEvents]) -> AliasReport:
     if not pairs:
         return AliasReport(results)
     accesses: list[Access] = []
+    raw_epochs: dict[str, str] = {}
     for role in roles:
+        # Any participant can redirect a counted arrival, even for two untouched ends.
+        # Named Slots ignore their phase bits and still use the caller's literal slot.
+        for name in role.raw_state_channels:
+            chan = kernel._ws_chans[name]
+            if not (chan.named and chan.fixed):
+                raw_epochs.setdefault(name, f"{name}: {role.name} reads or assigns end.state")
         for i, ev in enumerate(role.events):
             if ev.kind == "access":
                 accesses.append(Access.from_event(kernel, role, i))
@@ -1204,7 +1271,7 @@ def check(kernel, roles: list[RoleEvents]) -> AliasReport:
     @cache
     def get_graph() -> _Graph | str:
         try:
-            return _Graph([r for r in roles if not r.raw], items)
+            return _Graph([r for r in roles if not r.raw], items, raw_epochs)
         except _TooLarge as exc:
             return f"{exc}; not modeled"
 
@@ -1248,7 +1315,7 @@ def check(kernel, roles: list[RoleEvents]) -> AliasReport:
                 if not warp_pairs:
                     continue
                 res.pairs += 1
-                found = _order(a, b, warp_pairs, get_graph)
+                found = _order(a, b, warp_pairs, get_graph, raw_epochs)
                 if isinstance(found, str):
                     res.unverified.append(found)
                 elif found is not None and all(f.text != found.text for f in res.findings):
@@ -1256,7 +1323,9 @@ def check(kernel, roles: list[RoleEvents]) -> AliasReport:
     return AliasReport(results)
 
 
-def _order(a: Access, b: Access, warp_pairs, get_graph) -> Finding | str | None:
+def _order(
+    a: Access, b: Access, warp_pairs, get_graph, raw_epochs: dict[str, str]
+) -> Finding | str | None:
     """Return a missing edge, an unverified reason (str), or None for ordered accesses.
 
     One ordering channel shared by both accesses is enough.
@@ -1273,7 +1342,14 @@ def _order(a: Access, b: Access, warp_pairs, get_graph) -> Finding | str | None:
         if _handle_on(b, ha.chan, ha.slot) is not None:
             failed = _handoff(a, b, ha.chan, ha.slot, warp_pairs)
             if not failed:
-                return None
+                why = raw_epochs.get(ha.chan.name)
+                if why is None:
+                    return None
+                if ring_stage:  # SMEM stages use only their own handles
+                    return (
+                        f"{a.describe()} and {b.describe()}: {why}; unknown epoch correspondence"
+                    )
+                continue  # another channel may still order these accesses
             found.append(failed[0])
             if unverified is None and all(
                 f.severity != HAZARD and f.rule != "channel" for f in failed

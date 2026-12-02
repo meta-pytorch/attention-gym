@@ -24,7 +24,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from cutlass import cute
+from cutlass import Boolean, cute
 
 from attn_gym.warpdrive.protocol import ProtocolError
 
@@ -152,7 +152,7 @@ def allocate(smem, buf: SmemBuffer, layout, resolved: dict) -> ResolvedBuffer:
         parent = resolved[buf.overlaps.name]
         dtype = None if buf.dtype is parent.buffer.dtype else buf.dtype
         tensor = cute.make_tensor(cute.recast_ptr(parent.tensor.iterator, swizzle, dtype), outer)
-    width = buf.dtype.width
+    width = 8 if buf.dtype is Boolean else buf.dtype.width  # Boolean occupies one byte in SMEM.
     cosize = cute.cosize(outer)
     nbytes = cosize * width // 8 if isinstance(cosize, int) else None
     rank = cute.rank(outer)
@@ -164,10 +164,16 @@ def allocate(smem, buf: SmemBuffer, layout, resolved: dict) -> ResolvedBuffer:
     stages = cute.size(outer, mode=[axis])
     stride = _stage_stride(outer.shape[axis], outer.stride[axis])
     out = ResolvedBuffer(buf, tensor, nbytes, stages if isinstance(stages, int) else None)
-    if nbytes is not None and isinstance(stages, int) and stride is not None:
-        stage_stride = stride * width // 8
+    if isinstance(stages, int) and stride is not None and nbytes is not None:
+        stride_bits = stride * width
+        stage_stride = stride_bits // 8
         stage_bytes = nbytes - (stages - 1) * stage_stride
-        if 0 < stage_bytes <= stage_stride:  # the stage mode is outermost: stages are disjoint
+        if (
+            stride_bits % 8 == 0
+            and cosize * width % 8 == 0
+            and 0 < stage_bytes <= stage_stride
+            and _preserves_stages(swizzle, buf.root.align, stage_stride, stage_bytes)
+        ):
             out.stage_stride, out.stage_bytes = stage_stride, stage_bytes
     if buf.overlaps is not None:
         root = resolved[buf.root.name]
@@ -177,6 +183,20 @@ def allocate(smem, buf: SmemBuffer, layout, resolved: dict) -> ResolvedBuffer:
                 f"{root.nbytes} B"
             )
     return out
+
+
+def _preserves_stages(swizzle, align: int, stride: int, size: int) -> bool:
+    """Whether pointer swizzling keeps a stage inside its outer layout's byte interval."""
+    if swizzle is None:
+        return True
+    if not isinstance(swizzle, cute.Swizzle):
+        return False
+    if not swizzle.num_bits:
+        return True
+    # Sw<B,M,S> XORs B address bits starting at M (M-S for a negative shift). It cannot
+    # move a byte across a block boundary above those bits. Check both ends of every stage.
+    block = 1 << (swizzle.num_base + max(0, -swizzle.num_shift) + swizzle.num_bits)
+    return all(n % block == 0 for n in (align, stride, size))
 
 
 def _stage_stride(shape, stride) -> int | None:

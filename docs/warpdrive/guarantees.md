@@ -50,7 +50,8 @@ What the layer supplies, checks and leaves to you:
     end still holds (one epoch for a `Slots` slot), using statically known advances in enclosing
     regions. It does not count later loop trips and permits TMA commits, raw signals and
     external sides that could complete earlier. Static exclusive/round-robin ownership checks
-    require one owner per published epoch and compatible per-item advancement. Dynamic skips,
+    require one owner per published epoch in the rotating or exclusive group, every joining
+    end to participate, and compatible per-item advancement. Dynamic skips,
     raw state and unmatched sequences remain unverified. After skipping past a stage's previous
     use, an exclusive consumer may need a [rendezvous](channels.md#static-ownership-check):
     ownership alone does not make its phase wait exact.

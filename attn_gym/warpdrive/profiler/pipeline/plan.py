@@ -37,12 +37,17 @@ class Role:
 
 @dataclass(frozen=True)
 class Resource:
-    """A logical value, recurrent state or circular buffer of ``depth`` stages."""
+    """A logical value, recurrent state or circular buffer of ``depth`` stages.
+
+    ``epoch_walks``, when present, describes a handoff the uniform scheduler cannot model:
+    (side, role, first epoch, stride) per end. A trace iteration is not a channel epoch.
+    """
 
     name: str
     label: str
     depth: int
     kind: str = "buffer"
+    epoch_walks: tuple[tuple[str, str, int, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -165,6 +170,13 @@ class PipelinePlan:
         """Unroll ``iterations`` and place every region at its earliest legal tick."""
         if iterations < 1:
             raise ValueError("iterations must be positive")
+        for resource in self.resources.values():
+            if resource.epoch_walks:
+                raise ValueError(
+                    f"resource {resource.name!r} has round-robin epoch ownership: role ranges "
+                    f"cover a whole {self.iteration_name}, not individual epochs. Inspect the "
+                    "recorded ranges instead of scheduling uniform dependencies."
+                )
 
         nodes = [
             (region_name, iteration)

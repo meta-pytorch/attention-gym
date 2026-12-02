@@ -58,7 +58,7 @@ import cutlass
 import cutlass.utils.blackwell_helpers as sm100_utils
 import torch
 from cuda.bindings import driver as cuda
-from cutlass import Float32, Int32, cute, pipeline
+from cutlass import Float32, Int32, cute
 from cutlass.cute.nvgpu import cpasync, tcgen05
 
 from attn_gym.linear._delta_rule.wd_support import HEAD_DIMS, standalone_dtype
@@ -75,6 +75,7 @@ from attn_gym.warpdrive import (
     PdlWait,
     Producer,
     Ring,
+    RoundRobin,
     Sharing,
     SmemPlan,
     Tma,
@@ -85,7 +86,6 @@ from attn_gym.warpdrive import (
     WarpSpecialized,
     WorkCursor,
     WorkStream,
-    advance_state,
     bulk_commit_group,
     bulk_wait_group,
     role,
@@ -190,9 +190,8 @@ SCHED_STAGES = 8
 DECAY_STAGES = 2
 INTER_STAGES = 2
 INVERSE_LOAD_AHEAD = 2
-# Each solver must revisit its own KK/Tinv slots. The loader must reach the inverse before
-# blocking on the raw/beta stage whose release depends on that inverse's U.
-assert DECAY_STAGES % 2 == INTER_STAGES % 2 == 0
+# The loader must reach the inverse before blocking on the raw/beta stage whose release
+# depends on that inverse's U.
 assert INVERSE_LOAD_AHEAD < min(RAW_STAGES, TF32_RAW_STAGES)
 O_STAGES = 2
 # CG1 releases chunk c-1's O accumulator only after staging Y(c), while the MMA warp claims
@@ -380,6 +379,7 @@ class KdaPrefill(WarpSpecialized):
         self.beta = Ring(self.raw_stages, Warps, Warps, buffer=buf["Beta"])
         self.sched = Ring(SCHED_STAGES, Warps, Warps, payload=(Int32, (1,)))
         smem_commit = "smem_async"  # generic SMEM stores, then tcgen05.mma / TMA reads
+        solvers = RoundRobin("regmma", "load") if self.inverse_load_ahead else Sharing.JOIN
         self.kk = Ring(
             DECAY_STAGES,
             Warps,
@@ -389,10 +389,8 @@ class KdaPrefill(WarpSpecialized):
                 "epilogue": Warps,
                 **({"load": Warps} if self.inverse_load_ahead else {}),
             },
-            # In the paired schedule exactly one of regmma/load reads each KK stage, alongside
-            # mma and epilogue. Warpdrive derives counts for joins, not this partial rotation.
-            override={"empty_counts": 3} if self.inverse_load_ahead else None,
             producer_sharing=rr,
+            consumer_sharing=solvers,
             commit_fence=smem_commit,
             buffer={k: buf[k] for k in ("Kdecay", "Kinv", "Kdecay32") if k in buf},
         )
@@ -414,7 +412,7 @@ class KdaPrefill(WarpSpecialized):
             commit_fence=smem_commit,
             buffer=buf["Tinv"],
             wait="spin",
-            override={"full_counts": 1} if self.inverse_load_ahead else None,
+            producer_sharing=solvers,
         )
         self.a = Ring(
             INTER_STAGES, Warps, Umma, commit_fence=smem_commit, buffer=buf["A"], wait="spin"
@@ -1713,17 +1711,6 @@ class KdaPrefill(WarpSpecialized):
     @cute.jit
     def inverse_chunk(self, params, kk, beta, tinv, epoch, lane, offsets):
         kd_offs, ki_offs, t_idx, row_lo, beta_lo_off, beta_hi_off = offsets
-        if cutlass.const_expr(self.inverse_load_ahead):
-            # The two roles visit disjoint parity slots. Seek their managed ends by CTA epoch,
-            # not row-local chunk: an odd-length work item swaps which warp starts the next.
-            kk.state = advance_state(
-                pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, kk.channel.n),
-                epoch,
-            )
-            tinv.state = advance_state(
-                pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, tinv.channel.n),
-                epoch,
-            )
         kh = kk.wait()
         acc = cute.make_rmem_tensor((8,), Float32)
         for i in cutlass.range_constexpr(8):
