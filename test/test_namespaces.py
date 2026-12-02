@@ -4,6 +4,7 @@ import sys
 import pytest
 
 import attn_gym
+import attn_gym.dense
 import attn_gym.linear
 import attn_gym.sparse
 from attn_gym.linear import (
@@ -27,8 +28,10 @@ from attn_gym.mods import generate_mla_rope_score_mod
 
 
 def test_attention_namespaces_are_exported():
+    assert attn_gym.dense.__name__ == "attn_gym.dense"
     assert attn_gym.linear.__name__ == "attn_gym.linear"
     assert attn_gym.sparse.__name__ == "attn_gym.sparse"
+    assert "dense" in attn_gym.__all__
     assert "linear" in attn_gym.__all__
     assert "sparse" in attn_gym.__all__
     assert "paged_attention" not in attn_gym.__all__
@@ -80,6 +83,12 @@ def test_documented_mask_and_score_mods_are_exported():
 def test_linear_base_import_keeps_cutedsl_lazy():
     """The optional CuTeDSL backend must never become an eager import."""
     script = "import sys, attn_gym.linear; assert 'cutlass' not in sys.modules"
+    subprocess.run([sys.executable, "-c", script], check=True)
+
+
+def test_dense_base_import_keeps_triton_lazy():
+    """The Triton kernels behind packed_short_seq_sdpa load on first call, not on import."""
+    script = "import sys, attn_gym.dense; assert 'triton' not in sys.modules"
     subprocess.run([sys.executable, "-c", script], check=True)
 
 
