@@ -9,13 +9,13 @@ Compiled training and CUDA graph replay are covered in test_gather_attn_cute_com
 """
 
 import inspect
-import math
 
 import pytest
 import torch
 
 from attn_gym._backends.arch import cuda_runs_sm100_kernels
 from attn_gym.sparse.gather_attn import AuxRequest, Impl, gather_attn
+from attn_gym.testing.gather_attn import assert_matches_low_precision_eager
 from attn_gym.testing.kda import assert_relative_rms_within
 
 
@@ -37,50 +37,6 @@ def skip_unsupported_cute_sink(sink_dtype: torch.dtype | None) -> None:
         not in inspect.signature(mla.FlashAttentionMLAForwardSm100.__call__).parameters
     ):
         pytest.skip("installed FA4 sparse-MLA kernel does not support attention sinks yet")
-
-
-@torch.no_grad()
-def assert_matches_low_precision_eager(
-    actual,
-    low_precision_expected,
-    high_precision_expected,
-    reduction_sizes,
-    computation_dtype=None,
-):
-    """Bound kernel error by low-precision eager error against an FP64 measuring stick."""
-    actual_difference = (actual.double() - high_precision_expected).abs()
-    eager_difference = (low_precision_expected.double() - high_precision_expected).abs()
-    finite, actual_mean, eager_mean, actual_max, eager_max, expected_mean, expected_max = (
-        torch.stack(
-            (
-                torch.isfinite(actual).all(),
-                actual_difference.mean(),
-                eager_difference.mean(),
-                actual_difference.max(),
-                eager_difference.max(),
-                high_precision_expected.abs().mean(),
-                high_precision_expected.abs().max(),
-            )
-        ).tolist()
-    )
-    assert finite
-    accumulation_eps = (
-        sum(math.sqrt(size) for size in reduction_sizes) * torch.finfo(torch.float32).eps
-    )
-    output_rounding_eps = torch.finfo(computation_dtype or actual.dtype).eps
-    rounding_eps = accumulation_eps + output_rounding_eps
-    mean_atol = rounding_eps * expected_mean
-    max_atol = (accumulation_eps + len(reduction_sizes) * output_rounding_eps) * expected_max
-    assert actual_mean <= eager_mean + mean_atol
-    assert actual_max <= eager_max + max_atol
-    # The pointwise budgets above catch outliers; two source-dtype eps bound aggregate drift.
-    assert_relative_rms_within(
-        actual,
-        high_precision_expected,
-        "gather_attn",
-        max_eps=2,
-        source_dtype=computation_dtype or actual.dtype,
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -210,13 +166,19 @@ def check_cute_precision(
     ):
         if name == "sparse_kv" and effective_topk == 0:
             continue
+        # Sink arithmetic uses BF16 output/dout even for an FP32 sink parameter.
+        rounding_dtype = dtype if name == "sink" else got.dtype
         assert_matches_low_precision_eager(
             got,
             low_ref,
             high_ref,
-            reduction_sizes=reduction,
-            # Sink arithmetic uses BF16 output/dout even for an FP32 sink parameter.
-            computation_dtype=dtype if name == "sink" else None,
+            reduction,
+            max_output_roundings=len(reduction),
+            output_dtype=rounding_dtype,
+        )
+        # The pointwise budgets catch outliers; two source-dtype eps bound aggregate drift.
+        assert_relative_rms_within(
+            got, high_ref, "gather_attn", max_eps=2, source_dtype=rounding_dtype
         )
 
 

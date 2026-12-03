@@ -7,6 +7,7 @@ import torch
 
 from attn_gym._backends import tune as tune_module
 from attn_gym.sparse.gather_attn import gather_attn
+from attn_gym.testing.gather_attn import assert_gather_training_close
 
 
 def _cuda():
@@ -172,7 +173,6 @@ def test_sequence_lengths_reuse_triton_kernels(
 ):
     """New document and sparse-KV counts, and T within a T % 16 class, reuse compiled kernels."""
     _cuda()
-    from test_gather_attn_triton import assert_matches_low_precision_eager
 
     def attention_compiles() -> Counter[str]:
         return Counter(
@@ -221,24 +221,7 @@ def test_sequence_lengths_reuse_triton_kernels(
                 )
                 for cast in (torch.Tensor.clone, torch.Tensor.double)
             )
-            forward_reductions = (dim, 10, 10)
-            head_reduction = heads if share_kv else 1
-            reductions = (
-                forward_reductions,
-                forward_reductions + (dim, 10),
-                forward_reductions + (dim, 7, head_reduction),
-                forward_reductions + (dim, tokens, head_reduction),
-                forward_reductions + (dim, tokens),
-            )
-            for i, (value, low_ref, high_ref) in enumerate(zip(actual, low, high)):
-                assert_matches_low_precision_eager(
-                    value,
-                    low_ref,
-                    high_ref,
-                    reductions[i],
-                    quantized_intermediates=2 if i == 4 else 0,
-                    intermediate_dtype=dtype,
-                )
+            assert_gather_training_close(actual, low, high, window=7, topk=3)
     finally:
         torch.use_deterministic_algorithms(previous)
     # Lse row strides are tuple elements, which Triton always specializes, so attention kernels
