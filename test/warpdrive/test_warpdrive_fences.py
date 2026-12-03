@@ -90,11 +90,9 @@ class CustomTma(Tma):
     pass
 
 
-PRODUCERS = [Tma(128), Tma(128, multicast="n"), CustomTma(128), Umma, Threads, Warps]
-CONSUMERS = [
-    Umma,
-    Threads,
-    Warps,
+LOCAL_PRODUCERS = [Tma(128), CustomTma(128), Umma, Threads, Warps]
+CONSUMERS = [Umma, Threads, Warps]
+PER_ROLE_CONSUMERS = [
     {"mma": Umma, "cuda": Threads},
     {"mma": Umma, "cuda": Warps},
     {"a": Threads, "b": Warps},
@@ -115,24 +113,30 @@ def _expected(producer, consumer, storage, external):
     return ("smem_async",) if commit else (), ("smem_async",) if release else ()
 
 
-def test_derived_fences_for_every_channel_configuration():
+@pytest.mark.parametrize(
+    "producers, consumers, external_sides",
+    [
+        (LOCAL_PRODUCERS, CONSUMERS, (None, "producer", "consumer")),
+        (LOCAL_PRODUCERS, PER_ROLE_CONSUMERS, (None, "producer")),
+        ([Tma(128, multicast="n")], CONSUMERS, (None,)),
+    ],
+    ids=["uniform", "per_role", "multicast"],
+)
+def test_derived_fences_for_every_channel_configuration(producers, consumers, external_sides):
     """Accepted mechanisms, storage and external sides preserve defaults and replacements."""
-    built = 0
     for producer, consumer, storage, external in itertools.product(
-        PRODUCERS, CONSUMERS, (None, "payload", "buffer"), (None, "producer", "consumer")
+        producers, consumers, (None, "payload", "buffer"), external_sides
     ):
-        try:
-            ring = Ring(2, producer, consumer, **_storage(storage), **_external(external))
-        except ValueError:
-            continue
-        built += 1
+        ring = Ring(2, producer, consumer, **_storage(storage), **_external(external))
         want = _expected(producer, consumer, storage, external)
         assert (ring.derived_commit_fence, ring.derived_release_fence) == want, ring
         assert (ring.commit_fence, ring.release_fence) == want
         if not isinstance(producer, Tma) and external is None:
             replaced = Ring(2, producer, consumer, **_storage(storage), commit_fence=())
             assert replaced.derived_commit_fence == want[0] and replaced.commit_fence == ()
-    assert built > 150
+
+
+def test_named_barrier_needs_no_channel_fences():
     named = Ring(2, Threads, Threads, sync="named", payload=(cutlass.Int32, (32,)))
     assert (named.commit_fence, named.release_fence) == ((), ())
 
