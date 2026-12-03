@@ -11,10 +11,16 @@ import time
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import NamedTuple
 
 import pytest
 
+from attn_gym.testing.compile_cache import (
+    CompileConfig,
+    FakeCompiled,
+    compile_test_variant,
+    load_fake_compiled,
+    record_worker_compiles,
+)
 from attn_gym.warpdrive.cache import _key as cute_key
 from attn_gym.warpdrive.cache import compile as cute_compile
 from attn_gym.warpdrive.cache import (
@@ -26,62 +32,10 @@ from attn_gym.warpdrive.cache import (
 from attn_gym.warpdrive.cache import jit as cute_cache
 from attn_gym.warpdrive.cache import target as cute_target
 
-_DRIVER_LOG_ENV = "ATTN_GYM_TEST_CUTE_DRIVER_LOG"
-_DRIVER_READY_ENV = "ATTN_GYM_TEST_CUTE_DRIVER_READY"
-_DRIVER_EXPECTED_ENV = "ATTN_GYM_TEST_CUTE_DRIVER_EXPECTED"
+# The compile target is process-wide state; every test starts and ends without one.
+pytestmark = pytest.mark.usefixtures("reset_compile_target")
+
 _HANG_ENV = "ATTN_GYM_TEST_CUTE_HANG"
-
-
-class CompileConfig(NamedTuple):
-    """Typed static config used across the compiler-process boundary."""
-
-    variant: str
-    timing: float
-
-
-class FakeCompiled:
-    """Minimal compiled callable that exports a loadable test artifact."""
-
-    def __init__(self, value: str):
-        self.value = value
-
-    def __call__(self) -> str:
-        return self.value
-
-    def export_to_c(self, object_file_path: str, function_name: str) -> None:
-        Path(object_file_path).write_text(f"{function_name}:{self.value}")
-
-
-def load_fake_compiled(path: Path) -> FakeCompiled:
-    """Load the test artifact format written by ``FakeCompiled``."""
-    function_name, separator, value = path.read_text().partition(":")
-    if separator != ":" or function_name != cute_cache.EXPORT_FUNCTION_NAME:
-        raise RuntimeError("corrupt test artifact")
-    return FakeCompiled(value)
-
-
-@cute_cache.jit_cache
-def compile_test_variant(config: CompileConfig) -> FakeCompiled:
-    """Importable fake compiler used to exercise the fresh compiler process."""
-    ready_directory = os.getenv(_DRIVER_READY_ENV)
-    expected = int(os.getenv(_DRIVER_EXPECTED_ENV, "0"))
-    if ready_directory and expected:
-        ready_path = Path(ready_directory)
-        ready_path.mkdir(parents=True, exist_ok=True)
-        (ready_path / f"{config.variant}-{os.getpid()}.ready").touch()
-        deadline = time.monotonic() + 10
-        while len(list(ready_path.glob("*.ready"))) < expected:
-            if time.monotonic() >= deadline:
-                raise RuntimeError("compiler workers did not run concurrently")
-            time.sleep(0.01)
-
-    log_path = os.getenv(_DRIVER_LOG_ENV)
-    if log_path:
-        with Path(log_path).open("a") as log:
-            log.write(
-                f"{os.getpid()},{os.getppid()},{config.variant},{os.getenv('CUTE_DSL_ARCH', '')}\n"
-            )
-    return FakeCompiled(config.variant)
 
 
 @cute_cache.jit_cache
@@ -140,33 +94,6 @@ def wait_for_processes(processes, timeout: float = 15.0) -> None:
             if process.is_alive():
                 process.terminate()
                 process.join(timeout=5)
-
-
-@pytest.fixture(autouse=True)
-def reset_compile_target():
-    cute_target.set_compile_target(None)
-    yield
-    cute_target.set_compile_target(None)
-
-
-@pytest.fixture
-def isolated_cache(tmp_path, monkeypatch):
-    """Use deterministic fingerprints and an isolated persistent cache."""
-    cache_directory = tmp_path / "cache"
-    monkeypatch.setenv("WARPDRIVE_CACHE_DIR", str(cache_directory))
-    monkeypatch.delenv("CUTE_DSL_NO_CACHE", raising=False)
-    monkeypatch.setattr(
-        cute_cache,
-        "_source_fingerprint",
-        lambda _fn, _extra_sources=(): "test-source",
-    )
-    monkeypatch.setattr(
-        cute_cache,
-        "get_compile_target",
-        lambda: cute_target.CompileTarget("test"),
-    )
-    monkeypatch.setattr(cute_cache, "_load_compiled", load_fake_compiled)
-    return cache_directory
 
 
 def test_compile_tvm_ffi_enforces_the_compile_contract():
@@ -705,15 +632,12 @@ def test_compile_many_forks_parallel_workers_once_per_cold_variant(tmp_path, mon
     pytest.importorskip("cutlass")
     pytest.importorskip("tvm_ffi")
     cache_directory = tmp_path / "cache"
-    log_path = tmp_path / "compiles.log"
     configs = tuple(CompileConfig(str(index), float(index + 1)) for index in range(2))
+    log_path = record_worker_compiles(tmp_path, monkeypatch, concurrent=len(configs))
     monkeypatch.setenv("WARPDRIVE_CACHE_DIR", str(tmp_path / "environment-cache"))
     monkeypatch.setattr(cute_cache, "_cache_path", None)  # restored after the test
     cute_cache.set_cache_path(cache_directory)
     monkeypatch.delenv("CUTE_DSL_NO_CACHE", raising=False)
-    monkeypatch.setenv(_DRIVER_LOG_ENV, str(log_path))
-    monkeypatch.setenv(_DRIVER_READY_ENV, str(tmp_path / "ready"))
-    monkeypatch.setenv(_DRIVER_EXPECTED_ENV, str(len(configs)))
     monkeypatch.setattr(cute_cache, "_load_compiled", load_fake_compiled)
     compile_test_variant.cache_clear()
     target = cute_target.CompileTarget(
@@ -785,10 +709,7 @@ def test_precompile_calls_mixes_compile_functions_in_one_driver(
 ):
     """Calls to two compile functions compile concurrently in one driver's workers; progress
     counts the cold calls up to all of them, and a warm batch reports nothing."""
-    log_path = tmp_path / "compiles.log"
-    monkeypatch.setenv(_DRIVER_LOG_ENV, str(log_path))
-    monkeypatch.setenv(_DRIVER_READY_ENV, str(tmp_path / "ready"))
-    monkeypatch.setenv(_DRIVER_EXPECTED_ENV, "2")
+    log_path = record_worker_compiles(tmp_path, monkeypatch, concurrent=2)
     config = CompileConfig("a", 1.0)
     calls = [(compile_test_variant, config), (compile_other_variant, config)]
     reports = []
@@ -811,8 +732,7 @@ def test_precompile_calls_compiles_a_single_call_for_the_requested_target(
 ):
     """One cold call compiles in a compiler process too, for the batch's target, not the
     caller's CuTeDSL architecture, so it lands under the target's key."""
-    log_path = tmp_path / "compiles.log"
-    monkeypatch.setenv(_DRIVER_LOG_ENV, str(log_path))
+    log_path = record_worker_compiles(tmp_path, monkeypatch)
     monkeypatch.setenv("CUTE_DSL_ARCH", "sm_90a")
     config = CompileConfig("single", 1.0)
     precompile_calls([(compile_test_variant, config)], target=driver_cache)
