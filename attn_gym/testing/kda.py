@@ -125,6 +125,15 @@ def strided_state_pool(
     return storage, state
 
 
+def swap_middle_storage(tensor: torch.Tensor) -> torch.Tensor:
+    """Copy a four-dimensional tensor with the middle axes swapped in storage, not in shape.
+
+    This gives tokens [B,H,T,D] storage or states [N,V,H,K] storage while keeping their
+    innermost rows contiguous.
+    """
+    return tensor.transpose(1, 2).clone(memory_format=torch.contiguous_format).transpose(1, 2)
+
+
 def _model_rows(shape: tuple[int, ...], generator: torch.Generator) -> torch.Tensor:
     """Generate heterogeneous, model-scale rows without poorly conditioned extremes."""
     rows = math.prod(shape[:-1])
@@ -289,6 +298,28 @@ def kda_reference(
         output_final_state=output_final_state,
         cu_seqlens=cu_seqlens,
     )
+
+
+def kda_reference_vjp(
+    inputs: Sequence[torch.Tensor],
+    cotangents: Sequence[torch.Tensor],
+    *,
+    dtype: torch.dtype,
+    cu_seqlens: torch.Tensor | None = None,
+    scale: float | None = None,
+) -> tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]]:
+    """Evaluate and differentiate the recurrent oracle on the caller's quantized values.
+
+    Supply the five token operands and, when present, the entry state. A second cotangent
+    requests the final state as an output of the differentiated recurrence.
+    """
+    leaves = clone_kda_inputs(inputs, dtype=dtype, requires_grad=True)
+    output, final = kda_reference(
+        *leaves, cu_seqlens=cu_seqlens, scale=scale, output_final_state=len(cotangents) == 2
+    )
+    outputs = (output,) if final is None else (output, final)
+    grads = torch.autograd.grad(outputs, leaves, tuple(d.to(dtype) for d in cotangents))
+    return outputs, grads
 
 
 def assert_kda_prefill_matches_reference(
@@ -656,9 +687,11 @@ __all__ = [
     "clone_kda_inputs",
     "cumulative_sequence_offsets",
     "kda_reference",
+    "kda_reference_vjp",
     "make_gaussian_kda_inputs",
     "make_kda_prefill_inputs",
     "make_kda_test_inputs",
     "packed_chunk_routes",
     "relative_rms_error",
+    "swap_middle_storage",
 ]
