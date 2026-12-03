@@ -9,6 +9,7 @@ import torch
 from attn_gym import linear, mla, sparse
 from attn_gym.linear import gdn, kda
 from attn_gym.linear import types as linear_types
+from attn_gym.linear.short_conv import types as short_conv_types
 from attn_gym.mla import api as mla_api
 from attn_gym.mla import paged_mla_decode
 from attn_gym.sparse.gather_attn import api as gather_attn_api
@@ -17,10 +18,12 @@ from attn_gym.types import TUNING_OPTION_SPEC, TuningOptions, validate_kernel_op
 
 
 def short_conv_specs(decode: bool) -> tuple[dict, type]:
-    cute = pytest.importorskip("attn_gym.linear.short_conv.cute")
     if decode:
-        return cute.DECODE_KERNEL_OPTION_SPEC, cute.ShortConvDecodeKernelOptions
-    return cute.KERNEL_OPTION_SPEC, cute.ShortConvKernelOptions
+        return (
+            short_conv_types.DECODE_KERNEL_OPTION_SPEC,
+            short_conv_types.ShortConvDecodeKernelOptions,
+        )
+    return short_conv_types.KERNEL_OPTION_SPEC, short_conv_types.ShortConvKernelOptions
 
 
 # Each specification with the TypedDict that documents it.

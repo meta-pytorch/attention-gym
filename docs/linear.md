@@ -395,6 +395,11 @@ fresh slot.
 default schedules. To tune `causal_conv1d` explicitly, call `tune_causal_conv1d` and pass its
 result as `kernel_options=tuned.kernel_options()`.
 
+Without CuTeDSL or the NVIDIA driver, for example on ROCm, the three operations run a PyTorch
+implementation that accumulates in FP32. It validates `kernel_options` and then ignores them;
+`tune_causal_conv1d`, `ShortConvTunedConfig`, and activations other than `None` and `"silu"` need
+CuTeDSL.
+
 ::: attn_gym.linear.causal_conv1d
 
 ::: attn_gym.linear.paged_causal_conv1d

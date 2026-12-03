@@ -4,21 +4,23 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Backend selection for public KDA and GDN calls. Dispatch probes exercise the device and
-call-specific rules without launching kernels; GPU tests compare real outputs and gradients
-with the explicitly selected backend.
+"""Backend selection for public KDA, GDN and short-convolution calls. Dispatch probes exercise
+the device and call-specific rules without launching kernels; GPU tests compare real outputs and
+gradients with the explicitly selected backend.
 """
 
 from __future__ import annotations
 
 import functools
+import subprocess
+import sys
 
 import pytest
 import torch
 
 from attn_gym._backends import arch
 from attn_gym._backends.arch import cuda_runs_sm100_kernels
-from attn_gym.linear import chunk_gdn, chunk_kda, paged_chunk_gdn, paged_chunk_kda
+from attn_gym.linear import chunk_gdn, chunk_kda, paged_chunk_gdn, paged_chunk_kda, short_conv
 from attn_gym.linear._delta_rule import validation
 from attn_gym.linear.gdn import api as gdn_api
 from attn_gym.linear.kda import api as kda_api
@@ -411,3 +413,24 @@ def test_compiled_default_runs_warpdrive():
         *inputs, cu_seqlens=cu_seqlens, kernel_options={"backend": "warpdrive"}
     )
     assert torch.equal(actual, expected)
+
+
+SHORT_CONV_OPERATIONS = ("causal_conv1d", "causal_conv1d_decode", "paged_causal_conv1d")
+
+
+def test_short_conv_runs_cutedsl_when_it_imports():
+    cute = pytest.importorskip("attn_gym.linear.short_conv.cute")
+    for name in SHORT_CONV_OPERATIONS:
+        assert getattr(short_conv, name) is getattr(cute, name)
+
+
+def test_short_conv_runs_pytorch_without_cutedsl():
+    script = (
+        "import sys\n"
+        "sys.modules['cutlass'] = None\n"
+        "from attn_gym.linear import short_conv\n"
+        "from attn_gym.linear.short_conv import portable\n"
+        f"for name in {SHORT_CONV_OPERATIONS}:\n"
+        "    assert getattr(short_conv, name) is getattr(portable, name), name\n"
+    )
+    subprocess.run([sys.executable, "-c", script], check=True)

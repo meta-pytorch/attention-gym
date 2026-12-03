@@ -1,3 +1,4 @@
+import importlib
 import subprocess
 import sys
 
@@ -15,6 +16,7 @@ from attn_gym.linear import (
     paged_chunk_gdn,
     recurrent_gdn,
 )
+from attn_gym.linear._lazy import lazy_exports
 from attn_gym.linear.kda.api import Impl as KDAImpl
 from attn_gym.linear.types import Impl as SharedImpl
 from attn_gym.masks import (
@@ -102,3 +104,29 @@ def test_short_conv_operations_are_exported():
     assert "causal_conv1d_decode" in attn_gym.linear.__all__
     assert "paged_causal_conv1d" in attn_gym.linear.__all__
     assert "causal_conv1d_update" not in attn_gym.linear.__all__
+
+
+def test_lazy_exports_falls_back_only_for_missing_third_party_modules(tmp_path, monkeypatch):
+    resolve = lazy_exports(
+        "fake",
+        {"sqrt": ("cmath", "math"), "pi": ("missing_backend_package", "math")},
+        requirement="test backend",
+    )
+    assert resolve("sqrt") is importlib.import_module("cmath").sqrt
+    assert resolve("pi") is importlib.import_module("math").pi
+    (tmp_path / "broken_backend_package.py").write_text("from math import missing_name\n")
+    monkeypatch.syspath_prepend(tmp_path)
+    for owner, cause in (
+        ("attn_gym.missing_backend", "No module named 'attn_gym.missing_backend'"),
+        ("broken_backend_package", "cannot import name 'missing_name'"),
+    ):
+        stopped = lazy_exports("fake", {"pi": (owner, "math")}, requirement="test backend")
+        with pytest.raises(ImportError, match="pi requires the optional test backend") as error:
+            stopped("pi")
+        assert cause in str(error.value.__cause__)
+    missing = lazy_exports(
+        "fake", {"name": ("missing_package_a", "missing_package_b")}, requirement="test backend"
+    )
+    with pytest.raises(ImportError, match="name requires the optional test backend") as error:
+        missing("name")
+    assert error.value.__cause__.name == "missing_package_b"

@@ -11,7 +11,8 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-pytest.importorskip("cutlass")
+# Skips without CUTLASS DSL or the NVIDIA driver, where the portable backend serves short_conv.
+pytest.importorskip("attn_gym.linear.short_conv.cute")
 
 import attn_gym.linear.short_conv.cute as cute_backend
 from attn_gym.linear.short_conv import activations
