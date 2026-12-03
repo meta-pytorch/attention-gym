@@ -85,6 +85,8 @@ class StorageToy(WarpSpecialized):
         x_layout = cute.make_layout((32, stages))
         y_rows = 64 if self.mode == "overlap_too_big" else 32
         y_layout = cute.make_layout((y_rows, stages))
+        if cutlass.const_expr(self.mode == "rank1_layout"):
+            x_layout = y_layout = cute.make_layout(stages)
         self.kernel.set_name_prefix("warpdrive_storage_toy")
         self.kernel(out, outf, n, x_layout, y_layout).launch(
             grid=(1, 1, 1), block=(self.num_threads, 1, 1), stream=stream
@@ -125,11 +127,52 @@ def test_buffer_views_project_each_handles_stage(requires_blackwell):
         ("unknown_view", r"the channel has no buffer 'Z'"),
         ("unnamed_view", r"channel ch has buffers \['X', 'Y'\]; name the one to view"),
         ("missing_layout", r"needs a layout for each smem_plan buffer \['X', 'Y'\]"),
+        ("rank1_layout", r"channel ch buffer 'X': a rank-1 layout is all stage mode"),
         ("overlap_too_big", r"SMEM buffer Y \(768 B\) overlaps X, which has only 384 B"),
     ],
 )
 def test_storage_trace_time_errors(mode, message):
     _raises_protocol(message, lambda: compile_storage_toy(StorageToy(mode)))
+
+
+class FlatBuffer(WarpSpecialized):
+    """One raw warp over F, a buffer with a rank-1 layout: its only mode is the stage mode."""
+
+    def __init__(self):
+        self.smem_plan = SmemPlan()
+        self.smem_plan.buffer("F", cutlass.Int32)
+
+    @role(warps=0, raw=True)
+    @cute.jit
+    def walk(self, ctx):
+        lane = cute.arch.lane_idx()
+        ctx.f[lane] = lane
+        ctx.out[lane] = ctx.f[lane]
+
+    @cute.kernel
+    def kernel(self, out):
+        self.begin_roles(layouts={"F": cute.make_layout(32)})
+        self.run_roles(SimpleNamespace(out=out, f=self.buffer("F")))
+
+    @cute.jit
+    def __call__(self, out: cute.Tensor, stream):
+        self.kernel.set_name_prefix("warpdrive_flat_buffer")
+        self.kernel(out).launch(grid=(1, 1, 1), block=(self.num_threads, 1, 1), stream=stream)
+
+
+@jit_cache
+def compile_flat_buffer(op):
+    out = make_fake_compact_tensor(cutlass.Int32, (32,), assumed_align=4)
+    return compile_tvm_ffi(op, out, name="flat_buffer")
+
+
+def test_rank1_buffer_layout_is_its_stage_mode():
+    """An unbound buffer may take a rank-1 layout (int shape/stride): 32 one-element stages."""
+    compile_flat_buffer.cache_clear()  # stage facts are recorded only while tracing
+    op = FlatBuffer()
+    compile_flat_buffer.__wrapped__(op)
+    res = op._ws_smem["F"]
+    assert (res.nbytes, res.stages, res.stage_stride, res.stage_bytes) == (128, 32, 4, 4)
 
 
 def test_storage_declaration_errors():

@@ -162,7 +162,8 @@ def allocate(smem, buf: SmemBuffer, layout, resolved: dict) -> ResolvedBuffer:
             f"SMEM buffer {buf.name}: stage_axis {buf.stage_axis} is outside its rank-{rank} layout"
         )
     stages = cute.size(outer, mode=[axis])
-    stride = _stage_stride(outer.shape[axis], outer.stride[axis])
+    stage_mode = cute.get(outer, mode=[axis])  # rank-1 layouts have int shape/stride, not tuples
+    stride = _stage_stride(stage_mode.shape, stage_mode.stride)
     out = ResolvedBuffer(buf, tensor, nbytes, stages if isinstance(stages, int) else None)
     if isinstance(stages, int) and stride is not None and nbytes is not None:
         stride_bits = stride * width
@@ -213,6 +214,11 @@ def _stage_stride(shape, stride) -> int | None:
 def stage_extent(tensor, axis: int, what: str) -> int:
     """Return the static stage extent; reject an invalid axis or dynamic extent."""
     rank = cute.rank(tensor)
+    if rank == 1:
+        raise ProtocolError(
+            f"{what}: a rank-1 layout is all stage mode, so each stage would be one element; "
+            "add a per-stage mode, e.g. (1, n)"
+        )
     norm = axis + rank if axis < 0 else axis
     if not 0 <= norm < rank:
         raise ProtocolError(f"{what}: stage axis {axis} is outside a rank-{rank} tensor")
