@@ -19,24 +19,22 @@ from attn_gym.sparse.indexer.impl.cute_score_mxfp8 import (
     _compile_mxfp8_kernel,
     _compile_mxfp8_scores,
 )
-from attn_gym.testing.indexer import assert_mxfp8_score_row, make_indexer_mxfp8_test_inputs
-from attn_gym.warpdrive.cache import detect_compile_target, get_compile_target, set_compile_target
+from attn_gym.testing.indexer import (
+    assert_mxfp8_score_row,
+    make_indexer_mxfp8_test_inputs,
+    require_mxfp8_cuda,
+)
+from attn_gym.warpdrive.cache.target import compile_target_scope, detect_compile_target
 from attn_gym.warpdrive.named import TMEM_TEARDOWN_BARRIER_ID
 from attn_gym.warpdrive.ptx_check import capture_ptx, check_tcgen05_sync, read_ptx
 
 
 @pytest.fixture(autouse=True)
 def _supported_gpu(monkeypatch):
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
-        (10, 0),
-        (10, 3),
-    ):
-        pytest.skip("MXFP8 score kernel requires SM100 or SM103")
-    previous = get_compile_target()
+    require_mxfp8_cuda()
     monkeypatch.setattr(torch.backends.cuda.matmul, "fp32_precision", "ieee")
-    set_compile_target(detect_compile_target(torch.cuda.current_device()))
-    yield
-    set_compile_target(previous)
+    with compile_target_scope(detect_compile_target()):
+        yield
 
 
 def _inputs(batch: int, tokens: int, heads: int, ratio: int, weight_dtype: torch.dtype):

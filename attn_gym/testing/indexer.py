@@ -101,6 +101,27 @@ def make_indexer_test_inputs(
     return q, k, weights
 
 
+def require_mxfp8_cuda() -> None:
+    """Skip native MXFP8 cases without skipping CPU reference cases in the same module."""
+    import pytest
+
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
+        (10, 0),
+        (10, 3),
+    ):
+        pytest.skip("native MXFP8 indexing requires SM100 or SM103")
+    pytest.importorskip("cutlass.cute")
+
+
+def random_block_scales(
+    payload: torch.Tensor, rng: torch.Generator, *, low: int = -4, high: int = 5
+) -> torch.Tensor:
+    """Generate one positive E8M0 scale per 32 channels, with exponents in [low, high)."""
+    shape = (*payload.shape[:-1], payload.shape[-1] // 32)
+    exponents = torch.randint(low, high, shape, generator=rng, device=payload.device)
+    return exponents.float().exp2().to(torch.float8_e8m0fnu)
+
+
 class ScaledIndexerInputs(NamedTuple):
     q: torch.Tensor
     k: torch.Tensor
@@ -144,14 +165,8 @@ def make_indexer_mxfp8_test_inputs(
         weights = torch.randn(
             weights.shape, device=device, dtype=weights_dtype, generator=generator
         )
-    q_exponents = torch.randint(
-        -3, 3, (*q.shape[:-1], head_dim // 32), device=device, generator=generator
-    )
-    k_exponents = torch.randint(
-        -3, 3, (*k.shape[:-1], head_dim // 32), device=device, generator=generator
-    )
-    q_scale = torch.pow(2.0, q_exponents).to(torch.float8_e8m0fnu)
-    k_scale = torch.pow(2.0, k_exponents).to(torch.float8_e8m0fnu)
+    q_scale = random_block_scales(q, generator, low=-3, high=3)
+    k_scale = random_block_scales(k, generator, low=-3, high=3)
     # MX scales have no zero encoding; zero data groups retain positive scales.
     q[:, 0, :, :32] = 0
     k[:, :1, :32] = 0

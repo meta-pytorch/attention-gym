@@ -8,25 +8,18 @@ from attn_gym.testing.indexer import (
     assert_mxfp8_score_row,
     assert_paged_indexer_selection,
     make_paged_indexer_test_inputs,
+    random_block_scales,
+    require_mxfp8_cuda,
 )
 
 pytestmark = pytest.mark.usefixtures("native_paged_indexer_target")
-
-
-def require_native_mxfp8() -> None:
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
-        (10, 0),
-        (10, 3),
-    ):
-        pytest.skip("native paged MXFP8 requires SM100 or SM103")
-    pytest.importorskip("cutlass.cute")
 
 
 @pytest.fixture(params=["reference", "fused"])
 def route(request):
     if request.param == "reference":
         return "cpu", "reference"
-    require_native_mxfp8()
+    require_mxfp8_cuda()
     return "cuda", "fused"
 
 
@@ -70,7 +63,7 @@ def test_scales_follow_physical_pages_and_packed_queries(route):
 
 
 def test_fused_graph_replay_observes_scale_pages_and_query_offsets():
-    require_native_mxfp8()
+    require_mxfp8_cuda()
     operands = paged_inputs(device="cuda")
 
     def select():
@@ -121,7 +114,7 @@ def test_mxfp8_batch_invariant_is_reference_only(route):
     [({"backend": "triton"}, None, "CuTe backend"), ({}, "sm_100", "CUTE_DSL_ARCH=sm_100")],
 )
 def test_fused_rejects_unsupported_mxfp8_scorer(options, arch, message, monkeypatch):
-    require_native_mxfp8()
+    require_mxfp8_cuda()
     if arch:
         monkeypatch.setenv("CUTE_DSL_ARCH", arch)
     with pytest.raises(ValueError, match=message):
@@ -153,7 +146,7 @@ def test_unscaled_e4m3_reference_selects_raw_winner():
 
 
 def test_fused_unscaled_e4m3_rejected_before_empty_output():
-    require_native_mxfp8()
+    require_mxfp8_cuda()
     operands = paged_inputs(device="cuda")
     del operands["scales"]
     operands["weights"] = operands["weights"].to(operands["query"].dtype)
@@ -270,14 +263,8 @@ def test_reference_multiquery_suffix_uses_per_query_scales():
     assert ids[:, 0].tolist() == [i % 2 for i in range(n)]
 
 
-def random_block_scales(payload: torch.Tensor, rng: torch.Generator) -> torch.Tensor:
-    shape = (*payload.shape[:-1], payload.size(-1) // 32)
-    exponents = torch.randint(-4, 5, shape, generator=rng, device=payload.device)
-    return exponents.float().exp2().to(torch.float8_e8m0fnu)
-
-
 def test_checked_paged_mxfp8_score_ring_wrap(monkeypatch):
-    require_native_mxfp8()
+    require_mxfp8_cuda()
     from attn_gym.sparse.indexer.impl.paged_score_mxfp8 import (
         PagedMXFP8Score,
         get_paged_mxfp8_score_runner,
@@ -326,7 +313,7 @@ def test_checked_paged_mxfp8_score_ring_wrap(monkeypatch):
 
 
 def test_paged_mxfp8_score_handoffs(tmp_path, monkeypatch):
-    require_native_mxfp8()
+    require_mxfp8_cuda()
     from cutlass import cute
 
     from attn_gym.sparse.indexer.impl.paged_score_mxfp8 import (
@@ -399,7 +386,7 @@ def test_key_scales_follow_physical_cache_shape():
 
 
 def test_fullgraph_reuses_mxfp8_scorer_across_shapes():
-    require_native_mxfp8()
+    require_mxfp8_cuda()
     from attn_gym.sparse.indexer.impl.paged_score_mxfp8 import compile_paged_mxfp8_score
 
     compile_paged_mxfp8_score.cache_clear()
