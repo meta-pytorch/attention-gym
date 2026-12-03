@@ -11,7 +11,8 @@ from attn_gym.sparse import (
 )
 from attn_gym.testing import cumulative_sequence_offsets
 from attn_gym.testing.gather_attn import make_gather_attn_test_inputs, make_inputs
-from attn_gym.testing.paged_decode import make_paged_sparse_decode_inputs
+from attn_gym.testing.kda import relative_rms_error
+from attn_gym.testing.paged_decode import make_paged_sparse_decode_inputs, paged_decode_op_args
 
 OPTIONS = {"batch_invariant": True}
 CUDA = torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 8
@@ -40,10 +41,7 @@ def test_paged_batch_bits_and_reference(dtype, separate, no_benchmarking):
     assert torch.equal(paged_sparse_decode(**inputs, kernel_options=OPTIONS), expected)
     ref = paged_sparse_decode(**inputs, impl="reference")
     torch.testing.assert_close(expected, ref, atol=2e-3, rtol=2e-2)
-    relative_rms = (
-        expected.float() - ref.float()
-    ).square().mean().sqrt() / ref.float().square().mean().sqrt()
-    assert relative_rms < 0.01
+    assert relative_rms_error(expected, ref) < 0.01
     for batch in (2, 16, 17, 64):
         kwargs = dict(inputs)
         for name in ("query", "indices"):
@@ -247,38 +245,23 @@ def test_empty_row_keeps_sink_bits(op):
 @gpu
 def test_dominant_sink_preserves_fp16_value():
     inputs = make_paged_sparse_decode_inputs(
-        [1],
-        [1],
-        heads=1,
-        kv_heads=1,
-        head_dim=16,
-        index_block_size=1,
-        topk=1,
-        dtype=torch.float16,
+        [1], [1], heads=1, kv_heads=1, head_dim=16, index_block_size=1, topk=1, dtype=torch.float16
     )
-    inputs["query"].zero_()
+    query = inputs["query"].zero_()[0]
     inputs["kv"].key_cache.fill_(65504)
     inputs["kv"].value_cache.fill_(65504)
     sink = inputs["attention_sink"] = torch.tensor([20.0], device="cuda")
     # The FP16 probability rounds to zero, but its product with the value is representable.
-    expected = (65504 * torch.sigmoid(-sink.double())).half()
-    query = inputs["query"].unsqueeze(0)
-    gather, ga = gather_attn(
-        query,
-        None,
-        torch.full_like(query, 65504),
-        inputs["indices"][None],
-        sink,
-        sliding_window_size=0,
-        kernel_options=OPTIONS,
-        return_aux=AuxRequest(lse=True),
+    expected = (65504 * torch.sigmoid(-sink.double())).half().expand_as(query)
+    gather, gather_lse = _shared_kv_forward(
+        gather_attn, query, torch.full_like(query, 65504), inputs["indices"][0], sink
     )
-    paged, pa = paged_sparse_decode(
+    paged, aux = paged_sparse_decode(
         **inputs, kernel_options=OPTIONS, return_aux=AuxRequest(lse=True)
     )
-    assert torch.equal(gather, expected.expand_as(gather))
-    assert torch.equal(paged, expected.expand_as(paged))
-    assert torch.equal(ga.lse.flatten(), pa.lse.flatten())
+    assert torch.equal(gather, expected)
+    assert torch.equal(paged[0], expected)
+    assert torch.equal(gather_lse, aux.lse[0])
 
 
 @gpu
@@ -477,24 +460,7 @@ def test_paged_opcheck_and_wide_equivalence(permuted, monkeypatch):
             kv.block_table.T.contiguous().T,
         )
         inputs["kv"] = kv
-    args = (
-        inputs["query"],
-        kv.key_cache,
-        kv.value_cache,
-        kv.block_table,
-        inputs["indices"],
-        inputs["cu_seqlens_q"],
-        inputs["seqused_k"],
-        inputs["topk_length"],
-        None,
-        None,
-        None,
-        None,
-        inputs["index_block_size"],
-        inputs["window_size"],
-        32**-0.5,
-    )
-    torch.library.opcheck(decode_with_lse_op, args, {"batch_invariant": True})
+    torch.library.opcheck(decode_with_lse_op, paged_decode_op_args(inputs), OPTIONS)
     # The raw operator handles arbitrary table strides; the public API requires unit inner stride.
     inputs["kv"] = PagedKV(kv.key_cache, kv.value_cache, kv.block_table.contiguous())
     monkeypatch.setattr(utils, "requires_int64_offsets", lambda *args: True)
@@ -554,9 +520,9 @@ def test_gather_rope_and_selection_padding(window, no_benchmarking):
 
 
 @gpu
-@pytest.mark.parametrize("dtype,dim", [(torch.float32, 256), (torch.float32, 512)])
+@pytest.mark.parametrize("dim", [256, 512])
 @pytest.mark.parametrize("small_head_tile", [False, True])
-def test_large_fp32_gather(dtype, dim, small_head_tile, monkeypatch):
+def test_large_fp32_gather(dim, small_head_tile, monkeypatch):
     if small_head_tile:
         from attn_gym.sparse import _batch_invariant
 
@@ -569,12 +535,13 @@ def test_large_fp32_gather(dtype, dim, small_head_tile, monkeypatch):
         sparse_tokens=3,
         topk=2,
         separate_values=False,
-        dtype=dtype,
+        dtype=torch.float32,
         device="cuda",
     )
     actual = gather_attn(**inputs, sliding_window_size=0, kernel_options=OPTIONS)
     expected = gather_attn(**inputs, sliding_window_size=0, impl="reference")
     torch.testing.assert_close(actual, expected, atol=2e-5, rtol=2e-5)
+    assert relative_rms_error(actual, expected) <= 2e-5
 
 
 @gpu
@@ -610,29 +577,21 @@ def test_paged_rejects_expanded_width_outside_int32(monkeypatch):
     from attn_gym.sparse import _batch_invariant
 
     # Meta storage can describe the 8 GiB scratch buffer; never launch a kernel on it.
-    q = torch.empty((1, 1, 16), device="meta", dtype=torch.float16)
-    indices = torch.empty((1, 65536), device="meta", dtype=torch.int32)
-    table = indices[:, :1]
+    inputs = make_paged_sparse_decode_inputs(
+        [1],
+        [1],
+        heads=1,
+        kv_heads=1,
+        head_dim=16,
+        topk=65536,
+        index_block_size=32768,
+        topk_length=False,
+        dtype=torch.float16,
+        device="meta",
+    )
     monkeypatch.setattr(_batch_invariant, "_paged_rows", None)
     with pytest.raises(ValueError, match=r"topk \* index_block_size must fit in int32"):
-        _batch_invariant.paged_forward(
-            q,
-            q[None],
-            q[None],
-            table,
-            indices,
-            indices[0, :2],
-            indices[0, :1],
-            None,
-            None,
-            None,
-            None,
-            None,
-            32768,
-            0,
-            1.0,
-            return_lse=False,
-        )
+        _batch_invariant.paged_forward(*paged_decode_op_args(inputs), return_lse=False)
 
 
 @gpu

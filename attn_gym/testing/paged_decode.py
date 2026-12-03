@@ -44,6 +44,31 @@ def _paged_source(
     )
 
 
+def paged_decode_op_args(inputs: dict[str, Any]) -> tuple[torch.Tensor | float | int | None, ...]:
+    """Unpack operands from make_paged_sparse_decode_inputs for direct operator/launcher tests."""
+    # Mirrors the fused-op argument packing in attn_gym/sparse/paged_decode/api.py.
+    query, kv, window = inputs["query"], inputs["kv"], inputs["window_kv"]
+    return (
+        query,
+        kv.key_cache,
+        kv.value_cache,
+        kv.block_table,
+        inputs["indices"],
+        inputs["cu_seqlens_q"],
+        inputs["seqused_k"],
+        inputs["topk_length"],
+        *(
+            (None, None, None)
+            if window is None
+            else (window.key_cache, window.value_cache, window.block_table)
+        ),
+        inputs["attention_sink"],
+        inputs["index_block_size"],
+        inputs["window_size"],
+        query.shape[-1] ** -0.5,
+    )
+
+
 def make_paged_sparse_decode_inputs(
     seqlens: list[int],
     query_lens: list[int],
