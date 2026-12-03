@@ -9,12 +9,11 @@ import torch
 
 pytest.importorskip("cutlass.cute", reason="the warpdrive backend requires CuTeDSL")
 
+from gdn_forward_oracle import check_forward
+
 from attn_gym._backends.arch import cuda_runs_sm100_kernels
-from attn_gym.linear import chunk_gdn
-from attn_gym.linear._delta_rule.warpdrive.launchers.gdn_forward import run_forward
 from attn_gym.testing import make_gdn_test_inputs
 from attn_gym.testing.gdn import GatePattern
-from attn_gym.testing.kda import assert_matches_low_precision_reference
 
 pytestmark = pytest.mark.skipif(
     not cuda_runs_sm100_kernels(),
@@ -84,67 +83,6 @@ _FORWARD_CASES = (
 )
 
 
-def reference_forward(
-    inputs: tuple[torch.Tensor, ...],
-    precision: torch.dtype,
-    initial_state: torch.Tensor | None,
-    output_final_state: bool,
-) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Evaluate the public eager GDN oracle at one operand precision."""
-    q, k, value, gate, beta, _state, cu_seqlens = inputs
-    return chunk_gdn(
-        q.to(precision),
-        k.to(precision),
-        value.to(precision),
-        gate.to(precision),
-        beta.to(precision),
-        None if initial_state is None else initial_state.to(precision),
-        cu_seqlens=cu_seqlens,
-        output_final_state=output_final_state,
-        impl="reference",
-    )
-
-
-def assert_forward_matches_references(
-    inputs: tuple[torch.Tensor, ...], initial_state: torch.Tensor | None, output_final_state: bool
-) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Compare the private launcher with source-precision and FP64 eager GDN."""
-    source_output, source_state = reference_forward(
-        inputs, torch.float32, initial_state, output_final_state
-    )
-    high_output, high_state = reference_forward(
-        inputs, torch.float64, initial_state, output_final_state
-    )
-    actual_output, actual_state = run_forward(
-        *inputs[:5],
-        inputs[6],
-        initial_state,
-        scale=None,
-        output_final_state=output_final_state,
-    )
-    assert_matches_low_precision_reference(
-        actual_output,
-        high_output,
-        source_output,
-        "output",
-        source_dtype=inputs[0].dtype,
-    )
-    if output_final_state:
-        assert actual_state is not None
-        assert source_state is not None
-        assert high_state is not None
-        assert_matches_low_precision_reference(
-            actual_state,
-            high_state,
-            source_state,
-            "final state",
-            source_dtype=inputs[0].dtype,
-        )
-    else:
-        assert actual_state is None
-    return actual_output, actual_state
-
-
 @pytest.mark.parametrize(
     ("lengths", "dtype", "key_heads", "gate_pattern", "state_mode"), _FORWARD_CASES
 )
@@ -166,7 +104,7 @@ def test_gdn_wd_forward_matches_curated_boundary_matrix(
     )
     initial_state = inputs[5] if state_mode in ("initial", "initial_final") else None
     output_final_state = state_mode in ("final", "initial_final")
-    assert_forward_matches_references(inputs, initial_state, output_final_state)
+    check_forward(inputs, initial_state, output_final_state)
 
 
 def test_gdn_wd_packed_second_sequence_uses_its_own_descriptors() -> None:
@@ -179,32 +117,6 @@ def test_gdn_wd_packed_second_sequence_uses_its_own_descriptors() -> None:
         dtype=torch.bfloat16,
         seed=101,
     )
-    source_output, source_state = reference_forward(inputs, torch.float32, inputs[5], True)
-    high_output, high_state = reference_forward(inputs, torch.float64, inputs[5], True)
-    actual_output, actual_state = run_forward(
-        *inputs[:5],
-        inputs[6],
-        inputs[5],
-        scale=None,
-        output_final_state=True,
-    )
-    assert actual_state is not None
-    assert source_state is not None
-    assert high_state is not None
-
-    second_sequence = slice(1, 66)
-    assert_matches_low_precision_reference(
-        actual_output[:, second_sequence],
-        high_output[:, second_sequence],
-        source_output[:, second_sequence],
-        "second packed sequence output",
-        source_dtype=inputs[0].dtype,
-    )
-    assert_matches_low_precision_reference(
-        actual_state[1],
-        high_state[1],
-        source_state[1],
-        "second packed sequence final state",
-        source_dtype=inputs[0].dtype,
-    )
-    torch.testing.assert_close(actual_state[2], inputs[5][2], rtol=0, atol=0)
+    state = check_forward(inputs, inputs[5], True, tokens=slice(1, 66), states=slice(1, 2))
+    assert state is not None
+    torch.testing.assert_close(state[2], inputs[5][2], rtol=0, atol=0)

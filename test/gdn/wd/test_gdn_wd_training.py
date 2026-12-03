@@ -20,9 +20,12 @@ from attn_gym.linear.gdn.impl.warpdrive_ops import (
     chunk_gdn_warpdrive_packed_fwd_with_initial_state_op,
     chunk_gdn_warpdrive_packed_fwd_with_state_op,
 )
-from attn_gym.testing import make_gdn_test_inputs
+from attn_gym.testing.gdn import (
+    assert_gdn_matches_reference,
+    gdn_reference_vjp,
+    make_gdn_test_inputs,
+)
 from attn_gym.testing.kda import (
-    assert_matches_low_precision_reference,
     clone_kda_inputs,
     cumulative_sequence_offsets,
     relative_rms_error,
@@ -44,24 +47,27 @@ def chunk_gdn(*args, **kwargs):
     return public_chunk_gdn(*args, **kwargs)
 
 
-def reference_results(
-    inputs: tuple[torch.Tensor, ...], precision: torch.dtype
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Run the packed eager GDN oracle with final state in one precision."""
-    q, k, value, gate, beta, state, cu_seqlens = inputs
-    output, final_state = chunk_gdn(
-        q.to(precision),
-        k.to(precision),
-        value.to(precision),
-        gate.to(precision),
-        beta.to(precision),
-        state.to(precision),
-        cu_seqlens=cu_seqlens,
-        output_final_state=True,
-        impl="reference",
-    )
-    assert final_state is not None
-    return output, final_state
+def _check_forward_and_vjp(
+    inputs: tuple[torch.Tensor, ...],
+    outputs: tuple[torch.Tensor, ...],
+    gradients: tuple[torch.Tensor, ...],
+    d_output: torch.Tensor,
+    *,
+    source_precision: torch.dtype | None = torch.float32,
+    **options,
+) -> None:
+    low, low_grads = gdn_reference_vjp(inputs, d_output, precision=source_precision, **options)
+    high, high_grads = gdn_reference_vjp(inputs, d_output, precision=torch.float64, **options)
+    output_names = ("output", "final_state")[: len(outputs)]
+    grad_names = ("dq", "dk", "dv", "dgate", "dbeta", "dstate")[: len(inputs)]
+    for name, got, ref, baseline in zip(
+        (*output_names, *grad_names),
+        (*outputs, *gradients),
+        (*high, *high_grads),
+        (*low, *low_grads),
+        strict=True,
+    ):
+        assert_gdn_matches_reference(got, ref, baseline, name, source_dtype=inputs[0].dtype)
 
 
 @pytest.mark.parametrize("final_state_only", [False, True], ids=["both", "final-state-only"])
@@ -75,8 +81,6 @@ def test_public_gdn_warpdrive_packed_forward_and_six_gradients(final_state_only:
         requires_grad=True,
         seed=307,
     )
-    low = reference_results(inputs, torch.float32)
-    high = reference_results(inputs, torch.float64)
     actual = chunk_gdn(
         *inputs[:6],
         cu_seqlens=inputs[6],
@@ -84,129 +88,34 @@ def test_public_gdn_warpdrive_packed_forward_and_six_gradients(final_state_only:
         impl="fused",
     )
     assert actual[1] is not None
-    for name, actual_tensor, high_tensor, low_tensor in zip(
-        ("output", "state"), actual, high, low, strict=True
-    ):
-        assert_matches_low_precision_reference(
-            actual_tensor,
-            high_tensor,
-            low_tensor,
-            name,
-            source_dtype=inputs[0].dtype,
-        )
-
     torch.manual_seed(311)
-    cotangents = (torch.randn_like(actual[0]), torch.randn_like(actual[1]))
+    d_output, d_final = torch.randn_like(actual[0]), torch.randn_like(actual[1])
     if final_state_only:
-        cotangents[0].zero_()
-        actual_gradients = torch.autograd.grad(actual[1], inputs[:6], cotangents[1])
+        d_output.zero_()
+        actual_gradients = torch.autograd.grad(actual[1], inputs[:6], d_final)
     else:
-        actual_gradients = torch.autograd.grad(actual, inputs[:6], cotangents)
-    low_targets = tuple(tensor.detach().float().requires_grad_() for tensor in inputs[:6])
-    high_targets = tuple(tensor.detach().double().requires_grad_() for tensor in inputs[:6])
-    low_result = chunk_gdn(
-        *low_targets,
-        cu_seqlens=inputs[6],
-        output_final_state=True,
-        impl="reference",
+        actual_gradients = torch.autograd.grad(actual, inputs[:6], (d_output, d_final))
+    _check_forward_and_vjp(
+        inputs[:6], actual, actual_gradients, d_output, d_final_state=d_final, cu_seqlens=inputs[6]
     )
-    high_result = chunk_gdn(
-        *high_targets,
-        cu_seqlens=inputs[6],
-        output_final_state=True,
-        impl="reference",
-    )
-    low_gradients = torch.autograd.grad(
-        low_result,
-        low_targets,
-        tuple(cotangent.float() for cotangent in cotangents),
-    )
-    high_gradients = torch.autograd.grad(
-        high_result,
-        high_targets,
-        tuple(cotangent.double() for cotangent in cotangents),
-    )
-    for name, actual_gradient, high_gradient, low_gradient in zip(
-        ("dq", "dk", "dv", "dgate", "dbeta", "dstate"),
-        actual_gradients,
-        high_gradients,
-        low_gradients,
-        strict=True,
-    ):
-        assert_matches_low_precision_reference(
-            actual_gradient,
-            high_gradient,
-            low_gradient,
-            name,
-            source_dtype=inputs[0].dtype,
-        )
 
 
-def test_public_gdn_warpdrive_grouped_h4_h12_forward_backward() -> None:
-    """A non-power-of-two Q/K sharing group must reduce gradients correctly."""
+@pytest.mark.parametrize(
+    ("tokens", "key_heads", "value_heads", "scale", "seed"),
+    [(65, 4, 12, None, 310), (64, 64, 64, 0.125, 312)],
+    ids=["h4-h12-group-of-three", "h64-custom-scale"],
+)
+def test_public_gdn_warpdrive_head_groups_and_scale(
+    tokens, key_heads, value_heads, scale, seed
+) -> None:
+    """Non-power-of-two sharing groups and the production head count must preserve the VJP."""
     inputs = make_gdn_test_inputs(
-        (65,), key_heads=4, value_heads=12, dtype=torch.bfloat16, requires_grad=True, seed=310
-    )
-    actual = chunk_gdn(*inputs[:5], impl="fused")[0]
-    low_targets = tuple(tensor.detach().float().requires_grad_() for tensor in inputs[:5])
-    high_targets = tuple(tensor.detach().double().requires_grad_() for tensor in inputs[:5])
-    low = chunk_gdn(*low_targets, impl="reference")[0]
-    high = chunk_gdn(*high_targets, impl="reference")[0]
-    assert_matches_low_precision_reference(
-        actual, high, low, "H4/H12 output", source_dtype=inputs[0].dtype
-    )
-    d_output = torch.randn_like(actual)
-    actual_gradients = torch.autograd.grad(actual, inputs[:5], d_output)
-    low_gradients = torch.autograd.grad(low, low_targets, d_output.float())
-    high_gradients = torch.autograd.grad(high, high_targets, d_output.double())
-    for name, actual_gradient, high_gradient, low_gradient in zip(
-        ("dq", "dk", "dv", "dgate", "dbeta"),
-        actual_gradients,
-        high_gradients,
-        low_gradients,
-        strict=True,
-    ):
-        assert_matches_low_precision_reference(
-            actual_gradient,
-            high_gradient,
-            low_gradient,
-            f"H4/H12 {name}",
-            source_dtype=inputs[0].dtype,
-        )
-
-
-def test_public_gdn_warpdrive_h64_custom_scale_forward_backward() -> None:
-    """Production head count and a non-default scale must match the eager oracle."""
-    inputs = make_gdn_test_inputs(
-        (64,), key_heads=64, value_heads=64, dtype=torch.bfloat16, requires_grad=True, seed=312
-    )
-    scale = 0.125
-    actual = chunk_gdn(*inputs[:5], scale=scale, impl="fused")[0]
-    low_targets = tuple(tensor.detach().float().requires_grad_() for tensor in inputs[:5])
-    high_targets = tuple(tensor.detach().double().requires_grad_() for tensor in inputs[:5])
-    low = chunk_gdn(*low_targets, scale=scale, impl="reference")[0]
-    high = chunk_gdn(*high_targets, scale=scale, impl="reference")[0]
-    assert_matches_low_precision_reference(
-        actual, high, low, "H64 custom-scale output", source_dtype=inputs[0].dtype
-    )
-    d_output = torch.randn_like(actual)
-    actual_gradients = torch.autograd.grad(actual, inputs[:5], d_output)
-    low_gradients = torch.autograd.grad(low, low_targets, d_output.float())
-    high_gradients = torch.autograd.grad(high, high_targets, d_output.double())
-    for name, actual_gradient, high_gradient, low_gradient in zip(
-        ("dq", "dk", "dv", "dgate", "dbeta"),
-        actual_gradients,
-        high_gradients,
-        low_gradients,
-        strict=True,
-    ):
-        assert_matches_low_precision_reference(
-            actual_gradient,
-            high_gradient,
-            low_gradient,
-            f"H64 custom-scale {name}",
-            source_dtype=inputs[0].dtype,
-        )
+        tokens, key_heads=key_heads, value_heads=value_heads, requires_grad=True, seed=seed
+    )[:5]
+    output, _ = chunk_gdn(*inputs, scale=scale, impl="fused")
+    d_output = torch.randn_like(output)
+    gradients = torch.autograd.grad(output, inputs, d_output)
+    _check_forward_and_vjp(inputs, (output,), gradients, d_output, scale=scale)
 
 
 @pytest.mark.parametrize("permuted", [False, True], ids=["compact", "batch-token-permuted"])
@@ -438,39 +347,11 @@ def test_public_gdn_warpdrive_casts_low_precision_gate_and_beta_with_gradients()
     quantized = tuple(
         tensor.detach().to(torch.bfloat16).requires_grad_() for tensor in (q, k, value, gate, beta)
     )
-    actual_inputs = clone_kda_inputs(quantized)
-    source_inputs = clone_kda_inputs(quantized)
-    high_inputs = clone_kda_inputs(quantized, dtype=torch.float64)
-    actual_output = chunk_gdn(*actual_inputs, impl="fused")[0]
-    source_output = chunk_gdn(*source_inputs, impl="reference")[0]
-    high_output = chunk_gdn(*high_inputs, impl="reference")[0]
-    d_output = torch.randn_like(actual_output)
-    actual_gradients = torch.autograd.grad(actual_output, actual_inputs, d_output)
-    source_gradients = torch.autograd.grad(source_output, source_inputs, d_output)
-    high_gradients = torch.autograd.grad(high_output, high_inputs, d_output.double())
-
-    assert_matches_low_precision_reference(
-        actual_output,
-        high_output,
-        source_output,
-        "low-precision gate output",
-        source_dtype=torch.bfloat16,
-    )
-    for name, actual, high, source in zip(
-        ("dq", "dk", "dv", "dgate", "dbeta"),
-        actual_gradients,
-        high_gradients,
-        source_gradients,
-        strict=True,
-    ):
-        assert actual.dtype == torch.bfloat16
-        assert_matches_low_precision_reference(
-            actual,
-            high,
-            source,
-            f"low-precision gate {name}",
-            source_dtype=torch.bfloat16,
-        )
+    output, _ = chunk_gdn(*quantized, impl="fused")
+    d_output = torch.randn_like(output)
+    gradients = torch.autograd.grad(output, quantized, d_output)
+    assert all(grad.dtype == torch.bfloat16 for grad in gradients)
+    _check_forward_and_vjp(quantized, (output,), gradients, d_output, source_precision=None)
 
 
 def test_public_gdn_warpdrive_broadcast_gate_and_beta_backward() -> None:
@@ -940,7 +821,6 @@ def test_gdn_wd_token_count_across_scan_buckets_reuses_uncut_compiles(
 
     for fn in compile_fns:
         fn.cache_clear()
-    before = [fn.cache_info() for fn in compile_fns]
     for lengths in lengths_by_total:
         q, k, value, gate, beta, state, cu_seqlens = make_gdn_test_inputs(
             lengths, key_heads=2, value_heads=2, seed=715
@@ -960,13 +840,10 @@ def test_gdn_wd_token_count_across_scan_buckets_reuses_uncut_compiles(
             results.append((*outputs, *torch.autograd.grad(outputs, inputs, cotangents)))
         for actual, expected in zip(results[1], results[0], strict=True):
             torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
-    after = [fn.cache_info() for fn in compile_fns]
-    launches = [
-        a.hits + a.misses - (b.hits + b.misses) for a, b in zip(after, before, strict=True)
-    ]
-    assert launches == [len(lengths_by_total)] * len(compile_fns)
-    # One specialization per host serves all three token buckets.
-    assert [a.currsize - b.currsize for a, b in zip(after, before, strict=True)] == [1, 1]
+    for fn in compile_fns:
+        info = fn.cache_info()
+        assert info.currsize == 1, info
+        assert info.hits + info.misses == len(lengths_by_total), info
 
 
 @pytest.mark.parametrize(
