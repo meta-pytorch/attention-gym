@@ -59,43 +59,47 @@ def _decode_launch_config(
     state_dtype: torch.dtype,
     capability: tuple[int, int],
     gate_kind: GateKind,
-) -> tuple[int, int, bool]:
-    """Select the value tile, warp count and whether Q is read after the state store."""
+    *,
+    supports_maxnreg: bool,
+) -> tuple[int, int, bool, int | None]:
+    """Select (value tile, warps, late query, register cap) for one-token decode."""
     if value_dim <= 32:
-        return min(triton.next_power_of_2(value_dim), 8), 4, False
+        return min(triton.next_power_of_2(value_dim), 8), 4, False, None
 
     measured_shape = qkv_dtype is torch.bfloat16 and key_dim == value_dim == 128
+    tuned_major = capability[0] if measured_shape else None
     sequence_heads = batch * heads
-    if measured_shape and capability[0] == 10:
+    if tuned_major == 10:
         # GB200: BV8 wins up to 1024 sequence-heads and for these smaller GDN head counts.
         if sequence_heads <= 1024 or (
             gate_kind is GateKind.SCALAR and heads in (2, 4, 8, 16) and batch <= 256
         ):
             if sequence_heads <= 32:
-                return 8, 4, False
+                return 8, 4, False, None
             if sequence_heads <= 128:
-                return 8, 2, False
-            return 8, 1, False
-        # GB300: delaying Q helps the large BF16 GDN tile but can slow down smaller tiles.
-        late_query = (
-            capability == (10, 3)
-            and gate_kind is GateKind.SCALAR
-            and state_dtype is torch.bfloat16
-        )
-        return 16, 1, late_query
+                return 8, 2, False, None
+            return 8, 1, False, None
+        if state_dtype is torch.bfloat16 and capability in ((10, 0), (10, 3)):
+            if gate_kind is GateKind.SCALAR:
+                # Delaying Q on this large GDN tile was measured on GB300 only.
+                return 16, 1, capability == (10, 3), None
+            # B200 benefits even when the uncapped KDA binary already uses 128 registers.
+            if supports_maxnreg:
+                return 16, 1, False, 128
+        return 16, 1, False, None
 
-    if measured_shape and capability[0] == 9 and gate_kind is GateKind.SCALAR:
+    if tuned_major == 9 and gate_kind is GateKind.SCALAR:
         # The H100 scalar-gate crossover is between 96 and 104 sequence-heads.
         block_v = 8 if sequence_heads < 104 else 16
         num_warps = 2 if sequence_heads <= 8 else 1
-    elif measured_shape and capability[0] == 9 and gate_kind is GateKind.VECTOR:
+    elif tuned_major == 9 and gate_kind is GateKind.VECTOR:
         # Vector gates move the H100 crossover between 224 and 232 sequence-heads.
         block_v = 8 if sequence_heads < 232 else 16
         num_warps = 1
     else:
         block_v = 16
         num_warps = 2 if sequence_heads <= 8 else 1
-    return min(triton.next_power_of_2(value_dim), block_v), num_warps, False
+    return min(triton.next_power_of_2(value_dim), block_v), num_warps, False, None
 
 
 # Use a flat 1D grid of B * H * ceil(V / BV) programs. Each program owns one
@@ -274,7 +278,7 @@ def launch_recurrent_delta_rule_decode(
     heads, value_dim, key_dim = state_cache.shape[1:]
     assert key_heads > 0 and heads % key_heads == 0
     device = get_device_properties(packed_qkv.device)
-    block_v, num_warps, late_query = _decode_launch_config(
+    block_v, num_warps, late_query, maxnreg = _decode_launch_config(
         batch,
         heads,
         key_dim,
@@ -283,6 +287,7 @@ def launch_recurrent_delta_rule_decode(
         state_cache.dtype,
         (device.major, device.minor),
         gate_kind,
+        supports_maxnreg=torch.version.hip is None,
     )
     grid = (triton.cdiv(value_dim, block_v) * batch * heads,)
     _recurrent_delta_rule_decode_kernel[grid](
@@ -312,6 +317,7 @@ def launch_recurrent_delta_rule_decode(
         USE_HAS_INITIAL_STATE=has_initial_state is not None,
         LATE_QUERY=late_query,
         num_warps=num_warps,
+        **({"maxnreg": maxnreg} if maxnreg is not None else {}),
     )
 
 
