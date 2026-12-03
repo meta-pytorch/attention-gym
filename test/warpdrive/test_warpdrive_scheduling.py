@@ -12,6 +12,7 @@ pytest.importorskip("cutlass.cute")
 import cutlass
 from cuda.bindings import driver as cuda
 from cutlass import Int32, cute
+from kernel_ptx import compile_ptx
 
 from attn_gym.testing.warpdrive import INVALID_LAUNCH
 from attn_gym.warpdrive import (
@@ -33,7 +34,6 @@ from attn_gym.warpdrive import (
 )
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
 from attn_gym.warpdrive.examples.persistent_gemm import PersistentGemm, compile_persistent_gemm
-from attn_gym.warpdrive.ptx_check import capture_ptx, read_ptx
 from attn_gym.warpdrive.scheduling import tile_grid_dims
 
 SCHEDULES = {
@@ -733,20 +733,6 @@ def _count_items(fn, ws, space, max_ctas):
     return count.tolist()
 
 
-def _check_valid_launch(op, fn, ws):
-    """30 items over a capped grid (persistent units run several each): every role in every
-    CTA of a unit counts each kept item, and the atomic counter is zeroed again."""
-    space = (5, 3, 2)
-    mapping = op.work.mapping
-    kept = sum(
-        not mapping.skips or mapping.kept(item)
-        for item in itertools.product(*(range(e) for e in space))
-    )
-    want = kept * op.cluster.size
-    assert _count_items(fn, ws, space, 4) == [want, want]
-    assert ws[:2].tolist() == [0, 0]
-
-
 OVERFLOWING_SPACES = [
     (65537, 65537, 1),  # 2**32 + 131073 items wrap to 131073 in Int32
     (2**17, 65535, 1),  # n and l fit gridDim.y/z, so OneShot selects the tile grid
@@ -755,14 +741,12 @@ OVERFLOWING_SPACES = [
 ]
 
 
-@pytest.mark.parametrize("case, cluster", COUNT_RUNS)
-def test_empty_and_overflowing_spaces(requires_blackwell, case, cluster):
+def check_space_bounds(schedule, mapping, cluster):
     """Empty and negative spaces launch one idle unit and leave the atomic counter zeroed.
 
     Reject item counts, grids, and persistent terminal indices past Int32 without partial
     or wrapped coverage. Empty and rejected launches must not affect later valid launches.
     """
-    schedule, mapping = COUNT_CASES[case]
     op = CountToy(schedule, mapping, cluster)
     fn = compile_count_toy(op)
     ws, _ = op.work.launch_args("cuda")
@@ -778,7 +762,19 @@ def test_empty_and_overflowing_spaces(requires_blackwell, case, cluster):
     for space in spaces:
         with pytest.raises(Exception, match=INVALID_LAUNCH):
             _count_items(fn, ws, space, 148)
-    _check_valid_launch(op, fn, ws)
+    # A later valid launch counts each kept tile in every CTA of its unit.
+    space = (5, 3, 2)
+    kept = sum(
+        not mapping.skips or mapping.kept(item)
+        for item in itertools.product(*(range(e) for e in space))
+    )
+    assert _count_items(fn, ws, space, 4) == [kept * cluster.size] * 2
+    assert ws[:2].tolist() == [0, 0]
+
+
+@pytest.mark.parametrize("case, cluster", COUNT_RUNS)
+def test_empty_and_overflowing_spaces(requires_blackwell, case, cluster):
+    check_space_bounds(*COUNT_CASES[case], cluster)
 
 
 def test_concurrent_launches_use_one_workspace_per_stream(requires_blackwell):
@@ -997,10 +993,7 @@ def check_gemm(schedule, m, n, k, *, max_ctas=None, mapping=None, cluster=None, 
 def test_clc_coordinate_query_is_guarded(requires_blackwell, tmp_path, cluster):
     """PTX forbids executing get_first_ctaid on a failed cancel, even if its result is unused."""
     op = PersistentGemm(schedule=ClusterLaunchControl(), cluster=cluster)
-    with capture_ptx(tmp_path) as out:
-        compile_persistent_gemm.__wrapped__(op)
-    (artifact,) = out.glob("*.ptx")
-    ptx = read_ptx(artifact)
+    ptx = compile_ptx(tmp_path, compile_persistent_gemm, op)
     query = r"clusterlaunchcontrol\.query_cancel\."
     # Both queries must consume the same opaque response, with its success predicate on the
     # coordinate instruction itself. A later selp on the returned coordinate is too late.
