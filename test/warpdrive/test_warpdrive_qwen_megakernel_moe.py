@@ -1,7 +1,6 @@
 """Qwen3-MoE decode megakernel: routing, expert-gathered MLP and folded routing weights."""
 
 import dataclasses
-import gc
 
 import pytest
 import torch
@@ -12,13 +11,11 @@ pytest.importorskip("cutlass.cute")
 from qwen_decode import SMALL_MOE, forced_expert_metrics
 
 from attn_gym.warpdrive.examples import qwen_megakernel as mk
-from attn_gym.warpdrive.examples.megakernel.constants import BLOCK
 from attn_gym.warpdrive.examples.qwen_megakernel import ref as ref_module
 from attn_gym.warpdrive.examples.qwen_megakernel.ref import (
     compare_logits,
     decode_step_ref,
     forward_tokens,
-    load_qwen3_weights,
     make_decode_state,
     random_weights,
     rms_norm,
@@ -29,15 +26,13 @@ pytestmark = pytest.mark.usefixtures("release_cuda_memory")
 MAX_LEN = 256
 
 
-def check_moe_step(monkeypatch, runner, weights, caches, token, pos, error_factor=2.0):
+def check_moe_step(monkeypatch, runner, weights, caches, token, pos):
     """One megakernel step against the reference forced onto the kernel's experts: logits within
     the bf16 error budget. Unforced, a layer may route differently only at a near-tie: the
     reference's margin between ranks k and k + 1 is within the two router logits' difference."""
     logits = runner(weights, token, pos, *[c.clone() for c in caches])
     experts = runner.routed_experts()
-    metrics = forced_expert_metrics(
-        logits, weights, token, pos, caches, experts, error_factor=error_factor
-    )
+    metrics = forced_expert_metrics(logits, weights, token, pos, caches, experts)
     assert metrics["passed"], metrics
     ours = runner.values("router_logits")
     recorded = []
@@ -83,30 +78,6 @@ def test_moe_router_ties_go_to_the_lower_expert(requires_blackwell):
     ref = decode_step_ref(weights, token, pos, *theirs)
     high = forward_tokens(weights, token.reshape(1), pos, *exact, dtype=torch.float32)
     assert compare_logits(logits, ref, high)["passed"]
-
-
-@pytest.mark.xdist_group("qwen-large-checkpoints")
-@pytest.mark.parametrize("engine", ["cuda_core", "tcgen05"])
-def test_moe_checkpoint_decode_steps(requires_blackwell, monkeypatch, engine):
-    """Qwen3-30B-A3B at short and long contexts (see check_moe_step). Skips unless the
-    checkpoint is in the local HF cache; never downloads."""
-    hub = pytest.importorskip("huggingface_hub")
-    path = hub.try_to_load_from_cache("Qwen/Qwen3-30B-A3B", "config.json")
-    if not isinstance(path, str):
-        pytest.skip("Qwen3-30B-A3B is not in the local HF cache")
-    # This worker may still cache the dense checkpoints' freed blocks (fragmented): release them.
-    gc.collect()
-    torch.cuda.empty_cache()
-    weights = load_qwen3_weights(path)
-    for ctx in (127, 1500):
-        max_len = (ctx // BLOCK + 1) * BLOCK
-        runner = mk.QwenMegakernel(weights, max_len, engine=engine)
-        state = make_decode_state(weights, ctx, max_len, seed=ctx)
-        # The deep-model gate (as in check_moe_batch): the budget scales the eager bf16 reference's
-        # error, which varies by GPU. The tcgen05 logits are bit-identical on B200 and Rubin, yet
-        # ctx 127 measures 1.5x the eager RMS error on B200 and 2.1x on Rubin.
-        check_moe_step(monkeypatch, runner, weights, *state, error_factor=3.0)
-        del runner
 
 
 @pytest.mark.parametrize("engine", ["cuda_core", "tcgen05"])

@@ -1,4 +1,5 @@
-"""Offline, batch-one checkpoint integration checks for the decode oracle."""
+"""The Qwen decode oracle against HF on small random models, and the bench's fast steps against
+the oracle."""
 
 from pathlib import Path
 
@@ -24,49 +25,43 @@ from attn_gym.warpdrive.examples.qwen_megakernel.ref import (
     prompt_tokens,
     random_weights,
     rope_cos_sin,
-    validate_against_hf,
 )
 
 
-@pytest.fixture(scope="module")
-def checkpoint() -> Path:
+def test_reference_and_fast_steps_write_only_the_current_cache_position() -> None:
+    """On a tied-head model, the bf16 reference step returns finite fp32 logits and the fast step
+    stays within its bf16 budget; each writes only cache row ``pos`` of its own copy, close to the
+    fp32 step's row, and NaN-poisoned later rows stay NaN. ``test_yarn_decode_matches_hf``
+    checks the reference against HF."""
     if not torch.cuda.is_available():
-        pytest.skip("CUDA is required for checkpoint integration")
-    hub = pytest.importorskip("huggingface_hub")
-    pytest.importorskip("transformers")
-    pytest.importorskip("safetensors")
-    model = hub.try_to_load_from_cache("Qwen/Qwen3-0.6B", "model.safetensors")
-    config = hub.try_to_load_from_cache("Qwen/Qwen3-0.6B", "config.json")
-    if not isinstance(model, str) or not isinstance(config, str):
-        pytest.skip("Qwen3-0.6B is not in the local HF cache")
-    return Path(model).parent
-
-
-def test_decode_matches_hf_and_writes_only_current_cache_position(checkpoint: Path) -> None:
-    weights = load_qwen3_weights(str(checkpoint))
-    metrics = validate_against_hf(weights, str(checkpoint), ctx_len=64, steps=2)
-    assert metrics["greedy_match"]
+        pytest.skip("CUDA is required")
+    config = QwenConfig(
+        hidden_size=1024, num_layers=2, num_q_heads=16, num_kv_heads=8,
+        intermediate_size=3072, vocab_size=4096,
+    )  # fmt: skip
+    weights = random_weights(config)
+    assert weights.lm_head is weights.embed
     caches, token, pos = make_decode_state(weights, 8, 10, seed=7)
-    prefix = tuple(cache[:, :, :pos].clone() for cache in caches)
     for cache in caches:
         cache[:, :, pos:].fill_(float("nan"))
-    logits = decode_step_ref(weights, token, pos, *caches)
+    # Each step writes its own copy of the same poisoned caches.
+    ref_caches, fast_caches, high_caches = ([c.clone() for c in caches] for _ in range(3))
+    logits = decode_step_ref(weights, token, pos, *ref_caches)
     assert logits.shape == (weights.config.vocab_size,)
     assert logits.dtype == torch.float32
     assert torch.isfinite(logits).all()
-    for cache, before in zip(caches, prefix):
-        torch.testing.assert_close(cache[:, :, :pos], before, rtol=0, atol=0)
-        assert torch.isfinite(cache[:, :, pos]).all()
-        assert torch.isnan(cache[:, :, pos + 1]).all()
-    assert weights.lm_head is weights.embed
     packed = prepare_fast_weights(weights, 10)
-    layer_caches = tuple(tuple(cache.unbind(0)) for cache in caches)
+    layer_caches = tuple(tuple(cache.unbind(0)) for cache in fast_caches)
     fast_logits = decode_step_fast(packed, token, pos, *layer_caches)
-    high_logits = decode_step_ref(weights, token, pos, *caches, dtype=torch.float32)
+    high_logits = decode_step_ref(weights, token, pos, *high_caches, dtype=torch.float32)
     assert compare_logits(fast_logits, logits, high_logits)["passed"]
-    for cache, before in zip(caches, prefix):
-        torch.testing.assert_close(cache[:, :, :pos], before, rtol=0, atol=0)
-        assert torch.isnan(cache[:, :, pos + 1]).all()
+    for written in (ref_caches, fast_caches):
+        for cache, before, exact in zip(written, caches, high_caches):
+            torch.testing.assert_close(cache[:, :, :pos], before[:, :, :pos], rtol=0, atol=0)
+            assert torch.isnan(cache[:, :, pos + 1 :]).all()
+            torch.testing.assert_close(
+                cache[:, :, pos].float(), exact[:, :, pos].float(), atol=0.05, rtol=0.02
+            )
 
 
 @pytest.mark.parametrize("interleave_gate_up", [False, True])

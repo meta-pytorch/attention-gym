@@ -22,8 +22,10 @@ warpdrive layer feature does not.
 - Reserve GPUs with `gpu-run` and bound every launch with a process timeout:
   `gpu-run --timeout 120 auto -- timeout --signal=TERM --kill-after=5s <N>s ...`. A timeout
   is a hang to diagnose, not a slow run.
-- Real checkpoints come from the local Hugging Face cache; tests skip without them, so also
-  build a tiny random model that the CPU and GPU tests always run.
+- Real checkpoints come from the local Hugging Face cache. The suite checks model output on
+  tiny random models only, which the CPU and GPU tests always run; its few checkpoint-backed
+  tests (skipped without the cache) compare kernels or kernel configurations, not model output.
+  Run the real-checkpoint gates below (short real prompts, a chat reply) by hand.
 
 ## The ladder
 

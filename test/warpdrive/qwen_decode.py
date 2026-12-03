@@ -23,8 +23,6 @@ def forced_expert_metrics(
     pos: int,
     caches: tuple[torch.Tensor, torch.Tensor],
     experts: torch.Tensor,
-    *,
-    error_factor: float = 2.0,
 ) -> dict[str, float | bool]:
     """Compare logits independent of near-ties in the router. Both reference steps take the
     launch's experts and start with the same K/V prefix; neither writes into the caller's cache."""
@@ -35,6 +33,4 @@ def forced_expert_metrics(
             weights, token, pos, k.clone(), v.clone(), dtype=dtype, experts=experts
         )
 
-    return compare_logits(
-        logits, reference(torch.bfloat16), reference(torch.float32), error_factor=error_factor
-    )
+    return compare_logits(logits, reference(torch.bfloat16), reference(torch.float32))

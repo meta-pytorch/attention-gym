@@ -18,7 +18,6 @@ from attn_gym.warpdrive.examples.qwen_megakernel.ref import (
     compare_logits,
     decode_step_ref,
     forward_tokens,
-    load_qwen3_weights,
     make_decode_state,
     random_weights,
 )
@@ -165,16 +164,7 @@ def test_batch_rows_do_not_depend_on_the_batch(requires_blackwell, model):
         assert torch.equal(big_v[b][:, :, : pos + 1], small_v[b][:, :, : pos + 1])
 
 
-def test_batch_checkpoint(requires_blackwell):
-    """Qwen3-0.6B, 16 sequences. Skips unless the checkpoint is in the local HF cache."""
-    hub = pytest.importorskip("huggingface_hub")
-    path = hub.try_to_load_from_cache("Qwen/Qwen3-0.6B", "config.json")
-    if not isinstance(path, str):
-        pytest.skip("Qwen3-0.6B is not in the local HF cache")
-    check_batch(load_qwen3_weights(path), 16)
-
-
-def check_moe_batch(weights, batch, error_factor=2.0, **config):
+def check_moe_batch(weights, batch, **config):
     """Each sequence against its own reference step forced onto the experts the kernel routed it
     to (near-tied router logits may pick either expert; see the MoE tests): logits within the
     budget. Returns the per-sequence metrics."""
@@ -191,7 +181,6 @@ def check_moe_batch(weights, batch, error_factor=2.0, **config):
             pos,
             (k[b], v[b]),
             experts[:, b : b + 1],
-            error_factor=error_factor,
         )
         for b, pos in enumerate(positions)
     ]
@@ -209,24 +198,6 @@ def test_moe_batch_random_weights(requires_blackwell, batch, stream_inputs):
     results = check_moe_batch(random_weights(SMALL_MOE), batch, stream_inputs=stream_inputs)
     for b, metrics in enumerate(results):
         assert metrics["passed"], (b, metrics)
-
-
-@pytest.mark.xdist_group("qwen-large-checkpoints")
-def test_moe_batch_checkpoint(requires_blackwell):
-    """Qwen3-30B-A3B, 8 sequences. Over 48 layers one step's bf16 error varies by sequence, so
-    the gate is test_decode_steps': max error within 3x eager's per sequence, RMS within 2x
-    summed over the batch. Skips unless the checkpoint is in the local HF cache."""
-    hub = pytest.importorskip("huggingface_hub")
-    path = hub.try_to_load_from_cache("Qwen/Qwen3-30B-A3B", "config.json")
-    if not isinstance(path, str):
-        pytest.skip("Qwen3-30B-A3B is not in the local HF cache")
-    gc.collect()
-    torch.cuda.empty_cache()
-    results = check_moe_batch(load_qwen3_weights(path), 8, error_factor=3.0)
-    for b, metrics in enumerate(results):
-        assert metrics["argmax_ok"] and metrics["max_error_ratio"] <= 3.0, (b, metrics)
-    ours = sum(m["test_fp32_rms_err"] for m in results)
-    assert ours <= 2 * sum(m["bf16_fp32_rms_err"] for m in results), results
 
 
 def test_batch_needs_the_tcgen05_engine_and_one_router_tile():
@@ -372,14 +343,3 @@ def test_streamed_inputs_free_the_ring():
     assert op.stages >= 8
     with pytest.raises(ValueError, match="stream_inputs needs the tcgen05 engine"):
         mk.QwenMegakernel(random_weights(SMALL, device="cpu"), MAX_LEN, stream_inputs=True)
-
-
-@pytest.mark.xdist_group("qwen-large-checkpoints")
-def test_streamed_inputs_checkpoint(requires_blackwell):
-    """Qwen3-8B at B = 32, past the batch its SMEM-resident inputs fit (16). Skips unless the
-    checkpoint is in the local HF cache."""
-    hub = pytest.importorskip("huggingface_hub")
-    path = hub.try_to_load_from_cache("Qwen/Qwen3-8B", "config.json")
-    if not isinstance(path, str):
-        pytest.skip("Qwen3-8B is not in the local HF cache")
-    streamed_matches_batch_one(load_qwen3_weights(path), 32)

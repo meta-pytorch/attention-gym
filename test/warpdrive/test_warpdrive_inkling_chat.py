@@ -6,7 +6,6 @@ from unittest.mock import Mock
 
 import pytest
 import typer
-from inkling_checkpoint import MODEL
 
 from attn_gym.warpdrive.examples.inkling_megakernel import chat
 from attn_gym.warpdrive.examples.inkling_megakernel.chat import (
@@ -19,6 +18,8 @@ from attn_gym.warpdrive.examples.inkling_megakernel.chat import (
     verify_tokens,
 )
 from attn_gym.warpdrive.examples.megakernel.chat import ChatOptions
+
+MODEL = "thinkingmachines/Inkling-2-Mini"
 
 
 @pytest.fixture(scope="module")
