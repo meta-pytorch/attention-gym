@@ -16,6 +16,7 @@ pytest.importorskip("cutlass.cute")
 import cutlass
 from cutlass import cute
 from probe_kernels import probe_kernel
+from protocol_probe import compile_probe
 
 from attn_gym.testing.warpdrive import raises_protocol as _raises_protocol
 from attn_gym.warpdrive import (
@@ -152,17 +153,6 @@ class RetiringProducers(Producers):
         return self.fill(ch, work, 2 if self.join_retires else 3, retire_last=self.join_retires)
 
 
-@jit_cache
-def compile_probe(op):
-    unused = make_fake_compact_tensor(cutlass.Int32, (1,), assumed_align=4)
-    return compile_tvm_ffi(op, unused, cutlass.Int32(1), name="warpdrive_sharing_probe")
-
-
-def epochs(op) -> str:
-    compile_probe(op)
-    return next(line.strip() for line in op.describe().splitlines() if "epochs  " in line)
-
-
 @pytest.mark.parametrize(
     "op, verdict",
     [
@@ -190,7 +180,9 @@ def epochs(op) -> str:
     ],
 )
 def test_round_robin_ownership_verdicts(op, verdict):
-    assert epochs(op).startswith(f"epochs    {verdict}")
+    compile_probe(op)
+    epochs = [line.strip() for line in op.describe().splitlines() if "epochs  " in line]
+    assert len(epochs) == 1 and epochs[0].startswith(f"epochs    {verdict}"), epochs
 
 
 @pytest.mark.parametrize(

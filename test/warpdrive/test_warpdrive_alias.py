@@ -7,7 +7,6 @@ variant runs for correctness.
 
 import math
 import re
-import warnings
 from types import SimpleNamespace
 
 import pytest
@@ -17,6 +16,7 @@ pytest.importorskip("cutlass.cute")
 
 import cutlass
 from cutlass import cute
+from protocol_probe import compile_quietly
 from test_warpdrive_tokens import PreviewOverlap, compile_toy
 
 from attn_gym.testing.warpdrive import alias_section, raises_protocol, status
@@ -35,15 +35,6 @@ from attn_gym.warpdrive import (
     WorkStream,
     role,
 )
-
-
-def compile_quietly(op, compile_fn):
-    """Compile, returning the alias diagnostic's warnings (other warnings pass through)."""
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        fn = compile_fn(op)
-    alias = [str(w.message) for w in caught if "alias diagnostic" in str(w.message)]
-    return fn, alias
 
 
 class AliasRing(PreviewOverlap):

@@ -18,6 +18,7 @@ pytest.importorskip("cutlass.cute")
 import cutlass
 from cutlass import cute
 from probe_kernels import probe_kernel
+from protocol_probe import compile_probe
 
 from attn_gym.testing.warpdrive import alias_section, status
 from attn_gym.testing.warpdrive import raises_protocol as _raises_protocol
@@ -294,17 +295,6 @@ class RotatingProducers(OwnershipProbe):
         return self.take(ch, work, "tap", True)
 
 
-@jit_cache
-def compile_ownership(op):
-    unused = make_fake_compact_tensor(cutlass.Int32, (1,), assumed_align=4)
-    return compile_tvm_ffi(op, unused, cutlass.Int32(1), name="warpdrive_named_rr_ownership")
-
-
-def _epochs_line(op) -> str:
-    compile_ownership(op)
-    return next(line.strip() for line in op.describe().splitlines() if "epochs  " in line)
-
-
 @pytest.mark.parametrize(
     "probe, trips",
     [
@@ -318,7 +308,9 @@ def _epochs_line(op) -> str:
     ids=["consumers", "consumers_odd", "producers", "producers_odd"],
 )
 def test_static_mixed_ownership_is_verified(probe, trips):
-    assert _epochs_line(probe(trips)).startswith("epochs    verified"), probe(trips).describe()
+    op = probe(trips)
+    compile_probe(op)
+    assert op.checks().channels["ch"].epochs == "verified", op.describe()
 
 
 @pytest.mark.parametrize(
@@ -338,13 +330,14 @@ def test_static_mixed_ownership_is_verified(probe, trips):
     ids=["joiner_short", "joiner_absent", "member_short", "order", "producer_joiner", "p_order"],
 )
 def test_static_mixed_ownership_errors(probe, trips):
-    _raises_protocol("channel ch", lambda: compile_ownership(probe(trips)))
+    _raises_protocol("channel ch", lambda: compile_probe(probe(trips)))
 
 
 @pytest.mark.parametrize("dynamic", ["load", "tap"])
 def test_dynamic_mixed_ownership_is_unverified(dynamic):
     op = RotatingConsumers({"end": 4, "regmma": 2, "load": 2, "tap": 4}, dynamic=dynamic)
-    assert _epochs_line(op).startswith("epochs    unverified")
+    compile_probe(op)
+    assert op.checks().channels["ch"].epochs == "unverified", op.describe()
 
 
 # A CUDA round trip: src -> a (rotating consumers, joined by tap) -> b (rotating producers,
@@ -503,12 +496,6 @@ class AccessModel(WarpSpecialized):
         self.kernel(n).launch(grid=(1, 1, 1), block=(self.num_threads, 1, 1), stream=stream)
 
 
-@jit_cache
-def compile_access(op):
-    unused = make_fake_compact_tensor(cutlass.Int32, (1,), assumed_align=4)
-    return compile_tvm_ffi(op, unused, cutlass.Int32(1), name="warpdrive_named_rr_access")
-
-
 class RotatingWriters(AccessModel):
     """Rotating consumers ``regmma`` (writes X) and ``load`` (writes Y) hold different
     stages, so they never overlap. A joiner ``tap`` holds every stage; ``tap_writes`` makes
@@ -584,7 +571,7 @@ def test_rotating_stage_footprints(tap_writes, layout, expected):
         op = op.with_settings(alias_check="strict")
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        compile_access(op)
+        compile_probe(op)
     assert status(op, "Y ~ X") == expected, alias_section(op)
 
 
@@ -652,7 +639,7 @@ def test_proxy_fence_follows_the_reader_of_each_stage(w0_fenced, expected):
     op = RotatingFence(w0_fenced)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        compile_access(op)
+        compile_probe(op)
     text = op.describe()
     assert op.checks().fences[("a", "commit_fence")] == expected, text
     missing = [line for line in text.splitlines() if "missing smem_async" in line]

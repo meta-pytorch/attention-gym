@@ -17,6 +17,7 @@ pytest.importorskip("cutlass.cute")
 import cutlass
 from cutlass import cute
 from probe_kernels import probe_kernel
+from protocol_probe import compile_probe
 
 from attn_gym.testing.warpdrive import alias_section, status
 from attn_gym.testing.warpdrive import raises_protocol as _raises_protocol
@@ -417,15 +418,8 @@ class PerItem(WarpSpecialized):
         self.kernel(bound).launch(**self.launch_config(bound), stream=stream)
 
 
-@jit_cache
-def compile_items(op):
-    unused = make_fake_compact_tensor(cutlass.Int32, (1,), assumed_align=4)
-    name = f"warpdrive_exclusive_items_{op.mode}_{op.work.get_key()}"
-    return compile_tvm_ffi(op, unused, cutlass.Int32(1), name=name)
-
-
 def _compile(op):
-    return compile_items(op) if isinstance(op, PerItem) else compile_toy(op)
+    return compile_probe(op) if isinstance(op, PerItem) else compile_toy(op)
 
 
 @pytest.mark.parametrize(
@@ -745,14 +739,6 @@ class AliasModel(WarpSpecialized):
         self.kernel(n).launch(grid=(1, 1, 1), block=(self.num_threads, 1, 1), stream=stream)
 
 
-@jit_cache
-def compile_model(op):
-    unused = make_fake_compact_tensor(cutlass.Int32, (1,), assumed_align=4)
-    return compile_tvm_ffi(
-        op, unused, cutlass.Int32(1), name=f"warpdrive_exclusive_alias_{op.mode}"
-    )
-
-
 @pytest.mark.parametrize(
     "mode, expected", [("join", "no hazard found"), ("exclusive", "unverified")]
 )
@@ -760,7 +746,7 @@ def test_alias_through_an_exclusive_ring_is_unverified(mode, expected):
     op = AliasModel(mode)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        compile_model(op)
+        compile_probe(op)
     assert status(op, "P ~ S") == expected
     if mode == "exclusive":
         assert "kv: exclusive ring, epoch owners follow runtime skips" in alias_section(op)
