@@ -18,9 +18,9 @@ pytestmark = pytest.mark.skipif(
 
 
 @pytest.mark.parametrize(
-    ("value_dim", "sequence_heads", "tuned_major", "gate_kind", "expected"),
+    ("value_dim", "sequence_heads", "major", "gate_kind", "expected"),
     [
-        (32, 128, None, GateKind.SCALAR, (8, 4)),
+        (32, 128, 8, GateKind.SCALAR, (8, 4)),
         (128, 8, 9, GateKind.SCALAR, (8, 2)),
         (128, 96, 9, GateKind.SCALAR, (8, 1)),
         (128, 104, 9, GateKind.SCALAR, (16, 1)),
@@ -30,17 +30,49 @@ pytestmark = pytest.mark.skipif(
         (128, 34, 10, GateKind.SCALAR, (8, 2)),
         (128, 128, 10, GateKind.SCALAR, (8, 2)),
         (128, 130, 10, GateKind.SCALAR, (8, 1)),
-        (128, 96, None, GateKind.SCALAR, (16, 1)),
+        (128, 96, 8, GateKind.SCALAR, (16, 1)),
     ],
 )
 def test_decode_launch_config(
     value_dim: int,
     sequence_heads: int,
-    tuned_major: int | None,
+    major: int,
     gate_kind: GateKind,
     expected: tuple[int, int],
 ):
-    assert _decode_launch_config(value_dim, sequence_heads, tuned_major, gate_kind) == expected
+    assert _decode_launch_config(
+        sequence_heads, 1, 128, value_dim, torch.bfloat16, torch.float32, (major, 0), gate_kind
+    ) == (*expected, False)
+
+
+@pytest.mark.parametrize(
+    ("batch", "heads", "minor", "qkv_dtype", "state_dtype", "gate_kind", "expected"),
+    [
+        (32, 32, 3, torch.bfloat16, torch.bfloat16, GateKind.SCALAR, (8, 1, False)),
+        (33, 32, 3, torch.bfloat16, torch.bfloat16, GateKind.SCALAR, (16, 1, True)),
+        (33, 32, 0, torch.bfloat16, torch.bfloat16, GateKind.SCALAR, (16, 1, False)),
+        (33, 32, 3, torch.bfloat16, torch.float32, GateKind.SCALAR, (16, 1, False)),
+        (33, 32, 3, torch.float16, torch.bfloat16, GateKind.SCALAR, (16, 1, False)),
+        (33, 32, 3, torch.bfloat16, torch.bfloat16, GateKind.VECTOR, (16, 1, False)),
+        (256, 8, 3, torch.bfloat16, torch.bfloat16, GateKind.SCALAR, (8, 1, False)),
+        (257, 8, 3, torch.bfloat16, torch.bfloat16, GateKind.SCALAR, (16, 1, True)),
+    ],
+)
+def test_blackwell_late_query_dispatch(
+    batch: int,
+    heads: int,
+    minor: int,
+    qkv_dtype: torch.dtype,
+    state_dtype: torch.dtype,
+    gate_kind: GateKind,
+    expected: tuple[int, int, bool],
+):
+    assert (
+        _decode_launch_config(
+            batch, heads, 128, 128, qkv_dtype, state_dtype, (10, minor), gate_kind
+        )
+        == expected
+    )
 
 
 def make_decode_inputs(
@@ -195,6 +227,83 @@ def test_tuned_decode_schedule_matches_reference(major: int, heads: int):
 
     torch.testing.assert_close(output[0].float(), expected_output, rtol=3e-2, atol=3e-2)
     torch.testing.assert_close(inputs["state_cache"], expected_pool, rtol=1e-5, atol=1e-5)
+
+
+def test_blackwell_bf16_decode_reuses_kernels_across_batches(triton_compiles):
+    if torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("Blackwell-specific decode schedule")
+    inputs = make_decode_inputs(
+        batch=48,
+        heads=32,
+        key_heads=16,
+        key_dim=128,
+        value_dim=128,
+        num_slots=49,
+        dtype=torch.bfloat16,
+        state_dtype=torch.bfloat16,
+    )
+    inputs["state_indices"] = torch.arange(1, 49, device="cuda", dtype=torch.int32)
+    pool = inputs["state_cache"]
+    initial = pool.clone()
+    expected, expected_pool = reference_decode(inputs)
+    for batch in (1, 16, 31, 32, 33, 47, 48):
+        pool.copy_(initial)
+        output = recurrent_gdn_decode(
+            inputs["packed_qkv"][:batch],
+            inputs["raw_gate"][:, :batch],
+            inputs["raw_beta"][:, :batch],
+            inputs["A_log"],
+            inputs["dt_bias"],
+            pool,
+            inputs["state_indices"][:batch],
+        )
+        torch.testing.assert_close(output[0].float(), expected[:batch], rtol=3e-2, atol=3e-2)
+        torch.testing.assert_close(
+            pool[1 : batch + 1], expected_pool[1 : batch + 1], rtol=3e-2, atol=3e-2
+        )
+
+    # One binary for each existing (BV, warps): (8, 4), (8, 1), and (16, 1), not per batch.
+    assert triton_compiles["_recurrent_delta_rule_decode_kernel"] == 3
+
+
+def test_decode_readout_uses_unrounded_state():
+    inputs = make_decode_inputs(
+        batch=33,
+        heads=32,
+        key_heads=16,
+        key_dim=128,
+        value_dim=128,
+        num_slots=3,
+        dtype=torch.bfloat16,
+        state_dtype=torch.bfloat16,
+    )
+    # One fresh slot, all other rows padding. Each head's Q, K and V is the first basis vector.
+    slots = torch.zeros(33, dtype=torch.int32, device="cuda")
+    slots[0] = 1
+    inputs["packed_qkv"][0].zero_()
+    inputs["packed_qkv"][0, ::128] = 1
+    inputs["raw_beta"][:, 0] = 3
+    pool = inputs["state_cache"]
+    expected_pool = pool.clone()
+    expected_pool[1].zero_()
+    expected_pool[1, :, 0, 0] = 0.953125  # BF16(sigmoid(3) / sqrt(1 + 1e-6))
+    pool[1].fill_(float("nan"))
+
+    output = recurrent_gdn_decode(
+        inputs["packed_qkv"],
+        inputs["raw_gate"],
+        inputs["raw_beta"],
+        inputs["A_log"],
+        inputs["dt_bias"],
+        pool,
+        slots,
+        has_initial_state=torch.zeros_like(slots, dtype=torch.bool),
+    )
+    expected = torch.zeros_like(output)
+    # BF16(sigmoid(3) / ((1 + 1e-6) * sqrt(128))); using the rounded cache gives 0.08447265625.
+    expected[0, 0, :, 0] = 0.083984375
+    torch.testing.assert_close(output, expected, rtol=0, atol=0)
+    torch.testing.assert_close(pool, expected_pool, rtol=0, atol=0)
 
 
 def test_decode_padding_and_fresh_slots():

@@ -51,32 +51,51 @@ from attn_gym.linear.types import GateTransform
 
 
 def _decode_launch_config(
+    batch: int,
+    heads: int,
+    key_dim: int,
     value_dim: int,
-    sequence_heads: int,
-    tuned_major: int | None,
+    qkv_dtype: torch.dtype,
+    state_dtype: torch.dtype,
+    capability: tuple[int, int],
     gate_kind: GateKind,
-) -> tuple[int, int]:
-    """Select the value tile and warp count for one-token decode."""
+) -> tuple[int, int, bool]:
+    """Select the value tile, warp count and whether Q is read after the state store."""
     if value_dim <= 32:
-        return min(triton.next_power_of_2(value_dim), 8), 4
-    if tuned_major == 10:
-        if sequence_heads <= 32:
-            return min(triton.next_power_of_2(value_dim), 8), 4
-        if sequence_heads <= 128:
-            return min(triton.next_power_of_2(value_dim), 8), 2
-        return min(triton.next_power_of_2(value_dim), 8), 1
-    if tuned_major == 9 and gate_kind is GateKind.SCALAR:
+        return min(triton.next_power_of_2(value_dim), 8), 4, False
+
+    measured_shape = qkv_dtype is torch.bfloat16 and key_dim == value_dim == 128
+    sequence_heads = batch * heads
+    if measured_shape and capability[0] == 10:
+        # GB200: BV8 wins up to 1024 sequence-heads and for these smaller GDN head counts.
+        if sequence_heads <= 1024 or (
+            gate_kind is GateKind.SCALAR and heads in (2, 4, 8, 16) and batch <= 256
+        ):
+            if sequence_heads <= 32:
+                return 8, 4, False
+            if sequence_heads <= 128:
+                return 8, 2, False
+            return 8, 1, False
+        # GB300: delaying Q helps the large BF16 GDN tile but can slow down smaller tiles.
+        late_query = (
+            capability == (10, 3)
+            and gate_kind is GateKind.SCALAR
+            and state_dtype is torch.bfloat16
+        )
+        return 16, 1, late_query
+
+    if measured_shape and capability[0] == 9 and gate_kind is GateKind.SCALAR:
         # The H100 scalar-gate crossover is between 96 and 104 sequence-heads.
         block_v = 8 if sequence_heads < 104 else 16
         num_warps = 2 if sequence_heads <= 8 else 1
-    elif tuned_major == 9 and gate_kind is GateKind.VECTOR:
+    elif measured_shape and capability[0] == 9 and gate_kind is GateKind.VECTOR:
         # Vector gates move the H100 crossover between 224 and 232 sequence-heads.
         block_v = 8 if sequence_heads < 232 else 16
         num_warps = 1
     else:
         block_v = 16
         num_warps = 2 if sequence_heads <= 8 else 1
-    return min(triton.next_power_of_2(value_dim), block_v), num_warps
+    return min(triton.next_power_of_2(value_dim), block_v), num_warps, False
 
 
 # Use a flat 1D grid of B * H * ceil(V / BV) programs. Each program owns one
@@ -108,6 +127,7 @@ def _recurrent_delta_rule_decode_kernel(
     USE_LOWER_BOUND: tl.constexpr,
     SCALAR_GATE: tl.constexpr,
     USE_HAS_INITIAL_STATE: tl.constexpr,
+    LATE_QUERY: tl.constexpr,
 ):
     pid = tl.program_id(0).to(tl.int64)
     NV = tl.cdiv(V, BV)
@@ -141,14 +161,17 @@ def _recurrent_delta_rule_decode_kernel(
     b_state = tl.load(state_cache + p_state, mask=m_vk & load_initial, other=0.0).to(tl.float32)
 
     p_qkv = packed_qkv + i_n * qkv_token_stride
-    b_q = tl.load(p_qkv + ptr_offset((i_hk, o_k), (K, 1)), mask=m_k, other=0.0).to(tl.float32)
+    p_q = p_qkv + ptr_offset((i_hk, o_k), (K, 1))
+    if not LATE_QUERY:
+        b_q = tl.load(p_q, mask=m_k, other=0.0).to(tl.float32)
     b_k = tl.load(p_qkv + HK * K + ptr_offset((i_hk, o_k), (K, 1)), mask=m_k, other=0.0).to(
         tl.float32
     )
     b_v = tl.load(p_qkv + 2 * HK * K + ptr_offset((i_h, o_v), (V, 1)), mask=m_v, other=0.0).to(
         tl.float32
     )
-    b_q *= tl.rsqrt(tl.sum(b_q * b_q) + 1e-6) * scale
+    if not LATE_QUERY:
+        b_q *= tl.rsqrt(tl.sum(b_q * b_q) + 1e-6) * scale
     b_k *= tl.rsqrt(tl.sum(b_k * b_k) + 1e-6)
 
     if SCALAR_GATE:
@@ -184,9 +207,15 @@ def _recurrent_delta_rule_decode_kernel(
     b_beta = tl.sigmoid(tl.load(raw_beta + i_n * beta_token_stride + i_h).to(tl.float32))
     b_delta *= b_beta
     b_state += b_delta[:, None] * b_k[None, :]
+    if LATE_QUERY:
+        # Store before loading Q so state loads can issue earlier. The readout still uses FP32.
+        tl.store(state_cache + p_state, b_state, mask=m_vk)
+        b_q = tl.load(p_q, mask=m_k, other=0.0).to(tl.float32)
+        b_q *= tl.rsqrt(tl.sum(b_q * b_q) + 1e-6) * scale
     b_o = tl.sum(b_state * b_q[None, :], axis=1)
     tl.store(output + ptr_offset((row, o_v), (V, 1)), b_o.to(output.dtype.element_ty), mask=m_v)
-    tl.store(state_cache + p_state, b_state, mask=m_vk)
+    if not LATE_QUERY:
+        tl.store(state_cache + p_state, b_state, mask=m_vk)
 
 
 def launch_recurrent_delta_rule_decode(
@@ -244,26 +273,15 @@ def launch_recurrent_delta_rule_decode(
     batch = packed_qkv.shape[0]
     heads, value_dim, key_dim = state_cache.shape[1:]
     assert key_heads > 0 and heads % key_heads == 0
-    major = get_device_properties(packed_qkv.device).major
-    measured_gdn_shape = packed_qkv.dtype is torch.bfloat16 and key_dim == value_dim == 128
-    tuned_major = None
-    # GB200: the Blackwell table wins across gates and head counts up to 1024 sequence-heads.
-    # Above that, KDA keeps BV=16.
-    if measured_gdn_shape and (
-        major == 9
-        or (
-            major == 10
-            and (
-                batch * heads <= 1024
-                or (gate_kind is GateKind.SCALAR and heads in (2, 4, 8, 16) and batch <= 256)
-            )
-        )
-    ):
-        tuned_major = major
-    block_v, num_warps = _decode_launch_config(
+    device = get_device_properties(packed_qkv.device)
+    block_v, num_warps, late_query = _decode_launch_config(
+        batch,
+        heads,
+        key_dim,
         value_dim,
-        batch * heads,
-        tuned_major,
+        packed_qkv.dtype,
+        state_cache.dtype,
+        (device.major, device.minor),
         gate_kind,
     )
     grid = (triton.cdiv(value_dim, block_v) * batch * heads,)
@@ -292,6 +310,7 @@ def launch_recurrent_delta_rule_decode(
         USE_LOWER_BOUND=gate_transform is GateTransform.BOUNDED,
         SCALAR_GATE=gate_kind is GateKind.SCALAR,
         USE_HAS_INITIAL_STATE=has_initial_state is not None,
+        LATE_QUERY=late_query,
         num_warps=num_warps,
     )
 
