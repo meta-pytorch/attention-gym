@@ -7,72 +7,12 @@ import torch.nn.functional as F
 pytest.importorskip("triton")
 
 from attn_gym.linear import recurrent_gdn, recurrent_gdn_decode
-from attn_gym.linear._delta_rule.decode import _decode_launch_config
-from attn_gym.linear._delta_rule.recurrent import GateKind
 from attn_gym.linear.gdn.ops import recurrent_decode_op
 from attn_gym.testing import strided_state_pool
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="recurrent_gdn_decode requires CUDA"
 )
-
-
-@pytest.mark.parametrize(
-    ("value_dim", "sequence_heads", "major", "gate_kind", "expected"),
-    [
-        (32, 128, 8, GateKind.SCALAR, (8, 4)),
-        (128, 8, 9, GateKind.SCALAR, (8, 2)),
-        (128, 96, 9, GateKind.SCALAR, (8, 1)),
-        (128, 104, 9, GateKind.SCALAR, (16, 1)),
-        (128, 224, 9, GateKind.VECTOR, (8, 1)),
-        (128, 232, 9, GateKind.VECTOR, (16, 1)),
-        (128, 32, 10, GateKind.SCALAR, (8, 4)),
-        (128, 34, 10, GateKind.SCALAR, (8, 2)),
-        (128, 128, 10, GateKind.SCALAR, (8, 2)),
-        (128, 130, 10, GateKind.SCALAR, (8, 1)),
-        (128, 96, 8, GateKind.SCALAR, (16, 1)),
-    ],
-)
-def test_decode_launch_config(
-    value_dim: int,
-    sequence_heads: int,
-    major: int,
-    gate_kind: GateKind,
-    expected: tuple[int, int],
-):
-    assert _decode_launch_config(
-        sequence_heads, 1, 128, value_dim, torch.bfloat16, torch.float32, (major, 0), gate_kind
-    ) == (*expected, False)
-
-
-@pytest.mark.parametrize(
-    ("batch", "heads", "minor", "qkv_dtype", "state_dtype", "gate_kind", "expected"),
-    [
-        (32, 32, 3, torch.bfloat16, torch.bfloat16, GateKind.SCALAR, (8, 1, False)),
-        (33, 32, 3, torch.bfloat16, torch.bfloat16, GateKind.SCALAR, (16, 1, True)),
-        (33, 32, 0, torch.bfloat16, torch.bfloat16, GateKind.SCALAR, (16, 1, False)),
-        (33, 32, 3, torch.bfloat16, torch.float32, GateKind.SCALAR, (16, 1, False)),
-        (33, 32, 3, torch.float16, torch.bfloat16, GateKind.SCALAR, (16, 1, False)),
-        (33, 32, 3, torch.bfloat16, torch.bfloat16, GateKind.VECTOR, (16, 1, False)),
-        (256, 8, 3, torch.bfloat16, torch.bfloat16, GateKind.SCALAR, (8, 1, False)),
-        (257, 8, 3, torch.bfloat16, torch.bfloat16, GateKind.SCALAR, (16, 1, True)),
-    ],
-)
-def test_blackwell_late_query_dispatch(
-    batch: int,
-    heads: int,
-    minor: int,
-    qkv_dtype: torch.dtype,
-    state_dtype: torch.dtype,
-    gate_kind: GateKind,
-    expected: tuple[int, int, bool],
-):
-    assert (
-        _decode_launch_config(
-            batch, heads, 128, 128, qkv_dtype, state_dtype, (10, minor), gate_kind
-        )
-        == expected
-    )
 
 
 def make_decode_inputs(

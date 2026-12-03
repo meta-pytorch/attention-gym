@@ -15,6 +15,7 @@ import torch.nn.functional as F
 pytest.importorskip("triton")
 
 from attn_gym.linear import recurrent_kda_decode
+from attn_gym.linear._delta_rule.decode import _recurrent_delta_rule_decode_kernel
 from attn_gym.linear.kda.naive import naive_recurrent_kda
 from attn_gym.linear.kda.ops import recurrent_decode_op
 from attn_gym.testing import strided_state_pool
@@ -43,8 +44,12 @@ def _decode_inputs(
     raw_beta = torch.randn(1, batch, heads, device="cuda", dtype=dtype)
     A_log = 0.1 * torch.randn(heads, device="cuda", dtype=torch.float32)
     dt_bias = 0.1 * torch.randn(heads, key_dim, device="cuda", dtype=torch.float32)
-    storage, state_cache = strided_state_pool(7, heads, key_dim, value_dim, dtype=state_dtype)
-    state_indices = torch.tensor([5, 1, 3], device="cuda", dtype=torch.int32)[:batch]
+    num_slots = max(7, batch + 1)
+    storage, state_cache = strided_state_pool(
+        num_slots, heads, key_dim, value_dim, dtype=state_dtype
+    )
+    slots = (5, 1, 3)[:batch] if batch <= 3 else range(1, batch + 1)
+    state_indices = torch.tensor(slots, device="cuda", dtype=torch.int32)
     return (
         packed_qkv,
         raw_gate,
@@ -196,6 +201,51 @@ def test_hopper_vector_gate_schedule_matches_reference():
 
     torch.testing.assert_close(output.float(), expected.float(), rtol=3e-2, atol=3e-2)
     torch.testing.assert_close(state_cache, expected_cache, rtol=3e-2, atol=3e-2)
+
+
+@pytest.fixture
+def capped_kda_inputs():
+    if torch.version.hip is not None or torch.cuda.get_device_capability() not in (
+        (10, 0),
+        (10, 3),
+    ):
+        pytest.skip("KDA register cap requires CUDA SM10.0 or SM10.3")
+    return _decode_inputs(
+        batch=48, heads=32, key_dim=128, value_dim=128, state_dtype=torch.bfloat16
+    )
+
+
+def test_blackwell_kda_reuses_kernels_across_batches(capped_kda_inputs, triton_compiles):
+    qkv, gate, beta, a, bias, _, pool, slots = capped_kda_inputs
+    for batch in (1, 2, 4, 5, 32, 33, 48):
+        recurrent_kda_decode(
+            qkv[:batch], gate[:, :batch], beta[:, :batch], a, bias, pool, slots[:batch]
+        )
+    torch.compile(recurrent_kda_decode, fullgraph=True)(qkv, gate, beta, a, bias, pool, slots)
+    assert triton_compiles["_recurrent_delta_rule_decode_kernel"] == 4
+
+
+@pytest.mark.parametrize("gate_transform", ["bounded", "softplus"])
+def test_kda_register_cap_preserves_bits(capped_kda_inputs, gate_transform, monkeypatch):
+    qkv, gate, beta, a, bias, storage, pool, slots = capped_kda_inputs
+    slots[-1] = 0
+    args = qkv, gate, beta, a, bias, pool, slots
+    initial = storage.clone()
+    capped = recurrent_kda_decode(*args, gate_transform=gate_transform)
+    capped_storage = storage.clone()
+
+    # Keep the production launch identical apart from the register cap.
+    run = _recurrent_delta_rule_decode_kernel.run
+
+    def without_cap(*args, maxnreg, **kwargs):
+        assert maxnreg == 128
+        return run(*args, **kwargs)
+
+    monkeypatch.setattr(_recurrent_delta_rule_decode_kernel, "run", without_cap)
+    storage.copy_(initial)
+    uncapped = recurrent_kda_decode(*args, gate_transform=gate_transform)
+    assert torch.equal(capped.view(torch.int16), uncapped.view(torch.int16))
+    assert torch.equal(capped_storage.view(torch.int16), storage.view(torch.int16))
 
 
 def test_decode_launcher_grouped_vector_gate_matches_expanded():
