@@ -12,11 +12,7 @@ import torch.nn.functional as F
 from attn_gym.linear._delta_rule.gate import gate_transform
 from attn_gym.linear.gdn import chunk_gdn
 
-from .kda import (
-    assert_matches_low_precision_reference,
-    assert_rms_matches_low_precision_reference,
-    cumulative_sequence_offsets,
-)
+from .kda import cumulative_sequence_offsets
 
 GatePattern = Literal[
     "model_range",
@@ -161,19 +157,4 @@ def gdn_reference_vjp(
     return outputs, grads
 
 
-def assert_gdn_matches_reference(
-    actual: torch.Tensor,
-    high: torch.Tensor,
-    source: torch.Tensor,
-    name: str,
-    *,
-    source_dtype: torch.dtype,
-) -> None:
-    """Bound both outliers and aggregate error against the source-precision eager result."""
-    assert_matches_low_precision_reference(actual, high, source, name, source_dtype=source_dtype)
-    assert_rms_matches_low_precision_reference(
-        actual, high, source, name, source_dtype=source_dtype
-    )
-
-
-__all__ = ["assert_gdn_matches_reference", "gdn_reference_vjp", "make_gdn_test_inputs"]
+__all__ = ["gdn_reference_vjp", "make_gdn_test_inputs"]

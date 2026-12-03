@@ -12,10 +12,10 @@ from gdn_kernel_inputs import chunk_inverses
 
 from attn_gym._backends.arch import cuda_runs_sm100_kernels
 from attn_gym.testing.gdn import (
-    assert_gdn_matches_reference,
     gdn_reference_vjp,
     make_gdn_test_inputs,
 )
+from attn_gym.testing.kda import assert_low_precision_accuracy
 
 pytestmark = pytest.mark.skipif(
     not cuda_runs_sm100_kernels(),
@@ -114,7 +114,7 @@ def test_gdn_bprop_matches_reference(lens, dtype, d, key_heads, heads, state_mod
     for name, got, ref_high, ref_source in zip(
         NAMES[: len(operands)], actual, high, source, strict=True
     ):
-        assert_gdn_matches_reference(got, ref_high, ref_source, name, source_dtype=dtype)
+        assert_low_precision_accuracy(got, ref_high, ref_source, name, source_dtype=dtype)
 
 
 def test_gdn_bprop_column_fold_waits_for_slow_reader():

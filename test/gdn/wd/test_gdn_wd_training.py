@@ -21,11 +21,11 @@ from attn_gym.linear.gdn.impl.warpdrive_ops import (
     chunk_gdn_warpdrive_packed_fwd_with_state_op,
 )
 from attn_gym.testing.gdn import (
-    assert_gdn_matches_reference,
     gdn_reference_vjp,
     make_gdn_test_inputs,
 )
 from attn_gym.testing.kda import (
+    assert_low_precision_accuracy,
     clone_kda_inputs,
     cumulative_sequence_offsets,
     relative_rms_error,
@@ -67,7 +67,7 @@ def _check_forward_and_vjp(
         (*low, *low_grads),
         strict=True,
     ):
-        assert_gdn_matches_reference(got, ref, baseline, name, source_dtype=inputs[0].dtype)
+        assert_low_precision_accuracy(got, ref, baseline, name, source_dtype=inputs[0].dtype)
 
 
 @pytest.mark.parametrize("final_state_only", [False, True], ids=["both", "final-state-only"])

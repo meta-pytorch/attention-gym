@@ -4,7 +4,7 @@ import torch
 
 from attn_gym.linear import chunk_gdn
 from attn_gym.linear._delta_rule.warpdrive.launchers.gdn_forward import run_forward
-from attn_gym.testing.gdn import assert_gdn_matches_reference
+from attn_gym.testing.kda import assert_low_precision_accuracy
 
 
 def check_forward(
@@ -31,7 +31,7 @@ def check_forward(
     output, state = run_forward(
         *inputs[:5], inputs[6], initial_state, scale=None, output_final_state=output_final_state
     )
-    assert_gdn_matches_reference(
+    assert_low_precision_accuracy(
         output[:, tokens],
         high_output[:, tokens],
         source_output[:, tokens],
@@ -40,7 +40,7 @@ def check_forward(
     )
     if output_final_state:
         assert state is not None and source_state is not None and high_state is not None
-        assert_gdn_matches_reference(
+        assert_low_precision_accuracy(
             state[states],
             high_state[states],
             source_state[states],

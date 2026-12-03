@@ -13,7 +13,7 @@ import torch.nn.functional as F
 from attn_gym._backends.arch import cuda_runs_sm100_kernels
 from attn_gym.linear.kda.validation import DEFAULT_INTRA_CHUNK_DTYPES
 from attn_gym.testing.kda import (
-    assert_kda_reference_accuracy,
+    assert_low_precision_accuracy,
     clone_kda_inputs,
     cumulative_sequence_offsets,
     kda_reference,
@@ -111,7 +111,7 @@ def _assert_training_matches_reference(
     for name, actual, high, low in zip(
         (*output_names, *gradient_names), (*outputs, *gradients), *references, strict=True
     ):
-        assert_kda_reference_accuracy(
+        assert_low_precision_accuracy(
             actual,
             high,
             low,
@@ -521,7 +521,7 @@ def test_warpdrive_split_forward_matches_reference_on_a_contracting_gate(
     low, _ = kda_reference(
         *clone_kda_inputs(inputs, dtype=torch.float32), output_final_state=False
     )
-    assert_kda_reference_accuracy(split, high, low, "split forward output", source_dtype=dtype)
+    assert_low_precision_accuracy(split, high, low, "split forward output", source_dtype=dtype)
 
 
 def test_warpdrive_cpu_inputs_fail_before_dispatch() -> None:

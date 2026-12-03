@@ -23,8 +23,8 @@ from attn_gym.linear.kda.ops import (
     chunk_fwd_with_state_op,
 )
 from attn_gym.testing.kda import (
+    assert_low_precision_accuracy,
     assert_matches_low_precision_reference,
-    assert_rms_matches_low_precision_reference,
     clone_kda_inputs,
     cumulative_sequence_offsets,
     kda_reference,
@@ -117,14 +117,7 @@ def _assert_training_matches_reference(
         (reference_output, reference_state, *reference_gradients),
         strict=True,
     ):
-        assert_matches_low_precision_reference(
-            actual,
-            high,
-            reference,
-            f"Portable chunk KDA {name}",
-            source_dtype=dtype,
-        )
-        assert_rms_matches_low_precision_reference(
+        assert_low_precision_accuracy(
             actual, high, reference, f"Portable chunk KDA {name}", source_dtype=dtype
         )
 

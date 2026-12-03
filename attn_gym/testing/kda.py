@@ -349,7 +349,7 @@ def assert_kda_prefill_matches_reference(
     for name, got, high, low in zip(
         ("output", "final")[: len(actual)], actual, *references, strict=True
     ):
-        assert_kda_reference_accuracy(got, high, low, name, source_dtype=q.dtype)
+        assert_low_precision_accuracy(got, high, low, name, source_dtype=q.dtype)
 
 
 def assert_matches_low_precision_reference(
@@ -404,7 +404,7 @@ def assert_rms_matches_low_precision_reference(
     )
 
 
-def assert_kda_reference_accuracy(
+def assert_low_precision_accuracy(
     actual: torch.Tensor,
     high: torch.Tensor,
     low: torch.Tensor,
@@ -413,7 +413,11 @@ def assert_kda_reference_accuracy(
     source_dtype: torch.dtype = torch.bfloat16,
     pointwise_budget_scale: float = 1.0,
 ) -> None:
-    """Enforce both the pointwise and RMS low-precision reference budgets."""
+    """Enforce both the pointwise and the aggregate RMS low-precision reference budgets.
+
+    Use this pair for numerical kernel contracts: either metric alone can hide a different
+    class of regression. ``pointwise_budget_scale`` is ``budget_scale`` of the pointwise check.
+    """
     assert_matches_low_precision_reference(
         actual, high, low, name, source_dtype=source_dtype, budget_scale=pointwise_budget_scale
     )
@@ -676,7 +680,7 @@ def bwd_wy_dqkg_reference(
 
 __all__ = [
     "assert_kda_prefill_matches_reference",
-    "assert_kda_reference_accuracy",
+    "assert_low_precision_accuracy",
     "assert_matches_fused",
     "assert_matches_low_precision_reference",
     "assert_relative_rms_within",

@@ -18,11 +18,13 @@ from attn_gym.linear._delta_rule.warpdrive.launchers.gdn_backward import (
 )
 from attn_gym.testing.gdn import (
     GatePattern,
-    assert_gdn_matches_reference,
     gdn_reference_vjp,
     make_gdn_test_inputs,
 )
-from attn_gym.testing.kda import assert_matches_low_precision_reference
+from attn_gym.testing.kda import (
+    assert_low_precision_accuracy,
+    assert_matches_low_precision_reference,
+)
 
 pytestmark = pytest.mark.skipif(
     not cuda_runs_sm100_kernels(),
@@ -137,7 +139,7 @@ def assert_gradients_match_references(
         names, actual_gradients[: len(names)], high_gradients, source_gradients, strict=True
     ):
         assert actual is not None
-        assert_gdn_matches_reference(actual, high, source, name, source_dtype=inputs[0].dtype)
+        assert_low_precision_accuracy(actual, high, source, name, source_dtype=inputs[0].dtype)
     if initial_state is None:
         assert actual_gradients[-1] is None
     return actual_gradients
@@ -251,7 +253,7 @@ def test_gdn_wd_backward_fp16_beta_free_z_stays_in_range() -> None:
     names = ("dq", "dk", "dv", "dgate", "dbeta")
     # With one active coordinate and dyadic operands, allow only FP16 rounding against FP64.
     for name, actual, expected in zip(names, gradients[:5], expected_gradients, strict=True):
-        assert_gdn_matches_reference(actual, expected, expected, name, source_dtype=torch.float16)
+        assert_low_precision_accuracy(actual, expected, expected, name, source_dtype=torch.float16)
 
 
 def test_gdn_wd_backward_mixed_small_beta_matches_reference() -> None:

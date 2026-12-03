@@ -27,7 +27,7 @@ from attn_gym.linear.kda.stages import (
 )
 from attn_gym.linear.kda.validation import DEFAULT_INTRA_CHUNK_DTYPES
 from attn_gym.testing.kda import (
-    assert_kda_reference_accuracy,
+    assert_low_precision_accuracy,
     clone_kda_inputs,
     cumulative_sequence_offsets,
     kda_reference,
@@ -309,7 +309,7 @@ def test_stateful_backward_matches_fp64_reference_including_d_initial_state(
     for name, actual_grad, high_grad, low_grad in zip(
         GRADIENT_NAMES, actual, high, low, strict=True
     ):
-        assert_kda_reference_accuracy(actual_grad, high_grad, low_grad, name)
+        assert_low_precision_accuracy(actual_grad, high_grad, low_grad, name)
     # The entry state must actually reach the gradient: a dead state makes the check vacuous.
     assert high[5].abs().max() > 1e-3
 
@@ -352,7 +352,7 @@ def test_stateful_backward_ignores_poison_past_terminal_offset(
         for precision in (torch.float64, torch.float32)
     )
     for name, actual, high, low in zip(GRADIENT_NAMES, valid_grads, *references, strict=True):
-        assert_kda_reference_accuracy(actual, high, low, name, source_dtype=dtype)
+        assert_low_precision_accuracy(actual, high, low, name, source_dtype=dtype)
 
 
 def _public_gradients(inputs, entry_state, offsets, loss: str, *, compile_fn=None):
@@ -413,7 +413,7 @@ def test_final_state_without_entry_state_trains_like_a_zero_entry_state(loss: st
         outs = {"output": (output,), "final": (final_state,), "both": (output, final_state)}[loss]
         references.append(_grads(outs, leaves, tuple(c.to(precision) for c in cotangents)))
     for name, got, high, low in zip(GRADIENT_NAMES, actual, *references, strict=False):
-        assert_kda_reference_accuracy(got, high, low, name)
+        assert_low_precision_accuracy(got, high, low, name)
 
 
 def test_public_stateful_backward_carries_a_tiny_cotangent_in_fp32(backward_pieces: int) -> None:

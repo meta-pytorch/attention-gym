@@ -14,8 +14,7 @@ from attn_gym.mla import AuxRequest, Impl, paged_mla_decode
 from attn_gym.mla.impl import cute, fa3
 from attn_gym.testing import cumulative_sequence_offsets
 from attn_gym.testing.kda import (
-    assert_matches_low_precision_reference,
-    assert_rms_matches_low_precision_reference,
+    assert_low_precision_accuracy,
 )
 
 CAPABILITY = torch.cuda.get_device_capability() if torch.cuda.is_available() else None
@@ -280,8 +279,7 @@ def _fused_reference_check(inputs, call):
     def check(out, lse):
         assert out.shape == inputs["q_latent"].shape and out.dtype == torch.bfloat16
         assert lse.shape == inputs["q_latent"].shape[:2] and lse.dtype == torch.float32
-        assert_matches_low_precision_reference(out, high_out, low_out, "out")
-        assert_rms_matches_low_precision_reference(out, high_out, low_out, "out")
+        assert_low_precision_accuracy(out, high_out, low_out, "out")
         torch.testing.assert_close(lse, high_aux.lse, atol=1e-4, rtol=0)
 
     return check

@@ -32,7 +32,7 @@ from attn_gym.linear.kda.ops import (
     chunk_replay_state_gather_op,
 )
 from attn_gym.testing.kda import (
-    assert_kda_reference_accuracy,
+    assert_low_precision_accuracy,
     clone_kda_inputs,
     strided_state_pool,
 )
@@ -176,7 +176,7 @@ def test_private_chunk_kda_forward_matches_reference(dtype: torch.dtype):
     reference, _ = naive_chunk_kda(q, k, v, gate * LOG2_E, beta, chunk_size=64)
 
     assert actual.dtype == aqk.dtype == akk.dtype == dtype
-    assert_kda_reference_accuracy(
+    assert_low_precision_accuracy(
         actual, golden, reference, f"private forward {dtype}", source_dtype=dtype
     )
 
@@ -385,8 +385,8 @@ def test_optimized_chunk_kda_packed_matches_independent_sequences():
     golden_inputs = tuple(tensor.detach().double().requires_grad_() for tensor in inputs)
     golden_output, golden_state = _packed_reference(golden_inputs, spans)
 
-    assert_kda_reference_accuracy(output, golden_output, expected_output, "packed output")
-    assert_kda_reference_accuracy(state, golden_state, expected_state, "packed state")
+    assert_low_precision_accuracy(output, golden_output, expected_output, "packed output")
+    assert_low_precision_accuracy(state, golden_state, expected_state, "packed state")
     d_output = torch.randn_like(output)
     d_state = torch.randn_like(state)
     actual_gradients = torch.autograd.grad((output, state), inputs, (d_output, d_state))
@@ -403,7 +403,7 @@ def test_optimized_chunk_kda_packed_matches_independent_sequences():
     for index, (actual_gradient, golden_gradient, expected_gradient) in enumerate(
         zip(actual_gradients, golden_gradients, expected_gradients, strict=True)
     ):
-        assert_kda_reference_accuracy(
+        assert_low_precision_accuracy(
             actual_gradient, golden_gradient, expected_gradient, f"packed input gradient {index}"
         )
 
