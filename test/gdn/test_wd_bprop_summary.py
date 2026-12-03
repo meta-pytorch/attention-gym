@@ -7,8 +7,11 @@ from __future__ import annotations
 
 import pytest
 import torch
+from gdn_kernel_inputs import chunk_inverses, summary_work_table
 
 from attn_gym._backends.arch import cuda_runs_sm100_kernels
+from attn_gym.testing import cumulative_sequence_offsets
+from attn_gym.testing.kda import assert_relative_rms_within
 
 pytestmark = pytest.mark.skipif(
     not cuda_runs_sm100_kernels(),
@@ -30,37 +33,17 @@ def _inputs(lens, heads, key_heads, d_k, d_v, dtype, seed=0):
     do = torch.randn(tokens, heads, d_v, device="cuda", generator=gen).to(dtype)
     gate = -0.05 * torch.rand(tokens, heads, device="cuda", generator=gen)
     beta = torch.rand(tokens, heads, device="cuda", generator=gen)
-    cu = torch.tensor([0, *torch.tensor(lens).cumsum(0).tolist()], dtype=torch.int32).cuda()
-    return q, k, do, gate, beta, cu
-
-
-def _work_table(cu, heads, order, capacity, chunk_ranges=None):
-    """One row per (piece, head) in ``order``, the chain prologue's fields (whole pieces, unless
-    ``chunk_ranges[item]`` names chunks ``[write_start, compute_end)``), then garbage rows up to
-    ``capacity`` that a launch must not run."""
-    starts, ends = cu[:-1].tolist(), cu[1:].tolist()
-    rows = []
-    for item in order:
-        piece, head = divmod(item, heads)
-        chunks = (ends[piece] - starts[piece] + B_T - 1) // B_T
-        begin, end = (chunk_ranges or {}).get(item, (0, chunks))
-        rows.append([piece, head, begin, end, begin, end, starts[piece], ends[piece], -1, -1])
-    rows += [[10**6, 10**6, 0, 10**6, 0, 10**6, 0, 10**6, -1, -1]] * (capacity - len(rows))
-    table = torch.tensor(rows, dtype=torch.int32, device="cuda")
-    return table, torch.tensor([len(order)], dtype=torch.int32, device="cuda")
+    return q, k, do, gate, beta, cumulative_sequence_offsets(lens)
 
 
 def _run(q, k, do, gate, beta, cu, order=None, extra_rows=0, chunk_ranges=None, state_g=None):
-    from attn_gym.linear._delta_rule.warpdrive import gdn_bprop_summary, gdn_tinv
+    from attn_gym.linear._delta_rule.warpdrive import gdn_bprop_summary
 
     pieces, heads = cu.numel() - 1, gate.shape[1]
-    rows = gdn_tinv.tinv_rows(int(cu[-1]), pieces)
-    tinv = torch.empty(rows, heads, B_T, B_T, dtype=k.dtype, device="cuda")
-    row_table = torch.empty(rows, 4, dtype=torch.int32, device="cuda")
-    row_count = torch.empty(1, dtype=torch.int32, device="cuda")
-    gdn_tinv.gdn_tinv(k, gate, beta, cu, tinv, row_table, row_count)
-    order = range(pieces * heads) if order is None else order
-    table, count = _work_table(cu, heads, order, len(order) + extra_rows, chunk_ranges)
+    tinv, _, _ = chunk_inverses(k, gate, beta, cu)
+    table, count = summary_work_table(
+        cu, heads, order=order, extra_rows=extra_rows, chunk_ranges=chunk_ranges
+    )
     if state_g is None:
         state_g = torch.full((pieces, heads, do.shape[2], k.shape[2]), float("nan"), device="cuda")
     scale = k.shape[2] ** -0.5
@@ -98,6 +81,9 @@ def _assert_close(got, ref, dtype):
     tol = 2e-2 if dtype is torch.bfloat16 else 2e-3
     err = (got.double() - ref).abs().amax() / ref.abs().amax()
     assert err < tol, f"max error {err:.3g} of the gradient's scale (tolerance {tol})"
+    assert_relative_rms_within(
+        got, ref, "G", source_dtype=dtype, max_eps=tol / torch.finfo(dtype).eps
+    )
 
 
 @pytest.mark.parametrize(

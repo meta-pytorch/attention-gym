@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import pytest
 import torch
+from gdn_kernel_inputs import chunk_inverses
 
 from attn_gym._backends.arch import cuda_runs_sm100_kernels
 from attn_gym.linear import chunk_gdn
@@ -37,15 +38,11 @@ def _table(lens, heads, cu):
 def _wd_backward(q, k, v, gate, beta, do, cu, lens, state, d_final, scale, num_sm=None, op=None):
     """T pass -> checkpoint recompute -> bprop for packed ``[T, H, D]`` operands; dq/dk are
     reduced over each key head's value-head group as the drivers do."""
-    from attn_gym.linear._delta_rule.warpdrive import gdn_bprop, gdn_recompute, gdn_tinv
+    from attn_gym.linear._delta_rule.warpdrive import gdn_bprop, gdn_recompute
 
     tokens, heads, d = v.shape
     beta = beta.float()
-    rows = gdn_tinv.tinv_rows(tokens, len(lens))
-    tinv = torch.empty(rows, heads, B_T, B_T, dtype=k.dtype, device="cuda")
-    tinv_table = torch.empty(rows, 4, dtype=torch.int32, device="cuda")
-    tinv_count = torch.empty(1, dtype=torch.int32, device="cuda")
-    gdn_tinv.gdn_tinv(k, gate, beta, cu, tinv, tinv_table, tinv_count)
+    tinv, _, _ = chunk_inverses(k, gate, beta, cu)
 
     items = _table(lens, heads, cu)
     count = torch.tensor([items.shape[0]], dtype=torch.int32, device="cuda")
