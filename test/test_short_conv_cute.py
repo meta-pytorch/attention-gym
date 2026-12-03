@@ -51,7 +51,7 @@ from attn_gym.linear.short_conv.ops import (
 from attn_gym.linear.short_conv.ops import (
     short_conv_paged_forward_op as _paged_forward_op,
 )
-from attn_gym.testing.kda import assert_relative_rms_within
+from attn_gym.testing.kda import assert_relative_rms_within, relative_rms_error
 
 
 def test_kda_backward_compatibility_exports():
@@ -82,13 +82,24 @@ def _inputs(
     return x.requires_grad_(), weight.requires_grad_()
 
 
-def _plain_conv_reference(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    padded = F.pad(x.transpose(1, 2), (weight.shape[1] - 1, 0))
-    return F.conv1d(padded, weight[:, None], groups=x.shape[-1]).transpose(1, 2)
+def _depthwise_conv(channels_first: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    return F.conv1d(channels_first, weight[:, None], groups=weight.shape[0]).transpose(1, 2)
 
 
-def _reference(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    return F.silu(_plain_conv_reference(x, weight))
+def _plain_conv_reference(
+    x: torch.Tensor, weight: torch.Tensor, initial_state: torch.Tensor | None = None
+) -> torch.Tensor:
+    if initial_state is None:
+        padded = F.pad(x.transpose(1, 2), (weight.shape[1] - 1, 0))
+    else:
+        padded = torch.cat((initial_state, x), dim=1).transpose(1, 2)
+    return _depthwise_conv(padded, weight)
+
+
+def _reference(
+    x: torch.Tensor, weight: torch.Tensor, initial_state: torch.Tensor | None = None
+) -> torch.Tensor:
+    return F.silu(_plain_conv_reference(x, weight, initial_state))
 
 
 @pytest.mark.parametrize("packed", [False, True])
@@ -143,6 +154,8 @@ def _packed_state_reference(
     weight: torch.Tensor,
     cu_seqlens: torch.Tensor,
     initial_state: torch.Tensor,
+    *,
+    activation: str | None = "silu",
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Apply stateful convolution independently to each packed sequence."""
     width = weight.shape[1]
@@ -151,12 +164,8 @@ def _packed_state_reference(
     for sequence, (start, end) in enumerate(pairwise(cu_seqlens.cpu().tolist())):
         extended = torch.cat((initial_state[sequence : sequence + 1], x[:, start:end]), dim=1)
         if start != end:
-            output = F.conv1d(
-                extended.transpose(1, 2),
-                weight[:, None],
-                groups=x.shape[-1],
-            ).transpose(1, 2)
-            outputs.append(F.silu(output))
+            output = _depthwise_conv(extended.transpose(1, 2), weight)
+            outputs.append(F.silu(output) if activation == "silu" else output)
         final_states.append(extended[:, -(width - 1) :] if width > 1 else extended[:, :0])
     output = torch.cat(outputs, dim=1) if outputs else x[:, :0]
     return output, torch.cat(final_states, dim=0)
@@ -373,20 +382,17 @@ def _assert_conv_matches(run, x, weight, activation="silu", rtol=2e-2, atol=2e-2
 
 
 def _assert_grad_match(
-    actual: torch.Tensor,
-    expected: torch.Tensor,
+    actual: torch.Tensor | tuple[torch.Tensor, ...],
+    expected: torch.Tensor | tuple[torch.Tensor, ...],
     inputs: tuple[torch.Tensor, ...],
-    grad_output: torch.Tensor,
+    grad_output: torch.Tensor | tuple[torch.Tensor, ...],
     *,
-    expected_inputs: tuple[torch.Tensor, ...] | None = None,
     atol: float = 3e-2,
     weight_atol: float = 3e-1,
 ) -> tuple[torch.Tensor, ...]:
     """Compare gradients of ``actual`` and ``expected``; index 1 (the weight) uses its own atol."""
     actual_gradients = torch.autograd.grad(actual, inputs, grad_output)
-    expected_gradients = torch.autograd.grad(
-        expected, inputs if expected_inputs is None else expected_inputs, grad_output
-    )
+    expected_gradients = torch.autograd.grad(expected, inputs, grad_output)
     for index, (actual_gradient, expected_gradient) in enumerate(
         zip(actual_gradients, expected_gradients, strict=True)
     ):
@@ -627,63 +633,25 @@ def test_short_conv_supported_dtypes_match_high_precision_reference(
     """Specialize storage while retaining FP32 convolution accumulation."""
     torch.manual_seed(5)
     x, weight = _inputs(tokens=17, channels=12, width=4, batch=2, dtype=dtype)
-    initial_state = torch.randn(
-        2,
-        3,
-        12,
-        device="cuda",
-        dtype=dtype,
-        requires_grad=True,
-    )
+    initial_state = torch.randn(2, 3, 12, device="cuda", dtype=dtype)
     grad_output = torch.randn_like(x)
 
-    actual = causal_conv1d(x, weight, activation="silu", initial_state=initial_state)
-    reference_input = torch.cat((initial_state, x), dim=1)
-    expected = F.silu(
-        F.conv1d(reference_input.transpose(1, 2), weight[:, None], groups=12)
-    ).transpose(1, 2)
+    def run(conv, compute_dtype: torch.dtype):
+        inputs = tuple(
+            t.detach().to(compute_dtype).requires_grad_() for t in (x, weight, initial_state)
+        )
+        output = conv(inputs[0], inputs[1], initial_state=inputs[2])
+        return output, *torch.autograd.grad(output, inputs, grad_output.to(compute_dtype))
 
-    high_x = x.detach().double().requires_grad_()
-    high_weight = weight.detach().double().requires_grad_()
-    high_state = initial_state.detach().double().requires_grad_()
-    high_input = torch.cat((high_state, high_x), dim=1)
-    high_precision = F.silu(
-        F.conv1d(high_input.transpose(1, 2), high_weight[:, None], groups=12)
-    ).transpose(1, 2)
-
-    actual_gradients = torch.autograd.grad(
-        actual,
-        (x, weight, initial_state),
-        grad_output,
-    )
-    expected_gradients = torch.autograd.grad(
-        expected,
-        (x, weight, initial_state),
-        grad_output,
-    )
-    high_gradients = torch.autograd.grad(
-        high_precision,
-        (high_x, high_weight, high_state),
-        grad_output.double(),
-    )
-
-    def relative_l2(value: torch.Tensor, reference: torch.Tensor) -> float:
-        return ((value.double() - reference).norm() / reference.norm()).item()
-
-    actual_error = relative_l2(actual, high_precision)
-    expected_error = relative_l2(expected, high_precision)
-    assert actual_error <= expected_error + rounding_allowance
-    torch.testing.assert_close(actual, expected, rtol=rtol, atol=atol)
-    for actual_gradient, expected_gradient, high_gradient in zip(
-        actual_gradients,
-        expected_gradients,
-        high_gradients,
-        strict=True,
-    ):
-        actual_error = relative_l2(actual_gradient, high_gradient)
-        expected_error = relative_l2(expected_gradient, high_gradient)
-        assert actual_error <= expected_error + rounding_allowance
-        torch.testing.assert_close(actual_gradient, expected_gradient, rtol=rtol, atol=atol)
+    actual = run(functools.partial(causal_conv1d, activation="silu"), dtype)
+    eager = run(_reference, dtype)
+    high_precision = run(_reference, torch.float64)
+    for value, expected, high in zip(actual, eager, high_precision, strict=True):
+        assert (
+            relative_rms_error(value, high)
+            <= relative_rms_error(expected, high) + rounding_allowance
+        )
+        torch.testing.assert_close(value, expected, rtol=rtol, atol=atol)
 
 
 @pytest.mark.parametrize("channels", [5, 6])
@@ -834,21 +802,16 @@ def test_short_conv_dense_stateful_tma_backward_matches_reference():
     torch.manual_seed(12)
     x, weight = _inputs(tokens=384, channels=256, width=4, batch=2)
     initial_state = torch.randn(2, 3, 256, device="cuda", dtype=x.dtype, requires_grad=True)
-    reference_state = initial_state.detach().clone().requires_grad_()
     grad_output = torch.randn_like(x)
 
+    expected = _reference(x, weight, initial_state)
     actual = causal_conv1d(x, weight, activation="silu", initial_state=initial_state)
-    expected_input = torch.cat((reference_state, x), dim=1)
-    expected = F.silu(
-        F.conv1d(expected_input.transpose(1, 2), weight[:, None], groups=256)
-    ).transpose(1, 2)
     torch.testing.assert_close(actual, expected, rtol=3e-2, atol=3e-2)
     _assert_grad_match(
         actual,
         expected,
         (x, weight, initial_state),
         grad_output,
-        expected_inputs=(x, weight, reference_state),
         weight_atol=2e-1,
     )
 
@@ -871,8 +834,8 @@ def test_short_conv_packed_stateful_tma_backward_matches_reference_and_fallback(
         dtype=x.dtype,
         requires_grad=True,
     )
-    reference_state = initial_state.detach().clone().requires_grad_()
 
+    expected, _ = _packed_state_reference(x, weight, cu_seqlens, initial_state)
     actual = causal_conv1d(
         x,
         weight,
@@ -880,16 +843,9 @@ def test_short_conv_packed_stateful_tma_backward_matches_reference_and_fallback(
         cu_seqlens=cu_seqlens,
         initial_state=initial_state,
     )
-    expected, _ = _packed_state_reference(x, weight, cu_seqlens, reference_state)
-    actual_gradients = torch.autograd.grad(
-        actual,
-        (x, weight, initial_state),
-        grad_output,
-    )
-    expected_gradients = torch.autograd.grad(
-        expected,
-        (x, weight, reference_state),
-        grad_output,
+    torch.testing.assert_close(actual, expected, rtol=3e-2, atol=3e-2)
+    actual_gradients = _assert_grad_match(
+        actual, expected, (x, weight, initial_state), grad_output, weight_atol=2e-1
     )
     fallback_gradients = cute_backend._launch_backward(
         x,
@@ -902,12 +858,10 @@ def test_short_conv_packed_stateful_tma_backward_matches_reference_and_fallback(
         activation="silu",
     )
 
-    torch.testing.assert_close(actual, expected, rtol=3e-2, atol=3e-2)
-    for index, (actual_gradient, expected_gradient, fallback_gradient) in enumerate(
-        zip(actual_gradients, expected_gradients, fallback_gradients, strict=True)
+    for index, (actual_gradient, fallback_gradient) in enumerate(
+        zip(actual_gradients, fallback_gradients, strict=True)
     ):
         atol = 2e-1 if index == 1 else 3e-2
-        torch.testing.assert_close(actual_gradient, expected_gradient, rtol=3e-2, atol=atol)
         torch.testing.assert_close(actual_gradient, fallback_gradient, rtol=3e-2, atol=atol)
 
 
@@ -1107,8 +1061,8 @@ def test_short_conv_packed_state_forward_and_backward(width: int):
         dtype=torch.bfloat16,
         requires_grad=True,
     )
-    expected_state = initial_state.detach().clone().requires_grad_()
 
+    expected, expected_final = _packed_state_reference(x, weight, cu_seqlens, initial_state)
     actual, actual_final = causal_conv1d(
         x,
         weight,
@@ -1117,33 +1071,18 @@ def test_short_conv_packed_state_forward_and_backward(width: int):
         initial_state=initial_state,
         return_final_state=True,
     )
-    expected, expected_final = _packed_state_reference(
-        x,
-        weight,
-        cu_seqlens,
-        expected_state,
-    )
     torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
     torch.testing.assert_close(actual_final, expected_final)
 
     grad_output = torch.randn_like(actual)
     grad_final = torch.randn_like(actual_final)
-    actual_gradients = torch.autograd.grad(
+    _assert_grad_match(
         (actual, actual_final),
+        (expected, expected_final),
         (x, weight, initial_state),
         (grad_output, grad_final),
+        atol=3e-1,
     )
-    expected_gradients = torch.autograd.grad(
-        (expected, expected_final),
-        (x, weight, expected_state),
-        (grad_output, grad_final),
-    )
-    for actual_gradient, expected_gradient in zip(
-        actual_gradients,
-        expected_gradients,
-        strict=True,
-    ):
-        torch.testing.assert_close(actual_gradient, expected_gradient, rtol=3e-2, atol=3e-1)
 
 
 def test_short_conv_accepts_misaligned_contiguous_storage():
@@ -1320,10 +1259,7 @@ def test_short_conv_explicit_config_and_tuning_flow():
         initial_state=initial_state,
         kernel_options=selected.kernel_options(),
     )
-    extended = torch.cat((initial_state, x), dim=1)
-    expected = F.silu(
-        F.conv1d(extended.transpose(1, 2), weight[:, None], groups=x.shape[-1])
-    ).transpose(1, 2)
+    expected = _reference(x, weight, initial_state)
     torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
 
     compiled = torch.compile(
@@ -1859,13 +1795,7 @@ def test_short_conv_identity_activation_packed_stateful():
     grad_output = torch.randn_like(x)
 
     actual = causal_conv1d(x, weight, cu_seqlens=cu_seqlens, initial_state=initial_state)
-    outputs = []
-    for sequence, (start, end) in enumerate(pairwise(cu_seqlens.cpu().tolist())):
-        extended = torch.cat((initial_state[sequence : sequence + 1], x[:, start:end]), dim=1)
-        outputs.append(
-            F.conv1d(extended.transpose(1, 2), weight[:, None], groups=x.shape[-1]).transpose(1, 2)
-        )
-    expected = torch.cat(outputs, dim=1)
+    expected, _ = _packed_state_reference(x, weight, cu_seqlens, initial_state, activation=None)
     torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
 
     _assert_grad_match(actual, expected, (x, weight, initial_state), grad_output, atol=3e-1)
