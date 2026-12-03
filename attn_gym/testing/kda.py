@@ -187,6 +187,65 @@ def make_kda_test_inputs(
     return tuple(value.requires_grad_(requires_grad) for value in values)
 
 
+def make_gaussian_kda_inputs(
+    tokens: int,
+    heads: int,
+    dtype: torch.dtype = torch.bfloat16,
+    *,
+    batch: int = 1,
+    key_heads: int | None = None,
+    key_dim: int = 128,
+    value_dim: int | None = None,
+    value_scale: float | torch.Tensor = 1.0,
+    gate_scale: float = 5.0,
+    seed: int = 0,
+) -> tuple[torch.Tensor, ...]:
+    """Normalized Gaussian Q/K, Gaussian V and uniform log gates for precision tests.
+
+    Unlike the model-range inputs, V here is unbounded. ``value_scale`` may set a different
+    magnitude for each channel to exercise operand overflow and underflow together.
+    """
+    generator = torch.Generator(device="cuda").manual_seed(seed)
+    shape = (batch, tokens, heads, key_dim)
+
+    def normal(shape: tuple[int, ...]) -> torch.Tensor:
+        return torch.randn(shape, device="cuda", generator=generator)
+
+    k_shape = (batch, tokens, heads if key_heads is None else key_heads, key_dim)
+    v_shape = (batch, tokens, heads, key_dim if value_dim is None else value_dim)
+    q = F.normalize(normal(shape), dim=-1).to(dtype)
+    k = F.normalize(normal(k_shape), dim=-1).to(dtype)
+    v = normal(v_shape).mul_(value_scale).to(dtype)
+    gate = -gate_scale * torch.rand(shape, device="cuda", generator=generator)
+    beta = torch.rand(shape[:-1], device="cuda", generator=generator)
+    return q, k, v, gate, beta
+
+
+def make_kda_prefill_inputs(
+    lengths: Sequence[int],
+    heads: int,
+    key_heads: int,
+    key_dim: int,
+    dtype: torch.dtype,
+    *,
+    value_dim: int | None = None,
+    gate_dtype: torch.dtype = torch.float32,
+    seed: int = 0,
+) -> tuple[torch.Tensor, ...]:
+    """Flat operands and packed boundaries for the raw prefill kernels."""
+    q, k, v, gate, beta = make_gaussian_kda_inputs(
+        sum(lengths),
+        heads,
+        dtype,
+        key_heads=key_heads,
+        key_dim=key_dim,
+        value_dim=value_dim,
+        gate_scale=0.3,
+        seed=seed,
+    )
+    return q[0], k[0], v[0], gate[0].to(gate_dtype), beta[0], cumulative_sequence_offsets(lengths)
+
+
 def clone_kda_inputs(
     inputs: Sequence[torch.Tensor],
     *,
@@ -230,6 +289,36 @@ def kda_reference(
         output_final_state=output_final_state,
         cu_seqlens=cu_seqlens,
     )
+
+
+def assert_kda_prefill_matches_reference(
+    output: torch.Tensor,
+    final: torch.Tensor | None,
+    inputs: tuple[torch.Tensor, ...],
+    state: torch.Tensor | None,
+    *,
+    scale: float,
+    output_final_state: bool,
+) -> None:
+    """Check a flat packed prefill, expanding its grouped keys for the recurrent oracle."""
+    q, k, v, gate, beta, cu = inputs
+    k = k.repeat_interleave(q.shape[1] // k.shape[1], dim=1)
+    assert (final is not None) == output_final_state
+    references = []
+    for dtype in (torch.float64, torch.float32):
+        out, last = kda_reference(
+            *(tensor[None].to(dtype) for tensor in (q, k, v, gate, beta)),
+            None if state is None else state.to(dtype),
+            cu_seqlens=cu,
+            scale=scale,
+            output_final_state=output_final_state,
+        )
+        references.append((out[0],) if last is None else (out[0], last))
+    actual = (output,) if final is None else (output, final)
+    for name, got, high, low in zip(
+        ("output", "final")[: len(actual)], actual, *references, strict=True
+    ):
+        assert_kda_reference_accuracy(got, high, low, name, source_dtype=q.dtype)
 
 
 def assert_matches_low_precision_reference(
@@ -282,6 +371,22 @@ def assert_rms_matches_low_precision_reference(
         f"{name}: RMS error {actual_error:.3e} exceeds {budget:.3e} "
         f"(reference error {reference_error:.3e})"
     )
+
+
+def assert_kda_reference_accuracy(
+    actual: torch.Tensor,
+    high: torch.Tensor,
+    low: torch.Tensor,
+    name: str,
+    *,
+    source_dtype: torch.dtype = torch.bfloat16,
+    pointwise_budget_scale: float = 1.0,
+) -> None:
+    """Enforce both the pointwise and RMS low-precision reference budgets."""
+    assert_matches_low_precision_reference(
+        actual, high, low, name, source_dtype=source_dtype, budget_scale=pointwise_budget_scale
+    )
+    assert_rms_matches_low_precision_reference(actual, high, low, name, source_dtype=source_dtype)
 
 
 def relative_rms_error(actual: torch.Tensor, reference: torch.Tensor) -> float:
@@ -539,6 +644,8 @@ def bwd_wy_dqkg_reference(
 
 
 __all__ = [
+    "assert_kda_prefill_matches_reference",
+    "assert_kda_reference_accuracy",
     "assert_matches_fused",
     "assert_matches_low_precision_reference",
     "assert_relative_rms_within",
@@ -549,6 +656,8 @@ __all__ = [
     "clone_kda_inputs",
     "cumulative_sequence_offsets",
     "kda_reference",
+    "make_gaussian_kda_inputs",
+    "make_kda_prefill_inputs",
     "make_kda_test_inputs",
     "packed_chunk_routes",
     "relative_rms_error",
