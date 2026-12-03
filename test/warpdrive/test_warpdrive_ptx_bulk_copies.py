@@ -12,7 +12,9 @@ import pytest
 
 pytest.importorskip("cutlass.cute")
 
-from attn_gym.warpdrive.ptx_check import capture_ptx, check_bulk_copies, read_ptx
+from kernel_ptx import compile_ptx
+
+from attn_gym.warpdrive.ptx_check import check_bulk_copies
 
 STORE = "\tst.shared.b32 [%r4], %r5;"
 FENCE = "\tfence.proxy.async.shared::cta;"
@@ -265,10 +267,7 @@ def test_epilogue_store_needs_its_fence_and_final_wait(
     waits for the last stores after the work loop. The compiled kernel is clean, and removing
     any one fence or the final wait is reported."""
     mod = importlib.import_module(f"attn_gym.warpdrive.examples.{module}")
-    with capture_ptx(tmp_path) as out:
-        getattr(mod, build).__wrapped__(getattr(mod, kernel)())  # a cached kernel has no PTX
-    (path,) = out.glob("*.ptx")
-    ptx = read_ptx(path)
+    ptx = compile_ptx(tmp_path, getattr(mod, build), getattr(mod, kernel)())
     assert not check_bulk_copies(ptx)
     unfenced = _without(ptx, r"\s*fence\.proxy\.async")
     assert unfenced and all({f.rule for f in check_bulk_copies(m)} == {"proxy"} for m in unfenced)

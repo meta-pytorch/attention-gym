@@ -15,6 +15,7 @@ import cutlass
 from cuda.bindings import driver as cuda
 from cutlass import cute
 from cutlass._mlir._mlir_libs._cutlass_ir import _aot_support
+from kernel_ptx import compile_ptx
 
 from attn_gym.warpdrive import (
     Consumer,
@@ -448,22 +449,10 @@ class LocalRangeProbe(WarpSpecialized):
         )
 
 
-def test_local_indices_carry_their_range(requires_blackwell, tmp_path, monkeypatch):
+def test_local_indices_carry_their_range(requires_blackwell, tmp_path):
     """The compiler knows ``0 <= me.tid < me.threads`` and ``me.warp < me.warps``, so stores
     guarded on leaving those ranges fold away."""
-    from cutlass.base_dsl.compiler import Compiler
-
-    compile_fn = Compiler.compile
-
-    def dump_ptx(self, module, pipeline, *args, **kwargs):
-        option = f"dump-ptx-path='{tmp_path / 'probe'}' "
-        pipeline = pipeline.replace("cute-to-nvvm{", "cute-to-nvvm{" + option, 1)
-        return compile_fn(self, module, pipeline, *args, **kwargs)
-
-    monkeypatch.setattr(Compiler, "compile", dump_ptx)
-    compile_probe.__wrapped__(LocalRangeProbe())  # bypass the cache: the PTX needs a compile
-    (ptx,) = tmp_path.glob("probe*.ptx")
-    text = ptx.read_text(errors="ignore")
+    text = compile_ptx(tmp_path, compile_probe, LocalRangeProbe())
     assert "st.global" not in text
     for sentinel in OUT_OF_RANGE:
         assert str(sentinel) not in text

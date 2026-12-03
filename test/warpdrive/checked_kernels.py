@@ -11,10 +11,10 @@ from pathlib import Path
 import cutlass
 import torch
 from cutlass import Int32, Uint32, cute
+from kernel_ptx import compile_ptx
 
 from attn_gym.warpdrive import Producer, ProtocolError, WorkCursor, role, unchecked
 from attn_gym.warpdrive.examples.gemm import Gemm, GemmParams, compile_gemm
-from attn_gym.warpdrive.ptx_check import capture_ptx, read_ptx
 
 
 class MistakenGemm(Gemm):
@@ -72,21 +72,11 @@ class MistakenGemm(Gemm):
         return ab, work
 
 
-def gemm_ptx(directory: Path, op: Gemm) -> str:
-    """The PTX of an uncached compile of ``op`` (a cached kernel has none)."""
-    with capture_ptx(directory) as out:
-        compile_gemm.__wrapped__(op)
-    (path,) = out.glob("*.ptx")
-    return read_ptx(path)
-
-
 if __name__ == "__main__":
     if sys.argv[1] == "ptx":
         base = Path(sys.argv[2])
-        before = gemm_ptx(base / "before", Gemm(tile_n=64))
-        checked = gemm_ptx(base / "checked", Gemm(tile_n=64, checked=True))
-        after = gemm_ptx(base / "after", Gemm(tile_n=64))
-        print(f"plain builds equal: {before == after}; checked differs: {checked != before}")
+        for name in ("before", "checked", "after"):
+            compile_ptx(base / name, compile_gemm, Gemm(tile_n=64, checked=name == "checked"))
         sys.exit()
     op = MistakenGemm(sys.argv[1], checked=sys.argv[2] == "1")
     torch.manual_seed(0)
