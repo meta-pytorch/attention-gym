@@ -31,7 +31,11 @@ from attn_gym.linear.kda.ops import (
     chunk_replay_prepare_op,
     chunk_replay_state_gather_op,
 )
-from attn_gym.testing import strided_state_pool
+from attn_gym.testing.kda import (
+    assert_kda_reference_accuracy,
+    clone_kda_inputs,
+    strided_state_pool,
+)
 
 # Exercise the Triton kernels even where auto would select warpdrive.
 pytestmark = [
@@ -62,7 +66,8 @@ def _inputs(
     heads: int = 1,
     initial_state: bool = False,
     dtype: torch.dtype = torch.bfloat16,
-):
+    requires_grad: bool = True,
+) -> tuple[torch.Tensor, ...]:
     head_dim = 128
     shape = (batch, tokens, heads, head_dim)
     q = F.normalize(torch.randn(shape, device="cuda"), dim=-1).to(dtype)
@@ -73,11 +78,7 @@ def _inputs(
     tensors = [q, k, v, gate, beta]
     if initial_state:
         tensors.append(torch.randn(batch, heads, head_dim, head_dim, device="cuda") * 0.01)
-    return tuple(tensor.requires_grad_() for tensor in tensors)
-
-
-def _clone_inputs(inputs):
-    return tuple(tensor.detach().clone().requires_grad_(tensor.requires_grad) for tensor in inputs)
+    return tuple(tensor.requires_grad_(requires_grad) for tensor in tensors)
 
 
 def _packed_qkv_tensor(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
@@ -113,23 +114,21 @@ def _head_major_view(tensor: torch.Tensor) -> torch.Tensor:
     return storage.permute(0, 2, 1, 3)
 
 
-def _assert_golden(
-    actual: torch.Tensor,
-    golden: torch.Tensor,
-    reference: torch.Tensor,
-    dtype: torch.dtype,
-    name: str,
+def _assert_outputs_and_gradients_match(
+    actual: tuple[torch.Tensor, ...],
+    expected: tuple[torch.Tensor, ...],
+    actual_inputs: tuple[torch.Tensor, ...],
+    expected_inputs: tuple[torch.Tensor, ...],
+    *,
+    exact: bool = False,
 ) -> None:
-    """Bound kernel error by the reference error and operand precision."""
-    golden64 = golden.to(torch.float64)
-    band = torch.finfo(dtype).eps * golden64.abs().max().item()
-    actual_error = (actual.to(torch.float64) - golden64).abs().max().item()
-    reference_error = (reference.to(torch.float64) - golden64).abs().max().item()
-    budget = 2.0 * reference_error + 2.0 * band
-    assert actual_error <= budget, (
-        f"{name}: kernel error {actual_error:.3e} exceeds budget {budget:.3e} "
-        f"(reference error {reference_error:.3e}, band {band:.3e}, dtype {dtype})"
-    )
+    """Compare outputs and their input gradients under identical random cotangents."""
+    tolerance = {"rtol": 0, "atol": 0} if exact else {}
+    torch.testing.assert_close(actual, expected, **tolerance)
+    cotangents = tuple(torch.randn_like(tensor) for tensor in expected)
+    expected_grads = torch.autograd.grad(expected, expected_inputs, cotangents)
+    actual_grads = torch.autograd.grad(actual, actual_inputs, cotangents)
+    torch.testing.assert_close(actual_grads, expected_grads, **tolerance)
 
 
 def _packed_reference(
@@ -177,7 +176,9 @@ def test_private_chunk_kda_forward_matches_reference(dtype: torch.dtype):
     reference, _ = naive_chunk_kda(q, k, v, gate * LOG2_E, beta, chunk_size=64)
 
     assert actual.dtype == aqk.dtype == akk.dtype == dtype
-    _assert_golden(actual, golden, reference, dtype, f"private forward {dtype}")
+    assert_kda_reference_accuracy(
+        actual, golden, reference, f"private forward {dtype}", source_dtype=dtype
+    )
 
 
 def test_private_fp16_forward_factors_are_finite_at_gate_limit():
@@ -240,9 +241,8 @@ def test_optimized_chunk_kda_matches_reference():
 def test_optimized_chunk_kda_fp16_training_matches_reference(tokens, packed):
     """Exercise native FP16 dense and packed training with state gradients."""
     torch.manual_seed(101)
-    inputs = _inputs(tokens=tokens, initial_state=True, dtype=torch.float16)
-    actual_inputs = _clone_inputs(inputs)
-    expected_inputs = _clone_inputs(inputs)
+    actual_inputs = _inputs(tokens=tokens, initial_state=True, dtype=torch.float16)
+    expected_inputs = clone_kda_inputs(actual_inputs)
     cu_seqlens = torch.tensor([0, tokens], device="cuda", dtype=torch.int32) if packed else None
 
     actual, actual_state = chunk_kda(
@@ -285,7 +285,7 @@ def test_optimized_chunk_kda_accepts_strided_packed_qkv_views():
     assert all(tensor.stride() == expected_stride for tensor in (q, k, v))
     assert not any(tensor.is_contiguous() for tensor in (q, k, v))
     actual_inputs = (q, k, v, gate, beta)
-    expected_inputs = _clone_inputs(actual_inputs)
+    expected_inputs = clone_kda_inputs(actual_inputs)
     cu_seqlens = torch.tensor([0, 64, 128], device="cuda", dtype=torch.int32)
 
     actual_output, actual_state = chunk_kda(
@@ -299,21 +299,12 @@ def test_optimized_chunk_kda_accepts_strided_packed_qkv_views():
         output_final_state=True,
     )
     assert actual_state is not None and expected_state is not None
-    torch.testing.assert_close(actual_output, expected_output)
-    torch.testing.assert_close(actual_state, expected_state)
-
-    d_output = torch.randn_like(actual_output)
-    d_state = torch.randn_like(actual_state)
-    actual_gradients = torch.autograd.grad(
-        (actual_output, actual_state), actual_inputs, (d_output, d_state)
+    _assert_outputs_and_gradients_match(
+        (actual_output, actual_state),
+        (expected_output, expected_state),
+        actual_inputs,
+        expected_inputs,
     )
-    expected_gradients = torch.autograd.grad(
-        (expected_output, expected_state), expected_inputs, (d_output, d_state)
-    )
-    for actual_gradient, expected_gradient in zip(
-        actual_gradients, expected_gradients, strict=True
-    ):
-        torch.testing.assert_close(actual_gradient, expected_gradient)
 
 
 def test_optimized_chunk_kda_accumulates_into_packed_qkv_backing():
@@ -354,7 +345,7 @@ def test_optimized_chunk_kda_compacts_unsupported_head_major_qkv_views():
     """Keep compact internal output ABIs when inputs use a head-major layout."""
     torch.manual_seed(37)
     expected_inputs = _inputs(tokens=128, heads=2)
-    actual_inputs = list(_clone_inputs(expected_inputs))
+    actual_inputs = list(clone_kda_inputs(expected_inputs))
     actual_inputs[:3] = tuple(_head_major_view(tensor) for tensor in actual_inputs[:3])
     actual_inputs = tuple(actual_inputs)
     assert all(tensor.stride(-1) == 1 for tensor in actual_inputs[:3])
@@ -394,8 +385,8 @@ def test_optimized_chunk_kda_packed_matches_independent_sequences():
     golden_inputs = tuple(tensor.detach().double().requires_grad_() for tensor in inputs)
     golden_output, golden_state = _packed_reference(golden_inputs, spans)
 
-    _assert_golden(output, golden_output, expected_output, torch.bfloat16, "packed output")
-    _assert_golden(state, golden_state, expected_state, torch.bfloat16, "packed state")
+    assert_kda_reference_accuracy(output, golden_output, expected_output, "packed output")
+    assert_kda_reference_accuracy(state, golden_state, expected_state, "packed state")
     d_output = torch.randn_like(output)
     d_state = torch.randn_like(state)
     actual_gradients = torch.autograd.grad((output, state), inputs, (d_output, d_state))
@@ -412,12 +403,8 @@ def test_optimized_chunk_kda_packed_matches_independent_sequences():
     for index, (actual_gradient, golden_gradient, expected_gradient) in enumerate(
         zip(actual_gradients, golden_gradients, expected_gradients, strict=True)
     ):
-        _assert_golden(
-            actual_gradient,
-            golden_gradient,
-            expected_gradient,
-            torch.bfloat16,
-            f"packed input gradient {index}",
+        assert_kda_reference_accuracy(
+            actual_gradient, golden_gradient, expected_gradient, f"packed input gradient {index}"
         )
 
 
@@ -425,7 +412,7 @@ def test_optimized_chunk_kda_packed_matches_independent_sequences():
 def test_paged_chunk_kda_updates_strided_pool(state_dtype: torch.dtype):
     """Read and advance routed cache slots without touching page padding."""
     torch.manual_seed(29)
-    inputs = tuple(tensor.detach() for tensor in _inputs(tokens=192, heads=2))
+    inputs = _inputs(tokens=192, heads=2, requires_grad=False)
     q, k, v, cumulative_gate, beta = inputs
     cu_seqlens = torch.tensor([0, 64, 192], device="cuda", dtype=torch.int32)
     slots = torch.tensor([4, 2], device="cuda", dtype=torch.int32)
@@ -465,7 +452,7 @@ def test_paged_chunk_kda_updates_strided_pool(state_dtype: torch.dtype):
 @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
 def test_paged_chunk_kda_matches_pytorch(state_dtype: torch.dtype):
     torch.manual_seed(30)
-    q, k, v, cumulative_gate, beta = (tensor.detach() for tensor in _inputs(batch=2, tokens=64))
+    q, k, v, cumulative_gate, beta = _inputs(batch=2, tokens=64, requires_grad=False)
     state_indices = torch.tensor([3, 1], device="cuda", dtype=torch.int32)
     state_cache = torch.randn(4, 1, 128, 128, device="cuda", dtype=state_dtype)
     expected_cache = state_cache.clone()
@@ -491,7 +478,7 @@ def test_paged_chunk_kda_matches_pytorch(state_dtype: torch.dtype):
 def test_paged_chunk_kda_ignores_padding_slots():
     """Zero padding outputs and leave non-positive cache routes untouched."""
     torch.manual_seed(31)
-    inputs = tuple(tensor.detach() for tensor in _inputs(tokens=128, heads=2))
+    inputs = _inputs(tokens=128, heads=2, requires_grad=False)
     q, k, v, cumulative_gate, beta = inputs
     cu_seqlens = torch.tensor([0, 64, 128], device="cuda", dtype=torch.int32)
     slots = torch.tensor([3, 0], device="cuda", dtype=torch.int32)
@@ -528,7 +515,7 @@ def test_paged_chunk_kda_ignores_padding_slots():
 def test_paged_chunk_kda_initializes_empty_new_slots():
     """An empty fresh sequence still clears the newly assigned cache slot."""
     torch.manual_seed(46)
-    inputs = tuple(tensor.detach() for tensor in _inputs(tokens=128, heads=2))
+    inputs = _inputs(tokens=128, heads=2, requires_grad=False)
     q, k, v, cumulative_gate, beta = inputs
     cu_seqlens = torch.tensor([0, 0, 128, 128], device="cuda", dtype=torch.int32)
     slots = torch.tensor([4, 2, 3], device="cuda", dtype=torch.int32)
@@ -556,7 +543,7 @@ def test_paged_chunk_kda_initializes_empty_new_slots():
 
 def test_paged_chunk_kda_zero_initializes_new_slots():
     torch.manual_seed(47)
-    inputs = tuple(tensor.detach() for tensor in _inputs(tokens=128, heads=2))
+    inputs = _inputs(tokens=128, heads=2, requires_grad=False)
     q, k, v, cumulative_gate, beta = inputs
     cu_seqlens = torch.tensor([0, 64, 128], device="cuda", dtype=torch.int32)
     slots = torch.tensor([4, 2], device="cuda", dtype=torch.int32)
@@ -638,7 +625,7 @@ def test_chunk_kda_selects_direct_dense_or_ragged_route(
 
     monkeypatch.setattr(module, "chunk_fwd_op", dense_forward)
     monkeypatch.setattr(module, "chunk_fwd_ragged_op", ragged_forward)
-    inputs = tuple(tensor.detach() for tensor in _inputs(batch=batch, tokens=tokens))
+    inputs = _inputs(batch=batch, tokens=tokens, requires_grad=False)
     cu_seqlens = (
         None
         if explicit_offsets is None
@@ -656,7 +643,7 @@ def test_optimized_chunk_kda_dense_batch_matches_equal_length_packing():
     """Lower a dense batch to independent equal-length packed sequences."""
     torch.manual_seed(43)
     dense_inputs = _inputs(batch=2, tokens=128, heads=2, initial_state=True)
-    packed_inputs = _clone_inputs(dense_inputs)
+    packed_inputs = clone_kda_inputs(dense_inputs)
     q, k, v, gate, beta, initial_state = packed_inputs
     packed_shape = (1, 256, 2, 128)
     packed_inputs = (
@@ -701,7 +688,7 @@ def test_chunk_kda_single_sequence_metadata_matches_dense_path():
     """Treat caller-provided ``[0, T]`` metadata as the dense degenerate case."""
     torch.manual_seed(17)
     dense_inputs = _inputs(tokens=128, heads=2, initial_state=True)
-    explicit_inputs = _clone_inputs(dense_inputs)
+    explicit_inputs = clone_kda_inputs(dense_inputs)
     # Pinned: the dense and ragged lowerings have different tuning keys, so timing noise could
     # pick different backward tiles for each and change gradient bits.
     pinned = {"autotune": False}
@@ -790,7 +777,7 @@ def test_kda_tensor_descriptor_and_pointer_paths_match(monkeypatch):
         module = importlib.import_module(module_name)
         monkeypatch.setattr(module, attribute, lambda *_tensors: False)
 
-    pointer_inputs = _clone_inputs(descriptor_inputs)
+    pointer_inputs = clone_kda_inputs(descriptor_inputs)
     pointer_output, state = chunk_kda(*pointer_inputs)
     assert state is None
     pointer_gradients = torch.autograd.grad(pointer_output, pointer_inputs, d_output)
@@ -831,7 +818,7 @@ def test_kda_offset_width_specializations_match(monkeypatch):
         module = importlib.import_module(module_name)
         monkeypatch.setattr(module, "requires_int64_offsets", lambda *_tensors: True)
 
-    inputs64 = _clone_inputs(inputs)
+    inputs64 = clone_kda_inputs(inputs)
     output64, state = chunk_kda(*inputs64)
     assert state is None
     gradients64 = torch.autograd.grad(output64, inputs64, d_output)
@@ -845,22 +832,14 @@ def test_kda_offset_width_specializations_match(monkeypatch):
 def test_chunk_kda_op_registration(dtype):
     """Validate schema, fake tensors, and AOT dispatch for both raw forward operators."""
     torch.manual_seed(5)
-    q, k, v, gate, beta, initial_state = _inputs(initial_state=True, dtype=dtype)
+    q, k, v, gate, beta, initial_state = _inputs(
+        initial_state=True, dtype=dtype, requires_grad=False
+    )
     cumulative_gate = chunk_cumsum_ref(gate * LOG2_E, 64)
     q, k, v = _strided_qkv_views(q, k, v)
     # The raw operators are intentionally not differentiable; autograd lives in the
     # _ChunkKDA autograd.Function, covered by the gradient tests above.
-    args = (
-        q.detach(),
-        k.detach(),
-        v.detach(),
-        cumulative_gate.detach(),
-        beta.detach(),
-        initial_state.detach(),
-        _DEFAULT_SCALE,
-        True,
-        "auto",
-    )
+    args = (q, k, v, cumulative_gate, beta, initial_state, _DEFAULT_SCALE, True, "auto")
     torch.library.opcheck(chunk_fwd_op, args, rtol=2e-2, atol=2e-3)
     torch.library.opcheck(chunk_fwd_with_state_op, args, rtol=2e-2, atol=2e-3)
 
@@ -869,7 +848,7 @@ def test_chunk_kda_op_registration(dtype):
 def test_chunk_kda_paged_op_registration(state_dtype: torch.dtype):
     """Validate the mutating paged schema, fake tensor, and AOT behavior."""
     torch.manual_seed(37)
-    q, k, v, cumulative_gate, beta = (tensor.detach() for tensor in _inputs(tokens=128, heads=2))
+    q, k, v, cumulative_gate, beta = _inputs(tokens=128, heads=2, requires_grad=False)
     cu_seqlens = torch.tensor([0, 64, 128], device="cuda", dtype=torch.int32)
     metadata = prepare_ragged_chunk_metadata(cu_seqlens, q.shape[1], 64)
     _storage, pool = strided_state_pool(5, q.shape[2], 128, 128, prefix=0, dtype=state_dtype)
@@ -901,68 +880,35 @@ def test_chunk_kda_paged_op_registration(state_dtype: torch.dtype):
 def test_chunk_kda_backward_op_registration(dtype):
     """Validate the intentionally first-order backward operator registrations."""
     torch.manual_seed(6)
-    q, k, v, gate, beta, initial_state = _inputs(initial_state=True, dtype=dtype)
+    q, k, v, gate, beta, initial_state = _inputs(
+        initial_state=True, dtype=dtype, requires_grad=False
+    )
     cumulative_gate = chunk_cumsum_ref(gate * LOG2_E, 64)
-    with torch.no_grad():
-        _output, state, Aqk, Akk = chunk_fwd_with_state_op(
-            q,
-            k,
-            v,
-            cumulative_gate,
-            beta,
-            initial_state,
-            _DEFAULT_SCALE,
-            True,
-            "auto",
+    operands = (q, k, v, cumulative_gate, beta)
+    _, state, Aqk, Akk = chunk_fwd_with_state_op(
+        *operands, initial_state, _DEFAULT_SCALE, True, "auto"
+    )
+    for op, entry in ((chunk_bwd_op, None), (chunk_bwd_with_state_grad_op, initial_state)):
+        torch.library.opcheck(
+            op,
+            (
+                *operands,
+                Aqk,
+                Akk,
+                None,
+                None,
+                None,
+                torch.randn_like(state),
+                entry,
+                _DEFAULT_SCALE,
+                False,
+                True,
+                "auto",
+            ),
+            test_utils=("test_schema", "test_faketensor", "test_aot_dispatch_dynamic"),
+            rtol=2e-2,
+            atol=2e-3,
         )
-    torch.library.opcheck(
-        chunk_bwd_op,
-        (
-            q.detach(),
-            k.detach(),
-            v.detach(),
-            cumulative_gate.detach(),
-            beta.detach(),
-            Aqk,
-            Akk,
-            None,
-            None,
-            None,
-            torch.randn_like(state),
-            None,
-            _DEFAULT_SCALE,
-            False,
-            True,
-            "auto",
-        ),
-        test_utils=("test_schema", "test_faketensor", "test_aot_dispatch_dynamic"),
-        rtol=2e-2,
-        atol=2e-3,
-    )
-    torch.library.opcheck(
-        chunk_bwd_with_state_grad_op,
-        (
-            q.detach(),
-            k.detach(),
-            v.detach(),
-            cumulative_gate.detach(),
-            beta.detach(),
-            Aqk,
-            Akk,
-            None,
-            None,
-            None,
-            torch.randn_like(state),
-            initial_state.detach(),
-            _DEFAULT_SCALE,
-            False,
-            True,
-            "auto",
-        ),
-        test_utils=("test_schema", "test_faketensor", "test_aot_dispatch_dynamic"),
-        rtol=2e-2,
-        atol=2e-3,
-    )
 
 
 @pytest.mark.parametrize(
@@ -980,65 +926,42 @@ def test_chunk_kda_fullgraph_forward_and_backward(dtype, initial_state, output_f
     """Capture the public operation and its registered backward as one strict graph."""
     torch.manual_seed(7)
     eager_inputs = _inputs(initial_state=initial_state, dtype=dtype)
-    compiled_inputs = _clone_inputs(eager_inputs)
+    compiled_inputs = clone_kda_inputs(eager_inputs)
 
     def operation(*args):
         return chunk_kda(*args, output_final_state=output_final_state)
 
-    expected_output, expected_state = operation(*eager_inputs)
-    actual_output, actual_state = torch.compile(operation, fullgraph=True)(*compiled_inputs)
-    torch.testing.assert_close(actual_output, expected_output)
+    expected = operation(*eager_inputs)
+    actual = torch.compile(operation, fullgraph=True)(*compiled_inputs)
     if output_final_state:
-        assert actual_state is not None and expected_state is not None
-        torch.testing.assert_close(actual_state, expected_state)
+        assert actual[1] is not None and expected[1] is not None
     else:
-        assert actual_state is None and expected_state is None
-
-    d_output = torch.randn_like(expected_output)
-    expected_results = (
-        (expected_output,) if expected_state is None else (expected_output, expected_state)
-    )
-    actual_results = (actual_output,) if actual_state is None else (actual_output, actual_state)
-    cotangents = (
-        (d_output,) if expected_state is None else (d_output, torch.randn_like(expected_state))
-    )
-    expected_gradients = torch.autograd.grad(expected_results, eager_inputs, cotangents)
-    actual_gradients = torch.autograd.grad(actual_results, compiled_inputs, cotangents)
-    for actual_gradient, expected_gradient in zip(
-        actual_gradients,
-        expected_gradients,
-        strict=True,
-    ):
-        torch.testing.assert_close(actual_gradient, expected_gradient)
+        assert actual[1] is None and expected[1] is None
+        actual, expected = actual[:1], expected[:1]
+    _assert_outputs_and_gradients_match(actual, expected, compiled_inputs, eager_inputs)
 
 
 def test_chunk_kda_shape_packed_batch_fullgraph_forward_and_backward():
     """Compile generated dense-batch boundaries through graph-safe packed scheduling."""
     torch.manual_seed(47)
     eager_inputs = _inputs(batch=2, tokens=128)
-    compiled_inputs = _clone_inputs(eager_inputs)
+    compiled_inputs = clone_kda_inputs(eager_inputs)
 
     def operation(*args):
         return chunk_kda(*args)[0]
 
     expected = operation(*eager_inputs)
     actual = torch.compile(operation, fullgraph=True)(*compiled_inputs)
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-
-    d_output = torch.randn_like(expected)
-    expected_gradients = torch.autograd.grad(expected, eager_inputs, d_output)
-    actual_gradients = torch.autograd.grad(actual, compiled_inputs, d_output)
-    for actual_gradient, expected_gradient in zip(
-        actual_gradients, expected_gradients, strict=True
-    ):
-        torch.testing.assert_close(actual_gradient, expected_gradient, rtol=0, atol=0)
+    _assert_outputs_and_gradients_match(
+        (actual,), (expected,), compiled_inputs, eager_inputs, exact=True
+    )
 
 
 def test_chunk_kda_packed_fullgraph_forward_and_backward():
     """Keep packed metadata inside the strict compiled forward and backward graph."""
     torch.manual_seed(17)
     eager_inputs = _inputs(tokens=128, heads=2)
-    compiled_inputs = list(_clone_inputs(eager_inputs))
+    compiled_inputs = list(clone_kda_inputs(eager_inputs))
     compiled_inputs[:3] = _strided_qkv_views(*eager_inputs[:3])
     compiled_inputs = tuple(compiled_inputs)
     assert not any(tensor.is_contiguous() for tensor in compiled_inputs[:3])
@@ -1049,23 +972,14 @@ def test_chunk_kda_packed_fullgraph_forward_and_backward():
 
     expected = operation(*eager_inputs)
     actual = torch.compile(operation, fullgraph=True)(*compiled_inputs)
-    torch.testing.assert_close(actual, expected)
-    d_output = torch.randn_like(expected)
-    expected_gradients = torch.autograd.grad(expected, eager_inputs, d_output)
-    actual_gradients = torch.autograd.grad(actual, compiled_inputs, d_output)
-    for actual_gradient, expected_gradient in zip(
-        actual_gradients,
-        expected_gradients,
-        strict=True,
-    ):
-        torch.testing.assert_close(actual_gradient, expected_gradient)
+    _assert_outputs_and_gradients_match((actual,), (expected,), compiled_inputs, eager_inputs)
 
 
 @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
 def test_paged_chunk_kda_fullgraph_compile(state_dtype: torch.dtype):
     """Compile the public paged path while preserving in-place cache updates."""
     torch.manual_seed(41)
-    inputs = tuple(tensor.detach() for tensor in _inputs(tokens=192, heads=2))
+    inputs = _inputs(tokens=192, heads=2, requires_grad=False)
     cu_seqlens = torch.tensor([0, 64, 192], device="cuda", dtype=torch.int32)
     slots = torch.tensor([5, 2], device="cuda", dtype=torch.int32)
     eager_storage, eager_pool = strided_state_pool(
@@ -1095,7 +1009,7 @@ def test_chunk_kda_fullgraph_unaligned_qkv_fallback():
     """Apply the same runtime alignment fallback in eager and compiled execution."""
     torch.manual_seed(31)
     expected_inputs = _inputs(heads=2)
-    actual_inputs = list(_clone_inputs(expected_inputs))
+    actual_inputs = list(clone_kda_inputs(expected_inputs))
     actual_inputs[:3] = tuple(_unaligned_view(tensor) for tensor in actual_inputs[:3])
     actual_inputs = tuple(actual_inputs)
     assert all(tensor.data_ptr() % 16 == 2 for tensor in actual_inputs[:3])
@@ -1105,14 +1019,7 @@ def test_chunk_kda_fullgraph_unaligned_qkv_fallback():
 
     expected = operation(*expected_inputs)
     actual = torch.compile(operation, fullgraph=True)(*actual_inputs)
-    torch.testing.assert_close(actual, expected)
-    d_output = torch.randn_like(expected)
-    expected_gradients = torch.autograd.grad(expected, expected_inputs, d_output)
-    actual_gradients = torch.autograd.grad(actual, actual_inputs, d_output)
-    for actual_gradient, expected_gradient in zip(
-        actual_gradients, expected_gradients, strict=True
-    ):
-        torch.testing.assert_close(actual_gradient, expected_gradient)
+    _assert_outputs_and_gradients_match((actual,), (expected,), actual_inputs, expected_inputs)
 
 
 def test_chunk_kda_reduce_overhead_backward():
@@ -1157,7 +1064,7 @@ def test_chunk_kda_cuda_graph_replay():
 
     with torch.no_grad():
         inputs[2].mul_(0.5)
-    expected_inputs = _clone_inputs(inputs)
+    expected_inputs = clone_kda_inputs(inputs)
     expected_output, expected_state = chunk_kda(*expected_inputs, output_final_state=True)
     assert expected_state is not None
     expected_gradients = torch.autograd.grad(
@@ -1193,7 +1100,7 @@ def test_chunk_kda_packed_cuda_graph_replays_boundaries_and_backward(dtype):
     with torch.no_grad():
         inputs[2].mul_(0.5)
         cu_seqlens.copy_(torch.tensor([0, 128, 192], device="cuda", dtype=torch.int32))
-    expected_inputs = _clone_inputs(inputs)
+    expected_inputs = clone_kda_inputs(inputs)
     expected_output, _ = chunk_kda(*expected_inputs, cu_seqlens=cu_seqlens)
     expected_gradients = torch.autograd.grad(expected_output.float().sum(), expected_inputs)
     graph.replay()
@@ -1208,7 +1115,7 @@ def test_chunk_kda_packed_cuda_graph_replays_boundaries_and_backward(dtype):
 def test_paged_chunk_kda_cuda_graph_replay(state_dtype: torch.dtype):
     """Replay changed cache routing, values, and packed boundaries."""
     torch.manual_seed(43)
-    inputs = tuple(tensor.detach() for tensor in _inputs(tokens=192, heads=2))
+    inputs = _inputs(tokens=192, heads=2, requires_grad=False)
     q, k, v, cumulative_gate, beta = inputs
     cu_seqlens = torch.tensor([0, 64, 192], device="cuda", dtype=torch.int32)
     slots = torch.tensor([5, 2], device="cuda", dtype=torch.int32)
@@ -1306,7 +1213,7 @@ def test_chunk_kda_forward_prefix_ignores_future_tokens(cut):
 
 def test_chunk_kda_validates_public_contract():
     """Reject malformed inputs at the opaque boundary before a kernel launch."""
-    q, k, v, gate, beta = (tensor.detach() for tensor in _inputs())
+    q, k, v, gate, beta = _inputs(requires_grad=False)
 
     with pytest.raises(ValueError, match="k must have shape"):
         chunk_kda(q, k[:, :-1], v, gate, beta)
@@ -1323,7 +1230,7 @@ def test_chunk_kda_validates_public_contract():
 
 
 def test_paged_chunk_kda_validates_public_contract():
-    q, k, v, gate, beta = (tensor.detach() for tensor in _inputs())
+    q, k, v, gate, beta = _inputs(requires_grad=False)
     _storage, pool = strided_state_pool(3, q.shape[2], 128, 128, prefix=0)
     slots = torch.tensor([2], device="cuda", dtype=torch.int32)
 
@@ -1354,9 +1261,7 @@ def test_paged_chunk_kda_replay_prefill_scaling(
 ):
     """Replay prefill supports large feature grids and many short requests."""
     if active:
-        inputs = tuple(
-            tensor.detach() for tensor in _inputs(batch=num_sequences, tokens=tokens, heads=heads)
-        )
+        inputs = _inputs(batch=num_sequences, tokens=tokens, heads=heads, requires_grad=False)
         expected, _ = chunk_kda(
             *inputs,
             kernel_options={"backend": backend, "schedule": "static", "autotune": False},
@@ -1431,8 +1336,8 @@ def test_paged_chunk_kda_replay_matches_unsplit_chunk_execution(
 ):
     """Execution partitioning and cache routing preserve canonical chunk results."""
     torch.manual_seed(48)
-    q, k, v, gate, beta = (
-        tensor.detach() for tensor in _inputs(batch=len(slots), tokens=total_tokens, heads=2)
+    q, k, v, gate, beta = _inputs(
+        batch=len(slots), tokens=total_tokens, heads=2, requires_grad=False
     )
     expected, _ = chunk_kda(
         q,
@@ -1539,7 +1444,7 @@ def test_paged_chunk_kda_packed_replay_matches_independent_sequences(
 ):
     """Packed replay uses logical sequence metadata while reading batch row zero."""
     torch.manual_seed(51)
-    q, k, v, gate, beta = (tensor.detach() for tensor in _inputs(tokens=64, heads=2))
+    q, k, v, gate, beta = _inputs(tokens=64, heads=2, requires_grad=False)
     cu_seqlens = torch.tensor([0, 32, 64], device="cuda", dtype=torch.int32)
     state_indices = torch.tensor(slots, device="cuda", dtype=torch.int32)
     initial_flags = torch.tensor(has_initial_state, device="cuda")
@@ -1600,13 +1505,11 @@ def test_paged_chunk_kda_packed_replay_matches_independent_sequences(
 def test_paged_chunk_kda_replay_compile_and_cuda_graph(mode: str, backend: str):
     """Compile and CUDA-graph replay the public decode and packed-prefill routes."""
     torch.manual_seed(49 if mode == "decode" else 52)
-    q, k, v, gate, beta = (
-        tensor.detach()
-        for tensor in _inputs(
-            batch=2 if mode == "decode" else 1,
-            tokens=1 if mode == "decode" else 64,
-            heads=2,
-        )
+    q, k, v, gate, beta = _inputs(
+        batch=2 if mode == "decode" else 1,
+        tokens=1 if mode == "decode" else 64,
+        heads=2,
+        requires_grad=False,
     )
     state_indices = torch.tensor(
         [3, 1] if mode == "decode" else [2, 3],
@@ -1734,7 +1637,7 @@ def test_paged_chunk_kda_replay_shapes_reuse_compiled_kernels(
     )
     for index, (batch, tokens, requests) in enumerate(shapes):
         torch.manual_seed(index)
-        inputs = tuple(tensor.detach() for tensor in _inputs(batch=batch, tokens=tokens, heads=2))
+        inputs = _inputs(batch=batch, tokens=tokens, heads=2, requires_grad=False)
         cu_seqlens = None
         if mode == "prefill" and batch == 1:
             cu_seqlens = torch.linspace(0, tokens, requests + 1, device="cuda").round().int()
@@ -1756,7 +1659,7 @@ def test_paged_chunk_kda_replay_shapes_reuse_compiled_kernels(
 def test_paged_chunk_kda_replay_rejects_routes_aliasing_the_state_pool(backend: str):
     """Replay writes the pool while it still reads the routes, so routes stored inside the pool
     are rejected before anything is mutated."""
-    q, k, v, gate, beta = (tensor.detach() for tensor in _inputs(batch=2, tokens=1, heads=2))
+    q, k, v, gate, beta = _inputs(batch=2, tokens=1, heads=2, requires_grad=False)
     state_cache = torch.zeros(4, 2, 128, 128, device="cuda")
     state_indices = state_cache.view(torch.int32).view(-1)[-2:]
     state_indices.copy_(torch.tensor([3, 1], dtype=torch.int32))
@@ -1783,7 +1686,7 @@ def test_paged_chunk_kda_replay_rejects_routes_aliasing_the_state_pool(backend: 
 
 def test_paged_chunk_kda_replay_custom_op_registration():
     """Validate mutation schemas and fake metadata for replay cache operations."""
-    q, k, v, gate, beta = (tensor.detach() for tensor in _inputs(batch=2, tokens=1, heads=2))
+    q, k, v, gate, beta = _inputs(batch=2, tokens=1, heads=2, requires_grad=False)
     state_cache = torch.zeros(4, 2, 128, 128, device="cuda")
     replay_state = tuple(
         tensor.new_zeros((4, 64, *tensor.shape[2:])) for tensor in (q, k, v, gate, beta)
