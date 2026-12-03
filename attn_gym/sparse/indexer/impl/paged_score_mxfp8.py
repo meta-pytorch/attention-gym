@@ -150,7 +150,7 @@ class PagedMXFP8Score(PagedWarpdriveScore):
         self.acc = Ring(self.acc_stages, Umma, Threads, release_fence="tmem_load")
         self.tmem_plan = (
             TmemPlan()
-            .region("acc", _HEAD_TILE, self.acc_stages)
+            .region("acc", _HEAD_TILE * self.acc_stages)  # The handle selects its slot at runtime.
             .region("Ksf", self.sf_cols, self.acc_stages)
             .region("Qsf", self.sf_cols)
         )
