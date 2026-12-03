@@ -9,12 +9,12 @@ import torch.nn.functional as F
 
 pytest.importorskip("cutlass.cute")
 
-from attn_gym._backends.arch import cuda_runs_sm100_kernels
+from qwen_decode import SMALL_MOE, forced_expert_metrics
+
 from attn_gym.warpdrive.examples import qwen_megakernel as mk
 from attn_gym.warpdrive.examples.megakernel.constants import BLOCK
 from attn_gym.warpdrive.examples.qwen_megakernel import ref as ref_module
 from attn_gym.warpdrive.examples.qwen_megakernel.ref import (
-    QwenConfig,
     compare_logits,
     decode_step_ref,
     forward_tokens,
@@ -29,29 +29,15 @@ pytestmark = pytest.mark.usefixtures("release_cuda_memory")
 MAX_LEN = 256
 
 
-def require_sm100():
-    if not cuda_runs_sm100_kernels():
-        pytest.skip("the megakernel requires an SM100-family GPU")
-
-
-# A small Qwen3-MoE with Qwen3-30B-A3B's heads, expert count and top-k.
-SMALL_MOE = QwenConfig(
-    hidden_size=1024, num_layers=2, num_q_heads=32, num_kv_heads=4, intermediate_size=1024,
-    vocab_size=4096, num_experts=128, experts_per_token=8, moe_intermediate_size=256,
-)  # fmt: skip
-
-
 def check_moe_step(monkeypatch, runner, weights, caches, token, pos, error_factor=2.0):
     """One megakernel step against the reference forced onto the kernel's experts: logits within
     the bf16 error budget. Unforced, a layer may route differently only at a near-tie: the
     reference's margin between ranks k and k + 1 is within the two router logits' difference."""
     logits = runner(weights, token, pos, *[c.clone() for c in caches])
     experts = runner.routed_experts()
-    ref = decode_step_ref(weights, token, pos, *[c.clone() for c in caches], experts=experts)
-    high = decode_step_ref(
-        weights, token, pos, *[c.clone() for c in caches], dtype=torch.float32, experts=experts
+    metrics = forced_expert_metrics(
+        logits, weights, token, pos, caches, experts, error_factor=error_factor
     )
-    metrics = compare_logits(logits, ref, high, error_factor=error_factor)
     assert metrics["passed"], metrics
     ours = runner.values("router_logits")
     recorded = []
@@ -73,10 +59,9 @@ def check_moe_step(monkeypatch, runner, weights, caches, token, pos, error_facto
 
 
 @pytest.mark.parametrize("engine", ["cuda_core", "tcgen05"])
-def test_moe_random_weights(monkeypatch, engine):
+def test_moe_random_weights(requires_blackwell, monkeypatch, engine):
     """Routing, expert-gathered gate/up and down, and the folded routing weights on a small MoE.
     No checkpoint needed."""
-    require_sm100()
     weights = random_weights(SMALL_MOE)
     runner = mk.QwenMegakernel(weights, MAX_LEN, engine=engine)
     for ctx in (100, 200):
@@ -84,10 +69,9 @@ def test_moe_random_weights(monkeypatch, engine):
         check_moe_step(monkeypatch, runner, weights, *state)
 
 
-def test_moe_router_ties_go_to_the_lower_expert():
+def test_moe_router_ties_go_to_the_lower_expert(requires_blackwell):
     """With every router row equal, all logits tie: the kernel and the reference both pick
     experts 0..k-1 with equal weights, so their logits agree to the bf16 budget unforced."""
-    require_sm100()
     weights = random_weights(SMALL_MOE)
     weights.router.copy_(weights.router[:, :1].expand_as(weights.router))
     runner = mk.QwenMegakernel(weights, MAX_LEN)
@@ -103,10 +87,9 @@ def test_moe_router_ties_go_to_the_lower_expert():
 
 @pytest.mark.xdist_group("qwen-large-checkpoints")
 @pytest.mark.parametrize("engine", ["cuda_core", "tcgen05"])
-def test_moe_checkpoint_decode_steps(monkeypatch, engine):
+def test_moe_checkpoint_decode_steps(requires_blackwell, monkeypatch, engine):
     """Qwen3-30B-A3B at short and long contexts (see check_moe_step). Skips unless the
     checkpoint is in the local HF cache; never downloads."""
-    require_sm100()
     hub = pytest.importorskip("huggingface_hub")
     path = hub.try_to_load_from_cache("Qwen/Qwen3-30B-A3B", "config.json")
     if not isinstance(path, str):
@@ -128,13 +111,12 @@ def test_moe_checkpoint_decode_steps(monkeypatch, engine):
 
 @pytest.mark.parametrize("engine", ["cuda_core", "tcgen05"])
 @pytest.mark.parametrize("normalized", [True, False])
-def test_moe_routing_in_the_kernel(normalized, engine):
+def test_moe_routing_in_the_kernel(requires_blackwell, normalized, engine):
     """Expert rows alone, from crafted router logits: the published activation of slot r is
     expert e_r's SiLU(gate) * up times its routing weight, so it shows both which rows the load
     warp fetched and the weight the compute warp applied. Layer 0 mixes signs and ties two
     negative logits at rank k (the lower expert wins); layer 1's logits are all equal. Without
     norm_topk_prob the weights are the plain softmax probabilities (summing well below one)."""
-    require_sm100()
     config = dataclasses.replace(SMALL_MOE, norm_topk_prob=normalized)
     weights = random_weights(config)
     runner = mk.QwenMegakernel(weights, MAX_LEN, ops=(mk.GATEUP,), engine=engine)
