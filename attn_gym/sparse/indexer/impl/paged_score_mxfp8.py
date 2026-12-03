@@ -63,6 +63,7 @@ from attn_gym.warpdrive import (
 )
 from attn_gym.warpdrive.cache import compile_tvm_ffi, get_compile_target, jit_cache
 
+from .mxfp8_mma import scale_layouts, scale_tensor, score_tile
 from .mxfp8_scale_copy import copy_scales
 from .paged_score_warpdrive import (
     _HEAD_TILE,
@@ -265,15 +266,9 @@ class PagedMXFP8Score(PagedWarpdriveScore):
         fragment_k = tiled_mma.make_fragment_A(params.sK)
         q = q.views(Q=StageView(tiled_mma.make_fragment_B(params.sQ), axis=3))
         k = k.views(K=StageView(fragment_k, axis=3))
-        k_layout = blockscaled_utils.make_tmem_layout_sfa(
-            tiled_mma, self.mma_tile, _SCALE_GROUP, params.sKsf[(None, None, None, 0)].layout
-        )
-        q_layout = blockscaled_utils.make_tmem_layout_sfb(
-            tiled_mma, self.mma_tile, _SCALE_GROUP, params.sQsf[(None, None, None, 0)].layout
-        )
+        k_layout, q_layout = scale_layouts(tiled_mma, self.mma_tile, params.sKsf, params.sQsf)
         ksf_base = tmem.ptr("Ksf")
-        tQsf = cute.make_tensor(cute.recast_ptr(tmem.ptr("Qsf"), dtype=Float8E8M0FNU), q_layout)
-        assert tcgen05.find_tmem_tensor_col_offset(tQsf) == self.sf_cols
+        tQsf = scale_tensor(tmem.ptr("Qsf"), q_layout, self.sf_cols)
         while work.valid:
             share = self.row_work(params, work.item, lane)
             if share.tiles > 0:
@@ -290,13 +285,9 @@ class PagedMXFP8Score(PagedWarpdriveScore):
                 for _ in cutlass.range(share.tiles, unroll=0):
                     acc_empty = acc.acquire()
                     k_full = k.wait()
-                    tKsf = cute.make_tensor(
-                        cute.recast_ptr(
-                            ksf_base + acc_empty.index * self.sf_cols, dtype=Float8E8M0FNU
-                        ),
-                        k_layout,
+                    tKsf = scale_tensor(
+                        ksf_base + acc_empty.index * self.sf_cols, k_layout, self.sf_cols
                     )
-                    assert tcgen05.find_tmem_tensor_col_offset(tKsf) == self.sf_cols
                     with (
                         ksf.consume() as scale,
                         unchecked(
@@ -306,18 +297,15 @@ class PagedMXFP8Score(PagedWarpdriveScore):
                         ),
                     ):
                         copy_scales(scale.view("Ksf", read=True, by="umma"), tKsf)
-                    for d_block in cutlass.range_constexpr(cute.size(fragment_k, mode=[2])):
-                        issue_mma = tiled_mma.with_()
-                        issue_mma.set(tcgen05.Field.ACCUMULATE, d_block != 0)
-                        issue_mma.set(tcgen05.Field.SFA, tKsf[(None, None, d_block)].iterator)
-                        issue_mma.set(tcgen05.Field.SFB, tQsf[(None, None, d_block)].iterator)
-                        cute.gemm(
-                            issue_mma,
-                            accumulator[(None, None, None, acc_empty.index)],
-                            k_full.view("K", None, None, d_block),
-                            q_full.view("Q", None, None, d_block),
-                            accumulator[(None, None, None, acc_empty.index)],
-                        )
+                    score_tile(
+                        tiled_mma,
+                        k_full,
+                        q_full,
+                        cute.size(fragment_k, mode=[2]),
+                        tKsf,
+                        tQsf,
+                        accumulator[(None, None, None, acc_empty.index)],
+                    )
                     acc_empty.commit()
                     k_full.release()
                 q_full.release()
