@@ -3,6 +3,7 @@
 import functools
 import math
 import sys
+from dataclasses import astuple
 from inspect import signature
 from itertools import pairwise
 from types import FunctionType
@@ -291,8 +292,9 @@ def _paged_prefill_reference(
     if cu_seqlens is None:
         output[~live] = 0
     else:
+        start = int(cu_seqlens[0])
         null_tokens = (~live).repeat_interleave(cu_seqlens.diff())
-        output[:, : null_tokens.numel()].masked_fill_(null_tokens[None, :, None], 0)
+        output[:, start : start + null_tokens.numel()].masked_fill_(null_tokens[None, :, None], 0)
     return output, expected_state
 
 
@@ -1657,38 +1659,18 @@ def test_short_conv_persistent_tma_input_gradient_replays_phase_wrap():
         device="cuda",
         dtype=torch.int32,
     )
-    base_args = (
-        input_config.threads,
-        input_config.channels_per_thread,
-        input_config.times_per_block,
-        weight_config.threads,
-        weight_config.channels_per_thread,
-        weight_config.times_per_block,
-    )
-    persistent_args = (*base_args, True)
-    static_args = (*base_args, False)
+    grad_configs = (*astuple(input_config), *astuple(weight_config))
 
-    _configured_backward_op(
-        x,
-        weight,
-        grad_output,
-        cu_seqlens,
-        None,
-        *persistent_args,
-        activation="silu",
-    )
+    def backward(*, persistent: bool):
+        return _configured_backward_op(
+            x, weight, grad_output, cu_seqlens, None, *grad_configs, persistent, activation="silu"
+        )
+
+    backward(persistent=True)
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        persistent_dx, persistent_dw = _configured_backward_op(
-            x,
-            weight,
-            grad_output,
-            cu_seqlens,
-            None,
-            *persistent_args,
-            activation="silu",
-        )
+        persistent_dx, persistent_dw = backward(persistent=True)
 
     second_worker_tile = workers * input_config.times_per_block
     replay_cases = (
@@ -1707,15 +1689,7 @@ def test_short_conv_persistent_tma_input_gradient_replays_phase_wrap():
             grad_output[:, active_tokens:].zero_()
         graph.replay()
         torch.cuda.synchronize()
-        static_dx, static_dw = _configured_backward_op(
-            x,
-            weight,
-            grad_output,
-            cu_seqlens,
-            None,
-            *static_args,
-            activation="silu",
-        )
+        static_dx, static_dw = backward(persistent=False)
         torch.testing.assert_close(
             persistent_dx[:, :active_tokens],
             static_dx[:, :active_tokens],
@@ -1806,136 +1780,72 @@ def test_short_conv_persistent_tma_input_gradient_validates_route():
             output.sum().backward()
 
 
-def test_short_conv_packed_stateful_cuda_graph_replays_boundaries_and_history():
-    """Replay fallback kernels after changing boundaries, active length, and history."""
-    x, weight = _inputs(tokens=31)
+@pytest.mark.parametrize(
+    "tokens,channels,before,after,grad_configs",
+    [
+        pytest.param(
+            31, 12, [0, 0, 11, 27, 27], [0, 0, 8, 23, 23], (128, 4, 10, 128, 4, 128), id="portable"
+        ),
+        pytest.param(
+            384,
+            512,
+            [0, 0, 3, 17, 129, 257, 301],
+            [0, 1, 8, 31, 130, 250, 279],
+            None,
+            id="packed-default",
+        ),
+    ],
+)
+def test_short_conv_packed_stateful_cuda_graph_replays_boundaries_and_history(
+    tokens, channels, before, after, grad_configs
+):
+    """Replay portable and staged schedules after boundary, length and history changes."""
+    x, weight = _inputs(tokens=tokens, channels=channels)
     grad_output = torch.randn_like(x)
-    cu_seqlens = torch.tensor([0, 0, 11, 27, 27], device="cuda", dtype=torch.int32)
+    cu_seqlens = torch.tensor(before, device="cuda", dtype=torch.int32)
     initial_state = torch.randn(
-        cu_seqlens.shape[0] - 1,
-        weight.shape[1] - 1,
-        x.shape[2],
-        device="cuda",
-        dtype=torch.bfloat16,
+        len(before) - 1, weight.shape[1] - 1, channels, device="cuda", dtype=x.dtype
     )
-    config = (128, 4, 10, 128, 4, 128, False)
-    _forward_op(x, weight, cu_seqlens, initial_state, activation="silu")
-    _configured_backward_with_state_grad_op(
-        x, weight, grad_output, cu_seqlens, initial_state, *config, activation="silu"
-    )
-    torch.cuda.synchronize()
+    if grad_configs is None:
+        defaults = ShortConvTunedConfig.default(x.dtype, packed=True)
+        grad_configs = (*astuple(defaults.input_gradient), *astuple(defaults.weight_gradient))
+    active_tokens = after[-1]
 
+    def run():
+        output = _forward_op(x, weight, cu_seqlens, initial_state, activation="silu")
+        dx, dw, dh = _configured_backward_with_state_grad_op(
+            x,
+            weight,
+            grad_output,
+            cu_seqlens,
+            initial_state,
+            *grad_configs,
+            False,
+            activation="silu",
+        )
+        # Only the active prefix of output and dx is defined after replay.
+        return output[:, :active_tokens], dx[:, :active_tokens], dw, dh
+
+    run()
+    torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        captured_output = _forward_op(x, weight, cu_seqlens, initial_state, activation="silu")
-        captured_gradients = _configured_backward_with_state_grad_op(
-            x, weight, grad_output, cu_seqlens, initial_state, *config, activation="silu"
-        )
+        captured = run()
+    graph.replay()
+    first_dx, first_dw = captured[1].clone(), captured[2].clone()
 
-    active_tokens = 23
     with torch.no_grad():
         initial_state.add_(0.25)
-        cu_seqlens.copy_(
-            torch.tensor([0, 0, 8, active_tokens, active_tokens], device="cuda", dtype=torch.int32)
-        )
+        cu_seqlens.copy_(cu_seqlens.new_tensor(after))
         x[:, active_tokens:].fill_(float("nan"))
         grad_output[:, active_tokens:].fill_(float("nan"))
     graph.replay()
     torch.cuda.synchronize()
 
-    expected_output = _forward_op(x, weight, cu_seqlens, initial_state, activation="silu")
-    expected_gradients = _configured_backward_with_state_grad_op(
-        x, weight, grad_output, cu_seqlens, initial_state, *config, activation="silu"
-    )
-    torch.testing.assert_close(
-        captured_output[:, :active_tokens], expected_output[:, :active_tokens], rtol=0, atol=0
-    )
-    torch.testing.assert_close(
-        captured_gradients[0][:, :active_tokens],
-        expected_gradients[0][:, :active_tokens],
-        rtol=0,
-        atol=0,
-    )
-    for actual_gradient, expected_gradient in zip(
-        captured_gradients[1:],
-        expected_gradients[1:],
-        strict=True,
-    ):
-        torch.testing.assert_close(actual_gradient, expected_gradient, rtol=0, atol=0)
-
-
-def test_short_conv_packed_stateful_tma_cuda_graph_replays_boundaries_and_history():
-    """Reread boundaries, active length, and caller history in packed TMA replay."""
-    x, weight = _inputs(tokens=384, channels=512)
-    grad_output = torch.randn_like(x)
-    cu_seqlens = torch.tensor(
-        [0, 0, 3, 17, 129, 257, 301],
-        device="cuda",
-        dtype=torch.int32,
-    )
-    initial_state = torch.randn(
-        cu_seqlens.shape[0] - 1,
-        weight.shape[1] - 1,
-        x.shape[2],
-        device="cuda",
-        dtype=x.dtype,
-    )
-    defaults = ShortConvTunedConfig.default(x.dtype, packed=True)
-    config = (
-        defaults.input_gradient.threads,
-        defaults.input_gradient.channels_per_thread,
-        defaults.input_gradient.times_per_block,
-        defaults.weight_gradient.threads,
-        defaults.weight_gradient.channels_per_thread,
-        defaults.weight_gradient.times_per_block,
-        False,
-    )
-    _configured_backward_with_state_grad_op(
-        x, weight, grad_output, cu_seqlens, initial_state, *config, activation="silu"
-    )
-    torch.cuda.synchronize()
-
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        captured_gradients = _configured_backward_with_state_grad_op(
-            x, weight, grad_output, cu_seqlens, initial_state, *config, activation="silu"
-        )
-
-    first_gradients = tuple(gradient.clone() for gradient in captured_gradients)
-    active_tokens = 279
-    with torch.no_grad():
-        initial_state.add_(0.25)
-        cu_seqlens.copy_(
-            torch.tensor(
-                [0, 1, 8, 31, 130, 250, active_tokens],
-                device="cuda",
-                dtype=torch.int32,
-            )
-        )
-        x[:, active_tokens:].fill_(float("nan"))
-        grad_output[:, active_tokens:].fill_(float("nan"))
-    graph.replay()
-    torch.cuda.synchronize()
-
-    assert not torch.equal(
-        captured_gradients[0][:, :active_tokens], first_gradients[0][:, :active_tokens]
-    )
-    assert not torch.equal(captured_gradients[1], first_gradients[1])
-    expected_gradients = _configured_backward_with_state_grad_op(
-        x, weight, grad_output, cu_seqlens, initial_state, *config, activation="silu"
-    )
-    torch.testing.assert_close(
-        captured_gradients[0][:, :active_tokens],
-        expected_gradients[0][:, :active_tokens],
-        rtol=0,
-        atol=0,
-    )
-    for actual_gradient, expected_gradient in zip(
-        captured_gradients[1:],
-        expected_gradients[1:],
-        strict=True,
-    ):
-        torch.testing.assert_close(actual_gradient, expected_gradient, rtol=0, atol=0)
+    assert not torch.equal(captured[1], first_dx)
+    assert not torch.equal(captured[2], first_dw)
+    for replayed, eager in zip(captured, run(), strict=True):
+        torch.testing.assert_close(replayed, eager, rtol=0, atol=0)
 
 
 def test_short_conv_identity_activation_packed_stateful():
