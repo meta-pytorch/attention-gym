@@ -44,7 +44,8 @@ Layouts bind later because they often depend on the entry point's tiled MMA.
 - `self.buffer(name)` returns the whole tensor after `begin_roles()`. These tensors bypass
   handle stage selection and acquire no channel ownership.
 - `stage_axis` defaults to the last layout mode. For a bound buffer, that mode's extent must
-  be static and equal the channel's stage count.
+  be static and equal the channel's stage count. A rank-1 layout is all stage mode: an
+  unbound buffer may use one, but a bound buffer needs a per-stage mode, e.g. `(1, n)`.
 - `buffer=` takes one buffer or a nonempty dictionary of named buffers from this kernel's
   plan. It cannot combine with `payload=`.
 
