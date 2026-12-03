@@ -284,6 +284,37 @@ def _selection_errors(
     return actual_error, eager_error, magnitude.amax(-1, keepdim=True)
 
 
+def assert_indexer_indices(
+    actual: torch.Tensor,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    topk: int,
+    causal: bool,
+    compress_ratio: int = 1,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Check the dense ID contract and return the valid slots and causal prefix sizes."""
+    batch, tokens = q.shape[:2]
+    candidates = k.shape[1]
+    assert candidates == tokens // compress_ratio
+    assert actual.shape == (batch, tokens, topk)
+    assert actual.dtype == torch.int32
+    assert actual.device == q.device
+    assert actual.is_contiguous()
+    assert not actual.requires_grad
+    valid = actual >= 0
+    assert not ((actual < -1) | (actual >= candidates)).any()
+    row = torch.arange(tokens, device=q.device).view(1, tokens, 1)
+    visible = (row + 1) // compress_ratio
+    width = min(topk, candidates)
+    counts = visible.clamp_max(width) if causal else torch.full_like(row, width)
+    assert torch.equal(valid.sum(-1, keepdim=True), counts.expand(batch, -1, -1))
+    if causal:
+        assert not (valid & (actual >= visible)).any()
+    ordered = actual.sort(-1).values
+    assert not ((ordered[..., 1:] == ordered[..., :-1]) & (ordered[..., 1:] >= 0)).any()
+    return valid, visible
+
+
 @torch.no_grad()
 def assert_indexer_selection(
     actual: torch.Tensor,
@@ -303,25 +334,10 @@ def assert_indexer_selection(
     errors without cancellation shrinking the budget. Twice that score error
     bounds a selection boundary swap; scores have no FP16/BF16 output rounding.
     """
+    valid, visible = assert_indexer_indices(actual, q, k, topk, causal, compress_ratio)
     batch, tokens, heads, dim = q.shape
     candidates = k.shape[1]
-    assert candidates == tokens // compress_ratio
-    assert actual.shape == (batch, tokens, topk)
-    assert actual.dtype == torch.int32
-    assert actual.device == q.device
-    assert actual.is_contiguous()
-    assert not actual.requires_grad
-    valid = actual >= 0
-    assert not ((actual < -1) | (actual >= candidates)).any()
-    row = torch.arange(tokens, device=q.device).view(1, tokens, 1)
-    visible = (row + 1) // compress_ratio
     width = min(topk, candidates)
-    counts = visible.clamp_max(width) if causal else torch.full_like(row, width)
-    assert torch.equal(valid.sum(-1, keepdim=True), counts.expand(batch, -1, -1))
-    if causal:
-        assert not (valid & (actual >= visible)).any()
-    ordered = actual.sort(-1).values
-    assert not ((ordered[..., 1:] == ordered[..., :-1]) & (ordered[..., 1:] >= 0)).any()
     if width == 0:
         return
 
