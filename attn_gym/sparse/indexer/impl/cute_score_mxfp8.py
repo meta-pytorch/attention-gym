@@ -41,7 +41,7 @@ from attn_gym.warpdrive.cache import (
 from .cute_kernel_base import ScoreParams
 from .cute_score import IndexerScoreKernel
 from .cute_score_inputs import fake_score_operands
-from .mxfp8_mma import scale_layouts, scale_tensor, score_tile
+from .mxfp8_mma import SCALE_GROUP, scale_layouts, scale_tensor, score_tile
 from .mxfp8_scale_copy import copy_scales
 
 
@@ -348,10 +348,10 @@ class IndexerMXFP8ScoreKernel(IndexerScoreKernel):
                 "K": k_layout,
                 "Q": q_layout,
                 "Ksf": blockscaled_utils.make_smem_layout_sfa(
-                    tiled_mma, self.mma_tile, 32, self.k_stages
+                    tiled_mma, self.mma_tile, SCALE_GROUP, self.k_stages
                 ),
                 "Qsf": blockscaled_utils.make_smem_layout_sfb(
-                    tiled_mma, self.mma_tile, 32, self.q_stages
+                    tiled_mma, self.mma_tile, SCALE_GROUP, self.q_stages
                 ),
             },
         )
@@ -401,7 +401,7 @@ class IndexerMXFP8ScoreKernel(IndexerScoreKernel):
             tcgen05.MmaMXF8F6F4Op(
                 self.dtype,
                 self.dtype,
-                (*self.mma_tile[:2], 32),
+                (*self.mma_tile[:2], SCALE_GROUP),
                 tcgen05.CtaGroup.ONE,
                 tcgen05.OperandSource.SMEM,
                 cute.nvgpu.OperandMajorMode.K,
@@ -490,14 +490,14 @@ def _compile_mxfp8_kernel(operation: IndexerMXFP8ScoreKernel) -> Callable[..., N
     )
     q_scale = make_fake_strided_tensor(
         cutlass.Float8E8M0FNU,
-        (*q.shape[:-1], operation.head_dim // 32),
+        (*q.shape[:-1], operation.head_dim // SCALE_GROUP),
         contiguous_dim=-1 if operation.contiguous_q_scales else None,
         stride_divisibility=4 if operation.contiguous_q_scales else 1,
         use_int64_strides=use_int64_offsets,
     )
     k_scale = make_fake_strided_tensor(
         cutlass.Float8E8M0FNU,
-        (*k.shape[:-1], operation.head_dim // 32),
+        (*k.shape[:-1], operation.head_dim // SCALE_GROUP),
         contiguous_dim=-1 if operation.contiguous_k_scales else None,
         stride_divisibility=4 if operation.contiguous_k_scales else 1,
         use_int64_strides=use_int64_offsets,

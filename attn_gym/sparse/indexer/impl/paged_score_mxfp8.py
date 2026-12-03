@@ -63,7 +63,7 @@ from attn_gym.warpdrive import (
 )
 from attn_gym.warpdrive.cache import compile_tvm_ffi, get_compile_target, jit_cache
 
-from .mxfp8_mma import scale_layouts, scale_tensor, score_tile
+from .mxfp8_mma import SCALE_GROUP, scale_layouts, scale_tensor, score_tile
 from .mxfp8_scale_copy import copy_scales
 from .paged_score_warpdrive import (
     _HEAD_TILE,
@@ -73,7 +73,6 @@ from .paged_score_warpdrive import (
     _ctas_per_row,
 )
 
-_SCALE_GROUP = 32
 _HEAD_DIM = 128  # four scale groups: one 32-bit scale word per row
 _NEUTRAL_SCALES = 0x7F7F7F7F  # four E8M0 ones
 _WEIGHT_DTYPES = {torch.bfloat16: "bfloat16", torch.float32: "float32"}
@@ -297,6 +296,7 @@ class PagedMXFP8Score(PagedWarpdriveScore):
                         ),
                     ):
                         copy_scales(scale.view("Ksf", read=True, by="umma"), tKsf)
+                    tmem.access("acc", write=True, by="umma")
                     score_tile(
                         tiled_mma,
                         k_full,
@@ -346,10 +346,10 @@ class PagedMXFP8Score(PagedWarpdriveScore):
                 "K": k_layout,
                 "Q": q_layout,
                 "Qsf": blockscaled_utils.make_smem_layout_sfb(
-                    tiled_mma, self.mma_tile, _SCALE_GROUP, self.q_stages
+                    tiled_mma, self.mma_tile, SCALE_GROUP, self.q_stages
                 ),
                 "Ksf": blockscaled_utils.make_smem_layout_sfa(
-                    tiled_mma, self.mma_tile, _SCALE_GROUP, self.k_stages
+                    tiled_mma, self.mma_tile, SCALE_GROUP, self.k_stages
                 ),
             },
         )
@@ -415,7 +415,7 @@ class PagedMXFP8Score(PagedWarpdriveScore):
             tcgen05.MmaMXF8F6F4Op(
                 self.dtype,
                 self.dtype,
-                (_TILE_CANDIDATES, _HEAD_TILE, _SCALE_GROUP),
+                (_TILE_CANDIDATES, _HEAD_TILE, SCALE_GROUP),
                 tcgen05.CtaGroup.ONE,
                 tcgen05.OperandSource.SMEM,
                 OperandMajorMode.K,
@@ -493,7 +493,7 @@ def compile_paged_mxfp8_score(operation: PagedMXFP8Score) -> Callable[..., None]
     """Compile the constructor-keyed kernel with symbolic T, B, pages, capacity and slab rows."""
     sym = cute.sym_int
     tokens, sequences, cu_size, pages, table_pages, capacity, slab_rows = (sym() for _ in range(7))
-    groups = operation.head_dim // _SCALE_GROUP
+    groups = operation.head_dim // SCALE_GROUP
 
     def compact(dtype, shape, align):
         return cute.runtime.make_fake_compact_tensor(

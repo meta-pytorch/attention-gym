@@ -8,14 +8,16 @@ import cutlass.utils.blockscaled_layout as blockscaled_utils
 from cutlass import Float8E8M0FNU, cute
 from cutlass.cute.nvgpu import tcgen05
 
+SCALE_GROUP = 32
+
 
 @cute.jit
 def scale_layouts(tiled_mma, mma_tile, sKsf: cute.Tensor, sQsf: cute.Tensor):
     k_layout = blockscaled_utils.make_tmem_layout_sfa(
-        tiled_mma, mma_tile, 32, sKsf[(None, None, None, 0)].layout
+        tiled_mma, mma_tile, SCALE_GROUP, sKsf[(None, None, None, 0)].layout
     )
     q_layout = blockscaled_utils.make_tmem_layout_sfb(
-        tiled_mma, mma_tile, 32, sQsf[(None, None, None, 0)].layout
+        tiled_mma, mma_tile, SCALE_GROUP, sQsf[(None, None, None, 0)].layout
     )
     return k_layout, q_layout
 
