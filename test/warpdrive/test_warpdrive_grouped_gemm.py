@@ -1,4 +1,5 @@
 import random
+from itertools import accumulate
 
 import pytest
 import torch
@@ -8,6 +9,7 @@ pytest.importorskip("cutlass.cute")
 import cutlass
 from cutlass import Int32, cute
 
+from attn_gym.testing.kda import assert_relative_rms_within
 from attn_gym.warpdrive import (
     AtomicPersistent,
     ClusterLaunchControl,
@@ -26,15 +28,11 @@ from attn_gym.warpdrive.examples.grouped_gemm import (
 )
 
 
-def _offsets(sizes: list[int]) -> torch.Tensor:
-    return torch.tensor(sizes, device="cuda", dtype=torch.int64).cumsum(0).to(torch.int32)
-
-
-def _inputs(sizes: list[int], n: int, k: int, seed: int = 0):
-    torch.manual_seed(seed)
+def _inputs(sizes: list[int], n: int, k: int):
+    torch.manual_seed(0)
     a = torch.randn(sum(sizes), k, device="cuda", dtype=torch.bfloat16)
     b = torch.randn(len(sizes), n, k, device="cuda", dtype=torch.bfloat16)
-    return a, b, _offsets(sizes)
+    return a, b, torch.tensor(list(accumulate(sizes)), device="cuda", dtype=torch.int32)
 
 
 def _bf16_baseline_error(a, b, sizes, ref) -> float:
@@ -61,6 +59,8 @@ def _check(sizes, n, k, rows_after: int = 0, **config):
     err = (out[:rows].float() - ref[:rows]).abs().max().item() if rows else 0.0
     torch_err = _bf16_baseline_error(a, b, sizes, ref)
     assert err <= 2 * torch_err + 1e-3, (sizes, n, k, config, err, torch_err)
+    if rows:  # fp32 accumulation followed by one bf16 output rounding
+        assert_relative_rms_within(out[:rows], ref[:rows], "grouped GEMM", max_eps=1)
     assert torch.isnan(out[rows:]).all(), "rows past the last offset were written"
 
 
@@ -164,30 +164,6 @@ def _launch_count(groups: int, total_m: int, n_tiles: int, tile_m: int) -> int:
     return int(mapping.count64(mapping.bind((offsets, total_m, n_tiles))))
 
 
-def _reference_tiles(sizes: list[int], tile_m: int) -> set[tuple[int, int, int]]:
-    tiles, start = set(), 0
-    for g, size in enumerate(sizes):
-        for row0 in range(start, start + size, tile_m):
-            tiles.add((g, row0, min(start + size - row0, tile_m)))
-        start += size
-    return tiles
-
-
-def _python_locate_tile(mt: int, offsets: list[int], tile_m: int, total_m: int | None = None):
-    """Mirror of ``GroupedTiles``' decode: ``(found, group, row0, rows)`` of m-tile ``mt``, the
-    groups' tiles numbered back to back, group ends clamped to ``[previous end, total_m]``."""
-    total_m = offsets[-1] if total_m is None else total_m
-    tile = row = 0
-    for group, end in enumerate(offsets):
-        end = min(max(end, row), total_m)
-        next_tile = tile + -(-(end - row) // tile_m)
-        if tile <= mt < next_tile:
-            row0 = row + (mt - tile) * tile_m
-            return True, group, row0, min(end - row0, tile_m)
-        tile, row = next_tile, end
-    return False, len(offsets) - 1, row, 0
-
-
 @pytest.mark.parametrize("tile_m", [128, 256])
 @pytest.mark.parametrize(
     "sizes",
@@ -201,15 +177,10 @@ def _python_locate_tile(mt: int, offsets: list[int], tile_m: int, total_m: int |
     ],
     ids=["one", "ragged", "empty_runs", "last_only", "small_64", "mixed_128"],
 )
-def test_grouped_tiles_decode_is_a_bijection(sizes, tile_m):
-    """The host's launch space covers every real tile exactly once, followed only by drops."""
-    offsets = torch.tensor(sizes).cumsum(0, dtype=torch.int32).tolist()
-    slots = _launch_count(len(sizes), sum(sizes), 1, tile_m)
-    kept = [_python_locate_tile(mt, offsets, tile_m) for mt in range(slots)]
-    found = [f for f, *_ in kept]
-    assert found == sorted(found, reverse=True), "a dropped slot before a kept one"
-    kept = [(g, row0, rows) for f, g, row0, rows in kept if f]
-    assert kept == sorted(_reference_tiles(sizes, tile_m))
+def test_grouped_tiles_launch_covers_every_tile(sizes, tile_m):
+    """The host reserves enough slots without knowing the routing."""
+    tiles = sum(len(range(0, size, tile_m)) for size in sizes)
+    assert _launch_count(len(sizes), sum(sizes), 1, tile_m) >= tiles
 
 
 @pytest.mark.parametrize("sizes", [[0] * 253 + [1, 1, 1], [1, 1, 257]], ids=["sparse", "dense"])
@@ -217,7 +188,7 @@ def test_grouped_tiles_worst_case_routing_fills_the_launch(sizes):
     """One row per active group, then whole extra tiles: no unused slots are necessary."""
     tile_m, n_tiles = 128, 3
     slots = _launch_count(len(sizes), sum(sizes), n_tiles, tile_m)
-    assert slots == n_tiles * len(_reference_tiles(sizes, tile_m))
+    assert slots == n_tiles * sum(len(range(0, size, tile_m)) for size in sizes)
 
 
 class DecodeProbe:
@@ -263,6 +234,41 @@ def compile_decode_probe(op: DecodeProbe):
     )
 
 
+def _check_decode_orders(
+    offsets: list[int], total_m: int, n_tiles: int, tile_m: int, orders: dict[str, list[int]]
+) -> None:
+    # The valid items are the concatenation of the groups' row tiles, with n fastest.
+    # Ranges keep even the Int32-limit routing cheap to index.
+    groups, start = [], 0
+    for offset in offsets:
+        end = min(max(offset, start), total_m)
+        groups.append(range(start, end, tile_m))
+        start = end
+    assert _launch_count(len(groups), total_m, n_tiles, tile_m) >= sum(map(len, groups)) * n_tiles
+
+    def expected(index: int) -> tuple[int, int, int, int, int] | None:
+        mt, nt = divmod(index, n_tiles)
+        for g, starts in enumerate(groups):
+            if mt < len(starts):
+                row0 = starts[mt]
+                return 1, g, row0, min(starts.stop - row0, tile_m), nt
+            mt -= len(starts)
+        return None  # padding: only the keep bit matters
+
+    fn = compile_decode_probe(DecodeProbe(tile_m))
+    ends = torch.tensor(offsets, dtype=torch.int32, device="cuda")
+    for name, order in orders.items():
+        indices = torch.tensor(order, dtype=torch.int32, device="cuda")
+        out = torch.full((len(order), 10), -1, dtype=torch.int32, device="cuda")
+        fn(ends, total_m, n_tiles, indices, out)
+        for index, row in zip(order, out.tolist(), strict=True):
+            item = expected(index)
+            if item is None:
+                assert row[0] == row[5] == 0, (name, index, row)
+            else:
+                assert tuple(row[:5]) == tuple(row[5:]) == item, (name, index, row)
+
+
 def _index_orders(count: int, units: int, seed: int) -> dict[str, list[int]]:
     rng = random.Random(seed)
     return {
@@ -294,25 +300,10 @@ def test_grouped_tiles_state_never_changes_the_item(
 
     Cover static-persistent strides, ascending, descending, random, and large jumps.
     """
-    offsets = list(torch.tensor(sizes).cumsum(0).tolist())
+    offsets = list(accumulate(sizes))
     total_m = offsets[-1] + extra_rows
     count = _launch_count(len(sizes), total_m, n_tiles, tile_m)
-    fn = compile_decode_probe(DecodeProbe(tile_m))
-    offsets_t = torch.tensor(offsets, dtype=torch.int32, device="cuda")
-    want = []
-    for index in range(count):
-        found, g, row0, rows = _python_locate_tile(index // n_tiles, offsets, tile_m, total_m)
-        want.append((int(found), g, row0, rows, index % n_tiles))
-    for name, order in _index_orders(count, 7, seed=len(sizes)).items():
-        indices = torch.tensor(order, dtype=torch.int32, device="cuda")
-        out = torch.zeros(len(order), 10, dtype=torch.int32, device="cuda")
-        fn(offsets_t, total_m, n_tiles, indices, out)
-        torch.cuda.synchronize()
-        for index, row in zip(order, out.cpu().tolist(), strict=True):
-            stateful, fresh = tuple(row[:5]), tuple(row[5:])
-            assert stateful[0] == fresh[0] == want[index][0], (name, index, row)
-            if want[index][0]:
-                assert stateful == fresh == want[index], (name, index, row)
+    _check_decode_orders(offsets, total_m, n_tiles, tile_m, _index_orders(count, 7, len(sizes)))
 
 
 @pytest.mark.parametrize("tile_m", [128, 256])
@@ -326,22 +317,7 @@ def test_grouped_tiles_extreme_offsets_stay_in_int32(requires_blackwell, tile_m)
     rng = random.Random(tile_m)
     order = [0, 1, 2, 3, count - 1, count - 2, 3 * (2**30 // tile_m), count // 2, 0]
     order += [rng.randrange(count) for _ in range(40)]
-    fn = compile_decode_probe(DecodeProbe(tile_m))
-    out = torch.zeros(len(order), 10, dtype=torch.int32, device="cuda")
-    fn(
-        torch.tensor(offsets, dtype=torch.int32, device="cuda"),
-        total_m,
-        n_tiles,
-        torch.tensor(order, dtype=torch.int32, device="cuda"),
-        out,
-    )
-    torch.cuda.synchronize()
-    for index, row in zip(order, out.cpu().tolist(), strict=True):
-        found, g, row0, rows = _python_locate_tile(index // n_tiles, offsets, tile_m, total_m)
-        assert row[0] == row[5] == int(found), (index, row)
-        if found:
-            assert tuple(row[1:5]) == tuple(row[6:]) == (g, row0, rows, index % n_tiles)
-            assert 0 <= row0 and row0 + rows <= total_m
+    _check_decode_orders(offsets, total_m, n_tiles, tile_m, {"extreme": order})
 
 
 def test_grouped_gemm_zero_work(requires_blackwell):
