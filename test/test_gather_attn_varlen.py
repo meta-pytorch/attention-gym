@@ -7,6 +7,7 @@ import torch
 
 from attn_gym._backends.arch import cuda_runs_sm100_kernels
 from attn_gym.sparse.gather_attn import AuxRequest, gather_attn
+from attn_gym.testing.gather_attn import assert_gather_training_close
 
 
 def _device(backend):
@@ -236,7 +237,6 @@ def test_packed_gpu_matches_per_document_forward_backward(
     backend, share_kv, heads, index_dtype, gather_attn_single_config
 ):
     _device(backend)
-    from test_gather_attn_triton import assert_matches_low_precision_eager
 
     dim = 512 if backend == "cute" else 64
     tensors, indices, cu_q, cu_k = _inputs(
@@ -263,8 +263,6 @@ def test_packed_gpu_matches_per_document_forward_backward(
         kernel_options={"backend": backend},
         return_aux=AuxRequest(lse=True),
     )
-    forward_reductions = (dim, indices.shape[-1] + 7, indices.shape[-1] + 7)
-    assert_matches_low_precision_eager(actual, low, high, forward_reductions)
     # LSE is FP32: allow dot-product accumulation and exp/log rounding, not BF16 output error.
     fp32_eps = torch.finfo(torch.float32).eps
     torch.testing.assert_close(
@@ -274,26 +272,13 @@ def test_packed_gpu_matches_per_document_forward_backward(
     high_grads = torch.autograd.grad(high, high_inputs, grad.double())
     low_grads = torch.autograd.grad(low, low_inputs, grad)
     actual_grads = torch.autograd.grad(actual, tensors, grad)
-    # Use the same per-input reduction model as the D512 training tests. Only dSink needs
-    # an extra allowance for the low-precision forward output and upstream gradient product.
-    head_reduction = q.shape[1] if share_kv else 1
-    reductions = (
-        forward_reductions + (dim, indices.shape[-1] + 7),
-        forward_reductions + (dim, 7, head_reduction),
-        forward_reductions + (dim, q.shape[2], head_reduction),
-        forward_reductions + (dim, q.shape[2]),
+    assert_gather_training_close(
+        (actual, *actual_grads),
+        (low, *low_grads),
+        (high, *high_grads),
+        window=7,
+        topk=indices.shape[-1],
     )
-    for i, (actual_grad, low_grad, high_grad) in enumerate(
-        zip(actual_grads, low_grads, high_grads)
-    ):
-        assert_matches_low_precision_eager(
-            actual_grad,
-            low_grad,
-            high_grad,
-            reductions[i],
-            quantized_intermediates=2 if i == 3 else 0,
-            intermediate_dtype=q.dtype,
-        )
 
 
 def test_packed_triton_fullgraph_and_graph_replay(gather_attn_single_config):

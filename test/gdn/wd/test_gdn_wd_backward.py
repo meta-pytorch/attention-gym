@@ -10,15 +10,21 @@ import torch
 
 pytest.importorskip("cutlass.cute", reason="the warpdrive backend requires CuTeDSL")
 
+from gdn_forward_oracle import check_forward
+
 from attn_gym._backends.arch import cuda_runs_sm100_kernels
-from attn_gym.linear import chunk_gdn
 from attn_gym.linear._delta_rule.warpdrive.launchers.gdn_backward import (
     chunk_gdn_bwd_warpdrive_packed,
 )
-from attn_gym.linear._delta_rule.warpdrive.launchers.gdn_forward import run_forward
-from attn_gym.testing import make_gdn_test_inputs
-from attn_gym.testing.gdn import GatePattern
-from attn_gym.testing.kda import assert_matches_low_precision_reference
+from attn_gym.testing.gdn import (
+    GatePattern,
+    gdn_reference_vjp,
+    make_gdn_test_inputs,
+)
+from attn_gym.testing.kda import (
+    assert_low_precision_accuracy,
+    assert_matches_low_precision_reference,
+)
 
 pytestmark = pytest.mark.skipif(
     not cuda_runs_sm100_kernels(),
@@ -61,28 +67,6 @@ _FUZZ_CASES = (
 )
 
 
-def reference_forward(
-    inputs: tuple[torch.Tensor, ...],
-    precision: torch.dtype,
-    initial_state: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Evaluate stateful public eager GDN at source or FP64 operand precision."""
-    q, k, value, gate, beta, _state, cu_seqlens = inputs
-    output, final_state = chunk_gdn(
-        q.to(precision),
-        k.to(precision),
-        value.to(precision),
-        gate.to(precision),
-        beta.to(precision),
-        initial_state.to(precision),
-        cu_seqlens=cu_seqlens,
-        output_final_state=True,
-        impl="reference",
-    )
-    assert final_state is not None
-    return output, final_state
-
-
 def reference_gradients(
     inputs: tuple[torch.Tensor, ...],
     d_output: torch.Tensor,
@@ -93,33 +77,16 @@ def reference_gradients(
     scale: float | None = None,
 ) -> tuple[torch.Tensor, ...]:
     """Differentiate public eager GDN at source precision or independently in FP64."""
-    q, k, value, gate, beta, _state, cu_seqlens = inputs
-    operands = tuple(
-        tensor.detach().to(tensor.dtype if precision is None else precision).requires_grad_()
-        for tensor in (q, k, value, gate, beta)
-    )
-    state = (
-        None
-        if initial_state is None
-        else initial_state.detach()
-        .to(initial_state.dtype if precision is None else precision)
-        .requires_grad_()
-    )
-    targets = operands if state is None else (*operands, state)
-    output, final_state = chunk_gdn(
-        *operands,
-        state,
-        cu_seqlens=cu_seqlens,
-        output_final_state=d_final_state is not None,
+    operands = inputs[:5] if initial_state is None else (*inputs[:5], initial_state)
+    _, gradients = gdn_reference_vjp(
+        operands,
+        d_output,
+        precision=precision,
+        d_final_state=d_final_state,
+        cu_seqlens=inputs[6],
         scale=scale,
-        impl="reference",
     )
-    outputs = (output,) if final_state is None else (output, final_state)
-    cotangents = (d_output.to(output.dtype if precision is None else precision),)
-    if final_state is not None:
-        assert d_final_state is not None
-        cotangents += (d_final_state.to(final_state.dtype),)
-    return torch.autograd.grad(outputs, targets, cotangents)
+    return gradients
 
 
 def make_cotangents(
@@ -151,6 +118,8 @@ def assert_gradients_match_references(
     d_output: torch.Tensor,
     initial_state: torch.Tensor | None,
     d_final_state: torch.Tensor | None,
+    *,
+    absolute_dgate_floor: bool = False,
 ) -> tuple[torch.Tensor, ...]:
     """Compare every private backward result with source-precision and FP64 eager GDN."""
     source_gradients = reference_gradients(inputs, d_output, None, initial_state, d_final_state)
@@ -172,13 +141,15 @@ def assert_gradients_match_references(
         names, actual_gradients[: len(names)], high_gradients, source_gradients, strict=True
     ):
         assert actual is not None
-        assert_matches_low_precision_reference(
-            actual,
-            high,
-            source,
-            name,
-            source_dtype=inputs[0].dtype,
-        )
+        if name == "dgate" and absolute_dgate_floor:
+            # Uniform exp(-20) decay suppresses the carried state's contribution to dgate.
+            # Bound its absolute error by one source epsilon at the other gradients' scale.
+            dq, dk, dv, _, dbeta = high_gradients[:5]
+            scale = max(g.abs().max().item() for g in (dq, dk, dv, dbeta))
+            atol = torch.finfo(inputs[0].dtype).eps * scale
+            torch.testing.assert_close(actual.double(), high, atol=atol, rtol=0)
+            continue
+        assert_low_precision_accuracy(actual, high, source, name, source_dtype=inputs[0].dtype)
     if initial_state is None:
         assert actual_gradients[-1] is None
     return actual_gradients
@@ -220,10 +191,11 @@ def test_gdn_wd_backward_matches_curated_matrix(
         pytest.param(torch.float16, 2, id="fp16-equal"),
     ),
 )
-def test_gdn_wd_backward_uniform_negative_twenty_is_finite(
+def test_gdn_wd_backward_uniform_negative_twenty_matches_reference(
     dtype: torch.dtype, key_heads: int
 ) -> None:
-    """Ensure the production backward stays finite for uniformly extreme scalar gates."""
+    """At uniform -20 gates, dq, dk, dv and dbeta meet the usual budgets; dgate, whose carried-state
+    terms the decay suppresses, is only bounded in absolute terms."""
     inputs = make_gdn_test_inputs(
         (129,),
         key_heads=key_heads,
@@ -233,8 +205,7 @@ def test_gdn_wd_backward_uniform_negative_twenty_is_finite(
         seed=131 + key_heads,
     )
     d_output, _ = make_cotangents(inputs[2], None, seed=137 + key_heads, state_cotangent=False)
-    gradients = chunk_gdn_bwd_warpdrive_packed(*inputs[:5], d_output, inputs[6])[:5]
-    assert all(torch.isfinite(gradient).all() for gradient in gradients)
+    assert_gradients_match_references(inputs, d_output, None, None, absolute_dgate_floor=True)
 
 
 @pytest.mark.parametrize("dtype", (torch.bfloat16, torch.float16))
@@ -290,10 +261,9 @@ def test_gdn_wd_backward_fp16_beta_free_z_stays_in_range() -> None:
     )
 
     names = ("dq", "dk", "dv", "dgate", "dbeta")
+    # With one active coordinate and dyadic operands, allow only FP16 rounding against FP64.
     for name, actual, expected in zip(names, gradients[:5], expected_gradients, strict=True):
-        assert_matches_low_precision_reference(
-            actual, expected, expected, name, source_dtype=torch.float16
-        )
+        assert_low_precision_accuracy(actual, expected, expected, name, source_dtype=torch.float16)
 
 
 def test_gdn_wd_backward_mixed_small_beta_matches_reference() -> None:
@@ -405,26 +375,7 @@ def test_gdn_wd_packed_differential_fuzz(
     d_output, d_final_state = make_cotangents(
         inputs[2], inputs[5], seed=seed + 1, state_cotangent=True
     )
-    source_output, source_state = reference_forward(inputs, torch.float32, inputs[5])
-    high_output, high_state = reference_forward(inputs, torch.float64, inputs[5])
-    actual_output, actual_state = run_forward(
-        *inputs[:5], inputs[6], inputs[5], scale=None, output_final_state=True
-    )
-    assert actual_state is not None
-    assert_matches_low_precision_reference(
-        actual_output,
-        high_output,
-        source_output,
-        "fuzz output",
-        source_dtype=dtype,
-    )
-    assert_matches_low_precision_reference(
-        actual_state,
-        high_state,
-        source_state,
-        "fuzz final state",
-        source_dtype=dtype,
-    )
+    check_forward(inputs, inputs[5], output_final_state=True)
     assert_gradients_match_references(inputs, d_output, inputs[5], d_final_state)
 
 

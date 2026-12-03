@@ -214,6 +214,34 @@ def record_compiles(monkeypatch: pytest.MonkeyPatch) -> Callable[..., set[tuple]
 
 
 @pytest.fixture
+def reset_compile_target() -> Iterator[None]:
+    """Clear the process-wide CuTeDSL compile target before and after the test."""
+    from attn_gym.warpdrive.cache import target
+
+    target.set_compile_target(None)
+    yield
+    target.set_compile_target(None)
+
+
+@pytest.fixture
+def isolated_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """An empty persistent jit_cache with fixed fingerprints and target and fake artifacts.
+
+    For tests that compile through ``attn_gym.testing.compile_cache.compile_test_variant``.
+    """
+    from attn_gym.testing.compile_cache import load_fake_compiled
+    from attn_gym.warpdrive.cache import jit, target
+
+    cache_directory = tmp_path / "cache"
+    monkeypatch.setenv("WARPDRIVE_CACHE_DIR", str(cache_directory))
+    monkeypatch.delenv("CUTE_DSL_NO_CACHE", raising=False)
+    monkeypatch.setattr(jit, "_source_fingerprint", lambda _fn, _extra_sources=(): "test-source")
+    monkeypatch.setattr(jit, "get_compile_target", lambda: target.CompileTarget("test"))
+    monkeypatch.setattr(jit, "_load_compiled", load_fake_compiled)
+    return cache_directory
+
+
+@pytest.fixture
 def fresh_compile_cache() -> Iterator[None]:
     """Keep independent compile tests from sharing a function's recompilation budget."""
     torch.compiler.reset()
@@ -240,7 +268,9 @@ def no_benchmarking(
 ) -> None:
     """Reject ``run_tunable`` tuning.
 
-    Drop ``run_tunable`` winners so cached results cannot hide a tuned launch.
+    Drop ``run_tunable`` winners so cached results cannot hide a tuned launch. Tests request
+    this mid-test (``request.getfixturevalue``) after a tuned phase under ``isolated_winners``,
+    so the drop must clear what that phase stored, in memory and on disk.
     """
     from attn_gym._backends import tune as tune_module
 

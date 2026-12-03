@@ -1,4 +1,4 @@
-"""Shared deterministic scalar-GDN test inputs."""
+"""Deterministic inputs and eager numerical oracles for scalar-GDN tests."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import torch
 import torch.nn.functional as F
 
 from attn_gym.linear._delta_rule.gate import gate_transform
+from attn_gym.linear.gdn import chunk_gdn
 
 from .kda import cumulative_sequence_offsets
 
@@ -126,4 +127,34 @@ def make_gdn_test_inputs(
     )
 
 
-__all__ = ["make_gdn_test_inputs"]
+def gdn_reference_vjp(
+    operands: Sequence[torch.Tensor],
+    d_output: torch.Tensor,
+    *,
+    precision: torch.dtype | None,
+    d_final_state: torch.Tensor | None = None,
+    cu_seqlens: torch.Tensor | None = None,
+    scale: float | None = None,
+) -> tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]]:
+    """Run eager GDN and differentiate its output(s) against independent leaves.
+
+    Include the entry state in ``operands`` to differentiate it. ``d_final_state`` requests
+    the final state's contribution to the VJP. ``precision=None`` keeps the source dtypes.
+    """
+    leaves = tuple(t.detach().to(dtype=precision).requires_grad_() for t in operands)
+    output, final = chunk_gdn(
+        *leaves,
+        cu_seqlens=cu_seqlens,
+        scale=scale,
+        output_final_state=d_final_state is not None,
+        impl="reference",
+    )
+    outputs = (output,) if final is None else (output, final)
+    cotangents = (d_output,) if d_final_state is None else (d_output, d_final_state)
+    grads = torch.autograd.grad(
+        outputs, leaves, tuple(d.to(t.dtype) for d, t in zip(cotangents, outputs, strict=True))
+    )
+    return outputs, grads
+
+
+__all__ = ["gdn_reference_vjp", "make_gdn_test_inputs"]

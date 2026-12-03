@@ -13,7 +13,11 @@ import pytest
 import torch
 
 from attn_gym.sparse.gather_attn import AuxRequest, Impl, gather_attn
-from attn_gym.testing.gather_attn import assert_sink_gradient_fp32
+from attn_gym.testing.gather_attn import (
+    assert_matches_low_precision_eager,
+    assert_sink_gradient_fp32,
+)
+from attn_gym.testing.kda import assert_relative_rms_within
 
 ATOL_FWD = 1e-2
 RTOL_FWD = 1e-2
@@ -28,46 +32,30 @@ def _skip_no_cuda():
         pytest.skip("CUDA required for triton backend")
 
 
-# NOTE [Sink Gradient Delta Rounding]
-# Backward recomputes delta in FP32 from the saved low-precision output. Forward
-# quantizes probabilities for tensor-core PV and rounds the output before saving it;
-# eager instead backpropagates through its FP32 PV intermediates. The sink gradient
-# (-exp(sink - lse) * delta, summed per head) allows these internal roundings, but
-# not low-precision products or reductions. The row-reduction regression isolates
-# arithmetic precision from these legitimate saved-state quantization boundaries.
-def assert_matches_low_precision_eager(
-    actual,
-    low_precision_expected,
-    high_precision_expected,
-    reduction_sizes,
-    quantized_intermediates=0,
-    intermediate_dtype: torch.dtype | None = None,
-):
-    """Bound kernel error by low-precision eager error against an FP64 measuring stick.
+def _forward_and_grads(
+    inputs: dict, grad_output: torch.Tensor, **options
+) -> tuple[torch.Tensor, ...]:
+    out = gather_attn(**inputs, **options)
+    leaves = tuple(inputs[name] for name in ("query", "local_kv", "sparse_kv", "attention_sink"))
+    return out.detach(), *torch.autograd.grad(out, leaves, grad_output.to(out.dtype))
 
-    ``quantized_intermediates`` counts low-precision rounding events inside the kernel's
-    numerical tree beyond the final output cast that the eager oracle computes in FP32;
-    see NOTE [Sink Gradient Delta Rounding]. ``intermediate_dtype`` defaults to the output
-    dtype; set it when, for example, an FP32 sink gradient uses BF16 saved intermediates.
-    """
-    assert torch.isfinite(actual).all()
-    actual_difference = (actual.double() - high_precision_expected).abs()
-    eager_difference = (low_precision_expected.double() - high_precision_expected).abs()
-    accumulation_eps = (
-        sum(math.sqrt(size) for size in reduction_sizes) * torch.finfo(torch.float32).eps
-    )
-    output_rounding_eps = torch.finfo(actual.dtype).eps
-    intermediate_eps = (
-        quantized_intermediates
-        * torch.finfo(actual.dtype if intermediate_dtype is None else intermediate_dtype).eps
-    )
-    rounding_eps = accumulation_eps + output_rounding_eps + intermediate_eps
-    mean_atol = rounding_eps * high_precision_expected.abs().mean().item()
-    max_atol = (
-        accumulation_eps + len(reduction_sizes) * output_rounding_eps + intermediate_eps
-    ) * high_precision_expected.abs().max().item()
-    assert actual_difference.mean().item() <= eager_difference.mean().item() + mean_atol
-    assert actual_difference.max().item() <= eager_difference.max().item() + max_atol
+
+def _assert_backward_matches_reference(
+    inputs: dict, *, grad_seed: int, scale: float | None = None
+) -> None:
+    query = inputs["query"]
+    generator = torch.Generator(device=query.device).manual_seed(grad_seed)
+    grad = torch.randn(query.shape, device=query.device, dtype=query.dtype, generator=generator)
+    expected = _forward_and_grads(inputs, grad, scale=scale, impl=Impl.REFERENCE)
+    actual = _forward_and_grads(inputs, grad, scale=scale, kernel_options={"backend": "triton"})
+    for name, got, ref in zip(
+        ("output", "dQ", "dLocalKV", "dSparseKV", "dSink"), actual, expected, strict=True
+    ):
+        torch.testing.assert_close(got, ref, atol=ATOL_BWD, rtol=RTOL_BWD)
+        # Express the 1e-2 relative RMS limit in epsilons so zero references are checked exactly.
+        assert_relative_rms_within(
+            got, ref, name, source_dtype=got.dtype, max_eps=RTOL_BWD / torch.finfo(got.dtype).eps
+        )
 
 
 def _make_inputs(
@@ -193,36 +181,13 @@ def test_triton_backward(share_kv, num_topk, sliding_window_size, scale):
     """Triton backward produces correct gradients for all differentiable inputs."""
     _skip_no_cuda()
 
-    inputs_ref = _make_inputs(
+    inputs = _make_inputs(
         share_kv=share_kv,
         num_topk=num_topk,
         sliding_window_size=sliding_window_size,
         requires_grad=True,
-        seed=42,
     )
-    inputs_tri = _make_inputs(
-        share_kv=share_kv,
-        num_topk=num_topk,
-        sliding_window_size=sliding_window_size,
-        requires_grad=True,
-        seed=42,
-    )
-
-    out_ref = gather_attn(**inputs_ref, impl=Impl.REFERENCE, scale=scale)
-    out_tri = gather_attn(**inputs_tri, kernel_options={"backend": "triton"}, scale=scale)
-
-    grad_gen = torch.Generator(device=out_ref.device).manual_seed(7777)
-    grad_output = torch.randn(out_ref.shape, device=out_ref.device, generator=grad_gen)
-    out_ref.backward(grad_output)
-    out_tri.backward(grad_output)
-
-    for name in ("query", "local_kv", "sparse_kv", "attention_sink"):
-        torch.testing.assert_close(
-            inputs_tri[name].grad,
-            inputs_ref[name].grad,
-            atol=ATOL_BWD,
-            rtol=RTOL_BWD,
-        )
+    _assert_backward_matches_reference(inputs, scale=scale, grad_seed=7777)
 
 
 @pytest.mark.parametrize("num_topk", [0, 2])
@@ -233,7 +198,7 @@ def test_triton_backward_with_cu_seqlens(num_topk):
     cu_seqlens = torch.tensor([0, seq_len // 2, seq_len], dtype=torch.int32)
     cu_seqlens_k = torch.tensor([0, 8, 16], dtype=torch.int32)
 
-    inputs_ref = _make_inputs(
+    inputs = _make_inputs(
         batch=1,
         num_topk=num_topk,
         seq_len=seq_len,
@@ -242,30 +207,7 @@ def test_triton_backward_with_cu_seqlens(num_topk):
         requires_grad=True,
         seed=999,
     )
-    inputs_tri = _make_inputs(
-        batch=1,
-        num_topk=num_topk,
-        seq_len=seq_len,
-        cu_seqlens=cu_seqlens,
-        cu_seqlens_k=cu_seqlens_k,
-        requires_grad=True,
-        seed=999,
-    )
-
-    out_ref = gather_attn(**inputs_ref, impl=Impl.REFERENCE)
-    out_tri = gather_attn(**inputs_tri, kernel_options={"backend": "triton"})
-
-    grad_gen = torch.Generator(device=out_ref.device).manual_seed(4444)
-    grad_output = torch.randn(out_ref.shape, device=out_ref.device, generator=grad_gen)
-    out_ref.backward(grad_output)
-    out_tri.backward(grad_output)
-
-    torch.testing.assert_close(
-        inputs_tri["query"].grad, inputs_ref["query"].grad, atol=ATOL_BWD, rtol=RTOL_BWD
-    )
-    torch.testing.assert_close(
-        inputs_tri["local_kv"].grad, inputs_ref["local_kv"].grad, atol=ATOL_BWD, rtol=RTOL_BWD
-    )
+    _assert_backward_matches_reference(inputs, grad_seed=4444)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for triton")
@@ -448,176 +390,84 @@ def test_precision_vs_fp64(share_kv, num_topk, dtype, scale):
     device = torch.device("cuda")
     dtype_name = str(dtype).removeprefix("torch.")
 
-    # --- Generate inputs in the low-precision dtype (the "quantized" source) ---
+    # Draw the selection scores in the source dtype too: the BF16 sink regression uses this seed.
     gen = torch.Generator(device=device).manual_seed(seed)
 
     def randn_lp(*shape):
         return torch.randn(*shape, dtype=dtype, device=device, generator=gen)
 
-    query_lp = randn_lp(batch, heads, seq_len, head_dim)
-    local_kv_lp = randn_lp(batch, kv_heads, seq_len, head_dim)
-    sparse_kv_lp = randn_lp(batch, kv_heads, sparse_seq_len, head_dim)
-
-    scores = torch.randn(batch, seq_len, sparse_seq_len, dtype=dtype, device=device, generator=gen)
-    if num_topk > 0:
-        _, kv_indices = torch.topk(scores, k=min(num_topk, sparse_seq_len), dim=-1)
-    else:
-        kv_indices = torch.zeros(batch, seq_len, 0, dtype=torch.long, device=device)
-
-    sink_lp = randn_lp(heads)
-
-    # --- Derive FP64 inputs from the same quantized values ---
-    query_64 = query_lp.double().requires_grad_(True)
-    local_kv_64 = local_kv_lp.double().requires_grad_(True)
-    sparse_kv_64 = sparse_kv_lp.double().requires_grad_(True)
-    sink_64 = sink_lp.double().requires_grad_(True)
-
-    # --- Lower-precision copies for eager and triton ---
-    query_lp_ref = query_lp.clone().requires_grad_(True)
-    local_kv_lp_ref = local_kv_lp.clone().requires_grad_(True)
-    sparse_kv_lp_ref = sparse_kv_lp.clone().requires_grad_(True)
-    sink_lp_ref = sink_lp.clone().requires_grad_(True)
-
-    query_lp_tri = query_lp.clone().requires_grad_(True)
-    local_kv_lp_tri = local_kv_lp.clone().requires_grad_(True)
-    sparse_kv_lp_tri = sparse_kv_lp.clone().requires_grad_(True)
-    sink_lp_tri = sink_lp.clone().requires_grad_(True)
-
-    # --- Forward (fp64 reference as ground truth) ---
-    out_64 = gather_attn(
-        query_64,
-        local_kv_64,
-        sparse_kv_64,
-        kv_indices,
-        sink_64,
-        sliding_window_size=sliding_window_size,
-        impl=Impl.REFERENCE,
-        scale=scale,
-    )
-    out_lp_ref = gather_attn(
-        query_lp_ref,
-        local_kv_lp_ref,
-        sparse_kv_lp_ref,
-        kv_indices,
-        sink_lp_ref,
-        sliding_window_size=sliding_window_size,
-        impl=Impl.REFERENCE,
-        scale=scale,
-    )
-    out_lp_tri = gather_attn(
-        query_lp_tri,
-        local_kv_lp_tri,
-        sparse_kv_lp_tri,
-        kv_indices,
-        sink_lp_tri,
-        sliding_window_size=sliding_window_size,
-        kernel_options={"backend": "triton"},
-        scale=scale,
-    )
-
-    # --- Backward ---
+    quantized = {
+        "query": randn_lp(batch, heads, seq_len, head_dim),
+        "local_kv": randn_lp(batch, kv_heads, seq_len, head_dim),
+        "sparse_kv": randn_lp(batch, kv_heads, sparse_seq_len, head_dim),
+    }
+    scores = randn_lp(batch, seq_len, sparse_seq_len)
+    indices = scores.topk(num_topk, dim=-1).indices
+    quantized["attention_sink"] = randn_lp(heads)
     grad_gen = torch.Generator(device=device).manual_seed(1234)
-    grad_lp = torch.randn(out_lp_ref.shape, dtype=dtype, device=device, generator=grad_gen)
-    grad_64 = grad_lp.double()
+    grad = torch.randn(quantized["query"].shape, dtype=dtype, device=device, generator=grad_gen)
 
-    out_64.backward(grad_64)
-    out_lp_ref.backward(grad_lp)
-    out_lp_tri.backward(grad_lp)
+    def run(compute_dtype, **options):
+        inputs = {
+            name: x.detach().to(compute_dtype).requires_grad_() for name, x in quantized.items()
+        }
+        return _forward_and_grads(
+            inputs,
+            grad,
+            kv_indices=indices,
+            sliding_window_size=sliding_window_size,
+            scale=scale,
+            **options,
+        )
 
-    # --- Report ratios (visible with pytest -s) ---
-    ref_fwd_diff = (out_64 - out_lp_ref.double()).abs().max().item()
-    tri_fwd_diff = (out_64 - out_lp_tri.double()).abs().max().item()
-    ref_dq = (query_64.grad - query_lp_ref.grad.double()).abs().max().item()
-    tri_dq = (query_64.grad - query_lp_tri.grad.double()).abs().max().item()
-    ref_dkv = (local_kv_64.grad - local_kv_lp_ref.grad.double()).abs().max().item()
-    tri_dkv = (local_kv_64.grad - local_kv_lp_tri.grad.double()).abs().max().item()
-    ref_didx = (sparse_kv_64.grad - sparse_kv_lp_ref.grad.double()).abs().max().item()
-    tri_didx = (sparse_kv_64.grad - sparse_kv_lp_tri.grad.double()).abs().max().item()
-    ref_dsink = (sink_64.grad - sink_lp_ref.grad.double()).abs().max().item()
-    tri_dsink = (sink_64.grad - sink_lp_tri.grad.double()).abs().max().item()
+    high = run(torch.float64, impl=Impl.REFERENCE)
+    low = run(dtype, impl=Impl.REFERENCE)
+    actual = run(dtype, kernel_options={"backend": "triton"})
 
-    def _ratio(tri_val, ref_val):
-        if ref_val == 0:
-            return float("inf") if tri_val > 0 else 1.0
-        return tri_val / ref_val
-
-    r_fwd = _ratio(tri_fwd_diff, ref_fwd_diff)
-    r_dq = _ratio(tri_dq, ref_dq)
-    r_dkv = _ratio(tri_dkv, ref_dkv)
-    r_didx = _ratio(tri_didx, ref_didx)
-    r_dsink = _ratio(tri_dsink, ref_dsink)
-
-    print(
-        f"\n[{dtype_name}, share_kv={share_kv}, topk={num_topk}]"
-        f"\n  {'':15s} {'fwd':>10s} {'dQ':>10s} {'dKV':>10s} {'dIdx':>10s} {'dSink':>10s}"
-        f"\n  {f'ref {dtype_name}':15s} {ref_fwd_diff:10.4e} {ref_dq:10.4e} {ref_dkv:10.4e}"
-        f" {ref_didx:10.4e} {ref_dsink:10.4e}"
-        f"\n  {f'triton {dtype_name}':15s} {tri_fwd_diff:10.4e} {tri_dq:10.4e} {tri_dkv:10.4e}"
-        f" {tri_didx:10.4e} {tri_dsink:10.4e}"
-        f"\n  {'triton/ref':15s} {r_fwd:10.2f}x {r_dq:10.2f}x {r_dkv:10.2f}x"
-        f" {r_didx:10.2f}x {r_dsink:10.2f}x"
-    )
+    # Report every component, even if an early assertion fails (visible with pytest -s).
+    names = ("output", "dQ", "dLocalKV", "dSparseKV", "dSink")
+    errors = torch.stack(
+        [
+            torch.stack(
+                [(value - ref).abs().max() for value, ref in zip(results, high, strict=True)]
+            )
+            for results in (low, actual)
+        ]
+    ).tolist()
+    print(f"\n[{dtype_name}, share_kv={share_kv}, topk={num_topk}] max errors against FP64")
+    for name, eager_error, triton_error in zip(names, *errors, strict=True):
+        ratio = (
+            triton_error / eager_error if eager_error else (float("inf") if triton_error else 1.0)
+        )
+        print(
+            f"{name}: eager={eager_error:.4e}, triton={triton_error:.4e}, triton/eager={ratio:.2f}x"
+        )
 
     # The reduction dimension for QK is head_dim; for the softmax/PV step it is
     # sliding_window_size + num_topk (local window tokens + selected sparse tokens).
-    fwd_reduction_sizes = (
-        head_dim,
-        sliding_window_size + num_topk,
-        sliding_window_size + num_topk,
+    keys = sliding_window_size + num_topk
+    forward = (head_dim, keys, keys)
+    reductions = (
+        forward,
+        # dQ reduces over head_dim, the selected and local keys, and batch.
+        forward + (head_dim, keys, batch),
+        # dLocalKV charges head_dim, two window reductions (probs @ grad, grad @ query), and batch.
+        forward + (head_dim, sliding_window_size, sliding_window_size, batch),
+        forward + (num_topk, batch),
+        forward + (head_dim, seq_len, batch),  # delta and the sum over query positions
     )
-
-    # We reduce over head dim, effective sequence length, and batch size for backward pass
-    dq_reduction_sizes = (
-        fwd_reduction_sizes + (head_dim,) + (sliding_window_size + num_topk,) + (batch,)
-    )
-    # We reduce over head dim, probs @ grad, grad @ query, and batch
-    dkv_reduction_sizes = (
-        fwd_reduction_sizes
-        + (head_dim,)
-        + (
-            sliding_window_size,
-            sliding_window_size,
+    for name, value, low_ref, high_ref, sizes in zip(
+        names, actual, low, high, reductions, strict=True
+    ):
+        assert_matches_low_precision_eager(
+            value,
+            low_ref,
+            high_ref,
+            sizes,
+            max_output_roundings=len(sizes),
+            # See NOTE [Sink Gradient Delta Rounding] in attn_gym/testing/gather_attn.py.
+            quantized_intermediates=2 if name == "dSink" else 0,
         )
-        + (batch,)
-    )
-    dsparse_kv_reduction_sizes = fwd_reduction_sizes + (num_topk,) + (batch,)
-    # _bwd_dq (sink part): delta (head_dim) + atomic_add over seq_len query positions.
-    dsink_reduction_sizes = fwd_reduction_sizes + (head_dim, seq_len) + (batch,)
-
-    assert_matches_low_precision_eager(
-        out_lp_tri,
-        out_lp_ref,
-        out_64,
-        reduction_sizes=fwd_reduction_sizes,
-    )
-
-    assert_matches_low_precision_eager(
-        query_lp_tri.grad,
-        query_lp_ref.grad,
-        query_64.grad,
-        reduction_sizes=dq_reduction_sizes,
-    )
-    assert_matches_low_precision_eager(
-        local_kv_lp_tri.grad,
-        local_kv_lp_ref.grad,
-        local_kv_64.grad,
-        reduction_sizes=dkv_reduction_sizes,
-    )
-    assert_matches_low_precision_eager(
-        sparse_kv_lp_tri.grad,
-        sparse_kv_lp_ref.grad,
-        sparse_kv_64.grad,
-        reduction_sizes=dsparse_kv_reduction_sizes,
-    )
-    # See NOTE [Sink Gradient Delta Rounding]: charge the bf16-rounded output feeding the
-    # delta recomputation and the probabilities quantized for the forward PV dot.
-    assert_matches_low_precision_eager(
-        sink_lp_tri.grad,
-        sink_lp_ref.grad,
-        sink_64.grad,
-        reduction_sizes=dsink_reduction_sizes,
-        quantized_intermediates=2,
-    )
 
 
 @pytest.mark.parametrize(

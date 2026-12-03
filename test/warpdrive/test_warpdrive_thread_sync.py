@@ -19,6 +19,7 @@ import cutlass
 from cuda.bindings import driver as cuda
 from cutlass import Int32, cute
 from cutlass.cute.arch import inline_ptx
+from kernel_ptx import compile_ptx
 
 from attn_gym.warpdrive import (
     Consumer,
@@ -39,10 +40,8 @@ from attn_gym.warpdrive.named import TMEM_TEARDOWN_BARRIER_ID
 from attn_gym.warpdrive.protocol import fence_skip, teardown_skip
 from attn_gym.warpdrive.ptx_check import (
     UNCHECKED_COPY_DRAIN_FILE,
-    capture_ptx,
     check_bulk_copies,
     check_tcgen05_sync,
-    read_ptx,
 )
 
 # ---- the checker on hand-written PTX ----------------------------------------------------
@@ -494,10 +493,7 @@ def compile_toy(op):
 
 def _ptx_findings(build, op, tmp_path):
     """Checker findings in the PTX of an uncached compile of ``op``."""
-    with capture_ptx(tmp_path) as out:
-        build.__wrapped__(op)
-    (path,) = out.glob("*.ptx")
-    text = read_ptx(path)
+    text = compile_ptx(tmp_path, build, op)
     sync = check_tcgen05_sync(text, teardown_barrier=TMEM_TEARDOWN_BARRIER_ID)
     return text, sync + check_bulk_copies(text)
 

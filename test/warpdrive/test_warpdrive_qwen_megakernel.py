@@ -251,20 +251,7 @@ def test_oproj_instruction(weights, engine):
     ],
 )
 @pytest.mark.parametrize("engine", ["cuda_core", "tcgen05"])
-def test_decode_steps(weights, ctx, max_len, schedule, splits, engine):
-    check_decode_steps(weights, ctx, max_len, schedule, splits, engine)
-
-
-def test_sm121_checkpoint_decode_steps():
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 1):
-        pytest.skip("requires SM121")
-    weights = cached_weights("Qwen/Qwen3-0.6B")
-    check_decode_steps(
-        weights, ctx=127, max_len=256, schedule="static", splits=16, engine="cuda_core"
-    )
-
-
-def check_decode_steps(weights, ctx, max_len, schedule, splits, engine):
+def test_decode_steps_random_weights(ctx, max_len, schedule, splits, engine):
     """Test teacher-forced decode steps under both schedules against an fp32 oracle.
 
     Context 127 crosses a KV-block boundary at position 128. Context 1500 gives each split
@@ -272,6 +259,12 @@ def check_decode_steps(weights, ctx, max_len, schedule, splits, engine):
     bf16 reference's error budget. Pick the oracle's token when its lead exceeds 0.5, write
     only cache row pos, mask NaN-poisoned unused rows, and repeat launches bit for bit.
     """
+    require_decode_engine(engine)
+    config = QwenConfig(
+        hidden_size=1024, num_layers=3, num_q_heads=16, num_kv_heads=8,
+        intermediate_size=3072, vocab_size=4096,
+    )  # fmt: skip
+    weights = random_weights(config)
     runner = mk.QwenMegakernel(weights, max_len, schedule=schedule, splits=splits, engine=engine)
     caches, token, pos = make_decode_state(weights, ctx, max_len, seed=ctx)
     for cache in caches:

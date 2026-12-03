@@ -18,9 +18,10 @@ import torch
 pytest.importorskip("cutlass.cute")
 
 import cutlass
-from checked_kernels import MistakenGemm, gemm_ptx
+from checked_kernels import MistakenGemm
 from cuda.bindings import driver as cuda
 from cutlass import cute
+from kernel_ptx import compile_ptx, dumped_ptx
 
 from attn_gym.warpdrive import Cluster, unchecked
 from attn_gym.warpdrive.bounds import indexing
@@ -31,7 +32,7 @@ from attn_gym.warpdrive.examples.gemm import Gemm, compile_gemm
 from attn_gym.warpdrive.examples.grouped_gemm import GroupedGemm, compile_grouped_gemm
 from attn_gym.warpdrive.examples.persistent_gemm import persistent_gemm
 from attn_gym.warpdrive.protocol import compile_scope, take_opt_outs
-from attn_gym.warpdrive.ptx_check import capture_ptx, read_ptx
+from attn_gym.warpdrive.ptx_check import capture_ptx
 
 SCRIPT = Path(__file__).with_name("checked_kernels.py")
 ASSERT = "Assertion `checked_kernels.py:"
@@ -62,8 +63,8 @@ def test_checked_is_a_bool():
 def test_checked_is_a_separate_build_with_the_same_result(requires_blackwell, tmp_path):
     plain, checked = Gemm(tile_n=64), Gemm(tile_n=64, checked=True)
     assert plain.__cute_cache_key__() != checked.__cute_cache_key__()
-    assert _asserts(gemm_ptx(tmp_path / "plain", plain)) == 0
-    assert _asserts(gemm_ptx(tmp_path / "checked", checked)) > 0
+    assert _asserts(compile_ptx(tmp_path / "plain", compile_gemm, plain)) == 0
+    assert _asserts(compile_ptx(tmp_path / "checked", compile_gemm, checked)) > 0
     a = torch.randn(300, 136, device="cuda", dtype=torch.bfloat16)
     b = torch.randn(72, 136, device="cuda", dtype=torch.bfloat16)
     outs = [torch.empty(300, 72, device="cuda", dtype=torch.bfloat16) for _ in range(2)]
@@ -77,8 +78,12 @@ def test_a_checked_compile_leaves_later_plain_builds_alone(requires_blackwell, t
     a checked one is the same text, so no op is attributed to the checks."""
     result = _script("ptx", str(tmp_path), CUTE_DSL_LINEINFO="1")
     assert result.returncode == 0, result.stderr
-    assert "plain builds equal: True; checked differs: True" in result.stdout
-    assert ".loc" in (tmp_path / "after").glob("*.ptx").__next__().read_text(errors="ignore")
+    before, checked, after = (
+        dumped_ptx(tmp_path / name) for name in ("before", "checked", "after")
+    )
+    assert ".loc" in after
+    assert before == after
+    assert before != checked
 
 
 def test_wrong_tile_index_aborts_the_checked_launch(requires_blackwell):
@@ -135,9 +140,11 @@ def test_an_enclosing_opt_out_does_not_reach_a_kernel_compiled_inside(
     """An opt-out is about the code inside its block, not about a kernel that happens to be
     compiled while it is open: that build would be cached without its checks."""
     op = MistakenGemm("tile", checked=True)
-    alone = _asserts(gemm_ptx(tmp_path / "alone", op))
+    alone = _asserts(compile_ptx(tmp_path / "alone", compile_gemm, op))
     with unchecked("bounds", reason="the caller's own index"):
-        inside = _asserts(gemm_ptx(tmp_path / "inside", MistakenGemm("tile", checked=True)))
+        inside = _asserts(
+            compile_ptx(tmp_path / "inside", compile_gemm, MistakenGemm("tile", checked=True))
+        )
     assert inside == alone > 0
     take_opt_outs()
 
@@ -166,7 +173,7 @@ def _asserts_launched_by_a_host_function(directory, checked: bool) -> int:
 
     with capture_ptx(directory) as out:
         compile_tvm_ffi(launch, *_fakes(), name=f"launch_checked{int(checked)}")
-    return _asserts(read_ptx(next(out.glob("*.ptx"))))
+    return _asserts(dumped_ptx(out))
 
 
 def test_a_kernel_launched_by_a_host_function_keeps_its_setting(requires_blackwell, tmp_path):

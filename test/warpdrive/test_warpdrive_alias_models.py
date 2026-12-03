@@ -13,6 +13,7 @@ pytest.importorskip("cutlass.cute")
 
 import cutlass
 from cutlass import cute
+from protocol_probe import compile_probe, compile_quietly
 
 from attn_gym.testing.warpdrive import alias_section, status
 from attn_gym.warpdrive import (
@@ -36,22 +37,7 @@ from attn_gym.warpdrive import (
     role,
 )
 from attn_gym.warpdrive.alias import RoleEvents, completion
-from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
 from attn_gym.warpdrive.protocol import Event
-
-
-@jit_cache
-def compile_toy(op, name: str):
-    unused = make_fake_compact_tensor(cutlass.Int32, (1,), assumed_align=4)
-    return compile_tvm_ffi(op, unused, cutlass.Int32(1), name=name)
-
-
-def compile_quietly(op, name: str):
-    """Compile ``op`` (entry point ``(unused, n)``), returning the alias warnings."""
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        fn = compile_toy(op, name)
-    return fn, [str(w.message) for w in caught if "alias diagnostic" in str(w.message)]
 
 
 def record_arch_calls(monkeypatch, labels: dict[str, str]) -> list[str]:
@@ -146,7 +132,7 @@ class CrossWarpPOverS(Model):
 
 def test_cross_warp_p_over_s_needs_a_barrier():
     op = CrossWarpPOverS(barrier="none")
-    _, alias = compile_quietly(op, "cross_warp_0")
+    _, alias = compile_quietly(op)
     assert len(alias) == 1 and "P~S" in alias[0]
     text = alias_section(op)
     assert status(op, "P ~ S") == "unverified"
@@ -159,7 +145,7 @@ def test_cross_warp_p_over_s_needs_a_barrier():
     assert found and abs(int(found[1]) - int(found[2])) == 4, text  # same lanes, other group
 
     fixed = CrossWarpPOverS(barrier="always")
-    _, alias = compile_quietly(fixed, "cross_warp_1")
+    _, alias = compile_quietly(fixed)
     assert alias == []
     assert status(fixed, "P ~ S") == "no hazard found"
 
@@ -170,7 +156,7 @@ def test_cross_warp_p_over_s_needs_a_barrier():
 )
 def test_cross_warp_barrier_must_run_when_the_accesses_do(barrier, expected):
     op = CrossWarpPOverS(barrier=barrier)
-    _, alias = compile_quietly(op, f"cross_warp_{barrier}")
+    _, alias = compile_quietly(op)
     assert status(op, "P ~ S") == expected
     if expected == "unverified":
         assert len(alias) == 1 and "P~S" in alias[0], alias
@@ -183,7 +169,7 @@ def test_diagnostic_emits_no_device_code():
     ir = []
     for mode in ("warn", "off"):
         op = CrossWarpPOverS(barrier="always", alias_check=mode)
-        fn = compile_toy.__wrapped__(op, "cross_warp_1")  # the compiled IR, not a cached artifact
+        fn = compile_probe.__wrapped__(op)  # the compiled IR, not a cached artifact
         ir.append(str(fn.ir_module))
     assert ir[0] == ir[1]
 
@@ -341,7 +327,7 @@ class PeeledRoundTrip(Model):
 )
 def test_unknown_epoch_correspondence_is_unverified_not_a_hazard(peel, swap, expected):
     op = PeeledRoundTrip(peel, swap)
-    _, alias = compile_quietly(op, f"peeled_{int(peel)}{int(swap)}")
+    _, alias = compile_quietly(op)
     text = alias_section(op)
     assert status(op, "P ~ S") == expected, text
     if expected == "unverified":
@@ -502,10 +488,9 @@ def test_commit_fence_tuple_covers_both_stores(monkeypatch, fences, tmem_ok, sme
         declared = ("smem_async",)
     else:
         declared = (fences,) if isinstance(fences, str) else fences
-    tag = "derived" if fences is None else "_".join(declared) or "none"
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        compile_toy.__wrapped__(op, f"fence_tuple_{tag}")  # traced, not cached
+        compile_probe.__wrapped__(op)  # traced, not cached
     assert emitted == list(declared)
     text = alias_section(op)
     assert status(op, "dS ~ dP") == ("no hazard found" if tmem_ok else "unverified"), text
@@ -530,7 +515,7 @@ def test_raw_commit_emits_no_commit_fences(monkeypatch):
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")  # the raw variant is unverified
-        compile_toy.__wrapped__(Op(("tmem_store", "smem_async")), "fence_order_raw")
+        compile_probe.__wrapped__(Op(("tmem_store", "smem_async")))
     assert emitted == []
 
 
@@ -580,10 +565,9 @@ def test_tma_refilled_stage_is_proxy_fenced_before_release(
     names = ("fence_view_async_shared", "mbarrier_arrive")
     emitted = record_arch_calls(monkeypatch, {name: name for name in names})
     op = ReadsTmaFilledStage(producer, consumer, **fence)
-    tag = f"{getattr(producer, '__name__', 'tma')}_{consumer.__name__}_{len(fence)}".lower()
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")  # the Tma producer issues no copies
-        compile_toy.__wrapped__(op, f"tma_refill_fence_{tag}")  # traced, not cached
+        compile_probe.__wrapped__(op)  # traced, not cached
     assert emitted.count("fence_view_async_shared") == fenced
     if fenced:  # the fence precedes the consumer's arrival on the empty barrier
         assert emitted[emitted.index("fence_view_async_shared") + 1] == "mbarrier_arrive"
@@ -675,8 +659,7 @@ def test_thread_written_smem_for_umma_is_proxy_fenced_before_commit(
     names = ("fence_view_async_shared", "mbarrier_arrive")
     emitted = record_arch_calls(monkeypatch, {name: name for name in names})
     op = WritesStageForUmma(producer, consumer, storage, **fence)
-    tag = f"{producer.__name__}_{consumer.__name__}_{storage}_{len(fence)}".lower()
-    compile_toy.__wrapped__(op, f"umma_commit_fence_{tag}")  # traced, not cached
+    compile_probe.__wrapped__(op)  # traced, not cached
     assert emitted.count("fence_view_async_shared") == fenced
     if fenced:  # the full-barrier arrival must follow the fence
         assert emitted[emitted.index("fence_view_async_shared") + 1] == "mbarrier_arrive"
@@ -753,8 +736,7 @@ def test_tmem_load_release_fence_waits_for_loads_before_the_release(monkeypatch,
     emitted = record_arch_calls(monkeypatch, {**FENCE_CALLS, "mbarrier_arrive": "arrive"})
     op = LoadsUmmaStage(consumer, release_fence=fence)
     kinds = (fence,) if isinstance(fence, str) else fence or ()
-    tag = "_".join(kinds) or "none"
-    compile_toy.__wrapped__(op, f"tmem_load_fence_{consumer.__name__.lower()}_{tag}")
+    compile_probe.__wrapped__(op)
     assert emitted == [*kinds, "arrive"]
 
 
@@ -1070,7 +1052,7 @@ class JoinedRawEpoch(Model):
 @pytest.mark.parametrize("raw", ["prod", "tap", "odd", "other"])
 def test_joined_handoffs_require_known_channel_epochs(raw):
     op = JoinedRawEpoch(raw)
-    compile_quietly(op, f"joined_raw_{raw}")
+    compile_quietly(op)
     expected = "no hazard found" if raw == "other" else "unverified"
     assert op.checks().aliases == {
         ("received", "sent"): expected,
@@ -1125,7 +1107,7 @@ class InitialCredit(Model):
 @pytest.mark.parametrize("guarded", [False, True])
 def test_initial_empty_stage_does_not_order_two_readers(guarded):
     op = InitialCredit(guarded)
-    compile_quietly(op, "initial_credit")
+    compile_quietly(op)
     assert op.checks().aliases[("P", "S")] == "potential hazard", alias_section(op)
 
 
@@ -1203,7 +1185,7 @@ def test_alias_verdicts(case):
     # no_proxy_fence also has a missing fence, which raises in strict mode.
     if expected != HAZARD and case != "no_proxy_fence":
         op = op.with_settings(alias_check="strict")
-    compile_quietly(op, case)
+    compile_quietly(op)
     text = alias_section(op)
     assert status(op, pair) == expected, text
     assert re.search(evidence, text), text

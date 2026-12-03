@@ -17,8 +17,7 @@ from attn_gym._backends.arch import cuda_runs_sm100_kernels
 from attn_gym.linear import chunk_gdn, paged_chunk_gdn
 from attn_gym.testing import make_gdn_test_inputs, strided_state_pool
 from attn_gym.testing.kda import (
-    assert_matches_low_precision_reference,
-    assert_rms_matches_low_precision_reference,
+    assert_low_precision_accuracy,
     clone_kda_inputs,
 )
 
@@ -110,10 +109,7 @@ def test_d64_forward_backward_matches_reference(monkeypatch, scheme, dtype, key_
     names = ("output", "state") if stateful else ("output",)
     names += ("dq", "dk", "dv", "dgate", "dbeta", "dstate")[: len(actual) - len(names)]
     for name, got, high_tensor, low_tensor in zip(names, actual, high, low, strict=True):
-        assert_matches_low_precision_reference(
-            got, high_tensor, low_tensor, f"{scheme} {name}", source_dtype=dtype
-        )
-        assert_rms_matches_low_precision_reference(
+        assert_low_precision_accuracy(
             got, high_tensor, low_tensor, f"{scheme} {name}", source_dtype=dtype
         )
 

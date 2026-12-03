@@ -13,11 +13,13 @@ import torch.nn.functional as F
 from attn_gym._backends.arch import cuda_runs_sm100_kernels
 from attn_gym.linear.kda.validation import DEFAULT_INTRA_CHUNK_DTYPES
 from attn_gym.testing.kda import (
-    assert_matches_low_precision_reference,
+    assert_low_precision_accuracy,
     clone_kda_inputs,
     cumulative_sequence_offsets,
     kda_reference,
+    kda_reference_vjp,
     make_kda_test_inputs,
+    swap_middle_storage,
 )
 
 # The warpdrive ops' arguments after ``scale``: ``fastmath`` and the default operand precision
@@ -33,28 +35,6 @@ pytestmark = pytest.mark.skipif(
 
 D = 128
 SCALE = D**-0.5
-
-
-def _swap_token_head_storage(tensor: torch.Tensor) -> torch.Tensor:
-    """Copy `[B,T,H,D]` data into dense TMA-compatible `[B,H,T,D]` storage order."""
-    _, tokens, heads, dim = tensor.shape
-    storage = torch.empty(tensor.numel(), dtype=tensor.dtype, device=tensor.device)
-    return torch.as_strided(
-        storage,
-        tensor.shape,
-        (heads * tokens * dim, dim, tokens * dim, 1),
-    ).copy_(tensor)
-
-
-def _swap_state_head_value_storage(tensor: torch.Tensor) -> torch.Tensor:
-    """Copy `[N,H,V,K]` data into dense TMA-compatible `[N,V,H,K]` storage order."""
-    _, heads, value_dim, key_dim = tensor.shape
-    storage = torch.empty(tensor.numel(), dtype=tensor.dtype, device=tensor.device)
-    return torch.as_strided(
-        storage,
-        tensor.shape,
-        (heads * value_dim * key_dim, key_dim, heads * key_dim, 1),
-    ).copy_(tensor)
 
 
 def _pad_state_sequence_storage(tensor: torch.Tensor) -> torch.Tensor:
@@ -108,89 +88,48 @@ def _make_inputs(
     )
 
 
-def _reference(
+def _assert_training_matches_reference(
     inputs: tuple[torch.Tensor, ...],
-    dtype: torch.dtype,
-    *,
-    scale: float | None = None,
-    initial_state: bool = True,
-    packed: bool = True,
-    output_final_state: bool = True,
-) -> tuple[tuple[torch.Tensor, torch.Tensor | None], tuple[torch.Tensor, ...]]:
-    """Run one precision of the shared oracle and return its autograd leaves."""
-    operands = clone_kda_inputs(inputs[:5], dtype=dtype)
-    state = inputs[5].detach().to(dtype).clone().requires_grad_(inputs[5].requires_grad)
-    targets = (*operands, *((state,) if initial_state else ()))
-    result = kda_reference(
-        *operands,
-        state if initial_state else None,
-        cu_seqlens=inputs[-1] if packed else None,
-        scale=scale,
-        output_final_state=output_final_state,
-    )
-    return result, targets
-
-
-def _references(
-    inputs: tuple[torch.Tensor, ...],
-    **kwargs,
-) -> tuple[
-    tuple[torch.Tensor, torch.Tensor | None],
-    tuple[torch.Tensor, torch.Tensor | None],
-    tuple[torch.Tensor, ...],
-    tuple[torch.Tensor, ...],
-]:
-    """Run matched FP64 and FP32 references from the same quantized inputs."""
-    low_precision, low_targets = _reference(inputs, torch.float32, **kwargs)
-    high_precision, high_targets = _reference(inputs, torch.float64, **kwargs)
-    return high_precision, low_precision, high_targets, low_targets
-
-
-def _reference_gradients(
-    result: tuple[torch.Tensor, torch.Tensor | None],
-    targets: tuple[torch.Tensor, ...],
     cotangents: tuple[torch.Tensor, ...],
-) -> tuple[torch.Tensor, ...]:
-    """Differentiate an eager reference using cotangents in its compute precision."""
-    outputs = tuple(output for output in result if output is not None)
-    return torch.autograd.grad(
-        outputs,
-        targets,
-        tuple(cotangent.to(output.dtype) for cotangent, output in zip(cotangents, outputs)),
-    )
-
-
-def _assert_reference(
-    actual: torch.Tensor,
-    high_precision: torch.Tensor,
-    low_precision: torch.Tensor,
-    name: str,
-    source_dtype: torch.dtype,
-    budget_scale: float = 1.0,
+    gradients: tuple[torch.Tensor, ...],
+    *,
+    outputs: tuple[torch.Tensor, ...] = (),
+    cu_seqlens: torch.Tensor | None = None,
+    scale: float | None = None,
+    dk_budget_scale: float = 1.0,
 ) -> None:
-    """Apply the shared low-precision error budget with the operand dtype."""
-    assert_matches_low_precision_reference(
-        actual,
-        high_precision,
-        low_precision,
-        name,
-        source_dtype=source_dtype,
-        budget_scale=budget_scale,
-    )
+    """Check every requested output and every input gradient against the matched FP64/FP32 VJPs."""
+    references = []
+    for dtype in (torch.float64, torch.float32):
+        ref_outputs, ref_gradients = kda_reference_vjp(
+            inputs, cotangents, cu_seqlens=cu_seqlens, scale=scale, dtype=dtype
+        )
+        references.append((*ref_outputs, *ref_gradients) if outputs else ref_gradients)
+
+    output_names = ("output", "final_state")[: len(outputs)]
+    gradient_names = ("dq", "dk", "dv", "dgate", "dbeta", "d_initial_state")[: len(inputs)]
+    for name, actual, high, low in zip(
+        (*output_names, *gradient_names), (*outputs, *gradients), *references, strict=True
+    ):
+        assert_low_precision_accuracy(
+            actual,
+            high,
+            low,
+            name,
+            source_dtype=inputs[0].dtype,
+            pointwise_budget_scale=dk_budget_scale if name == "dk" else 1.0,
+        )
 
 
-def _candidate(*inputs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def _candidate(
+    *inputs: torch.Tensor, scale: float | None = None
+) -> tuple[torch.Tensor, torch.Tensor]:
     from attn_gym.linear import chunk_kda
 
-    q, k, value, gate, beta, initial_state, cu_seqlens = inputs
     output, final_state = chunk_kda(
-        q,
-        k,
-        value,
-        gate,
-        beta,
-        initial_state,
-        cu_seqlens=cu_seqlens,
+        *inputs[:6],
+        cu_seqlens=inputs[-1],
+        scale=scale,
         output_final_state=True,
         kernel_options={"backend": "warpdrive"},
     )
@@ -201,15 +140,9 @@ def _candidate(*inputs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 def _candidate_initial_state_no_final(*inputs: torch.Tensor) -> torch.Tensor:
     from attn_gym.linear import chunk_kda
 
-    q, k, value, gate, beta, initial_state, cu_seqlens = inputs
     output, final_state = chunk_kda(
-        q,
-        k,
-        value,
-        gate,
-        beta,
-        initial_state,
-        cu_seqlens=cu_seqlens,
+        *inputs[:6],
+        cu_seqlens=inputs[-1],
         output_final_state=False,
         kernel_options={"backend": "warpdrive"},
     )
@@ -220,15 +153,8 @@ def _candidate_initial_state_no_final(*inputs: torch.Tensor) -> torch.Tensor:
 def _candidate_no_state(*inputs: torch.Tensor) -> torch.Tensor:
     from attn_gym.linear import chunk_kda
 
-    q, k, value, gate, beta, _, cu_seqlens = inputs
     output, _ = chunk_kda(
-        q,
-        k,
-        value,
-        gate,
-        beta,
-        cu_seqlens=cu_seqlens,
-        kernel_options={"backend": "warpdrive"},
+        *inputs[:5], cu_seqlens=inputs[-1], kernel_options={"backend": "warpdrive"}
     )
     return output
 
@@ -252,33 +178,23 @@ def _candidate_dense_split(*inputs: torch.Tensor) -> torch.Tensor:
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_warpdrive_training_fullgraph_and_six_gradients(dtype: torch.dtype) -> None:
-    actual_inputs = _make_inputs(requires_grad=True, dtype=dtype)
-    high_precision, low_precision, high_targets, low_targets = _references(actual_inputs)
-    actual = torch.compile(_candidate, fullgraph=True)(*actual_inputs)
-    assert actual[0].dtype == dtype
-    assert actual[1].dtype == torch.float32
-    for name, actual_tensor, high_tensor, low_tensor in zip(
-        ("output", "final_state"), actual, high_precision, low_precision, strict=True
-    ):
-        assert high_tensor is not None and low_tensor is not None
-        _assert_reference(actual_tensor, high_tensor, low_tensor, name, dtype)
-
-    cotangents = (torch.randn_like(actual[0]), torch.randn_like(actual[1]))
-    high_grads = _reference_gradients(high_precision, high_targets, cotangents)
-    low_grads = _reference_gradients(low_precision, low_targets, cotangents)
-    actual_grads = torch.autograd.grad(actual, actual_inputs[:-1], cotangents)
-    for index, (actual_grad, high_grad, low_grad) in enumerate(
-        zip(actual_grads, high_grads, low_grads, strict=True)
-    ):
-        assert actual_grad.dtype == (dtype if index < 3 else torch.float32)
-        _assert_reference(actual_grad, high_grad, low_grad, f"gradient {index}", dtype)
+    inputs = _make_inputs(requires_grad=True, dtype=dtype)
+    outputs = torch.compile(_candidate, fullgraph=True)(*inputs)
+    assert outputs[0].dtype == dtype
+    assert outputs[1].dtype == torch.float32
+    cotangents = tuple(torch.randn_like(tensor) for tensor in outputs)
+    grads = torch.autograd.grad(outputs, inputs[:-1], cotangents)
+    assert tuple(grad.dtype for grad in grads) == (dtype,) * 3 + (torch.float32,) * 3
+    _assert_training_matches_reference(
+        inputs[:-1], cotangents, grads, outputs=outputs, cu_seqlens=inputs[-1]
+    )
 
 
 @pytest.mark.parametrize(
     ("state_layout", "cotangent_layout"),
     [
-        (_swap_state_head_value_storage, _pad_state_sequence_storage),
-        (_pad_state_sequence_storage, _swap_state_head_value_storage),
+        (swap_middle_storage, _pad_state_sequence_storage),
+        (_pad_state_sequence_storage, swap_middle_storage),
     ],
     ids=["permuted-head-value", "padded-sequence"],
 )
@@ -291,23 +207,13 @@ def test_warpdrive_outer_strided_initial_state_fullgraph_gradients(
     actual_inputs = tuple(inputs)
     assert not actual_inputs[5].is_contiguous()
 
-    high_precision, low_precision, high_targets, low_targets = _references(actual_inputs)
-    actual = torch.compile(_candidate, fullgraph=True)(*actual_inputs)
-    state_cotangent = cotangent_layout(torch.randn_like(actual[1].contiguous()))
-    cotangents = (torch.randn_like(actual[0]), state_cotangent)
-    high_grads = _reference_gradients(high_precision, high_targets, cotangents)
-    low_grads = _reference_gradients(low_precision, low_targets, cotangents)
-    actual_grads = torch.autograd.grad(actual, actual_inputs[:-1], cotangents)
-    for index, (actual_grad, high_grad, low_grad) in enumerate(
-        zip(actual_grads, high_grads, low_grads, strict=True)
-    ):
-        _assert_reference(
-            actual_grad,
-            high_grad,
-            low_grad,
-            f"outer-strided state gradient {index}",
-            torch.bfloat16,
-        )
+    outputs = torch.compile(_candidate, fullgraph=True)(*actual_inputs)
+    state_cotangent = cotangent_layout(torch.randn_like(outputs[1].contiguous()))
+    cotangents = (torch.randn_like(outputs[0]), state_cotangent)
+    grads = torch.autograd.grad(outputs, actual_inputs[:-1], cotangents)
+    _assert_training_matches_reference(
+        actual_inputs[:-1], cotangents, grads, cu_seqlens=actual_inputs[-1]
+    )
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
@@ -315,27 +221,12 @@ def test_warpdrive_initial_state_without_final_state_fullgraph_gradients(
     dtype: torch.dtype,
 ) -> None:
     inputs = _make_inputs(requires_grad=True, dtype=dtype)
-    high_precision, low_precision, high_targets, low_targets = _references(
-        inputs, output_final_state=False
+    output = torch.compile(_candidate_initial_state_no_final, fullgraph=True)(*inputs)
+    d_output = torch.randn_like(output)
+    grads = torch.autograd.grad(output, inputs[:-1], d_output)
+    _assert_training_matches_reference(
+        inputs[:-1], (d_output,), grads, outputs=(output,), cu_seqlens=inputs[-1]
     )
-    actual = torch.compile(_candidate_initial_state_no_final, fullgraph=True)(*inputs)
-    high_output, low_output = high_precision[0], low_precision[0]
-    _assert_reference(actual, high_output, low_output, "output-only stateful output", dtype)
-
-    d_output = torch.randn_like(actual)
-    high_grads = _reference_gradients(high_precision, high_targets, (d_output,))
-    low_grads = _reference_gradients(low_precision, low_targets, (d_output,))
-    actual_grads = torch.autograd.grad(actual, inputs[:-1], d_output)
-    for index, (actual_grad, high_grad, low_grad) in enumerate(
-        zip(actual_grads, high_grads, low_grads, strict=True)
-    ):
-        _assert_reference(
-            actual_grad,
-            high_grad,
-            low_grad,
-            f"output-only stateful gradient {index}",
-            dtype,
-        )
 
 
 def test_warpdrive_initial_state_without_final_state_selects_output_only_op(monkeypatch) -> None:
@@ -377,153 +268,59 @@ def test_warpdrive_initial_state_without_final_state_selects_output_only_op(monk
     assert selected == [True]
 
 
-def test_warpdrive_custom_scale_matches_fused_forward_and_gradients() -> None:
-    from attn_gym.linear import chunk_kda
-
-    scale = 0.125
-    actual_inputs = _make_inputs(requires_grad=True)
-    high_precision, low_precision, high_targets, low_targets = _references(
-        actual_inputs, scale=scale
+@pytest.mark.parametrize(
+    "scale,saturated", [(0.125, False), (None, True)], ids=["custom-scale", "saturated-gate"]
+)
+def test_warpdrive_stateful_training_matches_reference(
+    scale: float | None, saturated: bool
+) -> None:
+    inputs = _make_inputs(requires_grad=True, saturated=saturated)
+    outputs = _candidate(*inputs, scale=scale)
+    cotangents = tuple(torch.randn_like(tensor) for tensor in outputs)
+    grads = torch.autograd.grad(outputs, inputs[:-1], cotangents)
+    _assert_training_matches_reference(
+        inputs[:-1], cotangents, grads, outputs=outputs, scale=scale, cu_seqlens=inputs[-1]
     )
-    actual = chunk_kda(
-        *actual_inputs[:6],
-        cu_seqlens=actual_inputs[-1],
-        scale=scale,
-        output_final_state=True,
-        kernel_options={"backend": "warpdrive"},
-    )
-    for name, actual_tensor, high_tensor, low_tensor in zip(
-        ("output", "final_state"), actual, high_precision, low_precision, strict=True
-    ):
-        assert actual_tensor is not None and high_tensor is not None and low_tensor is not None
-        _assert_reference(actual_tensor, high_tensor, low_tensor, name, torch.bfloat16)
-
-    cotangents = (torch.randn_like(actual[0]), torch.randn_like(actual[1]))
-    high_grads = _reference_gradients(high_precision, high_targets, cotangents)
-    low_grads = _reference_gradients(low_precision, low_targets, cotangents)
-    actual_grads = torch.autograd.grad(actual, actual_inputs[:-1], cotangents)
-    for index, (actual_grad, high_grad, low_grad) in enumerate(
-        zip(actual_grads, high_grads, low_grads, strict=True)
-    ):
-        _assert_reference(
-            actual_grad, high_grad, low_grad, f"custom-scale gradient {index}", torch.bfloat16
-        )
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-def test_warpdrive_dense_training_fullgraph_and_gradients(dtype: torch.dtype) -> None:
-    expected_inputs = list(_make_inputs(requires_grad=True, dtype=dtype))
-    actual_inputs = list(_make_inputs(requires_grad=True, dtype=dtype))
-    dense_cu = torch.tensor([0, expected_inputs[0].shape[1]], dtype=torch.int32, device="cuda")
-    expected_inputs[-1] = dense_cu
-    actual_inputs[-1] = dense_cu
-    expected_inputs = tuple(expected_inputs)
-    actual_inputs = tuple(actual_inputs)
-    expected = _candidate_no_state(*expected_inputs)
-    actual = torch.compile(_candidate_dense, fullgraph=True)(*actual_inputs)
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+@pytest.mark.parametrize(
+    "candidate", [_candidate_dense, _candidate_dense_split], ids=["unsplit", "split"]
+)
+def test_warpdrive_dense_training_fullgraph_and_gradients(dtype: torch.dtype, candidate) -> None:
+    inputs = _make_inputs(requires_grad=True, dtype=dtype)
+    dense_cu = cumulative_sequence_offsets([inputs[0].shape[1]])
+    expected = _candidate_no_state(*inputs[:-1], dense_cu)
+    output = torch.compile(candidate, fullgraph=True)(*inputs)
+    torch.testing.assert_close(output, expected, rtol=0, atol=0)
 
-    high_precision, low_precision, high_targets, low_targets = _references(
-        actual_inputs,
-        initial_state=False,
-        packed=False,
-        output_final_state=False,
-    )
-    _assert_reference(actual, high_precision[0], low_precision[0], "dense output", dtype)
-    d_output = torch.randn_like(actual)
-    high_grads = _reference_gradients(high_precision, high_targets, (d_output,))
-    low_grads = _reference_gradients(low_precision, low_targets, (d_output,))
-    actual_grads = torch.autograd.grad(actual, actual_inputs[:5], d_output)
-    for index, (actual_grad, high_grad, low_grad) in enumerate(
-        zip(actual_grads, high_grads, low_grads, strict=True)
-    ):
-        _assert_reference(actual_grad, high_grad, low_grad, f"dense gradient {index}", dtype)
+    d_output = torch.randn_like(output)
+    grads = torch.autograd.grad(output, inputs[:5], d_output)
+    _assert_training_matches_reference(inputs[:5], (d_output,), grads, outputs=(output,))
 
 
-def test_warpdrive_saturated_gate_six_gradients_are_finite() -> None:
-    actual_inputs = _make_inputs(requires_grad=True, saturated=True)
-    high_precision, low_precision, high_targets, low_targets = _references(actual_inputs)
-    actual = _candidate(*actual_inputs)
-    for name, actual_tensor, high_tensor, low_tensor in zip(
-        ("output", "final_state"), actual, high_precision, low_precision, strict=True
-    ):
-        assert high_tensor is not None and low_tensor is not None
-        _assert_reference(
-            actual_tensor, high_tensor, low_tensor, f"saturated {name}", torch.bfloat16
-        )
-
-    cotangents = (torch.randn_like(actual[0]), torch.randn_like(actual[1]))
-    high_grads = _reference_gradients(high_precision, high_targets, cotangents)
-    low_grads = _reference_gradients(low_precision, low_targets, cotangents)
-    actual_grads = torch.autograd.grad(actual, actual_inputs[:-1], cotangents)
-    for index, (actual_grad, high_grad, low_grad) in enumerate(
-        zip(actual_grads, high_grads, low_grads, strict=True)
-    ):
-        _assert_reference(
-            actual_grad,
-            high_grad,
-            low_grad,
-            f"saturated gradient {index}",
-            torch.bfloat16,
-        )
-
-
-def test_warpdrive_local_backward_split_matches_exact_gradients() -> None:
+@pytest.mark.parametrize("mode", ["contracting", "no_forgetting"])
+def test_warpdrive_local_backward_split_matches_exact_gradients(mode: str) -> None:
     from attn_gym.linear.kda.impl.warpdrive_ops import chunk_warpdrive_packed_local_bwd_op
 
     tokens, heads = 2048, 1
-    for mode in ("contracting", "no_forgetting"):
-        torch.manual_seed(107)
-        shape = (1, tokens, heads, D)
-        q = F.normalize(torch.randn(shape, device="cuda"), dim=-1).bfloat16().requires_grad_()
-        k = F.normalize(torch.randn(shape, device="cuda"), dim=-1).bfloat16().requires_grad_()
-        value = torch.randn(shape, device="cuda", dtype=torch.bfloat16).requires_grad_()
-        gate = (
-            torch.empty(shape, device="cuda").uniform_(0.5, 1.0).log()
-            if mode == "contracting"
-            else torch.full(shape, -1e-5, device="cuda")
-        ).requires_grad_()
-        beta = torch.sigmoid(torch.randn(1, tokens, heads, device="cuda")).requires_grad_()
-        d_output = torch.randn_like(value)
-        inputs = (
-            q,
-            k,
-            value,
-            gate,
-            beta,
-            torch.empty(0, device="cuda"),
-            torch.empty(0, dtype=torch.int32, device="cuda"),
-        )
-        high_precision, low_precision, high_targets, low_targets = _references(
-            inputs,
-            initial_state=False,
-            packed=False,
-            output_final_state=False,
-        )
-        high_grads = _reference_gradients(high_precision, high_targets, (d_output,))
-        low_grads = _reference_gradients(low_precision, low_targets, (d_output,))
-        actual = chunk_warpdrive_packed_local_bwd_op(
-            q.detach(),
-            k.detach(),
-            value.detach(),
-            gate.detach(),
-            beta.detach(),
-            d_output,
-            cumulative_sequence_offsets([tokens]),
-            True,
-            SCALE,
-            *PRECISION,
-        )
-        for index, (actual_grad, high_grad, low_grad) in enumerate(
-            zip(actual, high_grads, low_grads, strict=True)
-        ):
-            _assert_reference(
-                actual_grad,
-                high_grad,
-                low_grad,
-                f"{mode} local gradient {index}",
-                torch.bfloat16,
-            )
+    torch.manual_seed(107)
+    shape = (1, tokens, heads, D)
+    q = F.normalize(torch.randn(shape, device="cuda"), dim=-1).bfloat16()
+    k = F.normalize(torch.randn(shape, device="cuda"), dim=-1).bfloat16()
+    value = torch.randn(shape, device="cuda", dtype=torch.bfloat16)
+    gate = (
+        torch.empty(shape, device="cuda").uniform_(0.5, 1.0).log()
+        if mode == "contracting"
+        else torch.full(shape, -1e-5, device="cuda")
+    )
+    beta = torch.randn(1, tokens, heads, device="cuda").sigmoid()
+    d_output = torch.randn_like(value)
+    inputs = (q, k, value, gate, beta)
+    actual = chunk_warpdrive_packed_local_bwd_op(
+        *inputs, d_output, cumulative_sequence_offsets([tokens]), True, SCALE, *PRECISION
+    )
+    _assert_training_matches_reference(inputs, (d_output,), actual)
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
@@ -533,17 +330,10 @@ def test_warpdrive_packed_local_backward_matches_exact_gradients(
 ) -> None:
     from attn_gym.linear.kda.impl.warpdrive_ops import chunk_warpdrive_packed_local_bwd_op
 
-    actual_inputs = _make_inputs(requires_grad=True, heads=heads, dtype=dtype)
-    high_precision, low_precision, high_targets, low_targets = _references(
-        actual_inputs,
-        initial_state=False,
-        output_final_state=False,
-    )
+    actual_inputs = _make_inputs(requires_grad=False, heads=heads, dtype=dtype)
     d_output = torch.randn_like(actual_inputs[2])
-    high_grads = _reference_gradients(high_precision, high_targets, (d_output,))
-    low_grads = _reference_gradients(low_precision, low_targets, (d_output,))
     actual = chunk_warpdrive_packed_local_bwd_op(
-        *(tensor.detach() for tensor in actual_inputs[:5]),
+        *actual_inputs[:5],
         d_output,
         actual_inputs[-1],
         True,
@@ -553,18 +343,13 @@ def test_warpdrive_packed_local_backward_matches_exact_gradients(
     # TODO: investigate dk (gradient 1). With 64 heads in FP16 it exceeds the shared pointwise
     # budget for ~4/200 global RNG states, by up to 1.44x; the other gradients and head counts
     # stay within budget. Decide whether the kernel loses precision or the budget is too tight.
-    budget_scales = {1: 1.5} if heads == 64 and dtype is torch.float16 else {}
-    for index, (actual_grad, high_grad, low_grad) in enumerate(
-        zip(actual, high_grads, low_grads, strict=True)
-    ):
-        _assert_reference(
-            actual_grad,
-            high_grad,
-            low_grad,
-            f"packed gradient {index}",
-            dtype,
-            budget_scale=budget_scales.get(index, 1.0),
-        )
+    _assert_training_matches_reference(
+        actual_inputs[:5],
+        (d_output,),
+        actual,
+        cu_seqlens=actual_inputs[-1],
+        dk_budget_scale=1.5 if heads == 64 and dtype is torch.float16 else 1.0,
+    )
 
 
 def test_warpdrive_public_packed_unsplit_local_backward_matches_exact_gradients(
@@ -581,27 +366,11 @@ def test_warpdrive_public_packed_unsplit_local_backward_matches_exact_gradients(
 
     monkeypatch.setattr(backend, "chunk_warpdrive_packed_local_bwd_op", record_local_backward)
     inputs = _make_inputs(requires_grad=True)
-    high_precision, low_precision, high_targets, low_targets = _references(
-        inputs,
-        initial_state=False,
-        output_final_state=False,
-    )
     actual = _candidate_no_state(*inputs)
     d_output = torch.randn_like(actual)
-    high_grads = _reference_gradients(high_precision, high_targets, (d_output,))
-    low_grads = _reference_gradients(low_precision, low_targets, (d_output,))
-    actual_grads = torch.autograd.grad(actual, inputs[:5], d_output)
+    grads = torch.autograd.grad(actual, inputs[:5], d_output)
     assert selected == [False]
-    for index, (actual_grad, high_grad, low_grad) in enumerate(
-        zip(actual_grads, high_grads, low_grads, strict=True)
-    ):
-        _assert_reference(
-            actual_grad,
-            high_grad,
-            low_grad,
-            f"public packed unsplit gradient {index}",
-            torch.bfloat16,
-        )
+    _assert_training_matches_reference(inputs[:5], (d_output,), grads, cu_seqlens=inputs[-1])
 
 
 def test_warpdrive_document_aligned_spans_are_bitwise_equal(kda_plan_comparison) -> None:
@@ -752,7 +521,7 @@ def test_warpdrive_split_forward_matches_reference_on_a_contracting_gate(
     low, _ = kda_reference(
         *clone_kda_inputs(inputs, dtype=torch.float32), output_final_state=False
     )
-    _assert_reference(split, high, low, "split forward output", dtype)
+    assert_low_precision_accuracy(split, high, low, "split forward output", source_dtype=dtype)
 
 
 def test_warpdrive_cpu_inputs_fail_before_dispatch() -> None:
@@ -809,54 +578,17 @@ def test_warpdrive_dense_and_packed_split_share_auto_scheduler(monkeypatch) -> N
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-def test_warpdrive_local_backward_fullgraph(dtype: torch.dtype) -> None:
-    expected_inputs = list(_make_inputs(requires_grad=True, dtype=dtype))
-    actual_inputs = list(_make_inputs(requires_grad=True, dtype=dtype))
-    dense_cu = torch.tensor([0, expected_inputs[0].shape[1]], dtype=torch.int32, device="cuda")
-    expected_inputs[-1] = dense_cu
-    actual_inputs[-1] = dense_cu
-    expected_inputs = tuple(expected_inputs)
-    actual_inputs = tuple(actual_inputs)
-    expected = _candidate_no_state(*expected_inputs)
-    compiled = torch.compile(_candidate_dense_split, fullgraph=True)
-    actual = compiled(*actual_inputs)
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-
-    high_precision, low_precision, high_targets, low_targets = _references(
-        actual_inputs,
-        initial_state=False,
-        packed=False,
-        output_final_state=False,
-    )
-    d_output = torch.randn_like(actual)
-    high_grads = _reference_gradients(high_precision, high_targets, (d_output,))
-    low_grads = _reference_gradients(low_precision, low_targets, (d_output,))
-    actual_grads = torch.autograd.grad(actual, actual_inputs[:5], d_output)
-    for index, (actual_grad, high_grad, low_grad) in enumerate(
-        zip(actual_grads, high_grads, low_grads, strict=True)
-    ):
-        _assert_reference(
-            actual_grad, high_grad, low_grad, f"local fullgraph gradient {index}", dtype
-        )
-
-
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_warpdrive_composed_state_only_backward(dtype: torch.dtype) -> None:
     actual_inputs = _make_inputs(requires_grad=True, dtype=dtype)
-    high_precision, low_precision, high_targets, low_targets = _references(actual_inputs)
-    actual = torch.compile(_candidate, fullgraph=True)(*actual_inputs)
-    state_cotangent = torch.ones_like(actual[1])
-    high_grads = _reference_gradients(
-        high_precision, high_targets, (torch.zeros_like(actual[0]), state_cotangent)
+    output, final = torch.compile(_candidate, fullgraph=True)(*actual_inputs)
+    d_state = torch.ones_like(final)
+    grads = torch.autograd.grad(final, actual_inputs[:-1], d_state)
+    _assert_training_matches_reference(
+        actual_inputs[:-1],
+        (torch.zeros_like(output), d_state),
+        grads,
+        cu_seqlens=actual_inputs[-1],
     )
-    low_grads = _reference_gradients(
-        low_precision, low_targets, (torch.zeros_like(actual[0]), state_cotangent)
-    )
-    actual_grads = torch.autograd.grad(actual[1], actual_inputs[:-1], state_cotangent)
-    for index, (actual_grad, high_grad, low_grad) in enumerate(
-        zip(actual_grads, high_grads, low_grads, strict=True)
-    ):
-        _assert_reference(actual_grad, high_grad, low_grad, f"state-only gradient {index}", dtype)
 
 
 def test_warpdrive_dense_tail_takes_the_packed_path() -> None:
@@ -1187,8 +919,8 @@ def test_warpdrive_forward_op_registration(dtype: torch.dtype, outer_strided: bo
 
     inputs = _make_inputs(requires_grad=False, heads=2, dtype=dtype)
     if outer_strided:
-        q, k, value, gate = (_swap_token_head_storage(tensor) for tensor in inputs[:4])
-        initial_state = _swap_state_head_value_storage(inputs[5])
+        q, k, value, gate = (swap_middle_storage(tensor) for tensor in inputs[:4])
+        initial_state = swap_middle_storage(inputs[5])
         inputs = (q, k, value, gate, inputs[4], initial_state, inputs[6])
     test_utils = ("test_schema", "test_faketensor", "test_aot_dispatch_dynamic")
     torch.library.opcheck(
@@ -1231,7 +963,7 @@ def test_warpdrive_forward_op_registration(dtype: torch.dtype, outer_strided: bo
     # ``nonempty`` promises no empty sequence: drop the empty middle one (lengths 65, 0, 63).
     state = inputs[5][[0, 2]].contiguous()
     if outer_strided:
-        state = _swap_state_head_value_storage(state)
+        state = swap_middle_storage(state)
     cu_seqlens = inputs[6][[0, 1, 3]]
     # Positional, as graphs recorded before intra_chunk_dtypes existed pass it.
     torch.library.opcheck(
@@ -1255,7 +987,7 @@ def test_warpdrive_dense_final_state_keeps_the_entry_state_layout_under_fullgrap
         for tensor in (q, k, value, gate, beta)
     )
     state = torch.randn(batch, 2, 128, 128, device="cuda")
-    state = _swap_state_head_value_storage(state)
+    state = swap_middle_storage(state)
 
     def run(q, k, value, gate, beta, state):
         return chunk_kda(

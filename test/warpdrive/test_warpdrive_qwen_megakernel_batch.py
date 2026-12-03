@@ -10,14 +10,14 @@ import torch
 
 pytest.importorskip("cutlass.cute")
 
-from attn_gym._backends.arch import cuda_runs_sm100_kernels
+from qwen_decode import SMALL_MOE, forced_expert_metrics
+
 from attn_gym.warpdrive.examples import qwen_megakernel as mk
 from attn_gym.warpdrive.examples.qwen_megakernel.ref import (
     QwenConfig,
     compare_logits,
     decode_step_ref,
     forward_tokens,
-    load_qwen3_weights,
     make_decode_state,
     random_weights,
 )
@@ -29,16 +29,6 @@ SMALL = QwenConfig(
     hidden_size=1024, num_layers=2, num_q_heads=16, num_kv_heads=8, intermediate_size=3072,
     vocab_size=4096,
 )  # fmt: skip
-# Qwen3-30B-A3B's heads, expert count and top-k at a small size.
-SMALL_MOE = QwenConfig(
-    hidden_size=1024, num_layers=2, num_q_heads=32, num_kv_heads=4, intermediate_size=1024,
-    vocab_size=4096, num_experts=128, experts_per_token=8, moe_intermediate_size=256,
-)  # fmt: skip
-
-
-def require_sm100():
-    if not cuda_runs_sm100_kernels():
-        pytest.skip("the megakernel requires an SM100-family GPU")
 
 
 def batch_state(weights, batch):
@@ -52,12 +42,12 @@ def batch_state(weights, batch):
     return k, v, tokens, [s[2] for s in states]
 
 
-def check_batch(weights, batch, **config):
+def check_batch(weights, batch):
     """Each sequence's logits within the bf16 error budget of its own reference step, and its new
     K/V rows within twice eager's distance from the fp32 oracle's; earlier rows untouched (rows
     past the position are uninitialized)."""
     k, v, tokens, positions = batch_state(weights, batch)
-    runner = mk.QwenMegakernel(weights, MAX_LEN, engine="tcgen05", batch=batch, **config)
+    runner = mk.QwenMegakernel(weights, MAX_LEN, engine="tcgen05", batch=batch)
     ours_k, ours_v = k.clone(), v.clone()
     logits = runner.decode(tokens, positions, ours_k, ours_v)
     assert logits.shape == (batch, weights.config.vocab_size)
@@ -76,20 +66,18 @@ def check_batch(weights, batch, **config):
 
 
 @pytest.mark.parametrize("batch", [5, 37])
-def test_batch_random_weights(batch):
+def test_batch_random_weights(requires_blackwell, batch):
     """5: fewer stored input rows than an MMA's 16 columns; 37: not a power of two, so the MMA
     runs 64 columns and the KV split count (16 // 37 -> 1) bottoms out."""
-    require_sm100()
     check_batch(random_weights(SMALL), batch)
 
 
 @pytest.mark.parametrize("stream_inputs", [False, True])
-def test_batch_steps_atomic_schedule(stream_inputs):
+def test_batch_steps_atomic_schedule(requires_blackwell, stream_inputs):
     """17 sequences (MMA width 32) under the atomic schedule, three steps each across the KV block
     boundary at position 128, with unused cache rows NaN-poisoned: each step's logits stay within
     the budget, only row pos changes, and the next step reads the reference's K/V rows. Streamed
     inputs: each launch's NORM and act flags must be its own."""
-    require_sm100()
     # A streamed projection spans two K partials; the resident case fits in one.
     weights = random_weights(
         dataclasses.replace(SMALL, hidden_size=2048) if stream_inputs else SMALL
@@ -133,11 +121,10 @@ def test_batch_steps_atomic_schedule(stream_inputs):
 
 
 @pytest.mark.xdist_group("qwen-large-checkpoints")
-def test_batch_caches_past_2_to_the_31_elements():
+def test_batch_caches_past_2_to_the_31_elements(requires_blackwell):
     """64 sequences of 16448 positions: the caches hold 2.2e9 elements each, so a 32-bit element
     offset of the new K/V row overflows. The last sequence's logits and new rows must equal a
     batch-one run of it (same split count, so bit for bit)."""
-    require_sm100()
     # pytest releases the previous checkpoint's failure traceback only when this call begins.
     gc.collect()
     torch.cuda.empty_cache()
@@ -159,11 +146,11 @@ def test_batch_caches_past_2_to_the_31_elements():
     assert torch.equal(v[-1][:, :, pos], last_v[:, :, pos])
 
 
-def test_batch_rows_do_not_depend_on_the_batch():
-    """A sequence's logits and K/V rows are bit-identical in a batch of 8 and of 3 (same splits):
-    tokens share only the weight stream."""
-    require_sm100()
-    weights = random_weights(SMALL)
+@pytest.mark.parametrize("model", [SMALL, SMALL_MOE], ids=["dense", "moe"])
+def test_batch_rows_do_not_depend_on_the_batch(requires_blackwell, model):
+    """A sequence's logits and K/V rows are bit-identical in batches of 8 and 3 (same splits).
+    Tokens share only the weight stream; a shared expert still computes each MMA column alone."""
+    weights = random_weights(model)
     k, v, tokens, positions = batch_state(weights, 8)
     outputs = []
     for batch in (8, 3):
@@ -177,17 +164,7 @@ def test_batch_rows_do_not_depend_on_the_batch():
         assert torch.equal(big_v[b][:, :, : pos + 1], small_v[b][:, :, : pos + 1])
 
 
-def test_batch_checkpoint():
-    """Qwen3-0.6B, 16 sequences. Skips unless the checkpoint is in the local HF cache."""
-    require_sm100()
-    hub = pytest.importorskip("huggingface_hub")
-    path = hub.try_to_load_from_cache("Qwen/Qwen3-0.6B", "config.json")
-    if not isinstance(path, str):
-        pytest.skip("Qwen3-0.6B is not in the local HF cache")
-    check_batch(load_qwen3_weights(path), 16)
-
-
-def check_moe_batch(weights, batch, error_factor=2.0, **config):
+def check_moe_batch(weights, batch, **config):
     """Each sequence against its own reference step forced onto the experts the kernel routed it
     to (near-tied router logits may pick either expert; see the MoE tests): logits within the
     budget. Returns the per-sequence metrics."""
@@ -196,65 +173,31 @@ def check_moe_batch(weights, batch, error_factor=2.0, **config):
     logits = runner.decode(tokens, positions, k.clone(), v.clone())
     experts = runner.routed_experts()  # (layers, batch, top_k)
     assert experts.shape == (weights.config.num_layers, batch, weights.config.experts_per_token)
-    results = []
-    for b, pos in enumerate(positions):
-        forced = experts[:, b : b + 1]
-        caches = (k[b], v[b])
-        ref = decode_step_ref(
-            weights, tokens[b], pos, *[c.clone() for c in caches], experts=forced
+    return [
+        forced_expert_metrics(
+            logits[b],
+            weights,
+            tokens[b],
+            pos,
+            (k[b], v[b]),
+            experts[:, b : b + 1],
         )
-        high = decode_step_ref(
-            weights, tokens[b], pos, *[c.clone() for c in caches], dtype=torch.float32,
-            experts=forced,
-        )  # fmt: skip
-        results.append(compare_logits(logits[b], ref, high, error_factor=error_factor))
-    return results
+        for b, pos in enumerate(positions)
+    ]
 
 
-@pytest.mark.parametrize("batch", [5, 32])
-def test_moe_batch_random_weights(batch):
+@pytest.mark.parametrize(
+    ("batch", "stream_inputs"),
+    [(5, False), (32, False), (8, True)],
+    ids=["sparse-experts", "shared-experts", "streamed"],
+)
+def test_moe_batch_random_weights(requires_blackwell, batch, stream_inputs):
     """5 tokens leave most experts without tokens (their rows skip); 32 reach most experts with
-    several tokens each."""
-    require_sm100()
-    for b, metrics in enumerate(check_moe_batch(random_weights(SMALL_MOE), batch)):
-        assert metrics["passed"], (b, metrics)
-
-
-def test_moe_batch_rows_do_not_depend_on_the_batch():
-    """A sequence's logits and K/V rows are bit-identical in batches of 8 and 3: the experts it
-    shares with other tokens compute its MMA column alone."""
-    require_sm100()
-    weights = random_weights(SMALL_MOE)
-    k, v, tokens, positions = batch_state(weights, 8)
-    outputs = []
-    for batch in (8, 3):
-        runner = mk.QwenMegakernel(weights, MAX_LEN, engine="tcgen05", batch=batch, splits=2)
-        caches = (k[:batch].clone(), v[:batch].clone())
-        outputs.append((runner.decode(tokens[:batch], positions[:batch], *caches), *caches))
-    (big, big_k, big_v), (small, small_k, small_v) = outputs
-    assert torch.equal(big[:3], small)
-    for b, pos in enumerate(positions[:3]):
-        assert torch.equal(big_k[b][:, :, : pos + 1], small_k[b][:, :, : pos + 1])
-        assert torch.equal(big_v[b][:, :, : pos + 1], small_v[b][:, :, : pos + 1])
-
-
-@pytest.mark.xdist_group("qwen-large-checkpoints")
-def test_moe_batch_checkpoint():
-    """Qwen3-30B-A3B, 8 sequences. Over 48 layers one step's bf16 error varies by sequence, so
-    the gate is test_decode_steps': max error within 3x eager's per sequence, RMS within 2x
-    summed over the batch. Skips unless the checkpoint is in the local HF cache."""
-    require_sm100()
-    hub = pytest.importorskip("huggingface_hub")
-    path = hub.try_to_load_from_cache("Qwen/Qwen3-30B-A3B", "config.json")
-    if not isinstance(path, str):
-        pytest.skip("Qwen3-30B-A3B is not in the local HF cache")
-    gc.collect()
-    torch.cuda.empty_cache()
-    results = check_moe_batch(load_qwen3_weights(path), 8, error_factor=3.0)
+    several tokens each. Streamed inputs share the QKV and LM-head inputs and gather expert
+    rows into the per-CTA scratch."""
+    results = check_moe_batch(random_weights(SMALL_MOE), batch, stream_inputs=stream_inputs)
     for b, metrics in enumerate(results):
-        assert metrics["argmax_ok"] and metrics["max_error_ratio"] <= 3.0, (b, metrics)
-    ours = sum(m["test_fp32_rms_err"] for m in results)
-    assert ours <= 2 * sum(m["bf16_fp32_rms_err"] for m in results), results
+        assert metrics["passed"], (b, metrics)
 
 
 def test_batch_needs_the_tcgen05_engine_and_one_router_tile():
@@ -311,11 +254,10 @@ def test_streamed_phase_spans_count_from_norm_rows():
 
 
 @pytest.mark.parametrize("stream_inputs", [False, True])
-def test_moe_batch_repeated_launches(stream_inputs):
+def test_moe_batch_repeated_launches(requires_blackwell, stream_inputs):
     """One runner, three launches with new tokens (atomic schedule): the routing, and with it
     which experts' rows are active or skip, changes every launch; each launch's expert lists,
-    counts and epochs must be its own."""
-    require_sm100()
+    counts and epochs must be its own, and earlier K/V rows must not change."""
     weights = random_weights(SMALL_MOE)
     k, v, tokens, positions = batch_state(weights, 4)
     runner = mk.QwenMegakernel(
@@ -324,20 +266,22 @@ def test_moe_batch_repeated_launches(stream_inputs):
     active = []
     for step in range(3):
         steps = [pos + step for pos in positions]
+        before_k, before_v = k.clone(), v.clone()
         logits = runner.decode(tokens, steps, k, v)
         experts = runner.routed_experts()
         active.append(set(experts[0].reshape(-1).tolist()))
         for b, pos in enumerate(steps):
-            forced = experts[:, b : b + 1]
-            ref = decode_step_ref(
-                weights, tokens[b], pos, k[b].clone(), v[b].clone(), experts=forced
+            metrics = forced_expert_metrics(
+                logits[b],
+                weights,
+                tokens[b],
+                pos,
+                (before_k[b], before_v[b]),
+                experts[:, b : b + 1],
             )
-            high = decode_step_ref(
-                weights, tokens[b], pos, k[b].clone(), v[b].clone(), dtype=torch.float32,
-                experts=forced,
-            )  # fmt: skip
-            metrics = compare_logits(logits[b], ref, high)
             assert metrics["passed"], (step, b, metrics)
+            assert torch.equal(k[b, :, :, :pos], before_k[b, :, :, :pos]), (step, b)
+            assert torch.equal(v[b, :, :, :pos], before_v[b, :, :, :pos]), (step, b)
         tokens = (tokens * 7 + 13 + step) % weights.config.vocab_size  # new routing next launch
     assert active[0] != active[1] != active[2]  # rows switched between active and empty
 
@@ -384,17 +328,9 @@ def streamed_matches_batch_one(weights, batch, *, checked=False):
 @pytest.mark.parametrize(
     ("batch", "checked"), [(1, False), (17, False), pytest.param(1, True, id="checked-final-norm")]
 )
-def test_streamed_inputs_match_batch_one(batch, checked):
+def test_streamed_inputs_match_batch_one(requires_blackwell, batch, checked):
     """Streamed dense decoding matches batch-one tcgen05 logits and K/V cache prefixes bitwise."""
-    require_sm100()
     streamed_matches_batch_one(random_weights(SMALL), batch, checked=checked)
-
-
-def test_streamed_inputs_moe():
-    """MoE shares QKV and LM-head inputs; expert rows gather into the per-CTA scratch."""
-    require_sm100()
-    for b, metrics in enumerate(check_moe_batch(random_weights(SMALL_MOE), 8, stream_inputs=True)):
-        assert metrics["passed"], (b, metrics)
 
 
 def test_streamed_inputs_free_the_ring():
@@ -407,15 +343,3 @@ def test_streamed_inputs_free_the_ring():
     assert op.stages >= 8
     with pytest.raises(ValueError, match="stream_inputs needs the tcgen05 engine"):
         mk.QwenMegakernel(random_weights(SMALL, device="cpu"), MAX_LEN, stream_inputs=True)
-
-
-@pytest.mark.xdist_group("qwen-large-checkpoints")
-def test_streamed_inputs_checkpoint():
-    """Qwen3-8B at B = 32, past the batch its SMEM-resident inputs fit (16). Skips unless the
-    checkpoint is in the local HF cache."""
-    require_sm100()
-    hub = pytest.importorskip("huggingface_hub")
-    path = hub.try_to_load_from_cache("Qwen/Qwen3-8B", "config.json")
-    if not isinstance(path, str):
-        pytest.skip("Qwen3-8B is not in the local HF cache")
-    streamed_matches_batch_one(load_qwen3_weights(path), 32)

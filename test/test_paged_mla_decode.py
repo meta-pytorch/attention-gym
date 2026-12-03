@@ -14,8 +14,7 @@ from attn_gym.mla import AuxRequest, Impl, paged_mla_decode
 from attn_gym.mla.impl import cute, fa3
 from attn_gym.testing import cumulative_sequence_offsets
 from attn_gym.testing.kda import (
-    assert_matches_low_precision_reference,
-    assert_rms_matches_low_precision_reference,
+    assert_low_precision_accuracy,
 )
 
 CAPABILITY = torch.cuda.get_device_capability() if torch.cuda.is_available() else None
@@ -280,8 +279,7 @@ def _fused_reference_check(inputs, call):
     def check(out, lse):
         assert out.shape == inputs["q_latent"].shape and out.dtype == torch.bfloat16
         assert lse.shape == inputs["q_latent"].shape[:2] and lse.dtype == torch.float32
-        assert_matches_low_precision_reference(out, high_out, low_out, "out")
-        assert_rms_matches_low_precision_reference(out, high_out, low_out, "out")
+        assert_low_precision_accuracy(out, high_out, low_out, "out")
         torch.testing.assert_close(lse, high_aux.lse, atol=1e-4, rtol=0)
 
     return check
@@ -376,14 +374,11 @@ def test_fused_fullgraph_compile_reuses_one_graph():
     ],
 )
 def test_autotune_matches_reference_and_reuses_winner(
-    num_heads, query_lengths, tmp_path, monkeypatch
+    num_heads, query_lengths, isolated_winners, monkeypatch
 ):
     """The winner is correct and serves other batches in its bucket, with or without LSE,
     while a shorter ``max_seqlen_k`` bucket re-tunes."""
     pytest.importorskip("flash_attn.cute")
-    monkeypatch.setenv("WARPDRIVE_CACHE_DIR", str(tmp_path))
-    monkeypatch.setattr(tune_module, "_WINNERS", {})
-    monkeypatch.setattr(tune_module, "_WINNERS_FAST", {})
     winners = []
     real_tune = tune_module.tune
 

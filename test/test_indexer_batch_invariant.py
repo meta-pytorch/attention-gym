@@ -160,6 +160,7 @@ def test_indexer_packed_document_offsets():
 
 
 @gpu
+@pytest.mark.usefixtures("fresh_compile_cache")
 def test_indexer_compile_graph_and_kernel_reuse(triton_compiles):
     fn = torch.compile(paged_lightning_indexer, fullgraph=True, dynamic=True)
     options = {**OPTIONS, "backend": "triton"}
@@ -217,10 +218,7 @@ def test_whole_indexer_pool_length_reuses_kernel(layout, triton_compiles):
 def test_indexer_opcheck_and_noncausal(permuted):
     from attn_gym.sparse.indexer.ops import _indexer_op, _paged_indexer_op
 
-    args = list(make_paged_indexer_test_inputs(heads=4, head_dim=16))
-    if permuted:
-        for i in range(4):
-            args[i] = args[i].transpose(0, -1).contiguous().transpose(0, -1)
+    args = make_paged_indexer_test_inputs(heads=4, head_dim=16, permuted=permuted)
     torch.library.opcheck(
         _paged_indexer_op, (*args, 7, 4, None, "triton"), {"batch_invariant": True}
     )

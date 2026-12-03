@@ -7,6 +7,7 @@ import torch
 
 from attn_gym.sparse.indexer import BlockScales
 from attn_gym.sparse.indexer.impl.reference import score_rows
+from attn_gym.testing import cumulative_sequence_offsets
 
 # Bound each [B, H, query_tile, S] FP64 temporary, not the logical test shape.
 _SCORE_TILE_BYTES = 64 * 1024 * 1024
@@ -24,8 +25,13 @@ def make_paged_indexer_test_inputs(
     device="cuda",
     tail=0,
     seed=77,
+    permuted: bool = False,
 ):
-    """Paged operands with shuffled physical pages and unused page-table entries."""
+    """Paged operands with shuffled physical pages and unused page-table entries.
+
+    Permuted inputs have strided queries, keys, weights and page tables; packed offsets
+    and lengths stay contiguous as required by the public API.
+    """
     generator = torch.Generator(device=device).manual_seed(seed)
     sequences = len(query_lengths)
     pages_per_sequence = max(
@@ -40,7 +46,11 @@ def make_paged_indexer_test_inputs(
     for sequence, length in enumerate(key_lengths):
         used = (length // compress_ratio + page_size - 1) // page_size
         table[sequence, used:] = -1
-    cu = torch.tensor([0, *query_lengths], dtype=torch.int32, device=device).cumsum(0).int()
+    if permuted:
+        q, k, w, table = (
+            x.transpose(0, -1).contiguous().transpose(0, -1) for x in (q, k, w, table)
+        )
+    cu = cumulative_sequence_offsets(query_lengths, device=device)
     lengths = torch.tensor(key_lengths, dtype=torch.int32, device=device)
     return q, k, w, table, cu, lengths
 
@@ -91,6 +101,27 @@ def make_indexer_test_inputs(
     return q, k, weights
 
 
+def require_mxfp8_cuda() -> None:
+    """Skip native MXFP8 cases without skipping CPU reference cases in the same module."""
+    import pytest
+
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
+        (10, 0),
+        (10, 3),
+    ):
+        pytest.skip("native MXFP8 indexing requires SM100 or SM103")
+    pytest.importorskip("cutlass.cute")
+
+
+def random_block_scales(
+    payload: torch.Tensor, rng: torch.Generator, *, low: int = -4, high: int = 5
+) -> torch.Tensor:
+    """Generate one positive E8M0 scale per 32 channels, with exponents in [low, high)."""
+    shape = (*payload.shape[:-1], payload.shape[-1] // 32)
+    exponents = torch.randint(low, high, shape, generator=rng, device=payload.device)
+    return exponents.float().exp2().to(torch.float8_e8m0fnu)
+
+
 class ScaledIndexerInputs(NamedTuple):
     q: torch.Tensor
     k: torch.Tensor
@@ -134,14 +165,8 @@ def make_indexer_mxfp8_test_inputs(
         weights = torch.randn(
             weights.shape, device=device, dtype=weights_dtype, generator=generator
         )
-    q_exponents = torch.randint(
-        -3, 3, (*q.shape[:-1], head_dim // 32), device=device, generator=generator
-    )
-    k_exponents = torch.randint(
-        -3, 3, (*k.shape[:-1], head_dim // 32), device=device, generator=generator
-    )
-    q_scale = torch.pow(2.0, q_exponents).to(torch.float8_e8m0fnu)
-    k_scale = torch.pow(2.0, k_exponents).to(torch.float8_e8m0fnu)
+    q_scale = random_block_scales(q, generator, low=-3, high=3)
+    k_scale = random_block_scales(k, generator, low=-3, high=3)
     # MX scales have no zero encoding; zero data groups retain positive scales.
     q[:, 0, :, :32] = 0
     k[:, :1, :32] = 0
@@ -284,6 +309,37 @@ def _selection_errors(
     return actual_error, eager_error, magnitude.amax(-1, keepdim=True)
 
 
+def assert_indexer_indices(
+    actual: torch.Tensor,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    topk: int,
+    causal: bool,
+    compress_ratio: int = 1,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Check the dense ID contract and return the valid slots and causal prefix sizes."""
+    batch, tokens = q.shape[:2]
+    candidates = k.shape[1]
+    assert candidates == tokens // compress_ratio
+    assert actual.shape == (batch, tokens, topk)
+    assert actual.dtype == torch.int32
+    assert actual.device == q.device
+    assert actual.is_contiguous()
+    assert not actual.requires_grad
+    valid = actual >= 0
+    assert not ((actual < -1) | (actual >= candidates)).any()
+    row = torch.arange(tokens, device=q.device).view(1, tokens, 1)
+    visible = (row + 1) // compress_ratio
+    width = min(topk, candidates)
+    counts = visible.clamp_max(width) if causal else torch.full_like(row, width)
+    assert torch.equal(valid.sum(-1, keepdim=True), counts.expand(batch, -1, -1))
+    if causal:
+        assert not (valid & (actual >= visible)).any()
+    ordered = actual.sort(-1).values
+    assert not ((ordered[..., 1:] == ordered[..., :-1]) & (ordered[..., 1:] >= 0)).any()
+    return valid, visible
+
+
 @torch.no_grad()
 def assert_indexer_selection(
     actual: torch.Tensor,
@@ -303,25 +359,10 @@ def assert_indexer_selection(
     errors without cancellation shrinking the budget. Twice that score error
     bounds a selection boundary swap; scores have no FP16/BF16 output rounding.
     """
+    valid, visible = assert_indexer_indices(actual, q, k, topk, causal, compress_ratio)
     batch, tokens, heads, dim = q.shape
     candidates = k.shape[1]
-    assert candidates == tokens // compress_ratio
-    assert actual.shape == (batch, tokens, topk)
-    assert actual.dtype == torch.int32
-    assert actual.device == q.device
-    assert actual.is_contiguous()
-    assert not actual.requires_grad
-    valid = actual >= 0
-    assert not ((actual < -1) | (actual >= candidates)).any()
-    row = torch.arange(tokens, device=q.device).view(1, tokens, 1)
-    visible = (row + 1) // compress_ratio
     width = min(topk, candidates)
-    counts = visible.clamp_max(width) if causal else torch.full_like(row, width)
-    assert torch.equal(valid.sum(-1, keepdim=True), counts.expand(batch, -1, -1))
-    if causal:
-        assert not (valid & (actual >= visible)).any()
-    ordered = actual.sort(-1).values
-    assert not ((ordered[..., 1:] == ordered[..., :-1]) & (ordered[..., 1:] >= 0)).any()
     if width == 0:
         return
 

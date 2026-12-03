@@ -3782,19 +3782,6 @@ def _cute_short_conv_fwd_cuda(
 torch.library.impl("attn_gym::_cute_short_conv_fwd", "CUDA", _cute_short_conv_fwd_cuda)
 
 
-@torch.library.register_fake("attn_gym::_cute_short_conv_fwd")
-def _default_forward_fake(
-    x: torch.Tensor,
-    weight: torch.Tensor,
-    cu_seqlens: torch.Tensor | None = None,
-    initial_state: torch.Tensor | None = None,
-    *,
-    activation: str | None = None,
-) -> torch.Tensor:
-    del weight, cu_seqlens, initial_state, activation
-    return x.new_empty(x.shape)
-
-
 def _cute_short_conv_paged_fwd_cuda(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -3824,21 +3811,6 @@ def _cute_short_conv_paged_fwd_cuda(
 torch.library.impl("attn_gym::_cute_short_conv_paged_fwd", "CUDA", _cute_short_conv_paged_fwd_cuda)
 
 
-@torch.library.register_fake("attn_gym::_cute_short_conv_paged_fwd")
-def _paged_forward_fake(
-    x: torch.Tensor,
-    weight: torch.Tensor,
-    state: torch.Tensor,
-    state_indices: torch.Tensor,
-    has_initial_state: torch.Tensor | None,
-    cu_seqlens: torch.Tensor | None,
-    *,
-    activation: str | None = None,
-) -> torch.Tensor:
-    del weight, state, state_indices, has_initial_state, cu_seqlens, activation
-    return x.new_empty(x.shape)
-
-
 def _cute_short_conv_decode_cuda(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -3863,20 +3835,6 @@ def _cute_short_conv_decode_cuda(
 
 
 torch.library.impl("attn_gym::_cute_short_conv_decode", "CUDA", _cute_short_conv_decode_cuda)
-
-
-@torch.library.register_fake("attn_gym::_cute_short_conv_decode")
-def _decode_fake(
-    x: torch.Tensor,
-    weight: torch.Tensor,
-    state: torch.Tensor,
-    state_indices: torch.Tensor | None = None,
-    *,
-    activation: str | None = None,
-    has_initial_state: torch.Tensor | None = None,
-) -> torch.Tensor:
-    del weight, state, state_indices, activation, has_initial_state
-    return x.new_empty(x.shape)
 
 
 def _cute_short_conv_configured_decode_cuda(
@@ -3911,32 +3869,6 @@ torch.library.impl(
 )
 
 
-@torch.library.register_fake("attn_gym::_cute_short_conv_configured_decode")
-def _configured_decode_fake(
-    x: torch.Tensor,
-    weight: torch.Tensor,
-    state: torch.Tensor,
-    state_indices: torch.Tensor | None,
-    forward_threads: int,
-    forward_channels: int,
-    forward_times: int,
-    *,
-    activation: str | None = None,
-    has_initial_state: torch.Tensor | None = None,
-) -> torch.Tensor:
-    del (
-        weight,
-        state,
-        state_indices,
-        forward_threads,
-        forward_channels,
-        forward_times,
-        activation,
-        has_initial_state,
-    )
-    return x.new_empty(x.shape)
-
-
 def _cute_short_conv_bwd_cuda(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -3960,19 +3892,6 @@ def _cute_short_conv_bwd_cuda(
 
 
 torch.library.impl("attn_gym::_cute_short_conv_bwd", "CUDA", _cute_short_conv_bwd_cuda)
-
-
-@torch.library.register_fake("attn_gym::_cute_short_conv_bwd")
-def _default_backward_fake(
-    x: torch.Tensor,
-    weight: torch.Tensor,
-    grad_output: torch.Tensor,
-    cu_seqlens: torch.Tensor | None = None,
-    *,
-    activation: str | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    del grad_output, cu_seqlens, activation
-    return x.new_empty(x.shape), weight.new_empty(weight.shape)
 
 
 def _cute_short_conv_configured_fwd_cuda(
@@ -4007,43 +3926,6 @@ def _cute_short_conv_configured_fwd_cuda(
 torch.library.impl(
     "attn_gym::_cute_short_conv_configured_fwd", "CUDA", _cute_short_conv_configured_fwd_cuda
 )
-
-
-@torch.library.register_fake("attn_gym::_cute_short_conv_configured_fwd")
-def _forward_fake(
-    x: torch.Tensor,
-    weight: torch.Tensor,
-    cu_seqlens: torch.Tensor | None,
-    initial_state: torch.Tensor | None,
-    forward_threads: int,
-    forward_channels: int,
-    forward_times: int,
-    input_threads: int,
-    input_channels: int,
-    input_times: int,
-    weight_threads: int,
-    weight_channels: int,
-    weight_times: int,
-    *,
-    activation: str | None = None,
-) -> torch.Tensor:
-    """Describe forward output metadata without invoking the compiler."""
-    del (
-        weight,
-        cu_seqlens,
-        initial_state,
-        forward_threads,
-        forward_channels,
-        forward_times,
-        input_threads,
-        input_channels,
-        input_times,
-        weight_threads,
-        weight_channels,
-        weight_times,
-        activation,
-    )
-    return x.new_empty(x.shape)
 
 
 def _cute_short_conv_configured_bwd_cuda(
@@ -4124,37 +4006,22 @@ torch.library.impl(
 )
 
 
+@torch.library.register_fake("attn_gym::_cute_short_conv_fwd")
+@torch.library.register_fake("attn_gym::_cute_short_conv_configured_fwd")
+@torch.library.register_fake("attn_gym::_cute_short_conv_paged_fwd")
+@torch.library.register_fake("attn_gym::_cute_short_conv_decode")
+@torch.library.register_fake("attn_gym::_cute_short_conv_configured_decode")
+def _forward_fake(x: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+    """Every forward allocates a contiguous output, even for strided input."""
+    return x.new_empty(x.shape)
+
+
+@torch.library.register_fake("attn_gym::_cute_short_conv_bwd")
 @torch.library.register_fake("attn_gym::_cute_short_conv_configured_bwd")
 def _backward_fake(
-    x: torch.Tensor,
-    weight: torch.Tensor,
-    grad_output: torch.Tensor,
-    cu_seqlens: torch.Tensor | None,
-    initial_state: torch.Tensor | None,
-    input_threads: int,
-    input_channels: int,
-    input_times: int,
-    weight_threads: int,
-    weight_channels: int,
-    weight_times: int,
-    persistent_tma_input_gradient: bool,
-    *,
-    activation: str | None = None,
+    x: torch.Tensor, weight: torch.Tensor, *args, **kwargs
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Describe backward output metadata without invoking the compiler."""
-    del (
-        grad_output,
-        cu_seqlens,
-        initial_state,
-        input_threads,
-        input_channels,
-        input_times,
-        weight_threads,
-        weight_channels,
-        weight_times,
-        persistent_tma_input_gradient,
-        activation,
-    )
     return x.new_empty(x.shape), weight.new_empty(weight.shape)
 
 
@@ -4165,34 +4032,11 @@ def _backward_with_state_grad_fake(
     grad_output: torch.Tensor,
     cu_seqlens: torch.Tensor | None,
     initial_state: torch.Tensor,
-    input_threads: int,
-    input_channels: int,
-    input_times: int,
-    weight_threads: int,
-    weight_channels: int,
-    weight_times: int,
-    persistent_tma_input_gradient: bool,
-    *,
-    activation: str | None = None,
+    *args,
+    **kwargs,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Describe stateful backward output metadata without invoking the compiler."""
-    del (
-        grad_output,
-        cu_seqlens,
-        input_threads,
-        input_channels,
-        input_times,
-        weight_threads,
-        weight_channels,
-        weight_times,
-        persistent_tma_input_gradient,
-        activation,
-    )
-    return (
-        x.new_empty(x.shape),
-        weight.new_empty(weight.shape),
-        torch.empty_like(initial_state),
-    )
+    return *_backward_fake(x, weight), torch.empty_like(initial_state)
 
 
 class _ShortConv(torch.autograd.Function):

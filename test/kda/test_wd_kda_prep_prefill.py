@@ -12,7 +12,7 @@ import pytest
 import torch
 
 from attn_gym._backends.arch import cuda_runs_sm100_kernels
-from attn_gym.testing.kda import assert_matches_low_precision_reference, kda_reference
+from attn_gym.testing.kda import assert_kda_prefill_matches_reference, make_kda_prefill_inputs
 
 pytestmark = pytest.mark.skipif(
     not cuda_runs_sm100_kernels(),
@@ -20,22 +20,6 @@ pytestmark = pytest.mark.skipif(
 )
 
 B_T = 16
-
-
-def _inputs(lens, heads, key_heads, d, dtype, d_v=128, seed=0):
-    gen = torch.Generator(device="cuda").manual_seed(seed)
-    tokens = sum(lens)
-
-    def normal(*shape):
-        return torch.randn(*shape, device="cuda", generator=gen)
-
-    q = torch.nn.functional.normalize(normal(tokens, heads, d), dim=-1).to(dtype)
-    k = torch.nn.functional.normalize(normal(tokens, key_heads, d), dim=-1).to(dtype)
-    v = normal(tokens, heads, d_v).to(dtype)
-    gate = -0.3 * torch.rand(tokens, heads, d, device="cuda", generator=gen)
-    beta = torch.rand(tokens, heads, device="cuda", generator=gen)
-    cu = torch.tensor([0, *torch.tensor(lens).cumsum(0).tolist()], dtype=torch.int32).cuda()
-    return q, k, v, gate, beta, cu
 
 
 def _swizzle32(rows, cols):
@@ -95,20 +79,6 @@ def _records(q, k, gate, beta, cu, intra_chunk_dtypes="tf32"):
     return (*out, a_tiles.view(torch.int32), diag)
 
 
-def _reference(q, k, v, gate, beta, cu, state, dtype):
-    """The packed recurrent oracle in ``dtype`` (k heads expanded to the gate heads)."""
-    k = k.repeat_interleave(q.shape[1] // k.shape[1], dim=1)
-    args = (t[None].to(dtype) for t in (q, k, v, gate, beta))
-    o, final = kda_reference(
-        *args,
-        None if state is None else state.to(dtype),
-        cu_seqlens=cu,
-        scale=q.shape[-1] ** -0.5,
-        output_final_state=True,
-    )
-    return o[0], final
-
-
 def _run(v, records, cu, scale, state=None, final=False, intra_chunk_dtypes="tf32"):
     from attn_gym.linear._delta_rule.warpdrive import kda_prep_prefill
 
@@ -145,21 +115,19 @@ def test_kda_prep_prefill_matches_reference(
         if operands == "bf16":
             pytest.skip("fp16 operands have one precision")
         operands = "tf32+fp16"
-    q, k, v, gate, beta, cu = _inputs(lens, heads, key_heads, d, dtype)
+    inputs = make_kda_prefill_inputs(lens, heads, key_heads, d, dtype, value_dim=128)
+    q, k, v, gate, beta, cu = inputs
     state = None
     if state_dtype is not None:
         gen = torch.Generator(device="cuda").manual_seed(7)
         state = 0.1 * torch.randn(len(lens), heads, 128, d, device="cuda", generator=gen)
         state = state.to(state_dtype)
     records = _records(q, k, gate, beta, cu, operands)
-    o, final = _run(v, records, cu, d**-0.5, state, state is not None, operands)
-    hi_o, hi_s = _reference(q, k, v, gate, beta, cu, state, torch.float64)
-    lo_o, lo_s = _reference(q, k, v, gate, beta, cu, state, torch.float32)
-    assert_matches_low_precision_reference(o, hi_o, lo_o, "o", source_dtype=dtype)
-    if state is not None:
-        assert_matches_low_precision_reference(
-            final.float(), hi_s, lo_s, "final", source_dtype=dtype
-        )
+    scale = d**-0.5
+    o, final = _run(v, records, cu, scale, state, state is not None, operands)
+    assert_kda_prefill_matches_reference(
+        o, final, inputs, state, scale=scale, output_final_state=state is not None
+    )
 
 
 @pytest.mark.parametrize("with_state", [False, True], ids=["fresh", "seeded"])
@@ -170,24 +138,23 @@ def test_kda_prep_prefill_reuses_ctas_across_empty_and_unseeded_items(with_state
     without a seed (empty sequences pass theirs through)."""
     lens = (0, 50, 0, 33, 16, 0, 200, 1, 0, 17) * 2
     heads = 8
-    q, k, v, gate, beta, cu = _inputs(lens, heads, heads, 128, torch.bfloat16, seed=3)
+    inputs = make_kda_prefill_inputs(lens, heads, heads, 128, torch.bfloat16, seed=3)
+    q, k, v, gate, beta, cu = inputs
     state = None
     if with_state:
         gen = torch.Generator(device="cuda").manual_seed(9)
         state = 0.1 * torch.randn(len(lens), heads, 128, 128, device="cuda", generator=gen)
-    o, final = _run(v, _records(q, k, gate, beta, cu), cu, 128**-0.5, state, final=True)
-    hi_o, hi_s = _reference(q, k, v, gate, beta, cu, state, torch.float64)
-    lo_o, lo_s = _reference(q, k, v, gate, beta, cu, state, torch.float32)
-    assert_matches_low_precision_reference(o, hi_o, lo_o, "o", source_dtype=torch.bfloat16)
-    assert_matches_low_precision_reference(
-        final.float(), hi_s, lo_s, "final", source_dtype=torch.bfloat16
+    scale = q.shape[-1] ** -0.5
+    o, final = _run(v, _records(q, k, gate, beta, cu), cu, scale, state, final=True)
+    assert_kda_prefill_matches_reference(
+        o, final, inputs, state, scale=scale, output_final_state=True
     )
 
 
 def test_kda_prep_prefill_ignores_the_next_sequence_past_a_ragged_tail():
     """Non-finite V in the next sequence must not reach a ragged sequence: its loads stop at
     its end."""
-    q, k, v, gate, beta, cu = _inputs((37, 100), 4, 4, 128, torch.bfloat16)
+    q, k, v, gate, beta, cu = make_kda_prefill_inputs((37, 100), 4, 4, 128, torch.bfloat16)
     records = _records(q, k, gate, beta, cu)
     clean, _ = _run(v, records, cu, 128**-0.5)
     v[37:] = float("nan")
@@ -202,7 +169,9 @@ def test_kda_prep_prefill_reuses_one_compile_across_runtime_shapes():
     shapes = [((100,), 2, 1), ((64, 64, 1), 6, 3), ((5000, 1, 17), 16, 16), ((16,) * 20, 1, 1)]
     kda_prep_prefill.compile_kda_prep_prefill.cache_clear()
     for lens, heads, key_heads in shapes:
-        q, k, v, gate, beta, cu = _inputs(lens, heads, key_heads, 128, torch.bfloat16)
+        q, k, v, gate, beta, cu = make_kda_prefill_inputs(
+            lens, heads, key_heads, 128, torch.bfloat16
+        )
         _run(v, _records(q, k, gate, beta, cu), cu, 128**-0.5)
     info = kda_prep_prefill.compile_kda_prep_prefill.cache_info()
     assert info.currsize == 1, info

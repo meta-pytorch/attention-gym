@@ -7,8 +7,7 @@ import torch.nn.functional as F
 from attn_gym._backends.arch import cuda_runs_sm100_kernels
 from attn_gym.linear import chunk_gdn, recurrent_gdn
 from attn_gym.testing.kda import (
-    assert_matches_low_precision_reference,
-    assert_rms_matches_low_precision_reference,
+    assert_low_precision_accuracy,
     cumulative_sequence_offsets,
 )
 
@@ -67,5 +66,4 @@ def test_supported_large_negative_gates_match_recurrent_reference(backend: str, 
     for name, result, high, low in zip(
         ("output", "final_state"), actual, high_precision, low_precision, strict=True
     ):
-        assert_matches_low_precision_reference(result, high, low, name)
-        assert_rms_matches_low_precision_reference(result, high, low, name)
+        assert_low_precision_accuracy(result, high, low, name)

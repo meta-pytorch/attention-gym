@@ -28,6 +28,7 @@ requires_tma = pytest.mark.skipif(
         ("oversized-extent", False),
     ],
 )
+@pytest.mark.usefixtures("fresh_compile_cache")
 def test_paged_indexer_tma_layout(layout, eligible):
     args = list(make_paged_indexer_test_inputs((2,), (128,), page_size=32, head_dim=16))
     q, k = args[:2]

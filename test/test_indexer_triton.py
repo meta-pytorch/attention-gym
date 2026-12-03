@@ -131,6 +131,7 @@ def test_triton_opcheck(dtype, requires_grad, topk):
 
 
 @pytest.mark.parametrize("topk", [0, 37])
+@pytest.mark.usefixtures("fresh_compile_cache")
 def test_triton_dynamic_fullgraph(topk):
     """Reuse the compiled public callable across odd sequence lengths."""
     compiled = torch.compile(lightning_indexer, fullgraph=True, dynamic=True)

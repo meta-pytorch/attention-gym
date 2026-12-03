@@ -18,6 +18,7 @@ import cutlass
 from cuda.bindings import driver as cuda
 from cutlass import cute, pipeline
 from cutlass.cute.nvgpu import cpasync, tcgen05
+from kernel_ptx import compile_ptx
 
 from attn_gym.testing.warpdrive import raises_protocol
 from attn_gym.warpdrive import (
@@ -264,10 +265,8 @@ def compile_tma_toy(op):
 
 @pytest.mark.parametrize("mode", ["backedge", "zero_trip", "straight_line"])
 def test_preview_read_fenced_on_every_releasing_path(requires_blackwell, mode, tmp_path):
-    with ptx_check.capture_ptx(tmp_path):
-        compile_tma_toy.__wrapped__(_PreviewPassToy(SingleCta(), mode=mode))
-    (path,) = tmp_path.glob("*.ptx")
-    ((_, first, body, _),) = ptx_check._kernels(ptx_check.read_ptx(path))
+    ptx = compile_ptx(tmp_path, compile_tma_toy, _PreviewPassToy(SingleCta(), mode=mode))
+    ((_, first, body, _),) = ptx_check._kernels(ptx)
     code, labels = ptx_check._parse(body, first, {})
     reads = [pc for pc, ins in enumerate(code) if ins.opcode.startswith("ld.shared.")]
     # The only ordinary arrivals are the consumer's EMPTY signals. The producer arms FULL
@@ -286,7 +285,9 @@ def test_preview_read_fenced_on_every_releasing_path(requires_blackwell, mode, t
             ins = code[i]
             if ins.opcode == "fence.proxy.async.shared::cta" and not ins.guard:
                 continue
-            assert i not in releases, f"{path}:{ins.line}: unfenced read at line {code[pc].line}"
+            assert i not in releases, (
+                f"{mode} PTX line {ins.line}: unfenced read at line {code[pc].line}"
+            )
             work.extend(ptx_check._next(code, labels, i, None if ins.guard else True))
 
 

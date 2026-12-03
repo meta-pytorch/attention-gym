@@ -111,34 +111,6 @@ def _launch_compact_gmem(prof_buf, max_events):
     )
 
 
-def test_compact_gmem_roundtrip(tmp_path):
-    """Compact records decode with their static slots; the trace has one track per tag."""
-    trace_path = tmp_path / "compact_gmem.pftrace"
-    with profile_session(
-        max_events_per_unit=NUM_ITERS + 1,
-        num_units=(NUM_BLOCKS, "Block"),
-        tag_names=[f"t{i}" for i in range(NUM_ITERS)],
-        compact=True,
-        expected_events_per_unit=NUM_ITERS,
-        trace_path=trace_path,
-    ) as session:
-        _launch_compact_gmem(
-            from_dlpack(session.prof.tensor), Int32(session.prof.max_events_per_unit)
-        )
-
-    ranges = session.ranges
-    assert len(ranges) == NUM_BLOCKS * NUM_ITERS
-    for unit in range(NUM_BLOCKS):
-        assert {r.slot for r in ranges if r.cta == (unit,)} == set(range(NUM_ITERS))
-    for r in ranges:
-        # Anchors put all ranges near the same 64-bit timer band.
-        assert r.start_ns > (1 << 40), "start_ns should be a reconstructed 64-bit globaltimer"
-    slices = read_slices(trace_path)
-    assert {(s.process, s.track, s.args["slot"]) for s in slices} == {
-        (f"Block {r.cta[0]}", r.name, r.slot) for r in ranges
-    }
-
-
 def test_expected_event_count_validation_rejects_missing_events():
     """profile_session checks every unit's decoded count."""
     with (
@@ -190,26 +162,34 @@ def _launch_compact_smem(prof_gmem, max_events):
     )
 
 
-def test_compact_smem_roundtrip():
-    """Shared-memory records flush to global memory and decode like records written there."""
+@pytest.mark.parametrize(
+    "launch,capacity",
+    [(_launch_compact_gmem, NUM_ITERS + 1), (_launch_compact_smem, NUM_ITERS)],
+    ids=["gmem", "smem"],
+)
+def test_compact_record_roundtrip(tmp_path, launch, capacity):
+    """Records flushed from shared memory decode like those written directly to global memory.
+    Both keep their static slots and emit one trace track per tag.
+    """
+    trace_path = tmp_path / "compact.pftrace"
     with profile_session(
-        max_events_per_unit=NUM_ITERS,
+        max_events_per_unit=capacity,
         num_units=(NUM_BLOCKS, "Block"),
         tag_names=[f"t{i}" for i in range(NUM_ITERS)],
         compact=True,
+        expected_events_per_unit=NUM_ITERS,
+        trace_path=trace_path,
     ) as session:
-        _launch_compact_smem(
-            from_dlpack(session.prof.tensor), Int32(session.prof.max_events_per_unit)
-        )
+        launch(from_dlpack(session.prof.tensor), Int32(capacity))
 
-    ranges = session.ranges
-    assert len(ranges) == NUM_BLOCKS * NUM_ITERS
-    assert {r.cta for r in ranges} == {(unit,) for unit in range(NUM_BLOCKS)}
-    assert {r.name for r in ranges} == {f"t{i}" for i in range(NUM_ITERS)}
-    for unit in range(NUM_BLOCKS):
-        assert {r.slot for r in ranges if r.cta == (unit,)} == set(range(NUM_ITERS))
-    for r in ranges:
-        assert r.start_ns > (1 << 40)
+    expected = {((b,), i, f"t{i}") for b in range(NUM_BLOCKS) for i in range(NUM_ITERS)}
+    assert len(session.ranges) == len(expected)
+    assert {(r.cta, r.slot, r.name) for r in session.ranges} == expected
+    # Anchors put all ranges near the same 64-bit timer band.
+    assert all(r.start_ns > (1 << 40) for r in session.ranges)
+    assert {(s.process, s.track, s.args["slot"]) for s in read_slices(trace_path)} == {
+        (f"Block {b}", name, slot) for (b,), slot, name in expected
+    }
 
 
 # Out-of-range slots are dropped, not written over neighboring records

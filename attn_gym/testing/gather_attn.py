@@ -237,33 +237,92 @@ def gather_attn_oracle(
     return torch.stack(outputs), torch.stack(lses)
 
 
+@torch.no_grad()
 def assert_matches_low_precision_eager(
-    actual,
-    low_precision_expected,
-    high_precision_expected,
-    reduction_sizes,
-    quantized_intermediates=0,
-):
-    """Bound kernel error by low-precision eager error against an FP64 measuring stick.
+    actual: Tensor,
+    low_precision_expected: Tensor,
+    high_precision_expected: Tensor,
+    reduction_sizes: tuple[int, ...],
+    quantized_intermediates: int = 0,
+    *,
+    intermediate_dtype: torch.dtype | None = None,
+    max_output_roundings: int = 1,
+    output_dtype: torch.dtype | None = None,
+) -> None:
+    """Bound mean, RMS and peak errors against FP64 by low-precision eager error plus rounding.
 
-    ``quantized_intermediates`` counts extra roundings to ``actual.dtype`` on the kernel's path
-    that eager does not share, such as a gradient computed from the saved low-precision output.
+    ``max_output_roundings`` counts output roundings in the peak budget: one by default,
+    or ``len(reduction_sizes)`` to charge one per reduction. ``output_dtype`` is the dtype those
+    roundings happen in when it differs from ``actual``'s (an FP32 sink gradient computed from
+    BF16 outputs). ``quantized_intermediates`` counts extra roundings that eager does not share
+    (e.g. a gradient computed from the saved low-precision output), in ``intermediate_dtype``
+    (defaults to the output dtype).
     """
     assert actual.shape == high_precision_expected.shape
     assert torch.isfinite(actual).all()
     if actual.numel() == 0:
         return
-    actual_difference = (actual.double() - high_precision_expected).abs()
-    eager_difference = (low_precision_expected.double() - high_precision_expected).abs()
     accumulation_eps = (
         sum(math.sqrt(size) for size in reduction_sizes) * torch.finfo(torch.float32).eps
     )
-    output_rounding_eps = torch.finfo(actual.dtype).eps
-    rounding_eps = accumulation_eps + (1 + quantized_intermediates) * output_rounding_eps
-    mean_atol = rounding_eps * high_precision_expected.abs().mean().item()
-    max_atol = rounding_eps * high_precision_expected.abs().max().item()
-    assert actual_difference.mean().item() <= eager_difference.mean().item() + mean_atol
-    assert actual_difference.max().item() <= eager_difference.max().item() + max_atol
+    output_eps = torch.finfo(output_dtype or actual.dtype).eps
+    internal_eps = quantized_intermediates * torch.finfo(intermediate_dtype or actual.dtype).eps
+    mean_eps = accumulation_eps + output_eps + internal_eps
+    max_eps = accumulation_eps + max_output_roundings * output_eps + internal_eps
+
+    def magnitudes(x: Tensor) -> Tensor:
+        return torch.stack((x.abs().mean(), x.square().mean().sqrt(), x.abs().amax()))
+
+    error = magnitudes(actual.double() - high_precision_expected)
+    eager_error = magnitudes(low_precision_expected.double() - high_precision_expected)
+    budget = eager_error + magnitudes(high_precision_expected) * error.new_tensor(
+        [mean_eps, mean_eps, max_eps]
+    )
+    assert (error <= budget).all(), (
+        f"mean/RMS/max errors {error.tolist()} exceed {budget.tolist()}"
+    )
+
+
+def assert_gather_training_close(
+    actual: tuple[Tensor, ...],
+    low: tuple[Tensor, ...],
+    high: tuple[Tensor, ...],
+    *,
+    window: int,
+    topk: int,
+) -> None:
+    """Check (output, dQ, dLocalKV, dSparseKV, dSink) for shared or per-head KV training."""
+    output, _, _, dsparse, _ = actual
+    _, heads, tokens, dim = output.shape
+    head_reduction = heads // dsparse.shape[1]
+    keys = window + topk
+    forward = (dim, keys, keys)
+    reductions = (
+        forward,
+        forward + (dim, keys),
+        forward + (dim, window, head_reduction),
+        forward + (dim, tokens, head_reduction),
+        forward + (dim, tokens),
+    )
+    # NOTE [Sink Gradient Delta Rounding]
+    # Backward recomputes delta in FP32 from the saved low-precision output. Forward
+    # quantizes probabilities for tensor-core PV and rounds the output before saving it;
+    # eager instead backpropagates through its FP32 PV intermediates. The sink gradient
+    # (-exp(sink - lse) * delta, summed per head) allows these internal roundings, but
+    # not low-precision products or reductions. The row-reduction regression isolates
+    # arithmetic precision from these legitimate saved-state quantization boundaries.
+    for value, low_ref, high_ref, sizes, extra in zip(
+        actual, low, high, reductions, (0, 0, 0, 0, 2), strict=True
+    ):
+        assert_matches_low_precision_eager(
+            value,
+            low_ref,
+            high_ref,
+            sizes,
+            quantized_intermediates=extra,
+            intermediate_dtype=output.dtype,
+            max_output_roundings=len(sizes),
+        )
 
 
 def assert_sink_gradient_fp32(

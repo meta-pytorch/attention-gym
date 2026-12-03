@@ -2,11 +2,9 @@
 
 from collections.abc import Callable
 from types import SimpleNamespace
-from typing import NamedTuple
 
 import pytest
 import torch
-from test_gather_attn_triton import assert_matches_low_precision_eager
 
 from attn_gym._backends.arch import cuda_runs_sm100_kernels
 from attn_gym.sparse.gather_attn import (
@@ -15,19 +13,14 @@ from attn_gym.sparse.gather_attn import (
     Impl,
     gather_attn,
 )
-from attn_gym.testing.gather_attn import assert_sink_gradient_fp32
+from attn_gym.testing.gather_attn import (
+    AttentionInputs,
+    as_fp64,
+    assert_gather_training_close,
+    assert_sink_gradient_fp32,
+)
 
 pytestmark = pytest.mark.usefixtures("gather_attn_single_config")
-
-
-class AttentionInputs(NamedTuple):
-    query: torch.Tensor
-    local_kv: torch.Tensor
-    sparse_kv: torch.Tensor
-    kv_indices: torch.Tensor
-    attention_sink: torch.Tensor
-    cu_seqlens: torch.Tensor | None
-    cu_seqlens_k: torch.Tensor | None
 
 
 def make_inputs(
@@ -100,8 +93,9 @@ def check_training(
         can_use_shared_kv_schedule,
     )
 
-    query, local_kv, sparse_kv, kv_indices, sink, _, _ = inputs
-    heads, seq_len, head_dim = query.shape[1:]
+    differentiable = inputs.differentiable()
+    query, local_kv, sparse_kv, sink = differentiable
+    heads = query.shape[1]
     shared = local_kv.shape[1] == 1
     assert can_use_shared_kv_schedule(
         query,
@@ -109,24 +103,15 @@ def check_training(
         local_kv.expand(-1, heads, -1, -1),
         window,
     ) == (heads >= 16)
-    differentiable = query, local_kv, sparse_kv, sink
-    high_precision_tensors = tuple(
-        tensor.detach().double().requires_grad_() for tensor in differentiable
-    )
-    high_precision_inputs = inputs._replace(
-        query=high_precision_tensors[0],
-        local_kv=high_precision_tensors[1],
-        sparse_kv=high_precision_tensors[2],
-        attention_sink=high_precision_tensors[3],
-    )
+    high_precision_inputs = as_fp64(inputs)
     high_precision_output = gather_attn(
-        **high_precision_inputs._asdict(), sliding_window_size=window, impl=Impl.REFERENCE
+        **high_precision_inputs.kwargs(), sliding_window_size=window, impl=Impl.REFERENCE
     )
     low_precision_output = gather_attn(
-        **inputs._asdict(), sliding_window_size=window, impl=Impl.REFERENCE
+        **inputs.kwargs(), sliding_window_size=window, impl=Impl.REFERENCE
     )
     actual, aux = operation(
-        **inputs._asdict(),
+        **inputs.kwargs(),
         sliding_window_size=window,
         kernel_options=kernel_options,
         return_aux=AuxRequest(lse=True),
@@ -136,7 +121,7 @@ def check_training(
         query.shape, device=query.device, dtype=query.dtype, generator=generator
     )
     high_precision_grads = torch.autograd.grad(
-        high_precision_output, high_precision_tensors, grad_output.double()
+        high_precision_output, high_precision_inputs.differentiable(), grad_output.double()
     )
     low_precision_grads = torch.autograd.grad(low_precision_output, differentiable, grad_output)
 
@@ -159,30 +144,13 @@ def check_training(
     finally:
         torch.use_deterministic_algorithms(was_enabled, warn_only=was_warn_only)
 
-    topk = kv_indices.shape[-1]
-    forward_reductions = (head_dim, topk + window, topk + window)
-    assert_matches_low_precision_eager(
-        actual, low_precision_output, high_precision_output, forward_reductions
-    )
-    gradient_reductions = (
-        forward_reductions + (head_dim, topk + window),
-        forward_reductions + (head_dim, window, heads if shared else 1),
-        forward_reductions + (head_dim, seq_len, heads if shared else 1),
-    )
-    for index, reductions in enumerate(gradient_reductions):
-        assert_matches_low_precision_eager(
-            actual_grads[index],
-            low_precision_grads[index],
-            high_precision_grads[index],
-            reductions,
-        )
-    assert_matches_low_precision_eager(
-        actual_grads[3],
-        low_precision_grads[3],
-        high_precision_grads[3],
-        forward_reductions + (head_dim, seq_len),
-        quantized_intermediates=2,
-        intermediate_dtype=query.dtype,
+    topk = inputs.kv_indices.shape[-1]
+    assert_gather_training_close(
+        (actual, *actual_grads),
+        (low_precision_output, *low_precision_grads),
+        (high_precision_output, *high_precision_grads),
+        window=window,
+        topk=topk,
     )
 
     assert aux.lse is not None and not aux.lse.requires_grad
@@ -257,7 +225,7 @@ def test_cute_eligible_auto_fullgraph_training():
     inputs = make_inputs(128, True, torch.bfloat16, seq_len=17, topk=2, with_docs=False)
     assert _select_backend(inputs.query, None, True, num_keys=21) == "cute"
     # Omit the sink: both the metadata and installed FA4 permit CuTe outside compilation.
-    args = inputs[:4]
+    args = (inputs.query, inputs.local_kv, inputs.sparse_kv, inputs.kv_indices)
     expected = gather_attn(*args, sliding_window_size=19, kernel_options={"backend": "cute"})
     compiled = torch.compile(gather_attn, fullgraph=True, dynamic=False)
     actual = compiled(*args, sliding_window_size=19)
@@ -267,8 +235,8 @@ def test_cute_eligible_auto_fullgraph_training():
         actual[:, :, 0], inputs.local_kv[:, :, 0].expand_as(actual[:, :, 0]), atol=0, rtol=0
     )
     grad_output = torch.randn_like(actual)
-    expected_grads = torch.autograd.grad(expected, inputs[:3], grad_output)
-    actual_grads = torch.autograd.grad(actual, inputs[:3], grad_output)
+    expected_grads = torch.autograd.grad(expected, args[:3], grad_output)
+    actual_grads = torch.autograd.grad(actual, args[:3], grad_output)
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
     torch.testing.assert_close(actual_grads[0], expected_grads[0], atol=0, rtol=0)
     # Match the existing compiled/eager gradient budgets.

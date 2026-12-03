@@ -7,8 +7,11 @@ from __future__ import annotations
 
 import pytest
 import torch
+from gdn_kernel_inputs import chunk_inverses
 
 from attn_gym._backends.arch import cuda_runs_sm100_kernels
+from attn_gym.testing import cumulative_sequence_offsets
+from attn_gym.testing.kda import assert_relative_rms_within
 
 pytestmark = pytest.mark.skipif(
     not cuda_runs_sm100_kernels(),
@@ -25,8 +28,7 @@ def _inputs(lens, heads, key_heads, d_k, dtype, beta_dtype, seed=0):
     k = torch.nn.functional.normalize(k, dim=-1).to(dtype)
     gate = -0.3 * torch.rand(tokens, heads, device="cuda", generator=gen)
     beta = torch.rand(tokens, heads, device="cuda", generator=gen).to(beta_dtype)
-    cu = torch.tensor([0, *torch.tensor(lens).cumsum(0).tolist()], dtype=torch.int32).cuda()
-    return k, gate, beta, cu
+    return k, gate, beta, cumulative_sequence_offsets(lens)
 
 
 def _reference(k, gate, beta, lens, heads):
@@ -49,15 +51,15 @@ def _reference(k, gate, beta, lens, heads):
     return out
 
 
-def _run(k, gate, beta, cu, lens, heads, chunk_limits=None):
-    from attn_gym.linear._delta_rule.warpdrive import gdn_tinv
-
-    rows = gdn_tinv.tinv_rows(sum(lens), len(lens))
-    tinv = torch.full((rows, heads, B_T, B_T), float("nan"), dtype=k.dtype, device="cuda")
-    table = torch.full((rows, 4), -1, dtype=torch.int32, device="cuda")
-    count = torch.zeros(1, dtype=torch.int32, device="cuda")
-    gdn_tinv.gdn_tinv(k, gate, beta, cu, tinv, table, count, chunk_limits=chunk_limits)
-    return tinv, table, count
+def _assert_valid_tiles_match(tinv, reference):
+    atol = 1e-2 if tinv.dtype is torch.bfloat16 else 2e-3
+    for row, (ref, n) in reference.items():
+        got = tinv[row, :, :n, :n].double()
+        name = f"tile row {row}"
+        torch.testing.assert_close(got, ref, atol=atol, rtol=0, msg=name)
+        assert_relative_rms_within(
+            got, ref, name, source_dtype=tinv.dtype, max_eps=atol / torch.finfo(tinv.dtype).eps
+        )
 
 
 @pytest.mark.parametrize(
@@ -76,7 +78,7 @@ def _run(k, gate, beta, cu, lens, heads, chunk_limits=None):
 )
 def test_gdn_tinv_matches_reference(lens, heads, key_heads, d_k, dtype, beta_dtype):
     k, gate, beta, cu = _inputs(lens, heads, key_heads, d_k, dtype, beta_dtype)
-    tinv, table, count = _run(k, gate, beta, cu, lens, heads)
+    tinv, table, count = chunk_inverses(k, gate, beta, cu)
 
     expected_rows = [
         (c, b, start, start + length)
@@ -86,10 +88,7 @@ def test_gdn_tinv_matches_reference(lens, heads, key_heads, d_k, dtype, beta_dty
     assert count.item() == len(expected_rows)
     assert table[: len(expected_rows)].tolist() == [list(r) for r in expected_rows]
 
-    atol = 1e-2 if dtype is torch.bfloat16 else 2e-3
-    for row, (ref, n) in _reference(k, gate, beta, lens, heads).items():
-        got = tinv[row, :, :n, :n].double()
-        torch.testing.assert_close(got, ref, atol=atol, rtol=0, msg=f"tile row {row}")
+    _assert_valid_tiles_match(tinv, _reference(k, gate, beta, lens, heads))
 
 
 def test_gdn_tinv_switches_beta_dtype_through_the_cache():
@@ -103,13 +102,11 @@ def test_gdn_tinv_switches_beta_dtype_through_the_cache():
     gdn_tinv.compile_gdn_tinv.cache_clear()
     results = []
     for passed in (beta, beta.bfloat16(), beta):
-        tinv = _run(k, gate, passed, cu, lens, heads)[0]
-        for row, (ref, n) in _reference(k, gate, passed, lens, heads).items():
-            got = tinv[row, :, :n, :n].double()
-            torch.testing.assert_close(got, ref, atol=1e-2, rtol=0, msg=f"tile row {row}")
-        results.append(tinv)
-    assert torch.equal(results[0].view(torch.int16), results[2].view(torch.int16))
-    assert not torch.equal(results[0], results[1])
+        tinv, _, _ = chunk_inverses(k, gate, passed, cu)
+        _assert_valid_tiles_match(tinv, _reference(k, gate, passed, lens, heads))
+        results.append(tinv.view(torch.int16))  # Compare unwritten NaN sentinels by their bits.
+    assert torch.equal(results[0], results[2])
+    assert not torch.equal(results[0][0], results[1][0])  # The first tile has 64 valid tokens.
     assert gdn_tinv.compile_gdn_tinv.cache_info().currsize == 2
 
 
@@ -120,11 +117,11 @@ def test_gdn_tinv_chunk_limits_compute_only_the_leading_tiles():
     unwritten."""
     lens = (7,) * 40 + (200, 65, 0)
     k, gate, beta, cu = _inputs(lens, 3, 1, 128, torch.bfloat16, torch.float32)
-    full_tinv, full_table, full_count = _run(k, gate, beta, cu, lens, 3)
+    full_tinv, full_table, full_count = chunk_inverses(k, gate, beta, cu)
     limit = {3: 1, 40: 2, 41: 5, 42: 1}  # 200 tokens: 2 of 4 chunks; 65 tokens: both
     columns = torch.zeros(len(lens), 3, dtype=torch.int32)
     columns[list(limit), 1] = torch.tensor(list(limit.values()), dtype=torch.int32)
-    tinv, table, count = _run(k, gate, beta, cu, lens, 3, chunk_limits=columns.cuda()[:, 1])
+    tinv, table, count = chunk_inverses(k, gate, beta, cu, chunk_limits=columns.cuda()[:, 1])
 
     every = full_table[: full_count.item()].tolist()
     expected = [row for row in every if row[0] < limit.get(row[1], 0)]
@@ -145,7 +142,7 @@ def test_gdn_tinv_reuses_one_compile_across_runtime_shapes():
     shapes = [((100,), 2, 1), ((64, 64, 1), 6, 3), ((5000, 1, 17), 16, 16)]
     gdn_tinv.compile_gdn_tinv.cache_clear()
     for lens, heads, key_heads in shapes:
-        _run(*_inputs(lens, heads, key_heads, 128, torch.bfloat16, torch.float32), lens, heads)
+        chunk_inverses(*_inputs(lens, heads, key_heads, 128, torch.bfloat16, torch.float32))
     info = gdn_tinv.compile_gdn_tinv.cache_info()  # one specialization, looked up per launch
     assert info.currsize == 1, info
     assert info.hits + info.misses == len(shapes), info

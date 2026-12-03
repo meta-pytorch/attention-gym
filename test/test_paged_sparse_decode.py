@@ -9,7 +9,7 @@ import torch
 from attn_gym.sparse import AuxRequest, PagedKV, paged_sparse_decode
 from attn_gym.sparse.paged_decode.ops import decode_op, decode_with_lse_op
 from attn_gym.testing.kda import assert_relative_rms_within, cumulative_sequence_offsets
-from attn_gym.testing.paged_decode import make_paged_sparse_decode_inputs
+from attn_gym.testing.paged_decode import make_paged_sparse_decode_inputs, paged_decode_op_args
 
 CUDA = torch.cuda.is_available() and not torch.version.hip
 requires_cuda = pytest.mark.skipif(not CUDA, reason="NVIDIA CUDA required")
@@ -29,8 +29,8 @@ def _fp64_reference(inputs):
     return paged_sparse_decode(**widened, impl="reference", return_aux=AuxRequest(lse=True))
 
 
-def _assert_matches_reference(inputs, **kwargs):
-    out, aux = paged_sparse_decode(**inputs, return_aux=AuxRequest(lse=True), **kwargs)
+def _assert_matches_reference(inputs):
+    out, aux = paged_sparse_decode(**inputs, return_aux=AuxRequest(lse=True))
     _assert_reference_result(inputs, out, aux.lse)
 
 
@@ -889,32 +889,15 @@ def test_opcheck(dtype, permuted, return_lse):
     inputs = make_paged_sparse_decode_inputs(
         [40, 23], [1, 2], heads=6, kv_heads=1, head_dim=32, topk=16, dtype=dtype
     )
-    query = inputs["query"]
     kv = inputs["kv"]
-    key, value = kv.key_cache.contiguous(), kv.value_cache.contiguous()
+    query, key, value = inputs["query"], kv.key_cache.contiguous(), kv.value_cache.contiguous()
     if permuted:
         query, key, value = (
             tensor.transpose(0, 1).contiguous().transpose(0, 1) for tensor in (query, key, value)
         )
+    inputs.update(query=query, kv=PagedKV(key, value, kv.block_table))
     torch.library.opcheck(
-        decode_with_lse_op if return_lse else decode_op,
-        (
-            query,
-            key,
-            value,
-            kv.block_table,
-            inputs["indices"],
-            inputs["cu_seqlens_q"],
-            inputs["seqused_k"],
-            inputs["topk_length"],
-            None,
-            None,
-            None,
-            None,
-            inputs["index_block_size"],
-            inputs["window_size"],
-            query.shape[-1] ** -0.5,
-        ),
+        decode_with_lse_op if return_lse else decode_op, paged_decode_op_args(inputs)
     )
 
 

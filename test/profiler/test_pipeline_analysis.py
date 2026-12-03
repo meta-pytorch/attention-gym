@@ -241,18 +241,18 @@ def test_steady_state_analysis_does_not_depend_on_the_window() -> None:
     assert results == [(4, ["x"])] * 3
 
 
-def fanout_plan(first: str) -> PipelinePlan:
+def fanout_plan(first: str, *, depth: int = 1) -> PipelinePlan:
     """``load`` fills one slot of ``x`` that ``fast`` and ``slow`` both read and release."""
     plan = PipelinePlan("fanout", iteration_name="tile")
     for warp, name in enumerate(("load", "fast", "slow")):
         plan.add_role(Role(name, name, warp, warp + 1))
         plan.add_region(Region(name, name, name, 0, 1))
-    plan.add_resource(Resource("x", "X", 1))
+    plan.add_resource(Resource("x", "X", depth))
     consumers = ("fast", "slow") if first == "fast" else ("slow", "fast")
     for consumer in consumers:
         plan.add_dependency(Dependency("load", consumer, "x"))
     for consumer in consumers:
-        plan.add_dependency(Dependency(consumer, "load", "x", distance=1, kind="reuse"))
+        plan.add_dependency(Dependency(consumer, "load", "x", distance=depth, kind="reuse"))
     return plan
 
 
@@ -274,6 +274,37 @@ def test_ring_slot_is_free_after_its_last_release(first: str) -> None:
         "x": ((0, 0), (100, 1), (600, 0), (700, 1), (1200, 0))
     }
     assert [d.resource for d in analysis.depth_counterfactuals] == ["x"]
+
+
+def test_simultaneous_release_and_fill_do_not_double_count_the_slot() -> None:
+    timeline = fanout_plan("fast", depth=2).schedule(iterations=3)
+    measured = capture(
+        700,
+        [
+            ("load", 0, 0, 100),
+            ("load", 1, 100, 300),
+            ("load", 2, 400, 400),  # same timestamp as iteration 0's last release
+            ("fast", 0, 100, 200),
+            ("fast", 1, 300, 450),
+            ("fast", 2, 450, 600),
+            ("slow", 0, 100, 400),
+            ("slow", 1, 400, 500),
+            ("slow", 2, 500, 700),
+        ],
+    )
+    assert ring_occupancy_samples(timeline, measured)["x"] == (
+        (0, 0),
+        (100, 1),
+        (300, 2),
+        (400, 2),
+        (500, 1),
+        (700, 0),
+    )
+    (ring,) = analyze_pipeline(timeline, measured).rings
+    assert ring.max_run_ahead == ring.peak_occupancy == 2
+    # From first fill to last release, one slot is occupied for 400 ns, both for 200 ns.
+    assert ring.mean_occupancy == 800 / 600
+    assert ring.full_fraction == 200 / 600
 
 
 def test_ring_slot_with_two_producers_fills_once_both_finish() -> None:

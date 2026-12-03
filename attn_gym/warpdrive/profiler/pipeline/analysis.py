@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import itertools
 import statistics
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
 
@@ -424,26 +424,30 @@ def ring_lifetimes(
     return fills, releases
 
 
+def _ring_events(
+    timeline: Timeline, measured: MeasuredCapture, dependencies: tuple[Dependency, ...]
+) -> list[tuple[int, int]]:
+    """Occupancy after all fills and releases at each event timestamp."""
+    fills, releases = ring_lifetimes(timeline, measured, dependencies)
+    deltas = Counter(fills)
+    deltas.subtract(releases)
+    occupancy = 0
+    events = []
+    for timestamp, delta in sorted(deltas.items()):
+        occupancy += delta
+        events.append((timestamp, occupancy))
+    return events
+
+
 def ring_occupancy_samples(
     timeline: Timeline,
     measured: MeasuredCapture,
 ) -> dict[str, tuple[tuple[int, int], ...]]:
     """Origin-relative occupancy samples of every ring, starting from ``(0, 0)``."""
-    samples = {}
-    for resource, dependencies in reuse_rings(timeline).items():
-        fills, releases = ring_lifetimes(timeline, measured, dependencies)
-        deltas: dict[int, int] = defaultdict(int)
-        for timestamp in fills:
-            deltas[timestamp] += 1
-        for timestamp in releases:
-            deltas[timestamp] -= 1
-        occupancy = 0
-        resource_samples = [(0, 0)]
-        for timestamp, delta in sorted(deltas.items()):
-            occupancy += delta
-            resource_samples.append((timestamp, occupancy))
-        samples[resource] = tuple(resource_samples)
-    return samples
+    return {
+        resource: ((0, 0), *_ring_events(timeline, measured, dependencies))
+        for resource, dependencies in reuse_rings(timeline).items()
+    }
 
 
 def ring_analysis(
@@ -456,26 +460,15 @@ def ring_analysis(
     results = []
     for resource_name, dependencies in reuse_rings(timeline).items():
         resource = resources[resource_name]
-        fills, releases = ring_lifetimes(timeline, measured, dependencies)
-        events = sorted([(timestamp, 1) for timestamp in fills] + [(t, -1) for t in releases])
-        occupancy = 0
-        peak = 0
+        events = _ring_events(timeline, measured, dependencies)
+        span = max(events[-1][0] - events[0][0], 1)
         area = 0
         full_time = 0
-        previous_time = events[0][0]
-        for timestamp, delta in events:
-            duration = timestamp - previous_time
-            area += occupancy * duration
+        for (start, occupancy), (end, _) in itertools.pairwise(events):
+            area += occupancy * (end - start)
             if occupancy == resource.depth:
-                full_time += duration
-            occupancy += delta
-            peak = max(peak, occupancy)
-            previous_time = timestamp
-        span = max(events[-1][0] - events[0][0], 1)
-        max_run_ahead = 0
-        for fill_index, timestamp in enumerate(sorted(fills), start=1):
-            released = sum(release <= timestamp for release in releases)
-            max_run_ahead = max(max_run_ahead, fill_index - released)
+                full_time += end - start
+        peak = max(0, max(occupancy for _, occupancy in events))
         reuse_wait_ns = sum(
             stage.wait_inside_ns
             for stage in blockers
@@ -486,10 +479,10 @@ def ring_analysis(
                 resource=resource_name,
                 depth=resource.depth,
                 peak_occupancy=peak,
-                final_occupancy=occupancy,
+                final_occupancy=events[-1][1],
                 mean_occupancy=area / span,
                 full_fraction=full_time / span,
-                max_run_ahead=max_run_ahead,
+                max_run_ahead=peak,  # fills minus releases through the same timestamp
                 reuse_wait_ns=reuse_wait_ns,
             )
         )

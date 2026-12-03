@@ -10,6 +10,7 @@ pytest.importorskip("cutlass.cute")
 
 import cutlass
 from cutlass import cute
+from protocol_probe import compile_probe
 
 from attn_gym.warpdrive import (
     Consumer,
@@ -30,7 +31,6 @@ from attn_gym.warpdrive import (
     role,
     unchecked,
 )
-from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
 from attn_gym.warpdrive.fences import RULES, Access, required
 
 AGENT_ACCESSES = [Access(a, w) for a in ("threads", "tma", "umma") for w in (False, True)]
@@ -90,11 +90,9 @@ class CustomTma(Tma):
     pass
 
 
-PRODUCERS = [Tma(128), Tma(128, multicast="n"), CustomTma(128), Umma, Threads, Warps]
-CONSUMERS = [
-    Umma,
-    Threads,
-    Warps,
+LOCAL_PRODUCERS = [Tma(128), CustomTma(128), Umma, Threads, Warps]
+CONSUMERS = [Umma, Threads, Warps]
+PER_ROLE_CONSUMERS = [
     {"mma": Umma, "cuda": Threads},
     {"mma": Umma, "cuda": Warps},
     {"a": Threads, "b": Warps},
@@ -115,24 +113,30 @@ def _expected(producer, consumer, storage, external):
     return ("smem_async",) if commit else (), ("smem_async",) if release else ()
 
 
-def test_derived_fences_for_every_channel_configuration():
+@pytest.mark.parametrize(
+    "producers, consumers, external_sides",
+    [
+        (LOCAL_PRODUCERS, CONSUMERS, (None, "producer", "consumer")),
+        (LOCAL_PRODUCERS, PER_ROLE_CONSUMERS, (None, "producer")),
+        ([Tma(128, multicast="n")], CONSUMERS, (None,)),
+    ],
+    ids=["uniform", "per_role", "multicast"],
+)
+def test_derived_fences_for_every_channel_configuration(producers, consumers, external_sides):
     """Accepted mechanisms, storage and external sides preserve defaults and replacements."""
-    built = 0
     for producer, consumer, storage, external in itertools.product(
-        PRODUCERS, CONSUMERS, (None, "payload", "buffer"), (None, "producer", "consumer")
+        producers, consumers, (None, "payload", "buffer"), external_sides
     ):
-        try:
-            ring = Ring(2, producer, consumer, **_storage(storage), **_external(external))
-        except ValueError:
-            continue
-        built += 1
+        ring = Ring(2, producer, consumer, **_storage(storage), **_external(external))
         want = _expected(producer, consumer, storage, external)
         assert (ring.derived_commit_fence, ring.derived_release_fence) == want, ring
         assert (ring.commit_fence, ring.release_fence) == want
         if not isinstance(producer, Tma) and external is None:
             replaced = Ring(2, producer, consumer, **_storage(storage), commit_fence=())
             assert replaced.derived_commit_fence == want[0] and replaced.commit_fence == ()
-    assert built > 150
+
+
+def test_named_barrier_needs_no_channel_fences():
     named = Ring(2, Threads, Threads, sync="named", payload=(cutlass.Int32, (32,)))
     assert (named.commit_fence, named.release_fence) == ((), ())
 
@@ -140,17 +144,11 @@ def test_derived_fences_for_every_channel_configuration():
 # Trace-time check of explicit fences
 
 
-@jit_cache
-def compile_toy(op, name: str):
-    unused = make_fake_compact_tensor(cutlass.Int32, (1,), assumed_align=4)
-    return compile_tvm_ffi(op, unused, cutlass.Int32(1), name=name)
-
-
-def trace(op, name: str) -> list[str]:
+def trace(op: WarpSpecialized) -> list[str]:
     """Compile ``op`` uncached, returning the fence-check warnings."""
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        compile_toy.__wrapped__(op, name)
+        compile_probe.__wrapped__(op)
     return [str(w.message) for w in caught if "fence check" in str(w.message)]
 
 
@@ -243,7 +241,7 @@ class RefilledRing(Model):
 @pytest.mark.parametrize("renamed", [False, True])
 def test_release_fence_opt_out_before_a_tma_refill_is_a_missing_fence(renamed):
     op = RefilledRing((), renamed=renamed)
-    warned = trace(op, "fence_refill_missing")
+    warned = trace(op)
     assert verdict(op, "ring", "release_fence") == "missing fence"
     assert len(warned) == 1 and "ring release_fence" in warned[0], warned
     text = op.describe()
@@ -254,7 +252,7 @@ def test_release_fence_opt_out_before_a_tma_refill_is_a_missing_fence(renamed):
 
 def test_strict_mode_raises_on_a_missing_fence():
     with pytest.raises(ProtocolError, match="fence check"):
-        trace(RefilledRing((), alias_check="strict"), "fence_refill_strict")
+        trace(RefilledRing((), alias_check="strict"))
 
 
 @pytest.mark.parametrize(
@@ -286,7 +284,7 @@ def test_strict_mode_raises_on_a_missing_fence():
 )
 def test_refilled_ring_verdicts(fence, mode, expected):
     op = RefilledRing(fence, mode)
-    assert trace(op, f"fence_refill_{mode}_{len(fence or ())}_{int(fence is None)}") == []
+    assert trace(op) == []
     assert verdict(op, "ring", "release_fence") == expected
     if mode == "opted_out":
         assert "unchecked fence @" in op.describe()
@@ -294,7 +292,7 @@ def test_refilled_ring_verdicts(fence, mode, expected):
 
 def test_alias_check_off_skips_the_fence_check():
     op = RefilledRing((), alias_check="off")
-    assert trace(op, "fence_refill_off") == []
+    assert trace(op) == []
     assert op.checks().fences == {}
 
 
@@ -344,7 +342,7 @@ class StoresForAsyncReader(Model):
 @pytest.mark.parametrize("renamed", [False, True])
 def test_commit_fence_against_an_async_reader(consumer, fence, expected, renamed):
     op = StoresForAsyncReader(consumer, fence, renamed=renamed)
-    trace(op, f"fence_commit_{consumer.__name__.lower()}_{len(fence)}")
+    trace(op)
     assert verdict(op, "ring", "commit_fence") == expected, op.describe()
 
 
@@ -391,7 +389,7 @@ class StoresOverAccumulator(Model):
 )
 def test_tmem_release_fence_against_annotated_accesses(fence, expected, text):
     op = StoresOverAccumulator(fence)
-    trace(op, f"fence_tmem_{'_'.join((fence,) if isinstance(fence, str) else fence)}")
+    trace(op)
     assert verdict(op, "ring", "release_fence") == expected, op.describe()
     if text:
         assert text in op.describe()
@@ -436,14 +434,14 @@ class SlotBoundReaders(Model):
 @pytest.mark.parametrize("fence_slot_0, expected", [(True, "covered"), (False, "missing fence")])
 def test_implied_async_reader_applies_only_to_its_bound_slot(fence_slot_0, expected):
     op = SlotBoundReaders(fence_slot_0)
-    trace(op, f"fence_slot_bound_{int(fence_slot_0)}")
+    trace(op)
     assert verdict(op, "ds", "commit_fence") == expected, op.describe()
 
 
 @pytest.mark.parametrize("annotation", ["raw", "missing"])
 def test_missing_opposite_smem_annotation_is_unverified(annotation):
     op = StoresForAsyncReader(Threads, (), annotation=annotation)
-    assert trace(op, f"fence_opposite_{annotation}") == []
+    assert trace(op) == []
     assert verdict(op, "ring", "commit_fence") == "unverified", op.describe()
 
 
@@ -487,7 +485,7 @@ class TmemFootprints(Model):
 )
 def test_tmem_fences_respect_footprints(separation):
     op = TmemFootprints(separation)
-    warned = trace(op, f"fence_footprints_{separation}")
+    warned = trace(op)
     expected = "unverified" if separation in ("overlap", "raw", "missing") else "covered"
     assert verdict(op, "ring", "release_fence") == expected, op.describe()
     # Only overlapping footprints need the store wait; a manual one is invisible to the trace.
@@ -536,7 +534,7 @@ class ExternalConsumer(Model):
 @pytest.mark.parametrize("fence", [(), "smem_async"])
 def test_external_counterpart_is_unverified(consumer, fence):
     op = ExternalConsumer(consumer, fence)
-    assert trace(op, f"fence_external_{consumer.__name__.lower()}_{len(fence)}") == []
+    assert trace(op) == []
     assert verdict(op, "ring", "commit_fence") == "unverified"
 
 
@@ -581,7 +579,7 @@ class OtherChannelFence(Model):
 )
 def test_other_channel_fences_obey_access_order_and_coverage(placement, expected):
     op = OtherChannelFence(placement)
-    warned = trace(op, f"fence_other_{placement}")
+    warned = trace(op)
     assert verdict(op, "ring", "release_fence") == expected, op.describe()
     assert bool(warned) == (expected == "missing fence")
 
@@ -631,7 +629,7 @@ class SharedTmemHandoff(Model):
 )
 def test_tmem_access_shared_by_two_handoffs(first, fence, expected):
     op = SharedTmemHandoff(first, fence)
-    trace(op, f"fence_shared_handoff_{first}_{len(fence)}")
+    trace(op)
     assert verdict(op, "b", "release_fence") == expected, op.describe()
     if not fence:  # no fence at all: the requirement itself is reported, not only the ambiguity
         assert "unverified: tmem_store" in op.describe()
@@ -649,7 +647,7 @@ class PayloadRing(RefilledRing):
 
 def test_payload_annotation_reports_the_recording_gap():
     op = PayloadRing()
-    assert trace(op, "fence_payload") == []
+    assert trace(op) == []
     assert verdict(op, "ring", "release_fence") == "unverified"
     assert "payload accesses are not recorded" in op.describe()
 
@@ -660,11 +658,11 @@ def test_fence_warning_and_verdict_restore_from_disk(tmp_path, monkeypatch):
     cold, warm = RefilledRing(()), RefilledRing(())
     recorded = []
     for op in (cold, warm):
-        compile_toy.cache_clear()
+        compile_probe.cache_clear()
         with pytest.warns(UserWarning, match="fence check") as caught:
-            compile_toy(op, "fence_cache_restore")
+            compile_probe(op)
         recorded.append([str(w.message) for w in caught if "fence check" in str(w.message)])
-    info = compile_toy.cache_info()
+    info = compile_probe.cache_info()
     assert (info.hits, info.misses, info.currsize) == (1, 0, 1)
     assert recorded[0] == recorded[1]
     assert cold.checks() == warm.checks()
@@ -683,7 +681,7 @@ class RetiredProducer(StoresForAsyncReader):
 
 def test_retired_handle_publishes_no_access():
     op = RetiredProducer(Umma, ())
-    assert trace(op, "fence_retire") == []
+    assert trace(op) == []
     assert verdict(op, "ring", "commit_fence") == "covered"
 
 
@@ -750,5 +748,5 @@ class SharedStage(Model):
 )
 def test_per_role_fences_check_each_instance_and_storage(fence, mode, threaded, key, expected):
     op = SharedStage(fence, mode, threaded)
-    trace(op, f"fence_shared_stage_{mode}_{len(fence or ())}_{int(threaded)}")
+    trace(op)
     assert verdict(op, "ring", key) == expected, op.describe()

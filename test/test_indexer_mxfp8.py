@@ -11,16 +11,8 @@ from attn_gym.testing.indexer import (
     assert_indexer_selection,
     assert_mxfp8_score_row,
     make_indexer_mxfp8_test_inputs,
+    require_mxfp8_cuda,
 )
-
-
-def require_mxfp8_cuda() -> None:
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
-        (10, 0),
-        (10, 3),
-    ):
-        pytest.skip("MXFP8 indexer requires SM100 or SM103")
-    pytest.importorskip("cutlass.cute")
 
 
 def check_result(
@@ -230,17 +222,24 @@ def test_mxfp8_scale_metadata_rejected(fault, error, message):
 
 
 @pytest.mark.parametrize(
-    "weights_dtype,heads,ratio", [(torch.bfloat16, 32, 1), (torch.float32, 64, 4)]
+    "options,tokens,weights_dtype,heads,ratio",
+    [
+        pytest.param({"backend": "cute"}, 129, torch.bfloat16, 32, 1, id="cute-bf16"),
+        pytest.param({"backend": "cute"}, 129, torch.float32, 64, 4, id="cute-fp32-compressed"),
+        pytest.param(None, 65, torch.bfloat16, 32, 4, id="auto-bf16-compressed"),
+    ],
 )
-def test_mxfp8_public_matches_reference(weights_dtype, heads, ratio):
+def test_mxfp8_public_matches_reference(options, tokens, weights_dtype, heads, ratio):
     require_mxfp8_cuda()
-    inputs = make_indexer_mxfp8_test_inputs(129, heads, 128, weights_dtype, compress_ratio=ratio)
+    inputs = make_indexer_mxfp8_test_inputs(
+        tokens, heads, 128, weights_dtype, compress_ratio=ratio
+    )
     actual = lightning_indexer(
         **inputs.kwargs(),
         topk=7,
         causal=True,
         compress_ratio=ratio,
-        kernel_options={"backend": "cute"},
+        kernel_options=options,
     )
     check_result(actual, inputs, 7, True, ratio)
 
@@ -281,6 +280,7 @@ def test_mxfp8_registration(weights_dtype):
     check_result(actual, inputs, 16, True, 4)
 
 
+@pytest.mark.usefixtures("fresh_compile_cache")
 def test_mxfp8_dynamic_fullgraph_and_scale_replay():
     require_mxfp8_cuda()
     counter = CompileCounterWithBackend("inductor")
@@ -412,13 +412,6 @@ def test_mxfp8_group_size_rejected():
     inputs = inputs._replace(q=inputs.q[..., :48], k=inputs.k[..., :48])
     with pytest.raises(ValueError, match="divisible by 32"):
         lightning_indexer(**inputs.kwargs(), topk=3, impl="reference")
-
-
-def test_mxfp8_default_route():
-    require_mxfp8_cuda()
-    inputs = make_indexer_mxfp8_test_inputs(65, 32, 128, torch.bfloat16, compress_ratio=4)
-    actual = lightning_indexer(**inputs.kwargs(), topk=7, causal=True, compress_ratio=4)
-    check_result(actual, inputs, 7, True, 4)
 
 
 @pytest.mark.parametrize("wide", [False, True])
@@ -554,24 +547,15 @@ def test_mxfp8_triton_rejected(tokens, ratio, topk):
 
 
 def test_mxfp8_private_op_fake_signature():
-    import inspect
-
-    from attn_gym.sparse.indexer import ops
-
-    arguments = _indexer_op._schema.arguments
-    names = [argument.name for argument in arguments]
-    positional = [argument.name for argument in arguments if not argument.kwarg_only]
-    assert positional[-4:] == ["cu_seqlens", "cu_seqlens_k", "q_scale", "k_scale"]
-    assert list(inspect.signature(ops._indexer_fake).parameters) == names
-    assert list(inspect.signature(ops._indexer_cuda).parameters) == names
-    q = torch.empty(1, 17, 32, 128, device="meta", dtype=torch.float8_e4m3fn)
-    k = torch.empty(1, 17, 128, device="meta", dtype=q.dtype)
-    weights = torch.empty(1, 17, 32, device="meta", dtype=torch.bfloat16)
-    qs = torch.empty(1, 17, 32, 4, device="meta", dtype=torch.float8_e8m0fnu)
-    ks = torch.empty(1, 17, 4, device="meta", dtype=qs.dtype)
-    actual = _indexer_op(q, k, weights, 3, True, 1, "cute", None, None, qs, ks)
+    inputs = make_indexer_mxfp8_test_inputs(17, 32, 128, torch.bfloat16, batch=1, device="cpu")
+    q, k, weights, qs, ks = (tensor.to("meta") for tensor in inputs)
+    args = (q, k, weights, 3, True, 1, "cute", None, None, qs, ks)
+    actual = _indexer_op(*args, batch_invariant=False)
     assert actual.shape == (1, 17, 3)
     assert actual.dtype == torch.int32 and actual.is_contiguous()
+    # Both scales are positional; batch_invariant is keyword-only.
+    with pytest.raises(RuntimeError, match="positional"):
+        _indexer_op(*args, False)
 
 
 @pytest.mark.parametrize("tokens", [3, 9])
