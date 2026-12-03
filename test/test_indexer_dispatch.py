@@ -2,7 +2,7 @@
 
 import sys
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 import torch
@@ -50,10 +50,9 @@ def require_backend(backend: str | None = None) -> str:
         ((9, 0), "cute", "cute"),
     ],
 )
-@pytest.mark.parametrize("fails", [False, True])
 @pytest.mark.parametrize("deterministic", [False, True])
 def test_backend_dispatch_uses_input_device(
-    monkeypatch, capability, backend, expected, fails, deterministic
+    monkeypatch, capability, backend, expected, deterministic
 ):
     """Dispatch once on the input device and propagate launch errors without retrying.
 
@@ -63,11 +62,7 @@ def test_backend_dispatch_uses_input_device(
     q = torch.empty(1, 2, 2, 16)
     k = torch.empty(1, 2, 16)
     weights = torch.empty(1, 2, 2)
-    failure = RuntimeError("selected backend failed")
-    launch = Mock(
-        return_value=torch.empty(1, 2, 1, dtype=torch.int32),
-        side_effect=failure if fails else None,
-    )
+    launch = Mock(return_value=torch.empty(1, 2, 1, dtype=torch.int32))
     other = Mock(side_effect=AssertionError("the nonselected backend ran"))
     device_capability = Mock(return_value=capability)
     monkeypatch.setattr(torch.cuda, "get_device_capability", device_capability)
@@ -79,19 +74,23 @@ def test_backend_dispatch_uses_input_device(
             f"attn_gym.sparse.indexer.impl.{name}",
             SimpleNamespace(launch=launch if name == expected else other),
         )
-    if fails:
-        with pytest.raises(RuntimeError) as exc:
-            ops._indexer_cuda(q, k, weights, 1, True, 1, backend)
-        assert exc.value is failure
-    else:
-        assert ops._indexer_cuda(q, k, weights, 1, True, 1, backend) is launch.return_value
+    args = q, k, weights, 1, True, 1
+    assert ops._indexer_cuda(*args, backend) is launch.return_value
     metadata = (deterministic, None, None, None) if expected == "cute" else (None, None)
-    launch.assert_called_once_with(q, k, weights, 1, True, 1, *metadata)
-    other.assert_not_called()
+    launch.assert_called_once_with(*args, *metadata)
     if backend == "auto":
         device_capability.assert_called_once_with(q.device)
     else:
         device_capability.assert_not_called()
+
+    # Once selected, a launch error propagates unchanged; neither backend is retried.
+    launch.side_effect = failure = RuntimeError("selected backend failed")
+    with pytest.raises(RuntimeError) as exc:
+        ops._indexer_cuda(*args, backend)
+    assert exc.value is failure
+    assert launch.call_args_list == [call(*args, *metadata)] * 2
+    assert device_capability.call_args_list == [call(q.device)] * (2 if backend == "auto" else 0)
+    other.assert_not_called()
 
 
 @pytest.mark.parametrize("backend", ["auto", "triton"])
