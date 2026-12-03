@@ -6,7 +6,7 @@ import pytest
 import attn_gym
 import attn_gym.linear
 import attn_gym.sparse
-from attn_gym.linear import (
+from attn_gym.linear import (  # noqa: F401 -- eagerly bound exports must import
     GateTransform,
     Impl,
     ReplayState,
@@ -17,21 +17,38 @@ from attn_gym.linear import (
 )
 from attn_gym.linear.kda.api import Impl as KDAImpl
 from attn_gym.linear.types import Impl as SharedImpl
-from attn_gym.masks import (
+from attn_gym.masks import (  # noqa: F401 -- documented exports must import
     batchify_mask_mod,
     generate_spatial_head_mask_mod,
     generate_temporal_head_mask_mod,
     generate_vision_cross_attention_mask_mod,
 )
-from attn_gym.mods import generate_mla_rope_score_mod
+from attn_gym.mods import generate_mla_rope_score_mod  # noqa: F401
+
+# Public names each namespace must export, and retired names it must no longer export.
+EXPORTS = {
+    "attn_gym": (attn_gym, {"linear", "sparse"}, {"paged_attention"}),
+    "attn_gym.linear": (
+        attn_gym.linear,
+        {
+            "ReplayState",
+            "gate_transform",
+            "GateTransform",
+            "chunk_gdn",
+            "paged_chunk_gdn",
+            "recurrent_gdn",
+            "causal_conv1d_decode",
+            "paged_causal_conv1d",
+        },
+        {"gated_delta_rule", "causal_conv1d_update"},
+    ),
+}
 
 
-def test_attention_namespaces_are_exported():
-    assert attn_gym.linear.__name__ == "attn_gym.linear"
-    assert attn_gym.sparse.__name__ == "attn_gym.sparse"
-    assert "linear" in attn_gym.__all__
-    assert "sparse" in attn_gym.__all__
-    assert "paged_attention" not in attn_gym.__all__
+@pytest.mark.parametrize("module,exported,retired", EXPORTS.values(), ids=EXPORTS)
+def test_namespace_exports(module, exported, retired):
+    assert exported <= set(module.__all__)
+    assert not retired & set(module.__all__)
 
 
 def test_linear_impl_uses_shared_owner():
@@ -39,14 +56,8 @@ def test_linear_impl_uses_shared_owner():
     assert KDAImpl is SharedImpl
 
 
-def test_replay_state_is_public():
+def test_replay_state_is_defined_with_the_shared_types():
     assert ReplayState.__module__ == "attn_gym.linear.types"
-    assert "ReplayState" in attn_gym.linear.__all__
-
-
-def test_gate_transform_is_exported():
-    assert callable(gate_transform)
-    assert {"gate_transform", "GateTransform"} <= set(attn_gym.linear.__all__)
 
 
 def test_gate_transform_enum_is_shared_with_decode():
@@ -55,26 +66,6 @@ def test_gate_transform_enum_is_shared_with_decode():
     from attn_gym.linear._delta_rule.decode import GateTransform as DecodeGateTransform
 
     assert GateTransform is DecodeGateTransform
-
-
-def test_gdn_operations_are_exported():
-    assert callable(chunk_gdn)
-    assert callable(paged_chunk_gdn)
-    assert callable(recurrent_gdn)
-    assert "gated_delta_rule" not in attn_gym.linear.__all__
-
-
-def test_documented_mask_and_score_mods_are_exported():
-    assert all(
-        callable(function)
-        for function in (
-            batchify_mask_mod,
-            generate_spatial_head_mask_mod,
-            generate_temporal_head_mask_mod,
-            generate_vision_cross_attention_mask_mod,
-            generate_mla_rope_score_mod,
-        )
-    )
 
 
 def test_linear_base_import_keeps_cutedsl_lazy():
@@ -96,9 +87,3 @@ def test_base_import_does_not_require_numpy():
         "import attn_gym\n"
     )
     subprocess.run([sys.executable, "-c", script], check=True)
-
-
-def test_short_conv_operations_are_exported():
-    assert "causal_conv1d_decode" in attn_gym.linear.__all__
-    assert "paged_causal_conv1d" in attn_gym.linear.__all__
-    assert "causal_conv1d_update" not in attn_gym.linear.__all__
