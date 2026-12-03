@@ -7,6 +7,7 @@ import torch
 
 from attn_gym.sparse.indexer import BlockScales
 from attn_gym.sparse.indexer.impl.reference import score_rows
+from attn_gym.testing import cumulative_sequence_offsets
 
 # Bound each [B, H, query_tile, S] FP64 temporary, not the logical test shape.
 _SCORE_TILE_BYTES = 64 * 1024 * 1024
@@ -24,8 +25,13 @@ def make_paged_indexer_test_inputs(
     device="cuda",
     tail=0,
     seed=77,
+    permuted: bool = False,
 ):
-    """Paged operands with shuffled physical pages and unused page-table entries."""
+    """Paged operands with shuffled physical pages and unused page-table entries.
+
+    Permuted inputs have strided queries, keys, weights and page tables; packed offsets
+    and lengths stay contiguous as required by the public API.
+    """
     generator = torch.Generator(device=device).manual_seed(seed)
     sequences = len(query_lengths)
     pages_per_sequence = max(
@@ -40,7 +46,11 @@ def make_paged_indexer_test_inputs(
     for sequence, length in enumerate(key_lengths):
         used = (length // compress_ratio + page_size - 1) // page_size
         table[sequence, used:] = -1
-    cu = torch.tensor([0, *query_lengths], dtype=torch.int32, device=device).cumsum(0).int()
+    if permuted:
+        q, k, w, table = (
+            x.transpose(0, -1).contiguous().transpose(0, -1) for x in (q, k, w, table)
+        )
+    cu = cumulative_sequence_offsets(query_lengths, device=device)
     lengths = torch.tensor(key_lengths, dtype=torch.int32, device=device)
     return q, k, w, table, cu, lengths
 

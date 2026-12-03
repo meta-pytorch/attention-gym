@@ -1,4 +1,4 @@
-"""Cached-pool selection and reference scoring semantics."""
+"""Cached-pool selection on CPU and CUDA, and reference scoring semantics."""
 
 import pytest
 import torch
@@ -9,27 +9,41 @@ from attn_gym.testing.indexer import (
     make_paged_indexer_test_inputs,
 )
 
+paged_routes = pytest.mark.parametrize(
+    "impl,device",
+    [
+        pytest.param("reference", "cpu", id="reference"),
+        pytest.param(
+            "fused",
+            "cuda",
+            id="fused",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 8,
+                reason="SM80+ required",
+            ),
+        ),
+    ],
+)
 
+
+@paged_routes
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("ratio,topk", [(1, 0), (1, 7), (4, 17), (7, 1024)])
-def test_paged_selection(dtype, ratio, topk):
+def test_paged_selection(impl, device, dtype, ratio, topk):
     args = make_paged_indexer_test_inputs(
         compress_ratio=ratio,
         page_size=13,
         dtype=dtype,
-        device="cpu",
+        device=device,
         tail=2,
     )
-    actual = paged_lightning_indexer(*args, topk=topk, compress_ratio=ratio, impl="reference")
+    actual = paged_lightning_indexer(*args, topk=topk, compress_ratio=ratio, impl=impl)
     assert_paged_indexer_selection(args, actual, topk, ratio)
 
 
 @pytest.mark.parametrize("permuted", [False, True])
 def test_positions_layouts_and_nondifferentiability(permuted):
-    args = list(make_paged_indexer_test_inputs(device="cpu"))
-    if permuted:
-        for i in (0, 1, 2, 3):
-            args[i] = args[i].transpose(0, -1).contiguous().transpose(0, -1)
+    args = make_paged_indexer_test_inputs(device="cpu", permuted=permuted)
     for tensor in args[:3]:
         tensor.requires_grad_(True)
     positions = torch.tensor([2**31 - 1, -1, 3, 11, 23, 511], dtype=torch.int32)
@@ -118,10 +132,8 @@ def test_metadata_layout_and_operand_types():
         paged_lightning_indexer(*args, topk=3, impl="reference")
 
 
-def test_zero_sequences_and_capacity_tail():
-    args = list(make_paged_indexer_test_inputs((0,), (0,), tail=2, device="cpu"))
-    args[3] = args[3][:0]
-    args[4] = args[4][:1]
-    args[5] = args[5][:0]
-    actual = paged_lightning_indexer(*args, topk=3, impl="reference")
+@paged_routes
+def test_zero_sequences_and_capacity_tail(impl, device):
+    q, k, w, table, cu, lengths = make_paged_indexer_test_inputs((0,), (0,), tail=2, device=device)
+    actual = paged_lightning_indexer(q, k, w, table[:0], cu[:1], lengths[:0], topk=3, impl=impl)
     assert actual.shape == (2, 3) and (actual == -1).all()

@@ -235,11 +235,7 @@ def test_radix_threshold_and_overflow(radix_impl, distribution, topk, tokens, de
     """
     import cutlass
 
-    from attn_gym.warpdrive.cache import (
-        detect_compile_target,
-        get_compile_target,
-        set_compile_target,
-    )
+    from attn_gym.warpdrive.cache.target import compile_target_scope, detect_compile_target
 
     generator = torch.Generator(device="cuda").manual_seed(32)
     scores = torch.randn(2, 2, tokens, device="cuda", generator=generator)
@@ -257,12 +253,8 @@ def test_radix_threshold_and_overflow(radix_impl, distribution, topk, tokens, de
     # Four query rows rank all candidates; only the score slab needs the long dimension.
     rows = scores.view(4, tokens)
     output = torch.empty((1, rows.size(0), topk), device="cuda", dtype=torch.int32)
-    previous = get_compile_target()
-    try:
-        set_compile_target(detect_compile_target(torch.cuda.current_device()))
+    with compile_target_scope(detect_compile_target()):
         kernel = radix_impl._compile_topk(topk, False, 1, False, deterministic, False)
-    finally:
-        set_compile_target(previous)
     expected = _lowest_index_topk(rows, topk)
     for _ in range(3 if deterministic else 1):
         # The deterministic kernel may overwrite its score slab, so use fresh scores.
@@ -310,11 +302,7 @@ def test_radix_deterministic_causal_window_boundary(
     """Causal rows whose visible candidates straddle one 65536-bit bitmap window."""
     import cutlass
 
-    from attn_gym.warpdrive.cache import (
-        detect_compile_target,
-        get_compile_target,
-        set_compile_target,
-    )
+    from attn_gym.warpdrive.cache.target import compile_target_scope, detect_compile_target
 
     candidates = 65538
     tokens = candidates * compress_ratio
@@ -329,14 +317,10 @@ def test_radix_deterministic_causal_window_boundary(
             0, 16, (4, 2, candidates), device="cuda", generator=generator
         ).float()
     output = torch.empty((1, tokens, topk), device="cuda", dtype=torch.int32)
-    previous = get_compile_target()
-    try:
-        set_compile_target(detect_compile_target(torch.cuda.current_device()))
+    with compile_target_scope(detect_compile_target()):
         kernel = radix_impl._compile_topk(
             topk, True, compress_ratio, use_int64_offsets, True, False
         )
-    finally:
-        set_compile_target(previous)
     integer = cutlass.Int64 if use_int64_offsets else cutlass.Int32
     kernel(scores.clone(), output, integer(first_pair), None)
     visible = []
@@ -351,7 +335,7 @@ def test_radix_deterministic_causal_window_boundary(
 
 
 @pytest.mark.parametrize("causal", [False, True])
-def test_radix_deterministic_algorithms_mode(radix_impl, causal):
+def test_radix_deterministic_algorithms_mode(radix_impl, causal, deterministic_algorithms):
     """``torch.use_deterministic_algorithms`` makes eager and compiled CuTe calls repeatable."""
     inputs = make_indexer_test_inputs(1024, 64, 128, torch.bfloat16)
 
@@ -360,14 +344,8 @@ def test_radix_deterministic_algorithms_mode(radix_impl, causal):
             q, k, weights, 64, causal=causal, kernel_options={"backend": "cute"}
         )
 
-    previous = torch.are_deterministic_algorithms_enabled()
-    previous_warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
-    torch.use_deterministic_algorithms(True)
-    try:
-        outputs = [select(*inputs) for _ in range(3)]
-        outputs.append(torch.compile(select, fullgraph=True)(*inputs))
-    finally:
-        torch.use_deterministic_algorithms(previous, warn_only=previous_warn_only)
+    outputs = [select(*inputs) for _ in range(3)]
+    outputs.append(torch.compile(select, fullgraph=True)(*inputs))
     assert all(torch.equal(output, outputs[0]) for output in outputs)
     valid = outputs[0][..., 1:] >= 0
     assert (outputs[0][..., 1:] > outputs[0][..., :-1])[valid].all()

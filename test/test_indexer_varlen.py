@@ -7,6 +7,7 @@ from attn_gym._backends.arch import runs_sm100_kernels
 from attn_gym.sparse.gather_attn import gather_attn
 from attn_gym.sparse.indexer import lightning_indexer
 from attn_gym.sparse.indexer.ops import _indexer_op
+from attn_gym.testing import cumulative_sequence_offsets
 
 
 def _device(backend):
@@ -23,12 +24,8 @@ def _device(backend):
 
 
 def _inputs(lengths, ratio, device, *, heads=2, dim=16, capacity=0):
-    q_offsets = [0]
-    k_offsets = [0]
-    for length in lengths:
-        q_offsets.append(q_offsets[-1] + length)
-        k_offsets.append(k_offsets[-1] + length // ratio)
-    tokens, candidates = q_offsets[-1] + capacity, k_offsets[-1]
+    candidate_lengths = [length // ratio for length in lengths]
+    tokens, candidates = sum(lengths) + capacity, sum(candidate_lengths)
     # FP16 keeps adjacent integer candidates distinct in the larger slab-boundary case.
     dtype = (
         torch.float64
@@ -42,8 +39,8 @@ def _inputs(lengths, ratio, device, *, heads=2, dim=16, capacity=0):
     k = k.view(1, candidates, 1).expand(1, candidates, dim).contiguous()
     weights = torch.ones(1, tokens, heads, device=device, dtype=dtype)
     weights[:, 1::2] = -1
-    cu_q = torch.tensor(q_offsets, dtype=torch.int32, device=device)
-    cu_k = torch.tensor(k_offsets, dtype=torch.int32, device=device)
+    cu_q = cumulative_sequence_offsets(lengths, device=device)
+    cu_k = cumulative_sequence_offsets(candidate_lengths, device=device)
     return q, k, weights, cu_q, cu_k
 
 
@@ -124,7 +121,9 @@ def test_packed_selection_matches_document_loop(backend, lengths, ratio, topk, c
 
 @pytest.mark.parametrize("heads,dim", [(32, 128), (64, 128), (66, 96)])
 @pytest.mark.parametrize("wide", [False, True], ids=["int32", "int64"])
-def test_packed_mask_flags_reuse_score_and_topk_compiles(monkeypatch, heads, dim, wide):
+def test_packed_mask_flags_reuse_score_and_topk_compiles(
+    monkeypatch, heads, dim, wide, deterministic_algorithms
+):
     """Bounds own the mask; changing its source flags must not specialize either kernel."""
     device = _device("cute")
     from attn_gym.sparse.indexer.impl import cute as impl
@@ -134,9 +133,6 @@ def test_packed_mask_flags_reuse_score_and_topk_compiles(monkeypatch, heads, dim
     compilers = (impl._compile_scores, impl._compile_topk_kernel)
     for compiler in compilers:
         compiler.cache_clear()
-    deterministic = torch.are_deterministic_algorithms_enabled()
-    warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
-    torch.use_deterministic_algorithms(True)
     masks = ((False, 1), (True, 1), (True, 2), (True, 4))
     try:
         for causal, ratio in masks:
@@ -162,7 +158,6 @@ def test_packed_mask_flags_reuse_score_and_topk_compiles(monkeypatch, heads, dim
             assert info.currsize == 1
             assert info.hits + info.misses == 2 * len(masks)
     finally:
-        torch.use_deterministic_algorithms(deterministic, warn_only=warn_only)
         for compiler in compilers:
             compiler.cache_clear()
 
