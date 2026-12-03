@@ -14,17 +14,20 @@ import torch.nn.functional as F
 
 pytest.importorskip("cutlass.cute")
 
+from attn_gym.testing.kda import assert_relative_rms_within
 from attn_gym.warpdrive.examples.inkling_megakernel import quant, ref
 from attn_gym.warpdrive.examples.inkling_megakernel.act_quant import ActivationQuant
 from attn_gym.warpdrive.examples.inkling_megakernel.common import GATE_SPLITS, GATES, MLP_GATE
 from attn_gym.warpdrive.examples.inkling_megakernel.fast import FAST
 from attn_gym.warpdrive.examples.inkling_megakernel.megakernel import (
+    GateArgs,
     InklingMsgMegakernel,
     InklingVisitMegakernel,
     MessageGates,
 )
 from attn_gym.warpdrive.examples.inkling_megakernel.visit_kernel import compile_visit_kernel
 from attn_gym.warpdrive.examples.megakernel.formats import MXFP8, NVFP4
+from attn_gym.warpdrive.examples.megakernel.launch import Launch
 
 pytestmark = pytest.mark.usefixtures(
     "requires_sm100_or_sm121", "fp32_bf16_matmul_reductions", "release_cuda_memory"
@@ -162,11 +165,11 @@ def random_cache(config: ref.InklingConfig, visits: int, max_len: int, seed: int
     )
 
 
-def random_inputs(config: ref.InklingConfig, blocks: int, seed: int):
+def random_inputs(config: ref.InklingConfig, blocks: int, seed: int, *, tokens: int = 1):
     gen = torch.Generator(device="cuda").manual_seed(seed)
     h = config.hidden_size
     states = [
-        torch.randn(1, h, device="cuda", generator=gen).bfloat16() for _ in range(blocks + 1)
+        torch.randn(tokens, h, device="cuda", generator=gen).bfloat16() for _ in range(blocks + 1)
     ]
     return states[-1], states[:-1]
 
@@ -215,22 +218,10 @@ def capture(fn):
     return graph, result
 
 
-def check_activations(runner, config, w, layer, x, experts, weights, message, launch_w=None):
-    """``(routed, activations)``: the last launch's activations (the gate/up rows'
-    ``bf16(swiglu(bf16(g), bf16(u)) * weight)``, ``runner.activations``) within ``ACT_ULPS`` of
-    the oracle's (``ref.declared_activations``) on the launch's MLP input: the oracle's ``x`` (bf16
-    ``(tokens, hidden)``), or after a ``message`` gate the launch's own gated stream normalized
-    (an ``h`` rounding flip moves the whole gated stream, ``check_gates``, and the quantized
-    input can amplify that into every activation of the token). The rest of the MLP is then
-    checked against the oracle on the launch's activations (``ref.declared_down``), so that a
-    flipped activation, which its own quantization can amplify, does not hide in the output's
-    budget. The runner launches ``launch_w`` (default ``w``)."""
-    if message is not None:
-        gated = runner.launch_of(w if launch_w is None else launch_w, layer, True).values("gated")
-        gated = gated.view(-1, GATES, config.hidden_size)[:, MLP_GATE]
-        x = ref.rms_norm(gated, w.post_norm, config.rms_eps).to(torch.bfloat16)
-        # The routing weights multiplying the activations must use this same gated input.
-        experts, weights = ref.route(config, w, x)
+def check_activations(runner, config, w, x, experts, weights):
+    """Check the gate/up rows' bf16 SwiGLU on the given MLP inputs. Return the launch's own
+    activation rows for the independent down-projection check: a single flipped activation can
+    rescale its whole quantized row."""
     routed, acts = ref.declared_activations(config, w, x, experts, weights)
     mine = runner.activations()
     errors = ulps(mine, acts)
@@ -241,66 +232,86 @@ def check_activations(runner, config, w, layer, x, experts, weights, message, la
 
 def check_visit(
     runner,
-    config,
     w,
     layer,
     visit,
     h,
     blocks,
     cache,
-    positions,
+    pos: int,
+    *,
+    launch_w,
     messages=None,
     gates=None,
-    launch_w=None,
+    cache_ulps: float = CACHE_ULPS,
 ):
     """One launch against the oracle on a copy of ``cache``. Attention: ``ref.attention_block``
-    (``start=None``) on the launch's inputs: the residual and the attention ring row within
-    ``MAX_ULPS``, the k/v cache and ring rows within theirs, every other row untouched. MLP, on
-    the launch's own residual: the oracle's experts, the activations within ``ACT_ULPS``
-    (``ref.declared_activations``), and the output and the MLP ring's new row within
-    ``MLP_ULPS`` of ``ref.mlp_block`` on the launch's activations, every other ring row
-    untouched. A visit with ``messages`` (the oracle's ``(1, 4, hidden)``) launches with the
-    matching ``gates`` (``megakernel.GateArgs``). The runner launches ``launch_w`` (default
-    ``w``): quantized experts whose bf16 block values ``w`` holds. Returns the launch's
-    residual."""
+    (``start=None``) on the consecutive tokens in ``h``: the residual and the attention ring
+    rows within ``MAX_ULPS``, the k/v cache and ring rows within theirs, every other row
+    untouched. MLP, on the launch's own residual: the oracle's experts (and union size for a
+    block), the activations within ``ACT_ULPS`` (``ref.declared_activations``), and the output
+    and new MLP ring rows within ``MLP_ULPS`` of ``ref.mlp_block`` on the launch's activations,
+    every other ring row untouched. A visit with ``messages`` (the oracle's ``(tokens, 4,
+    hidden)``) launches with the matching ``gates`` (``megakernel.GateArgs``). The runner
+    launches ``launch_w``: quantized experts whose bf16 block values ``w`` holds."""
+    config, tokens = runner.config, h.shape[0]
+    positions = torch.arange(pos, pos + tokens, device=h.device)
     theirs = clone(cache)
     expected, mlp_blocks = ref.attention_block(
         config, w, layer, visit, h, blocks, messages, theirs, positions, None, FAST
     )
-    launch_w = w if launch_w is None else launch_w
-    out = runner(launch_w, layer, visit, h, blocks, cache, positions, gates=gates)
-    residual = runner.residual()[None]
+    out = runner(launch_w, layer, visit, h, blocks, cache, positions[:1], gates=gates)
+    residual = runner.residual()
+    if tokens == 1:  # The one-token launch returns vectors; the oracle always has a token axis.
+        out, residual = out[None], residual[None]
+    assert out.shape == residual.shape == h.shape
     boundary = layer % config.block_layers == 0
-    attn_out = expected[0] if boundary else expected[0] - h[0].float()
-    errors = ulps(residual[0] - expected[0] + attn_out, attn_out)
-    pos = int(positions)
+    attn_out = expected if boundary else expected - h.float()
+    actual_attn = residual - expected + attn_out
+    errors = ulps(actual_attn, attn_out)
+    # The flash merge need not round every softmax probability as the oracle does.
+    assert_relative_rms_within(actual_attn, attn_out, "visit attention", max_eps=2)
+    rows = torch.zeros(cache.max_len, dtype=torch.bool, device=h.device)
+    rows[pos : pos + tokens] = True
     for name in ("k", "v"):
         mine, ref_rows = getattr(cache, name)[visit], getattr(theirs, name)[visit]
-        assert ulps(mine[:, pos], ref_rows[:, pos]).max() <= CACHE_ULPS, name
-        others = torch.arange(cache.max_len, device="cuda") != pos
-        assert torch.equal(mine[:, others], ref_rows[:, others]), name
-    slot = pos % ref.CONV_RING
-    others = torch.arange(ref.CONV_RING, device="cuda") != slot
+        assert ulps(mine[:, rows], ref_rows[:, rows]).max() <= cache_ulps, name
+        assert torch.equal(mine[:, ~rows], ref_rows[:, ~rows]), name
+    slots = torch.zeros(ref.CONV_RING, dtype=torch.bool, device=h.device)
+    slots[positions % ref.CONV_RING] = True
     for name in ("conv_k", "conv_v", "conv_attn"):
         mine, ref_ring = getattr(cache, name)[visit], getattr(theirs, name)[visit]
-        assert torch.equal(mine[others], ref_ring[others]), name
+        assert torch.equal(mine[~slots], ref_ring[~slots]), name
         budget = MAX_ULPS if name == "conv_attn" else RING_ULPS
-        assert ulps(mine[slot], ref_ring[slot]).max() <= budget, name
+        assert ulps(mine[slots], ref_ring[slots]).max() <= budget, name
     assert errors.max() <= MAX_ULPS and errors.median() <= MAX_MEDIAN_ULPS, (
         errors.max(),
         errors.median(),
     )
 
-    message = None if messages is None else messages[:, 3]
+    message = None if messages is None else messages[:, MLP_GATE]
     x = ref.block_residual(w.mlp_query[None], mlp_blocks, residual)[:, 0]
     if message is not None:
-        x = ref.message_gate(w.gates[3], x, message, config.rms_eps)
+        attn_streams = ref.block_residual(w.attn_query, blocks, h).expand(-1, MLP_GATE, -1)
+        streams = torch.cat((attn_streams, x[:, None]), dim=1)
+        gated = check_gates(
+            config, runner.launch_of(launch_w, layer, True), w, streams, messages, gates
+        )
+        x = ref.message_gate(w.gates[MLP_GATE], x, message, config.rms_eps)
     x = ref.rms_norm(x, w.post_norm, config.rms_eps).to(torch.bfloat16)
     experts, weights = ref.route(config, w, x)
-    assert torch.equal(runner.routed_experts(launch_w), experts[0].sort().values)
-    routed, mine = check_activations(
-        runner, config, w, layer, x, experts, weights, message, launch_w
-    )
+    selected = runner.routed_experts(launch_w)
+    if tokens == 1:
+        selected = selected[None]
+    else:
+        assert runner.union_size().item() == experts.unique().numel()
+    assert torch.equal(selected, experts.sort(dim=-1).values)
+    if message is not None:
+        # A down-projection rounding flip can move the whole gated stream. Isolate the
+        # activation check from it, including the routing weights that multiply the SwiGLU.
+        x = ref.rms_norm(gated[:, MLP_GATE], w.post_norm, config.rms_eps).to(torch.bfloat16)
+        experts, weights = ref.route(config, w, x)
+    routed, mine = check_activations(runner, config, w, x, experts, weights)
 
     def experts_on_launch_activations(config, w, x, experts, weights):
         return ref.declared_down(w, x, routed, mine)
@@ -309,13 +320,12 @@ def check_visit(
     expected = ref.mlp_block(
         config, w, visit, residual, mlp_blocks, message, theirs, positions, kernels
     )
-    out_errors = scale_ulps(out, expected[0])
+    out_errors = scale_ulps(out, expected)
     changed = (out_errors > 0).float().mean()
-    assert out_errors.max() <= MLP_ULPS and changed <= MLP_MAX_CHANGED, out_errors.max()
+    assert out_errors.max() <= MLP_ULPS and changed <= MLP_MAX_CHANGED, (out_errors.max(), changed)
     ring, ref_ring = cache.conv_mlp[visit], theirs.conv_mlp[visit]
-    assert torch.equal(ring[others], ref_ring[others])
-    assert scale_ulps(ring[slot], ref_ring[slot]).max() <= MLP_ULPS
-    return residual
+    assert torch.equal(ring[~slots], ref_ring[~slots])
+    assert scale_ulps(ring[slots], ref_ring[slots]).max() <= MLP_ULPS
 
 
 # MXFP8 scale bytes giving weights of a trained layer's scale (the checkpoint's are 113 .. 118).
@@ -384,28 +394,42 @@ def oracle_messages(queries, block, partial):
     return torch.stack([ref.block_residual(q, [block], partial) for q in queries])
 
 
-def check_gates(config, launch, w, streams, messages, gates):
-    """The last launch's message gates on their fp32 input ``streams`` (``(GATES, hidden)``):
-    ``h`` within one bf16 ulp of ``ref.message_gate``'s bf16 GEMM, and the gated streams equal
-    to the oracle's gate evaluated on the kernel's own ``h`` up to fp32 rounding. (An ``h``
-    rounding flip moves every gated element by about 1e-3 relative: the launch outputs differ
-    from the oracle's through those flips, not through the gate arithmetic.)"""
-    h, rank = config.hidden_size, config.gate_rank
-    h_part = launch.values("h_part").view(GATE_SPLITS, GATES, rank)
-    gated = launch.values("gated").view(GATES, h)
-    mhalf = gates.mhalf.view(-1, rank)
-    for s in range(GATES):
-        gate, x, m = w.gates[s], streams[s], messages[0, s]
-        inputs = torch.cat([ref.rms_norm(v, None, config.rms_eps) for v in (x, m)])
+def check_gates(
+    config: ref.InklingConfig,
+    launch: Launch,
+    w: ref.LayerWeights,
+    streams: torch.Tensor,
+    messages: torch.Tensor,
+    gates: GateArgs,
+) -> torch.Tensor:
+    """Check and return the launch's gated streams (tokens, gates, hidden). Its down projection
+    may round one bf16 ulp away from the eager GEMM; conditioned on that projection the gate
+    arithmetic must match in fp32."""
+    tokens, _, hidden = streams.shape
+    rank = config.gate_rank
+    h_part = launch.values("h_part").view(tokens, GATE_SPLITS, GATES, rank)
+    mine = h_part[:, 0]
+    for k in range(1, GATE_SPLITS):  # the kernel's summation order
+        mine = mine + h_part[:, k]
+    mhalf = gates.mhalf.view(GATES, rank, tokens).permute(2, 0, 1)
+    mine = (mine + mhalf).bfloat16().float()
+    gated = launch.values("gated").view(tokens, GATES, hidden)
+    # Keep the one-token end-to-end projection check. In a block, fp32 message differences can
+    # flip bf16 inputs to a near-cancelling dot. Project the independently checked launch messages.
+    projection_messages = messages
+    if tokens > 1:
+        projection_messages = gates.messages.view(GATES, tokens, hidden).transpose(0, 1)
+    for s, gate in enumerate(w.gates):
+        x, m = streams[:, s], messages[:, s]
+        inputs = torch.cat(
+            [ref.rms_norm(v, None, config.rms_eps) for v in (x, projection_messages[:, s])], dim=-1
+        )
         expected = F.linear(inputs.bfloat16(), gate.down).float()
-        mine = h_part[0, s]
-        for k in range(1, GATE_SPLITS):  # the kernel's summation order
-            mine = mine + h_part[k, s]
-        mine = (mine + mhalf[s]).bfloat16().float()
         ulp = 2.0 ** (torch.floor(torch.log2(expected.abs())) - 7)
-        assert ((mine - expected).abs() <= ulp).all(), s
-        out = (1 - torch.tanh(gate.forget @ mine)) * x + torch.tanh(gate.gain @ mine) * m
-        torch.testing.assert_close(gated[s], out, rtol=1e-5, atol=1e-5)
+        assert ((mine[:, s] - expected).abs() <= ulp).all(), s
+        forget, gain = (F.linear(mine[:, s], weight).tanh() for weight in (gate.forget, gate.gain))
+        torch.testing.assert_close(gated[:, s], (1 - forget) * x + gain * m, rtol=1e-5, atol=1e-5)
+    return gated
 
 
 # (layer, blocks, positions): a sliding NVFP4 layer inside a block at position 0 (only the new
@@ -426,10 +450,7 @@ def test_visit_random_weights(layer, blocks, positions):
     cache = random_cache(CONFIG, visits=2, max_len=9024, seed=layer)
     for case, pos in enumerate(positions):
         h, states = random_inputs(CONFIG, blocks, seed=100 * layer + case)
-        positions_ = torch.tensor([pos], device="cuda")
-        check_visit(
-            runner, CONFIG, dense, layer, 1, h, states, cache, positions_, launch_w=quantized
-        )
+        check_visit(runner, dense, layer, 1, h, states, cache, pos, launch_w=quantized)
 
 
 @torch.no_grad()
@@ -470,16 +491,20 @@ def test_message_visit_random_weights():
     runner = InklingVisitMegakernel(config, (quantized,))
     cache = random_cache(config, visits=2, max_len=1152, seed=layer)
     for case, pos in enumerate((3, 1100)):
-        positions = torch.tensor([pos], device="cuda")
         h, states = random_inputs(config, blocks, seed=100 * layer + case)
-        args = gates.layer(0)
-        residual = check_visit(
-            runner, config, dense, layer, 1, h, states, cache, positions, messages, args, quantized
+        check_visit(
+            runner,
+            dense,
+            layer,
+            1,
+            h,
+            states,
+            cache,
+            pos,
+            launch_w=quantized,
+            messages=messages,
+            gates=gates.layer(0),
         )
-        streams = ref.block_residual(w.attn_query, states, h)[0]
-        mlp_stream = ref.block_residual(w.mlp_query[None], states, residual)[0]
-        streams = torch.cat([streams, mlp_stream])
-        check_gates(config, runner.launch_of(quantized, layer, True), w, streams, messages, args)
 
 
 @torch.no_grad()

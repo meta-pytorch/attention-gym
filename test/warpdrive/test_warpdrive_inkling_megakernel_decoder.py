@@ -20,6 +20,7 @@ from test_warpdrive_inkling_megakernel_visit import (
     restore,
 )
 
+from attn_gym.testing.kda import assert_relative_rms_within
 from attn_gym.warpdrive.examples.inkling_megakernel import megakernel, quant, ref
 from attn_gym.warpdrive.examples.inkling_megakernel.head_kernel import compile_head_kernel
 from attn_gym.warpdrive.examples.inkling_megakernel.megakernel import (
@@ -53,11 +54,15 @@ STEP_ATOL = 6.0
 TIE = 0.25
 
 
+@pytest.mark.parametrize(
+    ("tokens", "block_counts"), [(1, (4, 1, 3)), (4, (3,))], ids=["one-token", "verify-block"]
+)
 @torch.no_grad()
-def test_head_random_weights():
+def test_head_random_weights(tokens, block_counts):
     """The head launch against ``ref.hidden_states``' last block residual and norm and
     ``ref.logits_of`` on a random LM head at the real vocabulary (its last tile partial), with
-    logits spread over the softcap's range; 1 to 4 blocks."""
+    logits spread over the softcap's range. A verify block must also match one-token launches
+    up to a bf16 rounding from the tensor cores' different summation order."""
     config, h = CONFIG, CONFIG.hidden_size
     gen = torch.Generator(device="cuda").manual_seed(0)
 
@@ -70,18 +75,25 @@ def test_head_random_weights():
         final_query=randn(h),
         final_norm=(1 + randn(h, scale=0.1)).bfloat16(),
     )
-    runner = InklingHeadMegakernel(weights)
-    for count in (4, 1, 3):
-        states = [(randn(1, h) * 2).bfloat16() for _ in range(count + 1)]
+    runner = InklingHeadMegakernel(weights, tokens=tokens)
+    for count in block_counts:
+        states = [(randn(tokens, h) * 2).bfloat16() for _ in range(count + 1)]
         blocks, partial = states[:-1], states[-1]
         logits = runner(blocks, partial)
         x = ref.block_residual(weights.final_query[None], blocks, partial)[:, 0]
         x = ref.rms_norm(x, weights.final_norm, config.rms_eps).to(torch.bfloat16)
-        expected = ref.logits_of(weights, x)[0]
-        errors = (logits - expected).abs()
-        print(f"{count} blocks: max {errors.max():.4f}, {(errors > 0).float().mean():.4f} differ")
-        assert errors.max() <= HEAD_ATOL
-        assert logits.argmax() == expected.argmax()
+        expected = ref.logits_of(weights, x)
+        if tokens == 1:
+            expected = expected[0]
+            assert logits.argmax() == expected.argmax()
+        else:
+            single = InklingHeadMegakernel(weights)
+            for t in range(tokens):
+                separate = single([block[t] for block in blocks], partial[t])
+                assert (logits[t] - separate).abs().max() <= HEAD_ATOL, t
+        assert logits.shape == expected.shape
+        assert (logits - expected).abs().max() <= HEAD_ATOL
+        assert_relative_rms_within(logits, expected, "head logits", max_eps=1)
 
 
 def prompt_ids(path) -> list[int]:
