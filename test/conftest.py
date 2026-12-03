@@ -240,7 +240,9 @@ def no_benchmarking(
 ) -> None:
     """Reject ``run_tunable`` tuning.
 
-    Drop ``run_tunable`` winners so cached results cannot hide a tuned launch.
+    Drop ``run_tunable`` winners so cached results cannot hide a tuned launch. Tests request
+    this mid-test (``request.getfixturevalue``) after a tuned phase under ``isolated_winners``,
+    so the drop must clear what that phase stored, in memory and on disk.
     """
     from attn_gym._backends import tune as tune_module
 

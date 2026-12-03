@@ -376,14 +376,11 @@ def test_fused_fullgraph_compile_reuses_one_graph():
     ],
 )
 def test_autotune_matches_reference_and_reuses_winner(
-    num_heads, query_lengths, tmp_path, monkeypatch
+    num_heads, query_lengths, isolated_winners, monkeypatch
 ):
     """The winner is correct and serves other batches in its bucket, with or without LSE,
     while a shorter ``max_seqlen_k`` bucket re-tunes."""
     pytest.importorskip("flash_attn.cute")
-    monkeypatch.setenv("WARPDRIVE_CACHE_DIR", str(tmp_path))
-    monkeypatch.setattr(tune_module, "_WINNERS", {})
-    monkeypatch.setattr(tune_module, "_WINNERS_FAST", {})
     winners = []
     real_tune = tune_module.tune
 
