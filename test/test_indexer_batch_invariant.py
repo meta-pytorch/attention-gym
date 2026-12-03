@@ -160,6 +160,7 @@ def test_indexer_packed_document_offsets():
 
 
 @gpu
+@pytest.mark.usefixtures("fresh_compile_cache")
 def test_indexer_compile_graph_and_kernel_reuse(triton_compiles):
     fn = torch.compile(paged_lightning_indexer, fullgraph=True, dynamic=True)
     options = {**OPTIONS, "backend": "triton"}

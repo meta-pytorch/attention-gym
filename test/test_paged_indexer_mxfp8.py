@@ -385,6 +385,7 @@ def test_key_scales_follow_physical_cache_shape():
         paged_lightning_indexer(**operands, topk=1, impl="reference")
 
 
+@pytest.mark.usefixtures("fresh_compile_cache")
 def test_fullgraph_reuses_mxfp8_scorer_across_shapes():
     require_mxfp8_cuda()
     from attn_gym.sparse.indexer.impl.paged_score_mxfp8 import compile_paged_mxfp8_score

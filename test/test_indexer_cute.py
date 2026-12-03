@@ -9,6 +9,7 @@ import math
 
 import pytest
 import torch
+from torch._dynamo.testing import CompileCounterWithBackend
 
 from attn_gym.sparse.indexer import lightning_indexer
 from attn_gym.sparse.indexer.ops import _indexer_op
@@ -250,9 +251,11 @@ def test_cute_artifact_reused_across_batch_and_tokens(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("strided", [False, True])
 @pytest.mark.parametrize("heads,dim", [(64, 128), (66, 96)])
+@pytest.mark.usefixtures("fresh_compile_cache")
 def test_cute_dynamic_fullgraph(strided, heads, dim):
     """Reuse a symbolic public graph across sequence lengths and independent input strides."""
-    compiled = torch.compile(lightning_indexer, fullgraph=True, dynamic=True)
+    counter = CompileCounterWithBackend("inductor")
+    compiled = torch.compile(lightning_indexer, fullgraph=True, dynamic=True, backend=counter)
     for tokens in (65, 129):
         q, k, w = make_indexer_test_inputs(tokens, heads, dim, torch.bfloat16)
         if strided:
@@ -263,6 +266,7 @@ def test_cute_dynamic_fullgraph(strided, heads, dim):
         expected = lightning_indexer(q, k, w, 16, causal=True, impl="fused")
         assert_indexer_selection(expected, q, k, w, 16, True)
         assert_indexer_selection(actual, q, k, w, 16, True)
+    assert counter.frame_count == 1
 
 
 @pytest.mark.parametrize("heads,dim", [(64, 128), (66, 96)], ids=["packed_heads", "generic"])

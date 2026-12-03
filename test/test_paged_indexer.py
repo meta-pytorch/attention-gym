@@ -46,6 +46,7 @@ def test_positions_layouts_and_wide_offsets(monkeypatch, heads, dim, wide):
 
 @pytest.mark.parametrize("permuted", [False, True])
 @pytest.mark.parametrize("topk,candidates", [(7, 16), (512, 8192)])
+@pytest.mark.usefixtures("fresh_compile_cache")
 def test_opcheck_and_public_compile(backend, permuted, topk, candidates, deterministic_algorithms):
     compiled = torch.compile(paged_lightning_indexer, fullgraph=True, dynamic=True)
     kwargs = {"topk": topk, "kernel_options": {"backend": backend}}

@@ -165,6 +165,7 @@ def test_selection_does_not_train_scoring_weights(impl):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.usefixtures("fresh_compile_cache")
 def test_auto_fullgraph_uses_device_backend():
     """One dynamic public graph matches the explicitly selected device backend."""
     expected_backend = require_backend()
@@ -267,6 +268,7 @@ def test_compressed_candidates(backend, tokens, heads, dim, topk, compress_ratio
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.usefixtures("fresh_compile_cache")
 def test_compressed_candidates_fullgraph_and_graph_replay():
     """The public compressed route reuses one dynamic graph and replays under CUDA Graphs."""
     require_backend()

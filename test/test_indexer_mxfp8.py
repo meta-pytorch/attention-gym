@@ -280,6 +280,7 @@ def test_mxfp8_registration(weights_dtype):
     check_result(actual, inputs, 16, True, 4)
 
 
+@pytest.mark.usefixtures("fresh_compile_cache")
 def test_mxfp8_dynamic_fullgraph_and_scale_replay():
     require_mxfp8_cuda()
     counter = CompileCounterWithBackend("inductor")

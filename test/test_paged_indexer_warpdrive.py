@@ -75,6 +75,7 @@ def test_score_replay_after_repacking_queries(explicit, score_cache, triton_comp
     assert_paged_indexer_selection(args, selected, 512, positions=positions)
 
 
+@pytest.mark.usefixtures("fresh_compile_cache")
 def test_compiled_score_finds_last_sequence_after_empty_sequences(score_cache):
     # For B=34 the first search probes odd sequence IDs. The last live sequence is
     # just beyond the final probe (32), so its length and end must be loaded separately.
@@ -87,6 +88,7 @@ def test_compiled_score_finds_last_sequence_after_empty_sequences(score_cache):
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.usefixtures("fresh_compile_cache")
 def test_compiled_heads_share_one_scorer_and_select_partial_page(dtype, score_cache):
     select = torch.compile(paged_lightning_indexer, fullgraph=True, dynamic=True)
     for heads in (4, 8, 12, 16):
