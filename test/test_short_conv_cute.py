@@ -246,6 +246,28 @@ def _assert_input_launches(launches, x: torch.Tensor, *, general: bool) -> None:
             assert (alignment == x.element_size()) == general, name
 
 
+def _gather_history(
+    state: torch.Tensor,
+    state_indices: torch.Tensor | None,
+    has_initial_state: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Gather compact history, returning its writeback slots and live-row mask.
+
+    Slot zero is a real history in implicit routing and a null slot in explicit routing.
+    Fresh and null rows must start at zero even when their stored histories are NaN.
+    """
+    if state_indices is None:
+        slots = torch.arange(state.shape[0], device=state.device)
+        live = torch.ones_like(slots, dtype=torch.bool)
+    else:
+        slots = state_indices.long()
+        live = slots > 0
+    resumed = live if has_initial_state is None else live & has_initial_state
+    history = state.new_zeros(slots.numel(), *state.shape[1:])
+    history[resumed] = state[slots[resumed]]
+    return history, slots, live
+
+
 def _paged_prefill_reference(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -255,12 +277,7 @@ def _paged_prefill_reference(
     cu_seqlens: torch.Tensor | None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Apply the existing compact-state path around explicit gather and scatter."""
-    sequences = x.shape[0] if cu_seqlens is None else cu_seqlens.shape[0] - 1
-    initial_state = x.new_zeros(sequences, weight.shape[1] - 1, x.shape[2])
-    for sequence, slot in enumerate(state_indices.cpu().tolist()):
-        resumed = has_initial_state is None or bool(has_initial_state[sequence].item())
-        if slot > 0 and resumed:
-            initial_state[sequence].copy_(state[slot])
+    initial_state, slots, live = _gather_history(state, state_indices, has_initial_state)
     output, final_state = causal_conv1d(
         x,
         weight,
@@ -270,21 +287,12 @@ def _paged_prefill_reference(
         return_final_state=True,
     )
     expected_state = state.clone()
+    expected_state[slots[live]] = final_state[live]
     if cu_seqlens is None:
-        for sequence, slot in enumerate(state_indices.cpu().tolist()):
-            if slot > 0:
-                expected_state[slot].copy_(final_state[sequence])
-            else:
-                output[sequence].zero_()
+        output[~live] = 0
     else:
-        offsets = cu_seqlens.cpu().tolist()
-        for sequence, (slot, (start, end)) in enumerate(
-            zip(state_indices.cpu().tolist(), pairwise(offsets), strict=True)
-        ):
-            if slot > 0:
-                expected_state[slot].copy_(final_state[sequence])
-            else:
-                output[:, start:end].zero_()
+        null_tokens = (~live).repeat_interleave(cu_seqlens.diff())
+        output[:, : null_tokens.numel()].masked_fill_(null_tokens[None, :, None], 0)
     return output, expected_state
 
 
@@ -313,19 +321,44 @@ def _decode_history_reference(
     has_initial_state: torch.Tensor | None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Build clean convolution windows and advance only live slots independently."""
-    slots = list(range(x.shape[0])) if state_indices is None else state_indices.cpu().tolist()
-    resumed = (
-        [True] * x.shape[0] if has_initial_state is None else has_initial_state.cpu().tolist()
-    )
-    history = x.new_zeros(x.shape[0], state.shape[1] + 1, x.shape[1])
+    history, slots, live = _gather_history(state, state_indices, has_initial_state)
+    windows = torch.cat((history, x.unsqueeze(1)), dim=1)
+    windows[~live] = 0
     expected_state = state.clone()
-    for sequence, slot in enumerate(slots):
-        if state_indices is None or slot > 0:
-            if resumed[sequence]:
-                history[sequence, :-1].copy_(state[slot])
-            history[sequence, -1].copy_(x[sequence])
-            expected_state[slot].copy_(history[sequence, 1:])
-    return history, expected_state
+    expected_state[slots[live]] = windows[live, 1:]
+    return windows, expected_state
+
+
+def _one_token_relative_budget(weight: torch.Tensor, activation: str | None) -> float:
+    # FP32 accumulation, output rounding, and the approximate-tanh SiLU epilogue.
+    return (
+        weight.shape[1] * torch.finfo(torch.float32).eps
+        + torch.finfo(weight.dtype).eps
+        + (2e-5 if activation == "silu" else 0)
+    )
+
+
+def _assert_one_token_accuracy(
+    actual: torch.Tensor,
+    history: torch.Tensor,
+    weight: torch.Tensor,
+    activation: str | None,
+) -> None:
+    convolve = _reference if activation == "silu" else _plain_conv_reference
+    eager = convolve(history, weight)[:, -1]
+    fp64 = convolve(history.double(), weight.double())[:, -1]
+    budget = _one_token_relative_budget(weight, activation)
+    error = (actual.double() - fp64).abs()
+    eager_error = (eager.double() - fp64).abs()
+    assert torch.all(error <= eager_error + budget * (1 + fp64.abs()))
+    # The same budget bounds aggregate relative error, without the pointwise absolute floor.
+    assert_relative_rms_within(
+        actual,
+        fp64,
+        "one-token short convolution",
+        max_eps=budget / torch.finfo(weight.dtype).eps,
+        source_dtype=weight.dtype,
+    )
 
 
 def _assert_conv_matches(run, x, weight, activation="silu", rtol=2e-2, atol=2e-2):
@@ -2164,29 +2197,7 @@ def test_short_conv_decode_fresh_history(dtype, channels, width, options, activa
 
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
         torch.testing.assert_close(storage, expected_storage, rtol=0, atol=0, equal_nan=True)
-        convolve = _reference if activation == "silu" else _plain_conv_reference
-        eager = convolve(history, weight)[:, -1]
-        fp64 = convolve(history.double(), weight.double())[:, -1]
-        # Include the existing FP32 SiLU tolerance for its approximate tanh epilogue.
-        # The exact comparison above separately forbids any change to old arithmetic.
-        activation_atol = 2e-5 if activation == "silu" else 0
-        relative_budget = (
-            width * torch.finfo(torch.float32).eps + torch.finfo(dtype).eps + activation_atol
-        )
-        allowance = relative_budget * (1 + fp64.abs())
-        error = (actual.double() - fp64).abs()
-        eager_error = (eager.double() - fp64).abs()
-        assert torch.isfinite(actual).all()
-        assert torch.all(error <= eager_error + allowance)
-        # The same precision/activation budget bounds aggregate relative error,
-        # without the pointwise absolute floor that can hide distributed errors.
-        assert_relative_rms_within(
-            actual,
-            fp64,
-            "short-convolution decode",
-            max_eps=relative_budget / torch.finfo(dtype).eps,
-            source_dtype=dtype,
-        )
+        _assert_one_token_accuracy(actual, history, weight, activation)
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
@@ -2322,12 +2333,8 @@ def test_paged_short_conv_one_token_matches_decode(dtype: torch.dtype, activatio
     slots = torch.tensor((4, 2, 5, 0, -1), device="cuda", dtype=torch.int32)
     fresh_mask = torch.tensor((False, True, False, False, True), device="cuda")
     offsets = torch.arange(x.shape[0] + 1, device="cuda", dtype=torch.int32)
-    convolve = _reference if activation == "silu" else _plain_conv_reference
     # Both paths accumulate in FP32 but may use different reduction/FMA ordering.
-    # SiLU additionally uses the existing approximate-tanh epilogue tolerance.
-    relative_budget = width * torch.finfo(torch.float32).eps + torch.finfo(dtype).eps
-    if activation == "silu":
-        relative_budget += 2e-5
+    relative_budget = _one_token_relative_budget(weight, activation)
 
     with torch.no_grad():
         for mask in (None, fresh_mask):
@@ -2338,10 +2345,6 @@ def test_paged_short_conv_one_token_matches_decode(dtype: torch.dtype, activatio
                 state[4].fill_(float("nan"))
                 state[5].fill_(91)
             history, expected_state = _decode_history_reference(x, state, slots, mask)
-            eager = convolve(history, weight)[:, -1]
-            fp64 = convolve(history.double(), weight.double())[:, -1]
-            allowance = relative_budget * (1 + fp64.abs())
-            eager_error = (eager.double() - fp64).abs()
             decode_state = state.clone()
             decoded = causal_conv1d_decode(
                 x,
@@ -2369,8 +2372,7 @@ def test_paged_short_conv_one_token_matches_decode(dtype: torch.dtype, activatio
                 torch.testing.assert_close(
                     actual, decoded, rtol=2 * relative_budget, atol=2 * relative_budget
                 )
-                assert torch.isfinite(actual).all()
-                assert torch.all((actual.double() - fp64).abs() <= eager_error + allowance)
+                _assert_one_token_accuracy(actual, history, weight, activation)
                 torch.testing.assert_close(
                     actual[3:], torch.zeros_like(actual[3:]), rtol=0, atol=0
                 )
@@ -2874,41 +2876,23 @@ def test_short_conv_decode_fullgraph_forward(
 
 
 @pytest.mark.parametrize(
-    ("major", "sequences", "channels"),
-    [(9, 64, 3072), (10, 65, 768)],
+    "major,sequences,channels,pool_depth",
+    [
+        pytest.param(None, 3, 12, 7, id="partially-routed"),
+        pytest.param(9, 64, 3072, 65, id="hopper-schedule"),
+        pytest.param(10, 65, 768, 66, id="blackwell-schedule"),
+    ],
 )
-def test_short_conv_tuned_default_schedule_matches_reference(
-    paged_short_conv_inputs,
-    major: int,
-    sequences: int,
-    channels: int,
+def test_short_conv_decode_advances_only_the_named_slots(
+    paged_short_conv_inputs, major, sequences, channels, pool_depth
 ):
-    if torch.cuda.get_device_capability()[0] != major:
+    """Address a paged pool by slot and leave the other rows untouched."""
+    if major is not None and torch.cuda.get_device_capability()[0] != major:
         pytest.skip(f"SM{major} decode schedule")
     x, weight, state, slots = paged_short_conv_inputs(
-        sequences=sequences,
-        channels=channels,
-        slots=sequences + 1,
+        sequences=sequences, channels=channels, slots=pool_depth
     )
-    initial_state = state.clone()
-    history = torch.cat([initial_state[slots.long()], x.unsqueeze(1)], dim=1)
-    expected_state = initial_state.clone()
-    expected_state[slots.long()] = history[:, 1:]
-
-    actual = causal_conv1d_decode(x, weight, state, activation="silu", state_indices=slots)
-
-    torch.testing.assert_close(actual, _reference(history, weight)[:, -1], rtol=2e-2, atol=2e-2)
-    torch.testing.assert_close(state, expected_state, rtol=0, atol=0)
-
-
-def test_short_conv_decode_advances_only_the_named_slots(paged_short_conv_inputs):
-    """Address a paged pool by slot and leave the other rows untouched."""
-    torch.manual_seed(1)
-    x, weight, state, slots = paged_short_conv_inputs()
-    initial_state = state.clone()
-    history = torch.cat([initial_state[slots.long()], x.unsqueeze(1)], dim=1)
-    expected_final = initial_state.clone()
-    expected_final[slots.long()] = history[:, 1:]
+    history, expected_final = _decode_history_reference(x, state, slots, None)
 
     actual = causal_conv1d_decode(x, weight, state, activation="silu", state_indices=slots)
 
@@ -2933,18 +2917,16 @@ def test_short_conv_decode_advances_strided_state_slots(paged_short_conv_inputs)
     )
     state = storage[:, :num_state_elements].view(num_slots, state_rows, channels)
     state.copy_(compact_state)
-    initial_storage = storage.clone()
-    history = torch.cat([state[slots.long()].clone(), x.unsqueeze(1)], dim=1)
+    expected_padding = storage[:, num_state_elements:].clone()
+    history, expected_state = _decode_history_reference(x, state, slots, None)
 
     actual = causal_conv1d_decode(x, weight, state, activation="silu", state_indices=slots)
 
-    expected_state = initial_storage[:, :num_state_elements].view_as(state)
-    expected_state[slots.long()] = history[:, 1:]
     torch.testing.assert_close(actual, _reference(history, weight)[:, -1], rtol=2e-2, atol=2e-2)
     torch.testing.assert_close(state, expected_state, rtol=0, atol=0)
     torch.testing.assert_close(
         storage[:, num_state_elements:],
-        initial_storage[:, num_state_elements:],
+        expected_padding,
         rtol=0,
         atol=0,
     )
@@ -3475,18 +3457,14 @@ def test_short_conv_decode_folds_sequences_past_grid_limit():
     for sequences, specializations in _SEQUENCE_COUNT_CLASSES:
         x = torch.randn(sequences, channels, device="cuda", dtype=weight.dtype)
         state = torch.randn(sequences + 1, width - 1, channels, device="cuda", dtype=x.dtype)
-        slots, live, resumed = _routed_slots(sequences)
-        history = torch.cat([state[slots.long()], x.unsqueeze(1)], dim=1)
-        history[~resumed, :-1] = 0
-        expected_state = state.clone()
-        expected_state[slots[live].long()] = history[live, 1:]
+        slots, _, resumed = _routed_slots(sequences)
+        history, expected_state = _decode_history_reference(x, state, slots, resumed)
 
         actual = causal_conv1d_decode(
             x, weight, state, activation="silu", state_indices=slots, has_initial_state=resumed
         )
 
         expected = _reference(history, weight)[:, -1]
-        expected[~live] = 0
         torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
         torch.testing.assert_close(state, expected_state, rtol=0, atol=0)
         assert compile_fn.cache_info().currsize == specializations, sequences
