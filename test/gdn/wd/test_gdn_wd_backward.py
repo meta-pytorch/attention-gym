@@ -118,6 +118,8 @@ def assert_gradients_match_references(
     d_output: torch.Tensor,
     initial_state: torch.Tensor | None,
     d_final_state: torch.Tensor | None,
+    *,
+    absolute_dgate_floor: bool = False,
 ) -> tuple[torch.Tensor, ...]:
     """Compare every private backward result with source-precision and FP64 eager GDN."""
     source_gradients = reference_gradients(inputs, d_output, None, initial_state, d_final_state)
@@ -139,6 +141,14 @@ def assert_gradients_match_references(
         names, actual_gradients[: len(names)], high_gradients, source_gradients, strict=True
     ):
         assert actual is not None
+        if name == "dgate" and absolute_dgate_floor:
+            # Uniform exp(-20) decay suppresses the carried state's contribution to dgate.
+            # Bound its absolute error by one source epsilon at the other gradients' scale.
+            dq, dk, dv, _, dbeta = high_gradients[:5]
+            scale = max(g.abs().max().item() for g in (dq, dk, dv, dbeta))
+            atol = torch.finfo(inputs[0].dtype).eps * scale
+            torch.testing.assert_close(actual.double(), high, atol=atol, rtol=0)
+            continue
         assert_low_precision_accuracy(actual, high, source, name, source_dtype=inputs[0].dtype)
     if initial_state is None:
         assert actual_gradients[-1] is None
@@ -181,10 +191,11 @@ def test_gdn_wd_backward_matches_curated_matrix(
         pytest.param(torch.float16, 2, id="fp16-equal"),
     ),
 )
-def test_gdn_wd_backward_uniform_negative_twenty_is_finite(
+def test_gdn_wd_backward_uniform_negative_twenty_matches_reference(
     dtype: torch.dtype, key_heads: int
 ) -> None:
-    """Ensure the production backward stays finite for uniformly extreme scalar gates."""
+    """At uniform -20 gates, dq, dk, dv and dbeta meet the usual budgets; dgate, whose carried-state
+    terms the decay suppresses, is only bounded in absolute terms."""
     inputs = make_gdn_test_inputs(
         (129,),
         key_heads=key_heads,
@@ -194,8 +205,7 @@ def test_gdn_wd_backward_uniform_negative_twenty_is_finite(
         seed=131 + key_heads,
     )
     d_output, _ = make_cotangents(inputs[2], None, seed=137 + key_heads, state_cotangent=False)
-    gradients = chunk_gdn_bwd_warpdrive_packed(*inputs[:5], d_output, inputs[6])[:5]
-    assert all(torch.isfinite(gradient).all() for gradient in gradients)
+    assert_gradients_match_references(inputs, d_output, None, None, absolute_dgate_floor=True)
 
 
 @pytest.mark.parametrize("dtype", (torch.bfloat16, torch.float16))

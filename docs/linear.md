@@ -243,6 +243,14 @@ and produce NaNs. These are empirical examples, not a universal safe lower bound
 within each chunk matters. Neither backend clamps gates or validates their values. The supported
 isolated and uniform cases are covered by `test/linear/test_gdn_gate_range.py`.
 
+At uniform gates of `-20` (the tested case), so little state carries between tokens that the
+FP16/BF16 warpdrive backward does not keep `dgate` relatively accurate. Its absolute error stays
+within one Q/K/V dtype epsilon times the largest absolute FP64 value among `dq`, `dk`, `dv` and
+`dbeta`, and the other gradients keep their usual accuracy
+(`test_gdn_wd_backward_uniform_negative_twenty_matches_reference` in
+`test/gdn/wd/test_gdn_wd_backward.py`). This is a measured case, not a bound for other gate
+distributions.
+
 The fused recurrent implementation requires CUDA with Triton, Q/K/V in FP16, BF16, or FP32, and
 `K <= 256`. Packed offsets must begin at zero, be nondecreasing, and end within the physical token
 capacity. Output rows beyond the terminal offset are inactive capacity and unspecified. Unsupported
