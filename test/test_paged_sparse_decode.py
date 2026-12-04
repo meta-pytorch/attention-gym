@@ -270,6 +270,23 @@ def test_fused_matches_reference(name):
 
 
 @requires_cuda
+@pytest.mark.parametrize("batch_invariant", [False, True])
+def test_explicit_window_can_alias_sparse_source(batch_invariant):
+    inputs = make_paged_sparse_decode_inputs(
+        [4], [1], heads=1, kv_heads=1, head_dim=16, topk=1, window_size=2, index_block_size=1
+    )
+    # Entry 3 occurs in both the selection and window. Explicit sources keep both occurrences,
+    # even if the caller supplies the very same PagedKV object for both.
+    inputs["indices"].fill_(3)
+    inputs["window_kv"] = inputs["kv"]
+    expected = paged_sparse_decode(**inputs, impl="reference")
+    shared = paged_sparse_decode(**{**inputs, "window_kv": None}, impl="reference")
+    assert not torch.allclose(expected, shared)
+    actual = paged_sparse_decode(**inputs, kernel_options={"batch_invariant": batch_invariant})
+    torch.testing.assert_close(actual, expected, atol=2e-2, rtol=2e-2)
+
+
+@requires_cuda
 @pytest.mark.parametrize("splits", [1, 2, 7, 64])
 def test_split_counts_agree(splits, monkeypatch):
     """Changing the split count preserves attention; empty splits contribute nothing."""
@@ -751,7 +768,7 @@ def test_forced_int64_matches_default(name, monkeypatch):
 
 @requires_cuda
 def test_compile_with_int64_sequence_count():
-    from attn_gym.sparse.paged_decode.impl import triton
+    from attn_gym.sparse.paged_decode.ops import _decode_cuda
     from attn_gym.testing.triton_budget import compile_only_for_target
 
     # Meta tensors give the real launcher a wide request count without allocating the offsets.
@@ -763,7 +780,7 @@ def test_compile_with_int64_sequence_count():
     with compile_only_for_target(
         (props.major, props.minor), props.shared_memory_per_block_optin
     ) as launches:
-        triton.paged_sparse_decode(
+        _decode_cuda(
             query,
             cache,
             cache,
@@ -921,6 +938,13 @@ def test_opcheck(dtype, permuted, return_lse):
             lambda i: {"kv": dataclasses.replace(i["kv"], block_table=i["kv"].block_table[:1])},
             ValueError,
             "block_table",
+        ),
+        (
+            lambda i: {
+                "window_kv": dataclasses.replace(i["kv"], block_table=i["kv"].block_table[:1])
+            },
+            ValueError,
+            r"window_kv\.block_table must have shape .*got \[1,",
         ),
     ],
 )

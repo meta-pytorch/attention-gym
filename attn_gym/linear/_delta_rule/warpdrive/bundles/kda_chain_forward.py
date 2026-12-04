@@ -33,18 +33,24 @@ descriptors. A buffer that two kernels read through different signature types is
 once per type: H, M and X (the summary's and prefill's views and the state chain's device views).
 Compiled at ``--opt-level 2``, the level of every KDA module."""
 
+from functools import partial
+
 import cuda.bindings.driver as cuda
 import cutlass
-import torch
 from cutlass import cute
+from torch import Tensor
 
 from attn_gym._backends.cute.utils import requires_int64_abi
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache
 
 from .. import kda_prefill, kda_summary, piece_chain
+from ..common import KDA_B_T as B_T
+from ..common import TORCH_NAMES, WORK_ITEM_FIELDS
 from ..contract import (
+    floating_tensor_dtype,
     get_dtype,
     memoize_launch_check,
+    offsets_dtype,
     op_dtype_name,
     validate_cuda_tensors,
     validate_kda_forward_operands,
@@ -52,12 +58,8 @@ from ..contract import (
     validate_seqlens,
     validate_tensor,
 )
-from ..kda_common import B_T, TORCH_NAMES, OperandDtypes, operand_dtypes
-from ..work_tables import WORK_ITEM_FIELDS
-from .tvm_ffi import (
-    make_compact_signature_tensor,
-    make_dynamic_signature_tensor,
-)
+from ..kda_common import OperandDtypes, operand_dtypes
+from .tvm_ffi import make_dynamic_signature_tensor, tma_slots_signature, work_items_signature
 
 
 @cute.jit
@@ -94,7 +96,6 @@ def chain_forward_host(
     state_m_chain: cute.Tensor,
     state_x_chain: cute.Tensor,
     seed: cute.Tensor | None,
-    seed_indices: cute.Tensor | None,
     state_x_prefill: cute.Tensor,
     final_state: cute.Tensor | None,
     tma_slots: cute.Tensor,
@@ -141,7 +142,7 @@ def chain_forward_host(
         state_x_chain,
         seed,
         main_rows,
-        seed_indices,
+        None,
         stream,
     )
     prefill_op.launch(
@@ -164,23 +165,6 @@ def chain_forward_host(
     )
 
 
-def _dynamic(dtype, rank: int, align: int, use_int64_offsets: bool):
-    """The legacy ``from_dlpack(t, assumed_align=align).mark_layout_dynamic()`` placeholder (last
-    mode contiguous)."""
-    return make_dynamic_signature_tensor(
-        dtype, rank, assumed_align=align, use_int64_offsets=use_int64_offsets
-    )
-
-
-def _work_table(use_int64_offsets: bool):
-    """The legacy work-item placeholder: compact ``[rows, WORK_ITEM_FIELDS]`` int32, only the row
-    count dynamic."""
-    sym_int = cute.sym_int64 if use_int64_offsets else cute.sym_int
-    return make_compact_signature_tensor(
-        cutlass.Int32, (sym_int(), WORK_ITEM_FIELDS), assumed_align=16
-    )
-
-
 @jit_cache
 def _compile_chain_forward(
     io_dtype,
@@ -190,7 +174,6 @@ def _compile_chain_forward(
     state_dtype,
     final_state_dtype,
     seed_dtype,
-    has_seed_indices: bool,
     d_k: int,
     d_v: int,
     chain_rows: int,
@@ -223,7 +206,6 @@ def _compile_chain_forward(
     static = (
         final_state_dtype is not None,
         seed_dtype is not None,
-        has_seed_indices,
         d_k,
         d_v,
         chain_rows,
@@ -245,12 +227,9 @@ def _compile_chain_forward(
     name = "kda_chain_forward_" + "_".join(str(int(flag)) for flag in static) + f"_{dtype_names}"
     name += f"_{precision.decay_dtype}_{precision.solve_dtype}" + ("" if fastmath else "_nofm")
 
-    def f32_state():
-        return _dynamic(cutlass.Float32, 4, 16, i64)
-
-    def counter():
-        return _dynamic(cutlass.Int32, 1, 4, i64)
-
+    extent = cute.sym_int64 if i64 else cute.sym_int
+    tensor = partial(make_dynamic_signature_tensor, use_int64_offsets=i64)
+    counter = partial(tensor, cutlass.Int32, 1, assumed_align=4)
     return compile_tvm_ffi(
         chain_forward_host,
         summary_op,
@@ -260,44 +239,27 @@ def _compile_chain_forward(
         chain_rows,
         *(cutlass.Int32(0) for _ in range(3)),  # pieces, heads_out, num_seqs
         cutlass.Float32(0),  # scale
-        _dynamic(io_dtype, 3, 16, i64),  # q
-        _dynamic(io_dtype, 3, 16, i64),  # k
-        _dynamic(io_dtype, 3, 16, i64),  # v
-        _dynamic(gate_dtype, 3, 16, i64),  # gate
-        _dynamic(beta_dtype, 2, 4, i64),  # beta
-        _dynamic(io_dtype, 3, 16, i64),  # o
-        _dynamic(
-            cu_seqlens_dtype, 1, 8 if cu_seqlens_dtype is cutlass.Int64 else 4, i64
-        ),  # cu_seqlens
+        *(tensor(io_dtype, 3) for _ in range(3)),  # q, k, v
+        tensor(gate_dtype, 3),
+        tensor(beta_dtype, 2, assumed_align=4),
+        tensor(io_dtype, 3),  # o
+        tensor(cu_seqlens_dtype, 1, assumed_align=cu_seqlens_dtype.width // 8),
         counter(),  # cu_pieces
-        _dynamic(cutlass.Int32, 1, 16, i64),  # main_rows
-        _dynamic(cutlass.Int32, 1, 16, i64),  # summary_rows
+        tensor(cutlass.Int32, 1),  # main_rows
+        tensor(cutlass.Int32, 1),  # summary_rows
         counter(),  # main_count
         counter(),  # summary_count
-        _work_table(i64),  # work_items
-        _work_table(i64),  # work_items_summary
-        counter(),  # scheduler_all
-        counter(),  # scheduler_summary
-        counter(),  # scheduler_prefill
-        f32_state(),  # state_h_summary
-        f32_state(),  # state_m_summary
-        f32_state(),  # state_h_chain
-        f32_state(),  # state_m_chain
-        f32_state(),  # state_x_chain
-        _dynamic(seed_dtype, 4, 4, i64) if seed_dtype is not None else None,  # seed
-        counter() if has_seed_indices else None,  # seed_indices
-        _dynamic(state_dtype, 4, 16, i64),  # state_x_prefill
-        _dynamic(final_state_dtype, 4, 16, i64) if final_state_dtype is not None else None,
-        make_compact_signature_tensor(
-            cutlass.Int64, ((cute.sym_int64 if i64 else cute.sym_int)(), 16), assumed_align=128
-        ),  # tma_slots
+        work_items_signature(extent()),
+        work_items_signature(extent()),  # work_items_summary
+        *(counter() for _ in range(3)),  # all, summary, prefill schedulers
+        *(tensor(cutlass.Float32, 4) for _ in range(5)),  # summary H/M, chain H/M/X
+        tensor(seed_dtype, 4, assumed_align=4),
+        tensor(state_dtype, 4),  # state_x_prefill
+        tensor(final_state_dtype, 4),
+        tma_slots_signature(extent()),
         name=name,
         opt_level=2,
     )
-
-
-def _dtype_or_none(tensor):
-    return None if tensor is None else get_dtype(tensor.dtype)
 
 
 @memoize_launch_check
@@ -324,7 +286,6 @@ def _validate_launch(
     state_m,
     state_x,
     seed,
-    seed_indices,
     final_state,
     pieces,
     heads_out,
@@ -347,7 +308,7 @@ def _validate_launch(
         v,
         heads_out,
         num_seqs,
-        seed=(seed, seed_indices is not None),
+        seed=(seed, False),
         final_state=(final_state, False),
     )
     num_pieces, dim_v, dim_k = num_seqs * pieces, v.shape[2], q.shape[2]
@@ -362,7 +323,6 @@ def _validate_launch(
         "scheduler_all": scheduler_all,
         "scheduler_summary": scheduler_summary,
         "scheduler_prefill": scheduler_prefill,
-        "seed_indices": seed_indices,
     }
     states = {"state_h": state_h, "state_m": state_m, "state_x": state_x}
     validate_cuda_tensors(q, **tables, **states)
@@ -385,10 +345,6 @@ def _validate_launch(
         "scheduler_prefill",
     ):
         validate_tensor(name, tables[name], (None,), ("int32",), align=4, min_rows=1)
-    if seed_indices is not None:
-        validate_tensor(
-            "seed_indices", seed_indices, (num_seqs,), ("int32",), align=4, compact=True
-        )
     for name in ("work_items", "work_items_summary"):
         validate_tensor(
             name,
@@ -428,18 +384,12 @@ def build_chain_forward(
     state_m,
     state_x,
     seed,
-    seed_indices,
     final_state,
-    final_indices,
-    checkpoints,
     tma_slots,
     pieces,
     heads_out,
     num_seqs,
     b_t,
-    log_gate,
-    checkpoint_every_n_tokens,
-    scale,
     chain_rows,
     num_sm,
     intra_chunk_dtypes,
@@ -448,13 +398,7 @@ def build_chain_forward(
     """Validate the buffers and return the compiled bundle used by ``run_chain_forward``.
     Dtypes, feature dimensions, state options, chain rows, SM count, offset width, operand
     precision and fastmath select the build. Piece, head and sequence counts are runtime values.
-    This prefill accepts no ``final_indices`` and writes no checkpoints."""
-    if not log_gate:
-        raise ValueError("the warpdrive KDA chain forward takes natural-log gates")
-    if final_indices is not None:
-        raise ValueError("the warpdrive KDA prefill takes no final_indices")
-    if int(checkpoint_every_n_tokens) > 0 or checkpoints is not None:
-        raise ValueError("the warpdrive KDA prefill writes no checkpoints")
+    This prefill writes no checkpoints."""
     # Attention Gym modification: validate the launch contract before selecting a compiled ABI.
     _validate_launch(
         q=q,
@@ -478,7 +422,6 @@ def build_chain_forward(
         state_m=state_m,
         state_x=state_x,
         seed=seed,
-        seed_indices=seed_indices,
         final_state=final_state,
         pieces=pieces,
         heads_out=heads_out,
@@ -487,12 +430,6 @@ def build_chain_forward(
         chain_rows=chain_rows,
         num_sm=num_sm,
     )
-    del pieces, heads_out, num_seqs, scale
-    for name, tensor in (("state_h", state_h), ("state_m", state_m), ("state_x", state_x)):
-        if tensor.dtype != torch.float32:
-            raise ValueError(f"{name} must be float32, got {tensor.dtype}")
-    if seed_indices is not None and seed_indices.dtype != torch.int32:
-        raise ValueError(f"seed_indices must be int32, got {seed_indices.dtype}")
     tensors = (
         q,
         k,
@@ -515,18 +452,16 @@ def build_chain_forward(
         state_m,
         state_x,
         seed,
-        seed_indices,
         final_state,
     )
     return _compile_chain_forward.by_args(
         get_dtype(q.dtype),
         get_dtype(gate.dtype),
         get_dtype(beta.dtype),
-        cutlass.Int64 if cu_seqlens.dtype == torch.int64 else cutlass.Int32,
+        offsets_dtype(cu_seqlens),
         get_dtype(state_x.dtype),
-        _dtype_or_none(final_state),
-        _dtype_or_none(seed),
-        seed_indices is not None,
+        floating_tensor_dtype(final_state),
+        floating_tensor_dtype(seed),
         int(q.shape[2]),
         int(v.shape[2]),
         int(chain_rows),
@@ -539,7 +474,6 @@ def build_chain_forward(
 
 def run_chain_forward(
     compiled,
-    *,
     q,
     k,
     v,
@@ -547,40 +481,22 @@ def run_chain_forward(
     beta,
     o,
     cu_seqlens,
-    cu_pieces,
-    main_rows,
-    summary_rows,
-    main_count,
-    summary_count,
-    work_items,
-    work_items_summary,
-    scheduler_all,
-    scheduler_summary,
-    scheduler_prefill,
-    state_h,
-    state_m,
-    state_x,
+    chain: dict[str, Tensor | None],
     seed,
-    seed_indices,
     final_state,
     tma_slots,
-    pieces,
-    heads_out,
-    num_seqs,
-    scale,
-    final_indices=None,
-    checkpoints=None,
-    checkpoint_every_n_tokens=0,
+    *,
+    pieces: int,
+    heads_out: int,
+    num_seqs: int,
+    scale: float,
 ) -> None:
-    """Replay the chain forward: one crossing into the DSL for the four launches, on the current
-    Torch stream.  The plan validated the contract at build, so nothing here raises. The trailing
-    keywords only shape the build; they are accepted so a caller replays with the build's
-    buffers."""
+    """Replay the four launches on the current Torch stream, using the build's buffers."""
     compiled(
-        int(pieces),
-        int(heads_out),
-        int(num_seqs),
-        float(scale),
+        pieces,
+        heads_out,
+        num_seqs,
+        scale,
         q,
         k,
         v,
@@ -588,24 +504,23 @@ def run_chain_forward(
         beta,
         o,
         cu_seqlens,
-        cu_pieces,
-        main_rows,
-        summary_rows,
-        main_count,
-        summary_count,
-        work_items,
-        work_items_summary,
-        scheduler_all,
-        scheduler_summary,
-        scheduler_prefill,
-        state_h,
-        state_m,
-        state_h,
-        state_m,
-        state_x,
+        chain["cu_pieces"],
+        chain["main_rows"],
+        chain["summary_rows"],
+        chain["main_count"],
+        chain["summary_count"],
+        chain["work_items"],
+        chain["work_items_summary"],
+        chain["scheduler_all"],
+        chain["scheduler_summary"],
+        chain["scheduler_prefill"],
+        chain["state_h"],
+        chain["state_m"],
+        chain["state_h"],
+        chain["state_m"],
+        chain["state_x"],
         seed,
-        seed_indices,
-        state_x,
+        chain["state_x"],
         final_state,
         tma_slots,
     )

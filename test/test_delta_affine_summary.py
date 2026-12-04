@@ -602,6 +602,23 @@ def test_affine_summaries_reject_torch_export_instead_of_emitting_empty_outputs(
         torch.export.export(ReverseSummary(), (x, x, x, x, aqk, gate), strict=False)
 
 
+def test_scalar_gate_summaries_match_expanded_gates_across_token_counts(triton_compiles):
+    """Each direction needs only two specializations: a gate per head or a gate per channel."""
+    for tokens in (1, 16, 129):
+        qg, kg, w, u, dout, aqk, gate = make_summary_inputs(37, tokens=tokens, heads=2)
+        scalar = gate[..., 0].contiguous()
+        vector = scalar[..., None].expand_as(gate).contiguous()
+        for summary in (
+            partial(build_state_summary, kg, w, u),
+            partial(build_state_grad_summary, qg, kg, w, dout, aqk, scale=128**-0.5),
+        ):
+            assert torch.equal(
+                summary(scalar).view(torch.int32), summary(vector).view(torch.int32)
+            )
+    for name in ("affine_summary_fwd_kernel", "affine_summary_rev_kernel"):
+        assert triton_compiles[name] == 2
+
+
 def test_build_state_summary_cuda_graph_replay():
     torch.manual_seed(29)
     shape = (1, 128, 2, 128)

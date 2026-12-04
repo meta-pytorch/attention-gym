@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import operator
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator
 from contextlib import contextmanager
-from functools import cache, lru_cache
-from typing import Any, NamedTuple
+from functools import cache
+from typing import NamedTuple
 
 import torch
 
@@ -15,6 +15,12 @@ _CUTE_DTYPES = {
     torch.float16: ("Float16", "fp16"),
     torch.bfloat16: ("BFloat16", "bf16"),
     torch.float32: ("Float32", "fp32"),
+}
+
+_DTYPE_NAMES = {
+    spelling: dtype
+    for dtype, (type_name, tag) in _CUTE_DTYPES.items()
+    for spelling in (type_name.lower(), tag)
 }
 
 
@@ -26,23 +32,21 @@ class CuteDType(NamedTuple):
 
 
 @cache
-def cute_dtype(dtype: torch.dtype | type) -> CuteDType:
-    """Describe an fp16, bf16, or fp32 Torch or CuTeDSL dtype for kernel compilation."""
+def cute_dtype(dtype: str | torch.dtype | type) -> CuteDType:
+    """Describe an fp16, bf16, or fp32 name, Torch dtype or CuTeDSL scalar type."""
     import cutlass
     import cutlass.torch
 
-    if not isinstance(dtype, torch.dtype):
+    if isinstance(dtype, str):
+        if dtype not in _DTYPE_NAMES:
+            raise TypeError(f"no CuTeDSL storage type for {dtype}")
+        dtype = _DTYPE_NAMES[dtype]
+    elif not isinstance(dtype, torch.dtype):
         dtype = cutlass.torch.dtype(dtype)
     if dtype not in _CUTE_DTYPES:
         raise TypeError(f"no CuTeDSL storage type for {dtype}")
     type_name, name = _CUTE_DTYPES[dtype]
     return CuteDType(getattr(cutlass, type_name), name)
-
-
-@lru_cache(maxsize=8)
-def get_device_properties(device: torch.device | int) -> Any:
-    """Return cached CUDA properties for a device or device ordinal."""
-    return torch.cuda.get_device_properties(device)
 
 
 @contextmanager
@@ -72,26 +76,6 @@ def requires_int64_abi(*tensors: torch.Tensor | None) -> bool:
         cosize = 1 + sum(map(operator.mul, tensor.shape, strides)) - sum(strides)
         if tensor.numel() and cosize > 2**31:
             return True
-    return False
-
-
-def layout_overlaps(shape: Sequence[int], strides: Sequence[int]) -> bool:
-    """Whether two indices of a nonnegative-strided layout address one element.
-
-    Ordered by stride, a layout is injective when each dimension of size > 1 steps past the
-    ``storage_cosize`` of the dimensions inside it. This is sufficient, not necessary: an
-    interleaving such as strides ``(2, 3)`` over sizes ``(3, 2)`` is injective but reported as
-    overlapping. Writes through views of one buffer need no more than this.
-    """
-    from attn_gym._backends.triton.utils import storage_cosize
-
-    inner_shape: list[int] = []
-    inner_strides: list[int] = []
-    for stride, size in sorted(zip(strides, shape)):
-        if size > 1 and stride < storage_cosize(inner_shape, inner_strides):
-            return True
-        inner_shape.append(size)
-        inner_strides.append(stride)
     return False
 
 
@@ -155,6 +139,11 @@ def tensor_supports_tma_rows(tensor: torch.Tensor) -> bool:
     )
 
 
+def align_tensor_base(tensor: torch.Tensor) -> torch.Tensor:
+    """Copy only when the base misses the 16-byte alignment promised by the kernel ABI."""
+    return tensor if tensor.data_ptr() % 16 == 0 else tensor.clone()
+
+
 def normalize_tma_tensor(tensor: torch.Tensor) -> torch.Tensor:
     """Copy unless the tensor satisfies the aligned TMA contract.
 
@@ -189,10 +178,14 @@ def normalize_compact_tensor(
 
 __all__ = [
     "TMA_ALIGNMENT_BYTES",
-    "get_device_properties",
+    "CuteDType",
+    "align_tensor_base",
+    "cute_dtype",
     "initialized_cuda_device",
     "normalize_compact_tensor",
     "normalize_tma_rows",
+    "normalize_tma_tensor",
+    "requires_int64_abi",
     "tensor_supports_contiguous_dim",
     "tensor_supports_tma",
     "tensor_supports_tma_rows",

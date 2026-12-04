@@ -893,47 +893,7 @@ def _launch_backward(
             local_v=local_v,
             autotune=autotune,
         )
-        # Zero-width RoPE pairs add nothing to the scores; their gradients are empty.
-        rope_grads = (
-            None if rope is None else rope.new_empty((*rope.shape[:1], heads, *rope.shape[2:]))
-            for rope, heads in (
-                (query_rope, query.shape[1]),
-                (sparse_rope, kv_heads),
-                (local_rope, kv_heads),
-            )
-        )
-        return (dq, dsparse, dlocal, *rope_grads, dsink, dsparse_v, dlocal_v)
-    if query_rope is not None and query_rope.shape[-1] == 0:
-        # Zero-width RoPE adds nothing to the scores; its gradients are empty.
-        grads = _launch_backward(
-            query,
-            sparse_kv,
-            local_kv,
-            kv_indices,
-            selected_queries,
-            block_offsets,
-            attention_sink,
-            cu_seqlens,
-            cu_seqlens_k,
-            output,
-            lse,
-            grad_output,
-            sliding_window_size,
-            share_kv,
-            scale,
-            kv_heads=kv_heads,
-            autotune=autotune,
-        )
-        kv_heads = 1 if share_kv else query.shape[1]
-        rope_grads = (
-            None if rope is None else rope.new_empty((*rope.shape[:1], heads, *rope.shape[2:]))
-            for rope, heads in (
-                (query_rope, query_rope.shape[1]),
-                (sparse_rope, kv_heads),
-                (local_rope, kv_heads),
-            )
-        )
-        return (*grads[:3], *rope_grads, *grads[6:])
+        return dq, dsparse, dlocal, None, None, None, dsink, dsparse_v, dlocal_v
 
     batch, heads, seq_len, head_dim = query.shape
     sparse_seq_len = sparse_kv.shape[2]
@@ -1293,15 +1253,15 @@ def _launch_backward(
                 if rope_dim
                 else None
             )
-            rope_args = dict(
-                query_rope_ptr=query_rope,
-                sparse_rope_ptr=sparse_rope,
-                grad_sparse_rope_ptr=grad_sparse_rope_partials,
-                QUERY_ROPE_STRIDES=optional_strides(query_rope),
-                SPARSE_ROPE_STRIDES=optional_strides(sparse_rope),
-                GRAD_SPARSE_ROPE_STRIDES=optional_strides(grad_sparse_rope_partials),
-                ROPE_DIM=rope_dim,
-            )
+            rope_args = {
+                "query_rope_ptr": query_rope,
+                "sparse_rope_ptr": sparse_rope,
+                "grad_sparse_rope_ptr": grad_sparse_rope_partials,
+                "QUERY_ROPE_STRIDES": optional_strides(query_rope),
+                "SPARSE_ROPE_STRIDES": optional_strides(sparse_rope),
+                "GRAD_SPARSE_ROPE_STRIDES": optional_strides(grad_sparse_rope_partials),
+                "ROPE_DIM": rope_dim,
+            }
             sparse_kernel = _BWD_DSPARSE_KV
             sparse_grid = (sparse_seq_len, batch * heads)
 

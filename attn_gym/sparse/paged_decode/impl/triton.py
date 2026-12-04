@@ -545,50 +545,32 @@ def _choose_splits(num_programs: int, num_tiles: int, slots: int) -> int:
 
 def paged_sparse_decode(
     query: Tensor,
-    key_cache: Tensor,
-    value_cache: Tensor,
-    block_table: Tensor,
+    kv: tuple[Tensor, Tensor, Tensor],
     indices: Tensor,
     cu_seqlens_q: Tensor,
     seqused_k: Tensor,
     topk_length: Tensor | None,
-    window_key_cache: Tensor | None,
-    window_value_cache: Tensor | None,
-    window_block_table: Tensor | None,
+    window_kv: tuple[Tensor, Tensor, Tensor],
     attention_sink: Tensor | None,
     index_block_size: int,
     window_size: int,
     scale: float,
     *,
+    shared_window: bool,
     return_lse: bool,
 ) -> tuple[Tensor, Tensor | None]:
+    key_cache, value_cache, block_table = kv
+    window_key_cache, window_value_cache, window_block_table = window_kv
     num_rows, num_heads, head_dim = query.shape
     kv_heads = key_cache.shape[2]
     group = num_heads // kv_heads
     head_dim_v = value_cache.shape[-1]
     block_m = max(16, triton.next_power_of_2(group))
-    for name, dim in (("head_dim", head_dim), ("head_dim_v", head_dim_v)):
-        if dim < 16 or dim & (dim - 1):
-            raise ValueError(
-                f"The fused paged_sparse_decode needs {name} to be a power of two of at least "
-                f"16, got {dim}; use impl='reference'."
-            )
     if block_m * max(head_dim, head_dim_v) > 64 * 256:
         raise ValueError(
             f"The fused paged_sparse_decode keeps {group} query heads per KV head of width "
             f"{max(head_dim, head_dim_v)} in registers, which exceeds its 16K-element tile; use "
             "impl='reference'."
-        )
-    if query.dtype not in (torch.float16, torch.bfloat16):
-        raise ValueError(
-            f"The fused paged_sparse_decode needs float16 or bfloat16 inputs, got {query.dtype}."
-        )
-    shared_window = window_key_cache is None
-    if shared_window:
-        window_key_cache, window_value_cache, window_block_table = (
-            key_cache,
-            value_cache,
-            block_table,
         )
 
     out = query.new_empty(num_rows, num_heads, head_dim_v)

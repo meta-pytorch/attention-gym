@@ -43,7 +43,6 @@ from attn_gym._backends.triton.utils import ptr_offset, requires_int64_offsets
 from attn_gym.linear._delta_rule.triton.chunk_scheduler import (
     GridScheduler,
     RaggedChunkMetadata,
-    ScheduleKind,
     ScheduleRequest,
     decode_ragged_task,
     load_ragged_chunk_count,
@@ -548,16 +547,14 @@ def recompute_w_u_fwd_triton(
     if metadata is None:
         _w_u[(chunks, value_heads)](**kernel_kwargs, autotune=autotune)
         return w, u, qg, kg
-    resolved = GridScheduler(metadata).resolve_flat(
+    workers = GridScheduler(metadata).resolve_flat(
         schedule,
         value_heads,
         k.device,
         auto_persistent=False,  # heavy kernel; see GridScheduler.resolve_flat
     )
-    if resolved.kind is ScheduleKind.PERSISTENT:
-        _w_u_persistent[(resolved.workers,)](
-            num_workers=resolved.workers, **kernel_kwargs, autotune=autotune
-        )
+    if workers is not None:
+        _w_u_persistent[(workers,)](num_workers=workers, **kernel_kwargs, autotune=autotune)
     else:
         _w_u[(chunks, value_heads)](**kernel_kwargs, autotune=autotune)
     return w, u, qg, kg

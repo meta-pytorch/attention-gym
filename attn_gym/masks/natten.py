@@ -4,10 +4,6 @@ import torch
 from torch import BoolTensor, IntTensor
 from torch.nn.attention.flex_attention import _mask_mod_signature
 
-# NOTE [Avoid integer abs in Hopper FlexAttention]
-# CUDA 13 ptxas can miscompile the integer abs predicate in FlexAttention's dQ kernel. Keep
-# neighborhood bounds as direct comparisons, which are equivalent for valid token indices.
-
 
 def generate_natten(
     canvas_w: int,
@@ -27,27 +23,35 @@ def generate_natten(
         return idx % canvas_w, idx // canvas_w
 
     def natten_mask_mod(
-        b: IntTensor,
-        h: IntTensor,
-        q_idx: IntTensor,
-        kv_idx: IntTensor,
+        b: IntTensor, h: IntTensor, q_idx: IntTensor, kv_idx: IntTensor
     ) -> BoolTensor:
-        q_x, q_y = get_x_y(q_idx)
-        kv_x, kv_y = get_x_y(kv_idx)
-        # kernel nominally attempts to center itself on the query, but kernel center
-        # is clamped to a fixed distance (kernel half-length) from the canvas edge
-        kernel_center_x = q_x.clamp(kernel_w // 2, (canvas_w - 1) - kernel_w // 2)
-        kernel_center_y = q_y.clamp(kernel_h // 2, (canvas_h - 1) - kernel_h // 2)
-        hori_mask = (kernel_center_x - kernel_w // 2 <= kv_x) & (
-            kv_x <= kernel_center_x + kernel_w // 2
+        return _natten_window(
+            get_x_y(q_idx), get_x_y(kv_idx), canvas_w, canvas_h, kernel_w, kernel_h
         )
-        vert_mask = (kernel_center_y - kernel_h // 2 <= kv_y) & (
-            kv_y <= kernel_center_y + kernel_h // 2
-        )
-        return hori_mask & vert_mask
 
     natten_mask_mod.__name__ = f"natten_c{canvas_w}x{canvas_h}_k{kernel_w}x{kernel_h}"
     return natten_mask_mod
+
+
+def _natten_window(
+    q_xy: tuple[IntTensor, IntTensor],
+    kv_xy: tuple[IntTensor, IntTensor],
+    canvas_w: int,
+    canvas_h: int,
+    kernel_w: int,
+    kernel_h: int,
+) -> BoolTensor:
+    # NOTE [Avoid integer abs in Hopper FlexAttention]
+    # CUDA 13 ptxas can miscompile the integer abs predicate in FlexAttention's dQ kernel. Keep
+    # neighborhood bounds as direct comparisons, which are equivalent for valid token indices.
+    q_x, q_y = q_xy
+    kv_x, kv_y = kv_xy
+    radius_x, radius_y = kernel_w // 2, kernel_h // 2
+    center_x = q_x.clamp(radius_x, canvas_w - 1 - radius_x)
+    center_y = q_y.clamp(radius_y, canvas_h - 1 - radius_y)
+    horizontal = (center_x - radius_x <= kv_x) & (kv_x <= center_x + radius_x)
+    vertical = (center_y - radius_y <= kv_y) & (kv_y <= center_y + radius_y)
+    return horizontal & vertical
 
 
 def generate_tiled_natten(
@@ -79,18 +83,9 @@ def generate_tiled_natten(
         return t_x * T_W + i_x, t_y * T_H + i_y
 
     def tiled_natten_mask(
-        b: IntTensor,
-        h: IntTensor,
-        q_idx: IntTensor,
-        kv_idx: IntTensor,
+        b: IntTensor, h: IntTensor, q_idx: IntTensor, kv_idx: IntTensor
     ) -> BoolTensor:
-        q_x, q_y = get_x_y_tiled(q_idx)
-        kv_x, kv_y = get_x_y_tiled(kv_idx)
-        kernel_x = q_x.clamp(K_W // 2, (W - 1) - K_W // 2)
-        kernel_y = q_y.clamp(K_H // 2, (H - 1) - K_H // 2)
-        hori_mask = (kernel_x - K_W // 2 <= kv_x) & (kv_x <= kernel_x + K_W // 2)
-        vert_mask = (kernel_y - K_H // 2 <= kv_y) & (kv_y <= kernel_y + K_H // 2)
-        return hori_mask & vert_mask
+        return _natten_window(get_x_y_tiled(q_idx), get_x_y_tiled(kv_idx), W, H, K_W, K_H)
 
     tiled_natten_mask.__name__ = f"tiled_natten_c{W}x{H}_k{K_W}x{K_H}_t{T_W}x{T_H}"
     return tiled_natten_mask
@@ -165,24 +160,11 @@ def generate_morton_natten(
     """
 
     def natten_mask_mod(
-        b: IntTensor,
-        h: IntTensor,
-        q_idx: IntTensor,
-        kv_idx: IntTensor,
+        b: IntTensor, h: IntTensor, q_idx: IntTensor, kv_idx: IntTensor
     ) -> BoolTensor:
-        q_x, q_y = morton_decode(q_idx)
-        kv_x, kv_y = morton_decode(kv_idx)
-        # kernel nominally attempts to center itself on the query, but kernel center
-        # is clamped to a fixed distance (kernel half-length) from the canvas edge
-        kernel_center_x = q_x.clamp(kernel_w // 2, (canvas_w - 1) - kernel_w // 2)
-        kernel_center_y = q_y.clamp(kernel_h // 2, (canvas_h - 1) - kernel_h // 2)
-        hori_mask = (kernel_center_x - kernel_w // 2 <= kv_x) & (
-            kv_x <= kernel_center_x + kernel_w // 2
+        return _natten_window(
+            morton_decode(q_idx), morton_decode(kv_idx), canvas_w, canvas_h, kernel_w, kernel_h
         )
-        vert_mask = (kernel_center_y - kernel_h // 2 <= kv_y) & (
-            kv_y <= kernel_center_y + kernel_h // 2
-        )
-        return hori_mask & vert_mask
 
     natten_mask_mod.__name__ = f"morton_natten_c{canvas_w}x{canvas_h}_k{kernel_w}x{kernel_h}"
     return natten_mask_mod

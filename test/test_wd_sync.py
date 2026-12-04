@@ -547,7 +547,7 @@ BF16, FP32, I32 = cutlass.BFloat16, cutlass.Float32, cutlass.Int32
 def _gdn_paged(has_initial_state: bool, tiles_per_head: int, state_dtype=FP32) -> tuple:
     """``gdn_warmup_forward._compile_warmup_forward`` arguments: BF16 inputs,
     selectable state dtype, seed indices, paged state, natural-log gates, d 128."""
-    states = (True, True, True, False, True, has_initial_state, False, True)
+    states = (True, True, True, True, has_initial_state)
     return (BF16, state_dtype, FP32, FP32, None, 152, *states, 128, 128, tiles_per_head, False)
 
 
@@ -750,7 +750,8 @@ def _bundle_id(case) -> str:
 def _unaudited(module: str, op) -> list[str]:
     """The fence results of ``op``'s trace that ``FENCE_UNVERIFIED`` does not audit."""
     out = []
-    for r in op._ws_fences.results if op._ws_fences else []:
+    report = op._ws_results.fences
+    for r in report.results if report else []:
         site = f"{r.channel} {r.key} {'+'.join(r.fences) or 'none'}"
         named = [u for u in r.unverified if u.startswith(FENCE_KINDS)]  # "tmem_load: ..."
         if r.status != "covered" and ((module, site) not in FENCE_UNVERIFIED or named):
@@ -804,7 +805,7 @@ def test_kernel_ptx_and_reports(requires_blackwell, tmp_path, case):
         _check(tmp_path, getattr(mod, COMPILE[module]), op)
     unaudited = _unaudited(module, op)
     assert not unaudited, "\n".join(unaudited)
-    flagged = [r.describe() for r in op._ws_alias.results if r.status != "no hazard found"]
+    flagged = [r.describe() for r in op._ws_results.alias.results if r.status != "no hazard found"]
     assert not flagged, "\n".join(flagged)
 
 

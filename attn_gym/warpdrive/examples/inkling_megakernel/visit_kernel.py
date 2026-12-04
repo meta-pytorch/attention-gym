@@ -460,11 +460,11 @@ class InklingVisitKernel(AttentionHalf, MlpHalf, InklingKernel):
             w = self.gatemix(p, w, a, b, epoch, warp, lane)
         elif (op < ROUTER) & (gathered == 0):
             with self.trace_region("gather", payload=item):
-                self.gather(p, 0, self.streams, p.attn_norms, epoch, tid, warp, lane)
+                self.gather(p, epoch, tid, warp, lane, mlp=False)
             gathered = Int32(1)
         elif (op >= ROUTER) & (gathered < 2):
             with self.trace_region("gather", payload=item):
-                self.gather(p, MLP_GATE, 1, p.post_norm, epoch, tid, warp, lane)
+                self.gather(p, epoch, tid, warp, lane, mlp=True)
             gathered = Int32(2)
         return w, gathered
 
@@ -505,17 +505,18 @@ class InklingVisitKernel(AttentionHalf, MlpHalf, InklingKernel):
         )
 
     @cute.jit
-    def stream_value(self, p: VisitParams, s, i):
+    def stream_value(self, p: VisitParams, s, i, token=0):
         """Element ``i`` of gate ``s``'s input stream: the attention prologue's block residual
         for gates 0-2 (partial block h), the MLP prologue's for the MLP gate (partial block
         the residual, read again from its tagged words, complete once the prologue ran)."""
         query = self.gate_input(s)
         value = Float32(0.0)
         if s == MLP_GATE:
-            resid, _tag = unpack_tagged(load_words(p.resid, i, 1)[0])
-            value = self.mixed_state(p, query, p.num_blocks + p.boundary, resid, i)
+            resid, _tag = unpack_tagged(load_words(p.resid, token * self.hidden + i, 1)[0])
+            value = self.mixed_state(p, query, p.num_blocks + p.boundary, resid, i, token=token)
         else:
-            value = self.mixed_state(p, query, p.num_blocks, Float32(p.h[i]), i)
+            h = Float32(p.h[token * self.hidden + i])
+            value = self.mixed_state(p, query, p.num_blocks, h, i, token=token)
         return value
 
     # ----------------------------------------------------------------- kernel

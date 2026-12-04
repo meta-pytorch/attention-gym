@@ -9,6 +9,7 @@ BF16 pool must give the FP32 pool's output and round its state to nearest even o
 from __future__ import annotations
 
 import importlib
+import inspect
 
 import pytest
 import torch
@@ -200,10 +201,12 @@ def test_bf16_pool_replays_changed_routes_without_copying(
     original_storage = storage.clone()
     driver = importlib.import_module(f"attn_gym.linear._delta_rule.warpdrive.drivers.{variant}")
     run = driver.run_warmup_forward
+    signature = inspect.signature(run)
     launches = []
 
     def check_pool(*args, **kwargs):
-        state_in, state_out = kwargs["state_in"], kwargs["state_out"]
+        buffers = signature.bind(*args, **kwargs).arguments
+        state_in, state_out = buffers["state_in"], buffers["state_out"]
         assert state_in is state_out
         if state_in.dtype == torch.bfloat16:
             assert state_in.data_ptr() == pool.data_ptr()

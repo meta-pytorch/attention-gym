@@ -101,6 +101,7 @@ from attn_gym.warpdrive.protocol import (
     ProtocolError,
     RoleTrace,
     current_block,
+    parent_block,
     user_site,
 )
 from attn_gym.warpdrive.tracing import pop_if, push_if
@@ -1815,8 +1816,7 @@ class WorkCursor:
                     "iteration "
                     f"at {user_site()}; read the current item before advancing"
                 )
-            owner = block.owner
-            block = owner.operation.block if owner.name != "builtin.module" else None
+            block = parent_block(block, stop_at="builtin.module")
         return self._stream.mapping.unpack(self._words)
 
     def advance(self):

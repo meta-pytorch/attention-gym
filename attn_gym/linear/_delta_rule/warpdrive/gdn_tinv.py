@@ -17,7 +17,7 @@ Per chunk ``c`` of sequence ``b`` (tokens ``[c * 64, (c + 1) * 64)``, heads inde
     tile[i,j] = T[i, j] * beta[j]
 
 ``tinv[row, head]`` holds the tile of chunk ``c`` of sequence ``b`` at ``row = cu[b] // 64 + b +
-c``; the rows between one sequence's last chunk and the next base are padding (``tinv_rows``).
+c``; rows between a sequence's last chunk and the next base are padding (``chunk_series_rows``).
 K rows past a chunk's sequence end load as zeros (``ragged.RaggedTma``), as from
 upstream's per-sequence descriptors, and have zero beta, so the tile stores them as zero rows
 and columns.
@@ -80,7 +80,6 @@ from attn_gym.warpdrive import (
     role,
 )
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_strided_tensor
-from attn_gym.warpdrive.compat import LayoutEnum
 
 from .blockwise_inverse import (
     blockwise_8x8_to_16x16,
@@ -88,14 +87,15 @@ from .blockwise_inverse import (
     blockwise_32x32_to_64x64,
     invert_diagonal_8x8,
 )
+from .common import CUTE_DTYPES, IO_NAMES, TORCH_NAMES
+from .common import GDN_B_T as B_T
+from .gate_scan import log2_cumsum
 from .ptx import (
     f16x2_to_f32,
     fmul2,
     fp32_to_fp16,
     ldmatrix,
     opaque_f32_zero,
-    shfl_idx,
-    shfl_up,
     stmatrix,
     swizzle_xor_128b,
     tmem_load_16x256b_x8,
@@ -104,30 +104,23 @@ from .ragged import (
     RaggedTma,
     descriptor_at,
     fake_tma_slots,
-    make_ragged_tma,
+    flat_smem_tile,
+    make_ragged_tmas,
     new_tma_slots,
     ragged_load,
     sequence_descriptors,
-    slot_region,
+    smem_box,
+    swizzled_box,
+    tma_box_store,
     tma_slot_rows,
 )
 from .work_tables import check_packed_offsets, emit_chunk_rows
 
-B_T = 64
-RCP_LN2 = 1.4426950408889634  # 1 / ln 2: natural-log gates -> the kernel's log2 domain
 K_STAGES = 4
 ACC_STAGES = 4
 GATE_STAGES = 8  # 4 per compute instance
 TILE_STAGES = 4  # 2 per compute instance; one stage holds both members' tiles
 TILE_ELEMS = B_T * B_T
-
-_CUTE_DTYPES = {"fp16": cutlass.Float16, "bf16": cutlass.BFloat16, "fp32": cutlass.Float32}
-_BETA_DTYPES = {**IO_DTYPE_NAMES, torch.float32: "fp32"}
-
-
-def tinv_rows(total_tokens: int, num_seqs: int) -> int:
-    """Tile rows of the ``tinv`` buffer: one row per chunk plus one padding row per sequence."""
-    return total_tokens // B_T + num_seqs
 
 
 @dataclass(frozen=True)
@@ -178,6 +171,7 @@ def pair_members(params: TinvParams, t0, end):
 @cute.jit
 def tile_row(params: TinvParams, r):
     """``tinv`` row of row-table entry ``r``: ``batch_start // 64 + batch + chunk``."""
+    # Divide the start before fetching the remaining fields (the row table lives in GMEM).
     return params.rows[r, 2] // B_T + params.rows[r, 1] + params.rows[r, 0]
 
 
@@ -201,7 +195,7 @@ class GdnTinv(WarpSpecialized):
         self.beta_dtype = beta_dtype
         # Per-sequence chunk limits trim the row table (the summaries' selection).
         self.limit_chunks = limit_chunks
-        self.io_dtype = _CUTE_DTYPES[dtype_name]
+        self.io_dtype = CUTE_DTYPES[dtype_name]
         self.smem_plan = SmemPlan()
         k_buf = self.smem_plan.buffer("K", self.io_dtype, align=1024)
         kb_buf = self.smem_plan.buffer("KB", self.io_dtype, align=1024, overlaps=k_buf)
@@ -300,9 +294,7 @@ class GdnTinv(WarpSpecialized):
         """TMA one member's K tile, ``rows = (member smem address, token, valid, key head)``."""
         addr, token, valid, head_k = rows
         for kb in cutlass.range_constexpr(self.d_k // 64):
-            dst = cute.make_tensor(
-                self._smem_ptr(addr + kb * 2 * TILE_ELEMS * 2), params.box_layout
-            )
+            dst = smem_box(self.io_dtype, addr + kb * 2 * TILE_ELEMS * 2, params.box_layout)
             ragged_load(params.k_load, dst, token, valid, head_k, kb, bar, B_T, 64, desc)
 
     @role(warps=9, regs=96)
@@ -371,15 +363,7 @@ class GdnTinv(WarpSpecialized):
             for member in cutlass.range_constexpr(2):
                 valid, raw_g, raw_b = vals[member]
                 g = [raw_g[i].to(Float32) if valid[i] else zero for i in range(2)]
-                rcp_ln2 = opaque_f32_zero() + Float32(RCP_LN2)
-                g[0], g[1] = fmul2(g[0], g[1], rcp_ln2, rcp_ln2)
-                # 64-token cumsum: warp scan per 32-token column, then the carry.
-                for offset in [1, 2, 4, 8, 16]:
-                    for col in cutlass.range_constexpr(2):
-                        n = shfl_up(g[col], offset)
-                        if lane >= offset:
-                            g[col] = g[col] + n
-                g[1] += shfl_idx(g[0], 31)
+                g = log2_cumsum(g[0], g[1], lane)
                 live = cutlass.Boolean(True) if member == 0 else have_m1
                 if live:
                     for i in cutlass.range_constexpr(2):
@@ -501,9 +485,9 @@ class GdnTinv(WarpSpecialized):
         # ---- pair inverse: warps 0-1 own member 0, warps 2-3 member 1 ----------
         inv_tile = tile1 if (have_m1 and warp >= 2) else tile0
         do_inv = have_m1 or warp < 2
-        t0 = self._flat(tile0)
-        t1 = self._flat(tile1)
-        ti = self._flat(inv_tile)
+        t0 = flat_smem_tile(self.io_dtype, tile0, B_T)
+        t1 = flat_smem_tile(self.io_dtype, tile1, B_T)
+        ti = flat_smem_tile(self.io_dtype, inv_tile, B_T)
         barrier.sync(aligned=True)
         if do_inv:
             invert_diagonal_8x8(ti, (inverse_local_warp * 32 + lane) // 8, tid, B_T, dtype)
@@ -543,16 +527,6 @@ class GdnTinv(WarpSpecialized):
         th.commit()
         return acc, gate, tile
 
-    @cute.jit
-    def _smem_ptr(self, addr):
-        """16-bit SMEM pointer at 1024-byte aligned 32-bit shared address ``addr``."""
-        return cute.make_ptr(self.io_dtype, addr, cute.AddressSpace.smem, assumed_align=1024)
-
-    @cute.jit
-    def _flat(self, addr):
-        """Flat 16-bit SMEM tensor over one tile at 32-bit shared address ``addr``."""
-        return cute.make_tensor(self._smem_ptr(addr), cute.make_layout(TILE_ELEMS))
-
     @role(warps=10, regs=96)
     @cute.jit
     def store(self, params: TinvParams, *, tile: Consumer, work: WorkCursor):
@@ -577,20 +551,13 @@ class GdnTinv(WarpSpecialized):
                 if live:
                     r = r0 if member == 0 else r1
                     head = h0 if member == 0 else h1
-                    src = cute.make_tensor(
-                        self._smem_ptr(stage + member * TILE_ELEMS * 2), params.box_layout
+                    src = smem_box(
+                        self.io_dtype, stage + member * TILE_ELEMS * 2, params.box_layout
                     )
                     dst = cute.local_tile(
                         params.mTinv[None, None, head, tile_row(params, r)], (B_T, B_T), (0, 0)
                     )
-                    tSs, tSg = cpasync.tma_partition(
-                        params.tma_tinv,
-                        0,
-                        cute.make_layout(1),
-                        cute.group_modes(src, 0, 2),
-                        cute.group_modes(dst, 0, 2),
-                    )
-                    cute.copy(params.tma_tinv, tSs, tSg)
+                    tma_box_store(params.tma_tinv, src, dst)
             bulk_commit_group()
             bulk_wait_group(0, read=True)
         return tile
@@ -698,26 +665,23 @@ class GdnTinv(WarpSpecialized):
         )
         k_layout = sm100_utils.make_smem_layout_a(tiled_mma, tile, io, K_STAGES)
         kb_layout = sm100_utils.make_smem_layout_b(tiled_mma, tile, io, K_STAGES)
-        box = sm100_utils.make_smem_layout_epi(io, LayoutEnum.ROW_MAJOR, (B_T, 64), 1)
-        box_layout = cute.select(box, mode=[0, 1])
+        box_layout = swizzled_box(io, B_T, 64)
         tile_layout = cute.make_layout((2 * TILE_ELEMS, TILE_STAGES))
-        # (token, d_k, key head) and (i, j, head, row) TMA views.
-        mK = cute.make_tensor(k.iterator, cute.select(k.layout, mode=[0, 2, 1]))
+        # (i, j, head, row) T view.
         mTinv = cute.make_tensor(tinv.iterator, cute.select(tinv.layout, mode=[2, 3, 1, 0]))
-        k_load = make_ragged_tma(
+        (k_load,) = make_ragged_tmas(
             cpasync.CopyBulkTensorTileG2SOp(tcgen05.CtaGroup.ONE),
-            mK,
+            (k,),
             box_layout,
-            B_T,
-            64,
-            slot_region(tma_slots, 0, B_T, heads),
+            tma_slots,
+            heads,
         )
         tma_tinv, mTinv_t = cpasync.make_tiled_tma_atom(
             cpasync.CopyBulkTensorTileS2GOp(), mTinv, box_layout, (B_T, B_T)
         )
         if cutlass.const_expr(emit_row_table):
-            emit_rows(cu_seqlens, Int32(k.shape[0]), rows, row_count, chunk_limits).launch(
-                grid=(1, 1, 1), block=(32, 1, 1), stream=stream
+            EmitRows(checked=self.checked)(
+                cu_seqlens, Int32(k.shape[0]), rows, row_count, chunk_limits, stream
             )
         # One CTA per SM, each owning a contiguous block of the (device-counted) tiles.
         units = cutlass.max(cutlass.min(max_ctas, Int32(tinv.shape[0]) * heads), 1)
@@ -743,27 +707,45 @@ class GdnTinv(WarpSpecialized):
         ).launch(**self.launch_config(bound), stream=stream)
 
 
-@cute.kernel
-def emit_rows(
-    cu_seqlens: cute.Tensor,
-    tokens: Int32,
-    rows: cute.Tensor,
-    row_count: cute.Tensor,
-    chunk_limits: cute.Tensor | None,
-):
-    """One warp: check ``cu_seqlens`` against ``tokens``, then the row table of 64-token chunks
-    (``work_tables.emit_chunk_rows``), capped by ``chunk_limits`` when given."""
-    lane = Int32(cute.arch.thread_idx()[0])
-    check_packed_offsets(cu_seqlens, tokens, lane, 32)
-    emit_chunk_rows(B_T, cu_seqlens, rows, row_count, lane, chunk_limits)
+@dataclass(frozen=True)
+class EmitRowsParams:
+    cu_seqlens: cute.Tensor
+    tokens: Int32
+    rows: cute.Tensor
+    row_count: cute.Tensor
+    chunk_limits: cute.Tensor | None
 
 
-def bundle_hook(io_dtype, d_k: int, num_sm: int, log_gate: bool) -> tuple[GdnTinv, int]:
+class EmitRows(WarpSpecialized):
+    """One warp checks the packed offsets, then emits the whole table of 64-token chunks."""
+
+    @role(warps=0)
+    @cute.jit
+    def emit(self, params: EmitRowsParams, me: Local):
+        lane = me.tid
+        check_packed_offsets(params.cu_seqlens, params.tokens, lane, me.threads)
+        emit_chunk_rows(
+            B_T, params.cu_seqlens, params.rows, params.row_count, lane, params.chunk_limits
+        )
+
+    @cute.kernel
+    def kernel(self, params: EmitRowsParams):
+        self.begin_roles()
+        self.run_roles(params)
+
+    @cute.jit
+    def __call__(self, cu_seqlens, tokens, rows, row_count, chunk_limits, stream):
+        params = EmitRowsParams(cu_seqlens, tokens, rows, row_count, chunk_limits)
+        config = self.launch_config(grid=(1, 1, 1))
+        del config["cluster"]  # Keep the single-CTA launch without a cluster attribute.
+        self.kernel.set_name_prefix("wd_gdn_emit_rows")
+        self.kernel(params).launch(**config, stream=stream)
+
+
+def bundle_hook(io_dtype, d_k: int, num_sm: int) -> tuple[GdnTinv, int]:
     """``(op, num_sm)`` constexpr for launch bundles that run the T pass inside their own
     ``@cute.jit`` host: ``op.launch(..., Int32(num_sm), stream, emit_row_table=...)``."""
-    if not log_gate:
-        raise ValueError("the GDN T pass takes natural-log gates")
-    name = {cutlass.Float16: "fp16", cutlass.BFloat16: "bf16"}[io_dtype]
+    name = IO_NAMES[io_dtype]
     return GdnTinv(name, d_k), num_sm
 
 
@@ -776,7 +758,7 @@ def compile_gdn_tinv(op: GdnTinv):
     k = make_fake_strided_tensor(io, (tokens, key_heads, op.d_k), stride_divisibility=8)
     gate = make_fake_strided_tensor(Float32, (tokens, heads), contiguous_dim=None)
     beta = make_fake_strided_tensor(
-        _CUTE_DTYPES[standalone_dtype(op, "beta_dtype")], (tokens, heads), contiguous_dim=None
+        CUTE_DTYPES[standalone_dtype(op, "beta_dtype")], (tokens, heads), contiguous_dim=None
     )
     i32 = cutlass.Int32
     return compile_tvm_ffi(
@@ -816,7 +798,7 @@ def gdn_tinv(
     are left unwritten."""
     if k.dtype not in IO_DTYPE_NAMES or tinv.dtype != k.dtype:
         raise TypeError(f"k and tinv must share a 16-bit dtype, got {k.dtype}/{tinv.dtype}")
-    if gate.dtype != torch.float32 or beta.dtype not in _BETA_DTYPES:
+    if gate.dtype != torch.float32 or beta.dtype not in TORCH_NAMES:
         raise TypeError(f"gate must be fp32 and beta fp32/16-bit, got {gate.dtype}/{beta.dtype}")
     heads = gate.shape[1]
     if heads % k.shape[1] or tinv.shape[1:] != (heads, B_T, B_T):
@@ -828,7 +810,7 @@ def gdn_tinv(
     op = GdnTinv.get_or_build(
         IO_DTYPE_NAMES[k.dtype],
         k.shape[-1],
-        beta_dtype=_BETA_DTYPES[beta.dtype],
+        beta_dtype=TORCH_NAMES[beta.dtype],
         limit_chunks=chunk_limits is not None,
     )
     fn = compile_gdn_tinv(op)

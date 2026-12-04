@@ -12,9 +12,9 @@ pytest.importorskip("cutlass.cute", reason="the warpdrive backend requires CuTeD
 import cutlass
 
 from attn_gym.linear._delta_rule.warpdrive import (
+    common,
     contract,
     gdn_bprop,
-    gdn_bprop_summary,
     gdn_recompute,
     gdn_summary,
     gdn_tinv,
@@ -34,9 +34,8 @@ def reached_compiler(*args, **kwargs):
     raise RuntimeError("reached the compiler")
 
 
-# The builders select warm launches through these jit_cache lookups before compiling.
+# The builders select warm launches through jit_cache.by_args before compiling.
 reached_compiler.by_args = reached_compiler
-reached_compiler.by_static_key = reached_compiler
 
 
 def test_dtype_names_are_exact():
@@ -49,6 +48,21 @@ def test_dtype_names_are_exact():
     assert contract.dtype_name(torch.int64) == "int64"
     assert contract.dtype_name(cutlass.Float32) == "float32"
     assert contract.op_dtype_name(cutlass.BFloat16) == "bf16"
+
+
+@pytest.mark.parametrize(
+    ("chunk", "route_dstate"), [(common.GDN_B_T, False), (common.KDA_B_T, True)]
+)
+def test_standalone_work_oracle_routes_tiled_heads(chunk, route_dstate):
+    offsets = torch.tensor([0, 1, 1, chunk + 2], dtype=torch.int32)
+    items, count = common.uncut_work_items(offsets, 1, 2, b_t=chunk, dstate_dst=route_dstate)
+    assert count.tolist() == [4]
+    # Sequence 2 spans two chunks, sequence 1 is empty, and each sequence owns two tile heads.
+    assert items.tolist() == [
+        [seq, head, 0, chunks, 0, chunks, start, end, seq, seq if route_dstate else -1]
+        for seq, chunks, start, end in [(2, 2, 1, chunk + 2), (0, 1, 0, 1)]
+        for head in (0, 1)
+    ]
 
 
 @needs_cuda
@@ -81,25 +95,17 @@ def test_split_table_rejects_invalid_launch_geometry(monkeypatch, invalid):
     "build",
     [
         lambda: gdn_recompute.bundle_hook(cutlass.BFloat16, 96, 96, False, 148),
-        lambda: gdn_summary.bundle_hook(cutlass.BFloat16, cutlass.Float32, 96, 128, True),
-        lambda: gdn_summary.bundle_hook(cutlass.BFloat16, cutlass.Float32, 128, 128, False),
-        lambda: gdn_bprop_summary.bundle_hook(cutlass.BFloat16, 128, 128, False),
-        lambda: gdn_tinv.bundle_hook(cutlass.BFloat16, 96, 148, True),
-        lambda: gdn_tinv.bundle_hook(cutlass.BFloat16, 128, 148, False),
-        lambda: gdn_bprop.bundle_hook(cutlass.BFloat16, 64, 128, True, True, True, True, 148),
-        lambda: gdn_bprop.bundle_hook(cutlass.BFloat16, 96, 96, True, True, True, True, 148),
-        lambda: gdn_bprop.bundle_hook(cutlass.BFloat16, 128, 128, True, True, True, False, 148),
+        lambda: gdn_summary.bundle_hook(cutlass.BFloat16, cutlass.Float32, 96, 128),
+        lambda: gdn_tinv.bundle_hook(cutlass.BFloat16, 96, 148),
+        lambda: gdn_bprop.bundle_hook(cutlass.BFloat16, 64, 128, True, True, True, 148),
+        lambda: gdn_bprop.bundle_hook(cutlass.BFloat16, 96, 96, True, True, True, 148),
     ],
     ids=[
         "recompute-d_k",
         "summary-d_k",
-        "summary-linear-gate",
-        "bprop_summary-linear-gate",
         "tinv-d_k",
-        "tinv-linear-gate",
         "bprop-unequal-dims",
         "bprop-d_k",
-        "bprop-linear-gate",
     ],
 )
 def test_gdn_ops_reject_unsupported_geometry(build):
@@ -126,7 +132,9 @@ def run_gdn_backward(tokens):
 
 
 @needs_cuda
-@pytest.mark.parametrize("invalid", [None, "n_tiles", "checkpoint_rows", "work_fields", "dq"])
+@pytest.mark.parametrize(
+    "invalid", [None, "n_tiles", "checkpoint_rows", "work_fields", "slot_width", "dq"]
+)
 def test_gdn_warmup_backward_rejects_invalid_plan_buffers(monkeypatch, invalid):
     """The real uncut plan reaches the compiler; corrupting one of its buffers fails before
     compiling."""
@@ -141,6 +149,9 @@ def test_gdn_warmup_backward_rejects_invalid_plan_buffers(monkeypatch, invalid):
             kwargs["checkpoints"] = kwargs["checkpoints"][:1]
         elif invalid == "work_fields":
             kwargs["work_items"] = kwargs["work_items"][:, :8]
+        elif invalid == "slot_width":
+            slots = kwargs["tma_slots"]
+            kwargs["tma_slots"] = slots.reshape(-1, slots.shape[1] // 2)
         elif invalid == "dq":
             kwargs["dq"] = misaligned(kwargs["dq"])
         return build(**kwargs)

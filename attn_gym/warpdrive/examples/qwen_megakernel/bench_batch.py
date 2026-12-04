@@ -30,7 +30,7 @@ from attn_gym.warpdrive.examples.qwen_megakernel.ref import load_qwen3_weights, 
 def time_runner(runner, caches, iters: int) -> float:
     def step():
         runner.launch(*caches)
-        return runner.all_logits
+        return runner.logits
 
     return time_step(step, cuda_graph=True, iters=iters, settle_seconds=0.2).median_us
 

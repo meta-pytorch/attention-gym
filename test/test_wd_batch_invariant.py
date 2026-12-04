@@ -306,7 +306,7 @@ OPS = [
 @pytest.mark.parametrize(("family", "name"), [pytest.param(*op, id="-".join(op)) for op in OPS])
 def test_pre_option_op_calls_bind_as_before(family: str, name: str) -> None:
     """An old positional call matches an explicit False. Both flag values pass opcheck."""
-    op = getattr(torch.ops.attn_gym, f"{family}_chunk_cudnn_packed_{name}").default
+    op = getattr(torch.ops.attn_gym, f"{family}_chunk_warpdrive_packed_{name}").default
 
     def results(*extra):
         args = _op_args(family, name, torch.bfloat16)
@@ -331,7 +331,7 @@ SPLIT_ARGS = {("kda", "fwd"): 6, ("kda", "local_bwd"): 7, ("gdn", "fwd"): 6, ("g
 )
 def test_ops_reject_split_with_batch_invariant(family: str, name: str) -> None:
     """Reject split and batch-invariant together, even when bypassing public option validation."""
-    op = getattr(torch.ops.attn_gym, f"{family}_chunk_cudnn_packed_{name}").default
+    op = getattr(torch.ops.attn_gym, f"{family}_chunk_warpdrive_packed_{name}").default
     args = list(_op_args(family, name, torch.bfloat16))
     args[SPLIT_ARGS[family, name]] = True
     with pytest.raises(ValueError, match="batch_invariant excludes the split schedules"):

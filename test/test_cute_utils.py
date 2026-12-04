@@ -5,8 +5,23 @@ from __future__ import annotations
 import pytest
 import torch
 
-from attn_gym._backends.cute.utils import layout_overlaps, tensor_supports_contiguous_dim
+from attn_gym._backends.cute.utils import (
+    align_tensor_base,
+    cute_dtype,
+    tensor_supports_contiguous_dim,
+)
+from attn_gym._backends.layout import layout_overlaps
 from attn_gym.warpdrive.cache import make_fake_strided_tensor
+
+
+@pytest.mark.parametrize(
+    ("dtype", "name"), [(torch.float16, "fp16"), (torch.bfloat16, "bf16"), (torch.float32, "fp32")]
+)
+def test_cute_dtype_names_identify_the_same_storage_type(dtype, name):
+    expected = cute_dtype(dtype)
+    assert expected.name == name
+    for spelling in (name, str(dtype).removeprefix("torch."), expected.cute_type):
+        assert cute_dtype(spelling) == expected
 
 
 def test_tensor_supports_contiguous_dim_tracks_slice_alignment():
@@ -26,6 +41,16 @@ def test_tensor_supports_contiguous_dim_tracks_slice_alignment():
 
     last_dim_strided = torch.empty(2, 3, 256)[..., ::2]
     assert not tensor_supports_contiguous_dim(last_dim_strided, alignment_bytes=4)
+
+
+def test_align_tensor_base_only_copies_a_misaligned_origin():
+    storage = torch.arange(30, dtype=torch.int32)
+    aligned = storage[:25].view(5, 5)[:, :3]
+    assert align_tensor_base(aligned) is aligned  # outer stride is 20 bytes
+    shifted = storage[1:]
+    copied = align_tensor_base(shifted)
+    assert copied.data_ptr() % 16 == 0
+    torch.testing.assert_close(copied, shifted)
 
 
 def test_make_fake_strided_tensor_keeps_only_one_static_stride():

@@ -286,7 +286,9 @@ def _placement(cluster, cta: str) -> tuple[str, str]:
     return "rank 0", "runs on cluster rank 0 only"
 
 
-def _chip_badges(names: list[str], kernel, ch) -> list[tuple[str, str]]:
+def _chip_badges(
+    names: list[str], kernel, ch, override_differs: bool | None
+) -> list[tuple[str, str]]:
     cluster = kernel.cluster
     badges = []
     if ch.scope.pair:
@@ -300,17 +302,16 @@ def _chip_badges(names: list[str], kernel, ch) -> list[tuple[str, str]]:
         badges.append((f"rr\u00d7{turns}", "plain"))
     if ch.commit_fence or ch.release_fence:
         badges.append(("fence", "plain"))
-    overrides = _overrides(ch, cluster)
-    if overrides:
-        differs = any("differs" in o for o in overrides)
-        badges.append(("override", "warn" if differs else "plain"))
+    if override_differs is not None:
+        badges.append(("override", "warn" if override_differs else "plain"))
     if ch.external is not None:
         badges.append(("raw " + ch.external, "warn"))
-    reports = [kernel._ws_tma[n] for n in names if n in kernel._ws_tma]
-    if reports:
-        unverified = any(r.unverified for r in reports)
+    results = kernel._ws_results
+    verdicts = [results.tma[n].verdict for n in names if n in results.tma]
+    if verdicts:
+        unverified = "unverified" in verdicts
         badges.append(("tma ?" if unverified else "tma \u2713", "warn" if unverified else "ok"))
-    if any(n in kernel._ws_ownership for n in names):
+    if any(n in results.ownership for n in names):
         badges.append(("epochs", "plain"))
     return badges
 
@@ -322,7 +323,9 @@ def _chip_box(cid: str, names: list[str], lines, kernel) -> _Box:
     label = ", ".join(names)
     kind = ("slots" if ch.fixed else "ring") + (" each" if len(names) > 1 else "")
     ticks_w = ch.n * 9
-    badges = _chip_badges(names, kernel, ch)
+    overrides = _overrides(ch, kernel.cluster)
+    override_differs = any(row.differs for row in overrides) if overrides else None
+    badges = _chip_badges(names, kernel, ch, override_differs)
     badges_w = sum(_tw(t, 8.5) + 11 for t, _ in badges)
     pad = 7  # keeps the text clear of the rounded ends
     w = max(_tw(label, 11) + 16, ticks_w + _tw(kind, 9.5) + 22, badges_w + 12, 56) + 2 * pad
@@ -348,13 +351,13 @@ def _chip_box(cid: str, names: list[str], lines, kernel) -> _Box:
     details = {
         "title": label,
         "lines": list(lines),
-        "guide": _chip_guide(ch, kernel.cluster, len(names) > 1),
+        "guide": _chip_guide(ch, len(names) > 1, override_differs),
         "handshake": handshake,
     }
     return _Box(cid, "chip", w, h, "".join(parts), details, chan=ch)
 
 
-def _chip_guide(ch, cluster, grouped: bool) -> dict[str, str]:
+def _chip_guide(ch, grouped: bool, override_differs: bool | None) -> dict[str, str]:
     """The inspector's sentences: what the channel is and what completes each barrier."""
     stage = f"{ch.n} independently addressed slots" if ch.fixed else f"{ch.n}-stage ring"
     guide = {"Channel": stage + " per channel" * grouped}
@@ -381,7 +384,7 @@ def _chip_guide(ch, cluster, grouped: bool) -> dict[str, str]:
         guide["Before release"] = " ".join(_FENCE_REASON[f] for f in ch.release_fence)
         if ch.per_role and Umma in ch.consumer.values():
             guide["Before release"] += " Thread roles only: UMMA readers emit no fence."
-    if any("differs" in entry for entry in _overrides(ch, cluster)):
+    if override_differs:
         guide["Review the override"] = "Non-default ordering or counts. Check the role body."
     return guide
 

@@ -7,10 +7,10 @@
 """Staged GDN around the affine state boundary; see ``attn_gym.linear.kda.stages``.
 
 The gated delta rule is KDA with one scalar decay per head instead of a per-channel vector, so
-the fused summaries reuse the per-channel summary kernels with the gate broadcast across
-channels. ``kernel_options={"backend": "warpdrive"}`` runs the local pass and the summaries with
-warpdrive's GDN kernels instead. The handles follow the same protocol as the KDA stages and plug
-into ``attn_gym.linear.context_parallel`` unchanged.
+the fused summary kernels broadcast its scalar decay across key channels on chip.
+``kernel_options={"backend": "warpdrive"}`` runs the local pass and the summaries with warpdrive's
+GDN kernels instead. The handles follow the same protocol as the KDA stages and plug into
+``attn_gym.linear.context_parallel`` unchanged.
 """
 
 from __future__ import annotations
@@ -36,10 +36,7 @@ from attn_gym.linear._delta_rule.validation import (
     resolve_chunk_backend,
     resolve_chunk_kernel_options,
 )
-from attn_gym.linear.gdn.bwd.triton.chunk_gdn_bwd_recompute import (
-    chunk_gdn_recompute_aqk_dense,
-    chunk_gdn_recompute_aqk_packed,
-)
+from attn_gym.linear.gdn.bwd.triton.chunk_gdn_bwd_recompute import chunk_gdn_recompute_aqk
 from attn_gym.linear.gdn.impl.chunk import (
     ChunkGDNBwdPrepared,
     ChunkGDNFactors,
@@ -66,15 +63,6 @@ if TYPE_CHECKING:
         BackwardPieces,
         ForwardPieces,
     )
-
-
-def _vector_gate(cumulative_gate: torch.Tensor, key_dim: int) -> torch.Tensor:
-    """Broadcast the per-head scalar gate to the per-channel layout the summary kernels read.
-
-    Perf: this materializes an FP32 ``[1, T, H, K]`` temporary per summary call (512 MiB at 32k
-    tokens and 32 heads). A scalar-gate specialization of the summary kernels would remove it.
-    """
-    return cumulative_gate.unsqueeze(-1).expand(*cumulative_gate.shape, key_dim).contiguous()
 
 
 class ChunkGDNSaved(NamedTuple):
@@ -142,12 +130,11 @@ class ChunkGDNPrepared:
 
         See ``attn_gym.linear.kda.stages.ChunkKDAPrepared.state_summaries`` for the contract.
         """
-        saved = self.saved
         return build_state_summaries(
             self.factors.kg,
             self.factors.w,
             self.factors.u,
-            _vector_gate(saved.cumulative_gate, saved.q.shape[-1]),
+            self.saved.cumulative_gate,
             bounds,
         )
 
@@ -160,7 +147,7 @@ class ChunkGDNPrepared:
         """Finish the local forward from one FP32 ``[N, HV, V, K]`` entry state per sequence."""
         saved = self.saved
         if initial_state is None:
-            initial_state = zero_state(saved.q, saved.v, self.metadata)
+            initial_state = zero_state(saved.q, saved.v, saved.cu_seqlens)
         else:
             initial_state = normalize_compact_tensor(initial_state.float())
             reject_int64_offsets(initial_state)
@@ -346,11 +333,7 @@ class ChunkGDNBackward:
         """Intra-chunk Q/K factor for the reverse summary; the scalar backward does not otherwise
         materialize it, so it is computed once on first use."""
         saved = self.saved
-        if self.metadata is None:
-            return chunk_gdn_recompute_aqk_dense(
-                saved.q, saved.k, saved.cumulative_gate, self.scale
-            )
-        return chunk_gdn_recompute_aqk_packed(
+        return chunk_gdn_recompute_aqk(
             saved.q, saved.k, saved.cumulative_gate, self.scale, self.metadata
         )
 
@@ -360,13 +343,14 @@ class ChunkGDNBackward:
         See ``attn_gym.linear.kda.stages.ChunkKDABackward.state_grad_summaries``.
         """
         saved = self.saved
+        assert self.prepared.qg is not None
         return build_state_grad_summaries(
             self.prepared.qg,
             self.prepared.kg,
             self.prepared.w,
             self.d_output,
             self.aqk,
-            _vector_gate(saved.cumulative_gate, saved.q.shape[-1]),
+            saved.cumulative_gate,
             self.scale,
             bounds,
         )
@@ -557,6 +541,7 @@ def chunk_gdn_prepare_backward(
         saved.inverse,
         initial_state,
         metadata,
+        store_qg=True,
         autotune=should_autotune(autotune),
     )
     return ChunkGDNBackward(saved, d_output, initial_state, metadata, prepared, scale, autotune)

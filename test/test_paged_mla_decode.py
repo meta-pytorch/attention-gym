@@ -119,43 +119,28 @@ def test_rejects_mismatched_metadata():
         dtype=torch.float32,
         device="cpu",
     )
-    with pytest.raises(ValueError, match="cu_seqlens_q"):
-        paged_mla_decode(
-            **{**inputs, "cu_seqlens_q": inputs["cu_seqlens_q"][:-1]},
-            max_seqlen_q=1,
-            scale=1.0,
-            impl="reference",
-        )
+    decode = functools.partial(
+        paged_mla_decode, **inputs, max_seqlen_q=1, scale=1.0, impl="reference"
+    )
+    with pytest.raises(ValueError, match=r"cu_seqlens_q must have shape .*got \[2\] and \[2\]"):
+        decode(cu_seqlens_q=inputs["cu_seqlens_q"][:-1])
+    with pytest.raises(ValueError, match=r"block_table must have shape .*got \[\]"):
+        decode(block_table=inputs["block_table"][0, 0])
+    with pytest.raises(ValueError, match=r"block_table must be on q_latent\.device"):
+        decode(block_table=inputs["block_table"].to("meta"))
     with pytest.raises(TypeError, match="block_table must be int32"):
-        paged_mla_decode(
-            **{**inputs, "block_table": inputs["block_table"].long()},
-            max_seqlen_q=1,
-            scale=1.0,
-            impl="reference",
-        )
+        decode(block_table=inputs["block_table"].long())
     with pytest.raises(ValueError, match="latent_cache must have a contiguous last dimension"):
-        paged_mla_decode(
-            **{**inputs, "latent_cache": inputs["latent_cache"].transpose(1, 2).contiguous().mT},
-            max_seqlen_q=1,
-            scale=1.0,
-            impl="reference",
-        )
+        decode(latent_cache=inputs["latent_cache"].transpose(1, 2).contiguous().mT)
     with pytest.raises(ValueError, match="seqused_k must be contiguous"):
-        paged_mla_decode(
-            **{**inputs, "seqused_k": inputs["seqused_k"].repeat_interleave(2)[::2]},
-            max_seqlen_q=1,
-            scale=1.0,
-            impl="reference",
-        )
+        decode(seqused_k=inputs["seqused_k"].repeat_interleave(2)[::2])
     with pytest.raises(ValueError, match="scale"):
-        paged_mla_decode(**inputs, max_seqlen_q=1, scale=0.0, impl="reference")
+        decode(scale=0.0)
     with pytest.raises(ValueError, match="requires CUDA tensors"):
-        paged_mla_decode(**inputs, max_seqlen_q=1, scale=1.0)
+        decode(impl="fused")
     for max_seqlen_k in (0, -1, 1.5, True, torch.tensor(3)):
         with pytest.raises(ValueError, match="max_seqlen_k must be None or a positive"):
-            paged_mla_decode(
-                **inputs, max_seqlen_q=1, max_seqlen_k=max_seqlen_k, scale=1.0, impl="reference"
-            )
+            decode(max_seqlen_k=max_seqlen_k)
 
 
 def test_autotune_buckets_workloads_at_power_of_two_edges():

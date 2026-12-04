@@ -23,12 +23,13 @@ import triton
 import triton.language as tl
 from triton.tools.tensor_descriptor import TensorDescriptor
 
-from attn_gym._backends.cute.utils import get_device_properties
+from attn_gym._backends.arch import device_runs_sm100_kernels, get_device_properties
 from attn_gym._backends.triton.utils import (
     can_use_tensor_descriptor,
     ptr_offset,
     requires_int64_offsets,
 )
+from attn_gym.linear._delta_rule.paged_state import PagedState
 from attn_gym.linear._delta_rule.state_checkpoints import (
     checkpoint_writes,
     state_checkpoint_op_args,
@@ -38,7 +39,6 @@ from attn_gym.linear._delta_rule.state_checkpoints import (
 from attn_gym.linear._delta_rule.triton.chunk_scheduler import (
     GridScheduler,
     RaggedChunkMetadata,
-    ScheduleKind,
     ScheduleRequest,
     load_ragged_sequence_extent,
     load_ragged_sequence_work,
@@ -52,7 +52,7 @@ from attn_gym.linear._delta_rule.validation import validate_paged_state
 from attn_gym.linear.kda.ops import delta_h_op as _delta_h_op
 from attn_gym.linear.kda.ops import delta_h_paged_op as _delta_h_paged_op
 from attn_gym.linear.kda.ops import delta_h_with_state_op as _delta_h_with_state_op
-from attn_gym.linear.kda.utils import exp2, is_sm100_kda_target
+from attn_gym.linear.kda.utils import exp2
 from attn_gym.linear.types import StateCheckpoints
 
 
@@ -459,10 +459,10 @@ def _persistent_sequence_workers(
 ) -> int:
     """Return the sequence-head workers for the selected recurrence schedule."""
     num_sequences = metadata.cu_seqlens.shape[0] - 1
-    resolved = GridScheduler(metadata, ctas_per_sm=1).resolve_sequences(
+    workers = GridScheduler(metadata, ctas_per_sm=1).resolve_sequences(
         schedule, heads * value_tiles, device
     )
-    if resolved.kind is ScheduleKind.STATIC:
+    if workers is None:
         return 0
     # Longer capacity-average recurrences favor the fully warp-specialized grid;
     # explicit PERSISTENT remains available for targeted tuning experiments.
@@ -472,7 +472,7 @@ def _persistent_sequence_workers(
         or tokens > num_sequences * _AUTO_PERSISTENT_MAX_AVERAGE_TOKENS
     ):
         return 0
-    return max(1, resolved.workers // value_tiles)
+    return max(1, workers // value_tiles)
 
 
 def _delta_h_launch(
@@ -513,7 +513,7 @@ def _delta_h_launch(
     # SM120 also uses ordinary pipelining because this schedule is SM100-specific.
     use_16bit_config = k.element_size() == 2
     use_warp_specialization = (
-        use_16bit_config and key_dim == value_dim == 128 and is_sm100_kda_target(k.device)
+        use_16bit_config and key_dim == value_dim == 128 and device_runs_sm100_kernels(k.device)
     )
     # Two D64 value tiles improve occupancy for recurrent sequences, but duplicate setup and
     # descriptor traffic when nearly every packed sequence contains only one or two chunks.
@@ -737,8 +737,49 @@ def chunk_gated_delta_rule_fwd_h(
     scalar decay per head (GDN). Launch configurations are chosen heuristically, not tuned.
     ``fastmath`` selects the decay ``exp2``.
     """
-    if state_checkpoints is not None and state_indices is None:
-        raise ValueError("state_checkpoints requires paged state_indices")
+    if state_indices is not None:
+        if initial_state is None:
+            raise ValueError("state_indices requires initial_state as the paged state pool")
+        state = validate_paged_state(
+            k,
+            u,
+            initial_state,
+            None if metadata is None else metadata.cu_seqlens,
+            state_indices,
+            has_initial_state,
+        )
+    else:
+        if has_initial_state is not None:
+            raise ValueError("has_initial_state requires state_indices")
+        state = initial_state
+    return _run_chunk_recurrence(
+        k,
+        w,
+        u,
+        gk,
+        state,
+        metadata,
+        chunk_size=chunk_size,
+        output_final_state=output_final_state,
+        fastmath=fastmath,
+        state_checkpoints=state_checkpoints,
+    )
+
+
+def _run_chunk_recurrence(
+    k: torch.Tensor,
+    w: torch.Tensor,
+    u: torch.Tensor,
+    gk: torch.Tensor,
+    initial_state: torch.Tensor | PagedState | None,
+    metadata: RaggedChunkMetadata | None,
+    *,
+    chunk_size: int,
+    output_final_state: bool,
+    fastmath: bool,
+    state_checkpoints: StateCheckpoints | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Run a recurrence whose caller has already validated any paged state."""
     batch, tokens, heads, key_dim = k.shape
     value_dim = u.shape[-1]
     if metadata is None:
@@ -782,14 +823,11 @@ def chunk_gated_delta_rule_fwd_h(
         raise ValueError("the inter-chunk state recurrence requires CUDA capability 8.0 or newer")
     state_batch = batch if cu_seqlens is None else cu_seqlens.shape[0] - 1
     expected_state_shape = (state_batch, heads, value_dim, key_dim)
-    if state_indices is not None:
-        if initial_state is None:
-            raise ValueError("state_indices requires initial_state as the paged state pool")
+    if isinstance(initial_state, PagedState):
         if output_final_state:
             raise ValueError("paged state is advanced in place; drop output_final_state")
-        validate_paged_state(k, u, initial_state, cu_seqlens, state_indices, has_initial_state)
-    elif has_initial_state is not None:
-        raise ValueError("has_initial_state requires state_indices")
+    elif state_checkpoints is not None:
+        raise ValueError("state_checkpoints requires paged state_indices")
     elif initial_state is not None:
         if initial_state.shape != expected_state_shape:
             raise ValueError(
@@ -807,7 +845,7 @@ def chunk_gated_delta_rule_fwd_h(
         if output_final_state:
             final_state = (
                 initial_state.float().clone()
-                if initial_state is not None
+                if isinstance(initial_state, torch.Tensor)
                 else torch.zeros(expected_state_shape, dtype=torch.float32, device=k.device)
             )
         return h, u.new_empty(u.shape), final_state
@@ -818,16 +856,15 @@ def chunk_gated_delta_rule_fwd_h(
             "last-dimension-contiguous k, w, and u"
         )
 
-    if state_indices is not None:
-        assert initial_state is not None
+    if isinstance(initial_state, PagedState):
         h, v_new = _delta_h_paged_op(
             k,
             w,
             u,
             gk,
-            initial_state,
-            state_indices,
-            has_initial_state,
+            initial_state.cache,
+            initial_state.indices,
+            initial_state.has_initial_state,
             cu_seqlens,
             chunk_offsets,
             chunks,

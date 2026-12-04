@@ -151,7 +151,7 @@ def _channels(kernel) -> dict[str, Channel]:
             raise Unsupported(f"overridden counts or masks on {name}")
         if ch.internal:
             raise Unsupported(f"scheduler channel {name} is not modeled")
-        report = kernel._ws_tma.get(name)
+        report = kernel._ws_results.tma.get(name)
         if isinstance(ch.producer, Tma) and (report is None or report.verdict != "verified"):
             raise Unsupported(f"TMA copies of {name} are not verified")
         if not modeled(ch.producer) or not all(

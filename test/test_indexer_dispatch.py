@@ -101,11 +101,12 @@ def test_mxfp8_dispatch_rejects_triton_before_launch(monkeypatch, backend):
         ops._indexer_cuda(q, k, w, 1, False, 1, backend, q_scale=qs, k_scale=ks)
 
 
-def test_private_triton_dispatch_rejects_scales_on_bf16_without_triton(monkeypatch):
-    monkeypatch.setitem(sys.modules, "attn_gym.sparse.indexer.impl.triton", None)
+@pytest.mark.parametrize("backend", ["triton", "cute"])
+def test_private_dispatch_rejects_scales_on_bf16_without_backend(monkeypatch, backend):
+    monkeypatch.setitem(sys.modules, f"attn_gym.sparse.indexer.impl.{backend}", None)
     q, k, w = make_indexer_test_inputs(1, 32, 128, torch.bfloat16, device="cpu")
     with pytest.raises(ValueError, match="q_scale and k_scale are only supported for MXFP8"):
-        ops._indexer_cuda(q, k, w, 0, False, 1, "triton", q_scale=torch.ones(1))
+        ops._indexer_cuda(q, k, w, 0, False, 1, backend, q_scale=torch.ones(1))
 
 
 @pytest.mark.parametrize(

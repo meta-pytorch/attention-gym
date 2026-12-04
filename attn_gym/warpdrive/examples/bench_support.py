@@ -6,12 +6,14 @@ import importlib.metadata
 import os
 import subprocess
 import time
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
 
 import torch
+
+ROUND_SETTLE_SECONDS = 1.0
 
 
 def settle(graphs: Iterable[torch.cuda.CUDAGraph], seconds: float) -> None:
@@ -190,6 +192,7 @@ class Captured(NamedTuple):
     graph: torch.cuda.CUDAGraph
     reps: int
     fn: Callable[[], object]
+    output: object  # Last call's capture-time return value (e.g. the output tensor).
 
 
 def capture(fn: Callable[[], object], reps: int, warmup: int = 3) -> Captured:
@@ -201,22 +204,29 @@ def capture(fn: Callable[[], object], reps: int, warmup: int = 3) -> Captured:
         for _ in range(warmup):
             fn()
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            for _ in range(reps):
+        with torch.cuda.graph(graph, stream=stream):
+            for _ in range(reps - 1):
                 fn()
+            output = fn() if reps > 0 else None
     torch.cuda.current_stream().wait_stream(stream)
     torch.cuda.synchronize()
-    return Captured(graph, reps, fn)
+    return Captured(graph, reps, fn, output)
 
 
-def time_graphs(graphs: dict[str, Captured], rounds: int, iters: int) -> dict[str, float]:
-    """Median over ``rounds`` interleaved rounds (each in a rotated order) of each graph's
-    median replay time, divided by its calls per replay: microseconds per call."""
-    settle([c.graph for c in graphs.values()], 1.0)
+def graph_rounds(graphs: dict[str, Captured], rounds: int) -> Iterator[tuple[int, str, Captured]]:
+    """Settle the GPU, then rotate which graph goes first in each round."""
+    settle((c.graph for c in graphs.values()), ROUND_SETTLE_SECONDS)
     names = list(graphs)
-    medians = {name: [] for name in names}
     for r in range(rounds):
-        for name in names[r % len(names) :] + names[: r % len(names)]:
-            stats = benchmark_cuda_graph_stats(graphs[name].graph, num_iters=iters, warmup_iters=5)
-            medians[name].append(stats.median_us / graphs[name].reps)
-    return {name: sorted(m)[len(m) // 2] for name, m in medians.items()}
+        start = r % len(names)
+        for name in names[start:] + names[:start]:
+            yield r, name, graphs[name]
+
+
+def time_graphs(graphs: dict[str, Captured], rounds: int, iters: int) -> dict[str, list[float]]:
+    """Each graph's median in each interleaved round, in microseconds per call."""
+    medians = {name: [] for name in graphs}
+    for _, name, captured in graph_rounds(graphs, rounds):
+        stats = benchmark_cuda_graph_stats(captured.graph, num_iters=iters, warmup_iters=5)
+        medians[name].append(stats.median_us / captured.reps)
+    return medians

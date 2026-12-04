@@ -44,6 +44,16 @@ def _run(
     )
 
 
+def test_standalone_paged_recurrence_rejects_invalid_pool_layout():
+    k = torch.empty(1, 64, 1, 128, device="cuda", dtype=torch.bfloat16)
+    pool = torch.empty(2, 1, 128, 128, device="cuda").transpose(-1, -2)
+    route = torch.ones(1, device="cuda", dtype=torch.int32)
+    with pytest.raises(TypeError, match="contiguous within each"):
+        chunk_gated_delta_rule_fwd_h(
+            k, k, k, k, pool, state_indices=route, output_final_state=False
+        )
+
+
 def test_ragged_recurrence_matches_independent_sequences():
     torch.manual_seed(0)
     lengths = [65, 0, 63]

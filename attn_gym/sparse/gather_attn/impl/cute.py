@@ -35,23 +35,26 @@ VALUE_DIM = 512
 ROPE_DIMS = (0, 64)
 
 
-def _constraint_violation(
-    query: torch.Tensor, share_kv: bool, query_rope: torch.Tensor | None
+def _metadata_violation(
+    query: torch.Tensor,
+    share_kv: bool,
+    query_rope: torch.Tensor | None,
+    *,
+    report_heads: bool = False,
 ) -> Exception | None:
-    """Return the error for metadata this backend cannot run, or None when it qualifies."""
-    _b, h, _s, d = query.shape
-    if query.device.type != "cuda":
-        return ValueError("CuTe backend requires CUDA tensors.")
-    if not runs_sm100_kernels(torch.cuda.get_device_capability(query.device)):
-        return ValueError(f"CuTe backend requires {SM100_KERNELS_REQUIREMENT}.")
     if query.dtype != torch.bfloat16:
         return TypeError("CuTe backend requires bfloat16.")
     if not share_kv:
         return ValueError("CuTe backend requires one KV head that is also the values.")
-    if d != VALUE_DIM or (0 if query_rope is None else query_rope.shape[-1]) not in ROPE_DIMS:
+    if query.shape[-1] != VALUE_DIM or (
+        query_rope is not None and query_rope.shape[-1] not in ROPE_DIMS
+    ):
         return ValueError("CuTe backend requires latent width 512 and RoPE width 0 or 64.")
-    if not 0 < h <= 128:
-        return ValueError(f"CuTe backend requires at most 128 query heads, got {h}.")
+    if not 0 < query.shape[1] <= 128:
+        # Routing runs under tracing, where formatting a symbolic head count would specialize
+        # the compiled Triton fallback; only the launch, with concrete shapes, reports it.
+        got = f", got {query.shape[1]}" if report_heads else ""
+        return ValueError(f"CuTe backend requires at most 128 query heads{got}.")
     return None
 
 
@@ -103,14 +106,7 @@ def _environment_supported(device: torch.device, with_sink: bool, padded_heads: 
 
 def is_supported(query, attention_sink, share_kv, query_rope) -> bool:
     """Guard tensor metadata; inspect optional FA4 features without tracing its launcher."""
-    if (
-        query.device.type != "cuda"
-        or query.dtype != torch.bfloat16
-        or not share_kv
-        or query.shape[-1] != VALUE_DIM
-        or (0 if query_rope is None else query_rope.shape[-1]) not in ROPE_DIMS
-        or not 0 < query.shape[1] <= 128
-    ):
+    if query.device.type != "cuda" or _metadata_violation(query, share_kv, query_rope) is not None:
         return False
     # FA4 requires a unit leading stride. Its contiguous repair skips singleton views,
     # which PyTorch considers contiguous even when their stride is not one.
@@ -139,8 +135,6 @@ def _check_backward_mode() -> None:
 
 def _sparse_mla_operands(query, kv, query_rope, kv_rope):
     # The exact same latent KV operand contributes both score and value gradients.
-    if query_rope is not None and query_rope.shape[-1] == 0:
-        query_rope = kv_rope = None
     return {"qv": query, "v": kv, "q": query_rope, "k": kv_rope}
 
 
@@ -215,8 +209,14 @@ def _launch_forward(
     sparse_rope: torch.Tensor | None = None,
     local_rope: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor | None, ...]]:
-    if (error := _constraint_violation(query, share_kv, query_rope)) is not None:
-        raise error
+    if query.device.type != "cuda":
+        raise ValueError("CuTe backend requires CUDA tensors.")
+    if not runs_sm100_kernels(torch.cuda.get_device_capability(query.device)):
+        raise ValueError(f"CuTe backend requires {SM100_KERNELS_REQUIREMENT}.")
+    if (
+        violation := _metadata_violation(query, share_kv, query_rope, report_heads=True)
+    ) is not None:
+        raise violation
     from flash_attn.cute.interface import _flash_attn_fwd
 
     q, kv, indices, cu_q, cu_kv = _prepare_inputs(
@@ -226,7 +226,7 @@ def _launch_forward(
     # supply detached inputs to this opaque launcher; mark a private view explicitly.
     q_rope = _sequence_major(query_rope, cu_seqlens is not None)
     kv_rope = None
-    if query_rope is not None and query_rope.shape[-1] != 0:
+    if query_rope is not None:
         if local_kv is None:
             kv_rope = _sequence_major(sparse_rope, cu_seqlens is not None)
         elif cu_seqlens is None:
@@ -351,9 +351,7 @@ def _launch_backward(
         cu_seqlens_k=cu_kv,
         recompute_p=bwd_recompute_p,
         dqv=native_grad_query,
-        dq=None
-        if query_rope is None or query_rope.shape[-1] == 0
-        else _sequence_major(grad_query_rope, cu_seqlens is not None),
+        dq=_sequence_major(grad_query_rope, cu_seqlens is not None),
     )
 
     # FA4 may return FP32 scatter accumulators. The public autograd wrapper normally

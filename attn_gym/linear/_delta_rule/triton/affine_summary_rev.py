@@ -62,6 +62,7 @@ def affine_summary_rev_kernel(
     scale,
     H: tl.constexpr,
     K: tl.constexpr,
+    GATE_K: tl.constexpr,
     V: tl.constexpr,
     BT: tl.constexpr,
     BN: tl.constexpr,
@@ -127,8 +128,8 @@ def affine_summary_rev_kernel(
         corrected = tl.dot(tl.trans(aqk_tile), dout_tile, acc=corrected)
 
         gate_offset = ptr_offset(
-            (tl.minimum(token_start + BT - 1, stop - 1), head, key),
-            (H * K, K, 1),
+            (tl.minimum(token_start + BT - 1, stop - 1), head, tl.arange(0, GATE_K)),
+            (H * GATE_K, GATE_K, 1),
         )
         decay = tl.load(cumulative_gate + gate_offset)
         state *= exp2(decay, FASTMATH)[:, None]
@@ -178,6 +179,7 @@ def launch_affine_summary_rev(
         float(scale),
         H=heads,
         K=_KEY_DIM,
+        GATE_K=1 if cumulative_gate.ndim == 3 else _KEY_DIM,
         V=_VALUE_DIM,
         BT=_CHUNK_SIZE,
         BN=block_columns,

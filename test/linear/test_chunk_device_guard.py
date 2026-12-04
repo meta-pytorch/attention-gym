@@ -26,7 +26,7 @@ def test_forward_and_backward_follow_tensor_device(
         if backend == "warpdrive":
             pytest.importorskip("cutlass.experimental")
             if not cuda_runs_sm100_kernels():
-                pytest.skip("the cuDNN backend requires an SM100-family GPU")
+                pytest.skip("the warpdrive backend requires an SM100-family GPU")
         generator = torch.Generator(device="cuda:1").manual_seed(0)
         tokens = 100 if packed else 128
         shape = (1, tokens, 2, 128)

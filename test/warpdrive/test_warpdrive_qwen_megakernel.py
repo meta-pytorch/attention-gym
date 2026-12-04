@@ -34,6 +34,33 @@ pytestmark = pytest.mark.usefixtures("release_cuda_memory")
 MAX_LEN = 256
 
 
+@pytest.mark.parametrize(
+    "tokens, positions",
+    [
+        pytest.param(torch.tensor(17, device="cpu"), [3], id="single-tensor"),
+        pytest.param(17, [3], id="single-int"),
+        pytest.param([17, 19], [3, 5], id="batch-list"),
+    ],
+)
+def test_decode_ignores_the_default_device(tokens, positions):
+    runner = mk.QwenMegakernel.__new__(mk.QwenMegakernel)
+    runner.weights = object()
+    runner.batch = len(positions)
+    runner.max_len = MAX_LEN
+    runner.step_info = torch.empty(runner.batch, 2, device="cpu", dtype=torch.int32)
+    runner.logits = torch.empty(runner.batch, 2, device="cpu", dtype=torch.float32)
+    runner.launch = lambda k_cache, v_cache: runner.logits.copy_(runner.step_info)
+
+    with torch.device("meta"):
+        if runner.batch == 1:
+            logits = runner(runner.weights, tokens, positions[0], None, None)
+        else:
+            logits = runner.decode(tokens, positions, None, None)
+
+    expected = [[17, 3]] if runner.batch == 1 else [[17, 3], [19, 5]]
+    torch.testing.assert_close(logits, torch.tensor(expected, device="cpu", dtype=torch.float32))
+
+
 def require_decode_engine(engine: str) -> None:
     if not cuda_runs_sm100_kernels() and not (
         engine == "cuda_core"
@@ -107,7 +134,10 @@ def test_single_instruction(weights, op, engine):
     runner = mk.QwenMegakernel(weights, MAX_LEN, ops=(getattr(mk, op.upper()),), engine=engine)
     config = weights.config
     q_heads, kv_heads = config.num_q_heads, config.num_kv_heads
-    view = runner.values
+
+    def view(name):
+        return runner.values(name)[0]
+
     token, pos = 1234, 150  # three KV blocks, the last partial
     caches = [bf16_values(*cache_shape(config)).bfloat16() for _ in "kv"]
     inputs = {}
@@ -117,7 +147,7 @@ def test_single_instruction(weights, op, engine):
         values = torch.randn(shape, device="cuda") / 4 if "part" in name else bf16_values(*shape)
         runner.set_values(name, values)  # tagged with this launch's epoch
         inputs[name] = values
-    runner.step_info.copy_(torch.tensor([token, pos], dtype=torch.int32))
+    runner.step_info[0].copy_(torch.tensor([token, pos], dtype=torch.int32))
     runner.launch(*caches)
     torch.cuda.synchronize()
     assert runner.state[0].item() == 1 and not runner.state[1:].any(), "one epoch per step"
@@ -168,7 +198,7 @@ def test_single_instruction(weights, op, engine):
     if op == "lmhead":
         x = inputs["h_in"][-1].bfloat16()
         expected = F.linear(rms_norm(x, w.final_norm, eps), w.lm_head).float()
-        torch.testing.assert_close(runner.logits, expected, atol=2e-2, rtol=1e-2)
+        torch.testing.assert_close(runner.logits[0], expected, atol=2e-2, rtol=1e-2)
 
 
 def test_tcgen05_qkv_combines_k_partials_before_bf16_rounding():
@@ -186,10 +216,10 @@ def test_tcgen05_qkv_combines_k_partials_before_bf16_rounding():
     # 1 + 2^-8 is the bf16 midpoint. Each K=16 MMA contributes less than one fp32 ulp
     # there, but the tail moves the exact dot strictly above the midpoint.
     runner = mk.QwenMegakernel(weights, MAX_LEN, ops=(mk.QKV,), engine="tcgen05")
-    runner.step_info[1] = 1
+    runner.step_info[0, 1] = 1
     caches = [torch.empty(cache_shape(config), dtype=torch.bfloat16, device="cuda") for _ in "kv"]
     runner.launch(*caches)
-    assert runner.values("qkv")[0, 0].item() == 1 + 2**-7
+    assert runner.values("qkv")[0, 0, 0].item() == 1 + 2**-7
 
 
 @pytest.mark.parametrize("engine", ["cuda_core", "tcgen05"])
@@ -206,18 +236,18 @@ def test_gateup_sums_a_residual_wider_than_registers(engine):
     runner = mk.QwenMegakernel(weights, MAX_LEN, ops=(mk.GATEUP,), engine=engine)
     inputs = {}
     for name in ("h_in", "o_part"):
-        shape = runner.values(name).shape
+        shape = runner.values(name)[0].shape
         values = torch.randn(shape, device="cuda") / 4 if name == "o_part" else bf16_values(*shape)
         runner.set_values(name, values)
         inputs[name] = values
-    runner.step_info.copy_(torch.tensor([0, 10], dtype=torch.int32))
+    runner.step_info[0].copy_(torch.tensor([0, 10], dtype=torch.int32))
     runner.launch(*[bf16_values(*cache_shape(config)).bfloat16() for _ in "kv"])
     torch.cuda.synchronize()
     h = (inputs["h_in"][0] + inputs["o_part"][0].sum(0).bfloat16()).bfloat16()
     norm = rms_norm(h, weights.post_ln[0], 1e-6)
     expected = F.silu(F.linear(norm, weights.gate[0])) * F.linear(norm, weights.up[0])
-    torch.testing.assert_close(runner.values("h_mid")[0], h.float())
-    torch.testing.assert_close(runner.values("act")[0], expected.float(), atol=1e-2, rtol=2e-2)
+    torch.testing.assert_close(runner.values("h_mid")[0, 0], h.float())
+    torch.testing.assert_close(runner.values("act")[0, 0], expected.float(), atol=1e-2, rtol=2e-2)
 
 
 @pytest.mark.parametrize("engine", ["cuda_core", "tcgen05"])
@@ -225,13 +255,13 @@ def test_oproj_instruction(weights, engine):
     """o_proj combines KV-split partials: split s carries weight 2^m_s and sum l_s."""
     torch.manual_seed(1)
     runner = mk.QwenMegakernel(weights, MAX_LEN, ops=(mk.OPROJ,), engine=engine)
-    o = torch.randn(runner.values("attn_o").shape, device="cuda")  # (L, group, split, head, d)
-    m = torch.randn(runner.values("attn_ml").shape[:-1], device="cuda") * 3  # (L, grp, head, sp)
+    o = torch.randn_like(runner.values("attn_o")[0])  # (L, group, split, head, d)
+    m = torch.randn_like(runner.values("attn_ml")[0, ..., 0]) * 3  # (L, group, head, split)
     den = torch.rand(m.shape, device="cuda") + 0.5
     runner.set_values("attn_o", o)
     runner.set_values("attn_ml", torch.stack((m, den), -1))
     m, den = m.transpose(2, 3), den.transpose(2, 3)  # (L, group, split, head) like o
-    runner.step_info.copy_(torch.tensor([0, 100], dtype=torch.int32))
+    runner.step_info[0].copy_(torch.tensor([0, 100], dtype=torch.int32))
     shape = cache_shape(weights.config)
     runner.launch(*[torch.zeros(shape, device="cuda", dtype=torch.bfloat16) for _ in "kv"])
     torch.cuda.synchronize()
@@ -239,7 +269,7 @@ def test_oproj_instruction(weights, engine):
     attn = (o * scale[..., None]).sum(2) / (den * scale).sum(2)[..., None]
     attn = attn.reshape(weights.config.num_layers, -1).bfloat16()
     expected = torch.einsum("lk,lnk->ln", attn.float(), weights.o_proj.float())
-    torch.testing.assert_close(runner.values("o_part").sum(1), expected, atol=2e-2, rtol=1e-2)
+    torch.testing.assert_close(runner.values("o_part")[0].sum(1), expected, atol=2e-2, rtol=1e-2)
 
 
 @pytest.mark.parametrize(
@@ -274,7 +304,8 @@ def test_decode_steps_random_weights(ctx, max_len, schedule, splits, engine):
     for step in range(3):
         before = [c.clone() for c in ours]
         logits = runner(weights, token, pos + step, *ours)
-        again = runner(weights, token, pos + step, *[c.clone() for c in before])
+        again = runner.decode(token.reshape(1), [pos + step], *[c.clone() for c in before])
+        assert logits.shape == (1, config.vocab_size)
         assert torch.equal(logits, again)
         for cache, old in zip(ours, before):
             keep = torch.ones(max_len, dtype=torch.bool, device="cuda")
@@ -283,7 +314,7 @@ def test_decode_steps_random_weights(ctx, max_len, schedule, splits, engine):
             torch.testing.assert_close(cache[:, :, keep], old[:, :, keep], equal_nan=True)
         ref = decode_step_ref(weights, token, pos + step, *theirs)
         high = forward_tokens(weights, token.reshape(1), pos + step, *oracle, dtype=torch.float32)
-        metrics = compare_logits(logits, ref, high)
+        metrics = compare_logits(logits[0], ref, high)
         assert torch.isfinite(logits).all()
         # Single steps differ by bf16 noise accumulated over all layers; bound the max error
         # per step loosely and the RMS error over the steps.
@@ -343,14 +374,14 @@ def test_cuda_graph_of_steps_matches_eager(engine):
 
     def decode(runner, caches, out):
         for i in range(steps):
-            runner.step_info[1].add_(1)
+            runner.step_info[0, 1].add_(1)
             runner.launch(*caches)
-            runner.step_info[0].copy_(runner.logits.argmax())
-            out[i].copy_(runner.step_info[0])
+            runner.step_info[0, 0].copy_(runner.logits.argmax())
+            out[i].copy_(runner.step_info[0, 0])
 
     def start(runner):
-        runner.step_info[0] = token
-        runner.step_info[1] = pos - 1
+        runner.step_info[0, 0] = token
+        runner.step_info[0, 1] = pos - 1
 
     eager = mk.QwenMegakernel(weights, MAX_LEN, engine=engine)
     graphed = mk.QwenMegakernel(weights, MAX_LEN, engine=engine)
@@ -399,7 +430,7 @@ def test_odd_gqa_group_random_weights(engine):
     assert (runner.op.per_row, runner.op.heads_per_split) == (1, 6)
     caches, token, pos = make_decode_state(weights, 150, MAX_LEN, seed=3)
     ours, theirs, exact = ([c.clone() for c in caches] for _ in range(3))
-    logits = runner(weights, token, pos, *ours)
+    logits = runner(weights, token, pos, *ours)[0]
     ref = decode_step_ref(weights, token, pos, *theirs)
     high = forward_tokens(weights, token.reshape(1), pos, *exact, dtype=torch.float32)
     metrics = compare_logits(logits, ref, high)
@@ -443,7 +474,7 @@ def test_yarn_rope_random_weights():
     assert mk.compile_megakernel.cache_info().currsize == compiled  # the plain config's kernel
     caches, token, pos = make_decode_state(weights, 200, MAX_LEN, seed=5)
     ours, theirs, exact = ([c.clone() for c in caches] for _ in range(3))
-    logits = runner(weights, token, pos, *ours)
+    logits = runner(weights, token, pos, *ours)[0]
     ref = decode_step_ref(weights, token, pos, *theirs)
     high = forward_tokens(weights, token.reshape(1), pos, *exact, dtype=torch.float32)
     metrics = compare_logits(logits, ref, high)

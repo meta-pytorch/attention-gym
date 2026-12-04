@@ -6,6 +6,7 @@ from typing import TypedDict, overload
 import torch
 from torch import Tensor
 
+from attn_gym._cu_seqlens import validate_paged_metadata
 from attn_gym.types import (
     AuxRequest,
     Impl,
@@ -76,7 +77,7 @@ def _check_operand(name: str, tensor: Tensor, device: torch.device, field: str =
         raise ValueError(f"{name}{field} requires grad, but paged_sparse_decode is forward-only.")
 
 
-def _validate_source(name: str, kv: PagedKV, query: Tensor, num_sequences: int) -> None:
+def _validate_source(name: str, kv: PagedKV, query: Tensor, device: torch.device) -> None:
     key_cache, value_cache, block_table = kv.key_cache, kv.value_cache, kv.block_table
     if key_cache.ndim != 4 or value_cache.ndim != 4:
         raise ValueError(
@@ -101,14 +102,7 @@ def _validate_source(name: str, kv: PagedKV, query: Tensor, num_sequences: int) 
             f"query heads ({query.shape[1]}) must be a multiple of {name} KV heads "
             f"({key_cache.shape[2]})."
         )
-    if block_table.ndim != 2 or block_table.shape[0] != num_sequences:
-        raise ValueError(
-            f"{name}.block_table must have shape [{num_sequences}, max_pages], got "
-            f"{list(block_table.shape)}."
-        )
-    if block_table.dtype != torch.int32:
-        raise TypeError(f"{name}.block_table must be int32, got {block_table.dtype}.")
-    device = query.device
+    _check_operand(name, block_table, device, ".block_table")
     for field, tensor in ((".key_cache", key_cache), (".value_cache", value_cache)):
         if tensor.dtype != query.dtype:
             raise ValueError(
@@ -116,7 +110,6 @@ def _validate_source(name: str, kv: PagedKV, query: Tensor, num_sequences: int) 
                 f"{query.dtype}."
             )
         _check_operand(name, tensor, device, field)
-    _check_operand(name, block_table, device, ".block_table")
 
 
 def _validate_inputs(
@@ -147,19 +140,17 @@ def _validate_inputs(
     device = query.device
     _check_operand("query", query, device)
 
-    if seqused_k.ndim != 1:
-        raise ValueError(
-            f"seqused_k must have shape [num_sequences], got {list(seqused_k.shape)}."
-        )
-    num_sequences = seqused_k.shape[0]
-    if cu_seqlens_q.ndim != 1 or cu_seqlens_q.shape[0] != num_sequences + 1:
-        raise ValueError(
-            "cu_seqlens_q must have shape [num_sequences + 1] and seqused_k [num_sequences], "
-            f"got {list(cu_seqlens_q.shape)} and {list(seqused_k.shape)}."
-        )
-    _validate_source("kv", kv, query, num_sequences)
+    validate_paged_metadata(
+        cu_seqlens_q,
+        seqused_k,
+        ("kv.block_table", kv.block_table),
+        ("window_kv.block_table", None if window_kv is None else window_kv.block_table),
+        device=device,
+        reference_name="query",
+    )
+    _validate_source("kv", kv, query, device)
     if window_kv is not None:
-        _validate_source("window_kv", window_kv, query, num_sequences)
+        _validate_source("window_kv", window_kv, query, device)
         if (
             window_kv.key_cache.shape[2] != kv.key_cache.shape[2]
             or window_kv.value_cache.shape[3] != kv.value_cache.shape[3]
@@ -170,14 +161,13 @@ def _validate_inputs(
         raise ValueError(
             f"indices must have shape [{query.shape[0]}, topk], got {list(indices.shape)}."
         )
-    metadata = [("indices", indices), ("cu_seqlens_q", cu_seqlens_q), ("seqused_k", seqused_k)]
-    if topk_length is not None:
-        if topk_length.shape != (query.shape[0],):
-            raise ValueError(
-                f"topk_length must have shape [{query.shape[0]}], got {list(topk_length.shape)}."
-            )
-        metadata.append(("topk_length", topk_length))
-    for name, tensor in metadata:
+    if topk_length is not None and topk_length.shape != (query.shape[0],):
+        raise ValueError(
+            f"topk_length must have shape [{query.shape[0]}], got {list(topk_length.shape)}."
+        )
+    for name, tensor in (("indices", indices), ("topk_length", topk_length)):
+        if tensor is None:
+            continue
         if tensor.dtype != torch.int32:
             raise TypeError(f"{name} must be int32, got {tensor.dtype}.")
         _check_operand(name, tensor, device)

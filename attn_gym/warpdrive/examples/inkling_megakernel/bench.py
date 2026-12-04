@@ -26,6 +26,7 @@ import dataclasses
 import json
 from functools import partial
 from pathlib import Path
+from statistics import median_high
 from typing import Annotated
 
 import torch
@@ -192,7 +193,7 @@ def main(
         graphs["decode step: torch, bf16"] = capture(
             partial(decode_step, dense, token, pos, cache), 1
         )
-    results = time_graphs(graphs, rounds, iters)
+    results = {name: median_high(us) for name, us in time_graphs(graphs, rounds, iters).items()}
     for name in models:
         header = f"{name + ' experts: launch kind':40s} {'us/launch':>10s} {'per step':>9s}"
         if block_tokens:

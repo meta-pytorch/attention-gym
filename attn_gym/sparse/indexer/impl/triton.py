@@ -13,7 +13,12 @@ import triton.language as tl
 from torch import Tensor
 from triton.tools.tensor_descriptor import TensorDescriptor
 
-from attn_gym._backends.triton.utils import _document_ids, ptr_offset, requires_int64_offsets
+from attn_gym._backends.triton.utils import (
+    _document_ids,
+    can_use_tensor_descriptors,
+    ptr_offset,
+    requires_int64_offsets,
+)
 
 # Measured shared memory is (2 * BN + BH) * BD * elem_size: Triton double-buffers the TMA key
 # tile even at num_stages=1, plus one Q tile. Hopper/Blackwell allow 227 KiB per block; 192 KiB
@@ -109,9 +114,11 @@ def launch(
 ) -> Tensor:
     """Return nondifferentiable INT32 indices without a quadratic workspace.
 
-    Q/K require contiguous last dimensions and 16-byte-aligned bases/outer
-    strides. FP16/BF16, H/D <= 256, T <= 2**20, and non-negative Top-K are supported; the
-    register-resident selection makes each key tile cost grow with Top-K.
+    Q/K require contiguous last dimensions and 16-byte-aligned bases/outer strides below
+    2**40 bytes whenever a key tile is scored (nonempty Top-K and candidates); calls that score
+    nothing return before building descriptors. FP16/BF16, H/D <= 256, T <= 2**20, and
+    non-negative Top-K are supported; the register-resident selection makes each key tile cost
+    grow with Top-K.
     Gradient-requiring inputs are allowed: selection returns indices, not trainable scores.
     The public registered operator keeps host descriptors outside graph tracing.
     """
@@ -125,23 +132,17 @@ def launch(
         raise ValueError(
             "The Triton indexer requires H <= 256, D <= 256 divisible by 8, and T <= 2**20."
         )
-    if compress_ratio < 1:
-        raise ValueError(f"compress_ratio must be positive, got {compress_ratio}.")
-    if cu_seqlens is None and candidates != tokens // compress_ratio:
-        raise ValueError(
-            f"k must hold T // compress_ratio candidates, got T={tokens}, S={candidates}, "
-            f"compress_ratio={compress_ratio}."
-        )
     if candidates == 0:
         return torch.full((batch, tokens, topk), -1, dtype=torch.int32, device=q.device)
-    for tensor in (q, k):
-        if tensor.stride(-1) != 1 or any(s % 8 for s in tensor.stride()[:-1]):
-            raise ValueError("TMA requires a contiguous last dimension and 16-byte outer strides.")
-        if tensor.data_ptr() % 16:
-            raise ValueError("TMA requires 16-byte-aligned Q/K base pointers.")
     output = torch.empty((batch, tokens, topk), dtype=torch.int32, device=q.device)
     if topk == 0:
         return output
+    # Only calls that build Q/K descriptors need their layout to be TMA-encodable.
+    if not can_use_tensor_descriptors(q, k):
+        raise ValueError(
+            "TMA requires 16-byte-aligned Q/K bases, a contiguous last dimension, and "
+            "16-byte outer strides below 2**40 bytes."
+        )
     bh = max(16, triton.next_power_of_2(heads))
     bd = max(16, triton.next_power_of_2(dim))
     keep = max(128, triton.next_power_of_2(topk))

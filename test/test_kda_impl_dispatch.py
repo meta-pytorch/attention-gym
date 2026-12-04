@@ -10,10 +10,10 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from attn_gym._backends.arch import runs_sm100_kernels
+from attn_gym._backends.arch import device_runs_sm100_kernels, runs_sm100_kernels
 from attn_gym.linear import Impl, KernelOptions, chunk_kda, recurrent_kda
 from attn_gym.linear._delta_rule.validation import validate_paged_state
-from attn_gym.linear.kda.utils import is_sm100_kda_target
+from attn_gym.testing.triton_budget import emulate_device_dispatch
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="KDA ops require CUDA")
 # ``"autotune"`` selects among the fused backend's kernels; warpdrive ignores it.
@@ -22,28 +22,14 @@ FUSED: KernelOptions = {"backend": "fused"}
 FUSED_CHUNK = torch.cuda.is_available() and torch.cuda.get_device_capability() >= (8, 0)
 
 
-@pytest.mark.parametrize(
-    ("capability", "expected"),
-    [
-        ((8, 0), False),
-        ((9, 0), False),
-        ((10, 0), True),
-        ((10, 3), True),
-        ((11, 0), False),
-        ((12, 0), False),
-    ],
-)
-def test_sm100_kda_route_is_exact(monkeypatch, capability, expected):
-    """Keep SM110, SM120, and pre-SM100 architectures off SM100-specific kernels."""
-    assert runs_sm100_kernels(capability) is expected
-
-    class Properties:
-        major, minor = capability
-
-    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _device: Properties())
-    is_sm100_kda_target.cache_clear()
-    assert is_sm100_kda_target(torch.device("cuda")) is expected
-    is_sm100_kda_target.cache_clear()
+def test_sm100_route_tracks_emulation_and_restores_real_device():
+    device = torch.device("cuda", torch.cuda.current_device())
+    expected = runs_sm100_kernels(torch.cuda.get_device_capability(device))
+    assert device_runs_sm100_kernels(device) is expected
+    other_capability = (9, 0) if expected else (10, 0)
+    with emulate_device_dispatch(other_capability, max_shared_mem=128 * 1024):
+        assert device_runs_sm100_kernels(device) is not expected
+    assert device_runs_sm100_kernels(device) is expected
 
 
 def _inputs(

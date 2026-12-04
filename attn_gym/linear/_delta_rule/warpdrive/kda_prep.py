@@ -72,22 +72,22 @@ from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_strid
 from attn_gym.warpdrive.compat import LayoutEnum
 
 from .blockwise_inverse import mm_t_tf32, tf32_words
+from .common import CUTE_DTYPES, TORCH_NAMES, chunk_series_rows
+from .common import KDA_B_T as B_T
 from .contract import tma_divisibility
 from .kda_common import (
-    B_T,
-    CUTE_DTYPES,
-    TORCH_NAMES,
     OperandDtypes,
     a_record_words,
     as_i32,
     box128,
     check_operand_dtypes,
     decay_fragment_offsets,
+    decay_operands,
+    gate_fragment,
     invert_solve,
-    lds_16_f32,
     lds_f32,
     lds_v4,
-    lds_v4_f32,
+    load_gate_prefix,
     load_rows,
     mma_decay_16x16,
     opaque_i32,
@@ -95,11 +95,11 @@ from .kda_common import (
     precision_suffix,
     solve_type,
     spin_wait,
+    store_gate_prefix,
     sts_f32,
     sts_tf32x8,
     sts_v2_b32,
     swz32,
-    swz128,
     tf32_k_major_tile,
 )
 from .ptx import (
@@ -111,6 +111,7 @@ from .ptx import (
     movmatrix_16b,
     st_shared_v4,
     stmatrix,
+    swizzle_xor_128b,
     tf32_round,
 )
 from .ragged import (
@@ -123,7 +124,6 @@ from .ragged import (
     tma_slot_rows,
 )
 
-LOG2_E = 1.4426950408889634
 RAW_STAGES = 2
 CTAS_PER_SM = 4
 # Reserve shared memory for the extra FP32 tiles when using TF32 decay products.
@@ -396,14 +396,17 @@ class KdaPrep(WarpSpecialized):
         segment = channel // 32
         seg_base = segment * (B_T * 32)
         col = channel - segment * 32
-        prefix_offsets = [opaque_i32(seg_base + swz128(j ^ segment, col, 4)) for j in range(8)]
+        prefix_offsets = [
+            opaque_i32(seg_base + swizzle_xor_128b(j ^ segment, col, 4)) for j in range(8)
+        ]
         if cutlass.const_expr(self.gate == "fp32"):
-            gate_offsets = [opaque_i32(seg_base + swz128(j, col, 4)) for j in range(8)]
+            gate_offsets = [opaque_i32(seg_base + swizzle_xor_128b(j, col, 4)) for j in range(8)]
         else:
             raw_seg = channel // 64
             raw_col = channel - raw_seg * 64
             gate_offsets = [
-                opaque_i32(raw_seg * (B_T * 64) + swz128(j, raw_col, 2)) for j in range(8)
+                opaque_i32(raw_seg * (B_T * 64) + swizzle_xor_128b(j, raw_col, 2))
+                for j in range(8)
             ]
         decay_row = warp * 4 + lane // 8
         lane_in_row = lane - (lane // 8) * 8
@@ -428,7 +431,9 @@ class KdaPrep(WarpSpecialized):
             kd_offs,
             [
                 opaque_i32(
-                    (n // 4) * (B_T * 64) + a_row * 64 + swz128(a_row, (n % 4) * 16 + a_col)
+                    (n // 4) * (B_T * 64)
+                    + a_row * 64
+                    + swizzle_xor_128b(a_row, (n % 4) * 16 + a_col)
                 )
                 for n in range(d_k // 16)
             ],
@@ -471,14 +476,12 @@ class KdaPrep(WarpSpecialized):
         io = self.io_dtype
         d_k = self.d_k
         dk_halves = d_k // 64
-        channel_rows = d_k // 4
-        store_rows = B_T * channel_rows // 32
-        store_row_base = (lane // channel_rows) * store_rows
         t_groups = d_k // 16
         row_lo = lane // 4
         row_hi = row_lo + 8
         col_pair = 2 * (lane % 4)
         r, head, chunk_start, start, seqlen = self.item(params, begin + j)
+        # Keep the first division before the row-table load in the generated SM103a code.
         tile_row = start // B_T + params.rows[r, 1] + chunk_start // B_T
 
         # ---- the chunk's beta row: gathered by warp 0, stored after the operands ----------
@@ -495,44 +498,11 @@ class KdaPrep(WarpSpecialized):
         s_gate = params.s_g + rh.index * g_stage_bytes
 
         # ---- gate prefix scan (log2 domain), exp2 ------------------------------------------
-        g = cute.make_rmem_tensor((B_T,), Float32)
-        for row in cutlass.range_constexpr(B_T):
-            if cutlass.const_expr(self.gate == "fp32"):
-                raw_g = lds_f32(s_gate + 4 * (gate_offsets[row % 8] + row * 32))
-            else:
-                raw_g = lds_16_f32(
-                    s_gate + 2 * (gate_offsets[row % 8] + row * 64), self.gate_dtype
-                )
-            g[row] = raw_g * Float32(LOG2_E)
-        if cutlass.const_expr(self.gate == "fp32"):
-            # The exp2(g) stores below go in place over this raw gate stage, into slots that
-            # only this warp read: the warp sync orders every lane's reads before them.
-            cute.arch.sync_warp()
-        ragged = chunk_start + B_T > seqlen
-        if ragged:  # padded rows carry no decay
-            for row in cutlass.range_constexpr(B_T):
-                g[row] = Float32(0.0) if chunk_start + row >= seqlen else g[row]
-        acc = Float32(0.0)
-        for pair in cutlass.range_constexpr(B_T // 2):
-            g0 = g[2 * pair]
-            g1 = g[2 * pair + 1]
-            p0, pair_sum = cute.arch.add_packed_f32x2((acc, g0), (g0, g1))
-            p1 = acc + pair_sum
-            g[2 * pair] = p0
-            g[2 * pair + 1] = p1
-            acc = p1
-        for row in cutlass.range_constexpr(B_T):
-            g[row] = cute.math.exp2(g[row], fastmath=self.fastmath)
+        g, ragged = load_gate_prefix(
+            s_gate, gate_offsets, chunk_start, seqlen, self.gate_dtype, self.fastmath
+        )
         s_ex = s_gate if cutlass.const_expr(self.gate == "fp32") else params.s_ex
-        for row_off in cutlass.range_constexpr(store_rows):
-            if cutlass.const_expr(channel_rows < 32):
-                row = store_row_base + row_off
-                value = g[row_off + B_T // 2] if lane >= channel_rows else g[row_off]
-                idx = seg_base + swz128(row ^ segment, row * 32 + col, 4)
-            else:
-                value = g[row_off]
-                idx = prefix_offsets[row_off % 8] + row_off * 32
-            sts_f32(s_ex + 4 * idx, value)
+        store_gate_prefix(s_ex, g, lane, segment, seg_base, col, prefix_offsets, d_k)
         if warp == 1:  # the previous item's record stores have read the record tiles
             bulk_wait_group(0, read=True)
         # Publishes the exchange rows; orders the previous item's record TMA reads before this
@@ -566,49 +536,18 @@ class KdaPrep(WarpSpecialized):
             raw_k += [lo, hi]
         exp_g = []
         for half in cutlass.range_constexpr(dk_halves):
-            dim_base = half * 64 + lane_in_row * 8
-            for grp in cutlass.range_constexpr(2):
-                f_dim = dim_base + grp * 4
-                f_seg = f_dim // 32
-                idx = (
-                    f_seg * (B_T * 32)
-                    + decay_row * 32
-                    + swz128(decay_row ^ f_seg, f_dim - f_seg * 32, 4)
-                )
-                exp_g += lds_v4_f32(s_ex + 4 * idx)
+            exp_g += gate_fragment(s_ex, decay_row, half * 64 + lane_in_row * 8)
 
         # ---- K decay / K inv / K restore ---------------------------------------------------
         kr_pack = []
         for half in cutlass.range_constexpr(dk_halves):
             dim_base = half * 64 + lane_in_row * 8
-            exp_last = []
-            for grp in cutlass.range_constexpr(2):
-                f_dim = dim_base + grp * 4
-                f_seg = f_dim // 32
-                idx = (
-                    f_seg * (B_T * 32)
-                    + (B_T - 1) * 32
-                    + swz128((B_T - 1) ^ f_seg, f_dim - f_seg * 32, 4)
-                )
-                exp_last += lds_v4_f32(s_ex + 4 * idx)
-            kd_pack = []
-            ki_pack = []
-            kd32 = []  # fp32 K_decay / K_inv for the tf32 tiles (tf32 decay products)
-            ki32 = []
-            for p in cutlass.range_constexpr(4):
-                r0 = half * 8 + 2 * p
-                kd0, kd1 = fmul2(raw_k[r0], raw_k[r0 + 1], exp_g[r0], exp_g[r0 + 1])
-                kd_pack.append(fp32_to_fp16(kd0, kd1, dtype=io))
-                inv0 = cute.math.rcp(exp_g[r0], approx=True, ftz=self.fastmath)
-                inv1 = cute.math.rcp(exp_g[r0 + 1], approx=True, ftz=self.fastmath)
-                ki0, ki1 = fmul2(raw_k[r0], raw_k[r0 + 1], inv0, inv1)
-                if cutlass.const_expr(self.tf32_decay):
-                    kd32 += [kd0, kd1]
-                    ki32 += [ki0, ki1]
-                else:
-                    ki_pack.append(fp32_to_fp16(ki0, ki1, dtype=io))
-                kr0, kr1 = fmul2(ki0, ki1, exp_last[2 * p], exp_last[2 * p + 1])
-                kr_pack.append(fp32_to_fp16(kr0, kr1, dtype=io))
+            exp_last = gate_fragment(s_ex, B_T - 1, dim_base)
+            lo, hi = half * 8, (half + 1) * 8
+            kd_pack, ki_pack, kr, kd32, ki32 = decay_operands(
+                raw_k[lo:hi], exp_g[lo:hi], exp_last, io, self.tf32_decay, self.fastmath
+            )
+            kr_pack += kr
             off = 2 * box128(decay_row, dim_base)
             if cutlass.const_expr(self.tf32_decay):
                 sts_tf32x8(params.s_kinv, decay_row, dim_base, ki32, d_k)
@@ -971,11 +910,6 @@ class KdaPrep(WarpSpecialized):
 # ---- standalone entry point (tests) ---------------------------------------------------------
 
 
-def record_rows(total_tokens: int, num_seqs: int) -> int:
-    """Record rows: one per chunk plus one padding row per sequence."""
-    return total_tokens // B_T + num_seqs
-
-
 def prep_rows(cu_seqlens: torch.Tensor, capacity: int):
     """``(rows, row_count)``: one ``(chunk, batch, batch_start, batch_end)`` row per chunk in
     sequence order, padded to ``capacity`` rows (as ``work_tables.emit_chunk_rows``
@@ -1045,7 +979,7 @@ def kda_prep(
     if q.dtype not in (torch.float16, torch.bfloat16) or k.dtype != q.dtype:
         raise TypeError("q and k must share a 16-bit dtype")
     tokens, heads, d_k = gate.shape
-    n_rows = record_rows(tokens, cu_seqlens.shape[0] - 1)
+    n_rows = chunk_series_rows(tokens, cu_seqlens.shape[0] - 1, B_T)
     rows, row_count = prep_rows(cu_seqlens, n_rows)
     dev = q.device
     out = {

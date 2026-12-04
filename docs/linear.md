@@ -22,7 +22,7 @@ including paged, staged and context-parallel calls, choose the kernels with
   or SM107 with CuTeDSL 4.8 or newer. Otherwise it uses Triton.
 - `"fused"` selects the Triton kernels (CUDA capability 8.0 or newer). They do not need CuTeDSL.
 - `"warpdrive"` selects the CuTeDSL kernels. Install the `[linear]` extra; unsupported calls raise
-  rather than switching to Triton. `"cudnn"`, the backend's former name, is an alias.
+  rather than switching to Triton.
 
 FP16 KDA follows the same rule as BF16, including paged calls that write
 [state checkpoints](#paged-state-checkpoints-gdn-and-kda).
@@ -924,8 +924,8 @@ Every delta-rule token step is affine in the V-major recurrent state, so any tok
 collapses to one FP32 map `H_out = H_in @ A + B`, packed as `[HV, V + K, K] = [bias; transition]`
 (one map per value head; GQA key heads are expanded by the factor kernels).
 Context parallelism is therefore a prefix scan over these summaries, and the same machinery serves
-KDA and GDN (on the fused backend, GDN's scalar per-head gate broadcasts onto the per-channel
-summary kernels; warpdrive has native GDN summary kernels). The
+KDA and GDN (the Triton summary kernels read a scalar decay per head for GDN or a vector for
+KDA; warpdrive has native GDN summary kernels). The
 public surface has three tiers so that new partitionings or communication topologies never add
 options to an op.
 
@@ -992,7 +992,9 @@ Read `prepared.saved` after the `run` that the backward differentiates. Under
 ones whose staged pieces cannot launch with 32-bit offsets) rebinds it to a tape that holds that
 run's piece entry states, which a chain backward reads (see the KDA `exact_recompute` note
 above). An earlier tape keeps an earlier run's states, and `chunk_kda_prepare_backward` rejects a
-tape read before any `run`.
+tape read before any `run`. The warpdrive KDA tape stores raw gates and sequence boundaries,
+not cumulative gates or Triton chunk offsets. To keep it across an autograd boundary, save
+its type along with its tensors rather than unpacking a fixed field list.
 
 Each `bounds` row names one local `cu_seqlens` segment (or a whole-chunk run inside one), and
 one call returns every row's map; the context-parallel routing supplies the rows. Both backends
@@ -1138,7 +1140,7 @@ all the CP recipes ever request; a nonempty range that is not one is filled with
 warpdrive's forward from the composed entry state.
 
 *Backward.* In a CP step `run` is warpdrive's own stateful backward
-(`kda_chunk_cudnn_packed_bwd_with_state`, `gdn_chunk_cudnn_packed_bwd_with_state`): the state pass from the saved entry state writes
+(`kda_chunk_warpdrive_packed_bwd_with_state`, `gdn_chunk_warpdrive_packed_bwd_with_state`): the state pass from the saved entry state writes
 checkpoints, then the backward consumes them together with the exit cotangent, returning the
 token gradients and the entry-state cotangent. `state_grad_summaries` produces each
 subsequence's `[C; R]` map: `C` is the entry-state cotangent of the range's outputs under a zero

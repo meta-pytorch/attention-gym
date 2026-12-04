@@ -61,10 +61,9 @@ and K through ``peek()`` previews that chunk ``c - 1``'s waits own.
 from dataclasses import dataclass
 
 import cutlass
-import cutlass.utils.blackwell_helpers as sm100_utils
 import torch
 from cuda.bindings import driver as cuda
-from cutlass import Float32, Int32, Int64, cute
+from cutlass import Float32, Int32, cute
 from cutlass.cute.nvgpu import cpasync, tcgen05
 
 from attn_gym.linear._delta_rule.wd_support import HEAD_DIMS, IO_DTYPE_NAMES
@@ -83,13 +82,22 @@ from attn_gym.warpdrive import (
     Umma,
     WarpSpecialized,
     WorkCursor,
-    WorkMap,
     WorkStream,
     role,
 )
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_strided_tensor
-from attn_gym.warpdrive.compat import LayoutEnum
 
+from .common import (
+    BOX,
+    COMPUTE_END,
+    IO_CUTE_DTYPES,
+    IO_NAMES,
+    WORK_ITEM_FIELDS,
+    WRITE_START,
+    chunk_row,
+)
+from .common import GDN_B_T as B_T
+from .gate_scan import chunk_log2_cumsum
 from .gdn_summary import check_summary_outputs
 from .ptx import (
     f16x2_to_f32,
@@ -97,8 +105,6 @@ from .ptx import (
     fp32_to_fp16,
     ldmatrix,
     opaque_f32_zero,
-    shfl_idx,
-    shfl_up,
     st_global_v4_f32,
     stmatrix,
     swizzle_xor_128b,
@@ -108,50 +114,27 @@ from .ptx import (
 from .ragged import (
     RaggedTma,
     fake_tma_slots,
-    make_ragged_tma,
+    load_boxes,
+    make_ragged_tmas,
     new_tma_slots,
-    ragged_load,
+    ragged_load_boxes,
     sequence_descriptors,
-    slot_region,
+    stage_boxes,
+    swizzled_box,
     tma_slot_rows,
 )
 from .umma import SWIZZLE_128B, MmaDesc, desc_opaque, instr_desc, mma_ss, mma_ts, smem_desc
+from .work_item import SummaryRows
 
-B_T = 64
-RCP_LN2 = 1.4426950408889634  # 1 / ln 2: natural-log gates -> the kernel's log2 domain
-BOX = 64  # 16-bit elements per 128-byte swizzle row
 BOX_BYTES = B_T * BOX * 2  # one 64 x 64 16-bit box
 Q_STAGES = 2
 K_STAGES = 4
 DO_STAGES = 2
 GATE_STAGES = 2
-WORK_ITEM_FIELDS = 10
 # Every channel spins on try_wait, as upstream's barriers do: the kernel is one latency-bound
 # chain, and leaving any one channel on the default suspend-hinted wait (NANOSLEEP.SYNCS
 # fallback) measured 0.5-3% slower, the loader's and the chain's channels most.
 SPIN = "spin"
-
-_CUTE_DTYPES = {"fp16": cutlass.Float16, "bf16": cutlass.BFloat16}
-
-
-@dataclass(frozen=True)
-class BpropSummaryItems(WorkMap):
-    """Rows of the chain prologue's work table: ``(piece, head, write_start, compute_end, start,
-    end)``, chunks counted from the piece's first token ``start``."""
-
-    words = 6
-
-    def count64(self, space):
-        table, _ = space
-        return Int64(table.shape[0])
-
-    def decode(self, index, space, state):
-        table, _ = space
-        row = (table[index, 0], table[index, 1], table[index, 2], table[index, 5])
-        return True, (*row, table[index, 6], table[index, 7]), state
-
-    def get_key(self) -> str:
-        return "gdn_bprop_summary_items"
 
 
 @dataclass(frozen=True)
@@ -184,7 +167,7 @@ class GdnBpropSummary(WarpSpecialized):
                 f"the GDN bprop summary serves d_k, d_v in {HEAD_DIMS}, got {d_k}, {d_v}"
             )
         self.dtype_name, self.d_k, self.d_v = dtype_name, d_k, d_v
-        self.io_dtype = _CUTE_DTYPES[dtype_name]
+        self.io_dtype = IO_CUTE_DTYPES[dtype_name]
         self.qk_stage_bytes = d_k // BOX * BOX_BYTES
         self.do_stage_bytes = d_v // BOX * BOX_BYTES
         self.smem_plan = SmemPlan()
@@ -227,7 +210,7 @@ class GdnBpropSummary(WarpSpecialized):
             .region("do_prime", B_T // 2)  # dO': the Q term's A operand
             .region("du", B_T // 2)  # dU, then dY': the dY and K-term A operands
         )
-        self.work = WorkStream(mapping=BpropSummaryItems(), schedule=OneShot())
+        self.work = WorkStream(mapping=SummaryRows(WRITE_START, COMPUTE_END), schedule=OneShot())
 
     def tma_slot_rows(self, heads: int) -> int:
         """Rows of the TMA slot buffer: Q, K and dO, keyed by head."""
@@ -237,11 +220,6 @@ class GdnBpropSummary(WarpSpecialized):
         return f"wd_gdn_bprop_summary_{self.dtype_name}_dk{self.d_k}_dv{self.d_v}"
 
     # ---- shared helpers ----------------------------------------------------------------
-
-    @cute.jit
-    def _smem_ptr(self, addr):
-        """16-bit SMEM pointer at 1024-byte aligned 32-bit shared address ``addr``."""
-        return cute.make_ptr(self.io_dtype, addr, cute.AddressSpace.smem, assumed_align=1024)
 
     @staticmethod
     def _frag_token(lane, kv):
@@ -295,46 +273,22 @@ class GdnBpropSummary(WarpSpecialized):
             rows = (token, cutlass.min(end - token, B_T))
             with k.produce() as h:
                 h.access(write=True, by="tma")
-                self._load_ragged(params.k_load, rows, head_k, self.d_k, params.sK, h, box, k_desc)
+                boxes = stage_boxes(params.sK, h.index, box)
+                ragged_load_boxes(params.k_load, rows, head_k, boxes, h.barrier, k_desc)
             with q.produce() as h:
                 h.access(write=True, by="tma")
-                self._load_ragged(params.q_load, rows, head_q, self.d_k, params.sQ, h, box, q_desc)
+                boxes = stage_boxes(params.sQ, h.index, box)
+                ragged_load_boxes(params.q_load, rows, head_q, boxes, h.barrier, q_desc)
             with dout.produce() as h:
                 h.access(write=True, by="tma")
-                self._load_ragged(
-                    params.do_load, rows, head, self.d_v, params.sdO, h, box, do_desc
-                )
+                boxes = stage_boxes(params.sdO, h.index, box)
+                ragged_load_boxes(params.do_load, rows, head, boxes, h.barrier, do_desc)
             with tinv.produce() as h:
                 h.access(write=True, by="tma")
-                src = params.mTinv[None, None, head, start // B_T + piece + chunk]
-                self._load_boxes(params.tma_tinv, src, B_T, params.sTinv, h, box)
+                src = params.mTinv[None, None, head, chunk_row(start, piece, chunk, B_T)]
+                boxes = stage_boxes(params.sTinv, h.index, box)
+                load_boxes(params.tma_tinv, src, boxes, h.barrier)
         return q, k, dout, tinv
-
-    @cute.jit
-    def _load_ragged(self, load, rows, head, cols: cutlass.Constexpr[int], ring, h, box, desc):
-        """``_load_boxes`` of the tokens ``rows = (token, valid)``; later rows load as zeros."""
-        token, valid = rows
-        stage = ring.iterator.toint() + h.index * (cols // BOX * BOX_BYTES)
-        for kb in cutlass.range_constexpr(cols // BOX):
-            dst = cute.make_tensor(self._smem_ptr(stage + kb * BOX_BYTES), box)
-            ragged_load(load, dst, token, valid, head, kb, h.barrier, B_T, BOX, desc)
-
-    @cute.jit
-    def _load_boxes(self, atom, src, cols: cutlass.Constexpr[int], ring, h, box):
-        """TMA the 64 rows x ``cols`` columns of ``src`` into stage ``h.index`` of ``ring`` as
-        ``cols / 64`` swizzled boxes of 64 x 64."""
-        stage = ring.iterator.toint() + h.index * (cols // BOX * BOX_BYTES)
-        for kb in cutlass.range_constexpr(cols // BOX):
-            dst = cute.make_tensor(self._smem_ptr(stage + kb * BOX_BYTES), box)
-            tile = cute.local_tile(src, (B_T, BOX), (0, kb))
-            tSs, tSg = cpasync.tma_partition(
-                atom,
-                0,
-                cute.make_layout(1),
-                cute.group_modes(dst, 0, 2),
-                cute.group_modes(tile, 0, 2),
-            )
-            cute.copy(atom, tSg, tSs, tma_bar_ptr=h.barrier)
 
     # ---- gate (warp 14): cumulative log2 gate and its exp2 per chunk ---------------------
 
@@ -344,25 +298,11 @@ class GdnBpropSummary(WarpSpecialized):
         self, params: BpropSummaryParams, *, gate: Producer, work: WorkCursor, me: Local
     ):
         lane = me.lane
-        zero = Float32(0.0)
         while work.valid:
             _piece, head, write_start, compute_end, start, end = work.item
             for r in cutlass.range(compute_end - write_start, unroll=1):
                 chunk = compute_end - 1 - r
-                # 64-token log2 cumsum (warp scan per 32-token column, then the carry); tokens
-                # past the piece end add nothing.
-                toks = [start + chunk * B_T + lane + 32 * col for col in range(2)]
-                valid = [t < end for t in toks]
-                raw = [params.gate[cutlass.min(t, end - 1), head] for t in toks]
-                g = [raw[i].to(Float32) if valid[i] else zero for i in range(2)]
-                rcp_ln2 = opaque_f32_zero() + Float32(RCP_LN2)
-                g[0], g[1] = fmul2(g[0], g[1], rcp_ln2, rcp_ln2)
-                for offset in [1, 2, 4, 8, 16]:
-                    for col in cutlass.range_constexpr(2):
-                        n = shfl_up(g[col], offset)
-                        if lane >= offset:
-                            g[col] = g[col] + n
-                g[1] += shfl_idx(g[0], 31)
+                g = chunk_log2_cumsum(params.gate, head, start + chunk * B_T, end, lane)
                 with gate.produce() as gh:
                     for col in cutlass.range_constexpr(2):
                         gh.data[lane + 32 * col, 0] = g[col]
@@ -961,25 +901,18 @@ class GdnBpropSummary(WarpSpecialized):
         heads = Int32(gate.shape[1])
         q_group = heads // Int32(q.shape[1])
         k_group = heads // Int32(k.shape[1])
-        box = sm100_utils.make_smem_layout_epi(io, LayoutEnum.ROW_MAJOR, (B_T, BOX), 1)
-        box_layout = cute.select(box, mode=[0, 1])
+        box_layout = swizzled_box(io, B_T, BOX)
         layouts = (
             cute.make_layout((self.qk_stage_bytes // 2, Q_STAGES)),
             cute.make_layout((self.qk_stage_bytes // 2, K_STAGES)),
             cute.make_layout((self.do_stage_bytes // 2, DO_STAGES)),
             cute.make_layout((BOX_BYTES // 2, 1)),
         )
-        # (token, d, head) and (i, j, head, row) TMA views.
-        mQ = cute.make_tensor(q.iterator, cute.select(q.layout, mode=[0, 2, 1]))
-        mK = cute.make_tensor(k.iterator, cute.select(k.layout, mode=[0, 2, 1]))
-        mdO = cute.make_tensor(do.iterator, cute.select(do.layout, mode=[0, 2, 1]))
+        # (i, j, head, row) T view.
         mTinv = cute.make_tensor(tinv.iterator, cute.select(tinv.layout, mode=[2, 3, 1, 0]))
         load_op = cpasync.CopyBulkTensorTileG2SOp(tcgen05.CtaGroup.ONE)
-        q_load, k_load, do_load = (
-            make_ragged_tma(
-                load_op, t, box_layout, B_T, BOX, slot_region(tma_slots, i, B_T, heads)
-            )
-            for i, t in enumerate((mQ, mK, mdO))
+        q_load, k_load, do_load = make_ragged_tmas(
+            load_op, (q, k, do), box_layout, tma_slots, heads
         )
         tma_tinv, mTinv_t = cpasync.make_tiled_tma_atom(load_op, mTinv, box_layout, (B_T, B_T))
         count = cute.make_tensor(work_count.iterator, cute.make_layout(1))
@@ -1002,13 +935,11 @@ class GdnBpropSummary(WarpSpecialized):
         ).launch(**self.launch_config(bound), stream=stream, use_pdl=True)
 
 
-def bundle_hook(io_dtype, d_k: int, d_v: int, log_gate: bool) -> GdnBpropSummary:
+def bundle_hook(io_dtype, d_k: int, d_v: int) -> GdnBpropSummary:
     """The bprop summary op for launch bundles that run it inside their own ``@cute.jit`` host:
     ``op.launch(q, k, gate, do, tinv, state_g, work_items, work_count, tma_slots, scale,
     stream)``."""
-    if not log_gate:
-        raise ValueError("the GDN bprop summary takes natural-log gates")
-    name = {cutlass.Float16: "fp16", cutlass.BFloat16: "bf16"}[io_dtype]
+    name = IO_NAMES[io_dtype]
     return GdnBpropSummary(name, d_k, d_v)
 
 

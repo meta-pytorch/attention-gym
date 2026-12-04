@@ -6,12 +6,13 @@ from typing import NamedTuple
 
 import torch
 
+from attn_gym._backends.arch import get_device_properties
 from attn_gym._backends.cute import (
-    get_device_properties,
     normalize_compact_tensor,
     normalize_tma_rows,
 )
 from attn_gym._backends.triton.utils import requires_int64_offsets
+from attn_gym._cu_seqlens import validate_packed_offsets
 from attn_gym.linear._delta_rule.span import zero_state
 from attn_gym.linear._delta_rule.state_checkpoints import state_checkpoints_from_op_args
 from attn_gym.linear._delta_rule.triton.chunk_scheduler import RaggedChunkMetadata
@@ -19,19 +20,15 @@ from attn_gym.linear._delta_rule.validation import validate_paged_state
 from attn_gym.linear.gdn.bwd.triton.chunk_gdn_bwd_delta_h import chunk_gdn_bwd_delta_h
 from attn_gym.linear.gdn.bwd.triton.chunk_gdn_bwd_wy import chunk_gdn_bwd_wy
 from attn_gym.linear.gdn.fwd.triton.chunk_gdn_fwd_intra import (
-    chunk_gdn_fwd_intra_dense,
-    chunk_gdn_fwd_intra_packed,
+    chunk_gdn_fwd_intra,
     chunk_gdn_recompute_w_u_qg_kg,
 )
-from attn_gym.linear.gdn.fwd.triton.chunk_gdn_fwd_output import (
-    chunk_gdn_fwd_output_dense,
-    chunk_gdn_fwd_output_packed,
-)
+from attn_gym.linear.gdn.fwd.triton.chunk_gdn_fwd_output import chunk_gdn_fwd_output
 from attn_gym.linear.gdn.fwd.triton.chunk_gdn_fwd_recurrence import (
     chunk_gdn_fwd_recurrence_dense,
     chunk_gdn_fwd_recurrence_packed,
 )
-from attn_gym.linear.kda.fwd.triton.chunk_delta_h import chunk_gated_delta_rule_fwd_h
+from attn_gym.linear.kda.fwd.triton.chunk_delta_h import _run_chunk_recurrence
 
 
 def validate_supported_device(q: torch.Tensor) -> None:
@@ -72,12 +69,8 @@ def _prepare_chunk_gdn_fwd(
     autotune: bool,
 ) -> ChunkGDNFactors:
     """Run the intra-chunk factorization on already normalized inputs."""
-    if metadata is None:
-        return ChunkGDNFactors(
-            *chunk_gdn_fwd_intra_dense(k, v, cumulative_gate, beta, autotune=autotune)
-        )
     return ChunkGDNFactors(
-        *chunk_gdn_fwd_intra_packed(k, v, cumulative_gate, beta, metadata, autotune=autotune)
+        *chunk_gdn_fwd_intra(k, v, cumulative_gate, beta, metadata, autotune=autotune)
     )
 
 
@@ -102,9 +95,6 @@ def _finish_chunk_gdn_fwd(
         h, v_new, final_state = chunk_gdn_fwd_recurrence_dense(
             factors.kg, factors.w, factors.u, cumulative_gate, initial_state
         )
-        output = chunk_gdn_fwd_output_dense(
-            q, k, v_new, h, cumulative_gate, scale, autotune=autotune
-        )
     else:
         h, v_new, final_state = chunk_gdn_fwd_recurrence_packed(
             factors.kg,
@@ -115,9 +105,9 @@ def _finish_chunk_gdn_fwd(
             metadata,
             store_final_state=store_final_state,
         )
-        output = chunk_gdn_fwd_output_packed(
-            q, k, v_new, h, cumulative_gate, scale, metadata, autotune=autotune
-        )
+    output = chunk_gdn_fwd_output(
+        q, k, v_new, h, cumulative_gate, scale, metadata, autotune=autotune
+    )
     return output, final_state
 
 
@@ -322,13 +312,8 @@ def _gdn_chunk_fwd_packed_paged_cuda(
     if cumulative_gate.shape != v.shape[:3] or beta.shape != v.shape[:3]:
         raise ValueError("cumulative_gate and beta must have shape [B,T,H]")
     require_fp32(cumulative_gate=cumulative_gate, beta=beta)
-    validate_paged_state(
-        q,
-        v,
-        state_cache,
-        cu_seqlens,
-        state_indices,
-        has_initial_state,
+    paged_state = validate_paged_state(
+        q, v, state_cache, cu_seqlens, state_indices, has_initial_state
     )
     reject_int64_offsets(q, k, v, cumulative_gate, beta)
     q, k, v = (normalize_tma_rows(tensor) for tensor in (q, k, v))
@@ -336,25 +321,25 @@ def _gdn_chunk_fwd_packed_paged_cuda(
         normalize_compact_tensor(tensor) for tensor in (cumulative_gate, beta)
     )
 
-    w, u, restored_k, _inverse = chunk_gdn_fwd_intra_packed(
+    w, u, restored_k, _inverse = chunk_gdn_fwd_intra(
         k, v, cumulative_gate, beta, metadata, autotune=autotune
     )
-    h, v_new, final_state = chunk_gated_delta_rule_fwd_h(
+    h, v_new, final_state = _run_chunk_recurrence(
         restored_k,
         w,
         u,
         cumulative_gate,
-        state_cache,
-        state_indices=state_indices,
-        has_initial_state=has_initial_state,
+        paged_state,
+        metadata,
+        chunk_size=64,
         output_final_state=False,
-        metadata=metadata,
+        fastmath=True,
         state_checkpoints=state_checkpoints_from_op_args(
             checkpoint_states, checkpoint_positions, checkpoint_slots
         ),
     )
     assert final_state is None
-    return chunk_gdn_fwd_output_packed(
+    return chunk_gdn_fwd_output(
         q, k, v_new, h, cumulative_gate, scale, metadata, autotune=autotune
     )
 
@@ -363,7 +348,7 @@ class ChunkGDNBwdPrepared(NamedTuple):
     """Recomputed local tensors shared across the context-parallel backward boundary."""
 
     w: torch.Tensor
-    qg: torch.Tensor
+    qg: torch.Tensor | None  # Only staged reverse summaries consume it.
     kg: torch.Tensor
     h: torch.Tensor
     v_new: torch.Tensor
@@ -379,11 +364,12 @@ def _prepare_chunk_gdn_bwd(
     initial_state: torch.Tensor | None,
     metadata: RaggedChunkMetadata | None,
     *,
+    store_qg: bool,
     autotune: bool,
 ) -> ChunkGDNBwdPrepared:
-    """Recompute local factors and forward state on normalized inputs before communication."""
+    """Recompute local factors and forward state on normalized inputs."""
     w, u, qg, kg = chunk_gdn_recompute_w_u_qg_kg(
-        q, k, v, cumulative_gate, beta, inverse, metadata, autotune=autotune
+        q, k, v, cumulative_gate, beta, inverse, metadata, store_qg=store_qg, autotune=autotune
     )
     if metadata is None:
         recurrence_state = zero_state(q, v, None) if initial_state is None else initial_state
@@ -434,7 +420,16 @@ def chunk_gdn_bwd(
     if initial_state is not None:
         initial_state = normalize_compact_tensor(initial_state)
     prepared = _prepare_chunk_gdn_bwd(
-        q, k, v, cumulative_gate, beta, inverse, initial_state, metadata, autotune=autotune
+        q,
+        k,
+        v,
+        cumulative_gate,
+        beta,
+        inverse,
+        initial_state,
+        metadata,
+        store_qg=False,
+        autotune=autotune,
     )
     return _finish_chunk_gdn_bwd(
         q,
@@ -511,10 +506,15 @@ def resolve_backward_metadata(
     chunk_offsets: torch.Tensor | None,
 ) -> RaggedChunkMetadata | None:
     """Reconstruct shape-derived packed metadata for the merged backward schemas."""
-    if cu_seqlens is None:
-        assert chunk_offsets is None
+    if cu_seqlens is None and chunk_offsets is None:
         return None
-    assert chunk_offsets is not None
+    if cu_seqlens is None or chunk_offsets is None:
+        raise ValueError("cu_seqlens and chunk_offsets must be supplied together")
+    device = q.device
+    validate_packed_offsets(cu_seqlens, device)
+    validate_packed_offsets(chunk_offsets, device, name="chunk_offsets")
+    if chunk_offsets.shape != cu_seqlens.shape:
+        raise ValueError("packed metadata tensors must have matching [N+1] shapes")
     return RaggedChunkMetadata.from_offsets(cu_seqlens, chunk_offsets, q.shape[1], 64)
 
 

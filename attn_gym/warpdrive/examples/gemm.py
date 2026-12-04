@@ -278,36 +278,19 @@ def compile_gemm(op: Gemm):
     )
 
 
-def _byte_span(t: torch.Tensor) -> tuple[int, int]:
-    """``[start, stop)`` of the bytes ``t`` addresses (empty for zero elements)."""
-    if t.numel() == 0:
-        return 0, 0
-    extent = 1 + sum((size - 1) * stride for size, stride in zip(t.shape, t.stride()))
-    return t.data_ptr(), t.data_ptr() + extent * t.element_size()
+def check_out(
+    out: torch.Tensor | None,
+    shape: tuple[int, int],
+    a: torch.Tensor,
+    b: torch.Tensor,
+    offsets: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Check a contiguous bf16 ``shape`` output on ``a``'s device and return it.
 
-
-def _overlaps(x: torch.Tensor, y: torch.Tensor) -> bool:
-    (x0, x1), (y0, y1) = _byte_span(x), _byte_span(y)
-    return x0 < y1 and y0 < x1
-
-
-def check_gemm_args(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor | None) -> torch.Tensor:
-    """Check the operands of ``a @ b.T`` and return ``out`` (allocated when ``None``).
-
-    ``out`` must not overlap ``a`` or ``b``: a store could overwrite rows another CTA
-    or a later persistent iteration still needs to load.
+    ``out`` is allocated when ``None``. It must not overlap the inputs, which the caller has
+    checked are contiguous: a store could overwrite rows another CTA or a later persistent
+    iteration still needs to load.
     """
-    if a.dtype != torch.bfloat16 or b.dtype != torch.bfloat16:
-        raise TypeError("gemm expects bfloat16 operands")
-    if a.ndim != 2 or b.ndim != 2 or a.shape[1] != b.shape[1]:
-        raise ValueError(f"incompatible shapes {tuple(a.shape)}, {tuple(b.shape)}")
-    if not (a.is_contiguous() and b.is_contiguous()) or a.data_ptr() % 16 or b.data_ptr() % 16:
-        raise ValueError("a and b must be contiguous and 16-byte aligned")
-    if a.shape[1] % 8 or b.shape[0] % 8:
-        raise ValueError("K and N must be multiples of 8 (16-byte TMA strides)")
-    if b.device != a.device:
-        raise ValueError(f"a and b must be on one device, got {a.device} and {b.device}")
-    shape = (a.shape[0], b.shape[0])
     if out is None:
         return a.new_empty(shape)
     if out.dtype != torch.bfloat16:
@@ -318,9 +301,31 @@ def check_gemm_args(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor | None) 
         )
     if not out.is_contiguous() or out.data_ptr() % 16:
         raise ValueError("out must be contiguous and 16-byte aligned")
-    if _overlaps(out, a) or _overlaps(out, b):
-        raise ValueError("out must not overlap a or b")
+    # Contiguous tensors address [data_ptr, data_ptr + nbytes); empty ones address nothing.
+    if out.nbytes:
+        start = out.data_ptr()
+        stop = start + out.nbytes
+        for t in (a, b) if offsets is None else (a, b, offsets):
+            t_start, t_size = t.data_ptr(), t.nbytes
+            if t_size and start < t_start + t_size and t_start < stop:
+                names = "a or b" if offsets is None else "a, b or offsets"
+                raise ValueError(f"out must not overlap {names}")
     return out
+
+
+def check_gemm_args(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor | None) -> torch.Tensor:
+    """Check the operands of ``a @ b.T`` and return ``out`` (see ``check_out``)."""
+    if a.dtype != torch.bfloat16 or b.dtype != torch.bfloat16:
+        raise TypeError("gemm expects bfloat16 operands")
+    if a.ndim != 2 or b.ndim != 2 or a.shape[1] != b.shape[1]:
+        raise ValueError(f"incompatible shapes {tuple(a.shape)}, {tuple(b.shape)}")
+    if not (a.is_contiguous() and b.is_contiguous()) or a.data_ptr() % 16 or b.data_ptr() % 16:
+        raise ValueError("a and b must be contiguous and 16-byte aligned")
+    if a.shape[1] % 8 or b.shape[0] % 8:
+        raise ValueError("K and N must be multiples of 8 (16-byte TMA strides)")
+    if b.device != a.device:
+        raise ValueError(f"a and b must be on one device, got {a.device} and {b.device}")
+    return check_out(out, (a.shape[0], b.shape[0]), a, b)
 
 
 def gemm(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:

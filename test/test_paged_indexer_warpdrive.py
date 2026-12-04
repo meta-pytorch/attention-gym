@@ -9,6 +9,22 @@ from attn_gym.sparse import paged_lightning_indexer
 from attn_gym.testing.indexer import assert_paged_indexer_selection, make_paged_indexer_test_inputs
 
 
+def test_paged_score_dtype_names():
+    cutlass = pytest.importorskip("cutlass")
+    from attn_gym.sparse.indexer.impl.paged_score_mxfp8 import PagedMXFP8Score
+    from attn_gym.sparse.indexer.impl.paged_score_warpdrive import PagedWarpdriveScore
+
+    for dtype in (torch.bfloat16, "bfloat16", "bf16", cutlass.BFloat16):
+        assert PagedWarpdriveScore(dtype, 128, 64, False, False).dtype is cutlass.BFloat16
+        assert PagedMXFP8Score(dtype, 4, 128, 64, False).weight_dtype is cutlass.BFloat16
+    with pytest.raises(ValueError, match="BF16 or FP32"):
+        PagedMXFP8Score("fp16", 4, 128, 64, False)
+    with pytest.raises(ValueError, match="BF16 or FP16"):
+        PagedWarpdriveScore("float32", 128, 64, False, False)
+    with pytest.raises(TypeError, match="no CuTeDSL storage type"):
+        PagedWarpdriveScore("not-a-dtype", 128, 64, False, False)
+
+
 @pytest.fixture
 def score_cache(requires_blackwell, native_paged_indexer_target):
     pytest.importorskip("cutlass.cute")

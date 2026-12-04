@@ -44,10 +44,29 @@ def _output_buffer(query: Tensor, backend: str) -> Tensor:
     return query.new_empty(query.shape)
 
 
-def _triton_sink(query: Tensor, attention_sink: Tensor | None) -> Tensor:
-    if attention_sink is None:
-        return query.new_full((query.shape[1],), float("-inf"))
-    return attention_sink.contiguous()
+def _empty_rope(query_rope: Tensor | None) -> bool:
+    return query_rope is not None and query_rope.shape[-1] == 0
+
+
+def _triton_operands(
+    query: Tensor,
+    kv_indices: Tensor,
+    attention_sink: Tensor | None,
+    share_kv: bool,
+    sparse_kv: Tensor,
+    *optional_pools: Tensor | None,
+) -> tuple[Tensor, Tensor, Tensor, int, tuple[Tensor | None, ...]]:
+    kv_heads = sparse_kv.shape[1]
+    pools = (sparse_kv, *optional_pools)
+    if share_kv:
+        heads = query.shape[1]
+        pools = tuple(None if pool is None else pool.expand(-1, heads, -1, -1) for pool in pools)
+    sink = (
+        query.new_full((query.shape[1],), float("-inf"))
+        if attention_sink is None
+        else attention_sink.contiguous()
+    )
+    return query.contiguous(), kv_indices.contiguous(), sink, kv_heads, pools
 
 
 def _gather_attn_fwd_cuda(
@@ -89,6 +108,8 @@ def _gather_attn_fwd_cuda(
                     .clone(memory_format=torch.contiguous_format)
                 )
             return output, lse, []
+        if _empty_rope(query_rope):
+            query_rope = sparse_rope = local_rope = None
         state = ()
         if backend == "cute":
             from . import cute
@@ -114,25 +135,19 @@ def _gather_attn_fwd_cuda(
             from .triton.backward import _build_index_query_map
             from .triton.forward import _launch_forward
 
-            query = query.contiguous()
-            kv_indices = kv_indices.contiguous()
-            sink = _triton_sink(query, attention_sink)
-            kv_heads = sparse_kv.shape[1]
-            if share_kv:
-                sparse_kv = sparse_kv.expand(-1, query.shape[1], -1, -1)
-                local_kv = (
-                    None if local_kv is None else local_kv.expand(-1, query.shape[1], -1, -1)
-                )
-                sparse_v = (
-                    None if sparse_v is None else sparse_v.expand(-1, query.shape[1], -1, -1)
-                )
-                local_v = None if local_v is None else local_v.expand(-1, query.shape[1], -1, -1)
-                sparse_rope = (
-                    None if sparse_rope is None else sparse_rope.expand(-1, query.shape[1], -1, -1)
-                )
-                local_rope = (
-                    None if local_rope is None else local_rope.expand(-1, query.shape[1], -1, -1)
-                )
+            query, kv_indices, sink, kv_heads, pools = _triton_operands(
+                query,
+                kv_indices,
+                attention_sink,
+                share_kv,
+                sparse_kv,
+                local_kv,
+                sparse_v,
+                local_v,
+                sparse_rope,
+                local_rope,
+            )
+            sparse_kv, local_kv, sparse_v, local_v, sparse_rope, local_rope = pools
             if batch_invariant:
                 # The fixed forward never tunes, like l2norm; backward still follows autotune.
                 from ..._batch_invariant import gather_forward as launch_forward
@@ -158,8 +173,8 @@ def _gather_attn_fwd_cuda(
             if needs_backward:
                 # Save the full-width reverse map even if determinism is enabled after forward.
                 # Paired and grouped backward build their own maps when needed.
-                needs_map = (query_rope is None or query_rope.shape[-1] == 0) and not (
-                    uses_grouped_schedule(query.shape[1], kv_heads, sparse_v is not None)
+                needs_map = query_rope is None and not uses_grouped_schedule(
+                    query.shape[1], kv_heads, sparse_v is not None
                 )
                 state = (
                     _build_index_query_map(
@@ -212,11 +227,19 @@ def _gather_attn_bwd_cuda(
                     local_v,
                 )
             )
+        empty_rope_grads = None
+        if _empty_rope(query_rope):
+            # Kernels see bare operands; autograd still needs gradients in the input shapes.
+            empty_rope_grads = tuple(
+                None if rope is None else rope.new_empty(rope.shape)
+                for rope in (query_rope, sparse_rope, local_rope)
+            )
+            query_rope = sparse_rope = local_rope = None
         # Autograd passes the forward's concrete choice, even if determinism changes.
         if backend == "cute":
             from . import cute
 
-            grads = cute._launch_backward(
+            dq, dsparse, dlocal, dqr, dsr, dlr, dsink = cute._launch_backward(
                 query,
                 local_kv,
                 sparse_kv,
@@ -234,50 +257,51 @@ def _gather_attn_bwd_cuda(
                 local_rope=local_rope,
             )
             # CuTe runs only shared values, so there are no value gradients.
-            return (*grads, None, None)
-        from .triton.backward import _launch_backward
+            dsparse_v = dlocal_v = None
+        else:
+            from .triton.backward import _launch_backward
 
-        selected_queries, block_offsets = state
-        query = query.contiguous()
-        kv_indices = kv_indices.contiguous()
-        sink = _triton_sink(query, attention_sink)
-        kv_heads = sparse_kv.shape[1]
-        if share_kv:
-            sparse_kv = sparse_kv.expand(-1, query.shape[1], -1, -1)
-            local_kv = None if local_kv is None else local_kv.expand(-1, query.shape[1], -1, -1)
-            sparse_v = None if sparse_v is None else sparse_v.expand(-1, query.shape[1], -1, -1)
-            local_v = None if local_v is None else local_v.expand(-1, query.shape[1], -1, -1)
-            sparse_rope = (
-                None if sparse_rope is None else sparse_rope.expand(-1, query.shape[1], -1, -1)
+            selected_queries, block_offsets = state
+            query, kv_indices, sink, kv_heads, pools = _triton_operands(
+                query,
+                kv_indices,
+                attention_sink,
+                share_kv,
+                sparse_kv,
+                local_kv,
+                sparse_v,
+                local_v,
+                sparse_rope,
+                local_rope,
             )
-            local_rope = (
-                None if local_rope is None else local_rope.expand(-1, query.shape[1], -1, -1)
+            sparse_kv, local_kv, sparse_v, local_v, sparse_rope, local_rope = pools
+            dq, dsparse, dlocal, dqr, dsr, dlr, dsink, dsparse_v, dlocal_v = _launch_backward(
+                query,
+                sparse_kv,
+                local_kv,
+                kv_indices,
+                selected_queries,
+                block_offsets,
+                sink,
+                cu_seqlens,
+                cu_seqlens_k,
+                output,
+                lse,
+                grad_output,
+                sliding_window_size,
+                share_kv,
+                scale,
+                kv_heads=kv_heads,
+                sparse_v=sparse_v,
+                local_v=local_v,
+                query_rope=query_rope,
+                sparse_rope=sparse_rope,
+                local_rope=local_rope,
+                # Recheck the mode at launch; eager code may have changed it since forward.
+                autotune=should_autotune(autotune),
             )
-        dq, dsparse, dlocal, dqr, dsr, dlr, dsink, dsparse_v, dlocal_v = _launch_backward(
-            query,
-            sparse_kv,
-            local_kv,
-            kv_indices,
-            selected_queries,
-            block_offsets,
-            sink,
-            cu_seqlens,
-            cu_seqlens_k,
-            output,
-            lse,
-            grad_output,
-            sliding_window_size,
-            share_kv,
-            scale,
-            kv_heads=kv_heads,
-            sparse_v=sparse_v,
-            local_v=local_v,
-            query_rope=query_rope,
-            sparse_rope=sparse_rope,
-            local_rope=local_rope,
-            # Recheck the mode at launch; eager code may have changed it since forward.
-            autotune=should_autotune(autotune),
-        )
+        if empty_rope_grads is not None:
+            dqr, dsr, dlr = empty_rope_grads
         return (
             dq,
             dsparse,
@@ -326,6 +350,8 @@ def _gather_attn_fwd_fake(
     output = _output_buffer(query, backend)
     state = []
     if needs_backward and (sliding_window_size != 0 or kv_indices.shape[-1] != 0):
+        if _empty_rope(query_rope):
+            query_rope = None
         if backend == "triton" and uses_grouped_schedule(
             heads, sparse_kv.shape[1], sparse_v is not None
         ):
@@ -336,7 +362,7 @@ def _gather_attn_fwd_fake(
                     kv_indices.new_empty((batch, tokens * kv_indices.shape[2]), dtype=torch.int32),
                     kv_indices.new_empty((batch, sparse_tokens + 1), dtype=torch.int32),
                 ]
-                if query_rope is None or query_rope.shape[-1] == 0
+                if query_rope is None
                 else [None, None]
             )
         else:
@@ -361,7 +387,7 @@ def _gather_attn_fwd_fake(
                 if local_kv is None:
                     kv = None
             kv_rope = None
-            if query_rope is not None and query_rope.shape[-1] != 0 and local_kv is not None:
+            if query_rope is not None and local_kv is not None:
                 if cu_seqlens is None:
                     kv_rope = query.new_empty(
                         (batch, 1, tokens + sparse_tokens, query_rope.shape[-1])

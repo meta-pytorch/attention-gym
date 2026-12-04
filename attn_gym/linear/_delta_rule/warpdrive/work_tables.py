@@ -75,11 +75,24 @@ from attn_gym.warpdrive.cache import (
 )
 from attn_gym.warpdrive.compat import SmemAllocator
 
+from .common import (
+    BATCH,
+    BATCH_END,
+    BATCH_START,
+    COMPUTE_END,
+    COMPUTE_START,
+    CUTE_DTYPES,
+    DSTATE_DST,
+    FINAL_DST,
+    HEAD,
+    RCP_LN2,
+    TORCH_NAMES,
+    WORK_ITEM_FIELDS,
+    WRITE_END,
+    WRITE_START,
+    chunk_series_rows,
+)
 from .ptx import ld_global_v, st_global_v
-
-WORK_ITEM_FIELDS = 10
-WORK_ITEM_FINAL_DST = 8
-WORK_ITEM_DSTATE_DST = 9
 
 # ---- split planner ---------------------------------------------------------------------------
 WARMUP_CAP_CHANNEL = 32  # per-channel gates: a cut saturates within one warp of chunks per side
@@ -103,7 +116,6 @@ P_BELOW = 8  # how far below the ideal-cap floor the fill-regime search may go
 # flip only where |H_window| < 2^-margin * |H_before|. e^-10 = 2^-14.4, so bf16 (half-ulp 2^-8)
 # keeps a 6.4-bit margin and fp16 (half-ulp 2^-11) a 3.4-bit margin.
 DEFAULT_LOG2_THRESHOLD = -10.0 / math.log(2.0)
-RCP_LN2 = 1.4426950408889634  # natural-log gates -> the scan's log2 domain
 
 # ---- order phase -----------------------------------------------------------------------------
 ORDER_THREADS = 1024
@@ -160,7 +172,7 @@ def chunk_scratch_rows(total_tokens: int, batch_size: int, b_t: int) -> int:
     """Rows of the ``(rows, HO)`` fp32 chunk scratch: sequence ``b``'s chunks start at row
     ``cu[b] // b_t + b`` (one extra row per sequence covers the ceil), plus the last row, which
     carries the plan."""
-    return total_tokens // b_t + batch_size + 1
+    return chunk_series_rows(total_tokens, batch_size, b_t) + 1
 
 
 def max_work_items(
@@ -381,18 +393,16 @@ def emit_item(
 ):
     """Append one row at the next ``mCount`` slot."""
     slot = Int32(cute.arch.atomic_add(mCount.iterator, Int32(1)))
-    mWorkItems[slot, 0] = batch_idx
-    mWorkItems[slot, 1] = head_idx
-    mWorkItems[slot, 2] = write_start
-    mWorkItems[slot, 3] = write_end
-    mWorkItems[slot, 4] = compute_start
-    mWorkItems[slot, 5] = compute_end
-    mWorkItems[slot, 6] = batch_start
-    mWorkItems[slot, 7] = batch_end
-    mWorkItems[slot, WORK_ITEM_FINAL_DST] = (
-        batch_idx if write_end == batch_num_chunks else Int32(-1)
-    )
-    mWorkItems[slot, WORK_ITEM_DSTATE_DST] = batch_idx if write_start == Int32(0) else Int32(-1)
+    mWorkItems[slot, BATCH] = batch_idx
+    mWorkItems[slot, HEAD] = head_idx
+    mWorkItems[slot, WRITE_START] = write_start
+    mWorkItems[slot, WRITE_END] = write_end
+    mWorkItems[slot, COMPUTE_START] = compute_start
+    mWorkItems[slot, COMPUTE_END] = compute_end
+    mWorkItems[slot, BATCH_START] = batch_start
+    mWorkItems[slot, BATCH_END] = batch_end
+    mWorkItems[slot, FINAL_DST] = batch_idx if write_end == batch_num_chunks else Int32(-1)
+    mWorkItems[slot, DSTATE_DST] = batch_idx if write_start == Int32(0) else Int32(-1)
 
 
 @cute.jit
@@ -645,7 +655,7 @@ def locate_row(b_t: cutlass.Constexpr[int], batch_size, mCuSeqlens, row0):
     hi = batch_size - Int32(1)
     while lo < hi:
         mid = (lo + hi + Int32(1)) // Int32(2)
-        take = cu_at(mCuSeqlens, mid) // Int32(b_t) + mid <= row0
+        take = chunk_series_rows(cu_at(mCuSeqlens, mid), mid, b_t) <= row0
         lo = mid if take else lo
         hi = hi if take else mid - Int32(1)
     return lo
@@ -725,11 +735,36 @@ def scan_row_sequence(
     batch_start = cu_at(mCuSeqlens, batch_idx)
     batch_end = cu_at(mCuSeqlens, batch_idx + 1)
     batch_num_chunks = cute.ceil_div(batch_end - batch_start, b_t)
-    chunk_value_base = batch_start // Int32(b_t) + batch_idx
+    chunk_value_base = chunk_series_rows(batch_start, batch_idx, b_t)
     span, num_blocks = span_choice(
         overhead_chunks, num_sms, batch_num_chunks, n_tiles, ideal_chunks, common, Int32(0)
     )
     return batch_start, batch_end, batch_num_chunks, chunk_value_base, span, num_blocks
+
+
+@cute.jit
+def advance_scan_row(
+    b_t: cutlass.Constexpr[int],
+    overhead_chunks: cutlass.Constexpr[int],
+    num_sms: cutlass.Constexpr[int],
+    n_tiles,
+    ideal_chunks,
+    common,
+    offsets,
+    batch,
+    batch_size,
+    row,
+    sequence,
+):
+    """Advance a warp's sequence bounds as its contiguous scratch rows cross boundaries."""
+    while (batch + Int32(1) < batch_size) and (
+        chunk_series_rows(cu_at(offsets, batch + 1), batch, b_t) + Int32(1) <= row
+    ):
+        batch = batch + Int32(1)
+        sequence = scan_row_sequence(
+            b_t, overhead_chunks, num_sms, n_tiles, ideal_chunks, common, offsets, batch
+        )
+    return batch, sequence
 
 
 @cute.kernel
@@ -765,41 +800,14 @@ def split_scan_channel_kernel(
         while blk < n_scan_blocks:
             row0 = (blk * Int32(SCAN_WARPS) + widx) * Int32(scan_rows)
             batch_idx = locate_row(b_t, batch_size, mCuSeqlens, row0)
-            batch_start, batch_end, batch_num_chunks, chunk_value_base, span, num_blocks = (
-                scan_row_sequence(
-                    b_t,
-                    overhead_chunks,
-                    num_sms,
-                    n_tiles,
-                    ideal_chunks,
-                    common,
-                    mCuSeqlens,
-                    batch_idx,
-                )
-            )
+            scan = (b_t, overhead_chunks, num_sms, n_tiles, ideal_chunks, common, mCuSeqlens)
+            sequence = scan_row_sequence(*scan, batch_idx)
             for rr in cutlass.range_constexpr(scan_rows):
                 row = row0 + Int32(rr)
-                while (batch_idx + Int32(1) < batch_size) and (
-                    cu_at(mCuSeqlens, batch_idx + 1) // Int32(b_t) + batch_idx + Int32(1) <= row
-                ):
-                    batch_idx = batch_idx + Int32(1)
-                    (
-                        batch_start,
-                        batch_end,
-                        batch_num_chunks,
-                        chunk_value_base,
-                        span,
-                        num_blocks,
-                    ) = scan_row_sequence(
-                        b_t,
-                        overhead_chunks,
-                        num_sms,
-                        n_tiles,
-                        ideal_chunks,
-                        common,
-                        mCuSeqlens,
-                        batch_idx,
-                    )
+                batch_idx, sequence = advance_scan_row(*scan, batch_idx, batch_size, row, sequence)
+                batch_start, batch_end, batch_num_chunks, chunk_value_base, span, num_blocks = (
+                    sequence
+                )
                 c = row - chunk_value_base
                 if (c >= 0) and (c < batch_num_chunks) and (num_blocks > 1):
                     if near_boundary(
@@ -893,41 +901,14 @@ def split_scan_scalar_kernel(
         while blk < n_scan_blocks:
             row0 = (blk * Int32(SCAN_WARPS) + widx) * Int32(scan_rows)
             batch_idx = locate_row(b_t, batch_size, mCuSeqlens, row0)
-            batch_start, batch_end, batch_num_chunks, chunk_value_base, _span, num_blocks = (
-                scan_row_sequence(
-                    b_t,
-                    overhead_chunks,
-                    num_sms,
-                    n_tiles,
-                    ideal_chunks,
-                    common,
-                    mCuSeqlens,
-                    batch_idx,
-                )
-            )
+            scan = (b_t, overhead_chunks, num_sms, n_tiles, ideal_chunks, common, mCuSeqlens)
+            sequence = scan_row_sequence(*scan, batch_idx)
             for rr in cutlass.range_constexpr(scan_rows):
                 row = row0 + Int32(rr)
-                while (batch_idx + Int32(1) < batch_size) and (
-                    cu_at(mCuSeqlens, batch_idx + 1) // Int32(b_t) + batch_idx + Int32(1) <= row
-                ):
-                    batch_idx = batch_idx + Int32(1)
-                    (
-                        batch_start,
-                        batch_end,
-                        batch_num_chunks,
-                        chunk_value_base,
-                        _span,
-                        num_blocks,
-                    ) = scan_row_sequence(
-                        b_t,
-                        overhead_chunks,
-                        num_sms,
-                        n_tiles,
-                        ideal_chunks,
-                        common,
-                        mCuSeqlens,
-                        batch_idx,
-                    )
+                batch_idx, sequence = advance_scan_row(*scan, batch_idx, batch_size, row, sequence)
+                batch_start, batch_end, batch_num_chunks, chunk_value_base, _span, num_blocks = (
+                    sequence
+                )
                 c = row - chunk_value_base
                 if (c >= 0) and (c < batch_num_chunks) and (num_blocks > 1):
                     # ---- clamped-log2 sum over the chunk, one head per lane --------------
@@ -993,7 +974,7 @@ def split_walk_kernel(
     batch_start = cu_at(mCuSeqlens, batch_idx)
     batch_end = cu_at(mCuSeqlens, batch_idx + 1)
     batch_num_chunks = cute.ceil_div(batch_end - batch_start, b_t)
-    chunk_value_base = batch_start // Int32(b_t) + batch_idx
+    chunk_value_base = chunk_series_rows(batch_start, batch_idx, b_t)
     span = Int32(0)
     num_blocks = Int32(1)
     if common >= Int32(0):
@@ -1331,30 +1312,30 @@ def write_item(
         slot, head_idx, row_start, row_end, num_chunks, final_dst, dstate_dst = piece_item_bounds(
             b_t, n_heads_out, mCuSeqlens, mRowBase, mSlotRows, src
         )
-        mWorkItems[dst, 0] = slot
-        mWorkItems[dst, 1] = head_idx
-        mWorkItems[dst, 2] = Int32(0)
-        mWorkItems[dst, 3] = num_chunks
-        mWorkItems[dst, 4] = Int32(0)
-        mWorkItems[dst, 5] = num_chunks
-        mWorkItems[dst, 6] = row_start
-        mWorkItems[dst, 7] = row_end
-        mWorkItems[dst, WORK_ITEM_FINAL_DST] = final_dst
-        mWorkItems[dst, WORK_ITEM_DSTATE_DST] = dstate_dst
+        mWorkItems[dst, BATCH] = slot
+        mWorkItems[dst, HEAD] = head_idx
+        mWorkItems[dst, WRITE_START] = Int32(0)
+        mWorkItems[dst, WRITE_END] = num_chunks
+        mWorkItems[dst, COMPUTE_START] = Int32(0)
+        mWorkItems[dst, COMPUTE_END] = num_chunks
+        mWorkItems[dst, BATCH_START] = row_start
+        mWorkItems[dst, BATCH_END] = row_end
+        mWorkItems[dst, FINAL_DST] = final_dst
+        mWorkItems[dst, DSTATE_DST] = dstate_dst
     elif cutlass.const_expr(source == "uncut"):
         batch_idx, head_idx, batch_start, batch_end, batch_num_chunks = gen_item_bounds(
             b_t, n_heads_out, mCuSeqlens, src
         )
-        mWorkItems[dst, 0] = batch_idx
-        mWorkItems[dst, 1] = head_idx
-        mWorkItems[dst, 2] = Int32(0)
-        mWorkItems[dst, 3] = batch_num_chunks
-        mWorkItems[dst, 4] = Int32(0)
-        mWorkItems[dst, 5] = batch_num_chunks
-        mWorkItems[dst, 6] = batch_start
-        mWorkItems[dst, 7] = batch_end
-        mWorkItems[dst, WORK_ITEM_FINAL_DST] = batch_idx
-        mWorkItems[dst, WORK_ITEM_DSTATE_DST] = batch_idx
+        mWorkItems[dst, BATCH] = batch_idx
+        mWorkItems[dst, HEAD] = head_idx
+        mWorkItems[dst, WRITE_START] = Int32(0)
+        mWorkItems[dst, WRITE_END] = batch_num_chunks
+        mWorkItems[dst, COMPUTE_START] = Int32(0)
+        mWorkItems[dst, COMPUTE_END] = batch_num_chunks
+        mWorkItems[dst, BATCH_START] = batch_start
+        mWorkItems[dst, BATCH_END] = batch_end
+        mWorkItems[dst, FINAL_DST] = batch_idx
+        mWorkItems[dst, DSTATE_DST] = batch_idx
     else:
         for f in cutlass.range_constexpr(WORK_ITEM_FIELDS):
             mWorkItems[dst, Int32(f)] = mStaging[src, Int32(f)]
@@ -1378,7 +1359,7 @@ def item_key(
     elif cutlass.const_expr(source == "uncut"):
         key = gen_item_bounds(b_t, n_heads_out, mCuSeqlens, src)[4]
     else:
-        key = mStaging[i, 5] - mStaging[i, 4]
+        key = mStaging[i, COMPUTE_END] - mStaging[i, COMPUTE_START]
     return key
 
 
@@ -1829,13 +1810,6 @@ def _check_int32(name: str, tensor: torch.Tensor, rows: int, cols: int | None = 
         raise ValueError(f"{name} needs at least {rows} rows, got {tensor.shape[0]}")
 
 
-_GATE_DTYPES = {
-    torch.float32: cutlass.Float32,
-    torch.bfloat16: cutlass.BFloat16,
-    torch.float16: cutlass.Float16,
-}
-
-
 @jit_cache
 def compile_split_table(static: SplitStatic, gate_dtype_name: str, use_int64_offsets: bool):
     """Compile :func:`launch_split_table` for one :class:`SplitStatic`; every extent is
@@ -1885,7 +1859,7 @@ def build_split_table(
     """Run the split planner standalone: the staged rows of natural-log ``gate`` into
     ``staging`` (``(>= max_work_items, WORK_ITEM_FIELDS)`` int32) and their count into
     ``work_count``; ``chunk_scratch`` is ``(>= chunk_scratch_rows, HO)`` fp32."""
-    if gate.ndim not in (2, 3) or gate.dtype not in _GATE_DTYPES:
+    if gate.ndim not in (2, 3) or gate.dtype not in TORCH_NAMES:
         raise ValueError("gate must be a (T, HO) or (T, HO, DK) fp32/bf16/fp16 tensor")
     batch = cu_seqlens.numel() - 1
     _check_int32("cu_seqlens", cu_seqlens, 2)
@@ -1905,7 +1879,9 @@ def build_split_table(
     facts = split_table_facts(
         gate, cu_seqlens, n_tiles=n_tiles, ideal_chunks=ideal_chunks, num_sms=num_sms, b_t=b_t
     )
-    fn = compile_split_table(facts.static, _GATE_DTYPES[gate.dtype].__name__, use_int64_offsets)
+    fn = compile_split_table(
+        facts.static, CUTE_DTYPES[TORCH_NAMES[gate.dtype]].__name__, use_int64_offsets
+    )
     fn(*facts.scalars(), gate, cu_seqlens, chunk_scratch, staging, work_count)
     return facts
 

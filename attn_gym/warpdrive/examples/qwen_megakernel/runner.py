@@ -246,13 +246,9 @@ class QwenMegakernel:
         self.rope = rope_table(weights.config, max_len, device)
         self.scratch = torch.zeros(op.scratch_layout.size, device=device, dtype=torch.int64)
         self.batch = op.batch
-        # (batch, vocab); ``logits`` is token 0's row at batch one, the whole tensor otherwise.
-        self.all_logits = torch.zeros(op.batch, op.vocab, device=device)
-        self.logits = self.all_logits[0] if op.batch == 1 else self.all_logits
+        self.logits = torch.zeros(op.batch, op.vocab, device=device)
         self.state = torch.zeros(op.state_words, device=device, dtype=torch.int32)
-        # (batch, 2) [token, pos]; ``step_info`` is token 0's ``(2,)`` row at batch one, as before.
-        self.all_steps = torch.zeros(op.batch, 2, device=device, dtype=torch.int32)
-        self.step_info = self.all_steps[0] if op.batch == 1 else self.all_steps
+        self.step_info = torch.zeros(op.batch, 2, device=device, dtype=torch.int32)
         # Per-CTA GEMV inputs of the streaming engine (one stub row otherwise).
         rows = self.max_ctas if op.streams_inputs else 1
         self.xscratch = torch.zeros(rows, op.x_slot, device=device, dtype=torch.bfloat16)
@@ -279,7 +275,7 @@ class QwenMegakernel:
         words = self.scratch[offset : offset + math.prod(shape)].view(shape)
         if name == "h_mid":
             words = words[:, : self.op.layers]
-        return words[0] if self.batch == 1 else words
+        return words
 
     def values(self, name: str) -> torch.Tensor:
         """A tagged buffer's fp32 values, ignoring the tags."""
@@ -288,9 +284,9 @@ class QwenMegakernel:
     def routed_experts(self) -> torch.Tensor:
         """MoE: the (layers, batch, experts_per_token) experts the last launch routed to, by rank:
         the top-k of its router logits, ties to the lower index as in the kernel."""
-        logits = self.values("router_logits")  # (layers, experts), batched (batch, layers, ...)
+        logits = self.values("router_logits")  # (batch, layers, experts)
         order = logits.sort(dim=-1, descending=True, stable=True).indices[..., : self.op.top_k]
-        return order[:, None] if self.batch == 1 else order.transpose(0, 1)
+        return order.transpose(0, 1)
 
     def set_values(self, name: str, values: torch.Tensor):
         """Publish ``values`` to a tagged buffer for the next launch; tests feed single
@@ -300,7 +296,7 @@ class QwenMegakernel:
         words[..., 1::2] = self.state[0] + 1
 
     def launch(self, k_cache: torch.Tensor, v_cache: torch.Tensor):
-        """One decode step for the tokens and positions in ``all_steps`` (``(batch, 2)``). Both are
+        """One decode step for the tokens and positions in ``step_info`` (``(batch, 2)``). Both are
         read on the device, so the caller keeps ``0 < pos < max_len`` and the tokens in the
         vocabulary, and runs one launch at a time: the scratch and epoch state belong to this
         runner. Caches: ``(layers, kv_heads, max_len, head_dim)`` at batch one, else with a
@@ -313,69 +309,75 @@ class QwenMegakernel:
                 raise ValueError(f"caches must be contiguous bf16 {shape}, got {cache.shape}")
             if cache.device != self.logits.device or cache.data_ptr() % 16:
                 raise ValueError("caches must be 16-byte aligned on the kernel's device (TMA)")
+        k_rows = k_cache.view(-1, HEAD_DIM)
+        v_rows = v_cache.view(-1, HEAD_DIM)
         w = self.weights
         # A traced step gives each launch its own profile buffer (trace.trace_session).
         traces = self.trace_buffers or [self.trace_buffer] * self.op.launches
         for launch, (table, workspace, trace) in enumerate(
             zip(self.tables, self.workspaces, traces)
         ):
-            self._launch_layer(w, k_cache, v_cache, launch, table, workspace, trace)
-
-    def _launch_layer(self, w, k_cache, v_cache, launch, table, workspace, trace):
-        self.fn(
-            self.wqkv,
-            self.wo,
-            self.wgu,
-            self.wd,
-            w.embed,
-            w.lm_head,
-            self.router,
-            k_cache.view(-1, HEAD_DIM),
-            v_cache.view(-1, HEAD_DIM),
-            self.scratch,
-            self.all_logits,
-            self.state,
-            self.all_steps,
-            trace,
-            w.input_ln,
-            w.post_ln,
-            w.q_norm,
-            w.k_norm,
-            w.final_norm,
-            self.rope,
-            self.xscratch,
-            self.xshared,
-            table,
-            workspace,
-            self.max_ctas,
-            launch,
-        )
+            self.fn(
+                self.wqkv,
+                self.wo,
+                self.wgu,
+                self.wd,
+                w.embed,
+                w.lm_head,
+                self.router,
+                k_rows,
+                v_rows,
+                self.scratch,
+                self.logits,
+                self.state,
+                self.step_info,
+                trace,
+                w.input_ln,
+                w.post_ln,
+                w.q_norm,
+                w.k_norm,
+                w.final_norm,
+                self.rope,
+                self.xscratch,
+                self.xshared,
+                table,
+                workspace,
+                self.max_ctas,
+                launch,
+            )
 
     def __call__(self, weights, token, pos: int, k_cache, v_cache) -> torch.Tensor:
-        """``decode_step_ref``'s signature: writes K/V at ``pos``, returns fp32 logits.
+        """Decode one token, returning ``(1, vocab)`` fp32 logits.
         ``weights`` must be the runner's own; they were packed at construction."""
         if weights is not self.weights:
             raise ValueError("weights must be the ones this QwenMegakernel was built from")
-        if not 0 < pos < self.max_len:
-            raise ValueError(f"need 0 < pos < max_len = {self.max_len}, got {pos}")
         if self.batch != 1:
             raise ValueError("a batched runner decodes with decode(tokens, positions, ...)")
-        self.step_info[0] = token
-        self.step_info[1] = pos
-        self.launch(k_cache, v_cache)
-        return self.logits.clone()
+        return self.decode(token, [pos], k_cache, v_cache)
 
     def decode(self, tokens, positions, k_cache, v_cache) -> torch.Tensor:
         """One step of ``batch`` sequences: sequence b decodes ``tokens[b]`` at ``positions[b]``
         (each in ``(0, max_len)``) and writes its K/V there; returns ``(batch, vocab)`` fp32
         logits."""
         positions = [int(pos) for pos in positions]
-        if len(positions) != self.batch or len(tokens) != self.batch:
+        if not isinstance(tokens, (int, torch.Tensor)):
+            tokens = torch.as_tensor(tokens, device="cpu")
+        token_count = tokens.size(0) if isinstance(tokens, torch.Tensor) and tokens.ndim else 1
+        if len(positions) != self.batch or token_count != self.batch:
             raise ValueError(f"need {self.batch} tokens and positions")
         if not all(0 < pos < self.max_len for pos in positions):
             raise ValueError(f"need 0 < pos < max_len = {self.max_len}, got {positions}")
-        # Tokens may be device tensors (a previous step's argmax): copy, never read back.
-        self.all_steps[:, 0].copy_(torch.as_tensor(tokens).reshape(-1), non_blocking=True)
-        self.all_steps[:, 1].copy_(torch.tensor(positions, dtype=torch.int32), non_blocking=True)
+        step_tokens, step_positions = self.step_info.unbind(1)
+        # Fill host scalars directly; copy device tokens (e.g. argmax) without reading them back.
+        if isinstance(tokens, int):
+            step_tokens.fill_(tokens)
+        else:
+            step_tokens.copy_(tokens.reshape(-1), non_blocking=True)
+        if self.batch == 1:
+            step_positions.fill_(positions[0])
+        else:
+            step_positions.copy_(
+                torch.tensor(positions, device="cpu", dtype=torch.int32), non_blocking=True
+            )
         self.launch(k_cache, v_cache)
-        return self.all_logits.clone()
+        return self.logits.clone()

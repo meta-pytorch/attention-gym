@@ -20,7 +20,9 @@ import torch.nn.functional as F
 from attn_gym.warpdrive.examples.bench_support import (
     CudaBenchmarkStats,
     benchmark_cuda_graph_stats,
+    capture,
     provenance,
+    replay_timed,
     settle,
 )
 from attn_gym.warpdrive.examples.qwen_megakernel import QwenMegakernel
@@ -221,22 +223,12 @@ def decode_step_fast_batch(
 
 @torch.no_grad()
 def profile_step(fn: Callable[[], torch.Tensor]) -> dict:
-    for _ in range(3):
-        fn()
-    torch.cuda.synchronize()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        fn()
-    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
-        graph.replay()
-        torch.cuda.synchronize()
-    kernels = {}
+    captured = capture(fn, 1)
+    _, samples = replay_timed(captured.graph, reps=1, warmup=0)
+    kernels = {name: sum(times) for name, times in samples.items()}
     categories = {"gemm_gemv": 0.0, "attention": 0.0, "elementwise_other": 0.0}
-    for event in prof.events():
-        if event.device_type != torch.autograd.DeviceType.CUDA or event.device_time <= 0:
-            continue
-        kernels[event.name] = kernels.get(event.name, 0.0) + event.device_time
-        name = event.name.lower()
+    for kernel, total in kernels.items():
+        name = kernel.lower()
         category = (
             "attention"
             if any(word in name for word in ("native_sdpa", "flash", "fmha", "lean_reduction"))
@@ -244,15 +236,11 @@ def profile_step(fn: Callable[[], torch.Tensor]) -> dict:
             if any(word in name for word in ("gemm", "gemv", "matmul", "nvjet", "_mm_"))
             else "elementwise_other"
         )
-        categories[category] += event.device_time
+        categories[category] += total
     return {
         "category_us": categories,
         "top_kernel_us": sorted(kernels.items(), key=lambda item: item[1], reverse=True)[:15],
-        "kernel_count": sum(
-            1
-            for event in prof.events()
-            if event.device_type == torch.autograd.DeviceType.CUDA and event.device_time > 0
-        ),
+        "kernel_count": sum(map(len, samples.values())),
     }
 
 
@@ -273,24 +261,17 @@ def time_step(
     """
     if warmup < 1:
         raise ValueError("warmup must be positive (preflight is required before timing)")
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        for _ in range(warmup):
-            expected = fn()
-    torch.cuda.current_stream().wait_stream(stream)
-    torch.cuda.synchronize()
     if cuda_graph:
-        expected = expected.clone()
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            output = fn()
-        output.fill_(float("nan"))
-        graph.replay()
-        torch.cuda.synchronize()
-        torch.testing.assert_close(output, expected)
-        settle([graph], settle_seconds)
-        return benchmark_cuda_graph_stats(graph, num_iters=iters, warmup_iters=warmup)
+        expected = fn().clone()
+        captured = capture(fn, 1, warmup=warmup)
+        captured.output.fill_(float("nan"))
+        captured.graph.replay()
+        torch.testing.assert_close(captured.output, expected)
+        settle([captured.graph], settle_seconds)
+        return benchmark_cuda_graph_stats(captured.graph, num_iters=iters, warmup_iters=warmup)
+    for _ in range(warmup):
+        fn()
+    torch.cuda.synchronize()
     starts = [torch.cuda.Event(enable_timing=True) for _ in range(iters)]
     ends = [torch.cuda.Event(enable_timing=True) for _ in range(iters)]
     for start, end in zip(starts, ends):
@@ -462,7 +443,7 @@ def main() -> None:
             runner = QwenMegakernel(weights, max_len, engine=args.engine)
             for cache in caches:
                 cache[:, :, pos].fill_(float("nan"))
-            metrics = compare_logits(runner(weights, token, pos, *caches), reference, high)
+            metrics = compare_logits(runner(weights, token, pos, *caches)[0], reference, high)
             report["correctness"][str(ctx_len)]["megakernel"] = metrics
             print(f"ctx={ctx_len} megakernel_correctness={json.dumps(metrics)}", flush=True)
             check_budget("megakernel", metrics)

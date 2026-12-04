@@ -180,33 +180,6 @@ def test_runtime_cache_preserves_scalar_representation(isolated_cache, first, se
     assert compile_kernel.cache_info() == cute_cache.CacheInfo(hits=2, misses=2, currsize=2)
 
 
-def test_explicit_cache_key_is_shared_by_memory_disk_and_precompile(isolated_cache):
-    compile_count = 0
-
-    @cute_cache.jit_cache(cache_key=lambda _value: "shared")
-    def compile_kernel(value: str) -> FakeCompiled:
-        nonlocal compile_count
-        compile_count += 1
-        return FakeCompiled(value)
-
-    assert not compile_kernel.is_cached("first")
-    compile_kernel.precompile("first")
-    assert compile_kernel.is_cached("second")
-    assert compile_kernel("second")() == "first"
-    assert compile_kernel.cache_info() == cute_cache.CacheInfo(hits=1, misses=0, currsize=1)
-    compile_kernel.cache_clear()
-    assert compile_kernel("third")() == "first"
-    assert compile_count == 1
-    assert len(list(isolated_cache.rglob("*.o"))) == 1
-
-    @cute_cache.jit_cache(cache_key=lambda _value: [])
-    def unhashable(value: str) -> FakeCompiled:
-        return FakeCompiled(value)
-
-    with pytest.raises(TypeError, match="cache_key must return a hashable value"):
-        unhashable("value")
-
-
 def test_uncached_calls_bypass_both_caches(isolated_cache):
     compile_count = 0
 
@@ -280,14 +253,23 @@ def test_cached_calls_restore_the_trace_record(isolated_cache):
     assert compile_count == 1
     assert compile_kernel.cache_info() == cute_cache.CacheInfo(hits=1, misses=0, currsize=1)
 
-    next(isolated_cache.rglob("*.trace")).write_bytes(b"truncated")
+    trace = next(isolated_cache.rglob("*.trace"))
+    trace.write_bytes(b"truncated")
+    compile_kernel.precompile(TracedConfig("a"))  # checks presence, not contents
+    assert compile_count == 1
     compile_kernel.cache_clear()
     rebuilt = TracedConfig("a")
     assert compile_kernel(rebuilt)() == "a" and rebuilt.found == "traced a"
     assert compile_count == 2  # an unreadable record recompiles and republishes it
     assert compile_kernel.is_cached(TracedConfig("a"))
-    next(isolated_cache.rglob("*.trace")).unlink()
+    trace.unlink()
     assert not compile_kernel.is_cached(TracedConfig("a"))
+    compile_kernel.precompile(TracedConfig("a"))
+    compile_kernel.cache_clear()
+    warm = TracedConfig("a")
+    assert compile_kernel(warm)() == "a" and warm.found == "traced a"
+    assert compile_kernel.cache_info() == cute_cache.CacheInfo(hits=1, misses=0, currsize=1)
+    assert compile_count == 3
 
 
 class MemoOwner:

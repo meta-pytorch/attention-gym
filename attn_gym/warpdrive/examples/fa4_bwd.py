@@ -67,7 +67,6 @@ after their last reading MMA commits. This also requires one item per CTA.
 The default plan uses 231 KB of the 232 KB limit.
 """
 
-import math
 from dataclasses import dataclass
 from types import SimpleNamespace
 
@@ -113,6 +112,7 @@ from attn_gym.warpdrive import (
 )
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
 from attn_gym.warpdrive.compat import LayoutEnum
+from attn_gym.warpdrive.examples.fa4_common import LOG2_E, umma
 from attn_gym.warpdrive.examples.tma_tiles import tma_partition_tiles
 
 TILE_M = 128  # Q rows per tile (the MMA N of S^T and dP^T)
@@ -127,7 +127,6 @@ PAIR_DQ_COLS, PAIR_DQ_STAGES = 8, 4
 XCHG_ELEMS = TILE_N * (TILE_M // 2)  # the exchanged dS half: 128 keys x 64 queries
 XCHG_BYTES = XCHG_ELEMS * 2  # bf16
 EPI_COLS = 64  # dK/dV columns per compute warpgroup (one 128-byte-row TMA store box)
-LOG2_E = math.log2(math.e)
 
 
 @dataclass(frozen=True)
@@ -197,14 +196,6 @@ def half_cols(t, wg):
     shape = cute.product_each(t.shape)
     t = cute.logical_divide(t, (shape[0], shape[1] // 2))
     return t[(None, (None, wg)) + (None,) * (cute.rank(t) - 2)]
-
-
-def umma(tiled_mma, acc, a, b, accumulate):
-    """Issue a tile's tcgen05.mma K blocks; ``accumulate`` may be dynamic."""
-    atom = cute.make_mma_atom(tiled_mma.op)
-    for k in range(cute.size(a.shape[2])):
-        atom.set(tcgen05.Field.ACCUMULATE, accumulate if k == 0 else True)
-        cute.gemm(atom, acc, a[None, None, k], b[None, None, k], acc)
 
 
 class FlashAttentionBackward(WarpSpecialized):

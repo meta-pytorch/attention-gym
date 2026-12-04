@@ -6,9 +6,12 @@ from __future__ import annotations
 
 import torch
 
-from attn_gym._backends.arch import SM100_KERNELS_REQUIREMENT, runs_sm100_kernels
+from attn_gym._backends.arch import (
+    SM100_KERNELS_REQUIREMENT,
+    device_runs_sm100_kernels,
+)
 from attn_gym._backends.cute import tensor_supports_contiguous_dim, tensor_supports_tma
-from attn_gym._backends.cute.utils import get_device_properties
+from attn_gym._cu_seqlens import validate_packed_offsets
 from attn_gym.linear._delta_rule.paged_state import PagedState
 from attn_gym.linear._delta_rule.validation import resolve_scale
 
@@ -21,8 +24,7 @@ def validate_available(q: torch.Tensor) -> None:
     """Validate the device contract without launching asynchronous work."""
     if not q.is_cuda:
         raise ValueError("the warpdrive KDA backend requires CUDA tensors")
-    properties = get_device_properties(q.device)
-    if not runs_sm100_kernels((properties.major, properties.minor)):
+    if not device_runs_sm100_kernels(q.device):
         raise ValueError(f"the warpdrive KDA backend requires {SM100_KERNELS_REQUIREMENT}")
 
 
@@ -88,15 +90,7 @@ def run_forward_on_current_device(
         raise TypeError("q, k, value, and gate require a TMA-compatible inner mode")
     if not tensor_supports_contiguous_dim(beta, alignment_bytes=4):
         raise TypeError("beta requires a contiguous, element-aligned inner mode")
-    if (
-        cu_seqlens.ndim != 1
-        or cu_seqlens.shape[0] < 2
-        or cu_seqlens.dtype != torch.int32
-        or not cu_seqlens.is_contiguous()
-    ):
-        raise TypeError("cu_seqlens must be a contiguous int32 vector")
-    if not cu_seqlens.is_cuda or cu_seqlens.device != q.device:
-        raise ValueError("cu_seqlens must be on the input CUDA device")
+    validate_packed_offsets(cu_seqlens, q.device)
 
     num_sequences = cu_seqlens.shape[0] - 1
     if paged_state is not None:

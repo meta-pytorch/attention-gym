@@ -9,7 +9,7 @@ from torch import Tensor
 
 from attn_gym._backends.arch import runs_sm100_kernels
 
-from .validation import validate_precision
+from .validation import validate_dense_candidate_count, validate_precision
 
 torch.library.define(
     "attn_gym::_indexer",
@@ -39,41 +39,35 @@ def _indexer_cuda(
     Deterministic mode is read when this implementation executes, so compiled
     calls see the current setting; CUDA Graph replay keeps the kernel captured.
     """
-    if q.dtype == torch.float8_e4m3fn and (cu_seqlens is not None or cu_seqlens_k is not None):
+    if (cu_seqlens is not None or cu_seqlens_k is not None) and q.dtype == torch.float8_e4m3fn:
         raise ValueError("MXFP8 indexing does not support packed cu_seqlens.")
     if backend == "auto":
         capability = torch.cuda.get_device_capability(q.device)
         backend = "cute" if runs_sm100_kernels(capability) else "triton"
-    match backend:
-        case "cute" | "triton" if batch_invariant:
-            validate_precision(q, k, weights, q_scale, k_scale, batch_invariant=True)
-            from .impl.batch_invariant import launch
+    if backend not in ("cute", "triton"):
+        raise ValueError(f"unknown indexer backend {backend!r}")
+    if backend == "triton" and not batch_invariant and q.dtype == torch.float8_e4m3fn:
+        raise ValueError(
+            "Triton does not support MXFP8; fused MXFP8 scoring requires the CuTe "
+            "backend (SM100 or SM103)."
+        )
+    validate_precision(q, k, weights, q_scale, k_scale, batch_invariant=batch_invariant)
+    if compress_ratio < 1:
+        raise ValueError(f"compress_ratio must be positive, got {compress_ratio}.")
+    if cu_seqlens is None:
+        validate_dense_candidate_count(q.shape[1], k.shape[1], compress_ratio)
+    if batch_invariant:
+        from .impl.batch_invariant import launch
 
-            return launch(
-                q,
-                k,
-                weights,
-                topk,
-                causal,
-                compress_ratio,
-                cu_seqlens,
-                cu_seqlens_k,
-                backend=backend,
-            )
-        case "cute":
-            from .impl.cute import launch
-        case "triton":
-            if q.dtype == torch.float8_e4m3fn:
-                raise ValueError(
-                    "Triton does not support MXFP8; fused MXFP8 scoring requires the CuTe "
-                    "backend (SM100 or SM103)."
-                )
-            validate_precision(q, k, weights, q_scale, k_scale)
-            from .impl.triton import launch
+        return launch(
+            q, k, weights, topk, causal, compress_ratio, cu_seqlens, cu_seqlens_k, backend=backend
+        )
+    if backend == "triton":
+        from .impl.triton import launch
 
-            return launch(q, k, weights, topk, causal, compress_ratio, cu_seqlens, cu_seqlens_k)
-        case _:
-            raise ValueError(f"unknown indexer backend {backend!r}")
+        return launch(q, k, weights, topk, causal, compress_ratio, cu_seqlens, cu_seqlens_k)
+    from .impl.cute import launch
+
     candidate_bounds = None
     if cu_seqlens is not None:
         from .impl.triton import prepare_candidate_bounds

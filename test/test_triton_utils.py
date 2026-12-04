@@ -9,13 +9,14 @@
 import pytest
 import torch
 
+from attn_gym._backends.layout import storage_cosize
+
 triton = pytest.importorskip("triton")
 tl = pytest.importorskip("triton.language")
 triton_utils = pytest.importorskip("attn_gym._backends.triton.utils")
 fixed_tree_sum = triton_utils.fixed_tree_sum
 ptr_offset = triton_utils.ptr_offset
 requires_int64_offsets = triton_utils.requires_int64_offsets
-storage_cosize = triton_utils.storage_cosize
 
 
 @triton.jit

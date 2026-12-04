@@ -13,14 +13,17 @@ from collections.abc import Callable
 
 import torch
 
-from attn_gym._backends.arch import SM100_KERNELS_REQUIREMENT, runs_sm100_kernels
+from attn_gym._backends.arch import (
+    SM100_KERNELS_REQUIREMENT,
+    get_device_properties,
+    runs_sm100_kernels,
+)
 from attn_gym._backends.cute import (
     TMA_ALIGNMENT_BYTES,
-    get_device_properties,
     tensor_supports_contiguous_dim,
     tensor_supports_tma,
 )
-from attn_gym._backends.cute.utils import initialized_cuda_device, requires_int64_abi
+from attn_gym._backends.cute.utils import cute_dtype, initialized_cuda_device, requires_int64_abi
 from attn_gym.utils import cdiv
 from attn_gym.warpdrive.cache import (
     compile_tvm_ffi,
@@ -28,8 +31,6 @@ from attn_gym.warpdrive.cache import (
     jit_cache,
 )
 from attn_gym.warpdrive.cache.target import compile_target_scope, detect_compile_target
-
-from ..validation import validate_precision
 
 _HEAD_DIM_GRANULARITY = 16
 _MAX_SEQUENCE = 1 << 20
@@ -67,7 +68,7 @@ def _compile_scores(
     from .cute_score_generic import IndexerGenericScoreKernel
     from .cute_score_inputs import fake_score_operands
 
-    io_dtype = cutlass.BFloat16 if dtype == torch.bfloat16 else cutlass.Float16
+    io_dtype = cute_dtype(dtype).cute_type
     operation = (
         IndexerScoreKernel if heads in (32, 64) and head_dim == 128 else IndexerGenericScoreKernel
     )(
@@ -224,17 +225,15 @@ def launch(
     Packed ``candidate_bounds[T, 2]`` gives each query's valid global interval; both
     kernels read it in their prologues, scoring and selecting only that interval, and
     returned indices are relative to its start. Bounds must describe complete documents
-    with per-document floor compression, not arbitrary cached queries.
+    with per-document floor compression, not arbitrary cached queries. The registered op
+    validates precision and excludes MXFP8 with packed bounds before calling this launcher.
     """
     import cutlass
 
-    validate_precision(q, k, weights, q_scale, k_scale)
     scaled = q_scale is not None
     if q.dtype == torch.float8_e4m3fn and not scaled:
         raise ValueError("fused E4M3FN scoring requires both q_scale and k_scale.")
     packed = candidate_bounds is not None
-    if scaled and packed:
-        raise ValueError("MXFP8 indexing does not support packed cu_seqlens.")
     _validate(q, k)
     batch, tokens, heads, head_dim = q.shape
     candidates = k.shape[1]

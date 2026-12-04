@@ -32,9 +32,8 @@ def reached_compiler(*args, **kwargs):
     raise RuntimeError("reached the compiler")
 
 
-# The builders select warm launches through these jit_cache lookups before compiling.
+# The builders select warm launches through jit_cache.by_args before compiling.
 reached_compiler.by_args = reached_compiler
-reached_compiler.by_static_key = reached_compiler
 
 PRECISION = {"precision": OperandDtypes("tf32", "tf32")}
 OPS = {
@@ -72,7 +71,7 @@ def test_kda_bprop_summary_rejects_unsupported_geometry():
     import cutlass
 
     with pytest.raises(ValueError):
-        kda_bprop_summary.bundle_hook(cutlass.BFloat16, cutlass.Float32, 96, 96, True)
+        kda_bprop_summary.bundle_hook(cutlass.BFloat16, cutlass.Float32, 96, 96)
 
 
 def packed(*shape, dtype=torch.bfloat16):
@@ -88,7 +87,7 @@ def run_kda_forward(tokens):
 
 
 @needs_cuda
-@pytest.mark.parametrize("invalid", [None, "n_tiles", "interval", "work_rows"])
+@pytest.mark.parametrize("invalid", [None, "n_tiles", "work_rows"])
 def test_kda_warmup_forward_rejects_invalid_plan_buffers(monkeypatch, invalid):
     """The real uncut plan reaches the compiler; corrupting one of its buffers fails before
     compiling."""
@@ -99,8 +98,6 @@ def test_kda_warmup_forward_rejects_invalid_plan_buffers(monkeypatch, invalid):
     def corrupt(**kwargs):
         if invalid == "n_tiles":
             kwargs["n_tiles"] += 1
-        elif invalid == "interval":
-            kwargs["checkpoint_every_n_tokens"] = 8
         elif invalid == "work_rows":
             kwargs["work_items"] = kwargs["work_items"][:1]
         return build(**kwargs)
