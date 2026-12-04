@@ -54,6 +54,7 @@ DEFAULT_LOCK_TIMEOUT_SECONDS = 600.0
 
 P = ParamSpec("P")
 T = TypeVar("T")
+Hit = TypeVar("Hit")
 
 _compile_lock = threading.Lock()
 _compile_lock_pid = os.getpid()
@@ -350,7 +351,6 @@ def jit_cache(
     persistent: bool = True,
     lock_timeout: float = DEFAULT_LOCK_TIMEOUT_SECONDS,
     extra_sources: Iterable[str | os.PathLike[str]] = (),
-    cache_key: Callable[P, Hashable] | None = None,
     uncached: Callable[P, bool] | None = None,
 ) -> Callable[P, T]:
     """Cache a ``cute.compile`` function in memory and optionally on disk.
@@ -378,7 +378,6 @@ def jit_cache(
             its base ``CacheStorageError`` for any failure to lock or write the entry.
         extra_sources: Inputs import analysis cannot see, such as files read while tracing or
             code outside the package.
-        cache_key: Explicit structural key computed from the arguments, used instead of them.
         uncached: Calls for which it returns true compile without reading or filling either
             cache and count as misses. Use it when the caller needs the compile's trace-time
             side effects, such as a recorded protocol trace.
@@ -389,7 +388,6 @@ def jit_cache(
             persistent=persistent,
             lock_timeout=lock_timeout,
             extra_sources=extra_sources,
-            cache_key=cache_key,
             uncached=uncached,
         )
     if lock_timeout <= 0:
@@ -451,29 +449,43 @@ def jit_cache(
         compiled = _compile(fn, args, kwargs)
         return compiled, _trace_records(holders)
 
-    def compile_and_publish(
+    def read_or_publish(
         entry: _CacheEntry,
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
+        holders: list[Any],
+        probe: Callable[[_CacheEntry, list[Any]], Hit | None],
         *,
         strict: bool,
-    ) -> tuple[T, Any]:
-        built = compile_traced(args, kwargs, _trace_holders(args, kwargs))
-        try:
-            if built[1] is not None:
-                _publish_records(built[1], entry.trace_path)
-            _publish_compiled(built[0], entry.object_path)
-        except Exception as error:
-            if strict and isinstance(error, OSError):
-                raise CacheStorageError(f"could not write {entry.object_path}") from error
-            if strict:
-                raise
-            logger.warning(
-                "Could not persist CuTeDSL cache artifact %s",
-                entry.object_path,
-                exc_info=True,
-            )
-        return built
+    ) -> tuple[Hit | tuple[T, Any], bool]:
+        """Return the probe result on a hit or a new build on a miss, plus the hit flag."""
+        if found := probe(entry, holders):
+            return found, True
+        with _FileLock(entry.lock_path, lock_timeout):
+            if found := probe(entry, holders):
+                return found, True
+            if strict or entry.object_path.exists():
+                if not strict:
+                    logger.warning(
+                        "Replacing corrupt CuTeDSL cache artifact %s", entry.object_path
+                    )
+                entry.object_path.unlink(missing_ok=True)
+            built = compile_traced(args, kwargs, holders)
+            try:
+                if built[1] is not None:
+                    _publish_records(built[1], entry.trace_path)
+                _publish_compiled(built[0], entry.object_path)
+            except Exception as error:
+                if strict:
+                    if isinstance(error, OSError):
+                        raise CacheStorageError(f"could not write {entry.object_path}") from error
+                    raise
+                logger.warning(
+                    "Could not persist CuTeDSL cache artifact %s",
+                    entry.object_path,
+                    exc_info=True,
+                )
+            return built, False
 
     def entry_complete(entry: _CacheEntry, holders: list[Any]) -> bool:
         if not _artifact_exists(entry.object_path):
@@ -494,18 +506,6 @@ def jit_cache(
     def disk_cache_enabled() -> bool:
         return persistent and cache_enabled()
 
-    def key_arguments(
-        args: tuple[Any, ...], kwargs: dict[str, Any]
-    ) -> tuple[tuple[Any, ...], dict[str, Any]]:
-        if cache_key is None:
-            return args, kwargs
-        static_key = cache_key(*args, **kwargs)
-        try:
-            hash(static_key)
-        except TypeError as error:
-            raise TypeError("jit_cache cache_key must return a hashable value") from error
-        return (static_key,), {}
-
     @functools.wraps(fn)
     def wrapper(*args: P.args, **kwargs: P.kwargs) -> T:
         nonlocal hits, misses
@@ -516,7 +516,7 @@ def jit_cache(
                 misses += 1
             return compiled
         target = get_compile_target()
-        memo = getattr(args[0], "__cute_memo__", None) if args and cache_key is None else None
+        memo = getattr(args[0], "__cute_memo__", None) if args else None
         if memo is None or kwargs:
             return lookup(args, kwargs, target)
         rest = fast_key(args[1:]) if len(args) > 1 else ()
@@ -568,10 +568,9 @@ def jit_cache(
 
     def lookup(args: tuple[Any, ...], kwargs: dict[str, Any], target: CompileTarget) -> T:
         nonlocal hits
-        key_args, key_kwargs = key_arguments(args, kwargs)
-        runtime_key = fast_key((key_args, tuple(key_kwargs.items())))
+        runtime_key = fast_key((args, tuple(kwargs.items())))
         if runtime_key is None:
-            runtime_key = _make_runtime_key(key_args, key_kwargs, target)
+            runtime_key = _make_runtime_key(args, kwargs, target)
         else:
             runtime_key = (_target_key(target), runtime_key)
         holders = _trace_holders(args, kwargs)
@@ -583,7 +582,7 @@ def jit_cache(
             _restore_traces(holders, built[1])
             return built[0]
 
-        entry = _cache_entry(fn, key_args, key_kwargs, source_paths, target)
+        entry = _cache_entry(fn, args, kwargs, source_paths, target)
         cached = {"runtime_key": runtime_key, "holders": holders}
         with state_lock:
             if entry.key in memory_cache:
@@ -600,31 +599,18 @@ def jit_cache(
                 built = compile_traced(args, kwargs, holders)
                 return remember(entry.key, built, hit=False, **cached)
 
-            built = load_from_disk(entry, holders)
-            if built is not None:
-                return remember(entry.key, built, hit=True, **cached)
-
             try:
-                with _FileLock(entry.lock_path, lock_timeout):
-                    built = load_from_disk(entry, holders)
-                    if built is not None:
-                        return remember(entry.key, built, hit=True, **cached)
-                    if entry.object_path.exists():
-                        logger.warning(
-                            "Replacing corrupt CuTeDSL cache artifact %s",
-                            entry.object_path,
-                        )
-                        entry.object_path.unlink(missing_ok=True)
-                    built = compile_and_publish(entry, args, kwargs, strict=False)
-                    return remember(entry.key, built, hit=False, **cached)
+                built, hit = read_or_publish(
+                    entry, args, kwargs, holders, load_from_disk, strict=False
+                )
             except CacheLockError:
                 logger.warning(
                     "CuTeDSL cache lock unavailable for key %s; compiling without disk cache",
                     entry.key,
                     exc_info=True,
                 )
-                built = compile_traced(args, kwargs, holders)
-                return remember(entry.key, built, hit=False, **cached)
+                built, hit = compile_traced(args, kwargs, holders), False
+            return remember(entry.key, built, hit=hit, **cached)
 
     def by_static_key(static_key: Hashable, compile_call: Callable[[], T]) -> T:
         """Return the launch cached under a caller-computed ``static_key``.
@@ -666,21 +652,14 @@ def jit_cache(
         """Populate one disk entry without loading or returning the artifact."""
         if not disk_cache_enabled():
             raise RuntimeError("parallel CuTeDSL precompilation requires the disk cache")
-        key_args, key_kwargs = key_arguments(args, kwargs)
-        entry = _cache_entry(fn, key_args, key_kwargs, source_paths, get_compile_target())
-        holders = _trace_holders(args, kwargs)
-        if entry_complete(entry, holders):
-            return
-        with _FileLock(entry.lock_path, lock_timeout):
-            if entry_complete(entry, holders):
-                return
-            entry.object_path.unlink(missing_ok=True)
-            compile_and_publish(entry, args, kwargs, strict=True)
+        entry = _cache_entry(fn, args, kwargs, source_paths, get_compile_target())
+        read_or_publish(
+            entry, args, kwargs, _trace_holders(args, kwargs), entry_complete, strict=True
+        )
 
     def is_cached(*args: P.args, **kwargs: P.kwargs) -> bool:
         """Whether this call has a nonempty disk entry, with trace records if it needs them."""
-        key_args, key_kwargs = key_arguments(args, kwargs)
-        entry = _cache_entry(fn, key_args, key_kwargs, source_paths, get_compile_target())
+        entry = _cache_entry(fn, args, kwargs, source_paths, get_compile_target())
         return entry_complete(entry, _trace_holders(args, kwargs))
 
     def prepare_cache() -> None:

@@ -137,86 +137,49 @@ _chunk_fwd_o = TritonTuner(
 )
 
 
-def chunk_gdn_fwd_output_dense(
+def chunk_gdn_fwd_output(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
     h: torch.Tensor,
     cumulative_gate: torch.Tensor,
     scale: float,
+    metadata: RaggedChunkMetadata | None,
     *,
     autotune: bool,
 ) -> torch.Tensor:
-    """Compose dense GQA-capable BT64 output without materializing Aqk."""
+    """Compose dense or packed GQA output without materializing Aqk."""
+    if metadata is not None:
+        metadata.validate_chunk_size(64)
     batch, tokens, key_heads, key_dim = q.shape
     value_heads, value_dim = v.shape[2:]
-    if k.shape != q.shape or v.shape[:2] != q.shape[:2] or value_heads % key_heads:
-        raise ValueError("dense fused chunk GDN requires matching Q/K and H % HK == 0")
-    if batch != 1 or tokens % 64 or (key_dim, value_dim) not in ((64, 64), (128, 128)):
-        raise ValueError(
-            "dense fused chunk GDN requires B=1, complete BT64 chunks, and K=V in {64, 128}"
-        )
-    chunks = tokens // 64
+    if metadata is None:
+        if k.shape != q.shape or v.shape[:2] != q.shape[:2] or value_heads % key_heads:
+            raise ValueError("dense fused chunk GDN requires matching Q/K and H % HK == 0")
+        if batch != 1 or tokens % 64 or (key_dim, value_dim) not in ((64, 64), (128, 128)):
+            raise ValueError(
+                "dense fused chunk GDN requires B=1, complete BT64 chunks, and K=V in {64, 128}"
+            )
+        chunks = tokens // 64
+        cu_seqlens = chunk_offsets = None
+        num_sequences = 0
+    else:
+        if batch != 1 or k.shape != q.shape or v.shape[:2] != q.shape[:2]:
+            raise ValueError("packed fused chunk GDN requires B=1 and matching Q/K token axes")
+        if value_heads % key_heads or (key_dim, value_dim) not in ((64, 64), (128, 128)):
+            raise ValueError("packed fused chunk GDN requires K=V in {64, 128} and H % HK == 0")
+        chunks = metadata.capacity
+        cu_seqlens, chunk_offsets = metadata.cu_seqlens, metadata.chunk_offsets
+        num_sequences = cu_seqlens.shape[0] - 1
     if h.shape != (batch, chunks, value_heads, key_dim, value_dim):
-        raise ValueError("h must contain one [K,V] entry state per chunk and head")
-
-    output = torch.empty(v.shape, dtype=v.dtype, device=v.device)
-
-    def grid(meta):
-        return (triton.cdiv(value_dim, meta["BV"]), chunks, batch * value_heads)
-
-    _chunk_fwd_o[grid](
-        q=q,
-        k=k,
-        v=v,
-        q_stride_t=q.stride(1),
-        k_stride_t=k.stride(1),
-        v_stride_t=v.stride(1),
-        h=h,
-        g=cumulative_gate,
-        o=output,
-        cu_seqlens=None,
-        chunk_offsets=None,
-        IS_VARLEN=False,
-        scale=scale,
-        T=tokens,
-        num_sequences=0,
-        H=key_heads,
-        HV=value_heads,
-        K=key_dim,
-        V=value_dim,
-        BT=64,
-        autotune=autotune,
-    )
-    return output
-
-
-def chunk_gdn_fwd_output_packed(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    h: torch.Tensor,
-    cumulative_gate: torch.Tensor,
-    scale: float,
-    metadata: RaggedChunkMetadata,
-    *,
-    autotune: bool,
-) -> torch.Tensor:
-    """Compose fixed-capacity packed GQA output without materializing Aqk."""
-    metadata.validate_chunk_size(64)
-    batch, tokens, key_heads, key_dim = q.shape
-    value_heads, value_dim = v.shape[2:]
-    if batch != 1 or k.shape != q.shape or v.shape[:2] != q.shape[:2]:
-        raise ValueError("packed fused chunk GDN requires B=1 and matching Q/K token axes")
-    if value_heads % key_heads or (key_dim, value_dim) not in ((64, 64), (128, 128)):
-        raise ValueError("packed fused chunk GDN requires K=V in {64, 128} and H % HK == 0")
-    if h.shape != (batch, metadata.capacity, value_heads, key_dim, value_dim):
+        if metadata is None:
+            raise ValueError("h must contain one [K,V] entry state per chunk and head")
         raise ValueError("h must contain one fixed-capacity [K,V] entry state per chunk")
 
     output = torch.empty(v.shape, dtype=v.dtype, device=v.device)
 
     def grid(meta):
-        return (triton.cdiv(value_dim, meta["BV"]), metadata.capacity, value_heads)
+        return (triton.cdiv(value_dim, meta["BV"]), chunks, value_heads)
 
     _chunk_fwd_o[grid](
         q=q,
@@ -228,12 +191,12 @@ def chunk_gdn_fwd_output_packed(
         h=h,
         g=cumulative_gate,
         o=output,
-        cu_seqlens=metadata.cu_seqlens,
-        chunk_offsets=metadata.chunk_offsets,
-        IS_VARLEN=True,
+        cu_seqlens=cu_seqlens,
+        chunk_offsets=chunk_offsets,
+        IS_VARLEN=metadata is not None,
         scale=scale,
         T=tokens,
-        num_sequences=metadata.cu_seqlens.shape[0] - 1,
+        num_sequences=num_sequences,
         H=key_heads,
         HV=value_heads,
         K=key_dim,
@@ -244,4 +207,4 @@ def chunk_gdn_fwd_output_packed(
     return output
 
 
-__all__ = ["chunk_gdn_fwd_output_dense", "chunk_gdn_fwd_output_packed"]
+__all__ = ["chunk_gdn_fwd_output"]

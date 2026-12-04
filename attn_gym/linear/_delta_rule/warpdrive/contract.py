@@ -16,22 +16,19 @@ from collections.abc import Callable, Sequence
 import cutlass
 import torch
 
-from attn_gym._backends.cute.utils import tensor_supports_contiguous_dim, validate_tma_tensor
+from attn_gym._backends.cute.utils import (
+    cute_dtype,
+    tensor_supports_contiguous_dim,
+    validate_tma_tensor,
+)
 
-from .gdn_tinv import B_T as GDN_B_T
-from .gdn_tinv import tinv_rows
-from .work_tables import WORK_ITEM_FIELDS
+from .common import CUTE_NAMES, GDN_B_T, WORK_ITEM_FIELDS, chunk_series_rows
+from .ragged import DESCRIPTOR_WORDS
 
 IO_DTYPES = ("bfloat16", "float16")
 SCALAR_DTYPES = ("float32", "bfloat16", "float16")
 STATE_DTYPES = ("float32", "bfloat16")
 
-_DTYPES = {
-    "bfloat16": cutlass.BFloat16,
-    "float16": cutlass.Float16,
-    "float32": cutlass.Float32,
-}
-_OP_DTYPE_NAMES = {cutlass.Float16: "fp16", cutlass.BFloat16: "bf16", cutlass.Float32: "fp32"}
 # Base-pointer residue kept in a memoized check's key; every host-checked alignment divides it.
 # Larger would split keys on allocator placement (caching-allocator blocks are 512-byte rounded).
 _ALIGNMENT_RESIDUE = 128
@@ -44,12 +41,19 @@ _MAX_MEMOIZED_CHECKS = 256
 def get_dtype(dtype):
     """Map an exact Torch dtype name to its CuTeDSL type."""
     name = str(dtype).removeprefix("torch.")
-    try:
-        return _DTYPES[name]
-    except KeyError:
-        raise ValueError(
-            f"Unsupported dtype {dtype}, expected bfloat16, float16 or float32"
-        ) from None
+    if name not in SCALAR_DTYPES:
+        raise ValueError(f"Unsupported dtype {dtype}, expected bfloat16, float16 or float32")
+    return cute_dtype(name).cute_type
+
+
+def floating_tensor_dtype(tensor: torch.Tensor | None) -> type | None:
+    """CuTeDSL storage type for a floating-point bundle operand; None when absent."""
+    return None if tensor is None else get_dtype(tensor.dtype)
+
+
+def offsets_dtype(cu_seqlens: torch.Tensor) -> type:
+    """CuTeDSL storage type of a validated int32/int64 offsets vector."""
+    return cutlass.Int64 if cu_seqlens.dtype == torch.int64 else cutlass.Int32
 
 
 def dtype_name(dtype) -> str:
@@ -61,7 +65,7 @@ def dtype_name(dtype) -> str:
 
 def op_dtype_name(dtype) -> str:
     """The op constructors' name (``"fp16"``, ``"bf16"``, ``"fp32"``) of a CuTeDSL type."""
-    return _OP_DTYPE_NAMES[dtype]
+    return CUTE_NAMES[dtype]
 
 
 def tma_divisibility(dtype) -> int:
@@ -325,6 +329,7 @@ def validate_gdn_bwd_bundle(
     beta,
     cu_seqlens,
     checkpoints,
+    tma_slots,
     *,
     num_pieces,
     b_t,
@@ -350,12 +355,15 @@ def validate_gdn_bwd_bundle(
         dgate=dgate,
         dbeta=dbeta,
     )
-    validate_cuda_tensors(q, checkpoints=checkpoints)
+    validate_cuda_tensors(q, checkpoints=checkpoints, tma_slots=tma_slots)
+    validate_tensor(
+        "tma_slots", tma_slots, (None, DESCRIPTOR_WORDS), ("int64",), align=128, compact=True
+    )
     io = str(q.dtype).removeprefix("torch.")
     validate_state_series(
         "checkpoints",
         checkpoints,
-        tinv_rows(tokens, num_pieces),
+        chunk_series_rows(tokens, num_pieces, b_t),
         heads_out,
         v.shape[2],
         q.shape[2],
@@ -367,7 +375,7 @@ def validate_gdn_bwd_bundle(
 def validate_gdn_tinv(tinv, row_table, row_count, tokens, num_seqs, heads_out, io_dtype):
     """Check the GDN chunk-factor tiles (one row per chunk plus one per sequence) and the row
     table the recompute and bprop summary read."""
-    rows = tinv_rows(tokens, num_seqs)
+    rows = chunk_series_rows(tokens, num_seqs, GDN_B_T)
     validate_tensor(
         "tinv",
         tinv,

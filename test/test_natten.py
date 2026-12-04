@@ -40,6 +40,23 @@ def test_natten_row_major_neighborhood(
     torch.testing.assert_close(mask[0, 0], expected.reshape(seq_len, seq_len))
 
 
+def test_natten_token_layouts_preserve_rectangular_windows():
+    def dense(mask_mod):
+        return create_mask(mask_mod, 1, 1, 64, 64, device="cpu")[0, 0]
+
+    raster = torch.arange(64)
+    expected = dense(generate_natten(8, 8, 5, 3))
+    # Permute row-major token ids into 2x4 tiles or Morton order.
+    for mask_mod, order in (
+        (
+            generate_tiled_natten(8, 8, 5, 3, 4, 2),
+            raster.reshape(4, 2, 2, 4).transpose(1, 2).flatten(),
+        ),
+        (generate_morton_natten(8, 8, 5, 3), morton_encode(raster % 8, raster // 8).argsort()),
+    ):
+        torch.testing.assert_close(dense(mask_mod), expected[order[:, None], order])
+
+
 def run_natten(
     mask=None,
     encoder=None,

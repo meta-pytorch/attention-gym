@@ -29,23 +29,26 @@ the Python side crosses into the DSL once per call. All three are warpdrive kern
 (``work_tables`` and ``gdn_prefill``); they address every sequence through
 ``ragged`` descriptors, so the launch needs only the small early-end slot buffer."""
 
+from functools import partial
+
 import cuda.bindings.driver as cuda
 import cutlass
 from cutlass import cute
 
 from attn_gym._backends.cute.utils import requires_int64_abi
-from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache
+from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
 
 from .. import gdn_prefill, work_tables
-from ..contract import get_dtype, paged_state_align
+from ..common import GDN_B_T as B_T
+from ..contract import floating_tensor_dtype, get_dtype, paged_state_align
 from ..kda_common import state_align_suffix
 from ..state_checkpoints import CheckpointTensors, make_checkpoint_signature
-from ..work_tables import WORK_ITEM_FIELDS
 from .tvm_ffi import (
-    make_compact_signature_tensor,
     make_counter_signature,
-    make_cu_seqlens_signature,
-    make_strided_signature_tensor,
+    make_dynamic_signature_tensor,
+    paged_pool_signature,
+    tma_slots_signature,
+    work_items_signature,
 )
 
 OPT_LEVEL = 2
@@ -106,7 +109,7 @@ def warmup_forward_host(
             stream,
         )
     work_tables.launch_work_table(
-        gdn_prefill.B_T,
+        B_T,
         cutlass.Int32(gate.shape[1]) * cutlass.Int32(tiles_per_head),
         cutlass.Int32(gate.shape[0]),
         cu_seqlens,
@@ -153,11 +156,8 @@ def _compile_warmup_forward(
     use_initial_state,
     store_final_state,
     has_seed_indices,
-    has_final_indices,
     paged_state,
     has_initial_state,
-    enable_checkpoints,
-    log_gate,
     d_k,
     d_v,
     tiles_per_head,
@@ -170,26 +170,13 @@ def _compile_warmup_forward(
     ``use_int64_offsets`` widens the extents for tensors past the int32 ABI (strides are always
     int64, as upstream traced them). ``state_align`` is the state rows' byte alignment
     (``paged_state_align``)."""
-    sym_int = cute.sym_int64 if use_int64_offsets else cute.sym_int
+    extent = cute.sym_int64 if use_int64_offsets else cute.sym_int
+    tensor = partial(make_dynamic_signature_tensor, use_int64_offsets=use_int64_offsets)
 
-    def tensor(dtype, rank, align, stride_divisibility=1):
-        return make_strided_signature_tensor(
-            dtype,
-            tuple(sym_int() for _ in range(rank)),
-            assumed_align=align,
-            use_int64_offsets=True,
-            stride_divisibility=stride_divisibility,
-        )
-
-    # The host checks a paged pool's base and every outer stride to ``state_align``
-    # (``paged_state_align``), so its signature promises that stride alignment (the default);
-    # dense states keep the upstream ABI.
-    state_strides = None if paged_state else 1
-
-    def work_items():
-        return make_compact_signature_tensor(
-            cutlass.Int32, (sym_int(), WORK_ITEM_FIELDS), assumed_align=16
-        )
+    def state():
+        if paged_state:
+            return paged_pool_signature(state_dtype, extent, state_align)
+        return tensor(state_dtype, 4, assumed_align=state_align)
 
     prefill_cfg = gdn_prefill.bundle_hook(
         io_dtype,
@@ -198,14 +185,11 @@ def _compile_warmup_forward(
         num_sm=num_sms,
         use_initial_state=use_initial_state,
         store_final_state=store_final_state,
-        enable_checkpoints=enable_checkpoints,
-        log_gate=log_gate,
         tinv_source="compute",
         d_k=d_k,
         d_v=d_v // tiles_per_head,
         tiles_per_head=tiles_per_head,
         paged_state=paged_state,
-        has_final_indices=has_final_indices,
         state_align=state_align,
     )
     flags = (
@@ -213,11 +197,8 @@ def _compile_warmup_forward(
         use_initial_state,
         store_final_state,
         has_seed_indices,
-        has_final_indices,
         paged_state,
         has_initial_state,
-        enable_checkpoints,
-        log_gate,
         d_k,
         d_v,
         tiles_per_head,
@@ -239,25 +220,23 @@ def _compile_warmup_forward(
         cutlass.Float32(0),
         *(cutlass.Int32(0) for _ in range(3)),
         cutlass.Float32(0),
-        tensor(io_dtype, 3, 16),
-        tensor(io_dtype, 3, 16),
-        tensor(io_dtype, 3, 16),
-        tensor(gate_dtype, 2, 16),
-        tensor(beta_dtype, 2, 16),
-        tensor(io_dtype, 3, 16),
-        make_cu_seqlens_signature(sym_int(), assumed_align=4),
-        tensor(state_dtype, 4, state_align, state_strides) if use_initial_state else None,
-        tensor(state_dtype, 4, state_align, state_strides) if store_final_state else None,
-        make_counter_signature(sym_int()) if has_seed_indices else None,
-        make_compact_signature_tensor(cutlass.Uint8, (sym_int(),), assumed_align=1)
+        *(tensor(io_dtype, 3) for _ in range(3)),  # q, k, v
+        tensor(gate_dtype, 2),
+        tensor(beta_dtype, 2),
+        tensor(io_dtype, 3),  # o
+        make_counter_signature(extent()),  # cu_seqlens
+        state() if use_initial_state else None,
+        state() if store_final_state else None,
+        make_counter_signature(extent()) if has_seed_indices else None,
+        make_fake_compact_tensor(cutlass.Uint8, (extent(),), assumed_align=1)
         if has_initial_state
         else None,
-        work_items(),
-        make_counter_signature(sym_int()),
-        work_items() if split is not None else None,
-        tensor(cutlass.Float32, 2, 4) if split is not None else None,
-        make_counter_signature(sym_int()),
-        make_compact_signature_tensor(cutlass.Int64, (sym_int(), 16), assumed_align=128),
+        work_items_signature(extent()),
+        make_counter_signature(extent()),  # work_count
+        work_items_signature(extent()) if split is not None else None,
+        tensor(cutlass.Float32, 2, assumed_align=4) if split is not None else None,
+        make_counter_signature(extent()),  # scheduler
+        tma_slots_signature(extent()),
         make_checkpoint_signature(checkpoint_dtype, use_int64_offsets),
         name=name,
         opt_level=OPT_LEVEL,
@@ -276,22 +255,13 @@ def build_warmup_forward(
     state_in,
     state_out,
     seed_indices,
-    final_indices,
     checkpoints,
-    work_items,
-    work_count,
-    item_scratch,
     chunk_scratch,
-    scheduler,
-    tma_slots,
     split,
     n_tiles,
     ideal_chunks,
     num_sm,
     b_t,
-    log_gate,
-    checkpoint_every_n_tokens,
-    scale,
     tiles_per_head=1,
     has_initial_state=None,
     paged_state=False,
@@ -300,8 +270,8 @@ def build_warmup_forward(
     the launch is compiled (and persisted) once per static configuration, so every shape-dependent
     value is a launch argument. ``facts`` is the split table's
     :class:`~work_tables.SplitTableFacts`, None for the uncut table."""
-    if b_t != gdn_prefill.B_T:
-        raise ValueError(f"the GDN forward runs b_t={gdn_prefill.B_T} chunks, got {b_t}")
+    if b_t != B_T:
+        raise ValueError(f"the GDN forward runs b_t={B_T} chunks, got {b_t}")
     facts = None
     if split:
         facts = work_tables.split_table_facts(
@@ -324,17 +294,14 @@ def build_warmup_forward(
         state_in is not None,
         state_out is not None,
         seed_indices is not None,
-        final_indices is not None,
         bool(paged_state),
         has_initial_state is not None,
-        int(checkpoint_every_n_tokens) > 0,
-        bool(log_gate),
         int(q.shape[2]),
         int(v.shape[2]),
         int(tiles_per_head),
         use_int64_offsets,
         paged_state_align(state_in) if paged_state else 16,
-        None if pool is None else get_dtype(pool.dtype),
+        floating_tensor_dtype(pool),
     )
     return compiled, facts
 
@@ -342,7 +309,6 @@ def build_warmup_forward(
 def run_warmup_forward(
     compiled,
     facts,
-    *,
     q,
     k,
     v,
@@ -353,25 +319,20 @@ def run_warmup_forward(
     state_in,
     state_out,
     seed_indices,
+    has_initial_state,
     work_items,
     work_count,
     item_scratch,
     chunk_scratch,
     scheduler,
     tma_slots,
+    checkpoints,
+    *,
     scale,
-    has_initial_state=None,
-    final_indices=None,
-    checkpoints=None,
-    checkpoint_every_n_tokens=0,
 ) -> None:
-    """Replay the warmup or uncut forward on the current stream: one crossing into the DSL for the
-    table, prologue and prefill launches.  The plan validated the contract at build, so nothing
-    here raises. ``final_indices`` and the cadence only shape the build; they are
-    accepted so a caller replays with the build's buffers."""
-    split = facts is not None
+    """Replay the warmup or uncut forward in one call on the current stream."""
     compiled(
-        *(facts.scalars() if split else (0, 0, 0, 0, 0.0, 0, 0, 0)),
+        *(facts.scalars() if facts is not None else (0, 0, 0, 0, 0.0, 0, 0, 0)),
         float(scale),
         q,
         k,
@@ -386,8 +347,8 @@ def run_warmup_forward(
         has_initial_state,
         work_items,
         work_count,
-        item_scratch if split else None,
-        chunk_scratch if split else None,
+        item_scratch if facts is not None else None,
+        chunk_scratch if facts is not None else None,
         scheduler,
         tma_slots,
         checkpoints,

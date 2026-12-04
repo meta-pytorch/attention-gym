@@ -153,11 +153,11 @@ class Misuse(Toy):
                 ch.wait().release()
         else:
             if cutlass.const_expr(mode == "boolean"):
-                ch.wait(token=cutlass.Boolean(True)).release()
+                ch.wait(0, token=cutlass.Boolean(True)).release()
             elif cutlass.const_expr(mode == "forged"):
                 ch.wait(token=Token(ch, None, cutlass.Boolean(True))).release()
             elif cutlass.const_expr(mode == "other_end"):
-                ch.wait(token=other.try_wait()).release()
+                ch.wait(0, token=other.try_wait()).release()
             elif cutlass.const_expr(mode == "other_side"):
                 ch.wait(token=back.try_acquire()).release()
             elif cutlass.const_expr(mode == "stale"):
@@ -187,6 +187,8 @@ class Misuse(Toy):
                 ch.wait().release()
             elif cutlass.const_expr(mode == "slot"):
                 slots.wait(1, token=slots.try_wait(0)).release()
+            elif cutlass.const_expr(mode == "slot_out_of_bounds"):
+                slots.wait(2, token=slots.try_wait(0)).release()
             elif cutlass.const_expr(mode == "named_try_wait"):
                 named.try_wait()
             elif cutlass.const_expr(mode == "named_peek"):
@@ -241,6 +243,7 @@ class Misuse(Toy):
         ("branch_merged", r"carried through a loop or branch, and a branch merged it"),
         ("carry_branch", r"passes to the next \(probed at .*\) is stale: a branch merged it"),
         ("slot", r"the token probed slot 0 .*, not 1"),
+        ("slot_out_of_bounds", r"slots has 2 slots, got 2"),
         ("named_try_wait", r"named\.try_wait\(\) at .*cannot be probed or previewed"),
         ("named_try_acquire", r"named\.try_acquire\(\) at .*cannot be probed or previewed"),
         ("named_peek", r"named\.peek\(\) at .*cannot be probed or previewed"),

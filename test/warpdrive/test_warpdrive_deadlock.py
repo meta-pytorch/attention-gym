@@ -732,7 +732,7 @@ def test_raw_barrier_pointer_extraction_is_unverified(mode):
     op = RawBarrier(mode)
     compile_toy(op, f"raw_barrier_{mode}")
     assert op.checks().liveness == "unverified"
-    assert "barrier" in op._ws_liveness.detail
+    assert any("barrier" in line for line in op.describe().splitlines() if "liveness:" in line)
 
 
 class InPlaceHelper(Toy):

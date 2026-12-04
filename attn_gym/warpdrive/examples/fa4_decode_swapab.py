@@ -54,7 +54,6 @@ FA4's shared-ring protocol; the default keeps K/V rings separate. Benchmark comp
 are in docs/warpdrive/examples.md.
 """
 
-import math
 from dataclasses import dataclass
 from functools import partial
 
@@ -76,7 +75,6 @@ from attn_gym.warpdrive import (
     OneShot,
     PdlWait,
     Producer,
-    ProtocolError,
     Ring,
     RoleConfig,
     Sharing,
@@ -99,6 +97,7 @@ from attn_gym.warpdrive import (
 )
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
 from attn_gym.warpdrive.compat import FastDivmodDivisor
+from attn_gym.warpdrive.examples.fa4_common import LN2, LOG2_E, tile_row
 from attn_gym.warpdrive.examples.tma_tiles import tma_partition_tiles
 
 TILE_M = 128  # MMA M: KV tokens of one S subtile, head dims of one O tile (one lane per row)
@@ -107,7 +106,6 @@ TILE_KS = (16, 32, 64)  # MMA K step: 32 B to 128 B K-major rows, up to the SW12
 O_STAGES = 2  # even / odd blocks: one O slot per softmax warpgroup, merged by the correction
 WARPS_PER_WG = 4
 WG_SIZE = 128
-LN2 = math.log(2.0)
 
 exp2_fast = partial(cute.math.exp2, fastmath=True)
 warp_reduce_max = partial(cute.arch.warp_redux_sync, kind="fmax", nan=True)
@@ -425,15 +423,6 @@ class SwapABDecode(WarpSpecialized):
             cute.make_tensor(tmem.ptr("O", 0), o_frag.layout),
         )
 
-    def tile_row(self, me: Local, role_name: str):
-        """Return this thread's TMEM row; a 128-row subtile requires four warps."""
-        if me.warps != WARPS_PER_WG:
-            raise ProtocolError(
-                f"{role_name}: a {TILE_M}-row TMEM subtile is one row per thread of 4 warps, got "
-                f"{me.warps} warps"
-            )
-        return me.tmem_row
-
     def vec_copies(self, tLtL, tidx):
         """TMEM <-> register copies of one N-column accumulator row per thread."""
         tLtL_0 = tLtL[(None, None), 0, 0, 0]
@@ -708,7 +697,7 @@ class SwapABDecode(WarpSpecialized):
         me: Local,
     ):
         tile_hq, n = self.tile_hq, self.tile_hq_mma
-        tidx = self.tile_row(me, "softmax")
+        tidx = tile_row(me, "softmax")
         lane = me.lane
         owns_head = lane < tile_hq
         tStS, tLtL, _ = self.tmem_tensors(params, tmem)
@@ -829,7 +818,7 @@ class SwapABDecode(WarpSpecialized):
         warp = cute.arch.make_warp_uniform(cute.arch.warp_idx()) % WARPS_PER_WG
         owns_head = lane < tile_hq
         _, tLtL, tOtO = self.tmem_tensors(params, tmem)
-        tidx = self.tile_row(me, "correction")
+        tidx = tile_row(me, "correction")
         t2r, r2t, thr_t2r, thr_r2t, vec_layout = self.vec_copies(tLtL, tidx)
         vec_size = cute.cosize(vec_layout)
         r2s_o = cute.make_tiled_copy_D(
@@ -1401,7 +1390,7 @@ def decode_partials(
         lse_partial[..., 0],
         seqused_k,
         table,
-        scale * math.log2(math.e),
+        scale * LOG2_E,
     )
     return o_partial, lse_partial
 

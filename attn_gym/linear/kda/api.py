@@ -22,6 +22,7 @@ import torch
 
 from attn_gym._backends.autotune import should_autotune
 from attn_gym.linear._delta_rule.constants import DEFAULT_CHUNK_SIZE as _CHUNK_SIZE
+from attn_gym.linear._delta_rule.recurrent_ops import validate_recurrent_state_mode
 from attn_gym.linear._delta_rule.reference import reference_delta_rule
 from attn_gym.linear._delta_rule.state_checkpoints import validate_state_checkpoints
 from attn_gym.linear._delta_rule.validation import (
@@ -507,16 +508,16 @@ def recurrent_kda(
         gate_name="gate",
         allow_grouped_heads=True,
     )
-    if state_indices is not None:
-        if initial_state is None:
-            raise ValueError("state_indices requires initial_state as the paged state pool")
-        if output_final_state:
-            raise ValueError("state_indices advances the pool in place; drop output_final_state")
-        validate_paged_state(q, v, initial_state, cu_seqlens, state_indices, has_initial_state)
-        if selected_impl is not Impl.FUSED:
-            raise ValueError("state_indices requires impl='fused'")
-    elif has_initial_state is not None:
-        raise ValueError("has_initial_state requires state_indices")
+    validate_recurrent_state_mode(
+        q,
+        v,
+        initial_state,
+        cu_seqlens,
+        state_indices,
+        has_initial_state,
+        output_final_state=output_final_state,
+        impl=selected_impl,
+    )
     scale = resolve_scale(scale, q.shape[-1])
     if selected_impl is Impl.FUSED:
         return _fused_recurrent_forward(

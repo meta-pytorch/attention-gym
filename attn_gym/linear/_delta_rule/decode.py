@@ -41,7 +41,7 @@ import torch
 import triton
 import triton.language as tl
 
-from attn_gym._backends.cute.utils import get_device_properties
+from attn_gym._backends.arch import get_device_properties
 from attn_gym._backends.triton.utils import ptr_offset
 from attn_gym.linear._delta_rule.recurrent import GateKind
 from attn_gym.linear._delta_rule.triton.paged_state import resolve_paged_state

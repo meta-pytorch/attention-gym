@@ -674,12 +674,11 @@ class InklingMsgMegakernel:
     ``gates.messages`` and ``gates.mhalf`` for the next pass (of ``gates.tokens`` tokens)."""
 
     def __init__(self, config: InklingConfig, gates: MessageGates, device="cuda"):
-        extra = {} if gates.tokens == 1 else {"tokens": gates.tokens}
         op = InklingMsgKernel.get_or_build(
             hidden=config.hidden_size,
             rms_eps=config.rms_eps,
             smem_bytes=device_smem_bytes(device),
-            **extra,
+            tokens=gates.tokens,
         )
         tiles = gates.queries.shape[0] * GATE_TILES
 
@@ -719,7 +718,7 @@ class InklingHeadMegakernel:
             smem_bytes=device_smem_bytes(device),
             rms_eps=config.rms_eps,
             softcap=config.logit_softcap,
-            **({} if tokens == 1 else {"tokens": tokens}),
+            tokens=tokens,
         )
 
         def build(op, ctas):

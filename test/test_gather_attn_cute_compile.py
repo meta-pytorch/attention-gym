@@ -147,17 +147,22 @@ def test_compiled_aliases_use_fa4(fa4_launches, window):
 
 @pytest.mark.parametrize(
     "rope_dim,packed,recompute,with_local",
-    [(64, True, True, True), (64, True, True, False), (0, False, False, True)],
+    [
+        (64, True, True, True),
+        (64, True, True, False),
+        (None, False, False, True),
+        (0, False, False, True),
+    ],
 )
 @pytest.mark.parametrize("permuted", [False, True], ids=["compact", "dense-permuted"])
 def test_fa4_operator_contracts(fa4_launches, rope_dim, packed, recompute, with_local, permuted):
-    """Real allocations and fake metadata agree for both training and inference tapes."""
+    """Check real/fake tape metadata, including bare inputs (None) and empty RoPE pairs (0)."""
     from attn_gym.sparse.gather_attn.impl.ops import _gather_attn_bwd_op, _gather_attn_fwd_op
 
     inputs = make_inputs(
         heads=64,
         latent_dim=512,
-        rope_dim=rope_dim,
+        rope_dim=0 if rope_dim is None else 64,
         seq_len=33,
         topk=16,
         with_docs=packed,
@@ -179,7 +184,8 @@ def test_fa4_operator_contracts(fa4_launches, rope_dim, packed, recompute, with_
     indices, sink = tensors["kv_indices"], tensors["attention_sink"]
     cu, cuk = tensors["cu_seqlens"], tensors["cu_seqlens_k"]
     ropes = tuple(
-        None if x is None or isinstance(x, torch.Tensor) else x.rope for x in (q, sparse, local)
+        None if x is None or isinstance(x, torch.Tensor) else x.rope[..., :rope_dim]
+        for x in (q, sparse, local)
     )
     q, local, sparse = (None if x is None else latent(x) for x in (q, local, sparse))
     window = 0 if rope_dim else 4

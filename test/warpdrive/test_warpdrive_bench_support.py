@@ -3,7 +3,29 @@
 import pytest
 import torch
 
-from attn_gym.warpdrive.examples.bench_support import benchmark_cuda_graph_stats
+from attn_gym.warpdrive.examples.bench_support import (
+    benchmark_cuda_graph_stats,
+    capture,
+    time_graphs,
+)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_capture_replays_each_call_and_keeps_the_last_output():
+    counter = torch.zeros(1, device="cuda")
+
+    def step():
+        counter.add_(1)
+        return counter.clone()
+
+    captured = capture(step, reps=3)
+    for start in (0, 20):
+        counter.fill_(start)
+        captured.graph.replay()
+        assert captured.output.item() == start + 3
+    rounds = time_graphs({"three calls": captured}, rounds=2, iters=3)
+    assert len(rounds["three calls"]) == 2
+    assert all(us > 0 for us in rounds["three calls"])
 
 
 @pytest.mark.parametrize("warmup_iters", [0, 2])

@@ -4,31 +4,6 @@ import torch
 from torch import Tensor
 
 
-def make_sliding_window_mask(
-    query_length: int, window_size: int, device: torch.device, dtype: torch.dtype
-) -> Tensor:
-    """
-    Makes a mask for sliding window attention
-    Args:
-        query_length: length of query
-        window_size: length of sliding window
-        device: device to create tensors on
-        dtype: dtype of the output mask
-    Returns:
-        A mask in shape (query_length, query_length), where valid attention positions are 0, invalid are -inf
-    """
-    query_positions = torch.arange(query_length, device=device)[:, None]
-    key_positions = torch.arange(query_length, device=device)[None, :]
-    valid = (key_positions <= query_positions) & (
-        key_positions >= query_positions - window_size + 1
-    )
-    return torch.zeros(
-        (query_length, query_length),
-        device=device,
-        dtype=dtype,
-    ).masked_fill(~valid, float("-inf"))
-
-
 def _softmax_with_sink(logits: Tensor, attention_sink: Tensor) -> tuple[Tensor, Tensor]:
     """Return real-key probabilities and sink-inclusive LSE, including empty rows."""
     sink = attention_sink.to(logits.dtype)[None, :, None, None]

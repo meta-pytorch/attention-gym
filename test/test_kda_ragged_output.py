@@ -270,7 +270,7 @@ def test_persistent_ragged_output_strides_multiple_tasks_per_worker(monkeypatch)
     """Force fewer workers than tasks so the stride loop iterates repeatedly."""
     from attn_gym.linear._delta_rule.triton import chunk_scheduler
 
-    monkeypatch.setattr(chunk_scheduler.GridScheduler, "num_workers", lambda self, s, d: 3)
+    monkeypatch.setattr(chunk_scheduler, "_multiprocessor_count", lambda device: 1)
     torch.manual_seed(7)
     tokens, heads = 256, 2
     q = torch.randn(1, tokens, heads, 128, device="cuda", dtype=torch.bfloat16) / 8

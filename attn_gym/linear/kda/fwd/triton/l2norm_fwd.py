@@ -6,9 +6,10 @@ import torch
 import triton
 import triton.language as tl
 
+from attn_gym._backends.arch import get_device_properties
 from attn_gym._backends.autotune import should_autotune
-from attn_gym._backends.cute.utils import get_device_properties
 from attn_gym._backends.triton.utils import fixed_tree_sum, ptr_offset
+from attn_gym._cu_seqlens import validate_packed_offsets
 from attn_gym.types import TUNING_OPTION_SPEC, TuningOptions, validate_kernel_options
 
 # A Triton pointer does not carry tensor shape or stride metadata. The registered-operator
@@ -315,12 +316,7 @@ def l2norm(
     if cu_seqlens is not None:
         if x.shape[0] != 1:
             raise ValueError("cu_seqlens require packed x with batch size one")
-        if cu_seqlens.ndim != 1 or cu_seqlens.shape[0] < 2:
-            raise ValueError("cu_seqlens must have shape [num_sequences + 1]")
-        if cu_seqlens.dtype != torch.int32 or not cu_seqlens.is_contiguous():
-            raise ValueError("cu_seqlens must be contiguous int32")
-        if cu_seqlens.device != x.device:
-            raise ValueError("cu_seqlens must be on the same device as x")
+        validate_packed_offsets(cu_seqlens, x.device)
     return _L2Norm.apply(x, eps, cu_seqlens, should_autotune(autotune))
 
 

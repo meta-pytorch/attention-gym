@@ -27,7 +27,6 @@ from attn_gym._backends.triton.utils import (
 from attn_gym.linear._delta_rule.triton.chunk_scheduler import (
     GridScheduler,
     RaggedChunkMetadata,
-    ScheduleKind,
     ScheduleRequest,
     decode_ragged_task,
     load_ragged_chunk_count,
@@ -561,7 +560,7 @@ def chunk_gla_fwd_o_gk(
     )
     if metadata is not None:
         subtasks = heads * triton.cdiv(value_dim, 64)  # 64 = the persistent kernel's BV tile
-        resolved = GridScheduler(metadata).resolve_flat(
+        workers = GridScheduler(metadata).resolve_flat(
             schedule,
             subtasks,
             q.device,
@@ -642,9 +641,9 @@ def chunk_gla_fwd_o_gk(
                 # past the dense register budget and loses a resident CTA.
                 "maxnreg": 136,
             }
-            if resolved.kind is ScheduleKind.PERSISTENT:
-                chunk_gla_fwd_kernel_o_ragged_tma_persistent[(resolved.workers,)](
-                    *args, num_workers=resolved.workers, **kwargs
+            if workers is not None:
+                chunk_gla_fwd_kernel_o_ragged_tma_persistent[(workers,)](
+                    *args, num_workers=workers, **kwargs
                 )
             else:
                 chunk_gla_fwd_kernel_o_ragged_tma[(value_tiles, metadata.capacity, heads)](

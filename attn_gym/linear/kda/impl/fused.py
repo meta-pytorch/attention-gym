@@ -6,8 +6,8 @@ from functools import partial
 
 import torch
 
+from attn_gym._backends.arch import get_device_properties
 from attn_gym._backends.autotune import should_autotune
-from attn_gym._backends.cute.utils import get_device_properties
 from attn_gym.linear._delta_rule.chunk_ops import _plain_gate_scan_op
 from attn_gym.linear._delta_rule.chunk_schedule import (
     ScheduleRequest,

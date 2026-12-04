@@ -18,7 +18,7 @@ Per chunk of 16 tokens, beta and the chunk inverse already folded into the recor
 
 The driver runs this kernel only under the d_v split, so value tiles are 64 columns wide
 (``tiles_per_head`` tiles per gate head). The work table and the zeroed scheduler counter come
-from the caller (``work_tables`` in the launch bundle, ``uncut_work_items`` standalone);
+from the caller (``work_tables`` in the launch bundle, ``uncut_work`` standalone);
 the records are indexed by chunk row ``sequence_start // 16 + sequence + chunk`` and head. CTA
 ``b`` starts at item ``b``; the load warp claims the next item after issuing an item's loads
 and broadcasts it to every role.
@@ -79,23 +79,33 @@ from attn_gym.warpdrive import (
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_strided_tensor
 from attn_gym.warpdrive.compat import LayoutEnum
 
-from .kda_common import (
-    B_T,
+from .common import (
+    BATCH,
+    BATCH_END,
+    BATCH_START,
+    COMPUTE_START,
     CUTE_DTYPES,
     FINAL_DST,
+    HEAD,
     TORCH_NAMES,
     WORK_ITEM_FIELDS,
+    WRITE_END,
+    WRITE_START,
+    chunk_row,
+    chunk_series_rows,
+    resolve_paged_state,
+)
+from .common import KDA_B_T as B_T
+from .kda_common import (
     OperandDtypes,
     box128,
     check_operand_dtypes,
-    lds_v2_f32,
-    lds_v4_f32,
     load_seed,
-    mask_pair,
+    load_v,
+    next_tile,
     opaque_i32,
     operand_dtypes,
     pack_fragment,
-    resolve_paged_state,
     solve_mma,
     solve_mma_desc,
     solve_suffix,
@@ -107,18 +117,16 @@ from .kda_common import (
     store_solve_operand,
     store_tmem_state,
     umma_commit,
+    uncut_work,
+    value_residual,
     warp_arrive,
-)
-from .kda_prefill import (
-    uncut_work_items,
 )
 from .ptx import (
     elect_sync,
     f16x2_to_f32,
-    fadd2,
     fmul2,
     fp32_to_fp16,
-    ldmatrix,
+    ld_shared_f32,
     stmatrix,
     tmem_ld,
     tmem_st,
@@ -163,13 +171,6 @@ QS_STAGES = 2
 SIN_L, SIN_R, KS, UIN, SACC_L, SACC_R, ODONE, Y32 = 0, 1, 2, 3, 4, 8, 12, 13
 TSTATE_COUNTS = (4, 4, 1, 8, *(1,) * 8, 1)
 Y32_COUNT = 4
-
-
-@cute.jit
-def _residual(v_word, ks0, ks1, dtype: cutlass.Constexpr):
-    """``v - ks`` for one packed V pair, in fp32."""
-    v0, v1 = f16x2_to_f32(v_word, dtype=dtype)
-    return fadd2(v0, v1, -ks0, -ks1)
 
 
 @cute.jit
@@ -342,30 +343,21 @@ class KdaPrepPrefill(WarpSpecialized):
         """``(batch, head_o, v_offset, write_start, write_end, compute_start, batch_start,
         seqlen, tile head)`` of work row ``tile``."""
         row = params.work_items
-        head = row[tile, 1]
+        head = row[tile, HEAD]
         head_o = head // self.tiles_per_head
         v_offset = (head - head_o * self.tiles_per_head) * D_V
-        start = row[tile, 6]
+        start = row[tile, BATCH_START]
         return (
-            row[tile, 0],
+            row[tile, BATCH],
             head_o,
             v_offset,
-            row[tile, 2],
-            row[tile, 3],
-            row[tile, 4],
+            row[tile, WRITE_START],
+            row[tile, WRITE_END],
+            row[tile, COMPUTE_START],
             start,
-            row[tile, 7] - start,
+            row[tile, BATCH_END] - start,
             head,
         )
-
-    @cute.jit
-    def next_tile(self, sched, skip_fence=None):
-        """The next tile of the item list; ``skip_fence`` as for the consume (its reason is
-        ``AFTER_FENCE_COVERED``/``BEFORE_FENCE_COVERED``)."""
-        reason = BEFORE_FENCE_COVERED if skip_fence == "before" else AFTER_FENCE_COVERED
-        with sched.consume(skip_fence=skip_fence, reason=reason) as h:
-            tile = h.data[0]
-        return sched, tile
 
     # ---- load (warp 14): V + diag, the four records, next item -----------------------------
 
@@ -407,7 +399,7 @@ class KdaPrepPrefill(WarpSpecialized):
         head_v = head // params.v_ratio
         moves_rows = write_end > compute_start
         (v_desc,) = sequence_descriptors((params.v_load,), start + seqlen, head, B_T, moves_rows)
-        rec_row = start // B_T + batch  # the sequence's first record row
+        rec_row = chunk_row(start, batch, 0, B_T)  # the sequence's first record row
         for chunk in cutlass.range(compute_start, write_end, 1, unroll=1):
             raw, rec = self.load_chunk(
                 params,
@@ -554,7 +546,7 @@ class KdaPrepPrefill(WarpSpecialized):
                         warp_arrive(tstate + SIN_L)
                         scaled = []
                         for m in cutlass.range_constexpr(d_k // 16):
-                            f = lds_v2_f32(s_diag + 4 * (8 * m + pack_col))
+                            f = ld_shared_f32(s_diag + 4 * (8 * m + pack_col), 2)
                             s0, s1 = fmul2(vals[4 * m], vals[4 * m + 1], f[0], f[1])
                             s2, s3 = fmul2(vals[4 * m + 2], vals[4 * m + 3], f[0], f[1])
                             scaled += [s0, s1, s2, s3]
@@ -563,7 +555,7 @@ class KdaPrepPrefill(WarpSpecialized):
                     warp_arrive(tstate + UIN)  # the left half is decayed (with CG2's Y operand)
                     rh.release(skip_fence="before", reason=BEFORE_FENCE_COVERED)
                     cum += 1
-                sched, tile = self.next_tile(sched, skip_fence="before")
+                sched, tile = next_tile(sched, skip_fence="before")
             work.advance()
         return raw, sched, work
 
@@ -615,7 +607,7 @@ class KdaPrepPrefill(WarpSpecialized):
                     stmatrix(params.s_o + oh.index * (B_T * D_V * 2) + 2 * ov, words, trans=True)
                     oh.commit()
                     oa.release(skip_fence="before", reason=BEFORE_FENCE_COVERED)
-                sched, tile = self.next_tile(sched)
+                sched, tile = next_tile(sched)
             work.advance()
         return o_acc, o_smem, sched, work
 
@@ -727,7 +719,7 @@ class KdaPrepPrefill(WarpSpecialized):
                         active,
                         clear_empty,
                     )
-                sched, tile = self.next_tile(sched)
+                sched, tile = next_tile(sched)
             work.advance()
         return raw, sched, work
 
@@ -749,7 +741,7 @@ class KdaPrepPrefill(WarpSpecialized):
     ):
         """An item's first chunk: optional seed of both state halves, then Y (V, or V - KS
         of the seeded state)."""
-        _l, cols, _ov, _pc, _vd = geo
+        lane, cols, ov, _pc, _vd = geo
         io = self.io_dtype
         rh = raw.wait()
         rh.access("V", read=True, by="threads")
@@ -766,7 +758,7 @@ class KdaPrepPrefill(WarpSpecialized):
                     load_initial,
                     params.s_diag + rh.index * (self.d_k * 4),
                 )
-        v = self.load_v(params, rh.index, geo, chunk_start, seqlen)
+        v, _ = load_v(params.s_v, rh.index, ov, None, lane, chunk_start, seqlen, D_V)
         y = []
         for r in cutlass.range_constexpr(4):
             y += f16x2_to_f32(v[r], dtype=io)
@@ -776,7 +768,7 @@ class KdaPrepPrefill(WarpSpecialized):
             n_ks += 1
             ks = tmem_ld("16x256b", 2, cols["ks"])
             for r in cutlass.range_constexpr(4):
-                y[2 * r], y[2 * r + 1] = _residual(v[r], ks[2 * r], ks[2 * r + 1], io)
+                y[2 * r], y[2 * r + 1] = value_residual(v[r], ks[2 * r], ks[2 * r + 1], io)
         self.stage_y(tstate, geo, y)
         rh.release(skip_fence="before", reason=BEFORE_FENCE_COVERED)
         return raw, n_ks
@@ -816,7 +808,7 @@ class KdaPrepPrefill(WarpSpecialized):
             for j, i in enumerate(blocks):
                 scaled = []
                 for grp in cutlass.range_constexpr(4):
-                    f = lds_v4_f32(s_diag + 4 * (i * 16 + grp * 4))
+                    f = ld_shared_f32(s_diag + 4 * (i * 16 + grp * 4), 4)
                     for t in cutlass.range_constexpr(2):
                         s0, s1 = fmul2(
                             vecs[j][grp * 4 + 2 * t],
@@ -829,20 +821,9 @@ class KdaPrepPrefill(WarpSpecialized):
         cute.arch.fence_view_async_tmem_store()
 
     @cute.jit
-    def load_v(self, params, stage, geo, chunk_start, seqlen):
-        """This thread's transposed V pairs (``ldmatrix.trans``), zeroed past the sequence end."""
-        lane, _c, ov, _pc, _vd = geo
-        v = ldmatrix(params.s_v + stage * (B_T * D_V * 2) + 2 * ov, 4, trans=True)
-        if chunk_start + B_T > seqlen:
-            valid = seqlen - chunk_start
-            for r in cutlass.range_constexpr(4):
-                v[r] = mask_pair(v[r], ((r // 2) * 4 + (lane & 3)) * 2, valid)
-        return v
-
-    @cute.jit
     def cg2_chunk(self, params, raw, tstate, n_ks, n_upd, geo, chunk_start, seqlen, checkpoint):
         """A chunk after the first: right state half (b16 operand, diag decay), then Y."""
-        lane, cols, _ov, pack_col, _vd = geo
+        lane, cols, ov, pack_col, _vd = geo
         io = self.io_dtype
         d_k = self.d_k
         rh = raw.wait(skip_fence="both", reason=BOTH_FENCES_COVERED)
@@ -861,7 +842,7 @@ class KdaPrepPrefill(WarpSpecialized):
         tmem_st("16x128b", cols["sin"] + d_k // 4, words)
         scaled = []
         for m in cutlass.range_constexpr(d_k // 16):
-            f = lds_v2_f32(s_diag + 4 * (d_k // 2 + 8 * m + pack_col))
+            f = ld_shared_f32(s_diag + 4 * (d_k // 2 + 8 * m + pack_col), 2)
             s0, s1 = fmul2(vals[4 * m], vals[4 * m + 1], f[0], f[1])
             s2, s3 = fmul2(vals[4 * m + 2], vals[4 * m + 3], f[0], f[1])
             scaled += [s0, s1, s2, s3]
@@ -869,14 +850,14 @@ class KdaPrepPrefill(WarpSpecialized):
         warp_arrive(tstate + SIN_R)
         tmem_st("16x256b", cols["state"] + d_k // 2, scaled)
         # ---- Y = V - k_decay S ----------------------------------------------------------------
-        v = self.load_v(params, rh.index, geo, chunk_start, seqlen)
+        v, _ = load_v(params.s_v, rh.index, ov, None, lane, chunk_start, seqlen, D_V)
         with self.trace_region("ks.wait"):
             spin_wait(tstate + KS, n_ks & 1)
         n_ks += 1
         ks = tmem_ld("16x256b", 2, cols["ks"])
         y = []
         for r in cutlass.range_constexpr(4):
-            y += _residual(v[r], ks[2 * r], ks[2 * r + 1], io)
+            y += value_residual(v[r], ks[2 * r], ks[2 * r + 1], io)
         self.stage_y(tstate, geo, y)
         rh.release()
         return raw, n_ks, n_upd
@@ -937,7 +918,7 @@ class KdaPrepPrefill(WarpSpecialized):
             tile = Int32(unit)
             while tile < total:
                 o_smem = self.store_item(params, o_smem, self.item(params, tile))
-                sched, tile = self.next_tile(sched)
+                sched, tile = next_tile(sched)
             work.advance()
         bulk_wait_group(0)
         return o_smem, sched, work
@@ -1100,7 +1081,7 @@ class KdaPrepPrefill(WarpSpecialized):
                     umma_commit(kh.empty_barrier, elect)
                     umma_commit(tstate + ODONE, elect)
                     cum += 1
-                sched, tile = self.next_tile(sched)
+                sched, tile = next_tile(sched)
             work.advance()
         return rec, o_acc, sched, work
 
@@ -1321,7 +1302,7 @@ def record_rows(cu_seqlens: torch.Tensor) -> torch.Tensor:
     """First record row of each sequence: ``start // 16 + sequence`` (one padding row per
     sequence keeps it closed-form, as ``kda_prep`` lays its records out)."""
     seq = torch.arange(cu_seqlens.shape[0] - 1, device=cu_seqlens.device)
-    return torch.div(cu_seqlens[:-1], B_T, rounding_mode="floor") + seq
+    return chunk_series_rows(cu_seqlens[:-1], seq, B_T)
 
 
 @jit_cache
@@ -1415,7 +1396,7 @@ def kda_prep_prefill(
         solve_dtype=operand_dtypes(TORCH_NAMES[v.dtype], intra_chunk_dtypes).solve_dtype,
         state_dtype=state_name,
     )
-    table, count, scheduler = uncut_work_items(cu_seqlens, heads, tiles)
+    table, count, scheduler = uncut_work(cu_seqlens, heads, tiles)
     fn = compile_kda_prep_prefill(op)
     fn(
         v,

@@ -32,6 +32,8 @@ the prefill issued from a single host, so the Python side crosses into the DSL o
 Every kernel is a warpdrive kernel (``work_tables``, ``kda_prep``, ``kda_prefill`` /
 ``kda_prep_prefill``) addressing every sequence through ``ragged`` descriptors."""
 
+from functools import partial
+
 import cuda.bindings.driver as cuda
 import cutlass
 import torch
@@ -41,9 +43,13 @@ from attn_gym._backends.cute.utils import requires_int64_abi
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache
 
 from .. import kda_prefill, kda_prep, kda_prep_prefill, work_tables
+from ..common import KDA_B_T as B_T
+from ..common import TORCH_NAMES, WORK_ITEM_FIELDS, chunk_series_rows
 from ..contract import (
+    floating_tensor_dtype,
     get_dtype,
     memoize_launch_check,
+    offsets_dtype,
     op_dtype_name,
     paged_state_align,
     validate_cuda_tensors,
@@ -53,20 +59,18 @@ from ..contract import (
     validate_work_table,
 )
 from ..kda_common import (
-    B_T,
-    TORCH_NAMES,
     OperandDtypes,
     a_record_words,
     operand_dtypes,
     state_align_suffix,
 )
 from ..state_checkpoints import CheckpointTensors, make_checkpoint_signature
-from ..work_tables import WORK_ITEM_FIELDS
 from .tvm_ffi import (
-    make_compact_signature_tensor,
     make_dynamic_signature_tensor,
     make_paged_route_signatures,
-    make_strided_signature_tensor,
+    paged_pool_signature,
+    tma_slots_signature,
+    work_items_signature,
 )
 
 
@@ -218,30 +222,6 @@ def warmup_forward_host(
         )
 
 
-def _dynamic(dtype, rank: int, align: int, use_int64_offsets: bool):
-    """The legacy ``from_dlpack(t, assumed_align=align).mark_layout_dynamic()`` placeholder (last
-    mode contiguous)."""
-    return make_dynamic_signature_tensor(
-        dtype, rank, assumed_align=align, use_int64_offsets=use_int64_offsets
-    )
-
-
-def _paged_pool(dtype, align: int, use_int64_offsets: bool):
-    """A paged ``[slots, HO, V, K]`` state pool: the host checks its base and every outer stride
-    to ``align`` (``paged_state_align``), so unlike ``_dynamic`` its rows carry that alignment."""
-    sym_int = cute.sym_int64 if use_int64_offsets else cute.sym_int
-    return make_strided_signature_tensor(
-        dtype, tuple(sym_int() for _ in range(4)), assumed_align=align, use_int64_offsets=True
-    )
-
-
-def _compact(dtype, tail: tuple, align: int, use_int64_offsets: bool):
-    """The legacy ``mark_compact_shape_dynamic(mode=0, ...)`` placeholder: row-major, only the
-    leading mode dynamic."""
-    sym_int = cute.sym_int64 if use_int64_offsets else cute.sym_int
-    return make_compact_signature_tensor(dtype, (sym_int(), *tail), assumed_align=align)
-
-
 @jit_cache
 def _compile_warmup_forward(
     split: work_tables.SplitStatic | None,
@@ -276,7 +256,6 @@ def _compile_warmup_forward(
     io, gate_name = op_dtype_name(io_dtype), op_dtype_name(gate_dtype)
     states = (state_in_dtype is not None, state_out_dtype is not None, paged_state, num_sms)
     prep_op = None
-    prep_signatures = [None] * 7
     if prep:
         if d_v // tiles_per_head != kda_prep_prefill.D_V:
             raise ValueError("the KDA prep prefill runs 64-column value tiles")
@@ -310,16 +289,6 @@ def _compile_warmup_forward(
             precision=precision,
             entry_states=entry_states,
         )
-    if prep:
-        prep_signatures = [
-            _dynamic(io_dtype, 4, 128, i64),  # prep_k_decay
-            _dynamic(io_dtype, 4, 128, i64),  # prep_q_decay
-            _dynamic(io_dtype, 4, 128, i64),  # prep_t
-            _dynamic(cutlass.Int32, 3, 16, i64),  # prep_a
-            _dynamic(cutlass.Float32, 3, 16, i64),  # prep_diag
-            _dynamic(cutlass.Int32, 2, 16, i64),  # prep_rows
-            _dynamic(cutlass.Int32, 1, 4, i64),  # prep_row_count
-        ]
     static = (
         num_sms,
         d_k,
@@ -344,10 +313,20 @@ def _compile_warmup_forward(
     )
     split_tag = "none" if split is None else "_".join(str(v) for v in split)
 
+    extent = cute.sym_int64 if i64 else cute.sym_int
+    tensor = partial(make_dynamic_signature_tensor, use_int64_offsets=i64)
+    counter = partial(tensor, cutlass.Int32, 1, assumed_align=4)
+
     def state_signature(dtype):
-        if dtype is None:
-            return None
-        return _paged_pool(dtype, state_align, i64) if paged_state else _dynamic(dtype, 4, 16, i64)
+        if dtype is not None and paged_state:
+            return paged_pool_signature(dtype, extent, state_align)
+        return tensor(dtype, 4)
+
+    routes, mask = (
+        make_paged_route_signatures(cute.sym_int(), has_initial_state=paged_state == 2)
+        if paged_state
+        else (None, None)
+    )
 
     name = (
         "kda_warmup_forward_"
@@ -370,39 +349,32 @@ def _compile_warmup_forward(
         cutlass.Float32(0),  # log2_thresh
         *(cutlass.Int32(0) for _ in range(3)),  # n_scan_ctas, n_scan_blocks, n_walk_ctas
         cutlass.Float32(0),  # scale
-        _dynamic(io_dtype, 3, 16, i64),  # q
-        _dynamic(io_dtype, 3, 16, i64),  # k
-        _dynamic(io_dtype, 3, 16, i64),  # v
-        _dynamic(gate_dtype, 3, 16, i64),  # gate
-        _dynamic(beta_dtype, 2, 4, i64),  # beta
-        _dynamic(io_dtype, 3, 16, i64),  # o
-        _dynamic(
-            cu_seqlens_dtype, 1, 8 if cu_seqlens_dtype is cutlass.Int64 else 4, i64
-        ),  # cu_seqlens
+        *(tensor(io_dtype, 3) for _ in range(3)),  # q, k, v
+        tensor(gate_dtype, 3),
+        tensor(beta_dtype, 2, assumed_align=4),
+        tensor(io_dtype, 3),  # o
+        tensor(cu_seqlens_dtype, 1, assumed_align=cu_seqlens_dtype.width // 8),
         state_signature(state_in_dtype),
         state_signature(state_out_dtype),
-        *(
-            make_paged_route_signatures(cute.sym_int(), has_initial_state=paged_state == 2)
-            if paged_state
-            else (None, None)
-        ),
-        _compact(cutlass.Int32, (WORK_ITEM_FIELDS,), 16, i64),  # work_items
-        _dynamic(cutlass.Int32, 1, 4, i64),  # work_count
-        _compact(cutlass.Int32, (WORK_ITEM_FIELDS,), 16, i64) if split else None,  # item_scratch
-        _dynamic(cutlass.Float32, 2, 4, i64) if split else None,  # chunk_scratch
-        _dynamic(cutlass.Int32, 1, 4, i64),  # scheduler
-        *prep_signatures,
-        _compact(cutlass.Int64, (16,), 128, i64),  # tma_slots
+        routes,
+        mask,
+        work_items_signature(extent()),
+        counter(),  # work_count
+        work_items_signature(extent()) if split else None,
+        tensor(cutlass.Float32, 2, assumed_align=4) if split else None,  # chunk_scratch
+        counter(),  # scheduler
+        *(tensor(io_dtype, 4, assumed_align=128) if prep else None for _ in range(3)),  # K/Q/T
+        tensor(cutlass.Int32, 3) if prep else None,  # prep_a
+        tensor(cutlass.Float32, 3) if prep else None,  # prep_diag
+        tensor(cutlass.Int32, 2) if prep else None,  # prep_rows
+        counter() if prep else None,  # prep_row_count
+        tma_slots_signature(extent()),
         cutlass.Int32(0),  # pieces
-        _dynamic(cutlass.Float32, 5, 16, i64) if entry_states else None,  # entry_states
+        tensor(cutlass.Float32, 5) if entry_states else None,
         make_checkpoint_signature(checkpoint_dtype, i64),
         name=name,
         opt_level=2,
     )
-
-
-def _dtype_or_none(tensor):
-    return None if tensor is None else get_dtype(tensor.dtype)
 
 
 @memoize_launch_check
@@ -429,15 +401,15 @@ def _validate_launch(
     b_t,
     tiles_per_head,
     prep,
-    prep_k_decay,
-    prep_q_decay,
-    prep_t,
-    prep_a,
-    prep_diag,
-    prep_rows,
-    prep_row_count,
     a_words,
     state_indices,
+    prep_k_decay=None,
+    prep_q_decay=None,
+    prep_t=None,
+    prep_a=None,
+    prep_diag=None,
+    prep_rows=None,
+    prep_row_count=None,
 ):
     """Check the warmup / uncut forward buffers of one plan (``n_tiles`` = sequences x heads x
     value tiles; ``a_words`` int32 words per ``a`` record)."""
@@ -515,7 +487,7 @@ def _validate_launch(
             prep_row_count=prep_row_count,
         )
         rows, dim_k, io = (
-            tokens // b_t + num_seqs,
+            chunk_series_rows(tokens, num_seqs, b_t),
             q.shape[2],
             (str(q.dtype).removeprefix("torch."),),
         )
@@ -553,8 +525,6 @@ def build_warmup_forward(
     cu_seqlens,
     state_in,
     state_out,
-    seed_indices,
-    final_indices,
     checkpoints,
     work_items,
     work_count,
@@ -567,9 +537,6 @@ def build_warmup_forward(
     ideal_chunks,
     num_sm,
     b_t,
-    log_gate,
-    checkpoint_every_n_tokens,
-    scale,
     tiles_per_head=1,
     prep=False,
     prep_k_decay=None,
@@ -598,12 +565,6 @@ def build_warmup_forward(
     ``entry_states`` stores the state entering each piece of a ``pieces``-piece chain backward
     (``pieces`` is a launch argument)."""
     del pieces
-    if not log_gate:
-        raise ValueError("the warpdrive KDA prefills take natural-log gates")
-    if seed_indices is not None or final_indices is not None:
-        raise ValueError("the warpdrive KDA prefills route state through state_indices only")
-    if int(checkpoint_every_n_tokens) > 0:
-        raise ValueError("the warpdrive KDA prefills do not write periodic checkpoints")
     # Attention Gym modification: validate the launch contract before selecting a compiled ABI.
     _validate_launch(
         q=q,
@@ -686,9 +647,9 @@ def build_warmup_forward(
         get_dtype(q.dtype),
         get_dtype(gate.dtype),
         get_dtype(beta.dtype),
-        cutlass.Int64 if cu_seqlens.dtype == torch.int64 else cutlass.Int32,
-        _dtype_or_none(state_in),
-        _dtype_or_none(state_out),
+        offsets_dtype(cu_seqlens),
+        floating_tensor_dtype(state_in),
+        floating_tensor_dtype(state_out),
         int(q.shape[2]),
         int(v.shape[2]),
         int(tiles_per_head),
@@ -699,15 +660,14 @@ def build_warmup_forward(
         bool(fastmath),
         state_align,
         entry_states is not None,
-        _dtype_or_none(pool),
+        floating_tensor_dtype(pool),
     )
     return compiled, facts
 
 
 def run_warmup_forward(
     compiled,
-    facts,
-    *,
+    facts: work_tables.SplitTableFacts | None,
     q,
     k,
     v,
@@ -723,7 +683,7 @@ def run_warmup_forward(
     chunk_scratch,
     scheduler,
     tma_slots,
-    scale,
+    scale: float,
     prep_k_decay=None,
     prep_q_decay=None,
     prep_t=None,
@@ -733,19 +693,34 @@ def run_warmup_forward(
     prep_row_count=None,
     state_indices=None,
     has_initial_state=None,
-    seed_indices=None,
-    final_indices=None,
     checkpoints=None,
-    checkpoint_every_n_tokens=0,
-    pieces=0,
     entry_states=None,
+    pieces: int = 0,
 ) -> None:
     """Replay the warmup or uncut forward: one crossing into the DSL for the table, prologue,
     prep and prefill launches, on the current Torch stream. The plan validated the contract at
     build; replay uses the same buffers."""
     split = facts is not None
+    (
+        _,
+        n_heads_out,
+        n_tiles,
+        ideal_chunks,
+        batch_size,
+        log2_threshold,
+        n_scan_ctas,
+        n_scan_blocks,
+        n_walk_ctas,
+    ) = facts if split else (None, 0, 0, 0, 0, 0.0, 0, 0, 0)
     compiled(
-        *(facts.scalars() if split else (0, 0, 0, 0, 0.0, 0, 0, 0)),
+        n_heads_out,
+        n_tiles,
+        ideal_chunks,
+        batch_size,
+        log2_threshold,
+        n_scan_ctas,
+        n_scan_blocks,
+        n_walk_ctas,
         float(scale),
         q,
         k,

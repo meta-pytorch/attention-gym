@@ -126,9 +126,13 @@ def test_metadata_layout_and_operand_types():
     args[4] = torch.stack((cu, cu), dim=1)[:, 0]
     with pytest.raises(ValueError, match="cu_seqlens_q must be contiguous"):
         paged_lightning_indexer(*args, topk=3, impl="reference")
-    args[4] = cu
-    args[1] = args[1].float()
-    with pytest.raises(TypeError, match="same dtype"):
+
+
+@pytest.mark.parametrize("operand,name", [(1, "key_cache"), (2, "weights")])
+def test_unscaled_dtype_must_match_query(operand, name):
+    args = list(make_paged_indexer_test_inputs(device="cpu"))
+    args[operand] = args[operand].float()
+    with pytest.raises(TypeError, match=f"{name} must have the same dtype as query"):
         paged_lightning_indexer(*args, topk=3, impl="reference")
 
 

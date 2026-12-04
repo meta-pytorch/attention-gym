@@ -19,7 +19,7 @@ is the procedure; this file holds the package's contracts.
 | `quant_gemv.py` | `quant_tile`: `gemv_tile` of a quantized expert tile, its words decoded in registers to the weights' exact block values and accumulated in `gemv_tile`'s order |
 | `act_quant.py` | Expert input quantization on the device, vLLM's SM100 NVFP4 (per-row amax, `fouroversix_mae` block scales) and MXFP8 quantizers bit for bit: `quantize_rows` replaces bf16 rows in shared memory by their exact block values; `row_scale` is the NVFP4 GEMM output scale |
 | `multi_gemv.py` | The tensor-core GEMV: a 32-row tile against up to 8 tokens per `mma.sync.m16n8k16`, bf16 (`gemv_bf16`) or quantized weights (`gemv_quant`, `quant_tile`'s stages) |
-| `attention.py` | The flash-decoding rows' helpers: `split_blocks` (a KV split's blocks, sliding windows included, and the newest split), `head_vec` and `stage_row` (a lane's slices of a head) |
+| `attention.py` | Flash decoding: `split_blocks` (a KV split's blocks and the newest split), `head_vec`/`stage_row` (a lane's head slices), `merge_states` (compute warps' states within a split), `split_scales` (warp-shuffled stats across splits, with an optional sink) |
 | `ring.py` | The weight ring: `ring_stages` (its depth in the SMEM budget), `weight_stages`/`kv_stages` (stage layouts), `tma_atom`/`tma_partition`, and the load warp's stages, whole (`load_tiles`) or as `multi_gemv`'s swizzled boxes (`load_boxes`, `box_layout`, `swizzled_atom`). Qwen builds its atoms with its own helpers, which take the tcgen05 engine's layouts. |
 | `table.py` | `InstructionTable` (the row-table `WorkMap`) and `layout_static` (its `[slot][cta]` layout) |
 | `launch.py` | Host side: `Launch` (a one-launch chain's table, tagged scratch and state), `table_of`/`deal` (instruction tables dealt to CTAs), `tagged_values` |
@@ -205,8 +205,9 @@ maximum (`act_quant.cta_max`) per row set.
 Pieces a third model would copy today, each with two or more variants whose shapes differ;
 move one when that model fixes the shape it needs:
 
-- the flash-decoding partial loop, merge and empty partial (Qwen, Inkling one-token and block,
-  DSpark's even-share splits);
+- the flash-decoding partial loops and publication (Qwen, Inkling one-token and block,
+  DSpark's even-share splits); Inkling's block merge uses warp reductions rather than
+  `split_scales`' split-order accumulation;
 - a launch of row tiles of one matrix (Inkling's `MatrixRowsKernel`, the LM head);
 - router top-k and the expert union (different semantics in Qwen and Inkling);
 - prefill by one-token decode steps (Inkling's chat) beside `spec.prefill_blocks`;

@@ -71,6 +71,7 @@ from attn_gym.warpdrive.cache import (
 )
 from attn_gym.warpdrive.compat import SmemAllocator
 
+from .common import CUTE_DTYPES, STATE_NAMES, WORK_ITEM_FIELDS
 from .ptx import (
     f16x2_to_f32,
     ld_global_v,
@@ -84,7 +85,6 @@ from .work_tables import (
     INT32_MAX,
     OPT_LEVEL,
     ORDER_THREADS,
-    WORK_ITEM_FIELDS,
     ceil_div,
     check_packed_offsets,
     emit_chunk_rows,
@@ -1687,9 +1687,6 @@ def compile_state_chain(
     )
 
 
-_STATE_DTYPES = {torch.float32: "Float32", torch.bfloat16: "BFloat16"}
-
-
 def state_chain(
     state_h: torch.Tensor,
     state_m: torch.Tensor,
@@ -1730,17 +1727,21 @@ def state_chain(
             chains=1 if reverse is None else 2,
             bias_rows=bias_rows,
         )
+
+    def seed_type(tensor):
+        return None if tensor is None else CUTE_DTYPES[STATE_NAMES[tensor.dtype]].__name__
+
     state_g, state_dx, dseed = (None,) * 3 if reverse is None else reverse
     fn = compile_state_chain(
         dim_v,
         dim_k,
         rows,
         transpose,
-        None if seed is None else _STATE_DTYPES[seed.dtype],
+        seed_type(seed),
         seed_indices is not None,
         use_int64_offsets,
         reverse is not None,
-        None if dseed is None else _STATE_DTYPES[dseed.dtype],
+        seed_type(dseed),
         final is not None,
         bias_rows,
         state_x is not None,

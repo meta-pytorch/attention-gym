@@ -198,10 +198,10 @@ Inside `compile(...)`:
 
 1. Accept only static values that completely determine generated code and the fake ABI. Keep them
    structurally stable so `jit_cache` can encode them for warm process-local lookups before
-   constructing a persistent hash or cache path. When the call tuple is not the right specialization
-   identity, pass `cache_key=` a pure function returning a complete hashable tuple or frozen config.
-   Return the structural key itself, never `hash(key)`; `jit_cache` adds function, target, and source
-   identity and uses the same structural key for memory and disk caching.
+   constructing a persistent hash or cache path. An argument object can define `__cute_cache_key__()`
+   to return its codegen and ABI choices as structural values, not `hash(key)`. If the key depends
+   on a class outside the compile module's imports, include `module_source_digest(cls.__module__)`
+   as described in [the cache contract](../../../docs/warpdrive/cache.md#make-source-dependencies-visible).
 2. Keep batch-, token-, and head-count-like extents symbolic with `cute.sym_int()`/`cute.sym_int64()`
    when their dependent strides also remain dynamic. Bake a dimension into `compile_call(...)` only
    when it changes layout/stride address arithmetic, tiling, vectorization, block shape, shared-memory

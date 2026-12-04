@@ -228,7 +228,7 @@ class InklingKernel(WarpSpecialized):
         mix_tiles = self.hidden // (ROWS * MIX_STAGES)
         return rows + [[GATEMIX, t, s] for s in gates for t in range(mix_tiles)]
 
-    def stream_value(self, p, s, i):
+    def stream_value(self, p, s, i, token=0):
         """Element ``i`` of gate ``s``'s input stream: its prologue's block residual of query
         ``gate_input(s)``, recomputed in that prologue's operation order (``mixed_state``)."""
         raise NotImplementedError
@@ -486,15 +486,17 @@ class InklingKernel(WarpSpecialized):
         return w
 
     @cute.jit
-    def gather(self, p, first: cutlass.Constexpr, n: cutlass.Constexpr, norms, epoch, tid, warp,
-               lane):  # fmt: skip
-        """``xs[s] = bf16(norms[s] * rms_norm(gated stream first + s))`` for each of the ``n``
-        gates from ``first``: a half's GEMV inputs, once its GATEMIX items have published."""
+    def gather(self, p, epoch, tid, warp, lane, *, mlp: cutlass.Constexpr, token=0,
+               backoff: cutlass.Constexpr = 0):  # fmt: skip
+        """RMS-normalize a token's gated streams into its GEMV inputs (row ``s * tokens + token``)
+        once GATEMIX has published: the attention streams or the single MLP stream."""
+        first, n = (MLP_GATE, 1) if mlp else (0, self.streams)
+        norms = p.post_norm if mlp else p.attn_norms
         h = self.hidden
         per = h // COMPUTE_THREADS
         vals = cute.make_rmem_tensor((n * per,), Float32)
         segments = [
-            (p.gate.gated, (first + s) * h + r * COMPUTE_THREADS + tid, 1)
+            (p.gate.gated, (token * GATES + first + s) * h + r * COMPUTE_THREADS + tid, 1)
             for s in range(n)
             for r in range(per)
         ]
@@ -502,7 +504,7 @@ class InklingKernel(WarpSpecialized):
         for s in cutlass.range_constexpr(n):
             for r in cutlass.range_constexpr(per):
                 weights[s, r] = norms[s, r * COMPUTE_THREADS + tid]
-        fetch(segments, vals, epoch, uniform=True)
+        fetch(segments, vals, epoch, uniform=True, backoff=backoff)
         squares = []
         for s in cutlass.range_constexpr(n):
             ss = Float32(0.0)
@@ -514,7 +516,9 @@ class InklingKernel(WarpSpecialized):
             rinv = cute.math.rsqrt(squares[s] * fp32_reciprocal(h) + Float32(self.rms_eps))
             for r in cutlass.range_constexpr(per):
                 k = r * COMPUTE_THREADS + tid
-                p.xs[s, k] = BFloat16(Float32(weights[s, r]) * (vals[s * per + r] * rinv))
+                p.xs[s * self.tokens + token, k] = BFloat16(
+                    Float32(weights[s, r]) * (vals[s * per + r] * rinv)
+                )
         self.csync.sync()
 
 

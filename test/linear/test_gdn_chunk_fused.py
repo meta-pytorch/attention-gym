@@ -753,6 +753,79 @@ def test_packed_caller_masks_inactive_capacity_gradients():
         )
 
 
+@pytest.mark.usefixtures("nan_filled_empty", "no_benchmarking")
+def test_packed_backward_ignores_nan_slack_on_graph_replay():
+    """Only active rows affect gradients, and dgate is zero in the replay's inactive suffix."""
+    inputs = make_inputs(tokens=192, key_heads=1, value_heads=4, requires_grad=True)
+    generator = torch.Generator(device="cuda").manual_seed(29)
+    state = torch.randn(3, 4, 128, 128, device="cuda", generator=generator, requires_grad=True)
+    d_output = torch.randn(
+        inputs[2].shape, dtype=inputs[2].dtype, device="cuda", generator=generator
+    )
+    d_state = torch.randn(state.shape, device="cuda", generator=generator)
+    boundaries = ([0, 65, 65, 151], [0, 0, 63, 119])
+    offsets = torch.tensor(boundaries, device="cuda", dtype=torch.int32)
+    cu_seqlens = offsets[0].clone()
+    leaves = (*inputs[:5], state)
+
+    def backward(leaves, d_output):
+        output, final_state = chunk_gdn(
+            *leaves,
+            cu_seqlens=cu_seqlens,
+            output_final_state=True,
+            impl="fused",
+            kernel_options={"autotune": False},
+        )
+        assert final_state is not None
+        return torch.autograd.grad((output, final_state), leaves, (d_output, d_state))
+
+    with torch.autograd.set_multithreading_enabled(False):
+        backward(leaves, d_output)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = backward(leaves, d_output)
+
+    for bounds, next_offsets in zip(boundaries, offsets, strict=True):
+        active = bounds[-1]
+        cu_seqlens.copy_(next_offsets)
+        with torch.no_grad():
+            for tensor in (*leaves[:5], d_output):
+                tensor[:, active:].fill_(torch.nan)
+        graph.replay()
+        compact = tuple(t[:, :active].detach().contiguous().requires_grad_() for t in leaves[:5])
+        expected = backward((*compact, state), d_output[:, :active].contiguous())
+        for actual, reference in zip(captured[:5], expected[:5], strict=True):
+            assert torch.isfinite(actual[:, :active]).all()
+            torch.testing.assert_close(actual[:, :active], reference, rtol=0, atol=0)
+        torch.testing.assert_close(captured[5], expected[5], rtol=0, atol=0)
+        assert not captured[3][:, active:].any()
+
+
+@pytest.mark.parametrize("packed", [False, True], ids=["dense", "packed"])
+@pytest.mark.usefixtures("no_benchmarking")
+def test_backward_reuses_forward_w_u_specialization(packed, triton_compiles):
+    """Ordinary backward does not need the staged gated-query kernel specialization."""
+    q, k, v, gate, beta, _state = make_inputs(
+        tokens=128, key_heads=1, value_heads=2, head_dim=64, requires_grad=True
+    )
+    cu_seqlens = cumulative_sequence_offsets((65, 63)) if packed else None
+    output, _ = chunk_gdn(
+        q,
+        k,
+        v,
+        gate,
+        beta,
+        cu_seqlens=cu_seqlens,
+        impl="fused",
+        kernel_options={"autotune": False},
+    )
+    kernel = "scalar_recompute_w_u_kg_kernel"
+    assert triton_compiles[kernel] == 1
+    torch.autograd.grad(output, (q, k, v, gate, beta), torch.ones_like(output))
+    assert triton_compiles[kernel] == 1
+
+
 @pytest.mark.parametrize("tokens", [64, 65])
 def test_aligned_outer_strided_qkv_matches_compact(tokens: int):
     """Preserve aligned token-strided QKV without changing forward or backward results."""
@@ -936,6 +1009,20 @@ def test_int64_layouts_fail_before_kernel_launch(monkeypatch):
     inputs = make_inputs(tokens=64)
     with pytest.raises(ValueError, match="int64 tensor offsets"):
         chunk_gdn(*inputs[:5], impl="fused")
+
+
+@pytest.mark.parametrize("op", [chunk_bwd_op, chunk_bwd_with_state_grad_op])
+def test_raw_backward_rejects_short_chunk_offsets_before_launch(op):
+    q = torch.empty(1, 64, 1, 64, device="cuda", dtype=torch.bfloat16)
+    gate = q.new_empty(q.shape[:3], dtype=torch.float32)
+    state = gate.new_empty(2, 1, 64, 64)
+    cu_seqlens = cumulative_sequence_offsets([32, 32])
+    chunk_offsets = torch.tensor([0, 1, 2], device="cuda", dtype=torch.int32)[:-1]
+    with (
+        patch("triton.runtime.jit.JITFunction.run", side_effect=AssertionError("Triton launch")),
+        pytest.raises(ValueError, match="matching .*shapes"),
+    ):
+        op(q, q, q, gate, gate, q, q, None, state, cu_seqlens, chunk_offsets, 64**-0.5, False)
 
 
 def test_raw_ops_reject_pre_ampere_devices(monkeypatch):

@@ -15,7 +15,7 @@ from typing import NamedTuple
 
 import torch
 
-from attn_gym._backends.cute.utils import get_device_properties
+from attn_gym._backends.arch import get_device_properties
 
 from ..piece_chain import choose_pieces, piece_table_layout
 from ..ragged import new_tma_slots, tma_slot_rows
@@ -117,11 +117,6 @@ def _summary_span(
 
 def int32(n: int, device) -> torch.Tensor:
     return torch.empty(n, dtype=torch.int32, device=device)
-
-
-def aligned(tensor: torch.Tensor) -> torch.Tensor:
-    """Copy a tensor whose base is not 16-byte aligned; the kernels assume 16-byte bases."""
-    return tensor if tensor.data_ptr() % 16 == 0 else tensor.clone()
 
 
 def _num_sm(device) -> int:
@@ -279,6 +274,7 @@ def chain_buffers(
     device,
     *,
     backward: bool,
+    summary_scheduler: bool = True,
     entry_states: torch.Tensor | None = None,
 ) -> dict:
     """Piece table, work-item tables, scheduler rings and FP32 piece states of an exact chain.
@@ -310,21 +306,19 @@ def chain_buffers(
         "state_m": state(dim_k),
         "state_x": state() if entry_states is None else entry_states,
     }
-    if not backward:
-        schedulers = int32(6, device)
-        return dict(
-            buffers,
-            scheduler_all=schedulers,
-            scheduler_prefill=schedulers[0:2],
-            scheduler_summary=schedulers[2:4],
+    # KDA's summary claims work from a counter; GDN's is one-shot. The prologue zeroes
+    # all counters in one contiguous buffer before their respective kernels launch.
+    schedulers = int32(2 * (1 + summary_scheduler + backward), device)
+    buffers["scheduler_all"] = schedulers
+    if summary_scheduler:
+        buffers["scheduler_summary"] = schedulers[2:4]
+    if backward:
+        buffers.update(
+            state_g=state(),
+            state_dx_end=state(),
+            scheduler_bwd=schedulers[:2],
+            scheduler_series=schedulers[-2:],
         )
-    schedulers = int32(6, device)
-    return dict(
-        buffers,
-        state_g=state(),
-        state_dx_end=state(),
-        scheduler_all=schedulers,
-        scheduler_bwd=schedulers[0:2],
-        scheduler_summary=schedulers[2:4],
-        scheduler_series=schedulers[4:6],
-    )
+    else:
+        buffers["scheduler_prefill"] = schedulers[:2]
+    return buffers

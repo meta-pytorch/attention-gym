@@ -27,7 +27,6 @@ from .ptx import elect_sync
 # tcgen05 shared-memory descriptor swizzle modes (bits [61, 64)).
 SWIZZLE_NONE = 0
 SWIZZLE_128B = 2
-SWIZZLE_64B = 4
 SWIZZLE_32B = 6
 # 128-byte swizzle with 32-byte atomicity (Swizzle<2,5,2>: 4 rows x 128 B atoms), the layout
 # MN-major ``.kind::tf32`` operands require.

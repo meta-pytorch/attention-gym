@@ -345,7 +345,7 @@ def test_chunk_kernel_options_are_strict():
             )
     with pytest.raises(ValueError, match="unsupported chunk_gdn kernel options: unknown"):
         chunk_gdn(*inputs[:-1], impl="fused", kernel_options={"unknown": True})
-    with pytest.raises(ValueError, match="must be 'auto', 'fused', 'warpdrive', or 'cudnn'"):
+    with pytest.raises(ValueError, match="must be 'auto', 'fused', or 'warpdrive'"):
         chunk_gdn(*inputs[:-1], impl="fused", kernel_options={"backend": "other"})
     with pytest.raises(ValueError, match="warpdrive GDN backend requires CUDA"):
         chunk_gdn(*inputs[:-1], impl="fused", kernel_options={"backend": "warpdrive"})

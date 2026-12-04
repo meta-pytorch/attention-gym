@@ -424,6 +424,13 @@ class MlpHalf:
                 hit = n * lane + i == index
                 taken = taken | (Int32(hit) << i)
                 keys[i] = cutlass.select_(hit, -Float32.inf, keys[i])
+        self.store_routing(p, which, lane, taken, scores)
+
+    @cute.jit
+    def store_routing(self, p, token, lane, taken, scores, chosen_words=None):
+        """Write normalized weights in ascending expert order. A block records the chosen bits
+        and the lane's first slot for its expert union; a one-token visit stores expert IDs."""
+        n, k = self.experts // 32, self.top_k
         # A chosen expert's slot counts the chosen experts below it: an exclusive scan over
         # lanes of their counts, then the lane's own lower bits.
         count = cute.arch.popc(taken)
@@ -432,18 +439,21 @@ class MlpHalf:
             up = cute.arch.shuffle_sync_up(below, offset=1 << step)
             below = below + cutlass.select_(lane >= (1 << step), up, Int32(0))
         slot = below - count
+        if cutlass.const_expr(chosen_words is not None):
+            chosen_words[token * 32 + lane] = taken | (slot << 8)
         chosen = Float32(0.0)
         for i in cutlass.range_constexpr(n):
             if (taken >> i) & 1:
-                p.route[which, slot] = Float32(n * lane + i)
-                p.route[which, k + slot] = scores[i]
+                if cutlass.const_expr(chosen_words is None):
+                    p.route[token, slot] = Float32(n * lane + i)
+                p.route[token, k + slot] = scores[i]
                 chosen = chosen + scores[i]
                 slot = slot + 1
         total = group_sum(chosen, 32)
         cute.arch.sync_warp()
         if lane < k:
-            weight = p.route[which, k + lane] / (total + Float32(1e-20)) * self.route_scale
-            p.route[which, k + lane] = weight
+            weight = p.route[token, k + lane] / (total + Float32(1e-20)) * self.route_scale
+            p.route[token, k + lane] = weight
         cute.arch.sync_warp()
 
     # ------------------------------------------------------------- TMA atoms

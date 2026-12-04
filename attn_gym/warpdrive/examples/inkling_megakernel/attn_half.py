@@ -62,7 +62,14 @@ from attn_gym.warpdrive.examples.inkling_megakernel.common import (
     conv_inputs,
     post_conv,
 )
-from attn_gym.warpdrive.examples.megakernel.attention import head_vec, split_blocks, stage_row
+from attn_gym.warpdrive.examples.megakernel.attention import (
+    EMPTY_MAX,
+    head_vec,
+    merge_states,
+    split_blocks,
+    split_scales,
+    stage_row,
+)
 from attn_gym.warpdrive.examples.megakernel.constants import (
     BLOCK,
     COMPUTE_THREADS,
@@ -540,7 +547,7 @@ class AttentionHalf:
         lo = Int32(0)
         if cutlass.const_expr(not self.full):
             lo = pos - (self.window - 1)
-        m = Float32(-1e30)  # running max (log2 units), warp-uniform
+        m = Float32(EMPTY_MAX)  # running max (log2 units), warp-uniform
         lsum = Float32(0.0)  # this lane group's sum of p
         o = cute.make_rmem_tensor((16,), Float32)  # this lane group's sum of p * v
         o.fill(0.0)
@@ -626,22 +633,7 @@ class AttentionHalf:
     def merge_partials(self, p, hq, split, newest, d, epoch):
         """Merge the warps' online-softmax states in ATT (plus the new token's in the newest
         split) into this split's partial O (dim ``d``), m and l, and publish them."""
-        att = p.att
-        mx = Float32(-1e30)
-        for e in cutlass.range_constexpr(COMPUTE_WARPS):
-            mx = cutlass.max(mx, att[e, HEAD_DIM])
-        if newest:
-            mx = cutlass.max(mx, att[COMPUTE_WARPS, HEAD_DIM])
-        num = Float32(0.0)
-        den = Float32(0.0)
-        for e in cutlass.range_constexpr(COMPUTE_WARPS):
-            scale = cute.math.exp2(att[e, HEAD_DIM] - mx)
-            num = num + att[e, d] * scale
-            den = den + att[e, HEAD_DIM + 1] * scale
-        if newest:
-            scale = cute.math.exp2(att[COMPUTE_WARPS, HEAD_DIM] - mx)
-            num = num + att[COMPUTE_WARPS, d] * scale
-            den = den + att[COMPUTE_WARPS, HEAD_DIM + 1] * scale
+        num, mx, den = merge_states(p.att, 1, 0, d, newest)
         item = hq * self.splits + split
         publish(p.attn_o, item * HEAD_DIM + d, num, epoch)
         if d == 0:
@@ -659,7 +651,7 @@ class AttentionHalf:
         if tid < HEAD_DIM:
             publish(p.attn_o, item * HEAD_DIM + tid, Float32(0.0), epoch)
         if tid == 0:
-            publish(p.attn_ml, 2 * item, Float32(-1e30), epoch)
+            publish(p.attn_ml, 2 * item, Float32(EMPTY_MAX), epoch)
             publish(p.attn_ml, 2 * item + 1, Float32(0.0), epoch)
 
     @cute.jit
@@ -702,15 +694,7 @@ class AttentionHalf:
         vals = cute.make_rmem_tensor((2 + 4 * splits + 5,), Float32)
         fetch(segments, vals, epoch, uniform=True)
         sink = vals[2 + 4 * splits + 4] * LOG2E
-        m = sink
-        ms = cute.make_rmem_tensor((splits,), Float32)
-        for sp in cutlass.range_constexpr(splits):
-            ms[sp] = cute.arch.shuffle_sync(vals[0], offset=sp)
-            m = cutlass.max(m, ms[sp])
-        den = cute.math.exp2(sink - m)
-        for sp in cutlass.range_constexpr(splits):
-            ms[sp] = cute.math.exp2(ms[sp] - m)  # split sp's scale
-            den = den + cute.arch.shuffle_sync(vals[1], offset=sp) * ms[sp]
+        ms, den = split_scales(vals, splits, sink)
         for e in cutlass.range_constexpr(4):
             num = Float32(0.0)
             for sp in cutlass.range_constexpr(splits):

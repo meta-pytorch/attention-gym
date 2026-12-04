@@ -193,7 +193,8 @@ def test_cached_launch_of_a_fresh_kernel_restores_without_collecting(
     fresh = Gemm()
     compile_gemm(fresh)
     assert compile_gemm.cache_info().hits == before.hits + 1
-    assert fresh._ws_roles is None and fresh._ws_traced
+    assert fresh._ws_roles is None
+    assert fresh.__cute_trace_record__() is not None
     assert fresh.describe() == traced.describe()
 
 

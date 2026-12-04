@@ -119,9 +119,7 @@ def normalize_backward_span(
     return d_output, resolve_scale(float(scale), key_dim)
 
 
-def zero_state(
-    q: torch.Tensor, v: torch.Tensor, metadata: RaggedChunkMetadata | None
-) -> torch.Tensor:
+def zero_state(q: torch.Tensor, v: torch.Tensor, cu_seqlens: torch.Tensor | None) -> torch.Tensor:
     """FP32 ``[N, HV, V, K]`` zeros, one per packed sequence (per batch row when dense)."""
-    sequences = q.shape[0] if metadata is None else metadata.cu_seqlens.shape[0] - 1
+    sequences = q.shape[0] if cu_seqlens is None else cu_seqlens.shape[0] - 1
     return q.new_zeros(sequences, v.shape[2], v.shape[-1], q.shape[-1], dtype=torch.float32)

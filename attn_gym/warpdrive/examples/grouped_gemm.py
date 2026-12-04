@@ -29,8 +29,6 @@ from cuda.bindings import driver as cuda
 from cutlass import Int32, Int64, cute
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.utils.gemm.sm100 import (
-    epilogue_smem_copy_and_partition,
-    epilogue_tmem_copy_and_partition,
     transform_partitioned_tensor_layout,
 )
 
@@ -60,12 +58,15 @@ from attn_gym.warpdrive import (
 )
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
 from attn_gym.warpdrive.compat import LayoutEnum
-from attn_gym.warpdrive.examples.gemm import _overlaps
+from attn_gym.warpdrive.examples.gemm import check_out
 from attn_gym.warpdrive.examples.persistent_gemm import (
     CTA_TILE_M,
     EPI_TILE_NS,
     MAX_C_STAGES,
     TILE_K,
+    accumulate_tiles,
+    partition_subtile_store,
+    store_subtiles,
 )
 from attn_gym.warpdrive.examples.tma_tiles import tma_partition_tiles
 
@@ -324,25 +325,7 @@ class GroupedGemm(WarpSpecialized):
         work: WorkCursor,
         tmem: Tmem,
     ):
-        tiled_mma = params.tiled_mma
-        tCtAcc = cute.make_tensor(tmem.ptr("acc"), params.acc_layout)
-        ab = ab.views(A=params.tCrA, B=params.tCrB)
-        while work.valid:
-            with acc.produce() as a:
-                tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
-                for k in cutlass.range(params.num_k_tiles, unroll=1):
-                    with ab.consume() as s:
-                        for kb in cutlass.range_constexpr(cute.size(params.tCrA.tensor, mode=[2])):
-                            cute.gemm(
-                                tiled_mma,
-                                tCtAcc[None, None, None, a.index],
-                                s.view("A", None, None, kb),
-                                s.view("B", None, None, kb),
-                                tCtAcc[None, None, None, a.index],
-                            )
-                            tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
-            work.advance()
-        return ab, acc, work
+        return accumulate_tiles(params, ab=ab, acc=acc, work=work, tmem=tmem)
 
     @role(warps=range(4), regs=160)
     @cute.jit
@@ -368,29 +351,8 @@ class GroupedGemm(WarpSpecialized):
         warp = me.warp
         rank = self.cluster.coords(self.cluster.rank())[0]  # this CTA's rows of the MMA tile
         thr_mma = params.tiled_mma.get_slice(rank)
-        tAcc = transform_partitioned_tensor_layout(
-            cute.make_tensor(tmem.ptr("acc"), params.acc_layout)
-        )
         # Whole-problem tiles only size the register fragment; items address their own rows.
-        gC_all = transform_partitioned_tensor_layout(
-            thr_mma.partition_C(
-                cute.local_tile(params.mC, self.mma_tile, (None, None, None), proj=(1, 1, None))
-            )
-        )
-        gC_l = cute.make_tensor(gC_all.iterator, cute.append(gC_all.layout, cute.make_layout(1)))
-        t2r, tTR_tAcc, tTR_rAcc = epilogue_tmem_copy_and_partition(
-            self, tidx, tAcc, gC_l, params.epi_tile, self.cluster.pair
-        )
-        tTR_rC = cute.make_rmem_tensor(tTR_rAcc.shape, self.dtype)
-        r2s, tRS_rC, tRS_sC = epilogue_smem_copy_and_partition(self, t2r, tTR_rC, tidx, params.sC)
-        bSG_sC, _ = tma_partition_tiles(
-            params.tma_c, params.sC, cute.flat_divide(gC_all, params.epi_tile), tile_rank=2
-        )
-        tTR_tAcc = cute.group_modes(tTR_tAcc, 3, cute.rank(tTR_tAcc) - 1)  # (..., SUB, STAGE)
-        subtiles = cute.size(tTR_tAcc, mode=[3])
-        # Continue buffer rotation across tiles when subtiles is not divisible by c_stages
-        # (e.g. tile_n=224 has 7 subtiles at epi_tile_n=32).
-        rotate = subtiles % self.c_stages != 0
+        store, _ = partition_subtile_store(self, params, tmem, tidx, thr_mma, params.mC)
         first = Int32(0)  # the buffer of this tile's first subtile
         while work.valid:
             _, row0, rows, nt = work.item
@@ -409,24 +371,8 @@ class GroupedGemm(WarpSpecialized):
                 params.epi_tile,
             )
             _, bSG_gC = tma_partition_tiles(params.tma_c, params.sC, gC_tma, tile_rank=2)
-            with acc.consume() as a:
-                for i in cutlass.range_constexpr(subtiles):
-                    buf = (first + i) % self.c_stages if rotate else i % self.c_stages
-                    cute.copy(t2r, tTR_tAcc[None, None, None, i, a.index], tTR_rAcc)
-                    tTR_rC.store(tTR_rAcc.load().to(self.dtype))
-                    cute.copy(r2s, tRS_rC, tRS_sC[None, None, None, buf])
-                    cute.arch.fence_view_async_shared()  # st.shared -> TMA store
-                    # All epilogue threads reach both syncs convergently, allowing aligned=True.
-                    self.epi_sync.sync(aligned=True)
-                    if warp == 0:
-                        cute.copy(params.tma_c, bSG_sC[None, buf], bSG_gC[None, 0, i])
-                        cute.arch.cp_async_bulk_commit_group()
-                        # Buffer `buf` is rewritten c_stages subtiles later; keep at most
-                        # c_stages - 1 stores still reading SMEM.
-                        cute.arch.cp_async_bulk_wait_group(self.c_stages - 1, read=True)
-                    self.epi_sync.sync(aligned=True)
-            if cutlass.const_expr(rotate):
-                first = (first + subtiles) % self.c_stages
+            dst = bSG_gC[None, 0, None]  # (TMA, SUB)
+            first = store_subtiles(self, store, acc.wait(), dst, first, warp)
             work.advance()
         if warp == 0:
             cute.arch.cp_async_bulk_wait_group(0, read=True)
@@ -605,20 +551,7 @@ def check_grouped_gemm_args(
         raise ValueError("K and N must be multiples of 8 (16-byte TMA strides)")
     if b.device != a.device or offsets.device != a.device:
         raise ValueError("a, b and offsets must be on one device")
-    shape = (a.shape[0], b.shape[1])
-    if out is None:
-        return a.new_empty(shape)
-    if out.dtype != torch.bfloat16:
-        raise TypeError(f"out must be bfloat16, got {out.dtype}")
-    if out.shape != shape or out.device != a.device:
-        raise ValueError(
-            f"out must have shape {shape} on {a.device}, got {tuple(out.shape)} on {out.device}"
-        )
-    if not out.is_contiguous() or out.data_ptr() % 16:
-        raise ValueError("out must be contiguous and 16-byte aligned")
-    if _overlaps(out, a) or _overlaps(out, b) or _overlaps(out, offsets):
-        raise ValueError("out must not overlap a, b or offsets")
-    return out
+    return check_out(out, (a.shape[0], b.shape[1]), a, b, offsets)
 
 
 def grouped_gemm(

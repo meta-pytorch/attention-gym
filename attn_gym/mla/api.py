@@ -7,6 +7,7 @@ import torch
 from torch import Tensor
 
 from attn_gym._backends.autotune import should_autotune
+from attn_gym._cu_seqlens import validate_paged_metadata
 from attn_gym.types import (
     AuxRequest,
     Impl,
@@ -72,77 +73,37 @@ def _validate_inputs(
         )
     if not q_latent.is_floating_point():
         raise TypeError(f"q_latent must have a floating-point dtype, got {q_latent.dtype}.")
-    for name, tensor in (
-        ("q_rope", q_rope),
-        ("latent_cache", latent_cache),
-        ("rope_cache", rope_cache),
-    ):
-        if tensor.dtype != q_latent.dtype:
-            raise ValueError(
-                f"{name} must have the same dtype as q_latent, got {tensor.dtype} and "
-                f"{q_latent.dtype}."
-            )
-
+    device, dtype = q_latent.device, q_latent.dtype
     for name, tensor in (
         ("q_latent", q_latent),
         ("q_rope", q_rope),
         ("latent_cache", latent_cache),
         ("rope_cache", rope_cache),
-        ("block_table", block_table),
     ):
+        if tensor.dtype != dtype:
+            raise ValueError(
+                f"{name} must have the same dtype as q_latent, got {tensor.dtype} and {dtype}."
+            )
+        if tensor.device != device:
+            raise ValueError(
+                f"{name} must be on the same device as q_latent, got {tensor.device} and {device}."
+            )
         if tensor.stride(-1) != 1:
             raise ValueError(f"{name} must have a contiguous last dimension.")
-
-    for name, tensor in (
-        ("q_latent", q_latent),
-        ("q_rope", q_rope),
-        ("latent_cache", latent_cache),
-        ("rope_cache", rope_cache),
-    ):
         if tensor.requires_grad:
             raise ValueError(
                 f"{name} requires grad, but paged_mla_decode is forward-only; detach it first."
             )
 
-    if seqused_k.ndim != 1:
-        raise ValueError(
-            f"seqused_k must have shape [num_sequences], got {list(seqused_k.shape)}."
-        )
-    num_sequences = seqused_k.shape[0]
-    if cu_seqlens_q.ndim != 1 or cu_seqlens_q.shape[0] != num_sequences + 1:
-        raise ValueError(
-            "cu_seqlens_q must have shape [num_sequences + 1] and seqused_k [num_sequences], "
-            f"got {list(cu_seqlens_q.shape)} and {list(seqused_k.shape)}."
-        )
-    if block_table.ndim != 2 or block_table.shape[0] != num_sequences:
-        raise ValueError(
-            f"block_table must have shape [{num_sequences}, max_blocks_per_sequence], "
-            f"got {list(block_table.shape)}."
-        )
-    for name, tensor in (
+    validate_paged_metadata(
+        cu_seqlens_q,
+        seqused_k,
         ("block_table", block_table),
-        ("cu_seqlens_q", cu_seqlens_q),
-        ("seqused_k", seqused_k),
-    ):
-        if tensor.dtype != torch.int32:
-            raise TypeError(f"{name} must be int32, got {tensor.dtype}.")
-    for name, tensor in (("cu_seqlens_q", cu_seqlens_q), ("seqused_k", seqused_k)):
-        if not tensor.is_contiguous():
-            raise ValueError(f"{name} must be contiguous.")
-
-    for name, tensor in (
-        ("q_rope", q_rope),
-        ("latent_cache", latent_cache),
-        ("rope_cache", rope_cache),
-        ("block_table", block_table),
-        ("cu_seqlens_q", cu_seqlens_q),
-        ("seqused_k", seqused_k),
-    ):
-        if tensor.device != q_latent.device:
-            raise ValueError(
-                f"{name} must be on the same device as q_latent, got {tensor.device} and "
-                f"{q_latent.device}."
-            )
+        device=device,
+        reference_name="q_latent",
+    )
+    if block_table.stride(-1) != 1:
+        raise ValueError("block_table must have a contiguous last dimension.")
 
 
 @overload

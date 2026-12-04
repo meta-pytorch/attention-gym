@@ -8,13 +8,18 @@ pipeline plan; ``perfetto.write_ranges`` draws them.
 from __future__ import annotations
 
 import math
+from bisect import bisect_right
 from collections import defaultdict
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 
 __all__ = [
+    "WAIT_OPS",
     "OverlapSummary",
     "Range",
     "RangeSummary",
+    "contained_ranges",
+    "is_wait_operation",
     "overlap_between",
     "summarize_by_tag",
 ]
@@ -42,6 +47,27 @@ class Range:
     @property
     def duration_ns(self) -> int:
         return self.end_ns - self.start_ns
+
+
+WAIT_OPS = frozenset({"acquire", "wait", "peek", "tail", "turn", "sync"})
+
+
+def is_wait_operation(name: str) -> bool:
+    """Recognize channel, turnstile and named-barrier waits by their last name component."""
+    return name.rpartition(".")[2] in WAIT_OPS
+
+
+def contained_ranges(outer: list[Range], inner: Iterable[Range]) -> Iterator[tuple[int, Range]]:
+    """Yield (owner index, range) on one track, in the order supplied by ``inner``.
+
+    ``outer`` is sorted by start. Only the last range starting at or before an inner range
+    can own it, and only if it also contains its end.
+    """
+    starts = [item.start_ns for item in outer]
+    for item in inner:
+        index = bisect_right(starts, item.start_ns) - 1
+        if index >= 0 and item.end_ns <= outer[index].end_ns:
+            yield index, item
 
 
 @dataclass(frozen=True)

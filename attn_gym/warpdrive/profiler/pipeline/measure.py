@@ -2,21 +2,15 @@
 
 from __future__ import annotations
 
-import bisect
 import statistics
 from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass
 
 from attn_gym.warpdrive.profiler.pipeline.plan import Timeline
-from attn_gym.warpdrive.profiler.ranges import Range
+from attn_gym.warpdrive.profiler.ranges import WAIT_OPS, Range, contained_ranges, is_wait_operation
 
 __all__ = ["WAIT_OPS", "MeasuredCapture", "MeasuredRegion", "join"]
-
-# A range named ``<x>.<op>`` with one of these ops, nested in a plan region's range on the same
-# warp, is a blocking wait inside that region. warpdrive records these for channel, turnstile
-# and named-barrier waits under ``trace_waits=True``.
-WAIT_OPS = frozenset({"acquire", "wait", "peek", "tail", "turn", "sync"})
 
 
 @dataclass(frozen=True)
@@ -48,7 +42,7 @@ class MeasuredCapture:
 
 
 def is_wait(name: str) -> bool:
-    return name.rpartition(".")[2] in WAIT_OPS and "." in name
+    return "." in name and is_wait_operation(name)
 
 
 def join(
@@ -62,8 +56,8 @@ def join(
     ``cta`` defaults to the lowest CTA that recorded a plan region. A warp's n-th range of a
     region is iteration n, so every recording warp must record each region of its role exactly
     once per iteration; ranges without a warp (compact records) count as one recorder per
-    role. Wait ranges (``WAIT_OPS``) nested in a region's range on its warp set the region's
-    ``wait_ns``; other ranges are ignored.
+    role. With ``trace_waits=True``, warpdrive records waits as ``<name>.<op>`` (``WAIT_OPS``).
+    Those nested in a region's range on its warp set its ``wait_ns``; other ranges are ignored.
     """
     role_by_region = {item.region.name: item.region.role for item in timeline.regions}
     roles = {role.name: role for role in timeline.roles}
@@ -155,9 +149,6 @@ def nested_wait_ns(regions: list[Range], waits: list[Range]) -> list[int | None]
     ``regions`` are one warp's region ranges, sorted by start.
     """
     totals: list[int | None] = [None] * len(regions)
-    starts = [item.start_ns for item in regions]
-    for wait in waits:
-        index = bisect.bisect_right(starts, wait.start_ns) - 1
-        if index >= 0 and wait.end_ns <= regions[index].end_ns:
-            totals[index] = (totals[index] or 0) + wait.duration_ns
+    for index, wait in contained_ranges(regions, waits):
+        totals[index] = (totals[index] or 0) + wait.duration_ns
     return totals

@@ -7,14 +7,16 @@ from typing import NamedTuple
 
 import torch
 
+from attn_gym._backends.arch import get_device_properties
 from attn_gym._backends.cute import (
-    get_device_properties,
     normalize_tma_rows,
     tensor_supports_tma_rows,
 )
 from attn_gym._backends.profiler import profiler_range
+from attn_gym.linear._delta_rule.paged_state import PagedState
 from attn_gym.linear._delta_rule.state_checkpoints import state_checkpoints_from_op_args
 from attn_gym.linear._delta_rule.triton.chunk_scheduler import RaggedChunkMetadata, ScheduleRequest
+from attn_gym.linear._delta_rule.validation import validate_paged_state
 from attn_gym.linear.kda.bwd.triton.chunk_kda_bwd_daqk import chunk_kda_bwd_daqk
 from attn_gym.linear.kda.bwd.triton.chunk_kda_bwd_delta_h_triton import (
     chunk_kda_bwd_delta_h_triton,
@@ -22,7 +24,10 @@ from attn_gym.linear.kda.bwd.triton.chunk_kda_bwd_delta_h_triton import (
 from attn_gym.linear.kda.bwd.triton.chunk_kda_bwd_intra import chunk_kda_bwd_intra_triton
 from attn_gym.linear.kda.bwd.triton.chunk_kda_bwd_wy_triton import chunk_kda_bwd_wy_triton
 from attn_gym.linear.kda.fwd.factors import chunk_kda_fwd_factors, chunk_kda_fwd_intra
-from attn_gym.linear.kda.fwd.triton.chunk_delta_h import chunk_gated_delta_rule_fwd_h
+from attn_gym.linear.kda.fwd.triton.chunk_delta_h import (
+    _run_chunk_recurrence,
+    chunk_gated_delta_rule_fwd_h,
+)
 from attn_gym.linear.kda.fwd.triton.chunk_gla_fwd_o import chunk_gla_fwd_o_gk
 from attn_gym.linear.kda.fwd.triton.recompute_w_u import recompute_w_u_fwd_triton
 from attn_gym.linear.types import StateCheckpoints
@@ -33,19 +38,27 @@ _CHUNK_SIZE = 64
 _HEAD_DIM = 128
 
 
-def _validate_private_abi(
+def _normalize_abi_rows(tensor: torch.Tensor) -> torch.Tensor:
+    """Normalize a QKV row layout, rejecting dimensions a compact copy cannot align."""
+    normalized = normalize_tma_rows(tensor)
+    # An unchanged tensor already passed the row-layout check in normalize_tma_rows.
+    if normalized is not tensor and not tensor_supports_tma_rows(normalized):
+        raise ValueError(
+            "the private chunk_kda ABI requires QKV to have contiguous heads and "
+            "16-byte-aligned token rows"
+        )
+    return normalized
+
+
+def _prepare_private_abi(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
     cumulative_gate: torch.Tensor,
     beta: torch.Tensor,
     initial_state: torch.Tensor | None,
-) -> None:
-    contiguous_tensors = (cumulative_gate, beta)
-    if q.dtype not in (torch.float16, torch.bfloat16) or (k.dtype, v.dtype) != (
-        q.dtype,
-        q.dtype,
-    ):
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    if q.dtype not in (torch.float16, torch.bfloat16) or not (q.dtype == k.dtype == v.dtype):
         raise TypeError("the private chunk_kda ABI requires matching float16 or bfloat16 q, k, v")
     if cumulative_gate.dtype != torch.float32 or beta.dtype != torch.float32:
         raise TypeError("the private chunk_kda ABI requires float32 cumulative_gate and beta")
@@ -55,54 +68,12 @@ def _validate_private_abi(
         initial_state.stride(-1) != 1 or any(stride < 0 for stride in initial_state.stride())
     ):
         raise ValueError("the private chunk_kda ABI requires a contiguous state key mode")
-    if not all(tensor.is_contiguous() for tensor in contiguous_tensors):
+    if not (cumulative_gate.is_contiguous() and beta.is_contiguous()):
         raise ValueError("the private chunk_kda ABI requires contiguous gate and beta")
-    if not all(tensor_supports_tma_rows(tensor) for tensor in (q, k, v)):
-        raise ValueError(
-            "the private chunk_kda ABI requires QKV to have contiguous heads and "
-            "16-byte-aligned token rows"
-        )
+    q, k, v = _normalize_abi_rows(q), _normalize_abi_rows(k), _normalize_abi_rows(v)
     if get_device_properties(q.device).major < 8:
         raise ValueError("the fused KDA core requires CUDA capability 8.0 or newer")
-
-
-def _validate_paged_private_abi(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    cumulative_gate: torch.Tensor,
-    beta: torch.Tensor,
-    state_cache: torch.Tensor,
-    state_indices: torch.Tensor,
-    has_initial_state: torch.Tensor | None,
-    cu_seqlens: torch.Tensor,
-) -> None:
-    _validate_private_abi(q, k, v, cumulative_gate, beta, None)
-    heads, key_dim, value_dim = q.shape[2], q.shape[3], v.shape[-1]
-    if state_cache.dtype not in (torch.float32, torch.bfloat16):
-        raise TypeError("the paged chunk state pool must use float32 or bfloat16")
-    if state_cache.ndim != 4 or state_cache.shape[1:] != (heads, value_dim, key_dim):
-        raise ValueError(
-            "the paged chunk state pool must have shape "
-            f"[num_slots, {heads}, {value_dim}, {key_dim}]"
-        )
-    if state_cache.stride()[1:] != (value_dim * key_dim, key_dim, 1):
-        raise ValueError("the paged chunk state pool must have dense [H, V, K] slots")
-    if state_cache.stride(0) < heads * key_dim * value_dim:
-        raise ValueError("paged chunk state slots must not overlap")
-    if state_cache.device != q.device or state_indices.device != q.device:
-        raise ValueError("the paged chunk state pool and indices must be on the QKV device")
-    if state_indices.dtype != torch.int32 or not state_indices.is_contiguous():
-        raise ValueError("paged chunk state indices must be contiguous int32")
-    if state_indices.shape != (cu_seqlens.shape[0] - 1,):
-        raise ValueError("paged chunk state indices must have one entry per sequence")
-    if has_initial_state is not None and (
-        has_initial_state.shape != state_indices.shape
-        or has_initial_state.dtype != torch.bool
-        or not has_initial_state.is_contiguous()
-        or has_initial_state.device != q.device
-    ):
-        raise ValueError("has_initial_state must be contiguous bool with one entry per sequence")
+    return q, k, v
 
 
 class ChunkKDAFactors(NamedTuple):
@@ -151,9 +122,7 @@ def _finish_chunk_kda_fwd(
     q: torch.Tensor,
     cumulative_gate: torch.Tensor,
     factors: ChunkKDAFactors,
-    initial_state: torch.Tensor | None,
-    state_indices: torch.Tensor | None,
-    has_initial_state: torch.Tensor | None,
+    initial_state: torch.Tensor | PagedState | None,
     metadata: RaggedChunkMetadata | None,
     *,
     scale: float,
@@ -165,18 +134,16 @@ def _finish_chunk_kda_fwd(
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Apply an initial state and compose token outputs from prepared local factors."""
     with profiler_range("kda/triton/inter_chunk_state"):
-        h, v_new, final_state = chunk_gated_delta_rule_fwd_h(
+        h, v_new, final_state = _run_chunk_recurrence(
             factors.kg,
             factors.w,
             factors.u,
             cumulative_gate,
             initial_state,
-            state_indices=state_indices,
-            has_initial_state=has_initial_state,
+            metadata,
             chunk_size=_CHUNK_SIZE,
             output_final_state=output_final_state,
             state_checkpoints=state_checkpoints,
-            metadata=metadata,
             fastmath=fastmath,
         )
     with profiler_range("kda/triton/output_composition"):
@@ -202,9 +169,7 @@ def _chunk_kda_fwd(
     v: torch.Tensor,
     cumulative_gate: torch.Tensor,
     beta: torch.Tensor,
-    initial_state: torch.Tensor | None,
-    state_indices: torch.Tensor | None,
-    has_initial_state: torch.Tensor | None,
+    initial_state: torch.Tensor | PagedState | None,
     metadata: RaggedChunkMetadata | None,
     *,
     scale: float,
@@ -232,8 +197,6 @@ def _chunk_kda_fwd(
         cumulative_gate,
         factors,
         initial_state,
-        state_indices,
-        has_initial_state,
         metadata,
         scale=scale,
         output_final_state=output_final_state,
@@ -259,8 +222,7 @@ def _chunk_kda_fwd_shared(
     fastmath: bool = False,
 ):
     """Keep the complete composed forward behind one compiler-opaque boundary."""
-    q, k, v = (normalize_tma_rows(tensor) for tensor in (q, k, v))
-    _validate_private_abi(q, k, v, cumulative_gate, beta, initial_state)
+    q, k, v = _prepare_private_abi(q, k, v, cumulative_gate, beta, initial_state)
     return _chunk_kda_fwd(
         q,
         k,
@@ -268,8 +230,6 @@ def _chunk_kda_fwd_shared(
         cumulative_gate,
         beta,
         initial_state,
-        None,
-        None,
         None,
         scale=scale,
         output_final_state=output_final_state,
@@ -350,8 +310,7 @@ def _chunk_kda_fwd_ragged_shared(
     fastmath: bool = False,
 ):
     """Run ragged forward with caller-prepared routing and fixed-schema factors."""
-    q, k, v = (normalize_tma_rows(tensor) for tensor in (q, k, v))
-    _validate_private_abi(q, k, v, cumulative_gate, beta, initial_state)
+    q, k, v = _prepare_private_abi(q, k, v, cumulative_gate, beta, initial_state)
     metadata = RaggedChunkMetadata.from_offsets(cu_seqlens, chunk_offsets, q.shape[1], _CHUNK_SIZE)
     return _chunk_kda_fwd(
         q,
@@ -360,8 +319,6 @@ def _chunk_kda_fwd_ragged_shared(
         cumulative_gate,
         beta,
         initial_state,
-        None,
-        None,
         metadata,
         scale=scale,
         output_final_state=output_final_state,
@@ -451,17 +408,12 @@ def _chunk_kda_fwd_ragged_paged_cuda(
     checkpoint_positions: torch.Tensor | None = None,
     checkpoint_slots: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    q, k, v = (normalize_tma_rows(tensor) for tensor in (q, k, v))
-    _validate_paged_private_abi(
-        q,
-        k,
-        v,
-        cumulative_gate,
-        beta,
-        state_cache,
-        state_indices,
-        has_initial_state,
-        cu_seqlens,
+    q, k, v = _prepare_private_abi(q, k, v, cumulative_gate, beta, None)
+    # The pool check sizes heads from V; chunk KDA has no grouped heads, so Q must agree.
+    if v.shape[2] != q.shape[2]:
+        raise ValueError("the private chunk_kda ABI requires matching q and v head counts")
+    paged_state = validate_paged_state(
+        q, v, state_cache, cu_seqlens, state_indices, has_initial_state
     )
     metadata = RaggedChunkMetadata.from_offsets(cu_seqlens, chunk_offsets, q.shape[1], _CHUNK_SIZE)
     output, _state, _aqk, _akk = _chunk_kda_fwd(
@@ -470,9 +422,7 @@ def _chunk_kda_fwd_ragged_paged_cuda(
         v,
         cumulative_gate,
         beta,
-        state_cache,
-        state_indices,
-        has_initial_state,
+        paged_state,
         metadata,
         scale=_HEAD_DIM**-0.5,
         output_final_state=False,
@@ -509,8 +459,7 @@ def _prepare_chunk_kda_backward(
         metadata = RaggedChunkMetadata.from_offsets(
             cu_seqlens, chunk_offsets, q.shape[1], _CHUNK_SIZE
         )
-    q, k, v = (normalize_tma_rows(tensor) for tensor in (q, k, v))
-    _validate_private_abi(q, k, v, cumulative_gate, beta, initial_state)
+    q, k, v = _prepare_private_abi(q, k, v, cumulative_gate, beta, initial_state)
     d_output = v.new_zeros(v.shape) if d_output is None else d_output.contiguous()
     if d_final_state is not None:
         d_final_state = d_final_state.float().contiguous()

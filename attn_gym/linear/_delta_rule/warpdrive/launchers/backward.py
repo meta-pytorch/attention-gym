@@ -8,6 +8,7 @@ import torch
 
 from attn_gym._backends.cute import tensor_supports_contiguous_dim, tensor_supports_tma
 from attn_gym._backends.cute.utils import initialized_cuda_device
+from attn_gym._cu_seqlens import validate_packed_offsets
 from attn_gym.linear._delta_rule.validation import resolve_scale
 
 from ..drivers.kda import kda_backward
@@ -82,15 +83,7 @@ def chunk_delta_rule_bwd_warpdrive_packed(
             raise TypeError("gate and beta must be float32")
 
         _, _, heads, dim = q.shape
-        if (
-            cu_seqlens.ndim != 1
-            or cu_seqlens.shape[0] < 2
-            or cu_seqlens.dtype != torch.int32
-            or not cu_seqlens.is_contiguous()
-            or cu_seqlens.device != q.device
-            or cu_seqlens.data_ptr() % 8
-        ):
-            raise TypeError("cu_seqlens must be aligned contiguous int32 on q.device")
+        validate_packed_offsets(cu_seqlens, q.device, alignment_bytes=8)
         num_sequences = cu_seqlens.shape[0] - 1
         state_shape = (num_sequences, heads, value.shape[-1], dim)
         for name, state in (("initial_state", initial_state), ("d_final_state", d_final_state)):

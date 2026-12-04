@@ -435,8 +435,8 @@ def chunk_gdn_bwd_wy(
     this routine produces the internal ``dW`` staging tensor. ``dv`` is the
     cotangent of WY's ``U`` representation (including the recurrence/output
     contributions assembled by the caller). The returned value gradient is
-    with respect to the original ``v``. Only active packed rows are part of the public contract;
-    callers own masking of inactive capacity.
+    with respect to the original ``v``. Packed token gradients other than ``d_gate`` are
+    unspecified outside the active prefix.
     """
     bt = 64
     block_key = 64
@@ -501,27 +501,22 @@ def chunk_gdn_bwd_wy(
 
     groups = value_heads // key_heads
     key_tiles = triton.cdiv(key_dim, block_key)
-    output_factory = torch.zeros if metadata is not None else torch.empty
-    output_kwargs = {"device": q.device}
-    d_q_expanded = output_factory(
-        (batch, tokens, value_heads, key_dim), dtype=torch.float32, **output_kwargs
+    device = q.device
+    d_q_expanded = torch.empty(
+        (batch, tokens, value_heads, key_dim), dtype=torch.float32, device=device
     )
-    d_k_direct = output_factory(
-        (batch, tokens, value_heads, key_dim), dtype=torch.float32, **output_kwargs
+    d_k_direct = torch.empty_like(d_q_expanded)
+    d_k_wy = torch.empty_like(d_q_expanded)
+    d_w = torch.empty(w.shape, dtype=w.dtype, device=device)
+    d_value = torch.empty(v.shape, dtype=v.dtype, device=device)
+    d_gate_direct = torch.empty(
+        (key_tiles, batch, tokens, value_heads), dtype=cumulative_gate.dtype, device=device
     )
-    d_k_wy = output_factory(
-        (batch, tokens, value_heads, key_dim), dtype=torch.float32, **output_kwargs
-    )
-    d_w = output_factory(w.shape, dtype=w.dtype, **output_kwargs)
-    d_value = output_factory(v.shape, dtype=v.dtype, **output_kwargs)
-    d_gate_direct = output_factory(
-        (key_tiles, batch, tokens, value_heads),
-        dtype=cumulative_gate.dtype,
-        **output_kwargs,
-    )
-    d_gate_wy = output_factory(cumulative_gate.shape, dtype=cumulative_gate.dtype, **output_kwargs)
-    d_gate = output_factory(cumulative_gate.shape, dtype=cumulative_gate.dtype, **output_kwargs)
-    d_beta = output_factory(beta.shape, dtype=beta.dtype, **output_kwargs)
+    d_gate_wy = torch.empty(cumulative_gate.shape, dtype=cumulative_gate.dtype, device=device)
+    # Gate parameter reductions include the physical suffix, which the reverse scan never writes.
+    allocate_gate = torch.empty if metadata is None else torch.zeros
+    d_gate = allocate_gate(cumulative_gate.shape, dtype=cumulative_gate.dtype, device=device)
+    d_beta = torch.empty(beta.shape, dtype=beta.dtype, device=device)
 
     compact_value_strides = (
         tokens * value_heads * value_dim,

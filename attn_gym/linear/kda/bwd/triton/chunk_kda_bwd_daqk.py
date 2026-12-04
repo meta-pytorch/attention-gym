@@ -21,7 +21,6 @@ from attn_gym._backends.triton.utils import (
 from attn_gym.linear._delta_rule.triton.chunk_scheduler import (
     GridScheduler,
     RaggedChunkMetadata,
-    ScheduleKind,
     ScheduleRequest,
     decode_ragged_task,
     load_ragged_chunk_count,
@@ -359,7 +358,7 @@ def launch_daqk_ragged(
         return dA
 
     use_tma = (value_dim, chunk_size) == (128, 64) and can_use_tensor_descriptors(v, do, dA)
-    resolved = GridScheduler(metadata).resolve_flat(
+    workers = GridScheduler(metadata).resolve_flat(
         schedule,
         heads,
         v.device,
@@ -413,9 +412,9 @@ def launch_daqk_ragged(
         "num_warps": 2,
         "num_stages": 3,
     }
-    if resolved.kind is ScheduleKind.PERSISTENT:
-        chunk_kda_bwd_kernel_dAqk_ragged_tma_persistent[(resolved.workers,)](
-            *args, num_workers=resolved.workers, **kwargs
+    if workers is not None:
+        chunk_kda_bwd_kernel_dAqk_ragged_tma_persistent[(workers,)](
+            *args, num_workers=workers, **kwargs
         )
     else:
         chunk_kda_bwd_kernel_dAqk_ragged_tma[(metadata.capacity, heads)](*args, **kwargs)

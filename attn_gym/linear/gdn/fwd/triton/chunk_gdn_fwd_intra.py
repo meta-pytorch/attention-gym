@@ -454,161 +454,39 @@ _recompute_w_u_kg = TritonTuner(
 )
 
 
-def chunk_gdn_fwd_intra_dense(
+def chunk_gdn_fwd_intra(
     k: torch.Tensor,
     v: torch.Tensor,
     cumulative_gate: torch.Tensor,
     beta: torch.Tensor,
+    metadata: RaggedChunkMetadata | None,
     *,
     autotune: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Run dense GQA-capable BT64 scalar KKT/solve and W/U/kg."""
+    """Run the scalar KKT solve and materialize W/U/kg for dense or packed inputs."""
     batch, tokens, key_heads, key_dim = k.shape
     value_heads, value_dim = v.shape[2:]
-    if (
-        batch != 1
-        or tokens % 64
-        or (key_dim, value_dim) not in ((64, 64), (128, 128))
-        or v.shape[:2] != k.shape[:2]
-        or value_heads % key_heads
-    ):
-        raise ValueError("dense fused chunk GDN requires BT64, K=V in {64, 128}, and H % HK == 0")
-    if (
-        cumulative_gate.shape != (batch, tokens, value_heads)
-        or beta.shape != cumulative_gate.shape
-    ):
-        raise ValueError("cumulative_gate and beta must follow value heads")
-    chunks = tokens // 64
-    inverse = torch.zeros(batch, tokens, value_heads, 64, dtype=k.dtype, device=k.device)
-    _kkt_solve[(chunks, batch * value_heads)](
-        k=k,
-        k_stride_t=k.stride(1),
-        g=cumulative_gate,
-        beta=beta,
-        A=inverse,
-        cu_seqlens=None,
-        chunk_offsets=None,
-        IS_VARLEN=False,
-        T=tokens,
-        num_sequences=0,
-        H=key_heads,
-        HV=value_heads,
-        K=key_dim,
-        BT=64,
-        BC=16,
-        autotune=autotune,
-    )
-
-    w = k.new_empty(batch, tokens, value_heads, key_dim)
-    u = torch.empty(v.shape, dtype=v.dtype, device=v.device)
-    restored_k = torch.empty_like(w)
-    _recompute_w_u_kg[(chunks, batch * value_heads)](
-        q=None,
-        k=k,
-        v=v,
-        q_stride_t=0,
-        k_stride_t=k.stride(1),
-        v_stride_t=v.stride(1),
-        beta=beta,
-        inverse=inverse,
-        cumulative_gate=cumulative_gate,
-        w=w,
-        u=u,
-        restored_k=restored_k,
-        qg=None,
-        STORE_QG=False,
-        cu_seqlens=None,
-        chunk_offsets=None,
-        IS_VARLEN=False,
-        T=tokens,
-        num_sequences=0,
-        H=key_heads,
-        HV=value_heads,
-        K=key_dim,
-        V=value_dim,
-        BT=64,
-        autotune=autotune,
-    )
-    return w, u, restored_k, inverse
-
-
-def chunk_gdn_fwd_intra_packed(
-    k: torch.Tensor,
-    v: torch.Tensor,
-    cumulative_gate: torch.Tensor,
-    beta: torch.Tensor,
-    metadata: RaggedChunkMetadata,
-    *,
-    autotune: bool,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Run fixed-capacity packed scalar KKT/solve and W/U/kg."""
-    metadata.validate_chunk_size(64)
-    batch, tokens, key_heads, key_dim = k.shape
-    value_heads, value_dim = v.shape[2:]
+    if metadata is not None:
+        metadata.validate_chunk_size(64)
+    elif tokens % 64:
+        raise ValueError("dense fused chunk GDN requires complete BT64 chunks")
     if (
         batch != 1
         or (key_dim, value_dim) not in ((64, 64), (128, 128))
         or v.shape[:2] != k.shape[:2]
         or value_heads % key_heads
     ):
-        raise ValueError("packed fused chunk GDN requires B=1, K=V in {64, 128}, and H % HK == 0")
+        raise ValueError(
+            "fused chunk GDN requires B=1, matching token axes, K=V in {64, 128}, and H % HK == 0"
+        )
     if (
         cumulative_gate.shape != (batch, tokens, value_heads)
         or beta.shape != cumulative_gate.shape
     ):
         raise ValueError("cumulative_gate and beta must follow value heads")
 
-    inverse = torch.zeros(batch, tokens, value_heads, 64, dtype=k.dtype, device=k.device)
-    _kkt_solve[(metadata.capacity, value_heads)](
-        k=k,
-        k_stride_t=k.stride(1),
-        g=cumulative_gate,
-        beta=beta,
-        A=inverse,
-        cu_seqlens=metadata.cu_seqlens,
-        chunk_offsets=metadata.chunk_offsets,
-        IS_VARLEN=True,
-        T=tokens,
-        num_sequences=metadata.cu_seqlens.shape[0] - 1,
-        H=key_heads,
-        HV=value_heads,
-        K=key_dim,
-        BT=64,
-        BC=16,
-        autotune=autotune,
-    )
-
-    # Only active token rows are written; the inactive suffix is unspecified like every ragged
-    # primitive output (docs/linear.md).
-    w = k.new_empty(batch, tokens, value_heads, key_dim)
-    u = torch.empty(v.shape, dtype=v.dtype, device=v.device)
-    restored_k = torch.empty_like(w)
-    _recompute_w_u_kg[(metadata.capacity, value_heads)](
-        q=None,
-        k=k,
-        v=v,
-        q_stride_t=0,
-        k_stride_t=k.stride(1),
-        v_stride_t=v.stride(1),
-        beta=beta,
-        inverse=inverse,
-        cumulative_gate=cumulative_gate,
-        w=w,
-        u=u,
-        restored_k=restored_k,
-        qg=None,
-        STORE_QG=False,
-        cu_seqlens=metadata.cu_seqlens,
-        chunk_offsets=metadata.chunk_offsets,
-        IS_VARLEN=True,
-        T=tokens,
-        num_sequences=metadata.cu_seqlens.shape[0] - 1,
-        H=key_heads,
-        HV=value_heads,
-        K=key_dim,
-        V=value_dim,
-        BT=64,
-        autotune=autotune,
+    w, u, _, restored_k, inverse = _launch_wy_factors(
+        k, v, cumulative_gate, beta, None, metadata, autotune=autotune
     )
     return w, u, restored_k, inverse
 
@@ -622,9 +500,10 @@ def chunk_gdn_recompute_w_u_qg_kg(
     inverse: torch.Tensor,
     metadata: RaggedChunkMetadata | None,
     *,
+    store_qg: bool,
     autotune: bool,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Recompute scalar W/U/qg/kg from the saved inverse without rebuilding KKT."""
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor]:
+    """Recompute W/U/kg and, for reverse summaries, optionally qg from the saved inverse."""
     batch, tokens, key_heads, key_dim = q.shape
     value_heads, value_dim = v.shape[2:]
     if (
@@ -641,20 +520,76 @@ def chunk_gdn_recompute_w_u_qg_kg(
     elif tokens % 64:
         raise ValueError("dense fused chunk GDN recompute requires complete BT64 chunks")
 
+    w, u, qg, restored_k, _ = _launch_wy_factors(
+        k,
+        v,
+        cumulative_gate,
+        beta,
+        inverse,
+        metadata,
+        q=q if store_qg else None,
+        autotune=autotune,
+    )
+    return w, u, qg, restored_k
+
+
+def _launch_wy_factors(
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cumulative_gate: torch.Tensor,
+    beta: torch.Tensor,
+    inverse: torch.Tensor | None,
+    metadata: RaggedChunkMetadata | None,
+    *,
+    q: torch.Tensor | None = None,
+    autotune: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor]:
+    batch, tokens, key_heads, key_dim = k.shape
+    value_heads, value_dim = v.shape[2:]
+    if metadata is None:
+        chunks = tokens // 64
+        cu_seqlens = chunk_offsets = None
+        num_sequences = 0
+    else:
+        chunks = metadata.capacity
+        cu_seqlens, chunk_offsets = metadata.cu_seqlens, metadata.chunk_offsets
+        num_sequences = cu_seqlens.shape[0] - 1
+
+    grid = (chunks, batch * value_heads)
+    k_stride_t = k.stride(1)
+    if inverse is None:
+        # The WY matmul reads the full tile, including the unwritten upper triangular blocks.
+        inverse = torch.zeros(batch, tokens, value_heads, 64, dtype=k.dtype, device=k.device)
+        _kkt_solve[grid](
+            k=k,
+            k_stride_t=k_stride_t,
+            g=cumulative_gate,
+            beta=beta,
+            A=inverse,
+            cu_seqlens=cu_seqlens,
+            chunk_offsets=chunk_offsets,
+            IS_VARLEN=metadata is not None,
+            T=tokens,
+            num_sequences=num_sequences,
+            H=key_heads,
+            HV=value_heads,
+            K=key_dim,
+            BT=64,
+            BC=16,
+            autotune=autotune,
+        )
+
+    # Only active token rows are written; the packed inactive suffix is unspecified.
     w = torch.empty(batch, tokens, value_heads, key_dim, dtype=k.dtype, device=k.device)
     u = torch.empty(v.shape, dtype=v.dtype, device=v.device)
     restored_k = torch.empty_like(w)
-    qg = torch.empty_like(w)
-    chunks = tokens // 64 if metadata is None else metadata.capacity
-    cu_seqlens = None if metadata is None else metadata.cu_seqlens
-    chunk_offsets = None if metadata is None else metadata.chunk_offsets
-    num_sequences = 0 if metadata is None else metadata.cu_seqlens.shape[0] - 1
-    _recompute_w_u_kg[(chunks, batch * value_heads)](
+    qg = None if q is None else torch.empty_like(w)
+    _recompute_w_u_kg[grid](
         q=q,
         k=k,
         v=v,
-        q_stride_t=q.stride(1),
-        k_stride_t=k.stride(1),
+        q_stride_t=0 if q is None else q.stride(1),
+        k_stride_t=k_stride_t,
         v_stride_t=v.stride(1),
         beta=beta,
         inverse=inverse,
@@ -663,7 +598,7 @@ def chunk_gdn_recompute_w_u_qg_kg(
         u=u,
         restored_k=restored_k,
         qg=qg,
-        STORE_QG=True,
+        STORE_QG=q is not None,
         cu_seqlens=cu_seqlens,
         chunk_offsets=chunk_offsets,
         IS_VARLEN=metadata is not None,
@@ -676,11 +611,7 @@ def chunk_gdn_recompute_w_u_qg_kg(
         BT=64,
         autotune=autotune,
     )
-    return w, u, qg, restored_k
+    return w, u, qg, restored_k, inverse
 
 
-__all__ = [
-    "chunk_gdn_fwd_intra_dense",
-    "chunk_gdn_fwd_intra_packed",
-    "chunk_gdn_recompute_w_u_qg_kg",
-]
+__all__ = ["chunk_gdn_fwd_intra", "chunk_gdn_recompute_w_u_qg_kg"]

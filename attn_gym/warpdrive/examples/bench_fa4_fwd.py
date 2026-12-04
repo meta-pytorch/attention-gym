@@ -15,15 +15,14 @@ from flash_attn.cute import flash_attn_func, flash_fwd_sm100
 
 from attn_gym.warpdrive import ClusterLaunchControl, CtaPair, StaticPersistent
 from attn_gym.warpdrive.examples.bench_support import (
+    ROUND_SETTLE_SECONDS,
     benchmark_cuda_graph_stats,
+    capture,
+    graph_rounds,
     provenance,
-    settle,
 )
-from attn_gym.warpdrive.examples.fa4_fwd import (
-    LOG2_E,
-    FlashAttentionForward,
-    compile_fa4_fwd,
-)
+from attn_gym.warpdrive.examples.fa4_common import LOG2_E
+from attn_gym.warpdrive.examples.fa4_fwd import FlashAttentionForward, compile_fa4_fwd
 
 SHAPES = [(4, 16, 4096), (2, 16, 8192), (8, 16, 1024)]  # batch, heads, query/key length
 FORWARDS_PER_GRAPH = 100
@@ -68,13 +67,13 @@ def run_shape(b: int, h: int, s: int, variants: list[str], samples: int, profile
         print(label, op.get_name(), "max errors O/LSE", error_o, error_lse, flush=True)
         calls[label] = call
 
-    for call in calls.values():
-        for _ in range(5):
-            call()
-    torch.cuda.synchronize()
     if profile:
         from cuda.bindings import runtime
 
+        for call in calls.values():
+            for _ in range(5):
+                call()
+        torch.cuda.synchronize()
         runtime.cudaProfilerStart()
         for call in calls.values():
             call()
@@ -82,27 +81,15 @@ def run_shape(b: int, h: int, s: int, variants: list[str], samples: int, profile
         runtime.cudaProfilerStop()
         return {"shape": [b, h, s], "profiled_variants": variants}
 
-    graphs = {}
-    for label, call in calls.items():
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            for _ in range(FORWARDS_PER_GRAPH):
-                call()
-        graphs[label] = graph
-        graph.replay()
-    torch.cuda.synchronize()
-    settle(graphs.values(), seconds=3.0)
+    graphs = {label: capture(call, FORWARDS_PER_GRAPH) for label, call in calls.items()}
     medians = {label: [] for label in variants}
     raw_samples = {label: [] for label in variants}
-    # Alternate order to reduce timing bias; all variants share inputs and device.
-    for round_idx in range(7):
-        order = variants if round_idx % 2 == 0 else list(reversed(variants))
-        for label in order:
-            stats = benchmark_cuda_graph_stats(graphs[label], num_iters=samples, warmup_iters=3)
-            median = stats.median_us / FORWARDS_PER_GRAPH
-            medians[label].append(median)
-            raw_samples[label].append([x / FORWARDS_PER_GRAPH for x in stats.samples_us])
-            print((b, h, s), round_idx, label, median, "us", flush=True)
+    for round_idx, label, captured in graph_rounds(graphs, 7):
+        stats = benchmark_cuda_graph_stats(captured.graph, num_iters=samples, warmup_iters=3)
+        median = stats.median_us / captured.reps
+        medians[label].append(median)
+        raw_samples[label].append([x / captured.reps for x in stats.samples_us])
+        print((b, h, s), round_idx, label, median, "us", flush=True)
     minima = {label: min(values) for label, values in medians.items()}
     print("minimum round medians (us)", minima, flush=True)
     return {
@@ -146,7 +133,7 @@ def main() -> None:
             "rounds": 7,
             "forwards_per_graph": FORWARDS_PER_GRAPH,
             "warmup_graphs_per_round": 3,
-            "settle_seconds": 3,
+            "settle_seconds": ROUND_SETTLE_SECONDS,
         },
     )
     print("metadata", metadata, flush=True)

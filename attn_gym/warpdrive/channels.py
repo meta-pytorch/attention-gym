@@ -89,6 +89,7 @@ from attn_gym.warpdrive.protocol import (
     ProtocolError,
     current_block,
     fence_skip,
+    parent_block,
     user_site,
 )
 from attn_gym.warpdrive.storage import SmemBuffer, StageView, project, stage_extent
@@ -1087,7 +1088,7 @@ class Span(Handle):
         and that ``i`` is the loop's index; returns the trip count."""
         block = current_block()
         loop = _counted_loop(block)
-        if loop is None or _parent_block(block) != self.rec.block:
+        if loop is None or parent_block(block) != self.rec.block:
             raise ProtocolError(
                 f"{self._where(f'{op}(i)')} must run directly in the body of a "
                 "`for i in cutlass.range(n)` loop with a Python int n >= 1 (start 0, step 1) "
@@ -1324,7 +1325,7 @@ class Token:
         copy._block = block
         copy._epoch = (self._rec.resets, self._rec.taken(self._key))
         copy._bodies, copy._carried_in, copy._crossed = [], None, []
-        loops = [(b, entry) for b, entry in self._bodies if _parent_block(b) == block]
+        loops = [(b, entry) for b, entry in self._bodies if parent_block(b) == block]
         if loops:  # out of a loop: the last iteration's value, or (no trips) the entering one
             for body, entry in loops:
                 copy._stale = entry or _stale_back_edge(self._rec, self._key, body)
@@ -1679,9 +1680,9 @@ class _End:
             c = rank_value({r: cs[k] for r, cs in targets.items()}, rank)
             mbarrier_arrive(bar, c, scope=scope)
 
-    def _next(self, slot, op):
-        """(index, phase, label) of the next use, advancing this end's state."""
-        index, phase, label = self._current(slot, op)
+    def _next(self, slot: int | None):
+        """Advance the end and return (index, phase, label) for the validated slot."""
+        index, phase, label = self._current(slot)
         if self._chan.fixed:
             self._state = self._state ^ (1 << slot)
         elif self._stride == self._chan.n > 1 and not self._rec.resets:
@@ -1757,9 +1758,8 @@ class _End:
             f"so the wait never returns (deadlock). Hand it back first{fix}"
         )
 
-    def _current(self, slot, op):
-        """(index, phase, label) of the next use, without advancing."""
-        self._check_slot(slot, op)
+    def _current(self, slot: int | None):
+        """(index, phase, label) for the validated slot, without advancing."""
         self._check_current()
         if not self._chan.fixed:
             return self._state.index, self._state.phase, "i"
@@ -1800,7 +1800,8 @@ class _End:
     def _probe(self, slot, op: str, bar) -> Token:
         """One ``mbarrier.try_wait.parity`` on ``bar(index)`` for the end's next use."""
         self._probeable(op)
-        index, phase, label = self._current(slot, op)
+        self._check_slot(slot, op)
+        index, phase, label = self._current(slot)
         self._trace.record(self._chan.name, op, label)
         token = Token(self, slot, cute.arch.mbarrier_try_wait(bar(index), phase))
         token._minted = True
@@ -1871,7 +1872,8 @@ class _End:
                 "hold a span (a named wait is an arrival, and a Tma producer arms its stage "
                 "when it acquires); use an ordinary handle"
             )
-        index, phase, label = self._next(slot, op)
+        self._check_slot(slot, op)
+        index, phase, label = self._next(slot)
         self._trace.record(chan.name, op, label, order=self._rec.taken(slot) - 1, span=True)
         return Span(self, index, phase, label, producer, skip)
 
@@ -1879,10 +1881,13 @@ class _End:
         """Take the next stage for ``acquire``/``wait``: check ``token`` before advancing, then
         wait for empty (producer) or full (consumer). Only an mbarrier wait may be skipped when
         the token's probe found it ready. Returns (index, phase, label)."""
-        ready = None if token is None else self._take_token(token, slot, op)
-        self._check_slot(slot, op)
+        if token is None:
+            self._check_slot(slot, op)
+            ready = None
+        else:
+            ready = self._take_token(token, slot, op)
         self._check_hold(slot, op)
-        index, phase, label = self._next(slot, op)
+        index, phase, label = self._next(slot)
         chan, producer = self._chan, isinstance(self, ProducerEnd)
         self._trace.record(chan.name, op, label, order=self._rec.taken(slot) - 1)
         if chan.named:
@@ -2070,7 +2075,8 @@ class ConsumerEnd(_End):
         ``skip_fence="after"`` and ``reason`` as for ``wait``."""
         skip = fence_skip(skip_fence, reason, f"{self._chan.name}.peek", ("after",))
         self._probeable("peek")
-        index, phase, label = self._current(slot, "peek")
+        self._check_slot(slot, "peek")
+        index, phase, label = self._current(slot)
         self._check_hold(slot, "peek")
         self._trace.record(self._chan.name, "peek", label)
         with wait_range(self._trace, f"{self._chan.name}.peek"):
@@ -2120,13 +2126,6 @@ def _counted_loop(block) -> tuple[ir.Value, int] | None:
         return None
     lower, upper, step = bounds
     return (block.arguments[0], upper) if lower == 0 and step == 1 and upper >= 1 else None
-
-
-def _parent_block(block):
-    try:
-        return block.owner.operation.block
-    except (AttributeError, ValueError, RuntimeError):
-        return None
 
 
 def _stale_back_edge(rec: _EndRecord, key, body) -> str | None:

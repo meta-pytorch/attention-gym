@@ -844,6 +844,28 @@ def test_chunk_kda_op_registration(dtype):
     torch.library.opcheck(chunk_fwd_with_state_op, args, rtol=2e-2, atol=2e-3)
 
 
+def test_raw_chunk_rejects_key_width_without_aligned_rows():
+    q, k, v, cumulative_gate, beta = _inputs(tokens=64, requires_grad=False)
+    # Even a compact copy has a 254-byte row, unsuitable for TMA.
+    q = q[..., :127]
+    with pytest.raises(ValueError, match="16-byte-aligned token rows"):
+        chunk_fwd_op(q, k, v, cumulative_gate, beta, None, _DEFAULT_SCALE, False, "auto")
+
+
+def test_raw_paged_chunk_rejects_grouped_value_heads():
+    q, k, v, cumulative_gate, beta = _inputs(tokens=64, requires_grad=False)
+    v = v.repeat(1, 1, 2, 1)
+    pool = torch.zeros(2, v.size(2), 128, 128, device=q.device)
+    cu = torch.tensor([0, 64], dtype=torch.int32, device=q.device)
+    offsets = prepare_ragged_chunk_metadata(cu, 64, 64).chunk_offsets
+    slots = torch.ones(1, dtype=torch.int32, device=q.device)
+    # A pool that matches V alone is valid for GDN, not chunk KDA.
+    with pytest.raises(ValueError, match="matching q and v head counts"):
+        chunk_fwd_ragged_paged_op(
+            q, k, v, cumulative_gate, beta, pool, slots, None, cu, offsets, False, "auto"
+        )
+
+
 @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
 def test_chunk_kda_paged_op_registration(state_dtype: torch.dtype):
     """Validate the mutating paged schema, fake tensor, and AOT behavior."""

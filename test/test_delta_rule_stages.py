@@ -10,6 +10,7 @@ from typing import NamedTuple
 
 import pytest
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 
 pytest.importorskip("cutlass")
 
@@ -730,24 +731,28 @@ def test_fused_stages_reject_batch_invariant(op):
 
 
 @requires_warpdrive
-def test_warpdrive_gdn_prepare_builds_no_fused_chunk_schedule(monkeypatch):
-    """The warpdrive handle plans its own pieces, so preparing it launches no fused chunk-offset
-    scheduler; the fused handle still builds one."""
-    from attn_gym.linear._delta_rule import chunk_schedule
+@pytest.mark.parametrize("op", [KDA, GDN], ids=["kda", "gdn"])
+def test_only_fused_stages_build_chunk_offsets_and_scan_gates(op):
+    """Warpdrive plans its own pieces and reads raw gates."""
+    fused_ops = {
+        torch.ops.attn_gym.kda_prepare_chunk_offsets.default,
+        torch.ops.attn_gym._kda_plain_gate_scan.default,
+    }
+    launches = set()
 
-    launches = []
-    scheduler = chunk_schedule.prepare_chunk_offsets_op
-    monkeypatch.setattr(
-        chunk_schedule,
-        "prepare_chunk_offsets_op",
-        lambda *args: launches.append(args) or scheduler(*args),
-    )
-    q, k, v, gate, beta = GDN.make_inputs(320, seed=3)
+    class RecordFusedOps(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            if func in fused_ops:
+                launches.add(func)
+            return func(*args, **(kwargs or {}))
+
+    inputs = op.make_inputs(320, seed=3)
     cu_seqlens = torch.tensor([0, 100, 320], dtype=torch.int32, device="cuda")
-    GDN_WARPDRIVE.prepare(q, k, v, gate, beta, cu_seqlens=cu_seqlens)
-    assert launches == []
-    GDN.prepare(q, k, v, gate, beta, cu_seqlens=cu_seqlens)
-    assert len(launches) == 1
+    with RecordFusedOps():
+        op.prepare(*inputs, cu_seqlens=cu_seqlens, kernel_options=WARPDRIVE)
+        assert not launches
+        op.prepare(*inputs, cu_seqlens=cu_seqlens)
+        assert launches == fused_ops
 
 
 @requires_kda_target

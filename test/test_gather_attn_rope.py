@@ -4,6 +4,7 @@ import pytest
 import torch
 from torch.utils._pytree import tree_map
 
+from attn_gym._backends.arch import cuda_runs_sm100_kernels
 from attn_gym.sparse import AuxRequest, RopePair, gather_attn
 from attn_gym.testing.gather_attn import (
     AttentionInputs,
@@ -169,12 +170,17 @@ def test_reference_matches_joint_score_and_latent_value_oracle():
         torch.testing.assert_close(a, b)
 
 
-@pytest.mark.parametrize("backend", ["triton", "cute"])
-@pytest.mark.parametrize("window", [0, 7])
-def test_zero_width_rope_has_empty_gradients(backend, window):
+@pytest.mark.parametrize(
+    "backend,window,kv_heads",
+    [("triton", 0, 1), ("triton", 7, 1), ("cute", 0, 1), ("cute", 7, 1), ("triton", 7, 2)],
+)
+def test_zero_width_rope_has_empty_gradients(backend, window, kv_heads):
     skip_unsupported(backend)
+    if kv_heads > 1 and not cuda_runs_sm100_kernels():
+        pytest.skip("SM100-family GPU required for grouped gather attention")
     inputs = make_inputs(
-        heads=2 if backend == "triton" else 64,
+        heads=2 * kv_heads if backend == "triton" else 64,
+        latent_dim=64 if kv_heads > 1 else 512,
         rope_dim=0,
         local=window != 0,
         seq_len=17,
@@ -182,7 +188,8 @@ def test_zero_width_rope_has_empty_gradients(backend, window):
         with_docs=True,
         with_sink=False,
     )
-    q, kv = inputs.query, inputs.sparse_kv
+    q = inputs.query
+    kv = inputs.sparse_kv.expand(-1, kv_heads, -1, -1)
     qr = q.new_empty((*q.shape[:-1], 0)).requires_grad_()
     kr = kv.new_empty((*kv.shape[:-1], 0)).requires_grad_()
     kwargs = {
@@ -197,6 +204,7 @@ def test_zero_width_rope_has_empty_gradients(backend, window):
     latent_inputs = (q, kv)
     rope_inputs = (qr, kr)
     if local is not None:
+        local = local.expand(-1, kv_heads, -1, -1)
         lr = local.new_empty((*local.shape[:-1], 0)).requires_grad_()
         local_pair = (local, lr)
         latent_inputs += (local,)
@@ -377,8 +385,8 @@ def test_triton_paired_forced_int64(window, monkeypatch):
         torch.testing.assert_close(a, b)
 
 
-@pytest.mark.parametrize("window", [0, 7])
-def test_triton_paired_operator_contracts(window):
+@pytest.mark.parametrize("window,rope_width", [(0, 64), (7, 64), (7, 0)])
+def test_triton_paired_operator_contracts(window, rope_width):
     skip_unsupported("triton")
     from attn_gym.sparse.gather_attn.impl.ops import _gather_attn_bwd_op, _gather_attn_fwd_op
 
@@ -391,13 +399,18 @@ def test_triton_paired_operator_contracts(window):
         args[n] for n in ("kv_indices", "attention_sink", "cu_seqlens", "cu_seqlens_k")
     )
     fwd = (q, sp, local, indices, sink, cu, cuk, window, True, 0.0625)
-    ropes = {"query_rope": qr, "sparse_rope": sr, "local_rope": lr}
+    ropes = {
+        "query_rope": qr[..., :rope_width],
+        "sparse_rope": sr[..., :rope_width],
+        "local_rope": None if lr is None else lr[..., :rope_width],
+    }
     for training in (False, True):
         torch.library.opcheck(
             _gather_attn_fwd_op, (*fwd, training, "triton"), {**ropes, "autotune": True}
         )
     out, lse, state = _gather_attn_fwd_op(*fwd, True, "triton", **ropes, autotune=True)
-    assert state == [None, None]
+    if rope_width:
+        assert state == [None, None]
     torch.library.opcheck(
         _gather_attn_bwd_op,
         (

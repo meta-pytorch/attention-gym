@@ -203,12 +203,14 @@ def test_join_uses_the_waits_traced_inside_a_region():
     """
     ranges = [
         span("prod", 0, 100, warp=2),
+        span("wait", 10, 15, warp=2),  # only qualified waits count in a plan region
         span("prod", 100, 100, warp=2),
         span("cons", 50, 150, warp=0),
         span("ring.wait", 50, 60, warp=0),
         span("store", 120, 10, warp=0),  # a user region, not a wait
         span("cons", 200, 150, warp=0),
         span("ring.wait", 200, 10, warp=0),
+        span("inner.sync", 205, 5, warp=0),  # each sample counts, even inside another wait
         span("ring.wait", 220, 5, warp=0),
         span("cons", 0, 10, cta=1, warp=0),  # another CTA
     ]
@@ -218,7 +220,7 @@ def test_join_uses_the_waits_traced_inside_a_region():
 
     assert measured.cta == (0,)
     waits = {(r.name, r.iteration): r.wait_ns for r in measured.regions}
-    assert waits == {("prod", 0): None, ("prod", 1): None, ("cons", 0): 60, ("cons", 1): 15}
+    assert waits == {("prod", 0): None, ("prod", 1): None, ("cons", 0): 60, ("cons", 1): 20}
     blockers = {(b.name, b.iteration): b for b in analyze_pipeline(timeline, measured).blockers}
     consumer = blockers[("cons", 0)]
     assert (consumer.wait_source, consumer.wait_inside_ns, consumer.busy_ns) == (

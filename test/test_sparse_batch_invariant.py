@@ -575,6 +575,7 @@ def test_attention_tiles_fit_target(capability, budget, dtype, dim, rope):
 
 def test_paged_rejects_expanded_width_outside_int32(monkeypatch):
     from attn_gym.sparse import _batch_invariant
+    from attn_gym.sparse.paged_decode.ops import _decode_cuda
 
     # Meta storage can describe the 8 GiB scratch buffer; never launch a kernel on it.
     inputs = make_paged_sparse_decode_inputs(
@@ -591,7 +592,7 @@ def test_paged_rejects_expanded_width_outside_int32(monkeypatch):
     )
     monkeypatch.setattr(_batch_invariant, "_paged_rows", None)
     with pytest.raises(ValueError, match=r"topk \* index_block_size must fit in int32"):
-        _batch_invariant.paged_forward(*paged_decode_op_args(inputs), return_lse=False)
+        _decode_cuda(*paged_decode_op_args(inputs), return_lse=False, batch_invariant=True)
 
 
 @gpu

@@ -623,7 +623,6 @@ def test_dense_tail_batch_gradients_match_explicit_packed_lowering():
 
 def test_public_auto_persistent_matches_static_composition(monkeypatch):
     """Route the complete public forward/backward through AUTO persistent plans."""
-    from attn_gym.linear._delta_rule.chunk_schedule import ScheduleKind
     from attn_gym.linear._delta_rule.triton import chunk_scheduler
 
     capacity = 4096
@@ -637,13 +636,13 @@ def test_public_auto_persistent_matches_static_composition(monkeypatch):
         output_grad[:, active_tokens:].zero_()
     offsets = cumulative_sequence_offsets(active_lengths)
 
-    kinds = []
+    workers = []
     resolve_flat = chunk_scheduler.GridScheduler.resolve_flat
 
     def record_flat(self, *args, **kwargs):
-        resolved = resolve_flat(self, *args, **kwargs)
-        kinds.append(resolved.kind)
-        return resolved
+        count = resolve_flat(self, *args, **kwargs)
+        workers.append(count)
+        return count
 
     monkeypatch.setattr(chunk_scheduler.GridScheduler, "resolve_flat", record_flat)
     monkeypatch.setattr(chunk_scheduler, "PERSISTENT_AUTO_WAVES", 1 << 30)
@@ -655,9 +654,9 @@ def test_public_auto_persistent_matches_static_composition(monkeypatch):
         None,
         output_final_state=False,
     )
-    assert set(kinds) == {ScheduleKind.STATIC}
+    assert set(workers) == {None}
 
-    kinds.clear()
+    workers.clear()
     monkeypatch.setattr(chunk_scheduler, "PERSISTENT_AUTO_WAVES", 0)
     persistent = _run_gradients(
         clone_kda_inputs(inputs),
@@ -667,7 +666,7 @@ def test_public_auto_persistent_matches_static_composition(monkeypatch):
         None,
         output_final_state=False,
     )
-    assert ScheduleKind.PERSISTENT in kinds
+    assert any(count is not None and count > 0 for count in workers)
     torch.testing.assert_close(
         persistent[0][:, :active_tokens], static[0][:, :active_tokens], rtol=0, atol=0
     )

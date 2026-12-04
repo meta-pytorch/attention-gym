@@ -335,8 +335,9 @@ def chunk_gdn_bwd_delta_h(
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
     """Compute delta-state, initial-state, and corrected-value gradients.
 
-    Dense inputs use one complete B=1 token stream. Packed inputs use fixed-capacity
-    ragged metadata; inactive chunk slots and unowned physical tokens remain zero.
+    Dense inputs use one complete B=1 token stream. Packed inputs use the validated
+    metadata from ``resolve_backward_metadata``; inactive chunk slots and unowned physical
+    tokens are unspecified.
     Public state tensors use ``[N, H, V, K]``, while ``dh`` uses ``[chunk, H, K, V]``.
     """
     bt = 64
@@ -371,25 +372,10 @@ def chunk_gdn_bwd_delta_h(
         cu_seqlens = chunk_offsets = None
     else:
         metadata.validate_chunk_size(bt)
-        if (
-            metadata.cu_seqlens.ndim != 1
-            or metadata.cu_seqlens.shape[0] < 2
-            or metadata.chunk_offsets.shape != metadata.cu_seqlens.shape
-        ):
-            raise ValueError("packed metadata tensors must have matching [N+1] shapes")
-        if metadata.capacity < 0:
+        cu_seqlens, chunk_offsets, chunk_slots, _ = metadata
+        if chunk_slots < 0:
             raise ValueError("packed metadata capacity must be nonnegative")
-        if (
-            metadata.cu_seqlens.dtype != torch.int32
-            or metadata.chunk_offsets.dtype != torch.int32
-            or not metadata.cu_seqlens.is_contiguous()
-            or not metadata.chunk_offsets.is_contiguous()
-        ):
-            raise ValueError("packed metadata tensors must be contiguous int32")
-        num_sequences = metadata.cu_seqlens.shape[0] - 1
-        chunk_slots = metadata.capacity
-        cu_seqlens = metadata.cu_seqlens
-        chunk_offsets = metadata.chunk_offsets
+        num_sequences = cu_seqlens.shape[0] - 1
 
     state_shape = (num_sequences, value_heads, value_dim, key_dim)
     if initial_state is not None and initial_state.shape != state_shape:
@@ -401,18 +387,16 @@ def chunk_gdn_bwd_delta_h(
     optional_tensors = (() if d_final_state is None else (d_final_state,)) + (
         () if initial_state is None else (initial_state,)
     )
-    metadata_tensors = () if metadata is None else (cu_seqlens, chunk_offsets)
-    if any(tensor.device != q.device for tensor in tensors + optional_tensors + metadata_tensors):
+    if any(tensor.device != q.device for tensor in tensors + optional_tensors):
         raise ValueError("all tensors must be on the same device")
     if any(not tensor.is_contiguous() for tensor in tensors + optional_tensors):
         raise ValueError("chunk_gdn_bwd_delta_h requires contiguous tensors")
 
-    output_factory = torch.zeros if metadata is not None else torch.empty
-    dv_local = output_factory(d_output.shape, dtype=d_output.dtype, device=d_output.device)
-    dv = output_factory(d_output.shape, dtype=d_output.dtype, device=d_output.device)
+    dv_local = torch.empty(d_output.shape, dtype=d_output.dtype, device=d_output.device)
+    dv = torch.empty_like(dv_local)
     # Packed execution can contain short tails whose FP32 state cotangents are subnormal in FP16.
     dh_dtype = torch.bfloat16 if metadata is not None and q.dtype is torch.float16 else q.dtype
-    dh = output_factory(
+    dh = torch.empty(
         (chunk_slots, value_heads, key_dim, value_dim),
         dtype=dh_dtype,
         device=q.device,
