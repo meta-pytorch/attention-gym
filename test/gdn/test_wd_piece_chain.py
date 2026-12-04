@@ -111,7 +111,9 @@ def chain_buffers(seqs, pieces, heads):
     }
 
 
-def run_chain(lens, pieces, heads, b_t, rows_b_t=0, *, summary=True, use_int64_offsets=False):
+def run_chain(
+    lens, pieces, heads, b_t, rows_b_t=0, *, summary=True, use_int64_offsets=False, checked=False
+):
     cu = cu_of(lens)
     table, buf = chain_buffers(len(lens), pieces, heads)
     if not summary:
@@ -131,6 +133,7 @@ def run_chain(lens, pieces, heads, b_t, rows_b_t=0, *, summary=True, use_int64_o
         row_count=row_count,
         rows_b_t=rows_b_t,
         use_int64_offsets=use_int64_offsets,
+        checked=checked,
     )
     return cu, table, buf, rows, row_count
 
@@ -177,6 +180,51 @@ def test_chain_tables_int64_extents_agree():
     assert torch.equal(a[1], b[1]) and torch.equal(a[3], b[3]) and torch.equal(a[4], b[4])
     for key in ("work_items", "work_items_summary", "scheduler"):
         assert torch.equal(a[2][key], b[2][key]), key
+
+
+@pytest.mark.parametrize(
+    ("lens", "pieces", "heads"),
+    [([0, 0], 2, 1), ([1], 3, 1), ([(i * 53) % 700 for i in range(1100)], 2, 1)],
+)
+def test_checked_chain_tables_agree(lens, pieces, heads):
+    """The index-checked build of the chain prologue (no tokens, one chunk, more sequences
+    than threads) builds the unchecked tables."""
+    a = run_chain(lens, pieces, heads, 64, rows_b_t=64)
+    b = run_chain(lens, pieces, heads, 64, rows_b_t=64, checked=True)
+    assert torch.equal(a[1], b[1]) and torch.equal(a[3], b[3]) and torch.equal(a[4], b[4])
+    for key in ("work_items", "work_items_summary", "scheduler"):
+        assert torch.equal(a[2][key], b[2][key]), key
+
+
+def _table_compiles():
+    from attn_gym.linear._delta_rule.warpdrive import work_tables as w
+
+    def split(*static, dtype):
+        return w.compile_split_table, (w.SplitStatic(*static), dtype, False)
+
+    return {
+        "split_scalar": split(64, 4, 0, 4, w.warmup_cap_chunks(0), 148, dtype="Float32"),
+        "split_channel": split(16, 2, 128, 16, w.warmup_cap_chunks(128), 148, dtype="BFloat16"),
+        "work_table": (w.compile_work_table, (False, 64, 0, True, True, 64, False)),
+        "chain_tables": (pc().compile_chain_tables, (64, True, 64, False)),
+    }
+
+
+@pytest.mark.parametrize("build", ["split_scalar", "split_channel", "work_table", "chain_tables"])
+def test_checked_table_builds_carry_their_index_checks(tmp_path, build):
+    """``checked=True`` reaches every table kernel of a compile: its fresh PTX holds more
+    asserts than the production build's (the offset check's)."""
+    from attn_gym.warpdrive.ptx_check import capture_ptx, read_ptx
+
+    fn, args = _table_compiles()[build]
+
+    def asserts(checked: bool) -> int:
+        with capture_ptx(tmp_path / str(checked)) as out:
+            fn.__wrapped__(*args, checked=checked)
+        return sum(read_ptx(p).count("__assertfail") for p in out.glob("*.ptx"))
+
+    plain, checked = asserts(False), asserts(True)
+    assert checked > plain, (plain, checked)
 
 
 def test_chain_tables_reuse_one_compile_across_runtime_shapes():
