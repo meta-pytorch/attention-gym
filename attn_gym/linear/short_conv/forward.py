@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import cutlass
 from cuda.bindings import driver as cuda
 from cutlass import Float32, Int32, cute
@@ -21,7 +23,6 @@ from attn_gym.linear.short_conv._common import (
     _fake_indices,
     _fake_input,
     _fake_matrix,
-    _sequence_work,
     advance_sequence_bounds,
     history_dot,
     resumes_history,
@@ -31,7 +32,6 @@ from attn_gym.linear.short_conv._common import (
 )
 from attn_gym.linear.short_conv.activations import Activation
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache
-from attn_gym.warpdrive.scheduling import BoundWork
 
 # NOTE [Packed forward active endpoint]
 # CUDA Graph capture fixes the physical token capacity T, while cu_seqlens[-1]
@@ -40,6 +40,20 @@ from attn_gym.warpdrive.scheduling import BoundWork
 # before loading weights or allocating tile-local registers. Active CTAs also clamp
 # their input window and stores to L. The inactive output suffix is intentionally
 # undefined and is masked by the KDA wrapper before another operation consumes it.
+
+
+@dataclass(frozen=True)
+class ForwardParams:
+    """The tensors of one (paged) forward launch; ``state_indices`` selects paged history."""
+
+    x: cute.Tensor
+    weight: cute.Tensor
+    output: cute.Tensor
+    cu_seqlens: cute.Tensor | None
+    initial_state: cute.Tensor | None
+    state_indices: cute.Tensor | None
+    has_initial_state: cute.Tensor | None
+    tokens: Int32
 
 
 class CausalConv1dSiluForward(ShortConvKernel):
@@ -76,20 +90,18 @@ class CausalConv1dSiluForward(ShortConvKernel):
     @cute.jit
     def run_tile(
         self,
-        x: cute.Tensor,
-        weight: cute.Tensor,
-        output: cute.Tensor,
-        cu_seqlens: cute.Tensor | None,
-        initial_state: cute.Tensor | None,
-        state_indices: cute.Tensor | None,
-        has_initial_state: cute.Tensor | None,
+        params: ForwardParams,
+        thread_idx: Int32,
+        time_block: Int32,
+        channel_block: Int32,
+        batch: Int32,
         full_tile: cutlass.Constexpr,
         active_endpoint: Int32,
-        tokens: Int32,
     ):
         """Compute the physical time tile owned by this CTA."""
-        thread_idx, _, _ = cute.arch.thread_idx()
-        time_block, channel_block, batch = cute.arch.block_idx()
+        x, weight, output, tokens = params.x, params.weight, params.output, params.tokens
+        cu_seqlens, initial_state = params.cu_seqlens, params.initial_state
+        state_indices, has_initial_state = params.state_indices, params.has_initial_state
         if cutlass.const_expr(cu_seqlens is not None and state_indices is None):
             batch = Int32(0)
         channel_group = channel_block * self.threads + thread_idx
@@ -186,65 +198,23 @@ class CausalConv1dSiluForward(ShortConvKernel):
                             value = padding.load()
                     self.row_group(output_groups, batch, time, tokens, channel_group).store(value)
 
-    @cute.kernel
-    def kernel(
-        self,
-        x: cute.Tensor,
-        weight: cute.Tensor,
-        output: cute.Tensor,
-        cu_seqlens: cute.Tensor | None,
-        initial_state: cute.Tensor | None,
-        state_indices: cute.Tensor | None,
-        has_initial_state: cute.Tensor | None,
-        tokens: Int32,
-    ):
+    @cute.jit
+    def run_item(self, params: ForwardParams, thread_idx: Int32, item):
         """Dispatch one capacity tile using the runtime packed endpoint."""
-        time_block, _, _ = cute.arch.block_idx()
+        time_block, channel_block, batch = item
         time_start = time_block * self.times_per_block
-        active_endpoint = Int32(tokens)
-        if cutlass.const_expr(cu_seqlens is not None):
-            active_endpoint = load_ragged_token_count(cu_seqlens)
-        if cutlass.const_expr(cu_seqlens is None and self.full_time_tiles):
-            self.run_tile(
-                x,
-                weight,
-                output,
-                cu_seqlens,
-                initial_state,
-                state_indices,
-                has_initial_state,
-                True,
-                active_endpoint,
-                tokens,
-            )
+        active_endpoint = Int32(params.tokens)
+        if cutlass.const_expr(params.cu_seqlens is not None):
+            active_endpoint = load_ragged_token_count(params.cu_seqlens)
+        tile = (params, thread_idx, time_block, channel_block, batch)
+        if cutlass.const_expr(params.cu_seqlens is None and self.full_time_tiles):
+            self.run_tile(*tile, True, active_endpoint)
         else:
             # Subtraction avoids overflowing the last physical tile's upper edge.
             if active_endpoint - time_start >= self.times_per_block:
-                self.run_tile(
-                    x,
-                    weight,
-                    output,
-                    cu_seqlens,
-                    initial_state,
-                    state_indices,
-                    has_initial_state,
-                    True,
-                    active_endpoint,
-                    tokens,
-                )
+                self.run_tile(*tile, True, active_endpoint)
             elif time_start < active_endpoint:
-                self.run_tile(
-                    x,
-                    weight,
-                    output,
-                    cu_seqlens,
-                    initial_state,
-                    state_indices,
-                    has_initial_state,
-                    False,
-                    active_endpoint,
-                    tokens,
-                )
+                self.run_tile(*tile, False, active_endpoint)
 
     @cute.jit
     def __call__(
@@ -258,23 +228,9 @@ class CausalConv1dSiluForward(ShortConvKernel):
         stream,
     ):
         """Launch the configured functional forward specialization."""
-        self.kernel.set_name_prefix(self.get_name())
-        self.kernel(
-            x,
-            weight,
-            output,
-            cu_seqlens,
-            initial_state,
-            None,
-            None,
-            tokens,
-        ).launch(
-            grid=self.launch_grid(
-                cute.ceil_div(tokens, self.times_per_block), x.shape[0], cu_seqlens
-            ),
-            block=(self.threads, 1, 1),
-            stream=stream,
-        )
+        params = ForwardParams(x, weight, output, cu_seqlens, initial_state, None, None, tokens)
+        time_blocks = cute.ceil_div(tokens, self.times_per_block)
+        self.launch(params, self.time_space(time_blocks, x.shape[0], cu_seqlens), stream)
 
 
 class CausalConv1dPagedForward(CausalConv1dSiluForward):
@@ -296,23 +252,12 @@ class CausalConv1dPagedForward(CausalConv1dSiluForward):
         stream,
     ):
         """Launch the mutable-history forward specialization."""
-        self.kernel.set_name_prefix(self.get_name())
-        self.kernel(
-            x,
-            weight,
-            output,
-            cu_seqlens,
-            state,
-            state_indices,
-            has_initial_state,
-            tokens,
-        ).launch(
-            grid=self.launch_grid(
-                cute.ceil_div(tokens, self.times_per_block), cute.size(state_indices), cu_seqlens
-            ),
-            block=(self.threads, 1, 1),
-            stream=stream,
+        params = ForwardParams(
+            x, weight, output, cu_seqlens, state, state_indices, has_initial_state, tokens
         )
+        time_blocks = cute.ceil_div(tokens, self.times_per_block)
+        space = self.time_space(time_blocks, cute.size(state_indices), cu_seqlens)
+        self.launch(params, space, stream)
 
 
 def _decode_launch_bound(
@@ -350,6 +295,16 @@ def _decode_launch_bound(
     }
 
 
+@dataclass(frozen=True)
+class DecodeParams:
+    x: cute.Tensor
+    weight: cute.Tensor
+    output: cute.Tensor
+    state: cute.Tensor
+    state_indices: cute.Tensor | None
+    has_initial_state: cute.Tensor | None
+
+
 class CausalConv1dSiluDecode(ShortConvKernel):
     """Advance a paged causal history by one token per sequence, activation fused."""
 
@@ -372,10 +327,9 @@ class CausalConv1dSiluDecode(ShortConvKernel):
             f"decode channels ({channels}) must be divisible by channels_per_thread "
             f"({config.channels_per_thread})"
         )
-        super().__init__(channels, width, config, dtype)
+        super().__init__(channels, width, config, dtype, grid=grid)
         self.activation = activation
         self.use_has_initial_state = use_has_initial_state
-        self.work = _sequence_work(grid)
         self.launch_bound = launch_bound or {}
 
     def get_name(self) -> str:
@@ -384,20 +338,15 @@ class CausalConv1dSiluDecode(ShortConvKernel):
             f"{super().get_name()}_his{int(self.use_has_initial_state)}_{self.work.schedule.grid}"
         )
 
-    @cute.kernel
-    def kernel(
-        self,
-        x: cute.Tensor,
-        weight: cute.Tensor,
-        output: cute.Tensor,
-        state: cute.Tensor,
-        state_indices: cute.Tensor | None,
-        has_initial_state: cute.Tensor | None,
-        work: BoundWork,
-    ):
+    def launch_options(self) -> dict:
+        return self.launch_bound
+
+    @cute.jit
+    def run_item(self, params: DecodeParams, thread_idx: Int32, item):
         """Advance one packed channel group of one sequence's history."""
-        thread_idx, _, _ = cute.arch.thread_idx()
-        _, (channel_block, _, sequence) = work.single_item()
+        x, weight, output, state = params.x, params.weight, params.output, params.state
+        state_indices, has_initial_state = params.state_indices, params.has_initial_state
+        channel_block, _, sequence = item
         channel_group = channel_block * self.threads + thread_idx
         channel = channel_group * self.channels_per_thread
 
@@ -456,14 +405,18 @@ class CausalConv1dSiluDecode(ShortConvKernel):
         stream,
     ):
         """Launch the configured decode specialization."""
-        self.kernel.set_name_prefix(self.get_name())
-        work = self.work.bind((self.channel_blocks, 1, cute.size(x, mode=[0])))
-        self.kernel(x, weight, output, state, state_indices, has_initial_state, work).launch(
-            grid=work.grid(),
-            block=(self.threads, 1, 1),
-            stream=stream,
-            **self.launch_bound,
-        )
+        params = DecodeParams(x, weight, output, state, state_indices, has_initial_state)
+        self.launch(params, (self.channel_blocks, 1, cute.size(x, mode=[0])), stream)
+
+
+@dataclass(frozen=True)
+class PagedStateParams:
+    x: cute.Tensor
+    state: cute.Tensor
+    state_indices: cute.Tensor
+    has_initial_state: cute.Tensor | None
+    cu_seqlens: cute.Tensor | None
+    tokens: Int32
 
 
 class CausalConv1dPagedStateUpdate(ShortConvKernel):
@@ -481,27 +434,19 @@ class CausalConv1dPagedStateUpdate(ShortConvKernel):
         grid: str,
         use_int64_offsets: bool = False,
     ):
-        super().__init__(channels, width, config, dtype, use_int64_offsets)
-        self.work = _sequence_work(grid)
+        super().__init__(channels, width, config, dtype, use_int64_offsets, grid)
 
     def get_name(self) -> str:
         """Name the artifact without the runtime-bound sequence axis."""
         return f"{super().get_name()}_{self.work.schedule.grid}"
 
-    @cute.kernel
-    def kernel(
-        self,
-        x: cute.Tensor,
-        state: cute.Tensor,
-        state_indices: cute.Tensor,
-        has_initial_state: cute.Tensor | None,
-        cu_seqlens: cute.Tensor | None,
-        tokens: Int32,
-        work: BoundWork,
-    ):
+    @cute.jit
+    def run_item(self, params: PagedStateParams, thread_idx: Int32, item):
         """Advance one selected history slot without a compact staging tensor."""
-        thread_idx, _, _ = cute.arch.thread_idx()
-        _, (channel_block, _, sequence) = work.single_item()
+        x, state, state_indices = params.x, params.state, params.state_indices
+        has_initial_state, cu_seqlens = params.has_initial_state, params.cu_seqlens
+        tokens = params.tokens
+        channel_block, _, sequence = item
         channel_group = channel_block * self.threads + thread_idx
         channel = channel_group * self.channels_per_thread
 
@@ -542,13 +487,8 @@ class CausalConv1dPagedStateUpdate(ShortConvKernel):
         stream,
     ):
         """Launch one state-update task per sequence and channel group."""
-        self.kernel.set_name_prefix(self.get_name())
-        work = self.work.bind((self.channel_blocks, 1, cute.size(state_indices)))
-        self.kernel(x, state, state_indices, has_initial_state, cu_seqlens, tokens, work).launch(
-            grid=work.grid(),
-            block=(self.threads, 1, 1),
-            stream=stream,
-        )
+        params = PagedStateParams(x, state, state_indices, has_initial_state, cu_seqlens, tokens)
+        self.launch(params, (self.channel_blocks, 1, cute.size(state_indices)), stream)
 
 
 @jit_cache
