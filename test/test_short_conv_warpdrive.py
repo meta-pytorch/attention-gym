@@ -13,8 +13,9 @@ import torch
 pytest.importorskip("cutlass")
 
 import attn_gym.linear.short_conv.cute as cute_backend
-from attn_gym.linear.short_conv import forward
+from attn_gym.linear.short_conv import backward, forward
 from attn_gym.linear.short_conv.cute import (
+    ShortConvConfig,
     causal_conv1d,
     causal_conv1d_decode,
     paged_causal_conv1d,
@@ -31,6 +32,11 @@ _COMPILE_FUNCTIONS = {
         "_compile_paged_forward",
         "_compile_decode",
         "_compile_paged_state_update",
+    ),
+    backward: (
+        "_compile_input_gradient",
+        "_compile_weight_gradient",
+        "_compile_initial_state_gradient",
     ),
 }
 
@@ -85,6 +91,46 @@ def _run_forward_cases():
     return results
 
 
+def _run_backward_cases(kernel_options):
+    """Gradients of dense ragged batches and of packed sequences that are empty, shorter than
+    the width or span several time tiles, with and without history."""
+    torch.manual_seed(2)
+    results = []
+    for dtype in (torch.bfloat16, torch.float32):
+        for lengths, state in (([5, 0, 2, 60, 33], True), (None, False), (None, True)):
+            if lengths is None:
+                x = torch.randn(2, 37, 512, device="cuda", dtype=dtype)
+                offsets, sequences, active = None, 2, None
+            else:
+                x = torch.randn(1, 128, 512, device="cuda", dtype=dtype)
+                offsets = _offsets(lengths)
+                sequences, active = len(lengths), int(offsets[-1])
+            weight = torch.randn(512, 4, device="cuda", dtype=dtype)
+            inputs = [x.requires_grad_(), weight.requires_grad_()]
+            history = None
+            if state:
+                history = torch.randn(sequences, 3, 512, device="cuda", dtype=dtype)
+                inputs.append(history.requires_grad_())
+            out = causal_conv1d(
+                x,
+                weight,
+                activation="silu",
+                cu_seqlens=offsets,
+                initial_state=history,
+                kernel_options=kernel_options,
+            )
+            grads = torch.autograd.grad(out, inputs, torch.randn_like(out))
+            results += [grads[0][:, :active], *grads[1:]]
+    return results
+
+
+_PORTABLE = ShortConvConfig(64, 2, 8)
+
+
+def _run_portable_backward_cases():
+    return _run_backward_cases({"input_grad_config": _PORTABLE, "weight_grad_config": _PORTABLE})
+
+
 def _run_inference_cases():
     torch.manual_seed(1)
     results = []
@@ -115,7 +161,9 @@ def _run_inference_cases():
     return results
 
 
-@pytest.mark.parametrize("cases", [_run_forward_cases, _run_inference_cases])
+@pytest.mark.parametrize(
+    "cases", [_run_forward_cases, _run_inference_cases, _run_portable_backward_cases]
+)
 def test_short_conv_checked_builds_match_production(monkeypatch, cases):
     """Checked builds run every case in bounds and reproduce the production bits."""
     expected = cases()

@@ -54,25 +54,30 @@ class ShortConvGradientKernel(ShortConvKernel):
         self.d_activation = d_activation
 
 
+@dataclass(frozen=True)
+class GradientParams:
+    """The tensors of one input- or weight-gradient launch."""
+
+    x: cute.Tensor
+    weight: cute.Tensor
+    grad_output: cute.Tensor
+    result: cute.Tensor  # grad_x, or the FP32 weight-gradient partials
+    cu_seqlens: cute.Tensor | None
+    initial_state: cute.Tensor | None
+    tokens: Int32
+
+
 class CausalConv1dSiluInputGradient(ShortConvGradientKernel):
     """Recompute the preactivation and apply a compile-time activation derivative."""
 
     kernel_kind = "dx"
 
-    @cute.kernel
-    def kernel(
-        self,
-        x: cute.Tensor,
-        weight: cute.Tensor,
-        grad_output: cute.Tensor,
-        grad_x: cute.Tensor,
-        cu_seqlens: cute.Tensor | None,
-        initial_state: cute.Tensor | None,
-        tokens: Int32,
-    ):
+    @cute.jit
+    def run_item(self, params: GradientParams, thread_idx: Int32, item):
         """Compute ``times_per_block`` input-gradient tokens of one packed channel group."""
-        thread_idx, _, _ = cute.arch.thread_idx()
-        time_block, channel_block, batch = cute.arch.block_idx()
+        x, weight, grad_output, grad_x = params.x, params.weight, params.grad_output, params.result
+        cu_seqlens, initial_state, tokens = params.cu_seqlens, params.initial_state, params.tokens
+        time_block, channel_block, batch = item
         if cutlass.const_expr(cu_seqlens is not None):
             batch = Int32(0)
         channel_group = channel_block * self.threads + thread_idx
@@ -228,22 +233,9 @@ class CausalConv1dSiluInputGradient(ShortConvGradientKernel):
         stream,
     ):
         """Launch the configured input-gradient specialization."""
-        self.kernel.set_name_prefix(self.get_name())
-        self.kernel(
-            x,
-            weight,
-            grad_output,
-            grad_x,
-            cu_seqlens,
-            initial_state,
-            tokens,
-        ).launch(
-            grid=self.launch_grid(
-                cute.ceil_div(tokens, self.times_per_block), x.shape[0], cu_seqlens
-            ),
-            block=(self.threads, 1, 1),
-            stream=stream,
-        )
+        params = GradientParams(x, weight, grad_output, grad_x, cu_seqlens, initial_state, tokens)
+        time_blocks = cute.ceil_div(tokens, self.times_per_block)
+        self.launch(params, self.time_space(time_blocks, x.shape[0], cu_seqlens), stream)
 
 
 class CausalConv1dSiluWeightGradientPartials(ShortConvGradientKernel):
@@ -251,20 +243,13 @@ class CausalConv1dSiluWeightGradientPartials(ShortConvGradientKernel):
 
     kernel_kind = "dw"
 
-    @cute.kernel
-    def kernel(
-        self,
-        x: cute.Tensor,
-        weight: cute.Tensor,
-        grad_output: cute.Tensor,
-        partials: cute.Tensor,
-        cu_seqlens: cute.Tensor | None,
-        initial_state: cute.Tensor | None,
-        tokens: Int32,
-    ):
+    @cute.jit
+    def run_item(self, params: GradientParams, thread_idx: Int32, item):
         """Compute one FP32 weight-gradient partial per tap and owned channel."""
-        thread_idx, _, _ = cute.arch.thread_idx()
-        time_block, channel_block, batch = cute.arch.block_idx()
+        x, weight, grad_output = params.x, params.weight, params.grad_output
+        partials = params.result
+        cu_seqlens, initial_state, tokens = params.cu_seqlens, params.initial_state, params.tokens
+        time_block, channel_block, batch = item
         if cutlass.const_expr(cu_seqlens is not None):
             batch = Int32(0)
         channel_group = channel_block * self.threads + thread_idx
@@ -359,22 +344,11 @@ class CausalConv1dSiluWeightGradientPartials(ShortConvGradientKernel):
         stream,
     ):
         """Launch the configured weight-gradient specialization."""
-        self.kernel.set_name_prefix(self.get_name())
-        self.kernel(
-            x,
-            weight,
-            grad_output,
-            partials,
-            cu_seqlens,
-            initial_state,
-            tokens,
-        ).launch(
-            grid=self.launch_grid(
-                cute.ceil_div(tokens, self.times_per_block), x.shape[0], cu_seqlens
-            ),
-            block=(self.threads, 1, 1),
-            stream=stream,
+        params = GradientParams(
+            x, weight, grad_output, partials, cu_seqlens, initial_state, tokens
         )
+        time_blocks = cute.ceil_div(tokens, self.times_per_block)
+        self.launch(params, self.time_space(time_blocks, x.shape[0], cu_seqlens), stream)
 
 
 class _StagedOperand(NamedTuple):
