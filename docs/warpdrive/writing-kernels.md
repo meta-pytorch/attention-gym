@@ -244,7 +244,13 @@ class Walk(WarpSpecialized):
 - **Raw operations stay raw.** Unsupported copies, math and synchronization run unchanged inside
   the role; wrapping them proves nothing about their lifetimes.
 - **Launch.** `self.launch_config(bound)` gives grid and block; pass `use_pdl=True` to `.launch(...)`
-  when the kernel is a dependent launch. `run_roles` adds one CTA barrier at entry.
+  when the kernel is a dependent launch.
+- **No entry sync of its own.** `run_roles` fences barrier initialization and syncs the CTA
+  only when that orders something: declared channels, turnstiles, barriers or named barriers,
+  TMEM, a cluster, or code the kernel body emits before its roles other than layout algebra,
+  integer arithmetic and thread/block index reads (an SMEM or global initialization the role
+  reads, before or after `begin_roles`). One role over every warp also dispatches without a
+  warp test, so a kernel like this one runs only its role's code.
 
 Check the port as any other: bitwise against the raw kernel where the math is unchanged, and
 matched before/after timing.
