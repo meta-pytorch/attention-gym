@@ -247,6 +247,10 @@ class ShortConvKernel(WarpSpecialized):
     grids], and any SMEM declared in ``smem_plan``); subclasses implement
     ``run_item(params, thread, item)``. Launches set no cluster attribute and are not
     programmatic dependent launches.
+
+    Every compile-time choice is a constructor argument, the input signature's included: the
+    compile functions take only the kernel and derive their fake tensors from its attributes.
+    ``input_alignment`` bytes bound the input's base and outer strides (``_fake_input``).
     """
 
     kernel_kind: ClassVar[str]
@@ -259,6 +263,7 @@ class ShortConvKernel(WarpSpecialized):
         width: int,
         config: ShortConvConfig,
         dtype: CuteDType,
+        input_alignment: int,
         use_int64_offsets: bool = False,
         grid: str = "3d",
     ):
@@ -268,6 +273,7 @@ class ShortConvKernel(WarpSpecialized):
         self.channels_per_thread = config.channels_per_thread
         self.times_per_block = config.times_per_block
         self.dtype = dtype
+        self.input_alignment = input_alignment
         self.use_int64_offsets = use_int64_offsets
         self.roles = {"run": RoleConfig(range(config.threads // WARP_SIZE), raw=True)}
         self.work = WorkStream(schedule=OneShot(grid=grid))

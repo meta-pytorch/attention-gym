@@ -56,7 +56,10 @@ class GradientParams:
 
 
 class ShortConvGradientKernel(ShortConvKernel):
-    """Own the compile-time activation derivative shared by the gradient kernels."""
+    """Own the activation and the operand layout choices shared by the gradient kernels.
+
+    ``packed`` takes ``cu_seqlens`` and ``has_initial_state`` takes compact initial history.
+    """
 
     def __init__(
         self,
@@ -64,12 +67,17 @@ class ShortConvGradientKernel(ShortConvKernel):
         width: int,
         config: ShortConvConfig,
         dtype: CuteDType,
-        d_activation,
+        input_alignment: int,
+        activation: Activation,
+        packed: bool,
+        has_initial_state: bool,
         use_int64_offsets: bool = False,
         grid: str = "3d",
     ):
-        super().__init__(channels, width, config, dtype, use_int64_offsets, grid)
-        self.d_activation = d_activation
+        super().__init__(channels, width, config, dtype, input_alignment, use_int64_offsets, grid)
+        self.activation = activation
+        self.packed = packed
+        self.has_initial_state = has_initial_state
 
     @cute.jit
     def launch_params(self, gradient: GradientParams):
@@ -200,7 +208,7 @@ class CausalConv1dSiluInputGradient(ShortConvGradientKernel):
                             Float32(0.0),
                             reduction_profile=(None, 1),
                         )
-                    derivative = self.d_activation(value)
+                    derivative = self.activation.derivative(value)
                     incoming = (
                         self.row_group(dy_groups, batch, output_time, tokens, channel_group)
                         .load()
@@ -329,7 +337,7 @@ class CausalConv1dSiluWeightGradientPartials(ShortConvGradientKernel):
                             Float32(0.0),
                             reduction_profile=(None, 1),
                         )
-                        derivative = self.d_activation(value)
+                        derivative = self.activation.derivative(value)
                         incoming = (
                             self.row_group(dy_groups, batch, time, tokens, channel_group)
                             .load()
@@ -402,7 +410,10 @@ class ShortConvTmaKernel:
         width: int,
         config: ShortConvConfig,
         dtype: CuteDType,
-        d_activation,
+        input_alignment: int,
+        activation: Activation,
+        packed: bool,
+        has_initial_state: bool,
         use_int64_offsets: bool = False,
         grid: str = "3d",
     ):
@@ -410,7 +421,19 @@ class ShortConvTmaKernel:
         assert channels % channel_tile == 0, (
             f"TMA channels ({channels}) must be divisible by the channel tile ({channel_tile})"
         )
-        super().__init__(channels, width, config, dtype, d_activation, use_int64_offsets, grid)
+        assert input_alignment == TMA_ALIGNMENT_BYTES
+        super().__init__(
+            channels,
+            width,
+            config,
+            dtype,
+            input_alignment,
+            activation,
+            packed,
+            has_initial_state,
+            use_int64_offsets,
+            grid,
+        )
         self.stage_barriers = Barriers(2 * self.stages)
         self.smem_plan = SmemPlan()
         self.smem_plan.buffer("x", dtype.cute_type, align=128)
@@ -609,8 +632,9 @@ class ShortConvTmaKernel:
         stages.pipeline.producer_acquire(producer_state)
         barrier = stages.pipeline.producer_get_barrier(producer_state)
         for operand in (stages.x, stages.dy):
+            channel_source = operand.source[(None, None, channel_tile)]
             with unchecked("bounds", reason=_PAST_TOKENS):
-                source = operand.source[(None, time_tile, channel_tile)]
+                source = channel_source[(None, time_tile)]
             cute.copy(
                 operand.atom,
                 source,
@@ -677,13 +701,29 @@ class CausalConv1dSiluInputGradientTma(
         width: int,
         config: ShortConvConfig,
         dtype: CuteDType,
-        d_activation,
-        time_workers: int = 0,
+        input_alignment: int,
+        activation: Activation,
+        packed: bool,
+        has_initial_state: bool,
         use_int64_offsets: bool = False,
         grid: str = "3d",
+        time_workers: int = 0,
     ):
-        super().__init__(channels, width, config, dtype, d_activation, use_int64_offsets, grid)
+        """``time_workers``: persistent workers per channel block, or 0 for one CTA per tile."""
+        super().__init__(
+            channels,
+            width,
+            config,
+            dtype,
+            input_alignment,
+            activation,
+            packed,
+            has_initial_state,
+            use_int64_offsets,
+            grid,
+        )
         if time_workers:
+            assert packed, "persistent input-gradient scheduling requires a packed specialization"
             assert config.times_per_block >= self.stages * self.tma_stage_tokens, (
                 "persistent TMA input gradients require at least one full pipeline cycle"
             )
@@ -798,7 +838,7 @@ class CausalConv1dSiluInputGradientTma(
         )
         for tap in cutlass.range_constexpr(self.width - 1):
             grad_z[(None, tap)].store(grad_z[(None, tap + 1)].load())
-        grad_z[(None, self.width - 1)].store(incoming.load() * self.d_activation(value))
+        grad_z[(None, self.width - 1)].store(incoming.load() * self.activation.derivative(value))
 
         if cutlass.const_expr(emit_gradient):
             self.emit_input_gradient(
@@ -1017,10 +1057,10 @@ class CausalConv1dSiluInputGradientTma(
         warp_idx = cute.arch.make_warp_uniform(thread_idx // WARP_SIZE)
         stages, producer_state, consumer_state = self.make_stages(params, Int32(batch))
         tile = (thread_idx, warp_idx)
+        if warp_idx == 0:
+            cpasync.prefetch_descriptor(params.x_atom)
+            cpasync.prefetch_descriptor(params.dy_atom)
         if cutlass.const_expr(self.time_workers > 0):
-            if warp_idx == 0:
-                cpasync.prefetch_descriptor(params.x_atom)
-                cpasync.prefetch_descriptor(params.dy_atom)
             active_endpoint = load_ragged_token_count(cu_seqlens)
             active_time_blocks = cute.ceil_div(active_endpoint, self.times_per_block)
             stages_per_tile = self.times_per_block // self.tma_stage_tokens
@@ -1039,8 +1079,6 @@ class CausalConv1dSiluInputGradientTma(
         else:
             first_time_tile = Int32(time_block * self.times_per_block // self.tma_stage_tokens)
             if warp_idx == 0:
-                cpasync.prefetch_descriptor(params.x_atom)
-                cpasync.prefetch_descriptor(params.dy_atom)
                 producer_state = self.issue_prologue(
                     stages,
                     producer_state,
@@ -1214,7 +1252,7 @@ class CausalConv1dSiluWeightGradientPartialsTma(
                             incoming.store(
                                 sD_groups[((0, None, 0), (slot, tidx, stage))].load().to(Float32)
                             )
-                        grad_z = incoming.load() * self.d_activation(value)
+                        grad_z = incoming.load() * self.activation.derivative(value)
                         for tap in cutlass.range_constexpr(self.width):
                             accumulators[(None, tap)].store(
                                 accumulators[(None, tap)].load()
@@ -1267,11 +1305,24 @@ class CausalConv1dSiluInitialStateGradient(ShortConvGradientKernel):
         width: int,
         config: ShortConvConfig,
         dtype: CuteDType,
-        d_activation,
+        input_alignment: int,
+        activation: Activation,
+        packed: bool,
         grid: str,
         use_int64_offsets: bool = False,
     ):
-        super().__init__(channels, width, config, dtype, d_activation, use_int64_offsets, grid)
+        super().__init__(
+            channels,
+            width,
+            config,
+            dtype,
+            input_alignment,
+            activation,
+            packed,
+            has_initial_state=True,
+            use_int64_offsets=use_int64_offsets,
+            grid=grid,
+        )
         # The tile grid launches a sequence's history positions back to back. Folding sequences
         # into grid.x with history on grid.y separates them by a pass over all sequences,
         # which is slower. Keep them adjacent by folding history into m:
@@ -1352,7 +1403,7 @@ class CausalConv1dSiluInitialStateGradient(ShortConvGradientKernel):
                     gradient.store(
                         gradient.load()
                         + output_gradient
-                        * self.d_activation(value)
+                        * self.activation.derivative(value)
                         * weights[(None, weight_tap)].load()
                     )
             dstate_groups[
@@ -1391,145 +1442,52 @@ class CausalConv1dSiluInitialStateGradient(ShortConvGradientKernel):
         self.launch(params, space, stream)
 
 
-@jit_cache
-def _compile_input_gradient(
-    channels: int,
-    width: int,
-    dtype: CuteDType,
-    config: ShortConvConfig,
-    input_alignment: int,
-    packed: bool,
-    has_initial_state: bool,
-    activation: Activation,
-    use_tma: bool,
-    time_workers: int = 0,
-    use_int64_offsets: bool = False,
-    grid: str = "3d",
-):
-    """Compile the selected input-gradient kernel, optionally with a persistent TMA grid."""
-    assert not use_tma or input_alignment == TMA_ALIGNMENT_BYTES
-    derivative = activation.derivative
-    if time_workers:
-        assert use_tma and packed, (
-            "persistent input-gradient scheduling requires a packed TMA specialization"
-        )
-    operation = (
-        CausalConv1dSiluInputGradientTma(
-            channels,
-            width,
-            config,
-            dtype,
-            derivative,
-            time_workers,
-            use_int64_offsets,
-            grid,
-        )
-        if use_tma
-        else CausalConv1dSiluInputGradient(
-            channels,
-            width,
-            config,
-            dtype,
-            derivative,
-            use_int64_offsets,
-            grid,
-        )
-    )
-    return compile_tvm_ffi(
-        operation,
-        _fake_input(dtype, channels, input_alignment, use_int64_offsets),
-        _fake_matrix(dtype, channels, width),
+def _fake_gradient_operands(op: ShortConvGradientKernel, result) -> tuple:
+    """The fake ``(x, weight, grad_output, result, cu_seqlens, initial_state, tokens)`` of
+    ``ShortConvGradientKernel.__call__`` around the ``result`` signature."""
+    dtype, channels, use_int64_offsets = op.dtype, op.channels, op.use_int64_offsets
+    return (
+        _fake_input(dtype, channels, op.input_alignment, use_int64_offsets),
+        _fake_matrix(dtype, channels, op.width),
         _fake_dynamic_rows(dtype, channels, use_int64_offsets),
-        _fake_dynamic_rows(dtype, channels, use_int64_offsets),
-        _fake_indices(packed),
-        _fake_dynamic_rows(dtype, channels, use_int64_offsets) if has_initial_state else None,
+        result,
+        _fake_indices(op.packed),
+        _fake_dynamic_rows(dtype, channels, use_int64_offsets) if op.has_initial_state else None,
         Int32(0),
     )
 
 
 @jit_cache
-def _compile_weight_gradient(
-    channels: int,
-    width: int,
-    dtype: CuteDType,
-    config: ShortConvConfig,
-    input_alignment: int,
-    packed: bool,
-    has_initial_state: bool,
-    activation: Activation,
-    use_tma: bool,
-    use_int64_offsets: bool = False,
-    grid: str = "3d",
-):
-    """Compile the selected weight-gradient kernel with runtime batch, token and partial
-    extents."""
-    assert not use_tma or input_alignment == TMA_ALIGNMENT_BYTES
-    derivative = activation.derivative
-    sym_offset = cute.sym_int64 if use_int64_offsets else cute.sym_int32
+def _compile_input_gradient(op: CausalConv1dSiluInputGradient):
+    """Compile the input-gradient kernel, portable or TMA-staged and optionally persistent."""
+    grad_x = _fake_dynamic_rows(op.dtype, op.channels, op.use_int64_offsets)
+    return compile_tvm_ffi(op, *_fake_gradient_operands(op, grad_x))
+
+
+@jit_cache
+def _compile_weight_gradient(op: CausalConv1dSiluWeightGradientPartials):
+    """Compile the weight-gradient kernel with runtime batch, token and partial extents."""
+    sym_offset = cute.sym_int64 if op.use_int64_offsets else cute.sym_int32
     partials = cute.runtime.make_fake_compact_tensor(
         Float32,
-        (sym_offset(), sym_offset(), channels, width),
+        (sym_offset(), sym_offset(), op.channels, op.width),
         stride_order=(3, 2, 1, 0),
         assumed_align=16,
     )
-    operation_type = (
-        CausalConv1dSiluWeightGradientPartialsTma
-        if use_tma
-        else CausalConv1dSiluWeightGradientPartials
-    )
-    operation = operation_type(
-        channels,
-        width,
-        config,
-        dtype,
-        derivative,
-        use_int64_offsets,
-        grid,
-    )
-    return compile_tvm_ffi(
-        operation,
-        _fake_input(dtype, channels, input_alignment, use_int64_offsets),
-        _fake_matrix(dtype, channels, width),
-        _fake_dynamic_rows(dtype, channels, use_int64_offsets),
-        partials,
-        _fake_indices(packed),
-        _fake_dynamic_rows(dtype, channels, use_int64_offsets) if has_initial_state else None,
-        Int32(0),
-    )
+    return compile_tvm_ffi(op, *_fake_gradient_operands(op, partials))
 
 
 @jit_cache
-def _compile_initial_state_gradient(
-    channels: int,
-    width: int,
-    dtype: CuteDType,
-    threads: int,
-    channels_per_thread: int,
-    input_alignment: int,
-    packed: bool,
-    activation: Activation,
-    grid: str,
-    use_int64_offsets: bool = False,
-):
+def _compile_initial_state_gradient(op: CausalConv1dSiluInitialStateGradient):
     """Compile one initial-state gradient specialization."""
-    derivative = activation.derivative
-    config = ShortConvConfig(threads, channels_per_thread, times_per_block=1)
-    operation = CausalConv1dSiluInitialStateGradient(
-        channels,
-        width,
-        config,
-        dtype,
-        derivative,
-        grid,
-        use_int64_offsets,
-    )
+    dtype, channels, use_int64_offsets = op.dtype, op.channels, op.use_int64_offsets
     return compile_tvm_ffi(
-        operation,
-        _fake_input(dtype, channels, input_alignment, use_int64_offsets),
-        _fake_matrix(dtype, channels, width),
+        op,
+        _fake_input(dtype, channels, op.input_alignment, use_int64_offsets),
+        _fake_matrix(dtype, channels, op.width),
         _fake_dynamic_rows(dtype, channels, use_int64_offsets),
         _fake_dynamic_rows(dtype, channels, use_int64_offsets),
         _fake_dynamic_rows(dtype, channels, use_int64_offsets),
-        _fake_indices(packed),
+        _fake_indices(op.packed),
         Int32(0),
     )
