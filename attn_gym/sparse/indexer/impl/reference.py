@@ -31,9 +31,13 @@ def score_rows(
                     * k_scale[..., None, None, :, group].double()
                 )
                 dots = (block * factor + dots).float()
-        return (dots.relu() * weights.unsqueeze(-1)).sum(-2) * (
-            1.0 / math.sqrt(q.shape[-2] * q.shape[-1])
+        dots = dots.relu_()
+        weighted = (
+            dots * weights.unsqueeze(-1)
+            if torch.is_grad_enabled()
+            else dots.mul_(weights.unsqueeze(-1))
         )
+        return weighted.sum(-2) * (1.0 / math.sqrt(q.shape[-2] * q.shape[-1]))
 
 
 @torch.no_grad()
@@ -129,8 +133,27 @@ def launch(
     else:
         ends = torch.full_like(starts, candidates)
     key_positions = torch.arange(candidates, device=q.device)[None, :]
-    valid = (key_positions >= starts) & (key_positions < ends)
-    indices = score_and_select(
-        q, k, weights, topk, valid, starts, q_scale=q_scale, k_scale=k_scale
-    )
-    return torch.nn.functional.pad(indices, (0, max(0, topk - candidates)), value=-1)
+    # Budget 64 MiB for the score tile, allowing one row when it exceeds the target.
+    dtype = torch.float64 if q.dtype == torch.float64 else torch.float32
+    k = k.to(dtype)
+    bytes_per_query = max(1, batch * (q.shape[-2] + 1) * candidates * dtype.itemsize)
+    if q_scale is not None:
+        # Block-scaled scoring also holds per-head FP64 factors and products.
+        bytes_per_query += batch * q.shape[-2] * candidates * 32
+    tile_queries = max(1, (64 * 1024 * 1024) // bytes_per_query)
+    output = torch.full((batch, queries, topk), -1, dtype=torch.int32, device=q.device)
+    for begin in range(0, queries, tile_queries):
+        rows = slice(begin, begin + tile_queries)
+        valid = (key_positions >= starts[rows]) & (key_positions < ends[rows])
+        indices = score_and_select(
+            q[:, rows],
+            k,
+            weights[:, rows],
+            topk,
+            valid,
+            starts[rows],
+            q_scale=None if q_scale is None else q_scale[:, rows],
+            k_scale=k_scale,
+        )
+        output[:, rows, : indices.shape[-1]] = indices
+    return output
