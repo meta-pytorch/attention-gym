@@ -8,11 +8,12 @@
 
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass
 from typing import NamedTuple
 
 import cutlass
-from cutlass import Float32, Int32, Int64, cute, pipeline
+from cutlass import Float32, Int32, cute, pipeline
 from cutlass.cute.nvgpu import cpasync
 
 from attn_gym._backends.cute.ragged import load_ragged_token_count
@@ -34,7 +35,24 @@ from attn_gym.linear.short_conv._common import (
 )
 from attn_gym.linear.short_conv.activations import Activation
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache
-from attn_gym.warpdrive.compat import SmemAllocator
+from attn_gym.warpdrive.channels import Barriers
+from attn_gym.warpdrive.kernel import WARP_SIZE
+from attn_gym.warpdrive.protocol import unchecked
+from attn_gym.warpdrive.scheduling import BoundWork
+from attn_gym.warpdrive.storage import SmemPlan
+
+
+@dataclass(frozen=True)
+class GradientParams:
+    """The tensors of one input- or weight-gradient launch."""
+
+    x: cute.Tensor
+    weight: cute.Tensor
+    grad_output: cute.Tensor
+    result: cute.Tensor  # grad_x, or the FP32 weight-gradient partials
+    cu_seqlens: cute.Tensor | None
+    initial_state: cute.Tensor | None
+    tokens: Int32
 
 
 class ShortConvGradientKernel(ShortConvKernel):
@@ -53,18 +71,34 @@ class ShortConvGradientKernel(ShortConvKernel):
         super().__init__(channels, width, config, dtype, use_int64_offsets, grid)
         self.d_activation = d_activation
 
+    @cute.jit
+    def launch_params(self, gradient: GradientParams):
+        """The launch's kernel parameters."""
+        return gradient
 
-@dataclass(frozen=True)
-class GradientParams:
-    """The tensors of one input- or weight-gradient launch."""
+    @cute.jit
+    def time_blocks(self, tokens: Int32):
+        """The launched time tiles of each channel block and batch row."""
+        return cute.ceil_div(tokens, self.times_per_block)
 
-    x: cute.Tensor
-    weight: cute.Tensor
-    grad_output: cute.Tensor
-    result: cute.Tensor  # grad_x, or the FP32 weight-gradient partials
-    cu_seqlens: cute.Tensor | None
-    initial_state: cute.Tensor | None
-    tokens: Int32
+    @cute.jit
+    def __call__(
+        self,
+        x: cute.Tensor,
+        weight: cute.Tensor,
+        grad_output: cute.Tensor,
+        result: cute.Tensor,
+        cu_seqlens: cute.Tensor | None,
+        initial_state: cute.Tensor | None,
+        tokens: Int32,
+        stream,
+    ):
+        """Launch the configured specialization into ``result`` (grad_x or the partials)."""
+        gradient = GradientParams(
+            x, weight, grad_output, result, cu_seqlens, initial_state, tokens
+        )
+        space = self.time_space(self.time_blocks(tokens), x.shape[0], cu_seqlens)
+        self.launch(self.launch_params(gradient), space, stream)
 
 
 class CausalConv1dSiluInputGradient(ShortConvGradientKernel):
@@ -220,23 +254,6 @@ class CausalConv1dSiluInputGradient(ShortConvGradientKernel):
                         value.to(self.dtype.cute_type)
                     )
 
-    @cute.jit
-    def __call__(
-        self,
-        x: cute.Tensor,
-        weight: cute.Tensor,
-        grad_output: cute.Tensor,
-        grad_x: cute.Tensor,
-        cu_seqlens: cute.Tensor | None,
-        initial_state: cute.Tensor | None,
-        tokens: Int32,
-        stream,
-    ):
-        """Launch the configured input-gradient specialization."""
-        params = GradientParams(x, weight, grad_output, grad_x, cu_seqlens, initial_state, tokens)
-        time_blocks = cute.ceil_div(tokens, self.times_per_block)
-        self.launch(params, self.time_space(time_blocks, x.shape[0], cu_seqlens), stream)
-
 
 class CausalConv1dSiluWeightGradientPartials(ShortConvGradientKernel):
     """Compute FP32 batch/time-tile partial sums for the weight gradient."""
@@ -331,25 +348,6 @@ class CausalConv1dSiluWeightGradientPartials(ShortConvGradientKernel):
                         channel_offset, tap
                     ]
 
-    @cute.jit
-    def __call__(
-        self,
-        x: cute.Tensor,
-        weight: cute.Tensor,
-        grad_output: cute.Tensor,
-        partials: cute.Tensor,
-        cu_seqlens: cute.Tensor | None,
-        initial_state: cute.Tensor | None,
-        tokens: Int32,
-        stream,
-    ):
-        """Launch the configured weight-gradient specialization."""
-        params = GradientParams(
-            x, weight, grad_output, partials, cu_seqlens, initial_state, tokens
-        )
-        time_blocks = cute.ceil_div(tokens, self.times_per_block)
-        self.launch(params, self.time_space(time_blocks, x.shape[0], cu_seqlens), stream)
-
 
 class _StagedOperand(NamedTuple):
     atom: cute.CopyAtom
@@ -364,8 +362,36 @@ class _GradientStages(NamedTuple):
     dy: _StagedOperand
 
 
+_PAST_TOKENS = (
+    "a CTA's last time tiles may start past the tokens, where TMA loads zeros and still "
+    "completes the stage's transaction bytes"
+)
+
+
+@dataclass(frozen=True)
+class TmaGradientParams:
+    """A gradient launch's tensors and TMA atoms; the kernel adds the stage pipeline."""
+
+    gradient: GradientParams
+    x_atom: cute.CopyAtom
+    x_tiles: cute.Tensor
+    dy_atom: cute.CopyAtom
+    dy_tiles: cute.Tensor
+    pipeline: pipeline.PipelineTmaAsync | None = None
+
+
 class ShortConvTmaKernel:
-    """Share the dense two-input TMA stage layout and issue protocol."""
+    """Share the dense two-input TMA stage layout and issue protocol.
+
+    The protocol is raw inside the single role (see ``ShortConvKernel``), since warp 0 both
+    issues the loads and consumes them with every other warp: a ``PipelineTmaAsync`` of
+    ``stages`` stages over the user-initialized ``stage_barriers`` (full, then empty) and the
+    ``x``/``dy`` buffers of ``smem_plan``. Warp 0 acquires a stage's empty barrier, arms its
+    full barrier with both tiles' bytes and issues the two TMA loads onto it; every warp waits
+    on the full barrier, reads its tokens, orders the reads with ``fence_view_async_shared``
+    and ``sync_warp``, and arrives once on the empty barrier. No warpdrive check covers the
+    barriers or buffers, and TMA checks do not apply to raw barrier pointers.
+    """
 
     stages = 2
     tma_stage_tokens = 8
@@ -391,6 +417,45 @@ class ShortConvTmaKernel:
             d_activation,
             use_int64_offsets,
         )
+        self.stage_barriers = Barriers(2 * self.stages)
+        self.smem_plan = SmemPlan()
+        self.smem_plan.buffer("x", dtype.cute_type, align=128)
+        self.smem_plan.buffer("dy", dtype.cute_type, align=128)
+
+    def smem_layouts(self) -> dict:
+        return {"x": self.staged_layout(), "dy": self.staged_layout()}
+
+    @cute.jit
+    def launch_params(self, gradient: GradientParams):
+        """Add matching per-batch TMA atoms for the input and output-gradient tiles."""
+        atoms = self.make_tma_atoms(
+            gradient.x, gradient.grad_output, gradient.tokens, gradient.cu_seqlens is not None
+        )
+        return TmaGradientParams(gradient, *atoms)
+
+    @cute.kernel
+    def kernel(self, params: TmaGradientParams, work: BoundWork):
+        """Initialize the stage barriers before the roles' entry barrier publishes them."""
+        self.begin_roles(work=work, layouts=self.smem_layouts())
+        tidx, _, _ = cute.arch.thread_idx()
+        channels_per_block = self.threads * self.channels_per_thread
+        tile = cute.make_layout(
+            (self.tma_stage_tokens, channels_per_block),
+            stride=(channels_per_block, 1),
+        )
+        tile_pipeline = pipeline.PipelineTmaAsync.create(
+            num_stages=self.stages,
+            producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread),
+            consumer_group=pipeline.CooperativeGroup(
+                pipeline.Agent.Thread,
+                self.threads // 32,
+            ),
+            tx_count=2 * cute.size_in_bytes(self.dtype.cute_type, tile),
+            barrier_storage=self.barrier_ptr("stage_barriers"),
+            tidx=tidx,
+            defer_sync=True,
+        )
+        self.run_roles(dataclasses.replace(params, pipeline=tile_pipeline))
 
     def staged_layout(self):
         channels_per_block = self.threads * self.channels_per_thread
@@ -470,57 +535,22 @@ class ShortConvTmaKernel:
                 )
 
     @cute.jit
-    def make_pipeline(
-        self,
-        tidx: Int32,
-        batch: Int32,
-        tma_atom_x: cute.CopyAtom,
-        tma_tensor_x: cute.Tensor,
-        tma_atom_dy: cute.CopyAtom,
-        tma_tensor_dy: cute.Tensor,
-    ):
-        """Allocate and partition the shared two-input TMA pipeline."""
+    def make_stages(self, params: TmaGradientParams, batch: Int32):
+        """Partition the staged tiles of ``batch`` and start the pipeline states."""
         channels_per_block = self.threads * self.channels_per_thread
-        smem = SmemAllocator()
-        barriers = smem.allocate_array(Int64, self.stages * 2)
-        sX = smem.allocate_tensor(
-            self.dtype.cute_type,
-            self.staged_layout(),
-            byte_alignment=128,
-        )
-        sD = smem.allocate_tensor(
-            self.dtype.cute_type,
-            self.staged_layout(),
-            byte_alignment=128,
-        )
-        tile = cute.make_layout(
-            (self.tma_stage_tokens, channels_per_block),
-            stride=(channels_per_block, 1),
-        )
-        tile_pipeline = pipeline.PipelineTmaAsync.create(
-            num_stages=self.stages,
-            producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread),
-            consumer_group=pipeline.CooperativeGroup(
-                pipeline.Agent.Thread,
-                self.threads // 32,
-            ),
-            tx_count=2 * cute.size_in_bytes(self.dtype.cute_type, tile),
-            barrier_storage=barriers,
-            tidx=tidx,
-        )
-
+        sX, sD = self.buffer("x"), self.buffer("dy")
         cta_tiler = (self.tma_stage_tokens, channels_per_block)
-        gX_tiles = cute.local_tile(tma_tensor_x, cta_tiler, (None, None, batch))
-        gD_tiles = cute.local_tile(tma_tensor_dy, cta_tiler, (None, None, batch))
+        gX_tiles = cute.local_tile(params.x_tiles, cta_tiler, (None, None, batch))
+        gD_tiles = cute.local_tile(params.dy_tiles, cta_tiler, (None, None, batch))
         tXsX, tXgX = cpasync.tma_partition(
-            tma_atom_x,
+            params.x_atom,
             0,
             cute.make_layout(1),
             cute.group_modes(sX, 0, 2),
             cute.group_modes(gX_tiles, 0, 2),
         )
         tDsD, tDgD = cpasync.tma_partition(
-            tma_atom_dy,
+            params.dy_atom,
             0,
             cute.make_layout(1),
             cute.group_modes(sD, 0, 2),
@@ -535,9 +565,9 @@ class ShortConvTmaKernel:
             self.stages,
         )
         stages = _GradientStages(
-            tile_pipeline,
-            _StagedOperand(tma_atom_x, tXgX, tXsX, sX),
-            _StagedOperand(tma_atom_dy, tDgD, tDsD, sD),
+            params.pipeline,
+            _StagedOperand(params.x_atom, tXgX, tXsX, sX),
+            _StagedOperand(params.dy_atom, tDgD, tDsD, sD),
         )
         return stages, producer_state, consumer_state
 
@@ -585,9 +615,11 @@ class ShortConvTmaKernel:
         stages.pipeline.producer_acquire(producer_state)
         barrier = stages.pipeline.producer_get_barrier(producer_state)
         for operand in (stages.x, stages.dy):
+            with unchecked("bounds", reason=_PAST_TOKENS):
+                source = operand.source[(None, time_tile, channel_tile)]
             cute.copy(
                 operand.atom,
-                operand.source[(None, time_tile, channel_tile)],
+                source,
                 operand.destination[(None, producer_state.index)],
                 tma_bar_ptr=barrier,
             )
@@ -673,6 +705,14 @@ class CausalConv1dSiluInputGradientTma(
         """Include the explicit persistent worker count in the artifact name."""
         name = super().get_name()
         return f"{name}_tw{self.time_workers}" if self.time_workers else name
+
+    @cute.jit
+    def time_blocks(self, tokens: Int32):
+        """Launch at most ``time_workers`` persistent workers per channel block."""
+        time_blocks = cute.ceil_div(tokens, self.times_per_block)
+        if cutlass.const_expr(self.time_workers > 0):
+            time_blocks = cutlass.min(Int32(self.time_workers), time_blocks)
+        return time_blocks
 
     @cute.jit
     def emit_input_gradient(
@@ -794,22 +834,17 @@ class CausalConv1dSiluInputGradientTma(
         stages: _GradientStages,
         producer_state: pipeline.PipelineState,
         consumer_state: pipeline.PipelineState,
-        x: cute.Tensor,
-        weight: cute.Tensor,
-        grad_output: cute.Tensor,
-        grad_x: cute.Tensor,
-        cu_seqlens: cute.Tensor | None,
-        initial_state: cute.Tensor | None,
+        params: GradientParams,
+        tidx: Int32,
+        warp_idx: Int32,
         time_block: Int32,
+        channel_block: Int32,
+        batch: Int32,
         skip_sequence_boundaries: cutlass.Constexpr,
-        tokens: Int32,
     ):
         """Run one staged logical time tile with an optional sequence fast path."""
-        tidx, _, _ = cute.arch.thread_idx()
-        _, channel_block, batch = cute.arch.block_idx()
-        if cutlass.const_expr(cu_seqlens is not None):
-            batch = Int32(0)
-        warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
+        x, weight, grad_output, grad_x = params.x, params.weight, params.grad_output, params.result
+        cu_seqlens, initial_state, tokens = params.cu_seqlens, params.initial_state, params.tokens
         channel_group = channel_block * self.threads + tidx
         time_start = time_block * self.times_per_block
         stage_tokens = self.tma_stage_tokens
@@ -982,196 +1017,65 @@ class CausalConv1dSiluInputGradientTma(
             )
         return producer_state, consumer_state
 
-    @cute.kernel
-    def tma_kernel(
-        self,
-        x: cute.Tensor,
-        weight: cute.Tensor,
-        grad_output: cute.Tensor,
-        grad_x: cute.Tensor,
-        cu_seqlens: cute.Tensor | None,
-        initial_state: cute.Tensor | None,
-        tma_atom_x: cute.CopyAtom,
-        tma_tensor_x: cute.Tensor,
-        tma_atom_dy: cute.CopyAtom,
-        tma_tensor_dy: cute.Tensor,
-        tokens: Int32,
-    ):
-        """Compute boundary-aware input gradients while retaining one convolution window."""
-        tidx, _, _ = cute.arch.thread_idx()
-        time_block, channel_block, batch = cute.arch.block_idx()
+    @cute.jit
+    def run_item(self, params: TmaGradientParams, thread_idx: Int32, item):
+        """Compute boundary-aware input gradients while retaining one convolution window; a
+        persistent worker strides a fixed grid over the runtime-active time tiles."""
+        gradient = params.gradient
+        cu_seqlens = gradient.cu_seqlens
+        time_block, channel_block, batch = item
         if cutlass.const_expr(cu_seqlens is not None):
             batch = Int32(0)
-        warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
-        time_start = time_block * self.times_per_block
-        stage_tokens = self.tma_stage_tokens
-
-        stages, producer_state, consumer_state = self.make_pipeline(
-            tidx,
-            Int32(batch),
-            tma_atom_x,
-            tma_tensor_x,
-            tma_atom_dy,
-            tma_tensor_dy,
-        )
-        first_time_tile = Int32(time_start // stage_tokens)
-        if warp_idx == 0:
-            cpasync.prefetch_descriptor(tma_atom_x)
-            cpasync.prefetch_descriptor(tma_atom_dy)
-            producer_state = self.issue_prologue(
-                stages,
-                producer_state,
-                first_time_tile,
-                Int32(channel_block),
-            )
-
-        if cutlass.const_expr(cu_seqlens is None):
-            producer_state, consumer_state = self.run_mainloop(
-                stages,
-                producer_state,
-                consumer_state,
-                x,
-                weight,
-                grad_output,
-                grad_x,
-                cu_seqlens,
-                initial_state,
-                Int32(time_block),
-                False,
-                tokens,
-            )
-        elif cute.size(cu_seqlens) == 2 and Int32(cu_seqlens[1]) == tokens:
-            producer_state, consumer_state = self.run_mainloop(
-                stages,
-                producer_state,
-                consumer_state,
-                x,
-                weight,
-                grad_output,
-                grad_x,
-                cu_seqlens,
-                initial_state,
-                Int32(time_block),
-                True,
-                tokens,
-            )
-        else:
-            producer_state, consumer_state = self.run_mainloop(
-                stages,
-                producer_state,
-                consumer_state,
-                x,
-                weight,
-                grad_output,
-                grad_x,
-                cu_seqlens,
-                initial_state,
-                Int32(time_block),
-                False,
-                tokens,
-            )
-
-    @cute.kernel
-    def persistent_tma_kernel(
-        self,
-        x: cute.Tensor,
-        weight: cute.Tensor,
-        grad_output: cute.Tensor,
-        grad_x: cute.Tensor,
-        cu_seqlens: cute.Tensor,
-        initial_state: cute.Tensor | None,
-        tma_atom_x: cute.CopyAtom,
-        tma_tensor_x: cute.Tensor,
-        tma_atom_dy: cute.CopyAtom,
-        tma_tensor_dy: cute.Tensor,
-        tokens: Int32,
-    ):
-        """Stride a fixed TMA worker grid over runtime-active input-gradient tiles."""
-        tidx, _, _ = cute.arch.thread_idx()
-        worker, channel_block, _ = cute.arch.block_idx()
-        batch = Int32(0)
-        warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
-        stages, producer_state, consumer_state = self.make_pipeline(
-            tidx,
-            Int32(batch),
-            tma_atom_x,
-            tma_tensor_x,
-            tma_atom_dy,
-            tma_tensor_dy,
-        )
-        if warp_idx == 0:
-            cpasync.prefetch_descriptor(tma_atom_x)
-            cpasync.prefetch_descriptor(tma_atom_dy)
-
-        active_endpoint = load_ragged_token_count(cu_seqlens)
-        active_time_blocks = cute.ceil_div(active_endpoint, self.times_per_block)
-        stages_per_tile = self.times_per_block // self.tma_stage_tokens
-        for time_block in cutlass.range(worker, active_time_blocks, cute.arch.grid_dim()[0]):
-            first_time_tile = time_block * stages_per_tile
+        warp_idx = cute.arch.make_warp_uniform(thread_idx // WARP_SIZE)
+        stages, producer_state, consumer_state = self.make_stages(params, Int32(batch))
+        tile = (thread_idx, warp_idx)
+        if cutlass.const_expr(self.time_workers > 0):
             if warp_idx == 0:
+                cpasync.prefetch_descriptor(params.x_atom)
+                cpasync.prefetch_descriptor(params.dy_atom)
+            active_endpoint = load_ragged_token_count(cu_seqlens)
+            active_time_blocks = cute.ceil_div(active_endpoint, self.times_per_block)
+            stages_per_tile = self.times_per_block // self.tma_stage_tokens
+            for block in cutlass.range(time_block, active_time_blocks, cute.arch.grid_dim()[0]):
+                if warp_idx == 0:
+                    producer_state = self.issue_prologue(
+                        stages,
+                        producer_state,
+                        Int32(block * stages_per_tile),
+                        Int32(channel_block),
+                    )
+                producer_state, consumer_state = self.run_mainloop(
+                    stages, producer_state, consumer_state, gradient, *tile, Int32(block),
+                    channel_block, batch, False,
+                )  # fmt: skip
+        else:
+            first_time_tile = Int32(time_block * self.times_per_block // self.tma_stage_tokens)
+            if warp_idx == 0:
+                cpasync.prefetch_descriptor(params.x_atom)
+                cpasync.prefetch_descriptor(params.dy_atom)
                 producer_state = self.issue_prologue(
                     stages,
                     producer_state,
-                    Int32(first_time_tile),
+                    first_time_tile,
                     Int32(channel_block),
                 )
-            producer_state, consumer_state = self.run_mainloop(
-                stages,
-                producer_state,
-                consumer_state,
-                x,
-                weight,
-                grad_output,
-                grad_x,
-                cu_seqlens,
-                initial_state,
-                Int32(time_block),
-                False,
-                tokens,
-            )
-
-    @cute.jit
-    def __call__(
-        self,
-        x: cute.Tensor,
-        weight: cute.Tensor,
-        grad_output: cute.Tensor,
-        grad_x: cute.Tensor,
-        cu_seqlens: cute.Tensor | None,
-        initial_state: cute.Tensor | None,
-        tokens: Int32,
-        stream,
-    ):
-        """Build TMA descriptors and launch the boundary-aware streaming specialization."""
-        tma_atom_x, tma_tensor_x, tma_atom_dy, tma_tensor_dy = self.make_tma_atoms(
-            x,
-            grad_output,
-            tokens,
-            cu_seqlens is not None,
-        )
-        kernel = self.tma_kernel
-        time_blocks = cute.ceil_div(tokens, self.times_per_block)
-        if cutlass.const_expr(self.time_workers > 0):
-            kernel = self.persistent_tma_kernel
-            time_blocks = cutlass.min(Int32(self.time_workers), time_blocks)
-        kernel.set_name_prefix(self.get_name())
-        kernel(
-            x,
-            weight,
-            grad_output,
-            grad_x,
-            cu_seqlens,
-            initial_state,
-            tma_atom_x,
-            tma_tensor_x,
-            tma_atom_dy,
-            tma_tensor_dy,
-            tokens,
-        ).launch(
-            grid=self.launch_grid(time_blocks, x.shape[0], cu_seqlens),
-            block=(self.threads, 1, 1),
-            stream=stream,
-        )
+            # Name the states in each branch: the DSL carries a branch's state through the
+            # variables it reads and rebinds, and the mainloop advances them in place.
+            if cutlass.const_expr(cu_seqlens is None):
+                producer_state, consumer_state = self.run_mainloop(
+                    stages, producer_state, consumer_state, gradient, *tile, time_block,
+                    channel_block, batch, False,
+                )  # fmt: skip
+            elif cute.size(cu_seqlens) == 2 and Int32(cu_seqlens[1]) == gradient.tokens:
+                producer_state, consumer_state = self.run_mainloop(
+                    stages, producer_state, consumer_state, gradient, *tile, time_block,
+                    channel_block, batch, True,
+                )  # fmt: skip
+            else:
+                producer_state, consumer_state = self.run_mainloop(
+                    stages, producer_state, consumer_state, gradient, *tile, time_block,
+                    channel_block, batch, False,
+                )  # fmt: skip
 
 
 class CausalConv1dSiluWeightGradientPartialsTma(
@@ -1180,46 +1084,28 @@ class CausalConv1dSiluWeightGradientPartialsTma(
 ):
     """Stage physical input and output-gradient tiles through a two-stage TMA pipeline."""
 
-    @cute.kernel
-    def tma_kernel(
-        self,
-        x: cute.Tensor,
-        weight: cute.Tensor,
-        grad_output: cute.Tensor,
-        partials: cute.Tensor,
-        cu_seqlens: cute.Tensor | None,
-        initial_state: cute.Tensor | None,
-        tma_atom_x: cute.CopyAtom,
-        tma_tensor_x: cute.Tensor,
-        tma_atom_dy: cute.CopyAtom,
-        tma_tensor_dy: cute.Tensor,
-        tokens: Int32,
-    ):
+    @cute.jit
+    def run_item(self, params: TmaGradientParams, tidx: Int32, item):
         """Compute boundary-aware weight-gradient partials from asynchronously staged tiles."""
-        tidx, _, _ = cute.arch.thread_idx()
-        time_block, channel_block, batch = cute.arch.block_idx()
+        x, weight, partials = params.gradient.x, params.gradient.weight, params.gradient.result
+        cu_seqlens, initial_state = params.gradient.cu_seqlens, params.gradient.initial_state
+        tokens = params.gradient.tokens
+        time_block, channel_block, batch = item
         if cutlass.const_expr(cu_seqlens is not None):
             batch = Int32(0)
-        warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
+        warp_idx = cute.arch.make_warp_uniform(tidx // WARP_SIZE)
         channel_group = channel_block * self.threads + tidx
         channel = channel_group * self.channels_per_thread
         time_start = time_block * self.times_per_block
         stage_tokens = self.tma_stage_tokens
         subtiles = self.times_per_block // stage_tokens
 
-        stages, producer_state, consumer_state = self.make_pipeline(
-            tidx,
-            Int32(batch),
-            tma_atom_x,
-            tma_tensor_x,
-            tma_atom_dy,
-            tma_tensor_dy,
-        )
+        stages, producer_state, consumer_state = self.make_stages(params, Int32(batch))
         first_time_tile = Int32(time_start // stage_tokens)
 
         if warp_idx == 0:
-            cpasync.prefetch_descriptor(tma_atom_x)
-            cpasync.prefetch_descriptor(tma_atom_dy)
+            cpasync.prefetch_descriptor(params.x_atom)
+            cpasync.prefetch_descriptor(params.dy_atom)
             producer_state = self.issue_prologue(
                 stages,
                 producer_state,
@@ -1363,46 +1249,6 @@ class CausalConv1dSiluWeightGradientPartialsTma(
                 partials[batch, time_block, channel + channel_offset, tap] = accumulators[
                     channel_offset, tap
                 ]
-
-    @cute.jit
-    def __call__(
-        self,
-        x: cute.Tensor,
-        weight: cute.Tensor,
-        grad_output: cute.Tensor,
-        partials: cute.Tensor,
-        cu_seqlens: cute.Tensor | None,
-        initial_state: cute.Tensor | None,
-        tokens: Int32,
-        stream,
-    ):
-        """Build TMA descriptors and launch the boundary-aware staged specialization."""
-        tma_atom_x, tma_tensor_x, tma_atom_dy, tma_tensor_dy = self.make_tma_atoms(
-            x,
-            grad_output,
-            tokens,
-            cu_seqlens is not None,
-        )
-        self.tma_kernel.set_name_prefix(self.get_name())
-        self.tma_kernel(
-            x,
-            weight,
-            grad_output,
-            partials,
-            cu_seqlens,
-            initial_state,
-            tma_atom_x,
-            tma_tensor_x,
-            tma_atom_dy,
-            tma_tensor_dy,
-            tokens,
-        ).launch(
-            grid=self.launch_grid(
-                cute.ceil_div(tokens, self.times_per_block), x.shape[0], cu_seqlens
-            ),
-            block=(self.threads, 1, 1),
-            stream=stream,
-        )
 
 
 @dataclass(frozen=True)
