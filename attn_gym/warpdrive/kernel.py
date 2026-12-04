@@ -16,6 +16,7 @@ from types import SimpleNamespace
 
 import cutlass
 from cutlass import Int32, Uint32, cute, pipeline
+from cutlass._mlir import ir
 from cutlass._mlir.dialects import llvm, nvvm
 
 from attn_gym.warpdrive import alias, fences, liveness, named, ownership, tracing
@@ -546,7 +547,7 @@ class WarpSpecialized(metaclass=_KernelType):
 
         smem = self.begin_roles()   # allocate and init barriers and payloads, TMEM alloc
         ...user SMEM tensors and context...
-        self.run_roles(ctx)         # init fence + CTA sync, dispatch, TMEM teardown
+        self.run_roles(ctx)         # init fence + CTA sync if needed, dispatch, TMEM teardown
 
     The layer owns barrier storage and initialization, arrival counts, TMEM allocation and
     teardown, ``setmaxnreg`` per role, warpgroup padding, and the trace-time protocol checks.
@@ -825,6 +826,7 @@ class WarpSpecialized(metaclass=_KernelType):
     def _reset_trace(self):
         """Start a trace with fresh reports, even if it fails before finishing."""
         self._ws_results = TraceResults()
+        self._ws_entry_mark = None  # set by begin_roles
         self._ws_log = ProtocolLog() if self.trace_protocol else None
         # What a trace records for _finish_trace's checks.
         self._ws_role_events = []  # RoleEvents of every dispatched role
@@ -1406,6 +1408,8 @@ class WarpSpecialized(metaclass=_KernelType):
         """
         self._collect()
         self._reset_trace()
+        block = ir.InsertionPoint.current.block
+        body_ops = [op.operation for op in block.operations]  # see _entry_sync_needed
         # Trace state outside this kernel: process-wide recorders and flags on its declarations.
         # Collection may run inside another kernel's trace, so _reset_trace leaves these alone.
         # The kernel's role code has its own checked setting inside any compile_tvm_ffi, whose
@@ -1435,7 +1439,9 @@ class WarpSpecialized(metaclass=_KernelType):
         plan, total = self._barrier_plan()
         bars = smem.allocate_array(cutlass.Int64, max(total, 1))
         self._ws_bars = {name: bars + off for name, off, _ in plan}
-        self._init_barriers(bars, self._barrier_init_runs(plan))
+        runs = self._barrier_init_runs(plan)
+        if runs:  # no device code at all for a kernel without barriers
+            self._init_barriers(bars, runs)
         self._ws_trace_starts = None
         if self.trace_backend == "globaltimer":  # start times of open ranges, per role
             depth = tracing.MAX_DEPTH
@@ -1473,6 +1479,8 @@ class WarpSpecialized(metaclass=_KernelType):
                 tmem.allocate(self.tmem_plan.alloc_cols)
                 tmem.relinquish_alloc_permit()
         self._allocate_plan(smem, layouts or {})
+        layer_ops = [op.operation for op in block.operations if op.operation not in body_ops]
+        self._ws_entry_mark = (block, layer_ops)
         return smem
 
     def _tmem_allocator(self) -> tuple[RoleInstance, int]:
@@ -1572,14 +1580,16 @@ class WarpSpecialized(metaclass=_KernelType):
         """Dispatch the roles with the kernel's params, then tear down. ``trace_buffer``: the
         int64 profile buffer of a ``"globaltimer"`` trace (any shape; allocated by
         ``trace_session.trace_session``); ignored by other backends."""
+        entry_sync = _entry_sync_needed(self)  # before the layer emits more
         params = self._role_context(params)
-        self._ws_trace = self._start_trace(trace_buffer)
         clustered = self.cluster.size > 1
+        self._ws_trace = self._start_trace(trace_buffer)
         if cutlass.const_expr(not clustered):
-            # Fences mbarrier.init and syncs the CTA; the same bar.sync publishes the TMEM base
-            # address written by tcgen05.alloc in begin_roles().
-            pipeline.pipeline_init_arrive()
-            pipeline.pipeline_init_wait()
+            if cutlass.const_expr(entry_sync):
+                # Fences mbarrier.init and syncs the CTA; the same bar.sync publishes the TMEM
+                # base address written by tcgen05.alloc in begin_roles().
+                pipeline.pipeline_init_arrive()
+                pipeline.pipeline_init_wait()
         else:
             # Every barrier of the cluster is initialized before any CTA arrives remotely.
             pipeline.pipeline_init_arrive(cluster_shape_mn=self.cluster.shape, is_relaxed=True)
@@ -1588,16 +1598,23 @@ class WarpSpecialized(metaclass=_KernelType):
                 self._ws_tmem.allocate(self.tmem_plan.alloc_cols)
                 self._ws_tmem.relinquish_alloc_permit()
                 cute.arch.sync_threads()  # publishes the TMEM base address
-        warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
-        rank = self.cluster.rank()
-        # setmaxnreg is .sync.aligned over a warpgroup: every warp of a group must execute the
-        # same instruction. Branch once per run of adjacent warpgroups with one budget (a
-        # warpgroup-uniform condition), adjust there, then split into roles inside that branch
-        # (as CUTLASS does), so ptxas still allocates each role's code under its budget.
-        groups = self._ws_budget_groups
-        for gi in cutlass.range_constexpr(len(groups)):
-            if _in_warpgroups(warp_idx, groups[gi][1]):
-                self._dispatch_group(groups[gi], params, warp_idx, rank)
+        uniform = _uniform_unit(self)
+        if cutlass.const_expr(uniform is not None):
+            # One role instance on every warp of every CTA, without a register budget: no
+            # warp or CTA test to branch on.
+            self._dispatch(uniform, params)
+        else:
+            warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
+            rank = self.cluster.rank()
+            # setmaxnreg is .sync.aligned over a warpgroup: every warp of a group must execute
+            # the same instruction. Branch once per run of adjacent warpgroups with one budget
+            # (a warpgroup-uniform condition), adjust there, then split into roles inside that
+            # branch (as CUTLASS does), so ptxas still allocates each role's code under its
+            # budget.
+            groups = self._ws_budget_groups
+            for gi in cutlass.range_constexpr(len(groups)):
+                if _in_warpgroups(warp_idx, groups[gi][1]):
+                    self._dispatch_group(groups[gi], params, warp_idx, rank)
         if cutlass.const_expr(clustered):
             # Remote arrivals into a CTA must land before it exits. Each thread-issued remote
             # arrive precedes that thread's cluster arrive (a release), and producers whose
@@ -2241,6 +2258,77 @@ def _teardown_drain(trace: RoleTrace):
             skip.suppress(kind, trace.role_name)
         else:
             nvvm.tcgen05_wait(kind=wait)
+
+
+# Ops a kernel body may emit before ``run_roles`` without an entry sync: no regions, no memory
+# writes, no synchronization (layout, shape and iterator algebra, integer arithmetic and
+# special-register reads such as the thread index).
+_PURE_PROLOGUE_OPS = frozenset({
+    "builtin.unrealized_conversion_cast",
+    "cute.add_offset",
+    "cute.deref_arith_tuple_iter",
+    "cute.get_iter",
+    "cute.get_layout",
+    "cute.get_leaves",
+    "cute.get_shape",
+    "cute.get_stride",
+    "cute.make_coord",
+    "cute.make_layout",
+    "cute.make_shape",
+    "cute.make_stride",
+    "cute.make_view",
+    "llvm.mlir.constant",
+})  # fmt: skip
+
+
+_PURE_PROLOGUE_PREFIXES = ("arith.", "nvvm.read.ptx.sreg.")
+
+
+def _pure_prologue_op(op) -> bool:
+    pure = op.name.startswith(_PURE_PROLOGUE_PREFIXES) or op.name in _PURE_PROLOGUE_OPS
+    return pure and not op.regions
+
+
+def _entry_sync_needed(kernel: WarpSpecialized) -> bool:
+    """Whether the entry CTA sync of a single CTA orders anything. It publishes barrier
+    initialization (any declared channel, turnstile or barrier), the TMEM base address, and
+    anything the kernel body did before dispatch, before or after ``begin_roles`` (an SMEM
+    initialization the roles read, say). So it is skipped only when nothing is declared, the
+    body sits in the kernel's entry block and every op it emitted there, other than the ones
+    ``begin_roles`` emitted (matched by identity), is a pure, region-free one
+    (``_PURE_PROLOGUE_OPS``): one raw role over ``smem_plan`` buffers, say. An unlisted op keeps
+    the sync. ``begin_roles`` itself is trusted: it allocates, reads special registers and
+    decodes the work item (a ``WorkMap.decode`` reads memory at most) and stores only what one
+    thread reads back. Host-side, at trace time."""
+    # Channels, turnstiles and raw barriers own every mbarrier of _barrier_plan.
+    declared = (
+        kernel._ws_chans,
+        kernel._ws_turns,
+        kernel._ws_raw_bars,
+        kernel._ws_named_bars,
+        kernel._ws_tmem,
+    )
+    if kernel.cluster.size > 1 or any(declared) or kernel._ws_entry_mark is None:
+        return True  # a cluster syncs unconditionally
+    block, layer_ops = kernel._ws_entry_mark
+    if block != ir.InsertionPoint.current.block or block != block.region.blocks[0]:
+        return True
+    if block.owner.operation.name != "cuda.kernel":  # the body is nested in other control flow
+        return True
+    body = (op.operation for op in block.operations)
+    return not all(_pure_prologue_op(op) for op in body if op not in layer_ops)
+
+
+def _uniform_unit(kernel: WarpSpecialized) -> tuple[RoleInstance, ...] | None:
+    """The only dispatch unit when it runs on every warp of every CTA with the default register
+    budget, else None. Host-side, at trace time."""
+    groups = kernel._ws_budget_groups
+    if len(groups) != 1 or len(groups[0][2]) != 1 or groups[0][0] is not None:
+        return None
+    unit = tuple(kernel._ws_roles[j] for j in groups[0][2][0])
+    warps = sorted(w for r in unit for w in r.warps)
+    everywhere = kernel.cluster.ctas(unit[0].cta) == kernel.cluster.ctas(ALL)
+    return unit if everywhere and warps == list(range(kernel.num_warps)) else None
 
 
 def _in_warpgroups(warp_idx, groups: tuple[int, ...]):

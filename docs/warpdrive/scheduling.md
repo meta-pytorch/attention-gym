@@ -558,7 +558,12 @@ if valid:
 
 `bound.cursor()` returns a `WorkCursor` for a local persistent schedule; loop on it as a role
 does. There is no `begin_roles()`/`run_roles()`, so the kernel pays no barrier-initialization
-fence or CTA sync, and gets no placement, channels or storage plans.
+fence or CTA sync, and gets no placement, channels or storage plans. A single-CTA
+`WarpSpecialized` kernel that declares no barriers or TMEM and does no memory work before its
+roles pays no entry sync either
+([kernels without warp specialization](writing-kernels.md#kernels-without-warp-specialization)),
+and keeps the constructor-keyed compile, `describe()`, `smem_plan` and checked builds, so
+prefer it for new kernels.
 
 Both methods raise `ProtocolError` for:
 
