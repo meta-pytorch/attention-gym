@@ -486,8 +486,11 @@ instead (see [Determinism](determinism.md#autotuned-kernels)). Triton shared-KV 
 atomic sparse-gradient accumulation by default, including paired rotary inputs. Enabling
 deterministic algorithms selects an output-owned reduction in both strict and warn-only mode.
 With nonempty rotary components, deterministic backward builds a reverse query map and FP32
-per-head gradient partials, then reduces the heads in a fixed order. The partials require
-`4 * batch * heads * sparse_tokens * (latent_dim + rope_dim)` bytes.
+per-head gradient partials, then reduces the heads in a fixed order.
+The output-owned sparse backward path chunks along sparse key positions so FP32 partial buffers
+target 128 MiB, with a floor of one key position across all batches. Cases whose full FP32 partial
+buffer fits within 128 MiB execute in a single sparse kernel launch. Reverse-map storage and window
+scratch remain separate from this partial-buffer budget.
 PyTorch does not allow changing deterministic mode between a compiled forward and its backward.
 
 ::: attn_gym.sparse.gather_attn.gather_attn
