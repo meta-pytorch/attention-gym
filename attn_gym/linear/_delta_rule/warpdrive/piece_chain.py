@@ -1308,7 +1308,7 @@ class StateChain(WarpSpecialized):
             heads_out, mH, mM, mX, mSeed, mMainRows, mSeedIndices, mG, mDX, mDSeed, mFinal,
             tuple(self.buffer(name) for name in names),
         )  # fmt: skip
-        self.run_roles(params)
+        self.run_roles(params, entry_sync=False)
         cute.arch.griddepcontrol_launch_dependents()
 
     @cute.jit

@@ -1226,7 +1226,7 @@ class SplitPlan(TableKernel):
     @cute.kernel
     def kernel(self, args: SplitArgs):
         self.begin_roles(layouts={"cut": cute.make_layout(1)})
-        self.run_roles(args)
+        self.run_roles(args, entry_sync=False)
 
     def launch(self, args: SplitArgs, stream) -> None:
         self.launch_with(self.launch_config(grid=(1, 1, 1)), stream, args)
@@ -1274,7 +1274,7 @@ class SplitScan(TableKernel):
     @cute.kernel
     def kernel(self, args: SplitArgs):
         self.begin_roles()
-        self.run_roles(args)
+        self.run_roles(args, entry_sync=False)
 
     def launch(self, args: SplitArgs, n_scan_ctas: Int32, stream) -> None:
         head_ctas = args.n_heads_out
@@ -1324,7 +1324,7 @@ class SplitWalk(TableKernel):
             "pre": cute.make_layout(WALK_WARPS * walk_window(self.warmup_cap)),
         }
         self.begin_roles(work=bound, layouts=layouts)
-        self.run_roles(args)
+        self.run_roles(args, entry_sync=False)
 
     def launch(self, args: SplitArgs, n_walk_ctas: Int32, stream) -> None:
         bound = self.work.bind((n_walk_ctas, 1, 1))
@@ -1833,7 +1833,7 @@ class TablePrologue(TableKernel):
     def kernel(self, args):
         layouts = {name: cute.make_layout(cells) for name, cells in self.smem_cells().items()}
         self.begin_roles(layouts=layouts)
-        self.run_roles(args)
+        self.run_roles(args, entry_sync=False)
 
     def launch(self, args, stream) -> None:
         ctas = prologue_ctas(args.tokens, args.rows, args.tail_rows)
