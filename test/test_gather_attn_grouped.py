@@ -152,17 +152,20 @@ def _assert_matches_reference(inputs, mode, *, grad_output=None, **options):
 @pytest.mark.usefixtures("nan_filled_empty")
 @pytest.mark.parametrize("mode", ["atomic", "key-major", "deterministic"])
 @pytest.mark.parametrize(
-    "heads,kv_heads,head_dim,separate_values,documents,window,topk",
+    "heads,kv_heads,head_dim,separate_values,documents,tokens,window,topk",
     [
-        (32, 4, 128, False, None, 19, 37),
-        (24, 2, 256, True, ([11, 9, 13], [23, 21, 35]), 19, 37),
-        (16, 1, 64, True, ([11, 9, 13], [23, 21, 35]), 19, 37),
-        (4, 4, 64, True, None, 7, 5),
-        (24, 2, 256, True, None, 0, 2051),
-        (24, 2, 128, True, ([0, 11, 0, 20], [70, 0, 100, 33]), 0, 37),
-        (48, 1, 256, True, ([11, 9, 13], [23, 21, 35]), 0, 37),
-        (96, 2, 64, False, None, 19, 37),
-        (8, 2, 96, True, ([11, 9, 13], [23, 21, 35]), 19, 37),
+        (32, 4, 128, False, None, 40, 19, 37),
+        (24, 2, 256, True, ([11, 9, 13], [23, 21, 35]), 40, 19, 37),
+        (16, 1, 64, True, ([11, 9, 13], [23, 21, 35]), 40, 19, 37),
+        (4, 4, 64, True, None, 40, 7, 5),
+        # The FP64 reference gathers both K and V as [B, kv_heads, tokens, topk, D]: D=64
+        # keeps four query tiles of long top-k within budget, and the Qwen4 shape keeps D=256.
+        (24, 2, 64, True, None, 40, 0, 2051),
+        (16, 2, 256, True, ([1, 2], [23, 35]), 3, 0, 2051),
+        (24, 2, 128, True, ([0, 11, 0, 20], [70, 0, 100, 33]), 40, 0, 37),
+        (48, 1, 256, True, ([11, 9, 13], [23, 21, 35]), 40, 0, 37),
+        (96, 2, 64, False, None, 40, 19, 37),
+        (8, 2, 96, True, ([11, 9, 13], [23, 21, 35]), 40, 19, 37),
     ],
     ids=[
         "gqa-shared-values",
@@ -170,6 +173,7 @@ def _assert_matches_reference(inputs, mode, *, grad_output=None, **options):
         "mqa-separate-values-packed",
         "mha-separate-values",
         "long-topk-sparse-only",
+        "qwen4-group8-d256-packed",
         "ragged-documents",
         "group48-d256-packed",
         "group48-d64-window",
@@ -177,7 +181,7 @@ def _assert_matches_reference(inputs, mode, *, grad_output=None, **options):
     ],
 )
 def test_grouped_matches_reference(
-    monkeypatch, heads, kv_heads, head_dim, separate_values, documents, window, topk, mode
+    monkeypatch, heads, kv_heads, head_dim, separate_values, documents, tokens, window, topk, mode
 ):
     """Forward and every gradient match for each query-head group, including masked head tiles.
 
@@ -191,7 +195,7 @@ def test_grouped_matches_reference(
         heads=heads,
         kv_heads=kv_heads,
         head_dim=head_dim,
-        tokens=40,
+        tokens=tokens,
         sparse_tokens=sum(documents[1]) if documents else 79,
         topk=topk,
         separate_values=separate_values,
@@ -298,7 +302,12 @@ def _planned_tile_spans(inputs, options):
         mask_words=mask_words,
     )
     return plan_dense_tiles(
-        counts, selection_spans, options.get("cu_seqlens"), tile_queries, document_bounds=False
+        counts,
+        selection_spans,
+        options.get("cu_seqlens"),
+        tile_queries,
+        mask_words,
+        document_bounds=False,
     )[0]
 
 
@@ -444,7 +453,7 @@ def test_grouped_input_variants_match_reference(monkeypatch, base, variant, mode
     ``mixed-layouts`` keeps keys BHSD with values BSHD, so values' strides differ from the
     keys'. Every ``dense`` variant still plans dense tiles next to gather tiles.
     """
-    from attn_gym.sparse.gather_attn.impl.triton import primitives
+    from attn_gym._backends.triton import utils
 
     _force_mode(monkeypatch, mode)
     launches = _spy_dense_launches(monkeypatch)
@@ -483,8 +492,7 @@ def test_grouped_input_variants_match_reference(monkeypatch, base, variant, mode
     elif variant == "misaligned":
         inputs["query"], grad_output = _misaligned(inputs["query"]), _misaligned(grad_output)
     elif variant == "int64-offsets":
-        for module in (forward, backward, primitives):
-            monkeypatch.setattr(module, "requires_int64_offsets", lambda *tensors: True)
+        monkeypatch.setattr(utils, "force_int64_offsets", True)
     elif variant == "fused-kv-buffer":
         for keys, values in (("local_kv", "local_v"), ("sparse_kv", "sparse_v")):
             fused = torch.cat((inputs[keys], inputs[values]), dim=-1)
@@ -737,7 +745,7 @@ def test_dense_tile_plan_matches_recount(packed):
         kv_indices, pool, cu_seqlens, cu_seqlens_k, mask_words=mask_words
     )
     tile_spans, bounds = plan_dense_tiles(
-        counts, spans, cu_seqlens, tile_queries, document_bounds=True
+        counts, spans, cu_seqlens, tile_queries, mask_words, document_bounds=True
     )
 
     bits = 32 * mask_words
@@ -865,6 +873,74 @@ def test_tile_query_map_counts_every_valid_selection(packed, dtype, dense, wide_
                     (tile_index * tile + bit, query) for bit in range(tile) if bits >> bit & 1
                 ]
         assert sorted(actual) == sorted(expected_pairs)
+
+
+def _limit_flat_scans(monkeypatch, slice_length):
+    from attn_gym.sparse.gather_attn.impl.triton import key_major_backward as maps
+
+    native_cumsum = torch.cumsum
+
+    def bounded(input, dim, *args, **kwargs):
+        assert input.size(dim) != input.numel() or input.numel() <= slice_length
+        return native_cumsum(input, dim, *args, **kwargs)
+
+    monkeypatch.setattr(maps, "_SCAN_SLICE", slice_length)
+    monkeypatch.setattr(torch, "cumsum", bounded)
+    monkeypatch.setattr(torch.Tensor, "cumsum", bounded)
+
+
+@pytest.mark.parametrize("batch", [1, 2])
+def test_sorted_tile_query_map_scans_in_slices(monkeypatch, batch):
+    """Slicing the pair scan, as past 2**30 selection slots, leaves the map unchanged.
+
+    With a single batch both the per-query counts and the pair starts take a flat scan.
+    Repeats and ragged counts put boundaries on and across slice edges. No flat CUDA scan
+    may exceed a slice, and a captured map must follow new counts.
+    """
+    from attn_gym.sparse.gather_attn.impl.triton import key_major_backward as maps
+
+    def assert_same_map(actual, expected):
+        torch.testing.assert_close(actual[2], expected[2], atol=0, rtol=0)
+        for b in range(batch):
+            used = int(expected[2][b, -1])
+            assert used > 0
+            for a, e in zip(actual[:2], expected[:2], strict=True):
+                torch.testing.assert_close(a[b, :used], e[b, :used], atol=0, rtol=0)
+
+    sparse_tokens = 2**20
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    rows = torch.randint(
+        0, sparse_tokens, (batch, 37, 53), device="cuda", dtype=torch.int32, generator=generator
+    )
+    rows[:, ::2, 1] = rows[:, ::2, 0]
+    counts, replay_counts = (
+        torch.randint(0, 54, (batch, 37), device="cuda", dtype=torch.int32, generator=generator)
+        for _ in range(2)
+    )
+    expected, replay_expected = (
+        maps._build_sorted_tile_query_map(rows, c, sparse_tokens, 32)
+        for c in (counts, replay_counts)
+    )
+    _limit_flat_scans(monkeypatch, 31 if batch == 1 else 1000)
+    assert_same_map(maps._build_sorted_tile_query_map(rows, counts, sparse_tokens, 32), expected)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = maps._build_sorted_tile_query_map(rows, counts, sparse_tokens, 32)
+    counts.copy_(replay_counts)
+    graph.replay()
+    assert_same_map(captured, replay_expected)
+
+
+def test_document_key_tiles_at_int32_limit(monkeypatch):
+    from attn_gym.sparse.gather_attn.impl.triton.dense_backward import document_key_tiles
+
+    # Only offsets are allocated, not the keys of the final document.
+    length = 2**31 - 1
+    cu = torch.tensor([0, 0, 5, length], dtype=torch.int32, device="cuda")
+    _limit_flat_scans(monkeypatch, 2)
+    offsets, _ = document_key_tiles(cu, length, 64)
+    assert offsets.tolist() == [0, 0, 1, 1 + triton.cdiv(length - 5, 64)]
 
 
 @pytest.mark.parametrize("tokens,topk,sparse_tokens", [(31, 33, 97), (1031, 131, 1537)])
@@ -1198,6 +1274,32 @@ def test_sparse_kv_backward_choice(group, head_dim, v_is_k, topk, keys_per_docum
         group, head_dim, v_is_k, topk, keys_per_document, 32
     )
     assert choice == atomic
+
+
+def test_key_major_backward_rejects_unrepresentable_tma_rows():
+    tokens = 2**28
+    query = torch.empty(1, 8, tokens, 16, device="meta", dtype=torch.bfloat16)
+    pool = query.new_empty((1, 2, 1, 16))
+    indices = query.new_empty((1, tokens, 1), dtype=torch.int32)
+    with _deterministic_algorithms(True), pytest.raises(ValueError, match="flattened query rows"):
+        backward._launch_grouped_backward(
+            query=query,
+            sparse_kv=pool,
+            local_kv=None,
+            kv_indices=indices,
+            attention_sink=query.new_empty((8,)),
+            cu_seqlens=None,
+            cu_seqlens_k=None,
+            output=query,
+            lse=query.new_empty(query.shape[:3], dtype=torch.float32),
+            grad_output=query,
+            sliding_window_size=0,
+            scale=1.0,
+            kv_heads=2,
+            sparse_v=pool,
+            local_v=None,
+            autotune=False,
+        )
 
 
 def test_atomic_dsparse_kv_addresses_expanded_pool_gradients(monkeypatch):

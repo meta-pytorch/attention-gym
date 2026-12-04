@@ -19,6 +19,7 @@ from attn_gym.linear._delta_rule.recurrent_ops import (
 )
 from attn_gym.linear._delta_rule.validation import require_inference_only
 from attn_gym.linear._lazy import register_lazy_cuda_impls
+from attn_gym.linear.kda.validation import replay_pack_capacity
 
 # Fixed-arity schema pairs avoid optional outputs on hot paths. ``fastmath`` is the trailing
 # defaulted argument so positional callers of the original schema keep working.
@@ -438,11 +439,8 @@ def _chunk_replay_prefill_prepare_fake(
 ) -> tuple[torch.Tensor | None, ...]:
     del k, v, gate, beta, state_cache, has_initial_state, input_cu_seqlens
     num_sequences = state_indices.shape[0]
-    prefix_capacity = (
-        (q.shape[0] * q.shape[1] + (_CHUNK_SIZE - 1) * num_sequences + _CHUNK_SIZE - 1)
-        // _CHUNK_SIZE
-        * _CHUNK_SIZE
-    )
+    max_pack_tokens = replay_pack_capacity(q.shape[0] * q.shape[1], num_sequences)
+    prefix_capacity = (max_pack_tokens + _CHUNK_SIZE - 1) // _CHUNK_SIZE * _CHUNK_SIZE
     return (
         *(
             cache.new_empty((1, prefix_capacity, *cache.shape[2:]))

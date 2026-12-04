@@ -42,6 +42,7 @@ from attn_gym.linear._delta_rule.chunk_ops import _plain_gate_scan_op
 from attn_gym.linear._delta_rule.chunk_schedule import RaggedChunkMetadata, ScheduleRequest
 from attn_gym.linear._delta_rule.span import (
     CHUNK_SIZE,
+    dense_cu_seqlens,
     normalize_backward_span,
     normalize_span,
     prepare_span,
@@ -421,7 +422,7 @@ def chunk_kda_prepare(
         if cu_seqlens is None:
             # warpdrive's with-state kernels are packed-only, so it always gets explicit
             # boundaries; arange keeps the launch capture-safe.
-            cu_seqlens = torch.arange(2, dtype=torch.int32, device=q.device) * q.shape[1]
+            cu_seqlens = dense_cu_seqlens(1, q.shape[1], q.device)
         q, k, v, beta, scale = normalize_span(q, k, v, beta, scale=scale)
         gate = normalize_compact_tensor(gate.float())
         validate_warpdrive_constraints(q, v)

@@ -263,8 +263,9 @@ def _recurrent_delta_rule_fwd_kernel(
     # Load key-indexed operands as [BK, BV] tiles in the state's layout; broadcasting [BK]
     # vectors costs a layout conversion per operand per token.
     o_k_tile = tl.broadcast_to(o_k[:, None], (BK, BV))
-    # A 32-bit trip count and scalar row offsets keep 64-bit math out of per-element addresses.
-    num_tokens = (eos - bos).to(tl.int32)
+    # T bounds every sequence length. Its ABI keeps ordinary loop counters in int32 without
+    # truncating a dense sequence of 2**31 or more tokens.
+    num_tokens = (eos - bos).to(T.dtype)
     if PREFETCH:
         b_next = _load_token(
             q, k, v, gate, beta, bos * H + i_h, bos * HK + i_hk, o_k_tile, o_v, m_v,
@@ -453,6 +454,9 @@ def launch_recurrent_delta_rule_fwd(
     heads, value_dim = v.shape[2], v.shape[-1]
     assert heads % key_heads == 0
     if initial_state is not None:
+        if state_indices is None and store_final_state:
+            # The scan uses one slot stride for both tensors; an unpaged result is compact.
+            initial_state = initial_state.contiguous()
         assert initial_state.stride()[1:] == (value_dim * key_dim, key_dim, 1)
     num_sequences = batch if cu_seqlens is None else cu_seqlens.shape[0] - 1
     output = torch.empty_like(v, dtype=q.dtype)

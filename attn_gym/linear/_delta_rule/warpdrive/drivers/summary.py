@@ -35,6 +35,7 @@ import triton
 import triton.language as tl
 
 from attn_gym._backends.cute.utils import initialized_cuda_device
+from attn_gym._backends.triton.utils import launch_addressed, offset_strides
 from attn_gym._cu_seqlens import validate_cu_seqlens
 from attn_gym.linear._delta_rule.triton.chunk_scheduler import assert_packed_offsets
 from attn_gym.linear._delta_rule.wd_support import HEAD_DIMS
@@ -49,7 +50,7 @@ from .. import (
     piece_chain,
 )
 from ..common import COMPUTE_END, GDN_B_T, KDA_B_T, WORK_ITEM_FIELDS, chunk_series_rows
-from .plan import SummaryCost, _num_sm, int32, summary_span
+from .plan import SummaryCost, _num_sm, int32, summary_span, work_item_table
 
 # Staged tensors: natural-log FP32 gate (per channel for KDA, per head for GDN), FP32
 # post-sigmoid beta, normalized keys.
@@ -78,9 +79,10 @@ def _select_summary_work(
     start at zero, never decrease, and end within the ``tokens`` packed tokens, so the summary
     kernels never address through them.
     """
-    seq = tl.program_id(0)
-    head = tl.program_id(1)
-    start, stop = tl.load(cu + seq), tl.load(cu + seq + 1)
+    seq = tl.program_id(0).to(tl.int64)
+    head = tl.program_id(1).to(tl.int64)
+    start = tl.load(cu + seq).to(tl.int64)
+    stop = tl.load(cu + seq + 1).to(tl.int64)
     assert_packed_offsets(start, stop, seq, tokens, True)
     bound = tl.arange(0, ROW_BLOCK)
     lo = tl.load(bounds + 2 * bound, bound < rows, other=-1)
@@ -94,7 +96,7 @@ def _select_summary_work(
     row = tl.where(fields == 6, start, tl.where(fields == 7, stop, row))
     tl.store(work + (seq * HEADS + head) * FIELDS + fields, row, fields < FIELDS)
     if (seq == 0) & (head == 0):
-        tl.store(count, tl.num_programs(0) * HEADS)
+        tl.store(count, tl.num_programs(0).to(tl.int64) * HEADS)
 
 
 @triton.jit(debug=True, do_not_specialize=["sequences", "rows", "tokens", "span", "capacity"])
@@ -135,10 +137,12 @@ def _plan_summary_pieces(
     hi = tl.load(bounds + 2 * bound + 1, bound < rows, other=-1)
     pieces = tl.arange(0, PIECE_BLOCK)
     fields = tl.arange(0, 16)
-    piece = 0
-    item = 0
-    for seq in range(sequences):
-        start, stop = tl.load(cu + seq), tl.load(cu + seq + 1)
+    piece = tl.zeros((), tl.int64)
+    item = tl.zeros((), tl.int64)
+    span = span.to(tl.int64)
+    for seq in range(tl.full((), 0, tl.int64), sequences):
+        start = tl.load(cu + seq).to(tl.int64)
+        stop = tl.load(cu + seq + 1).to(tl.int64)
         # Before any store: a later sequence's check would come after this one's writes.
         assert_packed_offsets(start, stop, seq, tokens, True)
         matched = tl.sum(((lo == start) & (hi == stop) & (lo < hi)).to(tl.int32), 0) > 0
@@ -191,6 +195,7 @@ def _gather_summary_rows(
     V: tl.constexpr,
     K: tl.constexpr,
     BLOCK: tl.constexpr,
+    USE_INT64_OFFSETS: tl.constexpr,
 ):
     """Map each subsequence bound to its summary, or synthesize the empty identity.
 
@@ -199,7 +204,11 @@ def _gather_summary_rows(
     ``attn_gym.linear.kda.stages``) is filled with NaN so the mistake surfaces at the first
     compose instead of silently using another subsequence's map.
     """
+    map_strides = offset_strides((HEADS, (V + K) * K), USE_INT64_OFFSETS)
     row, head, block = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    if USE_INT64_OFFSETS:
+        row = row.to(tl.int64)
+        block = block.to(tl.int64)
     start, stop = tl.load(bounds + row * 2), tl.load(bounds + row * 2 + 1)
     seqs = tl.arange(0, SEQ_BLOCK)
     lo = tl.load(cu + seqs, seqs < sequences, other=-1)
@@ -208,13 +217,13 @@ def _gather_summary_rows(
     seq = tl.max(tl.where(matches, seqs, 0), 0)
     offsets = block * BLOCK + tl.arange(0, BLOCK)
     inside = offsets < (V + K) * K
-    value = tl.load(maps + (seq * HEADS + head) * ((V + K) * K) + offsets, inside)
+    value = tl.load(maps + (seq * map_strides[0] + head) * map_strides[1] + offsets, inside)
     # [0; I]: diagonal ones live only in the lower K rows.
     identity = (offsets // K == V + offsets % K).to(tl.float32)
     value = tl.where(start == stop, identity, value)
     valid = (start == stop) | (tl.sum(matches.to(tl.int32), 0) > 0)
     value = tl.where(valid, value, float("nan"))
-    tl.store(output + (row * HEADS + head) * ((V + K) * K) + offsets, value, inside)
+    tl.store(output + (row * map_strides[0] + head) * map_strides[1] + offsets, value, inside)
 
 
 @triton.jit(do_not_specialize=["sequences", "heads"])
@@ -233,7 +242,8 @@ def _prefix_adjoint_products(
     """``entry[j] <- C_j @ A_<j^T`` in place, in 3xTF32, for every planned piece ``j`` that does
     not start its sequence (``main_rows``, the ``piece_chain`` table), ``A_<j`` being
     ``prefix[j, :, V:]``. ``SEQ_BLOCK`` is :func:`split_sequence_block`."""
-    piece, head = tl.program_id(0), tl.program_id(1)
+    # piece * heads indexes the piece table, which can pass INT32_MAX rows.
+    piece, head = tl.program_id(0).to(tl.int64), tl.program_id(1)
     rows = tl.program_id(2) * BM + tl.arange(0, BM)
     cols = tl.arange(0, K)
     seqs = tl.arange(0, SEQ_BLOCK)
@@ -308,7 +318,8 @@ def _summary_rows(
     selected = torch.empty(bounds.shape[0], heads, rows, k, device=maps.device, dtype=maps.dtype)
     if bounds.shape[0]:
         block = 1024
-        _gather_summary_rows[(bounds.shape[0], heads, cdiv(rows * k, block))](
+        launch_addressed(
+            _gather_summary_rows[(bounds.shape[0], heads, cdiv(rows * k, block))],
             maps,
             cu_seqlens,
             bounds,
@@ -366,9 +377,7 @@ class _Launch:
         span = summary_span(tokens, sequences, heads, device, b_t=chunk, cost=cost) if cost else 0
         work_count = int32(1, device)
         if not span:
-            work_items = torch.empty(
-                sequences * heads, WORK_ITEM_FIELDS, dtype=torch.int32, device=device
-            )
+            work_items = work_item_table(sequences * heads, device)
             _select_summary_work[(sequences, heads)](
                 cu_seqlens,
                 work_count if bounds is None else bounds,
@@ -386,9 +395,7 @@ class _Launch:
         capacity = cls.capacity(tokens, sequences, chunk, span)
         cu_pieces = int32(capacity + 1, device)
         main_rows = int32(sequences + 1, device)
-        work_items = torch.empty(
-            capacity * heads, WORK_ITEM_FIELDS, dtype=torch.int32, device=device
-        )
+        work_items = work_item_table(capacity * heads, device)
         _plan_summary_pieces[(1,)](
             cu_seqlens,
             work_count if bounds is None else bounds,

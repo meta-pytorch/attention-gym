@@ -7,6 +7,7 @@ import torch
 
 import attn_gym.linear.kda.fwd.triton.chunk_gla_fwd_o as output_module
 from attn_gym.linear._delta_rule.triton.chunk_scheduler import (
+    RaggedChunkMetadata,
     ScheduleRequest,
     prepare_ragged_chunk_metadata,
 )
@@ -83,6 +84,20 @@ def test_ragged_output_composition_matches_reference(lengths):
         q, v, g, A, h, scale, metadata=metadata, autotune=True
     )
     torch.testing.assert_close(actual, expected, atol=2e-2, rtol=2e-2)
+
+
+def test_ragged_output_rejects_capacity_above_cuda_grid_y():
+    capacity, key_dim, value_dim = 2**16, 16, 32
+    offsets = torch.arange(capacity + 1, device="meta", dtype=torch.int32)
+    metadata = RaggedChunkMetadata(offsets, offsets, capacity, 64)
+    q = torch.empty(1, capacity, 1, key_dim, device="meta", dtype=torch.bfloat16)
+    g = torch.empty_like(q, dtype=torch.float32)
+    v = q.new_empty((1, capacity, 1, value_dim))
+    A = q.new_empty((1, capacity, 1, 64))
+    h = q.new_empty((1, capacity, 1, key_dim, value_dim))
+
+    with pytest.raises(ValueError, match="grid-y limit"):
+        output_module.chunk_gla_fwd_o_gk(q, v, g, A, h, 1.0, metadata=metadata, autotune=False)
 
 
 def test_ragged_output_routes_full_chunks_through_tma_and_masks_tails(monkeypatch):

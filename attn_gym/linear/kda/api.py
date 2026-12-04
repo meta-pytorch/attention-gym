@@ -271,7 +271,9 @@ def paged_chunk_kda(
             advancing that slot. This is useful when a slot has just been assigned.
         kernel_options: Backend, schedule, precision and batch invariance follow ``chunk_kda``.
             Replay casts Q/K/V to BF16 before choosing operand precision. Paged execution does
-            not support split schedules. ``"autotune"`` only tunes Triton kernels.
+            not support split schedules. ``"autotune"`` only tunes Triton kernels. Static Triton
+            schedules launch one program per 64-token chunk slot and raise ``ValueError`` past
+            65,535 slots, about 33,000 replay requests; ``"schedule": "persistent"`` does not.
         replay_state: Optional :class:`ReplayState` persistent cache.
             Q, K, and V use BF16, gate and beta use FP32, and count uses int32. The five
             token caches have shape ``[num_slots, 64, ...]``; every count must remain in
@@ -289,8 +291,9 @@ def paged_chunk_kda(
             ``total_input_capacity + 63 * num_requests`` rounded up to a multiple of 64 and five
             tail buffers shaped ``[num_requests, 64, ...]``, plus routing and compute
             intermediates. CUDA graph users such as vLLM must budget this workspace for every
-            captured bucket. Graph replay may change packed offsets, slot routing, initialization
-            flags, and replay counts while tensor shapes remain fixed to that bucket.
+            captured bucket. The pack capacity (before rounding) must fit signed int32 offsets.
+            Graph replay may change packed offsets, slot routing, initialization flags, and replay
+            counts while tensor shapes remain fixed to that bucket.
 
         state_checkpoints: Optional per-sequence checkpoints written into caller-chosen slots of a
             state pool. See :class:`attn_gym.linear.StateCheckpoints` for layout and boundary

@@ -9,6 +9,7 @@ import torch
 
 pytest.importorskip("triton")
 
+from attn_gym._backends.triton.utils import launch_addressed
 from attn_gym.linear import chunk_kda
 from attn_gym.linear._delta_rule.chunk_schedule import prepare_ragged_chunk_metadata
 from attn_gym.linear.kda.bwd.triton.chunk_kda_bwd_intra import chunk_kda_bwd_intra_triton
@@ -64,7 +65,8 @@ def diagonal(inputs, metadata, *, fixed: bool):
     capacity = tokens // 64 if metadata is None else metadata.capacity
     aq = torch.empty(1, tokens, 1, 64, device="cuda", dtype=q.dtype)
     ak = torch.empty(1, tokens, 1, 16, device="cuda")
-    chunk_kda_fwd_kernel_intra_sub_chunk_forloop[(1, 4, 1)](
+    launch_addressed(
+        chunk_kda_fwd_kernel_intra_sub_chunk_forloop[(1, 4, 1)],
         q,
         k,
         g,
@@ -199,11 +201,7 @@ def test_diagonal_runtime_grid_int64_offsets(monkeypatch):
     lengths = [65, 0, 128]
     metadata = metadata_for(193, lengths)
     expected = diagonal(inputs, metadata, fixed=True)
-    monkeypatch.setattr(
-        "attn_gym.linear.kda.fwd.triton."
-        "chunk_kda_fwd_intra_sub_chunk_forloop.requires_int64_offsets",
-        lambda *tensors: True,
-    )
+    monkeypatch.setattr("attn_gym._backends.triton.utils.force_int64_offsets", True)
     actual = diagonal(inputs, metadata, fixed=True)
     check_diagonal(inputs, actual, lengths)
     torch.testing.assert_close(actual[1], expected[1], rtol=0, atol=0)

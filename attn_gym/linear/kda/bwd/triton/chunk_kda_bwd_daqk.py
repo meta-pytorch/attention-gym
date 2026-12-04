@@ -15,8 +15,9 @@ from triton.tools.tensor_descriptor import TensorDescriptor
 
 from attn_gym._backends.triton.utils import (
     can_use_tensor_descriptors,
+    launch_addressed,
+    offset_strides,
     ptr_offset,
-    requires_int64_offsets,
 )
 from attn_gym.linear._delta_rule.triton.chunk_scheduler import (
     GridScheduler,
@@ -32,19 +33,6 @@ from attn_gym.linear._delta_rule.triton.chunk_scheduler import (
 def uses_tensor_descriptors(args) -> bool:
     """Return whether the launch uses the TMA specialization."""
     return isinstance(args["v"], TensorDescriptor)
-
-
-def requires_wide_offsets(args) -> bool:
-    """Return whether a pointer launch needs int64 offset arithmetic."""
-    if uses_tensor_descriptors(args):
-        return False
-    return requires_int64_offsets(
-        args["v"],
-        args["do"],
-        args["dA"],
-        args["cu_seqlens"],
-        args["chunk_offsets"],
-    )
 
 
 @triton.jit
@@ -92,6 +80,10 @@ def daqk_tile_pointer(
     USE_INT64_OFFSETS: tl.constexpr,
 ):
     """Compute one pointer-addressed dense or packed dAqk tile."""
+    value_base_strides = offset_strides((H * V, V), USE_INT64_OFFSETS)
+    value_tile_strides = offset_strides((H * V, 1), USE_INT64_OFFSETS)
+    a_base_strides = offset_strides((H * BT, BT), USE_INT64_OFFSETS)
+    a_tile_strides = offset_strides((H * BT, 1), USE_INT64_OFFSETS)
     if USE_INT64_OFFSETS:
         chunk = chunk.to(tl.int64)
         batch_head = batch_head.to(tl.int64)
@@ -111,31 +103,37 @@ def daqk_tile_pointer(
             sequence = sequence.to(tl.int64)
             chunk = chunk.to(tl.int64)
             token_start = token_start.to(tl.int64)
-        sequence_end = tl.load(cu_seqlens + ptr_offset((sequence + 1,), (1,))).to(tl.int32)
-        if USE_INT64_OFFSETS:
-            sequence_end = sequence_end.to(tl.int64)
+        sequence_end = tl.load(cu_seqlens + ptr_offset((sequence + 1,), (1,))).to(
+            tl.int64 if USE_INT64_OFFSETS else tl.int32
+        )
         sequence_start = token_start - chunk * BT
         T = sequence_end - sequence_start
     else:
         sequence_start = batch * T
 
-    v += ptr_offset((sequence_start, head), (H * V, V))
-    do += ptr_offset((sequence_start, head), (H * V, V))
-    dA += ptr_offset((sequence_start, head), (H * BT, BT))
+    v += ptr_offset((sequence_start, head), value_base_strides)
+    do += ptr_offset((sequence_start, head), value_base_strides)
+    dA += ptr_offset((sequence_start, head), a_base_strides)
 
     token = tl.arange(0, BT)
     token_offset = chunk * BT + token
     token_mask = token_offset < T
     dA_tile = tl.zeros([BT, BT], dtype=tl.float32)
     for value_tile in range(tl.cdiv(V, 64)):
+        if USE_INT64_OFFSETS:
+            value_tile = value_tile.to(tl.int64)
         value = value_tile * 64 + tl.arange(0, 64)
         v_tile = tl.load(
-            v + ptr_offset((value[:, None], token_offset[None, :]), (1, H * V)),
+            v
+            + ptr_offset(
+                (value[:, None], token_offset[None, :]),
+                (value_tile_strides[1], value_tile_strides[0]),
+            ),
             mask=(value[:, None] < V) & token_mask[None, :],
             other=0.0,
         )
         d_output = tl.load(
-            do + ptr_offset((token_offset[:, None], value[None, :]), (H * V, 1)),
+            do + ptr_offset((token_offset[:, None], value[None, :]), value_tile_strides),
             mask=token_mask[:, None] & (value[None, :] < V),
             other=0.0,
         )
@@ -143,7 +141,7 @@ def daqk_tile_pointer(
 
     dA_tile = tl.where(token[:, None] >= token[None, :], dA_tile * scale, 0.0)
     tl.store(
-        dA + ptr_offset((token_offset[:, None], token[None, :]), (H * BT, 1)),
+        dA + ptr_offset((token_offset[:, None], token[None, :]), a_tile_strides),
         dA_tile,
         mask=token_mask[:, None],
     )
@@ -153,7 +151,6 @@ def daqk_tile_pointer(
     {
         "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
         "USE_TMA": uses_tensor_descriptors,
-        "USE_INT64_OFFSETS": requires_wide_offsets,
     }
 )
 @triton.jit(do_not_specialize=["T", "num_sequences"])
@@ -218,6 +215,10 @@ def compose_daqk_ragged_task(
     USE_INT64_OFFSETS: tl.constexpr,
 ):
     """Compute one active packed chunk, using pointers for partial tails."""
+    value_strides = offset_strides((H * V, V, 1), USE_INT64_OFFSETS)
+    a_strides = offset_strides((H * BT, BT, 1), USE_INT64_OFFSETS)
+    if USE_INT64_OFFSETS:
+        global_chunk = global_chunk.to(tl.int64)
     _, _, token_start, valid_tokens = load_ragged_chunk_work(
         cu_seqlens,
         chunk_offsets,
@@ -226,7 +227,9 @@ def compose_daqk_ragged_task(
         BT,
     )
     if valid_tokens == BT:
-        daqk_tile_tma(v_desc, do_desc, dA_desc, scale, 0, token_start, head, V, BT)
+        daqk_tile_tma(
+            v_desc, do_desc, dA_desc, scale, 0, token_start.to(tl.int32), head.to(tl.int32), V, BT
+        )
         return
 
     if USE_INT64_OFFSETS:
@@ -237,15 +240,17 @@ def compose_daqk_ragged_task(
     token_mask = token < valid_tokens
     dA_tile = tl.zeros([BT, BT], dtype=tl.float32)
     for value_tile in range(tl.cdiv(V, 64)):
+        if USE_INT64_OFFSETS:
+            value_tile = value_tile.to(tl.int64)
         value = value_tile * 64 + tl.arange(0, 64)
         value_mask = value < V
         v_tile = tl.load(
-            v + ptr_offset((token_offset[None, :], head, value[:, None]), (H * V, V, 1)),
+            v + ptr_offset((token_offset[None, :], head, value[:, None]), value_strides),
             mask=value_mask[:, None] & token_mask[None, :],
             other=0.0,
         )
         d_output = tl.load(
-            do + ptr_offset((token_offset[:, None], head, value[None, :]), (H * V, V, 1)),
+            do + ptr_offset((token_offset[:, None], head, value[None, :]), value_strides),
             mask=token_mask[:, None] & value_mask[None, :],
             other=0.0,
         )
@@ -253,7 +258,7 @@ def compose_daqk_ragged_task(
 
     dA_tile = tl.where(token[:, None] >= token[None, :], dA_tile * scale, 0.0)
     tl.store(
-        dA + ptr_offset((token_offset[:, None], head, token[None, :]), (H * BT, BT, 1)),
+        dA + ptr_offset((token_offset[:, None], head, token[None, :]), a_strides),
         dA_tile,
         mask=token_mask[:, None],
     )
@@ -333,8 +338,8 @@ def chunk_kda_bwd_kernel_dAqk_ragged_tma_persistent(
             cu_seqlens,
             chunk_offsets,
             scale,
-            global_chunk.to(tl.int32),
-            head.to(tl.int32),
+            global_chunk.to(tl.int64 if USE_INT64_OFFSETS else tl.int32),
+            head.to(tl.int64 if USE_INT64_OFFSETS else tl.int32),
             H,
             V,
             BT,
@@ -366,7 +371,8 @@ def launch_daqk_ragged(
         requirement="the packed dAqk TMA path: V=128, chunk_size=64, and TMA-capable tensors",
     )
     if not use_tma:
-        chunk_kda_bwd_kernel_dAqk[(metadata.capacity, heads)](
+        launch_addressed(
+            chunk_kda_bwd_kernel_dAqk[(metadata.capacity, heads)],
             v=v,
             do=do,
             dA=dA,
@@ -402,22 +408,20 @@ def launch_daqk_ragged(
         "V": value_dim,
         "BT": chunk_size,
         "num_sequences": metadata.cu_seqlens.shape[0] - 1,
-        "USE_INT64_OFFSETS": requires_int64_offsets(
-            v,
-            do,
-            dA,
-            metadata.cu_seqlens,
-            metadata.chunk_offsets,
-        ),
         "num_warps": 2,
         "num_stages": 3,
     }
     if workers is not None:
-        chunk_kda_bwd_kernel_dAqk_ragged_tma_persistent[(workers,)](
-            *args, num_workers=workers, **kwargs
+        launch_addressed(
+            chunk_kda_bwd_kernel_dAqk_ragged_tma_persistent[(workers,)],
+            *args,
+            num_workers=workers,
+            **kwargs,
         )
     else:
-        chunk_kda_bwd_kernel_dAqk_ragged_tma[(metadata.capacity, heads)](*args, **kwargs)
+        launch_addressed(
+            chunk_kda_bwd_kernel_dAqk_ragged_tma[(metadata.capacity, heads)], *args, **kwargs
+        )
     return dA
 
 
@@ -451,7 +455,8 @@ def chunk_kda_bwd_daqk(
         dA_arg = TensorDescriptor.from_tensor(dAqk, [1, chunk_size, 1, chunk_size])
     else:
         v_arg, do_arg, dA_arg = v, do, dAqk
-    chunk_kda_bwd_kernel_dAqk[(tokens // chunk_size, heads)](
+    launch_addressed(
+        chunk_kda_bwd_kernel_dAqk[(tokens // chunk_size, heads)],
         v=v_arg,
         do=do_arg,
         dA=dA_arg,

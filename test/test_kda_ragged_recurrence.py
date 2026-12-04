@@ -11,7 +11,6 @@ from attn_gym.linear._delta_rule.triton.chunk_scheduler import (
     ScheduleRequest,
     prepare_ragged_chunk_metadata,
 )
-from attn_gym.linear.kda.fwd.triton import chunk_delta_h
 from attn_gym.linear.kda.fwd.triton.chunk_delta_h import (
     _delta_h_launch,
     _persistent_sequence_workers,
@@ -196,7 +195,7 @@ def test_ragged_recurrence_persistent_int64_matches_default(monkeypatch):
     inputs, metadata, _ = _persistent_overflow_case(torch.bfloat16)
 
     expected = _run_persistent_overflow_case(inputs, metadata, ScheduleRequest.PERSISTENT)
-    monkeypatch.setattr(chunk_delta_h, "requires_int64_offsets", lambda *_tensors: True)
+    monkeypatch.setattr("attn_gym._backends.triton.utils.force_int64_offsets", True)
     actual = _run_persistent_overflow_case(inputs, metadata, ScheduleRequest.PERSISTENT)
     active_chunks = metadata.chunk_offsets[-1].item()
     torch.testing.assert_close(

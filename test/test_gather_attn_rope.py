@@ -375,12 +375,11 @@ def test_triton_paired_dynamic_training(window):
 @pytest.mark.parametrize("window", [0, 7])
 def test_triton_paired_forced_int64(window, monkeypatch):
     skip_unsupported("triton")
-    from attn_gym.sparse.gather_attn.impl.triton import backward, forward
+    from attn_gym._backends.triton import utils
 
     inputs = make_inputs(heads=16, latent_dim=128, rope_dim=64, local=bool(window))
     expected = triton_step(inputs, window)
-    monkeypatch.setattr(forward, "requires_int64_offsets", lambda *args: True)
-    monkeypatch.setattr(backward, "requires_int64_offsets", lambda *args: True)
+    monkeypatch.setattr(utils, "force_int64_offsets", True)
     for a, b in zip(triton_step(inputs, window), expected, strict=True):
         torch.testing.assert_close(a, b)
 

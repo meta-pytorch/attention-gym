@@ -29,7 +29,7 @@ import torch
 import triton
 import triton.language as tl
 
-from attn_gym._backends.triton.utils import ptr_offset
+from attn_gym._backends.triton.utils import launch_addressed, ptr_offset
 
 
 @triton.jit
@@ -37,18 +37,23 @@ def fold_slots_kernel(
     maps,
     sources,
     states,
-    neutral: tl.int32,
+    neutral,
     H: tl.constexpr,
     V: tl.constexpr,
     K: tl.constexpr,
     L: tl.constexpr,
     L_POW2: tl.constexpr,
     BM: tl.constexpr,
+    USE_INT64_OFFSETS: tl.constexpr,
 ):
     """Fold one chain row's slots onto ``BM`` rows of one head's zero state."""
     row = tl.program_id(0)
     head = tl.program_id(1).to(tl.int64)
-    rows = tl.program_id(2) * BM + tl.arange(0, BM)
+    row_tile = tl.program_id(2)
+    if USE_INT64_OFFSETS:
+        row = row.to(tl.int64)
+        row_tile = row_tile.to(tl.int64)
+    rows = row_tile * BM + tl.arange(0, BM)
     cols = tl.arange(0, K)
     chain = tl.arange(0, L_POW2)
     slots = tl.load(sources + row * L + chain, mask=chain < L, other=neutral)
@@ -80,7 +85,8 @@ def fold_slots_fused(maps: torch.Tensor, sources: torch.Tensor) -> torch.Tensor:
         return states.zero_()
     # GB200, H=64: 32-row blocks with 8 warps beat 16 (fewer transition reloads) and 64 (occupancy).
     block_rows = 32
-    fold_slots_kernel[(rows, heads, value_dim // block_rows)](
+    launch_addressed(
+        fold_slots_kernel[(rows, heads, value_dim // block_rows)],
         maps.contiguous(),
         sources.contiguous(),
         states,

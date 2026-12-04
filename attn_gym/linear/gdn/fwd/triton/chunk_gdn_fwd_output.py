@@ -14,12 +14,13 @@ import triton
 import triton.language as tl
 
 from attn_gym._backends.triton.tune import TritonTuner
-from attn_gym._backends.triton.utils import exp2, ptr_offset
+from attn_gym._backends.triton.utils import exp2, launch_addressed, offset_strides, ptr_offset
 from attn_gym.linear._delta_rule.triton.chunk_scheduler import (
     RaggedChunkMetadata,
     load_ragged_chunk_count,
     load_ragged_chunk_work,
 )
+from attn_gym.linear._delta_rule.validation import validate_chunk_grid_y
 
 
 @triton.jit(do_not_specialize=["T", "num_sequences"])
@@ -46,8 +47,19 @@ def chunk_fwd_kernel_o(
     BK: tl.constexpr,
     BV: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    USE_INT64_OFFSETS: tl.constexpr,
 ):
-    i_v, i_t, i_bh = tl.program_id(0), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
+    q_strides = offset_strides((q_stride_t, K), USE_INT64_OFFSETS)
+    k_strides = offset_strides((k_stride_t, K), USE_INT64_OFFSETS)
+    v_strides = offset_strides((v_stride_t, V), USE_INT64_OFFSETS)
+    o_strides = offset_strides((HV * V, V), USE_INT64_OFFSETS)
+    h_strides = offset_strides((HV * K * V, K * V), USE_INT64_OFFSETS)
+    g_strides = offset_strides((HV, 1), USE_INT64_OFFSETS)
+    i_v = tl.program_id(0)
+    i_t = tl.program_id(1).to(tl.int64)
+    i_bh = tl.program_id(2).to(tl.int64)
+    if USE_INT64_OFFSETS:
+        i_v = i_v.to(tl.int64)
     i_b, i_h = i_bh // HV, i_bh % HV
 
     if IS_VARLEN:
@@ -68,11 +80,11 @@ def chunk_fwd_kernel_o(
 
     # offset calculation
     key_head = i_h // (HV // H)
-    q += ptr_offset((bos, key_head), (q_stride_t, K))
-    k += ptr_offset((bos, key_head), (k_stride_t, K))
-    v += ptr_offset((bos, i_h), (v_stride_t, V))
-    o += ptr_offset((bos, i_h), (HV * V, V))
-    h += ptr_offset((i_tg, i_h), (HV * K * V, K * V))
+    q += ptr_offset((bos, key_head), q_strides)
+    k += ptr_offset((bos, key_head), k_strides)
+    v += ptr_offset((bos, i_h), v_strides)
+    o += ptr_offset((bos, i_h), o_strides)
+    h += ptr_offset((i_tg, i_h), h_strides)
 
     b_o = tl.zeros([BT, BV], dtype=tl.float32)
     b_A = tl.zeros([BT, BT], dtype=tl.float32)
@@ -81,10 +93,11 @@ def chunk_fwd_kernel_o(
     m_t = o_t < T
     o_v = i_v * BV + tl.arange(0, BV)
     for i_k in range(tl.cdiv(K, BK)):
-        o_k = i_k * BK + tl.arange(0, BK)
+        k_block = i_k.to(tl.int64) if USE_INT64_OFFSETS else i_k
+        o_k = k_block * BK + tl.arange(0, BK)
         m_k = o_k < K
-        p_q = q + ptr_offset((o_t[:, None], o_k[None, :]), (q_stride_t, 1))
-        p_k = k + ptr_offset((o_k[:, None], o_t[None, :]), (1, k_stride_t))
+        p_q = q + ptr_offset((o_t[:, None], o_k[None, :]), (q_strides[0], 1))
+        p_k = k + ptr_offset((o_k[:, None], o_t[None, :]), (1, k_strides[0]))
         p_h = h + ptr_offset((o_k[:, None], o_v[None, :]), (V, 1))
         m_h = m_k[:, None] & (o_v[None, :] < V)
         # [BT, BK]
@@ -98,8 +111,8 @@ def chunk_fwd_kernel_o(
         # [BT, BK] @ [BK, BT] -> [BT, BT]
         b_A += tl.dot(b_q, b_k)
 
-    g += ptr_offset((bos, i_h), (HV, 1))
-    p_g = g + ptr_offset((o_t,), (HV,))
+    g += ptr_offset((bos, i_h), g_strides)
+    p_g = g + ptr_offset((o_t,), (g_strides[0],))
     b_g = tl.load(p_g, mask=m_t, other=0.0)
     b_o = b_o * exp2(b_g)[:, None]
     decay_mask = (o_t[:, None] >= o_t[None, :]) & (m_t[:, None] & m_t)
@@ -113,8 +126,8 @@ def chunk_fwd_kernel_o(
     m_A = (o_t[:, None] >= o_t[None, :]) & (m_t[:, None] & m_t)
     b_A = tl.where(m_A, b_A, 0)
 
-    p_v = v + ptr_offset((o_t[:, None], o_v[None, :]), (v_stride_t, 1))
-    p_o = o + ptr_offset((o_t[:, None], o_v[None, :]), (HV * V, 1))
+    p_v = v + ptr_offset((o_t[:, None], o_v[None, :]), (v_strides[0], 1))
+    p_o = o + ptr_offset((o_t[:, None], o_v[None, :]), (o_strides[0], 1))
 
     b_v = tl.load(p_v, mask=m_t[:, None] & (o_v < V)[None, :], other=0.0)
     # to fix mma -> mma layout conversion
@@ -176,12 +189,14 @@ def chunk_gdn_fwd_output(
             raise ValueError("h must contain one [K,V] entry state per chunk and head")
         raise ValueError("h must contain one fixed-capacity [K,V] entry state per chunk")
 
+    validate_chunk_grid_y(chunks, "chunk_gdn")
     output = torch.empty(v.shape, dtype=v.dtype, device=v.device)
 
     def grid(meta):
         return (triton.cdiv(value_dim, meta["BV"]), chunks, value_heads)
 
-    _chunk_fwd_o[grid](
+    launch_addressed(
+        _chunk_fwd_o[grid],
         q=q,
         k=k,
         v=v,

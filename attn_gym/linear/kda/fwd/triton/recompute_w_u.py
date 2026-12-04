@@ -39,7 +39,7 @@ import triton.language as tl
 from torch._subclasses.fake_tensor import FakeTensor
 
 from attn_gym._backends.triton.tune import TritonTuner
-from attn_gym._backends.triton.utils import ptr_offset, requires_int64_offsets
+from attn_gym._backends.triton.utils import launch_addressed, ptr_offset
 from attn_gym.linear._delta_rule.triton.chunk_scheduler import (
     GridScheduler,
     RaggedChunkMetadata,
@@ -143,7 +143,8 @@ def _recompute_w_u_task(
         b_A = b_A_raw.to(tl.float32)
 
     for i_v in range(tl.cdiv(V, BV)):
-        o_v = i_v * BV + tl.arange(0, BV)
+        value_tile = i_v.to(tl.int64) if USE_INT64_OFFSETS else i_v
+        o_v = value_tile * BV + tl.arange(0, BV)
         m_v = m_t[:, None] & (o_v[None, :] < V)
         b_v = tl.load(
             v + ptr_offset((token[:, None], i_hv, o_v[None, :]), (v_stride_t, V, 1)),
@@ -164,7 +165,8 @@ def _recompute_w_u_task(
         )
 
     for i_k in range(tl.cdiv(K, BK)):
-        o_k = i_k * BK + tl.arange(0, BK)
+        key_tile = i_k.to(tl.int64) if USE_INT64_OFFSETS else i_k
+        o_k = key_tile * BK + tl.arange(0, BK)
         m_k = o_k < K
         m_tk = m_t[:, None] & m_k[None, :]
         b_k = tl.load(
@@ -538,14 +540,13 @@ def recompute_w_u_fwd_triton(
         "STORE_QG": has_q,
         "HAS_GK": has_gk,
         "IS_RAGGED": metadata is not None,
-        "USE_INT64_OFFSETS": requires_int64_offsets(*tensors.values()),
         "FASTMATH": fastmath,
         "enable_reflect_ftz": fastmath,
     }
     if chunks == 0:
         return w, u, qg, kg
     if metadata is None:
-        _w_u[(chunks, value_heads)](**kernel_kwargs, autotune=autotune)
+        launch_addressed(_w_u[(chunks, value_heads)], **kernel_kwargs, autotune=autotune)
         return w, u, qg, kg
     workers = GridScheduler(metadata).resolve_flat(
         schedule,
@@ -554,9 +555,11 @@ def recompute_w_u_fwd_triton(
         auto_persistent=False,  # heavy kernel; see GridScheduler.resolve_flat
     )
     if workers is not None:
-        _w_u_persistent[(workers,)](num_workers=workers, **kernel_kwargs, autotune=autotune)
+        launch_addressed(
+            _w_u_persistent[(workers,)], num_workers=workers, **kernel_kwargs, autotune=autotune
+        )
     else:
-        _w_u[(chunks, value_heads)](**kernel_kwargs, autotune=autotune)
+        launch_addressed(_w_u[(chunks, value_heads)], **kernel_kwargs, autotune=autotune)
     return w, u, qg, kg
 
 

@@ -169,14 +169,14 @@ def test_triton_reuses_kernel_across_lengths(packed, triton_compiles):
 
 def test_triton_wide_offsets(monkeypatch):
     """Exercise the wide specialization even when all actual offsets fit int32."""
-    from attn_gym.sparse.indexer.impl import triton as implementation
+    from attn_gym._backends.triton import utils
 
     inputs = make_indexer_test_inputs(65, 3, 48, torch.bfloat16)
-    assert not implementation.requires_int64_offsets(*inputs)
+    monkeypatch.setattr(utils, "force_int64_offsets", False)
     expected = lightning_indexer(
         *inputs, 37, causal=True, impl="fused", kernel_options={"backend": "triton"}
     )
-    monkeypatch.setattr(implementation, "requires_int64_offsets", lambda *tensors: True)
+    monkeypatch.setattr(utils, "force_int64_offsets", True)
     actual = lightning_indexer(
         *inputs, 37, causal=True, impl="fused", kernel_options={"backend": "triton"}
     )

@@ -14,7 +14,7 @@ import triton
 import triton.language as tl
 
 from attn_gym._backends.triton.tune import TritonTuner
-from attn_gym._backends.triton.utils import exp2, ptr_offset
+from attn_gym._backends.triton.utils import exp2, launch_addressed, offset_strides, ptr_offset
 from attn_gym.linear._delta_rule.triton.chunk_scheduler import (
     RaggedChunkMetadata,
     load_ragged_chunk_count,
@@ -58,6 +58,7 @@ def chunk_gdn_fwd_kkt_solve_kernel(
     BC: tl.constexpr,
     BK: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    USE_INT64_OFFSETS: tl.constexpr,
 ):
     """
     Fused kernel: compute beta * K @ K^T (lower triangular) + solve_tril (I+A)^{-1} in one pass.
@@ -72,8 +73,13 @@ def chunk_gdn_fwd_kkt_solve_kernel(
     4. Block merge to get full (I+A)^{-1}
     5. Write result to A (output)
     """
+    k_strides = offset_strides((k_stride_t, K), USE_INT64_OFFSETS)
+    a_strides = offset_strides((HV * BT, BT), USE_INT64_OFFSETS)
+    gate_strides = offset_strides((HV, 1), USE_INT64_OFFSETS)
     i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1)
     i_b, i_h = i_bh // HV, i_bh % HV
+    if USE_INT64_OFFSETS:
+        i_b = i_b.to(tl.int64)
 
     if IS_VARLEN:
         if i_t >= load_ragged_chunk_count(chunk_offsets, num_sequences):
@@ -95,8 +101,8 @@ def chunk_gdn_fwd_kkt_solve_kernel(
     i_tc2 = i_t * BT + 2 * BC
     i_tc3 = i_t * BT + 3 * BC
 
-    k += ptr_offset((bos, i_h // (HV // H)), (k_stride_t, K))
-    A += ptr_offset((bos, i_h), (HV * BT, BT))
+    k += ptr_offset((bos, i_h // (HV // H)), k_strides)
+    A += ptr_offset((bos, i_h), a_strides)
 
     o_i = tl.arange(0, BC)
     m_tc0 = (i_tc0 + o_i) < T
@@ -105,19 +111,19 @@ def chunk_gdn_fwd_kkt_solve_kernel(
     m_tc3 = (i_tc3 + o_i) < T
 
     # load beta for each sub-chunk
-    p_b0 = beta + ptr_offset((bos + i_tc0 + o_i, i_h), (HV, 1))
-    p_b1 = beta + ptr_offset((bos + i_tc1 + o_i, i_h), (HV, 1))
-    p_b2 = beta + ptr_offset((bos + i_tc2 + o_i, i_h), (HV, 1))
-    p_b3 = beta + ptr_offset((bos + i_tc3 + o_i, i_h), (HV, 1))
+    p_b0 = beta + ptr_offset((bos + i_tc0 + o_i, i_h), gate_strides)
+    p_b1 = beta + ptr_offset((bos + i_tc1 + o_i, i_h), gate_strides)
+    p_b2 = beta + ptr_offset((bos + i_tc2 + o_i, i_h), gate_strides)
+    p_b3 = beta + ptr_offset((bos + i_tc3 + o_i, i_h), gate_strides)
     b_b0 = tl.load(p_b0, mask=m_tc0, other=0.0).to(tl.float32)
     b_b1 = tl.load(p_b1, mask=m_tc1, other=0.0).to(tl.float32)
     b_b2 = tl.load(p_b2, mask=m_tc2, other=0.0).to(tl.float32)
     b_b3 = tl.load(p_b3, mask=m_tc3, other=0.0).to(tl.float32)
 
-    p_g0 = g + ptr_offset((bos + i_tc0 + o_i, i_h), (HV, 1))
-    p_g1 = g + ptr_offset((bos + i_tc1 + o_i, i_h), (HV, 1))
-    p_g2 = g + ptr_offset((bos + i_tc2 + o_i, i_h), (HV, 1))
-    p_g3 = g + ptr_offset((bos + i_tc3 + o_i, i_h), (HV, 1))
+    p_g0 = g + ptr_offset((bos + i_tc0 + o_i, i_h), gate_strides)
+    p_g1 = g + ptr_offset((bos + i_tc1 + o_i, i_h), gate_strides)
+    p_g2 = g + ptr_offset((bos + i_tc2 + o_i, i_h), gate_strides)
+    p_g3 = g + ptr_offset((bos + i_tc3 + o_i, i_h), gate_strides)
     b_g0 = tl.load(p_g0, mask=m_tc0, other=0.0).to(tl.float32)
     b_g1 = tl.load(p_g1, mask=m_tc1, other=0.0).to(tl.float32)
     b_g2 = tl.load(p_g2, mask=m_tc2, other=0.0).to(tl.float32)
@@ -141,15 +147,16 @@ def chunk_gdn_fwd_kkt_solve_kernel(
     b_A31 = tl.zeros([BC, BC], dtype=tl.float32)
     b_A32 = tl.zeros([BC, BC], dtype=tl.float32)
 
+    k_tile_strides = (k_strides[0], 1)
     for i_k in range(tl.cdiv(K, BK)):
         o_k = i_k * BK + tl.arange(0, BK)
-        p_k0 = k + ptr_offset((i_tc0 + o_i[:, None], o_k[None, :]), (k_stride_t, 1))
+        p_k0 = k + ptr_offset((i_tc0 + o_i[:, None], o_k[None, :]), k_tile_strides)
         b_k0 = tl.load(p_k0, mask=m_tc0[:, None] & (o_k[None, :] < K), other=0.0)
         # diagonal block 0
         b_A00 += tl.dot(b_k0, tl.trans(b_k0))
 
         if i_tc1 < T:
-            p_k1 = k + ptr_offset((i_tc1 + o_i[:, None], o_k[None, :]), (k_stride_t, 1))
+            p_k1 = k + ptr_offset((i_tc1 + o_i[:, None], o_k[None, :]), k_tile_strides)
             b_k1 = tl.load(p_k1, mask=m_tc1[:, None] & (o_k[None, :] < K), other=0.0)
             # diagonal block 1
             b_A11 += tl.dot(b_k1, tl.trans(b_k1))
@@ -157,7 +164,7 @@ def chunk_gdn_fwd_kkt_solve_kernel(
             b_A10 += tl.dot(b_k1, tl.trans(b_k0))
 
             if i_tc2 < T:
-                p_k2 = k + ptr_offset((i_tc2 + o_i[:, None], o_k[None, :]), (k_stride_t, 1))
+                p_k2 = k + ptr_offset((i_tc2 + o_i[:, None], o_k[None, :]), k_tile_strides)
                 b_k2 = tl.load(p_k2, mask=m_tc2[:, None] & (o_k[None, :] < K), other=0.0)
                 # diagonal block 2
                 b_A22 += tl.dot(b_k2, tl.trans(b_k2))
@@ -166,7 +173,7 @@ def chunk_gdn_fwd_kkt_solve_kernel(
                 b_A21 += tl.dot(b_k2, tl.trans(b_k1))
 
                 if i_tc3 < T:
-                    p_k3 = k + ptr_offset((i_tc3 + o_i[:, None], o_k[None, :]), (k_stride_t, 1))
+                    p_k3 = k + ptr_offset((i_tc3 + o_i[:, None], o_k[None, :]), k_tile_strides)
                     b_k3 = tl.load(p_k3, mask=m_tc3[:, None] & (o_k[None, :] < K), other=0.0)
                     # diagonal block 3
                     b_A33 += tl.dot(b_k3, tl.trans(b_k3))
@@ -283,16 +290,17 @@ def chunk_gdn_fwd_kkt_solve_kernel(
     # Step 5: store full (I + A)^{-1} to output A
     ############################################################################
 
-    p_A00 = A + ptr_offset((i_tc0 + o_i[:, None], o_i[None, :]), (HV * BT, 1))
-    p_A10 = A + ptr_offset((i_tc1 + o_i[:, None], o_i[None, :]), (HV * BT, 1))
-    p_A11 = A + ptr_offset((i_tc1 + o_i[:, None], BC + o_i[None, :]), (HV * BT, 1))
-    p_A20 = A + ptr_offset((i_tc2 + o_i[:, None], o_i[None, :]), (HV * BT, 1))
-    p_A21 = A + ptr_offset((i_tc2 + o_i[:, None], BC + o_i[None, :]), (HV * BT, 1))
-    p_A22 = A + ptr_offset((i_tc2 + o_i[:, None], 2 * BC + o_i[None, :]), (HV * BT, 1))
-    p_A30 = A + ptr_offset((i_tc3 + o_i[:, None], o_i[None, :]), (HV * BT, 1))
-    p_A31 = A + ptr_offset((i_tc3 + o_i[:, None], BC + o_i[None, :]), (HV * BT, 1))
-    p_A32 = A + ptr_offset((i_tc3 + o_i[:, None], 2 * BC + o_i[None, :]), (HV * BT, 1))
-    p_A33 = A + ptr_offset((i_tc3 + o_i[:, None], 3 * BC + o_i[None, :]), (HV * BT, 1))
+    a_tile_strides = (a_strides[0], 1)
+    p_A00 = A + ptr_offset((i_tc0 + o_i[:, None], o_i[None, :]), a_tile_strides)
+    p_A10 = A + ptr_offset((i_tc1 + o_i[:, None], o_i[None, :]), a_tile_strides)
+    p_A11 = A + ptr_offset((i_tc1 + o_i[:, None], BC + o_i[None, :]), a_tile_strides)
+    p_A20 = A + ptr_offset((i_tc2 + o_i[:, None], o_i[None, :]), a_tile_strides)
+    p_A21 = A + ptr_offset((i_tc2 + o_i[:, None], BC + o_i[None, :]), a_tile_strides)
+    p_A22 = A + ptr_offset((i_tc2 + o_i[:, None], 2 * BC + o_i[None, :]), a_tile_strides)
+    p_A30 = A + ptr_offset((i_tc3 + o_i[:, None], o_i[None, :]), a_tile_strides)
+    p_A31 = A + ptr_offset((i_tc3 + o_i[:, None], BC + o_i[None, :]), a_tile_strides)
+    p_A32 = A + ptr_offset((i_tc3 + o_i[:, None], 2 * BC + o_i[None, :]), a_tile_strides)
+    p_A33 = A + ptr_offset((i_tc3 + o_i[:, None], 3 * BC + o_i[None, :]), a_tile_strides)
 
     m_A0 = m_tc0[:, None] & (o_i[None, :] < BT)
     m_A1 = m_tc1[:, None] & (o_i[None, :] < BT)
@@ -345,11 +353,22 @@ def scalar_recompute_w_u_kg_kernel(
     BV: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     STORE_QG: tl.constexpr,
+    USE_INT64_OFFSETS: tl.constexpr,
 ):
     """Compute W/U and kg while K, beta, gate, and the solved transition are resident."""
+    q_strides = offset_strides((q_stride_t, K, 1), USE_INT64_OFFSETS)
+    k_strides = offset_strides((k_stride_t, K, 1), USE_INT64_OFFSETS)
+    v_strides = offset_strides((v_stride_t, V, 1), USE_INT64_OFFSETS)
+    w_strides = offset_strides((HV * K, K, 1), USE_INT64_OFFSETS)
+    u_strides = offset_strides((HV * V, V, 1), USE_INT64_OFFSETS)
+    inverse_strides = offset_strides((HV * BT, BT, 1), USE_INT64_OFFSETS)
+    scalar_strides = offset_strides((HV, 1), USE_INT64_OFFSETS)
     chunk = tl.program_id(0)
     batch_head = tl.program_id(1)
     batch = batch_head // HV
+    if USE_INT64_OFFSETS:
+        chunk = chunk.to(tl.int64)
+        batch = batch.to(tl.int64)
     head = batch_head % HV
     key_head = head // (HV // H)
     row = tl.arange(0, BT)
@@ -367,19 +386,19 @@ def scalar_recompute_w_u_kg_kernel(
         token_mask = row < BT
         valid_tokens = BT
 
-    scalar_offset = ptr_offset((global_token, head), (HV, 1))
+    scalar_offset = ptr_offset((global_token, head), scalar_strides)
     beta_row = tl.load(beta + scalar_offset, mask=token_mask, other=0.0).to(tl.float32)
     gate = tl.load(cumulative_gate + scalar_offset, mask=token_mask, other=0.0).to(tl.float32)
     inverse_tile = tl.load(
-        inverse + ptr_offset((global_token[:, None], head, column[None, :]), (HV * BT, BT, 1)),
+        inverse + ptr_offset((global_token[:, None], head, column[None, :]), inverse_strides),
         mask=token_mask[:, None],
         other=0.0,
     )
 
     for value_block in range(0, V, BV):
         value = value_block + tl.arange(0, BV)
-        v_offset = ptr_offset((global_token[:, None], head, value[None, :]), (v_stride_t, V, 1))
-        output_offset = ptr_offset((global_token[:, None], head, value[None, :]), (HV * V, V, 1))
+        v_offset = ptr_offset((global_token[:, None], head, value[None, :]), v_strides)
+        output_offset = ptr_offset((global_token[:, None], head, value[None, :]), u_strides)
         v_tile = tl.load(
             v + v_offset,
             mask=token_mask[:, None],
@@ -398,14 +417,13 @@ def scalar_recompute_w_u_kg_kernel(
     for key_block in range(0, K, BK):
         feature = key_block + tl.arange(0, BK)
         k_tile = tl.load(
-            k
-            + ptr_offset((global_token[:, None], key_head, feature[None, :]), (k_stride_t, K, 1)),
+            k + ptr_offset((global_token[:, None], key_head, feature[None, :]), k_strides),
             mask=token_mask[:, None],
             other=0.0,
         )
         weighted_k = k_tile * (beta_row * gate_exp)[:, None]
         w_tile = tl.dot(inverse_tile, weighted_k.to(k_tile.dtype))
-        output_offset = ptr_offset((global_token[:, None], head, feature[None, :]), (HV * K, K, 1))
+        output_offset = ptr_offset((global_token[:, None], head, feature[None, :]), w_strides)
         tl.store(w + output_offset, w_tile.to(w.dtype.element_ty), mask=token_mask[:, None])
         tl.store(
             restored_k + output_offset,
@@ -414,10 +432,7 @@ def scalar_recompute_w_u_kg_kernel(
         )
         if STORE_QG:
             q_tile = tl.load(
-                q
-                + ptr_offset(
-                    (global_token[:, None], key_head, feature[None, :]), (q_stride_t, K, 1)
-                ),
+                q + ptr_offset((global_token[:, None], key_head, feature[None, :]), q_strides),
                 mask=token_mask[:, None],
                 other=0.0,
             )
@@ -560,7 +575,8 @@ def _launch_wy_factors(
     if inverse is None:
         # The WY matmul reads the full tile, including the unwritten upper triangular blocks.
         inverse = torch.zeros(batch, tokens, value_heads, 64, dtype=k.dtype, device=k.device)
-        _kkt_solve[grid](
+        launch_addressed(
+            _kkt_solve[grid],
             k=k,
             k_stride_t=k_stride_t,
             g=cumulative_gate,
@@ -584,7 +600,8 @@ def _launch_wy_factors(
     u = torch.empty(v.shape, dtype=v.dtype, device=v.device)
     restored_k = torch.empty_like(w)
     qg = None if q is None else torch.empty_like(w)
-    _recompute_w_u_kg[grid](
+    launch_addressed(
+        _recompute_w_u_kg[grid],
         q=q,
         k=k,
         v=v,

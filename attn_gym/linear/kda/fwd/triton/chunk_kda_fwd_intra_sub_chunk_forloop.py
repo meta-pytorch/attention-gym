@@ -17,7 +17,7 @@ import triton
 import triton.language as tl
 
 from attn_gym._backends.arch import get_device_properties
-from attn_gym._backends.triton.utils import ptr_offset, requires_int64_offsets
+from attn_gym._backends.triton.utils import launch_addressed, ptr_offset
 from attn_gym.linear._delta_rule.triton.chunk_scheduler import (
     RaggedChunkMetadata,
     load_ragged_chunk_count,
@@ -30,21 +30,7 @@ from attn_gym.linear.kda.utils import (
 )
 
 
-@triton.heuristics(
-    {
-        "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
-        "USE_INT64_OFFSETS": lambda args: requires_int64_offsets(
-            args["q"],
-            args["k"],
-            args["g"],
-            args["beta"],
-            args["Aqk"],
-            args["Akk"],
-            args["cu_seqlens"],
-            args["chunk_offsets"],
-        ),
-    }
-)
+@triton.heuristics({"IS_VARLEN": lambda args: args["cu_seqlens"] is not None})
 @triton.jit(
     do_not_specialize=[
         "T",
@@ -89,6 +75,7 @@ def chunk_kda_fwd_kernel_intra_sub_chunk_forloop(
     i_t_start, i_i, i_bh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     if USE_INT64_OFFSETS:
         i_t_start = i_t_start.to(tl.int64)
+        i_i = i_i.to(tl.int64)
         i_bh = i_bh.to(tl.int64)
     i_b, i_h = i_bh // H, i_bh % H
 
@@ -267,7 +254,8 @@ def chunk_kda_fwd_intra_diagonal(
     if grid_chunks == 0:
         return Aqk, Akkd
 
-    chunk_kda_fwd_kernel_intra_sub_chunk_forloop[(grid_chunks, subchunks, batch * heads)](
+    launch_addressed(
+        chunk_kda_fwd_kernel_intra_sub_chunk_forloop[(grid_chunks, subchunks, batch * heads)],
         q=q,
         k=k,
         g=g,

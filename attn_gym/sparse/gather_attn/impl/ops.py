@@ -12,7 +12,7 @@ from torch import Tensor
 
 from attn_gym._backends.autotune import should_autotune
 
-from .routing import uses_grouped_schedule
+from .routing import query_map_offset_dtype, uses_grouped_schedule
 
 torch.library.define(
     "attn_gym::_gather_attn_fwd",
@@ -357,10 +357,13 @@ def _gather_attn_fwd_fake(
         ):
             state = [None, None]
         elif backend == "triton":
+            topk = kv_indices.shape[2]
             state = (
                 [
-                    kv_indices.new_empty((batch, tokens * kv_indices.shape[2]), dtype=torch.int32),
-                    kv_indices.new_empty((batch, sparse_tokens + 1), dtype=torch.int32),
+                    kv_indices.new_empty((batch, tokens * topk), dtype=torch.int32),
+                    kv_indices.new_empty(
+                        (batch, sparse_tokens + 1), dtype=query_map_offset_dtype(tokens, topk)
+                    ),
                 ]
                 if query_rope is None
                 else [None, None]

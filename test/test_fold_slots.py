@@ -8,7 +8,6 @@
 
 import pytest
 import torch
-import triton
 
 from attn_gym.linear._delta_rule.triton.fold_slots import fold_slots_fused, fold_slots_linked
 from attn_gym.linear.context_parallel import (
@@ -110,14 +109,7 @@ def test_linked_fold_rejects_malformed_links(shape, dtype):
         fold_slots_linked(maps, sources, links)
 
 
-def test_linked_fold_reuses_compilation_across_capacities(monkeypatch):
-    compiled = set()
-
-    def record_compile(**kwargs):
-        if kwargs["fn"].name == "fold_slots_linked_kernel":
-            compiled.add(kwargs["key"])
-
-    monkeypatch.setattr(triton.knobs.runtime, "jit_post_compile_hook", record_compile)
+def test_linked_fold_reuses_compilation_across_capacities(triton_compiles):
     generator = torch.Generator(device="cuda").manual_seed(869)
     for slots in (1, 16, 17, 32):
         fragments = [[(i, i + 1) for i in range(rank, slots * 2, 2)] for rank in range(2)]
@@ -125,7 +117,7 @@ def test_linked_fold_reuses_compilation_across_capacities(monkeypatch):
         maps = torch.randn(slots * 2, 3, 48, 16, device="cuda", generator=generator) * 0.02
         actual = fold_slots_linked(maps, routing.predecessors, routing.predecessor_links)
         assert torch.equal(actual, fold_slots_fused(maps, routing.predecessors))
-    assert len(compiled) == 1
+    assert triton_compiles["fold_slots_linked_kernel"] == 1
 
 
 def test_fused_fold_replays_in_a_graph_across_index_changes():

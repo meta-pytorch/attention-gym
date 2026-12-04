@@ -26,8 +26,9 @@ from triton.tools.tensor_descriptor import TensorDescriptor
 from attn_gym._backends.arch import device_runs_sm100_kernels, get_device_properties
 from attn_gym._backends.triton.utils import (
     can_use_tensor_descriptor,
+    launch_addressed,
+    offset_strides,
     ptr_offset,
-    requires_int64_offsets,
 )
 from attn_gym.linear._delta_rule.paged_state import PagedState
 from attn_gym.linear._delta_rule.state_checkpoints import (
@@ -102,13 +103,17 @@ def _run_chunk_delta_h_sequence(
 
     The full ``[K, BV]`` state stays in one FP32 accumulator while complete
     chunks use tensor descriptors and a partial tail uses masked pointers.
-    Descriptor coordinates remain int32; raw-pointer state and tail paths widen
-    when the reachable layout requires int64 offsets.
+    Raw-pointer state and tail paths index at the selected offset width; descriptor
+    coordinates are cast back to int32, each bounded by one descriptor dimension.
     """
+    index_type: tl.constexpr = tl.int64 if USE_INT64_OFFSETS else tl.int32
     i_n, i_h = i_nh // H, i_nh % H
+    i_n, i_v, T = i_n.to(index_type), i_v.to(index_type), T.to(index_type)
+    # Raw pointers index the head at the selected width; descriptors take it as int32.
+    head, i_h = i_h.to(index_type), i_h.to(tl.int32)
     if IS_VARLEN:
         bos, eos, boh = load_ragged_sequence_work(cu_seqlens, chunk_offsets, i_n)
-        bos, eos, boh = bos.to(tl.int32), eos.to(tl.int32), boh.to(tl.int32)
+        bos, eos, boh = bos.to(index_type), eos.to(index_type), boh.to(index_type)
         T = eos - bos
     else:
         bos = i_n * T
@@ -118,6 +123,7 @@ def _run_chunk_delta_h_sequence(
 
     o_k = tl.arange(0, K)
     o_v = i_v * BV + tl.arange(0, BV)
+    value_column = (i_v * BV).to(tl.int32)
 
     i_state, state_active, load_initial = resolve_paged_state(
         i_n,
@@ -128,9 +134,9 @@ def _run_chunk_delta_h_sequence(
     )
     if USE_STATE_INDICES and not state_active:
         for i_t in tl.range(0, NT):
-            chunk = boh + i_t
+            chunk = (boh + i_t).to(tl.int32)
             h_desc.store(
-                [0, chunk, i_h, 0, i_v * BV],
+                [0, chunk, i_h, 0, value_column],
                 tl.reshape(
                     tl.zeros([K, BV], dtype=k.dtype.element_ty),
                     [1, 1, 1, K, BV],
@@ -138,22 +144,18 @@ def _run_chunk_delta_h_sequence(
             )
             o_t = bos + i_t * BT + tl.arange(0, BT)
             m_t = o_t < bos + T
-            if USE_INT64_OFFSETS:
-                o_t = o_t.to(tl.int64)
             tl.store(
-                v_new + ptr_offset((o_t[:, None], i_h, o_v[None, :]), (H * V, V, 1)),
+                v_new + ptr_offset((o_t[:, None], head, o_v[None, :]), (H * V, V, 1)),
                 0.0,
                 mask=m_t[:, None],
             )
         return
-    if not USE_STATE_INDICES and USE_INT64_OFFSETS:
-        i_state = i_state.to(tl.int64)
     if DYNAMIC_STATE_LAYOUT:
-        state_indices_4d = (i_state, i_h, o_v[None, :], o_k[:, None])
-        p_h0 = ptr_offset(state_indices_4d, H0_STRIDES)
-        p_ht = ptr_offset(state_indices_4d, HT_STRIDES)
+        state_indices_4d = (i_state, head, o_v[None, :], o_k[:, None])
+        p_h0 = ptr_offset(state_indices_4d, offset_strides(H0_STRIDES, USE_INT64_OFFSETS))
+        p_ht = ptr_offset(state_indices_4d, offset_strides(HT_STRIDES, USE_INT64_OFFSETS))
     else:
-        p_h0 = i_state * H * V * K + i_h * V * K
+        p_h0 = i_state * H * V * K + head * V * K
         p_h0 += ptr_offset((o_v[None, :], o_k[:, None]), (K, 1))
         p_ht = p_h0
 
@@ -172,26 +174,27 @@ def _run_chunk_delta_h_sequence(
         checkpoint_position, slot = load_checkpoint_target(checkpoints, i_n, T)
 
     for i_t in tl.range(0, NT_full, warp_specialize=WARP_SPECIALIZE, num_stages=NUM_STAGES):
-        chunk = boh + i_t
+        chunk = (boh + i_t).to(tl.int32)
         tok = bos + i_t * BT
+        token = tok.to(tl.int32)
         h_desc.store(
-            [0, chunk, i_h, 0, i_v * BV],
+            [0, chunk, i_h, 0, value_column],
             tl.reshape(b_h.to(k.dtype.element_ty), [1, 1, 1, K, BV]),
         )
-        b_w = tl.reshape(w_desc.load([0, tok, i_h, 0]), [BT, K])
-        b_u = tl.reshape(u_desc.load([0, tok, i_h, i_v * BV]), [BT, BV])
+        b_w = tl.reshape(w_desc.load([0, token, i_h, 0]), [BT, K])
+        b_u = tl.reshape(u_desc.load([0, token, i_h, value_column]), [BT, BV])
         b_vnew = b_u.to(tl.float32) - tl.dot(b_w, b_h.to(k.dtype.element_ty))
         vnew_desc.store(
-            [0, tok, i_h, i_v * BV],
+            [0, token, i_h, value_column],
             tl.reshape(b_vnew.to(k.dtype.element_ty), [1, BT, 1, BV]),
         )
         if SCALAR_GATE:
-            b_decay = tl.load(gk + (tok + BT - 1) * H + i_h)
+            b_decay = tl.load(gk + (tok + BT - 1) * H + head)
             b_h = b_h * exp2(b_decay, FASTMATH)
         else:
-            b_decay = tl.reshape(gk_desc.load([0, tok + BT - 1, i_h, 0]), [K])
+            b_decay = tl.reshape(gk_desc.load([0, token + BT - 1, i_h, 0]), [K])
             b_h = b_h * exp2(b_decay, FASTMATH)[:, None]
-        b_k = tl.reshape(k_desc.load([0, tok, i_h, 0]), [BT, K])
+        b_k = tl.reshape(k_desc.load([0, token, i_h, 0]), [BT, K])
         b_h = tl.dot(tl.permute(b_k, [1, 0]), b_vnew.to(k.dtype.element_ty), acc=b_h)
 
         if checkpoints is not None:  # noqa: SIM102 - optional target needs its constexpr guard
@@ -200,7 +203,7 @@ def _run_chunk_delta_h_sequence(
                 store_checkpoint(
                     checkpoints,
                     slot,
-                    ptr_offset((i_h, o_v[None, :], o_k[:, None]), (V * K, K, 1)),
+                    ptr_offset((head, o_v[None, :], o_k[:, None]), (V * K, K, 1)),
                     b_h,
                     None,
                 )
@@ -208,39 +211,37 @@ def _run_chunk_delta_h_sequence(
     if NT_full < NT:
         # Peeled partial tail chunk: masked pointers keep the loads and the
         # v_new store inside this sequence's tokens.
-        chunk = boh + NT_full
+        chunk = (boh + NT_full).to(tl.int32)
         h_desc.store(
-            [0, chunk, i_h, 0, i_v * BV],
+            [0, chunk, i_h, 0, value_column],
             tl.reshape(b_h.to(k.dtype.element_ty), [1, 1, 1, K, BV]),
         )
         o_t = bos + NT_full * BT + tl.arange(0, BT)
         m_t = o_t < bos + T
-        if USE_INT64_OFFSETS:
-            o_t = o_t.to(tl.int64)
         b_w = tl.load(
-            w + ptr_offset((o_t[:, None], i_h, o_k[None, :]), (H * K, K, 1)),
+            w + ptr_offset((o_t[:, None], head, o_k[None, :]), (H * K, K, 1)),
             mask=m_t[:, None],
             other=0.0,
         )
         b_u = tl.load(
-            u + ptr_offset((o_t[:, None], i_h, o_v[None, :]), (H * V, V, 1)),
+            u + ptr_offset((o_t[:, None], head, o_v[None, :]), (H * V, V, 1)),
             mask=m_t[:, None],
             other=0.0,
         )
         b_vnew = b_u.to(tl.float32) - tl.dot(b_w, b_h.to(k.dtype.element_ty))
         tl.store(
-            v_new + ptr_offset((o_t[:, None], i_h, o_v[None, :]), (H * V, V, 1)),
+            v_new + ptr_offset((o_t[:, None], head, o_v[None, :]), (H * V, V, 1)),
             b_vnew.to(k.dtype.element_ty),
             mask=m_t[:, None],
         )
         if SCALAR_GATE:
-            b_decay = tl.load(gk + (bos + T - 1) * H + i_h)
+            b_decay = tl.load(gk + (bos + T - 1) * H + head)
             b_h = b_h * exp2(b_decay, FASTMATH)
         else:
-            b_decay = tl.reshape(gk_desc.load([0, bos + T - 1, i_h, 0]), [K])
+            b_decay = tl.reshape(gk_desc.load([0, (bos + T - 1).to(tl.int32), i_h, 0]), [K])
             b_h = b_h * exp2(b_decay, FASTMATH)[:, None]
         b_k = tl.load(
-            k + ptr_offset((o_t[:, None], i_h, o_k[None, :]), (H * K, K, 1)),
+            k + ptr_offset((o_t[:, None], head, o_k[None, :]), (H * K, K, 1)),
             mask=m_t[:, None],
             other=0.0,
         )
@@ -393,9 +394,11 @@ def chunk_delta_h_persistent_kernel(
     worker = tl.program_id(0)
     num_workers = tl.num_programs(0)
     i_v = tl.program_id(1)
-    sequence_extent = load_ragged_sequence_extent(cu_seqlens, NUM_SEQUENCES)
+    # Sequence-head task counts can pass INT32_MAX with small tensors (many empty sequences).
+    index_type: tl.constexpr = tl.int64 if USE_INT64_OFFSETS else tl.int32
+    sequence_extent = load_ragged_sequence_extent(cu_seqlens, NUM_SEQUENCES).to(index_type)
     active_tasks = sequence_extent * H
-    task_end = NUM_SEQUENCES * H if STORE_FINAL_STATE else active_tasks
+    task_end = NUM_SEQUENCES.to(index_type) * H if STORE_FINAL_STATE else active_tasks
     for i_nh in tl.range(num_workers + worker, task_end, num_workers):
         _run_chunk_delta_h_sequence(
             k_desc,
@@ -447,6 +450,7 @@ _BLOCK_VALUE_DIM = 64
 _MIN_PERSISTENT_SEQUENCES = 32
 _MIN_PERSISTENT_HEADS = 8
 _AUTO_PERSISTENT_MAX_AVERAGE_TOKENS = _CHUNK_SIZE
+_INT32_MAX = 2**31 - 1
 
 
 def _persistent_sequence_workers(
@@ -568,16 +572,6 @@ def _delta_h_launch(
         "STORE_FINAL_STATE": final_state is not None,
         "USE_STATE_INDICES": state_indices is not None,
         "USE_HAS_INITIAL_STATE": has_initial_state is not None,
-        "USE_INT64_OFFSETS": requires_int64_offsets(
-            k,
-            w,
-            u,
-            gk,
-            v_new,
-            h,
-            initial_state,
-            final_state,
-        ),
         "SCALAR_GATE": scalar_gate,
         "FASTMATH": fastmath,
         "enable_reflect_ftz": fastmath,
@@ -599,7 +593,8 @@ def _delta_h_launch(
         # Keep one machine-sized wave on the primary schedule, then stride persistent
         # workers over the remaining work. Blackwell warp-specializes the first launch;
         # Hopper uses ordinary pipelining.
-        chunk_delta_h_kernel[(sequence_workers, value_tiles)](
+        launch_addressed(
+            chunk_delta_h_kernel[(sequence_workers, value_tiles)],
             *kernel_args,
             **kernel_options,
             IS_VARLEN=True,
@@ -608,13 +603,16 @@ def _delta_h_launch(
             "WARP_SPECIALIZE": False,
             "NUM_STAGES": 2,
         }
-        chunk_delta_h_persistent_kernel[(sequence_workers, value_tiles)](
+        launch_addressed(
+            chunk_delta_h_persistent_kernel[(sequence_workers, value_tiles)],
             *kernel_args,
             **persistent_options,
             NUM_SEQUENCES=state_batch,
+            int64_offsets=state_batch * heads > _INT32_MAX,
         )
     else:
-        chunk_delta_h_kernel[(state_batch * heads, value_tiles)](
+        launch_addressed(
+            chunk_delta_h_kernel[(state_batch * heads, value_tiles)],
             *kernel_args,
             **kernel_options,
             IS_VARLEN=cu_seqlens is not None,

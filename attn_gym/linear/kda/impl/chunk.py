@@ -30,6 +30,7 @@ from attn_gym.linear.kda.fwd.triton.chunk_delta_h import (
 )
 from attn_gym.linear.kda.fwd.triton.chunk_gla_fwd_o import chunk_gla_fwd_o_gk
 from attn_gym.linear.kda.fwd.triton.recompute_w_u import recompute_w_u_fwd_triton
+from attn_gym.linear.kda.validation import validate_output_chunk_grid
 from attn_gym.linear.types import StateCheckpoints
 
 # TODO: Revisit model-approved chunk sizes: this is a major performance lever,
@@ -416,6 +417,9 @@ def _chunk_kda_fwd_ragged_paged_cuda(
         q, v, state_cache, cu_seqlens, state_indices, has_initial_state
     )
     metadata = RaggedChunkMetadata.from_offsets(cu_seqlens, chunk_offsets, q.shape[1], _CHUNK_SIZE)
+    request = ScheduleRequest(schedule)
+    # Reject the output grid before the recurrence advances the caller's state pool.
+    validate_output_chunk_grid(metadata.capacity, request)
     output, _state, _aqk, _akk = _chunk_kda_fwd(
         q,
         k,
@@ -427,7 +431,7 @@ def _chunk_kda_fwd_ragged_paged_cuda(
         scale=_HEAD_DIM**-0.5,
         output_final_state=False,
         autotune=autotune,
-        schedule=ScheduleRequest(schedule),
+        schedule=request,
         fastmath=True,
         state_checkpoints=state_checkpoints_from_op_args(
             checkpoint_states, checkpoint_positions, checkpoint_slots

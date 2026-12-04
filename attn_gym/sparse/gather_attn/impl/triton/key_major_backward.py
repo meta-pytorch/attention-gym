@@ -11,7 +11,10 @@ import torch
 import triton
 import triton.language as tl
 
-from attn_gym._backends.triton.utils import offset_strides, ptr_offset
+from attn_gym._backends.triton.utils import launch_addressed, offset_strides, ptr_offset
+
+from ..routing import query_map_offset_dtype
+from .primitives import SELECTION_BLOCK
 
 
 @triton.jit
@@ -126,7 +129,7 @@ def _tile_map_pairs(
     query_tile = key >> (TILE.bit_length() - 1)
     tl.store(
         pair_queries_ptr + pair,
-        (query_tile & ((1 << QUERY_BITS) - 1)).to(tl.int32),
+        query_tile & ((1 << QUERY_BITS) - 1),
         mask=starts,
     )
     tl.store(
@@ -148,6 +151,31 @@ def _tile_map_pairs(
     )
 
 
+# The largest input torch.cumsum's CUDA scan handles in one piece; see _flat_cumsum.
+_SCAN_SLICE = 2**30
+
+
+def _flat_cumsum(values: torch.Tensor, dtype: torch.dtype, dim: int = 0) -> torch.Tensor:
+    """Inclusive prefix sum along ``dim``, with flat scans cut into ``_SCAN_SLICE`` slices.
+
+    ``torch.cumsum`` scans flat when ``dim`` holds every element: a 1-D tensor, or one batch
+    row. Past 2**30 elements it splits that CUDA scan, and the tail pieces read the element
+    after the input's last: an illegal address when the input ends its mapping
+    (pytorch/pytorch#208126). Slices stay on the unsplit path; each one after the first adds
+    the total before it. Other shapes take torch's row-wise kernels, which do not split.
+    """
+    if values.numel() <= _SCAN_SLICE or values.numel() != values.shape[dim]:
+        return torch.cumsum(values, dim=dim, dtype=dtype)
+    flat = values.reshape(-1)
+    result = torch.empty(flat.shape, device=flat.device, dtype=dtype)
+    for start in range(0, flat.numel(), _SCAN_SLICE):
+        piece = result[start : start + _SCAN_SLICE]
+        torch.cumsum(flat[start : start + _SCAN_SLICE], dim=0, dtype=dtype, out=piece)
+        if start:
+            piece += result[start - 1]
+    return result.view(values.shape)
+
+
 def _build_sorted_tile_query_map(
     selected_rows: torch.Tensor,
     counts: torch.Tensor,
@@ -164,22 +192,23 @@ def _build_sorted_tile_query_map(
     mask selects key ``t * tile + j``, and a key selected ``n`` times by one query appears in
     ``n`` pairs.
 
-    The map has a fixed capacity, every top-k slot (``seq_len * topk``) padded to a nonzero
-    multiple of 16, so building it reads nothing back to the host and an eager run and a CUDA
-    graph capture take the same path. The selections are packed before the sort; unused slots
-    carry the sort sentinel and sort after every tile.
+    Capacity is derived from the input shapes: building the map reads nothing back to the
+    host, including during CUDA graph capture. For packed sort keys the capacity is padded
+    to a nonzero multiple of 16. Unused slots carry a sentinel and sort after every tile.
     """
     # Pair masks hold one int32 bit per key of a tile, and the sort keys pack the key's
     # position in its tile into log2(tile) bits.
     assert tile <= 32 and tile & (tile - 1) == 0, tile
     batch, seq_len, topk = selected_rows.shape
     device = selected_rows.device
-    offsets = counts.cumsum(dim=1) - counts
     # Triton specializes integer arguments that are 1 or divisible by 16; a nonzero multiple of
     # 16 keeps every shape on the same compiled map kernels.
     entries = max(1, triton.cdiv(seq_len * topk, 16)) * 16
     num_tiles = triton.cdiv(sparse_seq_len, tile)
     query_bits = max(1, (seq_len - 1).bit_length())
+    offset_dtype = query_map_offset_dtype(seq_len, topk)
+    # int64 as torch promotes: the map kernels stay on one offsets type.
+    offsets = _flat_cumsum(counts, torch.int64, dim=1) - counts
     # int32 encoded keys halve the sort when they fit.
     narrow = (num_tiles * tile) << query_bits < 2**31 - 1
     sentinel = 2**31 - 1 if narrow else 2**63 - 1
@@ -196,7 +225,7 @@ def _build_sorted_tile_query_map(
         query_bits,
         TOPK=topk,
         TILE=tile,
-        BLOCK=256,
+        BLOCK=SELECTION_BLOCK,
     )
     grid = (triton.cdiv(entries, 1024), batch)
     sorted_keys = torch.sort(keys, dim=-1).values
@@ -204,8 +233,8 @@ def _build_sorted_tile_query_map(
     starts = torch.empty((batch, entries), device=device, dtype=torch.int32)
     _tile_map_starts[grid](sorted_keys, starts, entries, TILE=tile, SENTINEL=sentinel, BLOCK=1024)
     # One flat scan: a batched last-dim cumsum takes a much slower row-wise kernel.
-    pair_ends_dtype = torch.int32 if batch * entries < 2**31 else torch.int64
-    pair_ends = torch.cumsum(starts.view(-1), dim=0, dtype=pair_ends_dtype)
+    pair_ends_dtype = torch.int32 if batch * seq_len * topk < 2**31 else torch.int64
+    pair_ends = _flat_cumsum(starts.view(-1), pair_ends_dtype)
     del starts
     pair_queries = torch.empty((batch, entries), device=device, dtype=torch.int32)
     # One int32 bit per key of a tile.
@@ -224,17 +253,9 @@ def _build_sorted_tile_query_map(
         SENTINEL=sentinel,
         BLOCK=1024,
     )
-    tile_offsets = torch.searchsorted(
-        pair_tiles,
-        torch.arange(num_tiles + 1, device=device, dtype=torch.int32)
-        .expand(batch, -1)
-        .contiguous(),
-    )
-    return (
-        pair_queries,
-        pair_masks,
-        tile_offsets.to(torch.int32 if entries < 2**31 else torch.int64),
-    )
+    boundaries = torch.arange(num_tiles + 1, device=device, dtype=torch.int32)
+    tile_offsets = torch.searchsorted(pair_tiles, boundaries.expand(batch, -1).contiguous())
+    return pair_queries, pair_masks, tile_offsets.to(offset_dtype)
 
 
 @triton.jit
@@ -292,9 +313,12 @@ def _query_tile_prefix(
     total_ptr,
     tile_totals_ptr,
     S,
+    USE_INT64_OFFSETS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     """Exclusive query offsets within each key tile, ordered without a global sort."""
+    if USE_INT64_OFFSETS:
+        S = S.to(tl.int64)
     tile_row = tl.program_id(0).to(tl.int64)
     total = tl.full((), 0, query_offsets_ptr.dtype.element_ty)
     if tl.load(total_ptr) > 0:
@@ -373,7 +397,7 @@ def _query_tile_pairs(
             destination = ptr_offset(
                 (batch, tile_start.to(tl.int64) + query_start + pair - first_pair), (ENTRIES, 1)
             )
-            tl.store(pair_queries_ptr + destination, query.to(tl.int32), mask=ends)
+            tl.store(pair_queries_ptr + destination, query, mask=ends)
             tl.store(pair_masks_ptr + destination, bits.to(tl.int32), mask=ends)
 
 
@@ -394,7 +418,7 @@ def _build_prefix_tile_query_map(selected_rows, counts, sparse_seq_len, tile):
     device = selected_rows.device
     num_tiles = triton.cdiv(sparse_seq_len, tile)
     entries = max(1, triton.cdiv(seq_len * topk, 16)) * 16
-    offset_dtype = torch.int32 if entries < 2**31 else torch.int64
+    offset_dtype = query_map_offset_dtype(seq_len, topk)
     total = counts.sum()
     sorted_rows = torch.empty(selected_rows.shape, device=device, dtype=torch.int32)
     query_offsets = torch.empty((batch, num_tiles, seq_len), device=device, dtype=offset_dtype)
@@ -418,8 +442,16 @@ def _build_prefix_tile_query_map(selected_rows, counts, sparse_seq_len, tile):
         HIST_BINS=bins,
         num_warps=4,
     )
-    _query_tile_prefix[(batch * num_tiles,)](
-        query_offsets, total, tile_totals, seq_len, BLOCK=1024, num_warps=4
+    block = 1024
+    launch_addressed(
+        _query_tile_prefix[(batch * num_tiles,)],
+        query_offsets,
+        total,
+        tile_totals,
+        seq_len,
+        int64_offsets=seq_len + block - 1 >= 2**31,
+        BLOCK=block,
+        num_warps=4,
     )
     _query_tile_offsets[(batch,)](tile_totals, tile_offsets, num_tiles, BLOCK=bins, num_warps=4)
     _query_tile_pairs[(batch * seq_len,)](
@@ -461,10 +493,10 @@ def build_tile_query_map(
 
 @triton.jit
 def _gather_attn_bwd_dsparse_kv_grouped(
-    query_desc,
+    query_rows,
     sparse_kv_ptr,
     sparse_v_ptr,
-    grad_output_desc,
+    grad_output_rows,
     lse_ptr,
     delta_ptr,
     pair_queries_ptr,
@@ -499,9 +531,9 @@ def _gather_attn_bwd_dsparse_kv_grouped(
 
     Rows enumerate (pair, query head of this KV head's group); their query and output-gradient
     rows are TMA-gathered from (batch * heads * seq_len, D) views. dK and dV are accumulated
-    transposed, (D, TILE), so all four products run as head-dimension-major MMAs. With
-    V_IS_K the key and value gradients add into one dKV. ADD_DENSE adds the dense tiles'
-    FP32 contributions (``_gather_attn_bwd_dsparse_kv_dense``) before rounding.
+    transposed, (D, TILE), so all four products run as head-dimension-major MMAs. With V_IS_K
+    the key and value gradients add into one dKV. ADD_DENSE adds the dense tiles' FP32
+    contributions (``_gather_attn_bwd_dsparse_kv_dense``) before rounding.
     """
     SPARSE_KV_STRIDES = offset_strides(SPARSE_KV_STRIDES, USE_INT64_OFFSETS)
     LSE_STRIDES = offset_strides(LSE_STRIDES, USE_INT64_OFFSETS)
@@ -515,6 +547,11 @@ def _gather_attn_bwd_dsparse_kv_grouped(
     tile = tl.program_id(0)
     kv_head = tl.program_id(1)
     batch = tl.program_id(2)
+    if USE_INT64_OFFSETS:
+        # Program ids are int32: widen them before they scale into keys, heads, and rows.
+        tile = tile.to(tl.int64)
+        kv_head = kv_head.to(tl.int64)
+        batch = batch.to(tl.int64)
     GROUP: tl.constexpr = H // KV_HEADS
 
     offsets_n = tl.arange(0, TILE)
@@ -552,12 +589,11 @@ def _gather_attn_bwd_dsparse_kv_grouped(
         key_bits = tl.load(pair_masks_ptr + pair_offsets, mask=row_mask, other=0)
         selected = ((key_bits[:, None] >> offsets_n[None, :]) & 1) != 0
 
+        flat_rows = (batch * H + head) * S + query_position
         # Masked rows gather past the last row, which TMA zero-fills.
-        gather_rows = tl.where(
-            row_mask, ((batch * H + head) * S + query_position).to(tl.int32), 2**31 - 1
-        )
-        query = query_desc.gather(gather_rows, 0)
-        grad_output = grad_output_desc.gather(gather_rows, 0)
+        gather_rows = tl.where(row_mask, flat_rows.to(tl.int32), 2**31 - 1)
+        query = query_rows.gather(gather_rows, 0)
+        grad_output = grad_output_rows.gather(gather_rows, 0)
         statistic_offsets = ptr_offset((batch, head, query_position), LSE_STRIDES)
         lse = tl.load(lse_ptr + statistic_offsets, mask=row_mask, other=0.0)
         delta = tl.load(delta_ptr + statistic_offsets, mask=row_mask, other=0.0)

@@ -13,7 +13,7 @@ import triton
 import triton.language as tl
 from torch._subclasses.fake_tensor import FakeTensor
 
-from attn_gym._backends.triton.utils import ptr_offset, requires_int64_offsets
+from attn_gym._backends.triton.utils import launch_addressed, ptr_offset
 from attn_gym.linear._delta_rule.triton.chunk_scheduler import (
     RaggedChunkMetadata,
     load_ragged_chunk_count,
@@ -501,7 +501,8 @@ def chunk_kda_fwd_k3b_triton(
     beta_view, output_view = beta[0], aqk[0]
     cu_seqlens = None if metadata is None else metadata.cu_seqlens
     chunk_offsets = None if metadata is None else metadata.chunk_offsets
-    chunk_kda_fwd_k3_triton_kernel[(capacity, heads)](
+    launch_addressed(
+        chunk_kda_fwd_k3_triton_kernel[(capacity, heads)],
         q_view,
         k_view,
         gate_view,
@@ -527,16 +528,6 @@ def chunk_kda_fwd_k3b_triton(
         BT=_CHUNK_SIZE,
         BC=_SUBCHUNK_SIZE,
         BK=32,
-        USE_INT64_OFFSETS=requires_int64_offsets(
-            q_view,
-            k_view,
-            gate_view,
-            beta_view,
-            output_view,
-            akk_od,
-            cu_seqlens,
-            chunk_offsets,
-        ),
         FASTMATH=fastmath,
         enable_reflect_ftz=fastmath,
         num_warps=4,

@@ -463,7 +463,7 @@ def test_paged_opcheck_and_wide_equivalence(permuted, monkeypatch):
     torch.library.opcheck(decode_with_lse_op, paged_decode_op_args(inputs), OPTIONS)
     # The raw operator handles arbitrary table strides; the public API requires unit inner stride.
     inputs["kv"] = PagedKV(kv.key_cache, kv.value_cache, kv.block_table.contiguous())
-    monkeypatch.setattr(utils, "requires_int64_offsets", lambda *args: True)
+    monkeypatch.setattr(utils, "force_int64_offsets", True)
     actual, aa = paged_sparse_decode(
         **inputs, kernel_options=OPTIONS, return_aux=AuxRequest(lse=True)
     )

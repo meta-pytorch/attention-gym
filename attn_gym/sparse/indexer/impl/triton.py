@@ -16,8 +16,9 @@ from triton.tools.tensor_descriptor import TensorDescriptor
 from attn_gym._backends.triton.utils import (
     _document_ids,
     can_use_tensor_descriptors,
+    launch_addressed,
+    offset_strides,
     ptr_offset,
-    requires_int64_offsets,
 )
 
 # Measured shared memory is (2 * BN + BH) * BD * elem_size: Triton double-buffers the TMA key
@@ -49,8 +50,8 @@ def _index_kernel(
     BD: tl.constexpr,
     BN: tl.constexpr,
     KEEP: tl.constexpr,
-    USE_INT64_OFFSETS: tl.constexpr,
     PACKED: tl.constexpr,
+    USE_INT64_OFFSETS: tl.constexpr,
 ):
     """Stream TMA key tiles through tensor cores and a register-resident Top-K."""
     batch = tl.program_id(1)
@@ -77,9 +78,8 @@ def _index_kernel(
         return
 
     heads = tl.arange(0, BH)
-    if USE_INT64_OFFSETS:
-        heads = heads.to(tl.int64)
-    weights = tl.load(W + ptr_offset((batch, query, heads), (WB, WT, WH)), heads < H, 0).to(
+    w_strides = offset_strides((WB, WT, WH), USE_INT64_OFFSETS)
+    weights = tl.load(W + ptr_offset((batch, query, heads), w_strides), heads < H, 0).to(
         tl.float32
     )
     # TMA coordinates are int32; the descriptor handles wide byte strides.
@@ -140,8 +140,8 @@ def launch(
     # Only calls that build Q/K descriptors need their layout to be TMA-encodable.
     if not can_use_tensor_descriptors(q, k):
         raise ValueError(
-            "TMA requires 16-byte-aligned Q/K bases, a contiguous last dimension, and "
-            "16-byte outer strides below 2**40 bytes."
+            "TMA requires 16-byte-aligned Q/K bases, sizes below 2**31, "
+            "a contiguous last dimension, and 16-byte outer strides below 2**40 bytes."
         )
     bh = max(16, triton.next_power_of_2(heads))
     bd = max(16, triton.next_power_of_2(dim))
@@ -153,7 +153,8 @@ def launch(
     with torch.cuda.device(q.device):
         q_desc = TensorDescriptor.from_tensor(q, [1, 1, bh, bd])
         k_desc = TensorDescriptor.from_tensor(k, [1, bn, bd])
-        _index_kernel[(tokens, batch)](
+        launch_addressed(
+            _index_kernel[(tokens, batch)],
             q_desc,
             k_desc,
             weights,
@@ -173,7 +174,6 @@ def launch(
             bd,
             bn,
             keep,
-            requires_int64_offsets(q, k, weights, output, cu_seqlens, cu_seqlens_k),
             cu_seqlens is not None,
             num_warps=8,
             num_stages=1,
@@ -192,8 +192,8 @@ def _candidate_bounds_kernel(
     tokens,
     CAUSAL: tl.constexpr,
     RATIO: tl.constexpr,
-    USE_INT64_OFFSETS: tl.constexpr,
     BLOCK: tl.constexpr,
+    USE_INT64_OFFSETS: tl.constexpr,
 ):
     block = tl.program_id(0)
     if USE_INT64_OFFSETS:
@@ -221,7 +221,8 @@ def prepare_candidate_bounds(
     if tokens == 0:
         return bounds
     with torch.cuda.device(cu_seqlens.device):
-        _candidate_bounds_kernel[(triton.cdiv(tokens, 256),)](
+        launch_addressed(
+            _candidate_bounds_kernel[(triton.cdiv(tokens, 256),)],
             cu_seqlens,
             cu_seqlens_k,
             bounds,
@@ -229,7 +230,6 @@ def prepare_candidate_bounds(
             tokens,
             causal,
             compress_ratio,
-            requires_int64_offsets(cu_seqlens, cu_seqlens_k, bounds),
             256,
             num_warps=4,
         )

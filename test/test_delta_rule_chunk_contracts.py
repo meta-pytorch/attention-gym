@@ -11,6 +11,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 
 from attn_gym._backends.arch import cuda_runs_sm100_kernels
 from attn_gym.linear._delta_rule import chunk_ops, chunk_schedule
+from attn_gym.linear._delta_rule.span import prepare_span
 
 
 def test_chunk_ops_preserve_registered_graph_targets() -> None:
@@ -34,6 +35,12 @@ def test_shared_gate_scan_fake_preserves_compact_output(reverse: bool, packed: b
         assert output.device == values.device
         assert output.is_contiguous()
         assert output is not values
+
+
+def test_dense_partial_tail_must_fit_packed_boundary() -> None:
+    q = torch.empty(1, 2**31 + 1, 1, 1, device="meta")
+    with pytest.raises(ValueError, match="dense token count must fit int32"):
+        prepare_span(q, q, q, q[..., 0], cu_seqlens=None, scale=1.0)
 
 
 @pytest.mark.parametrize("tokens", [0, 65, 256])

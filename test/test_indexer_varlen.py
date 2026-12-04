@@ -343,9 +343,9 @@ def test_packed_int64_addressing(backend, monkeypatch):
 
         monkeypatch.setattr(cute, "requires_int64_abi", lambda *args: True)
     else:
-        from attn_gym.sparse.indexer.impl import triton
+        from attn_gym._backends.triton import utils
 
-        monkeypatch.setattr(triton, "requires_int64_offsets", lambda *args: True)
+        monkeypatch.setattr(utils, "force_int64_offsets", True)
     actual = _call(backend, inputs, 3, 4)
     torch.testing.assert_close(actual.sort().values, expected.sort().values)
 

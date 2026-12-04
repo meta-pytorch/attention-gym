@@ -439,6 +439,37 @@ def test_paged_chunk_raw_operator_registration(state_dtype: torch.dtype):
     )
 
 
+def test_paged_chunk_grid_limit_rejects_before_advancing_state():
+    """A rejected call must leave the cache as it was, so the caller can retry it."""
+    q, k, v, gate, beta, _state = make_inputs(tokens=64, key_heads=1, value_heads=2)
+    cu_seqlens = torch.tensor([0, 64], device="cuda", dtype=torch.int32)
+    metadata = prepare_ragged_chunk_metadata(cu_seqlens, q.shape[1], 64)
+    cumulative = _plain_gate_scan_op(
+        gate.unsqueeze(-1), cu_seqlens, metadata.chunk_offsets, False
+    ).squeeze(-1)
+    state_cache = torch.randn(2, 2, 128, 128, device="cuda")
+    expected = state_cache.clone()
+    state_indices = torch.tensor([1], device="cuda", dtype=torch.int32)
+
+    with pytest.raises(ValueError, match="grid-y limit"):
+        chunk_fwd_packed_paged_op(
+            q,
+            k,
+            v,
+            cumulative,
+            beta,
+            state_cache,
+            state_indices,
+            None,
+            cu_seqlens,
+            metadata.chunk_offsets,
+            65536,
+            128**-0.5,
+            False,
+        )
+    assert torch.equal(state_cache, expected)
+
+
 @pytest.mark.parametrize("head_dim", [64, 128])
 @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
 def test_paged_chunk_matches_gather_scatter(state_dtype: torch.dtype, head_dim: int):
@@ -926,6 +957,42 @@ def test_eager_backward_uses_registered_operator(has_initial_state: bool, state_
             assert_matches_low_precision_reference(actual, golden, reference, name)
 
 
+@pytest.mark.parametrize("packed", [False, True])
+def test_offset_width_specializations_match(monkeypatch, packed: bool):
+    """Dense and packed forward/backward produce the same bits at either address width."""
+    *inputs, cu_seqlens = make_gdn_test_inputs(
+        [61, 69] if packed else 128,
+        key_heads=1,
+        value_heads=2,
+        key_dim=128,
+        value_dim=128,
+        seed=29,
+        state_scale=1.0,
+        sigmoid_beta=True,
+    )
+    v = inputs[2]
+    cotangent = torch.randn_like(v)
+
+    def run() -> tuple[torch.Tensor, ...]:
+        leaves = tuple(tensor.detach().clone().requires_grad_() for tensor in inputs)
+        output, final_state = chunk_gdn(
+            *leaves,
+            cu_seqlens=cu_seqlens,
+            output_final_state=True,
+            kernel_options={"autotune": False},
+        )
+        loss = (output * cotangent).sum() + final_state.square().sum()
+        return output, final_state, *torch.autograd.grad(loss, leaves)
+
+    width_flag = "attn_gym._backends.triton.utils.force_int64_offsets"
+    monkeypatch.setattr(width_flag, False)
+    narrow = run()
+    monkeypatch.setattr(width_flag, True)
+    wide = run()
+    for expected, actual in zip(narrow, wide, strict=True):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize(("batch", "tokens"), [(1, 65), (2, 129)])
 def test_fp16_no_initial_state_final_state_gradients(batch: int, tokens: int):
     """Preserve small FP32 state cotangents across a partial FP16 chunk."""
@@ -999,16 +1066,6 @@ def test_state_gate_term_contracts_in_fp32(dtype: torch.dtype):
         actual, expected, low_precision, "dgate", source_dtype=dtype
     )
     assert_relative_rms_within(actual, expected, "dgate", max_eps=0.05, source_dtype=dtype)
-
-
-def test_int64_layouts_fail_before_kernel_launch(monkeypatch):
-    """Reject wide layouts until every new Triton kernel has an i64 specialization."""
-    import attn_gym.linear.gdn.impl.chunk as chunk_impl
-
-    monkeypatch.setattr(chunk_impl, "requires_int64_offsets", lambda *args: True)
-    inputs = make_inputs(tokens=64)
-    with pytest.raises(ValueError, match="int64 tensor offsets"):
-        chunk_gdn(*inputs[:5], impl="fused")
 
 
 @pytest.mark.parametrize("op", [chunk_bwd_op, chunk_bwd_with_state_grad_op])

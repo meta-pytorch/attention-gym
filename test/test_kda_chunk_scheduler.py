@@ -166,6 +166,13 @@ def test_ragged_chunk_scheduler_matches_cpu_oracle(lengths):
     _assert_work_matches(decode_ragged_chunk_work(metadata), expected)
 
 
+def test_chunk_offsets_at_largest_packed_boundary():
+    tokens = torch.iinfo(torch.int32).max
+    boundaries = torch.tensor([0, tokens], dtype=torch.int32, device="cuda")
+    metadata = prepare_ragged_chunk_metadata(boundaries, tokens, 64)
+    assert metadata.chunk_offsets.tolist() == [0, (tokens + 63) // 64]
+
+
 @pytest.mark.parametrize("chunk_size", [16, 32, 64])
 def test_ragged_chunk_scheduler_preserves_chunk_size(chunk_size):
     lengths = [chunk_size + 1, chunk_size - 1]

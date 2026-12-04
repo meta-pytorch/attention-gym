@@ -34,10 +34,10 @@ def test_select_all_blocks_for_one_request(deterministic_algorithms):
 @pytest.mark.parametrize("heads,dim", [(1, 7), (4, 128), (17, 48)])
 @pytest.mark.parametrize("wide", [False, True])
 def test_positions_layouts_and_wide_offsets(monkeypatch, heads, dim, wide):
-    from attn_gym.sparse.indexer.impl import paged_triton
+    from attn_gym._backends.triton import utils
 
     if wide:
-        monkeypatch.setattr(paged_triton, "requires_int64_offsets", lambda *args: True)
+        monkeypatch.setattr(utils, "force_int64_offsets", True)
     args = make_paged_indexer_test_inputs(heads=heads, head_dim=dim, permuted=True)
     positions = torch.tensor([2**31 - 1, -1, 3, 11, 23, 511], device="cuda", dtype=torch.int32)
     actual = paged_lightning_indexer(*args, topk=3, query_positions=positions)
@@ -73,13 +73,13 @@ def test_graph_replay_observes_metadata(
     backend, wide, page_size, monkeypatch, deterministic_algorithms
 ):
     from attn_gym._backends.cute import utils as cute_utils
-    from attn_gym.sparse.indexer.impl import paged_triton
+    from attn_gym._backends.triton import utils
 
     if wide:
         if backend == "cute":
             monkeypatch.setattr(cute_utils, "requires_int64_abi", lambda *args: True)
         else:
-            monkeypatch.setattr(paged_triton, "requires_int64_offsets", lambda *args: True)
+            monkeypatch.setattr(utils, "force_int64_offsets", True)
     args = list(
         make_paged_indexer_test_inputs((2, 1), (4 * 33024, 4 * 32768), tail=1, page_size=page_size)
     )

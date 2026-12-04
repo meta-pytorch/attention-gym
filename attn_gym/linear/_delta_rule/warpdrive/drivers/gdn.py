@@ -23,11 +23,11 @@ from ..bundles.gdn_chain_backward import build_chain_backward, run_chain_backwar
 from ..bundles.gdn_chain_forward import build_chain_forward, run_chain_forward
 from ..bundles.gdn_warmup_backward import build_warmup_backward, run_warmup_backward
 from ..bundles.gdn_warmup_forward import build_warmup_forward, run_warmup_forward
-from ..common import GDN_B_T, WORK_ITEM_FIELDS, chunk_series_rows
+from ..common import GDN_B_T, chunk_series_rows
 from ..contract import STATE_DTYPES, validate_state_series
 from ..piece_chain import chain_rows_per_cta
 from .plan import BackwardPlan as _BackwardPlan
-from .plan import ChainCost, chain_buffers, int32, split_scratch, tma_slots
+from .plan import ChainCost, chain_buffers, int32, split_scratch, tma_slots, work_item_table
 from .plan import ForwardPlan as _ForwardPlan
 
 B_T = GDN_B_T
@@ -195,7 +195,7 @@ def gdn_forward(
         split, tokens, num_seqs, heads_out, plan.num_sm, n_tiles, B_T, device
     )
     state_out = initial_state if paged else final_state
-    work_items = torch.empty(rows, WORK_ITEM_FIELDS, dtype=torch.int32, device=device)
+    work_items = work_item_table(rows, device)
     work_count = _work_count(device)
     scheduler = int32(2, device)
     compiled, facts = build_warmup_forward(
@@ -404,7 +404,7 @@ def gdn_backward(
         ideal, rows, item_scratch, chunk_scratch = split_scratch(
             split, tokens, num_seqs, heads_out, plan.num_sm, num_seqs * heads_out, B_T, device
         )
-        work_items = empty(rows, WORK_ITEM_FIELDS)
+        work_items = work_item_table(rows, device)
         work_count = _work_count(device)
         scheduler_recompute = schedulers[:2]
         compiled, facts = build_warmup_backward(
