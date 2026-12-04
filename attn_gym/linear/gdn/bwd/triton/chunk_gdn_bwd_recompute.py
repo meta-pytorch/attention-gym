@@ -91,69 +91,46 @@ def chunk_gdn_recompute_aqk_kernel(
     )
 
 
-def chunk_gdn_recompute_aqk_dense(
+def chunk_gdn_recompute_aqk(
     q: torch.Tensor,
     k: torch.Tensor,
     cumulative_gate: torch.Tensor,
     scale: float,
+    metadata: RaggedChunkMetadata | None,
 ) -> torch.Tensor:
-    """Run dense B=1 BT64 Aqk recomputation for the reused delta-H backward."""
-    batch, tokens, key_heads, key_dim = q.shape
-    heads = cumulative_gate.shape[2]
-    if batch != 1 or tokens % 64 or key_dim not in (64, 128) or k.shape != q.shape:
-        raise ValueError(
-            "dense fused chunk GDN Aqk recompute requires B=1, BT64, and K in {64, 128}"
-        )
-    aqk = torch.empty(batch, tokens, heads, 64, dtype=q.dtype, device=q.device)
-    chunk_gdn_recompute_aqk_kernel[(tokens // 64, heads)](
-        q,
-        k,
-        q.stride(1),
-        k.stride(1),
-        cumulative_gate,
-        aqk,
-        None,
-        None,
-        scale,
-        tokens,
-        0,
-        H=heads,
-        G=heads // key_heads,
-        K=key_dim,
-        BT=64,
-        BK=32,
-        num_warps=8,
-        num_stages=2,
-    )
-    return aqk
-
-
-def chunk_gdn_recompute_aqk_packed(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    cumulative_gate: torch.Tensor,
-    scale: float,
-    metadata: RaggedChunkMetadata,
-) -> torch.Tensor:
-    """Run fixed-capacity packed Aqk recomputation for reused delta-H backward."""
-    metadata.validate_chunk_size(64)
+    """Recompute dense or packed BT64 Aqk for staged reverse summaries."""
+    if metadata is not None:
+        metadata.validate_chunk_size(64)
     batch, tokens, key_heads, key_dim = q.shape
     heads = cumulative_gate.shape[2]
     if batch != 1 or key_dim not in (64, 128) or k.shape != q.shape:
-        raise ValueError("packed fused chunk GDN Aqk recompute requires B=1 and K in {64, 128}")
+        raise ValueError(
+            "fused chunk GDN Aqk recompute requires B=1, matching Q/K, and K in {64, 128}"
+        )
+    if metadata is None:
+        if tokens % 64:
+            raise ValueError("dense fused chunk GDN Aqk recompute requires complete BT64 chunks")
+        chunks = tokens // 64
+        cu_seqlens = chunk_offsets = None
+        num_sequences = 0
+    else:
+        chunks = metadata.capacity
+        cu_seqlens, chunk_offsets = metadata.cu_seqlens, metadata.chunk_offsets
+        num_sequences = cu_seqlens.shape[0] - 1
+
     aqk = torch.empty(batch, tokens, heads, 64, dtype=q.dtype, device=q.device)
-    chunk_gdn_recompute_aqk_kernel[(metadata.capacity, heads)](
+    chunk_gdn_recompute_aqk_kernel[(chunks, heads)](
         q,
         k,
         q.stride(1),
         k.stride(1),
         cumulative_gate,
         aqk,
-        metadata.cu_seqlens,
-        metadata.chunk_offsets,
+        cu_seqlens,
+        chunk_offsets,
         scale,
         tokens,
-        metadata.cu_seqlens.shape[0] - 1,
+        num_sequences,
         H=heads,
         G=heads // key_heads,
         K=key_dim,
@@ -165,4 +142,4 @@ def chunk_gdn_recompute_aqk_packed(
     return aqk
 
 
-__all__ = ["chunk_gdn_recompute_aqk_dense", "chunk_gdn_recompute_aqk_packed"]
+__all__ = ["chunk_gdn_recompute_aqk"]

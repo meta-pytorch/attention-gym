@@ -406,7 +406,13 @@ def launch(
         from ..validation import validate_precision
 
         validate_precision(
-            query, key_cache, weights, q_scale, k_scale, batch_invariant=batch_invariant
+            query,
+            key_cache,
+            weights,
+            q_scale,
+            k_scale,
+            paged=True,
+            batch_invariant=batch_invariant,
         )
         if backend != "cute" or capability not in ((10, 0), (10, 3)):
             raise ValueError(

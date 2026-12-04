@@ -191,7 +191,7 @@ def test_shared_body_compiles_one_body(requires_blackwell, tmp_path):
         compile_toy(op)
         text = op.describe()
         assert all(f"cons[{j}]" in text for j in range(K))
-        users = op._ws_named_users
+        users = op._ws_results.named_users
         assert [users[f"ex[{j}]"]["sync"] for j in range(K)] == [[f"cons[{j}]"] for j in range(K)]
         ring = make_fake_compact_tensor(Int32, (EPOCHS,), assumed_align=4)
         local = make_fake_compact_tensor(Int32, (K * THREADS, 4), assumed_align=4)

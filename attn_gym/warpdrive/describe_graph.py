@@ -28,6 +28,7 @@ from attn_gym.warpdrive.describe import (
     raw_barrier_details,
 )
 from attn_gym.warpdrive.scheduling import scheduler_role
+from attn_gym.warpdrive.tma import TmaReport
 
 FORMATS = ("mermaid", "dot")
 
@@ -249,23 +250,22 @@ def _channel_facts(kernel, name: str, ch) -> tuple[str, ...]:
     scope = channel_scope(ch, cluster)
     if scope:
         lines.append(", ".join(scope))
-    lines += [f"override {o}" for o in _overrides(ch, cluster)]
-    report = kernel._ws_tma.get(name)
+    lines += [f"override {row}" for row in _overrides(ch, cluster)]
+    report = kernel._ws_results.tma.get(name)
     if report is not None:
         lines.append(f"tma {_tma_verdict(report)}")
-    verdict = kernel._ws_ownership.get(name)
+    verdict = kernel._ws_results.ownership.get(name)
     if verdict is not None:
         lines.append(f"epochs {verdict}")
     return tuple(lines)
 
 
-def _tma_verdict(report) -> str:
+def _tma_verdict(report: TmaReport) -> str:
     """Summarize TMA status; full ``describe()`` retains copy sites and reasons."""
-    if report.unverified:
-        return "unverified"
-    if report.copies:
-        return "verified" + ("; some barriers opted out" if report.opted_out else "")
-    return report.status()
+    verdict = report.verdict
+    if verdict == "verified" and report.opted_out:
+        return "verified; some barriers opted out"
+    return verdict if verdict in ("verified", "unverified") else report.status()
 
 
 def _slot(slot: int | None) -> tuple[str, ...]:
@@ -273,10 +273,10 @@ def _slot(slot: int | None) -> tuple[str, ...]:
 
 
 def _hubs(kernel, graph: Graph, roles: dict) -> None:
-    traced = kernel._ws_traced
+    results = kernel._ws_results
     outside = None  # the "kernel code" node, added for the first native caller outside roles
     named = kernel._ws_named_bars
-    if named and not traced:  # no users to join yet: list them in one node
+    if named and not results.ready:  # no users to join yet: list them in one node
         lines = [
             f"{name} id {nb._allocated_id()} · {nb.threads} threads" for name, nb in named.items()
         ]
@@ -286,7 +286,7 @@ def _hubs(kernel, graph: Graph, roles: dict) -> None:
         named = {}
     for name, nb in named.items():
         lines = [name, f"named barrier id {nb._allocated_id()} · {nb.threads} threads"]
-        users = kernel._ws_named_users.get(name, {})
+        users = results.named_users.get(name, {})
         if not any(users.get(op) for op in ("arrive", "sync", "native")):
             lines.append("unused")
         if users.get("unverified"):

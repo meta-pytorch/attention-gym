@@ -30,11 +30,11 @@ def check_moe_step(monkeypatch, runner, weights, caches, token, pos):
     """One megakernel step against the reference forced onto the kernel's experts: logits within
     the bf16 error budget. Unforced, a layer may route differently only at a near-tie: the
     reference's margin between ranks k and k + 1 is within the two router logits' difference."""
-    logits = runner(weights, token, pos, *[c.clone() for c in caches])
+    logits = runner(weights, token, pos, *[c.clone() for c in caches])[0]
     experts = runner.routed_experts()
     metrics = forced_expert_metrics(logits, weights, token, pos, caches, experts)
     assert metrics["passed"], metrics
-    ours = runner.values("router_logits")
+    ours = runner.values("router_logits")[0]
     recorded = []
     original = ref_module.mlp
 
@@ -72,7 +72,7 @@ def test_moe_router_ties_go_to_the_lower_expert(requires_blackwell):
     runner = mk.QwenMegakernel(weights, MAX_LEN)
     caches, token, pos = make_decode_state(weights, 120, MAX_LEN, seed=5)
     ours, theirs, exact = ([c.clone() for c in caches] for _ in range(3))
-    logits = runner(weights, token, pos, *ours)
+    logits = runner(weights, token, pos, *ours)[0]
     expected = torch.arange(SMALL_MOE.experts_per_token, device="cuda")
     assert (runner.routed_experts() == expected).all()
     ref = decode_step_ref(weights, token, pos, *theirs)
@@ -110,7 +110,7 @@ def test_moe_routing_in_the_kernel(requires_blackwell, normalized, engine):
         for _ in "kv"
     ])  # fmt: skip
     torch.cuda.synchronize()
-    act = runner.values("act").view(config.num_layers, k, config.moe_intermediate_size)
+    act = runner.values("act")[0].view(config.num_layers, k, config.moe_intermediate_size)
     for layer in range(config.num_layers):
         probs = F.softmax(logits[layer], dim=-1)
         ranked = probs.sort(descending=True, stable=True)

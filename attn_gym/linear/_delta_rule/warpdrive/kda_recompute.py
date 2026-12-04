@@ -26,7 +26,7 @@ upstream, an item with ``write_start > 0`` stores no row for its own first chunk
 tables give such items a warmup, ``compute_start < write_start``). The state starts from ``state_in[batch, head]`` when ``use_initial_state`` and ``compute_start == 0``,
 else from zero (a split item's warmup); with no initial state chunk 0's checkpoint is zero. The
 work table and the zeroed scheduler counter come from the caller (``work_tables`` in the
-launch bundles, ``kda_prefill.uncut_work_items`` standalone). CTA ``b`` starts at item ``b``;
+launch bundles, ``kda_common.uncut_work`` standalone). CTA ``b`` starts at item ``b``;
 the load warp claims the next item after issuing an item's loads and broadcasts it to every role.
 
 K/V/gate rows past a sequence end load as zeros (``ragged.RaggedTma``), as from
@@ -92,14 +92,24 @@ from attn_gym.warpdrive import (
 )
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_strided_tensor
 from attn_gym.warpdrive.compat import LayoutEnum
-from attn_gym.warpdrive.thread_sync import tcgen05_after_thread_sync
 
-from .contract import tma_divisibility
-from .kda_common import (
-    B_T,
+from .common import (
+    BATCH,
+    BATCH_END,
+    BATCH_START,
+    COMPUTE_START,
     CUTE_DTYPES,
+    HEAD,
     TORCH_NAMES,
     WORK_ITEM_FIELDS,
+    WRITE_END,
+    WRITE_START,
+    chunk_row,
+    chunk_series_rows,
+)
+from .common import KDA_B_T as B_T
+from .contract import tma_divisibility
+from .kda_common import (
     OperandDtypes,
     as_f32,
     beta_residual,
@@ -107,33 +117,37 @@ from .kda_common import (
     check_operand_dtypes,
     decay_fragment_offsets,
     decay_stage_addresses,
+    decay_tile,
+    gate_fragment,
+    gate_offset,
     invert_solve,
-    ldg_v4,
-    lds_16_f32,
     lds_f32,
     lds_v4,
-    lds_v4_f32,
+    load_gate_prefix,
     load_rows,
     load_state,
-    mask_pair,
+    load_v,
     mma_decay_16x16,
+    next_tile,
     opaque_i32,
     operand_dtypes,
+    pair_token,
     precision_suffix,
     raw_beta_release,
-    row_halves,
+    raw_beta_wait,
     solve_mma,
     solve_mma_desc,
     solve_tile_bytes,
     solve_tile_desc,
     solve_type,
     spin_wait,
-    store_solve_operand,
+    stage_u16,
+    stage_y,
+    store_gate_prefix,
     store_solve_tile,
     sts_f32,
     sts_tf32x8,
     swz32,
-    swz128,
     umma_commit,
     warp_arrive,
 )
@@ -142,8 +156,10 @@ from .ptx import (
     f16x2_to_f32,
     fmul2,
     fp32_to_fp16,
-    ldmatrix,
+    ld_global_v,
+    ld_shared_f32,
     st_shared_v4,
+    swizzle_xor_128b,
     tmem_ld,
     tmem_st,
 )
@@ -160,7 +176,6 @@ from .umma import SWIZZLE_128B, MmaDesc, desc_opaque, instr_desc, mma_ts_op, sme
 
 CG0_WARPS = [range(4), range(4, 8)]  # two round-robin compute-group-0 instances
 CG0_REGS = 160
-LOG2_E = 1.4426950408889634
 RAW_STAGES = 6  # upstream's checkpoint build trims the raw ring to 6 stages for the staging rows
 SCHED_STAGES = 8
 DECAY_STAGES = 2
@@ -179,21 +194,6 @@ CKPT_STAGES = 2
 #   SACC_L / SACC_R (2 stages)  left / right state update committed; CG0 / CG1 read the state.
 SIN_L, SIN_R, KS, U, YIN, UIN, SACC_L, SACC_R = 0, 1, 2, 3, 4, 5, 6, 8
 TSTATE_COUNTS = (4, 4, 1, 1, 4, 8, 1, 1, 1, 1)
-
-
-@cute.jit
-def _raw_beta_wait(raw, beta, n, fence: cutlass.Constexpr[bool] = True):
-    """CG1's waits on chunk ``n``'s ``raw`` and ``beta`` stages, driven by one shared counter
-    (the upstream raw_index): both are ``RAW_STAGES``-stage rings CG1 consumes once per chunk, in
-    order; then ``tcgen05.fence::after_thread_sync`` as after a managed wait in a TMEM role
-    (``fence=False`` omits it, ``AFTER_FENCE_COVERED``). Returns the stage."""
-    stage = n % RAW_STAGES
-    phase = (n // RAW_STAGES) & 1
-    cute.arch.mbarrier_wait(raw.full_barrier(stage), phase)
-    cute.arch.mbarrier_wait(beta.full_barrier(stage), phase)
-    if cutlass.const_expr(fence):
-        tcgen05_after_thread_sync()
-    return stage
 
 
 @dataclass(frozen=True)
@@ -401,25 +401,16 @@ class KdaRecompute(WarpSpecialized):
         """``(batch, head, write_start, write_end, compute_start, batch_start, seqlen)`` of work
         row ``tile``."""
         row = params.work_items
-        start = row[tile, 6]
+        start = row[tile, BATCH_START]
         return (
-            row[tile, 0],
-            row[tile, 1],
-            row[tile, 2],
-            row[tile, 3],
-            row[tile, 4],
+            row[tile, BATCH],
+            row[tile, HEAD],
+            row[tile, WRITE_START],
+            row[tile, WRITE_END],
+            row[tile, COMPUTE_START],
             start,
-            row[tile, 7] - start,
+            row[tile, BATCH_END] - start,
         )
-
-    @cute.jit
-    def next_tile(self, sched, skip_fence=None):
-        """The next tile of the item list; ``skip_fence`` as for the consume (its reason is
-        ``AFTER_FENCE_COVERED``/``BEFORE_FENCE_COVERED``)."""
-        reason = BEFORE_FENCE_COVERED if skip_fence == "before" else AFTER_FENCE_COVERED
-        with sched.consume(skip_fence=skip_fence, reason=reason) as h:
-            tile = h.data[0]
-        return sched, tile
 
     @cute.jit
     def first_stored(self, write_start, compute_start):
@@ -444,7 +435,7 @@ class KdaRecompute(WarpSpecialized):
         """Byte offset of checkpoint ``(row, dk..dk + 7)`` in staging ``stage``: d_v x 64 boxes
         of 128-byte swizzled rows, one per 64 key columns (the TMA store's boxes)."""
         idx = stage * (self.d_k * self.d_v) + (dk // 64) * (self.d_v * 64) + row * 64
-        return 2 * (idx + swz128(row, dk % 64))
+        return 2 * (idx + swizzle_xor_128b(row, dk % 64))
 
     # ---- load (warp 14): beta one chunk ahead, K/Gate/V TMA, next item -------------------
 
@@ -591,14 +582,17 @@ class KdaRecompute(WarpSpecialized):
         segment = channel // 32
         seg_base = segment * (B_T * 32)
         col = channel - segment * 32
-        prefix_offsets = [opaque_i32(seg_base + swz128(j ^ segment, col, 4)) for j in range(8)]
+        prefix_offsets = [
+            opaque_i32(seg_base + swizzle_xor_128b(j ^ segment, col, 4)) for j in range(8)
+        ]
         if cutlass.const_expr(self.gate == "fp32"):
-            gate_offsets = [opaque_i32(seg_base + swz128(j, col, 4)) for j in range(8)]
+            gate_offsets = [opaque_i32(seg_base + swizzle_xor_128b(j, col, 4)) for j in range(8)]
         else:
             raw_seg = channel // 64
             raw_col = channel - raw_seg * 64
             gate_offsets = [
-                opaque_i32(raw_seg * (B_T * 64) + swz128(j, raw_col, 2)) for j in range(8)
+                opaque_i32(raw_seg * (B_T * 64) + swizzle_xor_128b(j, raw_col, 2))
+                for j in range(8)
             ]
         decay_row = warp * 4 + lane // 8
         lane_in_row = lane - (lane // 8) * 8
@@ -655,7 +649,7 @@ class KdaRecompute(WarpSpecialized):
                 if write_end > first:
                     rows_before += write_end - first
                 cum_base += n_local
-                sched, tile = self.next_tile(sched, skip_fence="before")
+                sched, tile = next_tile(sched, skip_fence="before")
             work.advance()
         return raw, kk, restore, sched, work
 
@@ -690,57 +684,21 @@ class KdaRecompute(WarpSpecialized):
         io = self.io_dtype
         d_k = self.d_k
         dk_halves = d_k // 64
-        channel_rows = d_k // 4
-        store_rows = B_T * channel_rows // 32
-        store_row_base = (lane // channel_rows) * store_rows
         rh = raw.wait(skip_fence="both", reason=BOTH_FENCES_COVERED)
         rh.access("K", read=True, by="threads")
         rh.access("Gate", read=True, by="threads")
         g_stage_bytes = d_k * B_T * (self.gate_dtype.width // 8)
         s_gate = params.s_g + rh.index * g_stage_bytes
         # ---- gate prefix scan (log2 domain), exp2 -------------------------------------------
-        g = cute.make_rmem_tensor((B_T,), Float32)
-        for row in cutlass.range_constexpr(B_T):
-            if cutlass.const_expr(self.gate == "fp32"):
-                raw_g = lds_f32(s_gate + 4 * (gate_offsets[row % 8] + row * 32))
-            else:
-                raw_g = lds_16_f32(
-                    s_gate + 2 * (gate_offsets[row % 8] + row * 64), self.gate_dtype
-                )
-            g[row] = raw_g * Float32(LOG2_E)
-        if cutlass.const_expr(self.gate == "fp32"):
-            # The exp2(g) stores below go in place over this raw gate stage, into slots that
-            # only this warp read: the warp sync orders every lane's reads before them.
-            cute.arch.sync_warp()
-        ragged = chunk_start + B_T > seqlen
-        if ragged:  # padded rows carry no decay
-            for row in cutlass.range_constexpr(B_T):
-                g[row] = Float32(0.0) if chunk_start + row >= seqlen else g[row]
-        acc = Float32(0.0)
-        for pair in cutlass.range_constexpr(B_T // 2):
-            g0 = g[2 * pair]
-            g1 = g[2 * pair + 1]
-            p0, pair_sum = cute.arch.add_packed_f32x2((acc, g0), (g0, g1))
-            p1 = acc + pair_sum
-            g[2 * pair] = p0
-            g[2 * pair + 1] = p1
-            acc = p1
-        for row in cutlass.range_constexpr(B_T):
-            g[row] = cute.math.exp2(g[row], fastmath=self.fastmath)
+        g, ragged = load_gate_prefix(
+            s_gate, gate_offsets, chunk_start, seqlen, self.gate_dtype, self.fastmath
+        )
         ex_stage = c % self.ex_stages  # == rh.index for an fp32 gate
         if cutlass.const_expr(self.gate == "fp32"):
             s_ex = s_gate  # in place over this raw gate stage
         else:
             s_ex = params.s_ex + ex_stage * (d_k * B_T * 4)
-        for row_off in cutlass.range_constexpr(store_rows):
-            if cutlass.const_expr(channel_rows < 32):
-                row = store_row_base + row_off
-                value = g[row_off + B_T // 2] if lane >= channel_rows else g[row_off]
-                idx = seg_base + swz128(row ^ segment, row * 32 + col, 4)
-            else:
-                value = g[row_off]
-                idx = prefix_offsets[row_off % 8] + row_off * 32
-            sts_f32(s_ex + 4 * idx, value)
+        store_gate_prefix(s_ex, g, lane, segment, seg_base, col, prefix_offsets, d_k)
         barrier.sync(aligned=True, skip_fence="both", reason=BOTH_FENCES_COVERED)
         warp_arrive(self.barrier_ptr("exchange") + ex_stage, fence=False)
 
@@ -761,49 +719,12 @@ class KdaRecompute(WarpSpecialized):
             raw_k += [lo, hi]
         exp_g = []
         for half in cutlass.range_constexpr(dk_halves):
-            dim_base = half * 64 + lane_in_row * 8
-            for grp in cutlass.range_constexpr(2):
-                f_dim = dim_base + grp * 4
-                f_seg = f_dim // 32
-                idx = (
-                    f_seg * (B_T * 32)
-                    + decay_row * 32
-                    + swz128(decay_row ^ f_seg, f_dim - f_seg * 32, 4)
-                )
-                exp_g += lds_v4_f32(s_ex + 4 * idx)
+            exp_g += gate_fragment(s_ex, decay_row, half * 64 + lane_in_row * 8)
 
         # ---- K decay / K inv / K restore ---------------------------------------------------
-        kd_pack = []
-        ki_pack = []
-        kr_pack = []
-        kd32 = []  # fp32 K_decay / K_inv for the tf32 tiles (tf32 decay products)
-        ki32 = []
-        for half in cutlass.range_constexpr(dk_halves):
-            dim_base = half * 64 + lane_in_row * 8
-            exp_last = []
-            for grp in cutlass.range_constexpr(2):
-                f_dim = dim_base + grp * 4
-                f_seg = f_dim // 32
-                idx = (
-                    f_seg * (B_T * 32)
-                    + (B_T - 1) * 32
-                    + swz128((B_T - 1) ^ f_seg, f_dim - f_seg * 32, 4)
-                )
-                exp_last += lds_v4_f32(s_ex + 4 * idx)
-            for p in cutlass.range_constexpr(4):
-                r0 = half * 8 + 2 * p
-                kd0, kd1 = fmul2(raw_k[r0], raw_k[r0 + 1], exp_g[r0], exp_g[r0 + 1])
-                kd_pack.append(fp32_to_fp16(kd0, kd1, dtype=io))
-                inv0 = cute.math.rcp(exp_g[r0], approx=True, ftz=self.fastmath)
-                inv1 = cute.math.rcp(exp_g[r0 + 1], approx=True, ftz=self.fastmath)
-                ki0, ki1 = fmul2(raw_k[r0], raw_k[r0 + 1], inv0, inv1)
-                if cutlass.const_expr(self.tf32_decay):
-                    kd32 += [kd0, kd1]
-                    ki32 += [ki0, ki1]
-                else:
-                    ki_pack.append(fp32_to_fp16(ki0, ki1, dtype=io))
-                kr0, kr1 = fmul2(ki0, ki1, exp_last[2 * p], exp_last[2 * p + 1])
-                kr_pack.append(fp32_to_fp16(kr0, kr1, dtype=io))
+        kd_pack, ki_pack, kr_pack, kd32, ki32 = decay_tile(
+            raw_k, exp_g, s_ex, lane_in_row, io, self.tf32_decay, self.fastmath
+        )
         kh = kk.acquire(skip_fence="both", reason=BOTH_FENCES_COVERED)
         kh.access("Kdecay", write=True, by="threads")
         if cutlass.const_expr(self.tf32_decay):
@@ -856,9 +777,7 @@ class KdaRecompute(WarpSpecialized):
                 scaled = []
                 for grp in cutlass.range_constexpr(8):
                     dim = b * 32 + grp * 4
-                    seg = dim // 32
-                    idx = seg * (B_T * 32) + (B_T - 1) * 32 + swz128((B_T - 1) ^ seg, dim % 32, 4)
-                    f = lds_v4_f32(s_ex + 4 * idx)
+                    f = ld_shared_f32(s_ex + gate_offset(B_T - 1, dim), 4)
                     for t in cutlass.range_constexpr(2):
                         s0, s1 = fmul2(
                             blocks[b][grp * 4 + 2 * t],
@@ -926,7 +845,7 @@ class KdaRecompute(WarpSpecialized):
         n_ks = Int32(0)
         n_u = Int32(0)
         n_upd = Int32(0)
-        n_raw = Int32(0)  # chunks consumed from raw and beta (see _raw_beta_wait)
+        n_raw = Int32(0)  # chunks consumed from raw and beta (see raw_beta_wait)
         while work.valid:
             unit, _, _ = work.item
             total = params.work_count[0]
@@ -978,7 +897,7 @@ class KdaRecompute(WarpSpecialized):
                         # The last update; the next item's fenced waits precede its TMEM accesses.
                         spin_wait(tstate + SACC_R + (n_upd & 1), (n_upd >> 1) & 1, fence=False)
                     n_upd += 1
-                sched, tile = self.next_tile(sched)
+                sched, tile = next_tile(sched)
             work.advance()
         return raw, beta, exchange, ckpt, sched, work
 
@@ -1003,7 +922,7 @@ class KdaRecompute(WarpSpecialized):
     ):
         """An item's first chunk: the seed of both state halves (or zeros) and the chunk-0
         checkpoint row, Y (carrying the seeded state), U."""
-        lane, lane_base, cols, _lo, _hi, _vd, _rv = geo
+        lane, lane_base, cols, ov_lo, ov_hi, _vd, _rv = geo
         io = self.io_dtype
         # Without an initial state no seed loads TMEM before the next fenced wait.
         skip = None if self.use_initial_state else "after"
@@ -1023,12 +942,12 @@ class KdaRecompute(WarpSpecialized):
             if write_start == 0:
                 ckpt = self.zero_row(params, ckpt, geo)
         chunk_start = compute_start * B_T
-        stage = _raw_beta_wait(raw, beta, n_raw)
-        v_lo, v_hi = self.load_v(params, stage, geo, chunk_start, seqlen)
+        stage = raw_beta_wait(raw, beta, n_raw, RAW_STAGES)
+        v_lo, v_hi = load_v(params.s_v, stage, ov_lo, ov_hi, lane, chunk_start, seqlen, self.d_v)
         s_beta = params.s_beta + stage * (B_T * 4)
         betas = []
         for r in cutlass.range_constexpr(4):
-            token0 = ((r // 2) * 4 + (lane & 3)) * 2
+            token0 = pair_token(lane, r)
             betas.append((lds_f32(s_beta + 4 * token0), lds_f32(s_beta + 4 * token0 + 4)))
         y_lo = [Float32(0.0)] * 8
         y_hi = [Float32(0.0)] * 8
@@ -1039,24 +958,24 @@ class KdaRecompute(WarpSpecialized):
             ks_lo = tmem_ld("16x256b", 2, lane_base + cols["ks"])
             for r in cutlass.range_constexpr(4):
                 y_lo[2 * r], y_lo[2 * r + 1] = beta_residual(
-                    v_lo[r], *betas[r], ks_lo[2 * r], ks_lo[2 * r + 1], io, True
+                    v_lo[r], *betas[r], ks_lo[2 * r], ks_lo[2 * r + 1], io
                 )
             if cutlass.const_expr(self.d_v == 128):
                 ks_hi = tmem_ld("16x256b", 2, lane_base + (16 << 16) + cols["ks"])
                 for r in cutlass.range_constexpr(4):
                     y_hi[2 * r], y_hi[2 * r + 1] = beta_residual(
-                        v_hi[r], *betas[r], ks_hi[2 * r], ks_hi[2 * r + 1], io, True
+                        v_hi[r], *betas[r], ks_hi[2 * r], ks_hi[2 * r + 1], io
                     )
         else:
             for r in cutlass.range_constexpr(4):
-                y_lo[2 * r], y_lo[2 * r + 1] = beta_residual(
-                    v_lo[r], *betas[r], None, None, io, False
-                )
+                y_lo[2 * r], y_lo[2 * r + 1] = beta_residual(v_lo[r], *betas[r], None, None, io)
                 if cutlass.const_expr(self.d_v == 128):
                     y_hi[2 * r], y_hi[2 * r + 1] = beta_residual(
-                        v_hi[r], *betas[r], None, None, io, False
+                        v_hi[r], *betas[r], None, None, io
                     )
-        self.stage_y(tstate, geo, y_lo, y_hi)
+        stage_y(
+            lane_base + cols["yin"], y_lo, y_hi, self.d_v == 128, self.solve_type, tstate + YIN
+        )
         raw_beta_release(raw, beta, stage)
         n_u = self.stage_u(tstate, n_u, geo)
         eh.release(signal=False)  # signal-only channel (see __init__)
@@ -1083,7 +1002,7 @@ class KdaRecompute(WarpSpecialized):
                     quad = params.state_in[
                         batch, head, half * (self.d_k // 8) + q, value_dim, None
                     ]
-                    vals += [as_f32(w) for w in ldg_v4(quad.iterator.toint())]
+                    vals += [as_f32(w) for w in ld_global_v(quad.iterator.toint(), Int32, 4)]
             else:
                 vals = load_state(cute.local_tile(src, (self.d_k // 2,), (half,)))
             vecs = [vals[16 * j : 16 * j + 16] for j in range(half_blocks)]
@@ -1100,9 +1019,7 @@ class KdaRecompute(WarpSpecialized):
                 scaled = []
                 for grp in cutlass.range_constexpr(4):
                     dim = i * 16 + grp * 4
-                    seg = dim // 32
-                    idx = seg * (B_T * 32) + (B_T - 1) * 32 + swz128((B_T - 1) ^ seg, dim % 32, 4)
-                    f = lds_v4_f32(s_ex + 4 * idx)
+                    f = ld_shared_f32(s_ex + gate_offset(B_T - 1, dim), 4)
                     for t in cutlass.range_constexpr(2):
                         s0, s1 = fmul2(
                             vecs[j][grp * 4 + 2 * t],
@@ -1154,46 +1071,12 @@ class KdaRecompute(WarpSpecialized):
         return ckpt
 
     @cute.jit
-    def load_v(self, params, stage, geo, chunk_start, seqlen):
-        """This thread's transposed V pairs (``ldmatrix.trans``), zeroed past the sequence end."""
-        lane, _lb, _c, ov_lo, ov_hi, _vd, _rv = geo
-        s_v = params.s_v + stage * (self.d_v * B_T * 2)
-        v_lo = ldmatrix(s_v + 2 * ov_lo, 4, trans=True)
-        v_hi = [Int32(0)] * 4
-        if cutlass.const_expr(self.d_v == 128):
-            v_hi = ldmatrix(s_v + 2 * ov_hi, 4, trans=True)
-        if chunk_start + B_T > seqlen:
-            valid = seqlen - chunk_start
-            for r in cutlass.range_constexpr(4):
-                token0 = ((r // 2) * 4 + (lane & 3)) * 2
-                v_lo[r] = mask_pair(v_lo[r], token0, valid)
-                v_hi[r] = mask_pair(v_hi[r], token0, valid)
-        return v_lo, v_hi
-
-    @cute.jit
-    def stage_y(self, tstate, geo, y_lo, y_hi):
-        """Store the fp32 Y fragments (``16x256b`` layout) as the Y operand and publish it, as
-        ``KdaPrefill.stage_y`` does."""
-        _l, lane_base, cols, _lo, _hi, _vd, _rv = geo
-        rows = [
-            (lane_base + h + cols["yin"], y)
-            for h, y in zip(row_halves(self.d_v == 128), (y_lo, y_hi))
-        ]
-        store_solve_operand(rows, self.solve_type)
-        cute.arch.fence_view_async_tmem_store()
-        warp_arrive(tstate + YIN)
-
-    @cute.jit
     def stage_u(self, tstate, n_u, geo):
         """Wait for U = T Y and publish its io copy as the state update's operand."""
         _l, lane_base, cols, _lo, _hi, _vd, _rv = geo
         with self.trace_region("u.wait"):
             spin_wait(tstate + U, n_u & 1)
-        vals = tmem_ld("32x32b", B_T, lane_base + cols["u"])
-        words = [fp32_to_fp16(vals[2 * i], vals[2 * i + 1], dtype=self.io_dtype) for i in range(8)]
-        tmem_st("32x32b", lane_base + cols["uin"], words)
-        cute.arch.fence_view_async_tmem_store()
-        warp_arrive(tstate + UIN)
+        stage_u16(lane_base + cols["u"], lane_base + cols["uin"], self.io_dtype, tstate + UIN)
         return n_u + 1
 
     @cute.jit
@@ -1215,11 +1098,11 @@ class KdaRecompute(WarpSpecialized):
         seqlen,
     ):
         """A chunk after the first: right state half (operand, decay, checkpoint), Y, U."""
-        lane, lane_base, cols, _lo, _hi, value_dim, row_valid = geo
+        lane, lane_base, cols, ov_lo, ov_hi, value_dim, row_valid = geo
         io = self.io_dtype
         d_k = self.d_k
         half_blocks = d_k // 32
-        stage = _raw_beta_wait(raw, beta, n_raw, fence=False)
+        stage = raw_beta_wait(raw, beta, n_raw, RAW_STAGES, fence=False)
         with self.trace_region("sacc_r.wait"):
             spin_wait(tstate + SACC_R + (n_upd & 1), (n_upd >> 1) & 1)
         n_upd += 1
@@ -1243,9 +1126,7 @@ class KdaRecompute(WarpSpecialized):
             vals = []
             for grp in cutlass.range_constexpr(4):
                 dim = (half_blocks + j) * 16 + grp * 4
-                seg = dim // 32
-                idx = seg * (B_T * 32) + (B_T - 1) * 32 + swz128((B_T - 1) ^ seg, dim % 32, 4)
-                f = lds_v4_f32(s_ex + 4 * idx)
+                f = ld_shared_f32(s_ex + gate_offset(B_T - 1, dim), 4)
                 for t in cutlass.range_constexpr(2):
                     s0, s1 = fmul2(
                         state[j][grp * 4 + 2 * t],
@@ -1272,7 +1153,7 @@ class KdaRecompute(WarpSpecialized):
                                 packed[j][wg * 4 : wg * 4 + 4],
                             )
         # ---- Y = beta (V - K_decay S), U -------------------------------------------------------
-        v_lo, v_hi = self.load_v(params, stage, geo, chunk_start, seqlen)
+        v_lo, v_hi = load_v(params.s_v, stage, ov_lo, ov_hi, lane, chunk_start, seqlen, self.d_v)
         with self.trace_region("ks.wait"):
             spin_wait(tstate + KS, n_ks & 1)
         n_ks += 1
@@ -1284,15 +1165,17 @@ class KdaRecompute(WarpSpecialized):
         y_lo = []
         y_hi = [Float32(0.0)] * 8
         for r in cutlass.range_constexpr(4):
-            token0 = ((r // 2) * 4 + (lane & 3)) * 2
+            token0 = pair_token(lane, r)
             b0 = lds_f32(s_beta + 4 * token0)
             b1 = lds_f32(s_beta + 4 * token0 + 4)
-            y_lo += beta_residual(v_lo[r], b0, b1, ks_lo[2 * r], ks_lo[2 * r + 1], io, True)
+            y_lo += beta_residual(v_lo[r], b0, b1, ks_lo[2 * r], ks_lo[2 * r + 1], io)
             if cutlass.const_expr(self.d_v == 128):
                 y_hi[2 * r], y_hi[2 * r + 1] = beta_residual(
-                    v_hi[r], b0, b1, ks_hi[2 * r], ks_hi[2 * r + 1], io, True
+                    v_hi[r], b0, b1, ks_hi[2 * r], ks_hi[2 * r + 1], io
                 )
-        self.stage_y(tstate, geo, y_lo, y_hi)
+        stage_y(
+            lane_base + cols["yin"], y_lo, y_hi, self.d_v == 128, self.solve_type, tstate + YIN
+        )
         raw_beta_release(raw, beta, stage)
         n_u = self.stage_u(tstate, n_u, geo)
         eh.release(signal=False)  # signal-only channel (see __init__)
@@ -1358,7 +1241,7 @@ class KdaRecompute(WarpSpecialized):
                         s_t = params.s_tinv + th.index * solve_tile_bytes(solve)
                         store_solve_tile(s_t, t, lane, t_idx, solve)
                     kh.release()
-                sched, tile = self.next_tile(sched)
+                sched, tile = next_tile(sched)
             work.advance()
         return kk, beta, tinv, sched, work
 
@@ -1382,11 +1265,11 @@ class KdaRecompute(WarpSpecialized):
                 batch, head, write_start, write_end, compute_start, start, _len = self.item(
                     params, tile
                 )
-                first_row = start // B_T + batch
+                first_row = chunk_row(start, batch, 0, B_T)
                 first = self.first_stored(write_start, compute_start)
                 for chunk in cutlass.range(first, write_end, 1, unroll=1):
                     ckpt = self.store_row(params, ckpt, head, first_row + chunk)
-                sched, tile = self.next_tile(sched)
+                sched, tile = next_tile(sched)
             work.advance()
         bulk_wait_group(0)
         return ckpt, sched, work
@@ -1533,7 +1416,7 @@ class KdaRecompute(WarpSpecialized):
                     umma_commit(qh.empty_barrier, elect)
                     umma_commit(tstate + SACC_R + (cum & 1), elect)
                     cum += 1
-                sched, tile = self.next_tile(sched)
+                sched, tile = next_tile(sched)
             work.advance()
         return kk, restore, tinv, sched, work
 
@@ -1711,7 +1594,7 @@ class KdaRecompute(WarpSpecialized):
 
 def checkpoint_rows(tokens: int, num_sequences: int) -> int:
     """Rows the closed-form checkpoint map ``cu[b] // 16 + b + c`` can address."""
-    return max(tokens // B_T + num_sequences, 1)
+    return max(chunk_series_rows(tokens, num_sequences, B_T), 1)
 
 
 @jit_cache
@@ -1765,7 +1648,7 @@ def kda_recompute(
 ) -> None:
     """Fill ``checkpoints [rows, H, d_v, d_k]`` for packed ``k [T, HK, d_k]``, ``v [T, HV, d_v]``,
     natural-log channel gate ``[T, H, d_k]``, beta ``[T, H]`` and an int32 work table (see the
-    module docstring; ``kda_prefill.uncut_work_items`` builds the uncut one). ``scheduler``
+    module docstring; ``kda_common.uncut_work`` builds the uncut one). ``scheduler``
     (int32, zeroed) is allocated when omitted. ``intra_chunk_dtypes`` is the forward's public
     option (``operand_dtypes``)."""
     if k.dtype not in (torch.float16, torch.bfloat16) or v.dtype != k.dtype:

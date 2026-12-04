@@ -33,7 +33,13 @@ os.environ.setdefault("FLASH_ATTENTION_SM100_BACKEND", "swapab")
 from flash_attn.cute import interface
 
 from attn_gym.warpdrive.examples import fa4_decode_swapab
-from attn_gym.warpdrive.examples.bench_support import provenance, replay_timed, settle
+from attn_gym.warpdrive.examples.bench_support import (
+    capture,
+    graph_rounds,
+    provenance,
+    replay_timed,
+    settle,
+)
 from attn_gym.warpdrive.examples.fa4_decode_swapab import (
     decode_partials,
     fa4_decode,
@@ -91,15 +97,6 @@ def reference(q, k, v, used):
         s = torch.einsum("hd,thd->ht", q[i, 0].float(), kk) / math.sqrt(q.shape[-1])
         outs.append(torch.einsum("ht,thd->hd", torch.softmax(s, -1), vv))
     return torch.stack(outs)[:, None]
-
-
-def graph_of(fn):
-    fn()
-    torch.cuda.synchronize()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        fn()
-    return graph
 
 
 def decode_kernel(kernels, needle):
@@ -208,9 +205,9 @@ def main():
                 **port,
             ),
         }
-        graphs = {name: graph_of(call) for name, call in calls.items()}
-        settle(graphs.values(), seconds=3.0)
+        graphs = {name: capture(call, 1) for name, call in calls.items()}
         if args.profile:
+            settle((c.graph for c in graphs.values()), seconds=3.0)
             launch_order = []
             torch.cuda.cudart().cudaProfilerStart()
             try:
@@ -240,11 +237,9 @@ def main():
             )
             continue
         rounds = {"fa4": [], "port": []}
-        for round_index in range(args.rounds):
-            order = ("fa4", "port") if round_index % 2 == 0 else ("port", "fa4")
-            for variant in order:
-                graph_us, kernels_us = replay_timed(graphs[variant], args.reps, warmup=10)
-                rounds[variant].append({"graph_us": graph_us, "kernels_us": kernels_us})
+        for _, variant, captured in graph_rounds(graphs, args.rounds):
+            graph_us, kernels_us = replay_timed(captured.graph, args.reps, warmup=10)
+            rounds[variant].append({"graph_us": graph_us, "kernels_us": kernels_us})
         dec_fa4, dec_port = (
             statistics.median(
                 statistics.median(decode_kernel(r["kernels_us"], needle)) for r in rounds[name]

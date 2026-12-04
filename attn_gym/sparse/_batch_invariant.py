@@ -417,7 +417,7 @@ def gather_forward(
     sparse_rope=None,
     local_rope=None,
 ):
-    if query_rope is not None and query_rope.shape[-1]:
+    if query_rope is not None:
         from .gather_attn.impl.triton.forward import ROPE_REQUIREMENTS
         from .gather_attn.impl.triton.primitives import can_use_shared_kv_schedule
 
@@ -507,41 +507,27 @@ def _paged_rows(
 
 def paged_forward(
     query,
-    key,
-    value,
-    table,
+    kv,
     indices,
     cu_q,
     used,
     topk_length,
-    window_key,
-    window_value,
-    window_table,
+    window_kv,
     sink,
     index_block_size,
     window,
     scale,
     *,
+    shared_window,
     return_lse,
 ):
-    if query.dtype not in (torch.float16, torch.bfloat16):
-        raise ValueError(
-            f"The fused paged_sparse_decode needs float16 or bfloat16 inputs, got {query.dtype}."
-        )
-    for name, dim in (("head_dim", query.shape[-1]), ("head_dim_v", value.shape[-1])):
-        if dim < 16 or dim & (dim - 1):
-            raise ValueError(
-                f"The fused paged_sparse_decode needs {name} to be a power of two of at least "
-                f"16, got {dim}; use impl='reference'."
-            )
+    key, value, table = kv
+    window_key, window_value, window_table = window_kv
     tokens, heads, _ = query.shape
     out = query.new_empty(tokens, heads, value.shape[-1])
     lse = query.new_empty((tokens, heads), dtype=torch.float32) if return_lse else None
     if tokens == 0 or used.numel() == 0:
         return out, lse
-    shared = window_key is None
-    if shared:
-        window_key, window_value, window_table = key, value, table
     capacity = table.shape[1] * key.shape[1]
     window_capacity = window_table.shape[1] * window_key.shape[1]
     expanded_width = indices.shape[1] * index_block_size
@@ -572,7 +558,7 @@ def paged_forward(
         indices.stride(0),
         INDEX_BLOCK=index_block_size,
         WINDOW=window,
-        SHARED=shared,
+        SHARED=shared_window,
         num_warps=4,
     )
     _launch(

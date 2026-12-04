@@ -175,7 +175,7 @@ via `smem_plan`, tracing); it does not require inventing producer and consumer r
 operations it does not manage (`cp.async`, `mma.sync`, raw barriers) stay raw inside the role.
 See [kernels without warp specialization](docs/warpdrive/writing-kernels.md#kernels-without-warp-specialization)
 and load the `authoring-warpdrive` skill. A few older kernels (the work-table and chain-table
-builders, short convolution, top-k) predate this rule.
+builders, short convolution) predate this rule.
 
 Compile every CuTeDSL kernel through a module-level function decorated with `@jit_cache` from
 `attn_gym.warpdrive.cache`; see [`docs/warpdrive/cache.md`](docs/warpdrive/cache.md) for the

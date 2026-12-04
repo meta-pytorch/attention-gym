@@ -197,11 +197,12 @@ def test_traced_diagnostics_are_quiet(kernel):
         warnings.simplefilter("always")
         compile_fa4_bwd(op)
     assert [str(w.message) for w in caught if "warpdrive" in str(w.message)] == []
+    reports = op._ws_results.tma
     for channel in ("lse", "dpsum"):
-        assert op._ws_tma[channel].status().startswith("verified cp.async.bulk, 512 B/stage")
+        assert reports[channel].status().startswith("verified cp.async.bulk, 512 B/stage")
     if kernel is FlashAttentionBackward2Cta:
         for channel in ("k", "kt", "v", "q", "qt", "do"):
-            assert op._ws_tma[channel].status().startswith("verified CtaGroup.TWO"), channel
+            assert reports[channel].status().startswith("verified CtaGroup.TWO"), channel
         return
     alias = alias_section(op)
     aliases = op.checks().aliases

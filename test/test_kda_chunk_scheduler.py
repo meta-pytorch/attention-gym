@@ -19,8 +19,6 @@ from attn_gym.linear._delta_rule.triton.chunk_scheduler import (
     PERSISTENT_CTAS_PER_SM,
     GridScheduler,
     RaggedChunkMetadata,
-    ResolvedSchedule,
-    ScheduleKind,
     ScheduleRequest,
     chunk_capacity,
     decode_ragged_task,
@@ -307,12 +305,14 @@ os._exit(1)
 
 def test_grid_scheduler_persistent_grid_is_machine_derived():
     sm_count = torch.cuda.get_device_properties("cuda").multi_processor_count
-    metadata = RaggedChunkMetadata(None, None, capacity=1 << 20, chunk_size=64)
-    scheduler = GridScheduler(metadata)
-    assert scheduler.num_workers(6, "cuda") == sm_count * PERSISTENT_CTAS_PER_SM
-    # Tiny capacity never over-launches workers, and zero capacity launches nothing.
-    assert GridScheduler(metadata._replace(capacity=2)).num_workers(3, "cuda") == 6
-    assert GridScheduler(metadata._replace(capacity=0)).num_workers(3, "cuda") == 0
+
+    def workers(capacity: int, subtasks: int) -> int | None:
+        metadata = RaggedChunkMetadata(None, None, capacity, chunk_size=64)
+        return GridScheduler(metadata).resolve_flat(ScheduleRequest.PERSISTENT, subtasks, "cuda")
+
+    assert workers(1 << 20, 6) == sm_count * PERSISTENT_CTAS_PER_SM
+    assert workers(2, 3) == 6
+    assert workers(0, 3) is None
 
 
 def test_grid_scheduler_sequence_workers_use_sequence_capacity():
@@ -321,11 +321,8 @@ def test_grid_scheduler_sequence_workers_use_sequence_capacity():
     metadata = RaggedChunkMetadata(cu_seqlens, None, capacity=1, chunk_size=64)
     scheduler = GridScheduler(metadata, ctas_per_sm=1)
 
-    resolved = scheduler.resolve_sequences(ScheduleRequest.PERSISTENT, 6, "cuda")
-    assert resolved == ResolvedSchedule(
-        ScheduleKind.PERSISTENT,
-        min(512 * 6, sm_count),
-        512 * 6,
+    assert scheduler.resolve_sequences(ScheduleRequest.PERSISTENT, 6, "cuda") == min(
+        512 * 6, sm_count
     )
 
 
@@ -349,15 +346,15 @@ def test_ragged_task_helpers_load_and_decode_flat_work():
 
 
 @pytest.mark.parametrize(
-    ("schedule_request", "eligible", "capacity_tasks", "expected_kind", "raises"),
+    ("schedule_request", "eligible", "capacity_tasks", "expected_workers", "raises"),
     (
-        (ScheduleRequest.AUTO, True, 400, ScheduleKind.STATIC, False),
-        (ScheduleRequest.AUTO, True, 401, ScheduleKind.PERSISTENT, False),
-        (ScheduleRequest.AUTO, False, 401, ScheduleKind.STATIC, False),
-        (ScheduleRequest.STATIC, True, 401, ScheduleKind.STATIC, False),
-        (ScheduleRequest.STATIC, False, 401, ScheduleKind.STATIC, False),
-        (ScheduleRequest.PERSISTENT, True, 1, ScheduleKind.PERSISTENT, False),
-        (ScheduleRequest.PERSISTENT, True, 0, ScheduleKind.STATIC, False),
+        (ScheduleRequest.AUTO, True, 400, None, False),
+        (ScheduleRequest.AUTO, True, 401, 100, False),
+        (ScheduleRequest.AUTO, False, 401, None, False),
+        (ScheduleRequest.STATIC, True, 401, None, False),
+        (ScheduleRequest.STATIC, False, 401, None, False),
+        (ScheduleRequest.PERSISTENT, True, 1, 1, False),
+        (ScheduleRequest.PERSISTENT, True, 0, None, False),
         (ScheduleRequest.PERSISTENT, False, 401, None, True),
         (ScheduleRequest.PERSISTENT, False, 0, None, True),
     ),
@@ -367,27 +364,29 @@ def test_grid_scheduler_resolves_flat_plan_contract(
     schedule_request,
     eligible,
     capacity_tasks,
-    expected_kind,
+    expected_workers,
     raises,
 ):
-    workers = 100
-    assert PERSISTENT_AUTO_WAVES * workers == 400
+    from attn_gym.linear._delta_rule.triton import chunk_scheduler
+
+    sm_count = 100
+    assert PERSISTENT_AUTO_WAVES * sm_count == 400
     metadata = RaggedChunkMetadata(None, None, capacity_tasks, 64)
-    scheduler = GridScheduler(metadata)
-    monkeypatch.setattr(GridScheduler, "num_workers", lambda self, subtasks, device: workers)
+    scheduler = GridScheduler(metadata, ctas_per_sm=1)
+    monkeypatch.setattr(chunk_scheduler, "_multiprocessor_count", lambda device: sm_count)
 
     if raises:
         with pytest.raises(ValueError, match="persistent scheduling requires"):
             scheduler.resolve_flat(schedule_request, 1, "cuda", eligible=eligible)
         return
 
-    resolved = scheduler.resolve_flat(schedule_request, 1, "cuda", eligible=eligible)
-    assert resolved == ResolvedSchedule(expected_kind, workers, capacity_tasks)
+    assert (
+        scheduler.resolve_flat(schedule_request, 1, "cuda", eligible=eligible) == expected_workers
+    )
 
 
-def test_grid_scheduler_rejects_legacy_boolean_requests(monkeypatch):
+def test_grid_scheduler_rejects_legacy_boolean_requests():
     metadata = RaggedChunkMetadata(None, None, capacity=1, chunk_size=64)
-    monkeypatch.setattr(GridScheduler, "num_workers", lambda self, subtasks, device: 1)
 
     with pytest.raises(TypeError, match="ScheduleRequest"):
         GridScheduler(metadata).resolve_flat(True, 1, "cuda")

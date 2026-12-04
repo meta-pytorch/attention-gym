@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from enum import Enum
 from typing import NamedTuple
 
 import torch
 
+from attn_gym._cu_seqlens import validate_packed_offsets
 from attn_gym.linear._delta_rule.chunk_ops import prepare_chunk_offsets_op
 
 
@@ -19,31 +19,10 @@ class ScheduleRequest(Enum):
     PERSISTENT = "persistent"
 
 
-class ScheduleKind(Enum):
-    """Concrete internal work-distribution strategy for one launch."""
-
-    STATIC = "static"
-    PERSISTENT = "persistent"
-
-
 def validate_schedule_request(request: ScheduleRequest) -> None:
     """Reject legacy booleans and other non-enum internal schedule requests."""
     if not isinstance(request, ScheduleRequest):
         raise TypeError(f"request must be a ScheduleRequest, got {request!r}")
-
-
-@dataclass(frozen=True)
-class ResolvedSchedule:
-    """Resolved execution kind and the geometry used to select it.
-
-    ``workers`` is the bounded persistent-grid candidate; STATIC kernels use
-    their natural capacity grid. ``capacity_tasks`` is the total number of
-    possible logical work slots used by the automatic policy.
-    """
-
-    kind: ScheduleKind
-    workers: int
-    capacity_tasks: int
 
 
 class RaggedChunkMetadata(NamedTuple):
@@ -144,12 +123,7 @@ def prepare_ragged_chunk_metadata(
     chunk_size: int,
 ) -> RaggedChunkMetadata:
     """Build graph-safe packed chunk metadata through the registered scheduler op."""
-    if cu_seqlens.ndim != 1 or cu_seqlens.shape[0] < 2:
-        raise ValueError("cu_seqlens must have shape [num_sequences + 1]")
-    if cu_seqlens.dtype != torch.int32 or not cu_seqlens.is_contiguous():
-        raise ValueError("cu_seqlens must be contiguous int32")
-    if not cu_seqlens.is_cuda:
-        raise ValueError("cu_seqlens must be a CUDA tensor")
+    validate_packed_offsets(cu_seqlens, require_cuda=True)
 
     num_sequences = cu_seqlens.shape[0] - 1
     capacity = chunk_capacity(tokens, num_sequences, chunk_size)

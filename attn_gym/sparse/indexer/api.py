@@ -9,7 +9,7 @@ from attn_gym._cu_seqlens import validate_cu_seqlens_pair
 from attn_gym.types import Impl, KernelOptionSpec, resolve_impl, validate_kernel_options
 
 from .ops import _indexer_op
-from .validation import unpack_block_scales, validate_precision
+from .validation import unpack_block_scales, validate_dense_candidate_count, validate_precision
 
 
 class BlockScales(NamedTuple):
@@ -112,11 +112,8 @@ def _validate_inputs(
 
     # Packed pools contain the sum of independently floored document lengths.
     # Their device-resident offsets and per-document counts are caller invariants.
-    if cu_seqlens is None and candidates != queries // compress_ratio:
-        raise ValueError(
-            f"k must hold S = T // compress_ratio = {queries // compress_ratio} candidates, "
-            f"got S={candidates} (T={queries}, compress_ratio={compress_ratio})."
-        )
+    if cu_seqlens is None:
+        validate_dense_candidate_count(queries, candidates, compress_ratio)
 
 
 def lightning_indexer(

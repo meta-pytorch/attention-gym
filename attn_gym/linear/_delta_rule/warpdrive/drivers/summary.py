@@ -45,11 +45,10 @@ from .. import (
     gdn_summary,
     gdn_tinv,
     kda_bprop_summary,
-    kda_common,
     kda_summary,
     piece_chain,
 )
-from ..work_tables import WORK_ITEM_FIELDS
+from ..common import COMPUTE_END, GDN_B_T, KDA_B_T, WORK_ITEM_FIELDS, chunk_series_rows
 from .plan import SummaryCost, _num_sm, int32, summary_span
 
 # Staged tensors: natural-log FP32 gate (per channel for KDA, per head for GDN), FP32
@@ -344,7 +343,7 @@ class _Launch:
     def selected_chunks(self) -> torch.Tensor:
         """Each map row's chunk count, zero for an unselected sequence or an unselected or
         unused piece: its first head's work item ``compute_end``."""
-        return self.work_items.view(self.map_rows, -1, WORK_ITEM_FIELDS)[:, 0, 5]
+        return self.work_items.view(self.map_rows, -1, WORK_ITEM_FIELDS)[:, 0, COMPUTE_END]
 
     @classmethod
     def prepare(
@@ -741,7 +740,7 @@ def build_state_summaries(
             maps = _identity_maps(sequences, heads, dim_v, dim_k, k.device)
             return _summary_rows(maps, cu_seqlens, bounds)
         cost = None if batch_invariant else KDA_SUMMARY_COST
-        launch = _Launch.prepare(cu_seqlens, k.shape[1], heads, bounds, kda_common.B_T, cost)
+        launch = _Launch.prepare(cu_seqlens, k.shape[1], heads, bounds, KDA_B_T, cost)
         forward = _ForwardMaps.allocate(
             launch, sequences, heads, dim_v, dim_k, k.device, fastmath=fastmath
         )
@@ -795,7 +794,7 @@ def build_state_grad_summaries(
             raise ValueError("the identity reverse probe requires V == K")
         split = transpose_forward_transition and not batch_invariant
         cost = KDA_SUMMARY_COST if split else None
-        launch = _Launch.prepare(cu_seqlens, q.shape[1], heads, bounds, kda_common.B_T, cost)
+        launch = _Launch.prepare(cu_seqlens, q.shape[1], heads, bounds, KDA_B_T, cost)
         operands = (q[0], k[0], gate[0], beta[0])
 
         def reverse(entry: torch.Tensor, d_out: torch.Tensor, exit_cotangent=None) -> None:
@@ -863,8 +862,8 @@ def _gdn_tinv(
     sequence's first that many: the rest of a rank's documents would cost up to ~45% of a
     summary launch (NOTE [Summary-only chunk inverses])."""
     tokens, heads = gate.shape
-    rows = gdn_tinv.tinv_rows(tokens, cu_seqlens.shape[0] - 1)
-    tinv = torch.empty(rows, heads, gdn_tinv.B_T, gdn_tinv.B_T, dtype=k.dtype, device=k.device)
+    rows = chunk_series_rows(tokens, cu_seqlens.shape[0] - 1, GDN_B_T)
+    tinv = torch.empty(rows, heads, GDN_B_T, GDN_B_T, dtype=k.dtype, device=k.device)
     row_table = int32(rows * 4, k.device).view(rows, 4)
     gdn_tinv.gdn_tinv(
         k, gate, beta, cu_seqlens, tinv, row_table, int32(1, k.device), chunk_limits=chunk_limits
@@ -881,7 +880,7 @@ def _gdn_launch(
     cost: SummaryCost | None,
 ) -> tuple[_Launch, torch.Tensor]:
     """The selected work and the chunk inverses of its sequences or pieces."""
-    launch = _Launch.prepare(cu_seqlens, k.shape[0], gate.shape[1], bounds, gdn_summary.B_T, cost)
+    launch = _Launch.prepare(cu_seqlens, k.shape[0], gate.shape[1], bounds, GDN_B_T, cost)
     cu = launch.cu_pieces if launch.split else cu_seqlens
     tinv = _gdn_tinv(k, gate, beta, cu, launch.selected_chunks)
     return launch, tinv

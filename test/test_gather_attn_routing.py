@@ -77,6 +77,16 @@ def test_unsupported_metadata_uses_triton(
     fa4_available.assert_not_called()
 
 
+def test_compiled_fallback_keeps_unsupported_head_counts_dynamic(cuda_inputs):
+    query = cuda_inputs["query"].new_empty((1, 129, 8, 512))
+    torch._dynamo.mark_dynamic(query, 1, min=129, max=256)
+    compiled = torch.compile(gather_attn, backend="eager", fullgraph=True, dynamic=True)
+    out = compiled(
+        query, None, cuda_inputs["sparse_kv"], cuda_inputs["kv_indices"], sliding_window_size=0
+    )
+    assert out.shape == query.shape
+
+
 @pytest.mark.parametrize("rope_dim", [0, 64], ids=["bare", "paired"])
 @pytest.mark.parametrize("constraint", ["deterministic", "missing_fa4", "empty_keys"])
 def test_auto_fallback_selects_triton(

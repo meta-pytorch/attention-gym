@@ -88,8 +88,6 @@ import triton.language as tl
 # launch through the registered scheduler op instead of tracing it directly.
 from attn_gym.linear._delta_rule.chunk_schedule import (
     RaggedChunkMetadata,
-    ResolvedSchedule,
-    ScheduleKind,
     ScheduleRequest,
     chunk_capacity,
     prepare_ragged_chunk_metadata,
@@ -135,42 +133,25 @@ class GridScheduler:
     metadata: RaggedChunkMetadata
     ctas_per_sm: int = PERSISTENT_CTAS_PER_SM
 
-    @staticmethod
     def _resolve(
+        self,
         request: ScheduleRequest,
-        eligible: bool,
         capacity_tasks: int,
-        workers: int,
-        requirement: str,
-        auto_persistent: bool = True,
-    ) -> ResolvedSchedule:
-        """Translate caller policy into one concrete schedule.
-
-        ``eligible`` says whether a persistent kernel exists for the input, so an explicit
-        PERSISTENT request fails without it. ``auto_persistent`` only steers AUTO; explicit
-        requests ignore it.
-        """
+        device: torch.device | str,
+        *,
+        auto_persistent: bool,
+    ) -> int | None:
+        """Return the persistent worker count, or None for the static grid."""
         validate_schedule_request(request)
-        if request is ScheduleRequest.PERSISTENT and not eligible:
-            raise ValueError(f"persistent scheduling requires {requirement}")
-        if capacity_tasks == 0:
-            return ResolvedSchedule(ScheduleKind.STATIC, workers, capacity_tasks)
-        if request is ScheduleRequest.AUTO:
-            persistent = (
-                eligible and auto_persistent and capacity_tasks > PERSISTENT_AUTO_WAVES * workers
-            )
-        else:
-            persistent = request is ScheduleRequest.PERSISTENT
-        return ResolvedSchedule(
-            ScheduleKind.PERSISTENT if persistent else ScheduleKind.STATIC,
-            workers,
-            capacity_tasks,
-        )
-
-    def num_workers(self, subtasks_per_chunk: int, device: torch.device | str) -> int:
-        """Return the bounded worker count for a flat ``(chunk, subtask)`` list."""
+        if not capacity_tasks or request is ScheduleRequest.STATIC:
+            return None
+        if request is ScheduleRequest.AUTO and not auto_persistent:
+            return None
         sm_count = _multiprocessor_count(torch.device(device))
-        return min(self.metadata.capacity * subtasks_per_chunk, sm_count * self.ctas_per_sm)
+        workers = min(capacity_tasks, sm_count * self.ctas_per_sm)
+        if request is ScheduleRequest.AUTO and capacity_tasks <= PERSISTENT_AUTO_WAVES * workers:
+            return None
+        return workers
 
     def resolve_flat(
         self,
@@ -181,7 +162,7 @@ class GridScheduler:
         eligible: bool = True,
         requirement: str = "a persistent kernel for this input layout",
         auto_persistent: bool = True,
-    ) -> ResolvedSchedule:
+    ) -> int | None:
         """Resolve scheduling for a flattened ``(chunk, subtask)`` work list.
 
         Args:
@@ -202,14 +183,13 @@ class GridScheduler:
                 AUTO bets on mostly-full buffers, which is how packed training batches are
                 built; callers with sparse replays request PERSISTENT explicitly.
         """
-        workers = self.num_workers(subtasks_per_chunk, device)
+        if request is ScheduleRequest.PERSISTENT and not eligible:
+            raise ValueError(f"persistent scheduling requires {requirement}")
         return self._resolve(
             request,
-            eligible,
             self.metadata.capacity * subtasks_per_chunk,
-            workers,
-            requirement,
-            auto_persistent,
+            device,
+            auto_persistent=eligible and auto_persistent,
         )
 
     def resolve_sequences(
@@ -217,17 +197,11 @@ class GridScheduler:
         request: ScheduleRequest,
         subtasks_per_sequence: int,
         device: torch.device | str,
-    ) -> ResolvedSchedule:
+    ) -> int | None:
         """Resolve scheduling for flattened sequence-level recurrence work."""
         num_sequences = self.metadata.cu_seqlens.shape[0] - 1
-        sm_count = _multiprocessor_count(torch.device(device))
-        workers = min(num_sequences * subtasks_per_sequence, sm_count * self.ctas_per_sm)
         return self._resolve(
-            request,
-            True,
-            num_sequences * subtasks_per_sequence,
-            workers,
-            "a sequence-persistent kernel",
+            request, num_sequences * subtasks_per_sequence, device, auto_persistent=True
         )
 
 

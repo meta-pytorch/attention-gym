@@ -8,7 +8,7 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
-from attn_gym._backends.cute.utils import get_device_properties
+from attn_gym._backends.arch import get_device_properties
 from attn_gym._backends.triton.utils import (
     _document_ids,
     offset_strides,

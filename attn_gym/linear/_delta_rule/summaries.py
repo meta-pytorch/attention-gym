@@ -7,7 +7,7 @@ kernels on every CUDA architecture of capability 8.0 or newer.
 import torch
 from torch._subclasses.fake_tensor import FakeTensor
 
-from attn_gym._backends.cute import get_device_properties
+from attn_gym._backends.arch import get_device_properties
 from attn_gym.linear._delta_rule.triton.work_items import compose_work_items, work_table
 from attn_gym.utils import cdiv
 
@@ -63,7 +63,8 @@ def build_state_summaries(
         kg: Gated keys ``k * exp2(gk_last - gk)``, shape ``[1, T, H, 128]``, bf16 or fp16.
         w: WY factor ``w``, same shape and dtype as ``kg``.
         u: WY pseudo-values ``u``, shape ``[1, T, H, 128]``, same dtype as ``kg``.
-        cumulative_gate: Cumulative log2 gates, shape ``[1, T, H, 128]``, fp32.
+        cumulative_gate: FP32 cumulative log2 gates, per head ``[1, T, H]`` or per key
+            channel ``[1, T, H, 128]``.
         bounds: ``int32 [R, 2]`` device tensor of half-open token ranges ``[start, stop)`` with
             ``0 <= start <= stop <= T``; ``start == stop`` yields the identity map. A range is
             exact only over whole chunks of one packed sequence: ``start`` on that sequence's
@@ -93,8 +94,8 @@ def build_state_summaries(
     assert u.shape == (1, tokens, heads, VAL_DIM), (
         f"u must have shape {(1, tokens, heads, VAL_DIM)}, got {tuple(u.shape)}"
     )
-    assert cumulative_gate.shape == kg.shape, (
-        f"cumulative_gate must match kg shape {tuple(kg.shape)}, "
+    assert cumulative_gate.shape in (kg.shape, (1, tokens, heads)), (
+        f"cumulative_gate must have shape {tuple(kg.shape)} or {(1, tokens, heads)}, "
         f"got {tuple(cumulative_gate.shape)}"
     )
     assert kg.dtype in _IO_DTYPES, f"kg dtype must be bf16 or fp16, got {kg.dtype}"
@@ -116,18 +117,24 @@ def build_state_summaries(
         )
 
     assert kg.is_cuda, "build_state_summaries requires CUDA tensors"
-    tensors = (("kg", kg), ("w", w), ("u", u), ("cumulative_gate", cumulative_gate))
-    for name, tensor in (*tensors, ("bounds", bounds)):
-        assert tensor.device == kg.device, f"{name} must be on {kg.device}, got {tensor.device}"
+    device = kg.device
+    for name, tensor in (
+        ("kg", kg),
+        ("w", w),
+        ("u", u),
+        ("cumulative_gate", cumulative_gate),
+        ("bounds", bounds),
+    ):
+        assert tensor.device == device, f"{name} must be on {device}, got {tensor.device}"
         assert tensor.is_contiguous(), f"{name} must be contiguous, got strides {tensor.stride()}"
     ranges = bounds.shape[0]
     if ranges > MAX_RANGES:
         raise ValueError(f"at most {MAX_RANGES} ranges per launch, got {ranges}")
-    properties = get_device_properties(kg.device)
+    properties = get_device_properties(device)
     capability = (properties.major, properties.minor)
     if capability < (8, 0):
         raise ValueError(f"affine_summary_fwd requires CUDA capability 8.0+, got {capability}")
-    _configure_allocator(kg.device, capability)
+    _configure_allocator(device, capability)
     from attn_gym.linear._delta_rule.triton.affine_summary_fwd import (
         _select_block_columns,
         launch_affine_summary_fwd,
@@ -141,7 +148,7 @@ def build_state_summaries(
     )
     work, range_ids = work_table(bounds, budget)
     partials = torch.empty(
-        (work.shape[0], heads, SUMMARY_DIM, KEY_DIM), dtype=torch.float32, device=kg.device
+        (work.shape[0], heads, SUMMARY_DIM, KEY_DIM), dtype=torch.float32, device=device
     )
     launch_affine_summary_fwd(
         kg,
@@ -178,7 +185,8 @@ def build_state_grad_summaries(
         w: WY factor, with the same shape and dtype as ``qg``.
         dout: Output gradient, shape ``[1, T, H, 128]``, same dtype as ``qg``.
         Aqk: Intra-chunk query/key factor, shape ``[1, T, H, 64]``, same dtype as ``qg``.
-        cumulative_gate: Cumulative log2 gates, shape ``[1, T, H, 128]``, fp32.
+        cumulative_gate: FP32 cumulative log2 gates, with the same per-head or per-channel
+            shape as in ``build_state_summaries``.
         scale: Query scaling factor used by the local backward recurrence.
         bounds: ``int32 [R, 2]`` device tensor of half-open token ranges ``[start, stop)``; the
             same contract as ``build_state_summaries``.
@@ -207,8 +215,8 @@ def build_state_grad_summaries(
     assert Aqk.shape == (1, tokens, heads, BT), (
         f"Aqk must have shape {(1, tokens, heads, BT)}, got {tuple(Aqk.shape)}"
     )
-    assert cumulative_gate.shape == qg.shape, (
-        f"cumulative_gate must match qg shape {tuple(qg.shape)}, "
+    assert cumulative_gate.shape in (qg.shape, (1, tokens, heads)), (
+        f"cumulative_gate must have shape {tuple(qg.shape)} or {(1, tokens, heads)}, "
         f"got {tuple(cumulative_gate.shape)}"
     )
     assert qg.dtype in _IO_DTYPES, f"qg dtype must be bf16 or fp16, got {qg.dtype}"
@@ -231,6 +239,7 @@ def build_state_grad_summaries(
         )
 
     assert qg.is_cuda, "build_state_grad_summaries requires CUDA tensors"
+    device = qg.device
     inputs = (
         ("qg", qg),
         ("kg", kg),
@@ -241,16 +250,16 @@ def build_state_grad_summaries(
         ("bounds", bounds),
     )
     for name, tensor in inputs:
-        assert tensor.device == qg.device, f"{name} must be on {qg.device}, got {tensor.device}"
+        assert tensor.device == device, f"{name} must be on {device}, got {tensor.device}"
         assert tensor.is_contiguous(), f"{name} must be contiguous, got strides {tensor.stride()}"
     ranges = bounds.shape[0]
     if ranges > MAX_RANGES:
         raise ValueError(f"at most {MAX_RANGES} ranges per launch, got {ranges}")
-    properties = get_device_properties(qg.device)
+    properties = get_device_properties(device)
     capability = (properties.major, properties.minor)
     if capability < (8, 0):
         raise ValueError(f"affine_summary_rev requires CUDA capability 8.0+, got {capability}")
-    _configure_allocator(qg.device, capability)
+    _configure_allocator(device, capability)
     from attn_gym.linear._delta_rule.triton.affine_summary_rev import (
         _select_block_columns,
         launch_affine_summary_rev,
@@ -263,7 +272,7 @@ def build_state_grad_summaries(
     )
     work, range_ids = work_table(bounds, budget)
     partials = torch.empty(
-        (work.shape[0], heads, SUMMARY_DIM, KEY_DIM), dtype=torch.float32, device=qg.device
+        (work.shape[0], heads, SUMMARY_DIM, KEY_DIM), dtype=torch.float32, device=device
     )
     launch_affine_summary_rev(
         qg,

@@ -42,7 +42,6 @@ for both CTAs, S commits multicast, and S releases from both CTAs join on the le
 stats, epi and the turnstile stay CTA-local.
 """
 
-import math
 from dataclasses import dataclass
 from types import SimpleNamespace
 
@@ -62,7 +61,6 @@ from attn_gym.warpdrive import (
     Local,
     OneShot,
     Producer,
-    ProtocolError,
     Raster,
     Ring,
     RoleConfig,
@@ -87,14 +85,13 @@ from attn_gym.warpdrive import (
 )
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
 from attn_gym.warpdrive.compat import Arch, LayoutEnum
+from attn_gym.warpdrive.examples.fa4_common import LN2, LOG2_E, tile_row, umma
 from attn_gym.warpdrive.examples.tma_tiles import tma_partition_tiles
 
 M_BLOCK = 128  # Q rows per CTA MMA tile: one softmax thread per row
 Q_STAGE = 2  # Q tiles per work item, one softmax warpgroup each
 TILE_NS = (64, 128)  # keys per K/V tile; TMEM holds Q_STAGE x (tile_n + head_dim) columns
 HEAD_DIMS = (64, 128)
-LOG2_E = math.log2(math.e)
-LN2 = math.log(2.0)
 
 
 @dataclass(frozen=True)
@@ -122,18 +119,6 @@ class Fa4Params:
     o_layout: cute.Layout
     n_blocks: cutlass.Int32  # K/V blocks per head
     seqlen_q: cutlass.Int32
-
-
-def umma(tiled_mma, acc, a, b, accumulate, ks=None):
-    """Issue a tile's tcgen05.mma K blocks, optionally restricted to ``ks``.
-
-    ``accumulate`` may be dynamic and applies to the first issued block.
-    """
-    atom = cute.make_mma_atom(tiled_mma.op)
-    ks = range(cute.size(a.shape[2])) if ks is None else ks
-    for k in ks:
-        atom.set(tcgen05.Field.ACCUMULATE, accumulate if k == ks[0] else True)
-        cute.gemm(atom, acc, a[None, None, k], b[None, None, k], acc)
 
 
 # Split-P releases S/P/O after floor(3/4 * P stores): 3 of 4 for tile_n=128, 1 of 2 for 64.
@@ -450,7 +435,7 @@ class FlashAttentionForward(WarpSpecialized):
         tmem: Tmem,
         me: Local,
     ):
-        tidx = self.tile_row(me, "softmax")
+        tidx = tile_row(me, "softmax")
         thr_qk = params.mma_qk.get_slice(self.cluster.rank())
         tSAcc = cute.make_tensor(tmem.ptr("S", stage), params.s_layout)[(None, None), 0, 0]
         tStP = cute.make_tensor(
@@ -553,7 +538,7 @@ class FlashAttentionForward(WarpSpecialized):
         tmem: Tmem,
         me: Local,
     ):
-        tidx = self.tile_row(me, "correction")
+        tidx = tile_row(me, "correction")
         rank = self.cluster.rank()
         thr_pv = params.mma_pv.get_slice(rank)
         tO = [cute.make_tensor(tmem.ptr("O", j), params.o_layout) for j in range(Q_STAGE)]
@@ -588,15 +573,6 @@ class FlashAttentionForward(WarpSpecialized):
                     params.mLSE[batch, head, row] = lse if not empty_row else -Float32.inf
             work.advance()
         return s, stats, epi, work
-
-    def tile_row(self, me: Local, role_name: str):
-        """Return this thread's TMEM row; the tile requires four warps."""
-        if me.warps != 4:
-            raise ProtocolError(
-                f"{role_name}: a {M_BLOCK}-row tile is one row per thread of 4 warps, got "
-                f"{me.warps} warps"
-            )
-        return me.tmem_row
 
     @cute.jit
     def rescale_o(self, thr_pv, tO, tidx, scale):

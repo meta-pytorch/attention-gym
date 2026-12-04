@@ -38,6 +38,7 @@ from attn_gym._backends.triton.utils import (
 )
 from attn_gym.linear._delta_rule.state_checkpoints import (
     checkpoint_writes,
+    state_checkpoints_from_op_args,
     validate_state_checkpoints,
 )
 from attn_gym.linear._delta_rule.triton.paged_state import resolve_paged_state
@@ -516,4 +517,114 @@ def launch_recurrent_delta_rule_fwd(
     return output, final_state
 
 
-__all__ = ["GateKind", "launch_recurrent_delta_rule_fwd"]
+# CUDA implementations of a family's ``*_recurrent_fwd{,_no_state,_paged}`` operators. Each
+# takes its schema's arguments; the family binds ``gate_kind``.
+def recurrent_fwd_cuda(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    gate: torch.Tensor,
+    beta: torch.Tensor,
+    initial_state: torch.Tensor | None,
+    cu_seqlens: torch.Tensor | None,
+    scale: float,
+    autotune: bool,
+    batch_invariant: bool,
+    *,
+    gate_kind: GateKind,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    output, final_state = launch_recurrent_delta_rule_fwd(
+        q,
+        k,
+        v,
+        gate,
+        beta,
+        initial_state,
+        cu_seqlens,
+        scale=scale,
+        gate_kind=gate_kind,
+        store_final_state=True,
+        autotune=autotune,
+        batch_invariant=batch_invariant,
+    )
+    assert final_state is not None
+    return output, final_state
+
+
+def recurrent_fwd_no_state_cuda(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    gate: torch.Tensor,
+    beta: torch.Tensor,
+    initial_state: torch.Tensor | None,
+    cu_seqlens: torch.Tensor | None,
+    scale: float,
+    autotune: bool,
+    batch_invariant: bool,
+    *,
+    gate_kind: GateKind,
+) -> torch.Tensor:
+    return launch_recurrent_delta_rule_fwd(
+        q,
+        k,
+        v,
+        gate,
+        beta,
+        initial_state,
+        cu_seqlens,
+        scale=scale,
+        gate_kind=gate_kind,
+        store_final_state=False,
+        autotune=autotune,
+        batch_invariant=batch_invariant,
+    )[0]
+
+
+def recurrent_fwd_paged_cuda(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    gate: torch.Tensor,
+    beta: torch.Tensor,
+    state_cache: torch.Tensor,
+    state_indices: torch.Tensor,
+    has_initial_state: torch.Tensor | None,
+    cu_seqlens: torch.Tensor | None,
+    scale: float,
+    batch_invariant: bool,
+    checkpoint_states: torch.Tensor | None = None,
+    checkpoint_positions: torch.Tensor | None = None,
+    checkpoint_slots: torch.Tensor | None = None,
+    *,
+    gate_kind: GateKind,
+) -> torch.Tensor:
+    """Advance selected cache slots in place; a schema may omit the flattened checkpoints."""
+    return launch_recurrent_delta_rule_fwd(
+        q,
+        k,
+        v,
+        gate,
+        beta,
+        state_cache,
+        cu_seqlens,
+        scale=scale,
+        gate_kind=gate_kind,
+        store_final_state=True,
+        state_indices=state_indices,
+        has_initial_state=has_initial_state,
+        autotune=False,
+        batch_invariant=batch_invariant,
+        state_checkpoints=state_checkpoints_from_op_args(
+            checkpoint_states, checkpoint_positions, checkpoint_slots
+        ),
+    )[0]
+
+
+__all__ = [
+    "GateKind",
+    "launch_recurrent_delta_rule_fwd",
+    "recurrent_fwd_cuda",
+    "recurrent_fwd_no_state_cuda",
+    "recurrent_fwd_paged_cuda",
+]

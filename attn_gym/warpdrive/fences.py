@@ -176,19 +176,6 @@ class FenceReport:
         return [r for r in self.results if r.missing]
 
 
-def _seen(kernel, roles: list[alias.RoleEvents], chan, producer: bool) -> list[alias.Access]:
-    """Stage views belong to their own handle; TMEM accesses belong to every open handle."""
-    out = []
-    for role in roles:
-        for i, ev in enumerate(role.events):
-            if ev.kind != "access" or ev.opted_out:
-                continue
-            held = (ev.data["handle"],) if ev.data.get("handle") is not None else ev.open
-            if any(h.chan is chan and h.producer == producer for h in held):
-                out.append(alias.Access.from_event(kernel, role, i))
-    return out
-
-
 def _modes(access: alias.Access) -> list[Access]:
     return [
         Access(access.agent, w) for w, used in ((False, access.read), (True, access.write)) if used
@@ -209,9 +196,9 @@ def event_fences(ev: Event) -> tuple[str, ...]:
 def _other_handoff(s: alias.Access, t: alias.Access | None, chan, kind: str) -> bool:
     if s.handle is not None or t is None:
         return False
-    for h in s.handles:
+    for h in s.open_handles:
         if h.chan is chan or not any(
-            th.chan is h.chan and th.producer != h.producer for th in t.handles
+            th.chan is h.chan and th.producer != h.producer for th in t.open_handles
         ):
             continue
         if any(
@@ -252,7 +239,7 @@ def _counterparts(
             # The default TMA/UMMA access is to the peer's stages of this buffer, not all
             # stages when that peer takes turns. Joined peers still cover the whole ring.
             other_parts = alias.smem_stage_parts(
-                kernel._ws_smem[s.storage[1]], roles[ri.name], chan, other == "producer"
+                kernel._ws_results.smem[s.storage[1]], roles[ri.name], chan, other == "producer"
             )
             if any(alias._overlap(a, b) for _, _, a in s.parts for _, _, b in other_parts):
                 matches.append((default, None))
@@ -297,7 +284,8 @@ def _check_handoff(s: alias.Access, rec, other: str, matches, res: FenceResult):
                 (res.missing if known else res.unverified).append(text)
 
 
-def _check_side(kernel, chan, side: str, roles: list[alias.RoleEvents], pairs) -> FenceResult:
+def _check_side(view: alias.AccessView, chan, side: str, pairs) -> FenceResult:
+    kernel, roles = view.kernel, view.roles
     key = SIDE_FENCES[side]
     producer = side == "producer"
     other = "consumer" if producer else "producer"
@@ -314,8 +302,8 @@ def _check_side(kernel, chan, side: str, roles: list[alias.RoleEvents], pairs) -
         res.unverified.append("no signalling thread role")
     if chan.payload is not None:
         res.unverified.append("payload accesses are not recorded")
-    mine = [s for s in _seen(kernel, roles, chan, producer) if s.role.name in signalling]
-    theirs = _seen(kernel, roles, chan, not producer)
+    mine = [s for s in view.for_fence_side(chan, producer) if s.role.name in signalling]
+    theirs = view.for_fence_side(chan, not producer)
     for name in signalling:
         if not any(s.role.name == name for s in mine):
             res.unverified.append(f"no recorded access by {name} while holding {chan.name}")
@@ -323,8 +311,7 @@ def _check_side(kernel, chan, side: str, roles: list[alias.RoleEvents], pairs) -
     for s in mine:
         if s.agent != "threads" or s.role.raw:
             continue
-        held = (s.handle,) if s.handle is not None else s.handles
-        for rec in held:
+        for rec in s.owning_handles:
             if rec.chan is not chan or rec.producer != producer:
                 continue
             matches = _counterparts(kernel, by_name, s, rec, other, theirs, pairs, res)
@@ -341,13 +328,13 @@ def _check_side(kernel, chan, side: str, roles: list[alias.RoleEvents], pairs) -
     return res
 
 
-def check(kernel, roles: list[alias.RoleEvents]) -> FenceReport:
+def check(view: alias.AccessView) -> FenceReport:
     """Check explicit overrides without changing the fences the channel emits."""
-    pairs = {(kind, frozenset(names)) for kind, names in alias.declared_pairs(kernel)}
+    pairs = {(kind, frozenset(names)) for kind, names in view.declared_pairs}
     return FenceReport(
         [
-            _check_side(kernel, chan, side, roles, pairs)
-            for chan in kernel._ws_chans.values()
+            _check_side(view, chan, side, pairs)
+            for chan in view.kernel._ws_chans.values()
             if not chan.internal
             for side, key in SIDE_FENCES.items()
             if getattr(chan, f"{key}_overridden") and chan.external != side

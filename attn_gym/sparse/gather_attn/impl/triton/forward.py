@@ -1131,9 +1131,6 @@ def _launch_forward(
     if not sliding_window_size:
         # Kernels never read local tensors without a window, so they are passed as None.
         local_kv = local_v = local_rope = None
-    if query_rope is not None and query_rope.shape[-1] == 0:
-        # Zero-width RoPE adds nothing to the scores.
-        query_rope = sparse_rope = local_rope = None
     schedule = forward_schedule(
         query,
         sparse_kv,

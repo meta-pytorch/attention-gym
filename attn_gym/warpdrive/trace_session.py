@@ -8,7 +8,6 @@ kernel compile keys.
 from __future__ import annotations
 
 import warnings
-from bisect import bisect_right
 from collections import Counter, defaultdict
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
@@ -17,7 +16,12 @@ from pathlib import Path
 
 from attn_gym.warpdrive.profiler.host import ProfileSession, profile_session
 from attn_gym.warpdrive.profiler.perfetto import write_ranges
-from attn_gym.warpdrive.profiler.ranges import Range, percentile
+from attn_gym.warpdrive.profiler.ranges import (
+    Range,
+    contained_ranges,
+    is_wait_operation,
+    percentile,
+)
 from attn_gym.warpdrive.protocol import ProtocolError
 
 
@@ -37,7 +41,7 @@ def trace_session(
         raise ProtocolError(
             f"trace_session needs trace_backend='globaltimer', not {kernel.trace_backend!r}"
         )
-    if not kernel._ws_traced:
+    if not kernel._ws_results.ready:
         raise ProtocolError(
             "trace_session needs a compiled kernel: range names come from its trace"
         )
@@ -60,7 +64,7 @@ def capture(kernel, num_ctas: int, trace_path, device) -> Iterator[ProfileSessio
     with profile_session(
         max_events_per_unit=len(roles) * capacity,
         num_units=(num_ctas, "CTA"),
-        tag_names=kernel._ws_trace_tags,
+        tag_names=kernel._ws_results.trace_tags,
         device=device,
     ) as session:
         yield session
@@ -143,9 +147,6 @@ def role_tracks(ranges: list[Range], kernel, origin_ns: int) -> list[list]:
     return rows
 
 
-WAIT_OPERATIONS = frozenset({"acquire", "wait", "peek", "tail", "turn", "sync"})
-
-
 @dataclass(frozen=True)
 class RoleSummary:
     """Durations summed across CTAs on one role's recording warp."""
@@ -191,9 +192,6 @@ def role_summary(ranges: list[Range], op=None) -> RoleReport:
     ranges are not reconstructed. A raw role's whole-body range counts as one item.
     """
 
-    def is_wait(item: Range) -> bool:
-        return item.name.rpartition(".")[2] in WAIT_OPERATIONS
-
     tracks: dict[tuple[tuple[int, ...], int], list[Range]] = defaultdict(list)
     for item in ranges:
         if item.warp is not None:
@@ -210,7 +208,7 @@ def role_summary(ranges: list[Range], op=None) -> RoleReport:
             outer_end = None
             for item in track:
                 if outer_end is None or item.end_ns > outer_end:
-                    if not is_wait(item):
+                    if not is_wait_operation(item.name):
                         inferred.add((item.name, warp))
                     outer_end = item.end_ns
         identities = sorted(inferred, key=lambda identity: (identity[1], identity[0]))
@@ -223,18 +221,13 @@ def role_summary(ranges: list[Range], op=None) -> RoleReport:
                 continue
             items = [r for r in track if r.name == name]
             durations.extend(r.duration_ns for r in items)
-            starts = [r.start_ns for r in items]
-            # Role work items are sequential on a track. The last item starting before a
-            # wait is its only possible owner; unrelated CTAs never enter this search. A wait
-            # nested in a counted wait (a channel wait inside a turn) adds no time.
+            wait_ranges = (r for r in track if is_wait_operation(r.name))
+            # A wait inside a counted wait (a channel wait inside a turn) adds no time.
             waited_until = None
-            for item in track:
-                if not is_wait(item) or (waited_until is not None and item.end_ns <= waited_until):
-                    continue
-                index = bisect_right(starts, item.start_ns) - 1
-                if index >= 0 and item.end_ns <= items[index].end_ns:
-                    waits += item.duration_ns
-                    waited_until = item.end_ns
+            for _, wait in contained_ranges(items, wait_ranges):
+                if waited_until is None or wait.end_ns > waited_until:
+                    waits += wait.duration_ns
+                    waited_until = wait.end_ns
         summaries.append(
             RoleSummary(
                 name,

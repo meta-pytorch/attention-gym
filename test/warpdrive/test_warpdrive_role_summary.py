@@ -10,7 +10,7 @@ def test_role_summary_containment():
     ranges = [
         Range("load", 0, 100, (0,), 4),
         Range("load", 100, 300, (0,), 4),
-        Range("ab.acquire", 10, 30, (0,), 4),
+        Range("acquire", 10, 30, (0,), 4),  # bare operation names count too
         Range("turn.turn", 110, 150, (0,), 4),
         Range("inner.sync", 120, 130, (0,), 4),
         Range("user", 50, 70, (0,), 4),

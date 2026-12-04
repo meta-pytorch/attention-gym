@@ -394,6 +394,23 @@ def oracle_messages(queries, block, partial):
     return torch.stack([ref.block_residual(q, [block], partial) for q in queries])
 
 
+def block_gate_streams(launch: Launch, normalized: torch.Tensor) -> torch.Tensor:
+    """Check the block's bf16 gate inputs before projecting them. FP32 reductions can put a
+    normalized stream on either side of a bf16 midpoint, changing a near-cancelling dot by
+    more than one output ulp. The block publishes the operands it actually projected in xin."""
+    tokens, _, hidden = normalized.shape
+    xin = launch.scratch.narrow(0, launch.offsets["xin"], launch.op.scratch_shapes["xin"])
+    rows = xin.view(torch.bfloat16).view(-1, tokens, hidden)
+    queries = launch.op.queries  # one shared attention stream or separate q, k, v, then MLP
+    attn = rows[:queries].expand(MLP_GATE, -1, -1)
+    streams = torch.cat((attn, rows[queries : queries + 1])).transpose(0, 1)
+    # Apply the fp32 stream tolerance before rounding, not to the projection result.
+    tol = 1e-5 * (1 + normalized.abs())
+    lo, hi = (normalized - tol).bfloat16(), (normalized + tol).bfloat16()
+    assert ((lo <= streams) & (streams <= hi)).all()
+    return streams
+
+
 def check_gates(
     config: ref.InklingConfig,
     launch: Launch,
@@ -402,9 +419,10 @@ def check_gates(
     messages: torch.Tensor,
     gates: GateArgs,
 ) -> torch.Tensor:
-    """Check and return the launch's gated streams (tokens, gates, hidden). Its down projection
-    may round one bf16 ulp away from the eager GEMM; conditioned on that projection the gate
-    arithmetic must match in fp32."""
+    """Check and return the launch's gated streams (tokens, gates, hidden). Allow one bf16
+    ulp in the down projection: one token uses the oracle end to end; a block projects its
+    checked stream rows and messages. Conditioned on that projection the gate must match in fp32.
+    """
     tokens, _, hidden = streams.shape
     rank = config.gate_rank
     h_part = launch.values("h_part").view(tokens, GATE_SPLITS, GATES, rank)
@@ -414,17 +432,15 @@ def check_gates(
     mhalf = gates.mhalf.view(GATES, rank, tokens).permute(2, 0, 1)
     mine = (mine + mhalf).bfloat16().float()
     gated = launch.values("gated").view(tokens, GATES, hidden)
-    # Keep the one-token end-to-end projection check. In a block, fp32 message differences can
-    # flip bf16 inputs to a near-cancelling dot. Project the independently checked launch messages.
+    normalized = ref.rms_norm(streams, None, config.rms_eps)
     projection_messages = messages
     if tokens > 1:
+        normalized = block_gate_streams(launch, normalized)
         projection_messages = gates.messages.view(GATES, tokens, hidden).transpose(0, 1)
+    inputs = torch.cat((normalized, ref.rms_norm(projection_messages, None, config.rms_eps)), -1)
     for s, gate in enumerate(w.gates):
         x, m = streams[:, s], messages[:, s]
-        inputs = torch.cat(
-            [ref.rms_norm(v, None, config.rms_eps) for v in (x, projection_messages[:, s])], dim=-1
-        )
-        expected = F.linear(inputs.bfloat16(), gate.down).float()
+        expected = F.linear(inputs[:, s].bfloat16(), gate.down).float()
         ulp = 2.0 ** (torch.floor(torch.log2(expected.abs())) - 7)
         assert ((mine[:, s] - expected).abs() <= ulp).all(), s
         forget, gain = (F.linear(mine[:, s], weight).tanh() for weight in (gate.forget, gate.gain))

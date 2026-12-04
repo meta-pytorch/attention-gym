@@ -15,9 +15,10 @@ def chunk_inverses(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Run the T pass with poisoned tiles so an unwritten row stays distinguishable."""
     from attn_gym.linear._delta_rule.warpdrive import gdn_tinv
+    from attn_gym.linear._delta_rule.warpdrive.common import chunk_series_rows
 
     tokens, heads = gate.shape
-    rows = gdn_tinv.tinv_rows(tokens, cu.numel() - 1)
+    rows = chunk_series_rows(tokens, cu.numel() - 1, gdn_tinv.B_T)
     tinv = k.new_full((rows, heads, gdn_tinv.B_T, gdn_tinv.B_T), float("nan"))
     table = cu.new_full((rows, 4), -1)
     count = cu.new_zeros(1)

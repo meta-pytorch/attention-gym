@@ -15,6 +15,7 @@ from cuda.bindings import driver as cuda
 from cutlass import Float8E8M0FNU, Float32, Uint8, Uint32, cute
 from cutlass.cute.nvgpu import cpasync, tcgen05
 
+from attn_gym._backends.cute.utils import cute_dtype
 from attn_gym.warpdrive import (
     Consumer,
     Local,
@@ -462,7 +463,6 @@ def _compile_mxfp8_scores(
     contiguous_k_scales: bool,
 ) -> Callable[..., None]:
     """Compile MXFP8 storage with logical E8M0 scales for 32-element groups."""
-    weight_type = cutlass.BFloat16 if weights_dtype == torch.bfloat16 else cutlass.Float32
     operation = IndexerMXFP8ScoreKernel.get_or_build(
         heads,
         head_dim,
@@ -471,7 +471,7 @@ def _compile_mxfp8_scores(
         compress_ratio=compress_ratio,
         contiguous_q_scales=contiguous_q_scales,
         contiguous_k_scales=contiguous_k_scales,
-        weight_dtype=weight_type,
+        weight_dtype=cute_dtype(weights_dtype).cute_type,
     )
     return _compile_mxfp8_kernel(operation)
 

@@ -210,7 +210,7 @@ def test_cute_rejects_candidate_capacity_beyond_workspace_budget():
         ("strided", "contiguous int32"),
         ("rank", "shape"),
         ("count", "same number"),
-        ("device", "contiguous int32"),
+        ("device", "cu_seqlens_k must be on the same device"),
         ("not-tensor", "torch.Tensor"),
     ],
 )

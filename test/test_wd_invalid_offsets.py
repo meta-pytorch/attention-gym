@@ -42,10 +42,11 @@ beta = torch.rand(1, T, H, device="cuda")
 cu = torch.tensor(valid, dtype=torch.int32, device="cuda")
 ops = torch.ops.attn_gym
 if direction == "forward":
-    op = ops.kda_chunk_cudnn_packed_fwd if family == "kda" else ops.gdn_chunk_cudnn_packed_fwd
+    op = getattr(ops, family + "_chunk_warpdrive_packed_fwd")
     args = (q, k, v, gate, beta, cu, split, 128**-0.5)
 else:
-    op = ops.kda_chunk_cudnn_packed_local_bwd if family == "kda" else ops.gdn_chunk_cudnn_packed_bwd
+    backward = "local_bwd" if family == "kda" else "bwd"
+    op = getattr(ops, family + "_chunk_warpdrive_packed_" + backward)
     args = (q, k, v, gate, beta, torch.randn_like(v), cu, split, 128**-0.5)
 if family == "kda":
     args += (True, "tf32")  # fastmath, intra_chunk_dtypes

@@ -55,6 +55,7 @@ from attn_gym.warpdrive.examples.inkling_megakernel.draft_common import (
     check_draft_sizes,
     compile_draft,
 )
+from attn_gym.warpdrive.examples.megakernel.attention import EMPTY_MAX, split_scales
 from attn_gym.warpdrive.examples.megakernel.constants import (
     BACKOFF_NS,
     BLOCK,
@@ -575,8 +576,8 @@ class DraftBackboneKernel(DraftKernel):
         rows = self.attn_rows
         item = (layer * self.kv_heads + kvh) * self.splits + split
         if (blk0 == blk1) & (not last):
-            if tid < rows * 2:  # (m, l) = (-1e30, 0) of row tid // 2
-                ml = cutlass.select_(tid % 2 == 0, Float32(-1e30), Float32(0.0))
+            if tid < rows * 2:  # interleaved maximum and denominator for row tid // 2
+                ml = cutlass.select_(tid % 2 == 0, Float32(EMPTY_MAX), Float32(0.0))
                 publish(p.attn_ml, item * rows * 2 + tid, ml, epoch)
             for i in cutlass.range_constexpr(rows * HEAD_DIM // COMPUTE_THREADS):
                 publish(p.attn_o, item * rows * HEAD_DIM + i * COMPUTE_THREADS + tid,
@@ -606,7 +607,7 @@ class DraftBackboneKernel(DraftKernel):
         m = cute.make_rmem_tensor((4,), Float32)  # rows 8 i + g: g, g + 8 of each m16 tile
         lsum = cute.make_rmem_tensor((4,), Float32)
         o = cute.make_rmem_tensor((2, 2, 4), Float32)  # m16 tile, n8 tile, fragment
-        m.fill(-1e30)
+        m.fill(EMPTY_MAX)
         lsum.fill(0.0)
         o.fill(0.0)
         for blk in cutlass.range(blk0, blk1, unroll=1):
@@ -816,15 +817,7 @@ class DraftBackboneKernel(DraftKernel):
         item0 = (layer * self.kv_heads + kvh) * splits
         ml = cute.make_rmem_tensor((2,), Float32)
         fetch([(p.attn_ml, ((item0 + lane % splits) * rows + r) * 2, 2)], ml, epoch, uniform=True)
-        ms = cute.make_rmem_tensor((splits,), Float32)
-        mx = Float32(-1e30)
-        for s in cutlass.range_constexpr(splits):
-            ms[s] = cute.arch.shuffle_sync(ml[0], offset=s)
-            mx = cutlass.max(mx, ms[s])
-        den = Float32(0.0)
-        for s in cutlass.range_constexpr(splits):
-            ms[s] = cute.math.exp2(ms[s] - mx)
-            den = den + cute.arch.shuffle_sync(ml[1], offset=s) * ms[s]
+        ms, den = split_scales(ml, splits)
         num = cute.make_rmem_tensor((4,), Float32)
         num.fill(0.0)
         group = 8

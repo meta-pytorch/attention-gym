@@ -591,6 +591,9 @@ def test_describe_shows_a_replaced_release_fence(fence, shown):
     assert ("release_fence smem_async ->" in text) == (shown is not None), text
     if shown is not None:
         assert shown in text, text
+    assert ("Review the override" in op.describe(format="html")) == (
+        fence not in (None, "smem_async")
+    )
 
 
 def test_external_consumer_of_a_tma_ring_derives_no_release_fence():

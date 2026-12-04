@@ -16,6 +16,12 @@ _RUBIN_MIN_CUTEDSL = (4, 8)
 SM100_KERNELS_REQUIREMENT = "an SM100-family GPU (SM100, SM103, or SM107 with CuTeDSL 4.8+)"
 
 
+@functools.lru_cache(maxsize=8)
+def get_device_properties(device: torch.device | int) -> torch.cuda._CudaDeviceProperties:
+    """Return cached CUDA properties for a device or device ordinal."""
+    return torch.cuda.get_device_properties(device)
+
+
 @functools.cache
 def cutedsl_targets_rubin() -> bool:
     """Return whether the installed CuTeDSL can compile for SM107 (without importing it)."""
@@ -36,6 +42,13 @@ def runs_sm100_kernels(capability: tuple[int, int] | None) -> bool:
     if capability == _RUBIN:
         return cutedsl_targets_rubin()
     return capability in _SM100_FAMILY
+
+
+@functools.lru_cache(maxsize=8)
+def device_runs_sm100_kernels(device: torch.device | int) -> bool:
+    """Check a CUDA device already known to be available on the launch path."""
+    properties = get_device_properties(device)
+    return runs_sm100_kernels((properties.major, properties.minor))
 
 
 def cuda_runs_sm100_kernels(device: torch.device | int | None = None) -> bool:

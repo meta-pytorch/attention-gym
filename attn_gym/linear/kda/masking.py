@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import torch
 
+from attn_gym._cu_seqlens import validate_packed_offsets
+
 
 def _mask_inactive_rows(x: torch.Tensor, active_mask: torch.Tensor) -> torch.Tensor:
     """Use the optional Triton row kernel, falling back to ordinary ATen masking."""
@@ -94,16 +96,7 @@ def active_token_mask(x: torch.Tensor, cu_seqlens: torch.Tensor) -> torch.Tensor
     """
     if x.ndim < 2 or x.shape[0] != 1:
         raise ValueError(f"x must have packed shape [1, T, ...], got {tuple(x.shape)}")
-    if cu_seqlens.ndim != 1 or cu_seqlens.shape[0] < 2:
-        raise ValueError("cu_seqlens must have shape [num_sequences + 1]")
-    if cu_seqlens.dtype != torch.int32:
-        raise ValueError(f"cu_seqlens must have dtype torch.int32, got {cu_seqlens.dtype}")
-    if cu_seqlens.device != x.device:
-        raise ValueError(
-            f"cu_seqlens must be on the same device as x, got {cu_seqlens.device} and {x.device}"
-        )
-    if not cu_seqlens.is_contiguous():
-        raise ValueError("cu_seqlens must be contiguous")
+    validate_packed_offsets(cu_seqlens, x.device)
 
     token = torch.arange(x.shape[1], device=x.device, dtype=torch.int32)
     return token < cu_seqlens[-1]

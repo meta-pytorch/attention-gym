@@ -43,6 +43,7 @@ from attn_gym.linear._delta_rule.chunk_schedule import RaggedChunkMetadata, Sche
 from attn_gym.linear._delta_rule.span import (
     CHUNK_SIZE,
     normalize_backward_span,
+    normalize_span,
     prepare_span,
     zero_state,
 )
@@ -103,9 +104,8 @@ class ChunkKDASaved(NamedTuple):
 class ChunkKDAWarpdriveSaved(NamedTuple):
     """Forward tensors a warpdrive ``chunk_kda_prepare`` stores for ``chunk_kda_prepare_backward``.
 
-    warpdrive's backward reads the raw ``gate`` and keeps its factors on chip, so the tape carries
-    the gate instead of WY factors; ``cumulative_gate`` only feeds the fused factor pass behind
-    arbitrary-range summaries. warpdrive always runs packed, so the offsets are never ``None``.
+    warpdrive recomputes its factors on chip from ``gate`` and ``cu_seqlens``; the tape needs
+    neither Triton's scanned gates nor its chunk offsets.
     The ``plan_*`` tables are the forward's split summary plan, ``None`` when its summaries ran
     uncut: the backward runs the same pieces (NOTE [Staged piece plans] in
     ``attn_gym.linear._delta_rule.warpdrive.drivers.staged``). ``entry_states`` holds the piece
@@ -121,10 +121,8 @@ class ChunkKDAWarpdriveSaved(NamedTuple):
     k: torch.Tensor
     v: torch.Tensor
     gate: torch.Tensor
-    cumulative_gate: torch.Tensor
     beta: torch.Tensor
     cu_seqlens: torch.Tensor
-    chunk_offsets: torch.Tensor
     plan_work_items: torch.Tensor | None = None
     plan_work_count: torch.Tensor | None = None
     plan_cu_pieces: torch.Tensor | None = None
@@ -241,8 +239,6 @@ class ChunkKDAPrepared:
             self.saved.cumulative_gate,
             self.factors,
             _normalize_state(initial_state),
-            None,
-            None,
             self.metadata,
             scale=self.scale,
             output_final_state=output_final_state,
@@ -274,7 +270,6 @@ class ChunkKDAWarpdrivePrepared:
     """
 
     saved: ChunkKDAWarpdriveSaved
-    metadata: RaggedChunkMetadata
     scale: float
     fastmath: bool
     # ``kernel_options["intra_chunk_dtypes"]`` of every forward launch (summaries and ``run``).
@@ -343,7 +338,7 @@ class ChunkKDAWarpdrivePrepared:
             )
             return output.unsqueeze(0), final_state
         if initial_state is None:
-            initial_state = zero_state(saved.q, saved.v, self.metadata)
+            initial_state = zero_state(saved.q, saved.v, saved.cu_seqlens)
         else:
             initial_state = _normalize_warpdrive_state(initial_state)
         args = (
@@ -427,14 +422,8 @@ def chunk_kda_prepare(
             # warpdrive's with-state kernels are packed-only, so it always gets explicit
             # boundaries; arange keeps the launch capture-safe.
             cu_seqlens = torch.arange(2, dtype=torch.int32, device=q.device) * q.shape[1]
-    q, k, v, beta, metadata, cu_seqlens, chunk_offsets, scale = prepare_span(
-        q, k, v, beta, cu_seqlens=cu_seqlens, scale=scale
-    )
-    gate = gate.float()
-    cumulative_gate = _plain_gate_scan_op(gate, cu_seqlens, chunk_offsets, False)
-    if backend == "warpdrive":
-        assert metadata is not None and cu_seqlens is not None and chunk_offsets is not None
-        gate = normalize_compact_tensor(gate)
+        q, k, v, beta, scale = normalize_span(q, k, v, beta, scale=scale)
+        gate = normalize_compact_tensor(gate.float())
         validate_warpdrive_constraints(q, v)
         from attn_gym.linear._delta_rule.warpdrive.drivers import staged
 
@@ -449,13 +438,14 @@ def chunk_kda_prepare(
             tape = ChunkKDAWarpdriveInvariantSaved
         elif exact_recompute and pieces is None:
             tape = ChunkKDAWarpdriveExactSaved
-        saved = tape(
-            q, k, v, gate, cumulative_gate, beta, cu_seqlens, chunk_offsets,
-            *staged.plan_tables(launch),
-        )  # fmt: skip
+        saved = tape(q, k, v, gate, beta, cu_seqlens, *staged.plan_tables(launch))
         return ChunkKDAWarpdrivePrepared(
-            saved, metadata, scale, fastmath, intra_chunk_dtypes, exact_recompute, pieces
+            saved, scale, fastmath, intra_chunk_dtypes, exact_recompute, pieces
         )
+    q, k, v, beta, metadata, cu_seqlens, chunk_offsets, scale = prepare_span(
+        q, k, v, beta, cu_seqlens=cu_seqlens, scale=scale
+    )
+    cumulative_gate = _plain_gate_scan_op(gate.float(), cu_seqlens, chunk_offsets, False)
     factors = _prepare_chunk_kda_fwd(
         q,
         k,
@@ -763,16 +753,8 @@ def chunk_kda_prepare_backward(
     )
 
 
-# Deprecated aliases from the ``cudnn`` backend name.
-ChunkKDACudnnSaved = ChunkKDAWarpdriveSaved
-ChunkKDACudnnPrepared = ChunkKDAWarpdrivePrepared
-ChunkKDACudnnBackward = ChunkKDAWarpdriveBackward
-
 __all__ = [
     "ChunkKDABackward",
-    "ChunkKDACudnnBackward",
-    "ChunkKDACudnnPrepared",
-    "ChunkKDACudnnSaved",
     "ChunkKDAPrepared",
     "ChunkKDASaved",
     "ChunkKDAWarpdriveBackward",

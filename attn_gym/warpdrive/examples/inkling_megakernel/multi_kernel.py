@@ -91,7 +91,6 @@ from attn_gym.warpdrive.examples.inkling_megakernel.common import (
     MAX_BLOCKS,
     MIX_FLOATS,
     MIX_STAGES,
-    MLP_GATE,
     MSGDOWN,
     RING,
     STATES,
@@ -159,9 +158,7 @@ from attn_gym.warpdrive.examples.megakernel.tagged import (
     advance_epoch,
     fetch,
     load_vector,
-    load_words,
     publish,
-    unpack_tagged,
 )
 
 REDUCE = 9  # after the message-gate ops
@@ -623,7 +620,9 @@ class InklingMultiVisitKernel(InklingVisitKernel):
         polling the residual), or a gather of its gated streams (``common.gather``)."""
         per = self.hidden // COMPUTE_THREADS
         if cutlass.const_expr(kind >= ATTN_GATHER):
-            self.gather_token(p, t, kind == MLP_GATHER, epoch, tid, warp, lane)
+            self.gather(
+                p, epoch, tid, warp, lane, mlp=kind == MLP_GATHER, token=t, backoff=BACKOFF_NS
+            )
         elif cutlass.const_expr(kind == MLP_PROLOGUE):
             self.mlp_token_rows(p, t, epoch, tid, warp, lane)
         else:
@@ -1657,27 +1656,7 @@ class InklingMultiVisitKernel(InklingVisitKernel):
                 hit = mine & (index == i)
                 taken = taken | (Int32(hit) << i)
                 keys[i] = cutlass.select_(hit, gone, keys[i])
-        # A chosen expert's slot counts the chosen experts below it: an exclusive scan over
-        # lanes of their counts, then the lane's own lower bits.
-        count = cute.arch.popc(taken)
-        below = count
-        for step in cutlass.range_constexpr(5):
-            up = cute.arch.shuffle_sync_up(below, offset=1 << step)
-            below = below + cutlass.select_(lane >= (1 << step), up, Int32(0))
-        slot = below - count
-        self.chosen_words(p)[token * 32 + lane] = taken | (slot << 8)
-        chosen = Float32(0.0)
-        for i in cutlass.range_constexpr(n):
-            if (taken >> i) & 1:
-                p.route[token, k + slot] = scores[i]
-                chosen = chosen + scores[i]
-                slot = slot + 1
-        total = group_sum(chosen, 32)
-        cute.arch.sync_warp()
-        if lane < k:
-            weight = p.route[token, k + lane] / (total + Float32(1e-20)) * self.route_scale
-            p.route[token, k + lane] = weight
-        cute.arch.sync_warp()
+        self.store_routing(p, token, lane, taken, scores, self.chosen_words(p))
 
     @cute.jit
     def build_union(self, p, epoch, tid, warp, lane):
@@ -1887,18 +1866,6 @@ class InklingMultiVisitKernel(InklingVisitKernel):
         return w
 
     @cute.jit
-    def stream_value_token(self, p, s, i, t):
-        query = self.gate_input(s)
-        value = Float32(0.0)
-        if s == MLP_GATE:
-            resid, _tag = unpack_tagged(load_words(p.resid, t * self.hidden + i, 1)[0])
-            value = self.mixed_state(p, query, p.num_blocks + p.boundary, resid, i, token=t)
-        else:
-            h = Float32(p.h[t * self.hidden + i])
-            value = self.mixed_state(p, query, p.num_blocks, h, i, token=t)
-        return value
-
-    @cute.jit
     def gatemix(self, p, w, tile, s, epoch, warp, lane):
         """``common``'s GATEMIX for every token: the tokens' h (bf16 sums of the MSGDOWN
         partials and the message half) go to ATT once, then each stage's F and G rows serve
@@ -1913,7 +1880,7 @@ class InklingMultiVisitKernel(InklingVisitKernel):
         for stage in cutlass.range_constexpr(MIX_STAGES):
             i = (tile * MIX_STAGES + stage) * ROWS + row
             for t in cutlass.range_constexpr(nt):
-                xm[stage, t, 0] = self.stream_value_token(p, s, i, t)
+                xm[stage, t, 0] = self.stream_value(p, s, i, token=t)
                 xm[stage, t, 1] = g.messages[s, t * self.hidden + i]
         per = -(-nt * GATE_RANK // COMPUTE_THREADS)
         stride = GATES * GATE_RANK
@@ -1963,36 +1930,6 @@ class InklingMultiVisitKernel(InklingVisitKernel):
         # The next item rewrites ATT.
         self.csync.sync()
         return w
-
-    @cute.jit
-    def gather_token(self, p, t, mlp: cutlass.Constexpr, epoch, tid, warp, lane):
-        """``common.gather`` of token ``t``: its gated streams (the MLP's, or the attention's
-        q, k and v) RMS-normalized into xs rows ``s * tokens + t``."""
-        h, nt = self.hidden, self.tokens
-        per = h // COMPUTE_THREADS
-        first, n = (MLP_GATE, 1) if mlp else (0, self.streams)
-        norms = p.post_norm if mlp else p.attn_norms
-        weights = cute.make_rmem_tensor((n, per), BFloat16)
-        for s in cutlass.range_constexpr(n):
-            for r in cutlass.range_constexpr(per):
-                weights[s, r] = norms[s, r * COMPUTE_THREADS + tid]
-        vals = cute.make_rmem_tensor((n * per,), Float32)
-        segments = [(p.gate.gated, (t * GATES + first + s) * h + r * COMPUTE_THREADS + tid, 1)
-                    for s in range(n) for r in range(per)]  # fmt: skip
-        fetch(segments, vals, epoch, uniform=True, backoff=BACKOFF_NS)
-        squares = []
-        for s in cutlass.range_constexpr(n):
-            ss = Float32(0.0)
-            for r in cutlass.range_constexpr(per):
-                ss = ss + vals[s * per + r] * vals[s * per + r]
-            squares.append(ss)
-        squares = cta_sum(p.red, self.csync, squares, 2, warp, lane)
-        for s in cutlass.range_constexpr(n):
-            rinv = cute.math.rsqrt(squares[s] * fp32_reciprocal(h) + Float32(self.rms_eps))
-            for r in cutlass.range_constexpr(per):
-                k = r * COMPUTE_THREADS + tid
-                p.xs[s * nt + t, k] = BFloat16(Float32(weights[s, r]) * (vals[s * per + r] * rinv))
-        self.csync.sync()
 
 
 class InklingMultiQuantVisitKernel(InklingMultiVisitKernel, InklingQuantVisitKernel):

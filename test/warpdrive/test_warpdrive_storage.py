@@ -171,7 +171,7 @@ def test_rank1_buffer_layout_is_its_stage_mode():
     compile_flat_buffer.cache_clear()  # stage facts are recorded only while tracing
     op = FlatBuffer()
     compile_flat_buffer.__wrapped__(op)
-    res = op._ws_smem["F"]
+    res = op._ws_results.smem["F"]
     assert (res.nbytes, res.stages, res.stage_stride, res.stage_bytes) == (128, 32, 4, 4)
 
 

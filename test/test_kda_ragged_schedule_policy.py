@@ -6,8 +6,6 @@ end-to-end kernel spy needs a GPU. Rationale: ``GridScheduler.resolve_flat``.
 
 from __future__ import annotations
 
-from dataclasses import replace
-
 import pytest
 import torch
 
@@ -18,7 +16,6 @@ from attn_gym.linear._delta_rule.triton import chunk_scheduler
 from attn_gym.linear._delta_rule.triton.chunk_scheduler import (
     GridScheduler,
     RaggedChunkMetadata,
-    ScheduleKind,
     ScheduleRequest,
     chunk_capacity,
 )
@@ -55,15 +52,15 @@ def test_heavy_ragged_kernels_stay_static_under_auto(monkeypatch, shape):
         monkeypatch, subtasks, lengths, ScheduleRequest.AUTO, auto_persistent=True
     )
     # The generic wave rule alone would pick the slower persistent variant here.
-    assert generic.kind is ScheduleKind.PERSISTENT
+    assert generic is not None and generic > 0
     static = resolve_on_sm100(
         monkeypatch, subtasks, lengths, ScheduleRequest.AUTO, auto_persistent=False
     )
-    assert static == replace(generic, kind=ScheduleKind.STATIC)
+    assert static is None
     explicit = resolve_on_sm100(
         monkeypatch, subtasks, lengths, ScheduleRequest.PERSISTENT, auto_persistent=False
     )
-    assert explicit.kind is ScheduleKind.PERSISTENT
+    assert explicit == generic
 
 
 @pytest.mark.parametrize(

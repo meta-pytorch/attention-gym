@@ -4,6 +4,7 @@ import pytest
 import torch
 from torch.utils._pytree import tree_map
 
+from attn_gym._backends.arch import cuda_runs_sm100_kernels
 from attn_gym.sparse import AuxRequest, RopePair, gather_attn
 from attn_gym.testing.gather_attn import (
     AttentionInputs,
@@ -169,12 +170,17 @@ def test_reference_matches_joint_score_and_latent_value_oracle():
         torch.testing.assert_close(a, b)
 
 
-@pytest.mark.parametrize("backend", ["triton", "cute"])
-@pytest.mark.parametrize("window", [0, 7])
-def test_zero_width_rope_has_empty_gradients(backend, window):
+@pytest.mark.parametrize(
+    "backend,window,kv_heads",
+    [("triton", 0, 1), ("triton", 7, 1), ("cute", 0, 1), ("cute", 7, 1), ("triton", 7, 2)],
+)
+def test_zero_width_rope_has_empty_gradients(backend, window, kv_heads):
     skip_unsupported(backend)
+    if kv_heads > 1 and not cuda_runs_sm100_kernels():
+        pytest.skip("SM100-family GPU required for grouped gather attention")
     inputs = make_inputs(
-        heads=2 if backend == "triton" else 64,
+        heads=2 * kv_heads if backend == "triton" else 64,
+        latent_dim=64 if kv_heads > 1 else 512,
         rope_dim=0,
         local=window != 0,
         seq_len=17,
@@ -182,7 +188,8 @@ def test_zero_width_rope_has_empty_gradients(backend, window):
         with_docs=True,
         with_sink=False,
     )
-    q, kv = inputs.query, inputs.sparse_kv
+    q = inputs.query
+    kv = inputs.sparse_kv.expand(-1, kv_heads, -1, -1)
     qr = q.new_empty((*q.shape[:-1], 0)).requires_grad_()
     kr = kv.new_empty((*kv.shape[:-1], 0)).requires_grad_()
     kwargs = {
@@ -197,6 +204,7 @@ def test_zero_width_rope_has_empty_gradients(backend, window):
     latent_inputs = (q, kv)
     rope_inputs = (qr, kr)
     if local is not None:
+        local = local.expand(-1, kv_heads, -1, -1)
         lr = local.new_empty((*local.shape[:-1], 0)).requires_grad_()
         local_pair = (local, lr)
         latent_inputs += (local,)
@@ -377,8 +385,8 @@ def test_triton_paired_forced_int64(window, monkeypatch):
         torch.testing.assert_close(a, b)
 
 
-@pytest.mark.parametrize("window", [0, 7])
-def test_triton_paired_operator_contracts(window):
+@pytest.mark.parametrize("window,rope_width", [(0, 64), (7, 64), (7, 0)])
+def test_triton_paired_operator_contracts(window, rope_width):
     skip_unsupported("triton")
     from attn_gym.sparse.gather_attn.impl.ops import _gather_attn_bwd_op, _gather_attn_fwd_op
 
@@ -391,13 +399,18 @@ def test_triton_paired_operator_contracts(window):
         args[n] for n in ("kv_indices", "attention_sink", "cu_seqlens", "cu_seqlens_k")
     )
     fwd = (q, sp, local, indices, sink, cu, cuk, window, True, 0.0625)
-    ropes = {"query_rope": qr, "sparse_rope": sr, "local_rope": lr}
+    ropes = {
+        "query_rope": qr[..., :rope_width],
+        "sparse_rope": sr[..., :rope_width],
+        "local_rope": None if lr is None else lr[..., :rope_width],
+    }
     for training in (False, True):
         torch.library.opcheck(
             _gather_attn_fwd_op, (*fwd, training, "triton"), {**ropes, "autotune": True}
         )
     out, lse, state = _gather_attn_fwd_op(*fwd, True, "triton", **ropes, autotune=True)
-    assert state == [None, None]
+    if rope_width:
+        assert state == [None, None]
     torch.library.opcheck(
         _gather_attn_bwd_op,
         (
@@ -423,30 +436,42 @@ def test_triton_paired_operator_contracts(window):
 
 @pytest.mark.parametrize("warn_only", [False, True])
 @pytest.mark.parametrize("after_forward", [False, True])
-def test_triton_paired_determinism(warn_only, after_forward):
+@pytest.mark.parametrize(
+    "heads,dim,rope,local,window,packed,batch",
+    [
+        (16, 128, 32, False, 0, True, 1),
+        (17, 96, 16, True, 7, True, 1),
+        (16, 512, 128, True, 7, True, 1),
+        (64, 512, 64, False, 0, False, 2),
+        (128, 128, 64, True, 7, True, 1),
+    ],
+)
+def test_triton_paired_determinism(
+    warn_only, after_forward, heads, dim, rope, local, window, packed, batch
+):
     skip_unsupported("triton")
-    inputs = make_inputs(heads=16, latent_dim=128, rope_dim=64, local=False)
+    inputs = make_inputs(
+        heads=heads, latent_dim=dim, rope_dim=rope, local=local, with_docs=packed, batch=batch
+    )
+    ref_inputs = as_fp64(inputs)
+    kwargs = {"sliding_window_size": window, "scale": 0.0625}
+    grad = torch.randn_like(latent(inputs.query))
+    ref = gather_attn(**ref_inputs.kwargs(), **kwargs, impl="reference")
+    ref_grads = torch.autograd.grad(ref, ref_inputs.differentiable(), grad.double())
     enabled = torch.are_deterministic_algorithms_enabled()
     old_warn = torch.is_deterministic_algorithms_warn_only_enabled()
     try:
-        if not after_forward:
-            torch.use_deterministic_algorithms(True, warn_only=warn_only)
-        out = gather_attn(
-            **inputs.kwargs(),
-            sliding_window_size=0,
-            scale=0.0625,
-            kernel_options={"backend": "triton"},
-        )
+        torch.use_deterministic_algorithms(not after_forward, warn_only=warn_only)
+        out = gather_attn(**inputs.kwargs(), **kwargs, kernel_options={"backend": "triton"})
         torch.use_deterministic_algorithms(True, warn_only=warn_only)
-        context = (
-            pytest.warns(UserWarning, match="no deterministic backward")
-            if warn_only
-            else pytest.raises(RuntimeError, match="no deterministic backward")
-        )
-        with context:
-            gs = torch.autograd.grad(out, inputs.differentiable(), torch.randn_like(out))
-        if warn_only:
-            assert all(torch.isfinite(g).all() for g in gs)
+        grads = torch.autograd.grad(out, inputs.differentiable(), grad, retain_graph=True)
+        assert_numerics(out, ref, "output")
+        for i, (got, expected) in enumerate(zip(grads, ref_grads, strict=True)):
+            assert_numerics(got, expected, f"gradient {i}")
+        for _ in range(2):
+            repeated = torch.autograd.grad(out, inputs.differentiable(), grad, retain_graph=True)
+            for got, expected in zip(repeated, grads, strict=True):
+                torch.testing.assert_close(got, expected, atol=0, rtol=0)
     finally:
         torch.use_deterministic_algorithms(enabled, warn_only=old_warn)
 

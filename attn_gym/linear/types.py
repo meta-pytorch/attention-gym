@@ -84,11 +84,10 @@ class ReplayState(NamedTuple):
 class BackendOptions(TuningOptions, total=False):
     """Backend selection and tuning shared by optimized linear-attention operations."""
 
-    backend: Literal["auto", "fused", "warpdrive", "cudnn"]
+    backend: Literal["auto", "fused", "warpdrive"]
     """Choose the optimized chunk backend. With CuTeDSL installed, ``"auto"`` prefers warpdrive on
     SM100 and SM103, and on SM107 with CuTeDSL 4.8+.
-    Set ``"warpdrive"`` or ``"fused"`` (Triton) to require that backend; ``"cudnn"``,
-    warpdrive's former name, is an alias of ``"warpdrive"``.
+    Set ``"warpdrive"`` or ``"fused"`` (Triton) to require that backend.
     See "Chunk backend selection" in ``docs/linear.md``."""
 
 
@@ -173,7 +172,7 @@ class RecurrentKernelOptions(TuningOptions, total=False):
 # Accepted values and defaults of the option dicts above; see ``KernelOptionSpec``.
 SPLIT_OPTION_SPEC: KernelOptionSpec = {
     **TUNING_OPTION_SPEC,
-    "backend": (("auto", "fused", "warpdrive", "cudnn"), "auto"),
+    "backend": (("auto", "fused", "warpdrive"), "auto"),
     "split_backward": (bool, False),
     "split_forward": (bool, False),
     "batch_invariant": (bool, False),

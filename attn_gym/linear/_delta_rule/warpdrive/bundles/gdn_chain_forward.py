@@ -31,26 +31,21 @@ instead of five times. Every kernel is a warpdrive kernel (``piece_chain``, ``gd
 descriptors. A buffer that two kernels read through different signature types (the summary's
 ``state_out`` is the state chain's ``H``) is passed twice, once per type."""
 
+from functools import partial
+
 import cuda.bindings.driver as cuda
 import cutlass
 from cutlass import cute
-from cutlass.cute.runtime import make_fake_compact_tensor
 
 from attn_gym._backends.cute.utils import requires_int64_abi
-from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache
+from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
 
 from .. import gdn_prefill, gdn_summary, gdn_tinv, piece_chain
-from ..contract import get_dtype
-from ..work_tables import WORK_ITEM_FIELDS
-from .tvm_ffi import (
-    make_compact_signature_tensor,
-    make_counter_signature,
-    make_cu_seqlens_signature,
-    make_strided_signature_tensor,
-)
+from ..common import GDN_B_T as B_T
+from ..contract import floating_tensor_dtype, get_dtype
+from .tvm_ffi import make_dynamic_signature_tensor, tma_slots_signature, work_items_signature
 
 OPT_LEVEL = 2
-B_T = gdn_prefill.B_T
 
 
 @cute.jit
@@ -90,7 +85,6 @@ def chain_forward_host(
     state_m_chain: cute.Tensor,
     state_x_chain: cute.Tensor,
     seed: cute.Tensor | None,
-    seed_indices: cute.Tensor | None,
     state_x_prefill: cute.Tensor,
     final_state: cute.Tensor | None,
     tma_slots: cute.Tensor,
@@ -153,7 +147,7 @@ def chain_forward_host(
         state_x_chain,
         seed,
         main_rows,
-        seed_indices,
+        None,
         stream,
     )
     prefill_op, prefill_sms = prefill_cfg
@@ -190,48 +184,27 @@ def _compile_chain_forward(
     num_sm,
     d_k,
     d_v,
-    log_gate,
-    enable_checkpoints,
-    has_seed_indices,
-    has_final_indices,
     chain_rows,
     use_int64_offsets,
 ):
     """Compile the chain forward launch for one static configuration (dtypes, heads-independent
-    gate and state flags, dims, chain rows, device target); every extent is symbolic.
+    state presence, dims, chain rows, device target); every extent is symbolic.
     ``use_int64_offsets`` widens the extents for tensors past the int32 ABI (strides are always
     int64, as upstream traced them)."""
-    sym_int = cute.sym_int64 if use_int64_offsets else cute.sym_int
+    extent = cute.sym_int64 if use_int64_offsets else cute.sym_int
+    tensor = partial(make_dynamic_signature_tensor, use_int64_offsets=use_int64_offsets)
 
-    def tensor(dtype, rank, align):
-        return make_strided_signature_tensor(
-            dtype,
-            tuple(sym_int() for _ in range(rank)),
-            assumed_align=align,
-            use_int64_offsets=True,
-            stride_divisibility=1,
-        )
-
-    def work_items():
-        return make_compact_signature_tensor(
-            cutlass.Int32, (sym_int(), WORK_ITEM_FIELDS), assumed_align=16
-        )
-
-    def rows():
-        return make_compact_signature_tensor(cutlass.Int32, (sym_int(),), assumed_align=16)
+    def int_vector(align: int = 4):
+        return make_fake_compact_tensor(cutlass.Int32, (extent(),), assumed_align=align)
 
     def summary_state():
-        # The summary's outputs and the prefill's seed read the compact [P, HO, D, d_k] chain
-        # states whose inner extent is a multiple of d_k (16-byte vector accesses).
+        # The summary and prefill vector accesses need a compact, divisible inner mode.
         return make_fake_compact_tensor(
-            state_dtype,
-            (sym_int(), sym_int(), sym_int(), sym_int(divisibility=d_k)),
-            stride_order=(3, 2, 1, 0),
-            assumed_align=16,
+            state_dtype, (extent(), extent(), extent(), extent(divisibility=d_k))
         )
 
-    tinv_cfg = gdn_tinv.bundle_hook(io_dtype, d_k, num_sm, log_gate)
-    summary_cfg = gdn_summary.bundle_hook(io_dtype, state_dtype, d_k, d_v, log_gate)
+    tinv_cfg = gdn_tinv.bundle_hook(io_dtype, d_k, num_sm)
+    summary_cfg = gdn_summary.bundle_hook(io_dtype, state_dtype, d_k, d_v)
     prefill_cfg = gdn_prefill.bundle_hook(
         io_dtype,
         state_dtype,
@@ -239,24 +212,11 @@ def _compile_chain_forward(
         num_sm=num_sm,
         use_initial_state=True,
         store_final_state=final_dtype is not None,
-        enable_checkpoints=enable_checkpoints,
-        log_gate=log_gate,
         tinv_source="gmem",
         d_k=d_k,
         d_v=d_v,
-        has_final_indices=has_final_indices,
     )
-    flags = (
-        num_sm,
-        d_k,
-        d_v,
-        log_gate,
-        enable_checkpoints,
-        has_seed_indices,
-        has_final_indices,
-        chain_rows,
-        use_int64_offsets,
-    )
+    flags = (num_sm, d_k, d_v, chain_rows, use_int64_offsets)
     dtypes = (io_dtype, state_dtype, final_dtype, gate_dtype, beta_dtype, seed_dtype)
     name = "gdn_chain_forward_" + "_".join(str(int(flag)) for flag in flags)
     name += "_" + "_".join("none" if dtype is None else dtype.__name__.lower() for dtype in dtypes)
@@ -270,33 +230,30 @@ def _compile_chain_forward(
         chain_rows,
         *(cutlass.Int32(0) for _ in range(3)),
         cutlass.Float32(0),
-        tensor(io_dtype, 3, 16),
-        tensor(io_dtype, 3, 16),
-        tensor(io_dtype, 3, 16),
-        tensor(gate_dtype, 2, 16),
-        tensor(beta_dtype, 2, 16),
-        tensor(io_dtype, 3, 16),
-        make_cu_seqlens_signature(sym_int(), assumed_align=4),
-        make_counter_signature(sym_int()),
-        rows(),
-        rows(),
-        make_counter_signature(sym_int()),
-        make_counter_signature(sym_int()),
-        work_items(),
-        work_items(),
-        make_counter_signature(sym_int()),
-        make_counter_signature(sym_int()),
-        tensor(cutlass.Int32, 2, 16),
-        make_counter_signature(sym_int()),
-        tensor(io_dtype, 4, 128),
-        summary_state(),
-        summary_state(),
-        *(tensor(state_dtype, 4, 16) for _ in range(3)),
-        tensor(seed_dtype, 4, 4) if seed_dtype is not None else None,
-        make_counter_signature(sym_int()) if has_seed_indices else None,
-        summary_state(),
-        tensor(final_dtype, 4, 16) if final_dtype is not None else None,
-        make_compact_signature_tensor(cutlass.Int64, (sym_int(), 16), assumed_align=128),
+        *(tensor(io_dtype, 3) for _ in range(3)),  # q, k, v
+        tensor(gate_dtype, 2),
+        tensor(beta_dtype, 2),
+        tensor(io_dtype, 3),  # o
+        int_vector(),  # cu_seqlens
+        int_vector(),  # cu_pieces
+        int_vector(align=16),  # main_rows
+        int_vector(align=16),  # summary_rows
+        int_vector(),  # main_count
+        int_vector(),  # summary_count
+        work_items_signature(extent()),
+        work_items_signature(extent()),  # work_items_summary
+        int_vector(),  # scheduler_all
+        int_vector(),  # scheduler_prefill
+        tensor(cutlass.Int32, 2),  # tinv_rows
+        int_vector(),  # tinv_row_count
+        tensor(io_dtype, 4, assumed_align=128),  # tinv
+        summary_state(),  # state_h_summary
+        summary_state(),  # state_m_summary
+        *(tensor(state_dtype, 4) for _ in range(3)),  # state_h/m/x_chain
+        tensor(seed_dtype, 4, assumed_align=4),
+        summary_state(),  # state_x_prefill
+        tensor(final_dtype, 4),
+        tma_slots_signature(extent()),
         name=name,
         opt_level=OPT_LEVEL,
     )
@@ -310,43 +267,19 @@ def build_chain_forward(
     gate,
     beta,
     o,
-    cu_seqlens,
-    cu_pieces,
-    main_rows,
-    summary_rows,
-    main_count,
-    summary_count,
-    work_items,
-    work_items_summary,
-    scheduler_all,
-    scheduler_summary,
-    scheduler_prefill,
-    tinv_rows,
-    tinv_row_count,
     tinv,
     state_h,
     state_m,
     state_x,
     seed,
-    seed_indices,
     final_state,
-    final_indices,
-    checkpoints,
-    tma_slots,
-    pieces,
-    heads_out,
-    num_seqs,
     b_t,
-    log_gate,
-    checkpoint_every_n_tokens,
-    scale,
     chain_rows,
     num_sm,
 ):
     """Return the compiled chain forward launch over the buffers of one plan: compiled (and
-    persisted) once per static configuration (dtypes, dims, gate flags, checkpoint, seed and
-    final-state presence, chain rows, device); ``pieces``, ``heads_out`` and ``num_seqs`` are
-    launch arguments."""
+    persisted) once per static configuration (dtypes, dims, seed and final-state presence,
+    chain rows, device)."""
     if b_t != B_T:
         raise ValueError(f"the GDN chain runs b_t={B_T} chunks, got {b_t}")
     if state_h.dtype != state_x.dtype or state_h.dtype != state_m.dtype:
@@ -365,22 +298,17 @@ def build_chain_forward(
         state_x,
         seed,
         final_state,
-        checkpoints,
     )
     return _compile_chain_forward.by_args(
         get_dtype(q.dtype),
         get_dtype(state_x.dtype),
-        get_dtype(final_state.dtype) if final_state is not None else None,
+        floating_tensor_dtype(final_state),
         get_dtype(gate.dtype),
         get_dtype(beta.dtype),
-        get_dtype(seed.dtype) if seed is not None else None,
+        floating_tensor_dtype(seed),
         int(num_sm),
         int(q.shape[2]),
         int(v.shape[2]),
-        bool(log_gate),
-        int(checkpoint_every_n_tokens) > 0,
-        seed_indices is not None,
-        final_indices is not None,
         int(chain_rows),
         use_int64_offsets,
     )
@@ -388,7 +316,6 @@ def build_chain_forward(
 
 def run_chain_forward(
     compiled,
-    *,
     q,
     k,
     v,
@@ -396,43 +323,23 @@ def run_chain_forward(
     beta,
     o,
     cu_seqlens,
-    cu_pieces,
-    main_rows,
-    summary_rows,
-    main_count,
-    summary_count,
-    work_items,
-    work_items_summary,
-    scheduler_all,
-    scheduler_prefill,
-    tinv_rows,
-    tinv_row_count,
-    tinv,
-    state_h,
-    state_m,
-    state_x,
+    chain,
     seed,
-    seed_indices,
     final_state,
     tma_slots,
-    pieces,
-    heads_out,
-    num_seqs,
-    scale,
-    scheduler_summary=None,
-    final_indices=None,
-    checkpoints=None,
-    checkpoint_every_n_tokens=0,
+    *,
+    pieces: int,
+    heads_out: int,
+    num_seqs: int,
+    scale: float,
 ) -> None:
-    """Replay the chain forward on the current stream: one crossing into the DSL for the five
-    launches.  The plan validated the contract at build, so nothing here raises. The trailing
-    keywords only shape the build; they are accepted so a caller replays with the build's
-    buffers."""
+    """Replay the five chain-forward launches in one call on the current stream."""
+    state_h, state_m, state_x = chain["state_h"], chain["state_m"], chain["state_x"]
     compiled(
-        int(pieces),
-        int(heads_out),
-        int(num_seqs),
-        float(scale),
+        pieces,
+        heads_out,
+        num_seqs,
+        scale,
         q,
         k,
         v,
@@ -440,25 +347,24 @@ def run_chain_forward(
         beta,
         o,
         cu_seqlens,
-        cu_pieces,
-        main_rows,
-        summary_rows,
-        main_count,
-        summary_count,
-        work_items,
-        work_items_summary,
-        scheduler_all,
-        scheduler_prefill,
-        tinv_rows,
-        tinv_row_count,
-        tinv,
+        chain["cu_pieces"],
+        chain["main_rows"],
+        chain["summary_rows"],
+        chain["main_count"],
+        chain["summary_count"],
+        chain["work_items"],
+        chain["work_items_summary"],
+        chain["scheduler_all"],
+        chain["scheduler_prefill"],
+        chain["tinv_rows"],
+        chain["tinv_row_count"],
+        chain["tinv"],
         state_h,
         state_m,
         state_h,
         state_m,
         state_x,
         seed,
-        seed_indices,
         state_x,
         final_state,
         tma_slots,

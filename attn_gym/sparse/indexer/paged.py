@@ -5,6 +5,7 @@ from typing import Literal, TypedDict
 import torch
 from torch import Tensor
 
+from attn_gym._cu_seqlens import validate_paged_metadata
 from attn_gym.types import Impl, KernelOptionSpec, resolve_impl, validate_kernel_options
 
 from .ops import _paged_indexer_op
@@ -116,17 +117,14 @@ def paged_lightning_indexer(
     options = validate_kernel_options(
         kernel_options, PAGED_KERNEL_OPTION_SPEC, op_name="paged_lightning_indexer"
     )
-    operands = {
-        "query": query,
-        "key_cache": key_cache,
-        "weights": weights,
-        "block_table": block_table,
-        "cu_seqlens_q": cu_seqlens_q,
-        "seqused_k": seqused_k,
-    }
-    if query_positions is not None:
-        operands["query_positions"] = query_positions
-    for name, tensor in operands.items():
+    for name, tensor in (
+        ("query", query),
+        ("key_cache", key_cache),
+        ("weights", weights),
+        ("block_table", block_table),
+        ("cu_seqlens_q", cu_seqlens_q),
+        ("seqused_k", seqused_k),
+    ):
         if not isinstance(tensor, Tensor):
             raise TypeError(f"{name} must be a torch.Tensor.")
     for name, value in (("topk", topk), ("compress_ratio", compress_ratio)):
@@ -142,29 +140,30 @@ def paged_lightning_indexer(
     if weights.shape != (tokens, heads):
         raise ValueError("weights must have shape [tokens, heads].")
     q_scale, k_scale = unpack_block_scales(scales)
-    if scales is not None:
-        validate_precision(query, key_cache, weights, q_scale, k_scale)
-    elif not query.is_floating_point():
-        raise TypeError("query must have a floating-point dtype.")
-    elif key_cache.dtype != query.dtype or weights.dtype != query.dtype:
-        raise TypeError("query, key_cache, and weights must have the same dtype.")
-    if seqused_k.ndim != 1:
-        raise ValueError("seqused_k must have shape [num_sequences].")
-    sequences = seqused_k.shape[0]
-    if block_table.ndim != 2 or block_table.shape[0] != sequences:
-        raise ValueError("block_table must have shape [num_sequences, max_candidate_pages].")
-    if cu_seqlens_q.shape != (sequences + 1,):
-        raise ValueError("cu_seqlens_q must have shape [num_sequences + 1].")
-    if query_positions is not None and query_positions.shape != (tokens,):
-        raise ValueError("query_positions must have shape [tokens].")
-    for name, tensor in operands.items():
-        if tensor.device != query.device:
-            raise ValueError(f"{name} must be on query.device.")
-        if name not in ("query", "key_cache", "weights"):
-            if tensor.dtype != torch.int32:
-                raise TypeError(f"{name} must have dtype int32.")
-            if name != "block_table" and not tensor.is_contiguous():
-                raise ValueError(f"{name} must be contiguous.")
+    validate_precision(query, key_cache, weights, q_scale, k_scale, paged=True)
+    device = query.device
+    validate_paged_metadata(
+        cu_seqlens_q,
+        seqused_k,
+        ("block_table", block_table),
+        device=device,
+        reference_name="query",
+    )
+    if key_cache.device != device:
+        raise ValueError("key_cache must be on query.device.")
+    if weights.device != device:
+        raise ValueError("weights must be on query.device.")
+    if query_positions is not None:
+        if not isinstance(query_positions, Tensor):
+            raise TypeError("query_positions must be a torch.Tensor.")
+        if query_positions.shape != (tokens,):
+            raise ValueError("query_positions must have shape [tokens].")
+        if query_positions.dtype != torch.int32:
+            raise TypeError("query_positions must have dtype int32.")
+        if not query_positions.is_contiguous():
+            raise ValueError("query_positions must be contiguous.")
+        if query_positions.device != device:
+            raise ValueError("query_positions must be on query.device.")
     if selected_impl == Impl.REFERENCE:
         from .impl.paged_reference import launch
 

@@ -65,7 +65,8 @@ from .. import (
     kda_prefill,
     kda_recompute,
 )
-from ..kda_common import B_T, TORCH_NAMES, operand_dtypes
+from ..common import GDN_B_T, KDA_B_T, TORCH_NAMES, chunk_series_rows
+from ..kda_common import operand_dtypes
 from ..ragged import new_tma_slots
 from . import summary
 from .plan import SummaryCost, _num_sm
@@ -218,11 +219,10 @@ class _Variant(NamedTuple):
 
     cost: SummaryCost
     chunk: int  # tokens per summary chunk
-    checkpoint_rows: Callable[[int, int], int]  # (tokens, pieces) -> recompute checkpoint rows
 
 
-KDA = _Variant(KDA_SUMMARY_COST, B_T, kda_recompute.checkpoint_rows)
-GDN = _Variant(GDN_SUMMARY_COST, gdn_summary.B_T, gdn_recompute.checkpoint_rows)
+KDA = _Variant(KDA_SUMMARY_COST, KDA_B_T)
+GDN = _Variant(GDN_SUMMARY_COST, GDN_B_T)
 
 
 def plan(variant: _Variant, v: torch.Tensor, cu_seqlens: torch.Tensor) -> _Launch | None:
@@ -273,7 +273,7 @@ def _launchable(variant: _Variant, launch: _Launch | None, *operands: torch.Tens
     _, k, v = operands[:3]
     tokens, heads, dim_v = v.shape
     dim_k = k.shape[-1]
-    checkpoints = variant.checkpoint_rows(tokens, launch.map_rows) * dim_v * dim_k
+    checkpoints = chunk_series_rows(tokens, launch.map_rows, variant.chunk) * dim_v * dim_k
     maps = launch.map_rows * (dim_v + dim_k) * dim_k
     return max(checkpoints, maps) * heads <= 2**31 - 1
 
@@ -522,10 +522,17 @@ def backward_pieces(
         )  # fmt: skip
 
     return _backward_pieces(
-        launch, k, v, cu_seqlens, initial_state, KDA.checkpoint_rows(tokens, launch.map_rows),
-        forward_summary=forward_summary, reverse_summary=reverse_summary, recompute=recompute,
+        launch,
+        k,
+        v,
+        cu_seqlens,
+        initial_state,
+        kda_recompute.checkpoint_rows(tokens, launch.map_rows),
+        forward_summary=forward_summary,
+        reverse_summary=reverse_summary,
+        recompute=recompute,
         fastmath=fastmath,
-    )  # fmt: skip
+    )
 
 
 def _exit_cotangents(
@@ -676,10 +683,17 @@ def gdn_backward_pieces(
         gdn_recompute.gdn_recompute(k, v, gate, tinv, *items, checkpoints, state_in=states)
 
     return _backward_pieces(
-        launch, k, v, cu_seqlens, initial_state, GDN.checkpoint_rows(v.shape[0], launch.map_rows),
-        forward_summary=forward_summary, reverse_summary=reverse_summary, recompute=recompute,
+        launch,
+        k,
+        v,
+        cu_seqlens,
+        initial_state,
+        chunk_series_rows(v.shape[0], launch.map_rows, GDN_B_T),
+        forward_summary=forward_summary,
+        reverse_summary=reverse_summary,
+        recompute=recompute,
         tinv=tinv,
-    )  # fmt: skip
+    )
 
 
 @_on_device

@@ -17,7 +17,7 @@
 #
 # Modified by Attention Gym in 2026: derived from cudnn-frontend v1.30.0
 # (python/cudnn/linear_attention/frost/kernel/gdn_warmup_backward_f16.py); the launch compiles
-# through jit_cache on fake-tensor TVM-FFI signatures (legacy placeholder ABI) with an int64-shape
+# through jit_cache on fake-tensor TVM-FFI signatures with an int64-shape
 # variant, after launch-contract validation; the unused device/stream and bprop_module arguments
 # and the GDP d_v=64 bprop fork dropped; the upstream-only expand_num, safe_gate/A_log/dt_bias,
 # beta-sigmoid, negative-eigenvalue, log2_threshold-override, and compact_qdo host paths removed at
@@ -30,9 +30,11 @@
 T pass with its row table (``gdn_tinv``), the split-K table (warmup only), the work-table
 prologue (``work_tables``: LPT order, zeroed scheduler counters of the recompute and the
 bprop) and the checkpoint-series recompute (``gdn_recompute``), all at ``--opt-level 2``.
-The bprop itself runs after it through ``chunk_gdn_bwd`` on the same work table. The warpdrive
+``gdn_bprop.gdn_bprop`` then uses the same work table in a separate launch. The warpdrive
 kernels address every sequence through ``ragged`` descriptors: one per tensor, plus per-item slots
 written in-kernel for sequences ending in the first box; no prologue builds descriptor arrays."""
+
+from functools import partial
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -42,10 +44,14 @@ from attn_gym._backends.cute.utils import requires_int64_abi
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache
 
 from .. import gdn_recompute, gdn_tinv, work_tables
+from ..common import GDN_B_T as B_T
+from ..common import WORK_ITEM_FIELDS
 from ..contract import (
     STATE_DTYPES,
-    get_dtype,
+    dtype_name,
+    floating_tensor_dtype,
     memoize_launch_check,
+    offsets_dtype,
     validate_cuda_tensors,
     validate_gdn_bwd_bundle,
     validate_gdn_tinv,
@@ -53,8 +59,7 @@ from ..contract import (
     validate_tensor,
     validate_work_table,
 )
-from ..work_tables import WORK_ITEM_FIELDS
-from .tvm_ffi import make_signature, signature_key, signature_spec
+from .tvm_ffi import make_dynamic_signature_tensor, tma_slots_signature, work_items_signature
 
 
 @cute.jit
@@ -127,7 +132,7 @@ def warmup_backward_host(
             stream,
         )
     work_tables.launch_work_table(
-        gdn_recompute.B_T,
+        B_T,
         cutlass.Int32(gate.shape[1]),
         cutlass.Int32(gate.shape[0]),
         cu_seqlens,
@@ -157,18 +162,26 @@ def warmup_backward_host(
 
 @jit_cache
 def _compile_warmup_backward(
-    split: work_tables.SplitStatic | None, cfg_args: tuple, specs: tuple, use_int64_offsets: bool
+    split: work_tables.SplitStatic | None,
+    io_dtype,
+    gate_dtype,
+    beta_dtype,
+    cu_seqlens_dtype,
+    state_dtype,
+    num_sm: int,
+    d_k: int,
+    d_v: int,
+    use_int64_offsets: bool,
 ):
-    """Compile the warmup / uncut backward head over the upstream dynamic-layout tensor ABI.
-
-    ``cfg_args`` rebuild the T-pass and recompute configs and ``specs`` describe every tensor
-    argument in host order."""
-    io_dtype, num_sm, d_k, d_v, log_gate, state_in = cfg_args
-    io = get_dtype(io_dtype)
-    tinv_cfg = gdn_tinv.bundle_hook(io, d_k, num_sm, log_gate)
-    recompute_cfg = gdn_recompute.bundle_hook(io, d_k, d_v, state_in, num_sm)
-    flags = "_".join(str(int(v)) if isinstance(v, bool) else str(v) for v in cfg_args)
+    """Compile the warmup / uncut backward head over the upstream dynamic-layout tensor ABI."""
+    state_in = state_dtype is not None
+    tinv_cfg = gdn_tinv.bundle_hook(io_dtype, d_k, num_sm)
+    recompute_cfg = gdn_recompute.bundle_hook(io_dtype, d_k, d_v, state_in, num_sm)
+    flags = f"{dtype_name(io_dtype)}_{num_sm}_{d_k}_{d_v}_{int(state_in)}"
     split_name = "none" if split is None else "_".join(str(v) for v in split)
+    extent = cute.sym_int64 if use_int64_offsets else cute.sym_int
+    tensor = partial(make_dynamic_signature_tensor, use_int64_offsets=use_int64_offsets)
+    counter = partial(tensor, cutlass.Int32, 1, assumed_align=4)
     return compile_tvm_ffi(
         warmup_backward_host,
         split,
@@ -177,7 +190,24 @@ def _compile_warmup_backward(
         *(cutlass.Int32(0) for _ in range(4)),
         cutlass.Float32(0.0),
         *(cutlass.Int32(0) for _ in range(3)),
-        *(make_signature(spec, use_int64_offsets=use_int64_offsets) for spec in specs),
+        tensor(io_dtype, 3),  # k
+        tensor(io_dtype, 3),  # v
+        tensor(gate_dtype, 2),
+        tensor(beta_dtype, 2),
+        tensor(cu_seqlens_dtype, 1, assumed_align=cu_seqlens_dtype.width // 8),
+        tensor(io_dtype, 4, assumed_align=128),  # tinv
+        tensor(cutlass.Int32, 2),  # tinv_rows
+        counter(),  # tinv_row_count
+        tensor(io_dtype, 4),  # checkpoints
+        tensor(state_dtype, 4),  # state_in
+        work_items_signature(extent()),
+        counter(),  # work_count
+        work_items_signature(extent()) if split is not None else None,
+        tensor(cutlass.Float32, 2, assumed_align=4) if split is not None else None,
+        counter(),  # scheduler_all
+        counter(),  # scheduler_recompute
+        tma_slots_signature(extent()),
+        tensor(cutlass.Float32, 2),  # dgate
         name=f"gdn_wd_warmup_backward_{flags}_split_{split_name}_i64{int(use_int64_offsets)}".lower(),
         opt_level=2,
     )
@@ -208,6 +238,7 @@ def _validate_launch(
     scheduler_all,
     scheduler_recompute,
     dgate,
+    tma_slots,
     split,
     n_tiles,
     ideal_chunks,
@@ -228,6 +259,7 @@ def _validate_launch(
         beta,
         cu_seqlens,
         checkpoints,
+        tma_slots,
         num_pieces=validate_seqlens(cu_seqlens),
         b_t=b_t,
         dgate=dgate,
@@ -250,8 +282,8 @@ def _validate_launch(
             "num_sm must be positive and n_tiles must equal the number of sequences times output "
             "heads"
         )
-    if b_t != gdn_recompute.B_T:
-        raise ValueError(f"the warpdrive recompute serves {gdn_recompute.B_T}-token chunks")
+    if b_t != B_T:
+        raise ValueError(f"the warpdrive recompute serves {B_T}-token chunks")
     dim_v, dim_k = v.shape[2], q.shape[2]
     if state_in is not None:
         validate_tensor(
@@ -301,146 +333,54 @@ def _validate_launch(
 
 def build_warmup_backward(
     *,
-    q,
-    k,
-    v,
-    do,
-    dq,
-    dk,
-    dv,
-    gate,
-    beta,
-    cu_seqlens,
-    tinv,
-    tinv_rows,
-    tinv_row_count,
-    checkpoints,
-    state_in,
-    work_items,
-    work_count,
-    item_scratch,
-    chunk_scratch,
-    scheduler_all,
-    scheduler_recompute,
-    tma_slots,
-    dgate,
     split,
     n_tiles,
     ideal_chunks,
     num_sm,
     b_t,
-    log_gate,
+    **buffers,
 ):
     """Compile (cached per static config) the head of the warmup or uncut backward over the buffers
     of one plan; return ``(compiled, facts)`` with ``facts`` the split table's
     :class:`~work_tables.SplitTableFacts` (None for the uncut table)."""
-    # Attention Gym modification: validate the launch contract before selecting a compiled ABI.
     _validate_launch(
-        q=q,
-        k=k,
-        v=v,
-        do=do,
-        dq=dq,
-        dk=dk,
-        dv=dv,
-        gate=gate,
-        beta=beta,
-        cu_seqlens=cu_seqlens,
-        tinv=tinv,
-        tinv_rows=tinv_rows,
-        tinv_row_count=tinv_row_count,
-        checkpoints=checkpoints,
-        state_in=state_in,
-        work_items=work_items,
-        work_count=work_count,
-        item_scratch=item_scratch,
-        chunk_scratch=chunk_scratch,
-        scheduler_all=scheduler_all,
-        scheduler_recompute=scheduler_recompute,
-        dgate=dgate,
-        split=split,
-        n_tiles=n_tiles,
-        ideal_chunks=ideal_chunks,
-        num_sm=num_sm,
-        b_t=b_t,
+        **buffers, split=split, n_tiles=n_tiles, ideal_chunks=ideal_chunks, num_sm=num_sm, b_t=b_t
     )
-    if not log_gate:
-        raise ValueError("the warpdrive recompute takes natural-log gates (log_gate=True)")
+    k, v, gate, beta = buffers["k"], buffers["v"], buffers["gate"], buffers["beta"]
+    cu_seqlens, state_in = buffers["cu_seqlens"], buffers["state_in"]
     facts = None
     if split:
         facts = work_tables.split_table_facts(
             gate, cu_seqlens, n_tiles=n_tiles, ideal_chunks=ideal_chunks, num_sms=num_sm, b_t=b_t
         )
-    cu_align = 8 if str(cu_seqlens.dtype).endswith("int64") else 4
-    cfg_args = (
-        str(q.dtype).removeprefix("torch."),
+    compiled = _compile_warmup_backward.by_args(
+        None if facts is None else facts.static,
+        floating_tensor_dtype(k),
+        floating_tensor_dtype(gate),
+        floating_tensor_dtype(beta),
+        offsets_dtype(cu_seqlens),
+        floating_tensor_dtype(state_in),
         int(num_sm),
-        q.shape[2],
+        k.shape[2],
         v.shape[2],
-        bool(log_gate),
-        state_in is not None,
-    )
-    use_int64_offsets = requires_int64_abi(
-        k, v, gate, beta, cu_seqlens, tinv, checkpoints, state_in, dgate
-    )
-    split_static = None if facts is None else facts.static
-    # Every tensor a signature spec reads, so the warm path keys the launch without the specs.
-    static_key = (
-        split_static,
-        cfg_args,
-        use_int64_offsets,
-        signature_key(
-            dynamic=(
-                k,
-                v,
-                gate,
-                beta,
-                cu_seqlens,
-                tinv,
-                tinv_row_count,
-                checkpoints,
-                state_in,
-                work_count,
-                chunk_scratch,
-                scheduler_all,
-                scheduler_recompute,
-                tinv_rows,
-                dgate,
-            ),
-            compact=(work_items, item_scratch, tma_slots),
+        requires_int64_abi(
+            k,
+            v,
+            gate,
+            beta,
+            cu_seqlens,
+            buffers["tinv"],
+            buffers["checkpoints"],
+            state_in,
+            buffers["dgate"],
         ),
     )
-
-    def compile_launch():
-        specs = (
-            signature_spec(k, assumed_align=16),
-            signature_spec(v, assumed_align=16),
-            signature_spec(gate, assumed_align=16),
-            signature_spec(beta, assumed_align=16),
-            signature_spec(cu_seqlens, assumed_align=cu_align),
-            signature_spec(tinv, assumed_align=128),
-            signature_spec(tinv_rows, assumed_align=16),
-            signature_spec(tinv_row_count, assumed_align=4),
-            signature_spec(checkpoints, assumed_align=16),
-            signature_spec(state_in, assumed_align=16),
-            signature_spec(work_items, assumed_align=16, compact=True),
-            signature_spec(work_count, assumed_align=4),
-            signature_spec(item_scratch if split else None, assumed_align=16, compact=True),
-            signature_spec(chunk_scratch if split else None, assumed_align=4),
-            signature_spec(scheduler_all, assumed_align=4),
-            signature_spec(scheduler_recompute, assumed_align=4),
-            signature_spec(tma_slots, assumed_align=128, compact=True),
-            signature_spec(dgate, assumed_align=16),
-        )
-        return _compile_warmup_backward(split_static, cfg_args, specs, use_int64_offsets)
-
-    return _compile_warmup_backward.by_static_key(static_key, compile_launch), facts
+    return compiled, facts
 
 
 def run_warmup_backward(
     compiled,
     facts,
-    *,
     k,
     v,
     gate,
@@ -459,19 +399,13 @@ def run_warmup_backward(
     scheduler_recompute,
     tma_slots,
     dgate,
-    q=None,
-    do=None,
-    dq=None,
-    dk=None,
-    dv=None,
 ) -> None:
-    """Replay the head of the warmup or uncut backward: one crossing into the DSL. The plan
-    validated the contract at build, so nothing here raises. The bprop's other buffers (``q``,
-    ``do`` and the other gradients) are accepted so the caller replays with the build's
-    buffers; the head zeroes ``dgate``'s inactive rows."""
-    split = facts is not None
+    """Replay the backward head, which zeroes inactive ``dgate`` rows.
+
+    The uncut plan supplies no split scratch.
+    """
     compiled(
-        *(facts.scalars() if split else (0, 0, 0, 0, 0.0, 0, 0, 0)),
+        *(facts.scalars() if facts is not None else (0, 0, 0, 0, 0.0, 0, 0, 0)),
         k,
         v,
         gate,
@@ -484,8 +418,8 @@ def run_warmup_backward(
         state_in,
         work_items,
         work_count,
-        item_scratch if split else None,
-        chunk_scratch if split else None,
+        item_scratch if facts is not None else None,
+        chunk_scratch if facts is not None else None,
         scheduler_all,
         scheduler_recompute,
         tma_slots,

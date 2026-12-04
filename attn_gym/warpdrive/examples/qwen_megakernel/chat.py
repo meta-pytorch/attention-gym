@@ -48,10 +48,11 @@ class Megakernel:
         return self.runner.kernels()
 
     def step(self, token: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
-        self.runner.step_info[0].copy_(token[0])
-        self.runner.step_info[1].copy_(pos[0])
+        tokens, positions = self.runner.step_info.unbind(1)
+        tokens.copy_(token)
+        positions.copy_(pos)
         self.runner.launch(*self.caches)
-        return self.runner.logits
+        return self.runner.logits[0]
 
 
 class Compiled:
