@@ -194,7 +194,7 @@ standard kernel interface (constructor-keyed compiles, `describe()`, work stream
 via `smem_plan`, tracing); it does not require inventing producer and consumer roles, and
 operations it does not manage (`cp.async`, `mma.sync`, raw barriers) stay raw inside the role.
 See [kernels without warp specialization](docs/warpdrive/writing-kernels.md#kernels-without-warp-specialization)
-and load the `authoring-warpdrive` skill. Short convolution predates this rule.
+and load the `authoring-warpdrive` skill.
 
 Compile every CuTeDSL kernel through a module-level function decorated with `@jit_cache` from
 `attn_gym.warpdrive.cache`; see [`docs/warpdrive/cache.md`](docs/warpdrive/cache.md) for the
