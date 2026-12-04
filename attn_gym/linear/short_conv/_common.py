@@ -341,10 +341,6 @@ class ShortConvKernel(WarpSpecialized):
         """Number of CTAs needed to cover the channels, with one channel group per thread."""
         return cdiv(self.channels, self.threads * self.channels_per_thread)
 
-    def launch_grid(self, time_blocks, batches, cu_seqlens: cute.Tensor | None):
-        """Return the time-tiled grid; see NOTE [Long-sequence launch grids]."""
-        return self.time_space(time_blocks, batches, cu_seqlens)
-
     def time_space(self, time_blocks, batches, cu_seqlens: cute.Tensor | None):
         """Return the time-tiled item space; see NOTE [Long-sequence launch grids]."""
         return (

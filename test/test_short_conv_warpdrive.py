@@ -25,6 +25,8 @@ pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 0),
     reason="the CuTeDSL short convolution requires CUDA capability 8.0 or newer",
 )
+TMA = torch.cuda.is_available() and torch.cuda.get_device_capability() >= (9, 0)
+requires_tma = pytest.mark.skipif(not TMA, reason="the TMA gradients need SM90 or newer")
 
 _COMPILE_FUNCTIONS = {
     forward: (
@@ -91,18 +93,24 @@ def _run_forward_cases():
     return results
 
 
-def _run_backward_cases(kernel_options):
+_BACKWARD_CASES = ((([5, 0, 2, 60, 33], 128), True), (None, False), (None, True))
+
+
+def _run_backward_cases(
+    kernel_options, cases=_BACKWARD_CASES, dtypes=(torch.bfloat16, torch.float32)
+):
     """Gradients of dense ragged batches and of packed sequences that are empty, shorter than
     the width or span several time tiles, with and without history."""
     torch.manual_seed(2)
     results = []
-    for dtype in (torch.bfloat16, torch.float32):
-        for lengths, state in (([5, 0, 2, 60, 33], True), (None, False), (None, True)):
-            if lengths is None:
+    for dtype in dtypes:
+        for packed, state in cases:
+            if packed is None:
                 x = torch.randn(2, 37, 512, device="cuda", dtype=dtype)
                 offsets, sequences, active = None, 2, None
             else:
-                x = torch.randn(1, 128, 512, device="cuda", dtype=dtype)
+                lengths, capacity = packed
+                x = torch.randn(1, capacity, 512, device="cuda", dtype=dtype)
                 offsets = _offsets(lengths)
                 sequences, active = len(lengths), int(offsets[-1])
             weight = torch.randn(512, 4, device="cuda", dtype=dtype)
@@ -129,6 +137,21 @@ _PORTABLE = ShortConvConfig(64, 2, 8)
 
 def _run_portable_backward_cases():
     return _run_backward_cases({"input_grad_config": _PORTABLE, "weight_grad_config": _PORTABLE})
+
+
+def _run_staged_backward_cases():
+    """The default schedules, which stage tiles through TMA on SM90 and newer."""
+    return _run_backward_cases(None)
+
+
+def _run_persistent_backward_cases():
+    """Persistent TMA input gradients whose workers run several time tiles; the full packed
+    sequence takes the boundary-free fast path of the nonpersistent kernel."""
+    cases = ((([7, 0, 20000, 1, 19000], 40000), True), (([24], 24), False))
+    persistent = _run_backward_cases(
+        {"persistent_tma_input_gradient": True}, cases, dtypes=(torch.bfloat16,)
+    )
+    return persistent + _run_backward_cases(None, cases[1:], dtypes=(torch.bfloat16,))
 
 
 def _run_inference_cases():
@@ -162,17 +185,28 @@ def _run_inference_cases():
 
 
 @pytest.mark.parametrize(
-    "cases", [_run_forward_cases, _run_inference_cases, _run_portable_backward_cases]
+    ("cases", "tma"),
+    [
+        (_run_forward_cases, False),
+        (_run_inference_cases, False),
+        (_run_portable_backward_cases, False),
+        (_run_staged_backward_cases, TMA),
+        pytest.param(_run_persistent_backward_cases, True, marks=requires_tma),
+    ],
 )
-def test_short_conv_checked_builds_match_production(monkeypatch, cases):
-    """Checked builds run every case in bounds and reproduce the production bits."""
+def test_short_conv_checked_builds_match_production(monkeypatch, cases, tma):
+    """Checked builds run every case in bounds and reproduce the production bits; ``tma``
+    cases must build a TMA gradient kernel."""
     expected = cases()
     built = _use_checked_builds(monkeypatch)
     actual = cases()
     torch.cuda.synchronize()
     assert built, "no checked kernel was compiled"
+    if tma:
+        assert any(isinstance(op, backward.ShortConvTmaKernel) for op in built), built
     for production, checked in zip(expected, actual, strict=True):
         assert torch.equal(production, checked)
     for op in built:
+        # No channels: the TMA kernels drive raw barriers (ShortConvTmaKernel).
         checks = op.checks()
         assert not checks.channels and not checks.aliases and not checks.fences, op.describe()
