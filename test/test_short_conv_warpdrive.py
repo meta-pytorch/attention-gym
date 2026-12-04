@@ -197,6 +197,25 @@ def _run_inference_cases():
 def test_short_conv_checked_builds_match_production(monkeypatch, cases, tma):
     """Checked builds run every case in bounds and reproduce the production bits; ``tma``
     cases must build a TMA gradient kernel."""
+    _check_builds(monkeypatch, cases, tma)
+
+
+@pytest.mark.parametrize(
+    ("cases", "tma"),
+    [
+        (_run_forward_cases, False),
+        (_run_inference_cases, False),
+        (_run_portable_backward_cases, False),
+        (_run_staged_backward_cases, TMA),
+    ],
+)
+def test_short_conv_checked_folded_grid_builds_match_production(monkeypatch, cases, tma):
+    """The folded grid a dense batch past 65535 rows launches, forced on the same cases."""
+    monkeypatch.setattr(cute_backend, "_time_grid", lambda *args: "2d")
+    _check_builds(monkeypatch, cases, tma)
+
+
+def _check_builds(monkeypatch, cases, tma):
     expected = cases()
     built = _use_checked_builds(monkeypatch)
     actual = cases()

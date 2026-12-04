@@ -53,7 +53,7 @@ from attn_gym.linear.short_conv.forward import (
 )
 from attn_gym.types import KernelOptionSpec, validate_kernel_options
 from attn_gym.utils import cdiv
-from attn_gym.warpdrive.scheduling import OneShot
+from attn_gym.warpdrive.scheduling import INT32_MAX, OneShot
 
 SHORT_CONV_DTYPES = {
     dtype: cute_dtype(dtype) for dtype in (torch.float16, torch.bfloat16, torch.float32)
@@ -173,6 +173,27 @@ def _sequence_grid(sequences: int) -> str:
     # Only the sequence count can pass a grid limit: grid.x fits any channel-block count, and
     # the rows are bounded by the unrolled width.
     return OneShot.grid_for((1, 1, sequences))
+
+
+def _time_grid(
+    rows: int, packed: bool, tokens: int, channels: int, config: ShortConvConfig
+) -> str:
+    """Pick the static grid of NOTE [Long-sequence launch grids] for one time-tiled launch over
+    ``rows`` dense batch rows (one packed row), or raise when no grid can launch the space."""
+    space = (
+        cdiv(tokens, config.times_per_block),
+        cdiv(channels, config.threads * config.channels_per_thread),
+        1 if packed else rows,
+    )
+    ctas = space[0] * space[1] * space[2]
+    # The launch bounds every stream's item count by Int32 (BoundWork.grid).
+    if ctas > INT32_MAX:
+        raise ValueError(
+            f"{space[2]} rows x {space[0]} time tiles x {space[1]} channel blocks are {ctas} "
+            f"short-convolution CTAs, more than one launch can index ({INT32_MAX}); split the "
+            "batch or the sequence"
+        )
+    return OneShot.grid_for(space)
 
 
 def _supports_tma(
@@ -405,6 +426,10 @@ class _TrainingProblem:
             self.activation,
         )
 
+    def grid(self, config: ShortConvConfig) -> str:
+        x = self.x
+        return _time_grid(x.shape[0], self.offsets is not None, x.shape[1], x.shape[2], config)
+
     def forward(self, config: ShortConvConfig, output: torch.Tensor) -> _KernelCall:
         tokens = self.x.shape[1]
         static = self._static(config, _input_alignment(self.x, config))
@@ -413,6 +438,7 @@ class _TrainingProblem:
                 *static,
                 _needs_int64(self.x, self.weight, output, self.state),
                 _full_time_tiles(tokens, config, packed=self.offsets is not None),
+                self.grid(config),
             ),
             (self.x, self.weight, output, self.offsets, self.state, tokens),
         )
@@ -454,6 +480,7 @@ class _TrainingProblem:
                 use_tma,
                 workers,
                 _needs_int64(x, self.weight, dy, dx, self.state),
+                self.grid(config),
             ),
             (x, self.weight, dy, dx, self.offsets, self.state, x.shape[1]),
         )
@@ -480,6 +507,7 @@ class _TrainingProblem:
                 *self._static(config, alignment),
                 use_tma,
                 _needs_int64(x, self.weight, dy, partials, self.state),
+                self.grid(config),
             ),
             (x, self.weight, dy, partials, self.offsets, self.state, x.shape[1]),
         )
@@ -807,6 +835,7 @@ def _launch_paged_forward(
         has_initial_state is not None,
         resolved_activation,
         use_int64_offsets,
+        _time_grid(state_indices.shape[0], packed, tokens, channels, config),
     )(
         x,
         weight,

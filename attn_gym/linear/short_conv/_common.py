@@ -358,6 +358,8 @@ class ShortConvKernel(WarpSpecialized):
         name += f"_v{self.channels_per_thread}"
         if self.tma_stage_tokens:
             name += f"_tma{self.tma_stage_tokens}"
+        if self.time_tiled and self.work.schedule.grid != "3d":
+            name += f"_{self.work.schedule.grid}"
         if self.use_int64_offsets:
             name += "_i64"
         return name
@@ -367,7 +369,10 @@ class ShortConvKernel(WarpSpecialized):
 # CUDA limits grid.y and grid.z to 65,535 blocks, while grid.x supports over two billion.
 # Time is the only practically unbounded launch axis, so every time-tiled kernel maps time
 # to grid.x, channels to grid.y, and batch to grid.z: the item space of a ``OneShot(grid="3d")``
-# stream, read with ``single_item()`` as ``(time block, channel block, batch)``.
+# stream, read with ``single_item()`` as ``(time block, channel block, batch)``. A dense batch
+# past 65,535 launches the ``"2d"`` variant instead, which folds the batch into grid.x and
+# recovers it with one division (``_time_grid``); a space no grid can launch raises before
+# compiling.
 
 # NOTE [Sequence launch grids]
 # The kernels without a time axis (decode, paged state update, initial-state gradient) run one
