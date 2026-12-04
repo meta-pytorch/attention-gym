@@ -404,19 +404,13 @@ class ShortConvTmaKernel:
         dtype: CuteDType,
         d_activation,
         use_int64_offsets: bool = False,
+        grid: str = "3d",
     ):
         channel_tile = config.threads * config.channels_per_thread
         assert channels % channel_tile == 0, (
             f"TMA channels ({channels}) must be divisible by the channel tile ({channel_tile})"
         )
-        super().__init__(
-            channels,
-            width,
-            config,
-            dtype,
-            d_activation,
-            use_int64_offsets,
-        )
+        super().__init__(channels, width, config, dtype, d_activation, use_int64_offsets, grid)
         self.stage_barriers = Barriers(2 * self.stages)
         self.smem_plan = SmemPlan()
         self.smem_plan.buffer("x", dtype.cute_type, align=128)
@@ -686,15 +680,9 @@ class CausalConv1dSiluInputGradientTma(
         d_activation,
         time_workers: int = 0,
         use_int64_offsets: bool = False,
+        grid: str = "3d",
     ):
-        super().__init__(
-            channels,
-            width,
-            config,
-            dtype,
-            d_activation,
-            use_int64_offsets,
-        )
+        super().__init__(channels, width, config, dtype, d_activation, use_int64_offsets, grid)
         if time_workers:
             assert config.times_per_block >= self.stages * self.tma_stage_tokens, (
                 "persistent TMA input gradients require at least one full pipeline cycle"
@@ -1416,6 +1404,7 @@ def _compile_input_gradient(
     use_tma: bool,
     time_workers: int = 0,
     use_int64_offsets: bool = False,
+    grid: str = "3d",
 ):
     """Compile the selected input-gradient kernel, optionally with a persistent TMA grid."""
     assert not use_tma or input_alignment == TMA_ALIGNMENT_BYTES
@@ -1433,6 +1422,7 @@ def _compile_input_gradient(
             derivative,
             time_workers,
             use_int64_offsets,
+            grid,
         )
         if use_tma
         else CausalConv1dSiluInputGradient(
@@ -1442,6 +1432,7 @@ def _compile_input_gradient(
             dtype,
             derivative,
             use_int64_offsets,
+            grid,
         )
     )
     return compile_tvm_ffi(
@@ -1468,6 +1459,7 @@ def _compile_weight_gradient(
     activation: Activation,
     use_tma: bool,
     use_int64_offsets: bool = False,
+    grid: str = "3d",
 ):
     """Compile the selected weight-gradient kernel with runtime batch, token and partial
     extents."""
@@ -1492,6 +1484,7 @@ def _compile_weight_gradient(
         dtype,
         derivative,
         use_int64_offsets,
+        grid,
     )
     return compile_tvm_ffi(
         operation,
