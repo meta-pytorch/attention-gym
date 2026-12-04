@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import NamedTuple
 
 import cutlass
@@ -23,7 +24,6 @@ from attn_gym.linear.short_conv._common import (
     _fake_indices,
     _fake_input,
     _fake_matrix,
-    _sequence_work,
     advance_sequence_bounds,
     history_dot,
     load_history,
@@ -35,7 +35,6 @@ from attn_gym.linear.short_conv._common import (
 from attn_gym.linear.short_conv.activations import Activation
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache
 from attn_gym.warpdrive.compat import SmemAllocator
-from attn_gym.warpdrive.scheduling import BoundWork
 
 
 class ShortConvGradientKernel(ShortConvKernel):
@@ -49,14 +48,9 @@ class ShortConvGradientKernel(ShortConvKernel):
         dtype: CuteDType,
         d_activation,
         use_int64_offsets: bool = False,
+        grid: str = "3d",
     ):
-        super().__init__(
-            channels,
-            width,
-            config,
-            dtype,
-            use_int64_offsets,
-        )
+        super().__init__(channels, width, config, dtype, use_int64_offsets, grid)
         self.d_activation = d_activation
 
 
@@ -1437,6 +1431,17 @@ class CausalConv1dSiluWeightGradientPartialsTma(
         )
 
 
+@dataclass(frozen=True)
+class InitialStateGradientParams:
+    x: cute.Tensor
+    weight: cute.Tensor
+    initial_state: cute.Tensor
+    grad_output: cute.Tensor
+    grad_initial_state: cute.Tensor
+    cu_seqlens: cute.Tensor | None
+    tokens: Int32
+
+
 class CausalConv1dSiluInitialStateGradient(ShortConvGradientKernel):
     """Differentiate causal history using its triangular output dependency.
 
@@ -1458,8 +1463,7 @@ class CausalConv1dSiluInitialStateGradient(ShortConvGradientKernel):
         grid: str,
         use_int64_offsets: bool = False,
     ):
-        super().__init__(channels, width, config, dtype, d_activation, use_int64_offsets)
-        self.work = _sequence_work(grid)
+        super().__init__(channels, width, config, dtype, d_activation, use_int64_offsets, grid)
         # The tile grid launches a sequence's history positions back to back. Folding sequences
         # into grid.x with history on grid.y separates them by a pass over all sequences,
         # which is slower. Keep them adjacent by folding history into m:
@@ -1470,21 +1474,13 @@ class CausalConv1dSiluInitialStateGradient(ShortConvGradientKernel):
         """Name the artifact without the runtime-bound sequence axis."""
         return f"{super().get_name()}_{self.work.schedule.grid}"
 
-    @cute.kernel
-    def kernel(
-        self,
-        x: cute.Tensor,
-        weight: cute.Tensor,
-        initial_state: cute.Tensor,
-        grad_output: cute.Tensor,
-        grad_initial_state: cute.Tensor,
-        cu_seqlens: cute.Tensor | None,
-        tokens: Int32,
-        work: BoundWork,
-    ):
+    @cute.jit
+    def run_item(self, params: InitialStateGradientParams, thread_idx: Int32, item):
         """Differentiate one history position and packed channel group."""
-        thread_idx, _, _ = cute.arch.thread_idx()
-        _, (channel_block, history_offset, sequence) = work.single_item()
+        x, weight, initial_state = params.x, params.weight, params.initial_state
+        grad_output, grad_initial_state = params.grad_output, params.grad_initial_state
+        cu_seqlens, tokens = params.cu_seqlens, params.tokens
+        channel_block, history_offset, sequence = item
         if cutlass.const_expr(self.fold_history):
             history_offset = channel_block // self.channel_blocks
             channel_block = channel_block % self.channel_blocks
@@ -1575,27 +1571,16 @@ class CausalConv1dSiluInitialStateGradient(ShortConvGradientKernel):
         stream,
     ):
         """Launch the initial-state gradient specialization."""
-        self.kernel.set_name_prefix(self.get_name())
+        params = InitialStateGradientParams(
+            x, weight, initial_state, grad_output, grad_initial_state, cu_seqlens, tokens
+        )
         sequences = initial_state.shape[0] // (self.width - 1)
-        work = self.work.bind(
+        space = (
             (self.channel_blocks * (self.width - 1), 1, sequences)
             if cutlass.const_expr(self.fold_history)
             else (self.channel_blocks, self.width - 1, sequences)
         )
-        self.kernel(
-            x,
-            weight,
-            initial_state,
-            grad_output,
-            grad_initial_state,
-            cu_seqlens,
-            tokens,
-            work,
-        ).launch(
-            grid=work.grid(),
-            block=(self.threads, 1, 1),
-            stream=stream,
-        )
+        self.launch(params, space, stream)
 
 
 @jit_cache
