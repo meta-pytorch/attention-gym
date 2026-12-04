@@ -1,4 +1,4 @@
-// Decode speed in pi's footer for the Inkling demo, as pi observes it: the server sends its
+// Decode speed in pi's footer, as pi observes it: the megakernel server sends its
 // running output token count with every streamed chunk, and the rate counts the tokens that
 // arrive after the reply's first chunk over the time since it (the prompt's prefill excluded).
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";

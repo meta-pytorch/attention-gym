@@ -17,6 +17,7 @@ PyTorch or FA4 feature.
 | Decode one token with split KV | [fa4_decode_swapab.py](https://github.com/meta-pytorch/attention-gym/blob/main/attn_gym/warpdrive/examples/fa4_decode_swapab.py) | [Decode](#single-token-decode), [shared KV](#shared-kv-ring) |
 | Run a whole Qwen3 decode step as one persistent launch per layer | [qwen_megakernel](https://github.com/meta-pytorch/attention-gym/blob/main/attn_gym/warpdrive/examples/qwen_megakernel/runner.py) | [Qwen3 megakernel](#qwen3-decode-megakernel) |
 | Decode a looped MoE (Inkling 2 Mini) with one launch per layer visit | [inkling_megakernel](https://github.com/meta-pytorch/attention-gym/blob/main/attn_gym/warpdrive/examples/inkling_megakernel/megakernel.py) | [Inkling 2 Mini megakernel](#inkling-2-mini-decode-megakernel) |
+| Decode a hybrid GDN / sparse-attention MoE (Qwen4-35B-A3B) with cooperative layer launches | [qwen4_megakernel](https://github.com/meta-pytorch/attention-gym/blob/main/attn_gym/warpdrive/examples/qwen4_megakernel/runner.py) | [Qwen4 megakernel](#qwen4-35b-a3b-decode-megakernel) |
 | Mix managed and raw synchronization | [raw_interop.py](https://github.com/meta-pytorch/attention-gym/blob/main/attn_gym/warpdrive/examples/raw_interop.py) | [Dropping down](dropping-down.md) |
 | Reuse CUTLASS or FA4 tile orders | [external_maps.py](https://github.com/meta-pytorch/attention-gym/blob/main/attn_gym/warpdrive/examples/external_maps.py) | [External tile orders](scheduling.md#external-tile-orders-subclass-workmap) |
 | Visualize which CTA runs each item | [schedule_views.py](https://github.com/meta-pytorch/attention-gym/blob/main/attn_gym/warpdrive/examples/schedule_views.py) | [Tracing](tracing.md#see-which-cta-runs-what) |
@@ -933,13 +934,96 @@ the npm build (``npm install -g @earendil-works/pi-coding-agent``, Node 22+); ``
 attn_gym/warpdrive/examples/inkling_megakernel/pi/run.sh
 ```
 
+## Qwen4-35B-A3B decode megakernel
+
+`qwen4_megakernel` decodes `Qwen/Qwen4-35B-A3B` one token per step. A layer can run as
+stream-ordered stage kernels, as two cooperative launches (attention and MLP, each including
+its residual mixer), or as one cooperative **visit**. In a visit, the MLP reads the attention
+half's four-stream residual from epoch-tagged words in the same kernel. The embedding, n-gram
+embedding at layer 1, final mixer and LM head remain separate launches. `Qwen4Megakernel`'s
+`layer_mode` accepts one schedule or a sequence of schedules, one per layer.
+
+```bash
+python -m attn_gym.warpdrive.examples.megakernel.chat --model Qwen/Qwen4-35B-A3B --prompt "Hi"
+python -m attn_gym.warpdrive.examples.qwen4_megakernel.bench --schedule megakernel --json-out agent_space/qwen4.json
+python -m attn_gym.warpdrive.examples.qwen4_megakernel.bench --schedule megakernel --capacity 524288 --json-out agent_space/qwen4_pi.json
+```
+
+- **Model.** 40 layers (three Gated DeltaNet linear-attention layers, then one indexed-attention
+  layer: 256-dimensional heads restricted to the tokens a QSA indexer selects), 4
+  hyper-connection residual streams, 256-expert MoE with a shared expert, and a hashed n-gram
+  embedding (160M-row table) at layer 1. bf16 weights take 106 GB, so one GPU needs about 110 GB.
+- **Parity.** `ref.forward_tokens` at host positions equals HF's torch paths (eager attention,
+  eager experts, the torch GDN and convolution functions rather than FLA's and causal-conv1d's
+  kernels) bit for bit on a tiny random model and on short real prompts, prefill and decode.
+  Running the HF comparison needs a transformers release with `qwen4_moe`. The kernels sum in
+  another order than cuBLAS. On three teacher-forced checkpoint prompts, the default two-half
+  schedule matched the oracle's top token on 153 of 161 steps. All 161 passed the parity gate:
+  the oracle logit gap to the chosen token was at most the step's largest absolute logit error.
+  The eight non-exact predictions had gaps no larger than 0.5; per-step maximum absolute logit
+  error had median 1.594, p95 2.570 and maximum 4.688. In a separate GB200 run with the server's
+  524,288-token cache, a 65,536-token prompt took 124.8 s to prefill. `megakernel`, `torch` and
+  the eager oracle agreed on all 16 next greedy tokens (megakernel vs. oracle: maximum absolute
+  logit error 1.828, RMS 0.186). Graph replay at the last position took 2.67 ms/token.
+- **Backends.** `megakernel` (default) runs every layer as two cooperative launches, its
+  attention half and its MLP half. `visit` forces one cooperative launch per layer; `staged`
+  uses the individual stage kernels. `torch` captures whole-cache masked reads and grouped expert GEMMs in CUDA graphs (SM90–SM110); `reference`
+  runs the eager oracle. The warpdrive backends feed prompts of up to 200 tokens through the
+  captured decode step; longer prompts use the oracle in chunks of up to 2,048 tokens. As the
+  cached prefix grows, chunks shrink to keep each fp32 attention score matrix within 2 GiB.
+- **Speed.** Median ms/token on a GB200 (CUDA-graph replay of one fixed-position step, real
+  weights and routing, 5 interleaved rounds of 20 replays, default clocks, 2026-12-04).
+  The two benchmark commands above use the same prompts and compare context-sized caches
+  (1,024 or 8,192 tokens, the benchmark default) with the Pi server's 524,288-token cache:
+
+  | Schedule | Cache capacity (tokens) | 1K ms/token | 8K ms/token | Kernel launches/token (1K / 8K) |
+  |---|---|---:|---:|---:|
+  | `megakernel` | Context length | **2.248** | **2.393** | 90 / 90 |
+  | `megakernel` | 524,288 | **2.270** | **2.420** | 90 / 90 |
+  | `torch` | Context length | 15.684 | 16.083 | 7,553 / 7,553 |
+  | `torch` | 524,288 | 24.702 | 24.883 | 7,753 / 7,753 |
+
+  All four megakernel predictions matched torch's top token. The original two-half schedule
+  measurements (2.25 / 2.36 ms/token) also used context-sized caches; `staged` measured
+  5.37 / 5.91 ms/token at those capacities (1,050 / 1,060 launches). Replay times exclude
+  Python dispatch, sampling and prefill. The modeled minimum traffic is about 6.8 GB/token
+  (0.85 ms at 8 TB/s).
+- **Measured and rejected.** One launch per layer (`visit`) measured slower than two halves
+  (2.94 / 3.01 against 2.60 / 2.81 ms/token on an earlier revision). Chaining the cooperative
+  launches with programmatic dependent launch slowed a three-layer chain, and explicit L2 weight
+  prefetch slowed a four-layer chain. Benchmarks that cycle a few layers' weights read them partly from L2: measure per-layer
+  changes on 20 distinct layers or on the checkpoint.
+- **Not supported.** Images and video, the MTP drafter, batch > 1. Validated on SM100 (GB200)
+  only.
+
+### Pi
+
+Run [Pi](https://pi.dev) on `Qwen/Qwen4-35B-A3B` with the base weights and `megakernel` decode:
+
+```bash
+attn_gym/warpdrive/examples/qwen4_megakernel/pi/run.sh
+```
+
+The launcher reuses a server listening at `http://127.0.0.1:8766/v1`, or starts one and stops
+it when Pi exits. The server keeps one conversation's GPU cache across tool calls. If `gpu-run`
+is installed, the launcher reserves any available GPU (`gpu-run auto`); set `QWEN4_GPU` to
+request a particular one. Without `gpu-run`, leave `QWEN4_GPU` unset for a direct launch.
+Pi works in the current directory, with separate settings and sessions in
+`${XDG_STATE_HOME:-$HOME/.local/state}/qwen4-pi` (`QWEN4_PI_HOME` to override). The context
+window is 524,288 tokens. Thinking starts off; pass `--thinking high` to stream reasoning too.
+To run just the server from the repository root:
+
+```bash
+gpu-run auto -- .venv/bin/python -m attn_gym.warpdrive.examples.qwen4_megakernel.serve
+```
+
 ## Shared megakernel package
 
 `examples/megakernel/` holds what the decode megakernels share: the tile geometry, the epoch-tagged
 words that carry activations between CTAs, register helpers, the CUDA-core GEMV engine and its
 NVFP4/MXFP8 expert decode, the weight ring's TMA loads, the instruction table, the tensor-core
-multi-token GEMV, the speculative step and the chat driver. A model directory keeps its oracle,
-kernels, runners, bench and chat family module. Its
+multi-token GEMV, the speculative step, the chat driver, and its streaming server. A model
+directory keeps its oracle, kernels, runners, bench and chat family module. Its
 [`AGENTS.md`](https://github.com/meta-pytorch/attention-gym/blob/main/attn_gym/warpdrive/examples/megakernel/AGENTS.md)
 states what belongs in the package and the rules its kernels follow (residency, K/V store ordering,
 compile-key boundaries); the `adding-megakernel-model` skill

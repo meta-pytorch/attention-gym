@@ -7,7 +7,8 @@ output tokens per second.
         --backend reference --prompt "Hi"
 
 The checkpoint's ``config.json`` selects the model family (``FAMILIES``): Qwen3 dense and MoE
-(``qwen_megakernel.chat``) or Inkling 2 Mini (``inkling_megakernel.chat``). A family builds a
+(``qwen_megakernel.chat``), Qwen4-35B-A3B (``qwen4_megakernel.chat``) or Inkling 2 Mini
+(``inkling_megakernel.chat``). A family builds a
 ``ChatModel``: its chat template, a prefill (one forward pass of the new prompt tokens into its
 caches) and a ``DecodeBackend`` that decodes one token per step, or a ``MultiTokenBackend`` that
 commits a variable number of tokens per step (speculative decoding).
@@ -64,12 +65,13 @@ SYNC_EVERY = 8  # positions a replay may feed between host reads of the sampled 
 FAMILIES = {
     "qwen3": "attn_gym.warpdrive.examples.qwen_megakernel.chat",
     "qwen3_moe": "attn_gym.warpdrive.examples.qwen_megakernel.chat",
+    "qwen4_moe": "attn_gym.warpdrive.examples.qwen4_megakernel.chat",
     "inkling2_loop": "attn_gym.warpdrive.examples.inkling_megakernel.chat",
 }
 SUPPORTED_MODELS = (
-    "Qwen3 dense and MoE (e.g. Qwen/Qwen3-0.6B, Qwen/Qwen3-30B-A3B) or Inkling 2 Mini "
-    "(thinkingmachines/Inkling-2-Mini or thinkingmachines/TML-d24-varloop-research), "
-    "as a Hub repo or a local checkpoint directory"
+    "Qwen3 dense and MoE (e.g. Qwen/Qwen3-0.6B, Qwen/Qwen3-30B-A3B), Qwen/Qwen4-35B-A3B, "
+    "or Inkling 2 Mini (thinkingmachines/Inkling-2-Mini or "
+    "thinkingmachines/TML-d24-varloop-research), as a Hub repo or a local checkpoint directory"
 )
 
 app = typer.Typer(add_completion=False, help=__doc__.splitlines()[0])
@@ -140,7 +142,7 @@ class ChatOptions:
     max_len: int = 4096
     temperature: float = 0.0  # 0: greedy
     engine: str | None = None  # Qwen megakernel GEMV engine
-    thinking: bool | None = None  # Qwen3 thinking mode
+    thinking: bool | None = None  # Qwen3 and Qwen4 thinking mode
     yarn_factor: float | None = None  # Qwen3 YaRN
     reasoning_effort: str | None = None  # Inkling
     verify_tokens: int | None = None  # Inkling speculative verify block
@@ -260,6 +262,7 @@ def family_module(model: str):
 def check_options(family, options: ChatOptions):
     """Reject the family-specific options that ``family`` does not read (``OPTIONS``), then apply
     the family's own checks."""
+    check_room(options.max_len)  # before a family loads its checkpoint
     family_specific = [f.name for f in fields(ChatOptions) if f.default is None]
     given = [name for name in family_specific if getattr(options, name) is not None]
     if foreign := [f"--{name.replace('_', '-')}" for name in given if name not in family.OPTIONS]:
@@ -269,6 +272,11 @@ def check_options(family, options: ChatOptions):
 
 class CacheFull(typer.BadParameter):
     """A turn whose prompt and reply would not fit the caches."""
+
+
+def check_room(max_len: int) -> None:
+    if max_len <= SYNC_EVERY:  # a warm-up run writes positions 1 .. SYNC_EVERY
+        raise CacheFull(f"max_len = {max_len} cannot hold a decode run from position 0")
 
 
 @dataclass
@@ -286,8 +294,7 @@ class Chat:
     """A conversation whose caches hold every token fed so far (positions 0 .. len - 1)."""
 
     def __init__(self, model: ChatModel):
-        if model.max_len <= SYNC_EVERY:  # a warm-up run writes positions 1 .. SYNC_EVERY
-            raise CacheFull(f"max_len = {model.max_len} cannot hold a decode run from position 0")
+        check_room(model.max_len)
         self.model = model
         self.messages: list[dict] = []
         self.cached: list[int] = []  # token ids whose cache entries are written
@@ -582,7 +589,7 @@ def main(
         None, help="cap on tokens per reply; default: until a stop token or full caches"
     ),
     temperature: float = typer.Option(0.0, help="0: greedy"),
-    thinking: bool | None = typer.Option(None, help="Qwen3 thinking mode (default off)"),
+    thinking: bool | None = typer.Option(None, help="Qwen3 and Qwen4 thinking mode (default off)"),
     reasoning_effort: str | None = typer.Option(
         None,
         help="Inkling thinking effort: none, minimal, low (default), medium, high, xhigh, max "
