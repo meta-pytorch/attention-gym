@@ -18,7 +18,8 @@ from attn_gym._backends.cute.device import upper_bound
 from attn_gym._backends.cute.utils import CuteDType
 from attn_gym.utils import cdiv
 from attn_gym.warpdrive.cache import make_fake_strided_tensor
-from attn_gym.warpdrive.scheduling import OneShot, WorkStream
+from attn_gym.warpdrive.kernel import WARP_SIZE, Local, RoleConfig, WarpSpecialized, role
+from attn_gym.warpdrive.scheduling import BoundWork, OneShot, WorkStream
 
 
 @dataclass(frozen=True)
@@ -237,8 +238,16 @@ def history_dot(
     )
 
 
-class ShortConvKernel:
-    """Own static channel/width geometry, schedule, and artifact naming."""
+class ShortConvKernel(WarpSpecialized):
+    """Own static channel/width geometry, schedule, artifact naming and the warpdrive frame.
+
+    Not warp-specialized: one raw role of all ``threads // 32`` warps computes the CTA's work
+    item, one channel group per thread. warpdrive supplies the kernel structure (the item from
+    a ``OneShot`` stream, see NOTE [Long-sequence launch grids] and NOTE [Sequence launch
+    grids], and any SMEM declared in ``smem_plan``); subclasses implement
+    ``run_item(params, thread, item)``. Launches set no cluster attribute and are not
+    programmatic dependent launches.
+    """
 
     kernel_kind: ClassVar[str]
     time_tiled: ClassVar[bool] = True
@@ -251,6 +260,7 @@ class ShortConvKernel:
         config: ShortConvConfig,
         dtype: CuteDType,
         use_int64_offsets: bool = False,
+        grid: str = "3d",
     ):
         self.channels = channels
         self.width = width
@@ -259,6 +269,40 @@ class ShortConvKernel:
         self.times_per_block = config.times_per_block
         self.dtype = dtype
         self.use_int64_offsets = use_int64_offsets
+        self.roles = {"run": RoleConfig(range(config.threads // WARP_SIZE), raw=True)}
+        self.work = WorkStream(schedule=OneShot(grid=grid))
+
+    @role(warps=0, raw=True)
+    @cute.jit
+    def run(self, params, me: Local):
+        """Every warp: compute this CTA's item (its validity is ignored, see NOTE [Sequence
+        launch grids])."""
+        _, item = self.work.single_item()
+        self.run_item(params, me.tid, item)
+
+    @cute.kernel
+    def kernel(self, params, work: BoundWork):
+        """Bind the item stream and any declared SMEM, then run the role."""
+        self.begin_roles(work=work, layouts=self.smem_layouts())
+        self.run_roles(params)
+
+    def smem_layouts(self) -> dict:
+        """The layout of each ``smem_plan`` buffer; the register-only kernels declare none."""
+        return {}
+
+    def launch_options(self) -> dict:
+        """Extra ``launch`` options beyond grid and block."""
+        return {}
+
+    @cute.jit
+    def launch(self, params, space, stream):
+        """Launch one CTA per item of ``space``."""
+        work = self.work.bind(space)
+        config = self.launch_config(work)
+        # Short convolution has always launched without a cluster attribute.
+        del config["cluster"]
+        self.kernel.set_name_prefix(self.get_name())
+        self.kernel(params, work).launch(**config, **self.launch_options(), stream=stream)
 
     @cute.jit
     def upcast_offset(self, value):
@@ -299,6 +343,10 @@ class ShortConvKernel:
 
     def launch_grid(self, time_blocks, batches, cu_seqlens: cute.Tensor | None):
         """Return the time-tiled grid; see NOTE [Long-sequence launch grids]."""
+        return self.time_space(time_blocks, batches, cu_seqlens)
+
+    def time_space(self, time_blocks, batches, cu_seqlens: cute.Tensor | None):
+        """Return the time-tiled item space; see NOTE [Long-sequence launch grids]."""
         return (
             time_blocks,
             self.channel_blocks,
@@ -322,22 +370,18 @@ class ShortConvKernel:
 # NOTE [Long-sequence launch grids]
 # CUDA limits grid.y and grid.z to 65,535 blocks, while grid.x supports over two billion.
 # Time is the only practically unbounded launch axis, so every time-tiled kernel maps time
-# to grid.x, channels to grid.y, and batch to grid.z.
+# to grid.x, channels to grid.y, and batch to grid.z: the item space of a ``OneShot(grid="3d")``
+# stream, read with ``single_item()`` as ``(time block, channel block, batch)``.
 
 # NOTE [Sequence launch grids]
 # The kernels without a time axis (decode, paged state update, initial-state gradient) run one
 # CTA per (channel block, row, sequence) item of a warpdrive ``OneShot`` stream and read it with
-# ``BoundWork.single_item()``. Rows are the ``W - 1`` history positions of the initial-state
+# ``single_item()``. Rows are the ``W - 1`` history positions of the initial-state
 # gradient and a single row elsewhere. The sequence is the stream's ``l``. The launcher picks
 # the grid with ``_sequence_grid``: the tile grid while the sequences fit grid.z, and above
 # 65,535 the ``"2d"`` variant, which folds the sequence into grid.x and recovers it with one
 # division. The kernels ignore ``single_item()``'s ``valid``: input validation rejects an empty
 # space.
-
-
-def _sequence_work(grid: str) -> WorkStream:
-    """Declare the stream of NOTE [Sequence launch grids] on one static ``grid``."""
-    return WorkStream(schedule=OneShot(grid=grid))
 
 
 def _fake_matrix(dtype: CuteDType, rows: int, columns: int):
