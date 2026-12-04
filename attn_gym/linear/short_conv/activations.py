@@ -85,9 +85,9 @@ def _identity_derivative(value):
 class Activation:
     """One registered activation.
 
-    Instances flow into the ``jit_cache``-keyed compile functions, whose cache
-    canonicalizer encodes the two callables by content (source text plus
-    current closure and global values), re-read on every key computation.
+    A constructor argument of the kernels: ``Kernel.get_or_build`` keys each call by the
+    callables' content (source text plus current closure and global values), re-read on every
+    launch, while a kernel already constructed keeps the content it was built with.
     """
 
     name: str | None

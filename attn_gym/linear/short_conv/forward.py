@@ -57,7 +57,10 @@ class ForwardParams:
 
 
 class CausalConv1dSiluForward(ShortConvKernel):
-    """Compute causal depthwise convolution followed by a compile-time activation."""
+    """Compute causal depthwise convolution followed by a compile-time activation.
+
+    ``packed`` takes ``cu_seqlens`` and ``has_initial_state`` takes compact initial history.
+    """
 
     kernel_kind = "fwd"
 
@@ -67,13 +70,18 @@ class CausalConv1dSiluForward(ShortConvKernel):
         width: int,
         config: ShortConvConfig,
         dtype: CuteDType,
-        activation,
+        input_alignment: int,
+        activation: Activation,
+        packed: bool,
+        has_initial_state: bool,
         use_int64_offsets: bool = False,
         full_time_tiles: bool = False,
         grid: str = "3d",
     ):
-        super().__init__(channels, width, config, dtype, use_int64_offsets, grid)
+        super().__init__(channels, width, config, dtype, input_alignment, use_int64_offsets, grid)
         self.activation = activation
+        self.packed = packed
+        self.has_initial_state = has_initial_state
         # The exact launch grid and T % BT == 0 prove full physical tile ownership.
         # Other calls classify each CTA against the runtime active endpoint.
         self.full_time_tiles = full_time_tiles
@@ -183,7 +191,7 @@ class CausalConv1dSiluForward(ShortConvKernel):
                                         + inputs[(None, time_offset + tap)].load().to(Float32)
                                         * weights[(None, tap)].load()
                                     )
-                    value = self.activation(value).to(self.dtype.cute_type)
+                    value = self.activation.forward(value).to(self.dtype.cute_type)
                     if cutlass.const_expr(state_indices is not None):  # noqa: SIM102
                         if state_indices[sequence] <= 0:
                             padding = cute.make_rmem_tensor(
@@ -229,9 +237,39 @@ class CausalConv1dSiluForward(ShortConvKernel):
 
 
 class CausalConv1dPagedForward(CausalConv1dSiluForward):
-    """Launch forward with direct paged-history addressing."""
+    """Launch forward with direct paged-history addressing.
+
+    ``use_has_initial_state`` takes the fresh-slot mask ``has_initial_state``.
+    """
 
     kernel_kind = "paged_fwd"
+
+    def __init__(
+        self,
+        channels: int,
+        width: int,
+        config: ShortConvConfig,
+        dtype: CuteDType,
+        input_alignment: int,
+        activation: Activation,
+        packed: bool,
+        use_has_initial_state: bool,
+        use_int64_offsets: bool = False,
+        grid: str = "3d",
+    ):
+        super().__init__(
+            channels,
+            width,
+            config,
+            dtype,
+            input_alignment,
+            activation,
+            packed,
+            has_initial_state=True,
+            use_int64_offsets=use_int64_offsets,
+            grid=grid,
+        )
+        self.use_has_initial_state = use_has_initial_state
 
     @cute.jit
     def __call__(
@@ -253,41 +291,6 @@ class CausalConv1dPagedForward(CausalConv1dSiluForward):
         time_blocks = cute.ceil_div(tokens, self.times_per_block)
         space = self.time_space(time_blocks, cute.size(state_indices), cu_seqlens)
         self.launch(params, space, stream)
-
-
-def _decode_launch_bound(
-    width: int,
-    dtype: CuteDType,
-    config: ShortConvConfig,
-    input_alignment: int,
-    activation: Activation,
-    history: bool,
-) -> dict:
-    """Launch options pinning decode at 32 registers (a full SM: 2048 threads, at most 32 CTAs).
-
-    Only the measured case gets them: width 4, 4 x 16-bit channels per thread loaded as one
-    vector, 64-256 threads, a built-in activation and the initial-state flag. Unbounded,
-    ptxas gives the BF16 ones more registers, which costs resident CTAs per SM, and all fit 32
-    without spilling. Wider groups (8 x 16-bit, 4 x FP32), scalar loads and width 5 spill at
-    32, and the other measured decodes compile to the same code under the bound, so they keep
-    ptxas's choice. With a bound above one CTA, CuTeDSL also derives a shared-memory carveout
-    (0, all L1), which is slower where the bound leaves the code unchanged, so the driver
-    default is kept.
-    """
-    if not (
-        history
-        and width == 4
-        and config.channels_per_thread == 4
-        and dtype.cute_type.width == 16
-        and input_alignment == 8
-        and config.threads in (64, 128, 256)
-        and activation.name in ("silu", None)
-    ):
-        return {}
-    return {
-        "min_blocks_per_mp": 2048 // config.threads,
-        "preferred_smem_carveout": int(cuda.CUshared_carveout.CU_SHAREDMEM_CARVEOUT_DEFAULT),
-    }
 
 
 @dataclass(frozen=True)
@@ -312,20 +315,22 @@ class CausalConv1dSiluDecode(ShortConvKernel):
         width: int,
         config: ShortConvConfig,
         dtype: CuteDType,
-        activation,
+        input_alignment: int,
+        activation: Activation,
+        paged: bool,
         grid: str,
         use_has_initial_state: bool = False,
-        launch_bound: dict | None = None,
     ):
-        """``launch_bound``: extra ``launch`` options (``_decode_launch_bound``)."""
+        """``paged`` takes ``state_indices``; ``use_has_initial_state`` takes the fresh-slot
+        mask."""
         assert channels % config.channels_per_thread == 0, (
             f"decode channels ({channels}) must be divisible by channels_per_thread "
             f"({config.channels_per_thread})"
         )
-        super().__init__(channels, width, config, dtype, grid=grid)
+        super().__init__(channels, width, config, dtype, input_alignment, grid=grid)
         self.activation = activation
+        self.paged = paged
         self.use_has_initial_state = use_has_initial_state
-        self.launch_bound = launch_bound or {}
 
     def get_name(self) -> str:
         """Name the artifact without the runtime-bound sequence axis."""
@@ -334,7 +339,32 @@ class CausalConv1dSiluDecode(ShortConvKernel):
         )
 
     def launch_options(self) -> dict:
-        return self.launch_bound
+        """Launch options pinning decode at 32 registers (a full SM: 2048 threads, at most 32
+        CTAs).
+
+        Only the measured case gets them: width 4, 4 x 16-bit channels per thread loaded as one
+        vector, 64-256 threads, a built-in activation and the initial-state flag. Unbounded,
+        ptxas gives the BF16 ones more registers, which costs resident CTAs per SM, and all fit
+        32 without spilling. Wider groups (8 x 16-bit, 4 x FP32), scalar loads and width 5 spill
+        at 32, and the other measured decodes compile to the same code under the bound, so they
+        keep ptxas's choice. With a bound above one CTA, CuTeDSL also derives a shared-memory
+        carveout (0, all L1), which is slower where the bound leaves the code unchanged, so the
+        driver default is kept.
+        """
+        if not (
+            self.use_has_initial_state
+            and self.width == 4
+            and self.channels_per_thread == 4
+            and self.dtype.cute_type.width == 16
+            and self.input_alignment == 8
+            and self.threads in (64, 128, 256)
+            and self.activation.name in ("silu", None)
+        ):
+            return {}
+        return {
+            "min_blocks_per_mp": 2048 // self.threads,
+            "preferred_smem_carveout": int(cuda.CUshared_carveout.CU_SHAREDMEM_CARVEOUT_DEFAULT),
+        }
 
     @cute.jit
     def run_item(self, params: DecodeParams, thread_idx: Int32, item):
@@ -375,7 +405,7 @@ class CausalConv1dSiluDecode(ShortConvKernel):
                 )
 
                 output_groups[((0, None), (sequence, channel_group))].store(
-                    self.activation(
+                    self.activation.forward(
                         unrolled_dot(taps, weights, 0, self.width, explicit_fma=True)
                     ).to(self.dtype.cute_type)
                 )
@@ -426,10 +456,15 @@ class CausalConv1dPagedStateUpdate(ShortConvKernel):
         width: int,
         config: ShortConvConfig,
         dtype: CuteDType,
+        input_alignment: int,
+        packed: bool,
+        use_has_initial_state: bool,
         grid: str,
         use_int64_offsets: bool = False,
     ):
-        super().__init__(channels, width, config, dtype, use_int64_offsets, grid)
+        super().__init__(channels, width, config, dtype, input_alignment, use_int64_offsets, grid)
+        self.packed = packed
+        self.use_has_initial_state = use_has_initial_state
 
     def get_name(self) -> str:
         """Name the artifact without the runtime-bound sequence axis."""
@@ -487,38 +522,16 @@ class CausalConv1dPagedStateUpdate(ShortConvKernel):
 
 
 @jit_cache
-def _compile_forward(
-    channels: int,
-    width: int,
-    dtype: CuteDType,
-    config: ShortConvConfig,
-    input_alignment: int,
-    packed: bool,
-    has_initial_state: bool,
-    activation: Activation,
-    use_int64_offsets: bool = False,
-    full_time_tiles: bool = False,
-    grid: str = "3d",
-):
+def _compile_forward(op: CausalConv1dSiluForward):
     """Compile forward with runtime batch, token, and sequence extents and input strides."""
-    activation_fn = activation.forward
-    operation = CausalConv1dSiluForward(
-        channels,
-        width,
-        config,
-        dtype,
-        activation_fn,
-        use_int64_offsets,
-        full_time_tiles,
-        grid,
-    )
+    dtype, channels, use_int64_offsets = op.dtype, op.channels, op.use_int64_offsets
     return compile_tvm_ffi(
-        operation,
-        _fake_input(dtype, channels, input_alignment, use_int64_offsets),
-        _fake_matrix(dtype, channels, width),
+        op,
+        _fake_input(dtype, channels, op.input_alignment, use_int64_offsets),
+        _fake_matrix(dtype, channels, op.width),
         _fake_dynamic_rows(dtype, channels, use_int64_offsets),
-        _fake_indices(packed),
-        _fake_dynamic_rows(dtype, channels, use_int64_offsets) if has_initial_state else None,
+        _fake_indices(op.packed),
+        _fake_dynamic_rows(dtype, channels, use_int64_offsets) if op.has_initial_state else None,
         Int32(0),
     )
 
@@ -550,98 +563,44 @@ def _fake_has_initial_state(enabled: bool):
 
 
 @jit_cache
-def _compile_paged_forward(
-    channels: int,
-    width: int,
-    dtype: CuteDType,
-    config: ShortConvConfig,
-    input_alignment: int,
-    packed: bool,
-    use_has_initial_state: bool,
-    activation: Activation,
-    use_int64_offsets: bool = False,
-    grid: str = "3d",
-):
+def _compile_paged_forward(op: CausalConv1dPagedForward):
     """Compile paged forward with runtime batch, token, and sequence counts and input strides."""
-    operation = CausalConv1dPagedForward(
-        channels,
-        width,
-        config,
-        dtype,
-        activation.forward,
-        use_int64_offsets,
-        grid=grid,
-    )
     return compile_tvm_ffi(
-        operation,
-        _fake_input(dtype, channels, input_alignment, use_int64_offsets),
-        _fake_matrix(dtype, channels, width),
-        _fake_dynamic_rows(dtype, channels, use_int64_offsets),
-        _fake_indices(packed),
-        _fake_decode_state(dtype, width, channels),
+        op,
+        _fake_input(op.dtype, op.channels, op.input_alignment, op.use_int64_offsets),
+        _fake_matrix(op.dtype, op.channels, op.width),
+        _fake_dynamic_rows(op.dtype, op.channels, op.use_int64_offsets),
+        _fake_indices(op.packed),
+        _fake_decode_state(op.dtype, op.width, op.channels),
         _fake_indices(True),
-        _fake_has_initial_state(use_has_initial_state),
+        _fake_has_initial_state(op.use_has_initial_state),
         Int32(0),
     )
 
 
 @jit_cache
-def _compile_paged_state_update(
-    channels: int,
-    width: int,
-    dtype: CuteDType,
-    config: ShortConvConfig,
-    input_alignment: int,
-    packed: bool,
-    use_has_initial_state: bool,
-    grid: str,
-    use_int64_offsets: bool = False,
-):
+def _compile_paged_state_update(op: CausalConv1dPagedStateUpdate):
     """Compile paged state updates with runtime token and sequence counts and input strides."""
-    operation = CausalConv1dPagedStateUpdate(
-        channels,
-        width,
-        config,
-        dtype,
-        grid,
-        use_int64_offsets,
-    )
     return compile_tvm_ffi(
-        operation,
-        _fake_input(dtype, channels, input_alignment, use_int64_offsets),
-        _fake_decode_state(dtype, width, channels),
+        op,
+        _fake_input(op.dtype, op.channels, op.input_alignment, op.use_int64_offsets),
+        _fake_decode_state(op.dtype, op.width, op.channels),
         _fake_indices(True),
-        _fake_has_initial_state(use_has_initial_state),
-        _fake_indices(packed),
+        _fake_has_initial_state(op.use_has_initial_state),
+        _fake_indices(op.packed),
         Int32(0),
     )
 
 
 @jit_cache
-def _compile_decode(
-    channels: int,
-    width: int,
-    dtype: CuteDType,
-    config: ShortConvConfig,
-    input_alignment: int,
-    paged: bool,
-    activation: Activation,
-    grid: str,
-    use_has_initial_state: bool = False,
-):
+def _compile_decode(op: CausalConv1dSiluDecode):
     """Compile one decode specialization, shared across batch sizes and pool depths."""
-    bound = _decode_launch_bound(
-        width, dtype, config, input_alignment, activation, use_has_initial_state
-    )
-    operation = CausalConv1dSiluDecode(
-        channels, width, config, dtype, activation.forward, grid, use_has_initial_state, bound
-    )
     return compile_tvm_ffi(
-        operation,
-        _fake_input(dtype, channels, input_alignment, outer_modes=1),
-        _fake_matrix(dtype, channels, width),
-        _fake_dynamic_rows(dtype, channels),
-        _fake_decode_state(dtype, width, channels),
-        _fake_indices(paged),
-        _fake_has_initial_state(use_has_initial_state),
+        op,
+        _fake_input(op.dtype, op.channels, op.input_alignment, outer_modes=1),
+        _fake_matrix(op.dtype, op.channels, op.width),
+        _fake_dynamic_rows(op.dtype, op.channels),
+        _fake_decode_state(op.dtype, op.width, op.channels),
+        _fake_indices(op.paged),
+        _fake_has_initial_state(op.use_has_initial_state),
     )
