@@ -70,14 +70,9 @@ class CausalConv1dSiluForward(ShortConvKernel):
         activation,
         use_int64_offsets: bool = False,
         full_time_tiles: bool = False,
+        grid: str = "3d",
     ):
-        super().__init__(
-            channels,
-            width,
-            config,
-            dtype,
-            use_int64_offsets,
-        )
+        super().__init__(channels, width, config, dtype, use_int64_offsets, grid)
         self.activation = activation
         # The exact launch grid and T % BT == 0 prove full physical tile ownership.
         # Other calls classify each CTA against the runtime active endpoint.
@@ -503,6 +498,7 @@ def _compile_forward(
     activation: Activation,
     use_int64_offsets: bool = False,
     full_time_tiles: bool = False,
+    grid: str = "3d",
 ):
     """Compile forward with runtime batch, token, and sequence extents and input strides."""
     activation_fn = activation.forward
@@ -514,6 +510,7 @@ def _compile_forward(
         activation_fn,
         use_int64_offsets,
         full_time_tiles,
+        grid,
     )
     return compile_tvm_ffi(
         operation,
@@ -563,6 +560,7 @@ def _compile_paged_forward(
     use_has_initial_state: bool,
     activation: Activation,
     use_int64_offsets: bool = False,
+    grid: str = "3d",
 ):
     """Compile paged forward with runtime batch, token, and sequence counts and input strides."""
     operation = CausalConv1dPagedForward(
@@ -572,6 +570,7 @@ def _compile_paged_forward(
         dtype,
         activation.forward,
         use_int64_offsets,
+        grid=grid,
     )
     return compile_tvm_ffi(
         operation,
