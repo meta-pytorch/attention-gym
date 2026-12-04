@@ -190,3 +190,31 @@ def _paged_indexer_fake(
 
 
 _paged_indexer_op = torch.ops.attn_gym._paged_indexer.default
+
+
+torch.library.define(
+    "attn_gym::_paged_indexer_key_update",
+    "(Tensor raw_keys, Tensor(a!) key_cache, Tensor(b!) raw_cache, Tensor block_table, "
+    "Tensor raw_block_table, Tensor cu_seqlens_q, Tensor seqused_k, Tensor norm_weight, "
+    "Tensor rope_cache, int compress_ratio, float eps) -> ()",
+)
+
+
+def _key_update_cuda(raw_keys, key_cache, raw_cache, *args):
+    from .impl.key_update_triton import launch
+
+    with torch.cuda.device(raw_keys.device):
+        launch(raw_keys, key_cache, raw_cache, *args)
+    # Raw Triton stores must invalidate tensors saved for backward.
+    torch.autograd.graph.increment_version((key_cache, raw_cache))
+
+
+torch.library.impl("attn_gym::_paged_indexer_key_update", "CUDA", _key_update_cuda)
+
+
+@torch.library.register_fake("attn_gym::_paged_indexer_key_update")
+def _key_update_fake(*args):
+    return None
+
+
+_paged_indexer_key_update_op = torch.ops.attn_gym._paged_indexer_key_update.default
