@@ -21,6 +21,7 @@ from typing import Literal
 import torch
 
 from attn_gym._backends.autotune import should_autotune
+from attn_gym._backends.registry import get_device_backend
 from attn_gym.linear._delta_rule.constants import DEFAULT_CHUNK_SIZE as _CHUNK_SIZE
 from attn_gym.linear._delta_rule.reference import reference_delta_rule
 from attn_gym.linear._delta_rule.state_checkpoints import validate_state_checkpoints
@@ -181,6 +182,20 @@ def chunk_kda(
     )
     scale = resolve_scale(scale, q.shape[-1])
     if selected_impl is Impl.FUSED:
+        if (device_backend := get_device_backend("chunk_kda", q.device.type)) is not None:
+            return device_backend(
+                q,
+                k,
+                v,
+                gate,
+                beta,
+                initial_state,
+                cu_seqlens=cu_seqlens,
+                scale=scale,
+                output_final_state=output_final_state,
+                fastmath=fastmath,
+                kernel_options=options,
+            )
         if resolve_chunk_backend(options.backend, q) == "warpdrive":
             return _warpdrive_chunk_forward(
                 q,
