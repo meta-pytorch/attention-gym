@@ -15,7 +15,7 @@ triton = pytest.importorskip("triton")
 
 # These imports intentionally follow the optional-dependency check above.
 from attn_gym._backends import tune as tune_module
-from attn_gym._backends.triton.utils import can_use_tma
+from attn_gym._backends.triton.utils import can_use_tma, launch_addressed
 from attn_gym.linear._delta_rule.triton.chunk_scheduler import prepare_ragged_chunk_metadata
 from attn_gym.linear.kda.bwd.triton.chunk_kda_bwd_daqk import chunk_kda_bwd_daqk
 from attn_gym.linear.kda.bwd.triton.chunk_kda_bwd_delta_h_triton import (
@@ -625,7 +625,8 @@ def test_chunk_gla_fwd_o(dtype, T, H, K, V):
     ref = _fwd_o_ref(q, g, h, A, v, scale)
 
     o = torch.empty(B, T, H, V, device="cuda", dtype=dtype)
-    chunk_gla_fwd_kernel_o[(triton.cdiv(V, 64), num_chunks, B * H)](
+    launch_addressed(
+        chunk_gla_fwd_kernel_o[(triton.cdiv(V, 64), num_chunks, B * H)],
         q=q,
         v=v,
         g=g,
@@ -646,7 +647,6 @@ def test_chunk_gla_fwd_o(dtype, T, H, K, V):
         BK=64,
         BV=64,
         IS_VARLEN=False,
-        USE_INT64_OFFSETS=False,
         num_warps=4,
         num_stages=4,
     )
@@ -875,7 +875,8 @@ def test_chunk_kda_fwd_intra(dtype, T, H, K, causal_normref):
     # Aqk is zero-initialized: the kernel writes only diagonal blocks, leaving the rest zero.
     Aqk = torch.zeros(B, T, H, 64, device="cuda", dtype=dtype)
     Akk = torch.zeros(B, T, H, BC, device="cuda", dtype=torch.float32)
-    chunk_kda_fwd_kernel_intra_sub_chunk_forloop[(num_chunks, sub_chunks, B * H)](
+    launch_addressed(
+        chunk_kda_fwd_kernel_intra_sub_chunk_forloop[(num_chunks, sub_chunks, B * H)],
         q=q,
         k=k,
         g=gk,

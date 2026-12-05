@@ -7,6 +7,7 @@ import triton
 import triton.language as tl
 from torch._subclasses.fake_tensor import is_fake
 from triton.language.extra import libdevice
+from triton.tools.tensor_descriptor import TensorDescriptor
 
 from attn_gym._backends.layout import storage_cosize
 
@@ -139,12 +140,78 @@ def _document_ids(CuQ, query, num_documents, USE_INT64_OFFSETS: tl.constexpr):
     return low
 
 
-def requires_int64_offsets(*tensors: torch.Tensor | None) -> bool:
-    """Return whether any tensor's relative storage extent exceeds signed int32."""
-    for tensor in tensors:
-        if tensor is not None and storage_cosize(tensor.shape, tensor.stride()) > 2**31:
+# Tests set this to launch every kernel's int64 specialization on small inputs, where its
+# address arithmetic can run and be checked without 2**31-element tensors
+# (``pytest --force-int64-offsets``, ``attn_gym.testing.triton_address_width``).
+force_int64_offsets = False
+
+
+def _spans_past_int32(tensor: torch.Tensor) -> bool:
+    # A contiguous tensor's extent is its element count: skip the stride walk.
+    extent = (
+        tensor.numel() if tensor.is_contiguous() else storage_cosize(tensor.shape, tensor.stride())
+    )
+    # At exactly 2**31 elements every offset still fits, but a count or one-past-the-end index
+    # does not, and kernels form those too.
+    return extent >= 2**31
+
+
+_SCALARS = frozenset({int, float, bool, str, type(None)})
+
+
+def requires_int64_offsets(*values: object) -> bool:
+    """Return whether any tensor among ``values`` spans 2**31 elements or more.
+
+    Pass every argument of the launch, as ``launch_addressed`` does, so no tensor the kernel
+    addresses is left out of the decision. Tensors are found at the top level, as members of a
+    tuple or list argument (a bundle such as checkpoint writes), and as the base of a
+    ``TensorDescriptor``, which a kernel may also address by pointer, at any depth. Other
+    values are ignored.
+    """
+    # Traced code takes the exact path: Dynamo does not trace the storage-size query.
+    return _any_spans_past_int32(values, exact=torch.compiler.is_compiling())
+
+
+def _any_spans_past_int32(values, exact: bool) -> bool:
+    for value in values:
+        kind = type(value)
+        # Most launch arguments are scalars and constexprs; skip them with one type lookup.
+        if kind in _SCALARS:
+            continue
+        if kind is not torch.Tensor:
+            # Bundles (stride tuples, NamedTuples such as checkpoint writes): look past their
+            # scalars without recursing.
+            if kind is tuple or kind is list or isinstance(value, tuple | list):
+                members = [member for member in value if type(member) not in _SCALARS]
+                if members and _any_spans_past_int32(members, exact):
+                    return True
+                continue
+            if isinstance(value, TensorDescriptor):
+                value = value.base
+            elif not isinstance(value, torch.Tensor):
+                continue
+        # A view never reaches past its storage, so storage below 2**31 bytes (hence elements)
+        # settles almost every tensor with one call.
+        if (exact or value.untyped_storage().nbytes() >= 2**31) and _spans_past_int32(value):
             return True
     return False
+
+
+def launch_addressed(launcher, *args, int64_offsets: bool = False, **kwargs) -> None:
+    """Launch a kernel with ``USE_INT64_OFFSETS`` decided by every tensor it receives.
+
+    ``launcher`` is ``kernel[grid]`` or ``tuner[grid]``. A hand-written tensor list is how a
+    workspace allocated by the launcher gets left out, so the decision is made here from the
+    launch's own arguments. ``int64_offsets`` adds what no argument's extent shows: an offset
+    the kernel forms from counts, such as rows times slots, that can pass INT32_MAX.
+    """
+    launcher(
+        *args,
+        USE_INT64_OFFSETS=(
+            force_int64_offsets or int64_offsets or requires_int64_offsets(*args, *kwargs.values())
+        ),
+        **kwargs,
+    )
 
 
 def can_use_tensor_descriptor(tensor: torch.Tensor, *, require_address: bool = False) -> bool:
@@ -170,17 +237,26 @@ def can_use_tensor_descriptor(tensor: torch.Tensor, *, require_address: bool = F
     return tensor.data_ptr() % 16 == 0
 
 
+def descriptor_extents_fit(tensor: torch.Tensor) -> bool:
+    """Return whether a descriptor can represent the tensor's sizes and strides.
+
+    Triton passes global extents to the kernel as signed i32, and cuTensorMapEncodeTiled needs
+    outer byte strides below 2**40, even for singletons; zero broadcasts are legal. A descriptor
+    has no element offset, so this bound replaces the int64 offset decision for tensors a kernel
+    reaches only through one.
+    """
+    element_size = tensor.element_size()
+    return all(size < 2**31 for size in tensor.shape) and all(
+        stride * element_size < 2**40 for stride in tensor.stride()[:-1]
+    )
+
+
 def can_use_tma(tensor: torch.Tensor) -> bool:
     """Return whether a real tensor can be passed to Triton's hardware TMA path."""
-    if not can_use_tensor_descriptor(tensor, require_address=True):
-        return False
-    # Triton passes global extents to the kernel as signed i32. cuTensorMapEncodeTiled
-    # needs outer byte strides < 2**40, even for singletons. Zero broadcasts are legal.
-    element_size = tensor.element_size()
     return (
-        torch.cuda.get_device_capability(tensor.device)[0] >= 9
-        and all(size < 2**31 for size in tensor.shape)
-        and all(stride * element_size < 2**40 for stride in tensor.stride()[:-1])
+        can_use_tensor_descriptor(tensor, require_address=True)
+        and torch.cuda.get_device_capability(tensor.device)[0] >= 9
+        and descriptor_extents_fit(tensor)
     )
 
 

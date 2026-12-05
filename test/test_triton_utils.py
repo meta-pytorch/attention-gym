@@ -10,6 +10,7 @@ import pytest
 import torch
 
 from attn_gym._backends.layout import storage_cosize
+from attn_gym.linear._delta_rule.state_checkpoints import CheckpointWrites
 
 triton = pytest.importorskip("triton")
 tl = pytest.importorskip("triton.language")
@@ -43,15 +44,23 @@ def test_storage_cosize():
 
 
 def test_requires_int64_offsets_uses_relative_storage_cosize():
-    """Use the strict int32 threshold from tensor shape and stride metadata."""
+    """A layout whose extent reaches 2**31 elements needs int64, read from its metadata."""
+    below = torch.empty_strided((2,), (2**31 - 2,), device="meta")
     at_limit = torch.empty_strided((2,), (2**31 - 1,), device="meta")
-    over_limit = torch.empty_strided((2,), (2**31,), device="meta")
 
+    assert storage_cosize(below.shape, below.stride()) == 2**31 - 1
     assert storage_cosize(at_limit.shape, at_limit.stride()) == 2**31
-    assert storage_cosize(over_limit.shape, over_limit.stride()) == 2**31 + 1
     assert not requires_int64_offsets()
-    assert not requires_int64_offsets(None, at_limit)
-    assert requires_int64_offsets(at_limit, None, over_limit)
+    assert not requires_int64_offsets(None, below, 7, (below,))
+    assert requires_int64_offsets(below, None, at_limit)
+    assert requires_int64_offsets(((at_limit,),))
+    # A large storage alone does not widen: only the view's own extent counts.
+    pool = torch.empty(2**31, dtype=torch.int8, device="meta")
+    assert requires_int64_offsets(pool)
+    assert not requires_int64_offsets(pool[:16], pool[2**31 - 16 :])
+    # Bundles are found by type, so a NamedTuple of tensors counts like a plain tuple.
+    writes = CheckpointWrites(pool, pool[:16], pool[:16], 1)
+    assert requires_int64_offsets(writes)
 
 
 def test_requires_int64_offsets_in_compiled_backward():

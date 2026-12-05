@@ -17,7 +17,7 @@ import torch
 import triton
 import triton.language as tl
 
-from attn_gym._backends.triton.utils import ptr_offset
+from attn_gym._backends.triton.utils import launch_addressed, ptr_offset
 from attn_gym.linear._delta_rule.constants import DEFAULT_CHUNK_SIZE, LOG2_E
 from attn_gym.linear._delta_rule.triton.chunk_scheduler import (
     chunk_capacity,
@@ -97,6 +97,7 @@ def _plain_gate_scan_ragged_kernel(
     BT: tl.constexpr,
     BD: tl.constexpr,
     REVERSE: tl.constexpr,
+    USE_INT64_OFFSETS: tl.constexpr,
 ):
     """Scan one sequence-local packed chunk.
 
@@ -105,6 +106,8 @@ def _plain_gate_scan_ragged_kernel(
     be defined. The launcher guarantees at least one such program.
     """
     chunk = tl.program_id(0)
+    if USE_INT64_OFFSETS:
+        chunk = chunk.to(tl.int64)
     head = tl.program_id(1).to(tl.int64)
     dim_block = tl.program_id(2).to(tl.int64)
     channel = dim_block * BD + tl.arange(0, BD)[None, :]
@@ -165,7 +168,8 @@ def _plain_gate_scan_cuda(
             # program exists even when the active chunks fill the capacity.
             if reverse:
                 chunks += 1
-            _plain_gate_scan_ragged_kernel[(chunks, heads, triton.cdiv(head_dim, block_dim))](
+            launch_addressed(
+                _plain_gate_scan_ragged_kernel[(chunks, heads, triton.cdiv(head_dim, block_dim))],
                 values,
                 output,
                 cu_seqlens,

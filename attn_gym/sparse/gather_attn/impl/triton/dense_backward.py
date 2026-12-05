@@ -13,6 +13,7 @@ import triton.language as tl
 from attn_gym._backends.triton.tune import TritonTuner, tuning_key
 from attn_gym._backends.triton.utils import _document_ids, offset_strides, ptr_offset
 
+from .key_major_backward import _flat_cumsum
 from .primitives import (
     dense_tile_rows,
     load_document_bounds,
@@ -97,19 +98,19 @@ def _gather_attn_bwd_dq_dense(
 
     GROUP: tl.constexpr = H // KV_HEADS
     CHUNKS: tl.constexpr = (TILE_QUERIES * GROUP + BLOCK_M - 1) // BLOCK_M
-    tile = tl.program_id(0) // CHUNKS
+    tile = (tl.program_id(0) // CHUNKS).to(S.dtype)
     batch = tl.program_id(1)
-    kv_head = tl.program_id(2)
+    kv_head = tl.program_id(2).to(S.dtype)
     tile_row = batch.to(tl.int64) * num_tiles + tile
-    span_hi = tl.load(tile_spans_ptr + tile_row * 2 + 1)
+    span_hi = tl.load(tile_spans_ptr + tile_row * 2 + 1).to(S.dtype)
     if span_hi < 0:
         return
-    span_lo = tl.load(tile_spans_ptr + tile_row * 2)
+    span_lo = tl.load(tile_spans_ptr + tile_row * 2).to(S.dtype)
 
     positions, heads, row_mask = dense_tile_rows(
         tile,
         kv_head,
-        tl.program_id(0) % CHUNKS * BLOCK_M,
+        (tl.program_id(0) % CHUNKS).to(S.dtype) * BLOCK_M,
         S,
         GROUP,
         TILE_QUERIES,
@@ -290,12 +291,14 @@ def _gather_attn_bwd_dsparse_kv_dense(
 
     tl.static_assert(KEY_TILE_SIZE % BLOCK_N == 0)
     subtiles: tl.constexpr = KEY_TILE_SIZE // BLOCK_N
-    key_tile = tl.program_id(0) // subtiles
-    subtile = tl.program_id(0) % subtiles
-    kv_head = tl.program_id(1)
-    batch = tl.program_id(2)
+    key_tile = (tl.program_id(0) // subtiles).to(S.dtype)
+    subtile = (tl.program_id(0) % subtiles).to(S.dtype)
+    kv_head = tl.program_id(1).to(S.dtype)
+    batch = tl.program_id(2).to(S.dtype)
     if HAS_CU_SEQLENS:
-        document = _document_ids(cu_key_tiles_ptr, key_tile, num_documents, False)
+        document = _document_ids(cu_key_tiles_ptr, key_tile, num_documents, USE_INT64_OFFSETS).to(
+            S.dtype
+        )
         if document >= num_documents:
             return
         local_start = (
@@ -308,8 +311,8 @@ def _gather_attn_bwd_dsparse_kv_dense(
         local_start = key_tile * KEY_TILE_SIZE + subtile * BLOCK_N
         candidate_start = 0
         candidate_end = SPARSE_SEQ_LEN
-    first_tile = tl.load(bounds_ptr + document * 3)
-    last_tile = tl.load(bounds_ptr + document * 3 + 1)
+    first_tile = tl.load(bounds_ptr + document * 3).to(S.dtype)
+    last_tile = tl.load(bounds_ptr + document * 3 + 1).to(S.dtype)
     if local_start > tl.load(bounds_ptr + document * 3 + 2):
         return
 
@@ -419,6 +422,8 @@ def document_key_tiles(
     """
     if cu_seqlens_k is None:
         return None, triton.cdiv(sparse_seq_len, block_n)
-    tiles = (cu_seqlens_k.diff() + block_n - 1) // block_n
-    cu_key_tiles = torch.cat([tiles.new_zeros(1), tiles.cumsum(0)]).to(torch.int32)
+    # Subtract before dividing: a document can end at INT32_MAX. The tile total cannot
+    # exceed the final key offset, including when empty documents repeat that offset.
+    tiles = (cu_seqlens_k.diff() - 1) // block_n + 1
+    cu_key_tiles = torch.cat([tiles.new_zeros(1), _flat_cumsum(tiles, cu_seqlens_k.dtype)])
     return cu_key_tiles, triton.cdiv(sparse_seq_len, block_n) + cu_seqlens_k.numel() - 1

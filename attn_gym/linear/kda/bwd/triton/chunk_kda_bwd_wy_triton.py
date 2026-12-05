@@ -21,7 +21,7 @@ import triton
 import triton.language as tl
 from torch._subclasses.fake_tensor import FakeTensor
 
-from attn_gym._backends.triton.utils import ptr_offset, requires_int64_offsets
+from attn_gym._backends.triton.utils import launch_addressed, offset_strides, ptr_offset
 from attn_gym.linear._delta_rule.triton.chunk_scheduler import (
     RaggedChunkMetadata,
     load_ragged_chunk_count,
@@ -49,6 +49,8 @@ def _load_chunk_work(
     USE_INT64_OFFSETS: tl.constexpr,
 ):
     """Decode one known-active dense or packed chunk."""
+    if USE_INT64_OFFSETS:
+        global_chunk = global_chunk.to(tl.int64)
     if IS_RAGGED:
         _, _, token_start, valid_tokens = load_ragged_chunk_work(
             cu_seqlens,
@@ -58,8 +60,6 @@ def _load_chunk_work(
             BT,
         )
     else:
-        if USE_INT64_OFFSETS:
-            global_chunk = global_chunk.to(tl.int64)
         token_start = global_chunk * BT
         valid_tokens = global_chunk * 0 + BT
     if USE_INT64_OFFSETS:
@@ -101,6 +101,11 @@ def chunk_kda_bwd_wy_direct_triton_kernel(
     FASTMATH: tl.constexpr,
 ):
     """Compute dQ, the state part of dK/dG, and low-precision dW."""
+    q_strides = offset_strides((q_stride_t, q_stride_h, 1), USE_INT64_OFFSETS)
+    k_strides = offset_strides((k_stride_t, k_stride_h, 1), USE_INT64_OFFSETS)
+    compact_strides = offset_strides((H * K, K, 1), USE_INT64_OFFSETS)
+    value_strides = offset_strides((H * V, V, 1), USE_INT64_OFFSETS)
+    state_strides = offset_strides((H * K * V, K * V, V, 1), USE_INT64_OFFSETS)
     global_chunk = tl.program_id(0)
     head = tl.program_id(1)
     key_tile = tl.program_id(2)
@@ -137,11 +142,11 @@ def chunk_kda_bwd_wy_direct_triton_kernel(
         value_mask = value < V
         token_value_offset = ptr_offset(
             (token[:, None], head, value[None, :]),
-            (H * V, V, 1),
+            value_strides,
         )
         state_offset = ptr_offset(
             (global_chunk, head, key[:, None], value[None, :]),
-            (H * K * V, K * V, V, 1),
+            state_strides,
         )
         value_tile_mask = token_mask[:, None] & value_mask[None, :]
         state_tile_mask = key_mask[:, None] & value_mask[None, :]
@@ -163,22 +168,22 @@ def chunk_kda_bwd_wy_direct_triton_kernel(
 
     q_offset = ptr_offset(
         (token[:, None], head, key[None, :]),
-        (q_stride_t, q_stride_h, 1),
+        q_strides,
     )
     k_offset = ptr_offset(
         (token[:, None], head, key[None, :]),
-        (k_stride_t, k_stride_h, 1),
+        k_strides,
     )
     compact_key_offset = ptr_offset(
         (token[:, None], head, key[None, :]),
-        (H * K, K, 1),
+        compact_strides,
     )
     q_tile = tl.load(q + q_offset, mask=matrix_mask, other=0.0)
     k_tile = tl.load(k + k_offset, mask=matrix_mask, other=0.0)
     gate_tile = tl.load(gate + compact_key_offset, mask=matrix_mask, other=0.0).to(tl.float32)
 
     last_token = token_start + valid_tokens - 1
-    last_gate_offset = ptr_offset((last_token, head, key), (H * K, K, 1))
+    last_gate_offset = ptr_offset((last_token, head, key), compact_strides)
     last_gate = tl.load(gate + last_gate_offset, mask=key_mask, other=0.0).to(tl.float32)
     gate_exp = masked_exp2(gate_tile, matrix_mask, FASTMATH)
     reverse_decay = masked_exp2(last_gate[None, :] - gate_tile, matrix_mask, FASTMATH)
@@ -232,6 +237,12 @@ def chunk_kda_bwd_wy_apply_triton_kernel(
     FASTMATH: tl.constexpr,
 ):
     """Apply A^T to dW/dV and emit dK/dV/dG/dBeta in one chunk program."""
+    k_strides = offset_strides((k_stride_t, k_stride_h, 1), USE_INT64_OFFSETS)
+    v_strides = offset_strides((v_stride_t, v_stride_h, 1), USE_INT64_OFFSETS)
+    compact_key_strides = offset_strides((H * K, K, 1), USE_INT64_OFFSETS)
+    compact_value_strides = offset_strides((H * V, V, 1), USE_INT64_OFFSETS)
+    a_strides = offset_strides((H * BT, BT, 1), USE_INT64_OFFSETS)
+    scalar_strides = offset_strides((H, 1), USE_INT64_OFFSETS)
     global_chunk = tl.program_id(0)
     head = tl.program_id(1)
     if IS_RAGGED and global_chunk >= load_ragged_chunk_count(chunk_offsets, num_sequences):
@@ -256,10 +267,10 @@ def chunk_kda_bwd_wy_apply_triton_kernel(
     inverse_mask = token_mask[:, None] & (column[None, :] < valid_tokens)
     inverse_offset = ptr_offset(
         (token[:, None], head, column[None, :]),
-        (H * BT, BT, 1),
+        a_strides,
     )
     inverse_tile = tl.load(inverse + inverse_offset, mask=inverse_mask, other=0.0)
-    beta_offset = ptr_offset((token, head), (H, 1))
+    beta_offset = ptr_offset((token, head), scalar_strides)
     beta_tile = tl.load(beta + beta_offset, mask=token_mask, other=0.0).to(tl.float32)
     db_accumulator = tl.zeros((BT,), dtype=tl.float32)
 
@@ -269,13 +280,13 @@ def chunk_kda_bwd_wy_apply_triton_kernel(
         key_matrix_mask = token_mask[:, None] & key_mask[None, :]
         compact_key_offset = ptr_offset(
             (token[:, None], head, key[None, :]),
-            (H * K, K, 1),
+            compact_key_strides,
         )
         dw_tile = tl.load(dw + compact_key_offset, mask=key_matrix_mask, other=0.0)
         dkgb = tl.dot(tl.trans(inverse_tile), dw_tile)
         k_offset = ptr_offset(
             (token[:, None], head, key[None, :]),
-            (k_stride_t, k_stride_h, 1),
+            k_strides,
         )
         k_tile = tl.load(k + k_offset, mask=key_matrix_mask, other=0.0)
         gate_tile = tl.load(
@@ -299,13 +310,13 @@ def chunk_kda_bwd_wy_apply_triton_kernel(
         value_matrix_mask = token_mask[:, None] & value_mask[None, :]
         compact_value_offset = ptr_offset(
             (token[:, None], head, value[None, :]),
-            (H * V, V, 1),
+            compact_value_strides,
         )
         dv_tile = tl.load(dv + compact_value_offset, mask=value_matrix_mask, other=0.0)
         dvb = tl.dot(tl.trans(inverse_tile), dv_tile)
         v_offset = ptr_offset(
             (token[:, None], head, value[None, :]),
-            (v_stride_t, v_stride_h, 1),
+            v_strides,
         )
         v_tile = tl.load(v + v_offset, mask=value_matrix_mask, other=0.0)
         db_accumulator += tl.sum(dvb * v_tile.to(tl.float32), axis=1)
@@ -346,6 +357,12 @@ def chunk_kda_bwd_wy_dA_triton_kernel(
     FASTMATH: tl.constexpr,
 ):
     """Form the strict-lower dAkk VJP for one chunk and head."""
+    k_strides = offset_strides((k_stride_t, k_stride_h, 1), USE_INT64_OFFSETS)
+    v_strides = offset_strides((v_stride_t, v_stride_h, 1), USE_INT64_OFFSETS)
+    compact_key_strides = offset_strides((H * K, K, 1), USE_INT64_OFFSETS)
+    compact_value_strides = offset_strides((H * V, V, 1), USE_INT64_OFFSETS)
+    a_strides = offset_strides((H * BT, BT, 1), USE_INT64_OFFSETS)
+    scalar_strides = offset_strides((H, 1), USE_INT64_OFFSETS)
     global_chunk = tl.program_id(0)
     head = tl.program_id(1)
     if IS_RAGGED and global_chunk >= load_ragged_chunk_count(chunk_offsets, num_sequences):
@@ -377,11 +394,11 @@ def chunk_kda_bwd_wy_dA_triton_kernel(
         value_mask = value < V
         dv_offset = ptr_offset(
             (row_token[:, None], head, value[None, :]),
-            (H * V, V, 1),
+            compact_value_strides,
         )
         v_offset = ptr_offset(
             (column_token[:, None], head, value[None, :]),
-            (v_stride_t, v_stride_h, 1),
+            v_strides,
         )
         dv_tile = tl.load(
             dv + dv_offset,
@@ -400,15 +417,15 @@ def chunk_kda_bwd_wy_dA_triton_kernel(
         key_mask = key < K
         dw_offset = ptr_offset(
             (row_token[:, None], head, key[None, :]),
-            (H * K, K, 1),
+            compact_key_strides,
         )
         k_offset = ptr_offset(
             (column_token[:, None], head, key[None, :]),
-            (k_stride_t, k_stride_h, 1),
+            k_strides,
         )
         gate_offset = ptr_offset(
             (column_token[:, None], head, key[None, :]),
-            (H * K, K, 1),
+            compact_key_strides,
         )
         dw_tile = tl.load(
             dw + dw_offset,
@@ -427,14 +444,14 @@ def chunk_kda_bwd_wy_dA_triton_kernel(
         )
         dA_repr += tl.dot(dw_tile, tl.trans(kg_tile))
 
-    beta_offset = ptr_offset((column_token, head), (H, 1))
+    beta_offset = ptr_offset((column_token, head), scalar_strides)
     beta_column = tl.load(beta + beta_offset, mask=column_mask, other=0.0).to(tl.float32)
     strict_lower = (row[:, None] > column[None, :]) & matrix_mask
     dA_repr = tl.where(strict_lower, dA_repr * beta_column[None, :], 0.0)
 
     inverse_offset = ptr_offset(
         (row_token[:, None], head, column[None, :]),
-        (H * BT, BT, 1),
+        a_strides,
     )
     inverse_tile = tl.load(inverse + inverse_offset, mask=matrix_mask, other=0.0)
     inverse_fp32 = inverse_tile.to(tl.float32)
@@ -563,32 +580,11 @@ def chunk_kda_bwd_wy_triton(
         return dq, dk, d_value, dg, db, dA
 
     dw = torch.empty_like(q, memory_format=torch.contiguous_format)
-    use_int64_offsets = requires_int64_offsets(
-        q,
-        k,
-        v,
-        v_new,
-        g,
-        beta,
-        A,
-        h,
-        d_output,
-        dh,
-        dv,
-        dq,
-        dk,
-        d_value,
-        dg,
-        db,
-        dA,
-        dw,
-        cu_seqlens,
-        chunk_offsets,
-    )
     ragged = metadata is not None
 
     direct_grid = (capacity, heads, _KEY_TILES)
-    chunk_kda_bwd_wy_direct_triton_kernel[direct_grid](
+    launch_addressed(
+        chunk_kda_bwd_wy_direct_triton_kernel[direct_grid],
         q[0],
         k[0],
         v_new[0],
@@ -616,13 +612,13 @@ def chunk_kda_bwd_wy_triton(
         BK=_BLOCK_KEY,
         BV=_BLOCK_VALUE,
         IS_RAGGED=ragged,
-        USE_INT64_OFFSETS=use_int64_offsets,
         FASTMATH=fastmath,
         enable_reflect_ftz=fastmath,
         num_warps=4,
         num_stages=2,
     )
-    chunk_kda_bwd_wy_apply_triton_kernel[(capacity, heads)](
+    launch_addressed(
+        chunk_kda_bwd_wy_apply_triton_kernel[(capacity, heads)],
         k[0],
         v[0],
         g[0],
@@ -648,13 +644,13 @@ def chunk_kda_bwd_wy_triton(
         BK=_BLOCK_KEY,
         BV=_BLOCK_VALUE,
         IS_RAGGED=ragged,
-        USE_INT64_OFFSETS=use_int64_offsets,
         FASTMATH=fastmath,
         enable_reflect_ftz=fastmath,
         num_warps=4,
         num_stages=2,
     )
-    chunk_kda_bwd_wy_dA_triton_kernel[(capacity, heads)](
+    launch_addressed(
+        chunk_kda_bwd_wy_dA_triton_kernel[(capacity, heads)],
         k[0],
         v[0],
         g[0],
@@ -677,7 +673,6 @@ def chunk_kda_bwd_wy_triton(
         BK=_BLOCK_KEY,
         BV=_BLOCK_VALUE,
         IS_RAGGED=ragged,
-        USE_INT64_OFFSETS=use_int64_offsets,
         FASTMATH=fastmath,
         enable_reflect_ftz=fastmath,
         num_warps=4,

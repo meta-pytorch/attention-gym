@@ -322,12 +322,9 @@ when relative element offsets can exceed signed int32. Inventory every input, ou
 tensor, manually reconstructed view, and manual load/store offset; checking only the primary input
 or `numel()` is insufficient.
 
-For Triton, use `attn_gym._backends.triton.utils.requires_int64_offsets` in a
-`@triton.heuristics` `USE_INT64_OFFSETS` constexpr. It checks reachable storage cosize for the
-project's nonnegative-strided layouts. In the wide branch, cast program IDs, loaded token/chunk
-origins, and other address indices to `tl.int64` before the first potentially overflowing multiply
-or addition. Casting a completed offset or pointer is too late. Bounded routing arrays may stay
-int32, but widen their loaded values before using them in wide pointer arithmetic.
+For Triton, follow the [`widening-triton-offsets`](../widening-triton-offsets/SKILL.md) skill: it
+owns the launch helper that decides the width from every tensor argument, the in-kernel rules, and
+the IR check that replaces layer 3 below for Triton kernels.
 
 For CuTeDSL TVM-FFI, use `attn_gym._backends.cute.utils.requires_int64_abi`. In addition to
 reachable cosize, it checks every declared ABI stride because a size-one dimension can carry an
@@ -348,7 +345,8 @@ Required validation has three layers:
 
 Also assert ordinary layouts select int32 and measure both variants before claiming no regression;
 int64 address arithmetic can increase instructions and registers. Use `test/test_kda_int64_offsets.py`
-as the project reference.
+as the project reference for CuTeDSL. Triton kernels get layer 2 from
+`pytest --force-int64-offsets` and replace layer 3 with the IR check and a one-off probe.
 
 ## Validate registration with `opcheck`
 

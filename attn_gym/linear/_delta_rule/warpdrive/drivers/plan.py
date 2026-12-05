@@ -119,6 +119,22 @@ def int32(n: int, device) -> torch.Tensor:
     return torch.empty(n, dtype=torch.int32, device=device)
 
 
+def work_item_table(rows: int, device) -> torch.Tensor:
+    """Allocate a ``[rows, WORK_ITEM_FIELDS]`` work-item table.
+
+    The warpdrive kernels index the table and count its items in int32, so a call that would
+    plan ``2**31`` table elements or more is rejected here, before any planner runs.
+    """
+    limit = torch.iinfo(torch.int32).max // WORK_ITEM_FIELDS
+    if rows > limit:
+        raise ValueError(
+            f"warpdrive needs {rows:,} work items for this call (one per sequence, head and "
+            f"piece), but its int32 work table holds at most {limit:,}; split the call into "
+            "fewer sequences"
+        )
+    return torch.empty(rows, WORK_ITEM_FIELDS, dtype=torch.int32, device=device)
+
+
 def _num_sm(device) -> int:
     return get_device_properties(device).multi_processor_count
 
@@ -251,7 +267,7 @@ def split_scratch(
         return None, n_tiles, None, None
     ideal = compute_ideal_chunks(tokens, heads_out, num_sm, b_t)
     rows = max_work_items(tokens, num_seqs, heads_out, ideal, b_t, num_sm)
-    item_scratch = torch.empty(rows, WORK_ITEM_FIELDS, dtype=torch.int32, device=device)
+    item_scratch = work_item_table(rows, device)
     chunk_scratch = torch.empty(
         chunk_scratch_rows(tokens, num_seqs, b_t), heads_out, dtype=torch.float32, device=device
     )
@@ -296,12 +312,8 @@ def chain_buffers(
         "summary_rows": words(table.summary_rows, num_seqs + 1),
         "main_count": words(table.main_count, 1),
         "summary_count": words(table.summary_count, 1),
-        "work_items": torch.empty(
-            num_pieces * heads_out, WORK_ITEM_FIELDS, dtype=torch.int32, device=device
-        ),
-        "work_items_summary": torch.empty(
-            table.item_rows, WORK_ITEM_FIELDS, dtype=torch.int32, device=device
-        ),
+        "work_items": work_item_table(num_pieces * heads_out, device),
+        "work_items_summary": work_item_table(table.item_rows, device),
         "state_h": state() if entry_states is None else None,
         "state_m": state(dim_k),
         "state_x": state() if entry_states is None else entry_states,

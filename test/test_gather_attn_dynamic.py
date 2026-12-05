@@ -99,15 +99,14 @@ def test_wide_addresses_keep_tma_coordinates_int32(monkeypatch, gather_attn_sing
     _cuda()
     if torch.cuda.get_device_capability()[0] < 9:
         pytest.skip("TMA requires Hopper or newer")
-    from attn_gym.sparse.gather_attn.impl.triton import backward, forward
+    from attn_gym._backends.triton import utils
 
     q, local, sparse, indices, sink, cu_q, cu_k = _inputs(20, 22, dim=32, share_kv=False)
     tensors = tuple(t.requires_grad_() for t in (q, local, sparse, sink))
     inputs = (tensors, indices, cu_q, cu_k)
 
     expected = _forward_and_grads(*inputs, kernel_options={"backend": "triton"})
-    monkeypatch.setattr(forward, "requires_int64_offsets", lambda *args: True)
-    monkeypatch.setattr(backward, "requires_int64_offsets", lambda *args: True)
+    monkeypatch.setattr(utils, "force_int64_offsets", True)
     actual = _forward_and_grads(*inputs, kernel_options={"backend": "triton"})
     for value, reference in zip(actual, expected):
         torch.testing.assert_close(value, reference)

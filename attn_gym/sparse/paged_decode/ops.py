@@ -56,7 +56,10 @@ def _decode_cuda(
     kv = key, value, table
     # An explicitly supplied window is a distinct source even when its tensors alias KV.
     shared_window = window_key is None
-    window_kv = kv if shared_window else (window_key, window_value, window_table)
+    # An unused separate cache must not force wide addressing or a new specialization.
+    window_kv = (
+        kv if shared_window or window_size == 0 else (window_key, window_value, window_table)
+    )
     if batch_invariant:
         from .._batch_invariant import paged_forward
     else:

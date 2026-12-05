@@ -94,7 +94,7 @@ def test_chunk_kda_oversized_singleton_stride_matches_compact():
     not FUSED_CAPABLE or torch.cuda.get_device_properties(0).total_memory < 16 * 1024**3,
     reason="the executed-overflow regression peaks near 5.5 GiB",
 )
-def test_chunk_kda_executes_offsets_past_int32():
+def test_chunk_kda_executes_offsets_past_int32(monkeypatch):
     """Actually execute element offsets beyond INT32_MAX, not just select the wide kernels.
 
     A fully active run whose Q/K/V share a padded projection buffer reaches token offsets near
@@ -105,6 +105,8 @@ def test_chunk_kda_executes_offsets_past_int32():
     """
     from attn_gym.linear import chunk_kda
 
+    # This test verifies automatic routing at the real boundary, even in a forced-wide session.
+    monkeypatch.setattr("attn_gym._backends.triton.utils.force_int64_offsets", False)
     heads, dim, tokens, pitch = 32, 128, 8192, 72
     torch.manual_seed(17)
     qkv = torch.empty(1, tokens, pitch, heads, dim, device="cuda", dtype=torch.bfloat16)

@@ -222,6 +222,7 @@ def lightning_indexer(
     weights may have arbitrary strides and need only element alignment.
     Triton requires SM90 or newer, H <= 256, D <= 256 divisible by 8, and Q/K with
     unit last strides and 16-byte-aligned bases and outer strides; weights may be strided.
+    Each descriptor extent must be below 2**31 and each outer byte stride below 2**40.
     Its register-resident selection makes per-tile cost grow with topk.
     CuTe reuses a per-call FP32 score workspace capped at 32 MiB and 1024 query
     rows. For nonzero topk, candidate capacity S must be at most 2**22 so one query

@@ -316,9 +316,7 @@ def test_replay_checkpoint_commit_operator_registration(
     cuda: None, monkeypatch: pytest.MonkeyPatch, wide_offsets: bool
 ) -> None:
     if wide_offsets:
-        from attn_gym.linear.kda.fwd.triton import paged_replay
-
-        monkeypatch.setattr(paged_replay, "requires_int64_offsets", lambda *args: True)
+        monkeypatch.setattr("attn_gym._backends.triton.utils.force_int64_offsets", True)
     final_state = torch.randn(4, 1, 128, 128, device="cuda")
     slots = int32([2, 3, 0, 4])
     flags = torch.tensor([True, True, True, False], device="cuda")

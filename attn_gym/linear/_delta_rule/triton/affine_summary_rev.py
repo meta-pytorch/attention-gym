@@ -29,7 +29,7 @@ import torch
 import triton
 import triton.language as tl
 
-from attn_gym._backends.triton.utils import exp2, ptr_offset, requires_int64_offsets
+from attn_gym._backends.triton.utils import exp2, launch_addressed, offset_strides, ptr_offset
 from attn_gym.linear._delta_rule.triton.work_items import load_work_item
 
 _CHUNK_SIZE = 64
@@ -76,6 +76,11 @@ def affine_summary_rev_kernel(
     tokens past the range's end contribute nothing; unused rows store the identity.
     ``FASTMATH`` selects the flushing ``tl.exp2`` or libdevice ``exp2`` for the state decay.
     """
+    key_strides = offset_strides((H * K, K, 1), USE_INT64_OFFSETS)
+    gate_strides = offset_strides((H * GATE_K, GATE_K, 1), USE_INT64_OFFSETS)
+    value_strides = offset_strides((H * V, V, 1), USE_INT64_OFFSETS)
+    attention_strides = offset_strides((H * BT, BT, 1), USE_INT64_OFFSETS)
+    out_strides = offset_strides((H * (V + K) * K, (V + K) * K, K, 1), USE_INT64_OFFSETS)
     head = tl.program_id(0)
     column_tile = tl.program_id(1)
     work_index = tl.program_id(2)
@@ -99,7 +104,7 @@ def affine_summary_rev_kernel(
 
         token_key_offset = ptr_offset(
             (token[:, None], head, key[None, :]),
-            (H * K, K, 1),
+            key_strides,
         )
         kg_tile = tl.load(kg + token_key_offset, mask=valid, other=0.0)
         state_hi = state.to(kg_tile.dtype)
@@ -111,7 +116,7 @@ def affine_summary_rev_kernel(
             dout
             + ptr_offset(
                 (token[:, None], head, column[None, :]),
-                (H * V, V, 1),
+                value_strides,
             ),
             mask=valid & (column[None, :] < V),
             other=0.0,
@@ -120,7 +125,7 @@ def affine_summary_rev_kernel(
             aqk
             + ptr_offset(
                 (token[:, None], head, row[None, :]),
-                (H * BT, BT, 1),
+                attention_strides,
             ),
             mask=valid,
             other=0.0,
@@ -129,7 +134,7 @@ def affine_summary_rev_kernel(
 
         gate_offset = ptr_offset(
             (tl.minimum(token_start + BT - 1, stop - 1), head, tl.arange(0, GATE_K)),
-            (H * GATE_K, GATE_K, 1),
+            gate_strides,
         )
         decay = tl.load(cumulative_gate + gate_offset)
         state *= exp2(decay, FASTMATH)[:, None]
@@ -144,7 +149,7 @@ def affine_summary_rev_kernel(
 
     out_offset = ptr_offset(
         (work_index, head, column[None, :], key[:, None]),
-        (H * (V + K) * K, (V + K) * K, K, 1),
+        out_strides,
     )
     tl.store(out + out_offset, state)
 
@@ -167,7 +172,8 @@ def launch_affine_summary_rev(
     """Scan one item per work row into ``partials[W, H, V + K, K]``."""
     heads = qg.shape[2]
     block_columns = _select_block_columns(heads, capability)
-    affine_summary_rev_kernel[(heads, _SUMMARY_DIM // block_columns, work.shape[0])](
+    launch_addressed(
+        affine_summary_rev_kernel[(heads, _SUMMARY_DIM // block_columns, work.shape[0])],
         qg,
         kg,
         w,
@@ -184,15 +190,6 @@ def launch_affine_summary_rev(
         BT=_CHUNK_SIZE,
         BN=block_columns,
         WHOLE_RANGES=whole_ranges,
-        USE_INT64_OFFSETS=requires_int64_offsets(
-            qg,
-            kg,
-            w,
-            dout,
-            aqk,
-            cumulative_gate,
-            partials,
-        ),
         FASTMATH=fastmath,
         enable_reflect_ftz=fastmath,
         num_warps=8 if block_columns == 32 else 4,

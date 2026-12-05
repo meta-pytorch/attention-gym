@@ -39,9 +39,10 @@ import triton.language as tl
 from attn_gym._backends.triton.tune import TritonTuner
 from attn_gym._backends.triton.utils import (
     LN_2,
+    launch_addressed,
+    offset_strides,
     prefetch_l2,
     ptr_offset,
-    requires_int64_offsets,
 )
 from attn_gym.linear._delta_rule.triton.chunk_scheduler import (
     RaggedChunkMetadata,
@@ -90,11 +91,18 @@ def chunk_kda_bwd_intra_kernel(
     PREFETCH_L2: tl.constexpr,
 ):
     """Write one subchunk's complete dq/dk/dg rows and its final dbeta."""
+    q_strides = offset_strides((q_stride_t, q_stride_h, 1), USE_INT64_OFFSETS)
+    k_strides = offset_strides((k_stride_t, k_stride_h, 1), USE_INT64_OFFSETS)
+    compact_strides = offset_strides((H * K, K, 1), USE_INT64_OFFSETS)
+    a_strides = offset_strides((H * BT, BT, 1), USE_INT64_OFFSETS)
+    chunk_strides = offset_strides((BT, BC), USE_INT64_OFFSETS)
     NC: tl.constexpr = BT // BC
     task = tl.program_id(0)
     head = tl.program_id(1)
     global_chunk = task // NC
     subchunk = task % NC
+    if USE_INT64_OFFSETS:
+        global_chunk = global_chunk.to(tl.int64)
     if IS_RAGGED:
         if global_chunk >= load_ragged_chunk_count(chunk_offsets, num_sequences):
             return
@@ -102,9 +110,9 @@ def chunk_kda_bwd_intra_kernel(
             cu_seqlens, chunk_offsets, global_chunk, num_sequences, BT
         )
     else:
-        token_start = global_chunk * BT
+        token_start = global_chunk * chunk_strides[0]
         valid = BT
-    row_base = subchunk * BC
+    row_base = subchunk * chunk_strides[1]
     if row_base >= valid:
         return
     if USE_INT64_OFFSETS:
@@ -121,7 +129,7 @@ def chunk_kda_bwd_intra_kernel(
 
     # The owning subchunk's dA tiles: rows i against its own columns, and the transposed view
     # (later rows of the same subchunk against row i) for the dk terms.
-    a_offset = ptr_offset((token[:, None], head, local_row[None, :]), (H * BT, BT, 1))
+    a_offset = ptr_offset((token[:, None], head, local_row[None, :]), a_strides)
     causal = (offs[None, :] <= offs[:, None]) & row_mask[:, None]
     strict = offs[None, :] < offs[:, None]
     diagonal = offs[None, :] == offs[:, None]
@@ -140,12 +148,12 @@ def chunk_kda_bwd_intra_kernel(
     for key_start in range(0, K, BK):
         key = key_start + tl.arange(0, BK)
         tile_mask = row_mask[:, None]
-        compact = ptr_offset((token[:, None], head, key[None, :]), (H * K, K, 1))
-        q_offset = ptr_offset((token[:, None], head, key[None, :]), (q_stride_t, q_stride_h, 1))
-        k_offset = ptr_offset((token[:, None], head, key[None, :]), (k_stride_t, k_stride_h, 1))
-        g_first = tl.load(g + ptr_offset((token_start + row_base, head, key), (H * K, K, 1)))
-        g_mid = tl.load(g + ptr_offset((token_start + ref_mid, head, key), (H * K, K, 1)))
-        g_last = tl.load(g + ptr_offset((token_start + ref_last, head, key), (H * K, K, 1)))
+        compact = ptr_offset((token[:, None], head, key[None, :]), compact_strides)
+        q_offset = ptr_offset((token[:, None], head, key[None, :]), q_strides)
+        k_offset = ptr_offset((token[:, None], head, key[None, :]), k_strides)
+        g_first = tl.load(g + ptr_offset((token_start + row_base, head, key), compact_strides))
+        g_mid = tl.load(g + ptr_offset((token_start + ref_mid, head, key), compact_strides))
+        g_last = tl.load(g + ptr_offset((token_start + ref_last, head, key), compact_strides))
         if PREFETCH_L2:
             # The epilogue reads the incoming gradients only after every product. Pulling
             # their lines into L2 now hides most of that latency without holding registers
@@ -153,7 +161,7 @@ def chunk_kda_bwd_intra_kernel(
             # Rows past the sequence reread its first row so no address leaves the tensor.
             line_token = tl.where(row_mask, token, token_start)
             line_key = key_start + tl.arange(0, BK // 32) * 32
-            lines = ptr_offset((line_token[:, None], head, line_key[None, :]), (H * K, K, 1))
+            lines = ptr_offset((line_token[:, None], head, line_key[None, :]), compact_strides)
             prefetch_l2(dq + lines)
             prefetch_l2(dk + lines)
             prefetch_l2(dg + lines)
@@ -161,35 +169,27 @@ def chunk_kda_bwd_intra_kernel(
         # Column terms from later subchunks, rebased at the owning subchunk's last valid row.
         dk_t = tl.zeros((BC, BK), dtype=tl.float32)
         for j in range(subchunk + 1, subchunks):
-            local_query = j * BC + offs
+            local_query = j * chunk_strides[1] + offs
             query_mask = local_query < valid
             query_token = token_start + local_query
             q_j = tl.load(
-                q
-                + ptr_offset(
-                    (query_token[:, None], head, key[None, :]), (q_stride_t, q_stride_h, 1)
-                ),
+                q + ptr_offset((query_token[:, None], head, key[None, :]), q_strides),
                 mask=query_mask[:, None],
                 other=0.0,
             ).to(tl.float32)
             k_j = tl.load(
-                k
-                + ptr_offset(
-                    (query_token[:, None], head, key[None, :]), (k_stride_t, k_stride_h, 1)
-                ),
+                k + ptr_offset((query_token[:, None], head, key[None, :]), k_strides),
                 mask=query_mask[:, None],
                 other=0.0,
             ).to(tl.float32)
             g_j = tl.load(
-                g + ptr_offset((query_token[:, None], head, key[None, :]), (H * K, K, 1)),
+                g + ptr_offset((query_token[:, None], head, key[None, :]), compact_strides),
                 mask=query_mask[:, None],
                 other=0.0,
             )
             beta_j = tl.load(beta + query_token * H + head, mask=query_mask, other=0.0)
             decay = tl.where(query_mask[:, None], exp2(g_j - g_last[None, :], FASTMATH), 0.0)
-            later_offset = ptr_offset(
-                (query_token[:, None], head, local_row[None, :]), (H * BT, BT, 1)
-            )
+            later_offset = ptr_offset((query_token[:, None], head, local_row[None, :]), a_strides)
             later_mask = query_mask[:, None] & row_mask[None, :]
             daq = tl.load(d_aqk + later_offset, mask=later_mask, other=0.0)
             dak = tl.load(d_akk + later_offset, mask=later_mask, other=0.0)
@@ -200,15 +200,16 @@ def chunk_kda_bwd_intra_kernel(
         dq_strict = tl.zeros((BC, BK), dtype=tl.float32)
         dk_qk = tl.zeros((BC, BK), dtype=tl.float32)
         for j in range(subchunk):
-            key_token = token_start + j * BC + offs
-            k_j = tl.load(
-                k
-                + ptr_offset((key_token[:, None], head, key[None, :]), (k_stride_t, k_stride_h, 1))
-            ).to(tl.float32)
-            g_j = tl.load(g + ptr_offset((key_token[:, None], head, key[None, :]), (H * K, K, 1)))
+            key_token = token_start + j * chunk_strides[1] + offs
+            k_j = tl.load(k + ptr_offset((key_token[:, None], head, key[None, :]), k_strides)).to(
+                tl.float32
+            )
+            g_j = tl.load(
+                g + ptr_offset((key_token[:, None], head, key[None, :]), compact_strides)
+            )
             k_gated = k_j * exp2(g_first[None, :] - g_j, FASTMATH)
             prev_offset = ptr_offset(
-                (token[:, None], head, (j * BC + offs)[None, :]), (H * BT, BT, 1)
+                (token[:, None], head, (j * chunk_strides[1] + offs)[None, :]), a_strides
             )
             daq = tl.load(d_aqk + prev_offset, mask=tile_mask, other=0.0)
             dak = tl.load(d_akk + prev_offset, mask=tile_mask, other=0.0)
@@ -358,7 +359,8 @@ def chunk_kda_bwd_intra_triton(
         return dq_out, dk_out, dg_out, db_out
 
     grid = (capacity * (_CHUNK_SIZE // _SUBCHUNK_SIZE), heads)
-    _intra[grid](
+    launch_addressed(
+        _intra[grid],
         q,
         k,
         g,
@@ -385,9 +387,6 @@ def chunk_kda_bwd_intra_triton(
         BT=_CHUNK_SIZE,
         BC=_SUBCHUNK_SIZE,
         IS_RAGGED=metadata is not None,
-        USE_INT64_OFFSETS=requires_int64_offsets(
-            q, k, g, beta, dAqk, dAkk, dq, dk, db, dg, dq_out, dk_out, db_out, dg_out
-        ),
         FASTMATH=fastmath,
         PREFETCH_L2=_prefetch_l2(q.device),
         enable_reflect_ftz=fastmath,

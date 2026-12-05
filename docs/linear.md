@@ -204,9 +204,13 @@ and equal `K = V` of 64 or 128, but has no cuDNN runtime dependency. Kernels con
 before applying masked nonpositive causal decay differences; the scalar natural-log gate has the
 numerical-range contract below. The public
 chunk size is BT64; internal 16x16 blocks are only the hierarchical triangular-solve representation.
-Layouts requiring int64 tensor offsets are rejected until every fused kernel has a
-wide-address path. Forward, backward, the context-parallel summaries and the gate transform run
-Triton kernels on every supported architecture, so the fused backend needs no CuTeDSL.
+Triton selects 64-bit element offsets when an operand or workspace spans `2**31` elements or
+more. Packed token boundaries (`cu_seqlens`) are still signed int32. The dense state recurrence
+uses tensor descriptors: dimensions must be below `2**31` and outer byte strides below `2**40`.
+These are per-axis limits, not limits on total elements. The output and backward launches put
+chunks on CUDA's grid-y axis, which limits each call to 65,535 dense chunks or packed chunk slots.
+Forward, backward, the context-parallel summaries and the gate transform run Triton kernels on
+every supported architecture, so the fused backend needs no CuTeDSL.
 
 The warpdrive chunk backend, the default on SM100-family GPUs, requires the optional `linear`
 dependencies, an SM100-family GPU, FP16/BF16 Q/K/V, and `K = V` of 64 or 128.

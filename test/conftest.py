@@ -49,9 +49,29 @@ def _configure_worker_parallelism(config: pytest.Config) -> None:
     torch.set_num_threads(threads)
 
 
+def pytest_addoption(parser: pytest.Parser) -> None:
+    parser.addoption(
+        "--force-int64-offsets",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="SOURCE_PATH",
+        help="Launch every Triton kernel's int64-offset specialization, so the address check "
+        "that always runs also covers it; with SOURCE_PATH, check only kernels defined under "
+        "it. See .agents/skills/widening-triton-offsets.",
+    )
+
+
 def pytest_configure(config: pytest.Config) -> None:
     """Configure worker budgets and reject imports from another checkout."""
     _configure_worker_parallelism(config)
+    forced = config.getoption("--force-int64-offsets")
+    if forced and not (forced.startswith("attn_gym") and Path(forced).exists()):
+        # `--force-int64-offsets test` would take the test path as SOURCE_PATH.
+        raise pytest.UsageError(
+            f"--force-int64-offsets got {forced!r}; SOURCE_PATH names an existing path under "
+            "attn_gym/. Put test paths before the flag or write --force-int64-offsets=<path>."
+        )
     import attn_gym
 
     package_root = Path(attn_gym.__file__).resolve().parent.parent
@@ -109,6 +129,24 @@ def _check_real_kernel_fences(monkeypatch: pytest.MonkeyPatch) -> None:
             assert "missing fence" not in op.checks().fences.values(), op.describe()
 
     monkeypatch.setattr(module.WarpSpecialized, "_report_trace", report)
+
+
+@pytest.fixture(autouse=True)
+def _checked_triton_addresses(request: pytest.FixtureRequest) -> Iterator[None]:
+    """Fail a test that compiles an ``attn_gym`` Triton kernel with int32 address products.
+
+    ``--force-int64-offsets`` also makes every launch select its int64 specialization.
+    """
+    if importlib.util.find_spec("triton") is None:
+        yield
+        return
+    import attn_gym
+    from attn_gym.testing.triton_address_width import forced_int64_offsets, linted_compiles
+
+    forced = request.config.getoption("--force-int64-offsets")
+    sources = forced or str(Path(attn_gym.__file__).parent)
+    with forced_int64_offsets(sources) if forced is not None else linted_compiles(sources):
+        yield
 
 
 @pytest.fixture
@@ -297,7 +335,7 @@ def deterministic_algorithms() -> Iterator[None]:
 
 
 @pytest.fixture
-def triton_compiles(monkeypatch: pytest.MonkeyPatch) -> Counter[str]:
+def triton_compiles() -> Iterator[Counter[str]]:
     """Count Triton binaries built for each kernel name while the test runs.
 
     The hook fires on every in-process kernel-cache miss, including binaries loaded from Triton's
@@ -319,12 +357,21 @@ def triton_compiles(monkeypatch: pytest.MonkeyPatch) -> Counter[str]:
                 kernel.device_caches.clear()
 
     compiles: Counter[str] = Counter()
+    # Keep an active address-width check running underneath the count.
+    previous = triton.knobs.runtime.jit_post_compile_hook
 
     def count(**kwargs) -> None:
         compiles[kwargs["fn"].name] += 1
+        if previous is not None:
+            previous(**kwargs)
 
-    monkeypatch.setattr(triton.knobs.runtime, "jit_post_compile_hook", count)
-    return compiles
+    # Restore by hand rather than through monkeypatch, whose teardown can run after the
+    # address check's and would reinstall this hook, stacking one per test.
+    triton.knobs.runtime.jit_post_compile_hook = count
+    try:
+        yield compiles
+    finally:
+        triton.knobs.runtime.jit_post_compile_hook = previous
 
 
 @pytest.fixture

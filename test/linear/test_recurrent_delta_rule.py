@@ -162,6 +162,15 @@ def test_scalar_gate_matches_recurrent_gdn(
             torch.testing.assert_close(final_state, expected[1], rtol=1e-5, atol=1e-5)
 
 
+def test_unpaged_final_state_uses_its_own_slot_stride():
+    *inputs, state = _make_inputs(tokens=3, dtype=torch.float32, initial_state=True)
+    broadcast = state[:1].expand_as(state)
+    options = {"scale": 1.0, "store_final_state": True, "batch_invariant": False}
+    _, expected = _launch_scalar_gdn(*inputs, broadcast.contiguous(), **options)
+    _, actual = _launch_scalar_gdn(*inputs, broadcast, **options)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 def test_scalar_and_vector_gate_specializations_agree():
     query, key, value, gate, beta, state = _make_inputs(
         tokens=37, dtype=torch.float32, initial_state=True

@@ -12,7 +12,12 @@ import torch
 import triton
 import triton.language as tl
 
-from attn_gym._backends.triton.utils import _document_ids, offset_strides, ptr_offset
+from attn_gym._backends.triton.utils import (
+    _document_ids,
+    launch_addressed,
+    offset_strides,
+    ptr_offset,
+)
 
 from .gather_attn.impl.triton.primitives import online_softmax_update, resolve_selected_rows
 
@@ -179,26 +184,27 @@ def _attention(
     PAGED: tl.constexpr,
     HAS_CU: tl.constexpr,
     HAS_SINK: tl.constexpr,
-    WIDE: tl.constexpr,
+    USE_INT64_OFFSETS: tl.constexpr,
 ):
-    head_tile = tl.program_id(2)
+    offset_type: tl.constexpr = tl.int64 if USE_INT64_OFFSETS else tl.int32
+    head_tile = tl.program_id(2).to(offset_type)
     group = H // HK
     kv_head = head_tile // tl.cdiv(group, BH)
     heads = kv_head * group + head_tile % tl.cdiv(group, BH) * BH + tl.arange(0, BH)
     head_valid = heads < (kv_head + 1) * group
     # All address products widen before multiplication on the wide ABI.
-    query = tl.program_id(0).to(tl.int64 if WIDE else tl.int32)
-    batch = 0 if PAGED else tl.program_id(1).to(tl.int64 if WIDE else tl.int32) + batch_start
-    strides_q = offset_strides((q_batch, q_head, q_token, q_dim), WIDE)
-    strides_k = offset_strides((k_page, k_slot, k_head, k_dim), WIDE)
-    strides_v = offset_strides((v_page, v_slot, v_head, v_dim), WIDE)
-    strides_wk = offset_strides((wk_page, wk_slot, wk_head, wk_dim), WIDE)
-    strides_wv = offset_strides((wv_page, wv_slot, wv_head, wv_dim), WIDE)
+    query = tl.program_id(0).to(offset_type)
+    batch = 0 if PAGED else tl.program_id(1).to(offset_type) + batch_start
+    strides_q = offset_strides((q_batch, q_head, q_token, q_dim), USE_INT64_OFFSETS)
+    strides_k = offset_strides((k_page, k_slot, k_head, k_dim), USE_INT64_OFFSETS)
+    strides_v = offset_strides((v_page, v_slot, v_head, v_dim), USE_INT64_OFFSETS)
+    strides_wk = offset_strides((wk_page, wk_slot, wk_head, wk_dim), USE_INT64_OFFSETS)
+    strides_wv = offset_strides((wv_page, wv_slot, wv_head, wv_dim), USE_INT64_OFFSETS)
     row = batch * T + query
     count = tl.load(Counts + row)
     if PAGED:
-        table_strides = offset_strides((table_seq, table_page), WIDE)
-        wtable_strides = offset_strides((wtable_seq, wtable_page), WIDE)
+        table_strides = offset_strides((table_seq, table_page), USE_INT64_OFFSETS)
+        wtable_strides = offset_strides((wtable_seq, wtable_page), USE_INT64_OFFSETS)
         sequence = tl.load(Meta + row * 3)
         window_start = tl.load(Meta + row * 3 + 1)
         window_end = tl.load(Meta + row * 3 + 2)
@@ -206,7 +212,7 @@ def _attention(
         sequence = batch
         first = 0
         if HAS_CU:
-            doc = _document_ids(CuQ, query, N, WIDE)
+            doc = _document_ids(CuQ, query, N, USE_INT64_OFFSETS)
             first = tl.load(CuQ + doc)
         window_start = tl.maximum(first, query + 1 - WINDOW)
         window_end = query + 1 if WINDOW else window_start
@@ -222,9 +228,9 @@ def _attention(
     )
     if DR:
         dims_r = tl.arange(0, BR)
-        strides_qr = offset_strides((qr_batch, qr_head, qr_token, qr_dim), WIDE)
-        strides_kr = offset_strides((kr_page, kr_slot, kr_head, kr_dim), WIDE)
-        strides_wr = offset_strides((wr_page, wr_slot, wr_head, wr_dim), WIDE)
+        strides_qr = offset_strides((qr_batch, qr_head, qr_token, qr_dim), USE_INT64_OFFSETS)
+        strides_kr = offset_strides((kr_page, kr_slot, kr_head, kr_dim), USE_INT64_OFFSETS)
+        strides_wr = offset_strides((wr_page, wr_slot, wr_head, wr_dim), USE_INT64_OFFSETS)
         qr = tl.load(
             QR + ptr_offset((batch, heads[:, None], query, dims_r[None, :]), strides_qr),
             head_valid[:, None] & (dims_r[None, :] < DR),
@@ -238,7 +244,7 @@ def _attention(
         sparse = column < count
         selected = tl.load(Indices + row * TOPK + column, sparse, 0)
         entry = tl.where(sparse, selected, window_start + column - count)
-        entry = entry.to(tl.int64 if WIDE else tl.int32)
+        entry = entry.to(offset_type)
         valid = column < total
         sparse_valid = sparse & valid
         window_valid = ~sparse & valid
@@ -255,12 +261,12 @@ def _attention(
             )
             slot, wslot = entry % PAGE, entry % WPAGE
         else:
-            page = tl.full((BN,), 0, tl.int64 if WIDE else tl.int32) + batch
+            page = tl.full((BN,), 0, offset_type) + batch
             wpage = page
             slot = entry
             wslot = entry
-        page = page.to(tl.int64 if WIDE else tl.int32)
-        wpage = wpage.to(tl.int64 if WIDE else tl.int32)
+        page = page.to(offset_type)
+        wpage = wpage.to(offset_type)
         ks = _load_cache(K, strides_k, page, slot, kv_head, dims, sparse_valid, D)
         kw = _load_cache(WK, strides_wk, wpage, wslot, kv_head, dims, window_valid, D)
         keys = tl.where(sparse[:, None], ks, kw)
@@ -289,7 +295,7 @@ def _attention(
         denominator = denominator * key_scale + sink_weight
         maximum = merged_max
     output = accumulator * tl.where(denominator > 0, key_scale / denominator, 0.0)[:, None]
-    strides_o = offset_strides((o_batch, o_head, o_token, o_dim), WIDE)
+    strides_o = offset_strides((o_batch, o_head, o_token, o_dim), USE_INT64_OFFSETS)
     tl.store(
         Out + ptr_offset((batch, heads[:, None], query, dims_v[None, :]), strides_o),
         output,
@@ -300,7 +306,7 @@ def _attention(
         if HAS_SINK:
             # With no keys the LSE is the sink itself, including the sign of zero.
             lse = tl.where(total == 0, sink, lse)
-        strides_lse = offset_strides((lse_batch, lse_head, lse_token), WIDE)
+        strides_lse = offset_strides((lse_batch, lse_head, lse_token), USE_INT64_OFFSETS)
         tl.store(Lse + ptr_offset((batch, heads, query), strides_lse), lse, head_valid)
 
 
@@ -327,8 +333,6 @@ def _launch(
     window_table=None,
     metadata=None,
 ):
-    from attn_gym._backends.triton.utils import requires_int64_offsets
-
     batch, heads, tokens, dim = query.shape
     if query.dtype not in (torch.float16, torch.bfloat16, torch.float32):
         raise ValueError("batch-invariant sparse attention supports FP16, BF16, and FP32 inputs.")
@@ -355,20 +359,22 @@ def _launch(
         *(stride for tensor in (*qkv, *ropes, out) for stride in tensor.stride()),
         *((0, 0, 0) if lse is None else lse.stride()),
     )
-    wide = requires_int64_offsets(*tensors)
-    if table is not None:
-        wide |= (
-            max(table.shape[1] * key.shape[1], window_table.shape[1] * local_key.shape[1]) >= 2**31
-        )
     shared_memory = torch.cuda.get_device_properties(query.device).shared_memory_per_block_optin
     block_d = max(16, triton.next_power_of_2(dim))
     block_v = max(16, triton.next_power_of_2(dim_v))
+    block_n = _key_tile(query.dtype, block_d, block_v, shared_memory)
+    wide_counts = tokens + indices.shape[-1] + block_n - 1 >= 2**31
+    if table is not None:
+        wide_counts |= (
+            max(table.shape[1] * key.shape[1], window_table.shape[1] * local_key.shape[1]) >= 2**31
+        )
     head_tile = _head_tile(query.dtype, dim, dim_v, shared_memory)
     head_tiles = kv_heads * triton.cdiv(heads // kv_heads, head_tile)
     # CUDA grid Y is limited to 65535; keep the full token range on grid X.
     for batch_start in range(0, batch, 65535):
         grid = (tokens, min(65535, batch - batch_start), head_tiles)
-        _attention[grid](
+        launch_addressed(
+            _attention[grid],
             *tensors,
             tokens,
             batch_start,
@@ -385,14 +391,14 @@ def _launch(
             BD=block_d,
             BV=block_v,
             BR=max(16, triton.next_power_of_2(dim_r)),
-            BN=_key_tile(query.dtype, block_d, block_v, shared_memory),
+            BN=block_n,
             BH=head_tile,
             WINDOW=window,
             SCALE=scale,
             PAGED=table is not None,
             HAS_CU=cu_seqlens is not None,
             HAS_SINK=sink is not None,
-            WIDE=wide,
+            int64_offsets=wide_counts,
             num_warps=4,
             num_stages=1,
             enable_fp_fusion=False,

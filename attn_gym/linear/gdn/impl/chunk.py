@@ -11,12 +11,11 @@ from attn_gym._backends.cute import (
     normalize_compact_tensor,
     normalize_tma_rows,
 )
-from attn_gym._backends.triton.utils import requires_int64_offsets
 from attn_gym._cu_seqlens import validate_packed_offsets
 from attn_gym.linear._delta_rule.span import zero_state
 from attn_gym.linear._delta_rule.state_checkpoints import state_checkpoints_from_op_args
 from attn_gym.linear._delta_rule.triton.chunk_scheduler import RaggedChunkMetadata
-from attn_gym.linear._delta_rule.validation import validate_paged_state
+from attn_gym.linear._delta_rule.validation import validate_chunk_grid_y, validate_paged_state
 from attn_gym.linear.gdn.bwd.triton.chunk_gdn_bwd_delta_h import chunk_gdn_bwd_delta_h
 from attn_gym.linear.gdn.bwd.triton.chunk_gdn_bwd_wy import chunk_gdn_bwd_wy
 from attn_gym.linear.gdn.fwd.triton.chunk_gdn_fwd_intra import (
@@ -42,12 +41,6 @@ def require_fp32(**tensors: torch.Tensor | None) -> None:
     for name, tensor in tensors.items():
         if tensor is not None and tensor.dtype != torch.float32:
             raise TypeError(f"fused chunk_gdn requires float32 {name}, got {tensor.dtype}")
-
-
-def reject_int64_offsets(*tensors: torch.Tensor | None) -> None:
-    """Reject layouts that need the not-yet-implemented wide-address specialization."""
-    if requires_int64_offsets(*tensors):
-        raise ValueError("fused chunk_gdn does not yet support int64 tensor offsets")
 
 
 class ChunkGDNFactors(NamedTuple):
@@ -136,7 +129,6 @@ def chunk_gdn_fwd_dense(
     require_fp32(cumulative_gate=cumulative_gate, beta=beta, initial_state=initial_state)
     if initial_state is None:
         initial_state = zero_state(q, v, None)
-    reject_int64_offsets(q, k, v, cumulative_gate, beta, initial_state)
     q, k, v = (normalize_tma_rows(tensor) for tensor in (q, k, v))
     cumulative_gate, beta, initial_state = (
         normalize_compact_tensor(tensor) for tensor in (cumulative_gate, beta, initial_state)
@@ -205,7 +197,6 @@ def chunk_gdn_fwd_packed(
     if k.shape != q.shape or v.shape[:2] != q.shape[:2] or value_heads % key_heads:
         raise ValueError("packed fused chunk GDN requires matching Q/K and H % HK == 0")
     require_fp32(cumulative_gate=cumulative_gate, beta=beta, initial_state=initial_state)
-    reject_int64_offsets(q, k, v, cumulative_gate, beta, initial_state)
     q, k, v = (normalize_tma_rows(tensor) for tensor in (q, k, v))
     cumulative_gate, beta = (
         normalize_compact_tensor(tensor) for tensor in (cumulative_gate, beta)
@@ -302,6 +293,8 @@ def _gdn_chunk_fwd_packed_paged_cuda(
     ``state_cache`` always launches its fixed configuration.
     """
     validate_supported_device(q)
+    # The output kernel checks this too, but only after the recurrence has advanced the cache.
+    validate_chunk_grid_y(capacity, "chunk_gdn")
     metadata = RaggedChunkMetadata(cu_seqlens, chunk_offsets, capacity, 64)
     batch, _tokens, key_heads, key_dim = q.shape
     value_heads, value_dim = v.shape[2:]
@@ -315,7 +308,6 @@ def _gdn_chunk_fwd_packed_paged_cuda(
     paged_state = validate_paged_state(
         q, v, state_cache, cu_seqlens, state_indices, has_initial_state
     )
-    reject_int64_offsets(q, k, v, cumulative_gate, beta)
     q, k, v = (normalize_tma_rows(tensor) for tensor in (q, k, v))
     cumulative_gate, beta = (
         normalize_compact_tensor(tensor) for tensor in (cumulative_gate, beta)
@@ -400,17 +392,6 @@ def chunk_gdn_bwd(
     """Differentiate dense or packed fused chunk GDN through one shared protocol."""
     validate_supported_device(q)
     require_fp32(cumulative_gate=cumulative_gate, beta=beta, initial_state=initial_state)
-    reject_int64_offsets(
-        q,
-        k,
-        v,
-        cumulative_gate,
-        beta,
-        inverse,
-        d_output,
-        d_final_state,
-        initial_state,
-    )
     q, k, v = (normalize_tma_rows(tensor) for tensor in (q, k, v))
     cumulative_gate, beta, inverse, d_output = (
         normalize_compact_tensor(tensor) for tensor in (cumulative_gate, beta, inverse, d_output)

@@ -69,7 +69,8 @@ def paged_lightning_indexer(
             zero-based sequence position ``seqused_k[s] - n + i``. Only the
             first ``(position + 1) // compress_ratio`` candidates are visible,
             capped by ``seqused_k[s] // compress_ratio``.
-        topk: Nonnegative output width; may exceed the number of visible blocks.
+        topk: Nonnegative output width; may exceed the number of visible blocks. The fused
+            selector's block-rounded width must fit in int32.
         compress_ratio: Positive raw-token count per completed block.
         query_positions: Optional contiguous int32 ``[tokens]`` absolute,
             zero-based sequence positions, replacing the appended-query rule.

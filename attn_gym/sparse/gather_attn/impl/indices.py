@@ -5,7 +5,7 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
-from attn_gym._backends.triton.utils import _document_ids, ptr_offset, requires_int64_offsets
+from attn_gym._backends.triton.utils import _document_ids, launch_addressed, ptr_offset
 
 
 # num_documents keeps its == 1 specialization, which folds the document search away. The
@@ -84,12 +84,16 @@ def build_gather_indices(
     local KV, padded to a multiple of 128 with -1.
     """
     batch, tokens, topk = kv_indices.shape
+    kv_tokens = sparse_kv_len + (tokens if has_local else 0)
+    if max(tokens, kv_tokens) >= 2**31:
+        raise ValueError("Query and combined KV capacity must fit in int32 FA4 lengths.")
     slots = triton.cdiv(max(sliding_window_size + topk, 1), 128) * 128
     indices = kv_indices.new_empty((batch, tokens, slots), dtype=torch.int32)
     if batch * tokens == 0:
         return indices
     with torch.cuda.device(kv_indices.device):
-        _build_gather_indices_kernel[(tokens, triton.cdiv(slots, 256), batch)](
+        launch_addressed(
+            _build_gather_indices_kernel[(tokens, triton.cdiv(slots, 256), batch)],
             kv_indices,
             indices,
             cu_seqlens,
@@ -103,8 +107,7 @@ def build_gather_indices(
             slots,
             cu_seqlens is not None,
             has_local,
-            requires_int64_offsets(kv_indices, indices, cu_seqlens, cu_seqlens_k),
-            256,
+            BLOCK=256,
             num_warps=4,
         )
     return indices

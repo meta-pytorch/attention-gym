@@ -26,6 +26,7 @@ from attn_gym._backends.cute import normalize_compact_tensor, normalize_tma_tens
 from attn_gym.linear._delta_rule.chunk_ops import _plain_gate_scan_op
 from attn_gym.linear._delta_rule.chunk_schedule import RaggedChunkMetadata
 from attn_gym.linear._delta_rule.span import (
+    dense_cu_seqlens,
     normalize_backward_span,
     normalize_span,
     prepare_span,
@@ -44,7 +45,6 @@ from attn_gym.linear.gdn.impl.chunk import (
     _finish_chunk_gdn_fwd,
     _prepare_chunk_gdn_bwd,
     _prepare_chunk_gdn_fwd,
-    reject_int64_offsets,
     resolve_backward_metadata,
 )
 from attn_gym.linear.gdn.impl.warpdrive import packed_backward, validate_warpdrive_constraints
@@ -150,7 +150,6 @@ class ChunkGDNPrepared:
             initial_state = zero_state(saved.q, saved.v, saved.cu_seqlens)
         else:
             initial_state = normalize_compact_tensor(initial_state.float())
-            reject_int64_offsets(initial_state)
         output, final_state = _finish_chunk_gdn_fwd(
             saved.q,
             saved.k,
@@ -282,8 +281,7 @@ def chunk_gdn_prepare(
     if warpdrive:
         validate_warpdrive_available(q)
         if cu_seqlens is None:
-            # warpdrive's stateful kernels are packed-only; arange keeps the launch capture-safe.
-            cu_seqlens = torch.arange(2, dtype=torch.int32, device=q.device) * q.shape[1]
+            cu_seqlens = dense_cu_seqlens(1, q.shape[1], q.device)
         # warpdrive plans its own pieces: no fused chunk schedule (an allocation and a launch).
         q, k, v, beta, scale = normalize_span(q, k, v, beta, scale=scale)
         gate = normalize_compact_tensor(gate.float())
@@ -306,7 +304,6 @@ def chunk_gdn_prepare(
             -1
         )
     )
-    reject_int64_offsets(q, k, v, cumulative_gate, beta)
     factors = _prepare_chunk_gdn_fwd(
         k, v, cumulative_gate, beta, metadata, autotune=should_autotune(autotune)
     )
@@ -372,7 +369,6 @@ class ChunkGDNBackward:
         """
         if d_final_state is not None:
             d_final_state = normalize_compact_tensor(d_final_state.float())
-            reject_int64_offsets(d_final_state)
         saved = self.saved
         return _finish_chunk_gdn_bwd(
             saved.q,
@@ -531,7 +527,6 @@ def chunk_gdn_prepare_backward(
     metadata = resolve_backward_metadata(saved.q, saved.cu_seqlens, saved.chunk_offsets)
     if initial_state is not None:
         initial_state = normalize_compact_tensor(initial_state.float())
-    reject_int64_offsets(d_output, initial_state)
     prepared = _prepare_chunk_gdn_bwd(
         saved.q,
         saved.k,

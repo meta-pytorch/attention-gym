@@ -389,6 +389,15 @@ def test_packed_backward_rejects_changed_boundaries(
         output.sum().backward()
 
 
+def test_packed_reverse_map_rejects_topk_above_grid_limit():
+    from attn_gym.sparse.gather_attn.impl.triton.backward import _build_index_query_map
+
+    indices = torch.empty(1, 1, 65535 * 256 + 1, dtype=torch.int32, device="meta")
+    offsets = torch.empty(2, dtype=torch.int32, device="meta")
+    with pytest.raises(ValueError, match="CUDA grid Y limit"):
+        _build_index_query_map(indices, 1, offsets, offsets)
+
+
 @pytest.mark.parametrize("packed", [False, True])
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
 def test_reverse_map_preserves_local_selection_multiplicity(packed, dtype):

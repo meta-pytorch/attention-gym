@@ -20,7 +20,7 @@ import triton
 import triton.language as tl
 from torch._subclasses.fake_tensor import FakeTensor
 
-from attn_gym._backends.triton.utils import requires_int64_offsets
+from attn_gym._backends.triton.utils import launch_addressed
 from attn_gym.linear._delta_rule.triton.chunk_scheduler import (
     RaggedChunkMetadata,
     load_ragged_chunk_count,
@@ -104,18 +104,7 @@ def store_block(
     )
 
 
-@triton.heuristics(
-    {
-        "IS_RAGGED": lambda args: args["cu_seqlens"] is not None,
-        "USE_INT64_OFFSETS": lambda args: requires_int64_offsets(
-            args["AkkOD"],
-            args["Akkd"],
-            args["output"],
-            args["cu_seqlens"],
-            args["chunk_offsets"],
-        ),
-    }
-)
+@triton.heuristics({"IS_RAGGED": lambda args: args["cu_seqlens"] is not None})
 @triton.jit(do_not_specialize=["T", "num_sequences"])
 def chunk_kda_fwd_k4b_triton_kernel(
     AkkOD,
@@ -135,6 +124,10 @@ def chunk_kda_fwd_k4b_triton_kernel(
     """Assemble one KDA BT64 inverse for each statically scheduled chunk and head."""
     chunk = tl.program_id(0)
     head = tl.program_id(1)
+    if USE_INT64_OFFSETS:
+        # The packed token start is formed from the chunk index: widen it first.
+        chunk = chunk.to(tl.int64)
+        head = head.to(tl.int64)
     if IS_RAGGED:
         if chunk >= load_ragged_chunk_count(chunk_offsets, num_sequences):
             return
@@ -145,15 +138,7 @@ def chunk_kda_fwd_k4b_triton_kernel(
             num_sequences,
             BT,
         )
-        if USE_INT64_OFFSETS:
-            chunk = chunk.to(tl.int64)
-            head = head.to(tl.int64)
-            token_start = token_start.to(tl.int64)
     else:
-        if USE_INT64_OFFSETS:
-            chunk = chunk.to(tl.int64)
-            head = head.to(tl.int64)
-            T = T.to(tl.int64)
         token_start = chunk * BT
         valid_tokens = T - token_start
 
@@ -292,7 +277,8 @@ def chunk_kda_fwd_k4b_triton(
     if isinstance(Akkd, FakeTensor) or capacity == 0:
         return output
 
-    chunk_kda_fwd_k4b_triton_kernel[(capacity, heads)](
+    launch_addressed(
+        chunk_kda_fwd_k4b_triton_kernel[(capacity, heads)],
         AkkOD=AkkOD,
         Akkd=Akkd,
         output=output,

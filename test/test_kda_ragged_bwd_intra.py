@@ -380,7 +380,7 @@ def test_triton_bwd_intra_forced_int64_offsets_match_default(monkeypatch) -> Non
     inputs = _inputs(sum(lengths), torch.float16, heads=2)
     metadata = _metadata(lengths)
     expected = chunk_kda_bwd_intra_triton(*inputs, metadata, autotune=False)
-    monkeypatch.setattr(triton_intra, "requires_int64_offsets", lambda *tensors: True)
+    monkeypatch.setattr("attn_gym._backends.triton.utils.force_int64_offsets", True)
     actual = chunk_kda_bwd_intra_triton(*inputs, metadata, autotune=False)
     for output, reference in zip(actual, expected, strict=True):
         torch.testing.assert_close(output, reference, rtol=0, atol=0)

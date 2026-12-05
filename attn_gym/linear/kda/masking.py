@@ -98,7 +98,8 @@ def active_token_mask(x: torch.Tensor, cu_seqlens: torch.Tensor) -> torch.Tensor
         raise ValueError(f"x must have packed shape [1, T, ...], got {tuple(x.shape)}")
     validate_packed_offsets(cu_seqlens, x.device)
 
-    token = torch.arange(x.shape[1], device=x.device, dtype=torch.int32)
+    index_dtype = torch.int64 if x.shape[1] > 2**31 else torch.int32
+    token = torch.arange(x.shape[1], device=x.device, dtype=index_dtype)
     return token < cu_seqlens[-1]
 
 

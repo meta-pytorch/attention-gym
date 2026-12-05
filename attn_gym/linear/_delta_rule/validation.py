@@ -260,3 +260,9 @@ __all__ = [
     "validate_has_initial_state",
     "validate_paged_state",
 ]
+
+
+def validate_chunk_grid_y(chunks: int, op: str) -> None:
+    """Reject a static launch with more chunks than CUDA's grid Y holds, before any mutation."""
+    if chunks > 65535:
+        raise ValueError(f"fused {op} exceeds CUDA's grid-y limit of 65,535 chunks: {chunks}")

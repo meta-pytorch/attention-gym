@@ -23,13 +23,13 @@ from ..bundles.kda_chain_forward import build_chain_forward, run_chain_forward
 from ..bundles.kda_warmup_backward import build_warmup_backward, run_warmup_backward
 from ..bundles.kda_warmup_forward import build_warmup_forward, run_warmup_forward
 from ..common import KDA_B_T as B_T
-from ..common import TORCH_NAMES, WORK_ITEM_FIELDS, chunk_series_rows
+from ..common import TORCH_NAMES, chunk_series_rows
 from ..kda_common import a_record_words, operand_dtypes
 from ..kda_recompute import checkpoint_rows
 from ..piece_chain import CHAIN_MAX_PIECES, CHAIN_MIN_PIECES_REVERSE, chain_rows_per_cta
 from .entry_states import entry_state_shape
 from .plan import BackwardPlan as _BackwardPlan
-from .plan import ChainCost, chain_buffers, int32, split_scratch, tma_slots
+from .plan import ChainCost, chain_buffers, int32, split_scratch, tma_slots, work_item_table
 from .plan import ForwardPlan as _ForwardPlan
 
 # See NOTE [Chain plan cost] in plan.py; keyed by head dimension as in GDN. The prep d_v split is
@@ -214,7 +214,7 @@ def kda_forward(
         else:
             entry_states = None
     state_out = initial_state if paged else final_state
-    work_items = torch.empty(rows, WORK_ITEM_FIELDS, dtype=torch.int32, device=device)
+    work_items = work_item_table(rows, device)
     work_count = _work_count(device)
     scheduler = int32(2, device)
     prep_k_decay = prep_q_decay = prep_t = prep_a = prep_diag = prep_rows = prep_row_count = None
@@ -517,7 +517,7 @@ def kda_backward(
         ideal, rows, item_scratch, chunk_scratch = split_scratch(
             split, tokens, num_seqs, heads_out, plan.num_sm, num_seqs * heads_out, B_T, device
         )
-        work_items = empty(rows, WORK_ITEM_FIELDS)
+        work_items = work_item_table(rows, device)
         work_count = _work_count(device)
         scheduler_recompute = schedulers[0:2]
         scheduler_bwd = schedulers[2:4]
