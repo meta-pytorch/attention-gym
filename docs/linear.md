@@ -31,6 +31,31 @@ Selection does not depend on batch size or sequence lengths. A staged backward u
 saved by its forward. Select `"warpdrive"` explicitly on forward calls to use `split_forward`,
 `split_backward` or [`batch_invariant`](#batch-invariance).
 
+### Fused backends for other device types
+
+The fused kernels are CUDA kernels. A package that owns another `torch` device type can supply
+its own kernels for `chunk_kda` and `chunk_gdn`, so that `impl="fused"` works on its tensors.
+It registers one handler for each operation and device type:
+
+```python
+from attn_gym._backends.registry import register_device_backend
+
+register_device_backend("chunk_kda", "mydevice", my_chunk_kda)
+```
+
+To register without an import in user code, the package declares an entry point named after the
+device type. The entry point is a callable with no arguments that makes the calls above. It loads
+the first time a fused operation sees a tensor of that device type:
+
+```toml
+[project.entry-points."attn_gym.backends"]
+mydevice = "my_package.attn_gym:register"
+```
+
+A handler receives the public arguments after validation, with `scale` and `kernel_options`
+resolved, and returns what the public operation returns. CUDA tensors and `impl="reference"`
+do not change. The other fused operations do not consult the registry.
+
 Switching from Triton to warpdrive changes more than speed:
 
 - **Numerics.** KDA uses 16-token chunks on warpdrive and 64-token chunks on Triton. GDN uses
