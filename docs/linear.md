@@ -31,10 +31,6 @@ Selection does not depend on batch size or sequence lengths. A staged backward u
 saved by its forward. Select `"warpdrive"` explicitly on forward calls to use `split_forward`,
 `split_backward` or [`batch_invariant`](#batch-invariance).
 
-External packages can provide fused `chunk_kda` and `chunk_gdn` implementations for other
-PyTorch device types, with their own `kernel_options`. See
-[External Backends](developers/external-backends.md) for registration and the dispatch contract.
-
 Switching from Triton to warpdrive changes more than speed:
 
 - **Numerics.** KDA uses 16-token chunks on warpdrive and 64-token chunks on Triton. GDN uses
@@ -82,6 +78,10 @@ Prefill is a forward without gradients; training is a forward plus the gradients
 | KDA | 8 × 2048, 16 | yes | 643 / 152 (4.24×) | 2384 / 898 (2.65×) |
 | KDA | 1 × 2048, 8 | no | 77 / 70 (1.10×) | 317 / 221 (1.44×) |
 | KDA | 1 × 2048, 8 | yes | 78 / 74 (1.06×) | 320 / 227 (1.41×) |
+
+External packages can also provide fused `chunk_kda` and `chunk_gdn` implementations for other
+PyTorch device types, with their own `kernel_options`. See
+[External Backends](developers/external-backends.md) for registration and the dispatch contract.
 
 ### Batch invariance
 

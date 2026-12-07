@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 import torch
 
 from attn_gym._backends.autotune import should_autotune
@@ -49,7 +51,7 @@ def chunk_gdn(
     scale: float | None = None,
     output_final_state: bool = False,
     impl: Impl | str = Impl.FUSED,
-    kernel_options: KernelOptions | None = None,
+    kernel_options: KernelOptions | Mapping[str, object] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Apply chunk-parallel gated delta rule attention for training and prefill.
 
@@ -146,7 +148,7 @@ def _chunk_gdn_cuda(
     cu_seqlens: torch.Tensor | None,
     scale: float,
     output_final_state: bool,
-    kernel_options: KernelOptions | None,
+    kernel_options: KernelOptions | Mapping[str, object] | None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     options = resolve_chunk_kernel_options(kernel_options, SPLIT_OPTION_SPEC, op_name="chunk_gdn")
     gate, beta, initial_state = cast_to_kernel_dtypes(gate, beta, initial_state)

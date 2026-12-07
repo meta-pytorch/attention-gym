@@ -14,6 +14,7 @@ Use ``impl`` to select fused kernels or the eager reference where available.
 from __future__ import annotations
 
 import sys
+from collections.abc import Mapping
 from functools import partial
 from numbers import Real
 from typing import Literal
@@ -92,7 +93,7 @@ def chunk_kda(
     output_final_state: bool = False,
     fastmath: bool = True,
     impl: Impl | str = Impl.FUSED,
-    kernel_options: KernelOptions | None = None,
+    kernel_options: KernelOptions | Mapping[str, object] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Apply chunk-parallel KDA for training and prefill.
 
@@ -137,9 +138,9 @@ def chunk_kda(
             precision" in ``docs/linear.md``). The reference backend uses normal PyTorch math
             for either value. Configure gate production separately with ``bound_gate`` or
             ``gate_transform``.
-        impl: ``"fused"`` uses optimized kernels and ``"reference"`` uses
-            differentiable eager PyTorch in FP32. There is no automatic fallback between
-            the two.
+        impl: ``"fused"`` uses a registered device handler if available, or the
+            optimized CUDA kernels otherwise. ``"reference"`` uses differentiable eager
+            PyTorch in FP32. There is no automatic fallback between the two.
         kernel_options: Backend-specific options. This is a sneaky BC trick.
             It is annoying to have a bunch of kwargs that its hard to know when they apply
             but, this trick allows us to add new options without breaking the API. I will
@@ -228,7 +229,7 @@ def _chunk_kda_cuda(
     scale: float,
     output_final_state: bool,
     fastmath: bool,
-    kernel_options: KernelOptions | None,
+    kernel_options: KernelOptions | Mapping[str, object] | None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     options = resolve_kernel_options(kernel_options)
     intra_chunk_dtypes = resolve_intra_chunk_dtypes(

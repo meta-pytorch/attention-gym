@@ -16,7 +16,7 @@ PyTorch device types. Register them through the public `attn_gym.backends` modul
 - **No CUDA option parsing before device dispatch.** Each fused device backend owns which
   `kernel_options` it accepts and rejects. Shared shape validation and `resolve_scale` run
   before dispatch; the options pass through untouched.
-- **No device branching in frameworks.** Callers such as TorchTitan and vLLM forward
+- **No device branching in frameworks.** Callers such as TorchTitan and vLLM should forward
   `kernel_options` verbatim instead of selecting device-specific implementations themselves.
 
 ## Architecture
@@ -67,13 +67,17 @@ from attn_gym.backends import register_device_backend
 register_device_backend("chunk_gdn", "neuron", my_chunk_gdn)
 ```
 
-The handler receives the operation's positional and keyword arguments, without `impl`, after
-shared semantic validation. `scale` is resolved, but `kernel_options` is the original dictionary
-or `None`, not a CUDA-normalized options object. For example, a plugin may accept
-`{"neuron_lnc": 2}` even though the built-in CUDA validator rejects that key. It must return the
-same output/state tuple as the public operation and implement the operation's mathematical,
-state and autograd contracts. Backend-specific casting and option validation belong in the
-handler.
+Handlers are invoked with a fixed call shape after shared semantic validation:
+
+- **`chunk_gdn`:** `handler(q, k, v, gate, beta, initial_state, *, cu_seqlens, scale, output_final_state, kernel_options)`
+- **`chunk_kda`:** `handler(q, k, v, gate, beta, initial_state, *, cu_seqlens, scale, output_final_state, fastmath, kernel_options)`
+
+`scale` is resolved to a float, `gate` / `beta` / `initial_state` arrive uncast, and
+`kernel_options` is the original mapping or `None` (not a CUDA-normalized options object).
+For example, a plugin may accept `{"neuron_lnc": 2}` even though the built-in CUDA validator
+rejects that key. The handler must return the same `(output, final_state)` tuple as the public
+operation and implement its mathematical, state, and autograd contracts. Built-in `"cuda"` cannot
+be overridden through `register_device_backend`.
 
 `get_device_backend(op_name, device_type)` returns the registered handler or `None`.
 Registering the same pair replaces its handler; `unregister_device_backend(op_name, device_type)`
@@ -101,11 +105,12 @@ def register():
     register_device_backend("chunk_kda", "neuron", chunk_kda)
 ```
 
-Importing `attn_gym` exposes `attn_gym.backends`, which discovers
-`importlib.metadata.entry_points(group="attn_gym.backends")` once on module import and calls
-`entry_point.load()()` for each entry point. No explicit plugin import is needed in user code.
-Register before compiling or calling the operation. Handler lookup is a single dictionary lookup,
-with no entry-point scans or discovery-related graph breaks on the dispatch path.
+Importing `attn_gym` runs `attn_gym.backends._load_entry_points()` once after package
+initialization, discovering `importlib.metadata.entry_points(group="attn_gym.backends")` and
+calling `entry_point.load()()` for each entry point. If a plugin raises during load, Attention
+Gym emits a `RuntimeWarning` naming the entry point and continues loading remaining plugins.
+No explicit plugin import is needed in user code, and handler lookup is a single dictionary
+lookup with no entry-point scans or discovery-related graph breaks on the dispatch path.
 
 ## Adding device dispatch to an operation
 
@@ -130,26 +135,9 @@ if selected_impl is Impl.FUSED:
     )
 ```
 
-`dispatch_fused` calls the registered handler if present, otherwise `cuda_impl`. Its signature
-uses `ParamSpec` and `TypeVar` to preserve argument and return type checking from the CUDA
-implementation:
-
-```python
-P = ParamSpec("P")
-R = TypeVar("R")
-
-
-def dispatch_fused(
-    op_name: str,
-    device: torch.device,
-    cuda_impl: Callable[P, R],
-    *args: P.args,
-    **kwargs: P.kwargs,
-) -> R:
-    if (handler := get_device_backend(op_name, device.type)) is not None:
-        return handler(*args, **kwargs)
-    return cuda_impl(*args, **kwargs)
-```
+`dispatch_fused` (in `attn_gym/backends.py`) calls the registered handler if present,
+otherwise `cuda_impl`, using `ParamSpec` and `TypeVar` to preserve argument and return type
+checking against `cuda_impl`.
 
 The reference branch keeps its existing built-in `kernel_options` validation separately. This
 preserves reference validation errors without imposing CUDA options on external fused backends.
