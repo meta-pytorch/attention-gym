@@ -16,7 +16,7 @@ def create_causal_block_mask_fast(
     q_seq_len: int,
     kv_seq_len: int,
     device: torch.device,
-    block_size: int = 128,
+    block_size: int | tuple[int, int] = 128,
     separate_full_blocks: bool = True,
 ) -> BlockMask:
     """Create a causal block mask efficiently without materializing the full mask.
@@ -31,7 +31,7 @@ def create_causal_block_mask_fast(
         device: Device to create tensors on
         batch_size: Batch size (defaults to 1 if None)
         num_heads: Number of attention heads (defaults to 1 if None)
-        block_size: Block size for the block mask (both Q and KV use same size)
+        block_size: Shared block size or a pair of (Q block size, KV block size)
         separate_full_blocks: Whether to separate full blocks from partial blocks
 
     Returns:
@@ -52,17 +52,32 @@ def create_causal_block_mask_fast(
     q_block_indices = torch.arange(num_q_blocks, device=device, dtype=torch.int32)
     kv_block_indices = torch.arange(num_kv_blocks, device=device, dtype=torch.int32)
 
-    num_full_per_row = torch.clamp(q_block_indices, max=num_kv_blocks)
-    has_partial = q_block_indices < num_kv_blocks
+    if q_block_size == kv_block_size:
+        num_full_per_row = torch.clamp(q_block_indices, max=num_kv_blocks)
+        has_partial = q_block_indices < num_kv_blocks
+        if separate_full_blocks:
+            min_q_indices = q_block_indices * q_block_size
+            max_kv_indices = torch.clamp(
+                (q_block_indices + 1) * kv_block_size - 1, max=kv_seq_len - 1
+            )
+            is_diagonal_full = has_partial & (min_q_indices >= max_kv_indices)
+            full_counts = torch.where(is_diagonal_full, num_full_per_row + 1, num_full_per_row)
+            partial_counts = torch.where(is_diagonal_full, 0, has_partial.int())
+        else:
+            total_counts = num_full_per_row + has_partial.int()
+    else:
+        # The first query determines the fully visible keys; the last determines
+        # every key that can contribute to this query block.
+        first_q = q_block_indices.to(torch.int64) * q_block_size
+        visible_keys = (first_q + q_block_size).clamp(max=min(q_seq_len, kv_seq_len))
+        total_counts = ((visible_keys + kv_block_size - 1) // kv_block_size).int()
+        if separate_full_blocks:
+            full_counts = torch.where(
+                first_q + 1 >= kv_seq_len, num_kv_blocks, (first_q + 1) // kv_block_size
+            ).int()
+            partial_counts = total_counts - full_counts
 
     if separate_full_blocks:
-        min_q_indices = q_block_indices * q_block_size
-        max_kv_indices = torch.clamp((q_block_indices + 1) * kv_block_size - 1, max=kv_seq_len - 1)
-        is_diagonal_full = has_partial & (min_q_indices >= max_kv_indices)
-
-        full_counts = torch.where(is_diagonal_full, num_full_per_row + 1, num_full_per_row)
-        partial_counts = torch.where(is_diagonal_full, 0, has_partial.int())
-
         full_kv_num_blocks = (
             full_counts.view(1, 1, num_q_blocks)
             .expand(batch_size, num_heads, num_q_blocks)
@@ -84,20 +99,32 @@ def create_causal_block_mask_fast(
             .contiguous()
         )
 
-        partial_indices = torch.where(
-            partial_counts > 0, q_block_indices, torch.zeros_like(q_block_indices)
-        )
-        kv_indices = torch.zeros(
-            (batch_size, num_heads, num_q_blocks, num_kv_blocks), dtype=torch.int32, device=device
-        )
-        kv_indices[:, :, :, 0] = partial_indices.view(1, 1, num_q_blocks).expand(
-            batch_size, num_heads, num_q_blocks
-        )
+        if q_block_size == kv_block_size:
+            partial_indices = torch.where(
+                partial_counts > 0, q_block_indices, torch.zeros_like(q_block_indices)
+            )
+            kv_indices = torch.zeros(
+                (batch_size, num_heads, num_q_blocks, num_kv_blocks),
+                dtype=torch.int32,
+                device=device,
+            )
+            kv_indices[:, :, :, 0] = partial_indices.view(1, 1, num_q_blocks).expand(
+                batch_size, num_heads, num_q_blocks
+            )
+        else:
+            kv_indices = (
+                torch.where(
+                    kv_block_indices < partial_counts[:, None],
+                    kv_block_indices + full_counts[:, None],
+                    0,
+                )
+                .expand(batch_size, num_heads, num_q_blocks, num_kv_blocks)
+                .contiguous()
+            )
     else:
         full_kv_num_blocks = None
         full_kv_indices = None
 
-        total_counts = num_full_per_row + has_partial.int()
         kv_num_blocks = (
             total_counts.view(1, 1, num_q_blocks)
             .expand(batch_size, num_heads, num_q_blocks)

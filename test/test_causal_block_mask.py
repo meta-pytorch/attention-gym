@@ -30,6 +30,9 @@ DEVICES = [
         (2, 4, 250, 180, 96),  # more Q blocks; non-power-of-two block size
         (1, 1, 1, 1000, 128),  # singleton query
         (1, 1, 1000, 1, 128),  # singleton key: even the diagonal block is full
+        (1, 1, 193, 161, (128, 64)),  # one Q tile intersects multiple partial KV tiles
+        (1, 1, 193, 201, (64, 128)),  # two Q tiles can straddle the same KV tile
+        (1, 1, 321, 65, (128, 64)),  # later Q tiles fully see the single-token tail KV tile
     ],
 )
 def test_causal_block_mask_matches_create_block_mask(
@@ -54,30 +57,51 @@ def test_causal_block_mask_matches_create_block_mask(
         assert actual.full_kv_num_blocks is None
         assert actual.full_kv_indices is None
         return
-    assert actual.full_kv_num_blocks is not None
-    assert actual.full_kv_indices is not None
-    if kv_len == 1:
-        assert (actual.full_kv_num_blocks == 1).all()
-        assert (actual.kv_num_blocks == 0).all()
+    # The fast builder classifies real tokens; create_block_mask may keep padded edges partial.
+    q_size, kv_size = block_size if isinstance(block_size, tuple) else (block_size, block_size)
+    q_start = torch.arange(0, q_len, q_size, device=device)[:, None]
+    kv_start = torch.arange(0, kv_len, kv_size, device=device)
+    full = q_start >= (kv_start + kv_size - 1).clamp(max=kv_len - 1)
+    active = (q_start + q_size - 1).clamp(max=q_len - 1) >= kv_start
+    for counts, indices, wanted in (
+        (actual.full_kv_num_blocks, actual.full_kv_indices, full),
+        (actual.kv_num_blocks, actual.kv_indices, active & ~full),
+    ):
+        used = torch.arange(indices.size(-1), device=device) < counts[..., None]
+        members = torch.zeros_like(indices).scatter_add_(
+            -1, indices.long(), used.to(indices.dtype)
+        )
+        torch.testing.assert_close(members, wanted.to(indices.dtype).expand_as(members))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
-@pytest.mark.parametrize("seq_len", [256, 232])
-def test_causal_block_mask_with_flex_attention(seq_len):
+@pytest.mark.parametrize(
+    "q_len,kv_len,block_size",
+    [
+        (256, 256, 128),
+        (232, 232, 128),
+        (232, 232, (128, 64)),
+        (232, 232, (64, 128)),
+        (321, 65, (128, 64)),
+    ],
+)
+def test_causal_block_mask_with_flex_attention(q_len, kv_len, block_size):
     """The fast mask gives flex_attention the same outputs and gradients as create_block_mask."""
-    B, H, HEAD_DIM, BLOCK_SIZE = 2, 4, 64, 128
+    B, H, HEAD_DIM = 2, 4, 64
     inputs = [
-        torch.randn(B, H, seq_len, HEAD_DIM, device="cuda", requires_grad=True) for _ in range(3)
+        torch.randn(B, H, length, HEAD_DIM, device="cuda", requires_grad=True)
+        for length in (q_len, kv_len, kv_len)
     ]
     block_mask_fast = create_causal_block_mask_fast(
-        B, H, seq_len, seq_len, "cuda", block_size=BLOCK_SIZE
+        B, H, q_len, kv_len, "cuda", block_size=block_size
     )
     block_mask_standard = create_block_mask(
-        causal_mask, B, H, seq_len, seq_len, device="cuda", BLOCK_SIZE=BLOCK_SIZE
+        causal_mask, B, H, q_len, kv_len, device="cuda", BLOCK_SIZE=block_size
     )
 
-    out_fast = flex_attention(*inputs, block_mask=block_mask_fast)
-    out_standard = flex_attention(*inputs, block_mask=block_mask_standard)
+    compiled_attention = torch.compile(flex_attention)
+    out_fast = compiled_attention(*inputs, block_mask=block_mask_fast)
+    out_standard = compiled_attention(*inputs, block_mask=block_mask_standard)
     torch.testing.assert_close(out_fast, out_standard, atol=1e-5, rtol=1e-4)
 
     grad_output = torch.randn_like(out_fast)
