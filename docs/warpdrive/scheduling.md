@@ -558,7 +558,9 @@ if valid:
 
 `bound.cursor()` returns a `WorkCursor` for a local persistent schedule; loop on it as a role
 does. There is no `begin_roles()`/`run_roles()`, so the kernel pays no barrier-initialization
-fence or CTA sync, and gets no placement, channels or storage plans.
+fence or CTA sync, and gets no placement, channels or storage plans. A `WarpSpecialized`
+kernel can skip the entry sync too
+([kernels without warp specialization](writing-kernels.md#kernels-without-warp-specialization)).
 
 Both methods raise `ProtocolError` for:
 

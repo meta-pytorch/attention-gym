@@ -221,6 +221,25 @@ def test_uncut_table_int64_extents_agree():
         assert torch.equal(x, y)
 
 
+@pytest.mark.parametrize(
+    ("lens", "heads", "b_t"),
+    [([0, 0, 0], 2, 64), ([1], 1, 16), ([(i * 37) % 501 for i in range(1500)], 2, 64)],
+)
+def test_checked_work_table_agrees(lens, heads, b_t):
+    """The index-checked build of the table prologue (no sequence with tokens, one chunk, and
+    compaction over two ballot rounds) builds the unchecked tables."""
+    cu = cu_of(lens)
+
+    def run(**checked):
+        rows = torch.full((sum(lens) // b_t + len(lens) + 1, 4), SENTINEL, dtype=torch.int32)
+        rows, row_count = rows.cuda(), torch.zeros(1, dtype=torch.int32, device="cuda")
+        out = run_uncut(cu, heads, b_t, rows=rows, row_count=row_count, rows_b_t=b_t, **checked)
+        return (*out, rows, row_count)
+
+    for x, y in zip(run(), run(checked=True)):
+        assert torch.equal(x, y)
+
+
 def test_work_table_reuses_one_compile_across_runtime_shapes():
     """Sequence count, head count, token count and table sizes are runtime values."""
     wt().compile_work_table.cache_clear()
@@ -242,7 +261,7 @@ def split_case(lens, heads, channels, gate_dtype, decay, seed=0):
     return gate, cu_of(lens)
 
 
-def run_split(gate, cu, b_t, *, use_int64_offsets=False):
+def run_split(gate, cu, b_t, *, use_int64_offsets=False, checked=False):
     w = wt()
     batch, heads = cu.numel() - 1, gate.shape[1]
     tokens = gate.shape[0]
@@ -264,6 +283,7 @@ def run_split(gate, cu, b_t, *, use_int64_offsets=False):
         num_sms=num_sms(),
         b_t=b_t,
         use_int64_offsets=use_int64_offsets,
+        checked=checked,
     )
     return staging, count, scratch, facts
 
@@ -394,6 +414,25 @@ def test_split_int64_extents_agree():
     n = a[1].item()
     assert sorted(a[0][:n].tolist()) == sorted(b[0][:n].tolist())
     assert torch.equal(a[2].view(torch.int32), b[2].view(torch.int32))
+
+
+@pytest.mark.parametrize(("channels", "b_t"), [(0, 64), (128, 16)])
+def test_checked_split_table_agrees(channels, b_t):
+    """The index-checked build of the plan, scan and walk emits the unchecked rows and chunk
+    values, and orders them into the same table."""
+    gate, cu = split_case(
+        [20000, 0, 9000, 65], 4, channels, torch.float32, 0.3 if channels else 0.05
+    )
+    plain, checked = run_split(gate, cu, b_t), run_split(gate, cu, b_t, checked=True)
+    n = plain[1].item()
+    assert checked[1].item() == n > 3 * 4  # more rows than nonempty tiles: something was cut
+    assert sorted(checked[0][:n].tolist()) == sorted(plain[0][:n].tolist())
+    assert torch.equal(checked[2].view(torch.int32), plain[2].view(torch.int32))
+    items = table(checked[0].shape[0])
+    wt().build_work_table(
+        cu, items, checked[1], n_heads_out=4, b_t=b_t, staging=checked[0], checked=True
+    )
+    assert items[:n].tolist() == staged_reference(checked[0], n)
 
 
 def test_split_table_reuses_one_compile_across_runtime_shapes():

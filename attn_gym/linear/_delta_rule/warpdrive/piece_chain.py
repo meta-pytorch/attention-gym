@@ -3,12 +3,13 @@
 #
 # Derived from cudnn-frontend v1.30.0 (python/cudnn/linear_attention/frost/common/piece_chain.py
 # and the table phase of kernel/{gdn,kda}_chain_prologue_f16.py), rewritten by Attention Gym in
-# 2026 on CuTeDSL 4.6.2 APIs (cute.arch shuffles and barriers, SmemAllocator tensors, the raw
-# NVVM cp.async op, inline PTX vector loads and stores) in place of cutlass.experimental. The
-# piece boundaries, work-item fields and 8-row fp32 state chain match upstream. A KDA backward
-# that fits in one wave keeps piece/head order instead of sorting work items by length. The
-# per-piece TMA-descriptor arrays the upstream chain prologues also built are gone. Attention Gym
-# added the 3xTF32 tensor-core walk of 16-row blocks and the paired forward/transposed launch.
+# 2026 on CuTeDSL 4.6.2 APIs (cute.arch shuffles and barriers, the raw NVVM cp.async op, inline
+# PTX vector loads and stores) as warpdrive kernels with declared SMEM, in place of
+# cutlass.experimental. The piece boundaries, work-item fields and 8-row fp32 state chain match
+# upstream. A KDA backward that fits in one wave keeps piece/head order instead of sorting work
+# items by length. The per-piece TMA-descriptor arrays the upstream chain prologues also built
+# are gone. Attention Gym added the 3xTF32 tensor-core walk of 16-row blocks and the paired
+# forward/transposed launch.
 #
 # CuTeDSL traces if-expressions as device selects, which min/max builtins do not reproduce on
 # dynamic values, and a nested `if` guards its loads, which a merged `a and b` condition would not.
@@ -69,7 +70,6 @@ from attn_gym.warpdrive.cache import (
     make_fake_compact_tensor,
     make_fake_strided_tensor,
 )
-from attn_gym.warpdrive.compat import SmemAllocator
 
 from .common import CUTE_DTYPES, STATE_NAMES, WORK_ITEM_FIELDS
 from .ptx import (
@@ -85,13 +85,10 @@ from .work_tables import (
     INT32_MAX,
     OPT_LEVEL,
     ORDER_THREADS,
+    TablePrologue,
     ceil_div,
-    check_packed_offsets,
     emit_chunk_rows,
     order_body,
-    order_storage,
-    prologue_ctas,
-    zero_inactive_rows,
 )
 
 CHAIN_MIN_PIECES = 3
@@ -252,8 +249,11 @@ def piece_table_body(
     mCuPieces: cute.Tensor,
     mMainRows: cute.Tensor,
     mSummaryRows: cute.Tensor,
+    sWarpMain: cute.Tensor,
+    sWarpSummary: cute.Tensor,
 ):
-    """Piece table of one ``ORDER_THREADS`` CTA (every thread calls; CTA barriers inside).
+    """Piece table of one ``ORDER_THREADS`` CTA (every thread calls; CTA barriers inside);
+    ``sWarpMain`` and ``sWarpSummary`` hold ``ORDER_THREADS // 32`` Int32 each.
 
     The wave is ``num_seqs * pieces`` slots of ``span = ceil(total_chunks / wave)`` chunks;
     thread ``b`` owns sequence ``b``, taking ``count_b = ceil(nc_b / span)`` slots of
@@ -261,9 +261,6 @@ def piece_table_body(
     span is recomputed against ``wave - (num_seqs - 1)`` slots, which cannot overflow.
     ``cu_pieces[slot_b + j] = cu[b] + min(j * span_b, len_b)``. Deterministic."""
     num_warps = cutlass.const_expr(ORDER_THREADS // 32)
-    smem = SmemAllocator()
-    sWarpMain = smem.allocate_tensor(Int32, cute.make_layout(num_warps), 16)
-    sWarpSummary = smem.allocate_tensor(Int32, cute.make_layout(num_warps), 16)
     lane = tidx % Int32(32)
     warp = tidx // Int32(32)
 
@@ -378,158 +375,69 @@ def piece_table_body(
         mSummaryRows[num_seqs] = running_summary
 
 
-@cute.kernel
-def chain_table_kernel(
-    b_t: cutlass.Constexpr[int],
-    rows_b_t: cutlass.Constexpr[int],
-    num_ctas: cutlass.Constexpr[int],
-    pieces: Int32,
-    heads_out: Int32,
-    num_seqs: Int32,
-    tokens: Int32,
-    cu_seqlens: cute.Tensor,
-    cu_pieces: cute.Tensor,
-    main_rows: cute.Tensor,
-    summary_rows: cute.Tensor,
-    main_count: cute.Tensor,
-    summary_count: cute.Tensor,
-    work_items: cute.Tensor,
-    work_items_summary: cute.Tensor | None,
-    scheduler: cute.Tensor,
-    rows: cute.Tensor | None,
-    row_count: cute.Tensor | None,
-    tail_rows: cute.Tensor | None,
-):
-    """Every block checks ``cu_seqlens`` against ``tokens``. The table blocks build the piece
-    table; block 0 then orders the main (and summary) work tables and zeroes the scheduler
-    counters, and block 1 (bound ``rows``) builds the pieces' chunk row table on its first warp.
-    With ``tail_rows`` bound, the blocks after them zero the gate cotangent's inactive rows
-    (:func:`~work_tables.zero_inactive_rows`)."""
-    cute.arch.griddepcontrol_wait()
-    cute.arch.griddepcontrol_launch_dependents()
-    tidx = Int32(cute.arch.thread_idx()[0])
-    check_packed_offsets(cu_seqlens, tokens, tidx, ORDER_THREADS)
-    if cutlass.const_expr(tail_rows is None):
-        chain_tables_body(
-            b_t,
-            rows_b_t,
-            num_ctas,
-            tidx,
-            pieces,
-            heads_out,
-            num_seqs,
-            cu_seqlens,
-            cu_pieces,
-            main_rows,
-            summary_rows,
-            main_count,
-            summary_count,
-            work_items,
-            work_items_summary,
-            scheduler,
-            rows,
-            row_count,
-        )
-    else:
-        table_ctas = Int32(1 if cutlass.const_expr(rows is None) else 2)
-        tail_block = Int32(cute.arch.block_idx()[0]) - table_ctas
-        if tail_block >= Int32(0):
-            workers = Int32(cute.arch.grid_dim()[0]) - table_ctas
-            zero_inactive_rows(tail_rows, cu_seqlens, tokens, tail_block, workers, tidx)
-        else:
-            chain_tables_body(
-                b_t,
-                rows_b_t,
-                num_ctas,
-                tidx,
-                pieces,
-                heads_out,
-                num_seqs,
-                cu_seqlens,
-                cu_pieces,
-                main_rows,
-                summary_rows,
-                main_count,
-                summary_count,
-                work_items,
-                work_items_summary,
-                scheduler,
-                rows,
-                row_count,
-            )
+@dataclass(frozen=True)
+class ChainTableArgs:
+    pieces: Int32
+    heads_out: Int32
+    num_seqs: Int32
+    tokens: Int32
+    cu_seqlens: cute.Tensor
+    cu_pieces: cute.Tensor
+    main_rows: cute.Tensor
+    summary_rows: cute.Tensor
+    main_count: cute.Tensor
+    summary_count: cute.Tensor
+    work_items: cute.Tensor
+    work_items_summary: cute.Tensor | None
+    scheduler: cute.Tensor
+    rows: cute.Tensor | None
+    row_count: cute.Tensor | None
+    tail_rows: cute.Tensor | None
 
 
-@cute.jit
-def chain_tables_body(
-    b_t: cutlass.Constexpr[int],
-    rows_b_t: cutlass.Constexpr[int],
-    num_ctas: cutlass.Constexpr[int],
-    tidx,
-    pieces: Int32,
-    heads_out: Int32,
-    num_seqs: Int32,
-    cu_seqlens: cute.Tensor,
-    cu_pieces: cute.Tensor,
-    main_rows: cute.Tensor,
-    summary_rows: cute.Tensor,
-    main_count: cute.Tensor,
-    summary_count: cute.Tensor,
-    work_items: cute.Tensor,
-    work_items_summary: cute.Tensor | None,
-    scheduler: cute.Tensor,
-    rows: cute.Tensor | None,
-    row_count: cute.Tensor | None,
-):
-    """The table blocks of :func:`chain_table_kernel`: the piece table on every block, then the
-    ordered work tables on block 0 and the chunk row table on block 1."""
-    piece_table_body(
-        pieces, b_t, heads_out, tidx, num_seqs, cu_seqlens, cu_pieces, main_rows, summary_rows
-    )
-    cute.arch.barrier()
-    n_tiles = heads_out * num_seqs * pieces
-    if Int32(cute.arch.block_idx()[0]) == Int32(0):
-        sKey, sIdx, sSpread = order_storage()
-        order_body(
-            "chain",
-            b_t,
-            tidx,
-            heads_out,
-            n_tiles,
-            cu_pieces,
-            None,
-            main_count,
-            work_items,
-            scheduler,
-            sKey,
-            sIdx,
-            sSpread,
-            num_ctas=num_ctas,
-            mRowBase=main_rows,
-        )
-        if cutlass.const_expr(work_items_summary is not None):
-            cute.arch.barrier()
+class ChainTables(TablePrologue):
+    """The chain prologue (:func:`launch_chain_tables`): the table blocks build the piece table
+    (:func:`piece_table_body`); block 0 then orders the main (and summary) work tables and zeroes
+    the scheduler counters, and block 1 (bound ``rows``) builds the pieces' chunk row table on
+    its first warp."""
+
+    NAME = "wd_chain_tables"
+
+    def __init__(self, b_t: int, rows_b_t: int, num_ctas: int):
+        self.b_t, self.rows_b_t, self.num_ctas = b_t, rows_b_t, num_ctas
+        super().__init__()
+
+    def smem_cells(self) -> dict[str, int]:
+        warps = ORDER_THREADS // 32
+        return {**super().smem_cells(), "warp_main": warps, "warp_summary": warps}
+
+    @cute.jit
+    def tables(self, a: ChainTableArgs, tidx: Int32):
+        sKey, sIdx, sSpread = (self.buffer(name) for name in ("key", "idx", "spread"))
+        b_t, heads_out = self.b_t, a.heads_out
+        piece_table_body(
+            a.pieces, b_t, heads_out, tidx, a.num_seqs, a.cu_seqlens, a.cu_pieces, a.main_rows,
+            a.summary_rows, self.buffer("warp_main"), self.buffer("warp_summary"),
+        )  # fmt: skip
+        cute.arch.barrier()
+        n_tiles = heads_out * a.num_seqs * a.pieces
+        if Int32(cute.arch.block_idx()[0]) == Int32(0):
             order_body(
-                "chain",
-                b_t,
-                tidx,
-                heads_out,
-                n_tiles,
-                cu_pieces,
-                None,
-                summary_count,
-                work_items_summary,
-                None,
-                sKey,
-                sIdx,
-                sSpread,
-                num_ctas=num_ctas,
-                mRowBase=summary_rows,
-                mSlotRows=main_rows,
-            )
-    else:
-        if cutlass.const_expr(rows is not None):
-            if tidx < Int32(32):
-                emit_chunk_rows(rows_b_t, cu_pieces, rows, row_count, tidx)
+                "chain", b_t, tidx, heads_out, n_tiles, a.cu_pieces, None, a.main_count,
+                a.work_items, a.scheduler, sKey, sIdx, sSpread, num_ctas=self.num_ctas,
+                mRowBase=a.main_rows,
+            )  # fmt: skip
+            if cutlass.const_expr(a.work_items_summary is not None):
+                cute.arch.barrier()
+                order_body(
+                    "chain", b_t, tidx, heads_out, n_tiles, a.cu_pieces, None, a.summary_count,
+                    a.work_items_summary, None, sKey, sIdx, sSpread, num_ctas=self.num_ctas,
+                    mRowBase=a.summary_rows, mSlotRows=a.main_rows,
+                )  # fmt: skip
+        else:
+            if cutlass.const_expr(a.rows is not None):
+                if tidx < Int32(32):
+                    emit_chunk_rows(self.rows_b_t, a.cu_pieces, a.rows, a.row_count, tidx)
 
 
 @cute.jit
@@ -554,17 +462,16 @@ def launch_chain_tables(
     rows_b_t: cutlass.Constexpr[int] = 0,
     num_ctas: cutlass.Constexpr[int] = 0,
     tail_rows: cute.Tensor | None = None,
+    checked: cutlass.Constexpr[bool] = False,
 ) -> None:
     """The chain prologue: check ``cu_seqlens`` against the ``tokens`` packed tokens
     (:func:`~work_tables.check_packed_offsets`), then the piece table of ``cu_seqlens`` and its
     work tables. With at most one row per consuming CTA (``num_ctas``), keep piece/head order
     rather than sorting by length. ``rows`` optionally lists the pieces' ``rows_b_t``-token
     chunks; ``tail_rows`` zeroes the inactive rows of a backward's gate cotangent. Callable
-    from a launch bundle's ``@cute.jit`` host; the next launch waits on it through PDL."""
-    chain_table_kernel(
-        b_t,
-        rows_b_t,
-        num_ctas,
+    from a launch bundle's ``@cute.jit`` host; the next launch waits on it through PDL.
+    ``checked`` builds the kernel with index checks."""
+    args = ChainTableArgs(
         pieces,
         heads_out,
         Int32(cu_seqlens.shape[0] - 1),
@@ -581,12 +488,8 @@ def launch_chain_tables(
         rows,
         row_count,
         tail_rows,
-    ).launch(
-        grid=(prologue_ctas(tokens, rows, tail_rows), 1, 1),
-        block=(ORDER_THREADS, 1, 1),
-        stream=stream,
-        use_pdl=True,
     )
+    ChainTables(b_t, rows_b_t, num_ctas, checked=checked).launch(args, stream)
 
 
 # ---- state chain -----------------------------------------------------------------------------
@@ -1405,7 +1308,7 @@ class StateChain(WarpSpecialized):
             heads_out, mH, mM, mX, mSeed, mMainRows, mSeedIndices, mG, mDX, mDSeed, mFinal,
             tuple(self.buffer(name) for name in names),
         )  # fmt: skip
-        self.run_roles(params)
+        self.run_roles(params, entry_sync=False)
         cute.arch.griddepcontrol_launch_dependents()
 
     @cute.jit
@@ -1495,7 +1398,9 @@ def _int32_vector(sym):
 
 
 @jit_cache
-def compile_chain_tables(b_t: int, summary: bool, rows_b_t: int, use_int64_offsets: bool):
+def compile_chain_tables(
+    b_t: int, summary: bool, rows_b_t: int, use_int64_offsets: bool, checked: bool = False
+):
     """Compile :func:`launch_chain_tables`; every extent is symbolic (int64 with
     ``use_int64_offsets``)."""
     sym = cute.sym_int64 if use_int64_offsets else cute.sym_int
@@ -1536,6 +1441,7 @@ def compile_chain_tables(b_t: int, summary: bool, rows_b_t: int, use_int64_offse
             rows=rows,
             row_count=row_count,
             rows_b_t=rows_b_t,
+            checked=checked,
         )
 
     def table():
@@ -1555,7 +1461,8 @@ def compile_chain_tables(b_t: int, summary: bool, rows_b_t: int, use_int64_offse
         else None,
         _int32_vector(sym) if rows_b_t else None,
         opt_level=OPT_LEVEL,
-        name=f"wd_chain_tables_{b_t}_{int(summary)}_{rows_b_t}_i64{int(use_int64_offsets)}",
+        name=f"wd_chain_tables_{b_t}_{int(summary)}_{rows_b_t}_i64{int(use_int64_offsets)}"
+        + ("_checked" if checked else ""),
     )
 
 
@@ -1571,13 +1478,15 @@ def build_chain_tables(
     rows_b_t: int = 0,
     tokens: int = INT32_MAX,
     use_int64_offsets: bool = False,
+    checked: bool = False,
 ) -> None:
     """Run :func:`launch_chain_tables` standalone over the ``piece_table`` buffers (keys
     ``cu_pieces``, ``main_rows``, ``summary_rows``, ``main_count``, ``summary_count``,
     ``work_items``, optional ``work_items_summary``, ``scheduler``). ``tokens`` bounds
-    ``cu_seqlens[-1]``; the default bounds nothing."""
+    ``cu_seqlens[-1]``; the default bounds nothing. ``checked`` runs the kernel's
+    index-checked build."""
     summary = piece_table.get("work_items_summary")
-    fn = compile_chain_tables(b_t, summary is not None, rows_b_t, use_int64_offsets)
+    fn = compile_chain_tables(b_t, summary is not None, rows_b_t, use_int64_offsets, checked)
     fn(
         pieces,
         heads_out,
@@ -1761,6 +1670,3 @@ def state_chain(
         dseed,
         final,
     )
-
-
-chain_table_kernel.set_name_prefix("wd", remove_cutlass_symbol=False)
