@@ -5,7 +5,7 @@ from __future__ import annotations
 import torch
 
 from attn_gym._backends.autotune import should_autotune
-from attn_gym._backends.registry import get_device_backend
+from attn_gym.backends import dispatch_fused
 from attn_gym.linear._delta_rule.recurrent_ops import validate_recurrent_state_mode
 from attn_gym.linear._delta_rule.reference import reference_delta_rule
 from attn_gym.linear._delta_rule.state_checkpoints import validate_state_checkpoints
@@ -79,10 +79,12 @@ def chunk_gdn(
             unspecified.
         scale: Query scale. Defaults to ``1 / sqrt(K)``.
         output_final_state: Return the final recurrent state with the output.
-        impl: ``"fused"`` (default) uses the optimized chunk kernels that
+        impl: ``"fused"`` (default) uses a registered device handler if available. Otherwise
+            it uses the optimized CUDA chunk kernels that
             ``kernel_options["backend"]`` selects, on CUDA capability 8.0+ with FP16/BF16 QKV
             and equal ``K = V`` of 64 or 128; ``"reference"`` uses eager PyTorch.
-        kernel_options: ``"backend": "auto"`` (default) uses warpdrive on supported SM100-family
+        kernel_options: Passed unchanged to registered handlers. On CUDA, ``"backend": "auto"``
+            (default) uses warpdrive on supported SM100-family
             GPUs with CuTeDSL installed, and Triton elsewhere. Select ``"fused"`` or
             ``"warpdrive"`` to require that backend (see "Chunk backend selection" in
             ``docs/linear.md``). With an explicit warpdrive backend,
@@ -98,40 +100,13 @@ def chunk_gdn(
         The output in ``q.dtype`` and either the final recurrent state or ``None``.
     """
     selected_impl = resolve_impl(impl)
-    options = resolve_chunk_kernel_options(kernel_options, SPLIT_OPTION_SPEC, op_name="chunk_gdn")
     validate_gdn_inputs(q, k, v, gate, beta, initial_state, cu_seqlens)
     scale = resolve_scale(scale, q.shape[-1])
     if selected_impl is Impl.FUSED:
-        if (device_backend := get_device_backend("chunk_gdn", q.device.type)) is not None:
-            return device_backend(
-                q,
-                k,
-                v,
-                gate,
-                beta,
-                initial_state,
-                cu_seqlens=cu_seqlens,
-                scale=scale,
-                output_final_state=output_final_state,
-                kernel_options=options,
-            )
-        gate, beta, initial_state = cast_to_kernel_dtypes(gate, beta, initial_state)
-        if resolve_chunk_backend(options["backend"], q) == "warpdrive":
-            return warpdrive_chunk_forward(
-                q,
-                k,
-                v,
-                gate,
-                beta,
-                initial_state,
-                cu_seqlens=cu_seqlens,
-                scale=scale,
-                output_final_state=output_final_state,
-                split_backward=options["split_backward"],
-                split_forward=options["split_forward"],
-                batch_invariant=options["batch_invariant"],
-            )
-        return fused_chunk_forward(
+        return dispatch_fused(
+            "chunk_gdn",
+            q.device,
+            _chunk_gdn_cuda,
             q,
             k,
             v,
@@ -141,9 +116,10 @@ def chunk_gdn(
             cu_seqlens=cu_seqlens,
             scale=scale,
             output_final_state=output_final_state,
-            autotune=should_autotune(options["autotune"]),
+            kernel_options=kernel_options,
         )
 
+    resolve_chunk_kernel_options(kernel_options, SPLIT_OPTION_SPEC, op_name="chunk_gdn")
     return reference_delta_rule(
         chunk_forward,
         q,
@@ -156,6 +132,50 @@ def chunk_gdn(
         initial_state=initial_state,
         cu_seqlens=cu_seqlens,
         output_final_state=output_final_state,
+    )
+
+
+def _chunk_gdn_cuda(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    gate: torch.Tensor,
+    beta: torch.Tensor,
+    initial_state: torch.Tensor | None,
+    *,
+    cu_seqlens: torch.Tensor | None,
+    scale: float,
+    output_final_state: bool,
+    kernel_options: KernelOptions | None,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    options = resolve_chunk_kernel_options(kernel_options, SPLIT_OPTION_SPEC, op_name="chunk_gdn")
+    gate, beta, initial_state = cast_to_kernel_dtypes(gate, beta, initial_state)
+    if resolve_chunk_backend(options["backend"], q) == "warpdrive":
+        return warpdrive_chunk_forward(
+            q,
+            k,
+            v,
+            gate,
+            beta,
+            initial_state,
+            cu_seqlens=cu_seqlens,
+            scale=scale,
+            output_final_state=output_final_state,
+            split_backward=options["split_backward"],
+            split_forward=options["split_forward"],
+            batch_invariant=options["batch_invariant"],
+        )
+    return fused_chunk_forward(
+        q,
+        k,
+        v,
+        gate,
+        beta,
+        initial_state,
+        cu_seqlens=cu_seqlens,
+        scale=scale,
+        output_final_state=output_final_state,
+        autotune=should_autotune(options["autotune"]),
     )
 
 
