@@ -11,7 +11,7 @@ from typing import Any, Literal
 import torch
 
 from attn_gym._backends.arch import cuda_runs_sm100_kernels
-from attn_gym._cu_seqlens import validate_cu_seqlens
+from attn_gym._cu_seqlens import validate_cu_seqlens, validate_packed_offsets
 from attn_gym.linear._delta_rule.paged_state import PagedState, validate_has_initial_state
 from attn_gym.types import KernelOptionSpec, validate_kernel_options
 
@@ -148,6 +148,59 @@ def resolve_scale(scale: float | None, key_dim: int) -> float:
     return scale
 
 
+def _validate_decode_pool(
+    packed_qkv: torch.Tensor,
+    state_cache: torch.Tensor,
+    A_log: torch.Tensor,
+    *,
+    rows: str,
+    state_dtypes: tuple[torch.dtype, ...],
+    op_name: str,
+) -> tuple[int, int, int]:
+    """Check the packed buffer, state pool and ``A_log``; return ``(heads, value_dim, key_dim)``."""
+    if packed_qkv.ndim != 2 or packed_qkv.shape[0] < 1 or packed_qkv.stride(1) != 1:
+        raise ValueError(
+            f"packed_qkv must have shape [{rows}, C] and be contiguous within each token"
+        )
+    if state_cache.ndim != 4:
+        raise ValueError("state_cache must have shape [num_slots, H, V, K]")
+    num_slots, heads, value_dim, key_dim = state_cache.shape
+    if num_slots < 1 or heads < 1 or key_dim < 1 or value_dim < 1:
+        raise ValueError(
+            f"state_cache must have nonempty dimensions, got {tuple(state_cache.shape)}"
+        )
+    if A_log.shape != (heads,) or A_log.dtype != torch.float32 or not A_log.is_contiguous():
+        raise ValueError(f"A_log must be contiguous float32 with shape ({heads},)")
+    if state_cache.dtype not in state_dtypes:
+        names = " or ".join(str(dtype).removeprefix("torch.") for dtype in state_dtypes)
+        raise TypeError(f"state_cache must use {names}")
+    if state_cache.stride()[1:] != (value_dim * key_dim, key_dim, 1):
+        raise TypeError("state_cache must be contiguous within each [H, V, K] slot")
+    if state_cache.stride(0) < heads * key_dim * value_dim:
+        raise ValueError("state_cache slots must not overlap")
+    if key_dim > 256:
+        raise ValueError(f"{op_name} requires K in [1, 256], got {key_dim}")
+    return heads, value_dim, key_dim
+
+
+def _validate_decode_placement(
+    packed_qkv: torch.Tensor,
+    raw_gate: torch.Tensor,
+    raw_beta: torch.Tensor,
+    others: tuple[torch.Tensor, ...],
+    *,
+    op_name: str,
+) -> None:
+    """Check that every input shares ``packed_qkv``'s device and activations use a float dtype."""
+    device = packed_qkv.device
+    if any(tensor.device != device for tensor in (raw_gate, raw_beta, *others)):
+        raise ValueError(f"all {op_name} inputs must be on the same device")
+    activation_tensors = (packed_qkv, raw_gate, raw_beta)
+    if any(tensor.dtype not in SUPPORTED_ACTIVATION_DTYPES for tensor in activation_tensors):
+        supported = ", ".join(str(dtype) for dtype in SUPPORTED_ACTIVATION_DTYPES)
+        raise TypeError(f"decode activation inputs must use one of {supported}")
+
+
 def validate_decode_inputs(
     packed_qkv: torch.Tensor,
     raw_gate: torch.Tensor,
@@ -165,24 +218,15 @@ def validate_decode_inputs(
     Family-specific checks (packed channel layout, gate/beta/dt_bias shapes) stay with the
     caller. Returns ``(batch, heads, value_dim, key_dim)`` from the pool and buffer.
     """
-    if packed_qkv.ndim != 2 or packed_qkv.shape[0] < 1 or packed_qkv.stride(1) != 1:
-        raise ValueError("packed_qkv must have shape [B, C] and be contiguous within each token")
-    if state_cache.ndim != 4:
-        raise ValueError("state_cache must have shape [num_slots, H, V, K]")
-    num_slots, heads, value_dim, key_dim = state_cache.shape
+    heads, value_dim, key_dim = _validate_decode_pool(
+        packed_qkv,
+        state_cache,
+        A_log,
+        rows="B",
+        state_dtypes=(torch.float32, torch.bfloat16),
+        op_name=op_name,
+    )
     batch = packed_qkv.shape[0]
-    if num_slots < 1 or heads < 1 or key_dim < 1 or value_dim < 1:
-        raise ValueError(
-            f"state_cache must have nonempty dimensions, got {tuple(state_cache.shape)}"
-        )
-    if A_log.shape != (heads,) or A_log.dtype != torch.float32 or not A_log.is_contiguous():
-        raise ValueError(f"A_log must be contiguous float32 with shape ({heads},)")
-    if state_cache.dtype not in (torch.float32, torch.bfloat16):
-        raise TypeError("state_cache must use float32 or bfloat16")
-    if state_cache.stride()[1:] != (value_dim * key_dim, key_dim, 1):
-        raise TypeError("state_cache must be contiguous within each [H, V, K] slot")
-    if state_cache.stride(0) < heads * key_dim * value_dim:
-        raise ValueError("state_cache slots must not overlap")
     if (
         state_indices.shape != (batch,)
         or state_indices.dtype != torch.int32
@@ -190,18 +234,68 @@ def validate_decode_inputs(
     ):
         raise ValueError(f"state_indices must be contiguous int32 with shape ({batch},)")
     validate_has_initial_state(has_initial_state, batch, packed_qkv.device)
-    if key_dim > 256:
-        raise ValueError(f"{op_name} requires K in [1, 256], got {key_dim}")
-
-    device = packed_qkv.device
-    all_tensors = (raw_gate, raw_beta, A_log, dt_bias, state_cache, state_indices)
-    if any(tensor.device != device for tensor in all_tensors):
-        raise ValueError(f"all {op_name} inputs must be on the same device")
-    activation_tensors = (packed_qkv, raw_gate, raw_beta)
-    if any(tensor.dtype not in SUPPORTED_ACTIVATION_DTYPES for tensor in activation_tensors):
-        supported = ", ".join(str(dtype) for dtype in SUPPORTED_ACTIVATION_DTYPES)
-        raise TypeError(f"decode activation inputs must use one of {supported}")
+    _validate_decode_placement(
+        packed_qkv,
+        raw_gate,
+        raw_beta,
+        (A_log, dt_bias, state_cache, state_indices),
+        op_name=op_name,
+    )
     return batch, heads, value_dim, key_dim
+
+
+def validate_spec_decode_inputs(
+    packed_qkv: torch.Tensor,
+    raw_gate: torch.Tensor,
+    raw_beta: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    state_cache: torch.Tensor,
+    state_indices: torch.Tensor,
+    num_accepted_tokens: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    *,
+    op_name: str,
+) -> tuple[int, int, int, int, int]:
+    """Validate the family-independent speculative decode contract.
+
+    Returns ``(num_tokens, num_sequences, heads, value_dim, key_dim)``.
+    """
+    heads, value_dim, key_dim = _validate_decode_pool(
+        packed_qkv,
+        state_cache,
+        A_log,
+        rows="T",
+        state_dtypes=(torch.float32,),
+        op_name=op_name,
+    )
+    validate_packed_offsets(cu_seqlens, packed_qkv.device)
+    num_sequences = cu_seqlens.shape[0] - 1
+    # The speculative launcher consumes both table strides, so no compact-layout restriction
+    # is needed here.
+    if (
+        state_indices.ndim != 2
+        or state_indices.shape[0] != num_sequences
+        or state_indices.shape[1] < 1
+        or state_indices.dtype != torch.int32
+    ):
+        raise ValueError("state_indices must be int32 with shape [N, num_speculative_tokens + 1]")
+    if (
+        num_accepted_tokens.shape != (num_sequences,)
+        or num_accepted_tokens.dtype != torch.int32
+        or not num_accepted_tokens.is_contiguous()
+    ):
+        raise ValueError(
+            f"num_accepted_tokens must be contiguous int32 with shape ({num_sequences},)"
+        )
+    _validate_decode_placement(
+        packed_qkv,
+        raw_gate,
+        raw_beta,
+        (A_log, dt_bias, state_cache, state_indices, num_accepted_tokens),
+        op_name=op_name,
+    )
+    return packed_qkv.shape[0], num_sequences, heads, value_dim, key_dim
 
 
 def resolve_decode_out(
@@ -259,6 +353,7 @@ __all__ = [
     "validate_delta_rule_inputs",
     "validate_has_initial_state",
     "validate_paged_state",
+    "validate_spec_decode_inputs",
 ]
 
 
