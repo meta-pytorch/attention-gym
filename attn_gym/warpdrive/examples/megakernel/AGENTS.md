@@ -25,6 +25,7 @@ is the procedure; this file holds the package's contracts.
 | `launch.py` | Host side: `Launch` (a one-launch chain's table, tagged scratch and state), `table_of`/`deal` (instruction tables dealt to CTAs), `tagged_values` |
 | `spec.py` | `SpecStep`: greedy speculative decoding on the device over a model's `TargetBlock` and `DraftModel`; `prefill_blocks`: a prompt through the same block step |
 | `chat.py` | The chat driver; each family provides a `chat` module (`FAMILIES`), whose backends decode one token (`DecodeBackend`) or several (`MultiTokenBackend`) per step |
+| `serve.py`, `pi/` | `Server`: one conversation over OpenAI's streaming chat API; a family supplies `render` (its template) and `parser` (a `StreamingReply` from generated token IDs to deltas), and `EchoedReply` restores the generated tokens when the client echoes a reply. `pi/launch.sh` starts a family's server and Pi |
 
 ## Shape preconditions
 
@@ -91,6 +92,16 @@ constructor (Qwen's `check_model`):
   wait), and a launch of another chain must not share the scratch while this one runs. The
   runner owns the chain's scratch and `state` (`[epoch, finished-CTA counter per launch]`;
   `launch.Launch` for one-launch chains).
+
+  A stream-ordered step can instead lease one generation slot to each launch (Qwen4's default
+  two halves per layer). Initialize the slots to the distinct phase indices. Before any leased
+  half runs, **Embed must run first in that step**: it adds the phase count to every slot, even
+  on graph replay or position rewind. This requires `phases <= hidden_size`: one embedding
+  column updates one slot. Each half reads its slot, tags its words with `slot[0] + 1`, and
+  does not advance it. Halves of the same kind can reuse scratch without matching stale words
+  from another phase or step. The Qwen4 kernel picks the protocol at runtime: one state word
+  is a lease; two words use `advance_epoch` (`qwen4_megakernel/common.py` `run_halves` accepts
+  only a one-word lease).
 - **K/V stores after TMA reads.** The new K/V row lands in a cache block that attention rows
   read through TMA (the async proxy). Order its generic store after every TMA read that uses
   the row: within a CTA, after its loads completed (Qwen's writing GQA group; the other groups

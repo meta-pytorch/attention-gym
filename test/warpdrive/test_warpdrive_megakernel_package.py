@@ -17,7 +17,8 @@ MODULES = [path for model in MODELS for path in sorted(model.glob("*.py"))]
 # Modules that define compiled kernels.
 KERNELS = [path for path in MODULES if "@jit_cache" in path.read_text()]
 DRIVER = PACKAGE / "chat.py"  # names every family's chat module (``FAMILIES``)
-HOST = {DRIVER, PACKAGE / "launch.py", PACKAGE / "spec.py"}  # the package's host-only modules
+SERVER = PACKAGE / "serve.py"  # serves one family's Chat over HTTP
+HOST = {DRIVER, SERVER, PACKAGE / "launch.py", PACKAGE / "spec.py"}
 # Modules each kernel's key must hash: a computed import would drop them silently.
 REQUIRED = {
     "qwen_megakernel/core.py": {
@@ -56,6 +57,48 @@ REQUIRED = {
     "inkling_megakernel/draft_head_kernel.py": {
         "inkling_megakernel/draft_common.py",
         "megakernel/multi_gemv.py",
+    },
+    "qwen4_megakernel/head_kernel.py": {"megakernel/gemv.py", "megakernel/ring.py"},
+    "qwen4_megakernel/mixer_kernel.py": {
+        "qwen4_megakernel/head_kernel.py",
+        "megakernel/regmath.py",
+    },
+    "qwen4_megakernel/gdn_kernel.py": {"megakernel/regmath.py", "megakernel/constants.py"},
+    "qwen4_megakernel/gdn_state_kernel.py": {"megakernel/regmath.py"},
+    "qwen4_megakernel/moe_kernel.py": {
+        "qwen4_megakernel/head_kernel.py",
+        "megakernel/gemv.py",
+        "megakernel/ring.py",
+        "megakernel/regmath.py",
+    },
+    "qwen4_megakernel/indexer_kernel.py": {"megakernel/regmath.py"},
+    "qwen4_megakernel/select_kernel.py": {"megakernel/regmath.py"},
+    "qwen4_megakernel/indexed_attn_kernel.py": {"megakernel/regmath.py"},
+    "qwen4_megakernel/ple_kernel.py": {"megakernel/regmath.py", "megakernel/constants.py"},
+    "qwen4_megakernel/gdn_half.py": {
+        "qwen4_megakernel/common.py",
+        "qwen4_megakernel/gdn_kernel.py",
+        "qwen4_megakernel/gdn_state_kernel.py",
+        "megakernel/tagged.py",
+        "megakernel/table.py",
+    },
+    "qwen4_megakernel/mlp_half.py": {
+        "qwen4_megakernel/common.py",
+        "qwen4_megakernel/moe_kernel.py",
+        "megakernel/tagged.py",
+        "megakernel/table.py",
+    },
+    "qwen4_megakernel/indexed_half.py": {
+        "qwen4_megakernel/common.py",
+        "qwen4_megakernel/indexer_kernel.py",
+        "qwen4_megakernel/select_kernel.py",
+        "qwen4_megakernel/indexed_attn_kernel.py",
+        "megakernel/tagged.py",
+    },
+    "qwen4_megakernel/visit_kernel.py": {
+        "qwen4_megakernel/gdn_half.py",
+        "qwen4_megakernel/indexed_half.py",
+        "qwen4_megakernel/mlp_half.py",
     },
 }
 # Modules a kernel must not hash: the drafter's launches share none of the target's device code.
@@ -106,5 +149,7 @@ def test_kernels_hash_what_they_trace(module):
     "module", sorted(p.stem for p in PACKAGE.glob("*.py") if p.stem != "chat")
 )
 def test_package_imports_no_model(module):
-    closure = module_closure(PACKAGE / f"{module}.py")
+    path = PACKAGE / f"{module}.py"
+    # The server may use the chat driver, but must not import any family itself.
+    closure = closure_short_of_driver(path) if path == SERVER else module_closure(path)
     assert all(p.is_relative_to(PACKAGE) or not p.is_relative_to(EXAMPLES) for p in closure)

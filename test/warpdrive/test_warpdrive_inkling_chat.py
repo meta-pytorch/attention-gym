@@ -2,6 +2,7 @@
 takes, and a parsed reply re-rendering to the tokens the model generated."""
 
 from dataclasses import dataclass
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -17,6 +18,7 @@ from attn_gym.warpdrive.examples.inkling_megakernel.chat import (
     reply_parts,
     verify_tokens,
 )
+from attn_gym.warpdrive.examples.inkling_megakernel.serve import InklingServer
 from attn_gym.warpdrive.examples.megakernel.chat import ChatOptions
 
 MODEL = "thinkingmachines/Inkling-2-Mini"
@@ -55,6 +57,26 @@ def test_parsed_reply_rerenders_to_its_tokens(tokenizer):
     rendered = tokenizer(history, add_special_tokens=False).input_ids
     assert rendered[: len(ids)] == ids
     assert history[len(prompt + reply) :].startswith(stop)
+
+
+def test_server_keeps_only_the_stop_at_the_turn_boundary(tokenizer):
+    model = SimpleNamespace(
+        tokenizer=tokenizer, effort="low", stops=chat.ref.stop_tokens(tokenizer)
+    )
+    server = InklingServer(SimpleNamespace(model=model))
+    user = {"role": "user", "content": "Capital of France?"}
+    message = {"role": "assistant", "content": "Paris."}
+    body = {"messages": [user]}
+    ids = server.prompt_ids(body)
+    # Different token boundaries from the template (as the model can generate).
+    reply = "<|message_model|><|content_text|>Paris.<|end_message|>"
+    tokens = [t for char in reply for t in tokenizer.encode(char, add_special_tokens=False)]
+    server.remember(body, ids, tokens, message)
+    next_user = {"role": "user", "content": "And Spain?"}
+    extended = server.prompt_ids({"messages": [user, message, next_user]})
+    assert extended[: len(ids) + len(tokens)] == ids + tokens
+    tail = tokenizer.decode(extended[len(ids) + len(tokens) :], skip_special_tokens=False)
+    assert tail.startswith("<|content_model_end_sampling|><|message_user|>")
 
 
 @pytest.mark.parametrize(
