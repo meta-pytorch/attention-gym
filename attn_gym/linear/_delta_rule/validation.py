@@ -11,7 +11,7 @@ from typing import Any, Literal
 import torch
 
 from attn_gym._backends.arch import cuda_runs_sm100_kernels
-from attn_gym._cu_seqlens import validate_cu_seqlens
+from attn_gym._cu_seqlens import validate_cu_seqlens, validate_packed_offsets
 from attn_gym.linear._delta_rule.paged_state import PagedState, validate_has_initial_state
 from attn_gym.types import KernelOptionSpec, validate_kernel_options
 
@@ -159,18 +159,43 @@ def validate_decode_inputs(
     has_initial_state: torch.Tensor | None,
     *,
     op_name: str,
+    cu_seqlens: torch.Tensor | None = None,
+    checkpoint_slots: torch.Tensor | None = None,
 ) -> tuple[int, int, int, int]:
     """Validate the family-independent fused-decode contract.
 
     Family-specific checks (packed channel layout, gate/beta/dt_bias shapes) stay with the
-    caller. Returns ``(batch, heads, value_dim, key_dim)`` from the pool and buffer.
+    caller. ``cu_seqlens`` and ``checkpoint_slots`` (supplied together) select speculative
+    decode: ``packed_qkv`` holds ``N = len(cu_seqlens) - 1`` ragged rows and ``state_indices``
+    one read slot per row. Returns ``(tokens, heads, value_dim, key_dim)`` from the pool and
+    buffer; ``tokens`` is the batch size for ordinary decode.
     """
     if packed_qkv.ndim != 2 or packed_qkv.shape[0] < 1 or packed_qkv.stride(1) != 1:
         raise ValueError("packed_qkv must have shape [B, C] and be contiguous within each token")
     if state_cache.ndim != 4:
         raise ValueError("state_cache must have shape [num_slots, H, V, K]")
     num_slots, heads, value_dim, key_dim = state_cache.shape
-    batch = packed_qkv.shape[0]
+    tokens = batch = packed_qkv.shape[0]
+    spec_metadata: tuple[torch.Tensor, ...] = ()
+    if (cu_seqlens is None) != (checkpoint_slots is None):
+        raise ValueError("cu_seqlens and checkpoint_slots must be supplied together")
+    if cu_seqlens is not None:
+        assert checkpoint_slots is not None
+        if has_initial_state is not None:
+            raise ValueError(f"{op_name} does not support has_initial_state in speculative decode")
+        validate_packed_offsets(cu_seqlens, packed_qkv.device)
+        batch = cu_seqlens.shape[0] - 1
+        # The launcher passes both table strides, so the table may be strided.
+        if (
+            checkpoint_slots.ndim != 2
+            or checkpoint_slots.shape[0] != batch
+            or checkpoint_slots.shape[1] < 1
+            or checkpoint_slots.dtype != torch.int32
+        ):
+            raise ValueError(
+                f"checkpoint_slots must be int32 with shape ({batch}, num_speculative_tokens + 1)"
+            )
+        spec_metadata = (cu_seqlens, checkpoint_slots)
     if num_slots < 1 or heads < 1 or key_dim < 1 or value_dim < 1:
         raise ValueError(
             f"state_cache must have nonempty dimensions, got {tuple(state_cache.shape)}"
@@ -194,14 +219,14 @@ def validate_decode_inputs(
         raise ValueError(f"{op_name} requires K in [1, 256], got {key_dim}")
 
     device = packed_qkv.device
-    all_tensors = (raw_gate, raw_beta, A_log, dt_bias, state_cache, state_indices)
+    all_tensors = (raw_gate, raw_beta, A_log, dt_bias, state_cache, state_indices, *spec_metadata)
     if any(tensor.device != device for tensor in all_tensors):
         raise ValueError(f"all {op_name} inputs must be on the same device")
     activation_tensors = (packed_qkv, raw_gate, raw_beta)
     if any(tensor.dtype not in SUPPORTED_ACTIVATION_DTYPES for tensor in activation_tensors):
         supported = ", ".join(str(dtype) for dtype in SUPPORTED_ACTIVATION_DTYPES)
         raise TypeError(f"decode activation inputs must use one of {supported}")
-    return batch, heads, value_dim, key_dim
+    return tokens, heads, value_dim, key_dim
 
 
 def resolve_decode_out(

@@ -42,7 +42,7 @@ import triton
 import triton.language as tl
 
 from attn_gym._backends.arch import get_device_properties
-from attn_gym._backends.triton.utils import ptr_offset
+from attn_gym._backends.triton.utils import launch_addressed, offset_strides, ptr_offset
 from attn_gym.linear._delta_rule.recurrent import GateKind
 from attn_gym.linear._delta_rule.triton.paged_state import resolve_paged_state
 
@@ -100,6 +100,65 @@ def _decode_launch_config(
         block_v = 16
         num_warps = 2 if sequence_heads <= 8 else 1
     return min(triton.next_power_of_2(value_dim), block_v), num_warps, False, None
+
+
+def _spec_decode_launch_config(
+    sequences: int,
+    heads: int,
+    key_dim: int,
+    value_dim: int,
+    speculative_width: int,
+    qkv_dtype: torch.dtype,
+    capability: tuple[int, int],
+) -> tuple[int, int]:
+    """Select (value tile, warps) for speculative decode."""
+    if value_dim <= 32:
+        return min(triton.next_power_of_2(value_dim), 8), 4
+    measured_shape = qkv_dtype is torch.bfloat16 and key_dim == value_dim == 128
+    sequence_heads = sequences * heads
+    if not measured_shape or capability != (10, 0):
+        return min(triton.next_power_of_2(value_dim), 16), 2 if sequence_heads <= 8 else 1
+    # B200, L2-cold state, FP32 pool: BV8 once the grid is full, BV4 below that, BV2 for a
+    # handful of multi-token sequence-heads. Crossovers follow sequence_heads and
+    # sequence_heads * speculative_width identically across measured H/HK (32/16, 16/8, 8/4).
+    # BF16 pools keep this table: on H/HK = 32/16 it beats the BV16 fallback (geomean 1.055x).
+    if sequence_heads <= 16 and speculative_width >= 2:
+        block_v = 2
+    elif sequence_heads * speculative_width < 1024:
+        block_v = 4
+    else:
+        block_v = 8
+    return block_v, 1
+
+
+@triton.jit
+def _inv_l2_norm(x):
+    return tl.rsqrt(tl.sum(x * x) + 1e-6)
+
+
+@triton.jit
+def _log_decay(b_gate_input, b_a, lower_bound, USE_LOWER_BOUND: tl.constexpr):
+    """Transformed gate (log decay) from ``raw_gate + dt_bias`` and ``exp(A_log)``."""
+    if USE_LOWER_BOUND:
+        return lower_bound * tl.sigmoid(b_a * b_gate_input)
+    b_softplus = tl.where(
+        b_gate_input > 20.0,
+        b_gate_input,
+        tl.where(
+            b_gate_input < -10.0,
+            tl.exp(b_gate_input),
+            tl.log(1.0 + tl.exp(b_gate_input)),
+        ),
+    )
+    return -b_a * b_softplus
+
+
+@triton.jit
+def _delta_rule_update(b_state, b_k, b_v, raw_beta, token, beta_token_stride, i_h):
+    """Apply a ``sigmoid(raw_beta[token, i_h])``-gated delta-rule write to a decayed tile."""
+    b_delta = b_v - tl.sum(b_state * b_k[None, :], axis=1)
+    b_delta *= tl.sigmoid(tl.load(raw_beta + token * beta_token_stride + i_h).to(tl.float32))
+    return b_state + b_delta[:, None] * b_k[None, :]
 
 
 # Use a flat 1D grid of B * H * ceil(V / BV) programs. Each program owns one
@@ -175,8 +234,8 @@ def _recurrent_delta_rule_decode_kernel(
         tl.float32
     )
     if not LATE_QUERY:
-        b_q *= tl.rsqrt(tl.sum(b_q * b_q) + 1e-6) * scale
-    b_k *= tl.rsqrt(tl.sum(b_k * b_k) + 1e-6)
+        b_q *= _inv_l2_norm(b_q) * scale
+    b_k *= _inv_l2_norm(b_k)
 
     if SCALAR_GATE:
         b_gate_input = tl.load(raw_gate + i_n * gate_token_stride + i_h).to(tl.float32)
@@ -189,37 +248,180 @@ def _recurrent_delta_rule_decode_kernel(
             tl.float32
         )
     b_a = tl.exp(tl.load(A_log + i_h).to(tl.float32))
-    if USE_LOWER_BOUND:
-        b_gate = lower_bound * tl.sigmoid(b_a * b_gate_input)
-    else:
-        b_softplus = tl.where(
-            b_gate_input > 20.0,
-            b_gate_input,
-            tl.where(
-                b_gate_input < -10.0,
-                tl.exp(b_gate_input),
-                tl.log(1.0 + tl.exp(b_gate_input)),
-            ),
-        )
-        b_gate = -b_a * b_softplus
+    b_gate = _log_decay(b_gate_input, b_a, lower_bound, USE_LOWER_BOUND)
 
     if SCALAR_GATE:
         b_state *= tl.exp(b_gate)
     else:
         b_state *= tl.exp(b_gate)[None, :]
-    b_delta = b_v - tl.sum(b_state * b_k[None, :], axis=1)
-    b_beta = tl.sigmoid(tl.load(raw_beta + i_n * beta_token_stride + i_h).to(tl.float32))
-    b_delta *= b_beta
-    b_state += b_delta[:, None] * b_k[None, :]
+    b_state = _delta_rule_update(b_state, b_k, b_v, raw_beta, i_n, beta_token_stride, i_h)
     if LATE_QUERY:
         # Store before loading Q so state loads can issue earlier. The readout still uses FP32.
         tl.store(state_cache + p_state, b_state, mask=m_vk)
         b_q = tl.load(p_q, mask=m_k, other=0.0).to(tl.float32)
-        b_q *= tl.rsqrt(tl.sum(b_q * b_q) + 1e-6) * scale
+        b_q *= _inv_l2_norm(b_q) * scale
     b_o = tl.sum(b_state * b_q[None, :], axis=1)
     tl.store(output + ptr_offset((row, o_v), (V, 1)), b_o.to(output.dtype.element_ty), mask=m_v)
     if not LATE_QUERY:
         tl.store(state_cache + p_state, b_state, mask=m_vk)
+
+
+@triton.jit
+def _zero_padding_rows(
+    output,
+    cu_seqlens,
+    i_n,
+    i_h,
+    o_v,
+    m_v,
+    num_tokens,
+    num_sequences,
+    H: tl.constexpr,
+    V: tl.constexpr,
+    USE_INT64_OFFSETS: tl.constexpr,
+):
+    """Zero output rows outside ``[cu_seqlens[0], cu_seqlens[-1])``, strided over sequences.
+
+    Called after the sequence's own work so the boundary loads stay off its critical path.
+    """
+    first = tl.load(cu_seqlens)
+    last = tl.load(cu_seqlens + num_sequences)
+    if USE_INT64_OFFSETS:
+        first = first.to(tl.int64)
+        last = last.to(tl.int64)
+    for token in range(i_n, first, num_sequences):
+        tl.store(output + ptr_offset((token * H + i_h, o_v), (V, 1)), 0.0, mask=m_v)
+    for token in range(last + i_n, num_tokens, num_sequences):
+        tl.store(output + ptr_offset((token * H + i_h, o_v), (V, 1)), 0.0, mask=m_v)
+
+
+@triton.jit(
+    do_not_specialize=[
+        "num_tokens",
+        "num_sequences",
+        "table_width",
+        "checkpoint_slots_stride_n",
+        "checkpoint_slots_stride_t",
+    ]
+)
+def _recurrent_delta_rule_spec_decode_kernel(
+    packed_qkv,
+    raw_gate,
+    raw_beta,
+    A_log,
+    dt_bias,
+    output,
+    state_cache,
+    state_indices,
+    cu_seqlens,
+    checkpoint_slots,
+    scale,
+    num_tokens,
+    num_sequences,
+    table_width,
+    checkpoint_slots_stride_n,
+    checkpoint_slots_stride_t,
+    state_batch_stride: tl.constexpr,
+    qkv_token_stride: tl.constexpr,
+    gate_token_stride: tl.constexpr,
+    beta_token_stride: tl.constexpr,
+    H: tl.constexpr,
+    HK: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BK: tl.constexpr,
+    BV: tl.constexpr,
+    USE_INT64_OFFSETS: tl.constexpr,
+):
+    """Advance ragged speculative sequences and checkpoint every candidate prefix.
+
+    Each program also zeroes its share of the padding rows (``_zero_padding_rows``), so padded
+    tokens need no separate fill launch.
+    """
+    pid = tl.program_id(0)
+    if USE_INT64_OFFSETS:
+        pid = pid.to(tl.int64)
+    NV = tl.cdiv(V, BV)
+    i_v = pid % NV
+    i_nh = pid // NV
+    i_n, i_h = i_nh // H, i_nh % H
+    i_hk = i_h // (H // HK)
+    table_strides = offset_strides(
+        (checkpoint_slots_stride_n, checkpoint_slots_stride_t), USE_INT64_OFFSETS
+    )
+    o_k = tl.arange(0, BK)
+    o_v = i_v * BV + tl.arange(0, BV)
+    m_k = o_k < K
+    m_v = o_v < V
+    m_vk = m_v[:, None] & m_k[None, :]
+
+    bos = tl.load(cu_seqlens + i_n)
+    eos = tl.minimum(tl.load(cu_seqlens + i_n + 1), num_tokens)
+    if USE_INT64_OFFSETS:
+        bos = bos.to(tl.int64)
+        eos = eos.to(tl.int64)
+
+    state_slot = tl.load(state_indices + i_n)
+    if USE_INT64_OFFSETS:
+        state_slot = state_slot.to(tl.int64)
+    if state_slot <= 0:
+        for token in range(bos, eos):
+            tl.store(output + ptr_offset((token * H + i_h, o_v), (V, 1)), 0.0, mask=m_v)
+    elif bos < eos:
+        p_state = ptr_offset(
+            (state_slot, i_h, o_v[:, None], o_k[None, :]),
+            (state_batch_stride, V * K, K, 1),
+        )
+        b_state = tl.load(state_cache + p_state, mask=m_vk, other=0.0).to(tl.float32)
+        b_a = tl.exp(tl.load(A_log + i_h).to(tl.float32))
+        b_dt_bias = tl.load(dt_bias + i_h).to(tl.float32)
+        for token_offset in range(eos - bos):
+            token = bos + token_offset
+            p_qkv = packed_qkv + token * qkv_token_stride
+            b_q = tl.load(p_qkv + ptr_offset((i_hk, o_k), (K, 1)), mask=m_k, other=0.0).to(
+                tl.float32
+            )
+            b_k = tl.load(
+                p_qkv + HK * K + ptr_offset((i_hk, o_k), (K, 1)),
+                mask=m_k,
+                other=0.0,
+            ).to(tl.float32)
+            b_v = tl.load(
+                p_qkv + 2 * HK * K + ptr_offset((i_h, o_v), (V, 1)),
+                mask=m_v,
+                other=0.0,
+            ).to(tl.float32)
+            b_q *= _inv_l2_norm(b_q) * scale
+            b_k *= _inv_l2_norm(b_k)
+            b_gate_input = tl.load(raw_gate + token * gate_token_stride + i_h).to(tl.float32)
+            b_state *= tl.exp(_log_decay(b_gate_input + b_dt_bias, b_a, 0.0, False))
+            b_state = _delta_rule_update(
+                b_state, b_k, b_v, raw_beta, token, beta_token_stride, i_h
+            )
+            b_o = tl.sum(b_state * b_q[None, :], axis=1)
+            tl.store(
+                output + ptr_offset((token * H + i_h, o_v), (V, 1)),
+                b_o.to(output.dtype.element_ty),
+                mask=m_v,
+            )
+            # Rows longer than the checkpoint table keep computing outputs but save nothing
+            # past it, so they never write another sequence's slots.
+            final_slot = tl.load(
+                checkpoint_slots + ptr_offset((i_n, token_offset), table_strides),
+                mask=token_offset < table_width,
+                other=0,
+            )
+            if USE_INT64_OFFSETS:
+                final_slot = final_slot.to(tl.int64)
+            if final_slot > 0:
+                p_final = ptr_offset(
+                    (final_slot, i_h, o_v[:, None], o_k[None, :]),
+                    (state_batch_stride, V * K, K, 1),
+                )
+                tl.store(state_cache + p_final, b_state, mask=m_vk)
+    _zero_padding_rows(
+        output, cu_seqlens, i_n, i_h, o_v, m_v, num_tokens, num_sequences, H, V, USE_INT64_OFFSETS
+    )
 
 
 def launch_recurrent_delta_rule_decode(
@@ -321,4 +523,90 @@ def launch_recurrent_delta_rule_decode(
     )
 
 
-__all__ = ["GateTransform", "launch_recurrent_delta_rule_decode"]
+def launch_recurrent_delta_rule_spec_decode(
+    packed_qkv: torch.Tensor,
+    raw_gate: torch.Tensor,
+    raw_beta: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    state_cache: torch.Tensor,
+    state_indices: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    checkpoint_slots: torch.Tensor,
+    output: torch.Tensor,
+    *,
+    key_heads: int,
+    scale: float,
+    op_name: str,
+) -> None:
+    """Launch scalar-gated speculative decode with one state checkpoint per token.
+
+    Uses the softplus gate transform (GDN); output rows outside the ``cu_seqlens`` span are
+    zeroed in-kernel.
+    """
+    read_only_inputs = (
+        packed_qkv,
+        raw_gate,
+        raw_beta,
+        A_log,
+        dt_bias,
+        state_indices,
+        cu_seqlens,
+        checkpoint_slots,
+    )
+    if any(torch._C._overlaps(output, tensor) for tensor in (*read_only_inputs, state_cache)):
+        raise ValueError(f"out must not alias any {op_name} input")
+    if any(torch._C._overlaps(state_cache, tensor) for tensor in read_only_inputs):
+        raise ValueError(f"state_cache must not alias {op_name} read-only inputs")
+
+    num_sequences, table_width = checkpoint_slots.shape
+    heads, value_dim, key_dim = state_cache.shape[1:]
+    assert key_heads > 0 and heads % key_heads == 0
+    device = get_device_properties(packed_qkv.device)
+    block_v, num_warps = _spec_decode_launch_config(
+        num_sequences,
+        heads,
+        key_dim,
+        value_dim,
+        table_width,
+        packed_qkv.dtype,
+        (device.major, device.minor),
+    )
+    grid = (triton.cdiv(value_dim, block_v) * num_sequences * heads,)
+    launch_addressed(
+        _recurrent_delta_rule_spec_decode_kernel[grid],
+        packed_qkv,
+        raw_gate,
+        raw_beta,
+        A_log,
+        dt_bias,
+        output,
+        state_cache,
+        state_indices,
+        cu_seqlens,
+        checkpoint_slots,
+        scale,
+        packed_qkv.shape[0],
+        num_sequences,
+        table_width,
+        checkpoint_slots.stride(0),
+        checkpoint_slots.stride(1),
+        state_batch_stride=state_cache.stride(0),
+        qkv_token_stride=packed_qkv.stride(0),
+        gate_token_stride=raw_gate.stride(0),
+        beta_token_stride=raw_beta.stride(0),
+        H=heads,
+        HK=key_heads,
+        K=key_dim,
+        V=value_dim,
+        BK=triton.next_power_of_2(key_dim),
+        BV=block_v,
+        num_warps=num_warps,
+    )
+
+
+__all__ = [
+    "GateTransform",
+    "launch_recurrent_delta_rule_decode",
+    "launch_recurrent_delta_rule_spec_decode",
+]

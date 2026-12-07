@@ -19,7 +19,7 @@ from attn_gym.linear._delta_rule.span import pack_dense_batch
 from attn_gym.linear._delta_rule.state_checkpoints import state_checkpoint_op_args
 from attn_gym.linear._delta_rule.validation import require_inference_only
 from attn_gym.linear._lazy import register_lazy_cuda_impls
-from attn_gym.linear.types import StateCheckpoints
+from attn_gym.linear.types import SpecDecodeCheckpoints, StateCheckpoints
 
 _CHUNK_ARGS = (
     "(Tensor q, Tensor k, Tensor v, Tensor cumulative_gate, Tensor beta, "
@@ -85,6 +85,12 @@ torch.library.define(
     " Tensor(a!) state_cache, Tensor state_indices, Tensor? has_initial_state, Tensor(b!) out,"
     " float scale) -> ()",
 )
+torch.library.define(
+    "attn_gym::gdn_recurrent_spec_decode",
+    "(Tensor packed_qkv, Tensor raw_gate, Tensor raw_beta, Tensor A_log, Tensor dt_bias,"
+    " Tensor(a!) state_cache, Tensor state_indices, Tensor cu_seqlens,"
+    " Tensor checkpoint_slots, Tensor(b!) out, float scale) -> ()",
+)
 
 
 def _chunk_backend():
@@ -127,6 +133,7 @@ register_lazy_cuda_impls(
             "recurrent_fwd_no_state",
             "recurrent_fwd_paged",
             "recurrent_decode",
+            "recurrent_spec_decode",
         )
     },
 )
@@ -328,6 +335,23 @@ def _recurrent_decode_fake(
     """The decode op returns nothing and mutates preallocated buffers; no metadata to fake."""
 
 
+@torch.library.register_fake("attn_gym::gdn_recurrent_spec_decode")
+def _recurrent_spec_decode_fake(
+    packed_qkv: torch.Tensor,
+    raw_gate: torch.Tensor,
+    raw_beta: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    state_cache: torch.Tensor,
+    state_indices: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    checkpoint_slots: torch.Tensor,
+    out: torch.Tensor,
+    scale: float,
+) -> None:
+    """The speculative op mutates caller-owned state and output buffers."""
+
+
 chunk_fwd_op = torch.ops.attn_gym.gdn_chunk_fwd.default
 chunk_fwd_with_state_op = torch.ops.attn_gym.gdn_chunk_fwd_with_state.default
 chunk_bwd_op = torch.ops.attn_gym.gdn_chunk_bwd.default
@@ -339,6 +363,7 @@ recurrent_fwd_op = torch.ops.attn_gym.gdn_recurrent_fwd.default
 recurrent_fwd_no_state_op = torch.ops.attn_gym.gdn_recurrent_fwd_no_state.default
 recurrent_fwd_paged_op = torch.ops.attn_gym.gdn_recurrent_fwd_paged.default
 recurrent_decode_op = torch.ops.attn_gym.gdn_recurrent_decode.default
+recurrent_spec_decode_op = torch.ops.attn_gym.gdn_recurrent_spec_decode.default
 
 
 class _ChunkGDN(torch.autograd.Function):
@@ -629,6 +654,7 @@ def recurrent_decode_forward(
     state_cache: torch.Tensor,
     state_indices: torch.Tensor,
     has_initial_state: torch.Tensor | None,
+    spec_decode: SpecDecodeCheckpoints | None,
     out: torch.Tensor,
     scale: float,
 ) -> torch.Tensor:
@@ -640,18 +666,32 @@ def recurrent_decode_forward(
         "recurrent_gdn_decode is inference-only and has no backward; "
         "call under torch.no_grad() / torch.inference_mode()",
     )
-    recurrent_decode_op(
-        packed_qkv,
-        raw_gate,
-        raw_beta,
-        A_log,
-        dt_bias,
-        state_cache,
-        state_indices,
-        has_initial_state,
-        out,
-        scale,
-    )
+    if spec_decode is not None:
+        recurrent_spec_decode_op(
+            packed_qkv,
+            raw_gate,
+            raw_beta,
+            A_log,
+            dt_bias,
+            state_cache,
+            state_indices,
+            *spec_decode,
+            out,
+            scale,
+        )
+    else:
+        recurrent_decode_op(
+            packed_qkv,
+            raw_gate,
+            raw_beta,
+            A_log,
+            dt_bias,
+            state_cache,
+            state_indices,
+            has_initial_state,
+            out,
+            scale,
+        )
     return out
 
 
@@ -671,4 +711,5 @@ __all__ = [
     "recurrent_fwd_no_state_op",
     "recurrent_fwd_op",
     "recurrent_fwd_paged_op",
+    "recurrent_spec_decode_op",
 ]

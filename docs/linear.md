@@ -276,8 +276,15 @@ implementation choices fail rather than falling back to the reference.
 `recurrent_kda_decode`: it consumes the packed post-convolution QKV buffer plus raw gate and
 beta projections, computes the gate transform (`-exp(A_log) * softplus(raw + dt_bias)`), the
 beta sigmoid, and the query/key L2 normalization in-kernel, supports grouped q/k heads, and
-advances the paged FP32 state pool in place through `state_indices`, so no separate
+advances the paged FP32 or BF16 state pool in place through `state_indices`, so no separate
 elementwise kernels run per decode step.
+
+For MTP/EAGLE verification, pass `spec_decode=SpecDecodeCheckpoints(cu_seqlens,
+checkpoint_slots)`: `packed_qkv` then holds ragged rows of a token and its drafts, row `i`
+starts from `state_indices[i]`, and the state after its token `t` lands in
+`checkpoint_slots[i, t]`, all in one launch. A caller holding vLLM's
+`(state_table, num_accepted_tokens)` buffers gathers the read slots once per step, before the
+layer loop.
 
 ::: attn_gym.linear.chunk_gdn
 
@@ -286,6 +293,8 @@ elementwise kernels run per decode step.
 ::: attn_gym.linear.recurrent_gdn
 
 ::: attn_gym.linear.recurrent_gdn_decode
+
+::: attn_gym.linear.SpecDecodeCheckpoints
 
 ### Paged state checkpoints (GDN and KDA)
 
