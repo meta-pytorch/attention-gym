@@ -79,6 +79,10 @@ Prefill is a forward without gradients; training is a forward plus the gradients
 | KDA | 1 × 2048, 8 | no | 77 / 70 (1.10×) | 317 / 221 (1.44×) |
 | KDA | 1 × 2048, 8 | yes | 78 / 74 (1.06×) | 320 / 227 (1.41×) |
 
+External packages can also provide fused `chunk_kda` and `chunk_gdn` implementations for other
+PyTorch device types, with their own `kernel_options`. See
+[External Backends](developers/external-backends.md) for registration and the dispatch contract.
+
 ### Batch invariance
 
 Set `kernel_options={"backend": "warpdrive", "batch_invariant": True}` if a sequence must give
