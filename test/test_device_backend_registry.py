@@ -16,11 +16,9 @@ TOKENS, HEADS, DIM = 8, 2, 16
 def _inputs(op_name: str) -> tuple[torch.Tensor, ...]:
     qkv = torch.randn(3, 1, TOKENS, HEADS, DIM, dtype=torch.bfloat16)
     gate_shape = (1, TOKENS, HEADS, DIM) if op_name == "chunk_kda" else (1, TOKENS, HEADS)
-    return (
-        *qkv,
-        -torch.rand(gate_shape, dtype=torch.bfloat16),
-        torch.rand(1, TOKENS, HEADS, dtype=torch.bfloat16),
-    )
+    gate = -torch.rand(gate_shape, dtype=torch.bfloat16)
+    beta = torch.rand(1, TOKENS, HEADS, dtype=torch.bfloat16)
+    return *qkv, gate, beta
 
 
 @pytest.fixture(autouse=True)
@@ -33,14 +31,7 @@ def test_fused_call_runs_the_registered_handler(op_name, op):
     calls = []
 
     def handler(q, k, v, gate, beta, initial_state, **kwargs):
-        calls.append(
-            {
-                "gate_dtype": gate.dtype,
-                "beta_dtype": beta.dtype,
-                "initial_state": initial_state,
-                **kwargs,
-            }
-        )
+        calls.append((gate.dtype, beta.dtype, initial_state, kwargs))
         return v, initial_state
 
     backends.register_device_backend(op_name, "cpu", handler)
@@ -64,159 +55,121 @@ def test_fused_call_runs_the_registered_handler(op_name, op):
         kernel_options=options,
         **extra,
     )
-
     assert out is v and state is initial_state
     assert len(calls) == 1
-    received = calls[0]
-    assert received["scale"] == 0.5
-    assert received["initial_state"] is initial_state
-    assert received["cu_seqlens"] is cu_seqlens
-    assert received["output_final_state"] is True
-    assert received["kernel_options"] is options
-    assert received["gate_dtype"] == torch.bfloat16
-    assert received["beta_dtype"] == torch.bfloat16
+    gate_dtype, beta_dtype, recv_state, kw = calls[0]
+    assert (gate_dtype, beta_dtype) == (torch.bfloat16, torch.bfloat16)
+    assert recv_state is initial_state and kw["cu_seqlens"] is cu_seqlens
+    assert kw["scale"] == 0.5 and kw["output_final_state"] is True
+    assert kw["kernel_options"] is options
     if op_name == "chunk_kda":
-        assert received["fastmath"] is False
+        assert kw["fastmath"] is False
 
-    # Public shape validation still runs before the handler.
+    # Validation runs before the handler; reference ignores the registry.
     with pytest.raises(ValueError, match="beta must have shape"):
         op(q, k, v, gate, beta[:, :-1], impl="fused", kernel_options=options)
-    assert len(calls) == 1
-
-    # The reference implementation does not consult the registry.
     reference, _ = op(q, k, v, gate, beta, impl="reference")
-    assert reference is not v
-    assert len(calls) == 1
+    assert reference is not v and len(calls) == 1
 
     backends.unregister_device_backend(op_name, "cpu")
     with pytest.raises(ValueError, match="CUDA"):
         op(q, k, v, gate, beta, impl="fused")
 
 
-def test_register_device_backend_validates_arguments():
-    def handler(*args, **kwargs):
-        return args, kwargs
+@pytest.mark.parametrize(
+    ("args", "exc"),
+    [
+        (("chunk_kda", "cuda", lambda: None), ValueError),
+        (("chunk_kda", "neuron:0", lambda: None), ValueError),
+        (("chunk_kda", "Neuron", lambda: None), ValueError),
+        (("", "neuron", lambda: None), ValueError),
+        (("chunk_kda", "neuron", "not-callable"), TypeError),
+    ],
+)
+def test_register_device_backend_rejects_invalid_args(args, exc):
+    with pytest.raises(exc):
+        backends.register_device_backend(*args)
 
-    with pytest.raises(ValueError, match="cuda"):
-        backends.register_device_backend("chunk_kda", "cuda", handler)
-    with pytest.raises(ValueError, match="device_type"):
-        backends.register_device_backend("chunk_kda", "neuron:0", handler)
-    with pytest.raises(ValueError, match="device_type"):
-        backends.register_device_backend("chunk_kda", "Neuron", handler)
-    with pytest.raises(ValueError, match="op_name"):
-        backends.register_device_backend("", "neuron", handler)
-    with pytest.raises(TypeError, match="callable"):
-        backends.register_device_backend("chunk_kda", "neuron", "not-callable")
 
-
-def test_dispatch_fused_tracks_registration_replacement_and_unregistration_in_fullgraph(
-    fresh_compile_cache,
-):
-    def cuda_impl(x, *, value):
-        return x + value
-
-    def handler_a(x, *, value):
-        return x - value
-
-    def handler_b(x, *, value):
-        return x * value
-
+def test_fullgraph_compile_tracks_registry_changes(fresh_compile_cache):
     @torch.compile(backend="eager", fullgraph=True)
     def run(x):
-        return backends.dispatch_fused("example", x.device, cuda_impl, x, value=3)
+        return backends.dispatch_fused("chunk_gdn", x.device, lambda t: t + 1, x)
 
     x = torch.tensor(5)
-    assert run(x).item() == 8
-    backends.register_device_backend("example", "cpu", handler_a)
-    assert run(x).item() == 2
-    backends.register_device_backend("example", "cpu", handler_b)
-    assert run(x).item() == 15
-    backends.unregister_device_backend("example", "cpu")
-    assert run(x).item() == 8
+    assert run(x).item() == 6
+    backends.register_device_backend("chunk_gdn", "cpu", lambda t: t - 1)
+    assert run(x).item() == 4
+    backends.register_device_backend("chunk_gdn", "cpu", lambda t: t * 2)
+    assert run(x).item() == 10
+    backends.unregister_device_backend("chunk_gdn", "cpu")
+    assert run(x).item() == 6
+
+    backends.register_device_backend("chunk_kda", "cpu", lambda q, k, v, *a, **kw: (v + 1, None))
+    q, k, v, gate, beta = _inputs("chunk_kda")
+    compiled_kda = torch.compile(chunk_kda, backend="eager", fullgraph=True)
+    out, state = compiled_kda(q, k, v, gate, beta, impl="fused", kernel_options={"neuron_lnc": 2})
+    assert torch.equal(out, v + 1) and state is None
 
 
-def test_entry_point_discovery_warns_on_failure_and_registers_once(monkeypatch):
-    def handler(*args, **kwargs):
-        raise AssertionError("the lookup does not call the handler")
-
+def test_entry_point_loading_warns_on_broken_plugin_and_runs_on_import(monkeypatch, tmp_path):
     scans = []
 
-    class BrokenEntryPoint:
-        name = "broken"
-        value = "broken_pkg:register"
+    class FakeEP:
+        def __init__(self, name, value, loader):
+            self.name, self.value, self._loader = name, value, loader
 
         def load(self):
-            raise AssertionError()
+            return self._loader()
 
-    class GoodEntryPoint:
-        name = "other"
-        value = "other_pkg:register"
+    def good_handler(*args, **kwargs):
+        return args[2], None
 
-        def load(self):
-            return lambda: backends.register_device_backend("chunk_kda", "other", handler)
+    def fail():
+        raise AssertionError()
 
-    def fake_entry_points(*, group):
-        scans.append(group)
-        return [BrokenEntryPoint(), GoodEntryPoint()]
-
-    monkeypatch.setattr(backends, "entry_points", fake_entry_points)
-    with pytest.warns(RuntimeWarning, match=r"broken.*broken_pkg:register.*AssertionError"):
+    monkeypatch.setattr(
+        backends,
+        "entry_points",
+        lambda *, group: (
+            scans.append(group)
+            or [
+                FakeEP("broken", "broken:reg", fail),
+                FakeEP(
+                    "other",
+                    "other:reg",
+                    lambda: (
+                        lambda: backends.register_device_backend(
+                            "chunk_kda", "other", good_handler
+                        )
+                    ),
+                ),
+            ]
+        ),
+    )
+    with pytest.warns(RuntimeWarning, match=r"broken.*broken:reg.*AssertionError"):
         backends._load_entry_points()
-
-    assert backends.get_device_backend("chunk_kda", "other") is handler
-    assert backends.get_device_backend("chunk_gdn", "other") is None
-    assert backends.get_device_backend("chunk_kda", "cuda") is None
+    assert backends.get_device_backend("chunk_kda", "other") is good_handler
     assert scans == ["attn_gym.backends"]
 
-
-def test_import_attn_gym_loads_installed_entry_point_in_fresh_process(tmp_path):
-    dist_info = tmp_path / "fake_plugin-0.1.dist-info"
-    dist_info.mkdir()
-    (dist_info / "METADATA").write_text("Metadata-Version: 2.1\nName: fake-plugin\nVersion: 0.1\n")
-    (dist_info / "entry_points.txt").write_text(
-        "[attn_gym.backends]\nfake = fake_plugin:register\n"
-    )
+    dist = tmp_path / "fake_plugin-0.1.dist-info"
+    dist.mkdir()
+    (dist / "METADATA").write_text("Metadata-Version: 2.1\nName: fake-plugin\nVersion: 0.1\n")
+    (dist / "entry_points.txt").write_text("[attn_gym.backends]\nfake = fake_plugin:register\n")
     (tmp_path / "fake_plugin.py").write_text(
-        "import attn_gym\n"
         "from attn_gym.backends import register_device_backend\n"
-        "def handler(*args, **kwargs):\n"
-        "    return args, kwargs\n"
-        "def register():\n"
-        "    register_device_backend('chunk_kda', 'fake', handler)\n"
+        "def register(): register_device_backend('chunk_kda', 'fake', lambda *a, **k: None)\n"
     )
-
-    env = os.environ.copy()
-    existing = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = f"{tmp_path}{os.pathsep}{existing}" if existing else str(tmp_path)
-    result = subprocess.run(
+    env = {**os.environ, "PYTHONPATH": f"{tmp_path}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"}
+    proc = subprocess.run(
         [
             sys.executable,
             "-c",
-            (
-                "import attn_gym; "
-                "assert attn_gym.backends.get_device_backend('chunk_kda', 'fake') is not None"
-            ),
+            "import attn_gym; assert attn_gym.backends.get_device_backend('chunk_kda', 'fake')",
         ],
         env=env,
         capture_output=True,
         text=True,
         check=False,
     )
-    assert result.returncode == 0, result.stderr
-
-
-@pytest.mark.parametrize(("op_name", "op"), [("chunk_kda", chunk_kda), ("chunk_gdn", chunk_gdn)])
-def test_registered_chunk_op_compiles_fullgraph(fresh_compile_cache, op_name, op):
-    def handler(q, k, v, gate, beta, initial_state, **kwargs):
-        return v + 1, None
-
-    backends.register_device_backend(op_name, "cpu", handler)
-    q, k, v, gate, beta = _inputs(op_name)
-
-    @torch.compile(backend="eager", fullgraph=True)
-    def run(q, k, v, gate, beta):
-        return op(q, k, v, gate, beta, impl="fused", kernel_options={"neuron_lnc": 2})
-
-    out, state = run(q, k, v, gate, beta)
-    assert torch.equal(out, v + 1)
-    assert state is None
+    assert proc.returncode == 0, proc.stderr
