@@ -37,15 +37,24 @@ from attn_gym._backends.cute.utils import (
 from attn_gym._backends.tune import tune
 from attn_gym._cu_seqlens import validate_packed_offsets
 from attn_gym.linear.short_conv import ops as short_conv_ops
-from attn_gym.linear.short_conv._common import ShortConvConfig
+from attn_gym.linear.short_conv._common import ShortConvConfig, ShortConvKernel
 from attn_gym.linear.short_conv.activations import Activation, resolve_activation
 from attn_gym.linear.short_conv.backward import (
+    CausalConv1dSiluInitialStateGradient,
+    CausalConv1dSiluInputGradient,
+    CausalConv1dSiluInputGradientTma,
+    CausalConv1dSiluWeightGradientPartials,
+    CausalConv1dSiluWeightGradientPartialsTma,
     ShortConvTmaKernel,
     _compile_initial_state_gradient,
     _compile_input_gradient,
     _compile_weight_gradient,
 )
 from attn_gym.linear.short_conv.forward import (
+    CausalConv1dPagedForward,
+    CausalConv1dPagedStateUpdate,
+    CausalConv1dSiluDecode,
+    CausalConv1dSiluForward,
     _compile_decode,
     _compile_forward,
     _compile_paged_forward,
@@ -53,7 +62,7 @@ from attn_gym.linear.short_conv.forward import (
 )
 from attn_gym.types import KernelOptionSpec, validate_kernel_options
 from attn_gym.utils import cdiv
-from attn_gym.warpdrive.scheduling import OneShot
+from attn_gym.warpdrive.scheduling import INT32_MAX, OneShot
 
 SHORT_CONV_DTYPES = {
     dtype: cute_dtype(dtype) for dtype in (torch.float16, torch.bfloat16, torch.float32)
@@ -173,6 +182,27 @@ def _sequence_grid(sequences: int) -> str:
     # Only the sequence count can pass a grid limit: grid.x fits any channel-block count, and
     # the rows are bounded by the unrolled width.
     return OneShot.grid_for((1, 1, sequences))
+
+
+def _time_grid(
+    rows: int, packed: bool, tokens: int, channels: int, config: ShortConvConfig
+) -> str:
+    """Pick the static grid of NOTE [Long-sequence launch grids] for one time-tiled launch over
+    ``rows`` dense batch rows (one packed row), or raise when no grid can launch the space."""
+    space = (
+        cdiv(tokens, config.times_per_block),
+        cdiv(channels, config.threads * config.channels_per_thread),
+        1 if packed else rows,
+    )
+    ctas = space[0] * space[1] * space[2]
+    # The launch bounds every stream's item count by Int32 (BoundWork.grid).
+    if ctas > INT32_MAX:
+        raise ValueError(
+            f"{space[2]} rows x {space[0]} time tiles x {space[1]} channel blocks are {ctas} "
+            f"short-convolution CTAs, more than one launch can index ({INT32_MAX}); split the "
+            "batch or the sequence"
+        )
+    return OneShot.grid_for(space)
 
 
 def _supports_tma(
@@ -368,9 +398,9 @@ def _full_time_tiles(tokens: int, config: ShortConvConfig, *, packed: bool) -> b
 
 
 class _KernelCall(NamedTuple):
-    """Static compile arguments and matching runtime operands for one training launch."""
+    """The kernel of one training launch and its matching runtime operands."""
 
-    static: tuple
+    kernel: ShortConvKernel
     operands: tuple
 
 
@@ -394,28 +424,31 @@ class _TrainingProblem:
         self.activation = activation
 
     def _static(self, config: ShortConvConfig, alignment: int) -> tuple:
+        """The constructor arguments every training kernel shares."""
         return (
             self.x.shape[2],
             self.weight.shape[1],
-            SHORT_CONV_DTYPES[self.x.dtype],
             config,
+            SHORT_CONV_DTYPES[self.x.dtype],
             alignment,
+            self.activation,
             self.offsets is not None,
             self.state is not None,
-            self.activation,
         )
+
+    def grid(self, config: ShortConvConfig) -> str:
+        x = self.x
+        return _time_grid(x.shape[0], self.offsets is not None, x.shape[1], x.shape[2], config)
 
     def forward(self, config: ShortConvConfig, output: torch.Tensor) -> _KernelCall:
         tokens = self.x.shape[1]
-        static = self._static(config, _input_alignment(self.x, config))
-        return _KernelCall(
-            (
-                *static,
-                _needs_int64(self.x, self.weight, output, self.state),
-                _full_time_tiles(tokens, config, packed=self.offsets is not None),
-            ),
-            (self.x, self.weight, output, self.offsets, self.state, tokens),
+        kernel = CausalConv1dSiluForward.get_or_build(
+            *self._static(config, _input_alignment(self.x, config)),
+            _needs_int64(self.x, self.weight, output, self.state),
+            _full_time_tiles(tokens, config, packed=self.offsets is not None),
+            self.grid(config),
         )
+        return _KernelCall(kernel, (self.x, self.weight, output, self.offsets, self.state, tokens))
 
     def input_gradient(
         self,
@@ -448,15 +481,17 @@ class _TrainingProblem:
                     f"{TMA_ALIGNMENT_BYTES}-byte aligned"
                 )
             workers = _persistent_tma_dx_workers(x.shape[2], config, x.device)
-        return _KernelCall(
-            (
-                *self._static(config, alignment),
-                use_tma,
-                workers,
-                _needs_int64(x, self.weight, dy, dx, self.state),
-            ),
-            (x, self.weight, dy, dx, self.offsets, self.state, x.shape[1]),
+        static = (
+            *self._static(config, alignment),
+            _needs_int64(x, self.weight, dy, dx, self.state),
+            self.grid(config),
         )
+        kernel = (
+            CausalConv1dSiluInputGradientTma.get_or_build(*static, workers)
+            if use_tma
+            else CausalConv1dSiluInputGradient.get_or_build(*static)
+        )
+        return _KernelCall(kernel, (x, self.weight, dy, dx, self.offsets, self.state, x.shape[1]))
 
     def weight_gradient(
         self, config: ShortConvConfig, dy: torch.Tensor, partials: torch.Tensor
@@ -475,13 +510,18 @@ class _TrainingProblem:
             self.weight.shape[1],
             get_device_properties(x.device).major,
         )
+        kernel_type = (
+            CausalConv1dSiluWeightGradientPartialsTma
+            if use_tma
+            else CausalConv1dSiluWeightGradientPartials
+        )
+        kernel = kernel_type.get_or_build(
+            *self._static(config, alignment),
+            _needs_int64(x, self.weight, dy, partials, self.state),
+            self.grid(config),
+        )
         return _KernelCall(
-            (
-                *self._static(config, alignment),
-                use_tma,
-                _needs_int64(x, self.weight, dy, partials, self.state),
-            ),
-            (x, self.weight, dy, partials, self.offsets, self.state, x.shape[1]),
+            kernel, (x, self.weight, dy, partials, self.offsets, self.state, x.shape[1])
         )
 
     def partials(self, config: ShortConvConfig) -> torch.Tensor:
@@ -506,7 +546,7 @@ def _launch_forward(
     )
     output = x.new_empty(x.shape)
     call = problem.forward(config, output.flatten(0, 1))
-    _compile_forward(*call.static)(*call.operands)
+    _compile_forward(call.kernel)(*call.operands)
     return output
 
 
@@ -532,28 +572,28 @@ def _launch_backward(
     dx = problem.input_gradient(
         input_config, dy, grad_x.flatten(0, 1), persistent=persistent_tma_input_gradient
     )
-    _compile_input_gradient(*dx.static)(*dx.operands)
+    _compile_input_gradient(dx.kernel)(*dx.operands)
     partials = problem.partials(weight_config)
     dw = problem.weight_gradient(weight_config, dy, partials)
-    _compile_weight_gradient(*dw.static)(*dw.operands)
+    _compile_weight_gradient(dw.kernel)(*dw.operands)
     grad_initial_state = None
     if initial_state is not None and compute_initial_state_grad:
         if weight.shape[1] == 1:
             grad_initial_state = torch.zeros_like(initial_state)
         else:
             grad_initial_state = torch.empty_like(initial_state)
-            _compile_initial_state_gradient(
+            kernel = CausalConv1dSiluInitialStateGradient.get_or_build(
                 x.shape[2],
                 weight.shape[1],
+                ShortConvConfig(input_config.threads, input_config.channels_per_thread, 1),
                 SHORT_CONV_DTYPES[x.dtype],
-                input_config.threads,
-                input_config.channels_per_thread,
                 _input_alignment(x, input_config),
-                cu_seqlens is not None,
                 problem.activation,
+                cu_seqlens is not None,
                 _sequence_grid(initial_state.shape[0]),
                 _needs_int64(x, problem.weight, dy, problem.state, grad_initial_state),
-            )(
+            )
+            _compile_initial_state_gradient(kernel)(
                 x,
                 problem.weight,
                 problem.state,
@@ -708,7 +748,7 @@ def tune_causal_conv1d(
             configs,
             compile_fn,
             lambda kernel, config: kernel(*calls[config].operands),
-            compile_call=lambda config: calls[config].static,
+            compile_call=lambda config: (calls[config].kernel,),
             parallel_compile=parallel_compile,
         )
 
@@ -757,19 +797,19 @@ def _launch_decode(
     width = weight.shape[1]
     dtype = SHORT_CONV_DTYPES[x.dtype]
     output = x.new_empty(x.shape)
-    compiled = _compile_decode(
+    kernel = CausalConv1dSiluDecode.get_or_build(
         channels,
         width,
-        dtype,
         # Decode has no time tile, so the caller's tile size stays out of the compile key.
         ShortConvConfig(config.threads, config.channels_per_thread, 1),
+        dtype,
         _input_alignment(x, config),
-        state_indices is not None,
         resolved_activation,
+        state_indices is not None,
         _sequence_grid(x.shape[0]),
         has_initial_state is not None,
     )
-    compiled(x, weight, output, state, state_indices, has_initial_state)
+    _compile_decode(kernel)(x, weight, output, state, state_indices, has_initial_state)
     return output
 
 
@@ -797,17 +837,19 @@ def _launch_paged_forward(
     use_int64_offsets = _needs_int64(x, output)
     # Both kernels share channel ownership, so they read x through one signature.
     input_alignment = _input_alignment(x, config)
-    _compile_paged_forward(
+    forward_kernel = CausalConv1dPagedForward.get_or_build(
         channels,
         width,
-        dtype,
         config,
+        dtype,
         input_alignment,
+        resolved_activation,
         packed,
         has_initial_state is not None,
-        resolved_activation,
         use_int64_offsets,
-    )(
+        _time_grid(state_indices.shape[0], packed, tokens, channels, config),
+    )
+    _compile_paged_forward(forward_kernel)(
         x,
         weight,
         output.view(batches * tokens, channels),
@@ -817,17 +859,18 @@ def _launch_paged_forward(
         has_initial_state,
         tokens,
     )
-    _compile_paged_state_update(
+    state_kernel = CausalConv1dPagedStateUpdate.get_or_build(
         channels,
         width,
-        dtype,
         ShortConvConfig(config.threads, config.channels_per_thread, 1),
+        dtype,
         input_alignment,
         packed,
         has_initial_state is not None,
         _sequence_grid(state_indices.shape[0]),
         use_int64_offsets,
-    )(
+    )
+    _compile_paged_state_update(state_kernel)(
         x,
         state,
         state_indices,

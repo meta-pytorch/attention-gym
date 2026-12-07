@@ -4,7 +4,6 @@ import functools
 import math
 import sys
 from dataclasses import astuple
-from inspect import signature
 from itertools import pairwise
 from types import FunctionType
 
@@ -15,7 +14,7 @@ import torch.nn.functional as F
 pytest.importorskip("cutlass")
 
 import attn_gym.linear.short_conv.cute as cute_backend
-from attn_gym.linear.short_conv import activations, backward, forward
+from attn_gym.linear.short_conv import activations, backward
 from attn_gym.linear.short_conv.cute import (
     ShortConvConfig,
     ShortConvDecodeKernelOptions,
@@ -122,7 +121,20 @@ def test_short_conv_forced_int64_matches_default(monkeypatch, packed, channels):
 
     baseline = run()
     monkeypatch.setattr(cute_backend, "requires_int64_abi", lambda *tensors: True)
+    widened = []
+    for compile_fn in (
+        cute_backend._compile_forward,
+        cute_backend._compile_input_gradient,
+        cute_backend._compile_weight_gradient,
+    ):
+
+        def record(op, _compile_fn=compile_fn):
+            widened.append(op.use_int64_offsets)
+            return _compile_fn(op)
+
+        monkeypatch.setattr(cute_backend, compile_fn.__name__, record)
     forced = run()
+    assert len(widened) == 3 and all(widened), widened
     for expected, actual in zip(baseline, forced, strict=True):
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
@@ -222,13 +234,12 @@ def _record_input_launches(monkeypatch, *compile_fns):
     for compile_fn in compile_fns:
 
         @functools.wraps(compile_fn)
-        def compile_and_record(*args, _compile_fn=compile_fn, **kwargs):
-            compiled = _compile_fn(*args, **kwargs)
-            arguments = signature(_compile_fn.__wrapped__).bind(*args, **kwargs).arguments
+        def compile_and_record(op, _compile_fn=compile_fn):
+            compiled = _compile_fn(op)
 
             def launch(x, *launch_args):
                 launches[_compile_fn.__name__].append(
-                    (arguments["input_alignment"], x.data_ptr(), x.stride())
+                    (op.input_alignment, x.data_ptr(), x.stride())
                 )
                 return compiled(x, *launch_args)
 
@@ -418,6 +429,47 @@ def test_short_conv_supports_more_than_65535_time_tiles():
     _assert_grad_match(actual, expected, (x, weight), grad_output, weight_atol=2e-1)
 
 
+def test_short_conv_time_grid_folds_a_batch_past_grid_z():
+    """A dense batch past grid.z's 65535 rows takes the folded grid; a space past what one launch
+    can index as one Int32 raises on the host instead of failing the launch."""
+    config = ShortConvConfig(32, 1, 1)
+    assert cute_backend._time_grid(65_535, False, 3, 4, config) == "3d"
+    assert cute_backend._time_grid(65_536, False, 3, 4, config) == "2d"
+    assert cute_backend._time_grid(70_000, True, 3, 4, config) == "3d"  # packed: one row
+    assert cute_backend._time_grid(32_767, False, 65_536, 4, config) == "3d"  # 2**31 - 2**16
+    for rows, tokens in ((32_768, 65_536), (70_000, 40_000)):  # 2**31 CTAs and more
+        with pytest.raises(ValueError, match="split the batch"):
+            cute_backend._time_grid(rows, False, tokens, 4, config)
+
+
+@pytest.mark.parametrize("channels", [4, 512], ids=["portable", "staged"])
+def test_short_conv_folded_batch_grid_matches_pytorch(monkeypatch, channels):
+    """The folded grid a batch past 65535 rows launches, forced on a small batch: forward,
+    both gradients (TMA-staged at 512 channels on SM90+) and the paged prefill."""
+    monkeypatch.setattr(cute_backend, "_time_grid", lambda *args: "2d")
+    torch.manual_seed(0)
+    batch, tokens = 5, 37
+    x, weight = _inputs(tokens=tokens, channels=channels, width=4, batch=batch)
+    config = ShortConvConfig(32, 1, 1)
+    kernel_options = (
+        ShortConvTunedConfig(config, config, config).kernel_options() if channels == 4 else None
+    )
+    actual = causal_conv1d(x, weight, activation="silu", kernel_options=kernel_options)
+    expected = _reference(x, weight)
+    torch.testing.assert_close(actual, expected, rtol=3e-2, atol=3e-2)
+    _assert_grad_match(actual, expected, (x, weight), torch.randn_like(x))
+
+    with torch.no_grad():
+        state = torch.randn(batch + 1, 3, channels, device="cuda", dtype=x.dtype)
+        # Slot 0 is the null slot; reversed slots make the batch row and slot disagree.
+        slots = torch.arange(1, batch + 1, device="cuda", dtype=torch.int32).flip(0)
+        history = state[slots.long()]
+        out = paged_causal_conv1d(x, weight, state, slots, activation="silu")
+        torch.testing.assert_close(out, _reference(x, weight, history), rtol=3e-2, atol=3e-2)
+        advanced = torch.cat((history, x), dim=1)[:, -3:]
+        assert torch.equal(state[slots.long()], advanced)
+
+
 @pytest.mark.parametrize(
     ("width", "batch", "tokens", "activation", "kernel_options"),
     [
@@ -519,7 +571,10 @@ def test_short_conv_tma_rejects_partial_channel_tiles():
             4,
             config,
             cute_backend.SHORT_CONV_DTYPES[torch.bfloat16],
-            activations._silu_derivative,
+            cute_backend.TMA_ALIGNMENT_BYTES,
+            activations.resolve_activation("silu"),
+            packed=True,
+            has_initial_state=False,
         )
 
 
@@ -1108,14 +1163,12 @@ def test_short_conv_tuning_selects_target_gradient_implementation(monkeypatch, d
 
     def fake_tune(configs, compile_fn, launch, *, compile_call, parallel_compile):
         config = next(iter(configs))
-        operations[compile_fn] = compile_fn.__wrapped__(*compile_call(config))
+        (operations[compile_fn],) = compile_call(config)
         return config
 
     monkeypatch.setattr(
         cute_backend, "get_device_properties", lambda device: SimpleNamespace(major=major)
     )
-    for module in (forward, backward):
-        monkeypatch.setattr(module, "compile_tvm_ffi", lambda op, *args: op)
     monkeypatch.setattr(cute_backend, "tune", fake_tune)
     x, weight = _inputs(channels=512, width=4, dtype=dtype)
     defaults = ShortConvTunedConfig.default(dtype, packed=True)
@@ -2942,12 +2995,12 @@ def test_short_conv_training_reuses_jit_cache(
         compile_functions.append(cute_backend._compile_initial_state_gradient)
     for compile_fn in compile_functions:
         compile_fn.cache_clear()
-    static_arguments = {}
+    kernels = {}
     for compile_fn in compile_functions[1:3]:
 
-        def record(*args, _compile_fn=compile_fn, **kwargs):
-            static_arguments[_compile_fn] = (args, kwargs)
-            return _compile_fn(*args, **kwargs)
+        def record(op, _compile_fn=compile_fn):
+            kernels[_compile_fn] = op
+            return _compile_fn(op)
 
         monkeypatch.setattr(cute_backend, compile_fn.__name__, record)
     cases = (
@@ -2995,14 +3048,7 @@ def test_short_conv_training_reuses_jit_cache(
         _assert_training_reference(actual, gradients, x, weight, initial, incoming, boundaries)
         for compile_fn in compile_functions:
             _assert_specializations(compile_fn, calls=call + 1, specializations=1)
-    # The kernels may come from the disk cache: rebuild the operations from the recorded keys.
-    monkeypatch.setattr(backward, "compile_tvm_ffi", lambda operation, *_, **__: operation)
-
-    def build_operation(compile_fn):
-        args, kwargs = static_arguments[compile_fn]
-        return compile_fn.__wrapped__(*args, **kwargs)
-
-    dx, dw = map(build_operation, compile_functions[1:3])
+    dx, dw = (kernels[compile_fn] for compile_fn in compile_functions[1:3])
     assert isinstance(dx, backward.CausalConv1dSiluInputGradientTma) == (route != "portable")
     assert isinstance(dw, backward.CausalConv1dSiluWeightGradientPartialsTma) == (
         route != "portable"

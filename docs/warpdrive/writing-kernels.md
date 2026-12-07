@@ -228,7 +228,7 @@ class Walk(WarpSpecialized):
     @cute.kernel
     def kernel(self, ..., bound):
         self.begin_roles(work=bound, layouts={"M": cute.make_layout((self.k * self.k, self.stages))})
-        self.run_roles(WalkParams(..., sM=self.buffer("M")))
+        self.run_roles(WalkParams(..., sM=self.buffer("M")), entry_sync=False)
 ```
 
 - **One role, all warps.** `@role(warps=range(n))`, or set `self.roles` in the constructor when
@@ -244,7 +244,14 @@ class Walk(WarpSpecialized):
 - **Raw operations stay raw.** Unsupported copies, math and synchronization run unchanged inside
   the role; wrapping them proves nothing about their lifetimes.
 - **Launch.** `self.launch_config(bound)` gives grid and block; pass `use_pdl=True` to `.launch(...)`
-  when the kernel is a dependent launch. `run_roles` adds one CTA barrier at entry.
+  when the kernel is a dependent launch.
+- **Opt out of the entry sync.** `run_roles` fences barrier initialization and syncs the CTA
+  before dispatch. Pass `entry_sync=False` when the kernel body, before or after
+  `begin_roles`, accesses no memory that another thread's role accesses with a conflicting
+  write (an SMEM or global initialization the role reads would); the layer still syncs when
+  it initializes mbarriers (channels, turnstiles, `Barriers`), allocates TMEM or runs a
+  cluster. One role over every warp also dispatches without a warp test, so a kernel like
+  this one runs only its role's code.
 
 Check the port as any other: bitwise against the raw kernel where the math is unchanged, and
 matched before/after timing.
