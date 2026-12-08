@@ -6,9 +6,12 @@ from __future__ import annotations
 
 import torch
 
-from attn_gym._backends.arch import SM100_KERNELS_REQUIREMENT, runs_sm100_kernels
+from attn_gym._backends.arch import (
+    SM100_KERNELS_REQUIREMENT,
+    device_runs_sm100_kernels,
+)
 from attn_gym._backends.cute import tensor_supports_contiguous_dim, tensor_supports_tma
-from attn_gym._backends.cute.utils import get_device_properties
+from attn_gym._cu_seqlens import validate_packed_offsets
 from attn_gym.linear._delta_rule.paged_state import PagedState
 from attn_gym.linear._delta_rule.validation import resolve_scale
 from attn_gym.linear._delta_rule.warpdrive.drivers.gdn import gdn_forward
@@ -21,8 +24,7 @@ def validate_available(q: torch.Tensor) -> None:
     """Validate the scalar-GDN device contract without launching work."""
     if not q.is_cuda:
         raise ValueError("the warpdrive GDN backend requires CUDA tensors")
-    properties = get_device_properties(q.device)
-    if not runs_sm100_kernels((properties.major, properties.minor)):
+    if not device_runs_sm100_kernels(q.device):
         raise ValueError(f"the warpdrive GDN backend requires {SM100_KERNELS_REQUIREMENT}")
 
 
@@ -83,16 +85,7 @@ def run_forward_on_current_device(
         not tensor_supports_contiguous_dim(tensor, alignment_bytes=4) for tensor in (gate, beta)
     ):
         raise TypeError("gate and beta require a contiguous, element-aligned head mode")
-    if (
-        cu_seqlens.ndim != 1
-        or cu_seqlens.shape[0] < 2
-        or cu_seqlens.dtype != torch.int32
-        or not cu_seqlens.is_contiguous()
-        or not cu_seqlens.is_cuda
-        or cu_seqlens.device != q.device
-        or cu_seqlens.data_ptr() % 8
-    ):
-        raise TypeError("cu_seqlens must be aligned contiguous int32 on q.device")
+    validate_packed_offsets(cu_seqlens, q.device, alignment_bytes=8)
 
     num_sequences = cu_seqlens.shape[0] - 1
     if paged_state is not None:

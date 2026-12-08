@@ -36,7 +36,8 @@ from cuda.bindings import driver as cuda
 from cutlass import Float32, Int32, cute
 from cutlass.cute.nvgpu import OperandMajorMode, cpasync, tcgen05
 
-from attn_gym._backends.cute import TMA_ALIGNMENT_BYTES, get_device_properties
+from attn_gym._backends.arch import get_device_properties
+from attn_gym._backends.cute import TMA_ALIGNMENT_BYTES
 from attn_gym._backends.cute import utils as cute_utils
 from attn_gym.utils import cdiv
 from attn_gym.warpdrive import (
@@ -67,7 +68,6 @@ from .cute_kernel_base import IndexerScoreKernelBase
 
 _TILE_CANDIDATES = 128  # M128: one candidate per thread in the four-warp TMEM epilogue.
 _HEAD_TILE = 16  # the smallest UMMA N for M128
-_IO_DTYPES = {torch.bfloat16: "bfloat16", torch.float16: "float16"}
 
 
 @dataclass(frozen=True)
@@ -135,7 +135,7 @@ class PagedWarpdriveScore(IndexerScoreKernelBase):
 
     def __init__(
         self,
-        dtype: str,
+        dtype: torch.dtype | str,
         head_dim: int,
         page_size: int,
         explicit_positions: bool,
@@ -145,7 +145,9 @@ class PagedWarpdriveScore(IndexerScoreKernelBase):
             raise ValueError("PagedWarpdriveScore requires D divisible by 64")
         if page_size not in (32, 64, 128):
             raise ValueError("PagedWarpdriveScore requires page_size 32, 64 or 128")
-        self.dtype = cutlass.BFloat16 if dtype == "bfloat16" else cutlass.Float16
+        self.dtype = cute_utils.cute_dtype(dtype).cute_type
+        if self.dtype not in (cutlass.BFloat16, cutlass.Float16):
+            raise ValueError(f"PagedWarpdriveScore requires BF16 or FP16, got {dtype}")
         self.head_dim = head_dim
         self.page_size = page_size
         self.explicit_positions = explicit_positions
@@ -677,7 +679,7 @@ def get_paged_score_runner(
         bounds,
     )
     operation = PagedWarpdriveScore.get_or_build(
-        _IO_DTYPES[query.dtype],
+        query.dtype,
         head_dim,
         key_cache.shape[1],
         query_positions is not None,

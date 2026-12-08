@@ -31,12 +31,16 @@ from collections import deque
 from dataclasses import dataclass, field
 from functools import cache, cached_property
 from itertools import combinations
+from typing import TYPE_CHECKING
 
 from cutlass import cute
 
 from attn_gym.warpdrive import fences
 from attn_gym.warpdrive.protocol import PTX, Event, ProtocolError, current_trace, fence_skip
 from attn_gym.warpdrive.thread_sync import after_sync, before_sync
+
+if TYPE_CHECKING:
+    from attn_gym.warpdrive.kernel import WarpSpecialized
 
 MODES = ("warn", "strict", "off")
 
@@ -207,6 +211,7 @@ class RoleEvents:
 
 @dataclass
 class Access:
+    _kernel: WarpSpecialized = field(repr=False, compare=False)
     role: RoleEvents
     index: int  # event index in role.events
     storage: tuple[str, str]  # ("tmem" | "smem", name)
@@ -214,16 +219,26 @@ class Access:
     read: bool
     write: bool
     agent: str
-    parts: list  # [(warp | None, lanes | None, span)]
-    handles: tuple  # open HandleRecords
+    open_handles: tuple
     site: str
     handle: object = None  # owns the SMEM stage view
 
+    @cached_property
+    def parts(self) -> list:
+        """The footprint as ``(warp, lanes, span)`` parts."""
+        return _parts(self._kernel, self.role.events[self.index], self.role)
+
+    @property
+    def owning_handles(self) -> tuple:
+        """A SMEM stage view uses its own handle; TMEM uses every open handle."""
+        return self.open_handles if self.handle is None else (self.handle,)
+
     @classmethod
-    def from_event(cls, kernel, role: RoleEvents, index: int) -> Access:
+    def from_event(cls, kernel: WarpSpecialized, role: RoleEvents, index: int) -> Access:
         ev = role.events[index]
         d = ev.data
         return cls(
+            kernel,
             role,
             index,
             d["storage"],
@@ -231,7 +246,6 @@ class Access:
             d["read"],
             d["write"],
             d["agent"],
-            _parts(kernel, ev, role),
             ev.open,
             ev.site,
             d.get("handle"),
@@ -241,6 +255,50 @@ class Access:
         mode = "read/write" if self.read and self.write else "write" if self.write else "read"
         slot = "" if self.slot is None else f"[{self.slot}]"
         return f"{self.role.name} {mode} {self.storage[1]}{slot} by {self.agent} @ {self.site}"
+
+
+class AccessView:
+    """One finished trace's accesses in role and event order, with footprints built on demand."""
+
+    def __init__(self, kernel: WarpSpecialized, roles: list[RoleEvents]):
+        self.kernel = kernel
+        self.roles = roles
+
+    @cached_property
+    def declared_pairs(self) -> list[tuple[str, tuple[str, str]]]:
+        return declared_pairs(self.kernel)
+
+    @cached_property
+    def _accesses(self) -> list[Access]:
+        return [
+            Access.from_event(self.kernel, role, i)
+            for role in self.roles
+            for i, ev in enumerate(role.events)
+            if ev.kind == "access"
+        ]
+
+    @cached_property
+    def _fence_sides(self) -> dict[tuple[int, bool], list[Access]]:
+        out: dict[tuple[int, bool], list[Access]] = {}
+        for access in self._accesses:
+            if access.role.events[access.index].opted_out:
+                continue
+            for side in {(id(h.chan), h.producer) for h in access.owning_handles}:
+                out.setdefault(side, []).append(access)
+        return out
+
+    def all_accesses(self) -> list[Access]:
+        return self._with_footprints(self._accesses)
+
+    def for_fence_side(self, chan, producer: bool) -> list[Access]:
+        return self._with_footprints(self._fence_sides.get((id(chan), producer), []))
+
+    @staticmethod
+    def _with_footprints(accesses: list[Access]) -> list[Access]:
+        # An out-of-bounds footprint is an error even if no other access touches the region.
+        for access in accesses:
+            _ = access.parts
+        return accesses
 
 
 @dataclass
@@ -321,7 +379,7 @@ def declared_pairs(kernel) -> list[tuple[str, tuple[str, str]]]:
             xs, ys = spans[: x.slots], spans[x.slots :]
             if any(_overlap(p, q) for p in xs for q in ys):
                 pairs.append(("tmem", (y.name, x.name)))
-    for (xn, x), (yn, y) in combinations(kernel._ws_smem.items(), 2):
+    for (xn, x), (yn, y) in combinations(kernel._ws_results.smem.items(), 2):
         if x.buffer.root is y.buffer.root and _overlap(
             range(x.nbytes) if x.nbytes is not None else None,
             range(y.nbytes) if y.nbytes is not None else None,
@@ -364,7 +422,7 @@ def _parts(kernel, ev, role: RoleEvents) -> list:
                 )
             parts.append((w, lanes, range(base + cols.start, base + cols.stop)))
         return parts
-    res = kernel._ws_smem[name]
+    res = kernel._ws_results.smem[name]
     rec = ev.data.get("handle")
     slot = ev.data["slot"]
     if slot is None and rec is not None:
@@ -657,7 +715,7 @@ def _handoff_handles(acc: Access) -> list:
     # _Graph._link uses guessed edges instead.
     return [
         h
-        for h in acc.handles
+        for h in acc.owning_handles
         if not h.chan.internal and not h.chan.rotates and (h.chan.fixed or h.chan.n == 1)
     ]
 
@@ -1232,7 +1290,8 @@ def _same_role(graph: _Graph, a: Access, b: Access, warp_pairs) -> Finding | Non
 
 
 def _stage_alignment(kernel, x: str, y: str) -> Finding | str | None:
-    rx, ry = kernel._ws_smem[x], kernel._ws_smem[y]
+    smem = kernel._ws_results.smem
+    rx, ry = smem[x], smem[y]
     for chan in set(rx.channels) & set(ry.channels):
         if rx.stage_span(0) is None or ry.stage_span(0) is None:
             return f"channel {chan}: stage spans of {x} and {y} are not static and disjoint"
@@ -1247,13 +1306,13 @@ def _stage_alignment(kernel, x: str, y: str) -> Finding | str | None:
     return None
 
 
-def check(kernel, roles: list[RoleEvents]) -> AliasReport:
+def check(view: AccessView) -> AliasReport:
     """Run the diagnostic over the roles traced in one compile."""
+    kernel, roles = view.kernel, view.roles
     results = []
-    pairs = declared_pairs(kernel)
+    pairs = view.declared_pairs
     if not pairs:
         return AliasReport(results)
-    accesses: list[Access] = []
     raw_epochs: dict[str, str] = {}
     for role in roles:
         # Any participant can redirect a counted arrival, even for two untouched ends.
@@ -1262,9 +1321,7 @@ def check(kernel, roles: list[RoleEvents]) -> AliasReport:
             chan = kernel._ws_chans[name]
             if not (chan.named and chan.fixed):
                 raw_epochs.setdefault(name, f"{name}: {role.name} reads or assigns end.state")
-        for i, ev in enumerate(role.events):
-            if ev.kind == "access":
-                accesses.append(Access.from_event(kernel, role, i))
+    accesses = view.all_accesses()
     streams = getattr(kernel, "_ws_streams", {})
     items = 2 if any(st.schedule.persistent for st in streams.values()) else 1
 

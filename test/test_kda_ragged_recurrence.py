@@ -11,7 +11,6 @@ from attn_gym.linear._delta_rule.triton.chunk_scheduler import (
     ScheduleRequest,
     prepare_ragged_chunk_metadata,
 )
-from attn_gym.linear.kda.fwd.triton import chunk_delta_h
 from attn_gym.linear.kda.fwd.triton.chunk_delta_h import (
     _delta_h_launch,
     _persistent_sequence_workers,
@@ -42,6 +41,16 @@ def _run(
         initial_state,
         metadata=metadata,
     )
+
+
+def test_standalone_paged_recurrence_rejects_invalid_pool_layout():
+    k = torch.empty(1, 64, 1, 128, device="cuda", dtype=torch.bfloat16)
+    pool = torch.empty(2, 1, 128, 128, device="cuda").transpose(-1, -2)
+    route = torch.ones(1, device="cuda", dtype=torch.int32)
+    with pytest.raises(TypeError, match="contiguous within each"):
+        chunk_gated_delta_rule_fwd_h(
+            k, k, k, k, pool, state_indices=route, output_final_state=False
+        )
 
 
 def test_ragged_recurrence_matches_independent_sequences():
@@ -186,7 +195,7 @@ def test_ragged_recurrence_persistent_int64_matches_default(monkeypatch):
     inputs, metadata, _ = _persistent_overflow_case(torch.bfloat16)
 
     expected = _run_persistent_overflow_case(inputs, metadata, ScheduleRequest.PERSISTENT)
-    monkeypatch.setattr(chunk_delta_h, "requires_int64_offsets", lambda *_tensors: True)
+    monkeypatch.setattr("attn_gym._backends.triton.utils.force_int64_offsets", True)
     actual = _run_persistent_overflow_case(inputs, metadata, ScheduleRequest.PERSISTENT)
     active_chunks = metadata.chunk_offsets[-1].item()
     torch.testing.assert_close(

@@ -13,22 +13,24 @@ from dataclasses import replace
 
 import torch
 
+from attn_gym._backends.cute.utils import align_tensor_base
+from attn_gym._cu_seqlens import validate_packed_offsets
 from attn_gym.linear._delta_rule.triton.group_sum import group_sum
 from attn_gym.linear.types import StateCheckpoints
 
-from .. import gdn_bprop, gdn_prefill, gdn_tinv
+from .. import gdn_bprop
 from ..bundles.gdn_chain_backward import build_chain_backward, run_chain_backward
 from ..bundles.gdn_chain_forward import build_chain_forward, run_chain_forward
 from ..bundles.gdn_warmup_backward import build_warmup_backward, run_warmup_backward
 from ..bundles.gdn_warmup_forward import build_warmup_forward, run_warmup_forward
+from ..common import GDN_B_T, chunk_series_rows
 from ..contract import STATE_DTYPES, validate_state_series
 from ..piece_chain import chain_rows_per_cta
-from ..work_tables import WORK_ITEM_FIELDS
 from .plan import BackwardPlan as _BackwardPlan
-from .plan import ChainCost, aligned, chain_buffers, int32, split_scratch, tma_slots
+from .plan import ChainCost, chain_buffers, int32, split_scratch, tma_slots, work_item_table
 from .plan import ForwardPlan as _ForwardPlan
 
-B_T = gdn_prefill.B_T
+B_T = GDN_B_T
 # See NOTE [Chain plan cost] in plan.py; keyed by head dimension. With 48 heads (three pieces on a
 # full grid) the D=128 forward chain beats the d_v split only past ~5-6k tokens per piece; on GB200
 # it lost at 1x16384 (393 vs 370 us) and won at 1x40960 (848 vs 901 us). D=64 has no d_v split
@@ -42,8 +44,6 @@ CHAIN_COST_BWD = {
     64: ChainCost(piece=0.125, overhead_tokens=576),
     128: ChainCost(piece=1.0, overhead_tokens=512),
 }
-# Natural-log gate with no in-kernel gate or beta activation.
-_GATE_FLAGS = {"log_gate": True}
 
 
 def _work_count(device) -> torch.Tensor:
@@ -90,13 +90,13 @@ def gdn_forward(
 
     ``state_indices`` switches to paged state: ``initial_state`` is a ``[slots, HO, V, K]`` pool
     that sequence ``b`` reads from and writes back to slot ``state_indices[b]`` in place (see
-    ``gdn_prefill.resolve_paged_state`` for the null, fresh and resumed route rules and
+    ``common.resolve_paged_state`` for the null, fresh and resumed route rules and
     the optional uint8 ``has_initial_state`` mask); the call returns no separate final state.
     Paged calls run the uncut or d_v-split table, never the chain or the approximate split.
     """
     # The kernels never differentiate.
     q, k, v, gate, beta, cu_seqlens = (
-        aligned(t.detach()) for t in (q, k, v, gate, beta, cu_seqlens)
+        align_tensor_base(t.detach()) for t in (q, k, v, gate, beta, cu_seqlens)
     )
     initial_state = None if initial_state is None else initial_state.detach()
     paged = state_indices is not None
@@ -137,52 +137,52 @@ def gdn_forward(
             final_state = initial_state.clone(memory_format=torch.contiguous_format)
         else:
             final_state = torch.zeros(shape, dtype=torch.float32, device=device)
-    common = {
-        "q": q,
-        "k": k,
-        "v": v,
-        "gate": gate,
-        "beta": beta,
-        "o": o,
-        "cu_seqlens": cu_seqlens,
-        "seed_indices": None,
-        "final_indices": None,
-        "checkpoints": state_checkpoints,
-        "tma_slots": tma_slots(
-            tensors=4,
-            b_t=B_T,
-            keys=heads_out * plan.tiles_per_head,
-            device=device,
-        ),
-    }
+    slots = tma_slots(tensors=4, b_t=B_T, keys=heads_out * plan.tiles_per_head, device=device)
     if plan.chain:
         num_pieces = num_seqs * plan.pieces
-        buffers = dict(
-            common,
-            **chain_buffers(
-                num_seqs, plan.pieces, heads_out, dim_v, dim_k, device, backward=False
-            ),
-            **_tinv_buffers(tokens, num_pieces, heads_out, q.dtype, device),
-            seed=initial_state,
-            final_state=final_state,
+        chain = chain_buffers(
+            num_seqs,
+            plan.pieces,
+            heads_out,
+            dim_v,
+            dim_k,
+            device,
+            backward=False,
+            summary_scheduler=False,
         )
+        chain.update(_tinv_buffers(tokens, num_pieces, heads_out, q.dtype, device))
         # The builders cache compiled launches by their static configuration; everything
         # shape-dependent is recomputed per call.
         launch = build_chain_forward(
-            **buffers,
-            pieces=plan.pieces,
-            heads_out=heads_out,
-            num_seqs=num_seqs,
+            q=q,
+            k=k,
+            v=v,
+            gate=gate,
+            beta=beta,
+            o=o,
+            tinv=chain["tinv"],
+            state_h=chain["state_h"],
+            state_m=chain["state_m"],
+            state_x=chain["state_x"],
+            seed=initial_state,
+            final_state=final_state,
             b_t=B_T,
-            **_GATE_FLAGS,
-            checkpoint_every_n_tokens=0,
-            scale=scale,
             chain_rows=chain_rows_per_cta(dim_v, dim_k, num_seqs, heads_out, plan.num_sm),
             num_sm=plan.num_sm,
         )
         run_chain_forward(
             launch,
-            **buffers,
+            q,
+            k,
+            v,
+            gate,
+            beta,
+            o,
+            cu_seqlens,
+            chain,
+            initial_state,
+            final_state,
+            slots,
             pieces=plan.pieces,
             heads_out=heads_out,
             num_seqs=num_seqs,
@@ -194,45 +194,61 @@ def gdn_forward(
     ideal, rows, item_scratch, chunk_scratch = split_scratch(
         split, tokens, num_seqs, heads_out, plan.num_sm, n_tiles, B_T, device
     )
-    if paged:
-        common.update(state_in=initial_state, state_out=initial_state, seed_indices=state_indices)
-    else:
-        common.update(state_in=initial_state, state_out=final_state)
-    buffers = dict(
-        common,
-        work_items=torch.empty(rows, WORK_ITEM_FIELDS, dtype=torch.int32, device=device),
-        work_count=_work_count(device),
-        item_scratch=item_scratch,
+    state_out = initial_state if paged else final_state
+    work_items = work_item_table(rows, device)
+    work_count = _work_count(device)
+    scheduler = int32(2, device)
+    compiled, facts = build_warmup_forward(
+        q=q,
+        k=k,
+        v=v,
+        gate=gate,
+        beta=beta,
+        o=o,
+        cu_seqlens=cu_seqlens,
+        state_in=initial_state,
+        state_out=state_out,
+        seed_indices=state_indices,
+        has_initial_state=has_initial_state,
+        checkpoints=state_checkpoints,
         chunk_scratch=chunk_scratch,
-        scheduler=int32(2, device),
-    )
-    launch = build_warmup_forward(
-        **buffers,
         split=split,
         tiles_per_head=plan.tiles_per_head,
         n_tiles=n_tiles,
         ideal_chunks=ideal,
         num_sm=plan.num_sm,
         b_t=B_T,
-        **_GATE_FLAGS,
-        checkpoint_every_n_tokens=0,
-        scale=scale,
-        has_initial_state=has_initial_state,
         paged_state=paged,
     )
     run_warmup_forward(
-        *launch,
-        **buffers,
-        checkpoint_every_n_tokens=0,
+        compiled,
+        facts,
+        q,
+        k,
+        v,
+        gate,
+        beta,
+        o,
+        cu_seqlens,
+        initial_state,
+        state_out,
+        state_indices,
+        has_initial_state,
+        work_items,
+        work_count,
+        item_scratch,
+        chunk_scratch,
+        scheduler,
+        slots,
+        state_checkpoints,
         scale=scale,
-        has_initial_state=has_initial_state,
     )
     return o, final_state
 
 
 def _tinv_buffers(tokens: int, num_pieces: int, heads_out: int, dtype, device) -> dict:
     """Chunk-inverse (T^-1) scratch shared by the chain and the backward stages."""
-    rows = gdn_tinv.tinv_rows(tokens, num_pieces)
+    rows = chunk_series_rows(tokens, num_pieces, B_T)
     return {
         "tinv": torch.empty(rows, heads_out, B_T, B_T, dtype=dtype, device=device),
         "tinv_rows": torch.empty(rows, 4, dtype=torch.int32, device=device),
@@ -274,8 +290,10 @@ def gdn_backward(
     Returns ``(dq, dk, dv, dgate, dbeta, d_initial_state)`` with dq/dk at the q/k head count
     (grouped heads are reduced in a fixed order) and fp32 dgate/dbeta.
     """
+    # Validate the caller's offsets before the alignment copy, which would hide a strided layout.
+    validate_packed_offsets(cu_seqlens, q.device, require_cuda=True)
     q, k, v, gate, beta, d_output, cu_seqlens = (
-        aligned(t.detach()) for t in (q, k, v, gate, beta, d_output, cu_seqlens)
+        align_tensor_base(t.detach()) for t in (q, k, v, gate, beta, d_output, cu_seqlens)
     )
     initial_state = None if initial_state is None else initial_state.detach()
     d_final_state = None if d_final_state is None else d_final_state.detach()
@@ -308,27 +326,38 @@ def gdn_backward(
             if d_final_state is None
             else d_final_state.clone(memory_format=torch.contiguous_format)
         )
-    checkpoints = empty(max(tokens // B_T + num_pieces, 1), heads_out, dim_v, dim_k, dtype=q.dtype)
-    common = dict(
-        q=q,
-        k=k,
-        v=v,
-        do=d_output,
-        gate=gate,
-        beta=beta,
-        cu_seqlens=cu_seqlens,
-        checkpoints=checkpoints,
-        tma_slots=tma_slots(tensors=7, b_t=B_T, keys=heads_out, device=device),
-        dq=dq_ho,
-        dk=dk_ho,
-        dv=dv,
-        **_tinv_buffers(tokens, num_pieces, heads_out, q.dtype, device),
+    checkpoints = empty(
+        max(chunk_series_rows(tokens, num_pieces, B_T), 1), heads_out, dim_v, dim_k, dtype=q.dtype
     )
+    slots = tma_slots(tensors=7, b_t=B_T, keys=heads_out, device=device)
+    tinv = _tinv_buffers(tokens, num_pieces, heads_out, q.dtype, device)
 
     if plan.chain:
-        buffers = dict(
-            common,
-            **chain_buffers(num_seqs, plan.pieces, heads_out, dim_v, dim_k, device, backward=True),
+        chain = chain_buffers(
+            num_seqs,
+            plan.pieces,
+            heads_out,
+            dim_v,
+            dim_k,
+            device,
+            backward=True,
+            summary_scheduler=False,
+        )
+        chain.update(tinv)
+        launch = build_chain_backward(
+            **chain,
+            q=q,
+            k=k,
+            v=v,
+            gate=gate,
+            beta=beta,
+            cu_seqlens=cu_seqlens,
+            checkpoints=checkpoints,
+            tma_slots=slots,
+            do=d_output,
+            dq=dq_ho,
+            dk=dk_ho,
+            dv=dv,
             dgate=dgate,
             dbeta=dbeta,
             summary_q=q,
@@ -336,31 +365,57 @@ def gdn_backward(
             seed=initial_state,
             dseed=d_final_state,
             dstate0=d_initial_state,
-        )
-        schedule = {
-            "pieces": plan.pieces,
-            "heads_out": heads_out,
-            "num_seqs": num_seqs,
-            "scale": scale,
-        }
-        launch = build_chain_backward(
-            **buffers,
-            **schedule,
+            pieces=plan.pieces,
+            heads_out=heads_out,
+            num_seqs=num_seqs,
             b_t=B_T,
-            **_GATE_FLAGS,
             chain_rows=chain_rows_per_cta(dim_v, dim_k, num_seqs, heads_out, plan.num_sm),
             num_sm=plan.num_sm,
         )
-        run_chain_backward(launch, **buffers, **schedule)
+        run_chain_backward(
+            launch,
+            q,
+            k,
+            v,
+            d_output,
+            q,  # summary_q
+            d_output,  # summary_do
+            gate,
+            beta,
+            cu_seqlens,
+            checkpoints,
+            dq_ho,
+            dk_ho,
+            dv,
+            dgate,
+            dbeta,
+            chain,
+            initial_state,
+            d_final_state,
+            d_initial_state,
+            slots,
+            pieces=plan.pieces,
+            heads_out=heads_out,
+            num_seqs=num_seqs,
+            scale=scale,
+        )
     else:
         schedulers = empty(4)
         ideal, rows, item_scratch, chunk_scratch = split_scratch(
             split, tokens, num_seqs, heads_out, plan.num_sm, num_seqs * heads_out, B_T, device
         )
-        work_items = empty(rows, WORK_ITEM_FIELDS)
+        work_items = work_item_table(rows, device)
         work_count = _work_count(device)
-        buffers = dict(
-            common,
+        scheduler_recompute = schedulers[:2]
+        compiled, facts = build_warmup_backward(
+            **tinv,
+            k=k,
+            v=v,
+            gate=gate,
+            beta=beta,
+            cu_seqlens=cu_seqlens,
+            checkpoints=checkpoints,
+            tma_slots=slots,
             state_in=initial_state,
             dgate=dgate,
             work_items=work_items,
@@ -368,18 +423,40 @@ def gdn_backward(
             item_scratch=item_scratch,
             chunk_scratch=chunk_scratch,
             scheduler_all=schedulers,
-            scheduler_recompute=schedulers[0:2],
-        )
-        warmup = build_warmup_backward(
-            **buffers,
+            scheduler_recompute=scheduler_recompute,
+            q=q,
+            do=d_output,
+            dq=dq_ho,
+            dk=dk_ho,
+            dv=dv,
             b_t=B_T,
             split=split,
             n_tiles=num_seqs * heads_out,
             ideal_chunks=ideal,
             num_sm=plan.num_sm,
-            **_GATE_FLAGS,
         )
-        run_warmup_backward(*warmup, **buffers)
+        run_warmup_backward(
+            compiled,
+            facts,
+            k,
+            v,
+            gate,
+            beta,
+            cu_seqlens,
+            tinv["tinv"],
+            tinv["tinv_rows"],
+            tinv["tinv_row_count"],
+            checkpoints,
+            initial_state,
+            work_items,
+            work_count,
+            item_scratch,
+            chunk_scratch,
+            schedulers,
+            scheduler_recompute,
+            slots,
+            dgate,
+        )
         # build_warmup_backward checked the shared operands, checkpoints and work table.
         for name, state in (
             ("d_initial_state", d_initial_state),
@@ -408,7 +485,7 @@ def gdn_backward(
             dstate0=d_initial_state,
             scheduler=schedulers[2:4],
             num_sm=plan.num_sm,
-            tma_slots=buffers["tma_slots"],
+            tma_slots=slots,
         )
 
     groups = heads_out // key_heads

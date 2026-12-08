@@ -425,6 +425,15 @@ def test_grouped_gemm_rejects_bad_out(requires_blackwell):
         )
 
 
+def test_grouped_gemm_rejects_offsets_overlapping_out():
+    a = torch.empty(2, 8, device="cpu", dtype=torch.bfloat16)
+    b = torch.empty(2, 8, 8, device="cpu", dtype=torch.bfloat16)
+    out = torch.empty_like(a)
+    offsets = out.view(torch.int32).flatten()[-2:]
+    with pytest.raises(ValueError, match="must not overlap .*offsets"):
+        grouped_gemm(a, b, offsets, out=out)
+
+
 def test_grouped_gemm_rejects_unfit_configurations():
     with pytest.raises(ValueError, match="epi_tile_n must be one of"):
         GroupedGemm(epi_tile_n=128)

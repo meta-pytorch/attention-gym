@@ -4,7 +4,6 @@ import functools
 import math
 import sys
 from dataclasses import astuple
-from inspect import signature
 from itertools import pairwise
 from types import FunctionType
 
@@ -15,7 +14,7 @@ import torch.nn.functional as F
 pytest.importorskip("cutlass")
 
 import attn_gym.linear.short_conv.cute as cute_backend
-from attn_gym.linear.short_conv import activations
+from attn_gym.linear.short_conv import activations, backward
 from attn_gym.linear.short_conv.cute import (
     ShortConvConfig,
     ShortConvDecodeKernelOptions,
@@ -31,16 +30,7 @@ from attn_gym.linear.short_conv.ops import (
     short_conv_backward_op as _backward_op,
 )
 from attn_gym.linear.short_conv.ops import (
-    short_conv_configured_backward_op as _configured_backward_op,
-)
-from attn_gym.linear.short_conv.ops import (
-    short_conv_configured_backward_with_state_grad_op as _configured_backward_with_state_grad_op,
-)
-from attn_gym.linear.short_conv.ops import (
-    short_conv_configured_decode_op as _configured_decode_op,
-)
-from attn_gym.linear.short_conv.ops import (
-    short_conv_configured_forward_op as _configured_forward_op,
+    short_conv_backward_with_state_grad_op as _backward_with_state_grad_op,
 )
 from attn_gym.linear.short_conv.ops import (
     short_conv_decode_op as _decode_op,
@@ -131,7 +121,20 @@ def test_short_conv_forced_int64_matches_default(monkeypatch, packed, channels):
 
     baseline = run()
     monkeypatch.setattr(cute_backend, "requires_int64_abi", lambda *tensors: True)
+    widened = []
+    for compile_fn in (
+        cute_backend._compile_forward,
+        cute_backend._compile_input_gradient,
+        cute_backend._compile_weight_gradient,
+    ):
+
+        def record(op, _compile_fn=compile_fn):
+            widened.append(op.use_int64_offsets)
+            return _compile_fn(op)
+
+        monkeypatch.setattr(cute_backend, compile_fn.__name__, record)
     forced = run()
+    assert len(widened) == 3 and all(widened), widened
     for expected, actual in zip(baseline, forced, strict=True):
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
@@ -231,13 +234,12 @@ def _record_input_launches(monkeypatch, *compile_fns):
     for compile_fn in compile_fns:
 
         @functools.wraps(compile_fn)
-        def compile_and_record(*args, _compile_fn=compile_fn, **kwargs):
-            compiled = _compile_fn(*args, **kwargs)
-            arguments = signature(_compile_fn.__wrapped__).bind(*args, **kwargs).arguments
+        def compile_and_record(op, _compile_fn=compile_fn):
+            compiled = _compile_fn(op)
 
             def launch(x, *launch_args):
                 launches[_compile_fn.__name__].append(
-                    (arguments["input_alignment"], x.data_ptr(), x.stride())
+                    (op.input_alignment, x.data_ptr(), x.stride())
                 )
                 return compiled(x, *launch_args)
 
@@ -427,6 +429,47 @@ def test_short_conv_supports_more_than_65535_time_tiles():
     _assert_grad_match(actual, expected, (x, weight), grad_output, weight_atol=2e-1)
 
 
+def test_short_conv_time_grid_folds_a_batch_past_grid_z():
+    """A dense batch past grid.z's 65535 rows takes the folded grid; a space past what one launch
+    can index as one Int32 raises on the host instead of failing the launch."""
+    config = ShortConvConfig(32, 1, 1)
+    assert cute_backend._time_grid(65_535, False, 3, 4, config) == "3d"
+    assert cute_backend._time_grid(65_536, False, 3, 4, config) == "2d"
+    assert cute_backend._time_grid(70_000, True, 3, 4, config) == "3d"  # packed: one row
+    assert cute_backend._time_grid(32_767, False, 65_536, 4, config) == "3d"  # 2**31 - 2**16
+    for rows, tokens in ((32_768, 65_536), (70_000, 40_000)):  # 2**31 CTAs and more
+        with pytest.raises(ValueError, match="split the batch"):
+            cute_backend._time_grid(rows, False, tokens, 4, config)
+
+
+@pytest.mark.parametrize("channels", [4, 512], ids=["portable", "staged"])
+def test_short_conv_folded_batch_grid_matches_pytorch(monkeypatch, channels):
+    """The folded grid a batch past 65535 rows launches, forced on a small batch: forward,
+    both gradients (TMA-staged at 512 channels on SM90+) and the paged prefill."""
+    monkeypatch.setattr(cute_backend, "_time_grid", lambda *args: "2d")
+    torch.manual_seed(0)
+    batch, tokens = 5, 37
+    x, weight = _inputs(tokens=tokens, channels=channels, width=4, batch=batch)
+    config = ShortConvConfig(32, 1, 1)
+    kernel_options = (
+        ShortConvTunedConfig(config, config, config).kernel_options() if channels == 4 else None
+    )
+    actual = causal_conv1d(x, weight, activation="silu", kernel_options=kernel_options)
+    expected = _reference(x, weight)
+    torch.testing.assert_close(actual, expected, rtol=3e-2, atol=3e-2)
+    _assert_grad_match(actual, expected, (x, weight), torch.randn_like(x))
+
+    with torch.no_grad():
+        state = torch.randn(batch + 1, 3, channels, device="cuda", dtype=x.dtype)
+        # Slot 0 is the null slot; reversed slots make the batch row and slot disagree.
+        slots = torch.arange(1, batch + 1, device="cuda", dtype=torch.int32).flip(0)
+        history = state[slots.long()]
+        out = paged_causal_conv1d(x, weight, state, slots, activation="silu")
+        torch.testing.assert_close(out, _reference(x, weight, history), rtol=3e-2, atol=3e-2)
+        advanced = torch.cat((history, x), dim=1)[:, -3:]
+        assert torch.equal(state[slots.long()], advanced)
+
+
 @pytest.mark.parametrize(
     ("width", "batch", "tokens", "activation", "kernel_options"),
     [
@@ -519,100 +562,19 @@ def test_short_conv_dtype_defaults_follow_measured_storage_traffic():
         )
 
 
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
-def test_short_conv_packed_defaults_select_tma(dtype: torch.dtype):
-    """Keep the production packed defaults on the staged implementation."""
-    defaults = ShortConvTunedConfig.default(dtype, packed=True)
-    descriptor = cute_backend.SHORT_CONV_DTYPES[dtype]
-    assert cute_backend.supports_tma(
-        cute_backend.CausalConv1dSiluInputGradientTma,
-        defaults.input_gradient,
-        cute_backend.tuned_config(descriptor, packed=True).input_gradient,
-        512,
-        4,
-        (9, 0),
-    )
-    assert cute_backend.supports_tma(
-        cute_backend.CausalConv1dSiluWeightGradientPartialsTma,
-        defaults.weight_gradient,
-        cute_backend.tuned_config(descriptor, packed=True).weight_gradient,
-        512,
-        4,
-        (9, 0),
-    )
-
-
-@pytest.mark.parametrize("capability", [(8, 0), (8, 6)])
-@pytest.mark.parametrize(
-    ("operation_type", "config_name"),
-    [
-        (cute_backend.CausalConv1dSiluInputGradientTma, "input_gradient"),
-        (cute_backend.CausalConv1dSiluWeightGradientPartialsTma, "weight_gradient"),
-    ],
-)
-def test_short_conv_ampere_defaults_reject_tma(capability, operation_type, config_name):
-    """Route Ampere gradient schedules through their portable fallbacks."""
-    descriptor = cute_backend.SHORT_CONV_DTYPES[torch.bfloat16]
-    defaults = cute_backend.tuned_config(descriptor, packed=True)
-    config = getattr(defaults, config_name)
-    assert not cute_backend.supports_tma(
-        operation_type,
-        config,
-        config,
-        512,
-        4,
-        capability,
-    )
-
-
-def test_short_conv_ampere_compiles_portable_gradients(monkeypatch):
-    """Construct portable gradient operations for otherwise TMA-eligible Ampere shapes."""
-    monkeypatch.setattr(
-        cute_backend,
-        "compile_tvm_ffi",
-        lambda operation, *args, **kwargs: operation,
-    )
-    descriptor = cute_backend.SHORT_CONV_DTYPES[torch.bfloat16]
-    defaults = cute_backend.tuned_config(descriptor, packed=True)
-    activation = cute_backend.resolve_activation("silu")
-
-    input_gradient = cute_backend._compile_input_gradient.__wrapped__(
-        512,
-        4,
-        descriptor,
-        defaults.input_gradient,
-        16,
-        True,
-        False,
-        activation,
-        (8, 6),
-    )
-    weight_gradient = cute_backend._compile_weight_gradient.__wrapped__(
-        256,
-        4,
-        descriptor,
-        defaults.weight_gradient,
-        16,
-        True,
-        False,
-        activation,
-        (8, 6),
-    )
-
-    assert type(input_gradient) is cute_backend.CausalConv1dSiluInputGradient
-    assert type(weight_gradient) is cute_backend.CausalConv1dSiluWeightGradientPartials
-
-
 def test_short_conv_tma_rejects_partial_channel_tiles():
     """Make full channel tiles an explicit invariant of direct TMA construction."""
     config = ShortConvTunedConfig.default(torch.bfloat16, packed=True).input_gradient
     with pytest.raises(AssertionError, match="must be divisible by the channel tile"):
-        cute_backend.CausalConv1dSiluInputGradientTma(
+        backward.CausalConv1dSiluInputGradientTma(
             513,
             4,
             config,
             cute_backend.SHORT_CONV_DTYPES[torch.bfloat16],
-            activations._silu_derivative,
+            cute_backend.TMA_ALIGNMENT_BYTES,
+            activations.resolve_activation("silu"),
+            packed=True,
+            has_initial_state=False,
         )
 
 
@@ -1191,35 +1153,44 @@ def test_short_conv_tuning_reads_strided_input_in_place(monkeypatch):
     _assert_input_launches(launches, x, general=False)
 
 
-def test_short_conv_tuning_projects_device_capability(monkeypatch):
-    """Keep every tuning compile projection compatible with its cached compiler."""
-    compile_calls = {}
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("major", [8, 9])
+def test_short_conv_tuning_selects_target_gradient_implementation(monkeypatch, dtype, major):
+    """Even TMA-compatible packed schedules must compile portable kernels on Ampere."""
+    from types import SimpleNamespace
+
+    operations = {}
 
     def fake_tune(configs, compile_fn, launch, *, compile_call, parallel_compile):
         config = next(iter(configs))
-        projected = compile_call(config)
-        compile_calls[compile_fn] = signature(compile_fn.__wrapped__).bind(*projected).arguments
+        (operations[compile_fn],) = compile_call(config)
         return config
 
-    class AmpereProperties:
-        major = 8
-        minor = 6
-
-    monkeypatch.setattr(cute_backend, "get_device_properties", lambda _device: AmpereProperties())
+    monkeypatch.setattr(
+        cute_backend, "get_device_properties", lambda device: SimpleNamespace(major=major)
+    )
     monkeypatch.setattr(cute_backend, "tune", fake_tune)
-    x, weight = _inputs(channels=6, width=3)
-    config = ShortConvConfig(128, 2, 8)
+    x, weight = _inputs(channels=512, width=4, dtype=dtype)
+    defaults = ShortConvTunedConfig.default(dtype, packed=True)
     tune_causal_conv1d(
         x,
         weight,
         torch.randn_like(x),
-        forward_configs=(config,),
-        input_grad_configs=(config,),
-        weight_grad_configs=(config,),
+        cu_seqlens=torch.tensor([0, x.shape[1]], device=x.device, dtype=torch.int32),
+        forward_configs=(defaults.forward,),
+        input_grad_configs=(defaults.input_gradient,),
+        weight_grad_configs=(defaults.weight_gradient,),
     )
-
-    assert compile_calls[cute_backend._compile_input_gradient]["capability"] == (8, 6)
-    assert compile_calls[cute_backend._compile_weight_gradient]["capability"] == (8, 6)
+    assert type(operations[backward._compile_input_gradient]) is (
+        backward.CausalConv1dSiluInputGradientTma
+        if major >= 9
+        else backward.CausalConv1dSiluInputGradient
+    )
+    assert type(operations[backward._compile_weight_gradient]) is (
+        backward.CausalConv1dSiluWeightGradientPartialsTma
+        if major >= 9
+        else backward.CausalConv1dSiluWeightGradientPartials
+    )
 
 
 def test_short_conv_explicit_config_and_tuning_flow():
@@ -1296,31 +1267,17 @@ def test_short_conv_custom_op_registration(packed: bool):
     x, weight = x.detach(), weight.detach()
     grad_output = torch.randn_like(x)
     cu_seqlens = torch.tensor([0, 2, 7, 17], device="cuda", dtype=torch.int32) if packed else None
-    torch.library.opcheck(_forward_op, (x, weight, cu_seqlens))
-    torch.library.opcheck(
-        _backward_op,
-        (x, weight, grad_output, cu_seqlens),
-        test_utils=("test_schema", "test_faketensor"),
-    )
-    # Fake outputs and input gradients stay contiguous whatever the input strides.
+    defaults = ShortConvTunedConfig.default(x.dtype, packed=packed)
+    fwd = defaults.forward.as_tuple()
+    grads = defaults.input_gradient.as_tuple(), defaults.weight_gradient.as_tuple(), False
     _, strided_x = _strided_input(
         "odd_row_pitch" if packed else "permuted", tuple(x.shape), x.dtype
     )
-    torch.library.opcheck(_forward_op, (strided_x, weight, cu_seqlens))
-    torch.library.opcheck(
-        _backward_op,
-        (strided_x, weight, grad_output, cu_seqlens),
-        test_utils=("test_schema", "test_faketensor"),
-    )
-    if packed:
-        configs = (128, 4, 8, 128, 4, 10, 128, 4, 128)
+    for view in (x, strided_x):
+        torch.library.opcheck(_forward_op, (view, weight, cu_seqlens, None, fwd))
         torch.library.opcheck(
-            _configured_forward_op,
-            (x, weight, cu_seqlens, None, *configs),
-        )
-        torch.library.opcheck(
-            _configured_backward_op,
-            (x, weight, grad_output, cu_seqlens, None, *configs[3:], False),
+            _backward_op,
+            (view, weight, grad_output, cu_seqlens, None, *grads),
             test_utils=("test_schema", "test_faketensor"),
         )
 
@@ -1339,15 +1296,15 @@ def test_short_conv_stateful_custom_op_registration():
         dtype=torch.bfloat16,
     )
     grad_output = torch.randn_like(x)
-    torch.library.opcheck(_forward_op, (x, weight, cu_seqlens, initial_state))
-    config = (128, 4, 10, 128, 4, 128, False)
+    torch.library.opcheck(_forward_op, (x, weight, cu_seqlens, initial_state, (128, 4, 8)))
+    config = ((128, 4, 10), (128, 4, 128), False)
     torch.library.opcheck(
-        _configured_backward_op,
+        _backward_op,
         (x, weight, grad_output, cu_seqlens, initial_state, *config),
         test_utils=("test_schema", "test_faketensor"),
     )
     torch.library.opcheck(
-        _configured_backward_with_state_grad_op,
+        _backward_with_state_grad_op,
         (x, weight, grad_output, cu_seqlens, initial_state, *config),
         test_utils=("test_schema", "test_faketensor"),
     )
@@ -1549,14 +1506,19 @@ def test_short_conv_cuda_graph_replay():
     """Capture the compiled launchers and replay with changed input values."""
     x, weight = _inputs()
     grad_output = torch.randn_like(x)
-    _forward_op(x, weight, activation="silu")
-    _backward_op(x, weight, grad_output, activation="silu")
+    defaults = ShortConvTunedConfig.default(x.dtype)
+    fwd = defaults.forward.as_tuple()
+    grads = defaults.input_gradient.as_tuple(), defaults.weight_gradient.as_tuple(), False
+    _forward_op(x, weight, None, None, fwd, activation="silu")
+    _backward_op(x, weight, grad_output, None, None, *grads, activation="silu")
     torch.cuda.synchronize()
 
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        captured_output = _forward_op(x, weight, activation="silu")
-        captured_gradients = _backward_op(x, weight, grad_output, activation="silu")
+        captured_output = _forward_op(x, weight, None, None, fwd, activation="silu")
+        captured_gradients = _backward_op(
+            x, weight, grad_output, None, None, *grads, activation="silu"
+        )
 
     graph.replay()
     first_output = captured_output.clone()
@@ -1568,8 +1530,10 @@ def test_short_conv_cuda_graph_replay():
 
     assert not torch.equal(captured_output, first_output)
     assert not torch.equal(captured_gradients[0], first_gradients[0])
-    expected_output = _forward_op(x, weight, activation="silu")
-    expected_gradients = _backward_op(x, weight, grad_output, activation="silu")
+    expected_output = _forward_op(x, weight, None, None, fwd, activation="silu")
+    expected_gradients = _backward_op(
+        x, weight, grad_output, None, None, *grads, activation="silu"
+    )
     torch.testing.assert_close(captured_output, expected_output, rtol=0, atol=0)
     torch.testing.assert_close(captured_gradients[0], expected_gradients[0], rtol=0, atol=0)
     torch.testing.assert_close(captured_gradients[1], expected_gradients[1], rtol=0, atol=0)
@@ -1595,10 +1559,10 @@ def test_short_conv_persistent_tma_input_gradient_replays_phase_wrap():
         device="cuda",
         dtype=torch.int32,
     )
-    grad_configs = (*astuple(input_config), *astuple(weight_config))
+    grad_configs = (astuple(input_config), astuple(weight_config))
 
     def backward(*, persistent: bool):
-        return _configured_backward_op(
+        return _backward_op(
             x, weight, grad_output, cu_seqlens, None, *grad_configs, persistent, activation="silu"
         )
 
@@ -1720,7 +1684,12 @@ def test_short_conv_persistent_tma_input_gradient_validates_route():
     "tokens,channels,before,after,grad_configs",
     [
         pytest.param(
-            31, 12, [0, 0, 11, 27, 27], [0, 0, 8, 23, 23], (128, 4, 10, 128, 4, 128), id="portable"
+            31,
+            12,
+            [0, 0, 11, 27, 27],
+            [0, 0, 8, 23, 23],
+            ((128, 4, 10), (128, 4, 128)),
+            id="portable",
         ),
         pytest.param(
             384,
@@ -1744,12 +1713,12 @@ def test_short_conv_packed_stateful_cuda_graph_replays_boundaries_and_history(
     )
     if grad_configs is None:
         defaults = ShortConvTunedConfig.default(x.dtype, packed=True)
-        grad_configs = (*astuple(defaults.input_gradient), *astuple(defaults.weight_gradient))
+        grad_configs = (astuple(defaults.input_gradient), astuple(defaults.weight_gradient))
     active_tokens = after[-1]
 
     def run():
-        output = _forward_op(x, weight, cu_seqlens, initial_state, activation="silu")
-        dx, dw, dh = _configured_backward_with_state_grad_op(
+        output = _forward_op(x, weight, cu_seqlens, initial_state, (128, 4, 16), activation="silu")
+        dx, dw, dh = _backward_with_state_grad_op(
             x,
             weight,
             grad_output,
@@ -2646,6 +2615,23 @@ def test_paged_short_conv_prefill_cuda_graph_replays_routing():
     torch.testing.assert_close(state, expected_state, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize(
+    ("offset_dtype", "offset_rank", "requirement"),
+    [(torch.int64, 1, "must be contiguous int32"), (torch.int32, 2, "must have shape")],
+    ids=["int64", "2d"],
+)
+def test_short_conv_packed_apis_reject_malformed_offsets(
+    paged_short_conv_inputs, offset_dtype, offset_rank, requirement
+):
+    x, weight, state, slots = paged_short_conv_inputs()
+    offsets = torch.tensor([0, x.shape[0]], device=x.device, dtype=offset_dtype)
+    offsets = offsets.reshape((1,) * (offset_rank - 1) + offsets.shape)
+    with pytest.raises(ValueError, match=f"cu_seqlens {requirement}"):
+        causal_conv1d(x[None], weight, cu_seqlens=offsets)
+    with pytest.raises(ValueError, match=f"cu_seqlens {requirement}"):
+        paged_causal_conv1d(x[None], weight, state, slots[:1], cu_seqlens=offsets)
+
+
 def test_paged_short_conv_prefill_rejects_autograd_and_malformed_state():
     x, weight = _inputs(tokens=4, channels=12, width=4)
     state = torch.randn(4, 3, 12, device="cuda", dtype=x.dtype)
@@ -2802,8 +2788,8 @@ def test_short_conv_decode_custom_op_registration(paged_short_conv_inputs, dtype
     strided_x = torch.randn(x.shape[0], x.shape[1] + 2, device="cuda", dtype=dtype)[:, :6]
     torch.library.opcheck(_decode_op, (strided_x, weight, state.clone(), slots), kwargs)
     torch.library.opcheck(
-        _configured_decode_op,
-        (x, weight, state.clone(), slots, 64, 2, 8),
+        _decode_op,
+        (x, weight, state.clone(), slots, (64, 2, 8)),
         kwargs,
     )
 
@@ -2844,7 +2830,7 @@ def test_short_conv_decode_validates_inputs_and_config(paged_short_conv_inputs):
         with pytest.raises(ValueError, match="has_initial_state must be contiguous bool"):
             _decode_op(x, weight, state, slots, has_initial_state=mask)
         with pytest.raises(ValueError, match="has_initial_state must be contiguous bool"):
-            _configured_decode_op(x, weight, state, slots, 64, 2, 8, has_initial_state=mask)
+            _decode_op(x, weight, state, slots, (64, 2, 8), has_initial_state=mask)
 
 
 @pytest.mark.parametrize(
@@ -2863,6 +2849,13 @@ def test_short_conv_kernel_options_reject_unknown_keys_and_wrong_types(
         causal_conv1d(x[None], weight, kernel_options=options)
     with pytest.raises(error, match=message.format(op="causal_conv1d_decode")):
         causal_conv1d_decode(x, weight, state, state_indices=slots, kernel_options=options)
+
+
+@pytest.mark.parametrize("option", ["input_grad_config", "weight_grad_config"])
+def test_short_conv_forward_rejects_non_integer_gradient_schedule(paged_short_conv_inputs, option):
+    x, weight, _, _ = paged_short_conv_inputs()
+    with pytest.raises(TypeError, match=f"{option}.*int"):
+        causal_conv1d(x[None], weight, kernel_options={option: ShortConvConfig(128, 2, 8.5)})
 
 
 def test_short_conv_kernel_options_are_specific_to_each_operation(paged_short_conv_inputs):
@@ -3002,12 +2995,12 @@ def test_short_conv_training_reuses_jit_cache(
         compile_functions.append(cute_backend._compile_initial_state_gradient)
     for compile_fn in compile_functions:
         compile_fn.cache_clear()
-    static_arguments = {}
+    kernels = {}
     for compile_fn in compile_functions[1:3]:
 
-        def record(*args, _compile_fn=compile_fn, **kwargs):
-            static_arguments[_compile_fn] = (args, kwargs)
-            return _compile_fn(*args, **kwargs)
+        def record(op, _compile_fn=compile_fn):
+            kernels[_compile_fn] = op
+            return _compile_fn(op)
 
         monkeypatch.setattr(cute_backend, compile_fn.__name__, record)
     cases = (
@@ -3055,16 +3048,9 @@ def test_short_conv_training_reuses_jit_cache(
         _assert_training_reference(actual, gradients, x, weight, initial, incoming, boundaries)
         for compile_fn in compile_functions:
             _assert_specializations(compile_fn, calls=call + 1, specializations=1)
-    # The kernels may come from the disk cache: rebuild the operations from the recorded keys.
-    monkeypatch.setattr(cute_backend, "compile_tvm_ffi", lambda operation, *_, **__: operation)
-
-    def build_operation(compile_fn):
-        args, kwargs = static_arguments[compile_fn]
-        return compile_fn.__wrapped__(*args, **kwargs)
-
-    dx, dw = map(build_operation, compile_functions[1:3])
-    assert isinstance(dx, cute_backend.CausalConv1dSiluInputGradientTma) == (route != "portable")
-    assert isinstance(dw, cute_backend.CausalConv1dSiluWeightGradientPartialsTma) == (
+    dx, dw = (kernels[compile_fn] for compile_fn in compile_functions[1:3])
+    assert isinstance(dx, backward.CausalConv1dSiluInputGradientTma) == (route != "portable")
+    assert isinstance(dw, backward.CausalConv1dSiluWeightGradientPartialsTma) == (
         route != "portable"
     )
     if route == "persistent":
@@ -3255,9 +3241,10 @@ def test_short_conv_training_forward_reuses_tail_classes(packed, with_state):
 
 # NOTE [Sequence-count grid classes]
 # Decode, the paged state update and the initial-state gradient use NOTE [Sequence launch grids]
-# in cute.py: counts up to 65535 share the tile-grid kernel; larger counts share the folded-grid
-# kernel. These cases cover plain-int specialization classes (1, multiples of 16, others) and
-# both sides of the grid switch. Each count is paired with the expected cumulative kernel count.
+# in short_conv/_common.py: counts up to 65535 share the tile grid; larger counts use the
+# folded-grid kernel. These cases cover plain-int specialization classes (1, multiples of 16,
+# others) and both sides of the grid switch. Each count is paired with the expected cumulative
+# kernel count.
 # The tests use 1032 channels: three channel blocks at the default schedules, the last partial.
 _SEQUENCE_COUNT_CLASSES = ((1, 1), (16, 1), (17, 1), (65535, 1), (65536, 2), (3, 2), (65537, 2))
 

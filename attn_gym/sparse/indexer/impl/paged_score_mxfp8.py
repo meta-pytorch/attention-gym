@@ -41,7 +41,8 @@ from cuda.bindings import driver as cuda
 from cutlass import Float8E8M0FNU, Float32, Int32, Uint32, cute
 from cutlass.cute.nvgpu import OperandMajorMode, cpasync, tcgen05
 
-from attn_gym._backends.cute import get_device_properties
+from attn_gym._backends.arch import get_device_properties
+from attn_gym._backends.cute.utils import cute_dtype
 from attn_gym.warpdrive import (
     Consumer,
     Local,
@@ -75,7 +76,6 @@ from .paged_score_warpdrive import (
 
 _HEAD_DIM = 128  # four scale groups: one 32-bit scale word per row
 _NEUTRAL_SCALES = 0x7F7F7F7F  # four E8M0 ones
-_WEIGHT_DTYPES = {torch.bfloat16: "bfloat16", torch.float32: "float32"}
 
 
 @dataclass(frozen=True)
@@ -100,7 +100,7 @@ class PagedMXFP8Score(PagedWarpdriveScore):
 
     def __init__(
         self,
-        weight_dtype: str,
+        weight_dtype: torch.dtype | str | type,
         heads: int,
         head_dim: int,
         page_size: int,
@@ -112,10 +112,10 @@ class PagedMXFP8Score(PagedWarpdriveScore):
             raise ValueError(f"PagedMXFP8Score requires D={_HEAD_DIM}")
         if page_size not in (32, 64, 128):
             raise ValueError("PagedMXFP8Score requires page_size 32, 64 or 128")
-        if weight_dtype not in _WEIGHT_DTYPES.values():
-            raise ValueError(f"PagedMXFP8Score weights must be BF16 or FP32, got {weight_dtype}")
         self.dtype = cutlass.Float8E4M3FN
-        self.weight_dtype = cutlass.BFloat16 if weight_dtype == "bfloat16" else Float32
+        self.weight_dtype = cute_dtype(weight_dtype).cute_type
+        if self.weight_dtype not in (cutlass.BFloat16, Float32):
+            raise ValueError(f"PagedMXFP8Score weights must be BF16 or FP32, got {weight_dtype}")
         self.heads = heads
         self.head_dim = head_dim
         self.page_size = page_size
@@ -171,7 +171,7 @@ class PagedMXFP8Score(PagedWarpdriveScore):
         return properties.multi_processor_count * per_sm
 
     def get_name(self) -> str:
-        weights = "bf16" if self.weight_dtype is cutlass.BFloat16 else "fp32"
+        weights = cute_dtype(self.weight_dtype).name
         return (
             f"{self.name_prefix}_w{weights}_h{self.heads}_d{self.head_dim}"
             f"_p{self.page_size}_pos{int(self.explicit_positions)}"
@@ -561,7 +561,7 @@ def get_paged_mxfp8_score_runner(
     """
     capacity = scores.shape[-1]
     operation = PagedMXFP8Score.get_or_build(
-        _WEIGHT_DTYPES[weights.dtype],
+        weights.dtype,
         query.shape[1],
         query.shape[2],
         key_cache.shape[1],

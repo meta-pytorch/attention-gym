@@ -12,8 +12,14 @@ import importlib
 import torch
 
 from attn_gym.linear._delta_rule.constants import DEFAULT_CHUNK_SIZE as _CHUNK_SIZE
+from attn_gym.linear._delta_rule.recurrent_ops import (
+    recurrent_fwd_fake,
+    recurrent_fwd_no_state_fake,
+    recurrent_fwd_paged_fake,
+)
 from attn_gym.linear._delta_rule.validation import require_inference_only
 from attn_gym.linear._lazy import register_lazy_cuda_impls
+from attn_gym.linear.kda.validation import replay_pack_capacity
 
 # Fixed-arity schema pairs avoid optional outputs on hot paths. ``fastmath`` is the trailing
 # defaulted argument so positional callers of the original schema keep working.
@@ -433,11 +439,8 @@ def _chunk_replay_prefill_prepare_fake(
 ) -> tuple[torch.Tensor | None, ...]:
     del k, v, gate, beta, state_cache, has_initial_state, input_cu_seqlens
     num_sequences = state_indices.shape[0]
-    prefix_capacity = (
-        (q.shape[0] * q.shape[1] + (_CHUNK_SIZE - 1) * num_sequences + _CHUNK_SIZE - 1)
-        // _CHUNK_SIZE
-        * _CHUNK_SIZE
-    )
+    max_pack_tokens = replay_pack_capacity(q.shape[0] * q.shape[1], num_sequences)
+    prefix_capacity = (max_pack_tokens + _CHUNK_SIZE - 1) // _CHUNK_SIZE * _CHUNK_SIZE
     return (
         *(
             cache.new_empty((1, prefix_capacity, *cache.shape[2:]))
@@ -596,62 +599,9 @@ def _chunk_bwd_with_state_grad_fake(
     )
 
 
-@torch.library.register_fake("attn_gym::kda_recurrent_fwd")
-def _recurrent_fwd_fake(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    gate: torch.Tensor,
-    beta: torch.Tensor,
-    initial_state: torch.Tensor | None,
-    cu_seqlens: torch.Tensor | None,
-    scale: float,
-    autotune: bool,
-    batch_invariant: bool,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    del k, gate, beta, initial_state, scale, autotune, batch_invariant
-    num_sequences = q.shape[0] if cu_seqlens is None else cu_seqlens.shape[0] - 1
-    # The state carries one [V, K] slab per value head; grouped callers have v.shape[2] > HK.
-    final_state = q.new_empty(
-        num_sequences, v.shape[2], v.shape[-1], q.shape[3], dtype=torch.float32
-    )
-    return torch.empty_like(v, dtype=q.dtype), final_state
-
-
-@torch.library.register_fake("attn_gym::kda_recurrent_fwd_no_state")
-def _recurrent_fwd_no_state_fake(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    gate: torch.Tensor,
-    beta: torch.Tensor,
-    initial_state: torch.Tensor | None,
-    cu_seqlens: torch.Tensor | None,
-    scale: float,
-    autotune: bool,
-    batch_invariant: bool,
-) -> torch.Tensor:
-    del k, gate, beta, initial_state, cu_seqlens, scale, autotune, batch_invariant
-    return torch.empty_like(v, dtype=q.dtype)
-
-
-@torch.library.register_fake("attn_gym::kda_recurrent_fwd_paged")
-def _recurrent_fwd_paged_fake(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    gate: torch.Tensor,
-    beta: torch.Tensor,
-    state_cache: torch.Tensor,
-    state_indices: torch.Tensor,
-    has_initial_state: torch.Tensor | None,
-    cu_seqlens: torch.Tensor | None,
-    scale: float,
-    batch_invariant: bool,
-) -> torch.Tensor:
-    del k, gate, beta, state_cache, state_indices, has_initial_state, cu_seqlens, scale
-    del batch_invariant
-    return torch.empty_like(v, dtype=q.dtype)
+torch.library.register_fake("attn_gym::kda_recurrent_fwd", recurrent_fwd_fake)
+torch.library.register_fake("attn_gym::kda_recurrent_fwd_no_state", recurrent_fwd_no_state_fake)
+torch.library.register_fake("attn_gym::kda_recurrent_fwd_paged", recurrent_fwd_paged_fake)
 
 
 @torch.library.register_fake("attn_gym::kda_recurrent_decode")

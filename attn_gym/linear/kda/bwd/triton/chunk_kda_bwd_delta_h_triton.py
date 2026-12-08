@@ -19,7 +19,7 @@ import triton
 import triton.language as tl
 from torch._subclasses.fake_tensor import FakeTensor
 
-from attn_gym._backends.triton.utils import ptr_offset, requires_int64_offsets
+from attn_gym._backends.triton.utils import launch_addressed, offset_strides, ptr_offset
 from attn_gym.linear._delta_rule.triton.chunk_scheduler import (
     RaggedChunkMetadata,
     load_ragged_sequence_work,
@@ -63,6 +63,10 @@ def chunk_kda_bwd_delta_h_triton_kernel(
     FASTMATH: tl.constexpr = True,
 ):
     """Traverse one sequence/head/value tile with an FP32 state cotangent."""
+    state_strides = offset_strides((H * V * K, V * K), USE_INT64_OFFSETS)
+    key_strides = offset_strides((H * K, K), USE_INT64_OFFSETS)
+    value_strides = offset_strides((H * V, V, 1), USE_INT64_OFFSETS)
+    a_strides = offset_strides((H * BT, BT, 1), USE_INT64_OFFSETS)
     sequence_head = tl.program_id(0)
     value_tile = tl.program_id(1)
     if USE_INT64_OFFSETS:
@@ -97,7 +101,7 @@ def chunk_kda_bwd_delta_h_triton_kernel(
     d_state_1 = tl.zeros((BK, BV), dtype=tl.float32)
     d_state_2 = tl.zeros((BK, BV), dtype=tl.float32)
 
-    state_base = ptr_offset((sequence, head), (H * V * K, V * K))
+    state_base = ptr_offset((sequence, head), state_strides)
     if USE_FINAL_STATE:
         final_offset_1 = state_base + ptr_offset(
             (value[None, :], key_1[:, None]),
@@ -125,7 +129,7 @@ def chunk_kda_bwd_delta_h_triton_kernel(
         token = token_start + row
         token_mask = row < valid_tokens
 
-        dh_base = ptr_offset((global_chunk, head), (H * K * V, K * V))
+        dh_base = ptr_offset((global_chunk, head), state_strides)
         dh_offset_1 = dh_base + ptr_offset(
             (key_1[:, None], value[None, :]),
             (V, 1),
@@ -145,7 +149,7 @@ def chunk_kda_bwd_delta_h_triton_kernel(
             mask=value_mask[None, :],
         )
 
-        key_base = ptr_offset((token[:, None], head), (H * K, K))
+        key_base = ptr_offset((token[:, None], head), key_strides)
         kg_tile_1 = tl.load(
             kg + key_base + key_1[None, :],
             mask=token_mask[:, None],
@@ -161,7 +165,7 @@ def chunk_kda_bwd_delta_h_triton_kernel(
 
         value_offset = ptr_offset(
             (token[:, None], head, value[None, :]),
-            (H * V, V, 1),
+            value_strides,
         )
         output_tile = tl.load(
             d_output + value_offset,
@@ -173,7 +177,7 @@ def chunk_kda_bwd_delta_h_triton_kernel(
             aqk
             + ptr_offset(
                 (token[:, None], head, row[None, :]),
-                (H * BT, BT, 1),
+                a_strides,
             ),
             mask=token_mask[:, None] & token_mask[None, :] & causal,
             other=0.0,
@@ -186,7 +190,7 @@ def chunk_kda_bwd_delta_h_triton_kernel(
         )
 
         last_token = token_start + valid_tokens - 1
-        gate_base = ptr_offset((last_token, head), (H * K, K))
+        gate_base = ptr_offset((last_token, head), key_strides)
         gate_1 = tl.load(gk + gate_base + key_1).to(tl.float32)
         gate_2 = tl.load(gk + gate_base + key_2).to(tl.float32)
         d_state_1 *= exp2(gate_1, FASTMATH)[:, None]
@@ -343,21 +347,8 @@ def chunk_kda_bwd_delta_h_triton(
     if isinstance(qg, FakeTensor):
         return dh, d_initial_state, dv
 
-    use_int64_offsets = requires_int64_offsets(
-        qg,
-        kg,
-        w,
-        d_output,
-        aqk,
-        gk,
-        d_final_state,
-        dh,
-        d_initial_state,
-        dv,
-        cu_seqlens,
-        chunk_offsets,
-    )
-    chunk_kda_bwd_delta_h_triton_kernel[(num_sequences * heads, _VALUE_DIM // _BLOCK_VALUE)](
+    launch_addressed(
+        chunk_kda_bwd_delta_h_triton_kernel[(num_sequences * heads, _VALUE_DIM // _BLOCK_VALUE)],
         qg,
         kg,
         w,
@@ -381,7 +372,6 @@ def chunk_kda_bwd_delta_h_triton(
         IS_RAGGED=metadata is not None,
         USE_FINAL_STATE=d_final_state is not None,
         STORE_INITIAL_STATE=initial_state is not None,
-        USE_INT64_OFFSETS=use_int64_offsets,
         FASTMATH=fastmath,
         enable_reflect_ftz=fastmath,
         num_warps=4,

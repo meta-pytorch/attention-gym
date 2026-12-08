@@ -41,6 +41,7 @@ def _wd_backward(q, k, v, gate, beta, do, cu, lens, state, d_final, scale, num_s
     """T pass -> checkpoint recompute -> bprop for packed ``[T, H, D]`` operands; dq/dk are
     reduced over each key head's value-head group as the drivers do."""
     from attn_gym.linear._delta_rule.warpdrive import gdn_bprop, gdn_recompute
+    from attn_gym.linear._delta_rule.warpdrive.common import chunk_series_rows
 
     tokens, heads, d = v.shape
     beta = beta.float()
@@ -49,7 +50,7 @@ def _wd_backward(q, k, v, gate, beta, do, cu, lens, state, d_final, scale, num_s
     items = _table(lens, heads, cu)
     count = torch.tensor([items.shape[0]], dtype=torch.int32, device="cuda")
     ckpt = torch.empty(
-        gdn_recompute.checkpoint_rows(tokens, len(lens)), heads, d, d, dtype=k.dtype, device="cuda"
+        chunk_series_rows(tokens, len(lens), B_T), heads, d, d, dtype=k.dtype, device="cuda"
     )
     gdn_recompute.gdn_recompute(k, v, gate, tinv, items, count, ckpt, state_in=state)
 

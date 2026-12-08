@@ -7,6 +7,7 @@ execution passes real tensors to the Triton launcher, which chooses the grid and
 from __future__ import annotations
 
 import torch
+from torch import Tensor
 
 _SCHEMA_ARGS = (
     "(Tensor query, Tensor key_cache, Tensor value_cache, Tensor block_table, Tensor indices,"
@@ -22,14 +23,64 @@ torch.library.define(
 )
 
 
-def _decode_cuda(query, *args, return_lse: bool, batch_invariant: bool = False):
+def _decode_cuda(
+    query: Tensor,
+    key: Tensor,
+    value: Tensor,
+    table: Tensor,
+    indices: Tensor,
+    cu_q: Tensor,
+    used: Tensor,
+    topk_length: Tensor | None,
+    window_key: Tensor | None,
+    window_value: Tensor | None,
+    window_table: Tensor | None,
+    sink: Tensor | None,
+    index_block_size: int,
+    window_size: int,
+    scale: float,
+    *,
+    return_lse: bool,
+    batch_invariant: bool = False,
+) -> tuple[Tensor, Tensor | None]:
+    if query.dtype not in (torch.float16, torch.bfloat16):
+        raise ValueError(
+            f"The fused paged_sparse_decode needs float16 or bfloat16 inputs, got {query.dtype}."
+        )
+    for name, dim in (("head_dim", query.shape[-1]), ("head_dim_v", value.shape[-1])):
+        if dim < 16 or dim & (dim - 1):
+            raise ValueError(
+                f"The fused paged_sparse_decode needs {name} to be a power of two of at least "
+                f"16, got {dim}; use impl='reference'."
+            )
+    kv = key, value, table
+    # An explicitly supplied window is a distinct source even when its tensors alias KV.
+    shared_window = window_key is None
+    # An unused separate cache must not force wide addressing or a new specialization.
+    window_kv = (
+        kv if shared_window or window_size == 0 else (window_key, window_value, window_table)
+    )
     if batch_invariant:
         from .._batch_invariant import paged_forward
     else:
         from .impl.triton import paged_sparse_decode as paged_forward
 
-    with torch.cuda.device(query.device):
-        return paged_forward(query, *args, return_lse=return_lse)
+    with torch.cuda.device(query.get_device()):
+        return paged_forward(
+            query,
+            kv,
+            indices,
+            cu_q,
+            used,
+            topk_length,
+            window_kv,
+            sink,
+            index_block_size,
+            window_size,
+            scale,
+            shared_window=shared_window,
+            return_lse=return_lse,
+        )
 
 
 torch.library.impl(

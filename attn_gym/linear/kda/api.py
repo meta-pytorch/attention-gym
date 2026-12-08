@@ -14,6 +14,7 @@ Use ``impl`` to select fused kernels or the eager reference where available.
 from __future__ import annotations
 
 import sys
+from collections.abc import Mapping
 from functools import partial
 from numbers import Real
 from typing import Literal
@@ -21,7 +22,9 @@ from typing import Literal
 import torch
 
 from attn_gym._backends.autotune import should_autotune
+from attn_gym.backends import dispatch_fused
 from attn_gym.linear._delta_rule.constants import DEFAULT_CHUNK_SIZE as _CHUNK_SIZE
+from attn_gym.linear._delta_rule.recurrent_ops import validate_recurrent_state_mode
 from attn_gym.linear._delta_rule.reference import reference_delta_rule
 from attn_gym.linear._delta_rule.state_checkpoints import validate_state_checkpoints
 from attn_gym.linear._delta_rule.validation import (
@@ -90,7 +93,7 @@ def chunk_kda(
     output_final_state: bool = False,
     fastmath: bool = True,
     impl: Impl | str = Impl.FUSED,
-    kernel_options: KernelOptions | None = None,
+    kernel_options: KernelOptions | Mapping[str, object] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Apply chunk-parallel KDA for training and prefill.
 
@@ -135,24 +138,26 @@ def chunk_kda(
             precision" in ``docs/linear.md``). The reference backend uses normal PyTorch math
             for either value. Configure gate production separately with ``bound_gate`` or
             ``gate_transform``.
-        impl: ``"fused"`` uses optimized kernels and ``"reference"`` uses
-            differentiable eager PyTorch in FP32. There is no automatic fallback between
-            the two.
+        impl: ``"fused"`` uses a registered device handler if available, or the
+            optimized CUDA kernels otherwise. ``"reference"`` uses differentiable eager
+            PyTorch in FP32. There is no automatic fallback between the two.
         kernel_options: Backend-specific options. This is a sneaky BC trick.
             It is annoying to have a bunch of kwargs that its hard to know when they apply
             but, this trick allows us to add new options without breaking the API. I will
             do my best to add new options by providing a nice typed dict and hopefully
             your agent will now how to use this and be able to find the right option to wiggle.
-            See :class:`attn_gym.linear.types.KernelOptions`. With ``"backend": "auto"`` (default),
-            both FP16 and BF16 use warpdrive on supported SM100-family GPUs with CuTeDSL
-            installed; other devices use Triton (see "Chunk backend selection" in
+            Registered device handlers receive these options unchanged. For the built-in CUDA
+            options, see :class:`attn_gym.linear.types.KernelOptions`. The default backend,
+            ``"auto"``, uses warpdrive for FP16 and BF16 on supported SM100-family GPUs with
+            CuTeDSL installed; other CUDA devices use Triton (see "Chunk backend selection" in
             ``docs/linear.md``). ``"autotune"`` (default ``True``) tunes Triton
             configurations. Warpdrive chooses a plan without benchmarking.
             ``"intra_chunk_dtypes"`` sets warpdrive operand precision in forward and backward.
             BF16 kernels accept ``"tf32+bf16"`` (TF32 decay, BF16 solve; default), ``"tf32"``
             or ``"bf16"``. FP16 kernels have one fixed set and reject the option.
             Replay-backed ``paged_chunk_kda`` uses BF16 even for FP16 inputs. Incompatible
-            choices raise on every implementation. See "Operand precision" in ``docs/linear.md``.
+            choices raise on the CUDA and reference paths. See "Operand precision" in
+            ``docs/linear.md``.
             With explicit warpdrive, ``"batch_invariant": True`` keeps each sequence's outputs,
             final state and gradients bitwise independent of its neighbors.
             ``"exact_recompute"`` (omit to infer it from grad mode) keeps a warpdrive forward
@@ -163,8 +168,6 @@ def chunk_kda(
         per logical sequence or ``None``.
     """
     selected_impl = resolve_impl(impl)
-    options = resolve_kernel_options(kernel_options)
-    autotune = should_autotune(options.autotune)
     validate_kda_inputs(
         q,
         k,
@@ -176,30 +179,12 @@ def chunk_kda(
         op_name="chunk_kda",
         gate_name="gate",
     )
-    intra_chunk_dtypes = resolve_intra_chunk_dtypes(
-        options.intra_chunk_dtypes, kernel_dtype(q, k, v), op_name="chunk_kda"
-    )
     scale = resolve_scale(scale, q.shape[-1])
     if selected_impl is Impl.FUSED:
-        if resolve_chunk_backend(options.backend, q) == "warpdrive":
-            return _warpdrive_chunk_forward(
-                q,
-                k,
-                v,
-                gate,
-                beta,
-                initial_state,
-                cu_seqlens=cu_seqlens,
-                scale=scale,
-                output_final_state=output_final_state,
-                fastmath=fastmath,
-                split_backward=options.split_backward,
-                split_forward=options.split_forward,
-                intra_chunk_dtypes=intra_chunk_dtypes,
-                batch_invariant=options.batch_invariant,
-                exact_recompute=options.exact_recompute,
-            )
-        return _fused_chunk_forward(
+        return dispatch_fused(
+            "chunk_kda",
+            q.device,
+            _chunk_kda_cuda,
             q,
             k,
             v,
@@ -210,9 +195,13 @@ def chunk_kda(
             scale=scale,
             output_final_state=output_final_state,
             fastmath=fastmath,
-            autotune=autotune,
-            schedule=options.schedule,
+            kernel_options=kernel_options,
         )
+
+    options = resolve_kernel_options(kernel_options)
+    resolve_intra_chunk_dtypes(
+        options.intra_chunk_dtypes, kernel_dtype(q, k, v), op_name="chunk_kda"
+    )
     return reference_delta_rule(
         partial(naive_chunk_kda, chunk_size=_CHUNK_SIZE),
         q,
@@ -225,6 +214,58 @@ def chunk_kda(
         initial_state=initial_state,
         cu_seqlens=cu_seqlens,
         output_final_state=output_final_state,
+    )
+
+
+def _chunk_kda_cuda(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    gate: torch.Tensor,
+    beta: torch.Tensor,
+    initial_state: torch.Tensor | None,
+    *,
+    cu_seqlens: torch.Tensor | None,
+    scale: float,
+    output_final_state: bool,
+    fastmath: bool,
+    kernel_options: KernelOptions | Mapping[str, object] | None,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    options = resolve_kernel_options(kernel_options)
+    intra_chunk_dtypes = resolve_intra_chunk_dtypes(
+        options.intra_chunk_dtypes, kernel_dtype(q, k, v), op_name="chunk_kda"
+    )
+    if resolve_chunk_backend(options.backend, q) == "warpdrive":
+        return _warpdrive_chunk_forward(
+            q,
+            k,
+            v,
+            gate,
+            beta,
+            initial_state,
+            cu_seqlens=cu_seqlens,
+            scale=scale,
+            output_final_state=output_final_state,
+            fastmath=fastmath,
+            split_backward=options.split_backward,
+            split_forward=options.split_forward,
+            intra_chunk_dtypes=intra_chunk_dtypes,
+            batch_invariant=options.batch_invariant,
+            exact_recompute=options.exact_recompute,
+        )
+    return _fused_chunk_forward(
+        q,
+        k,
+        v,
+        gate,
+        beta,
+        initial_state,
+        cu_seqlens=cu_seqlens,
+        scale=scale,
+        output_final_state=output_final_state,
+        fastmath=fastmath,
+        autotune=should_autotune(options.autotune),
+        schedule=options.schedule,
     )
 
 
@@ -270,7 +311,9 @@ def paged_chunk_kda(
             advancing that slot. This is useful when a slot has just been assigned.
         kernel_options: Backend, schedule, precision and batch invariance follow ``chunk_kda``.
             Replay casts Q/K/V to BF16 before choosing operand precision. Paged execution does
-            not support split schedules. ``"autotune"`` only tunes Triton kernels.
+            not support split schedules. ``"autotune"`` only tunes Triton kernels. Static Triton
+            schedules launch one program per 64-token chunk slot and raise ``ValueError`` past
+            65,535 slots, about 33,000 replay requests; ``"schedule": "persistent"`` does not.
         replay_state: Optional :class:`ReplayState` persistent cache.
             Q, K, and V use BF16, gate and beta use FP32, and count uses int32. The five
             token caches have shape ``[num_slots, 64, ...]``; every count must remain in
@@ -288,8 +331,9 @@ def paged_chunk_kda(
             ``total_input_capacity + 63 * num_requests`` rounded up to a multiple of 64 and five
             tail buffers shaped ``[num_requests, 64, ...]``, plus routing and compute
             intermediates. CUDA graph users such as vLLM must budget this workspace for every
-            captured bucket. Graph replay may change packed offsets, slot routing, initialization
-            flags, and replay counts while tensor shapes remain fixed to that bucket.
+            captured bucket. The pack capacity (before rounding) must fit signed int32 offsets.
+            Graph replay may change packed offsets, slot routing, initialization flags, and replay
+            counts while tensor shapes remain fixed to that bucket.
 
         state_checkpoints: Optional per-sequence checkpoints written into caller-chosen slots of a
             state pool. See :class:`attn_gym.linear.StateCheckpoints` for layout and boundary
@@ -507,16 +551,16 @@ def recurrent_kda(
         gate_name="gate",
         allow_grouped_heads=True,
     )
-    if state_indices is not None:
-        if initial_state is None:
-            raise ValueError("state_indices requires initial_state as the paged state pool")
-        if output_final_state:
-            raise ValueError("state_indices advances the pool in place; drop output_final_state")
-        validate_paged_state(q, v, initial_state, cu_seqlens, state_indices, has_initial_state)
-        if selected_impl is not Impl.FUSED:
-            raise ValueError("state_indices requires impl='fused'")
-    elif has_initial_state is not None:
-        raise ValueError("has_initial_state requires state_indices")
+    validate_recurrent_state_mode(
+        q,
+        v,
+        initial_state,
+        cu_seqlens,
+        state_indices,
+        has_initial_state,
+        output_final_state=output_final_state,
+        impl=selected_impl,
+    )
     scale = resolve_scale(scale, q.shape[-1])
     if selected_impl is Impl.FUSED:
         return _fused_recurrent_forward(

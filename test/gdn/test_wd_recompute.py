@@ -60,10 +60,11 @@ def _table(lens, heads, cu, warmup=None):
 
 def _run(k, v, gate, beta, cu, lens, state, items, max_ctas=None, op=None):
     from attn_gym.linear._delta_rule.warpdrive import gdn_recompute
+    from attn_gym.linear._delta_rule.warpdrive.common import chunk_series_rows
 
     heads, d_k, d_v = gate.shape[1], k.shape[2], v.shape[2]
     tinv, _, _ = chunk_inverses(k, gate, beta, cu)
-    ckpt_rows = gdn_recompute.checkpoint_rows(sum(lens), len(lens)) + 1  # + a row past the series
+    ckpt_rows = chunk_series_rows(sum(lens), len(lens), B_T) + 1  # + a row past the series
     ckpt = torch.empty(ckpt_rows, heads, d_v, d_k, dtype=k.dtype, device="cuda")
     ckpt.view(torch.int16).fill_(POISON)
     n_items = torch.tensor([items.shape[0]], dtype=torch.int32, device="cuda")

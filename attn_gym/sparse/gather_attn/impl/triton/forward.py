@@ -8,9 +8,9 @@ from triton.tools.tensor_descriptor import TensorDescriptor
 from attn_gym._backends.triton.tune import TritonTuner, tuning_key
 from attn_gym._backends.triton.utils import (
     can_use_tma,
+    launch_addressed,
     offset_strides,
     ptr_offset,
-    requires_int64_offsets,
 )
 
 from ..routing import require_grouped_schedule, uses_grouped_schedule
@@ -342,7 +342,7 @@ def _gather_attn_fwd_shared(
     if USE_INT64_OFFSETS:
         sequence = sequence.to(tl.int64)
     batch = tl.program_id(1)
-    head_block = tl.program_id(2)
+    head_block = tl.program_id(2).to(S.dtype)
     if in_dense_tile(tile_spans_ptr, batch, sequence, S, DENSE_TILE_QUERIES):
         return
 
@@ -385,7 +385,7 @@ def _gather_attn_fwd_shared(
     if TOPK and RESOLVED_INDICES:
         offsets_k = tl.arange(0, BLOCK_K)
         selected_rows_ptr = kv_indices_ptr + ptr_offset((batch, sequence, 0), KV_INDICES_STRIDES)
-        selected_count = tl.load(selected_counts_ptr + batch * S + sequence)
+        selected_count = tl.load(selected_counts_ptr + batch * S + sequence).to(S.dtype)
         full_end = selected_count // BLOCK_K * BLOCK_K
         for selected_start in tl.range(0, full_end, BLOCK_K, num_stages=SPARSE_STAGES):
             accumulator, running_max, running_sum = _resolved_sparse_tile(
@@ -434,7 +434,9 @@ def _gather_attn_fwd_shared(
     elif TOPK:
         # Keep on-chip storage bounded when the selected set contains hundreds of entries.
         offsets_k = tl.arange(0, BLOCK_K)
-        for selected_start in tl.range(0, TOPK, BLOCK_K, num_stages=SPARSE_STAGES):
+        for selected_start in tl.range(
+            0, tl.cast(TOPK, S.dtype), BLOCK_K, num_stages=SPARSE_STAGES
+        ):
             selected_offsets = selected_start + offsets_k
             selected_idx = tl.load(
                 kv_indices_ptr
@@ -595,14 +597,14 @@ def _gather_attn_fwd_dense(
         (LSE_BATCH_STRIDE, LSE_HEAD_STRIDE, LSE_STRIDES[0]), USE_INT64_OFFSETS
     )
 
-    tile = tl.program_id(0)
+    tile = tl.program_id(0).to(S.dtype)
     batch = tl.program_id(1)
-    kv_head = tl.program_id(2)
+    kv_head = tl.program_id(2).to(S.dtype)
     tile_row = batch.to(tl.int64) * num_tiles + tile
     span_hi = tl.load(tile_spans_ptr + tile_row * 2 + 1)
     if span_hi < 0:
         return
-    span_lo = tl.load(tile_spans_ptr + tile_row * 2)
+    span_lo = tl.load(tile_spans_ptr + tile_row * 2).to(S.dtype)
 
     positions, heads, row_mask = dense_tile_rows(
         tile, kv_head, 0, S, H // KV_HEADS, TILE_QUERIES, BLOCK_M, USE_INT64_OFFSETS
@@ -867,7 +869,7 @@ _FWD_TMA = TritonTuner(
 
 ROPE_REQUIREMENTS = (
     "Triton gather_attn supports key-only RoPE tensors only on the shared-KV schedule: "
-    "Ampere or newer, BF16, shared KV, 16-128 heads, latent width <= 128 or 512, RoPE width "
+    "Ampere or newer, BF16, shared KV, 1-128 heads, latent width <= 128 or 512, RoPE width "
     "16, 32, 64, or 128, with sparse RoPE (and local RoPE under a window) broadcast across heads."
 )
 
@@ -990,18 +992,6 @@ def _launch_grouped_forward(
     lse = torch.empty((batch, heads, seq_len), dtype=torch.float32, device=query.device)
     has_cu_seqlens = cu_seqlens is not None
     num_documents = cu_seqlens.numel() - 1 if has_cu_seqlens else 0
-    use_int64_offsets = requires_int64_offsets(
-        query,
-        sparse_kv,
-        local_kv,
-        sparse_v,
-        local_v,
-        kv_indices,
-        output,
-        lse,
-        cu_seqlens,
-        cu_seqlens_k,
-    )
     group = heads // kv_heads
     # tl.dot needs at least 16 rows; partial head tiles are masked. The D cap matches the
     # shared schedule's head tile for wide heads.
@@ -1017,10 +1007,11 @@ def _launch_grouped_forward(
     tile_spans = None
     if dense_shape is not None:
         tile_spans, _ = plan_dense_tiles(
-            selected_counts, spans, cu_seqlens, tile_queries, document_bounds=False
+            selected_counts, spans, cu_seqlens, tile_queries, mask_words, document_bounds=False
         )
         num_tiles = tile_spans.shape[1]
-        _FWD_DENSE[(num_tiles, batch, kv_heads)](
+        launch_addressed(
+            _FWD_DENSE[(num_tiles, batch, kv_heads)],
             query,
             sparse_kv,
             sparse_v,
@@ -1047,13 +1038,13 @@ def _launch_grouped_forward(
             MASK_WORDS=mask_words,
             SCALE=scale,
             HAS_CU_SEQLENS=has_cu_seqlens,
-            USE_INT64_OFFSETS=use_int64_offsets,
             TILE_QUERIES=tile_queries,
             BLOCK_M=DENSE_TILE_ROWS,
             BLOCK_D=block_d,
             autotune=autotune,
         )
-    _FWD_GROUPED[(seq_len, batch, kv_heads * triton.cdiv(group, block_h))](
+    launch_addressed(
+        _FWD_GROUPED[(seq_len, batch, kv_heads * triton.cdiv(group, block_h))],
         query,
         sparse_kv,
         local_kv,
@@ -1091,7 +1082,6 @@ def _launch_grouped_forward(
         WINDOW=sliding_window_size,
         SCALE=scale,
         HAS_CU_SEQLENS=has_cu_seqlens,
-        USE_INT64_OFFSETS=use_int64_offsets,
         BLOCK_H=block_h,
         BLOCK_D=block_d,
         RESOLVED_INDICES=True,
@@ -1131,9 +1121,6 @@ def _launch_forward(
     if not sliding_window_size:
         # Kernels never read local tensors without a window, so they are passed as None.
         local_kv = local_v = local_rope = None
-    if query_rope is not None and query_rope.shape[-1] == 0:
-        # Zero-width RoPE adds nothing to the scores.
-        query_rope = sparse_rope = local_rope = None
     schedule = forward_schedule(
         query,
         sparse_kv,
@@ -1172,26 +1159,14 @@ def _launch_forward(
     num_documents = cu_seqlens.numel() - 1 if has_cu_seqlens else 0
     if query_rope is not None:
         query_rope = query_rope.contiguous()
-    use_int64_offsets = requires_int64_offsets(
-        query,
-        sparse_kv,
-        local_kv,
-        query_rope,
-        sparse_rope,
-        local_rope,
-        kv_indices,
-        output,
-        lse,
-        cu_seqlens,
-        cu_seqlens_k,
-    )
 
     # This head-major schedule shares each gathered key tile across the query heads.
     if schedule == "shared":
         rope_dim = 0 if query_rope is None else query_rope.shape[-1]
         block_h, key_rows = shared_forward_tiles(query, rope_dim)
         block_k = max(16, min(key_rows, triton.next_power_of_2(topk)))
-        _FWD_SHARED[(seq_len, batch, triton.cdiv(heads, block_h))](
+        launch_addressed(
+            _FWD_SHARED[(seq_len, batch, triton.cdiv(heads, block_h))],
             query,
             sparse_kv,
             local_kv,
@@ -1229,7 +1204,7 @@ def _launch_forward(
             WINDOW=sliding_window_size,
             SCALE=scale,
             HAS_CU_SEQLENS=has_cu_seqlens,
-            USE_INT64_OFFSETS=use_int64_offsets,
+            int64_offsets=topk + block_k - 1 >= 2**31,
             BLOCK_H=block_h,
             BLOCK_K=block_k,
             BLOCK_D=block_d,
@@ -1250,6 +1225,8 @@ def _launch_forward(
     num_local_tiles = (
         triton.cdiv(sliding_window_size + block_m - 1, block_n) if sliding_window_size else 0
     )
+    # The final local tile includes masked lanes past the final query.
+    wide_counts = max(seq_len + block_m + block_n, sliding_window_size + block_m) >= 2**31
     grid = (triton.cdiv(seq_len, block_m), batch * heads)
     if schedule == "tma":
         query_desc = TensorDescriptor.from_tensor(query, [1, 1, block_m, block_d])
@@ -1259,7 +1236,8 @@ def _launch_forward(
             else TensorDescriptor.from_tensor(local_kv, [1, 1, block_n, block_d])
         )
         output_desc = TensorDescriptor.from_tensor(output, [1, 1, block_m, block_d])
-        _FWD_TMA[grid](
+        launch_addressed(
+            _FWD_TMA[grid],
             query_desc,
             sparse_kv,
             local_desc,
@@ -1281,7 +1259,7 @@ def _launch_forward(
             WINDOW=sliding_window_size,
             SCALE=scale,
             HAS_CU_SEQLENS=has_cu_seqlens,
-            USE_INT64_OFFSETS=use_int64_offsets,
+            int64_offsets=wide_counts,
             NUM_LOCAL_TILES=num_local_tiles,
             BLOCK_M=block_m,
             BLOCK_N=block_n,
@@ -1289,7 +1267,8 @@ def _launch_forward(
             autotune=autotune,
         )
     else:
-        _gather_attn_fwd[grid](
+        launch_addressed(
+            _gather_attn_fwd[grid],
             query,
             sparse_kv,
             local_kv,
@@ -1313,7 +1292,7 @@ def _launch_forward(
             WINDOW=sliding_window_size,
             SCALE=scale,
             HAS_CU_SEQLENS=has_cu_seqlens,
-            USE_INT64_OFFSETS=use_int64_offsets,
+            int64_offsets=wide_counts,
             NUM_LOCAL_TILES=num_local_tiles,
             BLOCK_M=block_m,
             BLOCK_N=block_n,

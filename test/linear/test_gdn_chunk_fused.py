@@ -439,6 +439,37 @@ def test_paged_chunk_raw_operator_registration(state_dtype: torch.dtype):
     )
 
 
+def test_paged_chunk_grid_limit_rejects_before_advancing_state():
+    """A rejected call must leave the cache as it was, so the caller can retry it."""
+    q, k, v, gate, beta, _state = make_inputs(tokens=64, key_heads=1, value_heads=2)
+    cu_seqlens = torch.tensor([0, 64], device="cuda", dtype=torch.int32)
+    metadata = prepare_ragged_chunk_metadata(cu_seqlens, q.shape[1], 64)
+    cumulative = _plain_gate_scan_op(
+        gate.unsqueeze(-1), cu_seqlens, metadata.chunk_offsets, False
+    ).squeeze(-1)
+    state_cache = torch.randn(2, 2, 128, 128, device="cuda")
+    expected = state_cache.clone()
+    state_indices = torch.tensor([1], device="cuda", dtype=torch.int32)
+
+    with pytest.raises(ValueError, match="grid-y limit"):
+        chunk_fwd_packed_paged_op(
+            q,
+            k,
+            v,
+            cumulative,
+            beta,
+            state_cache,
+            state_indices,
+            None,
+            cu_seqlens,
+            metadata.chunk_offsets,
+            65536,
+            128**-0.5,
+            False,
+        )
+    assert torch.equal(state_cache, expected)
+
+
 @pytest.mark.parametrize("head_dim", [64, 128])
 @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
 def test_paged_chunk_matches_gather_scatter(state_dtype: torch.dtype, head_dim: int):
@@ -753,6 +784,79 @@ def test_packed_caller_masks_inactive_capacity_gradients():
         )
 
 
+@pytest.mark.usefixtures("nan_filled_empty", "no_benchmarking")
+def test_packed_backward_ignores_nan_slack_on_graph_replay():
+    """Only active rows affect gradients, and dgate is zero in the replay's inactive suffix."""
+    inputs = make_inputs(tokens=192, key_heads=1, value_heads=4, requires_grad=True)
+    generator = torch.Generator(device="cuda").manual_seed(29)
+    state = torch.randn(3, 4, 128, 128, device="cuda", generator=generator, requires_grad=True)
+    d_output = torch.randn(
+        inputs[2].shape, dtype=inputs[2].dtype, device="cuda", generator=generator
+    )
+    d_state = torch.randn(state.shape, device="cuda", generator=generator)
+    boundaries = ([0, 65, 65, 151], [0, 0, 63, 119])
+    offsets = torch.tensor(boundaries, device="cuda", dtype=torch.int32)
+    cu_seqlens = offsets[0].clone()
+    leaves = (*inputs[:5], state)
+
+    def backward(leaves, d_output):
+        output, final_state = chunk_gdn(
+            *leaves,
+            cu_seqlens=cu_seqlens,
+            output_final_state=True,
+            impl="fused",
+            kernel_options={"autotune": False},
+        )
+        assert final_state is not None
+        return torch.autograd.grad((output, final_state), leaves, (d_output, d_state))
+
+    with torch.autograd.set_multithreading_enabled(False):
+        backward(leaves, d_output)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = backward(leaves, d_output)
+
+    for bounds, next_offsets in zip(boundaries, offsets, strict=True):
+        active = bounds[-1]
+        cu_seqlens.copy_(next_offsets)
+        with torch.no_grad():
+            for tensor in (*leaves[:5], d_output):
+                tensor[:, active:].fill_(torch.nan)
+        graph.replay()
+        compact = tuple(t[:, :active].detach().contiguous().requires_grad_() for t in leaves[:5])
+        expected = backward((*compact, state), d_output[:, :active].contiguous())
+        for actual, reference in zip(captured[:5], expected[:5], strict=True):
+            assert torch.isfinite(actual[:, :active]).all()
+            torch.testing.assert_close(actual[:, :active], reference, rtol=0, atol=0)
+        torch.testing.assert_close(captured[5], expected[5], rtol=0, atol=0)
+        assert not captured[3][:, active:].any()
+
+
+@pytest.mark.parametrize("packed", [False, True], ids=["dense", "packed"])
+@pytest.mark.usefixtures("no_benchmarking")
+def test_backward_reuses_forward_w_u_specialization(packed, triton_compiles):
+    """Ordinary backward does not need the staged gated-query kernel specialization."""
+    q, k, v, gate, beta, _state = make_inputs(
+        tokens=128, key_heads=1, value_heads=2, head_dim=64, requires_grad=True
+    )
+    cu_seqlens = cumulative_sequence_offsets((65, 63)) if packed else None
+    output, _ = chunk_gdn(
+        q,
+        k,
+        v,
+        gate,
+        beta,
+        cu_seqlens=cu_seqlens,
+        impl="fused",
+        kernel_options={"autotune": False},
+    )
+    kernel = "scalar_recompute_w_u_kg_kernel"
+    assert triton_compiles[kernel] == 1
+    torch.autograd.grad(output, (q, k, v, gate, beta), torch.ones_like(output))
+    assert triton_compiles[kernel] == 1
+
+
 @pytest.mark.parametrize("tokens", [64, 65])
 def test_aligned_outer_strided_qkv_matches_compact(tokens: int):
     """Preserve aligned token-strided QKV without changing forward or backward results."""
@@ -853,6 +957,42 @@ def test_eager_backward_uses_registered_operator(has_initial_state: bool, state_
             assert_matches_low_precision_reference(actual, golden, reference, name)
 
 
+@pytest.mark.parametrize("packed", [False, True])
+def test_offset_width_specializations_match(monkeypatch, packed: bool):
+    """Dense and packed forward/backward produce the same bits at either address width."""
+    *inputs, cu_seqlens = make_gdn_test_inputs(
+        [61, 69] if packed else 128,
+        key_heads=1,
+        value_heads=2,
+        key_dim=128,
+        value_dim=128,
+        seed=29,
+        state_scale=1.0,
+        sigmoid_beta=True,
+    )
+    v = inputs[2]
+    cotangent = torch.randn_like(v)
+
+    def run() -> tuple[torch.Tensor, ...]:
+        leaves = tuple(tensor.detach().clone().requires_grad_() for tensor in inputs)
+        output, final_state = chunk_gdn(
+            *leaves,
+            cu_seqlens=cu_seqlens,
+            output_final_state=True,
+            kernel_options={"autotune": False},
+        )
+        loss = (output * cotangent).sum() + final_state.square().sum()
+        return output, final_state, *torch.autograd.grad(loss, leaves)
+
+    width_flag = "attn_gym._backends.triton.utils.force_int64_offsets"
+    monkeypatch.setattr(width_flag, False)
+    narrow = run()
+    monkeypatch.setattr(width_flag, True)
+    wide = run()
+    for expected, actual in zip(narrow, wide, strict=True):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize(("batch", "tokens"), [(1, 65), (2, 129)])
 def test_fp16_no_initial_state_final_state_gradients(batch: int, tokens: int):
     """Preserve small FP32 state cotangents across a partial FP16 chunk."""
@@ -928,14 +1068,18 @@ def test_state_gate_term_contracts_in_fp32(dtype: torch.dtype):
     assert_relative_rms_within(actual, expected, "dgate", max_eps=0.05, source_dtype=dtype)
 
 
-def test_int64_layouts_fail_before_kernel_launch(monkeypatch):
-    """Reject wide layouts until every new Triton kernel has an i64 specialization."""
-    import attn_gym.linear.gdn.impl.chunk as chunk_impl
-
-    monkeypatch.setattr(chunk_impl, "requires_int64_offsets", lambda *args: True)
-    inputs = make_inputs(tokens=64)
-    with pytest.raises(ValueError, match="int64 tensor offsets"):
-        chunk_gdn(*inputs[:5], impl="fused")
+@pytest.mark.parametrize("op", [chunk_bwd_op, chunk_bwd_with_state_grad_op])
+def test_raw_backward_rejects_short_chunk_offsets_before_launch(op):
+    q = torch.empty(1, 64, 1, 64, device="cuda", dtype=torch.bfloat16)
+    gate = q.new_empty(q.shape[:3], dtype=torch.float32)
+    state = gate.new_empty(2, 1, 64, 64)
+    cu_seqlens = cumulative_sequence_offsets([32, 32])
+    chunk_offsets = torch.tensor([0, 1, 2], device="cuda", dtype=torch.int32)[:-1]
+    with (
+        patch("triton.runtime.jit.JITFunction.run", side_effect=AssertionError("Triton launch")),
+        pytest.raises(ValueError, match="matching .*shapes"),
+    ):
+        op(q, q, q, gate, gate, q, q, None, state, cu_seqlens, chunk_offsets, 64**-0.5, False)
 
 
 def test_raw_ops_reject_pre_ampere_devices(monkeypatch):

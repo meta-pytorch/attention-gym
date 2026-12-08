@@ -190,7 +190,7 @@ def fixture_trace(events=(), peer_events=None, tma_verdict="verified", **changes
         _ws_chans={"a": chan},
         _ws_raw_bars={},
         _ws_raw_barrier_access="",
-        _ws_tma={"a": SimpleNamespace(verdict=tma_verdict)},
+        _ws_results=SimpleNamespace(tma={"a": SimpleNamespace(verdict=tma_verdict)}),
     )
     roles = [RoleEvents("p", (0,), False, list(events), None)]
     if peer_events is not None:

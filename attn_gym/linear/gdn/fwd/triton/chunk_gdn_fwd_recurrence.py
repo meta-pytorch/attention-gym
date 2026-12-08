@@ -11,8 +11,8 @@ import triton
 import triton.language as tl
 from triton.tools.tensor_descriptor import TensorDescriptor
 
-from attn_gym._backends.cute.utils import get_device_properties
-from attn_gym._backends.triton.utils import ptr_offset
+from attn_gym._backends.arch import get_device_properties
+from attn_gym._backends.triton.utils import launch_addressed, offset_strides, ptr_offset
 from attn_gym.linear._delta_rule.triton.chunk_scheduler import RaggedChunkMetadata
 from attn_gym.linear.kda.fwd.triton.chunk_delta_h import _delta_h_launch
 
@@ -33,12 +33,15 @@ def chunk_gdn_fwd_recurrence_kernel(
     BT: tl.constexpr,
     BV: tl.constexpr,
     NUM_STAGES: tl.constexpr,
+    USE_INT64_OFFSETS: tl.constexpr,
 ):
     """Keep one KxBV state tile resident while traversing BT64 chunks."""
+    gate_strides = offset_strides((H, 1), USE_INT64_OFFSETS)
     batch_head = tl.program_id(0)
     value_tile = tl.program_id(1)
     batch = batch_head // H
     head = batch_head % H
+    gate_batch = batch.to(tl.int64) if USE_INT64_OFFSETS else batch
     state_vk = initial_state_desc.load([batch, head, value_tile * BV, 0])
     state = tl.trans(tl.reshape(state_vk, [BV, K])).to(tl.float32)
     for chunk in tl.range(0, T // BT, warp_specialize=True, num_stages=NUM_STAGES):
@@ -55,9 +58,11 @@ def chunk_gdn_fwd_recurrence_kernel(
             tl.reshape(v_new.to(u.dtype), [1, BT, 1, BV]),
         )
 
-        final_gate = tl.load(
-            cumulative_gate + ptr_offset((batch * T + token + BT - 1, head), (H, 1))
-        ).to(tl.float32)
+        gate_chunk = chunk.to(tl.int64) if USE_INT64_OFFSETS else chunk
+        gate_token = gate_batch * T + gate_chunk * BT + (BT - 1)
+        final_gate = tl.load(cumulative_gate + ptr_offset((gate_token, head), gate_strides)).to(
+            tl.float32
+        )
         state *= tl.exp2(final_gate)
         restored_key = tl.reshape(k_desc.load([batch, token, head, 0]), [BT, K])
         state = tl.dot(tl.trans(restored_key), v_new.to(restored_key.dtype), acc=state)
@@ -99,7 +104,8 @@ def chunk_gdn_fwd_recurrence_dense(
     h = torch.empty(batch, chunks, heads, key_dim, value_dim, dtype=k.dtype, device=k.device)
     v_new = torch.empty_like(u)
     final_state = torch.empty_like(initial_state)
-    chunk_gdn_fwd_recurrence_kernel[(batch * heads, value_dim // block_value)](
+    launch_addressed(
+        chunk_gdn_fwd_recurrence_kernel[(batch * heads, value_dim // block_value)],
         TensorDescriptor.from_tensor(k, [1, 64, 1, key_dim]),
         TensorDescriptor.from_tensor(w, [1, 64, 1, key_dim]),
         TensorDescriptor.from_tensor(u, [1, 64, 1, block_value]),

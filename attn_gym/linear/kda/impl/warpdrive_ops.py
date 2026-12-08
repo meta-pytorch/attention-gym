@@ -10,6 +10,7 @@ from collections.abc import Callable
 import torch
 
 from attn_gym._backends.cute import normalize_compact_tensor, normalize_tma_tensor
+from attn_gym._cu_seqlens import validate_packed_offsets
 from attn_gym.linear._delta_rule.operand_layout import (
     normalize_cu_seqlens,
     normalize_scalar_rows,
@@ -19,28 +20,25 @@ from attn_gym.linear._delta_rule.state_checkpoints import (
     state_checkpoints_from_op_args,
     validate_state_checkpoints,
 )
-from attn_gym.linear._delta_rule.validation import validate_packed_offsets_tensor
 
-# The registered op names keep the backend's former ``cudnn`` name so that serialized graphs
-# and exported programs that reference them still load. Append new arguments so old positional
-# calls still bind. Defaults keep the original operand precision for the Q/K/V dtype and the
-# shape-dependent work plans, not the historical rounding of backward intermediates.
-# ``exact_recompute=False`` lets small packs share the prep, as those graphs did.
+# Append new arguments so existing positional calls still bind. Defaults keep the original
+# operand precision for the Q/K/V dtype and the shape-dependent work plans, not the historical
+# rounding of backward intermediates. ``exact_recompute=False`` lets small packs share the prep.
 torch.library.define(
-    "attn_gym::kda_chunk_cudnn_packed_fwd",
+    "attn_gym::kda_chunk_warpdrive_packed_fwd",
     "(Tensor q, Tensor k, Tensor v, Tensor gate, Tensor beta, Tensor cu_seqlens, "
     'bool split, float scale, bool fastmath=True, str intra_chunk_dtypes="bf16", '
     "bool batch_invariant=False, bool exact_recompute=False) -> Tensor",
 )
 torch.library.define(
-    "attn_gym::kda_chunk_cudnn_packed_fwd_with_initial_state",
+    "attn_gym::kda_chunk_warpdrive_packed_fwd_with_initial_state",
     "(Tensor q, Tensor k, Tensor v, Tensor gate, Tensor beta, "
     "Tensor initial_state, Tensor cu_seqlens, float scale, bool fastmath=True, "
     'str intra_chunk_dtypes="bf16", bool batch_invariant=False, bool exact_recompute=False) '
     "-> Tensor",
 )
 torch.library.define(
-    "attn_gym::kda_chunk_cudnn_packed_fwd_with_state",
+    "attn_gym::kda_chunk_warpdrive_packed_fwd_with_state",
     "(Tensor q, Tensor k, Tensor v, Tensor gate, Tensor beta, "
     "Tensor initial_state, Tensor cu_seqlens, float scale, bool fastmath=True, "
     'bool nonempty=False, str intra_chunk_dtypes="bf16", bool batch_invariant=False, '
@@ -56,14 +54,14 @@ torch.library.define(
     "str intra_chunk_dtypes, SymInt entry_rows) -> (Tensor, Tensor, Tensor)",
 )
 torch.library.define(
-    "attn_gym::kda_chunk_cudnn_packed_fwd_paged",
+    "attn_gym::kda_chunk_warpdrive_packed_fwd_paged",
     "(Tensor q, Tensor k, Tensor v, Tensor gate, Tensor beta, Tensor(a!) state_cache, "
     "Tensor state_indices, Tensor? has_initial_state, Tensor cu_seqlens, float scale, "
     'str intra_chunk_dtypes="bf16", bool batch_invariant=False, Tensor(b!)? checkpoint_states=None, '
     "Tensor? checkpoint_positions=None, Tensor? checkpoint_slots=None) -> Tensor",
 )
 torch.library.define(
-    "attn_gym::kda_chunk_cudnn_packed_local_bwd",
+    "attn_gym::kda_chunk_warpdrive_packed_local_bwd",
     "(Tensor q, Tensor k, Tensor v, Tensor gate, Tensor beta, Tensor d_output, "
     "Tensor cu_seqlens, bool split, float scale, bool fastmath=True, "
     'str intra_chunk_dtypes="bf16", bool batch_invariant=False, Tensor? entry_states=None) '
@@ -71,14 +69,14 @@ torch.library.define(
 )
 # Fixed-arity pair over one launcher: only the with-state backward returns the entry cotangent.
 torch.library.define(
-    "attn_gym::kda_chunk_cudnn_packed_bwd_with_state",
+    "attn_gym::kda_chunk_warpdrive_packed_bwd_with_state",
     "(Tensor q, Tensor k, Tensor v, Tensor gate, Tensor beta, Tensor d_output, "
     "Tensor cu_seqlens, Tensor initial_state, Tensor? d_final_state, float scale, "
     'bool fastmath=True, str intra_chunk_dtypes="bf16", bool batch_invariant=False, '
     "Tensor? entry_states=None) -> (Tensor, Tensor, Tensor, Tensor, Tensor, Tensor)",
 )
 torch.library.define(
-    "attn_gym::kda_chunk_cudnn_packed_bwd_with_exit_cotangent",
+    "attn_gym::kda_chunk_warpdrive_packed_bwd_with_exit_cotangent",
     "(Tensor q, Tensor k, Tensor v, Tensor gate, Tensor beta, Tensor d_output, "
     "Tensor cu_seqlens, Tensor? d_final_state, float scale, bool fastmath=True, "
     'str intra_chunk_dtypes="bf16", bool batch_invariant=False, Tensor? entry_states=None) '
@@ -329,7 +327,7 @@ def _packed_fwd_paged_cuda(
     template = value
     # The pool is advanced in place, so it is validated rather than copied.
     q, k, value, gate, beta, cu_seqlens = _normalize_operands(q, k, value, gate, beta, cu_seqlens)
-    validate_packed_offsets_tensor(cu_seqlens, q.device)
+    validate_packed_offsets(cu_seqlens, q.device, require_cuda=True)
     backend = _backend(q)
     checkpoints = state_checkpoints_from_op_args(
         checkpoint_states, checkpoint_positions, checkpoint_slots
@@ -516,31 +514,35 @@ def _packed_bwd_with_exit_cotangent_cuda(
     )[:5]
 
 
-torch.library.impl("attn_gym::kda_chunk_cudnn_packed_fwd", "CUDA", _packed_fwd_cuda)
+torch.library.impl("attn_gym::kda_chunk_warpdrive_packed_fwd", "CUDA", _packed_fwd_cuda)
 torch.library.impl(
-    "attn_gym::kda_chunk_cudnn_packed_fwd_with_initial_state",
+    "attn_gym::kda_chunk_warpdrive_packed_fwd_with_initial_state",
     "CUDA",
     _packed_fwd_with_initial_state_cuda,
 )
 torch.library.impl(
-    "attn_gym::kda_chunk_cudnn_packed_fwd_with_state", "CUDA", _packed_fwd_with_state_cuda
+    "attn_gym::kda_chunk_warpdrive_packed_fwd_with_state", "CUDA", _packed_fwd_with_state_cuda
 )
 torch.library.impl(
     "attn_gym::kda_chunk_warpdrive_packed_fwd_entry_states", "CUDA", _packed_fwd_entry_states_cuda
 )
-torch.library.impl("attn_gym::kda_chunk_cudnn_packed_fwd_paged", "CUDA", _packed_fwd_paged_cuda)
-torch.library.impl("attn_gym::kda_chunk_cudnn_packed_local_bwd", "CUDA", _packed_local_bwd_cuda)
 torch.library.impl(
-    "attn_gym::kda_chunk_cudnn_packed_bwd_with_state", "CUDA", _packed_bwd_with_state_cuda
+    "attn_gym::kda_chunk_warpdrive_packed_fwd_paged", "CUDA", _packed_fwd_paged_cuda
 )
 torch.library.impl(
-    "attn_gym::kda_chunk_cudnn_packed_bwd_with_exit_cotangent",
+    "attn_gym::kda_chunk_warpdrive_packed_local_bwd", "CUDA", _packed_local_bwd_cuda
+)
+torch.library.impl(
+    "attn_gym::kda_chunk_warpdrive_packed_bwd_with_state", "CUDA", _packed_bwd_with_state_cuda
+)
+torch.library.impl(
+    "attn_gym::kda_chunk_warpdrive_packed_bwd_with_exit_cotangent",
     "CUDA",
     _packed_bwd_with_exit_cotangent_cuda,
 )
 
 
-@torch.library.register_fake("attn_gym::kda_chunk_cudnn_packed_fwd")
+@torch.library.register_fake("attn_gym::kda_chunk_warpdrive_packed_fwd")
 def _packed_fwd_fake(
     q,
     k,
@@ -560,7 +562,7 @@ def _packed_fwd_fake(
     return _empty_like_token_operand(value)
 
 
-@torch.library.register_fake("attn_gym::kda_chunk_cudnn_packed_fwd_with_initial_state")
+@torch.library.register_fake("attn_gym::kda_chunk_warpdrive_packed_fwd_with_initial_state")
 def _packed_fwd_with_initial_state_fake(
     q,
     k,
@@ -580,7 +582,7 @@ def _packed_fwd_with_initial_state_fake(
     return _empty_like_token_operand(value)
 
 
-@torch.library.register_fake("attn_gym::kda_chunk_cudnn_packed_fwd_with_state")
+@torch.library.register_fake("attn_gym::kda_chunk_warpdrive_packed_fwd_with_state")
 def _packed_fwd_with_state_fake(
     q,
     k,
@@ -629,7 +631,7 @@ def _packed_fwd_entry_states_fake(
     return _empty_like_token_operand(value), final_state, entry_states
 
 
-@torch.library.register_fake("attn_gym::kda_chunk_cudnn_packed_fwd_paged")
+@torch.library.register_fake("attn_gym::kda_chunk_warpdrive_packed_fwd_paged")
 def _packed_fwd_paged_fake(
     q,
     k,
@@ -655,7 +657,7 @@ def _token_gradients_fake(q, k, value, gate, beta):
     return tuple(_empty_like_token_operand(tensor) for tensor in (q, k, value, gate, beta))
 
 
-@torch.library.register_fake("attn_gym::kda_chunk_cudnn_packed_local_bwd")
+@torch.library.register_fake("attn_gym::kda_chunk_warpdrive_packed_local_bwd")
 def _packed_local_bwd_fake(
     q,
     k,
@@ -674,7 +676,7 @@ def _packed_local_bwd_fake(
     return _token_gradients_fake(q, k, value, gate, beta)
 
 
-@torch.library.register_fake("attn_gym::kda_chunk_cudnn_packed_bwd_with_state")
+@torch.library.register_fake("attn_gym::kda_chunk_warpdrive_packed_bwd_with_state")
 def _packed_bwd_with_state_fake(
     q,
     k,
@@ -698,7 +700,7 @@ def _packed_bwd_with_state_fake(
     )
 
 
-@torch.library.register_fake("attn_gym::kda_chunk_cudnn_packed_bwd_with_exit_cotangent")
+@torch.library.register_fake("attn_gym::kda_chunk_warpdrive_packed_bwd_with_exit_cotangent")
 def _packed_bwd_with_exit_cotangent_fake(
     q,
     k,
@@ -717,23 +719,27 @@ def _packed_bwd_with_exit_cotangent_fake(
     return _token_gradients_fake(q, k, value, gate, beta)
 
 
-chunk_warpdrive_packed_fwd_op = torch.ops.attn_gym.kda_chunk_cudnn_packed_fwd.default
-chunk_warpdrive_packed_fwd_paged_op = torch.ops.attn_gym.kda_chunk_cudnn_packed_fwd_paged.default
+chunk_warpdrive_packed_fwd_op = torch.ops.attn_gym.kda_chunk_warpdrive_packed_fwd.default
+chunk_warpdrive_packed_fwd_paged_op = (
+    torch.ops.attn_gym.kda_chunk_warpdrive_packed_fwd_paged.default
+)
 chunk_warpdrive_packed_fwd_entry_states_op = (
     torch.ops.attn_gym.kda_chunk_warpdrive_packed_fwd_entry_states.default
 )
 chunk_warpdrive_packed_fwd_with_initial_state_op = (
-    torch.ops.attn_gym.kda_chunk_cudnn_packed_fwd_with_initial_state.default
+    torch.ops.attn_gym.kda_chunk_warpdrive_packed_fwd_with_initial_state.default
 )
 chunk_warpdrive_packed_fwd_with_state_op = (
-    torch.ops.attn_gym.kda_chunk_cudnn_packed_fwd_with_state.default
+    torch.ops.attn_gym.kda_chunk_warpdrive_packed_fwd_with_state.default
 )
-chunk_warpdrive_packed_local_bwd_op = torch.ops.attn_gym.kda_chunk_cudnn_packed_local_bwd.default
+chunk_warpdrive_packed_local_bwd_op = (
+    torch.ops.attn_gym.kda_chunk_warpdrive_packed_local_bwd.default
+)
 chunk_warpdrive_packed_bwd_with_state_op = (
-    torch.ops.attn_gym.kda_chunk_cudnn_packed_bwd_with_state.default
+    torch.ops.attn_gym.kda_chunk_warpdrive_packed_bwd_with_state.default
 )
 chunk_warpdrive_packed_bwd_with_exit_cotangent_op = (
-    torch.ops.attn_gym.kda_chunk_cudnn_packed_bwd_with_exit_cotangent.default
+    torch.ops.attn_gym.kda_chunk_warpdrive_packed_bwd_with_exit_cotangent.default
 )
 
 

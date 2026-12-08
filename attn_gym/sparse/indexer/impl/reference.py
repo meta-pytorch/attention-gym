@@ -120,7 +120,7 @@ def launch(
     if cu_seqlens is not None:
         positions = torch.arange(queries, device=q.device, dtype=torch.int32)
         # Empty documents are skipped; capacity tails receive an empty interval.
-        documents = torch.searchsorted(cu_seqlens[1:], positions, right=True, out_int32=True)
+        documents = torch.searchsorted(cu_seqlens[1:], positions, right=True)
         starts = cu_seqlens_k.index_select(0, documents)
         ends = cu_seqlens_k.index_select(0, (documents + 1).clamp(max=cu_seqlens_k.shape[0] - 1))
         if causal:

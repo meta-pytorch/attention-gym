@@ -178,6 +178,24 @@ def test_create_vsa_block_mask_matches_mask_mod_blocks():
     torch.testing.assert_close(mask_mod_block_mask.to_dense(), expected)
 
 
+@pytest.mark.parametrize(
+    "builder,partial_blocks,full_blocks",
+    [
+        (create_vsa_block_mask, [0, 2], [1]),
+        (partial(create_vsa_flash_block_mask, kv_block_size=2), [0], [2, 3, 4]),
+    ],
+)
+def test_vsa_block_masks_pack_only_nonempty_blocks(builder, partial_blocks, full_blocks):
+    mask = builder(
+        torch.tensor([[[[2, 0, 1]]]]),
+        tile_numel=4,
+        num_kv_tiles=3,
+        variable_block_sizes=torch.tensor([1, 4, 2]),
+    )
+    assert mask.kv_indices.flatten()[: mask.kv_num_blocks.item()].tolist() == partial_blocks
+    assert mask.full_kv_indices.flatten()[: mask.full_kv_num_blocks.item()].tolist() == full_blocks
+
+
 def test_validate_vsa_block_mask_inputs_rejects_invalid_ranges():
     topk_indices = torch.tensor([[[[0, 4]]]], dtype=torch.int32)
 

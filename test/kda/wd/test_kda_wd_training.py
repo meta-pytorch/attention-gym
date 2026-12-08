@@ -438,8 +438,9 @@ def test_warpdrive_kernel_options_are_strict() -> None:
     )
     with pytest.raises(ValueError, match="unsupported chunk_kda kernel options"):
         resolve_kernel_options({"unknown": True})
-    with pytest.raises(ValueError, match="must be 'auto', 'fused', 'warpdrive', or 'cudnn'"):
-        resolve_kernel_options({"backend": "triton"})
+    for backend in ("triton", "cudnn"):  # "cudnn" was warpdrive's former name
+        with pytest.raises(ValueError, match="must be 'auto', 'fused', or 'warpdrive'"):
+            resolve_kernel_options({"backend": backend})
     for name in ("split_backward", "split_forward", "batch_invariant"):
         with pytest.raises(TypeError, match="must be a bool"):
             resolve_kernel_options({name: 1})

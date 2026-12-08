@@ -69,10 +69,10 @@ import cutlass
 import cutlass.utils.blackwell_helpers as sm100_utils
 import torch
 from cuda.bindings import driver as cuda
-from cutlass import Float32, Int32, Int64, cute
+from cutlass import Float32, Int32, cute
 from cutlass.cute.nvgpu import cpasync, tcgen05
 
-from attn_gym.linear._delta_rule.wd_support import HEAD_DIMS
+from attn_gym.linear._delta_rule.wd_support import HEAD_DIMS, IO_DTYPE_NAMES
 from attn_gym.warpdrive import (
     Consumer,
     LastEntry,
@@ -90,27 +90,35 @@ from attn_gym.warpdrive import (
     Warps,
     WarpSpecialized,
     WorkCursor,
-    WorkMap,
     WorkStream,
     role,
 )
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_strided_tensor
 from attn_gym.warpdrive.compat import LayoutEnum
 
+from .common import (
+    COMPUTE_END,
+    IO_CUTE_DTYPES,
+    WORK_ITEM_FIELDS,
+    WRITE_START,
+)
+from .common import KDA_B_T as B_T
+from .contract import op_dtype_name
 from .kda_bprop import scale_du, stage_scaled_do
 from .kda_common import (
-    B_T,
     TF32_TILE_BYTES,
-    WORK_ITEM_FIELDS,
     OperandDtypes,
     box128,
     decay_fragment_offsets,
+    decay_operands,
     decay_stage_addresses,
+    exp_gate_prefix,
     gate_offset,
+    gate_tile,
     invert_solve,
     lds_f32,
     lds_v4,
-    lds_v4_f32,
+    load_log_gate,
     load_rows,
     load_state,
     mma_decay_16x16,
@@ -120,21 +128,23 @@ from .kda_common import (
     solve_mma,
     solve_mma_desc,
     solve_tile_desc,
+    store_gate_prefix,
     store_solve_operand,
     store_tf32_k_major,
     sts_f32,
     sts_tf32x8,
     swz32,
-    swz128,
 )
 from .ptx import (
     f16x2_to_f32,
     fmul2,
     fp32_to_fp16,
+    ld_shared_f32,
     ldmatrix,
     st_global_v4_f32,
     st_shared_v4,
     stmatrix,
+    swizzle_xor_128b,
     tmem_ld,
     tmem_st,
 )
@@ -157,35 +167,12 @@ from .umma import (
     mma_ts,
     smem_desc,
 )
+from .work_item import SummaryRows
 
-LOG2_E = 1.4426950408889634
 RAW_STAGES = 2
 BETA_STAGES = 4
 DECAY_STAGES = 2
 INTER_STAGES = 2
-
-_CUTE_DTYPES = {"fp16": cutlass.Float16, "bf16": cutlass.BFloat16}
-_IO_NAMES = {torch.float16: "fp16", torch.bfloat16: "bf16"}
-
-
-@dataclass(frozen=True)
-class SummaryItems(WorkMap):
-    """Rows of a split-K work table: ``(sequence, head, write_start, compute_end, start, end)``,
-    chunks counted from the sequence's first token ``start``."""
-
-    words = 6
-
-    def count64(self, space):
-        table, _ = space
-        return Int64(table.shape[0])
-
-    def decode(self, index, space, state):
-        table, _ = space
-        row = (table[index, 0], table[index, 1], table[index, 2], table[index, 5])
-        return True, (*row, table[index, 6], table[index, 7]), state
-
-    def get_key(self) -> str:
-        return "kda_bprop_summary_items"
 
 
 @dataclass(frozen=True)
@@ -236,7 +223,7 @@ class KdaBpropSummary(WarpSpecialized):
             )
         self.io, self.d_k, self.d_v, self.seeded = io, d_k, d_v, seeded
         self.fastmath = fastmath
-        self.io_dtype = io_t = _CUTE_DTYPES[io]
+        self.io_dtype = io_t = IO_CUTE_DTYPES[io]
         self.precision = precision if precision is not None else operand_dtypes(io, "bf16")
         self.tf32_decay = self.precision.decay_dtype == "tf32"
         self.tf32_solve = self.precision.solve_dtype == "tf32"
@@ -298,7 +285,7 @@ class KdaBpropSummary(WarpSpecialized):
             .region("nbdy", B_T // 2)  # (-beta dY)16: the K term's A operand
             .region("du_in", B_T if self.tf32_solve else B_T // 2)  # dO, then dU
         )
-        self.work = WorkStream(mapping=SummaryItems(), schedule=OneShot())
+        self.work = WorkStream(mapping=SummaryRows(WRITE_START, COMPUTE_END), schedule=OneShot())
 
     def tma_slot_rows(self, heads: int) -> int:
         """Rows of the TMA slot buffer: Q, K, gate and dO, keyed by head."""
@@ -474,8 +461,10 @@ class KdaBpropSummary(WarpSpecialized):
         col = channel - segment * 32
         # fp32 gate rows as TMA lays them out, and the in-place exp2(g) exchange (row ^ segment
         # swizzle, upstream's layout).
-        gate_offsets = [opaque_i32(seg_base + swz128(j, col, 4)) for j in range(8)]
-        prefix_offsets = [opaque_i32(seg_base + swz128(j ^ segment, col, 4)) for j in range(8)]
+        gate_offsets = [opaque_i32(seg_base + swizzle_xor_128b(j, col, 4)) for j in range(8)]
+        prefix_offsets = [
+            opaque_i32(seg_base + swizzle_xor_128b(j ^ segment, col, 4)) for j in range(8)
+        ]
         geo = (lane, channel, segment, seg_base, col, gate_offsets, prefix_offsets)
         while work.valid:
             _seq, _head, write_start, compute_end, start, end = work.item
@@ -494,8 +483,6 @@ class KdaBpropSummary(WarpSpecialized):
         d_k = self.d_k
         dk_halves = d_k // 64
         channel_rows = d_k // 4
-        store_rows = B_T * channel_rows // 32
-        store_row_base = (lane // channel_rows) * store_rows
         decay_row = warp * 4 + lane // 8
         lane_in_row = lane - (lane // 8) * 8
         rh = raw.wait()
@@ -504,36 +491,12 @@ class KdaBpropSummary(WarpSpecialized):
         rh.access("Gate", read=True, write=True, by="threads")
         s_gate = params.s_g + rh.index * (d_k * B_T * 4)
         # ---- gate prefix scan (log2 domain), exp2 -------------------------------------------
-        g = cute.make_rmem_tensor((B_T,), Float32)
-        for row in cutlass.range_constexpr(B_T):
-            g[row] = lds_f32(s_gate + 4 * (gate_offsets[row % 8] + row * 32)) * Float32(LOG2_E)
-        ragged = chunk_start + B_T > seqlen
-        if ragged:  # padded rows carry no decay
-            for row in cutlass.range_constexpr(B_T):
-                g[row] = Float32(0.0) if chunk_start + row >= seqlen else g[row]
-        acc = Float32(0.0)
-        for pair in cutlass.range_constexpr(B_T // 2):
-            g0 = g[2 * pair]
-            g1 = g[2 * pair + 1]
-            p0, pair_sum = cute.arch.add_packed_f32x2((acc, g0), (g0, g1))
-            p1 = acc + pair_sum
-            g[2 * pair] = p0
-            g[2 * pair + 1] = p1
-            acc = p1
-        for row in cutlass.range_constexpr(B_T):
-            g[row] = cute.math.exp2(g[row], fastmath=self.fastmath)
+        g = load_log_gate(s_gate, gate_offsets, Float32)
+        ragged = exp_gate_prefix(g, chunk_start, seqlen, self.fastmath)
         # exp2(g) in place over this raw gate stage: a channel's stores land in slots that only
         # its own warp read, and the warp sync orders every lane's reads before them.
         cute.arch.sync_warp()
-        for row_off in cutlass.range_constexpr(store_rows):
-            if cutlass.const_expr(channel_rows < 32):
-                row = store_row_base + row_off
-                value = g[row_off + B_T // 2] if lane >= channel_rows else g[row_off]
-                idx = seg_base + swz128(row ^ segment, row * 32 + col, 4)
-            else:
-                value = g[row_off]
-                idx = prefix_offsets[row_off % 8] + row_off * 32
-            sts_f32(s_gate + 4 * idx, value)
+        store_gate_prefix(s_gate, g, lane, segment, seg_base, col, prefix_offsets, d_k)
         # ---- decay scale exp2(g_last) per key channel -> CG1 ---------------------------------
         with dscale.produce() as dh:
             if lane < channel_rows:
@@ -566,32 +529,18 @@ class KdaBpropSummary(WarpSpecialized):
         dims = [
             half * 64 + lane_in_row * 8 + grp * 4 for half in range(dk_halves) for grp in (0, 1)
         ]
+        layout = gate_tile(d_k)
         exp_g = []
         exp_last = []
         for f_dim in dims:
-            exp_g += lds_v4_f32(s_gate + gate_offset(decay_row, f_dim, d_k))
-            exp_last += lds_v4_f32(s_gate + gate_offset(B_T - 1, f_dim, d_k))
+            exp_g += ld_shared_f32(s_gate + gate_offset(decay_row, f_dim, layout), 4)
+            exp_last += ld_shared_f32(s_gate + gate_offset(B_T - 1, f_dim, layout), 4)
         rh.release()
 
         # ---- K decay / K inv ----------------------------------------------------------------
-        kd_pack = []
-        ki_pack = []
-        kr_pack = []
-        kd32 = []  # FP32 decay operands before rounding to TF32.
-        ki32 = []
-        for i in cutlass.range_constexpr(dk_halves * 4):
-            kd0, kd1 = fmul2(raw_k[2 * i], raw_k[2 * i + 1], exp_g[2 * i], exp_g[2 * i + 1])
-            kd_pack.append(fp32_to_fp16(kd0, kd1, dtype=io))
-            inv0 = cute.math.rcp(exp_g[2 * i], approx=True, ftz=self.fastmath)
-            inv1 = cute.math.rcp(exp_g[2 * i + 1], approx=True, ftz=self.fastmath)
-            ki0, ki1 = fmul2(raw_k[2 * i], raw_k[2 * i + 1], inv0, inv1)
-            if cutlass.const_expr(self.tf32_decay):
-                kd32 += [kd0, kd1]
-                ki32 += [ki0, ki1]
-            else:
-                ki_pack.append(fp32_to_fp16(ki0, ki1, dtype=io))
-            kr0, kr1 = fmul2(ki0, ki1, exp_last[2 * i], exp_last[2 * i + 1])
-            kr_pack.append(fp32_to_fp16(kr0, kr1, dtype=io))
+        kd_pack, ki_pack, kr_pack, kd32, ki32 = decay_operands(
+            raw_k, exp_g, exp_last, io, self.tf32_decay, self.fastmath
+        )
         with kk.produce() as kh:
             kh.access("Kdecay", write=True, by="threads")
             if cutlass.const_expr(self.tf32_decay):
@@ -1014,7 +963,7 @@ class KdaBpropSummary(WarpSpecialized):
                 fp32_to_fp16(vals[2 * p], vals[2 * p + 1], dtype=self.io_dtype) for p in range(8)
             ]
             for grp in cutlass.range_constexpr(4):
-                f = lds_v4_f32(s_scale + 4 * (i * 16 + grp * 4))
+                f = ld_shared_f32(s_scale + 4 * (i * 16 + grp * 4), 4)
                 for t in cutlass.range_constexpr(2):
                     k = grp * 4 + 2 * t
                     vals[k], vals[k + 1] = fmul2(vals[k], vals[k + 1], f[2 * t], f[2 * t + 1])
@@ -1042,7 +991,7 @@ class KdaBpropSummary(WarpSpecialized):
             cute.arch.fence_view_async_tmem_load()
             scaled = []
             for grp in cutlass.range_constexpr(8):
-                f = lds_v4_f32(s_scale + 4 * (i * 32 + grp * 4))
+                f = ld_shared_f32(s_scale + 4 * (i * 32 + grp * 4), 4)
                 for t in cutlass.range_constexpr(2):
                     k = grp * 4 + 2 * t
                     s0, s1 = fmul2(vec[k], vec[k + 1], f[2 * t], f[2 * t + 1])
@@ -1236,7 +1185,6 @@ def bundle_hook(
     gate_dtype,
     d_k: int,
     d_v: int,
-    log_gate: bool,
     fastmath: bool = True,
     *,
     precision: OperandDtypes | None = None,
@@ -1244,11 +1192,10 @@ def bundle_hook(
     """The zero-seeded op for launch bundles that run it inside their own ``@cute.jit`` host:
     ``op.launch(q, k, gate, do, beta, d_initial_state, None, work_items, work_count, tma_slots,
     scale, stream)``."""
-    if not log_gate or gate_dtype is not Float32:
+    if gate_dtype is not Float32:
         raise ValueError("the KDA bprop summary takes fp32 natural-log gates")
-    names = {cutlass.Float16: "fp16", cutlass.BFloat16: "bf16"}
     return KdaBpropSummary(
-        names[io_dtype], d_k, d_v, seeded=False, fastmath=fastmath, precision=precision
+        op_dtype_name(io_dtype), d_k, d_v, seeded=False, fastmath=fastmath, precision=precision
     )
 
 
@@ -1301,7 +1248,7 @@ def kda_bprop_summary(
     """Fill ``d_initial_state`` (``[N, H, d_v, d_k]`` fp32, row-contiguous) for the work table
     (see the module docstring); packed ``[T, H, D]`` operands, fp32 natural-log gate
     ``[T, H, d_k]`` and beta ``[T, H]``; ``d_final_state`` seeds every item's exit cotangent."""
-    if q.dtype not in _IO_NAMES or {k.dtype, do.dtype} != {q.dtype}:
+    if q.dtype not in IO_DTYPE_NAMES or {k.dtype, do.dtype} != {q.dtype}:
         raise TypeError(f"q, k and do must share a 16-bit dtype, got {q.dtype}/{k.dtype}")
     if gate.dtype != torch.float32 or beta.dtype != torch.float32:
         raise TypeError("gate and beta must be fp32")
@@ -1313,13 +1260,13 @@ def kda_bprop_summary(
     heads = gate.shape[1]
     if heads % q.shape[1] or heads % k.shape[1] or do.shape[1] != heads:
         raise ValueError("heads must match dO and be a multiple of the query and key head counts")
-    op = KdaBpropSummary(
-        _IO_NAMES[q.dtype],
+    op = KdaBpropSummary.get_or_build(
+        IO_DTYPE_NAMES[q.dtype],
         q.shape[-1],
         do.shape[-1],
         d_final_state is not None,
         fastmath,
-        precision=operand_dtypes(_IO_NAMES[q.dtype], intra_chunk_dtypes),
+        precision=operand_dtypes(IO_DTYPE_NAMES[q.dtype], intra_chunk_dtypes),
     )
     slots = new_tma_slots(op.tma_slot_rows(heads), q.device)
     compile_kda_bprop_summary(op)(

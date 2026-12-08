@@ -10,8 +10,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-import attn_gym.linear._delta_rule.triton.affine_summary_fwd as triton_fwd
-import attn_gym.linear._delta_rule.triton.affine_summary_rev as triton_rev
+from attn_gym._backends.triton import utils as triton_utils
 from attn_gym.linear._delta_rule import summaries
 from attn_gym.linear._delta_rule.summaries import build_state_grad_summaries, build_state_summaries
 from attn_gym.linear._delta_rule.triton.work_items import compose_work_items, plan_work_items
@@ -188,7 +187,7 @@ def state_grad_summary_reference(
 
 
 def test_affine_summaries_support_int64_tensor_strides():
-    """Compile wide-address kernels for realistic long-sequence batch strides."""
+    """A large, unreachable stride on the batch singleton must not change the result."""
     qg, kg, w, u, dout, aqk, cumulative_gate = make_summary_inputs(19)
 
     expected_forward = build_state_summary(kg, w, u, cumulative_gate)
@@ -220,6 +219,7 @@ def test_affine_summaries_support_forced_int64_offsets(budget, monkeypatch):
     monkeypatch.setattr(summaries, "plan_work_budget", plan_budget)
     qg, kg, w, u, dout, aqk, cumulative_gate = make_summary_inputs(20, tokens=640)
 
+    monkeypatch.setattr(triton_utils, "force_int64_offsets", False)
     expected_forward = build_state_summary(kg, w, u, cumulative_gate)
     expected_reverse = build_state_grad_summary(
         qg,
@@ -232,9 +232,7 @@ def test_affine_summaries_support_forced_int64_offsets(budget, monkeypatch):
     )
     assert plan_budget.call_count == 2
     plan_budget.reset_mock()
-    wide_offsets = Mock(return_value=True)
-    monkeypatch.setattr(triton_fwd, "requires_int64_offsets", wide_offsets)
-    monkeypatch.setattr(triton_rev, "requires_int64_offsets", wide_offsets)
+    monkeypatch.setattr(triton_utils, "force_int64_offsets", True)
 
     actual_forward = build_state_summary(kg, w, u, cumulative_gate)
     actual_reverse = build_state_grad_summary(
@@ -250,7 +248,6 @@ def test_affine_summaries_support_forced_int64_offsets(budget, monkeypatch):
     torch.testing.assert_close(actual_forward, expected_forward, rtol=0, atol=0)
     torch.testing.assert_close(actual_reverse, expected_reverse, rtol=0, atol=0)
     assert plan_budget.call_count == 2
-    assert wide_offsets.call_count == 2
 
 
 def test_affine_summaries_accept_misaligned_contiguous_storage():
@@ -433,6 +430,7 @@ WORK_LAYOUTS = [
     pytest.param([[0, 300], [300, 300], [300, 428], [428, 500], [500, 640]], 4, id="mixed"),
     pytest.param([[0, 32768]] + [[32768, 32768]] * 7, 18, id="one-long-seven-empty"),
     pytest.param([[0, 640]], 1, id="single-range-single-item"),
+    pytest.param([[0, 2**31 - 1]], 3, id="largest-packed-boundary"),
     pytest.param([[0, 64], [64, 128]], 18, id="more-budget-than-chunks"),
     pytest.param([[0, 100], [100, 30000], [30000, 32768]], 18, id="uneven"),
 ]
@@ -600,6 +598,23 @@ def test_affine_summaries_reject_torch_export_instead_of_emitting_empty_outputs(
         torch.export.export(ForwardSummary(), (x, x, x, gate), strict=False)
     with pytest.raises(TypeError, match="does not support torch.export"):
         torch.export.export(ReverseSummary(), (x, x, x, x, aqk, gate), strict=False)
+
+
+def test_scalar_gate_summaries_match_expanded_gates_across_token_counts(triton_compiles):
+    """Each direction needs only two specializations: a gate per head or a gate per channel."""
+    for tokens in (1, 16, 129):
+        qg, kg, w, u, dout, aqk, gate = make_summary_inputs(37, tokens=tokens, heads=2)
+        scalar = gate[..., 0].contiguous()
+        vector = scalar[..., None].expand_as(gate).contiguous()
+        for summary in (
+            partial(build_state_summary, kg, w, u),
+            partial(build_state_grad_summary, qg, kg, w, dout, aqk, scale=128**-0.5),
+        ):
+            assert torch.equal(
+                summary(scalar).view(torch.int32), summary(vector).view(torch.int32)
+            )
+    for name in ("affine_summary_fwd_kernel", "affine_summary_rev_kernel"):
+        assert triton_compiles[name] == 2
 
 
 def test_build_state_summary_cuda_graph_replay():

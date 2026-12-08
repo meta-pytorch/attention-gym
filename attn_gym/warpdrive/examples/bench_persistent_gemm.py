@@ -2,7 +2,7 @@
 
 Run under gpu-run. Compilation, allocation, reference checks and capture are untimed.
 Each graph holds ``CALLS_PER_GRAPH`` calls with fixed, reused buffers. Times are microseconds
-per call. Alternate variant order across rounds to reduce timing bias; report the minimum
+per call. Rotate variant order across rounds to reduce timing bias; report the minimum
 round median. Shared-GPU interference can still affect it.
 
 A variant label is ``mm`` (cuBLAS through ``torch.mm``) or ``single``/``pair`` (one CTA or a
@@ -25,7 +25,7 @@ from attn_gym.warpdrive import (
     CtaPair,
     StaticPersistent,
 )
-from attn_gym.warpdrive.examples.bench_support import benchmark_cuda_graph_stats, settle
+from attn_gym.warpdrive.examples.bench_support import capture, time_graphs
 from attn_gym.warpdrive.examples.persistent_gemm import (
     PersistentGemm,
     compile_persistent_gemm,
@@ -100,22 +100,8 @@ def run_shape(m, n, k, labels, samples, rounds) -> dict:
         err = (out.float() - ref).abs().max().item()
         if not torch.isfinite(out).all() or err > 2**-6 * ref.abs().max().item() + 1e-2:
             raise AssertionError((label, err))
-    graphs = {}
-    for label, call in calls.items():
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            for _ in range(CALLS_PER_GRAPH):
-                call()
-        graphs[label] = graph
-        graph.replay()
-    torch.cuda.synchronize()
-    settle(graphs.values(), seconds=2.0)
-    medians = {label: [] for label in calls}
-    for round_idx in range(rounds):
-        order = list(calls) if round_idx % 2 == 0 else list(reversed(calls))
-        for label in order:
-            stats = benchmark_cuda_graph_stats(graphs[label], num_iters=samples, warmup_iters=2)
-            medians[label].append(stats.median_us / CALLS_PER_GRAPH)
+    graphs = {label: capture(call, CALLS_PER_GRAPH) for label, call in calls.items()}
+    medians = time_graphs(graphs, rounds, samples)
     flops = 2 * m * n * k
     best = {label: min(v) for label, v in medians.items()}
     tflops = {label: flops / us / 1e6 for label, us in best.items()}

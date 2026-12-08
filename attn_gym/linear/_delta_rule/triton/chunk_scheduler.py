@@ -84,12 +84,12 @@ import torch
 import triton
 import triton.language as tl
 
+from attn_gym._backends.triton.utils import launch_addressed
+
 # The op-wrapped metadata builder is re-exported so every caller routes the offsets
 # launch through the registered scheduler op instead of tracing it directly.
 from attn_gym.linear._delta_rule.chunk_schedule import (
     RaggedChunkMetadata,
-    ResolvedSchedule,
-    ScheduleKind,
     ScheduleRequest,
     chunk_capacity,
     prepare_ragged_chunk_metadata,
@@ -135,42 +135,25 @@ class GridScheduler:
     metadata: RaggedChunkMetadata
     ctas_per_sm: int = PERSISTENT_CTAS_PER_SM
 
-    @staticmethod
     def _resolve(
+        self,
         request: ScheduleRequest,
-        eligible: bool,
         capacity_tasks: int,
-        workers: int,
-        requirement: str,
-        auto_persistent: bool = True,
-    ) -> ResolvedSchedule:
-        """Translate caller policy into one concrete schedule.
-
-        ``eligible`` says whether a persistent kernel exists for the input, so an explicit
-        PERSISTENT request fails without it. ``auto_persistent`` only steers AUTO; explicit
-        requests ignore it.
-        """
+        device: torch.device | str,
+        *,
+        auto_persistent: bool,
+    ) -> int | None:
+        """Return the persistent worker count, or None for the static grid."""
         validate_schedule_request(request)
-        if request is ScheduleRequest.PERSISTENT and not eligible:
-            raise ValueError(f"persistent scheduling requires {requirement}")
-        if capacity_tasks == 0:
-            return ResolvedSchedule(ScheduleKind.STATIC, workers, capacity_tasks)
-        if request is ScheduleRequest.AUTO:
-            persistent = (
-                eligible and auto_persistent and capacity_tasks > PERSISTENT_AUTO_WAVES * workers
-            )
-        else:
-            persistent = request is ScheduleRequest.PERSISTENT
-        return ResolvedSchedule(
-            ScheduleKind.PERSISTENT if persistent else ScheduleKind.STATIC,
-            workers,
-            capacity_tasks,
-        )
-
-    def num_workers(self, subtasks_per_chunk: int, device: torch.device | str) -> int:
-        """Return the bounded worker count for a flat ``(chunk, subtask)`` list."""
+        if not capacity_tasks or request is ScheduleRequest.STATIC:
+            return None
+        if request is ScheduleRequest.AUTO and not auto_persistent:
+            return None
         sm_count = _multiprocessor_count(torch.device(device))
-        return min(self.metadata.capacity * subtasks_per_chunk, sm_count * self.ctas_per_sm)
+        workers = min(capacity_tasks, sm_count * self.ctas_per_sm)
+        if request is ScheduleRequest.AUTO and capacity_tasks <= PERSISTENT_AUTO_WAVES * workers:
+            return None
+        return workers
 
     def resolve_flat(
         self,
@@ -181,7 +164,7 @@ class GridScheduler:
         eligible: bool = True,
         requirement: str = "a persistent kernel for this input layout",
         auto_persistent: bool = True,
-    ) -> ResolvedSchedule:
+    ) -> int | None:
         """Resolve scheduling for a flattened ``(chunk, subtask)`` work list.
 
         Args:
@@ -202,14 +185,13 @@ class GridScheduler:
                 AUTO bets on mostly-full buffers, which is how packed training batches are
                 built; callers with sparse replays request PERSISTENT explicitly.
         """
-        workers = self.num_workers(subtasks_per_chunk, device)
+        if request is ScheduleRequest.PERSISTENT and not eligible:
+            raise ValueError(f"persistent scheduling requires {requirement}")
         return self._resolve(
             request,
-            eligible,
             self.metadata.capacity * subtasks_per_chunk,
-            workers,
-            requirement,
-            auto_persistent,
+            device,
+            auto_persistent=eligible and auto_persistent,
         )
 
     def resolve_sequences(
@@ -217,17 +199,11 @@ class GridScheduler:
         request: ScheduleRequest,
         subtasks_per_sequence: int,
         device: torch.device | str,
-    ) -> ResolvedSchedule:
+    ) -> int | None:
         """Resolve scheduling for flattened sequence-level recurrence work."""
         num_sequences = self.metadata.cu_seqlens.shape[0] - 1
-        sm_count = _multiprocessor_count(torch.device(device))
-        workers = min(num_sequences * subtasks_per_sequence, sm_count * self.ctas_per_sm)
         return self._resolve(
-            request,
-            True,
-            num_sequences * subtasks_per_sequence,
-            workers,
-            "a sequence-persistent kernel",
+            request, num_sequences * subtasks_per_sequence, device, auto_persistent=True
         )
 
 
@@ -251,6 +227,7 @@ def _prepare_ragged_chunk_offsets_kernel(
     tokens,
     chunk_size: tl.constexpr,
     BLOCK: tl.constexpr,
+    USE_INT64_OFFSETS: tl.constexpr,
 ):
     """Validate boundaries and build the chunk-count prefix in one CTA."""
     sequence = tl.arange(0, BLOCK)
@@ -259,6 +236,9 @@ def _prepare_ragged_chunk_offsets_kernel(
     end = tl.load(cu_seqlens + sequence + 1, mask=sequence_mask, other=0)
     valid = assert_packed_offsets(begin, end, sequence, tokens, sequence_mask)
 
+    if USE_INT64_OFFSETS:
+        begin = begin.to(tl.int64)
+        end = end.to(tl.int64)
     count = tl.where(sequence_mask & valid, (end - begin + chunk_size - 1) // chunk_size, 0)
     inclusive_offset = tl.cumsum(count, axis=0)
     tl.store(chunk_offsets, 0)
@@ -295,6 +275,8 @@ def load_ragged_task_count(chunk_offsets, num_sequences, subtasks_per_chunk):
 @triton.jit
 def load_ragged_sequence_extent(cu_seqlens, num_sequences):
     """Return one past the last sequence slot that may contain tokens."""
+    # The single-CTA metadata builder bounds num_sequences by Triton's 1,048,576-lane limit,
+    # so int32 search bounds and their midpoint sum cannot overflow.
     active_tokens = tl.load(cu_seqlens + num_sequences)
     low = 0
     high = num_sequences
@@ -325,7 +307,8 @@ def load_ragged_chunk_work(
 
     Returns its sequence index, sequence-relative chunk index, packed token start,
     and valid token count. Callers must reject ``global_chunk >= chunk_offsets[-1]``
-    before invoking this helper.
+    before invoking this helper and pass an int64 ``global_chunk`` for wide address arithmetic.
+    Search bounds remain int32 under the metadata builder's 1,048,576-sequence limit.
     """
     low = 0
     high = num_sequences + 1
@@ -360,13 +343,15 @@ def _prepare_ragged_chunk_offsets(
     # power-of-two block is a separate compile.
     block = max(128, triton.next_power_of_2(num_sequences))
     with torch.cuda.device(cu_seqlens.device):
-        _prepare_ragged_chunk_offsets_kernel[(1,)](
+        launch_addressed(
+            _prepare_ragged_chunk_offsets_kernel[(1,)],
             cu_seqlens,
             chunk_offsets,
             num_sequences=num_sequences,
             tokens=tokens,
             chunk_size=chunk_size,
             BLOCK=block,
+            int64_offsets=tokens + chunk_size > torch.iinfo(torch.int32).max,
             num_warps=min(8, max(1, block // 32)),
         )
     return chunk_offsets

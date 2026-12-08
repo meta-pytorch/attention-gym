@@ -10,7 +10,7 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
-from attn_gym._backends.triton.utils import _document_ids, ptr_offset, requires_int64_offsets
+from attn_gym._backends.triton.utils import _document_ids, launch_addressed, ptr_offset
 
 
 # num_documents keeps its == 1 specialization, which folds the document search away.
@@ -96,7 +96,8 @@ def _launch_pack_kv(
     sparse_tokens = sparse.shape[2]
     num_documents = cu_seqlens.numel() - 1
     with torch.cuda.device(local.device):
-        _pack_kv_kernel[(max(local_tokens + sparse_tokens, num_documents + 2),)](
+        launch_addressed(
+            _pack_kv_kernel[(max(local_tokens + sparse_tokens, num_documents + 2),)],
             local,
             sparse,
             packed,
@@ -113,16 +114,7 @@ def _launch_pack_kv(
             packed.stride(2),
             head_dim,
             pack,
-            requires_int64_offsets(
-                local,
-                sparse,
-                packed,
-                cu_seqlens,
-                cu_seqlens_k,
-                extended_cu_seqlens,
-                combined_cu_seqlens,
-            ),
-            triton.next_power_of_2(head_dim),
+            BLOCK_D=triton.next_power_of_2(head_dim),
             num_warps=4,
         )
 

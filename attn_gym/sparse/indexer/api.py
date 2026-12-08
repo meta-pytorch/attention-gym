@@ -9,7 +9,7 @@ from attn_gym._cu_seqlens import validate_cu_seqlens_pair
 from attn_gym.types import Impl, KernelOptionSpec, resolve_impl, validate_kernel_options
 
 from .ops import _indexer_op
-from .validation import unpack_block_scales, validate_precision
+from .validation import unpack_block_scales, validate_dense_candidate_count, validate_precision
 
 
 class BlockScales(NamedTuple):
@@ -112,11 +112,8 @@ def _validate_inputs(
 
     # Packed pools contain the sum of independently floored document lengths.
     # Their device-resident offsets and per-document counts are caller invariants.
-    if cu_seqlens is None and candidates != queries // compress_ratio:
-        raise ValueError(
-            f"k must hold S = T // compress_ratio = {queries // compress_ratio} candidates, "
-            f"got S={candidates} (T={queries}, compress_ratio={compress_ratio})."
-        )
+    if cu_seqlens is None:
+        validate_dense_candidate_count(queries, candidates, compress_ratio)
 
 
 def lightning_indexer(
@@ -225,6 +222,7 @@ def lightning_indexer(
     weights may have arbitrary strides and need only element alignment.
     Triton requires SM90 or newer, H <= 256, D <= 256 divisible by 8, and Q/K with
     unit last strides and 16-byte-aligned bases and outer strides; weights may be strided.
+    Each descriptor extent must be below 2**31 and each outer byte stride below 2**40.
     Its register-resident selection makes per-tile cost grow with topk.
     CuTe reuses a per-call FP32 score workspace capped at 32 MiB and 1024 query
     rows. For nonzero topk, candidate capacity S must be at most 2**22 so one query

@@ -270,6 +270,23 @@ def test_fused_matches_reference(name):
 
 
 @requires_cuda
+@pytest.mark.parametrize("batch_invariant", [False, True])
+def test_explicit_window_can_alias_sparse_source(batch_invariant):
+    inputs = make_paged_sparse_decode_inputs(
+        [4], [1], heads=1, kv_heads=1, head_dim=16, topk=1, window_size=2, index_block_size=1
+    )
+    # Entry 3 occurs in both the selection and window. Explicit sources keep both occurrences,
+    # even if the caller supplies the very same PagedKV object for both.
+    inputs["indices"].fill_(3)
+    inputs["window_kv"] = inputs["kv"]
+    expected = paged_sparse_decode(**inputs, impl="reference")
+    shared = paged_sparse_decode(**{**inputs, "window_kv": None}, impl="reference")
+    assert not torch.allclose(expected, shared)
+    actual = paged_sparse_decode(**inputs, kernel_options={"batch_invariant": batch_invariant})
+    torch.testing.assert_close(actual, expected, atol=2e-2, rtol=2e-2)
+
+
+@requires_cuda
 @pytest.mark.parametrize("splits", [1, 2, 7, 64])
 def test_split_counts_agree(splits, monkeypatch):
     """Changing the split count preserves attention; empty splits contribute nothing."""
@@ -422,7 +439,7 @@ def test_query_tiles_only_visible_nonfinite_values_propagate(triton_compiles):
 @requires_cuda
 @pytest.mark.usefixtures("compact_single_split")
 def test_query_tiles_sparse_rows_skip_unmapped_pages(triton_compiles, monkeypatch):
-    from attn_gym.sparse.paged_decode.impl import triton_tiles
+    from attn_gym._backends.triton import utils
 
     for keys in (3064, 3104):
         inputs = make_paged_sparse_decode_inputs(
@@ -447,8 +464,9 @@ def test_query_tiles_sparse_rows_skip_unmapped_pages(triton_compiles, monkeypatc
         _assert_matches_reference(inputs)
     assert triton_compiles["_selection_bitmap_kernel"] == 1
 
+    monkeypatch.setattr(utils, "force_int64_offsets", False)
     narrow = paged_sparse_decode(**inputs)
-    monkeypatch.setattr(triton_tiles, "requires_int64_offsets", lambda *args: True)
+    monkeypatch.setattr(utils, "force_int64_offsets", True)
     assert torch.equal(paged_sparse_decode(**inputs), narrow)
 
 
@@ -685,73 +703,62 @@ def test_capacity_changes_reuse_kernels(triton_compiles, topk_length, separate_w
     assert triton_compiles["_merge_splits_kernel"] <= (3 if rows == 1 else 2)
 
 
-def test_int64_offset_inventory():
+def test_int64_logical_entry_offsets():
     pytest.importorskip("triton")
-    from attn_gym.sparse.paged_decode.impl import triton
+    from attn_gym.sparse.paged_decode.impl.triton import _requires_int64_entry_offsets
 
-    names = (
-        "Q",
-        "K",
-        "V",
-        "BlockTable",
-        "Indices",
-        "Out",
-        "PartialOut",
-        "PartialStats",
-        "WK",
-        "WV",
-        "WBlockTable",
-    )
-    small = torch.empty(16, device="meta")
-    wide = torch.empty_strided((3, 16), (2**30, 1), device="meta")
-    singleton = torch.empty_strided((1, 16), (2**32, 1), device="meta")
-    args = {
-        **dict.fromkeys(names, small),
-        "SHARED_WINDOW": False,
-        "WINDOW": 8,
-        "topk": 16,
-        "INDEX_BLOCK": 4,
-        "table_width": 1,
-        "PAGE_SIZE": 64,
-        "wtable_width": 1,
-        "WINDOW_PAGE_SIZE": 64,
+    # Neither a table's extent nor a cache's extent bounds the logical entry capacity.
+    limit = 2**31 - 1
+    bounds = {
+        "num_tiles": limit // 64,
+        "block_n": 64,
+        "sparse_capacity": limit - 2,
+        "index_block_size": 3,
+        "window_capacity": limit,
     }
-    assert not triton._requires_int64_decode_offsets(args)
-    for name in names:
-        assert triton._requires_int64_decode_offsets({**args, name: wide}), name
-        # A singleton axis never contributes its stride to a reachable relative offset.
-        assert not triton._requires_int64_decode_offsets({**args, name: singleton}), name
-    assert not triton._requires_int64_decode_offsets({**args, "WK": wide, "WINDOW": 0})
-    for name in ("topk", "table_width", "wtable_width"):
-        assert triton._requires_int64_decode_offsets({**args, name: 2**30}), name
-    assert triton._requires_int64_decode_offsets(
-        {**args, "table_width": 2**31 - 1, "PAGE_SIZE": 1, "INDEX_BLOCK": 3}
-    )
+    assert not _requires_int64_entry_offsets(**bounds)
+    for name in ("num_tiles", "sparse_capacity", "window_capacity"):
+        assert _requires_int64_entry_offsets(**{**bounds, name: bounds[name] + 1}), name
 
 
 @requires_cuda
 @pytest.mark.parametrize("name", ["qsa_tp1", "small_batch_qsa_mtp", "dsv4_compressed_plus_window"])
 def test_forced_int64_matches_default(name, monkeypatch):
-    from attn_gym.sparse.paged_decode.impl import triton
+    from attn_gym._backends.triton import utils
 
     inputs = make_paged_sparse_decode_inputs(**SCENARIOS[name])
+    monkeypatch.setattr(utils, "force_int64_offsets", False)
     expected, expected_aux = paged_sparse_decode(**inputs, return_aux=AuxRequest(lse=True))
-    calls = []
-
-    def force(*tensors):
-        calls.append(True)
-        return True
-
-    monkeypatch.setattr(triton, "requires_int64_offsets", force)
+    monkeypatch.setattr(utils, "force_int64_offsets", True)
     actual, aux = paged_sparse_decode(**inputs, return_aux=AuxRequest(lse=True))
-    assert calls
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
     torch.testing.assert_close(aux.lse, expected_aux.lse, atol=0, rtol=0)
 
 
 @requires_cuda
+def test_unused_window_reuses_narrow_decode(triton_compiles, monkeypatch):
+    from attn_gym._backends.triton import utils
+    from attn_gym.sparse.paged_decode.ops import _decode_cuda
+    from attn_gym.testing.triton_budget import compile_only_for_target
+
+    inputs = make_paged_sparse_decode_inputs(
+        [4], [1], heads=1, kv_heads=1, head_dim=16, topk=1, compress_ratio=2, device="meta"
+    )
+    window = inputs["window_kv"]
+    monkeypatch.setattr(utils, "force_int64_offsets", False)
+    props = torch.cuda.get_device_properties()
+    with compile_only_for_target((props.major, props.minor), props.shared_memory_per_block_optin):
+        for pages in (1, 2**21):
+            # Only the disabled window changes: its large cache would require wide addressing.
+            cache = window.key_cache.new_empty((pages, 64, 1, 16))
+            inputs["window_kv"] = PagedKV(cache, cache, window.block_table)
+            _decode_cuda(*paged_decode_op_args(inputs), return_lse=False)
+    assert triton_compiles["_paged_sparse_decode_kernel"] == 1
+
+
+@requires_cuda
 def test_compile_with_int64_sequence_count():
-    from attn_gym.sparse.paged_decode.impl import triton
+    from attn_gym.sparse.paged_decode.ops import _decode_cuda
     from attn_gym.testing.triton_budget import compile_only_for_target
 
     # Meta tensors give the real launcher a wide request count without allocating the offsets.
@@ -763,7 +770,7 @@ def test_compile_with_int64_sequence_count():
     with compile_only_for_target(
         (props.major, props.minor), props.shared_memory_per_block_optin
     ) as launches:
-        triton.paged_sparse_decode(
+        _decode_cuda(
             query,
             cache,
             cache,
@@ -860,6 +867,16 @@ def test_shared_window_start_near_int32_max():
 
 
 @requires_cuda
+def test_oversized_window_covers_the_prefix():
+    inputs = make_paged_sparse_decode_inputs([31], [1], heads=1, kv_heads=1, head_dim=16, topk=1)
+    inputs["topk_length"].zero_()
+    out, aux = paged_sparse_decode(
+        **{**inputs, "window_size": 2**31 + 1}, return_aux=AuxRequest(lse=True)
+    )
+    _assert_reference_result({**inputs, "window_size": 31}, out, aux.lse)
+
+
+@requires_cuda
 @pytest.mark.parametrize("separate_window", [False, True])
 def test_oversized_block_ids_are_ignored(separate_window):
     inputs = make_paged_sparse_decode_inputs(
@@ -921,6 +938,13 @@ def test_opcheck(dtype, permuted, return_lse):
             lambda i: {"kv": dataclasses.replace(i["kv"], block_table=i["kv"].block_table[:1])},
             ValueError,
             "block_table",
+        ),
+        (
+            lambda i: {
+                "window_kv": dataclasses.replace(i["kv"], block_table=i["kv"].block_table[:1])
+            },
+            ValueError,
+            r"window_kv\.block_table must have shape .*got \[1,",
         ),
     ],
 )

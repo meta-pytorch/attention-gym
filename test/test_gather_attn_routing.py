@@ -77,6 +77,16 @@ def test_unsupported_metadata_uses_triton(
     fa4_available.assert_not_called()
 
 
+def test_compiled_fallback_keeps_unsupported_head_counts_dynamic(cuda_inputs):
+    query = cuda_inputs["query"].new_empty((1, 129, 8, 512))
+    torch._dynamo.mark_dynamic(query, 1, min=129, max=256)
+    compiled = torch.compile(gather_attn, backend="eager", fullgraph=True, dynamic=True)
+    out = compiled(
+        query, None, cuda_inputs["sparse_kv"], cuda_inputs["kv_indices"], sliding_window_size=0
+    )
+    assert out.shape == query.shape
+
+
 @pytest.mark.parametrize("rope_dim", [0, 64], ids=["bare", "paired"])
 @pytest.mark.parametrize("constraint", ["deterministic", "missing_fa4", "empty_keys"])
 def test_auto_fallback_selects_triton(
@@ -159,6 +169,20 @@ def test_auto_fallback_reserves_only_triton_tape(monkeypatch, fallback, recomput
     assert sum(t.numel() * t.element_size() for t in maps) == (8192 * 32 + 8192 + 1) * 4
     # Q, local KV, sparse KV, output only: no additional BF16 FA4 KV/residual/P buffers.
     assert sum(t.dtype == torch.bfloat16 for t in saved) == 4
+
+
+@pytest.mark.parametrize("tokens,offset_dtype", [(2**30 - 1, torch.int32), (2**30, torch.int64)])
+def test_reverse_map_tape_widths(tokens, offset_dtype):
+    from attn_gym.sparse.gather_attn.impl.ops import _gather_attn_fwd_op
+
+    with FakeTensorMode():
+        q = torch.empty(1, 1, tokens, 16, device="cuda")
+        kv = torch.empty(1, 1, 7, 16, device="cuda")
+        indices = torch.empty(1, tokens, 2, dtype=torch.int32, device="cuda")
+        _, _, (queries, offsets) = _gather_attn_fwd_op(
+            q, kv, None, indices, None, None, None, 0, True, 1.0, True, "triton", autotune=False
+        )
+    assert (queries.dtype, offsets.dtype) == (torch.int32, offset_dtype)
 
 
 def test_reference_implementation_is_honored(cuda_inputs, fa4_available, monkeypatch):

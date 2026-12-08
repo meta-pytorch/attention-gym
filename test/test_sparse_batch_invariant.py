@@ -463,7 +463,7 @@ def test_paged_opcheck_and_wide_equivalence(permuted, monkeypatch):
     torch.library.opcheck(decode_with_lse_op, paged_decode_op_args(inputs), OPTIONS)
     # The raw operator handles arbitrary table strides; the public API requires unit inner stride.
     inputs["kv"] = PagedKV(kv.key_cache, kv.value_cache, kv.block_table.contiguous())
-    monkeypatch.setattr(utils, "requires_int64_offsets", lambda *args: True)
+    monkeypatch.setattr(utils, "force_int64_offsets", True)
     actual, aa = paged_sparse_decode(
         **inputs, kernel_options=OPTIONS, return_aux=AuxRequest(lse=True)
     )
@@ -575,6 +575,7 @@ def test_attention_tiles_fit_target(capability, budget, dtype, dim, rope):
 
 def test_paged_rejects_expanded_width_outside_int32(monkeypatch):
     from attn_gym.sparse import _batch_invariant
+    from attn_gym.sparse.paged_decode.ops import _decode_cuda
 
     # Meta storage can describe the 8 GiB scratch buffer; never launch a kernel on it.
     inputs = make_paged_sparse_decode_inputs(
@@ -591,7 +592,7 @@ def test_paged_rejects_expanded_width_outside_int32(monkeypatch):
     )
     monkeypatch.setattr(_batch_invariant, "_paged_rows", None)
     with pytest.raises(ValueError, match=r"topk \* index_block_size must fit in int32"):
-        _batch_invariant.paged_forward(*paged_decode_op_args(inputs), return_lse=False)
+        _decode_cuda(*paged_decode_op_args(inputs), return_lse=False, batch_invariant=True)
 
 
 @gpu

@@ -18,12 +18,13 @@ import triton
 import triton.language as tl
 
 from attn_gym._backends.triton.tune import TritonTuner, tuning_key
-from attn_gym._backends.triton.utils import ptr_offset
+from attn_gym._backends.triton.utils import launch_addressed, offset_strides, ptr_offset
 from attn_gym.linear._delta_rule.triton.chunk_scheduler import (
     RaggedChunkMetadata,
     load_ragged_chunk_count,
     load_ragged_chunk_work,
 )
+from attn_gym.linear._delta_rule.validation import validate_chunk_grid_y
 
 
 @triton.jit
@@ -37,7 +38,7 @@ def _load_chunk_work(
 ):
     if IS_VARLEN:
         if chunk >= load_ragged_chunk_count(chunk_offsets, num_sequences):
-            return -1, 0
+            return tl.cast(-1, chunk.dtype), tl.cast(0, chunk.dtype)
         _, _, token_start, valid_tokens = load_ragged_chunk_work(
             cu_seqlens,
             chunk_offsets,
@@ -46,7 +47,8 @@ def _load_chunk_work(
             BT,
         )
         return token_start, valid_tokens
-    return chunk * BT, BT
+    else:
+        return chunk * BT, BT
 
 
 @triton.jit
@@ -88,10 +90,21 @@ def chunk_gdn_bwd_dqkwg_kernel(
     BV: tl.constexpr,
     SCALE: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    USE_INT64_OFFSETS: tl.constexpr,
 ):
     key_tile = tl.program_id(0)
     chunk = tl.program_id(1)
     head = tl.program_id(2)
+    if USE_INT64_OFFSETS:
+        chunk = chunk.to(tl.int64)
+        key_tile = key_tile.to(tl.int64)
+    q_strides = offset_strides((q_stride_t, K, 1), USE_INT64_OFFSETS)
+    k_strides = offset_strides((k_stride_t, K, 1), USE_INT64_OFFSETS)
+    value_strides = offset_strides((H * V, V), USE_INT64_OFFSETS)
+    state_strides = offset_strides((H * K * V, K * V), USE_INT64_OFFSETS)
+    scalar_strides = offset_strides((H, 1), USE_INT64_OFFSETS)
+    dq_strides = offset_strides((H * K, K, 1), USE_INT64_OFFSETS)
+    direct_strides = (T * scalar_strides[0],) + scalar_strides
 
     token_start, valid_tokens = _load_chunk_work(
         chunk,
@@ -110,10 +123,10 @@ def chunk_gdn_bwd_dqkwg_kernel(
     token_mask = rows < valid_tokens
     key_head = head // GROUPS
 
-    q_offset = ptr_offset((token[:, None], key_head, keys[None, :]), (q_stride_t, K, 1))
-    k_offset = ptr_offset((token[:, None], key_head, keys[None, :]), (k_stride_t, K, 1))
-    v_offset = ptr_offset((token[:, None], head), (H * V, V))
-    h_offset = ptr_offset((chunk, head), (H * K * V, K * V))
+    q_offset = ptr_offset((token[:, None], key_head, keys[None, :]), q_strides)
+    k_offset = ptr_offset((token[:, None], key_head, keys[None, :]), k_strides)
+    v_offset = ptr_offset((token[:, None], head), value_strides)
+    h_offset = ptr_offset((chunk, head), state_strides)
 
     b_dq = tl.zeros((BT, BK), tl.float32)
     b_dk = tl.zeros((BT, BK), tl.float32)
@@ -160,12 +173,12 @@ def chunk_gdn_bwd_dqkwg_kernel(
         b_dk += tl.dot(b_v_new.to(b_dh.dtype), b_dh)
         b_dw -= tl.dot(b_du, b_h)
 
-    gate_offsets = ptr_offset((token, head), (H, 1))
+    gate_offsets = ptr_offset((token, head), scalar_strides)
     b_gate = tl.load(cumulative_gate + gate_offsets, mask=token_mask, other=0.0).to(tl.float32)
     b_gate_last = _load_last_gate(
-        cumulative_gate + ptr_offset((token_start, head), (H, 1)),
+        cumulative_gate + ptr_offset((token_start, head), scalar_strides),
         valid_tokens,
-        H,
+        scalar_strides[0],
         BT,
     ).to(tl.float32)
     key_mask = keys < K
@@ -188,8 +201,8 @@ def chunk_gdn_bwd_dqkwg_kernel(
     b_dg = tl.sum(b_dq * b_q, axis=1) - tl.sum(b_dk * b_k, axis=1)
     b_dg += tl.where(rows == valid_tokens - 1, b_dg_last, 0.0)
 
-    d_q_offset = ptr_offset((token[:, None], head, keys[None, :]), (H * K, K, 1))
-    d_gate_offset = ptr_offset((key_tile, token, head), (T * H, H, 1))
+    d_q_offset = ptr_offset((token[:, None], head, keys[None, :]), dq_strides)
+    d_gate_offset = ptr_offset((key_tile, token, head), direct_strides)
     tl.store(d_q + d_q_offset, b_dq, mask=tile_mask)
     tl.store(d_k + d_q_offset, b_dk, mask=tile_mask)
     tl.store(d_w + d_q_offset, b_dw, mask=tile_mask)
@@ -223,9 +236,18 @@ def chunk_gdn_bwd_wy_kernel(
     BK: tl.constexpr,
     BV: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    USE_INT64_OFFSETS: tl.constexpr,
 ):
     chunk = tl.program_id(0)
     head = tl.program_id(1)
+    if USE_INT64_OFFSETS:
+        chunk = chunk.to(tl.int64)
+    scalar_strides = offset_strides((H, 1), USE_INT64_OFFSETS)
+    inverse_strides = offset_strides((H * BT, BT, 1), USE_INT64_OFFSETS)
+    k_strides = offset_strides((k_stride_t, K, 1), USE_INT64_OFFSETS)
+    dk_strides = offset_strides((H * K, K, 1), USE_INT64_OFFSETS)
+    v_strides = offset_strides((v_stride_t, V, 1), USE_INT64_OFFSETS)
+    dv_strides = offset_strides((H * V, V, 1), USE_INT64_OFFSETS)
 
     token_start, valid_tokens = _load_chunk_work(
         chunk,
@@ -245,11 +267,11 @@ def chunk_gdn_bwd_wy_kernel(
     matrix_mask = token_mask[:, None] & token_mask[None, :]
     key_head = head // GROUPS
 
-    gate_offsets = ptr_offset((token, head), (H, 1))
-    b_gate = tl.load(cumulative_gate + gate_offsets, mask=token_mask, other=0.0).to(tl.float32)
-    b_beta = tl.load(beta + gate_offsets, mask=token_mask, other=0.0).to(tl.float32)
+    scalar_offsets = ptr_offset((token, head), scalar_strides)
+    b_gate = tl.load(cumulative_gate + scalar_offsets, mask=token_mask, other=0.0).to(tl.float32)
+    b_beta = tl.load(beta + scalar_offsets, mask=token_mask, other=0.0).to(tl.float32)
     b_inverse = tl.load(
-        inverse + ptr_offset((token[None, :], head, rows[:, None]), (H * BT, BT, 1)),
+        inverse + ptr_offset((token[None, :], head, rows[:, None]), inverse_strides),
         mask=matrix_mask,
         other=0.0,
     )
@@ -262,8 +284,8 @@ def chunk_gdn_bwd_wy_kernel(
     for key_start in range(0, K, BK):
         keys = key_start + tl.arange(0, BK)
         key_mask = keys < K
-        k_offsets = ptr_offset((token[:, None], key_head, keys[None, :]), (k_stride_t, K, 1))
-        w_offsets = ptr_offset((token[:, None], head, keys[None, :]), (H * K, K, 1))
+        k_offsets = ptr_offset((token[:, None], key_head, keys[None, :]), k_strides)
+        w_offsets = ptr_offset((token[:, None], head, keys[None, :]), dk_strides)
         b_k = tl.load(k + k_offsets, mask=token_mask[:, None] & key_mask[None, :], other=0.0)
         b_dw = tl.load(
             d_w + w_offsets,
@@ -282,8 +304,8 @@ def chunk_gdn_bwd_wy_kernel(
     for value_start in range(0, V, BV):
         values = value_start + tl.arange(0, BV)
         value_mask = values < V
-        v_offsets = ptr_offset((token[:, None], head, values[None, :]), (v_stride_t, V, 1))
-        gradient_offsets = ptr_offset((token[:, None], head, values[None, :]), (H * V, V, 1))
+        v_offsets = ptr_offset((token[:, None], head, values[None, :]), v_strides)
+        gradient_offsets = ptr_offset((token[:, None], head, values[None, :]), dv_strides)
         b_v = tl.load(v + v_offsets, mask=token_mask[:, None] & value_mask[None, :], other=0.0)
         b_du = tl.load(
             d_v_in + gradient_offsets,
@@ -319,8 +341,8 @@ def chunk_gdn_bwd_wy_kernel(
     for key_start in range(0, K, BK):
         keys = key_start + tl.arange(0, BK)
         key_mask = keys < K
-        k_offsets = ptr_offset((token[:, None], key_head, keys[None, :]), (k_stride_t, K, 1))
-        dk_offsets = ptr_offset((token[:, None], head, keys[None, :]), (H * K, K, 1))
+        k_offsets = ptr_offset((token[:, None], key_head, keys[None, :]), k_strides)
+        dk_offsets = ptr_offset((token[:, None], head, keys[None, :]), dk_strides)
         b_k = tl.load(k + k_offsets, mask=token_mask[:, None] & key_mask[None, :], other=0.0)
         b_kb = b_k * b_beta[:, None]
         b_dkb = tl.dot(b_dinverse, b_k)
@@ -334,7 +356,6 @@ def chunk_gdn_bwd_wy_kernel(
         b_adin = b_dinverse.to(tl.float32) * b_kkt
         b_dgate += tl.sum(b_adin, axis=1) - tl.sum(b_adin, axis=0)
 
-    scalar_offsets = ptr_offset((token, head), (H, 1))
     tl.store(d_beta + scalar_offsets, b_dbeta, mask=token_mask)
     tl.store(d_gate + scalar_offsets, b_dgate, mask=token_mask)
 
@@ -352,9 +373,13 @@ def chunk_gdn_bwd_gate_cumsum_kernel(
     KEY_TILES: tl.constexpr,
     BT: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    USE_INT64_OFFSETS: tl.constexpr,
 ):
     chunk = tl.program_id(0)
     head = tl.program_id(1)
+    if USE_INT64_OFFSETS:
+        chunk = chunk.to(tl.int64)
+    scalar_strides = offset_strides((H, 1), USE_INT64_OFFSETS)
 
     token_start, valid_tokens = _load_chunk_work(
         chunk,
@@ -370,8 +395,8 @@ def chunk_gdn_bwd_gate_cumsum_kernel(
     rows = tl.arange(0, BT)
     token = token_start + rows
     token_mask = rows < valid_tokens
-    scalar_offsets = ptr_offset((token, head), (H, 1))
-    direct_stride = T * H
+    scalar_offsets = ptr_offset((token, head), scalar_strides)
+    direct_stride = T * scalar_strides[0]
     b_dgate = tl.zeros((BT,), dtype=tl.float32)
     for key_tile in range(KEY_TILES):
         b_dgate += tl.load(
@@ -435,8 +460,8 @@ def chunk_gdn_bwd_wy(
     this routine produces the internal ``dW`` staging tensor. ``dv`` is the
     cotangent of WY's ``U`` representation (including the recurrence/output
     contributions assembled by the caller). The returned value gradient is
-    with respect to the original ``v``. Only active packed rows are part of the public contract;
-    callers own masking of inactive capacity.
+    with respect to the original ``v``. Packed token gradients other than ``d_gate`` are
+    unspecified outside the active prefix.
     """
     bt = 64
     block_key = 64
@@ -491,6 +516,7 @@ def chunk_gdn_bwd_wy(
         cu_seqlens = metadata.cu_seqlens
         chunk_offsets = metadata.chunk_offsets
 
+    validate_chunk_grid_y(chunk_slots, "chunk_gdn")
     state_shape = (batch, chunk_slots, value_heads, key_dim, value_dim)
     compact_state_shape = state_shape[1:]
     if h.shape not in (state_shape, compact_state_shape) or dh.shape not in (
@@ -501,27 +527,22 @@ def chunk_gdn_bwd_wy(
 
     groups = value_heads // key_heads
     key_tiles = triton.cdiv(key_dim, block_key)
-    output_factory = torch.zeros if metadata is not None else torch.empty
-    output_kwargs = {"device": q.device}
-    d_q_expanded = output_factory(
-        (batch, tokens, value_heads, key_dim), dtype=torch.float32, **output_kwargs
+    device = q.device
+    d_q_expanded = torch.empty(
+        (batch, tokens, value_heads, key_dim), dtype=torch.float32, device=device
     )
-    d_k_direct = output_factory(
-        (batch, tokens, value_heads, key_dim), dtype=torch.float32, **output_kwargs
+    d_k_direct = torch.empty_like(d_q_expanded)
+    d_k_wy = torch.empty_like(d_q_expanded)
+    d_w = torch.empty(w.shape, dtype=w.dtype, device=device)
+    d_value = torch.empty(v.shape, dtype=v.dtype, device=device)
+    d_gate_direct = torch.empty(
+        (key_tiles, batch, tokens, value_heads), dtype=cumulative_gate.dtype, device=device
     )
-    d_k_wy = output_factory(
-        (batch, tokens, value_heads, key_dim), dtype=torch.float32, **output_kwargs
-    )
-    d_w = output_factory(w.shape, dtype=w.dtype, **output_kwargs)
-    d_value = output_factory(v.shape, dtype=v.dtype, **output_kwargs)
-    d_gate_direct = output_factory(
-        (key_tiles, batch, tokens, value_heads),
-        dtype=cumulative_gate.dtype,
-        **output_kwargs,
-    )
-    d_gate_wy = output_factory(cumulative_gate.shape, dtype=cumulative_gate.dtype, **output_kwargs)
-    d_gate = output_factory(cumulative_gate.shape, dtype=cumulative_gate.dtype, **output_kwargs)
-    d_beta = output_factory(beta.shape, dtype=beta.dtype, **output_kwargs)
+    d_gate_wy = torch.empty(cumulative_gate.shape, dtype=cumulative_gate.dtype, device=device)
+    # Gate parameter reductions include the physical suffix, which the reverse scan never writes.
+    allocate_gate = torch.empty if metadata is None else torch.zeros
+    d_gate = allocate_gate(cumulative_gate.shape, dtype=cumulative_gate.dtype, device=device)
+    d_beta = torch.empty(beta.shape, dtype=beta.dtype, device=device)
 
     compact_value_strides = (
         tokens * value_heads * value_dim,
@@ -535,7 +556,8 @@ def chunk_gdn_bwd_wy(
 
     if chunk_slots:
         direct_grid = (key_tiles, chunk_slots, value_heads)
-        _dqkwg[direct_grid](
+        launch_addressed(
+            _dqkwg[direct_grid],
             q,
             k,
             q.stride(1),
@@ -565,7 +587,8 @@ def chunk_gdn_bwd_wy(
             IS_VARLEN=metadata is not None,
             autotune=autotune,
         )
-        _wy[(chunk_slots, value_heads)](
+        launch_addressed(
+            _wy[(chunk_slots, value_heads)],
             k,
             v,
             k.stride(1),
@@ -591,7 +614,8 @@ def chunk_gdn_bwd_wy(
             IS_VARLEN=metadata is not None,
             autotune=autotune,
         )
-        chunk_gdn_bwd_gate_cumsum_kernel[(chunk_slots, value_heads)](
+        launch_addressed(
+            chunk_gdn_bwd_gate_cumsum_kernel[(chunk_slots, value_heads)],
             d_gate_direct,
             d_gate_wy,
             d_gate,

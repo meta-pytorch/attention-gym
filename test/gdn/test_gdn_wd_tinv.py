@@ -115,13 +115,16 @@ def test_gdn_tinv_chunk_limits_compute_only_the_leading_tiles():
     first ``limit`` chunks and none at zero, past the row-table warp's first 32 sequences too;
     those tiles are bitwise the full pass's at the same rows and the other rows stay
     unwritten."""
+    from attn_gym.linear._delta_rule.warpdrive.gdn_tinv import gdn_tinv
+
     lens = (7,) * 40 + (200, 65, 0)
     k, gate, beta, cu = _inputs(lens, 3, 1, 128, torch.bfloat16, torch.float32)
     full_tinv, full_table, full_count = chunk_inverses(k, gate, beta, cu)
     limit = {3: 1, 40: 2, 41: 5, 42: 1}  # 200 tokens: 2 of 4 chunks; 65 tokens: both
     columns = torch.zeros(len(lens), 3, dtype=torch.int32)
     columns[list(limit), 1] = torch.tensor(list(limit.values()), dtype=torch.int32)
-    tinv, table, count = chunk_inverses(k, gate, beta, cu, chunk_limits=columns.cuda()[:, 1])
+    limits = columns.cuda()[:, 1]
+    tinv, table, count = chunk_inverses(k, gate, beta, cu, chunk_limits=limits)
 
     every = full_table[: full_count.item()].tolist()
     expected = [row for row in every if row[0] < limit.get(row[1], 0)]
@@ -133,6 +136,13 @@ def test_gdn_tinv_chunk_limits_compute_only_the_leading_tiles():
             assert torch.equal(tinv[row], full_tinv[row]), row
         else:
             assert tinv[row].isnan().all(), row
+
+    # An empty selection must overwrite the previous count without publishing any rows.
+    limits.zero_()
+    table.fill_(-1)
+    gdn_tinv(k, gate, beta, cu, tinv, table, count, chunk_limits=limits)
+    assert count.item() == 0
+    assert (table == -1).all()
 
 
 def test_gdn_tinv_reuses_one_compile_across_runtime_shapes():

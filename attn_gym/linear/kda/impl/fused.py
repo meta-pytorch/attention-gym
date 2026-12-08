@@ -6,11 +6,12 @@ from functools import partial
 
 import torch
 
+from attn_gym._backends.arch import get_device_properties
 from attn_gym._backends.autotune import should_autotune
-from attn_gym._backends.cute.utils import get_device_properties
 from attn_gym.linear._delta_rule.chunk_ops import _plain_gate_scan_op
 from attn_gym.linear._delta_rule.chunk_schedule import (
     ScheduleRequest,
+    chunk_capacity,
     prepare_ragged_chunk_metadata,
 )
 from attn_gym.linear._delta_rule.constants import DEFAULT_CHUNK_SIZE as _CHUNK_SIZE
@@ -27,7 +28,7 @@ from attn_gym.linear.kda.ops import (
     chunk_fwd_ragged_with_state_op,
     chunk_fwd_with_state_op,
 )
-from attn_gym.linear.kda.validation import cast_to_kernel_dtypes
+from attn_gym.linear.kda.validation import cast_to_kernel_dtypes, validate_output_chunk_grid
 from attn_gym.linear.types import ReplayState, StateCheckpoints
 
 _HEAD_DIM = 128
@@ -307,6 +308,12 @@ def paged_chunk_forward(
             state_checkpoints=state_checkpoints,
         )
 
+    # Both replay paths run one 64-token row per request. Check that pass before decode
+    # appends to the replay cache or prefill advances the state pool in its prefix pass.
+    sequences = state_indices.shape[0]
+    validate_output_chunk_grid(
+        chunk_capacity(sequences * _CHUNK_SIZE, sequences, _CHUNK_SIZE), schedule
+    )
     return replay_paged_chunk_forward(
         q,
         k,

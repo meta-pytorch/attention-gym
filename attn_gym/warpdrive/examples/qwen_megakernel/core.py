@@ -32,7 +32,14 @@ from attn_gym.warpdrive import (
     role,
 )
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
-from attn_gym.warpdrive.examples.megakernel.attention import head_vec, split_blocks, stage_row
+from attn_gym.warpdrive.examples.megakernel.attention import (
+    EMPTY_MAX,
+    head_vec,
+    merge_states,
+    split_blocks,
+    split_scales,
+    stage_row,
+)
 from attn_gym.warpdrive.examples.megakernel.constants import (
     BLOCK,
     COMPUTE_THREADS,
@@ -1070,15 +1077,7 @@ class QwenDecodeMegakernel(WarpSpecialized):
             vals = cute.make_rmem_tensor((2 + 2 * per_unit * splits,), Float32)
             with self.trace_region("poll", payload=row):
                 fetch(segments, vals, epoch)
-            ms = cute.make_rmem_tensor((splits,), Float32)
-            m = Float32(-1e30)
-            for sp in cutlass.range_constexpr(splits):
-                ms[sp] = cute.arch.shuffle_sync(vals[0], offset=sp)
-                m = cutlass.max(m, ms[sp])
-            den = Float32(0.0)
-            for sp in cutlass.range_constexpr(splits):
-                ms[sp] = cute.math.exp2(ms[sp] - m)  # split sp's scale
-                den = den + cute.arch.shuffle_sync(vals[1], offset=sp) * ms[sp]
+            ms, den = split_scales(vals, splits)
             for i in cutlass.range_constexpr(per_unit):
                 d = (lane + 32 * (u % halves + i)) * 2
                 num0 = Float32(0.0)
@@ -1286,7 +1285,7 @@ class QwenDecodeMegakernel(WarpSpecialized):
             publish(p.attn_o, self.attn_o_index(t, layer, group, split, hq, d), 0.0, epoch)
             if d == 0:
                 ml = self.attn_ml_index(t, layer, group, hq, split, 0)
-                publish(p.attn_ml, ml, Float32(-1e30), epoch)
+                publish(p.attn_ml, ml, Float32(EMPTY_MAX), epoch)
                 publish(p.attn_ml, ml + 1, Float32(0.0), epoch)
 
     @cute.jit
@@ -1371,7 +1370,7 @@ class QwenDecodeMegakernel(WarpSpecialized):
             m = cute.make_rmem_tensor((heads,), Float32)  # running max (log2 domain), warp-uniform
             lsum = cute.make_rmem_tensor((heads,), Float32)  # this lane group's sum of p
             o = cute.make_rmem_tensor((heads, 16), Float32)  # this lane group's sum of p * v
-            m.fill(-1e30)
+            m.fill(EMPTY_MAX)
             lsum.fill(0.0)
             o.fill(0.0)
             blk0, blk1, newest_split = split_blocks(pos, split, self.splits)
@@ -1484,26 +1483,9 @@ class QwenDecodeMegakernel(WarpSpecialized):
         """Merge the warps' online-softmax states in ATT (plus the new token's in the newest split)
         into this split's partial O, m and l for dim ``tid % HEAD_DIM`` of q head
         ``tid // HEAD_DIM``, and publish them."""
-        heads = self.per_row
-        att = p.att
         hq = tid // HEAD_DIM
         d = tid % HEAD_DIM
-        # Entry COMPUTE_WARPS (the new token) is written only in the newest split.
-        mx = Float32(-1e30)
-        for e in cutlass.range_constexpr(COMPUTE_WARPS):
-            mx = cutlass.max(mx, att[e, heads * HEAD_DIM + hq])
-        if newest:
-            mx = cutlass.max(mx, att[COMPUTE_WARPS, heads * HEAD_DIM + hq])
-        num = Float32(0.0)
-        den = Float32(0.0)
-        for e in cutlass.range_constexpr(COMPUTE_WARPS):
-            scale = cute.math.exp2(att[e, heads * HEAD_DIM + hq] - mx)
-            num = num + att[e, hq * HEAD_DIM + d] * scale
-            den = den + att[e, heads * HEAD_DIM + heads + hq] * scale
-        if newest:
-            scale = cute.math.exp2(att[COMPUTE_WARPS, heads * HEAD_DIM + hq] - mx)
-            num = num + att[COMPUTE_WARPS, hq * HEAD_DIM + d] * scale
-            den = den + att[COMPUTE_WARPS, heads * HEAD_DIM + heads + hq] * scale
+        num, mx, den = merge_states(p.att, self.per_row, hq, d, newest)
         publish(p.attn_o, self.attn_o_index(t, layer, group, split, hq, d), num, epoch)
         if d == 0:
             publish(p.attn_ml, self.attn_ml_index(t, layer, group, hq, split, 0), mx, epoch)

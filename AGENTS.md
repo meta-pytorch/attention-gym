@@ -166,6 +166,26 @@ Launch paths run on every step and under CUDA Graph capture:
   device: size buffers from shape-derived capacities and pass the counts to kernels. Never read
   them back, allocate from them on the host, or synchronize.
 
+## Triton Address Width
+
+A Triton kernel addresses memory by element offsets, which wrap in int32 once a tensor spans more
+than `2**31` elements; nothing reports it. Load the
+[`widening-triton-offsets`](.agents/skills/widening-triton-offsets/SKILL.md) skill before writing
+or changing a Triton kernel, its launcher, or a tensor it addresses (launcher-allocated workspaces
+included).
+
+- A kernel either takes `USE_INT64_OFFSETS` and is launched through `launch_addressed`
+  (`attn_gym/_backends/triton/utils.py`), which decides the width from every tensor argument of
+  the launch, or it has no flag and computes every address in int64. Never pass the flag or a
+  tensor list by hand. A tensor reached only through a `TensorDescriptor` has no element
+  offset; its limits are the descriptor's own (`descriptor_extents_fit`).
+- Type strides once with `offset_strides` and widen an index before its first multiply; a cast
+  on the finished offset is too late.
+- Every test session checks the IR of the kernels it compiles from `attn_gym/`
+  (`attn_gym/testing/triton_address_width.py`), and `pytest --force-int64-offsets` runs each
+  kernel's int64 specialization on the tests' small inputs. Do not add tests that allocate past
+  `2**31` elements; prove real sizes with a one-off probe recorded in the PR.
+
 ## Adding CuTeDSL Kernels
 
 Write every new CuTeDSL kernel on warpdrive (a `WarpSpecialized` subclass), warp-specialized or
@@ -174,8 +194,7 @@ standard kernel interface (constructor-keyed compiles, `describe()`, work stream
 via `smem_plan`, tracing); it does not require inventing producer and consumer roles, and
 operations it does not manage (`cp.async`, `mma.sync`, raw barriers) stay raw inside the role.
 See [kernels without warp specialization](docs/warpdrive/writing-kernels.md#kernels-without-warp-specialization)
-and load the `authoring-warpdrive` skill. A few older kernels (the work-table and chain-table
-builders, short convolution, top-k) predate this rule.
+and load the `authoring-warpdrive` skill.
 
 Compile every CuTeDSL kernel through a module-level function decorated with `@jit_cache` from
 `attn_gym.warpdrive.cache`; see [`docs/warpdrive/cache.md`](docs/warpdrive/cache.md) for the
@@ -270,6 +289,8 @@ before changing the covered subsystem:
   registration, fake implementations, autograd, `opcheck`, and `torch.compile` validation.
 - [`cutedsl-tunable-kernel-template`](.agents/skills/cutedsl-tunable-kernel-template/SKILL.md) —
   typed config generation, cached TVM-FFI compilation, parallel compile, and sequential tuning.
+- [`widening-triton-offsets`](.agents/skills/widening-triton-offsets/SKILL.md) —
+  int64 address arithmetic for every Triton kernel, its launcher and workspaces, with the IR check.
 - [`authoring-warpdrive`](.agents/skills/authoring-warpdrive/SKILL.md) —
   every new CuTeDSL kernel, warp-specialized or one uniform role, and ports to warpdrive.
 - [`adding-megakernel-model`](.agents/skills/adding-megakernel-model/SKILL.md) —

@@ -4,6 +4,7 @@ import pytest
 import torch
 from torch.utils._pytree import tree_map
 
+from attn_gym._backends.arch import cuda_runs_sm100_kernels
 from attn_gym.sparse import AuxRequest, RopePair, gather_attn
 from attn_gym.testing.gather_attn import (
     AttentionInputs,
@@ -26,6 +27,9 @@ pytestmark = pytest.mark.usefixtures("gather_attn_single_config")
         ("triton", 16, 512, 128, True, 7, True, 1, False),
         ("triton", 32, 128, 64, True, 7, False, 2, False),
         ("triton", 128, 128, 64, True, 7, True, 1, False),
+        ("triton", 1, 128, 32, True, 7, True, 1, False),
+        ("triton", 12, 512, 64, False, 0, False, 2, False),
+        ("triton", 15, 96, 16, True, 7, True, 1, False),
         ("cute", 64, 512, 64, False, 0, True, 1, False),
         ("cute", 64, 512, 64, True, 7, True, 1, False),
         ("cute", 128, 512, 64, True, 7, False, 2, True),
@@ -76,9 +80,13 @@ def test_plain_tuple_and_named_tuple_are_equivalent():
         torch.testing.assert_close(x, y, atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("backend", ["triton", "cute"])
-def test_components_can_be_views_of_shared_storage(backend):
+@pytest.mark.parametrize(
+    "backend,deterministic", [("triton", False), ("triton", True), ("cute", False)]
+)
+def test_components_can_be_views_of_shared_storage(backend, deterministic, request):
     skip_unsupported(backend)
+    if deterministic:
+        request.getfixturevalue("deterministic_algorithms")
     torch.manual_seed(912)
     q = torch.randn(1, 64, 33, 576, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     kv = torch.randn(1, 1, 33, 576, device="cuda", dtype=torch.bfloat16, requires_grad=True)
@@ -169,12 +177,17 @@ def test_reference_matches_joint_score_and_latent_value_oracle():
         torch.testing.assert_close(a, b)
 
 
-@pytest.mark.parametrize("backend", ["triton", "cute"])
-@pytest.mark.parametrize("window", [0, 7])
-def test_zero_width_rope_has_empty_gradients(backend, window):
+@pytest.mark.parametrize(
+    "backend,window,kv_heads",
+    [("triton", 0, 1), ("triton", 7, 1), ("cute", 0, 1), ("cute", 7, 1), ("triton", 7, 2)],
+)
+def test_zero_width_rope_has_empty_gradients(backend, window, kv_heads):
     skip_unsupported(backend)
+    if kv_heads > 1 and not cuda_runs_sm100_kernels():
+        pytest.skip("SM100-family GPU required for grouped gather attention")
     inputs = make_inputs(
-        heads=2 if backend == "triton" else 64,
+        heads=2 * kv_heads if backend == "triton" else 64,
+        latent_dim=64 if kv_heads > 1 else 512,
         rope_dim=0,
         local=window != 0,
         seq_len=17,
@@ -182,7 +195,8 @@ def test_zero_width_rope_has_empty_gradients(backend, window):
         with_docs=True,
         with_sink=False,
     )
-    q, kv = inputs.query, inputs.sparse_kv
+    q = inputs.query
+    kv = inputs.sparse_kv.expand(-1, kv_heads, -1, -1)
     qr = q.new_empty((*q.shape[:-1], 0)).requires_grad_()
     kr = kv.new_empty((*kv.shape[:-1], 0)).requires_grad_()
     kwargs = {
@@ -197,6 +211,7 @@ def test_zero_width_rope_has_empty_gradients(backend, window):
     latent_inputs = (q, kv)
     rope_inputs = (qr, kr)
     if local is not None:
+        local = local.expand(-1, kv_heads, -1, -1)
         lr = local.new_empty((*local.shape[:-1], 0)).requires_grad_()
         local_pair = (local, lr)
         latent_inputs += (local,)
@@ -343,16 +358,19 @@ def triton_step(inputs, window=0, operation=gather_attn):
 
 
 @pytest.mark.parametrize("window", [0, 7])
+@pytest.mark.parametrize("deterministic", [False, True])
 @pytest.mark.usefixtures("fresh_compile_cache")
-def test_triton_paired_dynamic_training(window):
+def test_triton_paired_dynamic_training(window, deterministic, request):
     skip_unsupported("triton")
+    if deterministic:
+        request.getfixturevalue("deterministic_algorithms")
     from torch._dynamo.testing import CompileCounterWithBackend
 
     counter = CompileCounterWithBackend("inductor")
     operation = torch.compile(gather_attn, fullgraph=True, dynamic=True, backend=counter)
     for tokens in (33, 49):
         inputs = make_inputs(
-            heads=16, latent_dim=128, rope_dim=64, seq_len=tokens, local=bool(window)
+            heads=12, latent_dim=128, rope_dim=64, seq_len=tokens, local=bool(window)
         )
         expected = triton_step(inputs, window)
         actual = triton_step(inputs, window, operation)
@@ -365,39 +383,51 @@ def test_triton_paired_dynamic_training(window):
 
 
 @pytest.mark.parametrize("window", [0, 7])
-def test_triton_paired_forced_int64(window, monkeypatch):
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_triton_paired_forced_int64(window, deterministic, monkeypatch, request):
     skip_unsupported("triton")
-    from attn_gym.sparse.gather_attn.impl.triton import backward, forward
+    if deterministic:
+        request.getfixturevalue("deterministic_algorithms")
+    from attn_gym._backends.triton import utils
 
     inputs = make_inputs(heads=16, latent_dim=128, rope_dim=64, local=bool(window))
     expected = triton_step(inputs, window)
-    monkeypatch.setattr(forward, "requires_int64_offsets", lambda *args: True)
-    monkeypatch.setattr(backward, "requires_int64_offsets", lambda *args: True)
+    monkeypatch.setattr(utils, "force_int64_offsets", True)
     for a, b in zip(triton_step(inputs, window), expected, strict=True):
         torch.testing.assert_close(a, b)
 
 
-@pytest.mark.parametrize("window", [0, 7])
-def test_triton_paired_operator_contracts(window):
+@pytest.mark.parametrize("window,rope_width", [(0, 64), (7, 64), (7, 0)])
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_triton_paired_operator_contracts(window, rope_width, deterministic, request):
     skip_unsupported("triton")
+    if deterministic:
+        request.getfixturevalue("deterministic_algorithms")
     from attn_gym.sparse.gather_attn.impl.ops import _gather_attn_bwd_op, _gather_attn_fwd_op
 
-    inputs = make_inputs(heads=16, latent_dim=128, rope_dim=64, local=bool(window))
+    inputs = make_inputs(heads=12, latent_dim=128, rope_dim=64, local=bool(window))
     args = tree_map(lambda t: t.detach() if isinstance(t, torch.Tensor) else t, inputs.kwargs())
     q, qr = args["query"]
+    # Dense permuted query components exercise real/fake normalization of output strides.
+    q, qr = (t.transpose(1, 2).contiguous().transpose(1, 2) for t in (q, qr))
     sp, sr = args["sparse_kv"]
     local, lr = (None, None) if args["local_kv"] is None else args["local_kv"]
     indices, sink, cu, cuk = (
         args[n] for n in ("kv_indices", "attention_sink", "cu_seqlens", "cu_seqlens_k")
     )
     fwd = (q, sp, local, indices, sink, cu, cuk, window, True, 0.0625)
-    ropes = {"query_rope": qr, "sparse_rope": sr, "local_rope": lr}
+    ropes = {
+        "query_rope": qr[..., :rope_width],
+        "sparse_rope": sr[..., :rope_width],
+        "local_rope": None if lr is None else lr[..., :rope_width],
+    }
     for training in (False, True):
         torch.library.opcheck(
             _gather_attn_fwd_op, (*fwd, training, "triton"), {**ropes, "autotune": True}
         )
     out, lse, state = _gather_attn_fwd_op(*fwd, True, "triton", **ropes, autotune=True)
-    assert state == [None, None]
+    if rope_width:
+        assert state == [None, None]
     torch.library.opcheck(
         _gather_attn_bwd_op,
         (
@@ -426,6 +456,8 @@ def test_triton_paired_operator_contracts(window):
 @pytest.mark.parametrize(
     "heads,dim,rope,local,window,packed,batch",
     [
+        (1, 128, 32, True, 7, True, 1),
+        (12, 512, 64, False, 0, False, 2),
         (16, 128, 32, False, 0, True, 1),
         (17, 96, 16, True, 7, True, 1),
         (16, 512, 128, True, 7, True, 1),
@@ -483,6 +515,76 @@ def test_triton_paired_reuses_shape_specializations(triton_compiles):
     plain = counts(0)
     assert plain
     assert counts(64) == plain
+
+
+@pytest.mark.full_autotune
+def test_triton_paired_pinning(no_benchmarking, request):
+    skip_unsupported("triton")
+    inputs = make_inputs(heads=12, local=False)
+    results = []
+    for deterministic in (False, True):
+        if deterministic:
+            request.getfixturevalue("deterministic_algorithms")
+        output, aux = gather_attn(
+            **inputs.kwargs(),
+            sliding_window_size=0,
+            scale=0.0625,
+            return_aux=AuxRequest(lse=True),
+            kernel_options={
+                "backend": "triton",
+                **({} if deterministic else {"autotune": False}),
+            },
+        )
+        torch.autograd.grad(output, inputs.differentiable(), torch.randn_like(output))
+        results.append((output, aux.lse))
+    for pinned, deterministic in zip(*results, strict=True):
+        assert torch.equal(pinned, deterministic)
+
+
+@pytest.mark.parametrize("window", [0, 7])
+def test_triton_paired_deterministic_graph_replay(window, deterministic_algorithms):
+    from dataclasses import replace
+
+    skip_unsupported("triton")
+    inputs = make_inputs(heads=12, latent_dim=128, seq_len=35, local=bool(window), with_docs=True)
+    inputs = replace(
+        inputs,
+        sparse_kv=RopePair(*(t[:, :, :11].detach().requires_grad_() for t in inputs.sparse_kv)),
+        cu_seqlens=torch.tensor([0, 0, 7, 21, 35], device="cuda", dtype=torch.int32),
+        cu_seqlens_k=torch.tensor([0, 0, 3, 7, 11], device="cuda", dtype=torch.int32),
+    )
+    go = torch.randn_like(inputs.query.latent)
+    options = {"sliding_window_size": window, "scale": 0.0625}
+
+    def step():
+        out = gather_attn(**inputs.kwargs(), **options, kernel_options={"backend": "triton"})
+        return out, *torch.autograd.grad(out, inputs.differentiable(), go)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for _ in range(2):
+            step()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        captured = step()
+    for q_bounds, k_bounds in (
+        ([0, 0, 7, 21, 35], [0, 0, 3, 7, 11]),
+        ([0, 0, 5, 19, 35], [0, 0, 0, 6, 11]),
+    ):
+        inputs.cu_seqlens.copy_(torch.tensor(q_bounds, device="cuda", dtype=torch.int32))
+        inputs.cu_seqlens_k.copy_(torch.tensor(k_bounds, device="cuda", dtype=torch.int32))
+        graph.replay()
+        snapshot = [t.clone() for t in captured]
+        graph.replay()
+        for got, previous in zip(captured, snapshot, strict=True):
+            assert torch.equal(got, previous)
+        ref = as_fp64(inputs)
+        expected = gather_attn(**ref.kwargs(), **options, impl="reference")
+        grads = torch.autograd.grad(expected, ref.differentiable(), go.double())
+        for i, (got, want) in enumerate(zip(captured, (expected, *grads), strict=True)):
+            assert_numerics(got, want, f"captured result {i}")
 
 
 def test_fa4_sparse_only_inactive_capacity_replay():

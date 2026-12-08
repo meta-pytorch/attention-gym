@@ -88,20 +88,6 @@ def require_inference_only(tensors: Iterable[torch.Tensor | None], message: str)
         raise RuntimeError(message)
 
 
-def validate_packed_offsets_tensor(cu_seqlens: torch.Tensor, device) -> None:
-    """Check that packed offsets are an int32 ``[N + 1]`` vector on ``device``. Their values (a
-    zero start, nondecreasing, an end within the tokens) are checked on the device by the first
-    kernel that reads them (the warpdrive prologues, ``invalid packed cu_seqlens``)."""
-    if (
-        cu_seqlens.ndim != 1
-        or cu_seqlens.shape[0] < 2
-        or cu_seqlens.dtype != torch.int32
-        or not cu_seqlens.is_cuda
-        or cu_seqlens.device != device
-    ):
-        raise TypeError("cu_seqlens must be a contiguous int32 vector on q.device")
-
-
 def resolve_chunk_kernel_options(
     kernel_options: Mapping[str, object] | None,
     spec: KernelOptionSpec,
@@ -111,17 +97,13 @@ def resolve_chunk_kernel_options(
 ) -> dict[str, Any]:
     """Resolve chunk options using ``SPLIT_OPTION_SPEC`` or an extension of it.
 
-    ``"cudnn"``, the backend's former name, resolves to ``"warpdrive"`` here, so every later
-    check sees one spelling. Split schedules and ``batch_invariant`` require an explicit
-    ``backend="warpdrive"`` and exclude each other: the split work tables follow the stream's
-    shape.
+    Split schedules and ``batch_invariant`` require an explicit ``backend="warpdrive"`` and
+    exclude each other: the split work tables follow the stream's shape.
 
     A staged backward inherits its saved forward's backend when the caller omits the backend
     or requests ``"auto"``. An explicit backend must match the saved one.
     """
     options = validate_kernel_options(kernel_options, spec, op_name=op_name)
-    if options["backend"] == "cudnn":
-        options["backend"] = "warpdrive"
     if tape_backend is not None:
         if options["backend"] not in ("auto", tape_backend):
             raise ValueError(
@@ -276,6 +258,11 @@ __all__ = [
     "validate_decode_inputs",
     "validate_delta_rule_inputs",
     "validate_has_initial_state",
-    "validate_packed_offsets_tensor",
     "validate_paged_state",
 ]
+
+
+def validate_chunk_grid_y(chunks: int, op: str) -> None:
+    """Reject a static launch with more chunks than CUDA's grid Y holds, before any mutation."""
+    if chunks > 65535:
+        raise ValueError(f"fused {op} exceeds CUDA's grid-y limit of 65,535 chunks: {chunks}")

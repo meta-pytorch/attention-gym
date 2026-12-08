@@ -220,7 +220,7 @@ def _pre_option_args(name, tokens, heads, dtype):
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
 def test_pre_option_op_calls_run_the_pre_option_kernels(name, dtype) -> None:
     """An old positional call, with or without fastmath, still selects the legacy precision."""
-    op = getattr(torch.ops.attn_gym, f"kda_chunk_cudnn_packed_{name}").default
+    op = getattr(torch.ops.attn_gym, f"kda_chunk_warpdrive_packed_{name}").default
     args = _pre_option_args(name, 1000, 4, dtype)
     kernels = "bf16" if dtype == torch.bfloat16 else "tf32+fp16"
     expected = op(*args, intra_chunk_dtypes=kernels)

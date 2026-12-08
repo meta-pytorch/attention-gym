@@ -1,8 +1,15 @@
-"""Routing to the Triton grouped schedule, shared by the public API and the Triton backend."""
+"""Schedule and index-format constraints shared by gather attention and its backends."""
 
 from collections.abc import Sequence
 
 import torch
+
+
+def query_map_offset_dtype(seq_len: int, topk: int) -> torch.dtype:
+    """Query IDs are int32; exclusive offsets may reach seq_len * topk."""
+    if topk and seq_len > 2**31:
+        raise ValueError("Gather reverse-map query IDs must fit in int32.")
+    return torch.int32 if seq_len * topk < 2**31 else torch.int64
 
 
 def uses_grouped_schedule(heads: int, kv_heads: int, separate_values: bool) -> bool:

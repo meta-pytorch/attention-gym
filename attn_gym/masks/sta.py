@@ -19,68 +19,7 @@ def generate_sta_mask_mod_2d(
         tile_hw (Tuple[int, int]): The shape of the tile (height, width).
         text_seq_len (int): The length of the text sequence for masking.
     """
-    canvas_h, canvas_w = canvas_hw
-    kernel_h, kernel_w = kernel_hw
-    tile_h, tile_w = tile_hw
-    tile_numel = tile_h * tile_w
-    assert canvas_h % tile_h == 0, (
-        f"Canvas height {canvas_h} is not divisible by tile height {tile_h}"
-    )
-    assert canvas_w % tile_w == 0, (
-        f"Canvas width {canvas_w} is not divisible by tile width {tile_w}"
-    )
-    assert kernel_h % tile_h == 0, (
-        f"Kernel height {kernel_h} is not divisible by tile height {tile_h}"
-    )
-    assert kernel_w % tile_w == 0, (
-        f"Kernel width {kernel_w} is not divisible by tile width {tile_w}"
-    )
-    canvas_tile_h, canvas_tile_w = canvas_h // tile_h, canvas_w // tile_w
-    kernel_tile_h, kernel_tile_w = kernel_h // tile_h, kernel_w // tile_w
-    vision_seq_len = canvas_h * canvas_w
-
-    def get_h_w_idx_tiled(idx: IntTensor) -> tuple[IntTensor, IntTensor]:
-        tile_id = idx // tile_numel
-        tile_h_idx = tile_id // canvas_tile_w
-        tile_w_idx = tile_id % canvas_tile_w
-        return tile_h_idx, tile_w_idx
-
-    def get_border(kernel_size: IntTensor) -> tuple[IntTensor, IntTensor]:
-        left_border = kernel_size // 2
-        right_border = kernel_size // 2 + (kernel_size % 2 - 1)
-        return left_border, right_border
-
-    def sta_mask_mod_2d(
-        b: IntTensor,
-        h: IntTensor,
-        q_idx: IntTensor,
-        kv_idx: IntTensor,
-    ) -> BoolTensor:
-        q_tile_h, q_tile_w = get_h_w_idx_tiled(q_idx)
-        kv_tile_h, kv_tile_w = get_h_w_idx_tiled(kv_idx)
-        left_border_h, right_border_h = get_border(kernel_tile_h)
-        left_border_w, right_border_w = get_border(kernel_tile_w)
-        kernel_center_h = q_tile_h.clamp(left_border_h, (canvas_tile_h - 1) - right_border_h)
-        kernel_center_w = q_tile_w.clamp(left_border_w, (canvas_tile_w - 1) - right_border_w)
-        h_mask = (kv_tile_h >= kernel_center_h - left_border_h) & (
-            kv_tile_h <= kernel_center_h + right_border_h
-        )
-        w_mask = (kv_tile_w >= kernel_center_w - left_border_w) & (
-            kv_tile_w <= kernel_center_w + right_border_w
-        )
-        vision_mask = (q_idx < vision_seq_len) & (kv_idx < vision_seq_len)
-        vision_to_text_mask = (
-            (q_idx < vision_seq_len)
-            & (kv_idx >= vision_seq_len)
-            & (kv_idx < vision_seq_len + text_seq_len)
-        )
-        text_to_all_mask = (q_idx >= vision_seq_len) & (kv_idx < vision_seq_len + text_seq_len)
-        return (vision_mask & h_mask & w_mask) | vision_to_text_mask | text_to_all_mask
-
-    sta_mask_mod_2d.__name__ = (
-        f"sta_2d_c{canvas_h}x{canvas_w}_k{kernel_h}x{kernel_w}_t{tile_h}x{tile_w}"
-    )
-    return sta_mask_mod_2d
+    return _generate_sta_mask_mod(canvas_hw, kernel_hw, tile_hw, text_seq_len, video=False)
 
 
 def generate_sta_mask_mod_3d(
@@ -97,82 +36,67 @@ def generate_sta_mask_mod_3d(
         tile_twh (Tuple[int, int, int]): The shape of the tile (time, height, width).
         text_seq_len (int): The length of the text sequence for masking.
     """
-    canvas_t, canvas_h, canvas_w = canvas_twh
-    kernel_t, kernel_h, kernel_w = kernel_twh
-    tile_t, tile_h, tile_w = tile_twh
-    tile_numel = tile_t * tile_h * tile_w
-    assert canvas_t % tile_t == 0, f"Canvas time {canvas_t} is not divisible by tile time {tile_t}"
-    assert canvas_h % tile_h == 0, (
-        f"Canvas height {canvas_h} is not divisible by tile height {tile_h}"
-    )
-    assert canvas_w % tile_w == 0, (
-        f"Canvas width {canvas_w} is not divisible by tile width {tile_w}"
-    )
-    assert kernel_t % tile_t == 0, f"Kernel time {kernel_t} is not divisible by tile time {tile_t}"
-    assert kernel_h % tile_h == 0, (
-        f"Kernel height {kernel_h} is not divisible by tile height {tile_h}"
-    )
-    assert kernel_w % tile_w == 0, (
-        f"Kernel width {kernel_w} is not divisible by tile width {tile_w}"
-    )
-    canvas_tile_t, canvas_tile_h, canvas_tile_w = (
-        canvas_t // tile_t,
-        canvas_h // tile_h,
-        canvas_w // tile_w,
-    )
-    kernel_tile_t, kernel_tile_h, kernel_tile_w = (
-        kernel_t // tile_t,
-        kernel_h // tile_h,
-        kernel_w // tile_w,
-    )
-    vision_seq_len = canvas_t * canvas_h * canvas_w
+    return _generate_sta_mask_mod(canvas_twh, kernel_twh, tile_twh, text_seq_len, video=True)
 
-    def get_t_h_w_idx_tiled(idx: IntTensor) -> tuple[IntTensor, IntTensor, IntTensor]:
-        tile_id = idx // tile_numel
-        tile_t_idx = tile_id // (canvas_tile_h * canvas_tile_w)
-        tile_h_idx = (tile_id % (canvas_tile_h * canvas_tile_w)) // canvas_tile_w
-        tile_w_idx = tile_id % canvas_tile_w
-        return tile_t_idx, tile_h_idx, tile_w_idx
 
-    def get_border(kernel_size: IntTensor) -> tuple[IntTensor, IntTensor]:
-        left_border = kernel_size // 2
-        right_border = kernel_size // 2 + (kernel_size % 2 - 1)
-        return left_border, right_border
+def _generate_sta_mask_mod(
+    canvas: tuple[int, ...],
+    kernel: tuple[int, ...],
+    tile: tuple[int, ...],
+    text_seq_len: int,
+    *,
+    video: bool,
+) -> _mask_mod_signature:
+    if video:
+        ct, ch, cw = canvas
+        kt, kh, kw = kernel
+        tt, th, tw = tile
+        name = f"sta_3d_c{ct}x{ch}x{cw}_k{kt}x{kh}x{kw}_t{tt}x{th}x{tw}"
+    else:
+        ch, cw = canvas
+        kh, kw = kernel
+        th, tw = tile
+        ct = kt = tt = 1
+        name = f"sta_2d_c{ch}x{cw}_k{kh}x{kw}_t{th}x{tw}"
+    grid_t = _tile_count(ct, tt, "Canvas", "time")
+    grid_h = _tile_count(ch, th, "Canvas", "height")
+    grid_w = _tile_count(cw, tw, "Canvas", "width")
+    window_t = _tile_count(kt, tt, "Kernel", "time")
+    window_h = _tile_count(kh, th, "Kernel", "height")
+    window_w = _tile_count(kw, tw, "Kernel", "width")
+    tile_numel = tt * th * tw
+    plane = grid_h * grid_w
+    vision_seq_len = ct * ch * cw
 
-    def sta_mask_mod_3d(
-        b: IntTensor,
-        h: IntTensor,
-        q_idx: IntTensor,
-        kv_idx: IntTensor,
+    def sta_mask_mod(
+        b: IntTensor, h: IntTensor, q_idx: IntTensor, kv_idx: IntTensor
     ) -> BoolTensor:
-        q_tile_t, q_tile_h, q_tile_w = get_t_h_w_idx_tiled(q_idx)
-        kv_tile_t, kv_tile_h, kv_tile_w = get_t_h_w_idx_tiled(kv_idx)
-        left_border_t, right_border_t = get_border(kernel_tile_t)
-        left_border_h, right_border_h = get_border(kernel_tile_h)
-        left_border_w, right_border_w = get_border(kernel_tile_w)
-        kernel_center_t = q_tile_t.clamp(left_border_t, (canvas_tile_t - 1) - right_border_t)
-        kernel_center_h = q_tile_h.clamp(left_border_h, (canvas_tile_h - 1) - right_border_h)
-        kernel_center_w = q_tile_w.clamp(left_border_w, (canvas_tile_w - 1) - right_border_w)
-        t_mask = (kv_tile_t >= kernel_center_t - left_border_t) & (
-            kv_tile_t <= kernel_center_t + right_border_t
-        )
-        h_mask = (kv_tile_h >= kernel_center_h - left_border_h) & (
-            kv_tile_h <= kernel_center_h + right_border_h
-        )
-        w_mask = (kv_tile_w >= kernel_center_w - left_border_w) & (
-            kv_tile_w <= kernel_center_w + right_border_w
-        )
         vision_mask = (q_idx < vision_seq_len) & (kv_idx < vision_seq_len)
-        vision_to_text_mask = (
-            (q_idx < vision_seq_len)
-            & (kv_idx >= vision_seq_len)
-            & (kv_idx < vision_seq_len + text_seq_len)
+        q, kv = q_idx // tile_numel, kv_idx // tile_numel
+        w_mask = _tile_in_window(q % grid_w, kv % grid_w, grid_w, window_w)
+        if video:
+            t_mask = _tile_in_window(q // plane, kv // plane, grid_t, window_t)
+            vision_mask = vision_mask & t_mask
+            q, kv = q % plane, kv % plane
+        h_mask = _tile_in_window(q // grid_w, kv // grid_w, grid_h, window_h)
+        text_mask = ((q_idx >= vision_seq_len) | (kv_idx >= vision_seq_len)) & (
+            kv_idx < vision_seq_len + text_seq_len
         )
-        text_to_all_mask = (q_idx >= vision_seq_len) & (kv_idx < vision_seq_len + text_seq_len)
-        return (vision_mask & t_mask & w_mask & h_mask) | vision_to_text_mask | text_to_all_mask
+        return (vision_mask & h_mask & w_mask) | text_mask
 
-    sta_mask_mod_3d.__name__ = f"sta_3d_c{canvas_t}x{canvas_h}x{canvas_w}_k{kernel_t}x{kernel_h}x{kernel_w}_t{tile_t}x{tile_h}x{tile_w}"
-    return sta_mask_mod_3d
+    sta_mask_mod.__name__ = name
+    return sta_mask_mod
+
+
+def _tile_count(size: int, step: int, label: str, axis: str) -> int:
+    assert size % step == 0, f"{label} {axis} {size} is not divisible by tile {axis} {step}"
+    return size // step
+
+
+def _tile_in_window(q: IntTensor, kv: IntTensor, size: int, window: int) -> BoolTensor:
+    left, right = window // 2, (window - 1) // 2
+    center = q.clamp(left, size - 1 - right)
+    return (kv >= center - left) & (kv <= center + right)
 
 
 def main(device: str = "cpu"):

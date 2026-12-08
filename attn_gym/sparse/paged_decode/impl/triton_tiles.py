@@ -37,9 +37,9 @@ from triton.language.extra import libdevice
 
 from attn_gym._backends.triton.utils import (
     _document_ids,
+    launch_addressed,
     offset_strides,
     ptr_offset,
-    requires_int64_offsets,
 )
 
 from ._triton_common import finish_attention, natural_lse, selection_budget, window_start
@@ -56,6 +56,7 @@ _TILE_POSITION_FACTOR = 4
 # workspace at 1 KiB per row (QSA's 512-block budget needs 2048). Each row's start is one more
 # int32 word in front of its bitmap.
 _MAX_BITMAP_BLOCKS = 8192
+_BITMAP_BLOCK_K = 128
 # 128 lanes x 64 entries on 8 warps with 2 stages measured fastest on GB300 QSA prefill
 # (head dim 256) among 64/128 lanes, 32/64/128 entries, 4/8 warps and 1-3 stages (PR #979).
 _BLOCK_M = 128
@@ -106,6 +107,7 @@ def _selection_bitmap_kernel(
     SHORT_QUERIES: tl.constexpr,
     BLOCK_K: tl.constexpr,
     BLOCK_W: tl.constexpr,
+    USE_INT64_OFFSETS: tl.constexpr,
 ):
     """Write each tile row's start word and the bitmap words it needs; see the module doc.
 
@@ -113,7 +115,7 @@ def _selection_bitmap_kernel(
     reads neither.
     """
     row = tl.program_id(0)
-    sequence = _document_ids(CuQ, row, num_sequences, False)
+    sequence = _document_ids(CuQ, row, num_sequences, USE_INT64_OFFSETS)
     if sequence >= num_sequences:
         return
     query_end = tl.load(CuQ + sequence + 1)
@@ -296,8 +298,14 @@ def _query_tile_kernel(
 ):
     QUERY_ROWS: tl.constexpr = BLOCK_M // GROUP
     # Later tiles hold longer rows; start them first so short tiles fill the tail.
-    first_row = (tl.num_programs(0) - 1 - tl.program_id(0)) * QUERY_ROWS
+    tile = tl.num_programs(0) - 1 - tl.program_id(0)
+    if USE_INT64_OFFSETS:
+        tile = tile.to(tl.int64)
+        table_width = table_width.to(tl.int64)
+    first_row = tile * QUERY_ROWS
     kv_head = tl.program_id(1)
+    if USE_INT64_OFFSETS:
+        kv_head = kv_head.to(tl.int64)
     lanes = tl.arange(0, BLOCK_M)
     lane_rows = first_row + lanes // GROUP
     lane_mask = (lanes < QUERY_ROWS * GROUP) & (lane_rows < num_rows)
@@ -308,7 +316,7 @@ def _query_tile_kernel(
     # A tile serves only its first row's request; per-row programs serve the tile's rows of
     # later requests. Looping over every request in the tile spilled registers and measured
     # 1.2x slower on 2 x 4096 prompts.
-    sequence = _document_ids(CuQ, first_row, num_sequences, False)
+    sequence = _document_ids(CuQ, first_row, num_sequences, USE_INT64_OFFSETS)
     has_sequence = sequence < num_sequences
     query_start = tl.load(CuQ + sequence, mask=has_sequence, other=0)
     query_end = tl.load(CuQ + sequence + 1, mask=has_sequence, other=0)
@@ -405,9 +413,10 @@ def supported(
     steps: on GB300, 64 decodes + 8 x 210 prompts in 128 request
     slots favored per-row programs, and the same layout with 1000-token prompts favored tiles.
     Fill uses request capacity, never device-resident counts. The tile must hold at least one
-    row's query heads, and its Q plus two K/V stages must fit in shared memory. Padded row and
-    entry offsets must fit int32, and value accumulators must fit in tensor memory on
-    Blackwell. Tiles round attention weights to BF16 for the value dot, as tuned.
+    row's query heads, and its Q plus two K/V stages must fit in shared memory. Padded
+    per-request counts and entries per bitmap word must fit in int32. Value accumulators
+    must fit in tensor memory on Blackwell. Tiles round attention weights to BF16 for the
+    value dot, as tuned.
     """
     num_rows, num_heads, head_dim = query.shape
     _, page_size, kv_heads, head_dim_v = value_cache.shape
@@ -421,11 +430,12 @@ def supported(
         and index_block_size > 1
         and topk * index_block_size >= _MIN_SPARSE_ENTRIES
         and num_rows >= 16 * num_sequences
-        and SHORT_QUERIES < num_rows <= _INT32_MAX - _BLOCK_M
-        and table_width * page_size <= _INT32_MAX - _BLOCK_M
+        and SHORT_QUERIES < num_rows
+        and table_width * page_size <= 2**31 - _BLOCK_N
+        and topk <= 2**31 - _BITMAP_BLOCK_K
+        and 32 * index_block_size <= _INT32_MAX
         and max(head_dim, head_dim_v) <= 256
         and num_heads // kv_heads <= _BLOCK_M
-        and num_sequences < _INT32_MAX
         and _device_supports_tiles(query.device.index, smem)
     )
 
@@ -445,7 +455,8 @@ def _selection_bitmap(
     # TODO: Revisit a trusted-indexer flag only if skipping this check matters in end-to-end
     # serving.
     bitmap = torch.empty(num_rows, 1 + num_words, dtype=torch.int32, device=indices.device)
-    _selection_bitmap_kernel[(num_rows,)](
+    launch_addressed(
+        _selection_bitmap_kernel[(num_rows,)],
         indices,
         topk_length if topk_length is not None else indices,
         cu_seqlens_q,
@@ -460,7 +471,7 @@ def _selection_bitmap(
         WINDOW=window_size,
         HAS_TOPK_LENGTH=topk_length is not None,
         SHORT_QUERIES=SHORT_QUERIES,
-        BLOCK_K=128,
+        BLOCK_K=_BITMAP_BLOCK_K,
         BLOCK_W=32,
         num_warps=4,
     )
@@ -514,7 +525,8 @@ def launch(
         window_size,
     )
     handled = torch.empty(num_rows, kv_heads, dtype=torch.int8, device=query.device)
-    _query_tile_kernel[(triton.cdiv(num_rows, query_rows), kv_heads)](
+    launch_addressed(
+        _query_tile_kernel[(triton.cdiv(num_rows, query_rows), kv_heads)],
         query,
         key_cache,
         value_cache,
@@ -550,7 +562,6 @@ def launch(
         SHORT_QUERIES=SHORT_QUERIES,
         BLOCK_M=_BLOCK_M,
         BLOCK_N=_BLOCK_N,
-        USE_INT64_OFFSETS=requires_int64_offsets(key_cache, value_cache),
         num_warps=_NUM_WARPS,
         num_stages=_NUM_STAGES,
     )

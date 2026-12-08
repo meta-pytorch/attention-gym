@@ -2,7 +2,6 @@
 
 from .utils import (
     TMA_ALIGNMENT_BYTES,
-    get_device_properties,
     normalize_compact_tensor,
     normalize_tma_rows,
     normalize_tma_tensor,
@@ -13,7 +12,6 @@ from .utils import (
 
 __all__ = [
     "TMA_ALIGNMENT_BYTES",
-    "get_device_properties",
     "normalize_compact_tensor",
     "normalize_tma_rows",
     "normalize_tma_tensor",

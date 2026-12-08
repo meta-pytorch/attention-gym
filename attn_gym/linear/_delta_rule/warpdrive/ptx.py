@@ -34,9 +34,9 @@ def io_tag(dtype) -> str:
 
 
 @cute.jit
-def swizzle_xor_128b(row, col_elem):
-    """Element column of 16-bit ``(row, col_elem)`` in a 128-byte swizzled row-major tile."""
-    return col_elem ^ ((row & 7) * 8)
+def swizzle_xor_128b(row, col_elem, elem_bytes: cutlass.Constexpr[int] = 2):
+    """Element column of ``(row, col_elem)`` in a 128-byte swizzled row-major tile."""
+    return col_elem ^ ((row & 7) * (16 // elem_bytes))
 
 
 @cute.jit
@@ -435,13 +435,15 @@ def st_global_v(addr, values, dtype: cutlass.Constexpr):
 
 @cute.jit
 def ld_shared_f32(ptr, n: cutlass.Constexpr[int]):
-    """``ld.shared.v{n}.f32`` at SMEM pointer ``ptr`` (its LLVM pointer is the operand, as the
-    upstream helpers pass it); returns a list."""
+    """Load an fp32 vector from a CuTe shared pointer or a 32-bit SMEM byte address."""
+    addr = (
+        ptr.llvm_ptr if cutlass.const_expr(isinstance(ptr, cute.Pointer)) else cutlass.Int32(ptr)
+    )
     return list(
         inline_ptx(
             f"ld.shared.v{n}.f32 {_vector_operands(0, n)}, [${n}];",
             write_only_types=[cutlass.Float32] * n,
-            read_only_args=[ptr.llvm_ptr],
+            read_only_args=[addr],
         )
     )
 

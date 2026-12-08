@@ -138,7 +138,7 @@ def test_batch_caches_past_2_to_the_31_elements(requires_blackwell):
     tokens = torch.arange(batch, device="cuda") * 17 % SMALL.vocab_size
     one = mk.QwenMegakernel(weights, max_len, engine="tcgen05", splits=1)
     last_k, last_v = k[-1].clone(), v[-1].clone()
-    expected = one(weights, tokens[-1], pos, last_k, last_v)
+    expected = one(weights, tokens[-1], pos, last_k, last_v)[0]
     runner = mk.QwenMegakernel(weights, max_len, engine="tcgen05", batch=batch, splits=1)
     logits = runner.decode(tokens, [pos] * batch, k, v)
     assert torch.equal(logits[-1], expected)
@@ -313,14 +313,14 @@ def streamed_matches_batch_one(weights, batch, *, checked=False):
     )
     ours_k, ours_v = k.clone(), v.clone()
     if batch == 1:  # the single-sequence call
-        logits = streamed(weights, tokens[0], positions[0], ours_k[0], ours_v[0]).clone()[None]
+        logits = streamed(weights, tokens[0], positions[0], ours_k[0], ours_v[0])
     else:
-        logits = streamed.decode(tokens, positions, ours_k, ours_v).clone()
+        logits = streamed.decode(tokens, positions, ours_k, ours_v)
     del streamed
     single = mk.QwenMegakernel(weights, MAX_LEN, engine="tcgen05", splits=1)
     for b, pos in enumerate(positions):
         theirs_k, theirs_v = k[b].clone(), v[b].clone()
-        assert torch.equal(logits[b], single(weights, tokens[b], pos, theirs_k, theirs_v)), b
+        assert torch.equal(logits[b], single(weights, tokens[b], pos, theirs_k, theirs_v)[0]), b
         assert torch.equal(ours_k[b][:, :, : pos + 1], theirs_k[:, :, : pos + 1])
         assert torch.equal(ours_v[b][:, :, : pos + 1], theirs_v[:, :, : pos + 1])
 

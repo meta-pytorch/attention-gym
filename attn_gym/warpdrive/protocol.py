@@ -245,17 +245,25 @@ def current_block():
     return ir.InsertionPoint.current.block
 
 
+def parent_block(block: ir.Block | None, *, stop_at: str | None = None) -> ir.Block | None:
+    """The enclosing block, or None if absent, detached, or owned by ``stop_at``."""
+    if block is None:
+        return None
+    try:
+        owner = block.owner.operation
+        return None if stop_at is not None and owner.name == stop_at else owner.block
+    except (AttributeError, ValueError, RuntimeError):
+        return None
+
+
 def _ancestors(block, root) -> list:
     """``block`` and its enclosing blocks up to ``root`` (innermost first)."""
     chain = []
-    try:
-        while block is not None:
-            chain.append(block)
-            if block == root:
-                break
-            block = block.owner.operation.block
-    except (AttributeError, ValueError, RuntimeError):
-        pass
+    while block is not None:
+        chain.append(block)
+        if block == root:
+            break
+        block = parent_block(block)
     return chain
 
 

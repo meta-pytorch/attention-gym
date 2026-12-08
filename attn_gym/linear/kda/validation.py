@@ -21,6 +21,7 @@ from attn_gym.linear._delta_rule.chunk_schedule import ScheduleRequest
 from attn_gym.linear._delta_rule.constants import DEFAULT_CHUNK_SIZE as _CHUNK_SIZE
 from attn_gym.linear._delta_rule.validation import (
     resolve_chunk_kernel_options,
+    validate_chunk_grid_y,
     validate_delta_rule_inputs,
 )
 from attn_gym.linear.types import KERNEL_OPTION_SPEC, IntraChunkDtypes, ReplayState
@@ -76,8 +77,8 @@ def resolve_intra_chunk_dtypes(
 ) -> str:
     """Choose intra-chunk operand dtypes from the Q/K/V kernel dtype, not the caller's dtype.
 
-    Replay uses BF16 even for FP16 inputs. Validate before dispatch so invalid combinations
-    fail on every backend, including during ``torch.compile`` tracing.
+    Replay uses BF16 even for FP16 inputs. The built-in CUDA and reference paths reject
+    incompatible choices, including during ``torch.compile`` tracing.
     """
     if compute_dtype == torch.float16:
         if intra_chunk_dtypes is not None:
@@ -155,6 +156,20 @@ def validate_kda_inputs(
         raise TypeError(f"{op_name} inputs must use one of {supported}")
 
 
+def replay_pack_capacity(tokens: int, sequences: int) -> int:
+    """Bound new tokens plus up to one unfinished chunk per sequence for int32 routing."""
+    capacity = tokens + (_CHUNK_SIZE - 1) * sequences
+    if capacity >= 2**31:
+        raise ValueError("replay pack token count must fit int32 packed offsets")
+    return capacity
+
+
+def validate_output_chunk_grid(chunks: int, schedule: ScheduleRequest) -> None:
+    """Static output grids put chunks on grid Y; persistent grids stride over them on grid X."""
+    if schedule is not ScheduleRequest.PERSISTENT:
+        validate_chunk_grid_y(chunks, "chunk_kda")
+
+
 def validate_replay_state(
     replay_state: ReplayState, q: torch.Tensor, v: torch.Tensor, num_slots: int
 ) -> None:
@@ -201,8 +216,10 @@ __all__ = [
     "SUPPORTED_INPUT_DTYPES",
     "cast_to_kernel_dtypes",
     "kernel_dtype",
+    "replay_pack_capacity",
     "resolve_intra_chunk_dtypes",
     "resolve_kernel_options",
     "validate_kda_inputs",
+    "validate_output_chunk_grid",
     "validate_replay_state",
 ]

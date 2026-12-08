@@ -21,9 +21,12 @@ PyTorch or FA4 feature.
 | Reuse CUTLASS or FA4 tile orders | [external_maps.py](https://github.com/meta-pytorch/attention-gym/blob/main/attn_gym/warpdrive/examples/external_maps.py) | [External tile orders](scheduling.md#external-tile-orders-subclass-workmap) |
 | Visualize which CTA runs each item | [schedule_views.py](https://github.com/meta-pytorch/attention-gym/blob/main/attn_gym/warpdrive/examples/schedule_views.py) | [Tracing](tracing.md#see-which-cta-runs-what) |
 
-The larger examples have a `bench_*.py` script beside them. Run benchmarks under a GPU
-reservation with `--output` to save versions, source hashes and every replay sample; compare
-only columns of one run.
+Run the `bench_*.py` scripts under a GPU reservation. The GEMM and FA4 drivers warm up and
+capture each variant on a side stream, then rotate which variant replays first in each round.
+Compare variants from the same run. With `--output`, the GEMM drivers save the GPU and
+per-round medians; the FA4 drivers also save package versions, source hashes and every replay
+sample. Historical GEMM and FA4 results used the previous timing method; see the
+[drivers at `3ecb6ee1`](https://github.com/meta-pytorch/attention-gym/tree/3ecb6ee1/attn_gym/warpdrive/examples).
 
 ## GEMM
 
@@ -476,7 +479,7 @@ from attn_gym.warpdrive.examples.qwen_megakernel.ref import (
 weights = load_qwen3_weights()  # Qwen/Qwen3-0.6B from the HF hub, or a local checkpoint path
 caches, token, pos = make_decode_state(weights, ctx_len=1024, max_len=1088)  # random prompt
 runner = QwenMegakernel(weights, max_len=1088)  # one compile serves every max_len
-logits = runner(weights, token, pos, *caches)  # decode_step_ref's contract: writes K/V at pos
+logits = runner(weights, token, pos, *caches)[0]  # one sequence's logits; writes K/V at pos
 ```
 
 A batch-one decode step runs as one persistent launch per layer, then one for the LM head:
@@ -497,10 +500,10 @@ LMHEAD  4748        32 rows of the tied embedding x final RMSNorm         -> log
 
 | Input | Contract |
 |---|---|
-| Model | Qwen3 0.6B, 1.7B, 8B, 14B and 32B, and Qwen3-MoE 30B-A3B (`load_qwen3_weights` reads the shape from `config.json`; `check_model` names what a shape breaks), bf16 weights, batch 1, one token per launch |
-| Caches | Contiguous bf16 `(layers, kv_heads, max_len, 128)`, `max_len` a multiple of 64, `0 < pos < max_len`; only row `pos` is written |
+| Model | Qwen3 0.6B, 1.7B, 8B, 14B and 32B, and Qwen3-MoE 30B-A3B (`load_qwen3_weights` reads the shape from `config.json`; `check_model` names what a shape breaks), bf16 weights, one token per sequence per decode step |
+| Caches | Contiguous bf16 `(layers, kv_heads, max_len, 128)` with an extra leading batch axis for batch > 1. `max_len` is a multiple of 64; only row `pos` of each sequence is written (`0 < pos < max_len`) |
 | GPU | SM100 family; also DGX Spark (SM121) with `engine="cuda_core"` at batch one. One CTA per SM, a programmatic-dependent launch per layer. |
-| Not supported | Batch > 1, prefill, paging, Qwen3-4B (hidden 2560 is not a multiple of 1024), MoE models across GPUs (235B-A22B) |
+| Not supported | Batch > 1 on the CUDA-core engine (see batched tcgen05 below), prefill, paging, Qwen3-4B (hidden 2560 is not a multiple of 1024), MoE models across GPUs (235B-A22B) |
 
 The table above shows 0.6B's counts. Larger models change only the counts: an attention row
 serves two q heads of one kv head (one for 14B's odd group of 5), an o_proj split covers a
@@ -519,8 +522,8 @@ The runner sizes the ring for the weights' device; no manual stage count is need
 0.6B at batch one, `QwenDecodeMegakernel(smem_bytes=99 * 1024).stages` is 5, versus
 12 with the default SM100 budget.
 
-The GB200 and GB300 tables in this section were measured with the earlier single cooperative
-launch of the whole step.
+The GB200 and GB300 tables below used a single cooperative launch for the whole step and
+the timing method in `3ecb6ee1`, before warmup moved to the capture stream.
 
 Median us per step on a GB200 (CUDA-graph replay, 2026-11-11; `qwen_megakernel.bench`;
 "roofline" is the logical bytes per step at the measured 6.2 TB/s read bandwidth, so above
@@ -564,8 +567,8 @@ split), with the split count divided by B. Each warp builds whole tokens' GEMV i
 o_proj's last split publishes the post-attention residual so gate/up rows read one word per
 element. A sequence's logits do not depend on the rest of the batch (bit-identical in batches
 of 8 and 3). The inputs stay in shared memory (B x hidden x 2 bytes), which bounds Qwen3-8B
-at B = 16. GB200, all sequences at one context, tokens per second
-(``qwen_megakernel.bench_batch``):
+at B = 16. The [original `bench_batch` results (`abbf80e7`)](https://github.com/meta-pytorch/attention-gym/commit/abbf80e7)
+used the previous driver. Rates are tokens per second on GB200 with all sequences at the same context:
 
 | model, ctx | CUDA cores, B=1 | B=1 | B=4 | B=16 | B=32 | B=64 |
 |---|---:|---:|---:|---:|---:|---:|

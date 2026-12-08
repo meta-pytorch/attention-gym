@@ -13,23 +13,14 @@
 # module. Targets NVIDIA GPUs only.
 
 import os
-from functools import lru_cache
 
 import torch
 import triton
 import triton.language as tl
 
-from attn_gym._backends.arch import runs_sm100_kernels
-from attn_gym._backends.triton import utils as triton_utils
+from attn_gym._backends.triton.utils import configure_triton_allocator, exp2
 
 IS_GATHER_SUPPORTED = hasattr(triton.language, "gather")
-
-
-@lru_cache(maxsize=8)
-def is_sm100_kda_target(device: torch.device) -> bool:
-    """Return whether a physical device should use the SM100-specific KDA route."""
-    properties = torch.cuda.get_device_properties(device)
-    return runs_sm100_kernels((properties.major, properties.minor))
 
 
 def _uses_pre_ampere_triton_target() -> bool:
@@ -40,17 +31,13 @@ def _uses_pre_ampere_triton_target() -> bool:
     return backend == "cuda" and torch.cuda.get_device_capability(0)[0] < 8
 
 
+# KDA Triton kernels import exp2 from here so direct imports of their launchers also
+# install the scratch allocator and pre-Ampere TF32 policy. GDN imports the KDA recurrence.
 if _uses_pre_ampere_triton_target():
     # Make old cards happy, since triton will use tf32 by default.
     os.environ["TRITON_F32_DEFAULT"] = "ieee"
 
-triton_utils.configure_triton_allocator()
-
-
-# ---------------------------------------------------------------------------
-# Triton math ops
-# ---------------------------------------------------------------------------
-exp2 = triton_utils.exp2
+configure_triton_allocator()
 
 
 @triton.jit

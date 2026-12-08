@@ -19,7 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
-from attn_gym._backends.triton.utils import ptr_offset, requires_int64_offsets
+from attn_gym._backends.triton.utils import launch_addressed, ptr_offset
 from attn_gym.linear._delta_rule.constants import DEFAULT_CHUNK_SIZE
 from attn_gym.linear._delta_rule.state_checkpoints import (
     checkpoint_writes,
@@ -28,18 +28,11 @@ from attn_gym.linear._delta_rule.state_checkpoints import (
 )
 from attn_gym.linear._delta_rule.triton.chunk_scheduler import assert_packed_offsets
 from attn_gym.linear._delta_rule.triton.state_checkpoints import store_checkpoint
+from attn_gym.linear.kda.validation import replay_pack_capacity
 
 # Host arithmetic on this value yields ``tl.constexpr`` objects, which Triton treats as
 # compile-time constants even in runtime argument slots; cast such sizes with ``int()``.
 _CHUNK_SIZE = tl.constexpr(DEFAULT_CHUNK_SIZE)
-
-
-def _int64_offset_heuristic(*tensor_names: str):
-    return {
-        "USE_INT64_OFFSETS": lambda args: requires_int64_offsets(
-            *(args[name] for name in tensor_names)
-        )
-    }
 
 
 @triton.jit
@@ -120,17 +113,6 @@ def _validate_replay_aliases(
             raise ValueError(f"state_cache must not alias {other_name}")
 
 
-@triton.heuristics(
-    _int64_offset_heuristic(
-        "replay_count",
-        "state_indices",
-        "has_initial_state",
-        "cu_seqlens",
-        "tail_counts",
-        "prefix_cu_seqlens",
-        "pack_cu_seqlens",
-    )
-)
 # debug=True for assert_packed_offsets: this is the first kernel that reads the caller's offsets;
 # warpdrive and the fused kernels only see the derived prefix offsets.
 @triton.jit(debug=True, do_not_specialize=["num_sequences", "search_capacity", "tokens"])
@@ -203,20 +185,6 @@ def _plan_prefill_kernel(
     )
 
 
-@triton.heuristics(
-    _int64_offset_heuristic(
-        "source",
-        "replay_cache",
-        "state_indices",
-        "input_cu_seqlens",
-        "prefix_cu_seqlens",
-        "pack_cu_seqlens",
-        "tail_counts",
-        "prefix",
-        "tail",
-        "output_route",
-    )
-)
 @triton.jit(do_not_specialize=["source_batch_stride"])
 def _pack_prefill_kernel(
     source,
@@ -351,7 +319,6 @@ def _pack_prefill_kernel(
         )
 
 
-@triton.heuristics(_int64_offset_heuristic("prefix", "tail", "output_route", "output"))
 @triton.jit
 def _scatter_output_kernel(
     prefix,
@@ -384,9 +351,6 @@ def _scatter_output_kernel(
     )
 
 
-@triton.heuristics(
-    _int64_offset_heuristic("tail", "tail_counts", "state_indices", "replay_cache", "replay_count")
-)
 @triton.jit
 def _commit_tail_kernel(
     tail,
@@ -434,9 +398,6 @@ def _commit_tail_kernel(
         )
 
 
-@triton.heuristics(
-    _int64_offset_heuristic("replay_count", "state_indices", "has_initial_state", "active_counts")
-)
 @triton.jit(do_not_specialize=["num_active"])
 def _gather_counts_kernel(
     replay_count,
@@ -466,11 +427,6 @@ def _gather_counts_kernel(
     tl.store(active_counts + active_index, count, mask=in_bounds)
 
 
-@triton.heuristics(
-    _int64_offset_heuristic(
-        "replay_cache", "current", "state_indices", "active_counts", "active_cache"
-    )
-)
 @triton.jit
 def _update_and_gather_kernel(
     replay_cache,
@@ -515,9 +471,6 @@ def _update_and_gather_kernel(
     tl.store(active_cache + active_offset, value, mask=in_bounds)
 
 
-@triton.heuristics(
-    _int64_offset_heuristic("state_cache", "state_indices", "has_initial_state", "active_state")
-)
 @triton.jit
 def _gather_state_kernel(
     state_cache,
@@ -551,16 +504,6 @@ def _gather_state_kernel(
     )
 
 
-@triton.heuristics(
-    _int64_offset_heuristic(
-        "final_state",
-        "state_indices",
-        "has_initial_state",
-        "active_counts",
-        "state_cache",
-        "replay_count",
-    )
-)
 @triton.jit
 def _commit_state_kernel(
     final_state,
@@ -665,7 +608,8 @@ def prepare_paged_chunk_replay(
         for cache in (replay_q, replay_k, replay_v, replay_gate, replay_beta)
     )
     count_block = 128
-    _gather_counts_kernel[(triton.cdiv(num_active, count_block),)](
+    launch_addressed(
+        _gather_counts_kernel[(triton.cdiv(num_active, count_block),)],
         replay_count,
         state_indices,
         has_initial_state if has_initial_state is not None else state_indices,
@@ -685,7 +629,8 @@ def prepare_paged_chunk_replay(
     ):
         feature_size = current.shape[2] * (current.shape[3] if current.ndim == 4 else 1)
         num_elements = num_active * cache.shape[1] * feature_size
-        _update_and_gather_kernel[(triton.cdiv(num_elements, block),)](
+        launch_addressed(
+            _update_and_gather_kernel[(triton.cdiv(num_elements, block),)],
             cache,
             current,
             state_indices,
@@ -703,7 +648,8 @@ def prepare_paged_chunk_replay(
 
     state_size = state_cache.shape[1] * state_cache.shape[2] * state_cache.shape[3]
     num_state_elements = num_active * state_size
-    _gather_state_kernel[(triton.cdiv(num_state_elements, block),)](
+    launch_addressed(
+        _gather_state_kernel[(triton.cdiv(num_state_elements, block),)],
         state_cache,
         state_indices,
         has_initial_state if has_initial_state is not None else state_indices,
@@ -744,7 +690,8 @@ def commit_paged_chunk_replay(
     state_size = final_state.shape[1] * final_state.shape[2] * final_state.shape[3]
     num_elements = num_active * state_size
     block = 256
-    _commit_state_kernel[(triton.cdiv(num_elements, block),)](
+    launch_addressed(
+        _commit_state_kernel[(triton.cdiv(num_elements, block),)],
         final_state,
         state_indices,
         has_initial_state if has_initial_state is not None else state_indices,
@@ -819,7 +766,8 @@ def prepare_paged_chunk_prefill(
     chunk_size = int(_CHUNK_SIZE)
     # Keep all work on grid X: CUDA grid Y is limited to 65,535. This aggregate
     # capacity also avoids repeating the total packed-token bound for every request.
-    max_pack_tokens = q.shape[0] * q.shape[1] + (chunk_size - 1) * num_sequences
+    output_capacity = q.shape[0] * q.shape[1]
+    max_pack_tokens = replay_pack_capacity(output_capacity, num_sequences)
     prefix_capacity = triton.cdiv(max_pack_tokens, chunk_size) * chunk_size
     # The pack kernels search the requests over a power-of-two capacity, so they compile
     # once per doubling of the request count instead of once per count.
@@ -827,7 +775,6 @@ def prepare_paged_chunk_prefill(
     tail_counts = replay_count.new_empty((num_sequences,))
     prefix_cu_seqlens = replay_count.new_empty((num_sequences + 1,))
     pack_cu_seqlens = replay_count.new_empty((search_capacity + 1,))
-    output_capacity = q.shape[0] * q.shape[1]
     output_route = q.new_zeros((output_capacity,), dtype=torch.int64)
     prefix_caches = tuple(
         cache.new_zeros((1, prefix_capacity, *cache.shape[2:]))
@@ -839,7 +786,8 @@ def prepare_paged_chunk_prefill(
     )
     # One single-CTA variant serves every request count up to the floor.
     plan_block = max(128, search_capacity)
-    _plan_prefill_kernel[(1,)](
+    launch_addressed(
+        _plan_prefill_kernel[(1,)],
         replay_count,
         state_indices,
         has_initial_state if has_initial_state is not None else state_indices,
@@ -875,7 +823,8 @@ def prepare_paged_chunk_prefill(
         # The batch strides depend on the token count, so they stay out of the compiled
         # kernel: the source one is a runtime scalar and the prefix one is never used.
         source_strides = _token_strides(source)
-        _pack_prefill_kernel[(triton.cdiv(num_elements, pack_block),)](
+        launch_addressed(
+            _pack_prefill_kernel[(triton.cdiv(num_elements, pack_block),)],
             source,
             replay_cache,
             state_indices,
@@ -918,7 +867,8 @@ def gather_paged_chunk_state(
     state_size = state_cache.shape[1] * state_cache.shape[2] * state_cache.shape[3]
     num_elements = num_sequences * state_size
     block = 256
-    _gather_state_kernel[(triton.cdiv(num_elements, block),)](
+    launch_addressed(
+        _gather_state_kernel[(triton.cdiv(num_elements, block),)],
         state_cache,
         state_indices,
         state_indices,
@@ -957,7 +907,8 @@ def commit_paged_chunk_prefill(
     feature_size = output.shape[2] * output.shape[3]
     block = 256
     num_elements = output.shape[0] * output.shape[1] * feature_size
-    _scatter_output_kernel[(triton.cdiv(num_elements, block),)](
+    launch_addressed(
+        _scatter_output_kernel[(triton.cdiv(num_elements, block),)],
         prefix_output,
         tail_output,
         output_route,
@@ -978,7 +929,8 @@ def commit_paged_chunk_prefill(
         num_heads = tail.shape[2]
         head_dim = tail.shape[3] if tail.ndim == 4 else 1
         num_elements = num_sequences * int(_CHUNK_SIZE) * num_heads * head_dim
-        _commit_tail_kernel[(triton.cdiv(num_elements, block),)](
+        launch_addressed(
+            _commit_tail_kernel[(triton.cdiv(num_elements, block),)],
             tail,
             tail_counts,
             state_indices,

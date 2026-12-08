@@ -171,9 +171,9 @@ def _gather_attn_bwd_dq_shared(
         if WINDOW:
             LOCAL_ROPE_STRIDES = offset_strides(LOCAL_ROPE_STRIDES, USE_INT64_OFFSETS)
 
-    sequence = tl.program_id(0)
+    sequence = tl.program_id(0).to(S.dtype)
     batch = tl.program_id(1)
-    head_block = tl.program_id(2)
+    head_block = tl.program_id(2).to(S.dtype)
     if in_dense_tile(tile_spans_ptr, batch, sequence, S, DENSE_TILE_QUERIES):
         return
 
@@ -220,7 +220,7 @@ def _gather_attn_bwd_dq_shared(
     if TOPK and RESOLVED_INDICES:
         offsets_k = tl.arange(0, BLOCK_K)
         selected_rows_ptr = kv_indices_ptr + ptr_offset((batch, sequence, 0), KV_INDICES_STRIDES)
-        selected_count = tl.load(selected_counts_ptr + batch * S + sequence)
+        selected_count = tl.load(selected_counts_ptr + batch * S + sequence).to(S.dtype)
         full_end = selected_count // BLOCK_K * BLOCK_K
         for selected_start in tl.range(0, full_end, BLOCK_K, num_stages=SPARSE_STAGES):
             grad_query = _resolved_dq_tile(
@@ -270,7 +270,9 @@ def _gather_attn_bwd_dq_shared(
             )
     elif TOPK:
         offsets_k = tl.arange(0, BLOCK_K)
-        for selected_start in tl.range(0, TOPK, BLOCK_K, num_stages=SPARSE_STAGES):
+        for selected_start in tl.range(
+            0, tl.cast(TOPK, S.dtype), BLOCK_K, num_stages=SPARSE_STAGES
+        ):
             selected_offsets = selected_start + offsets_k
             selected_idx = tl.load(
                 kv_indices_ptr
@@ -508,11 +510,11 @@ def _gather_attn_bwd_dsparse_kv_shared_atomic(
 
     num_selected_tiles: tl.constexpr = tl.cdiv(TOPK, BLOCK_K)
     num_head_blocks: tl.constexpr = KV_HEADS * tl.cdiv(H // KV_HEADS, BLOCK_H)
-    selected_block = tl.program_id(0) % num_selected_tiles
+    selected_block = (tl.program_id(0) % num_selected_tiles).to(S.dtype)
     query_slab = tl.program_id(0) // num_selected_tiles
     query_position = query_slab.to(S.dtype) * tl.num_programs(1) + tl.program_id(1)
     batch = tl.program_id(2) // num_head_blocks
-    head_block = tl.program_id(2) % num_head_blocks
+    head_block = (tl.program_id(2) % num_head_blocks).to(S.dtype)
     if query_position >= S:
         return
     if in_dense_tile(tile_spans_ptr, batch, query_position, S, DENSE_TILE_QUERIES):
@@ -720,9 +722,9 @@ def _gather_attn_bwd_dsparse_kv_shared(
     LSE_STRIDES = offset_strides(LSE_STRIDES, USE_INT64_OFFSETS)
     GRAD_SPARSE_KV_STRIDES = offset_strides(GRAD_SPARSE_KV_STRIDES, USE_INT64_OFFSETS)
 
-    sparse_index = tl.program_id(0)
+    sparse_index = tl.program_id(0).to(S.dtype)
     batch = tl.program_id(1)
-    head_block = tl.program_id(2)
+    head_block = tl.program_id(2).to(S.dtype)
 
     offsets_h = head_block * BLOCK_H + tl.arange(0, BLOCK_H)
     offsets_m_base = tl.arange(0, BLOCK_M)
@@ -739,10 +741,10 @@ def _gather_attn_bwd_dsparse_kv_shared(
     grad_value = tl.zeros((16, BLOCK_D), tl.float32)
     entry_start = tl.load(
         block_offsets_ptr + ptr_offset((batch, sparse_index), BLOCK_OFFSETS_STRIDES)
-    )
+    ).to(S.dtype)
     entry_end = tl.load(
         block_offsets_ptr + ptr_offset((batch, sparse_index + 1), BLOCK_OFFSETS_STRIDES)
-    )
+    ).to(S.dtype)
 
     for entry_tile in tl.range(entry_start, entry_end, BLOCK_M):
         entry_offsets = entry_tile + offsets_m_base

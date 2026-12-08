@@ -11,7 +11,7 @@ import pickle
 import warnings
 from collections.abc import Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass, fields, is_dataclass, replace
+from dataclasses import dataclass, field, fields, is_dataclass, replace
 from types import SimpleNamespace
 
 import cutlass
@@ -19,7 +19,7 @@ from cutlass import Int32, Uint32, cute, pipeline
 from cutlass._mlir.dialects import llvm, nvvm
 
 from attn_gym.warpdrive import alias, fences, liveness, named, ownership, tracing
-from attn_gym.warpdrive.alias import RoleEvents
+from attn_gym.warpdrive.alias import AliasReport, RoleEvents
 from attn_gym.warpdrive.bounds import indexing, set_checking
 from attn_gym.warpdrive.cache._key import canonical_key, module_source_digest
 from attn_gym.warpdrive.cache.jit import fast_key
@@ -56,6 +56,8 @@ from attn_gym.warpdrive.cluster import (
 )
 from attn_gym.warpdrive.compat import SmemAllocator, TmemAllocator
 from attn_gym.warpdrive.describe import KernelChecks, describe_kernel, kernel_checks
+from attn_gym.warpdrive.fences import FenceReport
+from attn_gym.warpdrive.liveness import Liveness
 from attn_gym.warpdrive.named import (
     FIRST_FREE_BARRIER_ID,
     MAX_NAMED_BARRIER_ID,
@@ -66,6 +68,8 @@ from attn_gym.warpdrive.named import (
     NamedBarriers,
 )
 from attn_gym.warpdrive.protocol import (
+    FenceSkip,
+    OptOut,
     ProtocolError,
     ProtocolLog,
     RoleTrace,
@@ -82,6 +86,7 @@ from attn_gym.warpdrive.scheduling import (
     scheduler_role,
 )
 from attn_gym.warpdrive.storage import (
+    ResolvedBuffer,
     SmemPlan,
     allocate,
     stage_extent,
@@ -448,21 +453,23 @@ SETTINGS = (
     "trace_waits",
     "trace_events_per_role",
 )
-# Trace results for describe(), pipeline plans and trace-time warnings.
-# __cute_trace_record__ and __cute_restore_trace__ save and restore exactly these attributes;
-# _reset_trace gives each its empty value.
-_TRACE_RESULTS = (
-    "_ws_tma",
-    "_ws_smem",
-    "_ws_alias",
-    "_ws_fences",
-    "_ws_opt_outs",
-    "_ws_uses",
-    "_ws_named_users",
-    "_ws_ownership",
-    "_ws_liveness",
-    "_ws_trace_tags",
-)
+
+
+@dataclass
+class TraceResults:
+    """Reports built during a trace; only a finished set can be saved with a compiled kernel."""
+
+    ready: bool = False
+    tma: dict[str, TmaReport] = field(default_factory=dict)
+    smem: dict[str, ResolvedBuffer] = field(default_factory=dict)
+    alias: AliasReport | None = None
+    fences: FenceReport | None = None
+    opt_outs: list[OptOut | FenceSkip] = field(default_factory=list)
+    uses: dict[tuple[str, str], int] = field(default_factory=dict)  # waits/acquires per work item
+    named_users: dict[str, dict[str, list[str]]] = field(default_factory=dict)
+    ownership: dict[str, str] = field(default_factory=dict)
+    liveness: Liveness | None = None
+    trace_tags: list[str] = field(default_factory=list)  # globaltimer range names
 
 
 # Kernel.get_or_build(): one instance per class and constructor call.
@@ -539,7 +546,7 @@ class WarpSpecialized(metaclass=_KernelType):
 
         smem = self.begin_roles()   # allocate and init barriers and payloads, TMEM alloc
         ...user SMEM tensors and context...
-        self.run_roles(ctx)         # init fence + CTA sync, dispatch, TMEM teardown
+        self.run_roles(ctx)         # init fence + CTA sync if needed, dispatch, TMEM teardown
 
     The layer owns barrier storage and initialization, arrival counts, TMEM allocation and
     teardown, ``setmaxnreg`` per role, warpgroup padding, and the trace-time protocol checks.
@@ -571,7 +578,11 @@ class WarpSpecialized(metaclass=_KernelType):
     trace_events_per_role: int = 1024  # globaltimer: records per role instance and CTA
     cluster: Cluster = SingleCta()  # or CtaPair() for 2-CTA MMAs
     _ws_roles: list | None = None  # the role instances, once collected (_collect)
-    _ws_traced: bool = False  # trace results are present, from tracing or a cached build
+    _ws_log: ProtocolLog | None = None  # not restored: a cached build has no protocol trace
+
+    @functools.cached_property
+    def _ws_results(self) -> TraceResults:
+        return TraceResults()
 
     def __reduce__(self):
         """Pickle as the constructor call, settings included; a fresh compiler process rebuilds
@@ -810,34 +821,10 @@ class WarpSpecialized(metaclass=_KernelType):
         self._ws_named_bars = named_bars
         self._ws_streams = streams
         self._ws_fetch_keys = fetch_keys
-        # A cached build may have restored its trace record before anything collected: keep it.
-        restored = {n: getattr(self, n) for n in _TRACE_RESULTS} if self._ws_traced else None
-        self._reset_trace()
-        if restored is not None:
-            for name, value in restored.items():
-                setattr(self, name, value)
-            self._ws_traced = True
 
     def _reset_trace(self):
-        """Clear trace state so a failed retrace cannot expose an earlier trace's reports.
-
-        This is the only reset, called at collection and the start of ``begin_roles``.
-        ``_ws_traced`` stays false until ``_finish_trace`` or ``__cute_restore_trace__`` marks
-        the reports ready.
-        """
-        self._ws_traced = False
-        # Results, saved and restored by cached builds (_TRACE_RESULTS).
-        self._ws_tma = {}  # channel name -> tma.TmaReport, filled while tracing
-        self._ws_smem = {}  # SmemPlan buffer name -> storage.ResolvedBuffer, after begin_roles
-        self._ws_alias = None  # alias.AliasReport, after a trace
-        self._ws_fences = None  # fences.FenceReport, after a trace
-        self._ws_opt_outs = []
-        self._ws_uses = {}  # (role, channel) -> acquires/waits per work item (0: inner loop)
-        self._ws_named_users = {}  # NamedBarrier name -> {"sync"/"arrive": role names}
-        self._ws_ownership = {}  # owned-epoch channel -> epoch-ownership verdict
-        self._ws_liveness = None  # liveness.Liveness, after a trace
-        self._ws_trace_tags = []  # globaltimer range names
-        # The protocol log is not saved: a cached build has none (trace_key).
+        """Start a trace with fresh reports, even if it fails before finishing."""
+        self._ws_results = TraceResults()
         self._ws_log = ProtocolLog() if self.trace_protocol else None
         # What a trace records for _finish_trace's checks.
         self._ws_role_events = []  # RoleEvents of every dispatched role
@@ -1214,37 +1201,32 @@ class WarpSpecialized(metaclass=_KernelType):
         self._reset_trace()
         with indexing(self.checked):
             yield
-        self._ws_opt_outs += take_opt_outs()  # its launch function's, entered after the launch
+        self._ws_results.opt_outs += take_opt_outs()  # launch function opt-outs
 
-    def __cute_trace_record__(self) -> dict:
+    def __cute_trace_record__(self) -> TraceResults | None:
         """What a trace left for ``describe()``, pipeline plans and the trace-time warnings, as
         plain data; None when this instance was not traced. ``jit_cache`` stores it beside the
         compiled kernel and passes it to ``__cute_restore_trace__`` on every call it serves from
         memory or disk."""
-        if not self._ws_traced:
+        results = self._ws_results
+        if not results.ready:
             return None
-        record = {name: getattr(self, name) for name in _TRACE_RESULTS}
-        record["_ws_smem"] = {
-            name: replace(res, buffer=None, tensor=None) for name, res in self._ws_smem.items()
-        }
-        return record
+        smem = {name: replace(res, buffer=None, tensor=None) for name, res in results.smem.items()}
+        return replace(results, smem=smem)
 
-    def __cute_restore_trace__(self, record: dict) -> None:
+    def __cute_restore_trace__(self, record: TraceResults | None) -> None:
         """Load a cached build's trace record, so ``describe()`` and the warnings match a cold
         compile. An instance that traced, or already took a record, keeps its own. Restored
         SMEM entries have no tensors: ``buffer()`` works only while tracing. The record holds
         everything ``describe()`` and the reports read, so restoring collects no roles: the
         cached-launch path stays cheap for a fresh instance (``describe()`` collects on demand)."""
-        if record is None or self._ws_traced:
+        current = vars(self).get("_ws_results")
+        if record is None or (current is not None and current.ready):
             return
-        record = pickle.loads(pickle.dumps(record))  # this instance's own copies
-        buffers = self.smem_plan.buffers if self.smem_plan is not None else {}
-        record["_ws_smem"] = {
-            name: replace(res, buffer=buffers[name]) for name, res in record["_ws_smem"].items()
-        }
-        for name in _TRACE_RESULTS:
-            setattr(self, name, record[name])
-        self._ws_traced = True
+        results = pickle.loads(pickle.dumps(record))  # this instance's own reports
+        for name, res in results.smem.items():
+            res.buffer = self.smem_plan[name]
+        self._ws_results = results
         self._report_trace()
 
     def _trace_settings(self) -> tuple:
@@ -1520,14 +1502,15 @@ class WarpSpecialized(metaclass=_KernelType):
                 f"begin_roles(layouts=...) needs a layout for each smem_plan buffer "
                 f"{sorted(buffers)}, got {sorted(layouts)}"
             )
+        resolved = self._ws_results.smem
         for buf in buffers.values():
-            self._ws_smem[buf.name] = allocate(smem, buf, layouts[buf.name], self._ws_smem)
+            resolved[buf.name] = allocate(smem, buf, layouts[buf.name], resolved)
         for name, ch in self._ws_chans.items():
             if not ch.buffers:
                 continue
             bound = {}
             for key, buf in ch.buffers.items():
-                res = self._ws_smem[buf.name]
+                res = resolved[buf.name]
                 res.channels.append(name)
                 what = f"channel {name} buffer {key!r}"
                 extent = stage_extent(res.tensor, buf.stage_axis, what)
@@ -1541,12 +1524,13 @@ class WarpSpecialized(metaclass=_KernelType):
 
     def buffer(self, name: str):
         """The whole tensor of ``smem_plan`` buffer ``name`` (valid after ``begin_roles``)."""
-        if name not in self._ws_smem:
+        resolved = self._ws_results.smem
+        if name not in resolved:
             raise ProtocolError(
-                f"no allocated SMEM buffer named {name!r} (have {sorted(self._ws_smem)}); "
+                f"no allocated SMEM buffer named {name!r} (have {sorted(resolved)}); "
                 "declare it in smem_plan and call begin_roles(layouts=...) first"
             )
-        return self._ws_smem[name].tensor
+        return resolved[name].tensor
 
     def _barrier_init_runs(self, plan: list) -> list[tuple[int, int, dict[int, int]]]:
         """Runs of contiguous barriers from ``_barrier_plan`` with equal per-rank counts, at most
@@ -1584,18 +1568,26 @@ class WarpSpecialized(metaclass=_KernelType):
                     cute.arch.mbarrier_init(bars + offset + lane, rank_value(arrivals, rank))
 
     @cute.jit
-    def run_roles(self, params, trace_buffer=None):
+    def run_roles(self, params, trace_buffer=None, *, entry_sync: bool = True):
         """Dispatch the roles with the kernel's params, then tear down. ``trace_buffer``: the
         int64 profile buffer of a ``"globaltimer"`` trace (any shape; allocated by
-        ``trace_session.trace_session``); ignored by other backends."""
+        ``trace_session.trace_session``); ignored by other backends.
+
+        A single CTA syncs once before dispatch. ``entry_sync=False`` states that the kernel
+        body, before or after ``begin_roles``, accesses no memory that another thread's role
+        accesses with a conflicting write, so that sync orders nothing of the body's. Declared
+        mbarriers or TMEM keep it: it publishes their initialization and the TMEM base address.
+        A cluster always syncs."""
+        needs_sync = entry_sync or bool(self._ws_bars) or self._ws_tmem is not None
         params = self._role_context(params)
         self._ws_trace = self._start_trace(trace_buffer)
         clustered = self.cluster.size > 1
         if cutlass.const_expr(not clustered):
-            # Fences mbarrier.init and syncs the CTA; the same bar.sync publishes the TMEM base
-            # address written by tcgen05.alloc in begin_roles().
-            pipeline.pipeline_init_arrive()
-            pipeline.pipeline_init_wait()
+            if cutlass.const_expr(needs_sync):
+                # Fences mbarrier.init and syncs the CTA; the same bar.sync publishes the TMEM
+                # base address written by tcgen05.alloc in begin_roles().
+                pipeline.pipeline_init_arrive()
+                pipeline.pipeline_init_wait()
         else:
             # Every barrier of the cluster is initialized before any CTA arrives remotely.
             pipeline.pipeline_init_arrive(cluster_shape_mn=self.cluster.shape, is_relaxed=True)
@@ -1604,16 +1596,23 @@ class WarpSpecialized(metaclass=_KernelType):
                 self._ws_tmem.allocate(self.tmem_plan.alloc_cols)
                 self._ws_tmem.relinquish_alloc_permit()
                 cute.arch.sync_threads()  # publishes the TMEM base address
-        warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
-        rank = self.cluster.rank()
-        # setmaxnreg is .sync.aligned over a warpgroup: every warp of a group must execute the
-        # same instruction. Branch once per run of adjacent warpgroups with one budget (a
-        # warpgroup-uniform condition), adjust there, then split into roles inside that branch
-        # (as CUTLASS does), so ptxas still allocates each role's code under its budget.
-        groups = self._ws_budget_groups
-        for gi in cutlass.range_constexpr(len(groups)):
-            if _in_warpgroups(warp_idx, groups[gi][1]):
-                self._dispatch_group(groups[gi], params, warp_idx, rank)
+        uniform = _uniform_unit(self)
+        if cutlass.const_expr(uniform is not None):
+            # One role instance on every warp of every CTA, without a register budget: no
+            # warp or CTA test to branch on.
+            self._dispatch(uniform, params)
+        else:
+            warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
+            rank = self.cluster.rank()
+            # setmaxnreg is .sync.aligned over a warpgroup: every warp of a group must execute
+            # the same instruction. Branch once per run of adjacent warpgroups with one budget
+            # (a warpgroup-uniform condition), adjust there, then split into roles inside that
+            # branch (as CUTLASS does), so ptxas still allocates each role's code under its
+            # budget.
+            groups = self._ws_budget_groups
+            for gi in cutlass.range_constexpr(len(groups)):
+                if _in_warpgroups(warp_idx, groups[gi][1]):
+                    self._dispatch_group(groups[gi], params, warp_idx, rank)
         if cutlass.const_expr(clustered):
             # Remote arrivals into a CTA must land before it exits. Each thread-issued remote
             # arrive precedes that thread's cluster arrive (a release), and producers whose
@@ -1637,7 +1636,7 @@ class WarpSpecialized(metaclass=_KernelType):
         trace = tracing.GlobaltimerTrace(
             buffer, self._ws_trace_starts, len(self._ws_roles), self.trace_events_per_role
         )
-        self._ws_trace_tags = trace.tags
+        self._ws_results.trace_tags = trace.tags
         return trace
 
     def _role_context(self, ctx):
@@ -1672,40 +1671,43 @@ class WarpSpecialized(metaclass=_KernelType):
         """Collect opt-outs and check reports, then report findings."""
         if compiling():
             set_checking(self._ws_checking_outside)
-        self._ws_opt_outs = take_opt_outs()
-        self._ws_named_users = named.check(self, self._ws_role_events)
-        self._ws_ownership = ownership.check(self, self._ws_epoch_seqs)
+        results = self._ws_results
+        results.opt_outs = take_opt_outs()
+        results.named_users = named.check(self, self._ws_role_events)
+        results.ownership = ownership.check(self, self._ws_epoch_seqs)
         if self.liveness_check not in liveness.MODES:
             raise ValueError(
                 f"liveness_check must be one of {liveness.MODES}, got {self.liveness_check!r}"
             )
         if self.liveness_check != "off":
-            self._ws_liveness = liveness.check(self, self._ws_role_events)
+            results.liveness = liveness.check(self, self._ws_role_events)
         if self.alias_check not in alias.MODES:
             raise ValueError(f"alias_check must be one of {alias.MODES}, got {self.alias_check!r}")
         if self.alias_check != "off":
-            self._ws_alias = alias.check(self, self._ws_role_events)
-            self._ws_fences = fences.check(self, self._ws_role_events)
+            accesses = alias.AccessView(self, self._ws_role_events)
+            results.alias = alias.check(accesses)
+            results.fences = fences.check(accesses)
         for name, ch in self._ws_chans.items():
             if ch.checks_tma:
-                report = self._ws_tma.setdefault(name, TmaReport())
+                report = results.tma.setdefault(name, TmaReport())
                 if not (report.copies or report.opted_out or report.unverified):
                     report.unverified.append(
                         "no TMA copy completes on a barrier taken from the layer (raw pointer?)"
                     )
-        self._ws_traced = True
+        results.ready = True
         self._report_trace()
 
     def _report_trace(self):
         """Report findings under each check's mode, after tracing or cache restoration."""
-        liveness.report(self._ws_liveness, self.liveness_check, type(self).__name__)
-        if self._ws_alias is not None:
-            alias.report(self._ws_alias, self.alias_check, type(self).__name__)
-        if self._ws_fences is not None:
-            fences.report(self._ws_fences, self.alias_check, type(self).__name__)
-        unverified = [n for n, rep in self._ws_tma.items() if rep.unverified]
+        results = self._ws_results
+        liveness.report(results.liveness, self.liveness_check, type(self).__name__)
+        if results.alias is not None:
+            alias.report(results.alias, self.alias_check, type(self).__name__)
+        if results.fences is not None:
+            fences.report(results.fences, self.alias_check, type(self).__name__)
+        unverified = [n for n, rep in results.tma.items() if rep.unverified]
         if unverified:
-            details = "; ".join(f"{n}: {self._ws_tma[n].status()}" for n in unverified)
+            details = "; ".join(f"{n}: {results.tma[n].status()}" for n in unverified)
             warnings.warn(
                 f"warpdrive: TMA check could not verify channel(s) {unverified} (no error "
                 f"raised; see describe()): {details}",
@@ -1793,7 +1795,7 @@ class WarpSpecialized(metaclass=_KernelType):
         ``_finish_trace``'s kernel-wide checks. Host only: it emits no device code."""
         r = unit[0]
         if not r.raw:
-            check_tma(trace, self.cluster, self._ws_tma)
+            check_tma(trace, self.cluster, self._ws_results.tma)
             trace.finish()
             if self._ws_log is not None:
                 self._ws_log.add(trace)
@@ -1808,7 +1810,7 @@ class WarpSpecialized(metaclass=_KernelType):
         uses = trace.uses_per_item()
         for j, ri in enumerate(unit):
             for chan, n in uses.items():
-                self._ws_uses[(ri.name, chan)] = n
+                self._ws_results.uses[(ri.name, chan)] = n
             for chan_name, ch in self._ws_chans.items():
                 if ch.owned_epochs and any(b is ri for b, _ in ch.producers + ch.consumers):
                     self._ws_epoch_seqs[(chan_name, ri.name)] = (
@@ -2254,6 +2256,18 @@ def _teardown_drain(trace: RoleTrace):
             skip.suppress(kind, trace.role_name)
         else:
             nvvm.tcgen05_wait(kind=wait)
+
+
+def _uniform_unit(kernel: WarpSpecialized) -> tuple[RoleInstance, ...] | None:
+    """The only dispatch unit when it runs on every warp of every CTA with the default register
+    budget, else None. Host-side, at trace time."""
+    groups = kernel._ws_budget_groups
+    if len(groups) != 1 or len(groups[0][2]) != 1 or groups[0][0] is not None:
+        return None
+    unit = tuple(kernel._ws_roles[j] for j in groups[0][2][0])
+    warps = sorted(w for r in unit for w in r.warps)
+    everywhere = kernel.cluster.ctas(unit[0].cta) == kernel.cluster.ctas(ALL)
+    return unit if everywhere and warps == list(range(kernel.num_warps)) else None
 
 
 def _in_warpgroups(warp_idx, groups: tuple[int, ...]):

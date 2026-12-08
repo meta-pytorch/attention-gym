@@ -19,6 +19,7 @@ occupies the whole GPU: run alone on its GPU.
 
 import json
 from pathlib import Path
+from statistics import median_high
 from types import SimpleNamespace
 from typing import Annotated
 
@@ -147,7 +148,7 @@ def main(
         ),
     }
     graphs = {name: capture(fn, reps) for name, fn in steps.items()}
-    times = time_graphs(graphs, rounds, iters=20)
+    times = {name: median_high(us) for name, us in time_graphs(graphs, rounds, iters=20).items()}
     bandwidth = gemv_bandwidth()
     floor_us = step_bytes(weights, drafts) / bandwidth * 1e6
     for name, us in times.items():

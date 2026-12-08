@@ -12,6 +12,7 @@ import cutlass
 from cutlass import cute
 from protocol_probe import compile_probe
 
+from attn_gym.testing.warpdrive import alias_section
 from attn_gym.warpdrive import (
     Consumer,
     Instance,
@@ -352,7 +353,8 @@ class StoresOverAccumulator(Model):
     Both TMEM waits are required; missing either is unverified because manual waits are invisible.
     """
 
-    def __init__(self, release_fence):
+    def __init__(self, release_fence, *, opt_out_store: bool = False):
+        self.opt_out_store = opt_out_store
         self.ring = Ring(1, Umma, Threads, release_fence=release_fence)
         self.tmem_plan = TmemPlan().region("S", 128).alias("P", of="S", offset=64, cols=64)
 
@@ -374,7 +376,11 @@ class StoresOverAccumulator(Model):
         for _ in cutlass.range(ctx.n, unroll=1):
             with ring.consume():
                 tmem.access("S", read=True)
-                tmem.access("P", write=True)
+                if cutlass.const_expr(self.opt_out_store):
+                    with unchecked("fence", reason="test: fenced by a raw wait"):
+                        tmem.access("P", write=True)
+                else:
+                    tmem.access("P", write=True)
         return ring
 
 
@@ -393,6 +399,14 @@ def test_tmem_release_fence_against_annotated_accesses(fence, expected, text):
     assert verdict(op, "ring", "release_fence") == expected, op.describe()
     if text:
         assert text in op.describe()
+
+
+def test_fence_opt_out_still_counts_the_store_for_alias_checks():
+    op = StoresOverAccumulator("tmem_load", opt_out_store=True)
+    assert trace(op) == []
+    assert verdict(op, "ring", "release_fence") == "covered"
+    assert op.checks().aliases[("P", "S")] == "potential hazard"
+    assert "softmax write P[0] by threads @" in alias_section(op)
 
 
 class SlotBoundReaders(Model):

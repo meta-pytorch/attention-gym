@@ -22,6 +22,13 @@ from attn_gym.linear._delta_rule.validation import resolve_scale
 CHUNK_SIZE = 64
 
 
+def dense_cu_seqlens(batch: int, tokens: int, device: torch.device) -> torch.Tensor:
+    """Pack equal-length dense sequences into the int32 boundary ABI."""
+    if batch * tokens > torch.iinfo(torch.int32).max:
+        raise ValueError("dense token count must fit int32 packed offsets")
+    return torch.arange(batch + 1, dtype=torch.int32, device=device) * tokens
+
+
 def pack_dense_batch(
     *tensors: torch.Tensor,
 ) -> tuple[torch.Tensor, ...]:
@@ -30,9 +37,7 @@ def pack_dense_batch(
     Returns ``(cu_seqlens, *packed)`` with one logical sequence per batch row.
     """
     batch, tokens = tensors[0].shape[:2]
-    if batch * tokens > torch.iinfo(torch.int32).max:
-        raise ValueError("dense token count must fit int32 packed offsets")
-    cu_seqlens = torch.arange(batch + 1, dtype=torch.int32, device=tensors[0].device) * tokens
+    cu_seqlens = dense_cu_seqlens(batch, tokens, tensors[0].device)
     if batch == 1:  # already one packed row: skip a host-side view per tensor
         return cu_seqlens, *tensors
     return cu_seqlens, *(
@@ -67,10 +72,10 @@ def prepare_span(
     A dense span with a partial tail chunk runs as one packed sequence; ``torch.arange`` keeps that
     launch capture-safe.
     """
-    q, k, v, beta, scale = normalize_span(q, k, v, beta, scale=scale)
     tokens = q.shape[1]
     if cu_seqlens is None and tokens % CHUNK_SIZE:
-        cu_seqlens = torch.arange(2, dtype=torch.int32, device=q.device) * tokens
+        cu_seqlens = dense_cu_seqlens(1, tokens, q.device)
+    q, k, v, beta, scale = normalize_span(q, k, v, beta, scale=scale)
     metadata = (
         None
         if cu_seqlens is None
@@ -119,9 +124,7 @@ def normalize_backward_span(
     return d_output, resolve_scale(float(scale), key_dim)
 
 
-def zero_state(
-    q: torch.Tensor, v: torch.Tensor, metadata: RaggedChunkMetadata | None
-) -> torch.Tensor:
+def zero_state(q: torch.Tensor, v: torch.Tensor, cu_seqlens: torch.Tensor | None) -> torch.Tensor:
     """FP32 ``[N, HV, V, K]`` zeros, one per packed sequence (per batch row when dense)."""
-    sequences = q.shape[0] if metadata is None else metadata.cu_seqlens.shape[0] - 1
+    sequences = q.shape[0] if cu_seqlens is None else cu_seqlens.shape[0] - 1
     return q.new_zeros(sequences, v.shape[2], v.shape[-1], q.shape[-1], dtype=torch.float32)

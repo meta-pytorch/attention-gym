@@ -24,7 +24,7 @@ def test_supported_large_negative_gates_match_recurrent_reference(backend: str, 
     if backend == "warpdrive":
         pytest.importorskip("cutlass.experimental")
         if not cuda_runs_sm100_kernels():
-            pytest.skip("the cuDNN backend requires an SM100-family GPU")
+            pytest.skip("the warpdrive backend requires an SM100-family GPU")
 
     lengths = [200, 65, 0, 127]
     shape = (1, sum(lengths), 2, 128)

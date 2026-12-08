@@ -6,7 +6,6 @@ architecture; SM100-family GPUs would otherwise default to warpdrive.
 
 from __future__ import annotations
 
-import importlib
 from collections.abc import Iterator
 
 import pytest
@@ -443,28 +442,7 @@ def test_portable_int64_specializations_match_default(monkeypatch):
         return output, *gradients
 
     expected = (run(None), run(packed_offsets))
-    for module_name, attribute in (
-        (
-            "attn_gym.linear.kda.fwd.triton.chunk_kda_fwd_intra_sub_chunk_forloop",
-            "requires_int64_offsets",
-        ),
-        ("attn_gym.linear.kda.fwd.triton.chunk_kda_fwd_k3_triton", "requires_int64_offsets"),
-        ("attn_gym.linear.kda.fwd.triton.chunk_kda_fwd_k4_triton", "requires_int64_offsets"),
-        ("attn_gym.linear.kda.fwd.triton.recompute_w_u", "requires_int64_offsets"),
-        ("attn_gym.linear.kda.fwd.triton.chunk_delta_h", "requires_int64_offsets"),
-        ("attn_gym.linear.kda.fwd.triton.chunk_gla_fwd_o", "requires_int64_offsets"),
-        ("attn_gym.linear.kda.bwd.triton.chunk_kda_bwd_daqk", "requires_int64_offsets"),
-        (
-            "attn_gym.linear.kda.bwd.triton.chunk_kda_bwd_delta_h_triton",
-            "requires_int64_offsets",
-        ),
-        (
-            "attn_gym.linear.kda.bwd.triton.chunk_kda_bwd_wy_triton",
-            "requires_int64_offsets",
-        ),
-        ("attn_gym.linear.kda.bwd.triton.chunk_kda_bwd_intra", "requires_int64_offsets"),
-    ):
-        monkeypatch.setattr(importlib.import_module(module_name), attribute, lambda *_args: True)
+    monkeypatch.setattr("attn_gym._backends.triton.utils.force_int64_offsets", True)
 
     actual = (run(None), run(packed_offsets))
     for wide_case, normal_case in zip(actual, expected, strict=True):

@@ -40,8 +40,8 @@ class GatherAttnKernelOptions(TuningOptions, total=False):
 
     backend: Literal["cute", "triton"]
     """Override the backend; omit it to prefer eligible CuTe calls, otherwise Triton.
-    Deterministic mode selects Triton automatically. Explicit requests are honored; execution
-    failures are never retried on another backend."""
+    Deterministic mode selects Triton automatically, including paired RoPE backward. Explicit
+    requests are honored; execution failures are never retried on another backend."""
 
     bwd_recompute_p: bool
     """Defaults to ``True``: CuTe backward recomputes attention probabilities. ``False`` saves
@@ -355,10 +355,10 @@ def gather_attn(
             (batch_size, kv_heads, sparse_sequence_length, latent_dim); the paired
             RoPE shape has the same leading dimensions and query's rope_dim.
             sparse_sequence_length may be zero. Fused paired inputs with nonzero
-            rope_dim require kv_heads=1; fused zero-width pairs also allow
-            kv_heads=num_heads, and the reference allows any kv_heads dividing
-            num_heads. Backend-specific dtype, shape, and layout limits are
-            described in docs/sparse.md.
+            rope_dim require kv_heads=1. Zero-width pairs support the same KV head
+            counts as bare inputs, including grouped heads under the ``sparse_v`` limits.
+            The reference allows any kv_heads dividing num_heads. See docs/sparse.md for
+            backend-specific dtype, shape, and layout limits.
 
         kv_indices: int32 or int64 selections on query.device, shaped
             (batch_size, sequence_length, num_topk), shared across heads. Without
@@ -399,31 +399,12 @@ def gather_attn(
         impl: Impl.FUSED (default, or "fused") uses optimized CUDA kernels;
             Impl.REFERENCE (or "reference") uses eager PyTorch on CPU or CUDA.
 
-        kernel_options: Fused backend options, see :class:`GatherAttnKernelOptions`.
-            "batch_invariant" (default False): use fixed Triton forward arithmetic for
-            output and LSE, including across document packing and selection padding.
-            Explicit CuTe requests raise. Forward supports FP16/BF16/FP32, head dims <= 512
-            and nonempty RoPE <= 128 on the existing BF16 shared-KV schedule. Separate values
-            or 1 < kv_heads < num_heads still require SM100-family hardware, BF16, and head
-            dims <= 256; see ``sparse_v`` for the full restrictions. Backward remains supported
-            and tunes per "autotune", but gradient bits are not covered by this forward
-            guarantee.
-            "backend": "cute" or "triton" overrides the backend; omit it to prefer
-            eligible CuTe calls, otherwise Triton. "bwd_recompute_p" (default True):
-            CuTe backward recomputes attention probabilities; False saves them in forward
-            instead (BF16, tokens x heads x keys, with backend padding). Triton always
-            recomputes and ignores this option. Deterministic mode selects Triton
-            automatically, including paired RoPE backward. "autotune" (default True):
-            Triton kernels benchmark candidate configurations on first use and reuse the
-            cached winner. Candidates differ in
-            floating-point order; False, or deterministic mode, launches each kernel's
-            pinned configuration instead. CuTe has one schedule and ignores this option.
-            Explicit backend requests are honored; execution failures are never
-            retried on another backend. Impl.REFERENCE validates the options
-            and ignores them. Shared-KV Triton backward, including paired RoPE, and
-            the grouped schedule's sparse dK/dV for sparse selections over small heads,
-            accumulate with nondeterministic atomics unless deterministic algorithms
-            are enabled.
+        kernel_options: See :class:`GatherAttnKernelOptions`. Batch-invariant forward
+            supports FP16/BF16/FP32, head dims <= 512, and nonempty RoPE <= 128 on the
+            BF16 shared-KV schedule. Grouped inputs retain the limits under ``sparse_v``.
+            Shared-KV Triton backward, including paired RoPE, and the grouped schedule's
+            sparse dK/dV for sparse selections over small heads, accumulate with
+            nondeterministic atomics unless deterministic algorithms are enabled.
 
         scale: Positive multiplier for query-key logits. Bare tensors default to
             1 / sqrt(latent_dim). Paired inputs, including zero-width RoPE pairs,
@@ -480,8 +461,6 @@ def gather_attn(
         local_latent, local_rope = _split_input(local_kv, "local_kv")
         if (local_rope is not None) != paired:
             raise ValueError("local_kv must use the same bare/paired form as query.")
-    if sparse_kv is None:
-        raise TypeError("sparse_kv must be a Tensor or tensor pair.")
     sparse_latent, sparse_rope = _split_input(sparse_kv, "sparse_kv")
     if (sparse_rope is not None) != paired:
         raise ValueError("sparse_kv must use the same bare/paired form as query.")

@@ -16,6 +16,7 @@ from typing import Protocol
 
 import torch
 
+from attn_gym.linear._delta_rule.span import dense_cu_seqlens
 from attn_gym.linear._delta_rule.state_checkpoints import state_checkpoint_op_args
 from attn_gym.linear.kda.ops import (
     chunk_replay_commit_op,
@@ -139,7 +140,7 @@ def replay_paged_chunk_forward(
         )
 
     if cu_seqlens is None:
-        cu_seqlens = torch.arange(q.shape[0] + 1, dtype=torch.int32, device=q.device) * q.shape[1]
+        cu_seqlens = dense_cu_seqlens(q.shape[0], q.shape[1], q.device)
     (
         prefix_q,
         prefix_k,

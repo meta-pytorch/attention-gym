@@ -6,7 +6,7 @@ import torch
 import triton
 import triton.language as tl
 
-from attn_gym._backends.triton.utils import ptr_offset
+from attn_gym._backends.triton.utils import launch_addressed, offset_strides, ptr_offset
 from attn_gym.linear._delta_rule.triton.chunk_scheduler import (
     RaggedChunkMetadata,
     load_ragged_chunk_count,
@@ -34,10 +34,17 @@ def chunk_gdn_recompute_aqk_kernel(
     BT: tl.constexpr,
     BK: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    USE_INT64_OFFSETS: tl.constexpr,
 ):
     """Recompute causal scalar-decayed QK without reciprocal gate factors."""
+    q_strides = offset_strides((q_stride_t, K, 1), USE_INT64_OFFSETS)
+    k_strides = offset_strides((k_stride_t, K, 1), USE_INT64_OFFSETS)
+    gate_strides = offset_strides((H, 1), USE_INT64_OFFSETS)
+    aqk_strides = offset_strides((H * BT, BT, 1), USE_INT64_OFFSETS)
     chunk = tl.program_id(0)
     head = tl.program_id(1)
+    if USE_INT64_OFFSETS:
+        chunk = chunk.to(tl.int64)
     qk_head = head // G
     row = tl.arange(0, BT)
     column = tl.arange(0, BT)
@@ -57,8 +64,8 @@ def chunk_gdn_recompute_aqk_kernel(
     qk = tl.zeros((BT, BT), dtype=tl.float32)
     for key_block in range(0, K, BK):
         feature = key_block + tl.arange(0, BK)
-        q_offset = ptr_offset((token[:, None], qk_head, feature[None, :]), (q_stride_t, K, 1))
-        k_offset = ptr_offset((token[:, None], qk_head, feature[None, :]), (k_stride_t, K, 1))
+        q_offset = ptr_offset((token[:, None], qk_head, feature[None, :]), q_strides)
+        k_offset = ptr_offset((token[:, None], qk_head, feature[None, :]), k_strides)
         q_tile = tl.load(
             q + q_offset,
             mask=token_mask[:, None],
@@ -72,7 +79,7 @@ def chunk_gdn_recompute_aqk_kernel(
         qk += tl.dot(q_tile, tl.trans(k_tile))
 
     gate = tl.load(
-        cumulative_gate + ptr_offset((token, head), (H, 1)),
+        cumulative_gate + ptr_offset((token, head), gate_strides),
         mask=token_mask,
         other=0.0,
     ).to(tl.float32)
@@ -83,7 +90,7 @@ def chunk_gdn_recompute_aqk_kernel(
         & (column[None, :] < valid_tokens)
     )
     decay = tl.where(causal, tl.exp2(tl.where(causal, gate_delta, 0.0)), 0.0)
-    output_offset = ptr_offset((token[:, None], head, column[None, :]), (H * BT, BT, 1))
+    output_offset = ptr_offset((token[:, None], head, column[None, :]), aqk_strides)
     tl.store(
         aqk + output_offset,
         tl.where(causal, qk * decay * scale, 0.0),
@@ -91,69 +98,47 @@ def chunk_gdn_recompute_aqk_kernel(
     )
 
 
-def chunk_gdn_recompute_aqk_dense(
+def chunk_gdn_recompute_aqk(
     q: torch.Tensor,
     k: torch.Tensor,
     cumulative_gate: torch.Tensor,
     scale: float,
+    metadata: RaggedChunkMetadata | None,
 ) -> torch.Tensor:
-    """Run dense B=1 BT64 Aqk recomputation for the reused delta-H backward."""
-    batch, tokens, key_heads, key_dim = q.shape
-    heads = cumulative_gate.shape[2]
-    if batch != 1 or tokens % 64 or key_dim not in (64, 128) or k.shape != q.shape:
-        raise ValueError(
-            "dense fused chunk GDN Aqk recompute requires B=1, BT64, and K in {64, 128}"
-        )
-    aqk = torch.empty(batch, tokens, heads, 64, dtype=q.dtype, device=q.device)
-    chunk_gdn_recompute_aqk_kernel[(tokens // 64, heads)](
-        q,
-        k,
-        q.stride(1),
-        k.stride(1),
-        cumulative_gate,
-        aqk,
-        None,
-        None,
-        scale,
-        tokens,
-        0,
-        H=heads,
-        G=heads // key_heads,
-        K=key_dim,
-        BT=64,
-        BK=32,
-        num_warps=8,
-        num_stages=2,
-    )
-    return aqk
-
-
-def chunk_gdn_recompute_aqk_packed(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    cumulative_gate: torch.Tensor,
-    scale: float,
-    metadata: RaggedChunkMetadata,
-) -> torch.Tensor:
-    """Run fixed-capacity packed Aqk recomputation for reused delta-H backward."""
-    metadata.validate_chunk_size(64)
+    """Recompute dense or packed BT64 Aqk for staged reverse summaries."""
+    if metadata is not None:
+        metadata.validate_chunk_size(64)
     batch, tokens, key_heads, key_dim = q.shape
     heads = cumulative_gate.shape[2]
     if batch != 1 or key_dim not in (64, 128) or k.shape != q.shape:
-        raise ValueError("packed fused chunk GDN Aqk recompute requires B=1 and K in {64, 128}")
+        raise ValueError(
+            "fused chunk GDN Aqk recompute requires B=1, matching Q/K, and K in {64, 128}"
+        )
+    if metadata is None:
+        if tokens % 64:
+            raise ValueError("dense fused chunk GDN Aqk recompute requires complete BT64 chunks")
+        chunks = tokens // 64
+        cu_seqlens = chunk_offsets = None
+        num_sequences = 0
+    else:
+        chunks = metadata.capacity
+        cu_seqlens, chunk_offsets = metadata.cu_seqlens, metadata.chunk_offsets
+        num_sequences = cu_seqlens.shape[0] - 1
+
     aqk = torch.empty(batch, tokens, heads, 64, dtype=q.dtype, device=q.device)
-    chunk_gdn_recompute_aqk_kernel[(metadata.capacity, heads)](
+    launch_addressed(
+        chunk_gdn_recompute_aqk_kernel[(chunks, heads)],
         q,
         k,
         q.stride(1),
         k.stride(1),
         cumulative_gate,
         aqk,
-        metadata.cu_seqlens,
-        metadata.chunk_offsets,
+        cu_seqlens,
+        chunk_offsets,
         scale,
         tokens,
-        metadata.cu_seqlens.shape[0] - 1,
+        num_sequences,
         H=heads,
         G=heads // key_heads,
         K=key_dim,
@@ -165,4 +150,4 @@ def chunk_gdn_recompute_aqk_packed(
     return aqk
 
 
-__all__ = ["chunk_gdn_recompute_aqk_dense", "chunk_gdn_recompute_aqk_packed"]
+__all__ = ["chunk_gdn_recompute_aqk"]

@@ -15,7 +15,7 @@ from typing import NamedTuple
 
 import torch
 
-from attn_gym._backends.cute.utils import get_device_properties
+from attn_gym._backends.arch import get_device_properties
 
 from ..piece_chain import choose_pieces, piece_table_layout
 from ..ragged import new_tma_slots, tma_slot_rows
@@ -119,9 +119,20 @@ def int32(n: int, device) -> torch.Tensor:
     return torch.empty(n, dtype=torch.int32, device=device)
 
 
-def aligned(tensor: torch.Tensor) -> torch.Tensor:
-    """Copy a tensor whose base is not 16-byte aligned; the kernels assume 16-byte bases."""
-    return tensor if tensor.data_ptr() % 16 == 0 else tensor.clone()
+def work_item_table(rows: int, device) -> torch.Tensor:
+    """Allocate a ``[rows, WORK_ITEM_FIELDS]`` work-item table.
+
+    The warpdrive kernels index the table and count its items in int32, so a call that would
+    plan ``2**31`` table elements or more is rejected here, before any planner runs.
+    """
+    limit = torch.iinfo(torch.int32).max // WORK_ITEM_FIELDS
+    if rows > limit:
+        raise ValueError(
+            f"warpdrive needs {rows:,} work items for this call (one per sequence, head and "
+            f"piece), but its int32 work table holds at most {limit:,}; split the call into "
+            "fewer sequences"
+        )
+    return torch.empty(rows, WORK_ITEM_FIELDS, dtype=torch.int32, device=device)
 
 
 def _num_sm(device) -> int:
@@ -256,7 +267,7 @@ def split_scratch(
         return None, n_tiles, None, None
     ideal = compute_ideal_chunks(tokens, heads_out, num_sm, b_t)
     rows = max_work_items(tokens, num_seqs, heads_out, ideal, b_t, num_sm)
-    item_scratch = torch.empty(rows, WORK_ITEM_FIELDS, dtype=torch.int32, device=device)
+    item_scratch = work_item_table(rows, device)
     chunk_scratch = torch.empty(
         chunk_scratch_rows(tokens, num_seqs, b_t), heads_out, dtype=torch.float32, device=device
     )
@@ -279,6 +290,7 @@ def chain_buffers(
     device,
     *,
     backward: bool,
+    summary_scheduler: bool = True,
     entry_states: torch.Tensor | None = None,
 ) -> dict:
     """Piece table, work-item tables, scheduler rings and FP32 piece states of an exact chain.
@@ -300,31 +312,25 @@ def chain_buffers(
         "summary_rows": words(table.summary_rows, num_seqs + 1),
         "main_count": words(table.main_count, 1),
         "summary_count": words(table.summary_count, 1),
-        "work_items": torch.empty(
-            num_pieces * heads_out, WORK_ITEM_FIELDS, dtype=torch.int32, device=device
-        ),
-        "work_items_summary": torch.empty(
-            table.item_rows, WORK_ITEM_FIELDS, dtype=torch.int32, device=device
-        ),
+        "work_items": work_item_table(num_pieces * heads_out, device),
+        "work_items_summary": work_item_table(table.item_rows, device),
         "state_h": state() if entry_states is None else None,
         "state_m": state(dim_k),
         "state_x": state() if entry_states is None else entry_states,
     }
-    if not backward:
-        schedulers = int32(6, device)
-        return dict(
-            buffers,
-            scheduler_all=schedulers,
-            scheduler_prefill=schedulers[0:2],
-            scheduler_summary=schedulers[2:4],
+    # KDA's summary claims work from a counter; GDN's is one-shot. The prologue zeroes
+    # all counters in one contiguous buffer before their respective kernels launch.
+    schedulers = int32(2 * (1 + summary_scheduler + backward), device)
+    buffers["scheduler_all"] = schedulers
+    if summary_scheduler:
+        buffers["scheduler_summary"] = schedulers[2:4]
+    if backward:
+        buffers.update(
+            state_g=state(),
+            state_dx_end=state(),
+            scheduler_bwd=schedulers[:2],
+            scheduler_series=schedulers[-2:],
         )
-    schedulers = int32(6, device)
-    return dict(
-        buffers,
-        state_g=state(),
-        state_dx_end=state(),
-        scheduler_all=schedulers,
-        scheduler_bwd=schedulers[0:2],
-        scheduler_summary=schedulers[2:4],
-        scheduler_series=schedulers[4:6],
-    )
+    else:
+        buffers["scheduler_prefill"] = schedulers[:2]
+    return buffers

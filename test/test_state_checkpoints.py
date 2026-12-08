@@ -584,8 +584,7 @@ def test_gdn_d64_grouped_checkpoints(
 
             monkeypatch.setattr(gdn_warmup_forward, "requires_int64_abi", lambda *args: True)
         else:
-            recurrence = importlib.import_module("attn_gym.linear.kda.fwd.triton.chunk_delta_h")
-            monkeypatch.setattr(recurrence, "requires_int64_offsets", lambda *args: True)
+            monkeypatch.setattr("attn_gym._backends.triton.utils.force_int64_offsets", True)
     tensors = make_gdn_test_inputs(128, key_dim=64, key_heads=1, value_heads=2)[:5]
     cache = torch.zeros(2, 2, 64, 64, device="cuda")
     saved = sentinel_state_checkpoints([64], (2, 64, 64), spare=0)

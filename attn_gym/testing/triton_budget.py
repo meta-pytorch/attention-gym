@@ -17,7 +17,7 @@ from triton import knobs
 from triton.backends.compiler import GPUTarget
 from triton.runtime.jit import JITFunction
 
-from attn_gym._backends.cute.utils import get_device_properties
+from attn_gym._backends.arch import device_runs_sm100_kernels, get_device_properties
 from attn_gym._backends.triton.tune import TritonTuner
 from attn_gym._backends.tune import device_identity
 from attn_gym.warpdrive.cache import get_compile_target
@@ -75,8 +75,12 @@ def emulate_device_dispatch(capability: tuple[int, int], max_shared_mem: int) ->
         )
 
     # Clear cached device facts before and after emulation to keep them from leaking across modes.
-    get_device_properties.cache_clear()
-    device_identity.cache_clear()
+    def clear_device_caches() -> None:
+        get_device_properties.cache_clear()
+        device_runs_sm100_kernels.cache_clear()
+        device_identity.cache_clear()
+
+    clear_device_caches()
     try:
         with (
             mock.patch.object(
@@ -87,8 +91,7 @@ def emulate_device_dispatch(capability: tuple[int, int], max_shared_mem: int) ->
         ):
             yield
     finally:
-        get_device_properties.cache_clear()
-        device_identity.cache_clear()
+        clear_device_caches()
 
 
 def _skip_cubin_stage(*args):

@@ -9,7 +9,7 @@ Each graph contains a full backward call: preprocess, main kernel and dQ postpro
 
 Before timing, each port's dK/dV must match its FA4 counterpart bitwise when both run.
 dQ allows reduce-order rounding. Each round replays a graph ``--reps`` times: CUPTI times
-the main kernel; CUDA events time the whole graph. Variant order alternates across rounds
+the main kernel; CUDA events time the whole graph. Variant order rotates across rounds
 (default 7). The table reports minimum round medians in microseconds.
 
 Run under ``gpu-run``:
@@ -29,9 +29,10 @@ from flash_attn.cute.interface import _flash_attn_bwd, _flash_attn_fwd
 from attn_gym.warpdrive import CtaPair
 from attn_gym.warpdrive.examples import fa4_bwd as port
 from attn_gym.warpdrive.examples.bench_support import (
+    capture,
+    graph_rounds,
     provenance,
     replay_timed,
-    settle,
 )
 
 # (batch, heads, seqlen_q, seqlen_k)
@@ -88,27 +89,16 @@ def run_shape(b, h, sq, sk, causal, variants, reps, rounds):
             f"{ours_name}: dK/dV bitwise equal to {ref_name}; dQ max abs",
             dq_err,
         )
-    graphs = {}
-    for name, call in calls.items():
-        call()
-        torch.cuda.synchronize()
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            call()
-        graphs[name] = graph
-    settle(graphs.values(), seconds=3.0)
+    graphs = {name: capture(call, 1) for name, call in calls.items()}
     medians = {name: {"graph": [], "main": []} for name in calls}
     samples = {name: [] for name in calls}
-    for r in range(rounds):
-        for name in variants if r % 2 == 0 else list(reversed(variants)):
-            graph_us, kernels = replay_timed(graphs[name], reps, warmup=5)
-            main = kernels[main_kernel(list(kernels), name)]
-            medians[name]["graph"].append(statistics.median(graph_us))
-            medians[name]["main"].append(statistics.median(main))
-            samples[name].append({"graph_us": graph_us, "kernels_us": kernels})
-            print(
-                (b, h, sq, sk, causal), r, name, medians[name]["main"][-1], "main us", flush=True
-            )
+    for r, name, captured in graph_rounds(graphs, rounds):
+        graph_us, kernels = replay_timed(captured.graph, reps, warmup=5)
+        main = kernels[main_kernel(list(kernels), name)]
+        medians[name]["graph"].append(statistics.median(graph_us))
+        medians[name]["main"].append(statistics.median(main))
+        samples[name].append({"graph_us": graph_us, "kernels_us": kernels})
+        print((b, h, sq, sk, causal), r, name, medians[name]["main"][-1], "main us", flush=True)
     best = {name: {part: min(values) for part, values in m.items()} for name, m in medians.items()}
     print("minimum round medians (us)", (b, h, sq, sk, causal), best, flush=True)
     return {

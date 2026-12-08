@@ -358,3 +358,11 @@ def test_split_planner_compiles_once_per_piece_bucket(triton_compiles) -> None:
             _build(KDA, "forward", operands, cu, bounds=bounds)
         _build(KDA, "forward", operands, cu)
     assert triton_compiles["_plan_summary_pieces"] == len(buckets) * 2, triton_compiles
+
+
+def test_work_table_rejects_more_items_than_int32_indexes():
+    """A call planning 2**31 table elements fails on the host, before any planner writes."""
+    limit = (2**31 - 1) // plan.WORK_ITEM_FIELDS
+    assert plan.work_item_table(limit, "meta").shape == (limit, plan.WORK_ITEM_FIELDS)
+    with pytest.raises(ValueError, match="split the call into fewer sequences"):
+        plan.work_item_table(limit + 1, "meta")

@@ -109,13 +109,15 @@ def plan_work_items_kernel(
     not fit.
     """
     total = tl.zeros((), dtype=tl.int64)
-    for r_id in range(R):
-        total += (tl.load(bounds + 2 * r_id + 1) - tl.load(bounds + 2 * r_id) + BT - 1) // BT
-    row = 0
+    for r_id in range(tl.full((), 0, tl.int64), R):
+        start = tl.load(bounds + 2 * r_id).to(tl.int64)
+        stop = tl.load(bounds + 2 * r_id + 1).to(tl.int64)
+        total += (stop - start + BT - 1) // BT
+    row = tl.zeros((), dtype=tl.int64)
     offset = tl.zeros((), dtype=tl.int64)
-    for r_id in range(R):
-        start = tl.load(bounds + 2 * r_id)
-        length = tl.load(bounds + 2 * r_id + 1) - start
+    for r_id in range(tl.full((), 0, tl.int64), R):
+        start = tl.load(bounds + 2 * r_id).to(tl.int64)
+        length = tl.load(bounds + 2 * r_id + 1).to(tl.int64) - start
         chunks = (length + BT - 1) // BT
         for share in range(BUDGET):
             lo = tl.maximum(share * total // BUDGET, offset) - offset

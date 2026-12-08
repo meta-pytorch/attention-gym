@@ -53,6 +53,7 @@ import triton
 import triton.language as tl
 
 from attn_gym._backends.cute.utils import initialized_cuda_device, requires_int64_abi
+from attn_gym._backends.triton.utils import launch_addressed, offset_strides
 from attn_gym.linear._delta_rule.triton.group_sum import group_sum
 
 from .. import (
@@ -65,7 +66,8 @@ from .. import (
     kda_prefill,
     kda_recompute,
 )
-from ..kda_common import B_T, TORCH_NAMES, operand_dtypes
+from ..common import GDN_B_T, KDA_B_T, TORCH_NAMES, chunk_series_rows
+from ..kda_common import operand_dtypes
 from ..ragged import new_tma_slots
 from . import summary
 from .plan import SummaryCost, _num_sm
@@ -94,6 +96,7 @@ def _apply_maps(
     SEQ_BLOCK: tl.constexpr,
     BM: tl.constexpr,
     BK: tl.constexpr,
+    USE_INT64_OFFSETS: tl.constexpr,
 ):
     """``out[p, h] = state[s, h] @ maps[p, h, V:] + maps[p, h, :V]`` in 3xTF32 for every
     planned piece ``p < pieces`` of sequence ``s`` (``main_rows``, the ``piece_chain`` table);
@@ -101,8 +104,15 @@ def _apply_maps(
     h]``. With ``SEQUENCE_SLOTS``, slot ``pieces + s`` does the same for sequence ``s`` with
     ``sequence_maps`` into ``sequence_out``, an empty sequence copying. ``SEQ_BLOCK`` is
     ``summary.split_sequence_block``."""
+    state_strides = offset_strides(
+        (state_stride_seq, state_stride_head, state_stride_row), USE_INT64_OFFSETS
+    )
     slot, head = tl.program_id(0), tl.program_id(1)
-    rows = tl.program_id(2) * BM + tl.arange(0, BM)
+    row_tile = tl.program_id(2)
+    if USE_INT64_OFFSETS:
+        slot = slot.to(tl.int64)
+        row_tile = row_tile.to(tl.int64)
+    rows = row_tile * BM + tl.arange(0, BM)
     cols = tl.arange(0, K)
     if SEQUENCE_SLOTS and slot >= pieces:
         seq = slot - pieces
@@ -117,6 +127,8 @@ def _apply_maps(
         row = slot * heads
         active = row < tl.load(main_rows + sequences)
         seq = tl.sum((starts <= row).to(tl.int32), 0) - 1
+        if USE_INT64_OFFSETS:
+            seq = seq.to(tl.int64)
         if LAST:
             identity = tl.load(main_rows + seq + 1) == row + heads
         else:
@@ -125,37 +137,41 @@ def _apply_maps(
         base = maps + index * ((V + K) * K)
         target = out + index * (V * K)
     if active:
-        source = state + seq.to(tl.int64) * state_stride_seq + head * state_stride_head
+        source = state + seq.to(tl.int64) * state_strides[0] + head * state_strides[1]
         tile = target + rows[:, None] * K + cols[None, :]
         if identity:
-            tl.store(tile, tl.load(source + rows[:, None] * state_stride_row + cols[None, :]))
+            tl.store(tile, tl.load(source + rows[:, None] * state_strides[2] + cols[None, :]))
         else:
             acc = tl.load(base + rows[:, None] * K + cols[None, :])
             for kb in tl.static_range(0, K, BK):
                 ks = kb + tl.arange(0, BK)
-                a = tl.load(source + rows[:, None] * state_stride_row + ks[None, :])
+                a = tl.load(source + rows[:, None] * state_strides[2] + ks[None, :])
                 t = tl.load(base + (V + ks[:, None]) * K + cols[None, :])
                 acc = tl.dot(a, t, acc, input_precision="tf32x3")
             tl.store(tile, acc)
 
 
 @triton.jit(do_not_specialize=["sequences", "tokens", "row"])
-def _zero_tail(rows, cu, sequences, tokens, row, BLOCK: tl.constexpr):
+def _zero_tail(
+    rows, cu, sequences, tokens, row, BLOCK: tl.constexpr, USE_INT64_OFFSETS: tl.constexpr
+):
     """Zero ``rows`` (``tokens`` rows of ``row`` elements) past the stream end ``cu[sequences]``,
     which no piece writes, in a grid-stride loop."""
+    block_stride = offset_strides((BLOCK,), USE_INT64_OFFSETS)[0]
     elements = tl.arange(0, BLOCK)
     last = tokens.to(tl.int64) * row
-    first = tl.load(cu + sequences).to(tl.int64) * row + tl.program_id(0) * BLOCK
-    for offset in range(first, last, tl.num_programs(0) * BLOCK):
+    first = tl.load(cu + sequences).to(tl.int64) * row + tl.program_id(0) * block_stride
+    for offset in range(first, last, tl.num_programs(0) * block_stride):
         tl.store(rows + offset + elements, 0.0, offset + elements < last)
 
 
 def _zero_tail_rows(rows: torch.Tensor, cu_seqlens: torch.Tensor) -> None:
     """Zero the token rows of ``rows`` past the stream end."""
     tokens = rows.shape[0]
-    _zero_tail[(_num_sm(rows.device),)](
-        rows, cu_seqlens, cu_seqlens.shape[0] - 1, tokens, rows[0].numel(), 1024
-    )
+    launch_addressed(
+        _zero_tail[(_num_sm(rows.device),)],
+        rows, cu_seqlens, cu_seqlens.shape[0] - 1, tokens, rows[0].numel(), 1024,
+    )  # fmt: skip
 
 
 def _piece_states(
@@ -188,7 +204,8 @@ def _piece_states(
     sequence_out = None if sequence_maps is None else fp32(sequences)
     slots = pieces if sequence_maps is None else pieces + sequences
     block = 32
-    _apply_maps[(slots, heads, dim_v // block)](
+    launch_addressed(
+        _apply_maps[(slots, heads, dim_v // block)],
         maps, state, out, launch.main_rows, sequence_maps, sequence_out, cu_seqlens, pieces,
         sequences, heads, *state.stride()[:3], dim_v, dim_k, last, sequence_maps is not None,
         summary.split_sequence_block(sequences, maps.device), block, 32,
@@ -218,11 +235,10 @@ class _Variant(NamedTuple):
 
     cost: SummaryCost
     chunk: int  # tokens per summary chunk
-    checkpoint_rows: Callable[[int, int], int]  # (tokens, pieces) -> recompute checkpoint rows
 
 
-KDA = _Variant(KDA_SUMMARY_COST, B_T, kda_recompute.checkpoint_rows)
-GDN = _Variant(GDN_SUMMARY_COST, gdn_summary.B_T, gdn_recompute.checkpoint_rows)
+KDA = _Variant(KDA_SUMMARY_COST, KDA_B_T)
+GDN = _Variant(GDN_SUMMARY_COST, GDN_B_T)
 
 
 def plan(variant: _Variant, v: torch.Tensor, cu_seqlens: torch.Tensor) -> _Launch | None:
@@ -273,7 +289,7 @@ def _launchable(variant: _Variant, launch: _Launch | None, *operands: torch.Tens
     _, k, v = operands[:3]
     tokens, heads, dim_v = v.shape
     dim_k = k.shape[-1]
-    checkpoints = variant.checkpoint_rows(tokens, launch.map_rows) * dim_v * dim_k
+    checkpoints = chunk_series_rows(tokens, launch.map_rows, variant.chunk) * dim_v * dim_k
     maps = launch.map_rows * (dim_v + dim_k) * dim_k
     return max(checkpoints, maps) * heads <= 2**31 - 1
 
@@ -522,10 +538,17 @@ def backward_pieces(
         )  # fmt: skip
 
     return _backward_pieces(
-        launch, k, v, cu_seqlens, initial_state, KDA.checkpoint_rows(tokens, launch.map_rows),
-        forward_summary=forward_summary, reverse_summary=reverse_summary, recompute=recompute,
+        launch,
+        k,
+        v,
+        cu_seqlens,
+        initial_state,
+        kda_recompute.checkpoint_rows(tokens, launch.map_rows),
+        forward_summary=forward_summary,
+        reverse_summary=reverse_summary,
+        recompute=recompute,
         fastmath=fastmath,
-    )  # fmt: skip
+    )
 
 
 def _exit_cotangents(
@@ -676,10 +699,17 @@ def gdn_backward_pieces(
         gdn_recompute.gdn_recompute(k, v, gate, tinv, *items, checkpoints, state_in=states)
 
     return _backward_pieces(
-        launch, k, v, cu_seqlens, initial_state, GDN.checkpoint_rows(v.shape[0], launch.map_rows),
-        forward_summary=forward_summary, reverse_summary=reverse_summary, recompute=recompute,
+        launch,
+        k,
+        v,
+        cu_seqlens,
+        initial_state,
+        chunk_series_rows(v.shape[0], launch.map_rows, GDN_B_T),
+        forward_summary=forward_summary,
+        reverse_summary=reverse_summary,
+        recompute=recompute,
         tinv=tinv,
-    )  # fmt: skip
+    )
 
 
 @_on_device

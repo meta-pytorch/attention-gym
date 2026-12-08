@@ -28,9 +28,9 @@ from torch import Tensor
 
 from attn_gym._backends.triton.utils import (
     _document_ids,
+    launch_addressed,
     offset_strides,
     ptr_offset,
-    requires_int64_offsets,
 )
 
 from . import triton_tiles
@@ -41,30 +41,17 @@ from ._triton_common import finish_attention, natural_lse, selection_budget, win
 # (producer plus merge launch) on B200.
 
 
-def _requires_int64_decode_offsets(args) -> bool:
-    """Choose wide arithmetic for logical entry bounds or relative tensor offsets that need it.
-
-    The block-id ceiling division and final block expansion need up to ``INDEX_BLOCK - 1``
-    extra entries of headroom. Contiguous metadata has no stride products, and LSE row offsets
-    are always int64. Unused separate-window tensors must not force a wide kernel variant.
-    """
-    separate_window = not args["SHARED_WINDOW"] and args["WINDOW"] > 0
-    if (
-        args["topk"] * args["INDEX_BLOCK"] > 2**31 - 1
-        or args["table_width"] * args["PAGE_SIZE"] + args["INDEX_BLOCK"] - 1 > 2**31 - 1
-        or (separate_window and args["wtable_width"] * args["WINDOW_PAGE_SIZE"] > 2**31 - 1)
-    ):
-        return True
-    return requires_int64_offsets(
-        args["Q"],
-        args["K"],
-        args["V"],
-        args["BlockTable"],
-        args["Indices"],
-        args["Out"],
-        args["PartialOut"],
-        args["PartialStats"],
-        *((args["WK"], args["WV"], args["WBlockTable"]) if separate_window else ()),
+def _requires_int64_entry_offsets(
+    num_tiles: int, block_n: int, sparse_capacity: int, index_block_size: int, window_capacity: int
+) -> bool:
+    """Bound logical entries and the intermediate additions in their ceiling divisions."""
+    # A shared-source loop places the window after all padded sparse tiles. If that padded
+    # length fits int32, it also leaves room for BLOCK_N - 1 in either tile-count cdiv:
+    # BLOCK_N is a power of two, so the last representable multiple is 2**31 - BLOCK_N.
+    return (
+        num_tiles * block_n >= 2**31
+        or sparse_capacity + index_block_size - 1 >= 2**31
+        or window_capacity >= 2**31
     )
 
 
@@ -125,7 +112,6 @@ def _attend_tile(
     return acc, m_new, l_i
 
 
-@triton.heuristics({"USE_INT64_OFFSETS": _requires_int64_decode_offsets})
 @triton.jit(
     do_not_specialize=[
         "num_rows",
@@ -370,7 +356,8 @@ def _paged_sparse_decode_kernel(
             # For window tile w, (sparse_tiles + w) % num_splits must equal this split.
             first = (split - sparse_tiles % num_splits + num_splits) % num_splits
             for tile in range(first, window_tiles, num_splits):
-                column = tile * BLOCK_N + columns
+                tile_offset = tile.to(tl.int64) if USE_INT64_OFFSETS else tile
+                column = tile_offset * BLOCK_N + columns
                 entry = start + column
                 valid = column < num_window
                 acc, m_i, l_i = _attend_tile(
@@ -438,6 +425,7 @@ def _merge_splits_kernel(
     BLOCK_SPLITS: tl.constexpr,
     BLOCK_D: tl.constexpr,
     USE_PDL: tl.constexpr,
+    USE_INT64_OFFSETS: tl.constexpr,
 ):
     # Disjoint value tiles bound each 2-warp program's register use: merging the whole
     # [splits, head_dim_v] tile spilled and serialized small batches at high split counts.
@@ -447,7 +435,11 @@ def _merge_splits_kernel(
         # Programmatic dependent launch can start this kernel before the partials are ready.
         tl.extra.cuda.gdc_wait()
     splits = tl.arange(0, BLOCK_SPLITS)
-    dims = tl.program_id(2) * BLOCK_D + tl.arange(0, BLOCK_D)
+    tile = tl.program_id(2)
+    if USE_INT64_OFFSETS:
+        head = head.to(tl.int64)
+        tile = tile.to(tl.int64)
+    dims = tile * BLOCK_D + tl.arange(0, BLOCK_D)
     partial_row = (splits.to(tl.int64) * num_rows + row) * NUM_HEADS + head
     maxima = tl.load(PartialStats + 2 * partial_row, mask=splits < num_splits, other=float("-inf"))
     sums = tl.load(PartialStats + 2 * partial_row + 1, mask=splits < num_splits, other=0.0)
@@ -545,50 +537,34 @@ def _choose_splits(num_programs: int, num_tiles: int, slots: int) -> int:
 
 def paged_sparse_decode(
     query: Tensor,
-    key_cache: Tensor,
-    value_cache: Tensor,
-    block_table: Tensor,
+    kv: tuple[Tensor, Tensor, Tensor],
     indices: Tensor,
     cu_seqlens_q: Tensor,
     seqused_k: Tensor,
     topk_length: Tensor | None,
-    window_key_cache: Tensor | None,
-    window_value_cache: Tensor | None,
-    window_block_table: Tensor | None,
+    window_kv: tuple[Tensor, Tensor, Tensor],
     attention_sink: Tensor | None,
     index_block_size: int,
     window_size: int,
     scale: float,
     *,
+    shared_window: bool,
     return_lse: bool,
 ) -> tuple[Tensor, Tensor | None]:
+    key_cache, value_cache, block_table = kv
+    window_key_cache, window_value_cache, window_block_table = window_kv
+    if index_block_size >= 2**31:
+        raise ValueError("The fused paged_sparse_decode needs index_block_size to fit in int32.")
     num_rows, num_heads, head_dim = query.shape
     kv_heads = key_cache.shape[2]
     group = num_heads // kv_heads
     head_dim_v = value_cache.shape[-1]
     block_m = max(16, triton.next_power_of_2(group))
-    for name, dim in (("head_dim", head_dim), ("head_dim_v", head_dim_v)):
-        if dim < 16 or dim & (dim - 1):
-            raise ValueError(
-                f"The fused paged_sparse_decode needs {name} to be a power of two of at least "
-                f"16, got {dim}; use impl='reference'."
-            )
     if block_m * max(head_dim, head_dim_v) > 64 * 256:
         raise ValueError(
             f"The fused paged_sparse_decode keeps {group} query heads per KV head of width "
             f"{max(head_dim, head_dim_v)} in registers, which exceeds its 16K-element tile; use "
             "impl='reference'."
-        )
-    if query.dtype not in (torch.float16, torch.bfloat16):
-        raise ValueError(
-            f"The fused paged_sparse_decode needs float16 or bfloat16 inputs, got {query.dtype}."
-        )
-    shared_window = window_key_cache is None
-    if shared_window:
-        window_key_cache, window_value_cache, window_block_table = (
-            key_cache,
-            value_cache,
-            block_table,
         )
 
     out = query.new_empty(num_rows, num_heads, head_dim_v)
@@ -608,6 +584,10 @@ def paged_sparse_decode(
         head_dim, head_dim_v, num_programs, sparse_entries, block_m
     )
     smem_per_cta = query.element_size() * (block_m * head_dim + block_n * (head_dim + head_dim_v))
+    window_capacity = window_block_table.shape[1] * window_key_cache.shape[1]
+    if window_size >= 2**31:
+        # Key counts are int32. An oversized request covers the whole window source.
+        window_size = min(window_capacity, 2**31 - 1)
     max_window = window_size + (index_block_size - 1 if shared_window else 0)
     num_tiles = triton.cdiv(sparse_entries, block_n) + triton.cdiv(max_window, block_n)
     single_tile = shared_window and k_rows and num_tiles <= _MAX_SPLITS
@@ -656,7 +636,8 @@ def paged_sparse_decode(
             return_lse=return_lse,
         )
 
-    _paged_sparse_decode_kernel[(num_rows, kv_heads, num_splits)](
+    launch_addressed(
+        _paged_sparse_decode_kernel[(num_rows, kv_heads, num_splits)],
         query,
         key_cache,
         value_cache,
@@ -707,6 +688,13 @@ def paged_sparse_decode(
         K_ROWS=k_rows,
         SINGLE_TILE=single_tile,
         USE_PDL=use_pdl,
+        int64_offsets=_requires_int64_entry_offsets(
+            num_tiles,
+            block_n,
+            block_table.shape[1] * key_cache.shape[1],
+            index_block_size,
+            window_capacity,
+        ),
         num_warps=num_warps,
         num_stages=num_stages,
     )
@@ -716,7 +704,8 @@ def paged_sparse_decode(
         # value tile at 4K elements. _MAX_SPLITS keeps tiles at least 16 features wide, and
         # power-of-two dimensions leave no partial value tile.
         block_d = head_dim_v if block_splits * head_dim_v <= 8192 else 4096 // block_splits
-        _merge_splits_kernel[(num_rows, num_heads, head_dim_v // block_d)](
+        launch_addressed(
+            _merge_splits_kernel[(num_rows, num_heads, head_dim_v // block_d)],
             partial_out,
             partial_stats,
             sink_arg,

@@ -452,13 +452,15 @@ def test_mxfp8_packed_rejected(topk):
     require_mxfp8_cuda()
     inputs = make_indexer_mxfp8_test_inputs(17, 32, 128, torch.bfloat16, batch=1)
     offsets = torch.tensor([0, 8, 17], device="cuda", dtype=torch.int32)
-    with pytest.raises(ValueError, match="MXFP8.*packed cu_seqlens"):
-        lightning_indexer(
-            **inputs.kwargs(),
-            topk=topk,
-            cu_seqlens=offsets,
-            cu_seqlens_k=offsets,
-        )
+    for impl in ("reference", "fused"):
+        with pytest.raises(ValueError, match="MXFP8.*packed cu_seqlens"):
+            lightning_indexer(
+                **inputs.kwargs(),
+                topk=topk,
+                cu_seqlens=offsets,
+                cu_seqlens_k=offsets,
+                impl=impl,
+            )
     with pytest.raises(ValueError, match="MXFP8.*packed cu_seqlens"):
         _indexer_op(
             inputs.q,

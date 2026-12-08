@@ -542,15 +542,8 @@ def bwd_intra_reference(
     # Varlen work-list iteration (see ``bwd_wy_dqkg_reference``): a partial last chunk uses only its
     # ``valid`` rows/cols so the non-strict causal mask never straddles a document boundary.
     if chunk_indices is None:
-        chunks = T // chunk_size
         cu_seqlens = torch.tensor([0, T], dtype=torch.int32, device=device)
-        chunk_indices = torch.stack(
-            (
-                torch.zeros(chunks, dtype=torch.int64, device=device),
-                torch.arange(chunks, device=device),
-            ),
-            dim=1,
-        )
+        chunk_indices = packed_chunk_routes([T], chunk_size, device=device)
     cu = cu_seqlens.tolist()
     for b in range(B):
         for seq_idx, chunk_idx in chunk_indices.tolist():
@@ -623,15 +616,8 @@ def bwd_wy_dqkg_reference(
     dg = torch.zeros(B, T, H, K, dtype=acc, device=device)
     dA = torch.zeros(B, T, H, chunk_size, dtype=acc, device=device)
     if chunk_indices is None:
-        chunks = (T + chunk_size - 1) // chunk_size
         cu_seqlens = torch.tensor([0, T], dtype=torch.int32, device=device)
-        chunk_indices = torch.stack(
-            (
-                torch.zeros(chunks, dtype=torch.int64, device=device),
-                torch.arange(chunks, device=device),
-            ),
-            dim=1,
-        )
+        chunk_indices = packed_chunk_routes([T], chunk_size, device=device)
     cu = cu_seqlens.tolist()
     for b in range(B):
         for flat, (seq_idx, chunk_idx) in enumerate(chunk_indices.tolist()):

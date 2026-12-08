@@ -148,7 +148,7 @@ def test_active_token_mask_validates_packed_metadata():
         active_token_mask(values.expand(2, -1, -1), cu_seqlens)
     with pytest.raises(ValueError, match=r"shape \[num_sequences \+ 1\]"):
         active_token_mask(values, cu_seqlens[:1])
-    with pytest.raises(ValueError, match="dtype torch.int32"):
+    with pytest.raises(ValueError, match="contiguous int32"):
         active_token_mask(values, cu_seqlens.to(torch.int64))
     with pytest.raises(ValueError, match="same device"):
         active_token_mask(values, cu_seqlens.cpu())
