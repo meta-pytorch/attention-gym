@@ -248,9 +248,10 @@ def test_radix_threshold_and_overflow(
     The deterministic kernel must return the ascending lowest-index selection on every
     call; the fast kernel must return some valid Top-K set. ``few_values`` leaves
     ambiguous ties inside the shrink buffer; ``ties`` and ``clustered`` overflow it.
-    Rows above 65536 candidates take the multi-window sort. The paged decode selector
-    (1024 threads, row bounds) finishes homogeneous or fully needed boundary buckets
-    without refining them; ``near_ties`` shares a coarse bin without being homogeneous.
+    Rows above 65536 candidates take the multi-window sort. Homogeneous or fully needed
+    boundary buckets finish without refinement, so ``clustered`` (and long ``few_values``
+    rows) cover the full-row refinement fallback; ``near_ties`` shares a coarse bin without
+    being homogeneous. The paged decode selector also reads row bounds.
     """
     import cutlass
 
@@ -299,15 +300,7 @@ def test_radix_threshold_and_overflow(
             visible[1] -= 1  # Unaligned visible tail; every row keeps at least K candidates.
             bounds = torch.stack([torch.zeros_like(visible), visible], 1)
             kernel = radix_impl._compile_topk(
-                topk,
-                False,
-                1,
-                False,
-                deterministic,
-                True,
-                block_threads=1024,
-                exact_buckets=True,
-                paged=True,
+                topk, False, 1, False, deterministic, True, paged=True
             )
         else:
             kernel = radix_impl._compile_topk(topk, False, 1, False, deterministic, False)

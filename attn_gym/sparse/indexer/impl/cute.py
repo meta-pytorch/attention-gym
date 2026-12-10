@@ -121,8 +121,6 @@ def _compile_topk(
     use_int64_offsets: bool,
     deterministic: bool,
     has_candidate_bounds: bool,
-    block_threads: int = 512,
-    exact_buckets: bool = False,
     paged: bool = False,
 ) -> Callable[..., None]:
     from .cute_topk import IndexerTopKKernel
@@ -133,8 +131,6 @@ def _compile_topk(
         use_int64_offsets,
         compress_ratio=compress_ratio,
         deterministic=deterministic,
-        block_threads=block_threads,
-        exact_buckets=exact_buckets,
         paged=paged,
     )
     return _compile_topk_kernel(operation, has_candidate_bounds)

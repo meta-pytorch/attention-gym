@@ -511,8 +511,6 @@ def launch(
                 select_wide,
                 batch_invariant or torch.are_deterministic_algorithms_enabled(),
                 True,
-                block_threads=1024,
-                exact_buckets=True,
                 paged=True,
             )
             if mxfp8 or (

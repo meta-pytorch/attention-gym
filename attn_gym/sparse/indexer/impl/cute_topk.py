@@ -8,9 +8,9 @@ Adapted from NVIDIA cuDNN Frontend's ``compress_top_k_sm100.py`` at
 (1) histogram the highest 11 ordered-float bits; (2) emit strict winners and
 stage the boundary bin; (3) refine its next 11 bits; (4) refine the final 10
 bits and emit the final winners. The fixed shared shrink buffer avoids
-full-row refinement scans unless its boundary bin overflows. With ``exact_buckets``,
-pass 2 also tracks the boundary bin's exact key extrema: a homogeneous bin, or one whose
-every member is needed, finishes without passes 3 and 4.
+full-row refinement scans unless its boundary bin overflows. A boundary bin whose
+every member is needed is emitted whole in pass 2; otherwise pass 2 also tracks the
+bin's exact key extrema, and a homogeneous bin finishes without passes 3 and 4.
 
 By default winners take output slots from a shared atomic counter, so index
 order and the choice among exact cutoff ties depend on thread timing. The
@@ -172,8 +172,6 @@ class IndexerTopKKernel(IndexerRadixPrimitives, WarpSpecialized):
     overwrite it.
     """
 
-    block_threads = 512
-
     def __init__(
         self,
         topk: int,
@@ -182,15 +180,12 @@ class IndexerTopKKernel(IndexerRadixPrimitives, WarpSpecialized):
         *,
         compress_ratio: int = 1,
         deterministic: bool = False,
-        block_threads: int = 512,
-        exact_buckets: bool = False,
         paged: bool = False,
     ):
-        if block_threads not in (512, 1024):
-            raise ValueError("radix selection requires 512 or 1024 threads")
-        self.block_threads = block_threads
-        self.roles = {"select": RoleConfig(range(block_threads // 32), raw=True)}
-        self.exact_buckets = exact_buckets
+        # Measured on B200: 1024 threads speed up paged decode selection, but slowed dense
+        # causal and packed lightning_indexer calls by up to 17% end to end.
+        self.block_threads = 1024 if paged else 512
+        self.roles = {"select": RoleConfig(range(self.block_threads // 32), raw=True)}
         self.paged = paged
         self.topk = topk
         self.deterministic = deterministic
@@ -210,9 +205,8 @@ class IndexerTopKKernel(IndexerRadixPrimitives, WarpSpecialized):
             ("counters", Int32, 3),  # emitted winners, accepted ties, boundary-bin size
             ("shrink_keys", Uint32, _SHRINK_MAX),
             ("shrink_indices", Int32, _SHRINK_MAX),
+            ("boundary_range", Uint32, 2),  # boundary bin's ordered-key extrema
         )
-        if self.exact_buckets:
-            buffers += (("boundary_range", Uint32, 2),)  # boundary bin's ordered-key extrema
         return buffers + (("selected", Int32, _NUM_BINS_11),) if self.deterministic else buffers
 
     def get_name(self) -> str:
@@ -220,7 +214,7 @@ class IndexerTopKKernel(IndexerRadixPrimitives, WarpSpecialized):
         return (
             f"indexer_topk_k{self.topk}_c{int(self.causal)}_r{self.compress_ratio}_"
             f"i64{int(self.use_int64_offsets)}_d{int(self.deterministic)}_th{self.block_threads}"
-            f"_eb{int(self.exact_buckets)}_paged{int(self.paged)}"
+            f"_paged{int(self.paged)}"
         )
 
     @cute.jit
@@ -249,11 +243,10 @@ class IndexerTopKKernel(IndexerRadixPrimitives, WarpSpecialized):
         """Select the ``need`` lowest-index exact ties by rescanning the row.
 
         Used when the boundary bin overflowed the shrink buffer or the row spans
-        several bitmap windows, and by the unordered ``exact_buckets`` finish for a
-        homogeneous bin larger than the shrink buffer (``selected`` is None). Each bitmap
-        window marks its ties in the zeroed ``scratch`` and keeps them in index order, into
-        ``selected`` or after the ``topk - need`` strict winners in ``row_output``. The scan
-        stops at the first window by which ``need`` ties are kept.
+        several bitmap windows. Each bitmap window marks its ties in the zeroed ``scratch``
+        and keeps them in index order, into ``selected`` or after the ``topk - need`` strict
+        winners in ``row_output``. The scan stops at the first window by which ``need`` ties
+        are kept.
         """
         seen = Int32(0)
         window = Int32(0)
@@ -265,18 +258,7 @@ class IndexerTopKKernel(IndexerRadixPrimitives, WarpSpecialized):
                 if self.ordered_key(row[window + i]) == tie_key:
                     self.mark(scratch, i)
             cute.arch.barrier()
-            if cutlass.const_expr(selected is None):
-                self.compact_bitmap(
-                    scratch,
-                    row_output,
-                    warp_sums,
-                    span,
-                    window,
-                    Int32(self.topk) - need + seen,
-                    tidx,
-                    limit=Int32(self.topk),
-                )
-            elif use_bitmap:
+            if use_bitmap:
                 self.compact_bitmap(
                     scratch,
                     selected,
@@ -418,7 +400,7 @@ class IndexerTopKKernel(IndexerRadixPrimitives, WarpSpecialized):
                 bitmap[i] = Int32(0)
             cute.arch.barrier()  # Protect warp_sums and the bitmap before the next window.
 
-    @role(warps=range(block_threads // 32), raw=True)
+    @role(warps=0, raw=True)
     @cute.jit
     def select(self, params: SelectionParams, me: Local):
         """All warps own one row. CTA barriers separate histogram and scratch reuse phases."""
@@ -443,9 +425,7 @@ class IndexerTopKKernel(IndexerRadixPrimitives, WarpSpecialized):
         shrink_keys = self.buffer("shrink_keys")
         shrink_indices = self.buffer("shrink_indices")
         selected = self.buffer("selected") if cutlass.const_expr(self.deterministic) else None
-        boundary_range = None
-        if cutlass.const_expr(self.exact_buckets):
-            boundary_range = self.buffer("boundary_range")
+        boundary_range = self.buffer("boundary_range")
 
         if batch < output.shape[0] and q < num_queries:
             row_output = output[batch, q, None]
@@ -467,9 +447,8 @@ class IndexerTopKKernel(IndexerRadixPrimitives, WarpSpecialized):
                     counters[0] = Int32(0)
                     counters[1] = Int32(0)
                     counters[2] = Int32(0)
-                    if cutlass.const_expr(self.exact_buckets):
-                        boundary_range[0] = Uint32(0xFFFFFFFF)
-                        boundary_range[1] = Uint32(0)
+                    boundary_range[0] = Uint32(0xFFFFFFFF)
+                    boundary_range[1] = Uint32(0)
                 use_bitmap = False
                 if cutlass.const_expr(self.deterministic):
                     use_bitmap = seg_len <= _BITMAP_BITS
@@ -487,23 +466,32 @@ class IndexerTopKKernel(IndexerRadixPrimitives, WarpSpecialized):
                         histogram.iterator + bin0, Int32(1), sem="relaxed", scope="cta"
                     )
                 cute.arch.barrier()
-                bin0_threshold, need0, _ = self.find_threshold(
-                    histogram, _NUM_BINS_11, Int32(self.topk), warp_sums, threshold, tidx
+                bin0_threshold, need0, bin0_count = self.find_threshold(
+                    histogram,
+                    _NUM_BINS_11,
+                    Int32(self.topk),
+                    warp_sums,
+                    threshold,
+                    tidx,
+                    publish_count=True,
                 )
+                # CTA-uniform: every member of the boundary bin is needed, so pass 2
+                # emits it whole and leaves the histogram that pass 1 cleared untouched.
+                take_all = bin0_count == need0
+                emit_threshold = bin0_threshold - 1 if take_all else bin0_threshold
 
                 low = Uint32(0xFFFFFFFF)
                 high = Uint32(0)
-                # Pass 2: stage the boundary bucket and track its actual extrema.
-                # Equal coarse radix bins alone do not establish a tie.
+                # Pass 2: emit strict winners and stage the boundary bin, tracking its
+                # exact key extrema; equal coarse radix bins alone do not establish a tie.
                 for i in range(tidx, seg_len, self.block_threads):
                     key = self.ordered_key(row[i])
                     bin0 = Int32((key >> 21) & Uint32(0x7FF))
-                    if bin0 > bin0_threshold:
+                    if bin0 > emit_threshold:
                         self.emit(Int32(i), use_bitmap, selected, counters, row_output)
                     elif bin0 == bin0_threshold:
-                        if cutlass.const_expr(self.exact_buckets):
-                            low = min(low, key)
-                            high = max(high, key)
+                        low = min(low, key)
+                        high = max(high, key)
                         bin1 = Int32((key >> 10) & Uint32(0x7FF))
                         cute.arch.atomic_add(
                             histogram.iterator + bin1, Int32(1), sem="relaxed", scope="cta"
@@ -514,7 +502,7 @@ class IndexerTopKKernel(IndexerRadixPrimitives, WarpSpecialized):
                         if slot < _SHRINK_MAX:
                             shrink_keys[slot] = key
                             shrink_indices[slot] = Int32(i)
-                if cutlass.const_expr(self.exact_buckets):
+                if not take_all:
                     low = cute.arch.warp_redux_sync(low, "umin")
                     high = cute.arch.warp_redux_sync(high, "umax")
                     if tidx % 32 == 0:
@@ -530,66 +518,58 @@ class IndexerTopKKernel(IndexerRadixPrimitives, WarpSpecialized):
                 shrink_count = counters[2]
                 use_shrink = shrink_count <= _SHRINK_MAX
                 scan_len = shrink_count if use_shrink else seg_len
-                finished = False
-                if cutlass.const_expr(self.exact_buckets):
-                    take_all = shrink_count == need0
-                    finished = take_all or boundary_range[0] == boundary_range[1]
-                    if finished:
-                        # A proven tie, or a bin whose every member is needed.
-                        direct = False
-                        if cutlass.const_expr(not self.deterministic):
-                            # Strict winners occupy [0, K - need0). Any need0 members of a
-                            # tie suffice, and all members are staged when all are needed.
-                            direct = need0 <= _SHRINK_MAX
-                        if direct:
+                if take_all or boundary_range[0] == boundary_range[1]:
+                    # The bin is wholly needed (all winners are emitted, and the histogram
+                    # pass 1 cleared is untouched) or homogeneous (any need0 members complete
+                    # the row; boundary_range is unused when take_all).
+                    tie_key = boundary_range[0]
+                    if cutlass.const_expr(self.deterministic):
+                        if not take_all and tidx == 0:
+                            # Pass 2 counted every tie in one bin1 bucket; clear it so tie
+                            # selection and sorting get zeroed scratch.
+                            histogram[Int32((tie_key >> 10) & Uint32(0x7FF))] = Int32(0)
+                        cute.arch.barrier()
+                        self.order_selection(
+                            row,
+                            row_output,
+                            histogram,
+                            warp_sums,
+                            selected,
+                            shrink_keys,
+                            shrink_indices,
+                            seg_len,
+                            scan_len,
+                            use_bitmap,
+                            use_shrink,
+                            take_all,
+                            need0,
+                            tie_key,
+                            tidx,
+                        )
+                    elif not take_all:
+                        if need0 <= _SHRINK_MAX:
+                            # Strict winners occupy [0, K - need0); the first need0 are staged.
                             for i in range(tidx, need0, self.block_threads):
                                 row_output[self.topk - need0 + i] = shrink_indices[i]
                         else:
-                            # Zero the scratch that tie selection and sorting expect.
-                            for i in range(tidx, _NUM_BINS_11, self.block_threads):
-                                histogram[i] = Int32(0)
-                            if take_all:
-                                for i in range(tidx, scan_len, self.block_threads):
-                                    idx = shrink_indices[i] if use_shrink else Int32(i)
-                                    value = (
-                                        shrink_keys[i] if use_shrink else self.ordered_key(row[i])
+                            # The bin overflowed the shrink buffer: claim tie slots while
+                            # rescanning the row, stopping once a thread's claim misses.
+                            i = tidx
+                            done = cutlass.Boolean(False)
+                            while i < seg_len and not done:
+                                if self.ordered_key(row[i]) == tie_key:
+                                    slot = cute.arch.atomic_add(
+                                        counters.iterator + 1,
+                                        Int32(1),
+                                        sem="relaxed",
+                                        scope="cta",
                                     )
-                                    if Int32(value >> 21) == bin0_threshold:
-                                        self.emit(idx, use_bitmap, selected, counters, row_output)
-                            cute.arch.barrier()
-                            if cutlass.const_expr(self.deterministic):
-                                self.order_selection(
-                                    row,
-                                    row_output,
-                                    histogram,
-                                    warp_sums,
-                                    selected,
-                                    shrink_keys,
-                                    shrink_indices,
-                                    seg_len,
-                                    scan_len,
-                                    use_bitmap,
-                                    use_shrink,
-                                    take_all,
-                                    need0,
-                                    boundary_range[0],
-                                    tidx,
-                                )
-                            else:
-                                if not take_all:
-                                    self.select_lowest_ties(
-                                        row,
-                                        row_output,
-                                        boundary_range[0],
-                                        need0,
-                                        seg_len,
-                                        histogram,
-                                        warp_sums,
-                                        False,
-                                        None,
-                                        tidx,
-                                    )
-                if not finished:
+                                    if slot < need0:
+                                        row_output[self.topk - need0 + slot] = Int32(i)
+                                    else:
+                                        done = True
+                                i += self.block_threads
+                else:
                     bin1_threshold, need1, _ = self.find_threshold(
                         histogram, _NUM_BINS_11, need0, warp_sums, threshold, tidx
                     )
@@ -701,8 +681,8 @@ class IndexerTopKKernel(IndexerRadixPrimitives, WarpSpecialized):
         within one bitmap window, otherwise in the first ``topk - need2`` slots
         of ``row_output``. ``histogram`` must be zeroed scratch. After pass 4, pass 3's
         ``find_threshold`` cleared bins below 1024 and pass 2's cleared the rest, which
-        pass 3 never increments. The ``exact_buckets`` finish skips passes 3 and 4, so it
-        clears ``histogram`` itself.
+        pass 3 never increments. A wholly needed bin leaves pass 1's cleared histogram
+        untouched; a homogeneous one clears its single pass 2 bucket.
         """
         if not take_all_ties:
             if use_bitmap and use_shrink:
