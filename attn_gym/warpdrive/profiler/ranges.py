@@ -49,7 +49,7 @@ class Range:
         return self.end_ns - self.start_ns
 
 
-WAIT_OPS = frozenset({"acquire", "wait", "peek", "tail", "turn", "sync"})
+WAIT_OPS = frozenset({"acquire", "wait", "peek", "tail", "turn", "sync", "commit"})
 
 
 def is_wait_operation(name: str) -> bool:

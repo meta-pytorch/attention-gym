@@ -194,7 +194,7 @@ IKET permits ranges outside roles. Its work-item ranges carry no payload.
 ### Role summary
 
 `role_summary(ranges, op=None)` reports work items, p50/p90 item time and the share spent in
-wait ranges (`*.acquire`, `*.wait`, `*.peek`, `*.tail`, `*.turn`, `*.sync`). Nested waits count
+wait ranges (`*.acquire`, `*.wait`, `*.peek`, `*.tail`, `*.turn`, `*.sync`, `*.commit`). Nested waits count
 once. Without `op`, outermost non-wait ranges identify roles on each warp; with it, rows use
 the declared roles and their first warps. For a persistent GEMM IKET capture:
 
@@ -245,10 +245,17 @@ Each CTA gets `events_per_role` slots per role instance (default 1024). Excess r
 dropped with a `trace_session` warning. A buffer smaller than the grid records only the first
 CTAs.
 
-`trace_session.write_trace(path, op, session.ranges, name=..., args=..., flows=...)` writes one
-process per CTA and one track per role, forwarding options to the profiler's `write_ranges`.
-The [Qwen megakernel](examples.md#qwen3-decode-megakernel) uses this to link instruction rows
-across CTAs.
+`trace_session.write_trace(path, kernel, ranges, split_waits=None, min_wait_ns=128, ...)` writes
+globaltimer or IKET ranges with one process per CTA and one track per role (or `<role> w<warp>`
+for multi-warp IKET captures; passing `None` for `kernel` infers roles from outermost ranges).
+By default, when wait ranges are present and no custom `flows` or callbacks (`name`, `args`,
+`process`, `thread_dur`) are passed, it splits role envelopes into solid work slices and faded
+blocking waits (`>= min_wait_ns`), derives work labels and `args` from channel ops, adds
+blocking arrows for uniform-epoch CTA-local rings, and emits active-role and pending-tile
+counters. Pass `split_waits=False`, `flows`, or custom callbacks (as the
+[Qwen megakernel](examples.md#qwen3-decode-megakernel) does to link instruction rows across
+CTAs) to write raw ranges directly through `write_ranges` (wait fading still applies unless
+`thread_dur` is supplied).
 
 `work_item_ranges(session.ranges, role)` keys each work item's range of `role` by its payload,
 the work index; `work_item_spans(session.ranges, role)` turns them into `[item, cta, start,
