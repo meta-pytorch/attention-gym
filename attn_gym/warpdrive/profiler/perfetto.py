@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import hashlib
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -52,6 +52,7 @@ class _Slice:
     args: Mapping[str, object]
     flows_out: tuple[int, ...]
     flows_in: tuple[int, ...]
+    thread_dur_ns: int | None = None
 
 
 @dataclass
@@ -60,6 +61,8 @@ class _Track:
     name: str
     rank: int
     counter: bool = False
+    description: str = ""
+    unit_name: str = ""
     slices: list[_Slice] = field(default_factory=list)
     instants: list[tuple[int, str, Mapping[str, object]]] = field(default_factory=list)
     samples: list[tuple[int, int | float]] = field(default_factory=list)
@@ -104,6 +107,102 @@ def lane_markers(lane: list[_Slice]) -> list[tuple[int, _Slice | None]]:
     return markers
 
 
+def lane_thread_times(markers: list[tuple[int, _Slice | None]]) -> list[int]:
+    """Monotonic ``COUNTER_THREAD_TIME_NS`` values paired with ``markers``.
+
+    Each exposed interval advances by the innermost open slice's ``thread_dur_ns`` rate (or
+    wall duration when ``None``), using cumulative integer scaling so sub-intervals never
+    lose fractional nanoseconds across zero-length or nested children.
+    """
+    values: list[int] = []
+    open_slices: list[tuple[_Slice, int]] = []
+    thread_ns = previous_ns = 0
+    for timestamp_ns, marker in markers:
+        if open_slices and timestamp_ns > previous_ns:
+            elapsed_ns = timestamp_ns - previous_ns
+            top, exposed_ns = open_slices[-1]
+            if top.thread_dur_ns is None:
+                thread_ns += elapsed_ns
+            else:
+                span = top.end_ns - top.start_ns
+                new_exposed = exposed_ns + elapsed_ns
+                thread_ns += (
+                    new_exposed * top.thread_dur_ns // span
+                    - exposed_ns * top.thread_dur_ns // span
+                )
+                open_slices[-1] = (top, new_exposed)
+        values.append(thread_ns)
+        if marker is None:
+            open_slices.pop()
+        else:
+            open_slices.append((marker, 0))
+        previous_ns = timestamp_ns
+    return values
+
+
+def _ordered_events(
+    events_by_ts: dict[int, dict[int, list[tuple]]],
+) -> Iterator[tuple[int, int, tuple]]:
+    """Yield ``(timestamp_ns, lane_uuid, payload)`` in timestamp order.
+
+    At a shared timestamp, individual events are topologically ordered by both their
+    intra-lane sequence (preserving begin/end nesting) and ``flows_out -> flows_in``
+    dependencies (so Perfetto sees flow sources before targets, even when flows revisit a
+    lane at the same timestamp). Raises ``ValueError`` on cyclic equal-timestamp flows.
+    """
+    for ts in sorted(events_by_ts):
+        by_lane = events_by_ts[ts]
+        nodes: list[tuple[int, tuple]] = []
+        succs: list[list[int]] = []
+        indeg: list[int] = []
+        flow_src: dict[int, int] = {}
+        for lane_id, lane_events in by_lane.items():
+            prev: int | None = None
+            for payload in lane_events:
+                node = len(nodes)
+                nodes.append((lane_id, payload))
+                succs.append([])
+                indeg.append(0)
+                if prev is not None:
+                    succs[prev].append(node)
+                    indeg[node] += 1
+                prev = node
+                if payload[0] == "slice" and payload[1] is not None:
+                    for fid in payload[1].flows_out:
+                        flow_src[fid] = node
+        for node, (_, payload) in enumerate(nodes):
+            if payload[0] == "slice" and payload[1] is not None:
+                for fid in payload[1].flows_in:
+                    src = flow_src.get(fid)
+                    if src is not None:
+                        if src == node:
+                            raise ValueError(
+                                f"cyclic flow dependency at {ts} ns involving flow {fid}"
+                            )
+                        succs[src].append(node)
+                        indeg[node] += 1
+        ready = [node for node, deg in enumerate(indeg) if deg == 0]
+        emitted = 0
+        for node in ready:
+            emitted += 1
+            lane_id, payload = nodes[node]
+            yield ts, lane_id, payload
+            for nxt in succs[node]:
+                indeg[nxt] -= 1
+                if indeg[nxt] == 0:
+                    ready.append(nxt)
+        if emitted < len(nodes):
+            cycle_fids = sorted(
+                fid
+                for node, deg in enumerate(indeg)
+                if deg > 0
+                for payload in (nodes[node][1],)
+                if payload[0] == "slice" and payload[1] is not None
+                for fid in (*payload[1].flows_in, *payload[1].flows_out)
+            )
+            raise ValueError(f"cyclic flow dependency at {ts} ns involving flows {cycle_fids}")
+
+
 def add_annotation(event, name: str, value: object) -> None:
     """Attach one scalar or string debug annotation to a TrackEvent."""
     annotation = event.debug_annotations.add()
@@ -140,12 +239,21 @@ class TraceBuilder:
         *,
         rank: int | None = None,
         counter: bool = False,
+        description: str = "",
+        unit_name: str = "",
     ) -> int:
         """Add (or return) a track of ``process``; tracks sort by ``rank``, then order."""
         uuid = stable_id("track", process, key)
         if uuid not in self.tracks:
             siblings = sum(track.parent == process for track in self.tracks.values())
-            self.tracks[uuid] = _Track(process, name, siblings if rank is None else rank, counter)
+            self.tracks[uuid] = _Track(
+                process,
+                name,
+                siblings if rank is None else rank,
+                counter,
+                description,
+                unit_name,
+            )
         return uuid
 
     def slice(
@@ -158,12 +266,35 @@ class TraceBuilder:
         args: Mapping[str, object] | None = None,
         flows_out: Iterable[int] = (),
         flows_in: Iterable[int] = (),
+        thread_dur_ns: int | None = None,
     ) -> None:
-        """Add one slice; ``flows_out``/``flows_in`` are the ids of flows leaving/ending at it."""
+        """Add one slice; ``flows_out``/``flows_in`` are the ids of flows leaving/ending at it.
+
+        When ``thread_dur_ns`` is set, the track carries a ``COUNTER_THREAD_TIME_NS`` counter so
+        Perfetto draws slices with ``0 < thread_dur_ns < end_ns - start_ns`` partially
+        filled/faded (Perfetto leaves ``slice.thread_dur`` unset for a 0 delta, so use 1 ns to
+        fade a positive-duration wait). ``thread_dur_ns`` applies to the slice's exposed time;
+        an enclosing slice accumulates its children's thread time plus its own exposed share.
+        """
+        target = self.tracks[track]
+        if target.counter:
+            raise ValueError(f"cannot add slice {name!r} to counter track {target.name!r}")
         if end_ns < start_ns:
             raise ValueError(f"slice {name!r} ends at {end_ns} before its start {start_ns}")
-        self.tracks[track].slices.append(
-            _Slice(start_ns, end_ns, name, args or {}, tuple(flows_out), tuple(flows_in))
+        if thread_dur_ns is not None and not 0 <= thread_dur_ns <= end_ns - start_ns:
+            raise ValueError(
+                f"slice {name!r} thread_dur_ns {thread_dur_ns} outside [0, {end_ns - start_ns}]"
+            )
+        target.slices.append(
+            _Slice(
+                start_ns,
+                end_ns,
+                name,
+                args or {},
+                tuple(flows_out),
+                tuple(flows_in),
+                thread_dur_ns,
+            )
         )
 
     def instant(
@@ -178,6 +309,7 @@ class TraceBuilder:
         """Build the trace: descriptors first, then events in timestamp order."""
         try:
             from perfetto.protos.perfetto.trace.perfetto_trace_pb2 import (
+                CounterDescriptor,
                 TrackDescriptor,
                 TrackEvent,
             )
@@ -186,52 +318,137 @@ class TraceBuilder:
             raise ImportError("writing Perfetto traces needs the 'perfetto' package") from error
 
         builder = TraceProtoBuilder()
-        for uuid, (name, rank) in self.processes.items():
+        proc_ord = getattr(TrackDescriptor, "PROCESS_ORDERING_EXPLICIT", None)
+        thr_ord = getattr(TrackDescriptor, "THREAD_ORDERING_EXPLICIT", None)
+        if self.processes and proc_ord is not None and thr_ord is not None:
+            root = builder.add_packet().track_descriptor
+            root.uuid = 0
+            root.process_ordering = proc_ord
+            root.thread_ordering = thr_ord
+        process_pids: dict[int, int] = {}
+        for pid, (uuid, (name, rank)) in enumerate(self.processes.items(), start=1):
+            process_pids[uuid] = pid
             descriptor = builder.add_packet().track_descriptor
             descriptor.uuid = uuid
-            descriptor.process.pid = uuid % (2**31)
+            descriptor.process.pid = pid
             descriptor.process.process_name = name
             descriptor.child_ordering = TrackDescriptor.EXPLICIT
+            if thr_ord is not None:
+                descriptor.thread_ordering = thr_ord
             descriptor.sibling_order_rank = rank
 
-        events: list[tuple[int, int, object]] = []  # (timestamp, lane track uuid, payload)
+        # When any track in a process carries thread time, give every slice track in that
+        # process a thread descriptor so Perfetto keeps all roles grouped above counters.
+        timed_processes = {
+            track.parent
+            for track in self.tracks.values()
+            if not track.counter and any(item.thread_dur_ns is not None for item in track.slices)
+        }
+        next_tid = len(process_pids) + 1
+        events_by_ts: dict[int, dict[int, list[tuple]]] = defaultdict(lambda: defaultdict(list))
+
+        def _attach_thread(desc, parent: int, name: str, description: str) -> None:
+            nonlocal next_tid
+            if description:
+                desc.description = description
+                desc.disallow_merging_with_system_tracks = True
+            desc.thread.pid = process_pids[parent]
+            desc.thread.tid = next_tid
+            desc.thread.thread_name = name
+            next_tid += 1
+
         for track_uuid, track in self.tracks.items():
             lanes = nesting_lanes(track.slices) or [[]]
+            has_thread_time = not track.counter and any(
+                item.thread_dur_ns is not None for item in track.slices
+            )
+            is_thread = not track.counter and track.parent in timed_processes
+            multi_lane_thread = is_thread and len(lanes) > 1
+            # Perfetto ignores sibling_merge_behavior on tracks with a thread descriptor,
+            # so multi-lane thread tracks hang all lanes under one logical thread descriptor.
+            lane_parent = track.parent
+            if multi_lane_thread:
+                thread_desc = builder.add_packet().track_descriptor
+                thread_desc.uuid = track_uuid
+                thread_desc.parent_uuid = track.parent
+                thread_desc.name = track.name
+                thread_desc.child_ordering = TrackDescriptor.EXPLICIT
+                thread_desc.sibling_order_rank = track.rank * 100
+                _attach_thread(thread_desc, track.parent, track.name, track.description)
+                lane_parent = track_uuid
+            lane0_uuid = track_uuid
             for lane_index, lane in enumerate(lanes):
-                uuid = track_uuid if lane_index == 0 else stable_id(track_uuid, lane_index)
+                if multi_lane_thread:
+                    uuid = stable_id(track_uuid, "lane", lane_index)
+                else:
+                    uuid = track_uuid if lane_index == 0 else stable_id(track_uuid, lane_index)
+                if lane_index == 0:
+                    lane0_uuid = uuid
+                lane_name = (
+                    track.name if multi_lane_thread or lane_index == 0 else f"{track.name} overlap"
+                )
                 descriptor = builder.add_packet().track_descriptor
                 descriptor.uuid = uuid
-                descriptor.parent_uuid = track.parent
-                descriptor.name = track.name if lane_index == 0 else f"{track.name} overlap"
-                descriptor.sibling_order_rank = track.rank * 100 + lane_index
+                descriptor.parent_uuid = lane_parent
+                descriptor.name = lane_name
+                descriptor.sibling_order_rank = (
+                    lane_index if multi_lane_thread else track.rank * 100 + lane_index
+                )
                 if track.counter:
+                    if track.description:
+                        descriptor.description = track.description
                     descriptor.counter.SetInParent()
+                    if track.unit_name:
+                        descriptor.counter.unit_name = track.unit_name
+                elif is_thread and not multi_lane_thread:
+                    _attach_thread(descriptor, track.parent, lane_name, track.description)
+                elif track.description and (multi_lane_thread or lane_index == 0):
+                    descriptor.description = track.description
+                tt_uuid: int | None = None
+                if has_thread_time:
+                    tt_uuid = stable_id("thread_time", uuid)
+                    tt_desc = builder.add_packet().track_descriptor
+                    tt_desc.uuid = tt_uuid
+                    tt_desc.parent_uuid = track_uuid
+                    tt_desc.counter.type = CounterDescriptor.COUNTER_THREAD_TIME_NS
                 if len(lanes) > 1:
                     descriptor.sibling_merge_behavior = (
                         TrackDescriptor.SIBLING_MERGE_BEHAVIOR_BY_SIBLING_MERGE_KEY
                     )
                     descriptor.sibling_merge_key = str(track_uuid)
-                events.extend((ts, uuid, marker) for ts, marker in lane_markers(lane))
-            events.extend(
-                (ts, track_uuid, ("instant", name, args)) for ts, name, args in track.instants
-            )
-            events.extend((ts, track_uuid, ("counter", value)) for ts, value in track.samples)
+                markers = lane_markers(lane)
+                thread_times = (
+                    [(tt_uuid, value) for value in lane_thread_times(markers)]
+                    if tt_uuid is not None
+                    else [None] * len(markers)
+                )
+                for (ts, marker), thread_time in zip(markers, thread_times, strict=True):
+                    events_by_ts[ts][uuid].append(("slice", marker, thread_time))
+            for ts, name, args in track.instants:
+                events_by_ts[ts][lane0_uuid].append(("instant", name, args))
+            for ts, value in track.samples:
+                events_by_ts[ts][track_uuid].append(("counter", value))
 
-        for timestamp_ns, uuid, payload in sorted(events, key=lambda event: event[0]):
+        for timestamp_ns, uuid, payload in _ordered_events(events_by_ts):
             packet = builder.add_packet()
             packet.timestamp = timestamp_ns
             packet.trusted_packet_sequence_id = SEQUENCE_ID
             event = packet.track_event
             event.track_uuid = uuid
-            if payload is None:
-                event.type = TrackEvent.TYPE_SLICE_END
-            elif isinstance(payload, _Slice):
-                event.type = TrackEvent.TYPE_SLICE_BEGIN
-                event.name = payload.name
-                event.flow_ids.extend(payload.flows_out)
-                event.terminating_flow_ids.extend(payload.flows_in)
-                for name, value in payload.args.items():
-                    add_annotation(event, name, value)
+            if payload[0] == "slice":
+                _, marker, thread_time = payload
+                if marker is None:
+                    event.type = TrackEvent.TYPE_SLICE_END
+                else:
+                    event.type = TrackEvent.TYPE_SLICE_BEGIN
+                    event.name = marker.name
+                    event.flow_ids.extend(marker.flows_out)
+                    event.terminating_flow_ids.extend(marker.flows_in)
+                    for name, value in marker.args.items():
+                        add_annotation(event, name, value)
+                if thread_time is not None:
+                    event.extra_counter_track_uuids.append(thread_time[0])
+                    event.extra_counter_values.append(thread_time[1])
             elif payload[0] == "instant":
                 event.type = TrackEvent.TYPE_INSTANT
                 event.name = payload[1]
@@ -270,6 +487,7 @@ def write_ranges(
     name: Callable[[Range], str] | None = None,
     args: Callable[[Range], Mapping[str, object]] | None = None,
     flows: Iterable[tuple[Range, Range]] = (),
+    thread_dur: Callable[[Range], int | None] | None = None,
 ) -> Path:
     """Write ``ranges`` as a Perfetto trace, in ns from the earliest start; return its path.
 
@@ -277,7 +495,9 @@ def write_ranges(
     process per CTA, one track per warp, or per range name for records without a warp).
     ``name`` names its slice (default ``Range.name``) and ``args`` adds slice arguments to the
     range's own (CTA, warp, slot, payload, start and duration). ``flows`` are
-    ``(source, target)`` pairs drawn as arrows.
+    ``(source, target)`` pairs drawn as arrows. ``thread_dur`` maps each range to an optional
+    active thread duration in ns (emitted via ``COUNTER_THREAD_TIME_NS`` so slices with
+    ``0 < thread_dur < duration_ns`` render partially filled/faded in Perfetto).
     """
     ranges = list(ranges)
     origin = min((item.start_ns for item in ranges), default=0)
@@ -325,5 +545,6 @@ def write_ranges(
             args=item_args,
             flows_out=flow_out.get(item, ()),
             flows_in=flow_in.get(item, ()),
+            thread_dur_ns=None if thread_dur is None else thread_dur(item),
         )
     return builder.write(path)

@@ -173,7 +173,7 @@ stay nested; crossing ranges move to sibling overlap tracks. The writer and pipe
   The n-th occurrence is iteration n. Missing or extra ranges raise instead of shifting later
   records; the error reports the count to schedule. Compact ranges count as one recorder per
   role. With no `cta`, the join selects the lowest CTA that recorded a plan region.
-- Wait ranges end in `.acquire`, `.wait`, `.peek`, `.tail`, `.turn` or `.sync` and nest inside
+- Wait ranges end in `.acquire`, `.wait`, `.peek`, `.tail`, `.turn`, `.sync` or `.commit` and nest inside
   a region on the same warp. With these, `wait_ns` is the largest per-warp sum of nested waits
   (`wait_source="measured"`). Otherwise, waiting is estimated from the latest predecessor's
   end (`wait_source="inferred"`).
