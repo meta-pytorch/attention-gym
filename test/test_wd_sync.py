@@ -52,7 +52,9 @@ COMPILE = {
     "kda_prep_prefill": "compile_kda_prep_prefill",
     "kda_recompute": "compile_kda_recompute",
     "kda_summary": "compile_kda_summary",
+    "mamba2_bprop_summary": "compile_mamba2_bprop_summary",
     "mamba2_prefill": "compile_mamba2_prefill",
+    "mamba2_recompute": "compile_mamba2_recompute",
 }
 # Audit forward and backward at each supported (decay, solve) operand precision.
 TF32_FP16 = {"precision": OperandDtypes("tf32", "fp16")}
@@ -505,6 +507,31 @@ KERNELS += [
         ("bf16", "bf16", 128, 64, 1, True, True, True),
         {"has_skip": True, "has_out_gate": True},
     ),
+    (
+        "mamba2_recompute",
+        "Mamba2Recompute",
+        ("bf16",),
+        {"checkpoints": True, "has_bias": True, "dt_softplus": True},
+    ),
+    (
+        "mamba2_recompute",
+        "Mamba2Recompute",
+        ("fp16",),
+        {"checkpoints": False, "final_state": True, "transition_out": True},
+    ),
+    (
+        "mamba2_recompute",
+        "Mamba2Recompute",
+        ("bf16",),
+        {"checkpoints": False, "chunk_size": 64, "final_state": True, "state_dtype": "fp32"},
+    ),
+    (
+        "mamba2_bprop_summary",
+        "Mamba2BpropSummary",
+        ("bf16",),
+        {"has_bias": True, "dt_softplus": True},
+    ),
+    ("mamba2_bprop_summary", "Mamba2BpropSummary", ("fp16",), {}),
     ("gdn_prefill", "GdnPrefillCompute", ("bf16", "bf16", 128, 128, 1, True, True, False), {}),
     ("gdn_prefill", "GdnPrefillCompute", ("bf16", "bf16", 128, 64, 2, True, True, False), {}),
     (

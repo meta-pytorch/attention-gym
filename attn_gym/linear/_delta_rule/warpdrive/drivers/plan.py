@@ -681,6 +681,7 @@ def chain_buffers(
     state_m: torch.Tensor | None = None,
     scratch: dict[str, Spec | None] | None = None,
     scalar_transition: bool = False,
+    prefixes: bool = False,
 ) -> dict:
     """Piece table, work-item tables, scheduler rings and FP32 piece states of an exact chain
     of ``piece_slots`` slots (``PieceTable.slots``), carved with the caller's other ``scratch``
@@ -691,19 +692,20 @@ def chain_buffers(
     piece slot and head in ``state_m`` instead of a matrix."""
     table = piece_table_layout(num_seqs, piece_slots, heads_out)
     state = (piece_slots, heads_out, dim_v, dim_k), torch.float32
-    transition_shape = (piece_slots, heads_out) if scalar_transition else (piece_slots, heads_out, dim_k, dim_k)
     specs = {
         "piece_table": ((table.nbytes // 4,), torch.int32),
         "work_items": work_table(piece_slots * heads_out),
         "work_items_summary": work_table(table.item_rows),
-        "state_h": None if backward and state_x is not None else state,
-        "state_m": (transition_shape, torch.float32) if state_m is None else None,
         "state_x": state if state_x is None else None,
         # KDA's summary claims work from a counter; GDN's is one-shot. The prologue zeroes
         # all counters in one contiguous buffer before their respective kernels launch.
         "scheduler_all": counters(2 * (1 + summary_scheduler + backward)),
         **(scratch or {}),
     }
+    if not prefixes:
+        transition_shape = (piece_slots, heads_out) if scalar_transition else (piece_slots, heads_out, dim_k, dim_k)
+        specs["state_h"] = None if backward and state_x is not None else state
+        specs["state_m"] = (transition_shape, torch.float32) if state_m is None else None
     if backward:
         specs.update(state_g=state, state_dx_end=state)
     buffers = dict(zip(specs, carve(device, *specs.values()), strict=True))
@@ -721,7 +723,7 @@ def chain_buffers(
         main_count=words(table.main_count, 1),
         summary_count=words(table.summary_count, 1),
     )
-    if state_m is not None:
+    if not prefixes and state_m is not None:
         buffers["state_m"] = state_m
     if state_x is not None:
         buffers["state_x"] = state_x
