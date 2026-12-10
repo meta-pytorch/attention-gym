@@ -34,6 +34,7 @@ from attn_gym.linear.types import (
     DecodeKernelOptions,
     GateTransform,
     Impl,
+    Mamba2Options,
     RecurrentKernelOptions,
     ReplayState,
     SpecDecodeCheckpoints,
@@ -65,6 +66,7 @@ GDN_OPS = [
 ]
 
 MAMBA2_OPS = [
+    "Mamba2Options",
     "chunk_mamba2",
     "paged_chunk_mamba2",
     "recurrent_mamba2",

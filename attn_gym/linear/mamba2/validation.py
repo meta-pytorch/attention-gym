@@ -21,6 +21,17 @@ MISSING_CUTEDSL = "the warpdrive Mamba2 backend requires CUDA and attn-gym[linea
 # The warpdrive chunk forward addresses TMA descriptor slots with int32 offsets
 # (``ragged.slot_region``), which wrap near 700000 head tiles; this is the Triton kernels' bound.
 MAX_CHUNK_HEADS = 65535
+# Public selection stays torch-only: these match mamba2_chunk128.{P,N,TRAIN_B_T}.
+BPROP128_DIMS = (64, 128)
+BPROP_CHUNK_TOKENS = 128
+BWD_PRECISION_OPTION_NAMES = ("bwd_range_safe", "bwd_fp32_partials", "bwd_direct_gate_grad")
+# Fewest (sequence, head) pairs, empty packed sequences included, for which "auto" runs a chunk
+# scan without gradients on warpdrive. Triton splits each long sequence into parallel segments,
+# while warpdrive walks it serially per pair (in at most two pieces): on GB200 Triton was up to
+# 4.1x faster from 2048 tokens per sequence with 8 or fewer pairs, and warpdrive 1.4-3.2x
+# faster with 64 or more. The threshold is conservative: warpdrive also won on some short scans
+# and at 16 to 32 pairs. See "Mamba2 backend selection" in docs/linear.md.
+AUTO_INFERENCE_MIN_PAIRS = 64
 
 
 def has_dt_limit(dt_min: float, dt_max: float) -> bool:
@@ -194,11 +205,28 @@ def warpdrive_chunk_rejection(x: torch.Tensor, B: torch.Tensor, cu_seqlens: torc
     return None
 
 
+def warpdrive_backward_fits(x: torch.Tensor, B: torch.Tensor, cu_seqlens: torch.Tensor | None) -> bool:
+    """Check the largest int32-indexed buffers for P=64, N=128: per-head dB/dC partials and
+    the uncut checkpoint series. A split uses at most one piece per four chunks on average;
+    even including the extra checkpoint per piece, its series is smaller than the partials."""
+    batch, length, heads, p = x.shape
+    n = B.shape[-1]
+    tokens = batch * length
+    seqs = batch if cu_seqlens is None else cu_seqlens.shape[0] - 1
+    rows = tokens // BPROP_CHUNK_TOKENS + seqs
+    return max(tokens, rows * p) * heads * n < 2**31
+
+
 # NOTE [Mamba2 backend selection]
-# Paged prefill follows NOTE [Default chunk backend] but also requires warpdrive to support the
-# input shapes, dtypes and work-table size. Select inside the CUDA implementation so these
-# limits and the device queries never specialize a Dynamo graph. An explicit request never
-# switches backend. Chunk training and non-paged prefill still use Triton.
+# kernel_options["backend"] follows NOTE [Default chunk backend] with one difference: the
+# warpdrive Mamba2 kernels serve fewer shapes than Triton. Under "auto", paged prefill uses
+# warpdrive when it serves the call, and chunk_mamba2 without gradients also needs at least
+# AUTO_INFERENCE_MIN_PAIRS (sequence, head) pairs. Warpdrive training requires P=64, N=128
+# and int32 extents in both phases, even if only the gate or skip needs a gradient.
+# Selection runs inside the CUDA implementations: device queries and work-table limits do not
+# specialize a Dynamo graph. Forward and backward select using the same inputs and grad mode,
+# independent of whether a z gate is present. An explicit request never switches backend.
+# See "Mamba2 backend selection" in docs/linear.md.
 def resolve_warpdrive(backend: str, x: torch.Tensor, rejection: Callable[[], Rejection | None]) -> bool:
     """Whether a call with ``backend`` launches warpdrive, per NOTE [Mamba2 backend selection].
 
@@ -213,6 +241,31 @@ def resolve_warpdrive(backend: str, x: torch.Tensor, rejection: Callable[[], Rej
     if reject is not None and backend == "warpdrive":
         raise reject()
     return reject is None
+
+
+def reject_unsupported_bwd_options(
+    bwd_precision: tuple[bool | None, bool | None, bool | None],
+    warpdrive: bool,
+    x: torch.Tensor,
+    B: torch.Tensor,
+    *,
+    op_name: str = "chunk_mamba2",
+) -> None:
+    """Reject explicit ``bwd_*`` options when the resolved backend or shape cannot honor them."""
+    for name, value in zip(BWD_PRECISION_OPTION_NAMES, bwd_precision, strict=True):
+        if value is None:
+            continue
+        if not warpdrive:
+            raise ValueError(
+                f"{op_name}: this call runs on the 'fused' backend, which cannot honor "
+                f"kernel_options[{name!r}]={value!r}. Omit {name!r}, or set 'backend' to 'warpdrive' on "
+                f"{SM100_KERNELS_REQUIREMENT} with P=64, N=128"
+            )
+        if (x.shape[-1], B.shape[-1]) != BPROP128_DIMS:
+            raise ValueError(
+                f"{op_name}: the warpdrive backward serves P=64, N=128, so this call cannot honor "
+                f"kernel_options[{name!r}]={value!r}. Omit {name!r}"
+            )
 
 
 def validate_state_cache_aliasing(
@@ -248,8 +301,10 @@ def validate_decode_aliasing(
 
 
 __all__ = [
+    "BWD_PRECISION_OPTION_NAMES",
     "Rejection",
     "device_capability",
+    "reject_unsupported_bwd_options",
     "resolve_warpdrive",
     "validate_decode_aliasing",
     "validate_decode_inputs",

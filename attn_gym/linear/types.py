@@ -188,6 +188,26 @@ class BackendOptions(TuningOptions, total=False):
     See "Chunk backend selection" in ``docs/linear.md``."""
 
 
+class Mamba2Options(BackendOptions, total=False):
+    """``kernel_options`` of ``chunk_mamba2``: the backend options plus the warpdrive
+    128-token backward's precision flags (P=64, N=128).
+
+    Omit the three ``bwd_*`` flags to keep warpdrive's defaults (``True``) without
+    constraining the backend. Explicitly setting one raises when autograd records the call
+    and Triton runs (including shapes outside ``P=64, N=128``); inference calls and the
+    reference implementation validate and ignore them.
+    """
+
+    bwd_range_safe: bool
+    """Scale intermediate products to preserve exponent range."""
+
+    bwd_fp32_partials: bool
+    """Keep per-head dB/dC in FP32 until reduction over heads sharing a group."""
+
+    bwd_direct_gate_grad: bool
+    """Compute the gate gradient directly, avoiding row-dot cancellation and division by dt."""
+
+
 class SplitOptions(BackendOptions, total=False):
     """Plan options of chunk KDA and chunk GDN.
 
@@ -313,6 +333,13 @@ BACKEND_OPTION_SPEC: KernelOptionSpec = {
     **TUNING_OPTION_SPEC,
     "backend": (get_args(Backend), "auto"),
 }
+MAMBA2_OPTION_SPEC: KernelOptionSpec = {
+    **BACKEND_OPTION_SPEC,
+    # ``None``: warpdrive defaults to ``True`` without rejecting other backends (``reject_unsupported_bwd_options``).
+    "bwd_range_safe": (bool, None),
+    "bwd_fp32_partials": (bool, None),
+    "bwd_direct_gate_grad": (bool, None),
+}
 SPLIT_OPTION_SPEC: KernelOptionSpec = {
     **BACKEND_OPTION_SPEC,
     "split_backward": (bool, False),
@@ -363,6 +390,7 @@ __all__ = [
     "KDAStagedOptions",
     "KernelOptions",
     "L2NormKernelOptions",
+    "Mamba2Options",
     "RecurrentKernelOptions",
     "ReplayState",
     "SpecDecodeCheckpoints",
