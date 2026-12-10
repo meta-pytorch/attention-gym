@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from collections.abc import Callable, Mapping
 from itertools import pairwise
 
@@ -26,17 +25,16 @@ from attn_gym.linear.mamba2.ops import (
 )
 from attn_gym.linear.mamba2.reference import chunk_forward, recurrent_forward
 from attn_gym.linear.mamba2.validation import (
+    NO_DT_LIMIT,
     validate_decode_inputs,
     validate_fused_inputs,
     validate_mamba2_inputs,
     validate_recurrent_fused_inputs,
 )
-from attn_gym.linear.types import Impl, resolve_impl
-from attn_gym.types import TUNING_OPTION_SPEC, TuningOptions, validate_kernel_options
+from attn_gym.linear.types import BACKEND_OPTION_SPEC, BackendOptions, Impl, resolve_impl
+from attn_gym.types import validate_kernel_options
 
 Core = Callable[..., tuple[torch.Tensor, torch.Tensor | None]]
-
-NO_DT_LIMIT = (0.0, math.inf)
 
 
 def resolve_dt(
@@ -181,7 +179,7 @@ def chunk_mamba2(
     cu_seqlens: torch.Tensor | None = None,
     output_final_state: bool = False,
     impl: Impl | str = Impl.FUSED,
-    kernel_options: TuningOptions | Mapping[str, object] | None = None,
+    kernel_options: BackendOptions | Mapping[str, object] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Apply the chunk-parallel Mamba2 SSD scan for training and prefill.
 
@@ -222,9 +220,13 @@ def chunk_mamba2(
             a power-of-two ``N`` in [16, 256]: a state scan that splits long sequences into
             parallel segments, chunk-parallel output, and a chunk-parallel backward; packed
             offsets stay on the device. ``"reference"`` uses eager PyTorch.
-        kernel_options: :class:`attn_gym.types.TuningOptions`. The fused forward and backward
-            benchmark candidate configurations by default; ``"autotune": False`` or deterministic
-            algorithms pin them. The reference implementation validates and ignores the options.
+        kernel_options: :class:`attn_gym.linear.types.BackendOptions`. ``"backend"`` accepts
+            ``"auto"`` (default) and ``"fused"``, which both run Triton: there is no warpdrive
+            backward yet, so ``"warpdrive"`` raises ``NotImplementedError`` (use
+            :func:`paged_chunk_mamba2` for warpdrive prefill). The Triton forward and backward
+            benchmark candidate configurations by default; ``"autotune": False`` or
+            deterministic algorithms pin them. The reference implementation validates and
+            ignores the options.
 
     Returns:
         The output in ``x.dtype`` and either the final state or ``None``.
@@ -263,7 +265,7 @@ def chunk_mamba2(
             output_final_state=output_final_state,
             kernel_options=kernel_options,
         )
-    validate_kernel_options(kernel_options, TUNING_OPTION_SPEC, op_name="chunk_mamba2")
+    validate_kernel_options(kernel_options, BACKEND_OPTION_SPEC, op_name="chunk_mamba2")
     return reference_mamba2(
         chunk_forward,
         x,
@@ -297,10 +299,16 @@ def _chunk_mamba2_cuda(
     dt_limit: tuple[float, float],
     cu_seqlens: torch.Tensor | None,
     output_final_state: bool,
-    kernel_options: TuningOptions | Mapping[str, object] | None,
+    kernel_options: BackendOptions | Mapping[str, object] | None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    options = validate_kernel_options(kernel_options, TUNING_OPTION_SPEC, op_name="chunk_mamba2")
+    options = validate_kernel_options(kernel_options, BACKEND_OPTION_SPEC, op_name="chunk_mamba2")
     validate_fused_inputs(x, B)
+    # NOTE [Mamba2 backend selection]: "auto" stays on Triton until warpdrive has a backward.
+    if options["backend"] == "warpdrive":
+        raise NotImplementedError(
+            "chunk_mamba2 has no warpdrive backward yet; use kernel_options={'backend': "
+            "'fused'} or paged_chunk_mamba2 for warpdrive prefill"
+        )
     return fused_chunk_forward(
         x,
         dt,
@@ -335,13 +343,15 @@ def paged_chunk_mamba2(
     dt_bias: torch.Tensor | None = None,
     dt_softplus: bool = False,
     dt_limit: tuple[float, float] = NO_DT_LIMIT,
+    kernel_options: BackendOptions | None = None,
 ) -> torch.Tensor:
     """Apply inference-only chunk Mamba2 while advancing a paged state cache in place.
 
-    Uses :func:`chunk_mamba2`'s math and fused-path requirements (a power-of-two ``N`` in
-    [16, 256]), reading and writing each sequence's state in a shared pool instead of returning
-    it. Other state widths can prefill through ``recurrent_mamba2(state_indices=...)``. The
-    scan advances the pool in place, so it never tunes: it launches its pinned configuration.
+    Uses :func:`chunk_mamba2`'s math and fused-path requirements (FP16/BF16 activations and a
+    power-of-two ``N`` in [16, 256]), reading and writing each sequence's state in a shared pool
+    instead of returning it. Other state widths can prefill through
+    ``recurrent_mamba2(state_indices=...)``. The scan advances the pool in place, so it never
+    tunes: every backend launches its pinned configuration.
 
     Args:
         x, dt, A, B, C, D, z, dt_bias, dt_softplus, dt_limit: As in :func:`chunk_mamba2`.
@@ -355,10 +365,20 @@ def paged_chunk_mamba2(
             inputs. Output rows past ``cu_seqlens[-1]`` hold unspecified values.
         has_initial_state: Optional contiguous boolean mask, one per logical sequence. False
             entries start from zero and overwrite the selected slot.
+        kernel_options: :class:`attn_gym.linear.types.BackendOptions`. ``"backend": "auto"``
+            (default) uses warpdrive when CuTeDSL is installed, the GPU is in the SM100 family,
+            ``P`` and ``N`` are 64 or 128, and the sequences times heads fit its work table, and
+            Triton otherwise. ``"fused"`` requires Triton; ``"warpdrive"`` requires warpdrive
+            and raises for calls it does not serve. The backend is chosen when the kernel
+            launches, so a compiled call raises then rather than while tracing. Both backends
+            accept and ignore ``"autotune"``.
 
     Returns:
         The output in ``x.dtype``. ``state_cache`` is advanced in place.
     """
+    options = validate_kernel_options(
+        kernel_options, BACKEND_OPTION_SPEC, op_name="paged_chunk_mamba2"
+    )
     validate_mamba2_inputs(
         x, dt, A, B, C, D, z, None, dt_bias=dt_bias, dt_limit=dt_limit, cu_seqlens=cu_seqlens
     )
@@ -386,6 +406,7 @@ def paged_chunk_mamba2(
         dt_softplus,
         float(dt_min),
         float(dt_max),
+        options["backend"],
     )
 
 

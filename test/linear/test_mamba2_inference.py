@@ -15,7 +15,7 @@ from attn_gym.linear.mamba2.ops import (
     recurrent_fwd_paged_op,
 )
 from attn_gym.testing.kda import cumulative_sequence_offsets
-from attn_gym.testing.mamba2 import fp64_reference, make_mamba2_inputs
+from attn_gym.testing.mamba2 import fp64_reference, make_mamba2_inputs, runs_warpdrive
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
@@ -26,6 +26,15 @@ make_tokens = partial(
 )
 
 TRANSFORM = {"dt_softplus": True, "dt_limit": (0.0, float("inf"))}
+# Pins the Triton kernels, which ``"auto"`` replaces with warpdrive on SM100-family GPUs.
+TRITON = {"kernel_options": {"backend": "fused"}}
+BACKENDS = [
+    "fused",
+    pytest.param(
+        "warpdrive",
+        marks=pytest.mark.skipif(not runs_warpdrive(), reason="requires CuTeDSL and SM100"),
+    ),
+]
 
 
 def reference(inputs, initial_state=None, **kwargs):
@@ -83,11 +92,14 @@ HAS_INITIAL = [True, True, False, True, True]
 LENGTHS = [40, 12, 70, 9, 0]
 
 
+@pytest.mark.parametrize("backend", BACKENDS)
 @pytest.mark.parametrize("op", ["recurrent", "chunk"])
 @pytest.mark.parametrize("pool_dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("resume_all", [False, True])
-def test_paged_routes(op, pool_dtype, resume_all, no_benchmarking):
+def test_paged_routes(op, backend, pool_dtype, resume_all, no_benchmarking):
     """Paged scans advance the pool in place, so even default options never benchmark."""
+    if op == "recurrent" and backend == "warpdrive":
+        pytest.skip("the recurrent scan has no warpdrive backend")
     inputs = make_tokens(1, sum(LENGTHS) + 4)
     has_initial = [True] * len(ROUTES) if resume_all else HAS_INITIAL
     pool, state_indices, mask, initial = routed_pool(8, ROUTES, has_initial, dtype=pool_dtype)
@@ -111,6 +123,7 @@ def test_paged_routes(op, pool_dtype, resume_all, no_benchmarking):
                 state_indices=state_indices,
                 has_initial_state=mask,
                 cu_seqlens=cu_seqlens,
+                kernel_options={"backend": backend},
                 **TRANSFORM,
             )
     expected, expected_state = reference(inputs, initial, cu_seqlens=cu_seqlens, **TRANSFORM)
@@ -178,7 +191,8 @@ def test_decode_matches_reference_step_from_strided_views():
     torch.testing.assert_close(pool[[0, 1, 4, 6, 7]], before[[0, 1, 4, 6, 7]], equal_nan=True)
 
 
-def test_paged_prefill_then_decode_continues_the_sequence():
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_paged_prefill_then_decode_continues_the_sequence(backend):
     prompt, steps = 100, 6
     inputs = make_tokens(1, prompt + steps, seed=3)
     pool = torch.zeros(4, HEADS, HEAD_DIM, STATE_DIM, device="cuda")
@@ -194,6 +208,7 @@ def test_paged_prefill_then_decode_continues_the_sequence():
                 state_cache=pool,
                 state_indices=state_indices,
                 has_initial_state=fresh,
+                kernel_options={"backend": backend},
                 **TRANSFORM,
             )
         ]
@@ -308,9 +323,9 @@ def test_inference_ops_pass_opcheck():
         (*tensors, None, inputs["dt_bias"], cu_seqlens, *transform),
     )
     has_initial_state = torch.tensor([True, False], device="cuda")
-    for op in (chunk_fwd_paged_op, recurrent_fwd_paged_op):
+    for op, backend in ((chunk_fwd_paged_op, ("fused",)), (recurrent_fwd_paged_op, ())):
         paged = (pool.clone(), state_indices, has_initial_state, inputs["dt_bias"], cu_seqlens)
-        torch.library.opcheck(op, (*tensors, *paged, *transform))
+        torch.library.opcheck(op, (*tensors, *paged, *transform, *backend))
     step = {name: value[0] for name, value in inputs.items() if value.ndim > 1}
     torch.library.opcheck(
         decode_op,
@@ -385,9 +400,14 @@ def recurrent_prefill(inputs, pool, state_indices, cu_seqlens):
     )[0]
 
 
-def chunk_prefill(inputs, pool, state_indices, cu_seqlens):
+def chunk_prefill(inputs, pool, state_indices, cu_seqlens, **kwargs):
     return paged_chunk_mamba2(
-        **inputs, state_cache=pool, state_indices=state_indices, cu_seqlens=cu_seqlens, **TRANSFORM
+        **inputs,
+        state_cache=pool,
+        state_indices=state_indices,
+        cu_seqlens=cu_seqlens,
+        **TRANSFORM,
+        **kwargs,
     )
 
 
@@ -442,8 +462,9 @@ def test_recurrent_scan_reuses_kernel_across_lengths(triton_compiles):
 
 @pytest.mark.parametrize("op", PREFILLS)
 def test_paged_prefill_reuses_kernel_across_batches(op, mamba2_first_candidate, triton_compiles):
+    prefill = partial(chunk_prefill, **TRITON) if op == "chunk" else PREFILLS[op]
     for lengths, capacity in zip(PREFILL_LENGTHS, PREFILL_CAPACITIES, strict=True):
-        paged_prefill(lengths, PREFILLS[op], capacity)
+        paged_prefill(lengths, prefill, capacity)
     torch.cuda.synchronize()
     kernel = "mamba2_recurrent_kernel" if op == "recurrent" else "mamba2_chunk_fwd_kernel"
     assert triton_compiles == {kernel: 1}

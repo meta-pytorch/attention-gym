@@ -1,4 +1,5 @@
-"""Registered operators for the fused Mamba2 SSD scans; autograd for the chunked form."""
+"""Registered operators for the fused (Triton) and warpdrive Mamba2 SSD scans; autograd for the
+chunked form."""
 
 from __future__ import annotations
 
@@ -8,6 +9,12 @@ from types import ModuleType
 import torch
 
 from attn_gym._backends.autotune import should_autotune
+from attn_gym.linear.mamba2.validation import (
+    resolve_warpdrive,
+    validate_decode_aliasing,
+    validate_state_cache_aliasing,
+    warpdrive_chunk_rejection,
+)
 
 _INPUT_ARGS = (
     "Tensor x, Tensor dt, Tensor A, Tensor B, Tensor C, Tensor? D, Tensor? z, "
@@ -41,9 +48,10 @@ torch.library.define(
     "attn_gym::mamba2_recurrent_fwd_paged",
     f"({_PAGED_ARGS}, Tensor? cu_seqlens, {_TRANSFORM_ARGS}) -> Tensor",
 )
+# Paged prefill selects Triton or warpdrive in its CUDA implementation; neither backend tunes.
 torch.library.define(
     "attn_gym::mamba2_chunk_fwd_paged",
-    f"({_PAGED_ARGS}, Tensor? cu_seqlens, {_TRANSFORM_ARGS}) -> Tensor",
+    f"({_PAGED_ARGS}, Tensor? cu_seqlens, {_TRANSFORM_ARGS}, str backend) -> Tensor",
 )
 torch.library.define(
     "attn_gym::mamba2_decode",
@@ -64,6 +72,11 @@ def _triton_module(name: str) -> ModuleType:
         return importlib.import_module(f"attn_gym.linear.mamba2.triton.{name}")
     except ImportError as error:
         raise ImportError("the fused Mamba2 kernels require CUDA with Triton support") from error
+
+
+def _warpdrive_module(name: str) -> ModuleType:
+    # Note: Lazy Imports (see attn_gym/linear/__init__.py)
+    return importlib.import_module(f"attn_gym.linear.mamba2.impl.{name}")
 
 
 def _chunk_fwd_outputs(*args, output_final_state: bool) -> tuple[torch.Tensor, ...]:
@@ -98,20 +111,59 @@ def _recurrent_fwd_no_state_cuda(*args) -> torch.Tensor:
     return _triton_module("recurrent").mamba2_recurrent_fwd(*args, output_final_state=False)[0]
 
 
-def _reject_pool_aliasing(state_cache: torch.Tensor, *inputs: torch.Tensor | None) -> None:
-    # The opaque kernels must honor the schema: only state_cache is written.
-    if any(tensor is not None and torch._C._overlaps(state_cache, tensor) for tensor in inputs):
-        raise ValueError("state_cache must not alias any read-only Mamba2 input")
-
-
 def _recurrent_fwd_paged_cuda(*args) -> torch.Tensor:
-    _reject_pool_aliasing(args[7], *args[:7], *args[8:12])
+    validate_state_cache_aliasing(args[7], (*args[:7], *args[8:12]), "recurrent_mamba2")
     return _triton_module("recurrent").mamba2_recurrent_fwd_paged(*args)
 
 
-def _chunk_fwd_paged_cuda(*args) -> torch.Tensor:
-    _reject_pool_aliasing(args[7], *args[:7], *args[8:12])
+# Each backend's launcher rejects state-pool aliasing itself: the opaque kernels must honor the
+# schema, writing only the pool.
+def chunk_fwd_paged_triton(*args) -> torch.Tensor:
+    validate_state_cache_aliasing(args[7], (*args[:7], *args[8:12]), "paged_chunk_mamba2")
     return _triton_module("chunk_fwd").mamba2_paged_chunk_fwd(*args)
+
+
+def chunk_fwd_paged_warpdrive(
+    x,
+    dt,
+    A,
+    B,
+    C,
+    D,
+    z,
+    state_cache,
+    state_indices,
+    has_initial_state,
+    dt_bias,
+    cu_seqlens,
+    dt_softplus,
+    dt_min,
+    dt_max,
+) -> torch.Tensor:
+    return _warpdrive_module("warpdrive").paged_chunk_forward_warpdrive(
+        x,
+        dt,
+        A,
+        B,
+        C,
+        state_cache,
+        state_indices,
+        D,
+        z,
+        cu_seqlens=cu_seqlens,
+        has_initial_state=has_initial_state,
+        dt_bias=dt_bias,
+        dt_softplus=dt_softplus,
+        dt_limit=(dt_min, dt_max),
+    )
+
+
+def _chunk_fwd_paged_cuda(*args) -> torch.Tensor:
+    *inputs, backend = args
+    x, B, cu_seqlens = inputs[0], inputs[3], inputs[11]
+    if resolve_warpdrive(backend, x, lambda: warpdrive_chunk_rejection(x, B, cu_seqlens)):
+        return chunk_fwd_paged_warpdrive(*inputs)
+    return chunk_fwd_paged_triton(*inputs)
 
 
 def _decode_cuda(
@@ -131,16 +183,9 @@ def _decode_cuda(
     dt_max,
     out,
 ) -> None:
-    # The opaque kernel must honor the schema: only state_cache and out are written.
-    read_only = tuple(
-        tensor
-        for tensor in (x, dt, A, B, C, D, z, state_indices, has_initial_state, dt_bias)
-        if tensor is not None
+    validate_decode_aliasing(
+        x, dt, A, B, C, D, z, state_cache, state_indices, has_initial_state, dt_bias, out
     )
-    if any(torch._C._overlaps(out, tensor) for tensor in (*read_only, state_cache)):
-        raise ValueError("out must not alias any recurrent_mamba2_decode input")
-    if any(torch._C._overlaps(state_cache, tensor) for tensor in read_only):
-        raise ValueError("state_cache must not alias recurrent_mamba2_decode read-only inputs")
     # One token per sequence: a dense batch of length-one sequences.
     _triton_module("recurrent").mamba2_recurrent_fwd_paged(
         x.unsqueeze(1),
