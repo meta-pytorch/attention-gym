@@ -309,9 +309,12 @@ DECODE_OPTION_SPEC: KernelOptionSpec = {
     **BATCH_INVARIANT_OPTION_SPEC,
     "backend": (get_args(Backend), "auto"),
 }
-SPLIT_OPTION_SPEC: KernelOptionSpec = {
+BACKEND_OPTION_SPEC: KernelOptionSpec = {
     **TUNING_OPTION_SPEC,
     "backend": (get_args(Backend), "auto"),
+}
+SPLIT_OPTION_SPEC: KernelOptionSpec = {
+    **BACKEND_OPTION_SPEC,
     "split_backward": (bool, False),
     "split_forward": (bool, False),
     **BATCH_INVARIANT_OPTION_SPEC,
