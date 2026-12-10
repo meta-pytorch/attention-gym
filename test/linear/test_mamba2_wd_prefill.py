@@ -13,6 +13,40 @@ from .test_mamba2_warpdrive import _assert_close
 pytestmark = pytest.mark.skipif(not runs_warpdrive(), reason="requires CuTeDSL and SM100")
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float64])
+@torch.no_grad()
+def test_split_prefill_normalizes_dense_seed(dtype):
+    # Every read sees the seed, including the first read of the second piece. Returning the
+    # untouched seed tensor would have the wrong dtype (and require a different FFI signature).
+    with torch.device("cuda"):
+        length, heads = 8192, 64
+        x = torch.zeros(1, length, heads, 64, dtype=torch.bfloat16)
+        c = torch.zeros(1, length, 8, 128, dtype=x.dtype)
+        c[..., 0] = 1
+        seed = torch.zeros(1, heads, 64, 128, dtype=dtype)
+        seed[..., 0] = torch.arange(1, heads + 1)[:, None]
+        args = (x, torch.zeros(x.shape[:3]), -torch.ones(heads), c, c)
+        y, final = chunk_forward_warpdrive(*args, initial_state=seed, output_final_state=True)
+        torch.testing.assert_close(final, seed.float(), rtol=0, atol=0)
+        expected = seed[..., 0].to(x.dtype)[:, None].expand_as(y)
+        torch.testing.assert_close(y, expected, rtol=0, atol=0)
+
+
+@torch.no_grad()
+def test_split_prefill_uses_wide_uncut_abi_for_large_singleton_stride():
+    from attn_gym.linear._delta_rule.warpdrive.drivers.mamba2 import mamba2_forward
+
+    with torch.device("cuda"):
+        x = torch.ones(8192, 1, 64, dtype=torch.bfloat16)
+        bc = torch.zeros(8192, 1, 128, dtype=x.dtype)
+        skip = torch.arange(64, dtype=torch.float32).as_strided((1, 64), (2**32, 1))
+        y, _ = mamba2_forward(
+            bc, bc, x, None, torch.zeros(8192, 1), torch.tensor([0, 8192], dtype=torch.int32),
+            a=-torch.ones(1), skip=skip, split=True,
+        )  # fmt: skip
+        torch.testing.assert_close(y, skip.to(x.dtype).expand_as(y), rtol=0, atol=0)
+
+
 @torch.no_grad()
 def test_prefill_tapes_respect_value_tiles_and_write_start():
     from attn_gym.linear._delta_rule.warpdrive.common import HEAD, WRITE_START, uncut_work_items
@@ -74,6 +108,26 @@ def test_prepared_prefill_accepts_per_head_broadcast_skip():
         skip = torch.arange(1, 4, dtype=torch.float32)[:, None].expand(3, 64)
         y, _ = mamba2_forward(bc, bc, x, dt, dt, cu, skip=skip)
         torch.testing.assert_close(y, skip.to(x.dtype).expand_as(y), rtol=0, atol=0)
+
+
+@torch.no_grad()
+def test_prefix_and_scan_reuse_compiles_across_runtime_shapes():
+    from attn_gym.linear._delta_rule.warpdrive.bundles.mamba2_prefix import (
+        compile_mamba2_prefix_entries,
+    )
+    from attn_gym.linear._delta_rule.warpdrive.mamba2_prefill import compile_mamba2_prefill
+
+    kernels = (compile_mamba2_prefix_entries, compile_mamba2_prefill)
+    for kernel in kernels:
+        kernel.cache_clear()
+    cases = ((1, 8193, 1), (2, 8192, 16), (3, 8195, 3))
+    for batch, tokens, heads in cases:
+        inputs = make_mamba2_inputs(batch, tokens, heads=heads, groups=1, state_dim=128)
+        y, final = chunk_forward_warpdrive(**inputs, dt_softplus=True, output_final_state=True)
+        assert y.isfinite().all() and final.isfinite().all()
+    for kernel in kernels:
+        info = kernel.cache_info()
+        assert info.currsize == 1 and info.hits + info.misses == len(cases), info
 
 
 @pytest.mark.parametrize("op", ["chunk", "paged"])
@@ -161,3 +215,72 @@ def test_ragged_prefill_transforms_and_resumes(op, dtype, skip, bias, softplus, 
     _assert_close(y[:, active], high_y[:, active], low_y[:, active], "output", dtype)
     _assert_close(final, high_state, low_state, "final state", dtype)
     torch.testing.assert_close(final[1], initial[1], atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(("length", "dtype"), [(8192, torch.float16), (32768, torch.bfloat16)])
+@torch.no_grad()
+def test_long_prefill_propagates_every_piece_carry(length, dtype):
+    # With A=0 and B=C=e0 the FP64 state is the seed plus the sum of dt*x. A write every
+    # 257 tokens spans unaligned chunks and survives every piece boundary. Partial sums stay
+    # exactly representable, so not even one missing write can hide in a tolerance.
+    with torch.device("cuda"):
+        heads, dim = 64, 64
+        x = torch.zeros(1, length, heads, dim, dtype=dtype)
+        x[:, ::257, :, ::2] = 1
+        x[:, ::257, :, 1::2] = -1
+        projection = torch.zeros(1, length, 8, 128, dtype=dtype)
+        projection[..., 0] = 1
+        h = torch.arange(heads)
+        # softplus(-4 + bias) is below 1/2 on even heads and above 1 on odd heads.
+        bias = 4.75 * (h % 2)
+        step = 0.5 + 0.5 * (h % 2)
+        seed = torch.zeros(1, heads, dim, 128)
+        seed[..., 0] = (h % 4 + 1)[:, None]
+        seed[:, :, 1::2].neg_()
+        y, final = chunk_forward_warpdrive(
+            x,
+            torch.full((1, length, heads), -4.0),
+            torch.zeros(heads),
+            projection,
+            projection,
+            z=torch.full_like(x, 64),
+            initial_state=seed,
+            output_final_state=True,
+            dt_bias=bias,
+            dt_softplus=True,
+            dt_limit=(0.5, 1.0),
+        )
+        count = (torch.arange(length) // 257 + 1).double()
+        state = h % 4 + 1 + count[:, None] * step.double()
+        read = (state * torch.nn.functional.silu(torch.tensor(64.0, dtype=torch.float64))).to(
+            dtype
+        )
+        for channels, sign in ((slice(None, None, 2), 1), (slice(1, None, 2), -1)):
+            actual = y[0, :, :, channels]
+            assert torch.equal(actual, (sign * read[:, :, None]).expand_as(actual))
+        expected_state = torch.zeros_like(seed)
+        expected_state[:, :, ::2, 0] = state[-1, :, None].float()
+        expected_state[:, :, 1::2, 0] = -state[-1, :, None].float()
+        torch.testing.assert_close(final, expected_state, rtol=0, atol=0)
+
+
+@torch.no_grad()
+def test_unseeded_prefill_starts_without_a_state_accumulator():
+    # An absent seed contributes nothing. Materializing zero and rescaling it by the
+    # first chunk's exp(96) instead would create NaNs before the second chunk.
+    with torch.device("cuda"):
+        x = torch.zeros(1, 8192, 4, 64, dtype=torch.bfloat16)
+        b = torch.zeros(1, 8192, 1, 128, dtype=x.dtype)
+        dt = torch.zeros(x.shape[:3])
+        dt[:, :64] = -1.5
+        y, final = chunk_forward_warpdrive(
+            x,
+            dt,
+            -torch.ones(4),
+            b,
+            torch.ones_like(b),
+            z=torch.ones_like(x),
+            output_final_state=True,
+        )
+    assert not y.any()
+    assert not final.any()

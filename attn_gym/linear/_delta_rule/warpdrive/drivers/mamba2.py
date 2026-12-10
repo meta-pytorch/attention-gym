@@ -1,6 +1,13 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Uncut dense and paged warpdrive Mamba2 forward."""
+"""Torch driver for the warpdrive Mamba2 (SSD) forward.
+
+At P=64, N=128, long, underfilled scans with non-paged state (dense or packed) can split into
+pieces: inference enters each piece through a direct prefix from the original seed, training
+through 128-token affine summaries. Paged state uses the uncut table because its pool routes
+and fresh/null masks address original sequences, not piece slots. Both uncut routes retain the
+value split for P=128.
+"""
 
 from __future__ import annotations
 
@@ -10,18 +17,13 @@ from attn_gym._backends.arch import get_device_properties
 from attn_gym._backends.cute.utils import align_tensor_base, normalize_tma_tensor
 from attn_gym.warpdrive.cache.target import compile_target_scope, detect_compile_target
 
+from ..bundles.mamba2_chain import Mamba2Chain, normalize_dense_state
 from ..bundles.mamba2_forward import build_mamba2_forward
 from ..contract import validate_dt_eff_out, validate_mamba2_steps, validate_pre_gate_out
+from ..mamba2_chunk128 import N, P
 from ..mamba2_decay import NO_DT_LIMIT, SCAN_B_T
+from .mamba2_plan import mamba2_chain_plan
 from .plan import ForwardPlan, int32, tma_slots, work_item_table
-
-
-def normalize_dense_state(state: torch.Tensor | None) -> torch.Tensor | None:
-    if state is None:
-        return None
-    if not state.is_floating_point():
-        raise TypeError("the Mamba2 initial_state must be floating point")
-    return normalize_tma_tensor(state.float())
 
 
 def mamba2_forward(
@@ -44,6 +46,8 @@ def mamba2_forward(
     dt_softplus: bool = False,
     dt_limit: tuple[float, float] = NO_DT_LIMIT,
     dt_eff_out: torch.Tensor | None = None,
+    split: bool = False,
+    training: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Packed SSD scan of ``c, b [T, G, N]`` and ``x [T, H, P]`` with the natural-log decay
     ``gate = dt * A`` and step sizes ``dt``, both ``[T, H]`` FP32. Returns the output
@@ -51,7 +55,9 @@ def mamba2_forward(
     optional ``skip`` is the FP32 ``[H, P]`` D, ``out_gate`` the ``[T, H, P]`` z), and the
     ``[sequences, H, P, N]`` FP32 final state. With a dense gated output, ``pre_gate_out`` can
     also receive ``S C + skip * x`` in FP32. Alternatively pass ``gate=None``, per-head ``a``
-    and raw FP32 ``dt`` to prepare the steps inside the scan.
+    and raw FP32 ``dt`` to prepare the steps inside the scan. With ``split=True`` the planner
+    can cut long sequences with non-paged state, using direct prefixes for inference or affine
+    summaries for training.
 
     ``state_indices`` switches to paged state: ``initial_state`` is a ``[slots, H, P, N]`` pool
     that sequence ``s`` reads from and writes back to slot ``state_indices[s]`` in place
@@ -84,6 +90,25 @@ def mamba2_forward(
     num_seqs = cu_seqlens.shape[0] - 1
     device = x.device
     num_sm = get_device_properties(device).multi_processor_count
+    if split and not paged and a is not None and (dim_v, dim_k) == (P, N):
+        inference = not training
+        candidate = mamba2_chain_plan(
+            tokens, num_seqs, heads, device, backward=False, inference=inference
+        )
+        if candidate.chain:
+            with (
+                torch.cuda.device(device),
+                compile_target_scope(detect_compile_target(device.index)),
+            ):
+                result = Mamba2Chain.prefill(
+                    c, b, x, dt, a, cu_seqlens, pieces=candidate.pieces, prefixes=inference,
+                    initial_state=initial_state, output_final_state=output_final_state,
+                    skip=skip, out_gate=out_gate, pre_gate_out=pre_gate_out,
+                    dt_bias=dt_bias, dt_softplus=dt_softplus, dt_limit=dt_limit,
+                    dt_eff_out=dt_eff_out,
+                )  # fmt: skip
+                if result is not None:
+                    return result
     plan = ForwardPlan.uncut(num_seqs, heads, dim_v, num_sm)
     if a is not None:
         validate_mamba2_steps(x, dt, a, dt_bias, dt_limit)

@@ -166,6 +166,45 @@ def test_fp16_write_beyond_fp16_reaches_a_representable_state():
     torch.testing.assert_close(y[:, 64], torch.full_like(y[:, 64], 75), rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("case", ["overflowing-step-product", "growth-2^462"])
+@torch.no_grad()
+def test_split_prefill_carries_extreme_writes_across_the_piece_boundary(case):
+    # The write sits in the last chunk before the 4096-token piece boundary, so the second
+    # piece reads it only through its seed.
+    # - overflowing-step-product: channel 0's x * dt overflows FP32; its ordinary neighbours
+    #   must keep the same rounding in the prefix and the output scan.
+    # - growth-2^462: the write comes with a growth step whose in-chunk factors leave FP32;
+    #   every grown value is zero and must stay zero.
+    with torch.device("cuda"):
+        length, heads, read = 8192, 8, 4100
+        x = torch.zeros(1, length, heads, 64, dtype=torch.bfloat16)
+        b = torch.zeros(1, length, 1, 128, dtype=x.dtype)
+        c = torch.zeros_like(b)
+        c[:, read, :, 0] = 1
+        dt = torch.zeros(x.shape[:3])
+        if case == "growth-2^462":
+            write = 4095
+            a = -torch.ones(heads)
+            dt[:, write] = -320.0
+            x[:, write] = 1
+            expected = torch.full((heads, 64), -320.0, dtype=torch.float64, device="cuda")
+        else:
+            write = 4096 - 64
+            a = torch.full((heads,), -(2.0**-60))
+            dt[:, write] = 2.0**60
+            dt[:, write + 1] = 64 * math.log(2) * 2.0**60
+            x[:, write] = 1
+            x[:, write, :, 0] = 2.0**70
+            decay = math.exp(dt[0, write + 1, 0].double().item() * a[0].double().item())
+            expected = torch.full((heads, 64), 2.0**60 * decay, dtype=torch.float64, device="cuda")
+            expected[:, 0] *= 2.0**70
+        b[:, write, :, 0] = 1
+        y, final = chunk_forward_warpdrive(x, dt, a, b, c, output_final_state=True)
+    eps = torch.finfo(x.dtype).eps
+    torch.testing.assert_close(final[0, :, :, 0].double(), expected, rtol=eps, atol=0)
+    torch.testing.assert_close(y[0, read].double(), expected, rtol=2 * eps, atol=0)
+
+
 @pytest.mark.parametrize(
     "limits", [(0.0, 1e38), (1e-05, 0.15), (-2.5, float("inf")), (0, 1)], ids=str
 )
@@ -180,3 +219,12 @@ def test_step_transform_names_are_valid_compile_names(limits):
     }
     assert len(names) == 8  # every transform and tape choice names a distinct kernel
     assert all(re.fullmatch(r"[a-z][a-z0-9_]*", name) for name in names), names
+
+
+def test_implicit_first_state_requires_a_state_operand():
+    from attn_gym.linear._delta_rule.warpdrive.mamba2_prefill import Mamba2Prefill
+
+    with pytest.raises(ValueError, match="implicit_first_state requires use_initial_state"):
+        Mamba2Prefill(
+            "bf16", "fp32", 128, 64, 1, False, True, False, raw_dt=True, implicit_first_state=True
+        )

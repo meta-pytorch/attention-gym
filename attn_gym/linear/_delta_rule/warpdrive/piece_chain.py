@@ -275,6 +275,7 @@ def piece_table_body(
     mSummaryRows: cute.Tensor,
     sWarpMain: cute.Tensor,
     sWarpSummary: cute.Tensor,
+    prefixes: cutlass.Constexpr[bool] = False,
 ):
     """Piece table of one ``ORDER_THREADS`` CTA (every thread calls; CTA barriers inside);
     ``sWarpMain`` and ``sWarpSummary`` hold ``ORDER_THREADS // 32`` Int32 each.
@@ -298,7 +299,7 @@ def piece_table_body(
     total_chunks = (total_tokens + Int32(b_t - 1)) // Int32(b_t)
     wave = num_seqs * Int32(pieces)
     span_chunks = chunks_per_slot(total_chunks, wave)
-    if num_seqs > Int32(1):
+    if not cutlass.const_expr(prefixes) and num_seqs > Int32(1):
         taken = Int32(0)
         probe_start = Int32(0)
         while probe_start < num_seqs:
@@ -339,7 +340,12 @@ def piece_table_body(
             start = Int32(mCu[b_read])
             end = Int32(mCu[b_read + 1])
         length = end - start
-        span_tokens, last = piece_span(b_t, length, span_chunks)
+        # Direct prefixes repeat the scan from the original seed. Bound each sequence's
+        # own piece count (not just the batch average), even in a highly skewed pack.
+        span = span_chunks
+        if cutlass.const_expr(prefixes):
+            span = cutlass.max(span, chunks_per_slot(cute.ceil_div(length, b_t), pieces))
+        span_tokens, last = piece_span(b_t, length, span)
         rows = (last + Int32(1)) * Int32(heads_out)
         rows_main = rows if valid else Int32(0)
         rows_summary = rows if (valid and last > Int32(0)) else Int32(0)
@@ -427,8 +433,9 @@ class ChainTables(TablePrologue):
 
     NAME = "wd_chain_tables"
 
-    def __init__(self, b_t: int, rows_b_t: int, num_ctas: int):
+    def __init__(self, b_t: int, rows_b_t: int, num_ctas: int, main_b_t: int, prefixes: bool):
         self.b_t, self.rows_b_t, self.num_ctas = b_t, rows_b_t, num_ctas
+        self.main_b_t, self.prefixes = main_b_t, prefixes
         super().__init__()
 
     def smem_cells(self) -> dict[str, int]:
@@ -441,22 +448,25 @@ class ChainTables(TablePrologue):
         b_t, heads_out = self.b_t, a.heads_out
         piece_table_body(
             a.pieces, b_t, heads_out, tidx, a.num_seqs, a.cu_seqlens, a.cu_pieces, a.main_rows,
-            a.summary_rows, self.buffer("warp_main"), self.buffer("warp_summary"),
+            a.summary_rows, self.buffer("warp_main"), self.buffer("warp_summary"), self.prefixes,
         )  # fmt: skip
         cute.arch.barrier()
         n_tiles = heads_out * a.num_seqs * a.pieces
         if Int32(cute.arch.block_idx()[0]) == Int32(0):
             order_body(
-                "chain", b_t, tidx, heads_out, n_tiles, a.cu_pieces, None, a.main_count,
+                "chain", self.main_b_t, tidx, heads_out, n_tiles, a.cu_pieces, None, a.main_count,
                 a.work_items, a.scheduler, sKey, sIdx, sSpread, num_ctas=self.num_ctas,
                 mRowBase=a.main_rows,
             )  # fmt: skip
             if cutlass.const_expr(a.work_items_summary is not None):
                 cute.arch.barrier()
                 order_body(
-                    "chain", b_t, tidx, heads_out, n_tiles, a.cu_pieces, None, a.summary_count,
+                    "prefix" if cutlass.const_expr(self.prefixes) else "chain", b_t, tidx,
+                    heads_out, n_tiles, a.cu_pieces, None,
+                    a.main_count if cutlass.const_expr(self.prefixes) else a.summary_count,
                     a.work_items_summary, None, sKey, sIdx, sSpread, num_ctas=self.num_ctas,
-                    mRowBase=a.summary_rows, mSlotRows=a.main_rows,
+                    mRowBase=a.main_rows if cutlass.const_expr(self.prefixes) else a.summary_rows,
+                    mSlotRows=None if cutlass.const_expr(self.prefixes) else a.main_rows,
                 )  # fmt: skip
         else:
             if cutlass.const_expr(a.rows is not None):
@@ -484,6 +494,8 @@ def launch_chain_tables(
     rows: cute.Tensor | None = None,
     row_count: cute.Tensor | None = None,
     rows_b_t: cutlass.Constexpr[int] = 0,
+    main_b_t: cutlass.Constexpr[int] = 0,
+    prefixes: cutlass.Constexpr[bool] = False,
     num_ctas: cutlass.Constexpr[int] = 0,
     tail_rows: cute.Tensor | None = None,
     checked: cutlass.Constexpr[bool] = False,
@@ -491,7 +503,9 @@ def launch_chain_tables(
     """The chain prologue: check ``cu_seqlens`` against the ``tokens`` packed tokens
     (:func:`~work_tables.check_packed_offsets`), then the piece table of ``cu_seqlens`` and its
     work tables. With at most one row per consuming CTA (``num_ctas``), keep piece/head order
-    rather than sorting by length. ``rows`` optionally lists the pieces' ``rows_b_t``-token
+    rather than sorting by length. Piece boundaries and summary work use ``b_t``; the main
+    work table can count a different consumer's tiles in ``main_b_t``-token units.
+    ``rows`` optionally lists the pieces' ``rows_b_t``-token
     chunks; ``tail_rows`` zeroes the inactive rows of a backward's gate cotangent. Callable
     from a launch bundle's ``@cute.jit`` host; the next launch waits on it through PDL.
     ``checked`` builds the kernel with index checks."""
@@ -513,7 +527,9 @@ def launch_chain_tables(
         row_count,
         tail_rows,
     )
-    ChainTables(b_t, rows_b_t, num_ctas, checked=checked).launch(args, stream)
+    ChainTables(b_t, rows_b_t, num_ctas, main_b_t or b_t, prefixes, checked=checked).launch(
+        args, stream
+    )
 
 
 # ---- state chain -----------------------------------------------------------------------------

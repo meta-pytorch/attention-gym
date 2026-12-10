@@ -1396,7 +1396,13 @@ def gen_item_bounds(b_t: cutlass.Constexpr[int], n_heads_out, mCuSeqlens, item):
 
 @cute.jit
 def piece_item_bounds(
-    b_t: cutlass.Constexpr[int], n_heads_out, mCuPieces, mRowBase, mSlotRows, item
+    b_t: cutlass.Constexpr[int],
+    n_heads_out,
+    mCuPieces,
+    mRowBase,
+    mSlotRows,
+    item,
+    prefix: cutlass.Constexpr[bool] = False,
 ):
     """``(slot, head, row_start, row_end, num_chunks, final_dst, dstate_dst)`` of piece-table
     row ``item``: the owning sequence by binary search over ``mRowBase`` (each sequence's first
@@ -1404,7 +1410,8 @@ def piece_item_bounds(
     ``filled_slots * n_heads_out`` rows. The flat slot is ``item // n_heads_out`` in the main
     table (``mSlotRows`` None), else the sequence's first main slot ``mSlotRows[seq] //
     n_heads_out`` plus the slot within the sequence; the last filled slot stores
-    ``final_state``, slot 0 ``d_initial_state``."""
+    ``final_state``, slot 0 ``d_initial_state``. A prefix row instead reads from the original
+    sequence up to this slot's start and writes its final state to the slot."""
     lo = Int32(0)
     hi = Int32(mRowBase.shape[0]) - Int32(2)
     while lo < hi:
@@ -1422,12 +1429,26 @@ def piece_item_bounds(
         slot = item // n_heads_out
     else:
         slot = mSlotRows[batch_idx] // n_heads_out + slot_in_seq
-    row_start = cu_at(mCuPieces, slot)
-    row_end = cu_at(mCuPieces, slot + 1)
-    num_chunks = cute.ceil_div(row_end - row_start, b_t)
-    final_dst = batch_idx if slot_in_seq == last else Int32(-1)
-    dstate_dst = batch_idx if slot_in_seq == Int32(0) else Int32(-1)
-    return slot, head_idx, row_start, row_end, num_chunks, final_dst, dstate_dst
+    if cutlass.const_expr(prefix):
+        # Read the original seed, scan up to the piece, and store its entry at the flat slot.
+        row_start = cu_at(mCuPieces, slot - slot_in_seq)
+        row_end = cu_at(mCuPieces, slot)
+        return (
+            batch_idx,
+            head_idx,
+            row_start,
+            row_end,
+            cute.ceil_div(row_end - row_start, b_t),
+            slot,
+            Int32(-1),
+        )
+    else:
+        row_start = cu_at(mCuPieces, slot)
+        row_end = cu_at(mCuPieces, slot + 1)
+        num_chunks = cute.ceil_div(row_end - row_start, b_t)
+        final_dst = batch_idx if slot_in_seq == last else Int32(-1)
+        dstate_dst = batch_idx if slot_in_seq == Int32(0) else Int32(-1)
+        return slot, head_idx, row_start, row_end, num_chunks, final_dst, dstate_dst
 
 
 @cute.jit
@@ -1446,9 +1467,9 @@ def write_item(
     """Table row ``dst`` from source item ``src``: the staged row (``"staged"``), the
     synthesized uncut item ``(0, nc, 0, nc)`` (``"uncut"``) or the whole-piece item of the
     piece table (``"chain"``, ``mCuSeqlens`` being ``cu_pieces``)."""
-    if cutlass.const_expr(source == "chain"):
+    if cutlass.const_expr(source in ("chain", "prefix")):
         slot, head_idx, row_start, row_end, num_chunks, final_dst, dstate_dst = piece_item_bounds(
-            b_t, n_heads_out, mCuSeqlens, mRowBase, mSlotRows, src
+            b_t, n_heads_out, mCuSeqlens, mRowBase, mSlotRows, src, source == "prefix"
         )
         mWorkItems[dst, BATCH] = slot
         mWorkItems[dst, HEAD] = head_idx
@@ -1492,8 +1513,10 @@ def item_key(
     mSlotRows,
 ):
     """The sort key of row ``i`` (source ``src``): its ``compute_end - compute_start``."""
-    if cutlass.const_expr(source == "chain"):
-        key = piece_item_bounds(b_t, n_heads_out, mCuSeqlens, mRowBase, mSlotRows, i)[4]
+    if cutlass.const_expr(source in ("chain", "prefix")):
+        key = piece_item_bounds(
+            b_t, n_heads_out, mCuSeqlens, mRowBase, mSlotRows, i, source == "prefix"
+        )[4]
     elif cutlass.const_expr(source == "uncut"):
         key = gen_item_bounds(b_t, n_heads_out, mCuSeqlens, src)[4]
     else:
