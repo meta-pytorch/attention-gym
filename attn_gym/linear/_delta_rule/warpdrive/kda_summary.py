@@ -119,7 +119,6 @@ from .common import KDA_B_T as B_T
 from .contract import tma_divisibility
 from .kda_common import (
     OperandDtypes,
-    as_i32,
     beta_residual,
     box128,
     check_operand_dtypes,
@@ -168,6 +167,7 @@ from .ptx import (
     swizzle_xor_128b,
 )
 from .ragged import make_ragged_tmas
+from .state_rows import as_i32
 from .tmem_tiles import lane_half, load_tmem, store_operand, store_tmem, tmem_tile
 from .umma import SWIZZLE_128B, MmaDesc, desc_opaque, instr_desc, mma_ts_op, smem_desc
 

@@ -130,7 +130,6 @@ from .kda_common import (
     lds_f32,
     lds_v4,
     load_log_gate,
-    load_state,
     mma_decay_16x16,
     opaque_i32,
     operand_dtypes,
@@ -158,6 +157,7 @@ from .ptx import (
     swizzle_xor_128b,
 )
 from .ragged import make_ragged_tmas
+from .state_rows import load_state
 from .tmem_tiles import lane_half, load_tmem, pack_operand, store_operand, store_tmem, tmem_tile
 from .umma import (
     SWIZZLE_128B,

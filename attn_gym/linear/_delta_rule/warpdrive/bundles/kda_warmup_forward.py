@@ -56,14 +56,10 @@ from ..contract import (
     op_dtype_name,
     paged_state_align,
 )
-from ..kda_common import (
-    OperandDtypes,
-    a_record_words,
-    operand_dtypes,
-    state_align_suffix,
-)
+from ..kda_common import OperandDtypes, a_record_words, operand_dtypes
 from ..scratch import cute_views, warmup_specs
 from ..state_checkpoints import CheckpointTensors, make_checkpoint_signature
+from ..state_rows import state_align_suffix
 from .tvm_ffi import (
     make_dynamic_signature_tensor,
     make_packed_operand_signature,

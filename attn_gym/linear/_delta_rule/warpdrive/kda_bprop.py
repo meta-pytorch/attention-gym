@@ -163,8 +163,6 @@ from .common import KDA_B_T as B_T
 from .contract import tma_divisibility
 from .kda_common import (
     OperandDtypes,
-    as_f32,
-    as_i32,
     decay_operands,
     decay_stage_addresses,
     gate_fragment,
@@ -213,6 +211,7 @@ from .ptx import (
     tf32_round,
 )
 from .ragged import make_ragged_tmas
+from .state_rows import as_f32, as_i32
 from .tmem_tiles import lane_half, load_accumulator_words, load_tmem, store_operand, store_tmem, tmem_tile, warp_tile
 from .umma import (
     SWIZZLE_32B,
