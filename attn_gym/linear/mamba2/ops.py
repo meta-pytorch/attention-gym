@@ -9,10 +9,15 @@ from types import ModuleType
 import torch
 
 from attn_gym._backends.autotune import should_autotune
+from attn_gym.linear._delta_rule.validation import tracks_grad
 from attn_gym.linear.mamba2.validation import (
+    AUTO_INFERENCE_MIN_PAIRS,
+    BPROP128_DIMS,
+    has_dt_transform,
     resolve_warpdrive,
     validate_decode_aliasing,
     validate_state_cache_aliasing,
+    warpdrive_backward_fits,
     warpdrive_chunk_rejection,
 )
 
@@ -22,16 +27,18 @@ _INPUT_ARGS = (
 )
 _TRANSFORM_ARGS = "bool dt_softplus, float dt_min, float dt_max"
 # ``autotune`` is resolved by the caller (``should_autotune``); the paged and recurrent scans
-# never tune, so their schemas omit it. The last output is the gate-backward residual (pre-gate
-# output); empty unless stored.
+# never tune, so their schemas omit it. The last two chunk outputs are backward tapes:
+# the FP32 pre-gate output and transformed dt, empty when not needed. dt_eff is flat so its
+# metadata is independent of the backend: warpdrive writes head-major, Triton token-major.
+_CHUNK_FWD_ARGS = (
+    f"{_INPUT_ARGS}, {_TRANSFORM_ARGS}, bool training, bool scan_grads, bool autotune, str backend"
+)
 torch.library.define(
-    "attn_gym::mamba2_chunk_fwd",
-    f"({_INPUT_ARGS}, {_TRANSFORM_ARGS}, bool store_pre_gate, bool autotune) -> (Tensor, Tensor)",
+    "attn_gym::mamba2_chunk_fwd", f"({_CHUNK_FWD_ARGS}) -> (Tensor, Tensor, Tensor)"
 )
 torch.library.define(
     "attn_gym::mamba2_chunk_fwd_with_state",
-    f"({_INPUT_ARGS}, {_TRANSFORM_ARGS}, bool store_pre_gate, bool autotune) -> "
-    "(Tensor, Tensor, Tensor)",
+    f"({_CHUNK_FWD_ARGS}) -> (Tensor, Tensor, Tensor, Tensor)",
 )
 torch.library.define(
     "attn_gym::mamba2_recurrent_fwd",
@@ -57,11 +64,14 @@ torch.library.define(
     "attn_gym::mamba2_decode",
     f"({_PAGED_ARGS}, {_TRANSFORM_ARGS}, Tensor(b!) out) -> ()",
 )
-# Gradients of absent optional inputs are empty tensors, keeping the output arity fixed.
+# Gradients of absent optional inputs are empty tensors, keeping the output arity fixed, as are
+# the scan inputs' (x, dt, A, B, C, dt_bias, initial_state) without ``scan_grads``: D and z
+# alone need only the gate epilogue (``SCAN_INPUTS``).
 torch.library.define(
     "attn_gym::mamba2_chunk_bwd",
-    f"({_INPUT_ARGS}, Tensor? pre_gate, Tensor d_output, Tensor? d_final_state, "
-    f"{_TRANSFORM_ARGS}, bool autotune) -> "
+    f"({_INPUT_ARGS}, Tensor? pre_gate, Tensor dt_eff, Tensor d_output, Tensor? d_final_state, "
+    f"{_TRANSFORM_ARGS}, bool scan_grads, bool need_dinitial, bool autotune, str backend, "
+    "bool bwd_range_safe, bool bwd_fp32_partials, bool bwd_direct_gate_grad) -> "
     "(Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor)",
 )
 
@@ -79,28 +89,123 @@ def _warpdrive_module(name: str) -> ModuleType:
     return importlib.import_module(f"attn_gym.linear.mamba2.impl.{name}")
 
 
-def _chunk_fwd_outputs(*args, output_final_state: bool) -> tuple[torch.Tensor, ...]:
-    *inputs, store_pre_gate, autotune = args
-    output, final_state, pre_gate = _triton_module("chunk_fwd").mamba2_chunk_fwd(
+def _chunk_runs_warpdrive(
+    backend: str,
+    x: torch.Tensor,
+    B: torch.Tensor,
+    cu_seqlens: torch.Tensor | None,
+    *,
+    training: bool,
+) -> bool:
+    """Select on real tensors; see NOTE [Mamba2 backend selection]."""
+    if training and (x.shape[-1], B.shape[-1]) != BPROP128_DIMS:
+        if backend == "warpdrive":
+            raise ValueError("the warpdrive Mamba2 backward serves P=64, N=128")
+        if backend == "auto":
+            return False
+    if backend == "auto" and not training:
+        sequences = x.shape[0] if cu_seqlens is None else cu_seqlens.shape[0] - 1
+        if sequences * x.shape[2] < AUTO_INFERENCE_MIN_PAIRS:
+            return False
+    if not resolve_warpdrive(backend, x, lambda: warpdrive_chunk_rejection(x, B, cu_seqlens)):
+        return False
+    if training and not warpdrive_backward_fits(x, B, cu_seqlens):
+        if backend == "warpdrive":
+            raise NotImplementedError("the warpdrive Mamba2 backward serves int32 extents")
+        return False
+    return True
+
+
+def chunk_fwd_triton(*args, output_final_state: bool) -> tuple[torch.Tensor, ...]:
+    *inputs, training, scan_grads, autotune = args
+    output, final_state, pre_gate, dt_eff = _triton_module("chunk_fwd").mamba2_chunk_fwd(
         *inputs,
         autotune=autotune,
         output_final_state=output_final_state,
-        store_pre_gate=store_pre_gate,
+        training=training,
+        scan_grads=scan_grads,
     )
-    pre_gate = output.new_empty(0) if pre_gate is None else pre_gate
-    return (output, pre_gate) if final_state is None else (output, final_state, pre_gate)
+    if final_state is None:
+        return output, pre_gate, dt_eff
+    return output, final_state, pre_gate, dt_eff
 
 
-def _chunk_fwd_cuda(*args) -> tuple[torch.Tensor, torch.Tensor]:
+def chunk_fwd_warpdrive(*args, output_final_state: bool) -> tuple[torch.Tensor, ...]:
+    module = _warpdrive_module("warpdrive_train")
+    return module.chunk_fwd(*args, output_final_state=output_final_state)
+
+
+def _check_training_flags(training: bool, scan_grads: bool) -> None:
+    if scan_grads and not training:
+        raise ValueError("scan gradients require a training forward")
+
+
+def _chunk_fwd_outputs(*args, output_final_state: bool) -> tuple[torch.Tensor, ...]:
+    *inputs, training, scan_grads, autotune, backend = args
+    _check_training_flags(training, scan_grads)
+    warpdrive = _chunk_runs_warpdrive(backend, inputs[0], inputs[3], inputs[9], training=training)
+    launch = chunk_fwd_warpdrive if warpdrive else chunk_fwd_triton
+    return launch(*inputs, training, scan_grads, autotune, output_final_state=output_final_state)
+
+
+def _chunk_fwd_cuda(*args) -> tuple[torch.Tensor, ...]:
     return _chunk_fwd_outputs(*args, output_final_state=False)
 
 
-def _chunk_fwd_with_state_cuda(*args) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+def _chunk_fwd_with_state_cuda(*args) -> tuple[torch.Tensor, ...]:
     return _chunk_fwd_outputs(*args, output_final_state=True)
 
 
-def _chunk_bwd_cuda(*args) -> tuple[torch.Tensor, ...]:
-    return _triton_module("chunk_bwd").mamba2_chunk_bwd(*args)
+# Positions of the scan inputs (x, dt, A, B, C, initial_state, dt_bias) among the chunk ops'
+# inputs; their gradients take the same positions among ``mamba2_chunk_bwd``'s outputs, where
+# dt_bias's comes before initial_state's.
+SCAN_INPUTS = (0, 1, 2, 3, 4, 7, 8)
+
+
+def chunk_bwd_triton(*args) -> tuple[torch.Tensor, ...]:
+    *inputs, scan_grads, need_dinitial, autotune = args
+    grads = _triton_module("chunk_bwd").mamba2_chunk_bwd(*inputs, need_dinitial, autotune)
+    if scan_grads:
+        return grads
+    # The fused kernels compute the scan gradients with dD; the schema returns them empty, in
+    # x's dtype like every omitted gradient (``_chunk_bwd_fake``).
+    x = inputs[0]
+    return tuple(x.new_empty(0) if i in SCAN_INPUTS else g for i, g in enumerate(grads))
+
+
+def chunk_bwd_warpdrive(*args) -> tuple[torch.Tensor, ...]:
+    return _warpdrive_module("warpdrive_train").chunk_bwd(*args)
+
+
+def _chunk_bwd_cuda(
+    x, dt, A, B, C, D, z, initial_state, dt_bias, cu_seqlens, pre_gate, dt_eff, d_output,
+    d_final_state, dt_softplus, dt_min, dt_max, scan_grads, need_dinitial, autotune, backend,
+    bwd_range_safe, bwd_fp32_partials, bwd_direct_gate_grad,
+) -> tuple[torch.Tensor, ...]:  # fmt: skip
+    if z is not None and (
+        pre_gate is None
+        or pre_gate.shape != x.shape
+        or pre_gate.dtype != torch.float32
+        or pre_gate.device != x.device
+    ):
+        raise ValueError("mamba2_chunk_bwd requires the FP32 pre-gate output with z")
+    store_steps = scan_grads and has_dt_transform(dt_bias, dt_softplus, dt_min, dt_max)
+    size = dt.numel() if store_steps else 0
+    if (
+        dt_eff.shape != (size,)
+        or dt_eff.dtype != torch.float32
+        or not dt_eff.is_contiguous()
+        or dt_eff.device != x.device
+    ):
+        raise ValueError(f"mamba2_chunk_bwd requires a compact FP32 step tape of length {size}")
+    common = (
+        x, dt, A, B, C, D, z, initial_state, dt_bias, cu_seqlens, pre_gate, dt_eff, d_output,
+        d_final_state, dt_softplus, dt_min, dt_max, scan_grads, need_dinitial, autotune,
+    )  # fmt: skip
+    if _chunk_runs_warpdrive(backend, x, B, cu_seqlens, training=True):
+        precision = (bwd_range_safe, bwd_fp32_partials, bwd_direct_gate_grad)
+        return chunk_bwd_warpdrive(*common, *precision)
+    return chunk_bwd_triton(*common)
 
 
 def _recurrent_fwd_cuda(*args) -> tuple[torch.Tensor, torch.Tensor]:
@@ -256,38 +361,27 @@ def _chunk_fwd_fake(
     dt_softplus: bool,
     dt_min: float,
     dt_max: float,
-    store_pre_gate: bool,
+    training: bool,
+    scan_grads: bool,
     autotune: bool,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    return x.new_empty(x.shape), _pre_gate_fake(x, z, store_pre_gate)
-
-
-def _pre_gate_fake(x: torch.Tensor, z: torch.Tensor | None, store: bool) -> torch.Tensor:
-    if store and z is not None:
-        return x.new_empty(x.shape, dtype=torch.float32)
-    return x.new_empty(0)
+    backend: str,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    _check_training_flags(training, scan_grads)
+    pre_gate = (
+        x.new_empty(x.shape, dtype=torch.float32) if training and z is not None else x.new_empty(0)
+    )
+    store_steps = scan_grads and has_dt_transform(dt_bias, dt_softplus, dt_min, dt_max)
+    dt_eff = x.new_empty(dt.numel() if store_steps else 0, dtype=torch.float32)
+    return x.new_empty(x.shape), pre_gate, dt_eff
 
 
 @torch.library.register_fake("attn_gym::mamba2_chunk_fwd_with_state")
 def _chunk_fwd_with_state_fake(
-    x: torch.Tensor,
-    dt: torch.Tensor,
-    A: torch.Tensor,
-    B: torch.Tensor,
-    C: torch.Tensor,
-    D: torch.Tensor | None,
-    z: torch.Tensor | None,
-    initial_state: torch.Tensor | None,
-    dt_bias: torch.Tensor | None,
-    cu_seqlens: torch.Tensor | None,
-    dt_softplus: bool,
-    dt_min: float,
-    dt_max: float,
-    store_pre_gate: bool,
-    autotune: bool,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    final_state = _final_state_fake(x, B, cu_seqlens)
-    return x.new_empty(x.shape), final_state, _pre_gate_fake(x, z, store_pre_gate)
+    *args,
+) -> tuple[torch.Tensor, ...]:
+    output, pre_gate, dt_eff = _chunk_fwd_fake(*args)
+    x, B, cu_seqlens = args[0], args[3], args[9]
+    return output, _final_state_fake(x, B, cu_seqlens), pre_gate, dt_eff
 
 
 @torch.library.register_fake("attn_gym::mamba2_chunk_bwd")
@@ -303,20 +397,26 @@ def _chunk_bwd_fake(
     dt_bias: torch.Tensor | None,
     cu_seqlens: torch.Tensor | None,
     pre_gate: torch.Tensor | None,
+    dt_eff: torch.Tensor,
     d_output: torch.Tensor,
     d_final_state: torch.Tensor | None,
     dt_softplus: bool,
     dt_min: float,
     dt_max: float,
+    scan_grads: bool,
+    need_dinitial: bool,
     autotune: bool,
+    backend: str,
+    bwd_range_safe: bool,
+    bwd_fp32_partials: bool,
+    bwd_direct_gate_grad: bool,
 ) -> tuple[torch.Tensor, ...]:
-    empty = x.new_empty(0)
-    return (
-        *(tensor.new_empty(tensor.shape) for tensor in (x, dt, A, B, C)),
-        *(
-            empty if tensor is None else tensor.new_empty(tensor.shape)
-            for tensor in (D, z, dt_bias, initial_state)
-        ),
+    grads = (x, dt, A, B, C, D, z, dt_bias, initial_state if need_dinitial else None)
+    return tuple(
+        x.new_empty(0)
+        if tensor is None or (i in SCAN_INPUTS and not scan_grads)
+        else tensor.new_empty(tensor.shape)
+        for i, tensor in enumerate(grads)
     )
 
 
@@ -326,7 +426,8 @@ chunk_bwd_op = torch.ops.attn_gym.mamba2_chunk_bwd.default
 
 
 class ChunkMamba2(torch.autograd.Function):
-    """First-order autograd over the fused forward and backward operators."""
+    """First-order autograd over the chunk scan's forward and backward operators, which run
+    the backend ``backend`` selects (``_chunk_runs_warpdrive``) in both phases."""
 
     @staticmethod
     def forward(
@@ -345,52 +446,58 @@ class ChunkMamba2(torch.autograd.Function):
         dt_min,
         dt_max,
         output_final_state,
-        store_pre_gate,
+        training,
         autotune,
+        backend,
+        bwd_precision,
     ):
         args = (x, dt, A, B, C, D, z, initial_state, dt_bias, cu_seqlens)
         transform = (dt_softplus, dt_min, dt_max)
         ctx.transform = transform
         ctx.autotune = autotune
+        ctx.backend = backend
+        ctx.bwd_precision = bwd_precision
         ctx.set_materialize_grads(False)
+        ctx.scan_grads = training and any(ctx.needs_input_grad[i] for i in SCAN_INPUTS)
+        options = (training, ctx.scan_grads, autotune, backend)
         if output_final_state:
-            output, final_state, pre_gate = chunk_fwd_with_state_op(
-                *args, *transform, store_pre_gate, autotune
+            output, final_state, pre_gate, dt_eff = chunk_fwd_with_state_op(
+                *args, *transform, *options
             )
             outputs = (output, final_state)
         else:
-            output, pre_gate = chunk_fwd_op(*args, *transform, store_pre_gate, autotune)
+            output, pre_gate, dt_eff = chunk_fwd_op(*args, *transform, *options)
             outputs = output
-        ctx.save_for_backward(*args, pre_gate if store_pre_gate else None)
+        ctx.save_for_backward(*args, pre_gate if z is not None else None, dt_eff)
         return outputs
 
     @staticmethod
     @torch.autograd.function.once_differentiable
     def backward(ctx, d_output, d_final_state=None):
-        *args, pre_gate = ctx.saved_tensors
-        x, D, z, initial_state, dt_bias = args[0], *args[5:9]
+        *args, pre_gate, dt_eff = ctx.saved_tensors
+        x = args[0]
         if d_output is None:
             d_output = torch.zeros_like(x)
         dx, ddt, dA, dB, dC, dD, dz, ddt_bias, d_initial_state = chunk_bwd_op(
             *args,
             pre_gate,
+            dt_eff,
             d_output,
             d_final_state,
             *ctx.transform,
+            ctx.scan_grads,
+            ctx.needs_input_grad[7],  # Keep a detached seed as a scan input, not an output.
             # The mode can change between an eager forward and its backward.
             should_autotune(ctx.autotune),
+            ctx.backend,
+            *ctx.bwd_precision,
         )
+        grads = (dx, ddt, dA, dB, dC, dD, dz, ddt_bias, d_initial_state)
+        # Inputs in forward order; the op returns dt_bias's gradient before initial_state's.
+        by_input = (*grads[:7], grads[8], grads[7])
         return (
-            dx,
-            ddt,
-            dA,
-            dB,
-            dC,
-            None if D is None else dD,
-            None if z is None else dz,
-            None if initial_state is None else d_initial_state,
-            None if dt_bias is None else ddt_bias,
-            *(None,) * 7,
+            *(g if ctx.needs_input_grad[i] else None for i, g in enumerate(by_input)),
+            *(None,) * 9,
         )
 
 
@@ -410,19 +517,15 @@ def chunk_forward(
     cu_seqlens: torch.Tensor | None,
     output_final_state: bool,
     autotune: bool,
+    backend: str,
+    bwd_precision: tuple[bool, bool, bool],
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Run the differentiable fused chunk scan on validated inputs.
+    """Run the differentiable chunk scan on validated inputs with ``kernel_options["backend"]``.
 
     ``autotune`` is the resolved forward request; the backward resolves it again.
     """
     dt_min, dt_max = dt_limit
     inputs = (x, dt, A, B, C, D, z, initial_state, dt_bias)
-    # The gate backward needs the pre-gate output; store it only when a backward can follow.
-    store_pre_gate = (
-        z is not None
-        and torch.is_grad_enabled()
-        and any(tensor is not None and tensor.requires_grad for tensor in inputs)
-    )
     result = ChunkMamba2.apply(
         *inputs,
         cu_seqlens,
@@ -430,8 +533,10 @@ def chunk_forward(
         float(dt_min),
         float(dt_max),
         output_final_state,
-        store_pre_gate,
+        tracks_grad(inputs),
         autotune,
+        backend,
+        bwd_precision,
     )
     return result if output_final_state else (result, None)
 

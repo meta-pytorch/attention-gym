@@ -18,10 +18,8 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from attn_gym._backends import arch
 from attn_gym.linear import chunk_mamba2, paged_chunk_mamba2, recurrent_mamba2_decode
 from attn_gym.linear._delta_rule import validation as delta_validation
-from attn_gym.linear.mamba2 import api as mamba2_api
 from attn_gym.linear.mamba2 import ops as mamba2_ops
 from attn_gym.linear.mamba2 import validation as mamba2_validation
-from attn_gym.linear.mamba2.ops import chunk_fwd_paged_op
 from attn_gym.testing.kda import assert_relative_rms_within, cumulative_sequence_offsets
 from attn_gym.testing.mamba2 import make_mamba2_inputs, runs_warpdrive
 
@@ -35,6 +33,7 @@ LAUNCHERS = {
     "chunk_fwd_paged_triton": "fused",
     "chunk_fwd_paged_warpdrive": "warpdrive",
 }
+CHUNK_LAUNCHERS = {"chunk_fwd_triton": "fused", "chunk_fwd_warpdrive": "warpdrive"}
 
 
 @pytest.fixture
@@ -49,11 +48,23 @@ def dispatched(monkeypatch):
 
         monkeypatch.setattr(mamba2_ops, name, probe)
 
-    def chunk_probe(*_args, **_kwargs):
-        calls.append("fused")
-        return None, None
+    for name, backend in CHUNK_LAUNCHERS.items():
 
-    monkeypatch.setattr(mamba2_api, "fused_chunk_forward", chunk_probe)
+        def chunk_probe(x, *_args, output_final_state, backend=backend):
+            calls.append(backend)
+            residuals = (
+                x.new_empty(0),
+                x.new_empty(x.numel() // x.shape[-1], dtype=torch.float32),
+            )
+            final = (x.new_empty(0),) if output_final_state else ()
+            return torch.empty_like(x), *final, *residuals
+
+        def backward_probe(x, *_args, backend=backend):
+            calls.append(backend)
+            return (torch.zeros_like(x), *(x.new_empty(0) for _ in range(8)))
+
+        monkeypatch.setattr(mamba2_ops, name, chunk_probe)
+        monkeypatch.setattr(mamba2_ops, name.replace("fwd", "bwd"), backward_probe)
     return calls
 
 
@@ -76,8 +87,14 @@ def _paged(kernel_options=None, *, head_dim=64, state_dim=64):
         )
 
 
-def _chunk(kernel_options=None):
-    chunk_mamba2(**make_mamba2_inputs(1, 20), kernel_options=kernel_options)
+def _chunk(kernel_options=None, *, head_dim=64, state_dim=64, training=False, heads=4):
+    inputs = make_mamba2_inputs(1, 20, heads=heads, head_dim=head_dim, state_dim=state_dim)
+    # No gate: a training forward cannot infer its backend from a pre-gate residual.
+    inputs.pop("z")
+    inputs["x"].requires_grad_(training)
+    output, _ = chunk_mamba2(**inputs, kernel_options=kernel_options)
+    if training:
+        output.sum().backward()
 
 
 # Shapes Triton serves and warpdrive does not, with the explicit request's error.
@@ -85,6 +102,7 @@ UNSERVED = {
     "paged N=32": (partial(_paged, state_dim=32), "P and N in"),
     "paged P=32": (partial(_paged, head_dim=32), "P and N in"),
     "paged P=256": (partial(_paged, head_dim=256), "P and N in"),
+    "chunk P=32": (partial(_chunk, head_dim=32), "P and N in"),
 }
 
 
@@ -99,13 +117,16 @@ def test_default_runs_warpdrive_on_sm100_family(monkeypatch, dispatched, capabil
 def test_default_runs_triton_off_sm100_family(monkeypatch, dispatched, capability):
     _simulate(monkeypatch, capability)
     _paged()
-    assert dispatched == ["fused"]
+    _chunk(state_dim=128)
+    _chunk(state_dim=128, training=True)
+    assert dispatched == ["fused"] * 4
 
 
 def test_default_runs_triton_without_cutedsl(monkeypatch, dispatched):
     _simulate(monkeypatch, (10, 0), cutedsl=False)
     _paged()
-    assert dispatched == ["fused"]
+    _chunk(state_dim=128, training=True)
+    assert dispatched == ["fused"] * 3
 
 
 def test_default_runs_triton_on_rubin_without_a_cutedsl_that_targets_it(monkeypatch, dispatched):
@@ -193,6 +214,19 @@ def test_prefill_work_table_capacity(monkeypatch, sequences, served):
             mamba2_validation.resolve_warpdrive("warpdrive", x, lambda: reject)
 
 
+@pytest.mark.parametrize("tokens,served", [(2**30 - 1, True), (2**30, False)])
+def test_prefill_requires_int32_packed_token_offsets(monkeypatch, tokens, served):
+    _simulate(monkeypatch, (10, 0))
+    scalar = torch.empty(1, device="cuda", dtype=torch.bfloat16)
+    x = scalar.expand(2, tokens, 1, 64)
+    b = scalar.expand(2, tokens, 1, 128)
+    reject = mamba2_validation.warpdrive_chunk_rejection(x, b, None)
+    assert mamba2_validation.resolve_warpdrive("auto", x, lambda: reject) == served
+    if not served:
+        with pytest.raises(ValueError, match="int32 packed token offsets"):
+            mamba2_validation.resolve_warpdrive("warpdrive", x, lambda: reject)
+
+
 @pytest.fixture
 def selection_outside_tracing(monkeypatch):
     """Fail if tracing queries the GPU or the CuTeDSL version, or checks warpdrive's limits."""
@@ -268,15 +302,106 @@ def test_explicit_warpdrive_without_cutedsl_raises(monkeypatch, dispatched):
     assert dispatched == []
 
 
-@pytest.mark.parametrize("capability", BLACKWELL)
-def test_chunk_stays_on_triton_until_warpdrive_has_a_backward(monkeypatch, dispatched, capability):
+@pytest.mark.parametrize("dims", [(64, 128), (64, 64), (128, 64), (128, 128)])
+def test_chunk_selects_same_training_backend_in_both_phases(monkeypatch, dispatched, dims):
+    # The SM100-family members select alike (test_default_runs_warpdrive_on_sm100_family).
+    _simulate(monkeypatch, (10, 0))
+    options = {"head_dim": dims[0], "state_dim": dims[1]}
+    _paged(**options)
+    _chunk(**options, heads=64)
+    assert dispatched == ["warpdrive", "warpdrive"]
+    for backend in ("auto", "warpdrive", "fused"):
+        dispatched.clear()
+        if dims != (64, 128) and backend == "warpdrive":
+            with pytest.raises(
+                ValueError, match="the warpdrive Mamba2 backward serves P=64, N=128"
+            ):
+                _chunk({"backend": backend}, **options, training=True)
+            assert not dispatched
+        else:
+            _chunk({"backend": backend}, **options, training=True)
+            expected = "warpdrive" if dims == (64, 128) and backend != "fused" else "fused"
+            assert dispatched == [expected, expected]
+
+
+def test_training_dims_match_the_128_token_kernels():
+    pytest.importorskip("cutlass.cute")
+    from attn_gym.linear._delta_rule.warpdrive import mamba2_chunk128
+
+    assert (mamba2_chunk128.P, mamba2_chunk128.N) == mamba2_validation.BPROP128_DIMS
+    assert mamba2_chunk128.TRAIN_B_T == mamba2_validation.BPROP_CHUNK_TOKENS
+
+
+# (batch, heads, packed lengths): (sequence, head) pairs count empty packed sequences.
+INFERENCE_PAIRS = {
+    "1x63": (1, 63, None, "fused"),
+    "1x64": (1, 64, None, "warpdrive"),
+    "2x32": (2, 32, None, "warpdrive"),
+    "15-packed x4": (1, 4, [5, 0] * 7 + [6], "fused"),
+    "16-packed x4": (1, 4, [5, 0] * 8, "warpdrive"),
+}
+
+
+@pytest.mark.parametrize("case", INFERENCE_PAIRS)
+@pytest.mark.parametrize("dims", [(64, 128), (64, 64), (128, 128)])
+def test_auto_chunk_inference_needs_enough_pairs(monkeypatch, dispatched, case, dims):
+    """Without gradients "auto" keeps chunk scans with fewer than 64 (sequence, head) pairs on
+    Triton, which splits long sequences into parallel segments; explicit warpdrive and training
+    are unaffected."""
+    _simulate(monkeypatch, (10, 0))
+    batch, heads, lengths, expected = INFERENCE_PAIRS[case]
+    tokens = 20 if lengths is None else sum(lengths)
+    inputs = make_mamba2_inputs(
+        batch, tokens, heads=heads, groups=1, head_dim=dims[0], state_dim=dims[1]
+    )
+    inputs.pop("z")
+    cu = None if lengths is None else cumulative_sequence_offsets(lengths)
+    for options, want in ((None, expected), ({"backend": "warpdrive"}, "warpdrive")):
+        dispatched.clear()
+        with torch.no_grad():
+            chunk_mamba2(**inputs, cu_seqlens=cu, kernel_options=options)
+        assert dispatched == [want]
+    if dims == mamba2_validation.BPROP128_DIMS:
+        dispatched.clear()
+        inputs["x"].requires_grad_()
+        output, _ = chunk_mamba2(**inputs, cu_seqlens=cu)
+        output.sum().backward()
+        assert dispatched == ["warpdrive", "warpdrive"]
+
+
+def test_compiled_auto_chunk_traces_once_across_the_pair_threshold(selection_outside_tracing):
+    """15 and 16 packed sequences x 4 heads sit on either side of the inference threshold; one
+    fullgraph serves both, since the op selects its backend at launch."""
+
+    def call(sequences):
+        def build():
+            x = torch.empty(1, 64, 4, 64, device="cuda", dtype=torch.bfloat16)
+            B = torch.empty(1, 64, 1, 128, device="cuda", dtype=torch.bfloat16)
+            args = (x, torch.empty(1, 64, 4, device="cuda"), torch.empty(4, device="cuda"), B, B)
+            cu_seqlens = torch.empty(sequences + 1, device="cuda", dtype=torch.int32)
+            return args, {"cu_seqlens": cu_seqlens}
+
+        return build
+
+    assert _fake_compile(chunk_mamba2, [call(15), call(16)]) == 1
+
+
+def test_training_falls_back_when_backward_extents_do_not_fit(monkeypatch, dispatched):
+    _simulate(monkeypatch, (10, 0))
+    monkeypatch.setattr(mamba2_ops, "warpdrive_backward_fits", lambda *_args: False)
+    _chunk(state_dim=128, training=True)
+    assert dispatched == ["fused", "fused"]
+    with pytest.raises(NotImplementedError, match="int32"):
+        _chunk({"backend": "warpdrive"}, state_dim=128, training=True)
+    assert dispatched == ["fused", "fused"]
+
+
+@pytest.mark.parametrize("capability", OTHER_GPUS)
+def test_explicit_chunk_warpdrive_rejects_other_gpus(monkeypatch, dispatched, capability):
     _simulate(monkeypatch, capability)
-    _chunk()
-    _chunk({"backend": "fused"})
-    assert dispatched == ["fused", "fused"]
-    with pytest.raises(NotImplementedError, match="no warpdrive backward"):
+    with pytest.raises(ValueError, match="SM100"):
         _chunk({"backend": "warpdrive"})
-    assert dispatched == ["fused", "fused"]
+    assert dispatched == []
 
 
 needs_warpdrive = pytest.mark.skipif(
@@ -394,29 +519,58 @@ def test_dt_limit_keeps_nan_step_sizes(backend):
     assert pool[2].eq(1).all()
 
 
-@needs_warpdrive
+@pytest.mark.parametrize("backend", ["fused", pytest.param("warpdrive", marks=needs_warpdrive)])
+@pytest.mark.parametrize("state_dim", [128, 64], ids=["P64-N128", "P64-N64"])
 @pytest.mark.parametrize("permuted", [False, True], ids=["compact", "permuted"])
-def test_paged_prefill_passes_opcheck_on_warpdrive(permuted):
-    # Output rows past the terminal offset are unspecified, so the capacity has none.
-    inputs, pool, routing = _serving_inputs(64, torch.bfloat16, capacity_pad=0)
-    if permuted:
-        inputs = {
-            name: value.transpose(1, 2).contiguous().transpose(1, 2) if value.ndim == 4 else value
-            for name, value in inputs.items()
-        }
-        assert not inputs["x"].is_contiguous()
+def test_chunk_ops_pass_opcheck(backend, state_dim, permuted):
+    # Both backends share the same schema and fake for training and inference. Leave no
+    # capacity slack: AOT opcheck compares every output, including unspecified tail rows.
+    lengths = (1, 0, 29, 70)
+    inputs = make_mamba2_inputs(1, sum(lengths), state_dim=state_dim)
+    x = inputs["x"]
+    inputs["D"] = torch.randn(*x.shape[2:], device=x.device)
+    pool = torch.randn(len(lengths) + 1, *x.shape[2:], state_dim, device=x.device)
+    initial = pool[1:].clone()
+    dy, ds = torch.randn_like(x), torch.randn_like(initial)
+
+    def layout(t):
+        if not permuted or t.ndim < 2:
+            return t
+        axis = 1 if t.ndim >= 3 else 0
+        result = t.movedim(axis, -1).contiguous().movedim(-1, axis)
+        assert result.stride(axis) == 1 and not result.is_contiguous()
+        return result
+
+    tokens = tuple(layout(inputs[k]) for k in ("x", "dt", "A", "B", "C", "D", "z"))
+    cu = cumulative_sequence_offsets(lengths)
     transform = (True, 0.0, float("inf"))
-    names = ("x", "dt", "A", "B", "C", "D", "z")
-    paged = (
-        *(inputs[name] for name in names),
-        pool.clone(),
-        routing["state_indices"],
-        routing["has_initial_state"],
-        inputs["dt_bias"],
-        cumulative_sequence_offsets(LENGTHS),
-        *transform,
+    indices = torch.tensor([3, 2, 0, 1], device=x.device, dtype=torch.int32)
+    resume = torch.tensor([True, True, True, False], device=x.device)
+    # The mutable pool must be contiguous within slots, and the route vector must be compact.
+    torch.library.opcheck(
+        mamba2_ops.chunk_fwd_paged_op,
+        (*tokens, pool, indices, resume, inputs["dt_bias"], cu, *transform, backend),
     )
-    torch.library.opcheck(chunk_fwd_paged_op, (*paged, "warpdrive"))
+    args = (*tokens, layout(initial), inputs["dt_bias"], cu)
+    forward_ops = (mamba2_ops.chunk_fwd_op, mamba2_ops.chunk_fwd_with_state_op)
+    for op in forward_ops:
+        torch.library.opcheck(op, (*args, *transform, False, False, False, backend))
+    if backend == "warpdrive" and state_dim != 128:
+        return  # Warpdrive serves inference but not training at P=64, N=64.
+    for op in forward_ops:
+        for scan_grads in (False, True):
+            torch.library.opcheck(op, (*args, *transform, True, scan_grads, False, backend))
+    for scan_grads, need_dinitial in ((True, True), (True, False), (False, False)):
+        _, pre_gate, steps = mamba2_ops.chunk_fwd_op(
+            *args, *transform, True, scan_grads, False, backend
+        )
+        bwd_args = (
+            *args, layout(pre_gate), steps, layout(dy), layout(ds), *transform,
+            scan_grads, need_dinitial, False, backend, True, True, True,
+        )  # fmt: skip
+        torch.library.opcheck(mamba2_ops.chunk_bwd_op, bwd_args)
+        dinitial = mamba2_ops.chunk_bwd_op(*bwd_args)[-1]
+        assert dinitial.shape == (initial.shape if need_dinitial else (0,))
 
 
 def _prefill(lengths, prefill, *, capacity_pad=3):

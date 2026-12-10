@@ -1,4 +1,5 @@
 import math
+from functools import partial
 
 import pytest
 import torch
@@ -6,7 +7,8 @@ import torch.nn.functional as F
 from torch._dynamo.testing import CompileCounterWithBackend
 
 from attn_gym._backends import tune as tune_module
-from attn_gym.linear import chunk_mamba2, paged_chunk_mamba2
+from attn_gym.linear import chunk_mamba2 as public_chunk_mamba2
+from attn_gym.linear import paged_chunk_mamba2
 from attn_gym.linear.mamba2.ops import chunk_bwd_op, chunk_fwd_op, chunk_fwd_with_state_op
 from attn_gym.linear.mamba2.reference import chunk_forward
 from attn_gym.testing.kda import cumulative_sequence_offsets
@@ -18,6 +20,7 @@ from attn_gym.testing.mamba2 import (
 )
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+chunk_mamba2 = partial(public_chunk_mamba2, kernel_options={"backend": "fused"})
 
 
 def assert_close_to_reference(actual, expected, tolerance):
@@ -87,7 +90,9 @@ def test_fp16_score_tile_exceeds_fp16_range(target):
                     kernel_options={"backend": "fused"},
                 )
         else:
-            output, _ = chunk_mamba2(x, dt, A, B, C, kernel_options={"autotune": False})
+            output, _ = chunk_mamba2(
+                x, dt, A, B, C, kernel_options={"backend": "fused", "autotune": False}
+            )
         if target in ("output", "paged_output"):
             torch.testing.assert_close(output.double(), reference, rtol=0, atol=0)
         else:
@@ -156,14 +161,16 @@ def reference_gradients(inputs, cotangents, kwargs):
     return dict(zip(names, gradients[:-1])) | {"A": gradients[-1].sum((0, 1))}, gradients[-1]
 
 
-def assert_gradients_match_reference(inputs, tolerance=GRADIENT_TOLERANCE, **kwargs):
+def assert_gradients_match_reference(
+    inputs, tolerance=GRADIENT_TOLERANCE, *, op=chunk_mamba2, compare_op=None, **kwargs
+):
     """Backpropagate random output and final-state cotangents through both implementations.
 
     ``dA`` and ``ddt_bias`` sum per-token terms that cancel, so their error is measured against
     the summed term magnitudes instead of the result.
     """
     leaves = {name: tensor.detach().clone().requires_grad_() for name, tensor in inputs.items()}
-    output, state = chunk_mamba2(**leaves, impl="fused", **kwargs)
+    output, state = op(**leaves, **kwargs)
     generator = torch.Generator(device="cuda").manual_seed(1)
     cotangents = [torch.randn(output.shape, generator=generator, device="cuda").to(output.dtype)]
     if (cu_seqlens := kwargs.get("cu_seqlens")) is not None:
@@ -171,24 +178,31 @@ def assert_gradients_match_reference(inputs, tolerance=GRADIENT_TOLERANCE, **kwa
         cotangents[0][:, cu_seqlens[-1] :] = 0
     if state is not None:
         cotangents.append(torch.randn(state.shape, generator=generator, device="cuda"))
-    actual = torch.autograd.grad(
-        [output, state][: len(cotangents)], list(leaves.values()), cotangents
-    )
-    actual = dict(zip(leaves, actual))
+
+    def gradients(outputs):
+        grads = torch.autograd.grad(outputs[: len(cotangents)], tuple(leaves.values()), cotangents)
+        return dict(zip(leaves, grads, strict=True))
+
+    actual = gradients((output, state))
     expected, dA_terms = reference_gradients(inputs, cotangents, kwargs)
     term_scales = {"A": dA_terms.abs().sum((0, 1)), "dt_bias": expected["dt"].abs().sum((0, 1))}
 
+    comparisons = [("FP64", expected, tolerance)]
+    if compare_op is not None:
+        # Both low-precision backends have their own FP64 error budget.
+        comparisons.append(("backend", gradients(compare_op(**leaves, **kwargs)), 2 * tolerance))
     failures = []
-    for name, actual_grad in actual.items():
-        assert actual_grad.dtype == inputs[name].dtype, name
-        try:
-            if name in term_scales:
-                error = (actual_grad.double() - expected[name]).abs() / term_scales[name]
-                assert error.max() < tolerance, f"term-relative error {error.max():.3e}"
-            else:
-                assert_close_to_reference(actual_grad, expected[name], tolerance)
-        except AssertionError as error:
-            failures.append(f"d{name}: {error}")
+    for label, reference, limit in comparisons:
+        for name, actual_grad in actual.items():
+            assert actual_grad.dtype == inputs[name].dtype, name
+            try:
+                if name in term_scales:
+                    error = (actual_grad.double() - reference[name]).abs() / term_scales[name]
+                    assert error.max() < limit, f"term-relative error {error.max():.3e}"
+                else:
+                    assert_close_to_reference(actual_grad, reference[name], limit)
+            except AssertionError as error:
+                failures.append(f"d{name} vs {label}: {error}")
     assert not failures, "; ".join(failures)
     return actual
 
@@ -335,18 +349,36 @@ def test_fused_operator_registration(packed):
     autotune = False
     test_utils = ("test_schema", "test_faketensor", "test_aot_dispatch_dynamic")
     for op in (chunk_fwd_op, chunk_fwd_with_state_op):
-        for store_pre_gate in (False, True):
+        for training in (False, True):
             torch.library.opcheck(
-                op, (*args, *transform, store_pre_gate, autotune), test_utils=test_utils
+                op,
+                (*args, *transform, training, training, autotune, "fused"),
+                test_utils=test_utils,
             )
-    pre_gate = chunk_fwd_op(*args, *transform, True, autotune)[1]
     d_output = torch.randn_like(inputs["x"])
     d_final_state = torch.randn_like(initial_state)
-    torch.library.opcheck(
-        chunk_bwd_op,
-        (*args, pre_gate, d_output, d_final_state, *transform, autotune),
-        test_utils=test_utils,
-    )
+    # Without scan gradients the omitted ones are empty in x's dtype, as the fake returns them.
+    for scan_grads in (True, False):
+        _, pre_gate, steps = chunk_fwd_op(*args, *transform, True, scan_grads, autotune, "fused")
+        torch.library.opcheck(
+            chunk_bwd_op,
+            (
+                *args,
+                pre_gate,
+                steps,
+                d_output,
+                d_final_state,
+                *transform,
+                scan_grads,
+                scan_grads,
+                autotune,
+                "fused",
+                True,
+                True,
+                True,
+            ),
+            test_utils=test_utils,
+        )
 
 
 def test_fused_compiles_fullgraph():
@@ -422,7 +454,7 @@ def pinned_training_step(kernel_options):
         dt_softplus=True,
         cu_seqlens=cumulative_sequence_offsets(lengths),
         output_final_state=True,
-        kernel_options=kernel_options,
+        kernel_options={"backend": "fused", **(kernel_options or {})},
     )
     loss = output.float().square().sum() + state.sin().sum()
     return output, state, *torch.autograd.grad(loss, list(leaves.values()))

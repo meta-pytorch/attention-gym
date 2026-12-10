@@ -37,6 +37,7 @@ from triton.language.extra import libdevice
 from attn_gym._backends.triton.tune import TritonTuner
 from attn_gym._backends.triton.utils import LOG2_E, launch_addressed, offset_strides
 from attn_gym.linear._delta_rule.triton.paged_state import resolve_paged_state
+from attn_gym.linear.mamba2.validation import has_dt_limit, has_dt_transform
 
 CHUNK_SIZE = 64
 # Chunk-parallel kernels split a group's heads until they launch this many programs per SM.
@@ -508,14 +509,6 @@ def mamba2_dt_fwd_kernel(
     )
 
 
-def has_dt_limit(dt_min: float, dt_max: float) -> bool:
-    return (dt_min, dt_max) != (0.0, math.inf)
-
-
-def has_dt_transform(dt_bias, dt_softplus, dt_min, dt_max) -> bool:
-    return dt_bias is not None or dt_softplus or has_dt_limit(dt_min, dt_max)
-
-
 def transformed_dt(dt, dt_bias, dt_softplus, dt_min, dt_max) -> torch.Tensor:
     """FP32 ``clamp(softplus(dt + dt_bias), dt_min, dt_max)``, or ``dt`` itself with no transform.
 
@@ -818,13 +811,10 @@ def mamba2_chunk_fwd(
     dt_max: float,
     autotune: bool,
     output_final_state: bool,
-    store_pre_gate: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
-    """Return the output, the FP32 final state if requested, and the pre-gate output if stored.
-
-    The FP32 pre-gate output ``Yc + D X`` is the gate-backward residual; it is returned only
-    with a gate ``z`` and ``store_pre_gate``.
-    """
+    training: bool,
+    scan_grads: bool,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor]:
+    """Return output, optional final state and the pre-gate / transformed-step tapes."""
     batch, _, heads, head_dim = x.shape
     state_dim = B.shape[-1]
     num_states = batch if cu_seqlens is None else cu_seqlens.shape[0] - 1
@@ -877,7 +867,12 @@ def mamba2_chunk_fwd(
         mamba2_gate_fwd_kernel[(triton.cdiv(y.numel(), GATE_BLOCK),)](
             y if pre_gate is None else pre_gate, z, y, y.numel(), BLOCK=GATE_BLOCK
         )
-    return y, final_state, pre_gate if store_pre_gate else None
+    step_tape = (
+        dt.view(-1)
+        if scan_grads and has_dt_transform(dt_bias, dt_softplus, dt_min, dt_max)
+        else x.new_empty(0, dtype=torch.float32)
+    )
+    return y, final_state, pre_gate if training and z is not None else x.new_empty(0), step_tape
 
 
 def mamba2_paged_chunk_fwd(

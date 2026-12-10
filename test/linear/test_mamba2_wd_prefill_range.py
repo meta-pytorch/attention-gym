@@ -7,8 +7,7 @@ import re
 import pytest
 import torch
 
-from attn_gym.linear import paged_chunk_mamba2
-from attn_gym.linear.mamba2.impl.warpdrive import chunk_forward_warpdrive
+from attn_gym.linear import chunk_mamba2, paged_chunk_mamba2
 from attn_gym.testing.mamba2 import runs_warpdrive
 
 pytestmark = pytest.mark.skipif(not runs_warpdrive(), reason="requires CuTeDSL and SM100")
@@ -36,20 +35,21 @@ def test_zero_state_survives_chunk_growth_beyond_fp32(seed, dtype, step):
         dt = torch.zeros(x.shape[:3])
         dt[:, 127] = step
         args = (x, dt, -torch.ones(heads), b, c)
+        options = {"backend": "warpdrive"}
         tiny = seed == "zeros" and dtype == torch.bfloat16 and step == -96
         if seed == "paged":
             cache = torch.zeros(2, heads, 64, 128)
             y = paged_chunk_mamba2(
                 *args, state_cache=cache, state_indices=torch.ones(1, dtype=torch.int32),
-                kernel_options={"backend": "warpdrive"},
+                kernel_options=options,
             )  # fmt: skip
             final = cache[1:]
         else:
             initial = torch.zeros(1, heads, 64, 128) if seed == "zeros" else None
             if tiny:
                 initial[..., 1] = 2.0**-100
-            y, final = chunk_forward_warpdrive(
-                *args, initial_state=initial, output_final_state=True
+            y, final = chunk_mamba2(
+                *args, initial_state=initial, output_final_state=True, kernel_options=options
             )
     expected_y = torch.zeros_like(y)
     expected_y[:, 127:] = step
@@ -95,7 +95,9 @@ def test_decayed_write_survives_an_overflowing_step_product(dtype, log2_x, log2_
         dt = torch.zeros(x.shape[:3])
         dt[:, 0] = 2.0**log2_dt  # dt * A = -1
         dt[:, 1] = log2_decay * math.log(2) * 2.0**log2_dt
-        y, final = chunk_forward_warpdrive(x, dt, a, b, c, output_final_state=True)
+        y, final = chunk_mamba2(
+            x, dt, a, b, c, output_final_state=True, kernel_options={"backend": "warpdrive"}
+        )
     # FP64 recurrence on the FP32 step: the write at token 0 decays by token 1's gate only.
     decay = math.exp(dt[0, 1, 0].double().item() * a[0].double().item())
     write = 2.0 ** (log2_x + log2_dt) * decay
@@ -134,8 +136,9 @@ def test_zero_step_writes_zero_in_a_chunk_that_splits_its_weights(dtype):
         c[:, 64:, :, 0] = 1  # the next chunk reads the write through the carried state
         dt = torch.zeros(x.shape[:3])
         zero_step_beside_growth(dt, x, b, 0)
-        y, final = chunk_forward_warpdrive(
+        y, final = chunk_mamba2(
             x, dt, -torch.ones(2), b, c, output_final_state=True,
+            kernel_options={"backend": "warpdrive"},
         )  # fmt: skip
     assert not y.any()
     assert not final.any()
@@ -159,8 +162,9 @@ def test_fp16_write_beyond_fp16_reaches_a_representable_state():
         c[:, 64, :, 0] = 1
         dt = torch.zeros(x.shape[:3])
         dt[:, 0] = 300
-        y, final = chunk_forward_warpdrive(
+        y, final = chunk_mamba2(
             x, dt, torch.zeros(1), b, c, output_final_state=True,
+            kernel_options={"backend": "warpdrive"},
         )  # fmt: skip
     torch.testing.assert_close(final[..., 0], torch.full_like(final[..., 0], 75), rtol=0, atol=0)
     torch.testing.assert_close(y[:, 64], torch.full_like(y[:, 64], 75), rtol=0, atol=0)
@@ -199,7 +203,9 @@ def test_split_prefill_carries_extreme_writes_across_the_piece_boundary(case):
             expected = torch.full((heads, 64), 2.0**60 * decay, dtype=torch.float64, device="cuda")
             expected[:, 0] *= 2.0**70
         b[:, write, :, 0] = 1
-        y, final = chunk_forward_warpdrive(x, dt, a, b, c, output_final_state=True)
+        y, final = chunk_mamba2(
+            x, dt, a, b, c, output_final_state=True, kernel_options={"backend": "warpdrive"}
+        )
     eps = torch.finfo(x.dtype).eps
     torch.testing.assert_close(final[0, :, :, 0].double(), expected, rtol=eps, atol=0)
     torch.testing.assert_close(y[0, read].double(), expected, rtol=2 * eps, atol=0)

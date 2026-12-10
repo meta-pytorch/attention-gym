@@ -16,6 +16,16 @@ MISSING_CUTEDSL = "the warpdrive Mamba2 backend requires CUDA and attn-gym[linea
 # The warpdrive chunk forward addresses TMA descriptor slots with int32 offsets
 # (``ragged.slot_region``), which wrap near 700000 head tiles; this is the Triton kernels' bound.
 MAX_CHUNK_HEADS = 65535
+# Public selection stays torch-only: these match mamba2_chunk128.{P,N,TRAIN_B_T}.
+BPROP128_DIMS = (64, 128)
+BPROP_CHUNK_TOKENS = 128
+# Fewest (sequence, head) pairs, empty packed sequences included, for which "auto" runs a chunk
+# scan without gradients on warpdrive. Triton splits each long sequence into parallel segments,
+# while warpdrive walks it serially per pair (in at most two pieces): on GB200 Triton was up to
+# 4.1x faster from 2048 tokens per sequence with 8 or fewer pairs, and warpdrive 1.4-3.2x
+# faster with 64 or more ("Mamba2 backend selection" in docs/linear.md). Deliberately
+# conservative: short scans and some with 16 to 32 pairs measured faster on warpdrive too.
+AUTO_INFERENCE_MIN_PAIRS = 64
 
 
 def has_dt_limit(dt_min: float, dt_max: float) -> bool:
@@ -201,11 +211,30 @@ def warpdrive_chunk_rejection(
     return None
 
 
+def warpdrive_backward_fits(
+    x: torch.Tensor, B: torch.Tensor, cu_seqlens: torch.Tensor | None
+) -> bool:
+    """Check the largest int32-indexed buffers for P=64, N=128: per-head dB/dC partials and
+    the uncut checkpoint series. A split uses at most one piece per four chunks on average;
+    even including the extra checkpoint per piece, its series is smaller than the partials."""
+    batch, length, heads, p = x.shape
+    n = B.shape[-1]
+    tokens = batch * length
+    seqs = batch if cu_seqlens is None else cu_seqlens.shape[0] - 1
+    rows = tokens // BPROP_CHUNK_TOKENS + seqs
+    return max(tokens, rows * p) * heads * n < 2**31
+
+
 # NOTE [Mamba2 backend selection]
-# Paged prefill follows NOTE [Default chunk backend] but also requires warpdrive to support the
-# input shapes, dtypes and work-table size. Select inside the CUDA implementation so these
-# limits and the device queries never specialize a Dynamo graph. An explicit request never
-# switches backend. Chunk training and non-paged prefill still use Triton.
+# kernel_options["backend"] follows NOTE [Default chunk backend] with one difference: the
+# warpdrive Mamba2 kernels serve fewer shapes than Triton. Under "auto", paged prefill uses
+# warpdrive when it serves the call, and chunk_mamba2 without gradients also needs at least
+# AUTO_INFERENCE_MIN_PAIRS (sequence, head) pairs. Warpdrive training requires P=64, N=128
+# and int32 extents in both phases, even if only the gate or skip needs a gradient.
+# Selection runs inside the CUDA implementations: device queries and work-table limits do not
+# specialize a Dynamo graph. Forward and backward select using the same inputs and grad mode,
+# independent of whether a z gate is present. An explicit request never switches backend.
+# See "Mamba2 backend selection" in docs/linear.md.
 def resolve_warpdrive(
     backend: str, x: torch.Tensor, rejection: Callable[[], Rejection | None]
 ) -> bool:

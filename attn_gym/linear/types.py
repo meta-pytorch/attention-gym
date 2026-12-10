@@ -91,6 +91,24 @@ class BackendOptions(TuningOptions, total=False):
     See "Chunk backend selection" in ``docs/linear.md``."""
 
 
+class Mamba2Options(BackendOptions, total=False):
+    """``kernel_options`` of ``chunk_mamba2``: the backend options plus the warpdrive
+    128-token backward's precision flags (P=64, N=128).
+
+    The three ``bwd_*`` flags default to ``True``. Other shapes, backends and inference
+    validate but ignore them.
+    """
+
+    bwd_range_safe: bool
+    """Scale intermediate products to preserve exponent range."""
+
+    bwd_fp32_partials: bool
+    """Keep per-head dB/dC in FP32 until reduction over heads sharing a group."""
+
+    bwd_direct_gate_grad: bool
+    """Compute the gate gradient directly, avoiding row-dot cancellation and division by dt."""
+
+
 class SplitOptions(BackendOptions, total=False):
     """warpdrive plan options of chunk KDA and chunk GDN (``chunk_gdn``'s ``KernelOptions``).
 
@@ -174,6 +192,12 @@ BACKEND_OPTION_SPEC: KernelOptionSpec = {
     **TUNING_OPTION_SPEC,
     "backend": (("auto", "fused", "warpdrive"), "auto"),
 }
+MAMBA2_OPTION_SPEC: KernelOptionSpec = {
+    **BACKEND_OPTION_SPEC,
+    "bwd_range_safe": (bool, True),
+    "bwd_fp32_partials": (bool, True),
+    "bwd_direct_gate_grad": (bool, True),
+}
 SPLIT_OPTION_SPEC: KernelOptionSpec = {
     **BACKEND_OPTION_SPEC,
     "split_backward": (bool, False),
@@ -218,6 +242,7 @@ __all__ = [
     "GateTransform",
     "Impl",
     "KernelOptions",
+    "Mamba2Options",
     "RecurrentKernelOptions",
     "ReplayState",
     "SplitOptions",

@@ -31,7 +31,14 @@ from attn_gym.linear.mamba2.validation import (
     validate_mamba2_inputs,
     validate_recurrent_fused_inputs,
 )
-from attn_gym.linear.types import BACKEND_OPTION_SPEC, BackendOptions, Impl, resolve_impl
+from attn_gym.linear.types import (
+    BACKEND_OPTION_SPEC,
+    MAMBA2_OPTION_SPEC,
+    BackendOptions,
+    Impl,
+    Mamba2Options,
+    resolve_impl,
+)
 from attn_gym.types import validate_kernel_options
 
 Core = Callable[..., tuple[torch.Tensor, torch.Tensor | None]]
@@ -179,7 +186,7 @@ def chunk_mamba2(
     cu_seqlens: torch.Tensor | None = None,
     output_final_state: bool = False,
     impl: Impl | str = Impl.FUSED,
-    kernel_options: BackendOptions | Mapping[str, object] | None = None,
+    kernel_options: Mamba2Options | Mapping[str, object] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Apply the chunk-parallel Mamba2 SSD scan for training and prefill.
 
@@ -216,17 +223,21 @@ def chunk_mamba2(
             They start at zero, never decrease, and may end before ``T``; output beyond the
             terminal offset is unspecified.
         output_final_state: Return the final state with the output.
-        impl: ``"fused"`` (default) uses Triton kernels on CUDA with FP16/BF16 activations and
-            a power-of-two ``N`` in [16, 256]: a state scan that splits long sequences into
-            parallel segments, chunk-parallel output, and a chunk-parallel backward; packed
-            offsets stay on the device. ``"reference"`` uses eager PyTorch.
-        kernel_options: :class:`attn_gym.linear.types.BackendOptions`. ``"backend"`` accepts
-            ``"auto"`` (default) and ``"fused"``, which both run Triton: there is no warpdrive
-            backward yet, so ``"warpdrive"`` raises ``NotImplementedError`` (use
-            :func:`paged_chunk_mamba2` for warpdrive prefill). The Triton forward and backward
-            benchmark candidate configurations by default; ``"autotune": False`` or
-            deterministic algorithms pin them. The reference implementation validates and
-            ignores the options.
+        impl: ``"fused"`` (default) uses CUDA kernels with FP16/BF16 activations and a power of
+            two ``N`` in [16, 256]; packed offsets stay on the device. ``"reference"`` uses eager
+            PyTorch.
+        kernel_options: :class:`attn_gym.linear.Mamba2Options`. ``"backend": "auto"`` prefers
+            warpdrive (CuTeDSL) on supported SM100-family GPUs for inference with ``P`` and ``N``
+            in {64, 128} and at least 64 (sequence, head) pairs. Training uses warpdrive for
+            ``P=64``, ``N=128`` when the required backward workspaces fit int32.
+            Otherwise it uses Triton. ``"warpdrive"`` and ``"fused"`` require warpdrive and
+            Triton, respectively; explicit warpdrive training rejects other dimensions. Only the
+            warpdrive backward uses ``bwd_range_safe``, ``bwd_fp32_partials`` and
+            ``bwd_direct_gate_grad``: set one to ``False`` to trade its
+            numerical guarantee for speed. With ``bwd_direct_gate_grad=False`` the write term
+            in the step gradient is lost at a zero transformed step. Triton tunes by default;
+            ``"autotune": False`` or deterministic algorithms pin it. Warpdrive never tunes.
+            The reference implementation validates and ignores all options.
 
     Returns:
         The output in ``x.dtype`` and either the final state or ``None``.
@@ -265,7 +276,7 @@ def chunk_mamba2(
             output_final_state=output_final_state,
             kernel_options=kernel_options,
         )
-    validate_kernel_options(kernel_options, BACKEND_OPTION_SPEC, op_name="chunk_mamba2")
+    validate_kernel_options(kernel_options, MAMBA2_OPTION_SPEC, op_name="chunk_mamba2")
     return reference_mamba2(
         chunk_forward,
         x,
@@ -299,16 +310,10 @@ def _chunk_mamba2_cuda(
     dt_limit: tuple[float, float],
     cu_seqlens: torch.Tensor | None,
     output_final_state: bool,
-    kernel_options: BackendOptions | Mapping[str, object] | None,
+    kernel_options: Mamba2Options | Mapping[str, object] | None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    options = validate_kernel_options(kernel_options, BACKEND_OPTION_SPEC, op_name="chunk_mamba2")
+    options = validate_kernel_options(kernel_options, MAMBA2_OPTION_SPEC, op_name="chunk_mamba2")
     validate_fused_inputs(x, B)
-    # NOTE [Mamba2 backend selection]: "auto" stays on Triton until warpdrive has a backward.
-    if options["backend"] == "warpdrive":
-        raise NotImplementedError(
-            "chunk_mamba2 has no warpdrive backward yet; use kernel_options={'backend': "
-            "'fused'} or paged_chunk_mamba2 for warpdrive prefill"
-        )
     return fused_chunk_forward(
         x,
         dt,
@@ -324,6 +329,12 @@ def _chunk_mamba2_cuda(
         cu_seqlens=cu_seqlens,
         output_final_state=output_final_state,
         autotune=should_autotune(options["autotune"]),
+        backend=options["backend"],
+        bwd_precision=(
+            options["bwd_range_safe"],
+            options["bwd_fp32_partials"],
+            options["bwd_direct_gate_grad"],
+        ),
     )
 
 
@@ -351,10 +362,10 @@ def paged_chunk_mamba2(
     power-of-two ``N`` in [16, 256]), reading and writing each sequence's state in a shared pool
     instead of returning it. Other state widths can prefill through
     ``recurrent_mamba2(state_indices=...)``. The scan advances the pool in place, so it never
-    tunes: every backend launches its pinned configuration.
+    tunes: every backend launches its pinned configuration. Activation, projection, skip,
+    gate, and step-transform arguments are as in :func:`chunk_mamba2`.
 
     Args:
-        x, dt, A, B, C, D, z, dt_bias, dt_softplus, dt_limit: As in :func:`chunk_mamba2`.
         state_cache: Mutable FP32 or BF16 state pool shaped ``[num_slots, H, P, N]``. Recurrence
             math stays FP32; BF16 affects persistent storage only. Slots may have padding
             between them but each ``[H, P, N]`` row must be dense.
@@ -431,11 +442,10 @@ def recurrent_mamba2(
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Apply the Mamba2 SSD recurrence one token at a time, for decoding and inference prefill.
 
-    Uses the same math as :func:`chunk_mamba2`; only the evaluation order differs.
+    Uses the same input layouts, packed offsets, and step transform as :func:`chunk_mamba2`;
+    only the evaluation order differs.
 
     Args:
-        x, dt, A, B, C, D, z, dt_bias, dt_softplus, dt_limit, cu_seqlens: As in
-            :func:`chunk_mamba2`.
         initial_state: Initial state shaped ``[num_states, H, P, N]``, or with
             ``state_indices`` the mutable pool shaped ``[num_slots, H, P, N]`` (FP32 or BF16).
         output_final_state: Return the final state with the output. Rejected with
@@ -547,13 +557,14 @@ def recurrent_mamba2_decode(
     Mirrors ``mamba_ssm``'s ``selective_state_update``: one Triton kernel applies the step-size
     transform, decays and writes the selected slots in place, and reads them with ``C``. Inputs
     may be strided views (for example ``x``, ``B``, and ``C`` sliced from one post-convolution
-    projection buffer) as long as their last axis is contiguous.
+    projection buffer) as long as their last axis is contiguous. Per-head decay rates, skip
+    weights and step-transform arguments are as in :func:`chunk_mamba2`.
 
     Args:
         x: Inputs shaped ``[batch, H, P]`` in FP16, BF16, or FP32.
         dt: Raw step sizes shaped ``[batch, H]``.
-        A, D, dt_bias, dt_softplus, dt_limit: As in :func:`chunk_mamba2`.
-        B, C: Projections shaped ``[batch, G, N]`` with ``N <= 256``.
+        B: Input projections shaped ``[batch, G, N]`` with ``N <= 256``.
+        C: Output projections shaped like ``B``.
         state_cache: FP32 or BF16 state pool shaped ``[num_slots, H, P, N]``; slots may have
             padding between them but each ``[H, P, N]`` row must be dense.
         state_indices: Contiguous int32 slot indices shaped ``[batch]``. Non-positive indices

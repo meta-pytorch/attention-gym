@@ -269,13 +269,17 @@ def check_training(case: FuzzCase, monkeypatch: pytest.MonkeyPatch) -> None:
     assert not failures, "\n".join(failures)
     if not case.final:
         leaves = {name: value.detach().requires_grad_() for name, value in inputs.items()}
-        output, state = chunk_mamba2(**leaves, output_final_state=False, **kwargs)
+        output, state = chunk_mamba2(
+            **leaves, output_final_state=False, kernel_options={"backend": "fused"}, **kwargs
+        )
         assert state is None
         gradients = torch.autograd.grad(output, list(leaves.values()), cotangents[0])
         for name, gradient in zip(leaves, gradients):
             assert_replay(gradient, actual[name], f"{name}: without final state")
     with torch.no_grad():
-        output, state = chunk_mamba2(**inputs, output_final_state=case.final, **kwargs)
+        output, state = chunk_mamba2(
+            **inputs, output_final_state=case.final, kernel_options={"backend": "fused"}, **kwargs
+        )
     assert (state is not None) == case.final
     assert_replay(output[:, :end], actual["output"][:, :end], "training/inference output")
 

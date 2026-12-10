@@ -1,8 +1,25 @@
-"""Range fixtures shared by the Mamba2 backward and exact gate crossing tests."""
+"""Range cases of chunk_mamba2 against the FP64 token recurrence.
 
+Check both forward results on Triton and warpdrive, and every gradient on warpdrive. Each
+fixture moves the large factor between the operands of a product. Documented backward limits
+(docs/linear.md, "Mamba2 precision") are strict xfails, paired with a check that warpdrive
+is no further from FP64 than Triton on the same inputs.
+"""
+
+from __future__ import annotations
+
+import functools
 import math
 
+import pytest
 import torch
+import torch.nn.functional as F
+
+from attn_gym._backends.arch import cuda_runs_sm100_kernels
+
+pytestmark = pytest.mark.skipif(
+    not cuda_runs_sm100_kernels(), reason="the warpdrive Mamba2 backward requires an SM100 GPU"
+)
 
 LN2 = math.log(2)
 # One rounding to the activation dtype, plus the FP32 decay sums.
@@ -201,3 +218,148 @@ LIMITS = {
     ("steep_score", True, "C"): TILE_DECAY.format("dP"),
     ("steep_score", True, "initial_state"): TILE_DECAY.format("dO'"),
 }
+
+
+def _evaluate(backend, inputs, cot, *, training):
+    from attn_gym.linear import chunk_mamba2, recurrent_mamba2
+
+    double = backend == "reference"
+    leaves = {
+        k: (v.double() if double else v).detach().requires_grad_(training)
+        for k, v in inputs.items()
+    }
+    if double:
+        out, final = recurrent_mamba2(**leaves, output_final_state=True, impl="reference")
+    else:
+        options = {"backend": backend, "autotune": False}
+        out, final = chunk_mamba2(**leaves, output_final_state=True, kernel_options=options)
+    if not training:
+        return {"output": out, "final": final}
+    targets = [out, final][: len(cot)]
+    grads = torch.autograd.grad(
+        targets, list(leaves.values()), [c.to(t.dtype) for c, t in zip(cot, targets)]
+    )
+    return {
+        "output": out.detach(),
+        "final": final.detach(),
+        **dict(zip(leaves, grads, strict=True)),
+    }
+
+
+@functools.cache
+def _results(case: str, balanced: bool, state_dim: int) -> dict[str, dict[str, torch.Tensor]]:
+    with torch.device("cuda"):
+        inputs, cot = CASES[case](balanced)
+        # Keep the nonzero contraction lengths and magnitudes identical at the port's native N.
+        if state_dim != 64:
+            padding = (0, state_dim - 64)
+            for key in inputs.keys() & {"B", "C", "initial_state"}:
+                inputs[key] = F.pad(inputs[key], padding)
+            if len(cot) == 2:
+                cot[1] = F.pad(cot[1], padding)
+    return {
+        backend: _evaluate(backend, inputs, cot, training=state_dim == 128)
+        for backend in ("reference", "warpdrive", "fused")
+    }
+
+
+def _params(*, limits):
+    """Mark only the gradients beyond the selected backward's documented range."""
+    for case, build in CASES.items():
+        names = build(True)[0]
+        for balanced in (True, False):
+            kind = "balanced" if balanced else "unbalanced"
+            for name in names:
+                key = (case, balanced, name)
+                marks = ()
+                if limits and key in LIMITS:
+                    marks = pytest.mark.xfail(
+                        strict=True, raises=AssertionError, reason=LIMITS[key]
+                    )
+                yield pytest.param(*key, marks=marks, id=f"{case}-{kind}-{name}")
+
+
+@pytest.mark.parametrize(("case", "balanced", "name"), _params(limits=True))
+def test_gradient_matches_fp64(case, balanced, name):
+    """Against the FP64 gradient rounded to the result's dtype (infinite past its range)."""
+    results = _results(case, balanced, 128)
+    actual = results["warpdrive"][name]
+    expected = results["reference"][name].to(actual.dtype)
+    torch.testing.assert_close(actual.double(), expected.double(), rtol=RTOL, atol=ATOL)
+
+
+def _forward_limit(case: str, balanced: bool, backend: str, name: str) -> str | None:
+    if name == "output":
+        if backend == "fused" and case == "causal_mask":
+            return "masking an overflowing noncausal dot product with zero produces NaN"
+        if backend == "fused" and case == "steep_score" and balanced:
+            return "the in-chunk weight flushes before multiplication by the raw score"
+    elif case == "steep_score" and balanced:
+        return "the decayed write flushes before B=2^60 restores its range"
+    return None
+
+
+def _forward_params():
+    for case in CASES:
+        for balanced in (True, False):
+            kind = "balanced" if balanced else "unbalanced"
+            for backend in ("warpdrive", "fused"):
+                for name in ("output", "final"):
+                    reason = _forward_limit(case, balanced, backend, name)
+                    marks = (
+                        pytest.mark.xfail(strict=True, raises=AssertionError, reason=reason)
+                        if reason
+                        else ()
+                    )
+                    yield pytest.param(
+                        case,
+                        balanced,
+                        backend,
+                        name,
+                        marks=marks,
+                        id=f"{case}-{kind}-{backend}-{name}",
+                    )
+
+
+@pytest.mark.parametrize("state_dim", [64, 128], ids=["N64", "N128"])
+@pytest.mark.parametrize(("case", "balanced", "backend", "name"), _forward_params())
+def test_forward_matches_fp64(case, balanced, backend, name, state_dim):
+    results = _results(case, balanced, state_dim)
+    actual = results[backend][name]
+    expected = results["reference"][name].to(actual.dtype)
+    torch.testing.assert_close(actual.double(), expected.double(), rtol=RTOL, atol=ATOL)
+
+
+@pytest.mark.parametrize("backend", ["warpdrive", "fused"])
+def test_bounded_write_survives_subnormal_decay(backend: str):
+    """All nonzero inputs and the final state are within 2^±40; the 2^-155 decay alone is not."""
+    from attn_gym.linear import chunk_mamba2
+
+    with torch.device("cuda"):
+        inputs, _ = _case(
+            2, [2.0**36, (155 * LN2) * 2.0**32], -(2.0**-32), initial_state=True, state_dim=128
+        )
+        inputs["x"][0, 0, 0, 0] = inputs["B"][0, 0, 0, 0] = 2.0**40
+        inputs["C"][0, 1, 0, 0] = 1
+    _, final = chunk_mamba2(
+        **inputs, output_final_state=True, kernel_options={"backend": backend, "autotune": False}
+    )
+    # Exactly one entry is written, once. Evaluate its decay on the actual FP32 step size.
+    expected = torch.zeros_like(final, dtype=torch.float64)
+    expected[0, 0, 0, 0] = 2.0**116 * (inputs["dt"][0, 1, 0].double() * inputs["A"][0]).exp()
+    torch.testing.assert_close(final.double(), expected, rtol=RTOL, atol=0)
+
+
+def _error(actual, expected):
+    """Largest absolute error from the FP64 ``expected``, infinite where either is not
+    finite."""
+    err = (actual.double() - expected).abs()
+    return err.nan_to_num(nan=math.inf).max().item()
+
+
+@pytest.mark.parametrize(("case", "balanced", "name"), _params(limits=False))
+def test_no_worse_than_triton(case, balanced, name):
+    """Documented limits included: warpdrive is no further from FP64 than the Triton backward."""
+    results = _results(case, balanced, 128)
+    expected = results["reference"][name]
+    assert _error(results["warpdrive"][name], expected) <= _error(results["fused"][name], expected)
