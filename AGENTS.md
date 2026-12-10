@@ -9,7 +9,8 @@ A collection of examples and tools for PyTorch's `flex_attention` API (`torch.nn
 - **Score mods** (`attn_gym/mods/`) — `score_mod` functions; see [`docs/mods.md`](docs/mods.md).
 - **Linear attention** (`attn_gym/linear/`) — KDA, GDN, and Mamba2 (SSD) chunked/recurrent
   operators and short convolution, with reference, Triton, CuTeDSL, and cuDNN-frontend-derived
-  warpdrive backends (reference and Triton for Mamba2); see [`docs/linear.md`](docs/linear.md).
+  warpdrive backends (reference and Triton for Mamba2, plus warpdrive paged prefill);
+  see [`docs/linear.md`](docs/linear.md).
 - **Sparse attention** (`attn_gym/sparse/`) — `lightning_indexer` Top-K selection,
   `gather_attn`, and `paged_sparse_decode`; see [`docs/sparse.md`](docs/sparse.md).
 - **Distributed** (`attn_gym/distributed/`) — copy-engine all-gather and point-to-point channels over

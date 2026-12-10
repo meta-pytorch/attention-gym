@@ -3,10 +3,29 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 
 import torch
 
+from attn_gym._backends.arch import SM100_KERNELS_REQUIREMENT, runs_sm100_kernels
 from attn_gym._cu_seqlens import validate_cu_seqlens
+from attn_gym.linear._delta_rule.validation import cutedsl_installed, resolve_chunk_backend
+from attn_gym.linear._delta_rule.wd_support import HEAD_DIMS, MAX_WORK_ITEMS, NO_DT_LIMIT
+
+MISSING_CUTEDSL = "the warpdrive Mamba2 backend requires CUDA and attn-gym[linear]"
+# The warpdrive chunk forward addresses TMA descriptor slots with int32 offsets
+# (``ragged.slot_region``), which wrap near 700000 head tiles; this is the Triton kernels' bound.
+MAX_CHUNK_HEADS = 65535
+
+
+def has_dt_limit(dt_min: float, dt_max: float) -> bool:
+    return (dt_min, dt_max) != NO_DT_LIMIT
+
+
+def has_dt_transform(
+    dt_bias: torch.Tensor | None, dt_softplus: bool, dt_min: float, dt_max: float
+) -> bool:
+    return dt_bias is not None or dt_softplus or has_dt_limit(dt_min, dt_max)
 
 
 def validate_mamba2_inputs(
@@ -135,9 +154,121 @@ def validate_decode_inputs(
     validate_recurrent_fused_inputs(x, B)
 
 
+def device_capability(device: torch.device) -> tuple[int, int]:
+    """The CUDA capability of ``device``, read where the registered ops select a backend."""
+    return torch.cuda.get_device_capability(device)
+
+
+# The error an explicit warpdrive request raises, built only when that request is rejected.
+Rejection = Callable[[], Exception]
+
+
+def warpdrive_chunk_rejection(
+    x: torch.Tensor, B: torch.Tensor, cu_seqlens: torch.Tensor | None
+) -> Rejection | None:
+    """``None`` if the warpdrive chunk forward serves ``x``/``B``, else its error's factory. It
+    serves CuTeDSL, an SM100-family GPU, FP16/BF16 activations, ``P`` and ``N`` in
+    ``HEAD_DIMS``, int32 packed token offsets, at most ``MAX_CHUNK_HEADS`` heads, and at most
+    ``MAX_WORK_ITEMS`` (sequence, head) pairs, counting empty packed sequences."""
+    if not cutedsl_installed():
+        return lambda: ImportError(MISSING_CUTEDSL)
+    if not x.is_cuda or not runs_sm100_kernels(device_capability(x.device)):
+        return lambda: ValueError(
+            f"the warpdrive Mamba2 backend requires {SM100_KERNELS_REQUIREMENT}"
+        )
+    if x.dtype not in (torch.float16, torch.bfloat16) or B.dtype != x.dtype:
+        return lambda: TypeError(
+            "the warpdrive Mamba2 backend takes float16 or bfloat16 x, B and C"
+        )
+    if x.shape[-1] not in HEAD_DIMS or B.shape[-1] not in HEAD_DIMS:
+        return lambda: ValueError(f"the warpdrive Mamba2 backend serves P and N in {HEAD_DIMS}")
+    # The work table stores flattened token offsets as int32, even for a wide tensor ABI.
+    if x.shape[0] * x.shape[1] >= 2**31:
+        return lambda: ValueError("the warpdrive Mamba2 backend needs int32 packed token offsets")
+    heads = x.shape[2]
+    if heads > MAX_CHUNK_HEADS:
+        return lambda: ValueError(
+            f"the warpdrive Mamba2 backend supports at most {MAX_CHUNK_HEADS} heads"
+        )
+    # One work item per (sequence, head) value tile; the plan splits a head into two tiles only
+    # when every pair fits half an SM wave, far below the table's capacity.
+    sequences = x.shape[0] if cu_seqlens is None else cu_seqlens.shape[0] - 1
+    if sequences * heads > MAX_WORK_ITEMS:
+        return lambda: ValueError(
+            f"the warpdrive Mamba2 backend needs one work item per sequence and head, at most "
+            f"{MAX_WORK_ITEMS:,}; got {sequences:,} sequences x {heads:,} heads"
+        )
+    return None
+
+
+# NOTE [Mamba2 backend selection]
+# Paged prefill follows NOTE [Default chunk backend] but also requires warpdrive to support the
+# input shapes, dtypes and work-table size. Select inside the CUDA implementation so these
+# limits and the device queries never specialize a Dynamo graph. An explicit request never
+# switches backend. Chunk training and non-paged prefill still use Triton.
+def resolve_warpdrive(
+    backend: str, x: torch.Tensor, rejection: Callable[[], Rejection | None]
+) -> bool:
+    """Whether a call with ``backend`` launches warpdrive, per NOTE [Mamba2 backend selection].
+
+    ``rejection`` returns warpdrive's rejection of the call's inputs. It runs only when warpdrive
+    is a candidate (never for ``"fused"``), and an explicit request raises the rejection's
+    error."""
+    if backend not in ("auto", "fused", "warpdrive"):
+        raise ValueError(f"unknown Mamba2 backend {backend!r}")
+    if resolve_chunk_backend(backend, x) == "fused":
+        return False
+    reject = rejection()
+    if reject is not None and backend == "warpdrive":
+        raise reject()
+    return reject is None
+
+
+def validate_state_cache_aliasing(
+    state_cache: torch.Tensor, read_only: tuple[torch.Tensor | None, ...], operation: str
+) -> None:
+    """Reject a state pool overlapping any ``read_only`` input of ``operation``: the kernels
+    advance it in place while other CTAs still read their inputs, and an opaque operation may
+    write only the pool."""
+    if any(tensor is not None and torch._C._overlaps(state_cache, tensor) for tensor in read_only):
+        raise ValueError(f"state_cache must not alias {operation} read-only inputs")
+
+
+def validate_decode_aliasing(
+    x: torch.Tensor,
+    dt: torch.Tensor,
+    A: torch.Tensor,
+    B: torch.Tensor,
+    C: torch.Tensor,
+    D: torch.Tensor | None,
+    z: torch.Tensor | None,
+    state_cache: torch.Tensor,
+    state_indices: torch.Tensor,
+    has_initial_state: torch.Tensor | None,
+    dt_bias: torch.Tensor | None,
+    out: torch.Tensor,
+) -> None:
+    """Reject decode writes into read storage: a decode kernel writes only ``state_cache`` and
+    ``out``, and its CTAs would overwrite inputs that others still read."""
+    read_only = tuple(
+        tensor
+        for tensor in (x, dt, A, B, C, D, z, state_indices, has_initial_state, dt_bias)
+        if tensor is not None
+    )
+    if any(torch._C._overlaps(out, tensor) for tensor in (*read_only, state_cache)):
+        raise ValueError("out must not alias any recurrent_mamba2_decode input")
+    validate_state_cache_aliasing(state_cache, read_only, "recurrent_mamba2_decode")
+
+
 __all__ = [
+    "Rejection",
+    "device_capability",
+    "resolve_warpdrive",
+    "validate_decode_aliasing",
     "validate_decode_inputs",
     "validate_fused_inputs",
     "validate_mamba2_inputs",
     "validate_recurrent_fused_inputs",
+    "validate_state_cache_aliasing",
+    "warpdrive_chunk_rejection",
 ]

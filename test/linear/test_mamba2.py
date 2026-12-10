@@ -204,7 +204,8 @@ def test_validation_errors(override, message):
 @pytest.mark.parametrize(
     ("kernel_options", "error", "message"),
     [
-        ({"backend": "fused"}, ValueError, "unsupported chunk_mamba2 kernel options: backend"),
+        ({"schedule": "static"}, ValueError, "unsupported chunk_mamba2 kernel options: schedule"),
+        ({"backend": "triton"}, ValueError, r"kernel_options\['backend'\] must be 'auto'"),
         ({"autotune": 1}, TypeError, r"kernel_options\['autotune'\] must be a bool"),
     ],
 )
@@ -216,7 +217,8 @@ def test_rejects_invalid_kernel_options(impl, kernel_options, error, message):
 def test_reference_ignores_kernel_options():
     inputs = make_inputs(5)
     expected = chunk_mamba2(**inputs, output_final_state=True)
-    actual = chunk_mamba2(**inputs, output_final_state=True, kernel_options={"autotune": False})
+    options = {"autotune": False, "backend": "warpdrive"}
+    actual = chunk_mamba2(**inputs, output_final_state=True, kernel_options=options)
     for result, reference in zip(actual, expected, strict=True):
         assert torch.equal(result, reference)
 

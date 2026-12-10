@@ -119,6 +119,11 @@ def resolve_chunk_kernel_options(
     return options
 
 
+def cutedsl_installed() -> bool:
+    """Whether CuTeDSL, which every warpdrive kernel needs, is importable."""
+    return _CUTEDSL_INSTALLED
+
+
 # NOTE [Default chunk backend]
 # With CuTeDSL installed, auto selects warpdrive on SM100 and SM103, and on SM107 with
 # CuTeDSL 4.8+. Other supported GPUs use Triton. The choice is independent of shape and Q/K/V
@@ -128,7 +133,7 @@ def resolve_chunk_backend(backend: str, q: torch.Tensor) -> Literal["fused", "wa
     """Leave explicit requests unchanged; resolve ``"auto"`` as in NOTE [Default chunk backend]."""
     if backend != "auto":
         return backend
-    warpdrive = _CUTEDSL_INSTALLED and q.is_cuda and cuda_runs_sm100_kernels(q.device)
+    warpdrive = cutedsl_installed() and q.is_cuda and cuda_runs_sm100_kernels(q.device)
     return "warpdrive" if warpdrive else "fused"
 
 
@@ -250,6 +255,7 @@ def validate_paged_state(
 
 __all__ = [
     "SUPPORTED_ACTIVATION_DTYPES",
+    "cutedsl_installed",
     "require_inference_only",
     "resolve_chunk_backend",
     "resolve_chunk_kernel_options",

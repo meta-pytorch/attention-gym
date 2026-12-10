@@ -8,7 +8,9 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from attn_gym._backends.arch import cuda_runs_sm100_kernels
 from attn_gym.linear import chunk_mamba2
+from attn_gym.linear._delta_rule.validation import cutedsl_installed
 from attn_gym.linear.mamba2.api import NO_DT_LIMIT, Core, reference_mamba2
 
 if TYPE_CHECKING:
@@ -46,6 +48,11 @@ def make_mamba2_inputs(
         "z": randn(batch, tokens, heads, head_dim, dtype=dtype),
         "dt_bias": randn(heads) * 0.5,
     }
+
+
+def runs_warpdrive() -> bool:
+    """Whether this process runs every warpdrive Mamba2 kernel: CuTeDSL and an SM100-family GPU."""
+    return cutedsl_installed() and cuda_runs_sm100_kernels()
 
 
 def fp64_reference(

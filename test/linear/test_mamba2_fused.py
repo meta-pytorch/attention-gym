@@ -84,6 +84,7 @@ def test_fp16_score_tile_exceeds_fp16_range(target):
                     C,
                     torch.zeros(2, 1, 32, 128),
                     torch.tensor([1], dtype=torch.int32),
+                    kernel_options={"backend": "fused"},
                 )
         else:
             output, _ = chunk_mamba2(x, dt, A, B, C, kernel_options={"autotune": False})
