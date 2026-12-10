@@ -29,11 +29,11 @@ FP16 KDA follows the same rule as BF16, including paged calls that write
 [state checkpoints](#paged-state-checkpoints-gdn-and-kda).
 
 Selection does not depend on batch size or sequence lengths. A staged backward uses the backend
-saved by its forward. Mamba2 differs: `paged_chunk_mamba2` takes the same option, but `"auto"` also
-requires warpdrive to serve the call's shapes, and
-`chunk_mamba2` stays on Triton until warpdrive has a Mamba2 backward
-([Mamba2 backend selection](#mamba2-backend-selection)). Select `"warpdrive"` explicitly on
-forward calls to use `split_forward`, `split_backward` or [`batch_invariant`](#batch-invariance).
+saved by its forward. For Mamba2, `"auto"` also checks shape and whether the call needs gradients;
+training defaults to warpdrive only for `P=64, N=128` within its size limits
+([Mamba2 backend selection](#mamba2-backend-selection)). For KDA and GDN, select `"warpdrive"`
+explicitly on forward calls to use `split_forward`, `split_backward` or
+[`batch_invariant`](#batch-invariance).
 
 Switching from Triton to warpdrive changes more than speed:
 
@@ -383,8 +383,9 @@ This is the gated delta rule without its delta correction (`q = C`, `k = B`, `v 
   sequences. The fused paths keep packed offsets on the device.
 - Grouped `B`/`C` (`H % G == 0`), scalar or per-channel `D`, the optional `silu(z)` gate, and
   the `dt_bias`/softplus/`dt_limit` step-size transform.
-- `chunk_mamba2` for training and prefill. The default `impl="fused"` runs Triton kernels on
-  CUDA with FP16/BF16 activations and a power-of-two `N` in [16, 256]: a state scan that splits
+- `chunk_mamba2` for training and prefill. The default `impl="fused"` selects an optimized
+  [backend](#mamba2-backend-selection). The Triton backend supports CUDA with FP16/BF16
+  activations and a power-of-two `N` in [16, 256]: a state scan that splits
   long sequences into parallel segments when few `(sequence, head)` pairs run, a chunk-parallel
   output kernel, and a chunk-parallel backward with gradients for every input, including
   `dt_bias`, `D`, `z`, and the initial state. With a gate, training keeps the FP32 pre-gate
@@ -400,9 +401,12 @@ This is the gated delta rule without its delta correction (`q = C`, `k = B`, `v 
   advances a paged cache by one token per sequence, like `mamba_ssm`'s `selective_state_update`.
   Both accept FP16, BF16, or FP32 inputs and any `N <= 256`; decode inputs may be strided views
   of one projection buffer.
-- Warpdrive (CuTeDSL) is the default for `paged_chunk_mamba2` on SM100-family GPUs for the
-  shapes it serves ([Mamba2 backend selection](#mamba2-backend-selection)). It supports strict
-  `torch.compile` with dynamic shapes and CUDA Graph capture.
+- Warpdrive (CuTeDSL) supports both chunk operations on SM100-family GPUs, including strict
+  `torch.compile` with dynamic shapes and CUDA Graph capture. Training fuses the `z` gate into
+  the output scan and saves its FP32 input for backward; inference needs no backward tape.
+  Warpdrive training requires `P=64, N=128`. It can split long scans into pieces, saves the
+  transformed step for scan gradients when needed, and recomputes the entry states for its
+  128-token backward chunks. The backward is not bitwise Triton's.
 - Paged pools store FP32 or BF16 state; recurrence math stays FP32. Non-positive slot indices
   produce zero output and leave the pool untouched.
 - `impl="reference"` runs eager PyTorch with autograd on CPU or CUDA, in FP64 when given FP64
@@ -416,12 +420,18 @@ This is the gated delta rule without its delta correction (`q = C`, `k = B`, `v 
     state-cotangent tape are staged in the activation dtype as tensor-core operands, so FP16
     shares GDN's range limit: states beyond about 65504 or cotangents below `2^-14` lose
     precision or range when a chunk reads them. The pre-gate output `state @ C + D * x` stays
-    FP32, so the gated output is rounded once and `dz` reads it unrounded. `dD` is reduced from
-    the FP32 gated cotangent `dy * silu(z)`, but the scan kernels read that cotangent in the
-    activation dtype, including `dx`'s skip term (as `mamba_ssm` does): in FP16, values beyond
-    about 65504 make `dx`, `dB`, `dC`, and the decay gradients non-finite. The softplus keeps
-    small step sizes (`log1p`), and the `dt_limit` clamp passes no gradient at its bounds, like
-    `Tensor.clamp`.
+    FP32, so `dz` reads it unrounded. The Triton gate kernels (including the gate backward
+    used by warpdrive) and the Triton paged and token-by-token scans form `silu(z)` first, then the
+    two-factor products `y = pre * silu(z)` and `dy * silu(z)` in FP32, and the three-factor
+    ones (`dz = dy * pre * silu'(z)` and the `dD` terms `dy * silu(z) * x`) in FP64, each
+    rounded once. Below `z = -64` the sigmoid carries a `2**64` scale that the other factor
+    absorbs first, so neither `sigmoid(-90)` nor a partial product such as `dy * pre` underflows
+    or overflows where the result does not, down to `z = -131`. `dD` is reduced from the
+    FP32-rounded terms, but the scan kernels read `dy * silu(z)` in the activation dtype,
+    including `dx`'s skip term (as `mamba_ssm` does): in FP16, values beyond about 65504 make
+    `dx`, `dB`, `dC`, and the decay gradients non-finite. The softplus keeps small step sizes
+    (`log1p`), its backward multiplies by the same scaled sigmoid in FP64, and the `dt_limit`
+    clamp passes no gradient at its bounds, like `Tensor.clamp`.
 
     In FP16 the Triton chunk kernels scale an out-of-range weighted score tile (`C B^T E dt`)
     by a power of two before narrowing it for the output or `dx` matmul, and restore the scale
@@ -437,39 +447,94 @@ This is the gated delta rule without its delta correction (`q = C`, `k = B`, `v 
     product whose undecayed factors fit FP32 (for writes, `x * dt`). Other decays are formed on
     their own, and a contribution through a factor below `2^-126` flushes to zero: the Triton
     pairwise in-chunk weights (BF16/FP16 tensor-core operands; the warpdrive paged prefill
-    splits these too in chunks whose decay falls below `2^-126`), the chunk backward's in-chunk
-    gradient terms (splitting them costs 2.4-3.5% of forward+backward on B300), and a
-    token-by-token or decode step with `dt * |A|` above about 87. The chunk backward also
-    contracts the entry state and the writes with the state cotangent before decaying them, so a
-    product beyond FP32 range overflows even when the decayed term would fit.
+    splits these too in chunks whose decay falls below `2^-126`), the Triton chunk backward's
+    in-chunk gradient terms (splitting them costs 2.4-3.5% of forward+backward on B300), and a
+    token-by-token or decode step with `dt * |A|` above about 87. The Triton chunk backward also
+    contracts the entry state and the writes with the state cotangent before decaying the
+    products, so a product beyond FP32 range overflows even when the decayed term would fit.
 
-    Within each 64-token chunk the decays are differences of a running FP32 sum of
+    The warpdrive backward scales narrow MMA operands, but a steep in-chunk decay can still
+    flush a contribution before the other operand brings it back into range. For example,
+    `B_0 = C_1 = 2^60` across a `2^-155` decay gives `dB_0 = 2^-95` in FP64 and zero on
+    both backends. `test_mamba2_wd_ranges.py` checks these limits. See
+    [128-token backward precision](#128-token-backward-precision) for the three precision options.
+
+    Within each chunk (64 or 128 tokens) the decays are differences of a running FP32 sum of
     `dt * A`. A later step whose `|dt * A|` is below about half an FP32 ulp of that running sum
     is lost: for example one `dt * A = -1e8` hides the following `-1` steps in its chunk. Keep
     the in-chunk sum of `|dt * A|` small relative to the smallest decay step that matters; a
-    finite upper `dt_limit` bounds it by `64 * dt_max * |A|`, while a lower limit alone does not.
+    finite upper `dt_limit` bounds it by `chunk_length * dt_max * |A|`, while a lower limit alone does not.
     The token-by-token recurrence has no such limit. A BF16 paged pool is rounded once per call,
     so decoding into it rounds the state every token; use an FP32 pool for long contexts.
 
 ### Mamba2 backend selection
 
 `paged_chunk_mamba2` and `chunk_mamba2` choose their kernels with
-`kernel_options["backend"]`, as the [chunk backends](#chunk-backend-selection) of GDN and KDA do,
-except that `"auto"` uses warpdrive only for calls it serves and Triton for the rest:
+`kernel_options["backend"]`. As with [GDN and KDA](#chunk-backend-selection), `"fused"`
+selects Triton. `"auto"` uses warpdrive for the cases below and Triton otherwise.
 
-| Operation | `"auto"` (default) uses warpdrive with | Explicit `"warpdrive"` |
+Warpdrive requires CuTeDSL and an SM100-family GPU, FP16/BF16 activations, `P` and `N` each in
+{64, 128}, at most 65,535 heads and at most 214,748,364 (sequence, head) pairs. Packed token
+offsets are signed int32: even a dense batch must have `batch * T < 2**31` once flattened.
+This token-count limit is distinct from the element offsets of wide tensors. Within these limits:
+
+| Operation | `"auto"` | Explicit `"warpdrive"` |
 | --- | --- | --- |
-| `paged_chunk_mamba2` | CuTeDSL, an SM100-family GPU, FP16/BF16 activations, `P` and `N` in {64, 128}, at most 214,748,364 (sequence, head) pairs | the same limits |
-| `chunk_mamba2` | never: no warpdrive backward yet | raises `NotImplementedError` |
+| `paged_chunk_mamba2` | warpdrive | warpdrive |
+| `chunk_mamba2` without gradients | warpdrive with at least 64 (sequence, head) pairs; otherwise Triton | warpdrive |
+| `chunk_mamba2` with gradients, `P=64, N=128` | warpdrive if the backward buffers fit int32; otherwise Triton | warpdrive if the backward buffers fit int32; otherwise raises |
+| `chunk_mamba2` with gradients, other `(P, N)` | Triton | raises `ValueError` |
+
+The pair count includes empty packed sequences. Triton splits each long sequence into parallel
+segments, while warpdrive inference walks each (sequence, head) pair serially, in at most two
+pieces. On GB200 (152 SMs; BF16 device time for P, N of 64/128, 64/64 and 128/128), from 2048
+tokens per sequence Triton was 1.3-4.1x faster with 8 or fewer pairs. Between 16 and 32 pairs
+the faster backend depended on P, N and the length, and with 64 or more pairs warpdrive was
+1.4-3.2x faster at every length measured (512 to 32768 tokens per sequence). The threshold is
+deliberately conservative: scans of 1024 tokens or fewer per sequence, and some with 16 to 32
+pairs, were faster on warpdrive but stay on Triton. Paged prefill keeps whole sequences on both
+backends, so it needs no such threshold.
+
+The training switch is not a universal speedup. On GB200, for `P=64, N=128` in BF16, a
+forward and all-input backward gave the following warm times (µs per step, medians of five
+interleaved rounds; lower is better):
+
+| Sequences × length, heads/groups | Device time, fused / auto | Synchronized eager step, fused / auto |
+| --- | ---: | ---: |
+| 8 × 2048, 64/8 | 1571 / 1445 | 1958 / 1935 |
+| 4 × 2048, 32/1 | 615 / 417 | 1573 / 1368 |
+| 16 × 4096, 64/8 | 5889 / 5160 | 6580 / 5943 |
+| 1 × 32768, 64/8 | 3411 / 3664 | 3880 / 4106 |
+| 2 × 16384, 8/1 | 659 / 512 | 1810 / 1982 |
+| 1 × 8192, 8/1 | 276 / 197 | 1773 / 1973 |
+| 2 × 2048, 16/2 | 273 / 192 | 1833 / 2052 |
+
+Warpdrive used less device time except at 1 × 32768 with 64 heads. On the last three shapes
+it used less device time but took longer in eager execution. At this scale, issuing the work
+from the host took about 1.3 ms on either backend and varied with CPU contention. A replayed
+CUDA Graph does not pay the per-launch Python cost. Use `kernel_options={"backend": "fused"}`
+to keep Triton training.
+
+Gradients of `D` or `z` alone use only the gate epilogue, but follow the same training dispatch
+as scan gradients. No CUDA backend falls back to the eager reference; use `impl="reference"` to
+select it.
 
 The prefill limit counts packed sequences, empty ones included: the warpdrive work table holds
-one int32-indexed row per (sequence, head).
+one int32-indexed row per (sequence, head) for the uncut scan. Warpdrive inference prepares
+`dt` and `dt * A` in the scan. When `z` is present, eight warps read the FP32 `state @ C + D * x`
+tile and vector-store the gated result directly in the activation dtype, without a backward tape.
+At `P=64, N=128`, a long, underfilled scan with non-paged state, dense or packed, can run in
+two pieces. The second piece's
+FP32 entry is computed from the original seed with the same 64-token chunks as the output scan.
+Paged prefill shares the step transform and epilogue but keeps one sequence per head tile so
+null routes, fresh slots and in-place updates address the pool directly.
 
 `"fused"` requires Triton and runs none of the warpdrive checks. An explicit `"warpdrive"`
 raises for any call outside its limits rather than switching to Triton. The paged prefill op chooses a
 backend at launch on real tensors, so crossing the work-table limit does not retrace a
-`torch.compile` graph. Neither paged prefill backend tunes, since both advance the pool in place;
-they accept and ignore `"autotune"`.
+`torch.compile` graph. `chunk_mamba2`'s forward and backward ops select the same way, and its
+backward always runs its forward's backend. Neither paged prefill backend tunes, since both
+advance the pool in place; they accept and ignore `"autotune"`, as warpdrive `chunk_mamba2` does.
 
 The kernels round differently, so do not expect bitwise equality between backends. On GB200, the
 tests measure relative RMS error from the FP64 recurrence in the epsilon of the dtype storing
@@ -508,6 +573,49 @@ with torch.no_grad():
         dt_bias=dt_bias, dt_softplus=True,
     )
 ```
+
+#### 128-token backward precision
+
+At `P=64, N=128`, `chunk_mamba2` exposes three independent Boolean `kernel_options` for the
+warpdrive scan backward. **Leave all three `True` (the defaults) unless you have checked the
+relaxed gradients on your workload.** For example, `kernel_options={"backend": "warpdrive",
+"bwd_fp32_partials": False}` relaxes only the storage of grouped gradients. The options do not
+change the forward. Triton and the reference implementation validate but ignore them. Paged and
+recurrent operations do not accept them.
+
+| Option | What `True` preserves | Risk of `False` |
+| --- | --- | --- |
+| `bwd_range_safe` | Splits extreme exponential products, scales narrow operand tiles, and uses wide carry dot products when needed. | A decay or intermediate may underflow or overflow before the other factors bring the final gradient back into range. |
+| `bwd_fp32_partials` | Keeps each head's `dB`/`dC` in FP32 through storage, before summing shared heads in FP64 and casting once. | Rounding each head to the activation dtype before the sum can erase small terms. No effect for unshared `B`/`C` (`H=G`). |
+| `bwd_direct_gate_grad` | Sums interactions that cross each decay step and computes the write derivative separately, even at a zero step. | Reconstructing gradients from row dot products can cancel small differences; a zero step loses the write contribution to its gradient. |
+
+The defaults do not provide unlimited range: recomputed entry checkpoints and matrix operands
+still round to the activation dtype, and exponent differences are computed from FP32 chunk
+prefix sums. The [128-token backward pipeline](developers/mamba2-backward.md) describes the
+corresponding kernels and gate derivatives. To compare these trade-offs locally, run
+`python examples/linear/mamba2_training_benchmark.py --shapes 0 --dtypes bf16 --bwd-precision 111 001 000`.
+The bits correspond to the options in table order; the benchmark checks ordinary-data gradients
+against an FP64 recurrence, not adversarial range or training convergence.
+
+**Training forward range.** When a long scan is split into pieces, training summarizes each
+piece from a zero state in 128-token chunks, then combines the update with its decayed entry
+state in FP32. There are two limitations that backward precision flags cannot fix:
+
+- Even with nonnegative step sizes, a write may decay for 127 steps before it is narrowed to
+  FP16/BF16 and multiplied by `B`. The 64-token output scan narrows after at most 63. A write
+  whose contribution is representable after multiplication can therefore disappear from the
+  piece summary. On GB200 with one
+  8192-token sequence, `H=G=8`, `P=64`, `N=128` and 16 pieces, isolated writes gave zero
+  instead of the FP64 outputs 5.91 (FP16 fixture) and `1.99e-25` (BF16 fixture).
+- With signed steps that cause growth, the transported entry state and the zero-seed update can
+  overflow before they cancel. A write that exactly cancels the seed, followed by growth of
+  `exp(192)`, gave NaNs instead of zero in that BF16 shape.
+
+Uncut training and inference returned the expected values in these cases: inference's split
+scan computes piece entries from the actual seed using 64-token chunks. Triton training
+(`kernel_options={"backend": "fused"}`) returned the FP64 output in the isolated-write case;
+`"auto"` training at these shapes splits the scan and inherits both limitations. Do not use
+inference agreement alone to validate a training workload with extreme values.
 
 ::: attn_gym.linear.chunk_mamba2
 

@@ -1,10 +1,12 @@
 """Warpdrive Mamba2 prefill contracts for the inference scan and its optional training tapes."""
 
+import math
+from functools import partial
+
 import pytest
 import torch
 
 from attn_gym.linear import chunk_mamba2, paged_chunk_mamba2
-from attn_gym.linear.mamba2.impl.warpdrive import chunk_forward_warpdrive
 from attn_gym.testing.kda import cumulative_sequence_offsets
 from attn_gym.testing.mamba2 import fp64_reference, make_mamba2_inputs, runs_warpdrive
 
@@ -13,9 +15,14 @@ from .test_mamba2_warpdrive import _assert_close
 pytestmark = pytest.mark.skipif(not runs_warpdrive(), reason="requires CuTeDSL and SM100")
 
 
+warpdrive_chunk = partial(chunk_mamba2, kernel_options={"backend": "warpdrive"})
+
+
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float64])
 @torch.no_grad()
 def test_split_prefill_normalizes_dense_seed(dtype):
+    from attn_gym.linear.mamba2.impl.warpdrive import chunk_forward_warpdrive
+
     # Every read sees the seed, including the first read of the second piece. Returning the
     # untouched seed tensor would have the wrong dtype (and require a different FFI signature).
     with torch.device("cuda"):
@@ -26,10 +33,11 @@ def test_split_prefill_normalizes_dense_seed(dtype):
         seed = torch.zeros(1, heads, 64, 128, dtype=dtype)
         seed[..., 0] = torch.arange(1, heads + 1)[:, None]
         args = (x, torch.zeros(x.shape[:3]), -torch.ones(heads), c, c)
-        y, final = chunk_forward_warpdrive(*args, initial_state=seed, output_final_state=True)
-        torch.testing.assert_close(final, seed.float(), rtol=0, atol=0)
-        expected = seed[..., 0].to(x.dtype)[:, None].expand_as(y)
-        torch.testing.assert_close(y, expected, rtol=0, atol=0)
+        for forward in (warpdrive_chunk, chunk_forward_warpdrive):
+            y, final = forward(*args, initial_state=seed, output_final_state=True)
+            torch.testing.assert_close(final, seed.float(), rtol=0, atol=0)
+            expected = seed[..., 0].to(x.dtype)[:, None].expand_as(y)
+            torch.testing.assert_close(y, expected, rtol=0, atol=0)
 
 
 @torch.no_grad()
@@ -111,6 +119,28 @@ def test_prepared_prefill_accepts_per_head_broadcast_skip():
 
 
 @torch.no_grad()
+def test_compiled_no_grad_prefill_splits_with_trainable_inputs(fresh_compile_cache):
+    from attn_gym.linear._delta_rule.warpdrive.bundles.mamba2_prefix import (
+        compile_mamba2_prefix_entries,
+    )
+
+    # Inference is a property of this call, not of the parameters: a model's inputs can
+    # still carry requires_grad under no_grad, including when Dynamo traces its public op.
+    inputs = make_mamba2_inputs(1, 8192, heads=2, groups=1, state_dim=128)
+    inputs.pop("z")
+    inputs["x"].requires_grad_()
+    compile_mamba2_prefix_entries.cache_clear()
+    compiled = torch.compile(warpdrive_chunk, fullgraph=True)
+    y, state = compiled(**inputs, dt_softplus=True, output_final_state=True)
+    assert compile_mamba2_prefix_entries.cache_info().currsize == 1
+    expected_y, expected_state = warpdrive_chunk(
+        **inputs, dt_softplus=True, output_final_state=True
+    )
+    torch.testing.assert_close(y, expected_y, rtol=0, atol=0)
+    torch.testing.assert_close(state, expected_state, rtol=0, atol=0)
+
+
+@torch.no_grad()
 def test_prefix_and_scan_reuse_compiles_across_runtime_shapes():
     from attn_gym.linear._delta_rule.warpdrive.bundles.mamba2_prefix import (
         compile_mamba2_prefix_entries,
@@ -123,7 +153,7 @@ def test_prefix_and_scan_reuse_compiles_across_runtime_shapes():
     cases = ((1, 8193, 1), (2, 8192, 16), (3, 8195, 3))
     for batch, tokens, heads in cases:
         inputs = make_mamba2_inputs(batch, tokens, heads=heads, groups=1, state_dim=128)
-        y, final = chunk_forward_warpdrive(**inputs, dt_softplus=True, output_final_state=True)
+        y, final = warpdrive_chunk(**inputs, dt_softplus=True, output_final_state=True)
         assert y.isfinite().all() and final.isfinite().all()
     for kernel in kernels:
         info = kernel.cache_info()
@@ -152,7 +182,7 @@ def test_gated_prefill_preserves_representable_negative_tail(op, dtype):
                 kernel_options={"backend": "warpdrive"},
             )
     else:
-        actual, _ = chunk_forward_warpdrive(**inputs)
+        actual, _ = warpdrive_chunk(**inputs)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
@@ -205,7 +235,7 @@ def test_ragged_prefill_transforms_and_resumes(op, dtype, skip, bias, softplus, 
         final = pool[routes.long()]
         assert pool[[0, 5]].isnan().all()
     else:
-        y, final = chunk_forward_warpdrive(
+        y, final = warpdrive_chunk(
             **inputs, **kwargs, initial_state=initial, output_final_state=True
         )
     oracle = inputs | {"initial_state": initial}
@@ -237,7 +267,7 @@ def test_long_prefill_propagates_every_piece_carry(length, dtype):
         seed = torch.zeros(1, heads, dim, 128)
         seed[..., 0] = (h % 4 + 1)[:, None]
         seed[:, :, 1::2].neg_()
-        y, final = chunk_forward_warpdrive(
+        y, final = warpdrive_chunk(
             x,
             torch.full((1, length, heads), -4.0),
             torch.zeros(heads),
@@ -264,6 +294,73 @@ def test_long_prefill_propagates_every_piece_carry(length, dtype):
         torch.testing.assert_close(final, expected_state, rtol=0, atol=0)
 
 
+def piece_boundary_cases(reason: str):
+    return pytest.mark.parametrize(
+        "heads,training",
+        [
+            pytest.param(64, False, id="inference-H64"),
+            pytest.param(8, False, id="inference-H8"),
+            pytest.param(
+                8,
+                True,
+                id="training-H8",
+                marks=pytest.mark.xfail(strict=True, raises=AssertionError, reason=reason),
+            ),
+        ],
+    )
+
+
+def require_training_piece_boundary(x: torch.Tensor) -> None:
+    from attn_gym.linear._delta_rule.warpdrive.drivers.mamba2_plan import mamba2_chain_plan
+
+    batch, tokens, heads, _ = x.shape
+    plan = mamba2_chain_plan(tokens, batch, heads, x.device, backward=False)
+    if plan.pieces != 16:
+        pytest.skip("the training range regression requires the natural 16-piece plan")
+
+
+@piece_boundary_cases(
+    "the 128-token training summary narrows a decayed write before B restores it"
+)
+@pytest.mark.parametrize(
+    ("dtype", "step", "x_value", "b_value", "c_value"),
+    [(torch.float16, 0.15, 8.0, 2**14, 2**10), (torch.bfloat16, 0.8, 1.0, 2**30, 2**30)],
+)
+def test_piece_seed_preserves_a_representable_decayed_write(
+    dtype, step, x_value, b_value, c_value, heads, training
+):
+    # A single write falls 128 tokens before a piece boundary. Narrowing dt*x after
+    # 127 decay steps loses the write before B can amplify it; narrowing after 63 does not.
+    with torch.device("cuda"), torch.set_grad_enabled(training):
+        boundary = 4096
+        x = torch.zeros(1, 2 * boundary, heads, 64, dtype=dtype)
+        if training:
+            require_training_piece_boundary(x)
+        b = torch.zeros(1, 2 * boundary, 8, 128, dtype=dtype)
+        c = torch.zeros_like(b)
+        x[:, boundary - 128] = x_value
+        b[:, boundary - 128, :, 0] = b_value
+        c[:, boundary, :, 0] = c_value
+        dt = torch.full(x.shape[:3], step)
+        y, _ = chunk_mamba2(
+            x,
+            dt,
+            -torch.ones(heads),
+            b,
+            c,
+            z=torch.full_like(x, 64, requires_grad=training),
+            kernel_options={"backend": "warpdrive"},
+        )
+    # FP64 recurrence with exactly the FP32 input step. At z=64, silu(z) rounds to 64.
+    dt0 = dt[0, 0, 0].item()
+    expected = (dt0 * x_value * b_value) * math.exp(-128 * dt0) * c_value * 64
+    actual = y[:, boundary].double()
+    # The write operand, carried state operand, and output each round once to IO precision.
+    torch.testing.assert_close(
+        actual, torch.full_like(actual, expected), rtol=2 * torch.finfo(dtype).eps, atol=0
+    )
+
+
 @torch.no_grad()
 def test_unseeded_prefill_starts_without_a_state_accumulator():
     # An absent seed contributes nothing. Materializing zero and rescaling it by the
@@ -273,7 +370,7 @@ def test_unseeded_prefill_starts_without_a_state_accumulator():
         b = torch.zeros(1, 8192, 1, 128, dtype=x.dtype)
         dt = torch.zeros(x.shape[:3])
         dt[:, :64] = -1.5
-        y, final = chunk_forward_warpdrive(
+        y, final = chunk_mamba2(
             x,
             dt,
             -torch.ones(4),
@@ -281,6 +378,42 @@ def test_unseeded_prefill_starts_without_a_state_accumulator():
             torch.ones_like(b),
             z=torch.ones_like(x),
             output_final_state=True,
+            kernel_options={"backend": "warpdrive"},
+        )
+    assert not y.any()
+    assert not final.any()
+
+
+@piece_boundary_cases("the training piece summary combines opposing out-of-range FP32 terms")
+def test_seeded_prefill_cancellation_survives_large_growth(heads, training):
+    # In FP64 exp(-2^-100) rounds to one. The first write cancels the seed exactly, then
+    # there are no more writes. Each chunk's growth is finite, but constructing the piece
+    # as a zero-seed update plus a scaled seed produces -exp(192) + exp(192) = NaN in FP32.
+    with torch.device("cuda"), torch.set_grad_enabled(training):
+        x = torch.zeros(1, 8192, heads, 64, dtype=torch.bfloat16)
+        if training:
+            require_training_piece_boundary(x)
+        b = torch.zeros(1, 8192, 8, 128, dtype=x.dtype)
+        c = torch.zeros_like(b)
+        x[:, 0] = -1
+        b[:, 0, :, 0] = 1
+        c[..., 0] = 1
+        initial = torch.zeros(1, heads, 64, 128)
+        initial[..., 0] = 1
+        dt = torch.zeros(x.shape[:3])
+        dt[:, 0] = 1
+        for begin in (128, 256, 384):
+            dt[:, begin : begin + 64] = -(2.0**100)
+        y, final = chunk_mamba2(
+            x,
+            dt,
+            torch.full((heads,), -(2.0**-100)),
+            b,
+            c,
+            z=torch.ones_like(x, requires_grad=training),
+            initial_state=initial,
+            output_final_state=True,
+            kernel_options={"backend": "warpdrive"},
         )
     assert not y.any()
     assert not final.any()

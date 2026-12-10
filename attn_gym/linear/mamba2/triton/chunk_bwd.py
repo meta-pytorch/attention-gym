@@ -543,16 +543,19 @@ def mamba2_chunk_bwd(
     dt_bias: torch.Tensor | None,
     cu_seqlens: torch.Tensor | None,
     pre_gate: torch.Tensor | None,
+    dt_eff: torch.Tensor,
     d_output: torch.Tensor,
     d_final_state: torch.Tensor | None,
     dt_softplus: bool,
     dt_min: float,
     dt_max: float,
+    need_dinitial: bool,
     autotune: bool,
 ) -> tuple[torch.Tensor, ...]:
     """Return ``(dx, ddt, dA, dB, dC, dD, dz, ddt_bias, d_initial_state)``.
 
-    ``pre_gate`` is the forward's pre-gate output ``Yc + D X``, required with ``z``.
+    ``pre_gate`` is the forward's pre-gate output ``Yc + D X``, required with ``z`` (the
+    registered op checks it).
     Gradients of absent optional inputs are empty tensors. Tokens past the terminal packed
     offset get zero gradients.
     """
@@ -568,9 +571,7 @@ def mamba2_chunk_bwd(
     dz = dD = None
     if z is not None:
         # The gate backward leaves a gate-free core cotangent for the scan kernels and reduces
-        # dD from its FP32 value.
-        if pre_gate is None or pre_gate.shape != x.shape:
-            raise ValueError("mamba2_chunk_bwd requires the pre-gate output with z")
+        # dD from its unrounded value.
         d_core, dz = torch.empty_like(d_output), torch.empty_like(z)
         token_blocks = triton.cdiv(batch * tokens, GATE_ROWS)
         gate_dD = (
@@ -609,12 +610,16 @@ def mamba2_chunk_bwd(
     }
     shapes = {"H": heads, "G": groups, "P": head_dim, "N": state_dim, "BT": CHUNK_SIZE}
 
-    step = transformed_dt(dt, dt_bias, dt_softplus, dt_min, dt_max)
+    step = (
+        dt_eff.view_as(dt)
+        if dt_eff.numel()
+        else transformed_dt(dt, dt_bias, dt_softplus, dt_min, dt_max)
+    )
     chunk_states = mamba2_chunk_states(x, step, A, B, initial_state, cu_seqlens, autotune)
     chunk_state_grads = torch.empty_like(chunk_states)
     d_initial_state = (
         x.new_empty(num_states, heads, head_dim, state_dim, dtype=torch.float32)
-        if initial_state is not None
+        if need_dinitial and initial_state is not None
         else None
     )
     num_segments, segment_length = segment_plan(num_states * heads, tokens, x.device)
@@ -725,17 +730,17 @@ def mamba2_chunk_bwd(
             **transform,
         )
 
-    empty = x.new_empty(0)
+    # A distinct empty tensor per absent input: the schema's outputs must not alias.
     return (
         dx,
         ddt.to(dt.dtype),
         dA_partial.sum(0).to(A.dtype),
         dB_partial[0] if splits == 1 else dB_partial.sum(0).to(B.dtype),
         dC_partial[0] if splits == 1 else dC_partial.sum(0).to(C.dtype),
-        empty if D is None else dD.to(D.dtype),
-        empty if dz is None else dz,
-        empty if dt_bias is None else ddt.sum((0, 1)).to(dt_bias.dtype),
-        empty if initial_state is None else d_initial_state.to(initial_state.dtype),
+        x.new_empty(0) if D is None else dD.to(D.dtype),
+        x.new_empty(0) if dz is None else dz,
+        x.new_empty(0) if dt_bias is None else ddt.sum((0, 1)).to(dt_bias.dtype),
+        x.new_empty(0) if d_initial_state is None else d_initial_state.to(initial_state.dtype),
     )
 
 

@@ -2,8 +2,9 @@
 
 The fused path carries the recurrent state and its cotangent in FP32 with FP32 log2 decays,
 stages chunk-entry states and the state-cotangent tape in the activation dtype as MMA operands,
-keeps the pre-gate output in FP32, and reduces ``dD`` from the FP32 gated cotangent
-``dy * silu(z)``, which the scan kernels read in the activation dtype. The oracle is the
+keeps the pre-gate output in FP32, forms the gate products in FP64, and reduces ``dD`` from
+the unrounded ``dy * silu(z) * x``; the scan kernels read ``dy * silu(z)`` in the activation
+dtype. The oracle is the
 FP64 token-by-token recurrence on the same rounded inputs; the FP32 eager recurrence sets the
 pointwise reference-error envelope. Each result pairs that pointwise check with an aggregate
 relative-RMS bound in BF16 epsilon, and the regressions below pin cases where a narrowing or an
@@ -20,6 +21,7 @@ import math
 import pytest
 import torch
 
+from attn_gym._backends.arch import cuda_runs_sm100_kernels
 from attn_gym.linear import (
     chunk_mamba2,
     paged_chunk_mamba2,
@@ -101,7 +103,8 @@ def evaluate(inputs, cotangents, precision, **kwargs):
         for name, tensor in inputs.items()
     }
     if precision is None:
-        output, state = chunk_mamba2(**leaves, impl="fused", output_final_state=True, **kwargs)
+        kwargs.setdefault("kernel_options", {"backend": "fused"})
+        output, state = chunk_mamba2(**leaves, output_final_state=True, **kwargs)
     else:
         output, state = recurrent_mamba2(
             **leaves, impl="reference", output_final_state=True, **kwargs
@@ -255,7 +258,7 @@ def test_gate_reads_the_fp32_pre_gate_output(dtype, skip, gate, training):
     inputs["z"] = torch.full_like(inputs["x"], gate)
     leaves = {name: tensor.requires_grad_(training) for name, tensor in inputs.items()}
     with torch.set_grad_enabled(training):
-        output, _ = chunk_mamba2(**leaves, impl="fused")
+        output, _ = chunk_mamba2(**leaves, kernel_options={"backend": "fused"})
     gate64 = inputs["z"].flatten()[0].double()  # the gate as rounded to the activation dtype
     expected = (skip * gate64 * torch.sigmoid(gate64)).to(dtype)
     assert torch.equal(output, torch.full_like(output, expected.item()))
@@ -564,7 +567,10 @@ def test_large_state_decays_in_fp32(dtype):
     initial_state[0, 0, 0, 0] = 65536.0
     with torch.no_grad():
         output, state = chunk_mamba2(
-            **inputs, initial_state=initial_state, impl="fused", output_final_state=True
+            **inputs,
+            initial_state=initial_state,
+            kernel_options={"backend": "fused"},
+            output_final_state=True,
         )
         _, expected = recurrent_mamba2(
             **inputs, initial_state=initial_state, impl="reference", output_final_state=True
@@ -599,3 +605,98 @@ def test_tiny_final_state_cotangent_reaches_decay_gradient(dtype):
     torch.testing.assert_close(
         actual["initial_state"].double(), high["initial_state"], rtol=FP32_CARRY_RTOL, atol=0
     )
+
+
+# The gate epilogue and the step-size transform are shared Triton kernels on both backends.
+TRAIN_BACKENDS = (
+    "fused",
+    pytest.param(
+        "warpdrive",
+        marks=pytest.mark.skipif(
+            not cuda_runs_sm100_kernels(), reason="warpdrive training requires an SM100 GPU"
+        ),
+    ),
+)
+
+
+def silu_terms(z: float) -> tuple[torch.Tensor, torch.Tensor]:
+    """FP64 ``(silu(z), silu'(z))``."""
+    gate = torch.tensor(z, dtype=torch.float64, device="cuda")
+    sigmoid = torch.sigmoid(gate)
+    return gate * sigmoid, sigmoid * (1 + gate * (1 - sigmoid))
+
+
+def one_token_gate_case(x: float, D: torch.Tensor, z: float) -> dict[str, torch.Tensor]:
+    """One BF16 token with ``B = C = 0``: the pre-gate output is ``D x``."""
+    xs = torch.full((1, 1, 1, 64), x, device="cuda", dtype=torch.bfloat16)
+    zeros = xs.new_zeros((1, 1, 1, 128))
+    return {"x": xs, "dt": torch.ones(1, 1, 1, device="cuda"),
+            "A": -torch.ones(1, device="cuda"), "B": zeros, "C": zeros.clone(), "D": D,
+            "z": torch.full_like(xs, z)}  # fmt: skip
+
+
+def gate_gradients(inputs, d_output, backend, names=("D", "z")):
+    leaves = {k: v.detach().requires_grad_(k in names) for k, v in inputs.items()}
+    output, _ = chunk_mamba2(**leaves, kernel_options={"backend": backend})
+    grads = torch.autograd.grad(output, [leaves[k] for k in names], d_output)
+    return output, dict(zip(names, grads, strict=True))
+
+
+@pytest.mark.parametrize("backend", TRAIN_BACKENDS)
+def test_gate_gradient_keeps_a_tiny_pre_gate_product(backend):
+    """``pre = D x = 2**-100``, ``z = -64`` and ``dy = 2**100``: ``dz = silu'(-64)`` is
+    representable, but ``pre silu'(z)`` alone underflows FP32."""
+    inputs = one_token_gate_case(1.0, torch.full((1,), 2.0**-100, device="cuda"), -64.0)
+    d_output = torch.full_like(inputs["x"], 2.0**100)
+    _, grads = gate_gradients(inputs, d_output, backend)
+    expected = silu_terms(-64.0)[1].to(torch.bfloat16)  # -1.00974e-26
+    assert expected != 0
+    assert torch.equal(grads["z"], expected.expand_as(grads["z"])), grads["z"]
+
+
+@pytest.mark.parametrize("per_channel", [False, True])
+@pytest.mark.parametrize("backend", TRAIN_BACKENDS)
+def test_skip_gradient_keeps_a_tiny_gated_cotangent(backend, per_channel):
+    """``x = 2**100``, ``dy = 2**-100``, ``z = -64``: ``dD = sum dy silu(z) x`` is
+    ``silu(-64) = -1.02644e-26`` per channel, but ``dy silu(z)`` alone underflows FP32."""
+    D = torch.zeros((1, 64) if per_channel else (1,), device="cuda")
+    inputs = one_token_gate_case(2.0**100, D, -64.0)
+    d_output = torch.full_like(inputs["x"], 2.0**-100)
+    _, grads = gate_gradients(inputs, d_output, backend)
+    expected = silu_terms(-64.0)[0] * (1 if per_channel else 64)
+    torch.testing.assert_close(grads["D"].double(), expected.expand(D.shape), rtol=1e-6, atol=0)
+
+
+@pytest.mark.parametrize("backend", TRAIN_BACKENDS)
+def test_gate_keeps_a_sigmoid_below_the_fp32_range(backend):
+    """``sigmoid(-90) = 8.2e-40`` is below the FP32 normal range and FP32 ``exp(90)``
+    overflows, yet ``pre = 2**126`` gives a finite gated output and ``dz`` near -6."""
+    inputs = one_token_gate_case(1.0, torch.full((1,), 2.0**126, device="cuda"), -90.0)
+    output, grads = gate_gradients(inputs, torch.ones_like(inputs["x"]), backend)
+    silu, d_silu = silu_terms(-90.0)
+    expected = (2.0**126 * silu).to(torch.bfloat16)
+    assert torch.equal(output, expected.expand_as(output)), output
+    with torch.no_grad():
+        recurrent, _ = recurrent_mamba2(**inputs)
+    assert torch.equal(recurrent, expected.expand_as(recurrent)), recurrent
+    expected = (2.0**126 * d_silu).to(torch.bfloat16)
+    assert torch.equal(grads["z"], expected.expand_as(grads["z"])), grads["z"]
+
+
+@pytest.mark.parametrize("backend", TRAIN_BACKENDS)
+def test_softplus_gradient_keeps_a_sigmoid_below_the_fp32_range(backend):
+    """Raw ``dt = -90`` with a ``2**80`` step-size cotangent (``x = 2**40``, ``B = C = 2**20``
+    on one channel): ``ddt = 2**80 sigmoid(-90) = 9.906e-16``, though FP32 ``sigmoid(-90)``
+    rounds to zero."""
+    inputs = one_token_gate_case(0.0, torch.zeros(1, device="cuda"), 0.0)
+    del inputs["D"], inputs["z"]
+    inputs["dt"].fill_(-90.0)
+    inputs["x"][..., 0] = 2.0**40
+    inputs["B"][..., 0] = inputs["C"][..., 0] = 2.0**20
+    d_output = torch.zeros_like(inputs["x"])
+    d_output[..., 0] = 1
+    leaves = {k: v.detach().requires_grad_(k == "dt") for k, v in inputs.items()}
+    output, _ = chunk_mamba2(**leaves, dt_softplus=True, kernel_options={"backend": backend})
+    (ddt,) = torch.autograd.grad(output, leaves["dt"], d_output)
+    expected = 2.0**80 * torch.sigmoid(torch.tensor(-90.0, dtype=torch.float64, device="cuda"))
+    torch.testing.assert_close(ddt.double(), expected.expand_as(ddt), rtol=1e-5, atol=0)

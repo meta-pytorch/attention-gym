@@ -3,7 +3,7 @@
 Inputs follow :func:`attn_gym.linear.chunk_mamba2` and :func:`~attn_gym.linear.paged_chunk_mamba2`
 after their public validation. The gate warp prepares the FP32 step and decay inline. The
 output epilogue applies ``D`` and ``silu(z)`` before rounding once to the IO dtype; it saves
-no training tapes.
+no training tapes. The training forward and backward live in ``warpdrive_train``.
 """
 
 from __future__ import annotations
@@ -65,7 +65,8 @@ def skip_rows(D: torch.Tensor, heads: int, head_dim: int) -> torch.Tensor:
 
 
 def scan_packed(x, dt, A, B, C, D, z, cu_seqlens, dt_bias, dt_softplus, dt_limit, **state):
-    """The packed output ``[batch * T, H, P]`` and the driver's final state."""
+    """The packed output ``[batch * T, H, P]`` and the driver's final state; ``state`` passes
+    the driver's state, split and training-tape arguments through."""
     heads, head_dim = x.shape[2:]
     return _driver().mamba2_forward(
         pack_tokens(C),

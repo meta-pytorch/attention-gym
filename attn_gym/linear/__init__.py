@@ -33,6 +33,7 @@ from attn_gym.linear.short_conv import ops as _short_conv_ops
 from attn_gym.linear.types import (
     GateTransform,
     Impl,
+    Mamba2Options,
     RecurrentKernelOptions,
     StateCheckpoints,
     TuningOptions,
@@ -66,6 +67,7 @@ GDN_OPS = [
 ]
 
 MAMBA2_OPS = [
+    "Mamba2Options",
     "chunk_mamba2",
     "paged_chunk_mamba2",
     "recurrent_mamba2",

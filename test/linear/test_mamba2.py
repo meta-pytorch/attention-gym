@@ -207,6 +207,10 @@ def test_validation_errors(override, message):
         ({"schedule": "static"}, ValueError, "unsupported chunk_mamba2 kernel options: schedule"),
         ({"backend": "triton"}, ValueError, r"kernel_options\['backend'\] must be 'auto'"),
         ({"autotune": 1}, TypeError, r"kernel_options\['autotune'\] must be a bool"),
+        *[
+            ({name: 1}, TypeError, rf"kernel_options\['{name}'\] must be a bool")
+            for name in ("bwd_range_safe", "bwd_fp32_partials", "bwd_direct_gate_grad")
+        ],
     ],
 )
 def test_rejects_invalid_kernel_options(impl, kernel_options, error, message):
@@ -217,7 +221,13 @@ def test_rejects_invalid_kernel_options(impl, kernel_options, error, message):
 def test_reference_ignores_kernel_options():
     inputs = make_inputs(5)
     expected = chunk_mamba2(**inputs, output_final_state=True)
-    options = {"autotune": False, "backend": "warpdrive"}
+    options = {
+        "autotune": False,
+        "backend": "warpdrive",
+        "bwd_range_safe": False,
+        "bwd_fp32_partials": False,
+        "bwd_direct_gate_grad": False,
+    }
     actual = chunk_mamba2(**inputs, output_final_state=True, kernel_options=options)
     for result, reference in zip(actual, expected, strict=True):
         assert torch.equal(result, reference)
