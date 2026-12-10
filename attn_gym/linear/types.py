@@ -44,6 +44,28 @@ class StateCheckpoints(NamedTuple):
     checkpoint_slots: torch.Tensor
 
 
+class SpecDecodeCheckpoints(NamedTuple):
+    """Select speculative decode in ``recurrent_gdn_decode`` and name its checkpoint slots.
+
+    ``packed_qkv`` holds ``N`` ragged verify rows (a token and its drafts) packed by the int32
+    ``[N + 1]`` offsets ``cu_seqlens``. Row ``i`` starts from the state in
+    ``state_indices[i]`` and writes the state after its token ``t`` to
+    ``checkpoint_slots[i, t]``, an int32 ``[N, W]`` table that may be strided. Non-positive
+    entries save nothing, and tokens past column ``W - 1`` still produce output but save
+    nothing, so they never reach another row's slots. The read slot may also appear in the
+    table: it is loaded before the row writes anything.
+
+    A caller holding vLLM-style ``(state_table [N, W], num_accepted_tokens [N])`` buffers
+    gathers the read slots once per step, before the layer loop, and passes ``state_table``
+    as ``checkpoint_slots``::
+
+        state_indices = state_table.gather(1, (num_accepted_tokens - 1).long()[:, None])[:, 0]
+    """
+
+    cu_seqlens: torch.Tensor
+    checkpoint_slots: torch.Tensor
+
+
 class ReplayState(NamedTuple):
     """Persistent token cache used by replay-backed paged KDA.
 
@@ -217,6 +239,7 @@ __all__ = [
     "KernelOptions",
     "RecurrentKernelOptions",
     "ReplayState",
+    "SpecDecodeCheckpoints",
     "SplitOptions",
     "StateCheckpoints",
     "TuningOptions",

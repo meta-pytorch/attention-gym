@@ -1,13 +1,16 @@
 """Correctness, registration, and capture tests for fused raw-ABI GDN decode."""
 
+from itertools import pairwise
+
 import pytest
 import torch
 import torch.nn.functional as F
 
 pytest.importorskip("triton")
 
-from attn_gym.linear import recurrent_gdn, recurrent_gdn_decode
-from attn_gym.linear.gdn.ops import recurrent_decode_op
+from attn_gym.linear import SpecDecodeCheckpoints, recurrent_gdn, recurrent_gdn_decode
+from attn_gym.linear._delta_rule.decode import _spec_decode_launch_config
+from attn_gym.linear.gdn.ops import recurrent_decode_op, recurrent_spec_decode_op
 from attn_gym.testing import strided_state_pool
 
 pytestmark = pytest.mark.skipif(
@@ -428,4 +431,275 @@ def test_decode_fullgraph_and_cuda_graph(
         graph.replay()
         torch.cuda.synchronize()
         torch.testing.assert_close(out, expected, rtol=0, atol=0)
+        torch.testing.assert_close(graph_pool, eager_pool, rtol=0, atol=0)
+
+
+def int32(values) -> torch.Tensor:
+    return torch.tensor(values, device="cuda", dtype=torch.int32)
+
+
+def read_slots(table: torch.Tensor, accepted: torch.Tensor) -> torch.Tensor:
+    """Gather each row's read slot as a vLLM-style caller does once per step.
+
+    An accepted count outside the table selects no slot, so that row is padding.
+    """
+    column = (accepted.long() - 1).clamp(0, table.shape[1] - 1)
+    slots = table.gather(1, column[:, None])[:, 0]
+    return torch.where((accepted >= 1) & (accepted <= table.shape[1]), slots, 0).int()
+
+
+def run_spec_decode(inputs, slots, table, cu_seqlens, **kwargs) -> torch.Tensor:
+    return recurrent_gdn_decode(
+        inputs["packed_qkv"],
+        inputs["raw_gate"],
+        inputs["raw_beta"],
+        inputs["A_log"],
+        inputs["dt_bias"],
+        inputs["state_cache"],
+        slots,
+        spec_decode=SpecDecodeCheckpoints(cu_seqlens, table),
+        **kwargs,
+    )
+
+
+def reference_spec_decode(inputs, slots, table, cu_seqlens):
+    """Run ordinary decode per token in FP32 and save each prefix state to its table column.
+
+    Null read slots make the row padding, and tokens past the table's last column save nothing.
+    """
+    pool = inputs["state_cache"].clone()
+    heads, value_dim = pool.shape[1:3]
+    output = inputs["packed_qkv"].new_zeros(inputs["packed_qkv"].shape[0], heads, value_dim)
+    width = table.shape[1]
+    for sequence, (start, end) in enumerate(pairwise(cu_seqlens.tolist())):
+        slot = int(slots[sequence])
+        if slot <= 0:
+            continue
+        working = pool.new_zeros((2, *pool.shape[1:]), dtype=torch.float32)
+        working[1] = pool[slot]
+        for column, token in enumerate(range(start, end)):
+            output[token] = recurrent_gdn_decode(
+                inputs["packed_qkv"][token : token + 1],
+                inputs["raw_gate"][:, token : token + 1],
+                inputs["raw_beta"][:, token : token + 1],
+                inputs["A_log"],
+                inputs["dt_bias"],
+                working,
+                int32([1]),
+            )[0, 0]
+            if column < width and table[sequence, column] > 0:
+                pool[table[sequence, column]] = working[1]
+    return output, pool
+
+
+@pytest.mark.parametrize(
+    ("value_dim", "sequence_heads", "width", "qkv_dtype", "capability", "expected"),
+    [
+        (128, 1, 1, torch.bfloat16, (10, 0), (4, 1)),
+        (128, 16, 1, torch.bfloat16, (10, 0), (4, 1)),
+        (128, 16, 2, torch.bfloat16, (10, 0), (2, 1)),
+        (128, 16, 8, torch.bfloat16, (10, 0), (2, 1)),
+        (128, 17, 2, torch.bfloat16, (10, 0), (4, 1)),
+        (128, 127, 8, torch.bfloat16, (10, 0), (4, 1)),
+        (128, 128, 8, torch.bfloat16, (10, 0), (8, 1)),
+        (128, 512, 1, torch.bfloat16, (10, 0), (4, 1)),
+        (128, 1024, 1, torch.bfloat16, (10, 0), (8, 1)),
+        # Only B200 (SM100) BF16 K = V = 128 was measured; the rest keeps the generic tiles.
+        (128, 1024, 4, torch.bfloat16, (10, 3), (16, 1)),
+        (128, 16, 32, torch.float16, (10, 0), (16, 1)),
+        (24, 8, 32, torch.bfloat16, (10, 0), (8, 4)),
+    ],
+)
+def test_spec_decode_launch_config(
+    value_dim, sequence_heads, width, qkv_dtype, capability, expected
+):
+    config = _spec_decode_launch_config(
+        sequence_heads, 1, value_dim, value_dim, width, qkv_dtype, capability
+    )
+    assert config == expected
+
+
+@pytest.mark.parametrize(
+    ("key_heads", "offsets", "accepted"),
+    [
+        pytest.param(None, (0, 4, 7), (1, 1), id="first-column"),
+        pytest.param(None, (0, 4, 7), (3, 2), id="accepted-prefix"),
+        pytest.param(2, (1, 4, 6), (4, 2), id="grouped-heads-padded"),
+        pytest.param(None, (2, 2, 2), (1, 1), id="all-padding"),
+        # Sequence 0 runs past the table: column 4 would be sequence 1's first slot.
+        pytest.param(None, (0, 6, 8), (2, 1), id="past-table"),
+        pytest.param(None, (0, 4, 7), (0, 5), id="accepted-out-of-range"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("dtype", "state_dtype"),
+    [
+        (torch.float32, torch.float32),
+        (torch.bfloat16, torch.float32),
+        (torch.float16, torch.float32),
+        (torch.bfloat16, torch.bfloat16),
+    ],
+)
+def test_spec_decode_matches_token_reference(key_heads, offsets, accepted, dtype, state_dtype):
+    """Each sequence resumes its read slot and saves every prefix; others are zero."""
+    inputs = make_decode_inputs(
+        batch=8, key_heads=key_heads, num_slots=10, dtype=dtype, state_dtype=state_dtype, seed=11
+    )
+    # Strided table whose row stride is twice its width, so reading past a row hits the next.
+    table = int32([[9, 0, 8, 0, 7, 0, 6, 0], [5, 0, 4, 0, 3, 0, 2, 0]])[:, ::2]
+    cu_seqlens = int32(offsets)
+    slots = read_slots(table, int32(accepted))
+    expected_output, expected_pool = reference_spec_decode(inputs, slots, table, cu_seqlens)
+    out = torch.full_like(expected_output[None], float("nan"))
+
+    assert run_spec_decode(inputs, slots, table, cu_seqlens, out=out) is out
+
+    # The kernel keeps state in registers across tokens while the oracle launches once per
+    # token, so FP32 checkpoints can differ by a few ULPs; BF16 checkpoints round once each.
+    torch.testing.assert_close(out[0], expected_output, rtol=1e-5, atol=1e-6)
+    pool_tolerance = {"rtol": 1e-5, "atol": 5e-7} if state_dtype is torch.float32 else {}
+    torch.testing.assert_close(inputs["state_cache"], expected_pool, **pool_tolerance)
+
+
+def test_spec_decode_branches_from_slot_outside_table():
+    """The read slot need not be in the checkpoint table, and the pool slot it names is kept."""
+    inputs = make_decode_inputs(batch=5, num_slots=10, seed=13)
+    table = int32([[2, 3, 4], [6, 7, 8]])
+    cu_seqlens, slots = int32([0, 3, 5]), int32([9, 6])
+    expected_output, expected_pool = reference_spec_decode(inputs, slots, table, cu_seqlens)
+    original_branch = inputs["state_cache"][9].clone()
+
+    out = run_spec_decode(inputs, slots, table, cu_seqlens)
+
+    torch.testing.assert_close(out[0], expected_output, rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(inputs["state_cache"], expected_pool, rtol=1e-5, atol=5e-7)
+    torch.testing.assert_close(inputs["state_cache"][9], original_branch, rtol=0, atol=0)
+
+
+def test_spec_decode_reuses_kernels_across_batches_and_widths(triton_compiles):
+    """Token, sequence and table-width counts and table strides stay runtime values."""
+    inputs = make_decode_inputs(
+        batch=514,
+        heads=4,
+        key_heads=2,
+        key_dim=128,
+        value_dim=128,
+        num_slots=513,
+        dtype=torch.bfloat16,
+    )
+    storage = torch.arange(1, 513, device="cuda", dtype=torch.int32)
+    strided_2 = torch.zeros(512, 2, device="cuda", dtype=torch.int32)
+    strided_2[:, 0] = storage
+    strided_16 = torch.zeros(512, 16, device="cuda", dtype=torch.int32)
+    strided_16[:, 0] = storage
+    capability = torch.cuda.get_device_capability()
+    configs = set()
+    for sequences, width, padding in (
+        (1, 1, 0),
+        (16, 1, 3),
+        (17, 2, 0),
+        (16, 4, 5),
+        (33, 3, 0),
+        (32, 8, 0),
+        (64, 8, 2),
+        (31, 8, 0),
+    ):
+        tokens = sequences * width + padding
+        rows = {name: inputs[name][..., :tokens, :] for name in ("raw_gate", "raw_beta")}
+        sliced = {**inputs, **rows, "packed_qkv": inputs["packed_qkv"][:tokens]}
+        cu_seqlens = torch.arange(sequences + 1, device="cuda", dtype=torch.int32) * width
+        for table in (
+            storage[: sequences * width].view(sequences, width),
+            storage.view(64, 8)[:sequences, :width],
+            strided_2.view(64, 8, 2)[:sequences, :width, 0],
+            strided_16.view(64, 8, 16)[:sequences, :width, 0],
+        ):
+            run_spec_decode(sliced, table[:, 0].contiguous(), table, cu_seqlens)
+        configs.add(
+            _spec_decode_launch_config(sequences, 4, 128, 128, width, torch.bfloat16, capability)
+        )
+
+    # One binary per (BV, warps) the heuristic picked, not per batch, width or table stride.
+    assert triton_compiles["_recurrent_delta_rule_spec_decode_kernel"] == len(configs)
+
+
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
+def test_spec_decode_custom_op_registration(state_dtype):
+    inputs = make_decode_inputs(
+        batch=3, heads=1, key_dim=16, value_dim=8, num_slots=5, state_dtype=state_dtype
+    )
+    torch.library.opcheck(
+        recurrent_spec_decode_op,
+        (
+            inputs["packed_qkv"],
+            inputs["raw_gate"],
+            inputs["raw_beta"],
+            inputs["A_log"],
+            inputs["dt_bias"],
+            inputs["state_cache"],
+            int32([3]),
+            int32([0, 3]),
+            int32([[4, 0, 3, 0, 2]])[:, ::2],
+            inputs["packed_qkv"].new_empty(1, 3, 1, 8),
+            0.25,
+        ),
+    )
+
+
+def test_spec_decode_validates_inputs():
+    inputs = make_decode_inputs(batch=5, num_slots=8)
+    table, cu_seqlens = int32([[7, 6, 5], [4, 3, 2]]), int32([0, 3, 5])
+    with pytest.raises(ValueError, match="state_indices must be contiguous int32"):
+        run_spec_decode(inputs, table, table, cu_seqlens)
+    with pytest.raises(ValueError, match="checkpoint_slots must be int32"):
+        run_spec_decode(inputs, table[:, 0].contiguous(), table[:1], cu_seqlens)
+    with pytest.raises(ValueError, match="has_initial_state"):
+        run_spec_decode(
+            inputs,
+            table[:, 0].contiguous(),
+            table,
+            cu_seqlens,
+            has_initial_state=torch.ones(2, device="cuda", dtype=torch.bool),
+        )
+
+
+def test_spec_decode_fullgraph_and_cuda_graph():
+    """Speculative metadata stays dynamic across torch.compile and CUDA graph replay."""
+    inputs = make_decode_inputs(
+        batch=5, heads=16, key_dim=128, value_dim=128, num_slots=8, dtype=torch.bfloat16, seed=12
+    )
+    table = int32([[7, 0, 6, 0, 5, 0, 0], [4, 0, 3, 0, 2, 0, 0]])[:, ::2][:, :3]
+    cu_seqlens, slots = int32([0, 3, 5]), int32([7, 3])
+    initial_pool = inputs["state_cache"].clone()
+
+    def run(pool: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:
+        return run_spec_decode({**inputs, "state_cache": pool}, slots, table, cu_seqlens, out=out)
+
+    def fresh_pool() -> torch.Tensor:
+        _storage, pool = strided_state_pool(8, 16, 128, 128)
+        return pool.copy_(initial_pool)
+
+    with torch.no_grad():
+        compiled = torch.compile(run, fullgraph=True)
+        compiled(fresh_pool())
+        graph_pool = fresh_pool()
+        graph_out = inputs["packed_qkv"].new_empty(1, 5, 16, 128)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            run(graph_pool, out=graph_out)
+
+        # Change device-resident metadata and inputs after capture and compilation.
+        graph_pool.copy_(initial_pool)
+        slots.copy_(int32([6, 4]))
+        inputs["packed_qkv"].mul_(0.9)
+        eager_pool, compiled_pool = fresh_pool(), fresh_pool()
+        expected = run(eager_pool)
+        actual = compiled(compiled_pool)
+        graph.replay()
+        torch.cuda.synchronize()
+
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        torch.testing.assert_close(compiled_pool, eager_pool, rtol=0, atol=0)
+        torch.testing.assert_close(graph_out, expected, rtol=0, atol=0)
         torch.testing.assert_close(graph_pool, eager_pool, rtol=0, atol=0)
