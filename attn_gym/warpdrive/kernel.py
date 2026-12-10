@@ -546,7 +546,7 @@ class WarpSpecialized(metaclass=_KernelType):
 
         smem = self.begin_roles()   # allocate and init barriers and payloads, TMEM alloc
         ...user SMEM tensors and context...
-        self.run_roles(ctx)         # init fence + CTA sync, dispatch, TMEM teardown
+        self.run_roles(ctx)         # init fence + CTA sync if needed, dispatch, TMEM teardown
 
     The layer owns barrier storage and initialization, arrival counts, TMEM allocation and
     teardown, ``setmaxnreg`` per role, warpgroup padding, and the trace-time protocol checks.
@@ -1568,18 +1568,26 @@ class WarpSpecialized(metaclass=_KernelType):
                     cute.arch.mbarrier_init(bars + offset + lane, rank_value(arrivals, rank))
 
     @cute.jit
-    def run_roles(self, params, trace_buffer=None):
+    def run_roles(self, params, trace_buffer=None, *, entry_sync: bool = True):
         """Dispatch the roles with the kernel's params, then tear down. ``trace_buffer``: the
         int64 profile buffer of a ``"globaltimer"`` trace (any shape; allocated by
-        ``trace_session.trace_session``); ignored by other backends."""
+        ``trace_session.trace_session``); ignored by other backends.
+
+        A single CTA syncs once before dispatch. ``entry_sync=False`` states that the kernel
+        body, before or after ``begin_roles``, accesses no memory that another thread's role
+        accesses with a conflicting write, so that sync orders nothing of the body's. Declared
+        mbarriers or TMEM keep it: it publishes their initialization and the TMEM base address.
+        A cluster always syncs."""
+        needs_sync = entry_sync or bool(self._ws_bars) or self._ws_tmem is not None
         params = self._role_context(params)
         self._ws_trace = self._start_trace(trace_buffer)
         clustered = self.cluster.size > 1
         if cutlass.const_expr(not clustered):
-            # Fences mbarrier.init and syncs the CTA; the same bar.sync publishes the TMEM base
-            # address written by tcgen05.alloc in begin_roles().
-            pipeline.pipeline_init_arrive()
-            pipeline.pipeline_init_wait()
+            if cutlass.const_expr(needs_sync):
+                # Fences mbarrier.init and syncs the CTA; the same bar.sync publishes the TMEM
+                # base address written by tcgen05.alloc in begin_roles().
+                pipeline.pipeline_init_arrive()
+                pipeline.pipeline_init_wait()
         else:
             # Every barrier of the cluster is initialized before any CTA arrives remotely.
             pipeline.pipeline_init_arrive(cluster_shape_mn=self.cluster.shape, is_relaxed=True)
@@ -1588,16 +1596,23 @@ class WarpSpecialized(metaclass=_KernelType):
                 self._ws_tmem.allocate(self.tmem_plan.alloc_cols)
                 self._ws_tmem.relinquish_alloc_permit()
                 cute.arch.sync_threads()  # publishes the TMEM base address
-        warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
-        rank = self.cluster.rank()
-        # setmaxnreg is .sync.aligned over a warpgroup: every warp of a group must execute the
-        # same instruction. Branch once per run of adjacent warpgroups with one budget (a
-        # warpgroup-uniform condition), adjust there, then split into roles inside that branch
-        # (as CUTLASS does), so ptxas still allocates each role's code under its budget.
-        groups = self._ws_budget_groups
-        for gi in cutlass.range_constexpr(len(groups)):
-            if _in_warpgroups(warp_idx, groups[gi][1]):
-                self._dispatch_group(groups[gi], params, warp_idx, rank)
+        uniform = _uniform_unit(self)
+        if cutlass.const_expr(uniform is not None):
+            # One role instance on every warp of every CTA, without a register budget: no
+            # warp or CTA test to branch on.
+            self._dispatch(uniform, params)
+        else:
+            warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
+            rank = self.cluster.rank()
+            # setmaxnreg is .sync.aligned over a warpgroup: every warp of a group must execute
+            # the same instruction. Branch once per run of adjacent warpgroups with one budget
+            # (a warpgroup-uniform condition), adjust there, then split into roles inside that
+            # branch (as CUTLASS does), so ptxas still allocates each role's code under its
+            # budget.
+            groups = self._ws_budget_groups
+            for gi in cutlass.range_constexpr(len(groups)):
+                if _in_warpgroups(warp_idx, groups[gi][1]):
+                    self._dispatch_group(groups[gi], params, warp_idx, rank)
         if cutlass.const_expr(clustered):
             # Remote arrivals into a CTA must land before it exits. Each thread-issued remote
             # arrive precedes that thread's cluster arrive (a release), and producers whose
@@ -2241,6 +2256,18 @@ def _teardown_drain(trace: RoleTrace):
             skip.suppress(kind, trace.role_name)
         else:
             nvvm.tcgen05_wait(kind=wait)
+
+
+def _uniform_unit(kernel: WarpSpecialized) -> tuple[RoleInstance, ...] | None:
+    """The only dispatch unit when it runs on every warp of every CTA with the default register
+    budget, else None. Host-side, at trace time."""
+    groups = kernel._ws_budget_groups
+    if len(groups) != 1 or len(groups[0][2]) != 1 or groups[0][0] is not None:
+        return None
+    unit = tuple(kernel._ws_roles[j] for j in groups[0][2][0])
+    warps = sorted(w for r in unit for w in r.warps)
+    everywhere = kernel.cluster.ctas(unit[0].cta) == kernel.cluster.ctas(ALL)
+    return unit if everywhere and warps == list(range(kernel.num_warps)) else None
 
 
 def _in_warpgroups(warp_idx, groups: tuple[int, ...]):

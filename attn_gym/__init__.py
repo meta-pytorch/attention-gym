@@ -12,6 +12,7 @@ from attn_gym.utils import (
 )
 
 __all__ = [
+    "backends",
     "benchmark_cuda_function_in_microseconds",
     "calculate_tflops",
     "cuda_kernel_profiler",
@@ -23,3 +24,7 @@ __all__ = [
     "sparse",
     "visualize_attention_scores",
 ]
+
+import attn_gym.backends
+
+attn_gym.backends._load_entry_points()

@@ -29,6 +29,7 @@ from attn_gym._backends.triton.utils import (
     launch_addressed,
     offset_strides,
     ptr_offset,
+    reflect_ftz_option,
 )
 from attn_gym.linear._delta_rule.paged_state import PagedState
 from attn_gym.linear._delta_rule.state_checkpoints import (
@@ -574,7 +575,7 @@ def _delta_h_launch(
         "USE_HAS_INITIAL_STATE": has_initial_state is not None,
         "SCALAR_GATE": scalar_gate,
         "FASTMATH": fastmath,
-        "enable_reflect_ftz": fastmath,
+        **reflect_ftz_option(fastmath),
         "num_warps": 4,
     }
     value_tiles = value_dim // block_value_dim

@@ -77,8 +77,8 @@ def resolve_intra_chunk_dtypes(
 ) -> str:
     """Choose intra-chunk operand dtypes from the Q/K/V kernel dtype, not the caller's dtype.
 
-    Replay uses BF16 even for FP16 inputs. Validate before dispatch so invalid combinations
-    fail on every backend, including during ``torch.compile`` tracing.
+    Replay uses BF16 even for FP16 inputs. The built-in CUDA and reference paths reject
+    incompatible choices, including during ``torch.compile`` tracing.
     """
     if compute_dtype == torch.float16:
         if intra_chunk_dtypes is not None:
