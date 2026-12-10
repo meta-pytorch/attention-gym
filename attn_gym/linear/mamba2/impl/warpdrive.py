@@ -118,6 +118,7 @@ def chunk_forward_warpdrive(
         dt_bias,
         dt_softplus,
         dt_limit,
+        split=True,
         initial_state=initial_state,
         output_final_state=output_final_state,
     )

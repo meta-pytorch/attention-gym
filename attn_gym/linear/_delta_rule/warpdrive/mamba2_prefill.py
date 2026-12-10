@@ -112,7 +112,7 @@ from attn_gym.warpdrive.cache import (
 )
 
 from . import umma
-from .common import CUTE_DTYPES, WORK_ITEM_FIELDS, resolve_paged_state
+from .common import CUTE_DTYPES, DSTATE_DST, WORK_ITEM_FIELDS, resolve_paged_state
 from .gate_scan import chunk_log2_cumsum
 from .gdn_prefill import (
     A_STAGES,
@@ -191,6 +191,7 @@ class Mamba2Prefill(GdnPrefillGmem):
         dt_limit: tuple[float, float] = NO_DT_LIMIT,
         has_dt_bias: bool = False,
         save_dt: bool = False,
+        implicit_first_state: bool = False,
     ):
         if not raw_dt and (dt_softplus or dt_limit != NO_DT_LIMIT or has_dt_bias or save_dt):
             raise ValueError("step transforms and a saved step require raw dt")
@@ -199,6 +200,11 @@ class Mamba2Prefill(GdnPrefillGmem):
         if save_pre_gate and (not has_out_gate or paged_state):
             raise ValueError("saving the pre-gate residual requires a dense, 16-bit gated output")
         self.save_pre_gate = save_pre_gate
+        if implicit_first_state and not use_initial_state:
+            # The stateless peel already starts every item without an accumulator; marking
+            # later pieces as continuations would accumulate into uninitialized TMEM.
+            raise ValueError("implicit_first_state requires use_initial_state")
+        self.implicit_first_state = implicit_first_state
         self.stores_gated_output = has_out_gate
         if self.stores_gated_output:
             # Paged stores carry a route predicate. Move eight registers/thread from compute0
@@ -236,6 +242,7 @@ class Mamba2Prefill(GdnPrefillGmem):
             + "_savepre" * self.save_pre_gate
             + "_rawdt" * self.raw_dt
             + step_name_suffix(self.has_dt_bias, self.dt_softplus, self.dt_limit, self.save_dt)
+            + "_implicit" * self.implicit_first_state
         )
 
     @property
@@ -489,6 +496,9 @@ class Mamba2Prefill(GdnPrefillGmem):
         while tile < total:
             item = WorkItem(params.work_items, tile)
             n_local = item.forward_chunks
+            if cutlass.const_expr(self.implicit_first_state):
+                # Only chain-source rows use DSTATE_DST as the first-piece marker.
+                first_piece = params.work_items[tile, DSTATE_DST] >= 0
             if n_local > 0:
                 cg0, issued = self.lookahead(params, cg0, issued, cg0_col, 0, tmem)
             if n_local > 1:
@@ -500,6 +510,11 @@ class Mamba2Prefill(GdnPrefillGmem):
                     stop = cutlass.min(n_local, 1)
                 for local in cutlass.range(peel, stop, 1, unroll=1):
                     member = local & 1
+                    accumulate = cutlass.Boolean(have_state)
+                    if cutlass.const_expr(self.implicit_first_state):
+                        # A first piece has no written seed row. Overwrite rather than
+                        # accumulate the possibly uninitialized fragment on its first chunk.
+                        accumulate = (local > 0) | ~first_piece
                     kq_idx = done % KQ_STAGES  # filled: its lookahead GEMM waited for it
                     kq_stage = kq_base + kq_idx * kq_stage_bytes
                     k_off = member * box
@@ -559,7 +574,7 @@ class Mamba2Prefill(GdnPrefillGmem):
                             desc_a,
                             qs_col,
                             k,
-                            cutlass.Boolean(True) if k > 0 else cutlass.Boolean(have_state),
+                            cutlass.Boolean(True) if k > 0 else accumulate,
                         )
                     ah.release()
                     self.commit_to("qs")
@@ -578,7 +593,7 @@ class Mamba2Prefill(GdnPrefillGmem):
                             desc_k_trans,
                             state_col,
                             k,
-                            cutlass.Boolean(True) if k > 0 else cutlass.Boolean(have_state),
+                            cutlass.Boolean(True) if k > 0 else accumulate,
                         )
                     self.commit_to("state")
                     with cute.arch.elect_one():  # releases the KQ stage

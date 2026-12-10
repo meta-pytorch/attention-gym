@@ -293,6 +293,7 @@ def chain_buffers(
     summary_scheduler: bool = True,
     entry_states: torch.Tensor | None = None,
     scalar_transition: bool = False,
+    prefixes: bool = False,
 ) -> dict:
     """Piece table, work-item tables, scheduler rings and FP32 piece states of an exact chain.
     A backward handed the forward's piece ``entry_states`` reads them as ``state_x`` and builds
@@ -317,12 +318,15 @@ def chain_buffers(
         "summary_count": words(table.summary_count, 1),
         "work_items": work_item_table(num_pieces * heads_out, device),
         "work_items_summary": work_item_table(table.item_rows, device),
-        "state_h": state() if entry_states is None else None,
-        "state_m": torch.empty(num_pieces, heads_out, dtype=torch.float32, device=device)
-        if scalar_transition
-        else state(dim_k),
         "state_x": state() if entry_states is None else entry_states,
     }
+    if not prefixes:
+        buffers["state_h"] = state() if entry_states is None else None
+        buffers["state_m"] = (
+            torch.empty(num_pieces, heads_out, dtype=torch.float32, device=device)
+            if scalar_transition
+            else state(dim_k)
+        )
     # KDA's summary claims work from a counter; GDN's is one-shot. The prologue zeroes
     # all counters in one contiguous buffer before their respective kernels launch.
     schedulers = int32(2 * (1 + summary_scheduler + backward), device)
