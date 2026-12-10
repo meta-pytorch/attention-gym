@@ -2,11 +2,19 @@
 
 import inspect
 from collections.abc import Callable
+from pathlib import Path
 
 import pytest
 import torch
 
 from attn_gym.warpdrive import ProtocolError, WarpSpecialized
+from attn_gym.warpdrive.named import TMEM_TEARDOWN_BARRIER_ID
+from attn_gym.warpdrive.ptx_check import (
+    capture_ptx,
+    check_bulk_copies,
+    check_tcgen05_sync,
+    read_ptx,
+)
 
 # Match a rejected CUDA launch, such as an oversized grid, in pytest.raises.
 # CuTeDSL may report the name or, on a fresh process's first launch, code 1
@@ -37,6 +45,28 @@ def record_work_counts(monkeypatch: pytest.MonkeyPatch, driver) -> list[torch.Te
     for name in ("run_warmup_forward", "run_warmup_backward"):
         monkeypatch.setattr(driver, name, recording(getattr(driver, name)))
     return counts
+
+
+def assert_state_pipeline_ptx(directory: Path, build, *args, **kwargs) -> None:
+    """Check the freshly compiled kernel's raw TMEM handoffs, teardown and bulk stores."""
+    with capture_ptx(directory):
+        build.__wrapped__(*args, **kwargs)
+    (artifact,) = directory.glob("*.ptx")
+    ptx = read_ptx(artifact)
+    findings = check_tcgen05_sync(ptx, teardown_barrier=TMEM_TEARDOWN_BARRIER_ID)
+    findings += check_bulk_copies(ptx)
+    assert not findings, "\n".join(f.describe() for f in findings)
+
+
+def assert_checked_pipeline(op: WarpSpecialized, *, tma: tuple[str, ...] = ()) -> None:
+    """Check the traced kernel's declared TMA stages, buffers, and handoffs."""
+    checks = op.checks()
+    assert checks.unbound_buffers == (), op.describe()
+    for name in tma:
+        assert checks.channels[name].tma == "verified", op.describe()
+    assert "potential hazard" not in checks.aliases.values(), op.describe()
+    assert "missing fence" not in checks.fences.values(), op.describe()
+    assert checks.liveness not in (None, "error", "possible deadlock"), op.describe()
 
 
 def raises_protocol(match: str, fn: Callable[[], object]) -> None:

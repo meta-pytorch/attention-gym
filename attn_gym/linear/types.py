@@ -286,9 +286,12 @@ class RecurrentKernelOptions(TuningOptions, total=False):
 
 
 # Accepted values and defaults of the option dicts above; see ``KernelOptionSpec``.
-SPLIT_OPTION_SPEC: KernelOptionSpec = {
+BACKEND_OPTION_SPEC: KernelOptionSpec = {
     **TUNING_OPTION_SPEC,
     "backend": (("auto", "fused", "warpdrive"), "auto"),
+}
+SPLIT_OPTION_SPEC: KernelOptionSpec = {
+    **BACKEND_OPTION_SPEC,
     "split_backward": (bool, False),
     "split_forward": (bool, False),
     **BATCH_INVARIANT_OPTION_SPEC,
