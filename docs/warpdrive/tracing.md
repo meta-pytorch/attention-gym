@@ -245,7 +245,7 @@ Each CTA gets `events_per_role` slots per role instance (default 1024). Excess r
 dropped with a `trace_session` warning. A buffer smaller than the grid records only the first
 CTAs.
 
-`trace_session.write_trace(path, kernel, ranges, split_waits=True, min_wait_ns=128, ...)` writes
+`trace_session.write_trace(path, kernel, ranges, split_waits=None, min_wait_ns=128, ...)` writes
 globaltimer or IKET ranges with one process per CTA and one track per role (or `<role> w<warp>`
 for multi-warp IKET captures; passing `None` for `kernel` infers roles from outermost ranges).
 By default, when wait ranges are present and no custom `flows` or callbacks (`name`, `args`,

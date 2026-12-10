@@ -415,6 +415,81 @@ def test_write_trace_guards_and_commit_wait(tmp_path):
     g3_slices = read_slices(write_trace(tmp_path / "g3.pftrace", op, grid3d))
     assert {s.process for s in g3_slices} == {"CTA 0,0,0", "CTA 0,1,0"}
 
+    # Explicit split_waits=True with raw-range callbacks raises ValueError instead of
+    # silently dropping splitting.
+    with pytest.raises(ValueError, match="split_waits=True"):
+        write_trace(
+            tmp_path / "conflict.pftrace", op, nu_ranges, split_waits=True, args=lambda _: {}
+        )
+
+    # Rotating producers and exclusive consumers qualify wait text instead of blaming all.
+    sm0 = SimpleNamespace(name="softmax[0]", first_warp=0, warps=(0,))
+    sm1 = SimpleNamespace(name="softmax[1]", first_warp=1, warps=(1,))
+    pv = SimpleNamespace(name="mma_pv", first_warp=2, warps=(2,))
+    rr_prod_ch = SimpleNamespace(
+        n=2,
+        producers=[(sm0, None), (sm1, None)],
+        consumers=[(pv, None)],
+        sharing=lambda side: Sharing.ROUND_ROBIN if side == "producer" else Sharing.JOIN,
+    )
+    excl_cons_ch = SimpleNamespace(
+        n=2,
+        producers=[(pv, None)],
+        consumers=[(sm0, None), (sm1, None)],
+        sharing=lambda side: Sharing.EXCLUSIVE if side == "consumer" else Sharing.JOIN,
+    )
+    op_rot = SimpleNamespace(
+        _collect=lambda: None,
+        _ws_roles=[sm0, sm1, pv],
+        _ws_chans={"p": rr_prod_ch, "kv": excl_cons_ch},
+    )
+    rot_slices = read_slices(
+        write_trace(
+            tmp_path / "rot.pftrace",
+            op_rot,
+            [
+                Range("mma_pv", 0, 800, (0,), warp=2),
+                Range("p.wait", 100, 300, (0,), warp=2),
+                Range("kv.acquire", 400, 600, (0,), warp=2),
+            ],
+        )
+    )
+    p_wait = next(s for s in rot_slices if s.name == "p.wait")
+    kv_acq = next(s for s in rot_slices if s.name == "kv.acquire")
+    assert p_wait.args["waiting_on"] == "one of softmax[0], softmax[1]"
+    assert "rotating ownership" in p_wait.args["meaning"]
+    assert kv_acq.args["waiting_on"] == "one of softmax[0], softmax[1]"
+    assert "freed by one of softmax[0], softmax[1]" in kv_acq.args["meaning"]
+
+    # Intervening stall between acquire and publish (GEMM MMA: acc.acquire -> ab.wait ->
+    # GEMMs -> acc publish) anchors epilogue arrow to the post-stall GEMM work, not pre-stall.
+    mma = SimpleNamespace(name="mma", first_warp=0, warps=(0,))
+    epi = SimpleNamespace(name="epilogue", first_warp=1, warps=(1,))
+    acc_ch = SimpleNamespace(n=1, producers=[(mma, None)], consumers=[(epi, None)])
+    op_gemm = SimpleNamespace(
+        _collect=lambda: None, _ws_roles=[mma, epi], _ws_chans={"acc": acc_ch}
+    )
+    gemm_slices = read_slices(
+        write_trace(
+            tmp_path / "gemm.pftrace",
+            op_gemm,
+            [
+                Range("mma", 0, 600, (0,), warp=0),
+                Range("acc.acquire", 10, 20, (0,), warp=0),
+                Range("ab.wait", 50, 300, (0,), warp=0),
+                Range("epilogue", 0, 900, (0,), warp=1),
+                Range("acc.wait", 0, 610, (0,), warp=1),
+            ],
+        )
+    )
+    gemm_src = {fid: s for s in gemm_slices for fid in s.flows_out}
+    epi_work = next(s for s in gemm_slices if s.track == "epilogue" and s.start_ns == 610)
+    assert len(epi_work.flows_in) == 1
+    assert (gemm_src[epi_work.flows_in[0]].start_ns, gemm_src[epi_work.flows_in[0]].end_ns) == (
+        300,
+        600,
+    )
+
     # Misspelled keyword options raise TypeError even on the post-processed path.
     with pytest.raises(TypeError, match="unexpected keyword"):
         write_trace(tmp_path / "typo.pftrace", op, nu_ranges, thred=lambda r: r.name)

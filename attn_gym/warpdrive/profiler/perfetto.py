@@ -13,6 +13,7 @@ import hashlib
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
+from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 
 from attn_gym.warpdrive.profiler.ranges import Range
@@ -71,12 +72,27 @@ class _Track:
 def nesting_lanes(slices: list[_Slice]) -> list[list[_Slice]]:
     """Split one track's slices into lanes on which every two slices nest or are disjoint.
 
-    Slices are placed by start, longer first. A lane takes a slice that starts after its open
-    slices end or fits inside its innermost open one.
+    Slices are placed by start, longer first, except an empty slice flowing into a slice
+    starting at the same tick is placed first so it closes before the target opens. A lane
+    takes a slice that starts after its open slices end or fits inside its innermost open one.
     """
+    incoming_at: dict[int, set[int]] = defaultdict(set)
+    for item in slices:
+        if item.flows_in:
+            incoming_at[item.start_ns].update(item.flows_in)
+
+    def _lane_key(item: _Slice) -> tuple[int, int, int]:
+        incoming = incoming_at.get(item.start_ns)
+        precedes_at_start = (
+            item.start_ns == item.end_ns
+            and bool(incoming)
+            and any(fid in incoming for fid in item.flows_out)
+        )
+        return (item.start_ns, 0 if precedes_at_start else 1, -item.end_ns)
+
     lanes: list[list[_Slice]] = []
     open_ends: list[list[int]] = []
-    for item in sorted(slices, key=lambda item: (item.start_ns, -item.end_ns)):
+    for item in sorted(slices, key=_lane_key):
         for lane, ends in zip(lanes, open_ends, strict=True):
             while ends and ends[-1] <= item.start_ns:
                 ends.pop()
@@ -151,21 +167,15 @@ def _ordered_events(
     lane at the same timestamp). Raises ``ValueError`` on cyclic equal-timestamp flows.
     """
     for ts in sorted(events_by_ts):
-        by_lane = events_by_ts[ts]
         nodes: list[tuple[int, tuple]] = []
-        succs: list[list[int]] = []
-        indeg: list[int] = []
+        sorter: TopologicalSorter[int] = TopologicalSorter()
         flow_src: dict[int, int] = {}
-        for lane_id, lane_events in by_lane.items():
+        for lane_id, lane_events in events_by_ts[ts].items():
             prev: int | None = None
             for payload in lane_events:
                 node = len(nodes)
                 nodes.append((lane_id, payload))
-                succs.append([])
-                indeg.append(0)
-                if prev is not None:
-                    succs[prev].append(node)
-                    indeg[node] += 1
+                sorter.add(node) if prev is None else sorter.add(node, prev)
                 prev = node
                 if payload[0] == "slice" and payload[1] is not None:
                     for fid in payload[1].flows_out:
@@ -175,32 +185,25 @@ def _ordered_events(
                 for fid in payload[1].flows_in:
                     src = flow_src.get(fid)
                     if src is not None:
-                        if src == node:
-                            raise ValueError(
-                                f"cyclic flow dependency at {ts} ns involving flow {fid}"
-                            )
-                        succs[src].append(node)
-                        indeg[node] += 1
-        ready = [node for node, deg in enumerate(indeg) if deg == 0]
-        emitted = 0
-        for node in ready:
-            emitted += 1
+                        sorter.add(node, src)
+        try:
+            order = list(sorter.static_order())
+        except CycleError as err:
+            cycle_fids = sorted(
+                {
+                    fid
+                    for node in err.args[1]
+                    for payload in (nodes[node][1],)
+                    if payload[0] == "slice" and payload[1] is not None
+                    for fid in (*payload[1].flows_in, *payload[1].flows_out)
+                }
+            )
+            raise ValueError(
+                f"cyclic flow dependency at {ts} ns involving flows {cycle_fids}"
+            ) from None
+        for node in order:
             lane_id, payload = nodes[node]
             yield ts, lane_id, payload
-            for nxt in succs[node]:
-                indeg[nxt] -= 1
-                if indeg[nxt] == 0:
-                    ready.append(nxt)
-        if emitted < len(nodes):
-            cycle_fids = sorted(
-                fid
-                for node, deg in enumerate(indeg)
-                if deg > 0
-                for payload in (nodes[node][1],)
-                if payload[0] == "slice" and payload[1] is not None
-                for fid in (*payload[1].flows_in, *payload[1].flows_out)
-            )
-            raise ValueError(f"cyclic flow dependency at {ts} ns involving flows {cycle_fids}")
 
 
 def add_annotation(event, name: str, value: object) -> None:

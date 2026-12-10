@@ -13,9 +13,11 @@ from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, replace
+from itertools import groupby
+from operator import itemgetter
 from pathlib import Path
 
-from attn_gym.warpdrive.channels import Sharing, Slots
+from attn_gym.warpdrive.channels import Sharing
 from attn_gym.warpdrive.profiler.host import ProfileSession, profile_session
 from attn_gym.warpdrive.profiler.perfetto import TraceBuilder, stable_id, write_ranges
 from attn_gym.warpdrive.profiler.ranges import (
@@ -229,16 +231,7 @@ def _split_envelope(
         include_end_zero: bool = False,
     ) -> None:
         nonlocal region_idx, active_regions, short_idx, active_short
-        if end_ns <= start_ns:
-            if include_end_zero:
-                while region_idx < len(regions) and regions[region_idx].start_ns <= end_ns:
-                    region = regions[region_idx]
-                    if region.duration_ns == 0 and region.start_ns == end_ns:
-                        payload = env.payload if region.payload is None else region.payload
-                        pieces.append(_SplitItem(replace(region, payload=payload), prev_w, next_w))
-                    else:
-                        active_regions.append(region)
-                    region_idx += 1
+        if end_ns < start_ns or (end_ns == start_ns and not include_end_zero):
             return
         region_idx, active_regions = _advance_active(
             regions, region_idx, active_regions, start_ns, end_ns, include_end_zero
@@ -384,6 +377,8 @@ class _ChannelInfo:
     producers: tuple[str, ...]
     consumers: tuple[str, ...]
     uniform_epochs: bool
+    prod_non_join: bool = False
+    cons_non_join: bool = False
 
 
 def _outermost_non_wait_names(track: list[Range]) -> set[str]:
@@ -448,23 +443,22 @@ def _channel_metadata(kernel) -> dict[str, _ChannelInfo]:
         scope = getattr(ch, "scope", None)
         cta_local = not scope.pair if scope is not None else cluster_is_single
         sharing = getattr(ch, "sharing", None)
-        join_only = (
-            sharing("producer") == Sharing.JOIN and sharing("consumer") == Sharing.JOIN
-            if callable(sharing)
-            else True
-        )
-        no_fixed_slots = all(slot is None for _, slot in ch.producers) and all(
-            slot is None for _, slot in ch.consumers
-        )
+        prod_non_join = callable(sharing) and sharing("producer") != Sharing.JOIN
+        cons_non_join = callable(sharing) and sharing("consumer") != Sharing.JOIN
+        owned_epochs = getattr(ch, "owned_epochs", prod_non_join or cons_non_join)
+        fixed = getattr(ch, "fixed", False)
+        slot_bound = any(slot is not None for _, slot in (*ch.producers, *ch.consumers))
         uniform = (
             cta_local
-            and not isinstance(ch, Slots)
+            and not fixed
+            and not owned_epochs
+            and not slot_bound
             and len(prods) == 1
             and bool(cons)
-            and join_only
-            and no_fixed_slots
         )
-        info[cname] = _ChannelInfo(ch.n, prods, cons, uniform)
+        info[cname] = _ChannelInfo(
+            ch.n, prods, cons, uniform, prod_non_join, cons_non_join or fixed or slot_bound
+        )
     return info
 
 
@@ -600,15 +594,24 @@ def _wait_args(item: Range, role: str, channels: dict[str, _ChannelInfo]) -> dic
         args.update(ring_depth=info.depth, producers=prods, consumers=cons)
         if kind in _DATA_WAIT_OPS:
             if prods:
-                args["waiting_on"] = prods
+                args["waiting_on"] = (
+                    f"one of {prods}" if info.prod_non_join and len(info.producers) > 1 else prods
+                )
+            src_desc = (
+                f"{prods} (rotating ownership)"
+                if info.prod_non_join and len(info.producers) > 1
+                else (prods or "external producer")
+            )
             args["meaning"] = (
-                f"{role} waiting for data from {prods or 'external producer'} "
-                f"on {ch} (depth={info.depth})"
+                f"{role} waiting for data from {src_desc} on {ch} (depth={info.depth})"
             )
         elif kind in ("acquire", "tail"):
             if cons:
-                args["waiting_on"] = cons
-            freed = f", freed by {cons}" if cons else ""
+                args["waiting_on"] = (
+                    f"one of {cons}" if info.cons_non_join and len(info.consumers) > 1 else cons
+                )
+            freed_by = f"one of {cons}" if info.cons_non_join and len(info.consumers) > 1 else cons
+            freed = f", freed by {freed_by}" if cons else ""
             action = (
                 "waiting for empty slot" if kind == "acquire" else "draining outstanding slots"
             )
@@ -746,27 +749,32 @@ def _blocking_flows(
             for occ, ev in enumerate(evs):
                 occ_lookup.setdefault((cta, role, ch, kind, ev.start_ns, ev.end_ns), occ)
 
-    def _find_source(cta: tuple[int, ...], role: str, ts_ns: int, dst_start: int) -> int | None:
+    def _find_last_work(
+        cta: tuple[int, ...], role: str, after_ns: int, before_ns: int, dst_start: int
+    ) -> int | None:
+        # Publication/release timestamps are unrecorded, so pick the latest non-wait work
+        # slice on ``role`` in ``[after_ns, before_ns]`` (capped at ``dst_start``). This
+        # points past any intervening stall (e.g. ab.wait inside MMA's acc.produce) while
+        # stopping before the next epoch's acquire/wait.
         warp = role_first_warp.get(role)
         key = (cta, warp)
         outer = outer_by_track.get(key)
         if warp is None or not outer:
             return None
-        pos = bisect.bisect_right(outer_starts[key], ts_ns) - 1
-        # Prefer a work slice strictly containing ts_ns (start < ts <= end) so an event
-        # ending at an envelope boundary attributes to the finishing item, not the next one.
-        # Never substitute a blocking wait slice when producer work starts after dst_start.
+        upper_ts = min(before_ns, dst_start)
+        pos = bisect.bisect_right(outer_starts[key], upper_ts) - 1
         fallback: int | None = None
-        for probe in (pos - 1, pos, pos + 1):
-            if 0 <= probe < len(outer):
-                idx = outer[probe]
-                item = slices[idx].item
-                if is_wait_operation(item.name) or item.start_ns > dst_start:
-                    continue
-                if item.start_ns < ts_ns <= item.end_ns:
-                    return idx
-                if item.start_ns <= ts_ns <= item.end_ns and fallback is None:
-                    fallback = idx
+        for probe in range(pos, -1, -1):
+            idx = outer[probe]
+            item = slices[idx].item
+            if item.end_ns < after_ns:
+                break
+            if is_wait_operation(item.name):
+                continue
+            if item.start_ns < before_ns:
+                return idx
+            if fallback is None:
+                fallback = idx
         return fallback
 
     flows_out: dict[int, list[int]] = defaultdict(list)
@@ -793,7 +801,12 @@ def _blocking_flows(
             prod = info.producers[0]
             pevs = op_events.get((item.cta, prod, ch, "acquire"), ())
             if occ < len(pevs) and pevs[occ].end_ns <= item.end_ns:
-                src_idx = _find_source(item.cta, prod, pevs[occ].end_ns, dst_start)
+                before_ns = (
+                    min(item.end_ns, pevs[occ + 1].start_ns)
+                    if occ + 1 < len(pevs)
+                    else item.end_ns
+                )
+                src_idx = _find_last_work(item.cta, prod, pevs[occ].end_ns, before_ns, dst_start)
         elif (
             kind == "acquire"
             and occ >= info.depth
@@ -806,7 +819,14 @@ def _blocking_flows(
             con = info.consumers[0]
             cevs = op_events.get((item.cta, con, ch, "wait"), ())
             if target_occ < len(cevs) and cevs[target_occ].end_ns <= item.end_ns:
-                src_idx = _find_source(item.cta, con, cevs[target_occ].end_ns, dst_start)
+                before_ns = (
+                    min(item.end_ns, cevs[target_occ + 1].start_ns)
+                    if target_occ + 1 < len(cevs)
+                    else item.end_ns
+                )
+                src_idx = _find_last_work(
+                    item.cta, con, cevs[target_occ].end_ns, before_ns, dst_start
+                )
         if src_idx is not None and src_idx != dst_idx and (src_idx, dst_idx) not in seen_pairs:
             fid = stable_id("wd_flow", len(seen_pairs))
             seen_pairs.add((src_idx, dst_idx))
@@ -816,22 +836,11 @@ def _blocking_flows(
 
 
 def _emit_step_counter(
-    builder: TraceBuilder,
-    track_uuid: int,
-    events: list[tuple[int, int]],
-    *,
-    clamp_zero: bool = False,
+    builder: TraceBuilder, track_uuid: int, events: list[tuple[int, int]]
 ) -> None:
-    events.sort()
     val = 0
-    idx = 0
-    while idx < len(events):
-        ts = events[idx][0]
-        delta = 0
-        while idx < len(events) and events[idx][0] == ts:
-            delta += events[idx][1]
-            idx += 1
-        val = max(0, val + delta) if clamp_zero else val + delta
+    for ts, group in groupby(sorted(events), key=itemgetter(0)):
+        val += sum(delta for _, delta in group)
         builder.counter(track_uuid, ts, val)
 
 
@@ -1114,7 +1123,7 @@ def write_trace(
     kernel,
     ranges: list[Range],
     *,
-    split_waits: bool = True,
+    split_waits: bool | None = None,
     min_wait_ns: int = 128,
     name: Callable[[Range], str] | None = None,
     args: Callable[[Range], dict] | None = None,
@@ -1126,18 +1135,32 @@ def write_trace(
     and one named track per role (or ``<role> w<warp>`` when multi-warp IKET ranges are
     present). ``kernel`` may be ``None`` to infer roles from outermost ranges.
 
-    When ``ranges`` contain wait operations and ``split_waits`` is True (and no custom
-    ``name``, ``args``, ``flows``, ``thread_dur``, or ``process`` option is passed), automatic
+    By default (``split_waits=None``), when ``ranges`` contain wait operations and no custom
+    ``name``, ``args``, ``flows``, ``thread_dur``, or ``process`` option is passed, automatic
     post-processing carves each role envelope into alternating solid work slices (named from
     user ``trace_region``s or surrounding channel ops) and faded blocking waits (folding waits
     shorter than ``min_wait_ns`` into work with ``folded_ops`` args), adds blocking-only
     channel arrows (assuming complete, non-resynchronized epoch histories), and emits
     active-role and matched acquire-to-pickup counters for stalled uniform-epoch rings. Pass
     ``split_waits=False`` or custom ``write_ranges`` options to write raw ranges directly
-    (wait fading still applies unless ``thread_dur`` is supplied).
+    (wait fading still applies unless ``thread_dur`` is supplied); combining explicit
+    ``split_waits=True`` with custom raw-range options raises ``ValueError``.
     """
     if min_wait_ns < 0:
         raise ValueError(f"min_wait_ns must be non-negative, got {min_wait_ns}")
+    flows_tuple = tuple(flows) if flows is not None else ()
+    has_custom_options = (
+        name is not None
+        or args is not None
+        or thread_dur is not None
+        or process is not None
+        or bool(flows_tuple)
+    )
+    if split_waits is True and has_custom_options:
+        raise ValueError(
+            "split_waits=True cannot be combined with custom raw-range options "
+            "(name, args, flows, thread_dur, process); omit them or pass split_waits=False"
+        )
     track_roles, role_first_warp, role_order = _role_metadata(kernel, ranges)
     multi_warp = _multi_warp_roles(ranges, track_roles)
     role_num_warps: dict[str, int] = (
@@ -1147,15 +1170,8 @@ def write_trace(
     )
     channels = _channel_metadata(kernel)
     has_waits = any(is_wait_operation(item.name) for item in ranges)
-    flows_tuple = tuple(flows) if flows is not None else ()
-    has_custom_options = (
-        name is not None
-        or args is not None
-        or thread_dur is not None
-        or process is not None
-        or bool(flows_tuple)
-    )
-    if split_waits and has_waits and not has_custom_options:
+    do_split = (not has_custom_options) if split_waits is None else split_waits
+    if do_split and has_waits:
         return _write_postprocessed_trace(
             path,
             ranges,

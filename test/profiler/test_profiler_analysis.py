@@ -308,6 +308,23 @@ def test_write_ranges_encodes_thread_dur_for_disjoint_and_nested_slices(tmp_path
     )
     assert inst_pkt.track_event.track_uuid == ml_lanes[0].uuid
 
+    # An empty slice flowing into a longer slice starting at the same tick on one lane
+    # closes before the longer slice opens (valid non-nested order, no false cycle).
+    empty_flow = TraceBuilder()
+    efp = empty_flow.process("p", "CTA 0")
+    eft = empty_flow.track(efp, "r", "role")
+    empty_flow.slice(eft, 5, 5, "a", flows_out=(7,))
+    empty_flow.slice(eft, 5, 9, "b", flows_in=(7,))
+    ef_path = empty_flow.write(tmp_path / "empty_flow.pftrace")
+    ef_trace = Trace()
+    ef_trace.ParseFromString(ef_path.read_bytes())
+    ef_begins = [
+        p.track_event.name
+        for p in ef_trace.packet
+        if p.HasField("track_event") and p.track_event.type == TrackEvent.TYPE_SLICE_BEGIN
+    ]
+    assert ef_begins == ["a", "b"]
+
     # Cyclic equal-timestamp flows raise ValueError rather than silently dropping flows.
     cyc = TraceBuilder()
     cycp = cyc.process("p", "CTA 0")
