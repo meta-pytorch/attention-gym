@@ -16,9 +16,10 @@ transformed step sizes ``v``, and maps ``dv`` back through the transform
 
 1. ``mamba2_gate_bwd_kernel`` reads the forward's stored pre-gate output ``Yc + D X`` and forms
    ``dz = dy * (Yc + D X) * silu'(z)`` and the core cotangent ``dY = dy * silu(z)``
-   elementwise, so the scan kernels below never see the gate. It reduces ``dD`` from the FP32
-   ``dY`` and stores ``dY`` in the input dtype, the dtype in which the ``dx``, ``dB``, and
-   ``dC`` products (and ``dx``'s skip term, as in ``mamba_ssm``) consume it.
+   elementwise, so the scan kernels below never see the gate. It reduces ``dD`` from ``dY X``
+   products formed from the unrounded ``dY`` and stores ``dY`` in the input dtype, the dtype in
+   which the ``dx``, ``dB``, and ``dC`` products (and ``dx``'s skip term, as in ``mamba_ssm``)
+   consume it.
 2. :func:`mamba2_chunk_states` reruns the forward scan to store each chunk's ``S_in``.
 3. ``mamba2_state_bwd_kernel`` scans chunks in reverse per ``(sequence, head, P tile)``,
    storing each chunk's ``dS_out`` in the input dtype and carrying
@@ -65,6 +66,7 @@ from __future__ import annotations
 import torch
 import triton
 import triton.language as tl
+from triton.language.target_info import is_cuda
 
 from attn_gym._backends.triton.tune import TritonTuner
 from attn_gym._backends.triton.utils import LOG2_E, launch_addressed
@@ -83,6 +85,7 @@ from attn_gym.linear.mamba2.triton.chunk_fwd import (
     p_tile_configs,
     prune_p_tiles,
     scale_by_exp2,
+    scaled_sigmoid,
     segment_plan,
     segment_ptrs,
     sequence_span,
@@ -114,32 +117,56 @@ def mamba2_gate_bwd_kernel(
     IS_VARLEN: tl.constexpr,
 ):
     """One ``[BLOCK_T tokens, P]`` tile of one head; ``dD`` partials are per token block."""
-    token_block, head = tl.program_id(0), tl.program_id(1)
-    # Flattened ``B * T`` token rows can pass int32.
-    rows = token_block.to(tl.int64) * BLOCK_T + tl.arange(0, BLOCK_T)
+    # Neighboring CTAs stream neighboring heads, not 32 strided rows of the same head.
+    # Keep token blocks on CUDA grid X: their count can exceed the 65535 limit on grid Y.
+    tile = tl.program_id(1).to(tl.int64) * tl.num_programs(0) + tl.program_id(0)
+    token_block, head = tile // H, tile % H
+    rows = token_block * BLOCK_T + tl.arange(0, BLOCK_T)
     offs_p = tl.arange(0, BLOCK_P)
     mask_p = offs_p < P
     mask = (rows < tokens)[:, None] & mask_p[None, :]
     offs = rows[:, None] * (H * P) + head * P + offs_p[None, :]
-    d_out = tl.load(dy + offs, mask=mask, other=0.0).to(tl.float32)
-    gate = tl.load(z + offs, mask=mask, other=0.0).to(tl.float32)
-    output = tl.load(pre_gate + offs, mask=mask, other=0.0).to(tl.float32)
-    sigmoid = tl.sigmoid(gate)
-    d_gate = d_out * output * sigmoid * (1.0 + gate * (1.0 - sigmoid))
-    d_out *= gate * sigmoid
+    live = mask
     if IS_VARLEN:
-        # Tokens past the terminal offset hold unwritten forward output and get zero gradient.
-        valid = rows < tl.load(cu_seqlens + num_sequences)
-        d_gate = tl.where(valid[:, None], d_gate, 0.0)
-        d_out = tl.where(valid[:, None], d_out, 0.0)
-    tl.store(dz + offs, d_gate.to(dz.dtype.element_ty), mask=mask)
-    tl.store(d_core + offs, d_out.to(d_core.dtype.element_ty), mask=mask)
+        # Tokens past the terminal offset may hold anything, even NaN: they load as zero and get
+        # zero gradients.
+        live &= (rows < tl.load(cu_seqlens + num_sequences))[:, None]
+    # Issue the residual and skip loads ahead of the sigmoid; the wide products need both.
+    output = tl.load(pre_gate + offs, mask=live, other=0.0).to(tl.float32).to(tl.float64)
     if HAS_D:
-        # Masked like d_out: capacity past the terminal offset may hold any x, even NaN.
-        if IS_VARLEN:
-            mask &= valid[:, None]
-        skip = d_out * tl.load(x + offs, mask=mask, other=0.0).to(tl.float32)
-        partial = token_block.to(tl.int64) * H + head
+        x_value = tl.load(x + offs, mask=live, other=0.0)
+    gate = tl.load(z + offs, mask=live, other=0.0).to(tl.float32)
+    d_out = tl.load(dy + offs, mask=live, other=0.0).to(tl.float32)
+    sigmoid, unscale = scaled_sigmoid(gate)
+    silu = gate * sigmoid
+    # SiLU' = sigmoid * (1 + z * (1 - sigmoid)); only the outer sigmoid stays scaled.
+    d_silu = sigmoid * (1.0 + gate * (1.0 - sigmoid * unscale))
+    scaled_out = d_out * unscale
+    if (
+        is_cuda()
+        and dy.dtype.element_ty == tl.float16
+        and (not HAS_D or x.dtype.element_ty == tl.float16)
+    ):
+        # Scaling any FP16 by 2^-64 is exact in FP32. The scaled product of two FP16
+        # inputs needs at most 22 significand bits; its least nonzero magnitude is 2^-112.
+        wide_out = scaled_out.to(tl.float64)
+        if HAS_D:
+            # Round once, without FTZ or contraction into the per-channel row reduction.
+            skip = tl.inline_asm_elementwise(
+                "mul.rn.f32 $0, $1, $2;", "=f,f,f", [scaled_out * x_value, silu],
+                dtype=tl.float32, is_pure=True, pack=1,
+            )  # fmt: skip
+    else:
+        # Apply the shared power of two once. Here dy*x and dy*pre are exact in FP64,
+        # including for BF16 operands whose product is outside the FP32 normal range.
+        wide_out = d_out.to(tl.float64) * unscale.to(tl.float64)
+        if HAS_D:
+            skip = (wide_out * x_value.to(tl.float64) * silu.to(tl.float64)).to(tl.float32)
+    d_gate = wide_out * output * d_silu.to(tl.float64)
+    tl.store(d_core + offs, (scaled_out * silu).to(d_core.dtype.element_ty), mask=mask)
+    tl.store(dz + offs, d_gate.to(dz.dtype.element_ty), mask=mask)
+    if HAS_D:
+        partial = token_block * H + head
         if D_PER_CHANNEL:
             tl.store(dD_partial + partial * P + offs_p, tl.sum(skip, axis=0), mask=mask_p)
         else:
@@ -155,14 +182,17 @@ def transform_dt_grad(
     DT_MAX: tl.constexpr,
     HAS_DT_LIMIT: tl.constexpr,
 ):
-    """Derivative of :func:`transform_dt` with respect to ``dt_raw``.
+    """FP64 derivative of :func:`transform_dt` with respect to ``dt_raw``.
 
-    Like ``Tensor.clamp``, the clamp passes no gradient at its bounds.
+    FP32 ``sigmoid(u)`` leaves the normal range below ``u = -87``, where a large cotangent still
+    has a representable gradient (:func:`scaled_sigmoid`). Like ``Tensor.clamp``, the clamp
+    passes no gradient at its bounds.
     """
     u = dt_raw + bias
-    grad = tl.full(u.shape, 1.0, tl.float32)
+    grad = tl.full(u.shape, 1.0, tl.float64)
     if DT_SOFTPLUS:
-        grad = tl.where(u > 20.0, 1.0, tl.sigmoid(u))
+        sigmoid, unscale = scaled_sigmoid(u)
+        grad = tl.where(u > 20.0, 1.0, sigmoid.to(tl.float64) * unscale.to(tl.float64))
     if HAS_DT_LIMIT:
         u = transform_dt(dt_raw, bias, DT_SOFTPLUS, DT_MIN, DT_MAX, False)
         grad = tl.where((u > DT_MIN) & (u < DT_MAX), grad, 0.0)
@@ -196,7 +226,8 @@ def mamba2_dt_bwd_kernel(
     raw = tl.load(dt + offs, mask=mask, other=0.0).to(tl.float32)
     bias = tl.load(dt_bias + offs % H, mask=mask, other=0.0).to(tl.float32) if HAS_DT_BIAS else 0.0
     grad = transform_dt_grad(raw, bias, DT_SOFTPLUS, DT_MIN, DT_MAX, HAS_DT_LIMIT)
-    tl.store(ddt + offs, tl.load(ddt + offs, mask=mask, other=0.0) * grad, mask=mask)
+    grad *= tl.load(ddt + offs, mask=mask, other=0.0).to(tl.float64)
+    tl.store(ddt + offs, grad.to(ddt.dtype.element_ty), mask=mask)
 
 
 @triton.jit(do_not_specialize=["T", "segment_length"])

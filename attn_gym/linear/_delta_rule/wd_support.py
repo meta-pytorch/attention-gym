@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: BSD-3-Clause
-"""What the warpdrive GDN/KDA kernels support, defined once for kernels, drivers and adapters.
+"""What the warpdrive GDN, KDA and Mamba2 kernels support, defined once for kernels, drivers
+and adapters.
 
 Outside the ``warpdrive`` package and importing only torch, so ``import attn_gym.linear`` can
 read it without loading any kernel module.
 """
+
+import math
 
 import torch
 
@@ -11,6 +14,12 @@ import torch
 HEAD_DIMS = (64, 128)
 # Q/K/V dtypes the kernels read, and the names their compile keys use.
 IO_DTYPE_NAMES = {torch.float16: "fp16", torch.bfloat16: "bf16"}
+# int32 fields per work-item table row.
+WORK_ITEM_FIELDS = 10
+# The kernels index their work-item tables and count its items in int32.
+MAX_WORK_ITEMS = torch.iinfo(torch.int32).max // WORK_ITEM_FIELDS
+# The Mamba2 ``dt_limit`` that clamps nothing: kernels compile no clamp for it.
+NO_DT_LIMIT = (0.0, math.inf)
 
 
 def standalone_dtype(op, name: str) -> str:

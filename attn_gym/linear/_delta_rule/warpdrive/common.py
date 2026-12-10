@@ -14,7 +14,7 @@ import cutlass.torch
 import torch
 from cutlass import Int32, cute
 
-from attn_gym.linear._delta_rule.wd_support import IO_DTYPE_NAMES
+from attn_gym.linear._delta_rule.wd_support import IO_DTYPE_NAMES, WORK_ITEM_FIELDS
 
 GDN_B_T = 64
 KDA_B_T = 16
@@ -31,7 +31,6 @@ IO_NAMES = {dtype: name for name, dtype in IO_CUTE_DTYPES.items()}
 CUTE_NAMES = {dtype: name for name, dtype in CUTE_DTYPES.items()}
 STATE_NAMES = {dtype: TORCH_NAMES[dtype] for dtype in (torch.float32, torch.bfloat16)}
 
-WORK_ITEM_FIELDS = 10
 (
     BATCH,
     HEAD,

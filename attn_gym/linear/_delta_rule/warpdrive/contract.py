@@ -23,7 +23,7 @@ from attn_gym._backends.cute.utils import (
 )
 
 from .common import CUTE_NAMES, GDN_B_T, WORK_ITEM_FIELDS, chunk_series_rows
-from .ragged import DESCRIPTOR_WORDS
+from .ragged import DESCRIPTOR_WORDS, new_tma_slots
 
 IO_DTYPES = ("bfloat16", "float16")
 SCALAR_DTYPES = ("float32", "bfloat16", "float16")
@@ -175,6 +175,80 @@ def validate_tensor(
         raise ValueError(f"{name} must be compact")
 
 
+def resolve_tma_slots(slots: torch.Tensor | None, rows: int, device: torch.device) -> torch.Tensor:
+    """Reuse a checked descriptor workspace or allocate one for this launch."""
+    if slots is None:
+        return new_tma_slots(rows, device)
+    validate_tensor(
+        "tma_slots",
+        slots,
+        (None, DESCRIPTOR_WORDS),
+        ("int64",),
+        align=128,
+        compact=True,
+        min_rows=rows,
+    )
+    return slots
+
+
+def validate_disjoint_outputs(
+    reads: Sequence[torch.Tensor | None], **outputs: torch.Tensor | None
+) -> None:
+    live = [t for t in reads if t is not None]
+    for name, output in outputs.items():
+        if output is not None:
+            if any(torch._C._overlaps(output, t) for t in live):
+                raise ValueError(f"{name} may not alias inputs, workspace or other outputs")
+            live.append(output)
+
+
+def validate_head_groups(heads: int, groups: int) -> None:
+    if heads < 1 or groups < 1 or heads % groups:
+        raise ValueError("B/C groups must divide the number of heads")
+
+
+def validate_pre_gate_out(
+    pre: torch.Tensor, z: torch.Tensor | None, x: torch.Tensor, *read: torch.Tensor | None
+) -> None:
+    """The fused epilogue vector-loads z and writes a separate compact FP32 residual."""
+    validate_tensor("pre_gate_out", pre, x.shape, ("float32",), compact=True)
+    validate_tensor("out_gate", z, x.shape, (dtype_name(x.dtype),), tma=True)
+    if pre.device != x.device or z.device != x.device:
+        raise ValueError("pre_gate_out and out_gate must be on the input device")
+    if any(torch._C._overlaps(pre, t) for t in (x, z, *read) if t is not None):
+        raise ValueError("pre_gate_out cannot alias inputs or workspace")
+
+
+def validate_mamba2_steps(
+    x: torch.Tensor,
+    dt: torch.Tensor,
+    a: torch.Tensor,
+    bias: torch.Tensor | None,
+    limits: tuple[float, float],
+) -> None:
+    """The 64-token prefill and 128-token piece summaries share the FP32 raw-step contract."""
+    if dt.shape != x.shape[:2] or dt.dtype != torch.float32:
+        raise ValueError("Mamba2 raw dt must be FP32 [tokens, heads]")
+    if any(t.device != x.device for t in (dt, a, bias) if t is not None):
+        raise ValueError("raw dt, A and dt_bias must be on the input device")
+    validate_tensor("A", a, (x.shape[1],), ("float32",), align=4)
+    if bias is not None:
+        validate_tensor("dt_bias", bias, a.shape, ("float32",), align=4)
+    if not 0 <= limits[0] <= limits[1]:
+        raise ValueError("dt_limit must satisfy 0 <= low <= high")
+
+
+def validate_dt_eff_out(out: torch.Tensor, dt: torch.Tensor, *read: torch.Tensor | None) -> None:
+    """The gate warp writes a distinct FP32 [tokens, heads] tape, contiguous along tokens."""
+    if out.shape != dt.shape or out.ndim != 2:
+        raise ValueError(f"dt_eff_out must have shape {tuple(dt.shape)}, got {tuple(out.shape)}")
+    validate_tensor("dt_eff_out", out.mT, dt.shape[::-1], ("float32",), align=4, compact=True)
+    if out.device != dt.device:
+        raise ValueError("dt_eff_out must be on the input device")
+    if any(torch._C._overlaps(out, t) for t in (dt, *read) if t is not None):
+        raise ValueError("dt_eff_out cannot alias inputs or workspace")
+
+
 def validate_work_table(work_items, work_count, scheduler_counter, *, min_rows: int) -> None:
     """Check the ``[rows, WORK_ITEM_FIELDS]`` item table, its count cell and the ticket counter."""
     validate_tensor(
@@ -230,7 +304,7 @@ def validate_kda_forward_operands(q, k, v, gate, beta, o, cu_seqlens):
 
 def paged_state_align(pool: torch.Tensor) -> int:
     """The state row alignment a paged prefill compiles for: 16 bytes, or the element size for a
-    pool whose rows are not all 16-byte aligned (NOTE [Unaligned state rows] in kda_common)."""
+    pool whose rows are not all 16-byte aligned (NOTE [Unaligned state rows] in state_rows)."""
     return 16 if tensor_supports_contiguous_dim(pool, alignment_bytes=16) else pool.element_size()
 
 

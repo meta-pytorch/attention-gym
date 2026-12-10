@@ -72,14 +72,51 @@ def transform_dt(
     DT_MAX: tl.constexpr,
     HAS_DT_LIMIT: tl.constexpr,
 ):
-    """``clamp(softplus(dt_raw + bias), DT_MIN, DT_MAX)`` with each stage optional."""
+    """``clamp(softplus(dt_raw + bias), DT_MIN, DT_MAX)`` with each stage optional; a NaN step
+    size stays NaN through the clamp, as in ``torch.clamp`` and the warpdrive kernels."""
     dt = dt_raw + bias
     if DT_SOFTPLUS:
         # ``log1p`` keeps small step sizes that ``log(1 + exp(dt))`` rounds to zero below -16.
         dt = tl.where(dt > 20.0, dt, libdevice.log1p(libdevice.exp(dt)))
     if HAS_DT_LIMIT:
-        dt = tl.minimum(tl.maximum(dt, DT_MIN), DT_MAX)
+        dt = tl.maximum(dt, DT_MIN, propagate_nan=tl.PropagateNan.ALL)
+        dt = tl.minimum(dt, DT_MAX, propagate_nan=tl.PropagateNan.ALL)
     return dt
+
+
+# Below ``SIGMOID_SCALED_BELOW`` the sigmoid is formed times ``2**64``: ``sigmoid(gate + 64 ln 2)``
+# matches ``sigmoid(gate) 2**64`` to below an FP32 ulp there.
+SIGMOID_SCALED_BELOW = tl.constexpr(-64.0)
+SIGMOID_SHIFT = tl.constexpr(64.0 * math.log(2.0))
+
+
+@triton.jit
+def scaled_sigmoid(gate):
+    """FP32 ``(sigmoid(gate) * 2**k, 2**-k)``, with ``k = 0`` from ``gate = -64`` up and 64 below.
+
+    FP32 ``sigmoid(gate)`` leaves the normal range below ``gate = -87`` (``sigmoid(-90) =
+    8.2e-40``, and ``1 + exp(90)`` overflows), though its products can be representable. The
+    scaled sigmoid stays normal down to ``gate = -131``, and ``silu(gate) * 2**k`` stays below 1.
+    """
+    scaled = gate < SIGMOID_SCALED_BELOW
+    sigmoid = tl.sigmoid(tl.where(scaled, gate + SIGMOID_SHIFT, gate))
+    return sigmoid, tl.where(scaled, 2.0**-64, 1.0)
+
+
+@triton.jit
+def gated(output, gate):
+    """FP32 ``output * silu(gate)``, which overflows or underflows only where the gated output
+    does, for ``gate >= -131`` (:func:`scaled_sigmoid`): ``silu(gate)`` is formed first and
+    multiplies ``output`` once (``(output * gate) * sigmoid(gate)`` overflows first).
+
+    Below ``gate = -64``, ``output`` is scaled by ``2**-64`` first, which underflows only where
+    the gated output does. The shift keeps ``exp(-gate)`` inside ``tl.sigmoid`` finite down to
+    ``gate = -131``; below, it overflows to a zero sigmoid, never NaN. On GB200 this costs 2.4% of
+    the Triton paged prefill, whose scan runs out of registers: a sigmoid from ``exp(-|gate|)``
+    (with or without a second scale step below ``gate = -131``) spilled and cost 27 to 31%.
+    """
+    sigmoid, unscale = scaled_sigmoid(gate)
+    return (output * unscale) * (gate * sigmoid)
 
 
 @triton.jit
@@ -296,7 +333,7 @@ def mamba2_chunk_fwd_kernel(
                 output += x_chunk.to(tl.float32) * skip
             if HAS_Z:
                 gate = tl.load(z + xp, mask=mask_xp, other=0.0).to(tl.float32)
-                output *= gate * tl.sigmoid(gate)
+                output = gated(output, gate)
             tl.store(y + xp, output.to(y.dtype.element_ty), mask=mask_xp)
 
         if steep:
@@ -508,12 +545,12 @@ def transformed_dt(dt, dt_bias, dt_softplus, dt_min, dt_max) -> torch.Tensor:
 # is one class; other shapes compile at most a second.
 @triton.jit
 def mamba2_gate_fwd_kernel(pre_gate, z, y, numel, BLOCK: tl.constexpr):
-    """``y = pre_gate * silu(z)`` elementwise."""
+    """``y = pre_gate * silu(z)`` elementwise through :func:`gated`."""
     offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     mask = offs < numel
     output = tl.load(pre_gate + offs, mask=mask, other=0.0).to(tl.float32)
     gate = tl.load(z + offs, mask=mask, other=0.0).to(tl.float32)
-    tl.store(y + offs, (output * gate * tl.sigmoid(gate)).to(y.dtype.element_ty), mask=mask)
+    tl.store(y + offs, gated(output, gate).to(y.dtype.element_ty), mask=mask)
 
 
 def p_tile_configs(stages, *, defaults):

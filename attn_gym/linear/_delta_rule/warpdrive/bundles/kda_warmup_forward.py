@@ -58,13 +58,9 @@ from ..contract import (
     validate_tensor,
     validate_work_table,
 )
-from ..kda_common import (
-    OperandDtypes,
-    a_record_words,
-    operand_dtypes,
-    state_align_suffix,
-)
+from ..kda_common import OperandDtypes, a_record_words, operand_dtypes
 from ..state_checkpoints import CheckpointTensors, make_checkpoint_signature
+from ..state_rows import state_align_suffix
 from .tvm_ffi import (
     make_dynamic_signature_tensor,
     make_paged_route_signatures,

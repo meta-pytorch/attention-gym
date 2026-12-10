@@ -130,8 +130,6 @@ from .kda_common import (
     lds_v4,
     load_gate_prefix,
     load_rows,
-    load_seed,
-    load_state,
     load_v,
     mma_decay_16x16,
     next_tile,
@@ -151,11 +149,9 @@ from .kda_common import (
     spin_wait,
     stage_u16,
     stage_y,
-    state_align_suffix,
     store_gate_prefix,
     store_solve_operand,
     store_solve_tile,
-    store_tmem_state,
     sts_f32,
     sts_tf32x8,
     swz32,
@@ -188,6 +184,7 @@ from .ragged import (
     tma_slot_rows,
 )
 from .state_checkpoints import CheckpointTensors, checkpoint_row, store_checkpoint
+from .state_rows import load_seed, load_state, state_align_suffix, store_tmem_state
 from .umma import (
     SWIZZLE_128B,
     MmaDesc,
@@ -295,7 +292,7 @@ class KdaPrefill(WarpSpecialized):
     flags and ``paged_state`` (0 none, 1 routes, 2 routes + fresh-slot mask) select code; the
     state dtype follows the traced tensors. ``state_align`` is the byte alignment of every state
     row: below 16 only for a paged pool with unaligned rows (NOTE [Unaligned state rows] in
-    kda_common). ``fastmath=False`` exponentiates the gates with the non-flushing ``exp2`` and
+    state_rows). ``fastmath=False`` exponentiates the gates with the non-flushing ``exp2`` and
     reciprocal. ``precision`` holds the operand dtypes of NOTE [KDA operand precision] in
     kda_common (``operand_dtypes`` resolves the public options). ``entry_states`` stores the
     fp32 state entering every piece of a chain backward's piece table (``store_entry``)."""

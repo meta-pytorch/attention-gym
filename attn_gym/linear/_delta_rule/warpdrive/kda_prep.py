@@ -78,7 +78,6 @@ from .contract import tma_divisibility
 from .kda_common import (
     OperandDtypes,
     a_record_words,
-    as_i32,
     box128,
     check_operand_dtypes,
     decay_fragment_offsets,
@@ -123,6 +122,7 @@ from .ragged import (
     slot_region,
     tma_slot_rows,
 )
+from .state_rows import as_i32
 
 RAW_STAGES = 2
 CTAS_PER_SM = 4
