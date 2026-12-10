@@ -1261,15 +1261,15 @@ def _launch_backward(
                 if rope_dim
                 else None
             )
-            sparse_args = dict(
-                query_rope_ptr=query_rope,
-                sparse_rope_ptr=sparse_rope,
-                grad_sparse_rope_ptr=grad_sparse_rope_partials,
-                QUERY_ROPE_STRIDES=optional_strides(query_rope),
-                SPARSE_ROPE_STRIDES=optional_strides(sparse_rope),
-                GRAD_SPARSE_ROPE_STRIDES=optional_strides(grad_sparse_rope_partials),
-                ROPE_DIM=rope_dim,
-            )
+            sparse_args = {
+                "query_rope_ptr": query_rope,
+                "sparse_rope_ptr": sparse_rope,
+                "grad_sparse_rope_ptr": grad_sparse_rope_partials,
+                "QUERY_ROPE_STRIDES": optional_strides(query_rope),
+                "SPARSE_ROPE_STRIDES": optional_strides(sparse_rope),
+                "GRAD_SPARSE_ROPE_STRIDES": optional_strides(grad_sparse_rope_partials),
+                "ROPE_DIM": rope_dim,
+            }
             sparse_kernel = _BWD_DSPARSE_KV
 
         tiled = chunk_keys < sparse_seq_len
