@@ -20,6 +20,7 @@ Layered boundary architecture:
 
 from __future__ import annotations
 
+import importlib.util
 import math
 from typing import Any
 
@@ -41,14 +42,18 @@ from attn_gym.lowp.impl.reference import (
     ref_interleave_sf,
     ref_mxfp8_attention_bwd,
     ref_mxfp8_attention_fwd,
+    ref_mxfp8_decode,
     ref_quantize_fp8_paged,
 )
+from attn_gym.lowp.kv_cache import LowPrecisionKVCache
 from attn_gym.lowp.quant import hadamard_transform, quantize_fp8, quantize_mxfp8
 from attn_gym.lowp.types import (
     LOWP_ATTN_KERNEL_OPTION_SPEC,
+    LOWP_DECODE_KERNEL_OPTION_SPEC,
     BwdMode,
     FP8Tensor,
     LowPAttentionKernelOptions,
+    LowPDecodeKernelOptions,
     MXFP8Tensor,
     PvNormalizer,
     PvPrecision,
@@ -1062,3 +1067,175 @@ def sdpa_mxfp8(
     )
     assert isinstance(out, Tensor)
     return out.transpose(1, 2)
+
+
+def _decode_fused(
+    q: Tensor,
+    kv_cache: LowPrecisionKVCache,
+    *,
+    seqused_k: Tensor | None = None,
+    softmax_scale: float | None = None,
+    scale_rule: ScaleRule = "ceil",
+    num_splits: int = 0,
+    backend: str = "auto",
+    checked: bool = False,
+) -> tuple[Tensor, Tensor]:
+    """Validate and execute fused MXFP8 decode on the SM100 warpdrive SwapAB kernel."""
+    if backend not in ("auto", "warpdrive"):
+        raise ValueError(f"unsupported decode backend: {backend!r}")
+    if q.ndim != 4 or q.shape[1] != 1:
+        raise ValueError(f"mxfp8_decode expects q shape (B, 1, H_q, D), got {tuple(q.shape)}")
+    b, _, h_q, d = q.shape
+    h_kv = kv_cache.num_kv_heads
+    if b != kv_cache.batch_size:
+        raise ValueError(
+            f"q batch size ({b}) must match kv_cache.batch_size ({kv_cache.batch_size})"
+        )
+    if d != kv_cache.head_dim:
+        raise ValueError(f"q head_dim ({d}) must match kv_cache.head_dim ({kv_cache.head_dim})")
+    if h_q % h_kv != 0:
+        raise ValueError(f"H_q ({h_q}) must be divisible by H_kv ({h_kv})")
+    if q.device != kv_cache.device:
+        raise ValueError(f"q device ({q.device}) must match kv_cache device ({kv_cache.device})")
+    seqlens = kv_cache.seqlens if seqused_k is None else seqused_k
+    if seqlens.dtype != torch.int32 or seqlens.shape != (b,):
+        raise ValueError(
+            f"seqused_k must be int32 ({b},), got {seqlens.dtype} {tuple(seqlens.shape)}"
+        )
+    if seqlens.device != q.device:
+        raise ValueError(f"seqused_k device ({seqlens.device}) must match q device ({q.device})")
+    seqlens = seqlens.contiguous()
+    if b == 0 or h_q == 0:
+        return (
+            torch.empty((b, 1, h_q, d), dtype=q.dtype, device=q.device),
+            torch.empty((b, h_q, 1), dtype=torch.float32, device=q.device),
+        )
+
+    qpk = h_q // h_kv
+    scale = (d**-0.5) if softmax_scale is None else float(softmax_scale)
+    rot = kv_cache.rotation
+    is_sm100 = q.is_cuda and device_runs_sm100_kernels(q.device)
+    has_cutlass = importlib.util.find_spec("cutlass") is not None
+    can_warpdrive_swapab = (
+        is_sm100
+        and has_cutlass
+        and not kv_cache.is_paged
+        and kv_cache.v_layout == "per_token"
+        and d in (64, 128, 256)
+        and qpk <= 32
+        and kv_cache.max_seqlen >= 128
+    )
+    if not can_warpdrive_swapab:
+        raise RuntimeError(
+            "mxfp8_decode(impl='fused') requires SM100-family CUDA + cutlass, contiguous cache, "
+            f"v_layout='per_token', head_dim in {{64,128,256}}, GQA<=32, and max_seqlen>=128 "
+            f"(got is_sm100={is_sm100}, has_cutlass={has_cutlass}, paged={kv_cache.is_paged}, "
+            f"v_layout={kv_cache.v_layout!r}, D={d}, qpk={qpk}, max_seqlen={kv_cache.max_seqlen}); "
+            "pass impl='reference' for paged, head_dim, key_block, or CPU decode"
+        )
+
+    from attn_gym.lowp.impl.split_combine import combine_splits
+    from attn_gym.lowp.impl.warpdrive_decode import (
+        _warpdrive_mxfp8_decode_op,
+        run_warpdrive_mxfp8_decode,
+    )
+
+    if rot.rotates_qk:
+        q_in = hadamard_transform(
+            q.float(),
+            block_size=rot.resolve_block_size(d),
+            kind=rot.kind,
+            seed=rot.seed,
+        )
+    elif q.dtype == torch.bfloat16:
+        q_in = q
+    else:
+        q_in = q.float()
+    q_in_g = q_in.reshape(b, h_kv, qpk, d).contiguous()
+    if checked:
+        o_partial, m_partial, l_partial, _, _ = run_warpdrive_mxfp8_decode(
+            q_in_g,
+            kv_cache.k_data,
+            kv_cache.v_data,
+            kv_cache.k_scale,
+            kv_cache.v_scale,
+            seqlens,
+            softmax_scale=scale,
+            num_splits=num_splits,
+            scale_rule=scale_rule,
+            checked=True,
+        )
+    else:
+        o_partial, m_partial, l_partial = _warpdrive_mxfp8_decode_op(
+            q_in_g,
+            kv_cache.k_data,
+            kv_cache.v_data,
+            kv_cache.k_scale,
+            kv_cache.v_scale,
+            seqlens,
+            float(scale),
+            int(num_splits),
+            scale_rule,
+        )
+    out, lse = combine_splits(o_partial, m_partial, l_partial, q.dtype, softmax_scale=scale)
+    if rot.rotates_v:
+        out = hadamard_transform(
+            out, block_size=rot.resolve_block_size(d), kind=rot.kind, seed=rot.seed, inverse=True
+        )
+    return out, lse
+
+
+def mxfp8_decode(
+    q: Tensor,
+    kv_cache: LowPrecisionKVCache,
+    *,
+    seqused_k: Tensor | None = None,
+    softmax_scale: float | None = None,
+    scale_rule: ScaleRule = "ceil",
+    return_lse: bool = False,
+    impl: Impl | str = Impl.FUSED,
+    kernel_options: LowPDecodeKernelOptions | None = None,
+) -> Tensor | tuple[Tensor, Tensor]:
+    """Decode attention over a LowPrecisionKVCache (q shape (B, 1, H_q, D)).
+
+    ``impl='fused'`` runs the native SM100 warpdrive SwapAB MXFP8 kernel
+    (``tcgen05.MmaMXF8F6F4Op`` QK + ``tcgen05.MmaF8F6F4Op`` PV) on contiguous
+    ``per_token`` caches; ``impl='reference'`` provides the exact FP64/FP32 oracle for
+    paged, ``head_dim``, ``key_block``, and CPU caches.
+    """
+    resolved_impl = resolve_impl(impl)
+    opts = validate_kernel_options(
+        kernel_options, LOWP_DECODE_KERNEL_OPTION_SPEC, op_name="mxfp8_decode"
+    )
+    if scale_rule not in ("ceil", "floor"):
+        raise ValueError(f"scale_rule must be 'ceil' or 'floor', got {scale_rule!r}")
+    num_splits = opts["num_splits"]
+    if num_splits < 0:
+        raise ValueError(f"num_splits must be >= 0, got {num_splits}")
+    if softmax_scale is not None:
+        _validate_softmax_scale(float(softmax_scale))
+    if resolved_impl is Impl.REFERENCE:
+        seqlens = kv_cache.seqlens if seqused_k is None else seqused_k
+        k_hat, v_hat = kv_cache.dequantize(seqlens=seqlens, dtype=torch.float32, unrotate=False)
+        valid_mask = kv_cache.valid_key_mask(seqlens=seqlens)
+        out, lse = ref_mxfp8_decode(
+            q,
+            k_hat,
+            v_hat,
+            seqused_k=seqlens,
+            softmax_scale=softmax_scale,
+            rotation=kv_cache.rotation,
+            scale_rule=scale_rule,
+            valid_mask=valid_mask,
+        )
+        return (out, lse) if return_lse else out
+    out, lse = _decode_fused(
+        q,
+        kv_cache,
+        seqused_k=seqused_k,
+        softmax_scale=softmax_scale,
+        scale_rule=scale_rule,
+        num_splits=num_splits,
+        backend=opts["backend"],
+    )
+    return (out, lse) if return_lse else out
