@@ -32,6 +32,7 @@ from attn_gym.linear.short_conv import causal_conv1d, causal_conv1d_decode, page
 from attn_gym.linear.types import (
     GateTransform,
     Impl,
+    Mamba2Options,
     RecurrentKernelOptions,
     ReplayState,
     SpecDecodeCheckpoints,
@@ -61,6 +62,7 @@ GDN_OPS = [
 ]
 
 MAMBA2_OPS = [
+    "Mamba2Options",
     "chunk_mamba2",
     "paged_chunk_mamba2",
     "recurrent_mamba2",
