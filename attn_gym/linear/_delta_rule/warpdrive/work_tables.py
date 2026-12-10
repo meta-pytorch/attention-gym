@@ -58,7 +58,8 @@ is a function of the staged rows in staging order.
 
 Each launch is a warpdrive kernel of one raw role over all its warps (:class:`TableKernel`):
 :class:`SplitPlan`, :class:`SplitScan`, :class:`SplitWalk` and the :class:`WorkTable`
-prologue (:class:`TablePrologue`, shared with the chain prologue).
+prologue (:class:`TablePrologue`, shared with the chain prologue). The T-pass row table is
+:class:`EmitRows`, one warp that runs :func:`emit_chunk_rows` alone.
 """
 
 import functools
@@ -97,6 +98,7 @@ from .common import (
     CUTE_DTYPES,
     DSTATE_DST,
     FINAL_DST,
+    GDN_B_T,
     HEAD,
     RCP_LN2,
     TORCH_NAMES,
@@ -1788,6 +1790,42 @@ def emit_chunk_rows(
         carry = carry + cute.arch.shuffle_sync(incl, 31)
     if lane_idx == 0:
         mCount[0] = carry
+
+
+@dataclass(frozen=True)
+class EmitRowsParams:
+    cu_seqlens: cute.Tensor
+    tokens: Int32
+    rows: cute.Tensor
+    row_count: cute.Tensor
+    chunk_limits: cute.Tensor | None
+
+
+class EmitRows(WarpSpecialized):
+    """One warp checks the packed offsets, then emits the whole table of 64-token chunks
+    (:func:`emit_chunk_rows`); the GDN T pass launches it before its main kernel."""
+
+    @role(warps=0)
+    @cute.jit
+    def emit(self, params: EmitRowsParams, me: Local):
+        lane = me.tid
+        check_packed_offsets(params.cu_seqlens, params.tokens, lane, me.threads)
+        emit_chunk_rows(
+            GDN_B_T, params.cu_seqlens, params.rows, params.row_count, lane, params.chunk_limits
+        )
+
+    @cute.kernel
+    def kernel(self, params: EmitRowsParams):
+        self.begin_roles()
+        self.run_roles(params)
+
+    @cute.jit
+    def __call__(self, cu_seqlens, tokens, rows, row_count, chunk_limits, stream):
+        params = EmitRowsParams(cu_seqlens, tokens, rows, row_count, chunk_limits)
+        config = self.launch_config(grid=(1, 1, 1))
+        del config["cluster"]  # Keep the single-CTA launch without a cluster attribute.
+        self.kernel.set_name_prefix("wd_gdn_emit_rows")
+        self.kernel(params).launch(**config, stream=stream)
 
 
 class TablePrologue(TableKernel):

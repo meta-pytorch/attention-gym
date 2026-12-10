@@ -150,8 +150,6 @@ from .common import KDA_B_T as B_T
 from .contract import tma_divisibility
 from .kda_common import (
     OperandDtypes,
-    as_f32,
-    as_i32,
     decay_operands,
     decay_stage_addresses,
     gate_fragment,
@@ -210,6 +208,7 @@ from .ragged import (
     slot_region,
     tma_slot_rows,
 )
+from .state_rows import as_f32, as_i32
 from .umma import (
     SWIZZLE_32B,
     SWIZZLE_128B,

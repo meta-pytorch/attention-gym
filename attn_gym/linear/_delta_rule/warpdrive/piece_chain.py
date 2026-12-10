@@ -29,11 +29,16 @@ fills slots in proportion to its length. Their summaries ``H_j`` (state from a z
 8-row blocks chain on FMA, 16-row blocks on tensor cores in 3xTF32 (fp32 accurate); a backward
 runs its two chains, which share ``M``, in one launch. The split context-parallel summaries reuse
 the chain to compose each sequence's piece maps ``[H_j; M_j]`` into one ``[B; A]`` (a map chain
-with a ``final`` state, :func:`launch_state_chain`).
+with a ``final`` state, :func:`launch_state_chain`). A scalar-transition chain (Mamba2) holds
+each piece's log2 decay ``L_j`` in place of ``M_j`` and walks elementwise::
+
+    X_{j+1} = 2**L_j * X_j + H_j                    (forward)
+    X_j     = 2**L_j * X_{j+1} + G_j                (transpose)
 
 Layouts, fp32: ``H``, ``X`` ``[num_seqs * pieces, HO, V, K]``, ``M`` ``[num_seqs * pieces, HO,
-K, K]`` (contiguous), ``seed`` ``[num_seqs, HO, V, K]`` (fp32 or bf16). Slots are flat in
-sequence order: sequence ``b`` owns slots ``main_rows[b] // HO .. main_rows[b + 1] // HO``.
+K, K]`` (contiguous; a scalar chain's ``L`` ``[num_seqs * pieces, HO]``), ``seed`` ``[num_seqs,
+HO, V, K]`` (fp32 or bf16). Slots are flat in sequence order: sequence ``b`` owns slots
+``main_rows[b] // HO .. main_rows[b + 1] // HO``.
 
 Piece table (``piece_table_layout``): ``main_rows`` / ``summary_rows`` int32 ``[num_seqs + 1]``
 (each sequence's first row in the main and summary work tables; entry ``num_seqs`` is the
@@ -72,6 +77,7 @@ from attn_gym.warpdrive.cache import (
 )
 
 from .common import CUTE_DTYPES, STATE_NAMES, WORK_ITEM_FIELDS
+from .mamba2_decay import exp2_factors
 from .ptx import (
     f16x2_to_f32,
     ld_global_v,
@@ -108,6 +114,8 @@ CHAIN_M_BUFFERS = 2
 CHAIN_MMA_WARPS = 4
 CHAIN_MMA_THREADS = CHAIN_MMA_WARPS * CHAIN_LANES
 CHAIN_MMA_M_BUFFERS = 3
+# Elements per thread of the scalar walk: whole 8- or 16-byte vectors of one row, at most four.
+CHAIN_SCALAR_COLS = (2, 4, 8, 16)
 
 # ---- piece rule ------------------------------------------------------------------------------
 
@@ -162,14 +170,30 @@ def piece_table_layout(num_seqs: int, pieces: int, heads_out: int) -> PieceTable
     )
 
 
-def chain_rows_per_cta(dim_v, dim_k, num_seqs, heads_out, num_sm, chains=1, bias_rows=None):
+def chain_rows_per_cta(
+    dim_v, dim_k, num_seqs, heads_out, num_sm, chains=1, bias_rows=None, scalar=False, first_row=0
+):
     """State rows per chain CTA of a launch running ``chains`` chains: ``dim_v // 16`` (16
     CTAs per (chain, sequence, head)) when that grid fits the SMs and every FMA walk warp keeps
     whole rows of the state (``rows`` a multiple of ``CHAIN_WARPS``) and of upstream's M
     product (``dim_k * rows // dim_v`` rows, kept so the geometry matches), else ``dim_v // 8``
     (16 rows at ``dim_v = 128``: the tensor-core walk of :class:`StateChain`). A map
     chain's blocks also divide its ``bias_rows``, so ``first_row=bias_rows`` starts a block and
-    chains the transition rows with the default blocks of the full map."""
+    chains the transition rows with the default blocks of the full map.
+
+    A ``scalar`` chain (:func:`chain_walk_scalar`) starts from its smallest block, at least 8
+    rows and ``CHAIN_SCALAR_COLS`` elements per thread, and doubles it while the grid still fills
+    the SMs walking the rows from ``first_row`` on, in blocks that start at ``first_row``."""
+    if scalar:
+        rows = max(8, CHAIN_SCALAR_COLS[0] * CHAIN_THREADS // dim_k)
+        while (
+            dim_v % (2 * rows) == 0
+            and first_row % (2 * rows) == 0
+            and 2 * rows * dim_k <= CHAIN_SCALAR_COLS[-1] * CHAIN_THREADS
+            and chains * num_seqs * heads_out * (dim_v - first_row) // (2 * rows) >= num_sm
+        ):
+            rows *= 2
+        return rows
     rows = dim_v // 16
     if not (
         chains * num_seqs * heads_out * 16 <= num_sm
@@ -1101,6 +1125,66 @@ def chain_walk_mma(
 
 
 @cute.jit
+def chain_walk_scalar(
+    dim_k: cutlass.Constexpr[int],
+    rows: cutlass.Constexpr[int],
+    transpose: cutlass.Constexpr[bool],
+    heads_out: Int32,
+    mH: cute.Tensor,
+    mL: cute.Tensor,
+    mX: cute.Tensor | None,
+    mSeed: cute.Tensor | None,
+    seed_seq: Int32,
+    mFinal: cute.Tensor | None,
+    final_seq: Int32,
+    bias_rows: cutlass.Constexpr[int | None],
+    h: Int32,
+    row0: Int32,
+    seq_base: Int32,
+    count: Int32,
+    tidx: Int32,
+):
+    """State rows ``[row0, row0 + rows)`` of head ``h`` chained over the ``count`` slots from
+    ``seq_base`` by scalar transitions: ``X <- 2**L * X + H[slot]`` with ``L = mL[slot, h]``
+    applied through ``mamba2_decay.exp2_factors``. The elements are independent, so thread ``tidx``
+    keeps its ``rows * dim_k / CHAIN_THREADS`` consecutive elements of one row in registers:
+    no SMEM, no barriers. Seeds, ``mX`` and ``mFinal`` as in :func:`chain_walk_fma`; there is
+    no map chain (``bias_rows`` None)."""
+    cols = cutlass.const_expr(rows * dim_k // CHAIN_THREADS)
+    first = tidx * Int32(cols)
+    row = row0 + first // Int32(dim_k)
+    col0 = first % Int32(dim_k)
+    cur = cute.make_rmem_tensor((cols,), Float32)
+    seed_vals = seed_row(mSeed, seed_seq, h, row, col0, cols, bias_rows)
+    for c in cutlass.range_constexpr(cols):
+        cur[c] = seed_vals[c]
+
+    # A one-slot walk only copies its seed, unless the state leaving the slot is wanted.
+    if count == Int32(1 if cutlass.const_expr(mFinal is None) else 0):
+        if cutlass.const_expr(mX is not None):
+            store_row_f32(
+                element_addr(mX, seq_base, h, row, col0), [cur[c] for c in range(cols)], cols
+            )
+    else:
+        i = Int32(0)
+        while i < count:
+            slot = seq_base + walk_step(i, count, transpose)
+            if cutlass.const_expr(mX is not None):
+                store_row_f32(
+                    element_addr(mX, slot, h, row, col0), [cur[c] for c in range(cols)], cols
+                )
+            factors = exp2_factors(Float32(mL[slot, h]))
+            piece_h = load_row_f32(mH, element_addr(mH, slot, h, row, col0), cols)
+            for c in cutlass.range_constexpr(cols):
+                cur[c] = cur[c] * factors[0] * factors[1] * factors[2] + piece_h[c]
+            i = i + Int32(1)
+        if cutlass.const_expr(mFinal is not None):
+            store_row_f32(
+                element_addr(mFinal, final_seq, h, row, col0), [cur[c] for c in range(cols)], cols
+            )
+
+
+@cute.jit
 def chain_operands(
     x_ptr,
     m_ptr,
@@ -1165,7 +1249,7 @@ class ChainParams:
     mDX: cute.Tensor | None
     mDSeed: cute.Tensor | None
     mFinal: cute.Tensor | None
-    walk: tuple  # (sX, sM) for the tensor-core walk, (sWalk, sPart, sM) for FMA
+    walk: tuple  # (sX, sM) for the tensor-core walk, (sWalk, sPart, sM) for FMA, () scalar
 
 
 class StateChain(WarpSpecialized):
@@ -1184,7 +1268,9 @@ class StateChain(WarpSpecialized):
     ``H_j`` in slice order by the row owner). A one-slot sequence copies its seed into ``X``.
     With ``paired`` the grid's ``c`` extent doubles: its lower half runs this chain forward and
     its upper half the transposed chain of ``(mG, mDX, mDSeed)`` over the same ``M``, the
-    backward's two independent chains in one launch.
+    backward's two independent chains in one launch. A ``scalar`` chain reads ``M`` as each
+    piece's log2 decay ``[slots, HO]`` and walks on FMA without SMEM
+    (:func:`chain_walk_scalar`, eight warps); it composes no maps but pairs like the others.
 
     Not warp-specialized: one role of all the CTA's warps runs the walk. warpdrive supplies the
     kernel structure (the work item from a ``OneShot`` cursor whose ``PdlWait`` readiness is the
@@ -1204,6 +1290,7 @@ class StateChain(WarpSpecialized):
         paired: bool = False,
         bias_rows: int | None = None,
         first_row: int = 0,
+        scalar: bool = False,
     ):
         if paired and transpose:
             raise ValueError("the paired launch chains forward and transposed")
@@ -1211,18 +1298,28 @@ class StateChain(WarpSpecialized):
             raise ValueError("the paired launch chains every state row")
         if not 0 <= first_row < dim_v:
             raise ValueError(f"first_row must name one of the {dim_v} state rows, got {first_row}")
-        if (rows % 16 and rows % CHAIN_WARPS) or dim_v % rows or first_row % rows:
+        if scalar:
+            if bias_rows is not None:
+                raise ValueError("a scalar-transition chain composes no maps")
+            cols, spare = divmod(rows * dim_k, CHAIN_THREADS)
+            if spare or cols not in CHAIN_SCALAR_COLS or dim_k % cols:
+                raise ValueError(f"{rows}-row blocks of {dim_k} columns do not split over threads")
+        elif rows % 16 and rows % CHAIN_WARPS:
+            raise ValueError(f"{rows}-row blocks from row {first_row} do not tile {dim_v} rows")
+        if dim_v % rows or first_row % rows:
             raise ValueError(f"{rows}-row blocks from row {first_row} do not tile {dim_v} rows")
         self.dim_v, self.dim_k, self.rows, self.transpose = dim_v, dim_k, rows, transpose
         self.paired, self.bias_rows, self.first_row = paired, bias_rows, first_row
-        self.mma = rows % 16 == 0
+        self.scalar = scalar
+        self.mma = rows % 16 == 0 and not scalar
         if not self.mma:
             self.roles = {"walk": RoleConfig(range(CHAIN_WARPS), raw=True)}
+        # The scalar walk keeps its state in registers and declares no SMEM.
         self.smem_plan = SmemPlan()
         if self.mma:
             self.smem_plan.buffer("X", Float32)  # the state, two alternating copies
             self.smem_plan.buffer("M", Float32, align=128)  # CHAIN_MMA_M_BUFFERS stages
-        else:
+        elif not scalar:
             self.smem_plan.buffer("Walk", Float32)
             self.smem_plan.buffer("Part", Float32)  # the four k slices' partials
             self.smem_plan.buffer("M", Float32, align=128)  # CHAIN_M_BUFFERS stages
@@ -1232,12 +1329,14 @@ class StateChain(WarpSpecialized):
         return (
             f"wd_state_chain_k{self.dim_k}_r{self.rows}_t{int(self.transpose)}"
             f"_p{int(self.paired)}_b{self.bias_rows or 0}_f{self.first_row}"
-        )
+        ) + ("_s1" if self.scalar else "")
 
     def walk_layouts(self) -> dict:
         """Contiguous buffers with their stage (or slice) mode outermost; the walks address them
         by word offset from the base."""
         K, rows = self.dim_k, self.rows
+        if self.scalar:
+            return {}
         if self.mma:
             return {
                 "X": cute.make_layout((rows * K, 2)),
@@ -1256,7 +1355,12 @@ class StateChain(WarpSpecialized):
         per CTA from ``single_item()``, the walk's synchronization its own. The grid is exactly
         the item space, so every CTA's item is valid."""
         K, rows, bias_rows = self.dim_k, self.rows, self.bias_rows
-        walk_fn = chain_walk_mma if cutlass.const_expr(self.mma) else chain_walk_fma
+        if cutlass.const_expr(self.scalar):
+            walk_fn = chain_walk_scalar
+        elif cutlass.const_expr(self.mma):
+            walk_fn = chain_walk_mma
+        else:
+            walk_fn = chain_walk_fma
         _, (seq, h, row_block) = self.work.single_item()
         seed_seq = seq
         if cutlass.const_expr(params.mSeedIndices is not None):
@@ -1302,11 +1406,11 @@ class StateChain(WarpSpecialized):
         mFinal: cute.Tensor | None,
         bound,
     ):
-        self.begin_roles(work=bound, layouts=self.walk_layouts())
-        names = ("X", "M") if cutlass.const_expr(self.mma) else ("Walk", "Part", "M")
+        layouts = self.walk_layouts()
+        self.begin_roles(work=bound, layouts=layouts)
         params = ChainParams(
             heads_out, mH, mM, mX, mSeed, mMainRows, mSeedIndices, mG, mDX, mDSeed, mFinal,
-            tuple(self.buffer(name) for name in names),
+            tuple(self.buffer(name) for name in layouts),
         )  # fmt: skip
         self.run_roles(params, entry_sync=False)
         cute.arch.griddepcontrol_launch_dependents()
@@ -1364,6 +1468,7 @@ def launch_state_chain(
     final: cute.Tensor | None = None,
     bias_rows: cutlass.Constexpr[int | None] = None,
     first_row: cutlass.Constexpr[int] = 0,
+    scalar: cutlass.Constexpr[bool] = False,
 ) -> None:
     """Chain the pieces' summaries into every slot's incoming state ``X`` (``transpose``: the
     backward recurrence over ``M^T``, last slot first), seeded by ``mSeed`` (zero when None,
@@ -1376,7 +1481,9 @@ def launch_state_chain(
     :class:`StateChain`); from no seed, ``final`` is then each sequence's ``[bias;
     transition]`` composed over its slots. A nonzero ``first_row`` chains only the state rows from
     it on into ``final`` (and ``mX``): their other rows are left unwritten, and each chained row
-    has the bits of a full launch. Callable from a launch bundle's ``@cute.jit`` host."""
+    has the bits of a full launch. ``scalar`` reads ``mM`` as the pieces' log2 decays
+    ``[slots, HO]`` (:func:`chain_walk_scalar`). Callable from a launch bundle's ``@cute.jit``
+    host."""
     assert mX is not None or final is not None, "the chain must store some state"
     if cutlass.const_expr(reverse is not None):
         assert not transpose, "the paired launch chains forward and transposed"
@@ -1384,7 +1491,9 @@ def launch_state_chain(
     mG, mDX, mDSeed = reverse if cutlass.const_expr(reverse is not None) else (None,) * 3
     if cutlass.const_expr(bias_rows is not None):
         assert bias_rows == dim_v - dim_k and reverse is None, "a map chain runs alone"
-    StateChain(dim_v, dim_k, rows, transpose, reverse is not None, bias_rows, first_row).launch(
+    StateChain(
+        dim_v, dim_k, rows, transpose, reverse is not None, bias_rows, first_row, scalar
+    ).launch(
         heads_out, num_seqs, mH, mM, mX, mSeed, mMainRows, mSeedIndices, mG, mDX, mDSeed, final,
         stream,
     )  # fmt: skip
@@ -1520,11 +1629,13 @@ def compile_state_chain(
     bias_rows: int | None = None,
     slot_states: bool = True,
     first_row: int = 0,
+    scalar: bool = False,
 ):
     """Compile :func:`launch_state_chain`, ``paired`` with its transposed chain, with a
     ``final`` state, as a map chain over ``bias_rows`` bias rows, or without the
-    ``slot_states`` (``X``) when only ``final`` is wanted, from state row ``first_row``; every
-    extent but ``V`` / ``K`` is symbolic (int64 with ``use_int64_offsets``)."""
+    ``slot_states`` (``X``) when only ``final`` is wanted, from state row ``first_row``, with
+    ``scalar`` transitions; every extent but ``V`` / ``K`` is symbolic (int64 with
+    ``use_int64_offsets``)."""
     sym = cute.sym_int64 if use_int64_offsets else cute.sym_int
 
     @cute.jit
@@ -1561,6 +1672,7 @@ def compile_state_chain(
             final=mFinal,
             bias_rows=bias_rows,
             first_row=first_row,
+            scalar=scalar,
         )
 
     def state(dtype, d):
@@ -1574,12 +1686,19 @@ def compile_state_chain(
     def seed_state(dtype_name):
         return None if dtype_name is None else state(getattr(cutlass, dtype_name), dim_v)
 
+    if scalar:
+        transition = make_fake_compact_tensor(Float32, (sym(), sym()), assumed_align=4)
+    else:
+        transition = make_fake_compact_tensor(
+            Float32, (sym(), sym(), dim_k, dim_k), assumed_align=16
+        )
+
     return compile_tvm_ffi(
         entry,
         Int32(0),
         Int32(0),
         state(Float32, bias_rows or dim_v),
-        make_fake_compact_tensor(Float32, (sym(), sym(), dim_k, dim_k), assumed_align=16),
+        transition,
         state(Float32, dim_v) if slot_states else None,
         seed_state(seed_dtype_name),
         _int32_vector(sym),
@@ -1592,7 +1711,7 @@ def compile_state_chain(
         name=f"wd_state_chain_{dim_v}_{dim_k}_{rows}_{int(transpose)}_"
         f"{(seed_dtype_name or 'none').lower()}_{int(routed)}_i64{int(use_int64_offsets)}_"
         f"p{int(paired)}{(reverse_seed_dtype_name or 'none').lower()}_f{int(final)}"
-        f"_b{bias_rows or 0}_x{int(slot_states)}_r{first_row}",
+        f"_b{bias_rows or 0}_x{int(slot_states)}_r{first_row}" + ("_s1" if scalar else ""),
     )
 
 
@@ -1616,10 +1735,18 @@ def state_chain(
     (state_g, state_dx, dseed)`` pairs it with the transposed chain of ``state_g``, and
     ``final[seq]`` receives the state leaving each sequence's walk; ``state_x=None`` stores only
     that. Both receive the state rows from ``first_row`` on. A ``state_h`` with ``dim_k`` fewer rows than the states
-    runs a map chain (:func:`launch_state_chain`)."""
+    runs a map chain (:func:`launch_state_chain`); a ``[slots, HO]`` ``state_m`` of log2 decays a
+    scalar-transition chain."""
     _, heads_out, dim_v, dim_k = (final if state_x is None else state_x).shape
     bias_rows = state_h.shape[2] if state_h.shape[2] != dim_v else None
+    scalar = state_m.ndim == 2
     num_seqs = main_rows.numel() - 1
+    # The scalar walk reads state_m[slot, h] for every slot and head it walks.
+    if scalar and tuple(state_m.shape) != (state_h.shape[0], heads_out):
+        raise ValueError(
+            f"a scalar state_m must hold one log2 decay per slot and head, "
+            f"{(state_h.shape[0], heads_out)}, got {tuple(state_m.shape)}"
+        )
     # The grid runs one CTA row per sequence of main_rows and stores final[seq].
     if final is not None and tuple(final.shape) != (num_seqs, heads_out, dim_v, dim_k):
         raise ValueError(
@@ -1635,6 +1762,8 @@ def state_chain(
             torch.cuda.get_device_properties(state_h.device).multi_processor_count,
             chains=1 if reverse is None else 2,
             bias_rows=bias_rows,
+            scalar=scalar,
+            first_row=first_row if scalar else 0,
         )
 
     def seed_type(tensor):
@@ -1655,6 +1784,7 @@ def state_chain(
         bias_rows,
         state_x is not None,
         first_row,
+        scalar,
     )
     fn(
         heads_out,

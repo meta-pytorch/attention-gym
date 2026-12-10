@@ -16,6 +16,7 @@ from typing import NamedTuple
 import torch
 
 from attn_gym._backends.arch import get_device_properties
+from attn_gym.linear._delta_rule.wd_support import MAX_WORK_ITEMS
 
 from ..piece_chain import choose_pieces, piece_table_layout
 from ..ragged import new_tma_slots, tma_slot_rows
@@ -125,11 +126,10 @@ def work_item_table(rows: int, device) -> torch.Tensor:
     The warpdrive kernels index the table and count its items in int32, so a call that would
     plan ``2**31`` table elements or more is rejected here, before any planner runs.
     """
-    limit = torch.iinfo(torch.int32).max // WORK_ITEM_FIELDS
-    if rows > limit:
+    if rows > MAX_WORK_ITEMS:
         raise ValueError(
             f"warpdrive needs {rows:,} work items for this call (one per sequence, head and "
-            f"piece), but its int32 work table holds at most {limit:,}; split the call into "
+            f"piece), but its int32 work table holds at most {MAX_WORK_ITEMS:,}; split the call into "
             "fewer sequences"
         )
     return torch.empty(rows, WORK_ITEM_FIELDS, dtype=torch.int32, device=device)
@@ -292,10 +292,13 @@ def chain_buffers(
     backward: bool,
     summary_scheduler: bool = True,
     entry_states: torch.Tensor | None = None,
+    scalar_transition: bool = False,
 ) -> dict:
     """Piece table, work-item tables, scheduler rings and FP32 piece states of an exact chain.
     A backward handed the forward's piece ``entry_states`` reads them as ``state_x`` and builds
-    no ``H`` (NOTE [Piece entry states] in ``drivers.kda``)."""
+    no ``H`` (NOTE [Piece entry states] in ``drivers.kda``). A ``scalar_transition`` chain
+    (Mamba2) holds each piece's log2 decay ``[pieces, HO]`` as ``state_m``
+    (``piece_chain.chain_walk_scalar``)."""
     num_pieces = num_seqs * pieces
     table = piece_table_layout(num_seqs, pieces, heads_out)
     piece_table = torch.zeros(table.nbytes // 4, dtype=torch.int32, device=device)
@@ -315,7 +318,9 @@ def chain_buffers(
         "work_items": work_item_table(num_pieces * heads_out, device),
         "work_items_summary": work_item_table(table.item_rows, device),
         "state_h": state() if entry_states is None else None,
-        "state_m": state(dim_k),
+        "state_m": torch.empty(num_pieces, heads_out, dtype=torch.float32, device=device)
+        if scalar_transition
+        else state(dim_k),
         "state_x": state() if entry_states is None else entry_states,
     }
     # KDA's summary claims work from a counter; GDN's is one-shot. The prologue zeroes

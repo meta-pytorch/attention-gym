@@ -127,7 +127,6 @@ from .common import (
 )
 from .common import GDN_B_T as B_T
 from .gate_scan import log2_cumsum
-from .kda_common import load_state, state_align_suffix, store_tmem_state
 from .ptx import (
     cp_async_4b_zfill,
     f16x2_to_f32,
@@ -157,6 +156,7 @@ from .ragged import (
     tma_slot_rows,
 )
 from .state_checkpoints import CheckpointTensors, checkpoint_row, store_checkpoint
+from .state_rows import load_state, state_align_suffix, store_tmem_state
 from .work_item import WorkItem
 
 BOX_ELEMS = B_T * BOX  # one 64-row x 128-byte swizzled TMA box of 16-bit values
@@ -215,7 +215,7 @@ class GdnPrefill(WarpSpecialized):
 
     ``d_v`` is one tile's value width: ``tiles_per_head`` 2 runs every head as two 64-column
     tiles (the d_v split). ``state_align`` is the byte alignment of every state row: below 16
-    only for a paged pool with unaligned rows (NOTE [Unaligned state rows] in kda_common)."""
+    only for a paged pool with unaligned rows (NOTE [Unaligned state rows] in state_rows)."""
 
     tinv_source = ""
 

@@ -120,7 +120,6 @@ from .kda_common import (
     lds_v4,
     load_log_gate,
     load_rows,
-    load_state,
     mma_decay_16x16,
     opaque_i32,
     operand_dtypes,
@@ -157,6 +156,7 @@ from .ragged import (
     slot_region,
     tma_slot_rows,
 )
+from .state_rows import load_state
 from .umma import (
     SWIZZLE_32B,
     SWIZZLE_128B,

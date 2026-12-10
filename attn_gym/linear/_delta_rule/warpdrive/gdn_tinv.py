@@ -24,8 +24,7 @@ and columns.
 
 The row table ``rows[r] = (chunk, batch, batch_start, batch_end)`` lists every valid chunk in
 order and ``row_count[0]`` counts them; the recompute and backward summary read both. A one-warp
-kernel checks ``cu_seqlens`` (``work_tables.check_packed_offsets``) and builds them before the
-main launch.
+kernel (``work_tables.EmitRows``) checks ``cu_seqlens`` and builds them before the main launch.
 
 Work: tiles ``t = r * heads + head`` run in pairs ``(2p, 2p + 1)``: one ``M = N = 128`` KK GEMM
 ``[K0; K1] @ [K0; K1]^T`` per pair, whose diagonal blocks are the two members' ``K K^T``.
@@ -114,7 +113,7 @@ from .ragged import (
     tma_box_store,
     tma_slot_rows,
 )
-from .work_tables import check_packed_offsets, emit_chunk_rows
+from .work_tables import EmitRows
 
 K_STAGES = 4
 ACC_STAGES = 4
@@ -705,41 +704,6 @@ class GdnTinv(WarpSpecialized):
             units,
             bound,
         ).launch(**self.launch_config(bound), stream=stream)
-
-
-@dataclass(frozen=True)
-class EmitRowsParams:
-    cu_seqlens: cute.Tensor
-    tokens: Int32
-    rows: cute.Tensor
-    row_count: cute.Tensor
-    chunk_limits: cute.Tensor | None
-
-
-class EmitRows(WarpSpecialized):
-    """One warp checks the packed offsets, then emits the whole table of 64-token chunks."""
-
-    @role(warps=0)
-    @cute.jit
-    def emit(self, params: EmitRowsParams, me: Local):
-        lane = me.tid
-        check_packed_offsets(params.cu_seqlens, params.tokens, lane, me.threads)
-        emit_chunk_rows(
-            B_T, params.cu_seqlens, params.rows, params.row_count, lane, params.chunk_limits
-        )
-
-    @cute.kernel
-    def kernel(self, params: EmitRowsParams):
-        self.begin_roles()
-        self.run_roles(params)
-
-    @cute.jit
-    def __call__(self, cu_seqlens, tokens, rows, row_count, chunk_limits, stream):
-        params = EmitRowsParams(cu_seqlens, tokens, rows, row_count, chunk_limits)
-        config = self.launch_config(grid=(1, 1, 1))
-        del config["cluster"]  # Keep the single-CTA launch without a cluster attribute.
-        self.kernel.set_name_prefix("wd_gdn_emit_rows")
-        self.kernel(params).launch(**config, stream=stream)
 
 
 def bundle_hook(io_dtype, d_k: int, num_sm: int) -> tuple[GdnTinv, int]:
