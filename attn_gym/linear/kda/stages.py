@@ -63,9 +63,7 @@ from attn_gym.linear.kda.impl.warpdrive import entry_state_rows, validate_warpdr
 from attn_gym.linear.kda.impl.warpdrive_ops import (
     chunk_warpdrive_packed_bwd_with_exit_cotangent_op,
     chunk_warpdrive_packed_bwd_with_state_op,
-    chunk_warpdrive_packed_fwd_entry_states_op,
-    chunk_warpdrive_packed_fwd_with_initial_state_op,
-    chunk_warpdrive_packed_fwd_with_state_op,
+    chunk_warpdrive_packed_fwd_op,
     validate_warpdrive_available,
 )
 from attn_gym.linear.kda.validation import (
@@ -342,7 +340,8 @@ class ChunkKDAWarpdrivePrepared:
             initial_state = zero_state(saved.q, saved.v, saved.cu_seqlens)
         else:
             initial_state = _normalize_warpdrive_state(initial_state)
-        args = (
+        rows = _entry_state_rows(saved)
+        output, final_state, entry_states = chunk_warpdrive_packed_fwd_op(
             saved.q,
             saved.k,
             saved.v,
@@ -351,24 +350,18 @@ class ChunkKDAWarpdrivePrepared:
             initial_state,
             saved.cu_seqlens,
             self.scale,
+            False,
+            self.batch_invariant,
+            output_final_state,
             self.fastmath,
+            False,
+            self.intra_chunk_dtypes,
+            self.exact_recompute,
+            0 if rows is None else rows,
         )
-        options = {
-            "intra_chunk_dtypes": self.intra_chunk_dtypes,
-            "batch_invariant": self.batch_invariant,
-            "exact_recompute": self.exact_recompute,
-        }
-        rows = _entry_state_rows(saved)
         if rows is not None:
-            output, final_state, entry_states = chunk_warpdrive_packed_fwd_entry_states_op(
-                *args[:7], self.scale, self.fastmath, False, output_final_state,
-                self.intra_chunk_dtypes, rows,
-            )  # fmt: skip
             self.saved = saved._replace(entry_states=entry_states)
-            return output, final_state if output_final_state else None
-        if output_final_state:
-            return chunk_warpdrive_packed_fwd_with_state_op(*args, **options)
-        return chunk_warpdrive_packed_fwd_with_initial_state_op(*args, **options), None
+        return output, final_state if output_final_state else None
 
 
 def chunk_kda_prepare(

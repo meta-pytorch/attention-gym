@@ -9,6 +9,7 @@ fused backend.
 from __future__ import annotations
 
 import math
+from functools import partial
 
 import pytest
 import torch
@@ -24,6 +25,7 @@ from attn_gym.testing.kda import (
     clone_kda_inputs,
     cumulative_sequence_offsets,
     make_kda_test_inputs,
+    warpdrive_forward_args,
 )
 
 # Direct kernel calls use the same precision as public calls with BF16 Q/K/V.
@@ -225,7 +227,6 @@ def test_normalized_operands_return_the_fake_layouts() -> None:
     """Results computed from copied operands get back the strides the fake kernels declare."""
     from attn_gym.linear.kda.impl.warpdrive_ops import (
         chunk_warpdrive_packed_fwd_op,
-        chunk_warpdrive_packed_fwd_with_state_op,
         chunk_warpdrive_packed_local_bwd_op,
     )
 
@@ -237,11 +238,13 @@ def test_normalized_operands_return_the_fake_layouts() -> None:
     offsets = cumulative_sequence_offsets(lengths)
     scale = 128**-0.5
     test_utils = ("test_schema", "test_faketensor", "test_aot_dispatch_dynamic")
-    for op, args in (
-        (chunk_warpdrive_packed_fwd_op, (*tensors, offsets, False, scale)),
+    forward = partial(warpdrive_forward_args, *tensors, offsets, scale=scale)
+    for op, args, kwargs in (
+        (chunk_warpdrive_packed_fwd_op, forward(), {}),
         (
-            chunk_warpdrive_packed_fwd_with_state_op,
-            (*tensors, state, offsets, scale),
+            chunk_warpdrive_packed_fwd_op,
+            forward(initial_state=state, output_final_state=True),
+            {},
         ),
         (
             chunk_warpdrive_packed_local_bwd_op,
@@ -252,11 +255,28 @@ def test_normalized_operands_return_the_fake_layouts() -> None:
                 False,
                 scale,
             ),
+            PRECISION,
         ),
     ):
-        torch.library.opcheck(
-            op, args, kwargs=PRECISION, test_utils=test_utils, rtol=2e-2, atol=2e-2
-        )
+        torch.library.opcheck(op, args, kwargs=kwargs, test_utils=test_utils, rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.parametrize("operand", ["q", "value"])
+def test_forward_op_names_a_malformed_operand(operand: str) -> None:
+    """A wrong-rank operand gets the launcher's shape error even when no entry states are
+    stored."""
+    from attn_gym.linear.kda.impl.warpdrive_ops import chunk_warpdrive_packed_fwd_op
+
+    tokens = 64
+    q, k, value, gate, beta = make_kda_test_inputs(tokens, heads=HEADS)
+    offsets = cumulative_sequence_offsets([tokens])
+    operands = {"q": q, "value": value}
+    operands[operand] = operands[operand][0]
+    args = warpdrive_forward_args(
+        operands["q"], k, operands["value"], gate, beta, offsets, scale=128**-0.5
+    )
+    with pytest.raises(ValueError, match=operand):
+        chunk_warpdrive_packed_fwd_op(*args)
 
 
 def test_layout_restore_allocates_only_to_copy() -> None:

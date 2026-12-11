@@ -14,7 +14,7 @@ from attn_gym._backends.arch import cuda_runs_sm100_kernels
 from attn_gym.linear import ReplayState, chunk_kda, paged_chunk_kda
 from attn_gym.linear.kda.impl.warpdrive_ops import (
     chunk_warpdrive_packed_bwd_with_state_op,
-    chunk_warpdrive_packed_fwd_with_state_op,
+    chunk_warpdrive_packed_fwd_op,
 )
 from attn_gym.linear.kda.naive import naive_recurrent_kda
 from attn_gym.linear.kda.stages import chunk_kda_prepare, chunk_kda_prepare_backward
@@ -25,6 +25,7 @@ from attn_gym.testing.kda import (
     kda_reference,
     make_gaussian_kda_inputs,
     relative_rms_error,
+    warpdrive_forward_args,
 )
 
 pytestmark = pytest.mark.skipif(
@@ -190,10 +191,8 @@ def test_fp16_replay_resolves_the_option_as_its_bf16_cast() -> None:
         assert output[0, 0, 0, 0] != 0
 
 
+# The one non-paged forward op takes intra_chunk_dtypes explicitly (no pre-option form).
 PRE_OPTION_OPS = (
-    "fwd",
-    "fwd_with_initial_state",
-    "fwd_with_state",
     "local_bwd",
     "bwd_with_state",
     "bwd_with_exit_cotangent",
@@ -207,9 +206,6 @@ def _pre_option_args(name, tokens, heads, dtype):
     state, d_state = (torch.randn(1, heads, 128, 128, device="cuda") * 0.1 for _ in range(2))
     cu, scale = cumulative_sequence_offsets([tokens]), 128**-0.5
     return {
-        "fwd": (*x, cu, False, scale, True),
-        "fwd_with_initial_state": (*x, state, cu, scale, True),
-        "fwd_with_state": (*x, state, cu, scale, True),
         "local_bwd": (*x, d_output, cu, False, scale, True),
         "bwd_with_state": (*x, d_output, cu, state, d_state, scale, True),
         "bwd_with_exit_cotangent": (*x, d_output, cu, d_state, scale, True),
@@ -639,8 +635,15 @@ def test_backward_recompute_repeats_the_forward_states(value, tokens, cut, monke
     )
     head = tuple(t[:, :cut].contiguous() for t in operands)
     tail = tuple(t[:, cut:].contiguous() for t in operands)
-    _, handoff = chunk_warpdrive_packed_fwd_with_state_op(
-        *head[:5], state, left, scale, intra_chunk_dtypes=value
+    _, handoff, _ = chunk_warpdrive_packed_fwd_op(
+        *warpdrive_forward_args(
+            *head[:5],
+            left,
+            scale=scale,
+            initial_state=state,
+            output_final_state=True,
+            intra_chunk_dtypes=value,
+        )
     )
     tail_grads = chunk_warpdrive_packed_bwd_with_state_op(
         *tail, right, handoff, d_state, scale, intra_chunk_dtypes=value

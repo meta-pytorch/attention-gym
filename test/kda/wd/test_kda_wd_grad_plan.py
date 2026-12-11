@@ -9,7 +9,9 @@ staged handles that context parallelism differentiates inside its own autograd f
 
 from __future__ import annotations
 
+import itertools
 from dataclasses import replace
+from functools import partial
 
 import pytest
 import torch
@@ -23,6 +25,7 @@ from attn_gym.testing.kda import (
     clone_kda_inputs,
     cumulative_sequence_offsets,
     make_gaussian_kda_inputs,
+    warpdrive_forward_args,
 )
 
 pytestmark = pytest.mark.skipif(
@@ -312,7 +315,7 @@ def test_entry_state_buffer_holds_one_state_per_backward_piece(batch, tokens, he
     runs uncut."""
     from attn_gym.linear._delta_rule.warpdrive.drivers import kda
     from attn_gym.linear.kda.impl.warpdrive import entry_state_rows
-    from attn_gym.linear.kda.impl.warpdrive_ops import chunk_warpdrive_packed_fwd_entry_states_op
+    from attn_gym.linear.kda.impl.warpdrive_ops import chunk_warpdrive_packed_fwd_op
 
     q, k, v, gate, beta = make_gaussian_kda_inputs(batch * tokens, heads)
     cu = torch.arange(batch + 1, device="cuda", dtype=torch.int32) * tokens
@@ -323,8 +326,10 @@ def test_entry_state_buffer_holds_one_state_per_backward_piece(batch, tokens, he
     if not backward.chain or (forward.chain and forward.chain != backward.chain):
         assert rows is None
         return
-    _, _, entry = chunk_warpdrive_packed_fwd_entry_states_op(
-        q, k, v, gate, beta, None, cu, 0.088, True, False, False, "tf32+bf16", rows
+    _, _, entry = chunk_warpdrive_packed_fwd_op(
+        *warpdrive_forward_args(
+            q, k, v, gate, beta, cu, scale=0.088, exact_recompute=True, entry_rows=rows
+        )
     )
     states_per_piece = 2 if forward.chain else 1
     assert entry.dtype == torch.float32
@@ -463,10 +468,11 @@ def test_seeded_backward_keeps_the_state_cotangent(pool) -> None:
 
 
 def test_entry_state_ops_pass_opcheck() -> None:
-    """The forward op that returns ``entry_states`` and the backward op that reads them."""
+    """The forward op, storing entry states or not, in every state mode and schedule, and the
+    backward op that reads the entry states."""
     from attn_gym.linear.kda.impl.warpdrive import entry_state_rows
     from attn_gym.linear.kda.impl.warpdrive_ops import (
-        chunk_warpdrive_packed_fwd_entry_states_op,
+        chunk_warpdrive_packed_fwd_op,
         chunk_warpdrive_packed_local_bwd_op,
     )
 
@@ -476,21 +482,58 @@ def test_entry_state_ops_pass_opcheck() -> None:
     rows = entry_state_rows(gate, v, cu)
     state = torch.randn(1, heads, 128, 128, device="cuda")
     utils = ("test_schema", "test_faketensor", "test_aot_dispatch_dynamic")
-    for initial_state, final in ((None, False), (None, True), (state, True)):
+    forward = partial(warpdrive_forward_args, q, k, v, gate, beta, cu, scale=0.088)
+    schedules = ((False, False), (True, False), (False, True))  # (split, batch_invariant)
+    for entry_rows, (split, invariant), initial_state, final in itertools.product(
+        (0, rows), schedules, (None, state), (False, True)
+    ):
+        if (split and (initial_state is not None or final)) or (
+            entry_rows and (split or invariant)
+        ):
+            continue  # The split schedule takes no state; only the plain plan stores entries.
         torch.library.opcheck(
-            chunk_warpdrive_packed_fwd_entry_states_op,
-            (q, k, v, gate, beta, initial_state, cu, 0.088, True, False, final, "bf16", rows),
+            chunk_warpdrive_packed_fwd_op,
+            forward(
+                initial_state=initial_state,
+                output_final_state=final,
+                split=split,
+                batch_invariant=invariant,
+                intra_chunk_dtypes="bf16",
+                # Storing entries needs exact recompute; the shared prep runs without them.
+                exact_recompute=bool(entry_rows),
+                entry_rows=entry_rows,
+            ),
             test_utils=utils,
         )
-    _, _, entry = chunk_warpdrive_packed_fwd_entry_states_op(
-        q, k, v, gate, beta, None, cu, 0.088, True, False, False, "tf32+bf16", rows
-    )
+    _, _, entry = chunk_warpdrive_packed_fwd_op(*forward(exact_recompute=True, entry_rows=rows))
     d_output = torch.randn_like(v)
     torch.library.opcheck(
         chunk_warpdrive_packed_local_bwd_op,
         (q, k, v, gate, beta, d_output, cu, False, 0.088, True, "tf32+bf16", False, entry),
         test_utils=utils,
     )
+
+
+@pytest.mark.parametrize("schedule", ["split", "batch_invariant", "shared_prep"])
+def test_forward_stores_entry_states_only_on_the_exact_plain_plan(schedule) -> None:
+    """The split, pinned and shared-prep forwards produce no states a chain backward could
+    read: asking them to store entry states raises instead of returning a buffer nothing
+    wrote."""
+    from attn_gym.linear.kda.impl.warpdrive import entry_state_rows
+    from attn_gym.linear.kda.impl.warpdrive_ops import chunk_warpdrive_packed_fwd_op
+
+    (tokens,), heads, _ = _paired("one_sequence")
+    q, k, v, gate, beta = make_gaussian_kda_inputs(tokens, heads)
+    cu = torch.tensor([0, tokens], device="cuda", dtype=torch.int32)
+    args = warpdrive_forward_args(
+        q, k, v, gate, beta, cu, scale=0.088,
+        split=schedule == "split",
+        batch_invariant=schedule == "batch_invariant",
+        exact_recompute=schedule != "shared_prep",
+        entry_rows=entry_state_rows(gate, v, cu),
+    )  # fmt: skip
+    with pytest.raises(ValueError, match="stores entry states"):
+        chunk_warpdrive_packed_fwd_op(*args)
 
 
 def test_entry_states_must_be_a_buffer_on_the_device() -> None:
@@ -521,13 +564,14 @@ def test_only_a_recorded_forward_stores_entry_states(monkeypatch) -> None:
     inputs = make_gaussian_kda_inputs(tokens, heads)
     options = {**WARPDRIVE, "exact_recompute": True}
     stores = []
-    entry_states_op = impl.chunk_warpdrive_packed_fwd_entry_states_op
+    forward_op = impl.chunk_warpdrive_packed_fwd_op
 
     def recording_op(*args):
-        stores.append(args[-1])
-        return entry_states_op(*args)
+        if args[-1]:  # entry_rows
+            stores.append(args[-1])
+        return forward_op(*args)
 
-    monkeypatch.setattr(impl, "chunk_warpdrive_packed_fwd_entry_states_op", recording_op)
+    monkeypatch.setattr(impl, "chunk_warpdrive_packed_fwd_op", recording_op)
     leaves = clone_kda_inputs(inputs, requires_grad=True)
     recorded = chunk_kda(*leaves, kernel_options=options)[0].detach()
     assert len(stores) == 1

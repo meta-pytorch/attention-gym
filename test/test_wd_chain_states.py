@@ -108,12 +108,12 @@ def _forward(op, operands, initial_state, cu):
     """The differentiated forward op: output, final state and the saved piece states."""
     if op == "kda":
         from attn_gym.linear.kda.impl.warpdrive import entry_state_rows
-        from attn_gym.linear.kda.impl.warpdrive_ops import (
-            chunk_warpdrive_packed_fwd_entry_states_op as forward,
-        )
+        from attn_gym.linear.kda.impl.warpdrive_ops import chunk_warpdrive_packed_fwd_op as forward
 
         rows = entry_state_rows(operands[3], operands[2], cu)
-        return forward(*operands, initial_state, cu, SCALE, True, True, True, "bf16", rows)
+        return forward(
+            *operands, initial_state, cu, SCALE, False, False, True, True, True, "bf16", True, rows
+        )
     from attn_gym.linear.gdn.impl.warpdrive import entry_state_rows
     from attn_gym.linear.gdn.impl.warpdrive_ops import chunk_gdn_warpdrive_packed_fwd_op as forward
 

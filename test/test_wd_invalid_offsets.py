@@ -43,15 +43,15 @@ cu = torch.tensor(valid, dtype=torch.int32, device="cuda")
 ops = torch.ops.attn_gym
 if direction == "forward":
     op = getattr(ops, family + "_chunk_warpdrive_packed_fwd")
-    args = (q, k, v, gate, beta, cu, split, 128**-0.5)
-    if family == "gdn":
-        args = (q, k, v, gate, beta, None, cu, 128**-0.5, split, False, False, 0)
+    # fastmath, nonempty, intra_chunk_dtypes, exact_recompute
+    options = (True, False, "tf32", False) if family == "kda" else ()
+    args = (q, k, v, gate, beta, None, cu, 128**-0.5, split, False, False, *options, 0)
 else:
     backward = "local_bwd" if family == "kda" else "bwd"
     op = getattr(ops, family + "_chunk_warpdrive_packed_" + backward)
     args = (q, k, v, gate, beta, torch.randn_like(v), cu, split, 128**-0.5)
-if family == "kda":
-    args += (True, "tf32")  # fastmath, intra_chunk_dtypes
+    if family == "kda":
+        args += (True, "tf32")  # fastmath, intra_chunk_dtypes
 op(*args)
 torch.cuda.synchronize()
 print("valid offsets completed", flush=True)

@@ -282,9 +282,6 @@ def _op_args(family: str, name: str, dtype) -> tuple:
         }[name]
     dtypes = "tf32+fp16" if dtype == torch.float16 else "tf32+bf16"
     return {
-        "fwd": (*operands, cu, False, scale, True, dtypes),
-        "fwd_with_initial_state": (*operands, state, cu, scale, True, dtypes),
-        "fwd_with_state": (*operands, state, cu, scale, True, False, dtypes),
         "fwd_paged": (*operands, pool, slots, None, cu, scale, dtypes),
         "local_bwd": (*operands, do, cu, False, scale, True, dtypes),
         "bwd_with_state": (*operands, do, cu, state, d_state, scale, True, dtypes),
@@ -292,10 +289,11 @@ def _op_args(family: str, name: str, dtype) -> tuple:
     }[name]
 
 
+# The one non-paged forward op of each family takes batch_invariant explicitly (no pre-option
+# form).
 OPS = [
-    *(("kda", name) for name in ("fwd", "fwd_with_initial_state", "fwd_with_state", "fwd_paged")),
+    ("kda", "fwd_paged"),
     *(("kda", name) for name in ("local_bwd", "bwd_with_state", "bwd_with_exit_cotangent")),
-    # GDN's one non-paged forward op takes batch_invariant explicitly (no pre-option form).
     ("gdn", "fwd_paged"),
     *(("gdn", name) for name in ("bwd", "bwd_with_state")),
 ]
@@ -321,7 +319,7 @@ def test_pre_option_op_calls_bind_as_before(family: str, name: str) -> None:
 
 
 # Position of ``bool split`` in each no-state op's ``_op_args``.
-SPLIT_ARGS = {("kda", "fwd"): 6, ("kda", "local_bwd"): 7, ("gdn", "bwd"): 7}
+SPLIT_ARGS = {("kda", "local_bwd"): 7, ("gdn", "bwd"): 7}
 
 
 @pytest.mark.parametrize(
@@ -336,15 +334,17 @@ def test_ops_reject_split_with_batch_invariant(family: str, name: str) -> None:
         op(*args, True)
 
 
-def test_gdn_forward_op_rejects_split_with_batch_invariant() -> None:
-    """GDN's forward op takes ``split`` and ``batch_invariant`` explicitly."""
-    x = _inputs("gdn", 1000, torch.bfloat16, seed=6)
+@pytest.mark.parametrize("family", ["kda", "gdn"])
+def test_forward_ops_reject_split_with_batch_invariant(family: str) -> None:
+    """Each family's forward op takes ``split`` and ``batch_invariant`` explicitly."""
+    x = _inputs(family, 1000, torch.bfloat16, seed=6)
     operands = tuple(x[n] for n in ("q", "k", "v", "gate", "beta"))
     cu = cumulative_sequence_offsets([1000])
+    # (..., split, batch_invariant, output_final_state, [KDA precision and plan], entry_rows)
+    kda_options = (True, False, "tf32+bf16", False) if family == "kda" else ()
+    op = getattr(torch.ops.attn_gym, f"{family}_chunk_warpdrive_packed_fwd")
     with pytest.raises(ValueError, match="batch_invariant excludes the split schedules"):
-        torch.ops.attn_gym.gdn_chunk_warpdrive_packed_fwd(
-            *operands, None, cu, DIM**-0.5, True, True, False, 0
-        )
+        op(*operands, None, cu, DIM**-0.5, True, True, False, *kda_options, 0)
 
 
 @pytest.mark.parametrize("family", ["kda", "gdn"])

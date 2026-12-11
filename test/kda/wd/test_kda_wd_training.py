@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import os
-from itertools import accumulate
+from itertools import accumulate, product
 
 import pytest
 import torch
@@ -20,6 +20,7 @@ from attn_gym.testing.kda import (
     kda_reference_vjp,
     make_kda_test_inputs,
     swap_middle_storage,
+    warpdrive_forward_args,
 )
 
 # The warpdrive ops' arguments after ``scale``: ``fastmath`` and the default operand precision
@@ -229,14 +230,16 @@ def test_warpdrive_initial_state_without_final_state_fullgraph_gradients(
     )
 
 
-def test_warpdrive_initial_state_without_final_state_selects_output_only_op(monkeypatch) -> None:
+def test_warpdrive_initial_state_without_final_state_returns_no_final_state(monkeypatch) -> None:
+    """The forward op reads the caller's entry state in place and returns an empty final state,
+    which the public call reports as None."""
     from attn_gym.linear import chunk_kda
     from attn_gym.linear.kda.impl import warpdrive as backend
 
-    selected = []
+    final_states = []
     inputs = _make_inputs(requires_grad=False)
     initial_state_ptr = inputs[5].data_ptr()
-    output_only_op = backend.chunk_warpdrive_packed_fwd_with_initial_state_op
+    forward_op = backend.chunk_warpdrive_packed_fwd_op
     tensor_clone = torch.Tensor.clone
 
     def reject_state_clone(tensor, *args, **kwargs):
@@ -244,19 +247,13 @@ def test_warpdrive_initial_state_without_final_state_selects_output_only_op(monk
             pytest.fail("output-only initial-state execution must not clone the state")
         return tensor_clone(tensor, *args, **kwargs)
 
-    def record_output_only(*args):
-        selected.append(True)
-        return output_only_op(*args)
+    def record_final_state(*args):
+        result = forward_op(*args)
+        final_states.append(result[1])
+        return result
 
     monkeypatch.setattr(torch.Tensor, "clone", reject_state_clone)
-    monkeypatch.setattr(
-        backend, "chunk_warpdrive_packed_fwd_with_initial_state_op", record_output_only
-    )
-    monkeypatch.setattr(
-        backend,
-        "chunk_warpdrive_packed_fwd_with_state_op",
-        lambda *args: pytest.fail("state-returning operator must not run"),
-    )
+    monkeypatch.setattr(backend, "chunk_warpdrive_packed_fwd_op", record_final_state)
     output, final_state = chunk_kda(
         *inputs[:6],
         cu_seqlens=inputs[-1],
@@ -265,7 +262,7 @@ def test_warpdrive_initial_state_without_final_state_selects_output_only_op(monk
     )
     assert output.shape == inputs[2].shape
     assert final_state is None
-    assert selected == [True]
+    assert [state.numel() for state in final_states] == [0]
 
 
 @pytest.mark.parametrize(
@@ -913,8 +910,6 @@ def test_warpdrive_packed_tail_isolated_from_next_sequence() -> None:
 def test_warpdrive_forward_op_registration(dtype: torch.dtype, outer_strided: bool) -> None:
     from attn_gym.linear.kda.impl.warpdrive_ops import (
         chunk_warpdrive_packed_fwd_op,
-        chunk_warpdrive_packed_fwd_with_initial_state_op,
-        chunk_warpdrive_packed_fwd_with_state_op,
         chunk_warpdrive_packed_local_bwd_op,
     )
 
@@ -924,13 +919,21 @@ def test_warpdrive_forward_op_registration(dtype: torch.dtype, outer_strided: bo
         initial_state = swap_middle_storage(inputs[5])
         inputs = (q, k, value, gate, inputs[4], initial_state, inputs[6])
     test_utils = ("test_schema", "test_faketensor", "test_aot_dispatch_dynamic")
-    torch.library.opcheck(
-        chunk_warpdrive_packed_fwd_op,
-        (*inputs[:5], inputs[-1], False, SCALE, *PRECISION),
-        test_utils=test_utils,
-        rtol=2e-2,
-        atol=2e-2,
-    )
+    # Every state mode: no state, entry only, exit only (zero entry), both.
+    for initial_state, final in product((None, inputs[5]), (False, True)):
+        torch.library.opcheck(
+            chunk_warpdrive_packed_fwd_op,
+            warpdrive_forward_args(
+                *inputs[:5],
+                inputs[-1],
+                scale=SCALE,
+                initial_state=initial_state,
+                output_final_state=final,
+            ),
+            test_utils=test_utils,
+            rtol=2e-2,
+            atol=2e-2,
+        )
     d_output = torch.randn_like(inputs[2])
     local_gradients = chunk_warpdrive_packed_local_bwd_op(
         *inputs[:5], d_output, inputs[-1], False, SCALE, *PRECISION
@@ -946,30 +949,21 @@ def test_warpdrive_forward_op_registration(dtype: torch.dtype, outer_strided: bo
         rtol=2e-2,
         atol=2e-2,
     )
-    torch.library.opcheck(
-        chunk_warpdrive_packed_fwd_with_initial_state_op,
-        (*inputs, SCALE, *PRECISION),
-        test_utils=test_utils,
-        rtol=2e-2,
-        atol=2e-2,
-    )
-    fastmath, intra_chunk_dtypes = PRECISION
-    torch.library.opcheck(
-        chunk_warpdrive_packed_fwd_with_state_op,
-        (*inputs, SCALE, fastmath, False, intra_chunk_dtypes),
-        test_utils=test_utils,
-        rtol=2e-2,
-        atol=2e-2,
-    )
     # ``nonempty`` promises no empty sequence: drop the empty middle one (lengths 65, 0, 63).
     state = inputs[5][[0, 2]].contiguous()
     if outer_strided:
         state = swap_middle_storage(state)
     cu_seqlens = inputs[6][[0, 1, 3]]
-    # Positional, as graphs recorded before intra_chunk_dtypes existed pass it.
     torch.library.opcheck(
-        chunk_warpdrive_packed_fwd_with_state_op,
-        (*inputs[:5], state, cu_seqlens, SCALE, fastmath, True),
+        chunk_warpdrive_packed_fwd_op,
+        warpdrive_forward_args(
+            *inputs[:5],
+            cu_seqlens,
+            scale=SCALE,
+            initial_state=state,
+            output_final_state=True,
+            nonempty=True,
+        ),
         test_utils=test_utils,
         rtol=2e-2,
         atol=2e-2,
@@ -1010,18 +1004,14 @@ def test_warpdrive_dense_final_state_keeps_the_entry_state_layout_under_fullgrap
 
 
 def test_warpdrive_initial_state_forward_op_fullgraph() -> None:
-    from attn_gym.linear.kda.impl.warpdrive_ops import (
-        chunk_warpdrive_packed_fwd_with_initial_state_op,
-    )
+    from attn_gym.linear.kda.impl.warpdrive_ops import chunk_warpdrive_packed_fwd_op
 
     inputs = _make_inputs(requires_grad=False)
-    args = (*inputs, SCALE, *PRECISION)
-    expected = chunk_warpdrive_packed_fwd_with_initial_state_op(*args)
-    actual = torch.compile(
-        chunk_warpdrive_packed_fwd_with_initial_state_op,
-        fullgraph=True,
-    )(*args)
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    args = warpdrive_forward_args(*inputs[:5], inputs[6], scale=SCALE, initial_state=inputs[5])
+    expected = chunk_warpdrive_packed_fwd_op(*args)
+    actual = torch.compile(chunk_warpdrive_packed_fwd_op, fullgraph=True)(*args)
+    for got, want in zip(actual, expected, strict=True):
+        torch.testing.assert_close(got, want, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("candidate", [_candidate_dense, _candidate_no_state])
