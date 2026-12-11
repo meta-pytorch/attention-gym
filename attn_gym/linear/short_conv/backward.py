@@ -37,6 +37,7 @@ from attn_gym.linear.short_conv.activations import Activation
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache
 from attn_gym.warpdrive.channels import Barriers
 from attn_gym.warpdrive.kernel import WARP_SIZE
+from attn_gym.warpdrive.primitives.tma_tiles import tma_partition_tiles
 from attn_gym.warpdrive.protocol import unchecked
 from attn_gym.warpdrive.scheduling import BoundWork
 from attn_gym.warpdrive.storage import SmemPlan
@@ -559,20 +560,8 @@ class ShortConvTmaKernel:
         cta_tiler = (self.tma_stage_tokens, channels_per_block)
         gX_tiles = cute.local_tile(params.x_tiles, cta_tiler, (None, None, batch))
         gD_tiles = cute.local_tile(params.dy_tiles, cta_tiler, (None, None, batch))
-        tXsX, tXgX = cpasync.tma_partition(
-            params.x_atom,
-            0,
-            cute.make_layout(1),
-            cute.group_modes(sX, 0, 2),
-            cute.group_modes(gX_tiles, 0, 2),
-        )
-        tDsD, tDgD = cpasync.tma_partition(
-            params.dy_atom,
-            0,
-            cute.make_layout(1),
-            cute.group_modes(sD, 0, 2),
-            cute.group_modes(gD_tiles, 0, 2),
-        )
+        tXsX, tXgX = tma_partition_tiles(params.x_atom, sX, gX_tiles, 2)
+        tDsD, tDgD = tma_partition_tiles(params.dy_atom, sD, gD_tiles, 2)
         producer_state = pipeline.make_pipeline_state(
             pipeline.PipelineUserType.Producer,
             self.stages,

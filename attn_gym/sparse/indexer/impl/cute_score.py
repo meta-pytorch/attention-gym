@@ -47,6 +47,7 @@ from attn_gym.warpdrive import (
     WorkStream,
     role,
 )
+from attn_gym.warpdrive.primitives.tma_tiles import tma_partition_tiles
 
 from .cute_kernel_base import IndexerScoreKernelBase, ScoreParams
 
@@ -216,24 +217,12 @@ class IndexerScoreKernel(IndexerScoreKernelBase):
             gQ = cute.local_tile(
                 params.q[None, None, batch], self.mma_tile, (0, batch_pair, 0), proj=(None, 1, 1)
             )
-            tQsQ, tQgQ = cpasync.tma_partition(
-                params.tma_q,
-                0,
-                cute.make_layout(1),
-                cute.group_modes(params.sQ, 0, 3),
-                cute.group_modes(mma_zero.partition_B(gQ), 0, 3),
-            )
+            tQsQ, tQgQ = tma_partition_tiles(params.tma_q, params.sQ, mma_zero.partition_B(gQ))
             # All candidate tiles of this batch element: (128, D, candidate tiles).
             gK = cute.local_tile(
                 params.k[None, None, batch], self.mma_tile, (None, 0, 0), proj=(1, None, 1)
             )
-            tKsK, tKgK = cpasync.tma_partition(
-                params.tma_k,
-                0,
-                cute.make_layout(1),
-                cute.group_modes(params.sK, 0, 3),
-                cute.group_modes(mma_zero.partition_A(gK), 0, 3),
-            )
+            tKsK, tKgK = tma_partition_tiles(params.tma_k, params.sK, mma_zero.partition_A(gK))
             q = q.views(Q=StageView(tQsQ, axis=1))
             k = k.views(K=StageView(tKsK, axis=1))
             with q.produce() as h:
