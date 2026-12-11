@@ -39,6 +39,18 @@ def _driver(op: str):
     return kda if op == "kda" else gdn
 
 
+def _chain_slots(op: str, tokens: int, num_seqs: int, heads: int, device) -> int:
+    """Piece slots whose ``X`` and ``M`` a forward of this shape saves for its backward, 0
+    unless both plans chain the same table (``plan.saved_states``)."""
+    from attn_gym.linear._delta_rule.warpdrive.drivers import plan
+
+    driver, entries = _driver(op), op == "kda"
+    forward = driver.ForwardPlan.build(tokens, num_seqs, heads, 128, device)
+    backward = driver.BackwardPlan.build(tokens, num_seqs, heads, 128, device, *(True,) * entries)
+    paired = plan.saved_states(forward, backward, entries=entries) == "chain"
+    return backward.chain.slots if paired else 0
+
+
 def _paired_shape(op: str) -> tuple[int, int, int]:
     """``(tokens, heads, pieces)`` of a pack whose forward and backward chain the same pieces,
     with forward and paired backward walking the chain the same way (equal chain rows)."""
@@ -47,7 +59,7 @@ def _paired_shape(op: str) -> tuple[int, int, int]:
     device = torch.device("cuda")
     num_sm = torch.cuda.get_device_properties(device).multi_processor_count
     for tokens, heads in CANDIDATES:
-        pieces = _driver(op).chain_state_slots(tokens, 1, heads, 128, device)
+        pieces = _chain_slots(op, tokens, 1, heads, device)
         rows = {chain_rows_per_cta(128, 128, 1, heads, num_sm, chains=chains) for chains in (1, 2)}
         if pieces and len(rows) == 1:
             return tokens, heads, pieces
@@ -58,7 +70,7 @@ def _ragged_shape(op: str) -> tuple[list[int], int]:
     """``(lengths, heads)`` of a ragged pack with an empty sequence whose plans pair."""
     device = torch.device("cuda")
     for lengths, heads in RAGGED:
-        if _driver(op).chain_state_slots(sum(lengths), len(lengths), heads, 128, device):
+        if _chain_slots(op, sum(lengths), len(lengths), heads, device):
             return lengths, heads
     pytest.skip("no ragged candidate chains the same pieces in both directions on this GPU")
 
@@ -152,7 +164,7 @@ def test_ragged_pack_reads_the_forward_chain_states(op, key_heads) -> None:
         op, lengths, heads, heads // 2 if key_heads else None
     )
     rows = _entry_state_rows(op, operands[3], operands[2], cu)
-    slots = _driver(op).chain_state_slots(sum(lengths), len(lengths), heads, 128, cu.device)
+    slots = _chain_slots(op, sum(lengths), len(lengths), heads, cu.device)
     assert rows == 2 * slots
     *_, saved = _forward(op, operands, state, cu, rows)
     reused = _backward(op, operands, d_output, cu, state, d_final, saved)
@@ -182,8 +194,8 @@ def test_retained_graph_backward_reads_unchanged_states(op) -> None:
 @pytest.mark.parametrize("length_aware", [False, True], ids=["default", "length_aware"])
 @pytest.mark.parametrize("op", ["kda", "gdn"])
 def test_compiled_row_bound_holds_every_chain_forward(op, length_aware, monkeypatch) -> None:
-    """The rows ``torch.compile`` allocates from the token and sequence counts hold the ``X``
-    and ``M`` of every token count whose plans pair, the length-aware chain's of crowded packs
+    """The rows ``torch.compile`` allocates from the token and sequence counts hold the piece
+    states of every token count whose plans pair, the length-aware chain's of crowded packs
     included."""
     device = torch.device("cuda")
     driver = _driver(op)
@@ -192,9 +204,9 @@ def test_compiled_row_bound_holds_every_chain_forward(op, length_aware, monkeypa
     for num_seqs in (1, 2, 3, 4, 8, 16):
         for heads in (1, 2, 4, 8, 16, 32):
             for tokens in (num_seqs * 64 << shift for shift in range(13)):
-                bound = driver.entry_state_rows_bound(tokens, num_seqs, heads, device)
-                slots = driver.chain_state_slots(tokens, num_seqs, heads, 128, device)
-                assert 2 * slots <= bound, (num_seqs, heads, tokens)
+                bound = driver.saved_state_rows_bound(tokens, num_seqs, heads, device)
+                rows = driver.saved_state_rows(tokens, num_seqs, heads, 128, device)
+                assert rows <= bound, (num_seqs, heads, tokens)
 
 
 @pytest.mark.parametrize("op", ["kda", "gdn"])
@@ -208,9 +220,9 @@ def test_length_aware_chain_reads_the_forward_chain_states(op, monkeypatch) -> N
     lengths, heads = [6000, 900, 0, 231], num_sm // 4
     tokens, num_seqs = sum(lengths), len(lengths)
     forward = driver.ForwardPlan.build(tokens, num_seqs, heads, 128, "cuda")
-    assert forward.length_aware
-    slots = driver.chain_state_slots(tokens, num_seqs, heads, 128, "cuda")
-    assert slots == forward.piece_slots(num_seqs, heads)
+    assert forward.chain.span_budget
+    slots = _chain_slots(op, tokens, num_seqs, heads, "cuda")
+    assert slots == forward.chain.slots
     operands, state, d_final, d_output, cu = _inputs(op, lengths, heads)
     rows = _entry_state_rows(op, operands[3], operands[2], cu)
     assert rows == 2 * slots
@@ -301,7 +313,6 @@ def test_gdn_saved_state_head_compiles_once_across_chain_rows() -> None:
     state chain, so packs whose state chains take different rows per CTA share its compile;
     the tail runs the reverse chain at each pack's own rows."""
     from attn_gym.linear._delta_rule.warpdrive.bundles import gdn_chain_backward
-    from attn_gym.linear._delta_rule.warpdrive.drivers import gdn
     from attn_gym.linear._delta_rule.warpdrive.piece_chain import chain_rows_per_cta
 
     device = torch.device("cuda")
@@ -310,7 +321,7 @@ def test_gdn_saved_state_head_compiles_once_across_chain_rows() -> None:
     heads_by_rows = {
         chain_rows_per_cta(128, 128, 1, heads, num_sm): heads
         for heads in (4, 8, 16, 32)
-        if gdn.chain_state_slots(tokens, 1, heads, 128, device)
+        if _chain_slots("gdn", tokens, 1, heads, device)
     }
     if len(heads_by_rows) < 2:
         pytest.skip("no two paired head counts take different chain rows on this GPU")

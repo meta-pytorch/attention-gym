@@ -69,8 +69,8 @@ def chain_forward_host(
     dim_v: cutlass.Constexpr[int],
     dim_k: cutlass.Constexpr[int],
     chain_rows: cutlass.Constexpr[int],
-    length_aware_sms: cutlass.Constexpr[int],
     piece_slots: cutlass.Int32,
+    span_budget: cutlass.Int32,
     heads_out: cutlass.Int32,
     num_seqs: cutlass.Int32,
     scale: cutlass.Float32,
@@ -105,6 +105,7 @@ def chain_forward_host(
     piece_chain.launch_chain_tables(
         B_T,
         piece_slots,
+        span_budget,
         heads_out,
         cutlass.Int32(gate.shape[0]),
         cu_seqlens,
@@ -117,7 +118,6 @@ def chain_forward_host(
         work_items_summary,
         scheduler_all,
         stream,
-        length_aware_sms=length_aware_sms,
     )
     summary_op.launch(
         k,
@@ -183,12 +183,10 @@ def _compile_chain_forward(
     use_int64_offsets: bool,
     precision: OperandDtypes,
     fastmath: bool = True,
-    length_aware_sms: int = 0,
 ):
     """Compile the chain forward host for one static config over fake tensors that repeat the
     standalone builds' placeholders.  Absent tensors have a None dtype. ``precision`` holds the
-    resolved operand dtypes (``kda_common.operand_dtypes``); a nonzero ``length_aware_sms``
-    builds the length-aware piece table (NOTE [Length-aware pieces] in ``piece_chain``)."""
+    resolved operand dtypes (``kda_common.operand_dtypes``)."""
     i64 = use_int64_offsets
     io, gate_name = op_dtype_name(io_dtype), op_dtype_name(gate_dtype)
     summary_op = kda_summary.KdaSummary(
@@ -230,7 +228,6 @@ def _compile_chain_forward(
     )
     name = "kda_chain_forward_" + "_".join(str(int(flag)) for flag in static) + f"_{dtype_names}"
     name += f"_{precision.decay_dtype}_{precision.solve_dtype}" + ("" if fastmath else "_nofm")
-    name += f"_la{length_aware_sms}" if length_aware_sms else ""
 
     extent = cute.sym_int64 if i64 else cute.sym_int
     tensor = partial(make_dynamic_signature_tensor, use_int64_offsets=i64)
@@ -242,8 +239,7 @@ def _compile_chain_forward(
         d_v,
         d_k,
         chain_rows,
-        length_aware_sms,
-        *(cutlass.Int32(0) for _ in range(3)),  # piece_slots, heads_out, num_seqs
+        *(cutlass.Int32(0) for _ in range(4)),  # piece_slots, span_budget, heads_out, num_seqs
         cutlass.Float32(0),  # scale
         *(tensor(io_dtype, 3) for _ in range(3)),  # q, k, v
         tensor(gate_dtype, 3),
@@ -294,21 +290,18 @@ def _validate_launch(
     seed,
     final_state,
     piece_slots,
+    span_budget,
     heads_out,
     num_seqs,
     b_t,
     chain_rows,
     num_sm,
-    length_aware_sms,
 ):
     """Check the chain forward buffers of one plan: ``piece_slots`` piece states and the piece
     tables."""
     if validate_seqlens(cu_seqlens) != num_seqs or gate.ndim != 3 or gate.shape[1] != heads_out:
         raise ValueError("num_seqs and heads_out must match cu_seqlens and gate")
-    if (
-        piece_slots < piece_chain.min_piece_slots(num_seqs, heads_out, length_aware_sms)
-        or num_sm < 1
-    ):
+    if piece_slots < piece_chain.min_piece_slots(num_seqs, span_budget) or num_sm < 1:
         raise ValueError("piece_slots must hold the piece table and num_sm must be positive")
     if b_t != B_T:
         raise ValueError(f"the KDA chain runs b_t={B_T} chunks, got {b_t}")
@@ -397,6 +390,7 @@ def build_chain_forward(
     final_state,
     tma_slots,
     piece_slots,
+    span_budget,
     heads_out,
     num_seqs,
     b_t,
@@ -404,12 +398,12 @@ def build_chain_forward(
     num_sm,
     intra_chunk_dtypes,
     fastmath=True,
-    length_aware_sms=0,
 ):
     """Validate the buffers and return the compiled bundle used by ``run_chain_forward``.
     Dtypes, feature dimensions, state options, chain rows, SM count, offset width, operand
-    precision, fastmath and the piece rule (``length_aware_sms``) select the build. Slot, head
-    and sequence counts are runtime values. This prefill writes no checkpoints."""
+    precision and fastmath select the build. Slot, head and sequence counts and the piece rule
+    (``span_budget``, NOTE [Length-aware pieces] in ``piece_chain``) are runtime values. This
+    prefill writes no checkpoints."""
     # Attention Gym modification: validate the launch contract before selecting a compiled ABI.
     _validate_launch(
         q=q,
@@ -435,12 +429,12 @@ def build_chain_forward(
         seed=seed,
         final_state=final_state,
         piece_slots=piece_slots,
+        span_budget=span_budget,
         heads_out=heads_out,
         num_seqs=num_seqs,
         b_t=b_t,
         chain_rows=chain_rows,
         num_sm=num_sm,
-        length_aware_sms=length_aware_sms,
     )
     tensors = (
         q,
@@ -481,7 +475,6 @@ def build_chain_forward(
         requires_int64_abi(*tensors),
         operand_dtypes(TORCH_NAMES[q.dtype], intra_chunk_dtypes),
         bool(fastmath),
-        int(length_aware_sms),
     )
 
 
@@ -500,6 +493,7 @@ def run_chain_forward(
     tma_slots,
     *,
     piece_slots: int,
+    span_budget: int,
     heads_out: int,
     num_seqs: int,
     scale: float,
@@ -507,6 +501,7 @@ def run_chain_forward(
     """Replay the four launches on the current Torch stream, using the build's buffers."""
     compiled(
         piece_slots,
+        span_budget,
         heads_out,
         num_seqs,
         scale,

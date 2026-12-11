@@ -56,15 +56,24 @@ CASES = [
 def _pin_plans(monkeypatch, family: str, scheme: str) -> bool:
     """Force the scheme's forward/backward plans; returns whether it is the split schedule."""
     from attn_gym.linear._delta_rule.warpdrive.drivers import gdn, kda
+    from attn_gym.linear._delta_rule.warpdrive.drivers.plan import PieceTable
 
     driver = gdn if family == "gdn" else kda
     fwd_pieces, tiles, prep, bwd_pieces, split = SCHEMES[scheme]
     num_sm = torch.cuda.get_device_properties().multi_processor_count
+
+    def table(num_seqs, pieces):
+        return PieceTable(num_seqs * pieces) if pieces else None
+
     monkeypatch.setattr(
-        driver.ForwardPlan, "build", lambda *args: driver.ForwardPlan(fwd_pieces, tiles, num_sm)
+        driver.ForwardPlan,
+        "build",
+        lambda *args: driver.ForwardPlan(table(args[1], fwd_pieces), tiles, num_sm),
     )
     monkeypatch.setattr(
-        driver.BackwardPlan, "build", lambda *args: driver.BackwardPlan(bwd_pieces, num_sm)
+        driver.BackwardPlan,
+        "build",
+        lambda *args: driver.BackwardPlan(table(args[1], bwd_pieces), num_sm),
     )
     if family == "kda":
         monkeypatch.setattr(driver, "PREP_TILE_FRACTION", 1.0 if prep else 0.0)

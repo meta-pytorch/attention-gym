@@ -59,10 +59,15 @@ def backward_pieces(request, monkeypatch) -> int:
     """Pin the backward plan: one work item per sequence and head, or a four-piece chain whose
     piece boundaries carry the state cotangent through the reverse state chain."""
     from attn_gym.linear._delta_rule.warpdrive.drivers import kda
+    from attn_gym.linear._delta_rule.warpdrive.drivers.plan import PieceTable
 
     build = kda.BackwardPlan.build
+
+    def chain(num_seqs):
+        return PieceTable(request.param * num_seqs) if request.param else None
+
     monkeypatch.setattr(
-        kda.BackwardPlan, "build", lambda *args: replace(build(*args), pieces=request.param)
+        kda.BackwardPlan, "build", lambda *args: replace(build(*args), chain=chain(args[1]))
     )
     return request.param
 

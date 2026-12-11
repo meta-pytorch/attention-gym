@@ -46,13 +46,14 @@ def _inputs(lengths, q_heads, k_heads, v_heads, seed):
 def test_grouped_head_gradients_sum_over_groups(monkeypatch, scheme, heads):
     """dq/dk/dv of a grouped head are the sums over the output heads that read it."""
     from attn_gym.linear._delta_rule.warpdrive.drivers import kda as driver
+    from attn_gym.linear._delta_rule.warpdrive.drivers.plan import PieceTable
 
     num_sm = torch.cuda.get_device_properties().multi_processor_count
-    pieces = 2 if scheme == "chain" else 0
-    monkeypatch.setattr(
-        driver.BackwardPlan, "build", lambda *args: driver.BackwardPlan(pieces, num_sm)
-    )
     lengths = [300, 77]
+    table = PieceTable(2 * len(lengths)) if scheme == "chain" else None
+    monkeypatch.setattr(
+        driver.BackwardPlan, "build", lambda *args: driver.BackwardPlan(table, num_sm)
+    )
     offsets = cumulative_sequence_offsets(lengths)
     q, k, v, gate, beta, do = _inputs(lengths, *heads, seed=7)
     grads = driver.kda_backward(

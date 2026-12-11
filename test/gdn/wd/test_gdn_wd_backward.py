@@ -293,7 +293,7 @@ def test_gdn_wd_chain_backward_mixed_small_beta_matches_reference(monkeypatch) -
     inputs = make_gdn_test_inputs(
         (2048,), key_heads=1, value_heads=2, dtype=torch.bfloat16, seed=163
     )
-    assert gdn_driver.BackwardPlan.build(2048, 1, 2, 128, inputs[0].device).pieces > 1
+    assert gdn_driver.BackwardPlan.build(2048, 1, 2, 128, inputs[0].device).chain.slots > 1
     beta = inputs[4]
     beta[:, ::4] = 0.0
     beta[:, 1::4] = 1e-12

@@ -622,9 +622,9 @@ def test_backward_recompute_repeats_the_forward_states(value, tokens, cut, monke
 
     forward, backward = kda.ForwardPlan.build, kda.BackwardPlan.build
     monkeypatch.setattr(
-        kda.ForwardPlan, "build", lambda *a: replace(forward(*a), pieces=0, tiles_per_head=1)
+        kda.ForwardPlan, "build", lambda *a: replace(forward(*a), chain=None, tiles_per_head=1)
     )
-    monkeypatch.setattr(kda.BackwardPlan, "build", lambda *a: replace(backward(*a), pieces=0))
+    monkeypatch.setattr(kda.BackwardPlan, "build", lambda *a: replace(backward(*a), chain=None))
     heads, scale = 4, 128**-0.5
     q, k, v, gate, beta = make_gaussian_kda_inputs(tokens, heads)
     d_output = torch.randn_like(v)

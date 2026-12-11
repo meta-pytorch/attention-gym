@@ -127,7 +127,7 @@ def test_document_bits_ignore_the_pack(family: str, doc: str, dtype, stateful: b
     even on shapes where chaining or KDA's shared prep changes the unpinned result."""
     packs = _packs(family, DOCS[doc], dtype, stateful)
     alone, packed = (_default_plans(family, packs[name][1]) for name in ("alone", "first"))
-    flipped = alone[0].pieces if doc == "chain" else alone[0].tiles_per_head > 1
+    flipped = alone[0].chain if doc == "chain" else alone[0].tiles_per_head > 1
     assert flipped and packed[0] == _default_plans(family, packs["last"][1])[0]
     assert alone[0] != packed[0], (alone, packed)
     results = {

@@ -37,15 +37,15 @@ def pc():
 # ---- Python model of the piece table and its work tables ---------------------------------------
 
 
-def piece_table_reference(cu, slots, heads, b_t, length_aware_sms=0):
+def piece_table_reference(cu, slots, heads, b_t, span_budget=0):
     """``(cu_pieces, main_rows, summary_rows)`` of the chain prologue over ``slots`` slots."""
     cu = cu.tolist()
     seqs = len(cu) - 1
     total_chunks = math.ceil((cu[-1] - cu[0]) / b_t)
     lens = [cu[b + 1] - cu[b] for b in range(seqs)]
-    if length_aware_sms:
+    if span_budget:
         # NOTE [Length-aware pieces]: one sequence's span of the per-head SM budget, floors.
-        span = max(math.ceil(total_chunks / max(length_aware_sms // heads, 1)), 1)
+        span = max(math.ceil(total_chunks / span_budget), 1)
 
         def count(length, span):
             return max(math.ceil(length / b_t) // span, 1)
@@ -128,7 +128,7 @@ def run_chain(
     summary=True,
     use_int64_offsets=False,
     checked=False,
-    length_aware_sms=0,
+    span_budget=0,
 ):
     """The chain prologue's tables of ``lens`` in ``slots`` slots."""
     cu = cu_of(lens)
@@ -151,7 +151,7 @@ def run_chain(
         rows_b_t=rows_b_t,
         use_int64_offsets=use_int64_offsets,
         checked=checked,
-        length_aware_sms=length_aware_sms,
+        span_budget=span_budget,
     )
     return cu, table, buf, rows, row_count
 
@@ -184,11 +184,12 @@ LENGTH_AWARE_CASES = [
 @pytest.mark.parametrize(("lens", "heads", "num_sm", "b_t"), LENGTH_AWARE_CASES)
 def test_length_aware_chain_tables_match_model(lens, heads, num_sm, b_t):
     """NOTE [Length-aware pieces]: the tables match the model and fit the planner's slots."""
-    slots = pc().min_piece_slots(len(lens), heads, num_sm)
+    budget = max(1, num_sm // heads)
+    slots = pc().min_piece_slots(len(lens), budget)
     cu, _, buf, rows, row_count = run_chain(
-        lens, slots, heads, b_t, rows_b_t=b_t, length_aware_sms=num_sm
+        lens, slots, heads, b_t, rows_b_t=b_t, span_budget=budget
     )
-    cu_pieces, main, summary = piece_table_reference(cu, slots, heads, b_t, num_sm)
+    cu_pieces, main, summary = piece_table_reference(cu, slots, heads, b_t, budget)
     assert main[-1] // heads <= slots
     assert buf["cu_pieces"].tolist() == cu_pieces
     assert buf["main_rows"].tolist() == main
@@ -207,29 +208,29 @@ def test_length_aware_chain_tables_split_only_long_sequences():
     so the 256- and 128-chunk sequences take 4 and 2 slots and the rest one; a balanced pack
     keeps one slot per sequence (its pieces are its sequences). Both fit 8 + 9 slots."""
     slots = 17
-    assert pc().min_piece_slots(8, 16, 148) == slots
+    assert pc().min_piece_slots(8, 148 // 16) == slots
     skewed = [16384, 8192, 4096, 2048, 1024, 512, 256, 256]
-    cu, _, buf, _, _ = run_chain(skewed, slots, 16, 64, length_aware_sms=148)
+    cu, _, buf, _, _ = run_chain(skewed, slots, 16, 64, span_budget=9)
     starts = [0, 4096, 8192, 12288, 16384, 20480, 24576, 28672, 30720, 31744, 32256, 32512]
     assert buf["cu_pieces"].tolist() == starts + [32768] * 6
     assert buf["main_rows"].tolist() == [16 * s for s in (0, 4, 6, 7, 8, 9, 10, 11, 12)]
 
     balanced = [3001, 5003, 4097, 2999, 4111, 3989, 4507, 5061]
-    cu, _, buf, _, _ = run_chain(balanced, slots, 16, 64, length_aware_sms=148)
+    cu, _, buf, _, _ = run_chain(balanced, slots, 16, 64, span_budget=9)
     assert buf["cu_pieces"].tolist() == cu.tolist() + [cu[-1].item()] * 9
     assert buf["summary_rows"].tolist() == [0] * 9
 
 
 @pytest.mark.parametrize(
-    ("slots", "length_aware_sms", "shrink"),
+    ("slots", "span_budget", "shrink"),
     [
-        (8, 148, None),
-        (16, 148, None),
+        (8, 9, None),
+        (16, 9, None),
         (7, 0, None),
-        (17, 148, "cu_pieces"),
-        (17, 148, "items"),
-        (17, 148, "long_cu_pieces"),
-        (17, 148, "long_main_rows"),
+        (17, 9, "cu_pieces"),
+        (17, 9, "items"),
+        (17, 9, "long_cu_pieces"),
+        (17, 9, "long_main_rows"),
     ],
     ids=[
         "one-per-sequence",
@@ -241,7 +242,7 @@ def test_length_aware_chain_tables_split_only_long_sequences():
         "long-main-rows",
     ],
 )
-def test_chain_tables_reject_too_little_capacity(slots, length_aware_sms, shrink):
+def test_chain_tables_reject_too_little_capacity(slots, span_budget, shrink):
     """The standalone launch rejects, before dispatch, slots or buffers smaller than its piece
     rule fills (the skewed pack's length-aware table fills 12 of 8 + 148 // 16 slots), and
     offset or row-base vectors longer than their logical extents."""
@@ -263,16 +264,16 @@ def test_chain_tables_reject_too_little_capacity(slots, length_aware_sms, shrink
             piece_slots=slots,
             heads_out=16,
             b_t=64,
-            length_aware_sms=length_aware_sms,
+            span_budget=span_budget,
         )
 
 
 def test_checked_length_aware_chain_tables_agree():
     """The index-checked build of the length-aware table builds the unchecked tables."""
     lens = [(i * 53) % 700 for i in range(1100)] + [400000]
-    slots = pc().min_piece_slots(len(lens), 2, 148)
-    a = run_chain(lens, slots, 2, 64, rows_b_t=64, length_aware_sms=148)
-    b = run_chain(lens, slots, 2, 64, rows_b_t=64, length_aware_sms=148, checked=True)
+    slots = pc().min_piece_slots(len(lens), 148 // 2)
+    a = run_chain(lens, slots, 2, 64, rows_b_t=64, span_budget=148 // 2)
+    b = run_chain(lens, slots, 2, 64, rows_b_t=64, span_budget=148 // 2, checked=True)
     assert torch.equal(a[1], b[1]) and torch.equal(a[3], b[3]) and torch.equal(a[4], b[4])
     for key in ("work_items", "work_items_summary", "scheduler"):
         assert torch.equal(a[2][key], b[2][key]), key
@@ -358,11 +359,23 @@ def test_checked_table_builds_carry_their_index_checks(tmp_path, build):
 
 
 def test_chain_tables_reuse_one_compile_across_runtime_shapes():
-    """Sequences, slots, heads and tokens are runtime values."""
+    """Sequences, slots, heads, tokens and the piece rule (the span budget, shared wave or
+    length-aware) are runtime values; each table still matches the model."""
     pc().compile_chain_tables.cache_clear()
-    cases = [([32768], 4, 32), ([1, 2, 3], 48, 1), ([700] * 300, 600, 3)]
-    for lens, slots, heads in cases:
-        run_chain(lens, slots, heads, 64, rows_b_t=64)
+    skewed = [16384, 8192, 4096, 2048, 1024, 512, 256, 256]
+    cases = [
+        ([32768], 4, 32, 0),
+        (skewed, 17, 16, 9),
+        ([1, 2, 3], 48, 1, 0),
+        ([700] * 300, 600, 3, 0),
+        ([700] * 300 + [90000], 350, 3, 49),
+        ([193, 1023, 2501, 4475], 8, 16, 0),  # the shared wave respans
+    ]
+    for lens, slots, heads, budget in cases:
+        cu, _, buf, _, _ = run_chain(lens, slots, heads, 64, rows_b_t=64, span_budget=budget)
+        cu_pieces, main, _ = piece_table_reference(cu, slots, heads, 64, budget)
+        assert buf["cu_pieces"].tolist() == cu_pieces, (lens[:3], budget)
+        assert buf["main_rows"].tolist() == main, (lens[:3], budget)
     info = pc().compile_chain_tables.cache_info()
     assert info.currsize == 1, info
     assert info.hits + info.misses == len(cases), info

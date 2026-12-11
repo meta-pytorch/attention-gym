@@ -79,6 +79,6 @@ def test_paged_prefill_runs_the_uncut_plan_on_a_chained_shape(monkeypatch, famil
             output_final_state=True,
             kernel_options=WARPDRIVE,
         )
-    assert [(p.pieces, p.tiles_per_head) for p in plans] == [(0, 2)]
+    assert [(p.chain, p.tiles_per_head) for p in plans] == [(None, 2)]
     assert_relative_rms_within(output, expected, f"{family} output", max_eps=1e-1 / 2**-8)
     assert_relative_rms_within(pool[1:], final, f"{family} final state", max_eps=1e-1 / 2**-8)

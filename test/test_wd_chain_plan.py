@@ -9,7 +9,6 @@ expectations follow NOTE [Chain plan cost] on a 152-SM GB300.
 from __future__ import annotations
 
 import itertools
-from dataclasses import replace
 
 import pytest
 
@@ -26,10 +25,12 @@ def gb300(monkeypatch):
     monkeypatch.setattr(plan, "_num_sm", lambda device: NUM_SM)
 
 
-def chain(built) -> int | str:
+def chain(built, num_seqs: int) -> int | str:
     """An exact chain's pieces per sequence, or ``"length-aware"`` (NOTE [Length-aware chain
     plan]): KDA's packs of more tiles than half the SMs with a long mean length."""
-    return "length-aware" if built.length_aware else built.pieces
+    if not built.chain:
+        return 0
+    return "length-aware" if built.chain.span_budget else built.chain.slots // num_seqs
 
 
 @pytest.mark.parametrize("family", DRIVERS)
@@ -47,7 +48,7 @@ def chain(built) -> int | str:
 )
 def test_backward_chains_low_occupancy_shapes(family, lengths, heads, pieces):
     built = DRIVERS[family].BackwardPlan.build(sum(lengths), len(lengths), heads, 128, "cuda")
-    assert chain(built) == pieces[family]
+    assert chain(built, len(lengths)) == pieces[family]
 
 
 @pytest.mark.parametrize("family", DRIVERS)
@@ -63,7 +64,7 @@ def test_backward_chains_low_occupancy_shapes(family, lengths, heads, pieces):
 )
 def test_forward_chains_long_pieces_on_few_tiles(family, lengths, heads, pieces, tiles_per_head):
     built = DRIVERS[family].ForwardPlan.build(sum(lengths), len(lengths), heads, 128, "cuda")
-    assert (chain(built), built.tiles_per_head) == (pieces[family], tiles_per_head)
+    assert (chain(built, len(lengths)), built.tiles_per_head) == (pieces[family], tiles_per_head)
 
 
 @pytest.mark.parametrize(
@@ -83,8 +84,8 @@ def test_forward_chains_long_pieces_on_few_tiles(family, lengths, heads, pieces,
 def test_gdn_d64_plans(lengths, heads, forward, backward):
     tokens, num_seqs = sum(lengths), len(lengths)
     built = gdn.ForwardPlan.build(tokens, num_seqs, heads, 64, "cuda")
-    assert (built.pieces, built.tiles_per_head) == (forward, 1)
-    assert gdn.BackwardPlan.build(tokens, num_seqs, heads, 64, "cuda").pieces == backward
+    assert (chain(built, num_seqs), built.tiles_per_head) == (forward, 1)
+    assert chain(gdn.BackwardPlan.build(tokens, num_seqs, heads, 64, "cuda"), num_seqs) == backward
 
 
 # ---- NOTE [Length-aware chain plan] -----------------------------------------------------------
@@ -124,7 +125,7 @@ def plans(driver, tokens, num_seqs, heads, length_aware_tokens):
 def test_length_aware_chain_keeps_every_other_plan(family):
     """Turning the mode on (at any mean length) changes only shapes that neither exact chain
     takes and the gating admits; there both directions take it, with one slot per sequence plus
-    each head's share of the SMs, and a plan cut back to uncut keeps no length-aware tables."""
+    each head's share of the SMs as the span budget."""
     driver = DRIVERS[family]
     grid = itertools.product((1, 2, 3, 4, 5, 8, 16, 64), (2, 4, 8, 16, 32, 64, 76, 96))
     for (num_seqs, heads), mean in itertools.product(grid, (256, 2048, 3072, 16384)):
@@ -136,6 +137,5 @@ def test_length_aware_chain_keeps_every_other_plan(family):
             if not takes:
                 assert after == before, shape
                 continue
-            assert after.chain and after.length_aware, shape
-            assert after.piece_slots(num_seqs, heads) == num_seqs + NUM_SM // heads
-            assert replace(after, pieces=0).length_aware_sms == 0
+            budget = NUM_SM // heads
+            assert after.chain == plan.PieceTable(num_seqs + budget, budget), shape

@@ -536,7 +536,9 @@ def test_checkpoint_positions_and_shapes_reuse_recurrence(
 
         # Even the batch-invariant plan can split V on an underfilled grid. Count binaries
         # for one tile width, independently of the SM count of the device under test.
-        monkeypatch.setattr(ForwardPlan, "uncut", lambda _n, _h, _v, sms: ForwardPlan(0, 1, sms))
+        monkeypatch.setattr(
+            ForwardPlan, "uncut", lambda _n, _h, _v, sms: ForwardPlan(None, 1, sms)
+        )
         compile_fn = importlib.import_module(
             f"attn_gym.linear._delta_rule.warpdrive.bundles.{rule}_warmup_forward"
         )._compile_warmup_forward

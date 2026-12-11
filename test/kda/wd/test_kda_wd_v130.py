@@ -26,6 +26,7 @@ pytestmark = pytest.mark.skipif(
 def test_v130_plans_match_reference(monkeypatch, scheme):
     """Exercise every launch host with real state/gradients, not just the default selector."""
     from attn_gym.linear._delta_rule.warpdrive.drivers import kda as driver
+    from attn_gym.linear._delta_rule.warpdrive.drivers.plan import PieceTable
 
     inputs = make_kda_test_inputs(128, heads=2, seed=827, normalize_qk=True, dtype=torch.bfloat16)
     packed = tuple(t[0] for t in inputs)
@@ -34,13 +35,13 @@ def test_v130_plans_match_reference(monkeypatch, scheme):
     dstate = torch.randn_like(state) * 0.01
     do = torch.randn_like(inputs[2])
     num_sm = torch.cuda.get_device_properties().multi_processor_count
-    pieces = 2 if scheme == "chain" else 0
+    table = PieceTable(2 * 2) if scheme == "chain" else None
     tiles = 2 if scheme == "prep" else 1
     monkeypatch.setattr(
-        driver.ForwardPlan, "build", lambda *args: driver.ForwardPlan(pieces, tiles, num_sm)
+        driver.ForwardPlan, "build", lambda *args: driver.ForwardPlan(table, tiles, num_sm)
     )
     monkeypatch.setattr(
-        driver.BackwardPlan, "build", lambda *args: driver.BackwardPlan(pieces, num_sm)
+        driver.BackwardPlan, "build", lambda *args: driver.BackwardPlan(table, num_sm)
     )
     split = scheme == "warmup"
     state = None if split else state
@@ -210,6 +211,7 @@ def test_v130_forward_plans_keep_delta_residual_in_fp32(monkeypatch, scheme, wit
     32 instead of 1.5. The chain's second piece re-enters through the summary kernel.
     """
     from attn_gym.linear._delta_rule.warpdrive.drivers import kda as driver
+    from attn_gym.linear._delta_rule.warpdrive.drivers.plan import PieceTable
 
     tokens = 64
     q = torch.zeros(tokens, 1, 128, device="cuda", dtype=dtype)
@@ -224,10 +226,10 @@ def test_v130_forward_plans_keep_delta_residual_in_fp32(monkeypatch, scheme, wit
     v[16, 0, 0] = 4096
     beta[16, 0] = 0.25
     num_sm = torch.cuda.get_device_properties().multi_processor_count
-    pieces = 2 if scheme == "chain" else 0
+    table = PieceTable(2) if scheme == "chain" else None
     tiles = 2 if scheme in ("dv", "prep") else 1
     monkeypatch.setattr(
-        driver.ForwardPlan, "build", lambda *args: driver.ForwardPlan(pieces, tiles, num_sm)
+        driver.ForwardPlan, "build", lambda *args: driver.ForwardPlan(table, tiles, num_sm)
     )
     monkeypatch.setattr(driver, "PREP_TILE_FRACTION", 1.0 if scheme == "prep" else 0.0)
     state = torch.zeros(1, 1, 128, 128, device="cuda") if with_state else None
@@ -260,8 +262,10 @@ def test_warpdrive_compaction_keeps_empty_state_cotangents(monkeypatch, with_exi
     keep = torch.tensor([True, False, True, False], device="cuda")
     counts = []
     sms = torch.cuda.get_device_properties().multi_processor_count
-    monkeypatch.setattr(driver.ForwardPlan, "build", lambda *args: driver.ForwardPlan(0, 1, sms))
-    monkeypatch.setattr(driver.BackwardPlan, "build", lambda *args: driver.BackwardPlan(0, sms))
+    monkeypatch.setattr(
+        driver.ForwardPlan, "build", lambda *args: driver.ForwardPlan(None, 1, sms)
+    )
+    monkeypatch.setattr(driver.BackwardPlan, "build", lambda *args: driver.BackwardPlan(None, sms))
 
     def work_count(device):
         count = torch.empty(1, device=device, dtype=torch.int32)

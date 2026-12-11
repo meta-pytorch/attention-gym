@@ -511,7 +511,7 @@ def test_warpdrive_split_forward_matches_reference_on_a_contracting_gate(
     # Pin the uncut plan: the automatic d_v split also emits two work items per tile, which would
     # satisfy the count below even if the split option were ignored.
     sms = torch.cuda.get_device_properties().multi_processor_count
-    monkeypatch.setattr(driver.ForwardPlan, "build", lambda *_: driver.ForwardPlan(0, 1, sms))
+    monkeypatch.setattr(driver.ForwardPlan, "build", lambda *_: driver.ForwardPlan(None, 1, sms))
     inputs, _, split, work_items = _split_forward_pair(
         monkeypatch, dtype, gate_scale=math.log(2.0)
     )

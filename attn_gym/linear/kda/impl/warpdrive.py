@@ -223,13 +223,13 @@ class ChunkKdaWarpdrive(torch.autograd.Function):
 def entry_state_rows(gate: torch.Tensor, value: torch.Tensor, cu_seqlens: torch.Tensor):
     """Rows of the FP32 piece states a forward hands its chain backward, for this packed
     ``[1, T, H, D]`` shape; None when no such pair of plans runs. Under ``torch.compile`` the
-    rows hold any token count's (``entry_state_rows_bound``), so the graph does not guard on
+    rows hold any token count's (``saved_state_rows_bound``), so the graph does not guard on
     it."""
     from attn_gym.linear._delta_rule.warpdrive.drivers import kda as driver
 
     num_seqs, heads = cu_seqlens.shape[0] - 1, gate.shape[2]
     if torch.compiler.is_compiling():
-        return driver.entry_state_rows_bound(gate.shape[1], num_seqs, heads, gate.device)
+        return driver.saved_state_rows_bound(gate.shape[1], num_seqs, heads, gate.device)
     rows = driver.saved_state_rows(gate.shape[1], num_seqs, heads, value.shape[-1], gate.device)
     return rows or None
 

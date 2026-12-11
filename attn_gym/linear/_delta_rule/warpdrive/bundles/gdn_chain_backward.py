@@ -36,8 +36,8 @@ addresses every piece through ``ragged`` descriptors (one per tensor; sequences 
 the first box get per-item slots). A buffer two kernels read through
 different placeholder types is passed twice, once per type (H, M and X: the summary's and
 recompute's mode-3 compact views against the state chain's device views). Given a chain
-forward's piece entry states ``X`` and transitions ``M`` (``forward_states``), the head runs
-neither the summary nor the forward state chain, and builds no H."""
+forward's piece entry states ``X`` and transitions ``M`` (no H), the head runs neither the
+H and M summary nor the forward state chain."""
 
 from functools import partial
 
@@ -81,9 +81,8 @@ def chain_backward_head_host(
     dim_v: cutlass.Constexpr[int],
     dim_k: cutlass.Constexpr[int],
     chain_rows: cutlass.Constexpr[int],
-    length_aware_sms: cutlass.Constexpr[int],
-    forward_states: cutlass.Constexpr[bool],
     piece_slots: cutlass.Int32,
+    span_budget: cutlass.Int32,
     heads_out: cutlass.Int32,
     num_seqs: cutlass.Int32,
     k: cute.Tensor,
@@ -118,6 +117,7 @@ def chain_backward_head_host(
     piece_chain.launch_chain_tables(
         B_T,
         piece_slots,
+        span_budget,
         heads_out,
         cutlass.Int32(gate.shape[0]),
         cu_seqlens,
@@ -134,7 +134,6 @@ def chain_backward_head_host(
         row_count=tinv_row_count,
         rows_b_t=B_T,
         tail_rows=dgate,
-        length_aware_sms=length_aware_sms,
     )
     tinv_op, tinv_sms = tinv_cfg
     tinv_op.launch(
@@ -150,7 +149,7 @@ def chain_backward_head_host(
         stream,
         emit_row_table=False,
     )
-    if cutlass.const_expr(not forward_states):
+    if cutlass.const_expr(summary_cfg is not None):
         summary_cfg.launch(
             k,
             v,
@@ -202,7 +201,6 @@ def chain_backward_tail_host(
     dim_v: cutlass.Constexpr[int],
     dim_k: cutlass.Constexpr[int],
     chain_rows: cutlass.Constexpr[int],
-    piece_slots: cutlass.Int32,
     heads_out: cutlass.Int32,
     num_seqs: cutlass.Int32,
     scale: cutlass.Float32,
@@ -310,12 +308,10 @@ def _compile_chain_backward_head(
     d_v: int,
     chain_rows: int,
     use_int64_offsets: bool,
-    length_aware_sms: int = 0,
 ):
-    """Compile the chain-backward head over the upstream dynamic-layout tensor ABI; a nonzero
-    ``length_aware_sms`` builds the length-aware piece table (NOTE [Length-aware pieces] in
-    ``piece_chain``). Without an H (``h_dtype`` None), ``X`` and ``M`` hold a chain forward's
-    piece states and the head runs no state chain, so ``chain_rows`` goes unread."""
+    """Compile the chain-backward head over the upstream dynamic-layout tensor ABI. Without an H
+    (``h_dtype`` None), ``X`` and ``M`` hold a chain forward's piece states and the head runs
+    no summary or state chain, so ``chain_rows`` goes unread."""
     forward_states = h_dtype is None
     tensor = partial(make_dynamic_signature_tensor, use_int64_offsets=use_int64_offsets)
     counter = partial(tensor, cutlass.Int32, 1, assumed_align=4)
@@ -338,9 +334,7 @@ def _compile_chain_backward_head(
         d_v,
         d_k,
         chain_rows,
-        length_aware_sms,
-        forward_states,
-        *(cutlass.Int32(0) for _ in range(3)),
+        *(cutlass.Int32(0) for _ in range(4)),
         tensor(io_dtype, 3),  # k
         tensor(io_dtype, 3),  # v
         tensor(gate_dtype, 2),
@@ -375,8 +369,7 @@ def _compile_chain_backward_head(
             use_int64_offsets,
             *(dtype for dtype in (io_dtype, h_dtype, m_dtype, x_dtype) if dtype is not None),
         )
-        + ("_forward_states" if forward_states else "")
-        + (f"_la{length_aware_sms}" if length_aware_sms else ""),
+        + ("_forward_states" if forward_states else ""),
         opt_level=2,
     )
 
@@ -407,7 +400,7 @@ def _compile_chain_backward_tail(
         d_v,
         d_k,
         chain_rows,
-        *(cutlass.Int32(0) for _ in range(3)),
+        *(cutlass.Int32(0) for _ in range(2)),
         cutlass.Float32(1.0),
         tensor(io_dtype, 3),  # summary_q
         tensor(io_dtype, 3),  # k
@@ -479,21 +472,18 @@ def _validate_launch(
     dstate0,
     tma_slots,
     piece_slots,
+    span_budget,
     heads_out,
     num_seqs,
     b_t,
     chain_rows,
     num_sm,
-    length_aware_sms,
 ):
     """Check the chain backward buffers of one plan: ``piece_slots`` piece series and piece
     tables."""
     if validate_seqlens(cu_seqlens) != num_seqs or gate.ndim != 2 or gate.shape[1] != heads_out:
         raise ValueError("num_seqs and heads_out must match cu_seqlens and gate")
-    if (
-        piece_slots < piece_chain.min_piece_slots(num_seqs, heads_out, length_aware_sms)
-        or num_sm < 1
-    ):
+    if piece_slots < piece_chain.min_piece_slots(num_seqs, span_budget) or num_sm < 1:
         raise ValueError("piece_slots must hold the piece table and num_sm must be positive")
     if b_t != B_T:
         raise ValueError(f"the GDN chain backward runs b_t={B_T} chunks, got {b_t}")
@@ -597,20 +587,20 @@ def _validate_launch(
 
 
 def build_chain_backward(
-    *, piece_slots, heads_out, num_seqs, b_t, chain_rows, num_sm, length_aware_sms=0, **buffers
+    *, piece_slots, span_budget, heads_out, num_seqs, b_t, chain_rows, num_sm, **buffers
 ):
     """Compile (cached per static config) the head and tail launches of the chain backward over
-    the buffers of one plan; ``length_aware_sms`` selects the head's piece rule (NOTE
-    [Length-aware pieces] in ``piece_chain``)."""
+    the buffers of one plan; ``span_budget`` is the piece rule (NOTE [Length-aware pieces] in
+    ``piece_chain``), here only to check ``piece_slots``."""
     _validate_launch(
         **buffers,
         piece_slots=piece_slots,
+        span_budget=span_budget,
         heads_out=heads_out,
         num_seqs=num_seqs,
         b_t=b_t,
         chain_rows=chain_rows,
         num_sm=num_sm,
-        length_aware_sms=length_aware_sms,
     )
     q, v, cu_seqlens = buffers["q"], buffers["v"], buffers["cu_seqlens"]
     operand_dtypes = (
@@ -659,7 +649,6 @@ def build_chain_backward(
         *dims,
         head_rows,
         wide,
-        int(length_aware_sms),
     )
     tail = _compile_chain_backward_tail.by_args(
         *operand_dtypes,
@@ -698,6 +687,7 @@ def run_chain_backward(
     tma_slots,
     *,
     piece_slots: int,
+    span_budget: int,
     heads_out: int,
     num_seqs: int,
     scale: float,
@@ -707,6 +697,7 @@ def run_chain_backward(
     state_h, state_m, state_x = chain["state_h"], chain["state_m"], chain["state_x"]
     head(
         piece_slots,
+        span_budget,
         heads_out,
         num_seqs,
         k,
@@ -738,7 +729,6 @@ def run_chain_backward(
         dgate,
     )
     tail(
-        piece_slots,
         heads_out,
         num_seqs,
         scale,

@@ -4,6 +4,8 @@ Runs on the ``[linear]`` CuTeDSL floor."""
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 import torch
 
@@ -139,7 +141,8 @@ def test_gdn_warmup_backward_rejects_invalid_plan_buffers(monkeypatch, invalid):
     """The real uncut plan reaches the compiler; corrupting one of its buffers fails before
     compiling."""
     monkeypatch.setattr(gdn_warmup_backward, "_compile_warmup_backward", reached_compiler)
-    monkeypatch.setattr(gdn.BackwardPlan, "chain", property(lambda self: False))
+    build_plan = gdn.BackwardPlan.build
+    monkeypatch.setattr(gdn.BackwardPlan, "build", lambda *a: replace(build_plan(*a), chain=None))
     build = gdn.build_warmup_backward
 
     def corrupt(**kwargs):
