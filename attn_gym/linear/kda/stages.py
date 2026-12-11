@@ -110,7 +110,7 @@ class ChunkKDAWarpdriveSaved(NamedTuple):
     The ``plan_*`` tables are the forward's split summary plan, ``None`` when its summaries ran
     uncut: the backward runs the same pieces (NOTE [Staged piece plans] in
     ``attn_gym.linear._delta_rule.warpdrive.drivers.staged``). ``entry_states`` holds the piece
-    entry states a chain backward reads (NOTE [Piece entry states] in the warpdrive KDA driver),
+    states a chain backward reads (NOTE [Piece entry states] in the warpdrive KDA driver),
     recorded by the handle's ``run``; ``None`` when no such pair of plans runs. A pinned forward
     returns a :class:`ChunkKDAWarpdriveInvariantSaved`, and an ``exact_recompute`` one whose
     ``run`` takes the public op's plan a :class:`ChunkKDAWarpdriveExactSaved`. Encoding the flags

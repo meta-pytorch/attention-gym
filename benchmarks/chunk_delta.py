@@ -56,9 +56,9 @@ CASES = (
     Case("packed_imbalanced", (65, 1024, 4096, 0, 127), 64, 64, 1250.0, 1950.0),
     Case("grouped_t4096", (4096,), 16, 64, 1350.0, None, ("gdn",)),
     Case("packed_many_short", (64,) * 64, 64, 64, None, 1000.0, ("kda",)),
-    # Packs of more (sequence, head) tiles than half the SMs, which select the warpdrive drivers'
-    # length-aware chain threshold (NOTE [Length-aware chain plan] in
-    # attn_gym/linear/_delta_rule/warpdrive/drivers/plan.py); compare --length-aware-tokens off.
+    # 8 sequences x 16 heads exceed half the SMs: the length-aware chain's regime (NOTE
+    # [Length-aware chain plan] in attn_gym/linear/_delta_rule/warpdrive/drivers/plan.py).
+    # A/B with --length-aware-tokens 0 and off.
     *(
         Case(f"packed_8x{length}_h16", (length,) * 8, 16, 16, None, None)
         for length in (1024, 3072, 4096, 8192)

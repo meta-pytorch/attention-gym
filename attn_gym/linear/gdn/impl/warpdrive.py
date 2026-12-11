@@ -72,8 +72,7 @@ class ChunkGdnWarpdrivePacked(torch.autograd.Function):
     sets ``batch_invariant``, both run unchained. An absent initial state is an implicit zero,
     independent of whether the caller requests or differentiates the final state. When autograd
     records the call (``differentiated``) and both plans chain the same pieces, the forward saves
-    its piece entry states and transitions, and the backward reads them instead of rebuilding
-    them (NOTE [Piece entry states] in the warpdrive KDA driver).
+    its piece states for the backward (NOTE [Piece entry states] in the warpdrive KDA driver).
     """
 
     @staticmethod

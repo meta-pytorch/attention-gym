@@ -229,8 +229,9 @@ def piece_span(b_t: cutlass.Constexpr[int], length, span_chunks, span_budget: In
 def sequence_pieces(b_t: cutlass.Constexpr[int], pieces: Int32, mCu: cute.Tensor, b):
     """``(first slot, chunks per piece)`` of sequence ``b`` in :func:`piece_table_body`'s table
     of a ``pieces``-piece chain over ``mCu``, from one thread (the same integer steps, serially).
-    Its pieces start every ``span`` chunks; a one-slot sequence's span covers it. Only the
-    shared-wave rule pairs with piece entry states, so no length-aware table is mirrored here."""
+    Its pieces start every ``span`` chunks; a one-slot sequence's span covers it. Mirrors only
+    the shared-wave rule: uncut-forward entry states never meet a length-aware backward (NOTE
+    [Length-aware chain plan] in ``drivers.plan``)."""
     shared_wave = Int32(0)
     num_seqs = Int32(mCu.shape[0]) - Int32(1)
     total_chunks = (Int32(mCu[num_seqs]) - Int32(mCu[0]) + Int32(b_t - 1)) // Int32(b_t)
@@ -273,20 +274,20 @@ def piece_table_body(
 
     With ``span_budget`` 0 the wave is the table's ``slots`` (``num_seqs * pieces``) of ``span =
     ceil(total_chunks / slots)`` chunks; thread ``b`` owns sequence ``b``, taking ``count_b =
-    ceil(nc_b / span)`` slots of ``ceil(nc_b / count_b)`` chunks. When the per-sequence ceilings would overflow the
-    wave the span is recomputed against ``slots - (num_seqs - 1)`` slots, which cannot overflow.
+    ceil(nc_b / span)`` slots of ``ceil(nc_b / count_b)`` chunks. When the per-sequence
+    ceilings would overflow the wave the span is recomputed against ``slots - (num_seqs - 1)``
+    slots, which cannot overflow.
     ``cu_pieces[slot_b + j] = cu[b] + min(j * span_b, len_b)``. Deterministic.
 
-    NOTE [Length-aware pieces]: a positive ``span_budget`` (the per-head SM budget, ``num_sm //
-    heads_out``) instead spans it, ``span = ceil(total_chunks / span_budget)`` chunks, the
-    span a single sequence of the pack's length would get, and gives sequence ``b`` ``count_b =
-    max(1, floor(nc_b / span))`` slots. A sequence shorter than two spans stays whole, so a
-    balanced pack keeps one slot per sequence while a long sequence splits. With ``budget =
-    span_budget`` the counts sum to at most ``num_seqs + budget``: a whole sequence takes one
-    slot, and the ``k`` sequences that split take at most ``sum nc_b / span < (total_chunks +
-    k) / span <= budget + k`` together (each ``nc_b`` rounds up by under one chunk, and ``span
-    >= max(1, total_chunks / budget)``). The caller's
-    ``slots`` hold that bound (:func:`min_piece_slots`); they may exceed one wave."""
+    NOTE [Length-aware pieces]: a positive ``budget = span_budget`` (the per-head SM share,
+    ``num_sm // heads_out``) sets ``span = ceil(total_chunks / budget)``, the span one
+    sequence of the whole pack's length would get, and gives sequence ``b`` ``count_b = max(1,
+    floor(nc_b / span))`` slots: sequences shorter than two spans stay whole, so a balanced pack
+    keeps one slot per sequence. The counts sum to at most ``num_seqs + budget``: whole
+    sequences take one slot each, and the ``k`` that split take at most ``sum nc_b / span <
+    (total_chunks + k) / span <= budget + k`` (each ``nc_b`` rounds up by under a chunk, and
+    ``span >= max(1, total_chunks / budget)``). Callers size ``slots`` with
+    :func:`min_piece_slots`; they may exceed one wave."""
     num_warps = cutlass.const_expr(ORDER_THREADS // 32)
     lane = tidx % Int32(32)
     warp = tidx // Int32(32)
@@ -297,8 +298,8 @@ def piece_table_body(
     first_end = Int32(mCu[first_read + 1])
     total_tokens = Int32(mCu[num_seqs]) - Int32(mCu[0])
 
-    # ---- the slot span: the length-aware budget, or one wave shared by the batch, guarded
-    # against the ceilings (span_budget is uniform across the CTA, so the barriers stay uniform)
+    # ---- the slot span: length-aware, or one wave shared by the batch guarded against the
+    # ceilings (span_budget is uniform across the CTA, so the barriers stay uniform)
     total_chunks = (total_tokens + Int32(b_t - 1)) // Int32(b_t)
     span_chunks = chunks_per_slot(total_chunks, span_budget if span_budget > Int32(0) else slots)
     if num_seqs > Int32(1):
@@ -1522,10 +1523,10 @@ def build_chain_tables(
     ``cu_pieces``, ``main_rows``, ``summary_rows``, ``main_count``, ``summary_count``,
     ``work_items``, optional ``work_items_summary``, ``scheduler``). ``tokens`` bounds
     ``cu_seqlens[-1]``; the default bounds nothing. ``checked`` runs the kernel's
-    index-checked build; a positive ``span_budget`` builds the length-aware piece table. Slots
-    and work tables too small for the piece rule's most filled table (:func:`min_piece_slots`),
-    and offset or row-base vectors of any other length (the kernels read their extents), raise
-    before the launch."""
+    index-checked build; a positive ``span_budget`` builds the length-aware piece table. Raises
+    ``ValueError`` before launching when the slots or work tables cannot hold the rule's
+    fullest table (:func:`min_piece_slots`), or when an offset or row-base vector has another
+    length: the kernels read their extents from the shapes."""
     num_seqs = cu_seqlens.shape[0] - 1
     if span_budget < 0:
         raise ValueError(f"span_budget must be non-negative, got {span_budget}")

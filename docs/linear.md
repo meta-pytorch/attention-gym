@@ -829,33 +829,22 @@ under weak gates. The backward then needs only the
 pieces' transitions for its reverse state chain. On a GB300 (CUDA graphs, BF16 and FP16, 1-4
 sequences of 512-4096 tokens) the backward ran 6-43 µs faster and the forward 2-11 µs slower,
 so forward + backward took 0-9% less time; peak memory fell by the 4-9 MiB of summary states the
-backward no longer builds. When both plans chain the same pieces (1 x 32768 tokens and 16 heads
-takes 9 pieces on a GB300), the forward keeps its state chain's piece entry states and its
-summary's piece transitions, two FP32 `[H, V, K]` states per piece (18 MiB there), and the
-backward runs neither the summary nor the forward state chain; `chunk_gdn` does the same. The
-gradients keep their bits wherever the backward's own chain walked like the forward's. With
-5-9 sequence-heads on 152 SMs the forward walks on FMA and the backward's paired launch walked
-on tensor cores; there the gradients now follow the forward's states (at 1 x 8192 tokens and 8
-heads, 8 of 8.4M dgate values moved, by 8e-11 relative). On a GB300 (CUDA graphs, BF16) a
-train step took 12.6% less time for KDA and 9% less for GDN at 1 x 32768 and 1 x 65536 tokens
-with 16 heads. Under `torch.compile` the buffer is sized without reading the plans, so the
-graph does not guard on the token count. It holds `min(16, num_sm // (N·H))` states per sequence
-whenever that is at least two (a chain backward is possible), and twice as many when it is at
-least three (a chain forward's `X` and `M` replace the uncut forward's entry states), even for
-token counts whose plans do not pair: 18 MiB at 1 x 8192 tokens and 16 heads on a GB300, all of
-which the chained plans use. `chunk_gdn` hands its backward only a chain forward's states: under
-`torch.compile` a differentiated call allocates `2 * N * min(16, num_sm // (N·H))` FP32 states
-whenever that slot budget is at least three, even for token counts that do not chain (18 MiB at
-1 x 2048 tokens and 16 heads on a GB300), and packs with `N·H > num_sm / 3` get an empty buffer
-and their own graph. The length-aware chain of larger packs (`N·H > num_sm / 2`) never meets an
-uncut forward, but its forward and backward build the same piece table from the lengths, so it
-keeps `X` and `M` too: two FP32 states per slot of its `N + num_sm // H` slots (34 MiB at 8
-sequences and 16 heads on a GB200). Under `torch.compile` KDA allocates them for every such pack
-whose mean length reaches its threshold, and two sentinel states for shorter ones (2 MiB at 16
-heads whatever the sequence count), from the symbolic token and sequence counts. PyTorch's
-tensor metadata guards on whether a buffer is empty, so the sentinel keeps those packs on the
-first graph. Packs whose heads leave each fewer than two SMs (`H > num_sm / 2`) chain neither
-way; their buffer is empty and they compile a second graph.
+backward no longer builds. When both plans chain the same piece table, the forward instead keeps
+its state chain's piece entry states `X` and its summary's transitions `M`, two FP32
+`[H, V, K]` states per slot (18 MiB at 1 x 32768 tokens and 16 heads on a GB300), and the
+backward runs neither the summary nor its forward state chain; `chunk_gdn` does the same. The
+gradients then follow the forward's states even where the backward's paired launch would walk
+on tensor cores and the forward walked on FMA (few sequence-heads). The length-aware chain
+(`N·H > num_sm / 2`) pairs the same way over its `N + num_sm // H` slots (34 MiB at 8
+sequences and 16 heads on a GB200). Under `torch.compile` the buffer is sized from the
+symbolic token and sequence counts without reading the plans, so the graph does not guard on
+the token count; it can exceed what the plans use. With `S = num_sm // (N·H)` it holds
+`N·min(16, S)` states when `S >= 2` and twice that when `S >= 3` (18 MiB at 1 x 8192 tokens
+and 16 heads on a GB300). Below `S = 2`, KDA allocates the length-aware chain's
+`2·(N + num_sm // H)` states for packs whose mean length reaches 3072 tokens and two sentinel
+states (2 MiB at 16 heads) for shorter ones, because PyTorch guards on whether a buffer is
+empty. Buffers that are empty anyway (GDN below `S = 2`, KDA with `H > num_sm / 2`) compile a
+second graph.
 
 ² Triton uses 64-token chunks and its own factorization. It builds diagonal inverse blocks in
 FP32 and stores the assembled inverse and attention scores in the Q/K/V kernel dtype. Its
@@ -1144,18 +1133,18 @@ Warpdrive's default plan depends on packed shape and SM count, so changing which
 share a rank can change a document's results. For example, KDA's forward takes the d_v-split prep
 path while `num_seqs * heads` stays below about half the SM count, and a long document can leave
 the forward piece chain for it when packed with a single other one. Above half the SM count, a KDA
-pack whose mean length reaches 3072 tokens takes the length-aware chain, which cuts a long
-document by its share of the pack, so the pack's mean length and total length also decide its
-bits. On a 152-SM GB300 with two heads, packing a document with 40 others instead of at most
-one moved about 62% of its output elements by one bf16 ulp (relative L2 4.5e-3, within the 1%
-that the plan tests allow). In those public calls without states, its gradients stayed bitwise
-equal, including through the backward piece chain; that observation does not cover the stateful
-staged gradients of a full context parallel step. The public warpdrive `chunk_gdn`
-forward stayed bitwise across the d_v split and the forward piece chain. Its backward piece chain
-did not: taken for a few long documents, it changed dk, dv, dgate and dbeta at rounding level
-(relative L2 at most 2.3e-4), while dq stayed bitwise. GDN's warpdrive recipe runs these kernels,
-so the same holds for it; `test/test_context_parallel_distributed.py` checks the document-aligned
-bits for short documents, which take no chain.
+pack whose mean length reaches 3072 tokens takes the length-aware chain, whose piece span is the
+pack's total length divided by `num_sm // heads`, so the pack's total and mean lengths also
+decide a document's bits. On a 152-SM GB300 with two heads, packing a document with 40 others
+instead of at most one moved about 62% of its output elements by one bf16 ulp (relative L2
+4.5e-3, within the 1% that the plan tests allow). In those public calls without states, its
+gradients stayed bitwise equal, including through the backward piece chain; that observation
+does not cover the stateful staged gradients of a full context parallel step. The public
+warpdrive `chunk_gdn` forward stayed bitwise across the d_v split and the forward piece chain.
+Its backward piece chain did not: taken for a few long documents, it changed dk, dv, dgate and
+dbeta at rounding level (relative L2 at most 2.3e-4), while dq stayed bitwise. GDN's warpdrive
+recipe runs these kernels, so the same holds for it; `test/test_context_parallel_distributed.py`
+checks the document-aligned bits for short documents, which take no chain.
 
 ### warpdrive local execution
 

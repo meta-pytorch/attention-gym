@@ -50,16 +50,12 @@ CHAIN_COST_BWD = {128: ChainCost(piece=1.0, overhead_tokens=256)}
 # two slots profitable from this mean length (4 x 2048, 16 heads: 768 -> 694 us fwd+bwd).
 TWO_PIECE_MIN_MEAN_TOKENS = 2048
 PREP_TILE_FRACTION = 0.475
-# NOTE [Length-aware chain plan] in plan.py. Measured on GB200 (148 SMs, H16, D=128, BF16)
-# with CUDA-graph train steps, 2026-12-11, at the split-only revision 5fce404d: a balanced
-# 8-sequence pack paid 9.4% at 1024 tokens per sequence, 2.8% at 3072 and 1.7% at 4096; skewed
-# 32768-token packs ran 0.25-0.5x the uncut plan. Reading the forward's piece states (5bbc1adb)
-# cut the skewed packs' steps about 12% more. With it, a GB300 (152 SMs) matched the GB200
-# ratios within 0.01, but the balanced 8 x 4096 pack at 32 heads, which never splits (4 SMs per
-# head), ran 2.8% slower with the chain enabled (1.004x on GB200). The current split-versus-
-# uncut A/B: `python benchmarks/chunk_delta.py --op kda --case=packed_8x{1024,3072,4096}_h16
-# --case packed_skewed_h16 --case packed_30k_plus7_h16`, once with `--length-aware-tokens 0`
-# and once with `off`.
+# NOTE [Length-aware chain plan] in plan.py. The threshold bounds what a balanced pack pays for
+# the chain's fixed cost: 8 sequences of 1024/3072/4096 tokens trained 1.094/1.028/1.017x slower
+# than uncut, while skewed 32768-token packs ran 0.25-0.5x (GB200, H16, D=128, BF16 CUDA-graph
+# train steps, 5fce404d). A/B with --length-aware-tokens 0 and with off:
+#   python benchmarks/chunk_delta.py --op kda --case=packed_8x{1024,3072,4096}_h16
+#     --case packed_skewed_h16 --case packed_30k_plus7_h16
 LENGTH_AWARE_MIN_MEAN_TOKENS = 3072
 
 
@@ -122,21 +118,19 @@ def kda_forward(
 
     NOTE [Piece entry states]: a forward differentiated by a chain backward hands it the FP32
     state entering each backward piece, so the backward recomputes every piece from the
-    forward's own state instead of composing piece summaries again. ``entry_states``
-    (``entry_state_shape``, at least ``saved_state_rows(...)`` rows) receives them:
+    forward's own states rather than re-deriving them, which rounds apart from the forward's
+    scan. ``entry_states`` (at least ``saved_state_rows(...)`` rows) receives one of two
+    layouts, as ``plan.saved_states`` pairs the plans:
 
-    - An uncut, per-tile forward stores the entry states of the backward's pieces (NOTE [Entry
-      state layout] in ``kda_prefill``). Composed piece summaries would round apart from the
-      forward's uncut scan.
-    - A chain forward over the backward's own piece table keeps its
-      state chain's ``X`` and its summary's transitions ``M`` there, one row per piece slot
-      each in the chain layout ``[piece, head, V, K]``, ``X`` first. The backward then runs
-      neither the summary nor the forward state chain, whose walk may round apart from the
-      forward's (its paired launch can take the tensor-core walk where the forward took the
-      FMA walk, ``chain_rows_per_cta``).
+    - An uncut, per-tile forward stores the entry states of the backward's pieces
+      (``entry_state_shape``; NOTE [Entry state layout] in ``kda_prefill``) instead of
+      composed piece summaries.
+    - A chain forward over the backward's piece table keeps its state chain's ``X`` then its
+      summary's transitions ``M``, one ``[head, V, K]`` row each per piece slot. The backward
+      runs neither the summary nor the forward state chain, whose paired launch may take the
+      tensor-core walk where the forward took the FMA walk (``chain_rows_per_cta``).
 
-    ``plan.saved_states`` names which the plans pair; ``kda_backward`` reads it. Otherwise the
-    buffer is left untouched.
+    ``kda_backward`` pairs the same plans to read them; otherwise the buffer is left untouched.
     """
     paged = state_indices is not None
     q, k, v, gate, beta, cu_seqlens = (
@@ -373,8 +367,8 @@ class BackwardPlan(_BackwardPlan):
 
 def saved_state_rows(tokens: int, num_seqs: int, heads_out: int, dim_v: int, device) -> int:
     """Rows of the piece states a forward of this shape hands its backward (NOTE [Piece entry
-    states]; ``plan.saved_rows``), 0 when the plans do not pair. The backward handed saved
-    states plans with entries, as ``kda_backward`` does."""
+    states]; ``plan.saved_rows``), 0 when the plans do not pair. Builds the backward plan
+    ``with_entries``, as ``kda_backward`` does when handed the buffer."""
     forward = ForwardPlan.build(tokens, num_seqs, heads_out, dim_v, device)
     backward = BackwardPlan.build(tokens, num_seqs, heads_out, dim_v, device, True)
     return saved_rows(forward, backward, entries=True)
@@ -382,11 +376,9 @@ def saved_state_rows(tokens: int, num_seqs: int, heads_out: int, dim_v: int, dev
 
 def saved_state_rows_bound(tokens, num_seqs, heads_out: int, device):
     """Rows that hold ``saved_state_rows`` of any pack of ``tokens`` tokens in ``num_seqs``
-    sequences, without a guard on either (symbolic sizes under ``torch.compile``;
-    ``plan.saved_rows_bound``). The buffer is allocated even for token counts whose plans do
-    not pair (the backward runs uncut): sizing it from the plans would guard the graph on the
-    token count. PyTorch's tensor metadata guards on whether the buffer is empty, so packs that
-    can chain neither way (a per-head budget under two SMs) compile their own graph."""
+    sequences, without a guard on either (symbolic sizes under ``torch.compile``); see
+    ``plan.saved_rows_bound``. Only packs with a per-head budget under two SMs get an empty
+    buffer, and with it their own graph."""
     return saved_rows_bound(tokens, num_seqs, heads_out, device, LENGTH_AWARE_MIN_MEAN_TOKENS)
 
 

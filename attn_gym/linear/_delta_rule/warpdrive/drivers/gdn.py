@@ -56,15 +56,14 @@ CHAIN_COST_BWD = {
 }
 
 
-# NOTE [Length-aware chain plan] in plan.py; off. Its chain forward runs T^-1 as its own pass
-# and launches the summary and state chain even when no sequence splits, so on GB200 (148 SMs,
-# H16, D=128, BF16; CUDA-graph train steps, 2026-12-11, before the backward read the forward's
-# piece states) balanced 8-sequence packs trained 8-24% slower than uncut at 1024-8192 tokens
-# per sequence, while skewed 32768-token packs ran 0.3-0.6x. The current A/B:
-# `python benchmarks/chunk_delta.py --op gdn --head-dim 128
-# --case=packed_8x{1024,3072,4096,8192}_h16 --case packed_skewed_h16 --case
-# packed_30k_plus7_h16`, once as is and once with `--length-aware-tokens 0` (the numbers above
-# are from the split-only revision 5fce404d). Not yet measured on GB300 with the mode on.
+# NOTE [Length-aware chain plan] in plan.py; off for GDN. Its chain forward runs T^-1 as its own
+# pass and launches the summary and state chain even when no sequence splits, so balanced packs
+# lose: 8 x 1024-8192 tokens trained 1.08-1.24x slower than uncut, skewed 32768-token packs ran
+# 0.3-0.6x (GB200, H16, D=128, BF16 CUDA-graph train steps, 5fce404d). A/B as is and with
+# --length-aware-tokens 0:
+#   python benchmarks/chunk_delta.py --op gdn --head-dim 128
+#     --case=packed_8x{1024,3072,4096,8192}_h16
+#     --case packed_skewed_h16 --case packed_30k_plus7_h16
 LENGTH_AWARE_MIN_MEAN_TOKENS = None
 
 

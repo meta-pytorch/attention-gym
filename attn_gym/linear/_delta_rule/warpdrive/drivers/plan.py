@@ -57,16 +57,16 @@ DV_SPLIT_TILES = 2
 CHAIN_FILL_COST = 1.5
 
 # NOTE [Length-aware chain plan]
-# A pack of more tiles than half the SMs (num_seqs * heads_out > num_sm / 2) leaves no sequence
-# two slots of one wave, so neither direction chains and the longest sequence scans serially.
-# The length-aware chain (NOTE [Length-aware pieces] in piece_chain) cuts only the sequences
-# that span at least two per-head SM shares of the pack; the lengths stay on the device, so
-# the host decides from the shape alone and a balanced pack pays the chain's fixed cost for one
-# slot per sequence. Its table holds num_seqs + num_sm // heads_out slots (piece_chain's
-# min_piece_slots), the most its pieces fill. Each driver takes it from a mean sequence length
-# (its ``length_aware_tokens``), None to keep those packs uncut. Both directions of a driver
-# take the same plan and build the same table from the lengths, so the forward hands its backward
-# its chain's piece states (``saved_states``), never uncut-forward entry states.
+# Once num_seqs * heads_out > num_sm / 2 no sequence gets two slots of a shared wave, so neither
+# direction chains and the longest sequence scans serially. The length-aware chain (NOTE
+# [Length-aware pieces] in piece_chain) cuts only sequences at least two per-head SM shares
+# long. Lengths stay on the device, so the host picks the plan from the shape alone and a
+# balanced pack pays the chain's fixed cost for one slot per sequence; each driver limits that
+# with a minimum mean length (its ``length_aware_tokens``; None keeps these packs uncut) and
+# needs at least two SMs per head. The table holds min_piece_slots = num_seqs + num_sm //
+# heads_out slots, the most its pieces fill. Both directions take the same plan and build the
+# same table from the lengths, so the forward hands its backward its chain's X and M
+# (``saved_states``), never uncut-forward entry states.
 
 
 class ChainCost(NamedTuple):
@@ -360,9 +360,9 @@ def saved_states(forward: ForwardPlan, backward: BackwardPlan, *, entries: bool)
     """The piece states a forward of plan ``forward`` hands a backward of plan ``backward``
     (NOTE [Piece entry states] in ``drivers.kda``):
 
-    - ``"chain"``: both chain the same piece table, so the forward keeps its ``X`` and ``M``
-      and the backward recomputes the very pieces the forward saved. Length-aware tables pair
-      too: both directions build the same table from the same lengths.
+    - ``"chain"``: both chain the same piece table, shared-wave or length-aware (NOTE
+      [Length-aware chain plan]), so the forward keeps its ``X`` and ``M`` for exactly the
+      pieces the backward recomputes.
     - ``"entries"`` (only with ``entries``, KDA): an uncut forward stores the state entering
       each backward piece; only the shared-wave table has the forward's mirror
       (``piece_chain.sequence_pieces``).
