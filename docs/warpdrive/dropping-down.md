@@ -219,6 +219,39 @@ reported. It does not compare the stored and the copied buffers, does not see an
 store or one through a generic address, and treats only the kernel's return as the end of a
 role.
 
+### Ragged TMA: clip at segment ends
+
+TMA clips at tensor edges, not at the ends of the sequences or groups packed back to back in
+one tensor. `attn_gym.warpdrive.ragged_tma` clips a box at its segment's end with one
+descriptor per tensor, based at the tensor:
+
+- `make_ragged_tma(op, tensor, box_layout, edge, cols, slots)` builds the descriptor of the
+  `tail_view` `(min(rows, edge), *rest, select)`; `edge` is the box's row count.
+- `tail_rows(rt.view, start, box_end, edge)` is the TMA coordinate tensor whose row `i` is
+  row `start + i`, for a box whose first row is at most `edge` rows before `box_end`. Pass the
+  box's own valid end, `box_end = min(box_start + edge, segment_end)`: a segment end past the box
+  shifts it out of the view. With `box_end >= edge`, the shared descriptor drops the rows at or
+  past `box_end` (loads zero-fill them, stores drop them); an earlier end needs the clipped slot
+  descriptor below.
+- A box ending before row `edge` clips only at row `edge` (or the tensor's end, if earlier).
+  Once per item, every lane of the issuing warp calls
+  `segment_descriptors(rts, segment_end, key, edge, moves_rows)` and issues each TMA with
+  `tma_desc_ptr=` the descriptor pointer it returns for that tensor (one per entry of `rts`).
+  For an item of a segment ending before `edge`, one lane copies the descriptor to slot
+  `(segment_end, key)` and clips it there, then the warp fences it for the tensormap proxy.
+  `key` must be unique among the launch's items that write one segment's slot; an item that
+  issues no TMA through them passes `moves_rows=False` and writes no slot. The row extent must
+  be dynamic or above `edge`.
+- The launch takes a slot buffer of `tma_slot_rows(tensors, edge, keys)` descriptors
+  (`new_tma_slots`; `fake_tma_slots()` in the fake signature), carved with `slot_region`.
+
+Never base a descriptor before its tensor to clip there. Such bases faulted on GB300 whenever
+unmapped memory preceded the tensor, and PTX ISA 9.5 makes an out-of-bounds access through a
+large-allocation-class descriptor undefined unless the device's large-class window (128 KiB)
+from its base is accessible. The module docstring records the faults and the measured
+alternatives. The grouped GEMM's output and the linear attention kernels
+(`attn_gym/linear/_delta_rule/warpdrive/ragged.py`) use it.
+
 ### Override counts, bytes or masks
 
 ```python
@@ -379,8 +412,9 @@ Not checked: a `None` mode, a nested coordinate, a coordinate of another rank th
 an index into loaded values (`t.load()[i]`), a nonconstant offset, pointer arithmetic, or a
 hand-computed TMEM column. Call `cute.domain_offset` by its qualified name: a saved reference
 retains whichever implementation was installed when it was bound, checked or unchecked.
-Wrap a deliberate out-of-bounds access (a tile TMA clips or a ragged view's shifted base)
-in `with unchecked("bounds", reason=...):`.
+Wrap a deliberate out-of-bounds access (a tile TMA clips) in
+`with unchecked("bounds", reason=...):`. Do not opt out a view based before its tensor: clip
+with [ragged TMA](#ragged-tma-clip-at-segment-ends) instead.
 
 The setting belongs to the compile. `compile_tvm_ffi` (every `@jit_cache` compile function)
 traces the kernel it is given, launch function included, with that kernel's setting, and the

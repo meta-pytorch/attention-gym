@@ -23,7 +23,7 @@ the zeroed scheduler counter come from the caller (``work_tables`` in the launch
 ``uncut_work`` standalone). CTA ``b`` starts at item ``b``; the load warp claims the next
 item from the counter after issuing an item's loads and broadcasts it to every role.
 
-Q/K/V/Gate rows past a sequence end load as zeros (``ragged.RaggedTma``), as from
+Q/K/V/Gate rows past a sequence end load as zeros (``ragged_tma.RaggedTma``), as from
 upstream's per-sequence descriptors; beta is zero there and O rows past the end are clipped by
 the ragged TMA store view.
 
@@ -97,6 +97,15 @@ from attn_gym.warpdrive.cache import (
     make_fake_strided_tensor,
 )
 from attn_gym.warpdrive.compat import LayoutEnum
+from attn_gym.warpdrive.ragged_tma import (
+    RaggedTma,
+    fake_tma_slots,
+    make_ragged_tma,
+    new_tma_slots,
+    segment_descriptors,
+    slot_region,
+    tma_slot_rows,
+)
 
 from .common import (
     BATCH,
@@ -178,14 +187,7 @@ from .ptx import (
     tmem_st,
 )
 from .ragged import (
-    RaggedTma,
-    fake_tma_slots,
-    make_ragged_tma,
-    new_tma_slots,
     ragged_store,
-    sequence_descriptors,
-    slot_region,
-    tma_slot_rows,
 )
 from .state_checkpoints import CheckpointTensors, checkpoint_row, store_checkpoint
 from .umma import (
@@ -677,7 +679,7 @@ class KdaPrefill(WarpSpecialized):
         head_v = head // params.v_ratio
         loads = (params.q_load, params.k_load, params.g_load, params.v_load)
         moves_rows = write_end > compute_start
-        descs = sequence_descriptors(loads, start + seqlen, head, B_T, moves_rows)
+        descs = segment_descriptors(loads, start + seqlen, head, B_T, moves_rows)
         carry = Float32(0.0)
         token = compute_start * B_T + lane
         if lane < B_T and token < seqlen:
@@ -1800,7 +1802,7 @@ class KdaPrefill(WarpSpecialized):
                     self.item(params, tile)
                 )
                 n_local = write_end - compute_start
-                o_desc = sequence_descriptors(
+                o_desc = segment_descriptors(
                     (params.o_store,), start + seqlen, key, B_T, n_local > 0
                 )
                 for local in cutlass.range(n_local, unroll=1):

@@ -27,7 +27,7 @@
 """One compiled launch for the GDN chain forward: chain tables, T pass, fused summary, fp32 state
 chain and prefill issued from a single host, so the Python side crosses into the DSL once per call
 instead of five times. Every kernel is a warpdrive kernel (``piece_chain``, ``gdn_tinv``,
-``gdn_summary``, ``gdn_prefill``) addressing every piece through ``ragged``
+``gdn_summary``, ``gdn_prefill``) addressing every piece through ``ragged_tma``
 descriptors. A buffer that two kernels read through different signature types (the summary's
 ``state_out`` is the state chain's ``H``) is passed twice, once per type."""
 
@@ -39,11 +39,12 @@ from cutlass import cute
 
 from attn_gym._backends.cute.utils import requires_int64_abi
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
+from attn_gym.warpdrive.ragged_tma import fake_tma_slots
 
 from .. import gdn_prefill, gdn_summary, gdn_tinv, piece_chain
 from ..common import GDN_B_T as B_T
 from ..contract import floating_tensor_dtype, get_dtype
-from .tvm_ffi import make_dynamic_signature_tensor, tma_slots_signature, work_items_signature
+from .tvm_ffi import make_dynamic_signature_tensor, work_items_signature
 
 OPT_LEVEL = 2
 
@@ -253,7 +254,7 @@ def _compile_chain_forward(
         tensor(seed_dtype, 4, assumed_align=4),
         summary_state(),  # state_x_prefill
         tensor(final_dtype, 4),
-        tma_slots_signature(extent()),
+        fake_tma_slots(extent()),
         name=name,
         opt_level=OPT_LEVEL,
     )

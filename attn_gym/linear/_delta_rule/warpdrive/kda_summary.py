@@ -29,7 +29,7 @@ otherwise. Items are the first ``work_count[0]`` rows of the work table (``WORK_
 land at ``state_h[piece, head]`` and ``state_m[piece, head]`` when ``write_end`` is the piece's
 last chunk; an empty piece writes ``H = 0`` and ``M = I``.
 
-K/V/gate rows past a piece end load as zeros (``ragged.RaggedTma``), as from upstream's
+K/V/gate rows past a piece end load as zeros (``ragged_tma.RaggedTma``), as from upstream's
 per-piece descriptors; beta is zero there.
 
 Roles (16 warps) and their handoffs. ``rr`` marks a round-robin side of a two-instance role:
@@ -89,6 +89,15 @@ from attn_gym.warpdrive.cache import (
     make_fake_strided_tensor,
 )
 from attn_gym.warpdrive.compat import LayoutEnum
+from attn_gym.warpdrive.ragged_tma import (
+    RaggedTma,
+    fake_tma_slots,
+    make_ragged_tma,
+    new_tma_slots,
+    segment_descriptors,
+    slot_region,
+    tma_slot_rows,
+)
 
 from .common import (
     BATCH,
@@ -158,15 +167,6 @@ from .ptx import (
     swizzle_xor_128b,
     tmem_ld,
     tmem_st,
-)
-from .ragged import (
-    RaggedTma,
-    fake_tma_slots,
-    make_ragged_tma,
-    new_tma_slots,
-    sequence_descriptors,
-    slot_region,
-    tma_slot_rows,
 )
 from .umma import SWIZZLE_128B, MmaDesc, desc_opaque, instr_desc, mma_ts_op, smem_desc
 
@@ -459,7 +459,7 @@ class KdaSummary(WarpSpecialized):
         loads = (params.k_load, params.g_load)
         if cutlass.const_expr(not self.transition_only):
             loads = (*loads, params.v_load)
-        descs = sequence_descriptors(loads, start + seqlen, head, B_T, write_end > compute_start)
+        descs = segment_descriptors(loads, start + seqlen, head, B_T, write_end > compute_start)
         carry = self.beta_row(params, start, seqlen, head, compute_start, lane)
         for chunk in cutlass.range(compute_start, write_end, 1, unroll=1):
             with beta.produce() as bh:

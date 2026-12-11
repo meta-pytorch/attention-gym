@@ -18,7 +18,7 @@ Per chunk ``c`` of sequence ``b`` (tokens ``[c * 64, (c + 1) * 64)``, heads inde
 
 ``tinv[row, head]`` holds the tile of chunk ``c`` of sequence ``b`` at ``row = cu[b] // 64 + b +
 c``; rows between a sequence's last chunk and the next base are padding (``chunk_series_rows``).
-K rows past a chunk's sequence end load as zeros (``ragged.RaggedTma``), as from
+K rows past a chunk's sequence end load as zeros (``ragged_tma.RaggedTma``), as from
 upstream's per-sequence descriptors, and have zero beta, so the tile stores them as zero rows
 and columns.
 
@@ -80,6 +80,14 @@ from attn_gym.warpdrive import (
     role,
 )
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_strided_tensor
+from attn_gym.warpdrive.ragged_tma import (
+    RaggedTma,
+    descriptor_at,
+    fake_tma_slots,
+    new_tma_slots,
+    segment_descriptors,
+    tma_slot_rows,
+)
 
 from .blockwise_inverse import (
     blockwise_8x8_to_16x16,
@@ -101,18 +109,12 @@ from .ptx import (
     tmem_load_16x256b_x8,
 )
 from .ragged import (
-    RaggedTma,
-    descriptor_at,
-    fake_tma_slots,
     flat_smem_tile,
     make_ragged_tmas,
-    new_tma_slots,
     ragged_load,
-    sequence_descriptors,
     smem_box,
     swizzled_box,
     tma_box_store,
-    tma_slot_rows,
 )
 from .work_tables import check_packed_offsets, emit_chunk_rows
 
@@ -278,7 +280,7 @@ class GdnTinv(WarpSpecialized):
                 if cutlass.const_expr(cache is not None):
                     cached_end, cached_addr = cache
                     if token + valid != cached_end:
-                        (row_desc,) = sequence_descriptors(
+                        (row_desc,) = segment_descriptors(
                             (params.k_load,), token + valid, head, B_T
                         )
                         cached_end, cached_addr = token + valid, row_desc.toint()

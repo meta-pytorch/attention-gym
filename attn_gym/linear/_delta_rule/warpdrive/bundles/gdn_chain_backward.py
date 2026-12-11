@@ -32,7 +32,7 @@ chain tables (``piece_chain``), the T pass, the fused H and M summary, the forwa
 and the seeded series recompute (``gdn_recompute``); the tail runs the G summary
 (``gdn_bprop_summary``), the reverse state chain and the bprop (``gdn_bprop``). The
 series recompute moves ahead of the G summary (it depends only on the forward chain). Every kernel
-addresses every piece through ``ragged`` descriptors (one per tensor; sequences ending in
+addresses every piece through ``ragged_tma`` descriptors (one per tensor; sequences ending in
 the first box get per-item slots). A buffer two kernels read through
 different placeholder types is passed twice, once per type (H, M and X: the summary's and
 recompute's mode-3 compact views against the state chain's device views)."""
@@ -45,6 +45,7 @@ from cutlass import cute
 
 from attn_gym._backends.cute.utils import requires_int64_abi
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_strided_tensor
+from attn_gym.warpdrive.ragged_tma import fake_tma_slots
 
 from .. import (
     gdn_bprop,
@@ -68,7 +69,7 @@ from ..contract import (
     validate_seqlens,
     validate_tensor,
 )
-from .tvm_ffi import make_dynamic_signature_tensor, tma_slots_signature, work_items_signature
+from .tvm_ffi import make_dynamic_signature_tensor, work_items_signature
 
 
 @cute.jit
@@ -351,7 +352,7 @@ def _compile_chain_backward_head(
         *(tensor(cutlass.Float32, 4) for _ in range(3)),  # H, M, X state-chain views
         tensor(seed_dtype, 4, assumed_align=4),
         series_state(x_dtype),
-        tma_slots_signature(extent()),
+        fake_tma_slots(extent()),
         tensor(cutlass.Float32, 2),  # dgate
         name=_name(
             "head", d_v, d_k, chain_rows, use_int64_offsets, io_dtype, h_dtype, m_dtype, x_dtype
@@ -411,7 +412,7 @@ def _compile_chain_backward_tail(
         counter(),  # main_count
         counter(),  # scheduler_bwd
         tensor(io_dtype, 4),  # checkpoints
-        tma_slots_signature(extent()),
+        fake_tma_slots(extent()),
         name=_name("tail", d_v, d_k, chain_rows, use_int64_offsets, io_dtype, g_dtype, dx_dtype),
         opt_level=2,
     )

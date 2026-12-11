@@ -29,7 +29,7 @@ work table and the zeroed scheduler counter come from the caller (``work_tables`
 launch bundles, ``kda_common.uncut_work`` standalone). CTA ``b`` starts at item ``b``;
 the load warp claims the next item after issuing an item's loads and broadcasts it to every role.
 
-K/V/gate rows past a sequence end load as zeros (``ragged.RaggedTma``), as from
+K/V/gate rows past a sequence end load as zeros (``ragged_tma.RaggedTma``), as from
 upstream's per-sequence descriptors; beta is zero there.
 
 Roles (16 warps) and their handoffs. Two-way SMEM/TMA handoffs are warpdrive Rings; ``rr``
@@ -92,6 +92,15 @@ from attn_gym.warpdrive import (
 )
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_strided_tensor
 from attn_gym.warpdrive.compat import LayoutEnum
+from attn_gym.warpdrive.ragged_tma import (
+    RaggedTma,
+    fake_tma_slots,
+    make_ragged_tma,
+    new_tma_slots,
+    segment_descriptors,
+    slot_region,
+    tma_slot_rows,
+)
 
 from .common import (
     BATCH,
@@ -162,15 +171,6 @@ from .ptx import (
     swizzle_xor_128b,
     tmem_ld,
     tmem_st,
-)
-from .ragged import (
-    RaggedTma,
-    fake_tma_slots,
-    make_ragged_tma,
-    new_tma_slots,
-    sequence_descriptors,
-    slot_region,
-    tma_slot_rows,
 )
 from .umma import SWIZZLE_128B, MmaDesc, desc_opaque, instr_desc, mma_ts_op, smem_desc
 
@@ -480,7 +480,7 @@ class KdaRecompute(WarpSpecialized):
         head_k = head // params.k_ratio
         head_v = head // params.v_ratio
         loads = (params.k_load, params.g_load, params.v_load)
-        descs = sequence_descriptors(loads, start + seqlen, head, B_T, write_end > compute_start)
+        descs = segment_descriptors(loads, start + seqlen, head, B_T, write_end > compute_start)
         carry = Float32(0.0)
         token = compute_start * B_T + lane
         if lane < B_T and token < seqlen:

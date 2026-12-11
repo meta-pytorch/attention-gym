@@ -30,7 +30,7 @@ neither the recompute nor the bprop scans ``cu_seqlens``. The rows between one s
 chunk and the next base are padding; the series has ``chunk_series_rows(tokens, sequences, B_T)``
 rows.
 
-K and V rows past a chunk's sequence end load as zeros (``ragged.RaggedTma``), as from
+K and V rows past a chunk's sequence end load as zeros (``ragged_tma.RaggedTma``), as from
 upstream's per-sequence descriptors. Gates there are neutral (zero log) and the ``Tinv`` tile
 has zero rows and columns there, so those tokens' ``Y`` and ``U`` are zero and the state update
 adds nothing for them.
@@ -101,6 +101,13 @@ from attn_gym.warpdrive import (
     role,
 )
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_strided_tensor
+from attn_gym.warpdrive.ragged_tma import (
+    RaggedTma,
+    fake_tma_slots,
+    new_tma_slots,
+    segment_descriptors,
+    tma_slot_rows,
+)
 
 from .common import (
     BOX,
@@ -126,18 +133,13 @@ from .ptx import (
     tmem_st,
 )
 from .ragged import (
-    RaggedTma,
-    fake_tma_slots,
     make_ragged_tmas,
-    new_tma_slots,
     ragged_load_boxes,
-    sequence_descriptors,
     smem_box,
     stage_boxes,
     swizzled_box,
     tma_box_load,
     tma_box_store,
-    tma_slot_rows,
 )
 from .raw_signals import RawSignals
 from .umma import SWIZZLE_128B, MmaDesc, desc_opaque, instr_desc, mma_ts_step, smem_desc
@@ -314,7 +316,7 @@ class GdnRecompute(WarpSpecialized):
         head_v = it.head // params.value_group
         if it.write_end > it.compute_start:
             loads = (params.k_load, params.v_load)
-            k_desc, v_desc = sequence_descriptors(loads, it.batch_end, it.head, B_T)
+            k_desc, v_desc = segment_descriptors(loads, it.batch_end, it.head, B_T)
             k = self.load_k(params, k, it, it.compute_start, head_k, k_desc)
             for chunk in cutlass.range(it.compute_start + 1, it.write_end, unroll=1):
                 k = self.load_k(params, k, it, chunk, head_k, k_desc)

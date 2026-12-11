@@ -33,7 +33,7 @@ every role walks the CTA's items in the ticket order upstream uses: the first it
 read when they finish the item. Warpdrive's broadcast schedules would need a thirteenth warp,
 which the 224/256/24 register split cannot fund.
 
-Q/K/V loads zero-fill rows past a sequence end (``ragged.RaggedTma``), as upstream's
+Q/K/V loads zero-fill rows past a sequence end (``ragged_tma.RaggedTma``), as upstream's
 per-sequence descriptors do, so no sequence reads another's tokens; ragged TMA store views clip
 O at each sequence end.
 
@@ -104,6 +104,13 @@ from attn_gym.warpdrive import (
 )
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_strided_tensor
 from attn_gym.warpdrive.compat import SmemAllocator
+from attn_gym.warpdrive.ragged_tma import (
+    RaggedTma,
+    fake_tma_slots,
+    new_tma_slots,
+    segment_descriptors,
+    tma_slot_rows,
+)
 from attn_gym.warpdrive.thread_sync import tcgen05_after_thread_sync, tcgen05_before_thread_sync
 
 from . import umma
@@ -143,18 +150,13 @@ from .ptx import (
     tmem_st,
 )
 from .ragged import (
-    RaggedTma,
-    fake_tma_slots,
     flat_smem_tile,
     make_ragged_tmas,
-    new_tma_slots,
     ragged_load,
     ragged_store,
-    sequence_descriptors,
     smem_box,
     swizzled_box,
     tma_box_load,
-    tma_slot_rows,
 )
 from .state_checkpoints import CheckpointTensors, checkpoint_row, store_checkpoint
 from .work_item import WorkItem
@@ -373,9 +375,7 @@ class GdnPrefill(WarpSpecialized):
             head_v = item.head // params.v_ratio
             if item.write_end > item.compute_start:
                 loads = (params.k_load, params.q_load, params.v_load)
-                k_desc, q_desc, v_desc = sequence_descriptors(
-                    loads, item.batch_end, item.head, B_T
-                )
+                k_desc, q_desc, v_desc = segment_descriptors(loads, item.batch_end, item.head, B_T)
                 kq = self.load_kq(
                     params,
                     kq,
@@ -1328,7 +1328,7 @@ class GdnPrefill(WarpSpecialized):
         """TMA-store the staged O chunks of one item from ``write_start`` on."""
         head_o, v_offset = self.head(item.head)
         moves_rows = item.write_end > item.compute_start
-        (desc,) = sequence_descriptors(
+        (desc,) = segment_descriptors(
             (params.o_store,), item.batch_end, item.head, B_T, moves_rows
         )
         for chunk in cutlass.range(item.compute_start, item.write_end, unroll=1):

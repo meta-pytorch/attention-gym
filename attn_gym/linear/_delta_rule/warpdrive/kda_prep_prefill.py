@@ -23,7 +23,7 @@ the records are indexed by chunk row ``sequence_start // 16 + sequence + chunk``
 ``b`` starts at item ``b``; the load warp claims the next item after issuing an item's loads
 and broadcasts it to every role.
 
-V rows past a sequence end load as zeros (``ragged.RaggedTma``), as from upstream's
+V rows past a sequence end load as zeros (``ragged_tma.RaggedTma``), as from upstream's
 per-sequence descriptors (the records are zero there), and O rows past the end are clipped by
 the ragged TMA store view.
 
@@ -78,6 +78,15 @@ from attn_gym.warpdrive import (
 )
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_strided_tensor
 from attn_gym.warpdrive.compat import LayoutEnum
+from attn_gym.warpdrive.ragged_tma import (
+    RaggedTma,
+    fake_tma_slots,
+    make_ragged_tma,
+    new_tma_slots,
+    segment_descriptors,
+    slot_region,
+    tma_slot_rows,
+)
 
 from .common import (
     BATCH,
@@ -132,15 +141,8 @@ from .ptx import (
     tmem_st,
 )
 from .ragged import (
-    RaggedTma,
-    fake_tma_slots,
-    make_ragged_tma,
-    new_tma_slots,
     ragged_load,
     ragged_store,
-    sequence_descriptors,
-    slot_region,
-    tma_slot_rows,
 )
 from .state_checkpoints import CheckpointTensors, checkpoint_row, store_checkpoint
 from .umma import SWIZZLE_128B, MmaDesc, desc_opaque, instr_desc, mma_ts_op, smem_desc
@@ -398,7 +400,7 @@ class KdaPrepPrefill(WarpSpecialized):
         batch, head_o, v_offset, _ws, write_end, compute_start, start, seqlen, head = fields
         head_v = head // params.v_ratio
         moves_rows = write_end > compute_start
-        (v_desc,) = sequence_descriptors((params.v_load,), start + seqlen, head, B_T, moves_rows)
+        (v_desc,) = segment_descriptors((params.v_load,), start + seqlen, head, B_T, moves_rows)
         rec_row = chunk_row(start, batch, 0, B_T)  # the sequence's first record row
         for chunk in cutlass.range(compute_start, write_end, 1, unroll=1):
             raw, rec = self.load_chunk(
@@ -928,7 +930,7 @@ class KdaPrepPrefill(WarpSpecialized):
         """TMA-store the staged O chunks of one item."""
         _b, head_o, v_offset, write_start, write_end, compute_start, start, seqlen, head = fields
         moves_rows = write_end > compute_start
-        (o_desc,) = sequence_descriptors((params.o_store,), start + seqlen, head, B_T, moves_rows)
+        (o_desc,) = segment_descriptors((params.o_store,), start + seqlen, head, B_T, moves_rows)
         for chunk in cutlass.range(compute_start, write_end, 1, unroll=1):
             o_smem = self.store_o(
                 params, o_smem, chunk, write_start, start, seqlen, head_o, v_offset, o_desc

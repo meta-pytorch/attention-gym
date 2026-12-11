@@ -29,7 +29,7 @@ table, ``work_items[i] = (piece, head, write_start, -, -, compute_end, start, en
 ``state_g[piece, head]`` (``[d_v, d_k]`` fp32) when ``write_start == 0``, zero for an item
 without chunks. The chain prologue's tables cover whole pieces, ``(0, num_chunks)``.
 
-Q, K and dO rows past the piece's end load as zeros (``ragged.RaggedTma``), as from
+Q, K and dO rows past the piece's end load as zeros (``ragged_tma.RaggedTma``), as from
 upstream's per-sequence descriptors. Gates there are neutral and ``T``'s rows and columns are
 zero.
 
@@ -86,6 +86,13 @@ from attn_gym.warpdrive import (
     role,
 )
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_strided_tensor
+from attn_gym.warpdrive.ragged_tma import (
+    RaggedTma,
+    fake_tma_slots,
+    new_tma_slots,
+    segment_descriptors,
+    tma_slot_rows,
+)
 
 from .common import (
     BOX,
@@ -112,16 +119,11 @@ from .ptx import (
     tmem_st,
 )
 from .ragged import (
-    RaggedTma,
-    fake_tma_slots,
     load_boxes,
     make_ragged_tmas,
-    new_tma_slots,
     ragged_load_boxes,
-    sequence_descriptors,
     stage_boxes,
     swizzled_box,
-    tma_slot_rows,
 )
 from .umma import SWIZZLE_128B, MmaDesc, desc_opaque, instr_desc, mma_ss, mma_ts, smem_desc
 from .work_item import SummaryRows
@@ -265,7 +267,7 @@ class GdnBpropSummary(WarpSpecialized):
         head_q = head // params.q_group
         head_k = head // params.k_group
         loads = (params.q_load, params.k_load, params.do_load)
-        descs = sequence_descriptors(loads, end, head, B_T, compute_end > write_start)
+        descs = segment_descriptors(loads, end, head, B_T, compute_end > write_start)
         q_desc, k_desc, do_desc = descs
         for r in cutlass.range(compute_end - write_start, unroll=1):
             chunk = compute_end - 1 - r

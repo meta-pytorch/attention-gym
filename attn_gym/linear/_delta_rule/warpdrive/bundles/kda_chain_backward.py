@@ -40,13 +40,14 @@ from torch import Tensor
 
 from attn_gym._backends.cute.utils import requires_int64_abi
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache
+from attn_gym.warpdrive.ragged_tma import fake_tma_slots
 
 from .. import kda_bprop, kda_bprop_summary, kda_recompute, kda_summary, piece_chain
 from ..common import KDA_B_T as B_T
 from ..common import TORCH_NAMES
 from ..contract import floating_tensor_dtype, get_dtype, offsets_dtype, op_dtype_name
 from ..kda_common import OperandDtypes, operand_dtypes
-from .tvm_ffi import make_dynamic_signature_tensor, tma_slots_signature, work_items_signature
+from .tvm_ffi import make_dynamic_signature_tensor, work_items_signature
 
 
 @cute.jit
@@ -314,7 +315,7 @@ def _compile_chain_backward(
         state(),  # state_dx_end
         tensor(dseed_dtype, 4, assumed_align=4),
         state() if has_dstate0 else None,
-        tma_slots_signature(table_extent()),
+        fake_tma_slots(table_extent()),
         name=name,
         opt_level=2,
     )

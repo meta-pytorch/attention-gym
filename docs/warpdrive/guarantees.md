@@ -109,6 +109,8 @@ What the layer supplies, checks and leaves to you:
     barriers may be opted out. `no copies` is not validation.
 
     You supply valid descriptors, partitions, disjoint writes and legal bulk transfer sizes.
+    `attn_gym.warpdrive.ragged_tma` builds descriptors that clip at the ends of packed segments
+    ([ragged TMA](dropping-down.md#ragged-tma-clip-at-segment-ends)).
     A separate context check inspects direct fields for MMA CTA span and unsupported
     group-TWO/multicast G2S atoms; it neither walks nested objects nor obeys `unchecked("tma")`.
     See [TMA checks](tracing.md#tma-checks) for pointer/atom spellings.

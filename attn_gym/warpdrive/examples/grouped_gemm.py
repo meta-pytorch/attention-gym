@@ -5,18 +5,16 @@ Device int32 ``offsets: (G,)`` gives each group's end row, as in ``torch._groupe
 The host knows only G, total_M, N and K. ``GroupedTiles`` decodes
 ``(group, row0, rows, n_tile)`` work items on the device.
 
-Each operand uses one TMA descriptor for all groups. A and output use row offsets;
-B uses the group coordinate of an ``(N, K, G)`` view. No device-side descriptor patching
-is needed. Roles and channels follow ``persistent_gemm.py``.
-
-TMA clips at tensor edges, not group boundaries. Output uses a ragged TMA view of shape
-``(EDGE_ROWS, N, 2^31 - 1)``, its base ``EDGE_ROWS`` (one MMA tile) rows before C: the first
-mode supplies the clipping edge, and the third has stride N to select the real row. A tile with
-``rows`` valid rows ending at ``end`` starts at ``(EDGE_ROWS - rows, n, end)``. Stores past the
-group's end fall outside the view and are dropped. The base stays within one tile of C: a base
-``2^30`` rows early faulted on stores whenever another context's exception preempted the kernel
-(see ``attn_gym/linear/_delta_rule/warpdrive/ragged.py``).
+A uses row offsets into one descriptor, and B the group coordinate of an ``(N, K, G)`` view.
 Ragged A loads can read the next group's rows, but only into accumulator rows never stored.
+Roles and channels follow ``persistent_gemm.py``.
+
+TMA clips at tensor edges, not group boundaries, so the output stores through a ragged TMA
+descriptor (``attn_gym.warpdrive.ragged_tma``) based at the output: a store box of a CTA's
+rows ending at row ``end`` drops the rows past ``end``. A group ending before row
+``EDGE_ROWS`` (one store box) has one m-tile; each of its items (one per n-tile) stores through
+its own copy of the descriptor, clipped at the group's end, that the item's store warp writes
+to global slot ``(end, n_tile)``.
 """
 
 from dataclasses import dataclass
@@ -54,7 +52,6 @@ from attn_gym.warpdrive import (
     WorkMap,
     WorkStream,
     role,
-    unchecked,
 )
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
 from attn_gym.warpdrive.compat import LayoutEnum
@@ -69,11 +66,20 @@ from attn_gym.warpdrive.examples.persistent_gemm import (
     store_subtiles,
 )
 from attn_gym.warpdrive.examples.tma_tiles import tma_partition_tiles
+from attn_gym.warpdrive.ragged_tma import (
+    RaggedTma,
+    fake_tma_slots,
+    make_ragged_tma,
+    new_tma_slots,
+    segment_descriptors,
+    slot_region,
+    tail_rows,
+    tma_slot_rows,
+)
 
-RAGGED_SELECT = 2**31 - 1  # extent of the ragged output view's row-selecting third mode
 INT32_MAX = 2**31 - 1
 MAX_TILE_M = 2 * CTA_TILE_M  # a CTA pair's MMA tile
-EDGE_ROWS = MAX_TILE_M  # the ragged output view's row extent; TMA clips there
+EDGE_ROWS = CTA_TILE_M  # rows of an output store box: the ragged output view's clipping edge
 
 
 class Window(NamedTuple):
@@ -212,10 +218,14 @@ class GroupedGemmParams:
     num_k_tiles: cutlass.Int32
     acc_layout: cute.Layout  # all accumulator stages
     epi_tile: cute.Tile
-    tma_c: cute.CopyAtom
-    mC_tma: cute.Tensor  # ragged TMA coordinate tensor of the output (EDGE_ROWS, N, SELECT)
+    c_ragged: RaggedTma  # the output's ragged descriptor, coordinates and slots
     mC: cute.Tensor  # the output itself (total_M, N), for the fragment layouts
     sC: cute.Tensor  # epilogue staging buffers
+
+    @property
+    def tma_c(self) -> cute.CopyAtom:
+        """The output store atom, read by ``partition_subtile_store``."""
+        return self.c_ragged.atom
 
 
 class GroupedGemm(WarpSpecialized):
@@ -341,7 +351,10 @@ class GroupedGemm(WarpSpecialized):
         """Store output through registers, swizzled SMEM and TMA.
 
         Each of the ``c_stages`` buffers holds one ``epi_tile``. The ragged TMA view
-        clips rows at the group's end and columns at N.
+        clips rows at the group's end and columns at N. Only store warp 0 of a CTA holding rows
+        writes a group's clipped descriptor: a group ending before row ``EDGE_ROWS`` has one
+        item per n-tile ``nt`` and lies in a pair's rank-0 rows, so slot ``(end, nt)`` is
+        written once.
         """
         if cutlass.const_expr(me.warps != 4):
             raise ProtocolError(
@@ -355,15 +368,16 @@ class GroupedGemm(WarpSpecialized):
         store, _ = partition_subtile_store(self, params, tmem, tidx, thr_mma, params.mC)
         first = Int32(0)  # the buffer of this tile's first subtile
         while work.valid:
-            _, row0, rows, nt = work.item
-            # This CTA's rows of the MMA tile; a pair's peer may hold none of a ragged tile.
-            rows = cutlass.max(cutlass.min(rows - CTA_TILE_M * rank, CTA_TILE_M), 0)
-            end = row0 + CTA_TILE_M * rank + rows
-            # The ragged view's rows [EDGE_ROWS - rows, EDGE_ROWS) alias C's rows
-            # [end - rows, end); the MMA-tile partition below adds this CTA's row offset.
-            mC_item = cute.domain_offset(
-                (EDGE_ROWS - rows - CTA_TILE_M * rank, 0), params.mC_tma[None, None, end]
+            _, row0, item_rows, nt = work.item
+            # This CTA's rows of the MMA tile end at `end`. A pair's peer may hold none of a
+            # ragged tile; its box then starts past rank 0's end and clips whole.
+            cta_row0 = row0 + CTA_TILE_M * rank
+            end = cutlass.min(cta_row0 + CTA_TILE_M, row0 + item_rows)
+            (desc,) = segment_descriptors(
+                (params.c_ragged,), end, nt, EDGE_ROWS, moves_rows=(warp == 0) & (end > cta_row0)
             )
+            # Row i is C's row row0 + i; the MMA-tile partition below adds this CTA's rows.
+            mC_item = tail_rows(params.c_ragged.view, row0, end, EDGE_ROWS)
             gC_tma = cute.flat_divide(
                 transform_partitioned_tensor_layout(
                     thr_mma.partition_C(cute.local_tile(mC_item, self.mma_tile[:2], (0, nt)))
@@ -372,7 +386,7 @@ class GroupedGemm(WarpSpecialized):
             )
             _, bSG_gC = tma_partition_tiles(params.tma_c, params.sC, gC_tma, tile_rank=2)
             dst = bSG_gC[None, 0, None]  # (TMA, SUB)
-            first = store_subtiles(self, store, acc.wait(), dst, first, warp)
+            first = store_subtiles(self, store, acc.wait(), dst, first, warp, desc=desc)
             work.advance()
         if warp == 0:
             cute.arch.cp_async_bulk_wait_group(0, read=True)
@@ -386,8 +400,7 @@ class GroupedGemm(WarpSpecialized):
         mA,
         tma_b,
         mB,
-        tma_c,
-        mC_tma,
+        c_ragged,
         mC,
         a_layout,
         b_layout,
@@ -419,8 +432,7 @@ class GroupedGemm(WarpSpecialized):
             num_k_tiles=cute.size(gB, mode=[3]),
             acc_layout=acc_staged.layout,
             epi_tile=self.epi_tile,
-            tma_c=tma_c,
-            mC_tma=mC_tma,
+            c_ragged=c_ragged,
             mC=mC,
             sC=sC,
         )
@@ -434,6 +446,7 @@ class GroupedGemm(WarpSpecialized):
         c: cute.Tensor,
         offsets: cute.Tensor,
         workspace: cute.Tensor,
+        tma_slots: cute.Tensor,
         max_ctas: Int32,
         stream: cuda.CUstream,
     ):
@@ -463,24 +476,15 @@ class GroupedGemm(WarpSpecialized):
         c_layout = sm100_utils.make_smem_layout_epi(
             self.dtype, self.c_layout, self.epi_tile, self.c_stages
         )
-        # The ragged output view (see the module docstring); its base lies EDGE_ROWS rows
-        # before C.
-        row_stride = c.stride[0]
-        with unchecked("bounds", reason="the ragged view's base is EDGE_ROWS rows before C"):
-            base = cute.domain_offset((-EDGE_ROWS, 0), c).iterator
-        c_ragged = cute.make_tensor(
-            base,
-            cute.make_layout(
-                (EDGE_ROWS, c.shape[1], RAGGED_SELECT), stride=(row_stride, 1, row_stride)
-            ),
-        )
-        tma_c, mC_tma = cpasync.make_tiled_tma_atom(
-            cpasync.CopyBulkTensorTileS2GOp(),
-            c_ragged,
-            cute.select(c_layout, mode=[0, 1]),
-            cute.composition(cute.make_identity_layout(c_ragged.shape), self.epi_tile),
-        )
         n_tiles = cute.ceil_div(c.shape[1], tile[1])
+        c_ragged = make_ragged_tma(
+            cpasync.CopyBulkTensorTileS2GOp(),
+            c,
+            cute.select(c_layout, mode=[0, 1]),
+            EDGE_ROWS,
+            self.epi_tile[1],
+            slot_region(tma_slots, 0, EDGE_ROWS, n_tiles),
+        )
         bound = self.work.bind((offsets, Int32(a.shape[0]), n_tiles), workspace, max_ctas)
         self.kernel.set_name_prefix(self.get_name())
         self.kernel(
@@ -489,8 +493,7 @@ class GroupedGemm(WarpSpecialized):
             mA,
             tma_b,
             mB,
-            tma_c,
-            mC_tma,
+            c_ragged,
             c,
             a_layout,
             b_layout,
@@ -516,9 +519,18 @@ def compile_grouped_gemm(op: GroupedGemm):
         make_fake_compact_tensor(bf16, (m, n)),
         make_fake_compact_tensor(cutlass.Int32, (g,)),
         make_fake_compact_tensor(cutlass.Int32, (cute.sym_int(),)),
+        fake_tma_slots(),
         Int32(1),
         name=op.get_name(),
     )
+
+
+def output_tma_slots(op: GroupedGemm, m: int, n: int, device) -> torch.Tensor:
+    """The descriptor slots of ``op``'s output stores for a ``(m, n)`` output (launches running
+    one after another may share them). A group ending before row ``EDGE_ROWS`` ends at row
+    ``m`` or before, so only the slots of ends up to ``m`` are allocated."""
+    ends = min(m + 1, EDGE_ROWS)
+    return new_tma_slots(tma_slot_rows(1, ends, -(-n // op.tile_n)), device)
 
 
 def check_grouped_gemm_args(
@@ -583,7 +595,8 @@ def grouped_gemm(
     op = GroupedGemm.get_or_build(schedule=schedule, cluster=cluster, **config)
     fn = compile_grouped_gemm(op)
     workspace, sms = op.work.launch_args(a.device)
-    fn(a, b, out, offsets, workspace, max_ctas or sms)
+    slots = output_tma_slots(op, *out.shape, a.device)
+    fn(a, b, out, offsets, workspace, slots, max_ctas or sms)
     return out
 
 

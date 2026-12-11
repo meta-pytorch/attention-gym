@@ -53,7 +53,7 @@ the row's ``batch_start``). CTA ``u`` of the grid (one OneShot item each) starts
 the load warp claims later rows from the zeroed scheduler counter and publishes them.
 
 Ragged TMA views replace upstream's per-sequence descriptor arrays: Q/K/V/gate/dO rows past a
-sequence end load as zeros (``ragged.RaggedTma``), and outputs store through views that
+sequence end load as zeros (``ragged_tma.RaggedTma``), and outputs store through views that
 clip at each sequence end.
 
 Roles (16 warps, the upstream layout and register split)::
@@ -129,6 +129,15 @@ from attn_gym.warpdrive import (
 )
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_strided_tensor
 from attn_gym.warpdrive.compat import LayoutEnum
+from attn_gym.warpdrive.ragged_tma import (
+    RaggedTma,
+    fake_tma_slots,
+    make_ragged_tma,
+    new_tma_slots,
+    segment_descriptors,
+    slot_region,
+    tma_slot_rows,
+)
 from attn_gym.warpdrive.thread_sync import tcgen05_after_thread_sync, tcgen05_before_thread_sync
 
 from .blockwise_inverse import invert_unit_lower_16x16_fragments
@@ -201,14 +210,7 @@ from .ptx import (
     tmem_st,
 )
 from .ragged import (
-    RaggedTma,
-    fake_tma_slots,
-    make_ragged_tma,
-    new_tma_slots,
     ragged_store,
-    sequence_descriptors,
-    slot_region,
-    tma_slot_rows,
 )
 from .umma import (
     SWIZZLE_32B,
@@ -720,7 +722,7 @@ class KdaBprop(WarpSpecialized):
         head_v = head // params.v_ratio
         loads = (params.q_load, params.k_load, params.g_load, params.v_load, params.do_load)
         moves_rows = compute_end > write_start
-        descs = sequence_descriptors(loads, start + seqlen, head, B_T, moves_rows)
+        descs = segment_descriptors(loads, start + seqlen, head, B_T, moves_rows)
         q_desc, k_desc, g_desc, v_desc, do_desc = descs
         for rev in cutlass.range(compute_end - write_start, unroll=1):
             chunk = compute_end - 1 - rev
@@ -2213,7 +2215,7 @@ class KdaBprop(WarpSpecialized):
                 )
                 n_chunks = compute_end - write_start
                 stores = (params.dq_store, params.dk_store, params.dg_store, params.dv_store)
-                descs = sequence_descriptors(stores, start + seqlen, head, B_T, n_chunks > 0)
+                descs = segment_descriptors(stores, start + seqlen, head, B_T, n_chunks > 0)
                 pend_start = Int32(0)
                 pend_writes = cutlass.Boolean(False)
                 for rev in cutlass.range(n_chunks, unroll=1):

@@ -17,6 +17,9 @@ from cutlass.cute.arch import inline_ptx
 from cutlass.cute.nvgpu import tcgen05
 
 from attn_gym.warpdrive import AFTER_FENCE_COVERED, BEFORE_FENCE_COVERED
+from attn_gym.warpdrive.ragged_tma import (
+    RaggedTma,
+)
 from attn_gym.warpdrive.thread_sync import tcgen05_after_thread_sync, tcgen05_before_thread_sync
 
 from .blockwise_inverse import invert_unit_lower_16x16_fragments, invert_unit_lower_16x16_tf32
@@ -40,7 +43,9 @@ from .ptx import (
     tmem_ld,
     tmem_st,
 )
-from .ragged import RaggedTma, ragged_load
+from .ragged import (
+    ragged_load,
+)
 from .umma import (
     SWIZZLE_32B,
     MmaDesc,
@@ -75,7 +80,7 @@ def load_rows(
     """TMA column box ``col_box`` (``cols`` wide) of the tokens ``rows = (token, valid)`` of head
     ``head`` into the 16-row box of ``layout`` at SMEM byte address ``addr``; rows past
     ``valid`` load as zeros, as from upstream's per-sequence descriptors. ``desc``: the item's
-    ``ragged.sequence_descriptors`` entry for ``load``."""
+    ``ragged_tma.segment_descriptors`` entry for ``load``."""
     dst = cute.make_tensor(
         cute.make_ptr(dtype, addr, cute.AddressSpace.smem, assumed_align=1024), layout
     )

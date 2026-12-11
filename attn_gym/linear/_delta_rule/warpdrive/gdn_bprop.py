@@ -30,7 +30,7 @@ write_start, write_end, -, compute_end, batch_start, batch_end, -, dstate_dst)``
 chunks ``[write_start, write_end)`` are stored. The checkpoint entering chunk ``c`` is
 ``checkpoints[cu[b] // 64 + b + c, head]`` (``gdn_recompute``'s closed-form rows).
 
-Ragged TMA views (``ragged.RaggedTma``) replace upstream's per-sequence descriptor arrays:
+Ragged TMA views (``ragged_tma.RaggedTma``) replace upstream's per-sequence descriptor arrays:
 loads zero-fill rows past a sequence end and stores drop them, as per-sequence descriptors do.
 
 Work order is upstream's: CTA ``u`` of ``G`` (one OneShot item each) starts at row ``u``; the
@@ -100,6 +100,13 @@ from attn_gym.warpdrive import (
     role,
 )
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_strided_tensor
+from attn_gym.warpdrive.ragged_tma import (
+    RaggedTma,
+    fake_tma_slots,
+    new_tma_slots,
+    segment_descriptors,
+    tma_slot_rows,
+)
 
 from .blockwise_inverse import (
     blockwise_8x8_to_16x16,
@@ -142,17 +149,12 @@ from .ptx import (
     tmem_st,
 )
 from .ragged import (
-    RaggedTma,
-    fake_tma_slots,
     make_ragged_tmas,
-    new_tma_slots,
     ragged_load_boxes,
     ragged_store_boxes,
-    sequence_descriptors,
     stage_boxes,
     swizzled_box,
     tma_box_load,
-    tma_slot_rows,
 )
 from .raw_signals import RawSignals
 from .umma import SWIZZLE_128B, MmaDesc, instr_desc, mma_ss, mma_ts, smem_desc
@@ -526,7 +528,7 @@ class GdnBprop(WarpSpecialized):
         head_v = it.head // params.v_group
         box = params.box_layout
         loads = (params.k_load, params.q_load, params.v_load, params.do_load)
-        descs = sequence_descriptors(loads, it.batch_end, it.head, B_T, it.backward_chunks > 0)
+        descs = segment_descriptors(loads, it.batch_end, it.head, B_T, it.backward_chunks > 0)
         k_desc, q_desc, v_desc, do_desc = descs
         for rev in cutlass.range(it.backward_chunks, unroll=1):
             chunk = it.compute_end - 1 - rev
@@ -2087,7 +2089,7 @@ class GdnBprop(WarpSpecialized):
     def store_item(self, params: BpropParams, it: WorkItem, dq, dk, dv):
         """Store the dV, dQ and dK tiles of the item's written chunks."""
         stores = (params.dv_store, params.dq_store, params.dk_store)
-        descs = sequence_descriptors(stores, it.batch_end, it.head, B_T, it.backward_chunks > 0)
+        descs = segment_descriptors(stores, it.batch_end, it.head, B_T, it.backward_chunks > 0)
         dv_desc, dq_desc, dk_desc = descs
         for rev in cutlass.range(it.backward_chunks, unroll=1):
             chunk = it.compute_end - 1 - rev
@@ -2366,8 +2368,8 @@ def gdn_bprop(
     fp32 ``beta``, ``gdn_recompute`` checkpoints and an int32 work table (see the module
     docstring). ``scheduler`` (int32, zeroed) is allocated when omitted; ``num_sm`` defaults to
     the device's SM count. ``op`` (a ``GdnBprop`` built with ``trace_backend="globaltimer"``) and its
-    ``trace`` buffer capture a role timeline. ``tma_slots`` (``ragged.new_tma_slots``, at
-    least ``op.tma_slot_rows(heads)`` rows) is allocated when omitted."""
+    ``trace`` buffer capture a role timeline. ``tma_slots`` (``ragged_tma.new_tma_slots``,
+    at least ``op.tma_slot_rows(heads)`` rows) is allocated when omitted."""
     if q.dtype not in IO_DTYPE_NAMES or any(t.dtype != q.dtype for t in (k, v, do, checkpoints)):
         raise TypeError("q, k, v, do and checkpoints must share a 16-bit dtype")
     if beta.dtype != torch.float32 or dgate.dtype != torch.float32 or dbeta.dtype != torch.float32:

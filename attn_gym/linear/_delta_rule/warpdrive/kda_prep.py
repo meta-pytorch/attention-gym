@@ -27,7 +27,7 @@ Work: the row table ``rows[r] = (chunk, batch, batch_start, batch_end)`` and ``r
 come from the caller (``work_tables`` in the launch bundle, ``prep_rows``
 standalone); items ``r * heads + head`` split into contiguous blocks, one per CTA, with the
 upstream block formula. Q / K / gate rows past a sequence end load as zeros
-(``ragged.RaggedTma``), as from upstream's per-sequence descriptors.
+(``ragged_tma.RaggedTma``), as from upstream's per-sequence descriptors.
 
 Roles: one four-warp ``compute`` role (three CTAs per SM with TF32 decay, four otherwise), with
 all warps sharing phase 1 (the gate scan and the decay operands of the whole chunk), then phase 2:
@@ -70,6 +70,15 @@ from attn_gym.warpdrive import (
 )
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_strided_tensor
 from attn_gym.warpdrive.compat import LayoutEnum
+from attn_gym.warpdrive.ragged_tma import (
+    RaggedTma,
+    fake_tma_slots,
+    make_ragged_tma,
+    new_tma_slots,
+    segment_descriptors,
+    slot_region,
+    tma_slot_rows,
+)
 
 from .blockwise_inverse import mm_t_tf32, tf32_words
 from .common import CUTE_DTYPES, TORCH_NAMES, chunk_series_rows
@@ -113,15 +122,6 @@ from .ptx import (
     stmatrix,
     swizzle_xor_128b,
     tf32_round,
-)
-from .ragged import (
-    RaggedTma,
-    fake_tma_slots,
-    make_ragged_tma,
-    new_tma_slots,
-    sequence_descriptors,
-    slot_region,
-    tma_slot_rows,
 )
 
 RAW_STAGES = 2
@@ -296,7 +296,7 @@ class KdaPrep(WarpSpecialized):
             cute.arch.mbarrier_arrive_and_expect_tx(full, self.raw_bytes)
         rows = (start + chunk_start, cutlass.min(seqlen - chunk_start, B_T))
         loads = (params.q_load, params.k_load, params.g_load)
-        descs = sequence_descriptors(loads, start + seqlen, head, B_T)
+        descs = segment_descriptors(loads, start + seqlen, head, B_T)
         self._load_raw(params, stage, full, rows, head, descs)
 
     @cute.jit

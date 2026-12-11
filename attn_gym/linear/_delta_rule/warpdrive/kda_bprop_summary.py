@@ -38,7 +38,7 @@ compute_end, start, end, ...)``: chunks ``compute_end - 1`` down to ``write_star
 sequence at tokens ``[start, end)``. ``C`` lands at ``d_initial_state[sequence, head]`` when
 ``write_start == 0``; an item without chunks writes ``dS_end`` (zero unseeded).
 
-Q/K/gate/dO rows past a sequence end load as zeros (``ragged.RaggedTma``), as from
+Q/K/gate/dO rows past a sequence end load as zeros (``ragged_tma.RaggedTma``), as from
 upstream's per-sequence descriptors; beta is zero there.
 
 Roles (12 warps; upstream's idle warps 8-11 are not launched) and their handoffs::
@@ -95,6 +95,15 @@ from attn_gym.warpdrive import (
 )
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_strided_tensor
 from attn_gym.warpdrive.compat import LayoutEnum
+from attn_gym.warpdrive.ragged_tma import (
+    RaggedTma,
+    fake_tma_slots,
+    make_ragged_tma,
+    new_tma_slots,
+    segment_descriptors,
+    slot_region,
+    tma_slot_rows,
+)
 
 from .common import (
     COMPUTE_END,
@@ -147,15 +156,6 @@ from .ptx import (
     swizzle_xor_128b,
     tmem_ld,
     tmem_st,
-)
-from .ragged import (
-    RaggedTma,
-    fake_tma_slots,
-    make_ragged_tma,
-    new_tma_slots,
-    sequence_descriptors,
-    slot_region,
-    tma_slot_rows,
 )
 from .umma import (
     SWIZZLE_32B,
@@ -355,7 +355,7 @@ class KdaBpropSummary(WarpSpecialized):
         # behind the next chunk's TMA issue.
         carry = self._beta(params, head, start, seqlen, compute_end - 1, lane)
         loads = (params.q_load, params.k_load, params.g_load, params.do_load)
-        descs = sequence_descriptors(loads, end, head, B_T, compute_end > write_start)
+        descs = segment_descriptors(loads, end, head, B_T, compute_end > write_start)
         q_desc, k_desc, g_desc, do_desc = descs
         for r in cutlass.range(compute_end - write_start, unroll=1):
             chunk = compute_end - 1 - r

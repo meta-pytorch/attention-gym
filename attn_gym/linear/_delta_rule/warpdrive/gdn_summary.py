@@ -26,7 +26,7 @@ zero), and the states land at ``state_h[piece, head]`` (``[V, K]``) and ``state_
 (``[K, K]``) when ``chunk_end`` is the piece's last chunk; an item without chunks writes ``H = 0``
 and ``M = I``. The chain prologue's tables cover whole pieces, ``(0, num_chunks)``.
 
-K and V rows past the piece's end load as zeros (``ragged.RaggedTma``), as from
+K and V rows past the piece's end load as zeros (``ragged_tma.RaggedTma``), as from
 upstream's per-sequence descriptors; ``T``'s rows and columns past the end are zero as well.
 
 Roles and channels (12 warps; warp 11 pads the register warpgroup)::
@@ -75,6 +75,13 @@ from attn_gym.warpdrive import (
     role,
 )
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_strided_tensor
+from attn_gym.warpdrive.ragged_tma import (
+    RaggedTma,
+    fake_tma_slots,
+    new_tma_slots,
+    segment_descriptors,
+    tma_slot_rows,
+)
 
 from .common import COMPUTE_START, IO_CUTE_DTYPES, IO_NAMES, WORK_ITEM_FIELDS, WRITE_END, chunk_row
 from .common import GDN_B_T as B_T
@@ -93,16 +100,11 @@ from .ptx import (
     tmem_st,
 )
 from .ragged import (
-    RaggedTma,
-    fake_tma_slots,
     load_boxes,
     make_ragged_tmas,
-    new_tma_slots,
     ragged_load_boxes,
-    sequence_descriptors,
     stage_boxes,
     swizzled_box,
-    tma_slot_rows,
 )
 from .umma import SWIZZLE_128B, MmaDesc, desc_opaque, instr_desc, mma_ts, smem_desc
 from .work_item import SummaryRows
@@ -195,7 +197,7 @@ class GdnSummary(WarpSpecialized):
         head_k = head // params.key_group
         head_v = head // params.value_group
         loads = (params.k_load, params.v_load)
-        descs = sequence_descriptors(loads, end, head, B_T, chunk_end > chunk_begin)
+        descs = segment_descriptors(loads, end, head, B_T, chunk_end > chunk_begin)
         k_desc, v_desc = descs
         for chunk in cutlass.range(chunk_begin, chunk_end):
             token = start + chunk * B_T
