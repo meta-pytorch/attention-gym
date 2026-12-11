@@ -60,10 +60,11 @@ CHAIN_COST_BWD = {
 # and launches the summary and state chain even when no sequence splits, so on GB200 (148 SMs,
 # H16, D=128, BF16; CUDA-graph train steps, 2026-12-11, before the backward read the forward's
 # piece states) balanced 8-sequence packs trained 8-24% slower than uncut at 1024-8192 tokens
-# per sequence, while skewed 32768-token packs ran 0.3-0.6x. Reproduce with
-# `benchmarks/chunk_delta.py --op gdn --head-dim 128 --case packed_8x{1024,3072,4096,8192}_h16
-# --case packed_skewed_h16 --case packed_30k_plus7_h16`, once as is and once with
-# `--length-aware-tokens 0`. GB300 is unmeasured.
+# per sequence, while skewed 32768-token packs ran 0.3-0.6x. The current A/B:
+# `python benchmarks/chunk_delta.py --op gdn --head-dim 128
+# --case=packed_8x{1024,3072,4096,8192}_h16 --case packed_skewed_h16 --case
+# packed_30k_plus7_h16`, once as is and once with `--length-aware-tokens 0` (the numbers above
+# are from the split-only revision 5fce404d). GB300 is unmeasured.
 LENGTH_AWARE_MIN_MEAN_TOKENS = None
 
 

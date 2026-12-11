@@ -54,9 +54,10 @@ PREP_TILE_FRACTION = 0.475
 # with CUDA-graph train steps, 2026-12-11, before the backward read the forward's piece states:
 # a balanced 8-sequence pack paid 9.4% at 1024 tokens per sequence, 2.8% at 3072 and 1.7% at
 # 4096; skewed 32768-token packs ran 0.25-0.5x the uncut plan. Reading them cut the skewed
-# packs' steps about 12% more. Reproduce with `benchmarks/chunk_delta.py --op kda --case
-# packed_8x{1024,3072,4096}_h16 --case packed_skewed_h16 --case packed_30k_plus7_h16`, once
-# as is and once with `--length-aware-tokens off`. GB300 is unmeasured.
+# packs' steps about 12% more. The current split-versus-uncut A/B: `python benchmarks/chunk_delta.py
+# --op kda --case=packed_8x{1024,3072,4096}_h16 --case packed_skewed_h16 --case
+# packed_30k_plus7_h16`, once with `--length-aware-tokens 0` and once with `off` (the numbers
+# above are from the split-only revision 5fce404d). GB300 is unmeasured.
 LENGTH_AWARE_MIN_MEAN_TOKENS = 3072
 
 

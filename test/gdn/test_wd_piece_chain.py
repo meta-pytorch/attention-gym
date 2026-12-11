@@ -222,18 +222,40 @@ def test_length_aware_chain_tables_split_only_long_sequences():
 
 @pytest.mark.parametrize(
     ("slots", "length_aware_sms", "shrink"),
-    [(8, 148, None), (16, 148, None), (7, 0, None), (17, 148, "cu_pieces"), (17, 148, "items")],
-    ids=["one-per-sequence", "one-short", "shared-wave", "cu-pieces", "work-items"],
+    [
+        (8, 148, None),
+        (16, 148, None),
+        (7, 0, None),
+        (17, 148, "cu_pieces"),
+        (17, 148, "items"),
+        (17, 148, "long_cu_pieces"),
+        (17, 148, "long_main_rows"),
+    ],
+    ids=[
+        "one-per-sequence",
+        "one-short",
+        "shared-wave",
+        "cu-pieces",
+        "work-items",
+        "long-cu-pieces",
+        "long-main-rows",
+    ],
 )
 def test_chain_tables_reject_too_little_capacity(slots, length_aware_sms, shrink):
     """The standalone launch rejects, before dispatch, slots or buffers smaller than its piece
-    rule fills: the skewed pack's length-aware table fills 12 of 8 + 148 // 16 slots."""
+    rule fills (the skewed pack's length-aware table fills 12 of 8 + 148 // 16 slots), and
+    offset or row-base vectors longer than their logical extents."""
     lens = [16384, 8192, 4096, 2048, 1024, 512, 256, 256]
     _, buf = chain_buffers(len(lens), slots, 16)
     if shrink == "cu_pieces":
         buf["cu_pieces"] = buf["cu_pieces"][:-1]
     elif shrink == "items":
         buf["work_items"] = buf["work_items"][:-1]
+    elif shrink is not None:
+        # A reused workspace: the kernels read these extents, so a spare tail would add
+        # pieces or sequences.
+        key = shrink.removeprefix("long_")
+        buf[key] = torch.cat([buf[key], buf[key][-1:]])
     with pytest.raises(ValueError, match="slots|rows"):
         pc().build_chain_tables(
             cu_of(lens),

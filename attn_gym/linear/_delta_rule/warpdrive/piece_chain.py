@@ -1532,7 +1532,8 @@ def build_chain_tables(
     ``work_items``, optional ``work_items_summary``, ``scheduler``). ``tokens`` bounds
     ``cu_seqlens[-1]``; the default bounds nothing. ``checked`` runs the kernel's
     index-checked build; a nonzero ``length_aware_sms`` the length-aware piece table. Slots
-    and buffers too small for the piece rule's most filled table raise before the launch."""
+    and work tables too small for the piece rule's most filled table, and offset or row-base
+    vectors of any other length (the kernels read their extents), raise before the launch."""
     num_seqs = cu_seqlens.shape[0] - 1
     min_slots = min_piece_slots(num_seqs, heads_out, length_aware_sms)
     if piece_slots < min_slots:
@@ -1547,11 +1548,13 @@ def build_chain_tables(
         "work_items": piece_slots * heads_out,
         "work_items_summary": piece_slots * heads_out if summary is not None else 0,
     }
+    exact = ("cu_pieces", "main_rows", "summary_rows")
     for name, need in capacities.items():
-        if need and piece_table[name].shape[0] < need:
+        got = piece_table[name].shape[0] if need else 0
+        if got < need or (name in exact and got != need):
             raise ValueError(
-                f"{name} needs {need} rows for {piece_slots} piece slots, "
-                f"got {piece_table[name].shape[0]}"
+                f"{name} needs {'exactly ' if name in exact else ''}{need} rows for "
+                f"{piece_slots} piece slots, got {got}"
             )
     fn = compile_chain_tables(
         b_t, summary is not None, rows_b_t, use_int64_offsets, checked, length_aware_sms
