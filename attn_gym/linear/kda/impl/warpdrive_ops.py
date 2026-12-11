@@ -15,6 +15,7 @@ from attn_gym.linear._delta_rule.operand_layout import (
     normalize_cu_seqlens,
     normalize_saved_states,
     normalize_scalar_rows,
+    require_rank4,
 )
 from attn_gym.linear._delta_rule.paged_state import PagedState
 from attn_gym.linear._delta_rule.state_checkpoints import (
@@ -151,6 +152,7 @@ def _packed_fwd_cuda(
     exact_recompute,
     entry_rows,
 ):
+    require_rank4(q=q, value=value)
     if output_final_state and initial_state is None:
         # The launcher seeds the final state from a buffer. A zero entry state has no cotangent,
         # so the autograd backward still skips every state access.
@@ -161,12 +163,8 @@ def _packed_fwd_cuda(
     q, k, value, gate, beta, cu_seqlens, initial_state = _normalize_operands(
         q, k, value, gate, beta, cu_seqlens, initial_state
     )
-    # The driver views a non-None buffer as the chain's states, so an empty one stays out; it is
-    # shaped after the launcher has validated q and value.
-    entry_states = (
-        torch.empty(_entry_state_shape(q, value, entry_rows), dtype=torch.float32, device=q.device)
-        if entry_rows
-        else None
+    entry_states = torch.empty(
+        _entry_state_shape(q, value, entry_rows), dtype=torch.float32, device=q.device
     )
     output, final_state = _backend(q).run_forward(
         q,
@@ -184,10 +182,9 @@ def _packed_fwd_cuda(
         nonempty=nonempty,
         batch_invariant=batch_invariant,
         exact_recompute=exact_recompute,
-        entry_states=entry_states,
+        # The driver views a non-None buffer as the chain's states, so an empty one stays out.
+        entry_states=entry_states if entry_rows else None,
     )
-    if entry_states is None:
-        entry_states = q.new_empty(_entry_state_shape(q, value, 0), dtype=torch.float32)
     if final_state is None:
         final_state = q.new_empty((0,), dtype=torch.float32)
     else:

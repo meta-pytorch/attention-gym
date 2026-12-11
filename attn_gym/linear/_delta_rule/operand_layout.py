@@ -40,3 +40,10 @@ def normalize_saved_states(states: Tensor | None) -> Tensor | None:
 
 
 __all__ = ["normalize_cu_seqlens", "normalize_saved_states", "normalize_scalar_rows"]
+
+
+def require_rank4(**tensors: Tensor) -> None:
+    """Name a token-major operand that is not ``[B, T, H, D]`` before shapes are read from it."""
+    for name, tensor in tensors.items():
+        if tensor.dim() != 4:
+            raise ValueError(f"{name} must have shape [B, T, H, D], got {tuple(tensor.shape)}")

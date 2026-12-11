@@ -88,8 +88,9 @@ def test_backward_driver_rejects_strided_offsets_before_aligning_them():
 
 
 @pytest.mark.parametrize("operand", ["q", "value"])
-def test_forward_op_names_a_malformed_operand(operand: str) -> None:
-    """A wrong-rank operand gets the launcher's shape error even when no tape is saved."""
+@pytest.mark.parametrize("entry_rows", [0, 1])
+def test_forward_op_names_a_malformed_operand(operand: str, entry_rows: int) -> None:
+    """A wrong-rank operand is named before any output or tape is shaped from it."""
     tokens, heads, dim = 64, 2, 128
     q, k, value = (
         torch.randn(1, tokens, heads, dim, device="cuda", dtype=torch.bfloat16) for _ in range(3)
@@ -101,5 +102,16 @@ def test_forward_op_names_a_malformed_operand(operand: str) -> None:
     args[operand] = args[operand][0]
     with pytest.raises(ValueError, match=operand):
         torch.ops.attn_gym.gdn_chunk_warpdrive_packed_fwd(
-            args["q"], k, args["value"], gate, beta, None, cu, dim**-0.5, False, False, False, 0
+            args["q"],
+            k,
+            args["value"],
+            gate,
+            beta,
+            None,
+            cu,
+            dim**-0.5,
+            False,
+            False,
+            False,
+            entry_rows,
         )

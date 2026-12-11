@@ -16,6 +16,8 @@ import torch
 
 pytest.importorskip("cutlass.cute", reason="the warpdrive backend requires CuTeDSL")
 
+from kda_forward_args import warpdrive_forward_args
+
 from attn_gym._backends.arch import cuda_runs_sm100_kernels
 from attn_gym._backends.cute import tensor_supports_contiguous_dim, tensor_supports_tma
 from attn_gym.linear import chunk_kda, paged_chunk_kda
@@ -25,7 +27,6 @@ from attn_gym.testing.kda import (
     clone_kda_inputs,
     cumulative_sequence_offsets,
     make_kda_test_inputs,
-    warpdrive_forward_args,
 )
 
 # Direct kernel calls use the same precision as public calls with BF16 Q/K/V.
@@ -262,9 +263,9 @@ def test_normalized_operands_return_the_fake_layouts() -> None:
 
 
 @pytest.mark.parametrize("operand", ["q", "value"])
-def test_forward_op_names_a_malformed_operand(operand: str) -> None:
-    """A wrong-rank operand gets the launcher's shape error even when no entry states are
-    stored."""
+@pytest.mark.parametrize("stored", ["nothing", "final_state", "entry_states"])
+def test_forward_op_names_a_malformed_operand(operand: str, stored: str) -> None:
+    """A wrong-rank operand is named before any output or tape is shaped from it."""
     from attn_gym.linear.kda.impl.warpdrive_ops import chunk_warpdrive_packed_fwd_op
 
     tokens = 64
@@ -273,7 +274,16 @@ def test_forward_op_names_a_malformed_operand(operand: str) -> None:
     operands = {"q": q, "value": value}
     operands[operand] = operands[operand][0]
     args = warpdrive_forward_args(
-        operands["q"], k, operands["value"], gate, beta, offsets, scale=128**-0.5
+        operands["q"],
+        k,
+        operands["value"],
+        gate,
+        beta,
+        offsets,
+        scale=128**-0.5,
+        output_final_state=stored == "final_state",
+        exact_recompute=stored == "entry_states",
+        entry_rows=int(stored == "entry_states"),
     )
     with pytest.raises(ValueError, match=operand):
         chunk_warpdrive_packed_fwd_op(*args)

@@ -10,6 +10,8 @@ import torch
 
 pytest.importorskip("cutlass.cute", reason="the warpdrive backend requires CuTeDSL")
 
+from kda_forward_args import warpdrive_forward_args
+
 from attn_gym._backends.arch import cuda_runs_sm100_kernels
 from attn_gym.linear import ReplayState, chunk_kda, paged_chunk_kda
 from attn_gym.linear.kda.impl.warpdrive_ops import (
@@ -25,7 +27,6 @@ from attn_gym.testing.kda import (
     kda_reference,
     make_gaussian_kda_inputs,
     relative_rms_error,
-    warpdrive_forward_args,
 )
 
 pytestmark = pytest.mark.skipif(

@@ -10,7 +10,6 @@ import torch.nn.functional as F
 
 from attn_gym.linear.kda.constants import LOG2_E
 from attn_gym.linear.kda.naive import naive_recurrent_kda
-from attn_gym.linear.kda.validation import DEFAULT_INTRA_CHUNK_DTYPES
 from attn_gym.linear.types import StateCheckpoints
 
 
@@ -272,47 +271,6 @@ def clone_kda_inputs(
         .clone()
         .requires_grad_(value.requires_grad if requires_grad is None else requires_grad)
         for value in inputs
-    )
-
-
-def warpdrive_forward_args(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    value: torch.Tensor,
-    gate: torch.Tensor,
-    beta: torch.Tensor,
-    cu_seqlens: torch.Tensor,
-    *,
-    scale: float,
-    initial_state: torch.Tensor | None = None,
-    output_final_state: bool = False,
-    split: bool = False,
-    batch_invariant: bool = False,
-    fastmath: bool = True,
-    nonempty: bool = False,
-    intra_chunk_dtypes: str = DEFAULT_INTRA_CHUNK_DTYPES,
-    exact_recompute: bool = False,
-    entry_rows: int = 0,
-) -> tuple:
-    """Positional arguments of ``attn_gym::kda_chunk_warpdrive_packed_fwd``, which has no
-    defaults; these follow the launcher's (``run_forward``)."""
-    return (
-        q,
-        k,
-        value,
-        gate,
-        beta,
-        initial_state,
-        cu_seqlens,
-        scale,
-        split,
-        batch_invariant,
-        output_final_state,
-        fastmath,
-        nonempty,
-        intra_chunk_dtypes,
-        exact_recompute,
-        entry_rows,
     )
 
 
@@ -726,5 +684,4 @@ __all__ = [
     "packed_chunk_routes",
     "relative_rms_error",
     "swap_middle_storage",
-    "warpdrive_forward_args",
 ]

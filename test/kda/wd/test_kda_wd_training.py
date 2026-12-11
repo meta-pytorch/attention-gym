@@ -9,6 +9,7 @@ from itertools import accumulate, product
 import pytest
 import torch
 import torch.nn.functional as F
+from kda_forward_args import warpdrive_forward_args
 
 from attn_gym._backends.arch import cuda_runs_sm100_kernels
 from attn_gym.linear.kda.validation import DEFAULT_INTRA_CHUNK_DTYPES
@@ -20,7 +21,6 @@ from attn_gym.testing.kda import (
     kda_reference_vjp,
     make_kda_test_inputs,
     swap_middle_storage,
-    warpdrive_forward_args,
 )
 
 # The warpdrive ops' arguments after ``scale``: ``fastmath`` and the default operand precision
