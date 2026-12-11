@@ -153,8 +153,8 @@ class ChunkKDAWarpdriveExactSaved(ChunkKDAWarpdriveSaved):
 
 
 def _entry_state_rows(saved: ChunkKDAWarpdriveSaved):
-    """Rows of the piece entry states ``run`` records into ``saved``, None when it records none:
-    only an exact-recompute run of the public op's plan runs the uncut forward that stores them.
+    """Rows of the piece states ``run`` records into ``saved``, None when it records none: only
+    an exact-recompute run of the public op's plan runs the forward that stores them.
     The tape's type says whether ``run`` takes that plan; its summary tables do not, since the
     staged pieces fall back to it when they cannot launch."""
     if not saved.exact_recompute:

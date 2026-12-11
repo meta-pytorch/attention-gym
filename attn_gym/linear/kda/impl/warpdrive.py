@@ -42,11 +42,11 @@ class ChunkKdaWarpdrive(torch.autograd.Function):
     Optional entry and exit states determine which operator is called. Forward and backward
     normally choose their own plans from the packed shape. When the forward pins its plan with
     ``batch_invariant``, the backward also runs unchained. ``exact_recompute`` keeps the forward
-    off the shared prep, so the backward recomputes the forward's states bit for bit: an uncut
-    forward hands a chain backward the states entering its pieces (NOTE [Piece entry states] in
-    the warpdrive KDA driver), when autograd records the call (``differentiated``): no backward
-    reads them otherwise. With an entry state the backward carries the state cotangent in
-    FP32 across chunks, pieces and work items.
+    off the shared prep, so the backward recomputes the forward's states bit for bit. A forward
+    hands a chain backward the states entering its pieces (NOTE [Piece entry states] in the
+    warpdrive KDA driver; a chain forward also its piece transitions), when autograd records the
+    call (``differentiated``): no backward reads them otherwise. With an entry state the
+    backward carries the state cotangent in FP32 across chunks, pieces and work items.
     """
 
     @staticmethod
@@ -221,19 +221,17 @@ class ChunkKdaWarpdrive(torch.autograd.Function):
 
 
 def entry_state_rows(gate: torch.Tensor, value: torch.Tensor, cu_seqlens: torch.Tensor):
-    """Rows of the FP32 piece entry states an uncut forward hands a chain backward, for this
-    packed ``[1, T, H, D]`` shape; None when no such pair of plans runs. Under ``torch.compile``
-    the rows hold any token count's (``entry_state_rows_bound``), so the graph does not guard on
+    """Rows of the FP32 piece states a forward hands its chain backward, for this packed
+    ``[1, T, H, D]`` shape; None when no such pair of plans runs. Under ``torch.compile`` the
+    rows hold any token count's (``entry_state_rows_bound``), so the graph does not guard on
     it."""
     from attn_gym.linear._delta_rule.warpdrive.drivers import kda as driver
 
     num_seqs, heads = cu_seqlens.shape[0] - 1, gate.shape[2]
     if torch.compiler.is_compiling():
         return driver.entry_state_rows_bound(num_seqs, heads, gate.device)
-    pieces = driver.entry_state_pieces(
-        gate.shape[1], num_seqs, heads, value.shape[-1], gate.device
-    )
-    return num_seqs * pieces if pieces else None
+    rows = driver.saved_state_rows(gate.shape[1], num_seqs, heads, value.shape[-1], gate.device)
+    return rows or None
 
 
 def validate_warpdrive_constraints(q: torch.Tensor, value: torch.Tensor) -> None:

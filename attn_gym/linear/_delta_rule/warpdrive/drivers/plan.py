@@ -18,6 +18,8 @@ import torch
 from attn_gym._backends.arch import get_device_properties
 
 from ..piece_chain import (
+    CHAIN_MAX_PIECES,
+    CHAIN_MIN_PIECES,
     CHAIN_MIN_PIECES_REVERSE,
     choose_pieces,
     min_piece_slots,
@@ -345,6 +347,75 @@ def tma_slots(*, tensors: int, b_t: int, keys: int, device) -> torch.Tensor:
     return new_tma_slots(tma_slot_rows(tensors, b_t, keys), device)
 
 
+def paired_chain_slots(
+    forward_plan: type[ForwardPlan],
+    backward: BackwardPlan,
+    tokens: int,
+    num_seqs: int,
+    heads_out: int,
+    dim_v: int,
+    device,
+) -> int:
+    """Piece slots of a chain forward whose ``backward`` reads its ``X`` and ``M``
+    (``chain_state_views``; NOTE [Piece entry states] in ``drivers.kda``), 0 unless both chain
+    the same piece table. The forward sizes and fills the saved states with its backward plan,
+    and the backward passes the plan it runs, so the backward reads the states only when it
+    recomputes the very pieces the forward saved. A length-aware plan saves none."""
+    forward = forward_plan.build(tokens, num_seqs, heads_out, dim_v, device)
+    if (
+        not forward.chain
+        or forward.length_aware
+        or (forward.pieces, forward.length_aware_sms)
+        != (backward.pieces, backward.length_aware_sms)
+    ):
+        return 0
+    return forward.piece_slots(num_seqs, heads_out)
+
+
+def chain_state_views(
+    states: torch.Tensor | None,
+    num_pieces: int,
+    heads_out: int,
+    dim_v: int,
+    dim_k: int,
+    device,
+) -> dict:
+    """``chain_buffers`` arguments placing an exact chain's piece entry states ``X`` and
+    transitions ``M`` in ``states``, the contiguous FP32 buffer a chain forward saves for a
+    backward over the same piece table (``paired_chain_slots``): at least ``2 * num_pieces``
+    rows of ``heads_out * dim_v * dim_k`` values, ``X`` first. ``M`` is ``[dim_k, dim_k]`` per
+    head, so the rows hold it only when ``dim_k == dim_v``. No arguments without ``states`` or
+    pieces: the chain then allocates its own."""
+    if states is None or not num_pieces:
+        return {}
+    if (
+        dim_k != dim_v
+        or states.device != device
+        or states.dtype != torch.float32
+        or not states.is_contiguous()
+        or states.shape[0] < 2 * num_pieces
+        or states[0].numel() != heads_out * dim_v * dim_k
+        or states.data_ptr() % 16
+    ):
+        raise ValueError(
+            f"saved chain states must be contiguous fp32 on {device} with >= {2 * num_pieces} "
+            f"rows of {heads_out} x {dim_v} x {dim_k} values (K == V)"
+        )
+    rows = states.view(states.shape[0], heads_out, dim_v, dim_k)
+    return {"state_x": rows[:num_pieces], "state_m": rows[num_pieces : 2 * num_pieces]}
+
+
+def chain_state_rows_bound(num_seqs, heads_out: int, device):
+    """Rows of the ``X`` and ``M`` a chain forward saves (``chain_state_views``) for any token
+    count of ``num_seqs`` sequences, from the sequence count alone (a symbolic size under
+    ``torch.compile``, which then does not guard on the token count): every piece table is one
+    wave of at most ``CHAIN_MAX_PIECES`` slots per sequence, and no forward chains below
+    ``CHAIN_MIN_PIECES`` slots (0 rows)."""
+    slots = _num_sm(device) // (num_seqs * heads_out)
+    chains = torch.sym_min(1, slots // CHAIN_MIN_PIECES)  # 0 or 1, without a guard
+    return 2 * num_seqs * torch.sym_min(CHAIN_MAX_PIECES, slots) * chains
+
+
 def chain_buffers(
     num_seqs: int,
     piece_slots: int,
@@ -355,12 +426,15 @@ def chain_buffers(
     *,
     backward: bool,
     summary_scheduler: bool = True,
-    entry_states: torch.Tensor | None = None,
+    state_x: torch.Tensor | None = None,
+    state_m: torch.Tensor | None = None,
+    state_h: bool = True,
 ) -> dict:
     """Piece table, work-item tables, scheduler rings and FP32 piece states of an exact chain
-    of ``piece_slots`` slots (``_ChainPlan.piece_slots``). A backward handed the forward's piece
-    ``entry_states`` reads them as ``state_x`` and builds no ``H`` (NOTE [Piece entry states]
-    in ``drivers.kda``)."""
+    of ``piece_slots`` slots (``_ChainPlan.piece_slots``). ``state_x`` and ``state_m`` place the
+    piece entry states and transitions in buffers the caller keeps: those a forward saves for its
+    backward, or the backward reading them, which then builds no ``H`` (``state_h=False``; NOTE
+    [Piece entry states] in ``drivers.kda``)."""
     table = piece_table_layout(num_seqs, piece_slots, heads_out)
     piece_table = torch.zeros(table.nbytes // 4, dtype=torch.int32, device=device)
 
@@ -378,9 +452,9 @@ def chain_buffers(
         "summary_count": words(table.summary_count, 1),
         "work_items": work_item_table(piece_slots * heads_out, device),
         "work_items_summary": work_item_table(table.item_rows, device),
-        "state_h": state() if entry_states is None else None,
-        "state_m": state(dim_k),
-        "state_x": state() if entry_states is None else entry_states,
+        "state_h": state() if state_h else None,
+        "state_m": state(dim_k) if state_m is None else state_m,
+        "state_x": state() if state_x is None else state_x,
     }
     # KDA's summary claims work from a counter; GDN's is one-shot. The prologue zeroes
     # all counters in one contiguous buffer before their respective kernels launch.

@@ -301,8 +301,9 @@ def test_entry_states_are_the_forward_states(pool, dtype, value, monkeypatch) ->
 )
 def test_entry_state_buffer_holds_one_state_per_backward_piece(batch, tokens, heads) -> None:
     """The extra memory a differentiated forward keeps for its backward: one FP32
-    ``[H, V, K]`` state per chain backward piece, and nothing when the forward chains too or
-    the backward runs uncut."""
+    ``[H, V, K]`` state per chain backward piece after an uncut forward, two (its ``X`` and
+    ``M``) per piece after a chain forward over the same pieces, and nothing when the backward
+    runs uncut."""
     from attn_gym.linear._delta_rule.warpdrive.drivers import kda
     from attn_gym.linear.kda.impl.warpdrive import entry_state_rows
     from attn_gym.linear.kda.impl.warpdrive_ops import chunk_warpdrive_packed_fwd_entry_states_op
@@ -313,14 +314,15 @@ def test_entry_state_buffer_holds_one_state_per_backward_piece(batch, tokens, he
     device = q.device
     forward = kda.ForwardPlan.build(batch * tokens, batch, heads, 128, device)
     backward = kda.BackwardPlan.build(batch * tokens, batch, heads, 128, device, with_entries=True)
-    if forward.chain or not backward.chain:
+    if not backward.chain or (forward.chain and forward.pieces != backward.pieces):
         assert rows is None
         return
     _, _, entry = chunk_warpdrive_packed_fwd_entry_states_op(
         q, k, v, gate, beta, None, cu, 0.088, True, False, False, "tf32+bf16", rows
     )
+    states_per_piece = 2 if forward.chain else 1
     assert entry.dtype == torch.float32
-    assert entry.numel() * 4 == batch * backward.pieces * heads * 128 * 128 * 4
+    assert entry.numel() == states_per_piece * batch * backward.pieces * heads * 128 * 128
 
 
 def test_two_slot_pack_only_chains_with_saved_entries(monkeypatch) -> None:
@@ -367,7 +369,8 @@ def test_compiled_entry_state_rows_hold_every_backward_piece() -> None:
 def _compile_fixture():
     """``(heads, packs, crowded)`` for the compiled graphs, each pack a list of sequence lengths:
     two whose plans pair (seeded backwards), one whose backward runs uncut and one long sequence
-    whose forward chains too; then two packs of more sequences than leave two slots each (0-row
+    whose forward and backward chain the same pieces (the backward reads the forward chain's
+    ``X`` and ``M``); then two packs of more sequences than leave two slots each (0-row
     buffers). None when no head count gives them all on this GPU."""
     from attn_gym.linear._delta_rule.warpdrive.drivers import kda, plan
 
@@ -393,9 +396,9 @@ def _compile_fixture():
 
 def test_entry_states_under_fullgraph_compile() -> None:
     """The buffer is sized from the sequence count alone, so one ``torch.compile`` graph serves
-    every token count's pairing of the plans: packs whose plans pair seed the backward, while an
-    uncut backward and a forward that chains too leave the buffer unread (a stale read would
-    move the gradients). Packs with under two slots per sequence allocate 0 rows; PyTorch's
+    every token count's pairing of the plans: an uncut forward's entry states seed the backward,
+    a chain forward's ``X`` and ``M`` replace the backward's own, and an uncut backward leaves
+    the buffer unread (a stale read would move the gradients). Packs with under two slots per sequence allocate 0 rows; PyTorch's
     contiguity metadata guards on an empty buffer, so they share a second graph. The gradients
     keep the eager bits."""
     from attn_gym.linear._delta_rule.warpdrive.drivers import kda

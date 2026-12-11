@@ -25,6 +25,7 @@ def chunk_gdn_bwd_warpdrive_packed(
     scale: float | None = None,
     split: bool = False,
     batch_invariant: bool = False,
+    entry_states: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -38,6 +39,7 @@ def chunk_gdn_bwd_warpdrive_packed(
     Few (sequence, head) tiles run as an exact piece chain when it pays. ``split`` enables
     the approximate forgetting-horizon work table instead and requires a no-state call.
     ``batch_invariant`` instead scans whole sequences regardless of the other sequences packed.
+    ``entry_states`` is the buffer the forward was given (``gdn_forward``).
     ``dgate`` is zero past ``cu_seqlens[-1]``; the other token gradients are unspecified there.
     """
     if split and (initial_state is not None or d_final_state is not None):
@@ -66,6 +68,7 @@ def chunk_gdn_bwd_warpdrive_packed(
             d_final_state=d_final_state,
             split=split,
             batch_invariant=batch_invariant,
+            entry_states=entry_states,
         )
         return (*(gradient.unsqueeze(0) for gradient in gradients), d_initial_state)
 

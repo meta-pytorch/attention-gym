@@ -829,13 +829,28 @@ under weak gates. The backward then needs only the
 pieces' transitions for its reverse state chain. On a GB300 (CUDA graphs, BF16 and FP16, 1-4
 sequences of 512-4096 tokens) the backward ran 6-43 µs faster and the forward 2-11 µs slower,
 so forward + backward took 0-9% less time; peak memory fell by the 4-9 MiB of summary states the
-backward no longer builds. Under `torch.compile` the buffer is sized from the sequence count alone,
-so the graph does not guard on the token count. It holds `min(16, num_sm // (N·H))` states per
-sequence whenever that is at least two (a chain backward is possible), even for token counts
-whose plans do not pair: 9 MiB at 1 x 8192 tokens and 16 heads, where both plans chain, on a GB300.
-Packs with fewer slots get an empty buffer, and PyTorch's tensor metadata guards on emptiness, so
-they share a second graph. The length-aware chain of larger packs never pairs this way: its
-forward chains too.
+backward no longer builds. When both plans chain the same pieces (1 x 32768 tokens and 16 heads
+takes 9 pieces on a GB300), the forward keeps its state chain's piece entry states and its
+summary's piece transitions, two FP32 `[H, V, K]` states per piece (18 MiB there), and the
+backward runs neither the summary nor the forward state chain; `chunk_gdn` does the same. The
+gradients keep their bits wherever the backward's own chain walked like the forward's. With
+5-9 sequence-heads on 152 SMs the forward walks on FMA and the backward's paired launch walked
+on tensor cores; there the gradients now follow the forward's states (at 1 x 8192 tokens and 8
+heads, 8 of 8.4M dgate values moved, by 8e-11 relative). On a GB300 (CUDA graphs, BF16) a
+train step took 12.6% less time for KDA and 9% less for GDN at 1 x 32768 and 1 x 65536 tokens
+with 16 heads. Under `torch.compile` the buffer is sized from the sequence count alone, so the
+graph does not guard on the token count. It holds `min(16, num_sm // (N·H))` states per sequence
+whenever that is at least two (a chain backward is possible), and twice as many more when it is
+at least three (a chain forward is possible), even for token counts whose plans do not pair: 27
+MiB at 1 x 8192 tokens and 16 heads on a GB300, of which the chained plans use 18. Packs with
+fewer slots get an empty buffer, and PyTorch's tensor metadata guards on emptiness, so they share
+a second graph. `chunk_gdn` hands its backward only a chain forward's states: under `torch.compile`
+a differentiated call allocates `2 * N * min(16, num_sm // (N·H))` FP32 states whenever that
+slot budget is at least three, even for token counts that do not chain (18 MiB at 1 x 2048
+tokens and 16 heads on a GB300), and packs with `N·H > num_sm / 3` get an empty buffer and their
+own graph. The
+length-aware chain of larger packs hands its backward neither: its forward chains too, and it
+saves no chain states.
 
 ² Triton uses 64-token chunks and its own factorization. It builds diagonal inverse blocks in
 FP32 and stores the assembled inverse and attention scores in the Q/K/V kernel dtype. Its

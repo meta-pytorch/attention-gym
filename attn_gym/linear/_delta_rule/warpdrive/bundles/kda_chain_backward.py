@@ -27,9 +27,10 @@
 """One compiled launch for the KDA chain backward at ``--opt-level 2``, the level of every KDA
 module: the chain tables (``piece_chain``), the fused H and M summary (``kda_summary``), the G
 summary (``kda_bprop_summary``), the forward and reverse state chains in one launch, the seeded
-series recompute (``kda_recompute``) and the bprop (``kda_bprop``). A ``seeded`` launch takes
-the pieces' entry states from the forward (``state_x``), so its summary computes only M and
-only the reverse chain runs."""
+series recompute (``kda_recompute``) and the bprop (``kda_bprop``). A launch given the forward's
+piece states (``forward_states``) runs only the reverse chain: with an uncut forward's entry
+states its summary computes only M, and with a chain forward's ``X`` and ``M`` no summary
+runs."""
 
 from functools import partial
 
@@ -48,6 +49,8 @@ from ..contract import floating_tensor_dtype, get_dtype, offsets_dtype, op_dtype
 from ..kda_common import OperandDtypes, operand_dtypes
 from .tvm_ffi import make_dynamic_signature_tensor, tma_slots_signature, work_items_signature
 
+FORWARD_STATES = (None, "entries", "chain")
+
 
 @cute.jit
 def chain_backward_host(
@@ -59,7 +62,7 @@ def chain_backward_host(
     dim_k: cutlass.Constexpr[int],
     chain_rows: cutlass.Constexpr[int],
     num_sm: cutlass.Constexpr[int],
-    seeded: cutlass.Constexpr[bool],
+    forward_states: cutlass.Constexpr,
     length_aware_sms: cutlass.Constexpr[int],
     piece_slots: cutlass.Int32,
     heads_out: cutlass.Int32,
@@ -119,19 +122,20 @@ def chain_backward_host(
         tail_rows=dgate,
         length_aware_sms=length_aware_sms,
     )
-    summary_op.launch(
-        k,
-        v,
-        gate,
-        beta,
-        state_h,
-        state_m,
-        work_items_summary,
-        summary_count,
-        scheduler_summary,
-        tma_slots,
-        stream,
-    )
+    if cutlass.const_expr(forward_states != "chain"):
+        summary_op.launch(
+            k,
+            v,
+            gate,
+            beta,
+            state_h,
+            state_m,
+            work_items_summary,
+            summary_count,
+            scheduler_summary,
+            tma_slots,
+            stream,
+        )
     bwd_summary_op.launch(
         q,
         k,
@@ -146,7 +150,7 @@ def chain_backward_host(
         scale,
         stream,
     )
-    if cutlass.const_expr(seeded):
+    if cutlass.const_expr(forward_states is not None):
         # The reverse half of the paired launch below, with the same blocks and bits.
         piece_chain.launch_state_chain(
             dim_v,
@@ -234,24 +238,31 @@ def _compile_chain_backward(
     use_int64_offsets: bool,
     precision: OperandDtypes,
     fastmath: bool = True,
-    seeded: bool = False,
+    forward_states: str | None = None,
     length_aware_sms: int = 0,
 ):
     """Compile the chain backward host with symbolic extents, int64 outer strides and a contiguous
     last mode. ``use_int64_offsets`` widens the strided tensors' extents. Use the forward's dtypes
-    for piece summaries, checkpoint recomputation and gradient kernels. ``seeded`` reads the
-    pieces' entry states from ``state_x`` (the forward's, NOTE [Entry state layout] in
-    ``kda_prefill``) instead of chaining them. A nonzero ``length_aware_sms`` builds the
-    length-aware piece table (NOTE [Length-aware pieces] in ``piece_chain``)."""
+    for piece summaries, checkpoint recomputation and gradient kernels. ``forward_states`` names
+    the forward's piece states the launch reads instead of chaining them (NOTE [Piece entry
+    states] in ``drivers.kda``): ``"entries"``, an uncut forward's entry states in ``state_x``
+    (NOTE [Entry state layout] in ``kda_prefill``), or ``"chain"``, a chain forward's ``X`` and
+    ``M`` in ``state_x`` and ``state_m``. A nonzero ``length_aware_sms`` builds the length-aware
+    piece table (NOTE [Length-aware pieces] in ``piece_chain``)."""
+    if forward_states not in FORWARD_STATES:
+        raise ValueError(f"forward_states must be one of {FORWARD_STATES}, got {forward_states!r}")
+    entries = forward_states == "entries"
     io, gate_name = op_dtype_name(io_dtype), op_dtype_name(gate_dtype)
-    summary_op = kda_summary.KdaSummary(
-        io, gate_name, d_k, d_v, num_sm, fastmath, precision=precision, transition_only=seeded
-    )
+    summary_op = None
+    if forward_states != "chain":
+        summary_op = kda_summary.KdaSummary(
+            io, gate_name, d_k, d_v, num_sm, fastmath, precision=precision, transition_only=entries
+        )
     bwd_summary_op = kda_bprop_summary.bundle_hook(
         io_dtype, gate_dtype, d_k, d_o, fastmath=fastmath, precision=precision
     )
     series_op = kda_recompute.KdaRecompute(
-        io, gate_name, d_k, d_v, True, num_sm, fastmath, precision=precision, entry_states=seeded
+        io, gate_name, d_k, d_v, True, num_sm, fastmath, precision=precision, entry_states=entries
     )
     bprop_op = kda_bprop.KdaBprop(
         io, gate_name, d_k, d_v, True, True, has_dstate0, num_sm, fastmath, precision=precision
@@ -274,7 +285,7 @@ def _compile_chain_backward(
         + "_".join(str(int(flag)) for flag in static)
         + f"_{dtype_names}"
         + ("" if fastmath else "_nofm")
-        + ("_seeded" if seeded else "")
+        + (f"_{forward_states}" if forward_states else "")
         + (f"_la{length_aware_sms}" if length_aware_sms else "")
     )
     tensor = partial(make_dynamic_signature_tensor, use_int64_offsets=use_int64_offsets)
@@ -292,7 +303,7 @@ def _compile_chain_backward(
         d_k,
         chain_rows,
         num_sm,
-        seeded,
+        forward_states,
         length_aware_sms,
         *(cutlass.Int32(0) for _ in range(3)),
         cutlass.Float32(0),
@@ -312,9 +323,9 @@ def _compile_chain_backward(
         *(tensor(io_dtype, 3) for _ in range(3)),  # dq, dk, dv
         tensor(gate_dtype, 3),  # dgate
         tensor(beta_dtype, 2, assumed_align=4),  # dbeta
-        None if seeded else state(),  # state_h
+        None if forward_states else state(),  # state_h
         state(),  # state_m
-        tensor(cutlass.Float32, 5 if seeded else 4),  # state_x
+        tensor(cutlass.Float32, 5 if entries else 4),  # state_x
         tensor(seed_dtype, 4, assumed_align=4),
         state(),  # state_g
         state(),  # state_dx_end
@@ -366,22 +377,23 @@ def build_chain_backward(
     num_sm,
     intra_chunk_dtypes,
     fastmath=True,
-    seeded=False,
+    forward_states=None,
     length_aware_sms=0,
 ):
     """Compile (persisted per static config) the chain backward launch over the buffers of one
     plan; ``piece_slots``, ``heads_out`` and ``num_seqs`` are launch arguments. ``fastmath=False``
     selects the non-flushing gate exponentials. Pass the forward's ``intra_chunk_dtypes``.
-    ``seeded``: ``state_x`` holds the forward's piece entry states. ``length_aware_sms``: the
-    piece rule (NOTE [Length-aware pieces] in ``piece_chain``)."""
+    ``forward_states`` names the forward's piece states the buffers hold
+    (``_compile_chain_backward``). ``length_aware_sms``: the piece rule (NOTE [Length-aware
+    pieces] in ``piece_chain``)."""
     if b_t != B_T:
         raise ValueError(
             "the warpdrive KDA chain backward serves 16-token chunks of natural-log gates"
         )
-    if (state_h is None) != bool(seeded) or state_m.dtype != state_x.dtype:
-        raise ValueError("the piece states are fp32, without H when seeded")
-    if seeded and seed is not None:
-        raise ValueError("a seeded chain backward reads its entry states, not the seed")
+    if (state_h is None) != bool(forward_states) or state_m.dtype != state_x.dtype:
+        raise ValueError("the piece states are fp32, without H when read from the forward")
+    if forward_states and seed is not None:
+        raise ValueError("a chain backward reading the forward's piece states takes no seed")
     tensors = (
         q,
         k,
@@ -432,7 +444,7 @@ def build_chain_backward(
         requires_int64_abi(*tensors),
         operand_dtypes(TORCH_NAMES[q.dtype], intra_chunk_dtypes),
         bool(fastmath),
-        bool(seeded),
+        forward_states,
         int(length_aware_sms),
     )
 
@@ -463,7 +475,8 @@ def run_chain_backward(
     num_seqs: int,
     scale: float,
 ) -> None:
-    """Replay the chain backward's six launches on the current Torch stream."""
+    """Replay the chain backward's launches (six, five with a chain forward's states) on the
+    current Torch stream."""
     compiled(
         piece_slots,
         heads_out,

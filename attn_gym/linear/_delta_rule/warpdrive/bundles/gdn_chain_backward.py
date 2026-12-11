@@ -35,7 +35,9 @@ series recompute moves ahead of the G summary (it depends only on the forward ch
 addresses every piece through ``ragged`` descriptors (one per tensor; sequences ending in
 the first box get per-item slots). A buffer two kernels read through
 different placeholder types is passed twice, once per type (H, M and X: the summary's and
-recompute's mode-3 compact views against the state chain's device views)."""
+recompute's mode-3 compact views against the state chain's device views). Given a chain
+forward's piece entry states ``X`` and transitions ``M`` (``forward_states``), the head runs
+neither the summary nor the forward state chain, and builds no H."""
 
 from functools import partial
 
@@ -80,6 +82,7 @@ def chain_backward_head_host(
     dim_k: cutlass.Constexpr[int],
     chain_rows: cutlass.Constexpr[int],
     length_aware_sms: cutlass.Constexpr[int],
+    forward_states: cutlass.Constexpr[bool],
     piece_slots: cutlass.Int32,
     heads_out: cutlass.Int32,
     num_seqs: cutlass.Int32,
@@ -101,9 +104,9 @@ def chain_backward_head_host(
     tinv_row_count: cute.Tensor,
     checkpoints: cute.Tensor,
     tinv: cute.Tensor,
-    state_h_summary: cute.Tensor,
+    state_h_summary: cute.Tensor | None,
     state_m_main: cute.Tensor,
-    state_h_chain: cute.Tensor,
+    state_h_chain: cute.Tensor | None,
     state_m_chain: cute.Tensor,
     state_x_chain: cute.Tensor,
     seed: cute.Tensor | None,
@@ -147,33 +150,34 @@ def chain_backward_head_host(
         stream,
         emit_row_table=False,
     )
-    summary_cfg.launch(
-        k,
-        v,
-        gate,
-        tinv,
-        state_h_summary,
-        state_m_main,
-        work_items_summary,
-        summary_count,
-        tma_slots,
-        stream,
-    )
-    piece_chain.launch_state_chain(
-        dim_v,
-        dim_k,
-        chain_rows,
-        False,
-        heads_out,
-        num_seqs,
-        state_h_chain,
-        state_m_chain,
-        state_x_chain,
-        seed,
-        main_rows,
-        None,
-        stream,
-    )
+    if cutlass.const_expr(not forward_states):
+        summary_cfg.launch(
+            k,
+            v,
+            gate,
+            tinv,
+            state_h_summary,
+            state_m_main,
+            work_items_summary,
+            summary_count,
+            tma_slots,
+            stream,
+        )
+        piece_chain.launch_state_chain(
+            dim_v,
+            dim_k,
+            chain_rows,
+            False,
+            heads_out,
+            num_seqs,
+            state_h_chain,
+            state_m_chain,
+            state_x_chain,
+            seed,
+            main_rows,
+            None,
+            stream,
+        )
     series_op, series_sms = series_cfg
     series_op.launch(
         k,
@@ -310,7 +314,9 @@ def _compile_chain_backward_head(
 ):
     """Compile the chain-backward head over the upstream dynamic-layout tensor ABI; a nonzero
     ``length_aware_sms`` builds the length-aware piece table (NOTE [Length-aware pieces] in
-    ``piece_chain``)."""
+    ``piece_chain``). Without an H (``h_dtype`` None), ``X`` and ``M`` hold a chain forward's
+    piece states."""
+    forward_states = h_dtype is None
     tensor = partial(make_dynamic_signature_tensor, use_int64_offsets=use_int64_offsets)
     counter = partial(tensor, cutlass.Int32, 1, assumed_align=4)
     extent = cute.sym_int64 if use_int64_offsets else cute.sym_int
@@ -327,12 +333,13 @@ def _compile_chain_backward_head(
     return compile_tvm_ffi(
         chain_backward_head_host,
         gdn_tinv.bundle_hook(io_dtype, d_k, num_sm),
-        gdn_summary.bundle_hook(io_dtype, h_dtype, d_k, d_v),
+        None if forward_states else gdn_summary.bundle_hook(io_dtype, h_dtype, d_k, d_v),
         gdn_recompute.bundle_hook(io_dtype, d_k, d_v, True, num_sm),
         d_v,
         d_k,
         chain_rows,
         length_aware_sms,
+        forward_states,
         *(cutlass.Int32(0) for _ in range(3)),
         tensor(io_dtype, 3),  # k
         tensor(io_dtype, 3),  # v
@@ -352,16 +359,23 @@ def _compile_chain_backward_head(
         counter(),  # tinv_row_count
         tensor(io_dtype, 4),  # checkpoints
         tensor(io_dtype, 4, assumed_align=128),  # tinv
-        series_state(h_dtype),
+        None if forward_states else series_state(h_dtype),
         series_state(m_dtype),
-        *(tensor(cutlass.Float32, 4) for _ in range(3)),  # H, M, X state-chain views
+        None if forward_states else tensor(cutlass.Float32, 4),  # H state-chain view
+        *(tensor(cutlass.Float32, 4) for _ in range(2)),  # M, X state-chain views
         tensor(seed_dtype, 4, assumed_align=4),
         series_state(x_dtype),
         tma_slots_signature(extent()),
         tensor(cutlass.Float32, 2),  # dgate
         name=_name(
-            "head", d_v, d_k, chain_rows, use_int64_offsets, io_dtype, h_dtype, m_dtype, x_dtype
+            "head",
+            d_v,
+            d_k,
+            chain_rows,
+            use_int64_offsets,
+            *(dtype for dtype in (io_dtype, h_dtype, m_dtype, x_dtype) if dtype is not None),
         )
+        + ("_forward_states" if forward_states else "")
         + (f"_la{length_aware_sms}" if length_aware_sms else ""),
         opt_level=2,
     )
@@ -553,7 +567,11 @@ def _validate_launch(
             compact=True,
             min_rows=piece_slots * heads_out,
         )
+    if state_h is None and seed is not None:
+        raise ValueError("a chain backward reading the forward's piece states takes no seed")
     for name, tensor in states.items():
+        if tensor is None and name == "state_h":
+            continue  # the forward's X and M replace the summary
         width = dim_k if name == "state_m" else dim_v
         validate_tensor(
             name,

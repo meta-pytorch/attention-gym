@@ -9,11 +9,12 @@ from torch import Tensor
 
 from attn_gym.linear._delta_rule.span import pack_dense_batch
 from attn_gym.linear._delta_rule.state_checkpoints import state_checkpoint_op_args
-from attn_gym.linear._delta_rule.validation import require_inference_only
+from attn_gym.linear._delta_rule.validation import require_inference_only, tracks_grad
 from attn_gym.linear._delta_rule.wd_support import HEAD_DIMS, IO_DTYPE_NAMES
 from attn_gym.linear.gdn.impl.warpdrive_ops import (
     chunk_gdn_warpdrive_packed_bwd_op,
     chunk_gdn_warpdrive_packed_bwd_with_state_op,
+    chunk_gdn_warpdrive_packed_fwd_entry_states_op,
     chunk_gdn_warpdrive_packed_fwd_op,
     chunk_gdn_warpdrive_packed_fwd_paged_op,
     chunk_gdn_warpdrive_packed_fwd_with_initial_state_op,
@@ -45,16 +46,33 @@ def packed_backward(
     scale: float,
     batch_invariant: bool,
     split: bool = False,
+    entry_states: Tensor | None = None,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor | None]:
-    """Return the five token gradients and the optional entry-state gradient."""
+    """Return the five token gradients and the optional entry-state gradient. ``entry_states``
+    holds the piece states the forward saved (``entry_state_rows``)."""
     if initial_state is None:
         grads = chunk_gdn_warpdrive_packed_bwd_op(
-            *operands, cu_seqlens, split, scale, batch_invariant, d_final_state
+            *operands, cu_seqlens, split, scale, batch_invariant, d_final_state, entry_states
         )
         return (*grads, None)
     return chunk_gdn_warpdrive_packed_bwd_with_state_op(
-        *operands, initial_state, d_final_state, cu_seqlens, scale, batch_invariant
+        *operands, initial_state, d_final_state, cu_seqlens, scale, batch_invariant, entry_states
     )
+
+
+def entry_state_rows(gate: Tensor, value: Tensor, cu_seqlens: Tensor):
+    """Rows of the FP32 piece states a chain forward hands a chain backward over the same pieces,
+    for this packed ``[1, T, H]`` gate; None when no such pair of plans runs. Under
+    ``torch.compile`` the rows hold any token count's (``chain_state_rows_bound``), so the graph
+    does not guard on it."""
+    from attn_gym.linear._delta_rule.warpdrive.drivers import gdn as driver
+    from attn_gym.linear._delta_rule.warpdrive.drivers.plan import chain_state_rows_bound
+
+    num_seqs, heads = cu_seqlens.shape[0] - 1, gate.shape[2]
+    if torch.compiler.is_compiling():
+        return chain_state_rows_bound(num_seqs, heads, gate.device)
+    rows = driver.chain_state_rows(gate.shape[1], num_seqs, heads, value.shape[-1], gate.device)
+    return rows or None
 
 
 class ChunkGdnWarpdrivePacked(torch.autograd.Function):
@@ -62,7 +80,10 @@ class ChunkGdnWarpdrivePacked(torch.autograd.Function):
 
     Forward and backward normally choose their own plans from the packed shape. When forward
     sets ``batch_invariant``, both run unchained. An absent initial state is an implicit zero,
-    independent of whether the caller requests or differentiates the final state.
+    independent of whether the caller requests or differentiates the final state. When autograd
+    records the call (``differentiated``) and both plans chain the same pieces, the forward saves
+    its piece entry states and transitions, and the backward reads them instead of rebuilding
+    them (NOTE [Piece entry states] in the warpdrive KDA driver).
     """
 
     @staticmethod
@@ -80,11 +101,28 @@ class ChunkGdnWarpdrivePacked(torch.autograd.Function):
         split_backward: bool,
         split_forward: bool,
         batch_invariant: bool,
+        differentiated: bool,
     ) -> Tensor | tuple[Tensor, Tensor]:
         ctx.scale = scale
         ctx.split_backward = split_backward
         ctx.batch_invariant = batch_invariant
-        if output_final_state:
+        entry_states = entry_rows = None
+        if differentiated and not (split_forward or split_backward or batch_invariant):
+            entry_rows = entry_state_rows(gate, value, cu_seqlens)
+        if entry_rows is not None:
+            output, final_state, entry_states = chunk_gdn_warpdrive_packed_fwd_entry_states_op(
+                q,
+                k,
+                value,
+                gate,
+                beta,
+                initial_state,
+                cu_seqlens,
+                scale,
+                output_final_state,
+                entry_rows,
+            )
+        elif output_final_state:
             output, final_state = chunk_gdn_warpdrive_packed_fwd_with_state_op(
                 q, k, value, gate, beta, initial_state, cu_seqlens, scale, batch_invariant
             )
@@ -96,7 +134,7 @@ class ChunkGdnWarpdrivePacked(torch.autograd.Function):
             output = chunk_gdn_warpdrive_packed_fwd_with_initial_state_op(
                 q, k, value, gate, beta, initial_state, cu_seqlens, scale, batch_invariant
             )
-        ctx.save_for_backward(q, k, value, gate, beta, initial_state, cu_seqlens)
+        ctx.save_for_backward(q, k, value, gate, beta, initial_state, cu_seqlens, entry_states)
         ctx.set_materialize_grads(False)
         if output_final_state:
             return output, final_state
@@ -109,7 +147,7 @@ class ChunkGdnWarpdrivePacked(torch.autograd.Function):
         d_output: Tensor | None,
         d_final_state: Tensor | None = None,
     ) -> tuple[Tensor | None, ...]:
-        q, k, value, gate, beta, initial_state, cu_seqlens = ctx.saved_tensors
+        q, k, value, gate, beta, initial_state, cu_seqlens, entry_states = ctx.saved_tensors
         if d_output is None:
             d_output = torch.zeros_like(value)
         gradients = packed_backward(
@@ -120,8 +158,9 @@ class ChunkGdnWarpdrivePacked(torch.autograd.Function):
             scale=ctx.scale,
             batch_invariant=ctx.batch_invariant,
             split=ctx.split_backward,
+            entry_states=entry_states,
         )
-        return *gradients, *(None,) * 6
+        return *gradients, *(None,) * 7
 
 
 def chunk_forward(
@@ -152,6 +191,7 @@ def chunk_forward(
         validate_warpdrive_available(q)
     validate_warpdrive_constraints(q, k, value)
 
+    differentiated = tracks_grad((q, k, value, gate, beta, initial_state))
     batch = q.shape[0]
     output_shape = value.shape
     if cu_seqlens is None:
@@ -172,6 +212,7 @@ def chunk_forward(
         split_backward,
         split_forward,
         batch_invariant,
+        differentiated,
     )
     if output_final_state:
         output, final_state = result
