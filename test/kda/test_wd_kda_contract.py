@@ -118,7 +118,7 @@ def test_kda_chain_forward_rejects_invalid_plan_buffers(monkeypatch, invalid):
     build = kda.build_chain_forward
 
     def corrupt(**kwargs):
-        assert kwargs["pieces"] > 1
+        assert kwargs["piece_slots"] > 1
         if invalid == "chain_rows":
             kwargs["chain_rows"] = 3
         elif invalid == "state_rows":

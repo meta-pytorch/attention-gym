@@ -46,6 +46,14 @@ CHAIN_COST_BWD = {
 }
 
 
+# NOTE [Length-aware chain plan] in plan.py; off. Its chain forward runs T^-1 as its own pass
+# and launches the summary and state chain even when no sequence splits, so on GB200 (148 SMs,
+# H16, D=128, BF16; CUDA-graph train steps from benchmarks/chunk_delta.py, 2026-12-11)
+# balanced 8-sequence packs trained 8-24% slower than uncut at 1024-8192 tokens per sequence,
+# while skewed 32768-token packs ran 0.3-0.6x. GB300 is unmeasured.
+LENGTH_AWARE_MIN_MEAN_TOKENS = None
+
+
 def _work_count(device) -> torch.Tensor:
     """The uncut/split work-item count cell the prologue fills.
 
@@ -64,6 +72,7 @@ class ForwardPlan(_ForwardPlan):
             device,
             b_t=B_T,
             chain_cost=CHAIN_COST_FWD[dim_v],
+            length_aware_tokens=LENGTH_AWARE_MIN_MEAN_TOKENS,
         )
 
 
@@ -139,10 +148,10 @@ def gdn_forward(
             final_state = torch.zeros(shape, dtype=torch.float32, device=device)
     slots = tma_slots(tensors=4, b_t=B_T, keys=heads_out * plan.tiles_per_head, device=device)
     if plan.chain:
-        num_pieces = num_seqs * plan.pieces
+        piece_slots = plan.piece_slots(num_seqs, heads_out)
         chain = chain_buffers(
             num_seqs,
-            plan.pieces,
+            piece_slots,
             heads_out,
             dim_v,
             dim_k,
@@ -150,7 +159,7 @@ def gdn_forward(
             backward=False,
             summary_scheduler=False,
         )
-        chain.update(_tinv_buffers(tokens, num_pieces, heads_out, q.dtype, device))
+        chain.update(_tinv_buffers(tokens, piece_slots, heads_out, q.dtype, device))
         # The builders cache compiled launches by their static configuration; everything
         # shape-dependent is recomputed per call.
         launch = build_chain_forward(
@@ -169,6 +178,7 @@ def gdn_forward(
             b_t=B_T,
             chain_rows=chain_rows_per_cta(dim_v, dim_k, num_seqs, heads_out, plan.num_sm),
             num_sm=plan.num_sm,
+            length_aware_sms=plan.length_aware_sms,
         )
         run_chain_forward(
             launch,
@@ -183,7 +193,7 @@ def gdn_forward(
             initial_state,
             final_state,
             slots,
-            pieces=plan.pieces,
+            piece_slots=piece_slots,
             heads_out=heads_out,
             num_seqs=num_seqs,
             scale=scale,
@@ -266,6 +276,7 @@ class BackwardPlan(_BackwardPlan):
             device,
             b_t=B_T,
             chain_cost=CHAIN_COST_BWD[dim_v],
+            length_aware_tokens=LENGTH_AWARE_MIN_MEAN_TOKENS,
         )
 
 
@@ -308,7 +319,7 @@ def gdn_backward(
         plan = BackwardPlan.build(tokens, num_seqs, heads_out, dim_v, device)
     if split:
         plan = replace(plan, pieces=0)
-    num_pieces = num_seqs * plan.pieces if plan.chain else num_seqs
+    num_pieces = plan.piece_slots(num_seqs, heads_out) if plan.chain else num_seqs
 
     def empty(*shape, dtype=torch.int32):
         return torch.empty(shape, dtype=dtype, device=device)
@@ -335,7 +346,7 @@ def gdn_backward(
     if plan.chain:
         chain = chain_buffers(
             num_seqs,
-            plan.pieces,
+            num_pieces,
             heads_out,
             dim_v,
             dim_k,
@@ -365,12 +376,13 @@ def gdn_backward(
             seed=initial_state,
             dseed=d_final_state,
             dstate0=d_initial_state,
-            pieces=plan.pieces,
+            piece_slots=num_pieces,
             heads_out=heads_out,
             num_seqs=num_seqs,
             b_t=B_T,
             chain_rows=chain_rows_per_cta(dim_v, dim_k, num_seqs, heads_out, plan.num_sm),
             num_sm=plan.num_sm,
+            length_aware_sms=plan.length_aware_sms,
         )
         run_chain_backward(
             launch,
@@ -394,7 +406,7 @@ def gdn_backward(
             d_final_state,
             d_initial_state,
             slots,
-            pieces=plan.pieces,
+            piece_slots=num_pieces,
             heads_out=heads_out,
             num_seqs=num_seqs,
             scale=scale,

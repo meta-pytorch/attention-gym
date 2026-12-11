@@ -56,7 +56,8 @@ def chain_forward_host(
     dim_v: cutlass.Constexpr[int],
     dim_k: cutlass.Constexpr[int],
     chain_rows: cutlass.Constexpr[int],
-    pieces: cutlass.Int32,
+    length_aware_sms: cutlass.Constexpr[int],
+    piece_slots: cutlass.Int32,
     heads_out: cutlass.Int32,
     num_seqs: cutlass.Int32,
     scale: cutlass.Float32,
@@ -92,7 +93,7 @@ def chain_forward_host(
 ) -> None:
     piece_chain.launch_chain_tables(
         B_T,
-        pieces,
+        piece_slots,
         heads_out,
         cutlass.Int32(gate.shape[0]),
         cu_seqlens,
@@ -108,6 +109,7 @@ def chain_forward_host(
         rows=tinv_rows,
         row_count=tinv_row_count,
         rows_b_t=B_T,
+        length_aware_sms=length_aware_sms,
     )
     tinv_op, tinv_sms = tinv_cfg
     tinv_op.launch(
@@ -186,9 +188,11 @@ def _compile_chain_forward(
     d_v,
     chain_rows,
     use_int64_offsets,
+    length_aware_sms=0,
 ):
     """Compile the chain forward launch for one static configuration (dtypes, heads-independent
-    state presence, dims, chain rows, device target); every extent is symbolic.
+    state presence, dims, chain rows, device target, piece rule: NOTE [Length-aware pieces] in
+    ``piece_chain``); every extent is symbolic.
     ``use_int64_offsets`` widens the extents for tensors past the int32 ABI (strides are always
     int64, as upstream traced them)."""
     extent = cute.sym_int64 if use_int64_offsets else cute.sym_int
@@ -220,6 +224,7 @@ def _compile_chain_forward(
     dtypes = (io_dtype, state_dtype, final_dtype, gate_dtype, beta_dtype, seed_dtype)
     name = "gdn_chain_forward_" + "_".join(str(int(flag)) for flag in flags)
     name += "_" + "_".join("none" if dtype is None else dtype.__name__.lower() for dtype in dtypes)
+    name += f"_la{length_aware_sms}" if length_aware_sms else ""
     return compile_tvm_ffi(
         chain_forward_host,
         tinv_cfg,
@@ -228,6 +233,7 @@ def _compile_chain_forward(
         d_v,
         d_k,
         chain_rows,
+        length_aware_sms,
         *(cutlass.Int32(0) for _ in range(3)),
         cutlass.Float32(0),
         *(tensor(io_dtype, 3) for _ in range(3)),  # q, k, v
@@ -276,10 +282,11 @@ def build_chain_forward(
     b_t,
     chain_rows,
     num_sm,
+    length_aware_sms=0,
 ):
     """Return the compiled chain forward launch over the buffers of one plan: compiled (and
     persisted) once per static configuration (dtypes, dims, seed and final-state presence,
-    chain rows, device)."""
+    chain rows, device, piece rule)."""
     if b_t != B_T:
         raise ValueError(f"the GDN chain runs b_t={B_T} chunks, got {b_t}")
     if state_h.dtype != state_x.dtype or state_h.dtype != state_m.dtype:
@@ -311,6 +318,7 @@ def build_chain_forward(
         int(v.shape[2]),
         int(chain_rows),
         use_int64_offsets,
+        int(length_aware_sms),
     )
 
 
@@ -328,7 +336,7 @@ def run_chain_forward(
     final_state,
     tma_slots,
     *,
-    pieces: int,
+    piece_slots: int,
     heads_out: int,
     num_seqs: int,
     scale: float,
@@ -336,7 +344,7 @@ def run_chain_forward(
     """Replay the five chain-forward launches in one call on the current stream."""
     state_h, state_m, state_x = chain["state_h"], chain["state_m"], chain["state_x"]
     compiled(
-        pieces,
+        piece_slots,
         heads_out,
         num_seqs,
         scale,

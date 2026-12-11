@@ -18,9 +18,10 @@
 """Exact piece chain of the warpdrive GDN/KDA kernels: the piece rule, the piece table and its work
 tables, and the fp32 state chain that seeds every piece with its exact incoming state.
 
-When ``B * HO`` leaves SMs idle the batch is cut into one wave of ``num_seqs * pieces`` slots
-that run as independent sequences, every slot spanning the same number of chunks, so a sequence
-fills slots in proportion to its length. Their summaries ``H_j`` (state from a zero seed) and
+When ``B * HO`` leaves SMs idle the batch is cut into one wave of ``piece_slots = num_seqs *
+pieces`` slots that run as independent sequences, every slot spanning the same number of
+chunks, so a sequence fills slots in proportion to its length (NOTE [Length-aware pieces] cuts
+only the long sequences of larger packs). Their summaries ``H_j`` (state from a zero seed) and
 ``M_j`` (transition, stored domain ``M_buf = M^T``) chain in fp32::
 
     X_{j+1} = X_j @ M_j + H_j                       (forward)
@@ -31,14 +32,14 @@ runs its two chains, which share ``M``, in one launch. The split context-paralle
 the chain to compose each sequence's piece maps ``[H_j; M_j]`` into one ``[B; A]`` (a map chain
 with a ``final`` state, :func:`launch_state_chain`).
 
-Layouts, fp32: ``H``, ``X`` ``[num_seqs * pieces, HO, V, K]``, ``M`` ``[num_seqs * pieces, HO,
-K, K]`` (contiguous), ``seed`` ``[num_seqs, HO, V, K]`` (fp32 or bf16). Slots are flat in
-sequence order: sequence ``b`` owns slots ``main_rows[b] // HO .. main_rows[b + 1] // HO``.
+Layouts, fp32: ``H``, ``X`` ``[piece_slots, HO, V, K]``, ``M`` ``[piece_slots, HO, K, K]``
+(contiguous), ``seed`` ``[num_seqs, HO, V, K]`` (fp32 or bf16). Slots are flat in sequence order:
+sequence ``b`` owns slots ``main_rows[b] // HO .. main_rows[b + 1] // HO``.
 
 Piece table (``piece_table_layout``): ``main_rows`` / ``summary_rows`` int32 ``[num_seqs + 1]``
 (each sequence's first row in the main and summary work tables; entry ``num_seqs`` is the
-table's row count) and ``cu_pieces`` int32 ``[num_seqs * pieces + 1]`` in real tokens, the flat
-slot starts followed by the batch end, padded with the batch end to the full wave. The main
+table's row count) and ``cu_pieces`` int32 ``[piece_slots + 1]`` in real tokens, the flat slot
+starts followed by the batch end, padded with the batch end to the table's capacity. The main
 table has one row per filled slot and head (slot 0 of an empty sequence included), the summary
 table one per filled slot of the sequences with two or more; the rows of a sequence's last
 filled slot carry ``final_dst`` and those of its first ``dstate_dst``.
@@ -142,14 +143,22 @@ class PieceTableLayout(NamedTuple):
     nbytes: int
 
 
-def piece_table_layout(num_seqs: int, pieces: int, heads_out: int) -> PieceTableLayout:
+def min_piece_slots(num_seqs: int, heads_out: int, length_aware_sms: int = 0) -> int:
+    """Slots a piece table needs: one per sequence, and with a nonzero ``length_aware_sms`` the
+    per-head SM budget too (NOTE [Length-aware pieces]). The shared-wave rule fits any wave of
+    at least one slot per sequence."""
+    budget = max(1, length_aware_sms // heads_out) if length_aware_sms else 0
+    return max(1, num_seqs) + budget
+
+
+def piece_table_layout(num_seqs: int, piece_slots: int, heads_out: int) -> PieceTableLayout:
     """``main_rows`` / ``summary_rows`` int32 ``[num_seqs + 1]`` (entry ``num_seqs`` is the
-    ``main_count`` / ``summary_count`` cell) and ``cu_pieces`` int32 ``[num_seqs * pieces +
-    1]``, each 16-byte aligned; 256-byte aligned total."""
+    ``main_count`` / ``summary_count`` cell) and ``cu_pieces`` int32 ``[piece_slots + 1]``,
+    each 16-byte aligned; 256-byte aligned total."""
     num_seqs = int(num_seqs)
     rows_bytes = ceil_div(4 * (num_seqs + 1), 16) * 16
     cu_pieces = 2 * rows_bytes
-    cu_bytes = ceil_div(4 * (num_seqs * int(pieces) + 1), 16) * 16
+    cu_bytes = ceil_div(4 * (int(piece_slots) + 1), 16) * 16
     nbytes = ceil_div(cu_pieces + cu_bytes, PIECE_TABLE_ALIGN) * PIECE_TABLE_ALIGN
     return PieceTableLayout(
         0,
@@ -157,7 +166,7 @@ def piece_table_layout(num_seqs: int, pieces: int, heads_out: int) -> PieceTable
         cu_pieces,
         4 * num_seqs,
         rows_bytes + 4 * num_seqs,
-        num_seqs * int(pieces) * int(heads_out),
+        int(piece_slots) * int(heads_out),
         nbytes,
     )
 
@@ -191,21 +200,29 @@ def chunks_per_slot(total_chunks, slots):
 
 
 @cute.jit
-def piece_count(b_t: cutlass.Constexpr[int], length, span_chunks):
-    """Slots a sequence of ``length`` tokens takes: ``ceil(chunks / span_chunks)``, at least
+def piece_count(
+    b_t: cutlass.Constexpr[int], length, span_chunks, length_aware: cutlass.Constexpr[bool] = False
+):
+    """Slots a sequence of ``length`` tokens takes: ``ceil(chunks / span_chunks)``, or with
+    ``length_aware`` ``floor(chunks / span_chunks)`` (NOTE [Length-aware pieces]), at least
     one."""
     chunks = (length + Int32(b_t - 1)) // Int32(b_t)
-    count = (chunks + span_chunks - Int32(1)) // span_chunks
+    if cutlass.const_expr(length_aware):
+        count = chunks // span_chunks
+    else:
+        count = (chunks + span_chunks - Int32(1)) // span_chunks
     return count if count > Int32(1) else Int32(1)
 
 
 @cute.jit
-def piece_span(b_t: cutlass.Constexpr[int], length, span_chunks):
+def piece_span(
+    b_t: cutlass.Constexpr[int], length, span_chunks, length_aware: cutlass.Constexpr[bool] = False
+):
     """``(span_tokens, last)`` of a sequence of ``length`` tokens taking :func:`piece_count`
     slots: the piece span in tokens (Int64; its chunks spread evenly over its slots) and the
     index of its last filled slot (0 when empty)."""
     chunks = (length + Int32(b_t - 1)) // Int32(b_t)
-    count = piece_count(b_t, length, span_chunks)
+    count = piece_count(b_t, length, span_chunks, length_aware)
     own_span = (chunks + count - Int32(1)) // count
     own_span = own_span if own_span > Int32(1) else Int32(1)
     span_tokens = Int64(own_span) * Int64(b_t)
@@ -219,7 +236,8 @@ def piece_span(b_t: cutlass.Constexpr[int], length, span_chunks):
 def sequence_pieces(b_t: cutlass.Constexpr[int], pieces: Int32, mCu: cute.Tensor, b):
     """``(first slot, chunks per piece)`` of sequence ``b`` in :func:`piece_table_body`'s table
     of a ``pieces``-piece chain over ``mCu``, from one thread (the same integer steps, serially).
-    Its pieces start every ``span`` chunks; a one-slot sequence's span covers it."""
+    Its pieces start every ``span`` chunks; a one-slot sequence's span covers it. Only the
+    shared-wave rule pairs with piece entry states, so no length-aware table is mirrored here."""
     num_seqs = Int32(mCu.shape[0]) - Int32(1)
     total_chunks = (Int32(mCu[num_seqs]) - Int32(mCu[0]) + Int32(b_t - 1)) // Int32(b_t)
     wave = num_seqs * pieces
@@ -240,7 +258,7 @@ def sequence_pieces(b_t: cutlass.Constexpr[int], pieces: Int32, mCu: cute.Tensor
 
 @cute.jit
 def piece_table_body(
-    pieces: Int32,
+    slots: Int32,
     b_t: cutlass.Constexpr[int],
     heads_out: Int32,
     tidx,
@@ -251,15 +269,27 @@ def piece_table_body(
     mSummaryRows: cute.Tensor,
     sWarpMain: cute.Tensor,
     sWarpSummary: cute.Tensor,
+    length_aware_sms: cutlass.Constexpr[int] = 0,
 ):
     """Piece table of one ``ORDER_THREADS`` CTA (every thread calls; CTA barriers inside);
     ``sWarpMain`` and ``sWarpSummary`` hold ``ORDER_THREADS // 32`` Int32 each.
 
-    The wave is ``num_seqs * pieces`` slots of ``span = ceil(total_chunks / wave)`` chunks;
-    thread ``b`` owns sequence ``b``, taking ``count_b = ceil(nc_b / span)`` slots of
-    ``ceil(nc_b / count_b)`` chunks. When the per-sequence ceilings would overflow the wave the
-    span is recomputed against ``wave - (num_seqs - 1)`` slots, which cannot overflow.
-    ``cu_pieces[slot_b + j] = cu[b] + min(j * span_b, len_b)``. Deterministic."""
+    The wave is the table's ``slots`` (``num_seqs * pieces``) of ``span = ceil(total_chunks /
+    slots)`` chunks; thread ``b`` owns sequence ``b``, taking ``count_b = ceil(nc_b / span)``
+    slots of ``ceil(nc_b / count_b)`` chunks. When the per-sequence ceilings would overflow the
+    wave the span is recomputed against ``slots - (num_seqs - 1)`` slots, which cannot overflow.
+    ``cu_pieces[slot_b + j] = cu[b] + min(j * span_b, len_b)``. Deterministic.
+
+    NOTE [Length-aware pieces]: a nonzero ``length_aware_sms`` (the SM count) instead spans the
+    per-head SM budget, ``span = ceil(total_chunks / (length_aware_sms // heads_out))`` chunks,
+    the span a single sequence of the pack's length would get, and gives sequence ``b``
+    ``count_b = max(1, floor(nc_b / span))`` slots. A sequence shorter than two spans stays
+    whole, so a balanced pack keeps one slot per sequence while a long sequence splits. With
+    ``budget = length_aware_sms // heads_out``, the counts sum to at most ``num_seqs + budget``:
+    a whole sequence takes one slot, and the ``k`` sequences that split take at most
+    ``sum nc_b / span < (total_chunks + k) / span <= budget + k`` together (each ``nc_b`` rounds
+    up by under one chunk, and ``span >= max(1, total_chunks / budget)``). The caller's
+    ``slots`` hold that bound (:func:`min_piece_slots`); they may exceed one wave."""
     num_warps = cutlass.const_expr(ORDER_THREADS // 32)
     lane = tidx % Int32(32)
     warp = tidx // Int32(32)
@@ -272,35 +302,38 @@ def piece_table_body(
 
     # ---- the slot span: one wave shared by the batch, guarded against the ceilings -----------
     total_chunks = (total_tokens + Int32(b_t - 1)) // Int32(b_t)
-    wave = num_seqs * Int32(pieces)
-    span_chunks = chunks_per_slot(total_chunks, wave)
-    if num_seqs > Int32(1):
-        taken = Int32(0)
-        probe_start = Int32(0)
-        while probe_start < num_seqs:
-            b = probe_start + tidx
-            valid = b < num_seqs
-            length = first_end - first_start
-            if probe_start > Int32(0):
-                b_read = b if valid else num_seqs - Int32(1)
-                length = Int32(mCu[b_read + 1]) - Int32(mCu[b_read])
-            count = piece_count(b_t, length, span_chunks)
-            # ---- CTA sum of the counts: warp scan, lane 31 parks the warp total ----------
-            inclusive = count if valid else Int32(0)
-            for offset in [1, 2, 4, 8, 16]:
-                other = Int32(cute.arch.shuffle_sync_up(inclusive, offset, mask_and_clamp=0))
-                inclusive = inclusive + (other if lane >= Int32(offset) else Int32(0))
-            if lane == Int32(31):
-                sWarpMain[warp] = inclusive
-            cute.arch.barrier()
-            total = Int32(0)
-            for i in cutlass.range_constexpr(num_warps):
-                total = total + sWarpMain[i]
-            cute.arch.barrier()
-            taken = taken + total
-            probe_start = probe_start + Int32(ORDER_THREADS)
-        if taken > wave:
-            span_chunks = chunks_per_slot(total_chunks, wave - num_seqs + Int32(1))
+    if cutlass.const_expr(length_aware_sms):
+        budget = Int32(length_aware_sms) // heads_out
+        span_chunks = chunks_per_slot(total_chunks, budget if budget > Int32(1) else Int32(1))
+    else:
+        span_chunks = chunks_per_slot(total_chunks, slots)
+        if num_seqs > Int32(1):
+            taken = Int32(0)
+            probe_start = Int32(0)
+            while probe_start < num_seqs:
+                b = probe_start + tidx
+                valid = b < num_seqs
+                length = first_end - first_start
+                if probe_start > Int32(0):
+                    b_read = b if valid else num_seqs - Int32(1)
+                    length = Int32(mCu[b_read + 1]) - Int32(mCu[b_read])
+                count = piece_count(b_t, length, span_chunks)
+                # ---- CTA sum of the counts: warp scan, lane 31 parks the warp total ----------
+                inclusive = count if valid else Int32(0)
+                for offset in [1, 2, 4, 8, 16]:
+                    other = Int32(cute.arch.shuffle_sync_up(inclusive, offset, mask_and_clamp=0))
+                    inclusive = inclusive + (other if lane >= Int32(offset) else Int32(0))
+                if lane == Int32(31):
+                    sWarpMain[warp] = inclusive
+                cute.arch.barrier()
+                total = Int32(0)
+                for i in cutlass.range_constexpr(num_warps):
+                    total = total + sWarpMain[i]
+                cute.arch.barrier()
+                taken = taken + total
+                probe_start = probe_start + Int32(ORDER_THREADS)
+            if taken > slots:
+                span_chunks = chunks_per_slot(total_chunks, slots - num_seqs + Int32(1))
 
     running_main = Int32(0)
     running_summary = Int32(0)
@@ -315,7 +348,7 @@ def piece_table_body(
             start = Int32(mCu[b_read])
             end = Int32(mCu[b_read + 1])
         length = end - start
-        span_tokens, last = piece_span(b_t, length, span_chunks)
+        span_tokens, last = piece_span(b_t, length, span_chunks, length_aware_sms > 0)
         rows = (last + Int32(1)) * Int32(heads_out)
         rows_main = rows if valid else Int32(0)
         rows_summary = rows if (valid and last > Int32(0)) else Int32(0)
@@ -363,11 +396,11 @@ def piece_table_body(
         running_summary = running_summary + total_summary
         cute.arch.barrier()
         block_start = block_start + Int32(ORDER_THREADS)
-    # ---- the batch end, then padding to the wave: consumers sizing slots from the shape ------
+    # ---- the batch end, then padding to the capacity: consumers sizing slots from the shape --
     total_slots = running_main // Int32(heads_out)
     batch_end = Int32(mCu[num_seqs])
     tail = total_slots + tidx
-    while tail <= num_seqs * Int32(pieces):
+    while tail <= slots:
         mCuPieces[tail] = batch_end
         tail = tail + Int32(ORDER_THREADS)
     if tidx == 0:
@@ -377,7 +410,7 @@ def piece_table_body(
 
 @dataclass(frozen=True)
 class ChainTableArgs:
-    pieces: Int32
+    piece_slots: Int32
     heads_out: Int32
     num_seqs: Int32
     tokens: Int32
@@ -399,12 +432,14 @@ class ChainTables(TablePrologue):
     """The chain prologue (:func:`launch_chain_tables`): the table blocks build the piece table
     (:func:`piece_table_body`); block 0 then orders the main (and summary) work tables and zeroes
     the scheduler counters, and block 1 (bound ``rows``) builds the pieces' chunk row table on
-    its first warp."""
+    its first warp. A nonzero ``length_aware_sms`` builds the length-aware piece table (NOTE
+    [Length-aware pieces])."""
 
     NAME = "wd_chain_tables"
 
-    def __init__(self, b_t: int, rows_b_t: int, num_ctas: int):
+    def __init__(self, b_t: int, rows_b_t: int, num_ctas: int, length_aware_sms: int = 0):
         self.b_t, self.rows_b_t, self.num_ctas = b_t, rows_b_t, num_ctas
+        self.length_aware_sms = length_aware_sms
         super().__init__()
 
     def smem_cells(self) -> dict[str, int]:
@@ -416,11 +451,12 @@ class ChainTables(TablePrologue):
         sKey, sIdx, sSpread = (self.buffer(name) for name in ("key", "idx", "spread"))
         b_t, heads_out = self.b_t, a.heads_out
         piece_table_body(
-            a.pieces, b_t, heads_out, tidx, a.num_seqs, a.cu_seqlens, a.cu_pieces, a.main_rows,
-            a.summary_rows, self.buffer("warp_main"), self.buffer("warp_summary"),
+            a.piece_slots, b_t, heads_out, tidx, a.num_seqs, a.cu_seqlens, a.cu_pieces,
+            a.main_rows, a.summary_rows, self.buffer("warp_main"), self.buffer("warp_summary"),
+            self.length_aware_sms,
         )  # fmt: skip
         cute.arch.barrier()
-        n_tiles = heads_out * a.num_seqs * a.pieces
+        n_tiles = heads_out * a.piece_slots
         if Int32(cute.arch.block_idx()[0]) == Int32(0):
             order_body(
                 "chain", b_t, tidx, heads_out, n_tiles, a.cu_pieces, None, a.main_count,
@@ -443,7 +479,7 @@ class ChainTables(TablePrologue):
 @cute.jit
 def launch_chain_tables(
     b_t: cutlass.Constexpr[int],
-    pieces: Int32,
+    piece_slots: Int32,
     heads_out: Int32,
     tokens: Int32,
     cu_seqlens: cute.Tensor,
@@ -463,16 +499,19 @@ def launch_chain_tables(
     num_ctas: cutlass.Constexpr[int] = 0,
     tail_rows: cute.Tensor | None = None,
     checked: cutlass.Constexpr[bool] = False,
+    length_aware_sms: cutlass.Constexpr[int] = 0,
 ) -> None:
     """The chain prologue: check ``cu_seqlens`` against the ``tokens`` packed tokens
-    (:func:`~work_tables.check_packed_offsets`), then the piece table of ``cu_seqlens`` and its
-    work tables. With at most one row per consuming CTA (``num_ctas``), keep piece/head order
-    rather than sorting by length. ``rows`` optionally lists the pieces' ``rows_b_t``-token
-    chunks; ``tail_rows`` zeroes the inactive rows of a backward's gate cotangent. Callable
-    from a launch bundle's ``@cute.jit`` host; the next launch waits on it through PDL.
-    ``checked`` builds the kernel with index checks."""
+    (:func:`~work_tables.check_packed_offsets`), then the piece table of ``cu_seqlens`` in
+    ``piece_slots`` slots and its work tables. With at most one row per consuming CTA
+    (``num_ctas``), keep piece/head order rather than sorting by length. ``rows`` optionally
+    lists the pieces' ``rows_b_t``-token chunks; ``tail_rows`` zeroes the inactive rows of a
+    backward's gate cotangent. Callable from a launch bundle's ``@cute.jit`` host; the next
+    launch waits on it through PDL. ``checked`` builds the kernel with index checks. A nonzero
+    ``length_aware_sms``, the SM count, builds the length-aware piece table (NOTE [Length-aware
+    pieces])."""
     args = ChainTableArgs(
-        pieces,
+        piece_slots,
         heads_out,
         Int32(cu_seqlens.shape[0] - 1),
         tokens,
@@ -489,7 +528,7 @@ def launch_chain_tables(
         row_count,
         tail_rows,
     )
-    ChainTables(b_t, rows_b_t, num_ctas, checked=checked).launch(args, stream)
+    ChainTables(b_t, rows_b_t, num_ctas, length_aware_sms, checked=checked).launch(args, stream)
 
 
 # ---- state chain -----------------------------------------------------------------------------
@@ -1399,7 +1438,12 @@ def _int32_vector(sym):
 
 @jit_cache
 def compile_chain_tables(
-    b_t: int, summary: bool, rows_b_t: int, use_int64_offsets: bool, checked: bool = False
+    b_t: int,
+    summary: bool,
+    rows_b_t: int,
+    use_int64_offsets: bool,
+    checked: bool = False,
+    length_aware_sms: int = 0,
 ):
     """Compile :func:`launch_chain_tables`; every extent is symbolic (int64 with
     ``use_int64_offsets``)."""
@@ -1407,7 +1451,7 @@ def compile_chain_tables(
 
     @cute.jit
     def entry(
-        pieces,
+        piece_slots,
         heads_out,
         tokens,
         cu,
@@ -1425,7 +1469,7 @@ def compile_chain_tables(
     ):
         launch_chain_tables(
             b_t,
-            pieces,
+            piece_slots,
             heads_out,
             tokens,
             cu,
@@ -1442,6 +1486,7 @@ def compile_chain_tables(
             row_count=row_count,
             rows_b_t=rows_b_t,
             checked=checked,
+            length_aware_sms=length_aware_sms,
         )
 
     def table():
@@ -1462,7 +1507,8 @@ def compile_chain_tables(
         _int32_vector(sym) if rows_b_t else None,
         opt_level=OPT_LEVEL,
         name=f"wd_chain_tables_{b_t}_{int(summary)}_{rows_b_t}_i64{int(use_int64_offsets)}"
-        + ("_checked" if checked else ""),
+        + ("_checked" if checked else "")
+        + (f"_la{length_aware_sms}" if length_aware_sms else ""),
     )
 
 
@@ -1470,7 +1516,7 @@ def build_chain_tables(
     cu_seqlens: torch.Tensor,
     piece_table: dict,
     *,
-    pieces: int,
+    piece_slots: int,
     heads_out: int,
     b_t: int,
     rows: torch.Tensor | None = None,
@@ -1479,16 +1525,19 @@ def build_chain_tables(
     tokens: int = INT32_MAX,
     use_int64_offsets: bool = False,
     checked: bool = False,
+    length_aware_sms: int = 0,
 ) -> None:
     """Run :func:`launch_chain_tables` standalone over the ``piece_table`` buffers (keys
     ``cu_pieces``, ``main_rows``, ``summary_rows``, ``main_count``, ``summary_count``,
     ``work_items``, optional ``work_items_summary``, ``scheduler``). ``tokens`` bounds
     ``cu_seqlens[-1]``; the default bounds nothing. ``checked`` runs the kernel's
-    index-checked build."""
+    index-checked build; a nonzero ``length_aware_sms`` the length-aware piece table."""
     summary = piece_table.get("work_items_summary")
-    fn = compile_chain_tables(b_t, summary is not None, rows_b_t, use_int64_offsets, checked)
+    fn = compile_chain_tables(
+        b_t, summary is not None, rows_b_t, use_int64_offsets, checked, length_aware_sms
+    )
     fn(
-        pieces,
+        piece_slots,
         heads_out,
         tokens,
         cu_seqlens,

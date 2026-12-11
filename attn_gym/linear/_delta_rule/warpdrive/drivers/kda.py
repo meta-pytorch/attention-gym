@@ -41,6 +41,11 @@ CHAIN_COST_BWD = {128: ChainCost(piece=1.0, overhead_tokens=256)}
 # two slots profitable from this mean length (4 x 2048, 16 heads: 768 -> 694 us fwd+bwd).
 TWO_PIECE_MIN_MEAN_TOKENS = 2048
 PREP_TILE_FRACTION = 0.475
+# NOTE [Length-aware chain plan] in plan.py. Measured on GB200 (148 SMs, H16, D=128, BF16)
+# with CUDA-graph train steps from benchmarks/chunk_delta.py, 2026-12-11: a balanced
+# 8-sequence pack paid 9.4% at 1024 tokens per sequence, 2.8% at 3072 and 1.7% at 4096;
+# skewed 32768-token packs ran 0.25-0.5x the uncut plan. GB300 is unmeasured.
+LENGTH_AWARE_MIN_MEAN_TOKENS = 3072
 
 
 def _work_count(device) -> torch.Tensor:
@@ -61,6 +66,7 @@ class ForwardPlan(_ForwardPlan):
             device,
             b_t=B_T,
             chain_cost=CHAIN_COST_FWD[dim_v],
+            length_aware_tokens=LENGTH_AWARE_MIN_MEAN_TOKENS,
         )
 
 
@@ -151,8 +157,9 @@ def kda_forward(
     if entry_states is not None and (paged or split or batch_invariant or not exact_recompute):
         raise ValueError("only an exact-recompute, unsplit, unpaged forward stores entry states")
     if plan.chain:
+        piece_slots = plan.piece_slots(num_seqs, heads_out)
         chain = chain_buffers(
-            num_seqs, plan.pieces, heads_out, dim_v, dim_k, device, backward=False
+            num_seqs, piece_slots, heads_out, dim_v, dim_k, device, backward=False
         )
         launch = build_chain_forward(
             q=q,
@@ -166,7 +173,7 @@ def kda_forward(
             seed=initial_state,
             final_state=final_state,
             tma_slots=slots,
-            pieces=plan.pieces,
+            piece_slots=piece_slots,
             heads_out=heads_out,
             num_seqs=num_seqs,
             b_t=B_T,
@@ -174,6 +181,7 @@ def kda_forward(
             num_sm=plan.num_sm,
             intra_chunk_dtypes=intra_chunk_dtypes,
             fastmath=fastmath,
+            length_aware_sms=plan.length_aware_sms,
         )
         run_chain_forward(
             launch,
@@ -188,7 +196,7 @@ def kda_forward(
             initial_state,
             final_state,
             slots,
-            pieces=plan.pieces,
+            piece_slots=piece_slots,
             heads_out=heads_out,
             num_seqs=num_seqs,
             scale=scale,
@@ -314,7 +322,13 @@ class BackwardPlan(_BackwardPlan):
         with_entries: bool = False,
     ) -> BackwardPlan:
         plan = cls.for_shape(
-            tokens, num_seqs, heads_out, device, b_t=B_T, chain_cost=CHAIN_COST_BWD[dim_v]
+            tokens,
+            num_seqs,
+            heads_out,
+            device,
+            b_t=B_T,
+            chain_cost=CHAIN_COST_BWD[dim_v],
+            length_aware_tokens=LENGTH_AWARE_MIN_MEAN_TOKENS,
         )
         tiles = num_seqs * heads_out
         if (
@@ -412,7 +426,7 @@ def kda_backward(
         )
     if split:
         plan = replace(plan, pieces=0)
-    num_pieces = num_seqs * plan.pieces if plan.chain else num_seqs
+    num_pieces = plan.piece_slots(num_seqs, heads_out) if plan.chain else num_seqs
     seeded = (
         entry_states is not None
         and plan.chain
@@ -449,7 +463,7 @@ def kda_backward(
     if plan.chain:
         chain = chain_buffers(
             num_seqs,
-            plan.pieces,
+            num_pieces,
             heads_out,
             dim_v,
             dim_k,
@@ -486,6 +500,7 @@ def kda_backward(
             intra_chunk_dtypes=intra_chunk_dtypes,
             fastmath=fastmath,
             seeded=seeded,
+            length_aware_sms=plan.length_aware_sms,
         )
         run_chain_backward(
             launch,
@@ -507,7 +522,7 @@ def kda_backward(
             d_final_state,
             d_initial_state,
             slots,
-            pieces=plan.pieces,
+            piece_slots=num_pieces,
             heads_out=heads_out,
             num_seqs=num_seqs,
             scale=scale,

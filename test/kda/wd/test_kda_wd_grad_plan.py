@@ -256,7 +256,7 @@ def test_entry_states_are_the_forward_states(pool, dtype, value, monkeypatch) ->
     assert torch.equal(bits(stored), bits(output))
     assert torch.equal(bits(stored_final), bits(final))
 
-    table = piece_chain.piece_table_layout(num_seqs, pieces, heads)
+    table = piece_chain.piece_table_layout(num_seqs, rows, heads)
     words = torch.zeros(table.nbytes // 4, dtype=torch.int32, device="cuda")
     cu_pieces = words[table.cu_pieces // 4 :][: rows + 1]
     main_rows = words[table.main_rows // 4 :][: num_seqs + 1]
@@ -271,7 +271,7 @@ def test_entry_states_are_the_forward_states(pool, dtype, value, monkeypatch) ->
             "work_items": torch.empty(rows * heads, 10, dtype=torch.int32, device="cuda"),
             "scheduler": torch.zeros(1, dtype=torch.int32, device="cuda"),
         },
-        pieces=pieces,
+        piece_slots=rows,
         heads_out=heads,
         b_t=16,
     )

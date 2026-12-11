@@ -17,7 +17,12 @@ import torch
 
 from attn_gym._backends.arch import get_device_properties
 
-from ..piece_chain import choose_pieces, piece_table_layout
+from ..piece_chain import (
+    CHAIN_MIN_PIECES_REVERSE,
+    choose_pieces,
+    min_piece_slots,
+    piece_table_layout,
+)
 from ..ragged import new_tma_slots, tma_slot_rows
 from ..work_tables import (
     WORK_ITEM_FIELDS,
@@ -46,6 +51,18 @@ DV_SPLIT_TILES = 2
 # piece count the chosen plan was never more than 2% slower than the faster of the two at D=128,
 # and at D=64 never slower.
 CHAIN_FILL_COST = 1.5
+
+# NOTE [Length-aware chain plan]
+# A pack of more tiles than half the SMs (num_seqs * heads_out > num_sm / 2) leaves no sequence
+# two slots of one wave, so neither direction chains and the longest sequence scans serially.
+# The length-aware chain (NOTE [Length-aware pieces] in piece_chain) cuts only the sequences
+# that span at least two per-head SM shares of the pack; the lengths stay on the device, so
+# the host decides from the shape alone and a balanced pack pays the chain's fixed cost for one
+# slot per sequence. Its table holds num_seqs + num_sm // heads_out slots (piece_chain's
+# min_piece_slots), the most its pieces fill. Each driver takes it from a mean sequence length
+# (its ``length_aware_tokens``), None to keep those packs uncut. Both directions of a driver
+# take the same plan, and no forward hands such a backward piece entry states (the forward
+# chains too).
 
 
 class ChainCost(NamedTuple):
@@ -168,8 +185,48 @@ def _chain_pieces(
     return pieces if saved >= cost.overhead_tokens else 0
 
 
+def length_aware_chain(
+    tokens: int, num_seqs: int, heads_out: int, num_sm: int, min_mean_tokens: int | None
+) -> bool:
+    """Whether the shape takes the length-aware chain (NOTE [Length-aware chain plan])."""
+    num_seqs = max(1, num_seqs)
+    return (
+        min_mean_tokens is not None
+        and num_sm // heads_out >= 2
+        and num_sm // (num_seqs * heads_out) < CHAIN_MIN_PIECES_REVERSE
+        and tokens >= min_mean_tokens * num_seqs
+    )
+
+
+class _ChainPlan:
+    """What a plan's ``pieces``, ``num_sm`` and ``length_aware`` mean to the chain: a
+    positive ``pieces`` chains, ``pieces`` slots per sequence of the shared wave, or with
+    ``length_aware`` (``pieces`` 1) the length-aware piece table (NOTE [Length-aware chain
+    plan])."""
+
+    pieces: int
+    num_sm: int
+    length_aware: bool
+
+    @property
+    def chain(self) -> bool:
+        return self.pieces > 0
+
+    @property
+    def length_aware_sms(self) -> int:
+        """The chain tables' ``length_aware_sms`` (NOTE [Length-aware pieces] in piece_chain),
+        0 for the shared wave or a plan that does not chain."""
+        return self.num_sm if self.chain and self.length_aware else 0
+
+    def piece_slots(self, num_seqs: int, heads_out: int) -> int:
+        """Slots of the chain's piece table and piece states."""
+        if self.length_aware_sms:
+            return min_piece_slots(num_seqs, heads_out, self.length_aware_sms)
+        return num_seqs * self.pieces
+
+
 @dataclass
-class ForwardPlan:
+class ForwardPlan(_ChainPlan):
     """Forward scheme for one (shape, device): the exact chain, or an uncut table whose tiles
     optionally split d_v. Plans are shape-dependent by design; bitwise ownership invariance holds
     within a plan. Each driver subclasses this with a ``build`` over its own tile size."""
@@ -177,10 +234,7 @@ class ForwardPlan:
     pieces: int
     tiles_per_head: int
     num_sm: int
-
-    @property
-    def chain(self) -> bool:
-        return self.pieces > 0
+    length_aware: bool = False
 
     @classmethod
     def for_shape(
@@ -193,10 +247,17 @@ class ForwardPlan:
         *,
         b_t: int,
         chain_cost: ChainCost,
+        length_aware_tokens: int | None = None,
     ):
+        """The exact chain if it pays, else the length-aware chain for packs of a mean length
+        of at least ``length_aware_tokens`` (NOTE [Length-aware chain plan]), else uncut."""
         num_sm = _num_sm(device)
         pieces = _chain_pieces(tokens, num_seqs, heads_out, num_sm, b_t, chain_cost)
-        return cls(pieces, 1, num_sm) if pieces else cls.uncut(num_seqs, heads_out, dim_v, num_sm)
+        if pieces:
+            return cls(pieces, 1, num_sm)
+        if length_aware_chain(tokens, num_seqs, heads_out, num_sm, length_aware_tokens):
+            return cls(1, 1, num_sm, length_aware=True)
+        return cls.uncut(num_seqs, heads_out, dim_v, num_sm)
 
     @classmethod
     def invariant(cls, num_seqs: int, heads_out: int, dim_v: int, device):
@@ -220,15 +281,12 @@ class ForwardPlan:
 
 
 @dataclass
-class BackwardPlan:
+class BackwardPlan(_ChainPlan):
     """Uncut or exact-chain backward scheme for one shape; mirrors ``ForwardPlan``."""
 
     pieces: int
     num_sm: int
-
-    @property
-    def chain(self) -> bool:
-        return self.pieces > 0
+    length_aware: bool = False
 
     @classmethod
     def for_shape(
@@ -240,10 +298,16 @@ class BackwardPlan:
         *,
         b_t: int,
         chain_cost: ChainCost,
+        length_aware_tokens: int | None = None,
     ):
+        """See ``ForwardPlan.for_shape``; pass the forward's ``length_aware_tokens``."""
         num_sm = _num_sm(device)
         pieces = _chain_pieces(tokens, num_seqs, heads_out, num_sm, b_t, chain_cost, reverse=True)
-        return cls(pieces, num_sm)
+        if pieces:
+            return cls(pieces, num_sm)
+        if length_aware_chain(tokens, num_seqs, heads_out, num_sm, length_aware_tokens):
+            return cls(1, num_sm, length_aware=True)
+        return cls(0, num_sm)
 
     @classmethod
     def invariant(cls, device):
@@ -283,7 +347,7 @@ def tma_slots(*, tensors: int, b_t: int, keys: int, device) -> torch.Tensor:
 
 def chain_buffers(
     num_seqs: int,
-    pieces: int,
+    piece_slots: int,
     heads_out: int,
     dim_v: int,
     dim_k: int,
@@ -293,26 +357,26 @@ def chain_buffers(
     summary_scheduler: bool = True,
     entry_states: torch.Tensor | None = None,
 ) -> dict:
-    """Piece table, work-item tables, scheduler rings and FP32 piece states of an exact chain.
-    A backward handed the forward's piece ``entry_states`` reads them as ``state_x`` and builds
-    no ``H`` (NOTE [Piece entry states] in ``drivers.kda``)."""
-    num_pieces = num_seqs * pieces
-    table = piece_table_layout(num_seqs, pieces, heads_out)
+    """Piece table, work-item tables, scheduler rings and FP32 piece states of an exact chain
+    of ``piece_slots`` slots (``_ChainPlan.piece_slots``). A backward handed the forward's piece
+    ``entry_states`` reads them as ``state_x`` and builds no ``H`` (NOTE [Piece entry states]
+    in ``drivers.kda``)."""
+    table = piece_table_layout(num_seqs, piece_slots, heads_out)
     piece_table = torch.zeros(table.nbytes // 4, dtype=torch.int32, device=device)
 
     def words(offset: int, count: int) -> torch.Tensor:
         return piece_table[offset // 4 : offset // 4 + count]
 
     def state(dim: int = dim_v) -> torch.Tensor:
-        return torch.empty(num_pieces, heads_out, dim, dim_k, dtype=torch.float32, device=device)
+        return torch.empty(piece_slots, heads_out, dim, dim_k, dtype=torch.float32, device=device)
 
     buffers = {
-        "cu_pieces": words(table.cu_pieces, num_pieces + 1),
+        "cu_pieces": words(table.cu_pieces, piece_slots + 1),
         "main_rows": words(table.main_rows, num_seqs + 1),
         "summary_rows": words(table.summary_rows, num_seqs + 1),
         "main_count": words(table.main_count, 1),
         "summary_count": words(table.summary_count, 1),
-        "work_items": work_item_table(num_pieces * heads_out, device),
+        "work_items": work_item_table(piece_slots * heads_out, device),
         "work_items_summary": work_item_table(table.item_rows, device),
         "state_h": state() if entry_states is None else None,
         "state_m": state(dim_k),

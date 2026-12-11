@@ -172,7 +172,7 @@ def test_gdn_chain_backward_rejects_invalid_plan_buffers(monkeypatch, invalid):
     build = gdn.build_chain_backward
 
     def corrupt(**kwargs):
-        assert kwargs["pieces"] > 1
+        assert kwargs["piece_slots"] > 1
         if invalid == "chain_rows":
             kwargs["chain_rows"] = 3
         elif invalid == "summary_items":

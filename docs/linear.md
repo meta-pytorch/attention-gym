@@ -97,8 +97,13 @@ and the sequence's offset in the pack may change. This covers:
 
 By default, warpdrive uses the packed shape and SM count to choose how to parallelize a scan.
 It may split a long sequence into pieces, compute each piece's state transition, then compose
-those transitions. KDA inference forwards may instead share a preparation pass across two value
-tiles ([Operand precision](#operand-precision)). Both can change rounding. With
+those transitions. When sequences times heads leave SMs idle, every sequence is cut into one
+wave of equal-span pieces. KDA also chains larger packs (sequences times heads above half the SM
+count) whose mean length is at least 3072 tokens. Pieces there span the pack's total length
+divided by `num_sm // heads`, and only sequences at least two spans long are cut, so a balanced
+pack keeps one piece per sequence. GDN leaves those packs uncut. KDA inference forwards may
+instead share a preparation pass across two value tiles
+([Operand precision](#operand-precision)). Both can change rounding. With
 `batch_invariant` the forward and backward each scan the sequence without
 pieces, KDA skips shared prep, and staged summaries stay uncut. The forward may still split the
 value dimension: the two tiles update independent state rows, so their width does not change
@@ -106,8 +111,8 @@ rounding. A staged backward inherits the forward's setting even if backward omit
 passes `False`. Passing `True` after an unpinned forward raises.
 
 The flag uses existing kernels. It leaves the default plan unchanged when neither direction
-uses a piece chain, KDA does not share prep, and staged summaries do not split. A few long
-sequences with few heads can be slower because they lose parallelism across pieces. The table
+uses a piece chain, KDA does not share prep, and staged summaries do not split. Packs with a few
+long sequences can be slower because they lose parallelism across pieces. The table
 shows that trade-off in warm CUDA Graph replay on GB300 (BF16, median of three interleaved
 rounds). The KDA measurements predate the matched TF32 backward kernels.
 
@@ -727,11 +732,13 @@ are equal and both calls run the same plan:
   `kernel_options={"autotune": False}`, or the same tuning winners, on both calls.
 - **Plans:** apart from those configurations the fused backend has a single plan. warpdrive's plan
   depends on how many sequences are packed and how long they are: with few sequences times heads per
-  GPU it splits the value dimension, and a long full-stream `chunk_kda` can pick the piece-chain
-  plan, while paged replay always runs the unchained plan. Either choice rounds differently, so a
-  replay step can differ at rounding level from a `chunk_kda` call that packs a different number of
-  sequences, or from one over a stream long enough to chain, even with the same request and head
-  count ([Determinism](determinism.md#warpdrive-chunk-kernels)).
+  GPU it splits the value dimension, and a long full-stream `chunk_kda`, or a pack of many
+  sequences with a mean length of at least 3072 tokens, can pick a piece-chain plan
+  ([Batch invariance](#batch-invariance)), while paged replay always runs the unchained plan.
+  Either choice rounds differently, so a replay step can differ at rounding level from a
+  `chunk_kda` call that packs a different number of sequences, or from one over a stream long
+  enough to chain, even with the same request and head count
+  ([Determinism](determinism.md#warpdrive-chunk-kernels)).
 
 To select warpdrive explicitly, pass `kernel_options={"backend": "warpdrive"}` to `chunk_kda`
 ([Chunk backend selection](#chunk-backend-selection)). As on Triton, homogeneous FP16 or BF16
@@ -827,7 +834,8 @@ so the graph does not guard on the token count. It holds `min(16, num_sm // (N·
 sequence whenever that is at least two (a chain backward is possible), even for token counts
 whose plans do not pair: 9 MiB at 1 x 8192 tokens and 16 heads, where both plans chain, on a GB300.
 Packs with fewer slots get an empty buffer, and PyTorch's tensor metadata guards on emptiness, so
-they share a second graph.
+they share a second graph. The length-aware chain of larger packs never pairs this way: its
+forward chains too.
 
 ² Triton uses 64-token chunks and its own factorization. It builds diagonal inverse blocks in
 FP32 and stores the assembled inverse and attention scores in the Q/K/V kernel dtype. Its
@@ -1115,17 +1123,19 @@ This guarantee applies to Triton. Pass `kernel_options={"backend": "fused"}` to 
 Warpdrive's default plan depends on packed shape and SM count, so changing which documents
 share a rank can change a document's results. For example, KDA's forward takes the d_v-split prep
 path while `num_seqs * heads` stays below about half the SM count, and a long document can leave
-the forward piece chain for it when packed with a single other one. On a 152-SM GB300 with two
-heads, packing a document with 40 others instead of at most one moved about 62% of its output
-elements by one bf16 ulp (relative L2 4.5e-3, within the 1% that the plan tests allow). In those
-public calls without states, its gradients stayed bitwise equal, including through the backward
-piece chain; that observation does not cover the stateful staged gradients of a full context
-parallel step. The public warpdrive `chunk_gdn`
+the forward piece chain for it when packed with a single other one. Above half the SM count, a KDA
+pack whose mean length reaches 3072 tokens takes the length-aware chain, which cuts a long
+document by its share of the pack, so the pack's mean length and total length also decide its
+bits. On a 152-SM GB300 with two heads, packing a document with 40 others instead of at most
+one moved about 62% of its output elements by one bf16 ulp (relative L2 4.5e-3, within the 1%
+that the plan tests allow). In those public calls without states, its gradients stayed bitwise
+equal, including through the backward piece chain; that observation does not cover the stateful
+staged gradients of a full context parallel step. The public warpdrive `chunk_gdn`
 forward stayed bitwise across the d_v split and the forward piece chain. Its backward piece chain
 did not: taken for a few long documents, it changed dk, dv, dgate and dbeta at rounding level
 (relative L2 at most 2.3e-4), while dq stayed bitwise. GDN's warpdrive recipe runs these kernels,
 so the same holds for it; `test/test_context_parallel_distributed.py` checks the document-aligned
-bits for short documents, which take neither chain.
+bits for short documents, which take no chain.
 
 ### warpdrive local execution
 
