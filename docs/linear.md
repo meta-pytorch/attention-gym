@@ -99,9 +99,9 @@ By default, warpdrive uses the packed shape and SM count to choose how to parall
 It may split a long sequence into pieces, compute each piece's state transition, then compose
 those transitions. When sequences times heads leave SMs idle, every sequence is cut into one
 wave of equal-span pieces. KDA also chains larger packs (sequences times heads above half the SM
-count) whose mean length is at least 3072 tokens. Pieces there span the pack's total length
-divided by `num_sm // heads`, and only sequences at least two spans long are cut, so a balanced
-pack keeps one piece per sequence. GDN leaves those packs uncut. KDA inference forwards may
+count, with at least two SMs per head) whose mean length is at least 3072 tokens. The pack's
+total length divided by `num_sm // heads` sets a target span; only sequences at least two
+targets long are cut, each into equal pieces, so a balanced pack keeps one piece per sequence. GDN leaves those packs uncut. KDA inference forwards may
 instead share a preparation pass across two value tiles
 ([Operand precision](#operand-precision)). Both can change rounding. With
 `batch_invariant` the forward and backward each scan the sequence without
@@ -1132,10 +1132,10 @@ This guarantee applies to Triton. Pass `kernel_options={"backend": "fused"}` to 
 Warpdrive's default plan depends on packed shape and SM count, so changing which documents
 share a rank can change a document's results. For example, KDA's forward takes the d_v-split prep
 path while `num_seqs * heads` stays below about half the SM count, and a long document can leave
-the forward piece chain for it when packed with a single other one. Above half the SM count, a KDA
-pack whose mean length reaches 3072 tokens takes the length-aware chain, whose piece span is the
-pack's total length divided by `num_sm // heads`, so the pack's total and mean lengths also
-decide a document's bits. On a 152-SM GB300 with two heads, packing a document with 40 others
+the forward piece chain for it when packed with a single other one. Above half the SM count (with at least two
+SMs per head), a KDA pack whose mean length reaches 3072 tokens takes the length-aware chain,
+whose target span is the pack's total length divided by `num_sm // heads`, so the pack's total
+and mean lengths also decide a document's bits. On a 152-SM GB300 with two heads, packing a document with 40 others
 instead of at most one moved about 62% of its output elements by one bf16 ulp (relative L2
 4.5e-3, within the 1% that the plan tests allow). In those public calls without states, its
 gradients stayed bitwise equal, including through the backward piece chain; that observation

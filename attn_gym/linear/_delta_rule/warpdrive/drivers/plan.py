@@ -431,16 +431,17 @@ def saved_state_views(
     return {"state_x": view[:slots], "state_m": view[slots:rows]}
 
 
-def saved_rows_bound(tokens, num_seqs, heads_out: int, device, length_aware_tokens: int | None):
+def saved_rows_bound(
+    tokens, num_seqs, heads_out: int, device, length_aware_tokens: int | None, *, entries: bool
+):
     """Rows that hold ``saved_rows`` of every pack of ``tokens`` tokens in ``num_seqs``
     sequences, without reading any plan: both may be symbolic sizes under ``torch.compile``,
     and nothing here guards on them.
 
     - A shared-wave table is one wave of at most ``CHAIN_MAX_PIECES`` slots per sequence. It
-      holds one state per slot where the backward chains (``CHAIN_MIN_PIECES_REVERSE`` slots and
-      up: an uncut forward's entry states), and one more where the forward chains too
-      (``CHAIN_MIN_PIECES`` and up: its ``X`` and ``M``). A driver without entry states
-      allocates the first term unused.
+      holds two states per slot where the forward chains (``CHAIN_MIN_PIECES`` slots and up:
+      its ``X`` and ``M``). With ``entries`` it holds one where only the backward chains
+      (``CHAIN_MIN_PIECES_REVERSE`` slots and up: an uncut forward's entry states).
     - Below that, the length-aware chain's ``X`` and ``M`` in ``num_seqs`` plus the per-head
       SM budget slots (``min_piece_slots``) for packs of a mean length of at least
       ``length_aware_tokens`` (NOTE [Length-aware chain plan]). Shorter packs there get two
@@ -452,7 +453,8 @@ def saved_rows_bound(tokens, num_seqs, heads_out: int, device, length_aware_toke
     wave = num_seqs * torch.sym_min(CHAIN_MAX_PIECES, slots)
     # Each sym_min(1, ...) is 0 or 1 without a guard.
     backward_chains = torch.sym_min(1, slots // CHAIN_MIN_PIECES_REVERSE)
-    rows = wave * (backward_chains + torch.sym_min(1, slots // CHAIN_MIN_PIECES))
+    forward_chains = torch.sym_min(1, slots // CHAIN_MIN_PIECES)
+    rows = wave * (backward_chains + forward_chains if entries else 2 * forward_chains)
     budget = num_sm // heads_out
     if length_aware_tokens is None or budget < 2:
         return rows

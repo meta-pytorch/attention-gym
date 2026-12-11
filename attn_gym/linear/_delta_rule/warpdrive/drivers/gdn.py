@@ -323,7 +323,9 @@ def saved_state_rows_bound(tokens, num_seqs, heads_out: int, device):
     """Rows that hold ``saved_state_rows`` of any pack of ``tokens`` tokens in ``num_seqs``
     sequences, without a guard on either (symbolic sizes under ``torch.compile``); see
     ``plan.saved_rows_bound``."""
-    return saved_rows_bound(tokens, num_seqs, heads_out, device, LENGTH_AWARE_MIN_MEAN_TOKENS)
+    return saved_rows_bound(
+        tokens, num_seqs, heads_out, device, LENGTH_AWARE_MIN_MEAN_TOKENS, entries=False
+    )
 
 
 def gdn_backward(

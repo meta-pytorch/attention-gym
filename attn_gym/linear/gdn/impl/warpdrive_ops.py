@@ -137,7 +137,13 @@ def _packed_fwd_cuda(
     gate, beta = (normalize_scalar_rows(tensor) for tensor in (gate, beta))
     cu_seqlens = normalize_cu_seqlens(cu_seqlens)
     validate_packed_offsets(cu_seqlens, q.device, require_cuda=True)
-    entry_states = q.new_empty(_entry_state_shape(q, value, entry_rows), dtype=torch.float32)
+    # The driver views a non-None buffer as the chain's states, so an empty one stays out; it
+    # is shaped after the launcher has validated q and value.
+    entry_states = (
+        q.new_empty(_entry_state_shape(q, value, entry_rows), dtype=torch.float32)
+        if entry_rows
+        else None
+    )
     output, final_state = _forward_backend().run_forward(
         q,
         k,
@@ -150,9 +156,10 @@ def _packed_fwd_cuda(
         output_final_state=output_final_state,
         split=split,
         batch_invariant=batch_invariant,
-        # The driver views a non-None buffer as the chain's states, so an empty one stays out.
-        entry_states=entry_states if entry_rows else None,
+        entry_states=entry_states,
     )
+    if entry_states is None:
+        entry_states = q.new_empty(_entry_state_shape(q, value, 0), dtype=torch.float32)
     if final_state is None:
         final_state = q.new_empty((0,), dtype=torch.float32)
     elif state_template is not None:

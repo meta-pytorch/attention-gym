@@ -379,7 +379,9 @@ def saved_state_rows_bound(tokens, num_seqs, heads_out: int, device):
     sequences, without a guard on either (symbolic sizes under ``torch.compile``); see
     ``plan.saved_rows_bound``. Only packs with a per-head budget under two SMs get an empty
     buffer, and with it their own graph."""
-    return saved_rows_bound(tokens, num_seqs, heads_out, device, LENGTH_AWARE_MIN_MEAN_TOKENS)
+    return saved_rows_bound(
+        tokens, num_seqs, heads_out, device, LENGTH_AWARE_MIN_MEAN_TOKENS, entries=True
+    )
 
 
 def kda_backward(

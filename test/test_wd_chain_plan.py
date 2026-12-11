@@ -148,7 +148,7 @@ def test_symbolic_saved_state_rows_hold_every_eager_tape(
     Where no shared-wave backward fits, the bound is exact: the length-aware chain's ``X`` and
     ``M`` once the mean length takes that chain, two sentinel rows below it (1024 x 4 tokens at
     16 heads held 2,066 states, 2 GiB, before), and none with a per-head budget under two SMs
-    or the mode off."""
+    or the mode off. GDN keeps none at two slots, where only KDA hands entries."""
     driver = DRIVERS[family]
     monkeypatch.setattr(plan, "_num_sm", lambda device: num_sm)
     if length_aware:
@@ -161,7 +161,12 @@ def test_symbolic_saved_state_rows_hold_every_eager_tape(
         tokens, case = num_seqs * length, (num_seqs, heads, length)
         bound = driver.saved_state_rows_bound(tokens, num_seqs, heads, "cuda")
         assert driver.saved_state_rows(tokens, num_seqs, heads, 128, "cuda") <= bound, case
-        if num_sm // (num_seqs * heads) >= piece_chain.CHAIN_MIN_PIECES_REVERSE:
+        slots = num_sm // (num_seqs * heads)
+        if family == "gdn" and slots < piece_chain.CHAIN_MIN_PIECES:
+            # No GDN forward chains below three slots and GDN hands no uncut entries, so a
+            # two-slot pack keeps no tape (an unread one cost 8 MiB at 4 x 16 heads).
+            assert slots < piece_chain.CHAIN_MIN_PIECES_REVERSE or bound == 0, case
+        if slots >= piece_chain.CHAIN_MIN_PIECES_REVERSE:
             continue
         if mean is None or num_sm // heads < 2:
             expected = 0

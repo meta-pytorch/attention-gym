@@ -85,3 +85,21 @@ def test_backward_driver_rejects_strided_offsets_before_aligning_them():
     offsets = torch.tensor([-1, 0, -1, 8], dtype=torch.int32, device="cuda")[1::2]
     with pytest.raises(ValueError, match="cu_seqlens must be contiguous int32"):
         gdn_driver.gdn_backward(q, q, q, gate, gate, q, offsets, scale=128**-0.5)
+
+
+@pytest.mark.parametrize("operand", ["q", "value"])
+def test_forward_op_names_a_malformed_operand(operand: str) -> None:
+    """A wrong-rank operand gets the launcher's shape error even when no tape is saved."""
+    tokens, heads, dim = 64, 2, 128
+    q, k, value = (
+        torch.randn(1, tokens, heads, dim, device="cuda", dtype=torch.bfloat16) for _ in range(3)
+    )
+    gate = torch.randn(1, tokens, heads, device="cuda", dtype=torch.float32)
+    beta = torch.rand(1, tokens, heads, device="cuda", dtype=torch.float32)
+    cu = torch.tensor([0, tokens], device="cuda", dtype=torch.int32)
+    args = {"q": q, "value": value}
+    args[operand] = args[operand][0]
+    with pytest.raises(ValueError, match=operand):
+        torch.ops.attn_gym.gdn_chunk_warpdrive_packed_fwd(
+            args["q"], k, args["value"], gate, beta, None, cu, dim**-0.5, False, False, False, 0
+        )
