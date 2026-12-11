@@ -57,7 +57,9 @@ PREP_TILE_FRACTION = 0.475
 # packs' steps about 12% more. The current split-versus-uncut A/B: `python benchmarks/chunk_delta.py
 # --op kda --case=packed_8x{1024,3072,4096}_h16 --case packed_skewed_h16 --case
 # packed_30k_plus7_h16`, once with `--length-aware-tokens 0` and once with `off` (the numbers
-# above are from the split-only revision 5fce404d). GB300 is unmeasured.
+# above are from the split-only revision 5fce404d). With reuse (5bbc1adb), a GB300 (152 SMs)
+# matched the GB200 ratios within 0.01, but the balanced 8 x 4096 pack at 32 heads, which never
+# splits (4 SMs per head), paid 2.8% for the chain's extra launches (1.004x on GB200).
 LENGTH_AWARE_MIN_MEAN_TOKENS = 3072
 
 

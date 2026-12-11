@@ -64,7 +64,7 @@ CHAIN_COST_BWD = {
 # `python benchmarks/chunk_delta.py --op gdn --head-dim 128
 # --case=packed_8x{1024,3072,4096,8192}_h16 --case packed_skewed_h16 --case
 # packed_30k_plus7_h16`, once as is and once with `--length-aware-tokens 0` (the numbers above
-# are from the split-only revision 5fce404d). GB300 is unmeasured.
+# are from the split-only revision 5fce404d). Not yet measured on GB300 with the mode on.
 LENGTH_AWARE_MIN_MEAN_TOKENS = None
 
 
