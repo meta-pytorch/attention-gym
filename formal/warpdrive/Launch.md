@@ -42,7 +42,9 @@ domain requires `tiles>0`, `rows=64*tiles<2^31` and `0≤n<2^31`. No OOB fill is
 `MapBound` expressly requires an external interpretation under which those bytes denote
 the schema and actual source address. Device-compatible addresses, live readable source,
 private writable result and CTA shared allocations of the stated sizes, correct argument
-packing and descriptor visibility/lifetime remain launch obligations. Neither recompiling
+packing and descriptor visibility/lifetime remain launch obligations. Since PTX 9.5, a launch
+that relies on out-of-bounds fill also owes a *small* descriptor allocation class, or an
+accessible large-class range ([SpecVersions.md](SpecVersions.md)). Neither recompiling
 the host nor proving `fixtureValid` proves them for an invocation. No GPU run, numeric
 result, synchronization or progress follows from these spatial proofs.
 
