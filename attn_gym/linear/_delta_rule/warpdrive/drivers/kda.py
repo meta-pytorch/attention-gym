@@ -393,16 +393,19 @@ def entry_state_rows_bound(num_seqs, heads_out: int, device):
     """Rows that hold any shape's saved piece states, from the sequence count alone (a symbolic
     size under ``torch.compile``): an uncut forward's entry states take one row per backward
     piece, a wave of at most ``CHAIN_MAX_PIECES`` slots per sequence, and no backward chains
-    below ``CHAIN_MIN_PIECES_REVERSE`` slots (0 rows); a chain forward's ``X`` and ``M`` take
-    ``chain_state_rows_bound``. The buffer is allocated even for token counts whose plans do not
-    pair (the backward runs uncut): sizing it from the token count would guard the graph on it.
-    PyTorch's tensor metadata guards on whether the buffer is empty, so packs without a chain
-    compile their own graph."""
+    below ``CHAIN_MIN_PIECES_REVERSE`` slots (0 rows); a chain forward's ``X`` and ``M``, the
+    length-aware chain's of crowded packs included, take ``chain_state_rows_bound``. The buffer
+    is allocated even for token counts whose plans do not pair (the backward runs uncut): sizing
+    it from the token count would guard the graph on it. PyTorch's tensor metadata guards on
+    whether the buffer is empty, so packs that can chain neither way (a per-head budget under
+    two SMs) compile their own graph."""
     num_sm = get_device_properties(device).multi_processor_count
     slots = num_sm // (num_seqs * heads_out)
     chains = torch.sym_min(1, slots // CHAIN_MIN_PIECES_REVERSE)  # 0 or 1, without a guard
     entries = num_seqs * torch.sym_min(CHAIN_MAX_PIECES, slots) * chains
-    return entries + chain_state_rows_bound(num_seqs, heads_out, device)
+    return entries + chain_state_rows_bound(
+        num_seqs, heads_out, device, LENGTH_AWARE_MIN_MEAN_TOKENS
+    )
 
 
 def _check_entry_states(entry_states, rows, heads_out, dim_v, dim_k, device) -> None:

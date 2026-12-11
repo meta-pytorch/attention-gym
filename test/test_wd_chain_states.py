@@ -179,22 +179,47 @@ def test_retained_graph_backward_reads_unchanged_states(op) -> None:
         assert torch.equal(got, want), name
 
 
+@pytest.mark.parametrize("length_aware", [False, True], ids=["default", "length_aware"])
 @pytest.mark.parametrize("op", ["kda", "gdn"])
-def test_compiled_row_bound_holds_every_chain_forward(op) -> None:
+def test_compiled_row_bound_holds_every_chain_forward(op, length_aware, monkeypatch) -> None:
     """The rows ``torch.compile`` allocates from the sequence count hold the ``X`` and ``M`` of
-    every token count whose plans pair."""
-    from attn_gym.linear._delta_rule.warpdrive.drivers import kda, plan
-
+    every token count whose plans pair, the length-aware chain's of crowded packs included."""
     device = torch.device("cuda")
     driver = _driver(op)
-    for num_seqs in (1, 2, 3, 4):
+    if length_aware:
+        monkeypatch.setattr(driver, "LENGTH_AWARE_MIN_MEAN_TOKENS", 0)
+    for num_seqs in (1, 2, 3, 4, 8, 16):
         for heads in (1, 2, 4, 8, 16, 32):
-            bound = plan.chain_state_rows_bound(num_seqs, heads, device)
-            if op == "kda":
-                assert kda.entry_state_rows_bound(num_seqs, heads, device) >= bound
+            bound = driver.entry_state_rows_bound(num_seqs, heads, device)
             for tokens in (64 << shift for shift in range(13)):
                 slots = driver.chain_state_slots(num_seqs * tokens, num_seqs, heads, 128, device)
                 assert 2 * slots <= bound, (num_seqs, heads, tokens)
+
+
+@pytest.mark.parametrize("op", ["kda", "gdn"])
+def test_length_aware_chain_reads_the_forward_chain_states(op, monkeypatch) -> None:
+    """Both directions of the length-aware chain build the same table from the lengths, so its
+    backward reads the forward's ``X`` and ``M`` too (one row each per piece slot) and keeps the
+    rebuilding backward's bits through a skewed pack with an empty sequence."""
+    driver = _driver(op)
+    monkeypatch.setattr(driver, "LENGTH_AWARE_MIN_MEAN_TOKENS", 0)
+    num_sm = torch.cuda.get_device_properties("cuda").multi_processor_count
+    lengths, heads = [6000, 900, 0, 231], num_sm // 4
+    tokens, num_seqs = sum(lengths), len(lengths)
+    forward = driver.ForwardPlan.build(tokens, num_seqs, heads, 128, "cuda")
+    assert forward.length_aware
+    slots = driver.chain_state_slots(tokens, num_seqs, heads, 128, "cuda")
+    assert slots == forward.piece_slots(num_seqs, heads)
+    operands, state, d_final, d_output, cu = _inputs(op, lengths, heads)
+    rows = _entry_state_rows(op, operands[3], operands[2], cu)
+    assert rows == 2 * slots
+    *_, saved = _forward(op, operands, state, cu, rows)
+    reused = _backward(op, operands, d_output, cu, state, d_final, saved)
+    rebuilt = _backward(op, operands, d_output, cu, state, d_final, None)
+    for name, got, want in zip(("dq", "dk", "dv", "dgate", "dbeta", "dh0"), reused, rebuilt):
+        assert torch.equal(got, want), name
+    poisoned = _backward(op, operands, d_output, cu, state, d_final, torch.full_like(saved, 1e30))
+    assert not torch.equal(poisoned[0], reused[0])
 
 
 @pytest.mark.parametrize("op", ["kda", "gdn"])

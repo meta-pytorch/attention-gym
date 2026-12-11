@@ -848,9 +848,12 @@ a second graph. `chunk_gdn` hands its backward only a chain forward's states: un
 a differentiated call allocates `2 * N * min(16, num_sm // (N·H))` FP32 states whenever that
 slot budget is at least three, even for token counts that do not chain (18 MiB at 1 x 2048
 tokens and 16 heads on a GB300), and packs with `N·H > num_sm / 3` get an empty buffer and their
-own graph. The
-length-aware chain of larger packs hands its backward neither: its forward chains too, and it
-saves no chain states.
+own graph. The length-aware chain of larger packs (`N·H > num_sm / 2`) never meets an uncut
+forward, but its forward and backward build the same piece table from the lengths, so it keeps
+`X` and `M` too: two FP32 states per slot of its `N + num_sm // H` slots (34 MiB at 8 sequences
+and 16 heads on a GB200). Under `torch.compile` KDA allocates them for every such pack (the
+length threshold is a token count), so its buffer is no longer empty there and those packs share
+the first graph.
 
 ² Triton uses 64-token chunks and its own factorization. It builds diagonal inverse blocks in
 FP32 and stores the assembled inverse and attention scores in the Q/K/V kernel dtype. Its

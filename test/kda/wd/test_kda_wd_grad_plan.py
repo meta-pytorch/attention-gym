@@ -351,7 +351,8 @@ def test_every_sm_budget_has_fixtures(num_sm, monkeypatch) -> None:
 
 def test_compiled_entry_state_rows_hold_every_backward_piece() -> None:
     """Under ``torch.compile`` the rows come from the sequence count alone: enough for any
-    token count's backward pieces, and none when no backward of that pack can chain."""
+    token count's backward pieces, and only the length-aware chain's ``X`` and ``M`` when no
+    shared-wave backward of that pack can chain."""
     from attn_gym.linear._delta_rule.warpdrive import piece_chain
     from attn_gym.linear._delta_rule.warpdrive.drivers import kda
 
@@ -363,15 +364,17 @@ def test_compiled_entry_state_rows_hold_every_backward_piece() -> None:
             pieces = kda.entry_state_pieces(num_seqs * tokens, num_seqs, heads, 128, device)
             assert num_seqs * pieces <= rows, (num_seqs, heads, tokens)
         if num_sm // (num_seqs * heads) < piece_chain.CHAIN_MIN_PIECES_REVERSE:
-            assert rows == 0, (num_seqs, heads)
+            slots = piece_chain.min_piece_slots(num_seqs, heads, num_sm)
+            assert rows == 2 * slots, (num_seqs, heads)
 
 
 def _compile_fixture():
     """``(heads, packs, crowded)`` for the compiled graphs, each pack a list of sequence lengths:
     two whose plans pair (seeded backwards), one whose backward runs uncut and one long sequence
     whose forward and backward chain the same pieces (the backward reads the forward chain's
-    ``X`` and ``M``); then two packs of more sequences than leave two slots each (0-row
-    buffers). None when no head count gives them all on this GPU."""
+    ``X`` and ``M``); then packs of more sequences than leave two slots each, two too short for
+    the length-aware chain and one that takes it. None when no head count gives them all on this
+    GPU."""
     from attn_gym.linear._delta_rule.warpdrive.drivers import kda, plan
 
     device = torch.device("cuda")
@@ -386,10 +389,15 @@ def _compile_fixture():
                 kda.BackwardPlan.build(tokens, 1, heads, 128, device).chain
             ):
                 crowded = num_sm // (2 * heads) + 1
+                mean = kda.LENGTH_AWARE_MIN_MEAN_TOKENS
                 return (
                     heads,
                     [[512], [1040], [96], [tokens]],
-                    [[64] * crowded, [48] * (crowded + 3)],
+                    [
+                        [64] * crowded,
+                        [48] * (crowded + 3),
+                        [2 * mean] + [mean] * (crowded - 2) + [0],
+                    ],
                 )
     return None
 
@@ -398,17 +406,19 @@ def test_entry_states_under_fullgraph_compile() -> None:
     """The buffer is sized from the sequence count alone, so one ``torch.compile`` graph serves
     every token count's pairing of the plans: an uncut forward's entry states seed the backward,
     a chain forward's ``X`` and ``M`` replace the backward's own, and an uncut backward leaves
-    the buffer unread (a stale read would move the gradients). Packs with under two slots per sequence allocate 0 rows; PyTorch's
-    contiguity metadata guards on an empty buffer, so they share a second graph. The gradients
-    keep the eager bits."""
+    the buffer unread (a stale read would move the gradients). Packs with under two slots per
+    sequence allocate the length-aware chain's ``X`` and ``M``, which a pack of a long enough
+    mean length reads, so the same graph serves them. The gradients keep the eager bits."""
     from attn_gym.linear._delta_rule.warpdrive.drivers import kda
 
     fixture = _compile_fixture()
     if fixture is None:
         pytest.skip("this GPU's SM budget gives no head count every pairing")
     heads, packs, crowded = fixture
-    for lengths in crowded:
-        assert kda.entry_state_rows_bound(len(lengths), heads, torch.device("cuda")) == 0
+    device = torch.device("cuda")
+    long_pack = crowded[-1]
+    assert kda.ForwardPlan.build(sum(long_pack), len(long_pack), heads, 128, device).length_aware
+    assert kda.chain_state_slots(sum(long_pack), len(long_pack), heads, 128, device)
     torch._dynamo.reset()
     compiled = torch.compile(chunk_kda, fullgraph=True, dynamic=True)
 
@@ -428,11 +438,8 @@ def test_entry_states_under_fullgraph_compile() -> None:
             assert torch.equal(got, want), (lengths[:2], name)
 
     with torch._dynamo.config.patch(error_on_recompile=True):
-        for lengths in packs:
+        for lengths in packs + crowded:
             check(lengths)
-    check(crowded[0])
-    with torch._dynamo.config.patch(error_on_recompile=True):
-        check(crowded[1])
 
 
 @pytest.mark.parametrize("pool", ["long_sequence", "ragged"])

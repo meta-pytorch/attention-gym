@@ -30,6 +30,7 @@ from .plan import BackwardPlan as _BackwardPlan
 from .plan import (
     ChainCost,
     chain_buffers,
+    chain_state_rows_bound,
     chain_state_views,
     int32,
     paired_chain_slots,
@@ -312,8 +313,14 @@ def chain_state_slots(tokens: int, num_seqs: int, heads_out: int, dim_v: int, de
 
 def chain_state_rows(tokens: int, num_seqs: int, heads_out: int, dim_v: int, device) -> int:
     """Rows of the ``X`` and ``M`` a forward of this shape saves for its backward, 0 when the
-    plans do not pair. ``chain_state_rows_bound`` bounds every token count's."""
+    plans do not pair. ``entry_state_rows_bound`` bounds every token count's."""
     return 2 * chain_state_slots(tokens, num_seqs, heads_out, dim_v, device)
+
+
+def entry_state_rows_bound(num_seqs, heads_out: int, device):
+    """``chain_state_rows`` for any token count, from the sequence count alone (a symbolic size
+    under ``torch.compile``); see ``chain_state_rows_bound``."""
+    return chain_state_rows_bound(num_seqs, heads_out, device, LENGTH_AWARE_MIN_MEAN_TOKENS)
 
 
 def gdn_backward(

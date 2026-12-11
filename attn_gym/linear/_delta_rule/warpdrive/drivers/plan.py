@@ -63,8 +63,8 @@ CHAIN_FILL_COST = 1.5
 # slot per sequence. Its table holds num_seqs + num_sm // heads_out slots (piece_chain's
 # min_piece_slots), the most its pieces fill. Each driver takes it from a mean sequence length
 # (its ``length_aware_tokens``), None to keep those packs uncut. Both directions of a driver
-# take the same plan, and no forward hands such a backward piece entry states (the forward
-# chains too).
+# take the same plan and build the same table from the lengths, so the forward hands its backward
+# its chain's piece states (``paired_chain_slots``), never uncut-forward entry states.
 
 
 class ChainCost(NamedTuple):
@@ -360,14 +360,14 @@ def paired_chain_slots(
     (``chain_state_views``; NOTE [Piece entry states] in ``drivers.kda``), 0 unless both chain
     the same piece table. The forward sizes and fills the saved states with its backward plan,
     and the backward passes the plan it runs, so the backward reads the states only when it
-    recomputes the very pieces the forward saved. A length-aware plan saves none."""
+    recomputes the very pieces the forward saved. Length-aware plans pair too: both directions
+    build the same table from the same lengths."""
     forward = forward_plan.build(tokens, num_seqs, heads_out, dim_v, device)
-    if (
-        not forward.chain
-        or forward.length_aware
-        or (forward.pieces, forward.length_aware_sms)
-        != (backward.pieces, backward.length_aware_sms)
-    ):
+    same_table = (forward.pieces, forward.length_aware_sms) == (
+        backward.pieces,
+        backward.length_aware_sms,
+    )
+    if not forward.chain or not same_table:
         return 0
     return forward.piece_slots(num_seqs, heads_out)
 
@@ -405,15 +405,23 @@ def chain_state_views(
     return {"state_x": rows[:num_pieces], "state_m": rows[num_pieces : 2 * num_pieces]}
 
 
-def chain_state_rows_bound(num_seqs, heads_out: int, device):
+def chain_state_rows_bound(num_seqs, heads_out: int, device, length_aware_tokens: int | None):
     """Rows of the ``X`` and ``M`` a chain forward saves (``chain_state_views``) for any token
     count of ``num_seqs`` sequences, from the sequence count alone (a symbolic size under
-    ``torch.compile``, which then does not guard on the token count): every piece table is one
-    wave of at most ``CHAIN_MAX_PIECES`` slots per sequence, and no forward chains below
-    ``CHAIN_MIN_PIECES`` slots (0 rows)."""
-    slots = _num_sm(device) // (num_seqs * heads_out)
+    ``torch.compile``, which then does not guard on the token count): every shared-wave piece
+    table is one wave of at most ``CHAIN_MAX_PIECES`` slots per sequence, and no forward chains
+    below ``CHAIN_MIN_PIECES`` slots. Below ``CHAIN_MIN_PIECES_REVERSE`` slots a driver whose
+    ``length_aware_tokens`` enables the length-aware chain may chain ``num_seqs`` plus the
+    per-head SM budget slots (``min_piece_slots``; NOTE [Length-aware chain plan])."""
+    num_sm = _num_sm(device)
+    slots = num_sm // (num_seqs * heads_out)
     chains = torch.sym_min(1, slots // CHAIN_MIN_PIECES)  # 0 or 1, without a guard
-    return 2 * num_seqs * torch.sym_min(CHAIN_MAX_PIECES, slots) * chains
+    rows = 2 * num_seqs * torch.sym_min(CHAIN_MAX_PIECES, slots) * chains
+    budget = num_sm // heads_out
+    if length_aware_tokens is None or budget < 2:
+        return rows
+    crowded = 1 - torch.sym_min(1, slots // CHAIN_MIN_PIECES_REVERSE)  # 0 or 1, without a guard
+    return rows + 2 * (num_seqs + budget) * crowded
 
 
 def chain_buffers(
