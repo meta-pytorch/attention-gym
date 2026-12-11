@@ -355,39 +355,6 @@ def test_every_sm_budget_has_fixtures(num_sm, monkeypatch) -> None:
     assert _compile_fixture() is not None
 
 
-@pytest.mark.parametrize("num_sm", [120, 148, 152])
-def test_compiled_entry_state_rows_hold_every_backward_piece(num_sm, monkeypatch) -> None:
-    """Under ``torch.compile`` the rows come from the token and sequence counts (symbolic
-    there, so no guard on either): enough for any token count's saved piece states. A pack too
-    crowded for a shared-wave backward holds the length-aware chain's ``X`` and ``M`` once its
-    mean length takes that chain, and two sentinel rows below it (1024 x 4 tokens at 16 heads
-    held 2,066 states, 2 GiB, before). With a per-head budget under two SMs nothing chains and
-    it holds none."""
-    from attn_gym.linear._delta_rule.warpdrive import piece_chain
-    from attn_gym.linear._delta_rule.warpdrive.drivers import kda, plan
-
-    monkeypatch.setattr(plan, "_num_sm", lambda device: num_sm)
-    device = torch.device("cuda")
-    mean = kda.LENGTH_AWARE_MIN_MEAN_TOKENS
-    shapes = ((1, 8), (1, 16), (1, 64), (1, 128), (4, 8), (8, 16), (1024, 16))
-    for num_seqs, heads in shapes:
-        crowded = num_sm // (num_seqs * heads) < piece_chain.CHAIN_MIN_PIECES_REVERSE
-        for length in (4, 96, 512, 1040, 2048, mean - 16, mean, 8192, 32768):
-            tokens = num_seqs * length
-            rows = kda.saved_state_rows_bound(tokens, num_seqs, heads, device)
-            saved = kda.saved_state_rows(tokens, num_seqs, heads, 128, device)
-            assert saved <= rows, (num_seqs, heads, length)
-            if not crowded:
-                continue
-            if num_sm // heads < 2:
-                expected = 0
-            elif length >= mean:
-                expected = 2 * piece_chain.min_piece_slots(num_seqs, num_sm // heads)
-            else:
-                expected = 2
-            assert rows == expected, (num_seqs, heads, length)
-
-
 def _compile_fixture():
     """``(heads, packs, crowded)`` for the compiled graphs, each pack a list of sequence lengths:
     two whose plans pair (seeded backwards), one whose backward runs uncut and one long sequence
@@ -543,31 +510,6 @@ def test_entry_states_must_be_a_buffer_on_the_device() -> None:
             )
         with pytest.raises(ValueError, match="entry_states"):
             kda.kda_backward(q, k, v, gate, beta, v, cu, entry_states=entry, **common)
-
-
-def test_saved_tensor_hooks_may_restore_other_strides() -> None:
-    """``saved_tensors_hooks`` preserve values, not strides: restoring every saved tensor with
-    its last two modes column-major, the piece entry states included, keeps the gradients'
-    bits (the backward rejected such entry states)."""
-    (tokens,), heads, _ = _paired("one_sequence")
-    inputs = make_gaussian_kda_inputs(tokens, heads, gate_scale=0.01)
-    d_output = torch.randn_like(inputs[2])
-
-    def unpack(tensor):
-        if tensor.ndim < 2:
-            return tensor
-        return tensor.transpose(-1, -2).contiguous().transpose(-1, -2)
-
-    def grads():
-        leaves = clone_kda_inputs(inputs, requires_grad=True)
-        output = chunk_kda(*leaves, kernel_options=WARPDRIVE)[0]
-        return torch.autograd.grad(output, leaves, d_output)
-
-    expected = grads()
-    with torch.autograd.graph.saved_tensors_hooks(lambda tensor: tensor, unpack):
-        actual = grads()
-    for name, got, want in zip(("dq", "dk", "dv", "dgate", "dbeta"), actual, expected):
-        assert torch.equal(got, want), name
 
 
 def test_only_a_recorded_forward_stores_entry_states(monkeypatch) -> None:

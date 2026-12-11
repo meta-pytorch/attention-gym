@@ -14,6 +14,7 @@ import pytest
 
 pytest.importorskip("cutlass.cute", reason="the warpdrive backend requires CuTeDSL")
 
+from attn_gym.linear._delta_rule.warpdrive import piece_chain
 from attn_gym.linear._delta_rule.warpdrive.drivers import gdn, kda, plan
 
 NUM_SM = 152
@@ -109,29 +110,24 @@ def test_length_aware_chain_gating(tokens, num_seqs, heads, min_mean_tokens, exp
     assert plan.length_aware_chain(tokens, num_seqs, heads, NUM_SM, min_mean_tokens) == expected
 
 
-def plans(driver, tokens, num_seqs, heads, length_aware_tokens):
-    """The driver's ``(forward, backward)`` plans at D=128 for a length-aware threshold."""
-    common = {"b_t": driver.B_T, "length_aware_tokens": length_aware_tokens}
-    forward = plan.ForwardPlan.for_shape(
-        tokens, num_seqs, heads, 128, "cuda", chain_cost=driver.CHAIN_COST_FWD[128], **common
-    )
-    backward = plan.BackwardPlan.for_shape(
-        tokens, num_seqs, heads, "cuda", chain_cost=driver.CHAIN_COST_BWD[128], **common
-    )
-    return forward, backward
-
-
 @pytest.mark.parametrize("family", DRIVERS)
-def test_length_aware_chain_keeps_every_other_plan(family):
+def test_length_aware_chain_keeps_every_other_plan(family, monkeypatch):
     """Turning the mode on (at any mean length) changes only shapes that neither exact chain
     takes and the gating admits; there both directions take it, with one slot per sequence plus
     each head's share of the SMs as the span budget."""
     driver = DRIVERS[family]
+
+    def plans(shape, length_aware_tokens):
+        monkeypatch.setattr(driver, "LENGTH_AWARE_MIN_MEAN_TOKENS", length_aware_tokens)
+        return driver.ForwardPlan.build(*shape, 128, "cuda"), driver.BackwardPlan.build(
+            *shape, 128, "cuda"
+        )
+
     grid = itertools.product((1, 2, 3, 4, 5, 8, 16, 64), (2, 4, 8, 16, 32, 64, 76, 96))
     for (num_seqs, heads), mean in itertools.product(grid, (256, 2048, 3072, 16384)):
         shape = (num_seqs * mean, num_seqs, heads)
         takes = plan.length_aware_chain(*shape, NUM_SM, 0)
-        old, new = plans(driver, *shape, None), plans(driver, *shape, 0)
+        old, new = plans(shape, None), plans(shape, 0)
         for before, after in zip(old, new, strict=True):
             assert not (before.chain and takes), shape
             if not takes:
@@ -139,3 +135,38 @@ def test_length_aware_chain_keeps_every_other_plan(family):
                 continue
             budget = NUM_SM // heads
             assert after.chain == plan.PieceTable(num_seqs + budget, budget), shape
+
+
+@pytest.mark.parametrize("num_sm", [120, 148, 152])
+@pytest.mark.parametrize("length_aware", [False, True], ids=["default", "forced_on"])
+@pytest.mark.parametrize("family", DRIVERS)
+def test_symbolic_saved_state_rows_hold_every_eager_tape(
+    family, length_aware, num_sm, monkeypatch
+):
+    """Under ``torch.compile`` the saved-state rows come from the token and sequence counts
+    (symbolic there, so no guard on either): enough for the piece states any pack's plans save.
+    Where no shared-wave backward fits, the bound is exact: the length-aware chain's ``X`` and
+    ``M`` once the mean length takes that chain, two sentinel rows below it (1024 x 4 tokens at
+    16 heads held 2,066 states, 2 GiB, before), and none with a per-head budget under two SMs
+    or the mode off."""
+    driver = DRIVERS[family]
+    monkeypatch.setattr(plan, "_num_sm", lambda device: num_sm)
+    if length_aware:
+        monkeypatch.setattr(driver, "LENGTH_AWARE_MIN_MEAN_TOKENS", 0)
+    mean = driver.LENGTH_AWARE_MIN_MEAN_TOKENS
+    edges = (mean - 16, mean) if mean else ()
+    lengths = (4, 64, 96, 512, 1040, 2048, *edges, 8192, 32768, 262144)
+    shapes = itertools.product((1, 2, 3, 4, 8, 16, 1024), (1, 2, 4, 8, 16, 32, 64, 128))
+    for (num_seqs, heads), length in itertools.product(shapes, lengths):
+        tokens, case = num_seqs * length, (num_seqs, heads, length)
+        bound = driver.saved_state_rows_bound(tokens, num_seqs, heads, "cuda")
+        assert driver.saved_state_rows(tokens, num_seqs, heads, 128, "cuda") <= bound, case
+        if num_sm // (num_seqs * heads) >= piece_chain.CHAIN_MIN_PIECES_REVERSE:
+            continue
+        if mean is None or num_sm // heads < 2:
+            expected = 0
+        elif length >= mean:
+            expected = 2 * piece_chain.min_piece_slots(num_seqs, num_sm // heads)
+        else:
+            expected = 2
+        assert bound == expected, case

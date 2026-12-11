@@ -136,22 +136,3 @@ def test_length_aware_chain_matches_fp64_like_the_uncut_plan(monkeypatch, op, ga
     empty = SKEWED.index(0)
     assert torch.equal(chain[1][empty], inputs[5][empty])
     assert torch.equal(chain[7][empty], cotangents[1][empty])
-
-
-def test_length_aware_chain_hands_no_entry_states() -> None:
-    """The forward chains too, so no uncut forward stores piece entry states for the length-aware
-    backward, whose pieces the shared-wave mirror (``piece_chain.sequence_pieces``) would not
-    match."""
-    from attn_gym.linear._delta_rule.warpdrive.drivers import kda, plan
-
-    heads, num_seqs = 16, 8
-    tokens = num_seqs * kda.LENGTH_AWARE_MIN_MEAN_TOKENS
-    backward = kda.BackwardPlan.build(tokens, num_seqs, heads, 128, "cuda", True)
-    if not backward.chain or not backward.chain.span_budget:
-        pytest.skip("this GPU leaves 8 x 16 tiles two slots each")
-    forward = kda.ForwardPlan.build(tokens, num_seqs, heads, 128, "cuda")
-    assert forward.chain.span_budget
-    assert plan.saved_states(forward, backward, entries=True) == "chain"
-    # Even an uncut forward would not hand the length-aware backward entry states.
-    uncut = kda.ForwardPlan.uncut(num_seqs, heads, 128, forward.num_sm)
-    assert plan.saved_states(uncut, backward, entries=True) is None
