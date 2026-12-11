@@ -625,11 +625,11 @@ class KdaPrefill(WarpSpecialized):
         offsets = None
         if cutlass.const_expr(self.inverse_load_ahead):
             offsets = self.inverse_offsets(lane)
+        epoch = Int32(0)  # chunks loaded, across work items
         while work.valid:
             unit, _, _ = work.item
             total = params.work_count[0]
             tile = Int32(unit)
-            epoch = Int32(0)
             while tile < total:
                 fields = self.item(params, tile)
                 input_tiles, beta_weights, decay_keys, chunk_inverse, epoch = self.load_item(
@@ -833,11 +833,11 @@ class KdaPrefill(WarpSpecialized):
         barrier = self.gate_prefix_sync[stage]
         entry_row = self.entry_row(warp, lane)
         raw_next = Int32(0)  # both instances join every input_tiles epoch
+        cum_base = Int32(0)  # chunks before the current tile, across work items: input epochs
         while work.valid:
             unit, _, _ = work.item
             total = params.work_count[0]
             tile = Int32(unit)
-            cum_base = Int32(0)
             while tile < total:
                 batch, head_o, v_offset, _ws, write_end, compute_start, _s, seqlen, _t = self.item(
                     params, tile
@@ -887,6 +887,8 @@ class KdaPrefill(WarpSpecialized):
                 cum_base += n_local
                 next_work_item, tile = next_tile(next_work_item, skip_fence="before")
             work.advance()
+        if raw_next < cum_base:  # the other instance took the last chunk: release its stage
+            input_tiles.consume_unread(skip_fence="both", reason=BOTH_FENCES_COVERED)
         return input_tiles, decay_keys, q_decay_k_restore, next_work_item, work
 
     @cute.jit
@@ -1696,11 +1698,11 @@ class KdaPrefill(WarpSpecialized):
     ):
         lane = me.lane
         offsets = self.inverse_offsets(lane)
+        epoch = Int32(0)  # chunks before the current tile, across work items
         while work.valid:
             unit, _, _ = work.item
             total = params.work_count[0]
             tile = Int32(unit)
-            epoch = Int32(0)
             while tile < total:
                 _b, _h, _v, _ws, write_end, compute_start, _s, _len, _t = self.item(params, tile)
                 for local in cutlass.range(write_end - compute_start, unroll=1):

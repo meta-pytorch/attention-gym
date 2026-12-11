@@ -605,11 +605,11 @@ class KdaRecompute(WarpSpecialized):
         barrier = self.exchange_sync[stage]
         raw_next = Int32(0)  # next raw epoch this instance takes (both instances join raw)
         rows_before = Int32(0)  # checkpoint rows of the CTA's earlier items
+        cum_base = Int32(0)  # chunks before the current tile, across work items: raw epochs
         while work.valid:
             unit, _, _ = work.item
             total = params.work_count[0]
             tile = Int32(unit)
-            cum_base = Int32(0)
             while tile < total:
                 _b, _h, write_start, write_end, compute_start, _s, seqlen = self.item(params, tile)
                 n_local = write_end - compute_start
@@ -651,6 +651,8 @@ class KdaRecompute(WarpSpecialized):
                 cum_base += n_local
                 sched, tile = next_tile(sched, skip_fence="before")
             work.advance()
+        if raw_next < cum_base:  # the other instance took the last chunk: release its stage
+            raw.consume_unread(skip_fence="both", reason=BOTH_FENCES_COVERED)
         return raw, kk, restore, sched, work
 
     @cute.jit
