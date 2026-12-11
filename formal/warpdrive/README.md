@@ -1,5 +1,7 @@
 # Kernel contracts for Warpdrive
 
+**Definition first: [what "formally verified" means for a Warpdrive kernel](Verified.md)** ([Lean](Warpdrive/Verified.lean)). It fixes the clauses, the trusted base and the evidence grades, and records the status at this commit: no kernel is formally verified yet.
+
 **Start here: [Warpdrive GEMM Walkthrough](gemm_walkthrough.html) ([run the notebook](gemm_walkthrough.ipynb)).** Follow one real output tile from the TMA load through MMA to the predicated store, and test what it means for both input copies to have completed. The [companion proof walkthrough](verified.html) ([notebook](verified.ipynb)) compares a valid reader, a late load and a copy of the wrong tile. [Bring your own claim](Extend.md) shows how to specialize a theorem without changing the runtime. The [kernel contract map](KernelContracts.md) covers work assignment, token freshness, publication, safe reuse and progress.
 
 [Default and optional proofs](Extend.md): for the supported `Tma → Threads` profile the offline checker supplies the managed handoff with no user-written Lean. Authors may import `Capture.handoff` and prove properties of their own stores in a [separate file](clients/OwnOutput.lean).
