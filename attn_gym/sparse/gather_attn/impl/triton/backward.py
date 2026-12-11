@@ -520,7 +520,7 @@ def _gather_attn_bwd_dlocal_kv_tma(
     )
 
 
-@triton.jit(do_not_specialize_on_alignment=["SPARSE_SEQ_LEN"])
+@triton.jit(do_not_specialize=["first_key"])
 def _gather_attn_bwd_dsparse_kv(
     query_ptr,
     sparse_kv_ptr,
@@ -539,7 +539,7 @@ def _gather_attn_bwd_dsparse_kv(
     H: tl.constexpr,
     S,
     D: tl.constexpr,
-    SPARSE_SEQ_LEN,
+    first_key,
     TOPK: tl.constexpr,
     SCALE: tl.constexpr,
     USE_INT64_OFFSETS: tl.constexpr,
@@ -562,7 +562,10 @@ def _gather_attn_bwd_dsparse_kv(
     LSE_STRIDES = offset_strides(LSE_STRIDES, USE_INT64_OFFSETS)
     GRAD_SPARSE_KV_STRIDES = offset_strides(GRAD_SPARSE_KV_STRIDES, USE_INT64_OFFSETS)
 
-    sparse_index = tl.program_id(0).to(S.dtype)
+    output_row = tl.program_id(0).to(S.dtype)
+    sparse_index = output_row
+    if ROPE_DIM:
+        sparse_index += first_key.to(S.dtype)
     batch_head = tl.program_id(1)
     head = batch_head % H
     batch = batch_head // H
@@ -693,7 +696,7 @@ def _gather_attn_bwd_dsparse_kv(
         grad_sparse_kv_ptr
         + batch * GRAD_SPARSE_KV_STRIDES[0]
         + head * GRAD_SPARSE_KV_STRIDES[1]
-        + sparse_index * GRAD_SPARSE_KV_STRIDES[2]
+        + output_row * GRAD_SPARSE_KV_STRIDES[2]
         + offsets_d * GRAD_SPARSE_KV_STRIDES[3],
         grad_value,
         mask=dimension_mask,
@@ -704,7 +707,7 @@ def _gather_attn_bwd_dsparse_kv(
             grad_sparse_rope_ptr
             + batch * GRAD_SPARSE_ROPE_STRIDES[0]
             + head * GRAD_SPARSE_ROPE_STRIDES[1]
-            + sparse_index * GRAD_SPARSE_ROPE_STRIDES[2]
+            + output_row * GRAD_SPARSE_ROPE_STRIDES[2]
             + offsets_rope * GRAD_SPARSE_ROPE_STRIDES[3],
             tl.sum(grad_rope * (dot_rows[:, None] == 0), axis=0) * SCALE,
         )
@@ -1228,7 +1231,12 @@ def _launch_backward(
                 kv_indices, sparse_seq_len, cu_seqlens, cu_seqlens_k
             )
         assert selected_queries is not None and block_offsets is not None
-        rope_args = {}
+        # Keep all heads for each key in one reduction. Only the sequence axis is tiled.
+        chunk_keys = sparse_seq_len
+        if rope_dim:
+            bytes_per_row = 4 * batch * heads * (head_dim + rope_dim)
+            chunk_keys = min(sparse_seq_len, max(1, (128 << 20) // bytes_per_row))
+        sparse_args = {"SPARSE_SEQ_LEN": sparse_seq_len}
         grad_sparse_rope_partials = None
         # The per-head output-owned kernel supports RoPE and bounds D=512 tile storage.
         if use_shared_schedule and head_dim != 512 and not rope_dim:
@@ -1245,14 +1253,15 @@ def _launch_backward(
             )
         else:
             grad_sparse_kv_partials = sparse_kv.new_empty(
-                sparse_kv.shape, dtype=torch.float32 if rope_dim else partial_dtype
+                (batch, heads, chunk_keys, head_dim),
+                dtype=torch.float32 if rope_dim else partial_dtype,
             )
             grad_sparse_rope_partials = (
-                torch.empty(sparse_rope.shape, device=sparse_rope.device, dtype=torch.float32)
+                sparse_rope.new_empty((batch, heads, chunk_keys, rope_dim), dtype=torch.float32)
                 if rope_dim
                 else None
             )
-            rope_args = {
+            sparse_args = {
                 "query_rope_ptr": query_rope,
                 "sparse_rope_ptr": sparse_rope,
                 "grad_sparse_rope_ptr": grad_sparse_rope_partials,
@@ -1262,48 +1271,64 @@ def _launch_backward(
                 "ROPE_DIM": rope_dim,
             }
             sparse_kernel = _BWD_DSPARSE_KV
-            sparse_grid = (sparse_seq_len, batch * heads)
 
-        launch_addressed(
-            sparse_kernel[sparse_grid],
-            query,
-            sparse_kv,
-            selected_queries,
-            block_offsets,
-            output,
-            grad_output,
-            lse,
-            grad_sparse_kv_partials,
-            QUERY_STRIDES=query.stride(),
-            SPARSE_KV_STRIDES=sparse_kv.stride(),
-            SELECTED_QUERIES_STRIDES=selected_queries.stride(),
-            BLOCK_OFFSETS_STRIDES=block_offsets.stride(),
-            LSE_STRIDES=lse.stride(),
-            GRAD_SPARSE_KV_STRIDES=grad_sparse_kv_partials.stride(),
-            H=heads,
-            S=seq_len,
-            D=head_dim,
-            SPARSE_SEQ_LEN=sparse_seq_len,
-            TOPK=topk,
-            SCALE=scale,
-            # A CSR run can start off a block boundary; include its final masked lanes.
-            int64_offsets=seq_len * topk + 64 >= 2**31,
-            BLOCK_D=block_d,
-            autotune=autotune,
-            **rope_args,
-        )
-        if combined_pool:
-            grad_sparse_kv_partials.add_(grad_local_kv)
-            grad_local_kv = None
-        grad_sparse_kv = (
-            grad_sparse_kv_partials.sum(dim=1, keepdim=True)
-            if share_kv
-            else grad_sparse_kv_partials
-        ).to(sparse_kv.dtype)
-        if rope_dim:
-            grad_sparse_rope = grad_sparse_rope_partials.sum(dim=1, keepdim=True).to(
-                sparse_rope.dtype
+        tiled = chunk_keys < sparse_seq_len
+        if tiled:
+            grad_sparse_kv = sparse_kv.new_empty((batch, 1, sparse_seq_len, head_dim))
+            grad_sparse_rope = sparse_rope.new_empty((batch, 1, sparse_seq_len, rope_dim))
+        for first_key in range(0, sparse_seq_len, chunk_keys):
+            rows = min(chunk_keys, sparse_seq_len - first_key)
+            if sparse_kernel is _BWD_DSPARSE_KV:
+                sparse_args["first_key"] = first_key
+                sparse_grid = (rows, batch * heads)
+            launch_addressed(
+                sparse_kernel[sparse_grid],
+                query,
+                sparse_kv,
+                selected_queries,
+                block_offsets,
+                output,
+                grad_output,
+                lse,
+                grad_sparse_kv_partials,
+                QUERY_STRIDES=query.stride(),
+                SPARSE_KV_STRIDES=sparse_kv.stride(),
+                SELECTED_QUERIES_STRIDES=selected_queries.stride(),
+                BLOCK_OFFSETS_STRIDES=block_offsets.stride(),
+                LSE_STRIDES=lse.stride(),
+                GRAD_SPARSE_KV_STRIDES=grad_sparse_kv_partials.stride(),
+                H=heads,
+                S=seq_len,
+                D=head_dim,
+                TOPK=topk,
+                SCALE=scale,
+                # Include the masked lanes after the final CSR run.
+                int64_offsets=seq_len * topk + 64 >= 2**31,
+                BLOCK_D=block_d,
+                autotune=autotune,
+                **sparse_args,
             )
+            if tiled:
+                dest = slice(first_key, first_key + rows)
+                grad_sparse_kv[:, :, dest].copy_(
+                    grad_sparse_kv_partials[:, :, :rows].sum(dim=1, keepdim=True)
+                )
+                grad_sparse_rope[:, :, dest].copy_(
+                    grad_sparse_rope_partials[:, :, :rows].sum(dim=1, keepdim=True)
+                )
+        if not tiled:
+            if combined_pool:
+                grad_sparse_kv_partials.add_(grad_local_kv)
+                grad_local_kv = None
+            grad_sparse_kv = (
+                grad_sparse_kv_partials.sum(dim=1, keepdim=True)
+                if share_kv
+                else grad_sparse_kv_partials
+            ).to(sparse_kv.dtype)
+            if rope_dim:
+                grad_sparse_rope = grad_sparse_rope_partials.sum(dim=1, keepdim=True).to(
+                    sparse_rope.dtype
+                )
 
     if share_kv and window and not combined_pool:
         grad_local_kv = grad_local_kv.sum(dim=1, keepdim=True).to(local_kv.dtype)
