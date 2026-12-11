@@ -11,14 +11,12 @@ from attn_gym.linear._delta_rule.span import pack_dense_batch
 from attn_gym.linear._delta_rule.state_checkpoints import state_checkpoint_op_args
 from attn_gym.linear._delta_rule.validation import require_inference_only, tracks_grad
 from attn_gym.linear._delta_rule.wd_support import HEAD_DIMS, IO_DTYPE_NAMES
+from attn_gym.linear._delta_rule.wd_support import entry_state_rows as _entry_state_rows
 from attn_gym.linear.gdn.impl.warpdrive_ops import (
     chunk_gdn_warpdrive_packed_bwd_op,
     chunk_gdn_warpdrive_packed_bwd_with_state_op,
-    chunk_gdn_warpdrive_packed_fwd_entry_states_op,
     chunk_gdn_warpdrive_packed_fwd_op,
     chunk_gdn_warpdrive_packed_fwd_paged_op,
-    chunk_gdn_warpdrive_packed_fwd_with_initial_state_op,
-    chunk_gdn_warpdrive_packed_fwd_with_state_op,
     validate_warpdrive_available,
 )
 from attn_gym.linear.types import StateCheckpoints
@@ -61,17 +59,10 @@ def packed_backward(
 
 
 def entry_state_rows(gate: Tensor, value: Tensor, cu_seqlens: Tensor):
-    """Rows of the FP32 piece states a chain forward hands a chain backward over the same pieces,
-    for this packed ``[1, T, H]`` gate; None when no such pair of plans runs. Under
-    ``torch.compile`` the rows hold any token count's (``saved_state_rows_bound``), so the graph
-    does not guard on it."""
+    """``wd_support.entry_state_rows`` for this packed ``[1, T, H]`` scalar-GDN gate."""
     from attn_gym.linear._delta_rule.warpdrive.drivers import gdn as driver
 
-    num_seqs, heads = cu_seqlens.shape[0] - 1, gate.shape[2]
-    if torch.compiler.is_compiling():
-        return driver.saved_state_rows_bound(gate.shape[1], num_seqs, heads, gate.device)
-    rows = driver.saved_state_rows(gate.shape[1], num_seqs, heads, value.shape[-1], gate.device)
-    return rows or None
+    return _entry_state_rows(driver, gate, value, cu_seqlens)
 
 
 class ChunkGdnWarpdrivePacked(torch.autograd.Function):
@@ -105,35 +96,34 @@ class ChunkGdnWarpdrivePacked(torch.autograd.Function):
         ctx.scale = scale
         ctx.split_backward = split_backward
         ctx.batch_invariant = batch_invariant
-        entry_states = entry_rows = None
+        entry_rows = None
         if differentiated and not (split_forward or split_backward or batch_invariant):
             entry_rows = entry_state_rows(gate, value, cu_seqlens)
-        if entry_rows is not None:
-            output, final_state, entry_states = chunk_gdn_warpdrive_packed_fwd_entry_states_op(
-                q,
-                k,
-                value,
-                gate,
-                beta,
-                initial_state,
-                cu_seqlens,
-                scale,
-                output_final_state,
-                entry_rows,
-            )
-        elif output_final_state:
-            output, final_state = chunk_gdn_warpdrive_packed_fwd_with_state_op(
-                q, k, value, gate, beta, initial_state, cu_seqlens, scale, batch_invariant
-            )
-        elif initial_state is None:
-            output = chunk_gdn_warpdrive_packed_fwd_op(
-                q, k, value, gate, beta, cu_seqlens, split_forward, scale, batch_invariant
-            )
-        else:
-            output = chunk_gdn_warpdrive_packed_fwd_with_initial_state_op(
-                q, k, value, gate, beta, initial_state, cu_seqlens, scale, batch_invariant
-            )
-        ctx.save_for_backward(q, k, value, gate, beta, initial_state, cu_seqlens, entry_states)
+        saves_states = entry_rows is not None
+        output, final_state, entry_states = chunk_gdn_warpdrive_packed_fwd_op(
+            q,
+            k,
+            value,
+            gate,
+            beta,
+            initial_state,
+            cu_seqlens,
+            scale,
+            split_forward,
+            batch_invariant,
+            output_final_state,
+            entry_rows if saves_states else 0,
+        )
+        ctx.save_for_backward(
+            q,
+            k,
+            value,
+            gate,
+            beta,
+            initial_state,
+            cu_seqlens,
+            entry_states if saves_states else None,
+        )
         ctx.set_materialize_grads(False)
         if output_final_state:
             return output, final_state

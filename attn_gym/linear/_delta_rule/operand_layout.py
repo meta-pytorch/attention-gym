@@ -13,7 +13,7 @@ from __future__ import annotations
 import torch
 from torch import Tensor
 
-from attn_gym._backends.cute import tensor_supports_contiguous_dim
+from attn_gym._backends.cute import normalize_compact_tensor, tensor_supports_contiguous_dim
 
 
 def normalize_scalar_rows(tensor: Tensor) -> Tensor:
@@ -30,4 +30,13 @@ def normalize_cu_seqlens(cu_seqlens: Tensor) -> Tensor:
     return cu_seqlens.clone(memory_format=torch.contiguous_format)
 
 
-__all__ = ["normalize_cu_seqlens", "normalize_scalar_rows"]
+def normalize_saved_states(states: Tensor | None) -> Tensor | None:
+    """Copy the piece states a forward saved for its backward unless they are compact rows: a
+    saved-tensor hook may restore other strides. Only for operator inputs; the forward's own
+    output buffer must stay the tensor the kernels write."""
+    if states is None:
+        return None
+    return normalize_compact_tensor(states, alignment_bytes=16)
+
+
+__all__ = ["normalize_cu_seqlens", "normalize_saved_states", "normalize_scalar_rows"]

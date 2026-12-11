@@ -17,8 +17,6 @@ from attn_gym.linear.gdn.impl.warpdrive_ops import (
     chunk_gdn_warpdrive_packed_bwd_op,
     chunk_gdn_warpdrive_packed_bwd_with_state_op,
     chunk_gdn_warpdrive_packed_fwd_op,
-    chunk_gdn_warpdrive_packed_fwd_with_initial_state_op,
-    chunk_gdn_warpdrive_packed_fwd_with_state_op,
 )
 from attn_gym.testing.gdn import (
     gdn_reference_vjp,
@@ -203,28 +201,24 @@ def test_gdn_wd_raw_operator_registration() -> None:
     d_state = torch.randn_like(state)
     scale = 128**-0.5
     test_utils = ("test_schema", "test_faketensor", "test_aot_dispatch_dynamic")
-    # The split flag does not change schemas or fake layouts; True also routes the split scheduler.
-    torch.library.opcheck(
-        chunk_gdn_warpdrive_packed_fwd_op,
-        (q, k, value, gate, beta, cu_seqlens, True, scale),
-        test_utils=test_utils,
-    )
+    # Neither schedule flag changes schemas or fake layouts; each routes its own scheduler.
+    for split, invariant in ((True, False), (False, True)):
+        torch.library.opcheck(
+            chunk_gdn_warpdrive_packed_fwd_op,
+            (q, k, value, gate, beta, None, cu_seqlens, scale, split, invariant, False, 0),
+            test_utils=test_utils,
+        )
     torch.library.opcheck(
         chunk_gdn_warpdrive_packed_bwd_op,
         (q, k, value, gate, beta, d_output, cu_seqlens, True, scale),
         test_utils=test_utils,
     )
-    torch.library.opcheck(
-        chunk_gdn_warpdrive_packed_fwd_with_initial_state_op,
-        (q, k, value, gate, beta, state, cu_seqlens, scale),
-        test_utils=test_utils,
-    )
     operands = (q, k, value, gate, beta)
     permuted = tuple(t.movedim(1, -1).contiguous().movedim(-1, 1) for t in operands)
-    for entry_state in (None, state.transpose(-2, -1)):
+    for entry_state, final in ((state, False), (None, True), (state.transpose(-2, -1), True)):
         torch.library.opcheck(
-            chunk_gdn_warpdrive_packed_fwd_with_state_op,
-            (*permuted, entry_state, cu_seqlens, scale),
+            chunk_gdn_warpdrive_packed_fwd_op,
+            (*permuted, entry_state, cu_seqlens, scale, False, False, final, 0),
             test_utils=test_utils,
         )
     # A final state without an entry state routes its cotangent through the no-state backward.

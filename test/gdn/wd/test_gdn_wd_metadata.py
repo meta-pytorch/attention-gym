@@ -14,12 +14,8 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires 
 
 
 @pytest.mark.parametrize(
-    "op",
-    [
-        warpdrive_ops.chunk_gdn_warpdrive_packed_fwd_op,
-        warpdrive_ops.chunk_gdn_warpdrive_packed_fwd_with_initial_state_op,
-        warpdrive_ops.chunk_gdn_warpdrive_packed_fwd_with_state_op,
-    ],
+    ("seeded", "output_final_state"),
+    [(False, False), (True, False), (True, True)],
     ids=["no-state", "initial-only", "with-state"],
 )
 @pytest.mark.parametrize(
@@ -32,7 +28,9 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires 
         ("cpu", "same device"),
     ],
 )
-def test_raw_forward_rejects_metadata_before_device_reads(op, invalid, requirement, monkeypatch):
+def test_raw_forward_rejects_metadata_before_device_reads(
+    seeded, output_final_state, invalid, requirement, monkeypatch
+):
     """Raw callers must not reach the warpdrive kernels with a malformed metadata tensor."""
     backend = Mock(side_effect=AssertionError("malformed metadata reached the warpdrive backend"))
     monkeypatch.setattr(warpdrive_ops, "_forward_backend", backend)
@@ -49,13 +47,11 @@ def test_raw_forward_rejects_metadata_before_device_reads(op, invalid, requireme
             offsets = torch.tensor([0, 8], dtype=torch.int64, device="cuda")
         case "cpu":
             offsets = torch.tensor([0, 8], dtype=torch.int32)
-    args = (q, q, q, gate, gate)
-    trailing = (False, 128**-0.5)
-    if op is not warpdrive_ops.chunk_gdn_warpdrive_packed_fwd_op:
-        args = (*args, torch.zeros(1, 1, 128, 128, device="cuda"))
-        trailing = (128**-0.5,)
+    state = torch.zeros(1, 1, 128, 128, device="cuda") if seeded else None
     with pytest.raises(ValueError, match=f"cu_seqlens.*{requirement}"):
-        op(*args, offsets, *trailing)
+        warpdrive_ops.chunk_gdn_warpdrive_packed_fwd_op(
+            q, q, q, gate, gate, state, offsets, 128**-0.5, False, False, output_final_state, 0
+        )
     backend.assert_not_called()
 
 

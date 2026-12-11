@@ -44,6 +44,8 @@ ops = torch.ops.attn_gym
 if direction == "forward":
     op = getattr(ops, family + "_chunk_warpdrive_packed_fwd")
     args = (q, k, v, gate, beta, cu, split, 128**-0.5)
+    if family == "gdn":
+        args = (q, k, v, gate, beta, None, cu, 128**-0.5, split, False, False, 0)
 else:
     backward = "local_bwd" if family == "kda" else "bwd"
     op = getattr(ops, family + "_chunk_warpdrive_packed_" + backward)

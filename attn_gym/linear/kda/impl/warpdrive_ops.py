@@ -9,10 +9,11 @@ from collections.abc import Callable
 
 import torch
 
-from attn_gym._backends.cute import normalize_compact_tensor, normalize_tma_tensor
+from attn_gym._backends.cute import normalize_tma_tensor
 from attn_gym._cu_seqlens import validate_packed_offsets
 from attn_gym.linear._delta_rule.operand_layout import (
     normalize_cu_seqlens,
+    normalize_saved_states,
     normalize_scalar_rows,
 )
 from attn_gym.linear._delta_rule.paged_state import PagedState
@@ -386,9 +387,7 @@ def _packed_bwd_cuda(
     *normalized, cu_seqlens, d_output, initial_state, d_final_state = _normalize_operands(
         q, k, value, gate, beta, cu_seqlens, d_output, initial_state, d_final_state
     )
-    if entry_states is not None:
-        # The kernels read compact rows; a saved-tensor hook may restore other strides.
-        entry_states = normalize_compact_tensor(entry_states, alignment_bytes=16)
+    entry_states = normalize_saved_states(entry_states)
     *gradients, d_initial_state = chunk_delta_rule_bwd_warpdrive_packed(
         *normalized,
         d_output,

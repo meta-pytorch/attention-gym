@@ -9,6 +9,8 @@ them wherever both walk the chain the same way, and it reads nothing else for th
 
 from __future__ import annotations
 
+import itertools
+
 import pytest
 import torch
 
@@ -99,11 +101,9 @@ def _forward(op, operands, initial_state, cu, rows):
         )
 
         return forward(*operands, initial_state, cu, SCALE, True, True, True, "bf16", rows)
-    from attn_gym.linear.gdn.impl.warpdrive_ops import (
-        chunk_gdn_warpdrive_packed_fwd_entry_states_op as forward,
-    )
+    from attn_gym.linear.gdn.impl.warpdrive_ops import chunk_gdn_warpdrive_packed_fwd_op as forward
 
-    return forward(*operands, initial_state, cu, SCALE, True, rows)
+    return forward(*operands, initial_state, cu, SCALE, False, False, True, rows)
 
 
 def _backward(op, operands, d_output, cu, initial_state, d_final, entry_states):
@@ -339,27 +339,51 @@ def test_gdn_saved_state_head_compiles_once_across_chain_rows() -> None:
 
 
 def test_gdn_chain_state_ops_pass_opcheck() -> None:
-    """The GDN forward op that returns the saved states and the backward ops that read them."""
+    """The GDN forward op, saving the piece states or not, with every state mode and schedule,
+    and the backward ops that read the saved states."""
     from attn_gym.linear.gdn.impl.warpdrive_ops import (
         chunk_gdn_warpdrive_packed_bwd_op,
-        chunk_gdn_warpdrive_packed_fwd_entry_states_op,
+        chunk_gdn_warpdrive_packed_fwd_op,
     )
 
     tokens, heads, _ = _paired_shape("gdn")
     operands, state, d_final, d_output, cu = _inputs("gdn", tokens, heads)
     rows = _entry_state_rows("gdn", operands[3], operands[2], cu)
     utils = ("test_schema", "test_faketensor", "test_aot_dispatch_dynamic")
-    for initial_state, final in ((None, False), (None, True), (state, True)):
+    schedules = ((False, False), (True, False), (False, True))  # (split, batch_invariant)
+    for entry_rows, (split, invariant), initial_state, final in itertools.product(
+        (0, rows), schedules, (None, state), (False, True)
+    ):
+        if (split and (initial_state is not None or final)) or (
+            entry_rows and (split or invariant)
+        ):
+            continue  # The split schedule takes no state; only the plain chain saves states.
         torch.library.opcheck(
-            chunk_gdn_warpdrive_packed_fwd_entry_states_op,
-            (*operands, initial_state, cu, SCALE, final, rows),
+            chunk_gdn_warpdrive_packed_fwd_op,
+            (*operands, initial_state, cu, SCALE, split, invariant, final, entry_rows),
             test_utils=utils,
         )
-    _, _, saved = chunk_gdn_warpdrive_packed_fwd_entry_states_op(
-        *operands, None, cu, SCALE, False, rows
+    _, _, saved = chunk_gdn_warpdrive_packed_fwd_op(
+        *operands, None, cu, SCALE, False, False, False, rows
     )
     torch.library.opcheck(
         chunk_gdn_warpdrive_packed_bwd_op,
         (*operands, d_output, cu, False, SCALE, False, d_final, saved),
         test_utils=utils,
     )
+
+
+@pytest.mark.parametrize("schedule", ["split", "batch_invariant"])
+def test_gdn_forward_saves_states_only_on_the_plain_chain(schedule) -> None:
+    """The split and pinned schedules chain no pieces a backward could read: asking them to
+    save piece states raises instead of returning a buffer nothing wrote."""
+    from attn_gym.linear.gdn.impl.warpdrive_ops import chunk_gdn_warpdrive_packed_fwd_op
+
+    tokens, heads, _ = _paired_shape("gdn")
+    operands, _, _, _, cu = _inputs("gdn", tokens, heads)
+    rows = _entry_state_rows("gdn", operands[3], operands[2], cu)
+    split, invariant = schedule == "split", schedule == "batch_invariant"
+    with pytest.raises(ValueError, match="saves its chain states"):
+        chunk_gdn_warpdrive_packed_fwd_op(
+            *operands, None, cu, SCALE, split, invariant, False, rows
+        )
