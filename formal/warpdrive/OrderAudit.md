@@ -8,6 +8,10 @@ clause at all**: both need an instruction-prose rule promoted to an axiom. Encod
 as named hypotheses; a Lean proof then shows "ordered under PTX 9.4 **plus** X1–X6", not
 "ordered under PTX 9.4".
 
+**PTX 9.5.** Every section this audit quotes has identical normalized text in the 9.5
+release, and 9.5 adds no generic↔async clause. The verdict and X1–X6 carry over unchanged;
+see [SpecVersions.md](SpecVersions.md).
+
 Source: archived [PTX ISA 9.4][ptx94] HTML, local copy `agent_space/ptx94.html`, SHA-256
 `e9e398f342f2882e816c76b62a93cfc1ce7321234e0bf9c74f298f318063517f`. Only this archive and
 the witness PTX were read (no web lookups). Quotes are verbatim from it. Scope: one CTA,
@@ -130,7 +134,7 @@ Endpoint premises (stated by §8.8, so obligations rather than gaps):
   bar.sync`), tensormap-proxy acquisition of the descriptor, and global-memory accesses.
 - Clusters, remote barriers, `.cta_group::2`, multicast, `.layout::v1` and report-on.
 - tcgen05/TMEM. The bulk-specific X1b does not transfer: the UMMA SMEM section has no corresponding implicit-fence sentence.
-- Whether hardware or ptxas honours X1–X6; whether the 9.5 text differs (not re-read here).
+- Whether hardware or ptxas honours X1–X6; the 9.5 re-read is in [SpecVersions.md](SpecVersions.md).
 - Value visibility (reads-from) and liveness.
 
 [ptx94]: https://docs.nvidia.com/cuda/archive/13.4.1/parallel-thread-execution/index.html

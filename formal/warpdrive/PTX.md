@@ -10,10 +10,11 @@ work is a close Hopper precedent, not an available Blackwell TMEM proof library.
 
 - **Normative for the witness:** [NVIDIA PTX ISA 9.4][ptx94], CUDA 13.4.1 archived HTML
   (SHA-256 `e9e398f342f2882e816c76b62a93cfc1ce7321234e0bf9c74f298f318063517f`).
-  The [live ISA 9.5][ptx] is newer. The archived and live sections on async proxy,
-  async program order, tensor copy, parity waits and tcgen05 memory consistency
-  have identical normalized text; other sections differ. Use the archived section
-  links below, and only qualifiers supported by `.target sm_100a`.
+  [ISA 9.5][ptx] is newer and is the version to cite for semantics. Every section
+  cited here has identical normalized text in 9.5, apart from the four changes reviewed in
+  [SpecVersions.md](SpecVersions.md), none of which alters a derivation. Use the archived
+  section links below, and only qualifiers supported by the emitted `.version 9.4` and
+  `.target sm_100a`.
 - **Machine-checked precedent:** Koska, Koska & Koska, [*Formalizing PTX in Lean to
   Prove GPU Kernel Correctness*][paper], 2026-11-03 PDF metadata (SHA-256
   `8865ac7f85b9792b48f51435972d720f5d46066a4c489c7c2087f0c70bfea633`). The paper cites

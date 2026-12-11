@@ -46,7 +46,10 @@ The [CUDA 13.4.1 archive][isa] matches the SHA-256 in [PTX.md](PTX.md).
   work. [§9.7.10.28.6.2][wait] specifies the most-recent-`N` exception; `.read` waits for
   descriptor and source reads, while an unqualified wait additionally covers destination writes
   and their visibility to the executing thread. This section calls `N` an integer constant;
-  it does not supply the model's `cap` value.
+  it does not supply the model's `cap` value. PTX 9.5 adds a `.sync_restrict::proxy::async`
+  form that orders prior accesses only before later *async-proxy* accesses. It would not
+  credit a generic overwrite of the source, and Warpdrive does not emit it
+  ([SpecVersions.md](SpecVersions.md)).
 - [§5.1, state spaces][space] gives shared memory the defining CTA's lifetime. Source-retirement
   at exit and publication of the GMEM result to other agents are different obligations.
 
