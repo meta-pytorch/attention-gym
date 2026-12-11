@@ -97,8 +97,9 @@ def test_gemm_range_names_match_plan(iket_recorder):
     names = set(iket_recorder.pushed)
     assert set(plan.roles) == set(plan.regions) == {"epilogue", "load", "mma"}
     assert set(plan.regions) <= names  # every plan region is an emitted range
-    # The epilogue's NamedBarrier sync is a wait range too, though plans model channels only.
-    waits = {"ab.acquire", "ab.wait", "acc.acquire", "acc.wait", "epi_sync.sync"}
+    # The epilogue's NamedBarrier sync and the load role's tail of the UMMA-released ab ring are
+    # wait ranges too, though plans model channel steps only.
+    waits = {"ab.acquire", "ab.wait", "ab.tail", "acc.acquire", "acc.wait", "epi_sync.sync"}
     assert names == {"epilogue", "load", "mma", *waits}
     assert set(plan.resources) == {"ab", "acc"}
     # Every traced push has a pop: wait ranges, each item's range (closed by advance()), and the

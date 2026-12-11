@@ -181,7 +181,21 @@ Follow the [lifetime rule](guarantees.md#lifetimes) and
 [held-stage check](guarantees.md#participation). A [span](#spans) holds a stage from a loop's
 first iteration to its last. `h.retire()` closes a final unused producer acquire without
 publication. Do not call the producer’s `tail()` after `retire()`: an unpublished stage is never
-released, so it cannot drain. Automatically tailed pair channels reject `retire()`.
+released, so it cannot drain.
+
+### Producer tails
+
+When the consumer releases with `Umma`, every producer tails automatically at role exit: it
+waits until each stage it filled has been released. A `tcgen05.commit` arrives on the EMPTY
+barrier asynchronously, after the MMAs it tracks complete, and PTX does not say whether CTA exit
+drains such arrivals, so the producer waits for them instead of relying on it. A later commit that
+another role waits on does not cover them: a commit tracks MMAs and copies, not earlier commits'
+arrivals. These channels reject `retire()`, and the role need not call `tail()` on them itself.
+An `external="producer"` channel has no managed producer to tail: its raw code drains its own
+EMPTY barriers. Return the final end state:
+
+- Ring tails drain from the returned stage and phase.
+- Slots tails wait only on that end's acquired slots, using their final phase bits.
 
 ## Storage and fences
 

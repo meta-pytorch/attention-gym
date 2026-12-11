@@ -316,6 +316,43 @@ def test_valid_placements_derive_local_scopes():
     _LeaderOnlyTmem(Cluster(2, 2))._collect()
 
 
+MMA, CUDA = (1, "all"), (range(2, 6), "all")
+
+
+@pytest.mark.parametrize(
+    "consumer, consumers, tail",
+    [
+        (Umma, [MMA], True),
+        ({"use0": Umma, "use1": Threads}, [MMA, CUDA], True),
+        (Threads, [CUDA], False),
+    ],
+    ids=["umma", "per_role_umma", "threads"],
+)
+def test_umma_released_local_channels_tail(consumer, consumers, tail):
+    """A tcgen05.commit release arrives asynchronously, so producers drain it before exit even
+    when every role runs in one CTA; thread releases need no drain."""
+    op = _channel_op(SingleCta(), Ring(2, Tma(1024), consumer), "all", consumers)
+    op._collect()
+    assert not op.ch.scope.pair and op.ch.scope.tail == tail
+
+
+def test_external_producer_has_no_automatic_tail():
+    """Raw code drives an external producer, so the layer has no end to tail or report."""
+
+    class Op(WarpSpecialized):
+        def __init__(self):
+            self.ch = Ring(2, Threads, Umma, external="producer", override={"full_counts": 1})
+
+        @role(warps=1)
+        @cute.jit
+        def mma(self, ch: Consumer, ctx):
+            return ch
+
+    op = Op()
+    op._collect()
+    assert not op.ch.scope.tail
+
+
 @cute.jit
 def _mma_atom_check(cluster: cutlass.Constexpr, group: cutlass.Constexpr):
     bf16, major = cutlass.BFloat16, cute.nvgpu.OperandMajorMode
@@ -537,9 +574,10 @@ def test_toy_runs(requires_blackwell, toy, cluster, mode):
         assert (got == want).all(), (n, got)
 
 
-def test_retire_on_tailed_pair_channel_is_rejected(requires_blackwell):
+@pytest.mark.parametrize("cluster", [PAIR, Cluster(2, 2)], ids=["pair", "local"])
+def test_retire_on_tailed_channel_is_rejected(requires_blackwell, cluster):
     with pytest.raises(Exception, match="drain every stage before exit") as info:
-        compile_toy(ClusterToy(PAIR, "retire"))
+        compile_toy(ClusterToy(cluster, "retire"))
     assert isinstance(info.value, ProtocolError) or "ProtocolError" in repr(info.value)
 
 

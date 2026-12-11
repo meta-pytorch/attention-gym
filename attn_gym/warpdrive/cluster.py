@@ -313,9 +313,11 @@ class Scope:
     full/empty barrier the signal reaches; for a TMA producer, the full barriers it arms.
     ``full_mask``/``empty_mask``: ``tcgen05.commit`` multicast masks (bit = CTA rank); one int
     when every signalling CTA uses the same mask, else ``{rank: mask}``.
-    ``tail``: producers drain the empty barriers before exit. A consumer in another CTA signals
-    them asynchronously (``tcgen05.commit`` multicast), and a CTA must not exit with such
-    arrivals in flight.
+    ``tail``: producers drain the empty barriers before exit. A ``Umma`` consumer signals them
+    asynchronously (``tcgen05.commit``, possibly multicast to other CTAs), and PTX does not say
+    whether CTA exit drains such arrivals, so producers wait for them instead of relying on it. A
+    later commit the CTA waits on does not cover them: a commit tracks MMAs and copies, not
+    earlier commits' arrivals. An external producer has no managed end to tail.
     """
 
     pair: bool
@@ -359,6 +361,7 @@ def derive_scope(chan, cluster) -> Scope:
     # A copy lands in another CTA when it is multicast.
     crosses = tma is not None and any(len(cluster.reach(r, tma.multicast)) > 1 for r in ranks)
     same = len(set(placed.values())) == 1
+    tail = Umma in chan.mechanisms("consumer") and chan.external != "producer"
     if same and not crosses:
         full = chan.slot_counts("producer")
         empty = chan.slot_counts("consumer")
@@ -378,7 +381,7 @@ def derive_scope(chan, cluster) -> Scope:
             {c: full for c in ranks},
             {c: empty for c in ranks},
             tx,
-            tail=False,
+            tail=tail,
             full_mask=local_mask("producer", chan.producers),
             empty_mask=local_mask("consumer", chan.consumers),
             full_targets=self_targets,
@@ -438,7 +441,6 @@ def derive_scope(chan, cluster) -> Scope:
 
     if isinstance(chan.consumer, Tma):
         raise ProtocolError(f"channel {chan.name}: TMA is a producer mechanism")
-    tail = chan.consumer is Umma and any(p != c for c, ps in empty_targets.items() for p in ps)
     return Scope(
         True,
         full_ctas,

@@ -230,7 +230,7 @@ def extracted(kernel, roles, trips=1):
         ({"override": {"tx": 32}}, [], "overridden"),
         ({"turnstile": "turn"}, [], "unknown epoch"),
         ({"sharing": lambda *args: Sharing.EXCLUSIVE}, [], "unknown epoch"),
-        ({"named": True}, [take("tail")], "named or rotating tail"),
+        ({"named": True}, [take("tail")], "named tail"),
         ({}, [take("barrier pointer")], "barrier pointer"),
         ({"producer": object()}, [], "signal mechanism"),
         ({"internal": True}, [], "scheduler channel"),
@@ -281,6 +281,52 @@ def test_slots_tail_expands_only_acquired_slots_at_their_epoch():
     channels["b"] = channel()
     assert analyze(channels, ops).verdict == "error"
     assert analyze(channels, [o for o in ops if o.kind != "tail"]).verdict == "verified"
+
+
+def rotating(p1_events, q_events, stages=2, p0_epochs=1):
+    """Producers ``p0`` and ``p1`` alternate on ring ``a`` and tail it at exit; ``q`` consumes
+    ``a`` and publishes a ticket on ``b`` that ``p1`` waits for. Returns the tails and verdict."""
+    channels = {
+        "a": Channel(
+            stages, ((("q", None),), (("p0", None), ("p1", None))), {"p0": (0, 2), "p1": (1, 2)}
+        ),
+        "b": Channel(1, ((("p1", None),), (("q", None),))),
+    }
+    p0 = [take(), close()] * p0_epochs + [take("tail")]
+    roles = {"p0": p0, "p1": [*p1_events, take("tail")], "q": q_events}
+    events = {
+        name: liveness._events(RoleEvents(name, (i,), False, evs, None), channels, {})
+        for i, (name, evs) in enumerate(roles.items())
+    }
+    ops = liveness._ops(channels, events, 1)
+    tails = {r: [o.epoch for o in ops if o.role == r and o.kind == "tail"] for r in roles}
+    return tails, analyze(channels, ops)
+
+
+TICKET = [event(chan="b", op=op, slot=None, order=0, count=1) for op in ("wait", "release")]
+SEND = [event(chan="b", op=op, slot=None, order=0, count=1) for op in ("acquire", "commit")]
+
+
+def test_a_rotating_tail_waits_only_on_its_own_last_lap():
+    """Each producer drains only the epochs it took in the ring's last lap, so a tail adds no
+    wait on the other producer, and a producer that took no epoch waits for nothing."""
+    tails, result = rotating([], DRAIN, p0_epochs=1)
+    assert tails == {"p0": [0], "p1": [], "q": []}
+    assert result.verdict == "verified"
+    tails, result = rotating([take(), close()] * 2, DRAIN * 5, stages=4, p0_epochs=3)
+    assert tails == {"p0": [2, 4], "p1": [1, 3], "q": []}
+    assert result.verdict == "verified"
+
+
+@pytest.mark.parametrize("ticket_first, verdict", [(True, "verified"), (False, "error")])
+def test_a_cycle_through_a_rotating_tailed_producer_is_found(ticket_first, verdict):
+    """``p1`` publishes only after ``q`` sends the ticket. ``q`` sending it only after
+    consuming ``p1``'s epoch is a deadlock the tails must not hide."""
+    q = SEND + DRAIN * 2 if ticket_first else DRAIN * 2 + SEND
+    _, result = rotating([*TICKET, take(), close()], q)
+    assert result.verdict == verdict
+    if verdict == "error":
+        assert "deadlock" in result.findings[0]
 
 
 def looped(p_events, q_events, **changes):

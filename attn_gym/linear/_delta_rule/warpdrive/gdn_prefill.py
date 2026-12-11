@@ -1912,7 +1912,6 @@ class GdnPrefillGmem(GdnPrefill):
             work.advance()
         kq.tail()
         v.tail()
-        tinv.tail()
         cute.arch.griddepcontrol_launch_dependents()
         return kq, v, tinv, ticket, work
 

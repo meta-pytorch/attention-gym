@@ -694,7 +694,9 @@ class RetiredProducer(StoresForAsyncReader):
 
 
 def test_retired_handle_publishes_no_access():
-    op = RetiredProducer(Umma, ())
+    # A Threads consumer that TMA-stores the stage is an async reader too, and unlike an Umma
+    # consumer it permits retire(): Umma-released channels tail.
+    op = RetiredProducer(Threads, ())
     assert trace(op) == []
     assert verdict(op, "ring", "commit_fence") == "covered"
 

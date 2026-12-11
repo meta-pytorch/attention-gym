@@ -278,7 +278,7 @@ def channel_scope(ch, cluster) -> list[str]:
         return []
     sc = ch.scope
     if not sc.pair:
-        return ["CTA-local"]
+        return ["CTA-local", "tail"] if sc.tail else ["CTA-local"]
     scope = ["pair-scoped" if is_pair(cluster) else "cross-CTA"]
     if isinstance(ch.producer, Tma) and ch.producer.multicast:
         scope.append(f"multicast {'+'.join(ch.producer.multicast)}")

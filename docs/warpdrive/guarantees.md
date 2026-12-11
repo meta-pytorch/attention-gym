@@ -216,7 +216,8 @@ What the layer supplies, checks and leaves to you:
     (`tcgen05.wait::ld`/`::st`: neither a register dependency nor a barrier does) and fences
     before the teardown rendezvous; the allocator warp fences after it (after a pair's dealloc
     handshake) before `tcgen05.dealloc`. MMAs and copies are not drained there: they complete
-    through their commits, which their consumers waited for. In-loop handoffs still need their
+    through their commits, which their consumers waited for, and producer tails drain the
+    commits' EMPTY arrivals ([tails](channels.md#producer-tails)). In-loop handoffs still need their
     own completion before the signal (`release_fence="tmem_load"`). Raw waits and signals (`Barriers`, external sides, barrier pointers,
     native named barriers) need `tcgen05_before_thread_sync()`/`tcgen05_after_thread_sync()`
     by hand ([dropping down](dropping-down.md#tcgen05-thread-sync-fences-on-raw-synchronization)).

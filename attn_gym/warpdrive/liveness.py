@@ -217,8 +217,10 @@ def _events(role, channels: dict[str, Channel], barrier_users: dict) -> list:
                         raise Unsupported(f"{name}.{kind} or span: {site}")
                     case "tma pointer" if ch.tma:
                         copied.add(stage)
-                    case "tail" if ch.named or ch.walks.get(role.name, (0, 1))[1] > 1:
-                        raise Unsupported(f"named or rotating tail: {site}")
+                    case "tail" if ch.named:
+                        raise Unsupported(f"named tail: {site}")
+                    case "tail" if ch.fixed and ch.walks.get(role.name, (0, 1))[1] > 1:
+                        raise Unsupported(f"rotating fixed-slot tail: {site}")
                     case "commit" if ch.tma and stage not in copied:
                         raise Unsupported(
                             f"TMA stage committed without reading its barrier: {site}"
@@ -274,9 +276,13 @@ def _ops(channels: dict[str, Channel], events: dict[str, list], trips: int) -> l
             match kind:
                 case "tail":  # waits every stage the end still has out
                     for (n, s, p), end in list(next_epoch.items()):
-                        if n == name and p:
-                            for e in range(max(0, end - (1 if ch.fixed else ch.stages)), end):
-                                ops.append(Op(role, kind, name, s, e, ev.site))
+                        if n != name or not p:
+                            continue
+                        # A slot keeps its own epochs. A ring end waits its own epochs of the
+                        # last lap (ProducerEnd.tail), skipping the other instances'.
+                        lap = 1 if ch.fixed else ch.stages
+                        for e in range(max(first, end - lap), end, stride):
+                            ops.append(Op(role, kind, name, s, e, ev.site))
                     continue
                 case "acquire" | "wait":
                     # A handle closes in the region that opened it, so within one trip.

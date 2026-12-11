@@ -75,12 +75,8 @@ If the kernel uses TMEM, at least one TMEM-using role must run in all CTAs. The 
 role allocates after cluster synchronization in `run_roles()`. All declared users, including
 raw roles, join teardown before free. Pair allocation/free handshakes with the peer, `rank XOR 1`.
 
-A producer automatically tails if a remote UMMA consumer can still read its storage,
-including a multicast partner outside its pair. Return the final end state:
-
-- Ring tails drain from the returned stage and phase.
-- Slots tails wait only on that end's acquired slots, using their final phase bits.
-- Retired acquires are rejected on these channels: they cannot be tailed.
+Producers of UMMA-released channels [tail](channels.md#producer-tails) in every CTA,
+including when the releasing MMA runs in the peer or in a multicast partner outside the pair.
 
 All threads reach the exit cluster barrier after dispatch and TMEM teardown. See the
 [exit obligations](guarantees.md#what-a-successful-check-means) for work outside that protocol.
@@ -250,7 +246,8 @@ For producer rank `p`:
 - `W(p) = reach(p)`: the CTAs whose SMEM `p`'s copies write.
 
 Same `C` for every participant, with no multicast, means CTA-local: ordinary
-per-stage counts, unscaled bytes, self-targets and no producer tail. Masks are 1, except a
+per-stage counts, unscaled bytes and self-targets, with a producer tail only when a consumer
+releases with `Umma` ([producer tails](channels.md#producer-tails)). Masks are 1, except a
 UMMA commit to its own CTA uses `1 << rank`.
 
 ### 2. Find the synchronization unit and counts
@@ -328,7 +325,7 @@ These rules use PTX ISA 9.5:
 
 At exit, consumers have waited on every stage filled for them: copies and remote arms have
 landed before the exit cluster barrier. Thread releases precede those threads' arrival at
-that barrier. Remote UMMA releases need the producer tails described next.
+that barrier. UMMA releases, local or remote, are drained by producer tails.
 
 </details>
 
