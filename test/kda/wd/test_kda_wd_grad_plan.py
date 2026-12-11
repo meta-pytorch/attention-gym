@@ -9,15 +9,20 @@ staged handles that context parallelism differentiates inside its own autograd f
 
 from __future__ import annotations
 
+import itertools
 from dataclasses import replace
+from functools import partial
 
 import pytest
 import torch
 
 pytest.importorskip("cutlass.cute", reason="the warpdrive backend requires CuTeDSL")
 
+from kda_forward_args import warpdrive_forward_args
+
 from attn_gym._backends.arch import cuda_runs_sm100_kernels
 from attn_gym.linear import chunk_kda
+from attn_gym.linear._delta_rule.warpdrive.drivers.entry_states import entry_state_shape
 from attn_gym.testing.kda import (
     clone_kda_inputs,
     cumulative_sequence_offsets,
@@ -75,9 +80,14 @@ def test_handoff_gradients_match_one_call(tokens, heads, dtype, value, gate_scal
 def _paired_pieces(lengths, heads):
     """Pieces per sequence of the chain backward this GPU pairs with an uncut forward over this
     pack (NOTE [Piece entry states]), 0 when its plans do not pair that way."""
-    from attn_gym.linear._delta_rule.warpdrive.drivers import kda
+    from attn_gym.linear._delta_rule.warpdrive.drivers import kda, plan
 
-    return kda.entry_state_pieces(sum(lengths), len(lengths), heads, 128, torch.device("cuda"))
+    tokens, num_seqs, device = sum(lengths), len(lengths), torch.device("cuda")
+    forward = kda.ForwardPlan.build(tokens, num_seqs, heads, 128, device)
+    backward = kda.BackwardPlan.build(tokens, num_seqs, heads, 128, device, True)
+    if plan.saved_states(forward, backward, entries=True) != "entries":
+        return 0
+    return backward.chain.slots // num_seqs
 
 
 def _ceil_div(a, b):
@@ -237,7 +247,7 @@ def test_entry_states_are_the_forward_states(pool, dtype, value, monkeypatch) ->
         "output_final_state": True,
     }
     rows = num_seqs * pieces
-    entry = torch.full(kda.entry_state_shape(rows, heads, 128, 128), torch.nan, device="cuda")
+    entry = torch.full(entry_state_shape(rows, heads, 128, 128), torch.nan, device="cuda")
     operands = q, k, v, gate, beta, cu
     output, final = kda.kda_forward(*operands, initial_state=state, **options)
     with monkeypatch.context() as patch:
@@ -256,7 +266,7 @@ def test_entry_states_are_the_forward_states(pool, dtype, value, monkeypatch) ->
     assert torch.equal(bits(stored), bits(output))
     assert torch.equal(bits(stored_final), bits(final))
 
-    table = piece_chain.piece_table_layout(num_seqs, pieces, heads)
+    table = piece_chain.piece_table_layout(num_seqs, rows, heads)
     words = torch.zeros(table.nbytes // 4, dtype=torch.int32, device="cuda")
     cu_pieces = words[table.cu_pieces // 4 :][: rows + 1]
     main_rows = words[table.main_rows // 4 :][: num_seqs + 1]
@@ -271,7 +281,7 @@ def test_entry_states_are_the_forward_states(pool, dtype, value, monkeypatch) ->
             "work_items": torch.empty(rows * heads, 10, dtype=torch.int32, device="cuda"),
             "scheduler": torch.zeros(1, dtype=torch.int32, device="cuda"),
         },
-        pieces=pieces,
+        piece_slots=rows,
         heads_out=heads,
         b_t=16,
     )
@@ -301,11 +311,12 @@ def test_entry_states_are_the_forward_states(pool, dtype, value, monkeypatch) ->
 )
 def test_entry_state_buffer_holds_one_state_per_backward_piece(batch, tokens, heads) -> None:
     """The extra memory a differentiated forward keeps for its backward: one FP32
-    ``[H, V, K]`` state per chain backward piece, and nothing when the forward chains too or
-    the backward runs uncut."""
+    ``[H, V, K]`` state per chain backward piece after an uncut forward, two (its ``X`` and
+    ``M``) per piece after a chain forward over the same pieces, and nothing when the backward
+    runs uncut."""
     from attn_gym.linear._delta_rule.warpdrive.drivers import kda
     from attn_gym.linear.kda.impl.warpdrive import entry_state_rows
-    from attn_gym.linear.kda.impl.warpdrive_ops import chunk_warpdrive_packed_fwd_entry_states_op
+    from attn_gym.linear.kda.impl.warpdrive_ops import chunk_warpdrive_packed_fwd_op
 
     q, k, v, gate, beta = make_gaussian_kda_inputs(batch * tokens, heads)
     cu = torch.arange(batch + 1, device="cuda", dtype=torch.int32) * tokens
@@ -313,14 +324,17 @@ def test_entry_state_buffer_holds_one_state_per_backward_piece(batch, tokens, he
     device = q.device
     forward = kda.ForwardPlan.build(batch * tokens, batch, heads, 128, device)
     backward = kda.BackwardPlan.build(batch * tokens, batch, heads, 128, device, with_entries=True)
-    if forward.chain or not backward.chain:
+    if not backward.chain or (forward.chain and forward.chain != backward.chain):
         assert rows is None
         return
-    _, _, entry = chunk_warpdrive_packed_fwd_entry_states_op(
-        q, k, v, gate, beta, None, cu, 0.088, True, False, False, "tf32+bf16", rows
+    _, _, entry = chunk_warpdrive_packed_fwd_op(
+        *warpdrive_forward_args(
+            q, k, v, gate, beta, cu, scale=0.088, exact_recompute=True, entry_rows=rows
+        )
     )
+    states_per_piece = 2 if forward.chain else 1
     assert entry.dtype == torch.float32
-    assert entry.numel() * 4 == batch * backward.pieces * heads * 128 * 128 * 4
+    assert entry.numel() == states_per_piece * backward.chain.slots * heads * 128 * 128
 
 
 def test_two_slot_pack_only_chains_with_saved_entries(monkeypatch) -> None:
@@ -329,9 +343,9 @@ def test_two_slot_pack_only_chains_with_saved_entries(monkeypatch) -> None:
 
     monkeypatch.setattr(plan, "_num_sm", lambda device: 152)
     device = torch.device("cuda")
-    assert kda.entry_state_pieces(8192, 4, 16, 128, device) == 2
+    assert _paired_pieces([2048] * 4, 16) == 2
     assert not kda.BackwardPlan.build(8192, 4, 16, 128, device).chain
-    assert kda.entry_state_pieces(8191, 4, 16, 128, device) == 0
+    assert _paired_pieces([2048] * 3 + [2047], 16) == 0
 
 
 @pytest.mark.parametrize("num_sm", [16, 20, 24, 32, 48, 64, 96, 120, 132, 148, 152, 160])
@@ -347,28 +361,13 @@ def test_every_sm_budget_has_fixtures(num_sm, monkeypatch) -> None:
     assert _compile_fixture() is not None
 
 
-def test_compiled_entry_state_rows_hold_every_backward_piece() -> None:
-    """Under ``torch.compile`` the rows come from the sequence count alone: enough for any
-    token count's backward pieces, and none when no backward of that pack can chain."""
-    from attn_gym.linear._delta_rule.warpdrive import piece_chain
-    from attn_gym.linear._delta_rule.warpdrive.drivers import kda
-
-    device = torch.device("cuda")
-    num_sm = torch.cuda.get_device_properties(device).multi_processor_count
-    for num_seqs, heads in ((1, 8), (1, 16), (1, 64), (4, 8), (8, 16)):
-        rows = kda.entry_state_rows_bound(num_seqs, heads, device)
-        for tokens in (96, 512, 1040, 2048, 8192, 32768):
-            pieces = kda.entry_state_pieces(num_seqs * tokens, num_seqs, heads, 128, device)
-            assert num_seqs * pieces <= rows, (num_seqs, heads, tokens)
-        if num_sm // (num_seqs * heads) < piece_chain.CHAIN_MIN_PIECES_REVERSE:
-            assert rows == 0, (num_seqs, heads)
-
-
 def _compile_fixture():
     """``(heads, packs, crowded)`` for the compiled graphs, each pack a list of sequence lengths:
     two whose plans pair (seeded backwards), one whose backward runs uncut and one long sequence
-    whose forward chains too; then two packs of more sequences than leave two slots each (0-row
-    buffers). None when no head count gives them all on this GPU."""
+    whose forward and backward chain the same pieces (the backward reads the forward chain's
+    ``X`` and ``M``); then packs of more sequences than leave two slots each, two too short for
+    the length-aware chain and one that takes it. None when no head count gives them all on this
+    GPU."""
     from attn_gym.linear._delta_rule.warpdrive.drivers import kda, plan
 
     device = torch.device("cuda")
@@ -383,29 +382,38 @@ def _compile_fixture():
                 kda.BackwardPlan.build(tokens, 1, heads, 128, device).chain
             ):
                 crowded = num_sm // (2 * heads) + 1
+                mean = kda.LENGTH_AWARE_MIN_MEAN_TOKENS
                 return (
                     heads,
                     [[512], [1040], [96], [tokens]],
-                    [[64] * crowded, [48] * (crowded + 3)],
+                    [
+                        [64] * crowded,
+                        [48] * (crowded + 3),
+                        [2 * mean] + [mean] * (crowded - 2) + [0],
+                    ],
                 )
     return None
 
 
 def test_entry_states_under_fullgraph_compile() -> None:
-    """The buffer is sized from the sequence count alone, so one ``torch.compile`` graph serves
-    every token count's pairing of the plans: packs whose plans pair seed the backward, while an
-    uncut backward and a forward that chains too leave the buffer unread (a stale read would
-    move the gradients). Packs with under two slots per sequence allocate 0 rows; PyTorch's
-    contiguity metadata guards on an empty buffer, so they share a second graph. The gradients
-    keep the eager bits."""
+    """The buffer is sized from the symbolic token and sequence counts without a guard, so one
+    ``torch.compile`` graph serves every token count's pairing of the plans: an uncut forward's
+    entry states seed the backward, a chain forward's ``X`` and ``M`` replace the backward's
+    own, and an uncut backward leaves the buffer unread (a stale read would move the gradients).
+    Packs with under two slots per sequence allocate the length-aware chain's ``X`` and ``M``
+    when their mean length takes it and two sentinel rows when it does not, so the same graph
+    serves them. The gradients keep the eager bits."""
     from attn_gym.linear._delta_rule.warpdrive.drivers import kda
 
     fixture = _compile_fixture()
     if fixture is None:
         pytest.skip("this GPU's SM budget gives no head count every pairing")
     heads, packs, crowded = fixture
-    for lengths in crowded:
-        assert kda.entry_state_rows_bound(len(lengths), heads, torch.device("cuda")) == 0
+    device = torch.device("cuda")
+    long_pack = crowded[-1]
+    forward = kda.ForwardPlan.build(sum(long_pack), len(long_pack), heads, 128, device)
+    assert forward.chain.span_budget
+    assert kda.saved_state_rows(sum(long_pack), len(long_pack), heads, 128, device)
     torch._dynamo.reset()
     compiled = torch.compile(chunk_kda, fullgraph=True, dynamic=True)
 
@@ -425,11 +433,8 @@ def test_entry_states_under_fullgraph_compile() -> None:
             assert torch.equal(got, want), (lengths[:2], name)
 
     with torch._dynamo.config.patch(error_on_recompile=True):
-        for lengths in packs:
+        for lengths in packs + crowded:
             check(lengths)
-    check(crowded[0])
-    with torch._dynamo.config.patch(error_on_recompile=True):
-        check(crowded[1])
 
 
 @pytest.mark.parametrize("pool", ["long_sequence", "ragged"])
@@ -449,7 +454,7 @@ def test_seeded_backward_keeps_the_state_cotangent(pool) -> None:
     d_output = torch.randn(v.shape, device="cuda", generator=gen).to(v.dtype)
     cu = cumulative_sequence_offsets(lengths)
     common = {"scale": 128**-0.5, "initial_state": state, "intra_chunk_dtypes": "tf32+bf16"}
-    entry = torch.empty(kda.entry_state_shape(num_seqs * pieces, heads, 128, 128), device="cuda")
+    entry = torch.empty(entry_state_shape(num_seqs * pieces, heads, 128, 128), device="cuda")
     kda.kda_forward(q, k, v, gate, beta, cu, exact_recompute=True, entry_states=entry, **common)
 
     def backward(entry_states):
@@ -464,10 +469,11 @@ def test_seeded_backward_keeps_the_state_cotangent(pool) -> None:
 
 
 def test_entry_state_ops_pass_opcheck() -> None:
-    """The forward op that returns ``entry_states`` and the backward op that reads them."""
+    """The forward op, storing entry states or not, in every state mode and schedule, and the
+    backward op that reads the entry states."""
     from attn_gym.linear.kda.impl.warpdrive import entry_state_rows
     from attn_gym.linear.kda.impl.warpdrive_ops import (
-        chunk_warpdrive_packed_fwd_entry_states_op,
+        chunk_warpdrive_packed_fwd_op,
         chunk_warpdrive_packed_local_bwd_op,
     )
 
@@ -477,21 +483,58 @@ def test_entry_state_ops_pass_opcheck() -> None:
     rows = entry_state_rows(gate, v, cu)
     state = torch.randn(1, heads, 128, 128, device="cuda")
     utils = ("test_schema", "test_faketensor", "test_aot_dispatch_dynamic")
-    for initial_state, final in ((None, False), (None, True), (state, True)):
+    forward = partial(warpdrive_forward_args, q, k, v, gate, beta, cu, scale=0.088)
+    schedules = ((False, False), (True, False), (False, True))  # (split, batch_invariant)
+    for entry_rows, (split, invariant), initial_state, final in itertools.product(
+        (0, rows), schedules, (None, state), (False, True)
+    ):
+        if (split and (initial_state is not None or final)) or (
+            entry_rows and (split or invariant)
+        ):
+            continue  # The split schedule takes no state; only the plain plan stores entries.
         torch.library.opcheck(
-            chunk_warpdrive_packed_fwd_entry_states_op,
-            (q, k, v, gate, beta, initial_state, cu, 0.088, True, False, final, "bf16", rows),
+            chunk_warpdrive_packed_fwd_op,
+            forward(
+                initial_state=initial_state,
+                output_final_state=final,
+                split=split,
+                batch_invariant=invariant,
+                intra_chunk_dtypes="bf16",
+                # Storing entries needs exact recompute; the shared prep runs without them.
+                exact_recompute=bool(entry_rows),
+                entry_rows=entry_rows,
+            ),
             test_utils=utils,
         )
-    _, _, entry = chunk_warpdrive_packed_fwd_entry_states_op(
-        q, k, v, gate, beta, None, cu, 0.088, True, False, False, "tf32+bf16", rows
-    )
+    _, _, entry = chunk_warpdrive_packed_fwd_op(*forward(exact_recompute=True, entry_rows=rows))
     d_output = torch.randn_like(v)
     torch.library.opcheck(
         chunk_warpdrive_packed_local_bwd_op,
         (q, k, v, gate, beta, d_output, cu, False, 0.088, True, "tf32+bf16", False, entry),
         test_utils=utils,
     )
+
+
+@pytest.mark.parametrize("schedule", ["split", "batch_invariant", "shared_prep"])
+def test_forward_stores_entry_states_only_on_the_exact_plain_plan(schedule) -> None:
+    """The split, pinned and shared-prep forwards produce no states a chain backward could
+    read: asking them to store entry states raises instead of returning a buffer nothing
+    wrote."""
+    from attn_gym.linear.kda.impl.warpdrive import entry_state_rows
+    from attn_gym.linear.kda.impl.warpdrive_ops import chunk_warpdrive_packed_fwd_op
+
+    (tokens,), heads, _ = _paired("one_sequence")
+    q, k, v, gate, beta = make_gaussian_kda_inputs(tokens, heads)
+    cu = torch.tensor([0, tokens], device="cuda", dtype=torch.int32)
+    args = warpdrive_forward_args(
+        q, k, v, gate, beta, cu, scale=0.088,
+        split=schedule == "split",
+        batch_invariant=schedule == "batch_invariant",
+        exact_recompute=schedule != "shared_prep",
+        entry_rows=entry_state_rows(gate, v, cu),
+    )  # fmt: skip
+    with pytest.raises(ValueError, match="stores entry states"):
+        chunk_warpdrive_packed_fwd_op(*args)
 
 
 def test_entry_states_must_be_a_buffer_on_the_device() -> None:
@@ -503,7 +546,7 @@ def test_entry_states_must_be_a_buffer_on_the_device() -> None:
     q, k, v, gate, beta = (t[0] for t in make_gaussian_kda_inputs(tokens, heads))
     cu = torch.tensor([0, tokens], device="cuda", dtype=torch.int32)
     common = {"scale": 128**-0.5, "intra_chunk_dtypes": "bf16"}
-    on_host = torch.empty(kda.entry_state_shape(pieces, heads, 128, 128))
+    on_host = torch.empty(entry_state_shape(pieces, heads, 128, 128))
     for entry in (on_host, torch.empty((), device="cuda")):
         with pytest.raises(ValueError, match="entry_states"):
             kda.kda_forward(
@@ -511,31 +554,6 @@ def test_entry_states_must_be_a_buffer_on_the_device() -> None:
             )
         with pytest.raises(ValueError, match="entry_states"):
             kda.kda_backward(q, k, v, gate, beta, v, cu, entry_states=entry, **common)
-
-
-def test_saved_tensor_hooks_may_restore_other_strides() -> None:
-    """``saved_tensors_hooks`` preserve values, not strides: restoring every saved tensor with
-    its last two modes column-major, the piece entry states included, keeps the gradients'
-    bits (the backward rejected such entry states)."""
-    (tokens,), heads, _ = _paired("one_sequence")
-    inputs = make_gaussian_kda_inputs(tokens, heads, gate_scale=0.01)
-    d_output = torch.randn_like(inputs[2])
-
-    def unpack(tensor):
-        if tensor.ndim < 2:
-            return tensor
-        return tensor.transpose(-1, -2).contiguous().transpose(-1, -2)
-
-    def grads():
-        leaves = clone_kda_inputs(inputs, requires_grad=True)
-        output = chunk_kda(*leaves, kernel_options=WARPDRIVE)[0]
-        return torch.autograd.grad(output, leaves, d_output)
-
-    expected = grads()
-    with torch.autograd.graph.saved_tensors_hooks(lambda tensor: tensor, unpack):
-        actual = grads()
-    for name, got, want in zip(("dq", "dk", "dv", "dgate", "dbeta"), actual, expected):
-        assert torch.equal(got, want), name
 
 
 def test_only_a_recorded_forward_stores_entry_states(monkeypatch) -> None:
@@ -547,13 +565,14 @@ def test_only_a_recorded_forward_stores_entry_states(monkeypatch) -> None:
     inputs = make_gaussian_kda_inputs(tokens, heads)
     options = {**WARPDRIVE, "exact_recompute": True}
     stores = []
-    entry_states_op = impl.chunk_warpdrive_packed_fwd_entry_states_op
+    forward_op = impl.chunk_warpdrive_packed_fwd_op
 
     def recording_op(*args):
-        stores.append(args[-1])
-        return entry_states_op(*args)
+        if args[-1]:  # entry_rows
+            stores.append(args[-1])
+        return forward_op(*args)
 
-    monkeypatch.setattr(impl, "chunk_warpdrive_packed_fwd_entry_states_op", recording_op)
+    monkeypatch.setattr(impl, "chunk_warpdrive_packed_fwd_op", recording_op)
     leaves = clone_kda_inputs(inputs, requires_grad=True)
     recorded = chunk_kda(*leaves, kernel_options=options)[0].detach()
     assert len(stores) == 1

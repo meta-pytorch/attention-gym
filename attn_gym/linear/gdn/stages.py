@@ -50,8 +50,6 @@ from attn_gym.linear.gdn.impl.chunk import (
 from attn_gym.linear.gdn.impl.warpdrive import packed_backward, validate_warpdrive_constraints
 from attn_gym.linear.gdn.impl.warpdrive_ops import (
     chunk_gdn_warpdrive_packed_fwd_op,
-    chunk_gdn_warpdrive_packed_fwd_with_initial_state_op,
-    chunk_gdn_warpdrive_packed_fwd_with_state_op,
     validate_warpdrive_available,
 )
 from attn_gym.linear.gdn.ops import _validate_fused_chunk_qkv
@@ -236,15 +234,17 @@ class ChunkGDNWarpdrivePrepared:
                 output_final_state=output_final_state,
             )
             return output.unsqueeze(0), final_state
-        if initial_state is None and not output_final_state:
-            return chunk_gdn_warpdrive_packed_fwd_op(
-                *inputs, saved.cu_seqlens, False, self.scale, self.batch_invariant
-            ), None
-        state = _normalize_warpdrive_state(initial_state)
-        args = (*inputs, state, saved.cu_seqlens, self.scale, self.batch_invariant)
-        if output_final_state:
-            return chunk_gdn_warpdrive_packed_fwd_with_state_op(*args)
-        return chunk_gdn_warpdrive_packed_fwd_with_initial_state_op(*args), None
+        output, final_state, _ = chunk_gdn_warpdrive_packed_fwd_op(
+            *inputs,
+            _normalize_warpdrive_state(initial_state),
+            saved.cu_seqlens,
+            self.scale,
+            False,
+            self.batch_invariant,
+            output_final_state,
+            0,
+        )
+        return output, final_state if output_final_state else None
 
 
 def chunk_gdn_prepare(

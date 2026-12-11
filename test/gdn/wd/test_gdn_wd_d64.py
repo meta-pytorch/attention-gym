@@ -36,6 +36,7 @@ SCHEMES = {"automatic": None, "uncut": (0, 0), "chain": (2, 2), "split": (0, 0)}
 
 def _pin_plans(monkeypatch, scheme: str) -> None:
     from attn_gym.linear._delta_rule.warpdrive.drivers import gdn
+    from attn_gym.linear._delta_rule.warpdrive.drivers.plan import PieceTable
 
     if SCHEMES[scheme] is None:
         build = gdn.ForwardPlan.build
@@ -49,11 +50,19 @@ def _pin_plans(monkeypatch, scheme: str) -> None:
         return
     forward_pieces, backward_pieces = SCHEMES[scheme]
     num_sm = torch.cuda.get_device_properties().multi_processor_count
+
+    def table(num_seqs, pieces):
+        return PieceTable(num_seqs * pieces) if pieces else None
+
     monkeypatch.setattr(
-        gdn.ForwardPlan, "build", lambda *_: gdn.ForwardPlan(forward_pieces, 1, num_sm)
+        gdn.ForwardPlan,
+        "build",
+        lambda *args: gdn.ForwardPlan(table(args[1], forward_pieces), 1, num_sm),
     )
     monkeypatch.setattr(
-        gdn.BackwardPlan, "build", lambda *_: gdn.BackwardPlan(backward_pieces, num_sm)
+        gdn.BackwardPlan,
+        "build",
+        lambda *args: gdn.BackwardPlan(table(args[1], backward_pieces), num_sm),
     )
 
 

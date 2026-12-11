@@ -22,10 +22,10 @@ def kda_plan_comparison(request, monkeypatch):
         monkeypatch.setattr(
             kda.ForwardPlan,
             "build",
-            lambda *args: replace(forward(*args), pieces=0, tiles_per_head=1),
+            lambda *args: replace(forward(*args), chain=None, tiles_per_head=1),
         )
         monkeypatch.setattr(
-            kda.BackwardPlan, "build", lambda *args: replace(backward(*args), pieces=0)
+            kda.BackwardPlan, "build", lambda *args: replace(backward(*args), chain=None)
         )
 
     def compare(actual: torch.Tensor, expected: torch.Tensor, name: str = "result") -> None:

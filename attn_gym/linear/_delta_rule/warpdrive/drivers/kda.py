@@ -13,7 +13,6 @@ from dataclasses import replace
 
 import torch
 
-from attn_gym._backends.arch import get_device_properties
 from attn_gym._backends.cute.utils import align_tensor_base
 from attn_gym.linear._delta_rule.triton.group_sum import group_sum
 from attn_gym.linear.types import StateCheckpoints
@@ -26,10 +25,20 @@ from ..common import KDA_B_T as B_T
 from ..common import TORCH_NAMES, chunk_series_rows
 from ..kda_common import a_record_words, operand_dtypes
 from ..kda_recompute import checkpoint_rows
-from ..piece_chain import CHAIN_MAX_PIECES, CHAIN_MIN_PIECES_REVERSE, chain_rows_per_cta
-from .entry_states import entry_state_shape
+from ..piece_chain import chain_rows_per_cta
 from .plan import BackwardPlan as _BackwardPlan
-from .plan import ChainCost, chain_buffers, int32, split_scratch, tma_slots, work_item_table
+from .plan import (
+    ChainCost,
+    PieceTable,
+    chain_buffers,
+    int32,
+    saved_rows,
+    saved_rows_bound,
+    saved_state_views,
+    split_scratch,
+    tma_slots,
+    work_item_table,
+)
 from .plan import ForwardPlan as _ForwardPlan
 
 # See NOTE [Chain plan cost] in plan.py; keyed by head dimension as in GDN. The prep d_v split is
@@ -41,6 +50,13 @@ CHAIN_COST_BWD = {128: ChainCost(piece=1.0, overhead_tokens=256)}
 # two slots profitable from this mean length (4 x 2048, 16 heads: 768 -> 694 us fwd+bwd).
 TWO_PIECE_MIN_MEAN_TOKENS = 2048
 PREP_TILE_FRACTION = 0.475
+# NOTE [Length-aware chain plan] in plan.py. The threshold bounds what a balanced pack pays for
+# the chain's fixed cost: 8 sequences of 1024/3072/4096 tokens trained 1.094/1.028/1.017x slower
+# than uncut, while skewed 32768-token packs ran 0.25-0.5x (GB200, H16, D=128, BF16 CUDA-graph
+# train steps, 5fce404d). A/B with --length-aware-tokens 0 and with off:
+#   python benchmarks/chunk_delta.py --op kda --case=packed_8x{1024,3072,4096}_h16
+#     --case packed_skewed_h16 --case packed_30k_plus7_h16
+LENGTH_AWARE_MIN_MEAN_TOKENS = 3072
 
 
 def _work_count(device) -> torch.Tensor:
@@ -61,6 +77,7 @@ class ForwardPlan(_ForwardPlan):
             device,
             b_t=B_T,
             chain_cost=CHAIN_COST_FWD[dim_v],
+            length_aware_tokens=LENGTH_AWARE_MIN_MEAN_TOKENS,
         )
 
 
@@ -99,12 +116,21 @@ def kda_forward(
     ``has_initial_state`` marks resumed slots, zero marks fresh ones) and no final state is
     returned. Paged calls use the unchunked plans (uncut or value-dimension split).
 
-    NOTE [Piece entry states]: an uncut forward differentiated by a chain backward hands it the
-    FP32 state entering each backward piece, so the backward recomputes every piece from the
-    forward's own state instead of composing piece summaries, whose rounding differs. With
-    ``entry_states`` (``entry_state_shape``, at least ``N * entry_state_pieces(...)`` rows) an
-    uncut, per-tile forward stores them there when ``entry_state_pieces`` is nonzero;
-    ``kda_backward`` then reads them. Otherwise the buffer is left untouched.
+    NOTE [Piece entry states]: a forward differentiated by a chain backward hands it the FP32
+    state entering each backward piece, so the backward recomputes every piece from the
+    forward's own states rather than re-deriving them, which rounds apart from the forward's
+    scan. ``entry_states`` (at least ``saved_state_rows(...)`` rows) receives one of two
+    layouts, as ``plan.saved_states`` pairs the plans:
+
+    - An uncut, per-tile forward stores the entry states of the backward's pieces
+      (``entry_state_shape``; NOTE [Entry state layout] in ``kda_prefill``) instead of
+      composed piece summaries.
+    - A chain forward over the backward's piece table keeps its state chain's ``X`` then its
+      summary's transitions ``M``, one ``[head, V, K]`` row each per piece slot. The backward
+      runs neither the summary nor the forward state chain, whose paired launch may take the
+      tensor-core walk where the forward took the FMA walk (``chain_rows_per_cta``).
+
+    ``kda_backward`` pairs the same plans to read them; otherwise the buffer is left untouched.
     """
     paged = state_indices is not None
     q, k, v, gate, beta, cu_seqlens = (
@@ -129,7 +155,7 @@ def kda_forward(
     else:
         plan = ForwardPlan.build(tokens, num_seqs, heads_out, dim_v, device)
     if split:
-        plan = replace(plan, pieces=0, tiles_per_head=1)
+        plan = replace(plan, chain=None, tiles_per_head=1)
     if paged and plan.chain:
         # The piece chain has no paged routing; seed and store through the prefill instead, with
         # the unchained plan's own d_v split (and shared prep) rather than a chain plan's tiles.
@@ -150,9 +176,18 @@ def kda_forward(
     slots = tma_slots(tensors=5, b_t=B_T, keys=gate.shape[1] * plan.tiles_per_head, device=device)
     if entry_states is not None and (paged or split or batch_invariant or not exact_recompute):
         raise ValueError("only an exact-recompute, unsplit, unpaged forward stores entry states")
+    backward = None
+    saved = {}
+    if entry_states is not None:
+        # The guard above leaves ``plan`` this shape's built plan.
+        backward = BackwardPlan.build(tokens, num_seqs, heads_out, dim_v, device, True)
+        saved = saved_state_views(
+            entry_states, plan, backward, heads_out, dim_v, dim_k, device, entries=True
+        )
     if plan.chain:
+        piece_slots = plan.chain.slots
         chain = chain_buffers(
-            num_seqs, plan.pieces, heads_out, dim_v, dim_k, device, backward=False
+            num_seqs, piece_slots, heads_out, dim_v, dim_k, device, backward=False, **saved
         )
         launch = build_chain_forward(
             q=q,
@@ -166,7 +201,8 @@ def kda_forward(
             seed=initial_state,
             final_state=final_state,
             tma_slots=slots,
-            pieces=plan.pieces,
+            piece_slots=piece_slots,
+            span_budget=plan.chain.span_budget,
             heads_out=heads_out,
             num_seqs=num_seqs,
             b_t=B_T,
@@ -188,7 +224,8 @@ def kda_forward(
             initial_state,
             final_state,
             slots,
-            pieces=plan.pieces,
+            piece_slots=piece_slots,
+            span_budget=plan.chain.span_budget,
             heads_out=heads_out,
             num_seqs=num_seqs,
             scale=scale,
@@ -206,13 +243,9 @@ def kda_forward(
     ideal, rows, item_scratch, chunk_scratch = split_scratch(
         split, tokens, num_seqs, heads_out, plan.num_sm, n_tiles, B_T, device
     )
-    pieces = 0
-    if entry_states is not None:
-        pieces = entry_state_pieces(tokens, num_seqs, heads_out, dim_v, device)
-        if pieces:
-            _check_entry_states(entry_states, num_seqs * pieces, heads_out, dim_v, dim_k, device)
-        else:
-            entry_states = None
+    # Entry states of the backward's shared-wave pieces, num_seqs * pieces slots.
+    entry_states = saved.get("state_x")
+    pieces = backward.chain.slots // max(1, num_seqs) if saved else 0
     state_out = initial_state if paged else final_state
     work_items = work_item_table(rows, device)
     work_count = _work_count(device)
@@ -314,7 +347,13 @@ class BackwardPlan(_BackwardPlan):
         with_entries: bool = False,
     ) -> BackwardPlan:
         plan = cls.for_shape(
-            tokens, num_seqs, heads_out, device, b_t=B_T, chain_cost=CHAIN_COST_BWD[dim_v]
+            tokens,
+            num_seqs,
+            heads_out,
+            device,
+            b_t=B_T,
+            chain_cost=CHAIN_COST_BWD[dim_v],
+            length_aware_tokens=LENGTH_AWARE_MIN_MEAN_TOKENS,
         )
         tiles = num_seqs * heads_out
         if (
@@ -322,46 +361,27 @@ class BackwardPlan(_BackwardPlan):
             and tokens >= TWO_PIECE_MIN_MEAN_TOKENS * num_seqs
             and 2 * tiles <= plan.num_sm < 3 * tiles
         ):
-            return cls(2, plan.num_sm)
+            return cls(PieceTable(2 * num_seqs), plan.num_sm)
         return plan
 
 
-def entry_state_pieces(tokens: int, num_seqs: int, heads_out: int, dim_v: int, device) -> int:
-    """Pieces per sequence of the chain backward an uncut forward of this shape hands its piece
-    entry states (NOTE [Piece entry states]), 0 when the plans do not pair that way."""
-    if ForwardPlan.build(tokens, num_seqs, heads_out, dim_v, device).chain:
-        return 0
-    return BackwardPlan.build(tokens, num_seqs, heads_out, dim_v, device, True).pieces
+def saved_state_rows(tokens: int, num_seqs: int, heads_out: int, dim_v: int, device) -> int:
+    """Rows of the piece states a forward of this shape hands its backward (NOTE [Piece entry
+    states]; ``plan.saved_rows``), 0 when the plans do not pair. Builds the backward plan
+    ``with_entries``, as ``kda_backward`` does when handed the buffer."""
+    forward = ForwardPlan.build(tokens, num_seqs, heads_out, dim_v, device)
+    backward = BackwardPlan.build(tokens, num_seqs, heads_out, dim_v, device, True)
+    return saved_rows(forward, backward, entries=True)
 
 
-def entry_state_rows_bound(num_seqs, heads_out: int, device):
-    """Rows that hold any shape's piece entry states, from the sequence count alone (a
-    symbolic size under ``torch.compile``): every piece table is one wave of at most
-    ``CHAIN_MAX_PIECES`` slots per sequence, and no backward chains below
-    ``CHAIN_MIN_PIECES_REVERSE`` slots (0 rows). Above it the buffer is allocated even for
-    token counts whose plans do not pair (the forward chains too, or the backward runs uncut):
-    sizing it from the token count would guard the graph on it. PyTorch's tensor metadata guards
-    on whether the buffer is empty, so packs without a chain compile their own graph."""
-    num_sm = get_device_properties(device).multi_processor_count
-    slots = num_sm // (num_seqs * heads_out)
-    chains = torch.sym_min(1, slots // CHAIN_MIN_PIECES_REVERSE)  # 0 or 1, without a guard
-    return num_seqs * torch.sym_min(CHAIN_MAX_PIECES, slots) * chains
-
-
-def _check_entry_states(entry_states, rows, heads_out, dim_v, dim_k, device) -> None:
-    shape = entry_state_shape(rows, heads_out, dim_v, dim_k)
-    if (
-        entry_states.device != device
-        or entry_states.ndim != len(shape)
-        or entry_states.dtype != torch.float32
-        or entry_states.shape[0] < rows
-        or tuple(entry_states.shape[1:]) != shape[1:]
-        or not entry_states.is_contiguous()
-        or entry_states.data_ptr() % 16
-    ):
-        raise ValueError(
-            f"entry_states must be contiguous fp32 {shape} on {device} with >= {rows} rows"
-        )
+def saved_state_rows_bound(tokens, num_seqs, heads_out: int, device):
+    """Rows that hold ``saved_state_rows`` of any pack of ``tokens`` tokens in ``num_seqs``
+    sequences, without a guard on either (symbolic sizes under ``torch.compile``); see
+    ``plan.saved_rows_bound``. Only packs with a per-head budget under two SMs get an empty
+    buffer, and with it their own graph."""
+    return saved_rows_bound(
+        tokens, num_seqs, heads_out, device, LENGTH_AWARE_MIN_MEAN_TOKENS, entries=True
+    )
 
 
 def kda_backward(
@@ -411,16 +431,14 @@ def kda_backward(
             tokens, num_seqs, heads_out, dim_v, device, entry_states is not None
         )
     if split:
-        plan = replace(plan, pieces=0)
-    num_pieces = num_seqs * plan.pieces if plan.chain else num_seqs
-    seeded = (
-        entry_states is not None
-        and plan.chain
-        and not batch_invariant
-        and entry_state_pieces(tokens, num_seqs, heads_out, dim_v, device) == plan.pieces
-    )
-    if seeded:
-        _check_entry_states(entry_states, num_pieces, heads_out, dim_v, dim_k, device)
+        plan = replace(plan, chain=None)
+    num_pieces = plan.chain.slots if plan.chain else num_seqs
+    saved = {}
+    if entry_states is not None and plan.chain:
+        forward = ForwardPlan.build(tokens, num_seqs, heads_out, dim_v, device)
+        saved = saved_state_views(
+            entry_states, forward, plan, heads_out, dim_v, dim_k, device, entries=True
+        )
 
     def empty(*shape, dtype=torch.int32):
         return torch.empty(shape, dtype=dtype, device=device)
@@ -449,16 +467,16 @@ def kda_backward(
     if plan.chain:
         chain = chain_buffers(
             num_seqs,
-            plan.pieces,
+            num_pieces,
             heads_out,
             dim_v,
             dim_k,
             device,
             backward=True,
-            entry_states=entry_states if seeded else None,
+            **saved,
         )
-        # The seeded chain reads the entry states, not the seed: keep it out of the key.
-        seed = None if seeded else initial_state
+        # The forward's states already carry the seed: keep it out of the key.
+        seed = None if saved else initial_state
         launch = build_chain_backward(
             q=q,
             k=k,
@@ -485,7 +503,6 @@ def kda_backward(
             num_sm=plan.num_sm,
             intra_chunk_dtypes=intra_chunk_dtypes,
             fastmath=fastmath,
-            seeded=seeded,
         )
         run_chain_backward(
             launch,
@@ -507,7 +524,8 @@ def kda_backward(
             d_final_state,
             d_initial_state,
             slots,
-            pieces=plan.pieces,
+            piece_slots=num_pieces,
+            span_budget=plan.chain.span_budget,
             heads_out=heads_out,
             num_seqs=num_seqs,
             scale=scale,

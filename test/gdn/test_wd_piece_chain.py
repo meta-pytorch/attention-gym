@@ -37,21 +37,28 @@ def pc():
 # ---- Python model of the piece table and its work tables ---------------------------------------
 
 
-def piece_table_reference(cu, pieces, heads, b_t):
-    """``(cu_pieces, main_rows, summary_rows)`` of the chain prologue."""
+def piece_table_reference(cu, slots, heads, b_t, span_budget=0):
+    """``(cu_pieces, main_rows, summary_rows)`` of the chain prologue over ``slots`` slots."""
     cu = cu.tolist()
     seqs = len(cu) - 1
-    wave = seqs * pieces
     total_chunks = math.ceil((cu[-1] - cu[0]) / b_t)
-    span = max(math.ceil(total_chunks / wave), 1)
-
-    def count(length, span):
-        return max(math.ceil(math.ceil(length / b_t) / span), 1)
-
     lens = [cu[b + 1] - cu[b] for b in range(seqs)]
-    if seqs > 1 and sum(count(n, span) for n in lens) > wave:
-        span = max(math.ceil(total_chunks / (wave - seqs + 1)), 1)
-    cu_pieces = [None] * (wave + 1)
+    if span_budget:
+        # NOTE [Length-aware pieces]: one sequence's span of the per-head SM budget, floors.
+        span = max(math.ceil(total_chunks / span_budget), 1)
+
+        def count(length, span):
+            return max(math.ceil(length / b_t) // span, 1)
+
+    else:
+        span = max(math.ceil(total_chunks / slots), 1)
+
+        def count(length, span):
+            return max(math.ceil(math.ceil(length / b_t) / span), 1)
+
+        if seqs > 1 and sum(count(n, span) for n in lens) > slots:
+            span = max(math.ceil(total_chunks / (slots - seqs + 1)), 1)
+    cu_pieces = [None] * (slots + 1)
     main, summary = [], []
     running_main = running_summary = 0
     for b, length in enumerate(lens):
@@ -66,7 +73,7 @@ def piece_table_reference(cu, pieces, heads, b_t):
             cu_pieces[running_main // heads + j] = cu[b] + min(j * span_tokens, length)
         running_main += (last + 1) * heads
         running_summary += (last + 1) * heads if last > 0 else 0
-    for slot in range(running_main // heads, wave + 1):
+    for slot in range(running_main // heads, slots + 1):
         cu_pieces[slot] = cu[-1]
     return cu_pieces, main + [running_main], summary + [running_summary]
 
@@ -88,17 +95,17 @@ def chain_items_reference(cu_pieces, row_base, slot_rows, heads, b_t):
     return [rows[p] for p in lpt([r[5] for r in rows])]
 
 
-def chain_buffers(seqs, pieces, heads):
+def chain_buffers(seqs, slots, heads):
     """The driver's piece-table workspace (``drivers.plan.chain_buffers`` layout)."""
-    layout = pc().piece_table_layout(seqs, pieces, heads)
+    layout = pc().piece_table_layout(seqs, slots, heads)
     table = torch.full((layout.nbytes // 4,), SENTINEL, dtype=torch.int32, device="cuda")
 
     def words(offset, count):
         return table[offset // 4 : offset // 4 + count]
 
-    items = seqs * pieces * heads
+    items = slots * heads
     return table, {
-        "cu_pieces": words(layout.cu_pieces, seqs * pieces + 1),
+        "cu_pieces": words(layout.cu_pieces, slots + 1),
         "main_rows": words(layout.main_rows, seqs + 1),
         "summary_rows": words(layout.summary_rows, seqs + 1),
         "main_count": words(layout.main_count, 1),
@@ -112,21 +119,31 @@ def chain_buffers(seqs, pieces, heads):
 
 
 def run_chain(
-    lens, pieces, heads, b_t, rows_b_t=0, *, summary=True, use_int64_offsets=False, checked=False
+    lens,
+    slots,
+    heads,
+    b_t,
+    rows_b_t=0,
+    *,
+    summary=True,
+    use_int64_offsets=False,
+    checked=False,
+    span_budget=0,
 ):
+    """The chain prologue's tables of ``lens`` in ``slots`` slots."""
     cu = cu_of(lens)
-    table, buf = chain_buffers(len(lens), pieces, heads)
+    table, buf = chain_buffers(len(lens), slots, heads)
     if not summary:
         buf["work_items_summary"] = None
     rows = row_count = None
     if rows_b_t:
-        rows = torch.full((sum(lens) // rows_b_t + len(lens) * pieces + 2, 4), SENTINEL)
+        rows = torch.full((sum(lens) // rows_b_t + slots + 2, 4), SENTINEL)
         rows = rows.to(torch.int32).cuda()
         row_count = torch.zeros(1, dtype=torch.int32, device="cuda")
     pc().build_chain_tables(
         cu,
         buf,
-        pieces=pieces,
+        piece_slots=slots,
         heads_out=heads,
         b_t=b_t,
         rows=rows,
@@ -134,63 +151,147 @@ def run_chain(
         rows_b_t=rows_b_t,
         use_int64_offsets=use_int64_offsets,
         checked=checked,
+        span_budget=span_budget,
     )
     return cu, table, buf, rows, row_count
 
 
-# (lens, pieces, heads, b_t)
-CHAIN_CASES = [
-    ([32768], 4, 32, 64),
-    ([1, 63, 64, 65], 8, 4, 64),
-    ([20000, 0, 3000, 70, 0, 9000], 3, 8, 64),
-    ([5000] * 9, 16, 1, 16),
-    ([(i * 911) % 3001 for i in range(40)], 3, 2, 16),
-    ([(i * 53) % 700 for i in range(1100)], 2, 1, 64),  # more sequences than threads
-]
-
-
-@pytest.mark.parametrize(("lens", "pieces", "heads", "b_t"), CHAIN_CASES)
-def test_chain_tables_match_model(lens, pieces, heads, b_t):
-    cu, _, buf, rows, row_count = run_chain(lens, pieces, heads, b_t, rows_b_t=b_t)
-    cu_pieces, main, summary = piece_table_reference(cu, pieces, heads, b_t)
+def assert_tables_match_model(lens, slots, heads, b_t, span_budget=0):
+    """Build the chain prologue's tables of ``lens`` in ``slots`` slots, check each against the
+    model and that the pieces fit the slots; return ``(cu, buf)``."""
+    cu, _, buf, rows, row_count = run_chain(
+        lens, slots, heads, b_t, rows_b_t=b_t, span_budget=span_budget
+    )
+    cu_pieces, main, summary = piece_table_reference(cu, slots, heads, b_t, span_budget)
+    assert main[-1] // heads <= slots
     assert buf["cu_pieces"].tolist() == cu_pieces
     assert buf["main_rows"].tolist() == main
     assert buf["summary_rows"].tolist() == summary
-    n_main, n_summary = main[-1], summary[-1]
     main_items = chain_items_reference(cu_pieces, main, main, heads, b_t)
     summary_items = chain_items_reference(cu_pieces, summary, main, heads, b_t)
-    assert buf["work_items"][:n_main].tolist() == main_items
-    assert buf["work_items_summary"][:n_summary].tolist() == summary_items
+    assert buf["work_items"][: main[-1]].tolist() == main_items
+    assert buf["work_items_summary"][: summary[-1]].tolist() == summary_items
     assert buf["scheduler"].tolist() == [0] * 6
     expect_rows = chunk_rows_reference(torch.tensor(cu_pieces), b_t)
     assert row_count.item() == len(expect_rows)
     assert rows[: len(expect_rows)].tolist() == expect_rows
+    return cu, buf
+
+
+# (lens, slots, heads, b_t, span_budget). A span budget of 0 spreads one shared wave of
+# ``slots``; a nonzero one is the length-aware rule over the planner's slots
+# (``min_piece_slots``), the per-head SM share of packs of more tiles than half the SMs.
+CHAIN_CASES = [
+    ([32768], 4, 32, 64, 0),
+    ([1, 63, 64, 65], 32, 4, 64, 0),
+    ([20000, 0, 3000, 70, 0, 9000], 18, 8, 64, 0),
+    ([5000] * 9, 144, 1, 16, 0),
+    ([(i * 911) % 3001 for i in range(40)], 120, 2, 16, 0),
+    ([(i * 53) % 700 for i in range(1100)], 2200, 1, 64, 0),  # more sequences than threads
+    ([30000, 300, 500, 400, 256, 600, 300, 412], None, 16, 16, 152 // 16),
+    ([0, 20000, 0, 63, 64, 65, 9000, 1], None, 32, 16, 148 // 32),
+    ([(i * 911) % 3001 for i in range(40)] + [60000], None, 8, 64, 132 // 8),
+    ([(i * 53) % 700 for i in range(1100)] + [400000], None, 2, 64, 148 // 2),
+    # One SM per head: the planner never chains it (it needs two), but the budget bounds the span.
+    ([5000, 5000, 5000], None, 100, 64, 1),
+]
+
+
+@pytest.mark.parametrize(("lens", "slots", "heads", "b_t", "span_budget"), CHAIN_CASES)
+def test_chain_tables_match_model(lens, slots, heads, b_t, span_budget):
+    """Both piece rules (NOTE [Length-aware pieces] for the nonzero span budget)."""
+    slots = slots or pc().min_piece_slots(len(lens), span_budget)
+    assert_tables_match_model(lens, slots, heads, b_t, span_budget)
+
+
+def test_length_aware_chain_tables_split_only_long_sequences():
+    """Hand-derived: 512 chunks of 64 tokens over 148 // 16 = 9 SMs per head span 57 chunks,
+    so the 256- and 128-chunk sequences take 4 and 2 slots and the rest one; a balanced pack
+    keeps one slot per sequence (its pieces are its sequences). Both fit 8 + 9 slots."""
+    slots = 17
+    assert pc().min_piece_slots(8, 148 // 16) == slots
+    skewed = [16384, 8192, 4096, 2048, 1024, 512, 256, 256]
+    _, buf = assert_tables_match_model(skewed, slots, 16, 64, span_budget=9)
+    starts = [0, 4096, 8192, 12288, 16384, 20480, 24576, 28672, 30720, 31744, 32256, 32512]
+    assert buf["cu_pieces"].tolist() == starts + [32768] * 6
+    assert buf["main_rows"].tolist() == [16 * s for s in (0, 4, 6, 7, 8, 9, 10, 11, 12)]
+
+    balanced = [3001, 5003, 4097, 2999, 4111, 3989, 4507, 5061]
+    cu, buf = assert_tables_match_model(balanced, slots, 16, 64, span_budget=9)
+    assert buf["cu_pieces"].tolist() == cu.tolist() + [cu[-1].item()] * 9
+    assert buf["summary_rows"].tolist() == [0] * 9
+
+
+@pytest.mark.parametrize(
+    ("slots", "span_budget", "change"),
+    [
+        (16, 9, None),
+        (7, 0, None),
+        (17, 9, "short_cu_pieces"),
+        (17, 9, "short_work_items"),
+        (17, 9, "long_cu_pieces"),
+        (17, 9, "long_main_rows"),
+        (17, 9, "long_summary_rows"),
+    ],
+    ids=lambda value: value if isinstance(value, str) else None,
+)
+def test_chain_tables_reject_too_little_capacity(slots, span_budget, change):
+    """The standalone launch rejects, before dispatch, fewer slots than its piece rule declares
+    (one per sequence, plus the length-aware span budget: 8 + 148 // 16 here) or work-item
+    storage short of them, and offset or row-base vectors of other than their logical
+    extents."""
+    lens = [16384, 8192, 4096, 2048, 1024, 512, 256, 256]
+    _, buf = chain_buffers(len(lens), slots, 16)
+    if change is not None:
+        extent, key = change.split("_", 1)
+        if extent == "short":
+            buf[key] = buf[key][:-1]
+        else:
+            # A reused workspace: the kernels read these extents, so a spare tail would add
+            # pieces or sequences.
+            buf[key] = torch.cat([buf[key], buf[key][-1:]])
+    with pytest.raises(ValueError, match="slots|rows"):
+        pc().build_chain_tables(
+            cu_of(lens),
+            buf,
+            piece_slots=slots,
+            heads_out=16,
+            b_t=64,
+            span_budget=span_budget,
+        )
 
 
 def test_chain_tables_without_summary_leave_its_table_alone():
-    _, _, buf, _, _ = run_chain([20000, 3000], 4, 2, 64, summary=False)
+    _, _, buf, _, _ = run_chain([20000, 3000], 8, 2, 64, summary=False)
     assert buf["main_rows"][-1].item() > 0
     assert (buf["work_items"][buf["main_rows"][-1].item() :] == SENTINEL).all()
 
 
 def test_chain_tables_int64_extents_agree():
     """The int64-extent ABI (for oversized tensors) builds the same tables."""
-    a = run_chain([20000, 0, 3000], 4, 2, 64, rows_b_t=64)
-    b = run_chain([20000, 0, 3000], 4, 2, 64, rows_b_t=64, use_int64_offsets=True)
+    a = run_chain([20000, 0, 3000], 12, 2, 64, rows_b_t=64)
+    b = run_chain([20000, 0, 3000], 12, 2, 64, rows_b_t=64, use_int64_offsets=True)
     assert torch.equal(a[1], b[1]) and torch.equal(a[3], b[3]) and torch.equal(a[4], b[4])
     for key in ("work_items", "work_items_summary", "scheduler"):
         assert torch.equal(a[2][key], b[2][key]), key
 
 
 @pytest.mark.parametrize(
-    ("lens", "pieces", "heads"),
-    [([0, 0], 2, 1), ([1], 3, 1), ([(i * 53) % 700 for i in range(1100)], 2, 1)],
+    ("lens", "slots", "heads", "span_budget"),
+    [
+        ([0, 0], 4, 1, 0),
+        ([1], 3, 1, 0),
+        ([(i * 53) % 700 for i in range(1100)], 2200, 1, 0),
+        ([(i * 53) % 700 for i in range(1100)] + [400000], None, 2, 148 // 2),
+    ],
+    ids=["no-tokens", "one-chunk", "many-sequences", "many-sequences-length-aware"],
 )
-def test_checked_chain_tables_agree(lens, pieces, heads):
+def test_checked_chain_tables_agree(lens, slots, heads, span_budget):
     """The index-checked build of the chain prologue (no tokens, one chunk, more sequences
-    than threads) builds the unchecked tables."""
-    a = run_chain(lens, pieces, heads, 64, rows_b_t=64)
-    b = run_chain(lens, pieces, heads, 64, rows_b_t=64, checked=True)
+    than threads, under both piece rules) builds the unchecked tables."""
+    slots = slots or pc().min_piece_slots(len(lens), span_budget)
+    a = run_chain(lens, slots, heads, 64, rows_b_t=64, span_budget=span_budget)
+    b = run_chain(lens, slots, heads, 64, rows_b_t=64, span_budget=span_budget, checked=True)
     assert torch.equal(a[1], b[1]) and torch.equal(a[3], b[3]) and torch.equal(a[4], b[4])
     for key in ("work_items", "work_items_summary", "scheduler"):
         assert torch.equal(a[2][key], b[2][key]), key
@@ -228,11 +329,23 @@ def test_checked_table_builds_carry_their_index_checks(tmp_path, build):
 
 
 def test_chain_tables_reuse_one_compile_across_runtime_shapes():
-    """Sequences, pieces, heads and tokens are runtime values."""
+    """Sequences, slots, heads, tokens and the piece rule (the span budget, shared wave or
+    length-aware) are runtime values; each table still matches the model."""
     pc().compile_chain_tables.cache_clear()
-    cases = [([32768], 4, 32), ([1, 2, 3], 16, 1), ([700] * 300, 2, 3)]
-    for lens, pieces, heads in cases:
-        run_chain(lens, pieces, heads, 64, rows_b_t=64)
+    skewed = [16384, 8192, 4096, 2048, 1024, 512, 256, 256]
+    cases = [
+        ([32768], 4, 32, 0),
+        (skewed, 17, 16, 9),
+        ([1, 2, 3], 48, 1, 0),
+        ([700] * 300, 600, 3, 0),
+        ([700] * 300 + [90000], 350, 3, 49),
+        ([193, 1023, 2501, 4475], 8, 16, 0),  # the shared wave respans
+    ]
+    for lens, slots, heads, budget in cases:
+        cu, _, buf, _, _ = run_chain(lens, slots, heads, 64, rows_b_t=64, span_budget=budget)
+        cu_pieces, main, _ = piece_table_reference(cu, slots, heads, 64, budget)
+        assert buf["cu_pieces"].tolist() == cu_pieces, (lens[:3], budget)
+        assert buf["main_rows"].tolist() == main, (lens[:3], budget)
     info = pc().compile_chain_tables.cache_info()
     assert info.currsize == 1, info
     assert info.hits + info.misses == len(cases), info
@@ -243,9 +356,9 @@ def test_chain_tables_reuse_one_compile_across_runtime_shapes():
 
 def state_case(lens, pieces, heads, dim_v, dim_k, seed_dtype, routed, seed=0):
     cu = cu_of(lens)
-    _, buf = chain_buffers(len(lens), pieces, heads)
-    pc().build_chain_tables(cu, buf, pieces=pieces, heads_out=heads, b_t=64)
     slots = len(lens) * pieces
+    _, buf = chain_buffers(len(lens), slots, heads)
+    pc().build_chain_tables(cu, buf, piece_slots=slots, heads_out=heads, b_t=64)
     gen = torch.Generator(device="cuda").manual_seed(seed)
     h = torch.randn(slots, heads, dim_v, dim_k, device="cuda", generator=gen)
     # Transitions near a contraction keep the chained states bounded.

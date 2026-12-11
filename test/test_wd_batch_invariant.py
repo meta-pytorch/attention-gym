@@ -127,7 +127,7 @@ def test_document_bits_ignore_the_pack(family: str, doc: str, dtype, stateful: b
     even on shapes where chaining or KDA's shared prep changes the unpinned result."""
     packs = _packs(family, DOCS[doc], dtype, stateful)
     alone, packed = (_default_plans(family, packs[name][1]) for name in ("alone", "first"))
-    flipped = alone[0].pieces if doc == "chain" else alone[0].tiles_per_head > 1
+    flipped = alone[0].chain if doc == "chain" else alone[0].tiles_per_head > 1
     assert flipped and packed[0] == _default_plans(family, packs["last"][1])[0]
     assert alone[0] != packed[0], (alone, packed)
     results = {
@@ -276,18 +276,12 @@ def _op_args(family: str, name: str, dtype) -> tuple:
     pool, slots = _states(2, seed=8)[0], torch.ones(1, dtype=torch.int32, device="cuda")
     if family == "gdn":
         return {
-            "fwd": (*operands, cu, False, scale),
-            "fwd_with_initial_state": (*operands, state, cu, scale),
-            "fwd_with_state": (*operands, state, cu, scale),
             "fwd_paged": (*operands, pool, slots, None, cu, scale),
             "bwd": (*operands, do, cu, False, scale),
             "bwd_with_state": (*operands, do, state, d_state, cu, scale),
         }[name]
     dtypes = "tf32+fp16" if dtype == torch.float16 else "tf32+bf16"
     return {
-        "fwd": (*operands, cu, False, scale, True, dtypes),
-        "fwd_with_initial_state": (*operands, state, cu, scale, True, dtypes),
-        "fwd_with_state": (*operands, state, cu, scale, True, False, dtypes),
         "fwd_paged": (*operands, pool, slots, None, cu, scale, dtypes),
         "local_bwd": (*operands, do, cu, False, scale, True, dtypes),
         "bwd_with_state": (*operands, do, cu, state, d_state, scale, True, dtypes),
@@ -295,10 +289,12 @@ def _op_args(family: str, name: str, dtype) -> tuple:
     }[name]
 
 
+# The one non-paged forward op of each family takes batch_invariant explicitly (no pre-option
+# form).
 OPS = [
-    *(("kda", name) for name in ("fwd", "fwd_with_initial_state", "fwd_with_state", "fwd_paged")),
+    ("kda", "fwd_paged"),
     *(("kda", name) for name in ("local_bwd", "bwd_with_state", "bwd_with_exit_cotangent")),
-    *(("gdn", name) for name in ("fwd", "fwd_with_initial_state", "fwd_with_state", "fwd_paged")),
+    ("gdn", "fwd_paged"),
     *(("gdn", name) for name in ("bwd", "bwd_with_state")),
 ]
 
@@ -323,7 +319,7 @@ def test_pre_option_op_calls_bind_as_before(family: str, name: str) -> None:
 
 
 # Position of ``bool split`` in each no-state op's ``_op_args``.
-SPLIT_ARGS = {("kda", "fwd"): 6, ("kda", "local_bwd"): 7, ("gdn", "fwd"): 6, ("gdn", "bwd"): 7}
+SPLIT_ARGS = {("kda", "local_bwd"): 7, ("gdn", "bwd"): 7}
 
 
 @pytest.mark.parametrize(
@@ -336,6 +332,19 @@ def test_ops_reject_split_with_batch_invariant(family: str, name: str) -> None:
     args[SPLIT_ARGS[family, name]] = True
     with pytest.raises(ValueError, match="batch_invariant excludes the split schedules"):
         op(*args, True)
+
+
+@pytest.mark.parametrize("family", ["kda", "gdn"])
+def test_forward_ops_reject_split_with_batch_invariant(family: str) -> None:
+    """Each family's forward op takes ``split`` and ``batch_invariant`` explicitly."""
+    x = _inputs(family, 1000, torch.bfloat16, seed=6)
+    operands = tuple(x[n] for n in ("q", "k", "v", "gate", "beta"))
+    cu = cumulative_sequence_offsets([1000])
+    # (..., split, batch_invariant, output_final_state, [KDA precision and plan], entry_rows)
+    kda_options = (True, False, "tf32+bf16", False) if family == "kda" else ()
+    op = getattr(torch.ops.attn_gym, f"{family}_chunk_warpdrive_packed_fwd")
+    with pytest.raises(ValueError, match="batch_invariant excludes the split schedules"):
+        op(*operands, None, cu, DIM**-0.5, True, True, False, *kda_options, 0)
 
 
 @pytest.mark.parametrize("family", ["kda", "gdn"])

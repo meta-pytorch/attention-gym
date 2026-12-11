@@ -46,16 +46,21 @@ def plan(request, monkeypatch) -> str:
     """Pin the forward and backward plans: the prefill, the shared-prep d_v split (prep and
     prep-prefill) or a four-piece chain (summary and prefill)."""
     from attn_gym.linear._delta_rule.warpdrive.drivers import kda
+    from attn_gym.linear._delta_rule.warpdrive.drivers.plan import PieceTable
 
     pieces, tiles = {"uncut": (0, 1), "dv_split": (0, 2), "chain": (4, 1)}[request.param]
     forward, backward = kda.ForwardPlan.build, kda.BackwardPlan.build
+
+    def chain(num_seqs):
+        return PieceTable(pieces * num_seqs) if pieces else None
+
     monkeypatch.setattr(
         kda.ForwardPlan,
         "build",
-        lambda *args: replace(forward(*args), pieces=pieces, tiles_per_head=tiles),
+        lambda *args: replace(forward(*args), chain=chain(args[1]), tiles_per_head=tiles),
     )
     monkeypatch.setattr(
-        kda.BackwardPlan, "build", lambda *args: replace(backward(*args), pieces=pieces)
+        kda.BackwardPlan, "build", lambda *args: replace(backward(*args), chain=chain(args[1]))
     )
     return request.param
 

@@ -56,6 +56,15 @@ CASES = (
     Case("packed_imbalanced", (65, 1024, 4096, 0, 127), 64, 64, 1250.0, 1950.0),
     Case("grouped_t4096", (4096,), 16, 64, 1350.0, None, ("gdn",)),
     Case("packed_many_short", (64,) * 64, 64, 64, None, 1000.0, ("kda",)),
+    # 8 sequences x 16 heads exceed half the SMs: the length-aware chain's regime (NOTE
+    # [Length-aware chain plan] in attn_gym/linear/_delta_rule/warpdrive/drivers/plan.py).
+    # A/B with --length-aware-tokens 0 and off.
+    *(
+        Case(f"packed_8x{length}_h16", (length,) * 8, 16, 16, None, None)
+        for length in (1024, 3072, 4096, 8192)
+    ),
+    Case("packed_skewed_h16", (16384, 8192, 4096, 2048, 1024, 512, 256, 256), 16, 16, None, None),
+    Case("packed_30k_plus7_h16", (30000, 300, 500, 400, 256, 600, 300, 412), 16, 16, None, None),
 )
 
 
@@ -94,11 +103,35 @@ def parse_args() -> argparse.Namespace:
             "and 128 for KDA"
         ),
     )
+    parser.add_argument(
+        "--length-aware-tokens",
+        type=length_aware_tokens,
+        help=(
+            "override both warpdrive drivers' length-aware chain threshold, a mean sequence "
+            "length in tokens, or 'off' for the uncut plan; defaults to each driver's"
+        ),
+    )
     parser.add_argument("--rounds", type=int, default=5)
     parser.add_argument("--iterations", type=int, default=20)
     parser.add_argument("--warmups", type=int, default=10)
     parser.add_argument("--output", type=Path)
     return parser.parse_args()
+
+
+def length_aware_tokens(value: str) -> str:
+    """Validate ``--length-aware-tokens``: a nonnegative token count or ``off``."""
+    if value != "off" and not value.isdigit():
+        raise argparse.ArgumentTypeError(f"expected a token count or 'off', got {value!r}")
+    return value
+
+
+def override_length_aware_tokens(value: str) -> None:
+    """Set the warpdrive drivers' ``LENGTH_AWARE_MIN_MEAN_TOKENS`` for this process."""
+    # Imported here: the warpdrive drivers need CuTeDSL, which the other backends do not.
+    from attn_gym.linear._delta_rule.warpdrive.drivers import gdn, kda
+
+    for driver in (gdn, kda):
+        driver.LENGTH_AWARE_MIN_MEAN_TOKENS = None if value == "off" else int(value)
 
 
 def make_inputs(
@@ -296,6 +329,8 @@ def main() -> None:
     gpu = torch.cuda.get_device_name()
     dtype = getattr(torch, args.dtype)
     enforce_budgets = "B200" in gpu and dtype == torch.bfloat16
+    if args.length_aware_tokens is not None:
+        override_length_aware_tokens(args.length_aware_tokens)
     torch.autograd.graph.set_override_stale_capture_stream(True)
     try:
         payload = {
@@ -305,6 +340,7 @@ def main() -> None:
             "gpu": gpu,
             "torch": torch.__version__,
             "dtype": str(dtype),
+            "length_aware_tokens": args.length_aware_tokens or "default",
             "budgets_enforced": enforce_budgets,
             "contract": (
                 "public API; fixed pointers; warm cache; CUDA Graph replay; unlocked clocks with "

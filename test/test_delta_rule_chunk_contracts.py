@@ -109,6 +109,7 @@ def test_warpdrive_backward_zeroes_only_the_dgate_tail(monkeypatch, family, head
     """The backward prologue zeroes ``dgate`` from ``cu_seqlens[-1]`` on. KDA rows of 3 and 40
     heads are narrower and wider than one prologue CTA; GDN rows hold one value per head."""
     from attn_gym.linear._delta_rule.warpdrive.drivers import gdn, kda
+    from attn_gym.linear._delta_rule.warpdrive.drivers.plan import PieceTable
     from attn_gym.linear._delta_rule.warpdrive.launchers.backward import (
         chunk_delta_rule_bwd_warpdrive_packed,
     )
@@ -122,9 +123,12 @@ def test_warpdrive_backward_zeroes_only_the_dgate_tail(monkeypatch, family, head
         else (gdn, chunk_gdn_bwd_warpdrive_packed)
     )
     build = driver.BackwardPlan.build
-    pieces = 4 if plan == "chain" else 0
+
+    def chain(num_seqs):
+        return PieceTable(4 * num_seqs) if plan == "chain" else None
+
     monkeypatch.setattr(
-        driver.BackwardPlan, "build", lambda *args: replace(build(*args), pieces=pieces)
+        driver.BackwardPlan, "build", lambda *args: replace(build(*args), chain=chain(args[1]))
     )
     cases = ((256, (191, 256, 255, 0)),)
     if plan == "uncut":

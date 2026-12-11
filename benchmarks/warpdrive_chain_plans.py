@@ -28,10 +28,16 @@ from transformer_nuggets.utils.benchmark import benchmark_cuda_graph_stats
 
 from attn_gym.linear import chunk_gdn, chunk_kda
 from attn_gym.linear._delta_rule.warpdrive.drivers import gdn, kda
+from attn_gym.linear._delta_rule.warpdrive.drivers.plan import PieceTable
 from attn_gym.linear._delta_rule.warpdrive.piece_chain import choose_pieces
 
 DRIVERS = {"gdn": gdn, "kda": kda}
 OPS = {"gdn": chunk_gdn, "kda": chunk_kda}
+
+
+def shared_wave(per_sequence: int, num_seqs: int) -> PieceTable | None:
+    """The shared-wave table of ``per_sequence`` pieces per sequence, None for 0 (uncut)."""
+    return PieceTable(per_sequence * num_seqs) if per_sequence else None
 
 
 @contextmanager
@@ -45,12 +51,12 @@ def pinned_pieces(driver, forward: int | None, backward: int | None) -> Iterator
         def forward_plan(cls, tokens, num_seqs, heads, dim_v, device):
             auto = builds[0](tokens, num_seqs, heads, dim_v, device)
             dv = 2 if not forward and dim_v == 128 and num_seqs * heads * 2 <= sms else 1
-            return replace(auto, pieces=forward, tiles_per_head=dv)
+            return replace(auto, chain=shared_wave(forward, num_seqs), tiles_per_head=dv)
 
         driver.ForwardPlan.build = classmethod(forward_plan)
     if backward is not None:
         driver.BackwardPlan.build = classmethod(
-            lambda cls, *args: replace(builds[1](*args), pieces=backward)
+            lambda cls, *args: replace(builds[1](*args), chain=shared_wave(backward, args[1]))
         )
     try:
         yield

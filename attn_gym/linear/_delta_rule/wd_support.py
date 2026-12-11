@@ -13,6 +13,18 @@ HEAD_DIMS = (64, 128)
 IO_DTYPE_NAMES = {torch.float16: "fp16", torch.bfloat16: "bf16"}
 
 
+def entry_state_rows(driver, gate: torch.Tensor, value: torch.Tensor, cu_seqlens: torch.Tensor):
+    """Rows of the FP32 piece states a forward hands a backward over the same pieces (NOTE
+    [Piece entry states] in the warpdrive KDA driver), for the packed ``[1, T, H, ...]`` gate of
+    the GDN or KDA ``driver``; None when no such pair of plans runs. Under ``torch.compile`` the
+    rows hold any token count's (``saved_state_rows_bound``), so the graph does not guard on
+    it."""
+    tokens, heads, num_seqs = gate.shape[1], gate.shape[2], cu_seqlens.shape[0] - 1
+    if torch.compiler.is_compiling():
+        return driver.saved_state_rows_bound(tokens, num_seqs, heads, gate.device)
+    return driver.saved_state_rows(tokens, num_seqs, heads, value.shape[-1], gate.device) or None
+
+
 def standalone_dtype(op, name: str) -> str:
     """The dtype ``op``'s own compile function reads from its constructor. A bundle that launches
     ``op`` from its own host keys the dtype itself and leaves the parameter None."""

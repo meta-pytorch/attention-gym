@@ -63,9 +63,7 @@ from attn_gym.linear.kda.impl.warpdrive import entry_state_rows, validate_warpdr
 from attn_gym.linear.kda.impl.warpdrive_ops import (
     chunk_warpdrive_packed_bwd_with_exit_cotangent_op,
     chunk_warpdrive_packed_bwd_with_state_op,
-    chunk_warpdrive_packed_fwd_entry_states_op,
-    chunk_warpdrive_packed_fwd_with_initial_state_op,
-    chunk_warpdrive_packed_fwd_with_state_op,
+    chunk_warpdrive_packed_fwd_op,
     validate_warpdrive_available,
 )
 from attn_gym.linear.kda.validation import (
@@ -110,7 +108,7 @@ class ChunkKDAWarpdriveSaved(NamedTuple):
     The ``plan_*`` tables are the forward's split summary plan, ``None`` when its summaries ran
     uncut: the backward runs the same pieces (NOTE [Staged piece plans] in
     ``attn_gym.linear._delta_rule.warpdrive.drivers.staged``). ``entry_states`` holds the piece
-    entry states a chain backward reads (NOTE [Piece entry states] in the warpdrive KDA driver),
+    states a chain backward reads (NOTE [Piece entry states] in the warpdrive KDA driver),
     recorded by the handle's ``run``; ``None`` when no such pair of plans runs. A pinned forward
     returns a :class:`ChunkKDAWarpdriveInvariantSaved`, and an ``exact_recompute`` one whose
     ``run`` takes the public op's plan a :class:`ChunkKDAWarpdriveExactSaved`. Encoding the flags
@@ -153,8 +151,8 @@ class ChunkKDAWarpdriveExactSaved(ChunkKDAWarpdriveSaved):
 
 
 def _entry_state_rows(saved: ChunkKDAWarpdriveSaved):
-    """Rows of the piece entry states ``run`` records into ``saved``, None when it records none:
-    only an exact-recompute run of the public op's plan runs the uncut forward that stores them.
+    """Rows of the piece states ``run`` records into ``saved``, None when it records none: only
+    an exact-recompute run of the public op's plan runs the forward that stores them.
     The tape's type says whether ``run`` takes that plan; its summary tables do not, since the
     staged pieces fall back to it when they cannot launch."""
     if not saved.exact_recompute:
@@ -342,7 +340,8 @@ class ChunkKDAWarpdrivePrepared:
             initial_state = zero_state(saved.q, saved.v, saved.cu_seqlens)
         else:
             initial_state = _normalize_warpdrive_state(initial_state)
-        args = (
+        rows = _entry_state_rows(saved)
+        output, final_state, entry_states = chunk_warpdrive_packed_fwd_op(
             saved.q,
             saved.k,
             saved.v,
@@ -351,24 +350,18 @@ class ChunkKDAWarpdrivePrepared:
             initial_state,
             saved.cu_seqlens,
             self.scale,
+            False,
+            self.batch_invariant,
+            output_final_state,
             self.fastmath,
+            False,
+            self.intra_chunk_dtypes,
+            self.exact_recompute,
+            0 if rows is None else rows,
         )
-        options = {
-            "intra_chunk_dtypes": self.intra_chunk_dtypes,
-            "batch_invariant": self.batch_invariant,
-            "exact_recompute": self.exact_recompute,
-        }
-        rows = _entry_state_rows(saved)
         if rows is not None:
-            output, final_state, entry_states = chunk_warpdrive_packed_fwd_entry_states_op(
-                *args[:7], self.scale, self.fastmath, False, output_final_state,
-                self.intra_chunk_dtypes, rows,
-            )  # fmt: skip
             self.saved = saved._replace(entry_states=entry_states)
-            return output, final_state if output_final_state else None
-        if output_final_state:
-            return chunk_warpdrive_packed_fwd_with_state_op(*args, **options)
-        return chunk_warpdrive_packed_fwd_with_initial_state_op(*args, **options), None
+        return output, final_state if output_final_state else None
 
 
 def chunk_kda_prepare(

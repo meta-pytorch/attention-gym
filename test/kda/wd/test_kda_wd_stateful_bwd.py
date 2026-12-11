@@ -11,12 +11,14 @@ import torch
 
 pytest.importorskip("cutlass.cute", reason="the warpdrive backend requires CuTeDSL")
 
+from kda_forward_args import warpdrive_forward_args
+
 from attn_gym._backends.arch import cuda_runs_sm100_kernels
 from attn_gym.linear import chunk_kda
 from attn_gym.linear.kda.impl.warpdrive_ops import (
     chunk_warpdrive_packed_bwd_with_exit_cotangent_op,
     chunk_warpdrive_packed_bwd_with_state_op,
-    chunk_warpdrive_packed_fwd_with_state_op,
+    chunk_warpdrive_packed_fwd_op,
     chunk_warpdrive_packed_local_bwd_op,
 )
 from attn_gym.linear.kda.stages import (
@@ -39,8 +41,6 @@ from attn_gym.testing.kda import (
 # The warpdrive ops' arguments after ``scale``: ``fastmath`` and the default operand precision
 # for BF16 inputs (``KernelOptions``).
 PRECISION = (True, DEFAULT_INTRA_CHUNK_DTYPES)
-# The stateful forward schema keeps nonempty ahead of intra_chunk_dtypes.
-FORWARD_PRECISION = {"fastmath": True, "intra_chunk_dtypes": DEFAULT_INTRA_CHUNK_DTYPES}
 
 pytestmark = pytest.mark.skipif(
     not cuda_runs_sm100_kernels(),
@@ -59,10 +59,15 @@ def backward_pieces(request, monkeypatch) -> int:
     """Pin the backward plan: one work item per sequence and head, or a four-piece chain whose
     piece boundaries carry the state cotangent through the reverse state chain."""
     from attn_gym.linear._delta_rule.warpdrive.drivers import kda
+    from attn_gym.linear._delta_rule.warpdrive.drivers.plan import PieceTable
 
     build = kda.BackwardPlan.build
+
+    def chain(num_seqs):
+        return PieceTable(request.param * num_seqs) if request.param else None
+
     monkeypatch.setattr(
-        kda.BackwardPlan, "build", lambda *args: replace(build(*args), pieces=request.param)
+        kda.BackwardPlan, "build", lambda *args: replace(build(*args), chain=chain(args[1]))
     )
     return request.param
 
@@ -174,6 +179,14 @@ def test_stateful_backward_without_state_is_the_local_backward() -> None:
     )
 
 
+def _forward_with_state(operands, initial_state, offsets):
+    """The forward op's output and final state from ``initial_state``."""
+    args = warpdrive_forward_args(
+        *operands[:5], offsets, scale=SCALE, initial_state=initial_state, output_final_state=True
+    )
+    return chunk_warpdrive_packed_fwd_op(*args)[:2]
+
+
 def _slice(tensors: tuple[torch.Tensor, ...], start: int, stop: int) -> tuple[torch.Tensor, ...]:
     return tuple(tensor[:, start:stop].contiguous() for tensor in tensors)
 
@@ -216,21 +229,17 @@ def test_two_aligned_fragments_with_state_handoff_match_one_native_call(
     second_offsets = torch.tensor(second, dtype=torch.int32, device="cuda")
 
     operands = (q, k, value, gate, beta, d_output)
-    output, final_state = chunk_warpdrive_packed_fwd_with_state_op(
-        *operands[:5], initial_state, offsets, SCALE, **FORWARD_PRECISION
-    )
+    output, final_state = _forward_with_state(operands, initial_state, offsets)
     expected = chunk_warpdrive_packed_bwd_with_state_op(
         *operands, offsets, initial_state, d_final_state, SCALE, *PRECISION
     )
 
     head, tail = _slice(operands, 0, cut), _slice(operands, cut, cu_seqlens[-1])
-    head_output, head_states = chunk_warpdrive_packed_fwd_with_state_op(
-        *head[:5], initial_state[: document + 1], first_offsets, SCALE, **FORWARD_PRECISION
+    head_output, head_states = _forward_with_state(
+        head, initial_state[: document + 1], first_offsets
     )
     tail_entry = torch.cat((head_states[document:], initial_state[document + 1 :]))
-    tail_output, tail_states = chunk_warpdrive_packed_fwd_with_state_op(
-        *tail[:5], tail_entry, second_offsets, SCALE, **FORWARD_PRECISION
-    )
+    tail_output, tail_states = _forward_with_state(tail, tail_entry, second_offsets)
     kda_plan_comparison(torch.cat((head_output, tail_output), 1), output, "output")
     kda_plan_comparison(head_states[:document], final_state[:document], "head final state")
     kda_plan_comparison(tail_states, final_state[document:], "tail final state")

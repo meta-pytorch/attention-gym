@@ -27,7 +27,17 @@ from ..common import GDN_B_T, chunk_series_rows
 from ..contract import STATE_DTYPES, validate_state_series
 from ..piece_chain import chain_rows_per_cta
 from .plan import BackwardPlan as _BackwardPlan
-from .plan import ChainCost, chain_buffers, int32, split_scratch, tma_slots, work_item_table
+from .plan import (
+    ChainCost,
+    chain_buffers,
+    int32,
+    saved_rows,
+    saved_rows_bound,
+    saved_state_views,
+    split_scratch,
+    tma_slots,
+    work_item_table,
+)
 from .plan import ForwardPlan as _ForwardPlan
 
 B_T = GDN_B_T
@@ -44,6 +54,17 @@ CHAIN_COST_BWD = {
     64: ChainCost(piece=0.125, overhead_tokens=576),
     128: ChainCost(piece=1.0, overhead_tokens=512),
 }
+
+
+# NOTE [Length-aware chain plan] in plan.py; off for GDN. Its chain forward runs T^-1 as its own
+# pass and launches the summary and state chain even when no sequence splits, so balanced packs
+# lose: 8 x 1024-8192 tokens trained 1.08-1.24x slower than uncut, skewed 32768-token packs ran
+# 0.3-0.6x (GB200, H16, D=128, BF16 CUDA-graph train steps, 5fce404d). A/B as is and with
+# --length-aware-tokens 0:
+#   python benchmarks/chunk_delta.py --op gdn --head-dim 128
+#     --case=packed_8x{1024,3072,4096,8192}_h16
+#     --case packed_skewed_h16 --case packed_30k_plus7_h16
+LENGTH_AWARE_MIN_MEAN_TOKENS = None
 
 
 def _work_count(device) -> torch.Tensor:
@@ -64,6 +85,7 @@ class ForwardPlan(_ForwardPlan):
             device,
             b_t=B_T,
             chain_cost=CHAIN_COST_FWD[dim_v],
+            length_aware_tokens=LENGTH_AWARE_MIN_MEAN_TOKENS,
         )
 
 
@@ -83,10 +105,17 @@ def gdn_forward(
     has_initial_state: torch.Tensor | None = None,
     state_checkpoints: StateCheckpoints | None = None,
     batch_invariant: bool = False,
+    entry_states: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Packed ``[T, H, D]`` scalar-GDN forward. ``gate`` is the natural-log decay ``[T, HO]``.
     ``batch_invariant`` pins the plan (``ForwardPlan``) so a sequence's bits do not depend on
     the rest of the pack.
+
+    A chain forward whose backward chains the same pieces (``plan.saved_states``) keeps its
+    piece entry states ``X`` and transitions ``M`` in ``entry_states`` (FP32 ``[rows, HO, V,
+    K]``, at least ``saved_state_rows(...)`` rows) for ``gdn_backward``, which then runs neither
+    the summary nor the forward state chain (NOTE [Piece entry states] in ``drivers.kda``).
+    Otherwise the buffer is left untouched.
 
     ``state_indices`` switches to paged state: ``initial_state`` is a ``[slots, HO, V, K]`` pool
     that sequence ``b`` reads from and writes back to slot ``state_indices[b]`` in place (see
@@ -120,11 +149,13 @@ def gdn_forward(
         plan = ForwardPlan.build(tokens, num_seqs, heads_out, dim_v, device)
     if split:
         # The approximate forgetting-horizon split replaces the exact schemes.
-        plan = replace(plan, pieces=0, tiles_per_head=1)
+        plan = replace(plan, chain=None, tiles_per_head=1)
     if paged and plan.chain:
         # The chain seeds pieces through the state chain, which has no route predicates: take the
         # unchained plan with its own d_v split instead of a chain plan without its pieces.
         plan = ForwardPlan.uncut(num_seqs, heads_out, dim_v, plan.num_sm)
+    if entry_states is not None and (paged or split or batch_invariant):
+        raise ValueError("only an unsplit, unpaged, unpinned forward saves its chain states")
     o = torch.empty(tokens, heads_out, dim_v, dtype=q.dtype, device=device)
     final_state = None
     if output_final_state:
@@ -139,18 +170,26 @@ def gdn_forward(
             final_state = torch.zeros(shape, dtype=torch.float32, device=device)
     slots = tma_slots(tensors=4, b_t=B_T, keys=heads_out * plan.tiles_per_head, device=device)
     if plan.chain:
-        num_pieces = num_seqs * plan.pieces
+        piece_slots = plan.chain.slots
+        saved = {}
+        if entry_states is not None:
+            # The guard above leaves ``plan`` this shape's built plan.
+            backward = BackwardPlan.build(tokens, num_seqs, heads_out, dim_v, device)
+            saved = saved_state_views(
+                entry_states, plan, backward, heads_out, dim_v, dim_k, device, entries=False
+            )
         chain = chain_buffers(
             num_seqs,
-            plan.pieces,
+            piece_slots,
             heads_out,
             dim_v,
             dim_k,
             device,
             backward=False,
             summary_scheduler=False,
+            **saved,
         )
-        chain.update(_tinv_buffers(tokens, num_pieces, heads_out, q.dtype, device))
+        chain.update(_tinv_buffers(tokens, piece_slots, heads_out, q.dtype, device))
         # The builders cache compiled launches by their static configuration; everything
         # shape-dependent is recomputed per call.
         launch = build_chain_forward(
@@ -183,7 +222,8 @@ def gdn_forward(
             initial_state,
             final_state,
             slots,
-            pieces=plan.pieces,
+            piece_slots=piece_slots,
+            span_budget=plan.chain.span_budget,
             heads_out=heads_out,
             num_seqs=num_seqs,
             scale=scale,
@@ -266,7 +306,26 @@ class BackwardPlan(_BackwardPlan):
             device,
             b_t=B_T,
             chain_cost=CHAIN_COST_BWD[dim_v],
+            length_aware_tokens=LENGTH_AWARE_MIN_MEAN_TOKENS,
         )
+
+
+def saved_state_rows(tokens: int, num_seqs: int, heads_out: int, dim_v: int, device) -> int:
+    """Rows of the ``X`` and ``M`` a forward of this shape saves for its backward
+    (``plan.saved_rows``), 0 when the plans do not pair. ``saved_state_rows_bound`` bounds
+    every token count's."""
+    forward = ForwardPlan.build(tokens, num_seqs, heads_out, dim_v, device)
+    backward = BackwardPlan.build(tokens, num_seqs, heads_out, dim_v, device)
+    return saved_rows(forward, backward, entries=False)
+
+
+def saved_state_rows_bound(tokens, num_seqs, heads_out: int, device):
+    """Rows that hold ``saved_state_rows`` of any pack of ``tokens`` tokens in ``num_seqs``
+    sequences, without a guard on either (symbolic sizes under ``torch.compile``); see
+    ``plan.saved_rows_bound``."""
+    return saved_rows_bound(
+        tokens, num_seqs, heads_out, device, LENGTH_AWARE_MIN_MEAN_TOKENS, entries=False
+    )
 
 
 def gdn_backward(
@@ -283,9 +342,11 @@ def gdn_backward(
     d_final_state: torch.Tensor | None = None,
     split: bool = False,
     batch_invariant: bool = False,
+    entry_states: torch.Tensor | None = None,
 ):
     """Packed scalar-GDN backward: recompute the checkpoint series, then bprop.
-    ``batch_invariant`` pins the plan as in ``gdn_forward``.
+    ``batch_invariant`` pins the plan as in ``gdn_forward``. Pass the forward's
+    ``entry_states``; the chain plan reads the piece states the forward saved there.
 
     Returns ``(dq, dk, dv, dgate, dbeta, d_initial_state)`` with dq/dk at the q/k head count
     (grouped heads are reduced in a fixed order) and fp32 dgate/dbeta.
@@ -307,8 +368,8 @@ def gdn_backward(
     else:
         plan = BackwardPlan.build(tokens, num_seqs, heads_out, dim_v, device)
     if split:
-        plan = replace(plan, pieces=0)
-    num_pieces = num_seqs * plan.pieces if plan.chain else num_seqs
+        plan = replace(plan, chain=None)
+    num_pieces = plan.chain.slots if plan.chain else num_seqs
 
     def empty(*shape, dtype=torch.int32):
         return torch.empty(shape, dtype=dtype, device=device)
@@ -333,17 +394,26 @@ def gdn_backward(
     tinv = _tinv_buffers(tokens, num_pieces, heads_out, q.dtype, device)
 
     if plan.chain:
+        saved = {}
+        if entry_states is not None:
+            forward = ForwardPlan.build(tokens, num_seqs, heads_out, dim_v, device)
+            saved = saved_state_views(
+                entry_states, forward, plan, heads_out, dim_v, dim_k, device, entries=False
+            )
         chain = chain_buffers(
             num_seqs,
-            plan.pieces,
+            num_pieces,
             heads_out,
             dim_v,
             dim_k,
             device,
             backward=True,
             summary_scheduler=False,
+            **saved,
         )
         chain.update(tinv)
+        # The forward's states already carry the seed.
+        seed = None if saved else initial_state
         launch = build_chain_backward(
             **chain,
             q=q,
@@ -362,10 +432,11 @@ def gdn_backward(
             dbeta=dbeta,
             summary_q=q,
             summary_do=d_output,
-            seed=initial_state,
+            seed=seed,
             dseed=d_final_state,
             dstate0=d_initial_state,
-            pieces=plan.pieces,
+            piece_slots=num_pieces,
+            span_budget=plan.chain.span_budget,
             heads_out=heads_out,
             num_seqs=num_seqs,
             b_t=B_T,
@@ -390,11 +461,12 @@ def gdn_backward(
             dgate,
             dbeta,
             chain,
-            initial_state,
+            seed,
             d_final_state,
             d_initial_state,
             slots,
-            pieces=plan.pieces,
+            piece_slots=num_pieces,
+            span_budget=plan.chain.span_budget,
             heads_out=heads_out,
             num_seqs=num_seqs,
             scale=scale,

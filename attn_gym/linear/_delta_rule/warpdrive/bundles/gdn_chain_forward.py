@@ -56,7 +56,8 @@ def chain_forward_host(
     dim_v: cutlass.Constexpr[int],
     dim_k: cutlass.Constexpr[int],
     chain_rows: cutlass.Constexpr[int],
-    pieces: cutlass.Int32,
+    piece_slots: cutlass.Int32,
+    span_budget: cutlass.Int32,
     heads_out: cutlass.Int32,
     num_seqs: cutlass.Int32,
     scale: cutlass.Float32,
@@ -92,7 +93,8 @@ def chain_forward_host(
 ) -> None:
     piece_chain.launch_chain_tables(
         B_T,
-        pieces,
+        piece_slots,
+        span_budget,
         heads_out,
         cutlass.Int32(gate.shape[0]),
         cu_seqlens,
@@ -228,7 +230,7 @@ def _compile_chain_forward(
         d_v,
         d_k,
         chain_rows,
-        *(cutlass.Int32(0) for _ in range(3)),
+        *(cutlass.Int32(0) for _ in range(4)),
         cutlass.Float32(0),
         *(tensor(io_dtype, 3) for _ in range(3)),  # q, k, v
         tensor(gate_dtype, 2),
@@ -328,7 +330,8 @@ def run_chain_forward(
     final_state,
     tma_slots,
     *,
-    pieces: int,
+    piece_slots: int,
+    span_budget: int,
     heads_out: int,
     num_seqs: int,
     scale: float,
@@ -336,7 +339,8 @@ def run_chain_forward(
     """Replay the five chain-forward launches in one call on the current stream."""
     state_h, state_m, state_x = chain["state_h"], chain["state_m"], chain["state_x"]
     compiled(
-        pieces,
+        piece_slots,
+        span_budget,
         heads_out,
         num_seqs,
         scale,

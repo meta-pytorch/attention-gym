@@ -3,6 +3,8 @@ plan buffers, rejected before anything compiles. Runs on the ``[linear]`` CuTeDS
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 import torch
 
@@ -92,7 +94,8 @@ def test_kda_warmup_forward_rejects_invalid_plan_buffers(monkeypatch, invalid):
     """The real uncut plan reaches the compiler; corrupting one of its buffers fails before
     compiling."""
     monkeypatch.setattr(kda_warmup_forward, "_compile_warmup_forward", reached_compiler)
-    monkeypatch.setattr(kda.ForwardPlan, "chain", property(lambda self: False))
+    build_plan = kda.ForwardPlan.build
+    monkeypatch.setattr(kda.ForwardPlan, "build", lambda *a: replace(build_plan(*a), chain=None))
     build = kda.build_warmup_forward
 
     def corrupt(**kwargs):
@@ -118,7 +121,7 @@ def test_kda_chain_forward_rejects_invalid_plan_buffers(monkeypatch, invalid):
     build = kda.build_chain_forward
 
     def corrupt(**kwargs):
-        assert kwargs["pieces"] > 1
+        assert kwargs["piece_slots"] > 1
         if invalid == "chain_rows":
             kwargs["chain_rows"] = 3
         elif invalid == "state_rows":

@@ -77,8 +77,10 @@ def test_one_compile_per_direction_serves_every_shape_class(monkeypatch, family:
     # Pin the uncut plan: plans legitimately bucket by shape and select different hosts.
     driver = gdn if family == "gdn" else kda
     num_sm = torch.cuda.get_device_properties().multi_processor_count
-    monkeypatch.setattr(driver.ForwardPlan, "build", lambda *_: driver.ForwardPlan(0, 1, num_sm))
-    monkeypatch.setattr(driver.BackwardPlan, "build", lambda *_: driver.BackwardPlan(0, num_sm))
+    monkeypatch.setattr(
+        driver.ForwardPlan, "build", lambda *_: driver.ForwardPlan(None, 1, num_sm)
+    )
+    monkeypatch.setattr(driver.BackwardPlan, "build", lambda *_: driver.BackwardPlan(None, num_sm))
     if family == "kda":
         monkeypatch.setattr(driver, "PREP_TILE_FRACTION", 0.0)
     forward, backward = (
