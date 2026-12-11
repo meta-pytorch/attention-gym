@@ -50,9 +50,7 @@ class TmemPlan:
             raise ValueError(f"TMEM alias {name}: offset must be a nonnegative int")
         parent = self.regions[of]
         if offset < 0 or offset + cols > parent.cols:
-            raise ValueError(
-                f"TMEM alias {name} [{offset}, {offset + cols}) exceeds {of} ({parent.cols} cols)"
-            )
+            raise ValueError(f"TMEM alias {name} [{offset}, {offset + cols}) exceeds {of} ({parent.cols} cols)")
         self.regions[name] = _Region(name, cols, parent.slots, alias_of=of, alias_offset=offset)
         return self
 
@@ -80,9 +78,7 @@ class TmemPlan:
     def describe(self) -> str:
         lines = []
         for r in self.regions.values():
-            spans = ", ".join(
-                f"[{self.col(r.name, j)}, {self.col(r.name, j) + r.cols})" for j in range(r.slots)
-            )
+            spans = ", ".join(f"[{self.col(r.name, j)}, {self.col(r.name, j) + r.cols})" for j in range(r.slots))
             alias = f" (inside {r.alias_of})" if r.alias_of else ""
             lines.append(f"  tmem {r.name:<3} {spans}{alias}")
         return "\n".join(lines)
@@ -147,8 +143,7 @@ class TmemView:
             raise ProtocolError("skip_teardown_drain() runs in a traced role body")
         if self._trace.teardown_skip is not None:
             raise ProtocolError(
-                f"{self._role}: skip_teardown_drain() twice; the first is at "
-                f"{self._trace.teardown_skip.site}"
+                f"{self._role}: skip_teardown_drain() twice; the first is at {self._trace.teardown_skip.site}"
             )
         self._trace.teardown_skip = teardown_skip(waits, reason)
 

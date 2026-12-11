@@ -390,9 +390,7 @@ class GdnSummary(WarpSpecialized):
                         )
                         tmem.access("state_" + name, write=True)
                         for i in cutlass.range_constexpr(n_ld):
-                            words = [
-                                one if state_row == i * 32 + c else Float32(0.0) for c in range(32)
-                            ]
+                            words = [one if state_row == i * 32 + c else Float32(0.0) for c in range(32)]
                             tmem_st("32x32b", state_col + i * 32, words)
                         cute.arch.fence_view_async_tmem_store()
                 for local in cutlass.range(n_local):
@@ -411,17 +409,13 @@ class GdnSummary(WarpSpecialized):
                     # and drops the stale columns.
                     with trip.consume():
                         tmem.access("state_" + name, read=True)
-                        state_vecs = [
-                            tmem_ld("32x32b", 32, state_col + i * 32) for i in range(n_ld)
-                        ]
+                        state_vecs = [tmem_ld("32x32b", 32, state_col + i * 32) for i in range(n_ld)]
                         cute.arch.fence_view_async_tmem_load()
                         if valid_state:
                             tmem.access("in_" + name, write=True)
                             for i in cutlass.range_constexpr(n_ld):
                                 pack = [
-                                    fp32_to_fp16(
-                                        state_vecs[i][2 * j], state_vecs[i][2 * j + 1], dtype=io
-                                    )
+                                    fp32_to_fp16(state_vecs[i][2 * j], state_vecs[i][2 * j + 1], dtype=io)
                                     for j in range(16)
                                 ]
                                 tmem_st("32x32b", in_col + i * 16, pack)
@@ -497,9 +491,7 @@ class GdnSummary(WarpSpecialized):
                                 for j in cutlass.range_constexpr(16):
                                     tok = frag_tok[2 * j]
                                     keep = cutlass.select_(tok < n_valid, Int32(0xFFFF), Int32(0))
-                                    keep = keep | cutlass.select_(
-                                        tok + 1 < n_valid, Int32(-65536), Int32(0)
-                                    )
+                                    keep = keep | cutlass.select_(tok + 1 < n_valid, Int32(-65536), Int32(0))
                                     v_frag[half][j] = v_frag[half][j] & keep
                         for half in cutlass.range_constexpr(row_halves):
                             tmem_st("16x128b", in_col + ((half * 16) << 16), v_frag[half])
@@ -510,10 +502,7 @@ class GdnSummary(WarpSpecialized):
                     with trip.consume():
                         tmem.access("acc_" + name, read=True)
                         tmem.access("in_" + name, write=True)
-                        u_vecs = [
-                            tmem_ld("16x256b", 8, acc_col + ((half * 16) << 16))
-                            for half in range(row_halves)
-                        ]
+                        u_vecs = [tmem_ld("16x256b", 8, acc_col + ((half * 16) << 16)) for half in range(row_halves)]
                         cute.arch.fence_view_async_tmem_load()
                         for half in cutlass.range_constexpr(row_halves):
                             pack = []
@@ -531,9 +520,7 @@ class GdnSummary(WarpSpecialized):
                 with trip.consume():
                     tmem.access("state_" + name, read=True)
                     if chunk_end == num_chunks:
-                        row_addr = (
-                            state_out.iterator + state_out.layout((piece, head, state_row, 0))
-                        ).toint()
+                        row_addr = (state_out.iterator + state_out.layout((piece, head, state_row, 0))).toint()
                         for i in cutlass.range_constexpr(n_ld):
                             vals = tmem_ld("32x32b", 32, state_col + i * 32)
                             cute.arch.fence_view_async_tmem_load()
@@ -683,12 +670,8 @@ def compile_gdn_summary(op: GdnSummary):
         make_fake_strided_tensor(io, (tokens, value_heads, op.d_v), stride_divisibility=8),
         make_fake_strided_tensor(Float32, (tokens, heads), contiguous_dim=None),
         make_fake_strided_tensor(io, (cute.sym_int(), heads, B_T, B_T), stride_divisibility=8),
-        make_fake_strided_tensor(
-            Float32, (pieces, heads, op.d_v, op.d_k), stride_divisibility=op.d_k
-        ),
-        make_fake_strided_tensor(
-            Float32, (pieces, heads, op.d_k, op.d_k), stride_divisibility=op.d_k
-        ),
+        make_fake_strided_tensor(Float32, (pieces, heads, op.d_v, op.d_k), stride_divisibility=op.d_k),
+        make_fake_strided_tensor(Float32, (pieces, heads, op.d_k, op.d_k), stride_divisibility=op.d_k),
         make_fake_strided_tensor(i32, (cute.sym_int(), WORK_ITEM_FIELDS)),
         make_fake_strided_tensor(i32, (1,)),
         fake_tma_slots(),

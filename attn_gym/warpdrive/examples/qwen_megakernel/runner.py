@@ -209,9 +209,7 @@ class QwenMegakernel:
             raise ValueError("smem_bytes is determined by the weights' device; set stages instead")
         self.op = op = kernel(model=model, smem_bytes=device_smem_bytes(device), **config)
         self.max_ctas = op.work.launch_args(device)[1]
-        self.wqkv = torch.cat((weights.q_proj, weights.k_proj, weights.v_proj), dim=1).reshape(
-            -1, op.hidden
-        )
+        self.wqkv = torch.cat((weights.q_proj, weights.k_proj, weights.v_proj), dim=1).reshape(-1, op.hidden)
         self.wo = weights.o_proj.reshape(-1, op.q_heads * HEAD_DIM).contiguous()
         # Gate and up rows interleaved, so a 32-row tile holds 16 (gate, up) pairs; MoE weights
         # carry an expert axis after the layer axis.
@@ -236,9 +234,7 @@ class QwenMegakernel:
         # rows under a static schedule.
         rows_per_cta = -(-max(t.shape[0] for t in tables) // self.max_ctas)
         events = max(TRACE_EVENTS, TRACE_EVENTS_PER_ROW * rows_per_cta)
-        self.op = op = op.with_settings(
-            trace_backend=trace, trace_waits=waits, trace_events_per_role=events
-        )
+        self.op = op = op.with_settings(trace_backend=trace, trace_waits=waits, trace_events_per_role=events)
         workspace = op.work.launch_args(device)[0]  # the traced kernel's stream
         # Launches overlap: each gets its own schedule workspace (the atomic schedule's counter).
         self.workspaces = [torch.zeros_like(workspace) for _ in range(op.launches)]
@@ -314,9 +310,7 @@ class QwenMegakernel:
         w = self.weights
         # A traced step gives each launch its own profile buffer (trace.trace_session).
         traces = self.trace_buffers or [self.trace_buffer] * self.op.launches
-        for launch, (table, workspace, trace) in enumerate(
-            zip(self.tables, self.workspaces, traces)
-        ):
+        for launch, (table, workspace, trace) in enumerate(zip(self.tables, self.workspaces, traces)):
             self.fn(
                 self.wqkv,
                 self.wo,
@@ -376,8 +370,6 @@ class QwenMegakernel:
         if self.batch == 1:
             step_positions.fill_(positions[0])
         else:
-            step_positions.copy_(
-                torch.tensor(positions, device="cpu", dtype=torch.int32), non_blocking=True
-            )
+            step_positions.copy_(torch.tensor(positions, device="cpu", dtype=torch.int32), non_blocking=True)
         self.launch(k_cache, v_cache)
         return self.logits.clone()

@@ -92,9 +92,7 @@ class RaggedChunkMetadata(NamedTuple):
     def validate_chunk_size(self, chunk_size: int) -> None:
         """Reject consumers configured for a different logical chunk size."""
         if self.chunk_size != chunk_size:
-            raise ValueError(
-                f"metadata chunk size must match chunk_size={chunk_size}, got {self.chunk_size}"
-            )
+            raise ValueError(f"metadata chunk size must match chunk_size={chunk_size}, got {self.chunk_size}")
 
 
 def chunk_capacity(tokens: int, num_sequences: int, chunk_size: int) -> int:

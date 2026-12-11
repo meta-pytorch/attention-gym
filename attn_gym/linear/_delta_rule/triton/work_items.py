@@ -149,9 +149,7 @@ def plan_work_items(bounds: torch.Tensor, budget: int) -> tuple[torch.Tensor, to
     width = budget + ranges
     work = torch.empty(width, 4, dtype=torch.int32, device=bounds.device)
     range_ids = torch.empty(width, dtype=torch.int32, device=bounds.device)
-    plan_work_items_kernel[(1,)](
-        bounds, work, range_ids, ranges, budget, width, BT=CHUNK_SIZE, num_warps=1
-    )
+    plan_work_items_kernel[(1,)](bounds, work, range_ids, ranges, budget, width, BT=CHUNK_SIZE, num_warps=1)
     return work, range_ids
 
 

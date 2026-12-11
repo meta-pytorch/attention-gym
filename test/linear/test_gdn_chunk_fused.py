@@ -123,9 +123,7 @@ def run_with_gradients(
         impl=impl,
     )
     assert state is not None
-    gradients = torch.autograd.grad(
-        output.float().square().mean() + state.float().square().mean(), inputs
-    )
+    gradients = torch.autograd.grad(output.float().square().mean() + state.float().square().mean(), inputs)
     return output, state, *gradients
 
 
@@ -233,16 +231,12 @@ def test_fused_chunk_matches_low_precision_reference(
             zero_atol = 1e-9 if name == "dgate" else 1e-12
             assert (result.double() - high_precision).abs().max().item() <= zero_atol
         else:
-            assert_matches_low_precision_reference(
-                result, high_precision, reference, name, source_dtype=dtype
-            )
+            assert_matches_low_precision_reference(result, high_precision, reference, name, source_dtype=dtype)
 
     if lengths is not None:
         for sequence, length in enumerate(lengths):
             if length == 0:
-                torch.testing.assert_close(
-                    actual[1][sequence], inputs[5][sequence], rtol=0, atol=0
-                )
+                torch.testing.assert_close(actual[1][sequence], inputs[5][sequence], rtol=0, atol=0)
 
 
 def test_fp16_fused_chunk_matches_reference():
@@ -269,9 +263,9 @@ def test_fp16_fused_chunk_matches_reference():
             reference_error = (reference.double() - high).abs().max().item()
             rounding = torch.finfo(torch.float16).eps * high.abs().max().item()
             assert actual_error <= 4 * (reference_error + rounding)
-            relative_rms = torch.linalg.vector_norm(
-                result.double() - high
-            ) / torch.linalg.vector_norm(high).clamp_min(1e-30)
+            relative_rms = torch.linalg.vector_norm(result.double() - high) / torch.linalg.vector_norm(high).clamp_min(
+                1e-30
+            )
             assert relative_rms.item() <= 5e-2
         else:
             assert_matches_low_precision_reference(
@@ -412,9 +406,7 @@ def test_paged_chunk_raw_operator_registration(state_dtype: torch.dtype):
     v = token_strided_like(v)
     cu_seqlens = torch.tensor([0, 64, 128], device="cuda", dtype=torch.int32)
     metadata = prepare_ragged_chunk_metadata(cu_seqlens, q.shape[1], 64)
-    cumulative = _plain_gate_scan_op(
-        gate.unsqueeze(-1), cu_seqlens, metadata.chunk_offsets, False
-    ).squeeze(-1)
+    cumulative = _plain_gate_scan_op(gate.unsqueeze(-1), cu_seqlens, metadata.chunk_offsets, False).squeeze(-1)
     state_cache = torch.randn(4, 2, 128, 128, device="cuda", dtype=state_dtype)
     state_indices = torch.tensor([3, 1], device="cuda", dtype=torch.int32)
     has_initial_state = torch.tensor([True, False], device="cuda")
@@ -444,9 +436,7 @@ def test_paged_chunk_grid_limit_rejects_before_advancing_state():
     q, k, v, gate, beta, _state = make_inputs(tokens=64, key_heads=1, value_heads=2)
     cu_seqlens = torch.tensor([0, 64], device="cuda", dtype=torch.int32)
     metadata = prepare_ragged_chunk_metadata(cu_seqlens, q.shape[1], 64)
-    cumulative = _plain_gate_scan_op(
-        gate.unsqueeze(-1), cu_seqlens, metadata.chunk_offsets, False
-    ).squeeze(-1)
+    cumulative = _plain_gate_scan_op(gate.unsqueeze(-1), cu_seqlens, metadata.chunk_offsets, False).squeeze(-1)
     state_cache = torch.randn(2, 2, 128, 128, device="cuda")
     expected = state_cache.clone()
     state_indices = torch.tensor([1], device="cuda", dtype=torch.int32)
@@ -490,9 +480,7 @@ def test_paged_chunk_matches_gather_scatter(state_dtype: torch.dtype, head_dim: 
     state_cache = storage[:, :state_elements].view(6, 4, head_dim, head_dim)
     expected_storage = storage.clone()
     expected_cache = expected_storage[:, :state_elements].view_as(state_cache)
-    expected_initial_state = torch.stack(
-        (expected_cache[4], torch.zeros_like(expected_cache[2]))
-    ).float()
+    expected_initial_state = torch.stack((expected_cache[4], torch.zeros_like(expected_cache[2]))).float()
 
     expected_output, expected_state = chunk_gdn(
         q,
@@ -649,9 +637,7 @@ def test_paged_chunk_handles_padding_and_empty_fresh_slots():
 
     torch.testing.assert_close(output, torch.zeros_like(output), rtol=0, atol=0)
     torch.testing.assert_close(state_cache[3], torch.zeros_like(state_cache[3]), rtol=0, atol=0)
-    torch.testing.assert_close(
-        state_cache[[0, 1, 2, 4]], original_cache[[0, 1, 2, 4]], rtol=0, atol=0
-    )
+    torch.testing.assert_close(state_cache[[0, 1, 2, 4]], original_cache[[0, 1, 2, 4]], rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
@@ -760,9 +746,7 @@ def test_packed_caller_masks_inactive_capacity_gradients():
     active_tokens = 127
     cu_seqlens = torch.tensor([0, 65, active_tokens], device="cuda", dtype=torch.int32)
     active_mask = active_token_mask(inputs[0], cu_seqlens)
-    masked_inputs = tuple(
-        mask_inactive_token_gradients(tensor, active_mask) for tensor in inputs[:5]
-    )
+    masked_inputs = tuple(mask_inactive_token_gradients(tensor, active_mask) for tensor in inputs[:5])
     output, final_state = chunk_gdn(
         *masked_inputs,
         state,
@@ -790,9 +774,7 @@ def test_packed_backward_ignores_nan_slack_on_graph_replay():
     inputs = make_inputs(tokens=192, key_heads=1, value_heads=4, requires_grad=True)
     generator = torch.Generator(device="cuda").manual_seed(29)
     state = torch.randn(3, 4, 128, 128, device="cuda", generator=generator, requires_grad=True)
-    d_output = torch.randn(
-        inputs[2].shape, dtype=inputs[2].dtype, device="cuda", generator=generator
-    )
+    d_output = torch.randn(inputs[2].shape, dtype=inputs[2].dtype, device="cuda", generator=generator)
     d_state = torch.randn(state.shape, device="cuda", generator=generator)
     boundaries = ([0, 65, 65, 151], [0, 0, 63, 119])
     offsets = torch.tensor(boundaries, device="cuda", dtype=torch.int32)
@@ -837,9 +819,7 @@ def test_packed_backward_ignores_nan_slack_on_graph_replay():
 @pytest.mark.usefixtures("no_benchmarking")
 def test_backward_reuses_forward_w_u_specialization(packed, triton_compiles):
     """Ordinary backward does not need the staged gated-query kernel specialization."""
-    q, k, v, gate, beta, _state = make_inputs(
-        tokens=128, key_heads=1, value_heads=2, head_dim=64, requires_grad=True
-    )
+    q, k, v, gate, beta, _state = make_inputs(tokens=128, key_heads=1, value_heads=2, head_dim=64, requires_grad=True)
     cu_seqlens = cumulative_sequence_offsets((65, 63)) if packed else None
     output, _ = chunk_gdn(
         q,
@@ -866,9 +846,7 @@ def test_aligned_outer_strided_qkv_matches_compact(tokens: int):
         *(token_strided_like(tensor).requires_grad_() for tensor in inputs[:3]),
         *(tensor.detach().clone().requires_grad_() for tensor in inputs[3:]),
     )
-    assert all(
-        normalize_tma_rows(tensor).data_ptr() == tensor.data_ptr() for tensor in strided_inputs[:3]
-    )
+    assert all(normalize_tma_rows(tensor).data_ptr() == tensor.data_ptr() for tensor in strided_inputs[:3])
 
     expected = run_with_gradients(expected_inputs, "fused")
     actual = run_with_gradients(strided_inputs, "fused")
@@ -929,9 +907,7 @@ def test_eager_backward_uses_registered_operator(has_initial_state: bool, state_
     results = []
     with patch.object(gdn_ops, backward_name, wraps=backward_op) as backward:
         for impl, dtype in (("fused", None), ("reference", None), ("reference", torch.float64)):
-            leaves = tuple(
-                tensor.to(dtype=dtype).detach().clone().requires_grad_() for tensor in inputs
-            )
+            leaves = tuple(tensor.to(dtype=dtype).detach().clone().requires_grad_() for tensor in inputs)
             output, final_state = chunk_gdn(
                 *leaves[:5],
                 leaves[5] if has_initial_state else None,
@@ -1062,9 +1038,7 @@ def test_state_gate_term_contracts_in_fp32(dtype: torch.dtype):
     low_precision = d_gate("reference", torch.float32, torch.float32)
     # Measured for this seed: below 0.01 eps with FP32 accumulation versus 0.21 (BF16) and
     # 0.22 (FP16) eps when the kernel accumulated in the source dtype.
-    assert_matches_low_precision_reference(
-        actual, expected, low_precision, "dgate", source_dtype=dtype
-    )
+    assert_matches_low_precision_reference(actual, expected, low_precision, "dgate", source_dtype=dtype)
     assert_relative_rms_within(actual, expected, "dgate", max_eps=0.05, source_dtype=dtype)
 
 
@@ -1126,9 +1100,7 @@ def raw_args(head_dim: int = 128, token_innermost: bool = False):
 )
 def test_dense_raw_operator_registration(head_dim: int, token_innermost: bool):
     """Validate dense forward/backward schemas, fakes, and AOT dispatch."""
-    args, output, final_state, inverse = raw_args(
-        head_dim=head_dim, token_innermost=token_innermost
-    )
+    args, output, final_state, inverse = raw_args(head_dim=head_dim, token_innermost=token_innermost)
     torch.library.opcheck(chunk_fwd_op, args)
     torch.library.opcheck(chunk_fwd_with_state_op, args)
     backward_args = (
@@ -1153,17 +1125,13 @@ def test_dense_raw_operator_registration(head_dim: int, token_innermost: bool):
 )
 def test_packed_raw_operator_registration(head_dim: int, token_innermost: bool):
     """Validate fixed-capacity packed forward/backward registrations with grouped heads."""
-    q, k, v, gate, beta, _state = make_inputs(
-        tokens=128, key_heads=1, value_heads=4, head_dim=head_dim
-    )
+    q, k, v, gate, beta, _state = make_inputs(tokens=128, key_heads=1, value_heads=4, head_dim=head_dim)
     if token_innermost:
         q, k, v, beta = (token_innermost_like(tensor) for tensor in (q, k, v, beta))
     state = torch.randn(2, v.shape[2], head_dim, head_dim, device="cuda")
     cu_seqlens = torch.tensor([0, 65, 128], device="cuda", dtype=torch.int32)
     metadata = prepare_ragged_chunk_metadata(cu_seqlens, q.shape[1], 64)
-    cumulative = _plain_gate_scan_op(
-        gate.unsqueeze(-1), cu_seqlens, metadata.chunk_offsets, False
-    ).squeeze(-1)
+    cumulative = _plain_gate_scan_op(gate.unsqueeze(-1), cu_seqlens, metadata.chunk_offsets, False).squeeze(-1)
     args = (
         q,
         k,
@@ -1239,9 +1207,7 @@ def test_public_fullgraph_forward_backward(packed: bool, head_dim: int, dtype: t
     )
     output, state = compiled(*inputs[:5], inputs[5], cu_seqlens=cu_seqlens)
     assert state is not None
-    gradients = torch.autograd.grad(
-        output.float().square().mean() + state.float().square().mean(), inputs
-    )
+    gradients = torch.autograd.grad(output.float().square().mean() + state.float().square().mean(), inputs)
     actual = output, state, *gradients
     for result, reference in zip(actual, expected, strict=True):
         torch.testing.assert_close(result, reference, rtol=0, atol=0)
@@ -1271,9 +1237,7 @@ def test_public_dynamic_tokens_forward_backward(head_dim: int):
         expected = run_with_gradients(reference_inputs, "reference")
         output, state = compiled(*inputs[:5], inputs[5])
         assert state is not None
-        gradients = torch.autograd.grad(
-            output.float().square().mean() + state.float().square().mean(), inputs
-        )
+        gradients = torch.autograd.grad(output.float().square().mean() + state.float().square().mean(), inputs)
         for result, reference in zip((output, state, *gradients), expected, strict=True):
             torch.testing.assert_close(result, reference, rtol=2e-2, atol=2e-3)
 
@@ -1332,9 +1296,7 @@ def test_backward_reuses_kernels_across_packed_shapes(triton_compiles):
     first_shape: dict[str, int] = {}
     # Sequence and token counts cover Triton's integer classes: one, a multiple of 16, other.
     for lengths in ((70, 58), (64,), (1,), (37, 43, 65), (9,) * 16, (16,) * 16):
-        *inputs, cu_seqlens = make_gdn_test_inputs(
-            lengths, key_heads=1, value_heads=2, key_dim=64, requires_grad=True
-        )
+        *inputs, cu_seqlens = make_gdn_test_inputs(lengths, key_heads=1, value_heads=2, key_dim=64, requires_grad=True)
         run_with_gradients(tuple(inputs), "fused", cu_seqlens)
         torch.cuda.synchronize()
         first_shape = first_shape or {name: triton_compiles[name] for name in kernels}
@@ -1354,9 +1316,7 @@ def test_backward_reuses_tuning_across_packed_shapes(monkeypatch, isolated_winne
     monkeypatch.setattr(tune_module, "tune", count_tune)
     # New token counts, aligned and unaligned to 16, then four sequences instead of three.
     for lengths in ((37, 43, 65), (64, 64, 64), (100, 20, 57), (30, 40, 50, 60)):
-        *inputs, cu_seqlens = make_gdn_test_inputs(
-            lengths, key_heads=1, value_heads=2, key_dim=64, requires_grad=True
-        )
+        *inputs, cu_seqlens = make_gdn_test_inputs(lengths, key_heads=1, value_heads=2, key_dim=64, requires_grad=True)
         tunes_per_shape.append(0)
         run_with_gradients(tuple(inputs), "fused", cu_seqlens)
     torch.cuda.synchronize()

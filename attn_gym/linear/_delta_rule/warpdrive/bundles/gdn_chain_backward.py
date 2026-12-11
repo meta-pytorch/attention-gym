@@ -354,9 +354,7 @@ def _compile_chain_backward_head(
         series_state(x_dtype),
         fake_tma_slots(extent()),
         tensor(cutlass.Float32, 2),  # dgate
-        name=_name(
-            "head", d_v, d_k, chain_rows, use_int64_offsets, io_dtype, h_dtype, m_dtype, x_dtype
-        ),
+        name=_name("head", d_v, d_k, chain_rows, use_int64_offsets, io_dtype, h_dtype, m_dtype, x_dtype),
         opt_level=2,
     )
 
@@ -518,9 +516,7 @@ def _validate_launch(
         "summary_q": summary_q,
         "summary_do": summary_do,
     }
-    validate_cuda_tensors(
-        q, **tables, **states, **operands, seed=seed, dseed=dseed, dstate0=dstate0
-    )
+    validate_cuda_tensors(q, **tables, **states, **operands, seed=seed, dseed=dseed, dstate0=dstate0)
     dim_v, dim_k = v.shape[2], q.shape[2]
     warps = piece_chain.CHAIN_WARPS
     if chain_rows < warps or dim_v % chain_rows or chain_rows % warps:
@@ -530,9 +526,7 @@ def _validate_launch(
         ("main_rows", num_seqs + 1),
         ("summary_rows", num_seqs + 1),
     ):
-        validate_tensor(
-            name, tables[name], (entries,), ("int32",), align=4 if name == "cu_pieces" else 16
-        )
+        validate_tensor(name, tables[name], (entries,), ("int32",), align=4 if name == "cu_pieces" else 16)
     for name in ("main_count", "summary_count", *(n for n in tables if n.startswith("sched"))):
         validate_tensor(name, tables[name], (None,), ("int32",), align=4, min_rows=1)
     for name in ("work_items", "work_items_summary"):

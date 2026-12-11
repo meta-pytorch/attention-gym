@@ -18,9 +18,7 @@ _SCHEMA_ARGS = (
 )
 # Separate schemas let tracing know the output structure without an optional Tensor result.
 torch.library.define("attn_gym::paged_sparse_decode", _SCHEMA_ARGS + " -> Tensor")
-torch.library.define(
-    "attn_gym::paged_sparse_decode_with_lse", _SCHEMA_ARGS + " -> (Tensor, Tensor)"
-)
+torch.library.define("attn_gym::paged_sparse_decode_with_lse", _SCHEMA_ARGS + " -> (Tensor, Tensor)")
 
 
 def _decode_cuda(
@@ -44,9 +42,7 @@ def _decode_cuda(
     batch_invariant: bool = False,
 ) -> tuple[Tensor, Tensor | None]:
     if query.dtype not in (torch.float16, torch.bfloat16):
-        raise ValueError(
-            f"The fused paged_sparse_decode needs float16 or bfloat16 inputs, got {query.dtype}."
-        )
+        raise ValueError(f"The fused paged_sparse_decode needs float16 or bfloat16 inputs, got {query.dtype}.")
     for name, dim in (("head_dim", query.shape[-1]), ("head_dim_v", value.shape[-1])):
         if dim < 16 or dim & (dim - 1):
             raise ValueError(
@@ -57,9 +53,7 @@ def _decode_cuda(
     # An explicitly supplied window is a distinct source even when its tensors alias KV.
     shared_window = window_key is None
     # An unused separate cache must not force wide addressing or a new specialization.
-    window_kv = (
-        kv if shared_window or window_size == 0 else (window_key, window_value, window_table)
-    )
+    window_kv = kv if shared_window or window_size == 0 else (window_key, window_value, window_table)
     if batch_invariant:
         from .._batch_invariant import paged_forward
     else:
@@ -101,9 +95,7 @@ def _decode_fake(query, key_cache, value_cache, *args, batch_invariant=False) ->
 
 
 @torch.library.register_fake("attn_gym::paged_sparse_decode_with_lse")
-def _decode_with_lse_fake(
-    query, *args, batch_invariant=False
-) -> tuple[torch.Tensor, torch.Tensor]:
+def _decode_with_lse_fake(query, *args, batch_invariant=False) -> tuple[torch.Tensor, torch.Tensor]:
     return _decode_fake(query, *args), query.new_empty(query.shape[:2], dtype=torch.float32)
 
 

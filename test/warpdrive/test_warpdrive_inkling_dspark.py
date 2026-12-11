@@ -108,9 +108,7 @@ def tiny_draft(tiny_drafter_dir):
     shared = SimpleNamespace(
         embed=torch.randn(PADDED_VOCAB, HIDDEN, generator=generator).to("cuda", torch.bfloat16),
         embed_norm=torch.ones(HIDDEN, device="cuda", dtype=torch.bfloat16),
-        lm_head=(torch.randn(VOCAB, HIDDEN, generator=generator) * HIDDEN**-0.5).to(
-            "cuda", torch.bfloat16
-        ),
+        lm_head=(torch.randn(VOCAB, HIDDEN, generator=generator) * HIDDEN**-0.5).to("cuda", torch.bfloat16),
     )
     return load_dspark_weights(shared, tiny_drafter_dir)
 
@@ -155,9 +153,7 @@ def test_rejected_block_rows_do_not_leak(tiny_draft):
     rejected.propose(anchor=3, pos=PROMPT)
     for drafter in (rejected, fresh):
         drafter.commit(features[PROMPT:], positions(PROMPT, PROMPT + 3))
-    torch.testing.assert_close(
-        rejected.block_states(9, PROMPT + 3), fresh.block_states(9, PROMPT + 3), atol=0, rtol=0
-    )
+    torch.testing.assert_close(rejected.block_states(9, PROMPT + 3), fresh.block_states(9, PROMPT + 3), atol=0, rtol=0)
 
 
 @pytest.mark.parametrize(

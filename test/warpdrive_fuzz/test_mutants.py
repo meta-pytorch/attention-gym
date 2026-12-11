@@ -29,9 +29,7 @@ def test_mutant_is_caught(requires_blackwell, tmp_path, mutant):
         # Cached kernels were compiled against the real layer.
         "WARPDRIVE_CACHE_DIR": str(tmp_path),
         "CUTE_DSL_DISABLE_FILE_CACHING": "1",
-        "PYTHONPATH": os.pathsep.join(
-            filter(None, [str(TEST_ROOT), os.environ.get("PYTHONPATH")])
-        ),
+        "PYTHONPATH": os.pathsep.join(filter(None, [str(TEST_ROOT), os.environ.get("PYTHONPATH")])),
     }
     cmd = [
         *(sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"),

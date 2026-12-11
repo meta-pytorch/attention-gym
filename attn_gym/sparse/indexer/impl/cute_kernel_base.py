@@ -97,9 +97,7 @@ class IndexerScoreKernelBase(IndexerKernelBase, WarpSpecialized):
         tile, and the register fragment receiving its ``mma_tile[1]`` logits.
         """
         if cutlass.const_expr(me.warps != 4):
-            raise ProtocolError(
-                f"epilogue: one thread per M128 candidate needs 4 warps, got {me.warps}"
-            )
+            raise ProtocolError(f"epilogue: one thread per M128 candidate needs 4 warps, got {me.warps}")
         tidx = me.tmem_row
         accumulator = cute.make_tensor(tmem.ptr("acc"), params.acc_layout)
         acc_tile = accumulator[(None, None, None, 0)]
@@ -110,9 +108,7 @@ class IndexerScoreKernelBase(IndexerKernelBase, WarpSpecialized):
         tmem_copy = tcgen05.make_tmem_copy(tmem_atom, acc_tile)
         tmem_thread = tmem_copy.get_slice(tidx)
         coordinates = tmem_thread.partition_D(
-            params.tiled_mma.get_slice(tidx).partition_C(
-                cute.make_identity_tensor(self.mma_tile[:2])
-            )
+            params.tiled_mma.get_slice(tidx).partition_C(cute.make_identity_tensor(self.mma_tile[:2]))
         )
         logits = cute.make_rmem_tensor(
             tmem_thread.partition_D(cute.make_identity_tensor(acc_tile.shape)).shape, Float32
@@ -121,9 +117,7 @@ class IndexerScoreKernelBase(IndexerKernelBase, WarpSpecialized):
         return accumulator, tmem_copy, tmem_thread, coordinates[0][0], logits
 
     @cute.jit
-    def add_weighted_relu(
-        self, sums, logits, weights, first: cutlass.Constexpr, heads: cutlass.Constexpr
-    ):
+    def add_weighted_relu(self, sums, logits, weights, first: cutlass.Constexpr, heads: cutlass.Constexpr):
         """Add ``weights[h] * ReLU(logits[h])`` for ``heads`` heads from ``first`` to ``sums``.
 
         ``sums`` is four independent FP32 chains, each taking every fourth head: they hide add
@@ -175,9 +169,7 @@ class IndexerScoreKernelBase(IndexerKernelBase, WarpSpecialized):
             sK=self.buffer("K"),
             sQ=self.buffer("Q"),
             sW=self.weight_stage(smem),
-            acc_layout=tiled_mma.make_fragment_C(
-                cute.append(accumulator_shape, self.acc_stages)
-            ).layout,
+            acc_layout=tiled_mma.make_fragment_C(cute.append(accumulator_shape, self.acc_stages)).layout,
             weights=weights,
             scores=scores,
             pair_start=pair_start,
@@ -218,12 +210,8 @@ class IndexerScoreKernelBase(IndexerKernelBase, WarpSpecialized):
                 cute.nvgpu.OperandMajorMode.K,
             )
         )
-        k_layout = sm100_utils.make_smem_layout_a(
-            tiled_mma, self.mma_tile, k.element_type, self.k_stages
-        )
-        q_layout = sm100_utils.make_smem_layout_b(
-            tiled_mma, self.mma_tile, q.element_type, self.q_stages
-        )
+        k_layout = sm100_utils.make_smem_layout_a(tiled_mma, self.mma_tile, k.element_type, self.k_stages)
+        q_layout = sm100_utils.make_smem_layout_b(tiled_mma, self.mma_tile, q.element_type, self.q_stages)
         tma_load = cpasync.CopyBulkTensorTileG2SOp(tcgen05.CtaGroup.ONE)
         tma_atom_k, k_tma = cute.nvgpu.make_tiled_tma_atom_A(
             tma_load,
@@ -240,9 +228,7 @@ class IndexerScoreKernelBase(IndexerKernelBase, WarpSpecialized):
             tiled_mma,
         )
         pair_start = self.upcast_offset(pair_start)
-        total_pairs = self.upcast_offset(weights.shape[0]) * cute.ceil_div(
-            self.upcast_offset(weights.shape[1]), 2
-        )
+        total_pairs = self.upcast_offset(weights.shape[0]) * cute.ceil_div(self.upcast_offset(weights.shape[1]), 2)
         # The public launcher slices the slab to the remaining pairs. A longer slab from a
         # direct caller keeps its extra rows untouched.
         pairs = cutlass.min(self.upcast_offset(scores.shape[0]), total_pairs - pair_start)

@@ -227,9 +227,7 @@ def compose_daqk_ragged_task(
         BT,
     )
     if valid_tokens == BT:
-        daqk_tile_tma(
-            v_desc, do_desc, dA_desc, scale, 0, token_start.to(tl.int32), head.to(tl.int32), V, BT
-        )
+        daqk_tile_tma(v_desc, do_desc, dA_desc, scale, 0, token_start.to(tl.int32), head.to(tl.int32), V, BT)
         return
 
     if USE_INT64_OFFSETS:
@@ -419,9 +417,7 @@ def launch_daqk_ragged(
             **kwargs,
         )
     else:
-        launch_addressed(
-            chunk_kda_bwd_kernel_dAqk_ragged_tma[(metadata.capacity, heads)], *args, **kwargs
-        )
+        launch_addressed(chunk_kda_bwd_kernel_dAqk_ragged_tma[(metadata.capacity, heads)], *args, **kwargs)
     return dA
 
 

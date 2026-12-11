@@ -554,9 +554,7 @@ class ReadsTmaFilledStage(Model):
     ],
     ids=["tma_threads", "tma_warps", "tma_warps_opt_out", "tma_umma", "threads_threads"],
 )
-def test_tma_refilled_stage_is_proxy_fenced_before_release(
-    monkeypatch, producer, consumer, fence, fenced
-):
+def test_tma_refilled_stage_is_proxy_fenced_before_release(monkeypatch, producer, consumer, fence, fenced):
     """A generic stage read needs fence.proxy.async before release to order the next TMA fill.
 
     Every reading thread must fence. Tma-ring consumers emit it unless the channel declares
@@ -591,9 +589,7 @@ def test_describe_shows_a_replaced_release_fence(fence, shown):
     assert ("release_fence smem_async ->" in text) == (shown is not None), text
     if shown is not None:
         assert shown in text, text
-    assert ("Review the override" in op.describe(format="html")) == (
-        fence not in (None, "smem_async")
-    )
+    assert ("Review the override" in op.describe(format="html")) == (fence not in (None, "smem_async"))
 
 
 def test_external_consumer_of_a_tma_ring_derives_no_release_fence():
@@ -1226,15 +1222,11 @@ def test_load_completes_only_through_a_store_on_every_path(load, store, wait, si
     """A tcgen05.ld handed to a later writer completes through a later tcgen05.st of the same
     warp and its wait::st only if both run whenever the load and the signal do. The wait::st is
     another channel's fenced release, as managed signals record it: on the close event."""
-    loaded = SimpleNamespace(
-        agent="threads", read=True, write=False, storage=("tmem", "x"), parts=None
-    )
+    loaded = SimpleNamespace(agent="threads", read=True, write=False, storage=("tmem", "x"), parts=None)
     writer = SimpleNamespace(agent="umma", read=False, write=True)
     events = [_event("access", load)]
     if store is not None:
-        events.append(
-            _event("access", store, write=True, agent="threads", storage=("tmem", "y"), warps=None)
-        )
+        events.append(_event("access", store, write=True, agent="threads", storage=("tmem", "y"), warps=None))
     other = Slots(1, Umma, Threads, release_fence="tmem_store")
     release = SimpleNamespace(chan=other, producer=False, role="r")
     events += [
@@ -1243,9 +1235,7 @@ def test_load_completes_only_through_a_store_on_every_path(load, store, wait, si
     ]
     role = RoleEvents("r", (0,), False, events, None)
     seq = list(range(len(events)))
-    found = completion(
-        loaded, writer, role, seq, 0, len(events) - 1, mech="Threads", fence=(), own=False
-    )
+    found = completion(loaded, writer, role, seq, 0, len(events) - 1, mech="Threads", fence=(), own=False)
     assert (found is None) == completed, found
     if not completed:
         assert (found.severity, found.rule) == (UNVERIFIED, "tmem_load")

@@ -38,9 +38,7 @@ def shortest_path_distances(adjacency: Tensor, max_distance: int) -> Tensor:
     return dist.clamp_max(max_distance + 1).to(torch.int32)
 
 
-def generate_graphormer_spatial_bias(
-    spatial_bias: Tensor, distances: Tensor
-) -> _score_mod_signature:
+def generate_graphormer_spatial_bias(spatial_bias: Tensor, distances: Tensor) -> _score_mod_signature:
     """Returns a Graphormer spatial-encoding score_mod.
 
     Args:
@@ -61,9 +59,7 @@ def generate_graphormer_spatial_bias(
     return graphormer_spatial_bias
 
 
-def shortest_path_edge_types(
-    adjacency: Tensor, edge_types: Tensor, max_path_len: int
-) -> tuple[Tensor, Tensor]:
+def shortest_path_edge_types(adjacency: Tensor, edge_types: Tensor, max_path_len: int) -> tuple[Tensor, Tensor]:
     """Reconstructs the edge types along each pair's shortest path for edge encoding.
 
     Runs Floyd-Warshall with next-hop tracking, then walks each (i, j) path for up to
@@ -181,9 +177,7 @@ def main(device: str = "cpu", graph: str = "ring"):
 
     if graph == "smiley":
         num_nodes, max_distance = len(SMILEY_GRAPH), 3
-        adjacency = torch.tensor(
-            [[c == "#" for c in row] for row in SMILEY_GRAPH], device=device
-        ).unsqueeze(0)
+        adjacency = torch.tensor([[c == "#" for c in row] for row in SMILEY_GRAPH], device=device).unsqueeze(0)
         spatial_bias = torch.tensor([[0.0, 6.0, 2.0, 1.0, 0.0]], device=device)
     else:
         num_nodes, max_distance = 12, 4
@@ -191,9 +185,7 @@ def main(device: str = "cpu", graph: str = "ring"):
         adjacency = torch.zeros(B, num_nodes, num_nodes, dtype=torch.bool, device=device)
         adjacency[:, nodes, (nodes + 1) % num_nodes] = True
         adjacency[:, (nodes + 1) % num_nodes, nodes] = True
-        spatial_bias = -torch.arange(max_distance + 2, dtype=torch.float32, device=device).repeat(
-            H, 1
-        )
+        spatial_bias = -torch.arange(max_distance + 2, dtype=torch.float32, device=device).repeat(H, 1)
 
     distances = shortest_path_distances(adjacency, max_distance)
 

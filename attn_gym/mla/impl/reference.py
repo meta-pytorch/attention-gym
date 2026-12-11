@@ -24,9 +24,7 @@ def paged_mla_decode(
     compute_dtype = torch.promote_types(q_latent.dtype, torch.float32)
     num_tokens, num_heads, _ = q_latent.shape
     out = q_latent.new_zeros(q_latent.shape)
-    lse = torch.full(
-        (num_tokens, num_heads), float("-inf"), dtype=compute_dtype, device=q_latent.device
-    )
+    lse = torch.full((num_tokens, num_heads), float("-inf"), dtype=compute_dtype, device=q_latent.device)
     block_size = latent_cache.shape[1]
     offsets = cu_seqlens_q.tolist()
     for sequence, num_keys in enumerate(seqused_k.tolist()):

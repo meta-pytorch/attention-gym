@@ -85,16 +85,12 @@ def test_precision_modes_tighten_error_and_reject_half_a():
 
     errors = {}
     for precision in ("bf16", "tf32", "tf32x3"):
-        _, u, _, _ = recompute_w_u_fwd_triton(
-            k, v, beta, A, metadata, dot_precision=precision, autotune=True
-        )
+        _, u, _, _ = recompute_w_u_fwd_triton(k, v, beta, A, metadata, dot_precision=precision, autotune=True)
         errors[precision] = (u.float() - ref_u).abs().max().item()
     assert errors["tf32x3"] < errors["bf16"], errors
 
     with pytest.raises(ValueError, match="tf32x3"):
-        recompute_w_u_fwd_triton(
-            k, v, beta, A.bfloat16(), metadata, dot_precision="tf32x3", autotune=True
-        )
+        recompute_w_u_fwd_triton(k, v, beta, A.bfloat16(), metadata, dot_precision="tf32x3", autotune=True)
 
 
 def test_grouped_value_heads_map_onto_key_heads():

@@ -30,18 +30,13 @@ def gemv_tile(w, xs, xrow, k_tiles, warp, lane):
     for kt in cutlass.range(k_tiles, unroll_full=True):
         with w.consume() as h:
             sW = h.view("W")
-            wf = [
-                load_tile(sW[warp * ROWS_PER_WARP + r, None], lane, 8)
-                for r in range(ROWS_PER_WARP)
-            ]
+            wf = [load_tile(sW[warp * ROWS_PER_WARP + r, None], lane, 8) for r in range(ROWS_PER_WARP)]
             xv = bf16x8_to_f32(load_tile(xs, kt * 32 + lane, 8))
             for r in cutlass.range_constexpr(ROWS_PER_WARP):
                 wv = bf16x8_to_f32(wf[r])
                 a0, a1 = acc[r, 0], acc[r, 1]
                 for e in cutlass.range_constexpr(0, 8, 2):
-                    a0, a1 = cute.arch.fma_packed_f32x2(
-                        (wv[e], wv[e + 1]), (xv[e], xv[e + 1]), (a0, a1)
-                    )
+                    a0, a1 = cute.arch.fma_packed_f32x2((wv[e], wv[e + 1]), (xv[e], xv[e + 1]), (a0, a1))
                 acc[r, 0], acc[r, 1] = a0, a1
     v, row = reduce_tile(acc, warp, lane)
     return v, row, w

@@ -36,9 +36,7 @@ def _epoch_ownership(name: str, ch, epoch_seqs: dict, persistent: bool) -> str:
         # Legacy rings may override the barrier count and drive it from fewer joining ends.
         if len(ch.bound(joined[0])) != 1:
             return f"unverified (several joining {joined[0]}s)"
-    walks = {
-        side: [(ri.name, *ch.epoch_walk(side, ri)) for ri, _ in ch.bound(side)] for side in SIDES
-    }
+    walks = {side: [(ri.name, *ch.epoch_walk(side, ri)) for ri, _ in ch.bound(side)] for side in SIDES}
     traced = {who: epoch_seqs[(name, who)] for side in SIDES for who, _, _ in walks[side]}
     dynamic = [seq for seq in traced.values() if isinstance(seq, str)]
     if dynamic:
@@ -66,8 +64,7 @@ def _epoch_ownership(name: str, ch, epoch_seqs: dict, persistent: bool) -> str:
             e = epochs[count]
             if step == 1:
                 raise ProtocolError(
-                    f"channel {name}: joining producer {who} does not acquire epoch {e} "
-                    f"of {total} per {unit}"
+                    f"channel {name}: joining producer {who} does not acquire epoch {e} of {total} per {unit}"
                 )
             raise ProtocolError(
                 f"channel {name}: epoch {e} of {total} per {unit} is acquired by no producer; "
@@ -76,8 +73,7 @@ def _epoch_ownership(name: str, ch, epoch_seqs: dict, persistent: bool) -> str:
             )
         if step == 1 and count > total:
             raise ProtocolError(
-                f"channel {name}: joining producer {who} acquires {count} epochs per {unit}, "
-                f"expected {total}"
+                f"channel {name}: joining producer {who} acquires {count} epochs per {unit}, expected {total}"
             )
         # A retire records the handle's local acquire ordinal, not the channel epoch.
         retired_by[who] = {start + order * step for op, order in seqs[who] if op == "retire"}
@@ -144,23 +140,19 @@ def _epoch_ownership(name: str, ch, epoch_seqs: dict, persistent: bool) -> str:
             missing = next((i for i in range(e, total) if i not in retired), None)
             if missing is not None:
                 raise ProtocolError(
-                    f"channel {name}: joining consumer {who} does not wait on epoch {missing} "
-                    f"of {total} per {unit}"
+                    f"channel {name}: joining consumer {who} does not wait on epoch {missing} of {total} per {unit}"
                 )
     bad = next(((e, o) for e, o in enumerate(owners) if len(o) != 1 and e not in retired), None)
     if bad is not None:
         e, o = bad
         who = "no consumer" if not o else " and ".join(o)
         rule = (
-            "each epoch of an exclusive ring has exactly one owner, which the other "
-            "consumers skip()"
+            "each epoch of an exclusive ring has exactly one owner, which the other consumers skip()"
             if ch.exclusive
             else "round-robin consumers take epochs j, j + k, ... in turn, so their waits "
             "must add up to every epoch once"
         )
-        raise ProtocolError(
-            f"channel {name}: epoch {e} of {total} per {unit} is waited by {who}; {rule}"
-        )
+        raise ProtocolError(f"channel {name}: epoch {e} of {total} per {unit} is waited by {who}; {rule}")
     counts = {}
     if ch.turns("producer") > 1:
         counts.update(acquired)

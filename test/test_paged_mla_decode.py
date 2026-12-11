@@ -43,18 +43,18 @@ def _make_inputs(
     blocks_per_sequence = [-(-length // block_size) for length in key_lengths]
     max_blocks = max(blocks_per_sequence)
     num_blocks = sum(blocks_per_sequence) + 3
-    cache = torch.randn(
-        num_blocks, block_size, latent_dim + rope_dim, generator=generator, dtype=torch.float32
-    ).to(device=device, dtype=dtype)
+    cache = torch.randn(num_blocks, block_size, latent_dim + rope_dim, generator=generator, dtype=torch.float32).to(
+        device=device, dtype=dtype
+    )
     order = torch.randperm(num_blocks, generator=generator).tolist()
     block_table = torch.zeros(len(key_lengths), max_blocks, dtype=torch.int32)
     for sequence, count in enumerate(blocks_per_sequence):
         block_table[sequence, :count] = torch.tensor(order[:count])
         order = order[count:]
     num_tokens = sum(query_lengths)
-    q = torch.randn(
-        num_tokens, num_heads, latent_dim + rope_dim, generator=generator, dtype=torch.float32
-    ).to(device=device, dtype=dtype)
+    q = torch.randn(num_tokens, num_heads, latent_dim + rope_dim, generator=generator, dtype=torch.float32).to(
+        device=device, dtype=dtype
+    )
     return {
         "q_latent": q[..., :latent_dim],
         "q_rope": q[..., latent_dim:],
@@ -119,9 +119,7 @@ def test_rejects_mismatched_metadata():
         dtype=torch.float32,
         device="cpu",
     )
-    decode = functools.partial(
-        paged_mla_decode, **inputs, max_seqlen_q=1, scale=1.0, impl="reference"
-    )
+    decode = functools.partial(paged_mla_decode, **inputs, max_seqlen_q=1, scale=1.0, impl="reference")
     with pytest.raises(ValueError, match=r"cu_seqlens_q must have shape .*got \[2\] and \[2\]"):
         decode(cu_seqlens_q=inputs["cu_seqlens_q"][:-1])
     with pytest.raises(ValueError, match=r"block_table must have shape .*got \[\]"):
@@ -161,9 +159,7 @@ def test_autotune_buckets_workloads_at_power_of_two_edges():
             1.0,
             True,
         )
-        key_heads, rows, two_q_stages, block_size, batch, keys = cute.PagedMLADecodeFA4.tuning_key(
-            args, target=None
-        )
+        key_heads, rows, two_q_stages, block_size, batch, keys = cute.PagedMLADecodeFA4.tuning_key(args, target=None)
         assert (key_heads, block_size) == (heads, 64)
         return rows, two_q_stages, batch, keys
 
@@ -234,9 +230,7 @@ def test_output_is_forward_only():
     assert not out.requires_grad
     q_latent = inputs["q_latent"].clone().requires_grad_()
     with pytest.raises(ValueError, match="q_latent requires grad"):
-        paged_mla_decode(
-            **{**inputs, "q_latent": q_latent}, max_seqlen_q=2, scale=1.0, impl="reference"
-        )
+        paged_mla_decode(**{**inputs, "q_latent": q_latent}, max_seqlen_q=2, scale=1.0, impl="reference")
 
 
 def _make_fused_inputs(query_lengths, key_lengths, *, num_heads, block_size=64):
@@ -255,10 +249,7 @@ def _make_fused_inputs(query_lengths, key_lengths, *, num_heads, block_size=64):
 def _fused_reference_check(inputs, call):
     """Compute the references once; the returned check compares one fused output and LSE."""
     low_out, _ = paged_mla_decode(**inputs, impl=Impl.REFERENCE, **call)
-    high_inputs = {
-        name: tensor.double() if tensor.is_floating_point() else tensor
-        for name, tensor in inputs.items()
-    }
+    high_inputs = {name: tensor.double() if tensor.is_floating_point() else tensor for name, tensor in inputs.items()}
     high_out, high_aux = paged_mla_decode(**high_inputs, impl=Impl.REFERENCE, **call)
 
     def check(out, lse):
@@ -278,9 +269,7 @@ def test_fused_matches_reference(num_heads, block_size):
     pytest.importorskip(FUSED_MODULE)
     query_lengths = [1, 1, 3, 1, 2, 1]
     key_lengths = [17, 1000, 333, 4096, 64, 1]
-    inputs = _make_fused_inputs(
-        query_lengths, key_lengths, num_heads=num_heads, block_size=block_size
-    )
+    inputs = _make_fused_inputs(query_lengths, key_lengths, num_heads=num_heads, block_size=block_size)
     call = {
         "max_seqlen_q": max(query_lengths),
         "scale": 1 / math.sqrt(192),
@@ -302,10 +291,7 @@ def test_fused_operator_registration(return_lse, num_heads):
         inputs,
         {
             **inputs,
-            **{
-                name: inputs[name].transpose(0, 1).contiguous().transpose(0, 1)
-                for name in ("q_latent", "q_rope")
-            },
+            **{name: inputs[name].transpose(0, 1).contiguous().transpose(0, 1) for name in ("q_latent", "q_rope")},
         },
     ):
         for max_seqlen_k in (None, 300):
@@ -358,9 +344,7 @@ def test_fused_fullgraph_compile_reuses_one_graph():
         (128, [1, 3, 2, 1, 1]),
     ],
 )
-def test_autotune_matches_reference_and_reuses_winner(
-    num_heads, query_lengths, isolated_winners, monkeypatch
-):
+def test_autotune_matches_reference_and_reuses_winner(num_heads, query_lengths, isolated_winners, monkeypatch):
     """The winner is correct and serves other batches in its bucket, with or without LSE,
     while a shorter ``max_seqlen_k`` bucket re-tunes."""
     pytest.importorskip("flash_attn.cute")
@@ -377,9 +361,7 @@ def test_autotune_matches_reference_and_reuses_winner(
     # Five and seven sequences share a batch bucket and the same cache width.
     for extra_queries in ([], [1, 1]):
         lengths = query_lengths + extra_queries
-        inputs = _make_fused_inputs(
-            lengths, [1000, 17, 333, 64, 900, 1, 512][: len(lengths)], num_heads=num_heads
-        )
+        inputs = _make_fused_inputs(lengths, [1000, 17, 333, 64, 900, 1, 512][: len(lengths)], num_heads=num_heads)
         call = {
             "max_seqlen_q": max(lengths),
             "max_seqlen_k": 1000,
@@ -390,9 +372,7 @@ def test_autotune_matches_reference_and_reuses_winner(
         _fused_reference_check(inputs, call)(out, aux.lse)
     assert len(winners) == 1
     torch.testing.assert_close(
-        paged_mla_decode(
-            **inputs, **{**call, "return_aux": None}, kernel_options={"autotune": True}
-        ),
+        paged_mla_decode(**inputs, **{**call, "return_aux": None}, kernel_options={"autotune": True}),
         out,
         atol=0,
         rtol=0,
@@ -412,9 +392,7 @@ def test_autotune_matches_reference_and_reuses_winner(
     # A tuned bucket replays under CUDA graph capture.
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        captured, captured_aux = paged_mla_decode(
-            **inputs, **call, kernel_options={"autotune": True}
-        )
+        captured, captured_aux = paged_mla_decode(**inputs, **call, kernel_options={"autotune": True})
     graph.replay()
     torch.testing.assert_close(captured, out, atol=0, rtol=0)
     torch.testing.assert_close(captured_aux.lse, aux.lse, atol=0, rtol=0)

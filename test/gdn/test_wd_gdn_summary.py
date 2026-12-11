@@ -38,9 +38,7 @@ def _run(k, v, gate, beta, cu, order=None, extra_rows=0, chunk_ranges=None):
 
     pieces, heads = cu.numel() - 1, gate.shape[1]
     tinv, _, _ = chunk_inverses(k, gate, beta, cu)
-    table, count = summary_work_table(
-        cu, heads, order=order, extra_rows=extra_rows, chunk_ranges=chunk_ranges
-    )
+    table, count = summary_work_table(cu, heads, order=order, extra_rows=extra_rows, chunk_ranges=chunk_ranges)
     d_k, d_v = k.shape[2], v.shape[2]
     state_h = torch.full((pieces, heads, d_v, d_k), float("nan"), device="cuda")
     state_m = torch.full((pieces, heads, d_k, d_k), float("nan"), device="cuda")
@@ -76,9 +74,7 @@ def _assert_close(got, ref, dtype, what):
     tol = 3e-2 if dtype is torch.bfloat16 else 2e-3
     err = (got.double() - ref).abs().amax() / ref.abs().amax()
     assert err < tol, f"{what}: max error {err:.3g} of the state's scale (tolerance {tol})"
-    assert_relative_rms_within(
-        got, ref, what, source_dtype=dtype, max_eps=tol / torch.finfo(dtype).eps
-    )
+    assert_relative_rms_within(got, ref, what, source_dtype=dtype, max_eps=tol / torch.finfo(dtype).eps)
 
 
 @pytest.mark.parametrize(

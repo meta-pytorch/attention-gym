@@ -118,9 +118,7 @@ def write_step_trace(path, runner, ranges: list[Range]):
     return write_trace(path, runner.op, ranges, name=name, args=args, flows=flows)
 
 
-def input_edges(
-    kernel: QwenDecodeMegakernel, rows: list[list[int]], done: dict[int, float]
-) -> dict[tuple, list]:
+def input_edges(kernel: QwenDecodeMegakernel, rows: list[list[int]], done: dict[int, float]) -> dict[tuple, list]:
     """``{(producer op name, consumer op name): [(producer row, consumer row)]}``: for every row
     of ``kernel``'s table and each group it waits for, the group's last-finishing row.
     ``done`` maps row -> end time."""
@@ -155,10 +153,7 @@ def phase_spans(ranges: list[Range], table: torch.Tensor) -> dict[str, float]:
     if REDUCE in kinds:
         producers = MOE_BATCH_PRODUCER
     # Phase name -> (producer phase, its layer offset).
-    after = {
-        OP_NAMES[op]: (OP_NAMES[producer], -1 if op in (QKV, LMHEAD) else 0)
-        for op, producer in producers.items()
-    }
+    after = {OP_NAMES[op]: (OP_NAMES[producer], -1 if op in (QKV, LMHEAD) else 0) for op, producer in producers.items()}
     if NORM in kinds:
         after["NORM_IN"] = after["QKV"]
         after["QKV"] = after["LMHEAD"] = ("NORM_IN", 0)

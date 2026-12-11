@@ -59,9 +59,7 @@ def test_reference_and_fast_steps_write_only_the_current_cache_position() -> Non
         for cache, before, exact in zip(written, caches, high_caches):
             torch.testing.assert_close(cache[:, :, :pos], before[:, :, :pos], rtol=0, atol=0)
             assert torch.isnan(cache[:, :, pos + 1 :]).all()
-            torch.testing.assert_close(
-                cache[:, :, pos].float(), exact[:, :, pos].float(), atol=0.05, rtol=0.02
-            )
+            torch.testing.assert_close(cache[:, :, pos].float(), exact[:, :, pos].float(), atol=0.05, rtol=0.02)
 
 
 @pytest.mark.parametrize("interleave_gate_up", [False, True])
@@ -241,9 +239,7 @@ def test_batched_baseline_matches_the_reference_per_sequence(moe):
     for b, (_, _, pos) in enumerate(states):
         caches = (k[b], v[b])
         theirs = decode_step_ref(weights, tokens[b], pos, *[c.clone() for c in caches])
-        high = decode_step_ref(
-            weights, tokens[b], pos, *[c.clone() for c in caches], dtype=torch.float32
-        )
+        high = decode_step_ref(weights, tokens[b], pos, *[c.clone() for c in caches], dtype=torch.float32)
         metrics = compare_logits(logits[b], theirs, high)
         if not metrics["passed"] and moe:
             assert router_rank_gap(weights, tokens[b], pos, caches) <= 2**-6, (b, metrics)

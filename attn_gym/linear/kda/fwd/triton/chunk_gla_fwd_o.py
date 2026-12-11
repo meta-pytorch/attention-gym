@@ -556,9 +556,7 @@ def chunk_gla_fwd_o_gk(
     if v.shape != (batch, tokens, heads, value_dim):
         raise ValueError("v must have shape [B, T, H, V]")
     if A.shape != (batch, tokens, heads, chunk_size):
-        raise ValueError(
-            f"A must have shape {(batch, tokens, heads, chunk_size)}, got {tuple(A.shape)}"
-        )
+        raise ValueError(f"A must have shape {(batch, tokens, heads, chunk_size)}, got {tuple(A.shape)}")
     expected_h_shape = (batch, chunks, heads, key_dim, value_dim)
     if h.shape != expected_h_shape:
         raise ValueError(f"h must have shape {expected_h_shape}, got {tuple(h.shape)}")
@@ -579,8 +577,7 @@ def chunk_gla_fwd_o_gk(
             subtasks,
             q.device,
             eligible=ragged_tma,
-            requirement="the TMA path on packed inputs: batch=1, K=V=128, chunk_size=64, "
-            "and TMA-capable tensors",
+            requirement="the TMA path on packed inputs: batch=1, K=V=128, chunk_size=64, and TMA-capable tensors",
             auto_persistent=False,  # heavy kernel; see GridScheduler.resolve_flat
         )
     if (
@@ -590,9 +587,7 @@ def chunk_gla_fwd_o_gk(
     ):
         block_key_dim = 32
         block_value_dim = 64
-        chunk_gla_fwd_kernel_o_tma[
-            (triton.cdiv(value_dim, block_value_dim), chunks, batch * heads)
-        ](
+        chunk_gla_fwd_kernel_o_tma[(triton.cdiv(value_dim, block_value_dim), chunks, batch * heads)](
             TensorDescriptor.from_tensor(q, [1, chunk_size, 1, block_key_dim]),
             TensorDescriptor.from_tensor(v, [1, chunk_size, 1, block_value_dim]),
             TensorDescriptor.from_tensor(g, [1, chunk_size, 1, block_key_dim]),

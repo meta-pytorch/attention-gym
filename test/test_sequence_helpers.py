@@ -19,9 +19,7 @@ def test_packed_sequence_metadata_matches_original_sampler(seed, num_sequences, 
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(seed)
         weights = torch.arange(1, max_tokens + 1, dtype=torch.float64).reciprocal()
-        expected = tuple(
-            torch.multinomial(weights, num_sequences, replacement=True).add(1).tolist()
-        )
+        expected = tuple(torch.multinomial(weights, num_sequences, replacement=True).add(1).tolist())
         expected_next = torch.rand(8)
 
         torch.manual_seed(seed)

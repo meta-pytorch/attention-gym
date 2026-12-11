@@ -63,9 +63,7 @@ class Recorder:
 
     def __call__(self, *args, **kwargs):
         frozen = [snapshot(a) for a in args]
-        self.calls.append(
-            partial(self.runner, *frozen, **{k: snapshot(v) for k, v in kwargs.items()})
-        )
+        self.calls.append(partial(self.runner, *frozen, **{k: snapshot(v) for k, v in kwargs.items()}))
         return self.runner(*args, **kwargs)
 
 
@@ -124,9 +122,7 @@ def main(
     rounds: Annotated[int, typer.Option(help="interleaved timing rounds (odd)")] = 5,
     iters: Annotated[int, typer.Option(help="replays per graph per round")] = 50,
     bf16: Annotated[bool, typer.Option(help="also time bf16 experts and the torch step")] = True,
-    block_tokens: Annotated[
-        int, typer.Option(help="also time decode_block steps of this many tokens (0: none)")
-    ] = 8,
+    block_tokens: Annotated[int, typer.Option(help="also time decode_block steps of this many tokens (0: none)")] = 8,
     checkpoint: str = "thinkingmachines/Inkling-2-Mini",
     json_out: Annotated[Path | None, typer.Option(help="write results, provenance")] = None,
 ):
@@ -178,21 +174,15 @@ def main(
         calls = record_calls(decoder, token, pos, cache)
         for kind, (runner, call, _) in kinds[name].items():
             graphs[f"{name}: {kind}"] = capture(calls[runner][call], reps)
-        graphs[f"decode step: megakernel, {name}"] = capture(
-            partial(decoder, token, pos, cache), 1
-        )
+        graphs[f"decode step: megakernel, {name}"] = capture(partial(decoder, token, pos, cache), 1)
         if block_tokens:
             calls = record_calls(decoder, block, pos, cache, block=True)
             for kind, (runner, call, _) in kinds[name].items():
                 graphs[f"{name}, T={block_tokens}: {kind}"] = capture(calls[runner][call], reps)
-            graphs[f"block step: megakernel, {name}"] = capture(
-                partial(decoder.decode_block, block, pos, cache), 1
-            )
+            graphs[f"block step: megakernel, {name}"] = capture(partial(decoder.decode_block, block, pos, cache), 1)
             unions[name] = union_sizes(decoder, block, pos, cache)
     if bf16:
-        graphs["decode step: torch, bf16"] = capture(
-            partial(decode_step, dense, token, pos, cache), 1
-        )
+        graphs["decode step: torch, bf16"] = capture(partial(decode_step, dense, token, pos, cache), 1)
     results = {name: median_high(us) for name, us in time_graphs(graphs, rounds, iters).items()}
     for name in models:
         header = f"{name + ' experts: launch kind':40s} {'us/launch':>10s} {'per step':>9s}"

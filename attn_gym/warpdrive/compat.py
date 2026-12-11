@@ -89,8 +89,7 @@ else:
             )
         rank = Int32(peer_cta_rank).ir_value(loc=loc, ip=ip)
         addr, mbar = (
-            llvm.ptrtoint(T.i32(), _remote(ptr, rank, loc, ip), loc=loc, ip=ip)
-            for ptr in (smem_ptr, mbar_ptr)
+            llvm.ptrtoint(T.i32(), _remote(ptr, rank, loc, ip), loc=loc, ip=ip) for ptr in (smem_ptr, mbar_ptr)
         )
         words = [Int32(w).ir_value(loc=loc, ip=ip) for w in words]
         shape = "" if n == 1 else f".v{n}"
@@ -99,8 +98,7 @@ else:
         llvm.inline_asm(
             None,
             [addr, *words, mbar],
-            f"st.async.shared::cluster.mbarrier::complete_tx::bytes{shape}.b32 [$0], {data}, "
-            f"[${n + 1}];",
+            f"st.async.shared::cluster.mbarrier::complete_tx::bytes{shape}.b32 [$0], {data}, [${n + 1}];",
             ",".join(["r"] * (n + 2)),
             has_side_effects=True,
             is_align_stack=False,

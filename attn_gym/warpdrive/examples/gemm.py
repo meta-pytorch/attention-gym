@@ -109,20 +109,14 @@ class Gemm(WarpSpecialized):
             m, n, _ = work.item
             for k in cutlass.range(params.num_k_tiles, unroll=1):
                 with ab.produce() as s:
-                    cute.copy(
-                        params.tma_a, params.tAgA[None, m, k], s.view("A"), tma_bar_ptr=s.barrier
-                    )
-                    cute.copy(
-                        params.tma_b, params.tBgB[None, n, k], s.view("B"), tma_bar_ptr=s.barrier
-                    )
+                    cute.copy(params.tma_a, params.tAgA[None, m, k], s.view("A"), tma_bar_ptr=s.barrier)
+                    cute.copy(params.tma_b, params.tBgB[None, n, k], s.view("B"), tma_bar_ptr=s.barrier)
             work.advance()
         return ab, work
 
     @role(warps=5, regs=48)
     @cute.jit
-    def mma(
-        self, params: GemmParams, *, ab: Consumer, acc: Producer, work: WorkCursor, tmem: Tmem
-    ):
+    def mma(self, params: GemmParams, *, ab: Consumer, acc: Producer, work: WorkCursor, tmem: Tmem):
         tiled_mma = params.tiled_mma
         tCtAcc = cute.make_tensor(tmem.ptr("acc"), params.acc_layout)
         tmem.skip_teardown_drain(reason="the MMA warp issues no tcgen05.ld or tcgen05.st")
@@ -146,13 +140,9 @@ class Gemm(WarpSpecialized):
 
     @role(warps=range(4), regs=160)
     @cute.jit
-    def epilogue(
-        self, params: GemmParams, *, acc: Consumer, work: WorkCursor, tmem: Tmem, me: Local
-    ):
+    def epilogue(self, params: GemmParams, *, acc: Consumer, work: WorkCursor, tmem: Tmem, me: Local):
         if cutlass.const_expr(me.warps != 4):
-            raise ProtocolError(
-                f"epilogue: the TMEM load covers 128 rows with 4 warps, got {me.warps}"
-            )
+            raise ProtocolError(f"epilogue: the TMEM load covers 128 rows with 4 warps, got {me.warps}")
         tidx = me.tmem_row
         t2r = tcgen05.make_tmem_copy(
             cute.make_copy_atom(tcgen05.Ld32x32bOp(tcgen05.Repetition.x32), cutlass.Float32),
@@ -165,16 +155,12 @@ class Gemm(WarpSpecialized):
             m, n, _ = work.item
             tCgC = params.tCgC[None, None, None, m, n]
             tDgC = t2r.partition_D(cute.zipped_divide(tCgC, params.epi_tiler))
-            tDcC = t2r.partition_D(
-                cute.zipped_divide(params.tCcC[None, None, None, m, n], params.epi_tiler)
-            )
+            tDcC = t2r.partition_D(cute.zipped_divide(params.tCcC[None, None, None, m, n], params.epi_tiler))
             rAcc = cute.make_rmem_tensor(tDgC[None, None, 0].shape, cutlass.Float32)
             rC = cute.make_rmem_tensor(tDgC[None, None, 0].shape, self.dtype)
             full_tile = ((m + 1) * self.tile[0] <= rows) & ((n + 1) * self.tile[1] <= cols)
             with acc.consume() as a:
-                tDtC = t2r.partition_S(
-                    cute.zipped_divide(tAcc[None, None, None, a.index], params.epi_tiler)
-                )
+                tDtC = t2r.partition_S(cute.zipped_divide(tAcc[None, None, None, a.index], params.epi_tiler))
                 for i in cutlass.range_constexpr(self.epi_subtiles):
                     cute.copy(t2r, tDtC[None, None, i], rAcc)
                     rC.store(rAcc.load().to(self.dtype))
@@ -221,12 +207,8 @@ class Gemm(WarpSpecialized):
                     cute.size(acc_fake, mode=[0, 1]) // self.epi_subtiles,
                 ),
             ),
-            tCgC=thr_mma.partition_C(
-                cute.local_tile(mC, self.tile, (None, None, None), proj=(1, 1, None))
-            ),
-            tCcC=thr_mma.partition_C(
-                cute.local_tile(cC, self.tile, (None, None, None), proj=(1, 1, None))
-            ),
+            tCgC=thr_mma.partition_C(cute.local_tile(mC, self.tile, (None, None, None), proj=(1, 1, None))),
+            tCcC=thr_mma.partition_C(cute.local_tile(cC, self.tile, (None, None, None), proj=(1, 1, None))),
             mC=mC,
         )
         self.run_roles(params)
@@ -296,9 +278,7 @@ def check_out(
     if out.dtype != torch.bfloat16:
         raise TypeError(f"out must be bfloat16, got {out.dtype}")
     if out.shape != shape or out.device != a.device:
-        raise ValueError(
-            f"out must have shape {shape} on {a.device}, got {tuple(out.shape)} on {out.device}"
-        )
+        raise ValueError(f"out must have shape {shape} on {a.device}, got {tuple(out.shape)} on {out.device}")
     if not out.is_contiguous() or out.data_ptr() % 16:
         raise ValueError("out must be contiguous and 16-byte aligned")
     # Contiguous tensors address [data_ptr, data_ptr + nbytes); empty ones address nothing.

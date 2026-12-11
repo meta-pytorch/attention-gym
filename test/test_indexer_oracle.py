@@ -23,9 +23,7 @@ def test_paged_oracle_requires_strict_winners_among_cutoff_ties():
         ids = torch.tensor([[tied_id, 0]], dtype=torch.int32)
         indexer.assert_paged_indexer_selection(args, ids, topk=2, ratio=1)
     with pytest.raises(AssertionError, match="selection regret"):
-        indexer.assert_paged_indexer_selection(
-            args, torch.tensor([[1, 2]], dtype=torch.int32), topk=2, ratio=1
-        )
+        indexer.assert_paged_indexer_selection(args, torch.tensor([[1, 2]], dtype=torch.int32), topk=2, ratio=1)
 
 
 def test_mxfp8_selection_accepts_only_ties_from_dot_underflow():
@@ -74,9 +72,7 @@ def unchunked_errors(
         scores.masked_fill_(future, -torch.inf)
         magnitude.masked_fill_(future, 0)
     best = scores.sort(-1, descending=True).values[..., :topk]
-    eager = lightning_indexer(
-        q, k, weights, topk, causal=causal, compress_ratio=compress_ratio, impl="reference"
-    )
+    eager = lightning_indexer(q, k, weights, topk, causal=causal, compress_ratio=compress_ratio, impl="reference")
 
     def sorted_gaps(ids: torch.Tensor) -> torch.Tensor:
         chosen = scores.gather(-1, ids.long().clamp_min(0)).masked_fill(ids < 0, -torch.inf)
@@ -87,9 +83,7 @@ def unchunked_errors(
 
 DEVICES = [
     "cpu",
-    pytest.param(
-        "cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-    ),
+    pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")),
 ]
 
 
@@ -116,9 +110,7 @@ def test_reference_scores_bound_intermediates_without_changing_values(monkeypatc
         seen.append(left.shape[1])
         return einsum(equation, left, right)
 
-    monkeypatch.setattr(
-        indexer, "_SCORE_TILE_BYTES", batch * heads * 4 * candidates * q.element_size()
-    )
+    monkeypatch.setattr(indexer, "_SCORE_TILE_BYTES", batch * heads * 4 * candidates * q.element_size())
     monkeypatch.setattr(torch, "einsum", bounded_dot)
     actual = indexer.indexer_reference_scores(q, k, weights)
     assert seen == [4, 4, 4, 4, 1]
@@ -138,9 +130,7 @@ def test_tiled_oracle_matches_unchunked(monkeypatch, device, dtype, causal, rati
     q.mul_(torch.logspace(-3, 3, 17, device=device).view(1, 17, 1, 1))
     if ties:
         k.zero_()
-    actual = lightning_indexer(
-        *inputs, topk, causal=causal, compress_ratio=ratio, impl="reference"
-    ).roll(1, dims=-1)
+    actual = lightning_indexer(*inputs, topk, causal=causal, compress_ratio=ratio, impl="reference").roll(1, dims=-1)
     # Four full tiles and a one-row tail; compression windows cross tile boundaries.
     monkeypatch.setattr(indexer, "_SCORE_TILE_BYTES", 2 * 3 * 4 * k.shape[1] * 8)
     check = Mock(wraps=indexer.assert_selection_regret_within)
@@ -190,9 +180,7 @@ def test_tiled_oracle_rejects_corrupt_selection(monkeypatch, device, causal, rat
     q = torch.ones(1, 17, 1, 1, device=device)
     k = torch.arange(17 // ratio, dtype=q.dtype, device=device).view(1, -1, 1)
     weights = torch.ones(1, 17, 1, device=device)
-    actual = lightning_indexer(
-        q, k, weights, 2, causal=causal, compress_ratio=ratio, impl="reference"
-    )
+    actual = lightning_indexer(q, k, weights, 2, causal=causal, compress_ratio=ratio, impl="reference")
     monkeypatch.setattr(indexer, "_SCORE_TILE_BYTES", 4 * k.shape[1] * 8)
     match corruption:
         case "regret":

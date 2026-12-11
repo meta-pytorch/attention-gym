@@ -12,9 +12,7 @@ from attn_gym.linear.gdn.ops import (
 )
 from attn_gym.testing import cumulative_sequence_offsets, strided_state_pool
 
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="the fused recurrent scan requires CUDA"
-)
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="the fused recurrent scan requires CUDA")
 
 
 def make_inputs(
@@ -67,9 +65,7 @@ def test_fused_recurrent_matches_reference(use_initial_state: bool, output_final
 
 @pytest.mark.parametrize("key_heads", [None, 2])
 def test_fused_recurrent_matches_packed_reference(key_heads: int | None):
-    q, k, v, gate, beta, _state = make_inputs(
-        batch=1, tokens=8, heads=6 if key_heads else 2, key_heads=key_heads
-    )
+    q, k, v, gate, beta, _state = make_inputs(batch=1, tokens=8, heads=6 if key_heads else 2, key_heads=key_heads)
     cu_seqlens = cumulative_sequence_offsets([3, 0, 4])
     state = torch.randn(3, v.shape[2], v.shape[-1], q.shape[3], device="cuda")
     with torch.no_grad():
@@ -107,18 +103,14 @@ def test_fused_recurrent_paged_state(state_dtype: torch.dtype):
     q, k, v, gate, beta, _state = make_inputs(batch=3, tokens=5)
     slots = torch.tensor([2, 0, 4], device="cuda", dtype=torch.int32)
     has_initial_state = torch.tensor([True, False, False], device="cuda")
-    _storage, state_cache = strided_state_pool(
-        6, q.shape[2], q.shape[-1], v.shape[-1], dtype=state_dtype
-    )
+    _storage, state_cache = strided_state_pool(6, q.shape[2], q.shape[-1], v.shape[-1], dtype=state_dtype)
     original_cache = state_cache.clone()
 
     expected_output = torch.zeros_like(v)
     expected_cache = original_cache.clone()
     with torch.no_grad():
         for sequence, slot in ((0, 2), (2, 4)):
-            initial_state = (
-                original_cache[slot].unsqueeze(0) if has_initial_state[sequence] else None
-            )
+            initial_state = original_cache[slot].unsqueeze(0) if has_initial_state[sequence] else None
             output, final_state = recurrent_gdn(
                 q[sequence : sequence + 1],
                 k[sequence : sequence + 1],
@@ -155,9 +147,7 @@ def test_fused_recurrent_packed_paged_state(state_dtype: torch.dtype):
     cu_seqlens = cumulative_sequence_offsets([3, 0, 4])
     slots = torch.tensor([2, 0, 4], device="cuda", dtype=torch.int32)
     has_initial_state = torch.tensor([True, False, False], device="cuda")
-    state_cache = torch.randn(
-        6, q.shape[2], v.shape[-1], q.shape[-1], device="cuda", dtype=state_dtype
-    )
+    state_cache = torch.randn(6, q.shape[2], v.shape[-1], q.shape[-1], device="cuda", dtype=state_dtype)
     original_cache = state_cache.clone()
     expected_output = torch.zeros_like(v)
     expected_cache = original_cache.clone()
@@ -207,12 +197,8 @@ def test_fused_recurrent_grouped_heads_matches_reference(tokens: int):
     """Fewer q/k heads than v heads must match the expanding reference oracle."""
     q, k, v, gate, beta, state = make_inputs(tokens=tokens, heads=6, key_heads=2)
     with torch.no_grad():
-        expected = recurrent_gdn(
-            q, k, v, gate, beta, state, output_final_state=True, impl=Impl.REFERENCE
-        )
-        actual = recurrent_gdn(
-            q, k, v, gate, beta, state, output_final_state=True, impl=Impl.FUSED
-        )
+        expected = recurrent_gdn(q, k, v, gate, beta, state, output_final_state=True, impl=Impl.REFERENCE)
+        actual = recurrent_gdn(q, k, v, gate, beta, state, output_final_state=True, impl=Impl.FUSED)
     torch.testing.assert_close(actual[0], expected[0], rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(actual[1], expected[1], rtol=1e-5, atol=1e-5)
 
@@ -277,9 +263,7 @@ def test_fused_recurrent_packed_paged_empty_sequences():
 @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
 def test_fused_recurrent_paged_registration(state_dtype: torch.dtype):
     q, k, v, gate, beta, _state = make_inputs(batch=1, tokens=3)
-    state_cache = torch.randn(
-        3, q.shape[2], v.shape[-1], q.shape[-1], device="cuda", dtype=state_dtype
-    )
+    state_cache = torch.randn(3, q.shape[2], v.shape[-1], q.shape[-1], device="cuda", dtype=state_dtype)
     state_indices = torch.tensor([2], device="cuda", dtype=torch.int32)
     has_initial_state = torch.tensor([True], device="cuda")
     torch.library.opcheck(
@@ -371,9 +355,7 @@ def test_fused_recurrent_low_precision(state_dtype: torch.dtype):
 @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
 def test_fused_recurrent_paged_fullgraph(state_dtype: torch.dtype):
     q, k, v, gate, beta, _state = make_inputs(batch=1, tokens=3)
-    state_cache = torch.randn(
-        3, q.shape[2], v.shape[-1], q.shape[-1], device="cuda", dtype=state_dtype
-    )
+    state_cache = torch.randn(3, q.shape[2], v.shape[-1], q.shape[-1], device="cuda", dtype=state_dtype)
     expected_cache = state_cache.clone()
     state_indices = torch.tensor([2], device="cuda", dtype=torch.int32)
     has_initial_state = torch.tensor([True], device="cuda")

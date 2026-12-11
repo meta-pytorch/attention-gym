@@ -23,9 +23,7 @@ def route(request):
     return "cuda", "fused"
 
 
-def paged_inputs(
-    weight_dtype=torch.bfloat16, device="cpu"
-) -> dict[str, torch.Tensor | BlockScales]:
+def paged_inputs(weight_dtype=torch.bfloat16, device="cpu") -> dict[str, torch.Tensor | BlockScales]:
     q = torch.zeros(4, 4, 128, device=device)
     q[:, 0, 0] = q[:, 0, 32] = q[:, 1, 64] = 1
     weights = torch.zeros(4, 4, dtype=weight_dtype, device=device)
@@ -275,9 +273,7 @@ def test_checked_paged_mxfp8_score_ring_wrap(monkeypatch):
     # batch of shuffled physical page IDs on its final, ragged M128 tile.
     monkeypatch.setattr(PagedMXFP8Score, "resident_ctas", lambda self, device: 1)
     counts = (0, 33, 16 * 128 + 1)
-    q, keys, w, table, cu, lengths = make_paged_indexer_test_inputs(
-        (1, 1, 1), counts, compress_ratio=1
-    )
+    q, keys, w, table, cu, lengths = make_paged_indexer_test_inputs((1, 1, 1), counts, compress_ratio=1)
     q, keys = q.to(torch.float8_e4m3fn), keys.to(torch.float8_e4m3fn)
     rng = torch.Generator(device=q.device).manual_seed(91)
     qs, ks = random_block_scales(q, rng), random_block_scales(keys, rng)
@@ -330,9 +326,7 @@ def test_paged_mxfp8_score_handoffs(tmp_path, monkeypatch):
         read_ptx,
     )
 
-    monkeypatch.setattr(
-        compat, "COMPILE_OPTIONS", (*compat.COMPILE_OPTIONS, cute.GenerateLineInfo(True))
-    )
+    monkeypatch.setattr(compat, "COMPILE_OPTIONS", (*compat.COMPILE_OPTIONS, cute.GenerateLineInfo(True)))
     op = PagedMXFP8Score("bfloat16", 4, 128, 64, False)
     with (
         compile_target_scope(detect_compile_target(torch.cuda.current_device())),
@@ -372,9 +366,7 @@ def test_fp64_dequantized_oracle(route):
     # Independently dequantize operands in FP64 before the oracle gathers logical keys.
     q64 = q.double() * qs.double().repeat_interleave(32, dim=-1)
     k64 = keys.double() * ks.double().repeat_interleave(32, dim=-1)
-    assert_paged_indexer_selection(
-        (q64, k64, weights, table, cu, lengths), actual, 7, positions=positions
-    )
+    assert_paged_indexer_selection((q64, k64, weights, table, cu, lengths), actual, 7, positions=positions)
 
 
 def test_key_scales_follow_physical_cache_shape():

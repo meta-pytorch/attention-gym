@@ -103,9 +103,7 @@ def test_graphormer_flex_matches_sdpa_with_learnable_bias_grads(compile_flex):
 
     flex = torch.compile(flex_attention) if compile_flex else flex_attention
     out = flex(q, k, v, score_mod=generate_graphormer_spatial_bias(spatial_bias, distances))
-    ref = F.scaled_dot_product_attention(
-        q, k, v, attn_mask=dense_spatial_bias(spatial_bias, distances)
-    )
+    ref = F.scaled_dot_product_attention(q, k, v, attn_mask=dense_spatial_bias(spatial_bias, distances))
     torch.testing.assert_close(out, ref, rtol=2e-3, atol=2e-3)
 
     grad_out = torch.randn_like(out)
@@ -113,9 +111,7 @@ def test_graphormer_flex_matches_sdpa_with_learnable_bias_grads(compile_flex):
     ref_grads = grad(ref, (q, k, v, spatial_bias), grad_out)
     for g, rg, name in zip(grads, ref_grads, ("q", "k", "v", "spatial_bias")):
         assert g.abs().sum() > 0, f"grad_{name} is all zeros"
-        torch.testing.assert_close(
-            g, rg, rtol=2e-2, atol=2e-2, msg=lambda m, name=name: f"grad_{name}: {m}"
-        )
+        torch.testing.assert_close(g, rg, rtol=2e-2, atol=2e-2, msg=lambda m, name=name: f"grad_{name}: {m}")
 
 
 @pytest.mark.parametrize("compile_flex", [False, True], ids=["eager", "compiled"])
@@ -134,12 +130,8 @@ def test_graphormer_edge_bias_flex_matches_sdpa_with_grads(compile_flex):
     q, k, v = (torch.randn(B, H, N, D, device=device, requires_grad=True) for _ in range(3))
 
     flex = torch.compile(flex_attention) if compile_flex else flex_attention
-    out = flex(
-        q, k, v, score_mod=generate_graphormer_edge_bias(edge_bias, path_types, path_lengths)
-    )
-    ref = F.scaled_dot_product_attention(
-        q, k, v, attn_mask=dense_edge_bias(edge_bias, path_types, path_lengths)
-    )
+    out = flex(q, k, v, score_mod=generate_graphormer_edge_bias(edge_bias, path_types, path_lengths))
+    ref = F.scaled_dot_product_attention(q, k, v, attn_mask=dense_edge_bias(edge_bias, path_types, path_lengths))
     torch.testing.assert_close(out, ref, rtol=2e-3, atol=2e-3)
 
     grad_out = torch.randn_like(out)
@@ -147,9 +139,7 @@ def test_graphormer_edge_bias_flex_matches_sdpa_with_grads(compile_flex):
     ref_grads = grad(ref, (q, k, v, edge_bias), grad_out)
     for g, rg, name in zip(grads, ref_grads, ("q", "k", "v", "edge_bias")):
         assert g.abs().sum() > 0, f"grad_{name} is all zeros"
-        torch.testing.assert_close(
-            g, rg, rtol=2e-2, atol=2e-2, msg=lambda m, name=name: f"grad_{name}: {m}"
-        )
+        torch.testing.assert_close(g, rg, rtol=2e-2, atol=2e-2, msg=lambda m, name=name: f"grad_{name}: {m}")
 
 
 def test_graphormer_combined_spatial_and_edge_bias():
@@ -177,9 +167,7 @@ def test_graphormer_combined_spatial_and_edge_bias():
         return edge_mod(spatial_mod(score, b, h, q_idx, kv_idx), b, h, q_idx, kv_idx)
 
     out = torch.compile(flex_attention)(q, k, v, score_mod=graphormer_mod)
-    dense = dense_spatial_bias(spatial_bias, distances) + dense_edge_bias(
-        edge_bias, path_types, path_lengths
-    )
+    dense = dense_spatial_bias(spatial_bias, distances) + dense_edge_bias(edge_bias, path_types, path_lengths)
     ref = F.scaled_dot_product_attention(q, k, v, attn_mask=dense)
     torch.testing.assert_close(out, ref, rtol=2e-3, atol=2e-3)
 
@@ -188,6 +176,4 @@ def test_graphormer_combined_spatial_and_edge_bias():
     ref_grads = grad(ref, (spatial_bias, edge_bias), grad_out)
     for g, rg, name in zip(grads, ref_grads, ("spatial_bias", "edge_bias")):
         assert g.abs().sum() > 0, f"grad_{name} is all zeros"
-        torch.testing.assert_close(
-            g, rg, rtol=2e-2, atol=2e-2, msg=lambda m, name=name: f"grad_{name}: {m}"
-        )
+        torch.testing.assert_close(g, rg, rtol=2e-2, atol=2e-2, msg=lambda m, name=name: f"grad_{name}: {m}")

@@ -244,8 +244,7 @@ def _canonicalize_function(function: types.FunctionType) -> tuple[Any, ...]:
         in_progress = _FUNCTIONS_IN_PROGRESS.stack = set()
     if id(unwrapped) in in_progress:
         raise TypeError(
-            f"function {unwrapped.__qualname__!r} participates in a reference cycle "
-            "and has no stable cache key"
+            f"function {unwrapped.__qualname__!r} participates in a reference cycle and has no stable cache key"
         )
     in_progress.add(id(unwrapped))
     try:
@@ -297,10 +296,7 @@ def _canonicalize(item: Any) -> Any:
             "dataclass",
             type(item).__module__,
             type(item).__qualname__,
-            tuple(
-                (field.name, _canonicalize(getattr(item, field.name)))
-                for field in dataclasses.fields(item)
-            ),
+            tuple((field.name, _canonicalize(getattr(item, field.name))) for field in dataclasses.fields(item)),
         )
     match item:
         case enum.Enum():

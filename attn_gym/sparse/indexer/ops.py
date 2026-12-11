@@ -48,8 +48,7 @@ def _indexer_cuda(
         raise ValueError(f"unknown indexer backend {backend!r}")
     if backend == "triton" and not batch_invariant and q.dtype == torch.float8_e4m3fn:
         raise ValueError(
-            "Triton does not support MXFP8; fused MXFP8 scoring requires the CuTe "
-            "backend (SM100 or SM103)."
+            "Triton does not support MXFP8; fused MXFP8 scoring requires the CuTe backend (SM100 or SM103)."
         )
     validate_precision(q, k, weights, q_scale, k_scale, batch_invariant=batch_invariant)
     if compress_ratio < 1:
@@ -59,9 +58,7 @@ def _indexer_cuda(
     if batch_invariant:
         from .impl.batch_invariant import launch
 
-        return launch(
-            q, k, weights, topk, causal, compress_ratio, cu_seqlens, cu_seqlens_k, backend=backend
-        )
+        return launch(q, k, weights, topk, causal, compress_ratio, cu_seqlens, cu_seqlens_k, backend=backend)
     if backend == "triton":
         from .impl.triton import launch
 
@@ -72,9 +69,7 @@ def _indexer_cuda(
     if cu_seqlens is not None:
         from .impl.triton import prepare_candidate_bounds
 
-        candidate_bounds = prepare_candidate_bounds(
-            cu_seqlens, cu_seqlens_k, q.shape[1], causal, compress_ratio
-        )
+        candidate_bounds = prepare_candidate_bounds(cu_seqlens, cu_seqlens_k, q.shape[1], causal, compress_ratio)
     deterministic = torch.are_deterministic_algorithms_enabled()
     return launch(
         q,
@@ -142,11 +137,7 @@ def _paged_indexer_cuda(
     batch_invariant=False,
 ):
     if backend == "auto":
-        backend = (
-            "cute"
-            if runs_sm100_kernels(torch.cuda.get_device_capability(query.device))
-            else "triton"
-        )
+        backend = "cute" if runs_sm100_kernels(torch.cuda.get_device_capability(query.device)) else "triton"
     from .impl.paged_triton import launch
 
     return launch(

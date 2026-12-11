@@ -122,15 +122,11 @@ def fake_tma_slots(rows=None):
     """The compile-time stand-in of a slot buffer of ``rows`` (default: a fresh symbolic
     extent) compact, 128-byte aligned descriptors."""
     rows = cute.sym_int() if rows is None else rows
-    return make_fake_compact_tensor(
-        cutlass.Int64, (rows, DESCRIPTOR_WORDS), assumed_align=DESCRIPTOR_WORDS * 8
-    )
+    return make_fake_compact_tensor(cutlass.Int64, (rows, DESCRIPTOR_WORDS), assumed_align=DESCRIPTOR_WORDS * 8)
 
 
 @cute.jit
-def _slot_region(
-    slots: cute.Tensor, index: cutlass.Constexpr[int], edge: cutlass.Constexpr[int], keys
-) -> cute.Tensor:
+def _slot_region(slots: cute.Tensor, index: cutlass.Constexpr[int], edge: cutlass.Constexpr[int], keys) -> cute.Tensor:
     """Ragged tensor ``index``'s ``(edge, keys, DESCRIPTOR_WORDS)`` region of a
     ``(rows, DESCRIPTOR_WORDS)`` slot buffer (``tma_slot_rows`` rows). Strides and offsets
     are Int64: a launch with many keys can pass ``2**31`` words."""

@@ -221,9 +221,7 @@ class KdaBpropSummary(WarpSpecialized):
         precision: OperandDtypes | None = None,
     ):
         if d_k not in HEAD_DIMS or d_v not in HEAD_DIMS:
-            raise ValueError(
-                f"the KDA bprop summary serves d_k, d_v in {HEAD_DIMS}, got {d_k}, {d_v}"
-            )
+            raise ValueError(f"the KDA bprop summary serves d_k, d_v in {HEAD_DIMS}, got {d_k}, {d_v}")
         self.io, self.d_k, self.d_v, self.seeded = io, d_k, d_v, seeded
         self.fastmath = fastmath
         self.io_dtype = io_t = IO_CUTE_DTYPES[io]
@@ -255,9 +253,7 @@ class KdaBpropSummary(WarpSpecialized):
             buffer={k: buf[k] for k in ("Q", "K", "Gate")},
         )
         self.dout = Ring(RAW_STAGES, Tma(self.do_stage_bytes), Umma, buffer=buf["dO"])
-        self.beta = Ring(
-            BETA_STAGES, Warps, {"regmma": Warps, "cg1": Warps}, payload=(Float32, (B_T,))
-        )
+        self.beta = Ring(BETA_STAGES, Warps, {"regmma": Warps, "cg1": Warps}, payload=(Float32, (B_T,)))
         self.dscale = Ring(DECAY_STAGES, Warps, Warps, payload=(Float32, (d_k,)))
         self.kk = Ring(
             DECAY_STAGES,
@@ -269,9 +265,7 @@ class KdaBpropSummary(WarpSpecialized):
             DECAY_STAGES,
             Warps,
             {"mma": Umma, "epilogue": Warps},
-            buffer=(
-                {k: buf[k] for k in ("Qdecay", "Qdecay32")} if self.tf32_decay else buf["Qdecay"]
-            ),
+            buffer=({k: buf[k] for k in ("Qdecay", "Qdecay32")} if self.tf32_decay else buf["Qdecay"]),
         )
         self.tinv = Ring(INTER_STAGES, Warps, Umma, buffer=buf["Tinv"])
         self.a = Ring(INTER_STAGES, Warps, Umma, buffer=buf["A"])
@@ -304,9 +298,7 @@ class KdaBpropSummary(WarpSpecialized):
         io, d_k, d_v = self.io_dtype, self.d_k, self.d_v
 
         def desc(n, kk, atranspose=False, btranspose=False):
-            idesc = instr_desc(
-                Float32, io, io, m=d_v, n=n, a_mn_major=atranspose, b_mn_major=btranspose
-            )
+            idesc = instr_desc(Float32, io, io, m=d_v, n=n, a_mn_major=atranspose, b_mn_major=btranspose)
             return MmaDesc(
                 M=d_v,
                 N=n,
@@ -425,9 +417,7 @@ class KdaBpropSummary(WarpSpecialized):
         # fp32 gate rows as TMA lays them out, and the in-place exp2(g) exchange (row ^ segment
         # swizzle, upstream's layout).
         gate_offsets = [opaque_i32(seg_base + swizzle_xor_128b(j, col, 4)) for j in range(8)]
-        prefix_offsets = [
-            opaque_i32(seg_base + swizzle_xor_128b(j ^ segment, col, 4)) for j in range(8)
-        ]
+        prefix_offsets = [opaque_i32(seg_base + swizzle_xor_128b(j ^ segment, col, 4)) for j in range(8)]
         geo = (lane, channel, segment, seg_base, col, gate_offsets, prefix_offsets)
         while work.valid:
             _seq, _head, write_start, compute_end, start, end = work.item
@@ -489,9 +479,7 @@ class KdaBpropSummary(WarpSpecialized):
             lo, hi = f16x2_to_f32(k_words[i], dtype=io)
             raw_k += [lo, hi]
         # The last-token decay builds K_restore.
-        dims = [
-            half * 64 + lane_in_row * 8 + grp * 4 for half in range(dk_halves) for grp in (0, 1)
-        ]
+        dims = [half * 64 + lane_in_row * 8 + grp * 4 for half in range(dk_halves) for grp in (0, 1)]
         layout = gate_tile(d_k)
         exp_g = []
         exp_last = []
@@ -602,9 +590,7 @@ class KdaBpropSummary(WarpSpecialized):
                     l_regs[i] = acc[i] if r > c else Float32(0.0)
                 for p in cutlass.range_constexpr(4):
                     bs = beta_hi if cutlass.const_expr(p % 2 == 1) else beta_lo
-                    l_regs[2 * p], l_regs[2 * p + 1] = fmul2(
-                        l_regs[2 * p], l_regs[2 * p + 1], bs, bs
-                    )
+                    l_regs[2 * p], l_regs[2 * p + 1] = fmul2(l_regs[2 * p], l_regs[2 * p + 1], bs, bs)
                 t = invert_solve(l_regs, lane, self.solve_t)
                 with tinv.produce() as th:
                     th.access(write=True, by="threads")
@@ -777,9 +763,7 @@ class KdaBpropSummary(WarpSpecialized):
                 th = trip.acquire()
                 tmem.access("nbdy", read=True, by="umma")
                 tmem.access("dstate", read=True, write=True, by="umma")
-                desc_kd = desc_opaque(
-                    smem_desc(params.s_kdecay + kstage, B_T * 128, 8 * 128, SWIZZLE_128B)
-                )
+                desc_kd = desc_opaque(smem_desc(params.s_kdecay + kstage, B_T * 128, 8 * 128, SWIZZLE_128B))
                 mma_ts(kterm_desc, nbdy_col, desc_kd, dstate_col, True)
                 th.commit()
                 kh.release()
@@ -812,10 +796,7 @@ class KdaBpropSummary(WarpSpecialized):
             row_valid = lane < 16
         lane0 = (32 * (me.tmem_row // 32)) << 16
         hi = 16 << 16  # the upper 16 lanes of this warp's 32
-        cols = {
-            name: lane0 + tmem.ptr(name).toint()
-            for name in ("dstate", "dstate_in", "du", "dy", "nbdy", "du_in")
-        }
+        cols = {name: lane0 + tmem.ptr(name).toint() for name in ("dstate", "dstate_in", "du", "dy", "nbdy", "du_in")}
         beta_col = (lane % 4) * 2
         value_base = warp * (self.d_v // 4)
         ov_row = ((lane >> 4) << 3) + (lane & 7)
@@ -959,9 +940,7 @@ class KdaBpropSummary(WarpSpecialized):
                     k = grp * 4 + 2 * t
                     s0, s1 = fmul2(vec[k], vec[k + 1], f[2 * t], f[2 * t + 1])
                     scaled += [s0, s1]
-            words = [
-                fp32_to_fp16(vec[2 * p], vec[2 * p + 1], dtype=self.io_dtype) for p in range(16)
-            ]
+            words = [fp32_to_fp16(vec[2 * p], vec[2 * p + 1], dtype=self.io_dtype) for p in range(16)]
             tmem_st("32x32b", cols["dstate_in"] + i * 16, words)
             tmem_st("32x32b", cols["dstate"] + i * 32, scaled)
 
@@ -1143,9 +1122,7 @@ def bundle_hook(
     scale, stream)``."""
     if gate_dtype is not Float32:
         raise ValueError("the KDA bprop summary takes fp32 natural-log gates")
-    return KdaBpropSummary(
-        op_dtype_name(io_dtype), d_k, d_v, seeded=False, fastmath=fastmath, precision=precision
-    )
+    return KdaBpropSummary(op_dtype_name(io_dtype), d_k, d_v, seeded=False, fastmath=fastmath, precision=precision)
 
 
 @jit_cache
@@ -1158,9 +1135,7 @@ def compile_kda_bprop_summary(op: KdaBpropSummary):
         return make_fake_strided_tensor(dtype, (tokens, h, d), stride_divisibility=8)
 
     def state():
-        return make_fake_strided_tensor(
-            Float32, (seqs, heads, op.d_v, op.d_k), stride_divisibility=4
-        )
+        return make_fake_strided_tensor(Float32, (seqs, heads, op.d_v, op.d_k), stride_divisibility=4)
 
     return compile_tvm_ffi(
         op,

@@ -308,9 +308,7 @@ def test_run_tunable_custom_benchmark_bypasses_cached_winner(isolated_cache, mon
     assert benchmarked == [config.timing for config in candidates]
 
 
-def test_run_tunable_kernel_benchmark_replaces_default_and_reuses_winner(
-    isolated_cache, monkeypatch
-):
+def test_run_tunable_kernel_benchmark_replaces_default_and_reuses_winner(isolated_cache, monkeypatch):
     """A kernel's joint timing policy replaces the default one without disabling winner reuse."""
     candidates = (CompileConfig("slow", 3.0), CompileConfig("fast", 1.0))
     benchmarked = []
@@ -481,12 +479,8 @@ def test_run_tunable_keys_winners_by_runtime_workload(isolated_cache, monkeypatc
     monkeypatch.setattr(tune_module, "_WINNERS", {})
     monkeypatch.setattr(tune_module, "_WINNERS_FAST", {})
 
-    _, small = run_tunable(
-        WorkloadAwareKernel, 1, autotune=True, parallel_compile=False, target=target
-    )
-    _, large = run_tunable(
-        WorkloadAwareKernel, 2, autotune=True, parallel_compile=False, target=target
-    )
+    _, small = run_tunable(WorkloadAwareKernel, 1, autotune=True, parallel_compile=False, target=target)
+    _, large = run_tunable(WorkloadAwareKernel, 2, autotune=True, parallel_compile=False, target=target)
     assert small is candidates[0]
     assert large is candidates[1]
     assert measurements == [1.0, 2.0, 2.0, 1.0]
@@ -498,9 +492,7 @@ def test_run_tunable_keys_winners_by_runtime_workload(isolated_cache, monkeypatc
 
     monkeypatch.setattr(tune_module, "_WINNERS", {})
     monkeypatch.setattr(tune_module, "_WINNERS_FAST", {})
-    _, persisted = run_tunable(
-        WorkloadAwareKernel, 2, autotune=True, parallel_compile=False, target=target
-    )
+    _, persisted = run_tunable(WorkloadAwareKernel, 2, autotune=True, parallel_compile=False, target=target)
     assert persisted == candidates[1]
     assert measurements == [1.0, 2.0, 2.0, 1.0]
     assert compile_count == len(candidates)
@@ -521,9 +513,7 @@ def select_fake_device(monkeypatch):
     tune_module.device_identity.cache_clear()
 
 
-def test_run_tunable_keeps_winners_per_device_model(
-    isolated_cache, monkeypatch, select_fake_device
-):
+def test_run_tunable_keeps_winners_per_device_model(isolated_cache, monkeypatch, select_fake_device):
     """Winners are shared within a GPU model, in memory and on disk, but not across models."""
     candidates = (CompileConfig("fast-a", 0.0), CompileConfig("fast-b", 0.0))
     benchmarked_on = []
@@ -636,12 +626,8 @@ def test_run_tunable_distinguishes_runtime_only_candidates(isolated_cache, monke
         "parallel_compile": False,
         "target": cute_target.CompileTarget("test"),
     }
-    _, first = run_tunable(
-        RuntimeConfigKernel, 1, configs=None if generated else [1, 2], **options
-    )
-    _, second = run_tunable(
-        RuntimeConfigKernel, 2, configs=None if generated else [2, 4], **options
-    )
+    _, first = run_tunable(RuntimeConfigKernel, 1, configs=None if generated else [1, 2], **options)
+    _, second = run_tunable(RuntimeConfigKernel, 2, configs=None if generated else [2, 4], **options)
     assert first == 2
     assert second == 4
     assert measurements == [1.0, 0.5, 0.5, 0.25]
@@ -651,9 +637,7 @@ def test_run_tunable_distinguishes_runtime_only_candidates(isolated_cache, monke
     run_tunable(RuntimeConfigKernel, 2, configs=None if generated else [2, 4], **options)
     monkeypatch.setattr(tune_module, "_WINNERS", {})
     monkeypatch.setattr(tune_module, "_WINNERS_FAST", {})
-    _, cached = run_tunable(
-        RuntimeConfigKernel, 2, configs=None if generated else [2, 4], **options
-    )
+    _, cached = run_tunable(RuntimeConfigKernel, 2, configs=None if generated else [2, 4], **options)
     assert cached == 4
     assert measurements == [1.0, 0.5, 0.5, 0.25]
     assert compile_count == 1

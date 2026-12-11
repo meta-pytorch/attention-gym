@@ -146,8 +146,7 @@ class DraftHeadKernel(DraftKernel):
         base_bytes = 2 * slots * ROWS * self.drafts
         # fold_tiles needs two live weights. Spill BASE if both stages would not fit.
         self.global_base = (
-            engine_bytes(hidden, 0) + other_bytes + base_bytes + 2 * STAGE_BYTES + SMEM_HEADROOM
-            > smem_bytes
+            engine_bytes(hidden, 0) + other_bytes + base_bytes + 2 * STAGE_BYTES + SMEM_HEADROOM > smem_bytes
         )
         if not self.global_base:
             other_bytes += base_bytes
@@ -162,11 +161,7 @@ class DraftHeadKernel(DraftKernel):
     @property
     def scratch_shapes(self) -> dict[str, int]:
         return {
-            **(
-                {"base_words": self.row_tiles * ROWS * self.drafts // 4}
-                if self.global_base
-                else {}
-            ),
+            **({"base_words": self.row_tiles * ROWS * self.drafts // 4} if self.global_base else {}),
             "ctxr": 2 * TOKENS * 3 * self.rank,
             "raw": self.drafts * 3 * self.rank,
             "best": self.drafts * MAX_CTAS * 2,
@@ -289,9 +284,7 @@ class DraftHeadKernel(DraftKernel):
                 self.csync.sync()  # BASE rows are read by other threads' fold epilogues
                 with w.consume() as h:
                     acc = self.fold_dot(h.view("W"), xf, warp, lane)
-                best_v, best_i, best_raw = self.fold_update(
-                    p, acc, a, b, 0, best_v, best_i, best_raw, warp, lane
-                )
+                best_v, best_i, best_raw = self.fold_update(p, acc, a, b, 0, best_v, best_i, best_raw, warp, lane)
             elif op == FOLD:
                 self.fold_x(p, b, xf, epoch, lane)
                 w, step_v, step_i = self.fold_tiles(p, w, a, b, xf, warp, lane)
@@ -424,9 +417,7 @@ class DraftHeadKernel(DraftKernel):
             fetch([(p.raw, base + tid, 1), (p.raw, base + r + tid, 1)], gc, epoch, uniform=True)
             gate = bf16_round(Float32(1.0) / (Float32(1.0) + cute.math.exp(-bf16_round(gc[0]))))
             kept = bf16_round(gate * p.rnn_state[tid])
-            fresh = bf16_round(
-                bf16_round(Float32(1.0) - gate) * bf16_round(cute.math.tanh(bf16_round(gc[1])))
-            )
+            fresh = bf16_round(bf16_round(Float32(1.0) - gate) * bf16_round(cute.math.tanh(bf16_round(gc[1]))))
             p.rnn_state[tid] = bf16_round(kept + fresh)
             prev = self.global_best(p, step - 1, epoch, warp, lane)
             if (tile == 0) & (tid == 0):
@@ -479,8 +470,7 @@ class DraftHeadKernel(DraftKernel):
             rounds = MAX_CTAS // 32
             vals = cute.make_rmem_tensor((2 * rounds,), Float32)
             segments = [
-                (p.best, (step * MAX_CTAS + cutlass.min(lane + 32 * k, ctas - 1)) * 2, 2)
-                for k in range(rounds)
+                (p.best, (step * MAX_CTAS + cutlass.min(lane + 32 * k, ctas - 1)) * 2, 2) for k in range(rounds)
             ]
             fetch(segments, vals, epoch, uniform=True, backoff=BACKOFF_NS)
             v = vals[0]
@@ -516,9 +506,7 @@ class DraftHeadKernel(DraftKernel):
             bound, layouts, TENSOR_ARGS, tensors, scratch, tma, gtensors, boxes
         )
         if cutlass.const_expr(self.global_base):
-            base = cute.make_tensor(
-                cute.recast_ptr(fields.pop("base_words").iterator, dtype=BFloat16), base_layout
-            )
+            base = cute.make_tensor(cute.recast_ptr(fields.pop("base_words").iterator, dtype=BFloat16), base_layout)
         else:
             base = self.buffer("BASE")
         params = HeadParams(

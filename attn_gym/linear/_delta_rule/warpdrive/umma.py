@@ -73,12 +73,7 @@ def smem_desc(addr, leading_byte_offset: cutlass.Constexpr[int], stride_byte_off
 
     Bits: [0, 14) address >> 4, [16, 30) leading byte offset >> 4, [32, 46) stride byte offset
     >> 4, [46, 49) version 1, [61, 64) swizzle (PTX ISA, "Shared memory descriptor")."""
-    static = (
-        (leading_byte_offset >> 4) << 16
-        | (stride_byte_offset >> 4) << 32
-        | 1 << 46
-        | swizzle << 61
-    )
+    static = (leading_byte_offset >> 4) << 16 | (stride_byte_offset >> 4) << 32 | 1 << 46 | swizzle << 61
     return Int64(static) | Int64((Int32(addr) >> 4) & 0x3FFF)
 
 
@@ -186,8 +181,7 @@ class MmaDesc:
 @cute.jit
 def _mma_ss_ptx(tmem_d, desc_a, desc_b, idesc: cutlass.Constexpr[int], accumulate):
     inline_ptx(
-        "{ .reg .pred p; setp.ne.b32 p, $4, 0; "
-        "tcgen05.mma.cta_group::1.kind::f16 [$0], $1, $2, $3, p; }",
+        "{ .reg .pred p; setp.ne.b32 p, $4, 0; tcgen05.mma.cta_group::1.kind::f16 [$0], $1, $2, $3, p; }",
         read_only_args=[Int32(tmem_d), desc_a, desc_b, Int32(idesc), Int32(accumulate)],
     )
 
@@ -195,8 +189,7 @@ def _mma_ss_ptx(tmem_d, desc_a, desc_b, idesc: cutlass.Constexpr[int], accumulat
 @cute.jit
 def _mma_ts_ptx(tmem_d, tmem_a, desc_b, idesc: cutlass.Constexpr[int], accumulate):
     inline_ptx(
-        "{ .reg .pred p; setp.ne.b32 p, $4, 0; "
-        "tcgen05.mma.cta_group::1.kind::f16 [$0], [$1], $2, $3, p; }",
+        "{ .reg .pred p; setp.ne.b32 p, $4, 0; tcgen05.mma.cta_group::1.kind::f16 [$0], [$1], $2, $3, p; }",
         read_only_args=[Int32(tmem_d), Int32(tmem_a), desc_b, Int32(idesc), Int32(accumulate)],
     )
 
@@ -217,27 +210,19 @@ def mma_ss(
     k_count = desc.num_k_steps if cutlass.const_expr(k_count is None) else k_count
     for kk in cutlass.range_constexpr(k_count):
         k = k_start + kk
-        inc_a = (
-            desc.smem_advance_A_intra * (k % desc.sps_A) + desc.smem_subtile_A * (k // desc.sps_A)
-        ) >> 4
-        inc_b = (
-            desc.smem_advance_B_intra * (k % desc.sps_B) + desc.smem_subtile_B * (k // desc.sps_B)
-        ) >> 4
+        inc_a = (desc.smem_advance_A_intra * (k % desc.sps_A) + desc.smem_subtile_A * (k // desc.sps_A)) >> 4
+        inc_b = (desc.smem_advance_B_intra * (k % desc.sps_B) + desc.smem_subtile_B * (k // desc.sps_B)) >> 4
         acc = accumulate if cutlass.const_expr(kk == 0) else cutlass.Boolean(True)
         if elect_sync():
             _mma_ss_ptx(tmem_d, desc_a_base + inc_a, desc_b_base + inc_b, desc.idesc, acc)
 
 
 @cute.jit
-def mma_ts_step(
-    desc: cutlass.Constexpr, tmem_a, desc_b_base, tmem_d, k: cutlass.Constexpr[int], accumulate
-):
+def mma_ts_step(desc: cutlass.Constexpr, tmem_a, desc_b_base, tmem_d, k: cutlass.Constexpr[int], accumulate):
     """Issue K step ``k`` of a TMEM x SMEM MMA (16-bit A at TMEM column address ``tmem_a``)."""
     inc_b = (desc.smem_advance_B_intra * k) >> 4
     if elect_sync():
-        _mma_ts_ptx(
-            tmem_d, tmem_a + k * desc.tmem_advance_A, desc_b_base + inc_b, desc.idesc, accumulate
-        )
+        _mma_ts_ptx(tmem_d, tmem_a + k * desc.tmem_advance_A, desc_b_base + inc_b, desc.idesc, accumulate)
 
 
 @cute.jit
@@ -246,14 +231,10 @@ def mma_ts(desc: cutlass.Constexpr, tmem_a, desc_b_base, tmem_d, accumulate):
     stepping the B descriptor across its swizzle boxes. ``accumulate`` applies to the first
     step; later steps always accumulate."""
     for k in cutlass.range_constexpr(desc.num_k_steps):
-        inc_b = (
-            desc.smem_advance_B_intra * (k % desc.sps_B) + desc.smem_subtile_B * (k // desc.sps_B)
-        ) >> 4
+        inc_b = (desc.smem_advance_B_intra * (k % desc.sps_B) + desc.smem_subtile_B * (k // desc.sps_B)) >> 4
         acc = accumulate if cutlass.const_expr(k == 0) else cutlass.Boolean(True)
         if elect_sync():
-            _mma_ts_ptx(
-                tmem_d, tmem_a + k * desc.tmem_advance_A, desc_b_base + inc_b, desc.idesc, acc
-            )
+            _mma_ts_ptx(tmem_d, tmem_a + k * desc.tmem_advance_A, desc_b_base + inc_b, desc.idesc, acc)
 
 
 @cute.jit
@@ -295,12 +276,8 @@ def mma_ss_op(desc: cutlass.Constexpr, desc_a_base, desc_b_base, tmem_d, accumul
     role entry): a constant ``accumulate`` and the always-accumulating later steps fold into the
     instruction's predicate instead of a per-MMA ``setp``."""
     for k in cutlass.range_constexpr(desc.num_k_steps):
-        inc_a = (
-            desc.smem_advance_A_intra * (k % desc.sps_A) + desc.smem_subtile_A * (k // desc.sps_A)
-        ) >> 4
-        inc_b = (
-            desc.smem_advance_B_intra * (k % desc.sps_B) + desc.smem_subtile_B * (k // desc.sps_B)
-        ) >> 4
+        inc_a = (desc.smem_advance_A_intra * (k % desc.sps_A) + desc.smem_subtile_A * (k // desc.sps_A)) >> 4
+        inc_b = (desc.smem_advance_B_intra * (k % desc.sps_B) + desc.smem_subtile_B * (k // desc.sps_B)) >> 4
         acc = accumulate if cutlass.const_expr(k == 0) else cutlass.Boolean(True)
         if issue:
             nvvm.tcgen05_mma(

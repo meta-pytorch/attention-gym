@@ -23,8 +23,7 @@ RCP_LN2 = 1.4426950408889634  # natural-log gates -> the scan's log2 domain
 
 TORCH_NAMES = {**IO_DTYPE_NAMES, torch.float32: "fp32"}
 CUTE_DTYPES = {
-    TORCH_NAMES[cutlass.torch.dtype(dtype)]: dtype
-    for dtype in (cutlass.Float16, cutlass.BFloat16, cutlass.Float32)
+    TORCH_NAMES[cutlass.torch.dtype(dtype)]: dtype for dtype in (cutlass.Float16, cutlass.BFloat16, cutlass.Float32)
 }
 IO_CUTE_DTYPES = {name: CUTE_DTYPES[name] for name in IO_DTYPE_NAMES.values()}
 IO_NAMES = {dtype: name for name, dtype in IO_CUTE_DTYPES.items()}

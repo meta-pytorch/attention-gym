@@ -66,9 +66,7 @@ def test_default_prefers_cute(cuda_inputs, fa4_available, heads, rope_dim):
         (128, 512, torch.bfloat16, 1, (10, 7)),  # with a CuTeDSL that cannot target SM107
     ],
 )
-def test_unsupported_metadata_uses_triton(
-    monkeypatch, fa4_available, heads, head_dim, dtype, kv_heads, capability
-):
+def test_unsupported_metadata_uses_triton(monkeypatch, fa4_available, heads, head_dim, dtype, kv_heads, capability):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: capability)
     monkeypatch.setattr(arch, "cutedsl_targets_rubin", lambda: False)
     with FakeTensorMode():
@@ -81,17 +79,13 @@ def test_compiled_fallback_keeps_unsupported_head_counts_dynamic(cuda_inputs):
     query = cuda_inputs["query"].new_empty((1, 129, 8, 512))
     torch._dynamo.mark_dynamic(query, 1, min=129, max=256)
     compiled = torch.compile(gather_attn, backend="eager", fullgraph=True, dynamic=True)
-    out = compiled(
-        query, None, cuda_inputs["sparse_kv"], cuda_inputs["kv_indices"], sliding_window_size=0
-    )
+    out = compiled(query, None, cuda_inputs["sparse_kv"], cuda_inputs["kv_indices"], sliding_window_size=0)
     assert out.shape == query.shape
 
 
 @pytest.mark.parametrize("rope_dim", [0, 64], ids=["bare", "paired"])
 @pytest.mark.parametrize("constraint", ["deterministic", "missing_fa4", "empty_keys"])
-def test_auto_fallback_selects_triton(
-    cuda_inputs, fa4_available, monkeypatch, constraint, rope_dim
-):
+def test_auto_fallback_selects_triton(cuda_inputs, fa4_available, monkeypatch, constraint, rope_dim):
     if constraint == "deterministic":
         monkeypatch.setattr(torch, "are_deterministic_algorithms_enabled", lambda: True)
     elif constraint == "missing_fa4":
@@ -99,12 +93,7 @@ def test_auto_fallback_selects_triton(
     num_keys = 0 if constraint == "empty_keys" else 6
     query = cuda_inputs["query"]
     rope = query[..., :rope_dim] if rope_dim else None
-    assert (
-        _select_backend(
-            query, cuda_inputs["attention_sink"], True, num_keys=num_keys, query_rope=rope
-        )
-        == "triton"
-    )
+    assert _select_backend(query, cuda_inputs["attention_sink"], True, num_keys=num_keys, query_rope=rope) == "triton"
     if constraint != "missing_fa4":
         fa4_available.assert_not_called()
 
@@ -215,16 +204,12 @@ def test_fa4_sink_feature_probe(monkeypatch, supports_sink):
     def old_kernel():
         pass
 
-    monkeypatch.setitem(
-        sys.modules, "flash_attn.cute.interface", SimpleNamespace(flash_attn_func=Mock())
-    )
+    monkeypatch.setitem(sys.modules, "flash_attn.cute.interface", SimpleNamespace(flash_attn_func=Mock()))
     monkeypatch.setitem(
         sys.modules,
         "flash_attn.cute.flash_fwd_mla_sm100",
         SimpleNamespace(
-            FlashAttentionMLAForwardSm100=SimpleNamespace(
-                __call__=current_kernel if supports_sink else old_kernel
-            )
+            FlashAttentionMLAForwardSm100=SimpleNamespace(__call__=current_kernel if supports_sink else old_kernel)
         ),
     )
     assert cute._fa4_available(with_sink=True) is supports_sink
@@ -260,9 +245,7 @@ def test_singleton_strided_sink_uses_triton(cuda_inputs, fa4_available):
 
 
 def test_probe_old_fa4_head_limit(monkeypatch):
-    monkeypatch.setitem(
-        sys.modules, "flash_attn.cute.interface", SimpleNamespace(flash_attn_func=Mock())
-    )
+    monkeypatch.setitem(sys.modules, "flash_attn.cute.interface", SimpleNamespace(flash_attn_func=Mock()))
     monkeypatch.setitem(sys.modules, "flash_attn.cute.pack_gqa", None)
     monkeypatch.setitem(sys.modules, "flash_attn.cute.config", None)
     assert cute._fa4_available(False)
@@ -272,9 +255,7 @@ def test_probe_old_fa4_head_limit(monkeypatch):
 @pytest.mark.parametrize("module", ["flash_attn.cute.pack_gqa", "flash_attn.cute.config"])
 def test_probe_finds_head_padding_in_either_fa4_module(monkeypatch, module):
     """FA4 moved sparse_mla_qhead_tile from pack_gqa to config; both releases pad heads."""
-    monkeypatch.setitem(
-        sys.modules, "flash_attn.cute.interface", SimpleNamespace(flash_attn_func=Mock())
-    )
+    monkeypatch.setitem(sys.modules, "flash_attn.cute.interface", SimpleNamespace(flash_attn_func=Mock()))
     for name in ("flash_attn.cute.pack_gqa", "flash_attn.cute.config"):
         monkeypatch.setitem(sys.modules, name, SimpleNamespace())
     monkeypatch.setitem(sys.modules, module, SimpleNamespace(sparse_mla_qhead_tile=Mock()))

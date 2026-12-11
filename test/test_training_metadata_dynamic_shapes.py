@@ -113,9 +113,7 @@ def test_persistent_reuses_backend_cache_across_independent_t_and_n(scalar_gate)
         _recurrence(inputs, metadata, scalar_gate)
         torch.cuda.synchronize()
         for kernel in kernels:
-            assert len(_cache(kernel)) == 1, (
-                f"exact T/N created another {kernel.__name__} backend specialization"
-            )
+            assert len(_cache(kernel)) == 1, f"exact T/N created another {kernel.__name__} backend specialization"
 
 
 def _recurrence_reference(inputs, lengths: list[int], dtype: torch.dtype):
@@ -224,13 +222,9 @@ def test_persistent_graph_updates_boundaries_and_empty_states(scalar_gate, dtype
                 assert torch.all((value.double() - fp64).abs() <= 2 * bound)
         else:
             low = _recurrence_reference(inputs, lengths, torch.float32)
-            for name, value, fp64, eager in zip(
-                ("h", "v_new", "state"), result, high, low, strict=True
-            ):
+            for name, value, fp64, eager in zip(("h", "v_new", "state"), result, high, low, strict=True):
                 if value.numel():
-                    assert_matches_low_precision_reference(
-                        value, fp64, eager, name, source_dtype=dtype
-                    )
+                    assert_matches_low_precision_reference(value, fp64, eager, name, source_dtype=dtype)
         # TF32 has FP16's ten fraction bits, despite FP32 input/output storage.
         precision = torch.float16 if dtype == torch.float32 else dtype
         for name, value, fp64 in zip(("h", "v_new", "state"), result, high, strict=True):
@@ -241,9 +235,7 @@ def test_persistent_graph_updates_boundaries_and_empty_states(scalar_gate, dtype
 
 
 def _training_inputs(tokens: int, sequences: int, scalar_gate: bool):
-    inputs = make_kda_test_inputs(
-        tokens, heads=8, normalize_qk=True, gate_scale=0.5, requires_grad=True
-    )
+    inputs = make_kda_test_inputs(tokens, heads=8, normalize_qk=True, gate_scale=0.5, requires_grad=True)
     if scalar_gate:
         inputs = (*inputs[:3], inputs[3][..., 0].detach().contiguous().requires_grad_(), inputs[4])
     state = (torch.randn(sequences, 8, 128, 128, device="cuda") / 32).requires_grad_()
@@ -252,9 +244,7 @@ def _training_inputs(tokens: int, sequences: int, scalar_gate: bool):
 
 @pytest.mark.parametrize("scalar_gate", [False, True], ids=["kda", "gdn"])
 @pytest.mark.parametrize("execution", ["compiled", "graph"])
-def test_public_training_persistent_recompute_gradients(
-    scalar_gate, execution, monkeypatch, fresh_compile_cache
-):
+def test_public_training_persistent_recompute_gradients(scalar_gate, execution, monkeypatch, fresh_compile_cache):
     torch.manual_seed(19)
     inputs = _training_inputs(256, 64, scalar_gate)
     boundaries = cumulative_sequence_offsets([4] * 64)
@@ -271,15 +261,9 @@ def test_public_training_persistent_recompute_gradients(
     monkeypatch.setattr(chunk_delta_h, "_persistent_sequence_workers", record_workers)
 
     def operation(q, k, v, gate, beta, state, offsets):
-        return op(
-            q, k, v, gate, beta, state, cu_seqlens=offsets, output_final_state=True, **options
-        )
+        return op(q, k, v, gate, beta, state, cu_seqlens=offsets, output_final_state=True, **options)
 
-    function = (
-        torch.compile(operation, fullgraph=True, dynamic=True)
-        if execution == "compiled"
-        else operation
-    )
+    function = torch.compile(operation, fullgraph=True, dynamic=True) if execution == "compiled" else operation
     grad_output = torch.randn_like(inputs[2])
     grad_state = torch.randn_like(inputs[-1])
 

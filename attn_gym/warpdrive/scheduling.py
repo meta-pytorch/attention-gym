@@ -548,8 +548,7 @@ class IndexSchedule:
         mapping = stream.mapping
         if self.broadcast:
             raise ValueError(
-                f"{self.describe()} claims indices at run time; only a local schedule has a "
-                "host-side assignment"
+                f"{self.describe()} claims indices at run time; only a local schedule has a host-side assignment"
             )
         space = mapping.bind(space)
         count = int(mapping.count64(space))
@@ -818,9 +817,7 @@ class TilePersistent(IndexSchedule):
         rows = []
         for z, y, x in itertools.product(*(range(d) for d in reversed(dims))):  # x fastest
             block = (x, y, z)
-            rows.append(
-                [(c, block[:k] + (c,) + block[k + 1 :]) for c in range(block[k], total, units)]
-            )
+            rows.append([(c, block[:k] + (c,) + block[k + 1 :]) for c in range(block[k], total, units)])
         return rows
 
     def _index_count(self, count64, space):
@@ -1001,22 +998,16 @@ class WorkStream:
         needed = "claim_next" if self.schedule.broadcast else "next_index"
         if getattr(schedule, needed) is getattr(IndexSchedule, needed):
             mode = "broadcast" if self.schedule.broadcast else "local"
-            raise TypeError(
-                f"{schedule.__name__} is a {mode} schedule but does not define {needed}()"
-            )
+            raise TypeError(f"{schedule.__name__} is a {mode} schedule but does not define {needed}()")
         if type(self.mapping.words) is not int or self.mapping.words < 1:
             raise ValueError("work items need at least one word (a positive int)")
         if self.scheduler_warp is not None and (
             type(self.scheduler_warp) is not int or not 0 <= self.scheduler_warp < 32
         ):
-            raise ValueError(
-                f"WorkStream.scheduler_warp must be an int in [0, 32), got {self.scheduler_warp!r}"
-            )
+            raise ValueError(f"WorkStream.scheduler_warp must be an int in [0, 32), got {self.scheduler_warp!r}")
         if not self.schedule.broadcast:
             self.scheduler_warp = None
-        if self.schedule.broadcast and (
-            type(self.schedule.stages) is not int or self.schedule.stages <= 0
-        ):
+        if self.schedule.broadcast and (type(self.schedule.stages) is not int or self.schedule.stages <= 0):
             raise ValueError("broadcast schedule stages must be a positive int")
         self.schedule._check_stream(self)
 
@@ -1082,13 +1073,10 @@ class WorkStream:
         if workspace is None and self.schedule.uses_workspace:
             raise ValueError(f"{self.schedule.describe()} needs a workspace tensor")
         if limit is not None and not isinstance(limit, Limit):
-            raise TypeError(
-                f"WorkStream.bind(limit=...) takes a Limit, got {type(limit).__name__}"
-            )
+            raise TypeError(f"WorkStream.bind(limit=...) takes a Limit, got {type(limit).__name__}")
         if limit is not None and self.schedule.broadcast:
             raise ValueError(
-                f"{self.schedule.describe()} claims indices on a scheduler warp; a Limit bounds "
-                "local schedules only"
+                f"{self.schedule.describe()} claims indices on a scheduler warp; a Limit bounds local schedules only"
             )
         return BoundWork(self, self.mapping.bind(space), workspace, max_ctas, limit=limit)
 
@@ -1107,10 +1095,7 @@ class WorkStream:
         """
         _check_single_item(self)
         if self._bound is None:
-            raise ProtocolError(
-                f"WorkStream {self.name or '?'}: call single_item() inside a role, after "
-                "begin_roles()"
-            )
+            raise ProtocolError(f"WorkStream {self.name or '?'}: call single_item() inside a role, after begin_roles()")
         return _single_item(self, self._bound)
 
     # ---- host, plain Python ------------------------------------------------ #
@@ -1400,9 +1385,7 @@ def _keep_words(mapping, index, space, state):
     keep, words, next_state = result
     words = tuple(Int32(w) for w in words)
     if len(words) != mapping.words:
-        raise ProtocolError(
-            f"{name}.decode returned {len(words)} words; its words is {mapping.words}"
-        )
+        raise ProtocolError(f"{name}.decode returned {len(words)} words; its words is {mapping.words}")
     if not mapping.skips and keep is not True:
         raise ProtocolError(
             f"{name}.decode returned keep={keep!r}; a mapping that drops items "
@@ -1550,9 +1533,7 @@ class _CursorRecord:
         conditions = [
             (cond, value)
             for cond, value in self.valid_reads
-            if op.name == "scf.while"
-            and block == op.regions[1].blocks[0]
-            and cond == op.regions[0].blocks[0]
+            if op.name == "scf.while" and block == op.regions[1].blocks[0] and cond == op.regions[0].blocks[0]
         ]
         if not conditions:
             raise ProtocolError(
@@ -1657,8 +1638,7 @@ def _grid_item(mapping, space, m, n, li):
 def _check_single_cta(stream, cs: int):
     if cs != 1:
         raise ProtocolError(
-            f"{stream.schedule.describe()} launches single CTAs; a cluster of {cs} CTAs needs "
-            "a 1-D schedule"
+            f"{stream.schedule.describe()} launches single CTAs; a cluster of {cs} CTAs needs a 1-D schedule"
         )
 
 
@@ -1737,9 +1717,7 @@ class WorkCursor:
         if end is None:
             cur._problem, cur.index, cur._words, cur._state = _local_start(stream, first, problem)
         elif not _publishes_first(stream):
-            cur._words, state = stream.schedule._decode(
-                first, problem, _start(stream.mapping, problem.space)
-            )
+            cur._words, state = stream.schedule._decode(first, problem, _start(stream.mapping, problem.space))
             if scheduler:
                 cur._state = state
         elif scheduler:
@@ -1839,9 +1817,7 @@ class WorkCursor:
             self.index = Int32(stream.schedule.next_index(self.index, problem))
             # A non-persistent stream has ended: keep the words, nothing past the end is decoded.
             if stream.schedule.persistent:
-                self.index, self._words, self._state = _local_item(
-                    stream, self.index, problem, self._state
-                )
+                self.index, self._words, self._state = _local_item(stream, self.index, problem, self._state)
         else:
             self._receive()
         self._enter_item()
@@ -1983,9 +1959,7 @@ def _publish_kept(h, fetch, stream, problem, index, state):
         dropped, words, state = _decode_kept(mapping, index, problem.total, problem.space, state)
         while dropped:
             index = fetch.claim_next(index)
-            dropped, words, state = _decode_kept(
-                mapping, index, problem.total, problem.space, state
-            )
+            dropped, words, state = _decode_kept(mapping, index, problem.total, problem.space, state)
     else:
         words, state = stream.schedule._decode(index, problem, state)
     _publish(h, index, words, problem.total)

@@ -22,12 +22,8 @@ def generate_natten(
     def get_x_y(idx: IntTensor) -> tuple[IntTensor, IntTensor]:
         return idx % canvas_w, idx // canvas_w
 
-    def natten_mask_mod(
-        b: IntTensor, h: IntTensor, q_idx: IntTensor, kv_idx: IntTensor
-    ) -> BoolTensor:
-        return _natten_window(
-            get_x_y(q_idx), get_x_y(kv_idx), canvas_w, canvas_h, kernel_w, kernel_h
-        )
+    def natten_mask_mod(b: IntTensor, h: IntTensor, q_idx: IntTensor, kv_idx: IntTensor) -> BoolTensor:
+        return _natten_window(get_x_y(q_idx), get_x_y(kv_idx), canvas_w, canvas_h, kernel_w, kernel_h)
 
     natten_mask_mod.__name__ = f"natten_c{canvas_w}x{canvas_h}_k{kernel_w}x{kernel_h}"
     return natten_mask_mod
@@ -82,9 +78,7 @@ def generate_tiled_natten(
         i_y, i_x = t_offset // T_W, t_offset % T_W
         return t_x * T_W + i_x, t_y * T_H + i_y
 
-    def tiled_natten_mask(
-        b: IntTensor, h: IntTensor, q_idx: IntTensor, kv_idx: IntTensor
-    ) -> BoolTensor:
+    def tiled_natten_mask(b: IntTensor, h: IntTensor, q_idx: IntTensor, kv_idx: IntTensor) -> BoolTensor:
         return _natten_window(get_x_y_tiled(q_idx), get_x_y_tiled(kv_idx), W, H, K_W, K_H)
 
     tiled_natten_mask.__name__ = f"tiled_natten_c{W}x{H}_k{K_W}x{K_H}_t{T_W}x{T_H}"
@@ -159,12 +153,8 @@ def generate_morton_natten(
         kernel_h: The height of the kernel.
     """
 
-    def natten_mask_mod(
-        b: IntTensor, h: IntTensor, q_idx: IntTensor, kv_idx: IntTensor
-    ) -> BoolTensor:
-        return _natten_window(
-            morton_decode(q_idx), morton_decode(kv_idx), canvas_w, canvas_h, kernel_w, kernel_h
-        )
+    def natten_mask_mod(b: IntTensor, h: IntTensor, q_idx: IntTensor, kv_idx: IntTensor) -> BoolTensor:
+        return _natten_window(morton_decode(q_idx), morton_decode(kv_idx), canvas_w, canvas_h, kernel_w, kernel_h)
 
     natten_mask_mod.__name__ = f"morton_natten_c{canvas_w}x{canvas_h}_k{kernel_w}x{kernel_h}"
     return natten_mask_mod

@@ -84,9 +84,7 @@ def nesting_lanes(slices: list[_Slice]) -> list[list[_Slice]]:
     def _lane_key(item: _Slice) -> tuple[int, int, int]:
         incoming = incoming_at.get(item.start_ns)
         precedes_at_start = (
-            item.start_ns == item.end_ns
-            and bool(incoming)
-            and any(fid in incoming for fid in item.flows_out)
+            item.start_ns == item.end_ns and bool(incoming) and any(fid in incoming for fid in item.flows_out)
         )
         return (item.start_ns, 0 if precedes_at_start else 1, -item.end_ns)
 
@@ -142,10 +140,7 @@ def lane_thread_times(markers: list[tuple[int, _Slice | None]]) -> list[int]:
             else:
                 span = top.end_ns - top.start_ns
                 new_exposed = exposed_ns + elapsed_ns
-                thread_ns += (
-                    new_exposed * top.thread_dur_ns // span
-                    - exposed_ns * top.thread_dur_ns // span
-                )
+                thread_ns += new_exposed * top.thread_dur_ns // span - exposed_ns * top.thread_dur_ns // span
                 open_slices[-1] = (top, new_exposed)
         values.append(thread_ns)
         if marker is None:
@@ -198,9 +193,7 @@ def _ordered_events(
                     for fid in (*payload[1].flows_in, *payload[1].flows_out)
                 }
             )
-            raise ValueError(
-                f"cyclic flow dependency at {ts} ns involving flows {cycle_fids}"
-            ) from None
+            raise ValueError(f"cyclic flow dependency at {ts} ns involving flows {cycle_fids}") from None
         for node in order:
             lane_id, payload = nodes[node]
             yield ts, lane_id, payload
@@ -285,9 +278,7 @@ class TraceBuilder:
         if end_ns < start_ns:
             raise ValueError(f"slice {name!r} ends at {end_ns} before its start {start_ns}")
         if thread_dur_ns is not None and not 0 <= thread_dur_ns <= end_ns - start_ns:
-            raise ValueError(
-                f"slice {name!r} thread_dur_ns {thread_dur_ns} outside [0, {end_ns - start_ns}]"
-            )
+            raise ValueError(f"slice {name!r} thread_dur_ns {thread_dur_ns} outside [0, {end_ns - start_ns}]")
         target.slices.append(
             _Slice(
                 start_ns,
@@ -300,9 +291,7 @@ class TraceBuilder:
             )
         )
 
-    def instant(
-        self, track: int, timestamp_ns: int, name: str, args: Mapping[str, object]
-    ) -> None:
+    def instant(self, track: int, timestamp_ns: int, name: str, args: Mapping[str, object]) -> None:
         self.tracks[track].instants.append((timestamp_ns, name, args))
 
     def counter(self, track: int, timestamp_ns: int, value: float) -> None:
@@ -362,9 +351,7 @@ class TraceBuilder:
 
         for track_uuid, track in self.tracks.items():
             lanes = nesting_lanes(track.slices) or [[]]
-            has_thread_time = not track.counter and any(
-                item.thread_dur_ns is not None for item in track.slices
-            )
+            has_thread_time = not track.counter and any(item.thread_dur_ns is not None for item in track.slices)
             is_thread = not track.counter and track.parent in timed_processes
             multi_lane_thread = is_thread and len(lanes) > 1
             # Perfetto ignores sibling_merge_behavior on tracks with a thread descriptor,
@@ -387,16 +374,12 @@ class TraceBuilder:
                     uuid = track_uuid if lane_index == 0 else stable_id(track_uuid, lane_index)
                 if lane_index == 0:
                     lane0_uuid = uuid
-                lane_name = (
-                    track.name if multi_lane_thread or lane_index == 0 else f"{track.name} overlap"
-                )
+                lane_name = track.name if multi_lane_thread or lane_index == 0 else f"{track.name} overlap"
                 descriptor = builder.add_packet().track_descriptor
                 descriptor.uuid = uuid
                 descriptor.parent_uuid = lane_parent
                 descriptor.name = lane_name
-                descriptor.sibling_order_rank = (
-                    lane_index if multi_lane_thread else track.rank * 100 + lane_index
-                )
+                descriptor.sibling_order_rank = lane_index if multi_lane_thread else track.rank * 100 + lane_index
                 if track.counter:
                     if track.description:
                         descriptor.description = track.description
@@ -415,9 +398,7 @@ class TraceBuilder:
                     tt_desc.parent_uuid = track_uuid
                     tt_desc.counter.type = CounterDescriptor.COUNTER_THREAD_TIME_NS
                 if len(lanes) > 1:
-                    descriptor.sibling_merge_behavior = (
-                        TrackDescriptor.SIBLING_MERGE_BEHAVIOR_BY_SIBLING_MERGE_KEY
-                    )
+                    descriptor.sibling_merge_behavior = TrackDescriptor.SIBLING_MERGE_BEHAVIOR_BY_SIBLING_MERGE_KEY
                     descriptor.sibling_merge_key = str(track_uuid)
                 markers = lane_markers(lane)
                 thread_times = (

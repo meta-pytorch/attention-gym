@@ -60,20 +60,14 @@ def gemm_kernel(a: cute.Tensor, b: cute.Tensor, d: cute.Tensor, ts: cutlass.Cons
         words = []
         for c in cutlass.range_constexpr(0, K, 2):
             words.append(
-                ptx.fp32_to_fp16(
-                    a[row, c].to(cutlass.Float32), a[row, c + 1].to(cutlass.Float32), dtype=dtype
-                )
+                ptx.fp32_to_fp16(a[row, c].to(cutlass.Float32), a[row, c + 1].to(cutlass.Float32), dtype=dtype)
             )
         for blk in cutlass.range_constexpr(K // 2 // 8):
-            ptx.tmem_st(
-                "32x32b", a_tmem + ((32 * warp) << 16) + blk * 8, words[blk * 8 : blk * 8 + 8]
-            )
+            ptx.tmem_st("32x32b", a_tmem + ((32 * warp) << 16) + blk * 8, words[blk * 8 : blk * 8 + 8])
         cute.arch.fence_view_async_tmem_store()
         cute.arch.barrier()
     if warp == 0:
-        b_desc = umma.desc_opaque(
-            umma.smem_desc(sB.iterator.toint(), 16, 8 * 128, umma.SWIZZLE_128B)
-        )
+        b_desc = umma.desc_opaque(umma.smem_desc(sB.iterator.toint(), 16, 8 * 128, umma.SWIZZLE_128B))
         if cutlass.const_expr(ts):
             for sub in cutlass.range_constexpr(desc.num_subtiles):
                 for k in cutlass.range_constexpr(desc.steps_per_subtile):
@@ -86,9 +80,7 @@ def gemm_kernel(a: cute.Tensor, b: cute.Tensor, d: cute.Tensor, ts: cutlass.Cons
                         cutlass.Boolean(sub > 0 or k > 0),
                     )
         else:
-            a_desc = umma.desc_opaque(
-                umma.smem_desc(sA.iterator.toint(), 16, 8 * 128, umma.SWIZZLE_128B)
-            )
+            a_desc = umma.desc_opaque(umma.smem_desc(sA.iterator.toint(), 16, 8 * 128, umma.SWIZZLE_128B))
             umma.mma_ss(desc, a_desc, b_desc, acc, cutlass.Boolean(False))
         with cute.arch.elect_one():
             cute.nvgpu.tcgen05.commit(bar.iterator)

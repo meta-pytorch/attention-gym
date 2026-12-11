@@ -68,9 +68,7 @@ def _run(k, v, gate, beta, cu, lens, state, items, max_ctas=None, op=None):
     ckpt = torch.empty(ckpt_rows, heads, d_v, d_k, dtype=k.dtype, device="cuda")
     ckpt.view(torch.int16).fill_(POISON)
     n_items = torch.tensor([items.shape[0]], dtype=torch.int32, device="cuda")
-    gdn_recompute.gdn_recompute(
-        k, v, gate, tinv, items, n_items, ckpt, state_in=state, max_ctas=max_ctas, op=op
-    )
+    gdn_recompute.gdn_recompute(k, v, gate, tinv, items, n_items, ckpt, state_in=state, max_ctas=max_ctas, op=op)
     return ckpt
 
 
@@ -115,9 +113,7 @@ def _check(ckpt, ref, lens, dtype, skip_before=None):
                 expected = ref[b, c]
                 got = ckpt[row].double()
                 scale = max(expected.abs().max().item(), 1.0)
-                torch.testing.assert_close(
-                    got, expected, atol=atol * scale, rtol=0, msg=f"seq {b} chunk {c}"
-                )
+                torch.testing.assert_close(got, expected, atol=atol * scale, rtol=0, msg=f"seq {b} chunk {c}")
 
 
 @pytest.mark.parametrize(
@@ -228,9 +224,7 @@ def test_gdn_recompute_reuses_one_compile_across_runtime_shapes():
     shapes = [((100,), 2, 1), ((64, 64, 1), 6, 3), ((5000, 1, 17), 16, 16), ((65,) * 33, 3, 1)]
     gdn_recompute.compile_gdn_recompute.cache_clear()
     for lens, heads, key_heads in shapes:
-        k, v, gate, beta, cu, state = _inputs(
-            lens, heads, key_heads, 128, 128, torch.bfloat16, None
-        )
+        k, v, gate, beta, cu, state = _inputs(lens, heads, key_heads, 128, 128, torch.bfloat16, None)
         _run(k, v, gate, beta, cu, lens, state, _table(lens, heads, cu))
     info = gdn_recompute.compile_gdn_recompute.cache_info()
     assert info.currsize == 1, info

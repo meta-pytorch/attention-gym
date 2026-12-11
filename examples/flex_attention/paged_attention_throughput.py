@@ -64,9 +64,7 @@ class Server:
     def __init__(self, batch_size: int, n_pages: int, page_size: int, n_heads: int, head_dim: int):
         self.paged_attention = PagedAttention(n_pages, page_size, batch_size)
 
-        self.model = torch.compile(
-            PagedAttentionLayer(n_heads, head_dim, torch.bfloat16, self.paged_attention)
-        )
+        self.model = torch.compile(PagedAttentionLayer(n_heads, head_dim, torch.bfloat16, self.paged_attention))
 
         self.batch_size = batch_size
         self.n_heads = n_heads
@@ -94,9 +92,7 @@ class Server:
         self.request_queue.append((prompt_len, response_len))
 
     def can_schedule(self, request: tuple[int, int]) -> bool:
-        return len(self.paged_attention.empty_pages) * self.paged_attention.page_size >= sum(
-            request
-        )
+        return len(self.paged_attention.empty_pages) * self.paged_attention.page_size >= sum(request)
 
     def prefill_one_token(self, batch_idx: int, prompt_len: int, response_len: int):
         # allocate page table
@@ -109,18 +105,14 @@ class Server:
         )
 
         # simulate input token embedding
-        token_embedding = torch.randn(
-            1, prompt_len, self.head_dim * self.n_heads, device="cuda", dtype=torch.bfloat16
-        )
+        token_embedding = torch.randn(1, prompt_len, self.head_dim * self.n_heads, device="cuda", dtype=torch.bfloat16)
 
         # generate block mask. The same block mask is used for all layers.
         new_block_mask = slice_block_mask(self.block_mask, batch_idx, prompt_len, prompt_len)
         converted_block_mask = self.paged_attention.convert_logical_block_mask(
             new_block_mask, torch.tensor([batch_idx], device="cuda")
         )
-        converted_score_mod = self.paged_attention.get_score_mod(
-            _identity, torch.tensor([batch_idx], device="cuda")
-        )
+        converted_score_mod = self.paged_attention.get_score_mod(_identity, torch.tensor([batch_idx], device="cuda"))
 
         prefill_input_pos = torch.arange(prompt_len, device="cuda").view(1, -1)
         token_embedding = self.model(
@@ -133,15 +125,9 @@ class Server:
         return token_embedding
 
     def prefill(self):
-        while (
-            self.request_queue
-            and self.can_schedule(self.request_queue[0])
-            and self.available_batch_idx
-        ):
+        while self.request_queue and self.can_schedule(self.request_queue[0]) and self.available_batch_idx:
             prompt_len, response_len = self.request_queue.popleft()
-            print(
-                f"serving a new request with prompt_len: {prompt_len}, response_len: {response_len}"
-            )
+            print(f"serving a new request with prompt_len: {prompt_len}, response_len: {response_len}")
             new_batch_idx = self.available_batch_idx.pop()
             token_embedding = self.prefill_one_token(new_batch_idx, prompt_len, response_len)
             self.token_embedding[new_batch_idx] = token_embedding[:, -1].view(1, -1)
@@ -160,12 +146,8 @@ class Server:
         kv_indices = self.block_mask.kv_indices[batch_idx, :, input_block_idx].view(B, 1, 1, -1)
         full_kv_num_blocks, full_kv_indices = None, None
         if self.block_mask.full_kv_num_blocks is not None:
-            full_kv_num_blocks = self.block_mask.full_kv_num_blocks[
-                batch_idx, :, input_block_idx
-            ].view(B, 1, 1)
-            full_kv_indices = self.block_mask.full_kv_indices[batch_idx, :, input_block_idx].view(
-                B, 1, 1, -1
-            )
+            full_kv_num_blocks = self.block_mask.full_kv_num_blocks[batch_idx, :, input_block_idx].view(B, 1, 1)
+            full_kv_indices = self.block_mask.full_kv_indices[batch_idx, :, input_block_idx].view(B, 1, 1, -1)
         seq_length = (1, self.block_mask.seq_lengths[1])
         return BlockMask.from_kv_blocks(
             kv_num_blocks,
@@ -196,9 +178,7 @@ class Server:
     def clean(self):
         completed_batch_indices = torch.where(self.input_pos >= self.request_length)[0]
         self.available_batch_idx += completed_batch_indices.tolist()
-        self.batch_idx = [
-            idx for idx in self.batch_idx if idx not in completed_batch_indices.tolist()
-        ]
+        self.batch_idx = [idx for idx in self.batch_idx if idx not in completed_batch_indices.tolist()]
 
         for b in completed_batch_indices:
             self.paged_attention.erase(torch.tensor([b]))

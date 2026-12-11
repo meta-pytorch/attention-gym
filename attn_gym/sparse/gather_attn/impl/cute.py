@@ -46,9 +46,7 @@ def _metadata_violation(
         return TypeError("CuTe backend requires bfloat16.")
     if not share_kv:
         return ValueError("CuTe backend requires one KV head that is also the values.")
-    if query.shape[-1] != VALUE_DIM or (
-        query_rope is not None and query_rope.shape[-1] not in ROPE_DIMS
-    ):
+    if query.shape[-1] != VALUE_DIM or (query_rope is not None and query_rope.shape[-1] not in ROPE_DIMS):
         return ValueError("CuTe backend requires latent width 512 and RoPE width 0 or 64.")
     if not 0 < query.shape[1] <= 128:
         # Routing runs under tracing, where formatting a symbolic head count would specialize
@@ -84,10 +82,7 @@ def _fa4_available(with_sink: bool, *, padded_heads: bool = False) -> bool:
         if with_sink:
             from flash_attn.cute.flash_fwd_mla_sm100 import FlashAttentionMLAForwardSm100
 
-            return (
-                "learnable_sink"
-                in inspect.signature(FlashAttentionMLAForwardSm100.__call__).parameters
-            )
+            return "learnable_sink" in inspect.signature(FlashAttentionMLAForwardSm100.__call__).parameters
     except ImportError:
         return False
     return True
@@ -110,11 +105,7 @@ def is_supported(query, attention_sink, share_kv, query_rope) -> bool:
         return False
     # FA4 requires a unit leading stride. Its contiguous repair skips singleton views,
     # which PyTorch considers contiguous even when their stride is not one.
-    if (
-        attention_sink is not None
-        and attention_sink.numel() == 1
-        and attention_sink.stride(0) != 1
-    ):
+    if attention_sink is not None and attention_sink.numel() == 1 and attention_sink.stride(0) != 1:
         return False
     # An explicit branch guards symbolic head counts and passes a concrete bool to the probe.
     padded_heads = False if query.shape[1] == 128 else True  # noqa: SIM211
@@ -213,9 +204,7 @@ def _launch_forward(
         raise ValueError("CuTe backend requires CUDA tensors.")
     if not runs_sm100_kernels(torch.cuda.get_device_capability(query.device)):
         raise ValueError(f"CuTe backend requires {SM100_KERNELS_REQUIREMENT}.")
-    if (
-        violation := _metadata_violation(query, share_kv, query_rope, report_heads=True)
-    ) is not None:
+    if (violation := _metadata_violation(query, share_kv, query_rope, report_heads=True)) is not None:
         raise violation
     from flash_attn.cute.interface import _flash_attn_fwd
 
@@ -236,9 +225,7 @@ def _launch_forward(
 
             kv_rope, _, _ = launch_pack_kv(local_rope, sparse_rope, cu_seqlens, cu_seqlens_k)
     operands = _sparse_mla_operands(q, kv, q_rope, kv_rope)
-    operands = {
-        name: None if tensor is None else tensor.detach() for name, tensor in operands.items()
-    }
+    operands = {name: None if tensor is None else tensor.detach() for name, tensor in operands.items()}
     operands["qv"].requires_grad_(needs_backward)
     out, lse, p, row_max, o_lo = _flash_attn_fwd(
         **operands,
@@ -335,9 +322,7 @@ def _launch_backward(
         native_grad_query = native_grad_query.squeeze(0)
     grad_query_rope = None if query_rope is None else query_rope.new_empty(query_rope.shape)
     _, dk, dv, _, dsink = _flash_attn_bwd_sparse_mla(
-        **_sparse_mla_operands(
-            q, kv, _sequence_major(query_rope, cu_seqlens is not None), kv_rope
-        ),
+        **_sparse_mla_operands(q, kv, _sequence_major(query_rope, cu_seqlens is not None), kv_rope),
         out=out,
         dout=dout,
         lse=native_lse,

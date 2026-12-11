@@ -78,13 +78,10 @@ def _validate_packed_mask(x: torch.Tensor, active_mask: torch.Tensor) -> None:
     if x.ndim < 2 or x.shape[0] != 1:
         raise ValueError(f"x must have packed shape [1, T, ...], got {tuple(x.shape)}")
     if active_mask.shape != (x.shape[1],):
-        raise ValueError(
-            f"active_mask must have shape [{x.shape[1]}], got {tuple(active_mask.shape)}"
-        )
+        raise ValueError(f"active_mask must have shape [{x.shape[1]}], got {tuple(active_mask.shape)}")
     if active_mask.dtype != torch.bool or active_mask.device != x.device:
         raise ValueError(
-            f"active_mask must be torch.bool on {x.device}, "
-            f"got {active_mask.dtype} on {active_mask.device}"
+            f"active_mask must be torch.bool on {x.device}, got {active_mask.dtype} on {active_mask.device}"
         )
 
 

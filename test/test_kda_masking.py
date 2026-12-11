@@ -39,9 +39,7 @@ def test_mask_inactive_tokens_fullgraph_autograd():
     (gradient,) = torch.autograd.grad(actual.sum(), values)
 
     expected = torch.tensor([[[0, 1], [2, 3], [0, 0], [0, 0]]], device="cuda", dtype=torch.float32)
-    expected_gradient = torch.tensor(
-        [[[1, 1], [1, 1], [0, 0], [0, 0]]], device="cuda", dtype=torch.float32
-    )
+    expected_gradient = torch.tensor([[[1, 1], [1, 1], [0, 0], [0, 0]]], device="cuda", dtype=torch.float32)
     torch.testing.assert_close(actual, expected)
     torch.testing.assert_close(gradient, expected_gradient)
 

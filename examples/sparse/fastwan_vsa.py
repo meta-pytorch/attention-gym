@@ -151,18 +151,14 @@ class SparseVSAAttention:
         self.mode = mode
         self.tile_numel = metadata.tile_numel
         self.num_tiles = math.prod(metadata.num_tiles)
-        self.top_k = vsa_topk_from_sparsity(
-            math.prod(grid), self.tile_numel, self.num_tiles, VSA_SPARSITY
-        )
+        self.top_k = vsa_topk_from_sparsity(math.prod(grid), self.tile_numel, self.num_tiles, VSA_SPARSITY)
         self.perm = metadata.tile_partition_indices
         self.inverse_perm = metadata.reverse_tile_partition_indices
         self.variable_block_sizes = metadata.variable_block_sizes.to(device)
         self.flex_vsa = torch.compile(self._flex_vsa, dynamic=False) if mode == "flex" else None
 
     def _flex_vsa(self, q: Tensor, k: Tensor, v: Tensor, gate: Tensor) -> Tensor:
-        coarse = compute_vsa_coarse_attention(
-            q, k, v, tile_numel=self.tile_numel, top_k=self.top_k
-        )
+        coarse = compute_vsa_coarse_attention(q, k, v, tile_numel=self.tile_numel, top_k=self.top_k)
         block_mask = create_vsa_flash_block_mask(
             coarse.topk_indices,
             tile_numel=self.tile_numel,
@@ -208,9 +204,7 @@ class WanVSASelfAttnProcessor:
         self.sparse_attn = sparse_attn
         self.attn_us: list[float] = []
 
-    def __call__(
-        self, attn, hidden_states, encoder_hidden_states=None, attention_mask=None, rotary_emb=None
-    ):
+    def __call__(self, attn, hidden_states, encoder_hidden_states=None, attention_mask=None, rotary_emb=None):
         query = attn.norm_q(attn.to_q(hidden_states)).unflatten(2, (attn.heads, -1))
         key = attn.norm_k(attn.to_k(hidden_states)).unflatten(2, (attn.heads, -1))
         value = attn.to_v(hidden_states).unflatten(2, (attn.heads, -1))
@@ -262,9 +256,7 @@ def dmd_denoise(transformer, latents: Tensor, prompt_embeds: Tensor, generator) 
         pred_video = latents.double() - flow_sigma(t) * pred_noise.double()
         if i < len(DMD_TIMESTEPS) - 1:
             sigma_next = flow_sigma(DMD_TIMESTEPS[i + 1])
-            noise = torch.randn(
-                latents.shape, generator=generator, dtype=torch.float64, device=latents.device
-            )
+            noise = torch.randn(latents.shape, generator=generator, dtype=torch.float64, device=latents.device)
             latents = ((1 - sigma_next) * pred_video + sigma_next * noise).to(latents.dtype)
         else:
             latents = pred_video.to(latents.dtype)
@@ -299,13 +291,9 @@ def main(
     model_dir = Path(snapshot_download(model_id, ignore_patterns=["assets/*", "examples/*"]))
     maybe_fix_14b_transformer(model_dir)
 
-    transformer = WanTransformer3DModel.from_pretrained(
-        model_dir / "transformer", torch_dtype=dtype
-    )
+    transformer = WanTransformer3DModel.from_pretrained(model_dir / "transformer", torch_dtype=dtype)
     vae = AutoencoderKLWan.from_pretrained(model_dir / "vae", torch_dtype=torch.float32)
-    pipe = WanPipeline.from_pretrained(
-        model_dir, transformer=transformer, vae=vae, torch_dtype=dtype
-    ).to(device)
+    pipe = WanPipeline.from_pretrained(model_dir, transformer=transformer, vae=vae, torch_dtype=dtype).to(device)
 
     latent_t = (num_frames - 1) // pipe.vae_scale_factor_temporal + 1
     grid = (
@@ -328,9 +316,7 @@ def main(
     }
     transformer.set_attn_processor({**transformer.attn_processors, **processors})
 
-    prompt_embeds, _ = pipe.encode_prompt(
-        prompt=prompt, do_classifier_free_guidance=False, device=device
-    )
+    prompt_embeds, _ = pipe.encode_prompt(prompt=prompt, do_classifier_free_guidance=False, device=device)
     prompt_embeds = prompt_embeds.to(dtype)
 
     generator = torch.Generator(device).manual_seed(seed)

@@ -52,9 +52,7 @@ class Rule:
 
 _READ, _WRITE = Access("threads", False), Access("threads", True)
 _ASYNC_PROXY = f"PTX ISA 9.5 9.7.10.28.2 Async Proxy ({PTX}#async-proxy)"
-_TCGEN05_SYNC = (
-    f"PTX ISA 9.5 9.7.18.6.3 ({PTX}#tcgen05-memory-consistency-model-inter-thread-sync)"
-)
+_TCGEN05_SYNC = f"PTX ISA 9.5 9.7.18.6.3 ({PTX}#tcgen05-memory-consistency-model-inter-thread-sync)"
 
 RULES = (
     Rule(
@@ -62,8 +60,7 @@ RULES = (
         (_WRITE,),
         (Access("umma", False), Access("tma", False)),
         "smem_async",
-        "generic SMEM stores need fence.proxy.async in the writing thread before "
-        "MMA or TMA reads them",
+        "generic SMEM stores need fence.proxy.async in the writing thread before MMA or TMA reads them",
         f"{_ASYNC_PROXY}; 9.7.18.6.5 ({PTX}#tcgen05-memory-consistency-model-smem-access)",
     ),
     Rule(
@@ -85,8 +82,7 @@ RULES = (
             Access("umma", True),
         ),
         "tmem_store",
-        "tcgen05.wait::st must complete stores before the handoff; manual waits are "
-        "invisible to the trace",
+        "tcgen05.wait::st must complete stores before the handoff; manual waits are invisible to the trace",
         _TCGEN05_SYNC,
         visible=False,
     ),
@@ -95,8 +91,7 @@ RULES = (
         (_READ,),
         (Access("threads", True), Access("umma", True)),
         "tmem_load",
-        "tcgen05.wait::ld must complete loads before an overwrite; manual waits are "
-        "invisible to the trace",
+        "tcgen05.wait::ld must complete loads before an overwrite; manual waits are invisible to the trace",
         _TCGEN05_SYNC,
         visible=False,
     ),
@@ -177,9 +172,7 @@ class FenceReport:
 
 
 def _modes(access: alias.Access) -> list[Access]:
-    return [
-        Access(access.agent, w) for w, used in ((False, access.read), (True, access.write)) if used
-    ]
+    return [Access(access.agent, w) for w, used in ((False, access.read), (True, access.write)) if used]
 
 
 def event_fences(ev: Event) -> tuple[str, ...]:
@@ -197,21 +190,14 @@ def _other_handoff(s: alias.Access, t: alias.Access | None, chan, kind: str) -> 
     if s.handle is not None or t is None:
         return False
     for h in s.open_handles:
-        if h.chan is chan or not any(
-            th.chan is h.chan and th.producer != h.producer for th in t.open_handles
-        ):
+        if h.chan is chan or not any(th.chan is h.chan and th.producer != h.producer for th in t.open_handles):
             continue
-        if any(
-            ev.data.get("handle") is h and kind in event_fences(ev)
-            for ev in s.role.events[s.index + 1 :]
-        ):
+        if any(ev.data.get("handle") is h and kind in event_fences(ev) for ev in s.role.events[s.index + 1 :]):
             return True
     return False
 
 
-def _counterparts(
-    kernel, roles, s: alias.Access, rec, other: str, theirs, pairs, res: FenceResult
-):
+def _counterparts(kernel, roles, s: alias.Access, rec, other: str, theirs, pairs, res: FenceResult):
     chan = rec.chan
     matches = []
     for ri, slot in chan.bound(other):
@@ -253,9 +239,7 @@ def _check_handoff(s: alias.Access, rec, other: str, matches, res: FenceResult):
     where = s.role.events[s.index].where
     for ev in s.role.events[s.index + 1 :]:
         # Nested regions and another span's last-only signal need not execute here.
-        covered = ev.data.get("handle") is rec or (
-            where[: len(ev.where)] == ev.where and ev.data.get("once") != "last"
-        )
+        covered = ev.data.get("handle") is rec or (where[: len(ev.where)] == ev.where and ev.data.get("once") != "last")
         (fenced if covered else uncertain).update(event_fences(ev))
         if ev.kind != "close" or ev.data["handle"] is not rec:
             continue
@@ -294,9 +278,7 @@ def _check_side(view: alias.AccessView, chan, side: str, pairs) -> FenceResult:
         res.unverified.append(f"external {other}: its accesses are not visible")
         return res
     signalling = {
-        ri.name
-        for ri, _ in chan.bound(side)
-        if default_access(chan.mechanism(side, ri.role), side).agent == "threads"
+        ri.name for ri, _ in chan.bound(side) if default_access(chan.mechanism(side, ri.role), side).agent == "threads"
     }
     if not signalling:
         res.unverified.append("no signalling thread role")

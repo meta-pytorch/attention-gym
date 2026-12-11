@@ -200,9 +200,7 @@ def _compile_chain_forward(
 
     def summary_state():
         # The summary and prefill vector accesses need a compact, divisible inner mode.
-        return make_fake_compact_tensor(
-            state_dtype, (extent(), extent(), extent(), extent(divisibility=d_k))
-        )
+        return make_fake_compact_tensor(state_dtype, (extent(), extent(), extent(), extent(divisibility=d_k)))
 
     tinv_cfg = gdn_tinv.bundle_hook(io_dtype, d_k, num_sm)
     summary_cfg = gdn_summary.bundle_hook(io_dtype, state_dtype, d_k, d_v)

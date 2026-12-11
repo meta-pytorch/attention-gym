@@ -17,9 +17,7 @@ from attn_gym.linear._delta_rule.constants import (
 GATE_SPAN_STEPS = 15
 FP32_EXPONENT_BUDGET = 128.0
 GATE_LOWER_BOUND_SAFETY_MARGIN = 1e-3
-MAX_GATE_LOWER_BOUND_MAGNITUDE = (
-    FP32_EXPONENT_BUDGET / (GATE_SPAN_STEPS * LOG2_E) - GATE_LOWER_BOUND_SAFETY_MARGIN
-)
+MAX_GATE_LOWER_BOUND_MAGNITUDE = FP32_EXPONENT_BUDGET / (GATE_SPAN_STEPS * LOG2_E) - GATE_LOWER_BOUND_SAFETY_MARGIN
 # Empirical warpdrive training limit for a uniform per-token gate, not a finiteness guarantee;
 # narrower than Triton's MAX_GATE_LOWER_BOUND_MAGNITUDE. Near this limit gradients lose accuracy
 # before the inverse chunk decay overflows. bound_gate's default floor of -5 fits both.

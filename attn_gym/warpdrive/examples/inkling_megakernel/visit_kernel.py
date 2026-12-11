@@ -268,9 +268,7 @@ class InklingVisitKernel(AttentionHalf, MlpHalf, InklingKernel):
             activation_format,
         )  # fmt: skip
         if self.quantized != self.quantized_roles:
-            raise ValueError(
-                f"{experts_format} experts need visit_kernel_class({experts_format!r})"
-            )
+            raise ValueError(f"{experts_format} experts need visit_kernel_class({experts_format!r})")
         fixed = (
             2 * self.x_rows * (hidden + self.x_pad)
             + 4 * (REDUCTIONS * COMPUTE_WARPS * RED_VALUES + self.mix_floats + self.qkvs_floats)
@@ -422,13 +420,9 @@ class InklingVisitKernel(AttentionHalf, MlpHalf, InklingKernel):
                     self.mlp_prologue(p, epoch, tid, warp, lane)
                 mlp = Int32(1)
             if cutlass.const_expr(self.messages):
-                w, gathered = self.message_row(
-                    p, w, op, a, b, gathered, epoch, tid, warp, lane, item
-                )
+                w, gathered = self.message_row(p, w, op, a, b, gathered, epoch, tid, warp, lane, item)
             if op < ROUTER:
-                w, obuf = self.attention_row(
-                    p, w, op, a, b, item, obuf, pos, epoch, tid, warp, lane
-                )
+                w, obuf = self.attention_row(p, w, op, a, b, item, obuf, pos, epoch, tid, warp, lane)
             elif op < MSGDOWN:
                 w, meta, held, abuf, quantized = self.mlp_row(
                     p, w, meta, op, a, b, held, abuf, quantized, epoch, tid, warp, lane
@@ -500,9 +494,7 @@ class InklingVisitKernel(AttentionHalf, MlpHalf, InklingKernel):
         )
         for r in cutlass.range_constexpr(per):
             x[MAX_BLOCKS, r] = resid[r]
-        self.normalize_states(
-            p, x, num_blocks, p.mlp_query, p.post_norm, 1, Int32(1), tid, warp, lane
-        )
+        self.normalize_states(p, x, num_blocks, p.mlp_query, p.post_norm, 1, Int32(1), tid, warp, lane)
 
     @cute.jit
     def stream_value(self, p: VisitParams, s, i, token=0):
@@ -529,16 +521,10 @@ class InklingVisitKernel(AttentionHalf, MlpHalf, InklingKernel):
                 "KV": kv_stages(self.stages),
                 "MIX": cute.make_layout((self.mix_floats,)),
                 "QKVS": cute.make_layout((self.qkvs_floats,)),
-                "ATT": cute.make_layout(
-                    (COMPUTE_WARPS + 1, HEAD_DIM + 2), stride=(HEAD_DIM + 2, 1)
-                ),
-                "ROUTE": cute.make_layout(
-                    (self.route_rows, 2 * self.top_k), stride=(2 * self.top_k, 1)
-                ),
+                "ATT": cute.make_layout((COMPUTE_WARPS + 1, HEAD_DIM + 2), stride=(HEAD_DIM + 2, 1)),
+                "ROUTE": cute.make_layout((self.route_rows, 2 * self.top_k), stride=(2 * self.top_k, 1)),
                 "AMAX": cute.make_layout((self.amax_floats,)),
-                "SCALES": cute.make_layout(
-                    (2, self.scale_columns), stride=(self.scale_columns, 1)
-                ),
+                "SCALES": cute.make_layout((2, self.scale_columns), stride=(self.scale_columns, 1)),
             }
             | self.extra_layouts()
         )
@@ -735,9 +721,7 @@ def compile_visit_kernel(op: InklingVisitKernel):
     # Multi-token launches load 4 taps or ring channels in one vector (``load_conv_vectors``),
     # which TVM-FFI checks the alignment of at the call.
     tap_align, ring_align = (2, 2) if nt == 1 else (4 * tap_dtype.width // 8, 8)
-    vector = [
-        make_fake_compact_tensor(bf16, (nt * h,), assumed_align=2) for _ in range(MAX_BLOCKS)
-    ]
+    vector = [make_fake_compact_tensor(bf16, (nt * h,), assumed_align=2) for _ in range(MAX_BLOCKS)]
     return compile_tvm_ffi(
         op,
         make_fake_compact_tensor(bf16, (qh * HEAD_DIM, h)),  # wq

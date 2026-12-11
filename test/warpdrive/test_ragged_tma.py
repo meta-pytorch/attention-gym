@@ -105,13 +105,9 @@ class RaggedCopy(WarpSpecialized):
 def compile_ragged_copy(op: RaggedCopy):
     shape = (cute.sym_int(), HEADS, COL_BOXES * COLS)
     tensor = make_fake_compact_tensor(cutlass.BFloat16, shape, assumed_align=16)
-    boxes = make_fake_compact_tensor(
-        cutlass.BFloat16, (cute.sym_int(), HEADS, COL_BOXES, EDGE, COLS)
-    )
+    boxes = make_fake_compact_tensor(cutlass.BFloat16, (cute.sym_int(), HEADS, COL_BOXES, EDGE, COLS))
     offsets = make_fake_compact_tensor(cutlass.Int32, (cute.sym_int(),), assumed_align=4)
-    return compile_tvm_ffi(
-        op, tensor, tensor, boxes, offsets, fake_tma_slots(), name="warpdrive_ragged_copy"
-    )
+    return compile_tvm_ffi(op, tensor, tensor, boxes, offsets, fake_tma_slots(), name="warpdrive_ragged_copy")
 
 
 @pytest.mark.parametrize(
@@ -132,9 +128,7 @@ def test_ragged_boxes_clip_at_segment_ends(requires_blackwell, sizes, rows_after
     rows = int(offsets[-1]) + rows_after
     src = torch.randn(rows, HEADS, COL_BOXES * COLS, device="cuda", dtype=torch.bfloat16)
     dst = torch.full_like(src, SENTINEL)
-    boxes = torch.full(
-        (len(sizes), HEADS, COL_BOXES, EDGE, COLS), SENTINEL, device="cuda", dtype=torch.bfloat16
-    )
+    boxes = torch.full((len(sizes), HEADS, COL_BOXES, EDGE, COLS), SENTINEL, device="cuda", dtype=torch.bfloat16)
     slots = new_tma_slots(tma_slot_rows(2, EDGE, KEYS), src.device).fill_(-1)
     compile_ragged_copy(RaggedCopy())(src, dst, boxes, offsets.cuda(), slots)
 

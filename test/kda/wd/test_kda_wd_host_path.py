@@ -22,9 +22,7 @@ pytestmark = pytest.mark.skipif(
 
 
 def _kda_step(lengths):
-    leaves = make_kda_test_inputs(
-        sum(lengths), heads=2, seed=909, normalize_qk=True, requires_grad=True
-    )
+    leaves = make_kda_test_inputs(sum(lengths), heads=2, seed=909, normalize_qk=True, requires_grad=True)
     offsets = cumulative_sequence_offsets(lengths)
     output, _ = chunk_kda(*leaves, cu_seqlens=offsets, kernel_options={"backend": "warpdrive"})
     torch.autograd.grad(output, leaves, torch.ones_like(output))

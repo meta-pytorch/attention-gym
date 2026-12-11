@@ -19,9 +19,7 @@ from attn_gym.masks import (
 )
 
 
-def masked_reference_attention(
-    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: torch.Tensor
-):
+def masked_reference_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: torch.Tensor):
     """Compute dense attention with a boolean mask for small correctness checks."""
     scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(q.shape[-1])
     scores = scores.masked_fill(~mask, float("-inf"))
@@ -35,13 +33,9 @@ def dense_vsa_token_mask(
     variable_block_sizes: torch.Tensor,
 ):
     """Expand tile-level VSA top-k indices into a dense token-level mask."""
-    block_mask = torch.zeros(
-        *topk_indices.shape[:-1], num_kv_tiles, dtype=torch.bool, device=topk_indices.device
-    )
+    block_mask = torch.zeros(*topk_indices.shape[:-1], num_kv_tiles, dtype=torch.bool, device=topk_indices.device)
     block_mask.scatter_(-1, topk_indices.long(), True)
-    token_mask = block_mask.repeat_interleave(tile_numel, dim=-2).repeat_interleave(
-        tile_numel, dim=-1
-    )
+    token_mask = block_mask.repeat_interleave(tile_numel, dim=-2).repeat_interleave(tile_numel, dim=-1)
     offsets = torch.arange(num_kv_tiles * tile_numel, device=topk_indices.device) % tile_numel
     kv_tile = torch.arange(num_kv_tiles * tile_numel, device=topk_indices.device) // tile_numel
     valid_kv = offsets < variable_block_sizes.to(device=topk_indices.device)[kv_tile]
@@ -54,9 +48,7 @@ def make_attention(
 ):
     """Build a FlexAttention callable, compiling when a backend is forced."""
     if backend is not None:
-        return torch.compile(
-            partial(flex_attention, kernel_options={"BACKEND": backend}), dynamic=False
-        )
+        return torch.compile(partial(flex_attention, kernel_options={"BACKEND": backend}), dynamic=False)
     if use_compile:
         return torch.compile(flex_attention, dynamic=False)
     return flex_attention
@@ -76,9 +68,7 @@ def main(
     metadata = create_vsa_tile_metadata((4, 16, 16), (4, 8, 8), device=device)
     batch, heads, head_dim = 1, 2, 128
     num_kv_tiles = math.prod(metadata.num_tiles)
-    top_k = vsa_topk_from_sparsity(
-        metadata.padded_seq_length, metadata.tile_numel, num_kv_tiles, sparsity=sparsity
-    )
+    top_k = vsa_topk_from_sparsity(metadata.padded_seq_length, metadata.tile_numel, num_kv_tiles, sparsity=sparsity)
     q = tile_vsa_sequence(
         torch.randn(batch, heads, metadata.total_seq_length, head_dim, device=device, dtype=dtype),
         metadata,

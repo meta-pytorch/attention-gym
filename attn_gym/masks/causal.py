@@ -57,9 +57,7 @@ def create_causal_block_mask_fast(
         has_partial = q_block_indices < num_kv_blocks
         if separate_full_blocks:
             min_q_indices = q_block_indices * q_block_size
-            max_kv_indices = torch.clamp(
-                (q_block_indices + 1) * kv_block_size - 1, max=kv_seq_len - 1
-            )
+            max_kv_indices = torch.clamp((q_block_indices + 1) * kv_block_size - 1, max=kv_seq_len - 1)
             is_diagonal_full = has_partial & (min_q_indices >= max_kv_indices)
             full_counts = torch.where(is_diagonal_full, num_full_per_row + 1, num_full_per_row)
             partial_counts = torch.where(is_diagonal_full, 0, has_partial.int())
@@ -72,37 +70,25 @@ def create_causal_block_mask_fast(
         visible_keys = (first_q + q_block_size).clamp(max=min(q_seq_len, kv_seq_len))
         total_counts = ((visible_keys + kv_block_size - 1) // kv_block_size).int()
         if separate_full_blocks:
-            full_counts = torch.where(
-                first_q + 1 >= kv_seq_len, num_kv_blocks, (first_q + 1) // kv_block_size
-            ).int()
+            full_counts = torch.where(first_q + 1 >= kv_seq_len, num_kv_blocks, (first_q + 1) // kv_block_size).int()
             partial_counts = total_counts - full_counts
 
     if separate_full_blocks:
         full_kv_num_blocks = (
-            full_counts.view(1, 1, num_q_blocks)
-            .expand(batch_size, num_heads, num_q_blocks)
-            .contiguous()
+            full_counts.view(1, 1, num_q_blocks).expand(batch_size, num_heads, num_q_blocks).contiguous()
         )
-        kv_num_blocks = (
-            partial_counts.view(1, 1, num_q_blocks)
-            .expand(batch_size, num_heads, num_q_blocks)
-            .contiguous()
-        )
+        kv_num_blocks = partial_counts.view(1, 1, num_q_blocks).expand(batch_size, num_heads, num_q_blocks).contiguous()
 
         full_mask = kv_block_indices.unsqueeze(0) < full_counts.unsqueeze(1)
         full_kv_indices = (
-            torch.where(
-                full_mask, kv_block_indices.unsqueeze(0), torch.zeros_like(kv_block_indices)
-            )
+            torch.where(full_mask, kv_block_indices.unsqueeze(0), torch.zeros_like(kv_block_indices))
             .view(1, 1, num_q_blocks, num_kv_blocks)
             .expand(batch_size, num_heads, num_q_blocks, num_kv_blocks)
             .contiguous()
         )
 
         if q_block_size == kv_block_size:
-            partial_indices = torch.where(
-                partial_counts > 0, q_block_indices, torch.zeros_like(q_block_indices)
-            )
+            partial_indices = torch.where(partial_counts > 0, q_block_indices, torch.zeros_like(q_block_indices))
             kv_indices = torch.zeros(
                 (batch_size, num_heads, num_q_blocks, num_kv_blocks),
                 dtype=torch.int32,
@@ -125,11 +111,7 @@ def create_causal_block_mask_fast(
         full_kv_num_blocks = None
         full_kv_indices = None
 
-        kv_num_blocks = (
-            total_counts.view(1, 1, num_q_blocks)
-            .expand(batch_size, num_heads, num_q_blocks)
-            .contiguous()
-        )
+        kv_num_blocks = total_counts.view(1, 1, num_q_blocks).expand(batch_size, num_heads, num_q_blocks).contiguous()
 
         mask = kv_block_indices.unsqueeze(0) < total_counts.unsqueeze(1)
         kv_indices = (

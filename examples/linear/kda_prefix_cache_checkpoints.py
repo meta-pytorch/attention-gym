@@ -60,9 +60,7 @@ def restore_shared_prefix(prefix: int) -> int:
     restored = prefix // CHUNK_SIZE * CHUNK_SIZE  # The last chunk boundary of the shared prefix.
     prompt_a = make_prompt(seed=1, tokens=TOKENS)
     suffix_b = make_prompt(seed=2, tokens=TOKENS - prefix)
-    prompt_b = tuple(
-        torch.cat((a[:, :prefix], b), dim=1) for a, b in zip(prompt_a, suffix_b, strict=True)
-    )
+    prompt_b = tuple(torch.cat((a[:, :prefix], b), dim=1) for a, b in zip(prompt_a, suffix_b, strict=True))
 
     slots = SLOT_REFERENCE + 1
     state_cache = torch.zeros(slots, HEADS, HEAD_DIM, HEAD_DIM, device="cuda")
@@ -135,9 +133,7 @@ def main() -> None:
 
     boundary = restore_shared_prefix(args.prefix)
     print("suffix output, state, and replay tail match a full prefill bitwise")
-    print(
-        f"state restored at token {boundary}; request B prefills only {TOKENS - args.prefix} tokens"
-    )
+    print(f"state restored at token {boundary}; request B prefills only {TOKENS - args.prefix} tokens")
 
 
 if __name__ == "__main__":

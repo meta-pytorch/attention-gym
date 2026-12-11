@@ -23,7 +23,4 @@ def token_major(tensor: cute.Tensor) -> cute.Tensor:
 def make_ragged_tmas(op, tensors, box, slots, keys, first_index=0):
     """``RaggedTma``s of packed token/head/channel tensors, ragged tensors ``first_index``,
     ``first_index + 1``, ... of the slot buffer ``slots``."""
-    return tuple(
-        make_ragged_tma(op, token_major(t), box, slots, i, keys)
-        for i, t in enumerate(tensors, first_index)
-    )
+    return tuple(make_ragged_tma(op, token_major(t), box, slots, i, keys) for i, t in enumerate(tensors, first_index))

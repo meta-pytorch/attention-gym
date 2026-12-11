@@ -26,9 +26,7 @@ def _plain_gate_backend():
     try:
         return importlib.import_module("attn_gym.linear._delta_rule.triton.plain_gate")
     except ImportError as error:
-        raise ImportError(
-            "fused delta-rule gate scans require CUDA with Triton support"
-        ) from error
+        raise ImportError("fused delta-rule gate scans require CUDA with Triton support") from error
 
 
 def _plain_gate_scan_cuda(*args):

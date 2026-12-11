@@ -464,9 +464,7 @@ def _persistent_sequence_workers(
 ) -> int:
     """Return the sequence-head workers for the selected recurrence schedule."""
     num_sequences = metadata.cu_seqlens.shape[0] - 1
-    workers = GridScheduler(metadata, ctas_per_sm=1).resolve_sequences(
-        schedule, heads * value_tiles, device
-    )
+    workers = GridScheduler(metadata, ctas_per_sm=1).resolve_sequences(schedule, heads * value_tiles, device)
     if workers is None:
         return 0
     # Longer capacity-average recurrences favor the fully warp-specialized grid;
@@ -517,16 +515,11 @@ def _delta_h_launch(
     # warp-specialization pass cannot commit the descriptor stores in this loop.
     # SM120 also uses ordinary pipelining because this schedule is SM100-specific.
     use_16bit_config = k.element_size() == 2
-    use_warp_specialization = (
-        use_16bit_config and key_dim == value_dim == 128 and device_runs_sm100_kernels(k.device)
-    )
+    use_warp_specialization = use_16bit_config and key_dim == value_dim == 128 and device_runs_sm100_kernels(k.device)
     # Two D64 value tiles improve occupancy for recurrent sequences, but duplicate setup and
     # descriptor traffic when nearly every packed sequence contains only one or two chunks.
     short_scalar_sequences = (
-        scalar_gate
-        and key_dim == value_dim == 64
-        and cu_seqlens is not None
-        and capacity <= 2 * state_batch
+        scalar_gate and key_dim == value_dim == 64 and cu_seqlens is not None and capacity <= 2 * state_batch
     )
     use_small_value_tile = not use_16bit_config or (
         scalar_gate and key_dim == value_dim == 64 and not short_scalar_sequences
@@ -660,9 +653,7 @@ def _delta_h_with_state_cuda(
     fastmath: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     state_batch = k.shape[0] if cu_seqlens is None else cu_seqlens.shape[0] - 1
-    final_state = torch.empty(
-        state_batch, k.shape[2], u.shape[-1], k.shape[3], dtype=torch.float32, device=k.device
-    )
+    final_state = torch.empty(state_batch, k.shape[2], u.shape[-1], k.shape[3], dtype=torch.float32, device=k.device)
     h, v_new = _delta_h_launch(
         k,
         w,
@@ -709,9 +700,7 @@ def _delta_h_paged_cuda(
         capacity,
         state_cache,
         fastmath=fastmath,
-        state_checkpoints=state_checkpoints_from_op_args(
-            checkpoint_states, checkpoint_positions, checkpoint_slots
-        ),
+        state_checkpoints=state_checkpoints_from_op_args(checkpoint_states, checkpoint_positions, checkpoint_slots),
     )
 
 
@@ -791,9 +780,7 @@ def _run_chunk_recurrence(
         chunk_offsets = metadata.chunk_offsets
         chunks = metadata.capacity
     if tokens % chunk_size and metadata is None:
-        raise ValueError(
-            f"the inter-chunk state recurrence requires complete chunks, got T={tokens}"
-        )
+        raise ValueError(f"the inter-chunk state recurrence requires complete chunks, got T={tokens}")
     scalar_gdn_shape = gk.ndim == 3 and (key_dim, value_dim) in (
         (64, 64),
         (128, 128),
@@ -809,9 +796,7 @@ def _run_chunk_recurrence(
     if not k.is_cuda:
         raise ValueError("the inter-chunk state recurrence requires CUDA tensors")
     if k.dtype not in (torch.bfloat16, torch.float16, torch.float32):
-        raise TypeError(
-            "the inter-chunk state recurrence requires bfloat16, float16, or float32 inputs"
-        )
+        raise TypeError("the inter-chunk state recurrence requires bfloat16, float16, or float32 inputs")
     if not (k.dtype == w.dtype == u.dtype):
         raise TypeError("the inter-chunk state recurrence requires matching k, w, and u dtypes")
     if w.shape != k.shape or gk.shape not in (k.shape, k.shape[:3]):
@@ -829,10 +814,7 @@ def _run_chunk_recurrence(
         raise ValueError("state_checkpoints requires paged state_indices")
     elif initial_state is not None:
         if initial_state.shape != expected_state_shape:
-            raise ValueError(
-                f"initial_state must have shape {expected_state_shape}, "
-                f"got {tuple(initial_state.shape)}"
-            )
+            raise ValueError(f"initial_state must have shape {expected_state_shape}, got {tuple(initial_state.shape)}")
         if initial_state.stride(-1) != 1 or any(stride < 0 for stride in initial_state.stride()):
             raise TypeError("initial_state requires a contiguous key mode")
 
@@ -851,8 +833,7 @@ def _run_chunk_recurrence(
 
     if not all(can_use_tensor_descriptor(t) for t in (k, w, u)):
         raise ValueError(
-            "the inter-chunk state recurrence requires 16-byte-aligned, "
-            "last-dimension-contiguous k, w, and u"
+            "the inter-chunk state recurrence requires 16-byte-aligned, last-dimension-contiguous k, w, and u"
         )
 
     if isinstance(initial_state, PagedState):

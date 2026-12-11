@@ -55,9 +55,7 @@ def naive_recurrent_kda(
         final_state = (
             initial_state.to(compute_dtype).clone()
             if initial_state is not None
-            else torch.zeros(
-                num_documents, h, v.shape[-1], k_dim, dtype=compute_dtype, device=q.device
-            )
+            else torch.zeros(num_documents, h, v.shape[-1], k_dim, dtype=compute_dtype, device=q.device)
         )
         for doc, (bos, eos) in enumerate(pairwise(offsets)):
             if bos == eos:
@@ -175,18 +173,14 @@ def _naive_chunk_kda_from_cumulative(
         raise ValueError(f"beta must have shape {(batch, tokens, heads)}, got {beta.shape}")
     expected_state = (batch, heads, v.shape[-1], key_dim)
     if initial_state is not None and initial_state.shape != expected_state:
-        raise ValueError(
-            f"initial_state must have shape {expected_state}, got {initial_state.shape}"
-        )
+        raise ValueError(f"initial_state must have shape {expected_state}, got {initial_state.shape}")
     if not isinstance(chunk_size, int) or isinstance(chunk_size, bool) or chunk_size < 1:
         raise ValueError(f"chunk_size must be a positive int, got {chunk_size!r}")
 
     output_dtype = q.dtype
     compute_dtype = torch.promote_types(q.dtype, torch.float32)
     scale = key_dim**-0.5 if scale is None else scale
-    q, k, v, cumulative_g = (
-        tensor.transpose(1, 2).to(compute_dtype) for tensor in (q, k, v, cumulative_g)
-    )
+    q, k, v, cumulative_g = (tensor.transpose(1, 2).to(compute_dtype) for tensor in (q, k, v, cumulative_g))
     beta = beta.transpose(1, 2).to(compute_dtype)
     pad = (-tokens) % chunk_size
     if pad:
@@ -203,9 +197,7 @@ def _naive_chunk_kda_from_cumulative(
 
     q, k, v, cumulative_g = map(split_chunks, (q, k, v, cumulative_g))
     beta = beta.reshape(batch, heads, chunks, chunk_size)
-    strict_upper = torch.triu(
-        torch.ones(chunk_size, chunk_size, dtype=torch.bool, device=q.device), 1
-    )
+    strict_upper = torch.triu(torch.ones(chunk_size, chunk_size, dtype=torch.bool, device=q.device), 1)
     eye = torch.eye(chunk_size, dtype=compute_dtype, device=q.device)
     value_dim = v.shape[-1]
     state = (
@@ -238,9 +230,7 @@ def _naive_chunk_kda_from_cumulative(
 
     output = torch.stack(outputs, dim=2).reshape(batch, heads, length, value_dim)
     output = output[:, :, :tokens].transpose(1, 2).to(output_dtype)
-    final_state = (
-        state.transpose(-1, -2).contiguous().to(output_dtype) if output_final_state else None
-    )
+    final_state = state.transpose(-1, -2).contiguous().to(output_dtype) if output_final_state else None
     return output, final_state
 
 
@@ -340,9 +330,7 @@ def chunk_cumsum_ref(
         spans = [x[:, bos:eos] for bos, eos in pairwise(offs)]
 
     chunks = [c for span in spans for c in span.split(chunk_size, dim=1)]
-    out = torch.cat(
-        [c.flip(1).cumsum(1).flip(1) if reverse else c.cumsum(1) for c in chunks], dim=1
-    )
+    out = torch.cat([c.flip(1).cumsum(1).flip(1) if reverse else c.cumsum(1) for c in chunks], dim=1)
     return out * scale if scale is not None else out
 
 

@@ -135,9 +135,7 @@ def replay_paged_chunk_forward(
         )
         # A gather, not advanced indexing: it traces with fake CUDA tensors (#890).
         token_indices = active_counts.to(torch.int64).reshape(-1, 1, 1, 1)
-        return output.gather(1, token_indices.expand(-1, 1, output.shape[2], output.shape[3])).to(
-            q.dtype
-        )
+        return output.gather(1, token_indices.expand(-1, 1, output.shape[2], output.shape[3])).to(q.dtype)
 
     if cu_seqlens is None:
         cu_seqlens = dense_cu_seqlens(q.shape[0], q.shape[1], q.device)

@@ -32,9 +32,7 @@ def _metadata(lengths: list[int]):
     return prepare_ragged_chunk_metadata(offsets, sum(lengths), 64)
 
 
-def _inputs(
-    tokens: int, dtype: torch.dtype = torch.bfloat16, heads: int = 1
-) -> tuple[torch.Tensor, ...]:
+def _inputs(tokens: int, dtype: torch.dtype = torch.bfloat16, heads: int = 1) -> tuple[torch.Tensor, ...]:
     """Create deterministic standalone inputs for the intra backward stage."""
     torch.manual_seed(29)
     shape = (1, tokens, heads, 128)
@@ -200,9 +198,7 @@ def test_bwd_intra_keeps_subchunk_decays_at_gate_bound(
     inputs[6:] = tuple(torch.zeros_like(tensor) for tensor in inputs[6:])
     metadata = None if lengths is None else _metadata(lengths)
 
-    dq, dk, dg, db = chunk_kda_bwd_intra_triton(
-        *inputs, metadata, fastmath=fastmath, autotune=False
-    )
+    dq, dk, dg, db = chunk_kda_bwd_intra_triton(*inputs, metadata, fastmath=fastmath, autotune=False)
     # The FP32 reference overflows exp2 at this gate, so bound the error by the FP64 scale.
     expected = bwd_intra_reference(
         *(tensor.double() for tensor in inputs[:6]),
@@ -211,9 +207,7 @@ def test_bwd_intra_keeps_subchunk_decays_at_gate_bound(
     )
     # dq/dk round to the source dtype; dbeta and dg are FP32 sums of TF32 products.
     max_error_bounds = {"dq": 2**-7, "dk": 2**-7, "dbeta": 2**-16, "dg": 2**-8}
-    for (name, bound), actual, golden in zip(
-        max_error_bounds.items(), (dq, dk, db, dg), expected, strict=True
-    ):
+    for (name, bound), actual, golden in zip(max_error_bounds.items(), (dq, dk, db, dg), expected, strict=True):
         error = (actual.double() - golden).abs().max().item()
         assert error <= bound * golden.abs().max().item(), f"{name}: max error {error:.3e}"
         assert_relative_rms_within(actual, golden, name, max_eps=1.0, source_dtype=dtype)
@@ -225,9 +219,7 @@ def test_bwd_intra_keeps_subchunk_decays_at_gate_bound(
     [(1.0, 1.0), (2.0**58, 1.0), (1.0, 2.0**-60)],
     ids=["unit", "large-k", "small-dA"],
 )
-def test_bwd_intra_keeps_earlier_subchunk_pair_at_gate_bound(
-    k_value: float, dAqk_value: float, fastmath: bool
-) -> None:
+def test_bwd_intra_keeps_earlier_subchunk_pair_at_gate_bound(k_value: float, dAqk_value: float, fastmath: bool) -> None:
     """One query/key pair 7 tokens apart across a subchunk boundary, at the gate bound.
 
     Its decay is 2^-59.7. Rebasing earlier keys below the query subchunk's first row (at its
@@ -280,11 +272,7 @@ def test_ragged_bwd_intra_matches_sequence_local_launches(lengths):
 @pytest.mark.parametrize("metadata", [None, "ragged"], ids=["dense", "ragged"])
 def test_bwd_intra_accepts_zero_tokens(metadata):
     inputs = _inputs(0)
-    outputs = (
-        chunk_kda_bwd_intra_triton(*inputs, None, autotune=False)
-        if metadata is None
-        else _run(inputs, [0, 0])
-    )
+    outputs = chunk_kda_bwd_intra_triton(*inputs, None, autotune=False) if metadata is None else _run(inputs, [0, 0])
     dq, dk, dg, db = outputs
 
     assert dq.shape == dk.shape == dg.shape == (1, 0, 1, 128)
@@ -332,9 +320,7 @@ def test_triton_bwd_intra_reuses_compile_across_lengths(triton_compiles, ragged:
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("lengths", [None, [65, 0, 21, 170]], ids=["dense", "ragged"])
-def test_bwd_intra_packed_qkv_views_match_compact(
-    dtype: torch.dtype, lengths: list[int] | None
-) -> None:
+def test_bwd_intra_packed_qkv_views_match_compact(dtype: torch.dtype, lengths: list[int] | None) -> None:
     """Q and K as unbound views of a packed QKV projection (the training layout) match their
     compact copies exactly; only the addressing differs."""
     views, metadata = _qkv_view_inputs(dtype, lengths)

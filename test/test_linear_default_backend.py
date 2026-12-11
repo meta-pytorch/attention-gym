@@ -69,9 +69,7 @@ def dispatched(monkeypatch):
     return calls
 
 
-def _simulate_capability(
-    monkeypatch, capability: tuple[int, int], *, cutedsl_targets_rubin: bool = True
-) -> None:
+def _simulate_capability(monkeypatch, capability: tuple[int, int], *, cutedsl_targets_rubin: bool = True) -> None:
     """Simulate GPU and compiler support at the selector. Patching torch.cuda directly would
     also change the capability seen by Dynamo's process-wide trace rules."""
     monkeypatch.setattr(arch, "cutedsl_targets_rubin", lambda: cutedsl_targets_rubin)
@@ -122,16 +120,12 @@ def _checkpoints(requested: bool):
     return sentinel_state_checkpoints([0], (2, 128, 128)) if requested else None
 
 
-def _run_paged_kda(
-    prefix=0, replay=False, dtype=torch.bfloat16, kernel_options=None, checkpoints=False
-):
+def _run_paged_kda(prefix=0, replay=False, dtype=torch.bfloat16, kernel_options=None, checkpoints=False):
     _storage, pool, indices = _pool(prefix)
     replay_state = None
     if replay:
         layout = ReplayState.slot_layout(2, 128)
-        replay_state = ReplayState(
-            *(torch.zeros((3, *shape), dtype=dt, device="cuda") for shape, dt in layout)
-        )
+        replay_state = ReplayState(*(torch.zeros((3, *shape), dtype=dt, device="cuda") for shape, dt in layout))
     with torch.no_grad():
         paged_chunk_kda(
             *_kda_inputs(dtype),
@@ -173,9 +167,7 @@ SERVED = {
     "paged_chunk_kda misaligned pool": lambda: _run_paged_kda(prefix=1),
     "paged_chunk_gdn misaligned pool": lambda: _run_paged_gdn(prefix=1),
     "paged_chunk_kda state_checkpoints": lambda: _run_paged_kda(checkpoints=True),
-    "paged_chunk_kda replay_state state_checkpoints": lambda: _run_paged_kda(
-        replay=True, checkpoints=True
-    ),
+    "paged_chunk_kda replay_state state_checkpoints": lambda: _run_paged_kda(replay=True, checkpoints=True),
     "paged_chunk_gdn state_checkpoints": lambda: _run_paged_gdn(checkpoints=True),
 }
 
@@ -206,9 +198,7 @@ def test_default_runs_fused_without_cutedsl(monkeypatch, dispatched, case):
 
 
 @pytest.mark.parametrize("case", SERVED)
-def test_default_runs_fused_on_rubin_without_a_cutedsl_that_targets_it(
-    monkeypatch, dispatched, case
-):
+def test_default_runs_fused_on_rubin_without_a_cutedsl_that_targets_it(monkeypatch, dispatched, case):
     """SM107 needs CuTeDSL 4.8+ (``runs_sm100_kernels``); with an older one it stays on fused."""
     _simulate_capability(monkeypatch, (10, 7), cutedsl_targets_rubin=False)
     monkeypatch.setattr(validation, "_CUTEDSL_INSTALLED", True)
@@ -266,17 +256,13 @@ def _two_sequences():
 
 
 @needs_warpdrive
-@pytest.mark.parametrize(
-    "name", ["kda bf16", "kda fp16", "kda fastmath=False", "gdn bf16", "gdn fp16"]
-)
+@pytest.mark.parametrize("name", ["kda bf16", "kda fp16", "kda fastmath=False", "gdn bf16", "gdn fp16"])
 def test_default_reproduces_the_selected_backend(name):
     """The default matches explicit warpdrive for outputs, final state and every gradient."""
     family, variant = name.split(" ")
     dtype = torch.float16 if variant == "fp16" else torch.bfloat16
     kwargs = {"fastmath": False} if variant == "fastmath=False" else {}
-    op, inputs = (
-        (chunk_kda, _kda_inputs(dtype)) if family == "kda" else (chunk_gdn, _gdn_inputs(dtype))
-    )
+    op, inputs = (chunk_kda, _kda_inputs(dtype)) if family == "kda" else (chunk_gdn, _gdn_inputs(dtype))
     initial_state = torch.randn(2, 2, 128, 128, device="cuda") * 0.01
     default, selected = (
         _train(
@@ -337,9 +323,7 @@ def _run_paged(family, backend, *, compiled=False, route="aligned", checkpoint_a
     if checkpoint_at is not None:
         extra["state_checkpoints"] = sentinel_state_checkpoints([checkpoint_at], (2, 128, 128))
     options = {"autotune": False} if backend == "auto" else {"backend": backend, "autotune": False}
-    op = functools.partial(
-        paged_chunk_kda if family == "kda" else paged_chunk_gdn, kernel_options=options
-    )
+    op = functools.partial(paged_chunk_kda if family == "kda" else paged_chunk_gdn, kernel_options=options)
     if compiled:
         op = torch.compile(op, fullgraph=True)
     with torch.no_grad():
@@ -407,7 +391,5 @@ def test_compiled_default_runs_warpdrive():
     cu_seqlens = _two_sequences()
     compiled = torch.compile(chunk_kda, fullgraph=True)
     actual, _ = compiled(*inputs, cu_seqlens=cu_seqlens)
-    expected, _ = chunk_kda(
-        *inputs, cu_seqlens=cu_seqlens, kernel_options={"backend": "warpdrive"}
-    )
+    expected, _ = chunk_kda(*inputs, cu_seqlens=cu_seqlens, kernel_options={"backend": "warpdrive"})
     assert torch.equal(actual, expected)

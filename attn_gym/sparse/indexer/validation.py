@@ -18,11 +18,7 @@ def unpack_block_scales(
 ) -> tuple[Tensor | None, Tensor | None]:
     if scales is None:
         return None, None
-    if not (
-        isinstance(scales, tuple)
-        and len(scales) == 2
-        and all(isinstance(s, Tensor) for s in scales)
-    ):
+    if not (isinstance(scales, tuple) and len(scales) == 2 and all(isinstance(s, Tensor) for s in scales)):
         raise TypeError("scales must be a (q_scale, k_scale) tuple of tensors.")
     return scales
 
@@ -55,8 +51,7 @@ def validate_precision(
         raise ValueError("q_scale and k_scale are only supported for MXFP8 E4M3FN Q/K.")
     if batch_invariant:
         raise ValueError(
-            "Fused MXFP8 scoring requires batch_invariant=False; use FP16/BF16 inputs "
-            "for batch-invariant indexing."
+            "Fused MXFP8 scoring requires batch_invariant=False; use FP16/BF16 inputs for batch-invariant indexing."
         )
     if weights.dtype not in (torch.bfloat16, torch.float32):
         raise TypeError("MXFP8 Q/K require BF16 or FP32 weights.")

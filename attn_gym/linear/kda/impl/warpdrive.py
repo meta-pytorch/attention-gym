@@ -76,11 +76,7 @@ class ChunkKdaWarpdrive(torch.autograd.Function):
         ctx.scale, ctx.fastmath = scale, fastmath
         ctx.batch_invariant = batch_invariant
         entry_states = entry_rows = None
-        if (
-            exact_recompute
-            and differentiated
-            and not (split_forward or split_backward or batch_invariant)
-        ):
+        if exact_recompute and differentiated and not (split_forward or split_backward or batch_invariant):
             entry_rows = entry_state_rows(gate, value, cu_seqlens)
         if entry_rows is not None:
             output, final_state, entry_states = chunk_warpdrive_packed_fwd_entry_states_op(
@@ -230,9 +226,7 @@ def entry_state_rows(gate: torch.Tensor, value: torch.Tensor, cu_seqlens: torch.
     num_seqs, heads = cu_seqlens.shape[0] - 1, gate.shape[2]
     if torch.compiler.is_compiling():
         return driver.entry_state_rows_bound(num_seqs, heads, gate.device)
-    pieces = driver.entry_state_pieces(
-        gate.shape[1], num_seqs, heads, value.shape[-1], gate.device
-    )
+    pieces = driver.entry_state_pieces(gate.shape[1], num_seqs, heads, value.shape[-1], gate.device)
     return num_seqs * pieces if pieces else None
 
 

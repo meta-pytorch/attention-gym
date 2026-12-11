@@ -90,9 +90,7 @@ def test_spec_step_decodes_the_host_loop(tiny_target, tiny_drafter_dir):  # noqa
         pos = torch.tensor([pos], device="cuda")
         return target_forward(weights, block, pos, cache, TINY_VISITS, True, FAST)
 
-    expected = speculative_generate(
-        weights, drafter(), prompt, max_new, visits=TINY_VISITS, verify=verify
-    )
+    expected = speculative_generate(weights, drafter(), prompt, max_new, visits=TINY_VISITS, verify=verify)
     eager = device_decode(weights, prompt, drafter(), max_len, tokens, max_new, graph=False)
     graph = device_decode(weights, prompt, drafter(), max_len, tokens, max_new, graph=True)
     assert eager[:2] == (expected.tokens, expected.accepted)

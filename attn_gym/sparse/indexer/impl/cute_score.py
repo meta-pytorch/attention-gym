@@ -187,18 +187,14 @@ class IndexerScoreKernel(IndexerScoreKernelBase):
         batch_pair = global_pair % pairs_per_batch
         query0 = batch_pair * 2
         if cutlass.const_expr(params.candidate_bounds is not None):
-            first_tile, tile_end, intervals = self.pair_tiles(
-                params.candidate_bounds, query0, num_queries
-            )
+            first_tile, tile_end, intervals = self.pair_tiles(params.candidate_bounds, query0, num_queries)
         else:
             query_last = query0 + 1 if query0 + 1 < num_queries else query0
             first_tile = self.upcast_offset(0)
             tile_end = self.upcast_offset(
                 cute.ceil_div(self.visible_candidates(query_last), self.tile_candidates)
                 if self.causal
-                else cute.ceil_div(
-                    self.upcast_offset(params.scores.shape[2]), self.tile_candidates
-                )
+                else cute.ceil_div(self.upcast_offset(params.scores.shape[2]), self.tile_candidates)
             )
             intervals = None
         return batch, batch_pair, query0, first_tile, tile_end, intervals
@@ -214,14 +210,10 @@ class IndexerScoreKernel(IndexerScoreKernelBase):
         mma_zero = params.tiled_mma.get_slice(0)
         while work.valid:
             batch, batch_pair, _, first_tile, tile_end, _ = self.pair_work(params, work.item[0])
-            gQ = cute.local_tile(
-                params.q[None, None, batch], self.mma_tile, (0, batch_pair, 0), proj=(None, 1, 1)
-            )
+            gQ = cute.local_tile(params.q[None, None, batch], self.mma_tile, (0, batch_pair, 0), proj=(None, 1, 1))
             tQsQ, tQgQ = tma_partition_tiles(params.tma_q, params.sQ, mma_zero.partition_B(gQ))
             # All candidate tiles of this batch element: (128, D, candidate tiles).
-            gK = cute.local_tile(
-                params.k[None, None, batch], self.mma_tile, (None, 0, 0), proj=(1, None, 1)
-            )
+            gK = cute.local_tile(params.k[None, None, batch], self.mma_tile, (None, 0, 0), proj=(1, None, 1))
             tKsK, tKgK = tma_partition_tiles(params.tma_k, params.sK, mma_zero.partition_A(gK))
             q = q.views(Q=StageView(tQsQ, axis=1))
             k = k.views(K=StageView(tKsK, axis=1))
@@ -290,9 +282,7 @@ class IndexerScoreKernel(IndexerScoreKernelBase):
         me: Local,
     ):
         """Load each thread's candidate row of 2*H logits and reduce each query separately."""
-        accumulator, tmem_copy, tmem_thread, tile_candidate, logits = self.accumulator_reader(
-            params, tmem, me
-        )
+        accumulator, tmem_copy, tmem_thread, tile_candidate, logits = self.accumulator_reader(params, tmem, me)
         rW = cute.make_rmem_tensor((self.packed_heads,), Float32)
         num_queries = self.upcast_offset(params.weights.shape[1])
         num_candidates = self.upcast_offset(params.scores.shape[2])
@@ -317,9 +307,7 @@ class IndexerScoreKernel(IndexerScoreKernelBase):
                     logits,
                 )
                 acc_full.release()
-                candidate = (
-                    self.upcast_offset(candidate_tile) * self.tile_candidates + tile_candidate
-                )
+                candidate = self.upcast_offset(candidate_tile) * self.tile_candidates + tile_candidate
                 for qi in cutlass.range_constexpr(2):
                     query = query0 + qi
                     valid = query < num_queries and candidate < num_candidates
@@ -329,9 +317,7 @@ class IndexerScoreKernel(IndexerScoreKernelBase):
                     elif cutlass.const_expr(self.causal):
                         valid = valid and candidate < self.visible_candidates(query)
                     if valid:
-                        sums = self.add_weighted_relu(
-                            (Float32(0.0),) * 4, logits, rW, qi * self.heads, self.heads
-                        )
+                        sums = self.add_weighted_relu((Float32(0.0),) * 4, logits, rW, qi * self.heads, self.heads)
                         params.scores[self.upcast_offset(local_pair), qi, candidate] = (
                             (sums[0] + sums[1]) + (sums[2] + sums[3])
                         ) * params.score_scale

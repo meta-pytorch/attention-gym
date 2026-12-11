@@ -57,9 +57,7 @@ def _assert_valid_tiles_match(tinv, reference):
         got = tinv[row, :, :n, :n].double()
         name = f"tile row {row}"
         torch.testing.assert_close(got, ref, atol=atol, rtol=0, msg=name)
-        assert_relative_rms_within(
-            got, ref, name, source_dtype=tinv.dtype, max_eps=atol / torch.finfo(tinv.dtype).eps
-        )
+        assert_relative_rms_within(got, ref, name, source_dtype=tinv.dtype, max_eps=atol / torch.finfo(tinv.dtype).eps)
 
 
 @pytest.mark.parametrize(

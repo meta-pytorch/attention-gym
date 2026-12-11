@@ -151,9 +151,7 @@ def make_gather_attn_test_inputs(
         "query": randn(batch, heads, tokens, head_dim),
         "local_kv": randn(batch, kv_heads, tokens, head_dim),
         "sparse_kv": randn(batch, kv_heads, sparse_tokens, head_dim),
-        "kv_indices": torch.randint(
-            -1, sparse_tokens, (batch, tokens, topk), device=device, generator=generator
-        ),
+        "kv_indices": torch.randint(-1, sparse_tokens, (batch, tokens, topk), device=device, generator=generator),
         "attention_sink": randn(heads),
     }
     if topk > 1:
@@ -209,19 +207,13 @@ def gather_attn_oracle(
                 sparse_start, sparse_end = offsets_k[document], offsets_k[document + 1]
             window_start = max(t - sliding_window_size + 1, start)
             sparse_positions = [
-                sparse_start + index
-                for index in indices[b][t]
-                if 0 <= index < sparse_end - sparse_start
+                sparse_start + index for index in indices[b][t] if 0 <= index < sparse_end - sparse_start
             ]
-            keys = torch.cat(
-                (local_kv[b, :, window_start : t + 1], sparse_kv[b, :, sparse_positions]), dim=1
-            )
+            keys = torch.cat((local_kv[b, :, window_start : t + 1], sparse_kv[b, :, sparse_positions]), dim=1)
             values = (
                 keys
                 if local_v is local_kv and sparse_v is sparse_kv
-                else torch.cat(
-                    (local_v[b, :, window_start : t + 1], sparse_v[b, :, sparse_positions]), dim=1
-                )
+                else torch.cat((local_v[b, :, window_start : t + 1], sparse_v[b, :, sparse_positions]), dim=1)
             )
             grouped_query = query[b, :, t].reshape(kv_heads, group, head_dim)
             logits = torch.einsum("kgd,knd->kgn", grouped_query, keys) * scale
@@ -262,9 +254,7 @@ def assert_matches_low_precision_eager(
     assert torch.isfinite(actual).all()
     if actual.numel() == 0:
         return
-    accumulation_eps = (
-        sum(math.sqrt(size) for size in reduction_sizes) * torch.finfo(torch.float32).eps
-    )
+    accumulation_eps = sum(math.sqrt(size) for size in reduction_sizes) * torch.finfo(torch.float32).eps
     output_eps = torch.finfo(output_dtype or actual.dtype).eps
     internal_eps = quantized_intermediates * torch.finfo(intermediate_dtype or actual.dtype).eps
     mean_eps = accumulation_eps + output_eps + internal_eps
@@ -275,12 +265,8 @@ def assert_matches_low_precision_eager(
 
     error = magnitudes(actual.double() - high_precision_expected)
     eager_error = magnitudes(low_precision_expected.double() - high_precision_expected)
-    budget = eager_error + magnitudes(high_precision_expected) * error.new_tensor(
-        [mean_eps, mean_eps, max_eps]
-    )
-    assert (error <= budget).all(), (
-        f"mean/RMS/max errors {error.tolist()} exceed {budget.tolist()}"
-    )
+    budget = eager_error + magnitudes(high_precision_expected) * error.new_tensor([mean_eps, mean_eps, max_eps])
+    assert (error <= budget).all(), f"mean/RMS/max errors {error.tolist()} exceed {budget.tolist()}"
 
 
 def assert_gather_training_close(
@@ -311,9 +297,7 @@ def assert_gather_training_close(
     # (-exp(sink - lse) * delta, summed per head) allows these internal roundings, but
     # not low-precision products or reductions. The row-reduction regression isolates
     # arithmetic precision from these legitimate saved-state quantization boundaries.
-    for value, low_ref, high_ref, sizes, extra in zip(
-        actual, low, high, reductions, (0, 0, 0, 0, 2), strict=True
-    ):
+    for value, low_ref, high_ref, sizes, extra in zip(actual, low, high, reductions, (0, 0, 0, 0, 2), strict=True):
         assert_matches_low_precision_eager(
             value,
             low_ref,

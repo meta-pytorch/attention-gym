@@ -182,13 +182,9 @@ class PersistentTileSchedulerParams:
                 cluster_count_major = cluster_count_n
                 cluster_count_minor = cluster_count_m
 
-            self.cluster_shape_major_fdd = cute.fast_divmod_create_divisor(
-                cluster_count_major, loc=loc, ip=ip
-            )
+            self.cluster_shape_major_fdd = cute.fast_divmod_create_divisor(cluster_count_major, loc=loc, ip=ip)
 
-            self.cluster_shape_minor_fdd = cute.fast_divmod_create_divisor(
-                cluster_count_minor, loc=loc, ip=ip
-            )
+            self.cluster_shape_minor_fdd = cute.fast_divmod_create_divisor(cluster_count_minor, loc=loc, ip=ip)
         else:
             self.cluster_shape_major_fdd = None
             self.cluster_shape_minor_fdd = None
@@ -221,9 +217,7 @@ class PersistentTileSchedulerParams:
                 fastdivmod_indices.append(i)
 
         values += fastdivmod_values
-        self._values_pos.append(
-            len(fastdivmod_indices)
-        )  # Store count of FastDivmod objects, not values
+        self._values_pos.append(len(fastdivmod_indices))  # Store count of FastDivmod objects, not values
         self._fastdivmod_indices = fastdivmod_indices
 
         return values
@@ -298,12 +292,8 @@ class StaticPersistentTileScheduler:
 
     def __new_from_mlir_values__(self, values: list[ir.Value]) -> "StaticPersistentTileScheduler":
         assert len(values) >= 6
-        new_num_persistent_clusters = new_from_mlir_values(
-            self.num_persistent_clusters, [values[0]]
-        )
-        new_current_work_linear_idx = new_from_mlir_values(
-            self._current_work_linear_idx, [values[1]]
-        )
+        new_num_persistent_clusters = new_from_mlir_values(self.num_persistent_clusters, [values[0]])
+        new_current_work_linear_idx = new_from_mlir_values(self._current_work_linear_idx, [values[1]])
         new_cta_id_in_cluster = new_from_mlir_values(self.cta_id_in_cluster, values[2:5])
         new_num_tiles_executed = new_from_mlir_values(self._num_tiles_executed, [values[5]])
 
@@ -362,14 +352,10 @@ class StaticPersistentTileScheduler:
     ) -> WorkTileInfo:
         """Return the current tile coordinate and validity for this CTA in the cluster."""
 
-        is_valid = current_work_linear_idx < cute.size(
-            self.params.problem_layout_ncluster_mnl, loc=loc, ip=ip
-        )
+        is_valid = current_work_linear_idx < cute.size(self.params.problem_layout_ncluster_mnl, loc=loc, ip=ip)
 
         if self.params.swizzle_size == 1:
-            cur_cluster_coord = self._get_cluster_work_idx_with_fastdivmod(
-                current_work_linear_idx, loc=loc, ip=ip
-            )
+            cur_cluster_coord = self._get_cluster_work_idx_with_fastdivmod(current_work_linear_idx, loc=loc, ip=ip)
         else:
             # FastDivmod cannot decode a swizzled layout.
             cur_cluster_coord = self.params.problem_layout_ncluster_mnl.get_flat_coord(
@@ -402,9 +388,7 @@ class StaticPersistentTileScheduler:
 
         # The layout counts M clusters, N clusters, and batches.
         # Decode in order of increasing stride: major, minor, batch.
-        cluster_minor_batch, cluster_major = divmod(
-            current_work_linear_idx, self.params.cluster_shape_major_fdd
-        )
+        cluster_minor_batch, cluster_major = divmod(current_work_linear_idx, self.params.cluster_shape_major_fdd)
 
         batch_l, cluster_minor = divmod(cluster_minor_batch, self.params.cluster_shape_minor_fdd)
 

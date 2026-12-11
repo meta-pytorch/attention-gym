@@ -206,9 +206,7 @@ def test_write_ranges_encodes_thread_dur_for_disjoint_and_nested_slices(tmp_path
         tmp_path / "thread_time.pftrace",
         ranges,
         thread_dur=lambda r: (
-            1
-            if "." in r.name
-            else (None if r.name in {"outer", "zero", "cross_b"} else r.duration_ns)
+            1 if "." in r.name else (None if r.name in {"outer", "zero", "cross_b"} else r.duration_ns)
         ),
     )
     slices = {item.name: item for item in read_slices(path)}
@@ -242,9 +240,7 @@ def test_write_ranges_encodes_thread_dur_for_disjoint_and_nested_slices(tmp_path
     p = meta.process("cta0", "CTA 0")
     timed = meta.track(p, "w0", "cg0", rank=0, description="compute role")
     untimed = meta.track(p, "w1", "gate_load", rank=1, description="loader role")
-    cnt = meta.track(
-        p, "c0", "ring q", rank=10, counter=True, description="slots", unit_name="slots"
-    )
+    cnt = meta.track(p, "c0", "ring q", rank=10, counter=True, description="slots", unit_name="slots")
     meta.slice(timed, 0, 100, "q.wait", thread_dur_ns=1)
     meta.slice(untimed, 0, 100, "prod gate")
     meta.counter(cnt, 0, 1)
@@ -279,9 +275,7 @@ def test_write_ranges_encodes_thread_dur_for_disjoint_and_nested_slices(tmp_path
     begin_names = [
         p.track_event.name
         for p in chain_trace.packet
-        if p.HasField("track_event")
-        and p.track_event.type == TrackEvent.TYPE_SLICE_BEGIN
-        and p.timestamp == 0
+        if p.HasField("track_event") and p.track_event.type == TrackEvent.TYPE_SLICE_BEGIN and p.timestamp == 0
     ]
     assert begin_names == ["parent", "bridge", "child", "hop1", "hop2"]
     # Multi-lane timed thread: merge-group lanes keep description & display name without
@@ -302,9 +296,7 @@ def test_write_ranges_encodes_thread_dur_for_disjoint_and_nested_slices(tmp_path
     assert len(ml_lanes) == 2 and all(not d.HasField("thread") for d in ml_lanes)
     assert all(d.name == "worker" and d.description == "worker help" for d in ml_lanes)
     inst_pkt = next(
-        p
-        for p in ml_trace.packet
-        if p.HasField("track_event") and p.track_event.type == TrackEvent.TYPE_INSTANT
+        p for p in ml_trace.packet if p.HasField("track_event") and p.track_event.type == TrackEvent.TYPE_INSTANT
     )
     assert inst_pkt.track_event.track_uuid == ml_lanes[0].uuid
 
@@ -412,11 +404,7 @@ def test_join_uses_the_waits_traced_inside_a_region():
 
 
 def test_join_treats_compact_ranges_as_one_recorder_per_role():
-    ranges = [
-        span(name, 100 * i + offset, 40)
-        for i in range(3)
-        for name, offset in [("prod", 0), ("cons", 50)]
-    ]
+    ranges = [span(name, 100 * i + offset, 40) for i in range(3) for name, offset in [("prod", 0), ("cons", 50)]]
     measured = join(ranges, warp_plan().schedule(iterations=3))
     assert [(r.name, r.iteration, r.sample_count) for r in measured.regions][:2] == [
         ("prod", 0, 1),
@@ -435,9 +423,7 @@ def test_recording_kernels_key_only_the_profilers_device_code():
     The compile key follows imports, but decoding, analysis, and plans do not affect codegen.
     """
     closure = module_closure(PROFILER.parent / "tracing.py")
-    assert {
-        path.relative_to(PROFILER).as_posix() for path in closure if path.is_relative_to(PROFILER)
-    } == {"ops.py"}
+    assert {path.relative_to(PROFILER).as_posix() for path in closure if path.is_relative_to(PROFILER)} == {"ops.py"}
 
 
 def test_package_imports_of_device_code_key_no_host_code(tmp_path):
@@ -448,6 +434,7 @@ def test_package_imports_of_device_code_key_no_host_code(tmp_path):
     kernel = tmp_path / "kernel.py"
     kernel.write_text("from attn_gym.warpdrive.profiler import compact_profile_region\n")
     closure = module_closure(kernel)
-    assert {
-        path.relative_to(PROFILER).as_posix() for path in closure if path.is_relative_to(PROFILER)
-    } == {"__init__.py", "ops.py"}
+    assert {path.relative_to(PROFILER).as_posix() for path in closure if path.is_relative_to(PROFILER)} == {
+        "__init__.py",
+        "ops.py",
+    }

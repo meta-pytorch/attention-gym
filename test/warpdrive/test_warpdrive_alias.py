@@ -137,10 +137,7 @@ def fa4():
             tO = [cute.make_tensor(tmem.ptr("O", j), params.o_layout) for j in range(Q_STAGE)]
             tOrP0 = thr_pv.make_fragment_A(cute.make_tensor(tmem.base, params.p_layout.outer))
             tOrP0 = tOrP0[None, None, None, 0]
-            tOrP = [
-                cute.make_tensor(tOrP0.iterator + tmem.cols("P", j) * 2, tOrP0.layout)
-                for j in range(Q_STAGE)
-            ]
+            tOrP = [cute.make_tensor(tOrP0.iterator + tmem.cols("P", j) * 2, tOrP0.layout) for j in range(Q_STAGE)]
             while work.valid:
                 k0 = kv.wait()
                 qh = []
@@ -224,9 +221,7 @@ def fa4():
 
         @role(warps=13, regs=48)
         @cute.jit
-        def epilogue(
-            self, params: Fa4Params, *, epi: Consumer, q_free: Producer, work: WorkCursor
-        ):
+        def epilogue(self, params: Fa4Params, *, epi: Consumer, q_free: Producer, work: WorkCursor):
             rank = self.cluster.rank()
             while work.valid:
                 epi = self.epilogue_item(params, epi, rank, work.item)
@@ -339,9 +334,7 @@ def test_strict_mode_raises_and_off_or_unannotated_opts_out(fa4):
     unannotated = fa4.QkBeforePv(annotated=False)
     _, alias = fa4.compile_quietly(unannotated)
     assert alias == []
-    assert "potential hazard" not in unannotated.checks().aliases.values(), alias_section(
-        unannotated
-    )
+    assert "potential hazard" not in unannotated.checks().aliases.values(), alias_section(unannotated)
 
     off = fa4.QkBeforePv(alias_check="off")
     _, alias = fa4.compile_quietly(off)
@@ -373,9 +366,7 @@ def test_overlapping_o_and_q_needs_the_epilogue_to_load_edge(fa4):
 
 def test_ordered_overlap_runs_correctly(fa4, requires_blackwell):
     b, h, sq, sk = 2, 3, 640, 512
-    q, k, v = (
-        torch.randn(b, s, h, 128, device="cuda", dtype=torch.bfloat16) for s in (sq, sk, sk)
-    )
+    q, k, v = (torch.randn(b, s, h, 128, device="cuda", dtype=torch.bfloat16) for s in (sq, sk, sk))
     op = fa4.PersistentOverlapOQ(ordered=True)
     fn, _ = fa4.compile_quietly(op)
     out, lse = torch.empty_like(q), torch.empty(b, h, sq, device="cuda", dtype=torch.float32)
@@ -396,7 +387,5 @@ def test_raw_tmem_access_is_unverified(fa4):
     _, alias = fa4.compile_quietly(op)
     text = alias_section(op)
     assert status(op, "P ~ S") == "unverified", text
-    assert re.search(
-        r"softmax\[0\] acquires S without annotating its accesses @ fa4_fwd\.py", text
-    )
+    assert re.search(r"softmax\[0\] acquires S without annotating its accesses @ fa4_fwd\.py", text)
     assert alias == []  # nothing positively conflicting was seen

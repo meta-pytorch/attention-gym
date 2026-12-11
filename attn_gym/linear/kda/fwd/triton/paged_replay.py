@@ -105,11 +105,7 @@ def _validate_replay_aliases(
             if other_tensor is not None and _tensors_overlap(tensor, other_tensor):
                 raise ValueError(f"replay_state {name} must not alias {other_name}")
     for other_name, other_tensor in read_only_tensors:
-        if (
-            state_cache is not None
-            and other_tensor is not None
-            and _tensors_overlap(state_cache, other_tensor)
-        ):
+        if state_cache is not None and other_tensor is not None and _tensors_overlap(state_cache, other_tensor):
             raise ValueError(f"state_cache must not alias {other_name}")
 
 
@@ -243,9 +239,7 @@ def _pack_prefill_kernel(
     input_start = tl.load(input_cu_seqlens + sequence, mask=in_bounds, other=0).to(tl.int64)
     input_length = tl.load(input_cu_seqlens + sequence + 1, mask=in_bounds, other=0) - input_start
     prefix_start = tl.load(prefix_cu_seqlens + sequence, mask=in_bounds, other=0).to(tl.int64)
-    complete_length = (
-        tl.load(prefix_cu_seqlens + sequence + 1, mask=in_bounds, other=0) - prefix_start
-    )
+    complete_length = tl.load(prefix_cu_seqlens + sequence + 1, mask=in_bounds, other=0) - prefix_start
     tail_count = tl.load(tail_counts + sequence, mask=in_bounds, other=0)
     count = tl.where(slot > 0, complete_length + tail_count - input_length, 0)
     active = in_bounds & (slot > 0) & (logical_token < complete_length + tail_count)
@@ -550,8 +544,7 @@ def _commit_state_kernel(
         # In debug builds, a positive destination requires a reachable boundary. The extra
         # slot lookup for a skipped write is used only by the assertion.
         tl.device_assert(
-            tl.load(checkpoints.checkpoint_slots + active_index, mask=active & ~publish, other=0)
-            <= 0,
+            tl.load(checkpoints.checkpoint_slots + active_index, mask=active & ~publish, other=0) <= 0,
             "invalid state checkpoint position",
         )
         target = tl.load(checkpoints.checkpoint_slots + active_index, mask=publish, other=0)
@@ -676,9 +669,7 @@ def commit_paged_chunk_replay(
     checkpoint_slots: torch.Tensor | None = None,
 ) -> None:
     """Commit completed boundaries, their optional checkpoints, and active replay counts."""
-    checkpoints = state_checkpoints_from_op_args(
-        checkpoint_states, checkpoint_positions, checkpoint_slots
-    )
+    checkpoints = state_checkpoints_from_op_args(checkpoint_states, checkpoint_positions, checkpoint_slots)
     if checkpoints is not None:
         validate_state_checkpoints_metadata(
             checkpoints,
@@ -759,9 +750,7 @@ def prepare_paged_chunk_prefill(
             or checkpoint_positions.device != q.device
             or not checkpoint_positions.is_contiguous()
         ):
-            raise ValueError(
-                "checkpoint_positions must be contiguous int32 [N] on the input device"
-            )
+            raise ValueError("checkpoint_positions must be contiguous int32 [N] on the input device")
         prefix_checkpoint_positions = torch.empty_like(checkpoint_positions)
     chunk_size = int(_CHUNK_SIZE)
     # Keep all work on grid X: CUDA grid Y is limited to 65,535. This aggregate

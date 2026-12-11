@@ -13,9 +13,7 @@ from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compa
 def compile_probe(op: WarpSpecialized) -> Callable:
     """Compile a probe taking an unused one-element int32 tensor and a runtime int32 count."""
     unused = make_fake_compact_tensor(cutlass.Int32, (1,), assumed_align=4)
-    return compile_tvm_ffi(
-        op, unused, cutlass.Int32(1), name=f"warpdrive_{type(op).__name__.lower()}"
-    )
+    return compile_tvm_ffi(op, unused, cutlass.Int32(1), name=f"warpdrive_{type(op).__name__.lower()}")
 
 
 def compile_quietly(

@@ -36,12 +36,8 @@ def test_v130_plans_match_reference(monkeypatch, scheme):
     num_sm = torch.cuda.get_device_properties().multi_processor_count
     pieces = 2 if scheme == "chain" else 0
     tiles = 2 if scheme == "prep" else 1
-    monkeypatch.setattr(
-        driver.ForwardPlan, "build", lambda *args: driver.ForwardPlan(pieces, tiles, num_sm)
-    )
-    monkeypatch.setattr(
-        driver.BackwardPlan, "build", lambda *args: driver.BackwardPlan(pieces, num_sm)
-    )
+    monkeypatch.setattr(driver.ForwardPlan, "build", lambda *args: driver.ForwardPlan(pieces, tiles, num_sm))
+    monkeypatch.setattr(driver.BackwardPlan, "build", lambda *args: driver.BackwardPlan(pieces, num_sm))
     split = scheme == "warmup"
     state = None if split else state
     dstate = None if split else dstate
@@ -115,15 +111,9 @@ def test_v130_changing_shapes_reuses_only_static_configuration():
         )
         offsets = cumulative_sequence_offsets(lengths)
         actual, _ = chunk_kda(*inputs, cu_seqlens=offsets, kernel_options={"backend": "warpdrive"})
-        high, _ = kda_reference(
-            *(t.double() for t in inputs), cu_seqlens=offsets, output_final_state=False
-        )
-        low, _ = kda_reference(
-            *(t.float() for t in inputs), cu_seqlens=offsets, output_final_state=False
-        )
-        assert_matches_low_precision_reference(
-            actual, high, low, "changing-shape forward", source_dtype=torch.float16
-        )
+        high, _ = kda_reference(*(t.double() for t in inputs), cu_seqlens=offsets, output_final_state=False)
+        low, _ = kda_reference(*(t.float() for t in inputs), cu_seqlens=offsets, output_final_state=False)
+        assert_matches_low_precision_reference(actual, high, low, "changing-shape forward", source_dtype=torch.float16)
         grads = torch.autograd.grad(actual, inputs, torch.randn_like(actual))
         assert all(torch.isfinite(g).all() for g in grads)
         after = [fn.cache_info() for fn in compile_fns]
@@ -153,9 +143,7 @@ def test_v130_token_count_across_scan_buckets_reuses_uncut_compiles(monkeypatch)
     num_sm, heads, lengths_by_total = 4, 2, ([33, 31], [65, 63], [129, 127])
     monkeypatch.setattr(plan, "_num_sm", lambda device: num_sm)
     buckets = {
-        scan_rows_per_warp(
-            chunk_scratch_rows(sum(lengths), len(lengths), driver.B_T), heads, num_sm
-        )
+        scan_rows_per_warp(chunk_scratch_rows(sum(lengths), len(lengths), driver.B_T), heads, num_sm)
         for lengths in lengths_by_total
     }
     assert buckets == {1, 2, 4}, buckets
@@ -178,21 +166,15 @@ def test_v130_token_count_across_scan_buckets_reuses_uncut_compiles(monkeypatch)
         )
         assert not driver.ForwardPlan.build(sum(lengths), len(lengths), heads, 128, "cuda").chain
         actual, _ = chunk_kda(*inputs, cu_seqlens=offsets, kernel_options={"backend": "warpdrive"})
-        high, _ = kda_reference(
-            *(t.double() for t in inputs), cu_seqlens=offsets, output_final_state=False
-        )
-        low, _ = kda_reference(
-            *(t.float() for t in inputs), cu_seqlens=offsets, output_final_state=False
-        )
+        high, _ = kda_reference(*(t.double() for t in inputs), cu_seqlens=offsets, output_final_state=False)
+        low, _ = kda_reference(*(t.float() for t in inputs), cu_seqlens=offsets, output_final_state=False)
         assert_matches_low_precision_reference(
             actual, high, low, f"forward at {sum(lengths)} tokens", source_dtype=torch.float16
         )
         grads = torch.autograd.grad(actual, inputs, torch.randn_like(actual))
         assert all(torch.isfinite(g).all() for g in grads)
     after = [fn.cache_info() for fn in compile_fns]
-    launches = [
-        a.hits + a.misses - (b.hits + b.misses) for a, b in zip(after, before, strict=True)
-    ]
+    launches = [a.hits + a.misses - (b.hits + b.misses) for a, b in zip(after, before, strict=True)]
     assert launches == [len(lengths_by_total)] * len(compile_fns)
     # One specialization per host serves all three token buckets.
     assert [a.currsize - b.currsize for a, b in zip(after, before, strict=True)] == [1, 1]
@@ -226,9 +208,7 @@ def test_v130_forward_plans_keep_delta_residual_in_fp32(monkeypatch, scheme, wit
     num_sm = torch.cuda.get_device_properties().multi_processor_count
     pieces = 2 if scheme == "chain" else 0
     tiles = 2 if scheme in ("dv", "prep") else 1
-    monkeypatch.setattr(
-        driver.ForwardPlan, "build", lambda *args: driver.ForwardPlan(pieces, tiles, num_sm)
-    )
+    monkeypatch.setattr(driver.ForwardPlan, "build", lambda *args: driver.ForwardPlan(pieces, tiles, num_sm))
     monkeypatch.setattr(driver, "PREP_TILE_FRACTION", 1.0 if scheme == "prep" else 0.0)
     state = torch.zeros(1, 1, 128, 128, device="cuda") if with_state else None
 
