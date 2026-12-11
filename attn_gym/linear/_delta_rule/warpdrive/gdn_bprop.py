@@ -30,7 +30,7 @@ write_start, write_end, -, compute_end, batch_start, batch_end, -, dstate_dst)``
 chunks ``[write_start, write_end)`` are stored. The checkpoint entering chunk ``c`` is
 ``checkpoints[cu[b] // 64 + b + c, head]`` (``gdn_recompute``'s closed-form rows).
 
-Ragged TMA views (``ragged.RaggedTma``) replace upstream's per-sequence descriptor arrays:
+Ragged TMA views (``ragged_tma.RaggedTma``) replace upstream's per-sequence descriptor arrays:
 loads zero-fill rows past a sequence end and stores drop them, as per-sequence descriptors do.
 
 Work order is upstream's: CTA ``u`` of ``G`` (one OneShot item each) starts at row ``u``; the
@@ -100,6 +100,16 @@ from attn_gym.warpdrive import (
     role,
 )
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_strided_tensor
+from attn_gym.warpdrive.primitives.ragged_tma import (
+    RaggedTma,
+    fake_tma_slots,
+    new_tma_slots,
+    ragged_load_boxes,
+    ragged_store_boxes,
+    segment_descriptors,
+    tma_slot_rows,
+)
+from attn_gym.warpdrive.primitives.tma_tiles import load_boxes, smem_box, stage_boxes, swizzled_box
 
 from .blockwise_inverse import (
     blockwise_8x8_to_16x16,
@@ -141,19 +151,7 @@ from .ptx import (
     tmem_ld,
     tmem_st,
 )
-from .ragged import (
-    RaggedTma,
-    fake_tma_slots,
-    make_ragged_tmas,
-    new_tma_slots,
-    ragged_load_boxes,
-    ragged_store_boxes,
-    sequence_descriptors,
-    stage_boxes,
-    swizzled_box,
-    tma_box_load,
-    tma_slot_rows,
-)
+from .ragged import make_ragged_tmas
 from .raw_signals import RawSignals
 from .umma import SWIZZLE_128B, MmaDesc, instr_desc, mma_ss, mma_ts, smem_desc
 from .work_item import WorkItem
@@ -423,12 +421,6 @@ class GdnBprop(WarpSpecialized):
         """The first chunk with an entering state: 0 with an initial state, else 1."""
         return 0 if self.use_initial_state else 1
 
-    @cute.jit
-    def _ptr(self, addr, dtype=None, align: cutlass.Constexpr[int] = 1024):
-        """SMEM pointer at ``align``-byte aligned 32-bit shared address ``addr``."""
-        dtype = self.io_dtype if cutlass.const_expr(dtype is None) else dtype
-        return cute.make_ptr(dtype, addr, cute.AddressSpace.smem, assumed_align=align)
-
     @staticmethod
     @cute.jit
     def _addr(buf):
@@ -507,7 +499,12 @@ class GdnBprop(WarpSpecialized):
         """TMA the ``[64, d]`` rows of chunk ``chunk`` into stage ``h.index`` of ``ring`` as
         ``d / 64`` swizzled boxes; rows past the sequence end zero-fill."""
         ragged_load_boxes(
-            load, it.chunk_rows(chunk, B_T), head, stage_boxes(ring, h.index, box), h.barrier, desc
+            load,
+            stage_boxes(ring, h.index, box),
+            it.chunk_rows(chunk, B_T),
+            (head,),
+            h.barrier,
+            desc,
         )
 
     @cute.jit
@@ -526,8 +523,9 @@ class GdnBprop(WarpSpecialized):
         head_v = it.head // params.v_group
         box = params.box_layout
         loads = (params.k_load, params.q_load, params.v_load, params.do_load)
-        descs = sequence_descriptors(loads, it.batch_end, it.head, B_T, it.backward_chunks > 0)
-        k_desc, q_desc, v_desc, do_desc = descs
+        k_desc, q_desc, v_desc, do_desc = segment_descriptors(
+            loads, it.batch_end, it.head, it.backward_chunks > 0
+        )
         for rev in cutlass.range(it.backward_chunks, unroll=1):
             chunk = it.compute_end - 1 - rev
             with k.produce() as h:
@@ -543,15 +541,10 @@ class GdnBprop(WarpSpecialized):
             if chunk >= self.first_state_chunk:
                 with state.produce() as h:
                     row = chunk_row(it.batch_start, it.batch, chunk, B_T)
-                    base = self._addr(self.buffer("State"))
-                    for kb in cutlass.range_constexpr(self.d // BOX):
-                        dst = cute.make_tensor(
-                            self._ptr(base + kb * self.d * BOX * 2), params.ckpt_box_layout
-                        )
-                        src = cute.local_tile(
-                            params.mCkpt[None, None, it.head, row], (self.d, BOX), (0, kb)
-                        )
-                        tma_box_load(params.tma_ckpt, src, dst, h.barrier)
+                    boxes = stage_boxes(self.buffer("State"), 0, params.ckpt_box_layout)
+                    load_boxes(
+                        params.tma_ckpt, params.mCkpt[None, None, it.head, row], boxes, h.barrier
+                    )
         return k, q, v, do, state
 
     # ---- gate_load (warp 14): gate/beta staging and the dGate/dBeta stores ---------------
@@ -966,8 +959,8 @@ class GdnBprop(WarpSpecialized):
         dm_base = self._addr(self.buffer("Dm"))
         a_base = self._addr(self.buffer("A"))
         tinv_base = self._addr(self.buffer("Tinv"))
-        dm_tile = cute.make_tensor(self._ptr(dm_base), cute.make_layout(SQ))
-        skk = cute.make_tensor(self._ptr(kk_base, Float32), cute.make_layout(4 * B_T))
+        dm_tile = self.buffer("Dm")[None, 0]
+        skk = smem_box(Float32, kk_base, cute.make_layout(4 * B_T))
         for i in cutlass.range(it.backward_chunks, unroll=1):
             has_state = i < it.compute_end - self.first_state_chunk
             # Q and dO rows past the sequence end load as zeros (see the module docstring); A
@@ -1216,12 +1209,8 @@ class GdnBprop(WarpSpecialized):
             if slab < Int32(slabs):
                 for oct_ in cutlass.range_constexpr(8):
                     off = (slab * (d * 64) + row * 64 + swizzle_xor_128b(row, oct_ * 8)) * 2
-                    ds_words = cute.make_tensor(
-                        self._ptr(dstate_base + off, Int32, 16), cute.make_layout(4)
-                    ).load()
-                    s_words = cute.make_tensor(
-                        self._ptr(state_base + off, Int32, 16), cute.make_layout(4)
-                    ).load()
+                    ds_words = smem_box(Int32, dstate_base + off, cute.make_layout(4), 16).load()
+                    s_words = smem_box(Int32, state_base + off, cute.make_layout(4), 16).load()
                     for w in cutlass.range_constexpr(4):
                         ds_lo, ds_hi = f16x2_to_f32(ds_words[w], dtype=io)
                         s_lo, s_hi = f16x2_to_f32(s_words[w], dtype=io)
@@ -1381,9 +1370,7 @@ class GdnBprop(WarpSpecialized):
         dv_base = self._addr(self.buffer("dV"))
         # dBeta/dGate scratch in sdK (idle from its TMA store until cg2's dK fold), after
         # cg2's part_k and cg1's part_q slots.
-        sdk = cute.make_tensor(
-            self._ptr(self._addr(self.buffer("dK")), Float32), cute.make_layout(1024)
-        )
+        sdk = smem_box(Float32, self._addr(self.buffer("dK")), cute.make_layout(1024))
         part_q_off = 4 * 64
         v_term_off = 8 * 64
         tok0 = (lane // 4) * 8 + (lane % 4) * 2
@@ -1822,7 +1809,7 @@ class GdnBprop(WarpSpecialized):
         s_cumsum, s_cumprod = self.buffer("Cumsum"), self.buffer("Cumprod")
         k_base = self._addr(self.buffer("K"))
         dk_base = self._addr(self.buffer("dK"))
-        sdk = cute.make_tensor(self._ptr(dk_base, Float32), cute.make_layout(4 * 64))
+        sdk = smem_box(Float32, dk_base, cute.make_layout(4 * 64))
         dstate_in0 = 1 if cutlass.const_expr(self.use_dstate_in) else 0
         tok0 = (lane // 4) * 8 + (lane % 4) * 2
         n = it.backward_chunks
@@ -2087,8 +2074,9 @@ class GdnBprop(WarpSpecialized):
     def store_item(self, params: BpropParams, it: WorkItem, dq, dk, dv):
         """Store the dV, dQ and dK tiles of the item's written chunks."""
         stores = (params.dv_store, params.dq_store, params.dk_store)
-        descs = sequence_descriptors(stores, it.batch_end, it.head, B_T, it.backward_chunks > 0)
-        dv_desc, dq_desc, dk_desc = descs
+        dv_desc, dq_desc, dk_desc = segment_descriptors(
+            stores, it.batch_end, it.head, it.backward_chunks > 0
+        )
         for rev in cutlass.range(it.backward_chunks, unroll=1):
             chunk = it.compute_end - 1 - rev
             store = chunk < it.write_end
@@ -2115,7 +2103,11 @@ class GdnBprop(WarpSpecialized):
     ):
         """TMA-store a ``[64, d]`` tile to chunk ``chunk``'s rows, dropping rows past the end."""
         ragged_store_boxes(
-            store, it.chunk_rows(chunk, B_T), it.head, stage_boxes(self.buffer(buf), 0, box), desc
+            store,
+            stage_boxes(self.buffer(buf), 0, box),
+            it.chunk_rows(chunk, B_T),
+            (it.head,),
+            desc,
         )
         bulk_commit_group()
 
@@ -2366,8 +2358,8 @@ def gdn_bprop(
     fp32 ``beta``, ``gdn_recompute`` checkpoints and an int32 work table (see the module
     docstring). ``scheduler`` (int32, zeroed) is allocated when omitted; ``num_sm`` defaults to
     the device's SM count. ``op`` (a ``GdnBprop`` built with ``trace_backend="globaltimer"``) and its
-    ``trace`` buffer capture a role timeline. ``tma_slots`` (``ragged.new_tma_slots``, at
-    least ``op.tma_slot_rows(heads)`` rows) is allocated when omitted."""
+    ``trace`` buffer capture a role timeline. ``tma_slots`` (``ragged_tma.new_tma_slots``,
+    at least ``op.tma_slot_rows(heads)`` rows) is allocated when omitted."""
     if q.dtype not in IO_DTYPE_NAMES or any(t.dtype != q.dtype for t in (k, v, do, checkpoints)):
         raise TypeError("q, k, v, do and checkpoints must share a 16-bit dtype")
     if beta.dtype != torch.float32 or dgate.dtype != torch.float32 or dbeta.dtype != torch.float32:

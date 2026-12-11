@@ -30,7 +30,7 @@
 walk, warmup only), the work-table prologue (with the prep's chunk row table), the shared prep and
 the prefill issued from a single host, so the Python side crosses into the DSL once per call.
 Every kernel is a warpdrive kernel (``work_tables``, ``kda_prep``, ``kda_prefill`` /
-``kda_prep_prefill``) addressing every sequence through ``ragged`` descriptors."""
+``kda_prep_prefill``) addressing every sequence through ``ragged_tma`` descriptors."""
 
 from functools import partial
 
@@ -41,6 +41,7 @@ from cutlass import cute
 
 from attn_gym._backends.cute.utils import requires_int64_abi
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache
+from attn_gym.warpdrive.primitives.ragged_tma import fake_tma_slots
 
 from .. import kda_prefill, kda_prep, kda_prep_prefill, work_tables
 from ..common import KDA_B_T as B_T
@@ -69,7 +70,6 @@ from .tvm_ffi import (
     make_dynamic_signature_tensor,
     make_paged_route_signatures,
     paged_pool_signature,
-    tma_slots_signature,
     work_items_signature,
 )
 
@@ -368,7 +368,7 @@ def _compile_warmup_forward(
         tensor(cutlass.Float32, 3) if prep else None,  # prep_diag
         tensor(cutlass.Int32, 2) if prep else None,  # prep_rows
         counter() if prep else None,  # prep_row_count
-        tma_slots_signature(extent()),
+        fake_tma_slots(extent()),
         cutlass.Int32(0),  # pieces
         tensor(cutlass.Float32, 5) if entry_states else None,
         make_checkpoint_signature(checkpoint_dtype, i64),

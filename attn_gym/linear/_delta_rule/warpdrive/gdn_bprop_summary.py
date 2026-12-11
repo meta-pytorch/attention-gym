@@ -29,7 +29,7 @@ table, ``work_items[i] = (piece, head, write_start, -, -, compute_end, start, en
 ``state_g[piece, head]`` (``[d_v, d_k]`` fp32) when ``write_start == 0``, zero for an item
 without chunks. The chain prologue's tables cover whole pieces, ``(0, num_chunks)``.
 
-Q, K and dO rows past the piece's end load as zeros (``ragged.RaggedTma``), as from
+Q, K and dO rows past the piece's end load as zeros (``ragged_tma.RaggedTma``), as from
 upstream's per-sequence descriptors. Gates there are neutral and ``T``'s rows and columns are
 zero.
 
@@ -86,6 +86,15 @@ from attn_gym.warpdrive import (
     role,
 )
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_strided_tensor
+from attn_gym.warpdrive.primitives.ragged_tma import (
+    RaggedTma,
+    fake_tma_slots,
+    new_tma_slots,
+    ragged_load_boxes,
+    segment_descriptors,
+    tma_slot_rows,
+)
+from attn_gym.warpdrive.primitives.tma_tiles import load_boxes, stage_boxes, swizzled_box
 
 from .common import (
     BOX,
@@ -111,20 +120,9 @@ from .ptx import (
     tmem_ld,
     tmem_st,
 )
-from .ragged import (
-    RaggedTma,
-    fake_tma_slots,
-    load_boxes,
-    make_ragged_tmas,
-    new_tma_slots,
-    ragged_load_boxes,
-    sequence_descriptors,
-    stage_boxes,
-    swizzled_box,
-    tma_slot_rows,
-)
+from .ragged import make_ragged_tmas
 from .umma import SWIZZLE_128B, MmaDesc, desc_opaque, instr_desc, mma_ss, mma_ts, smem_desc
-from .work_item import SummaryRows
+from .work_item import SummaryRows, chunk_rows
 
 BOX_BYTES = B_T * BOX * 2  # one 64 x 64 16-bit box
 Q_STAGES = 2
@@ -265,24 +263,22 @@ class GdnBpropSummary(WarpSpecialized):
         head_q = head // params.q_group
         head_k = head // params.k_group
         loads = (params.q_load, params.k_load, params.do_load)
-        descs = sequence_descriptors(loads, end, head, B_T, compute_end > write_start)
-        q_desc, k_desc, do_desc = descs
+        q_desc, k_desc, do_desc = segment_descriptors(loads, end, head, compute_end > write_start)
         for r in cutlass.range(compute_end - write_start, unroll=1):
             chunk = compute_end - 1 - r
-            token = start + chunk * B_T
-            rows = (token, cutlass.min(end - token, B_T))
+            rows = chunk_rows(start, end, chunk, B_T)
             with k.produce() as h:
                 h.access(write=True, by="tma")
                 boxes = stage_boxes(params.sK, h.index, box)
-                ragged_load_boxes(params.k_load, rows, head_k, boxes, h.barrier, k_desc)
+                ragged_load_boxes(params.k_load, boxes, rows, (head_k,), h.barrier, k_desc)
             with q.produce() as h:
                 h.access(write=True, by="tma")
                 boxes = stage_boxes(params.sQ, h.index, box)
-                ragged_load_boxes(params.q_load, rows, head_q, boxes, h.barrier, q_desc)
+                ragged_load_boxes(params.q_load, boxes, rows, (head_q,), h.barrier, q_desc)
             with dout.produce() as h:
                 h.access(write=True, by="tma")
                 boxes = stage_boxes(params.sdO, h.index, box)
-                ragged_load_boxes(params.do_load, rows, head, boxes, h.barrier, do_desc)
+                ragged_load_boxes(params.do_load, boxes, rows, (head,), h.barrier, do_desc)
             with tinv.produce() as h:
                 h.access(write=True, by="tma")
                 src = params.mTinv[None, None, head, chunk_row(start, piece, chunk, B_T)]

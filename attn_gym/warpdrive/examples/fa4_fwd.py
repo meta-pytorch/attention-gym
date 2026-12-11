@@ -86,7 +86,7 @@ from attn_gym.warpdrive import (
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
 from attn_gym.warpdrive.compat import Arch, LayoutEnum
 from attn_gym.warpdrive.examples.fa4_common import LN2, LOG2_E, tile_row, umma
-from attn_gym.warpdrive.examples.tma_tiles import tma_partition_tiles
+from attn_gym.warpdrive.primitives.tma_tiles import tma_partition_tiles
 
 M_BLOCK = 128  # Q rows per CTA MMA tile: one softmax thread per row
 Q_STAGE = 2  # Q tiles per work item, one softmax warpgroup each
@@ -249,9 +249,7 @@ class FlashAttentionForward(WarpSpecialized):
             params.mQ[None, None, head, batch], (Q_STAGE * mma_m, self.head_dim), (m_blk, 0)
         )
         gQ = layout_utils.select(cute.flat_divide(gQ, (mma_m,)), mode=[0, 2, 1])
-        load_q, _, _ = copy_utils.tma_get_copy_fn(
-            params.tma_q, 0, cute.make_layout(1), thr_qk.partition_A(gQ), params.sQ
-        )
+        tQsQ, tQgQ = tma_partition_tiles(params.tma_q, params.sQ, thr_qk.partition_A(gQ))
         gK = cute.local_tile(
             params.mK[None, None, head, batch], (self.tile_n, self.head_dim), (None, 0)
         )
@@ -271,8 +269,8 @@ class FlashAttentionForward(WarpSpecialized):
             )
         for j in cutlass.range_constexpr(Q_STAGE):
             with q.produce(j) as h:
-                h.access(write=True, by="tma")  # load_q selects stage j itself
-                load_q(src_idx=j, dst_idx=j, tma_bar_ptr=h.barrier)
+                h.access(write=True, by="tma")  # the copy selects stage j itself
+                cute.copy(params.tma_q, tQgQ[None, j], tQsQ[None, j], tma_bar_ptr=h.barrier)
         with kv.produce() as h:
             cute.copy(
                 params.tma_v,
@@ -653,14 +651,12 @@ class FlashAttentionForward(WarpSpecialized):
         gO = layout_utils.select(cute.flat_divide(gO, (mma_m,)), mode=[0, 2, 1])
         if cutlass.const_expr(self.cluster.size > 1):  # this CTA's 128 rows of each tile
             gO = cute.flat_divide(gO, (M_BLOCK,))[None, rank, None, None]
-        store_o, _, _ = copy_utils.tma_get_copy_fn(
-            params.tma_o, 0, cute.make_layout(1), params.sO, gO
-        )
+        tOsO, tOgO = tma_partition_tiles(params.tma_o, params.sO, gO, 2)
         eh = []
         for j in range(Q_STAGE):
             eh.append(epi.wait(j))
-            eh[j].access(read=True, by="tma")  # store_o selects stage j itself
-            store_o(src_idx=j, dst_idx=j)
+            eh[j].access(read=True, by="tma")  # the copy selects stage j itself
+            cute.copy(params.tma_o, tOsO[None, j], tOgO[None, j])
             bulk_commit_group()
         for j in range(Q_STAGE):
             bulk_wait_group(Q_STAGE - 1 - j, read=True)  # sO stage j read: release it

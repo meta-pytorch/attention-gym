@@ -71,7 +71,7 @@ from attn_gym.warpdrive import (
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
 from attn_gym.warpdrive.compat import LayoutEnum
 from attn_gym.warpdrive.examples.gemm import check_gemm_args
-from attn_gym.warpdrive.examples.tma_tiles import tma_partition_tiles
+from attn_gym.warpdrive.primitives.tma_tiles import tma_partition_tiles
 
 CTA_TILE_M, TILE_K = 128, 64  # per-CTA output rows and K step; tile N is a constructor argument
 EPI_TILE_NS = (16, 32, 64)  # TMA store box widths: 32 B to 128 B bf16 rows, up to the SW128 atom
@@ -168,10 +168,13 @@ def store_subtiles(
     *,
     early_release: cutlass.Constexpr = False,
     coalesce_fences: cutlass.Constexpr = False,
+    desc=None,
 ):
     """Store and release accumulator stage ``a`` to ``dst`` (TMA, SUB) through the SMEM buffers.
 
     ``first`` is the buffer of the tile's first subtile; return the next tile's.
+    ``desc``: a descriptor pointer to store through (a ``ragged_tma.segment_descriptors``
+    entry); None stores through ``store.tma_c``'s own.
     The release follows the last subtile's TMEM load with ``early_release`` (see
     ``PersistentGemm.epilogue``), otherwise the last store issue.
     """
@@ -196,7 +199,7 @@ def store_subtiles(
             reason="no tcgen05 op before the next sync, whose after fence covers it",
         )
         if warp == 0:
-            cute.copy(store.tma_c, store.bSG_sC[None, buf], dst[None, i])
+            cute.copy(store.tma_c, store.bSG_sC[None, buf], dst[None, i], tma_desc_ptr=desc)
             cute.arch.cp_async_bulk_commit_group()
             # Buffer `buf` is rewritten c_stages subtiles later; keep at most
             # c_stages - 1 stores still reading SMEM.

@@ -23,7 +23,7 @@ the zeroed scheduler counter come from the caller (``work_tables`` in the launch
 ``uncut_work`` standalone). CTA ``b`` starts at item ``b``; the load warp claims the next
 item from the counter after issuing an item's loads and broadcasts it to every role.
 
-Q/K/V/Gate rows past a sequence end load as zeros (``ragged.RaggedTma``), as from
+Q/K/V/Gate rows past a sequence end load as zeros (``ragged_tma.RaggedTma``), as from
 upstream's per-sequence descriptors; beta is zero there and O rows past the end are clipped by
 the ragged TMA store view.
 
@@ -55,7 +55,6 @@ Both rings have four stages for TF32 decay, eight otherwise.
 from dataclasses import dataclass
 
 import cutlass
-import cutlass.utils.blackwell_helpers as sm100_utils
 import torch
 from cuda.bindings import driver as cuda
 from cutlass import Float32, Int32, cute
@@ -96,7 +95,21 @@ from attn_gym.warpdrive.cache import (
     make_fake_compact_tensor,
     make_fake_strided_tensor,
 )
-from attn_gym.warpdrive.compat import LayoutEnum
+from attn_gym.warpdrive.primitives.ragged_tma import (
+    RaggedTma,
+    fake_tma_slots,
+    new_tma_slots,
+    ragged_load,
+    ragged_load_boxes,
+    ragged_store_boxes,
+    segment_descriptors,
+    tma_slot_rows,
+)
+from attn_gym.warpdrive.primitives.tma_tiles import (
+    boxes_at,
+    smem_box,
+    swizzled_box,
+)
 
 from .common import (
     BATCH,
@@ -129,7 +142,6 @@ from .kda_common import (
     lds_f32,
     lds_v4,
     load_gate_prefix,
-    load_rows,
     load_seed,
     load_state,
     load_v,
@@ -177,16 +189,7 @@ from .ptx import (
     tmem_ld,
     tmem_st,
 )
-from .ragged import (
-    RaggedTma,
-    fake_tma_slots,
-    make_ragged_tma,
-    new_tma_slots,
-    ragged_store,
-    sequence_descriptors,
-    slot_region,
-    tma_slot_rows,
-)
+from .ragged import make_ragged_tmas
 from .state_checkpoints import CheckpointTensors, checkpoint_row, store_checkpoint
 from .umma import (
     SWIZZLE_128B,
@@ -677,7 +680,7 @@ class KdaPrefill(WarpSpecialized):
         head_v = head // params.v_ratio
         loads = (params.q_load, params.k_load, params.g_load, params.v_load)
         moves_rows = write_end > compute_start
-        descs = sequence_descriptors(loads, start + seqlen, head, B_T, moves_rows)
+        descs = segment_descriptors(loads, start + seqlen, head, moves_rows)
         carry = Float32(0.0)
         token = compute_start * B_T + lane
         if lane < B_T and token < seqlen:
@@ -717,7 +720,6 @@ class KdaPrefill(WarpSpecialized):
         q_desc, k_desc, g_desc, v_desc = descs
         io, io_b = self.io_dtype, self.io_dtype.width // 8
         g_cols = 128 // (self.gate_dtype.width // 8)
-        box = B_T * 128  # bytes of one 16-row 128-byte box
         with input_tiles.produce() as h:
             h.access("Q", write=True, by="tma")
             h.access("K", write=True, by="tma")
@@ -726,59 +728,19 @@ class KdaPrefill(WarpSpecialized):
             qk_stage = h.index * (self.d_k * B_T * io_b)
             bar = h.barrier
             for kb in cutlass.range_constexpr(self.d_k // 64):
-                off = qk_stage + kb * box
-                load_rows(
-                    params.q_load,
-                    io,
-                    params.s_q + off,
-                    params.box_io,
-                    rows,
-                    head_q,
-                    kb,
-                    64,
-                    bar,
-                    q_desc,
-                )
-                load_rows(
-                    params.k_load,
-                    io,
-                    params.s_k + off,
-                    params.box_io,
-                    rows,
-                    head_k,
-                    kb,
-                    64,
-                    bar,
-                    k_desc,
-                )
+                off = qk_stage + kb * (B_T * 128)
+                q_box = smem_box(io, params.s_q + off, params.box_io)
+                ragged_load(params.q_load, q_box, rows, (head_q,), kb, bar, q_desc)
+                k_box = smem_box(io, params.s_k + off, params.box_io)
+                ragged_load(params.k_load, k_box, rows, (head_k,), kb, bar, k_desc)
             g_stage = h.index * (self.d_k * B_T * (self.gate_dtype.width // 8))
-            for kb in cutlass.range_constexpr(self.d_k // g_cols):
-                load_rows(
-                    params.g_load,
-                    self.gate_dtype,
-                    params.s_g + g_stage + kb * box,
-                    params.box_g,
-                    rows,
-                    head_o,
-                    kb,
-                    g_cols,
-                    bar,
-                    g_desc,
-                )
+            g_boxes = boxes_at(
+                self.gate_dtype, params.s_g + g_stage, params.box_g, self.d_k // g_cols
+            )
+            ragged_load_boxes(params.g_load, g_boxes, rows, (head_o,), bar, g_desc)
             v_stage = h.index * (self.d_v * B_T * io_b)
-            for kb in cutlass.range_constexpr(self.d_v // 64):
-                load_rows(
-                    params.v_load,
-                    io,
-                    params.s_v + v_stage + kb * box,
-                    params.box_io,
-                    rows,
-                    head_v,
-                    v_offset // 64 + kb,
-                    64,
-                    bar,
-                    v_desc,
-                )
+            v_boxes = boxes_at(io, params.s_v + v_stage, params.box_io, self.d_v // 64)
+            ragged_load_boxes(params.v_load, v_boxes, rows, (head_v,), bar, v_desc, v_offset // 64)
         return input_tiles
 
     # ---- prepare_qk (warps 0-7): gate scan, decay operands, left state half --------
@@ -1800,9 +1762,7 @@ class KdaPrefill(WarpSpecialized):
                     self.item(params, tile)
                 )
                 n_local = write_end - compute_start
-                o_desc = sequence_descriptors(
-                    (params.o_store,), start + seqlen, key, B_T, n_local > 0
-                )
+                o_desc = segment_descriptors((params.o_store,), start + seqlen, key, n_local > 0)
                 for local in cutlass.range(n_local, unroll=1):
                     chunk = compute_start + local
                     qh = q_decay_k_restore.wait()
@@ -1871,18 +1831,9 @@ class KdaPrefill(WarpSpecialized):
                 token = start + chunk * B_T
                 (desc,) = descs
                 s_o = params.s_o + oh.index * (B_T * self.d_v * 2)
-                for vb in cutlass.range_constexpr(self.d_v // 64):
-                    src = cute.make_tensor(
-                        cute.make_ptr(
-                            self.io_dtype,
-                            s_o + vb * (B_T * 128),
-                            cute.AddressSpace.smem,
-                            assumed_align=1024,
-                        ),
-                        params.box_io,
-                    )
-                    col = v_offset // 64 + vb
-                    ragged_store(params.o_store, src, token, valid, head_o, col, B_T, 64, desc)
+                boxes = boxes_at(self.io_dtype, s_o, params.box_io, self.d_v // 64)
+                rows, col = (token, valid), v_offset // 64
+                ragged_store_boxes(params.o_store, boxes, rows, (head_o,), desc, col)
                 bulk_commit_group()
             bulk_wait_group(0, read=True)
         return output_tiles
@@ -2179,29 +2130,14 @@ class KdaPrefill(WarpSpecialized):
         q_ratio = heads_out // Int32(q.shape[1])
         k_ratio = heads_out // Int32(k.shape[1])
         v_ratio = heads_out // Int32(v.shape[1])
-        box_io = cute.select(
-            sm100_utils.make_smem_layout_epi(io, LayoutEnum.ROW_MAJOR, (B_T, 64), 1), mode=[0, 1]
-        )
-        g_cols = 128 // (gdt.width // 8)
-        box_g = cute.select(
-            sm100_utils.make_smem_layout_epi(gdt, LayoutEnum.ROW_MAJOR, (B_T, g_cols), 1),
-            mode=[0, 1],
-        )
-
-        def tdh(t):  # (token, head, dim) -> (token, dim, head)
-            return cute.make_tensor(t.iterator, cute.select(t.layout, mode=[0, 2, 1]))
-
+        box_io = swizzled_box(io, B_T, 64)
+        box_g = swizzled_box(gdt, B_T, 128 // (gdt.width // 8))
         g2s = cpasync.CopyBulkTensorTileG2SOp(tcgen05.CtaGroup.ONE)
-
-        def ragged(op, t, box, cols, index):  # clipped at each sequence end, keyed by tile head
-            slots = slot_region(tma_slots, index, B_T, heads_out)
-            return make_ragged_tma(op, tdh(t), box, B_T, cols, slots)
-
-        q_load = ragged(g2s, q, box_io, 64, 0)
-        k_load = ragged(g2s, k, box_io, 64, 1)
-        v_load = ragged(g2s, v, box_io, 64, 2)
-        g_load = ragged(g2s, gate, box_g, g_cols, 3)
-        o_store = ragged(cpasync.CopyBulkTensorTileS2GOp(), o, box_io, 64, 4)
+        s2g = cpasync.CopyBulkTensorTileS2GOp()
+        # clipped at each sequence end, keyed by tile head
+        q_load, k_load, v_load = make_ragged_tmas(g2s, (q, k, v), box_io, tma_slots, heads_out)
+        (g_load,) = make_ragged_tmas(g2s, (gate,), box_g, tma_slots, heads_out, 3)
+        (o_store,) = make_ragged_tmas(s2g, (o,), box_io, tma_slots, heads_out, 4)
         d_k, d_v = self.d_k, self.d_v
         layouts = {
             "Kdecay": cute.make_layout((d_k * B_T, DECAY_STAGES)),

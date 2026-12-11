@@ -20,6 +20,7 @@ from attn_gym.warpdrive.examples.megakernel.constants import (
     STAGE_BYTES,
     TILE_K,
 )
+from attn_gym.warpdrive.primitives.tma_tiles import tma_partition_tiles
 
 
 @cute.jit
@@ -126,12 +127,5 @@ def swizzled_atom(src, dtype) -> tuple:
 def tma_partition(atom, smem, gtensor, box: tuple[int, ...]) -> tuple:
     """TMA ``atom``'s ``(SMEM, GMEM)`` partitions: the stages of ``smem`` (box modes first),
     and ``gtensor``'s ``box`` tiles, ``(TMA, tile coordinates...)``."""
-    rank = len(box)
-    tiles = cute.local_tile(gtensor, box, (None,) * rank)
-    return cpasync.tma_partition(
-        atom,
-        0,
-        cute.make_layout(1),
-        cute.group_modes(smem, 0, rank),
-        cute.group_modes(tiles, 0, rank),
-    )
+    tiles = cute.local_tile(gtensor, box, (None,) * len(box))
+    return tma_partition_tiles(atom, smem, tiles, len(box))

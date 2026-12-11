@@ -23,7 +23,7 @@ the records are indexed by chunk row ``sequence_start // 16 + sequence + chunk``
 ``b`` starts at item ``b``; the load warp claims the next item after issuing an item's loads
 and broadcasts it to every role.
 
-V rows past a sequence end load as zeros (``ragged.RaggedTma``), as from upstream's
+V rows past a sequence end load as zeros (``ragged_tma.RaggedTma``), as from upstream's
 per-sequence descriptors (the records are zero there), and O rows past the end are clipped by
 the ragged TMA store view.
 
@@ -45,7 +45,6 @@ same recurrence, so a channel's reuse wait would only lengthen the per-chunk cri
 from dataclasses import dataclass
 
 import cutlass
-import cutlass.utils.blackwell_helpers as sm100_utils
 import torch
 from cuda.bindings import driver as cuda
 from cutlass import Float32, Int32, cute
@@ -77,7 +76,22 @@ from attn_gym.warpdrive import (
     role,
 )
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_strided_tensor
-from attn_gym.warpdrive.compat import LayoutEnum
+from attn_gym.warpdrive.primitives.ragged_tma import (
+    RaggedTma,
+    fake_tma_slots,
+    new_tma_slots,
+    ragged_load,
+    ragged_store,
+    segment_descriptors,
+    tma_slot_rows,
+)
+from attn_gym.warpdrive.primitives.tma_tiles import (
+    boxes_at,
+    load_boxes,
+    smem_box,
+    swizzled_box,
+    tma_box_load,
+)
 
 from .common import (
     BATCH,
@@ -131,17 +145,7 @@ from .ptx import (
     tmem_ld,
     tmem_st,
 )
-from .ragged import (
-    RaggedTma,
-    fake_tma_slots,
-    make_ragged_tma,
-    new_tma_slots,
-    ragged_load,
-    ragged_store,
-    sequence_descriptors,
-    slot_region,
-    tma_slot_rows,
-)
+from .ragged import make_ragged_tmas
 from .state_checkpoints import CheckpointTensors, checkpoint_row, store_checkpoint
 from .umma import SWIZZLE_128B, MmaDesc, desc_opaque, instr_desc, mma_ts_op, smem_desc
 
@@ -171,22 +175,6 @@ QS_STAGES = 2
 SIN_L, SIN_R, KS, UIN, SACC_L, SACC_R, ODONE, Y32 = 0, 1, 2, 3, 4, 8, 12, 13
 TSTATE_COUNTS = (4, 4, 1, 8, *(1,) * 8, 1)
 Y32_COUNT = 4
-
-
-@cute.jit
-def _tma_box(atom, src, addr, layout, bar, dtype: cutlass.Constexpr):
-    """TMA one box ``src`` (a tile of a TMA view) into SMEM byte address ``addr``."""
-    dst = cute.make_tensor(
-        cute.make_ptr(dtype, addr, cute.AddressSpace.smem, assumed_align=128), layout
-    )
-    s, d = cpasync.tma_partition(
-        atom,
-        0,
-        cute.make_layout(1),
-        cute.group_modes(dst, 0, cute.rank(dst)),
-        cute.group_modes(src, 0, cute.rank(src)),
-    )
-    cute.copy(atom, d, s, tma_bar_ptr=bar)
 
 
 @dataclass(frozen=True)
@@ -398,7 +386,7 @@ class KdaPrepPrefill(WarpSpecialized):
         batch, head_o, v_offset, _ws, write_end, compute_start, start, seqlen, head = fields
         head_v = head // params.v_ratio
         moves_rows = write_end > compute_start
-        (v_desc,) = sequence_descriptors((params.v_load,), start + seqlen, head, B_T, moves_rows)
+        (v_desc,) = segment_descriptors((params.v_load,), start + seqlen, head, moves_rows)
         rec_row = chunk_row(start, batch, 0, B_T)  # the sequence's first record row
         for chunk in cutlass.range(compute_start, write_end, 1, unroll=1):
             raw, rec = self.load_chunk(
@@ -420,40 +408,19 @@ class KdaPrepPrefill(WarpSpecialized):
         and diag row into a ``raw`` stage, then its k_decay, q_decay, T and A records into a
         ``rec`` stage (upstream's order)."""
         io, d_k = self.io_dtype, self.d_k
-        box = B_T * 128  # bytes of one 16-row 128-byte box
         with raw.produce() as h:
             h.access("V", write=True, by="tma")
             h.access("Diag", write=True, by="tma")
-            dst = cute.make_tensor(
-                cute.make_ptr(
-                    io,
-                    params.s_v + h.index * (B_T * D_V * 2),
-                    cute.AddressSpace.smem,
-                    assumed_align=128,
-                ),
-                params.box_io,
+            v_addr = params.s_v + h.index * (B_T * D_V * 2)
+            v_col = v_offset // 64
+            v_box = smem_box(io, v_addr, params.box_io)
+            ragged_load(params.v_load, v_box, tokens, (head_v,), v_col, h.barrier, v_desc)
+            src = cute.local_tile(params.mDiag[None, head_o, row], (d_k,), (0,))
+            # a diag stage is d_k * 4 bytes, so only 128-byte aligned
+            dst = smem_box(
+                Float32, params.s_diag + h.index * (d_k * 4), cute.make_layout((d_k,)), align=128
             )
-            token, valid = tokens
-            ragged_load(
-                params.v_load,
-                dst,
-                token,
-                valid,
-                head_v,
-                v_offset // 64,
-                h.barrier,
-                B_T,
-                64,
-                v_desc,
-            )
-            _tma_box(
-                params.tma_diag,
-                cute.local_tile(params.mDiag[None, head_o, row], (d_k,), (0,)),
-                params.s_diag + h.index * (d_k * 4),
-                cute.make_layout((d_k,)),
-                h.barrier,
-                Float32,
-            )
+            tma_box_load(params.tma_diag, src, dst, h.barrier)
         with rec.produce() as h:
             for name in ("Kdecay", "Qdecay", "T", "A"):
                 h.access(name, write=True, by="tma")
@@ -463,23 +430,17 @@ class KdaPrepPrefill(WarpSpecialized):
                 (params.tma_qd, params.mQd, params.s_qd),
                 (params.tma_t, params.mT, params.s_t),
             ):
-                for kb in cutlass.range_constexpr(d_k // 64):
-                    _tma_box(
-                        atom,
-                        cute.local_tile(view[None, None, head_o, row], (B_T, 64), (0, kb)),
-                        base + stage + kb * box,
-                        params.box_io,
-                        h.barrier,
-                        io,
-                    )
-            _tma_box(
-                params.tma_a,
-                cute.local_tile(params.mA[None, head_o, row], (self.tile_bytes // 4,), (0,)),
-                params.s_a + h.index * self.tile_bytes,
-                cute.make_layout((self.tile_bytes // 4,)),
-                h.barrier,
+                boxes = boxes_at(io, base + stage, params.box_io, d_k // 64)
+                load_boxes(atom, view[None, None, head_o, row], boxes, h.barrier)
+            words = self.tile_bytes // 4
+            src = cute.local_tile(params.mA[None, head_o, row], (words,), (0,))
+            dst = smem_box(
                 Int32,
+                params.s_a + h.index * self.tile_bytes,
+                cute.make_layout((words,)),
+                align=128,
             )
+            tma_box_load(params.tma_a, src, dst, h.barrier)
         return raw, rec
 
     # ---- compute group 0 (warps 0-3): left state half ----------------------------------------
@@ -928,7 +889,7 @@ class KdaPrepPrefill(WarpSpecialized):
         """TMA-store the staged O chunks of one item."""
         _b, head_o, v_offset, write_start, write_end, compute_start, start, seqlen, head = fields
         moves_rows = write_end > compute_start
-        (o_desc,) = sequence_descriptors((params.o_store,), start + seqlen, head, B_T, moves_rows)
+        (o_desc,) = segment_descriptors((params.o_store,), start + seqlen, head, moves_rows)
         for chunk in cutlass.range(compute_start, write_end, 1, unroll=1):
             o_smem = self.store_o(
                 params, o_smem, chunk, write_start, start, seqlen, head_o, v_offset, o_desc
@@ -943,17 +904,10 @@ class KdaPrepPrefill(WarpSpecialized):
             oh.access(read=True, by="tma")
             if chunk >= write_start:
                 valid = cutlass.min(seqlen - chunk * B_T, B_T)
-                src = cute.make_tensor(
-                    cute.make_ptr(
-                        self.io_dtype,
-                        params.s_o + oh.index * (B_T * D_V * 2),
-                        cute.AddressSpace.smem,
-                        assumed_align=1024,
-                    ),
-                    params.box_io,
-                )
+                o_addr = params.s_o + oh.index * (B_T * D_V * 2)
+                src = smem_box(self.io_dtype, o_addr, params.box_io)
                 token, col = start + chunk * B_T, v_offset // 64
-                ragged_store(params.o_store, src, token, valid, head_o, col, B_T, 64, o_desc)
+                ragged_store(params.o_store, src, (token, valid), (head_o,), col, o_desc)
                 bulk_commit_group()
             bulk_wait_group(0, read=True)
         return o_smem
@@ -1182,12 +1136,7 @@ class KdaPrepPrefill(WarpSpecialized):
         io = self.io_dtype
         heads_out = Int32(diag.shape[1]) * self.tiles_per_head
         v_ratio = heads_out // Int32(v.shape[1])
-        box_io = cute.select(
-            sm100_utils.make_smem_layout_epi(io, LayoutEnum.ROW_MAJOR, (B_T, 64), 1), mode=[0, 1]
-        )
-
-        def tdh(x):  # (token, head, dim) -> (token, dim, head)
-            return cute.make_tensor(x.iterator, cute.select(x.layout, mode=[0, 2, 1]))
+        box_io = swizzled_box(io, B_T, 64)
 
         def record(x):  # (row, head, t, dim) -> (t, dim, head, row)
             return cute.make_tensor(x.iterator, cute.select(x.layout, mode=[2, 3, 1, 0]))
@@ -1197,11 +1146,8 @@ class KdaPrepPrefill(WarpSpecialized):
 
         g2s = cpasync.CopyBulkTensorTileG2SOp(tcgen05.CtaGroup.ONE)
 
-        def ragged(op, x, index):  # clipped at each sequence end, keyed by tile head
-            slots = slot_region(tma_slots, index, B_T, heads_out)
-            return make_ragged_tma(op, tdh(x), box_io, B_T, 64, slots)
-
-        v_load = ragged(g2s, v, 0)
+        # clipped at each sequence end, keyed by tile head
+        (v_load,) = make_ragged_tmas(g2s, (v,), box_io, tma_slots, heads_out)
         tma_kd, mKd = cpasync.make_tiled_tma_atom(g2s, record(k_decay), box_io, (B_T, 64))
         tma_qd, mQd = cpasync.make_tiled_tma_atom(g2s, record(q_decay), box_io, (B_T, 64))
         tma_t, mT = cpasync.make_tiled_tma_atom(g2s, record(t), box_io, (B_T, 64))
@@ -1211,7 +1157,8 @@ class KdaPrepPrefill(WarpSpecialized):
         tma_diag, mDiag = cpasync.make_tiled_tma_atom(
             g2s, vector(diag), cute.make_layout((self.d_k,)), (self.d_k,)
         )
-        o_store = ragged(cpasync.CopyBulkTensorTileS2GOp(), o, 1)
+        s2g = cpasync.CopyBulkTensorTileS2GOp()
+        (o_store,) = make_ragged_tmas(s2g, (o,), box_io, tma_slots, heads_out, 1)
         d_k = self.d_k
         layouts = {
             "Kdecay": cute.make_layout((d_k * B_T, REC_STAGES)),

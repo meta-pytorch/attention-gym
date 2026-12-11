@@ -18,7 +18,7 @@ Per chunk ``c`` of sequence ``b`` (tokens ``[c * 64, (c + 1) * 64)``, heads inde
 
 ``tinv[row, head]`` holds the tile of chunk ``c`` of sequence ``b`` at ``row = cu[b] // 64 + b +
 c``; rows between a sequence's last chunk and the next base are padding (``chunk_series_rows``).
-K rows past a chunk's sequence end load as zeros (``ragged.RaggedTma``), as from
+K rows past a chunk's sequence end load as zeros (``ragged_tma.RaggedTma``), as from
 upstream's per-sequence descriptors, and have zero beta, so the tile stores them as zero rows
 and columns.
 
@@ -80,11 +80,27 @@ from attn_gym.warpdrive import (
     role,
 )
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_strided_tensor
+from attn_gym.warpdrive.primitives.ragged_tma import (
+    RaggedTma,
+    descriptor_at,
+    fake_tma_slots,
+    new_tma_slots,
+    ragged_load_boxes,
+    segment_descriptors,
+    tma_slot_rows,
+)
+from attn_gym.warpdrive.primitives.tma_tiles import (
+    smem_box,
+    stage_boxes,
+    swizzled_box,
+    tma_box_store,
+)
 
 from .blockwise_inverse import (
     blockwise_8x8_to_16x16,
     blockwise_16x16_to_32x32,
     blockwise_32x32_to_64x64,
+    flat_smem_tile,
     invert_diagonal_8x8,
 )
 from .common import CUTE_DTYPES, IO_NAMES, TORCH_NAMES
@@ -100,20 +116,7 @@ from .ptx import (
     swizzle_xor_128b,
     tmem_load_16x256b_x8,
 )
-from .ragged import (
-    RaggedTma,
-    descriptor_at,
-    fake_tma_slots,
-    flat_smem_tile,
-    make_ragged_tmas,
-    new_tma_slots,
-    ragged_load,
-    sequence_descriptors,
-    smem_box,
-    swizzled_box,
-    tma_box_store,
-    tma_slot_rows,
-)
+from .ragged import make_ragged_tmas
 from .work_tables import check_packed_offsets, emit_chunk_rows
 
 K_STAGES = 4
@@ -273,29 +276,30 @@ class GdnTinv(WarpSpecialized):
                 head = h0 if member == 0 else h1
                 token = params.rows[r, 2] + params.rows[r, 0] * B_T
                 valid = cutlass.min(params.rows[r, 3] - token, B_T)
-                rows = (stage + member * TILE_ELEMS * 2, token, valid, head // params.key_group)
+                key_head = head // params.key_group
                 desc = None
                 if cutlass.const_expr(cache is not None):
                     cached_end, cached_addr = cache
                     if token + valid != cached_end:
-                        (row_desc,) = sequence_descriptors(
-                            (params.k_load,), token + valid, head, B_T
-                        )
+                        (row_desc,) = segment_descriptors((params.k_load,), token + valid, head)
                         cached_end, cached_addr = token + valid, row_desc.toint()
                     cache = (cached_end, cached_addr)
                     desc = descriptor_at(cached_addr)
-                self._load_member(params, rows, h.barrier, desc)
+                # Each column box interleaves the two members' K tiles.
+                boxes = [
+                    smem_box(
+                        self.io_dtype,
+                        stage + (2 * kb + member) * TILE_ELEMS * 2,
+                        params.box_layout,
+                    )
+                    for kb in range(self.d_k // 64)
+                ]
+                ragged_load_boxes(
+                    params.k_load, boxes, (token, valid), (key_head,), h.barrier, desc
+                )
         if cutlass.const_expr(cache is None):
             return k
         return k, cache
-
-    @cute.jit
-    def _load_member(self, params: TinvParams, rows, bar, desc=None):
-        """TMA one member's K tile, ``rows = (member smem address, token, valid, key head)``."""
-        addr, token, valid, head_k = rows
-        for kb in cutlass.range_constexpr(self.d_k // 64):
-            dst = smem_box(self.io_dtype, addr + kb * 2 * TILE_ELEMS * 2, params.box_layout)
-            ragged_load(params.k_load, dst, token, valid, head_k, kb, bar, B_T, 64, desc)
 
     @role(warps=9, regs=96)
     @cute.jit
@@ -545,15 +549,12 @@ class GdnTinv(WarpSpecialized):
         r0, h0, r1, h1, have_m1 = pair_members(params, t0, end)
         with tile.consume() as th:
             th.access(read=True, by="tma")
-            stage = params.sTile.iterator.toint() + th.index * (2 * TILE_ELEMS * 2)
-            for member in cutlass.range_constexpr(2):
+            boxes = stage_boxes(params.sTile, th.index, params.box_layout)
+            for member, src in enumerate(boxes):
                 live = cutlass.Boolean(True) if member == 0 else have_m1
                 if live:
                     r = r0 if member == 0 else r1
                     head = h0 if member == 0 else h1
-                    src = smem_box(
-                        self.io_dtype, stage + member * TILE_ELEMS * 2, params.box_layout
-                    )
                     dst = cute.local_tile(
                         params.mTinv[None, None, head, tile_row(params, r)], (B_T, B_T), (0, 0)
                     )
