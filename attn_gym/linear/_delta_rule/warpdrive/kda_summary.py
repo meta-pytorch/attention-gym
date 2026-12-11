@@ -581,19 +581,18 @@ class KdaSummary(WarpSpecialized):
         }
         barrier = self.exchange0 if stage == 0 else self.exchange1
         raw_next = Int32(0)  # next raw epoch this instance takes (both instances join raw)
+        cum_base = Int32(0)  # chunks before the current tile, across work items: raw epochs
         while work.valid:
             unit, _, _ = work.item
             total = params.work_count[0]
             tile = Int32(unit)
-            cum_base = Int32(0)
             while tile < total:
                 _p, _h, write_end, compute_start, _s, seqlen = self.item(params, tile)
                 n_local = write_end - compute_start
                 for local in cutlass.range((stage + cum_base) & 1, n_local, 2, unroll=1):
                     c = cum_base + local
                     if raw_next < c:  # the other instance's chunk: release its stage
-                        with raw.consume():
-                            pass
+                        raw.consume_unread()
                     raw_next = c + 1
                     raw, kk, kr = self.cg0_chunk(
                         params,
@@ -619,6 +618,8 @@ class KdaSummary(WarpSpecialized):
                 cum_base += n_local
                 sched, tile = next_tile(sched)
             work.advance()
+        if raw_next < cum_base:  # the other instance took the last chunk: release its stage
+            raw.consume_unread()
         return raw, kk, kr, sched, work
 
     @cute.jit
@@ -1133,21 +1134,19 @@ class KdaSummary(WarpSpecialized):
         row_lo = lane // 4
         row_hi = row_lo + 8
         seen = Int32(0)  # next kk / beta epoch this instance takes (both instances join them)
+        cum_base = Int32(0)  # chunks before the current tile, across work items: kk epochs
         while work.valid:
             unit, _, _ = work.item
             total = params.work_count[0]
             tile = Int32(unit)
-            cum_base = Int32(0)
             while tile < total:
                 _p, _h, write_end, compute_start, _s, _len = self.item(params, tile)
                 n_local = write_end - compute_start
                 for local in cutlass.range((stage + cum_base) & 1, n_local, 2, unroll=1):
                     c = cum_base + local
                     if seen < c:  # the other instance's chunk: release its stages
-                        with kk.consume():
-                            pass
-                        with beta.consume():
-                            pass
+                        kk.consume_unread()
+                        beta.consume_unread()
                     seen = c + 1
                     kh = kk.wait()
                     acc = cute.make_rmem_tensor((8,), Float32)
@@ -1183,6 +1182,9 @@ class KdaSummary(WarpSpecialized):
                 cum_base += n_local
                 sched, tile = next_tile(sched)
             work.advance()
+        if seen < cum_base:  # the other instance took the last chunk: release its stages
+            kk.consume_unread()
+            beta.consume_unread()
         return kk, beta, tinv, sched, work
 
     # ---- tcgen05 MMA (warp 13) ------------------------------------------------------------

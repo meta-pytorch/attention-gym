@@ -266,6 +266,12 @@ read alternate ones; passing over the other instance's epochs this way dropped o
 `fence.proxy.async` per chunk and made the kernel 0.9-1.7% faster (GB300, CuTeDSL 4.8.1,
 8x4096 H32: 451.3 → 447.1 us with per-instance bodies, 453.5 → 445.9 us with a shared body).
 
+Pass over every epoch the end joins, including the ones after its last read before the role
+returns. A stage released by fewer consumers than join it never refills, so a producer that
+waits on it again, for a later work item or to drain its stages before exit, hangs. The KDA
+round-robin roles count epochs across work items and release the other instance's last
+chunk on exit.
+
 `commit(signal=False)` and `release(signal=False)` omit **the signal and all its fences**,
 including defaults. Other async work, including TMA stores and TMEM aliases, still needs
 its own completion waits and proxy fences.
