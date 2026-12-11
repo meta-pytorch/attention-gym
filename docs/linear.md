@@ -838,22 +838,24 @@ gradients keep their bits wherever the backward's own chain walked like the forw
 on tensor cores; there the gradients now follow the forward's states (at 1 x 8192 tokens and 8
 heads, 8 of 8.4M dgate values moved, by 8e-11 relative). On a GB300 (CUDA graphs, BF16) a
 train step took 12.6% less time for KDA and 9% less for GDN at 1 x 32768 and 1 x 65536 tokens
-with 16 heads. Under `torch.compile` the buffer is sized from the sequence count alone, so the
+with 16 heads. Under `torch.compile` the buffer is sized without reading the plans, so the
 graph does not guard on the token count. It holds `min(16, num_sm // (N·H))` states per sequence
-whenever that is at least two (a chain backward is possible), and twice as many more when it is
-at least three (a chain forward is possible), even for token counts whose plans do not pair: 27
-MiB at 1 x 8192 tokens and 16 heads on a GB300, of which the chained plans use 18. Packs with
-fewer slots get an empty buffer, and PyTorch's tensor metadata guards on emptiness, so they share
-a second graph. `chunk_gdn` hands its backward only a chain forward's states: under `torch.compile`
-a differentiated call allocates `2 * N * min(16, num_sm // (N·H))` FP32 states whenever that
-slot budget is at least three, even for token counts that do not chain (18 MiB at 1 x 2048
-tokens and 16 heads on a GB300), and packs with `N·H > num_sm / 3` get an empty buffer and their
-own graph. The length-aware chain of larger packs (`N·H > num_sm / 2`) never meets an uncut
-forward, but its forward and backward build the same piece table from the lengths, so it keeps
-`X` and `M` too: two FP32 states per slot of its `N + num_sm // H` slots (34 MiB at 8 sequences
-and 16 heads on a GB200). Under `torch.compile` KDA allocates them for every such pack (the
-length threshold is a token count), so its buffer is no longer empty there and those packs share
-the first graph.
+whenever that is at least two (a chain backward is possible), and twice as many when it is at
+least three (a chain forward's `X` and `M` replace the uncut forward's entry states), even for
+token counts whose plans do not pair: 18 MiB at 1 x 8192 tokens and 16 heads on a GB300, all of
+which the chained plans use. `chunk_gdn` hands its backward only a chain forward's states: under
+`torch.compile` a differentiated call allocates `2 * N * min(16, num_sm // (N·H))` FP32 states
+whenever that slot budget is at least three, even for token counts that do not chain (18 MiB at
+1 x 2048 tokens and 16 heads on a GB300), and packs with `N·H > num_sm / 3` get an empty buffer
+and their own graph. The length-aware chain of larger packs (`N·H > num_sm / 2`) never meets an
+uncut forward, but its forward and backward build the same piece table from the lengths, so it
+keeps `X` and `M` too: two FP32 states per slot of its `N + num_sm // H` slots (34 MiB at 8
+sequences and 16 heads on a GB200). Under `torch.compile` KDA allocates them for every such pack
+whose mean length reaches its threshold, and two sentinel states for shorter ones (2 MiB at 16
+heads whatever the sequence count), from the symbolic token and sequence counts. PyTorch's
+tensor metadata guards on whether a buffer is empty, so the sentinel keeps those packs on the
+first graph. Packs whose heads leave each fewer than two SMs (`H > num_sm / 2`) chain neither
+way; their buffer is empty and they compile a second graph.
 
 ² Triton uses 64-token chunks and its own factorization. It builds diagonal inverse blocks in
 FP32 and stores the assembled inverse and attention scores in the Q/K/V kernel dtype. Its

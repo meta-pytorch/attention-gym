@@ -182,17 +182,18 @@ def test_retained_graph_backward_reads_unchanged_states(op) -> None:
 @pytest.mark.parametrize("length_aware", [False, True], ids=["default", "length_aware"])
 @pytest.mark.parametrize("op", ["kda", "gdn"])
 def test_compiled_row_bound_holds_every_chain_forward(op, length_aware, monkeypatch) -> None:
-    """The rows ``torch.compile`` allocates from the sequence count hold the ``X`` and ``M`` of
-    every token count whose plans pair, the length-aware chain's of crowded packs included."""
+    """The rows ``torch.compile`` allocates from the token and sequence counts hold the ``X``
+    and ``M`` of every token count whose plans pair, the length-aware chain's of crowded packs
+    included."""
     device = torch.device("cuda")
     driver = _driver(op)
     if length_aware:
         monkeypatch.setattr(driver, "LENGTH_AWARE_MIN_MEAN_TOKENS", 0)
     for num_seqs in (1, 2, 3, 4, 8, 16):
         for heads in (1, 2, 4, 8, 16, 32):
-            bound = driver.entry_state_rows_bound(num_seqs, heads, device)
-            for tokens in (64 << shift for shift in range(13)):
-                slots = driver.chain_state_slots(num_seqs * tokens, num_seqs, heads, 128, device)
+            for tokens in (num_seqs * 64 << shift for shift in range(13)):
+                bound = driver.entry_state_rows_bound(tokens, num_seqs, heads, device)
+                slots = driver.chain_state_slots(tokens, num_seqs, heads, 128, device)
                 assert 2 * slots <= bound, (num_seqs, heads, tokens)
 
 
@@ -224,7 +225,7 @@ def test_length_aware_chain_reads_the_forward_chain_states(op, monkeypatch) -> N
 
 @pytest.mark.parametrize("op", ["kda", "gdn"])
 def test_compiled_training_keeps_the_eager_bits(op) -> None:
-    """Under ``torch.compile`` the forward saves a row bound sized from the sequence count; the
+    """Under ``torch.compile`` the forward saves a row bound sized from the symbolic shape; the
     gradients keep the eager call's bits."""
     tokens, heads, _ = _paired_shape(op)
     operands, *_ = _inputs(op, tokens, heads)
@@ -293,6 +294,37 @@ def test_gdn_compiles_once_across_token_counts() -> None:
             assert torch.equal(compiled_output, eager_output), tokens
             for name, got, want in zip(("dq", "dk", "dv", "dgate", "dbeta"), actual, eager):
                 assert torch.equal(got, want), (tokens, name)
+
+
+def test_gdn_saved_state_head_compiles_once_across_chain_rows() -> None:
+    """The GDN backward head that reads a chain forward's ``X`` and ``M`` runs no forward
+    state chain, so packs whose state chains take different rows per CTA share its compile;
+    the tail runs the reverse chain at each pack's own rows."""
+    from attn_gym.linear._delta_rule.warpdrive.bundles import gdn_chain_backward
+    from attn_gym.linear._delta_rule.warpdrive.drivers import gdn
+    from attn_gym.linear._delta_rule.warpdrive.piece_chain import chain_rows_per_cta
+
+    device = torch.device("cuda")
+    num_sm = torch.cuda.get_device_properties(device).multi_processor_count
+    tokens = 8192
+    heads_by_rows = {
+        chain_rows_per_cta(128, 128, 1, heads, num_sm): heads
+        for heads in (4, 8, 16, 32)
+        if gdn.chain_state_slots(tokens, 1, heads, 128, device)
+    }
+    if len(heads_by_rows) < 2:
+        pytest.skip("no two paired head counts take different chain rows on this GPU")
+    head = gdn_chain_backward._compile_chain_backward_head
+    tail = gdn_chain_backward._compile_chain_backward_tail
+    head.cache_clear()
+    tail.cache_clear()
+    for heads in list(heads_by_rows.values())[:2]:
+        operands, state, d_final, d_output, cu = _inputs("gdn", tokens, heads)
+        rows = _entry_state_rows("gdn", operands[3], operands[2], cu)
+        *_, saved = _forward("gdn", operands, state, cu, rows)
+        _backward("gdn", operands, d_output, cu, state, d_final, saved)
+    assert head.cache_info().currsize == 1, head.cache_info()
+    assert tail.cache_info().currsize == 2, tail.cache_info()
 
 
 def test_gdn_chain_state_ops_pass_opcheck() -> None:

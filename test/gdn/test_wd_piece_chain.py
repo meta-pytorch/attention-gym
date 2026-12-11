@@ -220,6 +220,31 @@ def test_length_aware_chain_tables_split_only_long_sequences():
     assert buf["summary_rows"].tolist() == [0] * 9
 
 
+@pytest.mark.parametrize(
+    ("slots", "length_aware_sms", "shrink"),
+    [(8, 148, None), (16, 148, None), (7, 0, None), (17, 148, "cu_pieces"), (17, 148, "items")],
+    ids=["one-per-sequence", "one-short", "shared-wave", "cu-pieces", "work-items"],
+)
+def test_chain_tables_reject_too_little_capacity(slots, length_aware_sms, shrink):
+    """The standalone launch rejects, before dispatch, slots or buffers smaller than its piece
+    rule fills: the skewed pack's length-aware table fills 12 of 8 + 148 // 16 slots."""
+    lens = [16384, 8192, 4096, 2048, 1024, 512, 256, 256]
+    _, buf = chain_buffers(len(lens), slots, 16)
+    if shrink == "cu_pieces":
+        buf["cu_pieces"] = buf["cu_pieces"][:-1]
+    elif shrink == "items":
+        buf["work_items"] = buf["work_items"][:-1]
+    with pytest.raises(ValueError, match="slots|rows"):
+        pc().build_chain_tables(
+            cu_of(lens),
+            buf,
+            piece_slots=slots,
+            heads_out=16,
+            b_t=64,
+            length_aware_sms=length_aware_sms,
+        )
+
+
 def test_checked_length_aware_chain_tables_agree():
     """The index-checked build of the length-aware table builds the unchecked tables."""
     lens = [(i * 53) % 700 for i in range(1100)] + [400000]

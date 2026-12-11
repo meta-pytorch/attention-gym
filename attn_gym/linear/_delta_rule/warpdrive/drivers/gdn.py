@@ -30,10 +30,10 @@ from .plan import BackwardPlan as _BackwardPlan
 from .plan import (
     ChainCost,
     chain_buffers,
-    chain_state_rows_bound,
     chain_state_views,
     int32,
     paired_chain_slots,
+    saved_state_rows_bound,
     split_scratch,
     tma_slots,
     work_item_table,
@@ -58,9 +58,12 @@ CHAIN_COST_BWD = {
 
 # NOTE [Length-aware chain plan] in plan.py; off. Its chain forward runs T^-1 as its own pass
 # and launches the summary and state chain even when no sequence splits, so on GB200 (148 SMs,
-# H16, D=128, BF16; CUDA-graph train steps from benchmarks/chunk_delta.py, 2026-12-11)
-# balanced 8-sequence packs trained 8-24% slower than uncut at 1024-8192 tokens per sequence,
-# while skewed 32768-token packs ran 0.3-0.6x. GB300 is unmeasured.
+# H16, D=128, BF16; CUDA-graph train steps, 2026-12-11, before the backward read the forward's
+# piece states) balanced 8-sequence packs trained 8-24% slower than uncut at 1024-8192 tokens
+# per sequence, while skewed 32768-token packs ran 0.3-0.6x. Reproduce with
+# `benchmarks/chunk_delta.py --op gdn --head-dim 128 --case packed_8x{1024,3072,4096,8192}_h16
+# --case packed_skewed_h16 --case packed_30k_plus7_h16`, once as is and once with
+# `--length-aware-tokens 0`. GB300 is unmeasured.
 LENGTH_AWARE_MIN_MEAN_TOKENS = None
 
 
@@ -317,10 +320,13 @@ def chain_state_rows(tokens: int, num_seqs: int, heads_out: int, dim_v: int, dev
     return 2 * chain_state_slots(tokens, num_seqs, heads_out, dim_v, device)
 
 
-def entry_state_rows_bound(num_seqs, heads_out: int, device):
-    """``chain_state_rows`` for any token count, from the sequence count alone (a symbolic size
-    under ``torch.compile``); see ``chain_state_rows_bound``."""
-    return chain_state_rows_bound(num_seqs, heads_out, device, LENGTH_AWARE_MIN_MEAN_TOKENS)
+def entry_state_rows_bound(tokens, num_seqs, heads_out: int, device):
+    """Rows that hold ``chain_state_rows`` of any pack of ``tokens`` tokens in ``num_seqs``
+    sequences, without a guard on either (symbolic sizes under ``torch.compile``); see
+    ``saved_state_rows_bound``."""
+    return saved_state_rows_bound(
+        tokens, num_seqs, heads_out, device, LENGTH_AWARE_MIN_MEAN_TOKENS
+    )
 
 
 def gdn_backward(

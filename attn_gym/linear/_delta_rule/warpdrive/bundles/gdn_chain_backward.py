@@ -315,7 +315,7 @@ def _compile_chain_backward_head(
     """Compile the chain-backward head over the upstream dynamic-layout tensor ABI; a nonzero
     ``length_aware_sms`` builds the length-aware piece table (NOTE [Length-aware pieces] in
     ``piece_chain``). Without an H (``h_dtype`` None), ``X`` and ``M`` hold a chain forward's
-    piece states."""
+    piece states and the head runs no state chain, so ``chain_rows`` goes unread."""
     forward_states = h_dtype is None
     tensor = partial(make_dynamic_signature_tensor, use_int64_offsets=use_int64_offsets)
     counter = partial(tensor, cutlass.Int32, 1, assumed_align=4)
@@ -645,7 +645,10 @@ def build_chain_backward(
         buffers["dseed"],
         buffers["dstate0"],
     )
-    geometry = (int(num_sm), q.shape[2], v.shape[2], int(chain_rows), wide)
+    dims = (int(num_sm), q.shape[2], v.shape[2])
+    # Only the forward state chain reads the head's chain_rows; reading the forward's X and M
+    # (no H) skips it, so those heads share one compile across chain_rows.
+    head_rows = 0 if buffers["state_h"] is None else int(chain_rows)
     head = _compile_chain_backward_head.by_args(
         *operand_dtypes,
         offsets_dtype(cu_seqlens),
@@ -653,7 +656,9 @@ def build_chain_backward(
         floating_tensor_dtype(buffers["state_m"]),
         floating_tensor_dtype(buffers["state_x"]),
         floating_tensor_dtype(buffers["seed"]),
-        *geometry,
+        *dims,
+        head_rows,
+        wide,
         int(length_aware_sms),
     )
     tail = _compile_chain_backward_tail.by_args(
@@ -662,7 +667,9 @@ def build_chain_backward(
         floating_tensor_dtype(buffers["state_dx_end"]),
         floating_tensor_dtype(buffers["dseed"]),
         floating_tensor_dtype(buffers["dstate0"]),
-        *geometry,
+        *dims,
+        int(chain_rows),
+        wide,
     )
     return head, tail
 

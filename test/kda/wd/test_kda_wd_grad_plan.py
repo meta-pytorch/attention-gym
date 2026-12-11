@@ -349,23 +349,37 @@ def test_every_sm_budget_has_fixtures(num_sm, monkeypatch) -> None:
     assert _compile_fixture() is not None
 
 
-def test_compiled_entry_state_rows_hold_every_backward_piece() -> None:
-    """Under ``torch.compile`` the rows come from the sequence count alone: enough for any
-    token count's backward pieces, and only the length-aware chain's ``X`` and ``M`` when no
-    shared-wave backward of that pack can chain."""
+@pytest.mark.parametrize("num_sm", [120, 148, 152])
+def test_compiled_entry_state_rows_hold_every_backward_piece(num_sm, monkeypatch) -> None:
+    """Under ``torch.compile`` the rows come from the token and sequence counts (symbolic
+    there, so no guard on either): enough for any token count's saved piece states. A pack too
+    crowded for a shared-wave backward holds the length-aware chain's ``X`` and ``M`` once its
+    mean length takes that chain, and two sentinel rows below it (1024 x 4 tokens at 16 heads
+    held 2,066 states, 2 GiB, before). With a per-head budget under two SMs nothing chains and
+    it holds none."""
     from attn_gym.linear._delta_rule.warpdrive import piece_chain
-    from attn_gym.linear._delta_rule.warpdrive.drivers import kda
+    from attn_gym.linear._delta_rule.warpdrive.drivers import kda, plan
 
+    monkeypatch.setattr(plan, "_num_sm", lambda device: num_sm)
     device = torch.device("cuda")
-    num_sm = torch.cuda.get_device_properties(device).multi_processor_count
-    for num_seqs, heads in ((1, 8), (1, 16), (1, 64), (4, 8), (8, 16)):
-        rows = kda.entry_state_rows_bound(num_seqs, heads, device)
-        for tokens in (96, 512, 1040, 2048, 8192, 32768):
-            pieces = kda.entry_state_pieces(num_seqs * tokens, num_seqs, heads, 128, device)
-            assert num_seqs * pieces <= rows, (num_seqs, heads, tokens)
-        if num_sm // (num_seqs * heads) < piece_chain.CHAIN_MIN_PIECES_REVERSE:
-            slots = piece_chain.min_piece_slots(num_seqs, heads, num_sm)
-            assert rows == 2 * slots, (num_seqs, heads)
+    mean = kda.LENGTH_AWARE_MIN_MEAN_TOKENS
+    shapes = ((1, 8), (1, 16), (1, 64), (1, 128), (4, 8), (8, 16), (1024, 16))
+    for num_seqs, heads in shapes:
+        crowded = num_sm // (num_seqs * heads) < piece_chain.CHAIN_MIN_PIECES_REVERSE
+        for length in (4, 96, 512, 1040, 2048, mean - 16, mean, 8192, 32768):
+            tokens = num_seqs * length
+            rows = kda.entry_state_rows_bound(tokens, num_seqs, heads, device)
+            saved = kda.saved_state_rows(tokens, num_seqs, heads, 128, device)
+            assert saved <= rows, (num_seqs, heads, length)
+            if not crowded:
+                continue
+            if num_sm // heads < 2:
+                expected = 0
+            elif length >= mean:
+                expected = 2 * piece_chain.min_piece_slots(num_seqs, heads, num_sm)
+            else:
+                expected = 2
+            assert rows == expected, (num_seqs, heads, length)
 
 
 def _compile_fixture():
@@ -403,12 +417,13 @@ def _compile_fixture():
 
 
 def test_entry_states_under_fullgraph_compile() -> None:
-    """The buffer is sized from the sequence count alone, so one ``torch.compile`` graph serves
-    every token count's pairing of the plans: an uncut forward's entry states seed the backward,
-    a chain forward's ``X`` and ``M`` replace the backward's own, and an uncut backward leaves
-    the buffer unread (a stale read would move the gradients). Packs with under two slots per
-    sequence allocate the length-aware chain's ``X`` and ``M``, which a pack of a long enough
-    mean length reads, so the same graph serves them. The gradients keep the eager bits."""
+    """The buffer is sized from the symbolic token and sequence counts without a guard, so one
+    ``torch.compile`` graph serves every token count's pairing of the plans: an uncut forward's
+    entry states seed the backward, a chain forward's ``X`` and ``M`` replace the backward's
+    own, and an uncut backward leaves the buffer unread (a stale read would move the gradients).
+    Packs with under two slots per sequence allocate the length-aware chain's ``X`` and ``M``
+    when their mean length takes it and two sentinel rows when it does not, so the same graph
+    serves them. The gradients keep the eager bits."""
     from attn_gym.linear._delta_rule.warpdrive.drivers import kda
 
     fixture = _compile_fixture()

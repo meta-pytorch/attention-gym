@@ -18,7 +18,12 @@ from attn_gym._backends.arch import cuda_runs_sm100_kernels
 from attn_gym.linear import chunk_gdn, chunk_kda
 from attn_gym.testing import cumulative_sequence_offsets
 from attn_gym.testing.gdn import gdn_reference_vjp, make_gdn_test_inputs
-from attn_gym.testing.kda import kda_reference_vjp, make_gaussian_kda_inputs
+from attn_gym.testing.kda import (
+    assert_matches_low_precision_reference,
+    kda_reference_vjp,
+    make_gaussian_kda_inputs,
+    relative_rms_error,
+)
 
 pytestmark = pytest.mark.skipif(
     not cuda_runs_sm100_kernels(), reason="the warpdrive chain requires an SM100-family GPU"
@@ -66,20 +71,20 @@ def _run(op, inputs, cu_seqlens, cotangents):
     return (output, final, *torch.autograd.grad((output, final), leaves, cotangents))
 
 
-def _reference(op, inputs, cu_seqlens, cotangents):
-    """FP64 output, final state and gradients of the ``REFERENCE_HEADS``."""
+def _reference(op, inputs, cu_seqlens, cotangents, dtype):
+    """Output, final state and gradients of the ``REFERENCE_HEADS`` in ``dtype``."""
     heads = REFERENCE_HEADS
     operands = [t[:, :, heads] for t in inputs[:5]] + [inputs[5][:, heads]]
     d_output, d_final = cotangents[0][:, :, heads], cotangents[1][:, heads]
     if op == "kda":
         outputs, grads = kda_reference_vjp(
-            operands, (d_output, d_final), dtype=torch.float64, cu_seqlens=cu_seqlens
+            operands, (d_output, d_final), dtype=dtype, cu_seqlens=cu_seqlens
         )
     else:
         outputs, grads = gdn_reference_vjp(
             operands,
             d_output,
-            precision=torch.float64,
+            precision=dtype,
             d_final_state=d_final,
             cu_seqlens=cu_seqlens,
         )
@@ -92,7 +97,9 @@ def test_length_aware_chain_matches_fp64_like_the_uncut_plan(monkeypatch, op, ga
     """Output, final state and every gradient, the entry state's included, through a seeded
     pack with an empty sequence. Both directions take the same length-aware plan. On GB200 the
     two plans' relative errors agreed to 1% (3e-3 for BF16 tokens; weak gates carry the
-    composed states furthest)."""
+    composed states furthest). The pointwise budget against FP64 catches one wrong token, at a
+    piece boundary for instance, that the pack's aggregate error would dilute; the empty
+    sequence passes its entry state and final-state cotangent through unchanged."""
     driver = _driver(op)
     inputs, cu_seqlens = _inputs(op, gate_scale)
     tokens, heads, num_seqs = cu_seqlens[-1].item(), _heads(), len(SKEWED)
@@ -113,17 +120,23 @@ def test_length_aware_chain_matches_fp64_like_the_uncut_plan(monkeypatch, op, ga
     assert forward.piece_slots(num_seqs, heads) == backward.piece_slots(num_seqs, heads)
     chain = _run(op, inputs, cu_seqlens, cotangents)
 
-    reference = _reference(op, inputs, cu_seqlens, cotangents)
+    reference, low = (
+        _reference(op, inputs, cu_seqlens, cotangents, dtype)
+        for dtype in (torch.float64, torch.float32)
+    )
     names = ("o", "final", "dq", "dk", "dv", "dgate", "dbeta", "dstate")
-    for name, got, base, want in zip(names, chain, uncut, reference, strict=True):
-        state = name in ("final", "dstate")
-        want = want.double()
+    for name, got, base, want, want_low in zip(names, chain, uncut, reference, low, strict=True):
+        heads = (slice(None),) * (1 if name in ("final", "dstate") else 2) + (REFERENCE_HEADS,)
+        got, base = got[heads], base[heads]
+        errors = relative_rms_error(got, want), relative_rms_error(base, want)
+        assert errors[0] <= 1.05 * errors[1] + 1e-6, (name, *errors)
+        assert_matches_low_precision_reference(
+            got, want, want_low, name, source_dtype=inputs[2].dtype
+        )
 
-        def error(actual, state=state, want=want):
-            actual = actual[:, REFERENCE_HEADS] if state else actual[:, :, REFERENCE_HEADS]
-            return ((actual.double() - want).norm() / want.norm()).item()
-
-        assert error(got) <= 1.05 * error(base) + 1e-6, (name, error(got), error(base))
+    empty = SKEWED.index(0)
+    assert torch.equal(chain[1][empty], inputs[5][empty])
+    assert torch.equal(chain[7][empty], cotangents[1][empty])
 
 
 def test_length_aware_chain_hands_no_entry_states() -> None:

@@ -13,7 +13,6 @@ from dataclasses import replace
 
 import torch
 
-from attn_gym._backends.arch import get_device_properties
 from attn_gym._backends.cute.utils import align_tensor_base
 from attn_gym.linear._delta_rule.triton.group_sum import group_sum
 from attn_gym.linear.types import StateCheckpoints
@@ -26,16 +25,16 @@ from ..common import KDA_B_T as B_T
 from ..common import TORCH_NAMES, chunk_series_rows
 from ..kda_common import a_record_words, operand_dtypes
 from ..kda_recompute import checkpoint_rows
-from ..piece_chain import CHAIN_MAX_PIECES, CHAIN_MIN_PIECES_REVERSE, chain_rows_per_cta
+from ..piece_chain import chain_rows_per_cta
 from .entry_states import entry_state_shape
 from .plan import BackwardPlan as _BackwardPlan
 from .plan import (
     ChainCost,
     chain_buffers,
-    chain_state_rows_bound,
     chain_state_views,
     int32,
     paired_chain_slots,
+    saved_state_rows_bound,
     split_scratch,
     tma_slots,
     work_item_table,
@@ -52,9 +51,12 @@ CHAIN_COST_BWD = {128: ChainCost(piece=1.0, overhead_tokens=256)}
 TWO_PIECE_MIN_MEAN_TOKENS = 2048
 PREP_TILE_FRACTION = 0.475
 # NOTE [Length-aware chain plan] in plan.py. Measured on GB200 (148 SMs, H16, D=128, BF16)
-# with CUDA-graph train steps from benchmarks/chunk_delta.py, 2026-12-11: a balanced
-# 8-sequence pack paid 9.4% at 1024 tokens per sequence, 2.8% at 3072 and 1.7% at 4096;
-# skewed 32768-token packs ran 0.25-0.5x the uncut plan. GB300 is unmeasured.
+# with CUDA-graph train steps, 2026-12-11, before the backward read the forward's piece states:
+# a balanced 8-sequence pack paid 9.4% at 1024 tokens per sequence, 2.8% at 3072 and 1.7% at
+# 4096; skewed 32768-token packs ran 0.25-0.5x the uncut plan. Reading them cut the skewed
+# packs' steps about 12% more. Reproduce with `benchmarks/chunk_delta.py --op kda --case
+# packed_8x{1024,3072,4096}_h16 --case packed_skewed_h16 --case packed_30k_plus7_h16`, once
+# as is and once with `--length-aware-tokens off`. GB300 is unmeasured.
 LENGTH_AWARE_MIN_MEAN_TOKENS = 3072
 
 
@@ -389,22 +391,16 @@ def saved_state_rows(tokens: int, num_seqs: int, heads_out: int, dim_v: int, dev
     return num_seqs * entry_state_pieces(tokens, num_seqs, heads_out, dim_v, device)
 
 
-def entry_state_rows_bound(num_seqs, heads_out: int, device):
-    """Rows that hold any shape's saved piece states, from the sequence count alone (a symbolic
-    size under ``torch.compile``): an uncut forward's entry states take one row per backward
-    piece, a wave of at most ``CHAIN_MAX_PIECES`` slots per sequence, and no backward chains
-    below ``CHAIN_MIN_PIECES_REVERSE`` slots (0 rows); a chain forward's ``X`` and ``M``, the
-    length-aware chain's of crowded packs included, take ``chain_state_rows_bound``. The buffer
-    is allocated even for token counts whose plans do not pair (the backward runs uncut): sizing
-    it from the token count would guard the graph on it. PyTorch's tensor metadata guards on
-    whether the buffer is empty, so packs that can chain neither way (a per-head budget under
-    two SMs) compile their own graph."""
-    num_sm = get_device_properties(device).multi_processor_count
-    slots = num_sm // (num_seqs * heads_out)
-    chains = torch.sym_min(1, slots // CHAIN_MIN_PIECES_REVERSE)  # 0 or 1, without a guard
-    entries = num_seqs * torch.sym_min(CHAIN_MAX_PIECES, slots) * chains
-    return entries + chain_state_rows_bound(
-        num_seqs, heads_out, device, LENGTH_AWARE_MIN_MEAN_TOKENS
+def entry_state_rows_bound(tokens, num_seqs, heads_out: int, device):
+    """Rows that hold ``saved_state_rows`` of any pack of ``tokens`` tokens in ``num_seqs``
+    sequences, without a guard on either (symbolic sizes under ``torch.compile``): an uncut
+    forward's entry states or a chain forward's ``X`` and ``M`` (``saved_state_rows_bound``).
+    The buffer is allocated even for token counts whose plans do not pair (the backward runs
+    uncut): sizing it from the plans would guard the graph on the token count. PyTorch's tensor
+    metadata guards on whether the buffer is empty, so packs that can chain neither way (a
+    per-head budget under two SMs) compile their own graph."""
+    return saved_state_rows_bound(
+        tokens, num_seqs, heads_out, device, LENGTH_AWARE_MIN_MEAN_TOKENS, entry_states=True
     )
 
 

@@ -405,23 +405,47 @@ def chain_state_views(
     return {"state_x": rows[:num_pieces], "state_m": rows[num_pieces : 2 * num_pieces]}
 
 
-def chain_state_rows_bound(num_seqs, heads_out: int, device, length_aware_tokens: int | None):
-    """Rows of the ``X`` and ``M`` a chain forward saves (``chain_state_views``) for any token
-    count of ``num_seqs`` sequences, from the sequence count alone (a symbolic size under
-    ``torch.compile``, which then does not guard on the token count): every shared-wave piece
-    table is one wave of at most ``CHAIN_MAX_PIECES`` slots per sequence, and no forward chains
-    below ``CHAIN_MIN_PIECES`` slots. Below ``CHAIN_MIN_PIECES_REVERSE`` slots a driver whose
-    ``length_aware_tokens`` enables the length-aware chain may chain ``num_seqs`` plus the
-    per-head SM budget slots (``min_piece_slots``; NOTE [Length-aware chain plan])."""
+def saved_state_rows_bound(
+    tokens,
+    num_seqs,
+    heads_out: int,
+    device,
+    length_aware_tokens: int | None,
+    *,
+    entry_states: bool = False,
+):
+    """Rows of the piece states a forward saves for its backward (NOTE [Piece entry states] in
+    ``drivers.kda``) for every pack of ``tokens`` tokens in ``num_seqs`` sequences whose
+    plans pair, without reading any plan: both may be symbolic sizes under ``torch.compile``,
+    and nothing here guards on them. The rows hold the largest of three exclusive layouts:
+
+    - A shared-wave chain forward's ``X`` and ``M`` (``chain_state_views``): its piece table
+      is one wave of at most ``CHAIN_MAX_PIECES`` slots per sequence, and no forward chains
+      below ``CHAIN_MIN_PIECES`` slots.
+    - With ``entry_states``, an uncut forward's entry states, one per backward piece of the
+      same wave; no backward chains below ``CHAIN_MIN_PIECES_REVERSE`` slots.
+    - Below that, the length-aware chain's ``X`` and ``M`` in ``num_seqs`` plus the per-head
+      SM budget slots (``min_piece_slots``) for packs of a mean length of at least
+      ``length_aware_tokens`` (NOTE [Length-aware chain plan]). Shorter packs there get two
+      sentinel rows: PyTorch's tensor metadata guards on whether a buffer is empty, so an
+      empty one would compile them a second graph.
+    """
     num_sm = _num_sm(device)
     slots = num_sm // (num_seqs * heads_out)
-    chains = torch.sym_min(1, slots // CHAIN_MIN_PIECES)  # 0 or 1, without a guard
-    rows = 2 * num_seqs * torch.sym_min(CHAIN_MAX_PIECES, slots) * chains
+    wave = num_seqs * torch.sym_min(CHAIN_MAX_PIECES, slots)
+    # Each sym_min(1, ...) is 0 or 1 without a guard.
+    rows = 2 * wave * torch.sym_min(1, slots // CHAIN_MIN_PIECES)
+    backward_chains = torch.sym_min(1, slots // CHAIN_MIN_PIECES_REVERSE)
+    if entry_states:
+        rows = torch.sym_max(rows, wave * backward_chains)
     budget = num_sm // heads_out
     if length_aware_tokens is None or budget < 2:
         return rows
-    crowded = 1 - torch.sym_min(1, slots // CHAIN_MIN_PIECES_REVERSE)  # 0 or 1, without a guard
-    return rows + 2 * (num_seqs + budget) * crowded
+    long_enough = (
+        torch.sym_min(1, tokens // (num_seqs * length_aware_tokens)) if length_aware_tokens else 1
+    )
+    length_aware = 2 * (1 - backward_chains) * torch.sym_max(1, (num_seqs + budget) * long_enough)
+    return torch.sym_max(rows, length_aware)
 
 
 def chain_buffers(

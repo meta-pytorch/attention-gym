@@ -69,7 +69,7 @@ def entry_state_rows(gate: Tensor, value: Tensor, cu_seqlens: Tensor):
 
     num_seqs, heads = cu_seqlens.shape[0] - 1, gate.shape[2]
     if torch.compiler.is_compiling():
-        return driver.entry_state_rows_bound(num_seqs, heads, gate.device)
+        return driver.entry_state_rows_bound(gate.shape[1], num_seqs, heads, gate.device)
     rows = driver.chain_state_rows(gate.shape[1], num_seqs, heads, value.shape[-1], gate.device)
     return rows or None
 

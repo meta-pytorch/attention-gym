@@ -1531,8 +1531,28 @@ def build_chain_tables(
     ``cu_pieces``, ``main_rows``, ``summary_rows``, ``main_count``, ``summary_count``,
     ``work_items``, optional ``work_items_summary``, ``scheduler``). ``tokens`` bounds
     ``cu_seqlens[-1]``; the default bounds nothing. ``checked`` runs the kernel's
-    index-checked build; a nonzero ``length_aware_sms`` the length-aware piece table."""
+    index-checked build; a nonzero ``length_aware_sms`` the length-aware piece table. Slots
+    and buffers too small for the piece rule's most filled table raise before the launch."""
+    num_seqs = cu_seqlens.shape[0] - 1
+    min_slots = min_piece_slots(num_seqs, heads_out, length_aware_sms)
+    if piece_slots < min_slots:
+        raise ValueError(
+            f"{num_seqs} sequences need at least {min_slots} piece slots, got {piece_slots}"
+        )
     summary = piece_table.get("work_items_summary")
+    capacities = {
+        "cu_pieces": piece_slots + 1,
+        "main_rows": num_seqs + 1,
+        "summary_rows": num_seqs + 1,
+        "work_items": piece_slots * heads_out,
+        "work_items_summary": piece_slots * heads_out if summary is not None else 0,
+    }
+    for name, need in capacities.items():
+        if need and piece_table[name].shape[0] < need:
+            raise ValueError(
+                f"{name} needs {need} rows for {piece_slots} piece slots, "
+                f"got {piece_table[name].shape[0]}"
+            )
     fn = compile_chain_tables(
         b_t, summary is not None, rows_b_t, use_int64_offsets, checked, length_aware_sms
     )
