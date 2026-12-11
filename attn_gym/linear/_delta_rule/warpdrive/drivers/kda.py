@@ -51,15 +51,15 @@ CHAIN_COST_BWD = {128: ChainCost(piece=1.0, overhead_tokens=256)}
 TWO_PIECE_MIN_MEAN_TOKENS = 2048
 PREP_TILE_FRACTION = 0.475
 # NOTE [Length-aware chain plan] in plan.py. Measured on GB200 (148 SMs, H16, D=128, BF16)
-# with CUDA-graph train steps, 2026-12-11, before the backward read the forward's piece states:
-# a balanced 8-sequence pack paid 9.4% at 1024 tokens per sequence, 2.8% at 3072 and 1.7% at
-# 4096; skewed 32768-token packs ran 0.25-0.5x the uncut plan. Reading them cut the skewed
-# packs' steps about 12% more. The current split-versus-uncut A/B: `python benchmarks/chunk_delta.py
-# --op kda --case=packed_8x{1024,3072,4096}_h16 --case packed_skewed_h16 --case
-# packed_30k_plus7_h16`, once with `--length-aware-tokens 0` and once with `off` (the numbers
-# above are from the split-only revision 5fce404d). With reuse (5bbc1adb), a GB300 (152 SMs)
-# matched the GB200 ratios within 0.01, but the balanced 8 x 4096 pack at 32 heads, which never
-# splits (4 SMs per head), paid 2.8% for the chain's extra launches (1.004x on GB200).
+# with CUDA-graph train steps, 2026-12-11, at the split-only revision 5fce404d: a balanced
+# 8-sequence pack paid 9.4% at 1024 tokens per sequence, 2.8% at 3072 and 1.7% at 4096; skewed
+# 32768-token packs ran 0.25-0.5x the uncut plan. Reading the forward's piece states (5bbc1adb)
+# cut the skewed packs' steps about 12% more. With it, a GB300 (152 SMs) matched the GB200
+# ratios within 0.01, but the balanced 8 x 4096 pack at 32 heads, which never splits (4 SMs per
+# head), ran 2.8% slower with the chain enabled (1.004x on GB200). The current split-versus-
+# uncut A/B: `python benchmarks/chunk_delta.py --op kda --case=packed_8x{1024,3072,4096}_h16
+# --case packed_skewed_h16 --case packed_30k_plus7_h16`, once with `--length-aware-tokens 0`
+# and once with `off`.
 LENGTH_AWARE_MIN_MEAN_TOKENS = 3072
 
 
@@ -130,10 +130,10 @@ def kda_forward(
       summaries would round apart from the forward's uncut scan.
     - A chain forward over the backward's own piece table (``chain_state_slots``) keeps its
       state chain's ``X`` and its summary's transitions ``M`` there, one row per piece slot
-      each in the chain layout ``[piece, head, V, K]``, ``X`` first. The backward then runs neither the
-      summary nor the forward state chain, whose walk may round apart from the forward's (its
-      paired launch can take the tensor-core walk where the forward took the FMA walk,
-      ``chain_rows_per_cta``).
+      each in the chain layout ``[piece, head, V, K]``, ``X`` first. The backward then runs
+      neither the summary nor the forward state chain, whose walk may round apart from the
+      forward's (its paired launch can take the tensor-core walk where the forward took the
+      FMA walk, ``chain_rows_per_cta``).
 
     ``kda_backward`` reads whichever the buffer holds; otherwise it is left untouched.
     """
