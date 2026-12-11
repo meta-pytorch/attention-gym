@@ -51,13 +51,13 @@ Without `--model`, the checker returns exit 1 for the baseline (conditional only
 The compiled no-fence profile also returns 1, even in model mode; an unknown file
 returns 2. Exact profile recognition is not a general-purpose PTX verifier.
 
-The pin is Lean 4.19.0, using only its standard library. On the original aarch64
-worktree an isolated release is available without changing the system toolchain:
+The pin is Lean 4.19.0 (`lean-toolchain`), using only its standard library. With elan
+this needs no default toolchain: `elan toolchain install leanprover/lean4:v4.19.0` once,
+then `lake` selects it from `lean-toolchain`.
 
-```sh
-cd formal/warpdrive
-PATH="$PWD/../../agent_space/toolchains/lean-4.19.0-linux_aarch64/bin:$PATH" lake build
-```
+**PTX version.** The semantics are cited against PTX ISA 9.5; the fixtures declare
+`.version 9.4`, which CuTeDSL 4.8.1 and 4.9.0 both still emit. [SpecVersions.md](SpecVersions.md)
+has the section-by-section 9.4→9.5 re-audit and what a CuTeDSL update does to each checker.
 
 ## What's proved
 

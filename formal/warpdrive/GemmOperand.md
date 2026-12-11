@@ -31,7 +31,8 @@ subject of [MmaHandoff.md](MmaHandoff.md) and the [ISA audit](MmaIsa.md).
 ## Footprint
 
 Row `r` of an operand with start `s` is the 32 bytes at `s + (r // 8) * SBO + (r % 8) * 128`
-([canonical K-major layout][canon]). Its two 16-byte chunks then move by the swizzle of
+([canonical K-major layout][canon]; PTX 9.5 writes this per-issue K-major shape as
+`((8,m),(T,2))`, see [SpecVersions.md](SpecVersions.md)). Its two 16-byte chunks then move by the swizzle of
 the absolute address, bits [4, 7) xor bits [7, 10), because base offset 0 places the
 pattern on a 1024-byte boundary. The decoder refuses any descriptor outside this form:
 another swizzling mode, absolute leading address, nonzero base offset, a stride offset
