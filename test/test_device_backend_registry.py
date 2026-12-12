@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from attn_gym import backends
-from attn_gym.linear import chunk_gdn, chunk_kda
+from attn_gym.linear import chunk_gdn, chunk_kda, chunk_mamba2
 
 TOKENS, HEADS, DIM = 8, 2, 16
 
@@ -74,6 +74,39 @@ def test_fused_call_runs_the_registered_handler(op_name, op):
     backends.unregister_device_backend(op_name, "cpu")
     with pytest.raises(ValueError, match="CUDA"):
         op(q, k, v, gate, beta, impl="fused")
+
+
+def test_mamba2_dispatch_preserves_raw_steps_and_backend_options():
+    x, B, C, z = torch.randn(4, 1, TOKENS, HEADS, DIM).unbind()
+    dt = torch.rand(1, TOKENS, HEADS)
+    A, D, bias = torch.rand(3, HEADS).unbind()
+    offsets = torch.tensor([0, 3, TOKENS], dtype=torch.int32)
+    state = torch.zeros(2, HEADS, DIM, DIM)
+    options = {"plugin_option": 1}
+
+    def handler(x_, dt_, A_, B_, C_, D_, z_, state_, **kwargs):
+        assert all(a is b for a, b in zip((x_, dt_, A_, B_, C_, D_, z_, state_), inputs))
+        assert kwargs["dt_bias"] is bias and kwargs["cu_seqlens"] is offsets
+        assert kwargs["dt_limit"] == (0.1, 2.0) and kwargs["dt_softplus"]
+        assert kwargs["output_final_state"] and kwargs["kernel_options"] is options
+        return x_, state_
+
+    backends.register_device_backend("chunk_mamba2", "cpu", handler)
+    inputs = (x, dt, A, B, C, D, z, state)
+    out, final = chunk_mamba2(
+        *inputs,
+        dt_bias=bias,
+        dt_softplus=True,
+        dt_limit=(0.1, 2.0),
+        cu_seqlens=offsets,
+        output_final_state=True,
+        kernel_options=options,
+    )
+    assert out is x and final is state
+    with pytest.raises(ValueError, match="dt must have shape"):
+        chunk_mamba2(x, dt[:, :-1], A, B, C, kernel_options=options)
+    with pytest.raises(ValueError, match="unsupported chunk_mamba2 kernel options"):
+        chunk_mamba2(x, dt, A, B, C, impl="reference", kernel_options=options)
 
 
 @pytest.mark.parametrize(
