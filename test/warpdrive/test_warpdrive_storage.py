@@ -184,8 +184,8 @@ def test_storage_declaration_errors():
         plan.buffer("B", cutlass.BFloat16, align=48)
     with pytest.raises(ValueError, match="needs 2048-byte alignment"):
         plan.buffer("B", cutlass.BFloat16, align=2048, overlaps=a)
-    with pytest.raises(ProtocolError, match="overlaps unknown buffer 'C'"):
-        plan.buffer("B", cutlass.BFloat16, overlaps="C")
+    with pytest.raises(TypeError, match="overlaps must be a SmemBuffer"):
+        plan.buffer("B", cutlass.BFloat16, overlaps="A")
     with pytest.raises(ProtocolError, match="not in this plan"):
         plan.buffer("B", cutlass.BFloat16, overlaps=SmemPlan().buffer("A", cutlass.BFloat16))
     with pytest.raises(ValueError, match="SmemBuffer or a non-empty"):

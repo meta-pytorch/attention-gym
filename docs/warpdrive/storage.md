@@ -95,7 +95,7 @@ the partitions for you.
 
 ## Overlapping buffers
 
-Use `overlaps=` to give the same bytes another layout or dtype:
+Pass a buffer from the same plan to `overlaps=` to give its bytes another layout or dtype:
 
 ```python
 k = self.smem_plan.buffer("K", cutlass.BFloat16, align=1024)
