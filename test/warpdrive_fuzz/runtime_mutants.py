@@ -320,7 +320,7 @@ MUTANTS = {
     "slots_shared_phase": (
         slots_shared_phase,
         "test_warpdrive.py",
-        "test_slots_payload_round_trip",
+        "test_slots_buffer_round_trip",
     ),
     "static_stride": (
         static_stride,

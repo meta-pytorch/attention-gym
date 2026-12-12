@@ -5,7 +5,7 @@ consumers; a release permits the producer to reuse it.
 
 ``derived_fences`` supplies two SMEM defaults: a release fence for thread consumers
 before a TMA refill, and a commit fence for thread producers before an Umma read.
-TMA fills imply SMEM even without ``payload=`` or ``buffer=``. External sides get no
+TMA fills imply SMEM even without ``buffer=``. External sides get no
 default fence. Cross-CTA placement does not change these defaults.
 
 ``check`` checks explicit overrides against annotations recorded while channel handles
@@ -123,7 +123,7 @@ def required(storage: str, mine, theirs) -> tuple[str, ...]:
 def derived_fences(chan) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """``(commit_fence, release_fence)`` derived from ``chan``'s mechanisms and storage."""
     producer = [default_access(chan.producer, "producer")]
-    if producer[0].agent != "tma" and chan.payload is None and not chan.buffers:
+    if producer[0].agent != "tma" and not chan.buffers:
         return (), ()
     consumers = [default_access(m, "consumer") for m in chan.mechanisms("consumer")]
     commit = () if chan.external == "producer" else required("smem", producer, consumers)
@@ -282,8 +282,6 @@ def _check_side(view: alias.AccessView, chan, side: str, pairs) -> FenceResult:
     }
     if not signalling:
         res.unverified.append("no signalling thread role")
-    if chan.payload is not None:
-        res.unverified.append("payload accesses are not recorded")
     mine = [s for s in view.for_fence_side(chan, producer) if s.role.name in signalling]
     theirs = view.for_fence_side(chan, not producer)
     for name in signalling:

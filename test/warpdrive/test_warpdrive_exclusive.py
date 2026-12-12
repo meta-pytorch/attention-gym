@@ -31,6 +31,7 @@ from attn_gym.warpdrive import (
     Ring,
     Sharing,
     Slots,
+    SmemPlan,
     StaticPersistent,
     Threads,
     Tmem,
@@ -62,7 +63,6 @@ def exclusive(n=4, consumer=Threads, **kw):
         consumer,
         consumer_roles=("a", "b"),
         consumer_sharing=Sharing.EXCLUSIVE,
-        payload=(cutlass.Int32, (N,)),
         **kw,
     )
 
@@ -75,7 +75,7 @@ class Toy(WarpSpecialized):
 
     @cute.kernel
     def kernel(self, out: cute.Tensor, n: cutlass.Int32, da: cutlass.Int64, db: cutlass.Int64):
-        self.begin_roles()
+        self.begin_roles(layouts={"words": cute.make_layout((N, self.kv.n))})
         self.run_roles(SimpleNamespace(out=out, n=n, delay_a=da, delay_b=db))
 
     @cute.jit
@@ -223,7 +223,9 @@ class Static(Toy):
     def __init__(self, mode: str = "ok"):
         self.mode = mode
         self.label = f"static_{mode}"
-        self.kv = exclusive(3)
+        self.smem_plan = SmemPlan()
+        words = self.smem_plan.buffer("words", cutlass.Int32)
+        self.kv = exclusive(3, buffer=words)
         self.join = Ring(2, Threads, Threads)
 
     @role(warps=0)
@@ -541,7 +543,9 @@ class Grouped(Toy):
     def __init__(self, stages: int, group: int):
         self.group = group
         self.label = f"grouped_{stages}_{group}"
-        self.kv = exclusive(stages)
+        self.smem_plan = SmemPlan()
+        words = self.smem_plan.buffer("words", cutlass.Int32)
+        self.kv = exclusive(stages, buffer=words)
         self.a_done = NamedBarrier(threads=64)
         self.b_done = NamedBarrier(threads=64)
 
@@ -602,7 +606,9 @@ class Halves(Toy):
     label = "halves"
 
     def __init__(self):
-        self.kv = exclusive(4, override={"empty_counts": 1})
+        self.smem_plan = SmemPlan()
+        words = self.smem_plan.buffer("words", cutlass.Int32)
+        self.kv = exclusive(4, buffer=words, override={"empty_counts": 1})
         self.a_done = NamedBarrier(threads=96)
         self.b_read = NamedBarrier(threads=64)
 

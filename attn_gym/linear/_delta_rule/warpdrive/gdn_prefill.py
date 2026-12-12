@@ -249,6 +249,7 @@ class GdnPrefill(WarpSpecialized):
         self.io_dtype = CUTE_DTYPES[dtype_name]
         compute = self.tinv_source == "compute"
         plan = self.smem_plan = SmemPlan()
+        ticket_buf = plan.buffer("Ticket", Int32)
         # SMEM keeps upstream's order: O and KQ first (allocated ahead of begin_roles, see
         # kernel), then the barriers, the gate/beta arrays and the 1024-byte aligned Tinv, A and
         # V tiles, which end at the 227 KB cap with d_v 128. The arrays must sit after KQ:
@@ -259,7 +260,7 @@ class GdnPrefill(WarpSpecialized):
         tinv_buf = plan.buffer("Tinv", self.io_dtype, align=1024)
         a_buf = plan.buffer("A", self.io_dtype, align=1024)
         v_buf = plan.buffer("V", self.io_dtype, align=1024)
-        self.ticket = Ring(TICKET_STAGES, Warps, Warps, payload=(Int32, (1,)))
+        self.ticket = Ring(TICKET_STAGES, Warps, Warps, buffer=ticket_buf)
         # Each KQ stage takes 2 x d_k / 64 boxes, each V stage d_v / 64 and each tinv stage one.
         # The TMA check reports these rings unverified: it cannot follow copies through the
         # per-item domain_offset views. The MMA warp drives kq's consumer side raw (waits two
@@ -1329,6 +1330,7 @@ class GdnPrefill(WarpSpecialized):
         sO = lead.allocate_tensor(self.io_dtype, o_layout, byte_alignment=1024)
         sKQ = lead.allocate_tensor(self.io_dtype, kq_layout, byte_alignment=1024)
         layouts = {
+            "Ticket": cute.make_layout((1, TICKET_STAGES)),
             "Gate": gate_layout,
             "Tinv": tinv_layout,
             "A": a_layout,

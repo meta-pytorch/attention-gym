@@ -17,6 +17,7 @@ from attn_gym.warpdrive import (
     Producer,
     Ring,
     Slots,
+    SmemPlan,
     Threads,
     Umma,
     Warps,
@@ -48,7 +49,9 @@ class WarpsToy(WarpSpecialized):
     """
 
     def __init__(self, wait: str = "suspend"):
-        self.ch = Ring(2, Warps, Warps, payload=(cutlass.Int32, (N,)), wait=wait)
+        self.smem_plan = SmemPlan()
+        words_buf = self.smem_plan.buffer("words", cutlass.Int32)
+        self.ch = Ring(2, Warps, Warps, buffer=words_buf, wait=wait)
 
     @role(warps=range(4))
     @cute.jit
@@ -78,7 +81,7 @@ class WarpsToy(WarpSpecialized):
 
     @cute.kernel
     def kernel(self, out: cute.Tensor, n: cutlass.Int32, delay: cutlass.Int64):
-        self.begin_roles()
+        self.begin_roles(layouts={"words": cute.make_layout((N, self.ch.n))})
         self.run_roles(SimpleNamespace(out=out, n=n, delay=delay))
 
     @cute.jit

@@ -301,17 +301,17 @@ def _hubs(kernel, graph: Graph, roles: dict) -> None:
 def _aliases(kernel) -> list[str]:
     """List shared/overlapping SMEM buffers with their channels, and aliased TMEM regions."""
     lines = []
-    plan = kernel.smem_plan
-    if plan is not None:
+    buffers = kernel._ws_smem_buffers
+    if buffers:
         chans = {
             name: [n for n, ch in kernel._ws_chans.items() if any(b is buf for b in ch.buffers.values())]
-            for name, buf in plan.buffers.items()
+            for name, buf in buffers.items()
         }
 
         def bound(name: str) -> str:
             return f" ({', '.join(chans[name])})" if chans[name] else ""
 
-        for name, buf in plan.buffers.items():
+        for name, buf in buffers.items():
             if buf.overlaps is not None:
                 root = buf.overlaps.name
                 lines.append(f"smem {name}{bound(name)} overlaps {root}{bound(root)}")

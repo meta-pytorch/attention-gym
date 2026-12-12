@@ -233,6 +233,8 @@ class KdaBpropSummary(WarpSpecialized):
         self.g_solve32 = solve_mma_desc(d_v, Float32)
         self.decay_t = Float32 if self.tf32_decay else io_t
         plan = self.smem_plan = SmemPlan()
+        beta_buf = plan.buffer("Beta", Float32)
+        dscale_buf = plan.buffer("Dscale", Float32)
         names = ("Kdecay", "Kinv", "Qdecay", "A", "Tinv", "dO", "Q", "K")
         dtype = {"Kinv": self.decay_t, "A": self.solve_t, "Tinv": self.solve_t}
         buf = {name: plan.buffer(name, dtype.get(name, io_t), align=1024) for name in names}
@@ -253,8 +255,8 @@ class KdaBpropSummary(WarpSpecialized):
             buffer={k: buf[k] for k in ("Q", "K", "Gate")},
         )
         self.dout = Ring(RAW_STAGES, Tma(self.do_stage_bytes), Umma, buffer=buf["dO"])
-        self.beta = Ring(BETA_STAGES, Warps, {"regmma": Warps, "cg1": Warps}, payload=(Float32, (B_T,)))
-        self.dscale = Ring(DECAY_STAGES, Warps, Warps, payload=(Float32, (d_k,)))
+        self.beta = Ring(BETA_STAGES, Warps, {"regmma": Warps, "cg1": Warps}, buffer=beta_buf)
+        self.dscale = Ring(DECAY_STAGES, Warps, Warps, buffer=dscale_buf)
         self.kk = Ring(
             DECAY_STAGES,
             Warps,
@@ -1042,6 +1044,8 @@ class KdaBpropSummary(WarpSpecialized):
         (do_load,) = make_ragged_tmas(g2s, (do,), box_io, tma_slots, heads, 3)
         d_k, d_v = self.d_k, self.d_v
         layouts = {
+            "Beta": cute.make_layout((B_T, BETA_STAGES)),
+            "Dscale": cute.make_layout((d_k, DECAY_STAGES)),
             "Kdecay": cute.make_layout((d_k * B_T, DECAY_STAGES)),
             "Kinv": cute.make_layout((d_k * B_T, DECAY_STAGES)),
             "Qdecay": cute.make_layout((d_k * B_T, DECAY_STAGES)),

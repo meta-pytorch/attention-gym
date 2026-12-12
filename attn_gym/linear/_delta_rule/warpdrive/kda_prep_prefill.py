@@ -253,6 +253,7 @@ class KdaPrepPrefill(WarpSpecialized):
         self.io_dtype = io_t = CUTE_DTYPES[io]
         io_b = io_t.width // 8
         plan = self.smem_plan = SmemPlan()
+        sched_buf = plan.buffer("Ticket", Int32)
         buf = {
             "Kdecay": plan.buffer("Kdecay", io_t, align=1024),
             "Qdecay": plan.buffer("Qdecay", io_t, align=1024),
@@ -279,7 +280,7 @@ class KdaPrepPrefill(WarpSpecialized):
             Umma,
             buffer={k: buf[k] for k in ("Kdecay", "Qdecay", "T", "A")},
         )
-        self.sched = Ring(SCHED_STAGES, Warps, Warps, payload=(Int32, (1,)))
+        self.sched = Ring(SCHED_STAGES, Warps, Warps, buffer=sched_buf)
         self.o_smem = Ring(O_STAGES, Warps, Warps, commit_fence="smem_async", buffer=buf["O"])
         # The O drain issues no TMEM store: its release waits for the loads (tcgen05.wait::ld).
         self.o_acc = Ring(QS_STAGES, Umma, Warps, release_fence="tmem_load")
@@ -1133,6 +1134,7 @@ class KdaPrepPrefill(WarpSpecialized):
         (o_store,) = make_ragged_tmas(s2g, (o,), box_io, tma_slots, heads_out, 1)
         d_k = self.d_k
         layouts = {
+            "Ticket": cute.make_layout((1, SCHED_STAGES)),
             "Kdecay": cute.make_layout((d_k * B_T, REC_STAGES)),
             "Qdecay": cute.make_layout((d_k * B_T, REC_STAGES)),
             "T": cute.make_layout((d_k * B_T, REC_STAGES)),

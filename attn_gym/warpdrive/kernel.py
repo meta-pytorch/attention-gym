@@ -532,7 +532,7 @@ class WarpSpecialized(metaclass=_KernelType):
     ``tmem_plan`` in ``__init__``, and mark role methods with ``@role``. Inside the subclass's
     ``@cute.kernel``::
 
-        smem = self.begin_roles()   # allocate and init barriers and payloads, TMEM alloc
+        smem = self.begin_roles()   # initialize barriers, allocate TMEM and SMEM
         ...user SMEM tensors and context...
         self.run_roles(ctx)         # init fence + CTA sync if needed, dispatch, TMEM teardown
 
@@ -676,6 +676,7 @@ class WarpSpecialized(metaclass=_KernelType):
                 )
             seen[id(obj)] = name
         cluster = self.cluster
+        scheduler_plan = SmemPlan()
         fetch_keys = {}
         for name, st in streams.items():
             st.name = name
@@ -689,8 +690,10 @@ class WarpSpecialized(metaclass=_KernelType):
                 )
             st.owner = self
             if st.schedule.broadcast:
-                generated = {st._channel_name(name, "ring"): st.channel()}
-                fetch = st.schedule.fetch_channels()
+                generated = {st._channel_name(name, "ring"): st.channel(scheduler_plan)}
+                fetch = st.schedule.fetch_channels(scheduler_plan, name)
+                if "ring" in fetch:
+                    raise ProtocolError(f"channel {name}_ring is reserved for the work ring")
                 fetch_keys[name] = tuple(fetch)
                 generated.update({st._channel_name(name, k): ch for k, ch in fetch.items()})
                 for k, ch in generated.items():
@@ -713,10 +716,18 @@ class WarpSpecialized(metaclass=_KernelType):
             ch.consumers.clear()
         for ts in turns.values():
             ts.parties.clear()
-        plan = self.smem_plan
+        # Keep small scheduler allocations ahead of the kernel's aligned tiles, in the
+        # same allocation and stage-validation pass as every other buffer.
+        buffers = scheduler_plan.buffers
+        if self.smem_plan is not None:
+            conflicts = buffers.keys() & self.smem_plan.buffers.keys()
+            if conflicts:
+                raise ProtocolError(f"SMEM buffer names {sorted(conflicts)} are reserved for the scheduler")
+            buffers.update(self.smem_plan.buffers)
+        self._ws_smem_buffers = buffers
         for name, ch in chans.items():
             for key, buf in ch.buffers.items():
-                if plan is None or plan.buffers.get(buf.name) is not buf:
+                if buffers.get(buf.name) is not buf:
                     raise ProtocolError(
                         f"channel {name}: buffer {key!r} ({buf.name}) is not a buffer of this "
                         "kernel's smem_plan; declare it with self.smem_plan.buffer(...)"
@@ -1184,7 +1195,7 @@ class WarpSpecialized(metaclass=_KernelType):
         results = self._ws_results
         if not results.ready:
             return None
-        smem = {name: replace(res, buffer=None, tensor=None) for name, res in results.smem.items()}
+        smem = {name: replace(res, tensor=None) for name, res in results.smem.items()}
         return replace(results, smem=smem)
 
     def __cute_restore_trace__(self, record: TraceResults | None) -> None:
@@ -1197,8 +1208,6 @@ class WarpSpecialized(metaclass=_KernelType):
         if record is None or (current is not None and current.ready):
             return
         results = pickle.loads(pickle.dumps(record))  # this instance's own reports
-        for name, res in results.smem.items():
-            res.buffer = self.smem_plan[name]
         self._ws_results = results
         self._report_trace()
 
@@ -1363,8 +1372,7 @@ class WarpSpecialized(metaclass=_KernelType):
     # ---- device-side ------------------------------------------------------- #
 
     def begin_roles(self, layouts: dict | None = None, **problems):
-        """Allocate and initialize barriers and payload buffers, allocate TMEM, then allocate
-        the ``smem_plan`` buffers.
+        """Initialize barriers, allocate TMEM, then allocate the scheduler and kernel SMEM buffers.
 
         ``problems``: the ``BoundWork`` of each declared ``WorkStream``, by name
         (``self.begin_roles(work=bound)``). ``layouts``: the layout, plain or swizzled, of every
@@ -1410,12 +1418,6 @@ class WarpSpecialized(metaclass=_KernelType):
             starts = smem.allocate_array(cutlass.Int64, len(self._ws_roles) * depth)
             layout = cute.make_layout((len(self._ws_roles), depth), stride=(depth, 1))
             self._ws_trace_starts = cute.make_tensor(starts, layout)
-        self._ws_buffers = {}  # channel name -> {buffer name: StageBuffer}
-        for name, ch in self._ws_chans.items():
-            if ch.payload is not None:
-                dtype, shape = ch.payload
-                payload = smem.allocate_tensor(dtype, cute.make_layout((*shape, ch.n)), 16)
-                self._ws_buffers[name] = {"payload": StageBuffer(payload, -1, None)}
         self._ws_tmem = None
         clustered, two_cta = self.cluster.size > 1, self.cluster.pair
         tmem_roles = [r for r in self._ws_roles if r.uses_tmem]
@@ -1462,12 +1464,22 @@ class WarpSpecialized(metaclass=_KernelType):
 
     def _allocate_plan(self, smem, layouts: dict):
         """Allocate every ``smem_plan`` buffer and check each channel binding's stage count."""
-        buffers = {} if self.smem_plan is None else self.smem_plan.buffers
-        if set(layouts) != set(buffers):
+        user = {} if self.smem_plan is None else self.smem_plan.buffers
+        if layouts.keys() != user.keys():
             raise ProtocolError(
                 f"begin_roles(layouts=...) needs a layout for each smem_plan buffer "
-                f"{sorted(buffers)}, got {sorted(layouts)}"
+                f"{sorted(user)}, got {sorted(layouts)}"
             )
+        buffers = self._ws_smem_buffers
+        for stream in self._ws_streams.values():
+            if stream.schedule.broadcast:
+                extra = stream.scheduler_layouts()
+                if conflicts := layouts.keys() & extra.keys():
+                    raise ProtocolError(f"conflicting scheduler layouts for {sorted(conflicts)}")
+                layouts = {**layouts, **extra}
+        if layouts.keys() != buffers.keys():
+            raise ProtocolError(f"scheduler layout mismatch for {sorted(layouts.keys() ^ buffers.keys())}")
+        self._ws_buffers = {}
         resolved = self._ws_results.smem
         for buf in buffers.values():
             resolved[buf.name] = allocate(smem, buf, layouts[buf.name], resolved)

@@ -24,6 +24,7 @@ from attn_gym.warpdrive import (
     Ring,
     RoleConfig,
     Slots,
+    SmemPlan,
     Threads,
     Tma,
     Tmem,
@@ -41,7 +42,7 @@ from attn_gym.warpdrive.examples.gemm import Gemm, compile_gemm, gemm
 from attn_gym.warpdrive.examples.persistent_gemm import PersistentGemm, persistent_gemm
 
 # A two-role toy kernel: producer warp 0 -> consumer warp 1 over two fixed slots with a
-# layer-owned SMEM payload. ``mode`` injects protocol violations at trace time.
+# planned SMEM buffer. ``mode`` injects protocol violations at trace time.
 
 
 class Toy(WarpSpecialized):
@@ -55,7 +56,7 @@ class Toy(WarpSpecialized):
 
     @cute.kernel
     def kernel(self, out: cute.Tensor, n: cutlass.Int32):
-        self.begin_roles()
+        self.begin_roles(layouts={"words": cute.make_layout((32, self.ch.n))} if self.smem_plan is not None else {})
         self.run_roles(self.context(out, n))
 
     @cute.jit
@@ -68,7 +69,9 @@ class Toy(WarpSpecialized):
 class SlotsToy(Toy):
     def __init__(self, mode: str = "ok"):
         self.mode = mode
-        self.ch = Slots(2, Threads, Threads, producer_role="prod", payload=(cutlass.Int32, (32,)))
+        self.smem_plan = SmemPlan()
+        words_buf = self.smem_plan.buffer("words", cutlass.Int32)
+        self.ch = Slots(2, Threads, Threads, producer_role="prod", buffer=words_buf)
 
     @role(warps=0)
     @cute.jit
@@ -142,7 +145,9 @@ class BoundToy(Toy):
     def __init__(self, mode: str = "ok"):
         self.mode = mode
         self.roles = {"prod": RoleConfig([range(1), range(1, 2)])}
-        self.ch = Slots(2, Threads, Threads, payload=(cutlass.Int32, (32,)))
+        self.smem_plan = SmemPlan()
+        words_buf = self.smem_plan.buffer("words", cutlass.Int32)
+        self.ch = Slots(2, Threads, Threads, buffer=words_buf)
 
     @role(warps=0)
     @cute.jit
@@ -173,7 +178,9 @@ class HoleToy(Toy):
     """
 
     def __init__(self):
-        self.ch = Slots(1, Threads, Threads, payload=(cutlass.Int32, (32,)))
+        self.smem_plan = SmemPlan()
+        words_buf = self.smem_plan.buffer("words", cutlass.Int32)
+        self.ch = Slots(1, Threads, Threads, buffer=words_buf)
 
     @role(warps=0, regs=56)
     @cute.jit
@@ -249,7 +256,7 @@ def compile_toy(op):
     return compile_tvm_ffi(op, out, cutlass.Int32(1), name="warpdrive_toy")
 
 
-def test_slots_payload_round_trip(requires_blackwell):
+def test_slots_buffer_round_trip(requires_blackwell):
     fn = compile_toy(SlotsToy())
     lane = torch.arange(32, device="cuda", dtype=torch.int32)
     for n in (1, 7):  # one pass, then wraps of both slots, on one compiled kernel
@@ -494,7 +501,9 @@ class TypedCtxToy(Toy):
     def __init__(self, ctx: str = "typed"):
         self.ctx = ctx
         self.seen = []
-        self.ch = Slots(1, Threads, Threads, payload=(cutlass.Int32, (32,)))
+        self.smem_plan = SmemPlan()
+        words_buf = self.smem_plan.buffer("words", cutlass.Int32)
+        self.ch = Slots(1, Threads, Threads, buffer=words_buf)
 
     def context(self, out, n):
         cls = {"typed": ToyCtx, "mutable": MutableToyCtx, "tuple": TupleCtx}

@@ -136,6 +136,7 @@ class GdnSummary(WarpSpecialized):
         self.io_dtype = IO_CUTE_DTYPES[dtype_name]
         self.bpe = bpe = self.io_dtype.width // 8
         self.smem_plan = SmemPlan()
+        gate_buf = self.smem_plan.buffer("Gate", Float32)
         k_buf = self.smem_plan.buffer("K", self.io_dtype, align=1024)
         v_buf = self.smem_plan.buffer("V", self.io_dtype, align=1024)
         tinv_buf = self.smem_plan.buffer("Tinv", self.io_dtype, align=1024)
@@ -144,7 +145,7 @@ class GdnSummary(WarpSpecialized):
         self.k = Ring(STAGES, Tma(B_T * d_k * bpe), Umma, buffer=k_buf)
         self.tinv = Ring(STAGES, Tma(B_T * B_T * bpe), Umma, buffer=tinv_buf)
         self.v = Ring(STAGES, Tma(B_T * d_v * bpe), Threads, buffer=v_buf)
-        self.gate = Ring(STAGES, Threads, Threads, payload=(Float32, (B_T, 2)))
+        self.gate = Ring(STAGES, Threads, Threads, buffer=gate_buf)
         # Each release hands the MMA warp TMEM the chain group loaded from and stored to.
         trip_fence = ("tmem_load", "tmem_store")
         self.trip_m = Ring(1, Umma, Threads, release_fence=trip_fence)
@@ -562,7 +563,10 @@ class GdnSummary(WarpSpecialized):
         value_group,
         bound,
     ):
-        self.begin_roles(work=bound, layouts={"K": k_layout, "V": v_layout, "Tinv": tinv_layout})
+        self.begin_roles(
+            work=bound,
+            layouts={"Gate": cute.make_layout((B_T, 2, STAGES)), "K": k_layout, "V": v_layout, "Tinv": tinv_layout},
+        )
         params = SummaryParams(
             k_load=k_load,
             v_load=v_load,

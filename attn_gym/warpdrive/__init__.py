@@ -90,8 +90,7 @@ nothing. ``plan_from_warpdrive(kernel, cta=0)`` exports matching ``PipelinePlan`
 
 Cross-CTA thread arrivals default to ``remote_scope="cta"``: they count arrivals but do not
 order ordinary memory. A pair-scoped channel publishing DSMEM or global memory read by
-another CTA outside a layer payload must use ``remote_scope="cluster"``. The layer cannot
-detect this requirement.
+another CTA must use ``remote_scope="cluster"``. The layer cannot detect this requirement.
 """
 
 import importlib

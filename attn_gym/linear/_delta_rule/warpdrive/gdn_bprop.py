@@ -327,6 +327,7 @@ class GdnBprop(WarpSpecialized):
         qk, st = B_T * d, d * d
         self.tile_bytes = qk * 2  # one [64, d] tile (Q, K, V, dO, dQ, dK, dV)
         self.smem_plan = plan = SmemPlan()
+        sched_buf = plan.buffer("Ticket", Int32)
         # Scalars first: they share the region below the 1 KiB-aligned tiles with the barriers
         # (upstream's SMEM is at the 227 KiB cap).
         cumsum = plan.buffer("Cumsum", Float32, align=128)
@@ -346,6 +347,7 @@ class GdnBprop(WarpSpecialized):
         dk_buf = plan.buffer("dK", io, align=1024)  # dGate/dBeta scratch, then dK
         dv_buf = plan.buffer("dV", io, align=1024)
         self._buffer_shapes = {
+            "Ticket": (1, SCHED_STAGES),
             "Cumsum": (B_T, SCALAR_STAGES),
             "Cumprod": (B_T, SCALAR_STAGES),
             "Beta": (B_T, SCALAR_STAGES),
@@ -364,7 +366,7 @@ class GdnBprop(WarpSpecialized):
             "dV": (qk, 1),
         }
         tile = Tma(self.tile_bytes)
-        self.sched = Ring(SCHED_STAGES, Warps, Warps, payload=(Int32, (1,)))
+        self.sched = Ring(SCHED_STAGES, Warps, Warps, buffer=sched_buf)
         self.k = Ring(K_STAGES, tile, {"mma": Umma, "cg2": Threads}, buffer=k_buf)
         # cg1 releases q, v and do right after a commit whose smem_async fence already ordered
         # its reads (see cg1_item).

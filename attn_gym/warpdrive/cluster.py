@@ -355,6 +355,37 @@ def derive_scope(chan, cluster) -> Scope:
     # A copy lands in another CTA when it is multicast.
     crosses = tma is not None and any(len(cluster.reach(r, tma.multicast)) > 1 for r in ranks)
     same = len(set(placed.values())) == 1
+
+    def participants(side):
+        ends = chan.bound(side)
+        ctas = {c for ri, _ in ends for c in placed[ri.name]}
+        # A cross-CTA channel has one target mask per side, not one per slot.
+        if chan.fixed and not same:
+            for slot in range(chan.n):
+                active = {c for ri, j in ends if j in (None, slot) for c in placed[ri.name]}
+                if active != ctas:
+                    raise ProtocolError(
+                        f"channel {chan.name} slot {slot}: {side} CTAs {sorted(active)} differ from "
+                        f"the channel's {sorted(ctas)}; use the same CTA placement for every slot"
+                    )
+        return tuple(sorted(ctas))
+
+    full_ctas, empty_ctas = participants("consumer"), participants("producer")
+    # A barrier can reach a peer without the data reaching it. Even a leader-local
+    # barrier can guard an MMA reading both CTAs. The scheduler uses explicit st.async.
+    if cluster.size > 1 and chan.buffers and not internal and chan.external != "producer":
+        reads = set(full_ctas)
+        if Umma in chan.mechanisms("consumer"):
+            reads.update(c for rank in full_ctas for c in cluster.group(rank))
+        writes = set(empty_ctas)
+        if tma is not None:
+            writes = {c for rank in empty_ctas for c in cluster.reach(rank, tma.multicast)}
+        if missing := reads - writes:
+            raise ProtocolError(
+                f"channel {chan.name}: consumers would read unwritten CTA-local SMEM in CTAs {sorted(missing)}; "
+                "run a producer there or use a storage-free channel and address peer memory explicitly"
+            )
+
     if same and not crosses:
         full = chan.slot_counts("producer")
         empty = chan.slot_counts("consumer")
@@ -391,14 +422,7 @@ def derive_scope(chan, cluster) -> Scope:
             f"channel {chan.name}: per-role consumer mechanisms are CTA-local only, but its "
             "roles run in different CTAs; give both sides the same placement"
         )
-    if chan.payload is not None and not internal:
-        raise ProtocolError(
-            f"channel {chan.name}: its layer-owned payload is per-CTA SMEM, but the channel is "
-            "pair-scoped (its roles run in different CTAs), so a consumer could read the other "
-            "CTA's unwritten copy; keep payload channels CTA-local (same placement on both sides)"
-        )
-    full_ctas = tuple(sorted({c for ri, _ in chan.consumers for c in placed[ri.name]}))
-    empty_ctas = tuple(sorted({c for ri, _ in chan.producers for c in placed[ri.name]}))
+
     # What one signal can reach: its own CTA when every participant has the same placement,
     # its MMA pair when every participant runs in each pair, else the whole cluster.
     if same:
@@ -415,7 +439,7 @@ def derive_scope(chan, cluster) -> Scope:
         full_targets = {p: tuple(c for c in full_ctas if c in unit[p]) for p in empty_ctas}
         # A consumer releases every producing CTA whose signals reach the CTAs it reads.
         empty_targets = {c: tuple(p for p in empty_ctas if p in unit[c]) for c in full_ctas}
-        if tma is not None:  # the internal work ring: unscaled payload bytes
+        if tma is not None:  # the internal work ring: unscaled work-item bytes
             tx = tma.tx_bytes
 
     def counts(mech, signalers, targets):

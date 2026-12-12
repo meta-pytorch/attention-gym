@@ -226,11 +226,9 @@ class Channel:
     none. The side must be CTA-local and use mbarriers, with ``Sharing.JOIN`` or a named
     ``RoundRobin`` group. Each ``Umma`` role is a single-warp, single-instance role.
 
-    ``payload=(dtype, shape)``: a per-slot SMEM buffer the layer owns, exposed as
-    ``handle.data``. ``buffer=`` binds buffers of the kernel's ``SmemPlan`` instead (one
-    ``SmemBuffer``, or a ``{name: SmemBuffer}`` dict): ``handle.data`` is then the stage's
-    canonical view and ``handle.view(name)`` a registered partition (``storage.py``). Unlike a
-    payload, a buffer does not change ``remote_scope``, and pair-scoped channels may use one.
+    ``buffer=`` binds one ``SmemBuffer`` or a ``{name: SmemBuffer}`` dict from the kernel's
+    ``SmemPlan``. ``handle.data`` selects the local stage and ``handle.view(name)`` a registered
+    partition (``storage.py``). Omit it for a synchronization-only channel.
 
     ``commit_fence``/``release_fence`` order the producer's/consumer's accesses before signalling:
     ``"tmem_store"`` completes TMEM stores; ``"tmem_load"`` completes TMEM loads before the other
@@ -239,10 +237,10 @@ class Channel:
     exactly those fences in order.
 
     ``commit_fence`` defaults to ``"smem_async"`` on a ``Threads``/``Warps`` -> ``Umma`` channel
-    with SMEM storage (``payload=`` or ``buffer=``). Each writing thread must fence its generic
-    stores before arrival: tcgen05.mma reads through the async proxy (PTX ISA, tcgen05 "Shared
-    Memory Accesses"). Use ``commit_fence=()`` only if producers make no generic writes to that
-    storage or fence them by hand. Without SMEM storage, no commit fence is derived.
+    with a bound SMEM buffer. Each writing thread must fence its generic stores before arrival:
+    tcgen05.mma reads through the async proxy (PTX ISA, tcgen05 "Shared Memory Accesses").
+    Use ``commit_fence=()`` only if producers make no generic writes to that storage or
+    fence them by hand. Without SMEM storage, no commit fence is derived.
 
     ``release_fence`` defaults to ``"smem_async"`` on a ``Tma``-filled channel released by
     ``Threads`` or ``Warps``. Those threads may read the stage with generic loads, and the next
@@ -255,12 +253,10 @@ class Channel:
     ``remote_scope``: memory scope of thread arrivals on a pair-scoped channel's barriers in the
     other CTA. ``"cta"`` only counts arrivals: right for TMEM/TMA/MMA handoffs ordered by their
     own fences and for stage reuse, and what CUTLASS and FA4 pipelines use. ``"cluster"`` is a
-    cluster-scope release. The default is ``"cluster"`` when thread arrivals publish a layer
-    payload, else ``"cta"``; a ``Tma``-filled payload keeps ``"cta"``.
+    cluster-scope release. The default is ``"cta"``.
     **Rule:** a pair-scoped channel whose signal publishes ordinary memory (SMEM read through
-    DSMEM, or global memory) that the other CTA reads outside a layer payload must set
-    ``remote_scope="cluster"``. The layer cannot detect this. Cluster scope is measurably
-    slower on hot channels.
+    DSMEM, or global memory) that the other CTA reads must set ``remote_scope="cluster"``.
+    This does not turn a local SMEM view into a peer address.
 
     ``override``: replace derived values of the channel's ``cluster.Scope``. The user value
     wins, and ``describe()`` prints it next to the derived one, flagging differences. Keys:
@@ -295,7 +291,6 @@ class Channel:
     consumer: object = Threads
     producer_role: str | None = None
     consumer_roles: tuple[str, ...] | None = None
-    payload: tuple | None = None
     buffer: SmemBuffer | dict | None = None
     commit_fence: str | tuple[str, ...] | None = None
     release_fence: str | tuple[str, ...] | None = None
@@ -316,7 +311,6 @@ class Channel:
     scope: object = field(default=None, init=False, repr=False)
     derived_scope: object = field(default=None, init=False, repr=False)
     cluster: object = field(default=None, init=False, repr=False)
-    derived_remote_scope: str = field(default="cta", init=False, repr=False)
     remote_scope_overridden: bool = field(default=False, init=False, repr=False)
     derived_commit_fence: tuple = field(default=(), init=False, repr=False)
     commit_fence_overridden: bool = field(default=False, init=False, repr=False)
@@ -360,8 +354,6 @@ class Channel:
         if self.remote_scope not in (None, "cta", "cluster"):
             raise ValueError(f"remote_scope must be 'cta' or 'cluster', got {self.remote_scope!r}")
         if self.buffer is not None:
-            if self.payload is not None:
-                raise ValueError("a channel takes payload= or buffer=, not both")
             named = {self.buffer.name: self.buffer} if isinstance(self.buffer, SmemBuffer) else self.buffer
             if (
                 not isinstance(named, dict)
@@ -466,16 +458,9 @@ class Channel:
         unknown = set(self.override or {}) - set(SCOPE_OVERRIDES)
         if unknown:
             raise ValueError(f"unknown override keys {sorted(unknown)}; one of {SCOPE_OVERRIDES}")
-        # Thread arrivals publish a payload, so a remote reader needs a cluster-scope release.
-        # A Tma producer completes its payload by bytes instead (the scheduler's st.async into
-        # the work ring). The only thread arrival left is then the consumers' release, which
-        # hands the slot back and publishes nothing, so it counts at CTA scope as in CUTLASS's
-        # pipelines; a cluster-scope release costs a GPU-scope membar per thread.
-        published = self.payload is not None and not isinstance(self.producer, Tma)
-        self.derived_remote_scope = "cluster" if published else "cta"
         self.remote_scope_overridden = self.remote_scope is not None
         if self.remote_scope is None:
-            self.remote_scope = self.derived_remote_scope
+            self.remote_scope = "cta"
         # The proxy rules behind both defaults are fences.RULES.
         self.derived_commit_fence, self.derived_release_fence = derived_fences(self)
         if not self.release_fence_overridden:
@@ -719,7 +704,7 @@ class StageBuffer:
 
     tensor: object
     axis: int
-    storage: str | None  # the SmemPlan buffer name; None for a layer payload
+    storage: str  # the SmemPlan buffer name
 
 
 AGENTS = ("threads", "tma", "umma")
@@ -774,8 +759,6 @@ class _Stage:
     def _record_access(self, b: StageBuffer, read: bool, write: bool, by):
         if by not in AGENTS:
             raise ValueError(f"access agent must be one of {AGENTS}, got {by!r}")
-        if b.storage is None:
-            return None  # a layer payload is never aliased
         return self._end._trace.event(
             "access",
             storage=("smem", b.storage),
@@ -787,8 +770,7 @@ class _Stage:
         )
 
     def _record_raw(self, b: StageBuffer):
-        if b.storage is not None:
-            self._end._trace.event("raw", storage=("smem", b.storage))
+        self._end._trace.event("raw", storage=("smem", b.storage))
 
 
 class Handle(_Stage):
@@ -878,13 +860,12 @@ class Handle(_Stage):
 
     @property
     def data(self):
-        """This stage's canonical view of the channel's storage: the ``payload`` tensor, the
-        bound buffer, or ``{name: view}`` for named buffers, keeping every mode but the stage
-        mode. It records an unannotated use; for aliased storage prefer
-        ``view(..., read=/write=)``."""
+        """This stage's canonical view, or ``{name: view}`` for multiple buffers. Each view
+        keeps every mode but the stage mode. This records an unannotated use; for aliased
+        storage prefer ``view(..., read=/write=)``."""
         buffers = self._end._buffers
         if not buffers:
-            raise ProtocolError(f"channel {self._end._chan.name} has no payload or buffer")
+            raise ProtocolError(f"channel {self._end._chan.name} has no bound buffer")
         for b in buffers.values():
             self._record_raw(b)
         views = {k: project(b.tensor, b.axis, self.index) for k, b in buffers.items()}
@@ -1187,7 +1168,7 @@ class Preview(_Stage):
                 f"epoch was handed back ({owner.closed_op} at {owner.closed_at}): a stale preview"
             )
         ev = super()._record_access(b, read, write, by)
-        if ev is not None and owner is None:
+        if owner is None:
             self._events.append(ev)
 
     def _adopt(self, rec: HandleRecord):
@@ -1314,7 +1295,7 @@ class _End:
         self._role = role
         self._stride = stride  # round-robin: epochs between this end's turns
         self._bars = bars  # full barriers at [0, n), empty barriers at [n, 2n)
-        self._buffers = buffers  # {name: StageBuffer}: the payload or the bound plan buffers
+        self._buffers = buffers  # {name: StageBuffer}: the bound plan buffers
         self._trace = trace
         self._bound = bound_slot
         self._state = state
@@ -1356,10 +1337,10 @@ class _End:
         The returned end shares this end's state; use and return it in place of this one."""
         chan = self._chan
         for name, part in named.items():
-            if name not in self._buffers or self._buffers[name].storage is None:
+            if name not in self._buffers:
                 raise ProtocolError(
                     f"{self._trace.role_name}: {chan.name}.views({name}=...): the channel has no "
-                    f"buffer {name!r} (have {sorted(k for k, b in self._buffers.items() if b.storage)})"
+                    f"buffer {name!r} (have {sorted(self._buffers)})"
                 )
             if not isinstance(part, StageView):
                 raise ProtocolError(f"{chan.name}.views({name}=...) takes a StageView, got {type(part).__name__}")

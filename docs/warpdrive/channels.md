@@ -24,7 +24,7 @@ producer acquires EMPTY stage
 ```
 
 The stage count is capacity, not a consumer count. FULL/EMPTY barriers hold protocol state,
-not data. A channel without `payload=` or `buffer=` allocates no payload storage.
+not data. Omit `buffer=` when the channel only synchronizes roles.
 
 Roles receive [producer and consumer ends](roles.md#arguments) by parameter name.
 Use a handle to hold one stage while working on it:
@@ -185,17 +185,22 @@ released, so it cannot drain. Automatically tailed pair channels reject `retire(
 
 ## Storage and fences
 
-Keep buffers separate and index them with `h.index`, or attach simple CTA-local storage:
+Declare even small buffers in the kernel's [`SmemPlan`](storage.md). Bind the channel
+to the buffer, and supply its layout with the other shared-memory layouts:
 
 ```python
-self.stats = Ring(2, Threads, Threads, payload=(cutlass.Float32, (32,)))
+# __init__
+self.smem_plan = SmemPlan()
+stats = self.smem_plan.buffer("Stats", cutlass.Float32)
+self.stats = Ring(2, Threads, Threads, buffer=stats)
+
+# kernel
+self.begin_roles(layouts={"Stats": cute.make_layout((32, 2))})
 ```
 
-This allocates uninitialized, 16-byte-aligned SMEM of shape `(32, 2)`—generally `(*shape, n)`.
-`h.data` selects the handle's stage. User pair-scoped channels cannot own these payloads.
-For swizzled tiles, multiple buffers or overlaps, use [`SmemPlan` and `buffer=`](storage.md).
-Binding a buffer leaves remote memory scope unchanged. It derives a commit fence for
-`Threads`/`Warps` -> `Umma` channels (see below).
+This allocates uninitialized, 16-byte-aligned SMEM. The last mode is the stage by default:
+`h.data` selects 32 values at `h.index`. A scalar per stage uses shape `(1, stages)`.
+Binding a buffer does not publish memory to a peer CTA.
 
 Declare fences on the side that needs them, before its managed signal:
 
@@ -228,7 +233,7 @@ Two SMEM handoffs get a default proxy fence:
   pending read may observe that next fill. TMA completion covers the other direction:
   consumers can read after the FULL wait without a fence. `Umma` consumers read through the
   async proxy and get no default release fence.
-- **`Threads`/`Warps` producer → `Umma` consumer, with `payload=` or `buffer=`:**
+- **`Threads`/`Warps` producer → `Umma` consumer, with `buffer=`:**
   `commit_fence="smem_async"` orders ordinary stores before MMA's async-proxy reads.
   FA4 decode's P ring uses this default. Without SMEM storage, no commit fence is derived;
   declare `"tmem_store"` for TMEM stores.

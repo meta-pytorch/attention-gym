@@ -51,7 +51,7 @@ class Toy(WarpSpecialized):
 
     @cute.kernel
     def kernel(self, out: cute.Tensor, n: cutlass.Int32, delay: cutlass.Int64):
-        self.begin_roles()
+        self.begin_roles(layouts={"words": cute.make_layout((N, self.ch.n))})
         self.run_roles(SimpleNamespace(out=out, n=n, delay=delay))
 
     @cute.jit
@@ -79,7 +79,9 @@ class Misuse(Toy):
 
     def __init__(self, mode: str):
         self.mode = mode
-        self.ch = Ring(2, Threads, Threads, payload=(cutlass.Int32, (N,)))
+        self.smem_plan = SmemPlan()
+        words_buf = self.smem_plan.buffer("words", cutlass.Int32)
+        self.ch = Ring(2, Threads, Threads, buffer=words_buf)
         self.other = Ring(2, Threads, Threads)
         self.back = Ring(2, Threads, Threads)
         self.slots = Slots(2, Threads, Threads)
@@ -264,7 +266,9 @@ class Accepted(Toy):
 
     def __init__(self, mode: str):
         self.mode = mode
-        self.ch = Ring(2, Threads, Threads, payload=(cutlass.Int32, (N,)))
+        self.smem_plan = SmemPlan()
+        words_buf = self.smem_plan.buffer("words", cutlass.Int32)
+        self.ch = Ring(2, Threads, Threads, buffer=words_buf)
         self.slots = Slots(2, Threads, Threads)
         self.rr = Ring(2, Threads, Threads, consumer_sharing=Sharing.ROUND_ROBIN)
 
@@ -401,7 +405,7 @@ def test_preview_reads_are_checked_against_the_owning_release(consumer, expected
         assert "cons read P by threads" in text and "[commit]" in text, text
 
 
-# Runtime: both consumer probe outcomes on a payload ring
+# Runtime: both consumer probe outcomes on a buffered ring
 
 
 class CarriedToy(Toy):
@@ -414,7 +418,9 @@ class CarriedToy(Toy):
     def __init__(self, late: str):
         self.late = late
         self.label = f"carried_token_{late}"
-        self.ch = Ring(2, Threads, Threads, payload=(cutlass.Int32, (N,)))
+        self.smem_plan = SmemPlan()
+        words_buf = self.smem_plan.buffer("words", cutlass.Int32)
+        self.ch = Ring(2, Threads, Threads, buffer=words_buf)
 
     @role(warps=0)
     @cute.jit
@@ -478,11 +484,12 @@ class PeekToy(Toy):
     def __init__(self, pattern: str):
         self.pattern = pattern
         self.label = f"peek_{pattern}"
-        payload = (cutlass.Int32, (N,))
+        self.smem_plan = SmemPlan()
+        words = self.smem_plan.buffer("words", cutlass.Int32)
         if pattern == "slots":
-            self.ch = Slots(2, Threads, Threads, payload=payload)
+            self.ch = Slots(2, Threads, Threads, buffer=words)
         else:
-            self.ch = Ring(2, Threads, Threads, payload=payload)
+            self.ch = Ring(2, Threads, Threads, buffer=words)
 
     @role(warps=0)
     @cute.jit

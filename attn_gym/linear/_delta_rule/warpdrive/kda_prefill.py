@@ -362,6 +362,7 @@ class KdaPrefill(WarpSpecialized):
         self.ex_stages = self.raw_stages if gate == "fp32" else 4
         io_t, f32 = self.io_dtype, Float32
         plan = self.smem_plan = SmemPlan()
+        next_work_item_buf = plan.buffer("Ticket", Int32)
         buf = {
             "Kdecay": plan.buffer("Kdecay", io_t, align=1024),
             "Qdecay": plan.buffer("Qdecay", io_t, align=1024),
@@ -403,7 +404,7 @@ class KdaPrefill(WarpSpecialized):
             buffer=None if gate == "fp32" else buf["Exchange"],
         )
         self.beta_weights = Ring(self.raw_stages, Warps, Warps, buffer=buf["Beta"])
-        self.next_work_item = Ring(SCHED_STAGES, Warps, Warps, payload=(Int32, (1,)))
+        self.next_work_item = Ring(SCHED_STAGES, Warps, Warps, buffer=next_work_item_buf)
         smem_commit = "smem_async"  # generic SMEM stores, then tcgen05.mma / TMA reads
         solvers = RoundRobin("invert_chunk", "load_inputs") if self.inverse_load_ahead else Sharing.JOIN
         self.decay_keys = Ring(
@@ -2031,6 +2032,7 @@ class KdaPrefill(WarpSpecialized):
         (o_store,) = make_ragged_tmas(s2g, (o,), box_io, tma_slots, heads_out, 4)
         d_k, d_v = self.d_k, self.d_v
         layouts = {
+            "Ticket": cute.make_layout((1, SCHED_STAGES)),
             "Kdecay": cute.make_layout((d_k * B_T, DECAY_STAGES)),
             "Qdecay": cute.make_layout((d_k * B_T, DECAY_STAGES)),
             "Krestore": cute.make_layout((d_k * B_T, DECAY_STAGES)),

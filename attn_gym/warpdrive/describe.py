@@ -290,11 +290,8 @@ def channel_scope(ch, cluster) -> list[str]:
 
 
 def channel_storage(ch) -> list[str]:
-    """The channel's payload or plan buffers, then its fences."""
+    """The channel's plan buffers, then its fences."""
     extra = []
-    if ch.payload is not None:
-        dtype, shape = ch.payload
-        extra.append(f"payload {getattr(dtype, '__name__', dtype)}{tuple(shape)}")
     if ch.buffers:
         names = [k if k == b.name else f"{k}={b.name}" for k, b in ch.buffers.items()]
         extra.append(f"buffer {', '.join(names)}")
@@ -374,8 +371,7 @@ def _channels(kernel) -> str:
             details.append(("scope", ", ".join(scope)))
         extra = channel_storage(ch)
         if extra:
-            storage = ch.payload is not None or ch.buffers
-            details.append(("storage" if storage else "fences", ", ".join(extra)))
+            details.append(("storage" if ch.buffers else "fences", ", ".join(extra)))
         details += [("override", str(row)) for row in _overrides(ch, kernel.cluster)]
         tma = _tma_status(kernel, name, checks[name].tma)
         if tma:
@@ -406,8 +402,7 @@ def _overrides(ch, cluster) -> list[_Override]:
     if ch.wait != "suspend":
         out.append(_Override(f"wait {ch.wait}"))
     if ch.remote_scope_overridden:
-        ours, theirs = ch.derived_remote_scope, ch.remote_scope
-        out.append(_Override(f"remote_scope {ours} -> {theirs}", ours != theirs))
+        out.append(_Override(f"remote_scope cta -> {ch.remote_scope}", ch.remote_scope != "cta"))
     # Internal channels own their fences; the st.async work ring needs none.
     fences = (
         ("commit_fence", ch.derived_commit_fence, ch.commit_fence_overridden, ch.commit_fence),
@@ -513,19 +508,19 @@ def _tmem(kernel) -> str:
 
 
 def _smem(kernel) -> str:
-    plan = kernel.smem_plan
-    if plan is None:
+    buffers = kernel._ws_smem_buffers
+    if not buffers:
         return ""
     resolved = kernel._ws_results.smem
     per_cta = " per CTA" if kernel.cluster.size > 1 else ""  # each CTA holds its own copy
     if resolved:
-        owned = [r.nbytes for r in resolved.values() if r.buffer.overlaps is None]
+        owned = [r.nbytes for name, r in resolved.items() if buffers[name].overlaps is None]
         total = "?" if None in owned else str(sum(owned))
         head = f"SMEM plan: {total} B{per_cta} in {len(owned)} buffer(s), plus alignment padding"
     else:
         head = f"SMEM plan: layouts bind at begin_roles (compile to see bytes){per_cta}"
     rows = []
-    for name, buf in plan.buffers.items():
+    for name, buf in buffers.items():
         res = resolved.get(name)
         size = "" if res is None or res.nbytes is None else f"{res.nbytes} B"
         chans = [n for n, ch in kernel._ws_chans.items() if any(b is buf for b in ch.buffers.values())]

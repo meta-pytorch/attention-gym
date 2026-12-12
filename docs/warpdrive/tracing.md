@@ -64,13 +64,13 @@ Channels
              full      leader 1 x2, peer 1 x2, tx 16 B (leader-armed)
              empty     leader 384 x2
              scope     pair-scoped, remote_scope cta
-             storage   payload Int32(4,)
+             storage   buffer work_ring
   work_clc   Slots(1) work.scheduler -> work.scheduler
              signal    Tma(16 B) -> Threads
              full      1, tx 16 B
              empty     32
              scope     CTA-local
-             storage   payload Int32(4,), release_fence smem_async
+             storage   buffer work_clc, release_fence smem_async
 
 Streams
   work  ClusterLaunchControl(stages=2), Raster(along=m, swizzle=8)
@@ -80,10 +80,12 @@ Streams
 TMEM: 448 columns used, 512 allocated
   tmem acc [0, 224), [224, 448)
 
-SMEM plan: 200704 B per CTA in 3 buffer(s), plus alignment padding
-  A  BFloat16  98304 B  6 stages (mode -1)  align 1024  -> ab
-  B  BFloat16  86016 B  6 stages (mode -1)  align 1024  -> ab
-  C  BFloat16  16384 B                      align 128
+SMEM plan: 200752 B per CTA in 5 buffer(s), plus alignment padding
+  work_ring  Int32        32 B  2 stages (mode -1)  align 16    -> work_ring
+  work_clc   Int32        16 B  1 stages (mode -1)  align 16    -> work_clc
+  A          BFloat16  98304 B  6 stages (mode -1)  align 1024  -> ab
+  B          BFloat16  86016 B  6 stages (mode -1)  align 1024  -> ab
+  C          BFloat16  16384 B                      align 128
 ```
 
 Read one channel at a time:
@@ -328,7 +330,7 @@ flowchart LR
   stream_work[["stream work<br>OneShot(), Raster(along=m)<br>decoded locally in every role"]]
   channel_s("s · Slots(2)<br>Umma -#gt; Threads<br>full 1 x2<br>empty 256 x2<br>release_fence tmem_store")
   channel_p_last("p_last · Slots(2)<br>Threads -#gt; Umma<br>full 128 x2<br>empty 1 x2<br>commit_fence tmem_store")
-  channel_stats("stats · Slots(2)<br>Threads -#gt; Threads<br>full 128 x2<br>empty 128 x2<br>payload Float32(128, 2)")
+  channel_stats("stats · Slots(2)<br>Threads -#gt; Threads<br>full 128 x2<br>empty 128 x2<br>buffer Stats")
   turnstile_mufu{{"mufu<br>turnstile (disabled)"}}
   storage_aliases["storage aliases<br>smem V (kv) overlaps K (kv)<br>tmem P inside S"]
   role_mma --- channel_s

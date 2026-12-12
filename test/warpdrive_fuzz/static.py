@@ -12,7 +12,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from types import FunctionType
 
-from cutlass import cute
+from cutlass import Int32, cute
 
 from attn_gym.warpdrive import (
     AtomicPersistent,
@@ -27,6 +27,7 @@ from attn_gym.warpdrive import (
     Ring,
     SingleCta,
     Slots,
+    SmemPlan,
     Threads,
     Tma,
     Tmem,
@@ -130,15 +131,16 @@ def collect_pair(
     cluster=None,
     producer_warps=0,
     consumer_warps=1,
-    consumer_cta="all",
+    producer_cta="all",
+    plan=None,
     producer_ann=Producer,
 ):
     return collect_roles(
         {
-            "prod": declaration_role(producer_warps, params=(("ch", producer_ann),)),
-            "cons": declaration_role(consumer_warps, cta=consumer_cta, params=(("ch", Consumer),)),
+            "prod": declaration_role(producer_warps, cta=producer_cta, params=(("ch", producer_ann),)),
+            "cons": declaration_role(consumer_warps, params=(("ch", Consumer),)),
         },
-        {"ch": channel, "cluster": cluster or SingleCta()},
+        {"ch": channel, "cluster": cluster or SingleCta(), "smem_plan": plan},
     )
 
 
@@ -329,12 +331,13 @@ def declaration_cases(seed: int) -> list[DeclarationCase]:
         lambda: collect_pair(Ring(1, Umma), cluster=CtaPair()),
         "tcgen05.commit",
     )
-    payload = Ring(1, payload=(int, (1,)))
+    plan = SmemPlan()
+    words = plan.buffer("words", Int32)
     reject(
-        "pair payload",
+        "unwritten peer buffer",
         "E40",
-        lambda: collect_pair(payload, cluster=CtaPair(), consumer_cta="leader"),
-        "pair-scoped",
+        lambda: collect_pair(Ring(1, buffer=words), cluster=CtaPair(), producer_cta="leader", plan=plan),
+        "unwritten CTA-local SMEM",
     )
     reject(
         "one turn seat",

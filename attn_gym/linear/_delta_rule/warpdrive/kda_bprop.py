@@ -458,6 +458,7 @@ class KdaBprop(WarpSpecialized):
         f32 = Float32
         io_b = io_t.width // 8
         plan = self.smem_plan = SmemPlan()
+        sched_buf = plan.buffer("Ticket", Int32)
         # Small fp32 arrays first, then upstream's SharedStorage order.
         buf = {
             "Beta": plan.buffer("Beta", f32, align=64),
@@ -568,7 +569,7 @@ class KdaBprop(WarpSpecialized):
         # a stage after the epilogue's release, two chunks later, after waiting for K S of that
         # chunk, whose commit covers the dK decay GEMM.
         self.dv = Ring(DV_STAGES, Threads, Threads, commit_fence=smem, buffer=buf["Dv"], wait=CHANNEL_WAIT)
-        self.sched = Ring(SCHED_STAGES, Warps, Warps, payload=(Int32, (1,)), wait=CHANNEL_WAIT)
+        self.sched = Ring(SCHED_STAGES, Warps, Warps, buffer=sched_buf, wait=CHANNEL_WAIT)
         signal_counts = (*TSIG_COUNTS, 1) if self.tf32_solve else TSIG_COUNTS
         self.tsig = Barriers(len(signal_counts), counts=list(signal_counts))
         self.cg0_sync = NamedBarrier(threads=128)
@@ -2704,6 +2705,7 @@ class KdaBprop(WarpSpecialized):
         ckpt = cute.make_tensor(checkpoints.iterator, cute.select(checkpoints.layout, mode=[2, 3, 1, 0]))
         tma_ckpt, mCkpt = cpasync.make_tiled_tma_atom(g2s, ckpt, box_ckpt, (d_v, 64))
         layouts = {
+            "Ticket": cute.make_layout((1, SCHED_STAGES)),
             "Beta": cute.make_layout((B_T, BETA_STAGES)),
             "Diag": cute.make_layout((B_T, DIAG_STAGES)),
             "Red": cute.make_layout((4 * B_T,)),

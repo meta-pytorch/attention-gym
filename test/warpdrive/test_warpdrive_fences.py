@@ -68,14 +68,6 @@ def test_every_rule_cites_a_reason():
     assert all(rule.reason and rule.citation for rule in RULES)
 
 
-def _storage(kind):
-    if kind == "payload":
-        return {"payload": (cutlass.Int32, (32,))}
-    if kind == "buffer":
-        return {"buffer": SmemPlan().buffer("X", cutlass.Int32, align=128)}
-    return {}
-
-
 def _external(side):
     if side is None:
         return {}
@@ -118,20 +110,20 @@ def _expected(producer, consumer, storage, external):
 )
 def test_derived_fences_for_every_channel_configuration(producers, consumers, external_sides):
     """Accepted mechanisms, storage and external sides preserve defaults and replacements."""
-    for producer, consumer, storage, external in itertools.product(
-        producers, consumers, (None, "payload", "buffer"), external_sides
-    ):
-        ring = Ring(2, producer, consumer, **_storage(storage), **_external(external))
+    x = SmemPlan().buffer("X", cutlass.Int32, align=128)
+    for producer, consumer, storage, external in itertools.product(producers, consumers, (None, x), external_sides):
+        ring = Ring(2, producer, consumer, buffer=storage, **_external(external))
         want = _expected(producer, consumer, storage, external)
         assert (ring.derived_commit_fence, ring.derived_release_fence) == want, ring
         assert (ring.commit_fence, ring.release_fence) == want
         if not isinstance(producer, Tma) and external is None:
-            replaced = Ring(2, producer, consumer, **_storage(storage), commit_fence=())
+            replaced = Ring(2, producer, consumer, buffer=storage, commit_fence=())
             assert replaced.derived_commit_fence == want[0] and replaced.commit_fence == ()
 
 
 def test_named_barrier_needs_no_channel_fences():
-    named = Ring(2, Threads, Threads, sync="named", payload=(cutlass.Int32, (32,)))
+    x = SmemPlan().buffer("X", cutlass.Int32)
+    named = Ring(2, Threads, Threads, sync="named", buffer=x)
     assert (named.commit_fence, named.release_fence) == ((), ())
 
 
@@ -497,10 +489,11 @@ def test_explicit_overrides_always_replace_defaults(producer, consumer):
     overrides = {"release_fence": ("tmem_load", "smem_async")}
     if not isinstance(producer, Tma):
         overrides["commit_fence"] = ("tmem_store", "smem_async")
-    ring = Ring(2, producer, consumer, **_storage("buffer"), **overrides)
+    x = SmemPlan().buffer("X", cutlass.Int32, align=128)
+    ring = Ring(2, producer, consumer, buffer=x, **overrides)
     for key, value in overrides.items():
         assert getattr(ring, key) == value
-    empty = Ring(2, producer, consumer, **_storage("buffer"), **dict.fromkeys(overrides, ()))
+    empty = Ring(2, producer, consumer, buffer=x, **dict.fromkeys(overrides, ()))
     for key in overrides:
         assert getattr(empty, key) == ()
 
@@ -631,22 +624,6 @@ def test_tmem_access_shared_by_two_handoffs(first, fence, expected):
     if not fence:  # no fence at all: the requirement itself is reported, not only the ambiguity
         assert "unverified: tmem_store" in op.describe()
         assert "another open channel" not in op.describe()
-
-
-class PayloadRing(RefilledRing):
-    def __init__(self):
-        self.mode = "annotated"
-        self.ring = Ring(2, Tma(128), Warps, payload=(cutlass.Int32, (32,)), release_fence=())
-
-    def layouts(self):
-        return {}
-
-
-def test_payload_annotation_reports_the_recording_gap():
-    op = PayloadRing()
-    assert trace(op) == []
-    assert verdict(op, "ring", "release_fence") == "unverified"
-    assert "payload accesses are not recorded" in op.describe()
 
 
 def test_fence_warning_and_verdict_restore_from_disk(tmp_path, monkeypatch):

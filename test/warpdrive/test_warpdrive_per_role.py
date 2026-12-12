@@ -255,7 +255,12 @@ class WritesForJointReaders(Model):
     the MMA; the MMA warp commits; each ``Warps`` reader warp syncs and elects one arrival."""
 
     def __init__(self):
-        self.ring = Ring(2, Threads, {"mma": Umma, "cuda": Warps}, payload=(cutlass.Int32, (32,)))
+        self.smem_plan = SmemPlan()
+        words_buf = self.smem_plan.buffer("words", cutlass.Int32)
+        self.ring = Ring(2, Threads, {"mma": Umma, "cuda": Warps}, buffer=words_buf)
+
+    def layouts(self):
+        return {"words": cute.make_layout((32, 2))}
 
     @role(warps=0)
     @cute.jit
