@@ -301,9 +301,7 @@ def isolated_winners(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture
-def no_benchmarking(
-    isolated_winners: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def no_benchmarking(isolated_winners: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Reject ``run_tunable`` tuning.
 
     Drop ``run_tunable`` winners so cached results cannot hide a tuned launch. Tests request
@@ -406,10 +404,7 @@ def gather_attn_single_config(
     The schedule is each tuner's first candidate, or, for a test marked
     ``tuner_config(index)``, the candidate at that index (modulo the tuner's valid candidates).
     """
-    if (
-        not torch.cuda.is_available()
-        or request.node.get_closest_marker("full_autotune") is not None
-    ):
+    if not torch.cuda.is_available() or request.node.get_closest_marker("full_autotune") is not None:
         yield
         return
     marker = request.node.get_closest_marker("tuner_config")

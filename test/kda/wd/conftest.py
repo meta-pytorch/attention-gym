@@ -24,9 +24,7 @@ def kda_plan_comparison(request, monkeypatch):
             "build",
             lambda *args: replace(forward(*args), pieces=0, tiles_per_head=1),
         )
-        monkeypatch.setattr(
-            kda.BackwardPlan, "build", lambda *args: replace(backward(*args), pieces=0)
-        )
+        monkeypatch.setattr(kda.BackwardPlan, "build", lambda *args: replace(backward(*args), pieces=0))
 
     def compare(actual: torch.Tensor, expected: torch.Tensor, name: str = "result") -> None:
         if pinned:

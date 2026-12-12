@@ -43,16 +43,12 @@ def make_inputs(
     sparse_seq_len = max(23, topk, len(doc_starts))
 
     def randn(*shape: int) -> torch.Tensor:
-        return torch.randn(
-            *shape, device="cuda", dtype=dtype, generator=generator, requires_grad=True
-        )
+        return torch.randn(*shape, device="cuda", dtype=dtype, generator=generator, requires_grad=True)
 
     query = randn(batch, heads, seq_len, 512)
     local_kv = randn(batch, kv_heads, seq_len, 512)
     sparse_kv = randn(batch, kv_heads, sparse_seq_len, 512)
-    kv_indices = torch.randint(
-        sparse_seq_len, (batch, seq_len, topk), device="cuda", generator=generator
-    )
+    kv_indices = torch.randint(sparse_seq_len, (batch, seq_len, topk), device="cuda", generator=generator)
     cu_seqlens = cu_seqlens_k = None
     if with_docs:
         assert batch == 1
@@ -73,12 +69,8 @@ def make_inputs(
         kv_indices[:, ::3, -1] = -1
         kv_indices[:, 0, :] = -1
     # Keep the sink and its gradient in FP32: BF16 casts would hide delta-reduction errors.
-    attention_sink = torch.randn(
-        heads, device="cuda", dtype=torch.float32, generator=generator, requires_grad=True
-    )
-    return AttentionInputs(
-        query, local_kv, sparse_kv, kv_indices, attention_sink, cu_seqlens, cu_seqlens_k
-    )
+    attention_sink = torch.randn(heads, device="cuda", dtype=torch.float32, generator=generator, requires_grad=True)
+    return AttentionInputs(query, local_kv, sparse_kv, kv_indices, attention_sink, cu_seqlens, cu_seqlens_k)
 
 
 def check_training(
@@ -107,9 +99,7 @@ def check_training(
     high_precision_output = gather_attn(
         **high_precision_inputs.kwargs(), sliding_window_size=window, impl=Impl.REFERENCE
     )
-    low_precision_output = gather_attn(
-        **inputs.kwargs(), sliding_window_size=window, impl=Impl.REFERENCE
-    )
+    low_precision_output = gather_attn(**inputs.kwargs(), sliding_window_size=window, impl=Impl.REFERENCE)
     actual, aux = operation(
         **inputs.kwargs(),
         sliding_window_size=window,
@@ -117,9 +107,7 @@ def check_training(
         return_aux=AuxRequest(lse=True),
     )
     generator = torch.Generator(device="cuda").manual_seed(1234)
-    grad_output = torch.randn(
-        query.shape, device=query.device, dtype=query.dtype, generator=generator
-    )
+    grad_output = torch.randn(query.shape, device=query.device, dtype=query.dtype, generator=generator)
     high_precision_grads = torch.autograd.grad(
         high_precision_output, high_precision_inputs.differentiable(), grad_output.double()
     )
@@ -131,14 +119,10 @@ def check_training(
         if repeat_backward:
             # Forward already ran: switching modes must still use the output-owned fallback.
             torch.use_deterministic_algorithms(True)
-        actual_grads = torch.autograd.grad(
-            actual, differentiable, grad_output, retain_graph=repeat_backward
-        )
+        actual_grads = torch.autograd.grad(actual, differentiable, grad_output, retain_graph=repeat_backward)
         if repeat_backward:
             for repeat in range(3):
-                repeated_grads = torch.autograd.grad(
-                    actual, differentiable, grad_output, retain_graph=repeat < 2
-                )
+                repeated_grads = torch.autograd.grad(actual, differentiable, grad_output, retain_graph=repeat < 2)
                 for repeated, first in zip(repeated_grads, actual_grads, strict=True):
                     torch.testing.assert_close(repeated, first, atol=0, rtol=0)
     finally:
@@ -156,9 +140,7 @@ def check_training(
     assert aux.lse is not None and not aux.lse.requires_grad
     from attn_gym.sparse.gather_attn.api import _select_backend
 
-    backend = (kernel_options or {}).get("backend") or _select_backend(
-        query, sink, shared, num_keys=topk + window
-    )
+    backend = (kernel_options or {}).get("backend") or _select_backend(query, sink, shared, num_keys=topk + window)
     # FA4 uses its own dPsum precision (including the saved output residual); only Triton
     # promises the FP32 arithmetic on rounded output checked by this helper. Both backends
     # passed the FP64/eager sink-gradient bound above.
@@ -231,9 +213,7 @@ def test_cute_eligible_auto_fullgraph_training():
     actual = compiled(*args, sliding_window_size=19)
     assert torch.isfinite(expected).all() and torch.isfinite(actual).all()
     # Query zero has no valid sparse selections and can attend only to local token zero.
-    torch.testing.assert_close(
-        actual[:, :, 0], inputs.local_kv[:, :, 0].expand_as(actual[:, :, 0]), atol=0, rtol=0
-    )
+    torch.testing.assert_close(actual[:, :, 0], inputs.local_kv[:, :, 0].expand_as(actual[:, :, 0]), atol=0, rtol=0)
     grad_output = torch.randn_like(actual)
     expected_grads = torch.autograd.grad(expected, args[:3], grad_output)
     actual_grads = torch.autograd.grad(actual, args[:3], grad_output)
@@ -257,9 +237,7 @@ def test_shared_schedule_head_dimensions(monkeypatch, head_dim):
     pytest.importorskip("triton")
     from attn_gym.sparse.gather_attn.impl.triton import primitives
 
-    monkeypatch.setattr(
-        primitives, "get_device_properties", lambda device: SimpleNamespace(major=10)
-    )
+    monkeypatch.setattr(primitives, "get_device_properties", lambda device: SimpleNamespace(major=10))
     query = torch.empty(1, 16, 1, head_dim, dtype=torch.bfloat16, device="meta")
     kv = torch.empty(1, 1, 1, head_dim, dtype=query.dtype, device="meta").expand(-1, 16, -1, -1)
     eligible = primitives.can_use_shared_kv_schedule(query, kv, kv, 128)

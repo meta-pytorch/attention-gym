@@ -49,9 +49,7 @@ def pinned_pieces(driver, forward: int | None, backward: int | None) -> Iterator
 
         driver.ForwardPlan.build = classmethod(forward_plan)
     if backward is not None:
-        driver.BackwardPlan.build = classmethod(
-            lambda cls, *args: replace(builds[1](*args), pieces=backward)
-        )
+        driver.BackwardPlan.build = classmethod(lambda cls, *args: replace(builds[1](*args), pieces=backward))
     try:
         yield
     finally:
@@ -78,9 +76,7 @@ def interleaved_medians(graphs: dict[str, torch.cuda.CUDAGraph], rounds: int) ->
     times = {name: [] for name in graphs}
     for index in range(rounds):
         for name in graphs if index % 2 == 0 else reversed(graphs):
-            stats = benchmark_cuda_graph_stats(
-                graphs[name], num_iters=20, warmup_iters=10, n_resamples=10
-            )
+            stats = benchmark_cuda_graph_stats(graphs[name], num_iters=20, warmup_iters=10, n_resamples=10)
             times[name].append(statistics.median(stats.samples_us))
     return {name: statistics.median(values) for name, values in times.items()}
 
@@ -131,11 +127,7 @@ def measure(family: str, case: str, dim: int, rounds: int) -> dict:
                 else:
                     output = forward(backend)
                     keep.append(output)  # replays read the forward's saved tensors
-                    graphs[name] = capture(
-                        lambda o=output: torch.autograd.grad(
-                            o, leaves, d_output, retain_graph=True
-                        )
-                    )
+                    graphs[name] = capture(lambda o=output: torch.autograd.grad(o, leaves, d_output, retain_graph=True))
         row[f"{direction}_geo_pieces"] = geo
         row[direction] = interleaved_medians(graphs, rounds)
     return row
@@ -149,9 +141,7 @@ def main() -> None:
     parser.add_argument("--dim", type=int, choices=(64, 128), default=128, help="K = V head dim")
     parser.add_argument("--rounds", type=int, default=3)
     args = parser.parse_args()
-    cases = args.cases or [
-        f"1x{t}x{h}" for h, t in itertools.product((2, 8, 32), (1024, 2048, 8192))
-    ]
+    cases = args.cases or [f"1x{t}x{h}" for h, t in itertools.product((2, 8, 32), (1024, 2048, 8192))]
     # Replays run backward graphs captured on a side stream after an eager forward.
     torch.autograd.graph.set_override_stale_capture_stream(True)
     with args.output.open("a") as file, torch.autograd.set_multithreading_enabled(False):

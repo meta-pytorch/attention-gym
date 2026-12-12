@@ -115,9 +115,7 @@ def _load_gate_operands(
             ((o_row // T)[:, None], (o_row % T)[:, None], o_h[None, :], o_d[None, :]),
             RAW_STRIDES,
         )
-    raw = tl.load(raw_gate + raw_offsets, mask=m_row[:, None] & m_c[None, :], other=0.0).to(
-        tl.float32
-    )
+    raw = tl.load(raw_gate + raw_offsets, mask=m_row[:, None] & m_c[None, :], other=0.0).to(tl.float32)
     bias = tl.load(dt_bias + ptr_offset((o_h, o_d), DT_STRIDES), mask=m_c, other=0.0)
     log_amplitude = tl.load(A_log + o_h * A_LOG_STRIDE, mask=m_c, other=0.0)
     amplitude = tl.exp(log_amplitude) if FASTMATH else libdevice.exp(log_amplitude)
@@ -309,9 +307,7 @@ def _gate_transform_fwd_cuda(
     gate = torch.empty(raw_gate.shape, device=raw_gate.device, dtype=torch.float32)
     elements_per_program, num_warps = FWD_PROGRAM
     block_rows, block_channels = _launch_config(channels, elements_per_program)
-    gate_transform_fwd_kernel[
-        (triton.cdiv(rows, block_rows), triton.cdiv(channels, block_channels))
-    ](
+    gate_transform_fwd_kernel[(triton.cdiv(rows, block_rows), triton.cdiv(channels, block_channels))](
         raw_gate,
         A_log,
         dt_bias,

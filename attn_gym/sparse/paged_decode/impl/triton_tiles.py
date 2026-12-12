@@ -87,9 +87,7 @@ def _bitwise_or(a, b):
     return a | b
 
 
-@triton.jit(
-    do_not_specialize=["num_sequences", "stride_indices", "num_words", "topk", "tile_limit"]
-)
+@triton.jit(do_not_specialize=["num_sequences", "stride_indices", "num_words", "topk", "tile_limit"])
 def _selection_bitmap_kernel(
     Indices,
     TopkLength,
@@ -210,9 +208,7 @@ def _attend_entries(
         outside_window = entry[None, :] < window_start[:, None]
         if (32 * INDEX_BLOCK) % BLOCK_N == 0:
             # The chunk lies within one 32-block word of each row's bitmap.
-            word = tl.load(
-                bitmap_rows + start // (32 * INDEX_BLOCK), mask=start < window_start, other=0
-            )
+            word = tl.load(bitmap_rows + start // (32 * INDEX_BLOCK), mask=start < window_start, other=0)
             bit = (entry // INDEX_BLOCK) % 32
             selected = ((word[:, None] >> bit[None, :]) & 1) != 0
         else:
@@ -340,10 +336,7 @@ def _query_tile_kernel(
         dims = tl.arange(0, HEAD_DIM)
         dims_v = tl.arange(0, HEAD_DIM_V)
         q = tl.load(
-            Q
-            + rows_offset[:, None] * stride_q_row
-            + heads[:, None] * stride_q_head
-            + dims[None, :],
+            Q + rows_offset[:, None] * stride_q_row + heads[:, None] * stride_q_head + dims[None, :],
             mask=owned[:, None],
             other=0.0,
         )
@@ -372,10 +365,7 @@ def _query_tile_kernel(
             handled = owned
             out, m_i, l_i = finish_attention(acc, m_i, l_i, Sink + heads, owned, HAS_SINK)
             tl.store(
-                Out
-                + rows_offset[:, None] * stride_out_row
-                + heads[:, None] * stride_out_head
-                + dims_v[None, :],
+                Out + rows_offset[:, None] * stride_out_row + heads[:, None] * stride_out_head + dims_v[None, :],
                 out.to(Out.dtype.element_ty),
                 mask=owned[:, None],
             )
@@ -421,9 +411,7 @@ def supported(
     num_rows, num_heads, head_dim = query.shape
     _, page_size, kv_heads, head_dim_v = value_cache.shape
     num_sequences, table_width = block_table.shape
-    smem = query.element_size() * (
-        _BLOCK_M * head_dim + _NUM_STAGES * _BLOCK_N * (head_dim + head_dim_v)
-    )
+    smem = query.element_size() * (_BLOCK_M * head_dim + _NUM_STAGES * _BLOCK_N * (head_dim + head_dim_v))
     return (
         shared_window
         and query.dtype == torch.bfloat16

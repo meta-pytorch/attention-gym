@@ -85,9 +85,7 @@ def chunk_gdn_fwd_kkt_solve_kernel(
     if IS_VARLEN:
         if i_t >= load_ragged_chunk_count(chunk_offsets, num_sequences):
             return
-        i_n, i_t, token_start, _valid = load_ragged_chunk_work(
-            cu_seqlens, chunk_offsets, i_t, num_sequences, BT
-        )
+        i_n, i_t, token_start, _valid = load_ragged_chunk_work(cu_seqlens, chunk_offsets, i_t, num_sequences, BT)
         bos = token_start - i_t * BT
         eos = tl.load(cu_seqlens + ptr_offset((i_n + 1,), (1,))).to(tl.int32)
         T = eos - bos
@@ -446,11 +444,7 @@ def scalar_recompute_w_u_kg_kernel(
 
 _kkt_solve = TritonTuner(
     chunk_gdn_fwd_kkt_solve_kernel,
-    [
-        triton.Config({"BK": block_key}, num_warps=num_warps)
-        for block_key in (32, 64)
-        for num_warps in (1, 2, 4)
-    ],
+    [triton.Config({"BK": block_key}, num_warps=num_warps) for block_key in (32, 64) for num_warps in (1, 2, 4)],
     key=lambda a: (a["H"], a["HV"], a["K"], a["BC"], a["k"].dtype, a["IS_VARLEN"]),
 )
 
@@ -464,9 +458,7 @@ _recompute_w_u_kg = TritonTuner(
         triton.Config({"BK": 64, "BV": 64}, num_warps=8, num_stages=4),
     ],
     key=lambda a: (a["H"], a["HV"], a["K"], a["V"], a["k"].dtype, a["IS_VARLEN"], a["STORE_QG"]),
-    prune=lambda configs, a: [
-        c for c in configs if c.kwargs["BK"] <= a["K"] and c.kwargs["BV"] <= a["V"]
-    ],
+    prune=lambda configs, a: [c for c in configs if c.kwargs["BK"] <= a["K"] and c.kwargs["BV"] <= a["V"]],
 )
 
 
@@ -492,18 +484,11 @@ def chunk_gdn_fwd_intra(
         or v.shape[:2] != k.shape[:2]
         or value_heads % key_heads
     ):
-        raise ValueError(
-            "fused chunk GDN requires B=1, matching token axes, K=V in {64, 128}, and H % HK == 0"
-        )
-    if (
-        cumulative_gate.shape != (batch, tokens, value_heads)
-        or beta.shape != cumulative_gate.shape
-    ):
+        raise ValueError("fused chunk GDN requires B=1, matching token axes, K=V in {64, 128}, and H % HK == 0")
+    if cumulative_gate.shape != (batch, tokens, value_heads) or beta.shape != cumulative_gate.shape:
         raise ValueError("cumulative_gate and beta must follow value heads")
 
-    w, u, _, restored_k, inverse = _launch_wy_factors(
-        k, v, cumulative_gate, beta, None, metadata, autotune=autotune
-    )
+    w, u, _, restored_k, inverse = _launch_wy_factors(k, v, cumulative_gate, beta, None, metadata, autotune=autotune)
     return w, u, restored_k, inverse
 
 

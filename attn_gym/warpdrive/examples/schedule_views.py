@@ -136,9 +136,7 @@ def main():
     args.out.mkdir(parents=True, exist_ok=True)
     pages = {
         "persistent_gemm_schedule": persistent_gemm_view(4096, 4096, args.ctas),
-        "grouped_gemm_schedule": grouped_gemm_view(
-            [700, 2048, 64, 1500, 300, 4096, 900, 17], 2048, args.ctas
-        ),
+        "grouped_gemm_schedule": grouped_gemm_view([700, 2048, 64, 1500, 300, 4096, 900, 17], 2048, args.ctas),
     }
     for name, text in pages.items():
         path = args.out / f"{name}.html"

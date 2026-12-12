@@ -105,9 +105,7 @@ def group_sum(v, width: int):
 def red_layout(slots: int) -> cute.Layout:
     """SMEM layout of ``cta_sum``'s ``slots`` slots: fp32 ``(slots, COMPUTE_WARPS,
     RED_VALUES)``."""
-    return cute.make_layout(
-        (slots, COMPUTE_WARPS, RED_VALUES), stride=(COMPUTE_WARPS * RED_VALUES, RED_VALUES, 1)
-    )
+    return cute.make_layout((slots, COMPUTE_WARPS, RED_VALUES), stride=(COMPUTE_WARPS * RED_VALUES, RED_VALUES, 1))
 
 
 def cta_sum(red, csync, vals, slot: int, warp, lane):

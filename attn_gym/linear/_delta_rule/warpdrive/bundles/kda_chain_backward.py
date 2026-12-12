@@ -368,9 +368,7 @@ def build_chain_backward(
     selects the non-flushing gate exponentials. Pass the forward's ``intra_chunk_dtypes``.
     ``seeded``: ``state_x`` holds the forward's piece entry states."""
     if b_t != B_T:
-        raise ValueError(
-            "the warpdrive KDA chain backward serves 16-token chunks of natural-log gates"
-        )
+        raise ValueError("the warpdrive KDA chain backward serves 16-token chunks of natural-log gates")
     if (state_h is None) != bool(seeded) or state_m.dtype != state_x.dtype:
         raise ValueError("the piece states are fp32, without H when seeded")
     if seeded and seed is not None:

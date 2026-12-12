@@ -280,10 +280,7 @@ def _validate_launch(
         scheduler_recompute=scheduler_recompute,
     )
     if num_sm <= 0 or n_tiles != num_seqs * heads_out:
-        raise ValueError(
-            "num_sm must be positive and n_tiles must equal the number of sequences times output "
-            "heads"
-        )
+        raise ValueError("num_sm must be positive and n_tiles must equal the number of sequences times output heads")
     if b_t != B_T:
         raise ValueError(f"the warpdrive recompute serves {B_T}-token chunks")
     dim_v, dim_k = v.shape[2], q.shape[2]
@@ -299,9 +296,7 @@ def _validate_launch(
     if split:
         scan_tokens = gate.shape[0]
         if ideal_chunks:
-            table_rows = work_tables.max_work_items(
-                scan_tokens, num_seqs, heads_out, ideal_chunks, b_t, num_sm
-            )
+            table_rows = work_tables.max_work_items(scan_tokens, num_seqs, heads_out, ideal_chunks, b_t, num_sm)
         validate_tensor(
             "item_scratch",
             item_scratch,
@@ -319,9 +314,7 @@ def _validate_launch(
             min_rows=work_tables.chunk_scratch_rows(scan_tokens, num_seqs, b_t),
         )
     validate_work_table(work_items, work_count, scheduler_all, min_rows=table_rows)
-    validate_tensor(
-        "scheduler_recompute", scheduler_recompute, (None,), ("int32",), align=4, min_rows=1
-    )
+    validate_tensor("scheduler_recompute", scheduler_recompute, (None,), ("int32",), align=4, min_rows=1)
     validate_gdn_tinv(
         tinv,
         tinv_rows,
@@ -345,9 +338,7 @@ def build_warmup_backward(
     """Compile (cached per static config) the head of the warmup or uncut backward over the buffers
     of one plan; return ``(compiled, facts)`` with ``facts`` the split table's
     :class:`~work_tables.SplitTableFacts` (None for the uncut table)."""
-    _validate_launch(
-        **buffers, split=split, n_tiles=n_tiles, ideal_chunks=ideal_chunks, num_sm=num_sm, b_t=b_t
-    )
+    _validate_launch(**buffers, split=split, n_tiles=n_tiles, ideal_chunks=ideal_chunks, num_sm=num_sm, b_t=b_t)
     k, v, gate, beta = buffers["k"], buffers["v"], buffers["gate"], buffers["beta"]
     cu_seqlens, state_in = buffers["cu_seqlens"], buffers["state_in"]
     facts = None

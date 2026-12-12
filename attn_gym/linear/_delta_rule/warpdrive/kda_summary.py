@@ -489,9 +489,7 @@ class KdaSummary(WarpSpecialized):
             k_boxes = boxes_at(io, params.s_k + k_stage, params.box_io, self.d_k // 64)
             ragged_load_boxes(params.k_load, k_boxes, rows, (head_k,), h.barrier, k_desc)
             g_stage = h.index * (self.d_k * B_T * (self.gate_dtype.width // 8))
-            g_boxes = boxes_at(
-                self.gate_dtype, params.s_g + g_stage, params.box_g, self.d_k // g_cols
-            )
+            g_boxes = boxes_at(self.gate_dtype, params.s_g + g_stage, params.box_g, self.d_k // g_cols)
             ragged_load_boxes(params.g_load, g_boxes, rows, (head,), h.barrier, g_desc)
             if cutlass.const_expr(not self.transition_only):
                 v_stage = h.index * (self.d_v * B_T * io_b)
@@ -527,23 +525,16 @@ class KdaSummary(WarpSpecialized):
         segment = channel // 32
         seg_base = segment * (B_T * 32)
         col = channel - segment * 32
-        prefix_offsets = [
-            opaque_i32(seg_base + swizzle_xor_128b(j ^ segment, col, 4)) for j in range(8)
-        ]
+        prefix_offsets = [opaque_i32(seg_base + swizzle_xor_128b(j ^ segment, col, 4)) for j in range(8)]
         if cutlass.const_expr(self.gate == "fp32"):
             gate_offsets = [opaque_i32(seg_base + swizzle_xor_128b(j, col, 4)) for j in range(8)]
         else:
             raw_seg = channel // 64
             raw_col = channel - raw_seg * 64
-            gate_offsets = [
-                opaque_i32(raw_seg * (B_T * 64) + swizzle_xor_128b(j, raw_col, 2))
-                for j in range(8)
-            ]
+            gate_offsets = [opaque_i32(raw_seg * (B_T * 64) + swizzle_xor_128b(j, raw_col, 2)) for j in range(8)]
         decay_row = warp * 4 + lane // 8
         lane_in_row = lane - (lane // 8) * 8
-        lane_base = tmem.base.toint() + (
-            (32 * (warp % 4)) << 16
-        )  # warp-uniform: this subpartition
+        lane_base = tmem.base.toint() + ((32 * (warp % 4)) << 16)  # warp-uniform: this subpartition
         cols = {
             chain: (lane_base + tmem.cols(f"state_{name}"), lane_base + tmem.cols(f"sin_{name}"))
             for chain, name in self.chain_names()
@@ -623,9 +614,7 @@ class KdaSummary(WarpSpecialized):
         g_stage_bytes = d_k * B_T * (self.gate_dtype.width // 8)
         s_gate = params.s_g + rh.index * g_stage_bytes
         # ---- gate prefix scan (log2 domain), exp2 -------------------------------------------
-        g, ragged = load_gate_prefix(
-            s_gate, gate_offsets, chunk_start, seqlen, self.gate_dtype, self.fastmath
-        )
+        g, ragged = load_gate_prefix(s_gate, gate_offsets, chunk_start, seqlen, self.gate_dtype, self.fastmath)
         if cutlass.const_expr(self.gate == "fp32"):
             s_ex = s_gate  # in place over this raw gate stage
         else:
@@ -698,10 +687,7 @@ class KdaSummary(WarpSpecialized):
             if local > 0:
                 blocks = [tmem_ld("32x32b", 32, state_col + b * 32) for b in range(dk_halves)]
                 for b in cutlass.range_constexpr(dk_halves):
-                    words = [
-                        fp32_to_fp16(blocks[b][2 * i], blocks[b][2 * i + 1], dtype=io)
-                        for i in range(16)
-                    ]
+                    words = [fp32_to_fp16(blocks[b][2 * i], blocks[b][2 * i + 1], dtype=io) for i in range(16)]
                     tmem_st("32x32b", sin_col + b * 16, words)
                 cute.arch.fence_view_async_tmem_store()
                 warp_arrive(tstate + chain + SIN_L)
@@ -762,9 +748,7 @@ class KdaSummary(WarpSpecialized):
         else:
             key_dim = warp * 16 + lane % 16
             row_valid_m = lane < 16
-        lane_base = tmem.base.toint() + (
-            (32 * (warp % 4)) << 16
-        )  # warp-uniform: this subpartition
+        lane_base = tmem.base.toint() + ((32 * (warp % 4)) << 16)  # warp-uniform: this subpartition
         cols = {}
         for chain, name in self.chain_names():
             for region in ("state", "sin", "ks", "u", "yin", "uin"):
@@ -859,9 +843,7 @@ class KdaSummary(WarpSpecialized):
         y_lo = [Float32(0.0)] * 8
         y_hi = [Float32(0.0)] * 8
         if cutlass.const_expr(not self.transition_only):
-            v_lo, v_hi = load_v(
-                params.s_v, stage, ov_lo, ov_hi, lane, chunk_start, seqlen, self.d_v
-            )
+            v_lo, v_hi = load_v(params.s_v, stage, ov_lo, ov_hi, lane, chunk_start, seqlen, self.d_v)
             for r in cutlass.range_constexpr(4):
                 y_lo[2 * r], y_lo[2 * r + 1] = beta_residual(v_lo[r], *betas[r], None, None, io)
                 y_hi[2 * r], y_hi[2 * r + 1] = beta_residual(v_hi[r], *betas[r], None, None, io)
@@ -899,9 +881,7 @@ class KdaSummary(WarpSpecialized):
             for i in cutlass.range_constexpr(blocks.start, blocks.stop):
                 vecs.append([one if key_dim == i * 16 + j else zero for j in range(16)])
             for j, i in enumerate(blocks):
-                words = [
-                    fp32_to_fp16(vecs[j][2 * p], vecs[j][2 * p + 1], dtype=io) for p in range(8)
-                ]
+                words = [fp32_to_fp16(vecs[j][2 * p], vecs[j][2 * p + 1], dtype=io) for p in range(8)]
                 tmem_st("32x32b", cols[M, "sin"] + i * 8, words)
             cute.arch.fence_view_async_tmem_store()
             warp_arrive(tstate + M + (SIN_L if half == 0 else SIN_R))
@@ -945,9 +925,7 @@ class KdaSummary(WarpSpecialized):
         if cutlass.const_expr(two):
             ks_hi = tmem_ld("16x256b", 2, cols[chain, "ks"] + (16 << 16))
             for r in cutlass.range_constexpr(4):
-                y_hi[2 * r], y_hi[2 * r + 1] = beta_residual(
-                    v_hi[r], *betas[r], ks_hi[2 * r], ks_hi[2 * r + 1], io
-                )
+                y_hi[2 * r], y_hi[2 * r + 1] = beta_residual(v_hi[r], *betas[r], ks_hi[2 * r], ks_hi[2 * r + 1], io)
         return y_lo, y_hi
 
     @cute.jit
@@ -973,9 +951,7 @@ class KdaSummary(WarpSpecialized):
         for j in cutlass.range_constexpr(half_blocks):
             state.append(tmem_ld("32x32b", 16, cols[chain, "state"] + (half_blocks + j) * 16))
         for j in cutlass.range_constexpr(half_blocks):
-            words = [
-                fp32_to_fp16(state[j][2 * p], state[j][2 * p + 1], dtype=io) for p in range(8)
-            ]
+            words = [fp32_to_fp16(state[j][2 * p], state[j][2 * p + 1], dtype=io) for p in range(8)]
             tmem_st("32x32b", cols[chain, "sin"] + (half_blocks + j) * 8, words)
         if cutlass.const_expr(chain == self.first_chain):
             eh = exchange.wait()
@@ -1030,9 +1006,7 @@ class KdaSummary(WarpSpecialized):
         # ---- Y_H = beta (V - KS_H), Y_M = beta (0 - KS_M), U ---------------------------------
         betas = self.load_betas(params, stage, lane)
         if cutlass.const_expr(not self.transition_only):
-            v_lo, v_hi = load_v(
-                params.s_v, stage, ov_lo, ov_hi, lane, chunk_start, seqlen, self.d_v
-            )
+            v_lo, v_hi = load_v(params.s_v, stage, ov_lo, ov_hi, lane, chunk_start, seqlen, self.d_v)
             with self.trace_region("ks.wait"):
                 spin_wait(tstate + H + KS, n_ks_h & 1)
             n_ks_h += 1
@@ -1137,9 +1111,7 @@ class KdaSummary(WarpSpecialized):
                         l_regs[i] = acc[i] if r > cc else Float32(0.0)
                     for p in cutlass.range_constexpr(4):
                         bs = beta_hi if cutlass.const_expr(p % 2 == 1) else beta_lo
-                        l_regs[2 * p], l_regs[2 * p + 1] = fmul2(
-                            l_regs[2 * p], l_regs[2 * p + 1], bs, bs
-                        )
+                        l_regs[2 * p], l_regs[2 * p + 1] = fmul2(l_regs[2 * p], l_regs[2 * p + 1], bs, bs)
                     bh.release()
                     solve = self.solve_type
                     t = invert_solve(l_regs, lane, solve)
@@ -1284,9 +1256,7 @@ class KdaSummary(WarpSpecialized):
         a_seg = ksd.sps_B * ksd.tmem_advance_A  # TMEM columns of one 64-wide K box
         b_seg = ksd.smem_subtile_B >> 4
         stage_bytes = self.d_k * B_T * 2
-        desc_kd = desc_opaque(
-            smem_desc(params.s_kdecay + kh.index * stage_bytes, 16, 1024, SWIZZLE_128B)
-        )
+        desc_kd = desc_opaque(smem_desc(params.s_kdecay + kh.index * stage_bytes, 16, 1024, SWIZZLE_128B))
         with self.trace_region("sin_l.wait"):
             spin_wait(tstate + chain + SIN_L, n_sin & 1)
         for f in cutlass.range_constexpr(ksd.num_k_steps):
@@ -1465,14 +1435,10 @@ def compile_kda_summary(op: KdaSummary):
     tokens, hk, hv, heads, rows, pieces = (cute.sym_int() for _ in range(6))
 
     def packed(dtype, h, d):
-        return make_fake_strided_tensor(
-            dtype, (tokens, h, d), stride_divisibility=tma_divisibility(dtype)
-        )
+        return make_fake_strided_tensor(dtype, (tokens, h, d), stride_divisibility=tma_divisibility(dtype))
 
     def state(rows_, cols_):
-        return make_fake_strided_tensor(
-            Float32, (pieces, heads, rows_, cols_), stride_divisibility=4
-        )
+        return make_fake_strided_tensor(Float32, (pieces, heads, rows_, cols_), stride_divisibility=4)
 
     return compile_tvm_ffi(
         op,
@@ -1483,9 +1449,7 @@ def compile_kda_summary(op: KdaSummary):
         state(op.d_v, op.d_k),
         state(op.d_k, op.d_k),
         # Compact like the chain prologue's table: a dynamic row stride measured 3-5% slower.
-        make_fake_compact_tensor(
-            i32, (rows, WORK_ITEM_FIELDS), stride_order=(1, 0), assumed_align=16
-        ),
+        make_fake_compact_tensor(i32, (rows, WORK_ITEM_FIELDS), stride_order=(1, 0), assumed_align=16),
         make_fake_strided_tensor(i32, (1,)),
         make_fake_strided_tensor(i32, (cute.sym_int(),)),
         make_fake_tma_slots(),

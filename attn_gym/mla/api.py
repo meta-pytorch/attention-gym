@@ -51,9 +51,7 @@ def _validate_inputs(
     if type(max_seqlen_q) is not int or max_seqlen_q < 1:
         raise ValueError(f"max_seqlen_q must be a positive Python int, got {max_seqlen_q!r}.")
     if max_seqlen_k is not None and (type(max_seqlen_k) is not int or max_seqlen_k < 1):
-        raise ValueError(
-            f"max_seqlen_k must be None or a positive Python int, got {max_seqlen_k!r}."
-        )
+        raise ValueError(f"max_seqlen_k must be None or a positive Python int, got {max_seqlen_k!r}.")
     if q_latent.ndim != 3 or q_rope.ndim != 3 or q_latent.shape[:2] != q_rope.shape[:2]:
         raise ValueError(
             "q_latent and q_rope must have shapes [tokens, heads, latent_dim] and "
@@ -81,19 +79,13 @@ def _validate_inputs(
         ("rope_cache", rope_cache),
     ):
         if tensor.dtype != dtype:
-            raise ValueError(
-                f"{name} must have the same dtype as q_latent, got {tensor.dtype} and {dtype}."
-            )
+            raise ValueError(f"{name} must have the same dtype as q_latent, got {tensor.dtype} and {dtype}.")
         if tensor.device != device:
-            raise ValueError(
-                f"{name} must be on the same device as q_latent, got {tensor.device} and {device}."
-            )
+            raise ValueError(f"{name} must be on the same device as q_latent, got {tensor.device} and {device}.")
         if tensor.stride(-1) != 1:
             raise ValueError(f"{name} must have a contiguous last dimension.")
         if tensor.requires_grad:
-            raise ValueError(
-                f"{name} requires grad, but paged_mla_decode is forward-only; detach it first."
-            )
+            raise ValueError(f"{name} requires grad, but paged_mla_decode is forward-only; detach it first.")
 
     validate_paged_metadata(
         cu_seqlens_q,
@@ -217,9 +209,7 @@ def paged_mla_decode(
         the output and ``PagedMLADecodeAux``. Rows past ``cu_seqlens_q[-1]`` are undefined.
     """
     selected_impl = resolve_impl(impl)
-    autotune = validate_kernel_options(
-        kernel_options, KERNEL_OPTION_SPEC, op_name="paged_mla_decode"
-    )["autotune"]
+    autotune = validate_kernel_options(kernel_options, KERNEL_OPTION_SPEC, op_name="paged_mla_decode")["autotune"]
     _validate_inputs(
         q_latent,
         q_rope,

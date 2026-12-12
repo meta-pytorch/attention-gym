@@ -92,11 +92,7 @@ def weight_stages(op: QwenDecodeMegakernel) -> dict[int, int]:
         ROUTER: k,
         REDUCE: 0,
         NORM: 0,
-        **(
-            {kind: math.prod(op.expert_tiles(kind)) for kind in (GATEUP, DOWN)}
-            if op.moe_batched
-            else {}
-        ),
+        **({kind: math.prod(op.expert_tiles(kind)) for kind in (GATEUP, DOWN)} if op.moe_batched else {}),
     }
 
 
@@ -255,9 +251,7 @@ def build_tables(
             # give the lowest blockIdx to the CTA whose first row is due first.
             first = [items[0][0] if items else math.inf for items in part]
             cta_of[launch] = sorted(range(ctas), key=first.__getitem__)
-            per_launch[launch] = layout_static(
-                [[w for _, w in part[c]] for c in cta_of[launch]], WORDS
-            )
+            per_launch[launch] = layout_static([[w for _, w in part[c]] for c in cta_of[launch]], WORDS)
     else:
         for words, _, _ in rows:
             per_launch[words[1]].append(words)
@@ -270,9 +264,7 @@ def build_tables(
     return StepTables(tables, cta_of)
 
 
-def row_groups(
-    op: QwenDecodeMegakernel, kind: int, layer: int, a: int, b: int
-) -> tuple[list[tuple], tuple]:
+def row_groups(op: QwenDecodeMegakernel, kind: int, layer: int, a: int, b: int) -> tuple[list[tuple], tuple]:
     """The producer groups instruction ``(kind, layer, a, b)`` waits for, and the group its
     completion counts toward. A group is done when all of its rows are. Rows reading shared
     normalized inputs wait for NORM rows instead of the residual's producers."""
@@ -342,9 +334,7 @@ def list_schedule(op: QwenDecodeMegakernel, rows: list[Row], ctas: int) -> list[
         ready = spans[gate].end + DEPENDENCY_LATENCY if gate is not None else 0.0
         key, fresh = input_key(op, words)
         costs = [
-            reused[words[0]]
-            if key is not None and not fresh and held[c] == key
-            else cost[words[0]]
+            reused[words[0]] if key is not None and not fresh and held[c] == key else cost[words[0]]
             for c in range(ctas)
         ]
         cta = min(range(ctas), key=lambda c: (max(free[c], ready) + costs[c], c))

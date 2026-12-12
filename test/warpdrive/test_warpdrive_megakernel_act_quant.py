@@ -122,9 +122,7 @@ def blocks_kernel(fmt: cutlass.Constexpr, x: cute.Tensor, values: cute.Tensor,
 def run_blocks(fmt: cutlass.Constexpr, x: cute.Tensor, values: cute.Tensor, codes: cute.Tensor,
                scales: cute.Tensor, amax: cute.Tensor, stream: cuda.CUstream):  # fmt: skip
     grid = (-(-cute.size(values, mode=[0]) // THREADS), 1, 1)
-    blocks_kernel(fmt, x, values, codes, scales, amax).launch(
-        grid=grid, block=(THREADS, 1, 1), stream=stream
-    )
+    blocks_kernel(fmt, x, values, codes, scales, amax).launch(grid=grid, block=(THREADS, 1, 1), stream=stream)
 
 
 @cute.kernel
@@ -167,9 +165,7 @@ def rows_kernel(fmt: cutlass.Constexpr, x: cute.Tensor, out: cute.Tensor):
     rows, columns = x.shape
     tid = cute.arch.thread_idx()[0]
     smem = SmemAllocator()
-    xs = smem.allocate_tensor(
-        BFloat16, cute.make_layout((ROWS_AT_ONCE, columns), stride=(columns, 1)), 16
-    )
+    xs = smem.allocate_tensor(BFloat16, cute.make_layout((ROWS_AT_ONCE, columns), stride=(columns, 1)), 16)
     red = smem.allocate_tensor(Float32, red_layout(1), 16)
     first = cute.arch.block_idx()[0] * ROWS_AT_ONCE
     count = cutlass.min(rows - first, ROWS_AT_ONCE)
@@ -214,9 +210,7 @@ def device_blocks(fmt: str, x: torch.Tensor) -> tuple:
     n = BLOCK_COLUMNS[fmt]
     count = rows * columns // n
     values = torch.empty(count, n // 2, device="cuda", dtype=torch.int32)
-    codes = torch.empty(
-        count, n // 8 if fmt == NVFP4 else n // 4, device="cuda", dtype=torch.int32
-    )
+    codes = torch.empty(count, n // 8 if fmt == NVFP4 else n // 4, device="cuda", dtype=torch.int32)
     scales = torch.empty(count, device="cuda", dtype=torch.int32)
     amax = torch.empty(rows, device="cuda")
     run(run_blocks, fmt, x, values, codes, scales, amax)

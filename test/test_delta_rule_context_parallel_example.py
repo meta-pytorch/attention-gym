@@ -31,10 +31,7 @@ from examples.linear.delta_rule_training import (
 pytestmark = [
     pytest.mark.skipif(
         torch.cuda.device_count() < 2
-        or any(
-            torch.cuda.get_device_capability(i) < (9, 0)
-            for i in range(min(2, torch.cuda.device_count()))
-        ),
+        or any(torch.cuda.get_device_capability(i) < (9, 0) for i in range(min(2, torch.cuda.device_count()))),
         reason="the complete CP delta-rule module needs two Hopper-or-newer GPUs and NCCL",
     ),
     pytest.mark.xdist_group("two-gpu"),
@@ -94,9 +91,7 @@ def _assert_matches_reference(
         cu_seqlens=torch.tensor(offsets, device=hidden.device, dtype=torch.int32),
         return_final_state=True,
     )
-    expected_grads = _gradients(
-        reference, expected, hidden, global_target, hidden.new_ones(len(offsets) - 1)
-    )
+    expected_grads = _gradients(reference, expected, hidden, global_target, hidden.new_ones(len(offsets) - 1))
     result, grads = actual
     ids = plan.global_token_ids(hidden.device)
     terminal = torch.tensor(plan.terminal, device=hidden.device, dtype=torch.long)
@@ -111,9 +106,7 @@ def _assert_matches_reference(
         ("final state", result.final_state[terminal], expected.final_state[sequences]),
         ("conv state", result.final_conv_state[terminal], expected.final_conv_state[sequences]),
     ]
-    for (name, _), grad, expected_grad in zip(
-        model.named_parameters(), grads[1:], expected_grads[1:], strict=True
-    ):
+    for (name, _), grad, expected_grad in zip(model.named_parameters(), grads[1:], expected_grads[1:], strict=True):
         reduced = grad.detach().clone()
         dist.all_reduce(reduced, group=model.cp_group)
         pairs.append((name, reduced, expected_grad))
@@ -121,9 +114,7 @@ def _assert_matches_reference(
     eps = torch.finfo(model.compute_dtype).eps
     for name, value, expected_value in pairs:
         torch.testing.assert_close(value, expected_value, atol=eps, rtol=eps, msg=name)
-        assert_relative_rms_within(
-            value, expected_value, name, max_eps=CP_RMS_EPS, source_dtype=model.compute_dtype
-        )
+        assert_relative_rms_within(value, expected_value, name, max_eps=CP_RMS_EPS, source_dtype=model.compute_dtype)
 
 
 def _run_case(rank: int, variant: str, dtype: torch.dtype, capture: bool) -> None:
@@ -190,9 +181,7 @@ def _run_case(rank: int, variant: str, dtype: torch.dtype, capture: bool) -> Non
                 stream.synchronize()
                 # Routing is a per-call input; the module must not retain it between batches.
                 assert not any(isinstance(v, ContextParallelRouting) for v in vars(model).values())
-                _assert_matches_reference(
-                    model, reference, plan, global_hidden, global_target, offsets, actual
-                )
+                _assert_matches_reference(model, reference, plan, global_hidden, global_target, offsets, actual)
                 with torch.no_grad():
                     output_only = model(hidden, routing=new_routing)
                 assert output_only.final_state is None and output_only.final_conv_state is None
@@ -217,16 +206,10 @@ def _run_case(rank: int, variant: str, dtype: torch.dtype, capture: bool) -> Non
                 ),
                 loss_scale=1.0 / global_target.numel(),
             )
-            make_model = partial(
-                ContextParallelDeltaRuleAttention, **options, group=dist.group.WORLD
-            )
+            make_model = partial(ContextParallelDeltaRuleAttention, **options, group=dist.group.WORLD)
             for validate in (True, False):
                 # Both normal exit and a caller failure must release the captured graph.
-                error = (
-                    nullcontext()
-                    if validate
-                    else pytest.raises(RuntimeError, match="caller failed")
-                )
+                error = nullcontext() if validate else pytest.raises(RuntimeError, match="caller failed")
                 with (
                     error,
                     capture_training_graph(make_model, model, batch, validate=validate) as replay,
@@ -243,9 +226,7 @@ def _run_case(rank: int, variant: str, dtype: torch.dtype, capture: bool) -> Non
             graph.reset()
 
 
-def _rank_main(
-    rank: int, rendezvous: str, variant: str, cases: tuple[tuple[str, torch.dtype, bool], ...]
-) -> None:
+def _rank_main(rank: int, rendezvous: str, variant: str, cases: tuple[tuple[str, torch.dtype, bool], ...]) -> None:
     """Run every case of one variant on a single process group to pay NCCL startup once."""
     device = torch.device("cuda", rank)
     torch.cuda.set_device(device)

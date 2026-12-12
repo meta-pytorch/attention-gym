@@ -56,9 +56,7 @@ def test_public_fastmath_preserves_decay_across_strip_boundary(compiled):
     golden = gate[0, 16, 0, 0].double().exp().expand(128).to(q.dtype)
     for fastmath in (False, True, None):
         options = {} if fastmath is None else {"fastmath": fastmath}
-        output, _ = operation(
-            q, k, v, gate, beta, scale=1.0, kernel_options={"autotune": False}, **options
-        )
+        output, _ = operation(q, k, v, gate, beta, scale=1.0, kernel_options={"autotune": False}, **options)
         torch.testing.assert_close(output[0, 16, 0], golden, rtol=0, atol=0)
         dv, dbeta = torch.autograd.grad(output[0, 16, 0, 0], (v, beta))
         torch.testing.assert_close(dv[0, 15, 0, 0], golden[0], rtol=0, atol=0)
@@ -114,9 +112,7 @@ def test_triton_forward_keeps_small_keys_at_a_flat_gate(fastmath):
     v = torch.ones_like(q)
     gate = torch.zeros(q.shape, device="cuda")
     beta = torch.ones(q.shape[:-1], device="cuda")
-    output, _ = chunk_kda(
-        q, k, v, gate, beta, scale=1.0, fastmath=fastmath, kernel_options={"autotune": False}
-    )
+    output, _ = chunk_kda(q, k, v, gate, beta, scale=1.0, fastmath=fastmath, kernel_options={"autotune": False})
     tokens = torch.arange(1, 65, device="cuda", dtype=torch.float64)
     expected = (tokens * 2.0**-42)[None, :, None, None].expand(q.shape)
     torch.testing.assert_close(output.double(), expected, rtol=1e-2, atol=0)
@@ -130,9 +126,7 @@ def test_backward_factor_recomputation_preserves_fastmath(packed):
     inputs = make_kda_test_inputs(128, normalize_qk=True, gate_value=-5.5)
     offsets = cumulative_sequence_offsets([65, 63]) if packed else None
     state = torch.randn(2 if packed else 1, 1, 128, 128, device="cuda") / 32
-    prepared = stages.chunk_kda_prepare(
-        *inputs, cu_seqlens=offsets, fastmath=False, kernel_options={"autotune": False}
-    )
+    prepared = stages.chunk_kda_prepare(*inputs, cu_seqlens=offsets, fastmath=False, kernel_options={"autotune": False})
     d_output = torch.randn_like(inputs[2])
     d_state = torch.randn_like(state)
 

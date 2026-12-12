@@ -41,9 +41,7 @@ _SCORE_WORKSPACE_BYTES = 32 * 1024 * 1024
 
 def score_workspace_pairs(batch: int, tokens: int, candidates: int) -> int:
     """Size a slab for positive B/T/S; return zero if a query pair cannot fit the budget."""
-    return min(
-        _MAX_SCORE_PAIRS, batch * cdiv(tokens, 2), _SCORE_WORKSPACE_BYTES // (8 * candidates)
-    )
+    return min(_MAX_SCORE_PAIRS, batch * cdiv(tokens, 2), _SCORE_WORKSPACE_BYTES // (8 * candidates))
 
 
 @jit_cache
@@ -69,9 +67,7 @@ def _compile_scores(
     from .cute_score_inputs import fake_score_operands
 
     io_dtype = cute_dtype(dtype).cute_type
-    operation = (
-        IndexerScoreKernel if heads in (32, 64) and head_dim == 128 else IndexerGenericScoreKernel
-    )(
+    operation = (IndexerScoreKernel if heads in (32, 64) and head_dim == 128 else IndexerGenericScoreKernel)(
         heads,
         head_dim,
         causal,
@@ -183,10 +179,7 @@ def _validate(q: torch.Tensor, k: torch.Tensor) -> None:
     if heads % 2:
         raise ValueError(f"number of heads must be a positive multiple of 2, got {heads}")
     if head_dim % _HEAD_DIM_GRANULARITY:
-        raise ValueError(
-            "head dimension must be positive and divisible by "
-            f"{_HEAD_DIM_GRANULARITY}, got {head_dim}"
-        )
+        raise ValueError(f"head dimension must be positive and divisible by {_HEAD_DIM_GRANULARITY}, got {head_dim}")
     scaled = q.dtype == torch.float8_e4m3fn
     if scaled and (heads not in (32, 64) or head_dim != 128):
         raise ValueError("MXFP8 CuTe indexing requires H in {32, 64} and D=128")
@@ -247,9 +240,7 @@ def launch(
     if pairs == 0:
         raise ValueError("CuTe candidate capacity is too large for the 32 MiB score workspace")
     scores = torch.empty((pairs, 2, candidates), dtype=torch.float32, device=q.device)
-    use_int64_offsets = requires_int64_abi(
-        q, k, weights, scores, output, candidate_bounds, q_scale, k_scale
-    )
+    use_int64_offsets = requires_int64_abi(q, k, weights, scores, output, candidate_bounds, q_scale, k_scale)
     integer = cutlass.Int64 if use_int64_offsets else cutlass.Int32
     with compile_target_scope(detect_compile_target(q.device.index)):
         # Packed bounds already contain both mask decisions; neither kernel reads these flags.
@@ -275,9 +266,7 @@ def launch(
         else:
             # A unit head stride avoids the generic reducer's measured strided-load overhead.
             score_kernel = _compile_scores(*score_args, weights.stride(-1) == 1, packed)
-        topk_kernel = _compile_topk(
-            topk, causal, compress_ratio, use_int64_offsets, deterministic, packed
-        )
+        topk_kernel = _compile_topk(topk, causal, compress_ratio, use_int64_offsets, deterministic, packed)
 
     q, k, weights = q.detach(), k.detach(), weights.detach()
     scale = cutlass.Float32(1.0 / math.sqrt(heads * head_dim))

@@ -97,9 +97,7 @@ def _(mo):
 def _(broken_score_mod, k, q):
     from attn_gym.utils import plot_attention_scores
 
-    graph = plot_attention_scores(
-        query=q, key=k, score_mod=broken_score_mod, device="cpu", figsize=(8, 8)
-    )
+    graph = plot_attention_scores(query=q, key=k, score_mod=broken_score_mod, device="cpu", figsize=(8, 8))
 
     graph  # noqa: B018
     return (plot_attention_scores,)
@@ -204,9 +202,7 @@ def _(flex_attention, k, plot_attention_scores, q, torch, v):
     with torch.no_grad():
         flex_attention(q, k, v, score_mod=create_broken_mod_4)
 
-    flex_viz = plot_attention_scores(
-        query=q, key=k, score_mod=create_broken_mod_4, device="cpu", figsize=(8, 8)
-    )
+    flex_viz = plot_attention_scores(query=q, key=k, score_mod=create_broken_mod_4, device="cpu", figsize=(8, 8))
     flex_viz  # noqa: B018
 
 

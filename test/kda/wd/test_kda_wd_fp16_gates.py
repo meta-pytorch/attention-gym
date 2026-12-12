@@ -54,9 +54,7 @@ def plan(request, monkeypatch) -> str:
         "build",
         lambda *args: replace(forward(*args), pieces=pieces, tiles_per_head=tiles),
     )
-    monkeypatch.setattr(
-        kda.BackwardPlan, "build", lambda *args: replace(backward(*args), pieces=pieces)
-    )
+    monkeypatch.setattr(kda.BackwardPlan, "build", lambda *args: replace(backward(*args), pieces=pieces))
     return request.param
 
 
@@ -106,9 +104,7 @@ def test_fp16_forward_matches_fp64_across_the_gate_range(plan, gate, stateful) -
             output_final_state=stateful,
         )
     assert_relative_rms_within(output, expected, "output", max_eps=1.0, source_dtype=torch.half)
-    assert_matches_low_precision_reference(
-        output, expected, fused_output, "output", source_dtype=torch.half
-    )
+    assert_matches_low_precision_reference(output, expected, fused_output, "output", source_dtype=torch.half)
     if stateful:
         for check in (
             assert_matches_low_precision_reference,
@@ -136,9 +132,7 @@ def test_fp16_backward_matches_fp64_across_the_gate_range(plan, gate, states) ->
         leaves = [t.detach().clone().requires_grad_() for t in inputs]
         if state is not None:
             options["initial_state"] = leaves[5]
-        output, final_state = op(
-            *leaves[:5], cu_seqlens=cu_seqlens, output_final_state=output_final_state, **options
-        )
+        output, final_state = op(*leaves[:5], cu_seqlens=cu_seqlens, output_final_state=output_final_state, **options)
         if not output_final_state:
             return torch.autograd.grad(output, leaves, d_output.to(output.dtype))
         cotangents = (d_output.to(output.dtype), d_final_state.to(final_state.dtype))
@@ -188,9 +182,7 @@ def _one_head_grads(case: dict[str, torch.Tensor], dtype: torch.dtype) -> dict[s
     return dict(zip(("dq", "dk", "dv", "dgate", "dbeta"), grads, strict=True))
 
 
-def _assert_matches_fp64(
-    case: dict[str, torch.Tensor], dtype: torch.dtype, max_eps: float
-) -> None:
+def _assert_matches_fp64(case: dict[str, torch.Tensor], dtype: torch.dtype, max_eps: float) -> None:
     """Every gradient of ``case`` from warpdrive matches the FP64 reference."""
     actual = _one_head_grads(case, dtype)
     expected = _one_head_grads(case, torch.float64)

@@ -205,9 +205,7 @@ def resolve_gate_transform(kind: GateTransform | str) -> GateTransform:
         return GateTransform(kind)
     except ValueError:
         valid = ", ".join(repr(member.value) for member in GateTransform)
-        raise ValueError(
-            f"unknown gate transform kind {kind!r}; expected one of {valid}"
-        ) from None
+        raise ValueError(f"unknown gate transform kind {kind!r}; expected one of {valid}") from None
 
 
 __all__ = [

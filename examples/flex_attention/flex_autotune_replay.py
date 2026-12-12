@@ -23,9 +23,7 @@ def run_autotune(log_file: str):
     key = torch.randn(2, 2, 8192, 64, device="cuda", dtype=torch.float16, requires_grad=True)
     value = torch.randn(2, 2, 8192, 64, device="cuda", dtype=torch.float16, requires_grad=True)
 
-    block_mask = torch.compile(create_block_mask)(
-        causal_mask, None, None, 8192, 8192, device="cuda"
-    )
+    block_mask = torch.compile(create_block_mask)(causal_mask, None, None, 8192, 8192, device="cuda")
 
     compiled_flex = torch.compile(flex_attention, mode="max-autotune-no-cudagraphs")
 
@@ -74,9 +72,7 @@ def run_with_best_options(kernel_options: FlexKernelOptions):
     key = torch.randn(2, 2, 8192, 64, device="cuda", dtype=torch.float16, requires_grad=True)
     value = torch.randn(2, 2, 8192, 64, device="cuda", dtype=torch.float16, requires_grad=True)
 
-    block_mask = torch.compile(create_block_mask)(
-        causal_mask, None, None, 8192, 8192, device="cuda"
-    )
+    block_mask = torch.compile(create_block_mask)(causal_mask, None, None, 8192, 8192, device="cuda")
 
     # Note: We are not using max-autotune here
     compiled_flex = torch.compile(flex_attention)

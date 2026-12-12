@@ -56,9 +56,7 @@ def resolve_kernel_options(
     tape_backend: str | None = None,
 ) -> ResolvedKernelOptions:
     """Validate chunk options, using the saved forward backend for a staged backward."""
-    if kernel_options is not None and (
-        kernel_options.get("intra_chunk_dtypes") == FP16_INTRA_CHUNK_DTYPES
-    ):
+    if kernel_options is not None and (kernel_options.get("intra_chunk_dtypes") == FP16_INTRA_CHUNK_DTYPES):
         raise ValueError(
             f"{op_name}: kernel_options['intra_chunk_dtypes']={FP16_INTRA_CHUNK_DTYPES!r} is no "
             "longer an option value: FP16 q/k/v have one fixed kernel set, so omit the option; "
@@ -170,9 +168,7 @@ def validate_output_chunk_grid(chunks: int, schedule: ScheduleRequest) -> None:
         validate_chunk_grid_y(chunks, "chunk_kda")
 
 
-def validate_replay_state(
-    replay_state: ReplayState, q: torch.Tensor, v: torch.Tensor, num_slots: int
-) -> None:
+def validate_replay_state(replay_state: ReplayState, q: torch.Tensor, v: torch.Tensor, num_slots: int) -> None:
     """Check replay cache shapes, dtypes and disjoint slot strides without reading device data."""
     layout = ReplayState.slot_layout(q.shape[2], q.shape[3], value_dim=v.shape[3])
     for name, tensor, (slot_shape, expected_dtype) in zip(
@@ -180,14 +176,9 @@ def validate_replay_state(
     ):
         expected_shape = (num_slots, *slot_shape)
         if tensor.shape != expected_shape:
-            raise ValueError(
-                f"replay_state {name} tensor must have shape {expected_shape}, "
-                f"got {tuple(tensor.shape)}"
-            )
+            raise ValueError(f"replay_state {name} tensor must have shape {expected_shape}, got {tuple(tensor.shape)}")
         if tensor.dtype != expected_dtype or tensor.device != q.device:
-            raise TypeError(
-                f"replay_state {name} tensor must use {expected_dtype} on the input device"
-            )
+            raise TypeError(f"replay_state {name} tensor must use {expected_dtype} on the input device")
         expected_stride = 1
         dense_inner = True
         for size, stride in reversed(tuple(zip(tensor.shape[2:], tensor.stride()[2:]))):

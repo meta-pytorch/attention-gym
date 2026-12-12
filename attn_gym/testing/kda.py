@@ -86,11 +86,7 @@ def packed_chunk_routes(
 ) -> torch.Tensor:
     """List the ``(sequence, chunk)`` pair of every chunk of a packed batch, as int64."""
     return torch.tensor(
-        [
-            (sequence, chunk)
-            for sequence, length in enumerate(lengths)
-            for chunk in range(-(-length // chunk_size))
-        ],
+        [(sequence, chunk) for sequence, length in enumerate(lengths) for chunk in range(-(-length // chunk_size))],
         device=device,
         dtype=torch.int64,
     )
@@ -180,11 +176,7 @@ def make_kda_test_inputs(
         z = torch.randn(shape, device="cuda", generator=generator)
         gate = -sigmoid_gate_bound * torch.sigmoid(2 * z)
     elif log_uniform_gate:
-        gate = (
-            torch.empty(shape, device="cuda")
-            .uniform_(math.exp(-gate_scale), 1.0, generator=generator)
-            .log_()
-        )
+        gate = torch.empty(shape, device="cuda").uniform_(math.exp(-gate_scale), 1.0, generator=generator).log_()
     else:
         gate = -torch.rand(shape, device="cuda", generator=generator) * gate_scale
     beta = (
@@ -314,9 +306,7 @@ def kda_reference_vjp(
     requests the final state as an output of the differentiated recurrence.
     """
     leaves = clone_kda_inputs(inputs, dtype=dtype, requires_grad=True)
-    output, final = kda_reference(
-        *leaves, cu_seqlens=cu_seqlens, scale=scale, output_final_state=len(cotangents) == 2
-    )
+    output, final = kda_reference(*leaves, cu_seqlens=cu_seqlens, scale=scale, output_final_state=len(cotangents) == 2)
     outputs = (output,) if final is None else (output, final)
     grads = torch.autograd.grad(outputs, leaves, tuple(d.to(dtype) for d in cotangents))
     return outputs, grads
@@ -346,9 +336,7 @@ def assert_kda_prefill_matches_reference(
         )
         references.append((out[0],) if last is None else (out[0], last))
     actual = (output,) if final is None else (output, final)
-    for name, got, high, low in zip(
-        ("output", "final")[: len(actual)], actual, *references, strict=True
-    ):
+    for name, got, high, low in zip(("output", "final")[: len(actual)], actual, *references, strict=True):
         assert_low_precision_accuracy(got, high, low, name, source_dtype=q.dtype)
 
 
@@ -372,8 +360,7 @@ def assert_matches_low_precision_reference(
     budget = 2 * budget_scale * (reference_error + rounding_band)
     assert torch.isfinite(actual).all(), f"{name}: kernel output contains non-finite values"
     assert actual_error <= budget, (
-        f"{name}: kernel error {actual_error:.3e} exceeds {budget:.3e} "
-        f"(reference error {reference_error:.3e})"
+        f"{name}: kernel error {actual_error:.3e} exceeds {budget:.3e} (reference error {reference_error:.3e})"
     )
 
 
@@ -399,8 +386,7 @@ def assert_rms_matches_low_precision_reference(
     budget = 2 * (reference_error + torch.finfo(source_dtype).eps * scale)
     assert torch.isfinite(actual).all(), f"{name}: kernel output contains non-finite values"
     assert actual_error <= budget, (
-        f"{name}: RMS error {actual_error:.3e} exceeds {budget:.3e} "
-        f"(reference error {reference_error:.3e})"
+        f"{name}: RMS error {actual_error:.3e} exceeds {budget:.3e} (reference error {reference_error:.3e})"
     )
 
 
@@ -427,9 +413,7 @@ def assert_low_precision_accuracy(
 def relative_rms_error(actual: torch.Tensor, reference: torch.Tensor) -> float:
     """Return ``RMS(actual - reference) / RMS(reference)``, computed in float64."""
     reference = reference.double()
-    return (
-        ((actual.double() - reference).square().mean() / reference.square().mean()).sqrt().item()
-    )
+    return ((actual.double() - reference).square().mean() / reference.square().mean()).sqrt().item()
 
 
 @torch.no_grad()
@@ -652,9 +636,7 @@ def bwd_wy_dqkg_reference(
             dg_chunk = q_f * dq_chunk - kdk_state + kg * dkgb * beta_k
             dg_chunk[-1] += (h_f * dh_f).sum(-1) * torch.exp2(g_f[-1]) + kdk_state.sum(0)
 
-            dA_repr = torch.einsum("thv,shv->hts", dv_f, v_f) + torch.einsum(
-                "thk,shk->hts", dw, kg
-            )
+            dA_repr = torch.einsum("thv,shv->hts", dv_f, v_f) + torch.einsum("thk,shk->hts", dw, kg)
             dA_repr = torch.where(strict, dA_repr, 0.0) * beta_f.transpose(0, 1).unsqueeze(1)
             dA_raw = torch.where(strict, -torch.bmm(A_t, torch.bmm(dA_repr, A_t)), 0.0)
 

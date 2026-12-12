@@ -11,9 +11,7 @@ from attn_gym._backends.triton.utils import _document_ids, launch_addressed, ptr
 # num_documents keeps its == 1 specialization, which folds the document search away. The
 # batch stride keeps its alignment hint, which vectorizes the index loads; that hint is stable
 # only when top-k is a multiple of 16, otherwise the stride changes class with T.
-@triton.jit(
-    do_not_specialize=["num_candidates", "T"], do_not_specialize_on_alignment=["num_documents"]
-)
+@triton.jit(do_not_specialize=["num_candidates", "T"], do_not_specialize_on_alignment=["num_documents"])
 def _build_gather_indices_kernel(
     Indices,
     GatherIndices,
@@ -63,9 +61,7 @@ def _build_gather_indices_kernel(
     sparse_valid = (index >= 0) & (index < sparse_end - sparse_start)
     sparse_position = tl.where(sparse_valid, index, 0) + (query_end - start if HAS_LOCAL else 0)
     sparse_position = tl.where(sparse_valid, sparse_position, -1)
-    combined = tl.where(
-        slot < WINDOW, tl.where(local_valid, local_position - start, -1), sparse_position
-    )
+    combined = tl.where(slot < WINDOW, tl.where(local_valid, local_position - start, -1), sparse_position)
     tl.store(GatherIndices + row * OUT_K + slot, combined, slot < OUT_K)
 
 

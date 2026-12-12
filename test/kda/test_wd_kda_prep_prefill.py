@@ -108,9 +108,7 @@ def _run(v, records, cu, scale, state=None, final=False, intra_chunk_dtypes="tf3
     ids=["boundaries", "fp16-gqa-state", "d64-bf16-state", "ring-wrap"],
 )
 @pytest.mark.parametrize("operands", ["tf32", "bf16"])
-def test_kda_prep_prefill_matches_reference(
-    lens, heads, key_heads, d, dtype, state_dtype, operands
-):
+def test_kda_prep_prefill_matches_reference(lens, heads, key_heads, d, dtype, state_dtype, operands):
     if dtype == torch.float16:
         if operands == "bf16":
             pytest.skip("fp16 operands have one precision")
@@ -125,9 +123,7 @@ def test_kda_prep_prefill_matches_reference(
     records = _records(q, k, gate, beta, cu, operands)
     scale = d**-0.5
     o, final = _run(v, records, cu, scale, state, state is not None, operands)
-    assert_kda_prefill_matches_reference(
-        o, final, inputs, state, scale=scale, output_final_state=state is not None
-    )
+    assert_kda_prefill_matches_reference(o, final, inputs, state, scale=scale, output_final_state=state is not None)
 
 
 @pytest.mark.parametrize("with_state", [False, True], ids=["fresh", "seeded"])
@@ -146,9 +142,7 @@ def test_kda_prep_prefill_reuses_ctas_across_empty_and_unseeded_items(with_state
         state = 0.1 * torch.randn(len(lens), heads, 128, 128, device="cuda", generator=gen)
     scale = q.shape[-1] ** -0.5
     o, final = _run(v, _records(q, k, gate, beta, cu), cu, scale, state, final=True)
-    assert_kda_prefill_matches_reference(
-        o, final, inputs, state, scale=scale, output_final_state=True
-    )
+    assert_kda_prefill_matches_reference(o, final, inputs, state, scale=scale, output_final_state=True)
 
 
 def test_kda_prep_prefill_ignores_the_next_sequence_past_a_ragged_tail():
@@ -169,9 +163,7 @@ def test_kda_prep_prefill_reuses_one_compile_across_runtime_shapes():
     shapes = [((100,), 2, 1), ((64, 64, 1), 6, 3), ((5000, 1, 17), 16, 16), ((16,) * 20, 1, 1)]
     kda_prep_prefill.compile_kda_prep_prefill.cache_clear()
     for lens, heads, key_heads in shapes:
-        q, k, v, gate, beta, cu = make_kda_prefill_inputs(
-            lens, heads, key_heads, 128, torch.bfloat16
-        )
+        q, k, v, gate, beta, cu = make_kda_prefill_inputs(lens, heads, key_heads, 128, torch.bfloat16)
         _run(v, _records(q, k, gate, beta, cu), cu, 128**-0.5)
     info = kda_prep_prefill.compile_kda_prep_prefill.cache_info()
     assert info.currsize == 1, info

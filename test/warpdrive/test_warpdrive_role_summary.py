@@ -113,24 +113,17 @@ def test_write_trace_preserves_callbacks_and_raw_mode(tmp_path):
 
     # Each caller callback independently disables splitting so original Ranges stay intact.
     meta = {prod: 1, wait: 2, cons: 3}
-    args_slices = read_slices(
-        write_trace(tmp_path / "args.pftrace", op, ranges, args=lambda r: {"id": meta[r]})
-    )
+    args_slices = read_slices(write_trace(tmp_path / "args.pftrace", op, ranges, args=lambda r: {"id": meta[r]}))
     assert {s.name: s.args["id"] for s in args_slices} == {"load": 1, "ab.wait": 2, "mma": 3}
 
     name_slices = {
         s.name: s
-        for s in read_slices(
-            write_trace(tmp_path / "name.pftrace", op, ranges, name=lambda r: f"op:{r.name}")
-        )
+        for s in read_slices(write_trace(tmp_path / "name.pftrace", op, ranges, name=lambda r: f"op:{r.name}"))
     }
     assert name_slices["op:ab.wait"].thread_dur_ns == 1
 
     flow_slices = {
-        s.name: s
-        for s in read_slices(
-            write_trace(tmp_path / "flows.pftrace", op, ranges, flows=[(prod, cons)])
-        )
+        s.name: s for s in read_slices(write_trace(tmp_path / "flows.pftrace", op, ranges, flows=[(prod, cons)]))
     }
     assert flow_slices["load"].flows_out == flow_slices["mma"].flows_in != ()
 
@@ -150,9 +143,7 @@ def test_write_trace_preserves_callbacks_and_raw_mode(tmp_path):
     ]
 
     # Empty iterable for flows still splits like flows=().
-    iter_flows = read_slices(
-        write_trace(tmp_path / "iter_flows.pftrace", op, ranges, flows=iter(()))
-    )
+    iter_flows = read_slices(write_trace(tmp_path / "iter_flows.pftrace", op, ranges, flows=iter(())))
     assert any(s.name == "use ab" for s in iter_flows)
 
     # Empty envelope must not cut a straddling wait; zero-length non-wait regions survive.
@@ -383,9 +374,7 @@ def test_write_trace_guards_and_commit_wait(tmp_path):
         Range("prod", 0, 100, (0, 0), warp=0),
         Range("prod", 200, 300, (0, 1), warp=0),
     ]
-    qwen_slices = read_slices(
-        write_trace(tmp_path / "qwen.pftrace", op, qwen_ranges, name=lambda r: r.name)
-    )
+    qwen_slices = read_slices(write_trace(tmp_path / "qwen.pftrace", op, qwen_ranges, name=lambda r: r.name))
     assert {s.process for s in qwen_slices} == {"CTA 0"}
 
     # Unscoped channel on a 2-CTA cluster suppresses arrows and pending counters.
@@ -418,9 +407,7 @@ def test_write_trace_guards_and_commit_wait(tmp_path):
     # Explicit split_waits=True with raw-range callbacks raises ValueError instead of
     # silently dropping splitting.
     with pytest.raises(ValueError, match="split_waits=True"):
-        write_trace(
-            tmp_path / "conflict.pftrace", op, nu_ranges, split_waits=True, args=lambda _: {}
-        )
+        write_trace(tmp_path / "conflict.pftrace", op, nu_ranges, split_waits=True, args=lambda _: {})
 
     # Rotating producers and exclusive consumers qualify wait text instead of blaming all.
     sm0 = SimpleNamespace(name="softmax[0]", first_warp=0, warps=(0,))
@@ -466,9 +453,7 @@ def test_write_trace_guards_and_commit_wait(tmp_path):
     mma = SimpleNamespace(name="mma", first_warp=0, warps=(0,))
     epi = SimpleNamespace(name="epilogue", first_warp=1, warps=(1,))
     acc_ch = SimpleNamespace(n=1, producers=[(mma, None)], consumers=[(epi, None)])
-    op_gemm = SimpleNamespace(
-        _collect=lambda: None, _ws_roles=[mma, epi], _ws_chans={"acc": acc_ch}
-    )
+    op_gemm = SimpleNamespace(_collect=lambda: None, _ws_roles=[mma, epi], _ws_chans={"acc": acc_ch})
     gemm_slices = read_slices(
         write_trace(
             tmp_path / "gemm.pftrace",
@@ -558,9 +543,7 @@ def test_write_trace_edge_causality_nested_sources_and_zero_ns(tmp_path):
     assert sum(1 for s in z_default if s.name == "mark") == 1
     work_before = next(s for s in z_default if s.start_ns == 200 and s.end_ns == 300)
     assert "bar.sync(0ns)" in work_before.args.get("folded_ops", "")
-    z_zero_thresh = read_slices(
-        write_trace(tmp_path / "z0.pftrace", op, zero_ranges, min_wait_ns=0)
-    )
+    z_zero_thresh = read_slices(write_trace(tmp_path / "z0.pftrace", op, zero_ranges, min_wait_ns=0))
     assert any(s.name == "bar.sync" and s.start_ns == 300 for s in z_zero_thresh)
     assert sum(1 for s in z_zero_thresh if s.name == "mark") == 1
 
@@ -603,8 +586,4 @@ def test_write_trace_edge_causality_nested_sources_and_zero_ns(tmp_path):
     ]
     w2_tr = Trace()
     w2_tr.ParseFromString(write_trace(tmp_path / "w2.pftrace", op, w2_stall).read_bytes())
-    assert any(
-        p.track_descriptor.name.startswith("pending q ")
-        for p in w2_tr.packet
-        if p.HasField("track_descriptor")
-    )
+    assert any(p.track_descriptor.name.startswith("pending q ") for p in w2_tr.packet if p.HasField("track_descriptor"))

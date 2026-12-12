@@ -13,9 +13,7 @@ from attn_gym.warpdrive.protocol import Event
 
 
 def channel(producers=("p",), consumers=("q",), **kwargs):
-    return Channel(
-        1, (tuple((r, None) for r in consumers), tuple((r, None) for r in producers)), **kwargs
-    )
+    return Channel(1, (tuple((r, None) for r in consumers), tuple((r, None) for r in producers)), **kwargs)
 
 
 def op(role, kind, name="a", epoch=0, slot=None):
@@ -60,12 +58,7 @@ def test_named_commit_wait_is_a_rendezvous():
     ops = publish() + [op("p", "rendezvous")] + publish("p", "b")
     ops += consume("q", "b") + consume()
     assert analyze({"a": channel(named=True), "b": channel()}, ops).verdict == "error"
-    assert (
-        analyze(
-            {"a": channel(named=True)}, publish() + [op("p", "rendezvous")] + consume()
-        ).verdict
-        == "verified"
-    )
+    assert analyze({"a": channel(named=True)}, publish() + [op("p", "rendezvous")] + consume()).verdict == "verified"
 
 
 @pytest.mark.parametrize("missing_side", ["producer", "consumer"])
@@ -110,9 +103,7 @@ def test_static_slot_owners_and_round_robin_epochs():
     assert analyze({"a": ring}, ops).verdict == "verified"
 
 
-@pytest.mark.parametrize(
-    "joiner_epochs, verdict", [((0, 1), "verified"), ((0,), "error")], ids=["every", "missing"]
-)
+@pytest.mark.parametrize("joiner_epochs, verdict", [((0, 1), "verified"), ((0,), "error")], ids=["every", "missing"])
 def test_named_rotation_joiner_takes_every_epoch(joiner_epochs, verdict):
     """Rotating ``q0``/``q1`` take one epoch each; joiner ``j`` must release both before the
     producer can refill a one-stage ring."""
@@ -146,9 +137,7 @@ def test_unknown_epoch_correspondence_and_ops_are_unverified():
     walks = {"p0": (0, 2), "p1": (1, 2), "q0": (0, 2), "q1": (1, 2)}
     a = channel(("p0", "p1"), ("q0", "q1"), walks=walks)
     a.stages = 2
-    assert (
-        analyze({"a": a}, publish("p1", epoch=1) + consume("q1", epoch=1)).verdict == "unverified"
-    )
+    assert analyze({"a": a}, publish("p1", epoch=1) + consume("q1", epoch=1)).verdict == "unverified"
     assert analyze({"a": a}, [op("p0", "raw")]).verdict == "unverified"
     kernel, roles = fixture_trace()
     kernel._ws_raw_bars = {"raw": object()}
@@ -366,9 +355,7 @@ def test_ignored_syncs_are_not_repeated(monkeypatch):
     fill = [take(where=LOOP), close(where=LOOP), event("barrier", where=deep, barrier=barrier())]
     seen = []
     unroll = liveness._unroll
-    monkeypatch.setattr(
-        liveness, "_unroll", lambda events, *a: seen.append(events) or unroll(events, *a)
-    )
+    monkeypatch.setattr(liveness, "_unroll", lambda events, *a: seen.append(events) or unroll(events, *a))
     assert looped(fill, [retag(ev, LOOP) for ev in DRAIN]).verdict == "no deadlock found"
     assert all(ev.kind == "op" for events in seen for ev in events)
 

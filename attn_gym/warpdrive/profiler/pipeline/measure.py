@@ -79,9 +79,7 @@ def join(
             continue
         role = roles[role_name]
         if item.warp is not None and not role.warp_start <= item.warp < role.warp_end:
-            raise ValueError(
-                f"range {item.name!r} appeared on warp {item.warp}, outside role {role_name!r}"
-            )
+            raise ValueError(f"range {item.name!r} appeared on warp {item.warp}, outside role {role_name!r}")
         by_recorder[item.warp if item.warp is not None else role_name].append(item)
 
     regions_by_role: dict[str, list[str]] = defaultdict(list)
@@ -128,9 +126,7 @@ def join(
                 end_ns=max(end for _, end, _ in envelope),
                 median_duration_ns=statistics.median(end - start for start, end, _ in envelope),
                 sample_count=len(envelope),
-                wait_ns=(
-                    max(wait or 0 for *_, wait in envelope) if role_name in waited_roles else None
-                ),
+                wait_ns=(max(wait or 0 for *_, wait in envelope) if role_name in waited_roles else None),
             )
         )
     measured.sort(key=lambda item: (item.start_ns, item.role, item.iteration, item.name))

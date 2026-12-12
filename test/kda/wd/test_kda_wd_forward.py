@@ -80,12 +80,8 @@ def _inputs(dtype: torch.dtype = torch.bfloat16) -> tuple[torch.Tensor, ...]:
 def test_warpdrive_forward_packed_tail_empty_and_deterministic(dtype: torch.dtype) -> None:
     q, k, value, gate, beta, cu_seqlens, initial_state = _inputs(dtype)
     zero_state = torch.zeros_like(initial_state)
-    low_precision, _ = _reference_forward(
-        q, k, value, gate, beta, zero_state, cu_seqlens, torch.float32
-    )
-    high_precision, _ = _reference_forward(
-        q, k, value, gate, beta, zero_state, cu_seqlens, torch.float64
-    )
+    low_precision, _ = _reference_forward(q, k, value, gate, beta, zero_state, cu_seqlens, torch.float32)
+    high_precision, _ = _reference_forward(q, k, value, gate, beta, zero_state, cu_seqlens, torch.float64)
     actual, _ = run_forward(
         q,
         k,
@@ -98,9 +94,7 @@ def test_warpdrive_forward_packed_tail_empty_and_deterministic(dtype: torch.dtyp
         output_final_state=False,
         **PRECISION,
     )
-    assert_matches_low_precision_reference(
-        actual, high_precision, low_precision, "output", source_dtype=dtype
-    )
+    assert_matches_low_precision_reference(actual, high_precision, low_precision, "output", source_dtype=dtype)
     for _ in range(20):
         torch.testing.assert_close(
             run_forward(
@@ -120,12 +114,8 @@ def test_warpdrive_forward_packed_tail_empty_and_deterministic(dtype: torch.dtyp
             atol=0,
         )
 
-    low_output, low_state = _reference_forward(
-        q, k, value, gate, beta, initial_state, cu_seqlens, torch.float32
-    )
-    high_output, high_state = _reference_forward(
-        q, k, value, gate, beta, initial_state, cu_seqlens, torch.float64
-    )
+    low_output, low_state = _reference_forward(q, k, value, gate, beta, initial_state, cu_seqlens, torch.float32)
+    high_output, high_state = _reference_forward(q, k, value, gate, beta, initial_state, cu_seqlens, torch.float64)
     actual_output, actual_state = run_forward(
         q,
         k,
@@ -141,16 +131,12 @@ def test_warpdrive_forward_packed_tail_empty_and_deterministic(dtype: torch.dtyp
     assert_matches_low_precision_reference(
         actual_output, high_output, low_output, "stateful output", source_dtype=dtype
     )
-    assert_matches_low_precision_reference(
-        actual_state, high_state, low_state, "final state", source_dtype=dtype
-    )
+    assert_matches_low_precision_reference(actual_state, high_state, low_state, "final state", source_dtype=dtype)
 
 
 def _split_buffers(tokens, heads, rows):
     return {
-        "chunk_scratch": torch.empty(
-            chunk_scratch_rows(tokens, 1, 16), heads, dtype=torch.float32, device="cuda"
-        ),
+        "chunk_scratch": torch.empty(chunk_scratch_rows(tokens, 1, 16), heads, dtype=torch.float32, device="cuda"),
         "staging": torch.empty(rows, WORK_ITEM_FIELDS, dtype=torch.int32, device="cuda"),
         "work_count": torch.empty(1, dtype=torch.int32, device="cuda"),
     }
@@ -182,13 +168,9 @@ def test_warpdrive_split_table_rejects_invalid_geometry_and_capacity() -> None:
     geometry = {"ideal_chunks": 1, "num_sms": 1, "b_t": 16}
 
     with pytest.raises(ValueError, match="n_tiles must be sequences"):
-        build_split_table(
-            gate, cu_seqlens, **_split_buffers(tokens, heads, 16), n_tiles=heads - 1, **geometry
-        )
+        build_split_table(gate, cu_seqlens, **_split_buffers(tokens, heads, 16), n_tiles=heads - 1, **geometry)
     with pytest.raises(ValueError, match="needs at least"):
-        build_split_table(
-            gate, cu_seqlens, **_split_buffers(tokens, heads, 1), n_tiles=heads, **geometry
-        )
+        build_split_table(gate, cu_seqlens, **_split_buffers(tokens, heads, 1), n_tiles=heads, **geometry)
 
 
 def test_warpdrive_forward_rejects_misaligned_tma() -> None:

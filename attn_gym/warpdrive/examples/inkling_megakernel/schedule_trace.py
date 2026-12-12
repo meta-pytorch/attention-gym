@@ -16,9 +16,7 @@ CATEGORY = "Inkling schedule"
 DEFAULT_CONFIG = InklingConfig()
 
 
-def annotate_round(
-    trace: dict, config: InklingConfig = DEFAULT_CONFIG, *, emitted_tokens: int | None = None
-) -> dict:
+def annotate_round(trace: dict, config: InklingConfig = DEFAULT_CONFIG, *, emitted_tokens: int | None = None) -> dict:
     """Return the trace with schedule tracks added; validate the named model launches.
 
     Supply a complete replay of one round on one stream, including its final position update.
@@ -27,11 +25,7 @@ def annotate_round(
     events = trace["traceEvents"]
     if any(e.get("cat") == CATEGORY for e in events):
         raise ValueError("trace already contains an Inkling schedule")
-    gpu = [
-        e
-        for e in events
-        if e.get("ph") == "X" and e.get("cat") in {"kernel", "gpu_memcpy", "gpu_memset"}
-    ]
+    gpu = [e for e in events if e.get("ph") == "X" and e.get("cat") in {"kernel", "gpu_memcpy", "gpu_memset"}]
 
     def replay(e: dict) -> tuple:
         args = e.get("args", {})
@@ -48,11 +42,7 @@ def annotate_round(
     ops = sorted((e for e in gpu if replay(e) == launch), key=lambda e: e["ts"])
     if len({e["tid"] for e in ops}) != 1:
         raise ValueError("expected a single-stream Inkling graph replay")
-    named = iter(
-        (i, e["name"].removeprefix(PREFIX))
-        for i, e in enumerate(ops)
-        if e["name"].startswith(PREFIX)
-    )
+    named = iter((i, e["name"].removeprefix(PREFIX)) for i, e in enumerate(ops) if e["name"].startswith(PREFIX))
 
     def take(pattern: str) -> tuple[int, re.Match]:
         index, name = next(named, (-1, "<end>"))
@@ -160,24 +150,14 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument(
-        "--config", type=Path, help="checkpoint config.json (default: Inkling 2 Mini)"
-    )
-    parser.add_argument(
-        "--emitted-tokens", type=int, help="observed output count from this replay"
-    )
+    parser.add_argument("--config", type=Path, help="checkpoint config.json (default: Inkling 2 Mini)")
+    parser.add_argument("--emitted-tokens", type=int, help="observed output count from this replay")
     args = parser.parse_args()
     if args.input.resolve() == args.output.resolve():
         parser.error("choose an output distinct from the original trace")
-    config = (
-        InklingConfig.from_hf(json.loads(args.config.read_text()))
-        if args.config
-        else InklingConfig()
-    )
+    config = InklingConfig.from_hf(json.loads(args.config.read_text())) if args.config else InklingConfig()
     try:
-        result = annotate_round(
-            json.loads(args.input.read_text()), config, emitted_tokens=args.emitted_tokens
-        )
+        result = annotate_round(json.loads(args.input.read_text()), config, emitted_tokens=args.emitted_tokens)
     except ValueError as exc:
         parser.error(str(exc))
     args.output.write_text(json.dumps(result))

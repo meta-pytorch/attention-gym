@@ -29,9 +29,7 @@ def _outside_references(source: Path) -> list[str]:
             case ast.Constant(value=str(value)) if re.fullmatch(r"attn_gym(\.\w+)+", value):
                 names.append(value)
     return [
-        name
-        for name in names
-        if name.split(".")[0] == "attn_gym" and name.split(".")[:2] != ["attn_gym", "warpdrive"]
+        name for name in names if name.split(".")[0] == "attn_gym" and name.split(".")[:2] != ["attn_gym", "warpdrive"]
     ]
 
 
@@ -50,7 +48,5 @@ def test_importing_attn_gym_loads_neither_the_layer_nor_cutlass():
         "print(sorted(m for m in sys.modules if m == 'cutlass' or (\n"
         "    m.startswith('attn_gym.warpdrive.') and not m.startswith('attn_gym.warpdrive.cache'))))"
     )
-    loaded = subprocess.run(
-        [sys.executable, "-c", probe], check=True, capture_output=True, text=True
-    ).stdout
+    loaded = subprocess.run([sys.executable, "-c", probe], check=True, capture_output=True, text=True).stdout
     assert loaded.strip() == "[]"

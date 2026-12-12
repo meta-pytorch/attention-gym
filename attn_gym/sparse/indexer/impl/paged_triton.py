@@ -162,12 +162,8 @@ def paged_score_kernel(
         )
         page = pages[:, None]
         slots = candidates % PAGE
-    k_strides = offset_strides(
-        (stride_k_page, stride_k_slot, 1 if K_UNIT_D else stride_k_dim), USE_INT64_OFFSETS
-    )
-    q_strides = offset_strides(
-        (stride_q_token, stride_q_head, 1 if Q_UNIT_D else stride_q_dim), USE_INT64_OFFSETS
-    )
+    k_strides = offset_strides((stride_k_page, stride_k_slot, 1 if K_UNIT_D else stride_k_dim), USE_INT64_OFFSETS)
+    q_strides = offset_strides((stride_q_token, stride_q_head, 1 if Q_UNIT_D else stride_q_dim), USE_INT64_OFFSETS)
     w_strides = offset_strides((stride_w_token, stride_w_head), USE_INT64_OFFSETS)
     if Table is None and KeyOffsets is None:
         # Unpacked [B, T] queries keep their batch and token strides (a head-major batch cannot
@@ -255,9 +251,7 @@ def paged_score_tma_kernel(
         keys = K.load([page, (begin % PAGE).to(tl.int32), 0]).reshape(BN, BD)
         scores = weighted_relu_scores(keys, query, weights, H, D)
         candidates = begin + tl.arange(0, BN)
-        tl.store(
-            Scores + ptr_offset((local, candidates), (capacity, 1)), scores, candidates < visible
-        )
+        tl.store(Scores + ptr_offset((local, candidates), (capacity, 1)), scores, candidates < visible)
 
 
 @triton.jit
@@ -316,9 +310,7 @@ def paged_radix_topk_kernel(
     for start in range(0, visible, BLOCK):
         indices = start + offsets
         scores = tl.load(row_scores + start, indices < visible, 0)
-        strict += tl.sum(
-            ((indices < visible) & (float_radix_keys(scores) > prefix)).to(tl.int32), 0
-        )
+        strict += tl.sum(((indices < visible) & (float_radix_keys(scores) > prefix)).to(tl.int32), 0)
     need -= strict
     # need is the number of equal boundary scores to retain. Prefix scans break
     # those ties toward lower IDs, and write selected IDs in sequence order.
@@ -330,9 +322,7 @@ def paged_radix_topk_kernel(
         keys = float_radix_keys(scores)
         ties = (indices < visible) & (keys == prefix)
         tie_rank = tl.cumsum(ties.to(tl.int32))
-        selected = (indices < visible) & (
-            (keys > prefix) | (ties & (ties_seen + tie_rank <= need))
-        )
+        selected = (indices < visible) & ((keys > prefix) | (ties & (ties_seen + tie_rank <= need)))
         rank = written + tl.cumsum(selected.to(tl.int32)) - 1
         tl.store(row_out + rank, indices.to(tl.int32), selected & (rank < TOPK))
         written += tl.sum(selected.to(tl.int32), 0)
@@ -427,15 +417,9 @@ def launch(
             batch_invariant=batch_invariant,
         )
         if backend != "cute" or capability not in ((10, 0), (10, 3)):
-            raise ValueError(
-                "fused paged MXFP8 scoring requires the CuTe backend on SM100 or SM103."
-            )
-        if not compact_mxfp8_layout(
-            query, key_cache, weights, block_table, seqused_k, query_positions
-        ):
-            raise ValueError(
-                "fused paged MXFP8 requires compact H4/D128 inputs, aligned Q/K, and 64-candidate pages."
-            )
+            raise ValueError("fused paged MXFP8 scoring requires the CuTe backend on SM100 or SM103.")
+        if not compact_mxfp8_layout(query, key_cache, weights, block_table, seqused_k, query_positions):
+            raise ValueError("fused paged MXFP8 requires compact H4/D128 inputs, aligned Q/K, and 64-candidate pages.")
         if (
             q_scale.stride() != (16, 4, 1)
             or k_scale.stride() != (256, 4, 1)
@@ -445,9 +429,7 @@ def launch(
     elif query.dtype == torch.float8_e4m3fn:
         raise ValueError("fused E4M3FN scoring requires both q_scale and k_scale.")
     elif query.dtype not in (torch.float16, torch.bfloat16):
-        raise TypeError(
-            "the fused paged indexer requires FP16, BF16 or explicit-scale MXFP8 inputs."
-        )
+        raise TypeError("the fused paged indexer requires FP16, BF16 or explicit-scale MXFP8 inputs.")
     if block_table is None:
         batch, seq_len, heads, dim = query.shape
         tokens = batch * seq_len
@@ -473,9 +455,7 @@ def launch(
     # Pair-shaped scratch shares the existing cached CuTe radix kernel's ABI.
     pairs = min(triton.cdiv(tokens, 2), (32 * 1024 * 1024) // (8 * capacity))
     slab = 2 * pairs
-    scores = query.new_empty(
-        (pairs, 2, capacity) if capacity > topk else (0,), dtype=torch.float32
-    )
+    scores = query.new_empty((pairs, 2, capacity) if capacity > topk else (0,), dtype=torch.float32)
     use_cute = backend == "cute" and capacity > topk
     bounds = query.new_empty((tokens, 2), dtype=torch.int32) if use_cute else None
     warpdrive_score = None
@@ -514,8 +494,7 @@ def launch(
                 paged=True,
             )
             if mxfp8 or (
-                not batch_invariant
-                and can_use_warpdrive_score(query, key_cache, block_table, target.gpu_arch)
+                not batch_invariant and can_use_warpdrive_score(query, key_cache, block_table, target.gpu_arch)
             ):
                 if mxfp8:
                     from .paged_score_mxfp8 import get_paged_mxfp8_score_runner as prepare_score

@@ -95,16 +95,12 @@ def gdn_forward(
     Paged calls run the uncut or d_v-split table, never the chain or the approximate split.
     """
     # The kernels never differentiate.
-    q, k, v, gate, beta, cu_seqlens = (
-        align_tensor_base(t.detach()) for t in (q, k, v, gate, beta, cu_seqlens)
-    )
+    q, k, v, gate, beta, cu_seqlens = (align_tensor_base(t.detach()) for t in (q, k, v, gate, beta, cu_seqlens))
     initial_state = None if initial_state is None else initial_state.detach()
     paged = state_indices is not None
     if paged:
         if initial_state is None or output_final_state or split:
-            raise ValueError(
-                "paged state needs the pool as initial_state and no final state/split"
-            )
+            raise ValueError("paged state needs the pool as initial_state and no final state/split")
     elif has_initial_state is not None:
         raise ValueError("has_initial_state requires state_indices")
     elif state_checkpoints is not None:
@@ -326,9 +322,7 @@ def gdn_backward(
             if d_final_state is None
             else d_final_state.clone(memory_format=torch.contiguous_format)
         )
-    checkpoints = empty(
-        max(chunk_series_rows(tokens, num_pieces, B_T), 1), heads_out, dim_v, dim_k, dtype=q.dtype
-    )
+    checkpoints = empty(max(chunk_series_rows(tokens, num_pieces, B_T), 1), heads_out, dim_v, dim_k, dtype=q.dtype)
     slots = tma_slots(tensors=7, b_t=B_T, keys=heads_out, device=device)
     tinv = _tinv_buffers(tokens, num_pieces, heads_out, q.dtype, device)
 

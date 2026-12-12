@@ -50,9 +50,7 @@ def declared_mm(values, amax, weights, row_experts, quant: ExpertQuant) -> torch
     return out.to(torch.bfloat16)
 
 
-def grouped_experts(
-    config: InklingConfig, w: LayerWeights, x: torch.Tensor, experts, weights
-) -> torch.Tensor:
+def grouped_experts(config: InklingConfig, w: LayerWeights, x: torch.Tensor, experts, weights) -> torch.Tensor:
     """``ref.experts_out`` as grouped GEMMs over the routed rows (declared numerics: per-row
     GEMMs, ``declared_mm``)."""
     require_dense_experts(w)

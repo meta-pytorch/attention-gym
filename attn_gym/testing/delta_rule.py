@@ -59,8 +59,7 @@ def profile_training_step(
     )
     step_peak = torch.cuda.max_memory_allocated(device) - resident
     print(
-        f"rank {dist.get_rank()}: step peak {step_peak / 2**30:.2f} GiB above "
-        f"{resident / 2**30:.2f} GiB resident",
+        f"rank {dist.get_rank()}: step peak {step_peak / 2**30:.2f} GiB above {resident / 2**30:.2f} GiB resident",
         flush=True,
     )
     if merged_path is not None:

@@ -116,8 +116,7 @@ def select_tiles(
         (
             c
             for c in candidates
-            if c.shared_rows * block_d * element_size <= shared_budget
-            and c.tmem_cols <= tmem_budget
+            if c.shared_rows * block_d * element_size <= shared_budget and c.tmem_cols <= tmem_budget
         ),
         candidates[-1],
     )
@@ -137,10 +136,7 @@ def shared_forward_tiles(query: torch.Tensor, rope_dim: int) -> tuple[int, int]:
     block_h = max(16, triton.next_power_of_2(heads))
     if head_dim > 128:
         block_h = min(32, block_h)
-    candidates = [
-        TileConfig(block_h, key_rows, 4, 1, shared_rows=block_h + 2 * key_rows)
-        for key_rows in (64, 32, 16)
-    ]
+    candidates = [TileConfig(block_h, key_rows, 4, 1, shared_rows=block_h + 2 * key_rows) for key_rows in (64, 32, 16)]
     row_width = max(16, triton.next_power_of_2(head_dim)) + rope_dim
     tile = select_tiles(candidates, row_width, query.element_size(), query.device)
     return block_h, tile.block_n
@@ -158,9 +154,7 @@ def prune_wide_backward_configs(configs, args):
     return [
         config
         for config in configs
-        if config.num_warps == 4
-        and config.num_stages == 1
-        and all(size <= 16 for size in config.kwargs.values())
+        if config.num_warps == 4 and config.num_stages == 1 and all(size <= 16 for size in config.kwargs.values())
     ]
 
 
@@ -251,9 +245,7 @@ def causal_window_mask(
 
 
 @triton.jit
-def online_softmax_update(
-    accumulator, running_max, running_sum, logits, values, WIDE_FP16_PV: tl.constexpr = False
-):
+def online_softmax_update(accumulator, running_max, running_sum, logits, values, WIDE_FP16_PV: tl.constexpr = False):
     """Merge one gather-attention tile into FP32 online-softmax state."""
     tile_max = tl.max(logits, axis=1)
     new_max = tl.maximum(running_max, tile_max)
@@ -436,9 +428,7 @@ def resolve_selected_rows(
     return rows, counts, masks, spans
 
 
-def dense_tile_shape(
-    heads: int, kv_heads: int, topk: int, sliding_window_size: int
-) -> tuple[int, int] | None:
+def dense_tile_shape(heads: int, kv_heads: int, topk: int, sliding_window_size: int) -> tuple[int, int] | None:
     """Return ``(tile_queries, mask_words)`` for dense tiles, or None.
 
     A dense tile fills ``DENSE_TILE_ROWS`` tensor-core rows with (query, head) pairs of one KV
@@ -452,9 +442,7 @@ def dense_tile_shape(
     # Whole 128-bit (4-word) rows keep every BLOCK_N-key read inside its query's bitmap.
     mask_words = triton.cdiv(DENSE_SPAN_RATIO * topk, 128) * 4
     if mask_words > tl.TRITON_MAX_TENSOR_NUMEL:
-        raise ValueError(
-            f"Gather topk={topk} exceeds the dense selection bitmap's Triton tile limit."
-        )
+        raise ValueError(f"Gather topk={topk} exceeds the dense selection bitmap's Triton tile limit.")
     return DENSE_TILE_ROWS // group, mask_words
 
 
@@ -539,9 +527,7 @@ def selection_bits(
         mask=row_mask[:, None],
         other=0,
     )
-    words = tl.reshape(
-        tl.broadcast_to(words[:, :, None], (BLOCK_M, WORDS, 32)), (BLOCK_M, BLOCK_N)
-    )
+    words = tl.reshape(tl.broadcast_to(words[:, :, None], (BLOCK_M, WORDS, 32)), (BLOCK_M, BLOCK_N))
     return ((words >> (tl.arange(0, BLOCK_N) % 32)[None, :]) & 1) != 0
 
 
@@ -584,9 +570,7 @@ def _plan_dense_tiles(
     span_lo = tl.min(tl.where(counts > 0, lo, 2**30), axis=0)
     span_hi = tl.max(tl.where(counts > 0, hi, -1), axis=0)
     num_queries = tl.sum(active.to(index_type), axis=0)
-    dense = (
-        exact & (selected > 0) & ((span_hi - span_lo + 1) * num_queries <= SPAN_RATIO * selected)
-    )
+    dense = exact & (selected > 0) & ((span_hi - span_lo + 1) * num_queries <= SPAN_RATIO * selected)
     document = batch
     if HAS_CU_SEQLENS:
         first = tile * TILE_QUERIES

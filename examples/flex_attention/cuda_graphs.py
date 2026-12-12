@@ -58,9 +58,7 @@ class VarLenAttention(nn.Module):
         return self.out_proj(attn.reshape(tokens, self.dim))
 
 
-def get_zipf_tokens(
-    total_tokens: int, n_seqs: int, device: torch.device | str = "cuda"
-) -> tuple[Tensor, int]:
+def get_zipf_tokens(total_tokens: int, n_seqs: int, device: torch.device | str = "cuda") -> tuple[Tensor, int]:
     """Distribute tokens with randomized Zipf-ranked sequence lengths."""
     if total_tokens < n_seqs:
         raise ValueError("total_tokens must provide at least one token per sequence")
@@ -75,9 +73,7 @@ def get_zipf_tokens(
         extra_lengths[fractional_order[:remainder]] += 1
 
     lengths = extra_lengths.add(1)
-    cu_seqlens = torch.cat(
-        (torch.zeros(1, dtype=torch.int32), lengths.cumsum(0, dtype=torch.int32))
-    ).to(device)
+    cu_seqlens = torch.cat((torch.zeros(1, dtype=torch.int32), lengths.cumsum(0, dtype=torch.int32))).to(device)
     return cu_seqlens, int(lengths.max())
 
 
@@ -279,9 +275,7 @@ def hello_world_training_loop(
                 mask_inactive_capacity=True,
             )
         with mark_kernels("loss"):
-            token_losses = torch.nn.functional.cross_entropy(
-                output.float(), static_labels, reduction="none"
-            )
+            token_losses = torch.nn.functional.cross_entropy(output.float(), static_labels, reduction="none")
             loss = torch.where(static_loss_mask, token_losses, 0).sum() / static_loss_mask.sum()
         with mark_kernels("backward", backward=False):
             grads = torch.autograd.grad(loss, parameters)  # (6)!
@@ -308,10 +302,7 @@ def hello_world_training_loop(
         for _ in range(num_batches - 1):
             with torch.profiler.record_function("data_loading"):
                 batch = next(batches)
-            batch_shape = (
-                f"L={batch.active_tokens}, M={batch.active_sequences}, "
-                f"max_seqlen={batch.max_seqlen}"
-            )
+            batch_shape = f"L={batch.active_tokens}, M={batch.active_sequences}, max_seqlen={batch.max_seqlen}"
             with torch.profiler.record_function(f"copy_to_static[{batch_shape}]"):
                 static_input_ids.copy_(batch.input_ids, non_blocking=True)
                 static_labels.copy_(batch.labels, non_blocking=True)

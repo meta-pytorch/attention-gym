@@ -80,9 +80,7 @@ def test_ragged_output_composition_matches_reference(lengths):
     scale = 0.125
 
     expected = _reference(q, v, g, A, h, lengths, scale)
-    actual = output_module.chunk_gla_fwd_o_gk(
-        q, v, g, A, h, scale, metadata=metadata, autotune=True
-    )
+    actual = output_module.chunk_gla_fwd_o_gk(q, v, g, A, h, scale, metadata=metadata, autotune=True)
     torch.testing.assert_close(actual, expected, atol=2e-2, rtol=2e-2)
 
 
@@ -131,9 +129,7 @@ def test_ragged_output_routes_full_chunks_through_tma_and_masks_tails(monkeypatc
 
     expected = _reference(q, v, g, A, h, lengths, scale)
     expected_tma = output_module.can_use_tensor_descriptors(q, v, g, h, torch.empty_like(v), A)
-    actual = output_module.chunk_gla_fwd_o_gk(
-        q, v, g, A, h, scale, metadata=metadata, autotune=True
-    )
+    actual = output_module.chunk_gla_fwd_o_gk(q, v, g, A, h, scale, metadata=metadata, autotune=True)
     assert launch_count == int(expected_tma)
     torch.testing.assert_close(actual, expected, atol=3e-2, rtol=3e-2)
 
@@ -166,9 +162,7 @@ def test_ragged_output_replays_aligned_to_ragged(schedule):
     scale = 0.125
 
     warm_metadata = prepare_ragged_chunk_metadata(cu_seqlens, tokens, 64)
-    output_module.chunk_gla_fwd_o_gk(
-        q, v, g, A, h, scale, metadata=warm_metadata, schedule=schedule, autotune=True
-    )
+    output_module.chunk_gla_fwd_o_gk(q, v, g, A, h, scale, metadata=warm_metadata, schedule=schedule, autotune=True)
     torch.cuda.synchronize()
 
     graph = torch.cuda.CUDAGraph()
@@ -209,10 +203,7 @@ def test_persistent_ragged_output_matches_static_over_capacity(lengths):
     v = torch.randn(1, capacity_tokens, heads, value_dim, device="cuda", dtype=dtype) / 8
     g = -torch.rand(1, capacity_tokens, heads, key_dim, device="cuda")
     A = torch.randn(1, capacity_tokens, heads, 64, device="cuda", dtype=dtype) / 8
-    h = (
-        torch.randn(1, metadata.capacity, heads, key_dim, value_dim, device="cuda", dtype=dtype)
-        / 8
-    )
+    h = torch.randn(1, metadata.capacity, heads, key_dim, value_dim, device="cuda", dtype=dtype) / 8
     scale = 0.125
 
     expected = _reference(q, v, g, A, h, lengths, scale)
@@ -267,9 +258,7 @@ def test_ragged_output_zero_capacity_skips_launch():
         g = torch.empty(1, 0, heads, 128, device="cuda")
         A = torch.empty(1, 0, heads, 64, device="cuda", dtype=torch.bfloat16)
         h = torch.empty(1, 0, heads, 128, 128, device="cuda", dtype=torch.bfloat16)
-        metadata = prepare_ragged_chunk_metadata(
-            torch.tensor([0, 0], device="cuda", dtype=torch.int32), 0, 64
-        )
+        metadata = prepare_ragged_chunk_metadata(torch.tensor([0, 0], device="cuda", dtype=torch.int32), 0, 64)
         assert metadata.capacity == 0
         output = output_module.chunk_gla_fwd_o_gk(
             q, v, g, A, h, 0.125, metadata=metadata, schedule=schedule, autotune=True
@@ -292,9 +281,7 @@ def test_persistent_ragged_output_strides_multiple_tasks_per_worker(monkeypatch)
     v = torch.randn_like(q) / 8
     g = -torch.rand(1, tokens, heads, 128, device="cuda")
     A = torch.randn(1, tokens, heads, 64, device="cuda", dtype=torch.bfloat16) / 8
-    metadata = prepare_ragged_chunk_metadata(
-        torch.tensor([0, 129, 256], device="cuda", dtype=torch.int32), tokens, 64
-    )
+    metadata = prepare_ragged_chunk_metadata(torch.tensor([0, 129, 256], device="cuda", dtype=torch.int32), tokens, 64)
     h = torch.randn(1, metadata.capacity, heads, 128, 128, device="cuda", dtype=torch.bfloat16) / 8
 
     static = output_module.chunk_gla_fwd_o_gk(

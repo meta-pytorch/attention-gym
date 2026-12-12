@@ -20,12 +20,10 @@ STORE = "\tst.shared.b32 [%r4], %r5;"
 FENCE = "\tfence.proxy.async.shared::cta;"
 COPY = "\tcp.async.bulk.tensor.2d.global.shared::cta.tile.bulk_group [%rd1, {%r6, %r7}], [%r4];"
 LOAD = (
-    "\tcp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes"
-    " [%r4], [%rd1, {%r6, %r7}], [%r8];"
+    "\tcp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%r4], [%rd1, {%r6, %r7}], [%r8];"
 )
 REDUCE = (
-    "\tcp.reduce.async.bulk.shared::cluster.shared::cta.mbarrier::complete_tx::bytes.add.u32"
-    " [%r6], [%r4], %r7, [%r8];"
+    "\tcp.reduce.async.bulk.shared::cluster.shared::cta.mbarrier::complete_tx::bytes.add.u32 [%r6], [%r4], %r7, [%r8];"
 )
 STMATRIX = "\tstmatrix.sync.aligned.m8n8.x4.shared.b16 [%r4], {%r5, %r6, %r7, %r8};"
 COMMIT = "\tcp.async.bulk.commit_group;"
@@ -223,17 +221,13 @@ def test_each_warp_has_its_own_threads():
         (("shfl.sync.idx.b32 %r5, %r3, 0, 15, -1;", NONZERO), True),
         (("shfl.sync.idx.b32 %r5, %r3, 0, 31, 0xFFFF;", NONZERO), True),
     ],
-    ids=lambda case: (
-        None if isinstance(case, bool) else " ".join(line.split()[0] for line in case)
-    ),
+    ids=lambda case: None if isinstance(case, bool) else " ".join(line.split()[0] for line in case),
 )
 def test_values_that_follow_from_the_thread_id(test, taken):
     assert _copy_where(*test) == (["exit"] if taken else [])
 
 
-@pytest.mark.parametrize(
-    "end", ["\tret;", "\tret.uni;", "\texit;", "", "\tbra $L_end;\n$L_end:"], ids=repr
-)
+@pytest.mark.parametrize("end", ["\tret;", "\tret.uni;", "\texit;", "", "\tbra $L_end;\n$L_end:"], ids=repr)
 def test_every_way_out_of_the_entry_is_a_return(end):
     assert _rules(COPY, COMMIT, end=end) == ["exit"]
     assert _rules(COPY, COMMIT, WAIT, end=end) == []
@@ -260,9 +254,7 @@ def _without(ptx: str, pattern: str) -> list[str]:
     ],
     ids=["persistent_gemm", "grouped_gemm"],
 )
-def test_epilogue_store_needs_its_fence_and_final_wait(
-    requires_blackwell, tmp_path, module, kernel, build
-):
+def test_epilogue_store_needs_its_fence_and_final_wait(requires_blackwell, tmp_path, module, kernel, build):
     """The epilogue writes each subtile to shared memory, fences, and warp 0 TMA-stores it and
     waits for the last stores after the work loop. The compiled kernel is clean, and removing
     any one fence or the final wait is reported."""

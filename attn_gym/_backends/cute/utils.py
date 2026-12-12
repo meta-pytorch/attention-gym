@@ -18,9 +18,7 @@ _CUTE_DTYPES = {
 }
 
 _DTYPE_NAMES = {
-    spelling: dtype
-    for dtype, (type_name, tag) in _CUTE_DTYPES.items()
-    for spelling in (type_name.lower(), tag)
+    spelling: dtype for dtype, (type_name, tag) in _CUTE_DTYPES.items() for spelling in (type_name.lower(), tag)
 }
 
 
@@ -100,15 +98,12 @@ def tensor_supports_contiguous_dim(
         tensor.stride(dim) == 1
         and tensor.data_ptr() % alignment_bytes == 0
         and all(
-            index == dim or stride * element_size % alignment_bytes == 0
-            for index, stride in enumerate(tensor.stride())
+            index == dim or stride * element_size % alignment_bytes == 0 for index, stride in enumerate(tensor.stride())
         )
     )
 
 
-def validate_tma_tensor(
-    name: str, tensor: torch.Tensor, *, alignment: int = TMA_ALIGNMENT_BYTES
-) -> None:
+def validate_tma_tensor(name: str, tensor: torch.Tensor, *, alignment: int = TMA_ALIGNMENT_BYTES) -> None:
     """Reject layouts that cannot satisfy the aligned TMA tensor contract."""
     if tensor.data_ptr() % alignment:
         raise ValueError(f"{name} data pointer must be {alignment}-byte aligned")
@@ -119,9 +114,7 @@ def validate_tma_tensor(
         if stride < 0:
             raise ValueError(f"{name} outer strides must be nonnegative")
         if stride * element_bytes % TMA_ALIGNMENT_BYTES:
-            raise ValueError(
-                f"{name} outer byte strides must be multiples of {TMA_ALIGNMENT_BYTES}"
-            )
+            raise ValueError(f"{name} outer byte strides must be multiples of {TMA_ALIGNMENT_BYTES}")
 
 
 def tensor_supports_tma(tensor: torch.Tensor) -> bool:
@@ -134,9 +127,7 @@ def tensor_supports_tma(tensor: torch.Tensor) -> bool:
 
 def tensor_supports_tma_rows(tensor: torch.Tensor) -> bool:
     """Return whether the last two modes form aligned, compact rows for TMA kernels."""
-    return (
-        tensor.ndim >= 2 and tensor.stride(-2) == tensor.shape[-1] and tensor_supports_tma(tensor)
-    )
+    return tensor.ndim >= 2 and tensor.stride(-2) == tensor.shape[-1] and tensor_supports_tma(tensor)
 
 
 def align_tensor_base(tensor: torch.Tensor) -> torch.Tensor:

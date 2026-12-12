@@ -31,13 +31,9 @@ def dense_vsa_token_mask(
     variable_block_sizes: torch.Tensor | None = None,
 ):
     """Expand tile-level VSA top-k indices into a dense token-level mask."""
-    block_mask = torch.zeros(
-        *topk_indices.shape[:-1], num_kv_tiles, dtype=torch.bool, device=topk_indices.device
-    )
+    block_mask = torch.zeros(*topk_indices.shape[:-1], num_kv_tiles, dtype=torch.bool, device=topk_indices.device)
     block_mask.scatter_(-1, topk_indices.long(), True)
-    token_mask = block_mask.repeat_interleave(tile_numel, dim=-2).repeat_interleave(
-        tile_numel, dim=-1
-    )
+    token_mask = block_mask.repeat_interleave(tile_numel, dim=-2).repeat_interleave(tile_numel, dim=-1)
     if variable_block_sizes is None:
         return token_mask
     offsets = torch.arange(num_kv_tiles * tile_numel, device=topk_indices.device) % tile_numel
@@ -46,9 +42,7 @@ def dense_vsa_token_mask(
     return token_mask & valid_kv.view(*(1 for _ in token_mask.shape[:-1]), -1)
 
 
-def masked_reference_attention(
-    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: torch.Tensor
-):
+def masked_reference_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: torch.Tensor):
     """Compute dense scaled dot-product attention with a pre-expanded mask."""
     scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(q.shape[-1])
     scores = scores.masked_fill(~mask, float("-inf"))
@@ -95,9 +89,7 @@ def test_vsa_tile_metadata_matches_fastvideo_non_divisible_layout():
         2,
     ]
     torch.testing.assert_close(untiled, x)
-    torch.testing.assert_close(
-        tiled[..., metadata.non_pad_index, :], x[..., metadata.tile_partition_indices, :]
-    )
+    torch.testing.assert_close(tiled[..., metadata.non_pad_index, :], x[..., metadata.tile_partition_indices, :])
     assert torch.count_nonzero(tiled).item() == metadata.total_seq_length - 1
 
 
@@ -159,9 +151,7 @@ def test_create_vsa_block_mask_matches_mask_mod_blocks():
     tile_numel = 2
     num_kv_tiles = 4
 
-    direct_block_mask = create_vsa_block_mask(
-        topk_indices, tile_numel=tile_numel, num_kv_tiles=num_kv_tiles
-    )
+    direct_block_mask = create_vsa_block_mask(topk_indices, tile_numel=tile_numel, num_kv_tiles=num_kv_tiles)
     mask_mod_block_mask = create_block_mask(
         generate_vsa_mask_mod(topk_indices, tile_numel=tile_numel),
         1,
@@ -269,18 +259,14 @@ def test_vsa_flex_attention_masks_padded_edge_tiles():
         BLOCK_SIZE=metadata.tile_numel,
     )
 
-    actual = untile_vsa_sequence(
-        flex_attention(tiled_q, tiled_k, tiled_v, block_mask=block_mask), metadata
-    )
+    actual = untile_vsa_sequence(flex_attention(tiled_q, tiled_k, tiled_v, block_mask=block_mask), metadata)
     mask = dense_vsa_token_mask(
         topk_indices,
         tile_numel=metadata.tile_numel,
         num_kv_tiles=math.prod(metadata.num_tiles),
         variable_block_sizes=metadata.variable_block_sizes,
     )
-    expected = untile_vsa_sequence(
-        masked_reference_attention(tiled_q, tiled_k, tiled_v, mask), metadata
-    )
+    expected = untile_vsa_sequence(masked_reference_attention(tiled_q, tiled_k, tiled_v, mask), metadata)
 
     torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
 
@@ -289,20 +275,12 @@ def test_vsa_flex_attention_masks_padded_edge_tiles():
 def test_vsa_flex_attention_backward_cuda_matches_dense_reference():
     torch.manual_seed(0)
     batch, heads, q_tiles, kv_tiles, tile_numel, head_dim, top_k = 1, 1, 3, 4, 64, 32, 2
-    q = torch.randn(
-        batch, heads, q_tiles * tile_numel, head_dim, device="cuda", requires_grad=True
-    )
-    k = torch.randn(
-        batch, heads, kv_tiles * tile_numel, head_dim, device="cuda", requires_grad=True
-    )
-    v = torch.randn(
-        batch, heads, kv_tiles * tile_numel, head_dim, device="cuda", requires_grad=True
-    )
+    q = torch.randn(batch, heads, q_tiles * tile_numel, head_dim, device="cuda", requires_grad=True)
+    k = torch.randn(batch, heads, kv_tiles * tile_numel, head_dim, device="cuda", requires_grad=True)
+    v = torch.randn(batch, heads, kv_tiles * tile_numel, head_dim, device="cuda", requires_grad=True)
     topk_indices = compute_vsa_topk_indices(q.detach(), k.detach(), tile_numel, top_k)
     block_mask = create_vsa_block_mask(topk_indices, tile_numel=tile_numel, num_kv_tiles=kv_tiles)
-    attention = torch.compile(
-        partial(flex_attention, kernel_options={"BACKEND": "TRITON"}), dynamic=False
-    )
+    attention = torch.compile(partial(flex_attention, kernel_options={"BACKEND": "TRITON"}), dynamic=False)
 
     actual = attention(q, k, v, block_mask=block_mask)
     grad = torch.randn_like(actual)
@@ -331,24 +309,16 @@ def test_vsa_flex_flash_backend_sm100_matches_reference():
 
     torch.manual_seed(0)
     batch, heads, q_tiles, kv_tiles, tile_numel, head_dim, top_k = 1, 2, 4, 4, 256, 128, 2
-    q = torch.randn(
-        batch, heads, q_tiles * tile_numel, head_dim, device="cuda", dtype=torch.bfloat16
-    )
-    k = torch.randn(
-        batch, heads, kv_tiles * tile_numel, head_dim, device="cuda", dtype=torch.bfloat16
-    )
-    v = torch.randn(
-        batch, heads, kv_tiles * tile_numel, head_dim, device="cuda", dtype=torch.bfloat16
-    )
+    q = torch.randn(batch, heads, q_tiles * tile_numel, head_dim, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(batch, heads, kv_tiles * tile_numel, head_dim, device="cuda", dtype=torch.bfloat16)
+    v = torch.randn(batch, heads, kv_tiles * tile_numel, head_dim, device="cuda", dtype=torch.bfloat16)
     topk_indices = compute_vsa_topk_indices(q, k, tile_numel=tile_numel, top_k=top_k)
     block_mask = create_vsa_flash_block_mask(
         topk_indices,
         tile_numel=tile_numel,
         num_kv_tiles=kv_tiles,
     )
-    attention = torch.compile(
-        partial(flex_attention, kernel_options={"BACKEND": "FLASH"}), dynamic=False
-    )
+    attention = torch.compile(partial(flex_attention, kernel_options={"BACKEND": "FLASH"}), dynamic=False)
 
     actual = attention(q, k, v, block_mask=block_mask)
     mask = dense_vsa_token_mask(topk_indices, tile_numel=tile_numel, num_kv_tiles=kv_tiles)
@@ -367,28 +337,18 @@ def test_vsa_flex_flash_backend_sm100_masks_partial_kv_subblocks():
 
     torch.manual_seed(0)
     batch, heads, q_tiles, kv_tiles, tile_numel, head_dim = 1, 2, 2, 2, 256, 128
-    q = torch.randn(
-        batch, heads, q_tiles * tile_numel, head_dim, device="cuda", dtype=torch.bfloat16
-    )
-    k = torch.randn(
-        batch, heads, kv_tiles * tile_numel, head_dim, device="cuda", dtype=torch.bfloat16
-    )
-    v = torch.randn(
-        batch, heads, kv_tiles * tile_numel, head_dim, device="cuda", dtype=torch.bfloat16
-    )
+    q = torch.randn(batch, heads, q_tiles * tile_numel, head_dim, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(batch, heads, kv_tiles * tile_numel, head_dim, device="cuda", dtype=torch.bfloat16)
+    v = torch.randn(batch, heads, kv_tiles * tile_numel, head_dim, device="cuda", dtype=torch.bfloat16)
     variable_block_sizes = torch.tensor([tile_numel, 64], device="cuda", dtype=torch.long)
-    topk_indices = torch.tensor(
-        [[[[0, 1], [0, 1]], [[0, 1], [0, 1]]]], device="cuda", dtype=torch.int32
-    )
+    topk_indices = torch.tensor([[[[0, 1], [0, 1]], [[0, 1], [0, 1]]]], device="cuda", dtype=torch.int32)
     block_mask = create_vsa_flash_block_mask(
         topk_indices,
         tile_numel=tile_numel,
         num_kv_tiles=kv_tiles,
         variable_block_sizes=variable_block_sizes,
     )
-    attention = torch.compile(
-        partial(flex_attention, kernel_options={"BACKEND": "FLASH"}), dynamic=False
-    )
+    attention = torch.compile(partial(flex_attention, kernel_options={"BACKEND": "FLASH"}), dynamic=False)
 
     actual = attention(q, k, v, block_mask=block_mask)
     mask = dense_vsa_token_mask(

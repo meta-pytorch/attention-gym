@@ -103,19 +103,13 @@ _LABEL = re.compile(r"^([A-Za-z_$][\w$]*):(?!:)\s*(.*)$")
 _LINE_END = re.compile(r"^(?:[A-Za-z_$][\w$]*:(?!:)\s*$|\.file\b)")
 _UINT = r"(?:0[xX][0-9a-fA-F]+|0[bB][01]+|0[0-7]*|[1-9]\d*)"
 _POSITION = rf"({_UINT}U?)\s+({_UINT}U?)\s+({_UINT}U?)"
-_INLINED_AT = (
-    rf"\s*,\s*function_name\s+[\w.$%]+(?:\s*\+\s*{_UINT}U?)?\s*,\s*inlined_at\s+{_POSITION}"
-)
+_INLINED_AT = rf"\s*,\s*function_name\s+[\w.$%]+(?:\s*\+\s*{_UINT}U?)?\s*,\s*inlined_at\s+{_POSITION}"
 # Also match a bare directive name so unsupported operands raise rather than hiding code.
-_LOC = re.compile(
-    rf"(?<![\w$.])\.(loc(?:_intermediate)?)\b(?:\s+{_POSITION}(?:{_INLINED_AT})?(?![\w$]|\s*,))?"
-)
+_LOC = re.compile(rf"(?<![\w$.])\.(loc(?:_intermediate)?)\b(?:\s+{_POSITION}(?:{_INLINED_AT})?(?![\w$]|\s*,))?")
 
 # The next statement may start on this line. Reject unknown operands rather than letting
 # them masquerade as an opcode and absorb the instruction that follows them.
-_AFTER_LOC = re.compile(
-    r"[ \t]*(?:$|[;{}@.]|[\w$]+[.:]|\w+\s*;|(?:bra|call|pmevent)\s)", re.MULTILINE
-)
+_AFTER_LOC = re.compile(r"[ \t]*(?:$|[;{}@.]|[\w$]+[.:]|\w+\s*;|(?:bra|call|pmevent)\s)", re.MULTILINE)
 
 
 @dataclass(frozen=True)
@@ -135,16 +129,13 @@ class Finding:
 
     def describe(self) -> str:
         what = {
-            "after": "tcgen05 operation after a synchronization without "
-            "tcgen05.fence::after_thread_sync",
+            "after": "tcgen05 operation after a synchronization without tcgen05.fence::after_thread_sync",
             "before": "signal after a tcgen05 operation without tcgen05.fence::before_thread_sync",
             "drain": "TMEM teardown rendezvous with an uncompleted tcgen05.ld/st",
             "copy-drain": "TMEM teardown or exit reachable from tcgen05.cp without a recognized "
             "completion handoff; check the copy's commit and who waits before deallocation",
-            "proxy": "bulk copy reads shared memory after this thread's store without "
-            "fence.proxy.async",
-            "exit": "return while a bulk copy may still read shared memory (no commit_group "
-            "and wait_group 0)",
+            "proxy": "bulk copy reads shared memory after this thread's store without fence.proxy.async",
+            "exit": "return while a bulk copy may still read shared memory (no commit_group and wait_group 0)",
         }[self.rule]
         here = f" ({self.source})" if self.source else ""
         there = f" ({self.origin_source})" if self.origin_source else ""
@@ -287,11 +278,7 @@ def _integer(text: str) -> int | None:
 def _end_location(match: re.Match[str]) -> str:
     """Terminate a primary location (or discard an intermediate one), preserving PTX lines."""
     intermediate = match[1] == "loc_intermediate"
-    if (
-        match[2] is None
-        or (intermediate and match[5])
-        or not _AFTER_LOC.match(match.string, match.end())
-    ):
+    if match[2] is None or (intermediate and match[5]) or not _AFTER_LOC.match(match.string, match.end()):
         fragment = match.string[match.start() : match.start() + 80]
         raise ValueError(f"unparsed PTX .{match[1]} directive: {fragment!r}")
     newlines = "\n" * match[0].count("\n")
@@ -326,9 +313,7 @@ def _parse(body: list[str], first: int, files: dict[str, str]):
             _, file, line, column = text.split()
             path = files.get(file, file)
             source = f"{path.rsplit('/', 1)[-1]}:{line}"
-            unchecked_copy_drain = (
-                path == UNCHECKED_COPY_DRAIN_FILE and line != "0" and column == "1"
-            )
+            unchecked_copy_drain = path == UNCHECKED_COPY_DRAIN_FILE and line != "0" and column == "1"
             continue
         if text.startswith("."):  # a declaration (.reg, .shared, .pragma, ...)
             continue
@@ -337,11 +322,7 @@ def _parse(body: list[str], first: int, files: dict[str, str]):
             negated, predicate, text = _GUARD.match(text + " ").groups()
             guard, text = (predicate, not negated), text.strip()
         opcode = text.split(None, 1)[0] if text else ""
-        instrs.append(
-            _Instr(
-                number, text, opcode, _operands(text), guard, scopes, source, unchecked_copy_drain
-            )
-        )
+        instrs.append(_Instr(number, text, opcode, _operands(text), guard, scopes, source, unchecked_copy_drain))
         # A waiver needs its own .loc on the copy; ordinary source attribution can carry on.
         unchecked_copy_drain = False
     last = instrs[-1] if instrs else None
@@ -403,10 +384,7 @@ def _transfer(ins: _Instr, index: int, state: tuple, *, teardown_barrier) -> tup
     is_async = op.startswith("tcgen05.") and not op.startswith(_SYNCHRONOUS)
     is_sync = _BARRIER_SYNC.match(op) is not None
     signals = (
-        is_sync
-        or op.startswith(_SIGNALS)
-        or _BARRIER_ARRIVE.match(op) is not None
-        or _RELEASE.match(op) is not None
+        is_sync or op.startswith(_SIGNALS) or _BARRIER_ARRIVE.match(op) is not None or _RELEASE.match(op) is not None
     )
     if (is_async or op.startswith("tcgen05.dealloc")) and state[_SYNCED] is not None:
         broken.append(("after", state[_SYNCED]))
@@ -441,9 +419,7 @@ def _transfer(ins: _Instr, index: int, state: tuple, *, teardown_barrier) -> tup
 def _join(a: tuple | None, b: tuple) -> tuple:
     if a is None:
         return b
-    return tuple(
-        x if y is None else y if x is None else min(x, y) for x, y in zip(a, b, strict=True)
-    )
+    return tuple(x if y is None else y if x is None else min(x, y) for x, y in zip(a, b, strict=True))
 
 
 def _may_analysis(instrs, labels, decided: dict[int, bool], transfer, flags: int) -> dict:
@@ -474,9 +450,7 @@ def _findings(name: str, instrs, found: dict) -> list[Finding]:
     findings = []
     for (i, rule), origin in sorted(found.items()):
         ins, src = instrs[i], instrs[origin]
-        findings.append(
-            Finding(name, rule, ins.line, ins.text, src.line, src.text, ins.source, src.source)
-        )
+        findings.append(Finding(name, rule, ins.line, ins.text, src.line, src.text, ins.source, src.source))
     return findings
 
 
@@ -503,9 +477,7 @@ def check_tcgen05_sync(ptx: str, *, teardown_barrier: int | None = None) -> list
         instrs, labels = _parse(body, first, files)
         if instrs:
             found = _may_analysis(instrs, labels, {}, transfer, 5)
-            if teardown_barrier is not None and any(
-                i.opcode.startswith("tcgen05.cp.") for i in instrs
-            ):
+            if teardown_barrier is not None and any(i.opcode.startswith("tcgen05.cp.") for i in instrs):
                 found.update(_copy_drains(instrs, labels, directives, teardown_barrier))
             findings += _findings(name, instrs, found)
     return findings
@@ -872,11 +844,7 @@ def _copy_drains(instrs, labels, directives, teardown):
     matched epoch: peer path feasibility, dynamic slots, parity and indirect handoffs are not
     proved. The check does not depend on a copy atom, scale layout or loop trip count.
     """
-    ends = {
-        i
-        for i, ins in enumerate(instrs)
-        if _BARRIER_SYNC.match(ins.opcode) and _first_int(ins) == teardown
-    }
+    ends = {i for i, ins in enumerate(instrs) if _BARRIER_SYNC.match(ins.opcode) and _first_int(ins) == teardown}
     if not ends:
         return {}
     waits = _barrier_addresses(
@@ -900,9 +868,7 @@ def _copy_drains(instrs, labels, directives, teardown):
     # Exclude a uniquely attributed origin *before* findings at a common sink are merged.
     # Missing or ambiguous attribution leaves the copy checked.
     sites = Counter(instrs[i].source for i in copies)
-    copies = {
-        i for i in copies if not instrs[i].unchecked_copy_drain or sites[instrs[i].source] != 1
-    }
+    copies = {i for i in copies if not instrs[i].unchecked_copy_drain or sites[instrs[i].source] != 1}
     stops = ends.union(i for i, ins in enumerate(instrs) if ins.opcode in _RETURNS)
     # A commit tracks only its issuing thread's operations. Repeated full-mask elect.sync
     # picks the same leader; neither lane zero nor any other lane is specified by PTX.
@@ -912,9 +878,7 @@ def _copy_drains(instrs, labels, directives, teardown):
         possible_issues, possible_waits = set(), []
         for leader in leaders:
             predecessors = {}
-            paths, arrivals = _copy_paths(
-                instrs, labels, decided, stops, leader, predecessors=predecessors
-            )
+            paths, arrivals = _copy_paths(instrs, labels, decided, stops, leader, predecessors=predecessors)
             # A peer which returns without reaching teardown cannot order deallocation.
             toward = ends.intersection(arrivals)
             work = list(toward)
@@ -923,9 +887,7 @@ def _copy_drains(instrs, labels, directives, teardown):
                 toward.update(earlier)
                 work.extend(earlier)
             possible_issues.update(copies.intersection(paths))
-            possible_waits.append(
-                {waits[i].family for i in toward & publications if waits[i].family is not None}
-            )
+            possible_waits.append({waits[i].family for i in toward & publications if waits[i].family is not None})
             participants.append((decided, leader, paths))
         # The two election alternatives need not represent distinct threads. Require that
         # a peer class cannot issue the copy and can observe the commit in either alternative.
@@ -937,9 +899,7 @@ def _copy_drains(instrs, labels, directives, teardown):
                 continue
             # Only a distinct participant can be the peer witness: a wait by the issuer
             # *before* this copy (e.g. its acquire of an initially empty stage) cannot count.
-            peers = {
-                a for issues, observers in peer_groups if origin not in issues for a in observers
-            }
+            peers = {a for issues, observers in peer_groups if origin not in issues for a in observers}
             known = paths[origin]
             if guard := instrs[origin].guard:
                 if (guard[0], not guard[1]) in known:
@@ -966,12 +926,8 @@ def _copy_drains(instrs, labels, directives, teardown):
 # ---- bulk copies out of shared memory --------------------------------------------------
 
 # The CTA's shared memory is the second, source, state space of the copy.
-_READS_SHARED = re.compile(
-    r"cp(?:\.reduce)?\.async\.bulk\..*(?:global|shared::cluster)\.shared::cta"
-)
-_SHARED_STORE = re.compile(
-    r"stmatrix\.|(?:st|atom|red)\.(?:(?!async\.)[\w:]+\.)*?shared(?:::\w+)?(?:\.|$)"
-)
+_READS_SHARED = re.compile(r"cp(?:\.reduce)?\.async\.bulk\..*(?:global|shared::cluster)\.shared::cta")
+_SHARED_STORE = re.compile(r"stmatrix\.|(?:st|atom|red)\.(?:(?!async\.)[\w:]+\.)*?shared(?:::\w+)?(?:\.|$)")
 # The earliest shared store since a proxy fence, bulk read since a commit, and committed bulk
 # read since a wait for every group.
 _WRITTEN, _ISSUED, _GROUPED = range(3)

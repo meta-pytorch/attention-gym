@@ -57,11 +57,7 @@ class NamedBarrier:
     _native_outside_roles: bool = field(default=False, init=False, repr=False)
 
     def __post_init__(self):
-        if (
-            type(self.threads) is not int
-            or not WARP_SIZE <= self.threads <= MAX_THREADS
-            or self.threads % WARP_SIZE
-        ):
+        if type(self.threads) is not int or not WARP_SIZE <= self.threads <= MAX_THREADS or self.threads % WARP_SIZE:
             raise ValueError(
                 f"NamedBarrier threads must be an int multiple of {WARP_SIZE} in "
                 f"[{WARP_SIZE}, {MAX_THREADS}] (bar.sync counts whole warps), got {self.threads!r}"
@@ -142,9 +138,7 @@ class NamedBarriers:
     def __getitem__(self, index):
         if isinstance(index, int):
             if not 0 <= index < self.n:
-                raise ProtocolError(
-                    f"NamedBarriers {self.name}: index {index} not in [0, {self.n})"
-                )
+                raise ProtocolError(f"NamedBarriers {self.name}: index {index} not in [0, {self.n})")
             return self.barriers[index]
         return _IndexedBarrier(self, index)
 
@@ -233,9 +227,7 @@ def check(kernel, roles: list[RoleEvents]) -> dict:
     rest, so short observed participation in a CTA where such code runs is only
     unverified; a count above the threads that run in that CTA still raises.
     """
-    taken = {
-        i: f"channel {name}" for name, ids in kernel._ws_named.items() for i in (*ids[0], *ids[1])
-    }
+    taken = {i: f"channel {name}" for name, ids in kernel._ws_named.items() for i in (*ids[0], *ids[1])}
     taken.update({TMEM_PTR_BARRIER_ID: "the layer", TMEM_TEARDOWN_BARRIER_ID: "the layer"})
     taken.update(
         {
@@ -243,15 +235,8 @@ def check(kernel, roles: list[RoleEvents]) -> dict:
             for name, nb in kernel._ws_named_bars.items()
         }
     )
-    users = {
-        name: {"sync": [], "arrive": [], "native": [], "unverified": []}
-        for name in kernel._ws_named_bars
-    }
-    channel_bars = {
-        nb.name: nb
-        for ch in kernel._ws_chans.values()
-        for nb in (*ch.full_barriers, *ch.empty_barriers)
-    }
+    users = {name: {"sync": [], "arrive": [], "native": [], "unverified": []} for name in kernel._ws_named_bars}
+    channel_bars = {nb.name: nb for ch in kernel._ws_chans.values() for nb in (*ch.full_barriers, *ch.empty_barriers)}
     ops = {"barrier": "sync", "barrier_arrive": "arrive", "barrier_native": "native"}
     for role_events in roles:
         for ev in role_events.events:

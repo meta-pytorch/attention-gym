@@ -62,9 +62,7 @@ _BACKENDS = (
 )
 
 
-def _zero_inputs(
-    family: str, dtype: torch.dtype, tokens: int, gate_value: float
-) -> tuple[torch.Tensor, ...]:
+def _zero_inputs(family: str, dtype: torch.dtype, tokens: int, gate_value: float) -> tuple[torch.Tensor, ...]:
     """Zero Q/K/V with a constant natural-log gate, isolating the state-carry dataflow."""
     shape = (1, tokens, 1, 128)
     q, k, v = (torch.zeros(shape, device="cuda", dtype=dtype) for _ in range(3))
@@ -154,8 +152,6 @@ def test_tiny_final_state_cotangent_reaches_gate_gradient(
 
     assert (expected_d_gate != 0).all()
     # The gate term reads the Q/K/V-dtype state checkpoint, so it carries source-dtype rounding.
-    assert_matches_low_precision_reference(
-        d_gate, expected_d_gate, expected_d_gate, "dgate", source_dtype=dtype
-    )
+    assert_matches_low_precision_reference(d_gate, expected_d_gate, expected_d_gate, "dgate", source_dtype=dtype)
     assert_relative_rms_within(d_gate, expected_d_gate, "dgate", max_eps=1.25, source_dtype=dtype)
     _assert_fp32_carry(d_initial_state, expected_d_initial_state, "d_initial_state")

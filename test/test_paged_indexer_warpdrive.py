@@ -61,9 +61,7 @@ def test_score_replay_after_repacking_queries(explicit, score_cache, triton_comp
     options = {"backend": "cute"} if explicit else None
 
     def select():
-        return paged_lightning_indexer(
-            *args, topk=512, query_positions=positions, kernel_options=options
-        )
+        return paged_lightning_indexer(*args, topk=512, query_positions=positions, kernel_options=options)
 
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
@@ -108,9 +106,7 @@ def test_compiled_score_finds_last_sequence_after_empty_sequences(score_cache):
 def test_compiled_heads_share_one_scorer_and_select_partial_page(dtype, score_cache):
     select = torch.compile(paged_lightning_indexer, fullgraph=True, dynamic=True)
     for heads in (4, 8, 12, 16):
-        args = make_paged_indexer_test_inputs(
-            (1,) * 15 + (0,), (4 * 8193,) * 16, heads=heads, dtype=dtype, tail=1
-        )
+        args = make_paged_indexer_test_inputs((1,) * 15 + (0,), (4 * 8193,) * 16, heads=heads, dtype=dtype, tail=1)
         q, cache, weights, table, _, _ = args
         q.zero_()
         weights.zero_()
@@ -125,9 +121,7 @@ def test_compiled_heads_share_one_scorer_and_select_partial_page(dtype, score_ca
     assert info.currsize == 1 and info.hits + info.misses == 4
 
 
-def test_checked_score_slab_with_partial_last_page(
-    requires_blackwell, native_paged_indexer_target
-):
+def test_checked_score_slab_with_partial_last_page(requires_blackwell, native_paged_indexer_target):
     """Exercise zero, one and 18 K-ring epochs; untouched score slots must remain NaN."""
     pytest.importorskip("cutlass.cute")
     from attn_gym.sparse.indexer.impl.paged_score_warpdrive import get_paged_score_runner
@@ -146,9 +140,7 @@ def test_checked_score_slab_with_partial_last_page(
     scores = torch.full((512, 2, capacity), torch.nan, device=q.device)
     bounds = cu.new_full((len(q), 2), -1)
     with compile_target_scope(detect_compile_target(q.device.index)):
-        run = get_paged_score_runner(
-            q, keys, w, table, cu, lengths, None, scores, bounds, 32, 1, checked=True
-        )
+        run = get_paged_score_runner(q, keys, w, table, cu, lengths, None, scores, bounds, 32, 1, checked=True)
     run(0, len(q))
     expected_bounds = torch.zeros_like(bounds)
     expected_bounds[:3, 1] = lengths
@@ -212,9 +204,7 @@ def test_strided_score_above_int32(score_cache, deterministic_algorithms):
     reason="set ATTN_GYM_RUN_LARGE_INDEXER_TESTS=1 for the 8 GiB sequence-search test",
 )
 @pytest.mark.parametrize("generic_target", [False, True], ids=["native", "generic"])
-def test_score_search_at_int32_limit(
-    generic_target, score_cache, deterministic_algorithms, monkeypatch
-):
+def test_score_search_at_int32_limit(generic_target, score_cache, deterministic_algorithms, monkeypatch):
     if generic_target:
         monkeypatch.setenv("CUTE_DSL_ARCH", "sm_100")
     if torch.cuda.mem_get_info()[0] < 10 * 2**30:
@@ -228,9 +218,7 @@ def test_score_search_at_int32_limit(
     # Including the next entry of both views appends an empty request after the live one.
     backing = cu.new_zeros(2**31 + 4)
     backing[-4:] = cu.new_tensor([1, 1, 256, 0])
-    for calls, (sequences, empty_tail) in enumerate(
-        [(2**31 - 2, False), (2**31 - 1, True), (2**31, False)], start=2
-    ):
+    for calls, (sequences, empty_tail) in enumerate([(2**31 - 2, False), (2**31 - 1, True), (2**31, False)], start=2):
         offsets = backing[:-2] if empty_tail else backing[:-3]
         lengths = backing if empty_tail else backing[:-1]
         actual = paged_lightning_indexer(
@@ -301,9 +289,7 @@ def test_triton_scoring_remains_available(route, score_cache, triton_compiles):
     heads, dim = (3, 16) if route == "other-shape" else (4, 128)
     if route == "short-batch-large-heads":
         heads = 16
-    args = list(
-        make_inputs(heads=heads, dim=dim, reserved=8192 if route == "small-grid" else 8256)
-    )
+    args = list(make_inputs(heads=heads, dim=dim, reserved=8192 if route == "small-grid" else 8256))
     if route == "misaligned-query":
         q = args[0]
         args[0] = q.new_empty(q.numel() + 1)[1:].view_as(q).copy_(q)

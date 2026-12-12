@@ -41,9 +41,7 @@ def _run(q, k, do, gate, beta, cu, order=None, extra_rows=0, chunk_ranges=None, 
 
     pieces, heads = cu.numel() - 1, gate.shape[1]
     tinv, _, _ = chunk_inverses(k, gate, beta, cu)
-    table, count = summary_work_table(
-        cu, heads, order=order, extra_rows=extra_rows, chunk_ranges=chunk_ranges
-    )
+    table, count = summary_work_table(cu, heads, order=order, extra_rows=extra_rows, chunk_ranges=chunk_ranges)
     if state_g is None:
         state_g = torch.full((pieces, heads, do.shape[2], k.shape[2]), float("nan"), device="cuda")
     scale = k.shape[2] ** -0.5
@@ -81,9 +79,7 @@ def _assert_close(got, ref, dtype):
     tol = 2e-2 if dtype is torch.bfloat16 else 2e-3
     err = (got.double() - ref).abs().amax() / ref.abs().amax()
     assert err < tol, f"max error {err:.3g} of the gradient's scale (tolerance {tol})"
-    assert_relative_rms_within(
-        got, ref, "G", source_dtype=dtype, max_eps=tol / torch.finfo(dtype).eps
-    )
+    assert_relative_rms_within(got, ref, "G", source_dtype=dtype, max_eps=tol / torch.finfo(dtype).eps)
 
 
 @pytest.mark.parametrize(
@@ -163,8 +159,6 @@ def test_gdn_bprop_summary_reuses_one_compile_across_runtime_shapes():
     gdn_bprop_summary.compile_gdn_bprop_summary.cache_clear()
     for lens, heads, key_heads in shapes:
         _run(*_inputs(lens, heads, key_heads, 128, 128, torch.bfloat16), extra_rows=heads)
-    info = (
-        gdn_bprop_summary.compile_gdn_bprop_summary.cache_info()
-    )  # one specialization, looked up per launch
+    info = gdn_bprop_summary.compile_gdn_bprop_summary.cache_info()  # one specialization, looked up per launch
     assert info.currsize == 1, info
     assert info.hits + info.misses == len(shapes), info

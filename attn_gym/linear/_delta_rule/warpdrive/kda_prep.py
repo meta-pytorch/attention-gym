@@ -352,18 +352,13 @@ class KdaPrep(WarpSpecialized):
         segment = channel // 32
         seg_base = segment * (B_T * 32)
         col = channel - segment * 32
-        prefix_offsets = [
-            opaque_i32(seg_base + swizzle_xor_128b(j ^ segment, col, 4)) for j in range(8)
-        ]
+        prefix_offsets = [opaque_i32(seg_base + swizzle_xor_128b(j ^ segment, col, 4)) for j in range(8)]
         if cutlass.const_expr(self.gate == "fp32"):
             gate_offsets = [opaque_i32(seg_base + swizzle_xor_128b(j, col, 4)) for j in range(8)]
         else:
             raw_seg = channel // 64
             raw_col = channel - raw_seg * 64
-            gate_offsets = [
-                opaque_i32(raw_seg * (B_T * 64) + swizzle_xor_128b(j, raw_col, 2))
-                for j in range(8)
-            ]
+            gate_offsets = [opaque_i32(raw_seg * (B_T * 64) + swizzle_xor_128b(j, raw_col, 2)) for j in range(8)]
         decay_row = warp * 4 + lane // 8
         lane_in_row = lane - (lane // 8) * 8
         # ---- phase 2 ldmatrix / stmatrix lane decode (the prefill's warps 12 and 15) ------
@@ -386,11 +381,7 @@ class KdaPrep(WarpSpecialized):
             ki_offs,
             kd_offs,
             [
-                opaque_i32(
-                    (n // 4) * (B_T * 64)
-                    + a_row * 64
-                    + swizzle_xor_128b(a_row, (n % 4) * 16 + a_col)
-                )
+                opaque_i32((n // 4) * (B_T * 64) + a_row * 64 + swizzle_xor_128b(a_row, (n % 4) * 16 + a_col))
                 for n in range(d_k // 16)
             ],
         )
@@ -454,9 +445,7 @@ class KdaPrep(WarpSpecialized):
         s_gate = params.s_g + rh.index * g_stage_bytes
 
         # ---- gate prefix scan (log2 domain), exp2 ------------------------------------------
-        g, ragged = load_gate_prefix(
-            s_gate, gate_offsets, chunk_start, seqlen, self.gate_dtype, self.fastmath
-        )
+        g, ragged = load_gate_prefix(s_gate, gate_offsets, chunk_start, seqlen, self.gate_dtype, self.fastmath)
         s_ex = s_gate if cutlass.const_expr(self.gate == "fp32") else params.s_ex
         store_gate_prefix(s_ex, g, lane, segment, seg_base, col, prefix_offsets, d_k)
         if warp == 1:  # the previous item's record stores have read the record tiles
@@ -521,9 +510,7 @@ class KdaPrep(WarpSpecialized):
                 qd0, qd1 = fmul2(raw_q[r0], raw_q[r0 + 1], exp_g[r0], exp_g[r0 + 1])
                 qd_pack.append(fp32_to_fp16(qd0, qd1, dtype=io))
                 qd32 += [qd0, qd1]
-            st_shared_v4(
-                params.s_qdecay + 2 * box128(decay_row, half * 64 + lane_in_row * 8), qd_pack
-            )
+            st_shared_v4(params.s_qdecay + 2 * box128(decay_row, half * 64 + lane_in_row * 8), qd_pack)
             if cutlass.const_expr(self.tf32_decay):
                 sts_tf32x8(params.s_qdecay32, decay_row, half * 64 + lane_in_row * 8, qd32, d_k)
         for half in cutlass.range_constexpr(dk_halves):
@@ -626,9 +613,7 @@ class KdaPrep(WarpSpecialized):
                     rr = row_hi if cutlass.const_expr(p % 2 == 1) else row_lo
                     cc = (p // 2) * 8 + col_pair
                     word = (rr * B_T + swz32(rr, cc)) // 2
-                    params.a[tile_row, head, word] = fp32_to_fp16(
-                        a_rec[2 * p], a_rec[2 * p + 1], dtype=solve
-                    )
+                    params.a[tile_row, head, word] = fp32_to_fp16(a_rec[2 * p], a_rec[2 * p + 1], dtype=solve)
 
         # ---- warps 1 and 3: t = inverse_beta^T @ K restore, key halves ----------------------
         for half in cutlass.range_constexpr(2):
@@ -794,9 +779,7 @@ class KdaPrep(WarpSpecialized):
             layouts["Inter32"] = cute.make_layout((B_T * B_T, 1))
         if cutlass.const_expr(self.gate != "fp32"):
             layouts["Exchange"] = cute.make_layout((tile, 1))
-        units = cutlass.max(
-            cutlass.min(Int32(self.num_sm * self.ctas_per_sm), Int32(k_decay.shape[0]) * heads), 1
-        )
+        units = cutlass.max(cutlass.min(Int32(self.num_sm * self.ctas_per_sm), Int32(k_decay.shape[0]) * heads), 1)
         bound = self.work.bind((units, 1, 1))
         self.kernel.set_name_prefix(self.get_name())
         self.kernel(
@@ -845,9 +828,7 @@ class KdaPrep(WarpSpecialized):
         tma_slots: cute.Tensor,
         stream: cuda.CUstream,
     ):
-        self.launch(
-            q, k, gate, beta, k_decay, q_decay, t, a, diag, rows, row_count, tma_slots, stream
-        )
+        self.launch(q, k, gate, beta, k_decay, q_decay, t, a, diag, rows, row_count, tma_slots, stream)
 
 
 # ---- standalone entry point (tests) ---------------------------------------------------------
@@ -858,11 +839,7 @@ def prep_rows(cu_seqlens: torch.Tensor, capacity: int):
     sequence order, padded to ``capacity`` rows (as ``work_tables.emit_chunk_rows``
     writes them)."""
     bounds = cu_seqlens.tolist()
-    table = [
-        [c, b, s, e]
-        for b, (s, e) in enumerate(itertools.pairwise(bounds))
-        for c in range(-(-(e - s) // B_T))
-    ]
+    table = [[c, b, s, e] for b, (s, e) in enumerate(itertools.pairwise(bounds)) for c in range(-(-(e - s) // B_T))]
     rows = torch.zeros(capacity, 4, dtype=torch.int32)
     if table:
         rows[: len(table)] = torch.tensor(table, dtype=torch.int32)
@@ -877,9 +854,7 @@ def compile_kda_prep(op: KdaPrep):
     tokens, hq, hk, heads, rows = (cute.sym_int() for _ in range(5))
 
     def packed(dtype, h):
-        return make_fake_strided_tensor(
-            dtype, (tokens, h, op.d_k), stride_divisibility=tma_divisibility(dtype)
-        )
+        return make_fake_strided_tensor(dtype, (tokens, h, op.d_k), stride_divisibility=tma_divisibility(dtype))
 
     def record():
         return make_fake_strided_tensor(io, (rows, heads, B_T, op.d_k), stride_divisibility=8)
@@ -889,15 +864,11 @@ def compile_kda_prep(op: KdaPrep):
         packed(io, hq),
         packed(io, hk),
         packed(op.gate_dtype, heads),
-        make_fake_strided_tensor(
-            CUTE_DTYPES[standalone_dtype(op, "beta_dtype")], (tokens, heads), contiguous_dim=None
-        ),
+        make_fake_strided_tensor(CUTE_DTYPES[standalone_dtype(op, "beta_dtype")], (tokens, heads), contiguous_dim=None),
         record(),
         record(),
         record(),
-        make_fake_strided_tensor(
-            i32, (rows, heads, a_record_words(op.precision)), stride_divisibility=4
-        ),
+        make_fake_strided_tensor(i32, (rows, heads, a_record_words(op.precision)), stride_divisibility=4),
         make_fake_strided_tensor(Float32, (rows, heads, op.d_k), stride_divisibility=4),
         make_fake_strided_tensor(i32, (rows, 4), contiguous_dim=None),
         make_fake_strided_tensor(i32, (1,)),
@@ -926,8 +897,7 @@ def kda_prep(
     rows, row_count = prep_rows(cu_seqlens, n_rows)
     dev = q.device
     out = {
-        name: torch.zeros(n_rows, heads, B_T, d_k, dtype=q.dtype, device=dev)
-        for name in ("k_decay", "q_decay", "t")
+        name: torch.zeros(n_rows, heads, B_T, d_k, dtype=q.dtype, device=dev) for name in ("k_decay", "q_decay", "t")
     }
     precision = operand_dtypes(TORCH_NAMES[q.dtype], intra_chunk_dtypes)
     out["a"] = torch.zeros(n_rows, heads, a_record_words(precision), dtype=torch.int32, device=dev)

@@ -18,9 +18,7 @@ from attn_gym.distributed import (
 )
 
 pytestmark = [
-    pytest.mark.skipif(
-        torch.cuda.device_count() < 2, reason="needs two GPUs for symmetric memory"
-    ),
+    pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs for symmetric memory"),
     pytest.mark.xdist_group("two-gpu"),
 ]
 
@@ -51,12 +49,7 @@ def _parts(seed: int, device: torch.device) -> list[torch.Tensor]:
 def _reference_gather(parts: list[torch.Tensor]) -> torch.Tensor:
     stacked = torch.stack(parts)  # (2, *PART_SHAPE)
     gathered = funcol.all_gather_single(stacked, 0, dist.group.WORLD)
-    return (
-        funcol.wait_tensor(gathered)
-        .unflatten(0, (WORLD, 2))
-        .permute(1, 2, 3, 0, 4, 5)
-        .flatten(3, 4)
-    )
+    return funcol.wait_tensor(gathered).unflatten(0, (WORLD, 2)).permute(1, 2, 3, 0, 4, 5).flatten(3, 4)
 
 
 def _all_gather_worker(rank: int, port: int) -> None:
@@ -115,9 +108,7 @@ def _channel_worker(rank: int, port: int) -> None:
     device = _init(rank, port)
     try:
         nxt, prv = (rank + 1) % WORLD, (rank - 1) % WORLD
-        channel = CopyEngineChannel(
-            dist.group.WORLD, prv, nxt, 2, PART_SHAPE, torch.float32, device
-        )
+        channel = CopyEngineChannel(dist.group.WORLD, prv, nxt, 2, PART_SHAPE, torch.float32, device)
         # Rotate a token through more steps than there are slots, so slots are reused.
         current = _parts(0, device)
         expected_owner = rank
@@ -139,9 +130,7 @@ def _channel_worker(rank: int, port: int) -> None:
 def _desync_worker(rank: int, port: int, log_dir: str) -> None:
     """Rank 1 gathers while rank 0 never does: rank 1 must trap after the timeout, not hang."""
     device = _init(rank, port)
-    gather = CopyEngineAllGather(
-        dist.group.WORLD, 2, PART_SHAPE, 2, torch.float32, device, timeout_ms=1000
-    )
+    gather = CopyEngineAllGather(dist.group.WORLD, 2, PART_SHAPE, 2, torch.float32, device, timeout_ms=1000)
     dist.barrier()
     done = os.path.join(log_dir, "rank1.done")
     if rank == 0:
@@ -169,9 +158,7 @@ def _desync_worker(rank: int, port: int, log_dir: str) -> None:
 
 
 def test_desynced_ranks_trap_instead_of_hanging(tmp_path) -> None:
-    context = mp.spawn(
-        _desync_worker, args=(_free_port(), str(tmp_path)), nprocs=WORLD, join=False
-    )
+    context = mp.spawn(_desync_worker, args=(_free_port(), str(tmp_path)), nprocs=WORLD, join=False)
     deadline = time.monotonic() + 120
     try:
         while not context.join(timeout=max(0.0, deadline - time.monotonic())):
@@ -183,9 +170,7 @@ def test_desynced_ranks_trap_instead_of_hanging(tmp_path) -> None:
     message = (tmp_path / "rank1.log").read_text()
     # Torch builds print "SymmetricMemory::wait_signal: rank 1 ..." or
     # "CUDASymmetricMemory::wait_signal rank 1 ...".
-    assert re.search(
-        r"SymmetricMemory::wait_signal:? rank 1 failed to receive signal from rank 0", message
-    ), message
+    assert re.search(r"SymmetricMemory::wait_signal:? rank 1 failed to receive signal from rank 0", message), message
 
 
 def _domain_worker(rank: int, port: int) -> None:

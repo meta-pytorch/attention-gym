@@ -38,9 +38,7 @@ def test_bound_gate_returns_fp32_natural_log_decay(dtype: torch.dtype):
     assert actual.dtype == torch.float32
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
-    assert torch.isfinite(
-        bound_gate(raw_gate, a_log, dt_bias, lower_bound=-6.0, impl="reference")
-    ).all()
+    assert torch.isfinite(bound_gate(raw_gate, a_log, dt_bias, lower_bound=-6.0, impl="reference")).all()
     for invalid_lower_bound in (1.0, float("-inf")):
         with pytest.raises(ValueError, match="lower_bound"):
             bound_gate(raw_gate, a_log, dt_bias, lower_bound=invalid_lower_bound)
@@ -69,9 +67,7 @@ def test_bound_gate_fullgraph_backward():
     expected_inputs = tuple(value.requires_grad_() for value in inputs)
     actual_inputs = tuple(value.detach().clone().requires_grad_() for value in inputs)
     expected = bound_gate(*expected_inputs, lower_bound=-3.25, impl="reference")
-    actual = torch.compile(partial(bound_gate, impl="reference"), fullgraph=True)(
-        *actual_inputs, lower_bound=-3.25
-    )
+    actual = torch.compile(partial(bound_gate, impl="reference"), fullgraph=True)(*actual_inputs, lower_bound=-3.25)
     torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
 
     cotangent = torch.randn_like(expected)
@@ -141,9 +137,7 @@ def test_bound_gate_fused_backward_fullgraph_dynamic_tokens():
                 torch.randn(3, device="cuda", requires_grad=True),
                 torch.randn(3, 128, device="cuda", requires_grad=True),
             )
-            actual_inputs = tuple(
-                value.detach().clone().requires_grad_() for value in expected_inputs
-            )
+            actual_inputs = tuple(value.detach().clone().requires_grad_() for value in expected_inputs)
             expected = bound_gate(*expected_inputs, impl="reference")
             actual = compiled(*actual_inputs)
             torch.testing.assert_close(actual, expected, rtol=2e-5, atol=2e-5)
@@ -151,9 +145,7 @@ def test_bound_gate_fused_backward_fullgraph_dynamic_tokens():
             cotangent = torch.randn_like(expected)
             expected_gradients = torch.autograd.grad(expected, expected_inputs, cotangent)
             actual_gradients = torch.autograd.grad(actual, actual_inputs, cotangent)
-            for actual_gradient, expected_gradient in zip(
-                actual_gradients, expected_gradients, strict=True
-            ):
+            for actual_gradient, expected_gradient in zip(actual_gradients, expected_gradients, strict=True):
                 torch.testing.assert_close(
                     actual_gradient.float(),
                     expected_gradient.float(),
@@ -173,9 +165,7 @@ def test_bound_gate_supports_general_layouts(layout: str):
             dt_bias = torch.randn(3, 256, device="cuda")[..., ::2]
             a_log = torch.randn(3, device="cuda")
         case "outer_strided":
-            raw_gate = torch.randn(1, 33, 3, 2, 128, device="cuda", dtype=torch.bfloat16)[
-                ..., 0, :
-            ]
+            raw_gate = torch.randn(1, 33, 3, 2, 128, device="cuda", dtype=torch.bfloat16)[..., 0, :]
             dt_bias = torch.randn(3, 2, 128, device="cuda")[:, 0, :]
             a_log = torch.randn(3, device="cuda")
             assert raw_gate.stride(-1) == 1 and not raw_gate.is_contiguous()
@@ -190,9 +180,7 @@ def test_bound_gate_supports_general_layouts(layout: str):
             assert raw_gate.is_contiguous() and raw_gate.data_ptr() % 16
             assert dt_bias.is_contiguous() and dt_bias.data_ptr() % 16
             assert a_log.is_contiguous() and a_log.data_ptr() % 16
-    expected_inputs = tuple(
-        value.detach().clone().requires_grad_() for value in (raw_gate, a_log, dt_bias)
-    )
+    expected_inputs = tuple(value.detach().clone().requires_grad_() for value in (raw_gate, a_log, dt_bias))
     actual_inputs = tuple(value.requires_grad_() for value in (raw_gate, a_log, dt_bias))
     expected = bound_gate(*expected_inputs, impl="reference")
     actual = bound_gate(*actual_inputs, fastmath=True, impl="fused")
@@ -208,12 +196,8 @@ def test_bound_gate_supports_general_layouts(layout: str):
         assert cotangent.is_contiguous() and cotangent.data_ptr() % 16
     expected_gradients = torch.autograd.grad(expected, expected_inputs, cotangent)
     actual_gradients = torch.autograd.grad(actual, actual_inputs, cotangent)
-    for actual_gradient, expected_gradient in zip(
-        actual_gradients, expected_gradients, strict=True
-    ):
-        torch.testing.assert_close(
-            actual_gradient.float(), expected_gradient.float(), rtol=3e-3, atol=3e-1
-        )
+    for actual_gradient, expected_gradient in zip(actual_gradients, expected_gradients, strict=True):
+        torch.testing.assert_close(actual_gradient.float(), expected_gradient.float(), rtol=3e-3, atol=3e-1)
 
 
 def _record_gate_launches(monkeypatch) -> list[torch.Tensor]:
@@ -265,12 +249,8 @@ def test_bound_gate_supports_large_grid_axes(monkeypatch, batch: int, tokens: in
     # Both kernels read the gate in place: a copy would hide the strided launch.
     assert [raw.stride() for raw in launched] == [raw_gate.stride()] * 2
     expected_gradients = torch.autograd.grad(expected, expected_inputs, cotangent)
-    for actual_gradient, expected_gradient in zip(
-        actual_gradients, expected_gradients, strict=True
-    ):
-        torch.testing.assert_close(
-            actual_gradient.float(), expected_gradient.float(), rtol=3e-3, atol=3e-1
-        )
+    for actual_gradient, expected_gradient in zip(actual_gradients, expected_gradients, strict=True):
+        torch.testing.assert_close(actual_gradient.float(), expected_gradient.float(), rtol=3e-3, atol=3e-1)
 
 
 def test_bound_gate_operator_registration():
@@ -383,9 +363,7 @@ def test_plain_gate_scan_resets_packed_boundaries_and_zeros_inactive_gradient(le
         scale=LOG2_E,
         cu_seqlens=offsets,
     )
-    torch.testing.assert_close(
-        actual_gradient[:, :active_tokens], expected_gradient, rtol=2e-5, atol=2e-5
-    )
+    torch.testing.assert_close(actual_gradient[:, :active_tokens], expected_gradient, rtol=2e-5, atol=2e-5)
     assert not actual_gradient[:, active_tokens:].any()
 
 

@@ -129,9 +129,7 @@ def test_raw_metadata_validated_without_device_execution(invalid: str) -> None:
         else:
             destinations = None
         with pytest.raises((ValueError, TypeError), match="checkpoint"):
-            _gdn_recurrent_fwd_paged_cuda(
-                *args, slots, None, None, 32**-0.5, False, pool, positions, destinations
-            )
+            _gdn_recurrent_fwd_paged_cuda(*args, slots, None, None, 32**-0.5, False, pool, positions, destinations)
 
 
 @pytest.mark.parametrize("batch_invariant", [False, True])
@@ -212,9 +210,7 @@ def test_checkpoints_match_prefix_stops_and_preserve_results(
 
 @pytest.mark.parametrize("batch_invariant", [False, True])
 @torch.no_grad()
-def test_dense_checkpoints_capture_fp32_before_pool_rounding(
-    cuda: None, batch_invariant: bool
-) -> None:
+def test_dense_checkpoints_capture_fp32_before_pool_rounding(cuda: None, batch_invariant: bool) -> None:
     tensors = make_gdn_test_inputs(
         128, batch=2, key_dim=32, value_dim=17, dtype=torch.float16, gate_pattern="near_zero"
     )[:5]
@@ -223,9 +219,7 @@ def test_dense_checkpoints_capture_fp32_before_pool_rounding(
     initial = cache.clone()
     saved = sentinel_state_checkpoints([64, 128], (2, 17, 32))
     options = {"batch_invariant": batch_invariant}
-    recurrent_gdn(
-        *tensors, cache, state_indices=slots, state_checkpoints=saved, kernel_options=options
-    )
+    recurrent_gdn(*tensors, cache, state_indices=slots, state_checkpoints=saved, kernel_options=options)
     expected = torch.full_like(saved.state_pool, CHECKPOINT_SENTINEL)
     for sequence, stop in enumerate((64, 128)):
         prefix_cache = initial.float()
@@ -243,9 +237,7 @@ def test_dense_checkpoints_capture_fp32_before_pool_rounding(
 
 @pytest.mark.parametrize("batch_invariant", [False, True])
 @torch.no_grad()
-def test_checkpoints_written_into_a_strided_bf16_pool_match_a_separate_pool(
-    cuda: None, batch_invariant: bool
-) -> None:
+def test_checkpoints_written_into_a_strided_bf16_pool_match_a_separate_pool(cuda: None, batch_invariant: bool) -> None:
     lengths = [129, 64, 200, 64]
     tensors = make_gdn_test_inputs(sum(lengths), key_dim=32, value_dim=17)[:5]
     cu_seqlens = cumulative_sequence_offsets(lengths)

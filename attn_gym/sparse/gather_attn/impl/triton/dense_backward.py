@@ -84,9 +84,7 @@ def _gather_attn_bwd_dq_dense(
     SPARSE_KV_STRIDES = offset_strides(SPARSE_KV_STRIDES, USE_INT64_OFFSETS)
     if not V_IS_K:
         SPARSE_V_STRIDES = offset_strides(SPARSE_V_STRIDES, USE_INT64_OFFSETS)
-    LSE_STRIDES = offset_strides(
-        (LSE_BATCH_STRIDE, LSE_HEAD_STRIDE, LSE_STRIDES[0]), USE_INT64_OFFSETS
-    )
+    LSE_STRIDES = offset_strides((LSE_BATCH_STRIDE, LSE_HEAD_STRIDE, LSE_STRIDES[0]), USE_INT64_OFFSETS)
     GRAD_SINK_PARTIALS_STRIDES = offset_strides(
         (
             GRAD_SINK_PARTIALS_BATCH_STRIDE,
@@ -121,15 +119,9 @@ def _gather_attn_bwd_dq_dense(
     dimension_mask = offsets_d < D
     matrix_mask = row_mask[:, None] & dimension_mask[None, :]
     row_offsets = (batch, heads[:, None], positions[:, None], offsets_d[None, :])
-    query = tl.load(
-        query_ptr + ptr_offset(row_offsets, QUERY_STRIDES), mask=matrix_mask, other=0.0
-    )
-    output = tl.load(
-        output_ptr + ptr_offset(row_offsets, QUERY_STRIDES), mask=matrix_mask, other=0.0
-    )
-    grad_output = tl.load(
-        grad_output_ptr + ptr_offset(row_offsets, QUERY_STRIDES), mask=matrix_mask, other=0.0
-    )
+    query = tl.load(query_ptr + ptr_offset(row_offsets, QUERY_STRIDES), mask=matrix_mask, other=0.0)
+    output = tl.load(output_ptr + ptr_offset(row_offsets, QUERY_STRIDES), mask=matrix_mask, other=0.0)
+    grad_output = tl.load(grad_output_ptr + ptr_offset(row_offsets, QUERY_STRIDES), mask=matrix_mask, other=0.0)
     statistic_offsets = ptr_offset((batch, heads, positions), LSE_STRIDES)
     lse = tl.load(lse_ptr + statistic_offsets, mask=row_mask, other=0.0)
     delta = tl.sum(grad_output.to(tl.float32) * output.to(tl.float32), axis=1)
@@ -155,9 +147,7 @@ def _gather_attn_bwd_dq_dense(
         local = start + offsets_n
         key_mask = (local <= span_hi)[:, None] & dimension_mask[None, :]
         key_offsets = (batch, kv_head, (candidate_start + local)[:, None], offsets_d[None, :])
-        keys = tl.load(
-            sparse_kv_ptr + ptr_offset(key_offsets, SPARSE_KV_STRIDES), mask=key_mask, other=0.0
-        )
+        keys = tl.load(sparse_kv_ptr + ptr_offset(key_offsets, SPARSE_KV_STRIDES), mask=key_mask, other=0.0)
         if V_IS_K:
             values = keys
         else:
@@ -171,9 +161,7 @@ def _gather_attn_bwd_dq_dense(
         probabilities = tl.where(selected, tl.math.exp2(scores - lse_log2[:, None]), 0.0)
         grad_probabilities = tl.dot(grad_output, tl.trans(values))
         # Mask unselected keys too: a NaN value or a nonfinite delta must not reach them.
-        grad_scores = tl.where(
-            selected, probabilities * (grad_probabilities - delta[:, None]), 0.0
-        )
+        grad_scores = tl.where(selected, probabilities * (grad_probabilities - delta[:, None]), 0.0)
         grad_query = tl.dot(grad_scores.to(keys.dtype), keys, grad_query)
 
     tl.store(
@@ -196,9 +184,7 @@ def _prune_dq_dense_configs(configs, args):
     return [
         config
         for config in configs
-        if (2 * config.kwargs["BLOCK_M"] + 2 * config.kwargs["BLOCK_N"] * config.num_stages)
-        * row_bytes
-        <= 224 * 1024
+        if (2 * config.kwargs["BLOCK_M"] + 2 * config.kwargs["BLOCK_N"] * config.num_stages) * row_bytes <= 224 * 1024
     ]
 
 
@@ -284,9 +270,7 @@ def _gather_attn_bwd_dsparse_kv_dense(
     SPARSE_KV_STRIDES = offset_strides(SPARSE_KV_STRIDES, USE_INT64_OFFSETS)
     if not V_IS_K:
         SPARSE_V_STRIDES = offset_strides(SPARSE_V_STRIDES, USE_INT64_OFFSETS)
-    LSE_STRIDES = offset_strides(
-        (LSE_BATCH_STRIDE, LSE_HEAD_STRIDE, LSE_STRIDES[0]), USE_INT64_OFFSETS
-    )
+    LSE_STRIDES = offset_strides((LSE_BATCH_STRIDE, LSE_HEAD_STRIDE, LSE_STRIDES[0]), USE_INT64_OFFSETS)
     GRAD_STRIDES = offset_strides(GRAD_STRIDES, USE_INT64_OFFSETS)
 
     tl.static_assert(KEY_TILE_SIZE % BLOCK_N == 0)
@@ -296,14 +280,10 @@ def _gather_attn_bwd_dsparse_kv_dense(
     kv_head = tl.program_id(1).to(S.dtype)
     batch = tl.program_id(2).to(S.dtype)
     if HAS_CU_SEQLENS:
-        document = _document_ids(cu_key_tiles_ptr, key_tile, num_documents, USE_INT64_OFFSETS).to(
-            S.dtype
-        )
+        document = _document_ids(cu_key_tiles_ptr, key_tile, num_documents, USE_INT64_OFFSETS).to(S.dtype)
         if document >= num_documents:
             return
-        local_start = (
-            key_tile - tl.load(cu_key_tiles_ptr + document)
-        ) * KEY_TILE_SIZE + subtile * BLOCK_N
+        local_start = (key_tile - tl.load(cu_key_tiles_ptr + document)) * KEY_TILE_SIZE + subtile * BLOCK_N
         candidate_start = tl.load(cu_seqlens_k_ptr + document)
         candidate_end = tl.load(cu_seqlens_k_ptr + document + 1)
     else:
@@ -322,15 +302,11 @@ def _gather_attn_bwd_dsparse_kv_dense(
     dimension_mask = offsets_d < D
     key_mask = (keys < candidate_end)[:, None] & dimension_mask[None, :]
     key_offsets = (batch, kv_head, keys[:, None], offsets_d[None, :])
-    sparse_keys = tl.load(
-        sparse_kv_ptr + ptr_offset(key_offsets, SPARSE_KV_STRIDES), mask=key_mask, other=0.0
-    )
+    sparse_keys = tl.load(sparse_kv_ptr + ptr_offset(key_offsets, SPARSE_KV_STRIDES), mask=key_mask, other=0.0)
     if V_IS_K:
         sparse_v = sparse_keys
     else:
-        sparse_v = tl.load(
-            sparse_v_ptr + ptr_offset(key_offsets, SPARSE_V_STRIDES), mask=key_mask, other=0.0
-        )
+        sparse_v = tl.load(sparse_v_ptr + ptr_offset(key_offsets, SPARSE_V_STRIDES), mask=key_mask, other=0.0)
 
     LOG2E: tl.constexpr = 1.4426950408889634
     GROUP: tl.constexpr = H // KV_HEADS
@@ -361,20 +337,14 @@ def _gather_attn_bwd_dsparse_kv_dense(
             lse = tl.load(lse_ptr + statistic_offsets, mask=row_mask, other=0.0)
             delta = tl.load(delta_ptr + statistic_offsets, mask=row_mask, other=0.0)
             mask_rows = masks_ptr + (batch.to(tl.int64) * S + positions) * MASK_WORDS
-            selected = selection_bits(
-                mask_rows, row_mask, local_start, MASK_WORDS, BLOCK_M, BLOCK_N
-            )
+            selected = selection_bits(mask_rows, row_mask, local_start, MASK_WORDS, BLOCK_M, BLOCK_N)
 
             scores = tl.dot(query, tl.trans(sparse_keys)) * (SCALE * LOG2E)
             probabilities = tl.where(selected, tl.math.exp2(scores - (lse * LOG2E)[:, None]), 0.0)
             grad_probabilities = tl.dot(grad_output, tl.trans(sparse_v))
             # Mask unselected keys too: a NaN value or a nonfinite delta must not reach them.
-            grad_scores = tl.where(
-                selected, probabilities * (grad_probabilities - delta[:, None]), 0.0
-            )
-            grad_value = tl.dot(
-                tl.trans(grad_output), probabilities.to(grad_output.dtype), grad_value
-            )
+            grad_scores = tl.where(selected, probabilities * (grad_probabilities - delta[:, None]), 0.0)
+            grad_value = tl.dot(tl.trans(grad_output), probabilities.to(grad_output.dtype), grad_value)
             grad_key = tl.dot(tl.trans(query), grad_scores.to(query.dtype), grad_key)
 
     store_mask = dimension_mask[:, None] & (keys < candidate_end)[None, :]
@@ -387,9 +357,7 @@ def _gather_attn_bwd_dsparse_kv_dense(
         tl.store(grad_v_ptr + store_offsets, grad_value, mask=store_mask)
 
 
-_dense_kv_static_key = tuning_key(
-    "query_ptr", "H", "KV_HEADS", "V_IS_K", "D", "TILE_QUERIES", "HAS_CU_SEQLENS"
-)
+_dense_kv_static_key = tuning_key("query_ptr", "H", "KV_HEADS", "V_IS_K", "D", "TILE_QUERIES", "HAS_CU_SEQLENS")
 
 
 def _dense_kv_tuning_key(args):

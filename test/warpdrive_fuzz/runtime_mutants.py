@@ -249,9 +249,7 @@ def view_endpoint_stage(mp):
         return moved
 
     mp.setattr(Handle, "data", property(lambda self: data(at_endpoint(self))))
-    mp.setattr(
-        Handle, "view", lambda self, *args, **kwargs: view(at_endpoint(self), *args, **kwargs)
-    )
+    mp.setattr(Handle, "view", lambda self, *args, **kwargs: view(at_endpoint(self), *args, **kwargs))
 
 
 def shared_instance_static(mp):
@@ -261,10 +259,7 @@ def shared_instance_static(mp):
 
     def _role_args(self, unit, instance, ctx, trace):
         args = orig(self, unit, instance, ctx, trace)
-        return [
-            unit[0].index if ann is kernel.Instance else a
-            for (_, ann), a in zip(unit[0].params, args)
-        ]
+        return [unit[0].index if ann is kernel.Instance else a for (_, ann), a in zip(unit[0].params, args)]
 
     mp.setattr(kernel.WarpSpecialized, "_role_args", _role_args)
 

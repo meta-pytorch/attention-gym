@@ -81,9 +81,7 @@ def uncut_reference(cu, heads, b_t, *, num_ctas=0, routes=None, seeds=None):
     n_batch = len(cu) - 1
     if n_batch <= CAPACITY:
         kept = [
-            b
-            for b in range(n_batch)
-            if cu[b + 1] > cu[b] or (routes is not None and routes[b] > 0 and seeds[b] == 0)
+            b for b in range(n_batch) if cu[b + 1] > cu[b] or (routes is not None and routes[b] > 0 and seeds[b] == 0)
         ]
     else:
         kept = list(range(n_batch))
@@ -189,9 +187,7 @@ def test_staged_table_orders_split_rows():
     count = torch.tensor([n], dtype=torch.int32, device="cuda")
     items = table(n + 5)
     sched = torch.full((2,), SENTINEL, dtype=torch.int32, device="cuda")
-    wt().build_work_table(
-        cu_of([1]), items, count, n_heads_out=1, b_t=64, staging=staging, scheduler=sched
-    )
+    wt().build_work_table(cu_of([1]), items, count, n_heads_out=1, b_t=64, staging=staging, scheduler=sched)
     assert count.item() == n
     assert items[:n].tolist() == staged_reference(staging, n)
     assert sched.tolist() == [0, 0]
@@ -268,9 +264,7 @@ def run_split(gate, cu, b_t, *, use_int64_offsets=False, checked=False):
     ideal = w.compute_ideal_chunks(tokens, heads, num_sms(), b_t)
     rows = w.max_work_items(tokens, batch, heads, ideal, b_t, num_sms())
     staging = table(rows)
-    scratch = torch.full(
-        (w.chunk_scratch_rows(tokens, batch, b_t), heads), float("nan"), device="cuda"
-    )
+    scratch = torch.full((w.chunk_scratch_rows(tokens, batch, b_t), heads), float("nan"), device="cuda")
     count = torch.full((1,), SENTINEL, dtype=torch.int32, device="cuda")
     facts = w.build_split_table(
         gate,
@@ -313,10 +307,7 @@ def check_split_contract(staging, count, scratch, gate, cu, b_t, facts):
     for r in rows:
         by_tile.setdefault((r[0], r[1]), []).append(r)
     expect_tiles = {
-        (b, h)
-        for b in range(len(cu_list) - 1)
-        for h in range(gate.shape[1])
-        if cu_list[b + 1] > cu_list[b]
+        (b, h) for b in range(len(cu_list) - 1) for h in range(gate.shape[1]) if cu_list[b + 1] > cu_list[b]
     }
     assert set(by_tile) == expect_tiles
     for (b, h), items in by_tile.items():
@@ -342,9 +333,7 @@ def check_split_contract(staging, count, scratch, gate, cu, b_t, facts):
         for c in range(math.ceil((cu_list[b + 1] - cu_list[b]) / b_t)):
             mask = written[base + c]
             if mask.any():
-                torch.testing.assert_close(
-                    scratch[base + c][mask].double(), values[b, c][mask], atol=1e-4, rtol=1e-5
-                )
+                torch.testing.assert_close(scratch[base + c][mask].double(), values[b, c][mask], atol=1e-4, rtol=1e-5)
     return len(by_tile) < n  # whether anything was cut
 
 
@@ -420,18 +409,14 @@ def test_split_int64_extents_agree():
 def test_checked_split_table_agrees(channels, b_t):
     """The index-checked build of the plan, scan and walk emits the unchecked rows and chunk
     values, and orders them into the same table."""
-    gate, cu = split_case(
-        [20000, 0, 9000, 65], 4, channels, torch.float32, 0.3 if channels else 0.05
-    )
+    gate, cu = split_case([20000, 0, 9000, 65], 4, channels, torch.float32, 0.3 if channels else 0.05)
     plain, checked = run_split(gate, cu, b_t), run_split(gate, cu, b_t, checked=True)
     n = plain[1].item()
     assert checked[1].item() == n > 3 * 4  # more rows than nonempty tiles: something was cut
     assert sorted(checked[0][:n].tolist()) == sorted(plain[0][:n].tolist())
     assert torch.equal(checked[2].view(torch.int32), plain[2].view(torch.int32))
     items = table(checked[0].shape[0])
-    wt().build_work_table(
-        cu, items, checked[1], n_heads_out=4, b_t=b_t, staging=checked[0], checked=True
-    )
+    wt().build_work_table(cu, items, checked[1], n_heads_out=4, b_t=b_t, staging=checked[0], checked=True)
     assert items[:n].tolist() == staged_reference(checked[0], n)
 
 

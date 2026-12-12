@@ -29,19 +29,13 @@ def _paged_source(
     """
     pages_per_sequence = max(-(-length // page_size) for length in seqlens) + 1
     num_pages = len(seqlens) * pages_per_sequence + 3
-    block_table = torch.randperm(num_pages, generator=generator)[
-        : len(seqlens) * pages_per_sequence
-    ]
+    block_table = torch.randperm(num_pages, generator=generator)[: len(seqlens) * pages_per_sequence]
     width = head_dim if latent_values else head_dim + head_dim_v
     # Views exercise non-contiguous outer strides; latent values also alias the key prefix.
-    cache = torch.randn(num_pages, page_size, kv_heads, width, generator=generator).to(
-        device, dtype
-    )
+    cache = torch.randn(num_pages, page_size, kv_heads, width, generator=generator).to(device, dtype)
     key_cache = cache[..., :head_dim]
     value_cache = cache[..., :head_dim_v] if latent_values else cache[..., head_dim:]
-    return PagedKV(
-        key_cache, value_cache, block_table.view(len(seqlens), -1).to(device, torch.int32)
-    )
+    return PagedKV(key_cache, value_cache, block_table.view(len(seqlens), -1).to(device, torch.int32))
 
 
 def paged_decode_op_args(inputs: dict[str, Any]) -> tuple[torch.Tensor | float | int | None, ...]:
@@ -57,11 +51,7 @@ def paged_decode_op_args(inputs: dict[str, Any]) -> tuple[torch.Tensor | float |
         inputs["cu_seqlens_q"],
         inputs["seqused_k"],
         inputs["topk_length"],
-        *(
-            (None, None, None)
-            if window is None
-            else (window.key_cache, window.value_cache, window.block_table)
-        ),
+        *((None, None, None) if window is None else (window.key_cache, window.value_cache, window.block_table)),
         inputs["attention_sink"],
         inputs["index_block_size"],
         inputs["window_size"],
@@ -132,11 +122,7 @@ def make_paged_sparse_decode_inputs(
                 visible = window_start // index_block_size
             count = min(max(visible, 0), topk)
             chosen = torch.randperm(max(visible, 1), generator=generator)[:count].to(torch.int32)
-            columns = (
-                torch.arange(count)
-                if topk_length
-                else torch.randperm(topk, generator=generator)[:count]
-            )
+            columns = torch.arange(count) if topk_length else torch.randperm(topk, generator=generator)[:count]
             indices[row, columns] = chosen
             lengths[row] = count
             row += 1
@@ -151,7 +137,5 @@ def make_paged_sparse_decode_inputs(
         "index_block_size": index_block_size,
         "window_size": window_size,
         "window_kv": window_kv,
-        "attention_sink": (
-            (torch.randn(heads, generator=generator) * 2).to(device) if attention_sink else None
-        ),
+        "attention_sink": ((torch.randn(heads, generator=generator) * 2).to(device) if attention_sink else None),
     }

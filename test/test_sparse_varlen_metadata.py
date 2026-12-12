@@ -51,9 +51,7 @@ def _indices(batch, tokens, slots, dtype, layout="contiguous", device="cuda"):
         "packed-single-doc-sparse-only",
     ],
 )
-def test_fa4_indices_match_local_index_contract(
-    dtype, batch, slots, candidates, q_offsets, k_offsets, layout, window
-):
+def test_fa4_indices_match_local_index_contract(dtype, batch, slots, candidates, q_offsets, k_offsets, layout, window):
     tokens = 19
     indices = _indices(batch, tokens, slots, dtype, layout, _cuda())
     cu_q = None if q_offsets is None else torch.tensor(q_offsets, device="cuda", dtype=torch.int32)
@@ -84,9 +82,7 @@ def test_candidate_bounds_match_document_intervals(causal, ratio):
         expected = torch.full((tokens, 2), k_offsets[-1], dtype=torch.int32)
         for qs, qe, ks, ke in zip(q_offsets, q_offsets[1:], k_offsets, k_offsets[1:]):
             for query in range(qs, qe):
-                expected[query] = torch.tensor(
-                    [ks, min(ke, ks + (query - qs + 1) // ratio) if causal else ke]
-                )
+                expected[query] = torch.tensor([ks, min(ke, ks + (query - qs + 1) // ratio) if causal else ke])
         actual = prepare_candidate_bounds(cu_q, cu_k, tokens, causal, ratio)
         assert actual.is_contiguous()
         torch.testing.assert_close(actual.cpu(), expected)

@@ -61,9 +61,7 @@ def generate_jetspec_tree_causal_mask_mod(
         tree_visible = (kv_idx >= prefix_length) & (kv_idx < tree_stop)
         return (kv_idx < prefix_length) | (tree_visible & ancestor_matrix[q_idx, tree_idx])
 
-    jetspec_tree_causal_mask_mod.__name__ = (
-        f"jetspec_tree_causal_mask_p{prefix_length}_n{num_tree_nodes}"
-    )
+    jetspec_tree_causal_mask_mod.__name__ = f"jetspec_tree_causal_mask_p{prefix_length}_n{num_tree_nodes}"
     return jetspec_tree_causal_mask_mod
 
 
@@ -95,14 +93,10 @@ def generate_jetspec_training_mask_mod(
         kv_block_idx = kv_idx - prefix_length
         kv_block = kv_block_idx // block_size
         kv_block_offset = kv_block_idx % block_size
-        same_block_causal = (
-            (kv_idx >= prefix_length) & (q_block == kv_block) & (kv_block_offset <= q_block_offset)
-        )
+        same_block_causal = (kv_idx >= prefix_length) & (q_block == kv_block) & (kv_block_offset <= q_block_offset)
         return (kv_idx < prefix_length) | same_block_causal
 
-    jetspec_training_mask_mod.__name__ = (
-        f"jetspec_training_mask_p{prefix_length}_block{block_size}"
-    )
+    jetspec_training_mask_mod.__name__ = f"jetspec_training_mask_p{prefix_length}_block{block_size}"
     return jetspec_training_mask_mod
 
 

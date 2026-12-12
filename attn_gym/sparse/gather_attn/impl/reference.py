@@ -54,9 +54,7 @@ def gather_attn(
         starts = cu_seqlens[documents]
         local_valid = local_valid & (local_indices >= starts[None, :, None])
         sparse_starts = cu_seqlens_k[documents][None, :, None]
-        sparse_ends = cu_seqlens_k[(documents + 1).clamp(max=cu_seqlens_k.shape[0] - 1)][
-            None, :, None
-        ]
+        sparse_ends = cu_seqlens_k[(documents + 1).clamp(max=cu_seqlens_k.shape[0] - 1)][None, :, None]
         sparse_valid = (kv_indices >= 0) & (kv_indices < sparse_ends - sparse_starts)
         sparse_indices = torch.where(sparse_valid, kv_indices, 0) + sparse_starts + offset
     sparse_indices = torch.where(sparse_valid, sparse_indices, 0)
@@ -89,9 +87,7 @@ def gather_attn(
     if query_rope is not None:
         rope_slots = gather_slots(local_rope, sparse_rope)
         logits = logits + torch.matmul(grouped_q(query_rope), rope_slots.transpose(-2, -1))
-    logits = (
-        (logits * scale).permute(0, 1, 3, 2, 4).reshape(batch, heads, tokens, indices.shape[-1])
-    )
+    logits = (logits * scale).permute(0, 1, 3, 2, 4).reshape(batch, heads, tokens, indices.shape[-1])
     logits = logits.masked_fill(~valid.squeeze(-1), float("-inf"))
     probabilities, lse = _softmax_with_sink(logits, attention_sink)
     grouped_probabilities = (

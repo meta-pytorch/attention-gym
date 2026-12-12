@@ -46,9 +46,7 @@ def _validate_inputs(q_latent: torch.Tensor, q_rope: torch.Tensor) -> None:
             f"got {q_latent.shape[-1]} and {q_rope.shape[-1]}."
         )
     if q_latent.shape[1] > 128:
-        raise ValueError(
-            f"CuTe paged MLA decode supports at most 128 query heads, got {q_latent.shape[1]}."
-        )
+        raise ValueError(f"CuTe paged MLA decode supports at most 128 query heads, got {q_latent.shape[1]}.")
 
 
 def _fa4_forward(*_static_args: Any) -> Any:
@@ -141,9 +139,7 @@ class PagedMLADecodeFA4:
             if len(alive) <= 3 and repeats >= 16:
                 break
             if len(alive) > 3:
-                alive = sorted(
-                    set(sorted(alive, key=medians.__getitem__)[: (len(alive) + 1) // 2]) | {0}
-                )
+                alive = sorted(set(sorted(alive, key=medians.__getitem__)[: (len(alive) + 1) // 2]) | {0})
             # Closer races need more samples; discard the previous round's.
             repeats *= 2
             samples = [[] for _ in graphs]
@@ -190,9 +186,7 @@ class PagedMLADecodeFA4:
         # Split-KV allocates FP32 partial outputs of splits * tokens * heads * 512 * 4 bytes.
         # Skip split counts over 1 GiB for the bucket's largest token count, so one candidate
         # cannot OOM the sweep; every benchmarked winner used under 40 MiB.
-        max_tokens = (1 << (args.cu_seqlens_q.shape[0] - 2).bit_length()) * (
-            1 << (args.max_seqlen_q - 1).bit_length()
-        )
+        max_tokens = (1 << (args.cu_seqlens_q.shape[0] - 2).bit_length()) * (1 << (args.max_seqlen_q - 1).bit_length())
         candidates: list[Any] = [
             "auto",
             MlaFwdConfig("2cta", 128, 128, q_stage, 1, True, True, False),
@@ -225,9 +219,7 @@ class PagedMLADecodeFA4:
         return (config,)
 
     @staticmethod
-    def launch(
-        flash_attn_fwd: Any, config: Any, args: Args
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+    def launch(flash_attn_fwd: Any, config: Any, args: Args) -> tuple[torch.Tensor, torch.Tensor | None]:
         out, lse, *_ = flash_attn_fwd(
             args.q_rope,
             args.rope_cache.unsqueeze(2),

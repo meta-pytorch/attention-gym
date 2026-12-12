@@ -12,9 +12,7 @@ def test_tanh_approx():
     torch.compiler.reset()
     softcap_mod = generate_tanh_softcap(30, approx=False)
     softcap_mod_approx = generate_tanh_softcap(30, approx=True)
-    make_tensor = partial(
-        torch.randn, 1, 1, 128, 64, dtype=torch.float16, device="cuda", requires_grad=True
-    )
+    make_tensor = partial(torch.randn, 1, 1, 128, 64, dtype=torch.float16, device="cuda", requires_grad=True)
 
     query, key, value = make_tensor(), make_tensor(), make_tensor()
 

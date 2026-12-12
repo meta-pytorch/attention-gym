@@ -180,13 +180,9 @@ def test_kda_wd_delta_residual_keeps_fp32_precision(dtype: torch.dtype) -> None:
     inputs = (q, k, value, gate, beta)
     output = chunk_kda(*inputs, scale=1.0, kernel_options={**_WARPDRIVE, "autotune": False})[0]
     cu_seqlens = torch.tensor([0, tokens], device="cuda", dtype=torch.int32)
-    dq, _, _, _, dbeta = chunk_warpdrive_packed_local_bwd_op(
-        *inputs, d_output, cu_seqlens, False, 1.0, *PRECISION
-    )
+    dq, _, _, _, dbeta = chunk_warpdrive_packed_local_bwd_op(*inputs, d_output, cu_seqlens, False, 1.0, *PRECISION)
 
-    leaves = clone_kda_inputs(
-        tuple(tensor.requires_grad_() for tensor in inputs), dtype=torch.float64
-    )
+    leaves = clone_kda_inputs(tuple(tensor.requires_grad_() for tensor in inputs), dtype=torch.float64)
     expected_output = kda_reference(*leaves, scale=1.0, output_final_state=False)[0]
     expected_dq, expected_dbeta = torch.autograd.grad(
         expected_output, (leaves[0], leaves[4]), d_output.to(torch.float64)
@@ -200,9 +196,7 @@ def test_kda_wd_delta_residual_keeps_fp32_precision(dtype: torch.dtype) -> None:
 
 @pytest.mark.parametrize("dtype", (torch.bfloat16, torch.float16))
 @pytest.mark.parametrize("beta_value", (0.0, 1e-12, 1e-10, 1e-8))
-def test_kda_wd_backward_preserves_small_beta_gradient(
-    dtype: torch.dtype, beta_value: float
-) -> None:
+def test_kda_wd_backward_preserves_small_beta_gradient(dtype: torch.dtype, beta_value: float) -> None:
     """dBeta must stay defined at a zero or tiny write gate (no division by beta)."""
     shape = (1, 2, 1, 128)
     q = torch.zeros(shape, device="cuda", dtype=dtype)

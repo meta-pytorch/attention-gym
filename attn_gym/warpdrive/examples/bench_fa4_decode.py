@@ -117,18 +117,10 @@ def main():
     parser.add_argument("--reps", type=int, default=200)
     parser.add_argument("--rounds", type=int, default=7, help="interleaved A/B rounds")
     parser.add_argument("--shapes", type=int, nargs="*", help="indices into SHAPES")
-    parser.add_argument(
-        "--output", type=Path, help="save provenance and replay samples (or profiling launches)"
-    )
-    parser.add_argument(
-        "--profile", action="store_true", help="warm, then profile matched calls per variant"
-    )
-    parser.add_argument(
-        "--profile-reps", type=int, default=1, help="alternating FA4/port pairs under NCU"
-    )
-    parser.add_argument(
-        "--shared-kv", action="store_true", help="run the port with one shared K/V ring"
-    )
+    parser.add_argument("--output", type=Path, help="save provenance and replay samples (or profiling launches)")
+    parser.add_argument("--profile", action="store_true", help="warm, then profile matched calls per variant")
+    parser.add_argument("--profile-reps", type=int, default=1, help="alternating FA4/port pairs under NCU")
+    parser.add_argument("--shared-kv", action="store_true", help="run the port with one shared K/V ring")
     args = parser.parse_args()
     if args.reps < 1 or args.rounds < 1 or args.rounds % 2 == 0:
         parser.error("--reps must be positive and --rounds must be positive and odd")
@@ -168,9 +160,7 @@ def main():
         o, lse = decode_partials(q, k, v, splits, seqused_k=used, **port)
         out, _ = fa4_decode(q, k, v, splits, seqused_k=used, **port)
         counts = table.tolist() if table is not None else [splits] * b
-        owned = torch.tensor(
-            [[i < counts[j] for j in range(b)] for i in range(splits)], device="cuda"
-        )
+        owned = torch.tensor([[i < counts[j] for j in range(b)] for i in range(splits)], device="cuda")
         o_fa4, lse_fa4 = cap["o"], cap["lse"][:, :, 0]  # captured transposed: (ns, b, 1, h)
         lse = lse[..., 0]
         do = (o - o_fa4)[owned].abs().max().item()
@@ -241,14 +231,11 @@ def main():
             graph_us, kernels_us = replay_timed(captured.graph, args.reps, warmup=10)
             rounds[variant].append({"graph_us": graph_us, "kernels_us": kernels_us})
         dec_fa4, dec_port = (
-            statistics.median(
-                statistics.median(decode_kernel(r["kernels_us"], needle)) for r in rounds[name]
-            )
+            statistics.median(statistics.median(decode_kernel(r["kernels_us"], needle)) for r in rounds[name])
             for name, needle in (("fa4", "attn_kernel"), ("port", "warpdrive"))
         )
         graph_fa4, graph_port = (
-            statistics.median(statistics.median(r["graph_us"]) for r in rounds[name])
-            for name in ("fa4", "port")
+            statistics.median(statistics.median(r["graph_us"]) for r in rounds[name]) for name in ("fa4", "port")
         )
         results.append(
             {

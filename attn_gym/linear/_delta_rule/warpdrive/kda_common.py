@@ -118,9 +118,7 @@ def opaque_i32(value):
 
 @cute.jit
 def lds_f32(addr):
-    return inline_ptx(
-        "ld.shared.f32 $0, [$1];", write_only_types=[Float32], read_only_args=[Int32(addr)]
-    )
+    return inline_ptx("ld.shared.f32 $0, [$1];", write_only_types=[Float32], read_only_args=[Int32(addr)])
 
 
 @cute.jit
@@ -199,9 +197,7 @@ def shift_words(words, shift, count: cutlass.Constexpr[int]):
 @cute.jit
 def funnel_half(low, high):
     """The 32-bit word that starts half way into ``low`` (``(high:low) >> 16``)."""
-    return inline_ptx(
-        "shf.r.clamp.b32 $0, $1, $2, 16;", write_only_types=[Int32], read_only_args=[low, high]
-    )
+    return inline_ptx("shf.r.clamp.b32 $0, $1, $2, 16;", write_only_types=[Int32], read_only_args=[low, high])
 
 
 @cute.jit
@@ -210,10 +206,7 @@ def realign_words(words, misalignment, count: cutlass.Constexpr[int]):
     two below 16) bytes into ``words``; needs ``count + 4`` words."""
     shifted = shift_words(words, misalignment >> 2, count + 1)
     half = ((misalignment >> 1) & 1) != 0
-    return [
-        cutlass.select_(half, funnel_half(shifted[j], shifted[j + 1]), shifted[j])
-        for j in range(count)
-    ]
+    return [cutlass.select_(half, funnel_half(shifted[j], shifted[j + 1]), shifted[j]) for j in range(count)]
 
 
 @cute.jit
@@ -310,10 +303,7 @@ def store_state_32(tile, vals, align: cutlass.Constexpr[int] = 16):
                 st_global_v(addr + g * 16, [as_i32(vals[g * 4 + t]) for t in range(4)], Int32)
         else:
             for g in cutlass.range_constexpr(4):
-                words = [
-                    fp32_to_fp16(vals[g * 8 + 2 * t], vals[g * 8 + 2 * t + 1], dtype=dtype)
-                    for t in range(4)
-                ]
+                words = [fp32_to_fp16(vals[g * 8 + 2 * t], vals[g * 8 + 2 * t + 1], dtype=dtype) for t in range(4)]
                 st_global_v(addr + g * 16, words, Int32)
 
 
@@ -347,9 +337,7 @@ def next_tile(sched, skip_fence=None):
 
 
 @cute.jit
-def raw_beta_wait(
-    raw, beta, n, stages: cutlass.Constexpr[int], fence: cutlass.Constexpr[bool] = True
-):
+def raw_beta_wait(raw, beta, n, stages: cutlass.Constexpr[int], fence: cutlass.Constexpr[bool] = True):
     """Waits on chunk ``n``'s stages of two ``stages``-deep rings that a compute group consumes
     once per chunk, in order, driven by one shared counter through the end accessors, then
     ``tcgen05.fence::after_thread_sync`` as after a managed wait in a TMEM role (``fence`` as
@@ -384,9 +372,7 @@ def ldg_l2_f32(addr, dtype: cutlass.Constexpr):
     ``.cg`` (cached in L2 only): a per-chunk scalar load that allocated L1 lines next to the
     TMA ring made the KDA summary bimodal (6-18% slower) depending on the sequence offsets."""
     if cutlass.const_expr(dtype is Float32):
-        return inline_ptx(
-            "ld.global.cg.f32 $0, [$1];", write_only_types=[Float32], read_only_args=[Int64(addr)]
-        )
+        return inline_ptx("ld.global.cg.f32 $0, [$1];", write_only_types=[Float32], read_only_args=[Int64(addr)])
     if cutlass.const_expr(dtype is cutlass.BFloat16):
         return inline_ptx(
             "{ .reg .b16 h; ld.global.cg.b16 h, [$1]; mov.b32 $0, {0, h}; }",
@@ -481,9 +467,7 @@ def load_gate_prefix(
 
 
 @cute.jit
-def store_gate_prefix(
-    s_ex, g, lane, segment, seg_base, col, prefix_offsets, d_k: cutlass.Constexpr[int]
-):
+def store_gate_prefix(s_ex, g, lane, segment, seg_base, col, prefix_offsets, d_k: cutlass.Constexpr[int]):
     channel_rows = d_k // 4
     store_rows = B_T * channel_rows // 32
     store_row_base = (lane // channel_rows) * store_rows
@@ -671,10 +655,7 @@ def operand_dtypes(io: str, intra_chunk_dtypes: str) -> OperandDtypes:
     if io == "fp16" and intra_chunk_dtypes == FP16_INTRA_CHUNK_DTYPES:
         return FP16_OPERAND_DTYPES
     if intra_chunk_dtypes not in INTRA_CHUNK_DTYPES:
-        raise ValueError(
-            f"intra_chunk_dtypes must be one of {tuple(INTRA_CHUNK_DTYPES)}, "
-            f"got {intra_chunk_dtypes!r}"
-        )
+        raise ValueError(f"intra_chunk_dtypes must be one of {tuple(INTRA_CHUNK_DTYPES)}, got {intra_chunk_dtypes!r}")
     if io == "fp16":
         return FP16_OPERAND_DTYPES
     return INTRA_CHUNK_DTYPES[intra_chunk_dtypes]
@@ -738,9 +719,7 @@ def store_tf32_k_major(base, acc, lane, transpose: cutlass.Constexpr[bool] = Fal
         if cutlass.const_expr(transpose):
             for j in cutlass.range_constexpr(2):
                 addr = base + 4 * cute.crd2idx((k + j, n), tf32_k_major_tile())
-                inline_ptx(
-                    "st.shared.b32 [$0], $1;", read_only_args=[addr, tf32_round(acc[2 * p + j])]
-                )
+                inline_ptx("st.shared.b32 [$0], $1;", read_only_args=[addr, tf32_round(acc[2 * p + j])])
         else:
             addr = base + 4 * cute.crd2idx((n, k), tf32_k_major_tile())
             sts_v2_b32(addr, tf32_round(acc[2 * p]), tf32_round(acc[2 * p + 1]))
@@ -876,16 +855,12 @@ def tf32_offset(row, dim, d_k: cutlass.Constexpr[int], umma: cutlass.Constexpr[b
 
 
 @cute.jit
-def sts_tf32x8(
-    base, row, dim, values, d_k: cutlass.Constexpr[int], umma: cutlass.Constexpr = False
-):
+def sts_tf32x8(base, row, dim, values, d_k: cutlass.Constexpr[int], umma: cutlass.Constexpr = False):
     """Round eight fp32 ``values`` of row ``row``, columns ``[dim, dim + 8)``, to tf32
     (``tf32_round``) and store them into the tile at ``base``."""
     words = [tf32_round(v) for v in values]
     for half in cutlass.range_constexpr(2):
-        st_shared_v4(
-            base + tf32_offset(row, dim + 4 * half, d_k, umma), words[4 * half : 4 * half + 4]
-        )
+        st_shared_v4(base + tf32_offset(row, dim + 4 * half, d_k, umma), words[4 * half : 4 * half + 4])
 
 
 def _tf32_period(umma: bool) -> tuple[int, int]:
@@ -910,9 +885,7 @@ def tf32_fragment_offsets(lane, d_k: int, *, b_operand: bool, umma: bool = False
 
 
 @cute.jit
-def mma_tf32_16x16(
-    acc, s_a, s_b, a_offs, b_offs, d_k: cutlass.Constexpr[int], umma: cutlass.Constexpr = False
-):
+def mma_tf32_16x16(acc, s_a, s_b, a_offs, b_offs, d_k: cutlass.Constexpr[int], umma: cutlass.Constexpr = False):
     """``acc[16, 16] += A B^T`` over ``d_k`` columns of two tf32 decay tiles (A rows at ``s_a``,
     B rows at ``s_b``), in the m16n8k16 accumulator layout."""
     period, box = _tf32_period(umma)
@@ -963,12 +936,8 @@ def decay_fragment_offsets(lane, d_k: cutlass.Constexpr[int], tf32: cutlass.Cons
         ki_col = 8 if (lane // 8) % 2 else 0
         a_row = lane % 8 + (8 if (lane // 8) % 2 else 0)
         a_col = 8 if (lane // 8) // 2 else 0
-        kinv_offs = [
-            opaque_i32(ki_row * 64 + swizzle_xor_128b(ki_row, i * 16 + ki_col)) for i in range(4)
-        ]
-        a_offs = [
-            opaque_i32(swizzle_xor_128b(a_row, a_row * 64 + i * 16 + a_col)) for i in range(4)
-        ]
+        kinv_offs = [opaque_i32(ki_row * 64 + swizzle_xor_128b(ki_row, i * 16 + ki_col)) for i in range(4)]
+        a_offs = [opaque_i32(swizzle_xor_128b(a_row, a_row * 64 + i * 16 + a_col)) for i in range(4)]
     return a_offs, kinv_offs
 
 

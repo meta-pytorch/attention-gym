@@ -75,9 +75,7 @@ def chunk_delta_rule_bwd_warpdrive_packed(
             raise TypeError("q, k, value, gate, and d_output require a TMA-compatible inner mode")
         if not tensor_supports_contiguous_dim(beta, alignment_bytes=4):
             raise TypeError("beta requires a contiguous, element-aligned inner mode")
-        if q.dtype not in _SUPPORTED_IO_DTYPES or any(
-            tensor.dtype != q.dtype for tensor in (k, value, d_output)
-        ):
+        if q.dtype not in _SUPPORTED_IO_DTYPES or any(tensor.dtype != q.dtype for tensor in (k, value, d_output)):
             raise TypeError("q, k, value, and d_output must share dtype float16 or bfloat16")
         if gate.dtype != torch.float32 or beta.dtype != torch.float32:
             raise TypeError("gate and beta must be float32")

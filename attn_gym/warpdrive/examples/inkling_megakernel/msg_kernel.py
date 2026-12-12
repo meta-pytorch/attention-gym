@@ -236,9 +236,7 @@ class InklingMsgKernel(MatrixRowsKernel):
         self.begin_roles(work=bound, layouts=self.matrix_layouts())
         # Materialize the argument tensors in converged code: a first use inside one role's
         # branch would not dominate the other roles' uses.
-        block, partial, queries, messages, mhalf = (
-            cute.make_tensor(t.iterator, t.layout) for t in tensors
-        )
+        block, partial, queries, messages, mhalf = (cute.make_tensor(t.iterator, t.layout) for t in tensors)
         params = MsgParams(
             **self.matrix_params(tma, gtensor),
             block=block,

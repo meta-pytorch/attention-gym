@@ -50,9 +50,7 @@ def _kernel_full(prof_buf: cute.Tensor, max_events: cutlass.Int32):
                 event_stop(prof_buf, bidx, Int32(i), start, Int32(1), Int32(1), max_events)
             else:
                 payload = (Int32(i) - 4) * Int32(1000) + bidx
-                event_stop(
-                    prof_buf, bidx, Int32(i), start, Int32(2), Int32(1), max_events, payload
-                )
+                event_stop(prof_buf, bidx, Int32(i), start, Int32(2), Int32(1), max_events, payload)
 
 
 @cute.jit()
@@ -83,9 +81,7 @@ def test_full_record_roundtrip(tmp_path):
         else:
             assert (r.name, r.payload) == ("item", (r.slot - 4) * 1000 + r.cta[0])
     slices = read_slices(trace_path)
-    assert {(s.process, s.track) for s in slices} == {
-        (f"Block {block}", "warp 1") for block in range(NUM_BLOCKS)
-    }
+    assert {(s.process, s.track) for s in slices} == {(f"Block {block}", "warp 1") for block in range(NUM_BLOCKS)}
     assert sorted(s.args["payload"] for s in slices if "payload" in s.args) == sorted(
         r.payload for r in ranges if r.payload is not None
     )
@@ -106,9 +102,7 @@ def _kernel_compact_gmem(prof_buf: cute.Tensor, max_events: cutlass.Int32):
 
 @cute.jit()
 def _launch_compact_gmem(prof_buf, max_events):
-    _kernel_compact_gmem(prof_buf, max_events).launch(
-        grid=(NUM_BLOCKS, 1, 1), block=(THREADS, 1, 1)
-    )
+    _kernel_compact_gmem(prof_buf, max_events).launch(grid=(NUM_BLOCKS, 1, 1), block=(THREADS, 1, 1))
 
 
 def test_expected_event_count_validation_rejects_missing_events():
@@ -123,9 +117,7 @@ def test_expected_event_count_validation_rejects_missing_events():
             expected_events_per_unit=NUM_ITERS + 1,
         ) as session,
     ):
-        _launch_compact_gmem(
-            from_dlpack(session.prof.tensor), Int32(session.prof.max_events_per_unit)
-        )
+        _launch_compact_gmem(from_dlpack(session.prof.tensor), Int32(session.prof.max_events_per_unit))
 
 
 # Compact 1xi64 smem mode (the cheap-hot-path variant)
@@ -157,9 +149,7 @@ def _kernel_compact_smem(prof_gmem: cute.Tensor, max_events: cutlass.Int32):
 
 @cute.jit()
 def _launch_compact_smem(prof_gmem, max_events):
-    _kernel_compact_smem(prof_gmem, max_events).launch(
-        grid=(NUM_BLOCKS, 1, 1), block=(THREADS, 1, 1)
-    )
+    _kernel_compact_smem(prof_gmem, max_events).launch(grid=(NUM_BLOCKS, 1, 1), block=(THREADS, 1, 1))
 
 
 @pytest.mark.parametrize(
@@ -213,9 +203,7 @@ def _launch_compact_slots(prof_buf, max_events):
 
 
 def test_compact_out_of_range_slots_are_dropped():
-    with profile_session(
-        max_events_per_unit=2, num_units=2, tag_names=["t"], compact=True
-    ) as session:
+    with profile_session(max_events_per_unit=2, num_units=2, tag_names=["t"], compact=True) as session:
         _launch_compact_slots(from_dlpack(session.prof.tensor), Int32(2))
     # Block 0 records slot 0 of unit 1 twice; block 1's slots -1 and 2 of unit 0 are dropped.
     assert [(r.cta, r.slot) for r in session.ranges] == [((1,), 0)]
@@ -254,9 +242,7 @@ def _launch_compact_smem_slot(prof_gmem, out):
 
 def test_compact_smem_slot_past_the_slice_is_dropped():
     out = torch.zeros(1, dtype=torch.int64, device="cuda")
-    with profile_session(
-        max_events_per_unit=1, num_units=1, tag_names=["t"], compact=True
-    ) as session:
+    with profile_session(max_events_per_unit=1, num_units=1, tag_names=["t"], compact=True) as session:
         _launch_compact_smem_slot(from_dlpack(session.prof.tensor), from_dlpack(out))
     assert session.ranges == []
     assert out.item() == SENTINEL

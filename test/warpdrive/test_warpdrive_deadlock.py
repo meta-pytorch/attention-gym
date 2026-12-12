@@ -187,9 +187,7 @@ class SkipHold(Toy):
     across its skip."""
 
     def __init__(self, stages: int):
-        self.ch = Ring(
-            stages, Threads, Threads, consumer_sharing=Sharing.EXCLUSIVE, consumer_roles=("a", "b")
-        )
+        self.ch = Ring(stages, Threads, Threads, consumer_sharing=Sharing.EXCLUSIVE, consumer_roles=("a", "b"))
 
     @role(warps=0)
     @cute.jit
@@ -509,9 +507,7 @@ def test_holds_that_may_be_free_compile(make, key):
 
 def test_a_handle_held_past_its_arm_is_a_lifetime_error_not_a_deadlock():
     """The other arm's waits never run with the hold; the leak is what is wrong."""
-    raises_protocol(
-        r"handles never closed: ch\[i\] wait", lambda: compile_toy(Arms("arms"), "arms")
-    )
+    raises_protocol(r"handles never closed: ch\[i\] wait", lambda: compile_toy(Arms("arms"), "arms"))
 
 
 def test_a_dynamic_slot_still_names_the_slot_rule():

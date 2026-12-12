@@ -46,9 +46,7 @@ def make_inputs(
     sparse_seq_len = seq_len // compress_ratio
 
     def randn(*shape: int, dtype: torch.dtype = dtype) -> torch.Tensor:
-        return torch.randn(
-            *shape, device="cuda", dtype=dtype, generator=generator, requires_grad=True
-        )
+        return torch.randn(*shape, device="cuda", dtype=dtype, generator=generator, requires_grad=True)
 
     positions = torch.arange(seq_len, device="cuda")[:, None]
     visible = torch.clamp((positions + 1) // compress_ratio, min=1)
@@ -63,9 +61,7 @@ def make_inputs(
     }
 
 
-def assert_training_matches_reference(
-    inputs: dict[str, torch.Tensor], *, window: int, tolerance: float
-) -> None:
+def assert_training_matches_reference(inputs: dict[str, torch.Tensor], *, window: int, tolerance: float) -> None:
     """Compare the Triton forward and gradients on ``inputs`` with the FP64 reference."""
     reference_inputs = {
         name: value.detach().double().requires_grad_() if value.is_floating_point() else value
@@ -75,9 +71,7 @@ def assert_training_matches_reference(
     grad_output = torch.randn_like(expected)
     expected.backward(grad_output)
 
-    output = gather_attn(
-        **inputs, sliding_window_size=window, kernel_options={"backend": "triton"}
-    )
+    output = gather_attn(**inputs, sliding_window_size=window, kernel_options={"backend": "triton"})
     output.backward(grad_output.to(output.dtype))
 
     torch.testing.assert_close(output.double(), expected, atol=tolerance, rtol=tolerance)
@@ -120,9 +114,7 @@ def test_sm86_launches_fit_shared_memory(heads, head_dim, window, topk, forward_
         pytest.skip("CUDA required for Triton")
     inputs = make_inputs(heads, head_dim, topk)
     with compile_only_for_target(SM86_CAPABILITY, SM86_MAX_SHARED_MEMORY) as launches:
-        output = gather_attn(
-            **inputs, sliding_window_size=window, kernel_options={"backend": "triton"}
-        )
+        output = gather_attn(**inputs, sliding_window_size=window, kernel_options={"backend": "triton"})
         output.sum().backward()
 
     kernels = {launch.kernel for launch in launches}
@@ -186,9 +178,7 @@ def test_paired_deterministic_launches_fit_shared_memory(
 ):
     """The padded-head and deterministic RoPE paths fit both Hopper and 99 KiB targets."""
     skip_unsupported("triton")
-    inputs = make_mla_inputs(
-        heads=heads, latent_dim=latent_dim, rope_dim=rope_dim, seq_len=33, topk=16
-    )
+    inputs = make_mla_inputs(heads=heads, latent_dim=latent_dim, rope_dim=rope_dim, seq_len=33, topk=16)
     budget = SM90_MAX_SHARED_MEMORY if capability == SM90_CAPABILITY else SM86_MAX_SHARED_MEMORY
     with compile_only_for_target(capability, budget) as launches:
         output = gather_attn(
@@ -251,9 +241,7 @@ def test_fp32_window_launches_fit_shared_memory(capability, max_shared_memory, h
         pytest.skip("CUDA required for Triton")
     inputs = make_inputs(4, head_dim, topk=16, dtype=torch.float32)
     with compile_only_for_target(capability, max_shared_memory) as launches:
-        output = gather_attn(
-            **inputs, sliding_window_size=64, kernel_options={"backend": "triton"}
-        )
+        output = gather_attn(**inputs, sliding_window_size=64, kernel_options={"backend": "triton"})
         output.sum().backward()
 
     assert "_gather_attn_bwd_dq" in {launch.kernel for launch in launches}
@@ -296,15 +284,11 @@ def test_sm86_tiles_match_reference(head_dim, window, dtype):
     inputs = make_inputs(4, head_dim, topk=8, dtype=dtype)
     # Take the SM86 host path (no TMA; four heads keep the per-head kernels) on the local GPU.
     with emulate_device_dispatch(SM86_CAPABILITY, SM86_MAX_SHARED_MEMORY):
-        assert_training_matches_reference(
-            inputs, window=window, tolerance=2e-2 if dtype == torch.bfloat16 else 1e-3
-        )
+        assert_training_matches_reference(inputs, window=window, tolerance=2e-2 if dtype == torch.bfloat16 else 1e-3)
 
 
 @pytest.mark.parametrize("head_dim", [64, 128, 256, 512])
-@pytest.mark.parametrize(
-    "dtype", [torch.float16, torch.bfloat16, torch.float32], ids=["fp16", "bf16", "fp32"]
-)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32], ids=["fp16", "bf16", "fp32"])
 def test_sm100_launches_fit_shared_and_tensor_memory(dtype, head_dim):
     """Every generic-schedule launch has a config within SM100 shared and tensor memory."""
     if not torch.cuda.is_available():
@@ -312,9 +296,7 @@ def test_sm100_launches_fit_shared_and_tensor_memory(dtype, head_dim):
     # Four query heads take the generic (TMA when D <= 256) schedule, not the shared-KV one.
     inputs = make_inputs(4, head_dim, topk=8, dtype=dtype)
     with compile_only_for_target(SM100_CAPABILITY, SM100_MAX_SHARED_MEMORY) as launches:
-        output = gather_attn(
-            **inputs, sliding_window_size=64, kernel_options={"backend": "triton"}
-        )
+        output = gather_attn(**inputs, sliding_window_size=64, kernel_options={"backend": "triton"})
         output.sum().backward()
 
     kernels = {launch.kernel for launch in launches}
@@ -334,6 +316,4 @@ def test_blackwell_tiles_match_reference(dtype, head_dim):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] not in (10, 11):
         pytest.skip("Blackwell (SM10x/SM11x) GPU required")
     inputs = make_inputs(4, head_dim, topk=8, dtype=dtype, seq_len=128)
-    assert_training_matches_reference(
-        inputs, window=64, tolerance=2e-2 if dtype == torch.bfloat16 else 1e-3
-    )
+    assert_training_matches_reference(inputs, window=64, tolerance=2e-2 if dtype == torch.bfloat16 else 1e-3)

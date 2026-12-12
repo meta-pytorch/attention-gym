@@ -76,9 +76,7 @@ def parse_args() -> argparse.Namespace:
         default=[None],
         help="Override fused backend selection; omit to select by device",
     )
-    parser.add_argument(
-        "--warmup", type=int, default=25, help="Warmup iterations before/after capture"
-    )
+    parser.add_argument("--warmup", type=int, default=25, help="Warmup iterations before/after capture")
     parser.add_argument("--rep", type=int, default=100, help="Number of timed graph replays")
     parser.add_argument("--seed", type=int, default=123)
     return parser.parse_args()
@@ -103,9 +101,7 @@ def main() -> None:
 
     fwd_flops = useful_flops(args)
 
-    print(
-        "contract: warm fixed-pointer CUDA graph replay; forward only (indices have no backward)"
-    )
+    print("contract: warm fixed-pointer CUDA graph replay; forward only (indices have no backward)")
     q, k, weights = make_inputs(args)
     for impl in args.impl:
         for backend in args.backend if impl == "fused" else [None]:

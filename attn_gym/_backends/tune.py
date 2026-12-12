@@ -183,10 +183,7 @@ def tune(
         )
     can_precompile = callable(getattr(compile_fn, "precompile", None))
     if not can_precompile and not callable(getattr(compile_fn, "cache_namespace", None)):
-        raise TypeError(
-            "tune() requires compile_fn to define precompile() or cache_namespace(), "
-            "as jit_cache does"
-        )
+        raise TypeError("tune() requires compile_fn to define precompile() or cache_namespace(), as jit_cache does")
     if compile_call is None:
         calls = [(config,) for config in candidates]
     else:
@@ -206,8 +203,7 @@ def tune(
         compiled_candidates = [compile_fn(*args) for args in calls]
 
     launches = [
-        functools.partial(launch, compiled, config)
-        for compiled, config in zip(compiled_candidates, candidates)
+        functools.partial(launch, compiled, config) for compiled, config in zip(compiled_candidates, candidates)
     ]
     timings = [math.inf] * len(candidates)
     error = None
@@ -230,9 +226,7 @@ def tune(
         if usable:
             measured = list(benchmark_all([launches[index] for index in usable]))
             if len(measured) != len(usable):
-                raise ValueError(
-                    f"benchmark_all returned {len(measured)} timings for {len(usable)} launches"
-                )
+                raise ValueError(f"benchmark_all returned {len(measured)} timings for {len(usable)} launches")
             for index, timing in zip(usable, measured):
                 timings[index] = float(timing)
     for config, timing in zip(candidates, timings):
@@ -278,10 +272,7 @@ def _winner_key(
         name,
         # Launch-only configs may share a binary while having different timings.
         _canonicalize(candidates),
-        tuple(
-            _canonicalize(kernel.compile_call(candidate, *runtime_args))
-            for candidate in candidates
-        ),
+        tuple(_canonicalize(kernel.compile_call(candidate, *runtime_args)) for candidate in candidates),
         _canonicalize(tuning_key),
     )
     return hashlib.sha256(pickle.dumps(payload, protocol=pickle.HIGHEST_PROTOCOL)).hexdigest()
@@ -377,9 +368,7 @@ def run_tunable(
 
     compile_fn = kernel.compile
     if not callable(getattr(compile_fn, "cache_namespace", None)):
-        raise TypeError(
-            "run_tunable() requires kernel.compile to define cache_namespace(), as jit_cache does"
-        )
+        raise TypeError("run_tunable() requires kernel.compile to define cache_namespace(), as jit_cache does")
     restore = None
     if target is not None:
         set_compile_target(target)
@@ -388,9 +377,7 @@ def run_tunable(
         # Custom timing policies always benchmark rather than inheriting a winner
         # selected under different criteria.
         reuse_winner = benchmark is None
-        tuning_key = (
-            kernel.tuning_key(*runtime_args, target=resolved_target) if reuse_winner else None
-        )
+        tuning_key = kernel.tuning_key(*runtime_args, target=resolved_target) if reuse_winner else None
         if tuning_key is not None and not isinstance(tuning_key, tuple):
             raise TypeError("tuning_key() must return a tuple of host-static values")
         selected = None
@@ -410,11 +397,7 @@ def run_tunable(
                 fast_key = None
         if selected is None:
             candidates = list(kernel.configs(*runtime_args) if configs is None else configs)
-            winner_key = (
-                _winner_key(kernel, candidates, runtime_args, tuning_key)
-                if tuning_key is not None
-                else None
-            )
+            winner_key = _winner_key(kernel, candidates, runtime_args, tuning_key) if tuning_key is not None else None
             selected = None if winner_key is None else _load_winner(winner_key)
             # A cached winner outside the candidate set is stale (config space changed).
             if selected is None or selected not in candidates:
@@ -431,9 +414,7 @@ def run_tunable(
                     compile_fn,
                     launch,
                     benchmark=benchmark,
-                    benchmark_all=None
-                    if benchmark is not None
-                    else getattr(kernel, "benchmark_all", None),
+                    benchmark_all=None if benchmark is not None else getattr(kernel, "benchmark_all", None),
                     compile_call=lambda candidate: kernel.compile_call(candidate, *runtime_args),
                     parallel_compile=parallel_compile,
                     workers=workers,
@@ -446,11 +427,7 @@ def run_tunable(
             if fast_key is not None:
                 _WINNERS_FAST[fast_key] = selected
     else:
-        selected = (
-            kernel.default_config(*runtime_args, target=resolved_target)
-            if config is None
-            else config
-        )
+        selected = kernel.default_config(*runtime_args, target=resolved_target) if config is None else config
 
     call_args = _materialize_calls((kernel.compile_call(selected, *runtime_args),))[0]
     compiled = compile_fn(*call_args)

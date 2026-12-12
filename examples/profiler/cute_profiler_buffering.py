@@ -85,24 +85,18 @@ class WarpSpecializedTransform:
 
             @cute.struct
             class SharedStorage:
-                barriers: cute.struct.Align[
-                    cute.struct.MemRange[cutlass.Int64, 2 * self.num_stages], 8
-                ]
+                barriers: cute.struct.Align[cute.struct.MemRange[cutlass.Int64, 2 * self.num_stages], 8]
                 tiles: cute.struct.Align[
                     cute.struct.MemRange[cutlass.Float32, self.num_stages * TILE_ELEMENTS],
                     128,
                 ]
-                profile: cute.struct.Align[
-                    cute.struct.MemRange[cutlass.Int64, 1 + MAX_PROFILE_EVENTS], 8
-                ]
+                profile: cute.struct.Align[cute.struct.MemRange[cutlass.Int64, 1 + MAX_PROFILE_EVENTS], 8]
 
         else:
 
             @cute.struct
             class SharedStorage:
-                barriers: cute.struct.Align[
-                    cute.struct.MemRange[cutlass.Int64, 2 * self.num_stages], 8
-                ]
+                barriers: cute.struct.Align[cute.struct.MemRange[cutlass.Int64, 2 * self.num_stages], 8]
                 tiles: cute.struct.Align[
                     cute.struct.MemRange[cutlass.Float32, self.num_stages * TILE_ELEMENTS],
                     128,
@@ -146,9 +140,7 @@ class WarpSpecializedTransform:
         smem = SmemAllocator()
         storage = smem.allocate(shared_storage)
         staged = storage.tiles.get_tensor(
-            cute.make_ordered_layout(
-                (self.num_stages, VALUES_PER_LANE, WARP_SIZE), order=(2, 1, 0)
-            )
+            cute.make_ordered_layout((self.num_stages, VALUES_PER_LANE, WARP_SIZE), order=(2, 1, 0))
         )
         barriers = storage.barriers.data_ptr()
 
@@ -158,9 +150,7 @@ class WarpSpecializedTransform:
         record = block_idx == PROFILED_CTA
 
         if cutlass.const_expr(enable_profiling):
-            profile_records = storage.profile.get_tensor(
-                cute.make_layout((1 + MAX_PROFILE_EVENTS,))
-            )
+            profile_records = storage.profile.get_tensor(cute.make_layout((1 + MAX_PROFILE_EVENTS,)))
             compact_prepare_smem(profile_records, Int32(MAX_PROFILE_EVENTS), record)
         else:
             profile_records = None
@@ -196,9 +186,7 @@ class WarpSpecializedTransform:
                 ):
                     tile_base = block_base + tile_idx * TILE_ELEMENTS
                     for value_idx in cutlass.range_constexpr(VALUES_PER_LANE):
-                        staged[(stage.index, value_idx, lane_idx)] = src[
-                            tile_base + value_idx * WARP_SIZE + lane_idx
-                        ]
+                        staged[(stage.index, value_idx, lane_idx)] = src[tile_base + value_idx * WARP_SIZE + lane_idx]
                     stage.commit()
             producer.tail()
 
@@ -270,9 +258,7 @@ def compile_transform(op: WarpSpecializedTransform):
         op,
         make_fake_compact_tensor(Float32, (numel,)),
         make_fake_compact_tensor(Float32, (numel,)),
-        make_fake_compact_tensor(
-            cutlass.Int64 if op.enable_profiling else Float32, (cute.sym_int(),)
-        ),
+        make_fake_compact_tensor(cutlass.Int64 if op.enable_profiling else Float32, (cute.sym_int(),)),
         name="warp_transform",
     )
 
@@ -291,9 +277,7 @@ def buffering_plan(num_stages: int) -> PipelinePlan:
         plan.add_region(Region(PROFILE_TAGS[tag], role, PROFILE_TAGS[tag], tag % 2, 1))
     plan.add_dependency(Dependency("producer_load", "consumer_wait", "tile"))
     plan.add_dependency(
-        Dependency(
-            "consumer_compute_store", "producer_acquire", "tile", distance=num_stages, kind="reuse"
-        )
+        Dependency("consumer_compute_store", "producer_acquire", "tile", distance=num_stages, kind="reuse")
     )
     return plan
 
@@ -310,9 +294,7 @@ def benchmark_unprofiled(
     return samples
 
 
-def capture_profile(
-    num_stages: int, src: torch.Tensor, dst: torch.Tensor, trace_path: Path
-) -> dict[str, float]:
+def capture_profile(num_stages: int, src: torch.Tensor, dst: torch.Tensor, trace_path: Path) -> dict[str, float]:
     """Trace one warmed launch, join it to the plan, and return summary statistics."""
     op = WarpSpecializedTransform(num_stages=num_stages, enable_profiling=True)
     with profile_session(
@@ -367,9 +349,7 @@ def main() -> None:
     for _ in range(COMPUTE_ITERS):
         expected = expected * 1.0001 + 0.0001
     rounding_tolerance = COMPUTE_ITERS * torch.finfo(torch.float32).eps
-    torch.testing.assert_close(
-        outputs[1], expected, rtol=rounding_tolerance, atol=rounding_tolerance
-    )
+    torch.testing.assert_close(outputs[1], expected, rtol=rounding_tolerance, atol=rounding_tolerance)
 
     timing_samples = benchmark_unprofiled(launches)
     timings = {stages: statistics.median(samples) for stages, samples in timing_samples.items()}
@@ -389,10 +369,7 @@ def main() -> None:
     print("production timing (fixed-pointer, warm-buffer, five interleaved rounds)")
     for stages in (1, 2):
         samples = timing_samples[stages]
-        print(
-            f"  stages={stages}: median={timings[stages]:.3f} us "
-            f"range=[{min(samples):.3f}, {max(samples):.3f}]"
-        )
+        print(f"  stages={stages}: median={timings[stages]:.3f} us range=[{min(samples):.3f}, {max(samples):.3f}]")
     print(f"  speedup: {timings[1] / timings[2]:.3f}x")
     print("profile summary for sampled CTA 0 (median ns across tiles)")
     for stages in (1, 2):

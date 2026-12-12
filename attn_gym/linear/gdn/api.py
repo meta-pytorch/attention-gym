@@ -231,9 +231,7 @@ def paged_chunk_gdn(
     Returns:
         The output in ``q.dtype``. ``state_cache`` is advanced in place.
     """
-    options = resolve_chunk_kernel_options(
-        kernel_options, SPLIT_OPTION_SPEC, op_name="paged_chunk_gdn"
-    )
+    options = resolve_chunk_kernel_options(kernel_options, SPLIT_OPTION_SPEC, op_name="paged_chunk_gdn")
     if options["split_backward"] or options["split_forward"]:
         raise ValueError("split schedules are not supported by paged_chunk_gdn")
     validate_gdn_inputs(q, k, v, gate, beta, None, cu_seqlens)
@@ -347,9 +345,7 @@ def recurrent_gdn(
         The output in ``q.dtype`` and either the final recurrent state or ``None``.
     """
     selected_impl = resolve_impl(impl)
-    options = validate_kernel_options(
-        kernel_options, RECURRENT_OPTION_SPEC, op_name="recurrent_gdn"
-    )
+    options = validate_kernel_options(kernel_options, RECURRENT_OPTION_SPEC, op_name="recurrent_gdn")
     if state_checkpoints is not None and state_indices is None:
         raise ValueError("state_checkpoints requires state_indices for paged recurrent_gdn")
     validate_gdn_inputs(
@@ -473,12 +469,7 @@ def recurrent_gdn_decode(
     )
     qk_channels = packed_qkv.shape[1] - heads * value_dim
     key_heads = qk_channels // (2 * key_dim)
-    if (
-        qk_channels <= 0
-        or key_heads < 1
-        or qk_channels != 2 * key_heads * key_dim
-        or heads % key_heads != 0
-    ):
+    if qk_channels <= 0 or key_heads < 1 or qk_channels != 2 * key_heads * key_dim or heads % key_heads != 0:
         raise ValueError(
             f"packed_qkv must have shape [B, 2*HK*{key_dim} + {heads}*{value_dim}] with HK a "
             f"positive divisor of {heads} value heads, got {tuple(packed_qkv.shape)}"

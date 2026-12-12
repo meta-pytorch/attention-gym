@@ -27,11 +27,7 @@ def _inputs(lengths, ratio, device, *, heads=2, dim=16, capacity=0):
     candidate_lengths = [length // ratio for length in lengths]
     tokens, candidates = sum(lengths) + capacity, sum(candidate_lengths)
     # FP16 keeps adjacent integer candidates distinct in the larger slab-boundary case.
-    dtype = (
-        torch.float64
-        if device == "cpu"
-        else (torch.float16 if candidates > 256 else torch.bfloat16)
-    )
+    dtype = torch.float64 if device == "cpu" else (torch.float16 if candidates > 256 else torch.bfloat16)
     q = torch.rand(1, tokens, heads, dim, device=device, dtype=dtype) + 0.5
     # Every candidate has a distinct score. Earlier documents' candidates outrank later
     # ones for positive weights, so filtering after global top-k cannot pass this oracle.
@@ -121,9 +117,7 @@ def test_packed_selection_matches_document_loop(backend, lengths, ratio, topk, c
 
 @pytest.mark.parametrize("heads,dim", [(32, 128), (64, 128), (66, 96)])
 @pytest.mark.parametrize("wide", [False, True], ids=["int32", "int64"])
-def test_packed_mask_flags_reuse_score_and_topk_compiles(
-    monkeypatch, heads, dim, wide, deterministic_algorithms
-):
+def test_packed_mask_flags_reuse_score_and_topk_compiles(monkeypatch, heads, dim, wide, deterministic_algorithms):
     """Bounds own the mask; changing its source flags must not specialize either kernel."""
     device = _device("cute")
     from attn_gym.sparse.indexer.impl import cute as impl

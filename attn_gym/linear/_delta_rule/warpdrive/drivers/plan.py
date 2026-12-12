@@ -91,18 +91,14 @@ class SummaryCost(NamedTuple):
     fill: float  # slowdown of a piece's chunk steps on a full grid
 
 
-def summary_span(
-    tokens: int, num_seqs: int, heads: int, device, *, b_t: int, cost: SummaryCost
-) -> int:
+def summary_span(tokens: int, num_seqs: int, heads: int, device, *, b_t: int, cost: SummaryCost) -> int:
     """Chunks per piece of a split summary, 0 to run every subsequence uncut (see NOTE
     [Summary split cost])."""
     return _summary_span(tokens, num_seqs, heads, _num_sm(device), b_t, cost)
 
 
 @functools.lru_cache(maxsize=256)
-def _summary_span(
-    tokens: int, num_seqs: int, heads: int, num_sm: int, b_t: int, cost: SummaryCost
-) -> int:
+def _summary_span(tokens: int, num_seqs: int, heads: int, num_sm: int, b_t: int, cost: SummaryCost) -> int:
     num_seqs = max(1, num_seqs)
     chunks = -(-tokens // (b_t * num_seqs))
     wave = num_sm // max(1, heads)

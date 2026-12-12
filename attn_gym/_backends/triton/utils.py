@@ -156,9 +156,7 @@ force_int64_offsets = False
 
 def _spans_past_int32(tensor: torch.Tensor) -> bool:
     # A contiguous tensor's extent is its element count: skip the stride walk.
-    extent = (
-        tensor.numel() if tensor.is_contiguous() else storage_cosize(tensor.shape, tensor.stride())
-    )
+    extent = tensor.numel() if tensor.is_contiguous() else storage_cosize(tensor.shape, tensor.stride())
     # At exactly 2**31 elements every offset still fits, but a count or one-past-the-end index
     # does not, and kernels form those too.
     return extent >= 2**31
@@ -215,9 +213,7 @@ def launch_addressed(launcher, *args, int64_offsets: bool = False, **kwargs) -> 
     """
     launcher(
         *args,
-        USE_INT64_OFFSETS=(
-            force_int64_offsets or int64_offsets or requires_int64_offsets(*args, *kwargs.values())
-        ),
+        USE_INT64_OFFSETS=(force_int64_offsets or int64_offsets or requires_int64_offsets(*args, *kwargs.values())),
         **kwargs,
     )
 

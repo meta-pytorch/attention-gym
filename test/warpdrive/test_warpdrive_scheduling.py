@@ -162,9 +162,7 @@ def test_bound_static_tile_extents_stay_static(mapping):
     assert mapping.bind((0, Int32(3), Int32(5))) == (1, 1, 0)  # statically empty
 
 
-@pytest.mark.parametrize(
-    "space", [(5, 3, 2), (2**31 - 1, 1, 1), (65537, 65537, 1), (2**31 - 1, 2**31 - 1, 4)]
-)
+@pytest.mark.parametrize("space", [(5, 3, 2), (2**31 - 1, 1, 1), (65537, 65537, 1), (2**31 - 1, 2**31 - 1, 4)])
 def test_count64_is_exact_within_int32_and_never_wraps(space):
     exact = space[0] * space[1] * space[2]
     size = int(Raster().count64(Raster().bind(space)))
@@ -372,9 +370,7 @@ class ScheduleToy(StreamToy):
     ):
         bound = self.work.bind(self.space(em, en, el), workspace, max_ctas)
         self.kernel.set_name_prefix(self.get_name())
-        self.kernel(log, hits, em, en, bound).launch(
-            grid=bound.grid(), block=(self.num_threads, 1, 1), stream=stream
-        )
+        self.kernel(log, hits, em, en, bound).launch(grid=bound.grid(), block=(self.num_threads, 1, 1), stream=stream)
 
 
 @jit_cache
@@ -428,11 +424,7 @@ def test_every_role_sees_every_tile_once(requires_blackwell, schedule, ext, max_
     assert (hits == 1).all(), f"tiles missed or repeated: {hits}"
     # Both roles of a CTA see the same sequence (for the first MAX_ITEMS items).
     assert torch.equal(log[0], log[1])
-    if (
-        SCHEDULES[schedule].persistent
-        and total > max_ctas
-        and not isinstance(op.work.schedule, ClusterLaunchControl)
-    ):
+    if SCHEDULES[schedule].persistent and total > max_ctas and not isinstance(op.work.schedule, ClusterLaunchControl):
         assert (log[0][:, 1] >= 0).all(), "persistent CTAs should run several tiles"
     if isinstance(op.work.schedule, ClusterLaunchControl) and total > 4 * 148:
         assert (log[0][:, 1] >= 0).any(), "no CLC cancellation succeeded"
@@ -502,9 +494,7 @@ def test_cluster_assignment_gives_every_cta_of_a_unit_its_items():
     """max_ctas counts CTAs: 6 CTAs are 3 pairs, and pair u runs u, u + 3, ..."""
     op = PersistentGemm(cluster=CtaPair())
     rows = op.work.assignment((4, 3, 1), max_ctas=6)
-    assert [[i for i, _ in row] for row in rows] == [
-        [u, u + 3, u + 6, u + 9] for u in (0, 0, 1, 1, 2, 2)
-    ]
+    assert [[i for i, _ in row] for row in rows] == [[u, u + 3, u + 6, u + 9] for u in (0, 0, 1, 1, 2, 2)]
     assert all(rows[2 * u] == rows[2 * u + 1] for u in range(3))
 
 
@@ -518,10 +508,7 @@ def test_assignment_leaves_out_dropped_items():
     with pytest.raises(ValueError, match="pass its host counterpart as decode"):
         stream.assignment(ext, stride)
     rows = stream.assignment(ext, stride, decode=lambda i: (sum(tiles[i]) % 2 == 0, tiles[i]))
-    assert rows == [
-        [(i, tiles[i]) for i in range(b, 15, stride) if sum(tiles[i]) % 2 == 0]
-        for b in range(stride)
-    ]
+    assert rows == [[(i, tiles[i]) for i in range(b, 15, stride) if sum(tiles[i]) % 2 == 0] for b in range(stride)]
 
 
 def test_assignment_needs_a_local_schedule_and_its_cap():
@@ -764,10 +751,7 @@ def check_space_bounds(schedule, mapping, cluster):
             _count_items(fn, ws, space, 148)
     # A later valid launch counts each kept tile in every CTA of its unit.
     space = (5, 3, 2)
-    kept = sum(
-        not mapping.skips or mapping.kept(item)
-        for item in itertools.product(*(range(e) for e in space))
-    )
+    kept = sum(not mapping.skips or mapping.kept(item) for item in itertools.product(*(range(e) for e in space)))
     assert _count_items(fn, ws, space, 4) == [kept * cluster.size] * 2
     assert ws[:2].tolist() == [0, 0]
 
@@ -1075,9 +1059,7 @@ def check_fa4_twice(b, h, sq, sk, **options):
 def test_fa4_fwd_persistent(requires_blackwell, schedule, b, h, sq, sk, max_ctas, turnstile):
     """(8, 16, 1024) has 256 work items, so most CTAs run two (S/O/Q slots reused); with 3 CTAs
     each runs ~85, wrapping every slot and ring. sk=384 is an odd key-block count."""
-    check_fa4_twice(
-        b, h, sq, sk, schedule=SCHEDULES[schedule], max_ctas=max_ctas, turnstile=turnstile
-    )
+    check_fa4_twice(b, h, sq, sk, schedule=SCHEDULES[schedule], max_ctas=max_ctas, turnstile=turnstile)
 
 
 @pytest.mark.parametrize("grid", ["3d", "2d"])

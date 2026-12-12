@@ -25,9 +25,7 @@ from attn_gym.warpdrive.examples.inkling_megakernel.dspark import (
 )
 from attn_gym.warpdrive.examples.inkling_megakernel.ref import InklingConfig, rms_norm
 
-pytestmark = pytest.mark.usefixtures(
-    "requires_sm100_or_sm121", "fp32_bf16_matmul_reductions", "release_cuda_memory"
-)
+pytestmark = pytest.mark.usefixtures("requires_sm100_or_sm121", "fp32_bf16_matmul_reductions", "release_cuda_memory")
 
 CONFIG = DSparkConfig(
     hidden_size=768,
@@ -74,9 +72,7 @@ def assert_sum_close(actual, gemv, residual, layer):
     """A residual stream ``bf16 GEMV output + residual``: within a bf16 ulp of the GEMV output
     (its rounding) plus 2 fp32-sum ulps."""
     tol = gemv.abs().clamp(min=2**-4).log2().floor().exp2() / 128
-    assert (
-        (actual - (gemv + residual)).abs() <= tol + 2 * (gemv + residual).abs() * 2**-23
-    ).all(), layer
+    assert ((actual - (gemv + residual)).abs() <= tol + 2 * (gemv + residual).abs() * 2**-23).all(), layer
 
 
 def committed_pair(weights, count: int, num_drafts: int | None = None):

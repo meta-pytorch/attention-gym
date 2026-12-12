@@ -76,8 +76,7 @@ def validate_state_checkpoints_metadata(
             or tensor.device != device
         ):
             raise ValueError(
-                f"state_checkpoints.{name} must be a contiguous int32 tensor of shape [N] "
-                "on the input device"
+                f"state_checkpoints.{name} must be a contiguous int32 tensor of shape [N] on the input device"
             )
     require_inference_only(
         (state_pool,),
@@ -102,8 +101,7 @@ def state_checkpoints_from_op_args(
         return None
     if state_pool is None or checkpoint_positions is None or checkpoint_slots is None:
         raise ValueError(
-            "state checkpoints require checkpoint_states, checkpoint_positions, "
-            "and checkpoint_slots together"
+            "state checkpoints require checkpoint_states, checkpoint_positions, and checkpoint_slots together"
         )
     return StateCheckpoints(state_pool, checkpoint_positions, checkpoint_slots)
 

@@ -68,9 +68,7 @@ def run_shape(b, h, sq, sk, causal, variants, reps, rounds):
 
     calls = {
         "warpdrive": lambda: port.fa4_bwd(q, k, v, out, dout, lse, scale, causal=causal),
-        "warpdrive_2cta": lambda: port.fa4_bwd(
-            q, k, v, out, dout, lse, scale, causal=causal, cluster=CtaPair()
-        ),
+        "warpdrive_2cta": lambda: port.fa4_bwd(q, k, v, out, dout, lse, scale, causal=causal, cluster=CtaPair()),
         "fa4_1cta": lambda: fa4(one_cta),
         "fa4": lambda: fa4(default),
     }
@@ -137,9 +135,7 @@ def main():
     )
     print("metadata", metadata, flush=True)
     shapes = SHAPES if not args.shapes else [SHAPES[i] for i in args.shapes]
-    results = [
-        run_shape(*shape, args.causal, args.variants, args.reps, args.rounds) for shape in shapes
-    ]
+    results = [run_shape(*shape, args.causal, args.variants, args.reps, args.rounds) for shape in shapes]
     if args.output is not None:
         args.output.write_text(json.dumps({"metadata": metadata, "results": results}, indent=2))
 

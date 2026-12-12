@@ -98,9 +98,7 @@ def make_cotangents(
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Create deterministic output and optional final-state cotangents."""
     generator = torch.Generator(device="cuda").manual_seed(seed)
-    d_output = torch.randn(
-        value.shape, dtype=value.dtype, device=value.device, generator=generator
-    )
+    d_output = torch.randn(value.shape, dtype=value.dtype, device=value.device, generator=generator)
     if not state_cotangent:
         return d_output, None
     assert initial_state is not None
@@ -123,9 +121,7 @@ def assert_gradients_match_references(
 ) -> tuple[torch.Tensor, ...]:
     """Compare every private backward result with source-precision and FP64 eager GDN."""
     source_gradients = reference_gradients(inputs, d_output, None, initial_state, d_final_state)
-    high_gradients = reference_gradients(
-        inputs, d_output, torch.float64, initial_state, d_final_state
-    )
+    high_gradients = reference_gradients(inputs, d_output, torch.float64, initial_state, d_final_state)
     actual_gradients = chunk_gdn_bwd_warpdrive_packed(
         *inputs[:5],
         d_output,
@@ -155,9 +151,7 @@ def assert_gradients_match_references(
     return actual_gradients
 
 
-@pytest.mark.parametrize(
-    ("lengths", "dtype", "key_heads", "gate_pattern", "state_mode"), _BACKWARD_CASES
-)
+@pytest.mark.parametrize(("lengths", "dtype", "key_heads", "gate_pattern", "state_mode"), _BACKWARD_CASES)
 def test_gdn_wd_backward_matches_curated_matrix(
     lengths: tuple[int, ...],
     dtype: torch.dtype,
@@ -191,9 +185,7 @@ def test_gdn_wd_backward_matches_curated_matrix(
         pytest.param(torch.float16, 2, id="fp16-equal"),
     ),
 )
-def test_gdn_wd_backward_uniform_negative_twenty_matches_reference(
-    dtype: torch.dtype, key_heads: int
-) -> None:
+def test_gdn_wd_backward_uniform_negative_twenty_matches_reference(dtype: torch.dtype, key_heads: int) -> None:
     """At uniform -20 gates, dq, dk, dv and dbeta meet the usual budgets; dgate, whose carried-state
     terms the decay suppresses, is only bounded in absolute terms."""
     inputs = make_gdn_test_inputs(
@@ -210,9 +202,7 @@ def test_gdn_wd_backward_uniform_negative_twenty_matches_reference(
 
 @pytest.mark.parametrize("dtype", (torch.bfloat16, torch.float16))
 @pytest.mark.parametrize("beta_value", (0.0, 1e-12, 1e-10, 1e-8))
-def test_gdn_wd_backward_preserves_small_beta_gradient(
-    dtype: torch.dtype, beta_value: float
-) -> None:
+def test_gdn_wd_backward_preserves_small_beta_gradient(dtype: torch.dtype, beta_value: float) -> None:
     """dBeta must remain defined when the write gate is zero or very small."""
     shape = (1, 2, 1, 128)
     q = torch.zeros(shape, device="cuda", dtype=dtype)
@@ -230,9 +220,7 @@ def test_gdn_wd_backward_preserves_small_beta_gradient(
     inputs = (q, k, value, gate, beta, None, cu_seqlens)
 
     gradients = chunk_gdn_bwd_warpdrive_packed(*inputs[:5], d_output, cu_seqlens, scale=1.0)
-    expected_gradients = reference_gradients(
-        inputs, d_output, torch.float64, None, None, scale=1.0
-    )
+    expected_gradients = reference_gradients(inputs, d_output, torch.float64, None, None, scale=1.0)
 
     for actual, expected in zip(gradients[:5], expected_gradients, strict=True):
         assert torch.equal(actual, expected.to(actual.dtype))
@@ -256,9 +244,7 @@ def test_gdn_wd_backward_fp16_beta_free_z_stays_in_range() -> None:
     inputs = (q, k, value, gate, beta, None, cu_seqlens)
 
     gradients = chunk_gdn_bwd_warpdrive_packed(*inputs[:5], d_output, cu_seqlens, scale=1.0)
-    expected_gradients = reference_gradients(
-        inputs, d_output, torch.float64, None, None, scale=1.0
-    )
+    expected_gradients = reference_gradients(inputs, d_output, torch.float64, None, None, scale=1.0)
 
     names = ("dq", "dk", "dv", "dgate", "dbeta")
     # With one active coordinate and dyadic operands, allow only FP16 rounding against FP64.
@@ -290,9 +276,7 @@ def test_gdn_wd_chain_backward_mixed_small_beta_matches_reference(monkeypatch) -
 
     cost = gdn_driver.CHAIN_COST_BWD[128]
     monkeypatch.setitem(gdn_driver.CHAIN_COST_BWD, 128, cost._replace(overhead_tokens=0))
-    inputs = make_gdn_test_inputs(
-        (2048,), key_heads=1, value_heads=2, dtype=torch.bfloat16, seed=163
-    )
+    inputs = make_gdn_test_inputs((2048,), key_heads=1, value_heads=2, dtype=torch.bfloat16, seed=163)
     assert gdn_driver.BackwardPlan.build(2048, 1, 2, 128, inputs[0].device).pieces > 1
     beta = inputs[4]
     beta[:, ::4] = 0.0
@@ -337,9 +321,7 @@ def test_gdn_wd_backward_checkpoint_uses_v_by_k_state_at_token_64() -> None:
 
     source_gradients = reference_gradients(inputs, d_output, None, None, None)
     high_gradients = reference_gradients(inputs, d_output, torch.float64, None, None)
-    actual_gradients = chunk_gdn_bwd_warpdrive_packed(
-        q, k, value, gate, beta, d_output, cu_seqlens
-    )
+    actual_gradients = chunk_gdn_bwd_warpdrive_packed(q, k, value, gate, beta, d_output, cu_seqlens)
 
     # The checkpoint entering token 64 has S[V=17, K=11] != S[K=11, V=17].
     assert_matches_low_precision_reference(
@@ -372,9 +354,7 @@ def test_gdn_wd_packed_differential_fuzz(
         dtype=dtype,
         seed=seed,
     )
-    d_output, d_final_state = make_cotangents(
-        inputs[2], inputs[5], seed=seed + 1, state_cotangent=True
-    )
+    d_output, d_final_state = make_cotangents(inputs[2], inputs[5], seed=seed + 1, state_cotangent=True)
     check_forward(inputs, inputs[5], output_final_state=True)
     assert_gradients_match_references(inputs, d_output, inputs[5], d_final_state)
 

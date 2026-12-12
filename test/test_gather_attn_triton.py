@@ -32,25 +32,19 @@ def _skip_no_cuda():
         pytest.skip("CUDA required for triton backend")
 
 
-def _forward_and_grads(
-    inputs: dict, grad_output: torch.Tensor, **options
-) -> tuple[torch.Tensor, ...]:
+def _forward_and_grads(inputs: dict, grad_output: torch.Tensor, **options) -> tuple[torch.Tensor, ...]:
     out = gather_attn(**inputs, **options)
     leaves = tuple(inputs[name] for name in ("query", "local_kv", "sparse_kv", "attention_sink"))
     return out.detach(), *torch.autograd.grad(out, leaves, grad_output.to(out.dtype))
 
 
-def _assert_backward_matches_reference(
-    inputs: dict, *, grad_seed: int, scale: float | None = None
-) -> None:
+def _assert_backward_matches_reference(inputs: dict, *, grad_seed: int, scale: float | None = None) -> None:
     query = inputs["query"]
     generator = torch.Generator(device=query.device).manual_seed(grad_seed)
     grad = torch.randn(query.shape, device=query.device, dtype=query.dtype, generator=generator)
     expected = _forward_and_grads(inputs, grad, scale=scale, impl=Impl.REFERENCE)
     actual = _forward_and_grads(inputs, grad, scale=scale, kernel_options={"backend": "triton"})
-    for name, got, ref in zip(
-        ("output", "dQ", "dLocalKV", "dSparseKV", "dSink"), actual, expected, strict=True
-    ):
+    for name, got, ref in zip(("output", "dQ", "dLocalKV", "dSparseKV", "dSink"), actual, expected, strict=True):
         torch.testing.assert_close(got, ref, atol=ATOL_BWD, rtol=RTOL_BWD)
         # Express the 1e-2 relative RMS limit in epsilons so zero references are checked exactly.
         assert_relative_rms_within(
@@ -78,9 +72,7 @@ def _make_inputs(
     kv_heads = 1 if share_kv else heads
 
     def randn(*shape):
-        return torch.randn(
-            *shape, device=device, dtype=dtype, generator=generator, requires_grad=requires_grad
-        )
+        return torch.randn(*shape, device=device, dtype=dtype, generator=generator, requires_grad=requires_grad)
 
     query = randn(batch, heads, seq_len, head_dim)
     local_kv = randn(batch, kv_heads, seq_len, head_dim)
@@ -92,9 +84,7 @@ def _make_inputs(
     else:
         kv_indices = torch.zeros(batch, seq_len, 0, dtype=torch.long, device=device)
 
-    attention_sink = torch.randn(
-        heads, device=device, dtype=dtype, generator=generator, requires_grad=requires_grad
-    )
+    attention_sink = torch.randn(heads, device=device, dtype=dtype, generator=generator, requires_grad=requires_grad)
 
     if cu_seqlens is not None:
         for doc in range(cu_seqlens.numel() - 1):
@@ -119,20 +109,13 @@ def _make_inputs(
 
 @pytest.mark.parametrize(
     "share_kv,num_topk,head_dim,scale",
-    [
-        (shared, topk, dim, None)
-        for shared in (False, True)
-        for topk in (0, 1, 4)
-        for dim in (32, 64, 128)
-    ]
+    [(shared, topk, dim, None) for shared in (False, True) for topk in (0, 1, 4) for dim in (32, 64, 128)]
     + [(False, 1, 32, 0.125), (True, 4, 128, 0.25)],
 )
 def test_triton_forward_matches_reference(share_kv, num_topk, head_dim, scale):
     """Triton forward matches the eager reference implementation."""
     _skip_no_cuda()
-    inputs = _make_inputs(
-        share_kv=share_kv, num_topk=num_topk, head_dim=head_dim, dtype=torch.float32
-    )
+    inputs = _make_inputs(share_kv=share_kv, num_topk=num_topk, head_dim=head_dim, dtype=torch.float32)
 
     with torch.inference_mode():
         expected = gather_attn(**inputs, impl=Impl.REFERENCE, scale=scale)
@@ -168,12 +151,7 @@ def test_triton_forward_with_cu_seqlens(share_kv, num_topk):
 
 @pytest.mark.parametrize(
     "share_kv,num_topk,sliding_window_size,scale",
-    [
-        (shared, topk, window, None)
-        for shared in (False, True)
-        for topk in (0, 1, 2, 3)
-        for window in (0, 8)
-    ]
+    [(shared, topk, window, None) for shared in (False, True) for topk in (0, 1, 2, 3) for window in (0, 8)]
     + [(shared, 2, 0, 0.125) for shared in (False, True)]
     + [(shared, 3, 8, 0.25) for shared in (False, True)],
 )
@@ -272,9 +250,7 @@ def test_triton_rejects_unlaunchable_head_count():
         kv = torch.empty_like(query[:, :1])
         ids = torch.zeros(1, 1, 1, device="cuda", dtype=torch.int32)
         with pytest.raises(ValueError, match="at most 65535 query heads"):
-            gather_attn(
-                query, None, kv, ids, sliding_window_size=0, kernel_options={"backend": "triton"}
-            )
+            gather_attn(query, None, kv, ids, sliding_window_size=0, kernel_options={"backend": "triton"})
 
 
 @pytest.mark.parametrize("local", [False, True])
@@ -408,9 +384,7 @@ def test_precision_vs_fp64(share_kv, num_topk, dtype, scale):
     grad = torch.randn(quantized["query"].shape, dtype=dtype, device=device, generator=grad_gen)
 
     def run(compute_dtype, **options):
-        inputs = {
-            name: x.detach().to(compute_dtype).requires_grad_() for name, x in quantized.items()
-        }
+        inputs = {name: x.detach().to(compute_dtype).requires_grad_() for name, x in quantized.items()}
         return _forward_and_grads(
             inputs,
             grad,
@@ -428,20 +402,14 @@ def test_precision_vs_fp64(share_kv, num_topk, dtype, scale):
     names = ("output", "dQ", "dLocalKV", "dSparseKV", "dSink")
     errors = torch.stack(
         [
-            torch.stack(
-                [(value - ref).abs().max() for value, ref in zip(results, high, strict=True)]
-            )
+            torch.stack([(value - ref).abs().max() for value, ref in zip(results, high, strict=True)])
             for results in (low, actual)
         ]
     ).tolist()
     print(f"\n[{dtype_name}, share_kv={share_kv}, topk={num_topk}] max errors against FP64")
     for name, eager_error, triton_error in zip(names, *errors, strict=True):
-        ratio = (
-            triton_error / eager_error if eager_error else (float("inf") if triton_error else 1.0)
-        )
-        print(
-            f"{name}: eager={eager_error:.4e}, triton={triton_error:.4e}, triton/eager={ratio:.2f}x"
-        )
+        ratio = triton_error / eager_error if eager_error else (float("inf") if triton_error else 1.0)
+        print(f"{name}: eager={eager_error:.4e}, triton={triton_error:.4e}, triton/eager={ratio:.2f}x")
 
     # The reduction dimension for QK is head_dim; for the softmax/PV step it is
     # sliding_window_size + num_topk (local window tokens + selected sparse tokens).
@@ -456,9 +424,7 @@ def test_precision_vs_fp64(share_kv, num_topk, dtype, scale):
         forward + (num_topk, batch),
         forward + (head_dim, seq_len, batch),  # delta and the sum over query positions
     )
-    for name, value, low_ref, high_ref, sizes in zip(
-        names, actual, low, high, reductions, strict=True
-    ):
+    for name, value, low_ref, high_ref, sizes in zip(names, actual, low, high, reductions, strict=True):
         assert_matches_low_precision_eager(
             value,
             low_ref,
@@ -492,30 +458,20 @@ def test_triton_fp32_row_reductions(heads, head_dim, share_kv):
     # An FP32 sink exposes delta error without a final BF16 gradient cast hiding it.
     inputs["attention_sink"] = inputs["attention_sink"].detach().float().requires_grad_()
     reference_inputs = {
-        name: value.detach().double()
-        if isinstance(value, torch.Tensor) and value.is_floating_point()
-        else value
+        name: value.detach().double() if isinstance(value, torch.Tensor) and value.is_floating_point() else value
         for name, value in inputs.items()
     }
-    _, reference_aux = gather_attn(
-        **reference_inputs, impl=Impl.REFERENCE, scale=0.25, return_aux=AuxRequest(lse=True)
-    )
+    _, reference_aux = gather_attn(**reference_inputs, impl=Impl.REFERENCE, scale=0.25, return_aux=AuxRequest(lse=True))
     output, aux = gather_attn(
         **inputs, kernel_options={"backend": "triton"}, scale=0.25, return_aux=AuxRequest(lse=True)
     )
     # FP32 dot/reduction/exp/log error, with no BF16 intermediate in the LSE path.
     fp32_eps = torch.finfo(torch.float32).eps
-    torch.testing.assert_close(
-        aux.lse.double(), reference_aux.lse, atol=16 * fp32_eps, rtol=16 * fp32_eps
-    )
+    torch.testing.assert_close(aux.lse.double(), reference_aux.lse, atol=16 * fp32_eps, rtol=16 * fp32_eps)
     generator = torch.Generator(device="cuda").manual_seed(1234)
-    grad_output = torch.randn(
-        output.shape, dtype=output.dtype, device=output.device, generator=generator
-    )
+    grad_output = torch.randn(output.shape, dtype=output.dtype, device=output.device, generator=generator)
     output.backward(grad_output)
-    assert_sink_gradient_fp32(
-        inputs["attention_sink"], aux.lse, output, grad_output, inputs["attention_sink"].grad
-    )
+    assert_sink_gradient_fp32(inputs["attention_sink"], aux.lse, output, grad_output, inputs["attention_sink"].grad)
 
 
 @pytest.mark.parametrize("batch_invariant", [False, True])
@@ -658,9 +614,7 @@ def test_triton_deterministic_sink_gradient():
         seed=5,
     )
     inputs["attention_sink"] = inputs["attention_sink"].detach().float().requires_grad_()
-    differentiable = [
-        inputs[name] for name in ("query", "local_kv", "sparse_kv", "attention_sink")
-    ]
+    differentiable = [inputs[name] for name in ("query", "local_kv", "sparse_kv", "attention_sink")]
     grad_output = torch.randn_like(inputs["query"])
     was_enabled = torch.are_deterministic_algorithms_enabled()
     was_warn_only = torch.is_deterministic_algorithms_warn_only_enabled()

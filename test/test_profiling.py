@@ -101,9 +101,7 @@ def test_native_trace_reports_missing_dependency(monkeypatch, tmp_path):
     [("track_event", ".pftrace", False), ("chrome_json", ".json.gz", True)],
     ids=["perfetto", "kineto"],
 )
-def test_profile_trace_forwards_format_and_warmup(
-    monkeypatch, tmp_path, trace_format, suffix, gzip_trace
-):
+def test_profile_trace_forwards_format_and_warmup(monkeypatch, tmp_path, trace_format, suffix, gzip_trace):
     calls = []
     token = object()
 
@@ -112,9 +110,7 @@ def test_profile_trace_forwards_format_and_warmup(
         calls.append((path, record_shapes, trace_format, gzip_trace, warmup))
         yield token
 
-    monkeypatch.setattr(
-        profiling, "import_module", lambda name: SimpleNamespace(profiler=profiler)
-    )
+    monkeypatch.setattr(profiling, "import_module", lambda name: SimpleNamespace(profiler=profiler))
     trace = tmp_path / "profiles" / "training"
     with profile_trace(trace, warmup=2, trace_format=trace_format) as active:
         assert active is token
@@ -126,9 +122,7 @@ def test_native_trace_rejects_outdated_profiler(monkeypatch, tmp_path):
     def legacy_profiler(path, record_shapes=True):
         pytest.fail("unsupported profiler must be rejected before entering it")
 
-    monkeypatch.setattr(
-        profiling, "import_module", lambda name: SimpleNamespace(profiler=legacy_profiler)
-    )
+    monkeypatch.setattr(profiling, "import_module", lambda name: SimpleNamespace(profiler=legacy_profiler))
     with (
         pytest.raises(RuntimeError, match="lacks native Perfetto support"),
         profile_trace(tmp_path / "outdated.pftrace"),
@@ -147,9 +141,7 @@ def test_distributed_native_merge_preserves_timestamps(monkeypatch, tmp_path):
     path = tmp_path / "trace"
     path.with_name("trace_rank_0.pftrace").write_bytes(b"rank0")
     merge = Mock()
-    monkeypatch.setattr(
-        profiling, "import_module", lambda name: SimpleNamespace(merge_traces=merge)
-    )
+    monkeypatch.setattr(profiling, "import_module", lambda name: SimpleNamespace(merge_traces=merge))
     monkeypatch.setattr(profiling, "profile_trace", lambda *args, **kwargs: nullcontext(Mock()))
     monkeypatch.setattr(profiling.dist, "get_rank", lambda: 0)
     monkeypatch.setattr(profiling.dist, "get_world_size", lambda: 2)

@@ -14,12 +14,8 @@ pytestmark = pytest.mark.skipif(
 
 
 @pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
-@pytest.mark.parametrize(
-    ("backend", "byte_offset"), [("fused", 4), ("fused", 16), ("warpdrive", 16)]
-)
-def test_stateful_backward_accepts_sliced_cu_seqlens(
-    backend: str, byte_offset: int, compiled: bool
-):
+@pytest.mark.parametrize(("backend", "byte_offset"), [("fused", 4), ("fused", 16), ("warpdrive", 16)])
+def test_stateful_backward_accepts_sliced_cu_seqlens(backend: str, byte_offset: int, compiled: bool):
     if backend == "warpdrive":
         pytest.importorskip("cutlass.experimental")
         if not cuda_runs_sm100_kernels():
@@ -44,9 +40,7 @@ def test_stateful_backward_accepts_sliced_cu_seqlens(
             output_final_state=True,
             kernel_options={"backend": backend, "autotune": False},
         )
-        gradients = torch.autograd.grad(
-            output.float().sum() + final_state.sum(), (*values, initial_state)
-        )
+        gradients = torch.autograd.grad(output.float().sum() + final_state.sum(), (*values, initial_state))
         return output, final_state, *gradients
 
     expected = run(inputs, state, offsets)

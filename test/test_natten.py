@@ -16,9 +16,7 @@ from attn_gym.masks.natten import morton_decode, morton_encode
         pytest.param(7, 7, 3, 3, id="square-control"),
     ],
 )
-def test_natten_row_major_neighborhood(
-    canvas_w: int, canvas_h: int, kernel_w: int, kernel_h: int
-) -> None:
+def test_natten_row_major_neighborhood(canvas_w: int, canvas_h: int, kernel_w: int, kernel_h: int) -> None:
     seq_len = canvas_w * canvas_h
     mask = create_mask(
         generate_natten(canvas_w, canvas_h, kernel_w, kernel_h),
@@ -70,19 +68,9 @@ def run_natten(
     B, H, W, _, D = query.shape
     if decoder:
         permuter_x, permuter_y = decoder(torch.arange(W * W))
-        q = (
-            query[:, :, permuter_x, permuter_y, :]
-            .clone()
-            .detach()
-            .requires_grad_(query.requires_grad)
-        )
+        q = query[:, :, permuter_x, permuter_y, :].clone().detach().requires_grad_(query.requires_grad)
         k = key[:, :, permuter_x, permuter_y, :].clone().detach().requires_grad_(key.requires_grad)
-        v = (
-            value[:, :, permuter_x, permuter_y, :]
-            .clone()
-            .detach()
-            .requires_grad_(value.requires_grad)
-        )
+        v = value[:, :, permuter_x, permuter_y, :].clone().detach().requires_grad_(value.requires_grad)
         dO = gradOut[:, :, permuter_x, permuter_y, :]
     else:
         q = query.flatten(2, 3).clone().detach().requires_grad_(query.requires_grad)
@@ -129,9 +117,7 @@ def test_natten_masks(
     print_mask=True,
 ):
     if torch.cuda.get_device_capability()[0] == 9:
-        pytest.skip(
-            "SM90 ptxas miscompile: https://github.com/meta-pytorch/attention-gym/issues/408"
-        )
+        pytest.skip("SM90 ptxas miscompile: https://github.com/meta-pytorch/attention-gym/issues/408")
     if torch.cuda.get_device_capability()[0] == 10:
         pytest.skip("SM100 ptxas miscompile: https://github.com/pytorch/pytorch/issues/190973")
 

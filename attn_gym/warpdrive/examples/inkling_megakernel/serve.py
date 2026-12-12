@@ -101,9 +101,7 @@ class ReplyParser:
                     key = "content" if kind == "text" else "reasoning_content"
                     self.message[key] = (self.message.get(key) or "") + new
                     deltas.append({key: new})
-            elif kind == "invoke_tool_json" and (
-                delta := self.tool_delta(index, name, body, closed)
-            ):
+            elif kind == "invoke_tool_json" and (delta := self.tool_delta(index, name, body, closed)):
                 deltas.append({"tool_calls": [delta]})
         return deltas
 

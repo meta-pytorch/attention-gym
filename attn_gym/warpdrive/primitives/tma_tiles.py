@@ -19,9 +19,7 @@ def tma_partition_tiles(atom, smem, gmem, tile_rank: int = 3, *, multicast=None)
     or global tile indices, stay intact. Use rank 3 for ``(MMA, MMA_M, MMA_K)`` operands
     or rank 2 for ``(M, N)`` epilogue tiles and SMEM boxes. Either input may omit the outer modes.
     """
-    coord, layout = (
-        (0, cute.make_layout(1)) if multicast is None else (multicast.coord, multicast.layout)
-    )
+    coord, layout = (0, cute.make_layout(1)) if multicast is None else (multicast.coord, multicast.layout)
     return cpasync.tma_partition(
         atom,
         coord,
@@ -66,9 +64,7 @@ def stage_boxes(ring, stage, box):
     dtype = ring.element_type
     stage_elems = ring.shape[0]
     base = ring.iterator.toint() + stage * (stage_elems * dtype.width // 8)
-    return boxes_at(
-        dtype, base, box, stage_elems // cute.size(box), min(1024, ring.iterator.alignment)
-    )
+    return boxes_at(dtype, base, box, stage_elems // cute.size(box), min(1024, ring.iterator.alignment))
 
 
 @cute.jit
@@ -77,11 +73,7 @@ def tma_load(atom, gmem: cute.Tensor, smem: cute.Tensor, barrier, desc=None, *, 
     on ``barrier``. ``desc``: a descriptor pointer to issue through instead of ``atom``'s.
     ``multicast``: as in ``tma_partition_tiles``, with ``mask`` (None when not multicast)."""
     s, g = tma_partition_tiles(atom, smem, gmem, cute.rank(smem), multicast=multicast)
-    mcast = (
-        {}
-        if cutlass.const_expr(multicast is None or multicast.mask is None)
-        else {"mcast_mask": multicast.mask}
-    )
+    mcast = {} if cutlass.const_expr(multicast is None or multicast.mask is None) else {"mcast_mask": multicast.mask}
     cute.copy(atom, g, s, tma_bar_ptr=barrier, tma_desc_ptr=desc, **mcast)
 
 
@@ -97,9 +89,7 @@ def tma_load_boxes(atom, src, boxes, barrier, *, multicast=None):
     """Load consecutive 2-D column boxes of the TMA coordinate view ``src`` into ``boxes``, completing
     on ``barrier``; ``multicast`` as in ``tma_load``."""
     for col, dst in enumerate(boxes):
-        tma_load(
-            atom, cute.local_tile(src, box_shape(dst), (0, col)), dst, barrier, multicast=multicast
-        )
+        tma_load(atom, cute.local_tile(src, box_shape(dst), (0, col)), dst, barrier, multicast=multicast)
 
 
 def tma_store_boxes(atom, boxes, dst):

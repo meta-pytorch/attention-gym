@@ -202,9 +202,7 @@ class GridScheduler:
     ) -> int | None:
         """Resolve scheduling for flattened sequence-level recurrence work."""
         num_sequences = self.metadata.cu_seqlens.shape[0] - 1
-        return self._resolve(
-            request, num_sequences * subtasks_per_sequence, device, auto_persistent=True
-        )
+        return self._resolve(request, num_sequences * subtasks_per_sequence, device, auto_persistent=True)
 
 
 @triton.jit

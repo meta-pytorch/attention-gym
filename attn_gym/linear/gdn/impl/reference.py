@@ -22,9 +22,7 @@ def recurrent_forward(
     """Evaluate the gated delta rule recurrence one token at a time."""
     batch, sequence, heads, key_dim = q.shape
     q = q * scale
-    state = (
-        q.new_zeros(batch, heads, v.shape[-1], key_dim) if initial_state is None else initial_state
-    )
+    state = q.new_zeros(batch, heads, v.shape[-1], key_dim) if initial_state is None else initial_state
     outputs = []
 
     for token in range(sequence):
@@ -63,24 +61,14 @@ def chunk_forward(
     beta_key = k * beta[..., None]
 
     q, k, v, beta_key = (
-        tensor.reshape(batch, chunk_count, _CHUNK_SIZE, heads, tensor.shape[-1]).permute(
-            0, 3, 1, 2, 4
-        )
+        tensor.reshape(batch, chunk_count, _CHUNK_SIZE, heads, tensor.shape[-1]).permute(0, 3, 1, 2, 4)
         for tensor in (q, k, v, beta_key)
     )
-    cumulative_decay = (
-        log_decay.reshape(batch, chunk_count, _CHUNK_SIZE, heads).permute(0, 3, 1, 2).cumsum(-1)
-    )
+    cumulative_decay = log_decay.reshape(batch, chunk_count, _CHUNK_SIZE, heads).permute(0, 3, 1, 2).cumsum(-1)
 
-    decay_matrix = (
-        (cumulative_decay.unsqueeze(-1) - cumulative_decay.unsqueeze(-2)).tril().exp().tril()
-    )
-    diagonal_and_upper = torch.triu(
-        torch.ones(_CHUNK_SIZE, _CHUNK_SIZE, dtype=torch.bool, device=q.device)
-    )
-    transition = -((beta_key @ k.transpose(-1, -2)) * decay_matrix).masked_fill(
-        diagonal_and_upper, 0
-    )
+    decay_matrix = (cumulative_decay.unsqueeze(-1) - cumulative_decay.unsqueeze(-2)).tril().exp().tril()
+    diagonal_and_upper = torch.triu(torch.ones(_CHUNK_SIZE, _CHUNK_SIZE, dtype=torch.bool, device=q.device))
+    transition = -((beta_key @ k.transpose(-1, -2)) * decay_matrix).masked_fill(diagonal_and_upper, 0)
 
     for row in range(1, _CHUNK_SIZE):
         transition[..., row, :row] = transition[..., row, :row].clone() + (
@@ -91,23 +79,17 @@ def chunk_forward(
     v = transition @ v
     decayed_key = transition @ (beta_key * cumulative_decay.exp()[..., None])
 
-    state = (
-        q.new_zeros(batch, heads, key_dim, value_dim)
-        if initial_state is None
-        else initial_state.transpose(-1, -2)
-    )
+    state = q.new_zeros(batch, heads, key_dim, value_dim) if initial_state is None else initial_state.transpose(-1, -2)
     output = torch.zeros_like(v)
-    strictly_upper = torch.triu(
-        torch.ones(_CHUNK_SIZE, _CHUNK_SIZE, dtype=torch.bool, device=q.device), diagonal=1
-    )
+    strictly_upper = torch.triu(torch.ones(_CHUNK_SIZE, _CHUNK_SIZE, dtype=torch.bool, device=q.device), diagonal=1)
 
     for chunk in range(chunk_count):
         chunk_query = q[:, :, chunk]
         chunk_key = k[:, :, chunk]
         chunk_value = v[:, :, chunk]
-        attention = (
-            (chunk_query @ chunk_key.transpose(-1, -2)) * decay_matrix[:, :, chunk]
-        ).masked_fill(strictly_upper, 0)
+        attention = ((chunk_query @ chunk_key.transpose(-1, -2)) * decay_matrix[:, :, chunk]).masked_fill(
+            strictly_upper, 0
+        )
         corrected_value = chunk_value - (decayed_key[:, :, chunk] @ state)
         prior_output = (chunk_query * cumulative_decay[:, :, chunk, :, None].exp()) @ state
         output[:, :, chunk] = prior_output + attention @ corrected_value
@@ -115,9 +97,7 @@ def chunk_forward(
         final_decay = cumulative_decay[:, :, chunk, -1, None]
         state = (
             state * final_decay[..., None].exp()
-            + (
-                chunk_key * (final_decay - cumulative_decay[:, :, chunk]).exp()[..., None]
-            ).transpose(-1, -2)
+            + (chunk_key * (final_decay - cumulative_decay[:, :, chunk]).exp()[..., None]).transpose(-1, -2)
             @ corrected_value
         )
 

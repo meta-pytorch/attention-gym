@@ -223,9 +223,7 @@ def mxfp8_block_values(values: torch.Tensor, exponents: torch.Tensor) -> torch.T
     return blocks.flatten(-2).to(torch.bfloat16)
 
 
-def quantize_dequantize(
-    quant: ActivationQuant, x: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor | None]:
+def quantize_dequantize(quant: ActivationQuant, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
     """bf16 ``(rows, K)`` ``x`` quantized per ``quant`` and decoded: the bf16 block values and,
     for NVFP4, each row's fp32 ``amax`` (the value of block value 1536 is ``amax``, so
     ``x ~ block values * amax / 1536``). MXFP8 has no global scale (None)."""
