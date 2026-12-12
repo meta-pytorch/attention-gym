@@ -374,6 +374,11 @@ def derive_scope(chan, cluster) -> Scope:
             {c: full for c in ranks},
             {c: empty for c in ranks},
             tx,
+            # No producer tail: on Blackwell and Rubin a CTA does not finish exiting while its
+            # own tcgen05.commit arrivals are pending. NVIDIA's CuTeDSL team describes this as
+            # hardware behavior the PTX spec does not state; exit does not wait for arrivals
+            # another CTA's commits send it, so cross-CTA UMMA releases below do tail.
+            # https://gist.github.com/drisspg/432df41753f97f7c419223a541d6d074
             tail=False,
             full_mask=local_mask("producer", chan.producers),
             empty_mask=local_mask("consumer", chan.consumers),
