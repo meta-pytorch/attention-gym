@@ -30,8 +30,7 @@ _SUPPORTED_FUSED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 # implementation.
 torch.library.define(
     "attn_gym::_gate_transform_fwd",
-    "(Tensor raw_gate, Tensor A_log, Tensor dt_bias, str kind, float lower_bound, bool fastmath)"
-    " -> Tensor",
+    "(Tensor raw_gate, Tensor A_log, Tensor dt_bias, str kind, float lower_bound, bool fastmath) -> Tensor",
 )
 torch.library.define(
     "attn_gym::_gate_transform_bwd",
@@ -44,9 +43,7 @@ def _triton_backend():
     try:
         return importlib.import_module("attn_gym.linear._delta_rule.triton.gate_transform")
     except ImportError as error:
-        raise ImportError(
-            "gate_transform(impl='fused') requires CUDA with Triton support"
-        ) from error
+        raise ImportError("gate_transform(impl='fused') requires CUDA with Triton support") from error
 
 
 # The Triton gate kernels serve every CUDA architecture, both kinds, both gate shapes and any
@@ -134,9 +131,7 @@ def _validate_lower_bound(kind: GateTransform, lower_bound: float | None) -> flo
         # Softplus has no floor; a fixed 0.0 keeps the fused compile-cache key stable.
         return 0.0
     if isinstance(lower_bound, bool) or not isinstance(lower_bound, Real):
-        raise TypeError(
-            f"kind='bounded' requires a real lower_bound, got {type(lower_bound).__name__}"
-        )
+        raise TypeError(f"kind='bounded' requires a real lower_bound, got {type(lower_bound).__name__}")
     lower_bound = float(lower_bound)
     if not -float_info.max <= lower_bound <= 0.0:
         raise ValueError(f"lower_bound must be finite and nonpositive, got {lower_bound}")
@@ -146,22 +141,16 @@ def _validate_lower_bound(kind: GateTransform, lower_bound: float | None) -> flo
 def _validate_gate_inputs(raw_gate: torch.Tensor, A_log: torch.Tensor, dt_bias: torch.Tensor):
     """Validate the backend-neutral contract shared by both gate shapes."""
     if raw_gate.ndim not in (3, 4):
-        raise ValueError(
-            f"raw_gate must have shape [B, T, H] or [B, T, H, D], got {tuple(raw_gate.shape)}"
-        )
+        raise ValueError(f"raw_gate must have shape [B, T, H] or [B, T, H, D], got {tuple(raw_gate.shape)}")
     if not raw_gate.dtype.is_floating_point:
         raise TypeError("raw_gate must use a floating-point dtype")
     heads = raw_gate.shape[2]
     if A_log.shape != (heads,) or A_log.dtype != torch.float32:
-        raise ValueError(
-            f"A_log must be float32 with shape {(heads,)}, "
-            f"got {tuple(A_log.shape)} and {A_log.dtype}"
-        )
+        raise ValueError(f"A_log must be float32 with shape {(heads,)}, got {tuple(A_log.shape)} and {A_log.dtype}")
     bias_shape = tuple(raw_gate.shape[2:])
     if dt_bias.shape != bias_shape or dt_bias.dtype != torch.float32:
         raise ValueError(
-            f"dt_bias must be float32 with shape {bias_shape}, "
-            f"got {tuple(dt_bias.shape)} and {dt_bias.dtype}"
+            f"dt_bias must be float32 with shape {bias_shape}, got {tuple(dt_bias.shape)} and {dt_bias.dtype}"
         )
     if not all(tensor.device == raw_gate.device for tensor in (A_log, dt_bias)):
         raise ValueError("gate_transform inputs must be on the same device")

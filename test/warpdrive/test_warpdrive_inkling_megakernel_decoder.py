@@ -15,9 +15,7 @@ from attn_gym.testing.kda import assert_relative_rms_within
 from attn_gym.warpdrive.examples.inkling_megakernel import ref
 from attn_gym.warpdrive.examples.inkling_megakernel.megakernel import InklingHeadMegakernel
 
-pytestmark = pytest.mark.usefixtures(
-    "requires_sm100_or_sm121", "fp32_bf16_matmul_reductions", "release_cuda_memory"
-)
+pytestmark = pytest.mark.usefixtures("requires_sm100_or_sm121", "fp32_bf16_matmul_reductions", "release_cuda_memory")
 
 # Logits differ from the oracle's where a bf16 rounding of an LM-head output or of the
 # normalized final state flips: one bf16 ulp of a logit (2 ** -3 at |logit| in [16, 32)), at
@@ -25,9 +23,7 @@ pytestmark = pytest.mark.usefixtures(
 HEAD_ATOL = 0.13
 
 
-@pytest.mark.parametrize(
-    ("tokens", "block_counts"), [(1, (4, 1, 3)), (4, (3,))], ids=["one-token", "verify-block"]
-)
+@pytest.mark.parametrize(("tokens", "block_counts"), [(1, (4, 1, 3)), (4, (3,))], ids=["one-token", "verify-block"])
 @torch.no_grad()
 def test_head_random_weights(tokens, block_counts):
     """The head launch against ``ref.hidden_states``' last block residual and norm and

@@ -20,8 +20,7 @@ MODES = ("strict", "warn", "off")
 MAX_NODES = 10_000
 MAX_EDGES = 30_000
 OVERRIDE = (
-    'Override with unchecked("liveness", reason=...) around the ops, or liveness_check="warn" '
-    'or "off" on the kernel.'
+    'Override with unchecked("liveness", reason=...) around the ops, or liveness_check="warn" or "off" on the kernel.'
 )
 
 
@@ -139,9 +138,7 @@ def _channels(kernel) -> dict[str, Channel]:
     if kernel.cluster.size != 1:
         raise Unsupported("cross-CTA placement")
     if kernel._ws_raw_bars or kernel._ws_raw_barrier_access:
-        raise Unsupported(
-            f"raw barriers: {kernel._ws_raw_barrier_access or list(kernel._ws_raw_bars)}"
-        )
+        raise Unsupported(f"raw barriers: {kernel._ws_raw_barrier_access or list(kernel._ws_raw_bars)}")
     channels = {}
     for name, ch in kernel._ws_chans.items():
         sides = (("consumer", ch.consumers), ("producer", ch.producers))
@@ -154,13 +151,9 @@ def _channels(kernel) -> dict[str, Channel]:
         report = kernel._ws_results.tma.get(name)
         if isinstance(ch.producer, Tma) and (report is None or report.verdict != "verified"):
             raise Unsupported(f"TMA copies of {name} are not verified")
-        if not modeled(ch.producer) or not all(
-            modeled(ch.mechanism("consumer", ri.role)) for ri, _ in ch.consumers
-        ):
+        if not modeled(ch.producer) or not all(modeled(ch.mechanism("consumer", ri.role)) for ri, _ in ch.consumers):
             raise Unsupported(f"signal mechanism of {name} is not modeled")
-        if ch.turnstile or any(
-            ch.sharing(side) is Sharing.EXCLUSIVE and not ch.fixed for side, _ in sides
-        ):
+        if ch.turnstile or any(ch.sharing(side) is Sharing.EXCLUSIVE and not ch.fixed for side, _ in sides):
             raise Unsupported(f"unknown epoch correspondence on {name}")
         channels[name] = Channel(
             ch.n,
@@ -220,12 +213,8 @@ def _events(role, channels: dict[str, Channel], barrier_users: dict) -> list:
                     case "tail" if ch.named or ch.walks.get(role.name, (0, 1))[1] > 1:
                         raise Unsupported(f"named or rotating tail: {site}")
                     case "commit" if ch.tma and stage not in copied:
-                        raise Unsupported(
-                            f"TMA stage committed without reading its barrier: {site}"
-                        )
-                    case (
-                        "acquire" | "wait" | "commit" | "release" | "peek" | "tail" | "rendezvous"
-                    ):
+                        raise Unsupported(f"TMA stage committed without reading its barrier: {site}")
+                    case "acquire" | "wait" | "commit" | "release" | "peek" | "tail" | "rendezvous":
                         pass
                     case _:
                         raise Unsupported(f"{name}.{kind} or span: {site}")
@@ -292,9 +281,7 @@ def _ops(channels: dict[str, Channel], events: dict[str, list], trips: int) -> l
     return ops
 
 
-def analyze(
-    channels: dict[str, Channel], ops: list[Op], looped: frozenset = frozenset()
-) -> Liveness:
+def analyze(channels: dict[str, Channel], ops: list[Op], looped: frozenset = frozenset()) -> Liveness:
     """Check normalized operations; unsupported input and internal failures stay unverified.
 
     ``looped`` names the channels with ops in a runtime loop: their counts come from a chosen

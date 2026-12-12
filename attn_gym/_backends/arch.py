@@ -53,6 +53,4 @@ def device_runs_sm100_kernels(device: torch.device | int) -> bool:
 
 def cuda_runs_sm100_kernels(device: torch.device | int | None = None) -> bool:
     """Return whether CUDA is available and ``device`` runs the SM100-family kernels."""
-    return torch.cuda.is_available() and runs_sm100_kernels(
-        torch.cuda.get_device_capability(device)
-    )
+    return torch.cuda.is_available() and runs_sm100_kernels(torch.cuda.get_device_capability(device))

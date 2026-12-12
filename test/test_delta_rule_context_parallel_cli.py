@@ -16,9 +16,7 @@ from examples.linear.delta_rule_training import packed_sequence_metadata
 
 @pytest.mark.parametrize("explicit_lengths", [False, True])
 @pytest.mark.parametrize("legacy_names", [False, True])
-def test_cli_uses_shared_packed_data_and_familiar_options(
-    monkeypatch, explicit_lengths, legacy_names
-):
+def test_cli_uses_shared_packed_data_and_familiar_options(monkeypatch, explicit_lengths, legacy_names):
     monkeypatch.setattr(cp, "distributed_device", lambda: nullcontext(torch.device("cpu")))
     monkeypatch.setattr(cp.dist, "get_rank", lambda: 1)
     monkeypatch.setattr(cp.dist, "get_world_size", lambda: 3)

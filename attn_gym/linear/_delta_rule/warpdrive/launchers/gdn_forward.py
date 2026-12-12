@@ -81,9 +81,7 @@ def run_forward_on_current_device(
         raise ValueError("all inputs must be on q.device")
     if any(not tensor_supports_tma(tensor) for tensor in (q, k, value)):
         raise TypeError("q, k, and value require a TMA-compatible inner mode")
-    if any(
-        not tensor_supports_contiguous_dim(tensor, alignment_bytes=4) for tensor in (gate, beta)
-    ):
+    if any(not tensor_supports_contiguous_dim(tensor, alignment_bytes=4) for tensor in (gate, beta)):
         raise TypeError("gate and beta require a contiguous, element-aligned head mode")
     validate_packed_offsets(cu_seqlens, q.device, alignment_bytes=8)
 

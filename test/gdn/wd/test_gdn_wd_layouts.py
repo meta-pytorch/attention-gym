@@ -23,9 +23,7 @@ pytestmark = pytest.mark.skipif(
 
 def pad_last_mode(tensor: torch.Tensor, padding: int = 8) -> torch.Tensor:
     """Copy a tensor into aligned rows with padding after the contiguous mode."""
-    storage = torch.empty(
-        *tensor.shape[:-1], tensor.shape[-1] + padding, dtype=tensor.dtype, device=tensor.device
-    )
+    storage = torch.empty(*tensor.shape[:-1], tensor.shape[-1] + padding, dtype=tensor.dtype, device=tensor.device)
     return storage[..., : tensor.shape[-1]].copy_(tensor)
 
 
@@ -62,16 +60,12 @@ def pad_state_rows(tensor: torch.Tensor, padding: int = 4) -> torch.Tensor:
 def test_gdn_wd_outer_strides_match_compact_forward_and_backward(pad_state) -> None:
     """Dynamic outer strides must preserve all forward and backward values. State rows padded
     to a 16-byte (not 32-byte) multiple are legal: the host checks 16-byte alignment."""
-    inputs = make_gdn_test_inputs(
-        (65, 63), key_heads=2, value_heads=2, dtype=torch.bfloat16, seed=211
-    )
+    inputs = make_gdn_test_inputs((65, 63), key_heads=2, value_heads=2, dtype=torch.bfloat16, seed=211)
     q, k, value, gate, beta, state, cu_seqlens = inputs
     torch.manual_seed(223)
     d_output = torch.randn_like(value)
     d_final_state = torch.randn_like(state)
-    expected_forward = run_forward(
-        q, k, value, gate, beta, cu_seqlens, state, scale=None, output_final_state=True
-    )
+    expected_forward = run_forward(q, k, value, gate, beta, cu_seqlens, state, scale=None, output_final_state=True)
     expected_backward = chunk_gdn_bwd_warpdrive_packed(
         q,
         k,
@@ -174,9 +168,7 @@ def test_gdn_wd_forced_int64_forward_backward_matches_int32(monkeypatch) -> None
     torch.manual_seed(233)
     d_output = torch.randn_like(value)
     d_final_state = torch.randn_like(state)
-    expected_forward = run_forward(
-        q, k, value, gate, beta, cu_seqlens, state, scale=None, output_final_state=True
-    )
+    expected_forward = run_forward(q, k, value, gate, beta, cu_seqlens, state, scale=None, output_final_state=True)
     expected_backward = chunk_gdn_bwd_warpdrive_packed(
         q, k, value, gate, beta, d_output, cu_seqlens, state, d_final_state
     )
@@ -193,9 +185,7 @@ def test_gdn_wd_forced_int64_forward_backward_matches_int32(monkeypatch) -> None
             return True
 
         monkeypatch.setattr(module, "requires_int64_abi", force_wide)
-    actual_forward = run_forward(
-        q, k, value, gate, beta, cu_seqlens, state, scale=None, output_final_state=True
-    )
+    actual_forward = run_forward(q, k, value, gate, beta, cu_seqlens, state, scale=None, output_final_state=True)
     assert forced_calls, "forward did not invoke a forced int64 selector"
     forced_calls.clear()
     actual_backward = chunk_gdn_bwd_warpdrive_packed(
@@ -236,9 +226,7 @@ def test_gdn_wd_accepts_four_byte_aligned_gate_and_beta() -> None:
             scale=None,
             output_final_state=True,
         )
-        backward = chunk_gdn_bwd_warpdrive_packed(
-            q, k, value, gate_input, beta_input, d_output, cu_seqlens, state
-        )
+        backward = chunk_gdn_bwd_warpdrive_packed(q, k, value, gate_input, beta_input, d_output, cu_seqlens, state)
         results.append((*forward, *(g for g in backward if g is not None)))
     for actual, expected in zip(results[1], results[0], strict=True):
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
@@ -254,19 +242,13 @@ def test_gdn_wd_active_offsets_past_int32_match_compact() -> None:
         (2,), key_heads=1, value_heads=1, dtype=torch.bfloat16, seed=237
     )
     d_output = torch.randn_like(value)
-    expected_forward = run_forward(
-        q, k, value, gate, beta, cu_seqlens, None, scale=None, output_final_state=False
-    )
-    expected_backward = chunk_gdn_bwd_warpdrive_packed(
-        q, k, value, gate, beta, d_output, cu_seqlens
-    )
+    expected_forward = run_forward(q, k, value, gate, beta, cu_seqlens, None, scale=None, output_final_state=False)
+    expected_backward = chunk_gdn_bwd_warpdrive_packed(q, k, value, gate, beta, d_output, cu_seqlens)
 
     active_stride = 2**31 + 128
 
     def wide_tokens(tensor: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        storage = torch.empty(
-            active_stride + tensor.shape[-1], dtype=tensor.dtype, device=tensor.device
-        )
+        storage = torch.empty(active_stride + tensor.shape[-1], dtype=tensor.dtype, device=tensor.device)
         view = torch.as_strided(
             storage,
             tensor.shape,
@@ -288,9 +270,7 @@ def test_gdn_wd_active_offsets_past_int32_match_compact() -> None:
         scale=None,
         output_final_state=False,
     )
-    actual_backward = chunk_gdn_bwd_warpdrive_packed(
-        wide_q, wide_k, value, gate, beta, d_output, cu_seqlens
-    )
+    actual_backward = chunk_gdn_bwd_warpdrive_packed(wide_q, wide_k, value, gate, beta, d_output, cu_seqlens)
     torch.testing.assert_close(actual_forward[0], expected_forward[0], rtol=0, atol=0)
     for actual, expected in zip(actual_backward, expected_backward, strict=True):
         if actual is None:
@@ -313,9 +293,7 @@ def test_gdn_wd_oversized_singleton_stride_executes_int64_path() -> None:
         device=gate.device,
     ).copy_(gate)
     assert requires_int64_abi(wide_gate)
-    expected = run_forward(
-        q, k, value, gate, beta, cu_seqlens, state, scale=None, output_final_state=True
-    )
+    expected = run_forward(q, k, value, gate, beta, cu_seqlens, state, scale=None, output_final_state=True)
     actual = run_forward(
         q,
         k,
@@ -340,9 +318,7 @@ def test_gdn_wd_terminal_capacity_slack_is_not_read() -> None:
     torch.manual_seed(251)
     d_output = torch.randn_like(value)
     d_final_state = torch.randn_like(state)
-    expected_forward = run_forward(
-        q, k, value, gate, beta, cu_seqlens, state, scale=None, output_final_state=True
-    )
+    expected_forward = run_forward(q, k, value, gate, beta, cu_seqlens, state, scale=None, output_final_state=True)
     expected_backward = chunk_gdn_bwd_warpdrive_packed(
         q,
         k,
@@ -363,12 +339,8 @@ def test_gdn_wd_terminal_capacity_slack_is_not_read() -> None:
         return torch.cat((tensor, poison), dim=1)
 
     q_slack, k_slack, value_slack = (poison_rows(tensor) for tensor in (q, k, value))
-    gate_slack = torch.cat(
-        (gate, torch.full((1, slack, gate.shape[2]), 20.0, device=gate.device)), dim=1
-    )
-    beta_slack = torch.cat(
-        (beta, torch.full((1, slack, beta.shape[2]), torch.inf, device=beta.device)), dim=1
-    )
+    gate_slack = torch.cat((gate, torch.full((1, slack, gate.shape[2]), 20.0, device=gate.device)), dim=1)
+    beta_slack = torch.cat((beta, torch.full((1, slack, beta.shape[2]), torch.inf, device=beta.device)), dim=1)
     d_output_slack = poison_rows(d_output)
     actual_forward = run_forward(
         q_slack,
@@ -393,14 +365,10 @@ def test_gdn_wd_terminal_capacity_slack_is_not_read() -> None:
         d_final_state,
     )
     active_tokens = q.shape[1]
-    torch.testing.assert_close(
-        actual_forward[0][:, :active_tokens], expected_forward[0], rtol=0, atol=0
-    )
+    torch.testing.assert_close(actual_forward[0][:, :active_tokens], expected_forward[0], rtol=0, atol=0)
     assert actual_forward[1] is not None and expected_forward[1] is not None
     torch.testing.assert_close(actual_forward[1], expected_forward[1], rtol=0, atol=0)
-    for index, (actual, expected) in enumerate(
-        zip(actual_backward, expected_backward, strict=True)
-    ):
+    for index, (actual, expected) in enumerate(zip(actual_backward, expected_backward, strict=True)):
         assert actual is not None and expected is not None
         if index < 5:
             torch.testing.assert_close(actual[:, :active_tokens], expected, rtol=0, atol=0)

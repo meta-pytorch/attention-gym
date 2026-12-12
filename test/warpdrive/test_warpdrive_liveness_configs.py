@@ -54,9 +54,7 @@ def example(name: str, kernel: tuple[str, str, str], expected: str, **kwargs):
         example("ex_pgemm_clc_single", PGEMM, SCHEDULER, schedule=wd.ClusterLaunchControl()),
         # Softmax fills n_blocks - 1 in its loop, correction takes n_blocks.
         example("fa4_single", FA4, COUNTS),
-        example(
-            "fa4_clc_pair", FA4, CLUSTER, schedule=wd.ClusterLaunchControl(), cluster=wd.CtaPair()
-        ),
+        example("fa4_clc_pair", FA4, CLUSTER, schedule=wd.ClusterLaunchControl(), cluster=wd.CtaPair()),
         example(
             "fa4_clc_pair_splitp",
             FA4,
@@ -107,7 +105,5 @@ def test_indexer_liveness_coverage(heads, head_dim, monkeypatch):
         reports.append(result.line())
 
     monkeypatch.setattr(liveness, "report", capture)
-    indexer._compile_scores.__wrapped__(
-        torch.bfloat16, heads, head_dim, True, 1, False, True, False
-    )
+    indexer._compile_scores.__wrapped__(torch.bfloat16, heads, head_dim, True, 1, False, True, False)
     assert reports and all(line.startswith(FOUND) for line in reports), reports

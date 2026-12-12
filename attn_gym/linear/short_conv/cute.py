@@ -64,9 +64,7 @@ from attn_gym.types import KernelOptionSpec, validate_kernel_options
 from attn_gym.utils import cdiv
 from attn_gym.warpdrive.scheduling import INT32_MAX, OneShot
 
-SHORT_CONV_DTYPES = {
-    dtype: cute_dtype(dtype) for dtype in (torch.float16, torch.bfloat16, torch.float32)
-}
+SHORT_CONV_DTYPES = {dtype: cute_dtype(dtype) for dtype in (torch.float16, torch.bfloat16, torch.float32)}
 
 
 _PERSISTENT_TMA_DX_CTAS_PER_SM = 8
@@ -79,9 +77,7 @@ def _persistent_tma_dx_workers(
 ) -> int:
     """Return the hardware-bound worker cap; the launcher clamps it to runtime T."""
     channel_blocks = cdiv(channels, config.threads * config.channels_per_thread)
-    device_workers = (
-        get_device_properties(device).multi_processor_count * _PERSISTENT_TMA_DX_CTAS_PER_SM
-    )
+    device_workers = get_device_properties(device).multi_processor_count * _PERSISTENT_TMA_DX_CTAS_PER_SM
     return cdiv(device_workers, channel_blocks)
 
 
@@ -184,9 +180,7 @@ def _sequence_grid(sequences: int) -> str:
     return OneShot.grid_for((1, 1, sequences))
 
 
-def _time_grid(
-    rows: int, packed: bool, tokens: int, channels: int, config: ShortConvConfig
-) -> str:
+def _time_grid(rows: int, packed: bool, tokens: int, channels: int, config: ShortConvConfig) -> str:
     """Pick the static grid of NOTE [Long-sequence launch grids] for one time-tiled launch over
     ``rows`` dense batch rows (one packed row), or raise when no grid can launch the space."""
     space = (
@@ -230,11 +224,7 @@ def _input_tma_schedule(dtype: torch.dtype, packed: bool) -> ShortConvConfig | N
 
 def _validate_channel_contiguous_input(x: torch.Tensor, *, allow_meta: bool) -> None:
     """A raw Meta dispatch has no physical device; CUDA and fake-CUDA use the same metadata."""
-    if (
-        x.dtype not in SHORT_CONV_DTYPES
-        or not (x.is_cuda or (allow_meta and x.is_meta))
-        or x.stride(-1) != 1
-    ):
+    if x.dtype not in SHORT_CONV_DTYPES or not (x.is_cuda or (allow_meta and x.is_meta)) or x.stride(-1) != 1:
         raise ValueError("x must be a CUDA FP16, BF16, or FP32 tensor with contiguous channels")
 
 
@@ -253,9 +243,7 @@ def _validate_inputs(
         raise ValueError(f"x must have positive B, T, and C dimensions, got {tuple(x.shape)}")
     _validate_channel_contiguous_input(x, allow_meta=allow_meta)
     if weight.ndim != 2 or weight.shape[0] != x.shape[2] or weight.shape[1] < 1:
-        raise ValueError(
-            f"weight must have shape [C, W] with W positive, got {tuple(weight.shape)}"
-        )
+        raise ValueError(f"weight must have shape [C, W] with W positive, got {tuple(weight.shape)}")
     if weight.dtype != x.dtype or weight.device != x.device or not weight.is_contiguous():
         raise ValueError("weight must match x dtype and be contiguous on x.device")
     if cu_seqlens is not None:
@@ -266,14 +254,8 @@ def _validate_inputs(
         state_sequences = x.shape[0] if cu_seqlens is None else cu_seqlens.shape[0] - 1
         expected_state = (state_sequences, weight.shape[1] - 1, x.shape[2])
         if initial_state.shape != expected_state:
-            raise ValueError(
-                f"initial_state must have shape {expected_state}, got {tuple(initial_state.shape)}"
-            )
-        if (
-            initial_state.dtype != x.dtype
-            or initial_state.device != x.device
-            or not initial_state.is_contiguous()
-        ):
+            raise ValueError(f"initial_state must have shape {expected_state}, got {tuple(initial_state.shape)}")
+        if initial_state.dtype != x.dtype or initial_state.device != x.device or not initial_state.is_contiguous():
             raise ValueError("initial_state must match x dtype and be contiguous on x.device")
 
 
@@ -297,15 +279,10 @@ def _validate_sequence_vector(
 ) -> None:
     """Validate an optional contiguous per-sequence vector on ``x.device``."""
     if tensor is not None and (
-        tensor.shape != (sequences,)
-        or tensor.dtype != dtype
-        or tensor.device != x.device
-        or not tensor.is_contiguous()
+        tensor.shape != (sequences,) or tensor.dtype != dtype or tensor.device != x.device or not tensor.is_contiguous()
     ):
         dtype_name = str(dtype).removeprefix("torch.")
-        raise ValueError(
-            f"{name} must be contiguous {dtype_name} with shape ({sequences},) on x.device"
-        )
+        raise ValueError(f"{name} must be contiguous {dtype_name} with shape ({sequences},) on x.device")
 
 
 def _validate_decode_inputs(
@@ -321,14 +298,10 @@ def _validate_decode_inputs(
     if x.ndim != 2:
         raise ValueError(f"x must have shape [num_sequences, C], got {tuple(x.shape)}")
     if x.shape[0] < 1 or x.shape[1] < 1:
-        raise ValueError(
-            f"x must have positive sequence and channel dimensions, got {tuple(x.shape)}"
-        )
+        raise ValueError(f"x must have positive sequence and channel dimensions, got {tuple(x.shape)}")
     _validate_channel_contiguous_input(x, allow_meta=allow_meta)
     if weight.ndim != 2 or weight.shape[0] != x.shape[1] or weight.shape[1] < 2:
-        raise ValueError(
-            f"weight must have shape [{x.shape[1]}, W] with W >= 2, got {tuple(weight.shape)}"
-        )
+        raise ValueError(f"weight must have shape [{x.shape[1]}, W] with W >= 2, got {tuple(weight.shape)}")
     if weight.dtype != x.dtype or weight.device != x.device or not weight.is_contiguous():
         raise ValueError("weight must match x dtype and be contiguous on x.device")
 
@@ -361,10 +334,7 @@ def _validate_paged_inputs(
     channels = x.shape[2]
     expected_tail = (weight.shape[1] - 1, channels)
     if state.ndim != 3 or state.shape[1:] != expected_tail or state.shape[0] < 1:
-        raise ValueError(
-            f"state must have shape [num_slots, {expected_tail[0]}, {channels}], "
-            f"got {tuple(state.shape)}"
-        )
+        raise ValueError(f"state must have shape [num_slots, {expected_tail[0]}, {channels}], got {tuple(state.shape)}")
     _validate_state_pool(x, weight, state)
     _validate_sequence_vector(x, state_indices, sequences, torch.int32, "state_indices")
     _validate_sequence_vector(x, has_initial_state, sequences, torch.bool, "has_initial_state")
@@ -418,9 +388,7 @@ class _TrainingProblem:
         self.x = x
         self.weight = align_tensor_base(weight)
         self.offsets = cu_seqlens
-        self.state = (
-            None if initial_state is None else align_tensor_base(initial_state).flatten(0, 1)
-        )
+        self.state = None if initial_state is None else align_tensor_base(initial_state).flatten(0, 1)
         self.activation = activation
 
     def _static(self, config: ShortConvConfig, alignment: int) -> tuple:
@@ -472,9 +440,7 @@ class _TrainingProblem:
         workers = 0
         if persistent:
             if not (packed and eligible):
-                raise ValueError(
-                    "persistent TMA input gradients require a packed staged specialization"
-                )
+                raise ValueError("persistent TMA input gradients require a packed staged specialization")
             if not use_tma:
                 raise ValueError(
                     "persistent TMA input gradients require x's base and outer strides to be "
@@ -493,14 +459,10 @@ class _TrainingProblem:
         )
         return _KernelCall(kernel, (x, self.weight, dy, dx, self.offsets, self.state, x.shape[1]))
 
-    def weight_gradient(
-        self, config: ShortConvConfig, dy: torch.Tensor, partials: torch.Tensor
-    ) -> _KernelCall:
+    def weight_gradient(self, config: ShortConvConfig, dy: torch.Tensor, partials: torch.Tensor) -> _KernelCall:
         x = self.x
         # Unlike dX, dW has a staged default even for dense FP32.
-        selected = ShortConvTunedConfig.default(
-            x.dtype, packed=self.offsets is not None
-        ).weight_gradient
+        selected = ShortConvTunedConfig.default(x.dtype, packed=self.offsets is not None).weight_gradient
         # Portable dW also uses the widest aligned signature, independently of TMA eligibility.
         alignment = _input_alignment(x, config, tma=True)
         use_tma = alignment == TMA_ALIGNMENT_BYTES and _supports_tma(
@@ -510,19 +472,13 @@ class _TrainingProblem:
             self.weight.shape[1],
             get_device_properties(x.device).major,
         )
-        kernel_type = (
-            CausalConv1dSiluWeightGradientPartialsTma
-            if use_tma
-            else CausalConv1dSiluWeightGradientPartials
-        )
+        kernel_type = CausalConv1dSiluWeightGradientPartialsTma if use_tma else CausalConv1dSiluWeightGradientPartials
         kernel = kernel_type.get_or_build(
             *self._static(config, alignment),
             _needs_int64(x, self.weight, dy, partials, self.state),
             self.grid(config),
         )
-        return _KernelCall(
-            kernel, (x, self.weight, dy, partials, self.offsets, self.state, x.shape[1])
-        )
+        return _KernelCall(kernel, (x, self.weight, dy, partials, self.offsets, self.state, x.shape[1]))
 
     def partials(self, config: ShortConvConfig) -> torch.Tensor:
         batches, tokens, channels = self.x.shape
@@ -541,9 +497,7 @@ def _launch_forward(
     *,
     activation: str | None,
 ) -> torch.Tensor:
-    problem = _TrainingProblem(
-        x, weight, cu_seqlens, initial_state, resolve_activation(activation)
-    )
+    problem = _TrainingProblem(x, weight, cu_seqlens, initial_state, resolve_activation(activation))
     output = x.new_empty(x.shape)
     call = problem.forward(config, output.flatten(0, 1))
     _compile_forward(call.kernel)(*call.operands)
@@ -564,14 +518,10 @@ def _launch_backward(
     activation: str | None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """Launch on ``x`` in place; autograd routes its contiguous gradient back through any view."""
-    problem = _TrainingProblem(
-        x, weight, cu_seqlens, initial_state, resolve_activation(activation)
-    )
+    problem = _TrainingProblem(x, weight, cu_seqlens, initial_state, resolve_activation(activation))
     dy = align_tensor_base(grad_output.contiguous()).flatten(0, 1)
     grad_x = x.new_empty(x.shape)
-    dx = problem.input_gradient(
-        input_config, dy, grad_x.flatten(0, 1), persistent=persistent_tma_input_gradient
-    )
+    dx = problem.input_gradient(input_config, dy, grad_x.flatten(0, 1), persistent=persistent_tma_input_gradient)
     _compile_input_gradient(dx.kernel)(*dx.operands)
     partials = problem.partials(weight_config)
     dw = problem.weight_gradient(weight_config, dy, partials)
@@ -683,11 +633,7 @@ def _candidate_configs(
     else:  # pragma: no cover - internal callers use the literals above.
         raise ValueError(f"unknown short-convolution kernel kind {kind!r}")
     candidates = (*candidates, _compatible_config(default, channels))
-    return tuple(
-        dict.fromkeys(
-            config for config in candidates if channels % config.channels_per_thread == 0
-        )
-    )
+    return tuple(dict.fromkeys(config for config in candidates if channels % config.channels_per_thread == 0))
 
 
 def tune_causal_conv1d(
@@ -890,9 +836,7 @@ def _cute_short_conv_fwd_cuda(
     *,
     activation: str | None = None,
 ) -> torch.Tensor:
-    return _launch_forward(
-        x, weight, ShortConvConfig(*schedule), cu_seqlens, initial_state, activation=activation
-    )
+    return _launch_forward(x, weight, ShortConvConfig(*schedule), cu_seqlens, initial_state, activation=activation)
 
 
 torch.library.impl("attn_gym::_cute_short_conv_fwd", "CUDA", _cute_short_conv_fwd_cuda)
@@ -1031,9 +975,7 @@ def _forward_fake(x: torch.Tensor, *args, **kwargs) -> torch.Tensor:
 
 
 @torch.library.register_fake("attn_gym::_cute_short_conv_decode")
-def _decode_fake(
-    x, weight, state, state_indices, schedule=None, *, activation=None, has_initial_state=None
-):
+def _decode_fake(x, weight, state, state_indices, schedule=None, *, activation=None, has_initial_state=None):
     _validate_decode_inputs(x, weight, state, state_indices, has_initial_state, allow_meta=True)
     if schedule is not None:
         _validate_config(ShortConvConfig(*schedule), x.shape[1], "forward_config")
@@ -1041,19 +983,13 @@ def _decode_fake(
 
 
 @torch.library.register_fake("attn_gym::_cute_short_conv_paged_fwd")
-def _paged_forward_fake(
-    x, weight, state, state_indices, has_initial_state, cu_seqlens, *, activation=None
-):
-    _validate_paged_inputs(
-        x, weight, state, state_indices, has_initial_state, cu_seqlens, allow_meta=True
-    )
+def _paged_forward_fake(x, weight, state, state_indices, has_initial_state, cu_seqlens, *, activation=None):
+    _validate_paged_inputs(x, weight, state, state_indices, has_initial_state, cu_seqlens, allow_meta=True)
     return x.new_empty(x.shape)
 
 
 @torch.library.register_fake("attn_gym::_cute_short_conv_bwd")
-def _backward_fake(
-    x: torch.Tensor, weight: torch.Tensor, *args, **kwargs
-) -> tuple[torch.Tensor, torch.Tensor]:
+def _backward_fake(x: torch.Tensor, weight: torch.Tensor, *args, **kwargs) -> tuple[torch.Tensor, torch.Tensor]:
     """Describe backward output metadata without invoking the compiler."""
     return x.new_empty(x.shape), weight.new_empty(weight.shape)
 
@@ -1099,15 +1035,11 @@ class _ShortConv(torch.autograd.Function):
         x, weight, cu_seqlens, initial_state = ctx.saved_tensors
         args = x, weight, grad_output, cu_seqlens, initial_state, *ctx.backward_config
         if ctx.needs_input_grad[3]:
-            grad_x, grad_weight, grad_state = (
-                short_conv_ops.short_conv_backward_with_state_grad_op(
-                    *args, activation=ctx.activation
-                )
-            )
-        else:
-            grad_x, grad_weight = short_conv_ops.short_conv_backward_op(
+            grad_x, grad_weight, grad_state = short_conv_ops.short_conv_backward_with_state_grad_op(
                 *args, activation=ctx.activation
             )
+        else:
+            grad_x, grad_weight = short_conv_ops.short_conv_backward_op(*args, activation=ctx.activation)
             grad_state = None
         return grad_x, grad_weight, None, grad_state, None, None, None, None, None
 
@@ -1241,12 +1173,8 @@ def causal_conv1d(
         packed=cu_seqlens is not None,
     )
     forward = options["forward_config"] or _compatible_config(defaults.forward, channels)
-    input_grad = options["input_grad_config"] or _compatible_config(
-        defaults.input_gradient, channels
-    )
-    weight_grad = options["weight_grad_config"] or _compatible_config(
-        defaults.weight_gradient, channels
-    )
+    input_grad = options["input_grad_config"] or _compatible_config(defaults.input_gradient, channels)
+    weight_grad = options["weight_grad_config"] or _compatible_config(defaults.weight_gradient, channels)
     for name in ("forward_config", "input_grad_config", "weight_grad_config"):
         if (config := options[name]) is not None:
             _validate_config(config, channels, name)
@@ -1255,12 +1183,8 @@ def causal_conv1d(
             raise ValueError("persistent TMA input gradients require packed cu_seqlens")
         # The opaque backward checks the physical target and pointer alignment at execution.
         major = 9 if torch.compiler.is_compiling() else get_device_properties(x.device).major
-        if not _supports_tma(
-            input_grad, _input_tma_schedule(x.dtype, True), channels, weight.shape[1], major
-        ):
-            raise ValueError(
-                "persistent TMA input gradients require the staged input-gradient specialization"
-            )
+        if not _supports_tma(input_grad, _input_tma_schedule(x.dtype, True), channels, weight.shape[1], major):
+            raise ValueError("persistent TMA input gradients require the staged input-gradient specialization")
     output = _ShortConv.apply(
         x,
         weight,
@@ -1326,13 +1250,8 @@ def paged_causal_conv1d(
     This operation is inference-only. Use :func:`causal_conv1d` for autograd.
     """
     resolve_activation(activation)
-    if not x.is_cuda or (
-        torch.is_grad_enabled()
-        and any(tensor.requires_grad for tensor in (x, weight, state_cache))
-    ):
-        _validate_paged_inputs(
-            x, weight, state_cache, state_indices, has_initial_state, cu_seqlens
-        )
+    if not x.is_cuda or (torch.is_grad_enabled() and any(tensor.requires_grad for tensor in (x, weight, state_cache))):
+        _validate_paged_inputs(x, weight, state_cache, state_indices, has_initial_state, cu_seqlens)
         raise RuntimeError(
             "paged_causal_conv1d is inference-only and has no backward; use "
             "causal_conv1d for training or call under torch.no_grad()"
@@ -1394,13 +1313,9 @@ def causal_conv1d_decode(
     Inference-only: the single-token step has no backward, so gradient-tracking inputs
     are rejected when autograd is enabled.
     """
-    options = validate_kernel_options(
-        kernel_options, DECODE_KERNEL_OPTION_SPEC, op_name="causal_conv1d_decode"
-    )
+    options = validate_kernel_options(kernel_options, DECODE_KERNEL_OPTION_SPEC, op_name="causal_conv1d_decode")
     resolve_activation(activation)
-    if not x.is_cuda or (
-        torch.is_grad_enabled() and any(tensor.requires_grad for tensor in (x, weight, state))
-    ):
+    if not x.is_cuda or (torch.is_grad_enabled() and any(tensor.requires_grad for tensor in (x, weight, state))):
         _validate_decode_inputs(x, weight, state, state_indices, has_initial_state)
         raise RuntimeError(
             "causal_conv1d_decode is inference-only and has no backward; use "

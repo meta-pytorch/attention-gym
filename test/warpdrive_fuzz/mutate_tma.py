@@ -46,9 +46,7 @@ class TmaProbe(WarpSpecialized):
             h = ch.acquire()
             for j in cutlass.range_constexpr(self.config.copies):
                 if cutlass.const_expr(self.config.opaque):
-                    bar = cute.make_ptr(
-                        cutlass.Int64, h.barrier.toint(), cute.AddressSpace.smem, assumed_align=8
-                    )
+                    bar = cute.make_ptr(cutlass.Int64, h.barrier.toint(), cute.AddressSpace.smem, assumed_align=8)
                 else:
                     bar = h.barrier
                 cute.copy(ctx.tma, ctx.tg[None, 0], ctx.ts[None, h.index], tma_bar_ptr=bar)
@@ -86,9 +84,7 @@ class TmaProbe(WarpSpecialized):
         )
         tiles = cute.local_tile(tg, (64, 64), (None, 0))
         self.kernel.set_name_prefix("warpdrive_tma_mutation")
-        self.kernel(tma, tiles, n, layout).launch(
-            **self.launch_config(grid=(self.cluster.size, 1, 1)), stream=stream
-        )
+        self.kernel(tma, tiles, n, layout).launch(**self.launch_config(grid=(self.cluster.size, 1, 1)), stream=stream)
 
 
 class TmaLeaderProbe(TmaProbe):

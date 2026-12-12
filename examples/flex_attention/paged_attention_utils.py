@@ -115,9 +115,7 @@ def _adjust_num_blocks_and_indices(
     return num_blocks.clone(), indices.clone()
 
 
-def slice_block_mask(
-    block_mask: BlockMask, batch_idx: int, new_q_len: int, new_kv_len: int
-) -> BlockMask:
+def slice_block_mask(block_mask: BlockMask, batch_idx: int, new_q_len: int, new_kv_len: int) -> BlockMask:
     """Slice the block mask based on the new query and key/value lengths.
 
     Args:

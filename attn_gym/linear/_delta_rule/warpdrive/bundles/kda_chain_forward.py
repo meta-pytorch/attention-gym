@@ -188,9 +188,7 @@ def _compile_chain_forward(
     resolved operand dtypes (``kda_common.operand_dtypes``)."""
     i64 = use_int64_offsets
     io, gate_name = op_dtype_name(io_dtype), op_dtype_name(gate_dtype)
-    summary_op = kda_summary.KdaSummary(
-        io, gate_name, d_k, d_v, num_sm, fastmath, precision=precision
-    )
+    summary_op = kda_summary.KdaSummary(io, gate_name, d_k, d_v, num_sm, fastmath, precision=precision)
     prefill_op = kda_prefill.KdaPrefill(
         io,
         gate_name,
@@ -335,9 +333,7 @@ def _validate_launch(
         ("main_rows", num_seqs + 1),
         ("summary_rows", num_seqs + 1),
     ):
-        validate_tensor(
-            name, tables[name], (entries,), ("int32",), align=4 if name == "cu_pieces" else 16
-        )
+        validate_tensor(name, tables[name], (entries,), ("int32",), align=4 if name == "cu_pieces" else 16)
     for name in (
         "main_count",
         "summary_count",
@@ -357,9 +353,7 @@ def _validate_launch(
         )
     for name, tensor in states.items():
         width = dim_k if name == "state_m" else dim_v
-        validate_tensor(
-            name, tensor, (None, heads_out, width, dim_k), ("float32",), min_rows=num_pieces
-        )
+        validate_tensor(name, tensor, (None, heads_out, width, dim_k), ("float32",), min_rows=num_pieces)
 
 
 def build_chain_forward(

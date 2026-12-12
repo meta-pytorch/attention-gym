@@ -60,9 +60,7 @@ class _Value:
         """Predicates and counts summarize data rather than carrying its numeric address value."""
         if self.op.startswith("arith.") and self.bits == 1:
             return -1, 0  # signed representation of i1
-        if self.op in {"arith.extui", "arith.extsi"} and re.match(
-            rf"{_PREDICATE_TYPE} to ", self.types
-        ):
+        if self.op in {"arith.extui", "arith.extsi"} and re.match(rf"{_PREDICATE_TYPE} to ", self.types):
             return (0, 1) if self.op == "arith.extui" else (-1, 0)
         if re.fullmatch(_PREDICATE_TYPE, self.types.partition(" -> ")[2]):
             return -1, 0
@@ -317,9 +315,7 @@ def _source_location(location: str | None, table: dict[str, str]) -> str:
 
 def narrow_address_products(ttir: str, *, backend: str = "cuda") -> list[str]:
     """Report int32 products reaching tt.addptr unless their range on the target fits int32."""
-    locations = dict(
-        entry.groups() for line in ttir.splitlines() if (entry := _LOCATION_ENTRY.match(line))
-    )
+    locations = dict(entry.groups() for line in ttir.splitlines() if (entry := _LOCATION_ENTRY.match(line)))
     ranges = _Ranges(backend)
     findings = []
     pending = _address_roots(ttir)
@@ -368,9 +364,7 @@ def linted_compiles(source_prefix: str = "") -> Iterator[dict[str, list[str]]]:
         cache = function.device_caches[kwargs["compile"]["device"]][0]
         key = kwargs["compile"]["key"]
         kernel = cache[key]
-        products = narrow_address_products(
-            kernel.asm["ttir"], backend=kernel.metadata.target.backend
-        )
+        products = narrow_address_products(kernel.asm["ttir"], backend=kernel.metadata.target.backend)
         if products:
             # Forget the kernel so its next launch reports the finding again.
             del cache[key]

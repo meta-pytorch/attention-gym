@@ -32,15 +32,8 @@ def register_device_backend(op_name: str, device_type: str, handler: Callable[..
     """Route ``impl="fused"`` calls of ``op_name`` on ``device_type`` tensors to ``handler``."""
     if not isinstance(op_name, str) or not op_name:
         raise ValueError(f"op_name must be a non-empty string, got {op_name!r}")
-    if (
-        not isinstance(device_type, str)
-        or not device_type
-        or device_type != device_type.lower()
-        or ":" in device_type
-    ):
-        raise ValueError(
-            f"device_type must be a lowercase device type without an index, got {device_type!r}"
-        )
+    if not isinstance(device_type, str) or not device_type or device_type != device_type.lower() or ":" in device_type:
+        raise ValueError(f"device_type must be a lowercase device type without an index, got {device_type!r}")
     if device_type == "cuda":
         raise ValueError("cannot register an external device backend for built-in 'cuda'")
     if not callable(handler):
@@ -77,8 +70,7 @@ def _load_entry_points() -> None:
             entry_point.load()()
         except Exception as exc:  # noqa: BLE001 -- third-party plugin load must not break import
             warnings.warn(
-                f"Failed to load {ENTRY_POINT_GROUP!r} entry point "
-                f"{entry_point.name!r} ({entry_point.value}): {exc!r}",
+                f"Failed to load {ENTRY_POINT_GROUP!r} entry point {entry_point.name!r} ({entry_point.value}): {exc!r}",
                 RuntimeWarning,
                 stacklevel=2,
             )

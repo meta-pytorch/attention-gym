@@ -21,9 +21,7 @@ SUPPORTED_CAPABILITIES = ((9, 0),)
 def _validate_inputs(q_latent: torch.Tensor, q_rope: torch.Tensor) -> None:
     """Raise for metadata this backend cannot run."""
     if q_latent.dtype not in (torch.float16, torch.bfloat16):
-        raise TypeError(
-            f"FA3 paged MLA decode requires float16 or bfloat16, got {q_latent.dtype}."
-        )
+        raise TypeError(f"FA3 paged MLA decode requires float16 or bfloat16, got {q_latent.dtype}.")
     if q_latent.shape[-1] != 512 or q_rope.shape[-1] != 64:
         raise ValueError(
             "FA3 paged MLA decode requires latent_dim=512 and rope_dim=64, "

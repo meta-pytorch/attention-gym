@@ -189,9 +189,7 @@ def gather_attn(
         local_v,
     )
     shared = (attention_sink, cu_seqlens, cu_seqlens_k)
-    needs_tape = torch.is_grad_enabled() and any(
-        x is not None and x.requires_grad for x in (*batched, *shared)
-    )
+    needs_tape = torch.is_grad_enabled() and any(x is not None and x.requires_grad for x in (*batched, *shared))
     if needs_tape:
         # Distinct views avoid duplicate HOP inputs while preserving leaf accumulation.
         batched = tuple(x.view_as(x) if x is not None else None for x in batched)
@@ -201,9 +199,7 @@ def gather_attn(
         q, sparse, local, indices, *extras = slab
         inputs = (q, sparse, local, indices, *shared, sliding_window_size, share_kv, scale)
         if needs_tape:
-            return _GatherAttnFunction.apply(
-                *inputs, backend, bwd_recompute_p, *extras, autotune, batch_invariant
-            )
+            return _GatherAttnFunction.apply(*inputs, backend, bwd_recompute_p, *extras, autotune, batch_invariant)
         output, lse, _ = _gather_attn_fwd_op(
             *inputs,
             False,

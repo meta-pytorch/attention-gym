@@ -25,9 +25,7 @@ from cutlass._mlir.dialects import nvvm
 # its ordering on every path. A before fence orders the thread's earlier tcgen05 operations
 # before all its later synchronizations, an after fence its later operations after all its
 # earlier ones (PTX ISA 9.7.18.6.3).
-AFTER_FENCE_COVERED = (
-    "every path from this wait meets another after_thread_sync before the role's next tcgen05 op"
-)
+AFTER_FENCE_COVERED = "every path from this wait meets another after_thread_sync before the role's next tcgen05 op"
 BEFORE_FENCE_COVERED = (
     "every path to this signal ran a before_thread_sync (or a tcgen05.commit, for MMAs) after "
     "the role's last tcgen05 op"

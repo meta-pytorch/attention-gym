@@ -105,13 +105,9 @@ class RaggedCopy(WarpSpecialized):
 def compile_ragged_copy(op: RaggedCopy):
     shape = (cute.sym_int(), HEADS, COL_BOXES * COLS)
     tensor = make_fake_compact_tensor(cutlass.BFloat16, shape, assumed_align=16)
-    boxes = make_fake_compact_tensor(
-        cutlass.BFloat16, (cute.sym_int(), HEADS, COL_BOXES, EDGE, COLS)
-    )
+    boxes = make_fake_compact_tensor(cutlass.BFloat16, (cute.sym_int(), HEADS, COL_BOXES, EDGE, COLS))
     offsets = make_fake_compact_tensor(cutlass.Int32, (cute.sym_int(),), assumed_align=4)
-    return compile_tvm_ffi(
-        op, tensor, tensor, boxes, offsets, make_fake_tma_slots(), name="warpdrive_ragged_copy"
-    )
+    return compile_tvm_ffi(op, tensor, tensor, boxes, offsets, make_fake_tma_slots(), name="warpdrive_ragged_copy")
 
 
 @pytest.mark.parametrize(
@@ -132,9 +128,7 @@ def test_ragged_boxes_clip_at_segment_ends(requires_blackwell, sizes, rows_after
     rows = int(offsets[-1]) + rows_after
     src = torch.randn(rows, HEADS, COL_BOXES * COLS, device="cuda", dtype=torch.bfloat16)
     dst = torch.full_like(src, SENTINEL)
-    boxes = torch.full(
-        (len(sizes), HEADS, COL_BOXES, EDGE, COLS), SENTINEL, device="cuda", dtype=torch.bfloat16
-    )
+    boxes = torch.full((len(sizes), HEADS, COL_BOXES, EDGE, COLS), SENTINEL, device="cuda", dtype=torch.bfloat16)
     slots = new_tma_slots(tma_slot_rows(2, EDGE, KEYS), src.device).fill_(-1)
     compile_ragged_copy(RaggedCopy())(src, dst, boxes, offsets.cuda(), slots)
 
@@ -225,9 +219,7 @@ def compile_ragged_mcast(op: RaggedMulticastLoad):
     src = make_fake_compact_tensor(cutlass.BFloat16, (cute.sym_int(), COLS), assumed_align=16)
     boxes = make_fake_compact_tensor(cutlass.BFloat16, (cute.sym_int(), op.ctas, EDGE, COLS))
     offsets = make_fake_compact_tensor(cutlass.Int32, (cute.sym_int(),), assumed_align=4)
-    return compile_tvm_ffi(
-        op, src, boxes, offsets, make_fake_tma_slots(), name=f"warpdrive_ragged_mcast_{op.ctas}"
-    )
+    return compile_tvm_ffi(op, src, boxes, offsets, make_fake_tma_slots(), name=f"warpdrive_ragged_mcast_{op.ctas}")
 
 
 @pytest.mark.parametrize("ctas", [1, 2, 4])
@@ -237,9 +229,7 @@ def test_ragged_multicast_load(requires_blackwell, ctas):
     sizes = [0, 17, 40, 35, 64, 29]
     offsets = torch.tensor([0, *sizes], dtype=torch.int32).cumsum(0).to(torch.int32)
     src = torch.randn(int(offsets[-1]) + 13, COLS, device="cuda", dtype=torch.bfloat16)
-    boxes = torch.full(
-        (len(sizes), ctas, EDGE, COLS), SENTINEL, device="cuda", dtype=torch.bfloat16
-    )
+    boxes = torch.full((len(sizes), ctas, EDGE, COLS), SENTINEL, device="cuda", dtype=torch.bfloat16)
     slots = new_tma_slots(tma_slot_rows(1, EDGE, ctas), src.device).fill_(-1)
     compile_ragged_mcast(RaggedMulticastLoad(ctas))(src, boxes, offsets.cuda(), slots)
 
@@ -340,9 +330,7 @@ def compile_ragged_box_copy(op: RaggedBoxCopy):
     boxes_shape = (cute.sym_int(), GROUPS, HEAD_BOXES, COL_BOXES, HEAD_BOX, EDGE, COLS)
     boxes = make_fake_compact_tensor(cutlass.BFloat16, boxes_shape)
     offsets = make_fake_compact_tensor(cutlass.Int32, (cute.sym_int(),), assumed_align=4)
-    return compile_tvm_ffi(
-        op, tensor, tensor, boxes, offsets, make_fake_tma_slots(), name="warpdrive_ragged_box_copy"
-    )
+    return compile_tvm_ffi(op, tensor, tensor, boxes, offsets, make_fake_tma_slots(), name="warpdrive_ragged_box_copy")
 
 
 def test_ragged_3d_boxes_of_4d_tensor(requires_blackwell):
@@ -353,9 +341,7 @@ def test_ragged_3d_boxes_of_4d_tensor(requires_blackwell):
     sizes = [5, 0, 64, 30, 1, 64, 17]
     offsets = torch.tensor([0, *sizes], dtype=torch.int32).cumsum(0).to(torch.int32)
     rows = int(offsets[-1]) + 20
-    src = torch.randn(
-        rows, GROUPS, BOX_HEADS, COL_BOXES * COLS, device="cuda", dtype=torch.bfloat16
-    )
+    src = torch.randn(rows, GROUPS, BOX_HEADS, COL_BOXES * COLS, device="cuda", dtype=torch.bfloat16)
     dst = torch.full_like(src, SENTINEL)
     boxes_shape = (len(sizes), GROUPS, HEAD_BOXES, COL_BOXES, HEAD_BOX, EDGE, COLS)
     boxes = torch.full(boxes_shape, SENTINEL, device="cuda", dtype=torch.bfloat16)
@@ -371,9 +357,7 @@ def test_ragged_3d_boxes_of_4d_tensor(requires_blackwell):
             expected_boxes[seg] = SENTINEL
             continue
         expected_dst[start:end] = src[start:end]
-        segment = torch.zeros(
-            end - start, GROUPS, padded_heads, COL_BOXES * COLS, dtype=src.dtype, device="cuda"
-        )
+        segment = torch.zeros(end - start, GROUPS, padded_heads, COL_BOXES * COLS, dtype=src.dtype, device="cuda")
         segment[:, :, :BOX_HEADS] = src[start:end]
         segment = segment.unflatten(2, (HEAD_BOXES, HEAD_BOX)).unflatten(-1, (COL_BOXES, COLS))
         expected_boxes[seg, ..., : end - start, :] = segment.permute(1, 2, 4, 3, 0, 5)

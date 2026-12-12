@@ -43,9 +43,7 @@ from attn_gym.warpdrive.cache import compile_tvm_ffi, make_fake_compact_tensor
 from attn_gym.warpdrive.examples.external_maps import CutlassRaster, Fa4Mapping
 
 # The vendored CUTLASS oracle still creates V1 fast-divmod divisors (the example does not).
-pytestmark = pytest.mark.filterwarnings(
-    "ignore:FastDivmodDivisor is deprecated:DeprecationWarning"
-)
+pytestmark = pytest.mark.filterwarnings("ignore:FastDivmodDivisor is deprecated:DeprecationWarning")
 
 
 def fa4_tile_scheduler():
@@ -115,9 +113,7 @@ class ExternalReference:
 
     def _create(self, params):
         if self.kind == "cutlass":
-            return StaticPersistentTileScheduler.create(
-                params, cute.arch.block_idx(), cute.arch.grid_dim()
-            )
+            return StaticPersistentTileScheduler.create(params, cute.arch.block_idx(), cute.arch.grid_dim())
         return self.adapter.scheduler.create(params)
 
     @cute.kernel
@@ -139,9 +135,7 @@ class ExternalReference:
                  stream: cuda.CUstream):  # fmt: skip
         if cutlass.const_expr(self.kind == "cutlass"):
             a = self.adapter
-            params = PersistentTileSchedulerParams(
-                (em, en, el), (1, 1, 1), a.swizzle, a.along == "m"
-            )
+            params = PersistentTileSchedulerParams((em, en, el), (1, 1, 1), a.swizzle, a.along == "m")
             grid = (1, 1, units)
         else:
             params = self.fa4_params(em, en, el)

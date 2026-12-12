@@ -38,9 +38,7 @@ def test_blackwell_runs_sm100_kernels(capability, expected):
         ("4.10.0", True),
     ],
 )
-def test_rubin_runs_sm100_kernels_only_with_a_cutedsl_that_targets_it(
-    monkeypatch, installed, expected
-):
+def test_rubin_runs_sm100_kernels_only_with_a_cutedsl_that_targets_it(monkeypatch, installed, expected):
     """CuTeDSL before 4.8 cannot compile sm_107a, so Rubin keeps the portable paths."""
     monkeypatch.setattr(arch, "version", lambda _package: installed)
     assert arch.runs_sm100_kernels((10, 7)) is expected

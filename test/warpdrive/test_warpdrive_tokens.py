@@ -389,9 +389,7 @@ class PreviewOverlap(Toy):
         return c
 
 
-@pytest.mark.parametrize(
-    "consumer, expected", [(Threads, "no hazard found"), (Umma, "potential hazard")]
-)
+@pytest.mark.parametrize("consumer, expected", [(Threads, "no hazard found"), (Umma, "potential hazard")])
 def test_preview_reads_are_checked_against_the_owning_release(consumer, expected):
     op = PreviewOverlap(consumer)
     with warnings.catch_warnings():

@@ -60,12 +60,8 @@ def _pin_plans(monkeypatch, family: str, scheme: str) -> bool:
     driver = gdn if family == "gdn" else kda
     fwd_pieces, tiles, prep, bwd_pieces, split = SCHEMES[scheme]
     num_sm = torch.cuda.get_device_properties().multi_processor_count
-    monkeypatch.setattr(
-        driver.ForwardPlan, "build", lambda *args: driver.ForwardPlan(fwd_pieces, tiles, num_sm)
-    )
-    monkeypatch.setattr(
-        driver.BackwardPlan, "build", lambda *args: driver.BackwardPlan(bwd_pieces, num_sm)
-    )
+    monkeypatch.setattr(driver.ForwardPlan, "build", lambda *args: driver.ForwardPlan(fwd_pieces, tiles, num_sm))
+    monkeypatch.setattr(driver.BackwardPlan, "build", lambda *args: driver.BackwardPlan(bwd_pieces, num_sm))
     if family == "kda":
         monkeypatch.setattr(driver, "PREP_TILE_FRACTION", 1.0 if prep else 0.0)
     return split
@@ -148,11 +144,7 @@ def _sequence_rows(name: str, results, lengths, victim: int | None = None):
         keep = [b for b in range(len(lengths)) if b != victim]
         return tensor[keep]
     bounds = [0, *itertools.accumulate(lengths)]
-    keep = [
-        torch.arange(bounds[b], bounds[b + 1], device=tensor.device)
-        for b in range(len(lengths))
-        if b != victim
-    ]
+    keep = [torch.arange(bounds[b], bounds[b + 1], device=tensor.device) for b in range(len(lengths)) if b != victim]
     return tensor[:, torch.cat(keep)]
 
 

@@ -241,18 +241,12 @@ class SwapABDecode(WarpSpecialized):
         if tile_k not in TILE_KS:
             raise ValueError(f"tile_k must be one of {TILE_KS}, got {tile_k}")
         if head_dim <= 0 or head_dim % tile_k:
-            raise ValueError(
-                f"head_dim must be a positive multiple of tile_k={tile_k}, got {head_dim}"
-            )
+            raise ValueError(f"head_dim must be a positive multiple of tile_k={tile_k}, got {head_dim}")
         if head_dim_v <= 0 or head_dim_v % TILE_M:
-            raise ValueError(
-                f"head_dim_v must be a positive multiple of {TILE_M}, got {head_dim_v}"
-            )
+            raise ValueError(f"head_dim_v must be a positive multiple of {TILE_M}, got {head_dim_v}")
         for name, stages in (("s_stages", s_stages), ("p_stages", p_stages)):
             if stages < 2 or stages % 2:
-                raise ValueError(
-                    f"{name} must be an even number >= 2 (two softmax warpgroups), got {stages}"
-                )
+                raise ValueError(f"{name} must be an even number >= 2 (two softmax warpgroups), got {stages}")
         shared_kv = self.shared_kv
         self.tile_hq = tile_hq
         self.tile_hq_mma = max(MMA_N_MIN, tile_hq)
@@ -285,9 +279,7 @@ class SwapABDecode(WarpSpecialized):
         for name, warps in (("load", 1), ("correction", WARPS_PER_WG)):
             config = self.roles.get(name)
             if config is not None and [len(r) for r in config.warps] != [warps]:
-                raise ValueError(
-                    f"roles[{name!r}] must be one instance of {warps} warp(s), got {config.warps}"
-                )
+                raise ValueError(f"roles[{name!r}] must be one instance of {warps} warp(s), got {config.warps}")
         n, bf16 = self.tile_hq_mma, cutlass.BFloat16
         n_k, n_v = self.kv_stages
 
@@ -323,9 +315,7 @@ class SwapABDecode(WarpSpecialized):
         # The derived smem_async fence orders P's SMEM stores before the PV MMA reads them.
         self.p = Ring(p_stages, Threads, Umma, producer_sharing=rr, buffer=p_buf)
         self.o = Ring(O_STAGES, Umma, Threads, release_fence="tmem_store")
-        self.row_max = Ring(
-            1, Threads, Threads, sync="named", producer_sharing=rr, turnstile="mufu"
-        )
+        self.row_max = Ring(1, Threads, Threads, sync="named", producer_sharing=rr, turnstile="mufu")
         self.row_sum = Ring(
             O_STAGES,
             Threads,
@@ -350,9 +340,7 @@ class SwapABDecode(WarpSpecialized):
         )
         _ = self.tmem_plan.alloc_cols  # raises when the plan exceeds 512 columns
         mapping = SplitKV(per_sequence)
-        self.work = WorkStream(
-            mapping=mapping, schedule=OneShot(), ready=PdlWait() if per_sequence else None
-        )
+        self.work = WorkStream(mapping=mapping, schedule=OneShot(), ready=PdlWait() if per_sequence else None)
 
     def default_kv_stages(self) -> tuple[int, int]:
         """Reserve one SMEM stage below capacity and split the rest about 7:5 between K/V.
@@ -382,8 +370,7 @@ class SwapABDecode(WarpSpecialized):
         if self.shared_kv:
             shape += "_shared"
         return (
-            f"warpdrive_fa4_decode_swapab_hq{self.tile_hq}_k{n_k}v{n_v}{shape}_"
-            f"{self.work.get_key()}{self.trace_key()}"
+            f"warpdrive_fa4_decode_swapab_hq{self.tile_hq}_k{n_k}v{n_v}{shape}_{self.work.get_key()}{self.trace_key()}"
         )
 
     def split_range(self, params: DecodeParams, item) -> SplitRange:
@@ -409,13 +396,9 @@ class SwapABDecode(WarpSpecialized):
         ((128, N), 1, 1, d tile, slot)."""
         thr_qk = params.mma_qk.get_slice(0)
         acc_shape = thr_qk.partition_shape_C((TILE_M, self.tile_hq_mma))
-        s_frag = thr_qk.make_fragment_C(
-            cute.append(cute.append(acc_shape, self.s_subtiles), self.s_stages)
-        )
+        s_frag = thr_qk.make_fragment_C(cute.append(cute.append(acc_shape, self.s_subtiles), self.s_stages))
         l_frag = thr_qk.make_fragment_C(cute.append(acc_shape, 2))
-        o_frag = params.mma_pv.get_slice(0).make_fragment_C(
-            cute.append(cute.append(acc_shape, self.d_tiles), O_STAGES)
-        )
+        o_frag = params.mma_pv.get_slice(0).make_fragment_C(cute.append(cute.append(acc_shape, self.d_tiles), O_STAGES))
         return (
             cute.make_tensor(tmem.ptr("S", 0), s_frag.layout),
             cute.make_tensor(tmem.ptr("L", 0), l_frag.layout),
@@ -426,12 +409,8 @@ class SwapABDecode(WarpSpecialized):
         """TMEM <-> register copies of one N-column accumulator row per thread."""
         tLtL_0 = tLtL[(None, None), 0, 0, 0]
         rep = tcgen05.Repetition(self.tile_hq)
-        t2r = tcgen05.make_tmem_copy(
-            cute.make_copy_atom(tcgen05.Ld32x32bOp(rep, tcgen05.Pack.NONE), Float32), tLtL_0
-        )
-        r2t = tcgen05.make_tmem_copy(
-            cute.make_copy_atom(tcgen05.St32x32bOp(rep, tcgen05.Unpack.NONE), Float32), tLtL_0
-        )
+        t2r = tcgen05.make_tmem_copy(cute.make_copy_atom(tcgen05.Ld32x32bOp(rep, tcgen05.Pack.NONE), Float32), tLtL_0)
+        r2t = tcgen05.make_tmem_copy(cute.make_copy_atom(tcgen05.St32x32bOp(rep, tcgen05.Unpack.NONE), Float32), tLtL_0)
         thr_t2r, thr_r2t = t2r.get_slice(tidx), r2t.get_slice(tidx)
         vec_layout = thr_t2r.partition_D(tLtL_0).layout
         return t2r, r2t, thr_t2r, thr_r2t, vec_layout
@@ -449,9 +428,7 @@ class SwapABDecode(WarpSpecialized):
                 tQsQ, tQgQ = tma_partition_tiles(params.tma_q, params.sQ, thr_qk.partition_B(gQ))
                 with q.produce() as h:
                     for dk in cutlass.range_constexpr(self.k_tiles):
-                        cute.copy(
-                            params.tma_q, tQgQ[None, dk], tQsQ[None, dk], tma_bar_ptr=h.barrier
-                        )
+                        cute.copy(params.tma_q, tQgQ[None, dk], tQsQ[None, dk], tma_bar_ptr=h.barrier)
             with epi.consume() as h:
                 sO = h.data
                 for dm in cutlass.range_constexpr(self.d_tiles):
@@ -497,13 +474,13 @@ class SwapABDecode(WarpSpecialized):
             cpasync.prefetch_descriptor(atom)
         thr_qk, thr_pv = params.mma_qk.get_slice(0), params.mma_pv.get_slice(0)
         tiler = (TILE_M, self.tile_k)
-        gK0 = cute.zipped_divide(
-            cute.local_tile(params.mK, (TILE_M, self.head_dim), (0, 0, 0)), tiler
-        )[(None, None), (0, None)]
+        gK0 = cute.zipped_divide(cute.local_tile(params.mK, (TILE_M, self.head_dim), (0, 0, 0)), tiler)[
+            (None, None), (0, None)
+        ]
         tKsK, _ = tma_partition_tiles(params.tma_k, params.sK, thr_qk.partition_A(gK0))
-        gV0 = cute.zipped_divide(
-            cute.local_tile(params.mV, (self.head_dim_v, TILE_M), (0, 0, 0)), tiler
-        )[(None, None), (None, 0)]
+        gV0 = cute.zipped_divide(cute.local_tile(params.mV, (self.head_dim_v, TILE_M), (0, 0, 0)), tiler)[
+            (None, None), (None, 0)
+        ]
         tVsV, _ = tma_partition_tiles(params.tma_v, params.sV, thr_pv.partition_A(gV0))
         return thr_qk, thr_pv, tKsK, tVsV
 
@@ -700,14 +677,10 @@ class SwapABDecode(WarpSpecialized):
         t2r_s = tcgen05.make_tmem_copy(
             cute.make_copy_atom(tcgen05.Ld32x32bOp(rep_s, tcgen05.Pack.NONE), Float32), tStS_0
         )
-        r2s_p = cute.make_tiled_copy_D(
-            cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), cutlass.BFloat16), t2r_s
-        )
+        r2s_p = cute.make_tiled_copy_D(cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), cutlass.BFloat16), t2r_s)
         thr_t2r_s, thr_r2s_p = t2r_s.get_slice(tidx), r2s_p.get_slice(tidx)
         tSrS_layout = thr_t2r_s.partition_D(tStS_0).layout
-        tSrP_layout = cute.make_layout(
-            (*vec_layout.shape, self.s_subtiles), stride=(*vec_layout.stride, vec_size)
-        )
+        tSrP_layout = cute.make_layout((*vec_layout.shape, self.s_subtiles), stride=(*vec_layout.stride, vec_size))
         scores_layout = cute.make_layout((tile_hq, self.s_subtiles), stride=(1, vec_size))
         # (token row, head, subtile) -> one P stage's (head, token) index, head + N * token.
         sP_view_layout = cute.make_layout((TILE_M, n, self.s_subtiles), stride=(n, 1, TILE_M * n))
@@ -726,9 +699,7 @@ class SwapABDecode(WarpSpecialized):
 
                 sh = s.wait()
                 row_max_r.fill(-Float32.inf)
-                cute.copy(
-                    t2r_s, thr_t2r_s.partition_S(tStS[(None, None), 0, 0, None, sh.index]), tSrS
-                )
+                cute.copy(t2r_s, thr_t2r_s.partition_S(tStS[(None, None), 0, 0, None, sh.index]), tSrS)
                 cute.arch.fence_view_async_tmem_load()
                 sh.release()
 
@@ -738,11 +709,7 @@ class SwapABDecode(WarpSpecialized):
                     if tidx + sm * TILE_M >= valid_rows:
                         scores_r[None, sm].fill(-Float32.inf)
                 scores = scores_r.load()
-                row_max_valid.store(
-                    scores.reduce(cute.ReductionOp.MAX, -Float32.inf, (None, 0)).reshape(
-                        (tile_hq,)
-                    )
-                )
+                row_max_valid.store(scores.reduce(cute.ReductionOp.MAX, -Float32.inf, (None, 0)).reshape((tile_hq,)))
                 # Block max per head over this warp's rows; lane h holds head h's.
                 lane_max = -Float32.inf
                 for h in cutlass.range_constexpr(tile_hq):
@@ -756,9 +723,7 @@ class SwapABDecode(WarpSpecialized):
                 with mufu.turn():
                     mh = row_max.acquire()
                     if owns_head:
-                        smem_atomic_max(
-                            params.sRowMax.iterator + params.sRowMax.layout(lane), lane_max
-                        )
+                        smem_atomic_max(params.sRowMax.iterator + params.sRowMax.layout(lane), lane_max)
                     mh.commit(wait=True)
                     cute.autovec_copy(params.sRowMax, row_max_r)
 
@@ -775,9 +740,7 @@ class SwapABDecode(WarpSpecialized):
 
                 # Sum this thread's subtiles per head. Correction reduces the TMEM mailbox
                 # across threads once, in its tail.
-                row_sum_valid.store(
-                    probs.reduce(cute.ReductionOp.ADD, Float32(0.0), (None, 0)).reshape((tile_hq,))
-                )
+                row_sum_valid.store(probs.reduce(cute.ReductionOp.ADD, Float32(0.0), (None, 0)).reshape((tile_hq,)))
                 lh = row_sum.acquire()
                 cute.copy(r2t, tLrL, thr_r2t.partition_D(tLtL_mine))
                 lh.commit()  # tcgen05.wait::st before the arrival
@@ -812,13 +775,9 @@ class SwapABDecode(WarpSpecialized):
         tidx = tile_row(me, "correction")
         t2r, r2t, thr_t2r, thr_r2t, vec_layout = self.vec_copies(tLtL, tidx)
         vec_size = cute.cosize(vec_layout)
-        r2s_o = cute.make_tiled_copy_D(
-            cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), Float32), t2r
-        )
+        r2s_o = cute.make_tiled_copy_D(cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), Float32), t2r)
         thr_r2s_o = r2s_o.get_slice(tidx)
-        row_sum_slot_layout = cute.make_layout(
-            (*vec_layout.shape, O_STAGES), stride=(*vec_layout.stride, vec_size)
-        )
+        row_sum_slot_layout = cute.make_layout((*vec_layout.shape, O_STAGES), stride=(*vec_layout.stride, vec_size))
         o_tail_layout = cute.make_layout(
             (*vec_layout.shape, self.d_tiles, O_STAGES),
             stride=(*vec_layout.stride, vec_size, self.d_tiles * vec_size),
@@ -898,9 +857,7 @@ class SwapABDecode(WarpSpecialized):
                         tLrL.fill(Float32(0.0))
                         if n_blocks > 1:
                             cute.copy(t2r, thr_t2r.partition_S(tLtL[(None, None), 0, 0, ph]), tLrL)
-                        cute.copy(
-                            t2r, thr_t2r.partition_S(tLtL[(None, None), 0, 0, fin]), row_sum_final
-                        )
+                        cute.copy(t2r, thr_t2r.partition_S(tLtL[(None, None), 0, 0, fin]), row_sum_final)
                         cute.arch.fence_view_async_tmem_load()
                         lh0.release()
                         lh1.release()
@@ -996,9 +953,7 @@ class SwapABDecode(WarpSpecialized):
         )
         vec_layout = t2r.get_slice(0).partition_D(acc[(None, None), 0, 0]).layout
         sRowMax = smem.allocate_tensor(Float32, vec_layout, 128)
-        sRowSums = smem.allocate_tensor(
-            Float32, cute.make_layout((WARPS_PER_WG, self.tile_hq)), 16
-        )
+        sRowSums = smem.allocate_tensor(Float32, cute.make_layout((WARPS_PER_WG, self.tile_hq)), 16)
         # run_roles' CTA sync publishes this initialization to every role.
         tidx = cute.arch.thread_idx()[0]
         if tidx < self.tile_hq:
@@ -1055,19 +1010,13 @@ class SwapABDecode(WarpSpecialized):
         one = tcgen05.CtaGroup.ONE
         # QK: K and Q are both K-major (head_dim contiguous). PV reduces over tokens, contiguous
         # in neither V nor P: both MN-major.
-        mma_qk = sm100_utils.make_trivial_tiled_mma(
-            bf16, major.K, major.K, Float32, one, (TILE_M, n)
-        )
-        mma_pv = sm100_utils.make_trivial_tiled_mma(
-            bf16, major.MN, major.MN, Float32, one, (TILE_M, n)
-        )
+        mma_qk = sm100_utils.make_trivial_tiled_mma(bf16, major.K, major.K, Float32, one, (TILE_M, n))
+        mma_pv = sm100_utils.make_trivial_tiled_mma(bf16, major.MN, major.MN, Float32, one, (TILE_M, n))
         n_k, n_v = self.kv_stages
         if cutlass.const_expr(self.shared_kv):  # both views of the shared ring: every stage
             n_k = n_v = n_k + n_v
         sQ_layout = sm100_utils.make_smem_layout_b(mma_qk, tiler, bf16, self.k_tiles)
-        sP_layout = sm100_utils.make_smem_layout_b(
-            mma_pv, (None, n, self.tile_n), bf16, self.p_stages
-        )
+        sP_layout = sm100_utils.make_smem_layout_b(mma_pv, (None, n, self.tile_n), bf16, self.p_stages)
         sK_layout = sm100_utils.make_smem_layout_a(mma_qk, tiler, bf16, n_k)
         sV_layout = sm100_utils.make_smem_layout_a(mma_pv, tiler, bf16, n_v)
         o_atom = tcgen05.make_smem_layout_atom(tcgen05.mma.SmemLayoutAtomKind.MN_SW128, Float32)
@@ -1339,13 +1288,7 @@ def decode_partials(
     """
     if any(t.dtype != torch.bfloat16 for t in (q, k, v)):
         raise TypeError("decode_partials expects bfloat16 q, k, v")
-    if (
-        q.ndim != 4
-        or q.shape[1] != 1
-        or k.ndim != 4
-        or k.shape[:3] != v.shape[:3]
-        or k.shape[-1] != q.shape[-1]
-    ):
+    if q.ndim != 4 or q.shape[1] != 1 or k.ndim != 4 or k.shape[:3] != v.shape[:3] or k.shape[-1] != q.shape[-1]:
         raise ValueError("expected q (b, 1, h, d), k (b, s, h_kv, d) and v (b, s, h_kv, d_v)")
     batch, _, heads, head_dim = q.shape
     heads_kv, head_dim_v = k.shape[2], v.shape[-1]
@@ -1360,18 +1303,14 @@ def decode_partials(
         seqused_k = torch.full((batch,), k.shape[1], dtype=torch.int32, device=dev)
     per_sequence = splits_per_seq is not None
     table = splits_per_seq if per_sequence else seqused_k  # unread without per_sequence
-    o_partial = torch.empty(
-        num_splits, batch, 1, heads, head_dim_v, device=dev, dtype=torch.float32
-    )
+    o_partial = torch.empty(num_splits, batch, 1, heads, head_dim_v, device=dev, dtype=torch.float32)
     lse_partial = torch.empty(num_splits, batch, heads, 1, device=dev, dtype=torch.float32)
     options = dict(config, head_dim=head_dim, head_dim_v=head_dim_v)
     shared_kv = options.pop("shared_kv", False)
     if type(shared_kv) is not bool:
         raise ValueError(f"shared_kv must be a bool, got {shared_kv!r}")
     kernel_class = SharedKVDecode if shared_kv else SwapABDecode
-    op = kernel_class.get_or_build(
-        tile_hq_for(heads, heads_kv), kv_stages, per_sequence, **options
-    )
+    op = kernel_class.get_or_build(tile_hq_for(heads, heads_kv), kv_stages, per_sequence, **options)
     scale = softmax_scale if softmax_scale is not None else head_dim**-0.5
     compile_decode(op)(
         q[:, 0],

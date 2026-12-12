@@ -15,9 +15,7 @@ from types import ModuleType
 import torch
 
 
-def lazy_exports(
-    module_name: str, exports: Mapping[str, str], *, requirement: str
-) -> Callable[[str], object]:
+def lazy_exports(module_name: str, exports: Mapping[str, str], *, requirement: str) -> Callable[[str], object]:
     """Return a module ``__getattr__`` that imports each export's owning module on first use.
 
     ``exports`` maps a public name to the module that defines it. A missing optional dependency
@@ -31,17 +29,13 @@ def lazy_exports(
         try:
             module = importlib.import_module(owner)
         except ImportError as error:
-            raise ImportError(
-                f"{name} requires the optional {requirement}: pip install attn-gym[linear]"
-            ) from error
+            raise ImportError(f"{name} requires the optional {requirement}: pip install attn-gym[linear]") from error
         return getattr(module, name)
 
     return __getattr__
 
 
-def register_lazy_cuda_impls(
-    backend: Callable[[], ModuleType], kernels: Mapping[str, str]
-) -> None:
+def register_lazy_cuda_impls(backend: Callable[[], ModuleType], kernels: Mapping[str, str]) -> None:
     """Register ``attn_gym::<op>`` CUDA kernels that call ``backend().<attr>`` on dispatch.
 
     ``kernels`` maps an operator name to the backend attribute implementing it, so the optional

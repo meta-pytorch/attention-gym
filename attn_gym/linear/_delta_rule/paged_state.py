@@ -26,8 +26,7 @@ def validate_has_initial_state(
         or has_initial_state.device != device
     ):
         raise ValueError(
-            "has_initial_state must be a contiguous bool tensor with one entry "
-            "per sequence on the inputs' device"
+            "has_initial_state must be a contiguous bool tensor with one entry per sequence on the inputs' device"
         )
 
 
@@ -101,9 +100,7 @@ class PagedState:
         checkpoints: StateCheckpoints | None = None,
     ) -> PagedState:
         """Validate the common pool ABI and return its routing metadata."""
-        validate_state_pool(
-            cache, heads=heads, value_dim=value_dim, key_dim=key_dim, device=device
-        )
+        validate_state_pool(cache, heads=heads, value_dim=value_dim, key_dim=key_dim, device=device)
         if (
             indices.shape != (num_sequences,)
             or indices.dtype != torch.int32

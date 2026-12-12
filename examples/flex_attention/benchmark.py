@@ -28,12 +28,8 @@ AVAILABLE_EXAMPLES = {
     "sliding_window": lambda: test_mask(mask_mod=generate_sliding_window(window_size=1024)),
     "prefix_lm": lambda: test_mask(mask_mod=generate_prefix_lm_mask(prefix_length=1024)),
     "document": lambda: run_document_masking(max_seq_len=32768, num_docs=12),
-    "softcap": lambda: test_mask(
-        score_mod=generate_tanh_softcap(30, approx=False), skip_correctness=True
-    ),
-    "softcap_approx": lambda: test_mask(
-        score_mod=generate_tanh_softcap(30, approx=True), skip_correctness=True
-    ),
+    "softcap": lambda: test_mask(score_mod=generate_tanh_softcap(30, approx=False), skip_correctness=True),
+    "softcap_approx": lambda: test_mask(score_mod=generate_tanh_softcap(30, approx=True), skip_correctness=True),
 }
 
 
@@ -90,10 +86,7 @@ def test_mask(
     sdpa_mask_fn = mask_mod if mask_mod is not None else score_mod
     mask = create_mask(sdpa_mask_fn, 1, 1, S, S, device=device)
 
-    qkv = [
-        torch.randn(B, H, S, D, device=device, dtype=data_type, requires_grad=True)
-        for _ in range(3)
-    ]
+    qkv = [torch.randn(B, H, S, D, device=device, dtype=data_type, requires_grad=True) for _ in range(3)]
     gradOut = torch.randn(B, H, S, D, device=device, dtype=torch.float16)
 
     causal_fa2 = lambda: F.scaled_dot_product_attention(*qkv, is_causal=True)
@@ -118,11 +111,7 @@ def test_mask(
         del fwd_out
         torch.cuda.empty_cache()
 
-    print_header(
-        f"{score_mod.__name__ if score_mod is not None else mask_mod.__name__}".replace(
-            "_", " "
-        ).title()
-    )
+    print_header(f"{score_mod.__name__ if score_mod is not None else mask_mod.__name__}".replace("_", " ").title())
     # Inline correctness check
     if not skip_correctness:
         sdpa_mask_outs = []
@@ -251,9 +240,7 @@ if __name__ == "__main__":
         nargs="+",
         default=["all"],
         help="List of examples to run. Use space to separate multiple examples. "
-        "Available options: "
-        + ", ".join(sorted(AVAILABLE_EXAMPLES.keys()))
-        + ", or 'all' to run all examples.",
+        "Available options: " + ", ".join(sorted(AVAILABLE_EXAMPLES.keys())) + ", or 'all' to run all examples.",
     )
 
     args = parser.parse_args()

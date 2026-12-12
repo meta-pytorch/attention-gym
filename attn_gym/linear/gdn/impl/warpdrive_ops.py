@@ -88,25 +88,17 @@ def _copy_to_layout(tensor: Tensor, template: Tensor) -> Tensor:
 def _forward_backend() -> object:
     """Lazily import the optional forward launcher."""
     try:
-        return importlib.import_module(
-            "attn_gym.linear._delta_rule.warpdrive.launchers.gdn_forward"
-        )
+        return importlib.import_module("attn_gym.linear._delta_rule.warpdrive.launchers.gdn_forward")
     except ImportError as error:
-        raise ImportError(
-            "the warpdrive GDN backend requires CUDA and attn-gym[linear]"
-        ) from error
+        raise ImportError("the warpdrive GDN backend requires CUDA and attn-gym[linear]") from error
 
 
 def _backward_backend() -> object:
     """Lazily import the optional checkpoint-recompute and backward launcher."""
     try:
-        return importlib.import_module(
-            "attn_gym.linear._delta_rule.warpdrive.launchers.gdn_backward"
-        )
+        return importlib.import_module("attn_gym.linear._delta_rule.warpdrive.launchers.gdn_backward")
     except ImportError as error:
-        raise ImportError(
-            "the warpdrive GDN backend requires CUDA and attn-gym[linear]"
-        ) from error
+        raise ImportError("the warpdrive GDN backend requires CUDA and attn-gym[linear]") from error
 
 
 def validate_warpdrive_available(q: Tensor) -> None:
@@ -160,9 +152,7 @@ def _packed_fwd_with_initial_state_cuda(
 ) -> Tensor:
     """Run the fixed-arity forward launcher; its prologue kernel checks the packed boundaries."""
     value_template = value
-    q, k, value, initial_state = (
-        normalize_tma_tensor(tensor) for tensor in (q, k, value, initial_state)
-    )
+    q, k, value, initial_state = (normalize_tma_tensor(tensor) for tensor in (q, k, value, initial_state))
     gate, beta = (normalize_scalar_rows(tensor) for tensor in (gate, beta))
     cu_seqlens = normalize_cu_seqlens(cu_seqlens)
     validate_packed_offsets(cu_seqlens, q.device, require_cuda=True)
@@ -241,9 +231,7 @@ def _packed_fwd_paged_cuda(
     cu_seqlens = normalize_cu_seqlens(cu_seqlens)
     validate_packed_offsets(cu_seqlens, q.device, require_cuda=True)
     backend = _forward_backend()
-    checkpoints = state_checkpoints_from_op_args(
-        checkpoint_states, checkpoint_positions, checkpoint_slots
-    )
+    checkpoints = state_checkpoints_from_op_args(checkpoint_states, checkpoint_positions, checkpoint_slots)
     validate_state_checkpoints(checkpoints, q, value, cu_seqlens)
     paged_state = PagedState.validate(
         state_cache,
@@ -313,10 +301,7 @@ def _run_packed_bwd(
     )
     if d_initial_state is not None:
         gradients.append(d_initial_state)
-    return tuple(
-        _copy_to_layout(gradient, template)
-        for gradient, template in zip(gradients, templates, strict=True)
-    )
+    return tuple(_copy_to_layout(gradient, template) for gradient, template in zip(gradients, templates, strict=True))
 
 
 def _packed_bwd_with_state_cuda(
@@ -359,9 +344,7 @@ torch.library.impl(
     "CUDA",
     _packed_fwd_with_state_cuda,
 )
-torch.library.impl(
-    "attn_gym::gdn_chunk_warpdrive_packed_fwd_paged", "CUDA", _packed_fwd_paged_cuda
-)
+torch.library.impl("attn_gym::gdn_chunk_warpdrive_packed_fwd_paged", "CUDA", _packed_fwd_paged_cuda)
 torch.library.impl("attn_gym::gdn_chunk_warpdrive_packed_bwd", "CUDA", _run_packed_bwd)
 torch.library.impl(
     "attn_gym::gdn_chunk_warpdrive_packed_bwd_with_state",
@@ -492,16 +475,10 @@ chunk_gdn_warpdrive_packed_fwd_op = torch.ops.attn_gym.gdn_chunk_warpdrive_packe
 chunk_gdn_warpdrive_packed_fwd_with_initial_state_op = (
     torch.ops.attn_gym.gdn_chunk_warpdrive_packed_fwd_with_initial_state.default
 )
-chunk_gdn_warpdrive_packed_fwd_with_state_op = (
-    torch.ops.attn_gym.gdn_chunk_warpdrive_packed_fwd_with_state.default
-)
-chunk_gdn_warpdrive_packed_fwd_paged_op = (
-    torch.ops.attn_gym.gdn_chunk_warpdrive_packed_fwd_paged.default
-)
+chunk_gdn_warpdrive_packed_fwd_with_state_op = torch.ops.attn_gym.gdn_chunk_warpdrive_packed_fwd_with_state.default
+chunk_gdn_warpdrive_packed_fwd_paged_op = torch.ops.attn_gym.gdn_chunk_warpdrive_packed_fwd_paged.default
 chunk_gdn_warpdrive_packed_bwd_op = torch.ops.attn_gym.gdn_chunk_warpdrive_packed_bwd.default
-chunk_gdn_warpdrive_packed_bwd_with_state_op = (
-    torch.ops.attn_gym.gdn_chunk_warpdrive_packed_bwd_with_state.default
-)
+chunk_gdn_warpdrive_packed_bwd_with_state_op = torch.ops.attn_gym.gdn_chunk_warpdrive_packed_bwd_with_state.default
 
 
 __all__ = [

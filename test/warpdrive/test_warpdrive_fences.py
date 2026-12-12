@@ -58,9 +58,7 @@ NEEDS = {
 
 
 def test_rule_table_matches_the_reviewed_pairs():
-    for storage, mine, other in itertools.product(
-        ("smem", "tmem"), AGENT_ACCESSES, AGENT_ACCESSES
-    ):
+    for storage, mine, other in itertools.product(("smem", "tmem"), AGENT_ACCESSES, AGENT_ACCESSES):
         expected = NEEDS.get((storage, mine, other))
         got = required(storage, [mine], [other])
         assert got == ((expected,) if expected else ()), (storage, mine, other)
@@ -105,12 +103,7 @@ def _expected(producer, consumer, storage, external):
     consumers = consumer.values() if isinstance(consumer, dict) else [consumer]
     tma = isinstance(producer, Tma)
     release = tma and any(m in THREAD_MECHS for m in consumers) and external != "consumer"
-    commit = (
-        producer in THREAD_MECHS
-        and Umma in consumers
-        and storage is not None
-        and external != "producer"
-    )
+    commit = producer in THREAD_MECHS and Umma in consumers and storage is not None and external != "producer"
     return ("smem_async",) if commit else (), ("smem_async",) if release else ()
 
 
@@ -181,16 +174,12 @@ class RefilledRing(Model):
     With no declared overlap, only the fence check catches ``release_fence=()``.
     """
 
-    def __init__(
-        self, release_fence, mode: str = "annotated", alias_check: str = "warn", renamed=False
-    ):
+    def __init__(self, release_fence, mode: str = "annotated", alias_check: str = "warn", renamed=False):
         self.mode = mode
         self.alias_check = alias_check
         self.smem_plan = SmemPlan()
         x = self.smem_plan.buffer("X", cutlass.Int32, align=128)
-        self.ring = Ring(
-            2, Tma(128), Warps, buffer={"tile": x} if renamed else x, release_fence=release_fence
-        )
+        self.ring = Ring(2, Tma(128), Warps, buffer={"tile": x} if renamed else x, release_fence=release_fence)
 
     @role(warps=0)
     @cute.jit
@@ -304,9 +293,7 @@ class StoresForAsyncReader(Model):
     def __init__(self, consumer, commit_fence, renamed=False, annotation="read"):
         self.smem_plan = SmemPlan()
         x = self.smem_plan.buffer("X", cutlass.Int32, align=128)
-        self.ring = Ring(
-            2, Threads, consumer, buffer={"tile": x} if renamed else x, commit_fence=commit_fence
-        )
+        self.ring = Ring(2, Threads, consumer, buffer={"tile": x} if renamed else x, commit_fence=commit_fence)
         self.tma_store = consumer is Threads
         self.annotation = annotation
 
@@ -494,9 +481,7 @@ class TmemFootprints(Model):
         return ring
 
 
-@pytest.mark.parametrize(
-    "separation", ["cols", "lanes", "slot", "warp", "overlap", "raw", "missing"]
-)
+@pytest.mark.parametrize("separation", ["cols", "lanes", "slot", "warp", "overlap", "raw", "missing"])
 def test_tmem_fences_respect_footprints(separation):
     op = TmemFootprints(separation)
     warned = trace(op)
@@ -507,9 +492,7 @@ def test_tmem_fences_respect_footprints(separation):
     assert warned == []
 
 
-@pytest.mark.parametrize(
-    "producer, consumer", [(Threads, Umma), (Umma, Threads), (Tma(128), Warps)]
-)
+@pytest.mark.parametrize("producer, consumer", [(Threads, Umma), (Umma, Threads), (Tma(128), Warps)])
 def test_explicit_overrides_always_replace_defaults(producer, consumer):
     overrides = {"release_fence": ("tmem_load", "smem_async")}
     if not isinstance(producer, Tma):

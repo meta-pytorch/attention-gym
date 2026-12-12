@@ -398,18 +398,14 @@ def test_register_budget_branches_are_warpgroup_uniform(monkeypatch, traced_comp
     events = []
     for fn in ("setmaxregister_increase", "setmaxregister_decrease"):
         real = getattr(cute.arch, fn)
-        monkeypatch.setattr(
-            cute.arch, fn, lambda regs, *a, _real=real, **kw: (events.append(regs), _real(regs))
-        )
+        monkeypatch.setattr(cute.arch, fn, lambda regs, *a, _real=real, **kw: (events.append(regs), _real(regs)))
     iket = tracing.iket
 
     def push(name):
         events.append(name)
         return iket.range_push(name)
 
-    monkeypatch.setattr(
-        tracing, "iket", SimpleNamespace(range_push=push, range_pop=iket.range_pop)
-    )
+    monkeypatch.setattr(tracing, "iket", SimpleNamespace(range_push=push, range_pop=iket.range_pop))
     compile_toy.cache_clear()  # trace even if another test compiled the same key
     compile_toy(HoleToy().with_settings(trace_backend="iket", trace_waits=False))
     assert [e for e in events if isinstance(e, int)] == [56, 232, 56]
@@ -680,9 +676,7 @@ def test_multi_warp_arrival_counts():
 
 
 def test_tmem_plan_columns():
-    plan = (
-        TmemPlan().region("S", 128, 2).region("O", 128, 2).alias("P", of="S", offset=64, cols=64)
-    )
+    plan = TmemPlan().region("S", 128, 2).region("O", 128, 2).alias("P", of="S", offset=64, cols=64)
     assert [plan.col("P", j) for j in range(2)] == [64, 192]
     assert [plan.col("O", j) for j in range(2)] == [256, 384]
     assert plan.alloc_cols == 512
@@ -758,9 +752,7 @@ def check_gemm(fn, m, n, k, **config):
     assert err <= 2 * torch_err + 1e-3, (config, err, torch_err)
 
 
-@pytest.mark.parametrize(
-    "m, n, k", [(128, 256, 64), (300, 520, 136), (1, 8, 8), (1000, 1000, 1000)]
-)
+@pytest.mark.parametrize("m, n, k", [(128, 256, 64), (300, 520, 136), (1, 8, 8), (1000, 1000, 1000)])
 def test_gemm(requires_blackwell, m, n, k):
     check_gemm(gemm, m, n, k)
 
@@ -917,9 +909,7 @@ FA4_CONFIGS = [
 ]
 
 
-@pytest.mark.parametrize(
-    "options", FA4_CONFIGS, ids=["_".join(f"{k}{v}" for k, v in c.items()) for c in FA4_CONFIGS]
-)
+@pytest.mark.parametrize("options", FA4_CONFIGS, ids=["_".join(f"{k}{v}" for k, v in c.items()) for c in FA4_CONFIGS])
 def test_fa4_fwd_configs(requires_blackwell, options):
     """Vary tile, head-dim, stage, and threshold settings separately on ragged Q lengths.
 

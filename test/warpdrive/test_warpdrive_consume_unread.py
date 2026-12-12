@@ -116,11 +116,7 @@ def test_consume_unread_drops_only_its_own_fence(requires_blackwell, tmp_path):
     fences = {}
     for mode in ("unread", "consume", "peek"):
         compiled = cute.compile(Skipper(mode), _fake_out(), cuda.CUstream(0))
-        obj = bytes(
-            _aot_support.export_module_to_bytes(
-                compiled.ir_module, format="o", opt_level=3, enable_pic=True
-            )
-        )
+        obj = bytes(_aot_support.export_module_to_bytes(compiled.ir_module, format="o", opt_level=3, enable_pic=True))
         cubin = tmp_path / f"skipper_{mode}.cubin"
         cubin.write_bytes(obj[[m.start() for m in re.finditer(b"\x7fELF", obj)][1] :])
         sass = subprocess.check_output([disassembler, str(cubin)], text=True)

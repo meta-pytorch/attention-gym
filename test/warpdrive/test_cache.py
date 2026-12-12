@@ -85,9 +85,7 @@ def wait_for_processes(processes, timeout: float = 15.0) -> None:
     try:
         for process in processes:
             process.join(timeout=max(0.0, deadline - time.monotonic()))
-        failures = [
-            (process.pid, process.exitcode) for process in processes if process.exitcode != 0
-        ]
+        failures = [(process.pid, process.exitcode) for process in processes if process.exitcode != 0]
         assert failures == []
     finally:
         for process in processes:
@@ -374,9 +372,7 @@ def test_runtime_key_fuzz_matches_persistent_key_equivalence(isolated_cache):
 
     bool_target = cute_target.CompileTarget("test", sm_count=True)
     int_target = cute_target.CompileTarget("test", sm_count=1)
-    assert cute_cache._make_runtime_key((), {}, bool_target) != cute_cache._make_runtime_key(
-        (), {}, int_target
-    )
+    assert cute_cache._make_runtime_key((), {}, bool_target) != cute_cache._make_runtime_key((), {}, int_target)
 
 
 def test_runtime_cache_snapshots_mutable_arguments(isolated_cache):
@@ -622,9 +618,7 @@ def test_compile_many_forks_parallel_workers_once_per_cold_variant(tmp_path, mon
     monkeypatch.delenv("CUTE_DSL_NO_CACHE", raising=False)
     monkeypatch.setattr(cute_cache, "_load_compiled", load_fake_compiled)
     compile_test_variant.cache_clear()
-    target = cute_target.CompileTarget(
-        device_type="cuda", capability=(10, 0), name="test-gpu", sm_count=100
-    )
+    target = cute_target.CompileTarget(device_type="cuda", capability=(10, 0), name="test-gpu", sm_count=100)
     calls = [(config,) for config in configs]
 
     compiled = compile_many(compile_test_variant, calls, workers=len(configs), target=target)
@@ -680,15 +674,11 @@ def driver_cache(tmp_path, monkeypatch) -> cute_target.CompileTarget:
     monkeypatch.setattr(cute_cache, "_cache_path", None)  # restored after the test
     cute_cache.set_cache_path(tmp_path / "cache")
     monkeypatch.delenv("CUTE_DSL_NO_CACHE", raising=False)
-    return cute_target.CompileTarget(
-        device_type="cuda", capability=(10, 0), name="test-gpu", sm_count=100
-    )
+    return cute_target.CompileTarget(device_type="cuda", capability=(10, 0), name="test-gpu", sm_count=100)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="fork is required")
-def test_precompile_calls_mixes_compile_functions_in_one_driver(
-    tmp_path, monkeypatch, driver_cache
-):
+def test_precompile_calls_mixes_compile_functions_in_one_driver(tmp_path, monkeypatch, driver_cache):
     """Calls to two compile functions compile concurrently in one driver's workers; progress
     counts the cold calls up to all of them, and a warm batch reports nothing."""
     log_path = record_worker_compiles(tmp_path, monkeypatch, concurrent=2)
@@ -709,9 +699,7 @@ def test_precompile_calls_mixes_compile_functions_in_one_driver(
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="fork is required")
-def test_precompile_calls_compiles_a_single_call_for_the_requested_target(
-    tmp_path, monkeypatch, driver_cache
-):
+def test_precompile_calls_compiles_a_single_call_for_the_requested_target(tmp_path, monkeypatch, driver_cache):
     """One cold call compiles in a compiler process too, for the batch's target, not the
     caller's CuTeDSL architecture, so it lands under the target's key."""
     log_path = record_worker_compiles(tmp_path, monkeypatch)
@@ -911,9 +899,7 @@ def test_cache_namespace_changes_only_with_imported_sources(synthetic_package, m
     assert changed == (module not in {"sub/__init__.py", "unrelated.py", "hostonly.py"})
 
 
-def test_callers_outside_the_package_key_on_their_package_imports(
-    synthetic_package, tmp_path_factory, monkeypatch
-):
+def test_callers_outside_the_package_key_on_their_package_imports(synthetic_package, tmp_path_factory, monkeypatch):
     """A compile function outside the package keys on its own file and package imports."""
     pytest.importorskip("cutlass")
     caller = tmp_path_factory.mktemp("outside") / "outside_kernels.py"

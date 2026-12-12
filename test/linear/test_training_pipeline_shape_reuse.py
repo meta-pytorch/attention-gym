@@ -53,9 +53,7 @@ def _forward(
     variant: str,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     active = active_token_mask(qkv, offsets)
-    convolved = causal_conv1d(
-        mask_inactive_tokens(qkv, active), weight, cu_seqlens=offsets, activation="silu"
-    )
+    convolved = causal_conv1d(mask_inactive_tokens(qkv, active), weight, cu_seqlens=offsets, activation="silu")
     convolved = mask_inactive_tokens(convolved, active)
     # Q/K are the same interleaved views produced by a packed QKV projection.
     q, k, v = convolved.view(1, qkv.shape[1], 3, 2, 128).unbind(2)
@@ -153,9 +151,7 @@ def test_training_pipeline_reuses_backend_specializations(variant: str, isolated
         assert all(torch.isfinite(result).all() for result in results)
         # Physical padding cannot contribute to the projected inputs' gradient.
         padding_gradient = results[2][:, boundaries[-1] :]
-        torch.testing.assert_close(
-            padding_gradient, torch.zeros_like(padding_gradient), rtol=0, atol=0
-        )
+        torch.testing.assert_close(padding_gradient, torch.zeros_like(padding_gradient), rtol=0, atol=0)
         entries = _backend_entries()
         if expected_entries is None:
             expected_entries = entries

@@ -68,9 +68,7 @@ def dump(output: Path, labels: list[str]) -> None:
         ),
         "fa4_single": fa4_config,
         "fa4_clc_pair": lambda: fa4_config(schedule=ClusterLaunchControl(), cluster=CtaPair()),
-        "fa4_clc_pair_splitp": lambda: fa4_config(
-            schedule=ClusterLaunchControl(), cluster=CtaPair(), split_p=True
-        ),
+        "fa4_clc_pair_splitp": lambda: fa4_config(schedule=ClusterLaunchControl(), cluster=CtaPair(), split_p=True),
     }
     unknown = set(labels) - configs.keys()
     if unknown:
@@ -78,9 +76,7 @@ def dump(output: Path, labels: list[str]) -> None:
     # Fail before writing anything: a half-filled output directory refuses the rerun.
     wants_fa4 = any(label.startswith("fa4_") for label in labels or configs)
     if wants_fa4 and importlib.util.find_spec("flash_attn") is None:
-        raise ModuleNotFoundError(
-            "the fa4_* configurations need flash_attn.cute; name the GEMM labels to skip them"
-        )
+        raise ModuleNotFoundError("the fa4_* configurations need flash_attn.cute; name the GEMM labels to skip them")
     print(attn_gym.__file__, flush=True)
     compiler_identity = {
         "cutlass_version": cutlass.__version__,
@@ -121,11 +117,7 @@ def dump(output: Path, labels: list[str]) -> None:
     for label in labels or configs:
         build, op = configs[label]()
         compiled = compile_with_ptx(build, op, label)
-        obj = bytes(
-            _aot_support.export_module_to_bytes(
-                compiled.ir_module, format="o", opt_level=3, enable_pic=True
-            )
-        )
+        obj = bytes(_aot_support.export_module_to_bytes(compiled.ir_module, format="o", opt_level=3, enable_pic=True))
         # The first ELF is the host object; each embedded ELF is a device cubin.
         starts = [match.start() for match in re.finditer(b"\x7fELF", obj)]
         if len(starts) < 2:
@@ -188,9 +180,7 @@ def main() -> int:
     compare_parser = commands.add_parser("compare", help="compare two normalized SASS dumps")
     compare_parser.add_argument("before", type=Path)
     compare_parser.add_argument("after", type=Path)
-    compare_parser.add_argument(
-        "--strict-sass", action="store_true", help="also fail on SASS differences"
-    )
+    compare_parser.add_argument("--strict-sass", action="store_true", help="also fail on SASS differences")
     args = parser.parse_args()
     sys.argv = sys.argv[:1]  # CuTeDSL re-parses application arguments at import/compile time.
     if args.command == "compare":

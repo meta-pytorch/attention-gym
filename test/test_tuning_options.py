@@ -91,9 +91,7 @@ def test_kernel_options_follow_one_contract(make_spec):
         for value in valid:
             assert resolve({name: value}) == {**defaults, name: value}
         for value in wrong:
-            with pytest.raises(
-                error, match=rf"kernel_options\['{name}'\] must be .*{re.escape(expected)}"
-            ):
+            with pytest.raises(error, match=rf"kernel_options\['{name}'\] must be .*{re.escape(expected)}"):
                 resolve({name: value})
 
     documented = {
@@ -140,9 +138,7 @@ REFERENCE_OPTIONS = {
 }
 
 
-@pytest.mark.parametrize(
-    "operation,make_inputs,options", REFERENCE_OPTIONS.values(), ids=REFERENCE_OPTIONS
-)
+@pytest.mark.parametrize("operation,make_inputs,options", REFERENCE_OPTIONS.values(), ids=REFERENCE_OPTIONS)
 def test_reference_validates_and_ignores_kernel_options(operation, make_inputs, options):
     """Kernel options choose how fused kernels run, so one dict serves both implementations."""
     inputs = make_inputs()
@@ -174,9 +170,7 @@ def test_paged_mla_decode_validates_its_kernel_options():
             )
 
 
-@pytest.mark.parametrize(
-    ("module", "name"), TUNED_OPERATIONS, ids=[name for _, name in TUNED_OPERATIONS]
-)
+@pytest.mark.parametrize(("module", "name"), TUNED_OPERATIONS, ids=[name for _, name in TUNED_OPERATIONS])
 def test_autotune_keyword_argument_is_gone(module, name):
     pytest.importorskip("triton")
     pytest.importorskip("cutlass")

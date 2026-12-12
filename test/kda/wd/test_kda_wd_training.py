@@ -74,9 +74,7 @@ def _make_inputs(
         value_scale=1.0,
         requires_grad=requires_grad,
     )
-    initial_state = (torch.randn(len(lengths), heads, D, D, device="cuda") / 100).requires_grad_(
-        requires_grad
-    )
+    initial_state = (torch.randn(len(lengths), heads, D, D, device="cuda") / 100).requires_grad_(requires_grad)
     return (
         q,
         k,
@@ -121,9 +119,7 @@ def _assert_training_matches_reference(
         )
 
 
-def _candidate(
-    *inputs: torch.Tensor, scale: float | None = None
-) -> tuple[torch.Tensor, torch.Tensor]:
+def _candidate(*inputs: torch.Tensor, scale: float | None = None) -> tuple[torch.Tensor, torch.Tensor]:
     from attn_gym.linear import chunk_kda
 
     output, final_state = chunk_kda(
@@ -153,9 +149,7 @@ def _candidate_initial_state_no_final(*inputs: torch.Tensor) -> torch.Tensor:
 def _candidate_no_state(*inputs: torch.Tensor) -> torch.Tensor:
     from attn_gym.linear import chunk_kda
 
-    output, _ = chunk_kda(
-        *inputs[:5], cu_seqlens=inputs[-1], kernel_options={"backend": "warpdrive"}
-    )
+    output, _ = chunk_kda(*inputs[:5], cu_seqlens=inputs[-1], kernel_options={"backend": "warpdrive"})
     return output
 
 
@@ -185,9 +179,7 @@ def test_warpdrive_training_fullgraph_and_six_gradients(dtype: torch.dtype) -> N
     cotangents = tuple(torch.randn_like(tensor) for tensor in outputs)
     grads = torch.autograd.grad(outputs, inputs[:-1], cotangents)
     assert tuple(grad.dtype for grad in grads) == (dtype,) * 3 + (torch.float32,) * 3
-    _assert_training_matches_reference(
-        inputs[:-1], cotangents, grads, outputs=outputs, cu_seqlens=inputs[-1]
-    )
+    _assert_training_matches_reference(inputs[:-1], cotangents, grads, outputs=outputs, cu_seqlens=inputs[-1])
 
 
 @pytest.mark.parametrize(
@@ -211,9 +203,7 @@ def test_warpdrive_outer_strided_initial_state_fullgraph_gradients(
     state_cotangent = cotangent_layout(torch.randn_like(outputs[1].contiguous()))
     cotangents = (torch.randn_like(outputs[0]), state_cotangent)
     grads = torch.autograd.grad(outputs, actual_inputs[:-1], cotangents)
-    _assert_training_matches_reference(
-        actual_inputs[:-1], cotangents, grads, cu_seqlens=actual_inputs[-1]
-    )
+    _assert_training_matches_reference(actual_inputs[:-1], cotangents, grads, cu_seqlens=actual_inputs[-1])
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
@@ -224,9 +214,7 @@ def test_warpdrive_initial_state_without_final_state_fullgraph_gradients(
     output = torch.compile(_candidate_initial_state_no_final, fullgraph=True)(*inputs)
     d_output = torch.randn_like(output)
     grads = torch.autograd.grad(output, inputs[:-1], d_output)
-    _assert_training_matches_reference(
-        inputs[:-1], (d_output,), grads, outputs=(output,), cu_seqlens=inputs[-1]
-    )
+    _assert_training_matches_reference(inputs[:-1], (d_output,), grads, outputs=(output,), cu_seqlens=inputs[-1])
 
 
 def test_warpdrive_initial_state_without_final_state_selects_output_only_op(monkeypatch) -> None:
@@ -249,9 +237,7 @@ def test_warpdrive_initial_state_without_final_state_selects_output_only_op(monk
         return output_only_op(*args)
 
     monkeypatch.setattr(torch.Tensor, "clone", reject_state_clone)
-    monkeypatch.setattr(
-        backend, "chunk_warpdrive_packed_fwd_with_initial_state_op", record_output_only
-    )
+    monkeypatch.setattr(backend, "chunk_warpdrive_packed_fwd_with_initial_state_op", record_output_only)
     monkeypatch.setattr(
         backend,
         "chunk_warpdrive_packed_fwd_with_state_op",
@@ -268,12 +254,8 @@ def test_warpdrive_initial_state_without_final_state_selects_output_only_op(monk
     assert selected == [True]
 
 
-@pytest.mark.parametrize(
-    "scale,saturated", [(0.125, False), (None, True)], ids=["custom-scale", "saturated-gate"]
-)
-def test_warpdrive_stateful_training_matches_reference(
-    scale: float | None, saturated: bool
-) -> None:
+@pytest.mark.parametrize("scale,saturated", [(0.125, False), (None, True)], ids=["custom-scale", "saturated-gate"])
+def test_warpdrive_stateful_training_matches_reference(scale: float | None, saturated: bool) -> None:
     inputs = _make_inputs(requires_grad=True, saturated=saturated)
     outputs = _candidate(*inputs, scale=scale)
     cotangents = tuple(torch.randn_like(tensor) for tensor in outputs)
@@ -284,9 +266,7 @@ def test_warpdrive_stateful_training_matches_reference(
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-@pytest.mark.parametrize(
-    "candidate", [_candidate_dense, _candidate_dense_split], ids=["unsplit", "split"]
-)
+@pytest.mark.parametrize("candidate", [_candidate_dense, _candidate_dense_split], ids=["unsplit", "split"])
 def test_warpdrive_dense_training_fullgraph_and_gradients(dtype: torch.dtype, candidate) -> None:
     inputs = _make_inputs(requires_grad=True, dtype=dtype)
     dense_cu = cumulative_sequence_offsets([inputs[0].shape[1]])
@@ -325,9 +305,7 @@ def test_warpdrive_local_backward_split_matches_exact_gradients(mode: str) -> No
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("heads", [1, 64])
-def test_warpdrive_packed_local_backward_matches_exact_gradients(
-    heads: int, dtype: torch.dtype
-) -> None:
+def test_warpdrive_packed_local_backward_matches_exact_gradients(heads: int, dtype: torch.dtype) -> None:
     from attn_gym.linear.kda.impl.warpdrive_ops import chunk_warpdrive_packed_local_bwd_op
 
     actual_inputs = _make_inputs(requires_grad=False, heads=heads, dtype=dtype)
@@ -379,9 +357,7 @@ def test_warpdrive_document_aligned_spans_are_bitwise_equal(kda_plan_comparison)
 
     lengths = (64, 128, 4096)
     offsets = (0, *accumulate(lengths))
-    inputs = make_kda_test_inputs(
-        sum(lengths), heads=64, seed=109, normalize_qk=True, requires_grad=True
-    )
+    inputs = make_kda_test_inputs(sum(lengths), heads=64, seed=109, normalize_qk=True, requires_grad=True)
     output, _ = chunk_kda(
         *inputs,
         cu_seqlens=cumulative_sequence_offsets(lengths),
@@ -392,26 +368,20 @@ def test_warpdrive_document_aligned_spans_are_bitwise_equal(kda_plan_comparison)
     for first, last in ((0, 1), (1, 2), (2, 3), (0, 2)):
         start, end = offsets[first], offsets[last]
         for packed in (False, True) if last == first + 1 else (True,):
-            local_inputs = tuple(
-                tensor[:, start:end].detach().clone().requires_grad_() for tensor in inputs
-            )
+            local_inputs = tuple(tensor[:, start:end].detach().clone().requires_grad_() for tensor in inputs)
             local_output, _ = chunk_kda(
                 *local_inputs,
                 cu_seqlens=cumulative_sequence_offsets(lengths[first:last]) if packed else None,
                 kernel_options={"backend": "warpdrive"},
             )
-            local_gradients = torch.autograd.grad(
-                local_output, local_inputs, d_output[:, start:end]
-            )
+            local_gradients = torch.autograd.grad(local_output, local_inputs, d_output[:, start:end])
             for name, actual, expected in zip(
                 ("output", "dq", "dk", "dv", "dgate", "dbeta"),
                 (local_output, *local_gradients),
                 (output, *gradients),
                 strict=True,
             ):
-                kda_plan_comparison(
-                    actual, expected[:, start:end], str((name, first, last, packed))
-                )
+                kda_plan_comparison(actual, expected[:, start:end], str((name, first, last, packed)))
 
 
 def test_warpdrive_kernel_options_are_strict() -> None:
@@ -472,9 +442,7 @@ def _split_forward_pair(
     from attn_gym.linear import chunk_kda
     from attn_gym.linear._delta_rule.warpdrive.drivers import kda as driver
 
-    inputs = make_kda_test_inputs(
-        8192, seed=107, normalize_qk=True, sigmoid_beta=True, dtype=dtype, **gate
-    )
+    inputs = make_kda_test_inputs(8192, seed=107, normalize_qk=True, sigmoid_beta=True, dtype=dtype, **gate)
     unsplit, _ = chunk_kda(*inputs, kernel_options={"backend": "warpdrive"})
     counts = []
     allocate_count = driver._work_count
@@ -490,21 +458,15 @@ def _split_forward_pair(
     return inputs, unsplit, split, int(recorded.item())
 
 
-def test_warpdrive_split_forward_places_no_cuts_when_the_gate_never_forgets(
-    monkeypatch, kda_plan_comparison
-) -> None:
+def test_warpdrive_split_forward_places_no_cuts_when_the_gate_never_forgets(monkeypatch, kda_plan_comparison) -> None:
     """No-cut is bit-exact within uncut; automatic prep/chain may change rounding by <1% L2."""
-    _, unsplit, split, work_items = _split_forward_pair(
-        monkeypatch, torch.bfloat16, gate_value=-1e-5
-    )
+    _, unsplit, split, work_items = _split_forward_pair(monkeypatch, torch.bfloat16, gate_value=-1e-5)
     assert work_items == 1
     kda_plan_comparison(split, unsplit, "no-cut forward")
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-def test_warpdrive_split_forward_matches_reference_on_a_contracting_gate(
-    monkeypatch, dtype
-) -> None:
+def test_warpdrive_split_forward_matches_reference_on_a_contracting_gate(monkeypatch, dtype) -> None:
     """Cuts land only where the gate has saturated, so the result stays within the budget."""
     from attn_gym.linear._delta_rule.warpdrive.drivers import kda as driver
 
@@ -512,16 +474,10 @@ def test_warpdrive_split_forward_matches_reference_on_a_contracting_gate(
     # satisfy the count below even if the split option were ignored.
     sms = torch.cuda.get_device_properties().multi_processor_count
     monkeypatch.setattr(driver.ForwardPlan, "build", lambda *_: driver.ForwardPlan(0, 1, sms))
-    inputs, _, split, work_items = _split_forward_pair(
-        monkeypatch, dtype, gate_scale=math.log(2.0)
-    )
+    inputs, _, split, work_items = _split_forward_pair(monkeypatch, dtype, gate_scale=math.log(2.0))
     assert work_items > 1, "the contracting gate must actually be cut"
-    high, _ = kda_reference(
-        *clone_kda_inputs(inputs, dtype=torch.float64), output_final_state=False
-    )
-    low, _ = kda_reference(
-        *clone_kda_inputs(inputs, dtype=torch.float32), output_final_state=False
-    )
+    high, _ = kda_reference(*clone_kda_inputs(inputs, dtype=torch.float64), output_final_state=False)
+    low, _ = kda_reference(*clone_kda_inputs(inputs, dtype=torch.float32), output_final_state=False)
     assert_low_precision_accuracy(split, high, low, "split forward output", source_dtype=dtype)
 
 
@@ -692,9 +648,7 @@ def test_warpdrive_stateful_backward_accepts_an_expanded_state_cotangent() -> No
     )
     d_output = torch.randn_like(output)
     expanded = torch.ones((), device="cuda").expand(final_state.shape)
-    actual = torch.autograd.grad(
-        (output, final_state), leaves, (d_output, expanded), retain_graph=True
-    )
+    actual = torch.autograd.grad((output, final_state), leaves, (d_output, expanded), retain_graph=True)
     expected = torch.autograd.grad((output, final_state), leaves, (d_output, expanded.clone()))
     for got, want in zip(actual, expected, strict=True):
         torch.testing.assert_close(got, want, atol=0, rtol=0)
@@ -762,9 +716,7 @@ def test_warpdrive_backward_past_sort_capacity_runs_empty_work_items() -> None:
     heads = 2
     num_seqs = ORDER_CAPACITY + 3
     lengths = tuple(0 if index % 3 else 16 for index in range(num_seqs))
-    q, k, value, gate, beta = make_kda_test_inputs(
-        sum(lengths), heads=heads, seed=433, normalize_qk=True
-    )
+    q, k, value, gate, beta = make_kda_test_inputs(sum(lengths), heads=heads, seed=433, normalize_qk=True)
     state = torch.randn(num_seqs, heads, D, D, device="cuda") / 100
     d_output = torch.randn_like(value)
     d_state = torch.randn(num_seqs, heads, D, D, device="cuda")
@@ -793,9 +745,7 @@ def test_warpdrive_backward_past_sort_capacity_runs_empty_work_items() -> None:
     )
     actual = run(cumulative_sequence_offsets(lengths), state, d_state)
     torch.cuda.synchronize()
-    for name, got, want in zip(
-        ("dq", "dk", "dv", "dgate", "dbeta"), actual, expected, strict=False
-    ):
+    for name, got, want in zip(("dq", "dk", "dv", "dgate", "dbeta"), actual, expected, strict=False):
         assert torch.equal(got, want), name
     assert torch.equal(actual[5][nonempty], expected[5])
     assert torch.equal(actual[5][~nonempty], d_state[~nonempty])
@@ -932,12 +882,8 @@ def test_warpdrive_forward_op_registration(dtype: torch.dtype, outer_strided: bo
         atol=2e-2,
     )
     d_output = torch.randn_like(inputs[2])
-    local_gradients = chunk_warpdrive_packed_local_bwd_op(
-        *inputs[:5], d_output, inputs[-1], False, SCALE, *PRECISION
-    )
-    expected_strides = tuple(
-        torch.empty_like(tensor[0]).unsqueeze(0).stride() for tensor in inputs[:5]
-    )
+    local_gradients = chunk_warpdrive_packed_local_bwd_op(*inputs[:5], d_output, inputs[-1], False, SCALE, *PRECISION)
+    expected_strides = tuple(torch.empty_like(tensor[0]).unsqueeze(0).stride() for tensor in inputs[:5])
     assert tuple(gradient.stride() for gradient in local_gradients) == expected_strides
     torch.library.opcheck(
         chunk_warpdrive_packed_local_bwd_op,
@@ -984,8 +930,7 @@ def test_warpdrive_dense_final_state_keeps_the_entry_state_layout_under_fullgrap
     q, k, value, gate, beta, _, _ = _make_inputs(requires_grad=False, heads=2)
     batch = 2
     q, k, value, gate, beta = (
-        tensor.reshape(batch, tensor.shape[1] // batch, *tensor.shape[2:])
-        for tensor in (q, k, value, gate, beta)
+        tensor.reshape(batch, tensor.shape[1] // batch, *tensor.shape[2:]) for tensor in (q, k, value, gate, beta)
     )
     state = torch.randn(batch, 2, 128, 128, device="cuda")
     state = swap_middle_storage(state)

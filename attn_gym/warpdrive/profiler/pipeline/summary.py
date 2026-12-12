@@ -55,24 +55,13 @@ def report(
         if region.iteration in steady:
             durations[(region.role, region.name)].append(region.median_duration_ns)
     role_order = {role.name: position for position, role in enumerate(timeline.roles)}
-    flagged = (
-        f"; * = under 2x the ~{range_overhead_ns:.0f} ns range overhead"
-        if range_overhead_ns is not None
-        else ""
-    )
-    lines.append(
-        f"interior iterations {steady.start}..{steady.stop - 1}, ns per region "
-        f"(median / min / max{flagged})"
-    )
+    flagged = f"; * = under 2x the ~{range_overhead_ns:.0f} ns range overhead" if range_overhead_ns is not None else ""
+    lines.append(f"interior iterations {steady.start}..{steady.stop - 1}, ns per region (median / min / max{flagged})")
     lines.append(f"  {'role':8} {'region':32} {'median':>8} {'min':>7} {'max':>7}")
-    for (role, name), values in sorted(
-        durations.items(), key=lambda item: (role_order[item[0][0]], item[0][1])
-    ):
+    for (role, name), values in sorted(durations.items(), key=lambda item: (role_order[item[0][0]], item[0][1])):
         median = statistics.median(values)
         flag = "*" if range_overhead_ns is not None and median < 2 * range_overhead_ns else " "
-        lines.append(
-            f"  {role:8} {name:32} {median:8.0f} {min(values):7.0f} {max(values):7.0f} {flag}"
-        )
+        lines.append(f"  {role:8} {name:32} {median:8.0f} {min(values):7.0f} {max(values):7.0f} {flag}")
 
     middle = iterations // 2
     lines.append("")
@@ -86,18 +75,13 @@ def report(
         key=lambda item: item[0],
     )
     for start, end, region in spans:
-        lines.append(
-            f"  {region.role:8} {region.name:32} {start:8d} -> {end:8d}  ({end - start:5d})"
-        )
+        lines.append(f"  {region.role:8} {region.name:32} {start:8d} -> {end:8d}  ({end - start:5d})")
 
     if analysis is not None:
         summary = analysis.perfetto_summary()
         lines.append("")
         lines.append("scheduler")
-        lines.append(
-            f"  RecMII {summary['recurrence_mii']}  ResMII {summary['resource_mii']} "
-            "(logical weight units)"
-        )
+        lines.append(f"  RecMII {summary['recurrence_mii']}  ResMII {summary['resource_mii']} (logical weight units)")
         lines.append(f"  critical cycle: {summary['critical_cycle']}")
         for ring in analysis.rings:
             if ring.reuse_wait_ns or ring.peak_occupancy == ring.depth:

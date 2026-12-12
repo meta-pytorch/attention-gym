@@ -183,9 +183,7 @@ def test_chunk_gradients_match_recurrent():
 @pytest.mark.parametrize("qkv_dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("fp32_gate", [False, True])
 @pytest.mark.parametrize("initial_state_dtype", [torch.float32, torch.bfloat16])
-def test_low_precision_compute_and_gradient_dtypes(
-    function, qkv_dtype, fp32_gate, initial_state_dtype
-):
+def test_low_precision_compute_and_gradient_dtypes(function, qkv_dtype, fp32_gate, initial_state_dtype):
     query, key, value, gate, beta, initial_state = make_inputs(sequence=7)
     gate_dtype = torch.float32 if fp32_gate else qkv_dtype
     inputs = [
@@ -211,9 +209,7 @@ def test_low_precision_compute_and_gradient_dtypes(
     )
     torch.testing.assert_close(final_state, expected_state, rtol=0, atol=0)
 
-    gradients = torch.autograd.grad(
-        output.float().square().mean() + final_state.square().mean(), inputs
-    )
+    gradients = torch.autograd.grad(output.float().square().mean() + final_state.square().mean(), inputs)
     assert tuple(gradient.dtype for gradient in gradients) == (
         qkv_dtype,
         qkv_dtype,
@@ -237,9 +233,7 @@ def test_reference_disables_autocast(function, device_type, autocast_dtype):
     if device_type == "cuda" and not torch.cuda.is_available():
         pytest.skip("CUDA autocast requires CUDA")
 
-    expected_inputs = [
-        tensor.to(device_type).requires_grad_() for tensor in make_inputs(sequence=7)
-    ]
+    expected_inputs = [tensor.to(device_type).requires_grad_() for tensor in make_inputs(sequence=7)]
     actual_inputs = [tensor.detach().clone().requires_grad_() for tensor in expected_inputs]
     expected_output, expected_state = run_with_state(function, expected_inputs)
     with torch.autocast(device_type=device_type, dtype=autocast_dtype):
@@ -250,9 +244,7 @@ def test_reference_disables_autocast(function, device_type, autocast_dtype):
     expected_gradients = torch.autograd.grad(
         expected_output.square().mean() + expected_state.square().mean(), expected_inputs
     )
-    actual_gradients = torch.autograd.grad(
-        actual_output.square().mean() + actual_state.square().mean(), actual_inputs
-    )
+    actual_gradients = torch.autograd.grad(actual_output.square().mean() + actual_state.square().mean(), actual_inputs)
     for actual_gradient, expected_gradient in zip(actual_gradients, expected_gradients):
         torch.testing.assert_close(actual_gradient, expected_gradient, rtol=0, atol=0)
 
@@ -300,9 +292,7 @@ def test_grouped_heads_match_expanded_heads(function):
 def test_grouped_heads_require_divisible_counts(function):
     q, k, v, gate, beta, _state = make_inputs(sequence=3)
     # Five value heads cannot be grouped over three query heads.
-    v, gate, beta = (
-        tensor.repeat_interleave(2, dim=2)[:, :, :5].contiguous() for tensor in (v, gate, beta)
-    )
+    v, gate, beta = (tensor.repeat_interleave(2, dim=2)[:, :, :5].contiguous() for tensor in (v, gate, beta))
     with pytest.raises(ValueError, match="positive multiple of q heads"):
         function(q, k, v, gate, beta)
     with pytest.raises(ValueError, match="positive multiple of q heads"):
@@ -340,9 +330,7 @@ def test_chunk_kernel_options_are_strict():
         with pytest.raises(ValueError, match=f"{name} requires.*warpdrive"):
             chunk_gdn(*inputs[:-1], kernel_options={name: True})
         with pytest.raises(ValueError, match="warpdrive GDN backend requires CUDA"):
-            chunk_gdn(
-                *inputs[:-1], impl="fused", kernel_options={"backend": "warpdrive", name: True}
-            )
+            chunk_gdn(*inputs[:-1], impl="fused", kernel_options={"backend": "warpdrive", name: True})
     with pytest.raises(ValueError, match="unsupported chunk_gdn kernel options: unknown"):
         chunk_gdn(*inputs[:-1], impl="fused", kernel_options={"unknown": True})
     with pytest.raises(ValueError, match="must be 'auto', 'fused', or 'warpdrive'"):
@@ -415,9 +403,7 @@ def test_gate_and_beta_accept_independent_floating_dtypes():
 
 def test_invalid_initial_state_dtype_fails_clearly():
     query, key, value, gate, beta, initial_state = make_inputs(sequence=2)
-    with pytest.raises(
-        ValueError, match="initial_state must have dtype torch.float32 or torch.bfloat16"
-    ):
+    with pytest.raises(ValueError, match="initial_state must have dtype torch.float32 or torch.bfloat16"):
         recurrent_gdn(
             query.bfloat16(),
             key.bfloat16(),

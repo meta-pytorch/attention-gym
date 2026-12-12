@@ -291,9 +291,7 @@ class GdnRecompute(WarpSpecialized):
                 # Claim and publish the next row (upstream's scheduler_publish_next).
                 claimed = Int32(0)
                 if me.lane == 0:
-                    claimed = cute.arch.atomic_add(
-                        params.scheduler.iterator, Int32(1), sem="relaxed", scope="gpu"
-                    )
+                    claimed = cute.arch.atomic_add(params.scheduler.iterator, Int32(1), sem="relaxed", scope="gpu")
                 row = shfl_idx(claimed, 0) + params.units
                 with sched.produce() as h:
                     h.data[0] = row
@@ -330,9 +328,7 @@ class GdnRecompute(WarpSpecialized):
         with k.produce() as h:
             h.access(write=True, by="tma")
             boxes = stage_boxes(params.sK, h.index, params.box_layout)
-            ragged_load_boxes(
-                params.k_load, boxes, it.chunk_rows(chunk, B_T), (head_k,), h.barrier, desc
-            )
+            ragged_load_boxes(params.k_load, boxes, it.chunk_rows(chunk, B_T), (head_k,), h.barrier, desc)
         return k
 
     @cute.jit
@@ -340,9 +336,7 @@ class GdnRecompute(WarpSpecialized):
         with v.produce() as h:
             h.access(write=True, by="tma")
             boxes = stage_boxes(params.sV, h.index, params.box_layout)
-            ragged_load_boxes(
-                params.v_load, boxes, it.chunk_rows(chunk, B_T), (head_v,), h.barrier, desc
-            )
+            ragged_load_boxes(params.v_load, boxes, it.chunk_rows(chunk, B_T), (head_v,), h.barrier, desc)
         return v
 
     @cute.jit
@@ -351,9 +345,7 @@ class GdnRecompute(WarpSpecialized):
             h.access(write=True, by="tma")
             boxes = stage_boxes(params.sTinv, h.index, params.box_layout)
             row = chunk_row(it.batch_start, it.batch, chunk, B_T)
-            tma_load_boxes(
-                params.tma_tinv, params.mTinv[None, None, it.head, row], boxes, h.barrier
-            )
+            tma_load_boxes(params.tma_tinv, params.mTinv[None, None, it.head, row], boxes, h.barrier)
         return tinv
 
     # ---- gate (warp 4): cumulative log2 gate and its exp2 per chunk ----------------------
@@ -413,9 +405,7 @@ class GdnRecompute(WarpSpecialized):
             total = params.count[0]
             row = unit
             while row < total:
-                k, tinv, ph = self.mma_item(
-                    params, WorkItem(params.items, row), k, tinv, sig, ph, tmem
-                )
+                k, tinv, ph = self.mma_item(params, WorkItem(params.items, row), k, tinv, sig, ph, tmem)
                 row, sched = self._next_row(sched)
             work.advance()
         return k, tinv, sched, work
@@ -611,9 +601,7 @@ class GdnRecompute(WarpSpecialized):
             # ---- state: restage as the KS operand, checkpoint, rescale --------------
             if valid_state:
                 ckpt = self.restage(params, it, chunk, cumprod_total, ckpt, sig, tmem, me)
-            cumprod_vals = [
-                cs[(lane % 4) * 2 + ((kv // 4) * 8 + kv % 2), 1] for kv in range(n_vals)
-            ]
+            cumprod_vals = [cs[(lane % 4) * 2 + ((kv // 4) * 8 + kv % 2), 1] for kv in range(n_vals)]
             # ---- Y = V - fp16(KS * cumprod) ----------------------------------------------
             vh = v.wait()
             vh.access(read=True, by="threads")
@@ -642,11 +630,7 @@ class GdnRecompute(WarpSpecialized):
                             cumprod_vals[2 * j],
                             cumprod_vals[2 * j + 1],
                         )
-                        new.append(
-                            sub_f16x2(
-                                words[half * 16 + j], fp32_to_fp16(s0, s1, dtype=io), dtype=io
-                            )
-                        )
+                        new.append(sub_f16x2(words[half * 16 + j], fp32_to_fp16(s0, s1, dtype=io), dtype=io))
                 words = new
             # Tokens past the sequence end take upstream's zero-filled Y (see module doc).
             n_valid = it.batch_end - it.batch_start - chunk * B_T
@@ -671,14 +655,10 @@ class GdnRecompute(WarpSpecialized):
             # ---- decayed U -> the KV GEMM operand ------------------------------------
             # The decay factors fill the U GEMM's latency (upstream's schedule).
             last = cs[B_T - 1, 0]
-            cumsum_vals = [
-                cs[(lane % 4) * 2 + ((kv // 4) * 8 + kv % 2), 0] for kv in range(n_vals)
-            ]
+            cumsum_vals = [cs[(lane % 4) * 2 + ((kv // 4) * 8 + kv % 2), 0] for kv in range(n_vals)]
             decay = []
             for kv in cutlass.range_constexpr(0, n_vals, 2):
-                d0, d1 = cute.arch.add_packed_f32x2(
-                    (last, last), (-cumsum_vals[kv], -cumsum_vals[kv + 1])
-                )
+                d0, d1 = cute.arch.add_packed_f32x2((last, last), (-cumsum_vals[kv], -cumsum_vals[kv + 1]))
                 decay.append(cute.math.exp2(d0, fastmath=True))
                 decay.append(cute.math.exp2(d1, fastmath=True))
             gh.release()
@@ -731,9 +711,7 @@ class GdnRecompute(WarpSpecialized):
                     for i in cutlass.range_constexpr(n_ld):
                         for g in cutlass.range_constexpr(4):
                             packs = [
-                                fp32_to_fp16(
-                                    vecs[i][g * 8 + 2 * t], vecs[i][g * 8 + 2 * t + 1], dtype=io
-                                )
+                                fp32_to_fp16(vecs[i][g * 8 + 2 * t], vecs[i][g * 8 + 2 * t + 1], dtype=io)
                                 for t in range(4)
                             ]
                             col = i * 32 + g * 8
@@ -948,9 +926,7 @@ class GdnRecompute(WarpSpecialized):
         )
         # (i, j, head, row) and (v, k, head, row) TMA views.
         mTinv = cute.make_tensor(tinv.iterator, cute.select(tinv.layout, mode=[2, 3, 1, 0]))
-        mCkpt = cute.make_tensor(
-            checkpoints.iterator, cute.select(checkpoints.layout, mode=[2, 3, 1, 0])
-        )
+        mCkpt = cute.make_tensor(checkpoints.iterator, cute.select(checkpoints.layout, mode=[2, 3, 1, 0]))
         g2s = cpasync.CopyBulkTensorTileG2SOp(cute.nvgpu.tcgen05.CtaGroup.ONE)
         k_load, v_load = make_ragged_tmas(g2s, (k, v), box_layout, tma_slots, heads)
         tma_tinv, mTinv_t = cpasync.make_tiled_tma_atom(g2s, mTinv, box_layout, (B_T, B_T))
@@ -1020,9 +996,7 @@ def compile_gdn_recompute(op: GdnRecompute):
         make_fake_strided_tensor(io, (ckpt_rows, heads, op.d_v, op.d_k), stride_divisibility=8),
         make_fake_strided_tensor(i32, (cute.sym_int(),)),
         Int32(1),
-        make_fake_strided_tensor(cutlass.Int64, (cute.sym_int(),))
-        if op.trace_backend == "globaltimer"
-        else None,
+        make_fake_strided_tensor(cutlass.Int64, (cute.sym_int(),)) if op.trace_backend == "globaltimer" else None,
         name=op.get_name(),
     )
 

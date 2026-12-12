@@ -60,9 +60,7 @@ def chunk_gdn_fwd_recurrence_kernel(
 
         gate_chunk = chunk.to(tl.int64) if USE_INT64_OFFSETS else chunk
         gate_token = gate_batch * T + gate_chunk * BT + (BT - 1)
-        final_gate = tl.load(cumulative_gate + ptr_offset((gate_token, head), gate_strides)).to(
-            tl.float32
-        )
+        final_gate = tl.load(cumulative_gate + ptr_offset((gate_token, head), gate_strides)).to(tl.float32)
         state *= tl.exp2(final_gate)
         restored_key = tl.reshape(k_desc.load([batch, token, head, 0]), [BT, K])
         state = tl.dot(tl.trans(restored_key), v_new.to(restored_key.dtype), acc=state)
@@ -84,9 +82,7 @@ def chunk_gdn_fwd_recurrence_dense(
     batch, tokens, heads, key_dim = k.shape
     value_dim = u.shape[-1]
     if tokens % 64 or (key_dim, value_dim) not in ((64, 64), (128, 128)):
-        raise ValueError(
-            "dense fused chunk GDN requires complete BT64 chunks and K=V in {64, 128}"
-        )
+        raise ValueError("dense fused chunk GDN requires complete BT64 chunks and K=V in {64, 128}")
     if w.shape != k.shape or cumulative_gate.shape != k.shape[:3]:
         raise ValueError("w must match k and cumulative_gate must have shape [B,T,H]")
     if initial_state.shape != (batch, heads, value_dim, key_dim):
@@ -147,9 +143,7 @@ def chunk_gdn_fwd_recurrence_packed(
     value_dim = u.shape[-1]
     num_sequences = metadata.cu_seqlens.shape[0] - 1
     if batch != 1 or tokens == 0 or (key_dim, value_dim) not in ((64, 64), (128, 128)):
-        raise ValueError(
-            "packed fused chunk GDN recurrence requires B=1, T>0, and K=V in {64, 128}"
-        )
+        raise ValueError("packed fused chunk GDN recurrence requires B=1, T>0, and K=V in {64, 128}")
     expected_state = (num_sequences, heads, value_dim, key_dim)
     if initial_state is not None and initial_state.shape != expected_state:
         raise ValueError(f"initial_state must have shape {expected_state}")
@@ -157,9 +151,7 @@ def chunk_gdn_fwd_recurrence_packed(
     # The KDA recurrence kernel owns the scalar-gate specialization: on SM100 its warp-specialized
     # TMA schedule steps a chunk in about half the time of a plain Triton loop, and it falls back
     # to ordinary pipelining for FP32 inputs and other architectures.
-    final_state = (
-        restored_k.new_empty(expected_state, dtype=torch.float32) if store_final_state else None
-    )
+    final_state = restored_k.new_empty(expected_state, dtype=torch.float32) if store_final_state else None
     h, v_new = _delta_h_launch(
         restored_k,
         w,

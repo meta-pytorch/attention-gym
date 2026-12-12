@@ -29,9 +29,7 @@ from attn_gym.warpdrive.examples.inkling_megakernel.visit_kernel import compile_
 from attn_gym.warpdrive.examples.megakernel.formats import MXFP8, NVFP4
 from attn_gym.warpdrive.examples.megakernel.launch import Launch
 
-pytestmark = pytest.mark.usefixtures(
-    "requires_sm100_or_sm121", "fp32_bf16_matmul_reductions", "release_cuda_memory"
-)
+pytestmark = pytest.mark.usefixtures("requires_sm100_or_sm121", "fp32_bf16_matmul_reductions", "release_cuda_memory")
 
 CONFIG = ref.InklingConfig()
 # The residual differs from the oracle mainly through the flash merge: the oracle rounds the
@@ -168,9 +166,7 @@ def random_cache(config: ref.InklingConfig, visits: int, max_len: int, seed: int
 def random_inputs(config: ref.InklingConfig, blocks: int, seed: int, *, tokens: int = 1):
     gen = torch.Generator(device="cuda").manual_seed(seed)
     h = config.hidden_size
-    states = [
-        torch.randn(tokens, h, device="cuda", generator=gen).bfloat16() for _ in range(blocks + 1)
-    ]
+    states = [torch.randn(tokens, h, device="cuda", generator=gen).bfloat16() for _ in range(blocks + 1)]
     return states[-1], states[:-1]
 
 
@@ -294,9 +290,7 @@ def check_visit(
     if message is not None:
         attn_streams = ref.block_residual(w.attn_query, blocks, h).expand(-1, MLP_GATE, -1)
         streams = torch.cat((attn_streams, x[:, None]), dim=1)
-        gated = check_gates(
-            config, runner.launch_of(launch_w, layer, True), w, streams, messages, gates
-        )
+        gated = check_gates(config, runner.launch_of(launch_w, layer, True), w, streams, messages, gates)
         x = ref.message_gate(w.gates[MLP_GATE], x, message, config.rms_eps)
     x = ref.rms_norm(x, w.post_norm, config.rms_eps).to(torch.bfloat16)
     experts, weights = ref.route(config, w, x)
@@ -317,9 +311,7 @@ def check_visit(
         return ref.declared_down(w, x, routed, mine)
 
     kernels = dataclasses.replace(ref.REFERENCE, experts=experts_on_launch_activations)
-    expected = ref.mlp_block(
-        config, w, visit, residual, mlp_blocks, message, theirs, positions, kernels
-    )
+    expected = ref.mlp_block(config, w, visit, residual, mlp_blocks, message, theirs, positions, kernels)
     out_errors = scale_ulps(out, expected)
     changed = (out_errors > 0).float().mean()
     assert out_errors.max() <= MLP_ULPS and changed <= MLP_MAX_CHANGED, (out_errors.max(), changed)
@@ -344,9 +336,7 @@ def with_quantized_experts(w: ref.LayerWeights, fmt: str, seed: int):
     )
     w13, w2 = (
         quant.QuantExperts.from_checkpoint(
-            *quant.random_checkpoint_experts(
-                fmt, c.num_experts, rows, columns, seed + i, MX_SCALES
-            )
+            *quant.random_checkpoint_experts(fmt, c.num_experts, rows, columns, seed + i, MX_SCALES)
         )
         for i, (rows, columns) in enumerate(shapes)
     )

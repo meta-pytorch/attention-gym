@@ -45,9 +45,7 @@ def _assert_reference_result(
     lse, expected_lse = lse[:live_rows], expected_aux.lse[:live_rows]
     # Allow twice the sum of the reference error and a BF16-sized rounding allowance.
     error = (out.double() - expected).abs().max().item()
-    budget = 2 * (
-        (low.double() - expected).abs().max().item() + 2**-8 * expected.abs().max().item()
-    )
+    budget = 2 * ((low.double() - expected).abs().max().item() + 2**-8 * expected.abs().max().item())
     assert error <= budget, f"max error {error:.3e} exceeds {budget:.3e}"
     assert_relative_rms_within(out, expected, "output", max_eps=2.0)
     empty = torch.isneginf(expected_lse)
@@ -117,12 +115,10 @@ def test_reference_separate_window_source():
     sparse_rows = [(sparse.block_table[0, e // 4], e % 4) for e in (5, 1)]
     window_rows = [(window.block_table[0, p // 2], p % 2) for p in (4, 5, 6)]
     keys = torch.stack(
-        [sparse.key_cache[p, s, 0] for p, s in sparse_rows]
-        + [window.key_cache[p, s, 0] for p, s in window_rows]
+        [sparse.key_cache[p, s, 0] for p, s in sparse_rows] + [window.key_cache[p, s, 0] for p, s in window_rows]
     )
     values = torch.stack(
-        [sparse.value_cache[p, s, 0] for p, s in sparse_rows]
-        + [window.value_cache[p, s, 0] for p, s in window_rows]
+        [sparse.value_cache[p, s, 0] for p, s in sparse_rows] + [window.value_cache[p, s, 0] for p, s in window_rows]
     )
     expected = torch.softmax(query[0] @ keys.T / 8**0.5, dim=1) @ values
     torch.testing.assert_close(out[0], expected)
@@ -311,9 +307,7 @@ def compact_single_split(monkeypatch: pytest.MonkeyPatch) -> None:
 @requires_cuda
 def test_query_tiles_use_default_budget_threshold(triton_compiles):
     # Many row/head pairs make it profitable to run without splitting even at the large budget.
-    inputs = make_paged_sparse_decode_inputs(
-        [768], [768], heads=4, kv_heads=4, head_dim=16, topk=256
-    )
+    inputs = make_paged_sparse_decode_inputs([768], [768], heads=4, kv_heads=4, head_dim=16, topk=256)
     small = {**inputs, "indices": inputs["indices"][:, :16].contiguous()}
     _assert_matches_reference(small)
     assert triton_compiles["_query_tile_kernel"] == 0
@@ -327,9 +321,7 @@ def test_query_tiles_use_default_budget_threshold(triton_compiles):
 
 @requires_cuda
 @pytest.mark.usefixtures("fresh_compile_cache", "compact_single_split")
-def test_query_tiles_reuse_kernels_and_reclassify_selections_on_replay(
-    triton_compiles, monkeypatch
-):
+def test_query_tiles_reuse_kernels_and_reclassify_selections_on_replay(triton_compiles, monkeypatch):
     from attn_gym.sparse.paged_decode.impl import triton_tiles
 
     request = AuxRequest(lse=True)
@@ -340,9 +332,7 @@ def test_query_tiles_reuse_kernels_and_reclassify_selections_on_replay(
     ):
         # The first prompt starts before position zero, covers the dense prefix, then has
         # holes in the sparse selection and finishes past the query-tile scan limit.
-        inputs = make_paged_sparse_decode_inputs(
-            lengths, counts, topk=topk, head_dim=64, attention_sink=True
-        )
+        inputs = make_paged_sparse_decode_inputs(lengths, counts, topk=topk, head_dim=64, attention_sink=True)
         # Select complete blocks before adding the window, so some selections overlap it.
         inputs["window_size"] = 5
         out, aux = decode(**inputs, return_aux=request)
@@ -408,9 +398,7 @@ def test_query_tiles_reuse_kernels_and_reclassify_selections_on_replay(
 @pytest.mark.usefixtures("compact_single_split")
 def test_query_tiles_only_visible_nonfinite_values_propagate(triton_compiles):
     rows, topk = 80, 16
-    inputs = make_paged_sparse_decode_inputs(
-        [rows], [rows], topk=topk, head_dim=64, topk_length=False
-    )
+    inputs = make_paged_sparse_decode_inputs([rows], [rows], topk=topk, head_dim=64, topk_length=False)
     # Select the most recent complete blocks, including window overlap. Row 72 selects the
     # first block instead of its oldest selection; neighboring sparse rows skip that block.
     complete = (torch.arange(rows, device="cuda", dtype=torch.int32) + 1) // 4
@@ -486,9 +474,7 @@ def test_decode_preserves_fp16_probability_range(triton_compiles):
     kv.value_cache[page, 0, :, 0] = kv.value_cache.new_tensor([65504, float("inf")])
     out = paged_sparse_decode(**inputs)
     expected, _ = _fp64_reference(inputs)
-    torch.testing.assert_close(
-        out[5], expected[5].to(out.dtype), atol=0, rtol=2 * torch.finfo(out.dtype).eps
-    )
+    torch.testing.assert_close(out[5], expected[5].to(out.dtype), atol=0, rtol=2 * torch.finfo(out.dtype).eps)
     assert triton_compiles["_query_tile_kernel"] == 0
 
 
@@ -497,16 +483,12 @@ def test_decode_preserves_fp16_probability_range(triton_compiles):
 @pytest.mark.usefixtures("compact_single_split")
 def test_query_tiles_rescale_bf16_softmax_across_chunks(triton_compiles, head_dim):
     """Tile rows keep their FP32 numerator and denominator in step as the maximum grows."""
-    smem = torch.cuda.get_device_properties(
-        torch.cuda.current_device()
-    ).shared_memory_per_block_optin
+    smem = torch.cuda.get_device_properties(torch.cuda.current_device()).shared_memory_per_block_optin
     if head_dim == 256 and smem < 192 * 1024:
         pytest.skip("The D256 query tile needs 192 KiB of shared memory")
     # Every row has at most 64 complete blocks, so all 128 rows are dense tile rows.
     keys, chunk = 256, 64
-    inputs = make_paged_sparse_decode_inputs(
-        [keys], [128], heads=2, kv_heads=1, head_dim=head_dim, topk=64
-    )
+    inputs = make_paged_sparse_decode_inputs([keys], [128], heads=2, kv_heads=1, head_dim=head_dim, topk=64)
     # Logits in log2 units: about 0 in the first chunk, a small rise to about 3 in the next,
     # then sparse peaks above 13 in the last. Rows past the first peak still give the 3-unit
     # entries about 2^-10 relative weight each, roughly a sixth of their total mass.
@@ -692,9 +674,7 @@ def test_capacity_changes_reuse_kernels(triton_compiles, topk_length, separate_w
             for name in ("kv", "window_kv"):
                 source = inputs[name]
                 if source is not None:
-                    inputs[name] = dataclasses.replace(
-                        source, block_table=source.block_table[:, :1].contiguous()
-                    )
+                    inputs[name] = dataclasses.replace(source, block_table=source.block_table[:, :1].contiguous())
         expected = paged_sparse_decode(**inputs, impl="reference")
         actual = compiled(**inputs)
         torch.testing.assert_close(actual, expected, atol=2e-2, rtol=2e-2)
@@ -767,9 +747,7 @@ def test_compile_with_int64_sequence_count():
     query = torch.empty((1, 1, 16), device="meta", dtype=torch.bfloat16)
     cache = query.unsqueeze(0)
     props = torch.cuda.get_device_properties()
-    with compile_only_for_target(
-        (props.major, props.minor), props.shared_memory_per_block_optin
-    ) as launches:
+    with compile_only_for_target((props.major, props.minor), props.shared_memory_per_block_optin) as launches:
         _decode_cuda(
             query,
             cache,
@@ -811,9 +789,7 @@ def test_last_request_across_int32_sequence_bound(batch_invariant):
         # Only the last request owns a query, has a key, and maps to physical page 1.
         used = cu_q[1:]
         kv = PagedKV(cache, cache, used[:, None])
-        out = paged_sparse_decode(
-            query, kv, indices, cu_q, used, kernel_options={"batch_invariant": batch_invariant}
-        )
+        out = paged_sparse_decode(query, kv, indices, cu_q, used, kernel_options={"batch_invariant": batch_invariant})
         # Row 1 is the inactive capacity tail; its output is unspecified.
         torch.testing.assert_close(out[0], cache[1, 0], rtol=0, atol=0)
 
@@ -828,9 +804,7 @@ def test_cache_offsets_beyond_int32():
     storage[:16].fill_(42)
     cache = storage.as_strided((1, 3, 1, 16), (3 * stride, stride, 16, 1), origin)
     cache.copy_(torch.ones_like(cache))
-    inputs = make_paged_sparse_decode_inputs(
-        [3], [1], heads=1, kv_heads=1, head_dim=16, topk=1, index_block_size=1
-    )
+    inputs = make_paged_sparse_decode_inputs([3], [1], heads=1, kv_heads=1, head_dim=16, topk=1, index_block_size=1)
     inputs["kv"] = PagedKV(cache, cache, torch.zeros((1, 1), device="cuda", dtype=torch.int32))
     inputs["indices"].fill_(2)
     expected = paged_sparse_decode(**inputs, impl="reference")
@@ -870,9 +844,7 @@ def test_shared_window_start_near_int32_max():
 def test_oversized_window_covers_the_prefix():
     inputs = make_paged_sparse_decode_inputs([31], [1], heads=1, kv_heads=1, head_dim=16, topk=1)
     inputs["topk_length"].zero_()
-    out, aux = paged_sparse_decode(
-        **{**inputs, "window_size": 2**31 + 1}, return_aux=AuxRequest(lse=True)
-    )
+    out, aux = paged_sparse_decode(**{**inputs, "window_size": 2**31 + 1}, return_aux=AuxRequest(lse=True))
     _assert_reference_result({**inputs, "window_size": 31}, out, aux.lse)
 
 
@@ -891,9 +863,7 @@ def test_oversized_block_ids_are_ignored(separate_window):
     inputs["indices"].fill_(2**30)
     inputs["topk_length"].fill_(1)
     actual, aux = paged_sparse_decode(**inputs, return_aux=AuxRequest(lse=True))
-    expected, expected_aux = paged_sparse_decode(
-        **inputs, impl="reference", return_aux=AuxRequest(lse=True)
-    )
+    expected, expected_aux = paged_sparse_decode(**inputs, impl="reference", return_aux=AuxRequest(lse=True))
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
     torch.testing.assert_close(aux.lse, expected_aux.lse, atol=0, rtol=0)
 
@@ -903,19 +873,13 @@ def test_oversized_block_ids_are_ignored(separate_window):
 @pytest.mark.parametrize("permuted", [False, True])
 @pytest.mark.parametrize("return_lse", [False, True])
 def test_opcheck(dtype, permuted, return_lse):
-    inputs = make_paged_sparse_decode_inputs(
-        [40, 23], [1, 2], heads=6, kv_heads=1, head_dim=32, topk=16, dtype=dtype
-    )
+    inputs = make_paged_sparse_decode_inputs([40, 23], [1, 2], heads=6, kv_heads=1, head_dim=32, topk=16, dtype=dtype)
     kv = inputs["kv"]
     query, key, value = inputs["query"], kv.key_cache.contiguous(), kv.value_cache.contiguous()
     if permuted:
-        query, key, value = (
-            tensor.transpose(0, 1).contiguous().transpose(0, 1) for tensor in (query, key, value)
-        )
+        query, key, value = (tensor.transpose(0, 1).contiguous().transpose(0, 1) for tensor in (query, key, value))
     inputs.update(query=query, kv=PagedKV(key, value, kv.block_table))
-    torch.library.opcheck(
-        decode_with_lse_op if return_lse else decode_op, paged_decode_op_args(inputs)
-    )
+    torch.library.opcheck(decode_with_lse_op if return_lse else decode_op, paged_decode_op_args(inputs))
 
 
 @pytest.mark.parametrize(
@@ -940,9 +904,7 @@ def test_opcheck(dtype, permuted, return_lse):
             "block_table",
         ),
         (
-            lambda i: {
-                "window_kv": dataclasses.replace(i["kv"], block_table=i["kv"].block_table[:1])
-            },
+            lambda i: {"window_kv": dataclasses.replace(i["kv"], block_table=i["kv"].block_table[:1])},
             ValueError,
             r"window_kv\.block_table must have shape .*got \[1,",
         ),

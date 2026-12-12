@@ -127,9 +127,9 @@ def get_configs(
 
 def run_experiment(config: ExperimentConfig) -> ExperimentResult:
     # Determine if this is a function-based or custom creator
-    assert (
-        config.mask_mod_name in FUNCTION_BASED_CREATORS or config.mask_mod_name in CUSTOM_CREATORS
-    ), f"Mask mod '{config.mask_mod_name}' not found."
+    assert config.mask_mod_name in FUNCTION_BASED_CREATORS or config.mask_mod_name in CUSTOM_CREATORS, (
+        f"Mask mod '{config.mask_mod_name}' not found."
+    )
 
     if config.mask_mod_name in FUNCTION_BASED_CREATORS:
         # Function-based approach using create_block_mask

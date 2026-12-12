@@ -54,9 +54,7 @@ def test_visualize_attention_scores_saves_png_and_closes_figure(tmp_path, capsys
     query, key = _query_key()
     open_figures = plt.get_fignums()
 
-    visualize_attention_scores(
-        query, key, mask_mod=_causal, device="cpu", name="causal", path=tmp_path / "causal"
-    )
+    visualize_attention_scores(query, key, mask_mod=_causal, device="cpu", name="causal", path=tmp_path / "causal")
 
     saved = tmp_path / "causal.png"
     assert saved.read_bytes().startswith(b"\x89PNG")

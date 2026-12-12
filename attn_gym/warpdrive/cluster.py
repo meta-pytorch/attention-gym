@@ -96,9 +96,7 @@ class Cluster:
         if self.pair and self.m % 2:
             raise ValueError(f"a cluster of MMA pairs needs an even m, got m={self.m}")
         if self.m * self.n > MAX_CLUSTER_CTAS:
-            raise ValueError(
-                f"clusters have at most {MAX_CLUSTER_CTAS} CTAs, got {self.m} x {self.n}"
-            )
+            raise ValueError(f"clusters have at most {MAX_CLUSTER_CTAS} CTAs, got {self.m} x {self.n}")
 
     @property
     def size(self) -> int:
@@ -224,9 +222,7 @@ class Cluster:
         axis = 1 if mode == "m" else 2
         vmnk = self.layout_vmnk()
         ctas = len(self.line(0, mode))
-        layout = cute.make_layout(
-            cute.slice_(vmnk, (0, None, 0, 0) if axis == 1 else (0, 0, None, 0)).shape
-        )
+        layout = cute.make_layout(cute.slice_(vmnk, (0, None, 0, 0) if axis == 1 else (0, 0, None, 0)).shape)
         mask = cpasync.create_tma_multicast_mask(vmnk, coord, mcast_mode=axis)
         record_multicast_mask(mask, mode)
         return TmaMulticast(coord[axis], layout, mask, ctas)
@@ -408,9 +404,7 @@ def derive_scope(chan, cluster) -> Scope:
         unit = {r: tuple(ranks) for r in ranks}
     tx, tx_ctas = None, 1
     if tma is not None and not internal:
-        full_targets, empty_targets, tx_ctas = _tma_targets(
-            chan, cluster, full_ctas, empty_ctas, unit
-        )
+        full_targets, empty_targets, tx_ctas = _tma_targets(chan, cluster, full_ctas, empty_ctas, unit)
         tx = tma.tx_bytes * tx_ctas
     else:
         full_targets = {p: tuple(c for c in full_ctas if c in unit[p]) for p in empty_ctas}
@@ -425,9 +419,7 @@ def derive_scope(chan, cluster) -> Scope:
             per_slot = []
             for j in range(chan.n):
                 insts = [ri for ri, slot in signalers if slot in (None, j)]
-                senders = [
-                    (ri, s) for ri in insts for s in placed[ri.name] if c in targets.get(s, ())
-                ]
+                senders = [(ri, s) for ri in insts for s in placed[ri.name] if c in targets.get(s, ())]
                 if mech is Threads or mech is Warps:
                     per_slot.append(sum(arrivals(mech, ri.num_threads) for ri, _ in senders))
                 else:  # Umma commit multicast or one TMA arm: one arrival per signalling CTA
@@ -537,9 +529,7 @@ def _per_rank_counts(chan, key: str, value, cluster) -> dict:
                     f"channel {chan.name}: override {key} needs {chan.n} positive counts, got {counts!r}"
                 ) from exc
         if len(counts) != chan.n or any(type(c) is not int or c <= 0 for c in counts):
-            raise ProtocolError(
-                f"channel {chan.name}: override {key} needs {chan.n} positive counts, got {counts}"
-            )
+            raise ProtocolError(f"channel {chan.name}: override {key} needs {chan.n} positive counts, got {counts}")
         out[rank] = counts
     return out
 

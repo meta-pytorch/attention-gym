@@ -122,9 +122,7 @@ def test_grouped_gemm_schedules(requires_blackwell, schedule):
             _check(sizes, 264, 72, schedule=schedule, max_ctas=max_ctas)
 
 
-@pytest.mark.parametrize(
-    "schedule", [AtomicPersistent(), StaticPersistent()], ids=lambda s: s.get_key()
-)
+@pytest.mark.parametrize("schedule", [AtomicPersistent(), StaticPersistent()], ids=lambda s: s.get_key())
 def test_grouped_gemm_cta_pair(requires_blackwell, schedule):
     """256-row MMA tiles: the peer CTA's half of a ragged tile can hold no valid rows at all."""
     _check([1000, 24, 0, 129, 128, 1, 256, 300, 5], 520, 136, schedule=schedule, cluster=CtaPair())
@@ -326,9 +324,7 @@ def _index_orders(count: int, units: int, seed: int) -> dict[str, list[int]]:
     ],
     ids=["ragged", "empty_runs", "clamped", "unordered", "unordered_long_empty_run"],
 )
-def test_grouped_tiles_state_never_changes_the_item(
-    requires_blackwell, sizes, n_tiles, extra_rows, tile_m
-):
+def test_grouped_tiles_state_never_changes_the_item(requires_blackwell, sizes, n_tiles, extra_rows, tile_m):
     """Stateful decoding must match a fresh decode and the host reference at every index.
 
     Cover static-persistent strides, ascending, descending, random, and large jumps.
@@ -387,9 +383,7 @@ def test_grouped_gemm_clamps_offsets_to_a(requires_blackwell):
     assert (out.float() - ref).abs().max().item() <= 0.1
 
 
-@pytest.mark.parametrize(
-    "schedule", [StaticPersistent(), AtomicPersistent()], ids=["static", "atomic"]
-)
+@pytest.mark.parametrize("schedule", [StaticPersistent(), AtomicPersistent()], ids=["static", "atomic"])
 def test_grouped_gemm_clamps_out_of_order_offsets(requires_blackwell, schedule):
     """Clamp negative or decreasing offsets to the previous group's end.
 
@@ -453,9 +447,7 @@ def test_grouped_gemm_rejects_bad_out(requires_blackwell):
     with pytest.raises(ValueError, match="out must have shape"):
         grouped_gemm(a, b, offsets, out=torch.empty(64, 64, device="cuda", dtype=torch.bfloat16))
     with pytest.raises(ValueError, match="contiguous"):
-        grouped_gemm(
-            a, b, offsets, out=torch.empty(64, 128, device="cuda", dtype=torch.bfloat16).T
-        )
+        grouped_gemm(a, b, offsets, out=torch.empty(64, 128, device="cuda", dtype=torch.bfloat16).T)
 
 
 def test_grouped_gemm_rejects_offsets_overlapping_out():

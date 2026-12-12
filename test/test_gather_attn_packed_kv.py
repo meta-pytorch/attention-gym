@@ -104,9 +104,7 @@ def test_packed_kv_active_addresses_beyond_int32():
     if torch.cuda.mem_get_info()[0] < 8 * 2**30:
         pytest.skip("wide permutation test needs 4 GiB plus headroom")
     stride = 2**31 + 1
-    local = torch.empty_strided(
-        (1, 1, 2, 8), (0, 0, stride, 1), dtype=torch.bfloat16, device="cuda"
-    )
+    local = torch.empty_strided((1, 1, 2, 8), (0, 0, stride, 1), dtype=torch.bfloat16, device="cuda")
     values = torch.arange(16, dtype=torch.bfloat16, device="cuda").reshape(1, 1, 2, 8)
     local.copy_(values)
     local.requires_grad_()

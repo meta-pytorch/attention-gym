@@ -8,9 +8,7 @@ from attn_gym.masks.causal import causal_mask
 from attn_gym.masks.document_mask import _offsets_to_doc_ids_tensor, length_to_offsets
 
 
-def generate_shared_prefix_mask_mod(
-    offsets: Tensor, prefix_document_id: Tensor
-) -> _mask_mod_signature:
+def generate_shared_prefix_mask_mod(offsets: Tensor, prefix_document_id: Tensor) -> _mask_mod_signature:
     """Generates a packed mask for shared-prefix between multiple responses.
 
     Args:
@@ -36,11 +34,7 @@ def generate_shared_prefix_mask_mod(
         q_prefix_start = offsets[q_prefix_document]
         q_prefix_end = offsets[q_prefix_document + 1]
         same_document_causal = (kv_idx >= q_document_start) & causal_mask(b, h, q_idx, kv_idx)
-        prefix_document = (
-            (q_document != q_prefix_document)
-            & (kv_idx >= q_prefix_start)
-            & (kv_idx < q_prefix_end)
-        )
+        prefix_document = (q_document != q_prefix_document) & (kv_idx >= q_prefix_start) & (kv_idx < q_prefix_end)
         return same_document_causal | prefix_document
 
     shared_prefix_mask_mod.__name__ = "shared_prefix_mask_mod"

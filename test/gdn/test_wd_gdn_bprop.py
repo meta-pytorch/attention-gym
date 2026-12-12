@@ -49,9 +49,7 @@ def _wd_backward(q, k, v, gate, beta, do, cu, lens, state, d_final, scale, num_s
 
     items = _table(lens, heads, cu)
     count = torch.tensor([items.shape[0]], dtype=torch.int32, device="cuda")
-    ckpt = torch.empty(
-        chunk_series_rows(tokens, len(lens), B_T), heads, d, d, dtype=k.dtype, device="cuda"
-    )
+    ckpt = torch.empty(chunk_series_rows(tokens, len(lens), B_T), heads, d, d, dtype=k.dtype, device="cuda")
     gdn_recompute.gdn_recompute(k, v, gate, tinv, items, count, ckpt, state_in=state)
 
     dq, dk = (torch.empty(tokens, heads, d, dtype=q.dtype, device="cuda") for _ in range(2))
@@ -100,9 +98,7 @@ def test_gdn_bprop_matches_reference(lens, dtype, d, key_heads, heads, state_mod
     if state_mode == "cotangent":
         d_final = torch.randn(state.shape, device="cuda", generator=gen)
     scale = d**-0.5
-    *token_grads, state_grad = _wd_backward(
-        *(t[0] for t in operands), do[0], cu, lens, state, d_final, scale, num_sm
-    )
+    *token_grads, state_grad = _wd_backward(*(t[0] for t in operands), do[0], cu, lens, state, d_final, scale, num_sm)
     actual = tuple(t[None] for t in token_grads)
     if state is None:
         assert state_grad is None
@@ -112,9 +108,7 @@ def test_gdn_bprop_matches_reference(lens, dtype, d, key_heads, heads, state_mod
     options = {"d_final_state": d_final, "cu_seqlens": cu, "scale": scale}
     _, high = gdn_reference_vjp(operands, do, precision=torch.float64, **options)
     _, source = gdn_reference_vjp(operands, do, precision=None, **options)
-    for name, got, ref_high, ref_source in zip(
-        NAMES[: len(operands)], actual, high, source, strict=True
-    ):
+    for name, got, ref_high, ref_source in zip(NAMES[: len(operands)], actual, high, source, strict=True):
         assert_low_precision_accuracy(got, ref_high, ref_source, name, source_dtype=dtype)
 
 
@@ -129,9 +123,7 @@ def test_gdn_bprop_column_fold_waits_for_slow_reader():
     q, k, v, gate, beta = (x[0] for x in (q, k, v, gate, beta))
     do = torch.randn_like(v)
     args = (q, k, v, gate, beta, do, cu, lens, None, None, 128**-0.5)
-    delayed = gdn_bprop.GdnBprop(
-        "bf16", 128, False, False, False, column_fold_delay=20000, gate_dtype_name="fp32"
-    )
+    delayed = gdn_bprop.GdnBprop("bf16", 128, False, False, False, column_fold_delay=20000, gate_dtype_name="fp32")
     expected = _wd_backward(*args)
     actual = _wd_backward(*args, op=delayed)
     for name, got, want in zip(NAMES[:5], actual[:5], expected[:5], strict=True):
@@ -157,9 +149,7 @@ def test_gdn_bprop_checks_a_supplied_op_against_the_operands():
     stateless = gdn_bprop.GdnBprop("bf16", 128, False, False, True, **dtypes)
     with pytest.raises(ValueError, match="use_initial_state"):
         _wd_backward(*args, op=stateless)
-    other_gate = gdn_bprop.GdnBprop(
-        "bf16", 128, True, False, True, gate_dtype_name="bf16", dstate0_dtype="fp32"
-    )
+    other_gate = gdn_bprop.GdnBprop("bf16", 128, True, False, True, gate_dtype_name="bf16", dstate0_dtype="fp32")
     with pytest.raises(ValueError, match="gate_dtype_name"):
         _wd_backward(*args, op=other_gate)
     with pytest.raises(ValueError, match="needs gate_dtype_name="):

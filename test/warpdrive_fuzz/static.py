@@ -118,10 +118,7 @@ def declaration_role(warps=0, regs=None, cta="all", params=(), raw=False):
     fn.__signature__ = inspect.Signature(
         [
             inspect.Parameter("self", inspect.Parameter.POSITIONAL_OR_KEYWORD),
-            *(
-                inspect.Parameter(n, inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=a)
-                for n, a in params
-            ),
+            *(inspect.Parameter(n, inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=a) for n, a in params),
         ]
     )
     return role(warps=warps, regs=regs, cta=cta, raw=raw)(cute.jit(fn))
@@ -293,9 +290,7 @@ def declaration_cases(seed: int) -> list[DeclarationCase]:
         reject(
             f"multiwarp {mechanism!r}",
             "E26",
-            lambda m=mechanism: collect_pair(
-                Ring(1, m), producer_warps=range(2), consumer_warps=2
-            ),
+            lambda m=mechanism: collect_pair(Ring(1, m), producer_warps=range(2), consumer_warps=2),
             "signals once",
         )
     reject(

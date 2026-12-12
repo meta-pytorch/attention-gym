@@ -88,20 +88,14 @@ class _TmaToy(WarpSpecialized):
                 h = ld.acquire()
             if cutlass.const_expr(self.mode == "opaque"):
                 # The barrier reaches the copy through a pointer the layer did not hand out.
-                bar = cute.make_ptr(
-                    cutlass.Int64, h.barrier.toint(), cute.AddressSpace.smem, assumed_align=8
-                )
-                cute.copy(
-                    ctx.tma, ctx.tg[None, i % ctx.tiles], ctx.ts[None, h.index], tma_bar_ptr=bar
-                )
+                bar = cute.make_ptr(cutlass.Int64, h.barrier.toint(), cute.AddressSpace.smem, assumed_align=8)
+                cute.copy(ctx.tma, ctx.tg[None, i % ctx.tiles], ctx.ts[None, h.index], tma_bar_ptr=bar)
             elif cutlass.const_expr(self.mode in ("half_opaque", "mixed_end")):
                 # Two copies of the tile per stage (Tma(2 x tile)); only one through h.barrier.
                 src, dst = ctx.tg[None, i % ctx.tiles], ctx.ts[None, h.index]
                 cute.copy(ctx.tma, src, dst, tma_bar_ptr=h.barrier)
                 if cutlass.const_expr(self.mode == "half_opaque"):
-                    other = cute.make_ptr(
-                        cutlass.Int64, h.barrier.toint(), cute.AddressSpace.smem, assumed_align=8
-                    )
+                    other = cute.make_ptr(cutlass.Int64, h.barrier.toint(), cute.AddressSpace.smem, assumed_align=8)
                 else:
                     other = ld.full_barrier(h.index)
                 cute.copy(ctx.tma, src, dst, tma_bar_ptr=other)
@@ -115,9 +109,7 @@ class _TmaToy(WarpSpecialized):
                     )
             elif cutlass.const_expr(self.mode == "rawptr"):
                 bar = self.barrier_ptr("ld") + h.index  # the full barrier, not handed out
-                cute.copy(
-                    ctx.tma, ctx.tg[None, i % ctx.tiles], ctx.ts[None, h.index], tma_bar_ptr=bar
-                )
+                cute.copy(ctx.tma, ctx.tg[None, i % ctx.tiles], ctx.ts[None, h.index], tma_bar_ptr=bar)
             elif cutlass.const_expr(self.mode == "bulk"):
                 # A cp.async.bulk (non-tensor) copy of the whole tile, like FA4 bwd's LSE rows;
                 # bulk copies do not elect a lane themselves.
@@ -132,9 +124,7 @@ class _TmaToy(WarpSpecialized):
             elif cutlass.const_expr(self.mode == "optout"):
                 with unchecked("tma", reason="toy: atom verified by hand"):
                     bar = h.barrier
-                cute.copy(
-                    ctx.tma, ctx.tg[None, i % ctx.tiles], ctx.ts[None, h.index], tma_bar_ptr=bar
-                )
+                cute.copy(ctx.tma, ctx.tg[None, i % ctx.tiles], ctx.ts[None, h.index], tma_bar_ptr=bar)
             else:
                 cute.copy(
                     ctx.tma,
@@ -176,9 +166,7 @@ class _TmaToy(WarpSpecialized):
             tma, 0, cute.make_layout(1), cute.group_modes(s, 0, 2), cute.group_modes(tg, 0, 2)
         )
         bulk = cute.make_copy_atom(cpasync.CopyBulkG2SOp(), cutlass.BFloat16)
-        ctx = SimpleNamespace(
-            tma=tma, tg=tgp, ts=ts, s=s, g=g, bulk=bulk, out=out, n=n, tiles=tiles, delay=delay
-        )
+        ctx = SimpleNamespace(tma=tma, tg=tgp, ts=ts, s=s, g=g, bulk=bulk, out=out, n=n, tiles=tiles, delay=delay)
         self.run_roles(ctx)
 
     @cute.jit
@@ -285,9 +273,7 @@ def test_preview_read_fenced_on_every_releasing_path(requires_blackwell, mode, t
             ins = code[i]
             if ins.opcode == "fence.proxy.async.shared::cta" and not ins.guard:
                 continue
-            assert i not in releases, (
-                f"{mode} PTX line {ins.line}: unfenced read at line {code[pc].line}"
-            )
+            assert i not in releases, f"{mode} PTX line {ins.line}: unfenced read at line {code[pc].line}"
             work.extend(ptx_check._next(code, labels, i, None if ins.guard else True))
 
 
@@ -317,9 +303,7 @@ def run_tma_toy(op, n=7, tiles=3, delay=0):
     ],
     ids=["single", "pair_scoped", "pair_local", "bulk"],
 )
-def test_tma_check_accepts_matching_atoms(
-    requires_blackwell, cluster, consumer_cta, group, mode, verified
-):
+def test_tma_check_accepts_matching_atoms(requires_blackwell, cluster, consumer_cta, group, mode, verified):
     op = make_tma_toy(cluster, consumer_cta, group, mode=mode)
     with warnings.catch_warnings():
         warnings.simplefilter("error")  # a verified kernel emits no "unverified" warning

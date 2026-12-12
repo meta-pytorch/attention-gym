@@ -121,16 +121,12 @@ def test_custom_protocol_errors_at_declaration():
 
 def test_a_schedule_has_one_kind():
     """A schedule has one kind: the layer takes its grid, first item and decode from that kind."""
-    with pytest.raises(
-        TypeError, match="TileOneShot derives from the schedules TilePersistent, OneShot; a "
-    ):
+    with pytest.raises(TypeError, match="TileOneShot derives from the schedules TilePersistent, OneShot; a "):
 
         class TileOneShot(TilePersistent, OneShot):
             pass
 
-    with pytest.raises(
-        TypeError, match="ReverseShot derives from the schedules ReverseStatic, OneShot; a "
-    ):
+    with pytest.raises(TypeError, match="ReverseShot derives from the schedules ReverseStatic, OneShot; a "):
 
         class ReverseShot(ReverseStatic, OneShot):
             pass
@@ -154,9 +150,7 @@ def test_a_schedule_has_one_kind():
 
     assert WorkStream(schedule=InheritedProtocol()).get_key() == "inheritedprotocol0_m1"
 
-    with pytest.raises(
-        TypeError, match="MixedProtocol derives from the schedules StaticPersistent, OneShot; a "
-    ):
+    with pytest.raises(TypeError, match="MixedProtocol derives from the schedules StaticPersistent, OneShot; a "):
 
         class MixedProtocol(ExplicitProtocol, OneShot):
             pass
@@ -190,9 +184,7 @@ def test_custom_schedule_keys_and_launch_needs():
     assert stream.get_key() == "clusterlaunchcontrol2_m8"
     assert WorkStream().get_key() == "oneshot0_m1"
     # Every built-in schedule (and its stage count) has its own key.
-    keys = {
-        WorkStream(mapping=Raster(swizzle=8), schedule=p).get_key() for p in SCHEDULES.values()
-    }
+    keys = {WorkStream(mapping=Raster(swizzle=8), schedule=p).get_key() for p in SCHEDULES.values()}
     assert len(keys) == len(SCHEDULES)
     # A mapping without describe() is named by its class.
     assert WorkStream(mapping=SplitK()).describe() == "OneShot(), SplitK"
@@ -386,12 +378,8 @@ def test_decode_state_follows_each_site(requires_blackwell, schedule, mapping, c
 
 
 @pytest.mark.parametrize("cluster", [SingleCta(), CtaPair()], ids=["single", "pair"])
-@pytest.mark.parametrize(
-    "schedule", [ReverseStatic(), ReverseBroadcast()], ids=["reverse_static", "reverse_broadcast"]
-)
-def test_swapped_schedules_cover_empty_and_overflowing_spaces(
-    requires_blackwell, schedule, cluster
-):
+@pytest.mark.parametrize("schedule", [ReverseStatic(), ReverseBroadcast()], ids=["reverse_static", "reverse_broadcast"])
+def test_swapped_schedules_cover_empty_and_overflowing_spaces(requires_blackwell, schedule, cluster):
     """Every CTA in a unit sees its items; empty spaces run no work.
 
     Reject spaces past Int32 at launch, using the custom schedule's default index_limit
@@ -495,9 +483,7 @@ def test_raw_role_single_item(requires_blackwell, mapping, mode, ext, cluster, s
     check_raw_role_single_item(mapping, mode, ext, cluster, schedule)
 
 
-def expected_tile_hits(
-    ext: tuple[int, int, int], mapping: WorkMap | None, ctas: int = 1
-) -> torch.Tensor:
+def expected_tile_hits(ext: tuple[int, int, int], mapping: WorkMap | None, ctas: int = 1) -> torch.Tensor:
     """Each CTA in a unit counts every kept tile, in (l, n, m) buffer order."""
     if min(ext) <= 0:
         return torch.zeros(1, dtype=torch.int32)  # the idle unit must count nothing
@@ -506,12 +492,7 @@ def expected_tile_hits(
         return torch.full((math.prod(ext),), ctas, dtype=torch.int32)
     em, en, el = ext
     return torch.tensor(
-        [
-            ctas if keep((m, n, li)) else 0
-            for li in range(el)
-            for n in range(en)
-            for m in range(em)
-        ],
+        [ctas if keep((m, n, li)) else 0 for li in range(el) for n in range(en) for m in range(em)],
         dtype=torch.int32,
     )
 
@@ -536,9 +517,7 @@ def test_oneshot_grid_is_a_static_choice():
         "oneshot0_grid2d_m1",
         "oneshot0_grid1d_m1",
     ]
-    assert WorkStream(schedule=OneShot(grid="3d")).describe() == "OneShot(grid='3d'), " + (
-        Raster().describe()
-    )
+    assert WorkStream(schedule=OneShot(grid="3d")).describe() == "OneShot(grid='3d'), " + (Raster().describe())
     with pytest.raises(ValueError, match="'auto', '3d', '2d' or '1d'"):
         OneShot(grid="bogus")
 
@@ -976,9 +955,7 @@ def test_tile_persistent_assignment_keeps_a_folded_grid_order():
     ``x = worker * pairs + pair`` runs chunks ``worker, worker + workers, ...`` of that pair and
     head."""
     pairs, chunks, heads, workers = 6, 11, 3, 4
-    rows = WorkStream(schedule=TilePersistent("n")).assignment(
-        (pairs, chunks, heads), max_ctas=workers
-    )
+    rows = WorkStream(schedule=TilePersistent("n")).assignment((pairs, chunks, heads), max_ctas=workers)
     expected = []
     for head in range(heads):
         for x in range(workers * pairs):
@@ -1017,9 +994,7 @@ def test_persistent_gemm_swaps_schedules(requires_blackwell, case, cluster):
 
 def serialized_launches() -> bool:
     """Launches are serialized by ``CUDA_LAUNCH_BLOCKING`` or an injected CUDA tool."""
-    return os.environ.get("CUDA_LAUNCH_BLOCKING") == "1" or bool(
-        os.environ.get("CUDA_INJECTION64_PATH")
-    )
+    return os.environ.get("CUDA_LAUNCH_BLOCKING") == "1" or bool(os.environ.get("CUDA_INJECTION64_PATH"))
 
 
 def _packed_keep(m, n, li):
@@ -1044,9 +1019,7 @@ class PackedToy(StreamToy):
         _hit(r, item, ctx)
 
     @cute.kernel
-    def produce(
-        self, table: cute.Tensor, length: cute.Tensor, stamp: cute.Tensor, em, en, el, delay
-    ):
+    def produce(self, table: cute.Tensor, length: cute.Tensor, stamp: cute.Tensor, em, en, el, delay):
         cute.arch.griddepcontrol_launch_dependents()
         tidx, _, _ = cute.arch.thread_idx()
         start = cute.arch.globaltimer_lo()
@@ -1096,9 +1069,7 @@ class PackedToy(StreamToy):
         )
         bound = self.work.bind((table, length), workspace, max_ctas)
         self.kernel.set_name_prefix(self.get_name())
-        self.kernel(hits, entry, em, en, bound).launch(
-            **self.launch_config(bound), stream=stream, use_pdl=True
-        )
+        self.kernel(hits, entry, em, en, bound).launch(**self.launch_config(bound), stream=stream, use_pdl=True)
 
 
 @jit_cache
@@ -1151,12 +1122,7 @@ def test_device_built_list_under_pdl(requires_blackwell, schedule, cluster, mapp
     total = em * en * el
     capacity = total + 23
     want = torch.tensor(
-        [
-            cluster.size if _packed_keep(m, n, li) else 0
-            for li in range(el)
-            for n in range(en)
-            for m in range(em)
-        ],
+        [cluster.size if _packed_keep(m, n, li) else 0 for li in range(el) for n in range(en) for m in range(em)],
         dtype=torch.int32,
     )
     ws, _ = op.work.launch_args("cuda")
@@ -1185,8 +1151,7 @@ def test_device_built_list_under_pdl(requires_blackwell, schedule, cluster, mapp
                 break
         else:
             pytest.fail(
-                f"the consumer did not overlap the producer in 5 attempts (max_ctas={max_ctas}); "
-                "PDL not exercised"
+                f"the consumer did not overlap the producer in 5 attempts (max_ctas={max_ctas}); PDL not exercised"
             )
 
 
@@ -1275,9 +1240,7 @@ class SplitKToy(StreamToy):
     ):
         bound = self.work.bind(((em, en, el), splits, k_tiles), workspace, max_ctas)
         self.kernel.set_name_prefix(self.get_name())
-        self.kernel(x, partial, hits, em, en, bound).launch(
-            **self.launch_config(bound), stream=stream
-        )
+        self.kernel(x, partial, hits, em, en, bound).launch(**self.launch_config(bound), stream=stream)
 
 
 @jit_cache
@@ -1310,9 +1273,7 @@ def test_split_k_partials_reduce_on_the_host(requires_blackwell, schedule, clust
         hits = torch.zeros(splits * tiles, dtype=torch.int32, device="cuda")
         fn(x, partial, hits, ws, em, en, el, splits, k_tiles, max_ctas)
         torch.cuda.synchronize()
-        nonempty = torch.tensor(
-            [s * k_tiles // splits < (s + 1) * k_tiles // splits for s in range(splits)]
-        )
+        nonempty = torch.tensor([s * k_tiles // splits < (s + 1) * k_tiles // splits for s in range(splits)])
         want_hits = (nonempty.view(-1, 1).int() * cluster.size).expand(splits, tiles)
         assert torch.equal(hits.view(splits, tiles).cpu(), want_hits)
         written = partial.cpu() != sentinel
@@ -1447,17 +1408,13 @@ class CountedRoleToy(StreamToy):
         self.run_roles(SimpleNamespace(hits=hits, em=em, en=en))
 
     @cute.jit
-    def __call__(
-        self, hits: cute.Tensor, em: Int32, en: Int32, el: Int32, max_ctas: Int32, stream
-    ):
+    def __call__(self, hits: cute.Tensor, em: Int32, en: Int32, el: Int32, max_ctas: Int32, stream):
         bound = self.work.bind((em, en, el), None, max_ctas)
         self.kernel.set_name_prefix(self.get_name())
         self.kernel(hits, em, en, bound).launch(**self.launch_config(bound), stream=stream)
 
 
-@pytest.mark.parametrize(
-    "schedule", [StaticPersistent(), TilePersistent("n"), TilePersistent("m", units=3)]
-)
+@pytest.mark.parametrize("schedule", [StaticPersistent(), TilePersistent("n"), TilePersistent("m", units=3)])
 def test_counted_loop_in_roles(requires_blackwell, schedule):
     """Every role of a warp-specialized kernel runs each item once through a counted loop."""
     fn = compile_tvm_ffi(

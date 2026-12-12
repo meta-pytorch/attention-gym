@@ -24,9 +24,7 @@ def define_env(env) -> None:
             variant, title = capacity_symbols[symbol]
         except KeyError as error:
             supported = ", ".join(capacity_symbols)
-            raise ValueError(
-                f"unknown capacity symbol {symbol!r}; expected one of {supported}"
-            ) from error
+            raise ValueError(f"unknown capacity symbol {symbol!r}; expected one of {supported}") from error
         return Markup(
             f'<code class="capacity-symbol capacity-symbol--{variant}" '
             f'title="{escape(title, quote=True)}">{escape(symbol)}</code>'

@@ -111,9 +111,7 @@ def _fa4_tile_scheduler():
     try:
         return importlib.import_module("flash_attn.cute.tile_scheduler")
     except ImportError as exc:
-        raise ImportError(
-            "Fa4Mapping needs flash_attn.cute (FlashAttention 4, package flash-attn-4)"
-        ) from exc
+        raise ImportError("Fa4Mapping needs flash_attn.cute (FlashAttention 4, package flash-attn-4)") from exc
 
 
 @dataclass(frozen=True)

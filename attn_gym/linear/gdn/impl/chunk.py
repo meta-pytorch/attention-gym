@@ -62,9 +62,7 @@ def _prepare_chunk_gdn_fwd(
     autotune: bool,
 ) -> ChunkGDNFactors:
     """Run the intra-chunk factorization on already normalized inputs."""
-    return ChunkGDNFactors(
-        *chunk_gdn_fwd_intra(k, v, cumulative_gate, beta, metadata, autotune=autotune)
-    )
+    return ChunkGDNFactors(*chunk_gdn_fwd_intra(k, v, cumulative_gate, beta, metadata, autotune=autotune))
 
 
 def _finish_chunk_gdn_fwd(
@@ -98,9 +96,7 @@ def _finish_chunk_gdn_fwd(
             metadata,
             store_final_state=store_final_state,
         )
-    output = chunk_gdn_fwd_output(
-        q, k, v_new, h, cumulative_gate, scale, metadata, autotune=autotune
-    )
+    output = chunk_gdn_fwd_output(q, k, v_new, h, cumulative_gate, scale, metadata, autotune=autotune)
     return output, final_state
 
 
@@ -119,9 +115,7 @@ def chunk_gdn_fwd_dense(
     batch, tokens, key_heads, key_dim = q.shape
     value_heads, value_dim = v.shape[2:]
     if batch != 1 or tokens % 64 or (key_dim, value_dim) not in ((64, 64), (128, 128)):
-        raise ValueError(
-            "dense fused chunk GDN requires B=1, complete BT64 chunks, and K=V in {64, 128}"
-        )
+        raise ValueError("dense fused chunk GDN requires B=1, complete BT64 chunks, and K=V in {64, 128}")
     if k.shape != q.shape or v.shape[:2] != q.shape[:2] or value_heads % key_heads:
         raise ValueError("dense fused chunk GDN requires matching Q/K and H % HK == 0")
     if cumulative_gate.shape != v.shape[:3] or beta.shape != v.shape[:3]:
@@ -152,9 +146,7 @@ def _gdn_chunk_fwd_cuda(
     autotune: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Registered dense forward without a public final-state output."""
-    output, _state, inverse = chunk_gdn_fwd_dense(
-        q, k, v, cumulative_gate, beta, initial_state, scale, autotune
-    )
+    output, _state, inverse = chunk_gdn_fwd_dense(q, k, v, cumulative_gate, beta, initial_state, scale, autotune)
     return output, inverse
 
 
@@ -198,9 +190,7 @@ def chunk_gdn_fwd_packed(
         raise ValueError("packed fused chunk GDN requires matching Q/K and H % HK == 0")
     require_fp32(cumulative_gate=cumulative_gate, beta=beta, initial_state=initial_state)
     q, k, v = (normalize_tma_rows(tensor) for tensor in (q, k, v))
-    cumulative_gate, beta = (
-        normalize_compact_tensor(tensor) for tensor in (cumulative_gate, beta)
-    )
+    cumulative_gate, beta = (normalize_compact_tensor(tensor) for tensor in (cumulative_gate, beta))
     if initial_state is not None:
         initial_state = normalize_compact_tensor(initial_state)
 
@@ -264,9 +254,7 @@ def _gdn_chunk_fwd_packed_with_state_cuda(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Registered packed forward with final state and inverse tape."""
     metadata = RaggedChunkMetadata(cu_seqlens, chunk_offsets, capacity, 64)
-    return chunk_gdn_fwd_packed(
-        q, k, v, cumulative_gate, beta, initial_state, metadata, scale, autotune
-    )
+    return chunk_gdn_fwd_packed(q, k, v, cumulative_gate, beta, initial_state, metadata, scale, autotune)
 
 
 def _gdn_chunk_fwd_packed_paged_cuda(
@@ -305,17 +293,11 @@ def _gdn_chunk_fwd_packed_paged_cuda(
     if cumulative_gate.shape != v.shape[:3] or beta.shape != v.shape[:3]:
         raise ValueError("cumulative_gate and beta must have shape [B,T,H]")
     require_fp32(cumulative_gate=cumulative_gate, beta=beta)
-    paged_state = validate_paged_state(
-        q, v, state_cache, cu_seqlens, state_indices, has_initial_state
-    )
+    paged_state = validate_paged_state(q, v, state_cache, cu_seqlens, state_indices, has_initial_state)
     q, k, v = (normalize_tma_rows(tensor) for tensor in (q, k, v))
-    cumulative_gate, beta = (
-        normalize_compact_tensor(tensor) for tensor in (cumulative_gate, beta)
-    )
+    cumulative_gate, beta = (normalize_compact_tensor(tensor) for tensor in (cumulative_gate, beta))
 
-    w, u, restored_k, _inverse = chunk_gdn_fwd_intra(
-        k, v, cumulative_gate, beta, metadata, autotune=autotune
-    )
+    w, u, restored_k, _inverse = chunk_gdn_fwd_intra(k, v, cumulative_gate, beta, metadata, autotune=autotune)
     h, v_new, final_state = _run_chunk_recurrence(
         restored_k,
         w,
@@ -326,14 +308,10 @@ def _gdn_chunk_fwd_packed_paged_cuda(
         chunk_size=64,
         output_final_state=False,
         fastmath=True,
-        state_checkpoints=state_checkpoints_from_op_args(
-            checkpoint_states, checkpoint_positions, checkpoint_slots
-        ),
+        state_checkpoints=state_checkpoints_from_op_args(checkpoint_states, checkpoint_positions, checkpoint_slots),
     )
     assert final_state is None
-    return chunk_gdn_fwd_output(
-        q, k, v_new, h, cumulative_gate, scale, metadata, autotune=autotune
-    )
+    return chunk_gdn_fwd_output(q, k, v_new, h, cumulative_gate, scale, metadata, autotune=autotune)
 
 
 class ChunkGDNBwdPrepared(NamedTuple):
@@ -365,9 +343,7 @@ def _prepare_chunk_gdn_bwd(
     )
     if metadata is None:
         recurrence_state = zero_state(q, v, None) if initial_state is None else initial_state
-        h, v_new, _final_state = chunk_gdn_fwd_recurrence_dense(
-            kg, w, u, cumulative_gate, recurrence_state
-        )
+        h, v_new, _final_state = chunk_gdn_fwd_recurrence_dense(kg, w, u, cumulative_gate, recurrence_state)
     else:
         h, v_new, _final_state = chunk_gdn_fwd_recurrence_packed(
             kg, w, u, cumulative_gate, initial_state, metadata, store_final_state=False

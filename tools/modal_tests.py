@@ -52,9 +52,7 @@ image = base_image
 warpdrive_image = base_image
 
 
-def configure_local_image(
-    source_image: modal.Image, optional_dependencies: list[str]
-) -> modal.Image:
+def configure_local_image(source_image: modal.Image, optional_dependencies: list[str]) -> modal.Image:
     """Install one compatible dependency set and attach the local test sources."""
     configured = source_image.pip_install_from_pyproject(
         str(ROOT_PATH / "pyproject.toml"), optional_dependencies=optional_dependencies, pre=True
@@ -89,9 +87,7 @@ def configure_local_image(
 
 if modal.is_local():
     image = configure_local_image(image, ["tests"])
-    warpdrive_image = configure_local_image(
-        warpdrive_image.pip_install("pytest-xdist"), ["linear", "dev"]
-    )
+    warpdrive_image = configure_local_image(warpdrive_image.pip_install("pytest-xdist"), ["linear", "dev"])
 
 app = modal.App("attention-gym-modal-tests", image=image)
 
@@ -112,10 +108,7 @@ def format_pytest_summary(report_path: Path, title: str = "B200 pytest summary")
     lines = [
         f"## {title}",
         "",
-        (
-            f"**{passed} passed, {failures} failed, {errors} errors, {skipped} skipped** "
-            f"in {duration:.2f}s."
-        ),
+        (f"**{passed} passed, {failures} failed, {errors} errors, {skipped} skipped** in {duration:.2f}s."),
     ]
 
     failed_tests = []
@@ -288,9 +281,7 @@ def run_pytest() -> tuple[int, str]:
         )
         if return_code:
             return return_code, preflight_summary
-        return_code, summary = execute_pytest(
-            ["test"], Path("/tmp/pytest-report.xml"), "B200 pytest summary"
-        )
+        return_code, summary = execute_pytest(["test"], Path("/tmp/pytest-report.xml"), "B200 pytest summary")
     return return_code, f"{preflight_summary}\n{summary}"
 
 

@@ -32,9 +32,7 @@ def _inputs(lengths, heads, k_heads, d_k, d_v, dtype, gate_dtype, seed):
     q = F.normalize(randn(tokens, heads, d_k), dim=-1).to(dtype)
     k = F.normalize(randn(tokens, k_heads, d_k), dim=-1).to(dtype)
     v = (randn(tokens, heads, d_v) * 0.5).to(dtype)
-    gate = (-torch.rand(tokens, heads, d_k, device="cuda", generator=generator) * 0.2).to(
-        gate_dtype
-    )
+    gate = (-torch.rand(tokens, heads, d_k, device="cuda", generator=generator) * 0.2).to(gate_dtype)
     beta = torch.rand(tokens, heads, device="cuda", generator=generator)
     do = randn(tokens, heads, d_v).to(dtype)
     return q, k, v, gate, beta, do
@@ -69,10 +67,7 @@ def _reference(q, k, v, gate, beta, do, offsets, initial_state, d_final_state, s
     heads = gate.shape[1]
     results = []
     for precision in (torch.float64, torch.float32):
-        leaves = [
-            t.to(precision).repeat_interleave(heads // t.shape[1], 1).requires_grad_()
-            for t in (q, k, v)
-        ]
+        leaves = [t.to(precision).repeat_interleave(heads // t.shape[1], 1).requires_grad_() for t in (q, k, v)]
         leaves += [t.to(precision).requires_grad_() for t in (gate, beta)]
         state = None
         if initial_state is not None:

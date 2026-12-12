@@ -32,9 +32,7 @@ from attn_gym.warpdrive.examples.inkling_megakernel.megakernel import (
 )
 from attn_gym.warpdrive.examples.megakernel.formats import NVFP4
 
-pytestmark = pytest.mark.usefixtures(
-    "requires_sm100_or_sm121", "fp32_bf16_matmul_reductions", "release_cuda_memory"
-)
+pytestmark = pytest.mark.usefixtures("requires_sm100_or_sm121", "fp32_bf16_matmul_reductions", "release_cuda_memory")
 
 
 # (tokens, layer, blocks, positions, checked): a sliding NVFP4 layer at the chat's default block of 4
@@ -83,9 +81,7 @@ def test_block_message_visit_random_weights():
     gates = MessageGates((quantized,), queries, tokens=tokens)
     InklingMsgMegakernel(config, gates)(block, partial)
     messages = oracle_messages(queries, block, partial)[0]  # (tokens, 4, hidden)
-    torch.testing.assert_close(
-        gates.messages.view(4, tokens, -1).transpose(0, 1), messages, atol=1e-5, rtol=1e-5
-    )
+    torch.testing.assert_close(gates.messages.view(4, tokens, -1).transpose(0, 1), messages, atol=1e-5, rtol=1e-5)
     runner = InklingVisitMegakernel(config, (quantized,), tokens=tokens)
     cache = random_cache(config, visits=2, max_len=1216, seed=layer)
     h, states = random_inputs(config, 2, seed=layer, tokens=tokens)

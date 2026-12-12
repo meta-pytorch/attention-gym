@@ -48,9 +48,7 @@ def load_fake_compiled(path: Path) -> FakeCompiled:
     return FakeCompiled(value)
 
 
-def record_worker_compiles(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, concurrent: int = 0
-) -> Path:
+def record_worker_compiles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, concurrent: int = 0) -> Path:
     """Log each compile; optionally require ``concurrent`` calls to reach the compiler together."""
     log_path = tmp_path / "compiles.log"
     monkeypatch.setenv(_DRIVER_LOG_ENV, str(log_path))
@@ -78,7 +76,5 @@ def compile_test_variant(config: CompileConfig) -> FakeCompiled:
     log_path = os.getenv(_DRIVER_LOG_ENV)
     if log_path:
         with Path(log_path).open("a") as log:
-            log.write(
-                f"{os.getpid()},{os.getppid()},{config.variant},{os.getenv('CUTE_DSL_ARCH', '')}\n"
-            )
+            log.write(f"{os.getpid()},{os.getppid()},{config.variant},{os.getenv('CUTE_DSL_ARCH', '')}\n")
     return FakeCompiled(config.variant)

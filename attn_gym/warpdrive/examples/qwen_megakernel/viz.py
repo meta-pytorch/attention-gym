@@ -104,9 +104,7 @@ def megakernel_view(
         base += part.shape[0]
         for cta, launch_items in enumerate(assignment):
             order = [index[tuple(host[t][:4])] for _, t in launch_items]
-            assert all(pred[i].cta == cta_of[launch][cta] for i in order), (
-                "build_tables disagrees with list_schedule"
-            )
+            assert all(pred[i].cta == cta_of[launch][cta] for i in order), "build_tables disagrees with list_schedule"
             assert order == sorted(order), "a CTA's rows left dependency order"
             table_row.update((t, i) for (_, t), i in zip(launch_items, order))
     assert len(table_row) == len(rows), "build_tables disagrees with list_schedule"
@@ -160,9 +158,7 @@ def megakernel_view(
     )
 
 
-def measured_tracks(
-    rows, table_row: dict[int, int], table: list[list[int]]
-) -> dict[int, list[Track]]:
+def measured_tracks(rows, table_row: dict[int, int], table: list[list[int]]) -> dict[int, list[Track]]:
     """``schedule_html`` tracks from the capture's ``[cta, track, name, table_row, start, end]``
     rows. A span whose payload is a drawn table row takes that row's item; a work item (named
     after its role) is renamed after the row's instruction."""
@@ -172,10 +168,7 @@ def measured_tracks(
         if item is not None and name in ("compute", "load"):
             name = mk.OP_NAMES[table[t][0]]
         lanes.setdefault(cta, {}).setdefault(track, []).append((name, start, end, item))
-    return {
-        cta: [Track(name, spans) for name, spans in by_name.items()]
-        for cta, by_name in lanes.items()
-    }
+    return {cta: [Track(name, spans) for name, spans in by_name.items()] for cta, by_name in lanes.items()}
 
 
 def overlay(ranges: list[Range], runner: mk.QwenMegakernel) -> dict:
@@ -209,15 +202,11 @@ def main():
     parser.add_argument("out", type=Path)
     parser.add_argument("--ctas", type=int, default=152, help="resident CTAs (GB300: 152 SMs)")
     parser.add_argument("--splits", type=int, help="KV splits (default: the kernel's)")
-    parser.add_argument(
-        "--model", default="Qwen/Qwen3-0.6B", help="HF repo or checkpoint directory (its config)"
-    )
+    parser.add_argument("--model", default="Qwen/Qwen3-0.6B", help="HF repo or checkpoint directory (its config)")
     parser.add_argument("--timeline", type=Path, help="measured spans (see the docstring)")
     parser.add_argument("--engine", choices=("cuda_core", "tcgen05"), default="cuda_core")
     parser.add_argument("--batch", type=int, default=1, help="sequences per step (tcgen05)")
-    parser.add_argument(
-        "--stream-inputs", action="store_true", help="streamed GEMV inputs (tcgen05)"
-    )
+    parser.add_argument("--stream-inputs", action="store_true", help="streamed GEMV inputs (tcgen05)")
     args = parser.parse_args()
     model = load_config(args.model)
     kernel = mk.kernel_class(args.engine, args.stream_inputs)
@@ -226,9 +215,7 @@ def main():
     measured = json.loads(args.timeline.read_text()) if args.timeline else None
     for key in ("ctas", "splits"):  # the capture must be of the drawn table
         if measured and measured.get(key, getattr(args, key)) != getattr(args, key):
-            parser.error(
-                f"the capture ran with {key} = {measured[key]}; pass --{key} {measured[key]}"
-            )
+            parser.error(f"the capture ran with {key} = {measured[key]}; pass --{key} {measured[key]}")
     name = Path(args.model).name
     view = megakernel_view(
         args.ctas,

@@ -134,9 +134,7 @@ class MlpHalf:
         if experts_format not in FORMATS:
             raise ValueError(f"experts format must be one of {FORMATS}, got {experts_format!r}")
         if activation_format not in ACTIVATION_FORMATS:
-            raise ValueError(
-                f"activation format must be one of {ACTIVATION_FORMATS}, got {activation_format!r}"
-            )
+            raise ValueError(f"activation format must be one of {ACTIVATION_FORMATS}, got {activation_format!r}")
         if width % (ROWS // 2) or math.ceil(width / TILE_K) * TILE_K > hidden:
             raise ValueError(f"expert width {width}: need a multiple of 16 that fits {hidden}")
         if width * WEIGHT_BITS[experts_format] % (8 * 16):  # TMA: 16-byte row strides
@@ -475,9 +473,7 @@ class MlpHalf:
         h, width, e = self.hidden, self.width, self.experts
         sources = [router, w13, w2, s13, s2]
         if cutlass.const_expr(not self.quantized):
-            layout = cute.make_layout(
-                ((2, width, e), h), stride=((width * h, h, 2 * width * h), 1)
-            )
+            layout = cute.make_layout(((2, width, e), h), stride=((width * h, h, 2 * width * h), 1))
             sources[1] = cute.make_tensor(w13.iterator, layout)
             layout = cute.make_layout((e * h, width), stride=(width, 1))
             sources[2] = cute.make_tensor(w2.iterator, layout)

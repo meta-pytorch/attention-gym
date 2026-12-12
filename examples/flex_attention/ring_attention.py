@@ -228,15 +228,12 @@ def init_distributed(seq_len: int) -> tuple[torch.device, RingShard]:
     world_size = dist.get_world_size()
     if world_size != declared_world_size:
         raise RuntimeError(
-            f"WORLD_SIZE={declared_world_size} does not match initialized process group "
-            f"size {world_size}."
+            f"WORLD_SIZE={declared_world_size} does not match initialized process group size {world_size}."
         )
     if world_size < 2:
         raise RuntimeError(f"Expected world_size >= 2, got {world_size}.")
     if seq_len % world_size != 0:
-        raise RuntimeError(
-            f"Expected seq_len={seq_len} to be divisible by world_size={world_size}."
-        )
+        raise RuntimeError(f"Expected seq_len={seq_len} to be divisible by world_size={world_size}.")
     return device, RingShard(
         rank=dist.get_rank(),
         world_size=world_size,
@@ -406,9 +403,7 @@ def run_ring_backward(
         current_owner = (current_owner - 1) % shard.world_size
 
     if current_owner != shard.rank:
-        raise RuntimeError(
-            f"Expected gradients for rank {shard.rank} to return home, got owner {current_owner}."
-        )
+        raise RuntimeError(f"Expected gradients for rank {shard.rank} to return home, got owner {current_owner}.")
     return dq, current_dk, current_dv
 
 

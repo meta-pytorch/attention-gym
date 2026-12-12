@@ -47,12 +47,9 @@ _BACKEND_EXPORTS = {
 # Backward compat: these moved to attn_gym.linear.short_conv, whose own lazy resolution supplies
 # the error message; import them from attn_gym.linear instead.
 _SHORT_CONV_BC = {
-    name: "attn_gym.linear.short_conv"
-    for name in ("causal_conv1d", "causal_conv1d_decode", "register_activation")
+    name: "attn_gym.linear.short_conv" for name in ("causal_conv1d", "causal_conv1d_decode", "register_activation")
 }
-__getattr__ = lazy_exports(
-    __name__, _BACKEND_EXPORTS | _SHORT_CONV_BC, requirement="CUDA kernel backends"
-)
+__getattr__ = lazy_exports(__name__, _BACKEND_EXPORTS | _SHORT_CONV_BC, requirement="CUDA kernel backends")
 
 
 __all__ = sorted(  # noqa: PLE0605 -- backend exports resolve lazily

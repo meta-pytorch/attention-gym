@@ -339,9 +339,7 @@ class InklingCache:
 # Checkpoint loading -------------------------------------------------------------------------
 
 
-def checkpoint_dir(
-    path_or_repo: str | Path, tqdm_class: type | None = None, drafter: bool = False
-) -> Path:
+def checkpoint_dir(path_or_repo: str | Path, tqdm_class: type | None = None, drafter: bool = False) -> Path:
     """The local directory of a checkpoint: a Hub repo (downloaded if needed), a checkpoint
     directory, or a file inside one (used as they are). A download skips the DSpark drafter
     (``mtp.safetensors``) unless ``drafter``."""
@@ -525,9 +523,7 @@ def load_inkling_weights(
             "w2_quant": w2_quant,
         }
         if layer > 0:  # attn_queries.i belongs to layer i + 1
-            fields["attn_query"] = get(f"attn_res.attn_queries.{layer - 1}", fp32).reshape(
-                -1, config.hidden_size
-            )
+            fields["attn_query"] = get(f"attn_res.attn_queries.{layer - 1}", fp32).reshape(-1, config.hidden_size)
         if config.is_full(layer):
             fields.update(
                 q_norm=get(p + "q_input_norm.weight"),
@@ -697,12 +693,8 @@ def attention(
     q = clip_heads(config, q, w.q_scale, config.qk_clip, full, positions)
     k, v = F.linear(k_in, w.wk), F.linear(v_in, w.wv)
     if full:
-        k = dynamic_conv(
-            cache.conv_k[visit], k, k_in, w.k_static, w.k_dynamic, kv, positions, kernel
-        )
-        v = dynamic_conv(
-            cache.conv_v[visit], v, v_in, w.v_static, w.v_dynamic, kv, positions, kernel
-        )
+        k = dynamic_conv(cache.conv_k[visit], k, k_in, w.k_static, w.k_dynamic, kv, positions, kernel)
+        v = dynamic_conv(cache.conv_v[visit], v, v_in, w.v_static, w.v_dynamic, kv, positions, kernel)
     else:
         k = kernels.short_conv(cache.conv_k[visit], k, w.k_conv, positions, kernel)
         v = kernels.short_conv(cache.conv_v[visit], v, w.v_conv, positions, kernel)
@@ -766,8 +758,7 @@ def require_dense_experts(w: LayerWeights):
     for name in ("w13", "w2"):
         if not isinstance(getattr(w, name), torch.Tensor):
             raise TypeError(
-                f"dense bf16 experts required, got {type(getattr(w, name)).__name__} {name}; "
-                "dequantize them first"
+                f"dense bf16 experts required, got {type(getattr(w, name)).__name__} {name}; dequantize them first"
             )
 
 
@@ -862,9 +853,7 @@ def decoder_layer(
         config, w, layer, visit, h, blocks, messages, cache, positions, start, kernels
     )
     mlp_message = None if messages is None else messages[:, 3]
-    return kernels.mlp_block(
-        config, w, visit, residual, blocks, mlp_message, cache, positions, kernels
-    )
+    return kernels.mlp_block(config, w, visit, residual, blocks, mlp_message, cache, positions, kernels)
 
 
 def attention_block(
@@ -966,9 +955,7 @@ def hidden_states(
         if observe is not None:
             observe(visit, h)
         w = weights.layers[layer]
-        out = decoder_layer(
-            config, w, layer, visit, h, blocks, messages, cache, positions, start, kernels
-        )
+        out = decoder_layer(config, w, layer, visit, h, blocks, messages, cache, positions, start, kernels)
         if layer % config.block_layers == 0:
             blocks = blocks + [h]
         h = out
@@ -1025,8 +1012,6 @@ def forward_tokens(
         raise ValueError(f"positions up to {pos + tokens.numel()} exceed max_len {cache.max_len}")
     else:
         start, positions = pos, pos + offsets
-    h = hidden_states(
-        weights, tokens, positions, cache, start=start, kernels=kernels, observe=observe
-    )
+    h = hidden_states(weights, tokens, positions, cache, start=start, kernels=kernels, observe=observe)
     logits = logits_of(weights, h if all_logits else h[-1:])
     return logits if all_logits else logits[0]

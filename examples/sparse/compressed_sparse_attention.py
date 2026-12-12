@@ -64,9 +64,7 @@ def compress(C_a, C_b, Z_a, Z_b, B_a, B_b, compression_rate):
     Z_b = pad_to_block_size(Z_b, compression_rate, float("-inf"))
     # Shift C_b, Z_b one block to the right and pad / index accordingly
     C_b = F.pad(C_b, (0, 0, compression_rate, 0), "constant", 0.0)[:, :, :-compression_rate, :]
-    Z_b = F.pad(Z_b, (0, 0, compression_rate, 0), "constant", float("-inf"))[
-        :, :, :-compression_rate, :
-    ]
+    Z_b = F.pad(Z_b, (0, 0, compression_rate, 0), "constant", float("-inf"))[:, :, :-compression_rate, :]
     # Reshape tensors into blocks
     Z_a = _split_blocks(Z_a, compression_rate)
     Z_b = _split_blocks(Z_b, compression_rate)
@@ -147,11 +145,7 @@ def apply_rope(
     if original_seq_len > 0:
 
         def correction_dimension(num_rotations):
-            return (
-                rotary_dim
-                * math.log(original_seq_len / (num_rotations * 2 * math.pi))
-                / (2 * math.log(base))
-            )
+            return rotary_dim * math.log(original_seq_len / (num_rotations * 2 * math.pi)) / (2 * math.log(base))
 
         low = max(math.floor(correction_dimension(beta_fast)), 0)
         high = min(math.ceil(correction_dimension(beta_slow)), rotary_dim - 1)
@@ -351,9 +345,7 @@ def CSA(
         ],
         dim=-1,
     )
-    compressed_kv = F.rms_norm(
-        compressed_kv, (compressed_kv.shape[-1],), weight=compressed_kv_norm_weight
-    )
+    compressed_kv = F.rms_norm(compressed_kv, (compressed_kv.shape[-1],), weight=compressed_kv_norm_weight)
     compressed_kv = torch.cat(
         [
             compressed_kv[..., :-rope_dims],
@@ -459,9 +451,7 @@ def indexer_loss(
 
     full_attention_lse = attention_lse.detach().float()
 
-    per_head_compressed_probs = torch.exp(
-        compressed_attention_logits - full_attention_lse[..., None]
-    )
+    per_head_compressed_probs = torch.exp(compressed_attention_logits - full_attention_lse[..., None])
     compressed_teacher_mass = per_head_compressed_probs.sum(dim=1)
 
     # Normalize so we have a valid kl divergence
@@ -483,8 +473,7 @@ def indexer_loss(
 
     # Return KL
     kl = (
-        compressed_teacher_probs
-        * (compressed_teacher_probs.clamp_min(eps).log() - indexer_probs.clamp_min(eps).log())
+        compressed_teacher_probs * (compressed_teacher_probs.clamp_min(eps).log() - indexer_probs.clamp_min(eps).log())
     ).sum(dim=-1)
 
     valid_kl = torch.where(row_has_valid, kl, torch.zeros_like(kl))

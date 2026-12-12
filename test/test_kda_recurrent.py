@@ -28,9 +28,7 @@ from attn_gym.testing.kda import (
     assert_rms_matches_low_precision_reference,
 )
 
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="recurrent_kda requires CUDA"
-)
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="recurrent_kda requires CUDA")
 
 FUSED_CHUNK = torch.cuda.is_available() and torch.cuda.get_device_capability() >= (8, 0)
 
@@ -63,9 +61,7 @@ def _inputs(
 @pytest.mark.parametrize("tokens", [1, 37])
 def test_recurrent_matches_naive_dense(dtype: torch.dtype, use_initial_state: bool, tokens: int):
     """Match the reference scan on dense batches, including single-token decode."""
-    q, k, v, gate, beta, state = _inputs(
-        tokens=tokens, dtype=dtype, initial_state=use_initial_state
-    )
+    q, k, v, gate, beta, state = _inputs(tokens=tokens, dtype=dtype, initial_state=use_initial_state)
 
     output, final_state = recurrent_kda(q, k, v, gate, beta, state, output_final_state=True)
     expected, expected_state = naive_recurrent_kda(
@@ -130,9 +126,7 @@ def test_recurrent_paged_never_benchmarks(no_benchmarking):
     pinned_storage = storage.clone()
     pinned_pool = pinned_storage.as_strided(pool.shape, pool.stride(), pool.storage_offset())
 
-    output, _ = recurrent_kda(
-        q, k, v, gate, beta, pool, state_indices=slots, kernel_options={"autotune": True}
-    )
+    output, _ = recurrent_kda(q, k, v, gate, beta, pool, state_indices=slots, kernel_options={"autotune": True})
     pinned_output, _ = recurrent_kda(
         q, k, v, gate, beta, pinned_pool, state_indices=slots, kernel_options={"autotune": False}
     )
@@ -173,9 +167,7 @@ def test_recurrent_packed_capacity_and_empty_slots():
             output_final_state=True,
         )
         torch.testing.assert_close(output[:, start:end], expected, rtol=1e-5, atol=1e-5)
-        torch.testing.assert_close(
-            final_state[sequence : sequence + 1], expected_state, rtol=1e-5, atol=1e-5
-        )
+        torch.testing.assert_close(final_state[sequence : sequence + 1], expected_state, rtol=1e-5, atol=1e-5)
 
 
 def test_recurrent_grouped_heads_match_expanded_heads():
@@ -221,9 +213,7 @@ def test_recurrent_grouped_heads_match_reference():
     state = torch.randn(2, v.shape[2], v.shape[-1], q.shape[3], device="cuda")
 
     fused = recurrent_kda(q, k, v, gate, beta, state, output_final_state=True)
-    reference = recurrent_kda(
-        q, k, v, gate, beta, state, output_final_state=True, impl="reference"
-    )
+    reference = recurrent_kda(q, k, v, gate, beta, state, output_final_state=True, impl="reference")
 
     torch.testing.assert_close(fused[0], reference[0], rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(fused[1], reference[1], rtol=1e-5, atol=1e-5)
@@ -289,9 +279,7 @@ def test_recurrent_agrees_with_chunked_core():
 
     recurrent_output, recurrent_state = recurrent_kda(q, k, v, gate, beta, output_final_state=True)
     chunked_output, chunked_state = chunk_kda(q, k, v, gate, beta, output_final_state=True)
-    torch.testing.assert_close(
-        recurrent_output.float(), chunked_output.float(), rtol=5e-2, atol=5e-2
-    )
+    torch.testing.assert_close(recurrent_output.float(), chunked_output.float(), rtol=5e-2, atol=5e-2)
     torch.testing.assert_close(recurrent_state, chunked_state, rtol=5e-2, atol=5e-2)
 
 
@@ -301,9 +289,7 @@ def test_chunk_scale_override_matches_query_prescale():
 
     q, k, v, gate, beta, state = _inputs(tokens=32, initial_state=True, seed=5)
     scale, key_dim = 0.25, q.shape[-1]
-    scaled = chunk_kda(
-        q, k, v, gate, beta, state, scale=scale, output_final_state=True, impl="reference"
-    )
+    scaled = chunk_kda(q, k, v, gate, beta, state, scale=scale, output_final_state=True, impl="reference")
     expected = chunk_kda(
         q * (scale * key_dim**0.5),
         k,
@@ -444,9 +430,7 @@ def test_recurrent_paged_fresh_slot_ignores_existing_state():
         state_indices=slots,
         has_initial_state=has_initial_state,
     )
-    expected, expected_state = naive_recurrent_kda(
-        q, k, v, gate * LOG2_E, beta, output_final_state=True
-    )
+    expected, expected_state = naive_recurrent_kda(q, k, v, gate * LOG2_E, beta, output_final_state=True)
 
     torch.testing.assert_close(output, expected, rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(pool[slots.long()], expected_state, rtol=1e-5, atol=1e-5)
@@ -546,9 +530,7 @@ def test_recurrent_paged_validates_contract():
     with pytest.raises(ValueError, match="drop output_final_state"):
         recurrent_kda(q, k, v, gate, beta, pool, state_indices=slots, output_final_state=True)
     with pytest.raises(ValueError, match="requires state_indices"):
-        recurrent_kda(
-            q, k, v, gate, beta, has_initial_state=torch.ones_like(slots, dtype=torch.bool)
-        )
+        recurrent_kda(q, k, v, gate, beta, has_initial_state=torch.ones_like(slots, dtype=torch.bool))
 
 
 def test_recurrent_validates_public_contract():
@@ -625,9 +607,7 @@ def test_recurrent_custom_op_registration(packed: bool, state_dtype: torch.dtype
         recurrent_fwd_no_state_op,
         (q, k, v, gate, beta, state, cu_seqlens, q.shape[-1] ** -0.5, True, False),
     )
-    _, state_pool = strided_state_pool(
-        num_sequences + 1, q.shape[2], q.shape[3], v.shape[-1], dtype=state_dtype
-    )
+    _, state_pool = strided_state_pool(num_sequences + 1, q.shape[2], q.shape[3], v.shape[-1], dtype=state_dtype)
     slots = torch.arange(1, num_sequences + 1, device="cuda", dtype=torch.int32)
     torch.library.opcheck(
         recurrent_fwd_paged_op,
@@ -700,25 +680,19 @@ def test_recurrent_paged_mixed_dtype_fullgraph_compile(state_dtype: torch.dtype)
     q, k, v, gate, beta, _ = _inputs(batch=2, tokens=1, dtype=torch.bfloat16)
     q, k = q.float(), k.float()
     _, eager_pool = strided_state_pool(4, q.shape[2], q.shape[3], v.shape[-1], dtype=state_dtype)
-    compiled_storage, compiled_pool = strided_state_pool(
-        4, q.shape[2], q.shape[3], v.shape[-1], dtype=state_dtype
-    )
+    compiled_storage, compiled_pool = strided_state_pool(4, q.shape[2], q.shape[3], v.shape[-1], dtype=state_dtype)
     compiled_pool.copy_(eager_pool)
     slots = torch.tensor([3, 1], device="cuda", dtype=torch.int32)
     scale = 0.25
 
     expected, _ = recurrent_kda(q, k, v, gate, beta, eager_pool, scale=scale, state_indices=slots)
     compiled = torch.compile(recurrent_kda, fullgraph=True)
-    output, final_state = compiled(
-        q, k, v, gate, beta, compiled_pool, scale=scale, state_indices=slots
-    )
+    output, final_state = compiled(q, k, v, gate, beta, compiled_pool, scale=scale, state_indices=slots)
 
     assert output.dtype == q.dtype and final_state is None
     torch.testing.assert_close(output, expected, rtol=0, atol=0)
     torch.testing.assert_close(compiled_pool, eager_pool, rtol=0, atol=0)
-    assert (
-        compiled_storage.untyped_storage().data_ptr() == compiled_pool.untyped_storage().data_ptr()
-    )
+    assert compiled_storage.untyped_storage().data_ptr() == compiled_pool.untyped_storage().data_ptr()
 
 
 def test_recurrent_cuda_graph_replay():
@@ -769,9 +743,7 @@ def test_recurrent_paged_cuda_graph_replay(state_dtype: torch.dtype):
 
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        captured_output = recurrent_fwd_paged_op(
-            q, k, v, gate, beta, pool, slots, None, None, scale, False
-        )
+        captured_output = recurrent_fwd_paged_op(q, k, v, gate, beta, pool, slots, None, None, scale, False)
 
     with torch.no_grad():
         storage.add_(0.25)
@@ -781,9 +753,7 @@ def test_recurrent_paged_cuda_graph_replay(state_dtype: torch.dtype):
     expected_storage = storage.clone()
     state_elements = pool[0].numel()
     expected_pool = expected_storage[:, 11 : 11 + state_elements].view_as(pool)
-    expected, _ = recurrent_kda(
-        q, k, v, gate, beta, expected_pool, scale=scale, state_indices=slots
-    )
+    expected, _ = recurrent_kda(q, k, v, gate, beta, expected_pool, scale=scale, state_indices=slots)
 
     graph.replay()
     torch.cuda.synchronize()
@@ -796,9 +766,7 @@ def test_recurrent_launches_beyond_grid_y_limit():
     """Flat 1-D launches must survive sequence-head counts above 65,535."""
     batch, heads, head_dim = 2200, 32, 16
     assert batch * heads > 65_535
-    q, k, v, gate, beta, _ = _inputs(
-        batch=batch, tokens=1, heads=heads, key_dim=head_dim, value_dim=head_dim, seed=6
-    )
+    q, k, v, gate, beta, _ = _inputs(batch=batch, tokens=1, heads=heads, key_dim=head_dim, value_dim=head_dim, seed=6)
     output, _ = recurrent_kda(q, k, v, gate, beta)
     expected, _ = naive_recurrent_kda(q, k, v, gate * LOG2_E, beta)
     torch.testing.assert_close(output, expected, rtol=1e-5, atol=1e-5)

@@ -84,9 +84,7 @@ class WarpsToy(WarpSpecialized):
     @cute.jit
     def __call__(self, out: cute.Tensor, n: cutlass.Int32, delay: cutlass.Int64, stream):
         self.kernel.set_name_prefix("warpdrive_warps_toy")
-        self.kernel(out, n, delay).launch(
-            grid=(1, 1, 1), block=(self.num_threads, 1, 1), stream=stream
-        )
+        self.kernel(out, n, delay).launch(grid=(1, 1, 1), block=(self.num_threads, 1, 1), stream=stream)
 
 
 @jit_cache

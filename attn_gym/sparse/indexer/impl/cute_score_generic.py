@@ -101,9 +101,7 @@ class IndexerGenericScoreKernel(IndexerScoreKernelBase):
         k_buffer = self.smem_plan.buffer("K", dtype, align=1024)
         q_buffer = self.smem_plan.buffer("Q", dtype, align=1024)
         stage_bytes = (self.tile_candidates + self.tile_heads) * self.tile_dim * dtype.width // 8
-        self.ab = Ring(
-            self.k_stages, Tma(stage_bytes), Umma, buffer={"K": k_buffer, "Q": q_buffer}
-        )
+        self.ab = Ring(self.k_stages, Tma(stage_bytes), Umma, buffer={"K": k_buffer, "Q": q_buffer})
         # tcgen05.wait::ld before each release, so MMA cannot overwrite a stage still being read.
         self.acc = Ring(self.acc_stages, Umma, Threads, release_fence="tmem_load")
         self.tmem_plan = TmemPlan().region("acc", self.tile_heads, self.acc_stages)
@@ -147,9 +145,7 @@ class IndexerGenericScoreKernel(IndexerScoreKernelBase):
                     tile_end = self.upcast_offset(cute.ceil_div(end, self.tile_candidates))
             else:
                 candidate_end = (
-                    self.visible_candidates(query)
-                    if self.causal
-                    else self.upcast_offset(params.scores.shape[2])
+                    self.visible_candidates(query) if self.causal else self.upcast_offset(params.scores.shape[2])
                 )
                 tile_end = self.upcast_offset(cute.ceil_div(candidate_end, self.tile_candidates))
         interval = None
@@ -170,9 +166,7 @@ class IndexerGenericScoreKernel(IndexerScoreKernelBase):
             batch, query, first_tile, tile_end, _ = self.query_work(params, work.item)
             # K tiles of this batch element: (128, 64, candidate tiles, D tiles).
             # Q tiles of this query: (64, 64, head tiles, D tiles).
-            gK = cute.local_tile(
-                params.k[None, None, batch], self.mma_tile, (None, 0, None), proj=(1, None, 1)
-            )
+            gK = cute.local_tile(params.k[None, None, batch], self.mma_tile, (None, 0, None), proj=(1, None, 1))
             gQ = cute.local_tile(
                 params.q[None, None, query, batch],
                 self.mma_tile,
@@ -231,9 +225,7 @@ class IndexerGenericScoreKernel(IndexerScoreKernelBase):
                     with acc.produce() as acc_empty:
                         for d_tile in cutlass.range(self.d_tiles, unroll=0):
                             with ab.consume() as ab_full:
-                                for d_block in cutlass.range_constexpr(
-                                    cute.size(fragment_k, mode=[2])
-                                ):
+                                for d_block in cutlass.range_constexpr(cute.size(fragment_k, mode=[2])):
                                     issue_mma = tiled_mma.with_()
                                     issue_mma.set(
                                         tcgen05.Field.ACCUMULATE,
@@ -261,9 +253,7 @@ class IndexerGenericScoreKernel(IndexerScoreKernelBase):
         me: Local,
     ):
         """Keep one candidate's FP32 head sum in registers until its final slab store."""
-        accumulator, tmem_copy, tmem_thread, tile_candidate, logits = self.accumulator_reader(
-            params, tmem, me
-        )
+        accumulator, tmem_copy, tmem_thread, tile_candidate, logits = self.accumulator_reader(params, tmem, me)
         # With one head tile, the columns past H hold logits of TMA zero-filled Q rows: their
         # ReLU is +0 against weight 0, so each adds +0 to its sum. They are left unloaded, which
         # frees their registers, and one +0 added to the total keeps it bitwise equal: the only
@@ -278,9 +268,7 @@ class IndexerGenericScoreKernel(IndexerScoreKernelBase):
             batch, query, first_tile, tile_end, interval = self.query_work(params, work.item)
             weights = params.weights[batch, query, None]
             for candidate_tile in cutlass.range(first_tile, tile_end, unroll=0):
-                candidate = (
-                    self.upcast_offset(candidate_tile) * self.tile_candidates + tile_candidate
-                )
+                candidate = self.upcast_offset(candidate_tile) * self.tile_candidates + tile_candidate
                 valid = candidate < num_candidates
                 if cutlass.const_expr(interval is not None):
                     valid = valid and candidate >= interval[0] and candidate < interval[1]
@@ -289,9 +277,7 @@ class IndexerGenericScoreKernel(IndexerScoreKernelBase):
                 sums = (Float32(0.0),) * 4
                 for head_tile in cutlass.range(self.head_tiles, unroll=0):
                     acc_full = acc.wait()
-                    tmem_stage = tmem_thread.partition_S(
-                        accumulator[(None, None, None, acc_full.index)]
-                    )
+                    tmem_stage = tmem_thread.partition_S(accumulator[(None, None, None, acc_full.index)])
                     if cutlass.const_expr(live_heads == self.tile_heads):
                         cute.copy(tmem_copy, tmem_stage, logits)
                     else:
@@ -315,8 +301,6 @@ class IndexerGenericScoreKernel(IndexerScoreKernelBase):
                     total = (sums[0] + sums[1]) + (sums[2] + sums[3])
                     if cutlass.const_expr(live_heads < self.tile_heads):
                         total = total + Float32(0.0)
-                    params.scores[self.upcast_offset(local_pair), qi, candidate] = (
-                        total * params.score_scale
-                    )
+                    params.scores[self.upcast_offset(local_pair), qi, candidate] = total * params.score_scale
             work.advance()
         return acc, work

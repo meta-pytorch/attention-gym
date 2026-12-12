@@ -38,10 +38,7 @@ from attn_gym.testing.kda import assert_relative_rms_within
 pytestmark = [
     pytest.mark.skipif(
         not torch.cuda.is_available()
-        or any(
-            torch.cuda.get_device_capability(i) < (8, 0)
-            for i in range(min(2, torch.cuda.device_count()))
-        ),
+        or any(torch.cuda.get_device_capability(i) < (8, 0) for i in range(min(2, torch.cuda.device_count()))),
         reason="needs a CUDA device of capability 8.0 or newer",
     ),
     pytest.mark.xdist_group("two-gpu"),
@@ -106,9 +103,7 @@ def _cpu_gather_slots(local_slots: torch.Tensor, group: dist.ProcessGroup) -> to
     return gathered.to(local_slots.device)
 
 
-def _cpu_all_gather(
-    tensor: torch.Tensor, gather_dim: int, group: dist.ProcessGroup
-) -> torch.Tensor:
+def _cpu_all_gather(tensor: torch.Tensor, gather_dim: int, group: dist.ProcessGroup) -> torch.Tensor:
     """Keep halo gradients connected through the CPU collective and both device copies."""
     return all_gather_single(tensor.cpu(), gather_dim=gather_dim, group=group).to(tensor.device)
 
@@ -182,9 +177,7 @@ def _assert_matches_unsharded(
         strict=True,
     ):
         actual, expected = actual.float(), expected.float()
-        torch.testing.assert_close(
-            actual, expected, atol=eps * max(expected.abs().max().item(), 1.0), rtol=eps
-        )
+        torch.testing.assert_close(actual, expected, atol=eps * max(expected.abs().max().item(), 1.0), rtol=eps)
         assert_relative_rms_within(actual, expected, name, max_eps=2.0)
     for index in plan.terminal:
         expected = final[plan.subsequences[index].sequence]
@@ -242,25 +235,16 @@ def _check_case(
         independent_output, independent_exit = cp(
             *independent_inputs, routing=plan.routing(device), group=dist.group.WORLD
         )
-        independent_outputs = (
-            (independent_output, independent_exit) if final_state_loss else (independent_output,)
-        )
-        independent_grads = torch.autograd.grad(
-            independent_outputs, independent_inputs, grad_outputs=local_cotangents
-        )
+        independent_outputs = (independent_output, independent_exit) if final_state_loss else (independent_output,)
+        independent_grads = torch.autograd.grad(independent_outputs, independent_inputs, grad_outputs=local_cotangents)
 
     # Unlike the attention summaries, the halo uses a differentiable functional all-gather.
     qkv = torch.randn(1, cu_seqlens[-1], CHANNELS, device=device, generator=generator)
     history_rows = max(
         MAX_SUBSEQUENCES,
-        *(
-            len(ContextParallelPlan.from_fragments(cu_seqlens, fragments, rank).subsequences)
-            for rank in range(2)
-        ),
+        *(len(ContextParallelPlan.from_fragments(cu_seqlens, fragments, rank).subsequences) for rank in range(2)),
     )
-    d_histories = torch.randn(
-        2, history_rows, CONV_HISTORY, CHANNELS, device=device, generator=generator
-    )
+    d_histories = torch.randn(2, history_rows, CONV_HISTORY, CHANNELS, device=device, generator=generator)
     local_qkv = qkv[:, ids].clone().requires_grad_()
     routing = plan.routing(device, max_subsequences=history_rows, conv_history=CONV_HISTORY)
     history = context_parallel_conv_history(local_qkv, routing, dist.group.WORLD)
@@ -286,9 +270,7 @@ def _check_case(
             )
 
     # See NOTE [Collectives Before Assertions]: no collective below this line.
-    _assert_matches_unsharded(
-        plan, ids, (local_output, grads, exit_states), (output, expected_grads, final)
-    )
+    _assert_matches_unsharded(plan, ids, (local_output, grads, exit_states), (output, expected_grads, final))
     for actual, expected in zip(
         (local_output, exit_states, *grads),
         (independent_output, independent_exit, *independent_grads),
@@ -297,17 +279,13 @@ def _check_case(
         assert torch.equal(actual, expected)
     if table == "documents":
         for ref_output, ref_grads in ((solo_output, solo_grads), (output, expected_grads)):
-            for actual, expected in zip(
-                (local_output, *grads), (ref_output, *ref_grads), strict=True
-            ):
+            for actual, expected in zip((local_output, *grads), (ref_output, *ref_grads), strict=True):
                 assert torch.equal(actual, expected[:, ids])
         for index in plan.terminal:
             sequence = plan.subsequences[index].sequence
             assert torch.equal(exit_states[index], solo_exit[sequence])
             assert torch.equal(exit_states[index], final[sequence])
-    expected_history, expected_d_qkv = _conv_history_oracle(
-        cu_seqlens, fragments, cp_rank, qkv, d_histories
-    )
+    expected_history, expected_d_qkv = _conv_history_oracle(cu_seqlens, fragments, cp_rank, qkv, d_histories)
     torch.testing.assert_close(history, expected_history)
     torch.testing.assert_close(d_qkv, expected_d_qkv[:, ids])
 
@@ -327,9 +305,7 @@ def _rank_main(cp_rank: int, world: int, port: int, op_name: str) -> None:
                         _check_case(cp_rank, device, op_name, final_state_loss, table, solo_group)
                     except AssertionError as error:
                         failures[f"{loss_id}-{table}"] = str(error)
-            assert not failures, "\n".join(
-                f"{case}: {message}" for case, message in failures.items()
-            )
+            assert not failures, "\n".join(f"{case}: {message}" for case, message in failures.items())
         finally:
             dist.destroy_process_group(solo_group)
 
@@ -351,9 +327,7 @@ def test_singleton_groups_have_global_order_and_owned_cleanup(monkeypatch, cp_ra
             raise AssertionError("numerical failure")
 
     destroy = Mock()
-    monkeypatch.setitem(
-        globals(), "_process_group", lambda *args: nullcontext(torch.device("cpu"))
-    )
+    monkeypatch.setitem(globals(), "_process_group", lambda *args: nullcontext(torch.device("cpu")))
     monkeypatch.setitem(globals(), "_check_case", check_case)
     monkeypatch.setattr(dist, "new_group", new_group)
     monkeypatch.setattr(dist, "destroy_process_group", destroy)
@@ -421,9 +395,7 @@ def _conv_history_oracle(
     return history, d_qkv
 
 
-def _replay_main(
-    cp_rank: int, world: int, port: int, op_name: str, fragmented: bool = False
-) -> None:
+def _replay_main(cp_rank: int, world: int, port: int, op_name: str, fragmented: bool = False) -> None:
     chunk, cp = OPS[op_name]
     assert world == 2, "the tables above are written for two ranks"
     tokens = LAYOUTS[0][-1]
@@ -465,9 +437,7 @@ def _replay_main(
             *span, local_qkv = local
             output, exit_states = cp(*span, routing=routing, group=dist.group.WORLD)
             assert exit_states.shape[0] == max_subsequences
-            grads = torch.autograd.grad(
-                (output, exit_states), span, grad_outputs=(local_d_output, local_d_exit)
-            )
+            grads = torch.autograd.grad((output, exit_states), span, grad_outputs=(local_d_output, local_d_exit))
             history = context_parallel_conv_history(local_qkv, routing, dist.group.WORLD)
             (d_qkv,) = torch.autograd.grad(history, local_qkv, grad_outputs=local_d_history)
             return output, exit_states, grads, history, d_qkv
@@ -518,9 +488,7 @@ def _replay_main(
                     (actual_output, actual_grads, exit_states),
                     (output, expected_grads, final),
                 )
-                expected_history, expected_d_qkv = _conv_history_oracle(
-                    layout, fragments, cp_rank, qkv, d_histories
-                )
+                expected_history, expected_d_qkv = _conv_history_oracle(layout, fragments, cp_rank, qkv, d_histories)
                 torch.testing.assert_close(history, expected_history)
                 torch.testing.assert_close(d_qkv, expected_d_qkv[:, ids])
         finally:

@@ -156,11 +156,7 @@ def test_naive_chunk_gradients_match_recurrent():
             output_final_state=True,
             **kwargs,
         )
-        gradients.append(
-            torch.autograd.grad(
-                output.square().mean() + state.square().mean(), differentiable_inputs
-            )
-        )
+        gradients.append(torch.autograd.grad(output.square().mean() + state.square().mean(), differentiable_inputs))
 
     for actual, recurrent in zip(gradients[1], gradients[0], strict=True):
         torch.testing.assert_close(actual, recurrent, atol=1e-5, rtol=1e-4)

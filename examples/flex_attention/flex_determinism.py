@@ -29,9 +29,7 @@ class TestConfig:
     Dv: int
 
 
-def test_bitwise_determinism(
-    dynamic, backend, mode, num_runs=3, pbar=None, kernel_options=None, inductor_config=None
-):
+def test_bitwise_determinism(dynamic, backend, mode, num_runs=3, pbar=None, kernel_options=None, inductor_config=None):
     """Test bitwise determinism across multiple runs with various shapes for given compilation settings."""
 
     if not torch.cuda.is_available():
@@ -113,15 +111,11 @@ def test_bitwise_determinism(
             torch._dynamo.reset()
 
             with torch._inductor.utils.fresh_inductor_cache():
-                compiled_fn = torch.compile(
-                    flex_forward, fullgraph=True, dynamic=dynamic, backend=backend, mode=mode
-                )
+                compiled_fn = torch.compile(flex_forward, fullgraph=True, dynamic=dynamic, backend=backend, mode=mode)
 
                 output = compiled_fn(q, k, v, block_mask)
 
-                grad_q, grad_k, grad_v = torch.autograd.grad(
-                    output, inputs=[q, k, v], grad_outputs=[grad_out]
-                )
+                grad_q, grad_k, grad_v = torch.autograd.grad(output, inputs=[q, k, v], grad_outputs=[grad_out])
 
             if run == 0:
                 first_fwd_output = output.detach().clone()

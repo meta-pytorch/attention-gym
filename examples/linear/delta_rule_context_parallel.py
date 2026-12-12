@@ -101,19 +101,13 @@ def partition_fragments(
     blocks = world_size if partition == "contiguous" else 2 * world_size
     if tokens < blocks:
         raise ValueError(f"{tokens} tokens cannot fill {blocks} nonempty blocks")
-    owned = [
-        [rank] if partition == "contiguous" else [rank, blocks - 1 - rank]
-        for rank in range(world_size)
-    ]
+    owned = [[rank] if partition == "contiguous" else [rank, blocks - 1 - rank] for rank in range(world_size)]
     return [
-        [(block * tokens // blocks, (block + 1) * tokens // blocks) for block in rank_blocks]
-        for rank_blocks in owned
+        [(block * tokens // blocks, (block + 1) * tokens // blocks) for block in rank_blocks] for rank_blocks in owned
     ]
 
 
-def document_aligned_fragments(
-    offsets: tuple[int, ...], world_size: int
-) -> list[list[tuple[int, int]]]:
+def document_aligned_fragments(offsets: tuple[int, ...], world_size: int) -> list[list[tuple[int, int]]]:
     """Assign whole documents to ranks so no fragment ever splits one.
 
     Every document then runs from the zero state to its end on the rank that owns it, exactly as
@@ -162,23 +156,16 @@ class ContextParallelDeltaRuleAttention(DeltaRuleAttention):
         Routing covers every local token; recurrent and convolution entry states are
         constructed from the other ranks, not supplied by the caller.
         """
-        if (
-            hidden_states.ndim != 3
-            or hidden_states.shape[0] != 1
-            or hidden_states.shape[-1] != self.hidden_size
-        ):
+        if hidden_states.ndim != 3 or hidden_states.shape[0] != 1 or hidden_states.shape[-1] != self.hidden_size:
             raise ValueError(
-                f"hidden_states must have shape [1, T, {self.hidden_size}], "
-                f"got {tuple(hidden_states.shape)}"
+                f"hidden_states must have shape [1, T, {self.hidden_size}], got {tuple(hidden_states.shape)}"
             )
         if hidden_states.shape[1] == 0:
             raise ValueError("sequence length must be greater than zero")
         if self.backend != "fused":
             raise ValueError("packed context parallelism requires backend='fused'")
         if routing.tail_sources.shape[1] != self.qkv_conv1d.kernel_size[0] - 1:
-            raise ValueError(
-                "routing conv_history must match the model's convolution width minus one"
-            )
+            raise ValueError("routing conv_history must match the model's convolution width minus one")
         # Pass CP routing info straight to internal stages in delta rule training examples
         return self.run_stages(
             hidden_states,
@@ -249,9 +236,7 @@ class ContextParallelDeltaRuleAttention(DeltaRuleAttention):
 
 
 def main(
-    variant: Annotated[
-        VariantOption, typer.Option(help="Run the KDA or GDN recipe.")
-    ] = VariantOption.KDA,
+    variant: Annotated[VariantOption, typer.Option(help="Run the KDA or GDN recipe.")] = VariantOption.KDA,
     compute_dtype: Annotated[
         ComputeDTypeOption,
         typer.Option(help="Use float16 or bfloat16 projection and kernel inputs."),
@@ -261,30 +246,21 @@ def main(
         typer.Option(
             "--core-backend",
             "--kda-backend",
-            help="Local KDA/GDN chunk kernels: auto (warpdrive on SM100-family GPUs), fused, or "
-            "warpdrive.",
+            help="Local KDA/GDN chunk kernels: auto (warpdrive on SM100-family GPUs), fused, or warpdrive.",
         ),
     ] = CoreBackendOption.AUTO,
     fastmath: Annotated[
         bool,
-        typer.Option(
-            help="Permit approximate gating math (default); --no-fastmath requests non-fast math."
-        ),
+        typer.Option(help="Permit approximate gating math (default); --no-fastmath requests non-fast math."),
     ] = True,
-    batch_size: Annotated[
-        int, typer.Option(min=1, help="Number of packed logical sequences.")
-    ] = 4,
+    batch_size: Annotated[int, typer.Option(min=1, help="Number of packed logical sequences.")] = 4,
     tokens: Annotated[
         int,
         typer.Option(min=1, help="Longest packed sequence; lengths follow a Zipf distribution."),
     ] = 1024,
     hidden_size: Annotated[int, typer.Option(min=1, help="Transformer hidden size.")] = 7168,
-    num_heads: Annotated[
-        int, typer.Option("--num-heads", "--heads", min=1, help="Number of attention heads.")
-    ] = 96,
-    short_conv_kernel_size: Annotated[
-        int, typer.Option(min=1, help="Causal Q/K/V convolution width.")
-    ] = 4,
+    num_heads: Annotated[int, typer.Option("--num-heads", "--heads", min=1, help="Number of attention heads.")] = 96,
+    short_conv_kernel_size: Annotated[int, typer.Option(min=1, help="Causal Q/K/V convolution width.")] = 4,
     partition: Annotated[
         PartitionOption, typer.Option(help="How ranks own fragments of the global stream.")
     ] = PartitionOption.CONTIGUOUS,
@@ -295,24 +271,16 @@ def main(
     cuda_graph: Annotated[
         bool, typer.Option(help="Capture forward/backward and validate a changed-input replay.")
     ] = False,
-    validate: Annotated[
-        bool, typer.Option(help="Compare against the unsharded module on the whole stream.")
-    ] = True,
-    profile: Annotated[
-        bool, typer.Option(help="Export a merged trace of one steady-state step.")
-    ] = False,
+    validate: Annotated[bool, typer.Option(help="Compare against the unsharded module on the whole stream.")] = True,
+    profile: Annotated[bool, typer.Option(help="Export a merged trace of one steady-state step.")] = False,
     trace_format: Annotated[
         TraceFormatOption,
         typer.Option(help="Per-rank format; kineto writes gzipped JSON for annotate-roofline."),
     ] = TraceFormatOption.PERFETTO,
-    warmup_steps: Annotated[
-        int, typer.Option(min=0, help="Warmup steps before profiling or timing.")
-    ] = 5,
+    warmup_steps: Annotated[int, typer.Option(min=0, help="Warmup steps before profiling or timing.")] = 5,
     benchmark_steps: Annotated[
         int,
-        typer.Option(
-            min=0, help="Timed forward/backward steps; write a scaling report (0 disables)."
-        ),
+        typer.Option(min=0, help="Timed forward/backward steps; write a scaling report (0 disables)."),
     ] = 0,
 ) -> None:
     """Run the same packed module recipe across one Hopper-or-newer GPU per rank."""
@@ -400,12 +368,8 @@ def main(
             # Capture once; profiling below records replay, not graph construction.
             annotations = graph_annotations_available()
             if not annotations and dist.get_rank() == 0:
-                print(
-                    "Capturing without kernel labels: graph annotations need a supported PyTorch/driver."
-                )
-            with capture_training_graph(
-                make_model, model, batch, validate=True, annotations=annotations
-            ) as graph:
+                print("Capturing without kernel labels: graph annotations need a supported PyTorch/driver.")
+            with capture_training_graph(make_model, model, batch, validate=True, annotations=annotations) as graph:
                 if profile:
                     merged_path = record_distributed_profile(
                         graph.replay,
@@ -418,9 +382,7 @@ def main(
                     if merged_path is not None:
                         print(f"profile={merged_path}", flush=True)
         elif profile:
-            profile_eager_step(
-                model, batch, profile_path, device, warmup_steps, trace_format.trace_format
-            )
+            profile_eager_step(model, batch, profile_path, device, warmup_steps, trace_format.trace_format)
 
         status = "passed" if validate else "ran"
         print(

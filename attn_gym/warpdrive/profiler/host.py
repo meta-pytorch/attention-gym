@@ -113,9 +113,7 @@ def allocate_profile_buffer(
         num_units_count, unit_name = num_units, "Unit"
     slice_size = 1 + (1 if compact else 4) * max_events_per_unit
     return ProfileBuf(
-        tensor=torch.zeros(
-            num_units_count * slice_size, dtype=torch.int64, device=device or "cuda"
-        ),
+        tensor=torch.zeros(num_units_count * slice_size, dtype=torch.int64, device=device or "cuda"),
         max_events_per_unit=max_events_per_unit,
         num_units=num_units_count,
         unit_name=unit_name,
@@ -204,13 +202,9 @@ def check_counts(ranges: list[Range], num_units: int, expected_per_unit: int) ->
     counts = [0] * num_units
     for item in ranges:
         counts[item.cta[0]] += 1
-    mismatches = [
-        f"unit {unit}: {count}" for unit, count in enumerate(counts) if count != expected_per_unit
-    ]
+    mismatches = [f"unit {unit}: {count}" for unit, count in enumerate(counts) if count != expected_per_unit]
     if mismatches:
-        raise RuntimeError(
-            f"Expected {expected_per_unit} events per profiling unit; got {', '.join(mismatches)}"
-        )
+        raise RuntimeError(f"Expected {expected_per_unit} events per profiling unit; got {', '.join(mismatches)}")
 
 
 @dataclass

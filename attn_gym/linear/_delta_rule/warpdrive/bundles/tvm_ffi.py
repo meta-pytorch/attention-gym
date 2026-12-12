@@ -36,9 +36,7 @@ def make_dynamic_signature_tensor(
     if dtype is None:
         return None
     sym_int = cute.sym_int64 if use_int64_offsets else cute.sym_int
-    return make_fake_strided_tensor(
-        dtype, tuple(sym_int() for _ in range(rank)), assumed_align=assumed_align
-    )
+    return make_fake_strided_tensor(dtype, tuple(sym_int() for _ in range(rank)), assumed_align=assumed_align)
 
 
 def work_items_signature(rows: Any):
@@ -52,9 +50,5 @@ def make_counter_signature(entries: Any = 1):
 
 def make_paged_route_signatures(sequences: Any, *, has_initial_state: bool):
     """Create the shared route and optional seed-mask signatures."""
-    mask = (
-        make_fake_compact_tensor(cutlass.Uint8, (sequences,), assumed_align=1)
-        if has_initial_state
-        else None
-    )
+    mask = make_fake_compact_tensor(cutlass.Uint8, (sequences,), assumed_align=1) if has_initial_state else None
     return make_counter_signature(sequences), mask

@@ -460,9 +460,7 @@ class SpanToy(Toy):
     [(1, "loop", "handle"), (2, "loop", "span"), (2, "after", "handle"), (1, "after", "span")],
 )
 @pytest.mark.parametrize("late", ["producer", "consumer"])
-def test_span_waits_in_the_first_iteration_and_signals_in_the_last(
-    requires_blackwell, stages, close, consumer, late
-):
+def test_span_waits_in_the_first_iteration_and_signals_in_the_last(requires_blackwell, stages, close, consumer, late):
     n = 7  # an odd count: every stage is reused on both parities
     op = SpanToy(stages, close, consumer, late)
     fn = compile_toy(op, op.label)

@@ -8,9 +8,7 @@ from attn_gym.testing.indexer import assert_paged_indexer_selection, make_paged_
 
 
 @pytest.mark.parametrize("persist", [True, False])
-def test_paged_cute_cross_compiles_for_query_device(
-    requires_blackwell, monkeypatch, tmp_path, persist
-):
+def test_paged_cute_cross_compiles_for_query_device(requires_blackwell, monkeypatch, tmp_path, persist):
     pytest.importorskip("cutlass")
     from cutlass.cutlass_dsl import CuTeDSL
 
@@ -49,14 +47,10 @@ def test_paged_cute_cross_compiles_for_query_device(
 
 
 @pytest.mark.parametrize("backend", [None, "cute"])
-def test_paged_generic_target_keeps_scoring_across_capacity_threshold(
-    requires_blackwell, monkeypatch, backend
-):
+def test_paged_generic_target_keeps_scoring_across_capacity_threshold(requires_blackwell, monkeypatch, backend):
     pytest.importorskip("cutlass.cute")
     monkeypatch.setenv("CUTE_DSL_ARCH", "sm_100")
-    query, keys, weights, table, offsets, lengths = make_paged_indexer_test_inputs(
-        (1,), (8,), compress_ratio=1
-    )
+    query, keys, weights, table, offsets, lengths = make_paged_indexer_test_inputs((1,), (8,), compress_ratio=1)
     query.fill_(1)
     weights.fill_(1)
     keys.zero_()

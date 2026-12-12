@@ -45,8 +45,7 @@ def _normalize_abi_rows(tensor: torch.Tensor) -> torch.Tensor:
     # An unchanged tensor already passed the row-layout check in normalize_tma_rows.
     if normalized is not tensor and not tensor_supports_tma_rows(normalized):
         raise ValueError(
-            "the private chunk_kda ABI requires QKV to have contiguous heads and "
-            "16-byte-aligned token rows"
+            "the private chunk_kda ABI requires QKV to have contiguous heads and 16-byte-aligned token rows"
         )
     return normalized
 
@@ -413,9 +412,7 @@ def _chunk_kda_fwd_ragged_paged_cuda(
     # The pool check sizes heads from V; chunk KDA has no grouped heads, so Q must agree.
     if v.shape[2] != q.shape[2]:
         raise ValueError("the private chunk_kda ABI requires matching q and v head counts")
-    paged_state = validate_paged_state(
-        q, v, state_cache, cu_seqlens, state_indices, has_initial_state
-    )
+    paged_state = validate_paged_state(q, v, state_cache, cu_seqlens, state_indices, has_initial_state)
     metadata = RaggedChunkMetadata.from_offsets(cu_seqlens, chunk_offsets, q.shape[1], _CHUNK_SIZE)
     request = ScheduleRequest(schedule)
     # Reject the output grid before the recurrence advances the caller's state pool.
@@ -433,9 +430,7 @@ def _chunk_kda_fwd_ragged_paged_cuda(
         autotune=autotune,
         schedule=request,
         fastmath=True,
-        state_checkpoints=state_checkpoints_from_op_args(
-            checkpoint_states, checkpoint_positions, checkpoint_slots
-        ),
+        state_checkpoints=state_checkpoints_from_op_args(checkpoint_states, checkpoint_positions, checkpoint_slots),
     )
     return output
 
@@ -454,15 +449,11 @@ def _prepare_chunk_kda_backward(
 ):
     """Normalize one backward invocation and reconstruct its optional metadata."""
     if (cu_seqlens is None) != (chunk_offsets is None):
-        raise ValueError(
-            "cu_seqlens and chunk_offsets must either both be present or both be absent"
-        )
+        raise ValueError("cu_seqlens and chunk_offsets must either both be present or both be absent")
     metadata = None
     if cu_seqlens is not None:
         assert chunk_offsets is not None
-        metadata = RaggedChunkMetadata.from_offsets(
-            cu_seqlens, chunk_offsets, q.shape[1], _CHUNK_SIZE
-        )
+        metadata = RaggedChunkMetadata.from_offsets(cu_seqlens, chunk_offsets, q.shape[1], _CHUNK_SIZE)
     q, k, v = _prepare_private_abi(q, k, v, cumulative_gate, beta, initial_state)
     d_output = v.new_zeros(v.shape) if d_output is None else d_output.contiguous()
     if d_final_state is not None:
@@ -565,9 +556,7 @@ def _prepare_chunk_kda_bwd(
 ) -> ChunkKDABwdPrepared:
     """Resolve intra factors and recompute local state before CP communication."""
     if Aqk is None:
-        Aqk, Akk = chunk_kda_fwd_factors(
-            q, k, g, beta, scale, metadata, chunk_size=chunk_size, fastmath=fastmath
-        )
+        Aqk, Akk = chunk_kda_fwd_factors(q, k, g, beta, scale, metadata, chunk_size=chunk_size, fastmath=fastmath)
     assert Akk is not None
     with profiler_range("kda/triton/backward_recompute_w_u"):
         w, u, qg, kg = recompute_w_u_fwd_triton(

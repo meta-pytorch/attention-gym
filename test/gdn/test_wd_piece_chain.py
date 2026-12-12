@@ -104,16 +104,12 @@ def chain_buffers(seqs, pieces, heads):
         "main_count": words(layout.main_count, 1),
         "summary_count": words(layout.summary_count, 1),
         "work_items": torch.full((items, FIELDS), SENTINEL, dtype=torch.int32, device="cuda"),
-        "work_items_summary": torch.full(
-            (layout.item_rows, FIELDS), SENTINEL, dtype=torch.int32, device="cuda"
-        ),
+        "work_items_summary": torch.full((layout.item_rows, FIELDS), SENTINEL, dtype=torch.int32, device="cuda"),
         "scheduler": torch.full((6,), SENTINEL, dtype=torch.int32, device="cuda"),
     }
 
 
-def run_chain(
-    lens, pieces, heads, b_t, rows_b_t=0, *, summary=True, use_int64_offsets=False, checked=False
-):
+def run_chain(lens, pieces, heads, b_t, rows_b_t=0, *, summary=True, use_int64_offsets=False, checked=False):
     cu = cu_of(lens)
     table, buf = chain_buffers(len(lens), pieces, heads)
     if not summary:
@@ -250,9 +246,7 @@ def state_case(lens, pieces, heads, dim_v, dim_k, seed_dtype, routed, seed=0):
     h = torch.randn(slots, heads, dim_v, dim_k, device="cuda", generator=gen)
     # Transitions near a contraction keep the chained states bounded.
     eye = torch.eye(dim_k, device="cuda")
-    m = 0.7 * eye + 0.3 * torch.randn(slots, heads, dim_k, dim_k, device="cuda", generator=gen) / (
-        dim_k**0.5
-    )
+    m = 0.7 * eye + 0.3 * torch.randn(slots, heads, dim_k, dim_k, device="cuda", generator=gen) / (dim_k**0.5)
     seed_state = indices = None
     if seed_dtype is not None:
         rows = len(lens) + 2 if routed else len(lens)
@@ -287,9 +281,7 @@ def state_chain_reference(main_rows, h, m, seed_state, indices, transpose):
 
 def run_state_chain(main_rows, h, m, seed_state, indices, transpose, rows=None):
     x = torch.full_like(h, float("nan"))
-    pc().state_chain(
-        h, m, x, main_rows, seed=seed_state, seed_indices=indices, transpose=transpose, rows=rows
-    )
+    pc().state_chain(h, m, x, main_rows, seed=seed_state, seed_indices=indices, transpose=transpose, rows=rows)
     return x
 
 
@@ -311,12 +303,8 @@ STATE_CASES = [
     ("seed_dtype", "routed"),
     [(None, False), (torch.float32, False), (torch.bfloat16, True)],
 )
-def test_state_chain_matches_fp64(
-    lens, pieces, heads, dim_v, dim_k, transpose, seed_dtype, routed
-):
-    main_rows, h, m, seed_state, indices = state_case(
-        lens, pieces, heads, dim_v, dim_k, seed_dtype, routed
-    )
+def test_state_chain_matches_fp64(lens, pieces, heads, dim_v, dim_k, transpose, seed_dtype, routed):
+    main_rows, h, m, seed_state, indices = state_case(lens, pieces, heads, dim_v, dim_k, seed_dtype, routed)
     ref = state_chain_reference(main_rows, h, m, seed_state, indices, transpose)
     filled = ~torch.isnan(ref[:, 0, 0, 0])
     for rows in {r for r in (dim_v // 16, dim_v // 8) if r >= pc().CHAIN_WARPS}:
@@ -334,9 +322,7 @@ def test_state_chain_matches_fp64(
 def test_paired_state_chains_match_fp64(lens, pieces, heads, dim_v, dim_k, seed_dtype, routed):
     """One launch running the forward chain of ``h`` and the transposed chain of ``g`` over the
     same ``m`` (the backward's pair) matches both references, on both row-block widths."""
-    main_rows, h, m, seed_state, indices = state_case(
-        lens, pieces, heads, dim_v, dim_k, seed_dtype, routed
-    )
+    main_rows, h, m, seed_state, indices = state_case(lens, pieces, heads, dim_v, dim_k, seed_dtype, routed)
     _, g, _, dseed, _ = state_case(lens, pieces, heads, dim_v, dim_k, seed_dtype, routed, seed=1)
     ref = state_chain_reference(main_rows, h, m, seed_state, indices, False)
     ref_t = state_chain_reference(main_rows, g, m, dseed, indices, True)
@@ -354,9 +340,7 @@ def test_paired_state_chains_match_fp64(lens, pieces, heads, dim_v, dim_k, seed_
             reverse=(g, dx, dseed),
         )
         for out, expected in ((x, ref), (dx, ref_t)):
-            torch.testing.assert_close(
-                out[filled].double(), expected[filled], atol=1e-4, rtol=1e-4
-            )
+            torch.testing.assert_close(out[filled].double(), expected[filled], atol=1e-4, rtol=1e-4)
             assert relative_rms_error(out[filled], expected[filled]) < STATE_CHAIN_RMS_BUDGET
             assert torch.isnan(out[~filled]).all()
 
@@ -367,9 +351,7 @@ def test_state_chain_reads_a_padded_bf16_seed(paired):
     by four elements) but which starts odd rows 8 bytes off a 16-byte boundary, give bitwise the
     result of compact seeds on the tensor-core walk at K = 128 (8-column row segments)."""
     lens, pieces, heads, dim_v, dim_k = [4096, 4096], 6, 2, 128, 128
-    main_rows, h, m, seed_state, indices = state_case(
-        lens, pieces, heads, dim_v, dim_k, torch.bfloat16, True
-    )
+    main_rows, h, m, seed_state, indices = state_case(lens, pieces, heads, dim_v, dim_k, torch.bfloat16, True)
     _, g, _, dseed, _ = state_case(lens, pieces, heads, dim_v, dim_k, torch.bfloat16, True, seed=1)
 
     def padded(state):
@@ -427,9 +409,7 @@ def test_state_chain_final_matches_fp64(lens, pieces, heads, dim_v, dim_k, trans
     (``H`` with only the bias rows of a ``[bias; transition]`` state) seeds ``[0; I]`` itself
     and adds no bias to the transition rows; chained alone from the bias boundary, the
     transition rows of ``final`` and ``X`` keep the full map's bits."""
-    main_rows, h, m, seed_state, _ = state_case(
-        lens, pieces, heads, dim_v, dim_k, torch.float32, False
-    )
+    main_rows, h, m, seed_state, _ = state_case(lens, pieces, heads, dim_v, dim_k, torch.float32, False)
     if maps:
         rows = dim_v + dim_k
         identity = torch.zeros(len(lens), heads, rows, dim_k, device="cuda")
@@ -447,9 +427,7 @@ def test_state_chain_final_matches_fp64(lens, pieces, heads, dim_v, dim_k, trans
     for walk_rows in (None, *(r for r in (8, 16, 32) if dim_v % r == 0 and dim_k % r == 0)):
         x = torch.full_like(ref, float("nan"), dtype=torch.float32)
         final = torch.full_like(ref_final, float("nan"), dtype=torch.float32)
-        pc().state_chain(
-            h, m, x, main_rows, seed=seed_state, transpose=transpose, rows=walk_rows, final=final
-        )
+        pc().state_chain(h, m, x, main_rows, seed=seed_state, transpose=transpose, rows=walk_rows, final=final)
         torch.testing.assert_close(x[filled].double(), ref[filled], atol=1e-4, rtol=1e-4)
         torch.testing.assert_close(final.double(), ref_final, atol=1e-4, rtol=1e-4)
         # Without X the chain stores only the final state, bit for bit the same.

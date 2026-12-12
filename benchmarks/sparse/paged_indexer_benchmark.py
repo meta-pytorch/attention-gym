@@ -37,9 +37,7 @@ def dense_selection(args, topk, candidates):
 
 
 def main(
-    batch: Annotated[
-        list[int] | None, typer.Option(min=1, help="Requests; repeat to sweep.")
-    ] = None,
+    batch: Annotated[list[int] | None, typer.Option(min=1, help="Requests; repeat to sweep.")] = None,
     candidates: Annotated[
         list[int] | None, typer.Option(min=1, help="Live candidates per request; repeat to sweep.")
     ] = None,
@@ -58,9 +56,7 @@ def main(
     backend: Literal["auto", "cute", "triton"] = "auto",
     dtype: Literal["bfloat16", "float16"] = "bfloat16",
     deterministic: bool = False,
-    reference: Annotated[
-        bool, typer.Option(help="Also time a dense gather + PyTorch Top-K.")
-    ] = False,
+    reference: Annotated[bool, typer.Option(help="Also time a dense gather + PyTorch Top-K.")] = False,
     rep: Annotated[int, typer.Option(min=1)] = 100,
     warmup: Annotated[int, typer.Option(min=1)] = 25,
     profile_rep: Annotated[
@@ -68,9 +64,7 @@ def main(
     ] = 0,
     trace_dir: Annotated[
         Path | None,
-        typer.Option(
-            help="Save the kernel profile as a Perfetto trace per shape instead of printing it."
-        ),
+        typer.Option(help="Save the kernel profile as a Perfetto trace per shape instead of printing it."),
     ] = None,
     seed: int = 77,
 ) -> None:
@@ -84,20 +78,14 @@ def main(
     batches = batch or [1, 16, 64]
     pools = candidates or [1024, 8192, 32768]
     if any(n % page_size or n > 2**22 for n in pools):
-        raise typer.BadParameter(
-            "use whole pages, up to 2**22 candidates", param_hint="--candidates"
-        )
+        raise typer.BadParameter("use whole pages, up to 2**22 candidates", param_hint="--candidates")
     if capacity is not None and (capacity < max(pools) or capacity % page_size):
-        raise typer.BadParameter(
-            "reserve whole pages covering the largest pool", param_hint="--capacity"
-        )
+        raise typer.BadParameter("reserve whole pages covering the largest pool", param_hint="--capacity")
     if trace_dir:
         trace_dir.mkdir(parents=True, exist_ok=True)
 
     torch.use_deterministic_algorithms(deterministic)
-    print(
-        f"{torch.cuda.get_device_name()} | {dtype} | H={heads} D={head_dim} K={topk} | warm graph replay"
-    )
+    print(f"{torch.cuda.get_device_name()} | {dtype} | H={heads} D={head_dim} K={topk} | warm graph replay")
     print("batch candidates capacity route median_us")
     for b, live in product(batches, pools):
         args = list(
@@ -113,9 +101,7 @@ def main(
         )
         reserved = capacity or live
         if reserved > live:
-            args[3] = torch.nn.functional.pad(
-                args[3], (0, (reserved - live) // page_size), value=-1
-            )
+            args[3] = torch.nn.functional.pad(args[3], (0, (reserved - live) // page_size), value=-1)
         fused = partial(
             paged_lightning_indexer,
             *args,
@@ -135,15 +121,9 @@ def main(
             stats = benchmark_cuda_graph_stats(graph, num_iters=rep, warmup_iters=warmup)
             print(f"{b:5} {live:10} {reserved:8} {name:12} {stats.median_us:9.3f}", flush=True)
             if run is fused and (profile_rep or trace_dir):
-                trace = (
-                    trace_dir / f"{backend}-b{b}-s{live}-c{reserved}.pftrace"
-                    if trace_dir
-                    else None
-                )
+                trace = trace_dir / f"{backend}-b{b}-s{live}-c{reserved}.pftrace" if trace_dir else None
                 profile_function(
-                    ProfileConfig(
-                        file_path=str(trace) if trace else None, iters=profile_rep or 1, sync=True
-                    ),
+                    ProfileConfig(file_path=str(trace) if trace else None, iters=profile_rep or 1, sync=True),
                     graph.replay,
                 )
 

@@ -51,9 +51,7 @@ def make_step(family: str, inputs, backend: str, training: bool) -> Callable[[],
 
     def step():
         with torch.set_grad_enabled(training):
-            output, final_state = op(
-                *inputs, output_final_state=states, kernel_options=BACKENDS[backend]
-            )
+            output, final_state = op(*inputs, output_final_state=states, kernel_options=BACKENDS[backend])
             if not training:
                 return output, final_state
             outputs = (output, final_state) if states else (output,)
@@ -144,8 +142,7 @@ def main() -> None:
         if backend != "fused":
             continue
         fused, auto = (
-            statistics.median(times[family, (batch, tokens, heads), states, phase, name])
-            for name in BACKENDS
+            statistics.median(times[family, (batch, tokens, heads), states, phase, name]) for name in BACKENDS
         )
         print(
             f"| {family.upper()} | {batch} × {tokens}, {heads} | {'yes' if states else 'no'} "

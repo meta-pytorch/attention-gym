@@ -20,9 +20,7 @@ from attn_gym.linear.kda.naive import naive_recurrent_kda
 from attn_gym.linear.kda.ops import recurrent_decode_op
 from attn_gym.testing import strided_state_pool
 
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="recurrent_kda_decode requires CUDA"
-)
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="recurrent_kda_decode requires CUDA")
 
 
 def _decode_inputs(
@@ -45,9 +43,7 @@ def _decode_inputs(
     A_log = 0.1 * torch.randn(heads, device="cuda", dtype=torch.float32)
     dt_bias = 0.1 * torch.randn(heads, key_dim, device="cuda", dtype=torch.float32)
     num_slots = max(7, batch + 1)
-    storage, state_cache = strided_state_pool(
-        num_slots, heads, key_dim, value_dim, dtype=state_dtype
-    )
+    storage, state_cache = strided_state_pool(num_slots, heads, key_dim, value_dim, dtype=state_dtype)
     slots = (5, 1, 3)[:batch] if batch <= 3 else range(1, batch + 1)
     state_indices = torch.tensor(slots, device="cuda", dtype=torch.int32)
     return (
@@ -76,9 +72,7 @@ def _reference_decode(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     batch = packed_qkv.shape[0]
     heads, value_dim, key_dim = state_cache.shape[1:]
-    q_flat, k_flat, v_flat = packed_qkv.split(
-        (heads * key_dim, heads * key_dim, heads * value_dim), dim=1
-    )
+    q_flat, k_flat, v_flat = packed_qkv.split((heads * key_dim, heads * key_dim, heads * value_dim), dim=1)
     q = q_flat.view(batch, heads, key_dim).unsqueeze(1).float()
     k = k_flat.view(batch, heads, key_dim).unsqueeze(1).float()
     v = v_flat.view(batch, heads, value_dim).unsqueeze(1)
@@ -210,17 +204,13 @@ def capped_kda_inputs():
         (10, 3),
     ):
         pytest.skip("KDA register cap requires CUDA SM10.0 or SM10.3")
-    return _decode_inputs(
-        batch=48, heads=32, key_dim=128, value_dim=128, state_dtype=torch.bfloat16
-    )
+    return _decode_inputs(batch=48, heads=32, key_dim=128, value_dim=128, state_dtype=torch.bfloat16)
 
 
 def test_blackwell_kda_reuses_kernels_across_batches(capped_kda_inputs, triton_compiles):
     qkv, gate, beta, a, bias, _, pool, slots = capped_kda_inputs
     for batch in (1, 2, 4, 5, 32, 33, 48):
-        recurrent_kda_decode(
-            qkv[:batch], gate[:, :batch], beta[:, :batch], a, bias, pool, slots[:batch]
-        )
+        recurrent_kda_decode(qkv[:batch], gate[:, :batch], beta[:, :batch], a, bias, pool, slots[:batch])
     torch.compile(recurrent_kda_decode, fullgraph=True)(qkv, gate, beta, a, bias, pool, slots)
     assert triton_compiles["_recurrent_delta_rule_decode_kernel"] == 4
 
@@ -299,9 +289,7 @@ def test_decode_launcher_grouped_vector_gate_matches_expanded():
         return output, pool
 
     grouped_output, grouped_pool = run(q, k)
-    expanded_output, expanded_pool = run(
-        q.repeat_interleave(groups, dim=1), k.repeat_interleave(groups, dim=1)
-    )
+    expanded_output, expanded_pool = run(q.repeat_interleave(groups, dim=1), k.repeat_interleave(groups, dim=1))
 
     torch.testing.assert_close(grouped_output, expanded_output, rtol=0, atol=0)
     torch.testing.assert_close(grouped_pool, expanded_pool, rtol=0, atol=0)
@@ -379,9 +367,7 @@ def test_recurrent_decode_padding_slots_are_ignored():
     packed_qkv, raw_gate, raw_beta, A_log, dt_bias, _, state_cache, state_indices = inputs
     before = state_cache.clone()
 
-    output = recurrent_kda_decode(
-        packed_qkv, raw_gate, raw_beta, A_log, dt_bias, state_cache, state_indices
-    )
+    output = recurrent_kda_decode(packed_qkv, raw_gate, raw_beta, A_log, dt_bias, state_cache, state_indices)
 
     torch.testing.assert_close(output[:, 1:], torch.zeros_like(output[:, 1:]), rtol=0, atol=0)
     torch.testing.assert_close(state_cache[0], before[0], rtol=0, atol=0)
@@ -391,13 +377,9 @@ def test_recurrent_decode_key_dim_boundary():
     inputs = _decode_inputs(batch=1, heads=1, key_dim=256, value_dim=16, dtype=torch.float32)
     packed_qkv, raw_gate, raw_beta, A_log, dt_bias, _, state_cache, state_indices = inputs
     before = state_cache.clone()
-    expected, expected_cache = _reference_decode(
-        packed_qkv, raw_gate, raw_beta, A_log, dt_bias, before, state_indices
-    )
+    expected, expected_cache = _reference_decode(packed_qkv, raw_gate, raw_beta, A_log, dt_bias, before, state_indices)
 
-    output = recurrent_kda_decode(
-        packed_qkv, raw_gate, raw_beta, A_log, dt_bias, state_cache, state_indices
-    )
+    output = recurrent_kda_decode(packed_qkv, raw_gate, raw_beta, A_log, dt_bias, state_cache, state_indices)
     torch.testing.assert_close(output, expected, rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(state_cache, expected_cache, rtol=1e-5, atol=1e-5)
 
@@ -518,9 +500,7 @@ def test_recurrent_decode_rejects_gradient_tracking():
     inputs = list(_decode_inputs(batch=1, heads=1, key_dim=16, value_dim=8))
     inputs[0] = inputs[0].requires_grad_()
     with pytest.raises(RuntimeError, match="inference-only"):
-        recurrent_kda_decode(
-            inputs[0], inputs[1], inputs[2], inputs[3], inputs[4], inputs[6], inputs[7]
-        )
+        recurrent_kda_decode(inputs[0], inputs[1], inputs[2], inputs[3], inputs[4], inputs[6], inputs[7])
 
 
 @pytest.mark.parametrize("compiled", [False, True])
@@ -528,9 +508,7 @@ def test_recurrent_decode_rejects_aliasing_out(compiled: bool):
     inputs = _decode_inputs(batch=2, heads=2, key_dim=16, value_dim=8, dtype=torch.float32)
     packed_qkv, raw_gate, raw_beta, A_log, dt_bias, _, state_cache, state_indices = inputs
     out = packed_qkv.flatten()[: 2 * 2 * 8].view(1, 2, 2, 8)
-    function = (
-        torch.compile(recurrent_kda_decode, fullgraph=True) if compiled else recurrent_kda_decode
-    )
+    function = torch.compile(recurrent_kda_decode, fullgraph=True) if compiled else recurrent_kda_decode
 
     with pytest.raises(ValueError, match="out must not alias"):
         function(
@@ -614,9 +592,7 @@ def test_recurrent_decode_custom_op_registration(state_dtype: torch.dtype):
 
 @pytest.mark.parametrize(("gate_transform", "use_out"), [("bounded", False), ("softplus", True)])
 @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
-def test_recurrent_decode_fullgraph_compile(
-    gate_transform: str, use_out: bool, state_dtype: torch.dtype
-):
+def test_recurrent_decode_fullgraph_compile(gate_transform: str, use_out: bool, state_dtype: torch.dtype):
     inputs = _decode_inputs(batch=1, heads=1, key_dim=16, value_dim=8, state_dtype=state_dtype)
     packed_qkv, raw_gate, raw_beta, A_log, dt_bias, _, eager_cache, state_indices = inputs
     lower_bound = 0.0 if gate_transform == "bounded" else float("nan")
@@ -715,9 +691,7 @@ def test_recurrent_decode_cuda_graph_replay(state_dtype: torch.dtype):
     inputs = _decode_inputs(batch=3, seed=4, state_dtype=state_dtype)
     packed_qkv, raw_gate, raw_beta, A_log, dt_bias, storage, state_cache, state_indices = inputs
     out = packed_qkv.new_empty(1, 3, state_cache.shape[1], state_cache.shape[2])
-    recurrent_kda_decode(
-        packed_qkv, raw_gate, raw_beta, A_log, dt_bias, state_cache, state_indices, out=out
-    )
+    recurrent_kda_decode(packed_qkv, raw_gate, raw_beta, A_log, dt_bias, state_cache, state_indices, out=out)
     torch.cuda.synchronize()
 
     graph = torch.cuda.CUDAGraph()

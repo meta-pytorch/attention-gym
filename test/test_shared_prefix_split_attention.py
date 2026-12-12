@@ -31,9 +31,7 @@ def test_split_prefix_response_attention_matches_duplicated_causal_cuda():
     response_k = k[:, :, response_slice, :]
     response_v = v[:, :, response_slice, :]
 
-    prefix_out, _ = _flex_with_lse(
-        prefix_q, prefix_k, prefix_v, _causal_block_mask(prefix_q.shape[-2], device)
-    )
+    prefix_out, _ = _flex_with_lse(prefix_q, prefix_k, prefix_v, _causal_block_mask(prefix_q.shape[-2], device))
     response_prefix_out, response_prefix_aux = _flex_with_lse(response_q, prefix_k, prefix_v)
     response_self_out, response_self_aux = _flex_with_lse(
         response_q, response_k, response_v, _causal_block_mask(response_q.shape[-2], device)

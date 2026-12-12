@@ -75,9 +75,7 @@ def _resolve_decode_gate_transform(gate_transform: str) -> bool:
         return _DECODE_GATE_TRANSFORMS[gate_transform]
     except KeyError:
         supported = ", ".join(sorted(_DECODE_GATE_TRANSFORMS))
-        raise ValueError(
-            f"gate_transform must be one of {{{supported}}}, got {gate_transform!r}"
-        ) from None
+        raise ValueError(f"gate_transform must be one of {{{supported}}}, got {gate_transform!r}") from None
 
 
 def chunk_kda(
@@ -199,9 +197,7 @@ def chunk_kda(
         )
 
     options = resolve_kernel_options(kernel_options)
-    resolve_intra_chunk_dtypes(
-        options.intra_chunk_dtypes, kernel_dtype(q, k, v), op_name="chunk_kda"
-    )
+    resolve_intra_chunk_dtypes(options.intra_chunk_dtypes, kernel_dtype(q, k, v), op_name="chunk_kda")
     return reference_delta_rule(
         partial(naive_chunk_kda, chunk_size=_CHUNK_SIZE),
         q,
@@ -534,9 +530,7 @@ def recurrent_kda(
     separate launches, and speculative-decoding rollback is unsupported.
     """
     selected_impl = resolve_impl(impl)
-    options = validate_kernel_options(
-        kernel_options, RECURRENT_OPTION_SPEC, op_name="recurrent_kda"
-    )
+    options = validate_kernel_options(kernel_options, RECURRENT_OPTION_SPEC, op_name="recurrent_kda")
     # A paged pool's leading dimension is the slot count, not the sequence count, so the
     # shared per-sequence state check does not apply; the pool is checked below instead.
     validate_kda_inputs(
@@ -663,21 +657,12 @@ def recurrent_kda_decode(
     )
     expected_channels = heads * (2 * key_dim + value_dim)
     if packed_qkv.shape[1] != expected_channels:
-        raise ValueError(
-            f"packed_qkv must have shape ({batch}, {expected_channels}), "
-            f"got {tuple(packed_qkv.shape)}"
-        )
+        raise ValueError(f"packed_qkv must have shape ({batch}, {expected_channels}), got {tuple(packed_qkv.shape)}")
     if raw_gate.shape != (1, batch, heads, key_dim) or raw_gate.stride()[2:] != (key_dim, 1):
-        raise ValueError(
-            f"raw_gate must have shape {(1, batch, heads, key_dim)} and dense [H, K] rows"
-        )
+        raise ValueError(f"raw_gate must have shape {(1, batch, heads, key_dim)} and dense [H, K] rows")
     if raw_beta.shape != (1, batch, heads) or raw_beta.stride(2) != 1:
         raise ValueError(f"raw_beta must have shape {(1, batch, heads)} with contiguous heads")
-    if (
-        dt_bias.shape != (heads, key_dim)
-        or dt_bias.dtype != torch.float32
-        or not dt_bias.is_contiguous()
-    ):
+    if dt_bias.shape != (heads, key_dim) or dt_bias.dtype != torch.float32 or not dt_bias.is_contiguous():
         raise ValueError(f"dt_bias must be contiguous float32 with shape ({heads}, {key_dim})")
 
     use_lower_bound = _resolve_decode_gate_transform(gate_transform)

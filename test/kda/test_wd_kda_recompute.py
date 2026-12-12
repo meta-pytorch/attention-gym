@@ -73,9 +73,7 @@ def _run(k, v, gate, beta, cu, state, items):
     ckpt = torch.empty(rows, heads, d_v, d_k, dtype=k.dtype, device="cuda")
     ckpt.view(torch.int16).fill_(POISON)
     n_items = torch.tensor([items.shape[0]], dtype=torch.int32, device="cuda")
-    kda_recompute.kda_recompute(
-        k, v, gate, beta, items, n_items, ckpt, initial_state=state, intra_chunk_dtypes="tf32"
-    )
+    kda_recompute.kda_recompute(k, v, gate, beta, items, n_items, ckpt, initial_state=state, intra_chunk_dtypes="tf32")
     return ckpt
 
 
@@ -148,13 +146,9 @@ def _check(ckpt, ref, cu, dtype, written=None):
         "ring-wrap",
     ],
 )
-def test_kda_recompute_matches_reference(
-    lens, heads, key_heads, d, dtype, gate_dtype, state_dtype
-):
+def test_kda_recompute_matches_reference(lens, heads, key_heads, d, dtype, gate_dtype, state_dtype):
     d_k, d_v = d if isinstance(d, tuple) else (d, d)
-    k, v, gate, beta, cu, state = _inputs(
-        lens, heads, key_heads, d_k, d_v, dtype, gate_dtype, state_dtype
-    )
+    k, v, gate, beta, cu, state = _inputs(lens, heads, key_heads, d_k, d_v, dtype, gate_dtype, state_dtype)
     ckpt = _run(k, v, gate, beta, cu, state, _table(lens, heads, cu))
     _check(ckpt, _reference(k, v, gate.float(), beta, lens, heads, state), cu, dtype)
 
@@ -206,9 +200,7 @@ def test_kda_recompute_reuses_one_compile_across_runtime_shapes():
     shapes = [((100,), 2, 1), ((64, 64, 1), 6, 3), ((5000, 1, 17), 16, 16), ((16,) * 20, 1, 1)]
     kda_recompute.compile_kda_recompute.cache_clear()
     for lens, heads, key_heads in shapes:
-        k, v, gate, beta, cu, _ = _inputs(
-            lens, heads, key_heads, 128, 128, torch.bfloat16, torch.float32, None
-        )
+        k, v, gate, beta, cu, _ = _inputs(lens, heads, key_heads, 128, 128, torch.bfloat16, torch.float32, None)
         _run(k, v, gate, beta, cu, None, _table(lens, heads, cu))
     info = kda_recompute.compile_kda_recompute.cache_info()
     assert info.currsize == 1, info
@@ -221,9 +213,7 @@ def test_recompute_model_range_gates(dtype: torch.dtype, gate_value: float) -> N
     """Uniform model-range gates: fp16 forms KK from tf32 decay operands, whose 16-token
     exponent range (2^121 at -5.25) an fp16 operand cannot hold."""
     lens = [70, 33]
-    k, v, gate, beta, cu, state = _inputs(
-        lens, 2, 2, 128, 128, dtype, torch.float32, torch.float32
-    )
+    k, v, gate, beta, cu, state = _inputs(lens, 2, 2, 128, 128, dtype, torch.float32, torch.float32)
     gate = torch.full_like(gate, gate_value)
     ckpt = _run(k, v, gate, beta, cu, state, _table(lens, 2, cu))
     _check(ckpt, _reference(k, v, gate, beta, lens, 2, state), cu, dtype)

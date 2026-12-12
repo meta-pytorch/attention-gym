@@ -69,9 +69,7 @@ def _check_ranked_scores(
 @pytest.mark.filterwarnings("error:cutlass\\.utils\\..*deprecated:DeprecationWarning")
 def test_cute_matches_eager(batch, queries, heads, head_dim, topk, causal):
     """Cute backend index set matches eager, up to boundary ties."""
-    inputs = make_indexer_test_inputs(
-        queries, heads, head_dim, torch.bfloat16, batch=batch, seed=2026
-    )
+    inputs = make_indexer_test_inputs(queries, heads, head_dim, torch.bfloat16, batch=batch, seed=2026)
     _check_ranked_scores(inputs, topk, causal, torch.float32, 5.0e-4)
 
 
@@ -222,9 +220,7 @@ def test_cute_artifact_reused_across_batch_and_tokens(monkeypatch, tmp_path):
         compiler.cache_clear()
     try:
         for batch, tokens in ((2, 65), (3, 65), (3, 129), (1, 257)):
-            q, k, w = make_indexer_test_inputs(
-                tokens, 64, 128, torch.bfloat16, batch=batch, seed=2026
-            )
+            q, k, w = make_indexer_test_inputs(tokens, 64, 128, torch.bfloat16, batch=batch, seed=2026)
             if batch == 3:
                 q = q.transpose(1, 2).contiguous().transpose(1, 2)
                 k = k.transpose(0, 1).contiguous().transpose(0, 1)
@@ -297,9 +293,7 @@ def test_cute_score_compiles_once_across_shapes(heads, dim, packed):
         impl._compile_scores.cache_clear()
 
 
-@pytest.mark.parametrize(
-    "heads,dim,packed", [(64, 128, False), (32, 128, True), (66, 96, False), (130, 96, True)]
-)
+@pytest.mark.parametrize("heads,dim,packed", [(64, 128, False), (32, 128, True), (66, 96, False), (130, 96, True)])
 def test_cute_score_kernels_verify_tma(monkeypatch, heads, dim, packed):
     """Tracing verifies every TMA ring's copies against its armed bytes and completion scope."""
     from attn_gym.sparse.indexer.impl import cute as impl
@@ -340,9 +334,7 @@ def test_cute_generic_scores_match_zero_padded_head_tile(heads, causal):
     k[0, 7, 3], k[1, 200, 0] = float("inf"), float("nan")
     # Logits 64 * 2**-80 against weight -2**-80: each product, -2**-154, underflows to -0.
     k[1, :64], q[1, 50], w[1, 50] = 2.0**-40, 2.0**-40, -(2.0**-80)
-    padded = [
-        torch.zeros(*x.shape[:2], 64, *x.shape[3:], dtype=x.dtype, device="cuda") for x in (q, w)
-    ]
+    padded = [torch.zeros(*x.shape[:2], 64, *x.shape[3:], dtype=x.dtype, device="cuda") for x in (q, w)]
     padded[0][:, :, :heads], padded[1][:, :, :heads] = q, w
     scale = cutlass.Float32(1.0 / math.sqrt(heads * dim))
     scores = []

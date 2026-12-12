@@ -20,9 +20,7 @@ from attn_gym.linear._delta_rule import recurrent as recurrent_module
 from attn_gym.linear._delta_rule.recurrent import GateKind, launch_recurrent_delta_rule_fwd
 from attn_gym.testing.kda import assert_matches_low_precision_reference
 
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="the fused recurrent scan requires CUDA"
-)
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="the fused recurrent scan requires CUDA")
 
 
 def _make_inputs(
@@ -153,9 +151,7 @@ def test_scalar_gate_matches_recurrent_gdn(
         )
         assert_matches_low_precision_reference(output, high_precision[0], expected[0], "output")
         if return_final_state:
-            assert_matches_low_precision_reference(
-                final_state, high_precision[1], expected[1], "final_state"
-            )
+            assert_matches_low_precision_reference(final_state, high_precision[1], expected[1], "final_state")
     else:
         torch.testing.assert_close(output, expected[0], rtol=1e-5, atol=1e-5)
         if return_final_state:
@@ -172,9 +168,7 @@ def test_unpaged_final_state_uses_its_own_slot_stride():
 
 
 def test_scalar_and_vector_gate_specializations_agree():
-    query, key, value, gate, beta, state = _make_inputs(
-        tokens=37, dtype=torch.float32, initial_state=True
-    )
+    query, key, value, gate, beta, state = _make_inputs(tokens=37, dtype=torch.float32, initial_state=True)
     scale = query.shape[-1] ** -0.5
     with torch.no_grad():
         scalar_output, scalar_state = _launch_scalar_gdn(
@@ -291,9 +285,7 @@ def test_recurrent_reuses_tuning_across_token_counts(isolated_winners, monkeypat
 
 def test_paged_launch_never_benchmarks(no_benchmarking):
     """A paged launch asked to autotune is pinned: each candidate would advance the pool."""
-    query, key, value, gate, beta, _ = _make_inputs(
-        tokens=5, dtype=torch.bfloat16, initial_state=False
-    )
+    query, key, value, gate, beta, _ = _make_inputs(tokens=5, dtype=torch.bfloat16, initial_state=False)
     pool = torch.randn(3, value.shape[2], value.shape[3], query.shape[3], device="cuda")
     slots = torch.tensor([2, 1], device="cuda", dtype=torch.int32)
 

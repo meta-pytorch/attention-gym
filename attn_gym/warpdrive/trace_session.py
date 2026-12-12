@@ -43,13 +43,9 @@ def trace_session(
     Warns if any role fills its ``events_per_role`` capacity in a CTA; later ranges drop.
     """
     if kernel.trace_backend != "globaltimer":
-        raise ProtocolError(
-            f"trace_session needs trace_backend='globaltimer', not {kernel.trace_backend!r}"
-        )
+        raise ProtocolError(f"trace_session needs trace_backend='globaltimer', not {kernel.trace_backend!r}")
     if not kernel._ws_results.ready:
-        raise ProtocolError(
-            "trace_session needs a compiled kernel: range names come from its trace"
-        )
+        raise ProtocolError("trace_session needs a compiled kernel: range names come from its trace")
     return capture(kernel, num_ctas, trace_path, device)
 
 
@@ -115,9 +111,7 @@ def _label_work(
     for region in regions:
         payload = env.payload if region.payload is None else region.payload
         if region.duration_ns == 0:
-            if start_ns <= region.start_ns < end_ns or (
-                include_end_zero and region.start_ns == end_ns
-            ):
+            if start_ns <= region.start_ns < end_ns or (include_end_zero and region.start_ns == end_ns):
                 pieces.append(replace(region, payload=payload))
             continue
         clipped_start, clipped_end = max(region.start_ns, start_ns), min(region.end_ns, end_ns)
@@ -126,9 +120,7 @@ def _label_work(
         if clipped_start < cursor:
             # Nested inside an already-emitted outer region: preserve it as a nested child.
             if clipped_end <= cursor:
-                pieces.append(
-                    replace(region, start_ns=clipped_start, end_ns=clipped_end, payload=payload)
-                )
+                pieces.append(replace(region, start_ns=clipped_start, end_ns=clipped_end, payload=payload))
             continue
         if clipped_start > cursor:
             pieces.append(replace(env, name=f"{role} work", start_ns=cursor, end_ns=clipped_start))
@@ -147,17 +139,13 @@ class _SplitItem:
     folded: tuple[Range, ...] = ()
 
 
-def _overlaps_interval(
-    item: Range, start_ns: int, end_ns: int, *, include_end_zero: bool = False
-) -> bool:
+def _overlaps_interval(item: Range, start_ns: int, end_ns: int, *, include_end_zero: bool = False) -> bool:
     if item.duration_ns == 0:
         return start_ns <= item.start_ns < end_ns or (include_end_zero and item.start_ns == end_ns)
     return item.start_ns < end_ns and item.end_ns > start_ns
 
 
-def _split_envelope(
-    env: Range, role: str, inner: list[Range], min_wait_ns: int
-) -> list[_SplitItem]:
+def _split_envelope(env: Range, role: str, inner: list[Range], min_wait_ns: int) -> list[_SplitItem]:
     """Partition ``env`` into work and blocking-wait slices from the ``inner`` ranges overlapping
     it, sorted outermost first. Waits are classified once by their original duration so a
     blocking wait straddling two envelopes is never dropped; overlapping blocking waits merge
@@ -207,19 +195,11 @@ def _split_envelope(
     ) -> tuple[int, list[Range]]:
         while idx < len(source) and (
             source[idx].start_ns < end_ns
-            or (
-                include_end_zero
-                and source[idx].start_ns == end_ns
-                and source[idx].duration_ns == 0
-            )
+            or (include_end_zero and source[idx].start_ns == end_ns and source[idx].duration_ns == 0)
         ):
             active.append(source[idx])
             idx += 1
-        kept = [
-            r
-            for r in active
-            if _overlaps_interval(r, start_ns, end_ns, include_end_zero=include_end_zero)
-        ]
+        kept = [r for r in active if _overlaps_interval(r, start_ns, end_ns, include_end_zero=include_end_zero)]
         return idx, kept
 
     def _emit_work(
@@ -240,9 +220,7 @@ def _split_envelope(
             short_waits, short_idx, active_short, start_ns, end_ns, include_end_zero
         )
         short_starts = [w.start_ns for w in active_short]
-        labeled = _label_work(
-            env, role, active_regions, start_ns, end_ns, include_end_zero=include_end_zero
-        )
+        labeled = _label_work(env, role, active_regions, start_ns, end_ns, include_end_zero=include_end_zero)
         # Sort before sweeping so 0 ns markers emitted ahead of a gap cannot advance scan_start.
         labeled.sort(key=lambda r: (r.start_ns, -r.end_ns))
         scan_start = 0
@@ -260,19 +238,13 @@ def _split_envelope(
             folded = tuple(
                 active_short[k]
                 for k in range(scan_start, upper)
-                if _overlaps_interval(
-                    active_short[k], piece.start_ns, piece.end_ns, include_end_zero=piece_end_zero
-                )
+                if _overlaps_interval(active_short[k], piece.start_ns, piece.end_ns, include_end_zero=piece_end_zero)
             )
             pieces.append(_SplitItem(piece, prev_w, next_w, folded))
         if include_end_zero:
             # Drop 0 ns items consumed at end_ns so a 0 ns blocking wait cannot emit them twice.
-            active_regions = [
-                r for r in active_regions if not (r.duration_ns == 0 and r.start_ns == end_ns)
-            ]
-            active_short = [
-                w for w in active_short if not (w.duration_ns == 0 and w.start_ns == end_ns)
-            ]
+            active_regions = [r for r in active_regions if not (r.duration_ns == 0 and r.start_ns == end_ns)]
+            active_short = [w for w in active_short if not (w.duration_ns == 0 and w.start_ns == end_ns)]
 
     cursor = env.start_ns
     prev_w: Range | None = None
@@ -325,9 +297,7 @@ def _split_role_ranges(
     """
     for item in ranges:
         if item.end_ns < item.start_ns:
-            raise ValueError(
-                f"range {item.name!r} ends at {item.end_ns} before its start {item.start_ns}"
-            )
+            raise ValueError(f"range {item.name!r} ends at {item.end_ns} before its start {item.start_ns}")
     by_track: dict[tuple[tuple[int, ...], int | None], list[Range]] = defaultdict(list)
     for item in ranges:
         by_track[item.cta, item.warp].append(item)
@@ -338,9 +308,7 @@ def _split_role_ranges(
         envelopes = sorted((r for r in items if r.name == role), key=lambda r: r.start_ns)
         if not envelopes:
             result.extend(
-                _SplitItem(r)
-                for r in items
-                if not (is_wait_operation(r.name) and r.duration_ns < min_wait_ns)
+                _SplitItem(r) for r in items if not (is_wait_operation(r.name) and r.duration_ns < min_wait_ns)
             )
             continue
         inner = sorted((r for r in items if r.name != role), key=lambda r: (r.start_ns, -r.end_ns))
@@ -353,9 +321,7 @@ def _split_role_ranges(
                 active.append(inner[next_inner])
                 next_inner += 1
             active = [
-                r
-                for r in active
-                if r.end_ns > env.start_ns or (r.duration_ns == 0 and r.start_ns == env.start_ns)
+                r for r in active if r.end_ns > env.start_ns or (r.duration_ns == 0 and r.start_ns == env.start_ns)
             ]
             overlapping = [r for r in active if r.start_ns < env.end_ns]
             result.extend(_split_envelope(env, role, overlapping, min_wait_ns))
@@ -448,17 +414,8 @@ def _channel_metadata(kernel) -> dict[str, _ChannelInfo]:
         owned_epochs = getattr(ch, "owned_epochs", prod_non_join or cons_non_join)
         fixed = getattr(ch, "fixed", False)
         slot_bound = any(slot is not None for _, slot in (*ch.producers, *ch.consumers))
-        uniform = (
-            cta_local
-            and not fixed
-            and not owned_epochs
-            and not slot_bound
-            and len(prods) == 1
-            and bool(cons)
-        )
-        info[cname] = _ChannelInfo(
-            ch.n, prods, cons, uniform, prod_non_join, cons_non_join or fixed or slot_bound
-        )
+        uniform = cta_local and not fixed and not owned_epochs and not slot_bound and len(prods) == 1 and bool(cons)
+        info[cname] = _ChannelInfo(ch.n, prods, cons, uniform, prod_non_join, cons_non_join or fixed or slot_bound)
     return info
 
 
@@ -506,12 +463,7 @@ def _semantic_work_label(
         prod_str = ", ".join(produced[:3]) + ("+" if len(produced) > 3 else "")
         if prev_wait is not None:
             prev_ch, prev_kind = _split_channel_op(prev_wait.name)
-            if (
-                prev_ch
-                and prev_kind in _DATA_WAIT_OPS
-                and _is_known(prev_ch)
-                and prev_ch not in produced
-            ):
+            if prev_ch and prev_kind in _DATA_WAIT_OPS and _is_known(prev_ch) and prev_ch not in produced:
                 return f"{prev_ch} -> {prod_str}"
         return f"prod {prod_str}"
 
@@ -594,27 +546,19 @@ def _wait_args(item: Range, role: str, channels: dict[str, _ChannelInfo]) -> dic
         args.update(ring_depth=info.depth, producers=prods, consumers=cons)
         if kind in _DATA_WAIT_OPS:
             if prods:
-                args["waiting_on"] = (
-                    f"one of {prods}" if info.prod_non_join and len(info.producers) > 1 else prods
-                )
+                args["waiting_on"] = f"one of {prods}" if info.prod_non_join and len(info.producers) > 1 else prods
             src_desc = (
                 f"{prods} (rotating ownership)"
                 if info.prod_non_join and len(info.producers) > 1
                 else (prods or "external producer")
             )
-            args["meaning"] = (
-                f"{role} waiting for data from {src_desc} on {ch} (depth={info.depth})"
-            )
+            args["meaning"] = f"{role} waiting for data from {src_desc} on {ch} (depth={info.depth})"
         elif kind in ("acquire", "tail"):
             if cons:
-                args["waiting_on"] = (
-                    f"one of {cons}" if info.cons_non_join and len(info.consumers) > 1 else cons
-                )
+                args["waiting_on"] = f"one of {cons}" if info.cons_non_join and len(info.consumers) > 1 else cons
             freed_by = f"one of {cons}" if info.cons_non_join and len(info.consumers) > 1 else cons
             freed = f", freed by {freed_by}" if cons else ""
-            action = (
-                "waiting for empty slot" if kind == "acquire" else "draining outstanding slots"
-            )
+            action = "waiting for empty slot" if kind == "acquire" else "draining outstanding slots"
             args["meaning"] = f"{role} {action} on {ch} (depth={info.depth}){freed}"
         elif kind == "commit":
             args["meaning"] = f"{role} synchronizing commit on {ch} (depth={info.depth})"
@@ -648,9 +592,7 @@ def _work_args(
     return args
 
 
-def _multi_warp_roles(
-    ranges: list[Range], track_roles: dict[tuple[tuple[int, ...], int | None], str]
-) -> set[str]:
+def _multi_warp_roles(ranges: list[Range], track_roles: dict[tuple[tuple[int, ...], int | None], str]) -> set[str]:
     warps_per_role: dict[str, set[int]] = defaultdict(set)
     for item in ranges:
         role = track_roles.get((item.cta, item.warp))
@@ -659,9 +601,7 @@ def _multi_warp_roles(
     return {role for role, warps in warps_per_role.items() if len(warps) > 1}
 
 
-def _format_track_name(
-    role: str | None, warp: int | None, multi_warp: set[str], fallback: str
-) -> str:
+def _format_track_name(role: str | None, warp: int | None, multi_warp: set[str], fallback: str) -> str:
     if role is None:
         return fallback if warp is None else f"warp {warp}"
     return f"{role} w{warp}" if role in multi_warp else role
@@ -687,9 +627,7 @@ def _build_trace_slices(
                 label, args = item.name, _wait_args(item, role, channels)
             else:
                 if role and item.name == f"{role} work":
-                    label = _semantic_work_label(
-                        role, entry.prev_wait, entry.next_wait, entry.folded, channels
-                    )
+                    label = _semantic_work_label(role, entry.prev_wait, entry.next_wait, entry.folded, channels)
                 else:
                     label = item.name
                 args = _work_args(item, role, entry.prev_wait, entry.next_wait, entry.folded)
@@ -749,9 +687,7 @@ def _blocking_flows(
             for occ, ev in enumerate(evs):
                 occ_lookup.setdefault((cta, role, ch, kind, ev.start_ns, ev.end_ns), occ)
 
-    def _find_last_work(
-        cta: tuple[int, ...], role: str, after_ns: int, before_ns: int, dst_start: int
-    ) -> int | None:
+    def _find_last_work(cta: tuple[int, ...], role: str, after_ns: int, before_ns: int, dst_start: int) -> int | None:
         # Publication/release timestamps are unrecorded, so pick the latest non-wait work
         # slice on ``role`` in ``[after_ns, before_ns]`` (capped at ``dst_start``). This
         # points past any intervening stall (e.g. ab.wait inside MMA's acc.produce) while
@@ -801,11 +737,7 @@ def _blocking_flows(
             prod = info.producers[0]
             pevs = op_events.get((item.cta, prod, ch, "acquire"), ())
             if occ < len(pevs) and pevs[occ].end_ns <= item.end_ns:
-                before_ns = (
-                    min(item.end_ns, pevs[occ + 1].start_ns)
-                    if occ + 1 < len(pevs)
-                    else item.end_ns
-                )
+                before_ns = min(item.end_ns, pevs[occ + 1].start_ns) if occ + 1 < len(pevs) else item.end_ns
                 src_idx = _find_last_work(item.cta, prod, pevs[occ].end_ns, before_ns, dst_start)
         elif (
             kind == "acquire"
@@ -820,13 +752,9 @@ def _blocking_flows(
             cevs = op_events.get((item.cta, con, ch, "wait"), ())
             if target_occ < len(cevs) and cevs[target_occ].end_ns <= item.end_ns:
                 before_ns = (
-                    min(item.end_ns, cevs[target_occ + 1].start_ns)
-                    if target_occ + 1 < len(cevs)
-                    else item.end_ns
+                    min(item.end_ns, cevs[target_occ + 1].start_ns) if target_occ + 1 < len(cevs) else item.end_ns
                 )
-                src_idx = _find_last_work(
-                    item.cta, con, cevs[target_occ].end_ns, before_ns, dst_start
-                )
+                src_idx = _find_last_work(item.cta, con, cevs[target_occ].end_ns, before_ns, dst_start)
         if src_idx is not None and src_idx != dst_idx and (src_idx, dst_idx) not in seen_pairs:
             fid = stable_id("wd_flow", len(seen_pairs))
             seen_pairs.add((src_idx, dst_idx))
@@ -835,9 +763,7 @@ def _blocking_flows(
     return flows_out, flows_in
 
 
-def _emit_step_counter(
-    builder: TraceBuilder, track_uuid: int, events: list[tuple[int, int]]
-) -> None:
+def _emit_step_counter(builder: TraceBuilder, track_uuid: int, events: list[tuple[int, int]]) -> None:
     val = 0
     for ts, group in groupby(sorted(events), key=itemgetter(0)):
         val += sum(delta for _, delta in group)
@@ -931,11 +857,7 @@ def _add_trace_counters(
 
     # Matched acquire-to-pickup counters for up to 6 most-stalled uniform-epoch rings.
     uniform_stalls = Counter(
-        {
-            ch: stall
-            for ch, stall in (wait_stalls + acquire_stalls).items()
-            if channels[ch].uniform_epochs
-        }
+        {ch: stall for ch, stall in (wait_stalls + acquire_stalls).items() if channels[ch].uniform_epochs}
     )
     for ch, _ in uniform_stalls.most_common(6):
         info = channels[ch]
@@ -1016,9 +938,7 @@ def _write_postprocessed_trace(
     split = _split_role_ranges(ranges, track_roles, min_wait_ns)
     slices, slices_by_track = _build_trace_slices(split, track_roles, channels)
 
-    op_events_by_warp: dict[tuple[tuple[int, ...], str, int, str, str], list[Range]] = defaultdict(
-        list
-    )
+    op_events_by_warp: dict[tuple[tuple[int, ...], str, int, str, str], list[Range]] = defaultdict(list)
     for item in ranges:
         if item.warp is None or not is_wait_operation(item.name):
             continue
@@ -1048,18 +968,14 @@ def _write_postprocessed_trace(
 
     ctas_by_process: dict[str, list[tuple[int, ...]]] = defaultdict(list)
     warps_by_process: dict[str, set[int | None]] = defaultdict(set)
-    for cta, warp in sorted(
-        slices_by_track, key=lambda kw: (kw[0], kw[1] is None, -1 if kw[1] is None else kw[1])
-    ):
+    for cta, warp in sorted(slices_by_track, key=lambda kw: (kw[0], kw[1] is None, -1 if kw[1] is None else kw[1])):
         pname = _cta_process_label(cta)
         if cta not in ctas_by_process[pname]:
             ctas_by_process[pname].append(cta)
         warps_by_process[pname].add(warp)
 
     builder = TraceBuilder()
-    for proc_rank, (pname, ctas) in enumerate(
-        sorted(ctas_by_process.items(), key=lambda kv: kv[1][0])
-    ):
+    for proc_rank, (pname, ctas) in enumerate(sorted(ctas_by_process.items(), key=lambda kv: kv[1][0])):
         p_uuid = builder.process(pname, pname, rank=proc_rank)
         warp_roles: dict[int | None, str | None] = {
             w: next((track_roles[cta, w] for cta in ctas if (cta, w) in track_roles), None)
@@ -1150,11 +1066,7 @@ def write_trace(
         raise ValueError(f"min_wait_ns must be non-negative, got {min_wait_ns}")
     flows_tuple = tuple(flows) if flows is not None else ()
     has_custom_options = (
-        name is not None
-        or args is not None
-        or thread_dur is not None
-        or process is not None
-        or bool(flows_tuple)
+        name is not None or args is not None or thread_dur is not None or process is not None or bool(flows_tuple)
     )
     if split_waits is True and has_custom_options:
         raise ValueError(
@@ -1210,14 +1122,9 @@ def work_item_spans(ranges: list[Range], role: str) -> list[list]:
     earliest start: the measured spans of one traced launch, as ``schedule_html`` draws them."""
     items = sorted(work_item_ranges(ranges, role).items())
     if not items:
-        raise ValueError(
-            f"no {role} work-item ranges: trace a launch with trace_backend='globaltimer'"
-        )
+        raise ValueError(f"no {role} work-item ranges: trace a launch with trace_backend='globaltimer'")
     t0 = min(item.start_ns for _, item in items)
-    return [
-        [index, item.cta[0], (item.start_ns - t0) / 1e3, (item.end_ns - t0) / 1e3]
-        for index, item in items
-    ]
+    return [[index, item.cta[0], (item.start_ns - t0) / 1e3, (item.end_ns - t0) / 1e3] for index, item in items]
 
 
 def role_tracks(ranges: list[Range], kernel, origin_ns: int) -> list[list]:
@@ -1306,11 +1213,7 @@ def role_summary(ranges: list[Range], op=None) -> RoleReport:
         op._collect()
         identities = [(r.name, r.first_warp) for r in op._ws_roles]
     else:
-        inferred = {
-            (name, warp)
-            for (_, warp), track in tracks.items()
-            for name in _outermost_non_wait_names(track)
-        }
+        inferred = {(name, warp) for (_, warp), track in tracks.items() for name in _outermost_non_wait_names(track)}
         identities = sorted(inferred, key=lambda identity: (identity[1], identity[0]))
     summaries = []
     for name, warp in identities:

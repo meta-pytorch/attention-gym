@@ -32,9 +32,7 @@ def _gathered(*shape: int, seed: int) -> torch.Tensor:
     between the fused fold and the plain matmul reference.
     """
     generator = torch.Generator(device=FOLD_DEVICE).manual_seed(seed)
-    maps = torch.randn(
-        *shape, 1, VALUE_DIM + KEY_DIM, KEY_DIM, device=FOLD_DEVICE, generator=generator
-    )
+    maps = torch.randn(*shape, 1, VALUE_DIM + KEY_DIM, KEY_DIM, device=FOLD_DEVICE, generator=generator)
     maps[..., VALUE_DIM:, :] /= KEY_DIM**0.5
     return maps
 
@@ -44,9 +42,7 @@ def _gathered(*shape: int, seed: int) -> torch.Tensor:
 CONV_CU_SEQLENS = (0, 1, 7, 8)
 CONV_FRAGMENTS = [[(0, 2)], [(2, 4)], [(4, 6)], [(6, 8)]]
 CONV_ROUTINGS = [
-    ContextParallelPlan.from_fragments(CONV_CU_SEQLENS, CONV_FRAGMENTS, cp_rank).routing(
-        "cpu", conv_history=3
-    )
+    ContextParallelPlan.from_fragments(CONV_CU_SEQLENS, CONV_FRAGMENTS, cp_rank).routing("cpu", conv_history=3)
     for cp_rank in range(4)
 ]
 
@@ -76,9 +72,7 @@ def test_summary_algebra_composes_like_sequential_merges():
     torch.testing.assert_close(merge_state(state, composed), sequential)
     # Spelled out: (A0, B0) then (A1, B1) is (A0 @ A1, B0 @ A1 + B1), packed [bias; transition].
     bias, transition = first[:, :2], first[:, 2:]
-    torch.testing.assert_close(
-        composed, torch.cat((bias @ then[:, 2:] + then[:, :2], transition @ then[:, 2:]), dim=1)
-    )
+    torch.testing.assert_close(composed, torch.cat((bias @ then[:, 2:] + then[:, :2], transition @ then[:, 2:]), dim=1))
 
     identity = neutral_summary(2, 2, 4, device="cpu")
     torch.testing.assert_close(merge_state(state, identity), state)
@@ -134,9 +128,9 @@ def test_plan_rejects_rank_outside_table():
 
 
 def test_routing_builds_directly_from_fragments():
-    expected = ContextParallelPlan.from_fragments(
-        CONV_CU_SEQLENS, CONV_FRAGMENTS, cp_rank=1
-    ).routing("cpu", slots=2, max_subsequences=3, conv_history=3)
+    expected = ContextParallelPlan.from_fragments(CONV_CU_SEQLENS, CONV_FRAGMENTS, cp_rank=1).routing(
+        "cpu", slots=2, max_subsequences=3, conv_history=3
+    )
     actual = ContextParallelRouting.from_fragments(
         CONV_CU_SEQLENS,
         CONV_FRAGMENTS,
@@ -256,37 +250,25 @@ def test_plan_skips_empty_sequences_and_links_adjacent_fragments_on_one_rank():
 @needs_cuda
 @pytest.mark.parametrize("fragments", FRAGMENT_TABLES)
 @pytest.mark.parametrize("cu_seqlens", LAYOUTS)
-def test_entry_and_exit_folds_follow_subsequence_geometry_for_every_subsequence(
-    cu_seqlens, fragments
-):
+def test_entry_and_exit_folds_follow_subsequence_geometry_for_every_subsequence(cu_seqlens, fragments):
     """Independently derive each subsequence's neighbours from token order and compare both folds."""
-    plans = [
-        ContextParallelPlan.from_fragments(cu_seqlens, fragments, cp_rank)
-        for cp_rank in range(len(fragments))
-    ]
+    plans = [ContextParallelPlan.from_fragments(cu_seqlens, fragments, cp_rank) for cp_rank in range(len(fragments))]
     gathered = _gathered(len(plans), plans[0].slots, seed=3)
     generator = torch.Generator(device=FOLD_DEVICE).manual_seed(3)
     everything = [
-        (r, s, piece)
-        for r, row in enumerate(plans[0].table)
-        for s, fragment in enumerate(row)
-        for piece in fragment
+        (r, s, piece) for r, row in enumerate(plans[0].table) for s, fragment in enumerate(row) for piece in fragment
     ]
     zero = torch.zeros(1, VALUE_DIM, KEY_DIM, device=FOLD_DEVICE)
     for plan in plans:
         routing = plan.routing(FOLD_DEVICE)
         count = len(plan.subsequences)
-        d_final_state = torch.randn(
-            count, 1, VALUE_DIM, KEY_DIM, device=FOLD_DEVICE, generator=generator
-        )
+        d_final_state = torch.randn(count, 1, VALUE_DIM, KEY_DIM, device=FOLD_DEVICE, generator=generator)
         entries = compose_entry_states(gathered, routing)
         exits = compose_exit_cotangents(gathered, torch.zeros_like(d_final_state), routing)
         exits_with_loss = compose_exit_cotangents(gathered, d_final_state, routing)
         for index, subsequence in enumerate(plan.subsequences):
             siblings = [(r, s, f) for r, s, f in everything if f.sequence == subsequence.sequence]
-            earlier = sorted(
-                (f.start, r, s) for r, s, f in siblings if f.start < subsequence.start
-            )
+            earlier = sorted((f.start, r, s) for r, s, f in siblings if f.start < subsequence.start)
             later = sorted((f.start, r, s) for r, s, f in siblings if f.start > subsequence.start)
             entry = zero
             for _, r, s in earlier:
@@ -297,9 +279,7 @@ def test_entry_and_exit_folds_follow_subsequence_geometry_for_every_subsequence(
             torch.testing.assert_close(entries[index], entry)
             torch.testing.assert_close(exits[index], exit_cotangent)
             # The loss's own cotangent adds to what flows back from the successors.
-            torch.testing.assert_close(
-                exits_with_loss[index], exit_cotangent + d_final_state[index]
-            )
+            torch.testing.assert_close(exits_with_loss[index], exit_cotangent + d_final_state[index])
             assert (index in plan.terminal) == (not later)
 
 
@@ -325,9 +305,7 @@ def test_short_conv_histories_span_short_predecessors_and_reset_at_sequences():
     rank_three = compose_conv_histories(tails, CONV_ROUTINGS[3])
     torch.testing.assert_close(rank_three[0, :, 0], torch.tensor([3.0, 4.0, 5.0]))
     torch.testing.assert_close(rank_three[1], torch.zeros_like(rank_three[1]))
-    torch.testing.assert_close(
-        compose_conv_histories(tails, CONV_ROUTINGS[1])[0, :, 0], torch.tensor([0.0, 0.0, 1.5])
-    )
+    torch.testing.assert_close(compose_conv_histories(tails, CONV_ROUTINGS[1])[0, :, 0], torch.tensor([0.0, 0.0, 1.5]))
 
 
 def test_short_conv_history_backward_is_the_transpose_of_forward_routing():
@@ -351,10 +329,7 @@ def test_short_conv_history_backward_is_the_transpose_of_forward_routing():
 @pytest.mark.parametrize("cu_seqlens", LAYOUTS)
 def test_routing_tensors_follow_fragment_geometry(cu_seqlens, fragments):
     """Bounds, predecessors/successors, and source maps are per fragment; padding is unrouted."""
-    plans = [
-        ContextParallelPlan.from_fragments(cu_seqlens, fragments, cp_rank)
-        for cp_rank in range(len(fragments))
-    ]
+    plans = [ContextParallelPlan.from_fragments(cu_seqlens, fragments, cp_rank) for cp_rank in range(len(fragments))]
     world, slots = len(plans), plans[0].slots
     gathered = _gathered(world, slots, seed=11)
     for plan in plans:
@@ -367,9 +342,7 @@ def test_routing_tensors_follow_fragment_geometry(cu_seqlens, fragments):
             capacity,
             0,
         )
-        assert routing.cu_seqlens.tolist() == [*plan.cu_seqlens] + [plan.cu_seqlens[-1]] * (
-            capacity - count
-        )
+        assert routing.cu_seqlens.tolist() == [*plan.cu_seqlens] + [plan.cu_seqlens[-1]] * (capacity - count)
         assert routing.terminal.tolist() == [i in plan.terminal for i in range(capacity)]
         entries = compose_entry_states(gathered, routing)
         exits = compose_exit_cotangents(
@@ -384,9 +357,7 @@ def test_routing_tensors_follow_fragment_geometry(cu_seqlens, fragments):
             # A forward slot summarizes the fragment's last subsequence iff it has successors, and
             # only that subsequence receives the folded successors.
             if plan.successors[slot]:
-                assert routing.forward_bounds[slot].tolist() == list(
-                    plan.cu_seqlens[last : last + 2]
-                )
+                assert routing.forward_bounds[slot].tolist() == list(plan.cu_seqlens[last : last + 2])
                 assert routing.exit_sources[last].item() == slot
             else:
                 assert routing.forward_bounds[slot].tolist() == [0, 0]
@@ -394,9 +365,7 @@ def test_routing_tensors_follow_fragment_geometry(cu_seqlens, fragments):
             # A reverse slot covers the first subsequence iff it has predecessors; its entry state
             # is the folded predecessors and its loss cotangent is what the slot folds in.
             if plan.predecessors[slot]:
-                assert routing.reverse_bounds[slot].tolist() == list(
-                    plan.cu_seqlens[first : first + 2]
-                )
+                assert routing.reverse_bounds[slot].tolist() == list(plan.cu_seqlens[first : first + 2])
                 assert routing.reverse_sources[slot].item() == first
                 assert routing.entry_sources[first].item() == slot
             else:
@@ -414,14 +383,10 @@ def test_routing_tensors_follow_fragment_geometry(cu_seqlens, fragments):
 @pytest.mark.parametrize("history", [0, 1, 7, 20])
 def test_conv_histories_match_global_tokens(cu_seqlens, fragments, history):
     """Halo routing reads preceding tokens within a document, independent of rank/span order."""
-    plans = [
-        ContextParallelPlan.from_fragments(cu_seqlens, fragments, cp_rank)
-        for cp_rank in range(len(fragments))
-    ]
+    plans = [ContextParallelPlan.from_fragments(cu_seqlens, fragments, cp_rank) for cp_rank in range(len(fragments))]
     capacity = max(len(plan.subsequences) for plan in plans) + 1
     routings = [
-        plan.routing("cpu", slots=plan.slots + 1, max_subsequences=capacity, conv_history=history)
-        for plan in plans
+        plan.routing("cpu", slots=plan.slots + 1, max_subsequences=capacity, conv_history=history) for plan in plans
     ]
     tokens = torch.randn(cu_seqlens[-1], 2, generator=torch.Generator().manual_seed(19))
     tails = []

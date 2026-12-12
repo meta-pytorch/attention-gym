@@ -220,10 +220,7 @@ KERNELS = [
         for precision in (TF32_BF16, TF32)
         for seeded in (False, True)
     ],
-    *[
-        ("kda_bprop_summary", "KdaBpropSummary", ("bf16", 128, 128, True), precision)
-        for precision in (TF32_BF16, TF32)
-    ],
+    *[("kda_bprop_summary", "KdaBpropSummary", ("bf16", 128, 128, True), precision) for precision in (TF32_BF16, TF32)],
     (
         "kda_prefill",
         "KdaLoadPairPrefill",
@@ -628,9 +625,7 @@ FENCE_UNVERIFIED = {
         "cg1 reads sV, writes U over it, and the u commit's smem_async runs in every thread "
         "before v's release: the TMA refill is ordered after a fence.proxy.async"
     ),
-    ("gdn_bprop", "do release_fence none"): (
-        "as v: the u commit's smem_async precedes do's release"
-    ),
+    ("gdn_bprop", "do release_fence none"): ("as v: the u commit's smem_async precedes do's release"),
     ("gdn_bprop", "dm commit_fence smem_async"): _GENERIC_TO_UMMA + " (dM, no buffer bound)",
     ("gdn_bprop", "u commit_fence smem_async"): _GENERIC_TO_UMMA + " (U over sV, no buffer bound)",
     ("gdn_bprop", "z commit_fence smem_async"): _GENERIC_TO_UMMA + " (Z in sdQ, no buffer bound)",
@@ -668,8 +663,7 @@ FENCE_UNVERIFIED = {
         "compute0's tcgen05.ld (raw tmem.ptr column) precedes the MMA warp's overwrite: wait::ld"
     ),
     ("gdn_prefill", "o commit_fence smem_async"): (
-        _GENERIC_TO_TMA + "; sO is allocated ahead of the layer for the SMEM order, so o binds "
-        "no buffer"
+        _GENERIC_TO_TMA + "; sO is allocated ahead of the layer for the SMEM order, so o binds no buffer"
     ),
     ("kda_prefill", "decay_keys commit_fence smem_async"): (
         _GENERIC_TO_UMMA + " (Kdecay); score_and_store reads only Kinv, which the check "
@@ -679,13 +673,11 @@ FENCE_UNVERIFIED = {
         _GENERIC_TO_UMMA + " (Krestore); score_and_store reads the decayed query, not Krestore"
     ),
     ("kda_recompute", "kk commit_fence smem_async"): (
-        _GENERIC_TO_UMMA
-        + " (Kdecay); with tf32 decay products the regmma consumer reads only the "
+        _GENERIC_TO_UMMA + " (Kdecay); with tf32 decay products the regmma consumer reads only the "
         "tf32 tiles (Kdecay32, Kinv), which the check reports as a missing Kdecay access"
     ),
     ("kda_summary", "kk commit_fence smem_async"): (
-        _GENERIC_TO_UMMA
-        + " (Kdecay); with tf32 decay products the regmma consumer reads only the "
+        _GENERIC_TO_UMMA + " (Kdecay); with tf32 decay products the regmma consumer reads only the "
         "tf32 tiles (Kdecay32, Kinv), which the check reports as a missing Kdecay access"
     ),
     ("kda_prep", "raw release_fence smem_async"): (
@@ -698,9 +690,7 @@ FENCE_UNVERIFIED = {
     ("kda_bprop", "decay commit_fence smem_async"): (
         _GENERIC_TO_UMMA + " (Qdecay/Kdecay); qk_raw's tcgen05.st inside the hold is qk_raw's"
     ),
-    ("kda_bprop", "qk_raw commit_fence tmem_store"): (
-        "tcgen05.st read by cg2's tcgen05.ld: wait::st"
-    ),
+    ("kda_bprop", "qk_raw commit_fence tmem_store"): ("tcgen05.st read by cg2's tcgen05.ld: wait::st"),
     ("kda_bprop", "qk_raw release_fence tmem_load"): (
         "cg2's tcgen05.ld precedes cg0's overwrite four chunks later: wait::ld; the state_in and "
         "dkd loads inside the hold are those channels'"
@@ -708,9 +698,7 @@ FENCE_UNVERIFIED = {
     ("kda_bprop", "state_in commit_fence tmem_store"): (
         "tcgen05.st read by tcgen05.mma and cg2's tcgen05.ld: wait::st"
     ),
-    ("kda_bprop", "state_in release_fence tmem_load"): (
-        "cg2's tcgen05.ld before cg0's overwrite: wait::ld"
-    ),
+    ("kda_bprop", "state_in release_fence tmem_load"): ("cg2's tcgen05.ld before cg0's overwrite: wait::ld"),
     ("kda_bprop", "tinv commit_fence smem_async"): _TILES,
     ("kda_bprop", "a commit_fence smem_async"): _TILES,
     ("kda_bprop", "da commit_fence smem_async"): _TILES,
@@ -718,9 +706,7 @@ FENCE_UNVERIFIED = {
     ("kda_bprop", "dqk release_fence tmem_load"): (
         "cg2's tcgen05.ld of dq/dkr/dki/dkd precede the next MMA writes: wait::ld completes all"
     ),
-    ("kda_bprop", "dstate commit_fence smem_async"): (
-        _GENERIC_TO_UMMA + " and by cg2's generic loads"
-    ),
+    ("kda_bprop", "dstate commit_fence smem_async"): (_GENERIC_TO_UMMA + " and by cg2's generic loads"),
     ("kda_bprop", "dq commit_fence smem_async"): _GENERIC_TO_TMA,
     ("kda_bprop", "dk commit_fence none"): (
         "no fence of its own: the same threads' dq commit runs fence.proxy.async after these "
@@ -741,9 +727,7 @@ def _bundle_id(case) -> str:
     module, args, *kwargs = case
     keywords = [f"{name}={value}" for name, value in (kwargs[0] if kwargs else {}).items()]
     # Keep both dtype names in the test ID so a failed precision variant is easy to rerun.
-    groups = (
-        a if isinstance(a, OperandDtypes) else (getattr(a, "__name__", str(a)),) for a in args
-    )
+    groups = (a if isinstance(a, OperandDtypes) else (getattr(a, "__name__", str(a)),) for a in args)
     return "-".join([module, *(name for group in groups for name in group), *keywords])
 
 
@@ -815,9 +799,7 @@ def test_dropped_audited_fence_fails(requires_blackwell, tmp_path):
     allowlist must reject it."""
     from attn_gym.linear._delta_rule.warpdrive.kda_bprop import KdaBprop, compile_kda_bprop
 
-    op = KdaBprop(
-        "bf16", "fp32", 128, 128, True, True, True, 152, beta_dtype="fp32", alias_check="strict"
-    )
+    op = KdaBprop("bf16", "fp32", 128, 128, True, True, True, 152, beta_dtype="fp32", alias_check="strict")
     op.qk_raw.release_fence = ()  # in place, on the built channel: the audit must catch it
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")

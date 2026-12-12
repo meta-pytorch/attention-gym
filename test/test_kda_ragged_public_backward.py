@@ -65,9 +65,7 @@ def _run_naive_gradients(
 ):
     """Run sequence-local naive KDA in one precision for a numerical measuring stick."""
     reference_inputs = tuple(value.detach().to(dtype).requires_grad_() for value in inputs)
-    reference_state = (
-        None if initial_state is None else initial_state.detach().to(dtype).requires_grad_()
-    )
+    reference_state = None if initial_state is None else initial_state.detach().to(dtype).requires_grad_()
     outputs = []
     states = []
     token_start = 0
@@ -77,9 +75,7 @@ def _run_naive_gradients(
                 states.append(reference_state[sequence])
             continue
         token_slice = slice(token_start, token_start + length)
-        sequence_state = (
-            None if reference_state is None else reference_state[sequence : sequence + 1]
-        )
+        sequence_state = None if reference_state is None else reference_state[sequence : sequence + 1]
         output, final_state = naive_chunk_kda(
             *(value[:, token_slice] for value in reference_inputs[:3]),
             reference_inputs[3][:, token_slice] * LOG2_E,
@@ -118,9 +114,7 @@ def _assert_run_close(actual, expected, active_tokens=None):
         assert actual_state is None
     else:
         torch.testing.assert_close(actual_state, expected_state, rtol=0, atol=0)
-    for actual_gradient, expected_gradient in zip(
-        actual_gradients, expected_gradients, strict=True
-    ):
+    for actual_gradient, expected_gradient in zip(actual_gradients, expected_gradients, strict=True):
         if active_tokens is not None and actual_gradient.shape != expected_gradient.shape:
             actual_gradient = actual_gradient[:, prefix]
         torch.testing.assert_close(actual_gradient, expected_gradient, rtol=3e-2, atol=3e-2)
@@ -128,9 +122,7 @@ def _assert_run_close(actual, expected, active_tokens=None):
 
 def test_public_ragged_preserves_state_for_all_empty_sequences():
     """Ignore poisoned physical capacity when every logical sequence is empty."""
-    inputs = tuple(
-        torch.full_like(tensor, float("nan")) for tensor in make_kda_test_inputs(64, seed=29)
-    )
+    inputs = tuple(torch.full_like(tensor, float("nan")) for tensor in make_kda_test_inputs(64, seed=29))
     initial_state = torch.randn(2, 1, 128, 128, device="cuda") / 8
 
     _output, final_state = chunk_kda(
@@ -247,9 +239,7 @@ def test_public_ragged_backward_matches_independent_sequences():
             expected_state_gradient[sequence] = state_grad[sequence]
             continue
         end = begin + length
-        sequence_inputs = tuple(
-            value[:, begin:end].detach().clone().requires_grad_() for value in packed_inputs
-        )
+        sequence_inputs = tuple(value[:, begin:end].detach().clone().requires_grad_() for value in packed_inputs)
         sequence_state = initial_state[sequence : sequence + 1].detach().clone().requires_grad_()
         sequence_output, sequence_final, sequence_gradients = _run_gradients(
             sequence_inputs,
@@ -289,11 +279,7 @@ def test_public_ragged_backward_matches_naive_reference(
     lengths = [65, 0, 63]
     tokens = sum(lengths)
     actual_inputs = make_kda_test_inputs(tokens, requires_grad=True)
-    actual_state = (
-        (torch.randn(3, 1, 128, 128, device="cuda") / 8).requires_grad_()
-        if has_initial_state
-        else None
-    )
+    actual_state = (torch.randn(3, 1, 128, 128, device="cuda") / 8).requires_grad_() if has_initial_state else None
     output_grad = None if cotangents == "state" else torch.randn(1, tokens, 1, 128, device="cuda")
     state_grad = torch.randn_like(actual_state) if cotangents in ("state", "both") else None
 
@@ -372,17 +358,9 @@ def test_public_ragged_forward_and_backward_fullgraph(
     lengths = [65, 0, 63]
     inputs = make_kda_test_inputs(sum(lengths), requires_grad=True)
     compiled_inputs = clone_kda_inputs(inputs)
-    initial_state = (
-        (torch.randn(3, 1, 128, 128, device="cuda") / 8).requires_grad_()
-        if has_initial_state
-        else None
-    )
-    compiled_state = (
-        None if initial_state is None else initial_state.detach().clone().requires_grad_()
-    )
-    output_grad = (
-        None if cotangents == "state" else torch.randn(1, sum(lengths), 1, 128, device="cuda")
-    )
+    initial_state = (torch.randn(3, 1, 128, 128, device="cuda") / 8).requires_grad_() if has_initial_state else None
+    compiled_state = None if initial_state is None else initial_state.detach().clone().requires_grad_()
+    output_grad = None if cotangents == "state" else torch.randn(1, sum(lengths), 1, 128, device="cuda")
     state_grad = torch.randn_like(initial_state) if cotangents in ("state", "both") else None
     offsets = cumulative_sequence_offsets(lengths)
 
@@ -473,9 +451,7 @@ def test_public_ragged_backward_overwrites_active_uninitialized_storage():
 
         actual = _run_gradients(inputs, initial_state, offsets, output_grad, state_grad)
         expected = _run_gradients(
-            tuple(
-                tensor[:, :active_tokens].detach().clone().requires_grad_() for tensor in inputs
-            ),
+            tuple(tensor[:, :active_tokens].detach().clone().requires_grad_() for tensor in inputs),
             initial_state.detach().clone().requires_grad_(),
             offsets,
             output_grad[:, :active_tokens],
@@ -539,9 +515,7 @@ def test_public_ragged_cuda_graph_replay_with_fewer_sequences(captured_lengths, 
 
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        output, final_state, gradients = _run_gradients(
-            inputs, initial_state, offsets, output_grad, state_grad
-        )
+        output, final_state, gradients = _run_gradients(inputs, initial_state, offsets, output_grad, state_grad)
 
     offsets.copy_(cumulative_sequence_offsets(active_lengths))
     with torch.no_grad():
@@ -561,9 +535,7 @@ def test_public_ragged_cuda_graph_replay_with_fewer_sequences(captured_lengths, 
 
     torch.testing.assert_close(output[:, :active_tokens], expected_output, rtol=0, atol=0)
     torch.testing.assert_close(final_state[:active_sequences], expected_state, rtol=0, atol=0)
-    torch.testing.assert_close(
-        final_state[active_sequences:], initial_state[active_sequences:], rtol=0, atol=0
-    )
+    torch.testing.assert_close(final_state[active_sequences:], initial_state[active_sequences:], rtol=0, atol=0)
     for index, (actual_gradient, expected_gradient) in enumerate(
         zip(gradients[:-1], expected_gradients[:-1], strict=True)
     ):
@@ -574,20 +546,15 @@ def test_public_ragged_cuda_graph_replay_with_fewer_sequences(captured_lengths, 
             atol=3e-2,
             msg=lambda message, index=index: f"input gradient {index}: {message}",
         )
-    torch.testing.assert_close(
-        gradients[-1][:active_sequences], expected_gradients[-1], rtol=3e-2, atol=3e-2
-    )
-    torch.testing.assert_close(
-        gradients[-1][active_sequences:], state_grad[active_sequences:], rtol=0, atol=0
-    )
+    torch.testing.assert_close(gradients[-1][:active_sequences], expected_gradients[-1], rtol=3e-2, atol=3e-2)
+    torch.testing.assert_close(gradients[-1][active_sequences:], state_grad[active_sequences:], rtol=0, atol=0)
 
 
 def test_dense_tail_batch_gradients_match_explicit_packed_lowering():
     batch, tokens = 2, 65
     dense_inputs = make_kda_test_inputs(tokens, batch=batch, requires_grad=True)
     packed_inputs = tuple(
-        value.detach().reshape(1, batch * tokens, *value.shape[2:]).clone().requires_grad_()
-        for value in dense_inputs
+        value.detach().reshape(1, batch * tokens, *value.shape[2:]).clone().requires_grad_() for value in dense_inputs
     )
     dense_state = (torch.randn(batch, 1, 128, 128, device="cuda") / 8).requires_grad_()
     packed_state = dense_state.detach().clone().requires_grad_()
@@ -605,13 +572,9 @@ def test_dense_tail_batch_gradients_match_explicit_packed_lowering():
 
     dense_output, dense_final_state, dense_gradients = dense
     packed_output, packed_final_state, packed_gradients = packed
-    torch.testing.assert_close(
-        dense_output, packed_output.reshape_as(dense_output), rtol=0, atol=0
-    )
+    torch.testing.assert_close(dense_output, packed_output.reshape_as(dense_output), rtol=0, atol=0)
     torch.testing.assert_close(dense_final_state, packed_final_state, rtol=0, atol=0)
-    for dense_gradient, packed_gradient in zip(
-        dense_gradients[:-1], packed_gradients[:-1], strict=True
-    ):
+    for dense_gradient, packed_gradient in zip(dense_gradients[:-1], packed_gradients[:-1], strict=True):
         torch.testing.assert_close(
             dense_gradient,
             packed_gradient.reshape_as(dense_gradient),
@@ -667,9 +630,7 @@ def test_public_auto_persistent_matches_static_composition(monkeypatch):
         output_final_state=False,
     )
     assert any(count is not None and count > 0 for count in workers)
-    torch.testing.assert_close(
-        persistent[0][:, :active_tokens], static[0][:, :active_tokens], rtol=0, atol=0
-    )
+    torch.testing.assert_close(persistent[0][:, :active_tokens], static[0][:, :active_tokens], rtol=0, atol=0)
     assert persistent[1] is static[1] is None
     for persistent_gradient, static_gradient in zip(persistent[2], static[2], strict=True):
         torch.testing.assert_close(
