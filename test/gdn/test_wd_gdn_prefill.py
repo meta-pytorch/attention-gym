@@ -73,9 +73,7 @@ def _check(lens, heads, key_heads, dtype, initial_state, final, **kw):
     low = _reference(q, k, v, gate, beta, cu, state, final, torch.float32)
     assert_matches_low_precision_reference(out, high[0][0], low[0][0], "o", source_dtype=dtype)
     if final:
-        assert_matches_low_precision_reference(
-            out_state, high[1], low[1], "final state", source_dtype=dtype
-        )
+        assert_matches_low_precision_reference(out_state, high[1], low[1], "final state", source_dtype=dtype)
 
 
 @pytest.mark.parametrize(
@@ -95,9 +93,7 @@ def _check(lens, heads, key_heads, dtype, initial_state, final, **kw):
     ],
     ids=["boundaries-gqa2", "no-state", "many-items", "dv-split", "tiny-batch"],
 )
-def test_gdn_prefill_compute_matches_reference(
-    lens, heads, key_heads, dtype, initial_state, final, tiles_per_head
-):
+def test_gdn_prefill_compute_matches_reference(lens, heads, key_heads, dtype, initial_state, final, tiles_per_head):
     _check(lens, heads, key_heads, dtype, initial_state, final, tiles_per_head=tiles_per_head)
 
 
@@ -122,9 +118,7 @@ def test_gdn_prefill_reuses_one_compile_across_runtime_shapes():
     gdn_prefill.compile_gdn_prefill.cache_clear()
     for lens, heads, key_heads in shapes:
         q, k, v, gate, beta, cu, state = _inputs(lens, heads, key_heads, torch.bfloat16, True)
-        gdn_prefill.gdn_prefill(
-            q, k, v, gate, beta, cu, scale=D**-0.5, initial_state=state, output_final_state=True
-        )
+        gdn_prefill.gdn_prefill(q, k, v, gate, beta, cu, scale=D**-0.5, initial_state=state, output_final_state=True)
     torch.cuda.synchronize()
     info = gdn_prefill.compile_gdn_prefill.cache_info()
     assert info.currsize == 1, info

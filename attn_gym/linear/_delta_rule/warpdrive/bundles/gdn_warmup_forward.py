@@ -27,7 +27,7 @@
 scan and walk, warmup only), the work-table prologue and the prefill, issued from a single host so
 the Python side crosses into the DSL once per call. All three are warpdrive kernels
 (``work_tables`` and ``gdn_prefill``); they address every sequence through
-``ragged`` descriptors, so the launch needs only the small early-end slot buffer."""
+``ragged_tma`` descriptors, so the launch needs only the small early-end slot buffer."""
 
 from functools import partial
 
@@ -37,6 +37,7 @@ from cutlass import cute
 
 from attn_gym._backends.cute.utils import requires_int64_abi
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
+from attn_gym.warpdrive.primitives.ragged_tma import make_fake_tma_slots
 
 from .. import gdn_prefill, work_tables
 from ..common import GDN_B_T as B_T
@@ -47,7 +48,6 @@ from .tvm_ffi import (
     make_counter_signature,
     make_dynamic_signature_tensor,
     paged_pool_signature,
-    tma_slots_signature,
     work_items_signature,
 )
 
@@ -228,15 +228,13 @@ def _compile_warmup_forward(
         state() if use_initial_state else None,
         state() if store_final_state else None,
         make_counter_signature(extent()) if has_seed_indices else None,
-        make_fake_compact_tensor(cutlass.Uint8, (extent(),), assumed_align=1)
-        if has_initial_state
-        else None,
+        make_fake_compact_tensor(cutlass.Uint8, (extent(),), assumed_align=1) if has_initial_state else None,
         work_items_signature(extent()),
         make_counter_signature(extent()),  # work_count
         work_items_signature(extent()) if split is not None else None,
         tensor(cutlass.Float32, 2, assumed_align=4) if split is not None else None,
         make_counter_signature(extent()),  # scheduler
-        tma_slots_signature(extent()),
+        make_fake_tma_slots(extent()),
         make_checkpoint_signature(checkpoint_dtype, use_int64_offsets),
         name=name,
         opt_level=OPT_LEVEL,
@@ -281,9 +279,7 @@ def build_warmup_forward(
     state_dtype = get_dtype(state_src.dtype) if state_src is not None else cutlass.Float32
     # Every tensor the launch addresses; bounded int32 routing arrays and counters excepted.
     pool = None if checkpoints is None else checkpoints.state_pool
-    use_int64_offsets = requires_int64_abi(
-        q, k, v, gate, beta, o, state_in, state_out, pool, chunk_scratch
-    )
+    use_int64_offsets = requires_int64_abi(q, k, v, gate, beta, o, state_in, state_out, pool, chunk_scratch)
     compiled = _compile_warmup_forward.by_args(
         get_dtype(q.dtype),
         state_dtype,

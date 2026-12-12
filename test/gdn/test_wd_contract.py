@@ -50,9 +50,7 @@ def test_dtype_names_are_exact():
     assert contract.op_dtype_name(cutlass.BFloat16) == "bf16"
 
 
-@pytest.mark.parametrize(
-    ("chunk", "route_dstate"), [(common.GDN_B_T, False), (common.KDA_B_T, True)]
-)
+@pytest.mark.parametrize(("chunk", "route_dstate"), [(common.GDN_B_T, False), (common.KDA_B_T, True)])
 def test_standalone_work_oracle_routes_tiled_heads(chunk, route_dstate):
     offsets = torch.tensor([0, 1, 1, chunk + 2], dtype=torch.int32)
     items, count = common.uncut_work_items(offsets, 1, 2, b_t=chunk, dstate_dst=route_dstate)
@@ -132,9 +130,7 @@ def run_gdn_backward(tokens):
 
 
 @needs_cuda
-@pytest.mark.parametrize(
-    "invalid", [None, "n_tiles", "checkpoint_rows", "work_fields", "slot_width", "dq"]
-)
+@pytest.mark.parametrize("invalid", [None, "n_tiles", "checkpoint_rows", "work_fields", "slot_width", "dq"])
 def test_gdn_warmup_backward_rejects_invalid_plan_buffers(monkeypatch, invalid):
     """The real uncut plan reaches the compiler; corrupting one of its buffers fails before
     compiling."""

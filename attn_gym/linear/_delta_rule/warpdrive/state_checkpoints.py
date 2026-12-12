@@ -21,13 +21,9 @@ def make_checkpoint_signature(dtype, use_int64_offsets: bool) -> CheckpointTenso
     """Optional [slots, H, V, K] pool (only element-aligned) and two int32 request vectors."""
     if dtype is None:
         return None
-    pool = make_dynamic_signature_tensor(
-        dtype, 4, assumed_align=dtype.width // 8, use_int64_offsets=use_int64_offsets
-    )
+    pool = make_dynamic_signature_tensor(dtype, 4, assumed_align=dtype.width // 8, use_int64_offsets=use_int64_offsets)
     sequences = cute.sym_int()
-    return CheckpointTensors(
-        pool, make_counter_signature(sequences), make_counter_signature(sequences)
-    )
+    return CheckpointTensors(pool, make_counter_signature(sequences), make_counter_signature(sequences))
 
 
 @cute.jit
@@ -37,13 +33,7 @@ def checkpoint_row(checkpoints: CheckpointTensors | None, routes, batch, seqlen,
     if cutlass.const_expr(checkpoints is not None):
         pos = checkpoints.checkpoint_positions[batch]
         slot = checkpoints.checkpoint_slots[batch]
-        valid = (
-            (routes[batch] > 0)
-            & (slot > 0)
-            & (pos > 0)
-            & (pos <= seqlen)
-            & (pos % DEFAULT_CHUNK_SIZE == 0)
-        )
+        valid = (routes[batch] > 0) & (slot > 0) & (pos > 0) & (pos <= seqlen) & (pos % DEFAULT_CHUNK_SIZE == 0)
         result = (
             cutlass.select_(valid, pos, -1),
             checkpoints.state_pool[cutlass.max(slot, 0), head, row, None],

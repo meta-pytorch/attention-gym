@@ -59,9 +59,7 @@ def time_compiled(weights, caches, token, pos, batch, max_len, iters):
 
 
 @torch.no_grad()
-def sweep(
-    weights, batches: list[int], ctx: int, iters: int, compiled: bool = True, stream: bool = False
-) -> list[dict]:
+def sweep(weights, batches: list[int], ctx: int, iters: int, compiled: bool = True, stream: bool = False) -> list[dict]:
     """One row per engine and batch: step time in us and tokens per second."""
     max_len = ctx + 64
     caches, token, pos = make_decode_state(weights, ctx, max_len, seed=0)
@@ -79,22 +77,16 @@ def sweep(
                 )  # fmt: skip
                 print(json.dumps(rows[-1]), flush=True)
             except torch.OutOfMemoryError:
-                print(
-                    f"ctx={ctx} batch={batch} compiled baseline skipped: out of memory", flush=True
-                )
+                print(f"ctx={ctx} batch={batch} compiled baseline skipped: out of memory", flush=True)
             torch.cuda.empty_cache()
         for streams in (False, True) if stream else (False,):
             engine = "tcgen05_stream" if streams else "tcgen05"
             try:
-                runner = QwenMegakernel(
-                    weights, max_len, engine="tcgen05", batch=batch, stream_inputs=streams
-                )
+                runner = QwenMegakernel(weights, max_len, engine="tcgen05", batch=batch, stream_inputs=streams)
             except ValueError as error:  # the batch's GEMV inputs leave too few ring stages
                 print(f"ctx={ctx} batch={batch} {engine} skipped: {error}", flush=True)
                 continue
-            batched = [
-                c.expand(batch, *c.shape).contiguous() if batch > 1 else c.clone() for c in caches
-            ]
+            batched = [c.expand(batch, *c.shape).contiguous() if batch > 1 else c.clone() for c in caches]
             runner.decode(token.reshape(1).repeat(batch), [pos] * batch, *batched)
             us = time_runner(runner, batched, iters)
             rows.append(
@@ -161,9 +153,7 @@ def main():
     parser.add_argument("--batches", nargs="+", type=int, default=[1, 2, 4, 8, 16, 32, 64])
     parser.add_argument("--contexts", nargs="+", type=int, default=[256, 1024])
     parser.add_argument("--iters", type=int, default=50)
-    parser.add_argument(
-        "--skip-compile", action="store_true", help="skip the torch.compile + CUDA graph baseline"
-    )
+    parser.add_argument("--skip-compile", action="store_true", help="skip the torch.compile + CUDA graph baseline")
     parser.add_argument(
         "--stream-inputs",
         action="store_true",

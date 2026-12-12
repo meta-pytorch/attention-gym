@@ -44,9 +44,7 @@ class Launch:
     CTA, which covers a work item, its regions and a few ring waits). Launches sharing one must
     run one at a time in stream order."""
 
-    def __init__(
-        self, op, build, device, trace: str | None = None, trace_events: int | None = None
-    ):
+    def __init__(self, op, build, device, trace: str | None = None, trace_events: int | None = None):
         device = torch.device(device)
         self.device = device
         self.workspace, self.max_ctas = op.work.launch_args(device)

@@ -18,9 +18,7 @@ from attn_gym.linear._delta_rule.warpdrive.drivers import gdn, kda
 from attn_gym.testing import cumulative_sequence_offsets, make_gdn_test_inputs
 from attn_gym.testing.kda import assert_relative_rms_within, make_kda_test_inputs
 
-pytestmark = pytest.mark.skipif(
-    not cuda_runs_sm100_kernels(), reason="warpdrive requires an SM100-family GPU"
-)
+pytestmark = pytest.mark.skipif(not cuda_runs_sm100_kernels(), reason="warpdrive requires an SM100-family GPU")
 
 WARPDRIVE = {"backend": "warpdrive"}
 TOKENS, HEADS = 4096, 2
@@ -53,9 +51,7 @@ def test_paged_prefill_runs_the_uncut_plan_on_a_chained_shape(monkeypatch, famil
     q, k, value, gate, beta = _inputs(family)
     offsets = cumulative_sequence_offsets([TOKENS])
     pool = torch.zeros(2, HEADS, 128, 128, device=device)  # slot 0 is the null route
-    paged, chunk = (
-        (paged_chunk_gdn, chunk_gdn) if family == "gdn" else (paged_chunk_kda, chunk_kda)
-    )
+    paged, chunk = (paged_chunk_gdn, chunk_gdn) if family == "gdn" else (paged_chunk_kda, chunk_kda)
     with torch.no_grad():
         output = paged(
             q,

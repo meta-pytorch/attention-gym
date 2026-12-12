@@ -51,9 +51,7 @@ def _run(q, k, v, gate, beta, cu, *, scale, state=None, final=False, tiles_per_h
     ],
     ids=["boundaries", "fp16-gqa-state", "d64-state", "dv-split-bf16gate", "ring-wrap"],
 )
-def test_kda_prefill_matches_reference(
-    lens, heads, key_heads, d, dtype, with_state, tiles, gate_dtype
-):
+def test_kda_prefill_matches_reference(lens, heads, key_heads, d, dtype, with_state, tiles, gate_dtype):
     inputs = make_kda_prefill_inputs(lens, heads, key_heads, d, dtype, gate_dtype=gate_dtype)
     state = None
     if with_state:
@@ -61,9 +59,7 @@ def test_kda_prefill_matches_reference(
         state = 0.1 * torch.randn(len(lens), heads, d, d, device="cuda", generator=gen)
     scale = d**-0.5
     o, final = _run(*inputs, scale=scale, state=state, final=with_state, tiles_per_head=tiles)
-    assert_kda_prefill_matches_reference(
-        o, final, inputs, state, scale=scale, output_final_state=with_state
-    )
+    assert_kda_prefill_matches_reference(o, final, inputs, state, scale=scale, output_final_state=with_state)
 
 
 def test_kda_prefill_ignores_the_next_sequence_past_a_ragged_tail():
@@ -85,9 +81,7 @@ def test_kda_prefill_reuses_one_compile_across_runtime_shapes():
     shapes = [((100,), 2, 1), ((64, 64, 1), 6, 3), ((5000, 1, 17), 16, 16), ((16,) * 20, 1, 1)]
     kda_prefill.compile_kda_prefill.cache_clear()
     for lens, heads, key_heads in shapes:
-        _run(
-            *make_kda_prefill_inputs(lens, heads, key_heads, 128, torch.bfloat16), scale=128**-0.5
-        )
+        _run(*make_kda_prefill_inputs(lens, heads, key_heads, 128, torch.bfloat16), scale=128**-0.5)
     info = kda_prefill.compile_kda_prefill.cache_info()
     assert info.currsize == 1, info
     assert info.hits + info.misses == len(shapes), info

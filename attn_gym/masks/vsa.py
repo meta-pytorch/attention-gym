@@ -124,9 +124,7 @@ def create_vsa_tile_metadata(
     ).reshape(-1)
     tile_starts = torch.arange(variable_block_sizes.shape[0], device=arange_device) * tile_numel
     padded_tile_indices = tile_starts[:, None] + torch.arange(tile_numel, device=arange_device)
-    valid_token_mask = (
-        torch.arange(tile_numel, device=arange_device) < variable_block_sizes[:, None]
-    )
+    valid_token_mask = torch.arange(tile_numel, device=arange_device) < variable_block_sizes[:, None]
     non_pad_index = padded_tile_indices[valid_token_mask]
     untile_combined_index = non_pad_index[reverse_tile_partition_indices]
     return VSATileMetadata(
@@ -159,8 +157,7 @@ def tile_vsa_sequence(x: Tensor, metadata: VSATileMetadata) -> Tensor:
     """
     if x.shape[-2] != metadata.total_seq_length:
         raise ValueError(
-            f"input sequence length {x.shape[-2]} must match metadata total_seq_length "
-            f"{metadata.total_seq_length}"
+            f"input sequence length {x.shape[-2]} must match metadata total_seq_length {metadata.total_seq_length}"
         )
     output = x.new_zeros(*x.shape[:-2], metadata.padded_seq_length, x.shape[-1])
     output[..., metadata.non_pad_index, :] = x[..., metadata.tile_partition_indices, :]
@@ -182,8 +179,7 @@ def untile_vsa_sequence(x: Tensor, metadata: VSATileMetadata) -> Tensor:
     """
     if x.shape[-2] != metadata.padded_seq_length:
         raise ValueError(
-            f"input sequence length {x.shape[-2]} must match metadata padded_seq_length "
-            f"{metadata.padded_seq_length}"
+            f"input sequence length {x.shape[-2]} must match metadata padded_seq_length {metadata.padded_seq_length}"
         )
     return x[..., metadata.untile_combined_index, :]
 
@@ -245,16 +241,13 @@ def pool_to_vsa_tiles(
     if tile_numel <= 0:
         raise ValueError(f"tile_numel must be positive, got {tile_numel}")
     if x.shape[-2] % tile_numel != 0:
-        raise ValueError(
-            f"sequence length {x.shape[-2]} must be divisible by tile_numel {tile_numel}"
-        )
+        raise ValueError(f"sequence length {x.shape[-2]} must be divisible by tile_numel {tile_numel}")
     tiled = x.unflatten(-2, (-1, tile_numel))
     if variable_block_sizes is None:
         return tiled.mean(dim=-2)
     if variable_block_sizes.shape != (tiled.shape[-3],):
         raise ValueError(
-            f"variable_block_sizes must have shape ({tiled.shape[-3]},), got "
-            f"{tuple(variable_block_sizes.shape)}"
+            f"variable_block_sizes must have shape ({tiled.shape[-3]},), got {tuple(variable_block_sizes.shape)}"
         )
     counts = variable_block_sizes.to(device=x.device, dtype=torch.float32).clamp_min(1)
     return (tiled.float().sum(dim=-2) / counts.view(*(1 for _ in x.shape[:-2]), -1, 1)).to(x.dtype)
@@ -300,12 +293,8 @@ def force_self_into_topk(topk_indices: Tensor, num_kv_tiles: int) -> Tensor:
     """Ensure each query tile includes the same-id KV tile when self-attending."""
     if topk_indices.shape[-2] > num_kv_tiles:
         raise ValueError("include_self=True requires Q_TILES <= KV_TILES")
-    self_indices = torch.arange(
-        topk_indices.shape[-2], device=topk_indices.device, dtype=torch.int32
-    )
-    self_indices = self_indices.view(
-        *(1 for _ in topk_indices.shape[:-2]), topk_indices.shape[-2], 1
-    )
+    self_indices = torch.arange(topk_indices.shape[-2], device=topk_indices.device, dtype=torch.int32)
+    self_indices = self_indices.view(*(1 for _ in topk_indices.shape[:-2]), topk_indices.shape[-2], 1)
     has_self = (topk_indices == self_indices).any(dim=-1, keepdim=True)
     replacement = topk_indices.clone()
     replacement[..., -1:] = self_indices
@@ -344,15 +333,11 @@ def compute_vsa_topk_indices(
     Raises:
         ValueError: If ``top_k`` is outside ``[1, KV_TILES]``.
     """
-    scores = compute_vsa_tile_scores(
-        query, key, tile_numel, scale, q_variable_block_sizes, kv_variable_block_sizes
-    )
+    scores = compute_vsa_tile_scores(query, key, tile_numel, scale, q_variable_block_sizes, kv_variable_block_sizes)
     return _select_topk_from_scores(scores, top_k, sort_indices, include_self)
 
 
-def _select_topk_from_scores(
-    scores: Tensor, top_k: int, sort_indices: bool, include_self: bool
-) -> Tensor:
+def _select_topk_from_scores(scores: Tensor, top_k: int, sort_indices: bool, include_self: bool) -> Tensor:
     if top_k <= 0 or top_k > scores.shape[-1]:
         raise ValueError(f"top_k must be in [1, {scores.shape[-1]}], got {top_k}")
     topk_indices = torch.topk(scores, k=top_k, dim=-1).indices.to(torch.int32)
@@ -398,12 +383,8 @@ def compute_vsa_coarse_attention(
         ValueError: If value shape is incompatible or ``top_k`` is invalid.
     """
     if key.shape != value.shape:
-        raise ValueError(
-            f"key and value must have the same shape, got {key.shape} and {value.shape}"
-        )
-    scores = compute_vsa_tile_scores(
-        query, key, tile_numel, scale, q_variable_block_sizes, kv_variable_block_sizes
-    )
+        raise ValueError(f"key and value must have the same shape, got {key.shape} and {value.shape}")
+    scores = compute_vsa_tile_scores(query, key, tile_numel, scale, q_variable_block_sizes, kv_variable_block_sizes)
     topk_indices = _select_topk_from_scores(scores, top_k, sort_indices, include_self)
     pooled_value = pool_to_vsa_tiles(value, tile_numel, kv_variable_block_sizes)
     probabilities = torch.softmax(scores, dim=-1)
@@ -434,31 +415,23 @@ def validate_vsa_block_mask_inputs(
         ValueError: If shapes, ranges, or block sizes are invalid.
     """
     if topk_indices.dim() != 4:
-        raise ValueError(
-            f"topk_indices must have shape (B, H, Q_TILES, TOP_K), got {topk_indices.shape}"
-        )
+        raise ValueError(f"topk_indices must have shape (B, H, Q_TILES, TOP_K), got {topk_indices.shape}")
     if tile_numel <= 0:
         raise ValueError(f"tile_numel must be positive, got {tile_numel}")
     if num_kv_tiles <= 0:
         raise ValueError(f"num_kv_tiles must be positive, got {num_kv_tiles}")
     if topk_indices.shape[-1] > num_kv_tiles:
-        raise ValueError(
-            f"TOP_K must be <= num_kv_tiles, got {topk_indices.shape[-1]} and {num_kv_tiles}"
-        )
+        raise ValueError(f"TOP_K must be <= num_kv_tiles, got {topk_indices.shape[-1]} and {num_kv_tiles}")
     if topk_indices.numel() > 0:
         min_index = topk_indices.min().item()
         max_index = topk_indices.max().item()
         if min_index < 0 or max_index >= num_kv_tiles:
-            raise ValueError(
-                f"topk_indices must be in [0, {num_kv_tiles}), got min={min_index}, "
-                f"max={max_index}"
-            )
+            raise ValueError(f"topk_indices must be in [0, {num_kv_tiles}), got min={min_index}, max={max_index}")
     if variable_block_sizes is None:
         return
     if variable_block_sizes.shape != (num_kv_tiles,):
         raise ValueError(
-            f"variable_block_sizes must have shape ({num_kv_tiles},), got "
-            f"{tuple(variable_block_sizes.shape)}"
+            f"variable_block_sizes must have shape ({num_kv_tiles},), got {tuple(variable_block_sizes.shape)}"
         )
     min_block_size = variable_block_sizes.min().item()
     max_block_size = variable_block_sizes.max().item()
@@ -547,18 +520,13 @@ def _build_vsa_block_mask(
     flash: bool,
 ) -> BlockMask:
     if topk_indices.dim() != 4:
-        raise ValueError(
-            f"topk_indices must have shape (B, H, Q_TILES, TOP_K), got {topk_indices.shape}"
-        )
+        raise ValueError(f"topk_indices must have shape (B, H, Q_TILES, TOP_K), got {topk_indices.shape}")
     if tile_numel <= 0:
         raise ValueError(f"tile_numel must be positive, got {tile_numel}")
     if num_kv_tiles <= 0:
         raise ValueError(f"num_kv_tiles must be positive, got {num_kv_tiles}")
     if flash and (kv_block_size <= 0 or tile_numel % kv_block_size != 0):
-        raise ValueError(
-            f"kv_block_size must be positive and divide tile_numel {tile_numel}, "
-            f"got {kv_block_size}"
-        )
+        raise ValueError(f"kv_block_size must be positive and divide tile_numel {tile_numel}, got {kv_block_size}")
 
     selected_indices = topk_indices.to(dtype=torch.int32).sort(dim=-1).values.contiguous()
     top_k = selected_indices.shape[-1]
@@ -586,8 +554,7 @@ def _build_vsa_block_mask(
         )
         if variable_block_sizes.shape != (num_kv_tiles,):
             raise ValueError(
-                f"variable_block_sizes must have shape ({num_kv_tiles},), got "
-                f"{tuple(variable_block_sizes.shape)}"
+                f"variable_block_sizes must have shape ({num_kv_tiles},), got {tuple(variable_block_sizes.shape)}"
             )
         mask_mod = generate_vsa_padding_mask_mod(variable_block_sizes, tile_numel)
         selected_sizes = variable_block_sizes[selected_indices.long()]
@@ -641,9 +608,7 @@ def generate_vsa_mask_mod(
         ValueError: If ``topk_indices`` has the wrong rank or ``tile_numel`` is invalid.
     """
     if topk_indices.dim() != 4:
-        raise ValueError(
-            f"topk_indices must have shape (B, H, Q_TILES, TOP_K), got {topk_indices.shape}"
-        )
+        raise ValueError(f"topk_indices must have shape (B, H, Q_TILES, TOP_K), got {topk_indices.shape}")
     if tile_numel <= 0:
         raise ValueError(f"tile_numel must be positive, got {tile_numel}")
     if variable_block_sizes is not None:
@@ -662,9 +627,7 @@ def generate_vsa_mask_mod(
     return vsa_mask_mod
 
 
-def generate_vsa_padding_mask_mod(
-    variable_block_sizes: Tensor, tile_numel: int
-) -> _mask_mod_signature:
+def generate_vsa_padding_mask_mod(variable_block_sizes: Tensor, tile_numel: int) -> _mask_mod_signature:
     """Create the lightweight partial-tile padding predicate used by direct BlockMasks.
 
     Args:
@@ -689,9 +652,7 @@ def generate_vsa_padding_mask_mod(
     return vsa_padding_mask_mod
 
 
-def lift_vsa_tile_output(
-    tile_output: Tensor, tile_numel: int, seq_len: int | None = None
-) -> Tensor:
+def lift_vsa_tile_output(tile_output: Tensor, tile_numel: int, seq_len: int | None = None) -> Tensor:
     """Expand tile-level coarse output back to token-level output.
 
     Args:
@@ -771,14 +732,11 @@ def vsa_gated_mix(
     return fine_output * gate + coarse_output * (1 - gate)
 
 
-def _lift_coarse_output(
-    fine_output: Tensor, coarse_tile_output: Tensor, tile_numel: int
-) -> Tensor:
+def _lift_coarse_output(fine_output: Tensor, coarse_tile_output: Tensor, tile_numel: int) -> Tensor:
     coarse_output = lift_vsa_tile_output(coarse_tile_output, tile_numel, fine_output.shape[-2])
     if coarse_output.shape != fine_output.shape:
         raise ValueError(
-            f"lifted coarse output shape {coarse_output.shape} must match fine output "
-            f"shape {fine_output.shape}"
+            f"lifted coarse output shape {coarse_output.shape} must match fine output shape {fine_output.shape}"
         )
     return coarse_output
 
@@ -793,9 +751,7 @@ def main(device: str = "cpu"):
     key = torch.randn(batch, heads, kv_tiles * tile_numel, head_dim, device=device)
     topk_indices = compute_vsa_topk_indices(query, key, tile_numel=tile_numel, top_k=top_k)
     mask_mod = generate_vsa_mask_mod(topk_indices, tile_numel=tile_numel)
-    visualize_attention_scores(
-        query, key, mask_mod=mask_mod, device=device, name=mask_mod.__name__
-    )
+    visualize_attention_scores(query, key, mask_mod=mask_mod, device=device, name=mask_mod.__name__)
 
 
 if __name__ == "__main__":

@@ -16,9 +16,12 @@ from typing import NamedTuple
 import torch
 
 from attn_gym._backends.arch import get_device_properties
+from attn_gym.warpdrive.primitives.ragged_tma import (
+    new_tma_slots,
+    tma_slot_rows,
+)
 
 from ..piece_chain import choose_pieces, piece_table_layout
-from ..ragged import new_tma_slots, tma_slot_rows
 from ..work_tables import (
     WORK_ITEM_FIELDS,
     chunk_scratch_rows,
@@ -88,18 +91,14 @@ class SummaryCost(NamedTuple):
     fill: float  # slowdown of a piece's chunk steps on a full grid
 
 
-def summary_span(
-    tokens: int, num_seqs: int, heads: int, device, *, b_t: int, cost: SummaryCost
-) -> int:
+def summary_span(tokens: int, num_seqs: int, heads: int, device, *, b_t: int, cost: SummaryCost) -> int:
     """Chunks per piece of a split summary, 0 to run every subsequence uncut (see NOTE
     [Summary split cost])."""
     return _summary_span(tokens, num_seqs, heads, _num_sm(device), b_t, cost)
 
 
 @functools.lru_cache(maxsize=256)
-def _summary_span(
-    tokens: int, num_seqs: int, heads: int, num_sm: int, b_t: int, cost: SummaryCost
-) -> int:
+def _summary_span(tokens: int, num_seqs: int, heads: int, num_sm: int, b_t: int, cost: SummaryCost) -> int:
     num_seqs = max(1, num_seqs)
     chunks = -(-tokens // (b_t * num_seqs))
     wave = num_sm // max(1, heads)
@@ -277,7 +276,7 @@ def split_scratch(
 def tma_slots(*, tensors: int, b_t: int, keys: int, device) -> torch.Tensor:
     """One TMA descriptor slot buffer shared by the kernels of a forward or backward call. They
     run one after another; each uses at most ``tensors`` ragged tensors and ``keys`` item keys
-    (ordering contract: ``ragged.sequence_descriptors``)."""
+    (ordering contract: ``ragged_tma.segment_descriptors``)."""
     return new_tma_slots(tma_slot_rows(tensors, b_t, keys), device)
 
 

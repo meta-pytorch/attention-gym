@@ -24,9 +24,7 @@ if torch.cuda.is_available():
 
 # Both backends cover default and non-default scales. Triton also checks 0.25, which equals
 # the default at head_dim=16 in the compile tests but not at head_dim=8 in joint normalization.
-IMPLEMENTATION_SCALE_CASES = [
-    (impl, options, scale) for impl, options in IMPLEMENTATIONS for scale in (None, 0.125)
-]
+IMPLEMENTATION_SCALE_CASES = [(impl, options, scale) for impl, options in IMPLEMENTATIONS for scale in (None, 0.125)]
 if torch.cuda.is_available():
     IMPLEMENTATION_SCALE_CASES.append((Impl.FUSED, {"backend": "triton"}, 0.25))
 
@@ -175,9 +173,7 @@ def test_selected_block_only_manual(impl, attention):
     # For each query position, gather 3 vectors from sparse_kv
     gathered = sparse_kv[0, 0, kv_indices[0]]  # (4, 3, 8)
     q = query[0, 0]  # (4, 8)
-    scores_manual = (
-        torch.bmm(q.unsqueeze(1), gathered.transpose(-2, -1)).squeeze(1) / scale
-    )  # (4, 3)
+    scores_manual = torch.bmm(q.unsqueeze(1), gathered.transpose(-2, -1)).squeeze(1) / scale  # (4, 3)
     # Sink softmax with sink=0
     max_s = scores_manual.max(dim=-1, keepdim=True).values
     max_s = torch.maximum(max_s, torch.zeros_like(max_s))
@@ -221,9 +217,7 @@ def test_joint_normalization(impl, attention, scale):
 
     kv_indices = torch.tensor([[[0, 1], [1, 2], [0, 2], [1, 0]]], device=device)
 
-    out = attention(
-        query, local_kv, sparse_kv, kv_indices, sink, sliding_window_size=window, scale=scale
-    )
+    out = attention(query, local_kv, sparse_kv, kv_indices, sink, sliding_window_size=window, scale=scale)
 
     # --- Manual: single softmax over gathered sparse + local window + sink ---
     resolved_scale = d**-0.5 if scale is None else scale
@@ -250,9 +244,7 @@ def test_joint_normalization(impl, attention, scale):
         probs_with_sink = torch.softmax(logits_with_sink, dim=0)
 
         # Verify probs sum to 1 (joint normalization)
-        assert torch.allclose(
-            probs_with_sink.sum(), torch.ones(1, device=device, dtype=dtype), atol=1e-10
-        )
+        assert torch.allclose(probs_with_sink.sum(), torch.ones(1, device=device, dtype=dtype), atol=1e-10)
 
         # Drop the sink prob, compute output
         probs = probs_with_sink[:-1]
@@ -358,9 +350,7 @@ def test_float32_attention_sink(impl, attention):
         sliding_window_size=2,
         impl=Impl.REFERENCE,
     )
-    actual = attention(
-        query, local_kv, sparse_kv, kv_indices, attention_sink, sliding_window_size=2
-    )
+    actual = attention(query, local_kv, sparse_kv, kv_indices, attention_sink, sliding_window_size=2)
 
     assert actual.dtype == torch.bfloat16
     assert_matches_low_precision_eager(
@@ -399,23 +389,13 @@ def test_eager_bfloat16_mixed_precision_schedule():
     )
     query_positions = torch.arange(seq_len)[:, None]
     key_positions = torch.arange(seq_len)[None, :]
-    local_valid = (key_positions <= query_positions) & (
-        key_positions >= query_positions - window + 1
-    )
-    local_mask = torch.zeros(seq_len, seq_len, dtype=torch.float32).masked_fill(
-        ~local_valid, -float("inf")
-    )
-    attention_mask = torch.cat([sparse_mask, local_mask.expand(batch, -1, -1)], dim=-1).unsqueeze(
-        1
-    )
+    local_valid = (key_positions <= query_positions) & (key_positions >= query_positions - window + 1)
+    local_mask = torch.zeros(seq_len, seq_len, dtype=torch.float32).masked_fill(~local_valid, -float("inf"))
+    attention_mask = torch.cat([sparse_mask, local_mask.expand(batch, -1, -1)], dim=-1).unsqueeze(1)
     attention_kv = torch.cat([sparse_kv, local_kv], dim=-2)
-    logits = (query.float() @ attention_kv.float().transpose(-2, -1)) / math.sqrt(
-        head_dim
-    ) + attention_mask
+    logits = (query.float() @ attention_kv.float().transpose(-2, -1)) / math.sqrt(head_dim) + attention_mask
     sink_logits = attention_sink.float()[None, :, None, None].expand(batch, -1, seq_len, 1)
-    probabilities = torch.softmax(torch.cat([logits, sink_logits], dim=-1), dim=-1)[..., :-1].to(
-        torch.bfloat16
-    )
+    probabilities = torch.softmax(torch.cat([logits, sink_logits], dim=-1), dim=-1)[..., :-1].to(torch.bfloat16)
     expected = (probabilities.float() @ attention_kv.float()).to(torch.bfloat16)
 
     actual = gather_attn(
@@ -464,9 +444,7 @@ def test_repeated_indices_backends_match(num_repeats, sliding_window_size):
     torch.manual_seed(0)
     query = torch.randn(b, h, s, d, device=device, dtype=dtype, requires_grad=True)
     local_kv = torch.randn(b, h, s, d, device=device, dtype=dtype, requires_grad=True)
-    sparse_kv = torch.randn(
-        b, h, sparse_seq_len, d, device=device, dtype=dtype, requires_grad=True
-    )
+    sparse_kv = torch.randn(b, h, sparse_seq_len, d, device=device, dtype=dtype, requires_grad=True)
     sink = torch.randn(h, device=device, dtype=dtype, requires_grad=True)
 
     # All slots repeat position 2
@@ -535,9 +513,7 @@ def test_mixed_repeated_and_unique_indices_backends_match():
         device=device,
     )
 
-    out_eager = gather_attn(
-        query, local_kv, sparse_kv, kv_indices, sink, sliding_window_size=3, impl=Impl.REFERENCE
-    )
+    out_eager = gather_attn(query, local_kv, sparse_kv, kv_indices, sink, sliding_window_size=3, impl=Impl.REFERENCE)
     out_triton = gather_attn(
         query,
         local_kv,
@@ -565,14 +541,10 @@ def test_mixed_repeated_and_unique_indices_backends_match():
 @pytest.mark.full_autotune
 def test_shared_kv_schedule_matches_eager(shared_kv_schedule_inputs):
     """The default atomic shared-KV path matches eager forward and gradients."""
-    query, local_kv, sparse_kv, kv_indices, attention_sink, cu_seqlens, cu_seqlens_k = (
-        shared_kv_schedule_inputs
-    )
+    query, local_kv, sparse_kv, kv_indices, attention_sink, cu_seqlens, cu_seqlens_k = shared_kv_schedule_inputs
     kv_indices = kv_indices.to(torch.int32)
     differentiable_inputs = query, local_kv, sparse_kv, attention_sink
-    high_precision_inputs = tuple(
-        tensor.detach().double().requires_grad_(True) for tensor in differentiable_inputs
-    )
+    high_precision_inputs = tuple(tensor.detach().double().requires_grad_(True) for tensor in differentiable_inputs)
 
     high_precision_expected = gather_attn(
         high_precision_inputs[0],
@@ -640,9 +612,7 @@ def test_shared_kv_schedule_matches_eager(shared_kv_schedule_inputs):
 @pytest.mark.full_autotune
 def test_shared_kv_schedule_deterministic_backward(shared_kv_schedule_inputs):
     """Deterministic mode retains the output-owned shared-KV backward schedule."""
-    query, local_kv, sparse_kv, kv_indices, attention_sink, cu_seqlens, cu_seqlens_k = (
-        shared_kv_schedule_inputs
-    )
+    query, local_kv, sparse_kv, kv_indices, attention_sink, cu_seqlens, cu_seqlens_k = shared_kv_schedule_inputs
     differentiable_inputs = query, local_kv, sparse_kv, attention_sink
     was_enabled = torch.are_deterministic_algorithms_enabled()
     was_warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
@@ -672,16 +642,12 @@ def test_shared_kv_schedule_deterministic_backward(shared_kv_schedule_inputs):
         )
         grad_output = torch.randn_like(expected)
         expected_grads = torch.autograd.grad(expected, differentiable_inputs, grad_output)
-        actual_grads = torch.autograd.grad(
-            actual, differentiable_inputs, grad_output, retain_graph=True
-        )
+        actual_grads = torch.autograd.grad(actual, differentiable_inputs, grad_output, retain_graph=True)
         repeated_grads = torch.autograd.grad(actual, differentiable_inputs, grad_output)
     finally:
         torch.use_deterministic_algorithms(was_enabled, warn_only=was_warn_only)
 
-    for actual_grad, repeated_grad, expected_grad in zip(
-        actual_grads, repeated_grads, expected_grads, strict=True
-    ):
+    for actual_grad, repeated_grad, expected_grad in zip(actual_grads, repeated_grads, expected_grads, strict=True):
         torch.testing.assert_close(actual_grad, expected_grad, atol=0.06, rtol=0.03)
         torch.testing.assert_close(repeated_grad, actual_grad, atol=0, rtol=0)
 
@@ -764,9 +730,7 @@ def test_shared_kv_schedule_single_branch(heads, seq_len, head_dim, topk, window
         dtype=torch.bfloat16,
         requires_grad=True,
     )
-    local_kv = torch.randn(
-        batch, 1, seq_len, head_dim, device="cuda", dtype=torch.bfloat16, requires_grad=True
-    )
+    local_kv = torch.randn(batch, 1, seq_len, head_dim, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     sparse_kv = torch.randn(
         batch,
         1,
@@ -782,9 +746,7 @@ def test_shared_kv_schedule_single_branch(heads, seq_len, head_dim, topk, window
         kv_indices[:, 1::4, 1] = kv_indices[:, 1::4, 0]
     attention_sink = torch.randn(heads, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     differentiable_inputs = query, local_kv, sparse_kv, attention_sink
-    high_precision_inputs = tuple(
-        tensor.detach().double().requires_grad_(True) for tensor in differentiable_inputs
-    )
+    high_precision_inputs = tuple(tensor.detach().double().requires_grad_(True) for tensor in differentiable_inputs)
 
     high_precision_expected = gather_attn(
         high_precision_inputs[0],
@@ -814,9 +776,7 @@ def test_shared_kv_schedule_single_branch(heads, seq_len, head_dim, topk, window
         kernel_options={"backend": "triton"},
     )
     grad_output = torch.randn_like(expected)
-    high_precision_grads = torch.autograd.grad(
-        high_precision_expected, high_precision_inputs, grad_output.double()
-    )
+    high_precision_grads = torch.autograd.grad(high_precision_expected, high_precision_inputs, grad_output.double())
     expected_grads = torch.autograd.grad(expected, differentiable_inputs, grad_output)
     actual_grads = torch.autograd.grad(actual, differentiable_inputs, grad_output)
 
@@ -842,12 +802,10 @@ def test_shared_kv_schedule_dsv4_forward():
     sparse_seq_len, topk, window = 512, 512, 128
     query = torch.randn(batch, heads, seq_len, head_dim, device="cuda", dtype=torch.bfloat16)
     local_kv = torch.randn(batch, 1, seq_len, head_dim, device="cuda", dtype=torch.bfloat16)
-    sparse_kv = torch.randn(
-        batch, 1, sparse_seq_len, head_dim, device="cuda", dtype=torch.bfloat16
+    sparse_kv = torch.randn(batch, 1, sparse_seq_len, head_dim, device="cuda", dtype=torch.bfloat16)
+    kv_indices = torch.stack([torch.randperm(sparse_seq_len, device="cuda")[:topk] for _ in range(seq_len)]).unsqueeze(
+        0
     )
-    kv_indices = torch.stack(
-        [torch.randperm(sparse_seq_len, device="cuda")[:topk] for _ in range(seq_len)]
-    ).unsqueeze(0)
     kv_indices[:, :4, -3:] = -1
     attention_sink = torch.randn(heads, device="cuda", dtype=torch.float32)
 
@@ -896,9 +854,7 @@ def test_shared_kv_schedule_dsv4_forward():
 @pytest.mark.skipif(not SHARED_KV_AVAILABLE, reason="Ampere or newer GPU required")
 def test_shared_kv_schedule_torch_compile_fullgraph(shared_kv_schedule_inputs):
     """The shared-KV Triton forward and backward compile without graph breaks."""
-    query, local_kv, sparse_kv, kv_indices, attention_sink, cu_seqlens, cu_seqlens_k = (
-        shared_kv_schedule_inputs
-    )
+    query, local_kv, sparse_kv, kv_indices, attention_sink, cu_seqlens, cu_seqlens_k = shared_kv_schedule_inputs
     differentiable_inputs = query, local_kv, sparse_kv, attention_sink
 
     def fn(query, local_kv, sparse_kv, kv_indices, attention_sink, cu_seqlens, cu_seqlens_k):
@@ -915,9 +871,7 @@ def test_shared_kv_schedule_torch_compile_fullgraph(shared_kv_schedule_inputs):
         )
 
     compiled_fn = torch.compile(fn, fullgraph=True)
-    compiled_inputs = tuple(
-        tensor.detach().clone().requires_grad_(True) for tensor in differentiable_inputs
-    )
+    compiled_inputs = tuple(tensor.detach().clone().requires_grad_(True) for tensor in differentiable_inputs)
     compiled_query, compiled_local_kv, compiled_sparse_kv, compiled_sink = compiled_inputs
     expected = fn(query, local_kv, sparse_kv, kv_indices, attention_sink, cu_seqlens, cu_seqlens_k)
     actual = compiled_fn(
@@ -988,9 +942,7 @@ def test_repeated_inputs_torch_compile_fullgraph(case, heads):
                 "sparse_kv": inputs["local_kv"].detach().clone().requires_grad_(True),
             }
             output = gather_attn(**split, **options)
-            pool_grad = torch.add(
-                *torch.autograd.grad(output, (split["local_kv"], split["sparse_kv"]), grad_output)
-            )
+            pool_grad = torch.add(*torch.autograd.grad(output, (split["local_kv"], split["sparse_kv"]), grad_output))
             pairs += [(result[2], pool_grad) for result in results]
     finally:
         torch.use_deterministic_algorithms(previous)
@@ -1057,18 +1009,14 @@ def test_torch_compile_fullgraph_backward(impl, attention, scale):
     _, kv_indices = torch.topk(scores, k=topk, dim=-1)
 
     def fn(query, local_kv, sparse_kv, sink):
-        return attention(
-            query, local_kv, sparse_kv, kv_indices, sink, sliding_window_size=window, scale=scale
-        )
+        return attention(query, local_kv, sparse_kv, kv_indices, sink, sliding_window_size=window, scale=scale)
 
     compiled_fn = torch.compile(fn, fullgraph=True)
 
     # Eager reference
     query_ref = torch.randn(b, h, s, d, device=device, dtype=dtype, requires_grad=True)
     local_kv_ref = torch.randn(b, h, s, d, device=device, dtype=dtype, requires_grad=True)
-    sparse_kv_ref = torch.randn(
-        b, h, sparse_seq_len, d, device=device, dtype=dtype, requires_grad=True
-    )
+    sparse_kv_ref = torch.randn(b, h, sparse_seq_len, d, device=device, dtype=dtype, requires_grad=True)
     sink_ref = torch.randn(h, device=device, dtype=dtype, requires_grad=True)
 
     out_ref = fn(query_ref, local_kv_ref, sparse_kv_ref, sink_ref)
@@ -1115,9 +1063,7 @@ def test_repeated_indices_manual_forward_and_backward():
     #             query 2 selects [1,3,3] (pos 1 once, pos 3 twice)
     kv_indices = torch.tensor([[[0, 0, 1], [2, 2, 2], [1, 3, 3]]])
 
-    out = gather_attn(
-        query, local_kv, sparse_kv, kv_indices, sink, sliding_window_size=0, impl=Impl.REFERENCE
-    )
+    out = gather_attn(query, local_kv, sparse_kv, kv_indices, sink, sliding_window_size=0, impl=Impl.REFERENCE)
 
     # --- Manual forward ---
     scale = d**0.5

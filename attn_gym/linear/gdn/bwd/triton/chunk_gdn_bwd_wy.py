@@ -429,9 +429,7 @@ _wy = TritonTuner(
     ],
     key=tuning_key("k", "H", "HK", "K", "V", "IS_VARLEN"),
     prune=lambda configs, a: [
-        config
-        for config in configs
-        if config.kwargs["BK"] <= a["K"] and config.kwargs["BV"] <= a["V"]
+        config for config in configs if config.kwargs["BK"] <= a["K"] and config.kwargs["BV"] <= a["V"]
     ],
 )
 
@@ -528,16 +526,12 @@ def chunk_gdn_bwd_wy(
     groups = value_heads // key_heads
     key_tiles = triton.cdiv(key_dim, block_key)
     device = q.device
-    d_q_expanded = torch.empty(
-        (batch, tokens, value_heads, key_dim), dtype=torch.float32, device=device
-    )
+    d_q_expanded = torch.empty((batch, tokens, value_heads, key_dim), dtype=torch.float32, device=device)
     d_k_direct = torch.empty_like(d_q_expanded)
     d_k_wy = torch.empty_like(d_q_expanded)
     d_w = torch.empty(w.shape, dtype=w.dtype, device=device)
     d_value = torch.empty(v.shape, dtype=v.dtype, device=device)
-    d_gate_direct = torch.empty(
-        (key_tiles, batch, tokens, value_heads), dtype=cumulative_gate.dtype, device=device
-    )
+    d_gate_direct = torch.empty((key_tiles, batch, tokens, value_heads), dtype=cumulative_gate.dtype, device=device)
     d_gate_wy = torch.empty(cumulative_gate.shape, dtype=cumulative_gate.dtype, device=device)
     # Gate parameter reductions include the physical suffix, which the reverse scan never writes.
     allocate_gate = torch.empty if metadata is None else torch.zeros

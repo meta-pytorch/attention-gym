@@ -49,9 +49,7 @@ PLANS = [
 LAYOUTS = {"vllm_page": (11, 17), "slot_stride": (1, 2)}
 
 
-def _inputs(
-    variant: str, tokens: int, *, dim: int = 128, seed: int = 73
-) -> tuple[torch.Tensor, ...]:
+def _inputs(variant: str, tokens: int, *, dim: int = 128, seed: int = 73) -> tuple[torch.Tensor, ...]:
     if variant == "gdn":
         return make_gdn_test_inputs(tokens, key_heads=1, value_heads=2, key_dim=dim, seed=seed)[:5]
     return make_kda_test_inputs(tokens, heads=2, seed=seed)
@@ -82,9 +80,7 @@ def _paged(variant, inputs, pool, routes, cu_seqlens, mask):
 @pytest.mark.parametrize("pool_dtype", [torch.float32, torch.bfloat16])
 # The alignment contract also covers GDN at K=V=64.
 @pytest.mark.parametrize(("variant", "plan"), [*PLANS, ("gdn", "d64")])
-def test_unaligned_pool_matches_aligned_pool(
-    variant: str, plan: str, pool_dtype: torch.dtype, layout: str
-) -> None:
+def test_unaligned_pool_matches_aligned_pool(variant: str, plan: str, pool_dtype: torch.dtype, layout: str) -> None:
     """Resumed, fresh, empty and null routes give the aligned pool's outputs and slot bits, and
     the page padding around each slot stays untouched."""
     num_sequences = _sequence_count(variant, plan, 9)
@@ -92,15 +88,11 @@ def test_unaligned_pool_matches_aligned_pool(
     dim = 64 if plan == "d64" else 128
     inputs = _inputs(variant, sum(lengths), dim=dim)
     cu_seqlens = cumulative_sequence_offsets(lengths)
-    routes = torch.tensor(
-        [3, 2, 4, 0, 5, -1, 1, 6, 7] + [0] * (num_sequences - 9), device="cuda", dtype=torch.int32
-    )
+    routes = torch.tensor([3, 2, 4, 0, 5, -1, 1, 6, 7] + [0] * (num_sequences - 9), device="cuda", dtype=torch.int32)
     mask = torch.ones(num_sequences, device="cuda", dtype=torch.bool)
     mask[1] = mask[6] = False
     prefix, suffix = LAYOUTS[layout]
-    storage, pool = strided_state_pool(
-        9, 2, dim, dim, prefix=prefix, suffix=suffix, dtype=pool_dtype
-    )
+    storage, pool = strided_state_pool(9, 2, dim, dim, prefix=prefix, suffix=suffix, dtype=pool_dtype)
     storage.mul_(0.01)
     assert paged_state_align(pool) < 16
     original_storage = storage.clone()
@@ -119,9 +111,7 @@ def test_unaligned_pool_matches_aligned_pool(
 @pytest.mark.parametrize("pool_dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize(("variant", "invariant"), [("gdn", False), ("kda", False), ("kda", True)])
 @torch.no_grad()
-def test_checkpoint_and_seed_access_only_their_slots(
-    variant: str, invariant: bool, pool_dtype: torch.dtype
-) -> None:
+def test_checkpoint_and_seed_access_only_their_slots(variant: str, invariant: bool, pool_dtype: torch.dtype) -> None:
     # A one-element gap cycles through every possible row alignment. The final seeded slot
     # ends exactly at the allocation boundary (run under memcheck with the allocator disabled).
     storage, pool = strided_state_pool(11, 2, 128, 128, prefix=1, suffix=0, dtype=pool_dtype)
@@ -157,9 +147,7 @@ def test_checkpoint_and_seed_access_only_their_slots(
 @pytest.mark.parametrize("pool_dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize(("variant", "invariant"), [("gdn", False), ("kda", False), ("kda", True)])
 @torch.no_grad()
-def test_null_routes_need_no_running_pool(
-    variant: str, invariant: bool, pool_dtype: torch.dtype
-) -> None:
+def test_null_routes_need_no_running_pool(variant: str, invariant: bool, pool_dtype: torch.dtype) -> None:
     lengths = (65, 64)
     inputs = _inputs(variant, sum(lengths))
     empty = torch.empty((0, 2, 128, 128), dtype=pool_dtype, device="cuda")
@@ -192,9 +180,7 @@ def test_bf16_pool_replays_changed_routes_without_copying(
     lengths = (17, 0, 0, 19, 23, 0, 0) + (0,) * (num_sequences - 7)
     inputs = _inputs(variant, sum(lengths), seed=71)
     cu_seqlens = cumulative_sequence_offsets(lengths)
-    routes = torch.tensor(
-        [3, 2, 4, 0, -1, 1, 0] + [0] * (num_sequences - 7), device="cuda", dtype=torch.int32
-    )
+    routes = torch.tensor([3, 2, 4, 0, -1, 1, 0] + [0] * (num_sequences - 7), device="cuda", dtype=torch.int32)
     mask = torch.ones(num_sequences, device="cuda", dtype=torch.bool)
     mask[1] = False
     storage, pool = strided_state_pool(6, 2, 128, 128, prefix=8, suffix=8, dtype=torch.bfloat16)
@@ -314,9 +300,7 @@ def test_bf16_pool_all_empty_matches_fused(variant: str) -> None:
 @pytest.mark.parametrize("variant", ["gdn", "kda"])
 def test_pool_dtype_and_alignment_select_the_compiled_abi(variant: str) -> None:
     """Pool dtype and row alignment specialize; address, slot stride, and token count do not."""
-    bundle = importlib.import_module(
-        f"attn_gym.linear._delta_rule.warpdrive.bundles.{variant}_warmup_forward"
-    )
+    bundle = importlib.import_module(f"attn_gym.linear._delta_rule.warpdrive.bundles.{variant}_warmup_forward")
     compile_fn = bundle._compile_warmup_forward
     compile_fn.cache_clear()
     routes = torch.tensor([1, 2], device="cuda", dtype=torch.int32)

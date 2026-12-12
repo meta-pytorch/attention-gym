@@ -93,9 +93,7 @@ def test_blackwell_decode_dispatch(
     ("key_dim", "value_dim", "supports_maxnreg"),
     [(64, 128, True), (128, 64, True), (128, 128, False)],
 )
-def test_kda_cap_requires_measured_dimensions_and_backend(
-    key_dim: int, value_dim: int, supports_maxnreg: bool
-):
+def test_kda_cap_requires_measured_dimensions_and_backend(key_dim: int, value_dim: int, supports_maxnreg: bool):
     _, _, _, maxnreg = _decode_launch_config(
         33,
         32,

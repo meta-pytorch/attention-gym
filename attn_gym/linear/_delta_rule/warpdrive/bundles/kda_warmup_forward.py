@@ -30,7 +30,7 @@
 walk, warmup only), the work-table prologue (with the prep's chunk row table), the shared prep and
 the prefill issued from a single host, so the Python side crosses into the DSL once per call.
 Every kernel is a warpdrive kernel (``work_tables``, ``kda_prep``, ``kda_prefill`` /
-``kda_prep_prefill``) addressing every sequence through ``ragged`` descriptors."""
+``kda_prep_prefill``) addressing every sequence through ``ragged_tma`` descriptors."""
 
 from functools import partial
 
@@ -41,6 +41,7 @@ from cutlass import cute
 
 from attn_gym._backends.cute.utils import requires_int64_abi
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache
+from attn_gym.warpdrive.primitives.ragged_tma import make_fake_tma_slots
 
 from .. import kda_prefill, kda_prep, kda_prep_prefill, work_tables
 from ..common import KDA_B_T as B_T
@@ -69,7 +70,6 @@ from .tvm_ffi import (
     make_dynamic_signature_tensor,
     make_paged_route_signatures,
     paged_pool_signature,
-    tma_slots_signature,
     work_items_signature,
 )
 
@@ -323,9 +323,7 @@ def _compile_warmup_forward(
         return tensor(dtype, 4)
 
     routes, mask = (
-        make_paged_route_signatures(cute.sym_int(), has_initial_state=paged_state == 2)
-        if paged_state
-        else (None, None)
+        make_paged_route_signatures(cute.sym_int(), has_initial_state=paged_state == 2) if paged_state else (None, None)
     )
 
     name = (
@@ -368,7 +366,7 @@ def _compile_warmup_forward(
         tensor(cutlass.Float32, 3) if prep else None,  # prep_diag
         tensor(cutlass.Int32, 2) if prep else None,  # prep_rows
         counter() if prep else None,  # prep_row_count
-        tma_slots_signature(extent()),
+        make_fake_tma_slots(extent()),
         cutlass.Int32(0),  # pieces
         tensor(cutlass.Float32, 5) if entry_states else None,
         make_checkpoint_signature(checkpoint_dtype, i64),
@@ -437,27 +435,16 @@ def _validate_launch(
         state_indices=state_indices,
     )
     dim_v = v.shape[2]
-    if (
-        num_sm < 1
-        or tiles_per_head < 1
-        or dim_v % tiles_per_head
-        or (split and tiles_per_head != 1)
-    ):
-        raise ValueError(
-            "num_sm must be positive and tiles_per_head must divide d_v (1 under the split table)"
-        )
+    if num_sm < 1 or tiles_per_head < 1 or dim_v % tiles_per_head or (split and tiles_per_head != 1):
+        raise ValueError("num_sm must be positive and tiles_per_head must divide d_v (1 under the split table)")
     if n_tiles != num_seqs * heads_out * tiles_per_head:
         raise ValueError("n_tiles must equal sequences x output heads x tiles_per_head")
     if paged:
-        validate_tensor(
-            "state_indices", state_indices, (num_seqs,), ("int32",), align=4, compact=True
-        )
+        validate_tensor("state_indices", state_indices, (num_seqs,), ("int32",), align=4, compact=True)
     table_rows = n_tiles
     if split:
         if ideal_chunks:
-            table_rows = work_tables.max_work_items(
-                tokens, num_seqs, heads_out, ideal_chunks, b_t, num_sm
-            )
+            table_rows = work_tables.max_work_items(tokens, num_seqs, heads_out, ideal_chunks, b_t, num_sm)
         validate_tensor(
             "item_scratch",
             item_scratch,
@@ -496,9 +483,7 @@ def _validate_launch(
             ("prep_q_decay", prep_q_decay),
             ("prep_t", prep_t),
         ):
-            validate_tensor(
-                name, tensor, (None, heads_out, b_t, dim_k), io, tma=True, min_rows=rows
-            )
+            validate_tensor(name, tensor, (None, heads_out, b_t, dim_k), io, tma=True, min_rows=rows)
         validate_tensor(
             "prep_a",
             prep_a,
@@ -507,9 +492,7 @@ def _validate_launch(
             tma=True,
             min_rows=rows,
         )
-        validate_tensor(
-            "prep_diag", prep_diag, (None, heads_out, dim_k), ("float32",), tma=True, min_rows=rows
-        )
+        validate_tensor("prep_diag", prep_diag, (None, heads_out, dim_k), ("float32",), tma=True, min_rows=rows)
         validate_tensor("prep_rows", prep_rows, (None, 4), ("int32",), compact=True, min_rows=rows)
         validate_tensor("prep_row_count", prep_row_count, (None,), ("int32",), align=4, min_rows=1)
 

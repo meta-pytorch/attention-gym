@@ -220,9 +220,7 @@ class DeltaRuleAttention(nn.Module):
         if hidden_size < 1 or num_heads < 1 or head_dim < 1:
             raise ValueError("hidden_size, num_heads, and head_dim must be positive")
         if short_conv_kernel_size < 1:
-            raise ValueError(
-                f"short_conv_kernel_size must be positive, got {short_conv_kernel_size}"
-            )
+            raise ValueError(f"short_conv_kernel_size must be positive, got {short_conv_kernel_size}")
         if backend not in ("reference", "fused"):
             raise ValueError(f"backend must be 'reference' or 'fused', got {backend!r}")
         if variant not in ("kda", "gdn"):
@@ -232,18 +230,14 @@ class DeltaRuleAttention(nn.Module):
         # Default calls may run warpdrive, whose gate range is narrower than the fused kernels'.
         core_backend = (kernel_options or {}).get("backend", "auto")
         max_magnitude = (
-            MAX_GATE_LOWER_BOUND_MAGNITUDE
-            if core_backend == "fused"
-            else WARPDRIVE_MAX_GATE_LOWER_BOUND_MAGNITUDE
+            MAX_GATE_LOWER_BOUND_MAGNITUDE if core_backend == "fused" else WARPDRIVE_MAX_GATE_LOWER_BOUND_MAGNITUDE
         )
         if variant == "kda" and backend == "fused" and lower_bound < -max_magnitude:
             raise ValueError(
-                f"the {core_backend} KDA core requires lower_bound >= {-max_magnitude:.3f}, "
-                f"got {lower_bound}"
+                f"the {core_backend} KDA core requires lower_bound >= {-max_magnitude:.3f}, got {lower_bound}"
             )
         if backend == "fused" and (
-            (variant == "kda" and head_dim != 128)
-            or (variant == "gdn" and head_dim not in (64, 128))
+            (variant == "kda" and head_dim != 128) or (variant == "gdn" and head_dim not in (64, 128))
         ):
             requirement = "128" if variant == "kda" else "64 or 128"
             raise ValueError(f"the fused {variant} backend requires head_dim={requirement}")
@@ -262,9 +256,7 @@ class DeltaRuleAttention(nn.Module):
         self.enable_graph_annotations = enable_graph_annotations
         self.mask_inactive_capacity = mask_inactive_capacity
         self.compute_dtype = (
-            (torch.bfloat16 if backend == "fused" else torch.float32)
-            if compute_dtype is None
-            else compute_dtype
+            (torch.bfloat16 if backend == "fused" else torch.float32) if compute_dtype is None else compute_dtype
         )
         if backend == "fused" and self.compute_dtype not in (torch.float16, torch.bfloat16):
             raise ValueError("the fused backend requires compute_dtype float16 or bfloat16")
@@ -290,9 +282,7 @@ class DeltaRuleAttention(nn.Module):
             dt_bias_shape = (num_heads,)
         self.g_a_proj = nn.Linear(hidden_size, head_dim, bias=False, **factory_kwargs)
         self.g_b_proj = nn.Linear(head_dim, projection_size, bias=False, **factory_kwargs)
-        self.output_norm_weight = nn.Parameter(
-            torch.ones(head_dim, device=device, dtype=torch.float32)
-        )
+        self.output_norm_weight = nn.Parameter(torch.ones(head_dim, device=device, dtype=torch.float32))
         self.out_proj = nn.Linear(projection_size, hidden_size, bias=False, **factory_kwargs)
         self.A_log = nn.Parameter(torch.zeros(num_heads, device=device, dtype=torch.float32))
         self.dt_bias = nn.Parameter(torch.zeros(dt_bias_shape, device=device, dtype=torch.float32))
@@ -309,8 +299,7 @@ class DeltaRuleAttention(nn.Module):
         """Apply the delta rule and optionally return recurrent and short-convolution states."""
         if hidden_states.ndim != 3 or hidden_states.shape[-1] != self.hidden_size:
             raise ValueError(
-                f"hidden_states must have shape [B, T, {self.hidden_size}], "
-                f"got {tuple(hidden_states.shape)}"
+                f"hidden_states must have shape [B, T, {self.hidden_size}], got {tuple(hidden_states.shape)}"
             )
         batch, tokens, _ = hidden_states.shape
         if batch == 0 or tokens == 0:
@@ -321,9 +310,7 @@ class DeltaRuleAttention(nn.Module):
         expected_state = (state_batch, self.num_heads, self.head_dim, self.head_dim)
         if initial_state is not None:
             if initial_state.shape != expected_state:
-                raise ValueError(
-                    f"initial_state must have shape {expected_state}, got {tuple(initial_state.shape)}"
-                )
+                raise ValueError(f"initial_state must have shape {expected_state}, got {tuple(initial_state.shape)}")
             initial_state = initial_state.to(device=hidden_states.device, dtype=torch.float32)
         return self.run_stages(
             hidden_states,
@@ -427,8 +414,7 @@ class DeltaRuleAttention(nn.Module):
         if initial_state is not None:
             if initial_state.shape != expected_state:
                 raise ValueError(
-                    f"initial_conv_state must have shape {expected_state}, "
-                    f"got {tuple(initial_state.shape)}"
+                    f"initial_conv_state must have shape {expected_state}, got {tuple(initial_state.shape)}"
                 )
             initial_state = initial_state.to(device=qkv.device, dtype=qkv.dtype).contiguous()
 
@@ -673,9 +659,7 @@ def run_training_step(
         routing=routing,
         return_final_state=True,
     )
-    return result, training_gradients(
-        module, result, hidden_states, target, state_index, loss_scale, annotate=annotate
-    )
+    return result, training_gradients(module, result, hidden_states, target, state_index, loss_scale, annotate=annotate)
 
 
 def training_gradients(
@@ -717,12 +701,8 @@ def validate_against_reference(
     assert batch.global_hidden is not None and batch.global_target is not None
     reference_hidden = batch.global_hidden.detach().clone().requires_grad_()
     # Unsharded, every sequence in the stream ends here, so every exit state is a true final state.
-    every_sequence = torch.arange(
-        batch.global_offsets.shape[0] - 1, device=reference_hidden.device
-    )
-    reference_result = reference_model(
-        reference_hidden, cu_seqlens=batch.global_offsets, return_final_state=True
-    )
+    every_sequence = torch.arange(batch.global_offsets.shape[0] - 1, device=reference_hidden.device)
+    reference_result = reference_model(reference_hidden, cu_seqlens=batch.global_offsets, return_final_state=True)
     reference_gradients = training_gradients(
         reference_model,
         reference_result,
@@ -869,9 +849,7 @@ def run_benchmark(
     """
     hidden_states = batch.local_hidden.detach().clone().requires_grad_()
     # The capture context owns its model and static input through timing and memory sampling.
-    with (
-        capture_training_graph(make_model, model, batch) if cuda_graph else nullcontext()
-    ) as graph:
+    with capture_training_graph(make_model, model, batch) if cuda_graph else nullcontext() as graph:
         step: Callable[[], object] = (
             graph.replay
             if graph is not None
@@ -954,10 +932,7 @@ def main(
     profile: Annotated[
         bool,
         typer.Option(
-            help=(
-                "Export a native Perfetto .pftrace with forward/backward ranges "
-                "(requires transformer-nuggets)."
-            )
+            help=("Export a native Perfetto .pftrace with forward/backward ranges (requires transformer-nuggets).")
         ),
     ] = False,
     compile_model: Annotated[

@@ -73,8 +73,7 @@ def cluster_id(cluster):
 @pytest.mark.parametrize("causal", [False, True], ids=["full", "causal"])
 @pytest.mark.parametrize(
     "shape, cluster",
-    [(shape, cluster) for shape in SHAPES for cluster in CLUSTERS]
-    + [(shape, CtaPair()) for shape in PAIR_SHAPES],
+    [(shape, cluster) for shape in SHAPES for cluster in CLUSTERS] + [(shape, CtaPair()) for shape in PAIR_SHAPES],
     ids=lambda v: "x".join(map(str, v)) if isinstance(v, tuple) else cluster_id(v),
 )
 def test_matches_fa4_and_fp32(requires_blackwell, shape, causal, cluster):
@@ -182,9 +181,7 @@ def test_describe_shows_the_pair_protocol():
     assert op.k.scope.tx == 2 * 128 * D * 2  # the leader arms both CTAs' halves
 
 
-@pytest.mark.parametrize(
-    "kernel", [FlashAttentionBackward, FlashAttentionBackward2Cta], ids=["single", "pair"]
-)
+@pytest.mark.parametrize("kernel", [FlashAttentionBackward, FlashAttentionBackward2Cta], ids=["single", "pair"])
 def test_traced_diagnostics_are_quiet(kernel):
     """Ports compile without diagnostic warnings and verify the LSE/dPsum bulk copies.
 

@@ -271,6 +271,11 @@ A **slab** holds FP32 scores for a batch of packed query rows. Its columns span 
 **candidate capacity**: the block-table width times the page size, including unused slots.
 The selector consumes the slab before the next rows reuse it. Score scratch is capped at
 32 MiB and capacity at `2**22` candidates per request. The CuTe selector also reads row bounds.
+The CuTe selector uses 1024 threads per decode query (512 per dense indexer row). Like the
+dense selector, it stops refining a boundary bucket when its ordered-key minimum and maximum
+match, or when every member is needed. Exact ties larger than the shrink buffer can finish
+without further radix passes. Deterministic mode still chooses the lowest IDs among ties and
+returns ascending IDs.
 
 ### Paged MXFP8 scoring
 

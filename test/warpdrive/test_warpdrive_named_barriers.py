@@ -99,17 +99,13 @@ class FlagToy(WarpSpecialized):
         if cutlass.const_expr(self.mode == "host_id"):
             print(self.pair_sync.id)  # host code: no native call joins the barrier
         self.kernel.set_name_prefix(f"warpdrive_named_barrier_toy_{self.mode}")
-        self.kernel(out, value, delay).launch(
-            grid=(1, 1, 1), block=(self.num_threads, 1, 1), stream=stream
-        )
+        self.kernel(out, value, delay).launch(grid=(1, 1, 1), block=(self.num_threads, 1, 1), stream=stream)
 
 
 @jit_cache
 def compile_flag_toy(op):
     out = make_fake_compact_tensor(cutlass.Int32, (32, 2), assumed_align=4)
-    return compile_tvm_ffi(
-        op, out, cutlass.Int32(0), cutlass.Int64(0), name=f"named_barrier_toy_{op.mode}"
-    )
+    return compile_tvm_ffi(op, out, cutlass.Int32(0), cutlass.Int64(0), name=f"named_barrier_toy_{op.mode}")
 
 
 @pytest.mark.parametrize("mode", ["ok", "native"])
@@ -277,9 +273,7 @@ class PairProbe(WarpSpecialized):
 
     @cute.jit
     def __call__(self, out: cute.Tensor, stream):
-        self.kernel.set_name_prefix(
-            f"warpdrive_named_barrier_pair_{self.x.threads}_{int(self.native)}"
-        )
+        self.kernel.set_name_prefix(f"warpdrive_named_barrier_pair_{self.x.threads}_{int(self.native)}")
         self.kernel(out).launch(**self.launch_config(grid=(2, 1, 1)), stream=stream)
 
 

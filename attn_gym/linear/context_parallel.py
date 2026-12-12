@@ -189,9 +189,7 @@ def _ieee_fp32_matmul() -> Iterator[None]:
         torch.backends.cuda.matmul.fp32_precision = previous
 
 
-def neutral_summary(
-    heads: int, value_dim: int, key_dim: int, *, device: torch.device | str
-) -> torch.Tensor:
+def neutral_summary(heads: int, value_dim: int, key_dim: int, *, device: torch.device | str) -> torch.Tensor:
     """Return the identity map ``[0; I]``: ``merge_state(state, neutral) == state``.
 
     Collectives need every participant to contribute a same-shaped tensor even when nobody
@@ -249,9 +247,7 @@ Fragment = tuple[Subsequence, ...]
 Slot = tuple[int, int]
 
 
-def _cut_at_sequences(
-    cu_seqlens_global: Sequence[int], fragment_start: int, fragment_stop: int
-) -> Fragment:
+def _cut_at_sequences(cu_seqlens_global: Sequence[int], fragment_start: int, fragment_stop: int) -> Fragment:
     subsequences = []
     for sequence, (seq_start, seq_stop) in enumerate(pairwise(cu_seqlens_global)):
         start, stop = max(fragment_start, seq_start), min(fragment_stop, seq_stop)
@@ -260,9 +256,7 @@ def _cut_at_sequences(
     return tuple(subsequences)
 
 
-def _validate_tiling(
-    cu_seqlens_global: Sequence[int], fragments: Sequence[Sequence[tuple[int, int]]]
-) -> None:
+def _validate_tiling(cu_seqlens_global: Sequence[int], fragments: Sequence[Sequence[tuple[int, int]]]) -> None:
     """Require the ranks' fragments to tile ``[0, total_tokens)`` exactly once."""
     if len(cu_seqlens_global) < 2 or cu_seqlens_global[0] != 0:
         raise ValueError("cu_seqlens_global must start at zero and contain at least one sequence")
@@ -277,9 +271,7 @@ def _validate_tiling(
     covered = [0, *(stop for _, stop in ordered)]
     starts = [start for start, _ in ordered]
     if starts != covered[:-1] or covered[-1] != cu_seqlens_global[-1]:
-        raise ValueError(
-            f"fragments must tile [0, {cu_seqlens_global[-1]}) exactly once, got {ordered}"
-        )
+        raise ValueError(f"fragments must tile [0, {cu_seqlens_global[-1]}) exactly once, got {ordered}")
 
 
 @dataclass(frozen=True)
@@ -355,9 +347,7 @@ class ContextParallelRouting:
         conv_history: int = 0,
     ) -> ContextParallelRouting:
         """Build device routing directly from global sequence offsets and rank fragments."""
-        routing = ContextParallelPlan.from_fragments(
-            cu_seqlens_global, fragments, cp_rank
-        ).routing(
+        routing = ContextParallelPlan.from_fragments(cu_seqlens_global, fragments, cp_rank).routing(
             device,
             slots=slots,
             max_subsequences=max_subsequences,
@@ -373,9 +363,7 @@ class ContextParallelRouting:
         if cp_rank != self.cp_rank:
             raise ValueError(f"routing was built for cp_rank {self.cp_rank}, running on {cp_rank}")
         if span.shape[1] != self.tokens:
-            raise ValueError(
-                f"routing owns {self.tokens} local tokens but the input has {span.shape[1]}"
-            )
+            raise ValueError(f"routing owns {self.tokens} local tokens but the input has {span.shape[1]}")
         if self.cu_seqlens.device != span.device:
             raise ValueError(f"routing lives on {self.cu_seqlens.device}, inputs on {span.device}")
 
@@ -424,8 +412,7 @@ class ContextParallelPlan:
         if not 0 <= cp_rank < len(fragments):
             raise ValueError(f"cp_rank {cp_rank} is outside a table of {len(fragments)} ranks")
         table = tuple(
-            tuple(_cut_at_sequences(cu_seqlens_global, start, stop) for start, stop in owned)
-            for owned in fragments
+            tuple(_cut_at_sequences(cu_seqlens_global, start, stop) for start, stop in owned) for owned in fragments
         )
         # Only a fragment's first subsequence can be continued and only its last can continue.
         # With an exact tiling, predecessors end inside the first sequence, at or before this
@@ -459,9 +446,7 @@ class ContextParallelPlan:
                 for fragment in local
             ),
             terminal=tuple(
-                index
-                for index, piece in enumerate(subsequences)
-                if piece.stop == cu_seqlens_global[piece.sequence + 1]
+                index for index, piece in enumerate(subsequences) if piece.stop == cu_seqlens_global[piece.sequence + 1]
             ),
         )
 
@@ -487,9 +472,7 @@ class ContextParallelPlan:
 
     def global_token_ids(self, device: torch.device | str) -> torch.Tensor:
         """Global token id of every span token: the bridge from global tensors to the span."""
-        return torch.cat(
-            [torch.arange(f[0].start, f[-1].stop, device=device) for f in self.fragments]
-        )
+        return torch.cat([torch.arange(f[0].start, f[-1].stop, device=device) for f in self.fragments])
 
     def routing(
         self,
@@ -513,9 +496,7 @@ class ContextParallelPlan:
         if max_subsequences is None:
             max_subsequences = count
         if count > max_subsequences:
-            raise ValueError(
-                f"layout has {count} subsequences but max_subsequences is {max_subsequences}"
-            )
+            raise ValueError(f"layout has {count} subsequences but max_subsequences is {max_subsequences}")
         if slots is None:
             slots = self.slots
         if self.slots > slots:
@@ -643,9 +624,7 @@ def fold_slots(gathered: torch.Tensor, sources: torch.Tensor) -> torch.Tensor:
     return fold_slots_fused(gathered.flatten(0, 1), sources)
 
 
-def _fold_routed_slots(
-    gathered: torch.Tensor, sources: torch.Tensor, links: torch.Tensor
-) -> torch.Tensor:
+def _fold_routed_slots(gathered: torch.Tensor, sources: torch.Tensor, links: torch.Tensor) -> torch.Tensor:
     from attn_gym.linear._delta_rule.triton.fold_slots import fold_slots_linked
 
     return fold_slots_linked(gathered.flatten(0, 1), sources, links)
@@ -683,9 +662,7 @@ def compose_exit_cotangents(
     return incoming + d_final_state
 
 
-def compose_conv_histories(
-    gathered_tails: torch.Tensor, routing: ContextParallelRouting
-) -> torch.Tensor:
+def compose_conv_histories(gathered_tails: torch.Tensor, routing: ContextParallelRouting) -> torch.Tensor:
     """The ``conv_history`` tokens before each span segment, ``[max_subsequences, history, C]``.
 
     A short convolution at a segment's first tokens needs the tokens just before it, which end
@@ -858,9 +835,7 @@ class _ContextParallelChunk(torch.autograd.Function):
         routing = ctx.routing
         if d_final_state is None:  # set_materialize_grads(False): the loss ignores the states
             d_final_state = torch.zeros_like(initial_state)
-        grads = ctx.stages.prepare_backward(
-            ctx.saved_type._make(saved), d_output, initial_state, scale=ctx.scale
-        )
+        grads = ctx.stages.prepare_backward(ctx.saved_type._make(saved), d_output, initial_state, scale=ctx.scale)
         gathered = _all_gather_slots(grad_summary_slots(grads, d_final_state, routing), ctx.group)
         exit_cotangent = compose_exit_cotangents(gathered, d_final_state, routing)
         with profiler_range("cp/run"):

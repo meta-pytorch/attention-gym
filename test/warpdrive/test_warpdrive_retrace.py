@@ -48,9 +48,7 @@ class Retraced(Toy):
         self.smem_plan = SmemPlan()
         p = self.smem_plan.buffer("P", cutlass.Int32)
         q = self.smem_plan.buffer("Q", cutlass.Int32, overlaps=p)
-        self.c = Ring(
-            2, Threads, Threads, buffer={"P": p, "Q": q}, consumer_sharing=Sharing.ROUND_ROBIN
-        )
+        self.c = Ring(2, Threads, Threads, buffer={"P": p, "Q": q}, consumer_sharing=Sharing.ROUND_ROBIN)
         self.d = Ring(2, Threads, Threads, consumer_sharing=Sharing.ROUND_ROBIN)
         self.done = NamedBarrier(threads=32)
         self.trace_protocol = True

@@ -61,9 +61,7 @@ def backward_pieces(request, monkeypatch) -> int:
     from attn_gym.linear._delta_rule.warpdrive.drivers import kda
 
     build = kda.BackwardPlan.build
-    monkeypatch.setattr(
-        kda.BackwardPlan, "build", lambda *args: replace(build(*args), pieces=request.param)
-    )
+    monkeypatch.setattr(kda.BackwardPlan, "build", lambda *args: replace(build(*args), pieces=request.param))
     return request.param
 
 
@@ -93,9 +91,7 @@ def _make_inputs(
     return q, k, value, gate, beta, initial_state, d_output, d_final_state
 
 
-def _assert_gradients_equal(
-    actual: Sequence[torch.Tensor], expected: Sequence[torch.Tensor]
-) -> None:
+def _assert_gradients_equal(actual: Sequence[torch.Tensor], expected: Sequence[torch.Tensor]) -> None:
     """Bit-exact comparison of ``(dq, dk, dv, dgate, dbeta[, d_initial_state])`` tuples."""
     names = GRADIENT_NAMES[: len(expected)]
     for name, got, reference in zip(names, actual, expected, strict=True):
@@ -119,9 +115,7 @@ def test_stateful_backward_op_registration(outer_strided: bool) -> None:
         assert len(grads) == 6
         assert grads[5].shape == initial_state.shape and grads[5].is_contiguous()
         assert grads[5].dtype == torch.float32
-        torch.library.opcheck(
-            chunk_warpdrive_packed_bwd_with_state_op, with_state, test_utils=OPCHECK_UTILITIES
-        )
+        torch.library.opcheck(chunk_warpdrive_packed_bwd_with_state_op, with_state, test_utils=OPCHECK_UTILITIES)
         # Without an entry state the fixed-arity sibling returns the five token gradients.
         without_state = (*operands, exit_cotangent, SCALE, *PRECISION)
         assert len(chunk_warpdrive_packed_bwd_with_exit_cotangent_op(*without_state)) == 5
@@ -149,24 +143,20 @@ def test_staged_backward_copies_misaligned_contiguous_states() -> None:
         assert view.is_contiguous() and view.data_ptr() % 16 != 0
         return view
 
-    prepared = chunk_kda_prepare(
-        q, k, value, gate, beta, cu_seqlens=offsets, kernel_options={"backend": "warpdrive"}
-    )
+    prepared = chunk_kda_prepare(q, k, value, gate, beta, cu_seqlens=offsets, kernel_options={"backend": "warpdrive"})
     prepared.run(initial_state, output_final_state=True)
-    expected = chunk_kda_prepare_backward(
-        prepared.saved, d_output, initial_state, scale=prepared.scale
-    ).run(d_final_state)
-    actual = chunk_kda_prepare_backward(
-        prepared.saved, d_output, misaligned(initial_state), scale=prepared.scale
-    ).run(misaligned(d_final_state))
+    expected = chunk_kda_prepare_backward(prepared.saved, d_output, initial_state, scale=prepared.scale).run(
+        d_final_state
+    )
+    actual = chunk_kda_prepare_backward(prepared.saved, d_output, misaligned(initial_state), scale=prepared.scale).run(
+        misaligned(d_final_state)
+    )
     _assert_gradients_equal(actual, expected)
 
 
 def test_stateful_backward_without_state_is_the_local_backward() -> None:
     """``None`` keeps the no-state kernel specializations, so the two ops agree bit for bit."""
-    q, k, value, gate, beta, _, d_output, _ = _make_inputs(
-        [65, 0, 63], heads=2, gate_scale=math.log(2.0), seed=11
-    )
+    q, k, value, gate, beta, _, d_output, _ = _make_inputs([65, 0, 63], heads=2, gate_scale=math.log(2.0), seed=11)
     operands = (q, k, value, gate, beta, d_output, cumulative_sequence_offsets([65, 0, 63]))
     _assert_gradients_equal(
         chunk_warpdrive_packed_bwd_with_exit_cotangent_op(*operands, None, SCALE, *PRECISION),
@@ -259,20 +249,14 @@ def test_staged_warpdrive_backward_is_the_native_op() -> None:
     )
     offsets = cumulative_sequence_offsets(lengths)
     operands = (q, k, value, gate, beta, d_output, offsets)
-    prepared = chunk_kda_prepare(
-        q, k, value, gate, beta, cu_seqlens=offsets, kernel_options={"backend": "warpdrive"}
-    )
+    prepared = chunk_kda_prepare(q, k, value, gate, beta, cu_seqlens=offsets, kernel_options={"backend": "warpdrive"})
     assert isinstance(prepared.saved, ChunkKDAWarpdriveSaved)
     prepared.run(initial_state, output_final_state=True)
-    grads = chunk_kda_prepare_backward(
-        prepared.saved, d_output, initial_state, scale=prepared.scale
-    )
+    grads = chunk_kda_prepare_backward(prepared.saved, d_output, initial_state, scale=prepared.scale)
     assert isinstance(grads, ChunkKDAWarpdriveBackward)
     _assert_gradients_equal(
         grads.run(d_final_state),
-        chunk_warpdrive_packed_bwd_with_state_op(
-            *operands, initial_state, d_final_state, SCALE, *PRECISION
-        ),
+        chunk_warpdrive_packed_bwd_with_state_op(*operands, initial_state, d_final_state, SCALE, *PRECISION),
     )
 
     # Reverse maps are warpdrive's own probes (test_kda_wd_native_summary covers their contents).
@@ -282,9 +266,7 @@ def test_staged_warpdrive_backward_is_the_native_op() -> None:
     no_state = chunk_kda_prepare_backward(prepared.saved, d_output, None, scale=prepared.scale)
     *no_state_grads, d_initial_state = no_state.run(None)
     assert d_initial_state is None
-    _assert_gradients_equal(
-        no_state_grads, chunk_warpdrive_packed_local_bwd_op(*operands, False, SCALE, *PRECISION)
-    )
+    _assert_gradients_equal(no_state_grads, chunk_warpdrive_packed_local_bwd_op(*operands, False, SCALE, *PRECISION))
 
 
 def test_stateful_backward_matches_fp64_reference_including_d_initial_state(
@@ -301,23 +283,17 @@ def test_stateful_backward_matches_fp64_reference_including_d_initial_state(
     )
     inputs = (q, k, value, gate, beta, initial_state)
     high, low = (
-        kda_reference_vjp(
-            inputs, (d_output, d_final_state), dtype=dtype, cu_seqlens=offsets, scale=SCALE
-        )[1]
+        kda_reference_vjp(inputs, (d_output, d_final_state), dtype=dtype, cu_seqlens=offsets, scale=SCALE)[1]
         for dtype in (torch.float64, torch.float32)
     )
-    for name, actual_grad, high_grad, low_grad in zip(
-        GRADIENT_NAMES, actual, high, low, strict=True
-    ):
+    for name, actual_grad, high_grad, low_grad in zip(GRADIENT_NAMES, actual, high, low, strict=True):
         assert_low_precision_accuracy(actual_grad, high_grad, low_grad, name)
     # The entry state must actually reach the gradient: a dead state makes the check vacuous.
     assert high[5].abs().max() > 1e-3
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-def test_stateful_backward_ignores_poison_past_terminal_offset(
-    backward_pieces: int, dtype: torch.dtype
-) -> None:
+def test_stateful_backward_ignores_poison_past_terminal_offset(backward_pieces: int, dtype: torch.dtype) -> None:
     """Ragged TMA loads must ignore in-bounds storage past a document's terminal token."""
     lengths = [1, 0, 257]
     tokens = sum(lengths)
@@ -346,9 +322,7 @@ def test_stateful_backward_ignores_poison_past_terminal_offset(
 
     ref_inputs = (*(tensor[:, :tokens] for tensor in inputs), initial_state)
     references = (
-        kda_reference_vjp(
-            ref_inputs, (d_output[:, :tokens], d_final_state), dtype=precision, cu_seqlens=offsets
-        )[1]
+        kda_reference_vjp(ref_inputs, (d_output[:, :tokens], d_final_state), dtype=precision, cu_seqlens=offsets)[1]
         for precision in (torch.float64, torch.float32)
     )
     for name, actual, high, low in zip(GRADIENT_NAMES, valid_grads, *references, strict=True):
@@ -380,10 +354,7 @@ def _public_gradients(inputs, entry_state, offsets, loss: str, *, compile_fn=Non
 def _grads(outs, leaves, cotangents):
     """Gradients of every leaf; one the outputs do not depend on (q of the final state) is zero."""
     grads = torch.autograd.grad(outs, leaves, cotangents, allow_unused=True)
-    return tuple(
-        torch.zeros_like(leaf) if grad is None else grad
-        for grad, leaf in zip(grads, leaves, strict=True)
-    )
+    return tuple(torch.zeros_like(leaf) if grad is None else grad for grad, leaf in zip(grads, leaves, strict=True))
 
 
 @pytest.mark.parametrize("loss", ["output", "final", "both"])
@@ -407,9 +378,7 @@ def test_final_state_without_entry_state_trains_like_a_zero_entry_state(loss: st
     references = []
     for precision in (torch.float64, torch.float32):
         leaves = tuple(tensor.detach().to(precision).requires_grad_() for tensor in inputs)
-        output, final_state = kda_reference(
-            *leaves, cu_seqlens=offsets, scale=SCALE, output_final_state=True
-        )
+        output, final_state = kda_reference(*leaves, cu_seqlens=offsets, scale=SCALE, output_final_state=True)
         outs = {"output": (output,), "final": (final_state,), "both": (output, final_state)}[loss]
         references.append(_grads(outs, leaves, tuple(c.to(precision) for c in cotangents)))
     for name, got, high, low in zip(GRADIENT_NAMES, actual, *references, strict=False):

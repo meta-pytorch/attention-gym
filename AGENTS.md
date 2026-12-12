@@ -68,7 +68,7 @@ mkdocs serve                    # local preview at localhost:8000
 mkdocs build                    # static site in site/
 ```
 
-Line length: 99 chars. Python target: 3.10+. Formatter/linter: ruff.
+Line length: 120 chars. Python target: 3.10+. Formatter/linter: ruff.
 
 ### Stacked PRs
 
@@ -224,8 +224,10 @@ reuse, assert on `compile_fn.cache_info()` (distinct keys in `currsize`, launche
 
 `attn_gym/warpdrive/` helps write warp-specialized CuTeDSL kernels (roles, channels, work
 streams) and is the CuTeDSL authoring base of the repository: `cache/` (compile cache),
-`compat.py` (CuTeDSL version shims) and `profiler/` (intra-kernel profiler). Nothing under it
-imports the rest of `attn_gym` (`test/warpdrive/test_warpdrive_boundary.py`). Load the
+`compat.py` (CuTeDSL version shims), `primitives/` (plain CuTeDSL building blocks such as TMA
+tile copies and ragged TMA; reuse them rather than hand-rolling) and `profiler/` (intra-kernel
+profiler). Nothing under it imports the rest of `attn_gym`
+(`test/warpdrive/test_warpdrive_boundary.py`). Load the
 [`authoring-warpdrive`](.agents/skills/authoring-warpdrive/SKILL.md) skill when authoring or
 porting a kernel. Docs live under [`docs/warpdrive/`](docs/warpdrive/index.md) and must match
 the checkout being used. Fuzz report labels name cases in `test/warpdrive_fuzz/{static,mutate}.py`;
@@ -295,6 +297,9 @@ before changing the covered subsystem:
   every new CuTeDSL kernel, warp-specialized or one uniform role, and ports to warpdrive.
 - [`adding-megakernel-model`](.agents/skills/adding-megakernel-model/SKILL.md) —
   a new model on the shared decode megakernel package (`attn_gym/warpdrive/examples/megakernel/`).
+- [`adding-linear-attention-variants`](.agents/skills/adding-linear-attention-variants/SKILL.md) —
+  GDN/KDA parity checklist, landing order, numerical contract, and kernel pitfalls for a new
+  `attn_gym.linear` variant or execution path.
 
 ## Agent Scratch Space
 

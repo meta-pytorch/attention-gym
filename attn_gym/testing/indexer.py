@@ -34,9 +34,7 @@ def make_paged_indexer_test_inputs(
     """
     generator = torch.Generator(device=device).manual_seed(seed)
     sequences = len(query_lengths)
-    pages_per_sequence = max(
-        1, (max(key_lengths, default=0) // compress_ratio + page_size - 1) // page_size
-    )
+    pages_per_sequence = max(1, (max(key_lengths, default=0) // compress_ratio + page_size - 1) // page_size)
     pages = sequences * pages_per_sequence
     tokens = sum(query_lengths) + tail
     q = torch.randn(tokens, heads, head_dim, device=device, dtype=dtype, generator=generator)
@@ -47,18 +45,14 @@ def make_paged_indexer_test_inputs(
         used = (length // compress_ratio + page_size - 1) // page_size
         table[sequence, used:] = -1
     if permuted:
-        q, k, w, table = (
-            x.transpose(0, -1).contiguous().transpose(0, -1) for x in (q, k, w, table)
-        )
+        q, k, w, table = (x.transpose(0, -1).contiguous().transpose(0, -1) for x in (q, k, w, table))
     cu = cumulative_sequence_offsets(query_lengths, device=device)
     lengths = torch.tensor(key_lengths, dtype=torch.int32, device=device)
     return q, k, w, table, cu, lengths
 
 
 @torch.no_grad()
-def indexer_reference_scores(
-    q: torch.Tensor, k: torch.Tensor, weights: torch.Tensor
-) -> torch.Tensor:
+def indexer_reference_scores(q: torch.Tensor, k: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
     """Compute input-dtype reference scores with bounded query-tile intermediates.
 
     The returned [B, T, S] matrix is still quadratic; query tiling avoids retaining
@@ -89,9 +83,7 @@ def make_indexer_test_inputs(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Generate reproducible quantized operands with both signs of head weights."""
     generator = torch.Generator(device=device).manual_seed(seed)
-    q = torch.randn(
-        batch, tokens, heads, head_dim, device=device, dtype=dtype, generator=generator
-    )
+    q = torch.randn(batch, tokens, heads, head_dim, device=device, dtype=dtype, generator=generator)
     candidates = tokens // compress_ratio
     k = torch.randn(batch, candidates, head_dim, device=device, dtype=dtype, generator=generator)
     weights = torch.randn(batch, tokens, heads, device=device, dtype=dtype, generator=generator)
@@ -113,9 +105,7 @@ def require_mxfp8_cuda() -> None:
     pytest.importorskip("cutlass.cute")
 
 
-def random_block_scales(
-    payload: torch.Tensor, rng: torch.Generator, *, low: int = -4, high: int = 5
-) -> torch.Tensor:
+def random_block_scales(payload: torch.Tensor, rng: torch.Generator, *, low: int = -4, high: int = 5) -> torch.Tensor:
     """Generate one positive E8M0 scale per 32 channels, with exponents in [low, high)."""
     shape = (*payload.shape[:-1], payload.shape[-1] // 32)
     exponents = torch.randint(low, high, shape, generator=rng, device=payload.device)
@@ -162,17 +152,13 @@ def make_indexer_mxfp8_test_inputs(
     )
     generator = torch.Generator(device=device).manual_seed(seed + 1)
     if weights_dtype == torch.float32:
-        weights = torch.randn(
-            weights.shape, device=device, dtype=weights_dtype, generator=generator
-        )
+        weights = torch.randn(weights.shape, device=device, dtype=weights_dtype, generator=generator)
     q_scale = random_block_scales(q, generator, low=-3, high=3)
     k_scale = random_block_scales(k, generator, low=-3, high=3)
     # MX scales have no zero encoding; zero data groups retain positive scales.
     q[:, 0, :, :32] = 0
     k[:, :1, :32] = 0
-    return ScaledIndexerInputs(
-        q.to(torch.float8_e4m3fn), k.to(torch.float8_e4m3fn), weights, q_scale, k_scale
-    )
+    return ScaledIndexerInputs(q.to(torch.float8_e4m3fn), k.to(torch.float8_e4m3fn), weights, q_scale, k_scale)
 
 
 def assert_mxfp8_score_row(
@@ -193,9 +179,7 @@ def assert_mxfp8_score_row(
     abs_dot = q64.abs() @ k64.abs().T
     abs_weighted = abs_dot * w64.abs()
     magnitude = abs_weighted.sum(0) / norm
-    eager = score_rows(q[None].float(), k.float(), weights[None].float(), q_scale[None], k_scale)[
-        0
-    ]
+    eager = score_rows(q[None].float(), k.float(), weights[None].float(), q_scale[None], k_scale)[0]
     assert torch.isfinite(eager).all(), "nonfinite FP32 score baseline"
     assert torch.isfinite(actual).all() and torch.isfinite(expected).all()
     error = (actual.double() - expected).abs()
@@ -281,9 +265,7 @@ def _selection_errors(
 
     # Compare eager and fused rounding errors against the independent FP64 scores above.
     accum_dtype = torch.float64 if q.dtype == torch.float64 else torch.float32
-    eager_scores = score_rows(
-        q.to(accum_dtype), k.to(accum_dtype), weights.to(accum_dtype), q_scale, k_scale
-    )
+    eager_scores = score_rows(q.to(accum_dtype), k.to(accum_dtype), weights.to(accum_dtype), q_scale, k_scale)
     if causal:
         future = torch.arange(k.shape[1], device=q.device).view(1, 1, -1) >= visible
         scores.masked_fill_(future, -torch.inf)
@@ -405,9 +387,7 @@ def assert_paged_indexer_selection(args, actual, topk, ratio=4, positions=None):
     for sequence, length in enumerate(lengths.tolist()):
         begin, end = cu[sequence : sequence + 2].tolist()
         for row in range(begin, end):
-            position = (
-                length - (end - begin) + row - begin if positions is None else int(positions[row])
-            )
+            position = length - (end - begin) + row - begin if positions is None else int(positions[row])
             count = min(max(0, (position + 1) // ratio), length // ratio)
             selected = actual[row]
             valid = selected >= 0
@@ -418,9 +398,7 @@ def assert_paged_indexer_selection(args, actual, topk, ratio=4, positions=None):
             if count == 0 or topk == 0:
                 continue
             logical = torch.arange(count, device=q.device)
-            keys = cache[
-                table[sequence, logical // cache.shape[1]].long(), logical % cache.shape[1]
-            ]
+            keys = cache[table[sequence, logical // cache.shape[1]].long(), logical % cache.shape[1]]
             dots = q[row].double() @ keys.double().T
             scores = (dots.relu() * w[row].double()[:, None]).sum(0)
             best = scores.topk(min(topk, count)).values

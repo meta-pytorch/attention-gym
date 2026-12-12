@@ -221,11 +221,7 @@ def chunk_forward(
     q, k, v, gate, beta = cast_to_kernel_dtypes(q, k, v, gate, beta)
     beta = beta.contiguous()
     batch, tokens = output_shape[:2]
-    metadata = (
-        prepare_ragged_chunk_metadata(cu_seqlens, tokens, _CHUNK_SIZE)
-        if cu_seqlens is not None
-        else None
-    )
+    metadata = prepare_ragged_chunk_metadata(cu_seqlens, tokens, _CHUNK_SIZE) if cu_seqlens is not None else None
     if metadata is None and (batch != 1 or tokens % _CHUNK_SIZE != 0):
         cu_seqlens, q, k, v, gate, beta = pack_dense_batch(q, k, v, gate, beta)
         metadata = prepare_ragged_chunk_metadata(cu_seqlens, batch * tokens, _CHUNK_SIZE)
@@ -311,9 +307,7 @@ def paged_chunk_forward(
     # Both replay paths run one 64-token row per request. Check that pass before decode
     # appends to the replay cache or prefill advances the state pool in its prefix pass.
     sequences = state_indices.shape[0]
-    validate_output_chunk_grid(
-        chunk_capacity(sequences * _CHUNK_SIZE, sequences, _CHUNK_SIZE), schedule
-    )
+    validate_output_chunk_grid(chunk_capacity(sequences * _CHUNK_SIZE, sequences, _CHUNK_SIZE), schedule)
     return replay_paged_chunk_forward(
         q,
         k,

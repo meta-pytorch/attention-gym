@@ -115,12 +115,8 @@ def check_diagonal(inputs, outputs, lengths):
                 eye = torch.eye(size, dtype=acc, device=q.device)
                 ak = torch.linalg.solve_triangular(eye + lower, eye, upper=False)
                 references.append((aq, ak))
-            for name, actual, high, low in zip(
-                ("Aqk", "Akk"), (actual_q, actual_k), references[0], references[1]
-            ):
-                assert_matches_low_precision_reference(
-                    actual, high, low, name, source_dtype=q.dtype
-                )
+            for name, actual, high, low in zip(("Aqk", "Akk"), (actual_q, actual_k), references[0], references[1]):
+                assert_matches_low_precision_reference(actual, high, low, name, source_dtype=q.dtype)
         begin += length
 
 
@@ -128,11 +124,7 @@ def check_backward(inputs, outputs, lengths):
     q, k, g, beta, daq, dak, dq, dk, db, dg = inputs
     cu = cumulative_sequence_offsets(lengths)
     indices = torch.tensor(
-        [
-            (seq, chunk)
-            for seq, length in enumerate(lengths)
-            for chunk in range(math.ceil(length / 64))
-        ],
+        [(seq, chunk) for seq, length in enumerate(lengths) for chunk in range(math.ceil(length / 64))],
         dtype=torch.int64,
         device="cuda",
     ).reshape(-1, 2)
@@ -143,9 +135,7 @@ def check_backward(inputs, outputs, lengths):
             cu_seqlens=cu,
             chunk_indices=indices,
         )
-        references.append(
-            (rq + dq.to(acc), rk + dk.to(acc), rg + dg.to(acc) * math.log(2), rb + db.to(acc))
-        )
+        references.append((rq + dq.to(acc), rk + dk.to(acc), rg + dg.to(acc) * math.log(2), rb + db.to(acc)))
     active = sum(lengths)
     # Intra stages and the public core leave suffix outputs undefined. Fixed-capacity
     # callers own suffix masking; check only the documented active domain here.
@@ -189,9 +179,7 @@ def test_intra_backward_cache_reuse(packed, triton_compiles):
     """Runtime T, N, and capacity reuse one compiled intra backward."""
     for tokens, lengths in reuse_cases(packed):
         inputs = intra_inputs(tokens, torch.bfloat16)
-        outputs = chunk_kda_bwd_intra_triton(
-            *inputs, metadata_for(tokens, lengths), autotune=False
-        )
+        outputs = chunk_kda_bwd_intra_triton(*inputs, metadata_for(tokens, lengths), autotune=False)
         check_backward(inputs, outputs, lengths or [tokens])
     assert triton_compiles["chunk_kda_bwd_intra_kernel"] == 1, triton_compiles
 
@@ -215,9 +203,7 @@ def test_intra_graph_replay_changed_metadata(dtype, poison):
 
     def operation():
         metadata = prepare_ragged_chunk_metadata(cu, 193, 64)
-        return diagonal(inputs, metadata, fixed=True), chunk_kda_bwd_intra_triton(
-            *inputs, metadata, autotune=False
-        )
+        return diagonal(inputs, metadata, fixed=True), chunk_kda_bwd_intra_triton(*inputs, metadata, autotune=False)
 
     for _ in range(3):
         operation()
@@ -242,9 +228,7 @@ def test_public_kda_dynamic_training(compiled):
     """The documented op, not only private launchers, supports dynamic backward."""
     operation = torch.compile(chunk_kda, fullgraph=True, dynamic=True) if compiled else chunk_kda
     for tokens, lengths in ((128, [0, 63, 65]), (193, [65, 0, 64, 64])):
-        inputs = make_kda_test_inputs(
-            tokens, dtype=torch.float16, normalize_qk=True, requires_grad=True
-        )
+        inputs = make_kda_test_inputs(tokens, dtype=torch.float16, normalize_qk=True, requires_grad=True)
         state = torch.randn(len(lengths), 1, 128, 128, device="cuda", requires_grad=True) * 0.01
         state = state.detach().requires_grad_()
         cu = cumulative_sequence_offsets(lengths)
@@ -260,12 +244,8 @@ def test_public_kda_dynamic_training(compiled):
             (low, low_inputs),
         ):
             gradients.append(torch.autograd.grad(sum(x.float().sum() for x in output), leaves))
-        for idx, (a, h, l) in enumerate(
-            zip((*actual, *gradients[0]), (*high, *gradients[1]), (*low, *gradients[2]))
-        ):
-            assert_matches_low_precision_reference(
-                a, h, l, f"public-{idx}", source_dtype=torch.float16
-            )
+        for idx, (a, h, l) in enumerate(zip((*actual, *gradients[0]), (*high, *gradients[1]), (*low, *gradients[2]))):
+            assert_matches_low_precision_reference(a, h, l, f"public-{idx}", source_dtype=torch.float16)
 
 
 def test_public_kda_graph_replay_training():
@@ -303,6 +283,4 @@ def test_public_kda_graph_replay_training():
         for idx, (a, high, low) in enumerate(zip(actual, *references)):
             if idx not in (1, 7):  # Final state and initial-state gradient are not token tensors.
                 a, high, low = (x[:, : sum(lengths)] for x in (a, high, low))
-            assert_matches_low_precision_reference(
-                a, high, low, f"replay-{idx}", source_dtype=torch.float16
-            )
+            assert_matches_low_precision_reference(a, high, low, f"replay-{idx}", source_dtype=torch.float16)

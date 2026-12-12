@@ -51,9 +51,7 @@ TC_ROWS, TC_TILE_K = 128, 64  # a stage: one 128 x 64 SW128 K-major MMA operand 
 # Long MMA chains can lose contributions that affect bf16 rounding. Combine 1024-column
 # partials in fp32 on the CUDA cores; shorter dots still have a single MMA accumulator.
 ACC_PART_TILES = 1024 // TC_TILE_K
-COMPUTE_TMEM_DRAINED = (
-    "the compute warps issue no tcgen05.st and complete each acc load at its release"
-)
+COMPUTE_TMEM_DRAINED = "the compute warps issue no tcgen05.st and complete each acc load at its release"
 
 
 @dataclass(frozen=True)
@@ -107,9 +105,7 @@ class TcGen05Gemv:
             with acc.consume() as h:
                 if warp < 4:
                     t2r = tcgen05.make_tmem_copy(
-                        cute.make_copy_atom(
-                            tcgen05.Ld32x32bOp(tcgen05.Repetition(self.n)), Float32
-                        ),
+                        cute.make_copy_atom(tcgen05.Ld32x32bOp(tcgen05.Repetition(self.n)), Float32),
                         p.acc_fake,
                     ).get_slice(row)
                     src = t2r.partition_S(t_acc[None, None, None, h.index])
@@ -165,9 +161,7 @@ class QwenDecodeMegakernelTc(QwenDecodeMegakernel):
         return super().get_name() + "_tc"
 
     def weight_stage_layout(self):
-        return cute.make_layout(
-            (self.rows, self.tile_k, self.stages), stride=(self.tile_k, 1, STAGE_BYTES // 2)
-        )
+        return cute.make_layout((self.rows, self.tile_k, self.stages), stride=(self.tile_k, 1, STAGE_BYTES // 2))
 
     def tma_partitions(self, tma, gtensors, engine_args):
         _, a_layout = engine_args
@@ -251,9 +245,7 @@ class QwenDecodeMegakernelTc(QwenDecodeMegakernel):
         s_rows = self.x_rows
         # B row n, column k at element (k // 8) * S * 8 + 8n + k % 8 (``x_index``). With one stored
         # row (S = 1) the core matrices overlap and row n is the input shifted by 8n elements.
-        b_layout = cute.make_layout(
-            (((8, self.tc_n // 8), (8, 2)), 1, 1), stride=(((8, 64), (1, 8 * s_rows)), 0, 0)
-        )
+        b_layout = cute.make_layout((((8, self.tc_n // 8), (8, 2)), 1, 1), stride=(((8, 64), (1, 8 * s_rows)), 0, 0))
         epoch = p.state[0] + 1  # batched MoE: expert rows with no tokens are skipped
         xkey = Int32(-1)
         xbuf = Int32(0)
@@ -276,9 +268,7 @@ class QwenDecodeMegakernelTc(QwenDecodeMegakernel):
                             end = cutlass.min(first + ACC_PART_TILES, k_tiles)
                             with acc.produce() as d:
                                 dst = t_acc[None, None, None, d.index]
-                                w, xa = self.mma_partial(
-                                    p, w, xa, tiled_mma, dst, b_layout, xbuf, first, end
-                                )
+                                w, xa = self.mma_partial(p, w, xa, tiled_mma, dst, b_layout, xbuf, first, end)
             work.advance()
         return w, xin, acc, xa, work
 
@@ -439,9 +429,7 @@ class QwenDecodeMegakernelTcStream(QwenDecodeMegakernelTc):
                 op, norm_weight = QKV, p.ln_in[layer, None]
             else:
                 op, norm_weight = GATEUP, p.ln_post[layer, None]
-        self.normalize(
-            p, op, layer, 0, t, True, xs, norm_weight, tid, COMPUTE_WARPS, warp, lane, epoch, row
-        )
+        self.normalize(p, op, layer, 0, t, True, xs, norm_weight, tid, COMPUTE_WARPS, warp, lane, epoch, row)
         # Generic stores, then the flag: the consumers' bulk copies read them (async proxy).
         cute.arch.fence_proxy("async.global")
         # Also: every thread has read red before the next row rewrites it.
@@ -509,9 +497,7 @@ class QwenDecodeMegakernelTcStream(QwenDecodeMegakernelTc):
                             slot = 2 * layer + cutlass.select_(op == GATEUP, 1, 0)
                             self.wait_flags(p.x_flags, slot * self.batch, self.batch, epoch, lane)
                             offset = self.norm_offset(slot)
-                        xa = self.issue_chunks(
-                            xa, atom, p.xshared.iterator + offset, k_tiles, row_tiles
-                        )
+                        xa = self.issue_chunks(xa, atom, p.xshared.iterator + offset, k_tiles, row_tiles)
                     else:
                         if new:
                             with xready.consume():

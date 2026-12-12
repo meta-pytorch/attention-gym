@@ -49,19 +49,13 @@ def _pin_plans(monkeypatch, scheme: str) -> None:
         return
     forward_pieces, backward_pieces = SCHEMES[scheme]
     num_sm = torch.cuda.get_device_properties().multi_processor_count
-    monkeypatch.setattr(
-        gdn.ForwardPlan, "build", lambda *_: gdn.ForwardPlan(forward_pieces, 1, num_sm)
-    )
-    monkeypatch.setattr(
-        gdn.BackwardPlan, "build", lambda *_: gdn.BackwardPlan(backward_pieces, num_sm)
-    )
+    monkeypatch.setattr(gdn.ForwardPlan, "build", lambda *_: gdn.ForwardPlan(forward_pieces, 1, num_sm))
+    monkeypatch.setattr(gdn.BackwardPlan, "build", lambda *_: gdn.BackwardPlan(backward_pieces, num_sm))
 
 
 def _results(inputs, cu_seqlens, cotangents, stateful: bool, **kwargs):
     operands = inputs if stateful else inputs[:5]
-    output, final_state = chunk_gdn(
-        *operands, cu_seqlens=cu_seqlens, output_final_state=stateful, **kwargs
-    )
+    output, final_state = chunk_gdn(*operands, cu_seqlens=cu_seqlens, output_final_state=stateful, **kwargs)
     results = (output,) if final_state is None else (output, final_state)
     cotangents = tuple(c.to(r.dtype) for c, r in zip(cotangents, results, strict=False))
     return (*results, *torch.autograd.grad(results, operands, cotangents))
@@ -84,9 +78,7 @@ def test_d64_forward_backward_matches_reference(monkeypatch, scheme, dtype, key_
         LENGTHS, key_heads=key_heads, value_heads=2, key_dim=DIM, dtype=dtype, seed=641
     )
     generator = torch.Generator(device="cuda").manual_seed(643)
-    cotangents = tuple(
-        torch.randn(t.shape, device="cuda", generator=generator) for t in (inputs[2], inputs[5])
-    )
+    cotangents = tuple(torch.randn(t.shape, device="cuda", generator=generator) for t in (inputs[2], inputs[5]))
 
     options = {"split_forward": True, "split_backward": True} if scheme == "split" else {}
     actual = _results(
@@ -109,9 +101,7 @@ def test_d64_forward_backward_matches_reference(monkeypatch, scheme, dtype, key_
     names = ("output", "state") if stateful else ("output",)
     names += ("dq", "dk", "dv", "dgate", "dbeta", "dstate")[: len(actual) - len(names)]
     for name, got, high_tensor, low_tensor in zip(names, actual, high, low, strict=True):
-        assert_low_precision_accuracy(
-            got, high_tensor, low_tensor, f"{scheme} {name}", source_dtype=dtype
-        )
+        assert_low_precision_accuracy(got, high_tensor, low_tensor, f"{scheme} {name}", source_dtype=dtype)
 
 
 def test_d64_paged_matches_stateful_chunk() -> None:

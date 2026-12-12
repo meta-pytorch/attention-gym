@@ -16,9 +16,7 @@ from attn_gym.linear._delta_rule.span import prepare_span
 
 def test_chunk_ops_preserve_registered_graph_targets() -> None:
     """Moving contracts must not create alternate schemas or operator boundaries."""
-    assert (
-        chunk_ops.prepare_chunk_offsets_op is torch.ops.attn_gym.kda_prepare_chunk_offsets.default
-    )
+    assert chunk_ops.prepare_chunk_offsets_op is torch.ops.attn_gym.kda_prepare_chunk_offsets.default
     assert chunk_ops._plain_gate_scan_op is torch.ops.attn_gym._kda_plain_gate_scan.default
 
 
@@ -117,15 +115,11 @@ def test_warpdrive_backward_zeroes_only_the_dgate_tail(monkeypatch, family, head
     )
 
     driver, backward = (
-        (kda, chunk_delta_rule_bwd_warpdrive_packed)
-        if family == "kda"
-        else (gdn, chunk_gdn_bwd_warpdrive_packed)
+        (kda, chunk_delta_rule_bwd_warpdrive_packed) if family == "kda" else (gdn, chunk_gdn_bwd_warpdrive_packed)
     )
     build = driver.BackwardPlan.build
     pieces = 4 if plan == "chain" else 0
-    monkeypatch.setattr(
-        driver.BackwardPlan, "build", lambda *args: replace(build(*args), pieces=pieces)
-    )
+    monkeypatch.setattr(driver.BackwardPlan, "build", lambda *args: replace(build(*args), pieces=pieces))
     cases = ((256, (191, 256, 255, 0)),)
     if plan == "uncut":
         cases = ((1, (0, 1)), (16, (16, 3)), (65, (64, 0)), *cases)

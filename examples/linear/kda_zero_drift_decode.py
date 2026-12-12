@@ -64,9 +64,7 @@ def make_inputs() -> Inputs:
         raw_gate=randn(*shape),
         a_log=torch.zeros(HEADS, device="cuda"),
         dt_bias=torch.zeros(HEADS, HEAD_DIM, device="cuda"),
-        beta=torch.rand(
-            1, TOKENS, HEADS, device="cuda", dtype=torch.bfloat16, generator=generator
-        ),
+        beta=torch.rand(1, TOKENS, HEADS, device="cuda", dtype=torch.bfloat16, generator=generator),
     )
 
 

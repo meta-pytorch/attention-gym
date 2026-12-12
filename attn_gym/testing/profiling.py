@@ -85,9 +85,7 @@ def profile_trace(
     try:
         profiler = import_module("transformer_nuggets.utils.benchmark").profiler
     except ImportError as error:
-        raise RuntimeError(
-            "profiling requires transformer-nuggets with native Perfetto support"
-        ) from error
+        raise RuntimeError("profiling requires transformer-nuggets with native Perfetto support") from error
 
     if "trace_format" not in signature(profiler).parameters:
         raise RuntimeError(
@@ -125,9 +123,7 @@ def record_distributed_profile(
     try:
         merge_traces = import_module("transformer_nuggets.utils.merge_traces").merge_traces
     except ImportError as error:
-        raise RuntimeError(
-            "distributed profiling requires transformer-nuggets with native Perfetto support"
-        ) from error
+        raise RuntimeError("distributed profiling requires transformer-nuggets with native Perfetto support") from error
 
     rank = dist.get_rank()
     world_size = dist.get_world_size()
@@ -154,9 +150,7 @@ def record_distributed_profile(
     # Ranks on other nodes may not share a filesystem with rank 0: ship the trace
     # bytes over the process group so the merge only needs rank 0's local disk.
     suffix = trace_suffix(trace_format)
-    rank_paths = [
-        path.with_name(f"{path.stem}_rank_{index}{suffix}") for index in range(world_size)
-    ]
+    rank_paths = [path.with_name(f"{path.stem}_rank_{index}{suffix}") for index in range(world_size)]
     gathered: list[bytes | None] | None = [None] * world_size if rank == 0 else None
     dist.gather_object(rank_paths[rank].read_bytes(), gathered, dst=0)
 

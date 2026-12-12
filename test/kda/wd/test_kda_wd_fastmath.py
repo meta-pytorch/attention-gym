@@ -48,9 +48,7 @@ def plan(request, monkeypatch) -> str:
         "build",
         lambda *args: replace(forward(*args), pieces=pieces, tiles_per_head=tiles),
     )
-    monkeypatch.setattr(
-        kda.BackwardPlan, "build", lambda *args: replace(backward(*args), pieces=pieces)
-    )
+    monkeypatch.setattr(kda.BackwardPlan, "build", lambda *args: replace(backward(*args), pieces=pieces))
     return request.param
 
 
@@ -62,9 +60,7 @@ def _decay_probe(tokens: int = 64) -> tuple[torch.Tensor, ...]:
     gate[0, :16, 0, 0] = SUBNORMAL_LOG2_DECAY / 16 * math.log(2)
     gate[0, :16, 0, 1] = -60 / 16 * math.log(2)
     beta = torch.zeros(zeros.shape[:3], device="cuda")
-    state = torch.randn(
-        1, 1, D, D, device="cuda", generator=torch.Generator("cuda").manual_seed(3)
-    )
+    state = torch.randn(1, 1, D, D, device="cuda", generator=torch.Generator("cuda").manual_seed(3))
     return zeros, gate, beta, state
 
 
@@ -119,9 +115,7 @@ def test_fastmath_false_summaries_keep_a_subnormal_decay(tokens: int) -> None:
     pieces of a split span (256 and 512 tokens), whose composition must not flush either."""
     zeros, gate, beta, _ = _decay_probe(tokens)
     bounds = torch.tensor([[0, zeros.shape[1]]], dtype=torch.int32, device="cuda")
-    prepared = chunk_kda_prepare(
-        zeros, zeros, zeros, gate, beta, fastmath=False, kernel_options=WARPDRIVE
-    )
+    prepared = chunk_kda_prepare(zeros, zeros, zeros, gate, beta, fastmath=False, kernel_options=WARPDRIVE)
     identity = torch.eye(D, device="cuda").expand(1, 1, D, D)
     expected = torch.cat((torch.zeros_like(identity), _decayed(identity)), dim=2)
     torch.testing.assert_close(prepared.state_summaries(bounds), expected, rtol=1e-5, atol=0)
@@ -139,9 +133,7 @@ def test_fastmath_false_summaries_keep_a_subnormal_decay(tokens: int) -> None:
 def test_fastmath_false_matches_fastmath_true_bitwise_in_the_gate_range(plan: str) -> None:
     """Gates in [-5, 0] keep every decay normal, where both exponentials agree bit for bit."""
     lengths = [200, 65, 1, 127]
-    q, k, value, gate, beta = make_kda_test_inputs(
-        sum(lengths), heads=2, seed=5, normalize_qk=True, sigmoid_beta=True
-    )
+    q, k, value, gate, beta = make_kda_test_inputs(sum(lengths), heads=2, seed=5, normalize_qk=True, sigmoid_beta=True)
     generator = torch.Generator(device="cuda").manual_seed(6)
     state = torch.randn(len(lengths), 2, D, D, device="cuda", generator=generator) / 8
     d_output = torch.randn(value.shape, device="cuda", generator=generator).to(value.dtype)
@@ -178,9 +170,7 @@ def test_unsplit_summaries_match_across_fastmath_bitwise(monkeypatch) -> None:
 
     monkeypatch.setattr(summary, "summary_span", lambda *args, **kwargs: 0)
     lengths = [200, 65, 1, 127]
-    q, k, value, gate, beta = make_kda_test_inputs(
-        sum(lengths), heads=2, seed=5, normalize_qk=True, sigmoid_beta=True
-    )
+    q, k, value, gate, beta = make_kda_test_inputs(sum(lengths), heads=2, seed=5, normalize_qk=True, sigmoid_beta=True)
     d_output = torch.randn_like(value)
     cu = cumulative_sequence_offsets(lengths)
     bounds = torch.stack((cu[:-1], cu[1:]), dim=1).contiguous()
@@ -243,9 +233,7 @@ def test_fastmath_selects_the_gate_math(requires_blackwell, tmp_path, case, fast
     mod = importlib.import_module(f"{PACKAGE}.{module}")
     with capture_ptx(tmp_path) as out, warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        getattr(mod, f"compile_{module}").__wrapped__(
-            getattr(mod, cls)(*args, fastmath=fastmath, **dtypes)
-        )
+        getattr(mod, f"compile_{module}").__wrapped__(getattr(mod, cls)(*args, fastmath=fastmath, **dtypes))
     (path,) = out.glob("*.ptx")
     ptx = read_ptx(path)
     ftz = r"\.ftz" if fastmath else ""

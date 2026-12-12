@@ -29,8 +29,5 @@ def umma(tiled_mma, acc, a, b, accumulate, ks=None):
 def tile_row(me: Local, role_name: str):
     """Return this thread's TMEM row of a 128-row tile, which takes 4 warps."""
     if me.warps != 4:
-        raise ProtocolError(
-            f"{role_name}: a 128-row TMEM tile is one row per thread of 4 warps, got "
-            f"{me.warps} warps"
-        )
+        raise ProtocolError(f"{role_name}: a 128-row TMEM tile is one row per thread of 4 warps, got {me.warps} warps")
     return me.tmem_row

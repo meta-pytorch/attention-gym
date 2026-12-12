@@ -104,9 +104,7 @@ def _recompute_w_u_task(
         i_hv = i_hv.to(tl.int64)
     i_h = i_hv // (HV // H)
     if IS_RAGGED:
-        i_n, i_t, token_start, _ = load_ragged_chunk_work(
-            cu_seqlens, chunk_offsets, i_c, num_sequences, BT
-        )
+        i_n, i_t, token_start, _ = load_ragged_chunk_work(cu_seqlens, chunk_offsets, i_c, num_sequences, BT)
         # token_start == bos + i_t * BT; only eos still needs a load for masking.
         eos = tl.load(cu_seqlens + ptr_offset((i_n,), (1,)) + 1).to(tl.int32)
         if USE_INT64_OFFSETS:
@@ -444,13 +442,9 @@ def recompute_w_u_fwd_triton(
     if batch != 1:
         raise ValueError(f"recompute_w_u_fwd_triton requires B=1, got B={batch}")
     if dot_precision not in _PRECISION_MODES:
-        raise ValueError(
-            f"dot_precision must be one of {sorted(_PRECISION_MODES)}, got {dot_precision!r}"
-        )
+        raise ValueError(f"dot_precision must be one of {sorted(_PRECISION_MODES)}, got {dot_precision!r}")
     if value_heads % key_heads:
-        raise ValueError(
-            f"value heads ({value_heads}) must be divisible by key heads ({key_heads})"
-        )
+        raise ValueError(f"value heads ({value_heads}) must be divisible by key heads ({key_heads})")
     if v.shape[:2] != (batch, tokens):
         raise ValueError(f"v must have shape [1, T, H_V, V], got {tuple(v.shape)}")
     if A.shape != (batch, tokens, value_heads, chunk_size):
@@ -460,9 +454,7 @@ def recompute_w_u_fwd_triton(
     if gk is not None and gk.shape != k.shape:
         raise ValueError(f"gk must have shape {tuple(k.shape)}, got {tuple(gk.shape)}")
     if q is not None and q.shape != (batch, tokens, value_heads, key_dim):
-        raise ValueError(
-            f"q must have shape {(batch, tokens, value_heads, key_dim)}, got {tuple(q.shape)}"
-        )
+        raise ValueError(f"q must have shape {(batch, tokens, value_heads, key_dim)}, got {tuple(q.shape)}")
     for name, tensor, dtypes in (
         ("k", k, (torch.float16, torch.bfloat16)),
         ("v", v, (torch.float16, torch.bfloat16)),
@@ -482,9 +474,7 @@ def recompute_w_u_fwd_triton(
     # q/k/v may carry a strided token dimension (fused-QKV views); heads must be
     # compact and the channel dimension contiguous. Small tensors stay contiguous.
     for name, tensor in (("q", q), (("k"), k), ("v", v)):
-        if tensor is not None and (
-            tensor.stride(-1) != 1 or tensor.stride(-2) != tensor.shape[-1]
-        ):
+        if tensor is not None and (tensor.stride(-1) != 1 or tensor.stride(-2) != tensor.shape[-1]):
             raise ValueError(f"recompute_w_u_fwd_triton requires compact heads in {name}")
     for name, tensor in (("beta", beta), ("A", A), ("gk", gk)):
         if tensor is not None and not tensor.is_contiguous():
@@ -493,8 +483,7 @@ def recompute_w_u_fwd_triton(
         metadata.validate_chunk_size(chunk_size)
     elif tokens % chunk_size:
         raise ValueError(
-            "dense recompute_w_u_fwd_triton requires complete chunks, "
-            f"got T={tokens} and chunk_size={chunk_size}"
+            f"dense recompute_w_u_fwd_triton requires complete chunks, got T={tokens} and chunk_size={chunk_size}"
         )
     has_gk = gk is not None
     has_q = q is not None and has_gk
@@ -555,9 +544,7 @@ def recompute_w_u_fwd_triton(
         auto_persistent=False,  # heavy kernel; see GridScheduler.resolve_flat
     )
     if workers is not None:
-        launch_addressed(
-            _w_u_persistent[(workers,)], num_workers=workers, **kernel_kwargs, autotune=autotune
-        )
+        launch_addressed(_w_u_persistent[(workers,)], num_workers=workers, **kernel_kwargs, autotune=autotune)
     else:
         launch_addressed(_w_u[(chunks, value_heads)], **kernel_kwargs, autotune=autotune)
     return w, u, qg, kg

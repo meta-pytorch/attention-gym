@@ -86,10 +86,7 @@ class InklingHeadKernel(MatrixRowsKernel):
 
     def get_name(self) -> str:
         tokens = f"_t{self.tokens}" if self.tokens > 1 else ""
-        return (
-            f"warpdrive_inkling_head_h{self.hidden}_v{self.vocab}{tokens}_s{self.stages}"
-            f"{self.trace_key()}"
-        )
+        return f"warpdrive_inkling_head_h{self.hidden}_v{self.vocab}{tokens}_s{self.stages}{self.trace_key()}"
 
     @role(warps=range(COMPUTE_WARPS))
     @cute.jit
@@ -99,9 +96,7 @@ class InklingHeadKernel(MatrixRowsKernel):
         nt = self.tokens
         for t in cutlass.range(nt, unroll=1):
             x = self.load_states(p, p.num_blocks, p.h, tid, token=t)
-            self.normalize_states(
-                p, x, p.num_blocks, p.query, p.norms, 1, Int32(1), tid, warp, lane, token=t
-            )
+            self.normalize_states(p, x, p.num_blocks, p.query, p.norms, 1, Int32(1), tid, warp, lane, token=t)
             if cutlass.const_expr(nt > 1):
                 if cute.arch.block_idx()[0] == 0:  # export the final states (DSpark features)
                     for r in cutlass.range_constexpr(self.hidden // COMPUTE_THREADS):
@@ -183,9 +178,7 @@ def compile_head_kernel(op: InklingHeadKernel):
     arguments; the block count is read at run time."""
     bf16, f32 = BFloat16, Float32
     h, nt = op.hidden, op.tokens
-    vector = [
-        make_fake_compact_tensor(bf16, (nt * h,), assumed_align=2) for _ in range(MAX_BLOCKS)
-    ]
+    vector = [make_fake_compact_tensor(bf16, (nt * h,), assumed_align=2) for _ in range(MAX_BLOCKS)]
     return compile_tvm_ffi(
         op,
         make_fake_compact_tensor(bf16, (op.vocab, h)),

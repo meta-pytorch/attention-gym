@@ -244,18 +244,13 @@ def split_table_facts(gate, cu_seqlens, *, n_tiles, ideal_chunks, num_sms, b_t) 
         and (gate.data_ptr() % vector_bytes or gate.stride(0) % 4 or gate.stride(1) % 4)
     ):
         raise ValueError(
-            f"per-channel gate rows and head slices must be {vector_bytes}-byte aligned "
-            "for vectorized scan loads"
+            f"per-channel gate rows and head slices must be {vector_bytes}-byte aligned for vectorized scan loads"
         )
-    return _split_table_facts(
-        tuple(gate.shape), cu_seqlens.shape[0] - 1, n_tiles, ideal_chunks, num_sms, b_t
-    )
+    return _split_table_facts(tuple(gate.shape), cu_seqlens.shape[0] - 1, n_tiles, ideal_chunks, num_sms, b_t)
 
 
 @functools.lru_cache(maxsize=256)
-def _split_table_facts(
-    gate_shape, batch_size, n_tiles, ideal_chunks, num_sms, b_t
-) -> SplitTableFacts:
+def _split_table_facts(gate_shape, batch_size, n_tiles, ideal_chunks, num_sms, b_t) -> SplitTableFacts:
     gate_channels = gate_shape[2] if len(gate_shape) == 3 else 0
     n_heads_out = gate_shape[1]
     need_rows = chunk_scratch_rows(gate_shape[0], batch_size, b_t)
@@ -371,13 +366,9 @@ def zero_inactive_rows(mRows: cute.Tensor, cu_seqlens, tokens: Int32, worker, wo
             unit = unit0
             while head < heads:
                 if cutlass.const_expr(cute.rank(mRows) == 3):
-                    offset = Int64(row) * Int64(mRows.stride[0]) + Int64(head) * Int64(
-                        mRows.stride[1]
-                    )
+                    offset = Int64(row) * Int64(mRows.stride[0]) + Int64(head) * Int64(mRows.stride[1])
                     address = (
-                        mRows.iterator.toint()
-                        + offset * Int64(mRows.element_type.width // 8)
-                        + Int64(unit) * Int64(16)
+                        mRows.iterator.toint() + offset * Int64(mRows.element_type.width // 8) + Int64(unit) * Int64(16)
                     )
                     st_global_v(address, [Int32(0)] * 4, Int32)
                 else:
@@ -460,9 +451,7 @@ def piece_choice(
             p = candidate if hit else p
 
         # ---- margin over uncut ---------------------------------------------------------------
-        uncut_estimate = ((n_tiles + num_sms - Int32(1)) // num_sms) * (
-            batch_num_chunks + Int32(overhead_chunks)
-        )
+        uncut_estimate = ((n_tiles + num_sms - Int32(1)) // num_sms) * (batch_num_chunks + Int32(overhead_chunks))
         if Int32(4) * best > Int32(3) * uncut_estimate:
             p = Int32(1)
     span = Int32(0)
@@ -530,9 +519,7 @@ def common_span(
                     hit = estimate < best
                     best = estimate if hit else best
                     common = s if hit else common
-                uncut = ((n_tiles + num_sms - Int32(1)) // num_sms) * (
-                    max_chunks + Int32(overhead_chunks)
-                )
+                uncut = ((n_tiles + num_sms - Int32(1)) // num_sms) * (max_chunks + Int32(overhead_chunks))
                 chosen = common if Int32(4) * best <= Int32(3) * uncut else Int32(0)
     return chosen
 
@@ -549,9 +536,7 @@ def span_choice(
 ):
     """:func:`piece_choice`, overridden by the batch-wide ``common`` span (0: none) whenever
     the per-sequence choice left this tile in one piece."""
-    span, num_blocks = piece_choice(
-        overhead_chunks, num_sms, batch_num_chunks, n_tiles, ideal_chunks, warmup_est
-    )
+    span, num_blocks = piece_choice(overhead_chunks, num_sms, batch_num_chunks, n_tiles, ideal_chunks, warmup_est)
     if (n_tiles < num_sms) and (num_blocks == Int32(1)) and (common > Int32(0)):
         span = common if common < batch_num_chunks else batch_num_chunks
         num_blocks = cute.ceil_div(batch_num_chunks, span) if span > 0 else Int32(0)
@@ -747,9 +732,7 @@ def scan_row_sequence(
     batch_end = cu_at(mCuSeqlens, batch_idx + 1)
     batch_num_chunks = cute.ceil_div(batch_end - batch_start, b_t)
     chunk_value_base = chunk_series_rows(batch_start, batch_idx, b_t)
-    span, num_blocks = span_choice(
-        overhead_chunks, num_sms, batch_num_chunks, n_tiles, ideal_chunks, common, Int32(0)
-    )
+    span, num_blocks = span_choice(overhead_chunks, num_sms, batch_num_chunks, n_tiles, ideal_chunks, common, Int32(0))
     return batch_start, batch_end, batch_num_chunks, chunk_value_base, span, num_blocks
 
 
@@ -772,9 +755,7 @@ def advance_scan_row(
         chunk_series_rows(cu_at(offsets, batch + 1), batch, b_t) + Int32(1) <= row
     ):
         batch = batch + Int32(1)
-        sequence = scan_row_sequence(
-            b_t, overhead_chunks, num_sms, n_tiles, ideal_chunks, common, offsets, batch
-        )
+        sequence = scan_row_sequence(b_t, overhead_chunks, num_sms, n_tiles, ideal_chunks, common, offsets, batch)
     return batch, sequence
 
 
@@ -815,9 +796,7 @@ def split_scan_channel_body(
             for rr in cutlass.range_constexpr(scan_rows):
                 row = row0 + Int32(rr)
                 batch_idx, sequence = advance_scan_row(*scan, batch_idx, batch_size, row, sequence)
-                batch_start, batch_end, batch_num_chunks, chunk_value_base, span, num_blocks = (
-                    sequence
-                )
+                batch_start, batch_end, batch_num_chunks, chunk_value_base, span, num_blocks = sequence
                 c = row - chunk_value_base
                 if (c >= 0) and (c < batch_num_chunks) and (num_blocks > 1):
                     if near_boundary(
@@ -828,9 +807,7 @@ def split_scan_channel_body(
                     ):
                         # ---- per-channel clamped-log2 sums, one channel run per lane ---------
                         row_elements = Int32(mGate.stride[0])
-                        lane_base = Int64(
-                            head_idx * Int32(mGate.stride[1]) + lane_idx * Int32(cpl)
-                        )
+                        lane_base = Int64(head_idx * Int32(mGate.stride[1]) + lane_idx * Int32(cpl))
                         gate_addr = mGate.iterator.toint() + lane_base * Int64(gate_elem_bytes)
                         gate_ptr = mGate.iterator + lane_base
                         ch_acc = cute.make_rmem_tensor((cpl,), Float32)
@@ -843,9 +820,7 @@ def split_scan_channel_body(
                             grow = Int64(pos_r) * Int64(row_elements)
                             if cutlass.const_expr(cpl % 4 == 0):
                                 for q4 in cutlass.range_constexpr(cpl // 4):
-                                    addr = gate_addr + (grow + Int64(4 * q4)) * Int64(
-                                        gate_elem_bytes
-                                    )
+                                    addr = gate_addr + (grow + Int64(4 * q4)) * Int64(gate_elem_bytes)
                                     if cutlass.const_expr(mGate.element_type is Float32):
                                         quad = ld_global_v(addr, Float32, 4)
                                     else:
@@ -914,9 +889,7 @@ def split_scan_scalar_body(
             for rr in cutlass.range_constexpr(scan_rows):
                 row = row0 + Int32(rr)
                 batch_idx, sequence = advance_scan_row(*scan, batch_idx, batch_size, row, sequence)
-                batch_start, batch_end, batch_num_chunks, chunk_value_base, _span, num_blocks = (
-                    sequence
-                )
+                batch_start, batch_end, batch_num_chunks, chunk_value_base, _span, num_blocks = sequence
                 c = row - chunk_value_base
                 if (c >= 0) and (c < batch_num_chunks) and (num_blocks > 1):
                     # ---- clamped-log2 sum over the chunk, one head per lane --------------
@@ -985,9 +958,7 @@ def split_walk_body(
     span = Int32(0)
     num_blocks = Int32(1)
     if common >= Int32(0):
-        span, num_blocks = span_choice(
-            overhead_chunks, num_sms, batch_num_chunks, n_tiles, ideal_chunks, common, zero
-        )
+        span, num_blocks = span_choice(overhead_chunks, num_sms, batch_num_chunks, n_tiles, ideal_chunks, common, zero)
 
     if cutlass.const_expr(full_scan):
         if num_blocks > 1:
@@ -1012,12 +983,8 @@ def split_walk_body(
                 w_f = (batch_num_chunks.to(Float32) * log2_thresh) / total
                 w_est = (w_f + Float32(0.999)).to(Int32)
                 w_est = w_est if w_est > 0 else Int32(1)
-                _, nb0 = piece_choice(
-                    overhead_chunks, num_sms, batch_num_chunks, n_tiles, ideal_chunks, zero
-                )
-                span_w, nb_w = piece_choice(
-                    overhead_chunks, num_sms, batch_num_chunks, n_tiles, ideal_chunks, w_est
-                )
+                _, nb0 = piece_choice(overhead_chunks, num_sms, batch_num_chunks, n_tiles, ideal_chunks, zero)
+                span_w, nb_w = piece_choice(overhead_chunks, num_sms, batch_num_chunks, n_tiles, ideal_chunks, w_est)
                 if (nb0 == Int32(1)) and (common > Int32(0)):
                     # ---- ragged underfill override under the 3/4 margin ------------------
                     s_c = common if common < batch_num_chunks else batch_num_chunks
@@ -1062,9 +1029,7 @@ def split_walk_body(
             hi_c = target + half + cap
             hi_c = hi_c if hi_c < batch_num_chunks else batch_num_chunks
             n_w = hi_c - lo_c
-            window_prefix(
-                window_len, sPre, base, lo_c, n_w, lane_idx, chunk_value_base, head_idx, mChunkVals
-            )
+            window_prefix(window_len, sPre, base, lo_c, n_w, lane_idx, chunk_value_base, head_idx, mChunkVals)
 
             # ---- one lane per snap offset, |d| order 0, +1, -1, +2, -2, ... ------------------
             best_key = big
@@ -1082,16 +1047,10 @@ def split_walk_body(
                 xi = (x if in_range else target) - lo_c
                 wb = search_fwd(sPre, base, xi, warmup_cap, log2_thresh)
                 wa = search_bwd(sPre, base, xi, n_w, warmup_cap, log2_thresh)
-                key = ((wb + wa + ad) * Int32(64) + ad) * Int32(2) + (
-                    Int32(1) if neg else Int32(0)
-                )
+                key = ((wb + wa + ad) * Int32(64) + ad) * Int32(2) + (Int32(1) if neg else Int32(0))
                 live = in_range and (i < n_off) and (wb > 0) and (wa > 0) and (key < best_key)
                 best_key = key if live else best_key
-                best_pack = (
-                    (wb + wa * Int32(1024) + (d + Int32(SNAP_CHUNKS)) * Int32(1048576))
-                    if live
-                    else best_pack
-                )
+                best_pack = (wb + wa * Int32(1024) + (d + Int32(SNAP_CHUNKS)) * Int32(1048576)) if live else best_pack
                 i = i + Int32(WARP_SIZE)
                 # ---- prune: the next pass's offsets cannot beat a pair found closer --------
                 kmin = best_key
@@ -1120,9 +1079,7 @@ def split_walk_body(
                     warmup_after = (r // Int32(1024)) % Int32(1024)
                     write_end = jj * span + (r // Int32(1048576) - Int32(SNAP_CHUNKS))
                     compute_end = write_end + warmup_after
-                    compute_end = (
-                        compute_end if compute_end < batch_num_chunks else batch_num_chunks
-                    )
+                    compute_end = compute_end if compute_end < batch_num_chunks else batch_num_chunks
                     emit_item(
                         mStaging,
                         mCount,
@@ -1293,9 +1250,7 @@ class SplitWalk(TableKernel):
 
     NAME = "wd_split_walk"
 
-    def __init__(
-        self, b_t: int, overhead_chunks: int, warmup_cap: int, full_scan: bool, num_sms: int
-    ):
+    def __init__(self, b_t: int, overhead_chunks: int, warmup_cap: int, full_scan: bool, num_sms: int):
         self.b_t, self.overhead_chunks, self.warmup_cap = b_t, overhead_chunks, warmup_cap
         self.full_scan, self.num_sms = full_scan, num_sms
         self.smem_plan = SmemPlan()
@@ -1370,12 +1325,12 @@ def launch_split_table(
         work_count,
     )
     SplitPlan(b_t, overhead_chunks, num_sms, checked=checked).launch(args, stream)
-    SplitScan(
-        b_t, scan_rows, warmup_cap, gate_channels, overhead_chunks, num_sms, checked=checked
-    ).launch(args, n_scan_ctas, stream)
-    SplitWalk(
-        b_t, overhead_chunks, warmup_cap, gate_channels == 0, num_sms, checked=checked
-    ).launch(args, n_walk_ctas, stream)
+    SplitScan(b_t, scan_rows, warmup_cap, gate_channels, overhead_chunks, num_sms, checked=checked).launch(
+        args, n_scan_ctas, stream
+    )
+    SplitWalk(b_t, overhead_chunks, warmup_cap, gate_channels == 0, num_sms, checked=checked).launch(
+        args, n_walk_ctas, stream
+    )
 
 
 # ---- order phase -----------------------------------------------------------------------------
@@ -1393,9 +1348,7 @@ def gen_item_bounds(b_t: cutlass.Constexpr[int], n_heads_out, mCuSeqlens, item):
 
 
 @cute.jit
-def piece_item_bounds(
-    b_t: cutlass.Constexpr[int], n_heads_out, mCuPieces, mRowBase, mSlotRows, item
-):
+def piece_item_bounds(b_t: cutlass.Constexpr[int], n_heads_out, mCuPieces, mRowBase, mSlotRows, item):
     """``(slot, head, row_start, row_end, num_chunks, final_dst, dstate_dst)`` of piece-table
     row ``item``: the owning sequence by binary search over ``mRowBase`` (each sequence's first
     row in this table, ``[num_seqs + 1]``), then the slot and head within its block of
@@ -1739,9 +1692,7 @@ def order_body(
 
 
 @cute.jit
-def emit_chunk_rows(
-    b_t: cutlass.Constexpr[int], cu_seqlens, mRows, mCount, lane_idx, chunk_limits=None
-):
+def emit_chunk_rows(b_t: cutlass.Constexpr[int], cu_seqlens, mRows, mCount, lane_idx, chunk_limits=None):
     """One warp: the chunk row table, one ``(chunk, batch, batch_start, batch_end)`` entry per
     chunk in sequence order, and the row count; lanes scan the chunk counts of 32 sequences at
     a time and write their rows. With ``chunk_limits`` (nonnegative ``int32 [N]``, any stride),
@@ -1972,9 +1923,7 @@ def _check_int32(name: str, tensor: torch.Tensor, rows: int, cols: int | None = 
 
 
 @jit_cache
-def compile_split_table(
-    static: SplitStatic, gate_dtype_name: str, use_int64_offsets: bool, checked: bool = False
-):
+def compile_split_table(static: SplitStatic, gate_dtype_name: str, use_int64_offsets: bool, checked: bool = False):
     """Compile :func:`launch_split_table` for one :class:`SplitStatic`; every extent is
     symbolic (int64 with ``use_int64_offsets``)."""
 
@@ -2021,9 +1970,7 @@ def compile_split_table(
             gate_dtype, (sym(), sym(), sym()), assumed_align=8 if gate_dtype.width == 16 else 4
         )
     else:
-        gate = make_fake_strided_tensor(
-            gate_dtype, (sym(), sym()), contiguous_dim=None, assumed_align=4
-        )
+        gate = make_fake_strided_tensor(gate_dtype, (sym(), sym()), contiguous_dim=None, assumed_align=4)
     scratch = make_fake_strided_tensor(cutlass.Float32, (sym(), sym()), assumed_align=4)
     return compile_tvm_ffi(
         entry,
@@ -2078,12 +2025,8 @@ def build_split_table(
     items = max_work_items(gate.shape[0], batch, gate.shape[1], ideal_chunks, b_t, num_sms)
     _check_int32("staging", staging, items, WORK_ITEM_FIELDS)
     _check_int32("work_count", work_count, 1)
-    facts = split_table_facts(
-        gate, cu_seqlens, n_tiles=n_tiles, ideal_chunks=ideal_chunks, num_sms=num_sms, b_t=b_t
-    )
-    fn = compile_split_table(
-        facts.static, CUTE_DTYPES[TORCH_NAMES[gate.dtype]].__name__, use_int64_offsets, checked
-    )
+    facts = split_table_facts(gate, cu_seqlens, n_tiles=n_tiles, ideal_chunks=ideal_chunks, num_sms=num_sms, b_t=b_t)
+    fn = compile_split_table(facts.static, CUTE_DTYPES[TORCH_NAMES[gate.dtype]].__name__, use_int64_offsets, checked)
     fn(*facts.scalars(), gate, cu_seqlens, chunk_scratch, staging, work_count)
     return facts
 
@@ -2149,9 +2092,7 @@ def compile_work_table(
         _int32_table(sym()) if scheduler else None,
         _int32_table(seqs) if paged else None,
         make_fake_compact_tensor(cutlass.Uint8, (seqs,), assumed_align=1) if paged else None,
-        make_fake_strided_tensor(cutlass.Int32, (sym(), 4), contiguous_dim=None)
-        if rows_b_t
-        else None,
+        make_fake_strided_tensor(cutlass.Int32, (sym(), 4), contiguous_dim=None) if rows_b_t else None,
         _int32_table(sym()) if rows_b_t else None,
         opt_level=OPT_LEVEL,
         name=f"wd_work_table_{int(staged)}_{b_t}_{num_ctas}_{int(scheduler)}_{int(paged)}"
@@ -2189,9 +2130,7 @@ def build_work_table(
     _check_int32("cu_seqlens", cu_seqlens, 2)
     _check_int32("work_count", work_count, 1)
     if staging is None:
-        _check_int32(
-            "work_items", work_items, (cu_seqlens.numel() - 1) * n_heads_out, WORK_ITEM_FIELDS
-        )
+        _check_int32("work_items", work_items, (cu_seqlens.numel() - 1) * n_heads_out, WORK_ITEM_FIELDS)
     else:
         _check_int32("staging", staging, 0, WORK_ITEM_FIELDS)
         _check_int32("work_items", work_items, staging.shape[0], WORK_ITEM_FIELDS)

@@ -167,10 +167,7 @@ def test_pair_gemm_declared_graph():
     # releases only hand the slot back, so they count at CTA scope.
     assert "  6      work.scheduler    40  leader\n" in text
     assert "  work_ring  Ring(2)  work.scheduler -> epilogue, load, mma, work.scheduler\n" in text
-    assert (
-        "scope     pair-scoped, remote_scope cta\n             storage   payload Int32(4,)\n"
-        in text
-    )
+    assert "scope     pair-scoped, remote_scope cta\n             storage   payload Int32(4,)\n" in text
     work = op._ws_chans["work_ring"].scope
     assert work.full_counts == {0: [1, 1], 1: [1, 1]} and work.tx == 16
     assert work.empty_ctas == (0,) and work.empty_counts[0] == [384, 384]
@@ -320,9 +317,7 @@ def test_valid_placements_derive_local_scopes():
 def _mma_atom_check(cluster: cutlass.Constexpr, group: cutlass.Constexpr):
     bf16, major = cutlass.BFloat16, cute.nvgpu.OperandMajorMode
     m = 256 if group == tcgen05.CtaGroup.TWO else 128
-    tiled = sm100_utils.make_trivial_tiled_mma(
-        bf16, bf16, major.K, major.K, cutlass.Float32, group, (m, 256)
-    )
+    tiled = sm100_utils.make_trivial_tiled_mma(bf16, bf16, major.K, major.K, cutlass.Float32, group, (m, 256))
     check_atoms({"tiled_mma": tiled}, cluster)
 
 

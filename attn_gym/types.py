@@ -68,9 +68,7 @@ def validate_kernel_options(
             if value not in accepted:
                 *leading, last = map(repr, accepted)
                 separator = ", or " if len(leading) > 1 else " or "
-                raise ValueError(
-                    f"kernel_options[{name!r}] must be {', '.join(leading)}{separator}{last}"
-                )
+                raise ValueError(f"kernel_options[{name!r}] must be {', '.join(leading)}{separator}{last}")
         elif not (type(value) is bool if accepted is bool else isinstance(value, accepted)):
             raise TypeError(f"kernel_options[{name!r}] must be a {accepted.__name__}")
     return {name: options.get(name, default) for name, (_, default) in spec.items()}

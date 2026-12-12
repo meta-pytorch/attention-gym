@@ -87,13 +87,9 @@ torch.library.define(
 def _backend(q: torch.Tensor):
     """Import and preflight the optional backend before launching asynchronous work."""
     try:
-        backend = importlib.import_module(
-            "attn_gym.linear._delta_rule.warpdrive.launchers.forward"
-        )
+        backend = importlib.import_module("attn_gym.linear._delta_rule.warpdrive.launchers.forward")
     except ImportError as error:
-        raise ImportError(
-            "the warpdrive KDA backend requires CUDA and attn-gym[linear]"
-        ) from error
+        raise ImportError("the warpdrive KDA backend requires CUDA and attn-gym[linear]") from error
     backend.validate_available(q)
     return backend
 
@@ -329,9 +325,7 @@ def _packed_fwd_paged_cuda(
     q, k, value, gate, beta, cu_seqlens = _normalize_operands(q, k, value, gate, beta, cu_seqlens)
     validate_packed_offsets(cu_seqlens, q.device, require_cuda=True)
     backend = _backend(q)
-    checkpoints = state_checkpoints_from_op_args(
-        checkpoint_states, checkpoint_positions, checkpoint_slots
-    )
+    checkpoints = state_checkpoints_from_op_args(checkpoint_states, checkpoint_positions, checkpoint_slots)
     validate_state_checkpoints(checkpoints, q, value, cu_seqlens)
     paged_state = PagedState.validate(
         state_cache,
@@ -403,10 +397,7 @@ def _packed_bwd_cuda(
         entry_states=entry_states,
     )
     return (
-        *(
-            _restore_layout(*operand)
-            for operand in zip(gradients, normalized, templates, strict=True)
-        ),
+        *(_restore_layout(*operand) for operand in zip(gradients, normalized, templates, strict=True)),
         d_initial_state,
     )
 
@@ -520,21 +511,11 @@ torch.library.impl(
     "CUDA",
     _packed_fwd_with_initial_state_cuda,
 )
-torch.library.impl(
-    "attn_gym::kda_chunk_warpdrive_packed_fwd_with_state", "CUDA", _packed_fwd_with_state_cuda
-)
-torch.library.impl(
-    "attn_gym::kda_chunk_warpdrive_packed_fwd_entry_states", "CUDA", _packed_fwd_entry_states_cuda
-)
-torch.library.impl(
-    "attn_gym::kda_chunk_warpdrive_packed_fwd_paged", "CUDA", _packed_fwd_paged_cuda
-)
-torch.library.impl(
-    "attn_gym::kda_chunk_warpdrive_packed_local_bwd", "CUDA", _packed_local_bwd_cuda
-)
-torch.library.impl(
-    "attn_gym::kda_chunk_warpdrive_packed_bwd_with_state", "CUDA", _packed_bwd_with_state_cuda
-)
+torch.library.impl("attn_gym::kda_chunk_warpdrive_packed_fwd_with_state", "CUDA", _packed_fwd_with_state_cuda)
+torch.library.impl("attn_gym::kda_chunk_warpdrive_packed_fwd_entry_states", "CUDA", _packed_fwd_entry_states_cuda)
+torch.library.impl("attn_gym::kda_chunk_warpdrive_packed_fwd_paged", "CUDA", _packed_fwd_paged_cuda)
+torch.library.impl("attn_gym::kda_chunk_warpdrive_packed_local_bwd", "CUDA", _packed_local_bwd_cuda)
+torch.library.impl("attn_gym::kda_chunk_warpdrive_packed_bwd_with_state", "CUDA", _packed_bwd_with_state_cuda)
 torch.library.impl(
     "attn_gym::kda_chunk_warpdrive_packed_bwd_with_exit_cotangent",
     "CUDA",
@@ -623,9 +604,7 @@ def _packed_fwd_entry_states_fake(
     if output_final_state:
         state = (cu_seqlens.shape[0] - 1, value.shape[2], value.shape[3], q.shape[3])
         final_state = (
-            q.new_empty(state, dtype=torch.float32)
-            if initial_state is None
-            else torch.empty_like(initial_state)
+            q.new_empty(state, dtype=torch.float32) if initial_state is None else torch.empty_like(initial_state)
         )
     entry_states = q.new_empty(_entry_state_shape(q, value, entry_rows), dtype=torch.float32)
     return _empty_like_token_operand(value), final_state, entry_states
@@ -720,24 +699,14 @@ def _packed_bwd_with_exit_cotangent_fake(
 
 
 chunk_warpdrive_packed_fwd_op = torch.ops.attn_gym.kda_chunk_warpdrive_packed_fwd.default
-chunk_warpdrive_packed_fwd_paged_op = (
-    torch.ops.attn_gym.kda_chunk_warpdrive_packed_fwd_paged.default
-)
-chunk_warpdrive_packed_fwd_entry_states_op = (
-    torch.ops.attn_gym.kda_chunk_warpdrive_packed_fwd_entry_states.default
-)
+chunk_warpdrive_packed_fwd_paged_op = torch.ops.attn_gym.kda_chunk_warpdrive_packed_fwd_paged.default
+chunk_warpdrive_packed_fwd_entry_states_op = torch.ops.attn_gym.kda_chunk_warpdrive_packed_fwd_entry_states.default
 chunk_warpdrive_packed_fwd_with_initial_state_op = (
     torch.ops.attn_gym.kda_chunk_warpdrive_packed_fwd_with_initial_state.default
 )
-chunk_warpdrive_packed_fwd_with_state_op = (
-    torch.ops.attn_gym.kda_chunk_warpdrive_packed_fwd_with_state.default
-)
-chunk_warpdrive_packed_local_bwd_op = (
-    torch.ops.attn_gym.kda_chunk_warpdrive_packed_local_bwd.default
-)
-chunk_warpdrive_packed_bwd_with_state_op = (
-    torch.ops.attn_gym.kda_chunk_warpdrive_packed_bwd_with_state.default
-)
+chunk_warpdrive_packed_fwd_with_state_op = torch.ops.attn_gym.kda_chunk_warpdrive_packed_fwd_with_state.default
+chunk_warpdrive_packed_local_bwd_op = torch.ops.attn_gym.kda_chunk_warpdrive_packed_local_bwd.default
+chunk_warpdrive_packed_bwd_with_state_op = torch.ops.attn_gym.kda_chunk_warpdrive_packed_bwd_with_state.default
 chunk_warpdrive_packed_bwd_with_exit_cotangent_op = (
     torch.ops.attn_gym.kda_chunk_warpdrive_packed_bwd_with_exit_cotangent.default
 )

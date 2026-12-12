@@ -50,8 +50,7 @@ def validate_delta_rule_inputs(
     if grouped_heads and not (allow_grouped_heads and heads != 0 and heads % key_heads == 0):
         relation = "be a positive multiple of" if allow_grouped_heads else "match"
         raise ValueError(
-            f"v heads must {relation} q heads for {op_name}, "
-            f"got {heads} value heads for {key_heads} query heads"
+            f"v heads must {relation} q heads for {op_name}, got {heads} value heads for {key_heads} query heads"
         )
 
     gate_shape = (batch, tokens, heads, key_dim) if vector_gate else (batch, tokens, heads)
@@ -66,9 +65,7 @@ def validate_delta_rule_inputs(
     state_batch = batch if cu_seqlens is None else cu_seqlens.shape[0] - 1
     expected_state = (state_batch, heads, v.shape[-1], key_dim)
     if initial_state is not None and initial_state.shape != expected_state:
-        raise ValueError(
-            f"initial_state must have shape {expected_state}, got {tuple(initial_state.shape)}"
-        )
+        raise ValueError(f"initial_state must have shape {expected_state}, got {tuple(initial_state.shape)}")
 
     tensors = (q, k, v, gate, beta) + (() if initial_state is None else (initial_state,))
     if any(tensor.device != q.device for tensor in tensors[1:]):
@@ -77,9 +74,7 @@ def validate_delta_rule_inputs(
 
 def tracks_grad(tensors: Iterable[torch.Tensor | None]) -> bool:
     """Whether autograd would record an operation on any given tensor."""
-    return torch.is_grad_enabled() and any(
-        tensor is not None and tensor.requires_grad for tensor in tensors
-    )
+    return torch.is_grad_enabled() and any(tensor is not None and tensor.requires_grad for tensor in tensors)
 
 
 def require_inference_only(tensors: Iterable[torch.Tensor | None], message: str) -> None:
@@ -107,8 +102,7 @@ def resolve_chunk_kernel_options(
     if tape_backend is not None:
         if options["backend"] not in ("auto", tape_backend):
             raise ValueError(
-                f"kernel_options['backend']={options['backend']!r} does not match the saved "
-                f"{tape_backend!r} tape"
+                f"kernel_options['backend']={options['backend']!r} does not match the saved {tape_backend!r} tape"
             )
         options["backend"] = tape_backend
     for name in ("split_backward", "split_forward", "batch_invariant"):
@@ -172,9 +166,7 @@ def validate_decode_inputs(
     num_slots, heads, value_dim, key_dim = state_cache.shape
     batch = packed_qkv.shape[0]
     if num_slots < 1 or heads < 1 or key_dim < 1 or value_dim < 1:
-        raise ValueError(
-            f"state_cache must have nonempty dimensions, got {tuple(state_cache.shape)}"
-        )
+        raise ValueError(f"state_cache must have nonempty dimensions, got {tuple(state_cache.shape)}")
     if A_log.shape != (heads,) or A_log.dtype != torch.float32 or not A_log.is_contiguous():
         raise ValueError(f"A_log must be contiguous float32 with shape ({heads},)")
     if state_cache.dtype not in (torch.float32, torch.bfloat16):
@@ -183,11 +175,7 @@ def validate_decode_inputs(
         raise TypeError("state_cache must be contiguous within each [H, V, K] slot")
     if state_cache.stride(0) < heads * key_dim * value_dim:
         raise ValueError("state_cache slots must not overlap")
-    if (
-        state_indices.shape != (batch,)
-        or state_indices.dtype != torch.int32
-        or not state_indices.is_contiguous()
-    ):
+    if state_indices.shape != (batch,) or state_indices.dtype != torch.int32 or not state_indices.is_contiguous():
         raise ValueError(f"state_indices must be contiguous int32 with shape ({batch},)")
     validate_has_initial_state(has_initial_state, batch, packed_qkv.device)
     if key_dim > 256:

@@ -111,9 +111,7 @@ def compile_warp_static(op: WarpSpecializedStaticProfile):
 
 def run():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument(
-        "--trace", type=Path, default=Path("profiler_traces/profiler_warp_static_trace.pftrace")
-    )
+    parser.add_argument("--trace", type=Path, default=Path("profiler_traces/profiler_warp_static_trace.pftrace"))
     trace_path = parser.parse_args().trace
     if not torch.cuda.is_available():
         print("CUDA is not available. This example requires a GPU.")

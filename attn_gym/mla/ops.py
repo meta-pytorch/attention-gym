@@ -49,9 +49,7 @@ def _decode_cuda(
     if runs_sm100_kernels(capability):
         # Autotuning allocates and captures graphs on the current device.
         with torch.cuda.device(q_latent.device):
-            return cute.paged_mla_decode(
-                *args, **options, max_seqlen_k=max_seqlen_k, autotune=autotune
-            )
+            return cute.paged_mla_decode(*args, **options, max_seqlen_k=max_seqlen_k, autotune=autotune)
     if capability in fa3.SUPPORTED_CAPABILITIES:
         # FlashAttention-3 takes no kernel config or key-length hint.
         return fa3.paged_mla_decode(*args, **options)
@@ -109,6 +107,4 @@ def _decode_with_lse_fake(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     del q_rope, latent_cache, rope_cache, block_table, cu_seqlens_q, seqused_k
     del max_seqlen_q, max_seqlen_k, scale, autotune
-    return q_latent.new_empty(q_latent.shape), q_latent.new_empty(
-        q_latent.shape[:2], dtype=torch.float32
-    )
+    return q_latent.new_empty(q_latent.shape), q_latent.new_empty(q_latent.shape[:2], dtype=torch.float32)

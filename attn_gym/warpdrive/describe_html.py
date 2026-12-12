@@ -105,9 +105,7 @@ def to_html(graph: Graph, kernel) -> str:
     boxes, wires, panel = _items(graph, kernel)
     links = [w for w in wires if w.kind != "spoke"]
     spokes = [w for w in wires if w.kind == "spoke"]
-    routes, feedback = _layout(
-        boxes, [(w.src, w.dst) for w in links], [(w.src, w.dst) for w in spokes]
-    )
+    routes, feedback = _layout(boxes, [(w.src, w.dst) for w in links], [(w.src, w.dst) for w in spokes])
     for i in feedback:
         links[i].feedback = True
     svg = _svg(boxes, links, routes, spokes)
@@ -167,9 +165,7 @@ def _items(graph: Graph, kernel):
             case _:  # raw code, kernel code
                 boxes[n.id] = _external_box(n)
     if streams:
-        panel.insert(
-            0, _section("work streams", [" · ".join(s[:2]) + f" ({s[2]})" for s in streams])
-        )
+        panel.insert(0, _section("work streams", [" · ".join(s[:2]) + f" ({s[2]})" for s in streams]))
     wires = []
     chip_of = {n.id for n in graph.nodes if n.kind == "channel"}  # junctions
     for i, e in enumerate(graph.edges):
@@ -267,8 +263,7 @@ def _role_box(n, r, kernel) -> _Box:
         if cluster.size <= 4:  # few enough thread blocks to draw each one's warps
             pair = is_pair(cluster)
             details["ctas"] = [
-                {"label": rank_label(k, pair) + " CTA" * pair, "here": k in ranks}
-                for k in range(cluster.size)
+                {"label": rank_label(k, pair) + " CTA" * pair, "here": k in ranks} for k in range(cluster.size)
             ]
     # Only the role body's own docstring says what it does; the declarations cannot.
     doc = inspect.getdoc(inspect.unwrap(r.fn))
@@ -286,9 +281,7 @@ def _placement(cluster, cta: str) -> tuple[str, str]:
     return "rank 0", "runs on cluster rank 0 only"
 
 
-def _chip_badges(
-    names: list[str], kernel, ch, override_differs: bool | None
-) -> list[tuple[str, str]]:
+def _chip_badges(names: list[str], kernel, ch, override_differs: bool | None) -> list[tuple[str, str]]:
     cluster = kernel.cluster
     badges = []
     if ch.scope.pair:
@@ -366,9 +359,7 @@ def _chip_guide(ch, grouped: bool, override_differs: bool | None) -> dict[str, s
             guide[heading] = "raw code signals it."
             continue
         if side == "consumer" and ch.per_role and not ch.counts_overridden(side):
-            said = [
-                f"{role}: {_signal_description(ch, side, m)}" for role, m in ch.consumer.items()
-            ]
+            said = [f"{role}: {_signal_description(ch, side, m)}" for role, m in ch.consumer.items()]
             guide[heading] = " ".join(said)
             if _joins(ch, side):
                 guide[heading] += " Every role must signal."
@@ -392,9 +383,7 @@ def _chip_guide(ch, grouped: bool, override_differs: bool | None) -> dict[str, s
 _FENCE_REASON = {
     "tmem_load": "Finish TMEM reads before a later writer can overwrite those columns.",
     "tmem_store": "Finish TMEM stores before the next user accesses those columns.",
-    "smem_async": (
-        "Order shared-memory accesses across the generic and async proxies before signalling."
-    ),
+    "smem_async": ("Order shared-memory accesses across the generic and async proxies before signalling."),
 }
 
 
@@ -498,9 +487,7 @@ def _handoffs(boxes: dict[str, _Box], links: list[_Wire]) -> None:
             names.append(end.details["title"])
         if end.kind != "role":
             continue
-        side, mine, theirs = (
-            ("producer", "full", "empty") if fills else ("consumer", "empty", "full")
-        )
+        side, mine, theirs = ("producer", "full", "empty") if fills else ("consumer", "empty", "full")
         ch = chip.chan
         bound = [(ri.role, slot) for ri, slot in ch.bound(side) if ri.name == end.details["title"]]
         row = {
@@ -524,9 +511,7 @@ def _matrix(boxes: dict[str, _Box]) -> str:
 
     Rows follow warp order; columns follow the graph left to right. Cells pick the channel.
     """
-    roles = sorted(
-        (b for b in boxes.values() if b.kind == "role"), key=lambda b: b.details["warps"][0]
-    )
+    roles = sorted((b for b in boxes.values() if b.kind == "role"), key=lambda b: b.details["warps"][0])
     chips = sorted((b for b in boxes.values() if b.kind == "chip"), key=lambda b: (b.x, b.y))
     if not roles or not chips:
         return ""
@@ -752,12 +737,7 @@ def _order(layers, up, down, users) -> list[list[str]]:
         count = 0
         for layer in order[:-1]:
             segs = [(p[a], p[b]) for a in layer for b in down[a]]
-            count += sum(
-                1
-                for i, s in enumerate(segs)
-                for t in segs[i + 1 :]
-                if (s[0] - t[0]) * (s[1] - t[1]) < 0
-            )
+            count += sum(1 for i, s in enumerate(segs) for t in segs[i + 1 :] if (s[0] - t[0]) * (s[1] - t[1]) < 0)
         return count
 
     best, best_count = [list(layer) for layer in layers], crossings(layers)
@@ -945,9 +925,7 @@ def _svg(boxes, links, routes, spokes) -> str:
         if w.label:
             lx, ly = pts[-1] if w.kind == "flow" else pts[0]
             anchor = "end" if w.kind == "flow" else "start"
-            label = _text(
-                lx + (-8 if w.kind == "flow" else 8), ly - 4, w.label, "wire-label", anchor
-            )
+            label = _text(lx + (-8 if w.kind == "flow" else 8), ly - 4, w.label, "wire-label", anchor)
         ref = f' data-ref="{w.chip}"' if w.chip else ""
         out.append(f'<g class="{cls}" data-ends="{ends}"{ref}>{"".join(layers)}{label}</g>')
     for b in boxes.values():

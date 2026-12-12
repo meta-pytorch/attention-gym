@@ -265,9 +265,7 @@ def _prefix_adjoint_products(
 
 
 @triton.jit(do_not_specialize=["heads"])
-def _sum_piece_cotangents(
-    entry, main_rows, maps, heads, V: tl.constexpr, K: tl.constexpr, BLOCK: tl.constexpr
-):
+def _sum_piece_cotangents(entry, main_rows, maps, heads, V: tl.constexpr, K: tl.constexpr, BLOCK: tl.constexpr):
     """``maps[s, h, :V]`` = the sum of ``entry`` over sequence ``s``'s pieces, in piece order."""
     seq, head = tl.program_id(0), tl.program_id(1)
     offsets = tl.program_id(2) * BLOCK + tl.arange(0, BLOCK)
@@ -288,9 +286,7 @@ def split_sequence_block(sequences: int, device) -> int:
     return block
 
 
-def _prefix_adjoint(
-    entry: torch.Tensor, prefix: torch.Tensor, main_rows: torch.Tensor, maps: torch.Tensor
-) -> None:
+def _prefix_adjoint(entry: torch.Tensor, prefix: torch.Tensor, main_rows: torch.Tensor, maps: torch.Tensor) -> None:
     """Each sequence's ``C = C_0 + sum_{j>0} C_j @ A_<j^T`` into ``maps[:, :, :V]`` from the
     pieces' entry cotangents ``entry`` (overwritten) and the forward's ``prefix`` maps: the
     products in parallel, then their sum in piece order (NOTE [Reverse maps are the forward's
@@ -308,9 +304,7 @@ def _prefix_adjoint(
     )
 
 
-def _summary_rows(
-    maps: torch.Tensor, cu_seqlens: torch.Tensor, bounds: torch.Tensor | None
-) -> torch.Tensor:
+def _summary_rows(maps: torch.Tensor, cu_seqlens: torch.Tensor, bounds: torch.Tensor | None) -> torch.Tensor:
     """Gather selected sequence maps into bound order after the native kernels finish."""
     if bounds is None:
         return maps
@@ -748,9 +742,7 @@ def build_state_summaries(
             return _summary_rows(maps, cu_seqlens, bounds)
         cost = None if batch_invariant else KDA_SUMMARY_COST
         launch = _Launch.prepare(cu_seqlens, k.shape[1], heads, bounds, KDA_B_T, cost)
-        forward = _ForwardMaps.allocate(
-            launch, sequences, heads, dim_v, dim_k, k.device, fastmath=fastmath
-        )
+        forward = _ForwardMaps.allocate(launch, sequences, heads, dim_v, dim_k, k.device, fastmath=fastmath)
         _forward_summary(
             k[0], v[0], gate[0], beta[0], forward.bias, forward.transition, launch,
             fastmath=fastmath, intra_chunk_dtypes=intra_chunk_dtypes,
@@ -818,9 +810,7 @@ def build_state_grad_summaries(
             )
 
         if transpose_forward_transition:
-            forward = _ForwardMaps.allocate(
-                launch, sequences, heads, dim_v, dim_k, q.device, fastmath=fastmath
-            )
+            forward = _ForwardMaps.allocate(launch, sequences, heads, dim_v, dim_k, q.device, fastmath=fastmath)
 
             def forward_summary(bias: torch.Tensor, transition: torch.Tensor) -> None:
                 _forward_summary(
@@ -828,17 +818,13 @@ def build_state_grad_summaries(
                     intra_chunk_dtypes=intra_chunk_dtypes,
                 )  # fmt: skip
 
-            maps, _ = _reverse_maps(
-                launch, forward, forward_summary, lambda entry: reverse(entry, d_output[0])
-            )
+            maps, _ = _reverse_maps(launch, forward, forward_summary, lambda entry: reverse(entry, d_output[0]))
         else:
             # An empty item passes its exit cotangent through: C = 0 and R = I.
             maps = _fp32(sequences, heads, dim_v + dim_k, dim_k, device=q.device)
             reverse(maps[:, :, :dim_v], d_output[0])
             identity = (
-                torch.eye(dim_k, dtype=torch.float32, device=q.device)
-                .expand(sequences, heads, -1, -1)
-                .contiguous()
+                torch.eye(dim_k, dtype=torch.float32, device=q.device).expand(sequences, heads, -1, -1).contiguous()
             )
             reverse(maps[:, :, dim_v:], torch.zeros_like(d_output[0]), identity)
         return _summary_rows(maps, cu_seqlens, bounds)
@@ -872,9 +858,7 @@ def _gdn_tinv(
     rows = chunk_series_rows(tokens, cu_seqlens.shape[0] - 1, GDN_B_T)
     tinv = torch.empty(rows, heads, GDN_B_T, GDN_B_T, dtype=k.dtype, device=k.device)
     row_table = int32(rows * 4, k.device).view(rows, 4)
-    gdn_tinv.gdn_tinv(
-        k, gate, beta, cu_seqlens, tinv, row_table, int32(1, k.device), chunk_limits=chunk_limits
-    )
+    gdn_tinv.gdn_tinv(k, gate, beta, cu_seqlens, tinv, row_table, int32(1, k.device), chunk_limits=chunk_limits)
     return tinv
 
 
@@ -970,9 +954,7 @@ def build_gdn_state_grad_summaries(
             gdn_summary.gdn_summary(k, v, gate, tinv, bias, transition, *items)
 
         def reverse_summary(entry: torch.Tensor) -> None:
-            gdn_bprop_summary.gdn_bprop_summary(
-                q, k, gate, d_output, tinv, entry, *items, scale=scale
-            )
+            gdn_bprop_summary.gdn_bprop_summary(q, k, gate, d_output, tinv, entry, *items, scale=scale)
 
         maps, _ = _reverse_maps(launch, forward, forward_summary, reverse_summary)
         return _summary_rows(maps, cu_seqlens, bounds)

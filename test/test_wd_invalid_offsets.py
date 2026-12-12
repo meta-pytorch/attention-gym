@@ -253,9 +253,7 @@ _SPLIT = [0, 2048, 4096]
         pytest.param("forward", [0, 16, 32], [0, 33, 32], id="forward-decreasing"),
         pytest.param("reverse", [0, 16, 32], [0, 16, 33], id="reverse-past-end"),
         pytest.param("reverse_probe", [0, 16, 32], [1, 16, 32], id="reverse_probe-nonzero-start"),
-        pytest.param(
-            "reverse_probe", [0, 16, 32], [0, 16, 2**31 - 1], id="reverse_probe-int32-max"
-        ),
+        pytest.param("reverse_probe", [0, 16, 32], [0, 16, 2**31 - 1], id="reverse_probe-int32-max"),
         # An interior offset past the end, rejected before the planner writes its pieces.
         pytest.param("split_forward", _SPLIT, [0, 2**31 - 1, 4096], id="split-forward-interior"),
         pytest.param("split_reverse", _SPLIT, [0, 4097, 4096], id="split-reverse-interior"),

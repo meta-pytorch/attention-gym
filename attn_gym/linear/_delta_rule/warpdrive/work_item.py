@@ -22,6 +22,13 @@ from .common import (
 )
 
 
+def chunk_rows(start, end, chunk, b_t):
+    """First packed token and valid row count of chunk ``chunk`` of the sequence packed at
+    tokens ``[start, end)``."""
+    first = start + chunk * b_t
+    return first, cutlass.min(end - first, b_t)
+
+
 class WorkItem:
     """Chunk and token bounds of a compute item; unused fields fold away at compile time."""
 
@@ -33,8 +40,7 @@ class WorkItem:
 
     def chunk_rows(self, chunk, b_t):
         """First packed token and valid row count in the sequence's chunk."""
-        start = self.batch_start + chunk * b_t
-        return start, cutlass.min(self.batch_end - start, b_t)
+        return chunk_rows(self.batch_start, self.batch_end, chunk, b_t)
 
     @property
     def forward_chunks(self):

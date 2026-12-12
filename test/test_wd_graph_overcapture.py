@@ -52,9 +52,7 @@ def _step(family: str, stateful: bool, inputs, cu_seqlens, cotangents):
     if family == "kda":
         options["schedule"] = "persistent"
     operands = inputs if stateful else inputs[:5]
-    output, final_state = chunk(
-        *operands, cu_seqlens=cu_seqlens, output_final_state=stateful, kernel_options=options
-    )
+    output, final_state = chunk(*operands, cu_seqlens=cu_seqlens, output_final_state=stateful, kernel_options=options)
     results = (output,) if final_state is None else (output, final_state)
     grads = torch.autograd.grad(results, operands, cotangents[: len(results)])
     return (*results, *grads)

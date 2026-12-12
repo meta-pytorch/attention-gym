@@ -92,9 +92,7 @@ def _fitted_gpu_plan(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _splits(variant: Variant, lengths: list[int], heads: int = 2) -> bool:
-    span = plan._summary_span(
-        sum(lengths), len(lengths), heads, NUM_SM, variant.chunk, variant.cost
-    )
+    span = plan._summary_span(sum(lengths), len(lengths), heads, NUM_SM, variant.chunk, variant.cost)
     return span > 0
 
 
@@ -249,9 +247,7 @@ def _staged_summaries(variant: Variant, operands, cu, bounds, options) -> tuple[
     else:
         prepare, prepare_backward = chunk_gdn_prepare, chunk_gdn_prepare_backward
     prepared = prepare(q, k, v, gate, beta, cu_seqlens=cu, kernel_options=options)
-    backward = prepare_backward(
-        prepared.saved, d_output, None, scale=prepared.scale, kernel_options=options
-    )
+    backward = prepare_backward(prepared.saved, d_output, None, scale=prepared.scale, kernel_options=options)
     return prepared.state_summaries(bounds), backward.state_grad_summaries(bounds)
 
 

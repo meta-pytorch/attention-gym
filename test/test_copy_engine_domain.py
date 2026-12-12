@@ -40,9 +40,7 @@ def _fake_nvml(state: int, status: int = 0, uuid: bytes = bytes(range(16)), cliq
 @pytest.fixture(autouse=True)
 def _fake_device(monkeypatch):
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    monkeypatch.setattr(
-        torch.cuda, "get_device_properties", lambda index: types.SimpleNamespace(uuid="abc")
-    )
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda index: types.SimpleNamespace(uuid="abc"))
 
 
 def test_completed_fabric_is_identified_by_cluster_and_clique(monkeypatch) -> None:

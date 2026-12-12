@@ -28,7 +28,7 @@
 """One compiled launch for the KDA chain forward: chain tables, fused summary, fp32 state chain
 and prefill issued from a single host, so the Python side crosses into the DSL once per call
 instead of four times. Every kernel is a warpdrive kernel (``piece_chain``,
-``kda_summary``, ``kda_prefill``) addressing every piece through ``ragged``
+``kda_summary``, ``kda_prefill``) addressing every piece through ``ragged_tma``
 descriptors. A buffer that two kernels read through different signature types is passed twice,
 once per type: H, M and X (the summary's and prefill's views and the state chain's device views).
 Compiled at ``--opt-level 2``, the level of every KDA module."""
@@ -42,6 +42,7 @@ from torch import Tensor
 
 from attn_gym._backends.cute.utils import requires_int64_abi
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache
+from attn_gym.warpdrive.primitives.ragged_tma import make_fake_tma_slots
 
 from .. import kda_prefill, kda_summary, piece_chain
 from ..common import KDA_B_T as B_T
@@ -59,7 +60,7 @@ from ..contract import (
     validate_tensor,
 )
 from ..kda_common import OperandDtypes, operand_dtypes
-from .tvm_ffi import make_dynamic_signature_tensor, tma_slots_signature, work_items_signature
+from .tvm_ffi import make_dynamic_signature_tensor, work_items_signature
 
 
 @cute.jit
@@ -187,9 +188,7 @@ def _compile_chain_forward(
     resolved operand dtypes (``kda_common.operand_dtypes``)."""
     i64 = use_int64_offsets
     io, gate_name = op_dtype_name(io_dtype), op_dtype_name(gate_dtype)
-    summary_op = kda_summary.KdaSummary(
-        io, gate_name, d_k, d_v, num_sm, fastmath, precision=precision
-    )
+    summary_op = kda_summary.KdaSummary(io, gate_name, d_k, d_v, num_sm, fastmath, precision=precision)
     prefill_op = kda_prefill.KdaPrefill(
         io,
         gate_name,
@@ -256,7 +255,7 @@ def _compile_chain_forward(
         tensor(seed_dtype, 4, assumed_align=4),
         tensor(state_dtype, 4),  # state_x_prefill
         tensor(final_state_dtype, 4),
-        tma_slots_signature(extent()),
+        make_fake_tma_slots(extent()),
         name=name,
         opt_level=2,
     )
@@ -334,9 +333,7 @@ def _validate_launch(
         ("main_rows", num_seqs + 1),
         ("summary_rows", num_seqs + 1),
     ):
-        validate_tensor(
-            name, tables[name], (entries,), ("int32",), align=4 if name == "cu_pieces" else 16
-        )
+        validate_tensor(name, tables[name], (entries,), ("int32",), align=4 if name == "cu_pieces" else 16)
     for name in (
         "main_count",
         "summary_count",
@@ -356,9 +353,7 @@ def _validate_launch(
         )
     for name, tensor in states.items():
         width = dim_k if name == "state_m" else dim_v
-        validate_tensor(
-            name, tensor, (None, heads_out, width, dim_k), ("float32",), min_rows=num_pieces
-        )
+        validate_tensor(name, tensor, (None, heads_out, width, dim_k), ("float32",), min_rows=num_pieces)
 
 
 def build_chain_forward(

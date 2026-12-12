@@ -17,18 +17,16 @@ def _cuda():
         pytest.skip("Ampere or newer required")
 
 
-def _inputs(
-    tokens, candidates, *, heads=2, dim=16, share_kv=True, dtype=torch.float32, inner_stride=1
-):
+def _inputs(tokens, candidates, *, heads=2, dim=16, share_kv=True, dtype=torch.float32, inner_stride=1):
     torch.manual_seed(817)
     kv_heads = 1 if share_kv else heads
     q = torch.randn(1, tokens, heads, dim, device="cuda", dtype=dtype).transpose(1, 2) * 0.1
-    local = torch.randn(
-        1, kv_heads, tokens * 2, dim * inner_stride, device="cuda", dtype=dtype
-    ).mul_(0.1)[:, :, ::2, ::inner_stride]
-    sparse = torch.randn(
-        1, kv_heads, candidates * 2, dim * inner_stride, device="cuda", dtype=dtype
-    ).mul_(0.1)[:, :, ::2, ::inner_stride]
+    local = torch.randn(1, kv_heads, tokens * 2, dim * inner_stride, device="cuda", dtype=dtype).mul_(0.1)[
+        :, :, ::2, ::inner_stride
+    ]
+    sparse = torch.randn(1, kv_heads, candidates * 2, dim * inner_stride, device="cuda", dtype=dtype).mul_(0.1)[
+        :, :, ::2, ::inner_stride
+    ]
     indices = torch.tensor([0, 1, -1], device="cuda", dtype=torch.int32).repeat(1, tokens, 1)
     sink = torch.linspace(-0.4, 0.6, heads * 2, device="cuda", dtype=torch.float32)[::2]
     cu_q = torch.tensor([0, 5, tokens], device="cuda", dtype=torch.int32)
@@ -207,9 +205,7 @@ def test_sequence_lengths_reuse_triton_kernels(
                 cu_q = torch.cat((cu_q.new_zeros(documents - 2), cu_q))
                 cu_k = torch.cat((cu_k.new_zeros(documents - 2), cu_k))
             tensors = tuple(t.requires_grad_() for t in (q, local, sparse, sink))
-            actual = _forward_and_grads(
-                tensors, indices, cu_q, cu_k, kernel_options={"backend": "triton"}
-            )
+            actual = _forward_and_grads(tensors, indices, cu_q, cu_k, kernel_options={"backend": "triton"})
             low, high = (
                 _forward_and_grads(
                     tuple(cast(t.detach()).requires_grad_() for t in tensors),
@@ -226,9 +222,7 @@ def test_sequence_lengths_reuse_triton_kernels(
     # Lse row strides are tuple elements, which Triton always specializes, so attention kernels
     # keep one binary per T % 16 class; the reverse-map kernel takes no T-sized strides, and the
     # atomic dK/dV takes them as unspecialized scalars.
-    attention = {
-        name: count for name, count in multi_document.items() if name.startswith("_gather_attn")
-    }
+    attention = {name: count for name, count in multi_document.items() if name.startswith("_gather_attn")}
     assert multi_document["_index_query_map_keys"] == 1
     assert attention.pop("_gather_attn_bwd_dsparse_kv_shared_atomic", 1) == 1
     assert attention and set(attention.values()) == {2}, multi_document
@@ -238,9 +232,7 @@ def test_sequence_lengths_reuse_triton_kernels(
     assert set(single_document.values()) == {1}, single_document
 
 
-def test_batch_sizes_reuse_shared_schedule(
-    monkeypatch, tmp_path, triton_compiles, gather_attn_single_config
-):
+def test_batch_sizes_reuse_shared_schedule(monkeypatch, tmp_path, triton_compiles, gather_attn_single_config):
     """New batch sizes launch the shared-KV kernels and tuned configs of an earlier one."""
     _cuda()
     # Start without in-process or on-disk winners so every tuning decision is observed.

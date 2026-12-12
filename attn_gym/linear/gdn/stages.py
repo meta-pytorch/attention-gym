@@ -267,9 +267,7 @@ def chunk_gdn_prepare(
     keeps each sequence's summary and ``run`` bits independent of the rest of the stream
     (:class:`attn_gym.linear.types.SplitOptions`).
     """
-    options = resolve_chunk_kernel_options(
-        kernel_options, SPLIT_OPTION_SPEC, op_name="chunk_gdn_prepare"
-    )
+    options = resolve_chunk_kernel_options(kernel_options, SPLIT_OPTION_SPEC, op_name="chunk_gdn_prepare")
     if options["split_backward"] or options["split_forward"]:
         raise ValueError("split schedules are not supported by chunk_gdn_prepare")
     validate_gdn_inputs(q, k, v, gate, beta, None, cu_seqlens)
@@ -292,24 +290,16 @@ def chunk_gdn_prepare(
         launch = None if invariant else staged.plan(staged.GDN, v[0], cu_seqlens)
         tape = ChunkGDNWarpdriveInvariantSaved if invariant else ChunkGDNWarpdriveSaved
         saved = tape(q, k, v, gate, beta, cu_seqlens, *staged.plan_tables(launch))
-        pieces = staged.gdn_forward_pieces(
-            *(t[0] for t in (q, k, v, gate, beta)), cu_seqlens, launch
-        )
+        pieces = staged.gdn_forward_pieces(*(t[0] for t in (q, k, v, gate, beta)), cu_seqlens, launch)
         return ChunkGDNWarpdrivePrepared(saved, scale, pieces)
     q, k, v, beta, metadata, cu_seqlens, chunk_offsets, scale = prepare_span(
         q, k, v, beta, cu_seqlens=cu_seqlens, scale=scale
     )
     cumulative_gate = normalize_compact_tensor(
-        _plain_gate_scan_op(gate.float().unsqueeze(-1), cu_seqlens, chunk_offsets, False).squeeze(
-            -1
-        )
+        _plain_gate_scan_op(gate.float().unsqueeze(-1), cu_seqlens, chunk_offsets, False).squeeze(-1)
     )
-    factors = _prepare_chunk_gdn_fwd(
-        k, v, cumulative_gate, beta, metadata, autotune=should_autotune(autotune)
-    )
-    saved = ChunkGDNSaved(
-        q, k, v, cumulative_gate, beta, factors.inverse, cu_seqlens, chunk_offsets
-    )
+    factors = _prepare_chunk_gdn_fwd(k, v, cumulative_gate, beta, metadata, autotune=should_autotune(autotune))
+    saved = ChunkGDNSaved(q, k, v, cumulative_gate, beta, factors.inverse, cu_seqlens, chunk_offsets)
     return ChunkGDNPrepared(saved, factors, metadata, scale, autotune)
 
 
@@ -330,9 +320,7 @@ class ChunkGDNBackward:
         """Intra-chunk Q/K factor for the reverse summary; the scalar backward does not otherwise
         materialize it, so it is computed once on first use."""
         saved = self.saved
-        return chunk_gdn_recompute_aqk(
-            saved.q, saved.k, saved.cumulative_gate, self.scale, self.metadata
-        )
+        return chunk_gdn_recompute_aqk(saved.q, saved.k, saved.cumulative_gate, self.scale, self.metadata)
 
     def state_grad_summaries(self, bounds: torch.Tensor) -> torch.Tensor:
         """Return one FP32 ``[HV, V + K, K]`` reverse map per row of ``bounds`` in one launch.

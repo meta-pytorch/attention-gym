@@ -29,7 +29,7 @@ table, ``work_items[i] = (piece, head, write_start, -, -, compute_end, start, en
 ``state_g[piece, head]`` (``[d_v, d_k]`` fp32) when ``write_start == 0``, zero for an item
 without chunks. The chain prologue's tables cover whole pieces, ``(0, num_chunks)``.
 
-Q, K and dO rows past the piece's end load as zeros (``ragged.RaggedTma``), as from
+Q, K and dO rows past the piece's end load as zeros (``ragged_tma.RaggedTma``), as from
 upstream's per-sequence descriptors. Gates there are neutral and ``T``'s rows and columns are
 zero.
 
@@ -86,6 +86,15 @@ from attn_gym.warpdrive import (
     role,
 )
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_strided_tensor
+from attn_gym.warpdrive.primitives.ragged_tma import (
+    RaggedTma,
+    make_fake_tma_slots,
+    new_tma_slots,
+    ragged_load_boxes,
+    segment_descriptors,
+    tma_slot_rows,
+)
+from attn_gym.warpdrive.primitives.tma_tiles import stage_boxes, swizzled_box, tma_load_boxes
 
 from .common import (
     BOX,
@@ -111,20 +120,9 @@ from .ptx import (
     tmem_ld,
     tmem_st,
 )
-from .ragged import (
-    RaggedTma,
-    fake_tma_slots,
-    load_boxes,
-    make_ragged_tmas,
-    new_tma_slots,
-    ragged_load_boxes,
-    sequence_descriptors,
-    stage_boxes,
-    swizzled_box,
-    tma_slot_rows,
-)
+from .ragged import make_ragged_tmas
 from .umma import SWIZZLE_128B, MmaDesc, desc_opaque, instr_desc, mma_ss, mma_ts, smem_desc
-from .work_item import SummaryRows
+from .work_item import SummaryRows, chunk_rows
 
 BOX_BYTES = B_T * BOX * 2  # one 64 x 64 16-bit box
 Q_STAGES = 2
@@ -163,9 +161,7 @@ class GdnBpropSummary(WarpSpecialized):
 
     def __init__(self, dtype_name: str, d_k: int, d_v: int):
         if d_k not in HEAD_DIMS or d_v not in HEAD_DIMS:
-            raise ValueError(
-                f"the GDN bprop summary serves d_k, d_v in {HEAD_DIMS}, got {d_k}, {d_v}"
-            )
+            raise ValueError(f"the GDN bprop summary serves d_k, d_v in {HEAD_DIMS}, got {d_k}, {d_v}")
         self.dtype_name, self.d_k, self.d_v = dtype_name, d_k, d_v
         self.io_dtype = IO_CUTE_DTYPES[dtype_name]
         self.qk_stage_bytes = d_k // BOX * BOX_BYTES
@@ -265,38 +261,34 @@ class GdnBpropSummary(WarpSpecialized):
         head_q = head // params.q_group
         head_k = head // params.k_group
         loads = (params.q_load, params.k_load, params.do_load)
-        descs = sequence_descriptors(loads, end, head, B_T, compute_end > write_start)
-        q_desc, k_desc, do_desc = descs
+        q_desc, k_desc, do_desc = segment_descriptors(loads, end, head, compute_end > write_start)
         for r in cutlass.range(compute_end - write_start, unroll=1):
             chunk = compute_end - 1 - r
-            token = start + chunk * B_T
-            rows = (token, cutlass.min(end - token, B_T))
+            rows = chunk_rows(start, end, chunk, B_T)
             with k.produce() as h:
                 h.access(write=True, by="tma")
                 boxes = stage_boxes(params.sK, h.index, box)
-                ragged_load_boxes(params.k_load, rows, head_k, boxes, h.barrier, k_desc)
+                ragged_load_boxes(params.k_load, boxes, rows, (head_k,), h.barrier, k_desc)
             with q.produce() as h:
                 h.access(write=True, by="tma")
                 boxes = stage_boxes(params.sQ, h.index, box)
-                ragged_load_boxes(params.q_load, rows, head_q, boxes, h.barrier, q_desc)
+                ragged_load_boxes(params.q_load, boxes, rows, (head_q,), h.barrier, q_desc)
             with dout.produce() as h:
                 h.access(write=True, by="tma")
                 boxes = stage_boxes(params.sdO, h.index, box)
-                ragged_load_boxes(params.do_load, rows, head, boxes, h.barrier, do_desc)
+                ragged_load_boxes(params.do_load, boxes, rows, (head,), h.barrier, do_desc)
             with tinv.produce() as h:
                 h.access(write=True, by="tma")
                 src = params.mTinv[None, None, head, chunk_row(start, piece, chunk, B_T)]
                 boxes = stage_boxes(params.sTinv, h.index, box)
-                load_boxes(params.tma_tinv, src, boxes, h.barrier)
+                tma_load_boxes(params.tma_tinv, src, boxes, h.barrier)
         return q, k, dout, tinv
 
     # ---- gate (warp 14): cumulative log2 gate and its exp2 per chunk ---------------------
 
     @role(warps=14, regs=32)
     @cute.jit
-    def gate_load(
-        self, params: BpropSummaryParams, *, gate: Producer, work: WorkCursor, me: Local
-    ):
+    def gate_load(self, params: BpropSummaryParams, *, gate: Producer, work: WorkCursor, me: Local):
         lane = me.lane
         while work.valid:
             _piece, head, write_start, compute_end, start, end = work.item
@@ -340,29 +332,10 @@ class GdnBpropSummary(WarpSpecialized):
                     self._issue_qk(params, q.peek(), k.peek(), tmem)
                 # Chunk r issues the QK of chunk r + 1 (peeled last chunk: no next QK).
                 for r in cutlass.range(n_chunks - 1, unroll=1):
-                    q, k, dout, tinv, a_acc, do_prime, a_tile, trip, dstate, dstate_in = (
-                        self._mma_chunk(
-                            params,
-                            r > 0,
-                            True,
-                            q,
-                            k,
-                            dout,
-                            tinv,
-                            a_acc,
-                            do_prime,
-                            a_tile,
-                            trip,
-                            dstate,
-                            dstate_in,
-                            tmem,
-                        )
-                    )
-                q, k, dout, tinv, a_acc, do_prime, a_tile, trip, dstate, dstate_in = (
-                    self._mma_chunk(
+                    q, k, dout, tinv, a_acc, do_prime, a_tile, trip, dstate, dstate_in = self._mma_chunk(
                         params,
-                        n_chunks > 1,
-                        False,
+                        r > 0,
+                        True,
                         q,
                         k,
                         dout,
@@ -375,6 +348,21 @@ class GdnBpropSummary(WarpSpecialized):
                         dstate_in,
                         tmem,
                     )
+                q, k, dout, tinv, a_acc, do_prime, a_tile, trip, dstate, dstate_in = self._mma_chunk(
+                    params,
+                    n_chunks > 1,
+                    False,
+                    q,
+                    k,
+                    dout,
+                    tinv,
+                    a_acc,
+                    do_prime,
+                    a_tile,
+                    trip,
+                    dstate,
+                    dstate_in,
+                    tmem,
                 )
             work.advance()
         return q, k, dout, tinv, a_acc, do_prime, a_tile, trip, dstate, dstate_in, work
@@ -544,9 +532,7 @@ class GdnBpropSummary(WarpSpecialized):
                 # ---- pairwise decay exp2(g_i - g_j), causal -----------------------------
                 gh = gate.wait()
                 cs = gh.data
-                col_cumsums = [
-                    cs[(lane % 4) * 2 + g * 8 + b, 0] for g in range(8) for b in range(2)
-                ]
+                col_cumsums = [cs[(lane % 4) * 2 + g * 8 + b, 0] for g in range(8) for b in range(2)]
                 row_cumsums = [cs[warp * 16 + lane // 4 + rr * 8, 0] for rr in range(2)]
                 decay_t = []
                 for kv in cutlass.range_constexpr(n_vals):
@@ -596,9 +582,7 @@ class GdnBpropSummary(WarpSpecialized):
                 cute.arch.fence_view_async_tmem_load()
                 a_pack = []
                 for kk in cutlass.range_constexpr(n_vals // 2):
-                    p0, p1 = fmul2(
-                        a_vec[2 * kk], a_vec[2 * kk + 1], decay_t[2 * kk], decay_t[2 * kk + 1]
-                    )
+                    p0, p1 = fmul2(a_vec[2 * kk], a_vec[2 * kk + 1], decay_t[2 * kk], decay_t[2 * kk + 1])
                     s0, s1 = fmul2(p0, p1, scale, scale)
                     a_pack.append(fp32_to_fp16(s0, s1, dtype=io))
                 ah.release()
@@ -652,19 +636,13 @@ class GdnBpropSummary(WarpSpecialized):
                 # ---- dV *= exp2(g[63] - g_j), in place --------------------------------------
                 if r > 0:
                     last_cumsumlog = cs[B_T - 1, 0]
-                    col_cumsumlog = [
-                        cs[(lane % 4) * 2 + g * 8 + b, 0] for g in range(8) for b in range(2)
-                    ]
-                    decay_scale = [
-                        cute.math.exp2(last_cumsumlog - col_cumsumlog[i], fastmath=True)
-                        for i in range(16)
-                    ]
+                    col_cumsumlog = [cs[(lane % 4) * 2 + g * 8 + b, 0] for g in range(8) for b in range(2)]
+                    decay_scale = [cute.math.exp2(last_cumsumlog - col_cumsumlog[i], fastmath=True) for i in range(16)]
                     decay_vals = [decay_scale[(kv // 4) * 2 + kv % 2] for kv in range(n_vals)]
                     th = trip.wait()
                     tmem.access("dvdk", read=True, write=True)
                     dv = [
-                        tmem_ld("16x256b", 8, ((lane_base + half * 16) << 16) + dvdk_col)
-                        for half in range(dv_halves)
+                        tmem_ld("16x256b", 8, ((lane_base + half * 16) << 16) + dvdk_col) for half in range(dv_halves)
                     ]
                     cute.arch.fence_view_async_tmem_load()
                     for half in cutlass.range_constexpr(dv_halves):
@@ -696,10 +674,7 @@ class GdnBpropSummary(WarpSpecialized):
                 th = trip.wait()
                 tmem.access("dy", read=True)
                 tmem.access("du", write=True)
-                dy = [
-                    tmem_ld("16x256b", 8, ((lane_base + half * 16) << 16) + dy_col)
-                    for half in range(dv_halves)
-                ]
+                dy = [tmem_ld("16x256b", 8, ((lane_base + half * 16) << 16) + dy_col) for half in range(dv_halves)]
                 cute.arch.fence_view_async_tmem_load()
                 neg_one = Float32(-1.0)
                 cumprod_neg = [cumprod_vals[kv] * neg_one for kv in range(n_vals)]
@@ -770,9 +745,7 @@ class GdnBpropSummary(WarpSpecialized):
                     for i in cutlass.range_constexpr(n_ld):
                         vec = tmem_ld("32x32b", 32, dstate_col + i * 32)
                         cute.arch.fence_view_async_tmem_load()
-                        pack = [
-                            fp32_to_fp16(vec[2 * j], vec[2 * j + 1], dtype=io) for j in range(16)
-                        ]
+                        pack = [fp32_to_fp16(vec[2 * j], vec[2 * j + 1], dtype=io) for j in range(16)]
                         tmem_st("32x32b", dstate_in_col + i * 16, pack)
                         scaled = []
                         for j in cutlass.range_constexpr(16):
@@ -792,9 +765,7 @@ class GdnBpropSummary(WarpSpecialized):
                         cute.arch.fence_view_async_tmem_load()
                         if row_valid:
                             for g in cutlass.range_constexpr(8):
-                                st_global_v4_f32(
-                                    row_addr + (i * 32 + g * 4) * 4, *vals[g * 4 : g * 4 + 4]
-                                )
+                                st_global_v4_f32(row_addr + (i * 32 + g * 4) * 4, *vals[g * 4 : g * 4 + 4])
                 dh.release()
             elif write_start == 0:
                 # An item without chunks: G = 0.
@@ -873,9 +844,7 @@ class GdnBpropSummary(WarpSpecialized):
         max_ctas: Int32,
         stream: cuda.CUstream,
     ):
-        self.launch(
-            q, k, gate, do, tinv, state_g, work_items, work_count, tma_slots, scale, stream
-        )
+        self.launch(q, k, gate, do, tinv, state_g, work_items, work_count, tma_slots, scale, stream)
 
     @cute.jit
     def launch(
@@ -911,9 +880,7 @@ class GdnBpropSummary(WarpSpecialized):
         # (i, j, head, row) T view.
         mTinv = cute.make_tensor(tinv.iterator, cute.select(tinv.layout, mode=[2, 3, 1, 0]))
         load_op = cpasync.CopyBulkTensorTileG2SOp(tcgen05.CtaGroup.ONE)
-        q_load, k_load, do_load = make_ragged_tmas(
-            load_op, (q, k, do), box_layout, tma_slots, heads
-        )
+        q_load, k_load, do_load = make_ragged_tmas(load_op, (q, k, do), box_layout, tma_slots, heads)
         tma_tinv, mTinv_t = cpasync.make_tiled_tma_atom(load_op, mTinv, box_layout, (B_T, B_T))
         count = cute.make_tensor(work_count.iterator, cute.make_layout(1))
         bound = self.work.bind((work_items, count), limit=LastEntry(count))
@@ -956,12 +923,10 @@ def compile_gdn_bprop_summary(op: GdnBpropSummary):
         make_fake_strided_tensor(Float32, (tokens, heads), contiguous_dim=None),
         make_fake_strided_tensor(io, (tokens, heads, op.d_v), stride_divisibility=8),
         make_fake_strided_tensor(io, (cute.sym_int(), heads, B_T, B_T), stride_divisibility=8),
-        make_fake_strided_tensor(
-            Float32, (pieces, heads, op.d_v, op.d_k), stride_divisibility=op.d_k
-        ),
+        make_fake_strided_tensor(Float32, (pieces, heads, op.d_v, op.d_k), stride_divisibility=op.d_k),
         make_fake_strided_tensor(i32, (cute.sym_int(), WORK_ITEM_FIELDS)),
         make_fake_strided_tensor(i32, (1,)),
-        fake_tma_slots(),
+        make_fake_tma_slots(),
         Float32(1.0),
         make_fake_strided_tensor(i32, (cute.sym_int(),)),
         Int32(1),

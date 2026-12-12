@@ -41,7 +41,7 @@ from attn_gym.warpdrive import (
 )
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
 from attn_gym.warpdrive.examples.gemm import TILE_K, TILE_M, Gemm, GemmParams
-from attn_gym.warpdrive.examples.tma_tiles import tma_partition_tiles
+from attn_gym.warpdrive.primitives.tma_tiles import tma_partition_tiles
 
 JOINT = {"mma": Umma, "cuda": Threads}
 

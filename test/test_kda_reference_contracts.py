@@ -74,7 +74,5 @@ def test_recurrent_reference_preserves_fp64_gate_bits():
     torch.testing.assert_close(state, expected, rtol=1e-14, atol=0)
     (gradient,) = torch.autograd.grad((output, state), gate, (one, one))
     torch.testing.assert_close(gradient, 2 * expected, rtol=1e-14, atol=0)
-    rounded, _ = kda_reference(
-        one, zero, zero, gate.detach().float().double(), beta, one, scale=1.0
-    )
+    rounded, _ = kda_reference(one, zero, zero, gate.detach().float().double(), beta, one, scale=1.0)
     assert not torch.equal(output, rounded)

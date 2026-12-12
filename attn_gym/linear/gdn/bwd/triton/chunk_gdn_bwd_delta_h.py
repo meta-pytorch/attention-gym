@@ -153,9 +153,7 @@ def chunk_gdn_bwd_delta_h_kernel(
     sequence = sequence_head // H
     head = sequence_head % H
     if IS_VARLEN:
-        sequence_begin, sequence_end, chunk_begin = load_ragged_sequence_work(
-            cu_seqlens, chunk_offsets, sequence
-        )
+        sequence_begin, sequence_end, chunk_begin = load_ragged_sequence_work(cu_seqlens, chunk_offsets, sequence)
         sequence_begin = sequence_begin.to(tl.int64)
         sequence_end = sequence_end.to(tl.int64)
         chunk_begin = chunk_begin.to(tl.int64)
@@ -294,9 +292,7 @@ _dv_local = TritonTuner(
     ],
     key=tuning_key("q", "H", "HK", "K", "V", "IS_VARLEN"),
     prune=lambda configs, a: [
-        config
-        for config in configs
-        if config.kwargs["BK"] <= a["K"] and config.kwargs["BV"] <= a["V"]
+        config for config in configs if config.kwargs["BK"] <= a["K"] and config.kwargs["BV"] <= a["V"]
     ],
 )
 
@@ -324,8 +320,7 @@ _delta_h = TritonTuner(
     prune=lambda configs, a: [
         config
         for config in configs
-        if config.kwargs["BK"] <= a["K"] <= 2 * config.kwargs["BK"]
-        and config.kwargs["BV"] <= a["V"]
+        if config.kwargs["BK"] <= a["K"] <= 2 * config.kwargs["BK"] and config.kwargs["BV"] <= a["V"]
     ],
 )
 
@@ -412,9 +407,7 @@ def chunk_gdn_bwd_delta_h(
         device=q.device,
     )
     d_initial_state = (
-        torch.empty(state_shape, dtype=torch.float32, device=q.device)
-        if initial_state is not None
-        else None
+        torch.empty(state_shape, dtype=torch.float32, device=q.device) if initial_state is not None else None
     )
 
     groups = value_heads // key_heads

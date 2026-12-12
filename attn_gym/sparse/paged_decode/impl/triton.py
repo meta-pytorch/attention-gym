@@ -48,11 +48,7 @@ def _requires_int64_entry_offsets(
     # A shared-source loop places the window after all padded sparse tiles. If that padded
     # length fits int32, it also leaves room for BLOCK_N - 1 in either tile-count cdiv:
     # BLOCK_N is a power of two, so the last representable multiple is 2**31 - BLOCK_N.
-    return (
-        num_tiles * block_n >= 2**31
-        or sparse_capacity + index_block_size - 1 >= 2**31
-        or window_capacity >= 2**31
-    )
+    return num_tiles * block_n >= 2**31 or sparse_capacity + index_block_size - 1 >= 2**31 or window_capacity >= 2**31
 
 
 @triton.jit
@@ -239,10 +235,7 @@ def _paged_sparse_decode_kernel(
     first_head = kv_head * GROUP
     dims = tl.arange(0, HEAD_DIM)
     q = tl.load(
-        Q
-        + row.to(tl.int64) * stride_q_row
-        + (first_head + heads[:, None]) * stride_q_head
-        + dims[None, :],
+        Q + row.to(tl.int64) * stride_q_row + (first_head + heads[:, None]) * stride_q_head + dims[None, :],
         mask=head_mask[:, None] & has_row,
         other=0.0,
     )
@@ -379,14 +372,9 @@ def _paged_sparse_decode_kernel(
 
     dims_v = tl.arange(0, HEAD_DIM_V)
     if num_splits == 1:
-        out, m_i, l_i = finish_attention(
-            acc, m_i, l_i, Sink + first_head + heads, head_mask, HAS_SINK
-        )
+        out, m_i, l_i = finish_attention(acc, m_i, l_i, Sink + first_head + heads, head_mask, HAS_SINK)
         tl.store(
-            Out
-            + row.to(tl.int64) * stride_out_row
-            + (first_head + heads[:, None]) * stride_out_head
-            + dims_v[None, :],
+            Out + row.to(tl.int64) * stride_out_row + (first_head + heads[:, None]) * stride_out_head + dims_v[None, :],
             out.to(Out.dtype.element_ty),
             mask=head_mask[:, None],
         )
@@ -569,20 +557,14 @@ def paged_sparse_decode(
 
     out = query.new_empty(num_rows, num_heads, head_dim_v)
     # torch.empty with an explicit device is cheaper per call than Tensor.new_empty here.
-    lse = (
-        torch.empty(num_rows, num_heads, dtype=torch.float32, device=query.device)
-        if return_lse
-        else None
-    )
+    lse = torch.empty(num_rows, num_heads, dtype=torch.float32, device=query.device) if return_lse else None
     if num_rows == 0 or seqused_k.shape[0] == 0:
         return out, lse
 
     num_programs = num_rows * kv_heads
     topk = indices.shape[1]
     sparse_entries = topk * index_block_size
-    block_n, num_warps, num_stages, k_rows = _tile_config(
-        head_dim, head_dim_v, num_programs, sparse_entries, block_m
-    )
+    block_n, num_warps, num_stages, k_rows = _tile_config(head_dim, head_dim_v, num_programs, sparse_entries, block_m)
     smem_per_cta = query.element_size() * (block_m * head_dim + block_n * (head_dim + head_dim_v))
     window_capacity = window_block_table.shape[1] * window_key_cache.shape[1]
     if window_size >= 2**31:
@@ -597,17 +579,11 @@ def paged_sparse_decode(
         # one window tile. Capping at 128 splits gave one CTA two tiles and delayed the merge.
         num_splits = num_tiles if single_tile else min(num_tiles, 128)
     else:
-        num_splits = _choose_splits(
-            num_programs, num_tiles, _cta_slots(query.device.index, smem_per_cta)
-        )
+        num_splits = _choose_splits(num_programs, num_tiles, _cta_slots(query.device.index, smem_per_cta))
     use_pdl = num_splits > 1 and torch.cuda.get_device_capability(query.device)[0] >= 9
     if num_splits > 1:
-        partial_out = torch.empty(
-            num_splits, num_rows, num_heads, head_dim_v, dtype=torch.float32, device=query.device
-        )
-        partial_stats = torch.empty(
-            num_splits, num_rows, num_heads, 2, dtype=torch.float32, device=query.device
-        )
+        partial_out = torch.empty(num_splits, num_rows, num_heads, head_dim_v, dtype=torch.float32, device=query.device)
+        partial_stats = torch.empty(num_splits, num_rows, num_heads, 2, dtype=torch.float32, device=query.device)
     else:
         partial_out = partial_stats = out
     # Compile-time flags suppress all accesses through placeholders for absent sink/LSE tensors.

@@ -72,9 +72,7 @@ class SmemPlan:
         if name in self.buffers:
             raise ValueError(f"SMEM buffer {name!r} is already declared")
         if type(align) is not int or align <= 0 or align & (align - 1):
-            raise ValueError(
-                f"SMEM buffer {name}: align must be a power-of-two int, got {align!r}"
-            )
+            raise ValueError(f"SMEM buffer {name}: align must be a power-of-two int, got {align!r}")
         if type(stage_axis) is not int:
             raise ValueError(f"SMEM buffer {name}: stage_axis must be an int, got {stage_axis!r}")
         if isinstance(overlaps, str):
@@ -83,9 +81,7 @@ class SmemPlan:
             overlaps = self.buffers[overlaps]
         if overlaps is not None:
             if self.buffers.get(overlaps.name) is not overlaps:
-                raise ProtocolError(
-                    f"SMEM buffer {name} overlaps {overlaps.name!r}, which is not in this plan"
-                )
+                raise ProtocolError(f"SMEM buffer {name} overlaps {overlaps.name!r}, which is not in this plan")
             if overlaps.root.align % align:
                 raise ValueError(
                     f"SMEM buffer {name} needs {align}-byte alignment, but it overlaps "
@@ -158,9 +154,7 @@ def allocate(smem, buf: SmemBuffer, layout, resolved: dict) -> ResolvedBuffer:
     rank = cute.rank(outer)
     axis = buf.stage_axis + rank if buf.stage_axis < 0 else buf.stage_axis
     if not 0 <= axis < rank:
-        raise ProtocolError(
-            f"SMEM buffer {buf.name}: stage_axis {buf.stage_axis} is outside its rank-{rank} layout"
-        )
+        raise ProtocolError(f"SMEM buffer {buf.name}: stage_axis {buf.stage_axis} is outside its rank-{rank} layout")
     stages = cute.size(outer, mode=[axis])
     stage_mode = cute.get(outer, mode=[axis])  # rank-1 layouts have int shape/stride, not tuples
     stride = _stage_stride(stage_mode.shape, stage_mode.stride)
@@ -180,8 +174,7 @@ def allocate(smem, buf: SmemBuffer, layout, resolved: dict) -> ResolvedBuffer:
         root = resolved[buf.root.name]
         if nbytes is not None and root.nbytes is not None and nbytes > root.nbytes:
             raise ProtocolError(
-                f"SMEM buffer {buf.name} ({nbytes} B) overlaps {root.buffer.name}, which has only "
-                f"{root.nbytes} B"
+                f"SMEM buffer {buf.name} ({nbytes} B) overlaps {root.buffer.name}, which has only {root.nbytes} B"
             )
     return out
 
@@ -237,7 +230,5 @@ def project(tensor, axis: int, index, coord: tuple = ()):
     norm = axis + rank if axis < 0 else axis
     rest = list(coord) if coord else [None] * (rank - 1)
     if len(rest) != rank - 1:
-        raise ProtocolError(
-            f"a stage view of a rank-{rank} tensor takes {rank - 1} coordinates, got {len(rest)}"
-        )
+        raise ProtocolError(f"a stage view of a rank-{rank} tensor takes {rank - 1} coordinates, got {len(rest)}")
     return tensor[(*rest[:norm], index, *rest[norm:])]

@@ -124,9 +124,7 @@ def _activation_identity(name: str | None, activation: Activation) -> tuple:
             function_cache_key(activation.derivative),
         )
     except TypeError as error:
-        raise ValueError(
-            f"activation {name!r} functions have no stable cache identity: {error}"
-        ) from error
+        raise ValueError(f"activation {name!r} functions have no stable cache identity: {error}") from error
 
 
 def register_activation(name: str, forward: Callable, derivative: Callable) -> None:

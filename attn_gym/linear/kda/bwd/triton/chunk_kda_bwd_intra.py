@@ -106,9 +106,7 @@ def chunk_kda_bwd_intra_kernel(
     if IS_RAGGED:
         if global_chunk >= load_ragged_chunk_count(chunk_offsets, num_sequences):
             return
-        _, _, token_start, valid = load_ragged_chunk_work(
-            cu_seqlens, chunk_offsets, global_chunk, num_sequences, BT
-        )
+        _, _, token_start, valid = load_ragged_chunk_work(cu_seqlens, chunk_offsets, global_chunk, num_sequences, BT)
     else:
         token_start = global_chunk * chunk_strides[0]
         valid = BT
@@ -201,16 +199,10 @@ def chunk_kda_bwd_intra_kernel(
         dk_qk = tl.zeros((BC, BK), dtype=tl.float32)
         for j in range(subchunk):
             key_token = token_start + j * chunk_strides[1] + offs
-            k_j = tl.load(k + ptr_offset((key_token[:, None], head, key[None, :]), k_strides)).to(
-                tl.float32
-            )
-            g_j = tl.load(
-                g + ptr_offset((key_token[:, None], head, key[None, :]), compact_strides)
-            )
+            k_j = tl.load(k + ptr_offset((key_token[:, None], head, key[None, :]), k_strides)).to(tl.float32)
+            g_j = tl.load(g + ptr_offset((key_token[:, None], head, key[None, :]), compact_strides))
             k_gated = k_j * exp2(g_first[None, :] - g_j, FASTMATH)
-            prev_offset = ptr_offset(
-                (token[:, None], head, (j * chunk_strides[1] + offs)[None, :]), a_strides
-            )
+            prev_offset = ptr_offset((token[:, None], head, (j * chunk_strides[1] + offs)[None, :]), a_strides)
             daq = tl.load(d_aqk + prev_offset, mask=tile_mask, other=0.0)
             dak = tl.load(d_akk + prev_offset, mask=tile_mask, other=0.0)
             dq_strict += tl.dot(daq, k_gated)
@@ -233,9 +225,7 @@ def chunk_kda_bwd_intra_kernel(
         dk_qk = dk_qk * first_scale + tl.dot(dak_strict, k_mid) * from_mid
         q_from_mid = tl.where(tile_mask, q_i * from_mid, 0.0)
         kb_from_mid = tl.where(tile_mask, k_i * beta_i[:, None] * from_mid, 0.0)
-        dk_t = (
-            dk_t * last_scale + (tl.dot(daq_t, q_from_mid) + tl.dot(dak_t, kb_from_mid)) * to_mid
-        )
+        dk_t = dk_t * last_scale + (tl.dot(daq_t, q_from_mid) + tl.dot(dak_t, kb_from_mid)) * to_mid
 
         dk_beta = dk_qk * beta_i[:, None]
         # Issue the three loads together so their latencies overlap.
@@ -244,9 +234,7 @@ def chunk_kda_bwd_intra_kernel(
         dg_new = tl.load(dg + compact, mask=tile_mask, other=0.0)
         dq_new += dq_strict + daq_diag[:, None] * k_i
         tl.store(dq_out + compact, dq_new.to(dq_out.dtype.element_ty), mask=tile_mask)
-        dk_new += (
-            dk_beta + dk_t + daq_diag[:, None] * q_i + (2.0 * dak_diag * beta_i)[:, None] * k_i
-        )
+        dk_new += dk_beta + dk_t + daq_diag[:, None] * q_i + (2.0 * dak_diag * beta_i)[:, None] * k_i
         tl.store(dk_out + compact, dk_new.to(dk_out.dtype.element_ty), mask=tile_mask)
         dg_new += dq_strict * q_i + (dk_beta - dk_t) * k_i
         tl.store(dg_out + compact, dg_new * LN_2, mask=tile_mask)

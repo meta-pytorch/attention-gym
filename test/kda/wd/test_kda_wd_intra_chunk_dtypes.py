@@ -139,34 +139,25 @@ def test_fp16_inputs_reject_every_explicit_value_before_any_launch(backend) -> N
         with pytest.raises(ValueError, match=message):
             chunk_kda(q, k, v, gate, beta, kernel_options=options)
         with pytest.raises(ValueError, match=message), torch.no_grad():
-            paged_chunk_kda(
-                q, k, v, gate, beta, pool, slots, cu_seqlens=cu, kernel_options=options
-            )
+            paged_chunk_kda(q, k, v, gate, beta, pool, slots, cu_seqlens=cu, kernel_options=options)
         with pytest.raises(ValueError, match=message):
             chunk_kda_prepare(q, k, v, gate, beta, cu_seqlens=cu, kernel_options=options)
     compiled = torch.compile(chunk_kda, fullgraph=True)
     # Full-graph tracing reports the ValueError it observed.
     with pytest.raises(torch._dynamo.exc.Unsupported, match=message):
-        compiled(
-            q, k, v, gate, beta, kernel_options={"backend": backend, "intra_chunk_dtypes": "bf16"}
-        )
+        compiled(q, k, v, gate, beta, kernel_options={"backend": backend, "intra_chunk_dtypes": "bf16"})
 
 
 def _replay(q, k, v, gate, beta, options):
     """One replay-backed ``paged_chunk_kda`` call on fresh slot 1 of a zero FP32 pool."""
     heads = q.shape[2]
     replay = ReplayState(
-        *(
-            torch.zeros((2, *shape), device="cuda", dtype=dtype)
-            for shape, dtype in ReplayState.slot_layout(heads, 128)
-        )
+        *(torch.zeros((2, *shape), device="cuda", dtype=dtype) for shape, dtype in ReplayState.slot_layout(heads, 128))
     )
     pool = torch.zeros(2, heads, 128, 128, device="cuda")
     slots = torch.ones(1, dtype=torch.int32, device="cuda")
     with torch.no_grad():
-        return paged_chunk_kda(
-            q, k, v, gate, beta, pool, slots, kernel_options=options, replay_state=replay
-        )
+        return paged_chunk_kda(q, k, v, gate, beta, pool, slots, kernel_options=options, replay_state=replay)
 
 
 def test_fp16_replay_resolves_the_option_as_its_bf16_cast() -> None:
@@ -232,8 +223,7 @@ def test_pre_option_op_calls_run_the_pre_option_kernels(name, dtype) -> None:
 def test_fused_backend_ignores_intra_chunk_dtypes() -> None:
     inputs = make_gaussian_kda_inputs(64, 2)
     outputs = [
-        chunk_kda(*inputs, kernel_options={"backend": "fused", "intra_chunk_dtypes": value})[0]
-        for value in VALUES
+        chunk_kda(*inputs, kernel_options={"backend": "fused", "intra_chunk_dtypes": value})[0] for value in VALUES
     ]
     for output in outputs[1:]:
         assert torch.equal(output, outputs[0])
@@ -277,9 +267,7 @@ def test_values_rank_by_operand_precision(tokens, heads, fraction, plan_fraction
     plan_fraction(fraction)
     inputs = make_gaussian_kda_inputs(tokens, heads)
     expected = _reference(*inputs)
-    errors = {
-        value: relative_rms_error(_warpdrive(inputs, value)[0], expected) for value in VALUES
-    }
+    errors = {value: relative_rms_error(_warpdrive(inputs, value)[0], expected) for value in VALUES}
     for value, error in errors.items():
         assert error < BUDGETS[value], errors
     assert errors[TF32] < errors["tf32+bf16"] < errors["bf16"], errors
@@ -295,9 +283,7 @@ V_SCALES = {
 
 @pytest.mark.parametrize("v_scale", V_SCALES.values(), ids=V_SCALES.keys())
 @pytest.mark.parametrize("tokens, heads, fraction", PLAN_PARAMS)
-def test_tf32_solve_operands_follow_the_value_range(
-    tokens, heads, fraction, v_scale, plan_fraction
-) -> None:
+def test_tf32_solve_operands_follow_the_value_range(tokens, heads, fraction, v_scale, plan_fraction) -> None:
     """All channel groups meet the same relative error budget, even when one group would
     overflow FP16 and another is at FP16 subnormal scale. Gradients must stay finite."""
     plan_fraction(fraction)
@@ -322,9 +308,7 @@ def test_tf32_solve_operands_follow_the_value_range(
 @pytest.mark.parametrize("poison", [math.nan, math.inf], ids=["nan", "inf"])
 @pytest.mark.parametrize("value", VALUES)
 @pytest.mark.parametrize("tokens, heads, fraction", PLAN_PARAMS)
-def test_non_finite_values_stay_in_their_channel(
-    tokens, heads, fraction, value, poison, plan_fraction
-) -> None:
+def test_non_finite_values_stay_in_their_channel(tokens, heads, fraction, value, poison, plan_fraction) -> None:
     """A non-finite value can poison its channel, but not any other channel. Within that
     channel, even a masked product (zero times infinity or NaN) can yield NaN."""
     plan_fraction(fraction)
@@ -344,9 +328,7 @@ def test_non_finite_values_stay_in_their_channel(
 def _perturb_after(inputs, cuts, gen):
     """Change inputs at or after each head's cut; leave its prefix untouched."""
     q, k, v, gate, beta = (t.clone() for t in inputs)
-    fresh = make_gaussian_kda_inputs(
-        q.shape[1], q.shape[2], seed=int(torch.randint(1 << 30, (1,), generator=gen))
-    )
+    fresh = make_gaussian_kda_inputs(q.shape[1], q.shape[2], seed=int(torch.randint(1 << 30, (1,), generator=gen)))
     for head, cut in enumerate(cuts.tolist()):
         later = (0, slice(cut, None), head)
         kind = head % 5
@@ -421,9 +403,7 @@ def test_batch_invariant_bits_follow_the_document_not_the_pack(value) -> None:
             cu_seqlens=cumulative_sequence_offsets([1]),
         )  # fmt: skip
         two = (torch.cat([t, t], 1) for t in (q, q, v, gate, beta))
-        packed, _ = chunk_kda(
-            *two, scale=1.0, kernel_options=options, cu_seqlens=cumulative_sequence_offsets([1, 1])
-        )
+        packed, _ = chunk_kda(*two, scale=1.0, kernel_options=options, cu_seqlens=cumulative_sequence_offsets([1, 1]))
     assert alone[0, 0, 0, 0].item() == 1.0
     assert torch.equal(alone[0, 0], packed[0, 0])
 
@@ -457,9 +437,7 @@ def test_backward_differentiates_a_split_forward(value, batch_invariant) -> None
 
 
 @pytest.mark.parametrize("tokens, heads, fraction", PLAN_PARAMS)
-def test_tf32_solve_operands_keep_large_q_dot_k_finite(
-    tokens, heads, fraction, plan_fraction
-) -> None:
+def test_tf32_solve_operands_keep_large_q_dot_k_finite(tokens, heads, fraction, plan_fraction) -> None:
     """An unscaled diagonal attention score above the FP16 maximum stays finite in both modes."""
     plan_fraction(fraction)
     _, k, v, gate, beta = make_gaussian_kda_inputs(tokens, heads)
@@ -505,19 +483,14 @@ def test_paged_and_replay_calls_take_the_option() -> None:
         expected = _warpdrive((q, k, v, gate, beta), value)[0]
         state_cache = torch.zeros(3, 2, 128, 128, device="cuda")
         replay = ReplayState(
-            *(
-                torch.zeros((3, *shape), device="cuda", dtype=dtype)
-                for shape, dtype in ReplayState.slot_layout(2, 128)
-            )
+            *(torch.zeros((3, *shape), device="cuda", dtype=dtype) for shape, dtype in ReplayState.slot_layout(2, 128))
         )
         outputs = []
         with torch.no_grad():
             for start, stop in ((0, 100), *((t, t + 1) for t in range(100, 130))):
                 tokens = (t[:, start:stop] for t in (q, k, v, gate, beta))
                 outputs.append(
-                    paged_chunk_kda(
-                        *tokens, state_cache, slots, kernel_options=options, replay_state=replay
-                    )
+                    paged_chunk_kda(*tokens, state_cache, slots, kernel_options=options, replay_state=replay)
                 )
         output = torch.cat(outputs, dim=1)
         assert torch.equal(output, expected), value
@@ -544,9 +517,7 @@ def test_staged_calls_take_the_option(lengths) -> None:
 
     leaves = [t.double().requires_grad_() for t in (q, k, v, gate, beta, initial)]
     output, final = kda_reference(*leaves[:5], leaves[5], cu_seqlens=cu, scale=scale)
-    grads = torch.autograd.grad(
-        (output * d_output.double()).sum() + (final * d_final.double()).sum(), leaves
-    )
+    grads = torch.autograd.grad((output * d_output.double()).sum() + (final * d_final.double()).sum(), leaves)
     zero = torch.zeros_like(leaves[5], requires_grad=True)
     zero_output, zero_final = kda_reference(*leaves[:5], zero, cu_seqlens=cu, scale=scale)
     (entry_cotangent,) = torch.autograd.grad((zero_output * d_output.double()).sum(), zero)
@@ -566,13 +537,9 @@ def test_staged_calls_take_the_option(lengths) -> None:
             prepared.saved, d_output, initial, scale=prepared.scale, kernel_options=options
         )
         assert (prepared.pieces is None) == (lengths is STAGED_LENGTHS["whole"])
-        actual = dict(
-            zip(("output", "final_state"), prepared.run(initial, output_final_state=True))
-        )
+        actual = dict(zip(("output", "final_state"), prepared.run(initial, output_final_state=True)))
         actual["B"] = prepared.state_summaries(bounds)[:, :, :128]
-        actual.update(
-            zip(("dq", "dk", "dv", "dgate", "dbeta", "d_initial_state"), backward.run(d_final))
-        )
+        actual.update(zip(("dq", "dk", "dv", "dgate", "dbeta", "d_initial_state"), backward.run(d_final)))
         actual["C"] = backward.state_grad_summaries(bounds)[:, :, :128]
         for name, tensor in actual.items():
             error = relative_rms_error(tensor, references[name])
@@ -587,9 +554,7 @@ def test_staged_calls_take_the_option(lengths) -> None:
 def test_backward_operand_precision_matches_fp64(value) -> None:
     inputs = make_gaussian_kda_inputs(513, 4, seed=3)
     generator = torch.Generator(device="cuda").manual_seed(19)
-    d_output = torch.randn(
-        inputs[2].shape, device="cuda", dtype=torch.bfloat16, generator=generator
-    )
+    d_output = torch.randn(inputs[2].shape, device="cuda", dtype=torch.bfloat16, generator=generator)
     leaves = tuple(t.double().requires_grad_() for t in inputs)
     expected, _ = naive_recurrent_kda(*leaves[:3], leaves[3] / math.log(2), leaves[4])
     reference = torch.autograd.grad(expected, leaves, d_output.double())
@@ -621,9 +586,7 @@ def test_backward_recompute_repeats_the_forward_states(value, tokens, cut, monke
     from attn_gym.linear._delta_rule.warpdrive.drivers import kda
 
     forward, backward = kda.ForwardPlan.build, kda.BackwardPlan.build
-    monkeypatch.setattr(
-        kda.ForwardPlan, "build", lambda *a: replace(forward(*a), pieces=0, tiles_per_head=1)
-    )
+    monkeypatch.setattr(kda.ForwardPlan, "build", lambda *a: replace(forward(*a), pieces=0, tiles_per_head=1))
     monkeypatch.setattr(kda.BackwardPlan, "build", lambda *a: replace(backward(*a), pieces=0))
     heads, scale = 4, 128**-0.5
     q, k, v, gate, beta = make_gaussian_kda_inputs(tokens, heads)
@@ -639,9 +602,7 @@ def test_backward_recompute_repeats_the_forward_states(value, tokens, cut, monke
     )
     head = tuple(t[:, :cut].contiguous() for t in operands)
     tail = tuple(t[:, cut:].contiguous() for t in operands)
-    _, handoff = chunk_warpdrive_packed_fwd_with_state_op(
-        *head[:5], state, left, scale, intra_chunk_dtypes=value
-    )
+    _, handoff = chunk_warpdrive_packed_fwd_with_state_op(*head[:5], state, left, scale, intra_chunk_dtypes=value)
     tail_grads = chunk_warpdrive_packed_bwd_with_state_op(
         *tail, right, handoff, d_state, scale, intra_chunk_dtypes=value
     )
@@ -748,9 +709,7 @@ def test_state_cotangent_meets_the_forward_restore_key(dtype, value) -> None:
     options = _options(value)
     initial = torch.zeros(1, 1, 128, 128, device="cuda", requires_grad=True)
     leaves = clone_kda_inputs((q, k, v), requires_grad=True)
-    output, _ = chunk_kda(
-        *leaves, gate, beta, scale=1.0, initial_state=initial, kernel_options=options
-    )
+    output, _ = chunk_kda(*leaves, gate, beta, scale=1.0, initial_state=initial, kernel_options=options)
     dv, d_initial = torch.autograd.grad(output, (leaves[2], initial), d_output)
     restore = torch.tensor(0.7).to(dtype).float()
     expected = (d_output[0, 16, 0].float() * restore).to(dtype)
@@ -758,9 +717,7 @@ def test_state_cotangent_meets_the_forward_restore_key(dtype, value) -> None:
     assert not torch.equal(expected, (d_output[0, 16, 0].float() * 0.7).to(dtype))
 
     cu = cumulative_sequence_offsets([17])
-    prepared = chunk_kda_prepare(
-        q, k, v, gate, beta, scale=1.0, cu_seqlens=cu, kernel_options=options
-    )
+    prepared = chunk_kda_prepare(q, k, v, gate, beta, scale=1.0, cu_seqlens=cu, kernel_options=options)
     backward = chunk_kda_prepare_backward(
         prepared.saved, d_output, initial.detach(), scale=prepared.scale, kernel_options=options
     )
@@ -814,9 +771,7 @@ def test_fp16_query_state_term_keeps_a_scaled_cotangent_finite() -> None:
     expected[0, 0, 0, 0] = 32768
 
     cu = cumulative_sequence_offsets([1])
-    prepared = chunk_kda_prepare(
-        q, k, v, gate, beta, scale=2.0, cu_seqlens=cu, kernel_options=WARPDRIVE
-    )
+    prepared = chunk_kda_prepare(q, k, v, gate, beta, scale=2.0, cu_seqlens=cu, kernel_options=WARPDRIVE)
     backward = chunk_kda_prepare_backward(
         prepared.saved, d_output, initial.detach(), scale=2.0, kernel_options=WARPDRIVE
     )

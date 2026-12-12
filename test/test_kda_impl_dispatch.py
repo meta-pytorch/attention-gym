@@ -73,9 +73,7 @@ def test_recurrent_reference_matches_fused():
     q, k, v, gate, beta = _inputs()
     initial_state = torch.randn(2, 2, 64, 64, device="cuda")
 
-    fused, fused_state = recurrent_kda(
-        q, k, v, gate, beta, initial_state, output_final_state=True, impl="fused"
-    )
+    fused, fused_state = recurrent_kda(q, k, v, gate, beta, initial_state, output_final_state=True, impl="fused")
     reference, reference_state = recurrent_kda(
         q, k, v, gate, beta, initial_state, output_final_state=True, impl="reference"
     )
@@ -122,9 +120,7 @@ def test_reference_impls_run_on_cpu():
     """The reference contract promises any hardware; pin the CPU boundary."""
     q, k, v, gate, beta = _inputs(tokens=70, device="cpu")
     output, state = recurrent_kda(q, k, v, gate, beta, output_final_state=True, impl="reference")
-    chunk_output, chunk_state = chunk_kda(
-        q, k, v, gate, beta, output_final_state=True, impl="reference"
-    )
+    chunk_output, chunk_state = chunk_kda(q, k, v, gate, beta, output_final_state=True, impl="reference")
     for tensor in (output, state, chunk_output, chunk_state):
         assert tensor.device.type == "cpu"
     torch.testing.assert_close(chunk_output, output, rtol=1e-4, atol=1e-4)
@@ -146,9 +142,7 @@ def test_chunk_reference_matches_fused():
     """Agree across implementations through the per-token gate contract."""
     q, k, v, gate, beta = _inputs(tokens=100, head_dim=128, dtype=torch.bfloat16, seed=2)
     fused, fused_state = chunk_kda(q, k, v, gate, beta, output_final_state=True, impl="fused")
-    reference, reference_state = chunk_kda(
-        q, k, v, gate, beta, output_final_state=True, impl="reference"
-    )
+    reference, reference_state = chunk_kda(q, k, v, gate, beta, output_final_state=True, impl="reference")
     assert reference.dtype == q.dtype and reference_state.dtype == torch.float32
     torch.testing.assert_close(fused.float(), reference.float(), rtol=2e-2, atol=2e-2)
     torch.testing.assert_close(fused_state, reference_state, rtol=2e-2, atol=2e-2)
@@ -263,13 +257,9 @@ def test_reference_stays_fp32_under_autocast():
     """The FP32-oracle contract must survive an active AMP region."""
     q, k, v, gate, beta = _inputs(tokens=64)
     with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
-        output, state = recurrent_kda(
-            q, k, v, gate, beta, output_final_state=True, impl="reference"
-        )
+        output, state = recurrent_kda(q, k, v, gate, beta, output_final_state=True, impl="reference")
         chunk_output, _ = chunk_kda(q, k, v, gate, beta, impl="reference")
-    expected, expected_state = recurrent_kda(
-        q, k, v, gate, beta, output_final_state=True, impl="reference"
-    )
+    expected, expected_state = recurrent_kda(q, k, v, gate, beta, output_final_state=True, impl="reference")
     chunk_expected, _ = chunk_kda(q, k, v, gate, beta, impl="reference")
     torch.testing.assert_close(output, expected, rtol=0, atol=0)
     torch.testing.assert_close(state, expected_state, rtol=0, atol=0)

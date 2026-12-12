@@ -57,9 +57,7 @@ class MistakenGemm(Gemm):
                 scratch[0] = scratch[Uint32(m) - Uint32(1)]
             for k in cutlass.range(params.num_k_tiles, unroll=1):
                 with ab.produce() as s:
-                    cute.copy(
-                        params.tma_a, params.tAgA[None, m, k], s.view("A"), tma_bar_ptr=s.barrier
-                    )
+                    cute.copy(params.tma_a, params.tAgA[None, m, k], s.view("A"), tma_bar_ptr=s.barrier)
                     if cutlass.const_expr(self.mistake == "opted_out"):
                         with unchecked("bounds", reason="the wrong tile, on purpose"):
                             tile = params.tBgB[None, m, k]

@@ -120,19 +120,13 @@ def mutations() -> list[Mutation]:
     corpus = [
         Mutation("typo_annotation", "E07", valid, kind="typo", message="does not resolve"),
         Mutation("wrong_role", "E21", valid, kind="wrong_role", message="producer is declared"),
-        Mutation(
-            "two_contexts", "E12", valid, kind="two_contexts", message="all receive the context"
-        ),
+        Mutation("two_contexts", "E12", valid, kind="two_contexts", message="all receive the context"),
         Mutation("wrong_context_type", "E15", valid, kind="wrong_context_type", message="context"),
         Mutation("tuple_context", "E16", valid, kind="tuple_context", message="no attributes"),
         Mutation("valid", "R2", valid, error=None),
-        Mutation(
-            "drop_commit", "E58", loop + "    h = ch.acquire(SLOT)", message="handles never closed"
-        ),
+        Mutation("drop_commit", "E58", loop + "    h = ch.acquire(SLOT)", message="handles never closed"),
         Mutation("double_commit", "E56", valid + "\n    h.commit()", message="closed twice"),
-        Mutation(
-            "wrong_close", "E55", valid.replace("h.commit()", "h.release()"), message="release()"
-        ),
+        Mutation("wrong_close", "E55", valid.replace("h.commit()", "h.release()"), message="release()"),
         Mutation(
             "cross_loop",
             "E57",
@@ -158,9 +152,7 @@ def mutations() -> list[Mutation]:
             kind="bound",
             message="bound to slot 0",
         ),
-        Mutation(
-            "ring_slot", "E59", valid.replace("SLOT", "0"), kind="ring", message="takes no slot"
-        ),
+        Mutation("ring_slot", "E59", valid.replace("SLOT", "0"), kind="ring", message="takes no slot"),
         Mutation(
             "dynamic_slot",
             "E60",
@@ -168,35 +160,26 @@ def mutations() -> list[Mutation]:
             kind="slots",
             message="Python int slot",
         ),
-        Mutation(
-            "negative_slot", "E61", valid.replace("SLOT", "-1"), kind="slots", message="got -1"
-        ),
-        Mutation(
-            "out_of_range_slot", "E61", valid.replace("SLOT", "31"), kind="slots", message="got 31"
-        ),
+        Mutation("negative_slot", "E61", valid.replace("SLOT", "-1"), kind="slots", message="got -1"),
+        Mutation("out_of_range_slot", "E61", valid.replace("SLOT", "31"), kind="slots", message="got 31"),
         Mutation(
             "valid_token",
             "R2",
-            loop
-            + "    t = ch.try_acquire(SLOT)\n    h = ch.acquire(SLOT, token=t)\n    h.commit()",
+            loop + "    t = ch.try_acquire(SLOT)\n    h = ch.acquire(SLOT, token=t)\n    h.commit()",
             kind="slots",
             error=None,
         ),
         Mutation(
             "token_across_loop",
             "E127",
-            "t = ch.try_acquire(SLOT)\n"
-            + loop
-            + "    h = ch.acquire(SLOT, token=t)\n    h.commit()",
+            "t = ch.try_acquire(SLOT)\n" + loop + "    h = ch.acquire(SLOT, token=t)\n    h.commit()",
             kind="slots",
             message="different dynamic region",
         ),
         Mutation(
             "token_reused",
             "E127",
-            loop
-            + "    t = ch.try_acquire(SLOT)\n"
-            + "    h = ch.acquire(SLOT, token=t)\n    h.commit()\n" * 2,
+            loop + "    t = ch.try_acquire(SLOT)\n" + "    h = ch.acquire(SLOT, token=t)\n    h.commit()\n" * 2,
             kind="slots",
             message="stale token",
         ),
@@ -228,9 +211,7 @@ def mutations() -> list[Mutation]:
             kind="consumer",
             message="only consumers of an exclusive ring",
         ),
-        Mutation(
-            "helper_discards_end", "U10", loop + "    self.step(ch)", message="does not carry it"
-        ),
+        Mutation("helper_discards_end", "U10", loop + "    self.step(ch)", message="does not carry it"),
         Mutation(
             "unbalanced_epochs",
             "U1",
@@ -305,9 +286,7 @@ def mutations() -> list[Mutation]:
     for mutation in corpus[6:12]:
         if mutation.error is not None:
             consumer_body = (
-                mutation.body.replace("acquire", "wait")
-                .replace("commit", "release")
-                .replace("produce", "consume")
+                mutation.body.replace("acquire", "wait").replace("commit", "release").replace("produce", "consume")
             )
             if mutation.name == "wrong_close":
                 consumer_body = consumer_body.replace("h.release()", "h.commit()")
@@ -377,9 +356,7 @@ def source_for(mutation: Mutation, seed: int, depth: int = 2) -> str:
     fixed = mutation.kind in ("slots", "bound")
     if mutation.kind == "bound":
         depth = 2
-    declaration = (
-        f"Slots({depth}, Threads, Threads)" if fixed else f"Ring({depth}, Threads, Threads)"
-    )
+    declaration = f"Slots({depth}, Threads, Threads)" if fixed else f"Ring({depth}, Threads, Threads)"
     body = mutation.body.replace("SLOT", "0" if fixed else "")
     source = CHANNEL_TEMPLATE
     if mutation.kind == "consumer":
@@ -402,16 +379,12 @@ def source_for(mutation: Mutation, seed: int, depth: int = 2) -> str:
             "class Probe",
             "from dataclasses import dataclass\n@dataclass(frozen=True)\nclass ExpectedCtx:\n    n: cutlass.Int32\n\nclass Probe",
         )
-        source = source.replace(
-            "PRODUCER_ANNOTATION, ctx):", "PRODUCER_ANNOTATION, ctx: ExpectedCtx):"
-        )
+        source = source.replace("PRODUCER_ANNOTATION, ctx):", "PRODUCER_ANNOTATION, ctx: ExpectedCtx):")
     elif mutation.kind == "tuple_context":
         source = source.replace("SimpleNamespace(out=out, n=n)", "(out, n)")
     return (
         source.replace("DECLARATION", declaration)
-        .replace(
-            "PRODUCER_ANNOTATION", "Producer[Instance]" if mutation.kind == "bound" else "Producer"
-        )
+        .replace("PRODUCER_ANNOTATION", "Producer[Instance]" if mutation.kind == "bound" else "Producer")
         .replace("SLOT", "0" if fixed else "")
         .replace("NAME", name)
     )

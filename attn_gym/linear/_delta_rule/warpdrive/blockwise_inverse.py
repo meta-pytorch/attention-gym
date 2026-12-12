@@ -15,6 +15,8 @@ diagonal: 8x8 Gauss-Jordan blocks, then ``C <- -D^-1 C A^-1`` corrections 8 -> 1
 import cutlass
 from cutlass import cute
 
+from attn_gym.warpdrive.primitives.tma_tiles import smem_box
+
 from .ptx import (
     fp32_to_fp16,
     ldmatrix,
@@ -31,6 +33,11 @@ from .ptx import (
 
 # Segmented shuffle within 8-lane groups: c = ((32 - 8) << 8) | 31.
 _SEGMENT_8 = 0b1100000011111
+
+
+def flat_smem_tile(dtype, addr, edge):
+    """Flat view of a square SMEM tile for the inverse's explicitly swizzled accesses."""
+    return smem_box(dtype, addr, cute.make_layout(edge * edge))
 
 
 @cute.jit
@@ -59,9 +66,7 @@ def invert_diagonal_8x8(tile, d_idx, tid, b_t: cutlass.Constexpr[int], dtype: cu
 
 
 @cute.jit
-def blockwise_8x8_to_16x16(
-    tile, d_idx, lane, b_t: cutlass.Constexpr[int], dtype: cutlass.Constexpr
-):
+def blockwise_8x8_to_16x16(tile, d_idx, lane, b_t: cutlass.Constexpr[int], dtype: cutlass.Constexpr):
     """Off-diagonal correction of the 16x16 block at row/column ``d_idx`` (one warp)."""
     row_lo = d_idx + lane % 8
     row_hi = row_lo + 8
@@ -90,9 +95,7 @@ def blockwise_8x8_to_16x16(
 
 
 @cute.jit
-def blockwise_16x16_to_32x32(
-    tile, d_idx, lane, b_t: cutlass.Constexpr[int], dtype: cutlass.Constexpr
-):
+def blockwise_16x16_to_32x32(tile, d_idx, lane, b_t: cutlass.Constexpr[int], dtype: cutlass.Constexpr):
     """Off-diagonal correction of the 32x32 block at row/column ``d_idx`` (one warp)."""
     lane_row = lane % 16
     lane_col = (lane // 16) * 8
@@ -142,9 +145,7 @@ def blockwise_32x32_to_64x64(
     row_d_inv = 32 + band * 16 + lane_row
     d_inv_frags = []
     for vs in cutlass.range_constexpr(2):
-        d_inv_frags += ldmatrix(
-            _addr(tile, row_d_inv * b_t + swizzle_xor_128b(row_d_inv, 32 + vs * 16 + lane_col)), 4
-        )
+        d_inv_frags += ldmatrix(_addr(tile, row_d_inv * b_t + swizzle_xor_128b(row_d_inv, 32 + vs * 16 + lane_col)), 4)
     c_frags = []
     for vs in cutlass.range_constexpr(4):
         row_c = 32 + (vs // 2) * 16 + lane_row
@@ -158,9 +159,7 @@ def blockwise_32x32_to_64x64(
     for i in cutlass.range_constexpr(16):
         c_regs[i] = cutlass.Float32(0.0)
     for ks in cutlass.range_constexpr(2):
-        mma_step(
-            c_regs, d_inv_frags, c_frags[ks * 8 : ks * 8 + 8], k_step=ks, M=16, N=32, dtype=dtype
-        )
+        mma_step(c_regs, d_inv_frags, c_frags[ks * 8 : ks * 8 + 8], k_step=ks, M=16, N=32, dtype=dtype)
     for i in cutlass.range_constexpr(16):
         c_regs[i] = -c_regs[i]
     a_pack = [fp32_to_fp16(c_regs[2 * j], c_regs[2 * j + 1], dtype=dtype) for j in range(8)]
@@ -177,16 +176,12 @@ def blockwise_32x32_to_64x64(
     for i in cutlass.range_constexpr(16):
         o_regs[i] = cutlass.Float32(0.0)
     for ks in cutlass.range_constexpr(2):
-        mma_step(
-            o_regs, a_pack, a_inv_frags[ks * 8 : ks * 8 + 8], k_step=ks, M=16, N=32, dtype=dtype
-        )
+        mma_step(o_regs, a_pack, a_inv_frags[ks * 8 : ks * 8 + 8], k_step=ks, M=16, N=32, dtype=dtype)
     o_pack = [fp32_to_fp16(o_regs[2 * j], o_regs[2 * j + 1], dtype=dtype) for j in range(8)]
 
     barrier.sync(aligned=True, skip_fence=skip_fence, reason=reason)
     stmatrix(_addr(tile, row_d_inv * b_t + swizzle_xor_128b(row_d_inv, lane_col)), o_pack[0:4])
-    stmatrix(
-        _addr(tile, row_d_inv * b_t + swizzle_xor_128b(row_d_inv, 16 + lane_col)), o_pack[4:8]
-    )
+    stmatrix(_addr(tile, row_d_inv * b_t + swizzle_xor_128b(row_d_inv, 16 + lane_col)), o_pack[4:8])
 
 
 @cute.jit

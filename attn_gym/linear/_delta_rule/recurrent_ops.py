@@ -57,9 +57,7 @@ def recurrent_fwd_fake(
     del k, gate, beta, initial_state, scale, autotune, batch_invariant
     num_sequences = q.shape[0] if cu_seqlens is None else cu_seqlens.shape[0] - 1
     # The state carries one [V, K] slab per value head; grouped callers have v.shape[2] > HK.
-    final_state = q.new_empty(
-        num_sequences, v.shape[2], v.shape[-1], q.shape[3], dtype=torch.float32
-    )
+    final_state = q.new_empty(num_sequences, v.shape[2], v.shape[-1], q.shape[3], dtype=torch.float32)
     return torch.empty_like(v, dtype=q.dtype), final_state
 
 

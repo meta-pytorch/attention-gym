@@ -6,7 +6,6 @@ index with its extent and aborts the launch that runs one outside; ``unchecked("
 keeps a deliberate one. Every other kernel is traced by the unmodified library.
 """
 
-import contextlib
 import os
 import subprocess
 import sys
@@ -27,9 +26,7 @@ from attn_gym.warpdrive import Cluster, unchecked
 from attn_gym.warpdrive.bounds import indexing
 from attn_gym.warpdrive.cache import compile_tvm_ffi, make_fake_compact_tensor
 from attn_gym.warpdrive.compat import TENSOR_CLASS
-from attn_gym.warpdrive.examples import grouped_gemm
 from attn_gym.warpdrive.examples.gemm import Gemm, compile_gemm
-from attn_gym.warpdrive.examples.grouped_gemm import GroupedGemm, compile_grouped_gemm
 from attn_gym.warpdrive.examples.persistent_gemm import persistent_gemm
 from attn_gym.warpdrive.protocol import compile_scope, take_opt_outs
 from attn_gym.warpdrive.ptx_check import capture_ptx
@@ -42,9 +39,7 @@ def _script(*args: str, **env: str) -> subprocess.CompletedProcess:
     """``checked_kernels.py`` in its own process."""
     environ = {k: v for k, v in os.environ.items() if "COREDUMP" not in k} | env
     command = [sys.executable, str(SCRIPT), *args]
-    return subprocess.run(
-        command, capture_output=True, text=True, timeout=600, env=environ, check=False
-    )
+    return subprocess.run(command, capture_output=True, text=True, timeout=600, env=environ, check=False)
 
 
 def _launch(mistake: str, checked: bool) -> subprocess.CompletedProcess:
@@ -78,9 +73,7 @@ def test_a_checked_compile_leaves_later_plain_builds_alone(requires_blackwell, t
     a checked one is the same text, so no op is attributed to the checks."""
     result = _script("ptx", str(tmp_path), CUTE_DSL_LINEINFO="1")
     assert result.returncode == 0, result.stderr
-    before, checked, after = (
-        dumped_ptx(tmp_path / name) for name in ("before", "checked", "after")
-    )
+    before, checked, after = (dumped_ptx(tmp_path / name) for name in ("before", "checked", "after"))
     assert ".loc" in after
     assert before == after
     assert before != checked
@@ -110,9 +103,7 @@ def test_unsigned_index_past_the_signed_range_aborts(requires_blackwell):
         ("base", "domain_offset -1 of mode 0 is before the tensor"),
     ],
 )
-def test_mistakes_known_at_trace_time_abort_the_launch_that_runs_them(
-    requires_blackwell, mistake, message
-):
+def test_mistakes_known_at_trace_time_abort_the_launch_that_runs_them(requires_blackwell, mistake, message):
     checked = _launch(mistake, checked=True)
     assert checked.returncode != 0
     assert ASSERT in checked.stderr and message in checked.stderr
@@ -134,17 +125,13 @@ def test_unchecked_keeps_a_deliberate_index(requires_blackwell):
     assert "'the wrong tile, on purpose' -> index @ checked_kernels.py" in op.describe()
 
 
-def test_an_enclosing_opt_out_does_not_reach_a_kernel_compiled_inside(
-    requires_blackwell, tmp_path
-):
+def test_an_enclosing_opt_out_does_not_reach_a_kernel_compiled_inside(requires_blackwell, tmp_path):
     """An opt-out is about the code inside its block, not about a kernel that happens to be
     compiled while it is open: that build would be cached without its checks."""
     op = MistakenGemm("tile", checked=True)
     alone = _asserts(compile_ptx(tmp_path / "alone", compile_gemm, op))
     with unchecked("bounds", reason="the caller's own index"):
-        inside = _asserts(
-            compile_ptx(tmp_path / "inside", compile_gemm, MistakenGemm("tile", checked=True))
-        )
+        inside = _asserts(compile_ptx(tmp_path / "inside", compile_gemm, MistakenGemm("tile", checked=True)))
     assert inside == alone > 0
     take_opt_outs()
 
@@ -207,25 +194,26 @@ def test_a_launch_function_cannot_check_an_index_it_does_not_know(requires_black
         cute.compile(last_row, fake, cuda.CUstream(0))
 
 
-def test_view_before_its_tensor_fails_the_compile_of_a_launch_function(
-    requires_blackwell, monkeypatch
-):
-    """The grouped GEMM builds its ragged output view in ``__call__``, which always runs and
-    cannot assert; without its opt-out the checked build does not compile."""
-    monkeypatch.setattr(grouped_gemm, "unchecked", lambda *_, **__: contextlib.nullcontext())
-    compile_grouped_gemm.__wrapped__(GroupedGemm())
-    with pytest.raises(IndexError, match=r"grouped_gemm\.py:\d+: domain_offset -256 of mode 0"):
-        compile_grouped_gemm.__wrapped__(GroupedGemm(checked=True))
+def test_view_before_its_tensor_fails_the_compile_of_a_launch_function(requires_blackwell):
+    """A launch function always runs and cannot assert: a view built before its tensor there
+    fails the compile."""
+
+    @cute.jit
+    def shifted_base(a: cute.Tensor, stream: cuda.CUstream):
+        cute.domain_offset((-256, 0), a)
+
+    fake = make_fake_compact_tensor(cutlass.BFloat16, (cute.sym_int(), 128))
+    cute.compile(shifted_base, fake, cuda.CUstream(0))
+    match = r"test_warpdrive_checked\.py:\d+: domain_offset -256 of mode 0"
+    with indexing(True), pytest.raises(IndexError, match=match):
+        cute.compile(shifted_base, fake, cuda.CUstream(0))
 
 
-def test_clipped_tiles_and_shifted_views_are_opted_out(requires_blackwell):
-    """The 2x2 cluster GEMM indexes MMA tiles past a ragged edge, which TMA clips, and the
-    grouped GEMM's ragged output view starts before the output: both say so and run checked."""
+def test_clipped_tiles_are_opted_out(requires_blackwell):
+    """The 2x2 cluster GEMM indexes MMA tiles past a ragged edge, which TMA clips: it says so
+    and runs checked."""
     a = torch.randn(300, 136, device="cuda", dtype=torch.bfloat16)
     b = torch.randn(520, 136, device="cuda", dtype=torch.bfloat16)
     kwargs = {"cluster": Cluster(2, 2, pair=True), "tile_n": 224}
     checked = persistent_gemm(a, b, checked=True, **kwargs)
     assert torch.equal(checked, persistent_gemm(a, b, **kwargs))
-    op = GroupedGemm(checked=True)
-    compile_grouped_gemm(op)
-    assert "domain_offset @ grouped_gemm.py" in op.describe()

@@ -26,7 +26,7 @@ zero), and the states land at ``state_h[piece, head]`` (``[V, K]``) and ``state_
 (``[K, K]``) when ``chunk_end`` is the piece's last chunk; an item without chunks writes ``H = 0``
 and ``M = I``. The chain prologue's tables cover whole pieces, ``(0, num_chunks)``.
 
-K and V rows past the piece's end load as zeros (``ragged.RaggedTma``), as from
+K and V rows past the piece's end load as zeros (``ragged_tma.RaggedTma``), as from
 upstream's per-sequence descriptors; ``T``'s rows and columns past the end are zero as well.
 
 Roles and channels (12 warps; warp 11 pads the register warpgroup)::
@@ -75,6 +75,15 @@ from attn_gym.warpdrive import (
     role,
 )
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_strided_tensor
+from attn_gym.warpdrive.primitives.ragged_tma import (
+    RaggedTma,
+    make_fake_tma_slots,
+    new_tma_slots,
+    ragged_load_boxes,
+    segment_descriptors,
+    tma_slot_rows,
+)
+from attn_gym.warpdrive.primitives.tma_tiles import stage_boxes, swizzled_box, tma_load_boxes
 
 from .common import COMPUTE_START, IO_CUTE_DTYPES, IO_NAMES, WORK_ITEM_FIELDS, WRITE_END, chunk_row
 from .common import GDN_B_T as B_T
@@ -92,20 +101,9 @@ from .ptx import (
     tmem_ld,
     tmem_st,
 )
-from .ragged import (
-    RaggedTma,
-    fake_tma_slots,
-    load_boxes,
-    make_ragged_tmas,
-    new_tma_slots,
-    ragged_load_boxes,
-    sequence_descriptors,
-    stage_boxes,
-    swizzled_box,
-    tma_slot_rows,
-)
+from .ragged import make_ragged_tmas
 from .umma import SWIZZLE_128B, MmaDesc, desc_opaque, instr_desc, mma_ts, smem_desc
-from .work_item import SummaryRows
+from .work_item import SummaryRows, chunk_rows
 
 STAGES = 3  # K, V, T and gate rings
 
@@ -195,24 +193,22 @@ class GdnSummary(WarpSpecialized):
         head_k = head // params.key_group
         head_v = head // params.value_group
         loads = (params.k_load, params.v_load)
-        descs = sequence_descriptors(loads, end, head, B_T, chunk_end > chunk_begin)
-        k_desc, v_desc = descs
+        k_desc, v_desc = segment_descriptors(loads, end, head, chunk_end > chunk_begin)
         for chunk in cutlass.range(chunk_begin, chunk_end):
-            token = start + chunk * B_T
-            rows = (token, cutlass.min(end - token, B_T))
+            rows = chunk_rows(start, end, chunk, B_T)
             with k.produce() as h:
                 h.access(write=True, by="tma")
                 boxes = stage_boxes(params.sK, h.index, box)
-                ragged_load_boxes(params.k_load, rows, head_k, boxes, h.barrier, k_desc)
+                ragged_load_boxes(params.k_load, boxes, rows, (head_k,), h.barrier, k_desc)
             with tinv.produce() as h:
                 h.access(write=True, by="tma")
                 src = params.mTinv[None, None, head, chunk_row(start, piece, chunk, B_T)]
                 boxes = stage_boxes(params.sTinv, h.index, box)
-                load_boxes(params.tma_tinv, src, boxes, h.barrier)
+                tma_load_boxes(params.tma_tinv, src, boxes, h.barrier)
             with v.produce() as h:
                 h.access(write=True, by="tma")
                 boxes = stage_boxes(params.sV, h.index, box)
-                ragged_load_boxes(params.v_load, rows, head_v, boxes, h.barrier, v_desc)
+                ragged_load_boxes(params.v_load, boxes, rows, (head_v,), h.barrier, v_desc)
         return k, tinv, v
 
     @role(warps=8, regs=24)
@@ -394,9 +390,7 @@ class GdnSummary(WarpSpecialized):
                         )
                         tmem.access("state_" + name, write=True)
                         for i in cutlass.range_constexpr(n_ld):
-                            words = [
-                                one if state_row == i * 32 + c else Float32(0.0) for c in range(32)
-                            ]
+                            words = [one if state_row == i * 32 + c else Float32(0.0) for c in range(32)]
                             tmem_st("32x32b", state_col + i * 32, words)
                         cute.arch.fence_view_async_tmem_store()
                 for local in cutlass.range(n_local):
@@ -415,17 +409,13 @@ class GdnSummary(WarpSpecialized):
                     # and drops the stale columns.
                     with trip.consume():
                         tmem.access("state_" + name, read=True)
-                        state_vecs = [
-                            tmem_ld("32x32b", 32, state_col + i * 32) for i in range(n_ld)
-                        ]
+                        state_vecs = [tmem_ld("32x32b", 32, state_col + i * 32) for i in range(n_ld)]
                         cute.arch.fence_view_async_tmem_load()
                         if valid_state:
                             tmem.access("in_" + name, write=True)
                             for i in cutlass.range_constexpr(n_ld):
                                 pack = [
-                                    fp32_to_fp16(
-                                        state_vecs[i][2 * j], state_vecs[i][2 * j + 1], dtype=io
-                                    )
+                                    fp32_to_fp16(state_vecs[i][2 * j], state_vecs[i][2 * j + 1], dtype=io)
                                     for j in range(16)
                                 ]
                                 tmem_st("32x32b", in_col + i * 16, pack)
@@ -501,9 +491,7 @@ class GdnSummary(WarpSpecialized):
                                 for j in cutlass.range_constexpr(16):
                                     tok = frag_tok[2 * j]
                                     keep = cutlass.select_(tok < n_valid, Int32(0xFFFF), Int32(0))
-                                    keep = keep | cutlass.select_(
-                                        tok + 1 < n_valid, Int32(-65536), Int32(0)
-                                    )
+                                    keep = keep | cutlass.select_(tok + 1 < n_valid, Int32(-65536), Int32(0))
                                     v_frag[half][j] = v_frag[half][j] & keep
                         for half in cutlass.range_constexpr(row_halves):
                             tmem_st("16x128b", in_col + ((half * 16) << 16), v_frag[half])
@@ -514,10 +502,7 @@ class GdnSummary(WarpSpecialized):
                     with trip.consume():
                         tmem.access("acc_" + name, read=True)
                         tmem.access("in_" + name, write=True)
-                        u_vecs = [
-                            tmem_ld("16x256b", 8, acc_col + ((half * 16) << 16))
-                            for half in range(row_halves)
-                        ]
+                        u_vecs = [tmem_ld("16x256b", 8, acc_col + ((half * 16) << 16)) for half in range(row_halves)]
                         cute.arch.fence_view_async_tmem_load()
                         for half in cutlass.range_constexpr(row_halves):
                             pack = []
@@ -535,9 +520,7 @@ class GdnSummary(WarpSpecialized):
                 with trip.consume():
                     tmem.access("state_" + name, read=True)
                     if chunk_end == num_chunks:
-                        row_addr = (
-                            state_out.iterator + state_out.layout((piece, head, state_row, 0))
-                        ).toint()
+                        row_addr = (state_out.iterator + state_out.layout((piece, head, state_row, 0))).toint()
                         for i in cutlass.range_constexpr(n_ld):
                             vals = tmem_ld("32x32b", 32, state_col + i * 32)
                             cute.arch.fence_view_async_tmem_load()
@@ -687,15 +670,11 @@ def compile_gdn_summary(op: GdnSummary):
         make_fake_strided_tensor(io, (tokens, value_heads, op.d_v), stride_divisibility=8),
         make_fake_strided_tensor(Float32, (tokens, heads), contiguous_dim=None),
         make_fake_strided_tensor(io, (cute.sym_int(), heads, B_T, B_T), stride_divisibility=8),
-        make_fake_strided_tensor(
-            Float32, (pieces, heads, op.d_v, op.d_k), stride_divisibility=op.d_k
-        ),
-        make_fake_strided_tensor(
-            Float32, (pieces, heads, op.d_k, op.d_k), stride_divisibility=op.d_k
-        ),
+        make_fake_strided_tensor(Float32, (pieces, heads, op.d_v, op.d_k), stride_divisibility=op.d_k),
+        make_fake_strided_tensor(Float32, (pieces, heads, op.d_k, op.d_k), stride_divisibility=op.d_k),
         make_fake_strided_tensor(i32, (cute.sym_int(), WORK_ITEM_FIELDS)),
         make_fake_strided_tensor(i32, (1,)),
-        fake_tma_slots(),
+        make_fake_tma_slots(),
         make_fake_strided_tensor(i32, (cute.sym_int(),)),
         Int32(1),
         name=op.get_name(),

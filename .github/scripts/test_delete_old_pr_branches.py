@@ -139,9 +139,7 @@ class TestSelectDeletions(unittest.TestCase):
         self.assertEqual(select([group(branch(at=RECENT))], [CLOSED_PR]), [])
 
     def test_retains_ghstack_family_with_recently_pushed_sibling(self) -> None:
-        family = group(
-            branch("gh/user/1/base", "base-oid"), branch("gh/user/1/head", "head-oid", RECENT)
-        )
+        family = group(branch("gh/user/1/base", "base-oid"), branch("gh/user/1/head", "head-oid", RECENT))
         self.assertEqual(select([family], [GHSTACK_HEAD_PR]), [])
 
 
@@ -173,9 +171,7 @@ class TestPullRequestParsing(unittest.TestCase):
 class TestDeletionSafety(unittest.TestCase):
     @patch("delete_old_pr_branches.load_pull_requests")
     @patch("delete_old_pr_branches.is_protected", return_value=False)
-    def test_refresh_rejects_new_open_base_dependency(
-        self, _is_protected_mock, load_pull_requests_mock
-    ) -> None:
+    def test_refresh_rejects_new_open_base_dependency(self, _is_protected_mock, load_pull_requests_mock) -> None:
         candidate = DeletionCandidate(FEATURE, CLOSED_PR)
         child = replace(
             CLOSED_PR,
@@ -204,9 +200,7 @@ class TestDeletionSafety(unittest.TestCase):
         self.git("push", "origin", "HEAD:refs/heads/gh/user/1/base", head, cwd=work)
         self.git("commit", "--allow-empty", "-m", "pushed after discovery", cwd=work)
         self.git("push", "origin", head, cwd=work)
-        stale = group(
-            branch("gh/user/1/base", reviewed_oid), branch("gh/user/1/head", reviewed_oid)
-        )
+        stale = group(branch("gh/user/1/base", reviewed_oid), branch("gh/user/1/head", reviewed_oid))
 
         self.addCleanup(os.chdir, Path.cwd())
         os.chdir(work)
@@ -220,15 +214,11 @@ class TestDeletionSafety(unittest.TestCase):
     @staticmethod
     def git(*args: str, cwd: Path) -> subprocess.CompletedProcess[str]:
         identity = ("-c", "user.name=cleanup", "-c", "user.email=cleanup@example.com")
-        return subprocess.run(
-            ["git", *identity, *args], cwd=cwd, check=True, capture_output=True, text=True
-        )
+        return subprocess.run(["git", *identity, *args], cwd=cwd, check=True, capture_output=True, text=True)
 
     @patch("delete_old_pr_branches.run")
     def test_protection_lookup_fails_closed(self, run_mock) -> None:
-        run_mock.side_effect = subprocess.CalledProcessError(
-            1, ["gh", "api"], stderr="API failure"
-        )
+        run_mock.side_effect = subprocess.CalledProcessError(1, ["gh", "api"], stderr="API failure")
 
         self.assertTrue(is_protected(REPOSITORY, "feature"))
 

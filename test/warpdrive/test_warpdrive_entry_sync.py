@@ -105,9 +105,7 @@ class TmemMark(WarpSpecialized):
 
 @jit_cache
 def compile_op(op: WarpSpecialized):
-    return compile_tvm_ffi(
-        op, make_fake_compact_tensor(cutlass.Int32, (THREADS,), assumed_align=4)
-    )
+    return compile_tvm_ffi(op, make_fake_compact_tensor(cutlass.Int32, (THREADS,), assumed_align=4))
 
 
 @pytest.mark.parametrize(

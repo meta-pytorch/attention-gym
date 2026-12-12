@@ -119,9 +119,7 @@ class _FileLock:
                     raise CacheLockError(f"could not lock cache entry {self.path}") from error
                 if time.monotonic() >= deadline:
                     self._close()
-                    raise CacheLockError(
-                        f"timed out waiting for cache lock {self.path}"
-                    ) from error
+                    raise CacheLockError(f"timed out waiting for cache lock {self.path}") from error
                 time.sleep(0.05)
 
     def __exit__(self, *exc: object) -> None:
@@ -242,9 +240,7 @@ def _restore_traces(holders: list[Any], records: tuple[Any, ...] | None) -> None
 def _publish_records(records: tuple[Any, ...], destination: Path) -> None:
     """Atomically publish an entry's trace records; callers do so before its object file."""
     destination.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporary_name = tempfile.mkstemp(
-        prefix=f".{destination.stem}.", suffix=".tmp.trace", dir=destination.parent
-    )
+    fd, temporary_name = tempfile.mkstemp(prefix=f".{destination.stem}.", suffix=".tmp.trace", dir=destination.parent)
     try:
         with os.fdopen(fd, "wb") as artifact:
             pickle.dump(records, artifact, protocol=pickle.HIGHEST_PROTOCOL)
@@ -280,9 +276,7 @@ def _load_records(path: Path) -> tuple[Any, ...] | None:
 def _publish_compiled(compiled: Any, destination: Path) -> None:
     """Export a compiled callable and atomically publish its object file."""
     destination.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporary_name = tempfile.mkstemp(
-        prefix=f".{destination.stem}.", suffix=".tmp.o", dir=destination.parent
-    )
+    fd, temporary_name = tempfile.mkstemp(prefix=f".{destination.stem}.", suffix=".tmp.o", dir=destination.parent)
     os.close(fd)
     temporary_path = Path(temporary_name)
     try:
@@ -443,9 +437,7 @@ def jit_cache(
             _restore_traces(holders, built[1])
         return built[0]
 
-    def compile_traced(
-        args: tuple[Any, ...], kwargs: dict[str, Any], holders: list[Any]
-    ) -> tuple[T, Any]:
+    def compile_traced(args: tuple[Any, ...], kwargs: dict[str, Any], holders: list[Any]) -> tuple[T, Any]:
         compiled = _compile(fn, args, kwargs)
         return compiled, _trace_records(holders)
 
@@ -466,9 +458,7 @@ def jit_cache(
                 return found, True
             if strict or entry.object_path.exists():
                 if not strict:
-                    logger.warning(
-                        "Replacing corrupt CuTeDSL cache artifact %s", entry.object_path
-                    )
+                    logger.warning("Replacing corrupt CuTeDSL cache artifact %s", entry.object_path)
                 entry.object_path.unlink(missing_ok=True)
             built = compile_traced(args, kwargs, holders)
             try:
@@ -600,9 +590,7 @@ def jit_cache(
                 return remember(entry.key, built, hit=False, **cached)
 
             try:
-                built, hit = read_or_publish(
-                    entry, args, kwargs, holders, load_from_disk, strict=False
-                )
+                built, hit = read_or_publish(entry, args, kwargs, holders, load_from_disk, strict=False)
             except CacheLockError:
                 logger.warning(
                     "CuTeDSL cache lock unavailable for key %s; compiling without disk cache",
@@ -653,9 +641,7 @@ def jit_cache(
         if not disk_cache_enabled():
             raise RuntimeError("parallel CuTeDSL precompilation requires the disk cache")
         entry = _cache_entry(fn, args, kwargs, source_paths, get_compile_target())
-        read_or_publish(
-            entry, args, kwargs, _trace_holders(args, kwargs), entry_complete, strict=True
-        )
+        read_or_publish(entry, args, kwargs, _trace_holders(args, kwargs), entry_complete, strict=True)
 
     def is_cached(*args: P.args, **kwargs: P.kwargs) -> bool:
         """Whether this call has a nonempty disk entry, with trace records if it needs them."""

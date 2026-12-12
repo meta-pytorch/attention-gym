@@ -147,9 +147,7 @@ def schedule_html(
     kinds = list(dict.fromkeys([*kinds, *(item.kind for item in items)]))
     timed = bool(items) and all(item.start is not None and item.end is not None for item in items)
     if (critical or measured or tracks) and not timed:
-        raise ValueError(
-            "critical, measured and tracks are drawn on the timeline: give items spans"
-        )
+        raise ValueError("critical, measured and tracks are drawn on the timeline: give items spans")
     data = {
         "kinds": kinds,
         "colors": [PALETTE[i % len(PALETTE)] for i in range(len(kinds))],
@@ -170,10 +168,7 @@ def schedule_html(
             str(cta): [
                 [
                     lane.name,
-                    [
-                        [n, s, e, -1 if i is None else i]
-                        for n, s, e, i in sorted(lane.spans, key=lambda span: span[1])
-                    ],
+                    [[n, s, e, -1 if i is None else i] for n, s, e, i in sorted(lane.spans, key=lambda span: span[1])],
                 ]
                 for lane in lanes
             ]
@@ -210,9 +205,7 @@ def schedule_html(
 </span></span>
 <span class="group"><span class="label">Colour</span>
 <span class="seg" id="color-by" role="group" aria-label="Colour by">{
-        "".join(
-            f'<button type="button" data-v="{c}">{label}</button>' for c, label in colors.items()
-        )
+        "".join(f'<button type="button" data-v="{c}">{label}</button>' for c, label in colors.items())
     }</span></span>
 <button type="button" id="critical" hidden title="Highlight the predicted critical path">
 Critical path</button>

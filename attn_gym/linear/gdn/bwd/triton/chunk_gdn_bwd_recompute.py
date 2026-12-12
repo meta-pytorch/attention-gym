@@ -84,11 +84,7 @@ def chunk_gdn_recompute_aqk_kernel(
         other=0.0,
     ).to(tl.float32)
     gate_delta = gate[:, None] - gate[None, :]
-    causal = (
-        (row[:, None] >= column[None, :])
-        & (row[:, None] < valid_tokens)
-        & (column[None, :] < valid_tokens)
-    )
+    causal = (row[:, None] >= column[None, :]) & (row[:, None] < valid_tokens) & (column[None, :] < valid_tokens)
     decay = tl.where(causal, tl.exp2(tl.where(causal, gate_delta, 0.0)), 0.0)
     output_offset = ptr_offset((token[:, None], head, column[None, :]), aqk_strides)
     tl.store(
@@ -111,9 +107,7 @@ def chunk_gdn_recompute_aqk(
     batch, tokens, key_heads, key_dim = q.shape
     heads = cumulative_gate.shape[2]
     if batch != 1 or key_dim not in (64, 128) or k.shape != q.shape:
-        raise ValueError(
-            "fused chunk GDN Aqk recompute requires B=1, matching Q/K, and K in {64, 128}"
-        )
+        raise ValueError("fused chunk GDN Aqk recompute requires B=1, matching Q/K, and K in {64, 128}")
     if metadata is None:
         if tokens % 64:
             raise ValueError("dense fused chunk GDN Aqk recompute requires complete BT64 chunks")

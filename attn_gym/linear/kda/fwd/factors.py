@@ -48,9 +48,7 @@ def chunk_kda_fwd_factors(
         shape = (batch, tokens, heads, chunk_size)
         return k.new_empty(shape), k.new_empty(shape)
 
-    Aqk, Akkd = chunk_kda_fwd_intra_diagonal(
-        q, k, gk, beta, scale, metadata, chunk_size, fastmath=fastmath
-    )
+    Aqk, Akkd = chunk_kda_fwd_intra_diagonal(q, k, gk, beta, scale, metadata, chunk_size, fastmath=fastmath)
     AkkOD = chunk_kda_fwd_k3b_triton(q, k, gk, beta, Aqk, scale, metadata, fastmath=fastmath)
     return Aqk, chunk_kda_fwd_k4b_triton(AkkOD, Akkd, metadata, output_dtype=q.dtype)
 

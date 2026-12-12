@@ -202,9 +202,7 @@ def test_overrides_apply_to_exclusive_rings():
     text = op.describe()
     assert "empty     1 x2" in text
     assert "empty counts overridden: each owner's release must supply them (unverified)" in text
-    op = probe_kernel(
-        {"kv": lambda: exclusive(2, override={"full_counts": 1})}, {"p": _P, "a": _A, "b": _B}
-    )
+    op = probe_kernel({"kv": lambda: exclusive(2, override={"full_counts": 1})}, {"p": _P, "a": _A, "b": _B})
     text = op.describe()
     assert "override  full_counts 32 x2 -> 1 x2  (differs from derived)" in text
     assert "counts are one consumer's" in text
@@ -664,9 +662,7 @@ def test_unequal_owners_with_overridden_counts_and_dynamic_skip(requires_blackwe
 def test_grouped_owners_with_rendezvous(requires_blackwell, stages, group):
     op = Grouped(stages, group)
     fn = compile_toy(op)
-    assert "epochs    unverified (prod's acquire runs inside a dynamic loop or branch)" in (
-        op.describe()
-    )
+    assert "epochs    unverified (prod's acquire runs inside a dynamic loop or branch)" in (op.describe())
     period = group + 1
     ns = [(n, period * n) for n in (0, 1, 5, 11)]
     check_owners(fn, ns, lambda e, n: 2 if e % period == group else 1)
@@ -739,9 +735,7 @@ class AliasModel(WarpSpecialized):
         self.kernel(n).launch(grid=(1, 1, 1), block=(self.num_threads, 1, 1), stream=stream)
 
 
-@pytest.mark.parametrize(
-    "mode, expected", [("join", "no hazard found"), ("exclusive", "unverified")]
-)
+@pytest.mark.parametrize("mode, expected", [("join", "no hazard found"), ("exclusive", "unverified")])
 def test_alias_through_an_exclusive_ring_is_unverified(mode, expected):
     op = AliasModel(mode)
     with warnings.catch_warnings():

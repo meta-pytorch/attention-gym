@@ -54,9 +54,7 @@ def _use_checked_builds(monkeypatch) -> dict:
 
 
 def _offsets(lengths):
-    return torch.tensor(
-        [0, *torch.tensor(lengths).cumsum(0).tolist()], device="cuda", dtype=torch.int32
-    )
+    return torch.tensor([0, *torch.tensor(lengths).cumsum(0).tolist()], device="cuda", dtype=torch.int32)
 
 
 def _run_forward_cases():
@@ -87,9 +85,7 @@ def _run_forward_cases():
 _BACKWARD_CASES = ((([5, 0, 2, 60, 33], 128), True), (None, False), (None, True))
 
 
-def _run_backward_cases(
-    kernel_options, cases=_BACKWARD_CASES, dtypes=(torch.bfloat16, torch.float32)
-):
+def _run_backward_cases(kernel_options, cases=_BACKWARD_CASES, dtypes=(torch.bfloat16, torch.float32)):
     """Gradients of dense batches whose final time tile is partial and of packed sequences
     that are empty, shorter than the width or span several time tiles, with and without
     history."""
@@ -145,9 +141,7 @@ def _run_persistent_backward_cases():
         (([1], 96), False),
         (([24], 24), False),
     )
-    persistent = _run_backward_cases(
-        {"persistent_tma_input_gradient": True}, cases, dtypes=(torch.bfloat16,)
-    )
+    persistent = _run_backward_cases({"persistent_tma_input_gradient": True}, cases, dtypes=(torch.bfloat16,))
     return persistent + _run_backward_cases(None, cases[2:], dtypes=(torch.bfloat16,))
 
 
@@ -236,10 +230,7 @@ def test_short_conv_checked_persistent_input_gradient_matches_production(monkeyp
         backward.CausalConv1dSiluInitialStateGradient,
     }
     built = _check_builds(monkeypatch, _run_persistent_backward_cases, types)
-    assert any(
-        type(op) is backward.CausalConv1dSiluInputGradientTma and op.time_workers == 2
-        for op in built
-    ), built
+    assert any(type(op) is backward.CausalConv1dSiluInputGradientTma and op.time_workers == 2 for op in built), built
 
 
 def _check_builds(monkeypatch, cases, types) -> list:

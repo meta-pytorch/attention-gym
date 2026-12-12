@@ -213,9 +213,7 @@ def family_module(model: str):
     unsupported ``model_type``, raise ``typer.BadParameter`` naming the supported models."""
 
     def unsupported(reason: str) -> typer.BadParameter:
-        return typer.BadParameter(
-            f"{reason}. Supported: {SUPPORTED_MODELS}.", param_hint="--model"
-        )
+        return typer.BadParameter(f"{reason}. Supported: {SUPPORTED_MODELS}.", param_hint="--model")
 
     path = Path(model)
     if path.is_file():
@@ -237,9 +235,7 @@ def family_module(model: str):
         except (RepositoryNotFoundError, RemoteEntryNotFoundError, HFValidationError) as error:
             if isinstance(error, GatedRepoError):  # exists: keep the Hub's access instructions
                 raise unsupported(f"could not fetch {model!r}'s config.json: {error}") from error
-            reason = (
-                f"{model!r} is neither a checkpoint directory nor a Hub repo with a config.json"
-            )
+            reason = f"{model!r} is neither a checkpoint directory nor a Hub repo with a config.json"
             raise unsupported(f"{reason} ({type(error).__name__})") from error
         except (OSError, EntryNotFoundError) as error:  # offline, network, auth
             raise unsupported(f"could not fetch {model!r}'s config.json: {error}") from error
@@ -360,16 +356,12 @@ class Chat:
             raise typer.BadParameter("multi-token (speculative) backends decode greedily only")
         return per_step
 
-    def reply(
-        self, prompt: str, max_new_tokens: int | None, temperature: float, on_token
-    ) -> Reply:
+    def reply(self, prompt: str, max_new_tokens: int | None, temperature: float, on_token) -> Reply:
         """Answer ``prompt`` (``generate``). A rejected turn leaves the history unchanged."""
         model = self.model
         self.messages.append({"role": "user", "content": prompt})
         try:
-            reply = self.generate(
-                model.prompt_ids(self.messages), max_new_tokens, temperature, on_token
-            )
+            reply = self.generate(model.prompt_ids(self.messages), max_new_tokens, temperature, on_token)
         except Exception:
             self.messages.pop()
             raise
@@ -382,9 +374,7 @@ class Chat:
         inside the caches."""
         return self.model.max_len - len(ids) - SYNC_EVERY - 1
 
-    def generate(
-        self, ids: list[int], max_new_tokens: int | None, temperature: float, on_token
-    ) -> Reply:
+    def generate(self, ids: list[int], max_new_tokens: int | None, temperature: float, on_token) -> Reply:
         """Decode a reply to the rendered prompt ``ids``, streaming through
         ``on_token(ids, elapsed)``, which may return False to end the reply early (any other
         value continues).
@@ -541,9 +531,7 @@ def run_turn(chat: Chat, prompt: str, max_new_tokens: int | None, temperature: f
     reply = chat.reply(prompt, max_new_tokens, temperature, on_token)
     write(chat.model.reply_text(reply.tokens))
     console.print()
-    console.print(
-        stats_line(len(reply.tokens), reply.decode_s, reply.prompt_tokens, reply.prefill_s)
-    )
+    console.print(stats_line(len(reply.tokens), reply.decode_s, reply.prompt_tokens, reply.prefill_s))
 
 
 def load_chat(family, model: str, options: ChatOptions) -> Chat:
@@ -568,9 +556,7 @@ def main(
         help="decode backend of the model's family (an unknown name lists them). Default: the "
         "family's DEFAULT_BACKEND.",
     ),
-    engine: str | None = typer.Option(
-        None, help="Qwen megakernel engine: cuda_core (default) or tcgen05"
-    ),
+    engine: str | None = typer.Option(None, help="Qwen megakernel engine: cuda_core (default) or tcgen05"),
     max_len: int = typer.Option(4096, help="cache capacity (tokens)"),
     yarn_factor: float | None = typer.Option(
         None,
@@ -585,8 +571,7 @@ def main(
     thinking: bool | None = typer.Option(None, help="Qwen3 thinking mode (default off)"),
     reasoning_effort: str | None = typer.Option(
         None,
-        help="Inkling thinking effort: none, minimal, low (default), medium, high, xhigh, max "
-        "or 0-0.99",
+        help="Inkling thinking effort: none, minimal, low (default), medium, high, xhigh, max or 0-0.99",
     ),
     loops: int | None = typer.Option(
         None,
@@ -598,9 +583,7 @@ def main(
         help="Inkling LoRA adapter (Hub repo or directory) merged into the attention weights, "
         "e.g. harness-hub/Inkling-2-Mini-pi-adapted",
     ),
-    verify_tokens: int | None = typer.Option(
-        None, help="Inkling speculative backends' verify block k (default 4)"
-    ),
+    verify_tokens: int | None = typer.Option(None, help="Inkling speculative backends' verify block k (default 4)"),
     prompt: str | None = typer.Option(None, help="answer one prompt and exit"),
 ):
     check_temperature(temperature)
@@ -623,9 +606,7 @@ def main(
     if prompt is not None:
         run_turn(chat, prompt, max_new_tokens, temperature)
         return
-    console.print(
-        f"[bold]{model}[/] on {chat.model.label}, {max_len} tokens. Empty line or Ctrl-D to quit."
-    )
+    console.print(f"[bold]{model}[/] on {chat.model.label}, {max_len} tokens. Empty line or Ctrl-D to quit.")
     while True:
         try:
             text = console.input("[bold cyan]you>[/] ")
@@ -636,9 +617,7 @@ def main(
         try:
             run_turn(chat, text, max_new_tokens, temperature)
         except CacheFull:
-            console.print(
-                f"[yellow]The conversation filled max_len = {max_len}: starting over.[/]"
-            )
+            console.print(f"[yellow]The conversation filled max_len = {max_len}: starting over.[/]")
             chat.restart()
             try:
                 run_turn(chat, text, max_new_tokens, temperature)

@@ -68,9 +68,7 @@ def main(device: str = "cpu"):
 
     query, key = make_tensor(num_text_tokens), make_tensor(num_images * image_token_length)
 
-    vision_cross_attention_mask = generate_vision_cross_attention_mask_mod(
-        intervals, image_token_length
-    )
+    vision_cross_attention_mask = generate_vision_cross_attention_mask_mod(intervals, image_token_length)
 
     visualize_attention_scores(
         query,

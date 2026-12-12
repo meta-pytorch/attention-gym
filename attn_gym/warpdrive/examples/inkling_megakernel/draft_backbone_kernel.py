@@ -171,14 +171,10 @@ class DraftBackboneKernel(DraftKernel):
     ):
         check_draft_sizes(hidden)
         if down_splits < 1 or qkv_splits < 1:
-            raise ValueError(
-                f"need positive down_splits and qkv_splits, got {down_splits}, {qkv_splits}"
-            )
+            raise ValueError(f"need positive down_splits and qkv_splits, got {down_splits}, {qkv_splits}")
         group = q_heads // kv_heads
         if q_heads % kv_heads or group * TOKENS > ATTN_ROWS:
-            raise ValueError(
-                f"need q heads a multiple of kv heads, at most {ATTN_ROWS // TOKENS} per kv"
-            )
+            raise ValueError(f"need q heads a multiple of kv heads, at most {ATTN_ROWS // TOKENS} per kv")
         if hidden % (qkv_splits * TILE_K):
             raise ValueError(f"hidden size must be a multiple of {qkv_splits * TILE_K}")
         if (q_heads * HEAD_DIM) % TILE_K or intermediate % (down_splits * TILE_K):
@@ -413,10 +409,7 @@ class DraftBackboneKernel(DraftKernel):
         if warp == 0:
             rounds = -(-count // 32)
             seen = cute.make_rmem_tensor((rounds,), Float32)
-            segments = [
-                (buf, first + cutlass.min(lane + 32 * i, count - 1) * stride, 1)
-                for i in range(rounds)
-            ]
+            segments = [(buf, first + cutlass.min(lane + 32 * i, count - 1) * stride, 1) for i in range(rounds)]
             fetch(segments, seen, epoch, uniform=True, backoff=BACKOFF_NS)
         self.csync.sync()
 
@@ -843,9 +836,9 @@ class DraftBackboneKernel(DraftKernel):
         h = self.hidden
         ds = self.down_splits
         vals = cute.make_rmem_tensor((ds,), Float32)
-        segments = [
-            (p.d_part, ((layer * ds + s) * TOKENS + n) * h + col, 1) for s in range(ds - 1)
-        ] + [(p.h_mid, (layer * TOKENS + n) * h + col, 1)]
+        segments = [(p.d_part, ((layer * ds + s) * TOKENS + n) * h + col, 1) for s in range(ds - 1)] + [
+            (p.h_mid, (layer * TOKENS + n) * h + col, 1)
+        ]
         fetch(segments, vals, epoch, uniform=True)
         acc = own
         if cutlass.const_expr(ds > 1):  # vals[0] is the residual when the item is the only split

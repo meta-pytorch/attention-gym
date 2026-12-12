@@ -29,17 +29,13 @@ def write_pipeline_perfetto(
         f"{timeline.plan_name} · CTA {measured.cta}",
     )
     role_tracks = {
-        role.name: builder.track(
-            process, role.name, f"{role.label} · warps {role.warp_start}:{role.warp_end}"
-        )
+        role.name: builder.track(process, role.name, f"{role.label} · warps {role.warp_start}:{role.warp_end}")
         for role in timeline.roles
     }
 
     if analysis is not None:
         track = builder.track(process, "analysis", "Scheduling analysis")
-        builder.instant(
-            track, 0, "Critical path / cycle / depth summary", analysis.perfetto_summary()
-        )
+        builder.instant(track, 0, "Critical path / cycle / depth summary", analysis.perfetto_summary())
         depths = {resource.name: resource.depth for resource in timeline.resources}
         for resource, samples in ring_occupancy_samples(timeline, measured).items():
             track = builder.track(
@@ -64,8 +60,7 @@ def write_pipeline_perfetto(
         outgoing[source].append(flow_id)
         incoming[target].append(flow_id)
         description = (
-            f"{edge.dependency.kind}:{edge.dependency.resource}:"
-            f"{source[0]}[{source[1]}]->{target[0]}[{target[1]}]"
+            f"{edge.dependency.kind}:{edge.dependency.resource}:{source[0]}[{source[1]}]->{target[0]}[{target[1]}]"
         )
         edge_metadata[source].append(f"unblocks {description}")
         edge_metadata[target].append(f"depends_on {description}")

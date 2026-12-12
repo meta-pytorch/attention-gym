@@ -122,12 +122,43 @@ def test_grouped_gemm_schedules(requires_blackwell, schedule):
             _check(sizes, 264, 72, schedule=schedule, max_ctas=max_ctas)
 
 
-@pytest.mark.parametrize(
-    "schedule", [AtomicPersistent(), StaticPersistent()], ids=lambda s: s.get_key()
-)
+@pytest.mark.parametrize("schedule", [AtomicPersistent(), StaticPersistent()], ids=lambda s: s.get_key())
 def test_grouped_gemm_cta_pair(requires_blackwell, schedule):
     """256-row MMA tiles: the peer CTA's half of a ragged tile can hold no valid rows at all."""
     _check([1000, 24, 0, 129, 128, 1, 256, 300, 5], 520, 136, schedule=schedule, cluster=CtaPair())
+
+
+@pytest.mark.parametrize("cluster", [None, CtaPair()], ids=["cta", "pair"])
+def test_grouped_gemm_checked_groups_inside_the_first_store_box(requires_blackwell, cluster):
+    """Groups ending before row 128 store through per-item descriptor slots, and a pair's peer
+    can hold no rows of a group: the checked build keeps every slot and selector index in
+    bounds, with fewer than 128 rows in all (a select extent of 1) and with more. Rows after a
+    last group ending early stay unwritten, so its store clips at the group's end, not at the
+    tensor's. The output view starts at the output, so no bounds check is opted out."""
+    for sizes, rows_after in (([5, 5], 0), ([10], 16), ([1, 0, 126, 1, 200], 0)):
+        _check(sizes, 264, 72, rows_after, cluster=cluster, checked=True)
+    # The instance grouped_gemm launched: it builds with schedule=None explicitly.
+    op = GroupedGemm.get_or_build(schedule=None, cluster=cluster, checked=True)
+    assert "domain_offset @" not in op.describe()
+
+
+def test_grouped_gemm_slots_keyed_by_n_tile(requires_blackwell, monkeypatch):
+    """Each n-tile of a group ending before row 128 writes its own descriptor slot, so CTAs
+    storing the group's n-tiles never share one; no other slot is written."""
+    made, real = [], gg.output_tma_slots
+
+    def prefilled(*args):
+        made.append(real(*args).fill_(-1))
+        return made[-1]
+
+    monkeypatch.setattr(gg, "output_tma_slots", prefilled)
+    _check([5, 5], 264, 72)
+    (slots,) = made
+    written = (slots.view(11, -1, slots.shape[1]) != -1).any(-1).cpu()
+    assert written.shape[1] > 1, "one n-tile cannot tell the keys apart"
+    expected = torch.zeros_like(written)
+    expected[[5, 10]] = True
+    torch.testing.assert_close(written, expected)
 
 
 CONFIGS = [
@@ -293,9 +324,7 @@ def _index_orders(count: int, units: int, seed: int) -> dict[str, list[int]]:
     ],
     ids=["ragged", "empty_runs", "clamped", "unordered", "unordered_long_empty_run"],
 )
-def test_grouped_tiles_state_never_changes_the_item(
-    requires_blackwell, sizes, n_tiles, extra_rows, tile_m
-):
+def test_grouped_tiles_state_never_changes_the_item(requires_blackwell, sizes, n_tiles, extra_rows, tile_m):
     """Stateful decoding must match a fresh decode and the host reference at every index.
 
     Cover static-persistent strides, ascending, descending, random, and large jumps.
@@ -354,9 +383,7 @@ def test_grouped_gemm_clamps_offsets_to_a(requires_blackwell):
     assert (out.float() - ref).abs().max().item() <= 0.1
 
 
-@pytest.mark.parametrize(
-    "schedule", [StaticPersistent(), AtomicPersistent()], ids=["static", "atomic"]
-)
+@pytest.mark.parametrize("schedule", [StaticPersistent(), AtomicPersistent()], ids=["static", "atomic"])
 def test_grouped_gemm_clamps_out_of_order_offsets(requires_blackwell, schedule):
     """Clamp negative or decreasing offsets to the previous group's end.
 
@@ -420,9 +447,7 @@ def test_grouped_gemm_rejects_bad_out(requires_blackwell):
     with pytest.raises(ValueError, match="out must have shape"):
         grouped_gemm(a, b, offsets, out=torch.empty(64, 64, device="cuda", dtype=torch.bfloat16))
     with pytest.raises(ValueError, match="contiguous"):
-        grouped_gemm(
-            a, b, offsets, out=torch.empty(64, 128, device="cuda", dtype=torch.bfloat16).T
-        )
+        grouped_gemm(a, b, offsets, out=torch.empty(64, 128, device="cuda", dtype=torch.bfloat16).T)
 
 
 def test_grouped_gemm_rejects_offsets_overlapping_out():

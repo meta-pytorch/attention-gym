@@ -146,9 +146,7 @@ class PipelineAnalysis:
             "recurrence_mii": self.logical_critical_cycle.initiation_interval,
             "resource_mii": self.logical_critical_cycle.resource_initiation_interval,
             "critical_cycle": " -> ".join(self.logical_critical_cycle.nodes),
-            "critical_path": " -> ".join(
-                format_node(node) for node in self.measured_critical_path.path
-            ),
+            "critical_path": " -> ".join(format_node(node) for node in self.measured_critical_path.path),
         }
         for ring in self.rings:
             summary[f"ring.{ring.resource}.peak"] = ring.peak_occupancy
@@ -289,9 +287,7 @@ def critical_path(
     earliest: dict[NodeKey, float] = {}
     binding: dict[NodeKey, ConcreteEdge] = {}
     for node in order:
-        candidates = [
-            (earliest[edge.source] + weights[edge.source], edge) for edge in predecessors[node]
-        ]
+        candidates = [(earliest[edge.source] + weights[edge.source], edge) for edge in predecessors[node]]
         if candidates:
             end, edge = max(
                 candidates,
@@ -409,11 +405,7 @@ def ring_lifetimes(
     readers = tuple(dict.fromkeys(dependency.source for dependency in dependencies))
 
     def last_end(regions: tuple[str, ...], iteration: int) -> list[int]:
-        ends = [
-            measured_by_key[(name, iteration)].end_ns
-            for name in regions
-            if (name, iteration) in measured_by_key
-        ]
+        ends = [measured_by_key[(name, iteration)].end_ns for name in regions if (name, iteration) in measured_by_key]
         return [max(ends) - measured.origin_ns] if ends else []
 
     fills: list[int] = []
@@ -535,9 +527,7 @@ def critical_cycle(
     weights_by_region: dict[str, list[float]] = defaultdict(list)
     for (name, _), weight in logical_weights.items():
         weights_by_region[name].append(weight)
-    region_weights = {
-        name: statistics.median(weights) for name, weights in weights_by_region.items()
-    }
+    region_weights = {name: statistics.median(weights) for name, weights in weights_by_region.items()}
     symbolic: dict[str, list[tuple[str, str, int]]] = defaultdict(list)
     roles: dict[str, list[object]] = defaultdict(list)
     for item in timeline.regions:
@@ -563,24 +553,18 @@ def critical_cycle(
                     total_distance = distance + edge_distance
                     if total_distance:
                         total_weight = sum(region_weights[item] for item in path)
-                        cycles.append(
-                            (tuple(path), tuple(kinds + [kind]), total_weight, total_distance)
-                        )
+                        cycles.append((tuple(path), tuple(kinds + [kind]), total_weight, total_distance))
                         if len(cycles) > cycle_cap:
                             raise ValueError(f"Cycle enumeration exceeded cap {cycle_cap}")
                 elif target not in path and target >= start:
-                    stack.append(
-                        (target, path + [target], kinds + [kind], distance + edge_distance)
-                    )
+                    stack.append((target, path + [target], kinds + [kind], distance + edge_distance))
     if not cycles:
         raise ValueError("Modulo schedule contains no positive-distance cycle")
     nodes, kinds, total_weight, total_distance = max(
         cycles,
         key=lambda cycle: (cycle[2] / cycle[3], cycle[0]),
     )
-    role_busy = max(
-        sum(region_weights[region.name] for region in regions) for regions in roles.values()
-    )
+    role_busy = max(sum(region_weights[region.name] for region in regions) for regions in roles.values())
     return CriticalCycle(
         initiation_interval=total_weight / total_distance,
         resource_initiation_interval=role_busy,

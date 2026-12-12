@@ -40,9 +40,7 @@ def pack_dense_batch(
     cu_seqlens = dense_cu_seqlens(batch, tokens, tensors[0].device)
     if batch == 1:  # already one packed row: skip a host-side view per tensor
         return cu_seqlens, *tensors
-    return cu_seqlens, *(
-        tensor.reshape(1, batch * tokens, *tensor.shape[2:]) for tensor in tensors
-    )
+    return cu_seqlens, *(tensor.reshape(1, batch * tokens, *tensor.shape[2:]) for tensor in tensors)
 
 
 class PreparedSpan(NamedTuple):
@@ -76,11 +74,7 @@ def prepare_span(
     if cu_seqlens is None and tokens % CHUNK_SIZE:
         cu_seqlens = dense_cu_seqlens(1, tokens, q.device)
     q, k, v, beta, scale = normalize_span(q, k, v, beta, scale=scale)
-    metadata = (
-        None
-        if cu_seqlens is None
-        else prepare_ragged_chunk_metadata(cu_seqlens, tokens, CHUNK_SIZE)
-    )
+    metadata = None if cu_seqlens is None else prepare_ragged_chunk_metadata(cu_seqlens, tokens, CHUNK_SIZE)
     return PreparedSpan(
         q,
         k,

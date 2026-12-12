@@ -19,9 +19,7 @@ pytestmark = pytest.mark.skipif(
 
 def pad_rows(tensor: torch.Tensor, padding: int = 4) -> torch.Tensor:
     """Copy a tensor into rows padded by `padding` elements: 16 bytes for fp32, not 32."""
-    storage = torch.empty(
-        *tensor.shape[:-1], tensor.shape[-1] + padding, dtype=tensor.dtype, device=tensor.device
-    )
+    storage = torch.empty(*tensor.shape[:-1], tensor.shape[-1] + padding, dtype=tensor.dtype, device=tensor.device)
     return storage[..., : tensor.shape[-1]].copy_(tensor)
 
 
@@ -42,9 +40,7 @@ def test_kda_wd_16_byte_strided_fp32_operands_match_compact() -> None:
     """An fp32 gate and final-state cotangent whose rows are padded to a 16-byte multiple are
     legal operands; forward and backward must equal the compact layout bit for bit."""
     lengths = (65, 0, 63)
-    q, k, v, gate, beta = make_kda_test_inputs(
-        sum(lengths), heads=2, seed=331, normalize_qk=True, dtype=torch.bfloat16
-    )
+    q, k, v, gate, beta = make_kda_test_inputs(sum(lengths), heads=2, seed=331, normalize_qk=True, dtype=torch.bfloat16)
     assert gate.dtype == torch.float32
     torch.manual_seed(337)
     cu_seqlens = torch.tensor([0, 65, 65, 128], dtype=torch.int32, device="cuda")
@@ -53,8 +49,6 @@ def test_kda_wd_16_byte_strided_fp32_operands_match_compact() -> None:
     d_final_state = torch.randn_like(initial_state)
 
     expected = _run(q, k, v, gate, beta, initial_state, cu_seqlens, d_output, d_final_state)
-    actual = _run(
-        q, k, v, pad_rows(gate), beta, initial_state, cu_seqlens, d_output, pad_rows(d_final_state)
-    )
+    actual = _run(q, k, v, pad_rows(gate), beta, initial_state, cu_seqlens, d_output, pad_rows(d_final_state))
     for got, want in zip(actual, expected, strict=True):
         torch.testing.assert_close(got, want, rtol=0, atol=0)

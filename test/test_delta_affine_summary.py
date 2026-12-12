@@ -51,10 +51,7 @@ def compose_summaries(first: torch.Tensor, second: torch.Tensor) -> torch.Tensor
 def shard_summaries(summary, tensors, boundaries: tuple[int, ...]) -> list[torch.Tensor]:
     """Summarize each token shard delimited by ``boundaries``, in token order."""
     endpoints = (0, *boundaries, tensors[0].shape[1])
-    return [
-        summary(*(tensor[:, start:stop] for tensor in tensors))
-        for start, stop in pairwise(endpoints)
-    ]
+    return [summary(*(tensor[:, start:stop] for tensor in tensors)) for start, stop in pairwise(endpoints)]
 
 
 def make_summary_inputs(
@@ -172,16 +169,12 @@ def state_grad_summary_reference(
         chunk_w = w[0, start:stop].transpose(0, 1).float()
         chunk_qg = qg[0, start:stop].transpose(0, 1).float()
         chunk_aqk = aqk[0, start:stop].transpose(0, 1).float()
-        dout_augmented = torch.zeros(
-            heads, 64, value_dim + key_dim, dtype=torch.float32, device=qg.device
-        )
+        dout_augmented = torch.zeros(heads, 64, value_dim + key_dim, dtype=torch.float32, device=qg.device)
         dout_augmented[..., :value_dim] = dout[0, start:stop].transpose(0, 1).float()
         corrected = chunk_kg @ state + chunk_aqk.transpose(-2, -1) @ dout_augmented
         decay = cumulative_gate[0, stop - 1].exp2().unsqueeze(-1)
         state = (
-            state * decay
-            + scale * chunk_qg.transpose(-2, -1) @ dout_augmented
-            - chunk_w.transpose(-2, -1) @ corrected
+            state * decay + scale * chunk_qg.transpose(-2, -1) @ dout_augmented - chunk_w.transpose(-2, -1) @ corrected
         )
     return state.transpose(-2, -1).contiguous()
 
@@ -200,9 +193,7 @@ def test_affine_summaries_support_int64_tensor_strides():
         cumulative_gate,
         128**-0.5,
     )
-    actual_forward = build_state_summary(
-        *(int64_stride_copy(tensor) for tensor in (kg, w, u, cumulative_gate))
-    )
+    actual_forward = build_state_summary(*(int64_stride_copy(tensor) for tensor in (kg, w, u, cumulative_gate)))
     actual_reverse = build_state_grad_summary(
         *(int64_stride_copy(tensor) for tensor in (qg, kg, w, dout, aqk, cumulative_gate)),
         128**-0.5,
@@ -264,9 +255,7 @@ def test_affine_summaries_accept_misaligned_contiguous_storage():
         cumulative_gate,
         128**-0.5,
     )
-    actual_forward = build_state_summary(
-        *(misaligned_copy(tensor) for tensor in (kg, w, u, cumulative_gate))
-    )
+    actual_forward = build_state_summary(*(misaligned_copy(tensor) for tensor in (kg, w, u, cumulative_gate)))
     actual_reverse = build_state_grad_summary(
         *(misaligned_copy(tensor) for tensor in (qg, kg, w, dout, aqk, cumulative_gate)),
         128**-0.5,
@@ -370,9 +359,7 @@ def test_reverse_summary_cancels_exactly_like_forward(dtype):
     expected[0, VALUE_DIM:] = torch.eye(128, device="cuda")
     expected[0, VALUE_DIM, 0] = 0
 
-    torch.testing.assert_close(
-        build_state_summary(kg, w, zeros, cumulative_gate), expected, rtol=0, atol=0
-    )
+    torch.testing.assert_close(build_state_summary(kg, w, zeros, cumulative_gate), expected, rtol=0, atol=0)
     torch.testing.assert_close(
         build_state_grad_summary(zeros, kg, w, zeros, aqk, cumulative_gate, 1.0),
         expected,
@@ -390,18 +377,12 @@ def test_reverse_transition_is_adjoint_of_forward_transition(dtype, tokens, head
     norms of any state/cotangent pair. A reverse scan that narrows its state once lands
     at 5e-4 or worse on these shapes; the hi/lo scan stays below 1e-4.
     """
-    qg, kg, w, u, dout, aqk, cumulative_gate = make_summary_inputs(
-        37, dtype, tokens, heads, divisor=16
-    )
+    qg, kg, w, u, dout, aqk, cumulative_gate = make_summary_inputs(37, dtype, tokens, heads, divisor=16)
 
     transition = build_state_summary(kg, w, u, cumulative_gate)[:, VALUE_DIM:]
-    reverse_transition = build_state_grad_summary(
-        qg, kg, w, dout, aqk, cumulative_gate, 128**-0.5
-    )[:, VALUE_DIM:]
+    reverse_transition = build_state_grad_summary(qg, kg, w, dout, aqk, cumulative_gate, 128**-0.5)[:, VALUE_DIM:]
 
-    adjoint_defect = torch.linalg.matrix_norm(
-        transition - reverse_transition.transpose(-2, -1), ord=2
-    )
+    adjoint_defect = torch.linalg.matrix_norm(transition - reverse_transition.transpose(-2, -1), ord=2)
     assert (adjoint_defect <= 2e-4).all(), adjoint_defect
 
 
@@ -417,9 +398,7 @@ def test_reverse_transition_is_adjoint_of_forward_transition(dtype, tokens, head
         pytest.param(32, 8, 148, 2, id="first-split"),
     ],
 )
-def test_plan_work_budget_fills_one_wave_without_tiny_items(
-    max_chunks, work_tiles, sm_count, expected
-):
+def test_plan_work_budget_fills_one_wave_without_tiny_items(max_chunks, work_tiles, sm_count, expected):
     budget = summaries.plan_work_budget(max_chunks, work_tiles, sm_count)
     assert budget == expected
     # A scan level costs more than several chunks, so no split may produce short items.
@@ -449,11 +428,7 @@ def test_plan_work_items_tiles_every_range_in_order(layout, budget):
         rows = work[range_ids == range_id]
         chunks = -(-(stop - start) // 64)
         positions = (range_ids == range_id).nonzero().flatten().tolist()
-        assert (
-            positions == list(range(positions[0], positions[0] + len(positions)))
-            if positions
-            else chunks == 0
-        )
+        assert positions == list(range(positions[0], positions[0] + len(positions))) if positions else chunks == 0
         assert (rows[:, 0] == start).all() and (rows[:, 3] == stop - start).all()
         begins, ends = rows[:, 1].tolist(), rows[:, 2].tolist()
         assert begins == [0, *ends[:-1]][: len(ends)] and (ends[-1] if ends else 0) == chunks
@@ -471,9 +446,7 @@ def test_compose_work_items_matches_sequential_composition(layout, budget, rever
     generator = torch.Generator(device="cuda").manual_seed(5)
     partials = torch.randn(work.shape[0], 2, 256, 128, device="cuda", generator=generator) / 16
     partials[:, :, VALUE_DIM:] += torch.eye(128, device="cuda")
-    identity = torch.cat(
-        (torch.zeros(2, 128, 128), torch.eye(128).expand(2, -1, -1)), dim=1
-    ).cuda()
+    identity = torch.cat((torch.zeros(2, 128, 128), torch.eye(128).expand(2, -1, -1)), dim=1).cuda()
 
     composed = compose_work_items(partials, range_ids, ranges, reverse=reverse)
     for range_id in range(ranges):
@@ -508,17 +481,13 @@ def test_compose_work_items_ignores_the_float32_matmul_mode():
         torch.set_float32_matmul_precision(precision)
     # TF32 rounds operands to 10 mantissa bits (~1e-3 relative); IEEE fp32 dots stay at ~1e-5.
     torch.testing.assert_close(folded, exact, atol=1e-4, rtol=1e-4)
-    assert_relative_rms_within(
-        folded, exact, "compose under matmul mode", max_eps=64, source_dtype=torch.float32
-    )
+    assert_relative_rms_within(folded, exact, "compose under matmul mode", max_eps=64, source_dtype=torch.float32)
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_split_summaries_match_single_item_scans(dtype, monkeypatch):
     """Splitting the chunk chain across idle SMs must only reorder FP32 composition."""
-    qg, kg, w, u, dout, aqk, cumulative_gate = make_summary_inputs(
-        43, dtype, tokens=2048, heads=1, divisor=16
-    )
+    qg, kg, w, u, dout, aqk, cumulative_gate = make_summary_inputs(43, dtype, tokens=2048, heads=1, divisor=16)
     reverse_summary = partial(build_state_grad_summary, scale=128**-0.5)
     # Exercise splitting even on small devices where the production budget is one.
     plan_budget = Mock(return_value=2)
@@ -538,18 +507,14 @@ def test_split_summaries_match_single_item_scans(dtype, monkeypatch):
     assert plan_budget.call_count == 2
     for name, actual, expected in zip(("forward", "reverse"), split, unsplit, strict=True):
         torch.testing.assert_close(actual, expected, atol=2e-5, rtol=2e-5)
-        assert_relative_rms_within(
-            actual, expected, f"split {name} summary", max_eps=64, source_dtype=torch.float32
-        )
+        assert_relative_rms_within(actual, expected, f"split {name} summary", max_eps=64, source_dtype=torch.float32)
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("boundaries", [(256,), (64, 320), (128, 256, 384)])
 def test_affine_summaries_are_invariant_to_shard_boundaries(dtype, boundaries):
     """Composing per-shard summaries must match the unsharded scan in both directions."""
-    qg, kg, w, u, dout, aqk, cumulative_gate = make_summary_inputs(
-        41, dtype, tokens=512, heads=2, divisor=16
-    )
+    qg, kg, w, u, dout, aqk, cumulative_gate = make_summary_inputs(41, dtype, tokens=512, heads=2, divisor=16)
     reverse_summary = partial(build_state_grad_summary, scale=128**-0.5)
 
     forward_shards = shard_summaries(build_state_summary, (kg, w, u, cumulative_gate), boundaries)
@@ -560,9 +525,7 @@ def test_affine_summaries_are_invariant_to_shard_boundaries(dtype, boundaries):
         rtol=2e-5,
     )
     # The cotangent flows through the last shard first.
-    reverse_shards = shard_summaries(
-        reverse_summary, (qg, kg, w, dout, aqk, cumulative_gate), boundaries
-    )
+    reverse_shards = shard_summaries(reverse_summary, (qg, kg, w, dout, aqk, cumulative_gate), boundaries)
     torch.testing.assert_close(
         reduce(compose_summaries, reversed(reverse_shards)),
         reverse_summary(qg, kg, w, dout, aqk, cumulative_gate),
@@ -610,9 +573,7 @@ def test_scalar_gate_summaries_match_expanded_gates_across_token_counts(triton_c
             partial(build_state_summary, kg, w, u),
             partial(build_state_grad_summary, qg, kg, w, dout, aqk, scale=128**-0.5),
         ):
-            assert torch.equal(
-                summary(scalar).view(torch.int32), summary(vector).view(torch.int32)
-            )
+            assert torch.equal(summary(scalar).view(torch.int32), summary(vector).view(torch.int32))
     for name in ("affine_summary_fwd_kernel", "affine_summary_rev_kernel"):
         assert triton_compiles[name] == 2
 

@@ -277,9 +277,7 @@ def _attention(
         if DR:
             rs = _load_cache(KR, strides_kr, page, slot, kv_head, dims_r, sparse_valid, DR)
             rw = _load_cache(WR, strides_wr, wpage, wslot, kv_head, dims_r, window_valid, DR)
-            logits += tl.dot(
-                qr, tl.trans(tl.where(sparse[:, None], rs, rw)), input_precision="tf32x3"
-            )
+            logits += tl.dot(qr, tl.trans(tl.where(sparse[:, None], rs, rw)), input_precision="tf32x3")
         logits = tl.where(head_valid[:, None] & valid[None, :], logits * SCALE, -float("inf"))
         accumulator, maximum, denominator = online_softmax_update(
             accumulator, maximum, denominator, logits, values, WIDE_FP16_PV=True
@@ -341,9 +339,7 @@ def _launch(
     dim_v = value.shape[-1]
     dim_r = 0 if query_rope is None else query_rope.shape[-1]
     if max(dim, dim_v) > 512 or dim_r > 128:
-        raise ValueError(
-            "batch-invariant sparse attention requires head dims <= 512 and RoPE <= 128"
-        )
+        raise ValueError("batch-invariant sparse attention requires head dims <= 512 and RoPE <= 128")
     local_key = key if local_key is None else local_key
     local_value = value if local_value is None else local_value
     query_rope = query if not dim_r else query_rope
@@ -365,9 +361,7 @@ def _launch(
     block_n = _key_tile(query.dtype, block_d, block_v, shared_memory)
     wide_counts = tokens + indices.shape[-1] + block_n - 1 >= 2**31
     if table is not None:
-        wide_counts |= (
-            max(table.shape[1] * key.shape[1], window_table.shape[1] * local_key.shape[1]) >= 2**31
-        )
+        wide_counts |= max(table.shape[1] * key.shape[1], window_table.shape[1] * local_key.shape[1]) >= 2**31
     head_tile = _head_tile(query.dtype, dim, dim_v, shared_memory)
     head_tiles = kv_heads * triton.cdiv(heads // kv_heads, head_tile)
     # CUDA grid Y is limited to 65535; keep the full token range on grid X.
@@ -427,13 +421,9 @@ def gather_forward(
         from .gather_attn.impl.triton.forward import ROPE_REQUIREMENTS
         from .gather_attn.impl.triton.primitives import can_use_shared_kv_schedule
 
-        if not can_use_shared_kv_schedule(
-            query, sparse_kv, local_kv, window, query_rope, sparse_rope, local_rope
-        ):
+        if not can_use_shared_kv_schedule(query, sparse_kv, local_kv, window, query_rope, sparse_rope, local_rope):
             raise ValueError(ROPE_REQUIREMENTS)
-    rows, counts, _, _ = resolve_selected_rows(
-        indices, sparse_kv.shape[2], cu_seqlens, cu_seqlens_k
-    )
+    rows, counts, _, _ = resolve_selected_rows(indices, sparse_kv.shape[2], cu_seqlens, cu_seqlens_k)
     out = query.new_empty(query.shape)
     lse = query.new_empty(query.shape[:3], dtype=torch.float32)
 
@@ -497,9 +487,7 @@ def _paged_rows(
     count = 0
     for start in range(0, n * INDEX_BLOCK, 256):
         column = start + tl.arange(0, 256)
-        block = tl.load(
-            Indices + row * I_STRIDE + column // INDEX_BLOCK, column < n * INDEX_BLOCK, -1
-        ).to(tl.int64)
+        block = tl.load(Indices + row * I_STRIDE + column // INDEX_BLOCK, column < n * INDEX_BLOCK, -1).to(tl.int64)
         entry = block * INDEX_BLOCK + column % INDEX_BLOCK
         valid = (column < n * INDEX_BLOCK) & (block >= 0) & (entry < limit)
         rank = tl.cumsum(valid.to(tl.int32)) - 1
@@ -539,9 +527,7 @@ def paged_forward(
     expanded_width = indices.shape[1] * index_block_size
     # Repeated blocks count separately in the int32 per-query count, even for a small cache.
     if expanded_width >= 2**31:
-        raise ValueError(
-            "batch-invariant paged decode: topk * index_block_size must fit in int32."
-        )
+        raise ValueError("batch-invariant paged decode: topk * index_block_size must fit in int32.")
     rows = torch.empty(
         (1, tokens, expanded_width),
         device=query.device,

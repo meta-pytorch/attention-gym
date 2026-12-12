@@ -48,9 +48,7 @@ def packed_backward(
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor | None]:
     """Return the five token gradients and the optional entry-state gradient."""
     if initial_state is None:
-        grads = chunk_gdn_warpdrive_packed_bwd_op(
-            *operands, cu_seqlens, split, scale, batch_invariant, d_final_state
-        )
+        grads = chunk_gdn_warpdrive_packed_bwd_op(*operands, cu_seqlens, split, scale, batch_invariant, d_final_state)
         return (*grads, None)
     return chunk_gdn_warpdrive_packed_bwd_with_state_op(
         *operands, initial_state, d_final_state, cu_seqlens, scale, batch_invariant

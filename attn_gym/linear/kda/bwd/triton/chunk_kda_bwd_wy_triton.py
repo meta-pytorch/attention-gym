@@ -439,9 +439,7 @@ def chunk_kda_bwd_wy_dA_triton_kernel(
         )
         gate_mask = column_mask[:, None] & key_mask[None, :]
         gate_tile = tl.load(gate + gate_offset, mask=gate_mask, other=0.0).to(tl.float32)
-        kg_tile = (k_tile.to(tl.float32) * masked_exp2(gate_tile, gate_mask, FASTMATH)).to(
-            k_tile.dtype
-        )
+        kg_tile = (k_tile.to(tl.float32) * masked_exp2(gate_tile, gate_mask, FASTMATH)).to(k_tile.dtype)
         dA_repr += tl.dot(dw_tile, tl.trans(kg_tile))
 
     beta_offset = ptr_offset((column_token, head), scalar_strides)
@@ -528,14 +526,10 @@ def chunk_kda_bwd_wy_triton(
     if beta.shape != token_shape[:3]:
         raise ValueError(f"beta must have shape {token_shape[:3]}, got {tuple(beta.shape)}")
     if A.shape != (1, tokens, heads, _CHUNK_SIZE):
-        raise ValueError(
-            f"A must have shape {(1, tokens, heads, _CHUNK_SIZE)}, got {tuple(A.shape)}"
-        )
+        raise ValueError(f"A must have shape {(1, tokens, heads, _CHUNK_SIZE)}, got {tuple(A.shape)}")
 
     low_precision_inputs = (k, v, v_new, A, d_output, dv)
-    if q.dtype not in _SUPPORTED_DTYPES or any(
-        tensor.dtype != q.dtype for tensor in low_precision_inputs
-    ):
+    if q.dtype not in _SUPPORTED_DTYPES or any(tensor.dtype != q.dtype for tensor in low_precision_inputs):
         raise TypeError("q, k, v, v_new, A, d_output, and dv must share dtype float16 or bfloat16")
     if g.dtype != torch.float32 or beta.dtype != torch.float32:
         raise TypeError("g and beta must use float32")

@@ -37,17 +37,11 @@ reached_compiler.by_args = reached_compiler
 
 PRECISION = {"precision": OperandDtypes("tf32", "tf32")}
 OPS = {
-    "prefill": lambda io, gate, d: kda_prefill.KdaPrefill(
-        io, gate, d, d, 1, True, True, 0, 148, **PRECISION
-    ),
+    "prefill": lambda io, gate, d: kda_prefill.KdaPrefill(io, gate, d, d, 1, True, True, 0, 148, **PRECISION),
     "prep": lambda io, gate, d: kda_prep.KdaPrep(io, gate, d, 148, **PRECISION),
-    "prep_prefill": lambda io, gate, d: kda_prep_prefill.KdaPrepPrefill(
-        io, d, 2, True, True, 0, 1, solve_dtype="tf32"
-    ),
+    "prep_prefill": lambda io, gate, d: kda_prep_prefill.KdaPrepPrefill(io, d, 2, True, True, 0, 1, solve_dtype="tf32"),
     "summary": lambda io, gate, d: kda_summary.KdaSummary(io, gate, d, d, 148, **PRECISION),
-    "recompute": lambda io, gate, d: kda_recompute.KdaRecompute(
-        io, gate, d, d, True, 148, **PRECISION
-    ),
+    "recompute": lambda io, gate, d: kda_recompute.KdaRecompute(io, gate, d, d, True, 148, **PRECISION),
     "bprop": lambda io, gate, d: kda_bprop.KdaBprop(io, gate, d, d, True, True, True, 148),
 }
 

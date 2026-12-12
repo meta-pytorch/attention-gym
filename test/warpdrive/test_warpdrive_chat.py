@@ -119,13 +119,9 @@ def test_eager_backend_streams_each_run_before_the_next():
     model.backend = backend = EagerCountingBackend(100)
     streamed = []
     chat = Chat(model)
-    chat.reply(
-        "hi", 2 * SYNC_EVERY + 4, 0.0, lambda out, _: streamed.append((len(out), backend.steps))
-    )
+    chat.reply("hi", 2 * SYNC_EVERY + 4, 0.0, lambda out, _: streamed.append((len(out), backend.steps)))
     # The prefill's token, then a run's SYNC_EVERY tokens per call.
-    assert streamed == [(1 + r * SYNC_EVERY, r * SYNC_EVERY) for r in (1, 2)] + [
-        (2 * SYNC_EVERY + 4, 3 * SYNC_EVERY)
-    ]
+    assert streamed == [(1 + r * SYNC_EVERY, r * SYNC_EVERY) for r in (1, 2)] + [(2 * SYNC_EVERY + 4, 3 * SYNC_EVERY)]
 
 
 class SpecCountingBackend(CountingBackend):
@@ -222,9 +218,7 @@ def batch_compiler(monkeypatch, compile_fn: StubCompile, error: Exception | None
         ({"c"}, False, [], ["a", "b", "c"]),  # without the disk cache all compile here
     ],
 )
-def test_compile_kernels_compiles_what_the_disk_cache_lacks(
-    monkeypatch, cached, disk, batched, here
-):
+def test_compile_kernels_compiles_what_the_disk_cache_lacks(monkeypatch, cached, disk, batched, here):
     compile_fn = StubCompile(cached, disk)
     sent = batch_compiler(monkeypatch, compile_fn)
     compile_kernels([(compile_fn, kernel) for kernel in "abc"])
@@ -408,18 +402,14 @@ def test_cli_rejects_a_model_the_hub_cannot_serve(monkeypatch, error):
     monkeypatch.setattr(huggingface_hub, "hf_hub_download", hf_hub_download)
     message = cli_error(["--model", "help"])
     if error == "RemoteEntryNotFoundError":
-        expected = (
-            f"'help' is neither a checkpoint directory nor a Hub repo with a config.json ({error})"
-        )
+        expected = f"'help' is neither a checkpoint directory nor a Hub repo with a config.json ({error})"
     else:
         expected = "could not fetch 'help''s config.json: help/config.json"
     assert expected in message
     assert_names_supported_models(message)
 
 
-@pytest.mark.parametrize(
-    "config", [None, "{not json", "[]", "null", '{"model_type": []}', '{"model_type": "llama"}']
-)
+@pytest.mark.parametrize("config", [None, "{not json", "[]", "null", '{"model_type": []}', '{"model_type": "llama"}'])
 def test_cli_rejects_a_checkpoint_directory_it_cannot_read(tmp_path, config):
     """A directory without a config.json, with an unreadable one, one that is not an object with
     a model_type string, or of an unsupported model type."""

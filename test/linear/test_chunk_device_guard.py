@@ -17,9 +17,7 @@ pytestmark = pytest.mark.skipif(
 @pytest.mark.parametrize("backend", ["fused", "warpdrive"])
 @pytest.mark.parametrize("packed", [False, True], ids=["dense", "packed"])
 @pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
-def test_forward_and_backward_follow_tensor_device(
-    family: str, backend: str, packed: bool, compiled: bool
-):
+def test_forward_and_backward_follow_tensor_device(family: str, backend: str, packed: bool, compiled: bool):
     with torch.cuda.device(1):
         if torch.cuda.get_device_capability() < (8, 0):
             pytest.skip("the fused chunk cores require CUDA capability 8.0 or newer")
@@ -31,30 +29,21 @@ def test_forward_and_backward_follow_tensor_device(
         tokens = 100 if packed else 128
         shape = (1, tokens, 2, 128)
         q, k = (
-            F.normalize(
-                torch.randn(shape, device="cuda:1", generator=generator), dim=-1
-            ).bfloat16()
-            for _ in range(2)
+            F.normalize(torch.randn(shape, device="cuda:1", generator=generator), dim=-1).bfloat16() for _ in range(2)
         )
         v = torch.randn(shape, device="cuda:1", generator=generator).bfloat16()
         gate_shape = shape if family == "kda" else shape[:-1]
         gate = -torch.rand(gate_shape, device="cuda:1", generator=generator)
         beta = torch.rand(shape[:-1], device="cuda:1", generator=generator)
-        state = (
-            torch.randn(2 if packed else 1, 2, 128, 128, device="cuda:1", generator=generator) / 8
-        )
-        offsets = (
-            torch.tensor([0, 60, 100], dtype=torch.int32, device="cuda:1") if packed else None
-        )
+        state = torch.randn(2 if packed else 1, 2, 128, 128, device="cuda:1", generator=generator) / 8
+        offsets = torch.tensor([0, 60, 100], dtype=torch.int32, device="cuda:1") if packed else None
 
     operation = chunk_kda if family == "kda" else chunk_gdn
     if compiled:
         operation = torch.compile(operation, fullgraph=True, dynamic=True)
 
     def run():
-        inputs = tuple(
-            tensor.detach().clone().requires_grad_() for tensor in (q, k, v, gate, beta)
-        )
+        inputs = tuple(tensor.detach().clone().requires_grad_() for tensor in (q, k, v, gate, beta))
         initial_state = state.detach().clone().requires_grad_()
         output, final_state = operation(
             *inputs,
@@ -63,9 +52,7 @@ def test_forward_and_backward_follow_tensor_device(
             output_final_state=True,
             kernel_options={"backend": backend, "autotune": False},
         )
-        gradients = torch.autograd.grad(
-            output.float().sum() + final_state.sum(), (*inputs, initial_state)
-        )
+        gradients = torch.autograd.grad(output.float().sum() + final_state.sum(), (*inputs, initial_state))
         return output, final_state, *gradients
 
     with torch.cuda.device(1):

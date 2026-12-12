@@ -12,9 +12,7 @@ from attn_gym.masks import causal_mask
 def _offsets_to_doc_ids_tensor(offsets):
     device = offsets.device
     counts = offsets[1:] - offsets[:-1]
-    return torch.repeat_interleave(
-        torch.arange(len(counts), device=device, dtype=torch.int32), counts
-    )
+    return torch.repeat_interleave(torch.arange(len(counts), device=device, dtype=torch.int32), counts)
 
 
 def length_to_offsets(lengths: list[int], device: str | torch.device) -> Tensor:

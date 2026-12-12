@@ -26,9 +26,7 @@ _WARPDRIVE = {"backend": "warpdrive"}
 
 
 def _gdn_step(lengths, kernel_options=_WARPDRIVE):
-    q, k, value, gate, beta, _, cu_seqlens = make_gdn_test_inputs(
-        lengths, key_heads=2, value_heads=2, seed=907
-    )
+    q, k, value, gate, beta, _, cu_seqlens = make_gdn_test_inputs(lengths, key_heads=2, value_heads=2, seed=907)
     leaves = tuple(t.requires_grad_() for t in (q, k, value, gate, beta))
     output, _ = chunk_gdn(*leaves, cu_seqlens=cu_seqlens, kernel_options=kernel_options)
     return (output, *torch.autograd.grad(output, leaves, torch.ones_like(output)))

@@ -63,9 +63,7 @@ def test_decode_ignores_the_default_device(tokens, positions):
 
 def require_decode_engine(engine: str) -> None:
     if not cuda_runs_sm100_kernels() and not (
-        engine == "cuda_core"
-        and torch.cuda.is_available()
-        and torch.cuda.get_device_capability() == (12, 1)
+        engine == "cuda_core" and torch.cuda.is_available() and torch.cuda.get_device_capability() == (12, 1)
     ):
         pytest.skip("requires an SM100-family GPU or the CUDA-core engine on SM121")
 
@@ -157,9 +155,7 @@ def test_single_instruction(weights, op, engine):
         if op == "qkv":
             x = w.embed[token] if layer == 0 else inputs["h_in"][layer].bfloat16()
             norm = rms_norm(x, w.input_ln[layer], eps)
-            expected = F.linear(
-                norm, torch.cat((w.q_proj[layer], w.k_proj[layer], w.v_proj[layer]))
-            )
+            expected = F.linear(norm, torch.cat((w.q_proj[layer], w.k_proj[layer], w.v_proj[layer])))
             torch.testing.assert_close(view("h_in")[layer], x.float())
             torch.testing.assert_close(view("qkv")[layer], expected.float(), atol=1e-2, rtol=1e-2)
         elif op == "attn":
@@ -190,9 +186,7 @@ def test_single_instruction(weights, op, engine):
         elif op == "down":
             # The last split sums the partials and publishes the next layer's residual.
             out = F.linear(inputs["act"][layer].bfloat16(), w.down[layer])
-            torch.testing.assert_close(
-                view("d_part")[layer].sum(0), out.float(), atol=1e-2, rtol=1e-2
-            )
+            torch.testing.assert_close(view("d_part")[layer].sum(0), out.float(), atol=1e-2, rtol=1e-2)
             h = (inputs["h_mid"][layer] + out).bfloat16()
             torch.testing.assert_close(view("h_in")[layer + 1], h.float(), atol=2e-2, rtol=1e-2)
     if op == "lmhead":
@@ -416,9 +410,7 @@ def test_odd_gqa_group_random_weights(engine):
     )  # fmt: skip
     weights = random_weights(config)
     packed = torch.stack((weights.gate, weights.up), dim=-2)
-    weights = dataclasses.replace(
-        weights, packed_gate_up=packed, gate=packed.select(-2, 0), up=packed.select(-2, 1)
-    )
+    weights = dataclasses.replace(weights, packed_gate_up=packed, gate=packed.select(-2, 0), up=packed.select(-2, 1))
     with pytest.raises(ValueError, match="smem_bytes is determined by the weights' device"):
         mk.QwenMegakernel(weights, MAX_LEN, smem_bytes=65536)
     runner = mk.QwenMegakernel(weights, MAX_LEN, engine=engine)
@@ -521,9 +513,7 @@ def test_globaltimer_trace(weights_0_6b, tmp_path, engine):
         ranges = [e for e in session.ranges if e.name == role]
         assert sorted(e.payload for e in ranges) == rows
     for role in _roles(runner.op):  # e.g. tcgen05's mma and xload: one item per row at most
-        payloads = [
-            e.payload for e in session.ranges if e.name == role.name and e.payload is not None
-        ]
+        payloads = [e.payload for e in session.ranges if e.name == role.name and e.payload is not None]
         assert len(payloads) == len(set(payloads)) and set(payloads) <= set(rows), role.name
     op, ctas = runner.op, runner.max_ctas
     planned = {

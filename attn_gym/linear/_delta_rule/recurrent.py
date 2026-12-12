@@ -81,9 +81,7 @@ class GateKind(Enum):
     VECTOR = "vector"  # one natural-log decay per key channel, shaped [B, T, H, K]
 
 
-def _prune_recurrent_configs(
-    configs: list[triton.Config], args: dict[str, Any]
-) -> list[triton.Config]:
+def _prune_recurrent_configs(configs: list[triton.Config], args: dict[str, Any]) -> list[triton.Config]:
     """List the pinned configuration, then the uncapped tiles that suit the value dimension.
 
     ``_recurrent_tuning_key`` must determine the result. Its token bucket preserves
@@ -97,17 +95,13 @@ def _prune_recurrent_configs(
         args["IS_VARLEN"],
     )
     pinned = next(
-        config
-        for config in configs
-        if (config.kwargs["BV"], config.num_warps, config.maxnreg) == pinned_options
+        config for config in configs if (config.kwargs["BV"], config.num_warps, config.maxnreg) == pinned_options
     )
     # BV=1 serves only V=1, where the pinned tile has no padding.
     min_block_v = min(2, args["V"])
     max_block_v = max(8, triton.next_power_of_2(args["V"]))
     tuned = (
-        config
-        for config in configs
-        if config.maxnreg is None and min_block_v <= config.kwargs["BV"] <= max_block_v
+        config for config in configs if config.maxnreg is None and min_block_v <= config.kwargs["BV"] <= max_block_v
     )
     return [pinned, *(config for config in tuned if config is not pinned)]
 
@@ -335,9 +329,7 @@ _recurrent_scan = TritonTuner(
         triton.Config({"BV": block_v}, num_warps=num_warps, num_stages=3, maxnreg=maxnreg)
         for block_v in (32, 16, 8, 4, 2, 1)
         for num_warps in (1, 2, 4)
-        for maxnreg in (
-            (None, _ONE_WARP_MAXNREG) if num_warps == 1 and _ONE_WARP_MAXNREG else (None,)
-        )
+        for maxnreg in ((None, _ONE_WARP_MAXNREG) if num_warps == 1 and _ONE_WARP_MAXNREG else (None,))
     ],
     key=_recurrent_tuning_key,
     prune=_prune_recurrent_configs,
@@ -446,9 +438,7 @@ def launch_recurrent_delta_rule_fwd(
     validate_state_checkpoints(state_checkpoints, q, v, cu_seqlens)
     assert k.shape == q.shape
     assert v.shape[:2] == q.shape[:2]
-    assert gate.shape == (
-        v.shape[:-1] if gate_kind is GateKind.SCALAR else (*v.shape[:-1], q.shape[-1])
-    )
+    assert gate.shape == (v.shape[:-1] if gate_kind is GateKind.SCALAR else (*v.shape[:-1], q.shape[-1]))
     assert beta.shape == v.shape[:-1]
     assert all(tensor.is_contiguous() for tensor in (q, k, v, gate, beta))
     assert has_initial_state is None or state_indices is not None
@@ -472,9 +462,7 @@ def launch_recurrent_delta_rule_fwd(
         final_state = q.new_empty(num_sequences, heads, value_dim, key_dim, dtype=torch.float32)
     else:
         final_state = None
-    state_batch_stride = (
-        initial_state.stride(0) if initial_state is not None else heads * key_dim * value_dim
-    )
+    state_batch_stride = initial_state.stride(0) if initial_state is not None else heads * key_dim * value_dim
     # One flat launch dimension avoids the 65,535 grid-Y limit for large batches.
     grid = lambda meta: (triton.cdiv(value_dim, meta["BV"]) * num_sequences * heads,)
 
@@ -622,9 +610,7 @@ def recurrent_fwd_paged_cuda(
         has_initial_state=has_initial_state,
         autotune=False,
         batch_invariant=batch_invariant,
-        state_checkpoints=state_checkpoints_from_op_args(
-            checkpoint_states, checkpoint_positions, checkpoint_slots
-        ),
+        state_checkpoints=state_checkpoints_from_op_args(checkpoint_states, checkpoint_positions, checkpoint_slots),
     )[0]
 
 

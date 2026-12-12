@@ -115,9 +115,7 @@ def paged_lightning_indexer(
     overrides this indexer only.
     """
     selected_impl = resolve_impl(impl)
-    options = validate_kernel_options(
-        kernel_options, PAGED_KERNEL_OPTION_SPEC, op_name="paged_lightning_indexer"
-    )
+    options = validate_kernel_options(kernel_options, PAGED_KERNEL_OPTION_SPEC, op_name="paged_lightning_indexer")
     for name, tensor in (
         ("query", query),
         ("key_cache", key_cache),

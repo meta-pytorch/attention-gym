@@ -166,9 +166,7 @@ class IndexerMXFP8ScoreKernel(IndexerScoreKernel):
 
     @role(warps=10)
     @cute.jit
-    def scales(
-        self, params: MXScoreParams, *, qsf: Producer, ksf: Producer, work: WorkCursor, me: Local
-    ):
+    def scales(self, params: MXScoreParams, *, qsf: Producer, ksf: Producer, work: WorkCursor, me: Local):
         while work.valid:
             batch, _, query0, first, end, _ = self.pair_work(params, work.item[0])
             with qsf.produce() as h:
@@ -227,9 +225,7 @@ class IndexerMXFP8ScoreKernel(IndexerScoreKernel):
             for _tile in cutlass.range(first, end, unroll=0):
                 acc_empty = acc.acquire()
                 k_full = k.wait()
-                tKsf = scale_tensor(
-                    ksf_base + acc_empty.index * self.sf_cols, k_layout, self.sf_cols
-                )
+                tKsf = scale_tensor(ksf_base + acc_empty.index * self.sf_cols, k_layout, self.sf_cols)
                 with ksf.consume() as scale:
                     copy_scales(scale.view("Ksf", read=True, by="umma"), tKsf)
                 tmem.access("acc", write=True, by="umma")
@@ -266,9 +262,7 @@ class IndexerMXFP8ScoreKernel(IndexerScoreKernel):
 
     @role(warps=range(8))
     @cute.jit
-    def epilogue(
-        self, params: MXScoreParams, *, acc: Consumer, work: WorkCursor, tmem: Tmem, me: Local
-    ):
+    def epilogue(self, params: MXScoreParams, *, acc: Consumer, work: WorkCursor, tmem: Tmem, me: Local):
         if cutlass.const_expr(me.warps != 8):
             raise ProtocolError(f"epilogue: two M128 query halves need 8 warps, got {me.warps}")
         qi = me.warp // 4
@@ -276,23 +270,15 @@ class IndexerMXFP8ScoreKernel(IndexerScoreKernel):
         accumulator = cute.make_tensor(tmem.ptr("acc"), params.acc_layout)
         halves = cute.logical_divide(accumulator, ((None, self.heads), None, None, None))
         acc_tile = cute.group_modes(halves[((None, (None, 0)), None, None, 0)], 0, 2)
-        tmem_atom = cute.make_copy_atom(
-            tcgen05.copy.Ld32x32bOp(tcgen05.copy.Repetition(self.heads // 4)), Float32
-        )
+        tmem_atom = cute.make_copy_atom(tcgen05.copy.Ld32x32bOp(tcgen05.copy.Repetition(self.heads // 4)), Float32)
         tmem_copy = tcgen05.make_tmem_copy(tmem_atom, acc_tile)
         thread = tmem_copy.get_slice(tidx)
         coord_halves = cute.logical_divide(
-            params.tiled_mma.get_slice(tidx).partition_C(
-                cute.make_identity_tensor(self.mma_tile[:2])
-            ),
+            params.tiled_mma.get_slice(tidx).partition_C(cute.make_identity_tensor(self.mma_tile[:2])),
             ((None, self.heads), None, None),
         )
-        candidate_lane = thread.partition_D(
-            cute.group_modes(coord_halves[((None, (None, 0)), None, None)], 0, 2)
-        )[0][0]
-        logits = cute.make_rmem_tensor(
-            thread.partition_D(cute.make_identity_tensor(acc_tile.shape)).shape, Float32
-        )
+        candidate_lane = thread.partition_D(cute.group_modes(coord_halves[((None, (None, 0)), None, None)], 0, 2))[0][0]
+        logits = cute.make_rmem_tensor(thread.partition_D(cute.make_identity_tensor(acc_tile.shape)).shape, Float32)
         assert cute.size(logits) == self.heads
         rW = cute.make_rmem_tensor((self.heads,), Float32)
         while work.valid:
@@ -310,18 +296,14 @@ class IndexerMXFP8ScoreKernel(IndexerScoreKernel):
             for tile in cutlass.range(first, end, unroll=0):
                 with acc.consume() as h:
                     tmem.access("acc", read=True)
-                    source = cute.group_modes(
-                        halves[((None, (None, qi)), None, None, h.index)], 0, 2
-                    )
+                    source = cute.group_modes(halves[((None, (None, qi)), None, None, h.index)], 0, 2)
                     cute.copy(tmem_copy, thread.partition_S(source), logits)
                 candidate = self.upcast_offset(tile) * self.tile_candidates + candidate_lane
                 valid = query < params.weights.shape[1] and candidate < params.scores.shape[2]
                 if cutlass.const_expr(self.causal):
                     valid = valid and candidate < self.visible_candidates(query)
                 if valid:
-                    params.scores[pair, qi, candidate] = (
-                        self.reduce_heads(logits, rW) * params.score_scale
-                    )
+                    params.scores[pair, qi, candidate] = self.reduce_heads(logits, rW) * params.score_scale
             work.advance()
         return acc, work
 
@@ -348,12 +330,8 @@ class IndexerMXFP8ScoreKernel(IndexerScoreKernel):
             layouts={
                 "K": k_layout,
                 "Q": q_layout,
-                "Ksf": blockscaled_utils.make_smem_layout_sfa(
-                    tiled_mma, self.mma_tile, SCALE_GROUP, self.k_stages
-                ),
-                "Qsf": blockscaled_utils.make_smem_layout_sfb(
-                    tiled_mma, self.mma_tile, SCALE_GROUP, self.q_stages
-                ),
+                "Ksf": blockscaled_utils.make_smem_layout_sfa(tiled_mma, self.mma_tile, SCALE_GROUP, self.k_stages),
+                "Qsf": blockscaled_utils.make_smem_layout_sfb(tiled_mma, self.mma_tile, SCALE_GROUP, self.q_stages),
             },
         )
         self.run_roles(
@@ -409,12 +387,8 @@ class IndexerMXFP8ScoreKernel(IndexerScoreKernel):
                 cute.nvgpu.OperandMajorMode.K,
             )
         )
-        k_layout = sm100_utils.make_smem_layout_a(
-            tiled_mma, self.mma_tile, self.dtype, self.k_stages
-        )
-        q_layout = sm100_utils.make_smem_layout_b(
-            tiled_mma, self.mma_tile, self.dtype, self.q_stages
-        )
+        k_layout = sm100_utils.make_smem_layout_a(tiled_mma, self.mma_tile, self.dtype, self.k_stages)
+        q_layout = sm100_utils.make_smem_layout_b(tiled_mma, self.mma_tile, self.dtype, self.q_stages)
         tma_load = cpasync.CopyBulkTensorTileG2SOp(tcgen05.CtaGroup.ONE)
         k_sdb = cute.make_tensor(k.iterator, cute.select(k.layout, mode=[1, 2, 0]))
         tma_atom_k, k_tma = cute.nvgpu.make_tiled_tma_atom_A(
@@ -428,9 +402,7 @@ class IndexerMXFP8ScoreKernel(IndexerScoreKernel):
             tiled_mma,
         )
         pair_start = self.upcast_offset(pair_start)
-        total_pairs = self.upcast_offset(weights.shape[0]) * cute.ceil_div(
-            self.upcast_offset(weights.shape[1]), 2
-        )
+        total_pairs = self.upcast_offset(weights.shape[0]) * cute.ceil_div(self.upcast_offset(weights.shape[1]), 2)
         pairs = cutlass.min(self.upcast_offset(scores.shape[0]), total_pairs - pair_start)
         bound = self.work.bind(self.work_space(cutlass.Int32(pairs)))
         self.kernel.set_name_prefix(f"{self.get_name()}_w{weights.element_type.__name__.lower()}")

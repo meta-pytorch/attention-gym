@@ -170,9 +170,7 @@ class DSparkMegakernel:
             (compile_draft_head_kernel, self.head.op),
         ]
 
-    def commit(
-        self, features: torch.Tensor, positions: torch.Tensor, last: torch.Tensor | None = None
-    ) -> None:
+    def commit(self, features: torch.Tensor, positions: torch.Tensor, last: torch.Tensor | None = None) -> None:
         """Context K/V of bf16 ``(rows, taps, hidden)`` target ``features`` (1 to ``TOKENS``
         rows) at the consecutive int64 device ``positions`` (element 0 is read), and the Markov
         head's context from row ``last`` (a one-element int64 device index; None: the last
@@ -281,9 +279,7 @@ class MegakernelDrafter:
     """``dspark.Drafter`` over ``DSparkMegakernel`` for host-driven loops
     (``dspark.speculative_generate``): host positions and tokens become device tensors."""
 
-    def __init__(
-        self, weights: DSparkWeights, max_len: int, num_drafts: int | None = None, device="cuda"
-    ):
+    def __init__(self, weights: DSparkWeights, max_len: int, num_drafts: int | None = None, device="cuda"):
         self.kernels = DSparkMegakernel(weights, max_len, num_drafts, device=device)
         self.num_drafts = self.kernels.num_drafts
         self.device = device

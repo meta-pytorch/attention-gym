@@ -119,9 +119,7 @@ class BothSides(Producers):
 
     def __init__(self, prod=RR, cons=RR, fills=(2, 2), waits=(2, 2), override=None):
         super().__init__(fills, waits)
-        self.ch = Ring(
-            2, Threads, Threads, producer_sharing=prod, consumer_sharing=cons, override=override
-        )
+        self.ch = Ring(2, Threads, Threads, producer_sharing=prod, consumer_sharing=cons, override=override)
 
     @role(warps=[range(2, 3), range(3, 4)])
     @cute.jit
@@ -275,9 +273,7 @@ def test_external_side_binds_no_role():
     text = probe_kernel(external, {"prod": _prod}).describe()
     assert "ch  Ring(2)  prod -> raw code\n" in text, text
     assert "empty     1 x2" in text, text
-    assert (
-        "external  consumer side driven by raw code; empty counts are the override's (unverified)"
-    ) in text
+    assert ("external  consumer side driven by raw code; empty counts are the override's (unverified)") in text
     _raises_protocol(
         r"channel ch: its consumer side is external \(driven by raw code\), but roles "
         r"\['cons'\] take a Consumer end",

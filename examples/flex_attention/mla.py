@@ -36,9 +36,7 @@ def apply_scaling(freqs: torch.Tensor):
             new_freqs.append(freq / scale_factor)
         else:
             assert low_freq_wavelen != high_freq_wavelen
-            smooth = (old_context_len / wavelen - low_freq_factor) / (
-                high_freq_factor - low_freq_factor
-            )
+            smooth = (old_context_len / wavelen - low_freq_factor) / (high_freq_factor - low_freq_factor)
             new_freqs.append((1 - smooth) * freq / scale_factor + smooth * freq)
     return torch.tensor(new_freqs, dtype=freqs.dtype, device=freqs.device)
 
@@ -159,9 +157,7 @@ class DeepseekV2AttentionVanilla(nn.Module):
 
         ckv_bsz, kv_len, ckv_dim = compressed_kv_normed_cache.size()
         if ckv_bsz != bsz or ckv_dim != self.kv_lora_rank:
-            raise ValueError(
-                f"Unexpected shape: compressed_kv_normed_cache[{compressed_kv_normed_cache.size()}]"
-            )
+            raise ValueError(f"Unexpected shape: compressed_kv_normed_cache[{compressed_kv_normed_cache.size()}]")
 
         kpe_bsz, kpe_len, kpe_dim = k_pe_cache.size()
         if kpe_bsz != bsz or kpe_dim != self.qk_rope_head_dim or kv_len != kpe_len:
@@ -185,9 +181,9 @@ class DeepseekV2AttentionVanilla(nn.Module):
         if value_states.size() != (bsz, self.num_heads, kv_len, self.v_head_dim):
             raise ValueError(f"value_states[{value_states.size()}]")
 
-        freqs_cis = precompute_freqs_cis(
-            self.qk_rope_head_dim, kv_len, self.rope_theta, use_scaled=False
-        ).to(q_pe.device)
+        freqs_cis = precompute_freqs_cis(self.qk_rope_head_dim, kv_len, self.rope_theta, use_scaled=False).to(
+            q_pe.device
+        )
         q_pe, k_pe = apply_rotary_emb(
             q_pe.transpose(1, 2).repeat(1, kv_len, 1, 1),
             k_pe.transpose(1, 2),
@@ -208,14 +204,10 @@ class DeepseekV2AttentionVanilla(nn.Module):
 
         attn_weights = torch.matmul(query_states, key_states.transpose(2, 3)) * self.softmax_scale
 
-        attn_weights = nn.functional.softmax(attn_weights, dim=-1, dtype=torch.float32).to(
-            query_states.dtype
-        )
+        attn_weights = nn.functional.softmax(attn_weights, dim=-1, dtype=torch.float32).to(query_states.dtype)
         attn_output = torch.matmul(attn_weights, value_states)
 
-        attn_output = attn_output.transpose(1, 2).reshape(
-            bsz, q_len, self.num_heads * self.v_head_dim
-        )
+        attn_output = attn_output.transpose(1, 2).reshape(bsz, q_len, self.num_heads * self.v_head_dim)
 
         output = self.o_proj(attn_output)
 
@@ -234,9 +226,7 @@ class DeepseekV2AttentionMatAbsorbDecode(nn.Module):
         self.kv_lora_rank = mla_vanilla.kv_lora_rank  # 512
         self.v_head_dim = mla_vanilla.v_head_dim  # 128
         self.qk_nope_head_dim = mla_vanilla.qk_nope_head_dim  # 128
-        self.q_head_dim = (
-            mla_vanilla.q_head_dim
-        )  # qk_nope_head_dim + qk_rope_head_dim # 128+64=192
+        self.q_head_dim = mla_vanilla.q_head_dim  # qk_nope_head_dim + qk_rope_head_dim # 128+64=192
 
         self.softmax_scale = mla_vanilla.softmax_scale
 
@@ -250,9 +240,7 @@ class DeepseekV2AttentionMatAbsorbDecode(nn.Module):
 
         # W_UQ ~ [1536, 128, 128]
         W_UQ, W_QR = torch.split(
-            mla_vanilla.q_b_proj.weight.t().view(
-                self.q_lora_rank, self.num_heads, self.q_head_dim
-            ),
+            mla_vanilla.q_b_proj.weight.t().view(self.q_lora_rank, self.num_heads, self.q_head_dim),
             [self.qk_nope_head_dim, self.qk_rope_head_dim],
             -1,
         )
@@ -272,17 +260,13 @@ class DeepseekV2AttentionMatAbsorbDecode(nn.Module):
 
         # Now we merge W_UQ and W_UK (absorb W_UK into W_UQ)
         # q~q_lora_rank  n~num_heads  d~qk_nope_head_dim  l~kv_lora_rank
-        self.W_UQ_UK = torch.einsum("q n d, l n d -> q n l", W_UQ, W_UK).flatten(
-            start_dim=1
-        )  # [1536, 65536]
+        self.W_UQ_UK = torch.einsum("q n d, l n d -> q n l", W_UQ, W_UK).flatten(start_dim=1)  # [1536, 65536]
 
         W_O = mla_vanilla.o_proj.weight.view(self.hidden_size, self.num_heads, self.v_head_dim)
 
         # Merge W_UV and W_O (absorb W_UV into W_O)
         # l~kv_lora_rank  n~num_heads  d~v_head_dim  h~hidden_size
-        self.W_UV_O = torch.einsum("l n d, h n d -> n l h", W_UV, W_O).flatten(
-            start_dim=0, end_dim=1
-        )  # [65536, 5120]
+        self.W_UV_O = torch.einsum("l n d, h n d -> n l h", W_UV, W_O).flatten(start_dim=0, end_dim=1)  # [65536, 5120]
 
     def run_proof_of_concept(
         self,
@@ -317,9 +301,9 @@ class DeepseekV2AttentionMatAbsorbDecode(nn.Module):
 
         if not use_flex:
             # For now lets compute but normally we would fuse in rope
-            freqs_cis = precompute_freqs_cis(
-                self.qk_rope_head_dim, kv_len, self.rope_theta, use_scaled=False
-            ).to(k_pe_cache.device)
+            freqs_cis = precompute_freqs_cis(self.qk_rope_head_dim, kv_len, self.rope_theta, use_scaled=False).to(
+                k_pe_cache.device
+            )
             q_pe, k_pe_cache = apply_rotary_emb(
                 q_pe.unsqueeze(1).repeat(1, kv_len, 1, 1),
                 k_pe_cache.unsqueeze(2),
@@ -331,9 +315,7 @@ class DeepseekV2AttentionMatAbsorbDecode(nn.Module):
             # attn_weights_pe ~ [bsz, 128, kv_len]
             attn_weights_pe = torch.matmul(
                 q_pe,  # [bsz, num_heads, qk_rope_head_dim]
-                k_pe_cache.transpose(
-                    1, 2
-                ),  # [bsz, kv_len, 64] view(bsz, kv_len, self.qk_rope_head_dim)
+                k_pe_cache.transpose(1, 2),  # [bsz, kv_len, 64] view(bsz, kv_len, self.qk_rope_head_dim)
             )
             # attn_weights_nope ~ [bsz, 128, kv_len]
             attn_weights_nope = torch.matmul(
@@ -343,9 +325,7 @@ class DeepseekV2AttentionMatAbsorbDecode(nn.Module):
 
             attn_weights = (attn_weights_pe + attn_weights_nope) * self.softmax_scale
 
-            attn_weights = nn.functional.softmax(attn_weights, dim=-1, dtype=torch.float32).to(
-                q_nope.dtype
-            )
+            attn_weights = nn.functional.softmax(attn_weights, dim=-1, dtype=torch.float32).to(q_nope.dtype)
 
             # attn_output ~ {attn_output.shape}") # [bsz, 128, 512]
             attn_output = torch.matmul(
@@ -356,9 +336,9 @@ class DeepseekV2AttentionMatAbsorbDecode(nn.Module):
         else:
             # q_pe ~ [bsz, num_q_heads(128), qk_rope_head_dim(64)]
             # q_nope ~ [bsz, num_q_heads(128), kv_lora_rank(512)]
-            freqs_cis = precompute_freqs_cis(
-                self.qk_rope_head_dim, kv_len, self.rope_theta, use_scaled=False
-            ).to(k_pe_cache.device)
+            freqs_cis = precompute_freqs_cis(self.qk_rope_head_dim, kv_len, self.rope_theta, use_scaled=False).to(
+                k_pe_cache.device
+            )
             q_pe, k_pe_cache = apply_rotary_emb(
                 q_pe.unsqueeze(1).repeat(1, kv_len, 1, 1),
                 k_pe_cache.unsqueeze(2),
@@ -367,16 +347,12 @@ class DeepseekV2AttentionMatAbsorbDecode(nn.Module):
             # We should fuse in rope but leave like this for now
             q_pe = q_pe[:, -1:, :, :].transpose(1, 2)
             k_pe_cache = k_pe_cache.transpose(1, 2)
-            sm = generate_mla_rope_score_mod(
-                q_pe, k_pe_cache, num_heads=128, scale=self.softmax_scale
-            )
+            sm = generate_mla_rope_score_mod(q_pe, k_pe_cache, num_heads=128, scale=self.softmax_scale)
             q_nope = q_nope.unsqueeze(-2)
 
             unsqueezed_cache = compressed_kv_normed_cache.unsqueeze(1)
             if compile:
-                flex = torch.compile(
-                    flex_attention, fullgraph=True, mode="max-autotune-no-cudagraphs"
-                )
+                flex = torch.compile(flex_attention, fullgraph=True, mode="max-autotune-no-cudagraphs")
             else:
                 flex = flex_attention
             attn_output = flex(
@@ -529,9 +505,7 @@ def main(
     mla_vanilla = DeepseekV2AttentionVanilla().cuda(device=dev_id)
 
     hidden_states = torch.randn([batch_size, 1, mla_vanilla.hidden_size]).to(dev_id)
-    compressed_kv_normed_cache = torch.randn([batch_size, kv_length, mla_vanilla.kv_lora_rank]).to(
-        dev_id
-    )
+    compressed_kv_normed_cache = torch.randn([batch_size, kv_length, mla_vanilla.kv_lora_rank]).to(dev_id)
     k_pe_cache = torch.randn([batch_size, kv_length, mla_vanilla.qk_rope_head_dim]).to(dev_id)
 
     if mode == "acc":

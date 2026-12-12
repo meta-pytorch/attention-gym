@@ -21,10 +21,7 @@ def _contains_torch_tensor(value: Any) -> bool:
         case tuple() | list():
             return any(_contains_torch_tensor(item) for item in value)
         case dict():
-            return any(
-                _contains_torch_tensor(key) or _contains_torch_tensor(item)
-                for key, item in value.items()
-            )
+            return any(_contains_torch_tensor(key) or _contains_torch_tensor(item) for key, item in value.items())
         case _:
             return False
 
@@ -58,8 +55,7 @@ def make_fake_strided_tensor(
 
     sym_int = cute.sym_int64 if use_int64_strides else cute.sym_int
     strides = tuple(
-        1 if index == contiguous_dim else sym_int(divisibility=stride_divisibility)
-        for index in range(len(shape))
+        1 if index == contiguous_dim else sym_int(divisibility=stride_divisibility) for index in range(len(shape))
     )
     if assumed_align is None:
         alignment_bits = stride_divisibility * dtype.width
@@ -88,9 +84,7 @@ def make_fake_compact_tensor(
 
     if stride_order is None:
         stride_order = tuple(reversed(range(len(shape))))
-    return cute.runtime.make_fake_compact_tensor(
-        dtype, shape, stride_order=stride_order, assumed_align=assumed_align
-    )
+    return cute.runtime.make_fake_compact_tensor(dtype, shape, stride_order=stride_order, assumed_align=assumed_align)
 
 
 class CrossCompiledKernel:

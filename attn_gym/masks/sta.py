@@ -68,9 +68,7 @@ def _generate_sta_mask_mod(
     plane = grid_h * grid_w
     vision_seq_len = ct * ch * cw
 
-    def sta_mask_mod(
-        b: IntTensor, h: IntTensor, q_idx: IntTensor, kv_idx: IntTensor
-    ) -> BoolTensor:
+    def sta_mask_mod(b: IntTensor, h: IntTensor, q_idx: IntTensor, kv_idx: IntTensor) -> BoolTensor:
         vision_mask = (q_idx < vision_seq_len) & (kv_idx < vision_seq_len)
         q, kv = q_idx // tile_numel, kv_idx // tile_numel
         w_mask = _tile_in_window(q % grid_w, kv % grid_w, grid_w, window_w)
@@ -79,9 +77,7 @@ def _generate_sta_mask_mod(
             vision_mask = vision_mask & t_mask
             q, kv = q % plane, kv % plane
         h_mask = _tile_in_window(q // grid_w, kv // grid_w, grid_h, window_h)
-        text_mask = ((q_idx >= vision_seq_len) | (kv_idx >= vision_seq_len)) & (
-            kv_idx < vision_seq_len + text_seq_len
-        )
+        text_mask = ((q_idx >= vision_seq_len) | (kv_idx >= vision_seq_len)) & (kv_idx < vision_seq_len + text_seq_len)
         return (vision_mask & h_mask & w_mask) | text_mask
 
     sta_mask_mod.__name__ = name

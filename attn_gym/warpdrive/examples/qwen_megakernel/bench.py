@@ -54,9 +54,7 @@ class FastQwenWeights:
 
 
 @torch.no_grad()
-def prepare_fast_weights(
-    weights: QwenWeights, max_len: int, gemm_rows: int = 16
-) -> FastQwenWeights:
+def prepare_fast_weights(weights: QwenWeights, max_len: int, gemm_rows: int = 16) -> FastQwenWeights:
     positions = torch.arange(max_len, device=weights.embed.device)
     cos, sin = rope_cos_sin(weights.config, positions.float())
     return FastQwenWeights(
@@ -120,9 +118,7 @@ def decode_step_fast(
         k = rms_norm(k.reshape(1, kv_heads, head_dim), weights.k_norm[layer], config.rms_eps)
         q, k = rope(q, cos, sin), rope(k, cos, sin)
         k_cache[layer].index_copy_(1, new_position, k.transpose(0, 1))
-        v_cache[layer].index_copy_(
-            1, new_position, v.reshape(1, kv_heads, head_dim).transpose(0, 1)
-        )
+        v_cache[layer].index_copy_(1, new_position, v.reshape(1, kv_heads, head_dim).transpose(0, 1))
         attention = F.scaled_dot_product_attention(
             q.transpose(0, 1)[None],
             k_cache[layer][:, : pos + 1][None],
@@ -279,9 +275,7 @@ def time_step(
         fn()
         end.record()
     torch.cuda.synchronize()
-    return CudaBenchmarkStats.from_samples(
-        [start.elapsed_time(end) * 1e3 for start, end in zip(starts, ends)]
-    )
+    return CudaBenchmarkStats.from_samples([start.elapsed_time(end) * 1e3 for start, end in zip(starts, ends)])
 
 
 def bytes_per_step(weights: QwenWeights, ctx_len: int) -> int:
@@ -291,9 +285,7 @@ def bytes_per_step(weights: QwenWeights, ctx_len: int) -> int:
     tensors = weights.tensors()
     weight_bytes = sum(t.numel() * t.element_size() for t in tensors.values())
     if config.is_moe:
-        experts = sum(
-            tensors[n].numel() * tensors[n].element_size() for n in ("gate", "up", "down")
-        )
+        experts = sum(tensors[n].numel() * tensors[n].element_size() for n in ("gate", "up", "down"))
         weight_bytes -= experts * (1 - config.experts_per_token / config.num_experts)
     kv_bytes = 2 * config.num_layers * config.num_kv_heads * config.head_dim * (ctx_len + 2) * 2
     return weight_bytes + kv_bytes + config.vocab_size * 4
@@ -314,9 +306,7 @@ def measure_hbm_rooflines(buffer_gb: float = 2.0, iters: int = 100) -> dict[str,
 
 
 @torch.no_grad()
-def trace_megakernel(
-    weights, max_len: int, token, pos: int, caches, path: Path, engine: str = "cuda_core"
-) -> dict:
+def trace_megakernel(weights, max_len: int, token, pos: int, caches, path: Path, engine: str = "cuda_core") -> dict:
     """One warmed megakernel step traced with globaltimer (``trace``): per-layer
     phase spans and median input waits in us, and the Perfetto trace at ``path``."""
     runner = QwenMegakernel(weights, max_len, trace="globaltimer", engine=engine)
@@ -352,15 +342,11 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--buffer-gb", type=float, default=2.0)
     parser.add_argument("--skip-compile", action="store_true")
-    parser.add_argument(
-        "--compile-mode", default="default", choices=["default", "max-autotune-no-cudagraphs"]
-    )
+    parser.add_argument("--compile-mode", default="default", choices=["default", "max-autotune-no-cudagraphs"])
     parser.add_argument("--gemm-rows", type=int, default=16)
     parser.add_argument("--profile", action="store_true")
     parser.add_argument("--skip-roofline", action="store_true")
-    parser.add_argument(
-        "--skip-megakernel", action="store_true", help="skip the warpdrive decode megakernel"
-    )
+    parser.add_argument("--skip-megakernel", action="store_true", help="skip the warpdrive decode megakernel")
     parser.add_argument(
         "--engine",
         choices=("cuda_core", "tcgen05"),
@@ -433,9 +419,7 @@ def main() -> None:
             report["correctness"][str(ctx_len)]["compiled"] = metrics
             print(f"ctx={ctx_len} compiled_correctness={json.dumps(metrics)}", flush=True)
             check_budget("compiled", metrics)
-            variants.extend(
-                [("compiled", compiled_step, False), ("compiled_graph", compiled_step, True)]
-            )
+            variants.extend([("compiled", compiled_step, False), ("compiled_graph", compiled_step, True)])
         if args.profile:
             profiles["fast"] = profile_step(fast if args.skip_compile else compiled_step)
             print(f"ctx={ctx_len} fast_profile={json.dumps(profiles['fast'])}", flush=True)

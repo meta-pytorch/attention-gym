@@ -85,9 +85,7 @@ class QwenChatModel:
         from transformers import AutoTokenizer
 
         self.tokenizer = AutoTokenizer.from_pretrained(checkpoint)
-        self.weights = load_qwen3_weights(
-            checkpoint, interleave_gate_up=options.backend == "megakernel"
-        )
+        self.weights = load_qwen3_weights(checkpoint, interleave_gate_up=options.backend == "megakernel")
         config = self.weights.config
         hf_config = json.loads((checkpoint / "config.json").read_text())
         native = hf_config["max_position_embeddings"]
@@ -110,9 +108,7 @@ class QwenChatModel:
         stops = [self.tokenizer.eos_token_id]
         stops += [self.tokenizer.convert_tokens_to_ids(t) for t in ("<|im_end|>", "<|endoftext|>")]
         self.stops = {s for s in stops if isinstance(s, int) and s >= 0}
-        self.label = (
-            f"the {engine} megakernel" if options.backend == "megakernel" else "torch.compile"
-        )
+        self.label = f"the {engine} megakernel" if options.backend == "megakernel" else "torch.compile"
         if config.rope_scaling:
             self.label += f", YaRN x{config.rope_scaling.factor:g}"
 
@@ -142,9 +138,7 @@ def check_options(options: ChatOptions):
     if options.backend not in BACKENDS:
         raise typer.BadParameter(f"Qwen backends: {sorted(BACKENDS)}, got {options.backend!r}")
     if options.yarn_factor and options.yarn_factor < 1:
-        raise typer.BadParameter(
-            f"--yarn-factor must be 0 or at least 1, got {options.yarn_factor}"
-        )
+        raise typer.BadParameter(f"--yarn-factor must be 0 or at least 1, got {options.yarn_factor}")
 
 
 def load_chat_model(checkpoint: Path, options: ChatOptions) -> QwenChatModel:

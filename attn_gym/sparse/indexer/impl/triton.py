@@ -79,9 +79,7 @@ def _index_kernel(
 
     heads = tl.arange(0, BH)
     w_strides = offset_strides((WB, WT, WH), USE_INT64_OFFSETS)
-    weights = tl.load(W + ptr_offset((batch, query, heads), w_strides), heads < H, 0).to(
-        tl.float32
-    )
+    weights = tl.load(W + ptr_offset((batch, query, heads), w_strides), heads < H, 0).to(tl.float32)
     # TMA coordinates are int32; the descriptor handles wide byte strides.
     q = Q.load([batch.to(tl.int32), query.to(tl.int32), 0, 0]).reshape(BH, BD)
     best = tl.full((KEEP,), -9223372036854775808, tl.int64)
@@ -129,9 +127,7 @@ def launch(
     batch, tokens, heads, dim = q.shape
     candidates = k.shape[1]
     if heads > 256 or dim > 256 or dim % 8 or tokens > 2**20:
-        raise ValueError(
-            "The Triton indexer requires H <= 256, D <= 256 divisible by 8, and T <= 2**20."
-        )
+        raise ValueError("The Triton indexer requires H <= 256, D <= 256 divisible by 8, and T <= 2**20.")
     if candidates == 0:
         return torch.full((batch, tokens, topk), -1, dtype=torch.int32, device=q.device)
     output = torch.empty((batch, tokens, topk), dtype=torch.int32, device=q.device)

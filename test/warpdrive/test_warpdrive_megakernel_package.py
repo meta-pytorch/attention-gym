@@ -102,9 +102,7 @@ def test_kernels_hash_what_they_trace(module):
 
 
 # The chat driver names every family module (``FAMILIES``).
-@pytest.mark.parametrize(
-    "module", sorted(p.stem for p in PACKAGE.glob("*.py") if p.stem != "chat")
-)
+@pytest.mark.parametrize("module", sorted(p.stem for p in PACKAGE.glob("*.py") if p.stem != "chat"))
 def test_package_imports_no_model(module):
     closure = module_closure(PACKAGE / f"{module}.py")
     assert all(p.is_relative_to(PACKAGE) or not p.is_relative_to(EXAMPLES) for p in closure)

@@ -40,9 +40,7 @@ class RawSignals:
         return phases ^ self.parity(1 << self.index[name])
 
     @cute.jit
-    def wait(
-        self, bars, phases, name: cutlass.Constexpr[str], fence: cutlass.Constexpr[bool] = True
-    ):
+    def wait(self, bars, phases, name: cutlass.Constexpr[str], fence: cutlass.Constexpr[bool] = True):
         """Wait for signal ``name`` at this role's parity; returns the flipped mask. A
         ``<name>.wait`` range when the kernel traces waits. ``fence=False`` omits the after fence
         where a later one precedes the role's next tcgen05 op."""

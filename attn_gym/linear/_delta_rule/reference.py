@@ -30,20 +30,13 @@ def packed_delta_rule_reference(
     final_state = None
     if output_final_state:
         final_state = (
-            q.new_zeros(num_sequences, heads, value_dim, key_dim)
-            if initial_state is None
-            else initial_state.clone()
+            q.new_zeros(num_sequences, heads, value_dim, key_dim) if initial_state is None else initial_state.clone()
         )
 
     offsets = cu_seqlens.cpu().tolist()
-    if (
-        offsets[0] != 0
-        or any(begin > end for begin, end in pairwise(offsets))
-        or offsets[-1] > q.shape[1]
-    ):
+    if offsets[0] != 0 or any(begin > end for begin, end in pairwise(offsets)) or offsets[-1] > q.shape[1]:
         raise ValueError(
-            "cu_seqlens offsets must start at zero, be nondecreasing, and end within "
-            "the physical token capacity"
+            "cu_seqlens offsets must start at zero, be nondecreasing, and end within the physical token capacity"
         )
 
     for sequence, (begin, end) in enumerate(pairwise(offsets)):
@@ -56,9 +49,7 @@ def packed_delta_rule_reference(
             v[:, span],
             gate[:, span],
             beta[:, span],
-            initial_state=None
-            if initial_state is None
-            else initial_state[sequence : sequence + 1],
+            initial_state=None if initial_state is None else initial_state[sequence : sequence + 1],
             scale=scale,
             output_final_state=output_final_state,
         )

@@ -255,9 +255,7 @@ def compile_cursor(op):
     )
 
 
-@pytest.mark.parametrize(
-    "schedule", [StaticPersistent(), ClusterLaunchControl()], ids=["static", "clc"]
-)
+@pytest.mark.parametrize("schedule", [StaticPersistent(), ClusterLaunchControl()], ids=["static", "clc"])
 def test_returned_cursor_from_helper(requires_blackwell, schedule):
     op = ReturnedCursor(schedule)
     fn = compile_cursor(op)
@@ -279,9 +277,7 @@ def test_dropped_helper_cursor_rejected(requires_blackwell):
 
 @pytest.mark.parametrize("iket", [False, True])
 def test_cursor_return_required_independently_of_tracing(requires_blackwell, iket):
-    op = ReturnedCursor(StaticPersistent(), missing=True).with_settings(
-        trace_backend="iket" if iket else None
-    )
+    op = ReturnedCursor(StaticPersistent(), missing=True).with_settings(trace_backend="iket" if iket else None)
     with pytest.raises(Exception, match="return all warpdrive state arguments; missing work"):
         compile_cursor(op)
 

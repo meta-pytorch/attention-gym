@@ -18,7 +18,7 @@ Per chunk ``c`` of sequence ``b`` (tokens ``[c * 64, (c + 1) * 64)``, heads inde
 
 ``tinv[row, head]`` holds the tile of chunk ``c`` of sequence ``b`` at ``row = cu[b] // 64 + b +
 c``; rows between a sequence's last chunk and the next base are padding (``chunk_series_rows``).
-K rows past a chunk's sequence end load as zeros (``ragged.RaggedTma``), as from
+K rows past a chunk's sequence end load as zeros (``ragged_tma.RaggedTma``), as from
 upstream's per-sequence descriptors, and have zero beta, so the tile stores them as zero rows
 and columns.
 
@@ -80,11 +80,27 @@ from attn_gym.warpdrive import (
     role,
 )
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_strided_tensor
+from attn_gym.warpdrive.primitives.ragged_tma import (
+    RaggedTma,
+    descriptor_at,
+    make_fake_tma_slots,
+    new_tma_slots,
+    ragged_load_boxes,
+    segment_descriptors,
+    tma_slot_rows,
+)
+from attn_gym.warpdrive.primitives.tma_tiles import (
+    smem_box,
+    stage_boxes,
+    swizzled_box,
+    tma_store,
+)
 
 from .blockwise_inverse import (
     blockwise_8x8_to_16x16,
     blockwise_16x16_to_32x32,
     blockwise_32x32_to_64x64,
+    flat_smem_tile,
     invert_diagonal_8x8,
 )
 from .common import CUTE_DTYPES, IO_NAMES, TORCH_NAMES
@@ -100,20 +116,7 @@ from .ptx import (
     swizzle_xor_128b,
     tmem_load_16x256b_x8,
 )
-from .ragged import (
-    RaggedTma,
-    descriptor_at,
-    fake_tma_slots,
-    flat_smem_tile,
-    make_ragged_tmas,
-    new_tma_slots,
-    ragged_load,
-    sequence_descriptors,
-    smem_box,
-    swizzled_box,
-    tma_box_store,
-    tma_slot_rows,
-)
+from .ragged import make_ragged_tmas
 from .work_tables import check_packed_offsets, emit_chunk_rows
 
 K_STAGES = 4
@@ -207,9 +210,7 @@ class GdnTinv(WarpSpecialized):
         # sequence-offset (domain_offset) views.
         self.k = Ring(K_STAGES, Tma(k_bytes), Umma, buffer={"K": k_buf, "KB": kb_buf})
         self.acc = Ring(ACC_STAGES, Umma, Warps, consumer_sharing=rr, release_fence="tmem_load")
-        self.gate = Ring(
-            GATE_STAGES, Threads, Threads, consumer_sharing=rr, payload=(Float32, (B_T, 2, 2))
-        )
+        self.gate = Ring(GATE_STAGES, Threads, Threads, consumer_sharing=rr, payload=(Float32, (B_T, 2, 2)))
         self.tile = Ring(
             TILE_STAGES,
             Warps,
@@ -273,29 +274,28 @@ class GdnTinv(WarpSpecialized):
                 head = h0 if member == 0 else h1
                 token = params.rows[r, 2] + params.rows[r, 0] * B_T
                 valid = cutlass.min(params.rows[r, 3] - token, B_T)
-                rows = (stage + member * TILE_ELEMS * 2, token, valid, head // params.key_group)
+                key_head = head // params.key_group
                 desc = None
                 if cutlass.const_expr(cache is not None):
                     cached_end, cached_addr = cache
                     if token + valid != cached_end:
-                        (row_desc,) = sequence_descriptors(
-                            (params.k_load,), token + valid, head, B_T
-                        )
+                        (row_desc,) = segment_descriptors((params.k_load,), token + valid, head)
                         cached_end, cached_addr = token + valid, row_desc.toint()
                     cache = (cached_end, cached_addr)
                     desc = descriptor_at(cached_addr)
-                self._load_member(params, rows, h.barrier, desc)
+                # Each column box interleaves the two members' K tiles.
+                boxes = [
+                    smem_box(
+                        self.io_dtype,
+                        stage + (2 * kb + member) * TILE_ELEMS * 2,
+                        params.box_layout,
+                    )
+                    for kb in range(self.d_k // 64)
+                ]
+                ragged_load_boxes(params.k_load, boxes, (token, valid), (key_head,), h.barrier, desc)
         if cutlass.const_expr(cache is None):
             return k
         return k, cache
-
-    @cute.jit
-    def _load_member(self, params: TinvParams, rows, bar, desc=None):
-        """TMA one member's K tile, ``rows = (member smem address, token, valid, key head)``."""
-        addr, token, valid, head_k = rows
-        for kb in cutlass.range_constexpr(self.d_k // 64):
-            dst = smem_box(self.io_dtype, addr + kb * 2 * TILE_ELEMS * 2, params.box_layout)
-            ragged_load(params.k_load, dst, token, valid, head_k, kb, bar, B_T, 64, desc)
 
     @role(warps=9, regs=96)
     @cute.jit
@@ -368,9 +368,7 @@ class GdnTinv(WarpSpecialized):
                 if live:
                     for i in cutlass.range_constexpr(2):
                         gh.data[lane + 32 * i, member, 0] = g[i]
-                        gh.data[lane + 32 * i, member, 1] = (
-                            raw_b[i].to(Float32) if valid[i] else zero
-                        )
+                        gh.data[lane + 32 * i, member, 1] = raw_b[i].to(Float32) if valid[i] else zero
         return gate
 
     @role(warps=[range(4), range(4, 8)], regs=200, shared_body=True)
@@ -392,9 +390,7 @@ class GdnTinv(WarpSpecialized):
             begin, end, n_pairs = tile_block(params, unit)
             # Instance ``stage`` takes the block's pairs stage, stage + 2, ... (round robin).
             for j in cutlass.range(stage, n_pairs, 2, unroll=1):
-                acc, gate, tile = self.compute_pair(
-                    params, begin + 2 * j, end, stage, acc, gate, tile, tmem, me
-                )
+                acc, gate, tile = self.compute_pair(params, begin + 2 * j, end, stage, acc, gate, tile, tmem, me)
             work.advance()
         return acc, gate, tile, work
 
@@ -443,9 +439,7 @@ class GdnTinv(WarpSpecialized):
                 chunk_col = (lane % 4) * 2 + ((kv // 4) * 8 + kv % 2)
                 rc = row_cs[2 * u + (1 if hi_row else 0)]
                 cc = col_cs[(kv // 4) * 2 + kv % 2]
-                decay.append(
-                    cute.math.exp2(rc - cc, fastmath=True) if chunk_row >= chunk_col else mask_zero
-                )
+                decay.append(cute.math.exp2(rc - cc, fastmath=True) if chunk_row >= chunk_col else mask_zero)
         kk_beta = [cs[r, kk_idx, 1] for r in rows_u]
 
         th = tile.acquire()
@@ -507,10 +501,7 @@ class GdnTinv(WarpSpecialized):
             live = cutlass.Boolean(True) if member == 0 else have_m1
             if live:
                 base = tile0 if member == 0 else tile1
-                beta_col = [
-                    cs[(lane % 4) * 2 + ((kv // 4) * 8 + kv % 2), member, 1]
-                    for kv in range(n_vals)
-                ]
+                beta_col = [cs[(lane % 4) * 2 + ((kv // 4) * 8 + kv % 2), member, 1] for kv in range(n_vals)]
                 frags = []
                 for c in cutlass.range_constexpr(acc_frags):
                     off = store_row * B_T + swizzle_xor_128b(store_row, store_col + c * 16)
@@ -545,19 +536,14 @@ class GdnTinv(WarpSpecialized):
         r0, h0, r1, h1, have_m1 = pair_members(params, t0, end)
         with tile.consume() as th:
             th.access(read=True, by="tma")
-            stage = params.sTile.iterator.toint() + th.index * (2 * TILE_ELEMS * 2)
-            for member in cutlass.range_constexpr(2):
+            boxes = stage_boxes(params.sTile, th.index, params.box_layout)
+            for member, src in enumerate(boxes):
                 live = cutlass.Boolean(True) if member == 0 else have_m1
                 if live:
                     r = r0 if member == 0 else r1
                     head = h0 if member == 0 else h1
-                    src = smem_box(
-                        self.io_dtype, stage + member * TILE_ELEMS * 2, params.box_layout
-                    )
-                    dst = cute.local_tile(
-                        params.mTinv[None, None, head, tile_row(params, r)], (B_T, B_T), (0, 0)
-                    )
-                    tma_box_store(params.tma_tinv, src, dst)
+                    dst = cute.local_tile(params.mTinv[None, None, head, tile_row(params, r)], (B_T, B_T), (0, 0))
+                    tma_store(params.tma_tinv, src, dst)
             bulk_commit_group()
             bulk_wait_group(0, read=True)
         return tile
@@ -680,9 +666,7 @@ class GdnTinv(WarpSpecialized):
             cpasync.CopyBulkTensorTileS2GOp(), mTinv, box_layout, (B_T, B_T)
         )
         if cutlass.const_expr(emit_row_table):
-            EmitRows(checked=self.checked)(
-                cu_seqlens, Int32(k.shape[0]), rows, row_count, chunk_limits, stream
-            )
+            EmitRows(checked=self.checked)(cu_seqlens, Int32(k.shape[0]), rows, row_count, chunk_limits, stream)
         # One CTA per SM, each owning a contiguous block of the (device-counted) tiles.
         units = cutlass.max(cutlass.min(max_ctas, Int32(tinv.shape[0]) * heads), 1)
         bound = self.work.bind((units, 1, 1))
@@ -724,9 +708,7 @@ class EmitRows(WarpSpecialized):
     def emit(self, params: EmitRowsParams, me: Local):
         lane = me.tid
         check_packed_offsets(params.cu_seqlens, params.tokens, lane, me.threads)
-        emit_chunk_rows(
-            B_T, params.cu_seqlens, params.rows, params.row_count, lane, params.chunk_limits
-        )
+        emit_chunk_rows(B_T, params.cu_seqlens, params.rows, params.row_count, lane, params.chunk_limits)
 
     @cute.kernel
     def kernel(self, params: EmitRowsParams):
@@ -770,11 +752,9 @@ def compile_gdn_tinv(op: GdnTinv):
         make_fake_strided_tensor(io, (rows, heads, B_T, B_T), stride_divisibility=8),
         make_fake_strided_tensor(i32, (rows, 4), contiguous_dim=None),
         make_fake_strided_tensor(i32, (1,)),
-        make_fake_strided_tensor(i32, (cute.sym_int(),), contiguous_dim=None)
-        if op.limit_chunks
-        else None,
+        make_fake_strided_tensor(i32, (cute.sym_int(),), contiguous_dim=None) if op.limit_chunks else None,
         make_fake_strided_tensor(i32, (cute.sym_int(),)),
-        fake_tma_slots(),
+        make_fake_tma_slots(),
         Int32(1),
         name=op.get_name(),
     )

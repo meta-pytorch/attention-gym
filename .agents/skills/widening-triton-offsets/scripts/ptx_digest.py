@@ -30,11 +30,7 @@ def digests(cache_dir: Path) -> dict[str, set[str]]:
             if statement.startswith(".section") and ".debug" in statement:
                 break  # debug sections close the file and embed source paths
             directive = statement.split(maxsplit=1)[0] if statement else ""
-            if (
-                directive in (".loc", ".file")
-                or statement.startswith("//")
-                or "assertFile_" in statement
-            ):
+            if directive in (".loc", ".file") or statement.startswith("//") or "assertFile_" in statement:
                 continue  # line tables, and the source path a device assert embeds
             if "__assertfail" in statement:
                 # The source line is the third parameter stored before the call.

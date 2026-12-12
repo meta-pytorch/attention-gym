@@ -83,9 +83,7 @@ _FORWARD_CASES = (
 )
 
 
-@pytest.mark.parametrize(
-    ("lengths", "dtype", "key_heads", "gate_pattern", "state_mode"), _FORWARD_CASES
-)
+@pytest.mark.parametrize(("lengths", "dtype", "key_heads", "gate_pattern", "state_mode"), _FORWARD_CASES)
 def test_gdn_wd_forward_matches_curated_boundary_matrix(
     lengths: tuple[int, ...],
     dtype: torch.dtype,

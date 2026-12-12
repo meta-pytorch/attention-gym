@@ -138,9 +138,7 @@ _TMEM_REGS = {"32x32b": 1, "16x64b": 1, "16x128b": 2, "16x256b": 4}
 
 
 @cute.jit
-def tmem_ld(
-    shape: cutlass.Constexpr[str], num: cutlass.Constexpr[int], taddr, dtype=cutlass.Float32
-):
+def tmem_ld(shape: cutlass.Constexpr[str], num: cutlass.Constexpr[int], taddr, dtype=cutlass.Float32):
     """``tcgen05.ld.sync.aligned.{shape}.x{num}.b32`` at TMEM address ``taddr`` (lane << 16 |
     column); returns the thread's registers as ``dtype`` values. Using them needs no wait (the
     register dependency is respected), but it orders no memory: before a signal lets another
@@ -255,8 +253,7 @@ def tf32_lo(x):
     """``x - tf32(x)`` (exact in fp32) for 3xTF32 products: the tf32 mma reads only the top 19
     bits of an fp32 operand, so ``x`` itself is the high part and this the low part."""
     return inline_ptx(
-        "{ .reg .b32 xb; .reg .f32 h; mov.b32 xb, $1; and.b32 xb, xb, 0xffffe000; "
-        "mov.b32 h, xb; sub.f32 $0, $1, h; }",
+        "{ .reg .b32 xb; .reg .f32 h; mov.b32 xb, $1; and.b32 xb, xb, 0xffffe000; mov.b32 h, xb; sub.f32 $0, $1, h; }",
         write_only_types=[cutlass.Float32],
         read_only_args=[x],
     )
@@ -436,9 +433,7 @@ def st_global_v(addr, values, dtype: cutlass.Constexpr):
 @cute.jit
 def ld_shared_f32(ptr, n: cutlass.Constexpr[int]):
     """Load an fp32 vector from a CuTe shared pointer or a 32-bit SMEM byte address."""
-    addr = (
-        ptr.llvm_ptr if cutlass.const_expr(isinstance(ptr, cute.Pointer)) else cutlass.Int32(ptr)
-    )
+    addr = ptr.llvm_ptr if cutlass.const_expr(isinstance(ptr, cute.Pointer)) else cutlass.Int32(ptr)
     return list(
         inline_ptx(
             f"ld.shared.v{n}.f32 {_vector_operands(0, n)}, [${n}];",

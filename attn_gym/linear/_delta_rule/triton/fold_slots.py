@@ -70,9 +70,7 @@ def fold_slots_kernel(
         transition = tl.load(base + (V + cols[:, None]) * K + cols[None, :])  # [K, K]
         bias = tl.load(base + rows[:, None] * K + cols[None, :], mask=row_mask)
         acc = tl.dot(acc, transition, input_precision="ieee") + bias
-    tl.store(
-        states + (row * H + head) * V * K + rows[:, None] * K + cols[None, :], acc, mask=row_mask
-    )
+    tl.store(states + (row * H + head) * V * K + rows[:, None] * K + cols[None, :], acc, mask=row_mask)
 
 
 def fold_slots_fused(maps: torch.Tensor, sources: torch.Tensor) -> torch.Tensor:
@@ -135,21 +133,15 @@ def fold_slots_linked_kernel(
             slot = tl.load(sources + ptr_offset((row, step), (chain_stride, 1))).to(tl.int64)
             base = maps + ptr_offset((slot, head), (H * (V + K) * K, (V + K) * K))
             transition = tl.load(base + ptr_offset((V + cols[:, None], cols[None, :]), (K, 1)))
-            bias = tl.load(
-                base + ptr_offset((rows[:, None], cols[None, :]), (K, 1)), mask=row_mask
-            )
+            bias = tl.load(base + ptr_offset((rows[:, None], cols[None, :]), (K, 1)), mask=row_mask)
             acc = tl.dot(acc, transition, input_precision="ieee") + bias
-        output_offset = ptr_offset(
-            (row, head, rows[:, None], cols[None, :]), (H * V * K, V * K, K, 1)
-        )
+        output_offset = ptr_offset((row, head, rows[:, None], cols[None, :]), (H * V * K, V * K, K, 1))
         tl.store(states + output_offset, acc, mask=row_mask)
         row = tl.load(links + ptr_offset((row, 1), (3, 1))).to(tl.int64)
         start = end
 
 
-def fold_slots_linked(
-    maps: torch.Tensor, sources: torch.Tensor, links: torch.Tensor
-) -> torch.Tensor:
+def fold_slots_linked(maps: torch.Tensor, sources: torch.Tensor, links: torch.Tensor) -> torch.Tensor:
     """Fold nested source chains once, storing the state at each linked row.
 
     Each int32 link row is (length, next row, is_root). Roots own disjoint, acyclic

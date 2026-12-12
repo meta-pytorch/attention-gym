@@ -66,9 +66,7 @@ GRED_FLOATS = 2 * DBUF_FLOATS  # two buffers of ``multi_gemv``'s quarter partial
 
 def engine_bytes(x_width: int, reductions: int) -> int:
     """Shared bytes for the draft engine's X, RED and GRED buffers, excluding the weight ring."""
-    return 2 * TOKENS * (x_width + X_PAD) + 4 * (
-        reductions * COMPUTE_WARPS * RED_VALUES + GRED_FLOATS
-    )
+    return 2 * TOKENS * (x_width + X_PAD) + 4 * (reductions * COMPUTE_WARPS * RED_VALUES + GRED_FLOATS)
 
 
 def x_layout(width: int) -> cute.Layout:

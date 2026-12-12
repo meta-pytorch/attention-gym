@@ -51,11 +51,7 @@ def plan_from_warpdrive(kernel, *, cta: int = 0, name: str | None = None) -> Pip
         if any(p != c for p in producers for c in consumers):
             walks = ()
             if any(isinstance(ch.sharing(s), RoundRobin) for s in SIDES):
-                walks = tuple(
-                    (side, ri.name, *ch.epoch_walk(side, ri))
-                    for side in SIDES
-                    for ri, _ in ch.bound(side)
-                )
+                walks = tuple((side, ri.name, *ch.epoch_walk(side, ri)) for side in SIDES for ri, _ in ch.bound(side))
                 joined = {who for _, who, _, step in walks if step == 1}
                 producers = [p for p in producers if p in joined]
                 consumers = [c for c in consumers if c in joined]
@@ -68,9 +64,7 @@ def plan_from_warpdrive(kernel, *, cta: int = 0, name: str | None = None) -> Pip
                 if prod == cons:
                     continue
                 if _reaches(downstream, cons, prod):
-                    plan.add_dependency(
-                        Dependency(prod, cons, cname, 1, "state", f"{cname} (feedback)")
-                    )
+                    plan.add_dependency(Dependency(prod, cons, cname, 1, "state", f"{cname} (feedback)"))
                 else:
                     downstream[prod].add(cons)
                     plan.add_dependency(Dependency(prod, cons, cname, 0, "data", cname))
@@ -81,17 +75,13 @@ def plan_from_warpdrive(kernel, *, cta: int = 0, name: str | None = None) -> Pip
         for prod in producers:
             others = [c for c in consumers if c != prod]
             # Reuse waits on the join's last arrivals in data order.
-            for cons in [
-                c for c in others if not any(_reaches(downstream, c, o) for o in others if o != c)
-            ]:
+            for cons in [c for c in others if not any(_reaches(downstream, c, o) for o in others if o != c)]:
                 per_item = (uses.get((prod, cname), 1), uses.get((cons, cname), 1))
                 # A role bound to one slot of Slots reuses that slot only.
                 capacity = 1 if bound & {prod, cons} else ch.n
                 distance = 1 if 0 in per_item else max(1, capacity // max(per_item))
                 distance += cname in work_rings
-                plan.add_dependency(
-                    Dependency(cons, prod, cname, distance, "reuse", f"reuse {cname}")
-                )
+                plan.add_dependency(Dependency(cons, prod, cname, distance, "reuse", f"reuse {cname}"))
     return plan
 
 

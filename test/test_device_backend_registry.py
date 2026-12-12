@@ -138,11 +138,7 @@ def test_entry_point_loading_warns_on_broken_plugin_and_runs_on_import(monkeypat
                 FakeEP(
                     "other",
                     "other:reg",
-                    lambda: (
-                        lambda: backends.register_device_backend(
-                            "chunk_kda", "other", good_handler
-                        )
-                    ),
+                    lambda: lambda: backends.register_device_backend("chunk_kda", "other", good_handler),
                 ),
             ]
         ),

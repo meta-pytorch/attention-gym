@@ -43,9 +43,7 @@ class DraftModel(Protocol):
 
     num_drafts: int
 
-    def commit(
-        self, features: torch.Tensor, positions: torch.Tensor, last: torch.Tensor | None = None
-    ) -> None: ...
+    def commit(self, features: torch.Tensor, positions: torch.Tensor, last: torch.Tensor | None = None) -> None: ...
 
     def propose(self, anchor: torch.Tensor, pos: torch.Tensor) -> torch.Tensor: ...
 
@@ -60,14 +58,10 @@ class TargetBlock(Protocol):
 
     tokens: int
 
-    def __call__(
-        self, tokens: torch.Tensor, pos: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]: ...
+    def __call__(self, tokens: torch.Tensor, pos: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]: ...
 
 
-def prefill_blocks(
-    target: TargetBlock, drafter: DraftModel, tokens: torch.Tensor, start: int
-) -> torch.Tensor:
+def prefill_blocks(target: TargetBlock, drafter: DraftModel, tokens: torch.Tensor, start: int) -> torch.Tensor:
     """Feed int64 ``tokens`` at positions ``start ..`` through ``target`` in blocks of
     ``target.tokens``, committing each block's features to ``drafter``; returns the last
     token's fp32 ``(vocab,)`` logits (a view of the target's buffer). The last block is padded

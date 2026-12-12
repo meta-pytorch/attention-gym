@@ -90,9 +90,7 @@ def validate_paged_metadata(
         if table is None:
             continue
         if table.ndim != 2 or table.shape[0] != num_sequences:
-            raise ValueError(
-                f"{name} must have shape [{num_sequences}, max_pages], got {list(table.shape)}"
-            )
+            raise ValueError(f"{name} must have shape [{num_sequences}, max_pages], got {list(table.shape)}")
         if table.dtype is not int32:
             raise TypeError(f"{name} must be int32, got {table.dtype}")
         if table.device != device:

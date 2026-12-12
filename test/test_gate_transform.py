@@ -41,9 +41,7 @@ def make_gate_inputs(
     head_dim = HEAD_DIMS[shape] or head_dim
     trailing = (heads,) if shape == SCALAR else (heads, head_dim)
     return (
-        torch.randn(batch, tokens, *trailing, device="cuda", dtype=dtype).requires_grad_(
-            requires_grad
-        ),
+        torch.randn(batch, tokens, *trailing, device="cuda", dtype=dtype).requires_grad_(requires_grad),
         torch.randn(heads, device="cuda").requires_grad_(requires_grad),
         torch.randn(*trailing, device="cuda").requires_grad_(requires_grad),
     )
@@ -151,9 +149,7 @@ def test_fused_gate_matches_reference(shape: str, dtype: torch.dtype, fastmath: 
     lower_bound = KINDS[kind]
     expected_inputs = make_gate_inputs(shape, dtype=dtype, requires_grad=True)
     actual_inputs = clone_kda_inputs(expected_inputs)
-    expected = gate_transform(
-        *expected_inputs, kind=kind, lower_bound=lower_bound, impl="reference"
-    )
+    expected = gate_transform(*expected_inputs, kind=kind, lower_bound=lower_bound, impl="reference")
     actual = gate_transform(*actual_inputs, kind=kind, lower_bound=lower_bound, fastmath=fastmath)
     assert actual.dtype == torch.float32
     forward_tolerance = 1e-5 if fastmath else 2e-6
@@ -199,9 +195,7 @@ def test_fused_gate_matches_reference(shape: str, dtype: torch.dtype, fastmath: 
         pytest.param((-20.0, -12.0, -8.0), 20.0, id="large-amplitude-small-tail"),
     ],
 )
-def test_fused_softplus_extreme_logits(
-    shape: str, fastmath: bool, logits: tuple[float, ...], a_log: float
-):
+def test_fused_softplus_extreme_logits(shape: str, fastmath: bool, logits: tuple[float, ...], a_log: float):
     """Extreme logits match the reference, with gradients.
 
     Regressions: ``(z + |z|) / 2`` overflows for ``z > FLT_MAX / 2``; ``1 - 1/(1+e)`` cancels the
@@ -222,9 +216,7 @@ def test_fused_softplus_extreme_logits(
     expected_gradients = torch.autograd.grad(expected, (raw_gate, A_log, dt_bias), cotangent)
     actual_gradients = torch.autograd.grad(actual, (raw_gate, A_log, dt_bias), cotangent)
     assert (expected_gradients[0][:, 1::3] != 0).all()
-    for actual_gradient, expected_gradient in zip(
-        actual_gradients, expected_gradients, strict=True
-    ):
+    for actual_gradient, expected_gradient in zip(actual_gradients, expected_gradients, strict=True):
         torch.testing.assert_close(actual_gradient, expected_gradient, rtol=1e-4, atol=1e-6)
 
 
@@ -243,13 +235,9 @@ def test_fused_bounded_keeps_saturated_gradients(shape: str, fastmath: bool):
         dt_bias.zero_()
         A_log.zero_()
     lower_bound = -5.0
-    actual = gate_transform(
-        raw_gate, A_log, dt_bias, kind="bounded", lower_bound=lower_bound, fastmath=fastmath
-    )
+    actual = gate_transform(raw_gate, A_log, dt_bias, kind="bounded", lower_bound=lower_bound, fastmath=fastmath)
     logits = raw_gate.detach().double()
-    torch.testing.assert_close(
-        actual.double(), lower_bound * torch.sigmoid(logits), rtol=1e-6, atol=1e-6
-    )
+    torch.testing.assert_close(actual.double(), lower_bound * torch.sigmoid(logits), rtol=1e-6, atol=1e-6)
     decay = torch.exp(-logits.abs())
     exact_d_raw = lower_bound * decay / (1 + decay) ** 2
     exact_d_A_log = (exact_d_raw * logits).sum((0, 1, 3)[: logits.ndim - 1])
@@ -289,9 +277,7 @@ def test_fused_gate_gradients_stay_finite_at_extreme_amplitudes(
     cotangent = torch.ones_like(expected)
     expected_gradients = torch.autograd.grad(expected, inputs, cotangent)
     actual_gradients = torch.autograd.grad(actual, inputs, cotangent)
-    for actual_gradient, expected_gradient in zip(
-        actual_gradients, expected_gradients, strict=True
-    ):
+    for actual_gradient, expected_gradient in zip(actual_gradients, expected_gradients, strict=True):
         assert torch.isfinite(expected_gradient).all()
         torch.testing.assert_close(actual_gradient, expected_gradient, rtol=1e-4, atol=0)
 
@@ -336,9 +322,7 @@ def test_fused_gate_gradients_survive_extreme_cotangents(
         d_a_log = -amplitude * F.softplus(z) * cotangent
     for actual_gradient, expected in zip(actual_gradients, (d_raw, d_a_log, d_raw), strict=True):
         assert 0 < expected.abs() < torch.finfo(torch.float32).max
-        torch.testing.assert_close(
-            actual_gradient.double().reshape(()).cpu(), expected, rtol=1e-4, atol=0
-        )
+        torch.testing.assert_close(actual_gradient.double().reshape(()).cpu(), expected, rtol=1e-4, atol=0)
 
 
 @pytest.mark.parametrize(
@@ -351,9 +335,7 @@ def test_fused_gate_gradients_survive_extreme_cotangents(
 )
 def test_fused_softplus_boundary_shapes(batch: int, tokens: int, heads: int):
     """Per-channel D=128 softplus gates match the reference on grid and tile boundaries."""
-    inputs = make_gate_inputs(
-        VECTOR128, batch=batch, tokens=tokens, heads=heads, requires_grad=True
-    )
+    inputs = make_gate_inputs(VECTOR128, batch=batch, tokens=tokens, heads=heads, requires_grad=True)
     actual_inputs = clone_kda_inputs(inputs)
     expected = gate_transform(*inputs, kind="softplus", impl="reference")
     actual = gate_transform(*actual_inputs, kind="softplus")
@@ -361,13 +343,9 @@ def test_fused_softplus_boundary_shapes(batch: int, tokens: int, heads: int):
     cotangent = torch.randn_like(expected)
     expected_gradients = torch.autograd.grad(expected, inputs, cotangent)
     actual_gradients = torch.autograd.grad(actual, actual_inputs, cotangent)
-    for actual_gradient, expected_gradient in zip(
-        actual_gradients, expected_gradients, strict=True
-    ):
+    for actual_gradient, expected_gradient in zip(actual_gradients, expected_gradients, strict=True):
         # d_raw_gate rounds to bf16 (one ulp at |g|~4 is 0.03); parameter gradients are FP32.
-        torch.testing.assert_close(
-            actual_gradient.float(), expected_gradient.float(), rtol=1e-2, atol=1e-2
-        )
+        torch.testing.assert_close(actual_gradient.float(), expected_gradient.float(), rtol=1e-2, atol=1e-2)
 
 
 @pytest.mark.parametrize("kind", sorted(KINDS))
@@ -391,12 +369,8 @@ def test_fused_gate_supports_strided_inputs(shape: str, kind: str):
     expected_gradients = torch.autograd.grad(expected, views, cotangent)
     actual_gradients = torch.autograd.grad(actual, views, cotangent)
     assert actual_gradients[0].is_contiguous()
-    for actual_gradient, expected_gradient in zip(
-        actual_gradients, expected_gradients, strict=True
-    ):
-        torch.testing.assert_close(
-            actual_gradient.float(), expected_gradient.float(), rtol=3e-3, atol=8e-3
-        )
+    for actual_gradient, expected_gradient in zip(actual_gradients, expected_gradients, strict=True):
+        torch.testing.assert_close(actual_gradient.float(), expected_gradient.float(), rtol=3e-3, atol=8e-3)
 
 
 @pytest.mark.parametrize("shape", FUSED_SHAPES)
@@ -407,9 +381,7 @@ def test_operator_registration(shape: str):
     d_gate = torch.randn(raw_gate.shape, device="cuda")
     kinds = [("softplus", 0.0), ("bounded", -5.0)]
     if dt_bias.ndim == 2:
-        dt_bias = (
-            dt_bias.t().contiguous().t()
-        )  # Dense but permuted: the fake must still be compact.
+        dt_bias = dt_bias.t().contiguous().t()  # Dense but permuted: the fake must still be compact.
     for kind, lower_bound in kinds:
         torch.library.opcheck(
             _gate_transform_fwd_op,
@@ -432,24 +404,16 @@ def test_fused_gate_fullgraph_dynamic_tokens(shape: str, kind: str):
     with torch._dynamo.config.patch(error_on_recompile=True):
         compiled = torch.compile(gate_transform, fullgraph=True, dynamic=True)
         for batch, tokens in ((2, 65), (3, 97)):
-            expected_inputs = make_gate_inputs(
-                shape, batch=batch, tokens=tokens, requires_grad=True, seed=tokens
-            )
+            expected_inputs = make_gate_inputs(shape, batch=batch, tokens=tokens, requires_grad=True, seed=tokens)
             actual_inputs = clone_kda_inputs(expected_inputs)
-            expected = gate_transform(
-                *expected_inputs, kind=kind, lower_bound=lower_bound, impl="reference"
-            )
+            expected = gate_transform(*expected_inputs, kind=kind, lower_bound=lower_bound, impl="reference")
             actual = compiled(*actual_inputs, kind=kind, lower_bound=lower_bound)
             torch.testing.assert_close(actual, expected, rtol=2e-6, atol=2e-6)
             cotangent = torch.randn_like(expected)
             expected_gradients = torch.autograd.grad(expected, expected_inputs, cotangent)
             actual_gradients = torch.autograd.grad(actual, actual_inputs, cotangent)
-            for actual_gradient, expected_gradient in zip(
-                actual_gradients, expected_gradients, strict=True
-            ):
-                torch.testing.assert_close(
-                    actual_gradient.float(), expected_gradient.float(), rtol=3e-3, atol=8e-3
-                )
+            for actual_gradient, expected_gradient in zip(actual_gradients, expected_gradients, strict=True):
+                torch.testing.assert_close(actual_gradient.float(), expected_gradient.float(), rtol=3e-3, atol=8e-3)
 
 
 def test_bound_gate_is_bounded_gate_transform():
@@ -467,9 +431,7 @@ def test_bound_gate_is_bounded_gate_transform():
 
 def test_chunk_gdn_accepts_fused_softplus_gate():
     """A fused gate feeds ``chunk_gdn`` identically to the hand-built eager gate, both ways."""
-    q, k, v, _, beta, initial_state, _ = make_gdn_test_inputs(
-        96, batch=2, value_heads=4, dtype=torch.bfloat16
-    )
+    q, k, v, _, beta, initial_state, _ = make_gdn_test_inputs(96, batch=2, value_heads=4, dtype=torch.bfloat16)
     raw_gate, A_log, dt_bias = make_gate_inputs(
         SCALAR, dtype=torch.bfloat16, batch=2, tokens=96, heads=4, requires_grad=True
     )
@@ -484,12 +446,8 @@ def test_chunk_gdn_accepts_fused_softplus_gate():
     cotangent = torch.randn_like(expected)
     expected_gradients = torch.autograd.grad(expected, eager_leaves, cotangent)
     actual_gradients = torch.autograd.grad(actual, (raw_gate, A_log, dt_bias), cotangent)
-    for actual_gradient, expected_gradient in zip(
-        actual_gradients, expected_gradients, strict=True
-    ):
-        torch.testing.assert_close(
-            actual_gradient.float(), expected_gradient.float(), rtol=2e-3, atol=2e-3
-        )
+    for actual_gradient, expected_gradient in zip(actual_gradients, expected_gradients, strict=True):
+        torch.testing.assert_close(actual_gradient.float(), expected_gradient.float(), rtol=2e-3, atol=2e-3)
 
 
 def test_triton_bounded_gate_reuses_kernels_across_bounds_and_lengths(triton_compiles):

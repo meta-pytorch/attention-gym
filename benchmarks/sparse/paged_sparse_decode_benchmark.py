@@ -59,9 +59,7 @@ def load_vllm_qsa(root: str) -> Callable[..., torch.Tensor]:
         module.__dict__.update(attributes)
         sys.modules[name] = module
     try:
-        spec = importlib.util.spec_from_file_location(
-            "vllm_qsa_ops", f"{root}/vllm/models/qwen4_exp/nvidia/ops/qsa.py"
-        )
+        spec = importlib.util.spec_from_file_location("vllm_qsa_ops", f"{root}/vllm/models/qwen4_exp/nvidia/ops/qsa.py")
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
     finally:
@@ -216,12 +214,7 @@ def logical_bytes(inputs: dict) -> int:
     block = inputs["index_block_size"]
     selected = int(inputs["topk_length"].sum())
     keys = selected * block + int(((positions + 1) % block).sum())
-    kv_bytes = (
-        keys
-        * kv.key_cache.shape[2]
-        * (kv.key_cache.shape[-1] + kv.value_cache.shape[-1])
-        * query.element_size()
-    )
+    kv_bytes = keys * kv.key_cache.shape[2] * (kv.key_cache.shape[-1] + kv.value_cache.shape[-1]) * query.element_size()
     return kv_bytes + 2 * query.numel() * query.element_size() + selected * 4
 
 
@@ -246,9 +239,7 @@ def main() -> None:
     parser.add_argument("--rounds", type=int, default=9)
     parser.add_argument("--cold", action="store_true", help="Cold K/V, warm routing metadata")
     parser.add_argument("--peak-bandwidth-tbps", type=float, help="Advertised HBM bandwidth")
-    parser.add_argument(
-        "--measured-bandwidth-tbps", type=float, help="Measured HBM read bandwidth"
-    )
+    parser.add_argument("--measured-bandwidth-tbps", type=float, help="Measured HBM read bandwidth")
     parser.add_argument("--json", type=Path, help="Write timings, rooflines, and run metadata")
     args = parser.parse_args()
     for name in ("replays", "rounds", "peak_bandwidth_tbps", "measured_bandwidth_tbps"):

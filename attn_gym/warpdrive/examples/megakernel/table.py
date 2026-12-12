@@ -35,7 +35,5 @@ def layout_static(lists: list[list[list[int]]], words: int) -> list[list[int]]:
     slots = max(1, max(len(rows) for rows in lists))
     padding = [-1] * (words - 1)
     return [
-        lists[cta][slot] if slot < len(lists[cta]) else padding
-        for slot in range(slots)
-        for cta in range(len(lists))
+        lists[cta][slot] if slot < len(lists[cta]) else padding for slot in range(slots) for cta in range(len(lists))
     ]

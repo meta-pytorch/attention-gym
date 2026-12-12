@@ -50,9 +50,7 @@ def safe_backend(backend_name=None):
                 print(f"[SKIP] OOM for {backend_name or func.__name__} with shape {config.shape}")
                 cleanup_memory()
             except Exception as e:  # noqa: BLE001
-                print(
-                    f"[SKIP] Error for {backend_name or func.__name__} with shape {config.shape}: {e}"
-                )
+                print(f"[SKIP] Error for {backend_name or func.__name__} with shape {config.shape}: {e}")
 
             return ExperimentResults(
                 fwd_time=float("nan"),
@@ -157,18 +155,12 @@ def generate_inputs(
     assert q_heads % kv_heads == 0
 
     make_q = partial(torch.rand, q_shape, device=device, dtype=dtype, requires_grad=requires_grad)
-    make_kv = partial(
-        torch.rand, kv_shape, device=device, dtype=dtype, requires_grad=requires_grad
-    )
+    make_kv = partial(torch.rand, kv_shape, device=device, dtype=dtype, requires_grad=requires_grad)
 
     if nested_tensors:
         query = make_q().view(1, q_sequence_length * batch_size, q_heads, head_dim).transpose(1, 2)
-        key = (
-            make_kv().view(1, batch_size * kv_sequence_length, kv_heads, head_dim).transpose(1, 2)
-        )
-        value = (
-            make_kv().view(1, batch_size * kv_sequence_length, kv_heads, head_dim).transpose(1, 2)
-        )
+        key = make_kv().view(1, batch_size * kv_sequence_length, kv_heads, head_dim).transpose(1, 2)
+        value = make_kv().view(1, batch_size * kv_sequence_length, kv_heads, head_dim).transpose(1, 2)
     else:
         query = make_q().view(batch_size, q_sequence_length, q_heads, head_dim).transpose(1, 2)
         key = make_kv().view(batch_size, kv_sequence_length, kv_heads, head_dim).transpose(1, 2)
@@ -199,21 +191,12 @@ def generate_jagged_inputs(
     flatten_k = key.transpose(1, 2).flatten(start_dim=0, end_dim=1)
     flatten_v = value.transpose(1, 2).flatten(start_dim=0, end_dim=1)
 
-    q_list = [
-        flatten_q[offsets[i] : offsets[i + 1]].clone().detach().to(query.dtype)
-        for i in range(len(offsets) - 1)
-    ]
+    q_list = [flatten_q[offsets[i] : offsets[i + 1]].clone().detach().to(query.dtype) for i in range(len(offsets) - 1)]
     q = torch.nested.as_nested_tensor(q_list, device=query.device)
 
-    k_list = [
-        flatten_k[offsets[i] : offsets[i + 1]].clone().detach().to(key.dtype)
-        for i in range(len(offsets) - 1)
-    ]
+    k_list = [flatten_k[offsets[i] : offsets[i + 1]].clone().detach().to(key.dtype) for i in range(len(offsets) - 1)]
     k = torch.nested.as_nested_tensor(k_list, device=key.device)
-    v_list = [
-        flatten_v[offsets[i] : offsets[i + 1]].clone().detach().to(value.dtype)
-        for i in range(len(offsets) - 1)
-    ]
+    v_list = [flatten_v[offsets[i] : offsets[i + 1]].clone().detach().to(value.dtype) for i in range(len(offsets) - 1)]
     v = torch.nested.as_nested_tensor(v_list, device=value.device)
 
     return q, k, v
@@ -248,14 +231,10 @@ def run_single_backend_sdpa(
 ) -> ExperimentResults:
     backend_context = get_backend_context(backend)
     with backend_context:
-        eager_sdpa = generate_eager_sdpa(
-            config.attn_type, config.shape, config.dtype, block_mask, score_mod
-        )
+        eager_sdpa = generate_eager_sdpa(config.attn_type, config.shape, config.dtype, block_mask, score_mod)
 
         if config.attn_type == "document_mask":
-            q_eager, k_eager, v_eager = generate_jagged_inputs(
-                config.shape, query, key, value, mask_kwargs["offsets"]
-            )
+            q_eager, k_eager, v_eager = generate_jagged_inputs(config.shape, query, key, value, mask_kwargs["offsets"])
             q_eager = q_eager.transpose(1, 2).requires_grad_(query.requires_grad)
             k_eager = k_eager.transpose(1, 2).requires_grad_(key.requires_grad)
             v_eager = v_eager.transpose(1, 2).requires_grad_(value.requires_grad)
@@ -267,9 +246,7 @@ def run_single_backend_sdpa(
                 fwd_time=float("nan"),
                 bwd_time=float("nan") if config.calculate_bwd_time else None,
             )
-        forward_eager_time = benchmark_torch_function_in_microseconds(
-            eager_sdpa, q_eager, k_eager, v_eager
-        )
+        forward_eager_time = benchmark_torch_function_in_microseconds(eager_sdpa, q_eager, k_eager, v_eager)
         bwd_time = None if not config.calculate_bwd_time else float("nan")
         if config.calculate_bwd_time:
             out_eager = eager_sdpa(q_eager, k_eager, v_eager)
@@ -304,9 +281,7 @@ def run_single_backend_FA(
     assert backend in ["fav2", "fav3", "fakv"]
     # Generate callable for specific backend.
     if backend in ["fav2", "fav3"]:
-        FA = generate_FA_callable(
-            config.attn_type, config.shape, config.dtype, backend, **mask_kwargs
-        )
+        FA = generate_FA_callable(config.attn_type, config.shape, config.dtype, backend, **mask_kwargs)
     elif backend == "fakv":
         FA = generate_FD_callable(config.attn_type, config.shape, config.dtype)
 
@@ -328,16 +303,12 @@ def run_single_backend_FA(
     if config.calculate_bwd_time:
         out_FA = FA(q=q_FA, k=k_FA, v=v_FA)
         d_out = torch.randn_like(out_FA)
-        backward_FA_time = benchmark_torch_function_in_microseconds(
-            out_FA.backward, d_out, retain_graph=True
-        )
+        backward_FA_time = benchmark_torch_function_in_microseconds(out_FA.backward, d_out, retain_graph=True)
 
     result = ExperimentResults(
         fwd_time=forward_FA_time,
         bwd_time=backward_FA_time if config.calculate_bwd_time else None,
-        sparsity=0.5
-        if config.attn_type in ("causal", "document_mask", "alibi", "softcap")
-        else 0.0,
+        sparsity=0.5 if config.attn_type in ("causal", "document_mask", "alibi", "softcap") else 0.0,
     )
     return add_metrics_to_result(config, result)
 
@@ -365,9 +336,7 @@ def run_single_experiment(
         nested_tensors=config.attn_type == "document_mask",
     )
     score_mod = generate_score_mod(config.attn_type, config.shape)
-    block_mask, mask_kwargs = generate_block_mask(
-        config.attn_type, config.shape, block_q, block_kv
-    )
+    block_mask, mask_kwargs = generate_block_mask(config.attn_type, config.shape, block_q, block_kv)
     kernel_options = get_kernel_options(config.attn_type, config.shape)
 
     # Merge in overrides: supports either a flat dict (applies to all)
@@ -387,12 +356,8 @@ def run_single_experiment(
             "softcap",
             "global",
         }
-        if isinstance(kernel_options_override, dict) and any(
-            k in attn_keys for k in kernel_options_override
-        ):
-            selected_override = kernel_options_override.get(
-                config.attn_type, kernel_options_override.get("global")
-            )
+        if isinstance(kernel_options_override, dict) and any(k in attn_keys for k in kernel_options_override):
+            selected_override = kernel_options_override.get(config.attn_type, kernel_options_override.get("global"))
         if selected_override is not None:
             if kernel_options is None:
                 kernel_options = dict(selected_override)
@@ -402,9 +367,7 @@ def run_single_experiment(
                 kernel_options = merged
 
     if max_autotune:
-        compiled_sdpa = torch.compile(
-            flex_attention, dynamic=dynamic, mode="max-autotune-no-cudagraphs"
-        )
+        compiled_sdpa = torch.compile(flex_attention, dynamic=dynamic, mode="max-autotune-no-cudagraphs")
     else:
         compiled_sdpa = torch.compile(flex_attention, dynamic=dynamic)
 
@@ -466,9 +429,7 @@ def run_single_experiment(
                 out_compile.backward, d_out, retain_graph=True
             )
         except Exception as e:  # noqa: BLE001
-            print(
-                f"[SKIP] Backward pass failed for {config.attn_type} with shape {config.shape}: {e}"
-            )
+            print(f"[SKIP] Backward pass failed for {config.attn_type} with shape {config.shape}: {e}")
             cleanup_memory()
             backward_compile_time = float("nan")
     sparsity = block_mask.sparsity() / 100.0 if block_mask is not None else 0.0
@@ -484,9 +445,7 @@ def run_single_experiment(
     return results
 
 
-def calculate_speedup(
-    results: ExperimentResults, baseline_results: ExperimentResults, type: SpeedupType
-) -> float:
+def calculate_speedup(results: ExperimentResults, baseline_results: ExperimentResults, type: SpeedupType) -> float:
     if type == "fwd":
         return baseline_results.fwd_time / results.fwd_time
     elif type == "bwd":
@@ -497,9 +456,7 @@ def calculate_speedup(
         raise ValueError(f"Invalid type {type}")
 
 
-def calculate_bandwidth(
-    config: ExperimentConfig, results: ExperimentResults, type: SpeedupType
-) -> float:
+def calculate_bandwidth(config: ExperimentConfig, results: ExperimentResults, type: SpeedupType) -> float:
     B, Hq, M, Hkv, N, D = config.shape
     sparsity = (results.sparsity if results.sparsity is not None else 0.0) if M == 1 else 0.0
     bytes_per_element = torch.finfo(config.dtype).bits / 8
@@ -564,9 +521,7 @@ def calculate_bandwidth(
         raise ValueError(f"Invalid type {type}")
 
 
-def calculate_tflops(
-    config: ExperimentConfig, results: ExperimentResults, type: SpeedupType
-) -> float:
+def calculate_tflops(config: ExperimentConfig, results: ExperimentResults, type: SpeedupType) -> float:
     (B, Hq, M, _Hkv, N, D) = config.shape
     sparsity = results.sparsity if results.sparsity is not None else 0.0
 
@@ -587,9 +542,7 @@ def calculate_tflops(
         raise ValueError(f"Invalid type {type}")
 
 
-def add_metrics_to_result(
-    config: ExperimentConfig, results: ExperimentResults
-) -> ExperimentResults:
+def add_metrics_to_result(config: ExperimentConfig, results: ExperimentResults) -> ExperimentResults:
     """Calculate TFLOPs and bandwidth for an ExperimentResults and return updated copy."""
     import math
 
@@ -621,13 +574,9 @@ def add_metrics_to_result(
     )
 
 
-def get_average_speedups(
-    results: list[Experiment], type: SpeedupType, backend: Backend
-) -> list[dict]:
+def get_average_speedups(results: list[Experiment], type: SpeedupType, backend: Backend) -> list[dict]:
     # Calculate speedups
-    speedups = [
-        calculate_speedup(r.results["flex_attn"], r.results[backend], type) for r in results
-    ]
+    speedups = [calculate_speedup(r.results["flex_attn"], r.results[backend], type) for r in results]
 
     speedups_tensor = torch.tensor(speedups, dtype=torch.float64)
     nan_mask = torch.isnan(speedups_tensor)
@@ -654,9 +603,7 @@ def get_average_speedups(
     return table_data
 
 
-def print_results(
-    results: list[Experiment], save_path: str | None = None, show_speedups: bool = False
-):
+def print_results(results: list[Experiment], save_path: str | None = None, show_speedups: bool = False):
     table_data = defaultdict(list)
 
     # Add basic config columns first
@@ -692,17 +639,13 @@ def print_results(
     # Calculate speedups (optional)
     if show_speedups:
         for backend in results[0].config.backends:
-            fwd_speedups = [
-                calculate_speedup(r.results["flex_attn"], r.results[backend], type="fwd")
-                for r in results
-            ]
+            fwd_speedups = [calculate_speedup(r.results["flex_attn"], r.results[backend], type="fwd") for r in results]
             table_data[f"{backend}_fwd_speedup"] = fwd_speedups
 
         if results[0].config.calculate_bwd_time:
             for backend in results[0].config.backends:
                 bwd_speedups = [
-                    calculate_speedup(r.results["flex_attn"], r.results[backend], type="bwd")
-                    for r in results
+                    calculate_speedup(r.results["flex_attn"], r.results[backend], type="bwd") for r in results
                 ]
                 table_data[f"{backend}_bwd_speedup"] = bwd_speedups
 
@@ -713,9 +656,7 @@ def print_results(
         for backend in results[0].config.backends:
             if (
                 f"fwd_{backend}_speedup" in table_data
-                and not torch.isnan(torch.tensor(table_data[f"fwd_{backend}_speedup"]))
-                .all()
-                .item()
+                and not torch.isnan(torch.tensor(table_data[f"fwd_{backend}_speedup"])).all().item()
             ):
                 print("\n")
                 print(f"FWD Speedups vs. {backend}".center(125, "="))
@@ -728,9 +669,7 @@ def print_results(
                     print(f"BWD Speedups vs. {backend}".center(125, "="))
                     print("\n")
                     average_data = get_average_speedups(results, type="bwd", backend=backend)
-                    print(
-                        tabulate(average_data, headers="keys", tablefmt="github", floatfmt=".3f")
-                    )
+                    print(tabulate(average_data, headers="keys", tablefmt="github", floatfmt=".3f"))
 
     if save_path is not None:
         with open(save_path, "w", newline="") as csvfile:
@@ -747,9 +686,7 @@ softcap_value = 50
 dropout_p = 0.0
 
 
-def generate_score_mod(
-    attn_type: AttentionType, shape: tuple[int, int, int, int, int, int]
-) -> Callable | None:
+def generate_score_mod(attn_type: AttentionType, shape: tuple[int, int, int, int, int, int]) -> Callable | None:
     _B, Hq, M, _Hkv, N, _D = shape
     is_decoding = M == 1
     from attn_gym.mods import generate_alibi_bias, generate_tanh_softcap
@@ -877,9 +814,7 @@ def generate_block_mask(
     return block_mask, mask_mod_kwargs
 
 
-def get_kernel_options(
-    attn_type: AttentionType, shape: tuple[int, int, int, int, int, int]
-) -> dict | None:
+def get_kernel_options(attn_type: AttentionType, shape: tuple[int, int, int, int, int, int]) -> dict | None:
     B, _Hq, M, Hkv, N, D = shape
     is_decoding = M == 1
     kernel_opt_training_dict = {
@@ -926,9 +861,7 @@ def get_kernel_options(
         "softcap": {"SPLIT_KV": get_default_split_k(B, Hkv, N) * 2},
     }
 
-    return (
-        kernel_opt_decoding_dict[attn_type] if is_decoding else kernel_opt_training_dict[attn_type]
-    )
+    return kernel_opt_decoding_dict[attn_type] if is_decoding else kernel_opt_training_dict[attn_type]
 
 
 # Setup Backend
@@ -957,9 +890,7 @@ def get_backend_context(backend: Backend):
     }
 
     if backend not in backends:
-        raise ValueError(
-            f"Unknown backend: {backend}. Valid options are: {', '.join(backends.keys())}"
-        )
+        raise ValueError(f"Unknown backend: {backend}. Valid options are: {', '.join(backends.keys())}")
 
     return backends[backend]
 
@@ -992,9 +923,7 @@ def generate_FA_callable(
                     flash_attn_varlen_func,
                 )
             except ImportError:
-                print(
-                    "Flash attention 3 is not installed. Please install it to run fav3 backend. "
-                )
+                print("Flash attention 3 is not installed. Please install it to run fav3 backend. ")
                 raise
     else:
         print("Unknown backend " + backend)
@@ -1026,9 +955,7 @@ def generate_FA_callable(
         "rel": None,
         "head_bias": None,
         "alibi": partial(flash_attn_func, causal=True, **FA_kwargs),
-        "sliding_window": partial(
-            flash_attn_func, window_size=(sliding_window_size, 0), causal=True
-        ),
+        "sliding_window": partial(flash_attn_func, window_size=(sliding_window_size, 0), causal=True),
         "document_mask": partial(flash_attn_varlen_func, causal=True, **FA_kwargs),
         "prefix_lm": None,
         "softcap": partial(flash_attn_func, softcap=softcap_value, causal=True),
@@ -1128,9 +1055,7 @@ def generate_eager_sdpa(
         attn_mask = (2 * h[None, :, None, None]).broadcast_to(1, Hq, M, N).to(dtype)
     elif attn_type == "alibi":
         assert block_mask is not None and score_mod is not None
-        attn_mask = generate_attn_mask_linear_score_mod(
-            (1, Hq, M, N), block_mask, score_mod, dtype
-        )
+        attn_mask = generate_attn_mask_linear_score_mod((1, Hq, M, N), block_mask, score_mod, dtype)
     else:
         attn_mask = None
 
@@ -1138,30 +1063,20 @@ def generate_eager_sdpa(
         "noop": partial(F.scaled_dot_product_attention, is_causal=False, enable_gqa=(Hq != Hkv)),
         "causal": partial(F.scaled_dot_product_attention, is_causal=True, enable_gqa=(Hq != Hkv)),
         "rel": partial(F.scaled_dot_product_attention, is_causal=False, enable_gqa=(Hq != Hkv)),
-        "head_bias": partial(
-            F.scaled_dot_product_attention, is_causal=False, enable_gqa=(Hq != Hkv)
-        ),
+        "head_bias": partial(F.scaled_dot_product_attention, is_causal=False, enable_gqa=(Hq != Hkv)),
         "alibi": partial(F.scaled_dot_product_attention, is_causal=False, enable_gqa=(Hq != Hkv)),
-        "sliding_window": partial(
-            F.scaled_dot_product_attention, is_causal=False, enable_gqa=(Hq != Hkv)
-        ),
-        "document_mask": partial(
-            F.scaled_dot_product_attention, is_causal=True, enable_gqa=(Hq != Hkv)
-        )
+        "sliding_window": partial(F.scaled_dot_product_attention, is_causal=False, enable_gqa=(Hq != Hkv)),
+        "document_mask": partial(F.scaled_dot_product_attention, is_causal=True, enable_gqa=(Hq != Hkv))
         if Hq == Hkv
         else None,
-        "prefix_lm": partial(
-            F.scaled_dot_product_attention, is_causal=False, enable_gqa=(Hq != Hkv)
-        ),
+        "prefix_lm": partial(F.scaled_dot_product_attention, is_causal=False, enable_gqa=(Hq != Hkv)),
         "softcap": None,
     }
 
     if is_decoding and attn_type == "causal":
         assert block_mask is not None
         attn_mask = create_mask(block_mask.mask_mod, 1, 1, M, N, device="cuda")
-        sdpa_dict["causal"] = partial(
-            F.scaled_dot_product_attention, is_causal=False, enable_gqa=(Hq != Hkv)
-        )
+        sdpa_dict["causal"] = partial(F.scaled_dot_product_attention, is_causal=False, enable_gqa=(Hq != Hkv))
 
     return partial(sdpa_dict[attn_type], attn_mask=attn_mask) if sdpa_dict[attn_type] else None
 

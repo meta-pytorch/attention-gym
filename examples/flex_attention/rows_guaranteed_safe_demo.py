@@ -107,9 +107,7 @@ def main():
         not_first_kv_block = kv_idx >= BLOCK_SIZE
         return torch.where(first_row & ~not_first_kv_block, False, True)
 
-    dense_mask = fa.create_mask(
-        subtle_mask_mod, B=1, H=1, Q_LEN=Q_LEN, KV_LEN=KV_LEN, device=device
-    )
+    dense_mask = fa.create_mask(subtle_mask_mod, B=1, H=1, Q_LEN=Q_LEN, KV_LEN=KV_LEN, device=device)
     describe_mask(dense_mask, label="Runtime mask")
 
     block_mask = fa.create_block_mask(
@@ -124,9 +122,7 @@ def main():
     describe_mask(block_mask, label="BlockMask metadata")
 
     print("WARNING: metadata marks block 0 as safe, but active mask zeroes it out for q=0.")
-    print(
-        "         Compile path assumes safety and will NaN; eager path materializes full rows.\n"
-    )
+    print("         Compile path assumes safety and will NaN; eager path materializes full rows.\n")
 
     out_safe = run_compiled_flag(device, dtype, block_mask, rows_safe=False)
     out_fast_compiled = run_compiled_flag(device, dtype, block_mask, rows_safe=True)

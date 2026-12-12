@@ -63,6 +63,7 @@ from attn_gym.warpdrive.cache import (
     jit_cache,
     make_fake_strided_tensor,
 )
+from attn_gym.warpdrive.primitives.tma_tiles import tma_partition_tiles
 
 from .cute_kernel_base import IndexerScoreKernelBase
 
@@ -164,9 +165,7 @@ class PagedWarpdriveScore(IndexerScoreKernelBase):
             Umma,
             buffer=k_buffer,
         )
-        self.q = Ring(
-            self.q_stages, Tma(_HEAD_TILE * head_dim * operand_bytes), Umma, buffer=q_buffer
-        )
+        self.q = Ring(self.q_stages, Tma(_HEAD_TILE * head_dim * operand_bytes), Umma, buffer=q_buffer)
         # tcgen05.wait::ld before each release, so MMA cannot overwrite a stage still being read.
         self.acc = Ring(self.acc_stages, Umma, Threads, release_fence="tmem_load")
         self.tmem_plan = TmemPlan().region("acc", _HEAD_TILE, self.acc_stages)
@@ -177,9 +176,7 @@ class PagedWarpdriveScore(IndexerScoreKernelBase):
         address, alignment and the per-CTA reservation, is the binding limit."""
         properties = get_device_properties(device)
         operand_bytes = self.dtype.width // 8
-        cta_bytes = (
-            self.k_stages * _TILE_CANDIDATES + _HEAD_TILE
-        ) * self.head_dim * operand_bytes + 2048
+        cta_bytes = (self.k_stages * _TILE_CANDIDATES + _HEAD_TILE) * self.head_dim * operand_bytes + 2048
         per_sm = max(1, properties.shared_memory_per_multiprocessor // cta_bytes)
         return properties.multi_processor_count * per_sm
 
@@ -287,28 +284,14 @@ class PagedWarpdriveScore(IndexerScoreKernelBase):
         lane = cute.arch.lane_idx()
         tiles_per_batch = 32 // self.pages_per_tile
         mma_zero = params.tiled_mma.get_slice(0)
-        tKsK, tKgK = cpasync.tma_partition(
-            params.tma_k,
-            0,
-            cute.make_layout(1),
-            cute.group_modes(params.sK_pages, 0, 2),
-            cute.group_modes(params.k, 0, 2),
-        )
+        tKsK, tKgK = tma_partition_tiles(params.tma_k, params.sK_pages, params.k, 2)
         k = k.views(K=StageView(tKsK, axis=2))
         while work.valid:
             share = self.row_work(params, work.item, lane)
             # A CTA without tiles loads no Q: no MMA consumes it.
             if share.tiles > 0:
-                gQ = cute.local_tile(
-                    params.q[None, None, share.row], self.mma_tile, (0, 0, 0), proj=(None, 1, 1)
-                )
-                tQsQ, tQgQ = cpasync.tma_partition(
-                    params.tma_q,
-                    0,
-                    cute.make_layout(1),
-                    cute.group_modes(params.sQ, 0, 3),
-                    cute.group_modes(mma_zero.partition_B(gQ), 0, 3),
-                )
+                gQ = cute.local_tile(params.q[None, None, share.row], self.mma_tile, (0, 0, 0), proj=(None, 1, 1))
+                tQsQ, tQgQ = tma_partition_tiles(params.tma_q, params.sQ, mma_zero.partition_B(gQ))
                 q = q.views(Q=StageView(tQsQ, axis=1))
                 with q.produce() as h:
                     cute.copy(params.tma_q, tQgQ, h.view("Q"), tma_bar_ptr=h.barrier)
@@ -319,9 +302,7 @@ class PagedWarpdriveScore(IndexerScoreKernelBase):
                         page = self.batch_pages(params, share, i, lane, page)
                     with k.produce() as h:
                         for slot_page in cutlass.range_constexpr(self.pages_per_tile):
-                            physical = cute.arch.shuffle_sync(
-                                page, slot * self.pages_per_tile + slot_page
-                            )
+                            physical = cute.arch.shuffle_sync(page, slot * self.pages_per_tile + slot_page)
                             cute.copy(
                                 params.tma_k,
                                 tKgK[None, physical],
@@ -385,9 +366,7 @@ class PagedWarpdriveScore(IndexerScoreKernelBase):
         me: Local,
     ):
         """Reduce each thread's candidate row of logits and store visible scores."""
-        accumulator, tmem_copy, tmem_thread, tile_candidate, logits = self.accumulator_reader(
-            params, tmem, me
-        )
+        accumulator, tmem_copy, tmem_thread, tile_candidate, logits = self.accumulator_reader(params, tmem, me)
         heads = params.weights.shape[1]
         # A statically shaped weight tensor needs no padded head arithmetic.
         head_tile = heads if cutlass.const_expr(cute.is_static(heads)) else _HEAD_TILE
@@ -463,9 +442,7 @@ class PagedWarpdriveScore(IndexerScoreKernelBase):
             sK_pages=cute.make_tensor(sK.iterator, k_page_layout.outer),
             sK=sK,
             sQ=self.buffer("Q"),
-            acc_layout=tiled_mma.make_fragment_C(
-                cute.append(accumulator_shape, self.acc_stages)
-            ).layout,
+            acc_layout=tiled_mma.make_fragment_C(cute.append(accumulator_shape, self.acc_stages)).layout,
             weights=weights,
             table=table,
             cu_seqlens=cu_seqlens,
@@ -513,16 +490,12 @@ class PagedWarpdriveScore(IndexerScoreKernelBase):
                 OperandMajorMode.K,
             )
         )
-        k_layout = sm100_utils.make_smem_layout_a(
-            tiled_mma, self.mma_tile, self.dtype, self.k_stages
-        )
+        k_layout = sm100_utils.make_smem_layout_a(tiled_mma, self.mma_tile, self.dtype, self.k_stages)
         # The UMMA A layout stores each K atom's 128 rows contiguously (1 KiB per 8 rows),
         # then the next K atom: rows of page slot p start p * page_size rows in. The same
         # bytes as (row in page, D, page slot, stage) are one TMA destination per page.
         atom = tcgen05.make_smem_layout_atom(
-            sm100_utils.get_smem_layout_atom_ab(
-                OperandMajorMode.K, self.dtype, (_TILE_CANDIDATES, self.head_dim)
-            ),
+            sm100_utils.get_smem_layout_atom_ab(OperandMajorMode.K, self.dtype, (_TILE_CANDIDATES, self.head_dim)),
             self.dtype,
         )
         k_page_layout = cute.tile_to_shape(
@@ -530,13 +503,9 @@ class PagedWarpdriveScore(IndexerScoreKernelBase):
             (self.page_size, self.head_dim, self.pages_per_tile, self.k_stages),
             order=(0, 2, 1, 3),
         )
-        q_layout = sm100_utils.make_smem_layout_b(
-            tiled_mma, self.mma_tile, self.dtype, self.q_stages
-        )
+        q_layout = sm100_utils.make_smem_layout_b(tiled_mma, self.mma_tile, self.dtype, self.q_stages)
         tma_load = cpasync.CopyBulkTensorTileG2SOp(tcgen05.CtaGroup.ONE)
-        k_pages = cute.make_tensor(
-            key_cache.iterator, cute.select(key_cache.layout, mode=[1, 2, 0])
-        )
+        k_pages = cute.make_tensor(key_cache.iterator, cute.select(key_cache.layout, mode=[1, 2, 0]))
         tma_atom_k, k_tma = cpasync.make_tiled_tma_atom(
             tma_load,
             k_pages,

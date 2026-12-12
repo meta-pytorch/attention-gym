@@ -28,7 +28,6 @@ def mark_copy_drain_site(site: str, line: int) -> Iterator[None]:
             op.operation.walk(collect)
     if len(copies) != 1:
         raise ProtocolError(
-            f"unchecked('copy-drain') at {site} needs exactly one native S-to-T cute.copy; "
-            f"found {len(copies)}"
+            f"unchecked('copy-drain') at {site} needs exactly one native S-to-T cute.copy; found {len(copies)}"
         )
     copies[0].location = ir.Location.file(UNCHECKED_COPY_DRAIN_FILE, line, 1)

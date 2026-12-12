@@ -204,9 +204,7 @@ def test_ir_distinguishes_zero_and_sign_extended_predicates(cast, unsafe):
     %product = arith.muli %i, %min : i32
     %p = tt.addptr %base, %product : !tt.ptr<i8>, i32
     """
-    assert (
-        bool(narrow_address_products(ttir)) == unsafe
-    )  # -1 * INT_MIN overflows; 1 * INT_MIN fits
+    assert bool(narrow_address_products(ttir)) == unsafe  # -1 * INT_MIN overflows; 1 * INT_MIN fits
 
 
 @pytest.mark.parametrize(
@@ -336,8 +334,7 @@ def test_every_tensor_argument_decides_the_width():
 
 def _is_width_kernel(node: ast.FunctionDef) -> bool:
     return any(arg.arg == "USE_INT64_OFFSETS" for arg in node.args.args) and any(
-        ast.unparse(d.func if isinstance(d, ast.Call) else d) == "triton.jit"
-        for d in node.decorator_list
+        ast.unparse(d.func if isinstance(d, ast.Call) else d) == "triton.jit" for d in node.decorator_list
     )
 
 
@@ -366,9 +363,7 @@ def test_launch_sites_leave_the_width_to_launch_addressed():
     for path in sorted(package.rglob("*.py")):
         tree = ast.parse(path.read_text())
         width_kernels = {
-            node
-            for node in ast.walk(tree)
-            if isinstance(node, ast.FunctionDef) and _is_width_kernel(node)
+            node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and _is_width_kernel(node)
         }
         kernel_names.update(kernel.name for kernel in width_kernels)
         relative = path.relative_to(package.parent)
@@ -408,8 +403,6 @@ def test_launch_sites_leave_the_width_to_launch_addressed():
                     if isinstance(key, ast.Constant) and key.value == "USE_INT64_OFFSETS":
                         offenders.append(f"{where} computes USE_INT64_OFFSETS in a dict")
     offenders.extend(
-        f"{where} launches {name} without launch_addressed"
-        for where, name in direct_launches
-        if name in kernel_names
+        f"{where} launches {name} without launch_addressed" for where, name in direct_launches if name in kernel_names
     )
     assert not offenders, "\n".join(offenders)

@@ -49,9 +49,7 @@ ORDERS = {"given": ("regmma", "load"), "swapped": ("load", "regmma")}
 # Declarations
 
 
-@pytest.mark.parametrize(
-    "roles", [(), ("load",), ("load", "load"), ("load", ""), ("load", 1)], ids=repr
-)
+@pytest.mark.parametrize("roles", [(), ("load",), ("load", "load"), ("load", ""), ("load", 1)], ids=repr)
 def test_round_robin_needs_two_distinct_role_names(roles):
     with pytest.raises(ValueError, match="RoundRobin"):
         RoundRobin(*roles)
@@ -425,9 +423,7 @@ class NamedRoundTrip(WarpSpecialized):
     @cute.jit
     def __call__(self, out: cute.Tensor, who: cute.Tensor, n: cutlass.Int32, stream):
         self.kernel.set_name_prefix("warpdrive_named_round_trip")
-        self.kernel(out, who, n).launch(
-            grid=(1, 1, 1), block=(self.num_threads, 1, 1), stream=stream
-        )
+        self.kernel(out, who, n).launch(grid=(1, 1, 1), block=(self.num_threads, 1, 1), stream=stream)
 
 
 def test_profiler_records_epoch_walks_without_scheduling_them_as_work_items():
@@ -505,9 +501,7 @@ class RotatingWriters(AccessModel):
         self.tap_writes = tap_writes
         self.layout = layout
         self.smem_plan = SmemPlan()
-        x = self.smem_plan.buffer(
-            "X", cutlass.Boolean if layout == "boolean" else cutlass.Uint8, align=128
-        )
+        x = self.smem_plan.buffer("X", cutlass.Boolean if layout == "boolean" else cutlass.Uint8, align=128)
         y = self.smem_plan.buffer("Y", cutlass.Uint8, overlaps=x)
         rr = RoundRobin("regmma", "load")
         self.a = Ring(2, Threads, Threads, consumer_sharing=rr, buffer={"X": x, "Y": y})
@@ -643,6 +637,6 @@ def test_proxy_fence_follows_the_reader_of_each_stage(w0_fenced, expected):
     text = op.describe()
     assert op.checks().fences[("a", "commit_fence")] == expected, text
     missing = [line for line in text.splitlines() if "missing smem_async" in line]
-    assert [("w0 write" in line, "w1 write" in line) for line in missing] == (
-        [] if w0_fenced else [(True, False)]
-    ), text
+    assert [("w0 write" in line, "w1 write" in line) for line in missing] == ([] if w0_fenced else [(True, False)]), (
+        text
+    )

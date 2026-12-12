@@ -10,9 +10,7 @@ from attn_gym.linear import recurrent_gdn, recurrent_gdn_decode
 from attn_gym.linear.gdn.ops import recurrent_decode_op
 from attn_gym.testing import strided_state_pool
 
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="recurrent_gdn_decode requires CUDA"
-)
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="recurrent_gdn_decode requires CUDA")
 
 
 def make_decode_inputs(
@@ -64,9 +62,7 @@ def cooked_operands(inputs: dict[str, torch.Tensor]) -> tuple[torch.Tensor, ...]
     return q, k, v, gate, beta
 
 
-def reference_decode(
-    inputs: dict[str, torch.Tensor], scale: float | None = None
-) -> tuple[torch.Tensor, torch.Tensor]:
+def reference_decode(inputs: dict[str, torch.Tensor], scale: float | None = None) -> tuple[torch.Tensor, torch.Tensor]:
     """Advance a cloned pool through the eager reference, gathering active slots."""
     q, k, v, gate, beta = cooked_operands(inputs)
     pool = inputs["state_cache"].clone()
@@ -128,9 +124,7 @@ def test_decode_matches_reference(
         )
         tolerance = 1e-5 if dtype is torch.float32 else 3e-2
         assert output.dtype == dtype and output.shape[0] == 1
-        torch.testing.assert_close(
-            output[0].float(), expected_output, rtol=tolerance, atol=tolerance
-        )
+        torch.testing.assert_close(output[0].float(), expected_output, rtol=tolerance, atol=tolerance)
         state_tolerance = 1e-5 if state_dtype is torch.float32 else 3e-2
         torch.testing.assert_close(
             inputs["state_cache"],
@@ -198,9 +192,7 @@ def test_blackwell_bf16_decode_reuses_kernels_across_batches(triton_compiles):
             inputs["state_indices"][:batch],
         )
         torch.testing.assert_close(output[0].float(), expected[:batch], rtol=3e-2, atol=3e-2)
-        torch.testing.assert_close(
-            pool[1 : batch + 1], expected_pool[1 : batch + 1], rtol=3e-2, atol=3e-2
-        )
+        torch.testing.assert_close(pool[1 : batch + 1], expected_pool[1 : batch + 1], rtol=3e-2, atol=3e-2)
 
     # One binary for each existing (BV, warps): (8, 4), (8, 1), and (16, 1), not per batch.
     assert triton_compiles["_recurrent_delta_rule_decode_kernel"] == 3
@@ -272,9 +264,7 @@ def test_decode_padding_and_fresh_slots():
     torch.testing.assert_close(output[0].float(), expected_output, rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(inputs["state_cache"][2], expected_pool[2], rtol=1e-5, atol=1e-5)
     preserved = [0, 1, 3, 5]
-    torch.testing.assert_close(
-        inputs["state_cache"][preserved], original_pool[preserved], rtol=0, atol=0
-    )
+    torch.testing.assert_close(inputs["state_cache"][preserved], original_pool[preserved], rtol=0, atol=0)
 
 
 def test_decode_out_buffer_contract():
@@ -377,9 +367,7 @@ def test_decode_custom_op_registration(state_dtype: torch.dtype):
     ],
 )
 @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
-def test_decode_fullgraph_and_cuda_graph(
-    decode_kwargs: dict[str, object], state_dtype: torch.dtype
-):
+def test_decode_fullgraph_and_cuda_graph(decode_kwargs: dict[str, object], state_dtype: torch.dtype):
     """The decode op compiles fullgraph and replays under CUDA graph capture."""
     if decode_kwargs and torch.cuda.get_device_capability()[0] != 10:
         pytest.skip("Blackwell-specific decode schedule")
@@ -402,9 +390,7 @@ def test_decode_fullgraph_and_cuda_graph(
         expected = run(eager_pool)
 
         heads, value_dim, key_dim = inputs["state_cache"].shape[1:]
-        _compiled_storage, compiled_pool = strided_state_pool(
-            6, heads, key_dim, value_dim, dtype=state_dtype
-        )
+        _compiled_storage, compiled_pool = strided_state_pool(6, heads, key_dim, value_dim, dtype=state_dtype)
         compiled_pool.copy_(initial_pool)
         compiled = torch.compile(recurrent_gdn_decode, fullgraph=True)
         compiled_out = torch.empty_like(expected)
@@ -413,9 +399,7 @@ def test_decode_fullgraph_and_cuda_graph(
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
         torch.testing.assert_close(compiled_pool, eager_pool, rtol=0, atol=0)
 
-        _graph_storage, graph_pool = strided_state_pool(
-            6, heads, key_dim, value_dim, dtype=state_dtype
-        )
+        _graph_storage, graph_pool = strided_state_pool(6, heads, key_dim, value_dim, dtype=state_dtype)
         graph_pool.copy_(initial_pool)
         out = torch.empty_like(expected)
         run(graph_pool, out=out)

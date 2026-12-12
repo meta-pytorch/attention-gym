@@ -146,18 +146,14 @@ def build_and_run(use_aoti: bool = True) -> None:
     )
 
     compiled_flex = torch.compile(flex_attention, backend="inductor")
-    out_compile, out_aux = compiled_flex(
-        q, k, v, block_mask=block, return_aux=AuxRequest(lse=True)
-    )
+    out_compile, out_aux = compiled_flex(q, k, v, block_mask=block, return_aux=AuxRequest(lse=True))
     out_lse = out_aux.lse
 
     print(f"\n--- Running with {'AOTI' if use_aoti else 'non-AOTI'} backend ---")
     aot_module = build_aot_flex_attention(block, q, k, v, use_aoti=use_aoti)
     out_aot, lse_aot = aot_module(q, k, v, block)
 
-    grad_q, grad_k, grad_v = torch.autograd.grad(
-        out_compile, (q, k, v), grad_outputs=torch.ones_like(out_compile)
-    )
+    grad_q, grad_k, grad_v = torch.autograd.grad(out_compile, (q, k, v), grad_outputs=torch.ones_like(out_compile))
     print("\n--- Testing Exported Backward ---")
     comparisons: list[tuple[str, torch.Tensor, torch.Tensor]] = [
         ("fresh", out_aot, lse_aot),
