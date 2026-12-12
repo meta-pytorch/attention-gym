@@ -344,6 +344,30 @@ def test_checker_rejects_calls():
     assert _rules(WAIT, "\t@%p1 call.uni __assertfail, (%r2);", LD) == ["after"]
 
 
+@pytest.mark.parametrize("check", [check_tcgen05_sync, check_bulk_copies])
+def test_checker_requires_a_verified_prefetch_body(check):
+    helper = "_warpdrive_prefetch_code_fn_1_16_1__k"
+    entry = _entry(f"call.uni {helper}, (param0);")
+    declaration = f".extern .func {helper}(.param .b64 rank);"
+    with pytest.raises(ValueError, match=helper):
+        check(declaration + entry)
+
+    def module(body):
+        return entry + f".func {helper}(.param .b64 rank) {{ {body} ret; }}"
+
+    assert check(module("ld.global.u64 %rd1, [%rd2];")) == []
+    assert check(module("red.relaxed.gpu.global.or.b32 [%rd2+16], %r1;")) == []
+    # None is necessarily a finding when checked only inside the helper: its caller
+    # may have a pending tcgen05 operation or may issue a bulk copy after returning.
+    for effect in (
+        "bar.sync 0;",
+        "st.shared.b32 [%r1], %r2;",
+        "st.release.gpu.global.u32 [%rd1], %r2;",
+    ):
+        with pytest.raises(ValueError, match=helper):
+            check(module(effect))
+
+
 def test_checker_names_source_lines():
     """``.loc`` directives (``CUTE_DSL_LINEINFO=1``) name each finding's source lines."""
     body = f"{WAIT}\n\t.loc\t1 42 3\n$L__BB0_3:\n\t.loc\t1 43 3\n{LD}"

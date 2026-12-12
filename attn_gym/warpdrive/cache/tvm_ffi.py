@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import re
 import tempfile
+from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -93,23 +95,49 @@ def make_fake_compact_tensor(
     )
 
 
-class CrossCompiledKernel:
-    """Load a cross-compiled object for launch without relying on the persistent cache.
+def _export_patched_object(
+    data: bytes, object_file_path: str, function_name: str = EXPORT_FUNCTION_NAME
+) -> None:
+    if function_name != EXPORT_FUNCTION_NAME:
+        raise ValueError(
+            f"Exported kernel only supports function_name={EXPORT_FUNCTION_NAME!r}, "
+            f"got {function_name!r}"
+        )
+    obj = Path(object_file_path)
+    if obj.suffix != ".o":
+        raise ValueError("Patched kernels can only export a native .o object")
+    obj.write_bytes(data)
 
-    When the requested architecture is incompatible with ordinal 0, CuTeDSL produces an
-    exportable object but no execution engine. Load its TVM-FFI entry point for calls on the
-    target GPU and retain the original exporter so ``jit_cache`` can still persist the build.
-    """
 
-    def __init__(self, compiled: Any) -> None:
-        self.export_to_c = compiled.export_to_c
+class _ExportedKernel:
+    """Launch an exported object and retain the exporter that reproduces what was loaded."""
+
+    def __init__(self, compiled: Any, patch: Callable[[bytes], bytes] | None = None) -> None:
+        self.ir_module = getattr(compiled, "ir_module", None)
+        self.artifacts = getattr(compiled, "artifacts", None)
         with tempfile.TemporaryDirectory() as directory:
             obj = Path(directory) / "kernel.o"
-            self.export_to_c(object_file_path=str(obj), function_name=EXPORT_FUNCTION_NAME)
+            compiled.export_to_c(object_file_path=str(obj), function_name=EXPORT_FUNCTION_NAME)
+            if patch is None:
+                self.export_to_c = compiled.export_to_c
+            else:
+                data = patch(obj.read_bytes())
+                obj.write_bytes(data)
+                self.export_to_c = partial(_export_patched_object, data)
             self._launch = _load_compiled(obj)
 
     def __call__(self, *args: Any) -> Any:
         return self._launch(*args)
+
+
+class CrossCompiledKernel(_ExportedKernel):
+    """Load a cross-compiled object for launch without relying on the persistent cache.
+
+    When the requested architecture is incompatible with ordinal 0, CuTeDSL produces an
+    exportable object but no execution engine. Load its TVM-FFI entry point for calls on the
+    target GPU. Unpatched builds retain the original exporter; patched builds re-export the
+    same native ``.o`` that was loaded, not LLVM text or bitcode.
+    """
 
 
 def compile_tvm_ffi(
@@ -159,15 +187,23 @@ def compile_tvm_ffi(
         options += (cute.OptLevel(opt_level),)
     compile_fn = cute.compile[options]
     from attn_gym.warpdrive.bounds import indexing
+    from attn_gym.warpdrive.code_prefetch import patch_object_cubins, track_prefetch_code
     from attn_gym.warpdrive.protocol import compile_scope
 
     # The opt-outs and index checks of what is traced belong to this compile; a kernel
     # entrypoint also scopes its own trace (__cute_trace_scope__).
     scope = getattr(entrypoint, "__cute_trace_scope__", None)
-    with compile_scope(), indexing(False) if scope is None else scope():
+    with (
+        compile_scope(),
+        indexing(False) if scope is None else scope(),
+        track_prefetch_code() as tables,
+    ):
         compiled = compile_fn(entrypoint, *compile_args, stream)
+    patch = partial(patch_object_cubins, expected_tables=tables) if tables else None
     if gpu_arch is not None and compiled.engine is None:
-        return CrossCompiledKernel(compiled)
+        return CrossCompiledKernel(compiled, patch=patch)
+    if patch is not None:
+        return _ExportedKernel(compiled, patch=patch)
     return compiled
 
 

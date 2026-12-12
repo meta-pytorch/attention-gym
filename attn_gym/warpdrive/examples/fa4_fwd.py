@@ -50,7 +50,6 @@ import cutlass.utils.blackwell_helpers as sm100_utils
 import torch
 from cuda.bindings import driver as cuda
 from cutlass import Float32, cute
-from cutlass.base_dsl import BaseDSL
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from flash_attn.cute.softmax import SoftmaxSm100
 from quack import copy_utils, layout_utils
@@ -84,7 +83,7 @@ from attn_gym.warpdrive import (
     role,
 )
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
-from attn_gym.warpdrive.compat import Arch, LayoutEnum
+from attn_gym.warpdrive.compat import Arch, LayoutEnum, trace_arch
 from attn_gym.warpdrive.examples.fa4_common import LN2, LOG2_E, tile_row, umma
 from attn_gym.warpdrive.examples.tma_tiles import tma_partition_tiles
 
@@ -144,7 +143,7 @@ class FlashAttentionForward(WarpSpecialized):
         head_dim: int = 128,
         rescale_threshold: float = 8.0,
     ):
-        if use_ldred_rowmax and not BaseDSL._get_dsl().get_arch_enum().is_family_of(Arch.sm_103f):
+        if use_ldred_rowmax and not trace_arch().is_family_of(Arch.sm_103f):
             raise ValueError("use_ldred_rowmax requires an SM103-family target")
         if tile_n not in TILE_NS:
             raise ValueError(f"tile_n must be one of {TILE_NS}, got {tile_n}")

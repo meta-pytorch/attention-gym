@@ -266,8 +266,7 @@ def compile_tma_toy(op):
 @pytest.mark.parametrize("mode", ["backedge", "zero_trip", "straight_line"])
 def test_preview_read_fenced_on_every_releasing_path(requires_blackwell, mode, tmp_path):
     ptx = compile_ptx(tmp_path, compile_tma_toy, _PreviewPassToy(SingleCta(), mode=mode))
-    ((_, first, body, _),) = ptx_check._kernels(ptx)
-    code, labels = ptx_check._parse(body, first, {})
+    ((_, code, labels, _),) = ptx_check._checked_kernels(ptx)
     reads = [pc for pc, ins in enumerate(code) if ins.opcode.startswith("ld.shared.")]
     # The only ordinary arrivals are the consumer's EMPTY signals. The producer arms FULL
     # with arrive.expect_tx and completes it through the TMA copy.

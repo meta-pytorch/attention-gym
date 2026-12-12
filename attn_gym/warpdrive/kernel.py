@@ -54,6 +54,7 @@ from attn_gym.warpdrive.cluster import (
     rank_in,
     rank_value,
 )
+from attn_gym.warpdrive.code_prefetch import _prefetch_code
 from attn_gym.warpdrive.compat import SmemAllocator, TmemAllocator
 from attn_gym.warpdrive.describe import KernelChecks, describe_kernel, kernel_checks
 from attn_gym.warpdrive.fences import FenceReport
@@ -452,6 +453,7 @@ SETTINGS = (
     "trace_backend",
     "trace_waits",
     "trace_events_per_role",
+    "prefetch_code",
 )
 
 
@@ -577,6 +579,9 @@ class WarpSpecialized(metaclass=_KernelType):
     trace_waits: bool = True  # also a range around every blocking channel wait
     trace_events_per_role: int = 1024  # globaltimer: records per role instance and CTA
     cluster: Cluster = SingleCta()  # or CtaPair() for 2-CTA MMAs
+    # Prefetch the kernel's native .text into L2 from every 16th CTA at entry (or from idle
+    # warpgroup-padding warps when available, overlapping with compute/load startup).
+    prefetch_code: bool = False
     _ws_roles: list | None = None  # the role instances, once collected (_collect)
     _ws_log: ProtocolLog | None = None  # not restored: a cached build has no protocol trace
 
@@ -1191,7 +1196,12 @@ class WarpSpecialized(metaclass=_KernelType):
             tuple((s.schedule, s.mapping, s.ready, s.scheduler_warp) for s in streams),
             (self.alias_check, self.liveness_check, self.trace_protocol, self._trace_settings()),
             self.checked,
+            self._prefetch_enabled,
         )
+
+    @property
+    def _prefetch_enabled(self) -> bool:
+        return bool(self.prefetch_code) and not self.checked
 
     @contextmanager
     def __cute_trace_scope__(self):
@@ -1582,6 +1592,10 @@ class WarpSpecialized(metaclass=_KernelType):
         params = self._role_context(params)
         self._ws_trace = self._start_trace(trace_buffer)
         clustered = self.cluster.size > 1
+        uniform = _uniform_unit(self)
+        idle_warps = self._idle_prefetch_warps() if self._prefetch_enabled else None
+        if cutlass.const_expr(self._prefetch_enabled and idle_warps is None):
+            _prefetch_code(self._prefetch_rank())
         if cutlass.const_expr(not clustered):
             if cutlass.const_expr(needs_sync):
                 # Fences mbarrier.init and syncs the CTA; the same bar.sync publishes the TMEM
@@ -1596,7 +1610,6 @@ class WarpSpecialized(metaclass=_KernelType):
                 self._ws_tmem.allocate(self.tmem_plan.alloc_cols)
                 self._ws_tmem.relinquish_alloc_permit()
                 cute.arch.sync_threads()  # publishes the TMEM base address
-        uniform = _uniform_unit(self)
         if cutlass.const_expr(uniform is not None):
             # One role instance on every warp of every CTA, without a register budget: no
             # warp or CTA test to branch on.
@@ -1612,7 +1625,7 @@ class WarpSpecialized(metaclass=_KernelType):
             groups = self._ws_budget_groups
             for gi in cutlass.range_constexpr(len(groups)):
                 if _in_warpgroups(warp_idx, groups[gi][1]):
-                    self._dispatch_group(groups[gi], params, warp_idx, rank)
+                    self._dispatch_group(groups[gi], params, warp_idx, rank, idle_warps)
         if cutlass.const_expr(clustered):
             # Remote arrivals into a CTA must land before it exits. Each thread-issued remote
             # arrive precedes that thread's cluster arrive (a release), and producers whose
@@ -1714,9 +1727,28 @@ class WarpSpecialized(metaclass=_KernelType):
                 stacklevel=2,
             )
 
+    def _idle_prefetch_warps(self) -> range | None:
+        """Widest aligned slice of idle warps with >= 32 registers (first slice breaks ties)."""
+        # Each padding run already lies within one warpgroup and carries its register budget.
+        for width in (4, 2, 1):
+            for run, regs in self._ws_padding:
+                start = (run.start + width - 1) // width * width
+                if (regs is None or regs >= 32) and start + width <= run.stop:
+                    return range(start, start + width)
+        return None
+
     @cute.jit
-    def _dispatch_group(self, group, ctx, warp_idx, rank):
-        regs, _, units = group
+    def _prefetch_rank(self):
+        """CTA rank counting from the last CTA, away from CTA 0's critical path."""
+        bx, by, bz = cute.arch.block_idx()
+        gx, gy, gz = cute.arch.grid_dim()
+        return (gx - 1 - bx) + cutlass.Uint64(gx) * (
+            (gy - 1 - by) + cutlass.Uint64(gy) * (gz - 1 - bz)
+        )
+
+    @cute.jit
+    def _dispatch_group(self, group, ctx, warp_idx, rank, idle_warps):
+        regs, wgs, units = group
         self._set_regs(regs)
         size = self.cluster.size
         for i in cutlass.range_constexpr(len(units)):
@@ -1730,6 +1762,15 @@ class WarpSpecialized(metaclass=_KernelType):
             # would make the preprocessor carry `self` as an if-result.
             if here:
                 self._dispatch(unit, ctx)
+        if cutlass.const_expr(idle_warps is not None and idle_warps.start // WARPGROUP in wgs):
+            if _in_warps(warp_idx, idle_warps.start, len(idle_warps)):
+                _prefetch_code(
+                    self._prefetch_rank(),
+                    warps=len(idle_warps),
+                    stride=8,
+                    replicas=2,
+                    first_warp=False,
+                )
 
     def _dispatch(self, unit: tuple[RoleInstance, ...], ctx):
         """Trace one role body: one instance, or every instance of a shared-body role, which

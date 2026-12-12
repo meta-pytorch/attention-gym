@@ -24,8 +24,9 @@ path through code that never runs on one thread (for example from one role's bod
 another's) counts too, and a guarded instruction may or may not run: a guarded fence, commit or
 wait completes nothing. A ``tcgen05`` instruction other than the fences, ``commit``, the waits
 and allocation counts as an asynchronous operation, one a commit fences only if it is an
-``mma``, ``cp`` or ``shift``. Calls (other than to ``__assertfail``, which
-does not return) and indirect branches raise ``ValueError``: the check has no call summaries.
+``mma``, ``cp`` or ``shift``. Calls and indirect branches raise ``ValueError``, except for
+``__assertfail`` (which does not return) and code-prefetch helpers whose definition contains
+only register arithmetic, direct branches, parameter/global loads and a relaxed global OR.
 So does a module it cannot split into kernels: an unparsed function header, unbalanced braces,
 or no ``.entry`` with a body. Kernels are found independent of line layout.
 Acquire loads (flag spins) are not waits here, and only the teardown's completion of TMEM loads
@@ -68,6 +69,7 @@ from functools import partial
 from pathlib import Path
 
 from attn_gym.warpdrive._copy_drain import UNCHECKED_COPY_DRAIN_FILE
+from attn_gym.warpdrive._prefetch_cubin import PREFETCH_FN_PREFIX
 
 RULES = ("after", "before", "drain", "copy-drain", "proxy", "exit")
 
@@ -99,6 +101,36 @@ _BARRIER_SYNC = re.compile(r"^(?:bar|barrier)(?:\.cta)?\.(?:sync|red)\b")
 _RELEASE = re.compile(r"^(?:st|red|atom)\..*\.release\b|^(?:st|red|atom)\.release\b")
 _COMMITTED = ("tcgen05.mma", "tcgen05.cp", "tcgen05.shift")  # what a tcgen05.commit tracks
 _NORETURN = ("__assertfail",)  # a failed device assert traps
+# A code_prefetch.py helper can be treated as fallthrough only if every instruction in its
+# body is neutral to *both* synchronization checks. Its relaxed atomic OR only sets scratch
+# bits; an acquire/release, a generic-address store, another call, or an unknown opcode is not.
+_PREFETCH_ALU = {
+    "add",
+    "and",
+    "cvt",
+    "mad",
+    "max",
+    "min",
+    "mov",
+    "mul",
+    "setp",
+    "shl",
+    "shr",
+    "sub",
+    "xor",
+}
+_PREFETCH_OPS = {
+    "bra",
+    "bra.uni",
+    "ret",
+    "ret.uni",
+    "ld.param.b32",
+    "ld.param.b64",
+    "createpolicy.fractional.L2::evict_last.b64",
+    "ld.global.u64",
+    "ld.global.cg.L2::cache_hint.u32",
+    "red.relaxed.gpu.global.or.b32",
+}
 _LABEL = re.compile(r"^([A-Za-z_$][\w$]*):(?!:)\s*(.*)$")
 _LINE_END = re.compile(r"^(?:[A-Za-z_$][\w$]*:(?!:)\s*$|\.file\b)")
 _UINT = r"(?:0[xX][0-9a-fA-F]+|0[bB][01]+|0[0-7]*|[1-9]\d*)"
@@ -221,8 +253,8 @@ def _strip_comments(ptx: str, *, keep_strings: bool) -> str:
     return _COMMENTS_AND_STRINGS.sub(replace, ptx)
 
 
-def _kernels(ptx: str) -> Iterator[tuple[str, int, list[str], str]]:
-    """(name, first line number, body lines, directives between the header and the body) of
+def _kernels(ptx: str) -> Iterator[tuple[str, str, int, list[str], str]]:
+    """(kind, name, first line number, body lines, directives between the header and the body) of
     each ``.entry``/``.func`` with a body.
 
     Module-level statements end at ``;`` or a body's closing brace, wherever lines break: a
@@ -239,7 +271,7 @@ def _kernels(ptx: str) -> Iterator[tuple[str, int, list[str], str]]:
                 has_entry = has_entry or head.group(1) == "entry"
                 # .loc has no terminator: split off its operands, not the rest of its line.
                 body = _LOC.sub(_end_location, text[opened + 1 : at]).split("\n")
-                yield head.group(2), _line(text, opened), body, text[head.end() : opened]
+                yield head[1], head[2], _line(text, opened), body, text[head.end() : opened]
                 start = at + 1
         elif char == ";":
             start = at + 1
@@ -315,7 +347,7 @@ def _operands(text: str) -> tuple[str, ...]:
 
 
 def _parse(body: list[str], first: int, files: dict[str, str]):
-    """The instructions and labels of a kernel body. Raises for a call or an indirect branch."""
+    """The instructions and labels of a kernel body."""
     instrs, labels, source = [], {}, ""
     unchecked_copy_drain = False
     for number, kind, text, scopes in _statements(body, first):
@@ -369,11 +401,11 @@ def _next(instrs, labels, i: int, runs: bool | None) -> list[int]:
         if index is None:
             raise ValueError(f"PTX line {ins.line}: branch to unknown label {target!r}")
         return nxt if runs is False else [index] if runs else [index, *nxt]
-    if op.startswith("call") and _callee(ins) not in _NORETURN:
-        raise ValueError(f"PTX line {ins.line}: calls are not supported (no call summaries)")
+    if op.startswith("call") and _callee(ins) in _NORETURN:
+        return [] if runs else nxt
     if op.startswith("brx"):
         raise ValueError(f"PTX line {ins.line}: indirect branches are not supported")
-    if op in (*_RETURNS, "trap") or op.startswith("call"):
+    if op in (*_RETURNS, "trap"):
         return [] if runs else nxt
     return nxt
 
@@ -382,6 +414,38 @@ def _callee(ins: _Instr) -> str:
     """The function a ``call`` names: its first operand outside parentheses ("" if none)."""
     operands = re.sub(r"\([^)]*\)", "", ins.text.partition(" ")[2])
     return next((name for name in (o.strip() for o in operands.split(",")) if name), "")
+
+
+def _checked_kernels(
+    ptx: str,
+) -> Iterator[tuple[str, list[_Instr], dict[tuple[int, str], int], str]]:
+    """Resolve calls against verified function bodies, independent of definition order."""
+    files = _files(ptx)
+    parsed = []
+    helpers = set()
+    for kind, name, first, body, directives in _kernels(ptx):
+        instrs, labels = _parse(body, first, files)
+        if (
+            kind == "func"
+            and name.startswith(PREFETCH_FN_PREFIX)
+            and all(
+                ins.opcode in _PREFETCH_OPS or ins.opcode.partition(".")[0] in _PREFETCH_ALU
+                for ins in instrs
+            )
+        ):
+            helpers.add(name)
+        parsed.append((name, instrs, labels, directives))
+
+    for name, instrs, labels, directives in parsed:
+        for ins in instrs:
+            if ins.opcode.startswith("call"):
+                callee = _callee(ins)
+                if callee not in _NORETURN and callee not in helpers:
+                    raise ValueError(
+                        f"PTX line {ins.line}: calls are not supported without a verified "
+                        f"call summary for {callee!r}"
+                    )
+        yield name, instrs, labels, directives
 
 
 def _first_int(ins: _Instr) -> int | None:
@@ -497,10 +561,9 @@ def check_tcgen05_sync(ptx: str, *, teardown_barrier: int | None = None) -> list
     check for undrained TMEM loads/stores and possible orphaned S-to-T copies. An empty result
     is not proof of cross-warp copy completion. A module without an ``.entry`` body, or one
     whose functions do not parse, raises ``ValueError``."""
-    files, findings = _files(ptx), []
+    findings = []
     transfer = partial(_transfer, teardown_barrier=teardown_barrier)
-    for name, first, body, directives in _kernels(ptx):
-        instrs, labels = _parse(body, first, files)
+    for name, instrs, labels, directives in _checked_kernels(ptx):
         if instrs:
             found = _may_analysis(instrs, labels, {}, transfer, 5)
             if teardown_barrier is not None and any(
@@ -1004,9 +1067,8 @@ def _bulk_transfer(ins: _Instr, index: int, state: tuple) -> tuple[tuple, list]:
 def check_bulk_copies(ptx: str) -> list[Finding]:
     """``proxy`` and ``exit`` findings of every kernel in the PTX module ``ptx`` (see the module
     docstring), on the paths each of its threads can take. Raises like ``check_tcgen05_sync``."""
-    files, findings = _files(ptx), []
-    for name, first, body, directives in _kernels(ptx):
-        instrs, labels = _parse(body, first, files)
+    findings = []
+    for name, instrs, labels, directives in _checked_kernels(ptx):
         found: dict = {}
         for decided in _threads(instrs, labels, directives) if instrs else ():
             for key, origin in _may_analysis(instrs, labels, decided, _bulk_transfer, 3).items():

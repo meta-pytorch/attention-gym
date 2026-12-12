@@ -9,9 +9,10 @@ dependency, no fences and no separate flag. Buffers are int64 words in a flat sc
 
 Producers publish and consumers poll with the epoch of their dependency chain: the launches
 whose tagged words feed each other (Qwen: every layer launch of a step, which overlap; Inkling:
-one launch). The chain's last launch advances the epoch once all its CTAs have read it
-(``advance_epoch``), so the next chain's words never match a stale tag and buffers need no
-reset.
+one launch). With a shared epoch, the chain's last launch advances it once all its CTAs have
+read it (``advance_epoch``). Inkling visits instead keep one epoch per CTA of their fixed grid.
+Tags need no reset between chains until the 32-bit epoch wraps. To reuse
+scratch across that boundary, clear it and the launch state in stream order (``launch.LaunchEpochs``).
 """
 
 import cutlass

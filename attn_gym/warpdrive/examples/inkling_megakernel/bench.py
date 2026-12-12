@@ -8,10 +8,10 @@ bf16 (``--bf16``, the default; also times the torch step ``fast.decode_step`` on
 The cache is prefilled with ``context`` tokens by the oracle (``0 < context < max_len``);
 every timed call decodes at that position with the inputs a real megakernel step produced
 there, rewriting the same cache rows (a fixed-position, reused-buffer workload: weights larger
-than L2 stream from DRAM, the caches and activations may stay in L2). Launch kinds are split
-by attention kind, message gates and experts format; a kind's graph replays ``reps`` calls of
-its first launch of the step back to back (with that launch's own message state, snapshotted
-when the step ran it) and reports the time per call. The breakdown multiplies each kind's time
+than L2 stream from DRAM, the caches and activations may stay in L2). Visits with the same
+one-token kernel (and, when timing blocks, the same block kernel) share a row. Each graph
+replays ``reps`` calls of that row's first launch back to back, with its message state saved
+when the step ran it, and reports the time per call. The breakdown multiplies each kind's time
 by its launches per step; the residual (step minus that sum) holds the gaps between launches,
 whatever a repeated launch gains over its first run inside a step (a layer's ~54 MB of
 attention weights may stay partly in L2 across repeats despite evict-first loads) and the
@@ -39,7 +39,9 @@ from attn_gym.warpdrive.examples.inkling_megakernel.megakernel import (
     GateArgs,
     InklingDecoder,
     check_block_tokens,
-    experts_format,
+)
+from attn_gym.warpdrive.examples.inkling_megakernel.multi_tc_kernel import (
+    InklingMultiTcVisitKernel,
 )
 from attn_gym.warpdrive.examples.megakernel.constants import BLOCK
 
@@ -69,25 +71,32 @@ class Recorder:
         return self.runner(*args, **kwargs)
 
 
-def launch_kinds(weights: ref.InklingWeights) -> dict[str, tuple[str, int, int]]:
-    """``{kind: (runner, call, launches per step)}``: each launch kind of a step of
-    ``weights`` (visits by attention kind, message gates and experts format), the runner and
-    the index of the call that represents it (the first of the kind)."""
-    config = weights.config
-    kinds = {}
-
-    def add(kind, runner, call):
-        first, count = kinds.get(kind, (runner, call, 0))[1:]
-        kinds[kind] = (runner, first, count + 1)
-
+def launch_kinds(decoder: InklingDecoder) -> dict[str, tuple[str, int, int]]:
+    """For each launch kind, its runner, representative call index and count per step."""
+    config = decoder.config
+    groups = {}
     for visit, layer, p in config.visits():
-        layer_kind = "full" if config.is_full(layer) else "sliding"
-        messages = " + messages" if config.is_loop(layer) and p > 0 else ""
-        fmt = experts_format(weights.layers[layer])
-        add(f"visit{messages}, {layer_kind}, {fmt}", "visit", visit)
-    for p in range(1, config.num_passes):
-        add("messages", "msg", p - 1)
-    add("head", "head", 0)
+        args = (decoder.weights.layers[layer], layer, config.is_loop(layer) and p > 0)
+        op = decoder.token_runners.visit.launch_of(*args).op
+        block_op = None
+        if decoder.block_tokens is not None:
+            block_op = decoder.block_runners.visit.launch_of(*args).op
+        groups.setdefault((op, block_op), []).append(visit)
+
+    kinds = {}
+    for (op, block_op), visits in groups.items():
+        first = visits[0]
+        attention = "full" if op.full else "sliding"
+        messages = " + messages" if op.messages else ""
+        formats = f"W={op.experts_format} A={op.activation_format}"
+        kind = f"visit {first}: {attention}{messages}, {formats}"
+        if block_op is not None:
+            engine = "tcgen05" if isinstance(block_op, InklingMultiTcVisitKernel) else "mma.sync"
+            kind += f", block={engine}"
+        kinds[kind] = ("visit", first, len(visits))
+    if config.num_passes > 1:
+        kinds["messages"] = ("msg", 0, config.num_passes - 1)
+    kinds["head"] = ("head", 0, 1)
     return kinds
 
 
@@ -96,8 +105,20 @@ def record_calls(decoder: InklingDecoder, tokens, pos, cache, block=False) -> di
     by runner (``visit``, ``msg``, ``head``), ready to replay."""
     runners = decoder.block_runners if block else decoder.token_runners
     calls = {name: [] for name in ("visit", "msg", "head")}
-    recorders = {name: Recorder(getattr(runners, name), calls[name]) for name in calls}
+    recorders = {
+        name: Recorder(runner, calls[name])
+        for name in calls
+        if (runner := getattr(runners, name)) is not None
+    }
     decoder.step(dataclasses.replace(runners, **recorders), tokens.reshape(-1), pos, cache)
+    expected = {
+        "visit": decoder.config.num_visits,
+        "msg": 0 if block else decoder.config.num_passes - 1,
+        "head": 1,
+    }
+    for name, count in expected.items():
+        if len(calls[name]) != count:
+            raise RuntimeError(f"expected {count} {name} launches, recorded {len(calls[name])}")
     return calls
 
 
@@ -170,11 +191,12 @@ def main(
         stored = sum(e.nbytes for w in weights.layers for e in (w.w13, w.w2))
         memory["bf16"] = memory["quantized"] - stored + torch.cuda.memory_allocated() - allocated
 
-    kinds = {name: launch_kinds(model) for name, model in models.items()}
+    kinds = {}
     graphs = {}
     unions = {}
     for name, model in models.items():
         decoder = InklingDecoder(model, block_tokens=block_tokens or None)
+        kinds[name] = launch_kinds(decoder)
         calls = record_calls(decoder, token, pos, cache)
         for kind, (runner, call, _) in kinds[name].items():
             graphs[f"{name}: {kind}"] = capture(calls[runner][call], reps)
@@ -184,7 +206,10 @@ def main(
         if block_tokens:
             calls = record_calls(decoder, block, pos, cache, block=True)
             for kind, (runner, call, _) in kinds[name].items():
-                graphs[f"{name}, T={block_tokens}: {kind}"] = capture(calls[runner][call], reps)
+                if runner != "msg":  # block visits fold the standalone message launches
+                    graphs[f"{name}, T={block_tokens}: {kind}"] = capture(
+                        calls[runner][call], reps
+                    )
             graphs[f"block step: megakernel, {name}"] = capture(
                 partial(decoder.decode_block, block, pos, cache), 1
             )
@@ -195,30 +220,35 @@ def main(
         )
     results = {name: median_high(us) for name, us in time_graphs(graphs, rounds, iters).items()}
     for name in models:
-        header = f"{name + ' experts: launch kind':40s} {'us/launch':>10s} {'per step':>9s}"
+        width = max(40, max(map(len, kinds[name])))
+        header = f"{name + ' experts: launch kind':{width}s} {'us/launch':>10s} {'per step':>9s}"
         if block_tokens:
             header += f" {'T=' + str(block_tokens):>10s} {'ratio':>6s}"
         print(header)
         launches = blocks = 0.0
-        for kind, (_, _, count) in kinds[name].items():
+        for kind, (runner, _, count) in kinds[name].items():
             us = results[f"{name}: {kind}"]
             launches += count * us
-            line = f"{kind:40s} {us:10.1f} {count:9d}"
+            line = f"{kind:{width}s} {us:10.1f} {count:9d}"
             if block_tokens:
-                block_us = results[f"{name}, T={block_tokens}: {kind}"]
-                blocks += count * block_us
-                line += f" {block_us:10.1f} {block_us / us:6.2f}"
+                key = f"{name}, T={block_tokens}: {kind}"
+                if runner == "msg":
+                    line += f" {'folded':>10s} {'':>6s}"
+                else:
+                    block_us = results[key]
+                    blocks += count * block_us
+                    line += f" {block_us:10.1f} {block_us / us:6.2f}"
             print(line)
         step = results[f"decode step: megakernel, {name}"]
-        print(f"{'launches (sum, us/step)':40s} {launches:10.1f} {'':9s} {blocks:10.1f}")
+        print(f"{'launches (sum, us/step)':{width}s} {launches:10.1f} {'':9s} {blocks:10.1f}")
         if block_tokens:
             block_step = results[f"block step: megakernel, {name}"]
-            print(f"{'step (us)':40s} {step:10.1f} {'':9s} {block_step:10.1f} "
+            print(f"{'step (us)':{width}s} {step:10.1f} {'':9s} {block_step:10.1f} "
                   f"{block_step / step:6.2f}")  # fmt: skip
             sizes = unions[name]
-            print(f"{'expert union per visit':40s} mean {sum(sizes) / len(sizes):.1f}, min "
+            print(f"{'expert union per visit':{width}s} mean {sum(sizes) / len(sizes):.1f}, min "
                   f"{min(sizes)}, max {max(sizes)} of {block_tokens} x top-k: {sizes}")  # fmt: skip
-        print(f"{'model weights (GB)':40s} {memory[name] / 1e9:10.1f}")
+        print(f"{'model weights (GB)':{width}s} {memory[name] / 1e9:10.1f}")
     for name, us in results.items():
         if name.startswith(("decode step", "block step")):
             print(f"{name:40s} {us:10.1f} us")

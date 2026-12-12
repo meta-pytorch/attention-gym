@@ -90,14 +90,40 @@ def prefill_blocks(
     return logits[rows - 1]
 
 
+def accept_drafts(logits, drafts, token, pos, out, offsets, *, split: bool):
+    """Write the target's greedy tokens and advance by the first mismatch (or the whole block).
+
+    The compiled path reduces a large vocabulary in independent 512-element chunks, then
+    picks the first winning chunk. Both reductions keep the first maximum, including NaNs,
+    just like ``argmax``. Padding with -inf cannot win over a valid earlier entry.
+    """
+    if split:
+        chunk = 512
+        padded = torch.nn.functional.pad(logits, (0, -logits.shape[-1] % chunk), value=-torch.inf)
+        scores, lanes = padded.reshape(logits.shape[0], -1, chunk).max(-1)
+        tiles = scores.argmax(-1, keepdim=True)
+        verified = (lanes.gather(1, tiles) + chunk * tiles).flatten()
+    else:
+        verified = logits.argmax(-1)
+    count = torch.where(drafts != verified[:-1], offsets[:-1], logits.shape[0]).amin()
+    last = count - 1
+    out[0].copy_(count)
+    out[1:].copy_(verified)
+    token.copy_(verified.gather(0, last.reshape(1)))
+    pos.add_(count)
+    return last
+
+
 class SpecStep:
     """One greedy speculative step over ``target`` and ``drafter`` (see the module docstring),
     with ``chat.MultiTokenBackend.decode``'s contract: ``step(token, pos, out)`` feeds the
     anchor ``token`` at ``pos + 1``, writes ``[count, committed tokens ...]`` into ``out``
     (``(1 + tokens_per_step,)`` int64; entries past ``count`` are the rejected rows' argmaxes),
-    the new anchor into ``token`` and advances ``pos`` by ``count``. No host sync."""
+    the new anchor into ``token`` and advances ``pos`` by ``count``. No host sync.
+    ``compile_accept=True`` compiles acceptance with a chunked vocabulary argmax; the
+    uncompiled step uses ``argmax`` directly."""
 
-    def __init__(self, target: TargetBlock, drafter: DraftModel):
+    def __init__(self, target: TargetBlock, drafter: DraftModel, *, compile_accept: bool = False):
         if target.tokens < 2 or drafter.num_drafts != target.tokens - 1:
             raise ValueError(
                 f"a block of {target.tokens} tokens needs >= 2 tokens and {target.tokens - 1} "
@@ -105,19 +131,16 @@ class SpecStep:
             )
         self.target, self.drafter = target, drafter
         self.tokens_per_step = target.tokens
-        self.offsets = torch.arange(target.tokens, device="cuda")
+        self.offsets = torch.arange(1, target.tokens + 1, device="cuda")
+        self.split = compile_accept
+        self.accept = (
+            torch.compile(accept_drafts, fullgraph=True) if compile_accept else accept_drafts
+        )
 
     def __call__(self, token: torch.Tensor, pos: torch.Tensor, out: torch.Tensor) -> None:
-        anchor_pos = pos.reshape(1).long() + 1
-        positions = anchor_pos + self.offsets
+        positions = pos.reshape(1) + self.offsets
+        anchor_pos = positions[:1]
         drafts = self.drafter.propose(token, anchor_pos)
         logits, features = self.target(torch.cat([token.reshape(1), drafts]), anchor_pos)
-        verified = logits.argmax(-1)
-        # The longest prefix of drafts equal to the argmaxes (row i predicts the token after
-        # row i), as a 0-dim device tensor.
-        accepted = (drafts == verified[:-1]).long().cumprod(0).sum()
+        accepted = self.accept(logits, drafts, token, pos, out, self.offsets, split=self.split)
         self.drafter.commit(features, positions, last=accepted)
-        out[0].copy_(accepted + 1)
-        out[1:].copy_(verified)
-        token.copy_(verified.index_select(0, accepted.reshape(1)))
-        pos.add_(accepted + 1)

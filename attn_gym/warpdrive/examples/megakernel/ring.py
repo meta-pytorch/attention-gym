@@ -39,6 +39,10 @@ def load_tiles(w, atom, tiles, row, k0, count: cutlass.Constexpr, buffer: cutlas
     return w
 
 
+class InsufficientSharedMemory(ValueError):
+    """The minimum weight ring and its fixed storage exceed the device's SMEM budget."""
+
+
 def ring_stages(
     fixed: int, stages: int | None, *, smem_bytes: int = SMEM_BYTES, min_stages: int = 2
 ) -> int:
@@ -47,7 +51,7 @@ def ring_stages(
     fit = (smem_bytes - fixed - SMEM_HEADROOM) // STAGE_BYTES
     if fit < min_stages:
         required = fixed + SMEM_HEADROOM + min_stages * STAGE_BYTES
-        raise ValueError(
+        raise InsufficientSharedMemory(
             f"kernel needs at least {required} bytes of shared memory, has {smem_bytes}"
         )
     stages = min(MAX_STAGES, fit) if stages is None else stages

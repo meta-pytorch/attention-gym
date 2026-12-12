@@ -152,9 +152,13 @@ class Megakernel(Backend):
 
     def __init__(self, weights, cache: InklingCache, checkpoint: Path):
         from attn_gym.warpdrive.examples.inkling_megakernel.megakernel import InklingDecoder
+        from attn_gym.warpdrive.examples.megakernel.launch import LaunchEpochs
 
         super().__init__(weights, cache, checkpoint)
         self.decoder = InklingDecoder(weights)
+        self.reserve_steps = LaunchEpochs(
+            self.decoder.token_runners.visit.launches.values(), weights.config.num_visits
+        ).reserve_steps
 
     def kernels(self) -> list[tuple]:
         return self.decoder.kernels()
@@ -264,6 +268,7 @@ class MegakernelSpec(Speculative):
             FEATURE_VISITS,
             InklingDecoder,
         )
+        from attn_gym.warpdrive.examples.megakernel.launch import LaunchEpochs
 
         super().__init__(weights, cache, checkpoint, tokens_per_step)
         draft = load_dspark_weights(weights, checkpoint)
@@ -275,7 +280,16 @@ class MegakernelSpec(Speculative):
         decoder = InklingDecoder(weights, block_tokens=k)
         self.target = DecoderTargetBlock(decoder, cache)
         self.drafter = DSparkMegakernel(draft, self.drafter_max_len(cache, draft), k - 1)
-        self.spec = SpecStep(self.target, self.drafter)
+        self.spec = SpecStep(self.target, self.drafter, compile_accept=True)
+        self.reserve_steps = LaunchEpochs(
+            [
+                *decoder.block_runners.visit.launches.values(),
+                self.drafter.backbone,
+                self.drafter.head,
+                self.drafter.ctx,
+            ],
+            weights.config.num_visits,
+        ).reserve_steps
 
     def kernels(self) -> list[tuple]:
         return self.target.decoder.kernels(block=True) + self.drafter.kernels()

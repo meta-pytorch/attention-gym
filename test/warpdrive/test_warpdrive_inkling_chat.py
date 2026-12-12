@@ -6,8 +6,9 @@ from unittest.mock import Mock
 
 import pytest
 import typer
+from typer.testing import CliRunner
 
-from attn_gym.warpdrive.examples.inkling_megakernel import chat
+from attn_gym.warpdrive.examples.inkling_megakernel import chat, serve
 from attn_gym.warpdrive.examples.inkling_megakernel.chat import (
     SPEC_TOKENS,
     assistant_message,
@@ -123,6 +124,17 @@ def test_verify_tokens_pick_the_block(backend, given, k):
 def test_verify_tokens_rejects_other_blocks_and_backends(backend, given):
     with pytest.raises(typer.BadParameter, match="--verify-tokens"):
         check_options(ChatOptions(backend, verify_tokens=given))
+
+
+def test_server_passes_verify_width_to_the_chat_backend(monkeypatch):
+    cli = typer.Typer()
+    cli.command()(serve.main)
+    load = Mock(side_effect=typer.Exit())  # stop before listening for connections
+    monkeypatch.setattr(serve, "load_chat", load)
+    result = CliRunner().invoke(cli, ["--verify-tokens", "8"])
+    assert result.exit_code == 0, result.output
+    family, _, options = load.call_args.args
+    assert family is chat and verify_tokens(options) == 8
 
 
 def test_target_core_loop_override():

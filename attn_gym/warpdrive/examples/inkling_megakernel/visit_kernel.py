@@ -31,8 +31,8 @@ earliest unfinished row always has its producers finished (the MLP prologue's pr
 attention rows, which precede every MLP row of every CTA). The launch is cooperative, so the
 driver starts it only with all of its one-CTA-per-SM grid resident and rejects a grid that
 cannot be (CUDA error 720, e.g. under an MPS or green-context SM limit) instead of letting a
-kernel on another stream hold SMs that spinning CTAs wait for. The last CTA to finish advances
-the epoch, so one runner's launches may follow each other in a stream or a CUDA graph.
+kernel on another stream hold SMs that spinning CTAs wait for. Each CTA of the fixed grid
+advances its own copy of the epoch once per stream-ordered visit, including graph replays.
 
 Quantized experts add a second ring, ``meta`` (load warp -> compute warps), for each expert
 row's scales (``mlp_half``); ``InklingQuantVisitKernel``'s roles take its ends.
@@ -115,7 +115,6 @@ from attn_gym.warpdrive.examples.megakernel.formats import BF16, NVFP4
 from attn_gym.warpdrive.examples.megakernel.ring import kv_stages, ring_stages, tma_partition
 from attn_gym.warpdrive.examples.megakernel.table import InstructionTable
 from attn_gym.warpdrive.examples.megakernel.tagged import (
-    advance_epoch,
     fetch,
     load_words,
     scratch_offsets,
@@ -131,7 +130,8 @@ TENSOR_ARGS = (
     "trace_buffer", "state", "pos", "token", "embed", "embed_norm", "h", "attn_query",
     "attn_norms", "q_scale", "rel_scale", "rel_proj", "k_taps", "v_taps", "attn_conv", "ring_k",
     "ring_v", "ring_attn", "k_cache", "v_cache", "mlp_query", "post_norm", "mlp_conv",
-    "router_bias", "expert_scales", "ring_mlp", "mhalf", "messages", "out",
+    "router_bias", "expert_scales", "ring_mlp", "mhalf", "messages", "msg_block", "msg_partial",
+    "out",
 )  # fmt: skip
 
 
@@ -169,13 +169,16 @@ class VisitParams:
     act: cute.Tensor
     down: cute.Tensor
     gate: GateParams | None  # message gates (``messages`` kernels)
-    state: cute.Tensor  # int32 (2,): launch epoch, finished CTAs
+    state: cute.Tensor  # one 32-bit generation per CTA in this fixed grid
+    epoch: Int32
     pos: cute.Tensor  # int32 (1,) position of the token
     token: cute.Tensor  # int64 (1,) the token (read when ``embed_input``)
     embed: cute.Tensor  # (vocab rows, hidden) bf16 embedding table
     embed_norm: cute.Tensor  # (hidden,) bf16
     h: cute.Tensor  # (hidden,) bf16 visit input; written by CTA 0 when ``embed_input``
-    blocks: tuple  # MAX_BLOCKS (hidden,) bf16: the MLP half's completed blocks (below)
+    # Completed MLP blocks, padded with h: all MAX_BLOCKS pointers must refer to valid
+    # (tokens * hidden,) bf16 tensors because the multi-token prologue reads even unused slots.
+    blocks: tuple
     num_blocks: Int32  # the attention half's blocks: the first num_blocks of ``blocks``
     queries: Int32  # 0: the attention input is h itself (layer 0), 1: block residuals
     boundary: Int32  # 1: the layer starts a block: the residual restarts from the attention
@@ -202,16 +205,19 @@ class VisitParams:
     # rcp(1536 * weight denominator) (``megakernel.expert_scales``)
     expert_scales: cute.Tensor
     ring_mlp: cute.Tensor  # (RING, hidden) bf16
-    mhalf: cute.Tensor  # (GATES * GATE_RANK,) fp32 message halves (read when ``messages``)
-    messages: cute.Tensor  # (GATES, hidden) fp32
+    mhalf: cute.Tensor  # (GATES * GATE_RANK,) fp32 message halves (T=1, read when ``messages``)
+    messages: cute.Tensor  # (GATES, hidden) fp32 messages (T=1) or message queries (T>1)
+    msg_block: cute.Tensor  # (tokens * hidden,) bf16 previous pass's in12 (T>1)
+    msg_partial: cute.Tensor  # (tokens * hidden,) bf16 previous pass's out17 (T>1)
     out: cute.Tensor  # (hidden,) bf16 the visit's output
     # Tagged intermediates of multi-token launches only (``multi_kernel``).
     union: cute.Tensor | None = None  # the expert union
     o_in: cute.Tensor | None = None  # the merged o_proj inputs
     count: cute.Tensor | None = None  # finished ATTN items per q head (untagged counters)
     xin: cute.Tensor | None = None  # the shared prologues' input rows (untagged)
-    xmix: cute.Tensor | None = None  # their MIX values (untagged)
-    xamax: cute.Tensor | None = None  # the router inputs' amax (``multi_kernel.own_rows``)
+    xraw: cute.Tensor | None = None  # the prologues' fp32 block residuals (messages, untagged)
+    msg_raw: cute.Tensor | None = None  # folded fp32 messages (messages, untagged)
+    msg_xin: cute.Tensor | None = None  # folded bf16 rms(messages) (messages, untagged)
     flags: cute.Tensor | None = None  # their tokens' flags
 
 
@@ -223,7 +229,10 @@ class InklingVisitKernel(AttentionHalf, MlpHalf, InklingKernel):
     quantization of their inputs (``mlp_half``); ``stages``: weight
     ring depth in 16 KB stages."""
 
-    quantized_roles = False  # whether the roles take the ``meta`` ring
+    quantized_roles = False  # whether the roles take quantized expert weights
+    uses_meta_ring = False  # only the warp-MMA quantized roles stream scales through ``meta``
+    x_align = 16  # SMEM alignment of X (1024 when overlapped with SW128 operands)
+    prefetch_code = True  # stream large .text into L2 from idle padding warps
 
     def __init__(
         self,
@@ -277,17 +286,17 @@ class InklingVisitKernel(AttentionHalf, MlpHalf, InklingKernel):
             + 4 * (COMPUTE_WARPS + 1) * (HEAD_DIM + 2)
             + 4 * (self.route_rows * 2 * top_k + self.amax_floats + 2 * self.scale_columns)
             + self.extra_smem_bytes
-            + (META_STAGES * self.meta_stage_bytes if self.quantized else 0)
+            + (META_STAGES * self.meta_stage_bytes if self.uses_meta_ring else 0)
         )
         self.stages = ring_stages(fixed, stages, smem_bytes=smem_bytes, min_stages=1)
         self.smem_plan = SmemPlan()
         w = self.smem_plan.buffer("W", BFloat16, align=1024)
         kv = self.smem_plan.buffer("KV", BFloat16, align=1024, overlaps=w)
         stage_buffers = {"W": w, "KV": kv}
-        if self.quantized:
+        if self.uses_meta_ring:
             stage_buffers["QW"] = self.smem_plan.buffer("QW", Int32, align=1024, overlaps=w)
         stage_buffers |= self.extra_stage_buffers(w)
-        self.smem_plan.buffer("X", BFloat16, align=16)
+        self.smem_plan.buffer("X", BFloat16, align=self.x_align)
         self.smem_plan.buffer("RED", Float32, align=16)
         self.smem_plan.buffer("MIX", Float32, align=16)
         self.smem_plan.buffer("QKVS", Float32, align=16)
@@ -298,12 +307,12 @@ class InklingVisitKernel(AttentionHalf, MlpHalf, InklingKernel):
         self.smem_plan.buffer("AMAX", Float32, align=16)
         self.smem_plan.buffer("SCALES", Float32, align=16)
         self.extra_buffers()
-        if self.quantized:
+        if self.uses_meta_ring:
             meta = {"S": self.smem_plan.buffer("S", Int32, align=128)}
         # Compute reads stages with generic loads before TMA refills them; the layer emits the
         # fence.proxy.async on a Warps release of a Tma-filled ring.
         self.w = Ring(self.stages, Tma(STAGE_BYTES), Warps, buffer=stage_buffers)
-        if self.quantized:
+        if self.uses_meta_ring:
             self.meta = Ring(META_STAGES, Tma(self.meta_stage_bytes), Warps, buffer=meta)
         self.csync = NamedBarrier(threads=COMPUTE_THREADS)
         self.work = WorkStream(mapping=InstructionTable(words=WORDS), schedule=StaticPersistent())
@@ -345,6 +354,26 @@ class InklingVisitKernel(AttentionHalf, MlpHalf, InklingKernel):
         """The SMEM buffer and TMA box of the attention's weight atoms (``weight_atom``)."""
         return "W", (ROWS, TILE_K)
 
+    @cute.jit
+    def gate_params(self, tma, gtensors, tagged: dict, tensors: dict):
+        """The kernel's ``GateParams`` (None without messages): the gates' TMA partitions over
+        the attention weight stages (``weight_target``), their tagged buffers (popped from
+        ``tagged``) and the ``mhalf``/``messages`` argument tensors."""
+        if cutlass.const_expr(not self.messages):
+            return None
+        name, box = self.weight_target()
+        parts = [tma_partition(atom, self.buffer(name), g, box) for atom, g in zip(tma, gtensors)]
+        return GateParams(
+            tma=tuple(tma),
+            gmem=tuple(part[1] for part in parts),
+            h_part=tagged.pop("h_part"),
+            gated=tagged.pop("gated"),
+            mhalf=tensors["mhalf"],
+            messages=tensors["messages"],
+            msg_block=tensors["msg_block"],
+            msg_partial=tensors["msg_partial"],
+        )
+
     def extra_layouts(self) -> dict:
         """Layouts of ``extra_buffers``."""
         return {}
@@ -383,7 +412,7 @@ class InklingVisitKernel(AttentionHalf, MlpHalf, InklingKernel):
             meta = meta.views(S=p.sS)
         else:
             w = w.views(W=p.sW, KV=p.sKV)
-        epoch = p.state[0] + 1
+        epoch = p.epoch
         pos = Int32(p.pos[0])
         lane = cute.arch.lane_idx()
         routed = Int32(0)
@@ -404,7 +433,7 @@ class InklingVisitKernel(AttentionHalf, MlpHalf, InklingKernel):
         """The compute warps' rows; ``meta``: the ``meta`` ring's consumer (quantized experts),
         else None. Returns the ends."""
         tid, warp, lane = me.tid, me.warp, me.lane
-        epoch = p.state[0] + 1
+        epoch = self.retire_cta_epoch(p, tid)
         pos = Int32(p.pos[0])
         with self.trace_region("normalize"):
             self.attention_prologue(p, tid, warp, lane)
@@ -434,8 +463,13 @@ class InklingVisitKernel(AttentionHalf, MlpHalf, InklingKernel):
                     p, w, meta, op, a, b, held, abuf, quantized, epoch, tid, warp, lane
                 )
             work.advance()
-        advance_epoch(p.state, epoch, tid)
         return w, meta, work
+
+    @cute.jit
+    def retire_cta_epoch(self, p, tid):
+        if tid == 0:
+            p.state[cute.arch.block_idx()[0]] = p.epoch
+        return p.epoch
 
     # ------------------------------------------------------------ compute helpers
 
@@ -521,6 +555,18 @@ class InklingVisitKernel(AttentionHalf, MlpHalf, InklingKernel):
 
     # ----------------------------------------------------------------- kernel
 
+    params_type = VisitParams
+    fake_expert_args = fake_expert_args
+
+    def begin_visit(self, bound, layouts: dict) -> dict:
+        """Allocate the visit's storage and return any additional expert operands."""
+        self.begin_roles(work=bound, layouts=layouts)
+        return {}
+
+    def tma_buffer(self, name: str, box: tuple[int, ...]) -> cute.Tensor:
+        """Stage buffer viewed in the TMA atom's element type and tile order."""
+        return self.buffer(name)
+
     @cute.kernel
     def kernel(self, tma, gtensors, gate_tma, gate_g, scratch, tensors, blocks, bound, flags):
         layouts = (
@@ -542,7 +588,7 @@ class InklingVisitKernel(AttentionHalf, MlpHalf, InklingKernel):
             }
             | self.extra_layouts()
         )
-        if cutlass.const_expr(self.quantized):
+        if cutlass.const_expr(self.uses_meta_ring):
             layouts["QW"] = cute.make_layout(
                 (ROWS, STAGE_WORDS, self.stages), stride=(STAGE_WORDS, 1, ROWS * STAGE_WORDS)
             )
@@ -550,7 +596,17 @@ class InklingVisitKernel(AttentionHalf, MlpHalf, InklingKernel):
                 (1, self.meta_subtiles, self.scale_words, META_STAGES),
                 stride=(0, self.scale_words, 1, self.meta_subtiles * self.scale_words),
             )
-        self.begin_roles(work=bound, layouts=layouts)
+        # Every CTA runs once per stream-ordered visit of this fixed grid. Its own counter
+        # thus names the same generation as every other CTA's, without a grid-wide atomic.
+        # The entry barrier in run_roles orders all role readers before thread 0 retires it.
+        state = tensors[TENSOR_ARGS.index("state")]
+        epoch = (
+            cute.arch.load(
+                state.iterator + cute.arch.block_idx()[0], Int32, sem="relaxed", scope="cta"
+            )
+            + 1
+        )
+        expert_fields = self.begin_visit(bound, layouts)
         # Materialize the argument tensors in converged code: a first use inside one role's
         # branch would not dominate the other roles' uses.
         tensors = {k: cute.make_tensor(t.iterator, t.layout) for k, t in zip(TENSOR_ARGS, tensors)}
@@ -561,31 +617,24 @@ class InklingVisitKernel(AttentionHalf, MlpHalf, InklingKernel):
         n_attn = len(self.matrices) + 1
         targets = [self.weight_target()] * n_attn + [("KV", (BLOCK, HEAD_DIM))] * 2
         targets += self.mlp_targets()
-        parts, views = [], {}
-        for atom, g, (name, box) in zip(tma, gtensors, targets):
-            part = tma_partition(atom, self.buffer(name), g, box)
-            parts.append(part)
-            views.setdefault(name, StageView(part[0], axis=cute.rank(part[0]) - 1))
-        gate = self.gate_params(self.buffer("W"), gate_tma, gate_g, tagged, tensors)
-        if cutlass.const_expr("W" not in views and self.messages):
-            # Multi-token launches load only GATEMIX's [F | G] rows through the linear view.
-            part = tma_partition(gate_tma[1], self.buffer("W"), gate_g[1], (ROWS, TILE_K))
-            views["W"] = StageView(part[0], axis=1)
+        partitions, views = [], {}
+        for atom, g, (name, box) in zip(tma, gtensors, targets, strict=True):
+            stage, tiles = tma_partition(atom, self.tma_buffer(name, box), g, box)
+            partitions.append(tiles)
+            views.setdefault("s" + name, StageView(stage, axis=cute.rank(stage) - 1))
+        # Optional weight/scale views depend on the GEMV implementation.
+        for name in ("sW", "sQW", "sWS", "sQWS", "sS"):
+            views.setdefault(name, None)
+        gate = self.gate_params(gate_tma, gate_g, tagged, tensors)
         num_blocks, queries, boundary, embed_input = flags
-        gmem = tuple(part[1] for part in parts)
-        params = VisitParams(
+        gmem = tuple(partitions)
+        params = self.params_type(
             tma_attn=tuple(tma[:n_attn]),
             gmem_attn=gmem[:n_attn],
             tma_kv=tuple(tma[n_attn : n_attn + 2]),
             gmem_kv=gmem[n_attn : n_attn + 2],
             tma_mlp=tuple(tma[n_attn + 2 :]),
             gmem_mlp=gmem[n_attn + 2 :],
-            sW=views.get("W"),
-            sKV=views["KV"],
-            sQW=views.get("QW"),
-            sWS=views.get("WS"),
-            sQWS=views.get("QWS"),
-            sS=views.get("S"),
             xs=self.buffer("X"),
             red=self.buffer("RED"),
             mix=self.buffer("MIX"),
@@ -596,11 +645,14 @@ class InklingVisitKernel(AttentionHalf, MlpHalf, InklingKernel):
             scales=self.buffer("SCALES"),
             uni=self.buffer("UNI") if self.tokens > 1 else None,
             gate=gate,
+            epoch=epoch,
             blocks=blocks,
             num_blocks=num_blocks,
             queries=queries,
             boundary=boundary,
             embed_input=embed_input,
+            **views,
+            **expert_fields,
             **tagged,
             **tensors,
         )
@@ -642,6 +694,8 @@ class InklingVisitKernel(AttentionHalf, MlpHalf, InklingKernel):
         gate_fg: cute.Tensor,
         mhalf: cute.Tensor,
         messages: cute.Tensor,
+        msg_block: cute.Tensor,
+        msg_partial: cute.Tensor,
         embed: cute.Tensor,
         embed_norm: cute.Tensor,
         h: cute.Tensor,
@@ -674,12 +728,12 @@ class InklingVisitKernel(AttentionHalf, MlpHalf, InklingKernel):
         pairs = weights + caches + self.mlp_atoms(router, w13, w2, s13, s2)
         gate_pairs = []
         if cutlass.const_expr(self.messages):
-            gate_pairs = gate_atoms(gate_down, gate_fg, self.hidden, self.weight_atom)
+            gate_pairs = gate_atoms(gate_down, gate_fg, self.hidden, self.weight_atom, self.tokens)
         bound = self.work.bind(table, workspace, max_ctas)
         tensors = (trace_buffer, state, pos, token, embed, embed_norm, h, attn_query, attn_norms,
                    q_scale, rel_scale, rel_proj, k_taps, v_taps, attn_conv, ring_k, ring_v,
                    ring_attn, k_cache, v_cache, mlp_query, post_norm, mlp_conv, router_bias,
-                   expert_scales, ring_mlp, mhalf, messages, out)  # fmt: skip
+                   expert_scales, ring_mlp, mhalf, messages, msg_block, msg_partial, out)  # fmt: skip
         self.kernel.set_name_prefix(self.get_name())
         self.kernel(
             tuple(a for a, _ in pairs),
@@ -699,6 +753,7 @@ class InklingQuantVisitKernel(InklingVisitKernel):
     (``experts_format`` "nvfp4" or "mxfp8")."""
 
     quantized_roles = True
+    uses_meta_ring = True
 
     @role(warps=COMPUTE_WARPS, regs=LOAD_REGS)
     @cute.jit
@@ -717,7 +772,7 @@ def visit_kernel_class(experts_format: str) -> type[InklingVisitKernel]:
 
 
 @jit_cache
-def compile_visit_kernel(op: InklingVisitKernel):
+def compile_visit_kernel(op: InklingVisitKernel, gpu_arch: str):
     """One compile per layer kind and experts format serves every visit, layer and position:
     weights, caches and states are arguments; the position, token, block count, query,
     boundary and embedding flags and the cache capacity are read at run time."""
@@ -760,7 +815,7 @@ def compile_visit_kernel(op: InklingVisitKernel):
         make_fake_compact_tensor(tap_dtype, tap_shape, assumed_align=tap_align),
         make_fake_compact_tensor(f32, (h, op.conv_kernel), assumed_align=4),  # attention conv
         make_fake_compact_tensor(bf16, (e, h)),  # router (bf16-exact copy)
-        *fake_expert_args(op),
+        *op.fake_expert_args(),
         make_fake_compact_tensor(f32, (e,), assumed_align=4),  # router bias
         make_fake_compact_tensor(f32, (2, e + 1), assumed_align=4),  # expert scales
         make_fake_compact_tensor(f32, (1, h), assumed_align=4),  # MLP query
@@ -784,9 +839,10 @@ def compile_visit_kernel(op: InklingVisitKernel):
         make_fake_compact_tensor(bf16, (nt * h,), assumed_align=2),  # out
         make_fake_compact_tensor(Int64, (cute.sym_int(),)),  # trace buffer (globaltimer only)
         make_fake_compact_tensor(Int64, (scratch_offsets(op.scratch_shapes)[1],)),
-        make_fake_compact_tensor(Int32, (2,), assumed_align=4),
+        make_fake_compact_tensor(Int32, (cute.sym_int(),), assumed_align=4),
         make_fake_compact_tensor(Int32, (cute.sym_int(), WORDS)),
         make_fake_compact_tensor(Int32, (cute.sym_int(),)),
         Int32(1),
+        gpu_arch=gpu_arch,
         name=op.get_name(),
     )

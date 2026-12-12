@@ -7,6 +7,7 @@ import importlib
 import importlib.util
 import json
 import re
+from contextlib import contextmanager, nullcontext
 from dataclasses import fields
 from types import SimpleNamespace
 
@@ -126,6 +127,117 @@ def test_eager_backend_streams_each_run_before_the_next():
     assert streamed == [(1 + r * SYNC_EVERY, r * SYNC_EVERY) for r in (1, 2)] + [
         (2 * SYNC_EVERY + 4, 3 * SYNC_EVERY)
     ]
+
+
+@pytest.mark.parametrize("capturable", [True, False], ids=["replay", "eager"])
+def test_callback_can_switch_streams_between_token_readbacks(monkeypatch, capturable):
+    # Model independent CUDA queues on the CPU. Waiting for one stream must not complete a
+    # producer or D2H copy queued on the other, regardless of the machine's scheduling.
+    class Stream(list):
+        def synchronize(self):
+            while self:
+                self.pop(0)()
+
+    saved, other = Stream(), Stream()
+    current = saved
+
+    @contextmanager
+    def use(stream):
+        nonlocal current
+        previous, current = current, stream
+        try:
+            yield
+        finally:
+            current = previous
+
+    rows = torch.zeros((1, 2), dtype=torch.long)
+    rows[0, 0] = 1
+    host = rows.clone()
+
+    class Readback:
+        def copy_(self, src, *, non_blocking):
+            assert non_blocking
+            current.append(lambda: host.copy_(src))
+
+        def tolist(self):
+            return host.tolist()
+
+    def run():
+        current.append(lambda: rows[0, 1].add_(1))
+
+    def on_token(*_):
+        nonlocal current
+        current = other
+
+    cuda = SimpleNamespace(current_stream=lambda *_: current, stream=use)
+    runtime = SimpleNamespace(cuda=cuda, empty_like=lambda *args, **kwargs: Readback())
+    monkeypatch.setattr(chat_module, "torch", runtime)
+    chat = Chat.__new__(Chat)
+    chat.model = SimpleNamespace(
+        backend=SimpleNamespace(capturable=capturable), max_len=32, stops=set()
+    )
+    chat.pos, chat.cached = torch.zeros(1), [0]
+    chat.decoder = lambda _: (run, torch.zeros(1, dtype=torch.long), rows)
+    chat.prefill = lambda _: (torch.tensor([1.0]), 1)
+    assert chat.generate([0], 4, 0.0, on_token).tokens == [0, 1, 2, 3]
+    assert current is other
+
+    def cancel(*args):
+        on_token(*args)
+        return False
+
+    current = saved
+    chat.generate([0], 4, 0.0, cancel)
+    assert current is other
+    assert not saved, "the next turn may reuse the buffers on the callback's stream"
+
+    def abort(*args):
+        on_token(*args)
+        raise RuntimeError("interrupted")
+
+    current = saved
+    with pytest.raises(RuntimeError, match="interrupted"):
+        chat.generate([0], 4, 0.0, abort)
+    assert not saved, "an exception must also wait for the in-flight replay"
+
+
+@pytest.mark.parametrize("capturable", [True, False], ids=["replay", "eager"])
+def test_failed_callback_rebuilds_rolling_cache(monkeypatch, capturable):
+    # A short convolution reads its predecessor from a ring; two runs overwrite the prompt's
+    # last slot. CPU storage and synchronous readback keep this independent of CUDA scheduling.
+    ring = [0] * (2 * SYNC_EVERY)
+
+    def prefill(ids, start):
+        for i, token in enumerate(ids, start):
+            previous = ring[(i - 1) % len(ring)] if i else 0
+            ring[i % len(ring)] = token
+        return F.one_hot(torch.tensor((previous + token + 1) % VOCAB), VOCAB).float()
+
+    stream = SimpleNamespace(synchronize=lambda: None)
+    cuda = SimpleNamespace(current_stream=lambda *_: stream, stream=nullcontext)
+    monkeypatch.setattr(
+        chat_module, "torch", SimpleNamespace(cuda=cuda, empty_like=lambda t, **_: t.clone())
+    )
+    backend = SimpleNamespace(
+        capturable=capturable, step=lambda token, pos: prefill([token.item()], pos.item())
+    )
+    chat = Chat.__new__(Chat)
+    chat.model = SimpleNamespace(backend=backend, prefill=prefill, max_len=128, stops=set())
+    chat.pos, chat.cached = torch.zeros(1, dtype=torch.int32), []
+    fed = torch.zeros(1, dtype=torch.long)
+    rows = torch.ones(SYNC_EVERY, 2, dtype=torch.long)
+    chat.decoder = lambda t: (lambda: chat.steps(fed, rows, t), fed, rows)
+
+    def interrupt(tokens, elapsed):
+        if len(tokens) > 1 + SYNC_EVERY:
+            raise RuntimeError("callback interrupted")
+
+    prompt = [7, 8, 9, 10]
+    with pytest.raises(RuntimeError, match="callback interrupted"):
+        chat.generate(prompt, 32, 0.0, interrupt)
+    extended = [*prompt, 11]
+    resumed, _ = chat.prefill(extended)
+    assert torch.equal(resumed, prefill(extended, 0)), "extension must match a fresh prefill"
 
 
 class SpecCountingBackend(CountingBackend):
@@ -266,6 +378,67 @@ def test_prepare_compiles_cold_kernels_then_captures(capsys):
     graph = chat.graphs[0.0]
     chat.reply("hi", None, 0.0, lambda *_: None)
     assert model.prefills == [(0, 3)] and chat.graphs == {0.0: graph}
+
+
+def epoch_buffers(device):
+    from attn_gym.warpdrive.examples.megakernel.launch import Launch, LaunchEpochs
+
+    # Keep references to the buffers a graph captures: replacing them instead of clearing
+    # them would leave stale tags live. This model advances the shared state three times a step.
+    launch = Launch.__new__(Launch)
+    launch.state = torch.zeros(2, dtype=torch.int32, device=device)
+    launch.scratch = torch.zeros(8, dtype=torch.int64, device=device)
+    return launch.state, launch.scratch, LaunchEpochs([launch], per_step=3)
+
+
+@needs_cutedsl
+def test_prefill_retires_launch_epochs_before_feeding_new_tokens():
+    state, scratch, budget = epoch_buffers("cpu")
+    budget.reserve_steps((2**32 - 1) // 3 - 1)  # one step left, but prefill needs two
+    state[0] = -1
+    scratch.fill_(-1)
+
+    def prefill(ids, start):
+        assert not scratch.any(), "prefill must not see tags from a previous generation"
+        state[0].add_(3 * len(ids))
+        return torch.zeros(1)
+
+    chat = Chat.__new__(Chat)
+    chat.cached = [0]
+    chat.model = SimpleNamespace(
+        backend=SimpleNamespace(reserve_steps=budget.reserve_steps), prefill=prefill
+    )
+    chat.prefill([0, 1, 2])
+    assert state[0].item() == 6
+
+
+@needs_cuda
+@needs_cutedsl
+@pytest.mark.parametrize("phase", ["capture", "replay"])
+def test_chat_retires_launch_epochs_before_generation_reuse(phase):
+    model = FakeModel(stop_at=100)
+    chat = Chat(model)
+    state, scratch, budget = epoch_buffers("cuda")
+    model.backend.reserve_steps = budget.reserve_steps
+    step = model.backend.step
+
+    def advance(token, pos):
+        state[0].add_(3)
+        return step(token, pos)
+
+    model.backend.step = advance
+    if phase == "replay":
+        run, _, _ = chat.decoder(0.0)
+    # Fast-forward right to the last usable generation without billions of launches.
+    budget.reserve_steps((2**32 - 1) // 3 - (2 * SYNC_EVERY if phase == "replay" else 0))
+    state[0] = -1
+    scratch.fill_(-1)
+    if phase == "capture":
+        chat.decoder(0.0)
+    else:
+        run()
+    assert not scratch.any()
+    assert state[0].item() == 3 * SYNC_EVERY
 
 
 class RecordingBackend(CountingBackend):

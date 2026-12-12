@@ -133,8 +133,10 @@ cute.arch.mbarrier_arrive(empty)
 
 `attn_gym.warpdrive.ptx_check.check_tcgen05_sync(ptx)` reports every intraprocedural path of a
 compiled kernel's PTX where one is missing, counting a guarded fence, commit or wait as possibly
-skipped and rejecting calls; `capture_ptx(dir)` dumps the PTX of an uncached compile. It does
-not check that an in-loop handoff completed its TMEM loads and stores before the signal.
+skipped. Calls are rejected except for the non-returning `__assertfail` and a code-prefetch
+helper whose body the checker verifies contains only synchronization-neutral instructions.
+`capture_ptx(dir)` dumps the PTX of an uncached compile. The check does not establish that an
+in-loop handoff completed its TMEM loads and stores before the signal.
 
 ### TMEM copy completion at teardown
 

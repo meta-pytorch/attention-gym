@@ -27,6 +27,7 @@ from cutlass import BFloat16, Float32, Int32, cute
 
 from attn_gym.warpdrive import Consumer, Local, StageView, WorkCursor, role
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
+from attn_gym.warpdrive.examples.inkling_megakernel.block_message import block_message_row
 from attn_gym.warpdrive.examples.inkling_megakernel.common import (
     GATE_RANK,
     GATE_TILES,
@@ -43,7 +44,11 @@ from attn_gym.warpdrive.examples.megakernel.constants import (
 )
 from attn_gym.warpdrive.examples.megakernel.gemv import gemv_tile, owns_row
 from attn_gym.warpdrive.examples.megakernel.multi_gemv import finish, gemv_bf16
-from attn_gym.warpdrive.examples.megakernel.regmath import cta_sum, fp32, fp32_reciprocal
+from attn_gym.warpdrive.examples.megakernel.regmath import (
+    cta_sum,
+    fp32,
+    fp32_reciprocal,
+)
 
 MSG = 0
 
@@ -154,64 +159,18 @@ class InklingMsgKernel(MatrixRowsKernel):
 
     @cute.jit
     def compute_tokens(self, p: MsgParams, w, work, me):
-        """``compute`` for a block of tokens: the states are token-major; each token's state
-        norms, query dots and message norms reduce together (one ``cta_sum`` each for the
-        block), the states are reread rather than held, and each tile streams once for every
-        token's message. ``messages[query, t * hidden + i]``, ``mhalf[row * tokens + t]``."""
+        """Standalone block messages use the folded visit's row math and own only the GEMV."""
         tid, warp, lane = me.tid, me.warp, me.lane
         h, nt = self.hidden, self.tokens
-        per = h // COMPUTE_THREADS
-        inv_h = fp32_reciprocal(h)
-        squares = []
-        for t in cutlass.range_constexpr(nt):
-            for state in (p.block, p.partial):
-                ss = Float32(0.0)
-                for r in cutlass.range_constexpr(per):
-                    v = Float32(state[t * h + r * COMPUTE_THREADS + tid])
-                    ss = ss + v * v
-                squares.append(ss)
-        squares = cta_sum(p.red, self.csync, squares, 0, warp, lane)
-        rinv = cute.make_rmem_tensor((2 * nt,), Float32)
-        for n in cutlass.range_constexpr(2 * nt):
-            rinv[n] = cute.math.rsqrt(squares[n] * inv_h + Float32(1e-6))
-        scale = fp32(h**-0.5)
         while work.valid:
             _op, tile, _b, _row = work.item
             query = tile // GATE_TILES
-            dots = []
             for t in cutlass.range_constexpr(nt):
-                d0 = Float32(0.0)
-                d1 = Float32(0.0)
-                for r in cutlass.range_constexpr(per):
-                    k = r * COMPUTE_THREADS + tid
-                    q = p.queries[query, k]
-                    d0 = d0 + q * (Float32(p.block[t * h + k]) * rinv[2 * t])
-                    d1 = d1 + q * (Float32(p.partial[t * h + k]) * rinv[2 * t + 1])
-                dots += [d0, d1]
-            dots = cta_sum(p.red, self.csync, dots, 1, warp, lane)
-            probs = []
-            for t in cutlass.range_constexpr(nt):
-                s0, s1 = dots[2 * t] * scale, dots[2 * t + 1] * scale
-                top = cutlass.max(s0, s1)
-                e0, e1 = cute.math.exp(s0 - top), cute.math.exp(s1 - top)
-                total = e0 + e1
-                probs.append((e0 / total, e1 / total))
-            norms = []
-            for t in cutlass.range_constexpr(nt):
-                ss = Float32(0.0)
-                for r in cutlass.range_constexpr(per):
-                    k = r * COMPUTE_THREADS + tid
-                    m = self.message(p, probs[t], rinv, t, k)
-                    ss = ss + m * m
-                    if tile % GATE_TILES == 0:
-                        p.messages[query, t * h + k] = m
-                norms.append(ss)
-            norms = cta_sum(p.red, self.csync, norms, 2, warp, lane)
-            for t in cutlass.range_constexpr(nt):
-                rm = cute.math.rsqrt(norms[t] * inv_h + Float32(self.rms_eps))
-                for r in cutlass.range_constexpr(per):
-                    k = r * COMPUTE_THREADS + tid
-                    p.xs[t, k] = BFloat16(self.message(p, probs[t], rinv, t, k) * rm)
+                block_message_row(
+                    p.block, p.partial, p.queries[query, None], t,
+                    p.messages[query, None], t * h, tile % GATE_TILES == 0, p.xs[t, None], 0,
+                    h, self.rms_eps, p.red, self.csync, tid, warp, lane,
+                )  # fmt: skip
             self.csync.sync()
             rows = [min(t, nt - 1) for t in range(MMA_N)]
             acc, w = gemv_bf16(w, p.xs, rows, 0, self.hidden_k_tiles, warp, lane)
@@ -221,15 +180,6 @@ class InklingMsgKernel(MatrixRowsKernel):
                 p.mhalf[(tile * ROWS + tid // MMA_N) * nt + t] = v
             work.advance()
         return w, work
-
-    @cute.jit
-    def message(self, p, probs, rinv, t, k):
-        """Element ``k`` of token ``t``'s message: the convex mix of its normalized states (in
-        ``compute``'s operation order)."""
-        acc = Float32(0.0)
-        acc = acc + probs[0] * (Float32(p.block[t * self.hidden + k]) * rinv[2 * t])
-        acc = acc + probs[1] * (Float32(p.partial[t * self.hidden + k]) * rinv[2 * t + 1])
-        return acc
 
     @cute.kernel
     def kernel(self, tma, gtensor, tensors, bound):
@@ -275,22 +225,25 @@ class InklingMsgKernel(MatrixRowsKernel):
 
 
 @jit_cache
-def compile_msg_kernel(op: InklingMsgKernel):
+def compile_msg_kernel(op: InklingMsgKernel, gpu_arch: str):
     """One compile serves every pass and core-layer count: the gates' down projections
     ``(messages * GATE_RANK, 2 * hidden)`` bf16, their message queries, both states and the
     outputs are arguments; the table lists the down projections' 32-row tiles."""
     bf16, f32 = BFloat16, Float32
     h, nt = op.hidden, op.tokens
+    # Only the block path vectorizes the state, query and message accesses.
+    state_align, message_align = (2, 4) if nt == 1 else (16, 16)
     return compile_tvm_ffi(
         op,
         make_fake_compact_tensor(bf16, (cute.sym_int(divisibility=GATE_RANK), 2 * h)),
-        make_fake_compact_tensor(f32, (cute.sym_int(), h), assumed_align=4),
-        make_fake_compact_tensor(bf16, (nt * h,), assumed_align=2),
-        make_fake_compact_tensor(bf16, (nt * h,), assumed_align=2),
-        make_fake_compact_tensor(f32, (cute.sym_int(), nt * h), assumed_align=4),
+        make_fake_compact_tensor(f32, (cute.sym_int(), h), assumed_align=message_align),
+        make_fake_compact_tensor(bf16, (nt * h,), assumed_align=state_align),
+        make_fake_compact_tensor(bf16, (nt * h,), assumed_align=state_align),
+        make_fake_compact_tensor(f32, (cute.sym_int(), nt * h), assumed_align=message_align),
         make_fake_compact_tensor(f32, (cute.sym_int(divisibility=GATE_RANK),), assumed_align=4),
         make_fake_compact_tensor(Int32, (cute.sym_int(), WORDS)),
         make_fake_compact_tensor(Int32, (cute.sym_int(),)),
         Int32(1),
+        gpu_arch=gpu_arch,
         name=op.get_name(),
     )

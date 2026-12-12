@@ -118,11 +118,17 @@ def block_max(x, n: int, lanes: int = 1) -> Float32:
     return group_reduce(partial(f32_op, "max"), m, lanes)
 
 
+@cute.jit
 def nvfp4_globals(amax) -> tuple:
     """``(encoder / 6, encoder / 4, decoder, outer)`` of a row with maximum ``amax``: the
     encoder pre-multiplied by each candidate's factor, as vLLM's per-block products are."""
-    encoder = f32_op("min", f32_op("div.rn", Float32(NVFP4_GLOBAL), amax), Float32(FP32_MAX))
-    decoder = f32_op("div.rn", Float32(1.0), encoder)
+    # A zero row saturates the encoder; its correctly rounded reciprocal is 2^-128.
+    # Handle it without entering ptxas's out-of-line IEEE division slow path.
+    encoder = Float32(FP32_MAX)
+    decoder = Float32(2.0**-128)
+    if amax != 0.0:
+        encoder = f32_op("min", f32_op("div.rn", Float32(NVFP4_GLOBAL), amax), Float32(FP32_MAX))
+        decoder = f32_op("div.rn", Float32(1.0), encoder)
     return (
         f32_op("mul.rn", encoder, Float32(fp32(1.0 / 6.0))),
         f32_op("mul.rn", encoder, Float32(0.25)),
@@ -138,13 +144,21 @@ def pairwise_sum(values: list) -> Float32:
     return values[0]
 
 
+@cute.jit
+def nvfp4_inverse(scale, decoder) -> Float32:
+    """Saturated RN reciprocal of the block scale, including a scale rounded to zero."""
+    den = f32_op("mul.rn", scale, decoder)
+    inverse = Float32(FP32_MAX)
+    if den != 0.0:
+        inverse = f32_op("min", f32_op("div.rn", Float32(1.0), den), inverse)
+    return inverse
+
+
 def nvfp4_candidate(x, n: int, lanes: int, scale, decoder, outer) -> tuple:
     """``(values, codes, error)`` of a block's ``n`` fp32 values ``x`` per lane quantized with
     block scale ``scale`` (fp32 value of an e4m3): ``n / 2`` bf16x2 words of E2M1 values and
     code bytes, and the block's pairwise-tree error sum over its ``lanes`` lanes."""
-    inverse = f32_op(
-        "min", f32_op("div.rn", Float32(1.0), f32_op("mul.rn", scale, decoder)), Float32(FP32_MAX)
-    )
+    inverse = nvfp4_inverse(scale, decoder)
     words, codes, errors = [], [], []
     for j in range(n // 2):
         a, b = x[2 * j], x[2 * j + 1]

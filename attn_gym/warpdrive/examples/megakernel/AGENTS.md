@@ -84,19 +84,32 @@ constructor (Qwen's `check_model`):
 - **Epochs.** Tagged words carry the epoch of their dependency chain: the launches whose words
   feed each other share one epoch and one scratch (Qwen: a step's layer launches, which overlap
   under programmatic dependent launch; Inkling: each launch alone, its next launch ordered by
-  the stream). Every CTA reads the epoch at its start; the chain's final launch advances it in
-  its last CTA (`tagged.advance_epoch`), once every CTA of that launch has read it. Retire an
+  the stream). A shared epoch advances in the last CTA of the chain's final launch
+  (`tagged.advance_epoch`), once every CTA of that launch has read it. Inkling visits instead
+  keep an epoch per CTA of their fixed grid: all its CTAs increment exactly once per launch.
+  Each reads its own epoch before its entry barrier and updates its own slot afterwards. Retire an
   epoch only when no launch of the chain can still poll for it: the next run of the chain must
   start after the final launch's CTAs finished reading (stream order or a dependent-launch
   wait), and a launch of another chain must not share the scratch while this one runs. The
-  runner owns the chain's scratch and `state` (`[epoch, finished-CTA counter per launch]`;
-  `launch.Launch` for one-launch chains).
+  runner owns the chain's scratch and generation `state` (`launch.Launch` for one-launch
+  chains). Inkling's native MXFP8 expert tiles also use an
+  untagged last-finisher counter per active slot: exactly `gate_tiles` GATEUP tiles increment
+  it, and the last restores zero before publishing `act_ready`. The T=8 native NVFP4 queue
+  uses the low int32 of the final padded `act_ready` word (`slots * SLOT_LINE_I64 - 1`),
+  rather than adding a scratch field and shifting offsets. Each valid ticket claims one
+  successor, even a terminal one: exactly `queue_size(union)` increments per visit. The
+  claimant that sees `queue_size(union) - 1` restores zero for the next stream-ordered visit.
+  `launch.LaunchEpochs` clears all scratch (including both kinds of counters) and state in
+  stream order before the epoch wraps.
 - **K/V stores after TMA reads.** The new K/V row lands in a cache block that attention rows
   read through TMA (the async proxy). Order its generic store after every TMA read that uses
   the row: within a CTA, after its loads completed (Qwen's writing GQA group; the other groups
   read the block but mask the row, so the race cannot reach a result); across CTAs, with
   `fence.proxy.async` and a release/acquire handoff from the readers (the protocol in
-  `inkling_megakernel.attn_half`'s docstring).
+  `inkling_megakernel.attn_half`'s docstring). In Inkling's multi-token visit, each OPROJ
+  cache writer publishes its O partial (and the residual on the last split) before acquiring the
+  overlapping TMA reads and committing K/V. Only later stream-ordered launches read those new
+  rows from the cache.
 - **Masked rows.** Cache rows past the position or outside the window hold stale values, NaN
   included. A masked score does not stop `0 * NaN = NaN` in a product, so such rows must never
   reach a GEMV or MMA. Tests fill unused rows with NaN.
@@ -143,9 +156,9 @@ A checkpoint can declare how its experts' inputs are quantized (Inkling 2 Mini's
 dequantize-to-bf16 numerics, and the model's oracle defines them
 (`inkling_megakernel.ref.ExpertQuant`, `declared_experts_out`):
 
-- each expert input row (a token's MLP input; each routed row's SwiGLU) is quantized once
-  (`act_quant.quantize_rows`) and replaced by its exact bf16 block values, so the existing bf16
-  GEMVs and MMAs run unchanged; the weights decode to their block values;
+- the dot product uses the block values of both the expert input row (a token's MLP input or
+  a routed row's SwiGLU) and the weights. The bf16 engines decode those values explicitly;
+  the native `tcgen05` expert engine consumes packed codes and block scales;
 - the fp32 dot product is multiplied by the NVFP4 row scale `(x_amax * w_amax[e]) * rcp(1536 *
   w_den)` (`act_quant.row_scale`; MXFP8 has none) before its bf16 rounding;
 - the routing weight multiplies the SwiGLU before the down input's quantization, and a token's
@@ -194,11 +207,17 @@ maximum (`act_quant.cta_max`) per row set.
   oracle:
   `InklingDecoder` and the chat's `megakernel-spec` take `inkling_megakernel.spec.BLOCK_TOKENS`
   (2, 4 and 8), `spec-torch` 2..8.
-- Inkling's block form quantizes a token's MLP input once, in the CTA that shares it, and each
-  DOWN item quantizes its slot's activation rows itself as it fetches them. Electing one item
-  per slot to quantize for the others (the slot's last GATEUP item, or its first DOWN item)
-  made the others wait for it: 1.3-1.4x slower block steps. Per-item quantization is amortized
-  over `DOWN_TILES` = 6 row tiles (2 before the quantization: 6.8-8.4% slower launches).
+- On Inkling's warp-MMA expert path, the CTA that shares a token's MLP input quantizes it
+  once. Each DOWN item quantizes its slot's activation rows as it fetches them, amortized
+  over `DOWN_TILES` = 6 row tiles (2 tiles: 6.8-8.4% slower launches). On this path, electing
+  one GATEUP or DOWN item per slot to quantize for the others made block steps 1.3-1.4x slower.
+- The native `tcgen05` expert path instead stages packed activation codes and scales for its
+  MMAs. NVFP4 needs a whole row's maximum: at T=8 a per-visit ticket queue (`dynamic_moe`)
+  assigns each routed row; shorter blocks use static row assignments. In both cases the owner
+  waits for the slot's GATEUP tiles, quantizes the row and publishes its ready tag. MXFP8
+  needs only block-local scales: each GATEUP tile quantizes its own blocks inline, and the
+  last tile publishes the slot's ready tag (see **Epochs**). DOWN acquires the tags before
+  reading codes and scales.
 
 ## Not shared yet
 

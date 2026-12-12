@@ -110,6 +110,13 @@ class MultiTokenBackend(Protocol):
     def decode(self, token: torch.Tensor, pos: torch.Tensor, out: torch.Tensor) -> None: ...
 
 
+@runtime_checkable
+class EpochLimitedBackend(Protocol):
+    def reserve_steps(self, steps: int) -> None:
+        """Reserve launch generations for at most this many model steps on the current stream."""
+        ...
+
+
 class ChatModel(Protocol):
     """A model family's side of the chat."""
 
@@ -301,6 +308,8 @@ class Chat:
         if ids[: len(self.cached)] != self.cached or len(ids) == len(self.cached):
             self.cached = []  # the template re-rendered history: start over
         new = ids[len(self.cached) :]
+        if isinstance(self.model.backend, EpochLimitedBackend):
+            self.model.backend.reserve_steps(len(new))  # at most one step per prompt token
         logits = self.model.prefill(new, len(self.cached))
         self.cached = list(ids)
         return logits, len(new)
@@ -330,10 +339,14 @@ class Chat:
             return self.graphs[temperature]
         backend = self.model.backend
         per_step = self.tokens_per_step(temperature)
+        steps = SYNC_EVERY // per_step
         token = torch.zeros(1, device="cuda", dtype=torch.long)
-        out = torch.ones(SYNC_EVERY // per_step, 1 + per_step, device="cuda", dtype=torch.long)
+        out = torch.ones(steps, 1 + per_step, device="cuda", dtype=torch.long)
         run = lambda: self.steps(token, out, temperature)
+        reserve = backend.reserve_steps if isinstance(backend, EpochLimitedBackend) else None
         if backend.capturable:
+            if reserve is not None:
+                reserve(2 * steps)  # warm-up and capture, before switching streams
             # Warm-up and capture run real steps at positions 1 .. SYNC_EVERY (at most): the
             # cached prefix is gone, so the next prefill rebuilds from position 0.
             self.cached = []
@@ -347,6 +360,13 @@ class Chat:
             with torch.cuda.graph(graph):
                 run()
             run = graph.replay
+        if reserve is not None:
+            launch = run
+
+            def run():
+                reserve(steps)
+                launch()
+
         self.graphs[temperature] = (run, token, out)
         return self.graphs[temperature]
 
@@ -400,22 +420,36 @@ class Chat:
         start = time.perf_counter()
         logits, prefilled = self.prefill(ids)
         token = sample(logits, temperature)
-        torch.cuda.synchronize()
+        stream = torch.cuda.current_stream(rows.device)
+        stream.synchronize()
         prefill_s = time.perf_counter() - start
         # One run decodes up to SYNC_EVERY tokens on the GPU; the host then reads them, looks for
         # a stop token and streams text. A replayed graph decodes the next run meanwhile; an
         # eager run blocks the host, so the text streams first. Steps past a stop are discarded
         # (their cache rows are overwritten by the next prefill).
         stream_first = not model.backend.capturable
+        host_rows = torch.empty_like(rows, device="cpu", pin_memory=True)
+
+        def enqueue_readback():
+            # A callback can switch the ambient stream between runs. Keep the producer and
+            # pinned D2H copy on the stream we wait for before reading the CPU storage.
+            with torch.cuda.stream(stream):
+                run()
+                host_rows.copy_(rows, non_blocking=True)
+
         fed.copy_(token)
         self.pos.fill_(len(self.cached) - 1)  # each step feeds at pos + 1
         out: list[int] = []
         tokens = [int(fed.item())]  # the prefill's token leads
+        # Replays may overwrite the prompt's convolution history. Advertise a reusable prefix
+        # only after decode completes, including a normal early stop requested by the callback.
+        cached, self.cached = self.cached, []
         start = time.perf_counter()
-        run()
+        enqueue_readback()
         fed_count, done, stopped = 0, False, False  # tokens the runs fed
         while not done:
-            for count, *committed in rows.tolist():  # waits for the run
+            stream.synchronize()
+            for count, *committed in host_rows.tolist():
                 tokens += committed[:count]
                 fed_count += count  # a step feeds as many tokens as it commits
             for t in tokens:
@@ -428,12 +462,20 @@ class Chat:
             if stream_first and on_token(out, time.perf_counter() - start) is False:
                 done = True
             if not done:  # its buffers were read: the next run may overwrite them
-                run()
-            # A run in flight when the caller ends the reply over-runs as a run past a stop.
-            if not stream_first and on_token(out, time.perf_counter() - start) is False:
-                done = True
+                enqueue_readback()
+            if not stream_first:
+                keep_going = False
+                try:
+                    keep_going = on_token(out, time.perf_counter() - start) is not False
+                finally:
+                    if not keep_going and not done:
+                        # Canceled with a replay in flight. The next turn may reuse its caches
+                        # on the callback's stream; finish the overrun before returning.
+                        stream.synchronize()
+                done = done or not keep_going
         decode_s = time.perf_counter() - start
-        self.cached += out[:fed_count]  # the last run's final token was not fed
+        cached.extend(out[:fed_count])  # the last run's final token was not fed
+        self.cached = cached
         return Reply(out, prefilled, prefill_s, decode_s, stopped)
 
     def restart(self):

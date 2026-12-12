@@ -67,7 +67,7 @@ def random_attention(config: ref.InklingConfig, layer: int, gen) -> dict:
     kernel, rel = config.conv_kernel, config.d_rel
 
     def randn(*shape, scale=1.0):
-        return torch.randn(*shape, device="cuda", generator=gen) * scale
+        return torch.randn(*shape, device=gen.device, generator=gen) * scale
 
     def weight(rows, cols, scale=1.0):
         return randn(rows, cols, scale=scale * cols**-0.5).bfloat16()
@@ -83,7 +83,7 @@ def random_attention(config: ref.InklingConfig, layer: int, gen) -> dict:
         "wgate": weight(heads * d, h, 2.0),
         "wrel": weight(heads * rel, h),
         "wsink": weight(heads, h, 2.0),
-        "q_scale": (1 + 2 * torch.rand(heads, d, device="cuda", generator=gen)).bfloat16(),
+        "q_scale": (1 + 2 * torch.rand(heads, d, device=gen.device, generator=gen)).bfloat16(),
         "rel_scale": (1 + randn(heads, rel, scale=0.2)).bfloat16(),
         "rel_proj": randn(rel, config.rel_extent, scale=0.5).bfloat16(),
         "attn_conv": randn(h, kernel, scale=0.3),
@@ -123,7 +123,7 @@ def random_mlp(config: ref.InklingConfig, gen, activation: str = NVFP4) -> dict:
     numerics = ref.ExpertQuant(ActivationQuant(activation))
 
     def randn(*shape, scale=1.0):
-        return torch.randn(*shape, device="cuda", generator=gen) * scale
+        return torch.randn(*shape, device=gen.device, generator=gen) * scale
 
     return {
         "mlp_conv": randn(h, config.conv_kernel, scale=0.3),
@@ -329,68 +329,72 @@ def check_visit(
 
 
 # MXFP8 scale bytes giving weights of a trained layer's scale (the checkpoint's are 113 .. 118).
-MX_SCALES = (110, 116)
+MX_SCALES = (110, 118)
 
 
-def with_quantized_experts(w: ref.LayerWeights, fmt: str, seed: int):
-    """``(quantized, dense)``: ``w`` with random checkpoint-format experts of ``fmt`` at
-    ``CONFIG``'s shapes (every code; NVFP4 also every scale byte) and their declared numerics
-    (``fmt`` activations and, NVFP4, the weights' global scales, as the loader declares them),
-    and the same layer with the experts' bf16 block values."""
-    c = CONFIG
-    shapes = (
-        (2 * c.moe_intermediate_size, c.hidden_size),
-        (c.hidden_size, c.moe_intermediate_size),
-    )
+def with_quantized_experts(
+    w: ref.LayerWeights, fmt: str, seed: int, *, unsigned_nvfp4: bool = False
+) -> tuple[ref.LayerWeights, ref.LayerWeights]:
+    """Return ``w`` with random checkpoint-format experts and its dense bf16-block oracle.
+
+    Both use ``fmt`` activation quantization and, for NVFP4, the checkpoint's global scales.
+    Sample all finite codes and NVFP4 scale bytes; ``unsigned_nvfp4`` clears their sign bit
+    for the native block-scaled MMA.
+    """
     w13, w2 = (
         quant.QuantExperts.from_checkpoint(
-            *quant.random_checkpoint_experts(
-                fmt, c.num_experts, rows, columns, seed + i, MX_SCALES
-            )
+            *quant.random_checkpoint_experts(fmt, *weight.shape, seed + i, MX_SCALES)
         )
-        for i, (rows, columns) in enumerate(shapes)
+        for i, weight in enumerate((w.w13, w.w2))
     )
+    if unsigned_nvfp4 and fmt == NVFP4:
+        for matrix in (w13, w2):
+            matrix.scale.bitwise_and_(0x7F)
     numerics = [ref.ExpertQuant(ActivationQuant(fmt), q.amax, q.denominator) for q in (w13, w2)]
     quantized = dataclasses.replace(w, w13=w13, w2=w2, w13_quant=numerics[0], w2_quant=numerics[1])
     return quantized, quant.dense_layer(quantized)
 
 
-def random_core_layer(config: ref.InklingConfig, layer: int, seed: int) -> ref.LayerWeights:
+def random_core_layer(
+    config: ref.InklingConfig, layer: int, seed: int, *, device: torch.device | str = "cuda"
+) -> ref.LayerWeights:
     """A core layer at ``config``'s shapes: the visit tests' random weights and four message
     gates whose down projections give unit-scale ``h`` and whose forget and gain projections
     spread ``tanh`` over its range."""
-    gen = torch.Generator(device="cuda").manual_seed(seed)
+    gen = torch.Generator(device=device).manual_seed(seed)
     h, rank = config.hidden_size, config.gate_rank
 
     def randn(*shape, scale=1.0):
-        return torch.randn(*shape, device="cuda", generator=gen) * scale
+        return torch.randn(*shape, device=gen.device, generator=gen) * scale
 
     gates = tuple(
         ref.MessageGate(
             down=randn(rank, 2 * h, scale=(2 * h) ** -0.5).bfloat16(),
-            forget=randn(h, rank, scale=rank**-0.5),
-            gain=randn(h, rank, scale=rank**-0.5),
+            forget=randn(h, rank, scale=rank**-0.5).bfloat16().float(),  # bf16-exact, as Inkling's
+            gain=randn(h, rank, scale=rank**-0.5).bfloat16().float(),
         )
         for _ in range(4)
     )
-    attention = random_attention(config, layer, torch.Generator(device="cuda").manual_seed(seed))
-    gen = torch.Generator(device="cuda").manual_seed(seed)
+    attention = random_attention(config, layer, torch.Generator(device=device).manual_seed(seed))
+    gen = torch.Generator(device=device).manual_seed(seed)
     mlp = random_mlp(config, gen, activation_format(layer))
     return ref.LayerWeights(**attention, **mlp, gates=gates)
 
 
-def random_pass(config: ref.InklingConfig, layers: int, seed: int):
+def random_pass(config: ref.InklingConfig, layers: int, seed: int, *, tokens: int = 1):
     """``(queries, in12, out17)``: message queries of ``layers`` core layers and the previous
     pass's two states."""
     gen = torch.Generator(device="cuda").manual_seed(seed)
     h = config.hidden_size
     queries = torch.randn(layers, 4, h, device="cuda", generator=gen)
-    states = [(torch.randn(1, h, device="cuda", generator=gen) * 3).bfloat16() for _ in range(2)]
+    states = [
+        (torch.randn(tokens, h, device="cuda", generator=gen) * 3).bfloat16() for _ in range(2)
+    ]
     return queries, *states
 
 
 def oracle_messages(queries, block, partial):
-    """``ref.hidden_states``' messages: (layers, 1, 4, hidden) fp32."""
+    """``ref.hidden_states``' messages: (layers, tokens, 4, hidden) fp32."""
     return torch.stack([ref.block_residual(q, [block], partial) for q in queries])
 
 
@@ -425,18 +429,27 @@ def check_gates(
     """
     tokens, _, hidden = streams.shape
     rank = config.gate_rank
-    h_part = launch.values("h_part").view(tokens, GATE_SPLITS, GATES, rank)
-    mine = h_part[:, 0]
-    for k in range(1, GATE_SPLITS):  # the kernel's summation order
-        mine = mine + h_part[:, k]
-    mhalf = gates.mhalf.view(GATES, rank, tokens).permute(2, 0, 1)
-    mine = (mine + mhalf).bfloat16().float()
+    h_part = launch.values("h_part").view(tokens, -1, GATE_SPLITS, GATES, rank)
+    halves = h_part[:, :, 0]
+    for k in range(1, GATE_SPLITS):  # each half in the kernel's summation order
+        halves = halves + h_part[:, :, k]
+    mhalf = halves[:, 1] if tokens > 1 else gates.mhalf.view(tokens, GATES, rank)
+    mine = (halves[:, 0] + mhalf).bfloat16().float()
     gated = launch.values("gated").view(tokens, GATES, hidden)
     normalized = ref.rms_norm(streams, None, config.rms_eps)
     projection_messages = messages
     if tokens > 1:
         normalized = block_gate_streams(launch, normalized)
-        projection_messages = gates.messages.view(GATES, tokens, hidden).transpose(0, 1)
+        folded = (
+            launch.scratch.narrow(
+                0, launch.offsets["msg_raw"], launch.op.scratch_shapes["msg_raw"]
+            )
+            .view(torch.float32)
+            .view(GATES, tokens, hidden)
+            .transpose(0, 1)
+        )
+        torch.testing.assert_close(folded, messages, rtol=1e-5, atol=1e-5)
+        projection_messages = folded
     inputs = torch.cat((normalized, ref.rms_norm(projection_messages, None, config.rms_eps)), -1)
     for s, gate in enumerate(w.gates):
         x, m = streams[:, s], messages[:, s]
@@ -500,6 +513,9 @@ def test_message_visit_random_weights():
     w = random_core_layer(config, layer, seed=layer)
     quantized, dense = with_quantized_experts(w, NVFP4, seed=20)
     queries, block, partial = random_pass(config, 1, seed=layer)
+    # The scalar message path accepts contiguous state views at bf16 alignment.
+    block = F.pad(block, (1, 0))[:, 1:]
+    assert block.is_contiguous() and block.data_ptr() % 16 == block.element_size()
     gates = MessageGates((quantized,), queries)
     InklingMsgMegakernel(config, gates)(block, partial)
     messages = oracle_messages(queries, block, partial)[0]  # (1, 4, hidden)

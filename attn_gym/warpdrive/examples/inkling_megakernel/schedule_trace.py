@@ -7,6 +7,7 @@ visits. No weights, GPU execution, or CPU-to-GPU timing alignment are needed.
 import argparse
 import json
 import re
+from collections import deque
 from pathlib import Path
 
 from attn_gym.warpdrive.examples.inkling_megakernel.ref import InklingConfig
@@ -21,8 +22,11 @@ def annotate_round(
 ) -> dict:
     """Return the trace with schedule tracks added; validate the named model launches.
 
-    Supply a complete replay of one round on one stream, including its final position update.
-    ``emitted_tokens`` is the observed output count; timestamps do not reveal it.
+    Supply a complete replay of one round on one stream. Legacy eager rounds update the
+    position after the context commit; compiled rounds can end at the commit. The compiled
+    argmax is identified by Inductor's kernel name (``fused_constant_pad_nd_max``), which
+    can change between compiler versions. ``emitted_tokens`` is the observed output count;
+    timestamps do not reveal it.
     """
     events = trace["traceEvents"]
     if any(e.get("cat") == CATEGORY for e in events):
@@ -48,18 +52,23 @@ def annotate_round(
     ops = sorted((e for e in gpu if replay(e) == launch), key=lambda e: e["ts"])
     if len({e["tid"] for e in ops}) != 1:
         raise ValueError("expected a single-stream Inkling graph replay")
-    named = iter(
+    named = deque(
         (i, e["name"].removeprefix(PREFIX))
         for i, e in enumerate(ops)
         if e["name"].startswith(PREFIX)
     )
 
+    def try_take(pattern: str) -> tuple[int, re.Match] | None:
+        if named and (match := re.match(pattern, named[0][1])):
+            index, _ = named.popleft()
+            return index, match
+        return None
+
     def take(pattern: str) -> tuple[int, re.Match]:
-        index, name = next(named, (-1, "<end>"))
-        match = re.match(pattern, name)
-        if not match:
-            raise ValueError(f"expected Inkling kernel {pattern!r}, found {name!r}")
-        return index, match
+        if found := try_take(pattern):
+            return found
+        name = named[0][1] if named else "<end>"
+        raise ValueError(f"expected Inkling kernel {pattern!r}, found {name!r}")
 
     used = {e.get("tid") for e in events if e.get("pid") == pid}
     # Perfetto imports negative Chrome thread ids as tid 0, collapsing distinct tracks.
@@ -107,6 +116,7 @@ def annotate_round(
     span(block, "Draft backbone", backbone, backbone)
     span(block, "Draft vocabulary head", draft_head, draft_head)
 
+    standalone_messages = False
     groups: dict[str, list[int]] = {}
     for visit, layer, p in config.visits():
         if config.is_loop(layer):
@@ -115,9 +125,12 @@ def annotate_round(
             group = "Entrance" if layer < config.loop_start else "Exit"
         indices = groups.setdefault(group, [])
         if p and layer == config.loop_start:
-            message, _ = take(rf"msg_h{config.hidden_size}_t{k}_")
-            indices.append(message)
-            span(layer_track, "Core pass messages", message, message, core_pass=p + 1)
+            msg = try_take(rf"msg_h{config.hidden_size}_t{k}_")
+            if msg is not None:
+                message, _ = msg
+                standalone_messages = True
+                indices.append(message)
+                span(layer_track, "Core pass messages", message, message, core_pass=p + 1)
         attn = "full" if config.is_full(layer) else f"swa{config.sliding_window}"
         gates = "_msg" if p else ""
         index, _ = take(rf"t{k}_{attn}{gates}_h{config.hidden_size}_")
@@ -133,20 +146,27 @@ def annotate_round(
         )
     for group, indices in groups.items():
         span(block, group, indices[0], indices[-1])
+    norm = try_take(rf"final_norm_h{config.hidden_size}_t{k}(?:_|$)")
     head, _ = take(rf"head_h{config.hidden_size}_v{config.vocab_size}_t{k}_")
     ctx, _ = take("draft_ctx_")
-    if next(named, None) is not None:
+    if named:
         raise ValueError("unexpected Inkling launches after context commit")
-    if ctx == len(ops) - 1:
-        raise ValueError("missing output and position updates after context commit")
-    # decode_block copies the target feature taps *after* the vocabulary head. Acceptance
-    # starts at the verified logits' argmax, not at the first post-head copy.
-    argmax = [i for i in range(head + 1, ctx) if "ArgMaxOps" in ops[i]["name"]]
-    if len(argmax) != 1:
+    # Feature packing after the head belongs to verification. Acceptance starts at the eager
+    # argmax or at the first (per-vocabulary-chunk) reduction of the compiled argmax. The
+    # compiled step also advances the position before draft_ctx, so ctx can be the last op.
+    post_head = range(head + 1, ctx)
+    accept_starts = [
+        i
+        for i in post_head
+        if "ArgMaxOps" in ops[i]["name"] or "fused_constant_pad_nd_max" in ops[i]["name"]
+    ]
+    if len(accept_starts) != 1:
         raise ValueError("expected one target argmax before context commit")
-    accept = argmax[0]
+    accept = accept_starts[0]
+    if standalone_messages and "ArgMaxOps" in ops[accept]["name"] and ctx == len(ops) - 1:
+        raise ValueError("expected legacy output and position updates after context commit")
     span(phase, f"Verify {k} positions", draft_head + 1, accept - 1)
-    span(block, "Target vocabulary head", head, head)
+    span(block, "Target vocabulary head", norm[0] if norm is not None else head, head)
     span(block, "Commit drafter context", ctx, ctx)
     count = {} if emitted_tokens is None else {"emitted_tokens": emitted_tokens}
     label = "Accept prefix and commit"

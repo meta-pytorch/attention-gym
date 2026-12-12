@@ -6,7 +6,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from attn_gym.warpdrive.examples.megakernel.spec import SpecStep, prefill_blocks
+from attn_gym.warpdrive.examples.megakernel.spec import SpecStep, accept_drafts, prefill_blocks
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 
@@ -92,9 +92,13 @@ def step_runner(step, token, pos, rows: torch.Tensor, graph: bool, reset):
     return cuda_graph.replay
 
 
-@pytest.mark.parametrize("graph", [False, True], ids=["eager", "graph"])
+@pytest.mark.parametrize(
+    ("graph", "compile_accept"),
+    [(False, False), (True, False), (True, True)],
+    ids=["eager", "graph", "compiled-graph"],
+)
 @torch.no_grad()
-def test_device_accept_matches_host_reference(graph):
+def test_device_accept_matches_host_reference(graph, compile_accept):
     """Every accepted count 0 .. k - 1: each step reports its count and the committed tokens
     (the target's greedy chain), advances the position by the count, leaves the bonus as the
     anchor and commits each fed position once, the most recent one as the drafter's context."""
@@ -102,7 +106,7 @@ def test_device_accept_matches_host_reference(graph):
     schedule = list(range(tokens))[::-1]
     steps, start_pos, anchor = 2 * tokens, 40, 11
     drafter = ScriptedDrafter(tokens, schedule, max_len=256)
-    step = SpecStep(ScriptedTarget(tokens), drafter)
+    step = SpecStep(ScriptedTarget(tokens), drafter, compile_accept=compile_accept)
     token = torch.tensor([anchor], device="cuda")
     pos = torch.tensor([start_pos], device="cuda", dtype=torch.int32)
     rows = torch.zeros(steps, 1 + tokens, device="cuda", dtype=torch.long)
@@ -124,6 +128,23 @@ def test_device_accept_matches_host_reference(graph):
     committed = drafter.committed.nonzero().flatten().tolist()
     assert committed == list(fed) and drafter.committed.max().item() == 1
     assert drafter.last.item() == fed[-1]
+
+
+def test_chunked_verify_argmax_ties_padding_and_nans():
+    logits = torch.full((4, 1027), -torch.inf, device="cuda")
+    logits[0, [3, 511, 512]] = 1  # equal winners in the same and adjacent chunks
+    logits[1, [600, 1024]] = torch.nan  # first NaN wins, even over +inf
+    logits[1, 4] = torch.inf
+    logits[2, -1] = -3  # winner in the ragged final chunk; last row is all -inf
+    verified = logits.argmax(-1)
+    token = torch.zeros(1, dtype=torch.long, device="cuda")
+    pos = token.int().clone()
+    out = torch.empty(5, dtype=torch.long, device="cuda")
+    offsets = torch.arange(1, 5, device="cuda")
+    accept = torch.compile(accept_drafts, fullgraph=True)
+    accept(logits, verified[:-1], token, pos, out, offsets, split=True)
+    assert out.tolist() == [4, 3, 600, 1026, 0]
+    assert (token.item(), pos.item()) == (0, 4)
 
 
 @pytest.mark.parametrize("prompt", [3, 9])

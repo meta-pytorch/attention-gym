@@ -107,6 +107,29 @@ def test_compile_tvm_ffi_enforces_the_compile_contract():
         compile_tvm_ffi(object(), {"nested": torch.empty(0)}, name="valid_name")
 
 
+def test_cross_compiled_kernel_exports_under_an_alternate_name(monkeypatch, tmp_path):
+    from attn_gym.warpdrive.cache import tvm_ffi
+
+    monkeypatch.setattr(tvm_ffi, "_load_compiled", load_fake_compiled)
+    kernel = tvm_ffi.CrossCompiledKernel(FakeCompiled("payload"))
+    assert kernel() == "payload"
+    obj = tmp_path / "alternate.o"
+    kernel.export_to_c(object_file_path=str(obj), function_name="alternate")
+    assert obj.read_text() == "alternate:payload"
+
+
+@pytest.mark.parametrize("suffix", [".ll", ".bc"])
+def test_patched_export_refuses_llvm_formats(monkeypatch, tmp_path, suffix):
+    from attn_gym.warpdrive.cache import tvm_ffi
+
+    monkeypatch.setattr(tvm_ffi, "_load_compiled", load_fake_compiled)
+    kernel = tvm_ffi.CrossCompiledKernel(FakeCompiled("payload"), patch=lambda data: data + b"!")
+    output = tmp_path / ("kernel" + suffix)
+    with pytest.raises(ValueError, match=r"\.o"):
+        kernel.export_to_c(str(output))
+    assert not output.exists()
+
+
 def test_compile_tvm_ffi_adds_fake_stream_and_typed_option(monkeypatch):
     cute = pytest.importorskip("cutlass.cute")
     from attn_gym.warpdrive.compat import COMPILE_OPTIONS

@@ -1,34 +1,30 @@
-"""The end of an Inkling 2 Mini decode step as one persistent warpdrive launch
-(``InklingHeadKernel``) and its compile function; ``megakernel`` holds the host side.
+"""The final block residual, RMSNorm and softcapped LM head of an Inkling 2 Mini decode step.
 
-Batch one, one token. The launch implements ``ref.hidden_states``' last block residual and
-``ref.logits_of``::
+One-token decode fuses normalization into the projection. A verify block instead normalizes
+its tokens in parallel, one CTA per token, into the bf16 DSpark features the caller already
+needs. The persistent projection CTAs read those features instead of each computing the block
+residual and norm serially for every token. Both launches run on the caller's stream.
 
-    every CTA   prologue: block residual of the final query over [blocks..., h], final RMSNorm
-                -> bf16 x (SMEM)
-    LMHEAD      32 LM-head rows x hidden -> fp32 logits tanh(bf16(row . x) / cap) * cap
-
-With ``tokens`` > 1 the launch heads a block of tokens: every state is token-major, the
-prologue runs per token and each LM-head tile streams once for all of them
-(``examples.megakernel.multi_gemv``), logits ``(tokens, vocab)``.
-
-The LM head's rows need no padding: TMA zero-fills the last tile's rows past the vocabulary,
-whose logits are not stored. Items depend on nothing but the prologue: no tagged words, no
-epoch. Roles as ``visit_kernel``: warp 8 ``load`` streams 32 x 256 weight stages, warps 0-7
-``compute`` run ``gemv_tile`` (``common.MatrixRowsKernel``).
+The projection streams one LM-head weight tile for all tokens: warp 8 loads 32 x 256 bf16
+stages while warps 0-7 compute the row dots. TMA zero-fills rows past the unpadded vocabulary;
+their logits are not stored. The full logits are fp32 ``tanh(projected / cap) * cap``: the fp32
+dot when the checkpoint declares an fp32 LM-head output, else the dot rounded to bf16 first.
 """
 
 from dataclasses import dataclass
+from functools import cached_property
 
 import cutlass
 from cuda.bindings import driver as cuda
 from cutlass import BFloat16, Float32, Int32, cute
 
-from attn_gym.warpdrive import Consumer, Local, StageView, WorkCursor, role
+from attn_gym.warpdrive import Consumer, Local, NamedBarrier, SmemPlan, StageView, WorkCursor, role
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
 from attn_gym.warpdrive.examples.inkling_megakernel.common import (
     MAX_BLOCKS,
+    REDUCTIONS,
     WORDS,
+    InklingKernel,
     MatrixRowsKernel,
 )
 from attn_gym.warpdrive.examples.megakernel.constants import (
@@ -40,27 +36,64 @@ from attn_gym.warpdrive.examples.megakernel.constants import (
 )
 from attn_gym.warpdrive.examples.megakernel.gemv import gemv_tile, owns_row
 from attn_gym.warpdrive.examples.megakernel.multi_gemv import finish, gemv_bf16
-from attn_gym.warpdrive.examples.megakernel.regmath import bf16_round, fp32_reciprocal
+from attn_gym.warpdrive.examples.megakernel.regmath import bf16_round, fp32_reciprocal, red_layout
 
 LMHEAD = 0
 
 
 @dataclass(frozen=True)
-class HeadParams:
+class NormParams:
+    xs: cute.Tensor  # (tokens, hidden) bf16: final states in SMEM or exported to GMEM
+    red: cute.Tensor  # (REDUCTIONS, COMPUTE_WARPS, RED_VALUES) fp32 prologue reductions
+    blocks: tuple  # MAX_BLOCKS token-major bf16 completed blocks; the first num_blocks are read
+    num_blocks: Int32
+    h: cute.Tensor  # (tokens * hidden,) bf16 last visit's output (the partial block)
+    query: cute.Tensor  # (1, hidden) fp32 final block-residual query
+    norms: cute.Tensor  # (1, hidden) bf16 final RMSNorm weight
+
+
+@dataclass(frozen=True)
+class HeadParams(NormParams):
     tma: tuple  # TMA atom of the LM head
     gmem: tuple  # its tile partition: (TMA, row tiles, k tiles)
     sW: StageView
-    xs: cute.Tensor  # (tokens, hidden) bf16: the final normalized states
-    red: cute.Tensor  # (REDUCTIONS, COMPUTE_WARPS, RED_VALUES) fp32 prologue reductions
-    blocks: tuple  # MAX_BLOCKS (hidden,) bf16 completed blocks; the first num_blocks are read
-    num_blocks: Int32
-    h: cute.Tensor  # (hidden,) bf16 the last visit's output (the partial block)
-    query: cute.Tensor  # (1, hidden) fp32 final block-residual query
-    norms: cute.Tensor  # (1, hidden) bf16 final RMSNorm weight
     logits: cute.Tensor  # (vocab,) fp32 output ((tokens, vocab) multi-token)
-    normed: cute.Tensor  # (tokens * hidden,) bf16 final states (written by multi-token launches)
+    normed: cute.Tensor  # (tokens * hidden,) bf16 features from the multi-token normalization
     # multi-token: ``examples.megakernel.multi_gemv.finish``'s buffer
     dbuf: cute.Tensor | None = None
+
+
+@cute.jit
+def normalize_token(op, p: NormParams, t, me: Local):
+    x = op.load_states(p, p.num_blocks, p.h, me.tid, token=t)
+    op.normalize_states(
+        p, x, p.num_blocks, p.query, p.norms, 1, Int32(1), me.tid, me.warp, me.lane, token=t
+    )
+
+
+class HeadNormKernel(InklingKernel):
+    """Each CTA reduces one token's final residual and writes its normalized features."""
+
+    def __init__(self, hidden: int, rms_eps: float, tokens: int):
+        self.init_hidden(hidden, rms_eps)
+        self.tokens = tokens
+        self.smem_plan = SmemPlan()
+        self.smem_plan.buffer("RED", Float32, align=16)
+        self.csync = NamedBarrier(threads=COMPUTE_THREADS)
+
+    @role(warps=range(COMPUTE_WARPS))
+    @cute.jit
+    def normalize(self, p: NormParams, *, me: Local):
+        normalize_token(self, p, cute.arch.block_idx()[0], me)
+
+    @cute.kernel
+    def kernel(self, h, blocks, num_blocks, query, norms, normed):
+        self.begin_roles(layouts={"RED": red_layout(REDUCTIONS)})
+        xs = cute.make_tensor(
+            normed.iterator, cute.make_layout((self.tokens, self.hidden), stride=(self.hidden, 1))
+        )
+        p = NormParams(xs, self.buffer("RED"), blocks, num_blocks, h, query, norms)
+        self.run_roles(p, entry_sync=False)
 
 
 class InklingHeadKernel(MatrixRowsKernel):
@@ -77,12 +110,24 @@ class InklingHeadKernel(MatrixRowsKernel):
         stages: int | None = None,
         tokens: int = 1,
         smem_bytes: int = SMEM_BYTES,
+        fp32_lm_head: bool = False,
     ):
         if not 1 <= tokens <= MMA_N:  # an LM-head MMA's tokens
             raise ValueError(f"tokens must be in [1, {MMA_N}], got {tokens}")
+        # Depth 6 is tuned for Mini's GB200 verify head at T=4/8, not a general depth cap.
+        # T=2 and other hidden sizes/SMEM budgets were not tuned: use the usual SMEM fit.
+        if stages is None and tokens in (4, 8) and hidden == 2304 and smem_bytes == SMEM_BYTES:
+            stages = 6
         self.init_matrix_rows(hidden, rms_eps, stages, tokens, smem_bytes)
         self.vocab, self.softcap = vocab, softcap
+        self.fp32_lm_head = fp32_lm_head
         self.row_tiles = -(-vocab // ROWS)
+
+    @cached_property
+    def final_norm(self) -> HeadNormKernel | None:
+        if self.tokens == 1:
+            return None
+        return HeadNormKernel(self.hidden, self.rms_eps, self.tokens, checked=self.checked)
 
     def get_name(self) -> str:
         tokens = f"_t{self.tokens}" if self.tokens > 1 else ""
@@ -97,16 +142,14 @@ class InklingHeadKernel(MatrixRowsKernel):
         tid, warp, lane = me.tid, me.warp, me.lane
         cap = self.softcap
         nt = self.tokens
-        for t in cutlass.range(nt, unroll=1):
-            x = self.load_states(p, p.num_blocks, p.h, tid, token=t)
-            self.normalize_states(
-                p, x, p.num_blocks, p.query, p.norms, 1, Int32(1), tid, warp, lane, token=t
-            )
-            if cutlass.const_expr(nt > 1):
-                if cute.arch.block_idx()[0] == 0:  # export the final states (DSpark features)
-                    for r in cutlass.range_constexpr(self.hidden // COMPUTE_THREADS):
-                        k = r * COMPUTE_THREADS + tid
-                        p.normed[t * self.hidden + k] = p.xs[t, k]
+        if cutlass.const_expr(nt == 1):
+            normalize_token(self, p, 0, me)
+        else:
+            for r in cutlass.range_constexpr(self.hidden // COMPUTE_THREADS):
+                k = r * COMPUTE_THREADS + tid
+                for t in cutlass.range_constexpr(nt):
+                    p.xs[t, k] = p.normed[t * self.hidden + k]
+            self.csync.sync()
         while work.valid:
             _op, tile, _b, _row = work.item
             # v: the dot product of token t with LM-head row index, valid on its owner.
@@ -119,9 +162,10 @@ class InklingHeadKernel(MatrixRowsKernel):
                 v = finish(acc, p.dbuf, self.csync, warp, lane, tid)
                 t, index = tid % MMA_N, tile * ROWS + tid // MMA_N
                 owner = t < nt
-            # ref.logits_of: the bf16 LM-head output, softcapped in fp32.
             if owner & (index < self.vocab):
-                logit = bf16_round(v) * fp32_reciprocal(cap)
+                if cutlass.const_expr(not self.fp32_lm_head):
+                    v = bf16_round(v)
+                logit = v * fp32_reciprocal(cap)
                 p.logits[t * self.vocab + index] = cute.math.tanh(logit) * cap
             work.advance()
         return w, work
@@ -162,8 +206,17 @@ class InklingHeadKernel(MatrixRowsKernel):
         table: cute.Tensor,
         workspace: cute.Tensor,
         max_ctas: Int32,
+        norm: cutlass.Constexpr,
         stream: cuda.CUstream,
     ):
+        blocks = (block0, block1, block2, block3)
+        if cutlass.const_expr(norm is not None):
+            norm.kernel.set_name_prefix(
+                f"warpdrive_inkling_final_norm_h{self.hidden}_t{self.tokens}"
+            )
+            norm.kernel(h, blocks, num_blocks, query, norms, normed).launch(
+                **norm.launch_config(grid=(self.tokens, 1, 1)), stream=stream
+            )
         atom, gtensor = self.matrix_atom(lm_head)
         bound = self.work.bind(table, workspace, max_ctas)
         self.kernel.set_name_prefix(self.get_name())
@@ -171,16 +224,17 @@ class InklingHeadKernel(MatrixRowsKernel):
             atom,
             gtensor,
             (h, query, norms, logits, normed),
-            (block0, block1, block2, block3),
+            blocks,
             bound,
             num_blocks,
         ).launch(**self.launch_config(bound), stream=stream)
 
 
 @jit_cache
-def compile_head_kernel(op: InklingHeadKernel):
+def compile_head_kernel(op: InklingHeadKernel, gpu_arch: str, norm: HeadNormKernel | None):
     """One compile serves every step: the LM head, final query and norm, states and logits are
-    arguments; the block count is read at run time."""
+    arguments; the block count is read at run time. Pass both traced kernels explicitly
+    so a disk cache hit restores both of their diagnostics."""
     bf16, f32 = BFloat16, Float32
     h, nt = op.hidden, op.tokens
     vector = [
@@ -199,5 +253,7 @@ def compile_head_kernel(op: InklingHeadKernel):
         make_fake_compact_tensor(Int32, (cute.sym_int(), WORDS)),
         make_fake_compact_tensor(Int32, (cute.sym_int(),)),
         Int32(1),
+        norm,
+        gpu_arch=gpu_arch,
         name=op.get_name(),
     )

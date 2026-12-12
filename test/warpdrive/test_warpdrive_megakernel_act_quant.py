@@ -60,7 +60,7 @@ def input_rows(columns: int) -> torch.Tensor:
     ties = ties * (torch.randint(2, (16, columns), generator=gen) * 2 - 1)
     ties[:, ::16] = 6.0
     ties[:, 0] = 1536.0
-    x = torch.randn(12, columns, generator=gen)
+    x = torch.randn(13, columns, generator=gen)
     x[0] = 0
     x[1] = -0.0
     x[2, :16] = 0
@@ -75,6 +75,10 @@ def input_rows(columns: int) -> torch.Tensor:
     x[9] = 448.0 * 2.0 ** torch.arange(columns).remainder(9).sub(4)
     x[10] = x[9] * (1 + 2**-7)  # just above: MXFP8 scales round up
     x[11, ::2] = -x[11, 1::2]
+    # These bf16 inputs put block 1 at a scale rounding boundary. RN(1536 / amax)
+    # gives e4m3 scale byte 7; multiplying 1536 by the rounded reciprocal gives 8.
+    x[12].fill_(185 * 2**-26)
+    x[12, 0], x[12, 16] = 37 / 64, 185 * 2**-23
     return torch.cat([*random, ties, x])
 
 

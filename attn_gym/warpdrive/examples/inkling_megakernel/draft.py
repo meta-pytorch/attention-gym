@@ -38,7 +38,12 @@ from attn_gym.warpdrive.examples.inkling_megakernel.dspark import (
     rope_angles,
 )
 from attn_gym.warpdrive.examples.megakernel.constants import BLOCK, HEAD_DIM, ROWS, TILE_K
-from attn_gym.warpdrive.examples.megakernel.launch import Launch, device_smem_bytes, table_of
+from attn_gym.warpdrive.examples.megakernel.launch import (
+    Launch,
+    device_gpu_arch,
+    device_smem_bytes,
+    table_of,
+)
 
 __all__ = ["DSparkMegakernel", "MegakernelDrafter", "rope_table"]
 
@@ -96,6 +101,7 @@ class DSparkMegakernel:
         if c.block_size != TOKENS or c.head_dim != HEAD_DIM:
             raise ValueError(f"the draft launches need blocks of {TOKENS} and head dim {HEAD_DIM}")
         self.num_drafts = c.checked_drafts(num_drafts)
+        self.gpu_arch = device_gpu_arch(device)
         max_len = -(-max_len // BLOCK) * BLOCK  # the backbone reads 64-position KV blocks
         self.weights, self.config, self.max_len = weights, c, max_len
         self.taps = len(c.target_visits)
@@ -162,12 +168,12 @@ class DSparkMegakernel:
         self.last_rows = torch.arange(TOKENS, device=device).view(TOKENS, 1)
 
     def kernels(self) -> list[tuple]:
-        """The compile calls ``(compile_fn, kernel)`` of ``commit``, ``block_states`` and ``markov``
+        """The compile calls ``(compile_fn, kernel, gpu_arch)`` of the three draft launches
         (``attn_gym.warpdrive.cache.precompile_calls``' items)."""
         return [
-            (compile_draft_ctx_kernel, self.ctx.op),
-            (compile_draft_backbone_kernel, self.backbone.op),
-            (compile_draft_head_kernel, self.head.op),
+            (compile_draft_ctx_kernel, self.ctx.op, self.gpu_arch),
+            (compile_draft_backbone_kernel, self.backbone.op, self.gpu_arch),
+            (compile_draft_head_kernel, self.head.op, self.gpu_arch),
         ]
 
     def commit(
@@ -184,7 +190,7 @@ class DSparkMegakernel:
         if positions.numel() == 0:  # the kernel reads element 0
             raise ValueError("commit needs the rows' positions, got none")
         launch = self.ctx
-        compile_draft_ctx_kernel(launch.op)(
+        compile_draft_ctx_kernel(launch.op, self.gpu_arch)(
             self.wkv,
             features.reshape(rows * self.taps, -1),
             self.alpha,
@@ -211,7 +217,7 @@ class DSparkMegakernel:
         """The mask rows' final normalized states of the block of the one-element int64 device
         ``anchor`` at the one-element int64 device ``pos``, in ``hidden`` (rows 0 .. 6)."""
         launch = self.backbone
-        compile_draft_backbone_kernel(launch.op)(
+        compile_draft_backbone_kernel(launch.op, self.gpu_arch)(
             self.wqkv,
             self.wo,
             self.wgu,
@@ -238,7 +244,7 @@ class DSparkMegakernel:
         """Greedy drafts (num_drafts,) int64 (a buffer the next call overwrites) from the mask
         rows' states in ``hidden`` and the one-element int64 device ``anchor``."""
         w, launch = self.weights, self.head
-        compile_draft_head_kernel(launch.op)(
+        compile_draft_head_kernel(launch.op, self.gpu_arch)(
             w.rnn_proj,
             w.lm_head,
             w.fold_weight,

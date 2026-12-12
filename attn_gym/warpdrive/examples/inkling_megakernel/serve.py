@@ -4,6 +4,9 @@ coding agent such as pi (``pi/run.sh``) can drive the megakernel decode. A demo 
     attn_gym/warpdrive/examples/inkling_megakernel/pi/run.sh  # starts this server, then pi
     python -m attn_gym.warpdrive.examples.inkling_megakernel.serve  # the server alone
 
+On the default ``megakernel-spec`` backend, ``--verify-tokens`` sets the speculative verify
+block size (2, 4 or 8; default 4).
+
 One conversation's caches stay on the GPU (``megakernel.chat.Chat``): a request extending the
 cached tokens prefills only the new ones, so each turn of an agent's tool loop prefills just the
 tool result. The client sends the last reply back as the message this server returned, which the
@@ -243,14 +246,20 @@ def main(
     # A LoRA merged into the attention weights (inkling_megakernel.chat): PI_ADAPTER for MODEL,
     # none for another model; "" serves the model alone.
     adapter: str | None = None,
+    verify_tokens: int | None = None,
 ):
     quiet_libraries()
     if adapter is None:
         adapter = PI_ADAPTER if model == MODEL else ""
-    options = ChatOptions(backend=backend, max_len=max_len, adapter=adapter or None)
+    options = ChatOptions(
+        backend=backend, max_len=max_len, adapter=adapter or None, verify_tokens=verify_tokens
+    )
     server = Server(load_chat(inkling_chat, model, options))
     httpd = HTTPServer(("127.0.0.1", port), make_handler(server))
-    print(f"{model} on {backend}: http://127.0.0.1:{port}/v1", file=sys.stderr)  # listening
+    width = server.chat.tokens_per_step(0.0)
+    print(
+        f"{model} on {backend} (step width {width}): http://127.0.0.1:{port}/v1", file=sys.stderr
+    )
     httpd.serve_forever()
 
 

@@ -91,18 +91,27 @@ class ActivationQuant:
         raise ValueError(f"unsupported activation quantization {declared}")
 
 
-def declared_activation_quant(checkpoint: Path) -> dict[str, ActivationQuant]:
-    """Tensor name -> the quantization its input requires, from the checkpoint directory's
-    ``hf_quant_config.json`` (the main model's parameter groups); empty without the file."""
-    path = Path(checkpoint) / QUANT_CONFIG
+def declared_precision(
+    checkpoint: Path, *, quantize_experts: bool
+) -> tuple[dict[str, ActivationQuant], bool]:
+    """Target expert input quantizers and FP32 LM-head output, from ``hf_quant_config.json``.
+    Without a declaration, projections round to BF16. The drafter has separate parameter groups.
+    """
+    path = checkpoint / QUANT_CONFIG
     if not path.exists():
-        return {}
+        return {}, False
     declared = {}
+    fp32_lm_head = False
     for group in json.loads(path.read_text())["model"]["parameter_groups"]:
+        if "model.llm.unembed.weight" in group["tensors"]:
+            dtype = group.get("fwd_output_dtype", "bfloat16")
+            if dtype not in ("float32", "bfloat16"):
+                raise ValueError(f"unsupported target unembed fwd_output_dtype: {dtype!r}")
+            fp32_lm_head = dtype == "float32"
         spec = group.get("required_activation_quantization")
-        if spec is not None:
+        if quantize_experts and spec is not None:
             declared |= dict.fromkeys(group["tensors"], ActivationQuant.from_declaration(spec))
-    return declared
+    return declared, fp32_lm_head
 
 
 def nan_max(x: torch.Tensor, dim: int) -> torch.Tensor:

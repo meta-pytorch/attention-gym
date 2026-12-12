@@ -65,6 +65,8 @@ from attn_gym.warpdrive.examples.megakernel.constants import (
 from attn_gym.warpdrive.examples.megakernel.gemv import owns_row, reduce_tile
 from attn_gym.warpdrive.examples.megakernel.quant_gemv import fma_bf16x2
 from attn_gym.warpdrive.examples.megakernel.regmath import (
+    as_bits,
+    as_float,
     bf16_round,
     fp32_reciprocal,
     load_words16,
@@ -78,14 +80,20 @@ from attn_gym.warpdrive.examples.megakernel.ring import (
 from attn_gym.warpdrive.examples.megakernel.tagged import advance_epoch, fetch, publish
 
 CTXR, RNN, LMHEAD, FOLD, ARGMAX, FINAL = range(6)
-MAX_CTAS = 256  # bound of the grid whose per-CTA bests the argmax reads
+MAX_CTAS = COMPUTE_THREADS  # global_best polls one CTA per compute thread
 COMPUTE_REGS, LOAD_REGS = 232, 40
-ARG_FLOATS = 2 * COMPUTE_WARPS + 2
+ARG_FLOATS = 2 * COMPUTE_WARPS
 TENSOR_ARGS = (
     "trace_buffer", "hidden", "f_rnn", "rnn_bias", "markov_w1", "fold_bias", "token", "drafts", "state",
 )  # fmt: skip
 # X keys: which input the X rows hold (the RNN's XR overlaps them).
 X_HIDDEN, X_FRNN, X_RNN = 0, 1, 16
+
+
+def flip_negative_bits(word):
+    """Flip the low 31 bits of negative fp32 words: the signed integers then order as the
+    floats do (-0 below +0). Applying the same transform recovers the fp32 bits."""
+    return word ^ ((word >> 31) & Int32(0x7FFFFFFF))
 
 
 def no_best() -> tuple:
@@ -286,7 +294,8 @@ class DraftHeadKernel(DraftKernel):
                 if fold_step != 0:
                     self.fold_x(p, 0, xf, epoch, lane)
                     fold_step = Int32(0)
-                self.csync.sync()  # BASE rows are read by other threads' fold epilogues
+                # Step 0's fold owner is also the writer of BASE[row, 0] and FBIAS[row]
+                # (tid == 8 * row). Later steps read other columns only after publish_best.
                 with w.consume() as h:
                     acc = self.fold_dot(h.view("W"), xf, warp, lane)
                 best_v, best_i, best_raw = self.fold_update(
@@ -295,9 +304,9 @@ class DraftHeadKernel(DraftKernel):
             elif op == FOLD:
                 self.fold_x(p, b, xf, epoch, lane)
                 w, step_v, step_i = self.fold_tiles(p, w, a, b, xf, warp, lane)
-                self.publish_best(p, b, step_v, step_i, epoch, tid, warp, lane)
+                self.publish_best(p, b, step_v, step_i, epoch, warp, lane)
             elif op == ARGMAX:  # after the CTA's LMHEAD rows
-                self.publish_best(p, b, best_v, best_i, epoch, tid, warp, lane)
+                self.publish_best(p, b, best_v, best_i, epoch, warp, lane)
             else:
                 prev = self.global_best(p, b, epoch, warp, lane)
                 if tid == 0:
@@ -436,62 +445,52 @@ class DraftHeadKernel(DraftKernel):
         self.csync.sync()
 
     @cute.jit
-    def better_of(self, v, i, ov, oi):
-        """The better of ``(v, i)`` and ``(ov, oi)``: the larger value, or the lower index on a
-        tie."""
-        take = (ov > v) | ((ov == v) & (oi < i))
-        return Float32(cutlass.select_(take, ov, v)), Int32(cutlass.select_(take, oi, i))
-
-    @cute.jit
     def warp_best(self, v, i):
-        """The warp's best ``(value, index)`` in every lane."""
-        for k in cutlass.range_constexpr(5):
-            ov = Float32(cute.arch.shuffle_sync_bfly(v, offset=1 << k))
-            oi = Int32(cute.arch.shuffle_sync_bfly(i, offset=1 << k))
-            v, i = self.better_of(v, i, ov, oi)
-        return v, i
+        """Warp maximum and lowest index attaining it. Integer redux also works on SM121,
+        which does not have redux.max.f32. Compare floats for the tie so ±0 are equal."""
+        top = cute.arch.warp_redux_sync(flip_negative_bits(as_bits(v)), "max")
+        value = as_float(flip_negative_bits(top))
+        tied = cutlass.select_(v == value, i, Int32(self.vocab))
+        return value, cute.arch.warp_redux_sync(tied, "min")
 
     @cute.jit
-    def publish_best(self, p: HeadParams, step, v, i, epoch, tid, warp, lane):
-        """The CTA's best of step ``step`` over its threads' running bests, published."""
+    def store_warp_bests(self, p: HeadParams, v, i, warp, lane):
         v, i = self.warp_best(v, i)
         if lane == 0:
             p.arg[warp] = v
             p.arg[COMPUTE_WARPS + warp] = Float32(i)
         self.csync.sync()
-        if tid == 0:
-            bv = p.arg[0]
-            bi = Int32(p.arg[COMPUTE_WARPS])
-            for k in cutlass.range_constexpr(1, COMPUTE_WARPS):
-                bv, bi = self.better_of(bv, bi, p.arg[k], Int32(p.arg[COMPUTE_WARPS + k]))
-            cta = cute.arch.block_idx()[0]
-            slot = (step * MAX_CTAS + cta) * 2
-            publish(p.best, slot, bv, epoch)
-            publish(p.best, slot + 1, Float32(bi), epoch)
+
+    @cute.jit
+    def read_cta_best(self, p: HeadParams, lane):
+        k = lane % COMPUTE_WARPS
+        return self.warp_best(p.arg[k], Int32(p.arg[COMPUTE_WARPS + k]))
+
+    @cute.jit
+    def publish_best(self, p: HeadParams, step, v, i, epoch, warp, lane):
+        """The CTA's best of step ``step`` over its threads' running bests, published."""
+        self.store_warp_bests(p, v, i, warp, lane)
+        if warp == 0:
+            bv, bi = self.read_cta_best(p, lane)
+            if lane == 0:
+                cta = cute.arch.block_idx()[0]
+                slot = (step * MAX_CTAS + cta) * 2
+                publish(p.best, slot, bv, epoch)
+                publish(p.best, slot + 1, Float32(bi), epoch)
         self.csync.sync()
 
     @cute.jit
     def global_best(self, p: HeadParams, step, epoch, warp, lane):
-        """Step ``step``'s draft: the best of every CTA's published best (warp 0 polls them
-        with backoff), in every compute thread."""
-        if warp == 0:
-            ctas = cute.arch.grid_dim()[0]
-            rounds = MAX_CTAS // 32
-            vals = cute.make_rmem_tensor((2 * rounds,), Float32)
-            segments = [
-                (p.best, (step * MAX_CTAS + cutlass.min(lane + 32 * k, ctas - 1)) * 2, 2)
-                for k in range(rounds)
-            ]
-            fetch(segments, vals, epoch, uniform=True, backoff=BACKOFF_NS)
-            v = vals[0]
-            i = Int32(vals[1])
-            for k in cutlass.range_constexpr(1, rounds):
-                v, i = self.better_of(v, i, vals[2 * k], Int32(vals[2 * k + 1]))
-            v, i = self.warp_best(v, i)
-            if lane == 0:
-                p.arg[2 * COMPUTE_WARPS] = Float32(i)
-        self.csync.sync()
-        return Int32(p.arg[2 * COMPUTE_WARPS])
+        """Step ``step``'s draft: each thread polls one CTA's published best, then the
+        compute warps reduce those candidates with ties to the lowest index."""
+        ctas = cute.arch.grid_dim()[0]
+        c = cutlass.min(32 * warp + lane, ctas - 1)
+        vals = cute.make_rmem_tensor((2,), Float32)
+        fetch([(p.best, (step * MAX_CTAS + c) * 2, 2)], vals, epoch, uniform=True,
+              backoff=BACKOFF_NS)  # fmt: skip
+        self.store_warp_bests(p, vals[0], Int32(vals[1]), warp, lane)
+        _, index = self.read_cta_best(p, lane)
+        return index
 
     # ----------------------------------------------------------------- kernel
 
@@ -561,12 +560,13 @@ class DraftHeadKernel(DraftKernel):
 
 
 @jit_cache
-def compile_draft_head_kernel(op: DraftHeadKernel):
+def compile_draft_head_kernel(op: DraftHeadKernel, gpu_arch: str):
     """One compile serves every step: weights, states and the anchor are arguments."""
     bf16, f32 = BFloat16, Float32
     h, r = op.hidden, op.rank
     return compile_draft(
         op,
+        gpu_arch,
         make_fake_compact_tensor(bf16, (3 * r, 2 * r + 2 * h)),  # rnn_proj
         make_fake_compact_tensor(bf16, (op.vocab, h)),  # LM head
         make_fake_compact_tensor(bf16, (op.vocab, r)),  # fold weight

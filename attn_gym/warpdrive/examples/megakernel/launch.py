@@ -1,11 +1,23 @@
 """The host side of the megakernels' launches: instruction tables dealt to CTAs, a one-launch
 dependency chain's state (``Launch``), and reading tagged scratch."""
 
+from collections.abc import Iterable
+
 import torch
 
+from attn_gym.warpdrive import compat
 from attn_gym.warpdrive.examples.megakernel.constants import SMEM_BYTES
 from attn_gym.warpdrive.examples.megakernel.table import layout_static
 from attn_gym.warpdrive.examples.megakernel.tagged import scratch_offsets
+
+
+def device_gpu_arch(device: torch.device | str) -> str:
+    """CuTeDSL compile target of a TMA runner's device, not the ambient CUDA device."""
+    major, minor = torch.cuda.get_device_capability(device)
+    gpu_arch = f"sm_{major}{minor}a"
+    if gpu_arch not in compat.Arch.__members__:
+        raise ValueError(f"CuTeDSL {compat.CUTEDSL_VERSION} cannot target {gpu_arch} on {device}")
+    return gpu_arch
 
 
 def device_smem_bytes(device: torch.device | str) -> int:
@@ -36,16 +48,25 @@ def tagged_values(words: torch.Tensor) -> torch.Tensor:
 
 
 class Launch:
-    """One kernel's launch state as a one-launch dependency chain (``tagged.advance_epoch``):
-    its instruction table (``build(op, ctas)``), tagged scratch (``op.scratch_shapes``: words
-    per buffer), ``[epoch, finished CTAs]`` state and a placeholder trace buffer argument, which
-    a traced runner replaces with its session's. ``trace``: compile ``op`` with that trace
+    """One kernel's instruction table (``build(op, ctas)``), tagged scratch
+    (``op.scratch_shapes``: words per buffer), generation state and placeholder trace buffer,
+    which a traced runner replaces with its session's. The default two state words hold
+    ``[epoch, finished CTAs]`` for ``tagged.advance_epoch``; a fixed-grid Inkling visit owns
+    one generation per CTA (``epoch_per_cta``). ``trace``: compile ``op`` with that trace
     backend, recording up to ``trace_events`` events per role (default: 32 per table row of a
     CTA, which covers a work item, its regions and a few ring waits). Launches sharing one must
-    run one at a time in stream order."""
+    run one at a time in stream order. A graph owner must retire or zero both state and scratch
+    in that stream before the 32-bit epoch repeats (``LaunchEpochs``)."""
 
     def __init__(
-        self, op, build, device, trace: str | None = None, trace_events: int | None = None
+        self,
+        op,
+        build,
+        device,
+        trace: str | None = None,
+        trace_events: int | None = None,
+        *,
+        epoch_per_cta: bool = False,
     ):
         device = torch.device(device)
         self.device = device
@@ -59,10 +80,38 @@ class Launch:
         self.op = op
         self.offsets, size = scratch_offsets(op.scratch_shapes)
         self.scratch = torch.zeros(size, device=device, dtype=torch.int64)
-        self.state = torch.zeros(2, device=device, dtype=torch.int32)
+        self.state = torch.zeros(
+            self.max_ctas if epoch_per_cta else 2, device=device, dtype=torch.int32
+        )
         self.trace_buffer = torch.zeros(1, device=device, dtype=torch.int64)
 
     def values(self, name: str) -> torch.Tensor:
         """The fp32 values of tagged buffer ``name``."""
         offset = self.offsets[name]
         return tagged_values(self.scratch[offset : offset + self.op.scratch_shapes[name]])
+
+
+class LaunchEpochs:
+    """Bound 32-bit generations across stream-ordered batches of launches, including replays.
+
+    Construct on fresh, zeroed launch states. ``per_step`` bounds how often any one advances
+    in a model step. Reserve outside capture on the launch stream, before each batch. The
+    reset preserves the pointers held by captured graphs.
+    """
+
+    def __init__(self, launches: Iterable[Launch], per_step: int):
+        self.launches = tuple(dict.fromkeys(launches))
+        self.capacity = (2**32 - 1) // per_step  # epoch zero is reserved for cleared scratch
+        self.remaining = self.capacity
+
+    def reserve_steps(self, steps: int) -> None:
+        if not 0 <= steps <= self.capacity:
+            raise ValueError(
+                f"cannot reserve {steps} steps in an epoch lifetime of {self.capacity}"
+            )
+        if steps > self.remaining:
+            for launch in self.launches:
+                launch.scratch.zero_()  # includes ready tags and last-finisher counters
+                launch.state.zero_()
+            self.remaining = self.capacity
+        self.remaining -= steps

@@ -9,6 +9,7 @@ from importlib.metadata import version
 from cutlass import Int32, cute
 from cutlass._mlir import ir
 from cutlass._mlir.dialects import llvm, nvvm
+from cutlass.base_dsl import BaseDSL
 from cutlass.cute.tensor import _Tensor as TENSOR_CLASS  # indexes every tensor (bounds.py)
 from cutlass.cutlass_dsl import T, dsl_user_op
 from packaging.specifiers import SpecifierSet
@@ -150,6 +151,11 @@ else:
         )
 
 
+def trace_arch() -> Arch:
+    """CuTeDSL's active target, including the compile's ``gpu_arch`` override."""
+    return BaseDSL._get_dsl().get_arch_enum()
+
+
 __all__ = [
     "COMPILE_OPTIONS",
     "CUTEDSL_VERSION",
@@ -166,4 +172,5 @@ __all__ = [
     "get_num_tmem_alloc_cols",
     "mbarrier_arrive",
     "store_async_dsmem",
+    "trace_arch",
 ]

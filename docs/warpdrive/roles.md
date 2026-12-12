@@ -325,7 +325,7 @@ def compile_kernel(op: MyKernel):
 - Cluster and each work stream's schedule, mapping, readiness and scheduler warp.
 - The settings: `cluster`, the trace settings that change the code (`trace_backend`, and
   `trace_waits` and `trace_events_per_role` where they apply), `trace_protocol`, `alias_check`,
-  `liveness_check`, `checked`, and the resolved roles.
+  `liveness_check`, `checked`, the effective `prefetch_code` setting, and the resolved roles.
 - Source of the modules defining the kernel, cluster and stream-component classes, including
   their base classes.
 
@@ -338,8 +338,8 @@ does not import that file.
 
 Every compile-time choice is a constructor argument. The settings every kernel shares
 (`SETTINGS`: `cluster`, `alias_check`, `liveness_check`, `checked`, `trace_protocol`,
-`trace_backend`, `trace_waits`, `trace_events_per_role`) are keywords of every constructor unless its `__init__`
-declares the name itself:
+`trace_backend`, `trace_waits`, `trace_events_per_role`, `prefetch_code`) are keywords of
+every constructor unless its `__init__` declares the name itself:
 
 | Change | Contract |
 |---|---|
@@ -347,6 +347,11 @@ declares the name itself:
 | `op.with_settings(alias_check="strict", tile_n=128)` | A new kernel from the same call with those changes |
 | `op.tile_n = 128`, `op.cluster = ...`, `op.work.schedule = ...` after construction | Raises `ProtocolError` |
 | Mutate a constructed object in place, e.g. `op.ab.n = 4` | Not tracked; do not do it |
+
+`prefetch_code=True` streams the kernel's native instructions into L2 (SM80+). It requires
+`compile_tvm_ffi`: Mercury and native images with implicit relocation addends leave prefetch
+disabled; unrecognized layouts fail compilation. `checked=True` disables prefetch, so toggling
+`prefetch_code` does not change a checked build's key.
 
 A cache hit skips tracing. `jit_cache` [restores](cache.md#cached-builds-were-never-traced)
 check reports, opt-outs and warnings for `describe()`. Protocol logs need a fresh trace;

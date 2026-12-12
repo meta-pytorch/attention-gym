@@ -17,6 +17,9 @@ through the dense layers, then the final norm of the mask rows. Per layer ``L``:
                 partial over the split's 64-key context
                 blocks (the window's or every cached key);
                 the last split adds the block's own keys
+    PREFETCH    (idle load warps, after their QKV rows)      -> L2
+                a share of the layer's gate/up rows and the
+                next layer's q/k/v rows
     MERGE       q head: merge the splits                     -> bf16 attention output (tagged)
     OPROJ       32 rows of wo x the attention output,        -> fp32 residual stream (tagged)
                 + the residual (fused add-RMSNorm's sum)
@@ -37,6 +40,14 @@ scores 8 keys for all 32 (head, token) rows, the CTA shares row maxima and the b
 probabilities (rounded as the oracle's) through SMEM, and warp w accumulates 16 dims of the
 value sum.
 
+While other CTAs work on attention, load warps with neither ATTN nor OPROJ items can stage
+future weight tiles in L2. They wait for one tagged output of the last-dealt QKV item, so that
+they issue their prefetches near the start of the attention chain rather than with the QKV
+stream. These hints take no ring slots; later TMA loads do not wait for them to complete.
+
+Consumers poll the epoch on the words they actually use. In particular, an ATTN item can
+start as soon as its own KV head's Q/K/V tiles arrive, without waiting for the rest of QKV.
+
 Roles as ``visit_kernel``; the launch is cooperative and the host deals every CTA's rows in
 dependency order (``lists``): the reducers of a split-K phase on CTAs that run no other split.
 """
@@ -46,6 +57,8 @@ from dataclasses import dataclass
 import cutlass
 from cuda.bindings import driver as cuda
 from cutlass import BFloat16, Float32, Int32, Int64, cute
+from cutlass._mlir.dialects import llvm
+from cutlass.cutlass_dsl import dsl_user_op
 
 from attn_gym.warpdrive import Consumer, Local, Producer, StageView, WorkCursor, role
 from attn_gym.warpdrive.cache import jit_cache, make_fake_compact_tensor
@@ -77,6 +90,7 @@ from attn_gym.warpdrive.examples.megakernel.regmath import (
     group_sum,
     load_frag,
     load_words16,
+    rcp_approx,
 )
 from attn_gym.warpdrive.examples.megakernel.ring import (
     kv_stages,
@@ -87,7 +101,12 @@ from attn_gym.warpdrive.examples.megakernel.ring import (
 )
 from attn_gym.warpdrive.examples.megakernel.tagged import advance_epoch, fetch, publish
 
-QKV, ATTN, MERGE, OPROJ, GATEUP, DOWN, FINAL = range(7)
+QKV, ATTN, MERGE, OPROJ, GATEUP, DOWN, FINAL, PREFETCH = range(8)
+UNIT_BITS = 15  # a PREFETCH row's b: first tile << UNIT_BITS | end tile
+# The most one bulk prefetch covers. PTX's size operand is .u32, but ptxas (CUDA 13, sm_100a)
+# encodes UBLKPF's size in 16-byte units in 16 bits and truncates a register size to them
+# (USHF.R 4, PRMT 0x5410): a larger prefetch silently covers only its size mod 1 MiB.
+BULK_PREFETCH_BYTES = 0xFFFF * 16
 COMPUTE_REGS, LOAD_REGS = 232, 40
 ATTN_ROWS = 32  # an ATTN item's (head, token) rows: two m16 tiles
 # Default split-K of the q/k/v projections: Inkling 2 Mini's 160 9-stage row tiles leave 8 of
@@ -96,16 +115,10 @@ QKV_SPLITS = 3
 QPAD = 8  # bf16 columns padding Q and P rows (conflict-free fragment loads)
 TENSOR_ARGS = (
     "trace_buffer", "embed", "embed_norm", "mask_embed", "input_norm", "post_norm", "q_norm", "k_norm",
-    "final_norm", "rope", "token", "pos", "hidden", "state",
+    "final_norm", "rope", "token", "pos", "hidden", "state", "wqkv", "wgu",
 )  # fmt: skip
 # X keys: the input the X rows hold (``DraftBackboneKernel.xkey``).
 X_PRE, X_ATT, X_POST, X_ACT = 1, 2, 3, 4
-
-
-def last_token_word(row, width, col):
-    """Word ``col`` of the last token of ``row`` in a tagged ``(rows, TOKENS, width)`` buffer:
-    ``wait_items``' first word, one of a producer item's (the next items' at a fixed stride)."""
-    return (row * TOKENS + TOKENS - 1) * width + col
 
 
 @dataclass(frozen=True)
@@ -145,6 +158,29 @@ class BackboneParams:
     pos: cute.Tensor  # int64 (1,) its position
     hidden: cute.Tensor  # (TOKENS, hidden) bf16 output: row n - 1 is mask n's final state
     state: cute.Tensor  # int32 (2,) launch epoch, finished CTAs
+    wqkv: cute.Tensor  # the q/k/v and gate/up weights' addresses, for the L2 prefetch
+    wgu: cute.Tensor
+
+
+@dsl_user_op
+def prefetch_l2(ptr, nbytes, *, loc=None, ip=None):
+    """Prefetch ``nbytes`` (an ``Int32`` multiple of 16, at most ``BULK_PREFETCH_BYTES``) from
+    global ``ptr`` (16-byte aligned) into L2: one bulk prefetch (PTX
+    ``cp.async.bulk.prefetch.L2``), nothing to wait on."""
+    llvm.inline_asm(
+        None,
+        [
+            ptr.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip),
+            Int32(nbytes).ir_value(loc=loc, ip=ip),
+        ],
+        "cp.async.bulk.prefetch.L2.global [$0], $1;",
+        "l,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
 
 
 class DraftBackboneKernel(DraftKernel):
@@ -185,6 +221,8 @@ class DraftBackboneKernel(DraftKernel):
             raise ValueError("q dim and intermediate / down_splits must be multiples of 256")
         if not 1 <= splits <= 32 or window % BLOCK:
             raise ValueError(f"need 1 to 32 KV splits and a window multiple of {BLOCK}")
+        if 2 * ROWS * hidden > BULK_PREFETCH_BYTES:
+            raise ValueError("a 32-row weight tile must fit one bulk prefetch")
         self.hidden, self.layers, self.q_heads, self.kv_heads = hidden, layers, q_heads, kv_heads
         self.intermediate, self.rms_eps = intermediate, rms_eps
         self.local, self.window = tuple(local), window
@@ -256,13 +294,30 @@ class DraftBackboneKernel(DraftKernel):
                   for s in range(self.down_splits)]  # fmt: skip
         if min(len(g) for g in groups) == 0:
             raise ValueError(f"{ctas} CTAs cannot hold {self.down_splits} DOWN groups")
+        gu_tiles, qkv_tiles = self.intermediate // 16, self.qkv_rows // ROWS
         for layer in range(self.layers):
             # Item b: row tile b // qkv_splits, K split b % qkv_splits.
-            deal([[QKV, layer, b] for b in range(self.qkv_rows // ROWS * self.qkv_splits)])
-            deal([[ATTN, layer, b] for b in range(self.kv_heads * self.splits)])
+            deal([[QKV, layer, b] for b in range(qkv_tiles * self.qkv_splits)])
+            attn = self.kv_heads * self.splits
+            # Prefetch tiles (gate/up, then the next layer's q/k/v) in contiguous shares to the
+            # CTAs that get no ATTN item now nor an OPROJ item after the q heads' MERGE items,
+            # but a GATEUP item: a load warp reads the epoch in its PREFETCH row, so its compute
+            # warps must consume a later stage of it before they count the CTA finished.
+            oproj = cursor + attn + self.q_heads
+            busy = {(cursor + i) % ctas for i in range(attn)}
+            busy |= {(oproj + t) % ctas for t in range(h_tiles)}
+            gateup = {(oproj + h_tiles + t) % ctas for t in range(gu_tiles)}
+            idle = [cta for cta in range(ctas) if cta in gateup and cta not in busy]
+            tiles = gu_tiles + (qkv_tiles if layer + 1 < self.layers else 0)
+            for i, cta in enumerate(idle):
+                lo, hi = i * tiles // len(idle), (i + 1) * tiles // len(idle)
+                # A prefetch is optional: skip ranges that don't fit the packed work item.
+                if lo < hi < 1 << UNIT_BITS:
+                    lists[cta].append([PREFETCH, layer, lo << UNIT_BITS | hi])
+            deal([[ATTN, layer, b] for b in range(attn)])
             deal([[MERGE, layer, hq] for hq in range(self.q_heads)])
             deal([[OPROJ, layer, t] for t in range(h_tiles)])
-            deal([[GATEUP, layer, t] for t in range(self.intermediate // 16)])
+            deal([[GATEUP, layer, t] for t in range(gu_tiles)])
             for s, group in enumerate(groups):
                 for t in range(h_tiles):
                     lists[group[t % len(group)]].append([DOWN, layer, t * self.down_splits + s])
@@ -306,8 +361,39 @@ class DraftBackboneKernel(DraftKernel):
                 k_tiles = self.down_width // TILE_K
                 w = load_boxes(w, p.tma[3], p.gmem[3], a * h_tiles + t, s * k_tiles, k_tiles,
                                "WS")  # fmt: skip
+            elif op == PREFETCH:
+                self.prefetch(p, a, b >> UNIT_BITS, b & ((1 << UNIT_BITS) - 1))
             work.advance()
         return w, work
+
+    @cute.jit
+    def prefetch(self, p: BackboneParams, layer, lo, hi):
+        """A PREFETCH row: once the layer's last dealt QKV item has published (row 0, token 0 of
+        the last row tile's last K split), tiles ``[lo, hi)`` of the layer's gate/up tiles
+        followed by the next layer's q/k/v tiles into L2, from one lane."""
+        with self.trace_region("l2.gate"):
+            tiles = self.qkv_rows // ROWS
+            index = ((layer * self.qkv_splits + self.qkv_splits - 1) * TOKENS * self.qkv_rows
+                     + (tiles - 1) * ROWS)  # fmt: skip
+            word = cute.make_rmem_tensor((1,), Float32)
+            fetch([(p.qkv, index, 1)], word, p.state[0] + 1, uniform=True, backoff=BACKOFF_NS)
+        gu_tiles = self.intermediate // 16
+        mid = cutlass.min(hi, gu_tiles)
+        top = cutlass.max(lo, gu_tiles)
+        with self.trace_region("l2.prefetch"), cute.arch.elect_one():
+            self.prefetch_tiles(p.wgu, layer * gu_tiles + lo, mid - lo)
+            self.prefetch_tiles(p.wqkv, (layer + 1) * tiles + top - gu_tiles, hi - top)
+
+    @cute.jit
+    def prefetch_tiles(self, weight, first, count):
+        """32-row tiles ``[first, first + count)`` of ``weight`` (row-major, ``hidden`` columns:
+        contiguous) into L2 in pieces of whole tiles up to ``BULK_PREFETCH_BYTES``; none when
+        ``count <= 0``."""
+        tile = ROWS * self.hidden
+        piece = BULK_PREFETCH_BYTES // (2 * tile)
+        for k in cutlass.range(0, count, piece, unroll=1):
+            n = cutlass.min(piece, count - k)
+            prefetch_l2(weight.iterator + Int64(first + k) * tile, n * 2 * tile)
 
     @role(warps=range(COMPUTE_WARPS), regs=COMPUTE_REGS)
     @cute.jit
@@ -321,24 +407,17 @@ class DraftBackboneKernel(DraftKernel):
         gbuf = Int32(0)
         row = tid // TOKENS
         n = tid % TOKENS
-        h_tiles = h // ROWS
         while work.valid:
             op, a, b, _row = work.item
             if op == QKV:
                 if xkey != self.xkey(X_PRE, a):
-                    self.wait_items(p.h_pre, last_token_word(a, h, ROWS - 1), h_tiles, ROWS,
-                                    epoch, warp, lane)  # fmt: skip
                     self.fill_norm(p, p.h_pre, a * TOKENS * h, p.input_norm[a, None], epoch,
                                    warp, lane)  # fmt: skip
                     xkey = self.xkey(X_PRE, a)
                 ks = b % self.qkv_splits
-                value = Float32(0.0)
                 width = h // self.qkv_splits
-                # One branch per split: the GEMV input starts at a constant (aligned) column.
-                for k in cutlass.range_constexpr(self.qkv_splits):
-                    if ks == k:
-                        value, w = self.gemv(p, w, p.xs, width // TILE_K, gbuf, tid, warp, lane,
-                                             k * width)  # fmt: skip
+                value, w = self.gemv(p, w, p.xs, width // TILE_K, gbuf, tid, warp, lane,
+                                     ks * width)  # fmt: skip
                 gbuf = 1 - gbuf
                 index = ((a * self.qkv_splits + ks) * TOKENS + n) * self.qkv_rows
                 publish(p.qkv, index + b // self.qkv_splits * ROWS + row, value, epoch)
@@ -349,8 +428,6 @@ class DraftBackboneKernel(DraftKernel):
                 self.merge(p, a, b, epoch, warp, lane)
             elif op == OPROJ:
                 if xkey != self.xkey(X_ATT, a):
-                    first = last_token_word(a, self.q_dim, HEAD_DIM - 1)
-                    self.wait_items(p.attn_out, first, self.q_heads, HEAD_DIM, epoch, warp, lane)
                     self.fill_raw(p, p.attn_out, a * TOKENS * self.q_dim, self.q_dim,
                                   self.q_dim, epoch, warp, lane)  # fmt: skip
                     xkey = self.xkey(X_ATT, a)
@@ -367,8 +444,6 @@ class DraftBackboneKernel(DraftKernel):
                 publish(p.h_mid, (a * TOKENS + n) * h + col, bf16_round(value) + residual, epoch)
             elif op == GATEUP:
                 if xkey != self.xkey(X_POST, a):
-                    first = last_token_word(a, h, ROWS - 1)
-                    self.wait_items(p.h_mid, first, h_tiles, ROWS, epoch, warp, lane)
                     self.fill_norm(p, p.h_mid, a * TOKENS * h, p.post_norm[a, None], epoch,
                                    warp, lane)  # fmt: skip
                     xkey = self.xkey(X_POST, a)
@@ -384,8 +459,6 @@ class DraftBackboneKernel(DraftKernel):
                 t = b // self.down_splits
                 s = b % self.down_splits
                 if xkey != self.xkey(X_ACT, a, s):
-                    first = last_token_word(a, self.intermediate, s * self.down_width + 15)
-                    self.wait_items(p.act, first, self.down_width // 16, 16, epoch, warp, lane)
                     self.fill_raw(p, p.act, a * TOKENS * self.intermediate + s * self.down_width,
                                   self.intermediate, self.down_width, epoch, warp, lane)  # fmt: skip
                     xkey = self.xkey(X_ACT, a, s)
@@ -397,28 +470,13 @@ class DraftBackboneKernel(DraftKernel):
                     publish(p.d_part, index, value, epoch)
                 else:
                     self.reduce_down(p, a, n, col, value, epoch)
-            else:
+            elif op == FINAL:
                 self.final(p, epoch, warp, lane)
             work.advance()
         advance_epoch(p.state, epoch, tid)
         return w, work
 
     # ------------------------------------------------------------ helpers
-
-    @cute.jit
-    def wait_items(self, buf, first, count: cutlass.Constexpr, stride, epoch, warp, lane):
-        """Warp 0 polls one word (``first + i * stride``) of each of ``count`` producer items,
-        with backoff, so the CTA's full fetch that follows finds its words ready without the
-        whole CTA spinning on them; then the compute warps synchronize."""
-        if warp == 0:
-            rounds = -(-count // 32)
-            seen = cute.make_rmem_tensor((rounds,), Float32)
-            segments = [
-                (buf, first + cutlass.min(lane + 32 * i, count - 1) * stride, 1)
-                for i in range(rounds)
-            ]
-            fetch(segments, seen, epoch, uniform=True, backoff=BACKOFF_NS)
-        self.csync.sync()
 
     def xkey(self, kind, layer, split=0):
         """The key of X holding input ``kind`` (``X_PRE`` ..) of ``layer`` (DOWN: of act
@@ -583,10 +641,6 @@ class DraftBackboneKernel(DraftKernel):
                 publish(p.attn_o, item * rows * HEAD_DIM + i * COMPUTE_THREADS + tid,
                         Float32(0.0), epoch)  # fmt: skip
         else:
-            with self.trace_region("attn.wait"):
-                for k in cutlass.range_constexpr(self.qkv_splits):
-                    first = last_token_word(layer * self.qkv_splits + k, self.qkv_rows, ROWS - 1)
-                    self.wait_items(p.qkv, first, self.qkv_rows // ROWS, ROWS, epoch, warp, lane)
             w = self.attend(p, w, layer, kvh, blk0, blk1, last, item, pos, epoch, warp, lane)
         return w
 
@@ -831,8 +885,9 @@ class DraftBackboneKernel(DraftKernel):
                 for e in cutlass.range_constexpr(4):
                     num[e] = num[e] + vals[4 * s + e] * ms[s0 + s]
         out = (layer * TOKENS + warp) * self.q_dim + hq * HEAD_DIM + 4 * lane
+        inv_den = rcp_approx(den)
         for e in cutlass.range_constexpr(4):
-            publish(p.attn_out, out + e, bf16_round(num[e] / den), epoch)
+            publish(p.attn_out, out + e, bf16_round(num[e] * inv_den), epoch)
 
     # ------------------------------------------------------------- residuals
 
@@ -860,11 +915,23 @@ class DraftBackboneKernel(DraftKernel):
     def final(self, p: BackboneParams, epoch, warp, lane):
         """The mask rows' final norm: warp n (n >= 1) -> ``hidden[n - 1]``."""
         h = self.hidden
-        first = last_token_word(self.layers, h, ROWS - 1)
-        self.wait_items(p.h_pre, first, h // ROWS, ROWS, epoch, warp, lane)
         if warp > 0:
             base = (self.layers * TOKENS + warp) * h
-            self.norm_row(p.h_pre, base, p.final_norm, p.hidden, warp - 1, epoch, lane)
+            vals = cute.make_rmem_tensor((h // 32,), Float32)
+            self.fetch_rows(p.h_pre, base, h, vals, epoch, lane)
+            scale = self.warp_rinv(vals, h)
+            # Load the weights before writing hidden: the compiler cannot prove that these
+            # global arguments are disjoint, so interleaving loads and stores serializes them.
+            weights = cute.make_rmem_tensor((4, h // 128), BFloat16)
+            for j in cutlass.range_constexpr(h // 128):
+                tile = cute.local_tile(p.final_norm, (4,), (32 * j + lane,))
+                cute.autovec_copy(tile, weights[None, j])
+            for j in cutlass.range_constexpr(h // 128):
+                out = cute.make_rmem_tensor((4,), BFloat16)
+                for e in cutlass.range_constexpr(4):
+                    out[e] = BFloat16(Float32(weights[e, j]) * (vals[4 * j + e] * scale))
+                tile = cute.local_tile(p.hidden[warp - 1, None], (4,), (32 * j + lane,))
+                cute.autovec_copy(out, tile)
 
     # ----------------------------------------------------------------- kernel
 
@@ -925,12 +992,12 @@ class DraftBackboneKernel(DraftKernel):
         pairs = [swizzled_atom(src, BFloat16) for src in (wqkv, wo, wgu, wd)]
         pairs += [tma_atom(src, (BLOCK, HEAD_DIM)) for src in (k_cache, v_cache)]
         tensors = (trace_buffer, embed, embed_norm, mask_embed, input_norm, post_norm, q_norm, k_norm,
-                   final_norm, rope, token, pos, hidden, state)  # fmt: skip
+                   final_norm, rope, token, pos, hidden, state, wqkv, wgu)  # fmt: skip
         self.launch(pairs, tensors, scratch, table, workspace, max_ctas, stream)
 
 
 @jit_cache
-def compile_draft_backbone_kernel(op: DraftBackboneKernel):
+def compile_draft_backbone_kernel(op: DraftBackboneKernel, gpu_arch: str):
     """One compile serves every position and cache capacity (a multiple of ``BLOCK``): they
     are read at run time."""
     bf16, f32 = BFloat16, Float32
@@ -938,6 +1005,7 @@ def compile_draft_backbone_kernel(op: DraftBackboneKernel):
     cache_rows = cute.sym_int(divisibility=BLOCK)
     return compile_draft(
         op,
+        gpu_arch,
         make_fake_compact_tensor(bf16, (layers * op.qkv_rows, h)),  # wqkv
         make_fake_compact_tensor(bf16, (layers * h, op.q_dim)),  # wo
         make_fake_compact_tensor(bf16, (layers * 2 * op.intermediate, h)),  # wgu, interleaved

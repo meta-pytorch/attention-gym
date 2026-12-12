@@ -795,21 +795,32 @@ and does not accept the override.
 python -m attn_gym.warpdrive.examples.megakernel.chat --model thinkingmachines/TML-d24-varloop-research --backend megakernel --loops 5
 ```
 
-- **Oracle.** ``ref.py`` is a PyTorch implementation with HF's dtype boundaries; loaded with
-  ``activation_quant=False`` and given the same weights it equals HF's eager
-  ``Inkling2LoopForCausalLM`` bit for bit on the tiny test model and short real prompts (its
-  docstring states the scope). By default it computes the experts' declared numerics (below).
-  ``fast.py`` runs the same dataflow as a CUDA-graph capturable torch step.
-- **Launches.** A step is 51 launches: one per visit (its attention half, then its MLP half in
-  the same persistent grid, the halves' rows ordered so the static schedule cannot deadlock), one
-  per loop pass after the first (all 48 messages and the message half of every gate's down
-  projection, which depend only on the previous pass), and one head launch (final block residual,
-  norm, LM head, softcap). Cross-CTA dependencies are the [megakernel package](#shared-megakernel-package)'s
-  epoch-tagged words.
-- **Experts.** The checkpoint stores experts as NVFP4 (layers 0-19) and MXFP8 (layers 20-23);
-  the kernel streams them as stored and decodes their block values in registers exactly, so its
-  outputs equal those of the same kernel on the bf16 block values bit for bit
-  (``--backend megakernel-bf16`` keeps that path). Weights take 19 GB on the device.
+- **Oracle.** On the tiny test model, ``ref.py`` with ``activation_quant=False`` matches HF's
+  eager ``Inkling2LoopForCausalLM`` bit for bit on the same weights. On the shipped checkpoint,
+  the oracle honors the declared FP32 LM-head output even with expert quantization disabled;
+  HF's BF16 projection can resolve near ties differently. By default the oracle also computes
+  the experts' declared numerics (below). ``fast.py`` provides a CUDA-graph-capturable step
+  with the same dataflow.
+- **Launches.** A one-token Inkling 2 Mini step uses 51 launches: 48 visits, two message
+  launches (one after each nonfinal core pass), and the final block residual, norm and LM head
+  with softcap in one launch. A visit runs attention and then MLP in the same persistent grid.
+  Each message launch computes all 48 messages and the message half of every gate's down
+  projection from the completed pass. Dependencies between CTAs use the
+  [megakernel package](#shared-megakernel-package)'s epoch-tagged words. In a multi-token
+  attention visit each nonempty split prepares its queries; only the newest split convolves the
+  new K/V rows and advances their rings. When the splits have distinct CTAs they share the
+  output rows of the merge; otherwise the last finisher merges the head so no CTA waits for
+  work queued behind itself. The newest split scores the block's new keys without reading them
+  from the cache. Each output-projection cache writer publishes its partial (and the residual on
+  the last split) before committing its new K/V rows for the next decode step.
+- **Experts.** The checkpoint stores experts as NVFP4 (layers 0-19) and MXFP8 (layers 20-23).
+  The one-token kernel decodes their block values in registers and matches the same kernel on
+  BF16 block values bit for bit (``--backend megakernel-bf16``). Eligible multi-token visits
+  use native block-scaled tensor-core instructions. Loading the quantized target weights takes
+  19.0 GB. A native verify runner retains another 1.45 GB of repacked expert scales across the
+  20 NVFP4 and 4 MXFP8 layers, including K-stage padding. With the other packed arguments the
+  target's weight storage is 20.5 GB; the GB200 T=8 target decoder uses 20.6 GB including its
+  launch state, before the KV and convolution caches or drafter (decimal GB).
 - **Expert numerics.** The checkpoint's ``hf_quant_config.json`` declares the quantization of
   the experts' inputs (``required_activation_quantization``: NVFP4 with a per-token amax, 16-column
   blocks and ``fouroversix_mae`` e4m3 scales for layers 0-19; MXFP8 with 32-column ue8m0 blocks
@@ -838,8 +849,9 @@ chunks:
 | structure only | 0.0032 / 0.0004 / 0.036 / 0.08 | 97.8% |
 | noise floor | 0.0029 / 0.0004 / 0.038 / 0.13 | 98.2% |
 
-Decode step at context 1100, GB300, CUDA-graph replay (``bench --context 1100``, 2026-11-24;
-one run, all rows in the same process; declared numerics):
+Historical one-token decode step at context 1100, GB300, before the current message-gate
+schedule (``bench --context 1100``, 2026-11-24; CUDA-graph replay, all rows in one process;
+declared numerics):
 
 | Step | ms per token |
 |---|---:|
@@ -882,11 +894,16 @@ drafting, target verification, each core pass and layer visit, and acceptance fr
 through the final device updates. Timestamps do not reveal how many drafts matched. Supply
 `--emitted-tokens N` only if you recorded that replay's output count (accepted drafts plus one).
 
-A step is the block's 51 model launches and the drafter's three, plus about 15 small torch kernels that accept
-on the device (argmax, prefix match) and update the step's state (count, tokens, anchor,
-position). It decodes greedily only, and its replies are the greedy decode in the block's
-rounding, which can resolve a near tie differently from the one-token step. Chat replies on a
-GB300 (5 prompts x low/high reasoning effort, up to 256 tokens, 2026-11-24). tok/s pools a
+The drafter's backbone and vocabulary head propose ``k - 1`` tokens. The target verifies the
+anchor and drafts in 48 visits (messages folded into the visits), then launches final norm
+and vocabulary projection, and packs the target features. Acceptance picks the ID with the
+highest logit in each row (lowest ID on ties), commits the matching draft prefix plus one
+verified token, and advances the anchor and position. The drafter's third launch commits the
+corresponding context. Replies are greedy in the block's rounding, which can resolve a
+near tie differently from the one-token step.
+
+Historical chat results on a GB300 (5 prompts x low/high reasoning effort, up to 256 tokens,
+2026-11-24; before the current verify schedule): tok/s pools a
 backend's replies (their tokens over their decode time); the speedup is the geometric mean of
 each reply's tok/s ratio to megakernel's on the same prompt:
 
@@ -897,7 +914,7 @@ each reply's tok/s ratio to megakernel's on the same prompt:
 | megakernel-spec, k = 4 | 2.35-2.36 | 428 / 438 | 1.28x / 1.34x |
 | megakernel-spec, k = 8 | 2.59-2.78 | 326 / 362 | 0.98x / 1.12x |
 
-A ``k``-token verify costs 3.59 / 4.72 / 6.45 ms at ``k`` = 2 / 4 / 8 against 3.01 ms for the
+In that run a ``k``-token verify cost 3.59 / 4.72 / 6.45 ms at ``k`` = 2 / 4 / 8 against 3.01 ms for the
 one-token step (context 1100), drafting 0.35-0.47 ms: at ``k`` = 4 a step pays off above
 about 1.7 tokens per step ((4.72 + 0.35 .. 0.47) / 3.01 = 1.68 .. 1.72). Code and
 step-by-step reasoning replies gain most (1.54-1.74x at ``k`` = 4), prose (story, explanation,
@@ -909,7 +926,12 @@ step is latency-bound: the serial chain from a visit's attention output to its f
 so the quantized experts save less than their 3.5x fewer bytes suggest. A visit grid needs all its
 CTAs resident at once, so visit launches are cooperative: one CTA per SM, admitted only when the
 whole grid fits (otherwise the launch fails, e.g. under MPS or green-context SM limits). Callers
-keep ``0 <= pos < max_len``; positions are read on the device.
+keep ``0 <= pos < max_len``; positions are read on the device. A visit's scratch has 32-bit
+ready tags. The chat reserves generations before prompt batches, capture and replay, clearing
+scratch and counters in stream order before a tag can repeat. When driving visits or replaying
+your own CUDA graphs directly, run at most ``2**32 - 1`` launches per shared visit state
+between resets (epoch zero denotes cleared scratch), or use ``megakernel.launch.LaunchEpochs``
+outside capture to reserve each batch before launching it.
 
 ``--backend spec-torch`` runs the same greedy speculative step on the torch decode step
 (``fast.py``'s kernels) and the torch drafter, ``--verify-tokens`` 2 to 8 (default 4). It is a
@@ -919,8 +941,9 @@ the torch step launch-bound, so at ``k`` = 4 it decodes at 26-30 tok/s against 1
 
 **Serving a coding agent (demo).** ``inkling_megakernel.serve`` puts one conversation behind a
 minimal OpenAI-compatible ``/v1/chat/completions`` endpoint (streaming, tool calls,
-``megakernel-spec``); each turn of an agent's tool loop prefills only the new tool result. It
-merges [``harness-hub/Inkling-2-Mini-pi-adapted``](https://huggingface.co/harness-hub/Inkling-2-Mini-pi-adapted),
+``megakernel-spec``); each turn of an agent's tool loop prefills only the new tool result.
+Set ``serve --verify-tokens 2``, ``4`` (default), or ``8`` to choose the verify block width.
+The server merges [``harness-hub/Inkling-2-Mini-pi-adapted``](https://huggingface.co/harness-hub/Inkling-2-Mini-pi-adapted),
 a LoRA of the attention projections trained with RL for pi, into the weights at load
 (``--adapter`` on ``serve`` and the chat; ``--adapter ""`` serves the base model).
 ``pi/run.sh`` starts the server (unless one is running) and [pi](https://pi.dev) on it, without

@@ -47,10 +47,11 @@ and its fp32 dot products' order is cuBLAS's.
 
 Parity: with ``activation_quant=False`` and the same weights, ``forward_tokens`` equals HF's
 eager model (eager attention, ``experts_implementation="eager"``) bit for bit on the tiny test
-model and on short real prompts, prefill and decode; long prefills match to rounding noise (GEMM
-heuristics change with the row count). The weights differ in one place: HF's loader rounds the
-NVFP4 ``amax`` and ``outer_scale_denominator`` to bf16 before dequantizing; this loader keeps
-the checkpoint's fp32 values (a ~0.4% scale change on some experts).
+model. The shipped model declares an FP32 target LM-head output: unlike HF's BF16 projection,
+retaining the FP32 accumulator before the softcap distinguishes near-tied tokens. Long prefills
+also differ to rounding noise (GEMM heuristics change with the row count). HF's loader rounds
+the NVFP4 ``amax`` and ``outer_scale_denominator`` to bf16 before dequantizing; this loader
+keeps the checkpoint's fp32 values (a ~0.4% scale change on some experts).
 """
 
 import json
@@ -66,7 +67,7 @@ from attn_gym.warpdrive.examples.inkling_megakernel.act_quant import (
     E2M1_MAGNITUDES,
     NVFP4_GLOBAL,
     ActivationQuant,
-    declared_activation_quant,
+    declared_precision,
     mxfp8_block_values,
     quantize_dequantize,
 )
@@ -113,6 +114,7 @@ class InklingConfig:
     loop_end: int = 18
     num_passes: int = 3
     gate_rank: int = 64
+    fp32_lm_head: bool = False  # keep the target projection in FP32 before the softcap
 
     @property
     def loop_layers(self) -> int:
@@ -141,7 +143,7 @@ class InklingConfig:
         return [(visit, layer, p) for visit, (layer, p) in enumerate(order)]
 
     @classmethod
-    def from_hf(cls, config: dict) -> "InklingConfig":
+    def from_hf(cls, config: dict, *, fp32_lm_head: bool = False) -> "InklingConfig":
         """The shape of an HF ``config.json``: the multimodal checkpoint's ``text_config`` or a
         text-only ``inkling2_loop_text`` config."""
         text = config.get("text_config", config)
@@ -182,6 +184,7 @@ class InklingConfig:
             up_softcap=text["mlp_up_softcap"],
             route_scale=text["route_scale"],
             logit_softcap=text["final_logit_softcapping"],
+            fp32_lm_head=fp32_lm_head,
             block_layers=text["n_layers_per_attn_res_block"],
             loop_start=loop.get("core_start", text.get("loop_layer_index_start")),
             loop_end=loop.get("core_end", text.get("loop_layer_index_end")),
@@ -442,10 +445,11 @@ def load_inkling_weights(
 
     ``activation_quant``: None follows the expert activation quantization the checkpoint's
     ``hf_quant_config.json`` declares (none without the file), True requires a declaration
-    for every layer's experts, False keeps HF's numerics (bf16 activations, the NVFP4 factor
-    folded into bf16 weights). Layers that follow a declaration carry ``ExpertQuant`` numerics
-    and NVFP4 block values without the factor (see the module), which the experts code paths
-    (``experts_out``, ``fast``, the megakernels) compute.
+    for every layer's experts, False keeps HF's expert numerics (bf16 activations, the NVFP4
+    factor folded into bf16 weights). The target LM-head output follows its own declaration.
+    Layers that follow an expert declaration carry ``ExpertQuant`` numerics and NVFP4 block
+    values without the factor (see the module), which the experts code paths (``experts_out``,
+    ``fast``, the megakernels) compute.
 
     ``experts(weight, scale, amax, denominator)``, when given, replaces the bf16
     dequantization (and the gate/up row deinterleave) of each layer's expert tensors; its
@@ -454,8 +458,12 @@ def load_inkling_weights(
     from safetensors import safe_open  # optional: the oracle needs only torch
 
     checkpoint = checkpoint_dir(path_or_repo)
-    config = InklingConfig.from_hf(json.loads((checkpoint / "config.json").read_text()))
-    declared = {} if activation_quant is False else declared_activation_quant(checkpoint)
+    declared, fp32_lm_head = declared_precision(
+        checkpoint, quantize_experts=activation_quant is not False
+    )
+    config = InklingConfig.from_hf(
+        json.loads((checkpoint / "config.json").read_text()), fp32_lm_head=fp32_lm_head
+    )
     files = {}
     for shard in sorted(checkpoint.glob("model*.safetensors")):
         handle = safe_open(str(shard), "pt", device=str(device))
@@ -995,9 +1003,15 @@ REFERENCE = Kernels()
 
 
 def logits_of(weights: InklingWeights, h: torch.Tensor) -> torch.Tensor:
-    """fp32 softcapped logits of bf16 final states."""
+    """Softcap the (tokens, vocab) target projection in FP32, after its declared rounding."""
     cap = weights.config.logit_softcap
-    return torch.tanh(F.linear(h, weights.lm_head).float() / cap) * cap
+    if not weights.config.fp32_lm_head:
+        logits = F.linear(h, weights.lm_head).float()
+    elif h.is_cuda:
+        logits = torch.mm(h, weights.lm_head.T, out_dtype=torch.float32)
+    else:
+        logits = F.linear(h.float(), weights.lm_head.float())
+    return torch.tanh(logits / cap) * cap
 
 
 @torch.no_grad()

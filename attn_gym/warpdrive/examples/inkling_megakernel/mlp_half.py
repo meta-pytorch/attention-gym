@@ -96,6 +96,7 @@ from attn_gym.warpdrive.examples.megakernel.regmath import (
     bf16_round,
     fp32_reciprocal,
     group_sum,
+    rcp_approx,
 )
 from attn_gym.warpdrive.examples.megakernel.ring import tma_atom
 from attn_gym.warpdrive.examples.megakernel.tagged import fetch, publish
@@ -452,8 +453,8 @@ class MlpHalf:
         total = group_sum(chosen, 32)
         cute.arch.sync_warp()
         if lane < k:
-            weight = p.route[token, k + lane] / (total + Float32(1e-20)) * self.route_scale
-            p.route[token, k + lane] = weight
+            weight = p.route[token, k + lane] * rcp_approx(total + Float32(1e-20))
+            p.route[token, k + lane] = weight * self.route_scale
         cute.arch.sync_warp()
 
     # ------------------------------------------------------------- TMA atoms

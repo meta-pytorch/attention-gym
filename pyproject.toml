@@ -40,6 +40,7 @@ tests = [
     "typer",
     "jsonargparse[signatures]",
     "perfetto",  # warpdrive tracing/profiler tests read and write Perfetto traces
+    "pyelftools",  # inspect the native and alternate cubin images in exported prefetch kernels
     "flash-attn-4[cu13]>=4.0.0b39; sys_platform == 'linux' and platform_machine == 'x86_64'",
     # flash-attn-4 leaves CuTeDSL unbounded; hold it below 4.9 like the [linear] extra.
     "nvidia-cutlass-dsl[cu13]>=4.6.2,<4.9; sys_platform == 'linux'",

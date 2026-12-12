@@ -28,7 +28,7 @@ import math
 from dataclasses import dataclass
 
 import cutlass
-from cutlass import BFloat16, Float32, Int32, cute
+from cutlass import BFloat16, Float32, Int32, Uint32, cute
 
 from attn_gym.warpdrive import (
     NamedBarrier,
@@ -59,11 +59,14 @@ from attn_gym.warpdrive.examples.megakernel.constants import (
 )
 from attn_gym.warpdrive.examples.megakernel.gemv import gemv_tile, owns_row
 from attn_gym.warpdrive.examples.megakernel.regmath import (
+    as_float,
     bf16_round,
     cta_sum,
+    fast_tanh,
     fp32,
     fp32_reciprocal,
     group_sum,
+    rcp_approx,
     red_layout,
 )
 from attn_gym.warpdrive.examples.megakernel.ring import (
@@ -100,6 +103,19 @@ MIX_STAGES = 2  # GATEMIX: 32-row stages of [F | G] per item
 MIX_FLOATS = STATES * 4
 
 
+def state_probabilities(dots, num_blocks, scale) -> list[Float32]:
+    """Softmax over the completed blocks and the (always present) partial state."""
+    scores = [
+        cutlass.select_(n < num_blocks, dots[n] * scale, -Float32.inf) for n in range(MAX_BLOCKS)
+    ] + [dots[MAX_BLOCKS] * scale]
+    top = scores[-1]
+    for score in scores[:-1]:
+        top = cutlass.max(top, score)
+    exps = [cute.math.exp(score - top) for score in scores]
+    inv_total = rcp_approx(sum(exps, Float32(0.0)))
+    return [e * inv_total for e in exps]
+
+
 @cute.jit
 def conv_inputs(ring, taps, col, pos, kernel: cutlass.Constexpr):
     """Column ``col``'s inputs of a post-attention or post-MLP short convolution (``post_conv``):
@@ -130,36 +146,49 @@ def post_conv(ring, weights, past, col, pos, y, kernel: cutlass.Constexpr):
 
 def fake_gate_args(hidden: int, tokens: int = 1) -> tuple:
     """Fake compile arguments of a core layer's message gates (``gate_atoms``, ``GateParams``):
-    the down projections ``(GATES * GATE_RANK, 2 * hidden)`` bf16, the fp32 ``(GATES, hidden,
-    2 * GATE_RANK)`` ``[F | G]`` rows viewed as bf16 ``(GATES * hidden, 4 * GATE_RANK)``, the
-    message halves ``(GATES * GATE_RANK * tokens,)`` (row-major, token minor) and the messages
-    ``(GATES, tokens * hidden)`` (token-major within a gate)."""
+    the down projections ``(GATES * GATE_RANK, 2 * hidden)`` bf16, the bf16 ``(GATES * hidden,
+    2 * GATE_RANK)`` ``[F | G]`` rows, the message halves ``(GATES * GATE_RANK,)`` (T=1;
+    unused when ``tokens > 1``), the ``(GATES, hidden)`` fp32 messages (T=1) or message queries
+    (``tokens > 1``), and the previous pass's ``(tokens * hidden,)`` bf16 block and partial
+    states (read when ``tokens > 1``)."""
+    mhalf_len = GATES * GATE_RANK if tokens == 1 else 1
     return (
         make_fake_compact_tensor(BFloat16, (GATES * GATE_RANK, 2 * hidden)),
-        make_fake_compact_tensor(BFloat16, (GATES * hidden, 4 * GATE_RANK)),
-        make_fake_compact_tensor(Float32, (GATES * GATE_RANK * tokens,), assumed_align=4),
-        make_fake_compact_tensor(Float32, (GATES, tokens * hidden), assumed_align=4),
+        make_fake_compact_tensor(BFloat16, (GATES * hidden, 2 * GATE_RANK)),
+        make_fake_compact_tensor(Float32, (mhalf_len,), assumed_align=4),
+        make_fake_compact_tensor(Float32, (GATES, hidden), assumed_align=16),
+        make_fake_compact_tensor(BFloat16, (tokens * hidden,), assumed_align=16),
+        make_fake_compact_tensor(BFloat16, (tokens * hidden,), assumed_align=16),
     )
 
 
-def gate_atoms(down, fg, hidden: int, x_atom) -> list:
-    """TMA ``(atom, tensor)`` pairs of the down projections' x halves (their first ``hidden``
-    columns) as ``x_atom(src)`` loads them (the launch's weight atoms: MSGDOWN streams them as
-    GEMV weights) and of 32 x 256 bf16 tiles of the ``[F | G]`` rows (one tile: 32 rows)."""
-    x_half = cute.local_tile(down, (GATES * GATE_RANK, hidden), (0, 0))
-    return [x_atom(x_half), tma_atom(fg, (ROWS, TILE_K))]
+def gate_atoms(down, fg, hidden: int, x_atom, tokens: int) -> list:
+    """TMA atoms of the down projections and the bf16 ``[F | G]`` rows. One-token launches
+    load the down projections' x halves and pack two ``[F | G]`` rows per ``TILE_K`` row into
+    ``(ROWS, TILE_K)`` bf16 tiles (one stage: 64 rows). Multi-token launches also run the m-half
+    MSGDOWN, so they load the full ``2 * hidden`` columns, and load both operands as
+    ``x_atom`` boxes."""
+    if tokens > 1:
+        return [x_atom(down), x_atom(fg)]
+    down_src = cute.local_tile(down, (GATES * GATE_RANK, hidden), (0, 0))
+    fg_packed = cute.make_tensor(
+        fg.iterator, cute.make_layout((GATES * hidden // 2, TILE_K), stride=(TILE_K, 1))
+    )
+    return [x_atom(down_src), tma_atom(fg_packed, (ROWS, TILE_K))]
 
 
 @dataclass(frozen=True)
 class GateParams:
     """A launch's message-gate operands for one core layer (``InklingKernel.messages``)."""
 
-    tma: tuple  # TMA atoms: the down projections' x halves, the [F | G] rows
+    tma: tuple  # TMA atoms: the down projections (x half, or full 2*hidden), the [F | G] rows
     gmem: tuple  # their tile partitions: (TMA, row tiles, k tiles)
-    h_part: cute.Tensor  # tagged int64 (GATE_SPLITS, GATES, GATE_RANK) x-half partial dots
+    h_part: cute.Tensor  # tagged int64 x-half (and, when tokens > 1, m-half) partial dots
     gated: cute.Tensor  # tagged int64 (GATES * hidden,) gated streams
-    mhalf: cute.Tensor  # (GATES * GATE_RANK,) fp32 message-half dots (msg_kernel)
-    messages: cute.Tensor  # (GATES, hidden) fp32 messages (msg_kernel)
+    mhalf: cute.Tensor  # (GATES * GATE_RANK,) fp32 message-half dots (T=1: msg_kernel)
+    messages: cute.Tensor  # (GATES, hidden) fp32 messages (T=1) or message queries (T>1)
+    msg_block: cute.Tensor  # (tokens * hidden,) bf16 previous pass's in12 (T>1)
+    msg_partial: cute.Tensor  # (tokens * hidden,) bf16 previous pass's out17 (T>1)
 
 
 class InklingKernel(WarpSpecialized):
@@ -261,6 +290,11 @@ class InklingKernel(WarpSpecialized):
         return x
 
     @cute.jit
+    def state_sums(self, p, values, slot: cutlass.Constexpr, warp, lane):
+        """Reduce the state-wise RMS sums or query dots in compute-warp order."""
+        return cta_sum(p.red, self.csync, values, slot, warp, lane)
+
+    @cute.jit
     def normalize_states(
         self,
         p,
@@ -274,14 +308,16 @@ class InklingKernel(WarpSpecialized):
         warp,
         lane,
         token=0,
+        xraw=None,
     ):
         """``xs[q]`` for each of the ``nq`` queries: the block residual ``y_q`` of fp32 ``query[q]``
         over ``load_states``'s ``x`` (``ref.block_residual`` over ``num_blocks`` blocks;
         ``queries == 0``: the partial block itself), then ``bf16(norms[q] * rms_norm(y_q))``
         (the half's input norm) or, in a launch with message gates, ``bf16(rms_norm(y_q))``
-        (the x half of the gates' down inputs); the state scales and weights go to MIX for
-        ``mixed_state``. ``token``: of a multi-token launch (``tokens`` > 1): query q's input
-        goes to xs row ``q * tokens + token`` and the MIX values to the token's MIX_FLOATS."""
+        (the x half of the gates' down inputs). For message gates, a one-token launch saves
+        the state scales and weights in MIX for ``mixed_state``; a block launch saves ``y_q``
+        in ``xraw``. In a block, both ``xs`` and ``xraw`` use row ``q * tokens + token``;
+        for a single sliced query, ``token`` is its absolute output row."""
         h = self.hidden
         per = h // COMPUTE_THREADS
         weighted = not self.messages
@@ -306,7 +342,7 @@ class InklingKernel(WarpSpecialized):
                 for r in cutlass.range_constexpr(per):
                     ss = ss + x[n, r] * x[n, r]
                 squares.append(ss)
-            squares = cta_sum(p.red, self.csync, squares, 0, warp, lane)
+            squares = self.state_sums(p, squares, 0, warp, lane)
             # Unweighted RMSNorm of every state (eps 1e-6, as ref.block_residual), then each
             # query's scores against them; empty block slots are masked out of the softmax.
             rinvs = []
@@ -321,36 +357,28 @@ class InklingKernel(WarpSpecialized):
                     for r in cutlass.range_constexpr(per):
                         dot = dot + qv[q, r] * x[n, r]
                     dots.append(dot)
-            dots = cta_sum(p.red, self.csync, dots, 1, warp, lane)
+            dots = self.state_sums(p, dots, 1, warp, lane)
             scale = fp32(h**-0.5)
             for q in cutlass.range_constexpr(nq):
-                scores = []
-                top = Float32(-Float32.inf)
-                for n in cutlass.range_constexpr(STATES):
-                    s = dots[q * STATES + n] * scale
-                    if cutlass.const_expr(n < MAX_BLOCKS):
-                        s = cutlass.select_(n < num_blocks, s, -Float32.inf)
-                    scores.append(s)
-                    top = cutlass.max(top, s)
-                total = Float32(0.0)
-                exps = []
-                for n in cutlass.range_constexpr(STATES):
-                    exps.append(cute.math.exp(scores[n] - top))
-                    total = total + exps[n]
-                probs = [exps[n] / total for n in range(STATES)]
+                probs = state_probabilities(dots[q * STATES : (q + 1) * STATES], num_blocks, scale)
                 for r in cutlass.range_constexpr(per):
                     acc = Float32(0.0)
                     for n in cutlass.range_constexpr(STATES):
                         acc = acc + probs[n] * x[n, r]
                     y[q, r] = acc
-                if cutlass.const_expr(self.messages):
+                if cutlass.const_expr(self.messages and xraw is None):
                     if tid == 0:
                         for n in cutlass.range_constexpr(STATES):
                             p.mix[mix0 + STATES * (q + 1) + n] = probs[n]
-            if cutlass.const_expr(self.messages):
+            if cutlass.const_expr(self.messages and xraw is None):
                 if tid == 0:
                     for n in cutlass.range_constexpr(STATES):
                         p.mix[mix0 + n] = rinvs[n]
+        if cutlass.const_expr(self.messages and xraw is not None):
+            for q in cutlass.range_constexpr(nq):
+                row = q * self.tokens + token
+                for r in cutlass.range_constexpr(per):
+                    xraw[row * h + r * COMPUTE_THREADS + tid] = y[q, r]
         squares = []
         for q in cutlass.range_constexpr(nq):
             ss = Float32(0.0)
@@ -394,23 +422,6 @@ class InklingKernel(WarpSpecialized):
         return query
 
     @cute.jit
-    def gate_params(self, sW, tma, gtensors, tagged: dict, tensors: dict):
-        """The kernel's ``GateParams`` (None without messages): the gates' TMA partitions over
-        the weight stages ``sW``, their tagged buffers (popped from ``tagged``) and the
-        ``mhalf``/``messages`` argument tensors."""
-        if cutlass.const_expr(not self.messages):
-            return None
-        parts = [tma_partition(atom, sW, g, (ROWS, TILE_K)) for atom, g in zip(tma, gtensors)]
-        return GateParams(
-            tma=tuple(tma),
-            gmem=tuple(part[1] for part in parts),
-            h_part=tagged.pop("h_part"),
-            gated=tagged.pop("gated"),
-            mhalf=tensors["mhalf"],
-            messages=tensors["messages"],
-        )
-
-    @cute.jit
     def load_gate_item(self, p, w, op, a, b):
         """The load warp's stages of a MSGDOWN (tile ``a``, split ``b``) or GATEMIX (tile ``a``
         of gate ``b``) item."""
@@ -419,9 +430,8 @@ class InklingKernel(WarpSpecialized):
             per = self.hidden // TILE_K // GATE_SPLITS
             w = self.load_stages(w, g.tma[0], g.gmem[0], a, b * per, per, "W")
         else:
-            for stage in cutlass.range_constexpr(MIX_STAGES):
-                row = b * (self.hidden // ROWS) + a * MIX_STAGES + stage
-                w = load_tiles(w, g.tma[1], g.gmem[1], row, 0, 1, "W")
+            row = b * (self.hidden // (MIX_STAGES * ROWS)) + a
+            w = load_tiles(w, g.tma[1], g.gmem[1], row, 0, 1, "W")
         return w
 
     @cute.jit
@@ -448,17 +458,12 @@ class InklingKernel(WarpSpecialized):
         """GATEMIX tile ``tile`` of gate ``s``: elements i of its MIX_STAGES * 32 rows,
         ``ref.message_gate``'s ``(1 - tanh(F_i . h)) x_i + tanh(G_i . h) m_i`` with ``h =
         bf16(x-half partials in split order + message half)`` of the gate's down projection.
-        In each stage (32 rows of the fp32 ``[F | G]``) warp w takes rows 4w .. 4w + 3, lane
-        group lane // 8 a row, lane j = lane % 8 its columns 8j .. 8j + 7 of F and of G. The
-        elements' x and m load before the poll for h, so their latency overlaps it."""
+        One 16 KB stage holds 32 packed pairs (64 rows) of bf16 ``[F | G]``: warp w takes
+        packed rows 4w .. 4w + 3, lane group lane // 8 a pair (2*row, 2*row + 1), lane j =
+        lane % 8 columns 8j .. 8j + 7 of F and of G."""
         g = p.gate
         j = lane % 8
         row = ROWS_PER_WARP * warp + lane // 8
-        xm = cute.make_rmem_tensor((MIX_STAGES, 2), Float32)
-        for stage in cutlass.range_constexpr(MIX_STAGES):
-            i = (tile * MIX_STAGES + stage) * ROWS + row
-            xm[stage, 0] = self.stream_value(p, s, i)
-            xm[stage, 1] = g.messages[s, i]
         hv = cute.make_rmem_tensor((GATE_SPLITS * 8,), Float32)
         stride = GATES * GATE_RANK
         segments = [(g.h_part, k * stride + s * GATE_RANK + 8 * j, 8) for k in range(GATE_SPLITS)]
@@ -468,21 +473,28 @@ class InklingKernel(WarpSpecialized):
             for k in cutlass.range_constexpr(1, GATE_SPLITS):
                 acc = acc + hv[8 * k + e]
             hv[e] = bf16_round(acc + g.mhalf[s * GATE_RANK + 8 * j + e])
-        for stage in cutlass.range_constexpr(MIX_STAGES):
-            i = (tile * MIX_STAGES + stage) * ROWS + row
-            forget = Float32(0.0)
-            gain = Float32(0.0)
-            with w.consume() as h:
-                rows = cute.recast_tensor(h.view("W"), Float32)  # (ROWS, 2 * GATE_RANK)
-                for e in cutlass.range_constexpr(8):
-                    forget = forget + rows[row, 8 * j + e] * hv[e]
-                    gain = gain + rows[row, GATE_RANK + 8 * j + e] * hv[e]
-            forget = group_sum(forget, 8)
-            gain = group_sum(gain, 8)
-            if j == 0:
-                x, m = xm[stage, 0], xm[stage, 1]
-                out = (Float32(1.0) - cute.math.tanh(forget)) * x + cute.math.tanh(gain) * m
-                publish(g.gated, s * self.hidden + i, out, epoch)
+        with w.consume() as h:
+            # (ROWS, 2 * GATE_RANK) uint32: 2 packed bf16 [F | G] rows per SMEM row.
+            rows = cute.recast_tensor(h.view("W"), Uint32)
+            for sub in cutlass.range_constexpr(MIX_STAGES):
+                off = sub * GATE_RANK
+                f = Float32(0.0)
+                gn = Float32(0.0)
+                for e in cutlass.range_constexpr(4):
+                    fw = rows[row, off + 4 * j + e]
+                    f = f + as_float(fw << Uint32(16)) * hv[2 * e]
+                    f = f + as_float(fw & Uint32(0xFFFF0000)) * hv[2 * e + 1]
+                    gw = rows[row, off + GATE_RANK // 2 + 4 * j + e]
+                    gn = gn + as_float(gw << Uint32(16)) * hv[2 * e]
+                    gn = gn + as_float(gw & Uint32(0xFFFF0000)) * hv[2 * e + 1]
+                f = group_sum(f, 8)
+                gn = group_sum(gn, 8)
+                if j == 0:
+                    i = tile * (MIX_STAGES * ROWS) + MIX_STAGES * row + sub
+                    x = self.stream_value(p, s, i)
+                    m = g.messages[s, i]
+                    out = (Float32(1.0) - fast_tanh(f)) * x + fast_tanh(gn) * m
+                    publish(g.gated, s * self.hidden + i, out, epoch)
         return w
 
     @cute.jit

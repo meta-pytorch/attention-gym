@@ -86,6 +86,7 @@ from attn_gym.warpdrive.examples.megakernel.regmath import (
     fp32,
     fp32_reciprocal,
     group_sum,
+    rcp_approx,
 )
 from attn_gym.warpdrive.examples.megakernel.ring import load_tiles, tma_atom
 from attn_gym.warpdrive.examples.megakernel.tagged import fetch, publish
@@ -204,9 +205,12 @@ class AttentionHalf:
         """Table rows ``[op, a, b]`` of the attention in dependency order: QKV tiles
         (attention's projections first, the gate and sink last), ATTN items split-major, then
         OPROJ rows split-major (the last split's rows reduce their tiles)."""
+        return self._attention_rows(self.q_heads, O_SPLITS)
+
+    def _attention_rows(self, heads: int, o_splits: int) -> list[list[int]]:
         rows = [[QKV, t, m] for m in self.matrices for t in range(self.proj_tiles[m])]
-        rows += [[ATTN, hq, s] for s in range(self.splits) for hq in range(self.q_heads)]
-        return rows + [[OPROJ, t, s] for s in range(O_SPLITS) for t in range(self.row_tiles)]
+        rows += [[ATTN, h, s] for s in range(self.splits) for h in range(heads)]
+        return rows + [[OPROJ, t, s] for s in range(o_splits) for t in range(self.row_tiles)]
 
     # ------------------------------------------------------------------ rows
 
@@ -695,13 +699,14 @@ class AttentionHalf:
         fetch(segments, vals, epoch, uniform=True)
         sink = vals[2 + 4 * splits + 4] * LOG2E
         ms, den = split_scales(vals, splits, sink)
+        inv_den = rcp_approx(den)
         for e in cutlass.range_constexpr(4):
             num = Float32(0.0)
             for sp in cutlass.range_constexpr(splits):
                 num = num + vals[2 + 4 * sp + e] * ms[sp]
             gate = vals[2 + 4 * splits + e]
             sig = Float32(1.0) / (Float32(1.0) + cute.math.exp(-gate))
-            out = bf16_round(num / den)
+            out = bf16_round(num * inv_den)
             p.xs[obuf, slot * HEAD_DIM + d + e] = BFloat16(out * sig)
 
     @cute.jit

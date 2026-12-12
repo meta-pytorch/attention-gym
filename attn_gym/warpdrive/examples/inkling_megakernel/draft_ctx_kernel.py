@@ -111,16 +111,24 @@ class DraftCtxKernel(DraftKernel):
         return {"k_raw": self.layers * self.kv_heads * HEAD_DIM * TOKENS}
 
     def lists(self, ctas: int) -> list[list[list[int]]]:
-        """Each CTA's rows, dealt round-robin in dependency order: every K quarter but each
-        head's last, the V tiles, the heads' last quarters (which gather their heads), then
-        FRNN."""
-        early = [[KV, layer, t] for layer in range(self.layers) for t in range(self.k_tiles)
-                 if t % 4 != 3]  # fmt: skip
-        v = [[KV, layer, self.k_tiles + t] for layer in range(self.layers)
-             for t in range(self.k_tiles)]  # fmt: skip
-        last = [[KV, layer, t] for layer in range(self.layers) for t in range(3, self.k_tiles, 4)]
-        rows = early + v + last + [[FRNN, 0, 0]]
-        return [rows[c::ctas] for c in range(ctas)]
+        """Give each layer a CTA group so its rows reuse the same mixed input in shared
+        memory. Issue K first: each head's last quarter gathers its other three quarters and
+        applies norm and RoPE while other CTAs can already project V."""
+        lists = [[] for _ in range(ctas)]
+        groups = min(self.layers, ctas)
+        quarters = [t for t in range(self.k_tiles) if t % 4 != 3]
+        tiles = (
+            quarters
+            + list(range(3, self.k_tiles, 4))
+            + list(range(self.k_tiles, self.layer_tiles))
+        )
+        for layer in range(self.layers):
+            g = layer % groups
+            group = range(g * ctas // groups, (g + 1) * ctas // groups)
+            for i, tile in enumerate(tiles):
+                lists[group[i % len(group)]].append([KV, layer, tile])
+        min(lists, key=len).append([FRNN, 0, 0])
+        return lists
 
     def get_name(self) -> str:
         return (
@@ -295,7 +303,7 @@ class DraftCtxKernel(DraftKernel):
 
 
 @jit_cache
-def compile_draft_ctx_kernel(op: DraftCtxKernel):
+def compile_draft_ctx_kernel(op: DraftCtxKernel, gpu_arch: str):
     """One compile serves every position, committed-row count and cache capacity: they are
     read at run time."""
     bf16, f32 = BFloat16, Float32
@@ -303,6 +311,7 @@ def compile_draft_ctx_kernel(op: DraftCtxKernel):
     cache_rows = cute.sym_int()
     return compile_draft(
         op,
+        gpu_arch,
         make_fake_compact_tensor(bf16, (layers * 2 * op.kv_heads * HEAD_DIM, h)),  # wkv
         make_fake_compact_tensor(bf16, (cute.sym_int(), h)),  # features (rows * taps, h)
         make_fake_compact_tensor(f32, (layers + 1, op.taps), assumed_align=4),  # alpha

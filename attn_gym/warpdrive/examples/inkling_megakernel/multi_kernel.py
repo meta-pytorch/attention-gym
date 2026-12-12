@@ -6,21 +6,17 @@ overrides its rows.
 Token t sits at position ``pos + t``. The launch implements ``ref.attention_block`` and
 ``ref.mlp_block`` on ``(tokens, hidden)`` inputs (``start=None``), causal inside the block::
 
-    CTA t       token t's one-token prologue (block residuals, RMSNorm), published; every
-                CTA copies all tokens' rows into xs (query q, token t at row q * tokens + t)
-                (``shared_rows``)
-    [messages]  MSGDOWN, GATEMIX over the block's tokens, then CTA t gathers token t's
-                gated streams and every CTA copies them (``shared_rows``)
+    CTA (q,t)   one query's block residual and RMSNorm for token t, published;
+                without messages every CTA copies all tokens' rows into xs
+    [messages]  MSGDOWN, GATEMIX over the block's tokens; one owner per (stream, token)
+                normalizes the gated row, and a QKV CTA copies only its projection's stream
     QKV         32-row tiles x hidden x all tokens   -> bf16 projections per token (tagged)
-    ATTN        kv head x KV split, all tokens: each item convolves the block's k/v from
-                its raw projections once for the group (token t's history reaches back into
-                the block and the rings), clips and norms them; scores the group's q heads
-                for every token (as MMA rows) against the split's cached keys (positions <
-                pos) on tensor cores (``attention_group``) and, in the newest split (the
-                first without cached blocks if any), the block's new keys from SMEM with the
-                causal mask; flash partials per q head and token;
-                the head's last items to finish (counted per kv head) each merge some q
-                heads' tokens over the splits and publish the gated o_proj inputs
+    ATTN        kv head x KV split, all tokens: splits with keys score the group's q heads
+                against cached keys on tensor cores (``attention_group``). Only the newest
+                split convolves the block's K/V, updates their rings, and scores its new keys
+                with the causal mask. Static owners merge flash partials per (q head, token)
+                and publish the gated o_proj inputs; when ATTN items outnumber CTAs, only the
+                head's last finisher merges, so it cannot wait on work queued behind itself
     OPROJ       row tile x half (up to 4 tokens, if a half's inputs fit a row of xs; else
                 quarter) of the q heads, all tokens (inputs fetched merged into ``OIN``, a
                 view of xs with rows of the split's width); the last split's item reduces
@@ -28,14 +24,15 @@ Token t sits at position ``pos + t``. The launch implements ``ref.attention_bloc
                 ring
     ROUTER CTAs token t's router input (its MLP prologue, or with messages its gathered MLP
                 stream) on each of the 4 CTAs holding a router tile of token t, the residual
-                polled after everything else of the prologue; the tile-0 CTA shares it
-    [messages]  MSGDOWN, GATEMIX of the MLP gate over the MLP prologue (CTA t computes and
-                shares token t's, as the attention's)
-    ROUTER      32 router rows x one token (on the CTA's own row); then the CTA copies the
-                other tokens' rows
+                polled after everything else of the prologue
+    [messages]  MSGDOWN, GATEMIX of the MLP gate over the MLP prologue (the last tokens CTAs
+                each compute and share one token's row)
+    ROUTER      32 router rows x one token (on the CTA's own row); without messages the
+                tile-0 CTA quantizes and shares its token's row after publishing the logits
     union       every CTA, before its first expert row: routes every token (a warp each)
                 from the published logits and builds the union of their experts, in
-                ascending order, as slots with token lists and weights (CTA 0 publishes it)
+                ascending order, as slots with token lists and weights (CTA 0 publishes it);
+                stages the quantized inputs before releasing the expert roles
     GATEUP      union slot u x tile: the expert's 16 gate + 16 up rows x its tokens
     DOWN        DOWN_TILES row tiles x slot u: 32 down rows each x its tokens' activations
                 (fetched once per item)
@@ -45,14 +42,14 @@ Token t sits at position ``pos + t``. The launch implements ``ref.attention_bloc
 GEMVs stream each weight tile once for the whole block, on tensor cores with the tokens as the
 MMA's N (``examples.megakernel.multi_gemv``); quantized experts give the bf16-dequantized experts'
 results bit for bit. A slot past the union's size is skipped by both roles alike (the load warp
-reads the size and the slots' experts once). The cache rows of the block's positions are stored by
-OPROJ row tile 0's items after acquiring the TMA reads of the KV block holding ``pos``
-(``acquire_pos_block``), as in the one-token launch; ``pos + tokens <= max_len`` is the caller's
-contract and rows at or past ``max_len`` are not stored. The rings must hold the block plus the
-convolution history (``tokens + conv_kernel - 1 <= RING``).
+reads the size and the slots' experts once). Each OPROJ row tile 0 item publishes its O partial
+(and the residual on the last split), then acquires the TMA reads of the KV block holding ``pos``
+(``acquire_pos_block``) before storing its heads' K/V rows. ``pos + tokens <= max_len`` is the
+caller's contract and rows at or past ``max_len`` are not stored. The rings must hold the block
+plus the convolution history (``tokens + conv_kernel - 1 <= RING``).
 
 xs (``x_rows`` rows, padded for ``examples.megakernel.multi_gemv``) also holds, during ATTN rows,
-the items' head vectors and scores (fp32: ``qkvs_view``, ``scores_view``);
+the items' bf16 head vectors and fp32 scores (``qkvs_view``, ``scores_view``);
 OPROJ inputs alternate between rows ``0 .. tokens`` and ``tokens .. 2 tokens`` of its view
 ``OIN``; the MLP reads its inputs from rows ``0 .. tokens`` and one expert's activations from
 rows ``tokens .. 2 tokens``.
@@ -62,8 +59,6 @@ import math
 
 import cutlass
 from cutlass import BFloat16, Float32, Int32, Int64, cute
-from cutlass._mlir_helpers.arith import bitcast
-from cutlass.cutlass_dsl import T
 
 from attn_gym.warpdrive import NamedBarrier
 from attn_gym.warpdrive.examples.inkling_megakernel.attn_half import (
@@ -71,7 +66,6 @@ from attn_gym.warpdrive.examples.inkling_megakernel.attn_half import (
     GATE,
     KDYN,
     O_SPLITS,
-    OPROJ,
     QKV,
     REL,
     SINK,
@@ -82,6 +76,7 @@ from attn_gym.warpdrive.examples.inkling_megakernel.attn_half import (
     V,
     clip_factor,
 )
+from attn_gym.warpdrive.examples.inkling_megakernel.block_message import block_message_row
 from attn_gym.warpdrive.examples.inkling_megakernel.common import (
     GATE_RANK,
     GATE_SPLITS,
@@ -89,12 +84,12 @@ from attn_gym.warpdrive.examples.inkling_megakernel.common import (
     GATEMIX,
     GATES,
     MAX_BLOCKS,
-    MIX_FLOATS,
     MIX_STAGES,
+    MLP_GATE,
     MSGDOWN,
     RING,
     STATES,
-    GateParams,
+    state_probabilities,
 )
 from attn_gym.warpdrive.examples.inkling_megakernel.mlp_half import (
     AMAX_RED,
@@ -122,12 +117,13 @@ from attn_gym.warpdrive.examples.megakernel.constants import (
     COMPUTE_THREADS,
     COMPUTE_WARPS,
     DBUF_FLOATS,
+    EVICT_FIRST,
     HEAD_DIM,
     LOG2E,
     MMA_N,
     QBOX,
+    RED_VALUES,
     ROWS,
-    ROWS_PER_WARP,
     TILE_K,
     X_PAD,
 )
@@ -138,24 +134,29 @@ from attn_gym.warpdrive.examples.megakernel.multi_gemv import (
     gemv_quant,
     ldmatrix_x4,
     mma_bf16,
+    mma_unit,
 )
 from attn_gym.warpdrive.examples.megakernel.regmath import (
+    as_bits,
+    as_float,
     bf16_round,
     cta_sum,
+    fast_tanh,
     fp32,
     fp32_reciprocal,
+    group_reduce,
     group_sum,
     load_frag,
+    load_words16,
+    rcp_approx,
 )
 from attn_gym.warpdrive.examples.megakernel.ring import (
     box_layout,
     load_boxes,
     load_tiles,
     swizzled_atom,
-    tma_partition,
 )
 from attn_gym.warpdrive.examples.megakernel.tagged import (
-    advance_epoch,
     fetch,
     load_vector,
     publish,
@@ -165,8 +166,8 @@ REDUCE = 9  # after the message-gate ops
 MAX_TOKENS = 8
 UNION_EXPERTS = 4  # union words: the size at 0, slot experts from here, then counts, entries
 DOWN_TILES = 6  # down row tiles per DOWN item: one activation fetch and quantization serve them
-# ``shared_rows`` kinds.
-ATTN_PROLOGUE, MLP_PROLOGUE, ATTN_GATHER, MLP_GATHER = range(4)
+# Shared input row and ready-flag kinds.
+ATTN_PROLOGUE, MLP_PROLOGUE, ATTN_GATHER, MLP_GATHER, MSG_PROLOGUE = range(5)
 SCORE_STRIDE = BLOCK + 8  # floats per token row of SCORES (padded: rows in distinct banks)
 LAST_FLAG = 383  # RED word of an ATTN item's last-split flag (``merge_if_last``)
 CHOSEN_WORD = 128  # RED word of ``route``'s first chosen-expert word (``chosen_words``)
@@ -174,16 +175,12 @@ CHOSEN_WORD = 128  # RED word of ``route``'s first chosen-expert word (``chosen_
 
 def ordered_key(x):
     """An Int32 that orders as the fp32 ``x`` does (``x`` not NaN; -0 below +0)."""
-    word = Int32(bitcast(Float32(x).ir_value(), T.i32()))
+    word = as_bits(x)
     return word ^ ((word >> 31) & Int32(0x7FFFFFFF))
 
 
-@cute.jit
-def group_max(v, width: cutlass.Constexpr):
-    """Maximum over aligned groups of ``width`` lanes (``regmath.group_sum``'s shuffles)."""
-    for step in cutlass.range_constexpr(width.bit_length() - 1):
-        v = cutlass.max(v, cute.arch.shuffle_sync_bfly(v, offset=1 << step))
-    return v
+def group_max(v, width: int):
+    return group_reduce(cutlass.max, v, width)
 
 
 def pick(values: list, i):
@@ -198,6 +195,8 @@ class InklingMultiVisitKernel(InklingVisitKernel):
     """A visit over ``tokens`` consecutive tokens (see the module docstring); the other
     constructor arguments are ``InklingVisitKernel``'s."""
 
+    union_reader_warps = 1  # load
+
     def __init__(self, *, tokens: int, **kwargs):
         if not 2 <= tokens <= MAX_TOKENS:
             raise ValueError(f"tokens must be in [2, {MAX_TOKENS}], got {tokens}")
@@ -210,8 +209,8 @@ class InklingMultiVisitKernel(InklingVisitKernel):
         self.o_splits = 2 if halves else O_SPLITS
         self.heads_per_split = self.q_heads // self.o_splits
         self.oproj_k_tiles = self.heads_per_split * HEAD_DIM // TILE_K
-        # Compute warps arrive once they built the union, the load warp syncs (once per launch).
-        self.union_built = NamedBarrier(threads=COMPUTE_THREADS + 32)
+        # Compute warps arrive after building the union; each reader warp waits once.
+        self.union_built = NamedBarrier(threads=COMPUTE_THREADS + 32 * self.union_reader_warps)
         if tokens + self.conv_kernel - 1 > RING:
             raise ValueError("the rings must hold the block and the convolution history")
         if self.conv_kernel != 4:
@@ -233,7 +232,7 @@ class InklingMultiVisitKernel(InklingVisitKernel):
                 f"in 8 bits: need at most {COMPUTE_THREADS} experts"
             )
         stride = self.hidden + self.x_pad
-        if 2 * (self.tokens * self.group_words + 2 * self.score_floats) > self.x_rows * stride:
+        if self.tokens * self.group_words + 4 * self.score_floats > self.x_rows * stride:
             raise ValueError("the ATTN items' head vectors and scores exceed xs")
 
     # ------------------------------------------------------------------ sizes
@@ -242,9 +241,7 @@ class InklingMultiVisitKernel(InklingVisitKernel):
     def x_rows(self) -> int:
         return max(self.streams * self.tokens, 2 * self.tokens)
 
-    @property
-    def mix_floats(self) -> int:
-        return self.tokens * MIX_FLOATS
+    mix_floats = 4  # unused: multi-token GATEMIX reads prologues' fp32 outputs from xraw
 
     qkvs_floats = 4  # unused: the items' head vectors live in xs (``qkvs_view``)
 
@@ -291,7 +288,7 @@ class InklingMultiVisitKernel(InklingVisitKernel):
         """Swizzled views of the weight stages for the GEMVs' TMA boxes
         (``examples.megakernel.multi_gemv``)."""
         views = {"WS": self.smem_plan.buffer("WS", BFloat16, align=1024, overlaps=w)}
-        if self.quantized:
+        if self.uses_meta_ring:
             views["QWS"] = self.smem_plan.buffer("QWS", Int32, align=1024, overlaps=w)
         return views
 
@@ -303,7 +300,7 @@ class InklingMultiVisitKernel(InklingVisitKernel):
             "OIN": cute.make_layout((2 * self.tokens, width), stride=(width + self.x_pad, 1)),
             "WS": box_layout(BFloat16, self.stages),
         }
-        if self.quantized:
+        if self.uses_meta_ring:
             layouts["QWS"] = box_layout(Int32, self.stages)
         return layouts
 
@@ -325,23 +322,6 @@ class InklingMultiVisitKernel(InklingVisitKernel):
             return swizzled_atom(src, BFloat16 if name == "WS" else Int32)
         return MlpHalf.target_atom(self, name, src, box)
 
-    @cute.jit
-    def gate_params(self, sW, tma, gtensors, tagged: dict, tensors: dict):
-        if cutlass.const_expr(not self.messages):
-            return None
-        parts = [
-            tma_partition(tma[0], self.buffer("WS"), gtensors[0], (ROWS, BOX)),
-            tma_partition(tma[1], sW, gtensors[1], (ROWS, TILE_K)),
-        ]
-        return GateParams(
-            tma=tuple(tma),
-            gmem=tuple(part[1] for part in parts),
-            h_part=tagged.pop("h_part"),
-            gated=tagged.pop("gated"),
-            mhalf=tensors["mhalf"],
-            messages=tensors["messages"],
-        )
-
     def get_name(self) -> str:
         return (
             super()
@@ -350,23 +330,33 @@ class InklingMultiVisitKernel(InklingVisitKernel):
         )
 
     def attention_rows(self) -> list[list[int]]:
-        rows = [row for row in super().attention_rows() if row[0] == QKV]
-        rows += [[ATTN, kvh, s] for s in range(self.splits) for kvh in range(self.kv_heads)]
-        return rows + [[OPROJ, t, s] for s in range(self.o_splits) for t in range(self.row_tiles)]
+        return self._attention_rows(self.kv_heads, self.o_splits)
+
+    def gate_rows(self, gates: range) -> list[list[int]]:
+        """Multi-token message items: x-half MSGDOWN (splits ``0 .. GATE_SPLITS - 1``) of
+        ``gates``, plus on the attention half (``0 in gates``) all ``GATES``' folded m-half
+        MSGDOWN (splits ``GATE_SPLITS .. 2 * GATE_SPLITS - 1``, hidden behind ATTN_PROLOGUE),
+        then GATEMIX of ``gates``."""
+        if not self.messages:
+            return []
+        tiles = [s * GATE_TILES + i for s in gates for i in range(GATE_TILES)]
+        rows = [[MSGDOWN, t, k] for t in tiles for k in range(GATE_SPLITS)]
+        if 0 in gates:
+            m_tiles = range(GATES * GATE_TILES)
+            rows += [[MSGDOWN, t, GATE_SPLITS + k] for t in m_tiles for k in range(GATE_SPLITS)]
+        mix_tiles = self.hidden // (MIX_STAGES * ROWS)
+        return rows + [[GATEMIX, t, s] for s in gates for t in range(mix_tiles)]
 
     def attention_scratch_shapes(self) -> dict[str, int]:
         shapes = {k: self.tokens * size for k, size in super().attention_scratch_shapes().items()}
         # The merged o_proj inputs and each q head's count of finished ATTN items.
         nt, h = self.tokens, self.hidden
         return shapes | {
-            "o_in": nt * self.q_heads * HEAD_DIM,
+            "o_in": nt * self.q_heads * (HEAD_DIM // 2),  # bf16 pairs in tagged words
             "count": self.q_heads,
-            # ``shared_rows``: the attention's and the MLP's input rows (bf16, 4 per word),
-            # MIX (fp32, 2 per word) and each token's flags.
+            # Shared attention and MLP input rows (bf16, 4 per word) and their ready flags.
             "xin": self.shared_layout(MLP_GATHER + 1)[0] * h // 4,
-            "xmix": nt * MIX_FLOATS,
-            "xamax": nt,  # each token's quantized router input's amax (``own_rows``)
-            "flags": 4 * nt,
+            "flags": self.flag_layout(MSG_PROLOGUE + 1)[0],
         }
 
     def mlp_scratch_shapes(self) -> dict[str, int]:
@@ -379,18 +369,42 @@ class InklingMultiVisitKernel(InklingVisitKernel):
         }
 
     def gate_scratch_shapes(self) -> dict[str, int]:
-        return {name: self.tokens * size for name, size in super().gate_scratch_shapes().items()}
+        if not self.messages:
+            return {}
+        nt, h = self.tokens, self.hidden
+        return {
+            "h_part": nt * 2 * GATE_SPLITS * GATES * GATE_RANK,
+            "gated": nt * GATES * h,
+            # Unnormalized fp32 block residuals from ATTN_PROLOGUE (queries) and MLP_PROLOGUE (1),
+            # plus folded messages (fp32 msg_raw) and their bf16 norms (msg_xin), hot in L2.
+            "xraw": (self.queries + 1) * nt * h // 2,
+            "msg_raw": GATES * nt * h // 2,
+            "msg_xin": GATES * nt * h // 4,
+        }
 
     # ------------------------------------------------------------------ roles
 
-    @cute.jit
-    def load_rows(self, p, w, meta, work):
-        w = w.views(KV=p.sKV, WS=p.sWS)
-        if cutlass.const_expr(self.messages):
-            w = w.views(W=p.sW)  # GATEMIX's [F | G] rows
-        if cutlass.const_expr(self.quantized):
+    def expert_load_views(self, p, w, meta):
+        if self.quantized:
             w = w.views(QWS=p.sQWS)
             meta = meta.views(S=p.sS)
+        return w, meta
+
+    @cute.jit
+    def load_expert_item(self, p, w, meta, op, a, expert):
+        if op == GATEUP:
+            w, meta = self.load_expert(p, w, meta, op, a, expert)
+        else:
+            for i in cutlass.range_constexpr(DOWN_TILES):
+                w, meta = self.load_expert(p, w, meta, op, a * DOWN_TILES + i, expert)
+        return w, meta
+
+    def handles_expert_row(self, op, slot, union):
+        return slot < union
+
+    @cute.jit
+    def load_rows(self, p, w, meta, work):
+        w, meta = self.expert_load_views(p, w.views(KV=p.sKV, WS=p.sWS), meta)
         pos = Int32(p.pos[0])
         lane = cute.arch.lane_idx()
         union = Int32(-1)  # the union's size once polled
@@ -408,13 +422,9 @@ class InklingMultiVisitKernel(InklingVisitKernel):
                 if union < 0:
                     with self.trace_region("route"):
                         union = self.read_union(p, slot_experts, lane)
-                if b < union:
-                    expert = self.slot_expert(slot_experts, b)
-                    if op == GATEUP:
-                        w, meta = self.load_expert(p, w, meta, op, a, expert)
-                    else:
-                        for i in cutlass.range_constexpr(DOWN_TILES):
-                            w, meta = self.load_expert(p, w, meta, op, a * DOWN_TILES + i, expert)
+                if self.handles_expert_row(op, b, union):
+                    expert = self.slot_value(slot_experts, b)
+                    w, meta = self.load_expert_item(p, w, meta, op, a, expert)
             if cutlass.const_expr(self.messages):
                 if (op == MSGDOWN) | (op == GATEMIX):
                     w = self.load_gate_item(p, w, op, a, b)
@@ -430,226 +440,444 @@ class InklingMultiVisitKernel(InklingVisitKernel):
                           pad_k=pad_k)  # fmt: skip
 
     @cute.jit
-    def compute_rows(self, p, w, meta, work, me):
+    def load_gate_item(self, p, w, op, a, b):
+        """MSGDOWN: ``GATE_SPLITS`` stages of ``down``. GATEMIX: one 16 KB ``WS`` stage holding
+        four swizzled ``(ROWS, BOX)`` bf16 boxes — F and G for ``MIX_STAGES`` (= 2) consecutive
+        32-row tiles (64 rows total) of gate ``b``."""
+        g = p.gate
+        if op == MSGDOWN:
+            per = self.hidden // TILE_K // GATE_SPLITS
+            w = self.load_stages(w, g.tma[0], g.gmem[0], a, b * per, per, "W")
+        else:
+            r0 = b * (self.hidden // ROWS) + a * MIX_STAGES
+            with w.produce() as h:
+                stage = h.view("WS")
+                for st in cutlass.range_constexpr(MIX_STAGES):
+                    for fg in cutlass.range_constexpr(2):
+                        cute.copy(
+                            g.tma[1],
+                            g.gmem[1][None, r0 + st, fg],
+                            stage[None, 2 * st + fg],
+                            tma_bar_ptr=h.barrier,
+                            cache_policy=Int64(EVICT_FIRST),
+                        )
+        return w
+
+    @cute.jit
+    def compute_rows(self, p, w, experts, work, me):
+        # Both engines walk the same schedule. Only expert items advance engine-specific state:
+        # the scale consumer for warp MMA, or the accumulator pipeline for native tcgen05.
         tid, warp, lane = me.tid, me.warp, me.lane
-        epoch = p.state[0] + 1
+        cta = cute.arch.block_idx()[0]
+        grid = cute.arch.grid_dim()[0]
+        epoch = self.retire_cta_epoch(p, tid)
         pos = Int32(p.pos[0])
         with self.trace_region("normalize"):
-            self.shared_rows(p, epoch, tid, warp, lane, ATTN_PROLOGUE)
+            n_rows = self.queries * self.tokens
+            idx = cta
+            while idx < n_rows:
+                with self.trace_region("rows.own"):
+                    self.attn_prologue_row(p, idx, epoch, tid, warp, lane)
+                idx = idx + grid
+            if cutlass.const_expr(self.messages):
+                # Use the remaining CTAs for folded messages when the grid has room.
+                n_msg = GATES * self.tokens
+                if grid > n_rows:
+                    if cta >= n_rows:
+                        idx = cta - n_rows
+                        while idx < n_msg:
+                            self.msg_prologue_row(
+                                p, idx // self.tokens, idx % self.tokens, epoch, tid, warp, lane
+                            )
+                            idx = idx + (grid - n_rows)
+                else:
+                    idx = cta
+                    while idx < n_msg:
+                        self.msg_prologue_row(
+                            p, idx // self.tokens, idx % self.tokens, epoch, tid, warp, lane
+                        )
+                        idx = idx + grid
+            else:
+                self.copy_rows(p, epoch, tid, ATTN_PROLOGUE)
         self.stage_scales(p, tid)
         obuf = Int32(self.tokens)
         union = Int32(-1)
         mlp = Int32(0)
         gathered = Int32(0)
+        # Which rows xs holds: a prologue (0 or 1), folded message (10+s) or QKV input (20+s).
+        xs_src = Int32(-1)
+        attn_f = Int32(0)
+        mlp_f = Int32(0)
+        msg_f = Int32(0)
         while work.valid:
             op, a, b, item = work.item
-            if (mlp == 0) & self.is_mlp_row(op, a, b):
-                with self.trace_region("mlp.prologue", payload=item):
-                    self.mlp_rows(p, op, a, b, epoch, tid, warp, lane, MLP_PROLOGUE)
-                mlp = Int32(1)
             if cutlass.const_expr(self.messages):
-                w, gathered = self.message_row(
-                    p, w, op, a, b, gathered, epoch, tid, warp, lane, item
-                )
+                if (mlp == 0) & self.is_mlp_row(op, a, b):
+                    # The last ``tokens`` CTAs carry fewer OPROJ items, so they finish attention
+                    # early and precompute MLP_PROLOGUE while the rest finish OPROJ.
+                    if cta >= grid - self.tokens:
+                        with self.trace_region("mlp.prologue", payload=item):
+                            self.own_rows(p, grid - 1 - cta, epoch, tid, warp, lane, MLP_PROLOGUE)
+                    mlp = Int32(1)
+                w, gathered, xs_src, attn_f, mlp_f, msg_f = self.message_row(
+                    p, w, op, a, b, gathered, xs_src, attn_f, mlp_f, msg_f,
+                    epoch, tid, warp, lane, item,
+                )  # fmt: skip
             if op < ROUTER:
                 w, obuf = self.attention_row(
                     p, w, op, a, b, item, obuf, pos, epoch, tid, warp, lane
                 )
             elif (op < MSGDOWN) | (op == REDUCE):
-                w, meta, union = self.mlp_row_tokens(
-                    p, w, meta, op, a, b, union, pos, epoch, tid, warp, lane, item
+                w, experts, union = self.mlp_row_tokens(
+                    p, w, experts, op, a, b, union, pos, epoch, tid, warp, lane, item
                 )
             work.advance()
-        advance_epoch(p.state, epoch, tid)
-        return w, meta, work
+        experts = self.drain_down(p, experts, epoch, warp, lane)
+        return w, experts, work
 
     @cute.jit
     def is_mlp_row(self, op, a, b):
-        return InklingVisitKernel.is_mlp_row(self, op, a, b) | (op == REDUCE)
+        mlp = ((op >= ROUTER) & (op < MSGDOWN)) | (op == REDUCE)
+        if cutlass.const_expr(self.messages):
+            # Folded m-half MSGDOWN of MLP_GATE (b >= GATE_SPLITS) runs in the attention half.
+            mlp = mlp | ((op == MSGDOWN) & (a >= MLP_GATE * GATE_TILES) & (b < GATE_SPLITS))
+            mlp = mlp | ((op == GATEMIX) & (b == MLP_GATE))
+        return mlp
 
     @cute.jit
-    def message_row(self, p, w, op, a, b, gathered, epoch, tid, warp, lane, item):
-        """``InklingVisitKernel.message_row`` with the gathers of ``shared_rows`` and
-        ``mlp_rows``."""
+    def message_row(
+        self, p, w, op, a, b, gathered, xs_src, attn_f, mlp_f, msg_f, epoch, tid, warp, lane, item
+    ):
+        """``InklingVisitKernel.message_row`` with lazy prologue copies, folded m-half MSGDOWN,
+        and parallelized ``ATTN_GATHER``."""
         if op == MSGDOWN:
+            if b < GATE_SPLITS:
+                if a < MLP_GATE * GATE_TILES:
+                    if xs_src != 0:
+                        self.copy_rows(p, epoch, tid, ATTN_PROLOGUE)
+                        xs_src = Int32(0)
+                        attn_f = Int32(1)
+                else:
+                    if xs_src != 1:
+                        self.copy_rows(p, epoch, tid, MLP_PROLOGUE)
+                        xs_src = Int32(1)
+                        mlp_f = Int32(1)
+            else:
+                s = a // GATE_TILES
+                if xs_src != Int32(10) + s:
+                    self.copy_stream(p, s, epoch, tid, MSG_PROLOGUE)
+                    xs_src = Int32(10) + s
             w = self.msgdown(p, w, a, b, epoch, warp, lane)
         elif op == GATEMIX:
+            if b < MLP_GATE:
+                if attn_f == 0:
+                    self.wait_flags(p, epoch, tid, ATTN_PROLOGUE)
+                    attn_f = Int32(1)
+            else:
+                if mlp_f == 0:
+                    self.wait_flags(p, epoch, tid, MLP_PROLOGUE)
+                    mlp_f = Int32(1)
+            if msg_f == 0:
+                self.wait_flags(p, epoch, tid, MSG_PROLOGUE)
+                msg_f = Int32(1)
             w = self.gatemix(p, w, a, b, epoch, warp, lane)
-        elif (op < ROUTER) & (gathered == 0):
+        elif op < ROUTER:
             with self.trace_region("gather", payload=item):
-                self.shared_rows(p, epoch, tid, warp, lane, ATTN_GATHER)
-            gathered = Int32(1)
+                if gathered == 0:
+                    self.attn_gather_shared(p, epoch, tid, warp, lane)
+                    gathered = Int32(1)
+                if op == QKV:
+                    stream = self.stream_of(b)
+                    if xs_src != 20 + stream:
+                        self.copy_stream(p, stream, epoch, tid, ATTN_GATHER)
+                        xs_src = 20 + stream
         elif (op >= ROUTER) & (gathered < 2):
-            with self.trace_region("gather", payload=item):
-                self.mlp_rows(p, op, a, b, epoch, tid, warp, lane, MLP_GATHER)
+            cta = cute.arch.block_idx()[0]
+            if cta < self.tokens:
+                with self.trace_region("gather", payload=item):
+                    self.own_rows(p, cta, epoch, tid, warp, lane, MLP_GATHER)
             gathered = Int32(2)
-        return w, gathered
+        return w, gathered, xs_src, attn_f, mlp_f, msg_f
 
     # ------------------------------------------------------------ prologues
 
-    @cute.jit
-    def mlp_rows(self, p, op, a, b, epoch, tid, warp, lane, kind: cutlass.Constexpr):
-        """Before this CTA's first MLP row ``(op, a, b)``: the MLP's input rows of ``kind``
-        (``shared_rows``). The router CTAs compute the rows of ``router_kind``: each its
-        router tile's token's (tile 0's CTA also shares them), copying the other tokens' after
-        its router GEMV (``mlp_row_tokens``); the other CTAs copy them."""
-        if cutlass.const_expr(kind == self.router_kind):
-            if op == ROUTER:
-                self.own_rows(p, b, a == 0, epoch, tid, warp, lane, kind)
-            else:
-                self.copy_rows(p, epoch, tid, kind)
-        else:
-            self.shared_rows(p, epoch, tid, warp, lane, kind)
-
     def shared_layout(self, kind: int) -> tuple[int, int]:
-        """``(first row in xin, rows per token)`` of a ``shared_rows`` kind: the attention
+        """``(first row in xin, rows per token)`` of a shared input: the attention
         prologue's rows, the MLP prologue's, the attention gather's, the MLP gather's (kind 4:
         ``(all rows, 0)``)."""
         rows = (self.queries, 1, self.streams if self.messages else 0, 1 if self.messages else 0)
         return self.tokens * sum(rows[:kind]), (rows + (0,))[kind]
 
+    def flag_layout(self, kind: int) -> tuple[int, int]:
+        """``(first flag, flag count)`` in ``flags`` for ``kind`` (each count <= 32, so one warp
+        polls all flags of a kind in one ``fetch``)."""
+        nt = self.tokens
+        counts = (
+            self.queries * nt,
+            nt,
+            (self.streams if self.messages else 0) * nt,
+            (1 if self.messages else 0) * nt,
+            (GATES if self.messages else 0) * nt,
+        )
+        return sum(counts[:kind]), (counts + (0,))[kind]
+
     @property
     def router_kind(self) -> int:
-        """The ``shared_rows`` kind of the router's input rows: the MLP gather's with message
+        """The kind of the router's input rows: the MLP gather's with message
         gates, else the MLP prologue's. Router CTAs compute their token's rows of this kind
-        themselves (``own_rows``) and the other CTAs only copy them."""
+        themselves; every CTA copies the quantized rows for the expert GEMVs."""
         return MLP_GATHER if self.messages else MLP_PROLOGUE
 
     @cute.jit
-    def shared_rows(self, p, epoch, tid, warp, lane, kind: cutlass.Constexpr):
-        """The tokens' GEMV input rows of ``kind`` (``shared_layout``; not ``router_kind``:
-        ``mlp_rows``), each computed once (``own_rows``: by CTA t < tokens for token t), then
-        copied by every CTA (``copy_rows``)."""
-        cta = cute.arch.block_idx()[0]
-        if cta < self.tokens:
-            self.own_rows(p, cta, cutlass.Boolean(True), epoch, tid, warp, lane, kind)
-        self.copy_rows(p, epoch, tid, kind)
-
-    def xmix_floats(self, p):
-        """``xmix`` as fp32."""
-        ptr = cute.recast_ptr(p.xmix.iterator, dtype=Float32)
-        return cute.make_tensor(ptr, cute.make_layout((2 * self.tokens * MIX_FLOATS,)))
+    def wait_flags(self, p, epoch, tid, kind: cutlass.Constexpr, stream=None):
+        """Warp 0 acquires all flags of this kind, or one stream's token flags (at most 32)."""
+        first, count = self.flag_layout(kind)
+        if tid < 32:
+            seen = cute.make_rmem_tensor((1,), Float32)
+            if cutlass.const_expr(stream is not None):
+                count = self.tokens
+                first = first + stream * count
+            fetch(
+                [(p.flags, first + cutlass.min(tid, count - 1), 1)],
+                seen, epoch, uniform=True, backoff=BACKOFF_NS,
+            )  # fmt: skip
+            cute.arch.fence_acq_rel_gpu()
+            if cutlass.const_expr(kind == self.router_kind and self.activation_format == NVFP4):
+                if tid < count:
+                    p.amax[tid] = seen[0]
+        self.csync.sync()
 
     @cute.jit
-    def own_rows(self, p, t, share, epoch, tid, warp, lane, kind: cutlass.Constexpr):
-        """Token ``t``'s rows of ``kind`` (``token_rows``) into this CTA's xs rows (row ``q *
-        tokens + t``) and MIX; with ``share``, also to ``xin``/``xmix`` (plain stores, a
-        fence, then the token's tagged flag) for ``copy_rows``. At layer 0 the attention
-        prologue's owner also stores token t's embedding to h. The router's input rows
-        (``router_kind``) are shared quantized (``MlpHalf.quantize_input``'s block values, from
-        xs row ``tokens + t``, free until the DOWN rows), with their amax (``xamax``): the
-        router tiles read their own token's row as it is, the GATEUP rows the shared ones."""
-        nt, h = self.tokens, self.hidden
-        first_row, nq = self.shared_layout(kind)
-        mixes = kind < ATTN_GATHER and self.messages
-        quantize = kind == self.router_kind
-        chunks = h // 8  # 16-byte chunks of a row: two words of xin
+    def own_rows(self, p, t, epoch, tid, warp, lane, kind: cutlass.Constexpr):
+        """Produce token t's rows, then make them available to every consuming CTA."""
         with self.trace_region("rows.own"):
             self.token_rows(p, t, epoch, tid, warp, lane, kind)
-            if share:
-                source = t
-                if cutlass.const_expr(quantize):
-                    source = nt + t
-                    amax = quantize_rows(
-                        self.activation_format, p.xs, t, source, 1, 1, h, p.red, AMAX_RED,
-                        self.csync, tid, warp, lane,
-                    )[0]  # fmt: skip
-                    if cutlass.const_expr(self.activation_format == NVFP4):
-                        if tid == 0:
-                            publish(p.xamax, t, amax, epoch)
-                    self.csync.sync()
-                for i in cutlass.range_constexpr(-(-nq * chunks // COMPUTE_THREADS)):
-                    c = i * COMPUTE_THREADS + tid
-                    if c < nq * chunks:
-                        q = c // chunks
-                        chunk = c - q * chunks
-                        row = cute.recast_tensor(p.xs[q * nt + source, None], Int64)
-                        index = (first_row + q * nt + t) * chunks + chunk
-                        for k in cutlass.range_constexpr(2):
-                            p.xin[2 * index + k] = row[2 * chunk + k]
-                if cutlass.const_expr(mixes):
-                    if tid < MIX_FLOATS:
-                        xmix = self.xmix_floats(p)
-                        xmix[(kind * nt + t) * MIX_FLOATS + tid] = p.mix[t * MIX_FLOATS + tid]
-                self.csync.sync()
-                if tid == 0:
-                    cute.arch.fence_acq_rel_gpu()
-                    publish(p.flags, kind * nt + t, Float32(1.0), epoch)
+            self.publish_rows(p, t, epoch, tid, warp, lane, kind)
+
+    @cute.jit
+    def publish_rows(self, p, t, epoch, tid, warp, lane, kind: cutlass.Constexpr):
+        """Share xs through xin. For quantized expert inputs the flag also carries the row amax."""
+        first, nq = self.shared_layout(kind)
+        flag0, _ = self.flag_layout(kind)
+        if cutlass.const_expr(kind == self.router_kind):
+            value = self.share_expert_input(p, t, first, tid, warp, lane)
+        else:
+            self.store_xs_rows(p, t, t, first, nq, tid)
+            value = Float32(1.0)
+        self.csync.sync()
+        if tid == 0:
+            cute.arch.fence_acq_rel_gpu()
+            publish(p.flags, flag0 + t, value, epoch)
+
+    @cute.jit
+    def share_expert_input(self, p, t, first_row: cutlass.Constexpr, tid, warp, lane):
+        source = self.tokens + t
+        amax = quantize_rows(
+            self.activation_format, p.xs, t, source, 1, 1, self.hidden, p.red, AMAX_RED,
+            self.csync, tid, warp, lane,
+        )[0]  # fmt: skip
+        self.csync.sync()
+        self.store_xs_rows(p, t, source, first_row, 1, tid)
+        return amax
+
+    @cute.jit
+    def store_xs_rows(
+        self, p, t, source, first_row: cutlass.Constexpr, nq: cutlass.Constexpr, tid
+    ):
+        nt, chunks = self.tokens, self.hidden // 16
+        for i in cutlass.range_constexpr(-(-nq * chunks // COMPUTE_THREADS)):
+            c = i * COMPUTE_THREADS + tid
+            if c < nq * chunks:
+                q = c // chunks
+                chunk = c - q * chunks
+                row = cute.recast_tensor(p.xs[q * nt + source, None], Int64)
+                index = (first_row + q * nt + t) * chunks + chunk
+                for k in cutlass.range_constexpr(4):
+                    p.xin[4 * index + k] = row[4 * chunk + k]
 
     @cute.jit
     def copy_rows(self, p, epoch, tid, kind: cutlass.Constexpr):
-        """Once warp 0 saw every token's flag of ``kind`` (and fenced: an acquire), every
-        CTA copies the published rows into its own xs rows (row ``q * tokens + t``) and MIX
-        with gpu-scope loads, and the router input's amax per token into AMAX."""
-        nt, h = self.tokens, self.hidden
+        """Once warp 0 saw every flag of ``kind`` (and fenced: an acquire), every CTA copies
+        the published rows into its own xs rows (row ``q * tokens + t``) with 32-byte gpu-scope
+        loads, and the router input's amax per token into AMAX."""
         first_row, nq = self.shared_layout(kind)
-        mixes = kind < ATTN_GATHER and self.messages
-        chunks = h // 8
-        if tid < 32:
-            seen = cute.make_rmem_tensor((1,), Float32)
-            fetch([(p.flags, kind * nt + cutlass.min(tid, nt - 1), 1)], seen, epoch, uniform=True, backoff=BACKOFF_NS)  # fmt: skip
-            cute.arch.fence_acq_rel_gpu()
+        self.wait_flags(p, epoch, tid, kind)
+        if cutlass.const_expr(kind == self.router_kind):
+            self.copy_expert_inputs(p, first_row, tid)
+        else:
+            self.copy_xs_rows(p, p.xin, first_row, nq, tid)
         self.csync.sync()
-        total = nt * nq * chunks  # the kind's rows are contiguous in xin
+
+    @cute.jit
+    def copy_expert_inputs(self, p, first_row: cutlass.Constexpr, tid):
+        self.copy_xs_rows(p, p.xin, first_row, 1, tid)
+
+    @cute.jit
+    def copy_xs_rows(self, p, source, first_row, nq: cutlass.Constexpr, tid):
+        chunks = self.hidden // 16  # 32-byte chunks of a bf16 row: 4 int64 words
+        total = self.tokens * nq * chunks
         for i in cutlass.range_constexpr(-(-total // COMPUTE_THREADS)):
             c = i * COMPUTE_THREADS + tid
             if c < total:
                 xrow = c // chunks
-                words = load_vector(p.xin.iterator + 2 * (first_row * chunks + c), 2)
+                words = load_vector(source.iterator + 4 * (first_row * chunks + c), 4)
                 row = cute.recast_tensor(p.xs[xrow, None], Int64)
-                for k in cutlass.range_constexpr(2):
-                    row[2 * (c - xrow * chunks) + k] = words[k]
-        if cutlass.const_expr(mixes):
-            xmix = self.xmix_floats(p).iterator + kind * nt * MIX_FLOATS
-            for i in cutlass.range_constexpr(-(-nt * MIX_FLOATS // COMPUTE_THREADS)):
-                c = i * COMPUTE_THREADS + tid
-                if c < nt * MIX_FLOATS:
-                    p.mix[c] = cute.arch.load(xmix + c, Float32, sem="relaxed", scope="gpu")
-        if cutlass.const_expr((kind == self.router_kind) & (self.activation_format == NVFP4)):
-            if tid < nt:
-                amax = cute.make_rmem_tensor((1,), Float32)
-                fetch([(p.xamax, tid, 1)], amax, epoch)
-                p.amax[tid] = amax[0]
+                for k in cutlass.range_constexpr(4):
+                    row[4 * (c - xrow * chunks) + k] = words[k]
+
+    @cute.jit
+    def msg_prologue_row(self, p, s, t, epoch, tid, warp, lane):
+        """Folded pass message for one ``(gate s, token t)``: ``ref.block_residual`` of
+        ``p.gate.messages[s]`` (message query ``s``) over ``msg_block`` and ``msg_partial``,
+        written to ``msg_raw`` (fp32) and RMS-normalized to ``msg_xin`` (bf16), then flagged."""
+        nt, h = self.tokens, self.hidden
+        base = (s * nt + t) * h
+        block_message_row(
+            p.gate.msg_block, p.gate.msg_partial, p.gate.messages[s, None], t,
+            cute.recast_tensor(p.msg_raw, Float32), base, True,
+            cute.recast_tensor(p.msg_xin, BFloat16), base,
+            h, self.rms_eps, p.red, self.csync, tid, warp, lane,
+        )  # fmt: skip
+        self.csync.sync()
+        flag0, _ = self.flag_layout(MSG_PROLOGUE)
+        if tid == 0:
+            cute.arch.fence_acq_rel_gpu()
+            publish(p.flags, flag0 + s * nt + t, Float32(1.0), epoch)
+
+    @cute.jit
+    def copy_stream(self, p, stream, epoch, tid, kind: cutlass.Constexpr):
+        """Copy just this stream's token rows to xs before MSGDOWN or QKV consumes them."""
+        self.wait_flags(p, epoch, tid, kind, stream)
+        if cutlass.const_expr(kind == MSG_PROLOGUE):
+            source, first = p.msg_xin, 0
+        else:
+            source = p.xin
+            first, _ = self.shared_layout(ATTN_GATHER)
+        self.copy_xs_rows(p, source, first + stream * self.tokens, 1, tid)
         self.csync.sync()
 
     @cute.jit
+    def attn_gather_shared(self, p, epoch, tid, warp, lane):
+        """Parallelized ``ATTN_GATHER``: ``streams * tokens`` CTAs each gather and RMS-normalize
+        one ``(stream s, token t)`` gated row into ``xin`` in parallel. A QKV CTA then copies
+        only the stream its current projection consumes."""
+        nt, h = self.tokens, self.hidden
+        per = h // COMPUTE_THREADS
+        chunks = h // 16
+        first_row, _ = self.shared_layout(ATTN_GATHER)
+        flag0, n_owners = self.flag_layout(ATTN_GATHER)
+        cta = cute.arch.block_idx()[0]
+        grid = cute.arch.grid_dim()[0]
+        idx = cta
+        while idx < n_owners:
+            with self.trace_region("rows.own"):
+                s = idx // nt
+                t = idx - s * nt
+                vals = cute.make_rmem_tensor((per,), Float32)
+                weights = cute.make_rmem_tensor((per,), BFloat16)
+                for r in cutlass.range_constexpr(per):
+                    weights[r] = p.attn_norms[s, r * COMPUTE_THREADS + tid]
+                segments = [
+                    (p.gate.gated, (t * GATES + s) * h + r * COMPUTE_THREADS + tid, 1)
+                    for r in range(per)
+                ]
+                fetch(segments, vals, epoch, uniform=True, backoff=BACKOFF_NS)
+                ss = Float32(0.0)
+                for r in cutlass.range_constexpr(per):
+                    ss = ss + vals[r] * vals[r]
+                ss = cta_sum(p.red, self.csync, [ss], 2, warp, lane)[0]
+                rinv = cute.math.rsqrt(ss * fp32_reciprocal(h) + Float32(self.rms_eps))
+                for r in cutlass.range_constexpr(per):
+                    k = r * COMPUTE_THREADS + tid
+                    p.xs[0, k] = BFloat16(Float32(weights[r]) * (vals[r] * rinv))
+                self.csync.sync()
+                row = cute.recast_tensor(p.xs[0, None], Int64)
+                for i in cutlass.range_constexpr(-(-chunks // COMPUTE_THREADS)):
+                    c = i * COMPUTE_THREADS + tid
+                    if c < chunks:
+                        index = (first_row + idx) * chunks + c
+                        for k in cutlass.range_constexpr(4):
+                            p.xin[4 * index + k] = row[4 * c + k]
+                self.csync.sync()
+                if tid == 0:
+                    cute.arch.fence_acq_rel_gpu()
+                    publish(p.flags, flag0 + idx, Float32(1.0), epoch)
+            idx = idx + grid
+
+    @cute.jit
+    def state_sums(self, p, values, slot: cutlass.Constexpr, warp, lane):
+        """Each lane finishes a different state's sum in ``cta_sum``'s warp order."""
+        if cutlass.const_expr(not 1 <= len(values) <= min(RED_VALUES, 32)):
+            raise ValueError("state_sums needs one RED entry and one warp lane per value")
+        for n in cutlass.range_constexpr(len(values)):
+            part = group_sum(values[n], 32)
+            if lane == 0:
+                p.red[slot, warp, n] = part
+        self.csync.sync()
+        n = cutlass.min(lane, len(values) - 1)
+        total = Float32(0.0)
+        for w in cutlass.range_constexpr(COMPUTE_WARPS):
+            total = total + p.red[slot, w, n]
+        return [cute.arch.shuffle_sync(total, offset=i) for i in range(len(values))]
+
+    @cute.jit
+    def attn_prologue_row(self, p, row, epoch, tid, warp, lane):
+        """One CTA owns one complete (query, token) row, including its ordered RMS reductions."""
+        h, per = self.hidden, self.hidden // COMPUTE_THREADS
+        q, t = row // self.tokens, row % self.tokens
+        x = cute.make_rmem_tensor((STATES, per), Float32)
+        x.fill(0.0)
+        if p.embed_input != 0:
+            self.embed_token(p, x, MAX_BLOCKS, False, tid, warp, lane, token=t)
+            if q == 0:
+                for r in cutlass.range_constexpr(per):
+                    p.h[t * h + r * COMPUTE_THREADS + tid] = BFloat16(x[MAX_BLOCKS, r])
+        else:
+            # All block pointers are valid (the launch pads with h). Issue the loads together
+            # rather than serialize their latencies behind the live-block predicates.
+            for r in cutlass.range_constexpr(per):
+                k = t * h + r * COMPUTE_THREADS + tid
+                for n in cutlass.range_constexpr(MAX_BLOCKS):
+                    v = Float32(p.blocks[n][k])
+                    x[n, r] = cutlass.select_(n < p.num_blocks, v, Float32(0.0))
+                x[MAX_BLOCKS, r] = Float32(p.h[k])
+        xraw = cute.recast_tensor(p.xraw, Float32) if self.messages else None
+        self.normalize_states(
+            p, x, p.num_blocks, cute.local_tile(p.attn_query, (1, h), (q, 0)),
+            cute.local_tile(p.attn_norms, (1, h), (q, 0)), 1, p.queries, tid,
+            warp, lane, token=row, xraw=xraw,
+        )  # fmt: skip
+        first_row, _ = self.shared_layout(ATTN_PROLOGUE)
+        flag0, _ = self.flag_layout(ATTN_PROLOGUE)
+        self.store_xs_rows(p, row, row, first_row, 1, tid)
+        self.csync.sync()
+        if tid == 0:
+            cute.arch.fence_acq_rel_gpu()
+            publish(p.flags, flag0 + row, Float32(1.0), epoch)
+
+    @cute.jit
     def token_rows(self, p, t, epoch, tid, warp, lane, kind: cutlass.Constexpr):
-        """Token ``t``'s rows of ``shared_rows`` kind ``kind`` into xs rows ``q * tokens + t``
-        (and its MIX): the attention's one-token prologue (``AttentionHalf.attention_prologue``;
-        at layer 0 storing the embedding to h), the MLP's (``InklingVisitKernel.mlp_prologue``,
-        polling the residual), or a gather of its gated streams (``common.gather``)."""
-        per = self.hidden // COMPUTE_THREADS
-        if cutlass.const_expr(kind >= ATTN_GATHER):
-            self.gather(
-                p, epoch, tid, warp, lane, mlp=kind == MLP_GATHER, token=t, backoff=BACKOFF_NS
-            )
+        """Token t's MLP input row, from its gated streams or its block residual."""
+        if cutlass.const_expr(kind == MLP_GATHER):
+            self.gather(p, epoch, tid, warp, lane, mlp=True, token=t, backoff=BACKOFF_NS)
         elif cutlass.const_expr(kind == MLP_PROLOGUE):
             self.mlp_token_rows(p, t, epoch, tid, warp, lane)
         else:
-            x = self.load_states(p, p.num_blocks, p.h, tid, p.embed_input == 0, token=t)
-            if p.embed_input != 0:
-                self.embed_token(p, x, MAX_BLOCKS, False, tid, warp, lane, token=t)
-                for r in cutlass.range_constexpr(per):
-                    p.h[t * self.hidden + r * COMPUTE_THREADS + tid] = BFloat16(x[MAX_BLOCKS, r])
-            self.normalize_states(
-                p, x, p.num_blocks, p.attn_query, p.attn_norms, self.queries, p.queries, tid,
-                warp, lane, token=t,
-            )  # fmt: skip
+            raise ValueError(f"token_rows expects an MLP row kind, got {kind}")
 
     @cute.jit
     def mlp_token_rows(self, p, t, epoch, tid, warp, lane):
         """Token ``t``'s MLP prologue (``normalize_states`` of the MLP query over the MLP's
-        blocks and the polled residual) into xs row t and its MIX, with everything that does
-        not need the residual done before polling it: the blocks' loads (at layer 0 the
-        recomputed embedding), norms and query dots, the query and norm weights. After the
-        residual arrives one reduction gives its square sum and its raw query dot (scaled by
-        its inverse norm afterwards, which rounds differently from dotting the normalized
-        state), then the block residual and its RMSNorm."""
+        blocks and the polled residual) into xs row t (and ``xraw`` with messages), with
+        everything that does not need the residual done before polling it: the blocks' loads
+        (at layer 0 the recomputed embedding), norms and query dots, the query and norm
+        weights. After the residual arrives one reduction gives its square sum and its raw
+        query dot (scaled by its inverse norm afterwards, which rounds differently from dotting
+        the normalized state), then the block residual and its RMSNorm."""
         h = self.hidden
         per = h // COMPUTE_THREADS
         inv_h = fp32_reciprocal(h)
         weighted = not self.messages
-        mix0 = t * MIX_FLOATS
         num_blocks = p.num_blocks + p.boundary
         x = self.load_states(p, num_blocks - p.embed_input, None, tid, token=t)
         if p.embed_input != 0:
@@ -667,13 +895,12 @@ class InklingMultiVisitKernel(InklingVisitKernel):
                 ss = ss + x[n, r] * x[n, r]
             squares.append(ss)
         squares = cta_sum(p.red, self.csync, squares, 0, warp, lane)
-        rinvs = []
         dots = []
         for n in cutlass.range_constexpr(MAX_BLOCKS):
-            rinvs.append(cute.math.rsqrt(squares[n] * inv_h + Float32(1e-6)))
+            rinv = cute.math.rsqrt(squares[n] * inv_h + Float32(1e-6))
             dot = Float32(0.0)
             for r in cutlass.range_constexpr(per):
-                x[n, r] = x[n, r] * rinvs[n]
+                x[n, r] = x[n, r] * rinv
                 dot = dot + qv[r] * x[n, r]
             dots.append(dot)
         dots = cta_sum(p.red, self.csync, dots, 1, warp, lane)
@@ -686,25 +913,12 @@ class InklingMultiVisitKernel(InklingVisitKernel):
             ss = ss + resid[r] * resid[r]
             raw = raw + qv[r] * resid[r]
         ss, raw = cta_sum(p.red, self.csync, [ss, raw], 2, warp, lane)
-        rinvs.append(cute.math.rsqrt(ss * inv_h + Float32(1e-6)))
+        resid_rinv = cute.math.rsqrt(ss * inv_h + Float32(1e-6))
         for r in cutlass.range_constexpr(per):
-            x[MAX_BLOCKS, r] = resid[r] * rinvs[MAX_BLOCKS]
-        dots.append(raw * rinvs[MAX_BLOCKS])
+            x[MAX_BLOCKS, r] = resid[r] * resid_rinv
+        dots.append(raw * resid_rinv)
         scale = fp32(h**-0.5)
-        scores = []
-        top = Float32(-Float32.inf)
-        for n in cutlass.range_constexpr(STATES):
-            sc = dots[n] * scale
-            if cutlass.const_expr(n < MAX_BLOCKS):
-                sc = cutlass.select_(n < num_blocks, sc, -Float32.inf)
-            scores.append(sc)
-            top = cutlass.max(top, sc)
-        total = Float32(0.0)
-        exps = []
-        for n in cutlass.range_constexpr(STATES):
-            exps.append(cute.math.exp(scores[n] - top))
-            total = total + exps[n]
-        probs = [exps[n] / total for n in range(STATES)]
+        probs = state_probabilities(dots, num_blocks, scale)
         y = cute.make_rmem_tensor((per,), Float32)
         ss = Float32(0.0)
         for r in cutlass.range_constexpr(per):
@@ -714,10 +928,10 @@ class InklingMultiVisitKernel(InklingVisitKernel):
             y[r] = acc
             ss = ss + acc * acc
         if cutlass.const_expr(self.messages):
-            if tid == 0:
-                for n in cutlass.range_constexpr(STATES):
-                    p.mix[mix0 + STATES + n] = probs[n]  # query 0's weights
-                    p.mix[mix0 + n] = rinvs[n]
+            xraw = cute.recast_tensor(p.xraw, Float32)
+            base = (self.queries * self.tokens + t) * h
+            for r in cutlass.range_constexpr(per):
+                xraw[base + r * COMPUTE_THREADS + tid] = y[r]
         # (RED slot 0's readers passed slot 2's barrier.)
         ss = cta_sum(p.red, self.csync, [ss], 0, warp, lane)[0]
         rinv = cute.math.rsqrt(ss * inv_h + Float32(self.rms_eps))
@@ -744,22 +958,18 @@ class InklingMultiVisitKernel(InklingVisitKernel):
 
     @property
     def group_words(self) -> int:
-        """An ATTN item's head vectors of one token (fp32 words, ``group_offsets``): the
-        group's q heads, k, v (HEAD_DIM each), the group's relative states (d_rel each), then
-        in full layers the dynamic k and v taps (kernel each)."""
-        g = self.group
-        return (g + 2) * HEAD_DIM + g * self.d_rel + (2 * self.conv_kernel if self.full else 0)
+        """An ATTN item's head vectors of one token (bf16 elements, ``group_offsets``): the
+        group's q heads, k, v (HEAD_DIM each), and the group's relative states (d_rel each)."""
+        return (self.group + 2) * HEAD_DIM + self.group * self.d_rel
 
-    def group_offsets(self) -> tuple[int, int, int, int]:
-        """The words of k, v, the relative states and the dynamic taps in ``group_words``."""
+    def group_offsets(self) -> tuple[int, int, int]:
+        """The offsets of k, v and the relative states in ``group_words``."""
         g, d = self.group, HEAD_DIM
-        return g * d, (g + 1) * d, (g + 2) * d, (g + 2) * d + g * self.d_rel
+        return g * d, (g + 1) * d, (g + 2) * d
 
     def qkvs_view(self, p):
-        """The ATTN items' head vectors: fp32, token t's ``group_words`` from word
-        ``t * group_words``, at the start of xs (free during ATTN items)."""
-        ptr = cute.recast_ptr(p.xs.iterator, dtype=Float32)
-        return cute.make_tensor(ptr, cute.make_layout((self.tokens * self.group_words,)))
+        """BF16 head vectors, one ``group_words`` row per token, at the start of xs."""
+        return cute.make_tensor(p.xs.iterator, cute.make_layout((self.tokens * self.group_words,)))
 
     def rows_of(self, first):
         """The MMA's input rows of the tokens' consecutive xs rows from ``first`` (the last
@@ -783,28 +993,22 @@ class InklingMultiVisitKernel(InklingVisitKernel):
         nt = self.tokens
         row, t = tid // MMA_N, tid % MMA_N
         if op == QKV:
-            rows = self.rows_of(self.stream_of(b) * nt)
+            rows = self.rows_of(Int32(0) if self.messages else self.stream_of(b) * nt)
             v, w = self.gemv(p, w, p.xs, rows, 0, self.hidden_k_tiles, warp, lane, tid)
             if t < nt:
                 index = t * self.proj_size + self.proj_offset(b) + a * ROWS + row
                 publish(p.proj, index, bf16_round(v), epoch)
         elif op == ATTN:
             blk0, blk1, newest = self.split_blocks(pos, b)
-            if (blk0 == blk1) & (b != newest):
-                self.publish_empty_group(p, a, b, epoch, tid)
-            else:
+            if (blk0 < blk1) | (b == newest):
                 w = self.attention_group(p, w, a, b, pos, epoch, tid, warp, lane, item)
             with self.trace_region("merge", payload=item):
-                self.merge_if_last(p, a, epoch, tid, warp, lane)
+                self.merge_if_last(p, a, b, newest, epoch, tid, warp, lane)
         else:
             obuf = nt - obuf
             with self.trace_region("o.fetch", payload=item):
                 self.fetch_o_inputs(p, b, obuf, epoch, tid)
-                if a == 0:
-                    self.acquire_pos_block(p, b, pos, epoch, tid)
                 self.csync.sync()
-            if a == 0:
-                self.store_kv_tokens(p, b, pos, epoch, tid)
             v, w = self.gemv(p, w, self.buffer("OIN"), self.rows_of(obuf), 0, self.oproj_k_tiles,
                              warp, lane, tid)  # fmt: skip
             if t < nt:
@@ -813,6 +1017,12 @@ class InklingMultiVisitKernel(InklingVisitKernel):
             if b == self.o_splits - 1:
                 with self.trace_region("reduce", payload=item):
                     self.reduce_attention_tokens(p, a, pos, epoch, tid, lane)
+            if a == 0:
+                # This visit attends to the new rows in qkvs, not the cache. Only a later,
+                # stream-ordered step needs the commit, so publish both O results first.
+                self.acquire_pos_block(p, b, pos, epoch, tid)
+                self.csync.sync()
+                self.store_kv_tokens(p, b, pos, epoch, tid)
         return w, obuf
 
     @cute.jit
@@ -871,22 +1081,6 @@ class InklingMultiVisitKernel(InklingVisitKernel):
         return j, r - j * self.tokens
 
     @cute.jit
-    def publish_empty_group(self, p, kvh, split, epoch, tid):
-        """``publish_empty_partial`` for every query row of kv head ``kvh``."""
-        rows = self.group_rows
-        for k in cutlass.range_constexpr(-(-rows * HEAD_DIM // COMPUTE_THREADS)):
-            e = k * COMPUTE_THREADS + tid
-            r = e // HEAD_DIM
-            d = e - r * HEAD_DIM
-            if r < rows:
-                j, t = self.head_token(r)
-                item = self.attn_item(t, kvh * self.group + j, split)
-                publish(p.attn_o, item * HEAD_DIM + d, Float32(0.0), epoch)
-                if d == 0:
-                    publish(p.attn_ml, 2 * item, Float32(-1e30), epoch)
-                    publish(p.attn_ml, 2 * item + 1, Float32(0.0), epoch)
-
-    @cute.jit
     def group_score(self, dot, bias):
         """``score`` of a whole fp32 dot product and its bf16 relative bias."""
         s = bf16_round(bf16_round(dot) * fp32(HEAD_DIM**-0.5))
@@ -905,7 +1099,7 @@ class InklingMultiVisitKernel(InklingVisitKernel):
 
     def scores_view(self, p):
         """``attention_group``'s two SCORES buffers, in xs after the head vectors."""
-        ptr = cute.recast_ptr(p.xs.iterator, dtype=Float32) + self.tokens * self.group_words
+        ptr = cute.recast_ptr(p.xs.iterator, dtype=Float32) + self.tokens * self.group_words // 2
         return cute.make_tensor(ptr, cute.make_layout((2 * self.score_floats,)))
 
     @cute.jit
@@ -954,86 +1148,113 @@ class InklingMultiVisitKernel(InklingVisitKernel):
         return bf16_round(value)
 
     @cute.jit
-    def group_column(self, kvh, word):
-        """The proj index of word ``word`` of kv head ``kvh``'s head vectors
-        (``group_words``)."""
-        d, r, c, group = HEAD_DIM, self.d_rel, self.conv_kernel, self.group
-        k_word, v_word, rel_word, dyn_word = self.group_offsets()
-        off = self.proj_offsets
-        column = off[Q] + kvh * group * d + word
-        column = cutlass.select_(word >= k_word, off[K] + kvh * d + word - k_word, column)
-        column = cutlass.select_(word >= v_word, off[V] + kvh * d + word - v_word, column)
-        column = cutlass.select_(word >= rel_word, off[REL] + kvh * group * r + word - rel_word,
-                                 column)  # fmt: skip
-        if cutlass.const_expr(self.full):
-            column = cutlass.select_(word >= dyn_word, off[KDYN] + kvh * c + word - dyn_word,
-                                     column)  # fmt: skip
-            base = dyn_word + c
-            column = cutlass.select_(word >= base, off[VDYN] + kvh * c + word - base, column)
-        return column
+    def prepare_group(self, p, qkvs, kvh, pos, writer, epoch, warp, lane):
+        """Prepare one token per warp. Cached splits consume only query and relative vectors;
+        the newest split also convolves the new K/V vectors and advances the two rings."""
+        self.csync.sync()  # the last GEMV can still be reading xs, which overlaps qkvs
+        if warp < self.tokens:
+            self.prepare_queries(p, qkvs, kvh, pos, epoch, warp, lane)
+        if writer:
+            for rnd in cutlass.range_constexpr(-(-2 * self.tokens // COMPUTE_WARPS)):
+                u = rnd * COMPUTE_WARPS + warp
+                if u < 2 * self.tokens:
+                    if u % 2 == 0:
+                        self.prepare_conv(p, qkvs, kvh, pos, epoch, u // 2, lane, True)
+                    else:
+                        self.prepare_conv(p, qkvs, kvh, pos, epoch, u // 2, lane, False)
+        self.csync.sync()
 
     @cute.jit
-    def prepare_group(self, p, qkvs, kvh, pos, writer, epoch, tid, warp, lane):
-        """``prepare_heads`` for kv head ``kvh``'s group and the block: fetch every token's
-        projections into ``qkvs``, then units spread over the warps (``group_units``)."""
-        nt, words = self.tokens, self.group_words
-        unit_inputs = self.group_unit_inputs(p, kvh, pos, warp, lane)
-        total = nt * words
-        fetches = -(-total // (2 * COMPUTE_THREADS))
-        raw = cute.make_rmem_tensor((2 * fetches,), Float32)
+    def prepare_queries(self, p, qkvs, kvh, pos, epoch, t, lane):
+        """One warp normalizes all Q and relative heads of this token and KV group."""
+        group, r = self.group, self.d_rel
+        qhead = kvh * group
+        rlane = cutlass.min(lane, r - 1)
         segments = []
-        for k in cutlass.range_constexpr(fetches):
-            e = cutlass.min(k * 2 * COMPUTE_THREADS + 2 * tid, total - 2)
-            t = e // words
-            column = t * self.proj_size + self.group_column(kvh, e - t * words)
-            segments.append((p.proj, column, 2))
-        fetch(segments, raw, epoch)
-        # xs may still be read by the previous row's GEMV.
-        self.csync.sync()
-        for k in cutlass.range_constexpr(fetches):
-            e = k * 2 * COMPUTE_THREADS + 2 * tid
-            if e < total:
-                qkvs[e] = raw[2 * k]
-                qkvs[e + 1] = raw[2 * k + 1]
-        self.csync.sync()
-        self.group_units(p, qkvs, unit_inputs, kvh, pos, writer, warp, lane)
-        self.csync.sync()
-
-    def group_unit_rounds(self) -> tuple[int, int]:
-        """``group_units``' rounds: of convolutions, of all units."""
-        nt = self.tokens
-        return -(-2 * nt // COMPUTE_WARPS), -(-self.group_units_total // COMPUTE_WARPS)
-
-    @property
-    def group_units_total(self) -> int:
-        """``group_units``' units."""
-        return (2 + self.group) * self.tokens + self.group
+        qs = []
+        rs = []
+        for j in cutlass.range_constexpr(group):
+            head = qhead + j
+            qs.append(load_frag(p.q_scale[head, None], 4 * lane, 4))
+            rs.append(Float32(p.rel_scale[head, rlane]))
+            base = t * self.proj_size
+            segments.append((p.proj, base + self.proj_offsets[Q] + head * HEAD_DIM + 4 * lane, 4))
+            segments.append((p.proj, base + self.proj_offsets[REL] + head * r + rlane, 1))
+        raw = cute.make_rmem_tensor((5 * group,), Float32)
+        fetch(segments, raw, epoch, uniform=True)
+        _, _, rel_word = self.group_offsets()
+        for j in cutlass.range_constexpr(group):
+            ss = Float32(0.0)
+            for e in cutlass.range_constexpr(4):
+                raw[5 * j + e] = raw[5 * j + e] * Float32(qs[j][e])
+                ss = ss + raw[5 * j + e] * raw[5 * j + e]
+            factor = clip_factor(group_sum(ss, 32), self.qk_clip)
+            for e in cutlass.range_constexpr(4):
+                v = bf16_round(raw[5 * j + e] * factor)
+                if cutlass.const_expr(self.full):
+                    v = bf16_round(v * self.log_scale(pos + t))
+                qkvs[t * self.group_words + j * HEAD_DIM + 4 * lane + e] = BFloat16(v)
+            x = cutlass.select_(lane < r, raw[5 * j + 4] * rs[j], Float32(0.0))
+            factor = clip_factor(group_sum(x * x, 32), self.rel_clip)
+            v = bf16_round(x * factor)
+            if cutlass.const_expr(self.full):
+                v = bf16_round(v * self.log_scale(pos + t))
+            if lane < r:
+                qkvs[t * self.group_words + rel_word + j * r + lane] = BFloat16(v)
 
     @cute.jit
-    def group_unit_inputs(self, p, kvh, pos, warp, lane):
-        """The registers ``group_units`` reads besides ``qkvs``, loaded early: per round, the
-        convolution's taps and ring rows (``load_conv_vectors``), or the q (or relative)
-        scales in the rows' place."""
-        nt, group, kernel = self.tokens, self.group, self.conv_kernel
-        _, rounds = self.group_unit_rounds()
-        inputs = []
-        for rnd in cutlass.range_constexpr(rounds):
-            u = rnd * COMPUTE_WARPS + warp
-            tap = cute.make_rmem_tensor((4, kernel), p.k_taps.element_type)
-            past = cute.make_rmem_tensor((4, kernel - 1), BFloat16)
-            if u < 2 * nt:
-                if u % 2 == 0:
-                    self.load_conv_vectors(p.ring_k, p.k_taps, kvh, pos, lane, tap, past)
-                else:
-                    self.load_conv_vectors(p.ring_v, p.v_taps, kvh, pos, lane, tap, past)
-            elif u < (2 + group) * nt:
-                hq = kvh * group + (u - 2 * nt) // nt
-                for e in cutlass.range_constexpr(4):
-                    past[e, 0] = p.q_scale[hq, 4 * lane + e]
-            elif (u < self.group_units_total) & (lane < self.d_rel):
-                past[0, 0] = p.rel_scale[kvh * group + u - (2 + group) * nt, lane]
-            inputs.append((tap, past))
-        return inputs
+    def prepare_conv(self, p, qkvs, kvh, pos, epoch, t, lane, is_key: cutlass.Constexpr):
+        """Convolve one new K or V vector using current-block projections and older ring
+        rows. The ring holds both ranges without overlap even at wraparound."""
+        taps_n = self.conv_kernel
+        proj = self.proj_offsets[K if is_key else V] + kvh * HEAD_DIM + 4 * lane
+        ring = p.ring_k if is_key else p.ring_v
+        taps = p.k_taps if is_key else p.v_taps
+        k_word, v_word, _ = self.group_offsets()
+        word = k_word if is_key else v_word
+        tap = cute.make_rmem_tensor((4, taps_n), taps.element_type)
+        past = cute.make_rmem_tensor((4, taps_n - 1), BFloat16)
+        self.load_conv_vectors(ring, taps, kvh, pos, lane, tap, past)
+        # Earlier tokens in this block come straight from the tagged projection. Pre-block
+        # history is in the ring; clamp its unused projection loads to the first token.
+        segments = [
+            (p.proj, cutlass.max(t - i, 0) * self.proj_size + proj, 4) for i in range(taps_n)
+        ]
+        if cutlass.const_expr(self.full):
+            dyn = self.proj_offsets[KDYN if is_key else VDYN] + kvh * taps_n
+            segments.append((p.proj, t * self.proj_size + dyn, taps_n))
+        raw = cute.make_rmem_tensor((4 * taps_n + (taps_n if self.full else 0),), Float32)
+        fetch(segments, raw, epoch, uniform=True)
+        ss = Float32(0.0)
+        out = cute.make_rmem_tensor((4,), Float32)
+        for e in cutlass.range_constexpr(4):
+            y = raw[e]
+            hist = [y]
+            for i in cutlass.range_constexpr(1, taps_n):
+                prior = Float32(0.0)
+                for k in cutlass.range_constexpr(taps_n - 1):
+                    prior = cutlass.select_(i - t - 1 == k, Float32(past[e, k]), prior)
+                prior = cutlass.select_(pos + t >= i, prior, Float32(0.0))
+                hist.append(cutlass.select_(t >= i, raw[4 * i + e], prior))
+            conv = Float32(0.0)
+            if cutlass.const_expr(self.full):
+                for k in cutlass.range_constexpr(taps_n):
+                    conv = conv + hist[k] * (Float32(tap[e, k]) + raw[4 * taps_n + k])
+                z = bf16_round((conv + y) * fp32_reciprocal(math.sqrt(2 * taps_n + 1)))
+            else:
+                for k in cutlass.range_constexpr(taps_n):
+                    conv = conv + tap[e, k] * hist[taps_n - 1 - k]
+                z = bf16_round((conv + y) * fp32_reciprocal(math.sqrt(taps_n + 1)))
+            ring[(pos + t) % RING, kvh * HEAD_DIM + 4 * lane + e] = BFloat16(y)
+            ss = ss + z * z
+            out[e] = z
+        ss = group_sum(ss, 32)
+        if cutlass.const_expr(is_key):
+            factor = clip_factor(ss, self.qk_clip)
+        else:
+            factor = cute.math.rsqrt(ss * fp32_reciprocal(HEAD_DIM) + Float32(self.rms_eps))
+        for e in cutlass.range_constexpr(4):
+            qkvs[t * self.group_words + word + 4 * lane + e] = BFloat16(out[e] * factor)
 
     @cute.jit
     def load_conv_vectors(self, ring, taps, kvh, pos, lane, tap, past):
@@ -1059,113 +1280,6 @@ class InklingMultiVisitKernel(InklingVisitKernel):
                 past[e, t] = v[e]
 
     @cute.jit
-    def group_units(self, p, qkvs, inputs, kvh, pos, writer, warp, lane):
-        """The group's head vectors in ``qkvs``, as ``(2 + group) tokens + group`` independent
-        units, unit u on warp ``u % COMPUTE_WARPS``: the k (u = 2t) and v (2t + 1)
-        convolutions of token t (``conv_token``), the q scale/clip of q head j and token t
-        (unit ``2 tokens + j tokens + t``), then the relative states of each q head. The
-        convolutions read earlier tokens' raw inputs, so their outputs overwrite the raw
-        inputs only after a barrier."""
-        nt, words, r, group = self.tokens, self.group_words, self.d_rel, self.group
-        k_word, v_word, rel_word, dyn_word = self.group_offsets()
-        d0 = 4 * lane
-        conv_rounds, rounds = self.group_unit_rounds()
-        outs = []
-        for rnd in cutlass.range_constexpr(rounds):
-            u = rnd * COMPUTE_WARPS + warp
-            tap, past = inputs[rnd]
-            out = cute.make_rmem_tensor((4,), Float32)
-            if cutlass.const_expr(rnd < conv_rounds):
-                outs.append(out)
-            if u < 2 * nt:
-                t = u // 2
-                if u % 2 == 0:
-                    self.conv_token(qkvs, p.ring_k, tap, past, k_word, dyn_word, kvh, pos,
-                                    writer, lane, t, out, True)  # fmt: skip
-                else:
-                    self.conv_token(qkvs, p.ring_v, tap, past, v_word,
-                                    dyn_word + self.conv_kernel, kvh, pos, writer, lane, t,
-                                    out, False)  # fmt: skip
-            elif u < (2 + group) * nt:
-                j, t = self.head_token(u - 2 * nt)
-                base = t * words + j * HEAD_DIM + d0
-                x = cute.make_rmem_tensor((4,), Float32)
-                ss = Float32(0.0)
-                for e in cutlass.range_constexpr(4):
-                    x[e] = qkvs[base + e] * Float32(past[e, 0])
-                    ss = ss + x[e] * x[e]
-                factor = clip_factor(group_sum(ss, 32), self.qk_clip)
-                for e in cutlass.range_constexpr(4):
-                    v = bf16_round(x[e] * factor)
-                    if cutlass.const_expr(self.full):
-                        v = bf16_round(v * self.log_scale(pos + t))
-                    qkvs[base + e] = v
-            elif u < self.group_units_total:
-                j = u - (2 + group) * nt
-                scale = cutlass.select_(lane < r, Float32(past[0, 0]), Float32(0.0))
-                for t in cutlass.range_constexpr(nt):
-                    index = t * words + rel_word + j * r + cutlass.min(lane, Int32(r - 1))
-                    x = Float32(0.0)
-                    if lane < r:
-                        x = qkvs[index] * scale
-                    factor = clip_factor(group_sum(x * x, 32), self.rel_clip)
-                    v = bf16_round(x * factor)
-                    if cutlass.const_expr(self.full):
-                        v = bf16_round(v * self.log_scale(pos + t))
-                    if lane < r:
-                        qkvs[index] = v
-        self.csync.sync()
-        for rnd in cutlass.range_constexpr(conv_rounds):
-            u = rnd * COMPUTE_WARPS + warp
-            if u < 2 * nt:
-                base = (u // 2) * words + cutlass.select_(u % 2 == 0, k_word, v_word) + d0
-                for e in cutlass.range_constexpr(4):
-                    qkvs[base + e] = outs[rnd][e]
-
-    @cute.jit
-    def conv_token(self, qkvs, ring, tap, past, base, dyn, kvh, pos, writer, lane, t, out,
-                   is_key: cutlass.Constexpr):  # fmt: skip
-        """One warp: ``conv_head`` of block token ``t`` into ``out`` (lane l on channels 4l ..
-        4l + 3), clipped (``is_key``) or normed; its history is the earlier tokens' raw inputs
-        in ``qkvs`` and the ring rows before ``pos`` in ``past`` (zero before position 0;
-        ``load_conv``'s, with its ``tap``). The writer stores the token's raw input to the
-        ring."""
-        taps_n = self.conv_kernel
-        words = self.group_words
-        ss = Float32(0.0)
-        for e in cutlass.range_constexpr(4):
-            col = base + 4 * lane + e
-            y = qkvs[t * words + col]
-            hist = [y]  # hist[i]: the input i positions back, zero before position 0
-            for i in cutlass.range_constexpr(1, taps_n):
-                ring_value = Float32(0.0)
-                for k in cutlass.range_constexpr(taps_n - 1):
-                    ring_value = cutlass.select_(i - t - 1 == k, Float32(past[e, k]), ring_value)
-                ring_value = cutlass.select_(pos + t - i >= 0, ring_value, Float32(0.0))
-                block_value = qkvs[cutlass.max(t - i, Int32(0)) * words + col]
-                hist.append(cutlass.select_(t - i >= 0, block_value, ring_value))
-            conv = Float32(0.0)
-            if cutlass.const_expr(self.full):
-                for k in cutlass.range_constexpr(taps_n):
-                    conv = conv + hist[k] * (Float32(tap[e, k]) + qkvs[t * words + dyn + k])
-                z = bf16_round((conv + y) * fp32_reciprocal(math.sqrt(2 * taps_n + 1)))
-            else:
-                for k in cutlass.range_constexpr(taps_n):
-                    conv = conv + tap[e, k] * hist[taps_n - 1 - k]
-                z = bf16_round((conv + y) * fp32_reciprocal(math.sqrt(taps_n + 1)))
-            if writer:
-                ring[(pos + t) % RING, kvh * HEAD_DIM + 4 * lane + e] = BFloat16(y)
-            out[e] = z
-            ss = ss + z * z
-        ss = group_sum(ss, 32)
-        if cutlass.const_expr(is_key):
-            factor = clip_factor(ss, self.qk_clip)
-        else:
-            factor = cute.math.rsqrt(ss * fp32_reciprocal(HEAD_DIM) + Float32(self.rms_eps))
-        for e in cutlass.range_constexpr(4):
-            out[e] = bf16_round(out[e] * factor)
-
-    @cute.jit
     def attention_group(self, p, w, kvh, split, pos, epoch, tid, warp, lane, item):
         """Flash-decoding partials of kv head ``kvh``'s q heads over KV split ``split`` for
         every token, on tensor cores (``mma.sync.m16n8k16``, the query rows ``group_rows``
@@ -1184,7 +1298,7 @@ class InklingMultiVisitKernel(InklingVisitKernel):
         running max and sum."""
         nt, words, rows = self.tokens, self.group_words, self.group_rows
         mts, pitch, sc_stride = self.m_tiles, self.row_pitch, SCORE_STRIDE
-        k_word, _, rel_word, _ = self.group_offsets()
+        k_word, _, rel_word = self.group_offsets()
         g, c = lane // 4, lane % 4
         blk0, blk1, newest = self.split_blocks(pos, split)
         is_newest = split == newest
@@ -1198,7 +1312,7 @@ class InklingMultiVisitKernel(InklingVisitKernel):
         self.rel_words(p, block_words, pos - blk0 * BLOCK - key0 - 7, lane, 2)
         self.rel_words(p, new_words, Int32(0), lane, 1)
         with self.trace_region("attn.prepare", payload=item):
-            self.prepare_group(p, qkvs, kvh, pos, is_newest, epoch, tid, warp, lane)
+            self.prepare_group(p, qkvs, kvh, pos, is_newest, epoch, warp, lane)
         zero = Int32(0)
         qa = cute.make_rmem_tensor((mts, HEAD_DIM // 16, 4), Int32)  # A words of the q rows
         sa = cute.make_rmem_tensor((mts, ksteps, 4), Int32)  # and of their relative states
@@ -1306,7 +1420,7 @@ class InklingMultiVisitKernel(InklingVisitKernel):
                 kind = rest // HEAD_DIM
                 d = rest - kind * HEAD_DIM
                 if t < nt:
-                    value = qkvs[t * words + k_word + kind * HEAD_DIM + d]
+                    value = Float32(qkvs[t * words + k_word + kind * HEAD_DIM + d])
                     index = t * 2 * self.kv_dim + kind * self.kv_dim + kvh * HEAD_DIM + d
                     publish(p.kv_new, index, value, epoch)
         for mt in cutlass.range_constexpr(mts):
@@ -1338,15 +1452,15 @@ class InklingMultiVisitKernel(InklingVisitKernel):
         into its online softmax and accumulates their values for its dims (``o``, ``m`` and
         ``lsum`` update in place). ``rel``: ``rel_words`` of distances 0 .. 7."""
         nt, words = self.tokens, self.group_words
-        k_word, v_word, _, _ = self.group_offsets()
+        k_word, v_word, _ = self.group_offsets()
         g, c = lane // 4, lane % 4
         zero = Int32(0)
         key = cutlass.min(g, Int32(nt - 1)) * words + k_word
         kb = []
+        pairs = cute.recast_tensor(qkvs, Int32)
         for ks in cutlass.range_constexpr(HEAD_DIM // 16):
-            col = key + 16 * ks + 2 * c
-            kb.append((pack_bf16x2(qkvs[col], qkvs[col + 1]),
-                       pack_bf16x2(qkvs[col + 8], qkvs[col + 9])))  # fmt: skip
+            pair = key // 2 + 8 * ks + c
+            kb.append((pairs[pair], pairs[pair + 4]))
         vb = []
         for n in cutlass.range_constexpr(2):
             d = v_word + 16 * warp + 8 * n + g
@@ -1385,13 +1499,13 @@ class InklingMultiVisitKernel(InklingVisitKernel):
     @cute.jit
     def a_words(self, qkvs, words, mt: cutlass.Constexpr, h: cutlass.Constexpr, first, active):
         """``words[mt, s, 2 half + h]`` for every k step s of ``words``: the lane's MMA A
-        words (bf16 pairs) of ``attention_group``'s row ``16 mt + 8 h + g``, from the fp32
-        vector at ``qkvs`` word ``first`` (the lane's column ``2 c`` included); zero when the
+        words (bf16 pairs) of ``attention_group``'s row ``16 mt + 8 h + g``, from the bf16
+        vector at ``qkvs`` element ``first`` (the lane's column ``2 c`` included); zero when the
         row is not ``active``."""
         for s in cutlass.range_constexpr(cute.size(words, mode=[1])):
             for half in cutlass.range_constexpr(2):
                 col = first + 16 * s + 8 * half
-                word = pack_bf16x2(qkvs[col], qkvs[col + 1])
+                word = cute.recast_tensor(qkvs, Int32)[col // 2]
                 words[mt, s, 2 * half + h] = cutlass.select_(active, word, Int32(0))
 
     @cute.jit
@@ -1408,34 +1522,43 @@ class InklingMultiVisitKernel(InklingVisitKernel):
 
     @property
     def mergers(self) -> int:
-        """An ATTN kv head's merging items: its last ``mergers`` splits to finish."""
+        """CTAs per kv head sharing the merge when each ATTN item has a distinct CTA."""
         return min(self.splits, self.group_rows)
 
     @cute.jit
-    def merge_if_last(self, p, kvh, epoch, tid, warp, lane):
-        """After an ATTN item of kv head ``kvh`` published its partials: count it, and if it is
-        among the head's last ``mergers`` splits to finish (rank k of them), merge the query
-        rows ``k, k + mergers ..`` (one warp each, ``merge_head_token``: it polls every split's
-        partials) into ``o_in``: one CTA merging every row would serialize all the partials'
-        loads. The count only grows (``splits`` per launch), so in launch epoch e the last
-        split sees ``e * splits - 1``. A merging item polls the splits not yet counted, so
-        each must run on another CTA: with more items than CTAs only the last one merges."""
+    def merge_if_last(self, p, kvh, split, newest, epoch, tid, warp, lane):
+        """Distribute the head's query rows across its split CTAs; merge warps poll only splits
+        with keys. Four warps share a row, one output column per lane. If several ATTN items
+        share a CTA, merging early could wait for an item queued on that same CTA. In that
+        case only the head's last finisher merges; its count at epoch e is ``e * splits - 1``."""
         rows = self.group_rows
         items = self.kv_heads * self.splits
-        mergers = cutlass.select_(cute.arch.grid_dim()[0] >= items, Int32(self.mergers), Int32(1))
-        flag = cute.make_tensor(p.red.iterator, cute.make_layout((cute.size(p.red),)))
-        self.csync.sync()
-        if tid == 0:
-            count = cute.recast_ptr(p.count.iterator, dtype=Int32)
-            old = cute.arch.atomic_add(count + 2 * kvh, Int32(1), sem="acq_rel", scope="gpu")
-            flag[LAST_FLAG] = Float32(old - (epoch * self.splits - mergers))
-        self.csync.sync()
-        rank = Int32(flag[LAST_FLAG])
-        for rnd in cutlass.range_constexpr(-(-rows // COMPUTE_WARPS)):
-            r = rank + mergers * (rnd * COMPUTE_WARPS + warp)
-            if (rank >= 0) & (r < rows):
+        rank, mergers = split, Int32(self.mergers)
+        if cute.arch.grid_dim()[0] < items:
+            # More than one ATTN item can be queued on a CTA. Only its head's last
+            # finisher can safely poll the other splits' outputs in this case. This smaller-grid
+            # path is unmeasured on GB200: its 152-CTA checkpoint grid fits all 144 ATTN items.
+            mergers = Int32(1)
+            flag = cute.make_tensor(p.red.iterator, cute.make_layout((cute.size(p.red),)))
+            self.csync.sync()
+            if tid == 0:
+                count = cute.recast_ptr(p.count.iterator, dtype=Int32)
+                old = cute.arch.atomic_add(count + 2 * kvh, Int32(1), sem="acq_rel", scope="gpu")
+                flag[LAST_FLAG] = Float32(old - (epoch * self.splits - 1))
+            self.csync.sync()
+            rank = Int32(flag[LAST_FLAG])
+        elif split >= mergers:
+            rank = Int32(-1)
+        stripes = HEAD_DIM // 32
+        if rank >= 0:
+            for r in cutlass.range(
+                rank + mergers * (warp // stripes), rows,
+                mergers * (COMPUTE_WARPS // stripes), unroll=1,
+            ):  # fmt: skip
                 j, t = self.head_token(r)
-                self.merge_head_token(p, kvh * self.group + j, t, epoch, lane)
+                self.merge_head_token(
+                    p, kvh * self.group + j, t, newest, epoch, lane, tid % HEAD_DIM
+                )
         self.csync.sync()  # (RED's flag is rewritten by the next item)
 
     @cute.jit
@@ -1443,59 +1566,63 @@ class InklingMultiVisitKernel(InklingVisitKernel):
         """OPROJ split ``split``'s inputs: the merged gated outputs of its q heads for every
         token (``o_in``), into OIN rows ``obuf + t``."""
         nt, width = self.tokens, self.heads_per_split * HEAD_DIM
-        groups = nt * width // 4
+        groups = nt * width // 8  # four packed words per vector load
         rounds = -(-groups // COMPUTE_THREADS)
         vals = cute.make_rmem_tensor((4 * rounds,), Float32)
         segments, cells = [], []
         for r in cutlass.range_constexpr(rounds):
             # Threads past the groups refetch the last one.
             g = cutlass.min(r * COMPUTE_THREADS + tid, groups - 1)
-            t = g // (width // 4)
-            col = (g - t * (width // 4)) * 4
-            index = (t * self.q_heads + split * self.heads_per_split) * HEAD_DIM + col
+            t = g // (width // 8)
+            col = (g - t * (width // 8)) * 4
+            index = (t * self.q_heads + split * self.heads_per_split) * (HEAD_DIM // 2) + col
             segments.append((p.o_in, index, 4))
             cells.append((t, col))
         fetch(segments, vals, epoch, uniform=True)
         oin = self.buffer("OIN")
+        words = cute.recast_tensor(vals, Int32)
         for r in cutlass.range_constexpr(rounds):
             if r * COMPUTE_THREADS + tid < groups:
                 t, col = cells[r]
+                row = cute.recast_tensor(oin[obuf + t, None], Int32)
                 for e in cutlass.range_constexpr(4):
-                    oin[obuf + t, col + e] = BFloat16(vals[4 * r + e])
+                    row[col + e] = words[4 * r + e]
 
     @cute.jit
-    def merge_head_token(self, p, hq, t, epoch, lane):
-        """``merge_head`` of token ``t``, published to ``o_in``: lane s < splits holds split
-        s's running max and sum, the splits' weights come from warp reductions and one
-        broadcast each."""
-        splits = self.splits
-        d = 4 * lane
+    def merge_head_token(self, p, hq, t, newest, epoch, lane, d):
+        """Poll the stats, gate, sink and all split partials together. Each lane needs just
+        one column per split; inactive splits repeat the last valid address (zero weight)."""
         proj0 = t * self.proj_size
-        mine = lane < splits
-        item = self.attn_item(t, hq, cutlass.min(lane, Int32(splits - 1)))
-        segments = [(p.attn_ml, 2 * item, 2)]
-        for sp in cutlass.range_constexpr(splits):
-            segments.append((p.attn_o, self.attn_item(t, hq, sp) * HEAD_DIM + d, 4))
-        segments.append((p.proj, proj0 + self.proj_offsets[GATE] + hq * HEAD_DIM + d, 4))
-        segments.append((p.proj, proj0 + self.proj_offsets[SINK] + hq, 1))
-        vals = cute.make_rmem_tensor((2 + 4 * splits + 5,), Float32)
+        mine = lane <= newest
+        item = self.attn_item(t, hq, cutlass.min(lane, newest))
+        segments = [
+            (p.attn_ml, 2 * item, 2),
+            (p.proj, proj0 + self.proj_offsets[GATE] + hq * HEAD_DIM + d, 1),
+            (p.proj, proj0 + self.proj_offsets[SINK] + hq, 1),
+        ]
+        for sp in cutlass.range_constexpr(self.splits):
+            index = self.attn_item(t, hq, cutlass.min(sp, newest)) * HEAD_DIM + d
+            segments.append((p.attn_o, index, 1))
+        vals = cute.make_rmem_tensor((4 + self.splits,), Float32)
         fetch(segments, vals, epoch, uniform=True)
-        sink = vals[2 + 4 * splits + 4] * LOG2E
-        m = cutlass.max(group_max(cutlass.select_(mine, vals[0], -Float32.inf), 32), sink)
-        weight = cute.math.exp2(cutlass.select_(mine, vals[0], -Float32.inf) - m)
+        sink = vals[3] * LOG2E
+        split_max = cutlass.select_(mine, vals[0], -Float32.inf)
+        m = cutlass.max(group_max(split_max, 32), sink)
+        weight = cute.math.exp2(split_max - m)
         den = group_sum(cutlass.select_(mine, vals[1], Float32(0.0)) * weight, 32)
-        den = den + cute.math.exp2(sink - m)
-        num = [Float32(0.0)] * 4
-        for sp in cutlass.range_constexpr(splits):
-            w_sp = cute.arch.shuffle_sync(weight, offset=sp)
-            for e in cutlass.range_constexpr(4):
-                num[e] = num[e] + vals[2 + 4 * sp + e] * w_sp
-        for e in cutlass.range_constexpr(4):
-            gate = vals[2 + 4 * splits + e]
-            sig = Float32(1.0) / (Float32(1.0) + cute.math.exp(-gate))
-            out = bf16_round(num[e] / den)
-            index = (t * self.q_heads + hq) * HEAD_DIM + d + e
-            publish(p.o_in, index, bf16_round(out * sig), epoch)
+        inv_den = rcp_approx(den + cute.math.exp2(sink - m))
+        acc = Float32(0.0)
+        for base in cutlass.range_constexpr(0, self.splits, 4):
+            if base <= newest:
+                for i in cutlass.range_constexpr(4):
+                    w_sp = cute.arch.shuffle_sync(weight, offset=base + i)
+                    acc = acc + vals[4 + min(base + i, self.splits - 1)] * w_sp
+        sig = Float32(1.0) / (Float32(1.0) + cute.math.exp(-vals[2]))
+        y = bf16_round(acc * inv_den) * sig
+        mate = cute.arch.shuffle_sync_bfly(y, offset=1)
+        if lane % 2 == 0:
+            index = (t * self.q_heads + hq) * (HEAD_DIM // 2) + d // 2
+            publish(p.o_in, index, as_float(pack_bf16x2(y, mate)), epoch)
 
     @cute.jit
     def acquire_pos_block(self, p, split, pos, epoch, tid):
@@ -1520,18 +1647,23 @@ class InklingMultiVisitKernel(InklingVisitKernel):
         max_len = p.k_cache.shape[0] // self.kv_heads
         per_token = heads * HEAD_DIM
         total = self.tokens * per_token
-        for i in cutlass.range_constexpr(-(-total // COMPUTE_THREADS)):
+        rounds = -(-total // COMPUTE_THREADS)
+        vals = cute.make_rmem_tensor((2 * rounds,), Float32)
+        segments = []
+        for i in cutlass.range_constexpr(rounds):
+            index = cutlass.min(i * COMPUTE_THREADS + tid, total - 1)
+            t = index // per_token
+            column = t * 2 * self.kv_dim + split * per_token + index % per_token
+            segments.extend([(p.kv_new, column, 1), (p.kv_new, column + self.kv_dim, 1)])
+        fetch(segments, vals, epoch, uniform=True)
+        for i in cutlass.range_constexpr(rounds):
             index = i * COMPUTE_THREADS + tid
             t = index // per_token
-            rest = index - t * per_token
             if (index < total) & (pos + t < max_len):
-                kvh = split * heads + rest // HEAD_DIM
-                d = rest % HEAD_DIM
-                column = t * 2 * self.kv_dim + kvh * HEAD_DIM + d
-                vals = cute.make_rmem_tensor((2,), Float32)
-                fetch([(p.kv_new, column, 1), (p.kv_new, column + self.kv_dim, 1)], vals, epoch)
-                p.k_cache[kvh * max_len + pos + t, d] = BFloat16(vals[0])
-                p.v_cache[kvh * max_len + pos + t, d] = BFloat16(vals[1])
+                kvh = split * heads + index % per_token // HEAD_DIM
+                row = kvh * max_len + pos + t
+                p.k_cache[row, index % HEAD_DIM] = BFloat16(vals[2 * i])
+                p.v_cache[row, index % HEAD_DIM] = BFloat16(vals[2 * i + 1])
 
     @cute.jit
     def block_conv(self, ring, taps, col, pos, t, active, y):
@@ -1581,25 +1713,33 @@ class InklingMultiVisitKernel(InklingVisitKernel):
     # --------------------------------------------------------------------- MLP
 
     @cute.jit
-    def mlp_row_tokens(self, p, w, meta, op, a, b, union, pos, epoch, tid, warp, lane, item):
-        """The compute warps' part of MLP row ``(op, a, b)``; ``union``: the union's size once
-        this CTA fetched it (-1 before). Returns the rings' consumers and ``union``."""
+    def mlp_row_tokens(self, p, w, experts, op, a, b, union, pos, epoch, tid, warp, lane, item):
+        """The compute warps' part of MLP row ``(op, a, b)``; ``union`` is -1 until built."""
         if op == ROUTER:
-            # Router tile a of token b, on the CTA's own row of it (``router_kind``); then the
-            # other tokens' rows, which the CTA's later rows read.
+            region = "gather" if self.messages else "mlp.prologue"
+            with self.trace_region(region, payload=item):  # noqa: SIM117
+                with self.trace_region("rows.own"):
+                    self.token_rows(p, b, epoch, tid, warp, lane, self.router_kind)
             v, w = self.gemv(p, w, p.xs, [b] * MMA_N, 0, self.hidden_k_tiles, warp, lane, tid)
             if tid % MMA_N == 0:
                 publish(p.logits, b * self.experts + a * ROWS + tid // MMA_N, v, epoch)
-            self.copy_rows(p, epoch, tid, self.router_kind)
+            if cutlass.const_expr(not self.messages):
+                if a == 0:
+                    self.publish_rows(p, b, epoch, tid, warp, lane, self.router_kind)
         elif op == REDUCE:
+            experts = self.drain_down(p, experts, epoch, warp, lane)
             self.reduce_tokens(p, a, pos, epoch, tid, lane)
         else:
             if union < 0:
                 with self.trace_region("union", payload=item):
                     union = self.build_union(p, epoch, tid, warp, lane)
-            if b < union:
-                w, meta = self.expert_row(p, w, meta, op, a, b, epoch, tid, warp, lane)
-        return w, meta, union
+            if self.handles_expert_row(op, b, union):
+                w, experts = self.expert_row(p, w, experts, op, a, b, epoch, tid, warp, lane)
+        return w, experts, union
+
+    def drain_down(self, p, experts, epoch, warp, lane):
+        # Warp MMA publishes each DOWN tile inline; tcgen05 can have an epilogue in flight.
+        return experts
 
     @cute.jit
     def read_union(self, p, slot_experts, lane):
@@ -1611,9 +1751,9 @@ class InklingMultiVisitKernel(InklingVisitKernel):
         return Int32(p.uni[0])
 
     @cute.jit
-    def slot_expert(self, slot_experts, slot):
-        """Slot ``slot``'s expert from ``read_union``'s registers (every lane must call it)."""
-        lanes = [cute.arch.shuffle_sync(slot_experts[i], offset=slot % 32)
+    def slot_value(self, values, slot):
+        """Broadcast slot's value from registers striped across the warp (all lanes call)."""
+        lanes = [cute.arch.shuffle_sync(values[i], offset=slot % 32)
                  for i in range(self.slot_words // 32)]  # fmt: skip
         return pick(lanes, slot // 32)
 
@@ -1650,8 +1790,7 @@ class InklingMultiVisitKernel(InklingVisitKernel):
                 index = cutlass.select_(better, Int32(i), index)
             top = cute.arch.warp_redux_sync(best, "max")
             holders = cute.arch.vote_ballot_sync(best == top)
-            winner = cute.arch.popc((holders & -holders) - 1)  # the lowest lane holding it
-            mine = lane == winner
+            mine = (best == top) & ((holders & cute.arch.lanemask_lt()) == 0)
             for i in cutlass.range_constexpr(n):
                 hit = mine & (index == i)
                 taken = taken | (Int32(hit) << i)
@@ -1660,13 +1799,13 @@ class InklingMultiVisitKernel(InklingVisitKernel):
 
     @cute.jit
     def build_union(self, p, epoch, tid, warp, lane):
-        """Every CTA, before its first expert row: warp t routes token t (``route``: its
-        weights into ROUTE row t, which the GATEUP rows read); then thread e counts expert e's tokens, the slots
-        number the chosen experts in ascending order (a ballot scan), and the CTA builds the
-        union in UNI (size, slot experts, counts, entries ``t * top_k + rank`` in token
-        order; zeros elsewhere), hands it to the load warp (``union_built``) and returns its
-        size. CTA 0 also publishes it (``InklingVisitMegakernel.union_size``). Every CTA
-        computes the same union from the same logits."""
+        """Route token t in warp t, then build the same sorted expert union in every CTA.
+
+        For ``n = experts // 32``, lane l holds n adjacent experts' bits. Warp j writes the
+        slot for expert ``n*l + j``. Its rank counts the bits in all lower lanes and the lower
+        bits of this lane; neither count needs another warp. Slot entries are ``t*top_k + rank``
+        in token order. CTA 0 also publishes the union for diagnostics.
+        """
         nt, k = self.tokens, self.top_k
         uni = p.uni
         words = self.union_words
@@ -1677,28 +1816,25 @@ class InklingMultiVisitKernel(InklingVisitKernel):
         if warp < nt:
             self.route(p, lane, epoch, warp)
         self.csync.sync()
-        # Thread e < experts: expert e's word of each token (``chosen_words``).
+        # Each lane has its n consecutive experts; warp j writes expert n*lane+j.
         n = self.experts // 32
-        bit = tid % n
+        bit = warp
         picks = self.chosen_words(p)
-        mine = [picks[t * 32 + cutlass.min(tid // n, Int32(31))] for t in range(nt)]
+        mine = [picks[t * 32 + lane] for t in range(nt)]
+        live = Int32(0)
         count = Int32(0)
         for t in cutlass.range_constexpr(nt):
+            live = live | mine[t]
             count = count + ((mine[t] >> bit) & 1)
-        chosen = (count > 0) & (tid < self.experts)
-        ballot = cute.arch.vote_ballot_sync(chosen)
-        below = cute.arch.popc(ballot & cute.arch.lanemask_lt())
-        if lane == 0:
-            p.red[0, warp, 0] = Float32(cute.arch.popc(ballot))
-        self.csync.sync()
-        slot = below
+        live = live & ((1 << n) - 1)  # discard the packed per-token rank above bit 7
+        slot = cute.arch.popc(live & ((Int32(1) << bit) - 1))
         size = Int32(0)
-        for i in cutlass.range_constexpr(COMPUTE_WARPS):
-            chosen_i = Int32(p.red[0, i, 0])  # warp i's chosen experts
-            slot = slot + cutlass.select_(i < warp, chosen_i, Int32(0))
-            size = size + chosen_i
-        if chosen:
-            uni[UNION_EXPERTS + slot] = Float32(tid)
+        for i in cutlass.range_constexpr(n):
+            ballot = cute.arch.vote_ballot_sync(((live >> i) & 1) != 0)
+            size = size + cute.arch.popc(ballot)
+            slot = slot + cute.arch.popc(ballot & cute.arch.lanemask_lt())
+        if (warp < n) & (count > 0):
+            uni[UNION_EXPERTS + slot] = Float32(n * lane + bit)
             uni[UNION_EXPERTS + self.slot_words + slot] = Float32(count)
             entries = UNION_EXPERTS + 2 * self.slot_words + slot * self.entry_stride
             i = Int32(0)
@@ -1709,7 +1845,9 @@ class InklingMultiVisitKernel(InklingVisitKernel):
                     i = i + 1
         if tid == 0:
             uni[0] = Float32(size)
-        self.csync.sync()
+        # Routing can overlap publication of native W13 inputs. Its final handoff
+        # orders both the union and the staged inputs before the MMA warp reads them.
+        self.copy_rows(p, epoch, tid, self.router_kind)
         self.union_built.arrive()
         if cute.arch.block_idx()[0] == 0:
             for i in cutlass.range_constexpr(-(-words // COMPUTE_THREADS)):
@@ -1857,78 +1995,124 @@ class InklingMultiVisitKernel(InklingVisitKernel):
         nt = self.tokens
         tid = warp * 32 + lane
         per = self.hidden // TILE_K // GATE_SPLITS
-        rows = self.rows_of(self.gate_input(a // GATE_TILES) * nt)
-        v, w = self.gemv(p, w, p.xs, rows, split * per * TILE_K, per, warp, lane, tid)
+        is_m = split >= GATE_SPLITS
+        col_split = cutlass.select_(is_m, split - GATE_SPLITS, split)
+        xrow0 = cutlass.select_(is_m, Int32(0), self.gate_input(a // GATE_TILES) * nt)
+        rows = self.rows_of(xrow0)
+        v, w = self.gemv(p, w, p.xs, rows, col_split * per * TILE_K, per, warp, lane, tid)
         row, t = tid // MMA_N, tid % MMA_N
         if t < nt:
             index = (split * GATES * GATE_TILES + a) * ROWS + row
-            publish(p.gate.h_part, t * GATE_SPLITS * GATES * GATE_RANK + index, v, epoch)
+            publish(p.gate.h_part, t * (2 * GATE_SPLITS) * GATES * GATE_RANK + index, v, epoch)
         return w
 
     @cute.jit
     def gatemix(self, p, w, tile, s, epoch, warp, lane):
-        """``common``'s GATEMIX for every token: the tokens' h (bf16 sums of the MSGDOWN
-        partials and the message half) go to ATT once, then each stage's F and G rows serve
-        every token."""
+        """``common``'s GATEMIX for every token on tensor cores (``multi_gemv.mma_unit``): one
+        16 KB ``WS`` stage holds four swizzled ``(32, 64)`` bf16 boxes — F and G for 64 rows
+        (two 32-row halves). Each of the 8 compute warps takes one 16 x 64 sub-tile of F or G
+        and runs 4 ``m16n8k16`` MMAs against the bf16 ``h`` in ATT (summed from the x-half and
+        folded m-half MSGDOWN splits, padded by ``X_PAD`` for bank-conflict-free loads);
+        partner F/G warps exchange half their outputs through ATT so every thread finishes 2
+        ``(row, token)`` elements with ``fast_tanh`` and publishes."""
         nt = self.tokens
         g = p.gate
-        j = lane % 8
-        row = ROWS_PER_WARP * warp + lane // 8
         tid = warp * 32 + lane
-        hsm = cute.make_tensor(p.att.iterator, cute.make_layout((nt * GATE_RANK,)))
-        xm = cute.make_rmem_tensor((MIX_STAGES, nt, 2), Float32)
-        for stage in cutlass.range_constexpr(MIX_STAGES):
-            i = (tile * MIX_STAGES + stage) * ROWS + row
-            for t in cutlass.range_constexpr(nt):
-                xm[stage, t, 0] = self.stream_value(p, s, i, token=t)
-                xm[stage, t, 1] = g.messages[s, t * self.hidden + i]
+        half = warp // 4
+        is_g = (warp // 2) % 2
+        sub = warp % 2
+        box_idx = 2 * half + is_g
+        slot = 2 * half + sub
+        g_lane = lane // 4
+        c = lane % 4
+        r0 = 16 * sub + g_lane
+        r1 = r0 + 8
+        i0 = tile * (MIX_STAGES * ROWS) + 32 * half
+        my_row = i0 + cutlass.select_(is_g == 0, r0, r1)
+        # Preload this thread's 2 (x, m) pairs from L2-hot xraw/msg_raw while waiting on h_part.
+        x_slot = cutlass.select_(s == MLP_GATE, Int32(self.queries), self.gate_input(s))
+        xraw = cute.recast_tensor(p.xraw, Float32)
+        msg_raw = cute.recast_tensor(p.msg_raw, Float32)
+        x_reg = cute.make_rmem_tensor((2,), Float32)
+        m_reg = cute.make_rmem_tensor((2,), Float32)
+        for k in cutlass.range_constexpr(2):
+            t = 2 * c + k
+            if t < nt:
+                x_reg[k] = cute.arch.load(
+                    xraw.iterator + (x_slot * nt + t) * self.hidden + my_row,
+                    Float32,
+                    sem="relaxed",
+                    scope="gpu",
+                )
+                m_reg[k] = cute.arch.load(
+                    msg_raw.iterator + (s * nt + t) * self.hidden + my_row,
+                    Float32,
+                    sem="relaxed",
+                    scope="gpu",
+                )
         per = -(-nt * GATE_RANK // COMPUTE_THREADS)
+        splits = 2 * GATE_SPLITS
         stride = GATES * GATE_RANK
-        hv = cute.make_rmem_tensor((per * GATE_SPLITS,), Float32)
+        hv = cute.make_rmem_tensor((per * splits,), Float32)
         segments, cells = [], []
         for v in cutlass.range_constexpr(per):
-            # Threads past the entries refetch the last one.
             index = cutlass.min(v * COMPUTE_THREADS + tid, nt * GATE_RANK - 1)
             t = index // GATE_RANK
-            c = index - t * GATE_RANK
-            cells.append((index, t, c))
-            base = t * GATE_SPLITS * stride + s * GATE_RANK + c
-            segments += [(g.h_part, base + k * stride, 1) for k in range(GATE_SPLITS)]
+            col = index - t * GATE_RANK
+            cells.append((t, col))
+            base = t * splits * stride + s * GATE_RANK + col
+            segments += [(g.h_part, base + k * stride, 1) for k in range(splits)]
         fetch(segments, hv, epoch, uniform=True)
-        self.csync.sync()  # ATT's last readers (a GEMV's ``finish``) are done
+        # ATT[0..287]: bf16 h (nt x 64, stride 72); ATT[288..799]: F/G partner swap (512 floats).
+        h_stride = GATE_RANK + X_PAD
+        hsm = cute.make_tensor(
+            cute.recast_ptr(p.att.iterator, dtype=BFloat16),
+            cute.make_layout((nt, GATE_RANK), stride=(h_stride, 1)),
+        )
+        swap = cute.make_tensor(
+            p.att.iterator + MMA_N * h_stride // 2,
+            cute.make_layout((2, 4, 2, 32), stride=(256, 64, 32, 1)),
+        )
+        self.csync.sync()  # ATT's last readers (a GEMV's ``finish`` or prior gatemix) are done
         for v in cutlass.range_constexpr(per):
             if v * COMPUTE_THREADS + tid < nt * GATE_RANK:
-                index, t, c = cells[v]
-                acc = hv[GATE_SPLITS * v]
+                t, col = cells[v]
+                x_acc = hv[splits * v]
                 for k in cutlass.range_constexpr(1, GATE_SPLITS):
-                    acc = acc + hv[GATE_SPLITS * v + k]
-                hsm[index] = bf16_round(acc + g.mhalf[(s * GATE_RANK + c) * nt + t])
+                    x_acc = x_acc + hv[splits * v + k]
+                m_acc = hv[splits * v + GATE_SPLITS]
+                for k in cutlass.range_constexpr(1, GATE_SPLITS):
+                    m_acc = m_acc + hv[splits * v + GATE_SPLITS + k]
+                hsm[t, col] = BFloat16(x_acc + m_acc)
         self.csync.sync()
-        for stage in cutlass.range_constexpr(MIX_STAGES):
-            i = (tile * MIX_STAGES + stage) * ROWS + row
-            forget, gain = [], []
-            with w.consume() as h:
-                rows = cute.recast_tensor(h.view("W"), Float32)  # (ROWS, 2 * GATE_RANK)
-                fr = [rows[row, 8 * j + e] for e in range(8)]
-                gr = [rows[row, GATE_RANK + 8 * j + e] for e in range(8)]
-                for t in cutlass.range_constexpr(nt):
-                    f = Float32(0.0)
-                    gn = Float32(0.0)
-                    for e in cutlass.range_constexpr(8):
-                        hval = hsm[t * GATE_RANK + 8 * j + e]
-                        f = f + fr[e] * hval
-                        gn = gn + gr[e] * hval
-                    forget.append(f)
-                    gain.append(gn)
-            for t in cutlass.range_constexpr(nt):
-                f = group_sum(forget[t], 8)
-                gn = group_sum(gain[t], 8)
-                if j == 0:
-                    x, m = xm[stage, t, 0], xm[stage, t, 1]
-                    out = (Float32(1.0) - cute.math.tanh(f)) * x + cute.math.tanh(gn) * m
-                    publish(g.gated, (t * GATES + s) * self.hidden + i, out, epoch)
-        # The next item rewrites ATT.
+        h_tok = cutlass.min(g_lane, Int32(nt - 1))
+        acc = [Float32(0.0)] * 4
+        with w.consume() as h:
+            boxes = h.view("WS")  # (ROWS, BOX, 4): [F0, G0, F1, G1]
+            for u in cutlass.range_constexpr(2):
+                unit = 2 * c + u
+                a0 = load_words16(boxes[r0, None, box_idx], unit * 8)
+                a1 = load_words16(boxes[r1, None, box_idx], unit * 8)
+                b = load_words16(hsm[h_tok, None], unit * 8)
+                acc = mma_unit(acc, a0, a1, b)
+        if is_g == 0:
+            swap[0, slot, 0, lane] = acc[2]
+            swap[0, slot, 1, lane] = acc[3]
+        else:
+            swap[1, slot, 0, lane] = acc[0]
+            swap[1, slot, 1, lane] = acc[1]
         self.csync.sync()
+        for k in cutlass.range_constexpr(2):
+            t = 2 * c + k
+            if t < nt:
+                f = acc[k]
+                gn = acc[2 + k]
+                if is_g == 0:
+                    gn = swap[1, slot, k, lane]
+                else:
+                    f = swap[0, slot, k, lane]
+                out = (Float32(1.0) - fast_tanh(f)) * x_reg[k] + fast_tanh(gn) * m_reg[k]
+                publish(g.gated, (t * GATES + s) * self.hidden + my_row, out, epoch)
         return w
 
 

@@ -82,7 +82,7 @@ def check_draft_sizes(hidden: int):
         raise ValueError(f"hidden size must be a multiple of {TILE_K}")
 
 
-def compile_draft(op, *fakes):
+def compile_draft(op, gpu_arch: str, *fakes):
     """``compile_tvm_ffi`` of a draft launch: the fake tensor arguments ``fakes``, then the trace
     buffer, tagged scratch, state, table, workspace and CTA bound every launch takes last."""
     return compile_tvm_ffi(
@@ -94,6 +94,7 @@ def compile_draft(op, *fakes):
         make_fake_compact_tensor(Int32, (cute.sym_int(), WORDS)),
         make_fake_compact_tensor(Int32, (cute.sym_int(),)),
         Int32(1),
+        gpu_arch=gpu_arch,
         name=op.get_name(),
     )
 
