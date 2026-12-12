@@ -1,0 +1,5 @@
+# Commits that only reformat code. GitHub's blame view skips them; locally, run
+#   git config blame.ignoreRevsFile .git-blame-ignore-revs
+
+# [lint] Raise line length to 120 and reformat (#1098)
+f3f37591b05de4de1f5e351fde27ef250877cc47
