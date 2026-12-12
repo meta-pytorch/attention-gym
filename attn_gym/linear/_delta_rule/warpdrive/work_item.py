@@ -63,12 +63,10 @@ class SummaryRows(WorkMap):
     end: int
     words = 6
 
-    def count64(self, space):
-        table, _ = space
+    def count64(self, table):
         return Int64(table.shape[0])
 
-    def decode(self, index, space, state):
-        table, _ = space
+    def decode(self, index, table, state):
         fields = (BATCH, HEAD, self.begin, self.end, BATCH_START, BATCH_END)
         return True, tuple(table[index, field] for field in fields), state
 
