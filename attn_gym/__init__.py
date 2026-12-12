@@ -1,4 +1,5 @@
 import attn_gym.linear
+import attn_gym.lowp
 import attn_gym.masks
 import attn_gym.mla
 import attn_gym.mods
@@ -18,6 +19,7 @@ __all__ = [
     "cuda_kernel_profiler",
     "get_flash_block_size",
     "linear",
+    "lowp",
     "masks",
     "mla",
     "mods",
