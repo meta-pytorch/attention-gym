@@ -38,11 +38,13 @@ Each rule encodes a correction from the repository history; the cited PRs hold t
   (shape, dtype, and strides; #626, #627), an `autograd.Function` outside the raw ops, `opcheck`
   with dense-permuted inputs, and `torch.compile(fullgraph=True)` through the public function.
 - **Share before copying:** `_delta_rule` (paged state, decode output and inference-only checks),
-  `_delta_rule/warpdrive` (work tables, ragged TMA, the piece chain, state checkpoints, UMMA and
-  TMEM helpers, and the GDN kernel roles), `attn_gym/_backends` (`TritonTuner`/`run_tunable`),
-  `attn_gym/warpdrive` (`jit_cache`), and `attn_gym/testing` helpers. A variant whose recurrence
-  is a special case of one already served (Mamba2 is GDN without the delta correction) subclasses
-  or parameterizes those kernels instead of copying them. Optional backends load lazily.
+  `_delta_rule/warpdrive` (work tables, the piece chain, state checkpoints, UMMA and TMEM
+  helpers, and the GDN kernel roles), `attn_gym/_backends` (`TritonTuner`/`run_tunable`),
+  `attn_gym/warpdrive` (`jit_cache`; `primitives/` for TMA boxes and ragged TMA), and
+  `attn_gym/testing` helpers.
+  A variant whose recurrence is a special case of one already served (Mamba2 is GDN without the
+  delta correction) subclasses or parameterizes those kernels instead of copying them.
+  Optional backends load lazily.
 
 ## Landing order
 

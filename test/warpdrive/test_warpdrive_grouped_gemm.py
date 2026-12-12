@@ -130,6 +130,39 @@ def test_grouped_gemm_cta_pair(requires_blackwell, schedule):
     _check([1000, 24, 0, 129, 128, 1, 256, 300, 5], 520, 136, schedule=schedule, cluster=CtaPair())
 
 
+@pytest.mark.parametrize("cluster", [None, CtaPair()], ids=["cta", "pair"])
+def test_grouped_gemm_checked_groups_inside_the_first_store_box(requires_blackwell, cluster):
+    """Groups ending before row 128 store through per-item descriptor slots, and a pair's peer
+    can hold no rows of a group: the checked build keeps every slot and selector index in
+    bounds, with fewer than 128 rows in all (a select extent of 1) and with more. Rows after a
+    last group ending early stay unwritten, so its store clips at the group's end, not at the
+    tensor's. The output view starts at the output, so no bounds check is opted out."""
+    for sizes, rows_after in (([5, 5], 0), ([10], 16), ([1, 0, 126, 1, 200], 0)):
+        _check(sizes, 264, 72, rows_after, cluster=cluster, checked=True)
+    # The instance grouped_gemm launched: it builds with schedule=None explicitly.
+    op = GroupedGemm.get_or_build(schedule=None, cluster=cluster, checked=True)
+    assert "domain_offset @" not in op.describe()
+
+
+def test_grouped_gemm_slots_keyed_by_n_tile(requires_blackwell, monkeypatch):
+    """Each n-tile of a group ending before row 128 writes its own descriptor slot, so CTAs
+    storing the group's n-tiles never share one; no other slot is written."""
+    made, real = [], gg.output_tma_slots
+
+    def prefilled(*args):
+        made.append(real(*args).fill_(-1))
+        return made[-1]
+
+    monkeypatch.setattr(gg, "output_tma_slots", prefilled)
+    _check([5, 5], 264, 72)
+    (slots,) = made
+    written = (slots.view(11, -1, slots.shape[1]) != -1).any(-1).cpu()
+    assert written.shape[1] > 1, "one n-tile cannot tell the keys apart"
+    expected = torch.zeros_like(written)
+    expected[[5, 10]] = True
+    torch.testing.assert_close(written, expected)
+
+
 CONFIGS = [
     {"tile_n": 128},
     {"tile_n": 224, "epi_tile_n": 16, "c_stages": 3},

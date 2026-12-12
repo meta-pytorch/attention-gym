@@ -63,6 +63,7 @@ from attn_gym.warpdrive.cache import (
     jit_cache,
     make_fake_strided_tensor,
 )
+from attn_gym.warpdrive.primitives.tma_tiles import tma_partition_tiles
 
 from .cute_kernel_base import IndexerScoreKernelBase
 
@@ -287,13 +288,7 @@ class PagedWarpdriveScore(IndexerScoreKernelBase):
         lane = cute.arch.lane_idx()
         tiles_per_batch = 32 // self.pages_per_tile
         mma_zero = params.tiled_mma.get_slice(0)
-        tKsK, tKgK = cpasync.tma_partition(
-            params.tma_k,
-            0,
-            cute.make_layout(1),
-            cute.group_modes(params.sK_pages, 0, 2),
-            cute.group_modes(params.k, 0, 2),
-        )
+        tKsK, tKgK = tma_partition_tiles(params.tma_k, params.sK_pages, params.k, 2)
         k = k.views(K=StageView(tKsK, axis=2))
         while work.valid:
             share = self.row_work(params, work.item, lane)
@@ -302,13 +297,7 @@ class PagedWarpdriveScore(IndexerScoreKernelBase):
                 gQ = cute.local_tile(
                     params.q[None, None, share.row], self.mma_tile, (0, 0, 0), proj=(None, 1, 1)
                 )
-                tQsQ, tQgQ = cpasync.tma_partition(
-                    params.tma_q,
-                    0,
-                    cute.make_layout(1),
-                    cute.group_modes(params.sQ, 0, 3),
-                    cute.group_modes(mma_zero.partition_B(gQ), 0, 3),
-                )
+                tQsQ, tQgQ = tma_partition_tiles(params.tma_q, params.sQ, mma_zero.partition_B(gQ))
                 q = q.views(Q=StageView(tQsQ, axis=1))
                 with q.produce() as h:
                     cute.copy(params.tma_q, tQgQ, h.view("Q"), tma_bar_ptr=h.barrier)

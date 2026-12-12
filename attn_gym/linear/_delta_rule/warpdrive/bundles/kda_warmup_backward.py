@@ -37,13 +37,14 @@ from cutlass import cute
 
 from attn_gym._backends.cute.utils import requires_int64_abi
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache
+from attn_gym.warpdrive.primitives.ragged_tma import make_fake_tma_slots
 
 from .. import kda_bprop, kda_recompute, work_tables
 from ..common import KDA_B_T as B_T
 from ..common import TORCH_NAMES
 from ..contract import floating_tensor_dtype, get_dtype, offsets_dtype, op_dtype_name
 from ..kda_common import OperandDtypes, operand_dtypes
-from .tvm_ffi import make_dynamic_signature_tensor, tma_slots_signature, work_items_signature
+from .tvm_ffi import make_dynamic_signature_tensor, work_items_signature
 
 
 @cute.jit
@@ -247,7 +248,7 @@ def _compile_warmup_backward(
         work_items_signature(table_extent()) if split else None,
         tensor(cutlass.Float32, 2, assumed_align=4) if split else None,  # chunk_scratch
         *(counter() for _ in range(3)),  # all, recompute, bwd schedulers
-        tma_slots_signature(table_extent()),
+        make_fake_tma_slots(table_extent()),
         name=name,
         opt_level=2,
     )

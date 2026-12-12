@@ -40,7 +40,6 @@ from .ptx import (
     tmem_ld,
     tmem_st,
 )
-from .ragged import RaggedTma, ragged_load
 from .umma import (
     SWIZZLE_32B,
     MmaDesc,
@@ -57,30 +56,6 @@ def uncut_work(cu_seqlens: torch.Tensor, heads: int, tiles_per_head: int = 1):
     """Standalone KDA's longest-first table, count and zeroed scheduler."""
     items, count = uncut_work_items(cu_seqlens, heads, tiles_per_head, b_t=B_T, dstate_dst=True)
     return items, count, torch.zeros(1, dtype=torch.int32, device=cu_seqlens.device)
-
-
-@cute.jit
-def load_rows(
-    load: RaggedTma,
-    dtype: cutlass.Constexpr,
-    addr,
-    layout,
-    rows,
-    head,
-    col_box,
-    cols: cutlass.Constexpr[int],
-    bar,
-    desc,
-):
-    """TMA column box ``col_box`` (``cols`` wide) of the tokens ``rows = (token, valid)`` of head
-    ``head`` into the 16-row box of ``layout`` at SMEM byte address ``addr``; rows past
-    ``valid`` load as zeros, as from upstream's per-sequence descriptors. ``desc``: the item's
-    ``ragged.sequence_descriptors`` entry for ``load``."""
-    dst = cute.make_tensor(
-        cute.make_ptr(dtype, addr, cute.AddressSpace.smem, assumed_align=1024), layout
-    )
-    token, valid = rows
-    ragged_load(load, dst, token, valid, head, col_box, bar, B_T, cols, desc)
 
 
 @cute.jit

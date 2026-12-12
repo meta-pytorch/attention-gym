@@ -33,7 +33,7 @@ every role walks the CTA's items in the ticket order upstream uses: the first it
 read when they finish the item. Warpdrive's broadcast schedules would need a thirteenth warp,
 which the 224/256/24 register split cannot fund.
 
-Q/K/V loads zero-fill rows past a sequence end (``ragged.RaggedTma``), as upstream's
+Q/K/V loads zero-fill rows past a sequence end (``ragged_tma.RaggedTma``), as upstream's
 per-sequence descriptors do, so no sequence reads another's tokens; ragged TMA store views clip
 O at each sequence end.
 
@@ -104,6 +104,22 @@ from attn_gym.warpdrive import (
 )
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_strided_tensor
 from attn_gym.warpdrive.compat import SmemAllocator
+from attn_gym.warpdrive.primitives.ragged_tma import (
+    RaggedTma,
+    make_fake_tma_slots,
+    new_tma_slots,
+    ragged_load,
+    ragged_load_boxes,
+    ragged_store_boxes,
+    segment_descriptors,
+    tma_slot_rows,
+)
+from attn_gym.warpdrive.primitives.tma_tiles import (
+    smem_box,
+    stage_boxes,
+    swizzled_box,
+    tma_load_boxes,
+)
 from attn_gym.warpdrive.thread_sync import tcgen05_after_thread_sync, tcgen05_before_thread_sync
 
 from . import umma
@@ -111,6 +127,7 @@ from .blockwise_inverse import (
     blockwise_8x8_to_16x16,
     blockwise_16x16_to_32x32,
     blockwise_32x32_to_64x64,
+    flat_smem_tile,
     invert_diagonal_8x8,
 )
 from .common import (
@@ -142,22 +159,9 @@ from .ptx import (
     tmem_ld,
     tmem_st,
 )
-from .ragged import (
-    RaggedTma,
-    fake_tma_slots,
-    flat_smem_tile,
-    make_ragged_tmas,
-    new_tma_slots,
-    ragged_load,
-    ragged_store,
-    sequence_descriptors,
-    smem_box,
-    swizzled_box,
-    tma_box_load,
-    tma_slot_rows,
-)
+from .ragged import make_ragged_tmas
 from .state_checkpoints import CheckpointTensors, checkpoint_row, store_checkpoint
-from .work_item import WorkItem
+from .work_item import WorkItem, chunk_rows
 
 BOX_ELEMS = B_T * BOX  # one 64-row x 128-byte swizzled TMA box of 16-bit values
 TILE_BYTES = B_T * B_T * 2
@@ -349,15 +353,6 @@ class GdnPrefill(WarpSpecialized):
             tile = th.data[0]
         return tile, ticket
 
-    @cute.jit
-    def _load_rows(
-        self, params: PrefillParams, load, token, valid, head, col, smem_addr, bar, desc
-    ):
-        """TMA the 64 x 64 box of rows ``[token, token + 64)``, column block ``col``; rows at or
-        past token ``token + valid`` load as zeros, as from upstream's per-sequence descriptors."""
-        stile = smem_box(self.io_dtype, smem_addr, params.box_layout)
-        ragged_load(load, stile, token, valid, head, col, bar, B_T, 64, desc)
-
     # ---- load warp ---------------------------------------------------------------------
 
     @cute.jit
@@ -373,14 +368,12 @@ class GdnPrefill(WarpSpecialized):
             head_v = item.head // params.v_ratio
             if item.write_end > item.compute_start:
                 loads = (params.k_load, params.q_load, params.v_load)
-                k_desc, q_desc, v_desc = sequence_descriptors(
-                    loads, item.batch_end, item.head, B_T
-                )
+                k_desc, q_desc, v_desc = segment_descriptors(loads, item.batch_end, item.head)
                 kq = self.load_kq(
                     params,
                     kq,
-                    item.batch_start + item.compute_start * B_T,
-                    item.batch_end,
+                    item,
+                    item.compute_start,
                     head_q,
                     head_k,
                     0,
@@ -391,8 +384,8 @@ class GdnPrefill(WarpSpecialized):
                     kq = self.load_kq(
                         params,
                         kq,
-                        item.batch_start + chunk * B_T,
-                        item.batch_end,
+                        item,
+                        chunk,
                         head_q,
                         head_k,
                         member,
@@ -402,9 +395,7 @@ class GdnPrefill(WarpSpecialized):
                         params,
                         v,
                         tinv,
-                        item.batch,
-                        item.batch_start,
-                        item.batch_end,
+                        item,
                         chunk - 1,
                         head_o,
                         head_v,
@@ -415,9 +406,7 @@ class GdnPrefill(WarpSpecialized):
                     params,
                     v,
                     tinv,
-                    item.batch,
-                    item.batch_start,
-                    item.batch_end,
+                    item,
                     item.write_end - 1,
                     head_o,
                     head_v,
@@ -432,29 +421,29 @@ class GdnPrefill(WarpSpecialized):
         self,
         params: PrefillParams,
         kq,
-        token,
-        batch_end,
+        item: WorkItem,
+        chunk,
         head_q,
         head_k,
         member,
         descs,
     ):
-        """K and Q of the chunk at ``token`` into one stage: ``[K; Q]`` per 64-column subtile for
-        ``member`` 0, ``[Q; K]`` for 1 (the cg0 GEMM reads ``K`` rows at the member's block).
-        Rows past ``batch_end`` load as zeros; ``descs``: the item's K and Q descriptors."""
-        valid = cutlass.min(B_T, batch_end - token)
+        """K and Q of one chunk into one stage: ``[K; Q]`` per 64-column subtile for ``member``
+        0, ``[Q; K]`` for 1 (the cg0 GEMM reads ``K`` rows at the member's block).
+        Rows past the sequence end load as zeros; ``descs``: the item's K and Q descriptors."""
+        token, valid = item.chunk_rows(chunk, B_T)
         k_desc, q_desc = descs
         with kq.produce() as h:
             stage = params.sKQ.iterator.toint() + h.index * (2 * B_T * self.d_k * 2)
-            for kb in cutlass.range_constexpr(self.d_k // 64):
-                k_addr = stage + (kb * 2 + member) * (BOX_ELEMS * 2)
-                q_addr = stage + (kb * 2 + 1 - member) * (BOX_ELEMS * 2)
-                self._load_rows(
-                    params, params.k_load, token, valid, head_k, kb, k_addr, h.barrier, k_desc
-                )
-                self._load_rows(
-                    params, params.q_load, token, valid, head_q, kb, q_addr, h.barrier, q_desc
-                )
+            for kb in cutlass.range_constexpr(self.d_k // BOX):
+                k_addr = stage + (2 * kb + member) * (BOX_ELEMS * 2)
+                q_addr = stage + (2 * kb + 1 - member) * (BOX_ELEMS * 2)
+                for load, head, addr, desc in (
+                    (params.k_load, head_k, k_addr, k_desc),
+                    (params.q_load, head_q, q_addr, q_desc),
+                ):
+                    dst = smem_box(self.io_dtype, addr, params.box_layout)
+                    ragged_load(load, dst, (token, valid), (kb, head), h.barrier, desc)
         return kq
 
     @cute.jit
@@ -463,9 +452,7 @@ class GdnPrefill(WarpSpecialized):
         params: PrefillParams,
         v,
         tinv,
-        batch_idx,
-        batch_start,
-        batch_end,
+        item: WorkItem,
         chunk,
         head_o,
         head_v,
@@ -473,38 +460,21 @@ class GdnPrefill(WarpSpecialized):
         desc,
     ):
         """V (and, from GMEM, the chunk-inverse tile) of ``chunk``: one chunk behind K/Q. Rows
-        past ``batch_end`` load as zeros."""
-        token = batch_start + chunk * B_T
-        valid = cutlass.min(B_T, batch_end - token)
+        past the sequence end load as zeros."""
+        rows = item.chunk_rows(chunk, B_T)
         with v.produce() as h:
             h.access(write=True, by="tma")
-            stage = params.sV.iterator.toint() + h.index * (B_T * self.d_v * 2)
-            for box in cutlass.range_constexpr(self.d_v // 64):
-                self._load_rows(
-                    params,
-                    params.v_load,
-                    token,
-                    valid,
-                    head_v,
-                    v_offset // 64 + box,
-                    stage + box * (BOX_ELEMS * 2),
-                    h.barrier,
-                    desc,
-                )
+            boxes = stage_boxes(params.sV, h.index, params.box_layout)
+            ragged_load_boxes(
+                params.v_load, boxes, rows, (head_v,), h.barrier, desc, v_offset // BOX
+            )
         if cutlass.const_expr(self.tinv_source == "gmem"):
-            # gdn_tinv's row of (piece) batch_idx's chunk: batch_start // 64 + batch_idx + chunk.
-            row = chunk_row(batch_start, batch_idx, chunk, B_T)
+            row = chunk_row(item.batch_start, item.batch, chunk, B_T)
             with tinv.produce() as h:
                 h.access(write=True, by="tma")
-                tma_box_load(
-                    params.tma_tinv,
-                    cute.local_tile(params.mTinv[None, None, head_o, row], (B_T, B_T), (0, 0)),
-                    smem_box(
-                        self.io_dtype,
-                        params.sTinv.iterator.toint() + h.index * TILE_BYTES,
-                        params.box_layout,
-                    ),
-                    h.barrier,
+                boxes = stage_boxes(params.sTinv, h.index, params.box_layout)
+                tma_load_boxes(
+                    params.tma_tinv, params.mTinv[None, None, head_o, row], boxes, h.barrier
                 )
         return v, tinv
 
@@ -1328,24 +1298,19 @@ class GdnPrefill(WarpSpecialized):
         """TMA-store the staged O chunks of one item from ``write_start`` on."""
         head_o, v_offset = self.head(item.head)
         moves_rows = item.write_end > item.compute_start
-        (desc,) = sequence_descriptors(
-            (params.o_store,), item.batch_end, item.head, B_T, moves_rows
-        )
+        (desc,) = segment_descriptors((params.o_store,), item.batch_end, item.head, moves_rows)
         for chunk in cutlass.range(item.compute_start, item.write_end, unroll=1):
             with o.consume():
                 if chunk >= item.write_start:  # warm-up chunks stage O but store nothing
-                    tok0 = item.batch_start + chunk * B_T
-                    valid = cutlass.min(B_T, item.batch_end - tok0)
-                    for box in cutlass.range_constexpr(self.d_v // 64):
-                        stile = smem_box(
-                            self.io_dtype,
-                            params.sO.iterator.toint() + box * (BOX_ELEMS * 2),
-                            params.box_layout,
-                        )
-                        col = v_offset // 64 + box
-                        ragged_store(
-                            params.o_store, stile, tok0, valid, head_o, col, B_T, 64, desc
-                        )
+                    boxes = stage_boxes(params.sO, 0, params.box_layout)
+                    ragged_store_boxes(
+                        params.o_store,
+                        boxes,
+                        chunk_rows(item.batch_start, item.batch_end, chunk, B_T),
+                        (head_o,),
+                        desc,
+                        v_offset // BOX,
+                    )
                     bulk_commit_group()
                     bulk_wait_group(0, read=True)
         return o
@@ -2082,7 +2047,7 @@ def compile_gdn_prefill(op: GdnPrefill):
         make_fake_strided_tensor(i32, (rows, WORK_ITEM_FIELDS), contiguous_dim=None),
         make_fake_strided_tensor(i32, (1,)),
         make_fake_strided_tensor(i32, (2,)),
-        fake_tma_slots(),
+        make_fake_tma_slots(),
         Float32(1.0),
         Int32(1),
         name=op.get_name(),

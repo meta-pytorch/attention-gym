@@ -15,6 +15,8 @@ diagonal: 8x8 Gauss-Jordan blocks, then ``C <- -D^-1 C A^-1`` corrections 8 -> 1
 import cutlass
 from cutlass import cute
 
+from attn_gym.warpdrive.primitives.tma_tiles import smem_box
+
 from .ptx import (
     fp32_to_fp16,
     ldmatrix,
@@ -31,6 +33,11 @@ from .ptx import (
 
 # Segmented shuffle within 8-lane groups: c = ((32 - 8) << 8) | 31.
 _SEGMENT_8 = 0b1100000011111
+
+
+def flat_smem_tile(dtype, addr, edge):
+    """Flat view of a square SMEM tile for the inverse's explicitly swizzled accesses."""
+    return smem_box(dtype, addr, cute.make_layout(edge * edge))
 
 
 @cute.jit

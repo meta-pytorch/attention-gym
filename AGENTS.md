@@ -224,8 +224,10 @@ reuse, assert on `compile_fn.cache_info()` (distinct keys in `currsize`, launche
 
 `attn_gym/warpdrive/` helps write warp-specialized CuTeDSL kernels (roles, channels, work
 streams) and is the CuTeDSL authoring base of the repository: `cache/` (compile cache),
-`compat.py` (CuTeDSL version shims) and `profiler/` (intra-kernel profiler). Nothing under it
-imports the rest of `attn_gym` (`test/warpdrive/test_warpdrive_boundary.py`). Load the
+`compat.py` (CuTeDSL version shims), `primitives/` (plain CuTeDSL building blocks such as TMA
+tile copies and ragged TMA; reuse them rather than hand-rolling) and `profiler/` (intra-kernel
+profiler). Nothing under it imports the rest of `attn_gym`
+(`test/warpdrive/test_warpdrive_boundary.py`). Load the
 [`authoring-warpdrive`](.agents/skills/authoring-warpdrive/SKILL.md) skill when authoring or
 porting a kernel. Docs live under [`docs/warpdrive/`](docs/warpdrive/index.md) and must match
 the checkout being used. Fuzz report labels name cases in `test/warpdrive_fuzz/{static,mutate}.py`;
