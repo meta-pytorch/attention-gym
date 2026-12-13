@@ -151,7 +151,7 @@ class DraftHeadKernel(DraftKernel):
         if not self.global_base:
             other_bytes += base_bytes
         self.declare_engine(hidden, other_bytes, stages, reductions=0, smem_bytes=smem_bytes)
-        self.smem_plan.buffer("XR", BFloat16, align=16, overlaps="X")
+        self.smem_plan.buffer("XR", BFloat16, align=16, overlaps=self.smem_plan["X"])
         for name in ("STATE", "ARG"):
             self.smem_plan.buffer(name, Float32, align=16)
         if not self.global_base:

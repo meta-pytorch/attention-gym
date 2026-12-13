@@ -285,7 +285,7 @@ class InklingMultiVisitKernel(InklingVisitKernel):
 
     def extra_buffers(self):
         self.smem_plan.buffer("UNI", Float32, align=16)
-        self.smem_plan.buffer("OIN", BFloat16, align=16, overlaps="X")
+        self.smem_plan.buffer("OIN", BFloat16, align=16, overlaps=self.smem_plan["X"])
 
     def extra_stage_buffers(self, w) -> dict:
         """Swizzled views of the weight stages for the GEMVs' TMA boxes

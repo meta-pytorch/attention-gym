@@ -60,7 +60,7 @@ class SmemPlan:
         *,
         align: int = 16,
         stage_axis: int = -1,
-        overlaps: SmemBuffer | str | None = None,
+        overlaps: SmemBuffer | None = None,
     ) -> SmemBuffer:
         """Declare a buffer, optionally sharing another buffer's bytes.
 
@@ -75,11 +75,9 @@ class SmemPlan:
             raise ValueError(f"SMEM buffer {name}: align must be a power-of-two int, got {align!r}")
         if type(stage_axis) is not int:
             raise ValueError(f"SMEM buffer {name}: stage_axis must be an int, got {stage_axis!r}")
-        if isinstance(overlaps, str):
-            if overlaps not in self.buffers:
-                raise ProtocolError(f"SMEM buffer {name} overlaps unknown buffer {overlaps!r}")
-            overlaps = self.buffers[overlaps]
         if overlaps is not None:
+            if not isinstance(overlaps, SmemBuffer):
+                raise TypeError(f"SMEM buffer {name}: overlaps must be a SmemBuffer, got {type(overlaps).__name__}")
             if self.buffers.get(overlaps.name) is not overlaps:
                 raise ProtocolError(f"SMEM buffer {name} overlaps {overlaps.name!r}, which is not in this plan")
             if overlaps.root.align % align:
