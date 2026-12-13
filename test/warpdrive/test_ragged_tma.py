@@ -222,16 +222,21 @@ def compile_ragged_mcast(op: RaggedMulticastLoad):
     return compile_tvm_ffi(op, src, boxes, offsets, make_fake_tma_slots(), name=f"warpdrive_ragged_mcast_{op.ctas}")
 
 
+@pytest.mark.parametrize("checked", [False, True])
 @pytest.mark.parametrize("ctas", [1, 2, 4])
-def test_ragged_multicast_load(requires_blackwell, ctas):
+def test_ragged_multicast_load(requires_blackwell, ctas, checked):
     """Multicast ragged loads deliver the same clipped box to every CTA in the cluster for both
-    slot-clipped (end < EDGE) and shared-descriptor (end >= EDGE) segments."""
-    sizes = [0, 17, 40, 35, 64, 29]
+    slot-clipped (end < EDGE) and shared-descriptor (end >= EDGE, one ending exactly at EDGE)
+    segments, with the same result from the bounds-checked build. A segment ending at EDGE writes
+    no slot: the descriptors after the buffer, where its slot would fall, stay untouched."""
+    sizes = [0, 17, 40, 7, 35, 64, 29]
     offsets = torch.tensor([0, *sizes], dtype=torch.int32).cumsum(0).to(torch.int32)
     src = torch.randn(int(offsets[-1]) + 13, COLS, device="cuda", dtype=torch.bfloat16)
     boxes = torch.full((len(sizes), ctas, EDGE, COLS), SENTINEL, device="cuda", dtype=torch.bfloat16)
-    slots = new_tma_slots(tma_slot_rows(1, EDGE, ctas), src.device).fill_(-1)
-    compile_ragged_mcast(RaggedMulticastLoad(ctas))(src, boxes, offsets.cuda(), slots)
+    slot_rows = tma_slot_rows(1, EDGE, ctas)
+    guarded = new_tma_slots(slot_rows + ctas, src.device).fill_(-1)
+    slots = guarded[:slot_rows]
+    compile_ragged_mcast(RaggedMulticastLoad(ctas, checked=checked))(src, boxes, offsets.cuda(), slots)
 
     expected = torch.zeros_like(boxes)
     written = torch.zeros(EDGE, dtype=torch.bool)
@@ -243,8 +248,9 @@ def test_ragged_multicast_load(requires_blackwell, ctas):
         if end < EDGE:
             written[end] = True
     torch.testing.assert_close(boxes, expected, rtol=0, atol=0)
-    slot_rows = (slots.view(1, EDGE, ctas, DESCRIPTOR_WORDS) != -1).any(-1).cpu()
-    torch.testing.assert_close(slot_rows, written[None, :, None].expand(1, EDGE, ctas))
+    slot_written = (slots.view(1, EDGE, ctas, DESCRIPTOR_WORDS) != -1).any(-1).cpu()
+    torch.testing.assert_close(slot_written, written[None, :, None].expand(1, EDGE, ctas))
+    assert (guarded[slot_rows:] == -1).all(), "a segment ending at the edge wrote a slot"
 
 
 GROUPS = 2  # 4-D tensor: (tokens, groups, BOX_HEADS, d)

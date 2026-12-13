@@ -364,12 +364,10 @@ class GroupedGemm(WarpSpecialized):
             cta_row0 = row0 + CTA_TILE_M * rank
             end = cutlass.min(cta_row0 + CTA_TILE_M, row0 + item_rows)
             (desc,) = segment_descriptors((rt,), end, nt, moves_rows=(warp == 0) & (end > cta_row0))
-            rows = tail_rows(rt, row0, end)
-            item = cute.local_tile(rows, self.mma_tile[:2], (0, nt))
-            # epi_tile[0] is CTA_TILE_M, so the third mode is the CTA rank within the MMA tile.
-            boxes = cute.flat_divide(item, params.epi_tile)  # (box M, box N, CTA rank, subtile)
+            item = cute.local_tile(tail_rows(rt, cta_row0, end), (CTA_TILE_M, self.tile_n), (0, nt))
+            boxes = cute.flat_divide(item, params.epi_tile)  # (box M, box N, 1, subtile)
             _, gC = tma_partition_tiles(params.tma_c, params.sC, boxes, tile_rank=2)
-            dst = gC[None, rank, None]  # (TMA, SUB)
+            dst = gC[None, 0, None]  # (TMA, SUB)
             first = store_subtiles(self, store, acc.wait(), dst, first, warp, desc=desc)
             work.advance()
         if warp == 0:
