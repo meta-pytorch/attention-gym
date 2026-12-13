@@ -134,13 +134,14 @@ _META_SCRIPT = textwrap.dedent(
     beta = torch.empty(1, tokens, heads, device="meta")
     cu_seqlens = torch.empty(2, device="meta", dtype=torch.int32)
     state = torch.empty(1, heads, 128, 128, device="meta")
-    for initial_state, final in ((None, False), (state, True)):
-        output, final_state, entry_states = ops.chunk_warpdrive_packed_fwd_entry_states_op(
-            q, q, q, gate, beta, initial_state, cu_seqlens, 0.1, True, False, final, "bf16", rows
+    for initial_state, final, saved in ((None, False, rows), (state, True, rows), (None, True, 0)):
+        output, final_state, entry_states = ops.chunk_warpdrive_packed_fwd_op(
+            q, q, q, gate, beta, initial_state, cu_seqlens, 0.1, False, False, final, True, False,
+            "bf16", True, saved,
         )
         assert output.shape == q.shape
         assert final_state.shape == (state.shape if final else (0,))
-        assert entry_states.shape == (rows, heads, 32, 128, 4)
+        assert entry_states.shape == (saved, heads, 32, 128, 4)
     print("ok")
     """
 )
