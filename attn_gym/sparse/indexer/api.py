@@ -218,10 +218,10 @@ def lightning_indexer(
     unit last strides and 16-byte-aligned bases and outer strides; weights may be strided.
     Each descriptor extent must be below 2**31 and each outer byte stride below 2**40.
     Its register-resident selection makes per-tile cost grow with topk.
-    CuTe reuses a per-call FP32 score workspace capped at 32 MiB and 1024 query
-    rows. For nonzero topk, candidate capacity S must be at most 2**22 so one query
-    pair fits that budget. Large inputs use slabs rather than an unbounded quadratic
-    score allocation.
+    CuTe reuses a per-call FP32 score workspace capped at 1024 query rows and the
+    larger of 32 MiB and 256 KiB per SM. For nonzero topk, candidate capacity S must
+    be at most 2**22 so one query pair fits 32 MiB. Large inputs use slabs rather
+    than an unbounded quadratic score allocation.
     This workspace is additional to the returned indices and is not shared across calls.
     Packed CuTe calls also prepare an INT32 [T, 2] bounds buffer, reused by scoring and
     top-k to restrict work to each document. Triton computes those bounds in its kernel

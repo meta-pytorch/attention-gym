@@ -12,9 +12,10 @@ identical queries, weights and transformed candidate keys; it does not change up
 Scoring supports FP16/BF16 on SM80+, H <= 128, D <= 256 and candidate capacity <= 2**22,
 not native MXFP8. For nonzero `topk`, each unpacked document's uncompressed length must fit in
 int32; the batch total can exceed that limit. For packed `lightning_indexer`, capacity is the
-entire `k.shape[1]`, including padding, not the longest document. The 32 MiB score workspace
-uses that full row width: at 131,072 query rows and 32,768 packed candidates, scoring and selection
-each launch 512 times when `0 < topk < 32,768`.
+entire `k.shape[1]`, including padding, not the longest document. The CuTe score workspace
+uses that full row width: at 131,072 query rows and 32,768 packed candidates, a slab holds one
+query pair per SM on GPUs with 128 to 512 SMs, so scoring and selection each launch 443 times on
+a 148-SM GPU when `0 < topk < 32,768`.
 
 `gather_attn` and `paged_sparse_decode` also accept `batch_invariant`. They preserve output and
 LSE bits for identical Q/K/V, scale, sink, and ordered keys, including across the two APIs.
@@ -102,10 +103,11 @@ scores resolved toward lower indices.
   with compute capability 9.0 or newer**, including Hopper. Both optimized implementations
   keep their selection state on chip. CuTe generates scores with
   [warpdrive](warpdrive/index.md) TMA/MMA/epilogue kernels, separately from radix Top-K, and
-  reuses a per-call FP32 score slab capped at **32 MiB and 1024 query rows**, independent of
-  batch size. Large inputs are processed in slabs rather than an unbounded quadratic score
-  allocation. This scratch is additional to the returned indices; Triton needs no global
-  score scratch.
+  reuses a per-call FP32 score slab capped at **1024 query rows and the larger of 32 MiB and
+  256 KiB per SM** (37 MiB on a 148-SM GPU), independent of batch size and sequence length.
+  The per-SM share keeps one query pair per SM up to 32,768 candidates. Large inputs are
+  processed in slabs rather than an unbounded quadratic score allocation. This scratch is
+  additional to the returned indices; Triton needs no global score scratch.
 - `kernel_options={"backend": "cute"}` or `{"backend": "triton"}` overrides that choice.
   Omit options for automatic selection. `impl="reference"` validates options and ignores them.
   Unsupported shapes, missing dependencies, and launch errors propagate;
@@ -122,7 +124,7 @@ scores resolved toward lower indices.
 | Layout | Q/K last stride 1, bases and non-singleton outer strides 16-byte aligned; weights may be strided | Q/K last stride 1, bases and outer strides 16-byte aligned; weights may be strided |
 
 For nonzero `topk`, CuTe limits candidate capacity `S` to `2**22` so at least one query
-pair's FP32 scores fit its 32 MiB workspace. This includes inactive packed capacity.
+pair's FP32 scores fit the 32 MiB minimum workspace. This includes inactive packed capacity.
 
 CuTe accepts independently permuted or padded outer dimensions and broadcast inputs without
 materializing contiguous copies. Weights need only element alignment, not TMA alignment.

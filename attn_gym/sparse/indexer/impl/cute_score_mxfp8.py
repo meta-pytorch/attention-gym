@@ -125,23 +125,19 @@ class IndexerMXFP8ScoreKernel(IndexerScoreKernel):
         return f"{name}_qs{int(self.contiguous_q_scales)}_ks{int(self.contiguous_k_scales)}"
 
     @cute.jit
-    def pack_scales(
-        self,
-        src: cute.Tensor,
-        dst: cute.Tensor,
-        first,
-        extent,
-        lane,
-        is_query: cutlass.Constexpr,
-        packed: cutlass.Constexpr,
+    def load_scales(
+        self, src: cute.Tensor, first, extent, lane, is_query: cutlass.Constexpr, packed: cutlass.Constexpr
     ):
-        """Fill the four group bytes at ``lane * 16 + row_group * 4`` of one native SF stage."""
+        """Read the four group bytes of this lane's rows ``lane + 32 * row_group`` of one SF stage.
+
+        Returns (4,) words when ``packed``, else (group, row_group) bytes; ``store_scales`` writes them.
+        """
         if cutlass.const_expr(packed):
             values = cute.recast_tensor(src, Uint32)
-            native = cute.make_tensor(cute.recast_ptr(dst.iterator, dtype=Uint32), (4, 32))
+            fragment = cute.make_rmem_tensor((4,), Uint32)
         else:
             values = cute.recast_tensor(src, Uint8)
-            native = cute.make_tensor(cute.recast_ptr(dst.iterator, dtype=Uint8), (4, 4, 32))
+            fragment = cute.make_rmem_tensor((4, 4), Uint8)
         for row_group in cutlass.range_constexpr(4):
             row = lane + 32 * row_group
             if cutlass.const_expr(is_query):
@@ -156,40 +152,69 @@ class IndexerMXFP8ScoreKernel(IndexerScoreKernel):
                 value = Uint32(0x7F7F7F7F)
                 if valid:
                     value = values[(*coord, 0)]
-                native[row_group, lane] = value
+                fragment[row_group] = value
             else:
                 for group in cutlass.range_constexpr(4):
                     value = Uint8(127)
                     if valid:
                         value = values[(*coord, group)]
-                    native[group, row_group, lane] = value
+                    fragment[group, row_group] = value
+        return fragment
+
+    @cute.jit
+    def store_scales(self, fragment: cute.Tensor, dst: cute.Tensor, lane, packed: cutlass.Constexpr):
+        """Write ``load_scales``'s bytes at ``lane * 16 + row_group * 4`` of one native SF stage."""
+        if cutlass.const_expr(packed):
+            native = cute.make_tensor(cute.recast_ptr(dst.iterator, dtype=Uint32), (4, 32))
+            for row_group in cutlass.range_constexpr(4):
+                native[row_group, lane] = fragment[row_group]
+        else:
+            native = cute.make_tensor(cute.recast_ptr(dst.iterator, dtype=Uint8), (4, 4, 32))
+            for row_group in cutlass.range_constexpr(4):
+                for group in cutlass.range_constexpr(4):
+                    native[group, row_group, lane] = fragment[group, row_group]
 
     @role(warps=10)
     @cute.jit
     def scales(self, params: MXScoreParams, *, qsf: Producer, ksf: Producer, work: WorkCursor, me: Local):
+        """Pack Q's scales once per item, then each K tile's scales.
+
+        Storing each tile's scales right after loading them would expose one global-load round
+        trip per tile on this single warp. Tile t + 1's scales are loaded into registers before
+        tile t's are stored, so that latency overlaps the stage handoff. The last look-ahead
+        reads only rows below the candidate extent and is discarded.
+        """
+        k_extent = params.scores.shape[2]
         while work.valid:
             batch, _, query0, first, end, _ = self.pair_work(params, work.item[0])
+            k_scale = params.k_scale[batch, None, None]
+            q_scales = self.load_scales(
+                params.q_scale[batch, None, None, None],
+                query0,
+                params.weights.shape[1],
+                me.lane,
+                True,
+                self.contiguous_q_scales,
+            )
+            k_scales = self.load_scales(
+                k_scale, first * self.tile_candidates, k_extent, me.lane, False, self.contiguous_k_scales
+            )
             with qsf.produce() as h:
-                self.pack_scales(
-                    params.q_scale[batch, None, None, None],
-                    h.view("Qsf", write=True, by="threads"),
-                    query0,
-                    params.weights.shape[1],
-                    me.lane,
-                    True,
-                    self.contiguous_q_scales,
-                )
+                self.store_scales(q_scales, h.view("Qsf", write=True, by="threads"), me.lane, self.contiguous_q_scales)
             for tile in cutlass.range(first, end, unroll=0):
+                upcoming = self.load_scales(
+                    k_scale,
+                    (self.upcast_offset(tile) + 1) * self.tile_candidates,
+                    k_extent,
+                    me.lane,
+                    False,
+                    self.contiguous_k_scales,
+                )
                 with ksf.produce() as h:
-                    self.pack_scales(
-                        params.k_scale[batch, None, None],
-                        h.view("Ksf", write=True, by="threads"),
-                        self.upcast_offset(tile) * self.tile_candidates,
-                        params.scores.shape[2],
-                        me.lane,
-                        False,
-                        self.contiguous_k_scales,
+                    self.store_scales(
+                        k_scales, h.view("Ksf", write=True, by="threads"), me.lane, self.contiguous_k_scales
                     )
+                k_scales.store(upcoming.load())
             work.advance()
         return qsf, ksf, work
 

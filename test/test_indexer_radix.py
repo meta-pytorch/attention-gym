@@ -20,23 +20,28 @@ from attn_gym.testing.indexer import (
 CUTE_SUPPORTED = cuda_runs_sm100_kernels()
 
 
+@pytest.mark.parametrize("sm_count", [1, 148, 1024])
 @pytest.mark.parametrize("batch", [1, 3, 64])
-@pytest.mark.parametrize("tokens", [1, 65, 1023, 1024, 1025, 4096, 65537, 2**20])
-def test_score_workspace_bound(batch, tokens):
-    """Score scratch has both an absolute cap and a sequence-independent row cap."""
-    pairs = impl.score_workspace_pairs(batch, tokens, tokens, sm_count=148)
+@pytest.mark.parametrize("tokens", [1, 65, 1023, 1024, 1025, 4096, 65537, 2**20, 2**22])
+def test_score_workspace_bound(sm_count, batch, tokens):
+    """Score scratch has a row cap and a byte cap that grow with SMs, not with B or T."""
+    pairs = impl.score_workspace_pairs(batch, tokens, tokens, sm_count=sm_count)
     assert 1 <= pairs <= min(512, batch * ((tokens + 1) // 2))
-    assert pairs * 2 * tokens * 4 <= 32 * 1024 * 1024
+    assert pairs * 2 * tokens * 4 <= max(32 * 1024 * 1024, sm_count * 256 * 1024)
     # Compressed candidates shrink each row, so more pairs fit in the same bytes.
-    assert impl.score_workspace_pairs(batch, tokens, max(1, tokens // 4), sm_count=148) >= pairs
+    assert impl.score_workspace_pairs(batch, tokens, max(1, tokens // 4), sm_count=sm_count) >= pairs
 
 
-def test_score_workspace_pairs_wave_alignment():
-    """Multi-slab launches round multi-wave slabs down to whole SM waves within the 32 MiB cap."""
-    # 148 SMs: 512 -> 444 (3 waves), 256 -> 148 (1 wave), 128 stays 128 (< 1 wave).
+def test_score_workspace_pairs_fill_sms():
+    """Multi-slab launches fill whole SM waves; the budget keeps one pair per SM up to 32K candidates."""
+    # 148 SMs (37 MiB): 512 -> 444 (3 waves), 296 (2 waves), 148 (1 wave) rather than 128 pairs.
     assert impl.score_workspace_pairs(1, 32768, 8192, sm_count=148) == 444
-    assert impl.score_workspace_pairs(1, 65536, 16384, sm_count=148) == 148
-    assert impl.score_workspace_pairs(1, 131072, 32768, sm_count=148) == 128
+    assert impl.score_workspace_pairs(1, 65536, 16384, sm_count=148) == 296
+    assert impl.score_workspace_pairs(1, 131072, 32768, sm_count=148) == 148
+    # Beyond 32K candidates the bytes, not the SMs, bound the slab.
+    assert impl.score_workspace_pairs(1, 262144, 65536, sm_count=148) == 74
+    # Smaller GPUs keep the 32 MiB floor: 128 pairs, two 64-SM waves.
+    assert impl.score_workspace_pairs(1, 131072, 32768, sm_count=64) == 128
     # Single-slab work keeps all pairs without splitting into an extra launch.
     assert impl.score_workspace_pairs(1, 512, 128, sm_count=148) == 256
 
