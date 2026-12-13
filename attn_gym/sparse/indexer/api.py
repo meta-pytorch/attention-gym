@@ -208,7 +208,7 @@ def lightning_indexer(
 
     Fused backends support ``torch.compile(fullgraph=True)`` and CUDA Graph replay.
     Both support FP16/BF16 with T <= 2**20. Only the warpdrive CuTe scorer supports
-    fused MXFP8 (E4M3FN Q/K with E8M0 scales): H in {32, 64}, D=128 on SM100/SM103.
+    fused MXFP8 (E4M3FN Q/K with E8M0 scales): H in {32, 64}, D=128.
     Scale tensors may have arbitrary nonnegative strides. MXFP8 rejects packed cu_seqlens;
     deterministic mode changes only selection, not scoring. CuTe requires an SM100-family GPU,
     even H, D divisible by 16, and Q/K with unit last strides and 16-byte-aligned bases and

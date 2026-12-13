@@ -1,6 +1,7 @@
 """Reference and slab-boundary checks for the bounded-workspace CuTe indexer."""
 
 import os
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -23,11 +24,21 @@ CUTE_SUPPORTED = cuda_runs_sm100_kernels()
 @pytest.mark.parametrize("tokens", [1, 65, 1023, 1024, 1025, 4096, 65537, 2**20])
 def test_score_workspace_bound(batch, tokens):
     """Score scratch has both an absolute cap and a sequence-independent row cap."""
-    pairs = impl.score_workspace_pairs(batch, tokens, tokens)
+    pairs = impl.score_workspace_pairs(batch, tokens, tokens, sm_count=148)
     assert 1 <= pairs <= min(512, batch * ((tokens + 1) // 2))
     assert pairs * 2 * tokens * 4 <= 32 * 1024 * 1024
     # Compressed candidates shrink each row, so more pairs fit in the same bytes.
-    assert impl.score_workspace_pairs(batch, tokens, max(1, tokens // 4)) >= pairs
+    assert impl.score_workspace_pairs(batch, tokens, max(1, tokens // 4), sm_count=148) >= pairs
+
+
+def test_score_workspace_pairs_wave_alignment():
+    """Multi-slab launches round multi-wave slabs down to whole SM waves within the 32 MiB cap."""
+    # 148 SMs: 512 -> 444 (3 waves), 256 -> 148 (1 wave), 128 stays 128 (< 1 wave).
+    assert impl.score_workspace_pairs(1, 32768, 8192, sm_count=148) == 444
+    assert impl.score_workspace_pairs(1, 65536, 16384, sm_count=148) == 148
+    assert impl.score_workspace_pairs(1, 131072, 32768, sm_count=148) == 128
+    # Single-slab work keeps all pairs without splitting into an extra launch.
+    assert impl.score_workspace_pairs(1, 512, 128, sm_count=148) == 256
 
 
 @pytest.fixture
@@ -70,10 +81,26 @@ def test_radix_reuses_slab_across_batches(radix_impl, monkeypatch, causal, heads
     assert_indexer_selection(actual, *inputs, 7, causal)
 
 
-@pytest.mark.parametrize("batch,tokens,capacity", [(1, 1025, 512), (3, 17, 4)])
-def test_radix_launches_only_active_pairs(radix_impl, monkeypatch, batch, tokens, capacity):
+@pytest.mark.parametrize(
+    "batch,tokens,capacity,sm_count,expected",
+    [
+        (1, 1025, 512, 1024, [512, 1]),
+        (3, 17, 4, 1024, [4] * 6 + [3]),
+        # A capacity above one wave rounds down to whole waves.
+        (3, 17, 4, 3, [3] * 9),
+    ],
+)
+def test_radix_launches_only_active_pairs(radix_impl, monkeypatch, batch, tokens, capacity, sm_count, expected):
     """Both launch grids use the final slab's live extent, not its allocation capacity."""
     monkeypatch.setattr(radix_impl, "_MAX_SCORE_PAIRS", capacity)
+    real_properties = radix_impl.get_device_properties
+    monkeypatch.setattr(
+        radix_impl,
+        "get_device_properties",
+        lambda device: SimpleNamespace(
+            major=real_properties(device).major, minor=real_properties(device).minor, multi_processor_count=sm_count
+        ),
+    )
     score_kernel, topk_kernel = Mock(), Mock()
     monkeypatch.setattr(radix_impl, "_compile_scores", lambda *args: score_kernel)
     monkeypatch.setattr(radix_impl, "_compile_topk", lambda *args: topk_kernel)
@@ -84,8 +111,6 @@ def test_radix_launches_only_active_pairs(radix_impl, monkeypatch, batch, tokens
         weights.transpose(1, 2).contiguous().transpose(1, 2),
     )
     lightning_indexer(*inputs, 7, causal=True, kernel_options={"backend": "cute"})
-    total_pairs = batch * ((tokens + 1) // 2)
-    expected = [min(capacity, total_pairs - start) for start in range(0, total_pairs, capacity)]
     assert [call.args[3].shape[0] for call in score_kernel.call_args_list] == expected
     assert [call.args[0].shape[0] for call in topk_kernel.call_args_list] == expected
     for call in score_kernel.call_args_list:

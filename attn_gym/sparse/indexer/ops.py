@@ -7,7 +7,7 @@ compilation and Triton's host TMA descriptors behind one fake-tensor contract.
 import torch
 from torch import Tensor
 
-from attn_gym._backends.arch import runs_sm100_kernels
+from attn_gym._backends.arch import SM100_KERNELS_REQUIREMENT, runs_sm100_kernels
 
 from .validation import validate_dense_candidate_count, validate_precision
 
@@ -48,7 +48,7 @@ def _indexer_cuda(
         raise ValueError(f"unknown indexer backend {backend!r}")
     if backend == "triton" and not batch_invariant and q.dtype == torch.float8_e4m3fn:
         raise ValueError(
-            "Triton does not support MXFP8; fused MXFP8 scoring requires the CuTe backend (SM100 or SM103)."
+            f"Triton does not support MXFP8; fused MXFP8 scoring requires the CuTe backend on {SM100_KERNELS_REQUIREMENT}."
         )
     validate_precision(q, k, weights, q_scale, k_scale, batch_invariant=batch_invariant)
     if compress_ratio < 1:

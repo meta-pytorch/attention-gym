@@ -9,6 +9,7 @@ import torch
 import triton
 import triton.language as tl
 
+from attn_gym._backends.arch import SM100_KERNELS_REQUIREMENT, runs_sm100_kernels
 from attn_gym._backends.triton.utils import (
     _document_ids,
     can_use_tma,
@@ -416,8 +417,8 @@ def launch(
             paged=True,
             batch_invariant=batch_invariant,
         )
-        if backend != "cute" or capability not in ((10, 0), (10, 3)):
-            raise ValueError("fused paged MXFP8 scoring requires the CuTe backend on SM100 or SM103.")
+        if backend != "cute" or not runs_sm100_kernels(capability):
+            raise ValueError(f"fused paged MXFP8 scoring requires the CuTe backend on {SM100_KERNELS_REQUIREMENT}.")
         if not compact_mxfp8_layout(query, key_cache, weights, block_table, seqused_k, query_positions):
             raise ValueError("fused paged MXFP8 requires compact H4/D128 inputs, aligned Q/K, and 64-candidate pages.")
         if (
@@ -462,7 +463,6 @@ def launch(
     if use_cute:
         import cutlass
 
-        from attn_gym._backends.arch import runs_sm100_kernels
         from attn_gym._backends.cute.utils import requires_int64_abi
         from attn_gym.warpdrive.cache.target import compile_target_scope, detect_compile_target
 
