@@ -1,8 +1,8 @@
 """Bounded-workspace indexer for SM100-family scoring followed by radix Top-K.
 
-A slab contains at most 1024 query rows and 32 MiB of FP32 scores, independent
-of batch size and sequence length. Consecutive launches reuse that per-call
-allocation on the current stream; the only retained result is the INT32 index
+A slab contains at most 1024 query rows and max(32 MiB, 256 KiB per SM) of FP32
+scores, independent of batch size and sequence length. Consecutive launches reuse
+that per-call allocation on the current stream; the only retained result is the INT32 index
 array. Slabs contain whole query pairs, including a masked second row for odd T.
 The registered operator calls this launcher; there is no backend fallback.
 """
@@ -36,11 +36,15 @@ _HEAD_DIM_GRANULARITY = 16
 _MAX_SEQUENCE = 1 << 20
 # Limit both the row count (linear storage as T grows) and absolute scratch bytes.
 _MAX_SCORE_PAIRS = 512
-_SCORE_WORKSPACE_BYTES = 32 * 1024 * 1024
+_MAX_CANDIDATES = 1 << 22
+# One query pair at the candidate limit: 2 rows * 4 bytes * 2**22.
+_MIN_SCORE_WORKSPACE_BYTES = 32 * 1024 * 1024
+# One pair per SM at 32,768 candidates, so long sequences still fill every SM.
+_SCORE_WORKSPACE_BYTES_PER_SM = 256 * 1024
 
 
 def score_workspace_pairs(batch: int, tokens: int, candidates: int, *, sm_count: int) -> int:
-    """Size a slab for positive B/T/S; return zero if a query pair cannot fit the budget.
+    """Size a slab for positive B/T and ``candidates <= 2**22``.
 
     When the work spans several slabs, a slab larger than ``sm_count`` pairs is rounded down
     to a multiple of it. This assumes the dense score kernel launches one CTA per pair with one
@@ -48,7 +52,9 @@ def score_workspace_pairs(batch: int, tokens: int, candidates: int, *, sm_count:
     that kernel's grid or occupancy changes.
     """
     total = batch * cdiv(tokens, 2)
-    pairs = min(_MAX_SCORE_PAIRS, total, _SCORE_WORKSPACE_BYTES // (8 * candidates))
+    # The byte budget grows with the SM count, never with batch or sequence length.
+    budget = max(_MIN_SCORE_WORKSPACE_BYTES, sm_count * _SCORE_WORKSPACE_BYTES_PER_SM)
+    pairs = min(_MAX_SCORE_PAIRS, total, budget // (8 * candidates))
     if pairs > sm_count and total > pairs:
         pairs = (pairs // sm_count) * sm_count
     return pairs
@@ -244,10 +250,10 @@ def launch(
     if candidates == 0:
         return output.fill_(-1)
 
+    if candidates > _MAX_CANDIDATES:
+        raise ValueError("CuTe candidate capacity must be <= 2**22 so one query pair fits a 32 MiB score workspace")
     sm_count = get_device_properties(q.device).multi_processor_count
     pairs = score_workspace_pairs(batch, tokens, candidates, sm_count=sm_count)
-    if pairs == 0:
-        raise ValueError("CuTe candidate capacity is too large for the 32 MiB score workspace")
     scores = torch.empty((pairs, 2, candidates), dtype=torch.float32, device=q.device)
     use_int64_offsets = requires_int64_abi(q, k, weights, scores, output, candidate_bounds, q_scale, k_scale)
     integer = cutlass.Int64 if use_int64_offsets else cutlass.Int32
