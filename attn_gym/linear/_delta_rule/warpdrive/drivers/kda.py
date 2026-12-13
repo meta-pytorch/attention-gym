@@ -159,9 +159,6 @@ def kda_forward(
         plan = ForwardPlan.build(tokens, num_seqs, heads_out, dim_v, device)
     if split:
         plan = replace(plan, chain=None, tiles_per_head=1)
-    if paged and plan.chain and state_checkpoints is not None:
-        # Only the unchained prefill can write checkpoints.
-        plan = ForwardPlan.uncut(num_seqs, heads_out, dim_v, plan.num_sm)
     o = torch.empty_like(v)
     final_state = None
     if paged and plan.chain:
@@ -221,6 +218,7 @@ def kda_forward(
             num_sm=plan.num_sm,
             intra_chunk_dtypes=intra_chunk_dtypes,
             fastmath=fastmath,
+            checkpoints=state_checkpoints,
         )
         run_chain_forward(
             launch,
@@ -240,6 +238,8 @@ def kda_forward(
             heads_out=heads_out,
             num_seqs=num_seqs,
             scale=scale,
+            checkpoints=state_checkpoints,
+            checkpoint_routes=state_indices if state_checkpoints is not None else None,
         )
         if paged:
             scatter_paged_states(final_state, o, cu_seqlens, state_indices, pool, has_initial_state)

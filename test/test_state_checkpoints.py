@@ -217,7 +217,20 @@ def test_dense_batch_checkpoints_include_aligned_final_state(rule: Rule, cuda: N
 def test_checkpoint_graph_replay_reads_changed_positions_slots_and_routes(
     rule: Rule, cuda: None, execution: str, checkpoint_backend: str
 ) -> None:
-    opts = options(rule, checkpoint_backend)
+    _check_checkpoint_replay(rule, options(rule, checkpoint_backend), execution)
+
+
+@torch.no_grad()
+def test_compiled_chain_checkpoint_replay(requires_blackwell, monkeypatch) -> None:
+    pytest.importorskip("cutlass.cute")
+    from attn_gym.linear._delta_rule.warpdrive.drivers import kda
+
+    sms = torch.cuda.get_device_properties().multi_processor_count
+    monkeypatch.setattr(kda.ForwardPlan, "build", lambda *_: kda.ForwardPlan(kda.PieceTable(8), 1, sms))
+    _check_checkpoint_replay("kda", {"backend": "warpdrive"}, "compiled_cuda_graph")
+
+
+def _check_checkpoint_replay(rule, opts, execution):
     paged, _ = operations(rule)
     tensors = inputs(rule, 256)
     cu_seqlens = cumulative_sequence_offsets([128, 128])
@@ -244,10 +257,13 @@ def test_checkpoint_graph_replay_reads_changed_positions_slots_and_routes(
         replay = torch.compile(run, fullgraph=True)
         replay(*args)
     else:
+        capture = torch.compile(run, fullgraph=True) if execution == "compiled_cuda_graph" else run
+        if capture is not run:
+            capture(*args)
         torch.cuda.synchronize()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            output = run(*args)
+            output = capture(*args)
 
     # Reuse the captured tensor addresses, moving the checkpoint to a different boundary
     # and destination and then making one route null.
