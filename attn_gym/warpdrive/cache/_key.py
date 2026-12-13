@@ -18,7 +18,7 @@ import re
 import sys
 import threading
 import types
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -44,28 +44,31 @@ def _hash_file(hasher: Any, label: str, source: Path) -> None:
     hasher.update(content)
 
 
-def _imported_names(source: Path, package: str) -> Iterator[str]:
-    """Yield a static superset of the dotted module names ``source`` may import.
+@functools.cache
+def _imported_names(source: Path, package: str) -> frozenset[str]:
+    """Return a static superset of the dotted module names ``source`` may import.
 
     Counts ``import``/``from`` statements anywhere in the file, function-local and
     ``TYPE_CHECKING`` ones included, and string literals shaped like module names, such as
-    ``importlib.import_module("pkg.module")``. ``from pkg import name`` yields both ``pkg``,
+    ``importlib.import_module("pkg.module")``. ``from pkg import name`` gives both ``pkg``,
     which may define ``name``, and ``pkg.name``, which may be a submodule.
 
     Relative names in strings (``importlib.import_module(".mod", __package__)``) are not
     followed. That is how host-only code that tracing never runs stays out of the key (see
     "Adding CuTeDSL Kernels" in AGENTS.md).
     """
+    names: set[str] = set()
     for node in ast.walk(ast.parse(source.read_bytes(), filename=str(source))):
         match node:
             case ast.Import(names=aliases):
-                yield from (alias.name for alias in aliases)
+                names.update(alias.name for alias in aliases)
             case ast.ImportFrom(module=module, level=level, names=aliases) if package or not level:
                 base = importlib.util.resolve_name("." * level + (module or ""), package)
-                yield base
-                yield from (f"{base}.{alias.name}" for alias in aliases)
+                names.add(base)
+                names.update(f"{base}.{alias.name}" for alias in aliases)
             case ast.Constant(value=str(value)) if _MODULE_NAME.fullmatch(value):
-                yield value
+                names.add(value)
+    return frozenset(names)
 
 
 def _package_path(source: Path, roots: _PackageRoots) -> Path | None:
