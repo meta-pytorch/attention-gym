@@ -458,6 +458,23 @@ def test_paired_state_chains_match_fp64(lens, pieces, heads, dim_v, dim_k, seed_
             assert torch.isnan(out[~filled]).all()
 
 
+@pytest.mark.parametrize("rows", [8, 16], ids=["fma", "mma"])
+def test_state_chains_skip_dead_products(rows):
+    """A singleton followed by three slots: only the middle transition contributes in either direction."""
+    main_rows = cu_of([1, 3])
+    h = torch.ones(4, 1, 128, 128, device="cuda")
+    g = h.clone()
+    h[..., 0] = g[..., 0] = -0.0  # the seedless first bias still adds +0
+    h[[0, 3]], g[[0, 1]] = torch.nan, torch.nan  # no bias leaving the last visited slot
+    m = torch.full_like(h, torch.nan)
+    m[2] = torch.eye(128, device="cuda")
+    x, dx = torch.full_like(h, torch.nan), torch.full_like(g, torch.nan)
+    pc().state_chain(h, m, x, main_rows, rows=rows, reverse=(g, dx, None), checked=True)
+    for state, expected in ((x, [0, 0, 1, 2]), (dx, [0, 2, 1, 0])):
+        assert (state[..., 1:] == state.new_tensor(expected)[:, None, None, None]).all()
+        assert (state[..., 0].view(torch.int32) == 0).all()
+
+
 @pytest.mark.parametrize("paired", [False, True], ids=["forward", "paired"])
 def test_state_chain_reads_a_padded_bf16_seed(paired):
     """BF16 seeds padded to row stride 132, which the compile signature allows (strides divisible

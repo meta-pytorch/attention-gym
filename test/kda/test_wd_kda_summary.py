@@ -8,6 +8,8 @@ Runs on the ``[linear]`` CuTeDSL floor.
 
 from __future__ import annotations
 
+from math import ceil
+
 import pytest
 import torch
 
@@ -178,6 +180,67 @@ def test_kda_summary_ignores_the_next_piece_past_a_ragged_tail():
     poisoned = _run(k, v, gate, beta, cu)
     for got, ref in zip(poisoned, clean, strict=True):
         assert torch.equal(got[0], ref[0])
+
+
+@pytest.mark.parametrize("entries", [False, True], ids=["rebuild-hm", "saved-entries-m"])
+def test_checked_kda_summary_leaves_dead_endpoints_unwritten(entries: bool) -> None:
+    """With no exit gradient, last slots are dead; saved entries also make first slots dead."""
+    from attn_gym.linear._delta_rule.warpdrive import kda_summary
+    from attn_gym.linear._delta_rule.warpdrive.common import BATCH, DSTATE_DST, FINAL_DST
+    from attn_gym.linear._delta_rule.warpdrive.kda_common import operand_dtypes
+    from attn_gym.warpdrive.primitives.ragged_tma import new_tma_slots
+
+    num_sms = torch.cuda.get_device_properties("cuda").multi_processor_count
+    heads, dim = 4, 64
+    # Pack sequences of 2, 3 and 4 pieces; even after longest-first sorting, each wave
+    # interleaves skipped tickets with live ones. Live pieces run one or nine chunks.
+    group = ((16, 13), (144, 144, 137), (16, 16, 16, 9))
+    sequences = group * ceil(4 * num_sms / (9 * heads))
+    lens = [length for seq in sequences for length in seq]
+    k, v, gate, beta, cu = _inputs(lens, heads, heads, dim, dim, torch.bfloat16)
+    expected_h, expected_m = _run(k, v, gate, beta, cu)
+    table, count = _work_table(cu, heads)
+    first = torch.tensor(
+        [s if i == 0 else -1 for s, seq in enumerate(sequences) for i in range(len(seq))],
+        device="cuda",
+        dtype=torch.int32,
+    )
+    last = torch.tensor(
+        [s if i == len(seq) - 1 else -1 for s, seq in enumerate(sequences) for i in range(len(seq))],
+        device="cuda",
+        dtype=torch.int32,
+    )
+    pieces = table[:, BATCH].long()
+    table[:, DSTATE_DST], table[:, FINAL_DST] = first[pieces], last[pieces]
+
+    op = kda_summary.KdaSummary(
+        "bf16",
+        "fp32",
+        dim,
+        dim,
+        num_sms,
+        precision=operand_dtypes("bf16", "tf32"),
+        beta_dtype="fp32",
+        transition_only=entries,
+        skip_edges=(entries, True),
+        checked=True,
+        alias_check="strict",
+    )
+    sentinel = -1234.5
+    h, m = torch.full_like(expected_h, sentinel), torch.full_like(expected_m, sentinel)
+    slots = new_tma_slots(op.tma_slot_rows(heads), k.device)
+    kda_summary.compile_kda_summary(op)(k, v, gate, beta, h, m, table, count, torch.zeros_like(count), slots)
+    dead = (last >= 0) | ((first >= 0) & entries)
+    if entries:
+        expected_h.fill_(sentinel)  # the M-only specialization never writes H
+    else:
+        expected_h[dead] = sentinel
+    expected_m[dead] = sentinel
+    assert torch.equal(h.view(torch.int32), expected_h.view(torch.int32))
+    assert torch.equal(m.view(torch.int32), expected_m.view(torch.int32))
+    checks = op.checks()
+    assert checks.liveness not in (None, "error", "possible deadlock"), op.describe()
+    assert "missing fence" not in checks.fences.values(), op.describe()
 
 
 def test_kda_summary_reuses_one_compile_across_runtime_shapes():
