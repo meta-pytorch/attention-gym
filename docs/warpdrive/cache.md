@@ -143,9 +143,11 @@ A **cache key** identifies a compiled variant. The disk key accounts for:
   `CUTE_DSL_ARCH` affects the key through that target.
 - **What you compile with:** the Python, cutlass, tvm_ffi, torch and CUDA versions, plus the
   code-generation environment variables listed in `attn_gym/warpdrive/cache/_key.py`.
-- **The source code it depends on:** the compile function's module and every `attn_gym` module
-  it imports, directly or through other modules. The implementation calls this set
-  `_key.module_closure`. Unrelated modules do not invalidate the entry.
+- **The source code it depends on:** the compile function's module and its transitive imports
+  within two top-level packages: its own and `attn_gym`. For example, if `model.kernel` imports
+  `model.tiles`, which imports a warpdrive helper, editing either helper changes the key.
+  Unrelated files and imports from other packages are not part of this source scan. A standalone
+  script has no package of its own; its source and its `attn_gym` imports still count.
 
 Changing one of these inputs produces a different disk key, so the next process builds or
 loads the corresponding variant. This is not live source reloading: source fingerprints are
@@ -166,8 +168,8 @@ from being missed:
 - **Keep package `__init__.py` files to re-exports.** An import of `pkg.sub.module` does not
   automatically add the parent `pkg/sub/__init__.py` to the source hash.
 - **Declare dependencies that imports cannot express.** Use `@jit_cache(extra_sources=(path,))`
-  for files read during tracing or code outside `attn_gym` that is not covered by the dependency
-  versions above. Do not list modules already reached by the compile module's imports.
+  for files read during tracing, dynamically chosen modules, or code outside both packages that
+  is not covered by the dependency versions above. Do not list statically reached modules.
 
 An object passed to the compile function can define `__cute_cache_key__()` to describe its
 static choices. A class passed directly as an argument is identified only by its module and

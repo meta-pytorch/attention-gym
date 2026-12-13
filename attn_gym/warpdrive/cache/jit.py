@@ -352,8 +352,8 @@ def jit_cache(
     The arguments must be static values that fully determine the generated code. Their
     canonical encoding is the process-local key; source hashing and disk paths are computed
     only after a process-local miss. A disk entry is invalidated by edits to the function's
-    module and every module it transitively imports from the package that ships warpdrive
-    (``_key.module_closure``), not by unrelated modules.
+    module and its transitive imports within its own top-level package and the package that
+    ships warpdrive (``_key.module_closure``), not by unrelated modules.
 
     An argument with ``__cute_trace_record__()`` (a picklable record of what tracing left on
     it) and ``__cute_restore_trace__(record)`` gets the record of the build restored on every
@@ -371,7 +371,7 @@ def jit_cache(
             without the disk cache. ``precompile`` raises ``CacheLockError`` instead, and
             its base ``CacheStorageError`` for any failure to lock or write the entry.
         extra_sources: Inputs import analysis cannot see, such as files read while tracing or
-            code outside the package.
+            code outside both packages.
         uncached: Calls for which it returns true compile without reading or filling either
             cache and count as misses. Use it when the caller needs the compile's trace-time
             side effects, such as a recorded protocol trace.
