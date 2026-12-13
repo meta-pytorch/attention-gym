@@ -221,14 +221,15 @@ def test_gdn_wd_raw_operator_registration() -> None:
         (*permuted, d_output, cu_seqlens, False, scale, False, d_state.transpose(-2, -1)),
         test_utils=test_utils,
     )
-    for state_cotangent in (None, d_state):
+    # A raw backward can receive a BF16 gate and exit cotangent despite the FP32 entry state.
+    for gate_operand, state_cotangent in ((gate, None), (gate.bfloat16(), d_state.bfloat16())):
         torch.library.opcheck(
             chunk_gdn_warpdrive_packed_bwd_with_state_op,
             (
                 q,
                 k,
                 value,
-                gate,
+                gate_operand,
                 beta,
                 d_output,
                 state.transpose(-2, -1),
@@ -240,31 +241,77 @@ def test_gdn_wd_raw_operator_registration() -> None:
         )
 
 
-def test_gdn_wd_backward_fake_preserves_leading_strides() -> None:
-    """Backward fakes must expose the exact layouts returned by the CUDA wrapper."""
-    from torch._subclasses.fake_tensor import FakeTensorMode
+def _unbind_fused_projection(*tensors: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    """Views of ``[B, T, H, D]`` operands unbound from one ``[B, T, n, H, D]`` projection, so
+    each token row skips the others' features, as in a fused QKV layer."""
+    return torch.stack(tensors, dim=2).unbind(2)
 
-    q, k, value, gate, beta, _state, cu_seqlens = make_gdn_test_inputs(
-        (65,), key_heads=2, value_heads=2, dtype=torch.bfloat16, seed=319
+
+@pytest.mark.parametrize(
+    ("stateful", "permuted"),
+    [(False, False), (True, False), (True, True)],
+    ids=["gapped-no-state", "gapped-with-state", "head-major-no-exit-cotangent"],
+)
+def test_gdn_wd_ops_return_compact_results(stateful: bool, permuted: bool) -> None:
+    """Real and fake results are compact and have the same values as for compact operands."""
+    q, k, value, gate, beta, state, cu_seqlens = make_gdn_test_inputs(
+        (65, 0, 63), key_heads=2, value_heads=2, dtype=torch.bfloat16, seed=319
     )
-    inputs = tuple(
-        torch.as_strided(
-            tensor,
-            tensor.shape,
-            (tensor.stride(0) + 16 // tensor.element_size(), *tensor.stride()[1:]),
-        )
-        for tensor in (q, k, value, gate, beta)
+    d_output = value
+    scale = 128**-0.5
+    qkv = (
+        tuple(t.transpose(1, 2).contiguous().transpose(1, 2) for t in (q, k, value))
+        if permuted
+        else _unbind_fused_projection(q, k, value)
+    )
+    operands = (*qkv, *_unbind_fused_projection(gate, beta))
+    assert not any(t.is_contiguous() for t in operands)
+    # TMA accepts the head-major seed without normalizing its strides before the driver.
+    seed = state.transpose(0, 1).contiguous().transpose(0, 1) if stateful else None
+    forward = (*operands, seed, cu_seqlens, scale, False, False, stateful, 0)
+    if stateful:
+        backward_op = chunk_gdn_warpdrive_packed_bwd_with_state_op
+        backward = (*operands, d_output, seed, None if permuted else state, cu_seqlens, scale)
+    else:
+        backward_op = chunk_gdn_warpdrive_packed_bwd_op
+        backward = (*operands, d_output, cu_seqlens, False, scale)
+
+    for op, args in ((chunk_gdn_warpdrive_packed_fwd_op, forward), (backward_op, backward)):
+        compact = tuple(arg.contiguous() if isinstance(arg, torch.Tensor) else arg for arg in args)
+        expected, actual = op(*compact), op(*args)
+        for result, reference in zip(actual, expected, strict=True):
+            assert result.is_contiguous()
+            torch.testing.assert_close(result, reference, rtol=0, atol=0)
+        torch.library.opcheck(op, args, test_utils=("test_schema", "test_faketensor", "test_aot_dispatch_dynamic"))
+
+
+def test_public_gdn_warpdrive_fused_qkv_projection_gradients_are_compact() -> None:
+    """V unbound from a fused QKV projection trains with the bits of compact operands and hands
+    autograd a compact output and compact cotangents."""
+    q, k, value, gate, beta, _state, cu_seqlens = make_gdn_test_inputs(
+        (65, 63), key_heads=2, value_heads=2, dtype=torch.bfloat16, seed=323
     )
     d_output = torch.randn_like(value)
-    arguments = (*inputs, d_output, cu_seqlens)
-    actual = chunk_gdn_warpdrive_packed_bwd_op(*arguments, False, 128**-0.5)
-    with FakeTensorMode() as mode:
-        fake_arguments = tuple(mode.from_tensor(tensor) for tensor in arguments)
-        fake = chunk_gdn_warpdrive_packed_bwd_op(*fake_arguments, False, 128**-0.5)
+    compact = tuple(tensor.detach().requires_grad_() for tensor in (q, k, value))
+    expected = chunk_gdn(*compact, gate, beta, cu_seqlens=cu_seqlens, impl="fused")[0]
+    expected_gradients = torch.autograd.grad(expected, compact, d_output)
 
-    expected_strides = tuple(tensor.stride() for tensor in inputs)
-    assert tuple(tensor.stride() for tensor in actual) == expected_strides
-    assert tuple(tensor.stride() for tensor in fake) == expected_strides
+    qkv = torch.stack((q, k, value), dim=2).detach().requires_grad_()
+    seen = []
+
+    def record(gradient: torch.Tensor) -> None:
+        seen.append(gradient.is_contiguous())
+
+    unbound = qkv.unbind(2)
+    for tensor in unbound:
+        tensor.register_hook(record)
+    actual = chunk_gdn(*unbound, gate, beta, cu_seqlens=cu_seqlens, impl="fused")[0]
+    (actual_qkv_gradient,) = torch.autograd.grad(actual, qkv, d_output)
+    assert actual.is_contiguous()
+    assert seen == [True, True, True]
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    for actual_gradient, expected_gradient in zip(actual_qkv_gradient.unbind(2), expected_gradients, strict=True):
+        torch.testing.assert_close(actual_gradient, expected_gradient, rtol=0, atol=0)
 
 
 # Each case is a fresh subprocess (a device assert poisons the CUDA context). Every state mode
