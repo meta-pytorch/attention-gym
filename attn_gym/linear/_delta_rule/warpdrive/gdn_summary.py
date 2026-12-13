@@ -632,7 +632,7 @@ class GdnSummary(WarpSpecialized):
         k_load, v_load = make_ragged_tmas(load_op, (k, v), box_layout, tma_slots, heads)
         tma_tinv, mTinv_t = cpasync.make_tiled_tma_atom(load_op, mTinv, box_layout, (B_T, B_T))
         count = cute.make_tensor(work_count.iterator, cute.make_layout(1))
-        bound = self.work.bind((work_items, count), limit=LastEntry(count))
+        bound = self.work.bind(work_items, limit=LastEntry(count))
         self.kernel.set_name_prefix(self.get_name())
         self.kernel(
             k_load,

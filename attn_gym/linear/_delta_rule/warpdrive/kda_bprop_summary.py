@@ -1061,7 +1061,7 @@ class KdaBpropSummary(WarpSpecialized):
             for name in ("Kdecay32", "Qdecay32"):
                 layouts[name] = cute.make_layout((d_k * B_T, DECAY_STAGES))
         count = cute.make_tensor(work_count.iterator, cute.make_layout(1))
-        bound = self.work.bind((work_items, count), limit=LastEntry(count))
+        bound = self.work.bind(work_items, limit=LastEntry(count))
         self.kernel.set_name_prefix(self.get_name())
         self.kernel(
             q_load,
