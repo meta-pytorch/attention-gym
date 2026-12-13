@@ -1,9 +1,18 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Triton lowering of the shared paged-state routing contract."""
+"""Triton lowering of the shared paged-state routing contract, and the state movement that
+lets an unpaged forward serve a paged call (NOTE [Paged piece chain] in the warpdrive KDA
+driver)."""
 
+from __future__ import annotations
+
+import torch
 import triton
 import triton.language as tl
+
+from attn_gym._backends.triton.utils import ptr_offset
+
+_BLOCK = 1024
 
 
 @triton.jit
@@ -29,4 +38,102 @@ def resolve_paged_state(
     return slot, active, load_initial
 
 
-__all__ = ["resolve_paged_state"]
+@triton.jit
+def block_offsets(BLOCK: tl.constexpr, USE_INT64_OFFSETS: tl.constexpr):
+    """Return this program's element offsets, widened before the block product can overflow."""
+    block = tl.program_id(0)
+    if USE_INT64_OFFSETS:
+        block = block.to(tl.int64)
+    return block * BLOCK + tl.arange(0, BLOCK)
+
+
+@triton.jit(do_not_specialize=["slot_stride"])
+def _move_state_tile(
+    state_cache,
+    state_indices,
+    has_initial_state,
+    states,
+    cu_seqlens,
+    output,
+    slot_stride,
+    output_strides,
+    STATE_SIZE: tl.constexpr,
+    DIM_V: tl.constexpr,
+    FEATURES: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Gather or scatter one state tile. Null scatters zero the corresponding token interval instead."""
+    tiles: tl.constexpr = tl.cdiv(STATE_SIZE, BLOCK)
+    program = tl.program_id(0).to(tl.int64)
+    sequence = program // tiles
+    first = (program % tiles) * BLOCK
+    lanes = tl.arange(0, BLOCK)
+    offset = first + lanes
+    slot, active, load = resolve_paged_state(
+        sequence, state_indices, has_initial_state, True, has_initial_state is not None
+    )
+    pooled = state_cache + slot * slot_stride + offset
+    dense = states + sequence * STATE_SIZE + offset
+    if output is None:
+        tl.store(dense, tl.load(pooled, mask=load & (offset < STATE_SIZE), other=0), mask=offset < STATE_SIZE)
+    else:
+        begin = tl.load(cu_seqlens + sequence).to(tl.int64)
+        end = tl.load(cu_seqlens + sequence + 1).to(tl.int64)
+        if active:
+            # A resumed empty slot must keep its storage bits, even a BF16 NaN payload.
+            if (begin != end) | ~load:
+                tl.store(pooled, tl.load(dense, mask=offset < STATE_SIZE, other=0), mask=offset < STATE_SIZE)
+        else:
+            count = (end - begin) * FEATURES
+            for start in range(first, count, tiles * BLOCK):
+                element = start + lanes
+                feature = element % FEATURES
+                row = (begin + element // FEATURES, feature // DIM_V, feature % DIM_V)
+                tl.store(output + ptr_offset(row, output_strides), 0, mask=element < count)
+
+
+def gather_paged_states(
+    state_cache: torch.Tensor,
+    state_indices: torch.Tensor,
+    has_initial_state: torch.Tensor | None,
+    out: torch.Tensor,
+) -> None:
+    """Gather into contiguous ``out[N,H,V,K]``, converting to its dtype. A non-positive route
+    or a zero entry in the optional bool/uint8 ``has_initial_state`` mask gathers zeros."""
+    size = out.shape[1:].numel()
+    grid = (len(state_indices) * triton.cdiv(size, _BLOCK),)
+    _move_state_tile[grid](
+        state_cache, state_indices, has_initial_state, out, None, None, state_cache.stride(0), (), size, 1, 1, _BLOCK
+    )
+
+
+def scatter_paged_states(
+    final_state: torch.Tensor,
+    output: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    state_indices: torch.Tensor,
+    state_cache: torch.Tensor,
+    has_initial_state: torch.Tensor | None,
+) -> None:
+    """Apply paged routes to an unpaged forward's results: store ``final_state[i]`` (contiguous
+    ``[N, H, V, K]``) into slot ``state_indices[i]`` of ``state_cache``, converted to its dtype,
+    and zero the ``[T, H, V]`` output rows of sequences with a null route. A resumed empty slot is untouched."""
+    size = final_state.shape[1:].numel()
+    grid = (len(state_indices) * triton.cdiv(size, _BLOCK),)
+    _move_state_tile[grid](
+        state_cache,
+        state_indices,
+        has_initial_state,
+        final_state,
+        cu_seqlens,
+        output,
+        state_cache.stride(0),
+        output.stride(),
+        size,
+        output.shape[2],
+        output.shape[1:].numel(),
+        _BLOCK,
+    )
+
+
+__all__ = ["block_offsets", "gather_paged_states", "resolve_paged_state", "scatter_paged_states"]

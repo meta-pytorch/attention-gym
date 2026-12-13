@@ -15,19 +15,31 @@ def validate_has_initial_state(
     has_initial_state: torch.Tensor | None,
     num_sequences: int,
     device: torch.device,
+    *,
+    dtype: torch.dtype = torch.bool,
 ) -> None:
-    """Validate the optional per-sequence fresh-slot mask."""
+    """Validate the public bool mask or its byte-oriented driver ABI."""
     if has_initial_state is None:
         return
     if (
         has_initial_state.shape != (num_sequences,)
-        or has_initial_state.dtype != torch.bool
+        or has_initial_state.dtype != dtype
         or not has_initial_state.is_contiguous()
         or has_initial_state.device != device
     ):
         raise ValueError(
-            "has_initial_state must be a contiguous bool tensor with one entry per sequence on the inputs' device"
+            f"has_initial_state must be a contiguous {dtype} tensor with one entry per sequence on the inputs' device"
         )
+
+
+def validate_state_indices(indices: torch.Tensor, num_sequences: int, device: torch.device) -> None:
+    if (
+        indices.shape != (num_sequences,)
+        or indices.dtype != torch.int32
+        or not indices.is_contiguous()
+        or indices.device != device
+    ):
+        raise ValueError(f"state_indices must be contiguous int32 of shape ({num_sequences},) on {device}")
 
 
 def validate_state_pool(
@@ -101,13 +113,7 @@ class PagedState:
     ) -> PagedState:
         """Validate the common pool ABI and return its routing metadata."""
         validate_state_pool(cache, heads=heads, value_dim=value_dim, key_dim=key_dim, device=device)
-        if (
-            indices.shape != (num_sequences,)
-            or indices.dtype != torch.int32
-            or not indices.is_contiguous()
-            or indices.device != device
-        ):
-            raise ValueError(f"state_indices must be contiguous int32 of shape ({num_sequences},)")
+        validate_state_indices(indices, num_sequences, device)
         validate_has_initial_state(has_initial_state, num_sequences, device)
         # Alias checks use a non-traceable C++ predicate, so only opaque backend
         # implementations request them. Public graph-visible validation stays structural.
@@ -125,4 +131,4 @@ class PagedState:
         return None if self.has_initial_state is None else self.has_initial_state.view(torch.uint8)
 
 
-__all__ = ["PagedState", "validate_has_initial_state", "validate_state_pool"]
+__all__ = ["PagedState", "validate_has_initial_state", "validate_state_indices", "validate_state_pool"]

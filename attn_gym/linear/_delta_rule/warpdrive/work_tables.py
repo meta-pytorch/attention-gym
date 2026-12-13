@@ -71,6 +71,7 @@ import torch
 from cuda.bindings import driver as cuda
 from cutlass import Float32, Int32, Int64, cute
 
+from attn_gym._backends.cute.device import upper_bound
 from attn_gym.warpdrive import (
     Local,
     OneShot,
@@ -1356,15 +1357,7 @@ def piece_item_bounds(b_t: cutlass.Constexpr[int], n_heads_out, mCuPieces, mRowB
     table (``mSlotRows`` None), else the sequence's first main slot ``mSlotRows[seq] //
     n_heads_out`` plus the slot within the sequence; the last filled slot stores
     ``final_state``, slot 0 ``d_initial_state``."""
-    lo = Int32(0)
-    hi = Int32(mRowBase.shape[0]) - Int32(2)
-    while lo < hi:
-        mid = (lo + hi + Int32(1)) >> Int32(1)
-        if mRowBase[mid] <= item:
-            lo = mid
-        else:
-            hi = mid - Int32(1)
-    batch_idx = lo
+    batch_idx = upper_bound(mRowBase, item, Int32(1), Int32(mRowBase.shape[0]) - 1) - 1
     local = item - mRowBase[batch_idx]
     slot_in_seq = local // n_heads_out
     head_idx = local - slot_in_seq * n_heads_out
