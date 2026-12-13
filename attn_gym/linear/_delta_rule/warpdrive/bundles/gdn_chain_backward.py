@@ -115,6 +115,7 @@ def chain_backward_head_host(
     dgate: cute.Tensor,
     stream: cuda.CUstream,
 ) -> None:
+    series_op, series_sms = series_cfg
     piece_chain.launch_chain_tables(
         B_T,
         piece_slots,
@@ -134,6 +135,8 @@ def chain_backward_head_host(
         rows=tinv_rows,
         row_count=tinv_row_count,
         rows_b_t=B_T,
+        # With at most one row per CTA, sorting cannot shorten the critical path.
+        num_ctas=series_sms,
         tail_rows=dgate,
     )
     tinv_op, tinv_sms = tinv_cfg
@@ -178,7 +181,6 @@ def chain_backward_head_host(
             None,
             stream,
         )
-    series_op, series_sms = series_cfg
     series_op.launch(
         k,
         v,
