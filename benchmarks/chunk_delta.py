@@ -60,6 +60,9 @@ CASES = (
     # [Length-aware chain plan] in attn_gym/linear/_delta_rule/warpdrive/drivers/plan.py).
     # A/B with --length-aware-tokens 0 and off.
     *(Case(f"packed_8x{length}_h16", (length,) * 8, 16, 16, None, None) for length in (1024, 3072, 4096, 8192)),
+    # Two backward pieces per sequence (2 * N * H <= SMs < 3 * N * H on 152 SMs): CHAIN_COST_BWD in
+    # the warpdrive GDN driver.
+    *(Case(f"packed_4x{length}_h16", (length,) * 4, 16, 16, None, None) for length in (2048, 4096, 8192)),
     Case("packed_skewed_h16", (16384, 8192, 4096, 2048, 1024, 512, 256, 256), 16, 16, None, None),
     Case("packed_30k_plus7_h16", (30000, 300, 500, 400, 256, 600, 300, 412), 16, 16, None, None),
 )
