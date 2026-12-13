@@ -8,6 +8,7 @@ import dis
 import enum
 import functools
 import hashlib
+import importlib.machinery
 import importlib.util
 import inspect
 import os
@@ -23,10 +24,13 @@ from typing import Any
 
 from .target import CompileTarget
 
-CACHE_FORMAT_VERSION = 5
+CACHE_FORMAT_VERSION = 6
 
-# The top-level package that ships this module. Keys hash the modules under it a kernel imports.
+# (import name, source directory); an editable install need not name its directory after its package.
+_PackageRoots = tuple[tuple[str, Path], ...]
+# The top-level package that ships warpdrive.
 _PACKAGE_ROOT = Path(__file__).resolve().parents[__name__.count(".") - 1]
+_WARPDRIVE_ROOTS: _PackageRoots = ((__name__.partition(".")[0], _PACKAGE_ROOT),)
 # String literals shaped like dotted module names count as imports, e.g. import_module("pkg.x").
 _MODULE_NAME = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*")
 
@@ -64,29 +68,46 @@ def _imported_names(source: Path, package: str) -> Iterator[str]:
                 yield value
 
 
+def _package_path(source: Path, roots: _PackageRoots) -> Path | None:
+    """The package-qualified path, independent of the checkout containing the source."""
+    for name, root in roots:
+        if source.is_relative_to(root):
+            return Path(name) / source.relative_to(root)
+    return None
+
+
 @functools.cache
-def _direct_imports(source: Path) -> frozenset[Path]:
+def _import_source(name: str, roots: _PackageRoots) -> Path | None:
+    top, _, rest = name.partition(".")
+    locations = [str(root) for root_name, root in roots if root_name == top]
+    if not locations:
+        return None
+    if not rest:
+        init = Path(locations[0]) / "__init__.py"
+        return init if init.is_file() else None
+    # Resolve one component at a time within the allowed package, without importing parent
+    # packages. The path finder respects package shadowing and split namespace packages.
+    for part in rest.split("."):
+        spec = importlib.machinery.PathFinder.find_spec(part, locations)
+        if spec is None:
+            return None
+        locations = spec.submodule_search_locations or []
+    return Path(spec.origin) if spec.origin and spec.origin.endswith(".py") else None
+
+
+@functools.cache
+def _direct_imports(source: Path, roots: _PackageRoots = _WARPDRIVE_ROOTS) -> frozenset[Path]:
     """Return the package modules ``source`` may import.
 
     Parent ``__init__`` files that ``import pkg.sub.module`` runs implicitly are not followed;
     only an explicit import of the package reaches their names.
     """
-    top = _PACKAGE_ROOT.parent
-    # A caller outside the package cannot reach it by relative import.
-    package = ".".join(source.parent.relative_to(top).parts) if source.is_relative_to(top) else ""
-    found: set[Path] = set()
-    for name in _imported_names(source, package):
-        if name.partition(".")[0] != _PACKAGE_ROOT.name:
-            continue
-        module = top.joinpath(*name.split("."))
-        for path in (module.with_suffix(".py"), module / "__init__.py"):
-            if path.is_file():
-                found.add(path)
-                break
-    return frozenset(found)
+    label = _package_path(source, roots)
+    package = ".".join(label.parent.parts) if label else ""
+    return frozenset(filter(None, (_import_source(name, roots) for name in _imported_names(source, package))))
 
 
-def module_closure(source: Path) -> tuple[Path, ...]:
+def module_closure(source: Path, roots: _PackageRoots = _WARPDRIVE_ROOTS) -> tuple[Path, ...]:
     """Return ``source`` and every package module it transitively imports, sorted.
 
     A compiled kernel inlines whatever package code runs while tracing, module-level constants
@@ -99,22 +120,28 @@ def module_closure(source: Path) -> tuple[Path, ...]:
         current = pending.pop()
         if current not in seen:
             seen.add(current)
-            pending.extend(_direct_imports(current) - seen)
+            pending.extend(_direct_imports(current, roots) - seen)
     return tuple(sorted(seen))
 
 
 def _hash_module_closure(hasher: Any, module_name: str) -> bool:
     """Hash an imported module's ``module_closure``; False when it has no Python source."""
-    module_file = getattr(sys.modules.get(module_name), "__file__", None)
+    module = sys.modules.get(module_name)
+    module_file = getattr(module, "__file__", None)
     if module_file is None or not module_file.endswith(".py"):
         return False
-    for path in module_closure(Path(module_file)):
-        # Package-relative labels let checkouts and installs share entries. Only the caller
-        # itself can live outside the package.
-        if path.is_relative_to(_PACKAGE_ROOT):
-            _hash_file(hasher, path.relative_to(_PACKAGE_ROOT).as_posix(), path)
-        else:
-            _hash_file(hasher, module_name, path)
+    roots = _WARPDRIVE_ROOTS
+    # Under python -m, __name__ is __main__ but the spec still identifies the package.
+    top = (module.__spec__.name if module.__spec__ else module_name).partition(".")[0]
+    if top != roots[0][0]:
+        roots += tuple((top, Path(p).resolve()) for p in getattr(sys.modules.get(top), "__path__", ()))
+    # Sort by logical labels, not the machine-dependent order of the two package directories.
+    files = [
+        ((_package_path(path, roots) or Path(module_name)).as_posix(), path)
+        for path in module_closure(Path(module_file), roots)
+    ]
+    for label, path in sorted(files):
+        _hash_file(hasher, label, path)
     return True
 
 

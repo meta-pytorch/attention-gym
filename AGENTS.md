@@ -201,15 +201,16 @@ Compile every CuTeDSL kernel through a module-level function decorated with `@ji
 full contract and the `cutedsl-tunable-kernel-template` skill for the tuning adapter. Entries
 live under `WARPDRIVE_CACHE_DIR` (default `$XDG_CACHE_HOME/warpdrive`). A disk entry is reused
 until the compile arguments, compile target, toolchain versions, codegen environment variables
-(`attn_gym/warpdrive/cache/_key.py`), or the source of the compile module and every `attn_gym`
-module it imports transitively change. Imports are found statically, so:
+(`attn_gym/warpdrive/cache/_key.py`), or the source of the compile module or its transitive
+imports in its own top-level package or `attn_gym` changes. Imports are found statically, so:
 
 - Reach traced code with ordinary `import`/`from` statements (or a string-literal
   `importlib.import_module("attn_gym.x.y")`); computed module names are invisible.
 - `import pkg.sub.module` does not hash `pkg/sub/__init__.py`; keep `__init__` files to
   re-exports.
-- Use `extra_sources=(...)` only for files read while tracing or code outside `attn_gym`; never
-  for modules already imported. For a class defined outside the compile module's imports, include
+- Use `extra_sources=(...)` for files read while tracing or code the scan cannot reach (such
+  as generated code or helpers in a third package), not for statically reached modules. For a
+  class defined outside the compile module's imports, include
   `module_source_digest(cls.__module__)` in its `__cute_cache_key__()`.
 - Host-only code tracing never runs may be imported at call time by relative name
   (`importlib.import_module(".mod", __package__)`) to stay out of the key; never traced code.

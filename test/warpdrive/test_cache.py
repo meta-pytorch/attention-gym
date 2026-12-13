@@ -4,7 +4,9 @@ import gc
 import importlib.util
 import multiprocessing
 import os
+import shutil
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -872,14 +874,13 @@ def __getattr__(name):
 
 @pytest.fixture
 def synthetic_package(tmp_path, monkeypatch):
-    """Import ``SYNTHETIC_PACKAGE`` as ``pkg`` and treat it as the package the key follows."""
+    """Make ``SYNTHETIC_PACKAGE`` importable as an external package named ``pkg``."""
     root = tmp_path / "pkg"
     for name, source in SYNTHETIC_PACKAGE.items():
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(source)
     monkeypatch.syspath_prepend(str(tmp_path))
-    monkeypatch.setattr(cute_key, "_PACKAGE_ROOT", root)
     yield root
     for name in [name for name in sys.modules if name == "pkg" or name.startswith("pkg.")]:
         del sys.modules[name]
@@ -902,6 +903,8 @@ def test_cache_namespace_changes_only_with_imported_sources(synthetic_package, m
 def test_callers_outside_the_package_key_on_their_package_imports(synthetic_package, tmp_path_factory, monkeypatch):
     """A compile function outside the package keys on its own file and package imports."""
     pytest.importorskip("cutlass")
+    # Stand in for warpdrive so edits to its imports need not touch the checkout.
+    monkeypatch.setattr(cute_key, "_WARPDRIVE_ROOTS", (("pkg", synthetic_package),))
     caller = tmp_path_factory.mktemp("outside") / "outside_kernels.py"
     caller.write_text(
         "import pkg.sub.leaf\nfrom attn_gym.warpdrive.cache.jit import jit_cache\n\n"
@@ -924,6 +927,58 @@ def test_callers_outside_the_package_key_on_their_package_imports(synthetic_pack
     package_edited = namespace_after_editing(synthetic_package / "relative.py")
     assert package_edited != baseline
     assert namespace_after_editing(caller) != package_edited
+
+
+def test_package_run_as_main_hashes_its_own_and_warpdrive_sources(tmp_path: Path):
+    """A ``python -m`` entry keys on its package's relative imports and warpdrive behind them."""
+    # A private copy lets us edit a warpdrive dependency without importing a compiler or torch.
+    cache = tmp_path / "attn_gym/warpdrive/cache"
+    cache.mkdir(parents=True)
+    for package in (cache, cache.parent, cache.parent.parent):
+        (package / "__init__.py").touch()
+    for name in ("_key.py", "target.py"):
+        shutil.copyfile(Path(cute_key.__file__).with_name(name), cache / name)
+
+    checkout = tmp_path / "a"
+    files = {
+        "a/model/kernels/entry.py": "from ..helper import digest\nprint(digest(__name__))\n",
+        "a/model/helper.py": (
+            "import third_party\nfrom .tiles.constants import TILE\n"
+            "from attn_gym.warpdrive.cache._key import module_source_digest as digest\n"
+        ),
+        # The regular tiles package in the second namespace portion shadows the first directory.
+        "a/model/tiles/constants.py": "TILE = 0\n",
+        "model/tiles/__init__.py": "",
+        "model/tiles/constants.py": "TILE = 32\n",
+        "third_party.py": "VERSION = 1\n",
+    }
+    for name, content in files.items():
+        source = tmp_path / name
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text(content)
+
+    def digest() -> str:
+        return subprocess.check_output(
+            [sys.executable, "-m", "model.kernels.entry"],
+            cwd=checkout,
+            env={**os.environ, "PYTHONPATH": str(tmp_path)},
+            text=True,
+            timeout=30,
+        ).strip()
+
+    baseline = digest()
+    # Changing the absolute sort order of the two packages must not affect the key.
+    checkout = checkout.rename(tmp_path / "z")
+    (checkout / "model/cli.py").write_text("COMMAND = 'run'\n")
+    (checkout / "model/tiles/constants.py").write_text("TILE = -1\n")
+    (tmp_path / "third_party.py").write_text("VERSION = 2\n")
+    assert digest() == baseline
+    (tmp_path / "model/tiles/constants.py").write_text("TILE = 64\n")
+    new_tile = digest()
+    assert new_tile != baseline, "missed the model's transitive relative import"
+    with (cache / "target.py").open("a") as source:
+        source.write("\n# edited compiler dependency\n")
+    assert digest() != new_tile, "missed warpdrive behind the model helper"
 
 
 def test_module_source_digest_follows_the_module_closure(synthetic_package):
