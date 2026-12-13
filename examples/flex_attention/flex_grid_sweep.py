@@ -44,9 +44,7 @@ torch._dynamo.config.recompile_limit = 1000000
 # from attn_gym.masks import causal_mask
 # MASK_MOD = causal_mask
 
-MASK_MOD = (
-    None  # Set to your mask_mod callable (e.g., causal_mask or generate_sliding_window(...))
-)
+MASK_MOD = None  # Set to your mask_mod callable (e.g., causal_mask or generate_sliding_window(...))
 SCORE_MOD = None  # Set to your score_mod callable (e.g., generate_alibi_bias(...))
 
 
@@ -303,9 +301,7 @@ def sweep_forward_configs(
     best_config = None
 
     for config in tqdm(configs, desc="Forward configs", unit="config"):
-        time_us, success = benchmark_fwd_config(
-            query, key, value, block_mask, config, score_mod=score_mod
-        )
+        time_us, success = benchmark_fwd_config(query, key, value, block_mask, config, score_mod=score_mod)
 
         result = {
             "config": {
@@ -429,12 +425,8 @@ def main(
     dtype = dtype_map[dtype_str]
 
     # Get descriptive names for printing
-    mask_descriptor = (
-        f"{MASK_MOD.__module__}.{MASK_MOD.__name__}" if MASK_MOD is not None else "none"
-    )
-    score_descriptor = (
-        f"{SCORE_MOD.__module__}.{SCORE_MOD.__name__}" if SCORE_MOD is not None else "none"
-    )
+    mask_descriptor = f"{MASK_MOD.__module__}.{MASK_MOD.__name__}" if MASK_MOD is not None else "none"
+    score_descriptor = f"{SCORE_MOD.__module__}.{SCORE_MOD.__name__}" if SCORE_MOD is not None else "none"
 
     print("\nConfiguration:")
     print(f"  mask_mod: {mask_descriptor}")
@@ -451,13 +443,9 @@ def main(
     block_mask = None
     if MASK_MOD is not None:
         try:
-            block_mask = torch.compile(create_block_mask)(
-                MASK_MOD, None, None, S, S, device="cuda"
-            )
+            block_mask = torch.compile(create_block_mask)(MASK_MOD, None, None, S, S, device="cuda")
         except Exception as exc:
-            raise RuntimeError(
-                f"Failed to create block mask using mask_mod '{mask_descriptor}'."
-            ) from exc
+            raise RuntimeError(f"Failed to create block mask using mask_mod '{mask_descriptor}'.") from exc
         print(f"Block mask sparsity: {block_mask.sparsity():.2f}%")
         print(f"Block mask density: {(100 - block_mask.sparsity()):.2f}%")
     else:

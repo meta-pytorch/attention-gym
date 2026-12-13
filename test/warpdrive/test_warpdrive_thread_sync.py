@@ -190,9 +190,7 @@ def test_unchecked_copy_drain_only_waives_its_own_origin():
             check(f"{mark}{tail}\n{_COPY}\n{BEFORE}{_TEARDOWN}")
     # A commented-out .file directive must not turn an ordinary source line into an opt-out.
     bogus_file = f'/*\n.file 2 "{UNCHECKED_COPY_DRAIN_FILE}"\n*/'
-    assert [f.rule for f in check(f"{bogus_file}\n.loc 2 7 1\n{_COPY}\n{BEFORE}{_TEARDOWN}")] == [
-        "copy-drain"
-    ]
+    assert [f.rule for f in check(f"{bogus_file}\n.loc 2 7 1\n{_COPY}\n{BEFORE}{_TEARDOWN}")] == ["copy-drain"]
     assert [f.rule for f in check(f"{WAIT}\n{mark}\n{_COPY}\n{BEFORE}{_TEARDOWN}")] == ["after"]
 
 
@@ -234,10 +232,7 @@ def test_checker_tmem_copy_needs_a_completion_witness_on_the_empty_path():
         f"@%p3 bra NO_WAIT;\n{_FULL_WAIT}\nret;\nNO_WAIT:",
         # The producer's acquire of an initially EMPTY stage is not a tail. Even if its
         # parity toggles, it may finish the last item without waiting for the final release.
-        (
-            f"mov.u32 %r2, 1;\nLOOP:\n{WAIT}\nmbarrier.arrive.shared.b64 _, [%r8];\n"
-            "xor.b32 %r2, %r2, 1; @%p8 bra LOOP;"
-        ),
+        (f"mov.u32 %r2, 1;\nLOOP:\n{WAIT}\nmbarrier.arrive.shared.b64 _, [%r8];\nxor.b32 %r2, %r2, 1; @%p8 bra LOOP;"),
         _FULL_WAIT.replace("0, 10000000", "1, 10000000"),
     ):
         assert orphan_copies(kernel(guard, not_a_handoff))
@@ -260,9 +255,7 @@ def test_checker_tmem_copy_needs_a_completion_witness_on_the_empty_path():
     ],
 )
 def test_tmem_copy_completion_by_the_issuer(handoff, unwitnessed):
-    assert (
-        "copy-drain" in _rules(_COPY, handoff, BEFORE, _TEARDOWN, teardown_barrier=2)
-    ) == unwitnessed
+    assert ("copy-drain" in _rules(_COPY, handoff, BEFORE, _TEARDOWN, teardown_barrier=2)) == unwitnessed
 
 
 @pytest.mark.parametrize(
@@ -362,10 +355,7 @@ def test_checker_scopes_inline_labels():
     [
         ".visible .entry k(\n\t.param .u64 p\n)\n{\n\tbar.sync 3, 128;\n{LD}\n\tret;\n}\n",
         ".visible .entry k(.param .u64 p) { bar.sync 3, 128;\n{LD}\n\tret; }\n",
-        (
-            ".visible .entry k\n(\n\t.param .u64 p\n)\n.maxntid 128, 1, 1\n"
-            "{\n\tbar.sync 3, 128;\n{LD}\n\tret;\n}"
-        ),
+        (".visible .entry k\n(\n\t.param .u64 p\n)\n.maxntid 128, 1, 1\n{\n\tbar.sync 3, 128;\n{LD}\n\tret;\n}"),
         (
             '.file 1 "a{b}.py" // }\n.global .b32 g[2] = {0, 1};\n'
             ".visible .entry k(.param .u64 p) {bar.sync 3, 128; {LD} ret;}"
@@ -405,9 +395,7 @@ THREADS = 128
 
 @cute.jit
 def _st(taddr, value):
-    inline_ptx(
-        "tcgen05.st.sync.aligned.32x32b.x1.b32 [$0], {$1};", read_only_args=[Int32(taddr), value]
-    )
+    inline_ptx("tcgen05.st.sync.aligned.32x32b.x1.b32 [$0], {$1};", read_only_args=[Int32(taddr), value])
 
 
 @cute.jit
@@ -435,9 +423,7 @@ class SyncToy(WarpSpecialized):
     def __init__(self, skip: str | None = None):
         self.skip = skip  # b's fwd consume skips this fence (a needed one)
         self.fwd = Ring(2, Threads, Warps, commit_fence="tmem_store", release_fence="tmem_load")
-        self.back = Ring(
-            1, Threads, Threads, sync="named", commit_fence="tmem_store", release_fence="tmem_load"
-        )
+        self.back = Ring(1, Threads, Threads, sync="named", commit_fence="tmem_store", release_fence="tmem_load")
         self.done = NamedBarrier(threads=2 * THREADS)
         self.tmem_plan = TmemPlan().region("x", 32, slots=2).region("y", 32).region("z", 32)
 
@@ -550,9 +536,7 @@ def test_tcgen05_roles_alone_take_the_fences(requires_blackwell, tmp_path):
     op = Gemm()
     _, found = _ptx_findings(compile_gemm, op, tmp_path)
     assert not found, "\n".join(f.describe() for f in found)
-    assert [op._issues_tcgen05(r) for r in op._ws_roles] == [
-        r.role in ("mma", "epilogue") for r in op._ws_roles
-    ]
+    assert [op._issues_tcgen05(r) for r in op._ws_roles] == [r.role in ("mma", "epilogue") for r in op._ws_roles]
 
 
 def test_teardown_completes_tmem_accesses(requires_blackwell, tmp_path):
@@ -588,9 +572,7 @@ def test_persistent_gemm_ptx_is_fenced(requires_blackwell, tmp_path, pair):
 
 
 @pytest.mark.parametrize("kernel", ["grouped", "persistent", "persistent_late"])
-def test_gemm_epilogue_completes_its_loads_before_releasing_the_accumulator(
-    requires_blackwell, tmp_path, kernel
-):
+def test_gemm_epilogue_completes_its_loads_before_releasing_the_accumulator(requires_blackwell, tmp_path, kernel):
     """The MMA role overwrites a released accumulator stage for the next tile, so the epilogue's
     release follows ``tcgen05.wait::ld`` (ISA 9.7.18.6.4.4): its registers holding the loaded
     values do not order the memory (9.7.18.6.4.5), and the teardown's wait comes too late."""

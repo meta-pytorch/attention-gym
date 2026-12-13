@@ -185,14 +185,10 @@ def allgather_overlap_attention(q, k, v, ctx: CPContext) -> torch.Tensor:
     with kernel_stage("cp/allgather-overlap/kv-gather", ctx.annotate):
         pending_kv = start_kv_all_gather(k, v, ctx)
     with kernel_stage("cp/allgather-overlap/attention-local", ctx.annotate):
-        local_out, local_lse = compiled_flex_with_lse(
-            q, k, v, ctx.masks["local"], ctx.kernel_options
-        )
+        local_out, local_lse = compiled_flex_with_lse(q, k, v, ctx.masks["local"], ctx.kernel_options)
     with kernel_stage("cp/allgather-overlap/attention-remote", ctx.annotate):
         kv = wait_kv_all_gather(pending_kv, k, v, ctx)
-        remote_out, remote_lse = compiled_flex_with_lse(
-            q, kv[0], kv[1], ctx.masks["remote"], ctx.kernel_options
-        )
+        remote_out, remote_lse = compiled_flex_with_lse(q, kv[0], kv[1], ctx.masks["remote"], ctx.kernel_options)
     with kernel_stage("cp/allgather-overlap/merge", ctx.annotate):
         out, _ = compiled_merge_partials(local_out, local_lse, remote_out, remote_lse)
     return out
@@ -221,8 +217,7 @@ def ulysses_attention(q, k, v, ctx: CPContext) -> torch.Tensor:
         with kernel_stage(f"{name}/attention-g{group}", ctx.annotate):
             # (P, h, S/P, D) indexed by source rank -> (1, h, S, D) in rank-ordered zigzag layout.
             full_seq = [
-                wait(x).permute(1, 0, 2, 3).reshape(1, x.shape[1], -1, x.shape[3])
-                for x in (group_q, group_k, group_v)
+                wait(x).permute(1, 0, 2, 3).reshape(1, x.shape[1], -1, x.shape[3]) for x in (group_q, group_k, group_v)
             ]
             out, _ = compiled_flex_with_lse(*full_seq, ctx.masks["ulysses"], ctx.kernel_options)
             heads, dim = out.shape[1], out.shape[3]
@@ -322,9 +317,7 @@ def make_ring_channels(
     next_rank = (layout.rank + 1) % layout.world_size
     return RingChannels(
         *(
-            CopyEngineChannel(
-                group, prev_rank, next_rank, 2, part_shape, torch.bfloat16, device, timeout_ms
-            )
+            CopyEngineChannel(group, prev_rank, next_rank, 2, part_shape, torch.bfloat16, device, timeout_ms)
             for _ in range(2)
         )
     )
@@ -445,9 +438,7 @@ def make_global_mask_mod(kind: str, seq_len: int, window: int, num_docs: int):
             def doc_id(pos):
                 return sum((pos >= start).to(torch.int32) for start in starts)
 
-            return lambda b, h, q_pos, kv_pos: (
-                (q_pos >= kv_pos) & (doc_id(q_pos) == doc_id(kv_pos))
-            )
+            return lambda b, h, q_pos, kv_pos: (q_pos >= kv_pos) & (doc_id(q_pos) == doc_id(kv_pos))
     raise ValueError(f"unknown mask {kind!r}")
 
 
@@ -455,9 +446,7 @@ def build_masks(
     layout: CPLayout, device: torch.device, block_size: tuple[int, int], global_mask_mod
 ) -> dict[str, BlockMask]:
     def make(mask_mod, q_len: int, kv_len: int) -> BlockMask:
-        return compiled_create_block_mask(
-            mask_mod, 1, None, q_len, kv_len, device=device, BLOCK_SIZE=block_size
-        )
+        return compiled_create_block_mask(mask_mod, 1, None, q_len, kv_len, device=device, BLOCK_SIZE=block_size)
 
     rank, shard_len, seq_len = layout.rank, layout.shard_len, layout.seq_len
 
@@ -684,9 +673,7 @@ def runnable_styles(cfg: Config, world_size: int) -> list[str]:
         groups = {Style.ULYSSES: 1, Style.ULYSSES_OVERLAP: cfg.head_groups}.get(style)
         if groups and cfg.kv_heads % (world_size * groups) != 0:
             if dist.get_rank() == 0:
-                print(
-                    f"skipping {style.value}: kv_heads must be divisible by {world_size * groups}"
-                )
+                print(f"skipping {style.value}: kv_heads must be divisible by {world_size * groups}")
             continue
         styles.append(style.value)
     return styles
@@ -730,14 +717,10 @@ def run(cfg: Config) -> None:
     kv_part = (1, cfg.kv_heads, layout.shard_len, cfg.head_dim)
     ring = gather = None
     if "ring" in styles:
-        ring = make_ring_channels(
-            transport, layout, dist.group.WORLD, kv_part, device, cfg.symm_timeout_ms
-        )
+        ring = make_ring_channels(transport, layout, dist.group.WORLD, kv_part, device, cfg.symm_timeout_ms)
     copy_engine = transport is Transport.COPY_ENGINE
     if copy_engine and {"allgather", "allgather-overlap"} & set(styles):
-        gather = CopyEngineAllGather(
-            dist.group.WORLD, 2, kv_part, 2, torch.bfloat16, device, cfg.symm_timeout_ms
-        )
+        gather = CopyEngineAllGather(dist.group.WORLD, 2, kv_part, 2, torch.bfloat16, device, cfg.symm_timeout_ms)
     gib = 2 * math.prod(kv_part) * 2 / 2**30  # one K/V shard pair, bf16
     persistent_gib = {
         "ring": 4 * gib if copy_engine else 0.0,  # two channels x two slots
@@ -770,9 +753,7 @@ def run(cfg: Config) -> None:
         )
         if cfg.validate:
             check_against_reference(cfg, style, ctx, device)
-        fwd_ms, step_ms, peak_gib, trace = benchmark_style(
-            cfg, style, ctx, (q, k, v, grad_out), device, transport
-        )
+        fwd_ms, step_ms, peak_gib, trace = benchmark_style(cfg, style, ctx, (q, k, v, grad_out), device, transport)
         symm_gib = persistent_gib.get(style, 0.0)
         if layout.rank == 0:
             print(
@@ -878,22 +859,16 @@ def main(
     heads: int = 32,
     kv_heads: int = 8,
     head_dim: int = 128,
-    backend: Annotated[
-        Backend, typer.Option(help="FlexAttention backend; FLASH needs flash-attn-4.")
-    ] = Backend.TRITON,
+    backend: Annotated[Backend, typer.Option(help="FlexAttention backend; FLASH needs flash-attn-4.")] = Backend.TRITON,
     mask: Mask = Mask.CAUSAL,
     window: Annotated[int, typer.Option(help="Sliding-window size.")] = 8192,
     num_docs: Annotated[int, typer.Option(help="Documents for --mask document.")] = 12,
     head_groups: Annotated[int, typer.Option(help="Head groups for ulysses-overlap.")] = 2,
-    styles: Annotated[
-        list[Style] | None, typer.Option("--style", help="Repeat to pick styles (default: all).")
-    ] = None,
+    styles: Annotated[list[Style] | None, typer.Option("--style", help="Repeat to pick styles (default: all).")] = None,
     iters: int = 10,
     transport: Annotated[
         Transport,
-        typer.Option(
-            help="How allgather and ring move K/V; auto uses copy engines within one NVLink domain."
-        ),
+        typer.Option(help="How allgather and ring move K/V; auto uses copy engines within one NVLink domain."),
     ] = Transport.AUTO,
     cuda_graph: Annotated[
         bool, typer.Option(help="Replay each step from a CUDA graph (removes launch overhead).")
@@ -901,9 +876,7 @@ def main(
     validate: Annotated[
         bool, typer.Option(help="Check outputs and gradients against single-device attention.")
     ] = False,
-    results_json: Annotated[
-        Path | None, typer.Option(help="Append one JSON line per style.")
-    ] = None,
+    results_json: Annotated[Path | None, typer.Option(help="Append one JSON line per style.")] = None,
     trace_dir: Annotated[
         Path | None, typer.Option(help="Write merged Perfetto traces (needs transformer-nuggets).")
     ] = None,

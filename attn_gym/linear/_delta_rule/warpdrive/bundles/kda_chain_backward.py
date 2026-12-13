@@ -380,13 +380,9 @@ def build_chain_backward(
     ``intra_chunk_dtypes``. Without ``state_h``, ``state_x`` holds the forward's piece states
     (``_compile_chain_backward``): its entry states (5-d) or its chain's ``X`` (4-d)."""
     if b_t != B_T:
-        raise ValueError(
-            "the warpdrive KDA chain backward serves 16-token chunks of natural-log gates"
-        )
+        raise ValueError("the warpdrive KDA chain backward serves 16-token chunks of natural-log gates")
     saved_x_rank = None if state_h is not None else state_x.ndim
-    if state_x.ndim not in (_SAVED_X_MODES if saved_x_rank else (4,)) or (
-        state_m.dtype != state_x.dtype
-    ):
+    if state_x.ndim not in (_SAVED_X_MODES if saved_x_rank else (4,)) or (state_m.dtype != state_x.dtype):
         raise ValueError("the piece states are fp32, 5-d only as the forward's entry states")
     if saved_x_rank and seed is not None:
         raise ValueError("a chain backward reading the forward's piece states takes no seed")

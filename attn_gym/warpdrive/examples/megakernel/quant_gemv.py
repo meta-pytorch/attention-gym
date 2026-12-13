@@ -142,9 +142,7 @@ def fma_bf16x2(acc0, acc1, w, x, *, loc=None, ip=None):
 @dsl_user_op
 def scale_byte(scales, r: int, *, loc=None, ip=None) -> Int32:
     """Byte ``r`` of a lane's scale word (row ``r`` of its 4): one ``prmt``."""
-    out = inline_asm(
-        [T.i32()], [Int32(scales)], f"prmt.b32 $0, $1, 0, {0x4440 + r:#x};", "=r,r", loc, ip
-    )
+    out = inline_asm([T.i32()], [Int32(scales)], f"prmt.b32 $0, $1, 0, {0x4440 + r:#x};", "=r,r", loc, ip)
     return Int32(out[0])
 
 

@@ -84,9 +84,7 @@ def test_autocast_preserves_strict_winner(paged, device, dtype):
 
 
 def test_deterministic_selection_prefers_lower_ties_and_orders_ids(deterministic_algorithms):
-    args = make_paged_indexer_test_inputs(
-        (1,), (8,), heads=1, head_dim=1, page_size=8, compress_ratio=1, device="cpu"
-    )
+    args = make_paged_indexer_test_inputs((1,), (8,), heads=1, head_dim=1, page_size=8, compress_ratio=1, device="cpu")
     query, cache, weights = args[:3]
     query.fill_(1)
     weights.fill_(1)

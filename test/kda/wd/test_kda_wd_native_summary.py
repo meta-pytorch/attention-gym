@@ -28,12 +28,8 @@ from attn_gym.utils import cdiv
 
 # Direct kernel calls use the same precision as public calls with BF16 Q/K/V.
 PRECISION = {"intra_chunk_dtypes": DEFAULT_INTRA_CHUNK_DTYPES}
-build_warpdrive_state_summaries = partial(
-    state_summary.build_warpdrive_state_summaries, **PRECISION
-)
-build_warpdrive_state_grad_summaries = partial(
-    state_summary.build_warpdrive_state_grad_summaries, **PRECISION
-)
+build_warpdrive_state_summaries = partial(state_summary.build_warpdrive_state_summaries, **PRECISION)
+build_warpdrive_state_grad_summaries = partial(state_summary.build_warpdrive_state_grad_summaries, **PRECISION)
 
 pytestmark = pytest.mark.skipif(
     not cuda_runs_sm100_kernels(),
@@ -85,9 +81,7 @@ def _forbid_fused_factors(monkeypatch: pytest.MonkeyPatch) -> None:
         )
 
 
-def _native_no_state_final(
-    inputs: tuple[torch.Tensor, ...], cu_seqlens: torch.Tensor
-) -> torch.Tensor:
+def _native_no_state_final(inputs: tuple[torch.Tensor, ...], cu_seqlens: torch.Tensor) -> torch.Tensor:
     """Run the output-producing native no-state kernel as an independent B oracle.
 
     ``split=True`` pins the uncut BT16 prefill plan (the split-K table never cuts these short
@@ -162,9 +156,7 @@ def test_native_transition_matches_basis_reference(
 def test_native_two_tile_handoff_matches_fp64(dtype: torch.dtype, monkeypatch) -> None:
     """Native forward/reverse maps hand off both states; outputs, finals, and grads track FP64."""
     inputs, cu = _packed_inputs([64, 65], dtype)
-    prepared = chunk_kda_prepare(
-        *inputs, cu_seqlens=cu, kernel_options={**WARPDRIVE, "autotune": False}
-    )
+    prepared = chunk_kda_prepare(*inputs, cu_seqlens=cu, kernel_options={**WARPDRIVE, "autotune": False})
     _forbid_fused_factors(monkeypatch)
     bounds = torch.stack((cu[:-1], cu[1:]), dim=1)
     maps = prepared.state_summaries(bounds)
@@ -231,9 +223,7 @@ def test_native_selected_bounds(dtype: torch.dtype, heads: int, probe: str, monk
     """
     inputs, cu = _packed_inputs(LENGTHS, dtype, heads=heads)
     do = torch.randn_like(inputs[2])
-    prepared = chunk_kda_prepare(
-        *inputs, cu_seqlens=cu, kernel_options={**WARPDRIVE, "autotune": False}
-    )
+    prepared = chunk_kda_prepare(*inputs, cu_seqlens=cu, kernel_options={**WARPDRIVE, "autotune": False})
     backward = chunk_kda_prepare_backward(
         prepared.saved, do, None, scale=prepared.scale, kernel_options={"autotune": False}
     )
@@ -272,15 +262,11 @@ def test_native_selected_bounds(dtype: torch.dtype, heads: int, probe: str, monk
 
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("transpose_forward_transition", [False, True])
-def test_native_reverse_bias_and_ownership(
-    dtype: torch.dtype, transpose_forward_transition: bool, monkeypatch
-) -> None:
+def test_native_reverse_bias_and_ownership(dtype: torch.dtype, transpose_forward_transition: bool, monkeypatch) -> None:
     """C is exactly native dH0 and neither reverse probe depends on tile ownership/state."""
     inputs, cu = _packed_inputs(LENGTHS, dtype)
     d_output = torch.randn_like(inputs[2])
-    prepared = chunk_kda_prepare(
-        *inputs, cu_seqlens=cu, kernel_options={**WARPDRIVE, "autotune": False}
-    )
+    prepared = chunk_kda_prepare(*inputs, cu_seqlens=cu, kernel_options={**WARPDRIVE, "autotune": False})
     initial = torch.randn(4, 1, 128, 128, device="cuda")
     backward = chunk_kda_prepare_backward(
         prepared.saved, d_output, initial, scale=prepared.scale, kernel_options={"autotune": False}
@@ -449,17 +435,13 @@ def test_native_reverse_matches_fp64(dtype: torch.dtype, gate_value: float) -> N
     do = torch.randn_like(inputs[2])
     scale = 0.25
     maps = [
-        build_warpdrive_state_grad_summaries(
-            *inputs, do, cu, scale, transpose_forward_transition=transpose
-        )
+        build_warpdrive_state_grad_summaries(*inputs, do, cu, scale, transpose_forward_transition=transpose)
         for transpose in (False, True)
     ]
     prepared = chunk_kda_prepare(
         *inputs, cu_seqlens=cu, scale=scale, kernel_options={"backend": "fused", "autotune": False}
     )
-    backward = chunk_kda_prepare_backward(
-        prepared.saved, do, None, scale=scale, kernel_options={"autotune": False}
-    )
+    backward = chunk_kda_prepare_backward(prepared.saved, do, None, scale=scale, kernel_options={"autotune": False})
     maps.append(backward.state_grad_summaries(_bounds([[0, 129]])))
     references = []
     for precision in (torch.float64, torch.float32):

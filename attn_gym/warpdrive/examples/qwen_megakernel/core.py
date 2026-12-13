@@ -93,8 +93,7 @@ EXPERT_GROUPS = 4  # batched MoE: rows per expert, each a quarter of its gate/up
 # Reason for the compute role's thread-sync fence skips (tcgen05 engines; the CUDA-core one
 # issues no tcgen05 ops, so they are no-ops there).
 COMPUTE_TMEM_FENCED = (
-    "the compute warps touch TMEM only in the engine's acc loads, which the acc wait and release "
-    "fence"
+    "the compute warps touch TMEM only in the engine's acc loads, which the acc wait and release fence"
 )
 
 QKV, ATTN, OPROJ, GATEUP, DOWN, LMHEAD, ROUTER, REDUCE, NORM = range(9)
@@ -314,9 +313,7 @@ class QwenDecodeMegakernel(WarpSpecialized):
         layer, then the LM head, each over that slice of the table."""
         check_model(model)
         if not 1 <= batch <= self.max_batch:
-            raise ValueError(
-                f"batch must be in [1, {self.max_batch}] for this engine, got {batch}"
-            )
+            raise ValueError(f"batch must be in [1, {self.max_batch}] for this engine, got {batch}")
         self.batch = batch
         # Batched MoE: rows per (layer, expert) over the tokens routed there (``route_batch``).
         self.moe_batched = model.is_moe and batch > 1
@@ -354,10 +351,7 @@ class QwenDecodeMegakernel(WarpSpecialized):
         # (8 positions per warp per block) tilings fix the compute role's size.
         compute = (roles or {}).get("compute")
         if compute is not None and [len(r) for r in compute.warps] != [COMPUTE_WARPS]:
-            raise ProtocolError(
-                f"roles['compute'] must be one instance of {COMPUTE_WARPS} warps, got "
-                f"{compute.warps}"
-            )
+            raise ProtocolError(f"roles['compute'] must be one instance of {COMPUTE_WARPS} warps, got {compute.warps}")
         self.roles = roles
         if splits is None:
             # A batch multiplies the attention rows: split each sequence's KV that much less.
@@ -503,11 +497,7 @@ class QwenDecodeMegakernel(WarpSpecialized):
                 tile = layer * (self.hidden // self.rows) + a
                 k_tiles = self.oproj_k_tiles
                 w = load_tiles(w, tma_o, g_o, tile, b * k_tiles, k_tiles, "W")
-            elif (
-                (op == REDUCE)
-                | (op == NORM)
-                | (((op == GATEUP) | (op == DOWN)) & self.moe_batched)
-            ):
+            elif (op == REDUCE) | (op == NORM) | (((op == GATEUP) | (op == DOWN)) & self.moe_batched):
                 pass  # no weights, or loaded above
             elif op == GATEUP:
                 tile = layer * (2 * self.inter // self.rows) + a
@@ -670,9 +660,7 @@ class QwenDecodeMegakernel(WarpSpecialized):
                 if blk0 == blk1:
                     self.publish_empty_partial(p, layer, a, split, t, epoch, tid)
                 else:
-                    w = self.attention(
-                        p, chans[0], layer, a, split, t, pos, epoch, tid, warp, lane, row
-                    )
+                    w = self.attention(p, chans[0], layer, a, split, t, pos, epoch, tid, warp, lane, row)
                     chans = (w, *chans[1:])
             elif op == REDUCE:
                 self.reduce_slots(p, layer, a, epoch, tid, row)
@@ -928,9 +916,7 @@ class QwenDecodeMegakernel(WarpSpecialized):
                             publish(p.x_mid, index, y[e], epoch)
 
     @cute.jit
-    def gather_expert_inputs(
-        self, p: MegakernelParams, op, layer, e, epoch, xs, tid, warp, lane, row
-    ):
+    def gather_expert_inputs(self, p: MegakernelParams, op, layer, e, epoch, xs, tid, warp, lane, row):
         """Batched MoE expert row: its token list into EXP, then input row i = entry i's token's
         normalized MLP input (gate/up) or that token's rank's activation slot (down). Rows past
         the count are stale; their MMA columns are discarded."""
@@ -1125,14 +1111,10 @@ class QwenDecodeMegakernel(WarpSpecialized):
             # trip for all their words), every ``groups``-th such run.
             step = groups * REDUCE_TOKENS
             for t in cutlass.range(group * REDUCE_TOKENS, self.batch, step, unroll=1):
-                self.reduce_tokens(
-                    p, base, parts, out, layer, out_layer, col, t, REDUCE_TOKENS, epoch, row
-                )
+                self.reduce_tokens(p, base, parts, out, layer, out_layer, col, t, REDUCE_TOKENS, epoch, row)
 
     @cute.jit
-    def reduce_tokens(
-        self, p, base, parts, out, layer, out_layer, col, t0, count: cutlass.Constexpr, epoch, row
-    ):
+    def reduce_tokens(self, p, base, parts, out, layer, out_layer, col, t0, count: cutlass.Constexpr, epoch, row):
         """Residual column col of tokens t0 .. t0 + count - 1 (those below the batch)."""
         vals = cute.make_rmem_tensor((count * (DOWN_SPLITS + 1),), Float32)
         segments = []
@@ -1162,9 +1144,7 @@ class QwenDecodeMegakernel(WarpSpecialized):
         return (index * self.splits + split) * 2 + k
 
     @cute.jit
-    def gemv(
-        self, p: MegakernelParams, chans, env, op, layer, a, b, epoch, xbuf, warp, lane, row_index
-    ):
+    def gemv(self, p: MegakernelParams, chans, env, op, layer, a, b, epoch, xbuf, warp, lane, row_index):
         """The row's 32-row weight tiles through ``self.engine``, each result published by
         ``epilogue`` (the LM head runs ``b`` tiles per row); returns the channel ends."""
         k_tiles, row_tiles = self.gemv_tiles(op, b)
@@ -1199,9 +1179,7 @@ class QwenDecodeMegakernel(WarpSpecialized):
         return k_tiles, row_tiles
 
     @cute.jit
-    def epilogue(
-        self, p: MegakernelParams, op, layer, a, b, tile, vals, row, epoch, xbuf, warp, lane
-    ):
+    def epilogue(self, p: MegakernelParams, op, layer, a, b, tile, vals, row, epoch, xbuf, warp, lane):
         """Publish one tile's results: ``vals[t]`` is token t's dot product of tile row ``row``,
         valid on the lanes the engine says own it."""
         if cutlass.const_expr(self.moe_batched):
@@ -1508,9 +1486,7 @@ class QwenDecodeMegakernel(WarpSpecialized):
             lo = bf16_round(weight[e] * bf16_round(x[e] * rinv))
             hi = bf16_round(weight[2 + e] * bf16_round(x[2 + e] * rinv))
             head[base + e] = bf16_round(bf16_round(lo * cos[e]) + bf16_round(-hi * sin[e]))
-            head[base + 64 + e] = bf16_round(
-                bf16_round(hi * cos[2 + e]) + bf16_round(lo * sin[2 + e])
-            )
+            head[base + 64 + e] = bf16_round(bf16_round(hi * cos[2 + e]) + bf16_round(lo * sin[2 + e]))
 
     # ----------------------------------------------------------------- kernel
 
@@ -1528,9 +1504,7 @@ class QwenDecodeMegakernel(WarpSpecialized):
             "KV": kv_stages(self.stages),
             "X": cute.make_layout((self.x_buffers, x_stride), stride=(x_stride, 1)),
             "RED": cute.make_layout((COMPUTE_WARPS,)),
-            "ATT": cute.make_layout(
-                (COMPUTE_WARPS + 1, self.att_stride), stride=(self.att_stride, 1)
-            ),
+            "ATT": cute.make_layout((COMPUTE_WARPS + 1, self.att_stride), stride=(self.att_stride, 1)),
             "QKVS": cute.make_layout(((self.per_row + 2) * HEAD_DIM,)),
             "ROUTE": cute.make_layout((2, self.route_width), stride=(self.route_width, 1)),
         }
@@ -1729,9 +1703,7 @@ def check_model(model: QwenConfig):
     if model.hidden_size % (4 * COMPUTE_THREADS):
         raise ValueError(f"hidden size must be a multiple of {4 * COMPUTE_THREADS}")
     if mlp_width(model) % (DOWN_SPLITS * COMPUTE_THREADS):
-        raise ValueError(
-            f"MLP width {mlp_width(model)} must be a multiple of {DOWN_SPLITS * COMPUTE_THREADS}"
-        )
+        raise ValueError(f"MLP width {mlp_width(model)} must be a multiple of {DOWN_SPLITS * COMPUTE_THREADS}")
     if model.is_moe:
         if model.num_experts not in (32, 64, 128, 256):
             raise ValueError(f"need 32, 64, 128 or 256 experts, got {model.num_experts}")

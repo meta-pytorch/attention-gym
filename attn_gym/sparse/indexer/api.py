@@ -60,9 +60,7 @@ def _validate_inputs(
         raise TypeError(f"causal must be a bool, got {type(causal).__name__}.")
 
     if not isinstance(compress_ratio, int) or isinstance(compress_ratio, bool):
-        raise TypeError(
-            f"compress_ratio must be a Python int, got {type(compress_ratio).__name__}."
-        )
+        raise TypeError(f"compress_ratio must be a Python int, got {type(compress_ratio).__name__}.")
     if compress_ratio < 1:
         raise ValueError(f"compress_ratio must be positive, got {compress_ratio}.")
     if compress_ratio != 1 and not causal:
@@ -87,9 +85,7 @@ def _validate_inputs(
     if k.shape[0] != batch or k.shape[2] != head_dim:
         raise ValueError(f"k must have shape [B={batch}, S, D={head_dim}], got {list(k.shape)}.")
     if tuple(weights.shape) != (batch, queries, heads):
-        raise ValueError(
-            f"weights must have shape {[batch, queries, heads]}, got {list(weights.shape)}."
-        )
+        raise ValueError(f"weights must have shape {[batch, queries, heads]}, got {list(weights.shape)}.")
 
     # --- dtype and optional FP8 scales ---
     validate_precision(q, k, weights, q_scale, k_scale)
@@ -98,9 +94,7 @@ def _validate_inputs(
     if k.device != q.device:
         raise ValueError(f"k must be on the same device as q, but got {k.device} and {q.device}.")
     if weights.device != q.device:
-        raise ValueError(
-            f"weights must be on the same device as q, but got {weights.device} and {q.device}."
-        )
+        raise ValueError(f"weights must be on the same device as q, but got {weights.device} and {q.device}.")
 
     # --- topk range ---
     if topk < 0:
@@ -241,12 +235,8 @@ def lightning_indexer(
 
     selected_impl = resolve_impl(impl)
     q_scale, k_scale = unpack_block_scales(scales)
-    _validate_inputs(
-        q, k, weights, topk, causal, compress_ratio, cu_seqlens, cu_seqlens_k, q_scale, k_scale
-    )
-    options = validate_kernel_options(
-        kernel_options, KERNEL_OPTION_SPEC, op_name="lightning_indexer"
-    )
+    _validate_inputs(q, k, weights, topk, causal, compress_ratio, cu_seqlens, cu_seqlens_k, q_scale, k_scale)
+    options = validate_kernel_options(kernel_options, KERNEL_OPTION_SPEC, op_name="lightning_indexer")
     match selected_impl:
         case Impl.REFERENCE:
             from .impl import reference

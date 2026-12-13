@@ -28,12 +28,8 @@ def make_inputs(
     tokens = sum(lengths) if physical_tokens is None else physical_tokens
     shape = (1, tokens, heads, 128)
     if misaligned:
-        value = torch.randn(tokens * heads * 128 + 1, device="cuda", dtype=torch.bfloat16)[
-            1:
-        ].view(shape)
-        d_output = torch.randn(tokens * heads * 128 + 1, device="cuda", dtype=torch.bfloat16)[
-            1:
-        ].view(shape)
+        value = torch.randn(tokens * heads * 128 + 1, device="cuda", dtype=torch.bfloat16)[1:].view(shape)
+        d_output = torch.randn(tokens * heads * 128 + 1, device="cuda", dtype=torch.bfloat16)[1:].view(shape)
     else:
         value = torch.randn(shape, device="cuda", dtype=torch.bfloat16)
         d_output = torch.randn_like(value)
@@ -74,9 +70,7 @@ def test_ragged_daqk_persistent_matches_static_over_capacity():
 
     static = chunk_kda_bwd_daqk(value, d_output, schedule=ScheduleRequest.STATIC, **kwargs)
     persistent = chunk_kda_bwd_daqk(value, d_output, schedule=ScheduleRequest.PERSISTENT, **kwargs)
-    torch.testing.assert_close(
-        persistent[:, :active_tokens], static[:, :active_tokens], rtol=0, atol=0
-    )
+    torch.testing.assert_close(persistent[:, :active_tokens], static[:, :active_tokens], rtol=0, atol=0)
 
 
 def test_ragged_daqk_forced_int64_matches_default(monkeypatch):

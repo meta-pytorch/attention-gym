@@ -211,9 +211,7 @@ def expert_args(w: LayerWeights) -> tuple[torch.Tensor, ...]:
         return (w.w13, w.w2, stub, stub)
     pair = (w.w13, w.w2)
     weights = tuple(q.weight.view(torch.int32).view(q.experts * q.rows, -1) for q in pair)
-    scales = tuple(
-        q.scale.view(torch.int32).view(q.experts * q.rows // ROWS, q.subtiles, -1) for q in pair
-    )
+    scales = tuple(q.scale.view(torch.int32).view(q.experts * q.rows // ROWS, q.subtiles, -1) for q in pair)
     return weights + scales
 
 
@@ -329,9 +327,7 @@ class MessageGates:
     ``message_queries`` (``(layers, GATES, hidden)`` fp32) and the pass's launches read
     (``layer``)."""
 
-    def __init__(
-        self, core: tuple[LayerWeights, ...], message_queries: torch.Tensor, tokens: int = 1
-    ):
+    def __init__(self, core: tuple[LayerWeights, ...], message_queries: torch.Tensor, tokens: int = 1):
         down = torch.stack([torch.stack([g.down for g in w.gates]) for w in core])
         if down.shape[2] != GATE_RANK:
             raise ValueError(f"the kernels' message gates have rank {GATE_RANK}")
@@ -468,9 +464,7 @@ class InklingVisitMegakernel:
         smem_bytes = device_smem_bytes(device)
         self.launches = {
             (full, messages, *fmt): Launch(
-                visit_kernel_for(
-                    config, full, messages, *fmt, tokens, smem_bytes=smem_bytes, checked=checked
-                ),
+                visit_kernel_for(config, full, messages, *fmt, tokens, smem_bytes=smem_bytes, checked=checked),
                 build_visit_table,
                 device,
                 trace,
@@ -605,9 +599,7 @@ class InklingVisitMegakernel:
         return out
 
     @contextmanager
-    def traced(
-        self, w: LayerWeights, layer: int, messages: bool = False
-    ) -> Iterator[ProfileSession]:
+    def traced(self, w: LayerWeights, layer: int, messages: bool = False) -> Iterator[ProfileSession]:
         """A ``trace_session`` of a ``trace="globaltimer"`` runner's launch of layer ``layer``
         (weights ``w``, with message gates or without): launch it once inside the block; after
         exit, ``session.ranges`` hold its ranges (work-item payloads index ``launch_of(...)
@@ -771,9 +763,7 @@ def check_feature_visits(config: InklingConfig):
     ``FEATURE_VISITS`` as the previous visit's output (``block_states``): the visits must exist,
     and none may restart a core pass (whose input is the prelude's output)."""
     if max(FEATURE_VISITS) >= config.num_visits:
-        raise ValueError(
-            f"feature visits {FEATURE_VISITS} need more than {config.num_visits} visits"
-        )
+        raise ValueError(f"feature visits {FEATURE_VISITS} need more than {config.num_visits} visits")
     restarts = {v for v, layer, p in config.visits() if layer == config.loop_start and p}
     if restarts & set(FEATURE_VISITS):
         raise ValueError(f"feature visits {FEATURE_VISITS} must not restart a core pass")
@@ -820,9 +810,7 @@ class InklingDecoder:
 
         def runners(tokens: int, gates: MessageGates, args: dict | None = None) -> StepRunners:
             return StepRunners(
-                InklingVisitMegakernel(
-                    config, weights.layers, device=device, tokens=tokens, args=args
-                ),
+                InklingVisitMegakernel(config, weights.layers, device=device, tokens=tokens, args=args),
                 InklingMsgMegakernel(config, gates, device),
                 InklingHeadMegakernel(weights, device=device, tokens=tokens),
                 gates,
@@ -855,18 +843,14 @@ class InklingDecoder:
             calls.append((compile_msg_kernel, runners.msg.launch.op))
         return calls + [(compile_head_kernel, runners.head.launch.op)]
 
-    def __call__(
-        self, token: torch.Tensor, pos: torch.Tensor, cache: InklingCache
-    ) -> torch.Tensor:
+    def __call__(self, token: torch.Tensor, pos: torch.Tensor, cache: InklingCache) -> torch.Tensor:
         """One decode step of the one-element int64 ``token`` at the one-element device
         position ``pos`` (int32 avoids a cast); writes the caches there and returns fp32 logits
         ``(vocab,)`` (a buffer the next step overwrites). Syncs nothing, so ``pos`` is not
         checked: the caller keeps ``0 <= pos < cache.max_len``."""
         return self.step(self.token_runners, token.reshape(1), pos, cache)
 
-    def decode_block(
-        self, tokens: torch.Tensor, pos: torch.Tensor, cache: InklingCache, features=False
-    ):
+    def decode_block(self, tokens: torch.Tensor, pos: torch.Tensor, cache: InklingCache, features=False):
         """The step over ``block_tokens`` consecutive int64 ``tokens`` at positions ``pos ..
         pos + block_tokens - 1`` (``pos`` a one-element device position): writes the caches
         there and returns fp32 logits ``(block_tokens, vocab)``, token t's at row t (a buffer
@@ -892,9 +876,7 @@ class InklingDecoder:
         self.block_features[:, -1].copy_(runners.head.normed)
         return logits, self.block_features
 
-    def step(
-        self, runners: StepRunners, tokens: torch.Tensor, pos: torch.Tensor, cache: InklingCache
-    ) -> torch.Tensor:
+    def step(self, runners: StepRunners, tokens: torch.Tensor, pos: torch.Tensor, cache: InklingCache) -> torch.Tensor:
         """The launches of one step of ``tokens`` (as many as ``runners`` take) on
         ``runners``; the head's logits."""
         config, weights = self.config, self.weights

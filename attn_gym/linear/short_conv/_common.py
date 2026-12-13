@@ -96,10 +96,7 @@ def unrolled_dot(
 ):
     """Build a descending compile-time convolution dot product."""
     last_tap = width - 1
-    value = (
-        inputs[(None, input_offset + last_tap)].load().to(Float32)
-        * weights[(None, last_tap)].load()
-    )
+    value = inputs[(None, input_offset + last_tap)].load().to(Float32) * weights[(None, last_tap)].load()
     for step in cutlass.range_constexpr(width - 1):
         tap = width - 2 - step
         if cutlass.const_expr(explicit_fma):
@@ -111,11 +108,7 @@ def unrolled_dot(
                 value,
             )
         else:
-            value = (
-                value
-                + inputs[(None, input_offset + tap)].load().to(Float32)
-                * weights[(None, tap)].load()
-            )
+            value = value + inputs[(None, input_offset + tap)].load().to(Float32) * weights[(None, tap)].load()
     return value
 
 
@@ -178,11 +171,7 @@ def load_paged_history(
         state_offset = width - 1 + input_time - sequence_start
         state_groups = cute.zipped_divide(state, (1, 1, channels_per_thread))
         if resumes_history(has_initial_state, sequence):
-            values.store(
-                state_groups[((0, 0, None), (slot, state_offset, channel_group))]
-                .load()
-                .to(Float32)
-            )
+            values.store(state_groups[((0, 0, None), (slot, state_offset, channel_group))].load().to(Float32))
     return values.load()
 
 
@@ -213,9 +202,7 @@ def history_dot(
         if input_time >= sequence_start:
             input_value.store(inputs[(None, input_offset + tap)].load().to(Float32))
         elif cutlass.const_expr(state_indices is None):
-            input_value.store(
-                load_history(state, sequence, input_time, sequence_start, channel_group, width)
-            )
+            input_value.store(load_history(state, sequence, input_time, sequence_start, channel_group, width))
         else:
             input_value.store(
                 load_paged_history(
@@ -324,9 +311,7 @@ class ShortConvKernel(WarpSpecialized):
     def input_group(self, x: cute.Tensor, batch, time, channel_group):
         """Select one channel group of ``[B, T, C]`` input through its batch and token strides."""
         x_groups = cute.zipped_divide(x, (1, 1, self.channels_per_thread))
-        return x_groups[
-            ((0, 0, None), (self.upcast_offset(batch), self.upcast_offset(time), channel_group))
-        ]
+        return x_groups[((0, 0, None), (self.upcast_offset(batch), self.upcast_offset(time), channel_group))]
 
     @cute.jit
     def row_group(self, groups: cute.Tensor, batch, time, tokens, channel_group):

@@ -23,9 +23,7 @@ def test_basic_correctness(dtype, packed):
 
     offsets = torch.tensor([0, 2], dtype=torch.int32)
     metadata = {"cu_seqlens": offsets, "cu_seqlens_k": offsets} if packed else {}
-    actual = lightning_indexer(
-        q.to(dtype), k.to(dtype), w.to(dtype), 1, impl="reference", **metadata
-    )
+    actual = lightning_indexer(q.to(dtype), k.to(dtype), w.to(dtype), 1, impl="reference", **metadata)
 
     assert actual.shape == (1, 2, 1)
     # t=0: dot with k0=1, k1=0 -> winner is 0
@@ -44,12 +42,8 @@ def test_basic_correctness(dtype, packed):
     ],
 )
 def test_reference_selection(batch, tokens, heads, dim, topk, causal, ratio, dtype):
-    inputs = make_indexer_test_inputs(
-        tokens, heads, dim, dtype, batch=batch, compress_ratio=ratio, device="cpu"
-    )
-    actual = lightning_indexer(
-        *inputs, topk, causal=causal, compress_ratio=ratio, impl="reference"
-    )
+    inputs = make_indexer_test_inputs(tokens, heads, dim, dtype, batch=batch, compress_ratio=ratio, device="cpu")
+    actual = lightning_indexer(*inputs, topk, causal=causal, compress_ratio=ratio, impl="reference")
     assert_indexer_selection(actual, *inputs, topk, causal, ratio)
 
 

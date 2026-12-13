@@ -23,16 +23,10 @@ def _device(backend):
 
 
 def _backend_kwargs(backend):
-    return (
-        {"impl": "reference"}
-        if backend == "reference"
-        else {"kernel_options": {"backend": backend}}
-    )
+    return {"impl": "reference"} if backend == "reference" else {"kernel_options": {"backend": backend}}
 
 
-def _inputs(
-    device="cpu", dtype=torch.float64, *, share_kv=True, head_dim=16, capacity=0, heads=None
-):
+def _inputs(device="cpu", dtype=torch.float64, *, share_kv=True, head_dim=16, capacity=0, heads=None):
     cu_q = torch.tensor([0, 0, 3, 12, 12, 17, 17], device=device, dtype=torch.int32)
     cu_k = torch.tensor([0, 0, 0, 2, 2, 3, 3], device=device, dtype=torch.int32)
     heads = (16 if device == "cuda" else 2) if heads is None else heads
@@ -41,9 +35,7 @@ def _inputs(
         torch.randn(1, heads, 17 + capacity, head_dim, device=device, dtype=dtype) * 0.2,
         torch.randn(1, kv_heads, 17 + capacity, head_dim, device=device, dtype=dtype) * 0.2,
         torch.randn(1, kv_heads, 3 + capacity, head_dim, device=device, dtype=dtype) * 0.2,
-        torch.linspace(
-            -0.7, 0.9, heads, device=device, dtype=torch.float32 if device == "cuda" else dtype
-        ),
+        torch.linspace(-0.7, 0.9, heads, device=device, dtype=torch.float32 if device == "cuda" else dtype),
     ]
     for tensor in tensors:
         tensor.requires_grad_()
@@ -58,9 +50,7 @@ def _per_document(tensors, indices, cu_q, cu_k, window):
     outputs, lses = [], []
     # The test oracle knows the CPU offsets; production must not inspect device values.
     q_offsets, k_offsets = cu_q.cpu().tolist(), cu_k.cpu().tolist()
-    for q_start, q_end, k_start, k_end in zip(
-        q_offsets[:-1], q_offsets[1:], k_offsets[:-1], k_offsets[1:]
-    ):
+    for q_start, q_end, k_start, k_end in zip(q_offsets[:-1], q_offsets[1:], k_offsets[:-1], k_offsets[1:]):
         if q_start == q_end:
             continue
         result, aux = gather_attn(
@@ -170,11 +160,7 @@ def test_empty_sparse_pool_and_attention_have_zero_output_gradients(backend, wit
         **_backend_kwargs(backend),
     )
     assert torch.equal(out, torch.zeros_like(out))
-    expected_lse = (
-        sink[None, :, None].expand_as(aux.lse)
-        if with_sink
-        else torch.full_like(aux.lse, -torch.inf)
-    )
+    expected_lse = sink[None, :, None].expand_as(aux.lse) if with_sink else torch.full_like(aux.lse, -torch.inf)
     torch.testing.assert_close(aux.lse, expected_lse.to(aux.lse.dtype))
     inputs = [q, local, sparse] + ([sink] if with_sink else [])
     for gradient in torch.autograd.grad(out.sum(), inputs):
@@ -204,14 +190,10 @@ def test_packed_reference_fullgraph_and_dynamic_offsets():
 
 @pytest.mark.parametrize("backend", ["reference", "triton", "cute"])
 @pytest.mark.parametrize("poison_start,checked_tokens", [(2, 12), (3, 17)])
-def test_unused_sparse_storage_cannot_poison_another_document(
-    backend, poison_start, checked_tokens
-):
+def test_unused_sparse_storage_cannot_poison_another_document(backend, poison_start, checked_tokens):
     device = _device(backend)
     dtype = torch.float64 if backend == "reference" else torch.bfloat16
-    tensors, indices, cu_q, cu_k = _inputs(
-        device, dtype, head_dim=512 if backend == "cute" else 16, capacity=3
-    )
+    tensors, indices, cu_q, cu_k = _inputs(device, dtype, head_dim=512 if backend == "cute" else 16, capacity=3)
     q, local, sparse, sink = tensors
     kwargs = dict(
         sliding_window_size=7,
@@ -239,9 +221,7 @@ def test_packed_gpu_matches_per_document_forward_backward(
     _device(backend)
 
     dim = 512 if backend == "cute" else 64
-    tensors, indices, cu_q, cu_k = _inputs(
-        "cuda", torch.bfloat16, share_kv=share_kv, head_dim=dim, heads=heads
-    )
+    tensors, indices, cu_q, cu_k = _inputs("cuda", torch.bfloat16, share_kv=share_kv, head_dim=dim, heads=heads)
     if index_dtype == torch.int64:
         indices = indices.to(index_dtype)
         indices[..., -2] = 2**32 + 1  # Would become a valid local index if narrowed too early.
@@ -265,9 +245,7 @@ def test_packed_gpu_matches_per_document_forward_backward(
     )
     # LSE is FP32: allow dot-product accumulation and exp/log rounding, not BF16 output error.
     fp32_eps = torch.finfo(torch.float32).eps
-    torch.testing.assert_close(
-        aux.lse.double(), high_lse, atol=8 * dim * fp32_eps, rtol=8 * fp32_eps
-    )
+    torch.testing.assert_close(aux.lse.double(), high_lse, atol=8 * dim * fp32_eps, rtol=8 * fp32_eps)
     grad = torch.randn_like(actual) * 0.2
     high_grads = torch.autograd.grad(high, high_inputs, grad.double())
     low_grads = torch.autograd.grad(low, low_inputs, grad)
@@ -326,17 +304,10 @@ def test_packed_triton_fullgraph_dynamic_capacities(gather_attn_single_config, s
     for step, capacity in enumerate((6, 15), start=2):
         tensors, indices, cu_q, cu_k = _inputs("cuda", torch.bfloat16, capacity=capacity)
         if strided:
-            tensors[0] = (
-                tensors[0].transpose(1, 2).contiguous().transpose(1, 2).detach().requires_grad_()
-            )
+            tensors[0] = tensors[0].transpose(1, 2).contiguous().transpose(1, 2).detach().requires_grad_()
             # Keep the last dimension contiguous while exercising strided local/sparse KV.
             for i in (1, 2):
-                tensors[i] = (
-                    tensors[i]
-                    .detach()
-                    .repeat_interleave(step, dim=2)[:, :, ::step]
-                    .requires_grad_()
-                )
+                tensors[i] = tensors[i].detach().repeat_interleave(step, dim=2)[:, :, ::step].requires_grad_()
         q, local, sparse, sink = tensors
         kwargs = {
             "sliding_window_size": 7,
@@ -353,18 +324,14 @@ def test_packed_triton_fullgraph_dynamic_capacities(gather_attn_single_config, s
         for actual_grad, expected_grad in zip(actual_grads, expected_grads):
             torch.testing.assert_close(actual_grad, expected_grad)
         with torch.no_grad():
-            torch.testing.assert_close(
-                compiled(q, local, sparse, indices, sink, **kwargs), expected
-            )
+            torch.testing.assert_close(compiled(q, local, sparse, indices, sink, **kwargs), expected)
     # Grad mode requires separate graphs; changing capacities/strides must not add any.
     assert counter.frame_count == 2
 
 
 @pytest.mark.parametrize("changed_offsets", ["query", "sparse"])
 @pytest.mark.parametrize("backend", ["triton", "cute"])
-def test_packed_backward_rejects_changed_boundaries(
-    gather_attn_single_config, changed_offsets, backend
-):
+def test_packed_backward_rejects_changed_boundaries(gather_attn_single_config, changed_offsets, backend):
     _device(backend)
     tensors, indices, cu_q, cu_k = _inputs(
         "cuda", torch.bfloat16, capacity=3, head_dim=512 if backend == "cute" else 16
@@ -415,11 +382,7 @@ def test_reverse_map_preserves_local_selection_multiplicity(packed, dtype):
         indices = indices.transpose(1, 2).contiguous().transpose(1, 2)
         queries, bounds = _build_index_query_map(indices, 6, cu_q, cu_k)
         expected = [[] for _ in range(6)]
-        intervals = (
-            zip(q_offsets, q_offsets[1:], k_offsets, k_offsets[1:])
-            if packed
-            else [(0, tokens, 0, 6)]
-        )
+        intervals = zip(q_offsets, q_offsets[1:], k_offsets, k_offsets[1:]) if packed else [(0, tokens, 0, 6)]
         for qs, qe, ks, ke in intervals:
             for query in range(qs, qe):
                 for index in values:

@@ -51,26 +51,20 @@ def test_reference_checks_reject_mismatches(monkeypatch, mismatch):
         pytest.param([[(0, 15)], [(15, 31)]], id="contiguous-2"),
         pytest.param([[(0, 10)], [(10, 20)], [(20, 31)]], id="contiguous-3"),
         pytest.param([[(0, 7), (23, 31)], [(7, 15), (15, 23)]], id="zigzag-2"),
-        pytest.param(
-            [[(0, 5), (25, 31)], [(5, 10), (20, 25)], [(10, 15), (15, 20)]], id="zigzag-3"
-        ),
+        pytest.param([[(0, 5), (25, 31)], [(5, 10), (20, 25)], [(10, 15), (15, 20)]], id="zigzag-3"),
     ],
 )
 @pytest.mark.parametrize("validate", [False, True])
 def test_batch_shards_the_same_global_stream(fragments, validate, training):
     offsets = (0, 5, 17, 31)
     world_size = len(fragments)
-    plans = [
-        ContextParallelPlan.from_fragments(offsets, fragments, rank) for rank in range(world_size)
-    ]
+    plans = [ContextParallelPlan.from_fragments(offsets, fragments, rank) for rank in range(world_size)]
     reference = training.make_context_parallel_batch(
         plans[0], offsets, 4, torch.device("cpu"), conv_history=3, validate=True
     )
     rng_state = torch.get_rng_state()
     batches = [
-        training.make_context_parallel_batch(
-            plan, offsets, 4, torch.device("cpu"), conv_history=3, validate=validate
-        )
+        training.make_context_parallel_batch(plan, offsets, 4, torch.device("cpu"), conv_history=3, validate=validate)
         for plan in plans
     ]
     # Batch construction has its own data seeds and must not perturb model initialization.
@@ -87,9 +81,7 @@ def test_batch_shards_the_same_global_stream(fragments, validate, training):
         assert batch.routing.cp_rank == rank
         assert batch.loss_scale == 1.0 / (offsets[-1] * 4)
         assert batch.terminal_index.tolist() == list(plan.terminal)
-        assert batch.terminal_sequences.tolist() == [
-            plan.subsequences[index].sequence for index in plan.terminal
-        ]
+        assert batch.terminal_sequences.tolist() == [plan.subsequences[index].sequence for index in plan.terminal]
         assert batch.routing.tail_sources.shape[-1] == 3
 
 

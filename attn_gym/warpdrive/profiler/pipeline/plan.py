@@ -178,11 +178,7 @@ class PipelinePlan:
                     "recorded ranges instead of scheduling uniform dependencies."
                 )
 
-        nodes = [
-            (region_name, iteration)
-            for iteration in range(iterations)
-            for region_name in self.regions
-        ]
+        nodes = [(region_name, iteration) for iteration in range(iterations) for region_name in self.regions]
         successors: dict[tuple[str, int], list[tuple[str, int]]] = defaultdict(list)
         indegree: dict[tuple[str, int], int] = dict.fromkeys(nodes, 0)
         concrete_dependencies: list[ScheduledDependency] = []
@@ -204,9 +200,7 @@ class PipelinePlan:
                 )
                 if dependency_key not in seen_dependencies:
                     seen_dependencies.add(dependency_key)
-                    concrete_dependencies.append(
-                        ScheduledDependency(dependency, source[1], target[1])
-                    )
+                    concrete_dependencies.append(ScheduledDependency(dependency, source[1], target[1]))
 
             edge = source, target
             if edge in seen_edges:

@@ -232,9 +232,7 @@ def test_fa4_o_over_q_runs_correctly(requires_blackwell):
 
     torch.manual_seed(0)
     b, h, sq, sk = 2, 3, 640, 512
-    q, k, v = (
-        torch.randn(b, s, h, 128, device="cuda", dtype=torch.bfloat16) for s in (sq, sk, sk)
-    )
+    q, k, v = (torch.randn(b, s, h, 128, device="cuda", dtype=torch.bfloat16) for s in (sq, sk, sk))
     op = FlashAttentionForward(overlap_o_q=True)
     out, lse = torch.empty_like(q), torch.empty(b, h, sq, device="cuda", dtype=torch.float32)
     workspace, sms = op.work.launch_args(q.device)

@@ -86,9 +86,7 @@ def _plain_conv_reference(
     return _depthwise_conv(padded, weight)
 
 
-def _reference(
-    x: torch.Tensor, weight: torch.Tensor, initial_state: torch.Tensor | None = None
-) -> torch.Tensor:
+def _reference(x: torch.Tensor, weight: torch.Tensor, initial_state: torch.Tensor | None = None) -> torch.Tensor:
     return F.silu(_plain_conv_reference(x, weight, initial_state))
 
 
@@ -238,9 +236,7 @@ def _record_input_launches(monkeypatch, *compile_fns):
             compiled = _compile_fn(op)
 
             def launch(x, *launch_args):
-                launches[_compile_fn.__name__].append(
-                    (op.input_alignment, x.data_ptr(), x.stride())
-                )
+                launches[_compile_fn.__name__].append((op.input_alignment, x.data_ptr(), x.stride()))
                 return compiled(x, *launch_args)
 
             return launch
@@ -319,10 +315,7 @@ def _decode_conv(x, weight, activation="silu"):
     x, weight = x.detach(), weight.detach()
     state = x.new_zeros(x.shape[0], weight.shape[1] - 1, x.shape[2])
     return torch.stack(
-        [
-            causal_conv1d_decode(x[:, t].contiguous(), weight, state, activation=activation)
-            for t in range(x.shape[1])
-        ],
+        [causal_conv1d_decode(x[:, t].contiguous(), weight, state, activation=activation) for t in range(x.shape[1])],
         dim=1,
     )
 
@@ -451,9 +444,7 @@ def test_short_conv_folded_batch_grid_matches_pytorch(monkeypatch, channels):
     batch, tokens = 5, 37
     x, weight = _inputs(tokens=tokens, channels=channels, width=4, batch=batch)
     config = ShortConvConfig(32, 1, 1)
-    kernel_options = (
-        ShortConvTunedConfig(config, config, config).kernel_options() if channels == 4 else None
-    )
+    kernel_options = ShortConvTunedConfig(config, config, config).kernel_options() if channels == 4 else None
     actual = causal_conv1d(x, weight, activation="silu", kernel_options=kernel_options)
     expected = _reference(x, weight)
     torch.testing.assert_close(actual, expected, rtol=3e-2, atol=3e-2)
@@ -554,12 +545,8 @@ def test_short_conv_dtype_defaults_follow_measured_storage_traffic():
 
     for dtype in (torch.float16, torch.bfloat16, torch.float32):
         defaults = ShortConvTunedConfig.default(dtype, packed=True)
-        assert defaults.input_gradient in _candidate_configs(
-            "input_gradient", 512, dtype, packed=True
-        )
-        assert defaults.weight_gradient in _candidate_configs(
-            "weight_gradient", 512, dtype, packed=True
-        )
+        assert defaults.input_gradient in _candidate_configs("input_gradient", 512, dtype, packed=True)
+        assert defaults.weight_gradient in _candidate_configs("weight_gradient", 512, dtype, packed=True)
 
 
 def test_short_conv_tma_rejects_partial_channel_tiles():
@@ -599,9 +586,7 @@ def test_short_conv_supported_dtypes_match_high_precision_reference(
     grad_output = torch.randn_like(x)
 
     def run(conv, compute_dtype: torch.dtype):
-        inputs = tuple(
-            t.detach().to(compute_dtype).requires_grad_() for t in (x, weight, initial_state)
-        )
+        inputs = tuple(t.detach().to(compute_dtype).requires_grad_() for t in (x, weight, initial_state))
         output = conv(inputs[0], inputs[1], initial_state=inputs[2])
         return output, *torch.autograd.grad(output, inputs, grad_output.to(compute_dtype))
 
@@ -609,10 +594,7 @@ def test_short_conv_supported_dtypes_match_high_precision_reference(
     eager = run(_reference, dtype)
     high_precision = run(_reference, torch.float64)
     for value, expected, high in zip(actual, eager, high_precision, strict=True):
-        assert (
-            relative_rms_error(value, high)
-            <= relative_rms_error(expected, high) + rounding_allowance
-        )
+        assert relative_rms_error(value, high) <= relative_rms_error(expected, high) + rounding_allowance
         torch.testing.assert_close(value, expected, rtol=rtol, atol=atol)
 
 
@@ -628,9 +610,7 @@ def test_short_conv_defaults_support_any_positive_channel_count(channels: int):
     _assert_grad_match(actual, expected, (x, weight), grad_output)
 
     compiled = torch.compile(causal_conv1d, fullgraph=True)
-    torch.testing.assert_close(
-        compiled(x, weight, activation="silu"), expected, rtol=2e-2, atol=2e-2
-    )
+    torch.testing.assert_close(compiled(x, weight, activation="silu"), expected, rtol=2e-2, atol=2e-2)
 
     for kind in ("forward", "input_gradient", "weight_gradient"):
         candidates = _candidate_configs(kind, channels)
@@ -740,9 +720,7 @@ def test_short_conv_packed_tma_backward_matches_fallback(tokens: int):
     actual = causal_conv1d(x, weight, activation="silu", cu_seqlens=cu_seqlens)
     expected = _packed_reference(x, weight, cu_seqlens)
     torch.testing.assert_close(actual, expected, rtol=3e-2, atol=3e-2)
-    actual_gradients = _assert_grad_match(
-        actual, expected, (x, weight), grad_output, weight_atol=2e-1
-    )
+    actual_gradients = _assert_grad_match(actual, expected, (x, weight), grad_output, weight_atol=2e-1)
     fallback_gradients = cute_backend._launch_backward(
         x,
         weight,
@@ -806,9 +784,7 @@ def test_short_conv_packed_stateful_tma_backward_matches_reference_and_fallback(
         initial_state=initial_state,
     )
     torch.testing.assert_close(actual, expected, rtol=3e-2, atol=3e-2)
-    actual_gradients = _assert_grad_match(
-        actual, expected, (x, weight, initial_state), grad_output, weight_atol=2e-1
-    )
+    actual_gradients = _assert_grad_match(actual, expected, (x, weight, initial_state), grad_output, weight_atol=2e-1)
     fallback_gradients = cute_backend._launch_backward(
         x,
         weight,
@@ -923,9 +899,7 @@ def test_short_conv_dynamic_active_endpoint_ignores_nan_suffix(
         initial_state=initial_state,
         return_final_state=True,
     )
-    torch.testing.assert_close(
-        actual_output[:, :active_tokens], expected_output, rtol=2e-2, atol=2e-2
-    )
+    torch.testing.assert_close(actual_output[:, :active_tokens], expected_output, rtol=2e-2, atol=2e-2)
     torch.testing.assert_close(actual_final, expected_final)
 
     grad_output = torch.randn_like(x)
@@ -933,9 +907,7 @@ def test_short_conv_dynamic_active_endpoint_ignores_nan_suffix(
     grad_final = torch.randn_like(actual_final)
     actual_inputs = (x, weight) if initial_state is None else (x, weight, initial_state)
     expected_inputs = (
-        (expected_x, expected_weight)
-        if initial_state is None
-        else (expected_x, expected_weight, expected_state)
+        (expected_x, expected_weight) if initial_state is None else (expected_x, expected_weight, expected_state)
     )
     actual_gradients = torch.autograd.grad(
         (actual_output, actual_final),
@@ -1098,9 +1070,7 @@ def test_short_conv_training_reads_strided_input_in_place(
         dtype=dtype,
         requires_grad=True,
     )
-    offsets = (
-        None if boundaries is None else torch.tensor(boundaries, device="cuda", dtype=torch.int32)
-    )
+    offsets = None if boundaries is None else torch.tensor(boundaries, device="cuda", dtype=torch.int32)
     incoming = torch.randn(x.shape, device="cuda", dtype=dtype)
     launches = _record_input_launches(
         monkeypatch,
@@ -1111,9 +1081,7 @@ def test_short_conv_training_reads_strided_input_in_place(
     )
 
     actual = causal_conv1d(x, weight, activation="silu", cu_seqlens=offsets, initial_state=initial)
-    gradients = torch.autograd.grad(
-        actual, (x, weight, initial, base), incoming, retain_graph=True
-    )
+    gradients = torch.autograd.grad(actual, (x, weight, initial, base), incoming, retain_graph=True)
 
     assert actual.is_contiguous() and gradients[0].is_contiguous()
     _assert_training_reference(actual, gradients[:3], x, weight, initial, incoming, boundaries)
@@ -1166,9 +1134,7 @@ def test_short_conv_tuning_selects_target_gradient_implementation(monkeypatch, d
         (operations[compile_fn],) = compile_call(config)
         return config
 
-    monkeypatch.setattr(
-        cute_backend, "get_device_properties", lambda device: SimpleNamespace(major=major)
-    )
+    monkeypatch.setattr(cute_backend, "get_device_properties", lambda device: SimpleNamespace(major=major))
     monkeypatch.setattr(cute_backend, "tune", fake_tune)
     x, weight = _inputs(channels=512, width=4, dtype=dtype)
     defaults = ShortConvTunedConfig.default(dtype, packed=True)
@@ -1182,9 +1148,7 @@ def test_short_conv_tuning_selects_target_gradient_implementation(monkeypatch, d
         weight_grad_configs=(defaults.weight_gradient,),
     )
     assert type(operations[backward._compile_input_gradient]) is (
-        backward.CausalConv1dSiluInputGradientTma
-        if major >= 9
-        else backward.CausalConv1dSiluInputGradient
+        backward.CausalConv1dSiluInputGradientTma if major >= 9 else backward.CausalConv1dSiluInputGradient
     )
     assert type(operations[backward._compile_weight_gradient]) is (
         backward.CausalConv1dSiluWeightGradientPartialsTma
@@ -1270,9 +1234,7 @@ def test_short_conv_custom_op_registration(packed: bool):
     defaults = ShortConvTunedConfig.default(x.dtype, packed=packed)
     fwd = defaults.forward.as_tuple()
     grads = defaults.input_gradient.as_tuple(), defaults.weight_gradient.as_tuple(), False
-    _, strided_x = _strided_input(
-        "odd_row_pitch" if packed else "permuted", tuple(x.shape), x.dtype
-    )
+    _, strided_x = _strided_input("odd_row_pitch" if packed else "permuted", tuple(x.shape), x.dtype)
     for view in (x, strided_x):
         torch.library.opcheck(_forward_op, (view, weight, cu_seqlens, None, fwd))
         torch.library.opcheck(
@@ -1341,9 +1303,7 @@ def test_short_conv_fullgraph_forward_and_backward():
 
 
 @pytest.mark.parametrize("layout", ["permuted", "odd_row_pitch"])
-def test_short_conv_strided_input_fullgraph_forward_and_backward(
-    monkeypatch, layout: str, fresh_compile_cache
-):
+def test_short_conv_strided_input_fullgraph_forward_and_backward(monkeypatch, layout: str, fresh_compile_cache):
     """Compile strided-input training while every kernel still reads the input in place."""
     torch.manual_seed(137)
     _, x = _strided_input(layout, (2, 33, 512), torch.bfloat16, requires_grad=True)
@@ -1516,9 +1476,7 @@ def test_short_conv_cuda_graph_replay():
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         captured_output = _forward_op(x, weight, None, None, fwd, activation="silu")
-        captured_gradients = _backward_op(
-            x, weight, grad_output, None, None, *grads, activation="silu"
-        )
+        captured_gradients = _backward_op(x, weight, grad_output, None, None, *grads, activation="silu")
 
     graph.replay()
     first_output = captured_output.clone()
@@ -1531,9 +1489,7 @@ def test_short_conv_cuda_graph_replay():
     assert not torch.equal(captured_output, first_output)
     assert not torch.equal(captured_gradients[0], first_gradients[0])
     expected_output = _forward_op(x, weight, None, None, fwd, activation="silu")
-    expected_gradients = _backward_op(
-        x, weight, grad_output, None, None, *grads, activation="silu"
-    )
+    expected_gradients = _backward_op(x, weight, grad_output, None, None, *grads, activation="silu")
     torch.testing.assert_close(captured_output, expected_output, rtol=0, atol=0)
     torch.testing.assert_close(captured_gradients[0], expected_gradients[0], rtol=0, atol=0)
     torch.testing.assert_close(captured_gradients[1], expected_gradients[1], rtol=0, atol=0)
@@ -1562,9 +1518,7 @@ def test_short_conv_persistent_tma_input_gradient_replays_phase_wrap():
     grad_configs = (astuple(input_config), astuple(weight_config))
 
     def backward(*, persistent: bool):
-        return _backward_op(
-            x, weight, grad_output, cu_seqlens, None, *grad_configs, persistent, activation="silu"
-        )
+        return _backward_op(x, weight, grad_output, cu_seqlens, None, *grad_configs, persistent, activation="silu")
 
     backward(persistent=True)
     torch.cuda.synchronize()
@@ -1582,9 +1536,7 @@ def test_short_conv_persistent_tma_input_gradient_replays_phase_wrap():
     )
     for active_tokens, prefix in replay_cases:
         with torch.no_grad():
-            cu_seqlens.copy_(
-                torch.tensor([*prefix, active_tokens], device="cuda", dtype=torch.int32)
-            )
+            cu_seqlens.copy_(torch.tensor([*prefix, active_tokens], device="cuda", dtype=torch.int32))
             x[:, active_tokens:].fill_(float("nan"))
             grad_output[:, active_tokens:].zero_()
         graph.replay()
@@ -1708,9 +1660,7 @@ def test_short_conv_packed_stateful_cuda_graph_replays_boundaries_and_history(
     x, weight = _inputs(tokens=tokens, channels=channels)
     grad_output = torch.randn_like(x)
     cu_seqlens = torch.tensor(before, device="cuda", dtype=torch.int32)
-    initial_state = torch.randn(
-        len(before) - 1, weight.shape[1] - 1, channels, device="cuda", dtype=x.dtype
-    )
+    initial_state = torch.randn(len(before) - 1, weight.shape[1] - 1, channels, device="cuda", dtype=x.dtype)
     if grad_configs is None:
         defaults = ShortConvTunedConfig.default(x.dtype, packed=True)
         grad_configs = (astuple(defaults.input_gradient), astuple(defaults.weight_gradient))
@@ -1828,9 +1778,7 @@ def test_short_conv_activation_registration_contract():
     # Distinct function objects with identical sources may reuse a name; different
     # sources must not, so a stale cached kernel can never be served silently.
     equivalent_forward = FunctionType(_tanh_activation.__code__, _tanh_activation.__globals__)
-    equivalent_derivative = FunctionType(
-        _tanh_activation_derivative.__code__, _tanh_activation_derivative.__globals__
-    )
+    equivalent_derivative = FunctionType(_tanh_activation_derivative.__code__, _tanh_activation_derivative.__globals__)
     activations.register_activation("tanh-contract", _tanh_activation, _tanh_activation_derivative)
     activations.register_activation("tanh-contract", equivalent_forward, equivalent_derivative)
     # The no-op keeps the original, importable callables in the registry.
@@ -1844,13 +1792,9 @@ def test_short_conv_activation_registration_contract():
     namespace: dict = {}
     exec("def sourceless(value):\n    return value", namespace)  # noqa: S102 -- sourceless fixture
     with pytest.raises(ValueError, match="no stable cache identity"):
-        activations.register_activation(
-            "sourceless", namespace["sourceless"], namespace["sourceless"]
-        )
+        activations.register_activation("sourceless", namespace["sourceless"], namespace["sourceless"])
     with pytest.raises(ValueError, match="different implementation"):
-        activations.register_activation(
-            "tanh-contract", activations._silu, activations._silu_derivative
-        )
+        activations.register_activation("tanh-contract", activations._silu, activations._silu_derivative)
 
 
 def test_short_conv_closure_activations_key_on_captured_values():
@@ -1873,9 +1817,7 @@ def test_short_conv_closure_activations_key_on_captured_values():
 def test_short_conv_global_mutation_recompiles():
     """Mutating a referenced module global must recompile, not reuse stale kernels."""
     module = sys.modules[__name__]
-    activations.register_activation(
-        "global-scaled", _globally_scaled_activation, _globally_scaled_derivative
-    )
+    activations.register_activation("global-scaled", _globally_scaled_activation, _globally_scaled_derivative)
     torch.manual_seed(10)
     x, weight = _inputs(channels=6, width=3)
     expected = _plain_conv_reference(x, weight)
@@ -1901,9 +1843,7 @@ def test_tune_compiles_serially_for_script_defined_activations(monkeypatch):
 
     monkeypatch.setattr(cute_backend, "tune", fake_tune)
     script_forward = FunctionType(_tanh_activation.__code__, _tanh_activation.__globals__)
-    script_derivative = FunctionType(
-        _tanh_activation_derivative.__code__, _tanh_activation_derivative.__globals__
-    )
+    script_derivative = FunctionType(_tanh_activation_derivative.__code__, _tanh_activation_derivative.__globals__)
     script_forward.__module__ = script_derivative.__module__ = "__main__"
     activations.register_activation("script-scoped", script_forward, script_derivative)
 
@@ -2163,9 +2103,7 @@ def test_paged_short_conv_one_token_matches_decode(dtype: torch.dtype, activatio
                 state_indices=slots,
                 has_initial_state=mask,
             )
-            torch.testing.assert_close(
-                decode_state, expected_state, rtol=0, atol=0, equal_nan=True
-            )
+            torch.testing.assert_close(decode_state, expected_state, rtol=0, atol=0, equal_nan=True)
 
             for packed in (False, True):
                 paged_state = state.clone()
@@ -2178,16 +2116,10 @@ def test_paged_short_conv_one_token_matches_decode(dtype: torch.dtype, activatio
                     cu_seqlens=offsets if packed else None,
                     has_initial_state=mask,
                 ).reshape_as(x)
-                torch.testing.assert_close(
-                    actual, decoded, rtol=2 * relative_budget, atol=2 * relative_budget
-                )
+                torch.testing.assert_close(actual, decoded, rtol=2 * relative_budget, atol=2 * relative_budget)
                 _assert_one_token_accuracy(actual, history, weight, activation)
-                torch.testing.assert_close(
-                    actual[3:], torch.zeros_like(actual[3:]), rtol=0, atol=0
-                )
-                torch.testing.assert_close(
-                    paged_state, expected_state, rtol=0, atol=0, equal_nan=True
-                )
+                torch.testing.assert_close(actual[3:], torch.zeros_like(actual[3:]), rtol=0, atol=0)
+                torch.testing.assert_close(paged_state, expected_state, rtol=0, atol=0, equal_nan=True)
 
 
 @pytest.mark.parametrize(
@@ -2527,20 +2459,14 @@ def test_paged_short_conv_prefill_reuses_jit_cache(packed: bool, with_mask: bool
         for call, (batch, tokens, boundaries) in enumerate(cases):
             sequences = batch if boundaries is None else len(boundaries) - 1
             active_tokens = tokens if boundaries is None else boundaries[-1]
-            offsets = (
-                None
-                if boundaries is None
-                else torch.tensor(boundaries, device="cuda", dtype=torch.int32)
-            )
+            offsets = None if boundaries is None else torch.tensor(boundaries, device="cuda", dtype=torch.int32)
             routes = (4, 2, 0, -1, 5) if call % 2 == 0 else (5, 1, -1, 0, 4)
             state_indices = torch.tensor(routes[:sequences], device="cuda", dtype=torch.int32)
             mask = torch.arange(sequences, device="cuda") % 2 == 1 if with_mask else None
             x = torch.randn(batch, tokens, channels, device="cuda", dtype=weight.dtype)
             x[:, active_tokens:].fill_(float("nan") if call % 2 == 0 else 91)
             state = torch.randn(7, width - 1, channels, device="cuda", dtype=weight.dtype)
-            expected_output, expected_state = _paged_prefill_reference(
-                x, weight, state, state_indices, mask, offsets
-            )
+            expected_output, expected_state = _paged_prefill_reference(x, weight, state, state_indices, mask, offsets)
             actual = paged_causal_conv1d(
                 x,
                 weight,
@@ -2551,9 +2477,7 @@ def test_paged_short_conv_prefill_reuses_jit_cache(packed: bool, with_mask: bool
                 has_initial_state=mask,
             )
             # Packed output beyond the active endpoint is deliberately undefined.
-            torch.testing.assert_close(
-                actual[:, :active_tokens], expected_output[:, :active_tokens], rtol=0, atol=0
-            )
+            torch.testing.assert_close(actual[:, :active_tokens], expected_output[:, :active_tokens], rtol=0, atol=0)
             torch.testing.assert_close(state, expected_state, rtol=0, atol=0)
             for compile_fn in compile_functions:
                 _assert_specializations(compile_fn, calls=call + 1, specializations=1)
@@ -2689,9 +2613,7 @@ def test_short_conv_decode_fullgraph_forward(
     compiled = torch.compile(causal_conv1d_decode, fullgraph=True, dynamic=dynamic)
     with torch._dynamo.config.patch(error_on_recompile=True):
         for sequences in sequence_counts:
-            x, weight, state, slots = paged_short_conv_inputs(
-                sequences=sequences, channels=channels
-            )
+            x, weight, state, slots = paged_short_conv_inputs(sequences=sequences, channels=channels)
             mask = torch.arange(sequences, device="cuda") % 2 == 0 if with_mask else None
             kwargs = {"state_indices": slots, "has_initial_state": mask, "kernel_options": options}
             expected_state = state.clone()
@@ -2715,9 +2637,7 @@ def test_short_conv_decode_advances_only_the_named_slots(
     """Address a paged pool by slot and leave the other rows untouched."""
     if major is not None and torch.cuda.get_device_capability()[0] != major:
         pytest.skip(f"SM{major} decode schedule")
-    x, weight, state, slots = paged_short_conv_inputs(
-        sequences=sequences, channels=channels, slots=pool_depth
-    )
+    x, weight, state, slots = paged_short_conv_inputs(sequences=sequences, channels=channels, slots=pool_depth)
     history, expected_final = _decode_history_reference(x, state, slots, None)
 
     actual = causal_conv1d_decode(x, weight, state, activation="silu", state_indices=slots)
@@ -2766,24 +2686,16 @@ def test_short_conv_decode_ignores_padding_slots(paged_short_conv_inputs):
     output = causal_conv1d_decode(x, weight, state, activation="silu", state_indices=slots)
 
     history = torch.cat([initial_state[3:4], x[:1].unsqueeze(1)], dim=1)
-    torch.testing.assert_close(
-        output[:1], _reference(history, weight)[:, -1], rtol=2e-2, atol=2e-2
-    )
+    torch.testing.assert_close(output[:1], _reference(history, weight)[:, -1], rtol=2e-2, atol=2e-2)
     torch.testing.assert_close(output[1:], torch.zeros_like(output[1:]), rtol=0, atol=0)
     torch.testing.assert_close(state[0], initial_state[0], rtol=0, atol=0)
 
 
-@pytest.mark.parametrize(
-    "dtype,with_mask", [(torch.float16, False), (torch.bfloat16, True), (torch.float32, False)]
-)
+@pytest.mark.parametrize("dtype,with_mask", [(torch.float16, False), (torch.bfloat16, True), (torch.float32, False)])
 def test_short_conv_decode_custom_op_registration(paged_short_conv_inputs, dtype, with_mask):
     """Exercise default and configured mutation schemas with fake and dynamic tensors."""
     x, weight, state, slots = paged_short_conv_inputs(channels=6, dtype=dtype)
-    kwargs = (
-        {"has_initial_state": torch.tensor((False, True, False), device="cuda")}
-        if with_mask
-        else {}
-    )
+    kwargs = {"has_initial_state": torch.tensor((False, True, False), device="cuda")} if with_mask else {}
     torch.library.opcheck(_decode_op, (x, weight, state.clone(), slots), kwargs)
     strided_x = torch.randn(x.shape[0], x.shape[1] + 2, device="cuda", dtype=dtype)[:, :6]
     torch.library.opcheck(_decode_op, (strided_x, weight, state.clone(), slots), kwargs)
@@ -2801,9 +2713,7 @@ def test_short_conv_decode_validates_inputs_and_config(paged_short_conv_inputs):
         causal_conv1d_decode(x[:0], weight, state, state_indices=slots[:0])
     with pytest.raises(ValueError, match="weight must have shape"):
         causal_conv1d_decode(x, weight[:-1], state, state_indices=slots)
-    with pytest.raises(
-        ValueError, match="CUDA FP16, BF16, or FP32 tensor with contiguous channels"
-    ):
+    with pytest.raises(ValueError, match="CUDA FP16, BF16, or FP32 tensor with contiguous channels"):
         causal_conv1d_decode(x.double(), weight, state, state_indices=slots)
     with pytest.raises(ValueError, match="contiguous channels"):
         causal_conv1d_decode(x.t().contiguous().t(), weight, state, state_indices=slots)
@@ -3019,15 +2929,9 @@ def test_short_conv_training_reuses_jit_cache(
         x, weight = _inputs(tokens=tokens, channels=channels, batch=batch)
         count = batch if boundaries is None else len(boundaries) - 1
         active = tokens if boundaries is None else boundaries[-1]
-        offsets = (
-            None
-            if boundaries is None
-            else torch.tensor(boundaries, device="cuda", dtype=torch.int32)
-        )
+        offsets = None if boundaries is None else torch.tensor(boundaries, device="cuda", dtype=torch.int32)
         initial = (
-            torch.randn(
-                count, width - 1, channels, device="cuda", dtype=x.dtype, requires_grad=True
-            )
+            torch.randn(count, width - 1, channels, device="cuda", dtype=x.dtype, requires_grad=True)
             if with_state
             else None
         )
@@ -3050,9 +2954,7 @@ def test_short_conv_training_reuses_jit_cache(
             _assert_specializations(compile_fn, calls=call + 1, specializations=1)
     dx, dw = (kernels[compile_fn] for compile_fn in compile_functions[1:3])
     assert isinstance(dx, backward.CausalConv1dSiluInputGradientTma) == (route != "portable")
-    assert isinstance(dw, backward.CausalConv1dSiluWeightGradientPartialsTma) == (
-        route != "portable"
-    )
+    assert isinstance(dw, backward.CausalConv1dSiluWeightGradientPartialsTma) == (route != "portable")
     if route == "persistent":
         assert dx.time_workers > 0
 
@@ -3082,11 +2984,7 @@ def _training_reference(
         segments = [(0, start, end) for start, end in pairwise(boundaries)]
     width = weight.shape[1]
     for sequence, (batch, start, end) in enumerate(segments):
-        history = (
-            x.new_zeros(1, width - 1, x.shape[2])
-            if initial is None
-            else initial[sequence : sequence + 1]
-        )
+        history = x.new_zeros(1, width - 1, x.shape[2]) if initial is None else initial[sequence : sequence + 1]
         extended = torch.cat((history, x[batch : batch + 1, start:end]), dim=1)
         value = sum(extended[:, tap : tap + end - start] * weight[:, tap] for tap in range(width))
         outputs.append(F.silu(value))
@@ -3108,9 +3006,7 @@ def _assert_training_reference(
     results = []
     for dtype in (x.dtype, torch.float64):
         refs = tuple(t.detach().to(dtype).requires_grad_() for t in tensors)
-        output = _training_reference(
-            refs[0], refs[1], None if initial is None else refs[2], boundaries
-        )
+        output = _training_reference(refs[0], refs[1], None if initial is None else refs[2], boundaries)
         grads = torch.autograd.grad(output, refs, incoming[:, :active].to(dtype))
         results.append((output, grads[0][:, :active], *grads[1:]))
     observed = (actual[:, :active], gradients[0][:, :active], *gradients[1:])
@@ -3120,9 +3016,7 @@ def _assert_training_reference(
         assert torch.isfinite(value).all()
         if value.numel():
             scale = high.norm().clamp_min(1e-30)
-            assert (value.double() - high).norm() / scale <= (
-                eager.double() - high
-            ).norm() / scale + allowance
+            assert (value.double() - high).norm() / scale <= (eager.double() - high).norm() / scale + allowance
             torch.testing.assert_close(value.double(), high, rtol=3e-2, atol=3e-2)
 
 
@@ -3141,11 +3035,7 @@ def test_short_conv_training_public_dynamic_fullgraph(packed: bool, fresh_compil
             dtype=x.dtype,
             requires_grad=True,
         )
-        offsets = (
-            None
-            if boundaries is None
-            else torch.tensor(boundaries, device="cuda", dtype=torch.int32)
-        )
+        offsets = None if boundaries is None else torch.tensor(boundaries, device="cuda", dtype=torch.int32)
         incoming = torch.randn_like(x)
         actual = compiled(x, weight, activation="silu", cu_seqlens=offsets, initial_state=initial)
         gradients = torch.autograd.grad(actual, (x, weight, initial), incoming)
@@ -3212,15 +3102,9 @@ def test_short_conv_training_forward_reuses_tail_classes(packed, with_state):
         if packed and call == 4:
             active = 0
         boundaries = [0, 0, active // 2, active] if packed else None
-        offsets = (
-            None
-            if boundaries is None
-            else torch.tensor(boundaries, device="cuda", dtype=torch.int32)
-        )
+        offsets = None if boundaries is None else torch.tensor(boundaries, device="cuda", dtype=torch.int32)
         initial = (
-            torch.randn(
-                3 if packed else batch, 3, 12, device="cuda", dtype=x.dtype, requires_grad=True
-            )
+            torch.randn(3 if packed else batch, 3, 12, device="cuda", dtype=x.dtype, requires_grad=True)
             if with_state
             else None
         )
@@ -3228,12 +3112,8 @@ def test_short_conv_training_forward_reuses_tail_classes(packed, with_state):
         with torch.no_grad():
             x[:, active:].fill_(float("nan"))
             incoming[:, active:].fill_(float("nan"))
-        actual = causal_conv1d(
-            x, weight, activation="silu", cu_seqlens=offsets, initial_state=initial
-        )
-        gradients = torch.autograd.grad(
-            actual, (x, weight) if initial is None else (x, weight, initial), incoming
-        )
+        actual = causal_conv1d(x, weight, activation="silu", cu_seqlens=offsets, initial_state=initial)
+        gradients = torch.autograd.grad(actual, (x, weight) if initial is None else (x, weight, initial), incoming)
         _assert_training_reference(actual, gradients, x, weight, initial, incoming, boundaries)
         specializations = 2 if call >= 2 and not packed else 1
         _assert_specializations(compile_fn, calls=call + 1, specializations=specializations)
@@ -3383,9 +3263,7 @@ def test_short_conv_initial_state_gradient_folds_sequences_past_grid_limit(monke
 
     def gradient(x, weight, offsets, initial_state, incoming):
         initial_state = initial_state.clone().requires_grad_()
-        output = causal_conv1d(
-            x, weight, activation="silu", cu_seqlens=offsets, initial_state=initial_state
-        )
+        output = causal_conv1d(x, weight, activation="silu", cu_seqlens=offsets, initial_state=initial_state)
         return torch.autograd.grad(output, initial_state, incoming)[0]
 
     for sequences, specializations in _SEQUENCE_COUNT_CLASSES:

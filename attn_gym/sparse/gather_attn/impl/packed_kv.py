@@ -59,9 +59,7 @@ def _pack_kv_kernel(
             local_end = tl.load(CuQ + tl.minimum(offset + 1, num_documents))
             # Inactive sparse capacity follows all local capacity in the tail document.
             packed_row = sparse_row + tl.where(document < num_documents, local_end, local_tokens)
-            unpacked_ptr = Sparse + ptr_offset(
-                (sparse_row, channel), (stride_sparse_t, stride_sparse_d)
-            )
+            unpacked_ptr = Sparse + ptr_offset((sparse_row, channel), (stride_sparse_t, stride_sparse_d))
         packed_ptr = Packed + ptr_offset((packed_row, channel), (stride_packed_t, stride_packed_d))
         if PACK:
             values = tl.load(unpacked_ptr, channel < D, 0)

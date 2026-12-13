@@ -59,12 +59,8 @@ class TorchTargetBlock:
         self.weights, self.cache, self.tokens = weights, cache, tokens
         self.visits, self.kernels = tuple(visits), kernels
 
-    def __call__(
-        self, tokens: torch.Tensor, pos: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        return target_forward(
-            self.weights, tokens, pos, self.cache, self.visits, True, self.kernels
-        )
+    def __call__(self, tokens: torch.Tensor, pos: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        return target_forward(self.weights, tokens, pos, self.cache, self.visits, True, self.kernels)
 
 
 class DecoderTargetBlock:
@@ -79,7 +75,5 @@ class DecoderTargetBlock:
             raise ValueError("the decoder was built without block_tokens")
         self.decoder, self.cache, self.tokens = decoder, cache, decoder.block_tokens
 
-    def __call__(
-        self, tokens: torch.Tensor, pos: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    def __call__(self, tokens: torch.Tensor, pos: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         return self.decoder.decode_block(tokens, pos, self.cache, features=True)

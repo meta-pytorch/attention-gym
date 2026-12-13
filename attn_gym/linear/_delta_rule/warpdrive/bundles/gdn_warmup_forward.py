@@ -228,9 +228,7 @@ def _compile_warmup_forward(
         state() if use_initial_state else None,
         state() if store_final_state else None,
         make_counter_signature(extent()) if has_seed_indices else None,
-        make_fake_compact_tensor(cutlass.Uint8, (extent(),), assumed_align=1)
-        if has_initial_state
-        else None,
+        make_fake_compact_tensor(cutlass.Uint8, (extent(),), assumed_align=1) if has_initial_state else None,
         work_items_signature(extent()),
         make_counter_signature(extent()),  # work_count
         work_items_signature(extent()) if split is not None else None,
@@ -281,9 +279,7 @@ def build_warmup_forward(
     state_dtype = get_dtype(state_src.dtype) if state_src is not None else cutlass.Float32
     # Every tensor the launch addresses; bounded int32 routing arrays and counters excepted.
     pool = None if checkpoints is None else checkpoints.state_pool
-    use_int64_offsets = requires_int64_abi(
-        q, k, v, gate, beta, o, state_in, state_out, pool, chunk_scratch
-    )
+    use_int64_offsets = requires_int64_abi(q, k, v, gate, beta, o, state_in, state_out, pool, chunk_scratch)
     compiled = _compile_warmup_forward.by_args(
         get_dtype(q.dtype),
         state_dtype,

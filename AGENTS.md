@@ -68,7 +68,7 @@ mkdocs serve                    # local preview at localhost:8000
 mkdocs build                    # static site in site/
 ```
 
-Line length: 99 chars. Python target: 3.10+. Formatter/linter: ruff.
+Line length: 120 chars. Python target: 3.10+. Formatter/linter: ruff.
 
 ### Stacked PRs
 

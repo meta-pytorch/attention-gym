@@ -124,16 +124,12 @@ def gdn_forward(
     Paged calls run the uncut or d_v-split table, never the chain or the approximate split.
     """
     # The kernels never differentiate.
-    q, k, v, gate, beta, cu_seqlens = (
-        align_tensor_base(t.detach()) for t in (q, k, v, gate, beta, cu_seqlens)
-    )
+    q, k, v, gate, beta, cu_seqlens = (align_tensor_base(t.detach()) for t in (q, k, v, gate, beta, cu_seqlens))
     initial_state = None if initial_state is None else initial_state.detach()
     paged = state_indices is not None
     if paged:
         if initial_state is None or output_final_state or split:
-            raise ValueError(
-                "paged state needs the pool as initial_state and no final state/split"
-            )
+            raise ValueError("paged state needs the pool as initial_state and no final state/split")
     elif has_initial_state is not None:
         raise ValueError("has_initial_state requires state_indices")
     elif state_checkpoints is not None:
@@ -175,9 +171,7 @@ def gdn_forward(
         if entry_states is not None:
             # The guard above leaves ``plan`` this shape's built plan.
             backward = BackwardPlan.build(tokens, num_seqs, heads_out, dim_v, device)
-            saved = saved_state_views(
-                entry_states, plan, backward, heads_out, dim_v, dim_k, device, entries=False
-            )
+            saved = saved_state_views(entry_states, plan, backward, heads_out, dim_v, dim_k, device, entries=False)
         chain = chain_buffers(
             num_seqs,
             piece_slots,
@@ -323,9 +317,7 @@ def saved_state_rows_bound(tokens, num_seqs, heads_out: int, device):
     """Rows that hold ``saved_state_rows`` of any pack of ``tokens`` tokens in ``num_seqs``
     sequences, without a guard on either (symbolic sizes under ``torch.compile``); see
     ``plan.saved_rows_bound``."""
-    return saved_rows_bound(
-        tokens, num_seqs, heads_out, device, LENGTH_AWARE_MIN_MEAN_TOKENS, entries=False
-    )
+    return saved_rows_bound(tokens, num_seqs, heads_out, device, LENGTH_AWARE_MIN_MEAN_TOKENS, entries=False)
 
 
 def gdn_backward(
@@ -387,9 +379,7 @@ def gdn_backward(
             if d_final_state is None
             else d_final_state.clone(memory_format=torch.contiguous_format)
         )
-    checkpoints = empty(
-        max(chunk_series_rows(tokens, num_pieces, B_T), 1), heads_out, dim_v, dim_k, dtype=q.dtype
-    )
+    checkpoints = empty(max(chunk_series_rows(tokens, num_pieces, B_T), 1), heads_out, dim_v, dim_k, dtype=q.dtype)
     slots = tma_slots(tensors=7, b_t=B_T, keys=heads_out, device=device)
     tinv = _tinv_buffers(tokens, num_pieces, heads_out, q.dtype, device)
 
@@ -397,9 +387,7 @@ def gdn_backward(
         saved = {}
         if entry_states is not None:
             forward = ForwardPlan.build(tokens, num_seqs, heads_out, dim_v, device)
-            saved = saved_state_views(
-                entry_states, forward, plan, heads_out, dim_v, dim_k, device, entries=False
-            )
+            saved = saved_state_views(entry_states, forward, plan, heads_out, dim_v, dim_k, device, entries=False)
         chain = chain_buffers(
             num_seqs,
             num_pieces,

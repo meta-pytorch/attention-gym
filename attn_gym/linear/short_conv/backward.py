@@ -103,9 +103,7 @@ class ShortConvGradientKernel(ShortConvKernel):
         stream,
     ):
         """Launch the configured specialization into ``result`` (grad_x or the partials)."""
-        gradient = GradientParams(
-            x, weight, grad_output, result, cu_seqlens, initial_state, tokens
-        )
+        gradient = GradientParams(x, weight, grad_output, result, cu_seqlens, initial_state, tokens)
         space = self.time_space(self.time_blocks(tokens), x.shape[0], cu_seqlens)
         self.launch(self.launch_params(gradient), space, stream)
 
@@ -139,14 +137,10 @@ class CausalConv1dSiluInputGradient(ShortConvGradientKernel):
                 self.dtype.cute_type,
             )
             inputs.fill(self.dtype.cute_type(0.0))
-            for input_offset in cutlass.range_constexpr(
-                self.times_per_block + 2 * (self.width - 1)
-            ):
+            for input_offset in cutlass.range_constexpr(self.times_per_block + 2 * (self.width - 1)):
                 input_time = time_start + input_offset - (self.width - 1)
                 if input_time >= 0 and input_time < tokens:
-                    inputs[(None, input_offset)].store(
-                        self.input_group(x, batch, input_time, channel_group).load()
-                    )
+                    inputs[(None, input_offset)].store(self.input_group(x, batch, input_time, channel_group).load())
 
             grad_z = cute.make_rmem_tensor(
                 (self.channels_per_thread, self.times_per_block + self.width - 1),
@@ -190,19 +184,13 @@ class CausalConv1dSiluInputGradient(ShortConvGradientKernel):
                                 self.width,
                             )
                     else:
-                        products = cute.make_rmem_tensor(
-                            (self.channels_per_thread, self.width), Float32
-                        )
+                        products = cute.make_rmem_tensor((self.channels_per_thread, self.width), Float32)
                         products.fill(Float32(0.0))
                         for tap in cutlass.range_constexpr(self.width):
                             input_time = output_time + tap - (self.width - 1)
-                            if (
-                                cutlass.const_expr(cu_seqlens is None)
-                                or input_time >= output_sequence_start
-                            ):
+                            if cutlass.const_expr(cu_seqlens is None) or input_time >= output_sequence_start:
                                 products[(None, tap)].store(
-                                    inputs[(None, output_offset + tap)].load().to(Float32)
-                                    * weights[(None, tap)].load()
+                                    inputs[(None, output_offset + tap)].load().to(Float32) * weights[(None, tap)].load()
                                 )
                         value = products.load().reduce(
                             cute.ReductionOp.ADD,
@@ -210,11 +198,7 @@ class CausalConv1dSiluInputGradient(ShortConvGradientKernel):
                             reduction_profile=(None, 1),
                         )
                     derivative = self.activation.derivative(value)
-                    incoming = (
-                        self.row_group(dy_groups, batch, output_time, tokens, channel_group)
-                        .load()
-                        .to(Float32)
-                    )
+                    incoming = self.row_group(dy_groups, batch, output_time, tokens, channel_group).load().to(Float32)
                     grad_z[(None, output_offset)].store(incoming * derivative)
 
             input_sequence, input_sequence_start, input_sequence_end = tile_sequence_bounds(
@@ -238,9 +222,7 @@ class CausalConv1dSiluInputGradient(ShortConvGradientKernel):
                             input_sequence_end,
                             Int32(time),
                         )
-                    products = cute.make_rmem_tensor(
-                        (self.channels_per_thread, self.width), Float32
-                    )
+                    products = cute.make_rmem_tensor((self.channels_per_thread, self.width), Float32)
                     products.fill(Float32(0.0))
                     for future_offset in cutlass.range_constexpr(self.width):
                         if cutlass.const_expr(cu_seqlens is None):
@@ -259,9 +241,7 @@ class CausalConv1dSiluInputGradient(ShortConvGradientKernel):
                         Float32(0.0),
                         reduction_profile=(None, 1),
                     )
-                    self.row_group(dx_groups, batch, time, tokens, channel_group).store(
-                        value.to(self.dtype.cute_type)
-                    )
+                    self.row_group(dx_groups, batch, time, tokens, channel_group).store(value.to(self.dtype.cute_type))
 
 
 class CausalConv1dSiluWeightGradientPartials(ShortConvGradientKernel):
@@ -310,17 +290,13 @@ class CausalConv1dSiluWeightGradientPartials(ShortConvGradientKernel):
                         )
                         active_time = time < sequence_end
                     if active_time:
-                        input_taps = cute.make_rmem_tensor(
-                            (self.channels_per_thread, self.width), Float32
-                        )
+                        input_taps = cute.make_rmem_tensor((self.channels_per_thread, self.width), Float32)
                         input_taps.fill(Float32(0.0))
                         for tap in cutlass.range_constexpr(self.width):
                             input_time = time + tap - (self.width - 1)
                             if input_time >= sequence_start:
                                 input_taps[(None, tap)].store(
-                                    self.input_group(x, batch, input_time, channel_group)
-                                    .load()
-                                    .to(Float32)
+                                    self.input_group(x, batch, input_time, channel_group).load().to(Float32)
                                 )
                             elif cutlass.const_expr(initial_state is not None):
                                 input_taps[(None, tap)].store(
@@ -339,23 +315,16 @@ class CausalConv1dSiluWeightGradientPartials(ShortConvGradientKernel):
                             reduction_profile=(None, 1),
                         )
                         derivative = self.activation.derivative(value)
-                        incoming = (
-                            self.row_group(dy_groups, batch, time, tokens, channel_group)
-                            .load()
-                            .to(Float32)
-                        )
+                        incoming = self.row_group(dy_groups, batch, time, tokens, channel_group).load().to(Float32)
                         grad_z = incoming * derivative
                         for tap in cutlass.range_constexpr(self.width):
                             accumulators[(None, tap)].store(
-                                accumulators[(None, tap)].load()
-                                + grad_z * input_taps[(None, tap)].load()
+                                accumulators[(None, tap)].load() + grad_z * input_taps[(None, tap)].load()
                             )
 
             for channel_offset in cutlass.range_constexpr(self.channels_per_thread):
                 for tap in cutlass.range_constexpr(self.width):
-                    partials[batch, time_block, channel + channel_offset, tap] = accumulators[
-                        channel_offset, tap
-                    ]
+                    partials[batch, time_block, channel + channel_offset, tap] = accumulators[channel_offset, tap]
 
 
 class _StagedOperand(NamedTuple):
@@ -446,9 +415,7 @@ class ShortConvTmaKernel:
     @cute.jit
     def launch_params(self, gradient: GradientParams):
         """Add matching per-batch TMA atoms for the input and output-gradient tiles."""
-        atoms = self.make_tma_atoms(
-            gradient.x, gradient.grad_output, gradient.tokens, gradient.cu_seqlens is not None
-        )
+        atoms = self.make_tma_atoms(gradient.x, gradient.grad_output, gradient.tokens, gradient.cu_seqlens is not None)
         return TmaGradientParams(gradient, *atoms)
 
     @cute.kernel
@@ -537,9 +504,7 @@ class ShortConvTmaKernel:
         for history_offset in cutlass.range_constexpr(self.width - 1):
             history_time = output_time + history_offset - (self.width - 1)
             if history_time >= sequence_start:
-                history[(None, history_offset)].store(
-                    self.input_group(x, batch, history_time, channel_group).load()
-                )
+                history[(None, history_offset)].store(self.input_group(x, batch, history_time, channel_group).load())
             elif cutlass.const_expr(initial_state is not None):
                 history[(None, history_offset)].store(
                     load_history(
@@ -578,9 +543,7 @@ class ShortConvTmaKernel:
         return stages, producer_state, consumer_state
 
     @cute.jit
-    def make_tma_atoms(
-        self, x: cute.Tensor, grad_output: cute.Tensor, tokens: Int32, packed: cutlass.Constexpr
-    ):
+    def make_tma_atoms(self, x: cute.Tensor, grad_output: cute.Tensor, tokens: Int32, packed: cutlass.Constexpr):
         """Build matching per-batch TMA load atoms for input and output-gradient tiles."""
         staged = self.staged_layout()
         cta_tiler = (
@@ -752,8 +715,7 @@ class CausalConv1dSiluInputGradientTma(
         )
         for future_offset in cutlass.range_constexpr(self.width):
             products[(None, future_offset)].store(
-                grad_z[(None, future_offset)].load()
-                * weights[(None, self.width - 1 - future_offset)].load()
+                grad_z[(None, future_offset)].load() * weights[(None, self.width - 1 - future_offset)].load()
             )
         dx_value = products.load().reduce(
             cute.ReductionOp.ADD,
@@ -962,9 +924,7 @@ class CausalConv1dSiluInputGradientTma(
                                     sequence_start = Int32(output_time)
                                 grad_z.fill(Float32(0.0))
                     current.store(sX_groups[((0, None, 0), (slot, tidx, stage))].load())
-                    incoming.store(
-                        sD_groups[((0, None, 0), (slot, tidx, stage))].load().to(Float32)
-                    )
+                    incoming.store(sD_groups[((0, None, 0), (slot, tidx, stage))].load().to(Float32))
                 self.advance_token(
                     current,
                     incoming,
@@ -1011,11 +971,7 @@ class CausalConv1dSiluInputGradientTma(
                 has_input = has_input and output_time < sequence_end
             if has_input:
                 current.store(self.input_group(x, batch, output_time, channel_group).load())
-                incoming.store(
-                    self.row_group(dy_groups, batch, output_time, tokens, channel_group)
-                    .load()
-                    .to(Float32)
-                )
+                incoming.store(self.row_group(dy_groups, batch, output_time, tokens, channel_group).load().to(Float32))
             self.advance_token(
                 current,
                 incoming,
@@ -1208,9 +1164,7 @@ class CausalConv1dSiluWeightGradientPartialsTma(
                             self.dtype.cute_type,
                         )
                         if cutlass.const_expr(self.dtype.name == "fp32"):
-                            for channel_offset in cutlass.range_constexpr(
-                                self.channels_per_thread
-                            ):
+                            for channel_offset in cutlass.range_constexpr(self.channels_per_thread):
                                 current[channel_offset] = stages.x.shared[
                                     slot,
                                     tidx * self.channels_per_thread + channel_offset,
@@ -1229,23 +1183,18 @@ class CausalConv1dSiluWeightGradientPartialsTma(
                             Float32,
                         )
                         if cutlass.const_expr(self.dtype.name == "fp32"):
-                            for channel_offset in cutlass.range_constexpr(
-                                self.channels_per_thread
-                            ):
+                            for channel_offset in cutlass.range_constexpr(self.channels_per_thread):
                                 incoming[channel_offset] = stages.dy.shared[
                                     slot,
                                     tidx * self.channels_per_thread + channel_offset,
                                     stage,
                                 ].to(Float32)
                         else:
-                            incoming.store(
-                                sD_groups[((0, None, 0), (slot, tidx, stage))].load().to(Float32)
-                            )
+                            incoming.store(sD_groups[((0, None, 0), (slot, tidx, stage))].load().to(Float32))
                         grad_z = incoming.load() * self.activation.derivative(value)
                         for tap in cutlass.range_constexpr(self.width):
                             accumulators[(None, tap)].store(
-                                accumulators[(None, tap)].load()
-                                + grad_z * input_taps[(None, tap)].load()
+                                accumulators[(None, tap)].load() + grad_z * input_taps[(None, tap)].load()
                             )
                         self.advance_history(history, current)
             producer_state, consumer_state = self.release_and_refill(
@@ -1261,9 +1210,7 @@ class CausalConv1dSiluWeightGradientPartialsTma(
 
         for channel_offset in cutlass.range_constexpr(self.channels_per_thread):
             for tap in cutlass.range_constexpr(self.width):
-                partials[batch, time_block, channel + channel_offset, tap] = accumulators[
-                    channel_offset, tap
-                ]
+                partials[batch, time_block, channel + channel_offset, tap] = accumulators[channel_offset, tap]
 
 
 @dataclass(frozen=True)
@@ -1348,17 +1295,13 @@ class CausalConv1dSiluInitialStateGradient(ShortConvGradientKernel):
             gradient.fill(Float32(0.0))
             for output_offset in cutlass.range_constexpr(self.width - 1):
                 if output_offset <= history_offset and output_offset < sequence_length:
-                    products = cute.make_rmem_tensor(
-                        (self.channels_per_thread, self.width), Float32
-                    )
+                    products = cute.make_rmem_tensor((self.channels_per_thread, self.width), Float32)
                     for tap in cutlass.range_constexpr(self.width):
                         input_offset = output_offset + tap - (self.width - 1)
                         input_value = cute.make_rmem_tensor((self.channels_per_thread,), Float32)
                         if input_offset >= 0:
                             input_value.store(
-                                self.input_group(
-                                    x, batch, sequence_start + input_offset, channel_group
-                                )
+                                self.input_group(x, batch, sequence_start + input_offset, channel_group)
                                 .load()
                                 .to(Float32)
                             )
@@ -1373,34 +1316,27 @@ class CausalConv1dSiluInitialStateGradient(ShortConvGradientKernel):
                                     self.width,
                                 )
                             )
-                        products[(None, tap)].store(
-                            input_value.load() * weights[(None, tap)].load()
-                        )
+                        products[(None, tap)].store(input_value.load() * weights[(None, tap)].load())
                     value = products.load().reduce(
                         cute.ReductionOp.ADD,
                         Float32(0.0),
                         reduction_profile=(None, 1),
                     )
                     output_gradient = (
-                        self.row_group(
-                            dy_groups, batch, sequence_start + output_offset, tokens, channel_group
-                        )
+                        self.row_group(dy_groups, batch, sequence_start + output_offset, tokens, channel_group)
                         .load()
                         .to(Float32)
                     )
                     weight_tap = history_offset - output_offset
                     gradient.store(
                         gradient.load()
-                        + output_gradient
-                        * self.activation.derivative(value)
-                        * weights[(None, weight_tap)].load()
+                        + output_gradient * self.activation.derivative(value) * weights[(None, weight_tap)].load()
                     )
             dstate_groups[
                 (
                     (0, None),
                     (
-                        self.upcast_offset(sequence) * (self.width - 1)
-                        + self.upcast_offset(history_offset),
+                        self.upcast_offset(sequence) * (self.width - 1) + self.upcast_offset(history_offset),
                         channel_group,
                     ),
                 )

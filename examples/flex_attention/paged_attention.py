@@ -35,9 +35,7 @@ class PagedAttention:
         self.page_size = page_size
 
         # page table: [batch, logical_block_idx] -> physical_page_idx
-        self.page_table = -torch.ones(
-            (max_batch_size, self.n_pages), dtype=torch.int64, device=device
-        )
+        self.page_table = -torch.ones((max_batch_size, self.n_pages), dtype=torch.int64, device=device)
 
         # capacity: batch_idx -> allocated sequence length
         self.capacity = torch.zeros(max_batch_size, dtype=torch.int64, device=device)
@@ -46,9 +44,7 @@ class PagedAttention:
         self.empty_pages = list(range(n_pages - 1, -1, -1))
 
         # mapping from physical page index to logical page index
-        self.physical_to_logical = -torch.ones(
-            (max_batch_size, n_pages), dtype=torch.int64, device=device
-        )
+        self.physical_to_logical = -torch.ones((max_batch_size, n_pages), dtype=torch.int64, device=device)
 
     def reserve(self, batch_idx: torch.Tensor, seq_len: torch.Tensor) -> None:
         """
@@ -66,8 +62,7 @@ class PagedAttention:
         num_pages_to_allocate = _cdiv(seq_len - self.capacity[batch_idx], self.page_size)
 
         assert len(self.empty_pages) >= num_pages_to_allocate, (
-            f"requested {num_pages_to_allocate.item()} pages "
-            f"but there are only {len(self.empty_pages)} empty pages"
+            f"requested {num_pages_to_allocate.item()} pages but there are only {len(self.empty_pages)} empty pages"
         )
 
         start_page_idx = self.capacity[batch_idx] // self.page_size
@@ -138,36 +133,31 @@ class PagedAttention:
         V_D = v_val.shape[3]
         if B != batch_idx.shape[0]:
             raise RuntimeError(
-                f"Expect val and batch_idx have the same batch size "
-                f"but got B={B} and B={batch_idx.shape[0]}."
+                f"Expect val and batch_idx have the same batch size but got B={B} and B={batch_idx.shape[0]}."
             )
         if H != k_cache.shape[1]:
             raise RuntimeError(
-                f"Expect val and cache has the same number of heads "
-                f"but got H={H} and H={k_cache.shape[1]}."
+                f"Expect val and cache has the same number of heads but got H={H} and H={k_cache.shape[1]}."
             )
         if S != input_pos.shape[1]:
             raise RuntimeError(
-                f"Expect val and input_pos has the same length "
-                f"but got S={S} and S={input_pos.shape[0]}."
+                f"Expect val and input_pos has the same length but got S={S} and S={input_pos.shape[0]}."
             )
         if K_D != k_cache.shape[3]:
             raise RuntimeError(
-                f"Expect k_val and k_cache has the same hidden dim "
-                f"but got D={K_D} and D={k_cache.shape[3]}."
+                f"Expect k_val and k_cache has the same hidden dim but got D={K_D} and D={k_cache.shape[3]}."
             )
         if V_D != v_cache.shape[3]:
             raise RuntimeError(
-                f"Expect v_val and v_cache has the same hidden dim "
-                f"but got D={V_D} and D={v_cache.shape[3]}."
+                f"Expect v_val and v_cache has the same hidden dim but got D={V_D} and D={v_cache.shape[3]}."
             )
 
         # find address
         logical_block_idx = input_pos // self.page_size  # [B, S]
         logical_block_offset = input_pos % self.page_size  # [B, S]
-        physical_block_idx = torch.gather(
-            self.page_table[batch_idx], 1, logical_block_idx.to(torch.int64)
-        ).to(torch.int32)  # [B, S]
+        physical_block_idx = torch.gather(self.page_table[batch_idx], 1, logical_block_idx.to(torch.int64)).to(
+            torch.int32
+        )  # [B, S]
 
         addr = (physical_block_idx * self.page_size + logical_block_offset).view(-1)  # [B*S]
 
@@ -227,9 +217,7 @@ class PagedAttention:
         if block_mask.full_kv_num_blocks is not None:
             assert block_mask.full_kv_indices is not None
             new_full_kv_num_blocks = block_mask.full_kv_num_blocks.clone()
-            new_full_kv_indices = torch.zeros(
-                (B, H, ROWS, self.n_pages), dtype=torch.int32, device=device
-            )
+            new_full_kv_indices = torch.zeros((B, H, ROWS, self.n_pages), dtype=torch.int32, device=device)
             new_full_kv_indices[:, :, :, :MAX_BLOCKS_IN_COL] = (
                 torch.gather(
                     page_table,
@@ -282,9 +270,7 @@ class PagedAttention:
             physical_kv_offset = physical_kv_idx % self.page_size
             logical_block_idx = physical_to_logical[b, physical_kv_block]
             logical_kv_idx = logical_block_idx * self.page_size + physical_kv_offset
-            return torch.where(
-                logical_block_idx >= 0, mask_mod(b, h, q_idx, logical_kv_idx), False
-            )
+            return torch.where(logical_block_idx >= 0, mask_mod(b, h, q_idx, logical_kv_idx), False)
 
         return new_mask_mod
 

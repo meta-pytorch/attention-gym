@@ -207,9 +207,7 @@ def check_role(trace, cluster, reports: dict) -> None:
             if cp.multicast is not None and (not modes or cp.multicast not in (*modes, "?")):
                 raise ProtocolError(_multicast_message(trace.role_name, use, cp))
             if cp.multicast == "?":
-                report.unverified.append(
-                    f"multicast copy at {cp.site} takes a mask not from Cluster.multicast"
-                )
+                report.unverified.append(f"multicast copy at {cp.site} takes a mask not from Cluster.multicast")
             report.groups.add("bulk" if cp.bulk else cp.group)
             report.copies.add(cp.site)
         if stage is not None:
@@ -227,9 +225,7 @@ def check_role(trace, cluster, reports: dict) -> None:
             why.append(untracked)
         for cp in stage.copies:
             if cp.unelected:
-                why.append(
-                    f"the bulk copy at {cp.site} sits outside elect_one(), so every lane issues it"
-                )
+                why.append(f"the bulk copy at {cp.site} sits outside elect_one(), so every lane issues it")
         if any(cp.nbytes is None or not cp.in_stage_region for cp in stage.copies):
             why.append("a copy sits in a nested loop/branch or has a dynamic layout")
         if why:
@@ -263,9 +259,7 @@ def _copies(use: TmaUse) -> tuple[list[_Copy], list, str | None]:
                 region = use.handle.block if use.handle is not None else None
                 elected = _elect_parent(copy_op)
                 direct = region is not None and copy_op.block == region
-                in_stage = (region is not None and elected is not None and elected == region) or (
-                    direct and not bulk
-                )
+                in_stage = (region is not None and elected is not None and elected == region) or (direct and not bulk)
                 unelected = bulk and direct
                 mode = _mask_mode(copy_op) if multicast else None
                 copies.append(_Copy(use.site, group, nbytes, in_stage, bulk, unelected, mode))

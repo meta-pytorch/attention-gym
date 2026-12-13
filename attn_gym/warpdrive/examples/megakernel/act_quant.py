@@ -55,9 +55,7 @@ NVFP4_GLOBAL = 1536.0  # the largest E2M1 value 6 times the e4m3 scale 256
 def f32_op(op: str, a, b, *, loc=None, ip=None) -> Float32:
     """``op`` (``mul.rn``, ``add.rn``, ``sub.rn``, ``div.rn``, ``max``, ``min``) of two fp32
     values as one PTX instruction."""
-    out = inline_asm(
-        [T.f32()], [Float32(a), Float32(b)], f"{op}.f32 $0, $1, $2;", "=f,f,f", loc, ip
-    )
+    out = inline_asm([T.f32()], [Float32(a), Float32(b)], f"{op}.f32 $0, $1, $2;", "=f,f,f", loc, ip)
     return Float32(out[0])
 
 
@@ -90,9 +88,7 @@ def round_pair(fmt: str, lo, hi, *, loc=None, ip=None) -> tuple:
 
 @dsl_user_op
 def mul_bf16x2(a, b, *, loc=None, ip=None) -> Int32:
-    out = inline_asm(
-        [T.i32()], [Int32(a), Int32(b)], "mul.rn.bf16x2 $0, $1, $2;", "=r,r,r", loc, ip
-    )
+    out = inline_asm([T.i32()], [Int32(a), Int32(b)], "mul.rn.bf16x2 $0, $1, $2;", "=r,r,r", loc, ip)
     return Int32(out[0])
 
 
@@ -142,9 +138,7 @@ def nvfp4_candidate(x, n: int, lanes: int, scale, decoder, outer) -> tuple:
     """``(values, codes, error)`` of a block's ``n`` fp32 values ``x`` per lane quantized with
     block scale ``scale`` (fp32 value of an e4m3): ``n / 2`` bf16x2 words of E2M1 values and
     code bytes, and the block's pairwise-tree error sum over its ``lanes`` lanes."""
-    inverse = f32_op(
-        "min", f32_op("div.rn", Float32(1.0), f32_op("mul.rn", scale, decoder)), Float32(FP32_MAX)
-    )
+    inverse = f32_op("min", f32_op("div.rn", Float32(1.0), f32_op("mul.rn", scale, decoder)), Float32(FP32_MAX))
     words, codes, errors = [], [], []
     for j in range(n // 2):
         a, b = x[2 * j], x[2 * j + 1]

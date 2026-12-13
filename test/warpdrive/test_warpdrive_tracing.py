@@ -90,9 +90,7 @@ def test_disabled_emits_no_iket_ops(monkeypatch, traced_compiles):
 
 
 def test_gemm_range_names_match_plan(iket_recorder):
-    op = _compile_gemm(
-        PersistentGemm(schedule=StaticPersistent()).with_settings(trace_backend="iket")
-    )
+    op = _compile_gemm(PersistentGemm(schedule=StaticPersistent()).with_settings(trace_backend="iket"))
     plan = plan_from_warpdrive(op)
     names = set(iket_recorder.pushed)
     assert set(plan.roles) == set(plan.regions) == {"epilogue", "load", "mma"}
@@ -156,9 +154,7 @@ def test_pair_plan_per_cta_and_roles_only(tmp_path, iket_recorder):
     leader, peer = plan_from_warpdrive(op, cta=0), plan_from_warpdrive(op, cta=1)
     assert set(leader.regions) == names
     assert set(peer.regions) == {"epilogue", "load"}  # leader-only roles are not in the peer
-    assert (
-        leader.roles["mma"].label == "mma (leader)" and peer.roles["load"].label == "load (peer)"
-    )
+    assert leader.roles["mma"].label == "mma (leader)" and peer.roles["load"].label == "load (peer)"
     assert op.get_name().endswith("_iketroles")
     timeline = leader.schedule(iterations=3)
     trace = tmp_path / "capture.trace.json"
@@ -174,9 +170,7 @@ def test_fa4_pair_names_and_feedback_edges():
     pytest.importorskip("flash_attn.cute")
     from attn_gym.warpdrive.examples.fa4_fwd import FlashAttentionForward
 
-    plan = plan_from_warpdrive(
-        FlashAttentionForward(schedule=ClusterLaunchControl(), cluster=CtaPair())
-    )
+    plan = plan_from_warpdrive(FlashAttentionForward(schedule=ClusterLaunchControl(), cluster=CtaPair()))
     assert list(plan.roles) == [
         "softmax[0]",
         "softmax[1]",
@@ -188,18 +182,12 @@ def test_fa4_pair_names_and_feedback_edges():
     ]
     feedback = {(d.source, d.target) for d in plan.dependencies if d.kind == "state"}
     assert ("softmax[0]", "mma") in feedback and ("softmax[1]", "mma") in feedback  # p_last
-    reuse = {
-        (d.source, d.target, d.resource): d.distance
-        for d in plan.dependencies
-        if d.kind == "reuse"
-    }
+    reuse = {(d.source, d.target, d.resource): d.distance for d in plan.dependencies if d.kind == "reuse"}
     # stats: softmax[j] is bound to slot j, so it reuses one slot (distance 1, not 2).
     assert reuse[("correction", "softmax[0]", "stats")] == 1
     # The work ring's join completes with its last consumer in data order (epilogue); slots
     # are released on receipt, one item before the holding region ends (2 stages + 1).
-    assert [k for k in reuse if k[2] == "work_ring"] == [
-        ("epilogue", "work.scheduler", "work_ring")
-    ]
+    assert [k for k in reuse if k[2] == "work_ring"] == [("epilogue", "work.scheduler", "work_ring")]
     assert reuse[("epilogue", "work.scheduler", "work_ring")] == 3
     plan.schedule(iterations=4)  # no same-iteration cycle
 
@@ -244,9 +232,7 @@ class RingRoles(WarpSpecialized):
         self.run_roles(SimpleNamespace(out=out), trace_buffer=trace)
 
     @cute.jit
-    def __call__(
-        self, out: cute.Tensor, trace: cute.Tensor, workspace: cute.Tensor, stream: cuda.CUstream
-    ):
+    def __call__(self, out: cute.Tensor, trace: cute.Tensor, workspace: cute.Tensor, stream: cuda.CUstream):
         bound = self.work.bind((out.shape[0], 1, 1), workspace, CTAS)
         self.kernel.set_name_prefix("warpdrive_traced_ring")
         self.kernel(out, trace, bound).launch(**self.launch_config(bound), stream=stream)
@@ -327,9 +313,7 @@ def test_globaltimer_ranges_decode_and_join_the_plan(requires_blackwell, tmp_pat
     assert all(r.wait_ns is not None and r.sample_count == 1 for r in measured.regions)
     analysis = analyze_pipeline(timeline, measured)
     assert {b.wait_source for b in analysis.blockers} == {"measured"}
-    path = write_pipeline_perfetto(
-        tmp_path / "pipeline.pftrace", timeline, measured, analysis=analysis
-    )
+    path = write_pipeline_perfetto(tmp_path / "pipeline.pftrace", timeline, measured, analysis=analysis)
     assert {s.track.split(" ·")[0] for s in read_slices(path)} == {"prod", "cons"}
 
 
@@ -338,9 +322,7 @@ def test_globaltimer_short_buffer_and_capacity(requires_blackwell):
 
     Raw roles without cursors record one range over their whole body.
     """
-    session = _run_traced(
-        TracedRing().with_settings(trace_backend="globaltimer", trace_waits=False), CTAS - 1
-    )
+    session = _run_traced(TracedRing().with_settings(trace_backend="globaltimer", trace_waits=False), CTAS - 1)
     assert {e.cta for e in session.ranges} == {(cta,) for cta in range(CTAS - 1)}
     assert not {e.name for e in session.ranges} & {"ring.acquire", "ring.wait"}
     idle = [(e.cta, e.warp, e.payload) for e in session.ranges if e.name == "idle"]
@@ -388,22 +370,15 @@ def test_globaltimer_needs_a_buffer_and_a_role():
     with pytest.raises(ProtocolError, match="trace_buffer"):
         compile_traced_ring.__wrapped__(NoBuffer().with_settings(trace_backend="globaltimer"))
     with pytest.raises(ProtocolError, match="outside a role"):
-        compile_traced_ring.__wrapped__(
-            RegionOutsideRoles().with_settings(trace_backend="globaltimer")
-        )
-    compile_traced_ring.__wrapped__(
-        RegionOutsideRoles().with_settings(trace_backend="iket")
-    )  # IKET may: no error
+        compile_traced_ring.__wrapped__(RegionOutsideRoles().with_settings(trace_backend="globaltimer"))
+    compile_traced_ring.__wrapped__(RegionOutsideRoles().with_settings(trace_backend="iket"))  # IKET may: no error
     op = TracedRing().with_settings(trace_backend="globaltimer")
     with pytest.raises(ProtocolError, match="compiled kernel"):
         trace_session(op, CTAS)
     with pytest.raises(ValueError, match="trace_backend must be"):
         op.with_settings(trace_backend="nvtx")
     assert op.trace_key() == "_gtimer"
-    assert (
-        op.with_settings(trace_backend="globaltimer", trace_waits=False).trace_key()
-        == "_gtimerroles"
-    )
+    assert op.with_settings(trace_backend="globaltimer", trace_waits=False).trace_key() == "_gtimerroles"
 
 
 def test_iket_region_payload(iket_recorder):

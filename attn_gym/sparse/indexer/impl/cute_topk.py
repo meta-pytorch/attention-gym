@@ -292,9 +292,7 @@ class IndexerTopKKernel(IndexerRadixPrimitives, WarpSpecialized):
     @cute.jit
     def mark(self, bitmap: cute.Tensor, idx: Int32):
         """Set one index's bit; OR commutes, so marking order cannot matter."""
-        cute.arch.atomic_or(
-            bitmap.iterator + (idx >> 5), Int32(1) << (idx & 31), sem="relaxed", scope="cta"
-        )
+        cute.arch.atomic_or(bitmap.iterator + (idx >> 5), Int32(1) << (idx & 31), sem="relaxed", scope="cta")
 
     @cute.jit
     def emit(self, idx: Int32, use_bitmap, selected, counters, row_output):
@@ -462,9 +460,7 @@ class IndexerTopKKernel(IndexerRadixPrimitives, WarpSpecialized):
                 for i in range(tidx, seg_len, self.block_threads):
                     key = self.ordered_key(row[i])
                     bin0 = Int32((key >> 21) & Uint32(0x7FF))
-                    cute.arch.atomic_add(
-                        histogram.iterator + bin0, Int32(1), sem="relaxed", scope="cta"
-                    )
+                    cute.arch.atomic_add(histogram.iterator + bin0, Int32(1), sem="relaxed", scope="cta")
                 cute.arch.barrier()
                 bin0_threshold, need0, bin0_count = self.find_threshold(
                     histogram,
@@ -493,12 +489,8 @@ class IndexerTopKKernel(IndexerRadixPrimitives, WarpSpecialized):
                         low = min(low, key)
                         high = max(high, key)
                         bin1 = Int32((key >> 10) & Uint32(0x7FF))
-                        cute.arch.atomic_add(
-                            histogram.iterator + bin1, Int32(1), sem="relaxed", scope="cta"
-                        )
-                        slot = cute.arch.atomic_add(
-                            counters.iterator + 2, Int32(1), sem="relaxed", scope="cta"
-                        )
+                        cute.arch.atomic_add(histogram.iterator + bin1, Int32(1), sem="relaxed", scope="cta")
+                        slot = cute.arch.atomic_add(counters.iterator + 2, Int32(1), sem="relaxed", scope="cta")
                         if slot < _SHRINK_MAX:
                             shrink_keys[slot] = key
                             shrink_indices[slot] = Int32(i)
@@ -506,12 +498,8 @@ class IndexerTopKKernel(IndexerRadixPrimitives, WarpSpecialized):
                     low = cute.arch.warp_redux_sync(low, "umin")
                     high = cute.arch.warp_redux_sync(high, "umax")
                     if tidx % 32 == 0:
-                        cute.arch.atomic_min(
-                            boundary_range.iterator, low, sem="relaxed", scope="cta"
-                        )
-                        cute.arch.atomic_max(
-                            boundary_range.iterator + 1, high, sem="relaxed", scope="cta"
-                        )
+                        cute.arch.atomic_min(boundary_range.iterator, low, sem="relaxed", scope="cta")
+                        cute.arch.atomic_max(boundary_range.iterator + 1, high, sem="relaxed", scope="cta")
                 cute.arch.barrier()
                 # Derive overflow from the atomic count after the barrier: no
                 # concurrently written non-atomic overflow flag is necessary.
@@ -591,9 +579,7 @@ class IndexerTopKKernel(IndexerRadixPrimitives, WarpSpecialized):
                                 self.emit(idx, use_bitmap, selected, counters, row_output)
                             elif bin1 == bin1_threshold:
                                 bin2 = Int32(key & Uint32(0x3FF))
-                                cute.arch.atomic_add(
-                                    histogram.iterator + bin2, Int32(1), sem="relaxed", scope="cta"
-                                )
+                                cute.arch.atomic_add(histogram.iterator + bin2, Int32(1), sem="relaxed", scope="cta")
                     cute.arch.barrier()
                     bin2_threshold, need2, tie_count = self.find_threshold(
                         histogram,
@@ -628,9 +614,7 @@ class IndexerTopKKernel(IndexerRadixPrimitives, WarpSpecialized):
                             if bin2 > bin2_threshold:
                                 self.emit(idx, use_bitmap, selected, counters, row_output)
                             elif bin2 == bin2_threshold:
-                                slot = cute.arch.atomic_add(
-                                    counters.iterator + 1, Int32(1), sem="relaxed", scope="cta"
-                                )
+                                slot = cute.arch.atomic_add(counters.iterator + 1, Int32(1), sem="relaxed", scope="cta")
                                 if slot < tie_budget:
                                     self.emit(idx, use_bitmap, selected, counters, row_output)
 
@@ -650,9 +634,7 @@ class IndexerTopKKernel(IndexerRadixPrimitives, WarpSpecialized):
                             use_shrink,
                             take_all_ties,
                             need2,
-                            (Uint32(bin0_threshold) << 21)
-                            | (Uint32(bin1_threshold) << 10)
-                            | Uint32(bin2_threshold),
+                            (Uint32(bin0_threshold) << 21) | (Uint32(bin1_threshold) << 10) | Uint32(bin2_threshold),
                             tidx,
                         )
 
@@ -753,6 +735,4 @@ class IndexerTopKKernel(IndexerRadixPrimitives, WarpSpecialized):
         packed = "_packed" if cutlass.const_expr(candidate_bounds is not None) else ""
         self.kernel.set_name_prefix(f"{self.get_name()}{packed}")
         bound, config = self.row_launch_config(scores.shape[0] * 2)
-        self.kernel(scores, output, pair_start, candidate_bounds, bound).launch(
-            **config, stream=stream
-        )
+        self.kernel(scores, output, pair_start, candidate_bounds, bound).launch(**config, stream=stream)

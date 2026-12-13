@@ -24,9 +24,7 @@ from attn_gym.testing.kda import (
     make_gaussian_kda_inputs,
 )
 
-pytestmark = pytest.mark.skipif(
-    not cuda_runs_sm100_kernels(), reason="the warpdrive path requires an SM100-family GPU"
-)
+pytestmark = pytest.mark.skipif(not cuda_runs_sm100_kernels(), reason="the warpdrive path requires an SM100-family GPU")
 
 SCALE = 128**-0.5
 GRADIENTS = ("dq", "dk", "dv", "dgate", "dbeta", "dh0")
@@ -96,10 +94,7 @@ def _inputs(op: str, lengths: list[int], heads: int, key_heads: int | None = Non
     if key_heads is not None:
         q, k = (tensor[:, :, :key_heads].contiguous() for tensor in (q, k))
     generator = torch.Generator(device="cuda").manual_seed(5)
-    state, d_final = (
-        torch.randn(len(lengths), heads, 128, 128, device="cuda", generator=generator)
-        for _ in range(2)
-    )
+    state, d_final = (torch.randn(len(lengths), heads, 128, 128, device="cuda", generator=generator) for _ in range(2))
     d_output = torch.randn(v.shape, device="cuda", generator=generator).to(v.dtype)
     return (q, k, v, gate, beta), state, d_final, d_output, cumulative_sequence_offsets(lengths)
 
@@ -111,9 +106,7 @@ def _forward(op, operands, initial_state, cu):
         from attn_gym.linear.kda.impl.warpdrive_ops import chunk_warpdrive_packed_fwd_op as forward
 
         rows = entry_state_rows(operands[3], operands[2], cu)
-        return forward(
-            *operands, initial_state, cu, SCALE, False, False, True, True, True, "bf16", True, rows
-        )
+        return forward(*operands, initial_state, cu, SCALE, False, False, True, True, True, "bf16", True, rows)
     from attn_gym.linear.gdn.impl.warpdrive import entry_state_rows
     from attn_gym.linear.gdn.impl.warpdrive_ops import chunk_gdn_warpdrive_packed_fwd_op as forward
 
@@ -158,9 +151,7 @@ def test_backward_reads_the_saved_chain_states(op, pack, key_heads, monkeypatch)
     table from the lengths. Every gradient, the entry state's included, keeps the rebuilding
     backward's bits, and overwriting the saved states changes them."""
     lengths, heads, slots = _shape(op, pack, monkeypatch)
-    operands, state, d_final, d_output, cu = _inputs(
-        op, lengths, heads, heads // 2 if key_heads else None
-    )
+    operands, state, d_final, d_output, cu = _inputs(op, lengths, heads, heads // 2 if key_heads else None)
     *_, saved = _forward(op, operands, state, cu)
     assert saved.dtype == torch.float32
     assert saved.numel() == 2 * slots * heads * 128 * 128
@@ -184,17 +175,13 @@ def test_retained_graph_backward_reads_unchanged_states(op) -> None:
     operands, state, _, d_output, _ = _inputs(op, lengths, heads)
     leaves = clone_kda_inputs((*operands, state), requires_grad=True)
     *inputs, initial_state = leaves
-    output = _function(op)(
-        *inputs, initial_state=initial_state, kernel_options={"backend": "warpdrive"}
-    )
+    output = _function(op)(*inputs, initial_state=initial_state, kernel_options={"backend": "warpdrive"})
     first = torch.autograd.grad(output[0], leaves, d_output, retain_graph=True)
     second = torch.autograd.grad(output[0], leaves, d_output)
     _assert_equal_gradients(second, first)
 
 
-@pytest.mark.parametrize(
-    ("op", "pack"), [("kda", "entries"), ("kda", "single"), ("gdn", "single")]
-)
+@pytest.mark.parametrize(("op", "pack"), [("kda", "entries"), ("kda", "single"), ("gdn", "single")])
 def test_saved_tensor_hooks_may_restore_other_strides(op, pack) -> None:
     """``saved_tensors_hooks`` preserve values, not strides: restoring every saved tensor with
     its last two modes column-major, the saved piece states included (an uncut KDA forward's
@@ -290,18 +277,14 @@ def test_gdn_chain_state_ops_pass_opcheck() -> None:
     for entry_rows, (split, invariant), initial_state, final in itertools.product(
         (0, rows), schedules, (None, state), (False, True)
     ):
-        if (split and (initial_state is not None or final)) or (
-            entry_rows and (split or invariant)
-        ):
+        if (split and (initial_state is not None or final)) or (entry_rows and (split or invariant)):
             continue  # The split schedule takes no state; only the plain chain saves states.
         torch.library.opcheck(
             chunk_gdn_warpdrive_packed_fwd_op,
             (*operands, initial_state, cu, SCALE, split, invariant, final, entry_rows),
             test_utils=utils,
         )
-    _, _, saved = chunk_gdn_warpdrive_packed_fwd_op(
-        *operands, None, cu, SCALE, False, False, False, rows
-    )
+    _, _, saved = chunk_gdn_warpdrive_packed_fwd_op(*operands, None, cu, SCALE, False, False, False, rows)
     torch.library.opcheck(
         chunk_gdn_warpdrive_packed_bwd_op,
         (*operands, d_output, cu, False, SCALE, False, d_final, saved),
@@ -321,6 +304,4 @@ def test_gdn_forward_saves_states_only_on_the_plain_chain(schedule) -> None:
     rows = entry_state_rows(operands[3], operands[2], cu)
     split, invariant = schedule == "split", schedule == "batch_invariant"
     with pytest.raises(ValueError, match="saves its chain states"):
-        chunk_gdn_warpdrive_packed_fwd_op(
-            *operands, None, cu, SCALE, split, invariant, False, rows
-        )
+        chunk_gdn_warpdrive_packed_fwd_op(*operands, None, cu, SCALE, split, invariant, False, rows)

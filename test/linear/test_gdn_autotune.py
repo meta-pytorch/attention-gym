@@ -69,11 +69,7 @@ def test_paged_chunk_gdn_without_autotune_never_benchmarks(no_benchmarking: None
     *inputs, state, _cu_seqlens = make_gdn_test_inputs(TOKENS, sigmoid_beta=True)
     state_cache = torch.cat([torch.zeros_like(state), state])
     state_indices = torch.tensor([1], device="cuda", dtype=torch.int32)
-    expected = chunk_gdn(
-        *inputs, state, output_final_state=True, kernel_options={"autotune": False}
-    )
+    expected = chunk_gdn(*inputs, state, output_final_state=True, kernel_options={"autotune": False})
     with torch.no_grad():
-        output = paged_chunk_gdn(
-            *inputs, state_cache, state_indices, kernel_options={"autotune": False}
-        )
+        output = paged_chunk_gdn(*inputs, state_cache, state_indices, kernel_options={"autotune": False})
     assert_matches_tuned((output, state_cache[1:]), expected)

@@ -187,9 +187,7 @@ def two_warp_plan() -> PipelinePlan:
 )
 def test_iket_join_rejects_mismatched_occurrences(tmp_path: Path, iterations, occurrences, match):
     timeline = two_warp_plan().schedule(iterations=iterations)
-    ranges = [
-        ("work", warp, 100 * i, 100 * i + 50) for warp, items in occurrences.items() for i in items
-    ]
+    ranges = [("work", warp, 100 * i, 100 * i + 50) for warp, items in occurrences.items() for i in items]
     with pytest.raises(ValueError, match=match):
         join(parse_iket(write_iket(tmp_path / "iket.json", ranges)), timeline)
 
@@ -225,8 +223,7 @@ def test_analysis_and_perfetto_direct_flows(tmp_path: Path) -> None:
     trace = Trace()
     trace.ParseFromString(output.read_bytes())
     assert any(
-        packet.HasField("track_event") and packet.track_event.type == TrackEvent.TYPE_COUNTER
-        for packet in trace.packet
+        packet.HasField("track_event") and packet.track_event.type == TrackEvent.TYPE_COUNTER for packet in trace.packet
     )
 
 
@@ -267,12 +264,8 @@ def test_ring_slot_is_free_after_its_last_release(first: str) -> None:
     ]
     measured = capture(1200, regions)
     analysis = analyze_pipeline(timeline, measured)
-    assert [(r.resource, r.peak_occupancy, r.final_occupancy) for r in analysis.rings] == [
-        ("x", 1, 0)
-    ]
-    assert ring_occupancy_samples(timeline, measured) == {
-        "x": ((0, 0), (100, 1), (600, 0), (700, 1), (1200, 0))
-    }
+    assert [(r.resource, r.peak_occupancy, r.final_occupancy) for r in analysis.rings] == [("x", 1, 0)]
+    assert ring_occupancy_samples(timeline, measured) == {"x": ((0, 0), (100, 1), (600, 0), (700, 1), (1200, 0))}
     assert [d.resource for d in analysis.depth_counterfactuals] == ["x"]
 
 
@@ -324,9 +317,7 @@ def test_ring_slot_with_two_producers_fills_once_both_finish() -> None:
         for name, start, end in (("a", 0, 100), ("b", 0, 150), ("use", 150, 300))
     ]
     measured = capture(600, regions)
-    assert ring_occupancy_samples(timeline, measured) == {
-        "x": ((0, 0), (150, 1), (300, 0), (450, 1), (600, 0))
-    }
+    assert ring_occupancy_samples(timeline, measured) == {"x": ((0, 0), (150, 1), (300, 0), (450, 1), (600, 0))}
     (ring,) = analyze_pipeline(timeline, measured).rings
     assert (ring.peak_occupancy, ring.final_occupancy) == (1, 0)
 
@@ -356,8 +347,7 @@ def test_perfetto_splits_crossing_role_envelopes_and_normalizes_suffix(
     begins = [
         packet.track_event
         for packet in trace.packet
-        if packet.HasField("track_event")
-        and packet.track_event.type == TrackEvent.TYPE_SLICE_BEGIN
+        if packet.HasField("track_event") and packet.track_event.type == TrackEvent.TYPE_SLICE_BEGIN
     ]
 
     assert output.suffix == ".pftrace"
@@ -406,7 +396,5 @@ def test_pipeline_report_is_the_function_after_importing_every_submodule() -> No
     for info in pkgutil.iter_modules(pipeline_package.__path__):
         importlib.import_module(f"{pipeline_package.__name__}.{info.name}")
     assert callable(pipeline_package.report), pipeline_package.report
-    shadowed = [
-        n for n in pipeline_package.__all__ if inspect.ismodule(getattr(pipeline_package, n))
-    ]
+    shadowed = [n for n in pipeline_package.__all__ if inspect.ismodule(getattr(pipeline_package, n))]
     assert shadowed == []

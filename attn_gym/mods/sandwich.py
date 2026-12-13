@@ -27,9 +27,7 @@ def generate_sandwich_bias(
     Returns:
         sandwich_bias: sandwich bias score_mod
     """
-    freqs = 1.0 / 10000 ** (
-        2 * torch.arange(d_bar // 2, device=device, dtype=torch.float32) / d_bar
-    )
+    freqs = 1.0 / 10000 ** (2 * torch.arange(d_bar // 2, device=device, dtype=torch.float32) / d_bar)
     padded_len = -(-(2 * max_seq_len - 1) // 8) * 8
     distances = torch.arange(padded_len, device=device, dtype=torch.float32) - (max_seq_len - 1)
     rel_bias = torch.cos(distances.abs()[:, None] * freqs).sum(dim=-1)

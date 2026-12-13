@@ -217,9 +217,7 @@ class AttentionHalf:
         if op == QKV:
             for i in cutlass.range_constexpr(count):
                 if b == self.matrices[i]:
-                    w = self.load_stages(
-                        w, p.tma_attn[i], p.gmem_attn[i], a, 0, self.hidden_k_tiles, "W"
-                    )
+                    w = self.load_stages(w, p.tma_attn[i], p.gmem_attn[i], a, 0, self.hidden_k_tiles, "W")
         elif op == ATTN:
             max_len = p.k_cache.shape[0] // self.kv_heads
             blk0, blk1, _newest = self.split_blocks(pos, b)
@@ -229,9 +227,7 @@ class AttentionHalf:
                 w = load_tiles(w, p.tma_kv[1], p.gmem_kv[1], row0 + blk, 0, 1, "KV")
         else:
             k_tiles = self.oproj_k_tiles
-            w = self.load_stages(
-                w, p.tma_attn[count], p.gmem_attn[count], a, b * k_tiles, k_tiles, "W"
-            )
+            w = self.load_stages(w, p.tma_attn[count], p.gmem_attn[count], a, b * k_tiles, k_tiles, "W")
         return w
 
     @cute.jit
@@ -340,9 +336,7 @@ class AttentionHalf:
         """``ref.log_scale`` in fp32 (full layers): ``1 + alpha * log(max((pos + 1) / floor,
         1))``."""
         ratio = Float32(pos + 1) * fp32_reciprocal(self.log_floor)
-        return Float32(1.0) + Float32(self.log_alpha) * cute.math.log(
-            cutlass.max(ratio, Float32(1.0))
-        )
+        return Float32(1.0) + Float32(self.log_alpha) * cute.math.log(cutlass.max(ratio, Float32(1.0)))
 
     @cute.jit
     def qkvs_column(self, hq, kvh, word):
@@ -590,9 +584,7 @@ class AttentionHalf:
         # its position finished (``store_kv_rows``): the writer publishes it.
         if writer & (tid < HEAD_DIM):
             publish(p.kv_new, kvh * HEAD_DIM + tid, p.qkvs[HEAD_DIM + tid], epoch)
-            publish(
-                p.kv_new, self.kv_dim + kvh * HEAD_DIM + tid, p.qkvs[2 * HEAD_DIM + tid], epoch
-            )
+            publish(p.kv_new, self.kv_dim + kvh * HEAD_DIM + tid, p.qkvs[2 * HEAD_DIM + tid], epoch)
         # Merge the four lane groups (they share m), then publish this warp's state to ATT.
         lsum = lsum + cute.arch.shuffle_sync_bfly(lsum, offset=8)
         lsum = lsum + cute.arch.shuffle_sync_bfly(lsum, offset=16)

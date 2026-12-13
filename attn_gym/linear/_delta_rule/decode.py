@@ -71,9 +71,7 @@ def _decode_launch_config(
     sequence_heads = batch * heads
     if tuned_major == 10:
         # GB200: BV8 wins up to 1024 sequence-heads and for these smaller GDN head counts.
-        if sequence_heads <= 1024 or (
-            gate_kind is GateKind.SCALAR and heads in (2, 4, 8, 16) and batch <= 256
-        ):
+        if sequence_heads <= 1024 or (gate_kind is GateKind.SCALAR and heads in (2, 4, 8, 16) and batch <= 256):
             if sequence_heads <= 32:
                 return 8, 4, False, None
             if sequence_heads <= 128:
@@ -168,12 +166,8 @@ def _recurrent_delta_rule_decode_kernel(
     p_q = p_qkv + ptr_offset((i_hk, o_k), (K, 1))
     if not LATE_QUERY:
         b_q = tl.load(p_q, mask=m_k, other=0.0).to(tl.float32)
-    b_k = tl.load(p_qkv + HK * K + ptr_offset((i_hk, o_k), (K, 1)), mask=m_k, other=0.0).to(
-        tl.float32
-    )
-    b_v = tl.load(p_qkv + 2 * HK * K + ptr_offset((i_h, o_v), (V, 1)), mask=m_v, other=0.0).to(
-        tl.float32
-    )
+    b_k = tl.load(p_qkv + HK * K + ptr_offset((i_hk, o_k), (K, 1)), mask=m_k, other=0.0).to(tl.float32)
+    b_v = tl.load(p_qkv + 2 * HK * K + ptr_offset((i_h, o_v), (V, 1)), mask=m_v, other=0.0).to(tl.float32)
     if not LATE_QUERY:
         b_q *= tl.rsqrt(tl.sum(b_q * b_q) + 1e-6) * scale
     b_k *= tl.rsqrt(tl.sum(b_k * b_k) + 1e-6)
@@ -185,9 +179,7 @@ def _recurrent_delta_rule_decode_kernel(
         # The gate decays each value head's own state; only q/k are shared across a group.
         p_gate = raw_gate + i_n * gate_token_stride + ptr_offset((i_h, o_k), (K, 1))
         b_gate_input = tl.load(p_gate, mask=m_k, other=0.0).to(tl.float32)
-        b_gate_input += tl.load(dt_bias + ptr_offset((i_h, o_k), (K, 1)), mask=m_k, other=0.0).to(
-            tl.float32
-        )
+        b_gate_input += tl.load(dt_bias + ptr_offset((i_h, o_k), (K, 1)), mask=m_k, other=0.0).to(tl.float32)
     b_a = tl.exp(tl.load(A_log + i_h).to(tl.float32))
     if USE_LOWER_BOUND:
         b_gate = lower_bound * tl.sigmoid(b_a * b_gate_input)

@@ -29,8 +29,6 @@ def forced_expert_metrics(
     k, v = caches
 
     def reference(dtype: torch.dtype) -> torch.Tensor:
-        return decode_step_ref(
-            weights, token, pos, k.clone(), v.clone(), dtype=dtype, experts=experts
-        )
+        return decode_step_ref(weights, token, pos, k.clone(), v.clone(), dtype=dtype, experts=experts)
 
     return compare_logits(logits, reference(torch.bfloat16), reference(torch.float32))

@@ -216,9 +216,7 @@ def fold_markov_head(
     return weight, bias
 
 
-def random_weights(
-    config: DSparkConfig, vocab: int, padded_vocab: int, seed: int = 0
-) -> DSparkWeights:
+def random_weights(config: DSparkConfig, vocab: int, padded_vocab: int, seed: int = 0) -> DSparkWeights:
     """Random drafter weights on the GPU (seeded on the CPU, so the same on every device), the
     target's shared embedding (``padded_vocab`` rows) and LM head (``vocab`` rows) included."""
     generator = torch.Generator().manual_seed(seed)
@@ -316,9 +314,7 @@ def load_dspark_weights(
             )
         )
     m = "markov_head."
-    fold_weight, fold_bias = fold_markov_head(
-        target.lm_head, get(m + "hidden_out.weight"), get(m + "hidden_out.bias")
-    )
+    fold_weight, fold_bias = fold_markov_head(target.lm_head, get(m + "hidden_out.weight"), get(m + "hidden_out.bias"))
     return DSparkWeights(
         layers=tuple(layers),
         norm=get("norm.weight"),
@@ -524,17 +520,13 @@ class DSparkDrafter:
         rank = c.markov_rank
         base = F.linear(hidden, w.lm_head)  # bf16 GEMM (dspark.py:544-547)
         inputs = torch.cat([hidden, self.f_rnn.expand_as(hidden)], dim=-1)
-        context = torch.addmm(
-            w.rnn_bias, inputs, w.rnn_proj[:, 2 * rank :].T, out_dtype=torch.float32
-        )
+        context = torch.addmm(w.rnn_bias, inputs, w.rnn_proj[:, 2 * rank :].T, out_dtype=torch.float32)
         state = hidden.new_zeros(rank)
         prev = torch.as_tensor(anchor, device=hidden.device).reshape(())
         drafts = []
         for i in range(hidden.shape[0]):
             step_in = torch.cat([state, w.markov_w1.index_select(0, prev.reshape(1))[0]])[None]
-            raw = torch.addmm(
-                context[i : i + 1], step_in, w.rnn_proj[:, : 2 * rank].T, out_dtype=torch.float32
-            )[0]
+            raw = torch.addmm(context[i : i + 1], step_in, w.rnn_proj[:, : 2 * rank].T, out_dtype=torch.float32)[0]
             gate, cand, out = raw.to(torch.bfloat16).chunk(3)  # each bf16 op rounds
             gate = torch.sigmoid(gate)
             state = gate * state + (1 - gate) * torch.tanh(cand)
@@ -576,9 +568,7 @@ def target_forward(
         if visit in visits:
             captured[visit] = h
 
-    logits = forward_tokens(
-        target, tokens, pos, cache, all_logits=all_logits, kernels=kernels, observe=observe
-    )
+    logits = forward_tokens(target, tokens, pos, cache, all_logits=all_logits, kernels=kernels, observe=observe)
     return logits, torch.stack([captured[v] for v in visits], dim=1)
 
 
@@ -668,9 +658,7 @@ def speculative_generate(
         accepted = next((i for i, match in enumerate(matches) if not match), len(matches))
         result.accepted.append(accepted)
         result.matches.append(matches)
-        drafter.commit(
-            features[: accepted + 1], torch.arange(pos, pos + accepted + 1, device=prompt.device)
-        )
+        drafter.commit(features[: accepted + 1], torch.arange(pos, pos + accepted + 1, device=prompt.device))
         for token in verified[: accepted + 1].tolist():  # accepted drafts, then the bonus
             if len(result.tokens) == max_new or result.tokens[-1] in stops:
                 break
@@ -687,8 +675,7 @@ PROMPTS = {
     "type hints and a few pytest tests.",
     "reasoning": "A train leaves city A at 9:00 at 80 km/h and another leaves city B, 300 km "
     "away, at 10:00 at 120 km/h toward A. When and where do they meet? Explain step by step.",
-    "explain": "Explain how a transformer language model generates text, for a curious "
-    "high-school student.",
+    "explain": "Explain how a transformer language model generates text, for a curious high-school student.",
     "story": "Write a short story about a lighthouse keeper who finds a message in a bottle.",
     "travel": "Plan a five-day first trip to Japan, with a day-by-day itinerary and food to try.",
     "email": "Write a polite email to my landlord asking to fix a leaking kitchen faucet, and "
@@ -713,8 +700,7 @@ def acceptance_summary(results: list[SpecResult], num_drafts: int) -> dict:
         "accepted_fraction": (histogram / len(accepted)).tolist(),
         "agreement": matches.mean(0).tolist(),
         "conditional_acceptance": [
-            sum(a > k for a in accepted) / reached[k] if reached[k] else float("nan")
-            for k in range(num_drafts)
+            sum(a > k for a in accepted) / reached[k] if reached[k] else float("nan") for k in range(num_drafts)
         ],
     }
 

@@ -46,9 +46,7 @@ def radix_impl():
 def test_radix_selection(radix_impl, dtype, causal, heads, tokens, topk):
     """Both precisions and masks preserve indices and FP64 selection-regret bounds."""
     q, k, weights = make_indexer_test_inputs(tokens, heads, 128, dtype)
-    actual = lightning_indexer(
-        q, k, weights, topk, causal=causal, kernel_options={"backend": "cute"}
-    )
+    actual = lightning_indexer(q, k, weights, topk, causal=causal, kernel_options={"backend": "cute"})
     assert_indexer_selection(actual, q, k, weights, topk, causal)
 
 
@@ -95,8 +93,7 @@ def test_radix_launches_only_active_pairs(radix_impl, monkeypatch, batch, tokens
             assert actual.data_ptr() == original.data_ptr()
             assert actual.stride() == original.stride()
     assert all(
-        score.args[3] is topk.args[0]
-        for score, topk in zip(score_kernel.call_args_list, topk_kernel.call_args_list)
+        score.args[3] is topk.args[0] for score, topk in zip(score_kernel.call_args_list, topk_kernel.call_args_list)
     )
 
 
@@ -127,15 +124,11 @@ def test_radix_fake_tensor_abi(monkeypatch, use_int64_offsets, contiguous_weight
     assert weights._assumed_align == 2
     for tensor in (q, k):
         assert tensor.stride[-1] == 1
-        assert all(
-            stride.width == width and stride.divisibility == 8 for stride in tensor.stride[:-1]
-        )
+        assert all(stride.width == width and stride.divisibility == 8 for stride in tensor.stride[:-1])
     if contiguous_weight_heads:
         assert weights.stride[-1] == 1
     dynamic_weight_strides = weights.stride[:-1] if contiguous_weight_heads else weights.stride
-    assert all(
-        stride.width == width and stride.divisibility == 1 for stride in dynamic_weight_strides
-    )
+    assert all(stride.width == width and stride.divisibility == 1 for stride in dynamic_weight_strides)
     for tensor in (scores, topk_scores, output):
         assert tensor.stride[-1] == 1
         assert tensor.stride[0].width == width
@@ -174,23 +167,21 @@ def test_radix_strided_inputs(radix_impl, monkeypatch, layout, heads, dim, dtype
             k = k.transpose(0, 1).contiguous().transpose(0, 1)
             weights = weights.permute(2, 1, 0).contiguous().permute(2, 1, 0)
         case "padded":
-            q = torch.full(
-                (batch, tokens + 1, heads + 2, dim + 16), torch.nan, device="cuda", dtype=dtype
-            )[:, :tokens, :heads, :dim].copy_(q)
+            q = torch.full((batch, tokens + 1, heads + 2, dim + 16), torch.nan, device="cuda", dtype=dtype)[
+                :, :tokens, :heads, :dim
+            ].copy_(q)
             k = torch.full((batch, tokens + 1, dim + 16), torch.nan, device="cuda", dtype=dtype)[
                 :, :tokens, :dim
             ].copy_(k)
-            weights = torch.full(
-                (batch, tokens + 1, heads + 1), torch.nan, device="cuda", dtype=dtype
-            )[:, :tokens, :heads].copy_(weights)
+            weights = torch.full((batch, tokens + 1, heads + 1), torch.nan, device="cuda", dtype=dtype)[
+                :, :tokens, :heads
+            ].copy_(weights)
         case "broadcast":
             q = q[:, :, :1, :].expand_as(q)
             k = k[:1].expand_as(k)
             weights = weights[:, :1, :1].expand_as(weights)
     assert not q.is_contiguous() and not k.is_contiguous() and not weights.is_contiguous()
-    actual = lightning_indexer(
-        q, k, weights, 37, causal=causal, kernel_options={"backend": "cute"}
-    )
+    actual = lightning_indexer(q, k, weights, 37, causal=causal, kernel_options={"backend": "cute"})
     assert_indexer_selection(actual, q, k, weights, 37, causal)
 
 
@@ -203,9 +194,9 @@ def test_radix_rejects_non_tma_layout(radix_impl, operand, layout):
     if layout == "strided_reduction":
         inputs[operand] = tensor.transpose(-1, -2).contiguous().transpose(-1, -2)
     else:
-        inputs[operand] = torch.empty(
-            (*tensor.shape[:-1], tensor.shape[-1] + 1), device="cuda", dtype=tensor.dtype
-        )[..., :-1].copy_(tensor)
+        inputs[operand] = torch.empty((*tensor.shape[:-1], tensor.shape[-1] + 1), device="cuda", dtype=tensor.dtype)[
+            ..., :-1
+        ].copy_(tensor)
     with pytest.raises(ValueError, match="unit last strides and 16-byte aligned"):
         lightning_indexer(*inputs, 16, kernel_options={"backend": "cute"})
 
@@ -240,9 +231,7 @@ def _lowest_index_topk(rows: torch.Tensor, topk: int, paged: bool = False) -> to
 @pytest.mark.parametrize("tokens", [4097, 65536 + 97])
 @pytest.mark.parametrize("deterministic", [False, True])
 @pytest.mark.parametrize("paged", [False, True], ids=["document", "paged"])
-def test_radix_threshold_and_overflow(
-    radix_impl, distribution, topk, tokens, deterministic, paged
-):
+def test_radix_threshold_and_overflow(radix_impl, distribution, topk, tokens, deterministic, paged):
     """Selection is exact across ties and shrink overflow; deterministic mode is repeatable.
 
     The deterministic kernel must return the ascending lowest-index selection on every
@@ -299,9 +288,7 @@ def test_radix_threshold_and_overflow(
         if paged:
             visible[1] -= 1  # Unaligned visible tail; every row keeps at least K candidates.
             bounds = torch.stack([torch.zeros_like(visible), visible], 1)
-            kernel = radix_impl._compile_topk(
-                topk, False, 1, False, deterministic, True, paged=True
-            )
+            kernel = radix_impl._compile_topk(topk, False, 1, False, deterministic, True, paged=True)
         else:
             kernel = radix_impl._compile_topk(topk, False, 1, False, deterministic, False)
     valid = rows.masked_fill(ids >= visible[:, None], -torch.inf)
@@ -346,9 +333,7 @@ def test_paged_signed_zero_ties(radix_impl, deterministic_algorithms, page_size)
 @pytest.mark.parametrize("distribution", ["ties", "few_values"])
 @pytest.mark.parametrize("compress_ratio,topk", [(1, 37), (1, 512), (4, 37)])
 @pytest.mark.parametrize("use_int64_offsets", [False, True])
-def test_radix_deterministic_causal_window_boundary(
-    radix_impl, distribution, compress_ratio, topk, use_int64_offsets
-):
+def test_radix_deterministic_causal_window_boundary(radix_impl, distribution, compress_ratio, topk, use_int64_offsets):
     """Causal rows whose visible candidates straddle one 65536-bit bitmap window."""
     import cutlass
 
@@ -363,14 +348,10 @@ def test_radix_deterministic_causal_window_boundary(
     if distribution == "ties":
         scores = torch.full((4, 2, candidates), -1.0, device="cuda")
     else:
-        scores = torch.randint(
-            0, 16, (4, 2, candidates), device="cuda", generator=generator
-        ).float()
+        scores = torch.randint(0, 16, (4, 2, candidates), device="cuda", generator=generator).float()
     output = torch.empty((1, tokens, topk), device="cuda", dtype=torch.int32)
     with compile_target_scope(detect_compile_target()):
-        kernel = radix_impl._compile_topk(
-            topk, True, compress_ratio, use_int64_offsets, True, False
-        )
+        kernel = radix_impl._compile_topk(topk, True, compress_ratio, use_int64_offsets, True, False)
     integer = cutlass.Int64 if use_int64_offsets else cutlass.Int32
     kernel(scores.clone(), output, integer(first_pair), None)
     visible = []
@@ -390,9 +371,7 @@ def test_radix_deterministic_algorithms_mode(radix_impl, causal, deterministic_a
     inputs = make_indexer_test_inputs(1024, 64, 128, torch.bfloat16)
 
     def select(q, k, weights):
-        return lightning_indexer(
-            q, k, weights, 64, causal=causal, kernel_options={"backend": "cute"}
-        )
+        return lightning_indexer(q, k, weights, 64, causal=causal, kernel_options={"backend": "cute"})
 
     outputs = [select(*inputs) for _ in range(3)]
     outputs.append(torch.compile(select, fullgraph=True)(*inputs))
@@ -406,9 +385,7 @@ def test_radix_deterministic_algorithms_mode(radix_impl, causal, deterministic_a
 @pytest.mark.parametrize("heads,head_dim", [(64, 128), (66, 48)])
 def test_radix_forced_int64(radix_impl, monkeypatch, heads, head_dim, compress_ratio):
     """The wide ABI agrees with the ordinary address path on real data."""
-    inputs = make_indexer_test_inputs(
-        65, heads, head_dim, torch.float16, compress_ratio=compress_ratio
-    )
+    inputs = make_indexer_test_inputs(65, heads, head_dim, torch.float16, compress_ratio=compress_ratio)
     assert not requires_int64_abi(*inputs)
     expected = radix_impl.launch(*inputs, 16, True, compress_ratio)
     monkeypatch.setattr(radix_impl, "requires_int64_abi", lambda *args: True)

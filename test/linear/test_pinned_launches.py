@@ -99,9 +99,7 @@ def staged_forward(stages: StagedOp, inputs: Callable[[], Tensors]):
     return prepared, *prepared.run(None, output_final_state=True)
 
 
-def staged_step(
-    stages: StagesFactory, inputs: Callable[[], Tensors], options: TuningOptions | None
-) -> Tensors:
+def staged_step(stages: StagesFactory, inputs: Callable[[], Tensors], options: TuningOptions | None) -> Tensors:
     """Run one forward and backward through both staged handles."""
     staged = stages(options)
     prepared, output, final_state = staged_forward(staged, inputs)
@@ -148,9 +146,7 @@ def test_deterministic_mode_gives_the_bits_of_autotune_false(operation, no_bench
 
 
 @pytest.mark.parametrize("name", ["chunk_kda_prepare", "chunk_gdn_prepare"])
-def test_staged_runs_follow_deterministic_mode_enabled_after_prepare(
-    name, isolated_winners, request
-):
+def test_staged_runs_follow_deterministic_mode_enabled_after_prepare(name, isolated_winners, request):
     stages, inputs = STAGES[name]
     staged = stages(None)
     prepared, output, final_state = staged_forward(staged, inputs)
@@ -174,9 +170,7 @@ def chunk_gdn_loss() -> tuple[torch.Tensor, Tensors]:
 
 
 @pytest.mark.parametrize("forward", [l2norm_loss, chunk_gdn_loss], ids=["l2norm", "chunk_gdn"])
-def test_backward_follows_deterministic_mode_enabled_after_the_forward(
-    forward, isolated_winners, request
-):
+def test_backward_follows_deterministic_mode_enabled_after_the_forward(forward, isolated_winners, request):
     loss, inputs = forward()
     request.getfixturevalue("no_benchmarking")
     request.getfixturevalue("deterministic_algorithms")

@@ -29,13 +29,10 @@ FUSED = {"backend": "fused", "autotune": False}
 
 def run(inputs, kernel_options, **kwargs):
     """Return the output, final state, and gradients of every input."""
-    output, final_state = chunk_gdn(
-        *inputs, output_final_state=True, kernel_options=kernel_options, **kwargs
-    )
+    output, final_state = chunk_gdn(*inputs, output_final_state=True, kernel_options=kernel_options, **kwargs)
     generator = torch.Generator(device="cuda").manual_seed(5)
     cotangents = tuple(
-        torch.randn(t.shape, device="cuda", generator=generator).to(t.dtype)
-        for t in (output, final_state)
+        torch.randn(t.shape, device="cuda", generator=generator).to(t.dtype) for t in (output, final_state)
     )
     return (output, final_state, *torch.autograd.grad((output, final_state), inputs, cotangents))
 
@@ -66,9 +63,7 @@ def test_dense_batch_with_state_matches_packed_rows_and_fused() -> None:
 
     packed = tuple(t.reshape(1, batch * tokens, *t.shape[2:]) for t in dense[:5])
     offsets = torch.arange(batch + 1, dtype=torch.int32, device="cuda") * tokens
-    expected = run(
-        clone_kda_inputs((*packed, dense[5]), requires_grad=True), WARPDRIVE, cu_seqlens=offsets
-    )
+    expected = run(clone_kda_inputs((*packed, dense[5]), requires_grad=True), WARPDRIVE, cu_seqlens=offsets)
     for index, (got, want) in enumerate(zip(actual, expected, strict=True)):
         torch.testing.assert_close(got, want.reshape(got.shape), rtol=0, atol=0, msg=str(index))
 
@@ -106,9 +101,7 @@ def test_unaligned_layouts_match_compact_operands() -> None:
     assert not any(tensor_supports_tma(t) for t in (*unaligned[:3], unaligned[5]))
     assert not any(tensor_supports_contiguous_dim(t, alignment_bytes=4) for t in unaligned[3:5])
     # The unaligned copies are already independent leaves; cloning would compact them.
-    actual = run(
-        tuple(t.requires_grad_() for t in unaligned), WARPDRIVE, cu_seqlens=misaligned_offsets
-    )
+    actual = run(tuple(t.requires_grad_() for t in unaligned), WARPDRIVE, cu_seqlens=misaligned_offsets)
     expected = run(clone_kda_inputs(compact, requires_grad=True), WARPDRIVE, cu_seqlens=offsets)
     for index, (got, want) in enumerate(zip(actual, expected, strict=True)):
         torch.testing.assert_close(got, want, rtol=0, atol=0, msg=str(index))

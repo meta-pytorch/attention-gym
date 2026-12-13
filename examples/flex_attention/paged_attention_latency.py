@@ -39,12 +39,8 @@ def benchmark_layer(
     dtype=torch.bfloat16,
 ):
     # compile model
-    non_paged_foo = torch.compile(
-        NonPagedAttentionLayer(bsz, n_heads, max_seq_len, head_dim, dtype), fullgraph=True
-    )
-    paged_foo = torch.compile(
-        PagedAttentionLayer(n_heads, head_dim, dtype, paged_attention), fullgraph=True
-    )
+    non_paged_foo = torch.compile(NonPagedAttentionLayer(bsz, n_heads, max_seq_len, head_dim, dtype), fullgraph=True)
+    paged_foo = torch.compile(PagedAttentionLayer(n_heads, head_dim, dtype, paged_attention), fullgraph=True)
 
     with torch.no_grad():
         # randomize a token embedding
@@ -67,13 +63,9 @@ def benchmark_layer(
         )
 
 
-def benchmark(
-    attn_type: str, page_size: int, bsz: int, max_seq_len: int, n_heads: int, head_dim: int
-):
+def benchmark(attn_type: str, page_size: int, bsz: int, max_seq_len: int, n_heads: int, head_dim: int):
     # For decoding benchmark, we set input_pos to be half of max_seq_len
-    input_pos = torch.tensor([max_seq_len // 2] * bsz, device="cuda", dtype=torch.int32).view(
-        bsz, 1
-    )  # [bsz, 1]
+    input_pos = torch.tensor([max_seq_len // 2] * bsz, device="cuda", dtype=torch.int32).view(bsz, 1)  # [bsz, 1]
     batch_idx = torch.arange(bsz, device="cuda", dtype=torch.int32)  # [bsz]
 
     # init paged attention
@@ -82,9 +74,7 @@ def benchmark(
 
     # Block mask
     if attn_type == "causal":
-        mask_mod = gen_offset(
-            torch.tensor([max_seq_len // 2] * bsz, device="cuda", dtype=torch.int32)
-        )
+        mask_mod = gen_offset(torch.tensor([max_seq_len // 2] * bsz, device="cuda", dtype=torch.int32))
     else:
         mask_mod = noop_mask
     block_mask = create_block_mask(mask_mod, bsz, 1, 1, max_seq_len, BLOCK_SIZE=page_size)
@@ -141,7 +131,5 @@ if __name__ == "__main__":
                 for max_seq_len in max_seq_len_candidates:
                     torch._dynamo.reset()
 
-                    print(
-                        f"\nbsz: {bsz}, max_seq_len: {max_seq_len}, head_dim: {head_dim}, n_heads: {n_heads}"
-                    )
+                    print(f"\nbsz: {bsz}, max_seq_len: {max_seq_len}, head_dim: {head_dim}, n_heads: {n_heads}")
                     benchmark(attn_type, page_size, bsz, max_seq_len, n_heads, head_dim)

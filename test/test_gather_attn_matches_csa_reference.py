@@ -35,12 +35,7 @@ pytestmark = pytest.mark.usefixtures("gather_attn_single_config")
 
 
 def _load_csa_example():
-    example_path = (
-        Path(__file__).resolve().parents[1]
-        / "examples"
-        / "sparse"
-        / "compressed_sparse_attention.py"
-    )
+    example_path = Path(__file__).resolve().parents[1] / "examples" / "sparse" / "compressed_sparse_attention.py"
     spec = spec_from_file_location("_compressed_sparse_attention_example", example_path)
     if spec is None or spec.loader is None:
         raise ImportError(f"Could not load example from {example_path}")
@@ -80,9 +75,7 @@ def compress(C_a, C_b, Z_a, Z_b, B_a, B_b, compression_rate):
     Z_b = _pad_to_block_size(Z_b, compression_rate, float("-inf"))
 
     C_b = F.pad(C_b, (0, 0, compression_rate, 0), "constant", 0.0)[:, :, :-compression_rate, :]
-    Z_b = F.pad(Z_b, (0, 0, compression_rate, 0), "constant", float("-inf"))[
-        :, :, :-compression_rate, :
-    ]
+    Z_b = F.pad(Z_b, (0, 0, compression_rate, 0), "constant", float("-inf"))[:, :, :-compression_rate, :]
 
     Z_a = _split_blocks(Z_a, compression_rate)
     Z_b = _split_blocks(Z_b, compression_rate)
@@ -122,18 +115,12 @@ def apply_rope(
     else:
         positions = positions.to(device=x.device, dtype=dtype)
 
-    frequencies = 1.0 / (
-        base ** (torch.arange(0, rotary_dim, 2, device=x.device, dtype=dtype) / rotary_dim)
-    )
+    frequencies = 1.0 / (base ** (torch.arange(0, rotary_dim, 2, device=x.device, dtype=dtype) / rotary_dim))
 
     if original_seq_len > 0:
 
         def correction_dimension(num_rotations):
-            return (
-                rotary_dim
-                * math.log(original_seq_len / (num_rotations * 2 * math.pi))
-                / (2 * math.log(base))
-            )
+            return rotary_dim * math.log(original_seq_len / (num_rotations * 2 * math.pi)) / (2 * math.log(base))
 
         low = max(math.floor(correction_dimension(beta_fast)), 0)
         high = min(math.ceil(correction_dimension(beta_slow)), rotary_dim - 1)
@@ -176,12 +163,8 @@ def make_block_mask(query_length, num_blocks, compression_rate, device, dtype):
 def _make_sliding_window_mask(query_length, window_size, device, dtype):
     query_positions = torch.arange(query_length, device=device)[:, None]
     key_positions = torch.arange(query_length, device=device)[None, :]
-    valid = (key_positions <= query_positions) & (
-        key_positions >= query_positions - window_size + 1
-    )
-    return torch.zeros((query_length, query_length), device=device, dtype=dtype).masked_fill(
-        ~valid, float("-inf")
-    )
+    valid = (key_positions <= query_positions) & (key_positions >= query_positions - window_size + 1)
+    return torch.zeros((query_length, query_length), device=device, dtype=dtype).masked_fill(~valid, float("-inf"))
 
 
 def _sink_softmax(x, sink, dim):
@@ -259,9 +242,7 @@ def reference_CSA(
         ],
         dim=-1,
     )
-    compressed_kv = F.rms_norm(
-        compressed_kv, (compressed_kv.shape[-1],), weight=compressed_kv_norm_weight
-    )
+    compressed_kv = F.rms_norm(compressed_kv, (compressed_kv.shape[-1],), weight=compressed_kv_norm_weight)
     compressed_kv = torch.cat(
         [
             compressed_kv[:, :, :, :-rope_dims],
@@ -408,11 +389,7 @@ def test_gather_attn_matches_csa_reference_cuda_fp64():
 def test_csa_indexer_loss_trains_only_indexer(share_kv):
     inputs = _make_inputs(share_kv, 2, dtype=torch.float64, device=torch.device("cpu"))
     names = inspect.signature(csa_example.CSA).parameters
-    tensors = {
-        name: value.requires_grad_()
-        for name, value in zip(names, inputs)
-        if isinstance(value, torch.Tensor)
-    }
+    tensors = {name: value.requires_grad_() for name, value in zip(names, inputs) if isinstance(value, torch.Tensor)}
     indexer_names = {
         "Q_I",
         "W_I",
@@ -453,27 +430,19 @@ def _indexer_loss_oracle(
 ) -> torch.Tensor:
     query = main_query.detach().to(torch.float32)
     keys = selected_compressed_kv.detach().to(torch.float32)
-    gather_attn_logits = torch.matmul(query.unsqueeze(-2), keys.transpose(-2, -1)).squeeze(
-        -2
-    ) / math.sqrt(query.shape[-1])
-    teacher_mass = torch.exp(
-        gather_attn_logits - attention_lse.detach().to(torch.float32).unsqueeze(-1)
-    ).sum(dim=1)
-    teacher_mass = torch.where(selected_is_valid, teacher_mass, 0.0)
-    teacher_probs = teacher_mass / teacher_mass.sum(dim=-1, keepdim=True).clamp_min(
-        torch.finfo(torch.float32).tiny
+    gather_attn_logits = torch.matmul(query.unsqueeze(-2), keys.transpose(-2, -1)).squeeze(-2) / math.sqrt(
+        query.shape[-1]
     )
+    teacher_mass = torch.exp(gather_attn_logits - attention_lse.detach().to(torch.float32).unsqueeze(-1)).sum(dim=1)
+    teacher_mass = torch.where(selected_is_valid, teacher_mass, 0.0)
+    teacher_probs = teacher_mass / teacher_mass.sum(dim=-1, keepdim=True).clamp_min(torch.finfo(torch.float32).tiny)
 
     valid_rows = selected_is_valid.any(dim=-1)
-    student_logits = selected_indexer_logits.to(torch.float32).masked_fill(
-        ~selected_is_valid, float("-inf")
-    )
+    student_logits = selected_indexer_logits.to(torch.float32).masked_fill(~selected_is_valid, float("-inf"))
     student_logits = torch.where(valid_rows.unsqueeze(-1), student_logits, 0.0)
     student_log_probs = F.log_softmax(student_logits, dim=-1)
     student_log_probs = torch.where(selected_is_valid, student_log_probs, 0.0)
-    row_kl = (
-        torch.special.xlogy(teacher_probs, teacher_probs) - teacher_probs * student_log_probs
-    ).sum(dim=-1)
+    row_kl = (torch.special.xlogy(teacher_probs, teacher_probs) - teacher_probs * student_log_probs).sum(dim=-1)
     valid_row_kl = torch.where(valid_rows, row_kl, 0.0)
     return valid_row_kl.sum() / valid_rows.sum().clamp_min(1)
 
@@ -498,16 +467,12 @@ def _make_indexer_loss_inputs(device, all_invalid):
         device=device,
         generator=generator,
     )
-    attention_logits = torch.matmul(query.unsqueeze(-2), selected_kv.transpose(-2, -1)).squeeze(
-        -2
-    ) / math.sqrt(head_dim)
-    other_logits = torch.randn(
-        batch, heads, sequence_length, 5, device=device, generator=generator
+    attention_logits = torch.matmul(query.unsqueeze(-2), selected_kv.transpose(-2, -1)).squeeze(-2) / math.sqrt(
+        head_dim
     )
+    other_logits = torch.randn(batch, heads, sequence_length, 5, device=device, generator=generator)
     attention_lse = torch.logsumexp(torch.cat((attention_logits, other_logits), dim=-1), dim=-1)
-    indexer_logits = torch.randn(
-        batch, sequence_length, num_topk_blocks, device=device, generator=generator
-    )
+    indexer_logits = torch.randn(batch, sequence_length, num_topk_blocks, device=device, generator=generator)
     selected_is_valid = torch.tensor(
         [
             [
@@ -532,34 +497,28 @@ def _make_indexer_loss_inputs(device, all_invalid):
 
 @pytest.mark.parametrize("device", INDEXER_LOSS_DEVICES)
 def test_indexer_loss_all_invalid_backward(device):
-    query, selected_kv, attention_lse, indexer_logits, selected_is_valid = (
-        _make_indexer_loss_inputs(device, all_invalid=True)
+    query, selected_kv, attention_lse, indexer_logits, selected_is_valid = _make_indexer_loss_inputs(
+        device, all_invalid=True
     )
     indexer_logits.requires_grad_()
 
-    loss = csa_example.indexer_loss(
-        query, selected_kv, attention_lse, indexer_logits, selected_is_valid
-    )
+    loss = csa_example.indexer_loss(query, selected_kv, attention_lse, indexer_logits, selected_is_valid)
 
     torch.testing.assert_close(loss, loss.new_zeros(()), atol=0.0, rtol=0.0)
     loss.backward()
     assert indexer_logits.grad is not None
-    torch.testing.assert_close(
-        indexer_logits.grad, torch.zeros_like(indexer_logits), atol=0.0, rtol=0.0
-    )
+    torch.testing.assert_close(indexer_logits.grad, torch.zeros_like(indexer_logits), atol=0.0, rtol=0.0)
 
 
 @pytest.mark.parametrize("device", INDEXER_LOSS_DEVICES)
 def test_indexer_loss_fullgraph_forward_backward(device):
-    query, selected_kv, attention_lse, indexer_logits, selected_is_valid = (
-        _make_indexer_loss_inputs(device, all_invalid=False)
+    query, selected_kv, attention_lse, indexer_logits, selected_is_valid = _make_indexer_loss_inputs(
+        device, all_invalid=False
     )
     eager_logits = indexer_logits.clone().requires_grad_()
     compiled_logits = indexer_logits.clone().requires_grad_()
 
-    expected_loss = csa_example.indexer_loss(
-        query, selected_kv, attention_lse, eager_logits, selected_is_valid
-    )
+    expected_loss = csa_example.indexer_loss(query, selected_kv, attention_lse, eager_logits, selected_is_valid)
     actual_loss = torch.compile(csa_example.indexer_loss, fullgraph=True)(
         query, selected_kv, attention_lse, compiled_logits, selected_is_valid
     )
@@ -632,22 +591,16 @@ def test_end_to_end_indexer_loss(device):
     num_total_blocks = compressed_kv.shape[-2]
 
     Q_roped = torch.cat([Q[..., :-rope_dims], csa_example.apply_rope(Q[..., -rope_dims:])], dim=-1)
-    Q_I_roped = torch.cat(
-        [Q_I[..., :-rope_dims], csa_example.apply_rope(Q_I[..., -rope_dims:])], dim=-1
-    )
+    Q_I_roped = torch.cat([Q_I[..., :-rope_dims], csa_example.apply_rope(Q_I[..., -rope_dims:])], dim=-1)
     KV = F.rms_norm(KV, (head_dim,), weight=KV_norm_weight)
     KV = torch.cat([KV[..., :-rope_dims], csa_example.apply_rope(KV[..., -rope_dims:])], dim=-1)
 
     compressed_positions = torch.arange(num_total_blocks, device=device) * compression_rate
-    compressed_indices = F.rms_norm(
-        compressed_indices, (index_head_dim,), weight=compressed_indices_norm_weight
-    )
+    compressed_indices = F.rms_norm(compressed_indices, (index_head_dim,), weight=compressed_indices_norm_weight)
     compressed_indices = torch.cat(
         [
             compressed_indices[..., :-rope_dims],
-            csa_example.apply_rope(
-                compressed_indices[..., -rope_dims:], positions=compressed_positions
-            ),
+            csa_example.apply_rope(compressed_indices[..., -rope_dims:], positions=compressed_positions),
         ],
         dim=-1,
     )
@@ -655,17 +608,13 @@ def test_end_to_end_indexer_loss(device):
     compressed_kv = torch.cat(
         [
             compressed_kv[..., :-rope_dims],
-            csa_example.apply_rope(
-                compressed_kv[..., -rope_dims:], positions=compressed_positions
-            ),
+            csa_example.apply_rope(compressed_kv[..., -rope_dims:], positions=compressed_positions),
         ],
         dim=-1,
     )
 
     # Indexer scoring
-    indexer_mask = csa_example.make_block_mask(
-        sequence_length, num_total_blocks, compression_rate, device, dtype
-    )
+    indexer_mask = csa_example.make_block_mask(sequence_length, num_total_blocks, compression_rate, device, dtype)
     indexer_scale = math.sqrt(index_head_dim * num_index_heads)
     scores = F.relu(Q_I_roped @ compressed_indices.transpose(-2, -1)) / indexer_scale
     index_head_weights = W_I.transpose(1, 2).unsqueeze(-1)
@@ -690,20 +639,14 @@ def test_end_to_end_indexer_loss(device):
     # Gather selected compressed keys: (B, H, num_blocks, D) → (B, H, S, K, D)
     idx = topk_blocks[:, None, :, :].expand(b, num_heads, sequence_length, num_topk_blocks)
     idx_flat = idx.reshape(b, num_heads, -1)
-    gathered = compressed_kv.gather(
-        dim=2, index=idx_flat.unsqueeze(-1).expand(*idx_flat.shape, head_dim)
-    )
-    selected_compressed_kv = gathered.reshape(
-        b, num_heads, sequence_length, num_topk_blocks, head_dim
-    )
+    gathered = compressed_kv.gather(dim=2, index=idx_flat.unsqueeze(-1).expand(*idx_flat.shape, head_dim))
+    selected_compressed_kv = gathered.reshape(b, num_heads, sequence_length, num_topk_blocks, head_dim)
 
     selected_indexer_logits = scores.gather(dim=-1, index=topk_blocks).detach()
     actual_logits = selected_indexer_logits.clone().requires_grad_()
     expected_logits = selected_indexer_logits.clone().requires_grad_()
 
-    loss = csa_example.indexer_loss(
-        Q_roped, selected_compressed_kv, lse, actual_logits, selected_is_valid
-    )
+    loss = csa_example.indexer_loss(Q_roped, selected_compressed_kv, lse, actual_logits, selected_is_valid)
     expected_loss = _indexer_loss_oracle(
         Q_roped,
         selected_compressed_kv,
@@ -746,21 +689,17 @@ def test_indexer_loss_teacher_logits_use_fp32(dtype):
             ],
         ]
     )
-    attention_logits = torch.matmul(
-        query.float().unsqueeze(-2), selected_kv.float().transpose(-2, -1)
-    ).squeeze(-2) / math.sqrt(d)
+    attention_logits = torch.matmul(query.float().unsqueeze(-2), selected_kv.float().transpose(-2, -1)).squeeze(
+        -2
+    ) / math.sqrt(d)
     other_logits = torch.randn(b, h, s, 5, generator=generator)
     attention_lse = torch.logsumexp(torch.cat([attention_logits, other_logits], dim=-1), dim=-1)
     logits = torch.randn(b, s, k, generator=generator)
     actual_logits = logits.clone().requires_grad_()
     expected_logits = logits.clone().requires_grad_()
 
-    actual_loss = csa_example.indexer_loss(
-        query, selected_kv, attention_lse, actual_logits, selected_is_valid
-    )
-    expected_loss = _indexer_loss_oracle(
-        query, selected_kv, attention_lse, expected_logits, selected_is_valid
-    )
+    actual_loss = csa_example.indexer_loss(query, selected_kv, attention_lse, actual_logits, selected_is_valid)
+    expected_loss = _indexer_loss_oracle(query, selected_kv, attention_lse, expected_logits, selected_is_valid)
     (actual_grad,) = torch.autograd.grad(actual_loss, actual_logits)
     (expected_grad,) = torch.autograd.grad(expected_loss, expected_logits)
 
@@ -795,9 +734,7 @@ def _dense_qk_softmax_oracle(
 
     query_positions = torch.arange(sequence_length, device=query.device)[:, None]
     key_positions = torch.arange(sequence_length, device=query.device)[None, :]
-    local_is_valid = (key_positions <= query_positions) & (
-        key_positions >= query_positions - sliding_window_size + 1
-    )
+    local_is_valid = (key_positions <= query_positions) & (key_positions >= query_positions - sliding_window_size + 1)
     local_is_valid = local_is_valid[None, None]
     if cu_seqlens is not None:
         doc_ids = torch.empty((1, sequence_length), dtype=torch.int64, device=query.device)
@@ -817,12 +754,8 @@ def _dense_qk_softmax_oracle(
     selected_logits = selected_logits.masked_fill(~selected_is_valid[:, None], float("-inf"))
 
     if attention_sink is None:
-        attention_sink = torch.full(
-            (heads,), float("-inf"), dtype=accumulation_dtype, device=query.device
-        )
-    sink_logits = attention_sink.to(accumulation_dtype)[None, :, None, None].expand(
-        batch, -1, sequence_length, -1
-    )
+        attention_sink = torch.full((heads,), float("-inf"), dtype=accumulation_dtype, device=query.device)
+    sink_logits = attention_sink.to(accumulation_dtype)[None, :, None, None].expand(batch, -1, sequence_length, -1)
     logits = torch.cat((selected_logits, local_logits, sink_logits), dim=-1)
     probabilities = torch.softmax(logits, dim=-1)
     return torch.logsumexp(logits, dim=-1), probabilities[..., : kv_indices.shape[-1]]
@@ -837,9 +770,7 @@ def _make_lse_inputs(impl, share_kv, packed, with_attention_sink):
     sparse_sequence_length, num_topk_blocks = 7, 4
     kv_heads = 1 if share_kv else heads
 
-    query = torch.randn(
-        batch, heads, sequence_length, head_dim, dtype=dtype, device=device, generator=generator
-    )
+    query = torch.randn(batch, heads, sequence_length, head_dim, dtype=dtype, device=device, generator=generator)
     local_kv = torch.randn(
         batch,
         kv_heads,
@@ -865,15 +796,11 @@ def _make_lse_inputs(impl, share_kv, packed, with_attention_sink):
         cu_seqlens_k = torch.tensor(k_offsets, dtype=torch.int32, device=device)
     else:
         q_offsets, k_offsets = [0, sequence_length], [0, sparse_sequence_length]
-    kv_indices = torch.full(
-        (batch, sequence_length, num_topk_blocks), -1, dtype=torch.int64, device=device
-    )
+    kv_indices = torch.full((batch, sequence_length, num_topk_blocks), -1, dtype=torch.int64, device=device)
     for doc in range(len(q_offsets) - 1):
         start, end = q_offsets[doc : doc + 2]
         pool_length = k_offsets[doc + 1] - k_offsets[doc]
-        selection_scores = torch.randn(
-            batch, end - start, pool_length, device=device, generator=generator
-        )
+        selection_scores = torch.randn(batch, end - start, pool_length, device=device, generator=generator)
         selected = selection_scores.topk(min(num_topk_blocks, pool_length), dim=-1).indices
         kv_indices[:, start:end, : selected.shape[-1]] = selected
     kv_indices[:, ::3, -1] = -1
@@ -920,18 +847,12 @@ def test_lse_and_selected_key_probabilities_match_dense_qk_softmax_oracle(
     torch.testing.assert_close(aux.lse, expected_lse, atol=tolerance, rtol=tolerance)
 
     query = inputs["query"].to(expected_lse.dtype)
-    sparse_kv = (
-        inputs["sparse_kv"].to(expected_lse.dtype).expand(query.shape[0], query.shape[1], -1, -1)
-    )
+    sparse_kv = inputs["sparse_kv"].to(expected_lse.dtype).expand(query.shape[0], query.shape[1], -1, -1)
     sparse_logits = torch.matmul(query, sparse_kv.transpose(-2, -1)) / math.sqrt(query.shape[-1])
     packed_indices = inputs["kv_indices"]
     if packed:
-        sparse_starts = torch.repeat_interleave(
-            inputs["cu_seqlens_k"][:-1], inputs["cu_seqlens"].diff()
-        )
-        packed_indices = torch.where(
-            packed_indices >= 0, packed_indices + sparse_starts[None, :, None], -1
-        )
+        sparse_starts = torch.repeat_interleave(inputs["cu_seqlens_k"][:-1], inputs["cu_seqlens"].diff())
+        packed_indices = torch.where(packed_indices >= 0, packed_indices + sparse_starts[None, :, None], -1)
     selected_indices = packed_indices.clamp_min(0)[:, None].expand(-1, query.shape[1], -1, -1)
     selected_logits = sparse_logits.gather(dim=-1, index=selected_indices)
     actual_selected_probabilities = torch.exp(selected_logits - aux.lse[..., None])

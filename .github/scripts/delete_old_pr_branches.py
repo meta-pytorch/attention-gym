@@ -135,9 +135,7 @@ def load_branches() -> list[Branch]:
     for line in output.splitlines():
         name, oid, timestamp = line.split("\t")
         if name != "HEAD":
-            branches.append(
-                Branch(name, oid, datetime.fromtimestamp(int(timestamp), timezone.utc))
-            )
+            branches.append(Branch(name, oid, datetime.fromtimestamp(int(timestamp), timezone.utc)))
     return branches
 
 
@@ -178,23 +176,17 @@ def group_is_protected(repository: str, group: BranchGroup) -> bool:
     return any(is_protected(repository, branch.name) for branch in group.branches)
 
 
-def refresh_candidate(
-    candidate: DeletionCandidate, repository: str, now: datetime
-) -> DeletionCandidate | None:
+def refresh_candidate(candidate: DeletionCandidate, repository: str, now: datetime) -> DeletionCandidate | None:
     """Recheck protection and freshly fetched pull request state before deleting."""
     if group_is_protected(repository, candidate.group):
         return None
-    refreshed = select_deletions(
-        [candidate.group], load_pull_requests(repository), repository, now
-    )
+    refreshed = select_deletions([candidate.group], load_pull_requests(repository), repository, now)
     return refreshed[0] if refreshed else None
 
 
 def delete_group(group: BranchGroup) -> None:
     """Atomically delete a group only if every remote ref still has its observed OID."""
-    leases = [
-        f"--force-with-lease=refs/heads/{branch.name}:{branch.oid}" for branch in group.branches
-    ]
+    leases = [f"--force-with-lease=refs/heads/{branch.name}:{branch.oid}" for branch in group.branches]
     deletions = [f":refs/heads/{branch.name}" for branch in group.branches]
     subprocess.run(["git", "push", "--atomic", *leases, "origin", *deletions], check=True)
 
@@ -223,10 +215,7 @@ def main() -> None:
         found_deletion = True
         action = "Would delete" if args.dry_run else "Deleting"
         for branch in refreshed.group.branches:
-            print(
-                f"[{refreshed.group.name}] {action} {branch.name} "
-                f"for closed PR #{refreshed.pull_request.number}"
-            )
+            print(f"[{refreshed.group.name}] {action} {branch.name} for closed PR #{refreshed.pull_request.number}")
         if not args.dry_run:
             delete_group(refreshed.group)
 

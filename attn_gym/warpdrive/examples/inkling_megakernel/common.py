@@ -185,9 +185,7 @@ class InklingKernel(WarpSpecialized):
     def init_messages(self, messages: bool, gate_query: tuple[int, ...]):
         """All GATES message gates when ``messages``; ``gate_query[s]`` is the prologue query
         whose block residual gate s's x is (the xs row and MIX weights its prologue wrote)."""
-        if messages and (
-            (self.hidden // TILE_K) % GATE_SPLITS or self.hidden % (ROWS * MIX_STAGES)
-        ):
+        if messages and ((self.hidden // TILE_K) % GATE_SPLITS or self.hidden % (ROWS * MIX_STAGES)):
             raise ValueError(
                 f"message gates need hidden / {TILE_K} divisible by {GATE_SPLITS} and hidden "
                 f"divisible by {ROWS * MIX_STAGES}"
@@ -516,9 +514,7 @@ class InklingKernel(WarpSpecialized):
             rinv = cute.math.rsqrt(squares[s] * fp32_reciprocal(h) + Float32(self.rms_eps))
             for r in cutlass.range_constexpr(per):
                 k = r * COMPUTE_THREADS + tid
-                p.xs[s * self.tokens + token, k] = BFloat16(
-                    Float32(weights[s, r]) * (vals[s * per + r] * rinv)
-                )
+                p.xs[s * self.tokens + token, k] = BFloat16(Float32(weights[s, r]) * (vals[s * per + r] * rinv))
         self.csync.sync()
 
 
@@ -529,9 +525,7 @@ class MatrixRowsKernel(InklingKernel):
     (its ``load`` role). Their params carry ``tma``/``gmem`` (the matrix's atom and tile
     partition), ``sW``, ``xs`` (a row per token) and ``red`` (``matrix_params``)."""
 
-    def init_matrix_rows(
-        self, hidden: int, rms_eps: float, stages: int | None, tokens: int, smem_bytes: int
-    ):
+    def init_matrix_rows(self, hidden: int, rms_eps: float, stages: int | None, tokens: int, smem_bytes: int):
         """``stages``: weight ring depth in 16 KB stages; ``tokens``: GEMV input rows (one per
         token of a multi-token launch)."""
         self.init_hidden(hidden, rms_eps)

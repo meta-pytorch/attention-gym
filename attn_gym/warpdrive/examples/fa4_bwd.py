@@ -274,9 +274,7 @@ class FlashAttentionBackward(WarpSpecialized):
             self.ds = Ring(1, Warps, Umma, buffer={"dS": ds_buf, "dSx": dsx_buf}, commit_fence=())
         else:
             # dS is handed over both in TMEM (tcgen05.st over dP) and in SMEM (sdS): both fences.
-            self.ds = Ring(
-                1, Warps, Umma, buffer=ds_buf, commit_fence=("tmem_store", "smem_async")
-            )
+            self.ds = Ring(1, Warps, Umma, buffer=ds_buf, commit_fence=("tmem_store", "smem_async"))
         # Every consumer finishes its dQ/dK/dV loads (tcgen05.wait::ld) before release.
         # Only then may the next MMA overwrite those columns.
         self.dq = Ring(1, Umma, Warps, release_fence="tmem_load")
@@ -346,16 +344,10 @@ class FlashAttentionBackward(WarpSpecialized):
         while work.valid:
             n_block, head, batch = work.item
             m_lo, m_hi = self.m_block_range(params, n_block)
-            gK = cute.local_tile(
-                params.mK[None, None, head, batch], (TILE_N, HEAD_DIM), (n_block, 0)
-            )
-            gV = cute.local_tile(
-                params.mV[None, None, head, batch], (TILE_N, HEAD_DIM), (n_block, 0)
-            )
+            gK = cute.local_tile(params.mK[None, None, head, batch], (TILE_N, HEAD_DIM), (n_block, 0))
+            gV = cute.local_tile(params.mV[None, None, head, batch], (TILE_N, HEAD_DIM), (n_block, 0))
             gQ = cute.local_tile(params.mQ[None, None, head, batch], (TILE_M, HEAD_DIM), (None, 0))
-            gdO = cute.local_tile(
-                params.mdO[None, None, head, batch], (HEAD_DIM, TILE_M), (0, None)
-            )
+            gdO = cute.local_tile(params.mdO[None, None, head, batch], (HEAD_DIM, TILE_M), (0, None))
             gLSE = cute.local_tile(params.mLSE[None, head, batch], (TILE_M,), (None,))
             gdPsum = cute.local_tile(params.mdPsum[None, head, batch], (TILE_M,), (None,))
             tKsK, tKgK = tma_partition_tiles(params.tma_k, params.sK, thr_s.partition_A(gK))
@@ -417,12 +409,8 @@ class FlashAttentionBackward(WarpSpecialized):
             vh = v.wait()  # V lands after Q_0: S_0 does not wait for it
             # Order: dP_t, dV_t, S_{t+1}, dK_t, dQ_t. Each handle closes in its opening iteration.
             for i in cutlass.range(m_hi - m_lo - 1, unroll=1):
-                q, do, s, dp, ds, dq = self.mma_tile(
-                    params, q, do, s, dp, ds, dq, kh, vh, t, tmem, i == 0
-                )
-            q, do, s, dp, ds, dq = self.mma_tile(
-                params, q, do, s, dp, ds, dq, kh, vh, t, tmem, m_hi - m_lo == 1, dkv_h
-            )
+                q, do, s, dp, ds, dq = self.mma_tile(params, q, do, s, dp, ds, dq, kh, vh, t, tmem, i == 0)
+            q, do, s, dp, ds, dq = self.mma_tile(params, q, do, s, dp, ds, dq, kh, vh, t, tmem, m_hi - m_lo == 1, dkv_h)
             kh.release()
             vh.release()
             work.advance()
@@ -513,9 +501,7 @@ class FlashAttentionBackward(WarpSpecialized):
         rdS, rKt = t.thr.dq.make_fragment_A(sdS), t.thr.dq.make_fragment_B(sKt)
         umma(params.mma_dq, t.tdQ, rdS, rKt, False)
 
-    def mma_tile(
-        self, params: BwdParams, q, do, s, dp, ds, dq, kh, vh, t, tmem, first, dkv_h=None
-    ):
+    def mma_tile(self, params: BwdParams, q, do, s, dp, ds, dq, kh, vh, t, tmem, first, dkv_h=None):
         """Issue dP_t, dV_t, S_{t+1}, dK_t and dQ_t for one Q tile.
 
         ``dkv_h`` supplies the last tile's dV/dK handles: skip S_{t+1} and publish dV/dK
@@ -603,9 +589,7 @@ class FlashAttentionBackward(WarpSpecialized):
         Call from converged code.
         """
         if me.warps != 8:
-            raise ProtocolError(
-                f"compute: the TMEM copies span two warpgroups, got {me.warps} warps"
-            )
+            raise ProtocolError(f"compute: the TMEM copies span two warpgroups, got {me.warps} warps")
         # Both warpgroups work on every tile: each thread holds 64 of a key row's 128 columns
         # (FA4's make_tmem_copy with two warpgroups). By default tidx 0-127 are warps 8-11
         # (FA4's wg 0).
@@ -621,32 +605,22 @@ class FlashAttentionBackward(WarpSpecialized):
         tdPtdS = cute.make_tensor(tmem.ptr("dS"), cute.composition(tdPtdP, half).layout)
         tScS = thr_s.partition_C(cute.make_identity_tensor(tile))
         tScP = cute.composition(tScS, half)
-        ld_atom = cute.make_copy_atom(
-            tcgen05.copy.Ld32x32bOp(tcgen05.copy.Repetition(32)), Float32
-        )
-        st_atom = cute.make_copy_atom(
-            tcgen05.copy.St32x32bOp(tcgen05.copy.Repetition(16)), Float32
-        )
+        ld_atom = cute.make_copy_atom(tcgen05.copy.Ld32x32bOp(tcgen05.copy.Repetition(32)), Float32)
+        st_atom = cute.make_copy_atom(tcgen05.copy.St32x32bOp(tcgen05.copy.Repetition(16)), Float32)
         thr_ld = fa_copy_utils.make_tmem_copy(ld_atom, 2).get_slice(tidx)
         thr_st = fa_copy_utils.make_tmem_copy(st_atom, 2).get_slice(tidx)
         tScS_t2r = thr_ld.partition_D(tScS)
 
         # LSE / dPsum broadcast along the key rows: (keys, tile_m, stage) views of the rows.
         def stats(buf, stages):
-            t = cute.make_tensor(
-                buf.iterator, cute.make_layout((tile[0], TILE_M, stages), stride=(0, 1, TILE_M))
-            )
+            t = cute.make_tensor(buf.iterator, cute.make_layout((tile[0], TILE_M, stages), stride=(0, 1, TILE_M)))
             return thr_ld.partition_D(thr_s.partition_C(t))  # ((32, 1), 2, 1, 1, stage)
 
         # dS also goes to SMEM for the dQ MMA, as the row-major (key, query) epilogue tile:
         # the dQ MMA's M-major A layout with the same 128-byte swizzle. Its query halves are
         # 64-column blocks, one per tScS_t2r stage.
-        r2s_atom = sm100_utils.get_smem_store_op(
-            LayoutEnum.ROW_MAJOR, cutlass.BFloat16, Float32, thr_ld
-        )
-        epi = sm100_utils.make_smem_layout_epi(
-            cutlass.BFloat16, LayoutEnum.ROW_MAJOR, (TILE_N, TILE_M), 1
-        )
+        r2s_atom = sm100_utils.get_smem_store_op(LayoutEnum.ROW_MAJOR, cutlass.BFloat16, Float32, thr_ld)
+        epi = sm100_utils.make_smem_layout_epi(cutlass.BFloat16, LayoutEnum.ROW_MAJOR, (TILE_N, TILE_M), 1)
         sdS_2d = cute.slice_(epi.outer, (None, None, 0))
         return SimpleNamespace(
             tidx=tidx,
@@ -751,15 +725,11 @@ class FlashAttentionBackward(WarpSpecialized):
         # The pair issues the previous dQ after dP_t. Delay this acquire until both TMEM
         # stages are stored so stage 1 can overlap that wait, but sdS cannot be overwritten.
         dsh = ds.acquire()  # the previous dQ MMA has read sdS (and sdSx)
-        tRS_sdS = c.thr_r2s.partition_D(
-            cute.make_tensor(dsh.view("dS", write=True).iterator, c.sdS_epi)
-        )
+        tRS_sdS = c.thr_r2s.partition_D(cute.make_tensor(dsh.view("dS", write=True).iterator, c.sdS_epi))
         if cutlass.const_expr(pair):
             # The (key, query) tile's layout over the half-tile sdSx: only its first 64-query
             # block, the peer block's layout in sdS, is written.
-            tRS_sdSx = c.thr_r2s.partition_D(
-                cute.make_tensor(dsh.view("dSx", write=True).iterator, c.sdS_epi)
-            )
+            tRS_sdSx = c.thr_r2s.partition_D(cute.make_tensor(dsh.view("dSx", write=True).iterator, c.sdS_epi))
         for st in cutlass.range_constexpr(c.n_stages):
             if cutlass.const_expr(not pair):
                 cute.autovec_copy(rdS[st], tRS_sdS[None, st])
@@ -810,12 +780,8 @@ class FlashAttentionBackward(WarpSpecialized):
             xchg = self.barrier_ptr("xchg")
             src = dsh.view("dSx", read=True, by="tma").iterator
             dst = dsh.view("dS").iterator + c.rank * XCHG_ELEMS  # in the peer's copy of sdS
-            cute.arch.mbarrier_arrive_and_expect_tx(
-                xchg, XCHG_BYTES, peer_cta_rank_in_cluster=peer
-            )
-            fa_copy_utils.cpasync_bulk_s2cluster(
-                src, dst, xchg, XCHG_BYTES, peer_cta_rank_in_cluster=peer
-            )
+            cute.arch.mbarrier_arrive_and_expect_tx(xchg, XCHG_BYTES, peer_cta_rank_in_cluster=peer)
+            fa_copy_utils.cpasync_bulk_s2cluster(src, dst, xchg, XCHG_BYTES, peer_cta_rank_in_cluster=peer)
 
     @cute.jit
     def mask_causal(self, params: BwdParams, rS, tScS_t2r, n_block, m_block):
@@ -840,15 +806,11 @@ class FlashAttentionBackward(WarpSpecialized):
         wg = tidx // 128
         rank, keys = self.cluster.rank(), TILE_N * self.cluster.size
         r2s = cute.make_tiled_copy_tv(
-            cute.make_copy_atom(
-                cute.nvgpu.CopyUniversalOp(), cutlass.BFloat16, num_bits_per_copy=128
-            ),
+            cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), cutlass.BFloat16, num_bits_per_copy=128),
             cute.make_ordered_layout((128, 1), order=(1, 0)),
             cute.make_ordered_layout((1, 8), order=(1, 0)),
         ).get_slice(tidx % 128)
-        ld_atom = cute.make_copy_atom(
-            tcgen05.copy.Ld32x32bOp(tcgen05.copy.Repetition(32)), Float32
-        )
+        ld_atom = cute.make_copy_atom(tcgen05.copy.Ld32x32bOp(tcgen05.copy.Repetition(32)), Float32)
         # One warp per warpgroup: hardware warp % 4 is the TMEM lane quadrant, tidx % 128 // 32.
         leader = cute.arch.make_warp_uniform(cute.arch.warp_idx()) % 4 == 0
         for j in cutlass.range_constexpr(2):  # slot 0: dV (scale 1), slot 1: dK (softmax_scale)
@@ -862,9 +824,7 @@ class FlashAttentionBackward(WarpSpecialized):
             thr_ld = tcgen05.make_tmem_copy(ld_atom, tAcc).get_slice(tidx % 128)
             tAcc_t2r = half_cols(thr_ld.partition_S(tAcc), wg)[None, None, 0, 0]
             cAcc = thr_mma.partition_C(cute.make_identity_tensor((keys, HEAD_DIM)))
-            rAcc = cute.make_rmem_tensor(
-                half_cols(thr_ld.partition_D(cAcc), wg)[None, None, 0, 0].shape, Float32
-            )
+            rAcc = cute.make_rmem_tensor(half_cols(thr_ld.partition_D(cAcc), wg)[None, None, 0, 0].shape, Float32)
             with dkv.consume(j):
                 tmem.access(name, read=True)
                 cute.copy(thr_ld, tAcc_t2r, rAcc)
@@ -897,21 +857,15 @@ class FlashAttentionBackward(WarpSpecialized):
     @cute.jit
     def reduce(self, params: BwdParams, *, dq: Consumer, work: WorkCursor, tmem: Tmem, me: Local):
         if cutlass.const_expr(me.warps != 4):
-            raise ProtocolError(
-                f"reduce: the dQ TMEM load covers 128 rows with 4 warps, got {me.warps}"
-            )
+            raise ProtocolError(f"reduce: the dQ TMEM load covers 128 rows with 4 warps, got {me.warps}")
         tidx = me.tmem_row
         rank = self.cluster.rank()  # with a CTA pair, this CTA holds half of each dQ tile
         thr_dq = params.mma_dq.get_slice(rank)
         tdQ = self.acc(thr_dq, tmem, "dQ", (TILE_M, HEAD_DIM))
-        ld_atom = cute.make_copy_atom(
-            tcgen05.copy.Ld32x32bOp(tcgen05.copy.Repetition(DQ_T2R_COLS)), Float32
-        )
+        ld_atom = cute.make_copy_atom(tcgen05.copy.Ld32x32bOp(tcgen05.copy.Repetition(DQ_T2R_COLS)), Float32)
         thr_ld = tcgen05.make_tmem_copy(ld_atom, tdQ).get_slice(tidx)
         tdQ_t2r = thr_ld.partition_S(tdQ)
-        rdQ_shape = thr_ld.partition_D(
-            thr_dq.partition_C(cute.make_identity_tensor((TILE_M, HEAD_DIM)))
-        ).shape
+        rdQ_shape = thr_ld.partition_D(thr_dq.partition_C(cute.make_identity_tensor((TILE_M, HEAD_DIM)))).shape
         thr_r2s = fa_copy_utils.tiled_copy_1d(Float32, 128, num_copy_elems=4).get_slice(tidx)
         tdQsdQ = thr_r2s.partition_D(params.sdQacc)
         tma_warp = me.warp == 0
@@ -933,9 +887,7 @@ class FlashAttentionBackward(WarpSpecialized):
                 for c in cutlass.range_constexpr(chunks):
                     buf = c % self.dq_stages
                     dst = tdQsdQ[None, None, buf]
-                    cute.copy(
-                        thr_r2s, cute.make_tensor(rdQ_chunks[None, c].iterator, dst.shape), dst
-                    )
+                    cute.copy(thr_r2s, cute.make_tensor(rdQ_chunks[None, c].iterator, dst.shape), dst)
                     fence_async_shared()
                     self.reduce_sync.sync(aligned=True)
                     if tma_warp:
@@ -1047,22 +999,18 @@ class FlashAttentionBackward(WarpSpecialized):
         bf16 = cutlass.BFloat16
         # (b, s, h, d) -> (s, d, h, b); dO -> (d, s, h, b), the MN-major B operand of dV.
         mQ, mK, mV, mdO, mdK, mdV = (
-            cute.make_tensor(t.iterator, cute.select(t.layout, mode=[1, 3, 2, 0]))
-            for t in (q, k, v, do, dk, dv)
+            cute.make_tensor(t.iterator, cute.select(t.layout, mode=[1, 3, 2, 0])) for t in (q, k, v, do, dk, dv)
         )
         mdO = cute.make_tensor(mdO.iterator, cute.select(mdO.layout, mode=[1, 0, 2, 3]))
         # (b, h, s) -> (s, h, b)
         mLSE, mdPsum, mdQacc = (
-            cute.make_tensor(t.iterator, cute.select(t.layout, mode=[2, 1, 0]))
-            for t in (lse_log2, dpsum, dq_acc)
+            cute.make_tensor(t.iterator, cute.select(t.layout, mode=[2, 1, 0])) for t in (lse_log2, dpsum, dq_acc)
         )
         major, group = cute.nvgpu.OperandMajorMode, self.cluster.cta_group
         tmem_a = tcgen05.OperandSource.TMEM
 
         def mma(a_major, b_major, tiler, a_source=tcgen05.OperandSource.SMEM):
-            return sm100_utils.make_trivial_tiled_mma(
-                bf16, bf16, a_major, b_major, Float32, group, tiler[:2], a_source
-            )
+            return sm100_utils.make_trivial_tiled_mma(bf16, bf16, a_major, b_major, Float32, group, tiler[:2], a_source)
 
         keys = TILE_N * self.cluster.size  # a CTA pair's MMAs span both CTAs' keys
         tiler_s = (keys, TILE_M, HEAD_DIM)  # S^T = K Q^T
@@ -1106,12 +1054,8 @@ class FlashAttentionBackward(WarpSpecialized):
         sel = lambda layout: cute.select(layout, mode=[0, 1, 2])
         tma_k, mK_t = cute.nvgpu.make_tiled_tma_atom_A(load_op, mK, sel(sK), tiler_s, mma_s, vmnk)
         tma_q, mQ_t = cute.nvgpu.make_tiled_tma_atom_B(load_op, mQ, sel(sQ), tiler_s, mma_s, vmnk)
-        tma_v, mV_t = cute.nvgpu.make_tiled_tma_atom_A(
-            load_op, mV, sel(sV), tiler_dp, mma_dp, vmnk
-        )
-        tma_do, mdO_t = cute.nvgpu.make_tiled_tma_atom_B(
-            load_op, mdO, sel(sdO), tiler_dv, mma_dv, vmnk
-        )
+        tma_v, mV_t = cute.nvgpu.make_tiled_tma_atom_A(load_op, mV, sel(sV), tiler_dp, mma_dp, vmnk)
+        tma_do, mdO_t = cute.nvgpu.make_tiled_tma_atom_B(load_op, mdO, sel(sdO), tiler_dv, mma_dv, vmnk)
         store_op = cpasync.CopyBulkTensorTileS2GOp()
         epi_tile = cute.select(s_epi, mode=[0, 1])
         tma_dk, mdK_t = cpasync.make_tiled_tma_atom(store_op, mdK, epi_tile, (TILE_N, EPI_COLS))
@@ -1119,22 +1063,14 @@ class FlashAttentionBackward(WarpSpecialized):
         pair_args = ()
         if cutlass.const_expr(self.cluster.size > 1):
             # The exchanged half of dS: one 64-query column block of the (key, query) tile.
-            layouts["dSx"] = sm100_utils.make_smem_layout_epi(
-                bf16, LayoutEnum.ROW_MAJOR, (TILE_N, TILE_M // 2), 1
-            )
+            layouts["dSx"] = sm100_utils.make_smem_layout_epi(bf16, LayoutEnum.ROW_MAJOR, (TILE_N, TILE_M // 2), 1)
             # Qt, dOt and Kt are loaded separately (the pair splits the B operands of dK, dP
             # and dQ along other dimensions than Q, dO and K): Q (s, d) -> Qt (d, s),
             # dO (d, s) -> dOt (s, d), K (s, d) -> Kt (d, s).
             swap = lambda t: cute.make_tensor(t.iterator, cute.select(t.layout, mode=[1, 0, 2, 3]))
-            tma_qt, mQt_t = cute.nvgpu.make_tiled_tma_atom_B(
-                load_op, swap(mQ), sel(sQt), tiler_dk, mma_dk, vmnk
-            )
-            tma_dot, mdOt_t = cute.nvgpu.make_tiled_tma_atom_B(
-                load_op, swap(mdO), sel(sdOt), tiler_dp, mma_dp, vmnk
-            )
-            tma_kt, mKt_t = cute.nvgpu.make_tiled_tma_atom_B(
-                load_op, swap(mK), sel(sKt), tiler_dq, mma_dq, vmnk
-            )
+            tma_qt, mQt_t = cute.nvgpu.make_tiled_tma_atom_B(load_op, swap(mQ), sel(sQt), tiler_dk, mma_dk, vmnk)
+            tma_dot, mdOt_t = cute.nvgpu.make_tiled_tma_atom_B(load_op, swap(mdO), sel(sdOt), tiler_dp, mma_dp, vmnk)
+            tma_kt, mKt_t = cute.nvgpu.make_tiled_tma_atom_B(load_op, swap(mK), sel(sKt), tiler_dq, mma_dq, vmnk)
             pair_args = (tma_qt, tma_dot, tma_kt, mQt_t, mdOt_t, mKt_t)
         n_blocks = cute.ceil_div(mK.shape[0], keys)
         bound = self.work.bind((n_blocks, mQ.shape[2], mQ.shape[3]), workspace, max_ctas)
@@ -1242,40 +1178,22 @@ class FlashAttentionBackward2Cta(FlashAttentionBackward):
         while work.valid:
             n_block, head, batch = work.item
             m_lo, m_hi = self.m_block_range(params, n_block)
-            gK = cute.local_tile(
-                params.mK[None, None, head, batch], (keys, HEAD_DIM), (n_block, 0)
-            )
-            gV = cute.local_tile(
-                params.mV[None, None, head, batch], (keys, HEAD_DIM), (n_block, 0)
-            )
-            gKt = cute.local_tile(
-                params.mKt[None, None, head, batch], (HEAD_DIM, keys), (0, n_block)
-            )
+            gK = cute.local_tile(params.mK[None, None, head, batch], (keys, HEAD_DIM), (n_block, 0))
+            gV = cute.local_tile(params.mV[None, None, head, batch], (keys, HEAD_DIM), (n_block, 0))
+            gKt = cute.local_tile(params.mKt[None, None, head, batch], (HEAD_DIM, keys), (0, n_block))
             gQ = cute.local_tile(params.mQ[None, None, head, batch], (TILE_M, HEAD_DIM), (None, 0))
-            gQt = cute.local_tile(
-                params.mQt[None, None, head, batch], (HEAD_DIM, TILE_M), (0, None)
-            )
-            gdO = cute.local_tile(
-                params.mdO[None, None, head, batch], (HEAD_DIM, TILE_M), (0, None)
-            )
-            gdOt = cute.local_tile(
-                params.mdOt[None, None, head, batch], (TILE_M, HEAD_DIM), (None, 0)
-            )
+            gQt = cute.local_tile(params.mQt[None, None, head, batch], (HEAD_DIM, TILE_M), (0, None))
+            gdO = cute.local_tile(params.mdO[None, None, head, batch], (HEAD_DIM, TILE_M), (0, None))
+            gdOt = cute.local_tile(params.mdOt[None, None, head, batch], (TILE_M, HEAD_DIM), (None, 0))
             gLSE = cute.local_tile(params.mLSE[None, head, batch], (TILE_M,), (None,))
             gdPsum = cute.local_tile(params.mdPsum[None, head, batch], (TILE_M,), (None,))
             tKsK, tKgK = tma_partition_tiles(params.tma_k, params.sK, thr_s.partition_A(gK))
             tVsV, tVgV = tma_partition_tiles(params.tma_v, params.sV, thr_dp.partition_A(gV))
-            tKtsKt, tKtgKt = tma_partition_tiles(
-                params.tma_kt, params.sKt, thr_dq.partition_B(gKt)
-            )
+            tKtsKt, tKtgKt = tma_partition_tiles(params.tma_kt, params.sKt, thr_dq.partition_B(gKt))
             tQsQ, tQgQ = tma_partition_tiles(params.tma_q, params.sQ, thr_s.partition_B(gQ))
-            tQtsQt, tQtgQt = tma_partition_tiles(
-                params.tma_qt, params.sQt, thr_dk.partition_B(gQt)
-            )
+            tQtsQt, tQtgQt = tma_partition_tiles(params.tma_qt, params.sQt, thr_dk.partition_B(gQt))
             tOsO, tOgO = tma_partition_tiles(params.tma_do, params.sdO, thr_dv.partition_B(gdO))
-            tOtsOt, tOtgOt = tma_partition_tiles(
-                params.tma_dot, params.sdOt, thr_dp.partition_B(gdOt)
-            )
+            tOtsOt, tOtgOt = tma_partition_tiles(params.tma_dot, params.sdOt, thr_dp.partition_B(gdOt))
             k, v = k.views(K=StageView(tKsK, axis=1)), v.views(V=StageView(tVsV, axis=1))
             kt, q = kt.views(Kt=StageView(tKtsKt, axis=1)), q.views(Q=StageView(tQsQ, axis=1))
             qt = qt.views(Qt=StageView(tQtsQt, axis=1))
@@ -1287,18 +1205,14 @@ class FlashAttentionBackward2Cta(FlashAttentionBackward):
             q, lse = self.load_q_lse(params, q, lse, tQgQ, gLSE, copy_stats, m_lo)
             with v.produce() as h:
                 self.tma_load(params.tma_v, tVgV, h, "V")
-            do, dpsum = self.load_do_dpsum(
-                params, do, dpsum, tOgO, tOtgOt, gdPsum, copy_stats, m_lo
-            )
+            do, dpsum = self.load_do_dpsum(params, do, dpsum, tOgO, tOtgOt, gdPsum, copy_stats, m_lo)
             with kt.produce() as h:
                 self.tma_load(params.tma_kt, tKtgKt, h, "Kt")
             for m in cutlass.range(m_lo + 1, m_hi, unroll=1):
                 with qt.produce() as h:
                     self.tma_load(params.tma_qt, tQtgQt[None, m - 1], h, "Qt")
                 q, lse = self.load_q_lse(params, q, lse, tQgQ, gLSE, copy_stats, m)
-                do, dpsum = self.load_do_dpsum(
-                    params, do, dpsum, tOgO, tOtgOt, gdPsum, copy_stats, m
-                )
+                do, dpsum = self.load_do_dpsum(params, do, dpsum, tOgO, tOtgOt, gdPsum, copy_stats, m)
             with qt.produce() as h:
                 self.tma_load(params.tma_qt, tQtgQt[None, m_hi - 1], h, "Qt")
             work.advance()
@@ -1359,9 +1273,7 @@ class FlashAttentionBackward2Cta(FlashAttentionBackward):
             kth = kt.wait()
             kv = (kh, vh, kth)
             for i in cutlass.range(m_hi - m_lo - 1, unroll=1):
-                q, qt, do, s, dp, ds, dq = self.mma_tile(
-                    params, q, qt, do, s, dp, ds, dq, kv, t, tmem, i == 0
-                )
+                q, qt, do, s, dp, ds, dq = self.mma_tile(params, q, qt, do, s, dp, ds, dq, kv, t, tmem, i == 0)
             q, qt, do, s, dp, ds, dq = self.mma_tile(
                 params, q, qt, do, s, dp, ds, dq, kv, t, tmem, m_hi - m_lo == 1, dkv_h
             )
@@ -1378,9 +1290,7 @@ class FlashAttentionBackward2Cta(FlashAttentionBackward):
         rdS, rKt = t.thr.dq.make_fragment_A(sdS), t.thr.dq.make_fragment_B(sKt)
         fa_mma.gemm_w_idx(params.mma_dq, t.tdQ, rdS, rKt, zero_init=True, num_unroll_groups=2)
 
-    def mma_tile(
-        self, params: BwdParams, q, qt, do, s, dp, ds, dq, kv, t, tmem, first, dkv_h=None
-    ):
+    def mma_tile(self, params: BwdParams, q, qt, do, s, dp, ds, dq, kv, t, tmem, first, dkv_h=None):
         """Issue dV_t, S_{t+1}, dK_t, dP_{t+1} and dQ_t for one Q tile.
 
         ``dkv_h`` supplies the last tile's dV/dK handles: retire the unused S_{t+1}/dP_{t+1}

@@ -66,11 +66,7 @@ KERNEL_OPTION_SPEC: KernelOptionSpec = {
 def _split_input(value: AttentionInput, name: str) -> tuple[Tensor, Tensor | None]:
     if isinstance(value, Tensor):
         return value, None
-    if (
-        not isinstance(value, tuple)
-        or len(value) != 2
-        or not all(isinstance(tensor, Tensor) for tensor in value)
-    ):
+    if not isinstance(value, tuple) or len(value) != 2 or not all(isinstance(tensor, Tensor) for tensor in value):
         raise TypeError(f"{name} must be a Tensor or a (latent, rope) tensor pair.")
     return value
 
@@ -102,9 +98,7 @@ def _validate_inputs(
 ) -> None:
     """Validate tensor metadata without reading values or skipping compiled callers."""
     if type(sliding_window_size) is not int:
-        raise TypeError(
-            f"sliding_window_size must be a Python int, got {type(sliding_window_size).__name__}."
-        )
+        raise TypeError(f"sliding_window_size must be a Python int, got {type(sliding_window_size).__name__}.")
 
     tensors = {
         "query": query,
@@ -137,14 +131,9 @@ def _validate_inputs(
         if tensor is None:
             continue
         if tensor.dtype != query.dtype:
-            raise ValueError(
-                f"{name} must have the same dtype as query, but got {tensor.dtype} and {query.dtype}."
-            )
+            raise ValueError(f"{name} must have the same dtype as query, but got {tensor.dtype} and {query.dtype}.")
         if tensor.device != query.device:
-            raise ValueError(
-                f"{name} must be on the same device as query, "
-                f"but got {tensor.device} and {query.device}."
-            )
+            raise ValueError(f"{name} must be on the same device as query, but got {tensor.device} and {query.device}.")
 
     if query.ndim != 4:
         raise ValueError("query must have shape [batch, heads, sequence_length, head_dim].")
@@ -166,10 +155,7 @@ def _validate_inputs(
         )
     kv_heads = sparse_kv.shape[1]
     if kv_heads <= 0 or heads % kv_heads != 0:
-        raise ValueError(
-            f"sparse_kv must have a KV head count that divides the {heads} query heads, "
-            f"got {kv_heads}."
-        )
+        raise ValueError(f"sparse_kv must have a KV head count that divides the {heads} query heads, got {kv_heads}.")
     if local_kv is not None and (
         local_kv.ndim != 4
         or local_kv.shape[0] != batch
@@ -178,8 +164,7 @@ def _validate_inputs(
         or local_kv.shape[3] != head_dim
     ):
         raise ValueError(
-            f"local_kv must have shape [batch, {kv_heads}, sequence_length, head_dim], "
-            f"got {list(local_kv.shape)}."
+            f"local_kv must have shape [batch, {kv_heads}, sequence_length, head_dim], got {list(local_kv.shape)}."
         )
     for name, values, keys, keys_name in (
         ("local_v", local_v, local_kv, "local_kv"),
@@ -196,19 +181,12 @@ def _validate_inputs(
     if local_v is not None and local_v.shape[-1] != sparse_v.shape[-1]:
         raise ValueError("local_v and sparse_v must have the same value width.")
 
-    if (
-        kv_indices.ndim != 3
-        or kv_indices.shape[0] != batch
-        or kv_indices.shape[1] != sequence_length
-    ):
+    if kv_indices.ndim != 3 or kv_indices.shape[0] != batch or kv_indices.shape[1] != sequence_length:
         raise ValueError(
-            f"kv_indices must have shape [batch, sequence_length, num_topk], "
-            f"got {list(kv_indices.shape)}."
+            f"kv_indices must have shape [batch, sequence_length, num_topk], got {list(kv_indices.shape)}."
         )
     if kv_indices.dtype not in (torch.int32, torch.int64):
-        raise TypeError(
-            f"kv_indices must be an integer tensor (int32 or int64), got {kv_indices.dtype}."
-        )
+        raise TypeError(f"kv_indices must be an integer tensor (int32 or int64), got {kv_indices.dtype}.")
     if kv_indices.device != query.device:
         raise ValueError(f"kv_indices must be on {query.device}, got {kv_indices.device}.")
 
@@ -223,9 +201,7 @@ def _validate_inputs(
                 f"attention_sink must be on the same device as query, but got {attention_sink.device} and {query.device}."
             )
         if attention_sink.shape != (heads,):
-            raise ValueError(
-                f"attention_sink must have shape [{heads}], got {list(attention_sink.shape)}."
-            )
+            raise ValueError(f"attention_sink must have shape [{heads}], got {list(attention_sink.shape)}.")
 
     validate_cu_seqlens_pair(cu_seqlens, cu_seqlens_k, batch=batch, device=query.device)
 
@@ -246,11 +222,7 @@ def _select_backend(
 
     from .impl import cute as cute_backend
 
-    return (
-        "cute"
-        if cute_backend.is_supported(query, attention_sink, share_kv, query_rope)
-        else "triton"
-    )
+    return "cute" if cute_backend.is_supported(query, attention_sink, share_kv, query_rope) else "triton"
 
 
 @overload

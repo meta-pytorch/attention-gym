@@ -50,12 +50,8 @@ class Variant(NamedTuple):
 WARPDRIVE = {"backend": "warpdrive"}
 # chunk_kda_prepare's BF16 default, which direct summary-builder calls must repeat.
 KDA_PRECISION = {"intra_chunk_dtypes": "tf32+bf16"}
-KDA = Variant(
-    partial(chunk_kda_prepare, kernel_options=WARPDRIVE), chunk_kda_prepare_backward, True, HEADS
-)
-GDN = Variant(
-    partial(chunk_gdn_prepare, kernel_options=WARPDRIVE), chunk_gdn_prepare_backward, False, HEADS
-)
+KDA = Variant(partial(chunk_kda_prepare, kernel_options=WARPDRIVE), chunk_kda_prepare_backward, True, HEADS)
+GDN = Variant(partial(chunk_gdn_prepare, kernel_options=WARPDRIVE), chunk_gdn_prepare_backward, False, HEADS)
 VARIANTS = [
     pytest.param(KDA, id="kda"),
     pytest.param(GDN, id="gdn"),
@@ -285,9 +281,7 @@ def test_staged_pieces_compile_once_across_sequence_and_head_counts(triton_compi
         operands = [t[:, :, :heads] for t in (*inputs, d_output)]
         cu_seqlens = cumulative_sequence_offsets(lengths)
         state = torch.zeros(len(lengths), heads, 128, 128, device="cuda")
-        prepared = chunk_kda_prepare(
-            *operands[:5], cu_seqlens=cu_seqlens, kernel_options=WARPDRIVE
-        )
+        prepared = chunk_kda_prepare(*operands[:5], cu_seqlens=cu_seqlens, kernel_options=WARPDRIVE)
         assert prepared.pieces is not None
         prepared.run(state, output_final_state=True)
         grads = chunk_kda_prepare_backward(prepared.saved, operands[5], state, scale=SCALE)
@@ -350,9 +344,7 @@ def test_backward_recomputes_from_the_forward_entry_states(variant, fastmath, se
     seen = _spy_entry_states(monkeypatch)
     prepared = variant.prepare(*inputs, cu_seqlens=cu_seqlens, **options)
     prepared.run(initial_state, output_final_state=True)
-    grads = variant.prepare_backward(
-        prepared.saved, d_output, initial_state, scale=SCALE, **options
-    )
+    grads = variant.prepare_backward(prepared.saved, d_output, initial_state, scale=SCALE, **options)
     assert prepared.pieces is not None and grads.pieces is not None
     main_rows = prepared.pieces.launch.main_rows.tolist()
     pieces = main_rows[-1] // HEADS
@@ -408,12 +400,8 @@ def test_empty_sequences_pass_their_state_through(variant):
     empty = LENGTHS.index(0)
     initial_state[empty, :, 0, :4] = 1e-40
     d_final_state[empty, :, 0, :4] = -1e-40
-    _, final_state, *grads = _staged(
-        variant, inputs, d_output, initial_state, d_final_state, split=True
-    )
-    assert torch.equal(
-        final_state[empty].view(torch.int32), initial_state[empty].view(torch.int32)
-    )
+    _, final_state, *grads = _staged(variant, inputs, d_output, initial_state, d_final_state, split=True)
+    assert torch.equal(final_state[empty].view(torch.int32), initial_state[empty].view(torch.int32))
     assert torch.equal(grads[-1][empty].view(torch.int32), d_final_state[empty].view(torch.int32))
 
 
@@ -442,9 +430,7 @@ def test_backward_runs_the_forward_plan(variant):
     invariant = {**WARPDRIVE, "batch_invariant": True}
     prepared = variant.prepare(*inputs, cu_seqlens=cu_seqlens, kernel_options=invariant)
     default = variant.prepare_backward(prepared.saved, d_output, initial_state, scale=SCALE)
-    pinned = variant.prepare_backward(
-        prepared.saved, d_output, initial_state, scale=SCALE, kernel_options=invariant
-    )
+    pinned = variant.prepare_backward(prepared.saved, d_output, initial_state, scale=SCALE, kernel_options=invariant)
     assert default.pieces is None
     *got, got_state = default.run(d_final_state)
     *want, want_state = pinned.run(d_final_state)
@@ -454,9 +440,7 @@ def test_backward_runs_the_forward_plan(variant):
     torch.testing.assert_close(got_state, want_state, atol=0, rtol=0)
     split = variant.prepare(*inputs, cu_seqlens=cu_seqlens)
     with pytest.raises(ValueError, match="batch_invariant"):
-        variant.prepare_backward(
-            split.saved, d_output, initial_state, scale=SCALE, kernel_options=invariant
-        )
+        variant.prepare_backward(split.saved, d_output, initial_state, scale=SCALE, kernel_options=invariant)
 
 
 @pytest.mark.parametrize("invariant", [False, True], ids=["split", "unsplit"])
@@ -466,9 +450,7 @@ def test_backward_rejects_bad_cotangents_and_scales(variant, invariant):
     positive before launching anything."""
     inputs, d_output, initial_state, _ = _operands(variant, seed=9)
     options = {**WARPDRIVE, "batch_invariant": invariant}
-    prepared = variant.prepare(
-        *inputs, cu_seqlens=cumulative_sequence_offsets(LENGTHS), kernel_options=options
-    )
+    prepared = variant.prepare(*inputs, cu_seqlens=cumulative_sequence_offsets(LENGTHS), kernel_options=options)
     assert (prepared.pieces is None) == invariant
     backward = partial(variant.prepare_backward, prepared.saved, kernel_options=options)
     for bad in (torch.cat((d_output, d_output)), torch.cat((d_output, d_output), dim=2)):

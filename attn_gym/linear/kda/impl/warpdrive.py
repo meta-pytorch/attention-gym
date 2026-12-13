@@ -75,11 +75,7 @@ class ChunkKdaWarpdrive(torch.autograd.Function):
         ctx.scale, ctx.fastmath = scale, fastmath
         ctx.batch_invariant = batch_invariant
         entry_rows = None
-        if (
-            exact_recompute
-            and differentiated
-            and not (split_forward or split_backward or batch_invariant)
-        ):
+        if exact_recompute and differentiated and not (split_forward or split_backward or batch_invariant):
             entry_rows = entry_state_rows(gate, value, cu_seqlens)
         saves_states = entry_rows is not None
         output, final_state, entry_states = chunk_warpdrive_packed_fwd_op(

@@ -26,9 +26,7 @@ def settle(graphs: Iterable[torch.cuda.CUDAGraph], seconds: float) -> None:
         torch.cuda.synchronize()
 
 
-def replay_timed(
-    graph: torch.cuda.CUDAGraph, reps: int, warmup: int
-) -> tuple[list[float], dict[str, list[float]]]:
+def replay_timed(graph: torch.cuda.CUDAGraph, reps: int, warmup: int) -> tuple[list[float], dict[str, list[float]]]:
     """Return whole-replay CUDA-event times and per-kernel CUPTI times, in microseconds.
 
     Run ``warmup`` untimed replays, then ``reps`` measured replays. Kernel samples are
@@ -82,9 +80,7 @@ def source_metadata(source: Path) -> dict:
 def provenance(sources: dict[str, Path], arguments: dict) -> dict:
     """Record package versions, GPU reservation, source metadata and benchmark arguments."""
     return {
-        "versions": {
-            p: importlib.metadata.version(p) for p in ("torch", "triton", "nvidia-cutlass-dsl")
-        },
+        "versions": {p: importlib.metadata.version(p) for p in ("torch", "triton", "nvidia-cutlass-dsl")},
         "gpu": torch.cuda.get_device_name(),
         "reserved_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
         **{name: source_metadata(path) for name, path in sources.items()},

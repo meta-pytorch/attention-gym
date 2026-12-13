@@ -31,9 +31,7 @@ def page_data(text: str) -> dict:
     """The page's embedded data, after checking it references nothing outside itself."""
     assert not re.search(r"""(src|href)=|<link|@import|url\(""", text)
     assert text.count("<script") == 2 and text.count("</script>") == 2  # the data, the code
-    return json.loads(
-        re.search(r'<script type="application/json" id="data">(.*?)</script>', text, re.DOTALL)[1]
-    )
+    return json.loads(re.search(r'<script type="application/json" id="data">(.*?)</script>', text, re.DOTALL)[1])
 
 
 def test_schedule_page_carries_each_item_once():
@@ -82,9 +80,7 @@ def test_tracks_are_sorted_per_lane_and_name_drawn_items():
     items = [Item("a", "x", start=0, end=1), Item("b", "y", start=1, end=3)]
     lane = Track("compute", [("poll", 2.0, 2.5, 1), ("compute", 0.0, 1.0, None)])
     data = page_data(schedule_html("t", "s", items, [[0], [1]], tracks={1: [lane], 0: []}))
-    assert data["tracks"] == {
-        "1": [["compute", [["compute", 0.0, 1.0, -1], ["poll", 2.0, 2.5, 1]]]]
-    }
+    assert data["tracks"] == {"1": [["compute", [["compute", 0.0, 1.0, -1], ["poll", 2.0, 2.5, 1]]]]}
     assert page_data(schedule_html("t", "s", items, [[0], [1]]))["tracks"] is None
     with pytest.raises(ValueError, match="track's CTA is not one of rows"):
         schedule_html("t", "s", items, [[0], [1]], tracks={2: [lane]})
@@ -99,11 +95,7 @@ def test_schedule_preserves_both_timing_sources_and_partial_capture():
         Item("first", start=0, end=2, coord=(0, 0)),
         Item("second", start=3, end=5, coord=(0, 1)),
     ]
-    data = page_data(
-        schedule_html(
-            "Comparison", "One static table", items, [[0, 1]], measured={1: (0, 4.5, 8.0)}
-        )
-    )
+    data = page_data(schedule_html("Comparison", "One static table", items, [[0, 1]], measured={1: (0, 4.5, 8.0)}))
     assert data["start"] == [0, 3] and data["end"] == [2, 5]
     assert data["measured"] == {"1": [0, 4.5, 8.0]}
     assert data["coord"] == [[0, 0], [0, 1]] and data["unit"] == "us"

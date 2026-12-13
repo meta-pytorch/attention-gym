@@ -111,8 +111,7 @@ _CHUNK_BWD_ARGS = (
 )
 torch.library.define(
     "attn_gym::kda_chunk_bwd",
-    _CHUNK_BWD_ARGS.format(initial_state="Tensor? initial_state")
-    + " -> (Tensor, Tensor, Tensor, Tensor, Tensor)",
+    _CHUNK_BWD_ARGS.format(initial_state="Tensor? initial_state") + " -> (Tensor, Tensor, Tensor, Tensor, Tensor)",
 )
 torch.library.define(
     "attn_gym::kda_chunk_bwd_with_state_grad",
@@ -176,9 +175,7 @@ def _recurrent_backend():
     try:
         return importlib.import_module("attn_gym.linear.kda.fwd.triton.recurrent")
     except ImportError as error:
-        raise ImportError(
-            "recurrent_kda(impl='fused') requires CUDA with Triton support"
-        ) from error
+        raise ImportError("recurrent_kda(impl='fused') requires CUDA with Triton support") from error
 
 
 def _delta_h_backend():
@@ -635,9 +632,7 @@ def _recurrent_decode_fake(
     )
 
 
-def _delta_h_fake_common(
-    k: torch.Tensor, u: torch.Tensor, capacity: int
-) -> tuple[torch.Tensor, torch.Tensor]:
+def _delta_h_fake_common(k: torch.Tensor, u: torch.Tensor, capacity: int) -> tuple[torch.Tensor, torch.Tensor]:
     h = k.new_empty(k.shape[0], capacity, k.shape[2], k.shape[3], u.shape[-1])
     return h, u.new_empty(u.shape)
 
@@ -673,9 +668,7 @@ def _delta_h_with_state_fake(
     del w, gk, initial_state, chunk_offsets, fastmath
     h, v_new = _delta_h_fake_common(k, u, capacity)
     state_batch = k.shape[0] if cu_seqlens is None else cu_seqlens.shape[0] - 1
-    final_state = k.new_empty(
-        (state_batch, k.shape[2], u.shape[-1], k.shape[3]), dtype=torch.float32
-    )
+    final_state = k.new_empty((state_batch, k.shape[2], u.shape[-1], k.shape[3]), dtype=torch.float32)
     return h, v_new, final_state
 
 

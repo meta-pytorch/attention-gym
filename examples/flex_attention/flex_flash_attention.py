@@ -100,9 +100,7 @@ def compare_backends(
             k.detach().requires_grad_(True),
             v.detach().requires_grad_(True),
         )
-        flash_out = flex_flash(
-            q_flash, k_flash, v_flash, score_mod=score_mod, block_mask=block_mask
-        )
+        flash_out = flex_flash(q_flash, k_flash, v_flash, score_mod=score_mod, block_mask=block_mask)
         flash_out.backward(grad_out.to(flash_out.dtype))
 
         q_triton, k_triton, v_triton = (
@@ -110,9 +108,7 @@ def compare_backends(
             k.detach().requires_grad_(True),
             v.detach().requires_grad_(True),
         )
-        triton_out = flex_triton(
-            q_triton, k_triton, v_triton, score_mod=score_mod, block_mask=block_mask
-        )
+        triton_out = flex_triton(q_triton, k_triton, v_triton, score_mod=score_mod, block_mask=block_mask)
         triton_out.backward(grad_out.to(triton_out.dtype))
 
         flash_fwd_err = (flash_out - ref).abs().max().item()
@@ -130,9 +126,7 @@ def compare_backends(
         )
         return flash_fwd_err, triton_fwd_err, flash_bwd_err, triton_bwd_err
 
-    ref = flex_attention(
-        q.float(), k.float(), v.float(), score_mod=score_mod, block_mask=block_mask
-    ).to(q.dtype)
+    ref = flex_attention(q.float(), k.float(), v.float(), score_mod=score_mod, block_mask=block_mask).to(q.dtype)
     flash_out = flex_flash(q, k, v, score_mod=score_mod, block_mask=block_mask)
     triton_out = flex_triton(q, k, v, score_mod=score_mod, block_mask=block_mask)
 
@@ -226,9 +220,7 @@ def run_benchmark(
 
     if use_mask:
         block_size = get_flash_block_size(device)
-        block_mask = create_block_mask(
-            causal_mask, B, H, S, S, device=device, BLOCK_SIZE=block_size
-        )
+        block_mask = create_block_mask(causal_mask, B, H, S, S, device=device, BLOCK_SIZE=block_size)
         sparsity = block_mask.sparsity() / 100
         print(f"Block size: Q={block_size[0]}, KV={block_size[1]}")
 
@@ -261,14 +253,10 @@ def run_benchmark(
     triton_out = flex_triton(q_triton, k_triton, v_triton, block_mask=block_mask)
 
     def run_flash_bwd():
-        return torch.autograd.grad(
-            flash_out, (q_flash, k_flash, v_flash), grad_out, retain_graph=True
-        )
+        return torch.autograd.grad(flash_out, (q_flash, k_flash, v_flash), grad_out, retain_graph=True)
 
     def run_triton_bwd():
-        return torch.autograd.grad(
-            triton_out, (q_triton, k_triton, v_triton), grad_out, retain_graph=True
-        )
+        return torch.autograd.grad(triton_out, (q_triton, k_triton, v_triton), grad_out, retain_graph=True)
 
     for _ in range(3):
         run_flash_fwd()
@@ -283,9 +271,7 @@ def run_benchmark(
         run_triton_fwd()
 
     flash_kernel = "flash_attncute" if flash_prof["found"] else "not found"
-    triton_kernel = (
-        "triton_tem_fused_flex_attention" if triton_prof["kernel_names"] else "not found"
-    )
+    triton_kernel = "triton_tem_fused_flex_attention" if triton_prof["kernel_names"] else "not found"
     print(f"\nKernels: FLASH -> {flash_kernel}, TRITON -> {triton_kernel}")
 
     flash_fwd_ms = do_bench_using_profiling(run_flash_fwd)

@@ -14,7 +14,5 @@ def copy_scales(source: cute.Tensor, destination: cute.Tensor):
     dest = cute.filter_zeros(destination)
     tiled_copy = tcgen05.make_s2t_copy(atom, dest)
     thread = tiled_copy.get_slice(0)
-    source_desc = tcgen05.get_s2t_smem_desc_tensor(
-        tiled_copy, thread.partition_S(cute.filter_zeros(source))
-    )
+    source_desc = tcgen05.get_s2t_smem_desc_tensor(tiled_copy, thread.partition_S(cute.filter_zeros(source)))
     cute.copy(tiled_copy, source_desc, thread.partition_D(dest))

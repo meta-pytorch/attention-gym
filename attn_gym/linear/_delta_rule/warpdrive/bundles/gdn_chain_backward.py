@@ -532,9 +532,7 @@ def _validate_launch(
         "summary_q": summary_q,
         "summary_do": summary_do,
     }
-    validate_cuda_tensors(
-        q, **tables, **states, **operands, seed=seed, dseed=dseed, dstate0=dstate0
-    )
+    validate_cuda_tensors(q, **tables, **states, **operands, seed=seed, dseed=dseed, dstate0=dstate0)
     dim_v, dim_k = v.shape[2], q.shape[2]
     warps = piece_chain.CHAIN_WARPS
     if chain_rows < warps or dim_v % chain_rows or chain_rows % warps:
@@ -544,9 +542,7 @@ def _validate_launch(
         ("main_rows", num_seqs + 1),
         ("summary_rows", num_seqs + 1),
     ):
-        validate_tensor(
-            name, tables[name], (entries,), ("int32",), align=4 if name == "cu_pieces" else 16
-        )
+        validate_tensor(name, tables[name], (entries,), ("int32",), align=4 if name == "cu_pieces" else 16)
     for name in ("main_count", "summary_count", *(n for n in tables if n.startswith("sched"))):
         validate_tensor(name, tables[name], (None,), ("int32",), align=4, min_rows=1)
     for name in ("work_items", "work_items_summary"):
@@ -587,9 +583,7 @@ def _validate_launch(
     validate_gdn_tinv(tinv, tinv_rows, tinv_row_count, tokens, piece_slots, heads_out, io[0])
 
 
-def build_chain_backward(
-    *, piece_slots, span_budget, heads_out, num_seqs, b_t, chain_rows, num_sm, **buffers
-):
+def build_chain_backward(*, piece_slots, span_budget, heads_out, num_seqs, b_t, chain_rows, num_sm, **buffers):
     """Compile (cached per static config) the head and tail launches of the chain backward over
     the buffers of one plan; ``span_budget`` is the piece rule (NOTE [Length-aware pieces] in
     ``piece_chain``), here only to check ``piece_slots``."""

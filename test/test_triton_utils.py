@@ -123,9 +123,7 @@ def _store_fixed_tree_sum(x, output, M: tl.constexpr, N: tl.constexpr, W: tl.con
     o_n = tl.arange(0, N)[None, :, None]
     o_w = tl.arange(0, W)[None, None, :]
     block = tl.load(x + (o_m * N + o_n) * W + o_w)
-    tl.store(
-        output + tl.arange(0, M)[:, None] * N + tl.arange(0, N)[None, :], fixed_tree_sum(block)
-    )
+    tl.store(output + tl.arange(0, M)[:, None] * N + tl.arange(0, N)[None, :], fixed_tree_sum(block))
 
 
 def _adjacent_pair_sum(x: torch.Tensor) -> torch.Tensor:

@@ -133,9 +133,7 @@ def kda_forward(
     ``kda_backward`` pairs the same plans to read them; otherwise the buffer is left untouched.
     """
     paged = state_indices is not None
-    q, k, v, gate, beta, cu_seqlens = (
-        align_tensor_base(t.detach()) for t in (q, k, v, gate, beta, cu_seqlens)
-    )
+    q, k, v, gate, beta, cu_seqlens = (align_tensor_base(t.detach()) for t in (q, k, v, gate, beta, cu_seqlens))
     if paged:
         if initial_state is None or output_final_state or split:
             raise ValueError("paged KDA needs a state pool and no final state or split schedule")
@@ -143,9 +141,7 @@ def kda_forward(
     else:
         if state_checkpoints is not None:
             raise ValueError("state_checkpoints requires paged state_indices")
-        initial_state = (
-            None if initial_state is None else align_tensor_base(initial_state.detach())
-        )
+        initial_state = None if initial_state is None else align_tensor_base(initial_state.detach())
     tokens, heads_out, dim_k = q.shape
     dim_v = v.shape[-1]
     num_seqs = cu_seqlens.shape[0] - 1
@@ -181,14 +177,10 @@ def kda_forward(
     if entry_states is not None:
         # The guard above leaves ``plan`` this shape's built plan.
         backward = BackwardPlan.build(tokens, num_seqs, heads_out, dim_v, device, True)
-        saved = saved_state_views(
-            entry_states, plan, backward, heads_out, dim_v, dim_k, device, entries=True
-        )
+        saved = saved_state_views(entry_states, plan, backward, heads_out, dim_v, dim_k, device, entries=True)
     if plan.chain:
         piece_slots = plan.chain.slots
-        chain = chain_buffers(
-            num_seqs, piece_slots, heads_out, dim_v, dim_k, device, backward=False, **saved
-        )
+        chain = chain_buffers(num_seqs, piece_slots, heads_out, dim_v, dim_k, device, backward=False, **saved)
         launch = build_chain_forward(
             q=q,
             k=k,
@@ -356,11 +348,7 @@ class BackwardPlan(_BackwardPlan):
             length_aware_tokens=LENGTH_AWARE_MIN_MEAN_TOKENS,
         )
         tiles = num_seqs * heads_out
-        if (
-            with_entries
-            and tokens >= TWO_PIECE_MIN_MEAN_TOKENS * num_seqs
-            and 2 * tiles <= plan.num_sm < 3 * tiles
-        ):
+        if with_entries and tokens >= TWO_PIECE_MIN_MEAN_TOKENS * num_seqs and 2 * tiles <= plan.num_sm < 3 * tiles:
             return cls(PieceTable(2 * num_seqs), plan.num_sm)
         return plan
 
@@ -379,9 +367,7 @@ def saved_state_rows_bound(tokens, num_seqs, heads_out: int, device):
     sequences, without a guard on either (symbolic sizes under ``torch.compile``); see
     ``plan.saved_rows_bound``. Only packs with a per-head budget under two SMs get an empty
     buffer, and with it their own graph."""
-    return saved_rows_bound(
-        tokens, num_seqs, heads_out, device, LENGTH_AWARE_MIN_MEAN_TOKENS, entries=True
-    )
+    return saved_rows_bound(tokens, num_seqs, heads_out, device, LENGTH_AWARE_MIN_MEAN_TOKENS, entries=True)
 
 
 def kda_backward(
@@ -401,9 +387,7 @@ def kda_backward(
     intra_chunk_dtypes: str,
     batch_invariant: bool = False,
     entry_states: torch.Tensor | None = None,
-) -> tuple[
-    torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None
-]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """Recompute checkpoint series and differentiate KDA, with optional state/cotangent.
     ``intra_chunk_dtypes`` is the forward's option, reused by recompute, summaries and
     gradient kernels. ``batch_invariant`` pins the plan as in ``kda_forward``. Pass the
@@ -427,27 +411,21 @@ def kda_backward(
     if batch_invariant:
         plan = BackwardPlan.invariant(device)
     else:
-        plan = BackwardPlan.build(
-            tokens, num_seqs, heads_out, dim_v, device, entry_states is not None
-        )
+        plan = BackwardPlan.build(tokens, num_seqs, heads_out, dim_v, device, entry_states is not None)
     if split:
         plan = replace(plan, chain=None)
     num_pieces = plan.chain.slots if plan.chain else num_seqs
     saved = {}
     if entry_states is not None and plan.chain:
         forward = ForwardPlan.build(tokens, num_seqs, heads_out, dim_v, device)
-        saved = saved_state_views(
-            entry_states, forward, plan, heads_out, dim_v, dim_k, device, entries=True
-        )
+        saved = saved_state_views(entry_states, forward, plan, heads_out, dim_v, dim_k, device, entries=True)
 
     def empty(*shape, dtype=torch.int32):
         return torch.empty(shape, dtype=dtype, device=device)
 
     # Per output head; grouped inputs are summed into their own head count at the end.
     dq, dk, dv = (
-        torch.empty_like(t)
-        if t.shape[1] == heads_out
-        else empty(tokens, heads_out, t.shape[-1], dtype=t.dtype)
+        torch.empty_like(t) if t.shape[1] == heads_out else empty(tokens, heads_out, t.shape[-1], dtype=t.dtype)
         for t in (q, k, v)
     )
     dgate, dbeta = torch.empty_like(gate), torch.empty_like(beta)
@@ -460,9 +438,7 @@ def kda_backward(
             else d_final_state.clone(memory_format=torch.contiguous_format)
         )
     # Chunk c of sequence (or chain piece) b checkpoints at row cu[b] // B_T + b + c.
-    checkpoints = empty(
-        checkpoint_rows(tokens, num_pieces), heads_out, dim_v, dim_k, dtype=q.dtype
-    )
+    checkpoints = empty(checkpoint_rows(tokens, num_pieces), heads_out, dim_v, dim_k, dtype=q.dtype)
     slots = tma_slots(tensors=9, b_t=B_T, keys=heads_out, device=device)
     if plan.chain:
         chain = chain_buffers(
@@ -497,9 +473,7 @@ def kda_backward(
             dstate0=d_initial_state,
             tma_slots=slots,
             b_t=B_T,
-            chain_rows=chain_rows_per_cta(
-                dim_v, dim_k, num_seqs, heads_out, plan.num_sm, chains=2
-            ),
+            chain_rows=chain_rows_per_cta(dim_v, dim_k, num_seqs, heads_out, plan.num_sm, chains=2),
             num_sm=plan.num_sm,
             intra_chunk_dtypes=intra_chunk_dtypes,
             fastmath=fastmath,
@@ -602,9 +576,7 @@ def kda_backward(
             scale,
         )
     dq, dk, dv = (
-        group_sum(grad, heads_out // t.shape[1], out_dtype=t.dtype)
-        if t.shape[1] < heads_out
-        else grad
+        group_sum(grad, heads_out // t.shape[1], out_dtype=t.dtype) if t.shape[1] < heads_out else grad
         for grad, t in ((dq, q), (dk, k), (dv, v))
     )
     return dq, dk, dv, dgate, dbeta, d_initial_state

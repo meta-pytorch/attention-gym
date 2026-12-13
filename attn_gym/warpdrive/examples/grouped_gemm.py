@@ -250,9 +250,7 @@ class GroupedGemm(WarpSpecialized):
         if epi_tile_n not in EPI_TILE_NS:
             raise ValueError(f"epi_tile_n must be one of {EPI_TILE_NS}, got {epi_tile_n}")
         if tile_n % epi_tile_n or not 0 < tile_n <= 256:
-            raise ValueError(
-                f"tile_n must be a multiple of epi_tile_n={epi_tile_n} in (0, 256], got {tile_n}"
-            )
+            raise ValueError(f"tile_n must be a multiple of epi_tile_n={epi_tile_n} in (0, 256], got {tile_n}")
         if not 1 <= c_stages <= MAX_C_STAGES:
             raise ValueError(f"c_stages must be in [1, {MAX_C_STAGES}], got {c_stages}")
         self.tile_n = tile_n
@@ -283,9 +281,7 @@ class GroupedGemm(WarpSpecialized):
         self.tmem_plan = TmemPlan().region("acc", cta_tile[1], acc_stages)
         # Tiles have equal work and decode packs them back to back. A static schedule
         # avoids a scheduler warp and workspace without scattering padding among units.
-        self.work = WorkStream(
-            mapping=GroupedTiles(tile_m=self.mma_tile[0]), schedule=schedule or StaticPersistent()
-        )
+        self.work = WorkStream(mapping=GroupedTiles(tile_m=self.mma_tile[0]), schedule=schedule or StaticPersistent())
         self.trace_protocol = trace
 
     def get_name(self) -> str:
@@ -352,18 +348,14 @@ class GroupedGemm(WarpSpecialized):
         written once.
         """
         if cutlass.const_expr(me.warps != 4):
-            raise ProtocolError(
-                f"epilogue: the TMEM load covers 128 rows with 4 warps, got {me.warps}"
-            )
+            raise ProtocolError(f"epilogue: the TMEM load covers 128 rows with 4 warps, got {me.warps}")
         tidx = me.tmem_row
         warp = me.warp
         rank = self.cluster.coords(self.cluster.rank())[0]  # this CTA's rows of the MMA tile
         thr_mma = params.tiled_mma.get_slice(rank)
         rt = params.c_ragged
         # Any selector slice gives the same fragment shape; items address their own rows.
-        store, _ = partition_subtile_store(
-            self, params, tmem, tidx, thr_mma, rt.view[None, None, 0]
-        )
+        store, _ = partition_subtile_store(self, params, tmem, tidx, thr_mma, rt.view[None, None, 0])
         first = Int32(0)  # the buffer of this tile's first subtile
         while work.valid:
             _, row0, item_rows, nt = work.item
@@ -371,9 +363,7 @@ class GroupedGemm(WarpSpecialized):
             # ragged tile; its box then starts past rank 0's end and clips whole.
             cta_row0 = row0 + CTA_TILE_M * rank
             end = cutlass.min(cta_row0 + CTA_TILE_M, row0 + item_rows)
-            (desc,) = segment_descriptors(
-                (rt,), end, nt, moves_rows=(warp == 0) & (end > cta_row0)
-            )
+            (desc,) = segment_descriptors((rt,), end, nt, moves_rows=(warp == 0) & (end > cta_row0))
             rows = tail_rows(rt, row0, end)
             item = cute.local_tile(rows, self.mma_tile[:2], (0, nt))
             # epi_tile[0] is CTA_TILE_M, so the third mode is the CTA rank within the MMA tile.
@@ -465,9 +455,7 @@ class GroupedGemm(WarpSpecialized):
         tma_b, mB = cute.nvgpu.make_tiled_tma_atom_B(
             tma_op, b_nkg, cute.select(b_layout, mode=[0, 1, 2]), tile, tiled_mma, vmnk
         )
-        c_layout = sm100_utils.make_smem_layout_epi(
-            self.dtype, self.c_layout, self.epi_tile, self.c_stages
-        )
+        c_layout = sm100_utils.make_smem_layout_epi(self.dtype, self.c_layout, self.epi_tile, self.c_stages)
         n_tiles = cute.ceil_div(c.shape[1], tile[1])
         c_ragged = make_ragged_tma(
             cpasync.CopyBulkTensorTileS2GOp(),

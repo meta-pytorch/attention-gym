@@ -48,9 +48,7 @@ def test_flex_attention_aux_lse_matches_natural_logsumexp_cuda():
     out, aux = torch.compile(flex_attention)(
         q, k, v, return_aux=AuxRequest(lse=True), kernel_options={"BACKEND": "TRITON"}
     )
-    expected_lse = torch.logsumexp(
-        (q.float() @ k.float().transpose(-2, -1)) / math.sqrt(64), dim=-1
-    )
+    expected_lse = torch.logsumexp((q.float() @ k.float().transpose(-2, -1)) / math.sqrt(64), dim=-1)
 
     assert out.is_cuda
     torch.testing.assert_close(aux.lse.float(), expected_lse, atol=1e-5, rtol=1e-5)

@@ -112,18 +112,14 @@ class SummaryCost(NamedTuple):
     fill: float  # slowdown of a piece's chunk steps on a full grid
 
 
-def summary_span(
-    tokens: int, num_seqs: int, heads: int, device, *, b_t: int, cost: SummaryCost
-) -> int:
+def summary_span(tokens: int, num_seqs: int, heads: int, device, *, b_t: int, cost: SummaryCost) -> int:
     """Chunks per piece of a split summary, 0 to run every subsequence uncut (see NOTE
     [Summary split cost])."""
     return _summary_span(tokens, num_seqs, heads, _num_sm(device), b_t, cost)
 
 
 @functools.lru_cache(maxsize=256)
-def _summary_span(
-    tokens: int, num_seqs: int, heads: int, num_sm: int, b_t: int, cost: SummaryCost
-) -> int:
+def _summary_span(tokens: int, num_seqs: int, heads: int, num_sm: int, b_t: int, cost: SummaryCost) -> int:
     num_seqs = max(1, num_seqs)
     chunks = -(-tokens // (b_t * num_seqs))
     wave = num_sm // max(1, heads)
@@ -192,9 +188,7 @@ def _chain_pieces(
     return pieces if saved >= cost.overhead_tokens else 0
 
 
-def length_aware_chain(
-    tokens: int, num_seqs: int, heads_out: int, num_sm: int, min_mean_tokens: int | None
-) -> bool:
+def length_aware_chain(tokens: int, num_seqs: int, heads_out: int, num_sm: int, min_mean_tokens: int | None) -> bool:
     """Whether the shape takes the length-aware chain (NOTE [Length-aware chain plan])."""
     num_seqs = max(1, num_seqs)
     return (
@@ -318,9 +312,7 @@ class BackwardPlan:
     ):
         """See ``ForwardPlan.for_shape``; pass the forward's ``length_aware_tokens``."""
         num_sm = _num_sm(device)
-        table = _chain_table(
-            tokens, num_seqs, heads_out, num_sm, b_t, chain_cost, length_aware_tokens, reverse=True
-        )
+        table = _chain_table(tokens, num_seqs, heads_out, num_sm, b_t, chain_cost, length_aware_tokens, reverse=True)
         return cls(table, num_sm)
 
     @classmethod
@@ -425,18 +417,14 @@ def saved_state_views(
         or states.shape[0] < rows
         or states.data_ptr() % 16
     ):
-        raise ValueError(
-            f"entry_states must hold {what}: contiguous fp32 on {device}, >= {rows} rows"
-        )
+        raise ValueError(f"entry_states must hold {what}: contiguous fp32 on {device}, >= {rows} rows")
     if kind == "entries":
         return {"state_x": states}
     view = states.view(states.shape[0], heads_out, dim_v, dim_k)
     return {"state_x": view[:slots], "state_m": view[slots:rows]}
 
 
-def saved_rows_bound(
-    tokens, num_seqs, heads_out: int, device, length_aware_tokens: int | None, *, entries: bool
-):
+def saved_rows_bound(tokens, num_seqs, heads_out: int, device, length_aware_tokens: int | None, *, entries: bool):
     """Rows that hold ``saved_rows`` of every pack of ``tokens`` tokens in ``num_seqs``
     sequences, without reading any plan: both may be symbolic sizes under ``torch.compile``,
     and nothing here guards on them.
@@ -461,9 +449,7 @@ def saved_rows_bound(
     budget = num_sm // heads_out
     if length_aware_tokens is None or budget < 2:
         return rows
-    long_enough = (
-        torch.sym_min(1, tokens // (num_seqs * length_aware_tokens)) if length_aware_tokens else 1
-    )
+    long_enough = torch.sym_min(1, tokens // (num_seqs * length_aware_tokens)) if length_aware_tokens else 1
     length_aware = 2 * (1 - backward_chains) * torch.sym_max(1, (num_seqs + budget) * long_enough)
     return torch.sym_max(rows, length_aware)
 

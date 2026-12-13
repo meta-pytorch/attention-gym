@@ -143,9 +143,7 @@ def test_pickled_kernel_keeps_its_key():
 def test_kernel_is_fixed_once_constructed():
     """Every attribute, setting and work-stream field is fixed once construction returns, so
     the constructor call stays the compile key; with_settings builds a changed kernel."""
-    op = PersistentGemm(
-        schedule=AtomicPersistent(stages=3), cluster=CtaPair(), trace_protocol=True
-    )
+    op = PersistentGemm(schedule=AtomicPersistent(stages=3), cluster=CtaPair(), trace_protocol=True)
     for name, value in (
         ("cluster", SingleCta()),
         ("work", PersistentGemm().work),
@@ -177,9 +175,7 @@ def test_runtime_key_tells_constructor_calls_classes_and_settings_apart():
     assert len({fast_key(k) for k in (op, Gemm(ab_stages=4), ReorderedGemm(), strict)}) == 4
 
 
-def test_cached_launch_of_a_fresh_kernel_restores_without_collecting(
-    requires_blackwell, monkeypatch
-):
+def test_cached_launch_of_a_fresh_kernel_restores_without_collecting(requires_blackwell, monkeypatch):
     """A fresh instance served from the in-process cache takes the build's trace record without
     collecting its roles (the launch costs a dict lookup, not a role walk); describe() collects
     on demand and matches the traced instance."""
@@ -206,9 +202,7 @@ def test_reused_kernel_is_served_from_its_memo(requires_blackwell, monkeypatch):
 
     keys = []
     runtime_key = WarpSpecialized.__cute_runtime_key__
-    monkeypatch.setattr(
-        Gemm, "__cute_runtime_key__", lambda op: keys.append(op) or runtime_key(op)
-    )
+    monkeypatch.setattr(Gemm, "__cute_runtime_key__", lambda op: keys.append(op) or runtime_key(op))
     op = Gemm()
     fn = compile_gemm(op)
     assert len(keys) == 1
@@ -316,9 +310,7 @@ def compile_fill(op):
 """
 
 
-def test_editing_the_kernel_module_recompiles(
-    requires_blackwell, isolated_cache, tmp_path_factory
-):
+def test_editing_the_kernel_module_recompiles(requires_blackwell, isolated_cache, tmp_path_factory):
     """A warm process loads the kernel from disk; editing its module compiles a new entry, and
     restoring the source finds the old one again."""
     directory = tmp_path_factory.mktemp("kernels")

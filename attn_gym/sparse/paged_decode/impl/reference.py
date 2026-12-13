@@ -43,9 +43,7 @@ def paged_sparse_decode(
     shared_window = window_kv is None
     window_source = kv if shared_window else window_kv
     out = query.new_zeros(num_tokens, num_heads, kv.value_cache.shape[-1])
-    lse = torch.full(
-        (num_tokens, num_heads), float("-inf"), dtype=torch.float32, device=query.device
-    )
+    lse = torch.full((num_tokens, num_heads), float("-inf"), dtype=torch.float32, device=query.device)
     sink = None if attention_sink is None else attention_sink.to(compute_dtype)
     sparse_capacity = kv.block_table.shape[1] * kv.key_cache.shape[1]
     window_capacity = window_source.block_table.shape[1] * window_source.key_cache.shape[1]

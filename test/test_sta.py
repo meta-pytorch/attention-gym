@@ -12,18 +12,14 @@ from attn_gym.masks import generate_sta_mask_mod_2d, generate_sta_mask_mod_3d
     "generate,canvas,kernel,tile,text_length",
     [
         pytest.param(generate_sta_mask_mod_2d, (8, 15), (4, 9), (2, 3), 0, id="image"),
-        pytest.param(
-            generate_sta_mask_mod_3d, (6, 4, 10), (2, 3, 4), (2, 1, 2), 3, id="video-text"
-        ),
+        pytest.param(generate_sta_mask_mod_3d, (6, 4, 10), (2, 3, 4), (2, 1, 2), 3, id="video-text"),
     ],
 )
 def test_sta_windows_in_tile_major_order(generate, canvas, kernel, tile, text_length):
     vision_length = math.prod(canvas)
     length = vision_length + text_length
     # Include padding on the KV axis so text attention cannot leak past the prompt.
-    actual = create_mask(
-        generate(canvas, kernel, tile, text_length), 1, 1, length, length + 1, device="cpu"
-    )
+    actual = create_mask(generate(canvas, kernel, tile, text_length), 1, 1, length, length + 1, device="cpu")
 
     grid = tuple(size // step for size, step in zip(canvas, tile))
     window = tuple(size // step for size, step in zip(kernel, tile))

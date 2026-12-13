@@ -44,9 +44,7 @@ def main(
 ) -> None:
     if dtype not in DTYPES:
         raise typer.BadParameter("Choose " + ", ".join(DTYPES), param_hint="--dtype")
-    if backend and (
-        impl is Impl.REFERENCE or any(name not in ("triton", "cute") for name in backend)
-    ):
+    if backend and (impl is Impl.REFERENCE or any(name not in ("triton", "cute") for name in backend)):
         raise typer.BadParameter("Use triton or cute with --impl fused", param_hint="--backend")
     if not torch.cuda.is_available():
         raise RuntimeError("This benchmark requires a CUDA GPU.")
@@ -71,17 +69,13 @@ def main(
         query = randn(batch, heads, sequence_length, head_dim)
         local_kv = randn(batch, kv_heads, sequence_length, head_dim)
         sparse_kv = randn(batch, kv_heads, sparse_seq_len, head_dim)
-        scores = torch.randn(
-            batch, sequence_length, sparse_seq_len, device="cuda", generator=generator
-        )
+        scores = torch.randn(batch, sequence_length, sparse_seq_len, device="cuda", generator=generator)
         kv_indices = scores.topk(min(topk, sparse_seq_len), dim=-1).indices
         return query, local_kv, sparse_kv, kv_indices
 
     # Estimated QK/PV FLOPs, ignoring softmax and the shorter initial causal windows.
     # Assumes every selected index is valid and no document boundaries shorten the window.
-    fwd_flops = (
-        batch * heads * sequence_length * (topk + min(window, sequence_length)) * head_dim * 4
-    )
+    fwd_flops = batch * heads * sequence_length * (topk + min(window, sequence_length)) * head_dim * 4
     for name in backend or [None]:
         label = f"fused/{name or 'auto'}" if impl is Impl.FUSED else "reference"
         attention = partial(

@@ -49,9 +49,7 @@ def test_block_diffusion_structure():
         torch.block_diag(*[torch.ones(block_size, block_size, dtype=torch.bool)] * 2),
     )
     assert noised[block_size, seq_len : seq_len + block_size].all()
-    assert not noised[block_size - 1, seq_len:].any(), (
-        "first-block noised tokens have no clean context"
-    )
+    assert not noised[block_size - 1, seq_len:].any(), "first-block noised tokens have no clean context"
     assert clean[block_size, seq_len : seq_len + block_size + 1].all()
     assert not clean[block_size - 1, seq_len + block_size :].any()
 
@@ -68,7 +66,5 @@ def test_block_diffusion_flex_matches_sdpa():
     torch.manual_seed(0)
     q, k, v = (torch.randn(1, 4, 2 * seq_len, 64, device=device) for _ in range(3))
     out = torch.compile(flex_attention)(q, k, v, block_mask=block_mask)
-    ref = F.scaled_dot_product_attention(
-        q, k, v, attn_mask=reference_mask(seq_len, block_size, device)
-    )
+    ref = F.scaled_dot_product_attention(q, k, v, attn_mask=reference_mask(seq_len, block_size, device))
     torch.testing.assert_close(out, ref, rtol=2e-3, atol=2e-3)

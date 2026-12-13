@@ -27,9 +27,7 @@ _WARPDRIVE = {"backend": "warpdrive"}
 
 @pytest.mark.parametrize("pool_dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("io_dtype", [torch.bfloat16, torch.float16])
-def test_warpdrive_paged_matches_gather_scatter(
-    pool_dtype: torch.dtype, io_dtype: torch.dtype
-) -> None:
+def test_warpdrive_paged_matches_gather_scatter(pool_dtype: torch.dtype, io_dtype: torch.dtype) -> None:
     """Resumed, fresh, empty, and null routes match ordinary warpdrive execution bitwise."""
     q, k, value, gate, beta = make_kda_test_inputs(
         256,
@@ -94,9 +92,7 @@ def test_warpdrive_paged_dense_batch_resumes_every_slot(pool_dtype: torch.dtype)
     state_indices = torch.tensor([3, 1, 2], device="cuda", dtype=torch.int32)
     pool = torch.randn(4, 2, 128, 128, device="cuda", dtype=pool_dtype)
     expected_pool = pool.clone()
-    packed = tuple(
-        tensor.reshape(1, -1, *tensor.shape[2:]) for tensor in (q, k, value, gate, beta)
-    )
+    packed = tuple(tensor.reshape(1, -1, *tensor.shape[2:]) for tensor in (q, k, value, gate, beta))
     cu_seqlens = torch.arange(4, device="cuda", dtype=torch.int32) * 64
     expected_output, final_state = chunk_kda(
         *packed,
@@ -109,9 +105,7 @@ def test_warpdrive_paged_dense_batch_resumes_every_slot(pool_dtype: torch.dtype)
     expected_pool[state_indices.long()] = final_state.to(pool_dtype)
 
     with torch.no_grad():
-        output = paged_chunk_kda(
-            q, k, value, gate, beta, pool, state_indices, kernel_options=_WARPDRIVE
-        )
+        output = paged_chunk_kda(q, k, value, gate, beta, pool, state_indices, kernel_options=_WARPDRIVE)
 
     torch.testing.assert_close(output, expected_output.view_as(output), rtol=0, atol=0)
     torch.testing.assert_close(pool, expected_pool, rtol=0, atol=0)
@@ -179,18 +173,14 @@ def test_warpdrive_paged_fullgraph_and_cuda_graph_replay(pool_dtype: torch.dtype
             kernel_options=_WARPDRIVE,
         )
         graph_pool = seed_pool.clone()
-        actual = compiled(
-            q, k, value, gate, beta, graph_pool, state_indices, has_initial_state, cu_seqlens
-        )
+        actual = compiled(q, k, value, gate, beta, graph_pool, state_indices, has_initial_state, cu_seqlens)
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
         torch.testing.assert_close(graph_pool, eager_pool, rtol=0, atol=0)
 
         graph_pool.copy_(seed_pool)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            captured = compiled(
-                q, k, value, gate, beta, graph_pool, state_indices, has_initial_state, cu_seqlens
-            )
+            captured = compiled(q, k, value, gate, beta, graph_pool, state_indices, has_initial_state, cu_seqlens)
         graph_pool.copy_(seed_pool)
         graph.replay()
         torch.cuda.synchronize()
@@ -254,9 +244,7 @@ def test_warpdrive_paged_negative_and_zero_routes_never_touch_the_pool(
     pool = torch.randn(6, 2, 128, 128, device="cuda", dtype=pool_dtype) * 0.1
     pool[0] = torch.nan
     pool[5] = torch.nan
-    expected_output, expected_pool = _dense_reference(
-        q, k, value, gate, beta, cu_seqlens, pool, routes, fresh
-    )
+    expected_output, expected_pool = _dense_reference(q, k, value, gate, beta, cu_seqlens, pool, routes, fresh)
     has_initial_state = torch.tensor([not f for f in fresh], device="cuda")
     state_indices = torch.tensor(routes, device="cuda", dtype=torch.int32)
 
@@ -292,9 +280,7 @@ def test_warpdrive_paged_empty_routes_past_compaction_capacity(pool_dtype: torch
     cu_seqlens = cumulative_sequence_offsets(lengths)
     pool = torch.randn(5, 1, 128, 128, device="cuda", dtype=pool_dtype)
     pool[0] = torch.nan
-    expected_output, expected_pool = _dense_reference(
-        q, k, value, gate, beta, cu_seqlens, pool, routes, fresh
-    )
+    expected_output, expected_pool = _dense_reference(q, k, value, gate, beta, cu_seqlens, pool, routes, fresh)
     assert expected_pool[4].abs().sum() == 0 and expected_pool[3].equal(pool[3])
 
     with torch.no_grad():

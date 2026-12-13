@@ -30,9 +30,7 @@ def _forward_and_backward(shape, kernel_options) -> list[torch.Tensor]:
         randn(1, kv_heads, tokens, head_dim).requires_grad_(),
         randn(1, kv_heads, tokens // ratio, head_dim).requires_grad_(),
     ]
-    indices = torch.randint(
-        0, tokens // ratio, (1, tokens, topk), device="cuda", generator=generator
-    )
+    indices = torch.randint(0, tokens // ratio, (1, tokens, topk), device="cuda", generator=generator)
     visible = (torch.arange(tokens, device="cuda") // ratio)[None, :, None]
     indices = torch.where(indices < visible, indices, -1).int()
     output, aux = gather_attn(
@@ -48,9 +46,7 @@ def _forward_and_backward(shape, kernel_options) -> list[torch.Tensor]:
 
 
 @pytest.mark.parametrize("shape", SCHEDULES.values(), ids=SCHEDULES)
-def test_autotune_false_and_deterministic_mode_launch_the_same_pinned_forward(
-    shape, no_benchmarking, request
-):
+def test_autotune_false_and_deterministic_mode_launch_the_same_pinned_forward(shape, no_benchmarking, request):
     """Both modes skip benchmarking in forward and backward; forward output and LSE match bits."""
     output, lse, *_ = _forward_and_backward(shape, {"backend": "triton", "autotune": False})
     request.getfixturevalue("deterministic_algorithms")

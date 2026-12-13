@@ -328,9 +328,7 @@ def test_grid_scheduler_sequence_workers_use_sequence_capacity():
     metadata = RaggedChunkMetadata(cu_seqlens, None, capacity=1, chunk_size=64)
     scheduler = GridScheduler(metadata, ctas_per_sm=1)
 
-    assert scheduler.resolve_sequences(ScheduleRequest.PERSISTENT, 6, "cuda") == min(
-        512 * 6, sm_count
-    )
+    assert scheduler.resolve_sequences(ScheduleRequest.PERSISTENT, 6, "cuda") == min(512 * 6, sm_count)
 
 
 def test_persistent_task_count_promotes_before_multiplication():
@@ -387,9 +385,7 @@ def test_grid_scheduler_resolves_flat_plan_contract(
             scheduler.resolve_flat(schedule_request, 1, "cuda", eligible=eligible)
         return
 
-    assert (
-        scheduler.resolve_flat(schedule_request, 1, "cuda", eligible=eligible) == expected_workers
-    )
+    assert scheduler.resolve_flat(schedule_request, 1, "cuda", eligible=eligible) == expected_workers
 
 
 def test_grid_scheduler_rejects_legacy_boolean_requests():

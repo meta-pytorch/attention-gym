@@ -88,9 +88,7 @@ def random_layer(fmt: str, experts=16, hidden=256, width=128, seed=0):
     w13 = ref.deinterleave_gate_up(ref.dequantize_experts(*tensors[0], global_scale=False))
     w2 = ref.dequantize_experts(*tensors[1], global_scale=False)
     fields = dict.fromkeys(ref.LayerWeights.__dataclass_fields__, None)
-    w = ref.LayerWeights(
-        **fields | {"w13": w13, "w2": w2, "w13_quant": numerics[0], "w2_quant": numerics[1]}
-    )
+    w = ref.LayerWeights(**fields | {"w13": w13, "w2": w2, "w13_quant": numerics[0], "w2_quant": numerics[1]})
     return w, tensors
 
 
@@ -131,9 +129,7 @@ def test_declared_experts_match_fp64_formulation(fmt):
     config = ref.InklingConfig(hidden_size=256, num_experts=16, experts_per_token=4)
     gen = torch.Generator(device="cuda").manual_seed(1)
     x = (torch.randn(24, 256, device="cuda", generator=gen) * 3).bfloat16()
-    experts = torch.stack(
-        [torch.randperm(16, device="cuda", generator=gen)[:4] for _ in range(24)]
-    )
+    experts = torch.stack([torch.randperm(16, device="cuda", generator=gen)[:4] for _ in range(24)])
     weights = torch.rand(24, 4, device="cuda", generator=gen) * 2
     out = ref.experts_out(config, w, x, experts, weights).double()
     expected = fp64_experts_out(config, w, x, experts, weights)

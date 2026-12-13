@@ -51,9 +51,7 @@ def require_backend(backend: str | None = None) -> str:
     ],
 )
 @pytest.mark.parametrize("deterministic", [False, True])
-def test_backend_dispatch_uses_input_device(
-    monkeypatch, capability, backend, expected, deterministic
-):
+def test_backend_dispatch_uses_input_device(monkeypatch, capability, backend, expected, deterministic):
     """Dispatch once on the input device and propagate launch errors without retrying.
 
     CuTe receives the run-time deterministic-algorithms setting; Triton is always
@@ -177,9 +175,7 @@ def test_auto_fullgraph_uses_device_backend():
         q = torch.randn(batch, tokens, 2, 16, device="cuda", dtype=torch.bfloat16)
         k = torch.randn(batch, tokens, 16, device="cuda", dtype=torch.bfloat16)
         weights = torch.randn(batch, tokens, 2, device="cuda", dtype=torch.bfloat16)
-        expected = lightning_indexer(
-            q, k, weights, 4, causal=True, kernel_options={"backend": expected_backend}
-        )
+        expected = lightning_indexer(q, k, weights, 4, causal=True, kernel_options={"backend": expected_backend})
         actual = compiled(q, k, weights, 4, causal=True)
         assert_indexer_selection(expected, q, k, weights, 4, True)
         assert_indexer_selection(actual, q, k, weights, 4, True)
@@ -255,9 +251,7 @@ def test_compressed_candidates(backend, tokens, heads, dim, topk, compress_ratio
     dropped when T is not a multiple of the ratio, and any topk <= S is accepted.
     """
     require_backend(backend)
-    inputs = make_indexer_test_inputs(
-        tokens, heads, dim, torch.bfloat16, compress_ratio=compress_ratio
-    )
+    inputs = make_indexer_test_inputs(tokens, heads, dim, torch.bfloat16, compress_ratio=compress_ratio)
     actual = lightning_indexer(
         *inputs,
         topk,

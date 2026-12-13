@@ -88,9 +88,7 @@ def affine_summary_rev_kernel(
         head = head.to(tl.int64)
         column_tile = column_tile.to(tl.int64)
         work_index = work_index.to(tl.int64)
-    start, stop, chunk_begin, chunk_end = load_work_item(
-        work, work_index, BT, WHOLE_RANGES, USE_INT64_OFFSETS
-    )
+    start, stop, chunk_begin, chunk_end = load_work_item(work, work_index, BT, WHOLE_RANGES, USE_INT64_OFFSETS)
 
     key = tl.arange(0, K)
     row = tl.arange(0, BT)

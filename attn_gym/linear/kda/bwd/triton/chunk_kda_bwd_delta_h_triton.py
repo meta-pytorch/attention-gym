@@ -295,9 +295,7 @@ def chunk_kda_bwd_delta_h_triton(
         raise ValueError(f"aqk must have shape {(1, tokens, heads, _CHUNK_SIZE)}")
     if gk.shape != expected_key_shape:
         raise ValueError(f"gk must have shape {expected_key_shape}")
-    if qg.dtype not in _SUPPORTED_DTYPES or any(
-        tensor.dtype != qg.dtype for tensor in (kg, w, d_output, aqk)
-    ):
+    if qg.dtype not in _SUPPORTED_DTYPES or any(tensor.dtype != qg.dtype for tensor in (kg, w, d_output, aqk)):
         raise TypeError("qg, kg, w, d_output, and aqk must share dtype float16 or bfloat16")
     if gk.dtype != torch.float32:
         raise TypeError("gk must use float32")
@@ -340,9 +338,7 @@ def chunk_kda_bwd_delta_h_triton(
     )
     dv = torch.empty(d_output.shape, dtype=d_output.dtype, device=d_output.device)
     d_initial_state = (
-        torch.empty(state_shape, dtype=torch.float32, device=qg.device)
-        if initial_state is not None
-        else None
+        torch.empty(state_shape, dtype=torch.float32, device=qg.device) if initial_state is not None else None
     )
     if isinstance(qg, FakeTensor):
         return dh, d_initial_state, dv

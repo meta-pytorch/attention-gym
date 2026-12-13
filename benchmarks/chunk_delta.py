@@ -59,19 +59,14 @@ CASES = (
     # 8 sequences x 16 heads exceed half the SMs: the length-aware chain's regime (NOTE
     # [Length-aware chain plan] in attn_gym/linear/_delta_rule/warpdrive/drivers/plan.py).
     # A/B with --length-aware-tokens 0 and off.
-    *(
-        Case(f"packed_8x{length}_h16", (length,) * 8, 16, 16, None, None)
-        for length in (1024, 3072, 4096, 8192)
-    ),
+    *(Case(f"packed_8x{length}_h16", (length,) * 8, 16, 16, None, None) for length in (1024, 3072, 4096, 8192)),
     Case("packed_skewed_h16", (16384, 8192, 4096, 2048, 1024, 512, 256, 256), 16, 16, None, None),
     Case("packed_30k_plus7_h16", (30000, 300, 500, 400, 256, 600, 300, 412), 16, 16, None, None),
 )
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="Benchmark the public fused GDN and KDA chunk training paths."
-    )
+    parser = argparse.ArgumentParser(description="Benchmark the public fused GDN and KDA chunk training paths.")
     parser.add_argument(
         "--op",
         action="append",
@@ -98,10 +93,7 @@ def parse_args() -> argparse.Namespace:
         dest="head_dims",
         type=int,
         choices=HEAD_DIMS,
-        help=(
-            "head dimension to benchmark; may be repeated and defaults to 64 and 128 for GDN "
-            "and 128 for KDA"
-        ),
+        help=("head dimension to benchmark; may be repeated and defaults to 64 and 128 for GDN and 128 for KDA"),
     )
     parser.add_argument(
         "--length-aware-tokens",
@@ -156,9 +148,7 @@ def make_inputs(
     offsets = [0]
     for length in case.lengths:
         offsets.append(offsets[-1] + length)
-    cu_seqlens = (
-        None if len(case.lengths) == 1 else torch.tensor(offsets, dtype=torch.int32, device="cuda")
-    )
+    cu_seqlens = None if len(case.lengths) == 1 else torch.tensor(offsets, dtype=torch.int32, device="cuda")
     return (q, k, value, gate, beta), cu_seqlens
 
 
@@ -258,8 +248,7 @@ def confirm_kernel_route(function: Callable[[], object], operation: Operation) -
         function()
     if not result["found"]:
         raise RuntimeError(
-            f"{operation} did not execute a kernel containing {pattern!r}; "
-            f"observed {result['kernel_names']}"
+            f"{operation} did not execute a kernel containing {pattern!r}; observed {result['kernel_names']}"
         )
     return list(result["kernel_names"])
 
@@ -284,10 +273,7 @@ def benchmark_case(
 
     route = confirm_kernel_route(callables["forward"], operation)
     peak_bytes = measure_incremental_peak_bytes(callables["train_step"], warmups)
-    phases = {
-        phase: benchmark_phase(function, rounds, iterations, warmups)
-        for phase, function in callables.items()
-    }
+    phases = {phase: benchmark_phase(function, rounds, iterations, warmups) for phase, function in callables.items()}
     budget_us = case.budget_for(operation, head_dim)
     train_us = phases["train_step"]["median_of_round_medians_us"]
     return {
@@ -299,9 +285,7 @@ def benchmark_case(
         "kernel_names": route,
         "budget_us": budget_us,
         "budget_enforced": enforce_budgets and budget_us is not None,
-        "budget_passed": (
-            None if not enforce_budgets or budget_us is None else train_us <= budget_us
-        ),
+        "budget_passed": (None if not enforce_budgets or budget_us is None else train_us <= budget_us),
     }
 
 

@@ -36,9 +36,7 @@ def make_view(shape: tuple[int, ...], dtype: torch.dtype, layout: str) -> torch.
         result = storage[:, :, 1]
     elif layout in ("strided", "strided3"):
         step = 2 if layout == "strided" else 3
-        storage = torch.full(
-            (*shape[:-1], shape[-1] * step), torch.nan, device="cuda", dtype=dtype
-        )
+        storage = torch.full((*shape[:-1], shape[-1] * step), torch.nan, device="cuda", dtype=dtype)
         result = storage[..., ::step]
     elif layout == "transposed":
         # Head pitch includes T, and B/T cannot be flattened in physical order.
@@ -46,9 +44,7 @@ def make_view(shape: tuple[int, ...], dtype: torch.dtype, layout: str) -> torch.
         storage = torch.empty(tuple(shape[i] for i in order), device="cuda", dtype=dtype)
         result = storage.permute(order)
     elif layout == "misaligned":
-        storage = torch.full(
-            (torch.Size(shape).numel() + 1,), torch.nan, device="cuda", dtype=dtype
-        )
+        storage = torch.full((torch.Size(shape).numel() + 1,), torch.nan, device="cuda", dtype=dtype)
         result = storage[1:].view(shape)
     else:
         result = torch.empty(shape, device="cuda", dtype=dtype)
@@ -109,22 +105,16 @@ def check_numerics(
         tolerances = [(2e-5, 2e-6) if inputs[0].dtype == torch.float32 else (2e-2, 2e-3)] * 2
     else:
         tolerances = [(2e-6, 2e-6), (1e-2, 8e-3), (3e-4, 3e-4), (3e-4, 3e-4)]
-    for name, actual, high, low, (rtol, atol) in zip(
-        names, (output, *grads), golden, eager, tolerances, strict=True
-    ):
+    for name, actual, high, low, (rtol, atol) in zip(names, (output, *grads), golden, eager, tolerances, strict=True):
         torch.testing.assert_close(actual.float(), low.float(), rtol=rtol, atol=atol)
-        assert_matches_low_precision_reference(
-            actual, high, low.to(actual.dtype), name, source_dtype=inputs[0].dtype
-        )
+        assert_matches_low_precision_reference(actual, high, low.to(actual.dtype), name, source_dtype=inputs[0].dtype)
         parameter = name in ("d_A_log", "d_dt_bias")
         # Parameter gradients reduce B*T rows; use the existing softplus RMS policy.
         max_eps = 4 * math.sqrt(cotangent.shape[0] * cotangent.shape[1]) if parameter else 4
         assert_relative_rms_within(actual, high, name, max_eps=max_eps, source_dtype=actual.dtype)
 
 
-def make_inputs(
-    kind: str, batch: int, tokens: int, dtype: torch.dtype, layout: str
-) -> tuple[torch.Tensor, ...]:
+def make_inputs(kind: str, batch: int, tokens: int, dtype: torch.dtype, layout: str) -> tuple[torch.Tensor, ...]:
     shape = (batch, tokens, 8, 128) if kind == "l2norm" else (batch, tokens, 32)
     raw = make_view(shape, dtype, layout).requires_grad_()
     if kind == "l2norm":
@@ -239,9 +229,7 @@ def test_packed_l2norm_reuses_backend_cache(layout):
 @pytest.mark.parametrize("kind", ["l2norm", "softplus"])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 def test_pointwise_fullgraph_dynamic(kind, dtype, fresh_compile_cache):
-    compiled = torch.compile(
-        lambda *inputs: run_operation(kind, inputs), fullgraph=True, dynamic=True
-    )
+    compiled = torch.compile(lambda *inputs: run_operation(kind, inputs), fullgraph=True, dynamic=True)
     for batch, tokens in ((2, 65), (3, 97)):
         inputs = make_inputs(kind, batch, tokens, dtype, "compact")
         output = compiled(*inputs)
@@ -253,14 +241,8 @@ def test_pointwise_fullgraph_dynamic(kind, dtype, fresh_compile_cache):
 @pytest.mark.parametrize("kind", ["l2norm", "softplus"])
 def test_pointwise_graph_replay_changed_values(kind):
     inputs = make_inputs(kind, 1, 97, torch.bfloat16, "strided")
-    metadata = (
-        torch.tensor([0, 0, 35, 65], device="cuda", dtype=torch.int32)
-        if kind == "l2norm"
-        else None
-    )
-    cotangent = torch.randn_like(
-        inputs[0], dtype=inputs[0].dtype if kind == "l2norm" else torch.float32
-    )
+    metadata = torch.tensor([0, 0, 35, 65], device="cuda", dtype=torch.int32) if kind == "l2norm" else None
+    cotangent = torch.randn_like(inputs[0], dtype=inputs[0].dtype if kind == "l2norm" else torch.float32)
     for _ in range(3):
         output = run_operation(kind, inputs, metadata)
         torch.autograd.grad(output, inputs, cotangent)
@@ -280,13 +262,9 @@ def test_pointwise_graph_replay_changed_values(kind):
                 value.uniform_(-1, 1)
             cotangent.normal_()
             if metadata is not None:
-                metadata.copy_(
-                    torch.tensor([0, 0, active // 2, active], device="cuda", dtype=torch.int32)
-                )
+                metadata.copy_(torch.tensor([0, 0, active // 2, active], device="cuda", dtype=torch.int32))
                 inputs[0][:, active:] = torch.nan
                 cotangent[:, active:] = torch.nan
         graph.replay()
         torch.cuda.synchronize()
-        check_numerics(
-            kind, inputs, output, grads, cotangent, active if metadata is not None else None
-        )
+        check_numerics(kind, inputs, output, grads, cotangent, active if metadata is not None else None)

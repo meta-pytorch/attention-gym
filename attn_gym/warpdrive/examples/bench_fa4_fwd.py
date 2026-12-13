@@ -57,12 +57,7 @@ def run_shape(b: int, h: int, s: int, variants: list[str], samples: int, profile
         error_lse = (lse - ref_lse).abs().max().item()
         # Same BF16 P/output-rounding allowance used by the example's tests.
         tolerance = 2**-7 * ref.float().abs().max().item() + 4e-3
-        if (
-            not torch.isfinite(out).all()
-            or not torch.isfinite(lse).all()
-            or error_o > tolerance
-            or error_lse > 1e-3
-        ):
+        if not torch.isfinite(out).all() or not torch.isfinite(lse).all() or error_o > tolerance or error_lse > 1e-3:
             raise AssertionError((label, error_o, error_lse, tolerance))
         print(label, op.get_name(), "max errors O/LSE", error_o, error_lse, flush=True)
         calls[label] = call
@@ -110,9 +105,7 @@ def main() -> None:
         default=["baseline", "rowmax", "static", "fa4"],
     )
     parser.add_argument("--samples", type=int, default=15)
-    parser.add_argument(
-        "--profile", action="store_true", help="one warm launch per variant for NCU"
-    )
+    parser.add_argument("--profile", action="store_true", help="one warm launch per variant for NCU")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     if args.samples < 1 or len(args.variants) != len(set(args.variants)):

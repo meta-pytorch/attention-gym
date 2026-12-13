@@ -15,9 +15,7 @@ DEVICES = [
 ]
 
 
-@pytest.mark.parametrize(
-    "separate_full_blocks", [True, False], ids=["full-blocks", "partial-only"]
-)
+@pytest.mark.parametrize("separate_full_blocks", [True, False], ids=["full-blocks", "partial-only"])
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize(
     "batch,heads,q_len,kv_len,block_size",
@@ -47,9 +45,7 @@ def test_causal_block_mask_matches_create_block_mask(
         block_size=block_size,
         separate_full_blocks=separate_full_blocks,
     )
-    expected = create_block_mask(
-        causal_mask, batch, heads, q_len, kv_len, device=device, BLOCK_SIZE=block_size
-    )
+    expected = create_block_mask(causal_mask, batch, heads, q_len, kv_len, device=device, BLOCK_SIZE=block_size)
     assert actual.shape == (batch, heads, q_len, kv_len)
     assert torch.equal(actual.to_dense(), expected.to_dense())
     assert actual.sparsity() == expected.sparsity()
@@ -68,9 +64,7 @@ def test_causal_block_mask_matches_create_block_mask(
         (actual.kv_num_blocks, actual.kv_indices, active & ~full),
     ):
         used = torch.arange(indices.size(-1), device=device) < counts[..., None]
-        members = torch.zeros_like(indices).scatter_add_(
-            -1, indices.long(), used.to(indices.dtype)
-        )
+        members = torch.zeros_like(indices).scatter_add_(-1, indices.long(), used.to(indices.dtype))
         torch.testing.assert_close(members, wanted.to(indices.dtype).expand_as(members))
 
 
@@ -89,15 +83,10 @@ def test_causal_block_mask_with_flex_attention(q_len, kv_len, block_size):
     """The fast mask gives flex_attention the same outputs and gradients as create_block_mask."""
     B, H, HEAD_DIM = 2, 4, 64
     inputs = [
-        torch.randn(B, H, length, HEAD_DIM, device="cuda", requires_grad=True)
-        for length in (q_len, kv_len, kv_len)
+        torch.randn(B, H, length, HEAD_DIM, device="cuda", requires_grad=True) for length in (q_len, kv_len, kv_len)
     ]
-    block_mask_fast = create_causal_block_mask_fast(
-        B, H, q_len, kv_len, "cuda", block_size=block_size
-    )
-    block_mask_standard = create_block_mask(
-        causal_mask, B, H, q_len, kv_len, device="cuda", BLOCK_SIZE=block_size
-    )
+    block_mask_fast = create_causal_block_mask_fast(B, H, q_len, kv_len, "cuda", block_size=block_size)
+    block_mask_standard = create_block_mask(causal_mask, B, H, q_len, kv_len, device="cuda", BLOCK_SIZE=block_size)
 
     compiled_attention = torch.compile(flex_attention)
     out_fast = compiled_attention(*inputs, block_mask=block_mask_fast)

@@ -63,15 +63,9 @@ def test_batch_invariance(share_kv, num_topk_blocks):
         )
 
 
-def _assert_matches_oracle(
-    inputs, *, sliding_window_size, cu_seqlens=None, cu_seqlens_k=None, split_dims=None
-):
+def _assert_matches_oracle(inputs, *, sliding_window_size, cu_seqlens=None, cu_seqlens_k=None, split_dims=None):
     """Compare reference outputs, LSE, and every input gradient against the FP64 oracle."""
-    leaves = {
-        name: tensor
-        for name, tensor in inputs.items()
-        if tensor is not None and tensor.is_floating_point()
-    }
+    leaves = {name: tensor for name, tensor in inputs.items() if tensor is not None and tensor.is_floating_point()}
     for tensor in leaves.values():
         tensor.requires_grad_()
     args = inputs.copy()
@@ -150,9 +144,7 @@ def test_qsa_block_selection_matches_oracle(split_dims):
             visible = local + 1
             complete = visible // block_size
             chosen = torch.randperm(complete, generator=generator)[:budget_blocks].tolist()
-            selected = [
-                block * block_size + offset for block in chosen for offset in range(block_size)
-            ]
+            selected = [block * block_size + offset for block in chosen for offset in range(block_size)]
             selected += list(range(complete * block_size, visible))
             kv_indices[0, position, : len(selected)] = torch.tensor(selected)
             position += 1

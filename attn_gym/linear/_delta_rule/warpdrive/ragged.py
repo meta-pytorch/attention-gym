@@ -24,6 +24,5 @@ def make_ragged_tmas(op, tensors, box, slots, keys, first_index=0):
     """``RaggedTma``s of packed token/head/channel tensors, ragged tensors ``first_index``,
     ``first_index + 1``, ... of the slot buffer ``slots``."""
     return tuple(
-        make_ragged_tma(op, token_major(t), box, slots, keys, index=i)
-        for i, t in enumerate(tensors, first_index)
+        make_ragged_tma(op, token_major(t), box, slots, keys, index=i) for i, t in enumerate(tensors, first_index)
     )

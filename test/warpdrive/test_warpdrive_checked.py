@@ -39,9 +39,7 @@ def _script(*args: str, **env: str) -> subprocess.CompletedProcess:
     """``checked_kernels.py`` in its own process."""
     environ = {k: v for k, v in os.environ.items() if "COREDUMP" not in k} | env
     command = [sys.executable, str(SCRIPT), *args]
-    return subprocess.run(
-        command, capture_output=True, text=True, timeout=600, env=environ, check=False
-    )
+    return subprocess.run(command, capture_output=True, text=True, timeout=600, env=environ, check=False)
 
 
 def _launch(mistake: str, checked: bool) -> subprocess.CompletedProcess:
@@ -75,9 +73,7 @@ def test_a_checked_compile_leaves_later_plain_builds_alone(requires_blackwell, t
     a checked one is the same text, so no op is attributed to the checks."""
     result = _script("ptx", str(tmp_path), CUTE_DSL_LINEINFO="1")
     assert result.returncode == 0, result.stderr
-    before, checked, after = (
-        dumped_ptx(tmp_path / name) for name in ("before", "checked", "after")
-    )
+    before, checked, after = (dumped_ptx(tmp_path / name) for name in ("before", "checked", "after"))
     assert ".loc" in after
     assert before == after
     assert before != checked
@@ -107,9 +103,7 @@ def test_unsigned_index_past_the_signed_range_aborts(requires_blackwell):
         ("base", "domain_offset -1 of mode 0 is before the tensor"),
     ],
 )
-def test_mistakes_known_at_trace_time_abort_the_launch_that_runs_them(
-    requires_blackwell, mistake, message
-):
+def test_mistakes_known_at_trace_time_abort_the_launch_that_runs_them(requires_blackwell, mistake, message):
     checked = _launch(mistake, checked=True)
     assert checked.returncode != 0
     assert ASSERT in checked.stderr and message in checked.stderr
@@ -131,17 +125,13 @@ def test_unchecked_keeps_a_deliberate_index(requires_blackwell):
     assert "'the wrong tile, on purpose' -> index @ checked_kernels.py" in op.describe()
 
 
-def test_an_enclosing_opt_out_does_not_reach_a_kernel_compiled_inside(
-    requires_blackwell, tmp_path
-):
+def test_an_enclosing_opt_out_does_not_reach_a_kernel_compiled_inside(requires_blackwell, tmp_path):
     """An opt-out is about the code inside its block, not about a kernel that happens to be
     compiled while it is open: that build would be cached without its checks."""
     op = MistakenGemm("tile", checked=True)
     alone = _asserts(compile_ptx(tmp_path / "alone", compile_gemm, op))
     with unchecked("bounds", reason="the caller's own index"):
-        inside = _asserts(
-            compile_ptx(tmp_path / "inside", compile_gemm, MistakenGemm("tile", checked=True))
-        )
+        inside = _asserts(compile_ptx(tmp_path / "inside", compile_gemm, MistakenGemm("tile", checked=True)))
     assert inside == alone > 0
     take_opt_outs()
 

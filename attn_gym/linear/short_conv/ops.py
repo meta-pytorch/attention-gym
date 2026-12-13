@@ -45,9 +45,7 @@ torch.library.define(
 
 short_conv_forward_op = torch.ops.attn_gym._cute_short_conv_fwd.default
 short_conv_backward_op = torch.ops.attn_gym._cute_short_conv_bwd.default
-short_conv_backward_with_state_grad_op = (
-    torch.ops.attn_gym._cute_short_conv_bwd_with_state_grad.default
-)
+short_conv_backward_with_state_grad_op = torch.ops.attn_gym._cute_short_conv_bwd_with_state_grad.default
 short_conv_decode_op = torch.ops.attn_gym._cute_short_conv_decode.default
 short_conv_paged_forward_op = torch.ops.attn_gym._cute_short_conv_paged_fwd.default
 

@@ -56,9 +56,7 @@ from attn_gym.testing.kda import (
 
 DEV = "cuda"
 
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="KDA Triton kernels require a CUDA device"
-)
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="KDA Triton kernels require a CUDA device")
 
 DTYPES = (torch.float32, torch.float16, torch.bfloat16)
 _DTYPE_IDS = {
@@ -175,18 +173,12 @@ def test_l2norm_fwd_batch_invariant_launch_configs(monkeypatch, dtype, D):
     torch.manual_seed(4)
     x = torch.randn(1, 512, 4, D, device=DEV, dtype=dtype)
     configs = sorted(
-        {
-            _l2norm_launch_config(rows, tuned_major)
-            for tuned_major in (None, 9, 10)
-            for rows in range(1, 4097)
-        }
+        {_l2norm_launch_config(rows, tuned_major) for tuned_major in (None, 9, 10) for rows in range(1, 4097)}
     )
     assert len(configs) > 1
     outputs = []
     for config in configs:
-        monkeypatch.setattr(
-            l2norm_fwd_module, "_l2norm_launch_config", lambda rows, major, c=config: c
-        )
+        monkeypatch.setattr(l2norm_fwd_module, "_l2norm_launch_config", lambda rows, major, c=config: c)
         outputs.append(l2norm(x))
     for config, output in zip(configs[1:], outputs[1:]):
         assert torch.equal(output, outputs[0]), config
@@ -252,9 +244,7 @@ def test_l2norm_autograd_wrapper(dtype):
 
     assert output.dtype == dtype
     torch.testing.assert_close(output.float(), expected, rtol=rtol, atol=atol)
-    torch.testing.assert_close(
-        actual_gradient.float(), expected_gradient.float(), rtol=rtol, atol=atol
-    )
+    torch.testing.assert_close(actual_gradient.float(), expected_gradient.float(), rtol=rtol, atol=atol)
 
 
 @pytest.mark.parametrize("dtype", DTYPES[1:], ids=_case_id)
@@ -303,9 +293,7 @@ def test_l2norm_autograd_below_floor_rows(dtype):
     actual_gradient = torch.autograd.grad(l2norm(x, eps), x, d_output)[0]
 
     expected_gradient = torch.autograd.grad(l2norm_fwd_ref(x64, eps), x64, d_output.double())[0]
-    torch.testing.assert_close(
-        actual_gradient.double(), expected_gradient, rtol=2 * torch.finfo(dtype).eps, atol=0
-    )
+    torch.testing.assert_close(actual_gradient.double(), expected_gradient, rtol=2 * torch.finfo(dtype).eps, atol=0)
 
 
 def test_l2norm_op_registration():
@@ -318,12 +306,8 @@ def test_l2norm_op_registration():
     d_output = torch.randn_like(x)
     torch.library.opcheck(_l2norm_bwd_op, (x, rstd, d_output), {"autotune": True})
     _, ragged_rstd = _l2norm_fwd_op(x, 1e-6, cu_seqlens)
-    torch.library.opcheck(
-        _l2norm_bwd_op, (x, ragged_rstd, d_output, cu_seqlens), {"autotune": True}
-    )
-    torch.library.opcheck(
-        _l2norm_bwd_op, (x, ragged_rstd, d_output, cu_seqlens), {"autotune": False}
-    )
+    torch.library.opcheck(_l2norm_bwd_op, (x, ragged_rstd, d_output, cu_seqlens), {"autotune": True})
+    torch.library.opcheck(_l2norm_bwd_op, (x, ragged_rstd, d_output, cu_seqlens), {"autotune": False})
 
 
 def test_l2norm_pinned_backward_skips_autotuning(request):
@@ -451,9 +435,7 @@ def test_l2norm_ragged_compile_matches_eager():
     expected_gradient = torch.autograd.grad(expected, x, d_output)[0]
     actual_gradient = torch.autograd.grad(actual, x, d_output)[0]
 
-    torch.testing.assert_close(
-        actual[:, :active_tokens], expected[:, :active_tokens], rtol=0, atol=0
-    )
+    torch.testing.assert_close(actual[:, :active_tokens], expected[:, :active_tokens], rtol=0, atol=0)
     torch.testing.assert_close(
         actual_gradient[:, :active_tokens],
         expected_gradient[:, :active_tokens],
@@ -705,20 +687,14 @@ def _fwd_h_ref(k, w, v, gk, h0, chunk_size=64):
     h = torch.zeros(B, num_chunks, H, K, V, dtype=acc, device=k.device)
     v_new = torch.zeros(B, T, H, V, dtype=acc, device=k.device)
     # State recurrence is sequential across chunks; batch (B, H) into the matmuls.
-    state = (
-        torch.zeros(B, H, K, V, dtype=acc, device=k.device)
-        if h0 is None
-        else h0.transpose(-1, -2).to(acc)
-    )
+    state = torch.zeros(B, H, K, V, dtype=acc, device=k.device) if h0 is None else h0.transpose(-1, -2).to(acc)
     for it in range(num_chunks):
         s = it * chunk_size
         e = min(s + chunk_size, T)
         h[:, it] = state
         # The kernel casts the corrected v_new back to the input dtype before storing it and
         # feeding it into the k^T @ v_new state update, so quantize here to match.
-        vn = (vc[:, s:e] - torch.einsum("blhk,bhkv->blhv", wc[:, s:e], state)).to(
-            k.dtype
-        )  # (B, L, H, V)
+        vn = (vc[:, s:e] - torch.einsum("blhk,bhkv->blhv", wc[:, s:e], state)).to(k.dtype)  # (B, L, H, V)
         v_new[:, s:e] = vn
         state = state * gkc[:, e - 1].exp2()[..., None]
         state = state + torch.einsum("blhk,blhv->bhkv", kc[:, s:e], vn.to(acc))
@@ -748,9 +724,7 @@ def test_chunk_delta_h_fwd(dtype, T, use_h0):
     # Since prod keeps initial and final state in fp32, do that here to match.
     h0 = torch.randn(B, H, V, K, device="cuda", dtype=torch.float32) if use_h0 else None
 
-    gh, gvn, ght = _fwd_h_ref(
-        k.double(), w.double(), v.double(), gk.double(), h0.double() if use_h0 else None
-    )
+    gh, gvn, ght = _fwd_h_ref(k.double(), w.double(), v.double(), gk.double(), h0.double() if use_h0 else None)
     rh, rvn, rht = _fwd_h_ref(k, w, v, gk, h0)
 
     # The dense path requires complete chunks; partial tails go through the
@@ -763,9 +737,7 @@ def test_chunk_delta_h_fwd(dtype, T, use_h0):
 
     num_chunks = triton.cdiv(T, 64)
     tag = f"T={T} h0={use_h0}"
-    assert_golden(
-        h[:, :num_chunks].reshape(B * num_chunks, H, K, V), gh, rh, dtype, f"delta_h h {tag}"
-    )
+    assert_golden(h[:, :num_chunks].reshape(B * num_chunks, H, K, V), gh, rh, dtype, f"delta_h h {tag}")
     assert_golden(v_new, gvn, rvn, dtype, f"delta_h v_new {tag}")
     assert_golden(ht, ght, rht, dtype, f"delta_h ht {tag}")
 
@@ -793,9 +765,7 @@ def test_chunk_delta_h_fwd_fp32_path():
     # this is a path-coverage check at TF32 tolerances, not a precision
     # guarantee (the dots ran in TF32 before this kernel, too).
     tf32 = {"atol": 1e-1, "rtol": 5e-2}
-    torch.testing.assert_close(
-        h[:, :num_chunks].reshape(B * num_chunks, H, K, V).double(), gh, **tf32
-    )
+    torch.testing.assert_close(h[:, :num_chunks].reshape(B * num_chunks, H, K, V).double(), gh, **tf32)
     torch.testing.assert_close(v_new.double(), gvn, **tf32)
     torch.testing.assert_close(ht.double(), ght, **tf32)
 
@@ -943,9 +913,9 @@ def test_recompute_w_u_fwd_triton():
     torch.manual_seed(20)
     B, K, V = 1, 128, 128
     T = num_chunks * 64
-    k = torch.nn.functional.normalize(
-        torch.randn(B, T, H, K, device="cuda", dtype=torch.float32), dim=-1
-    ).to(torch.bfloat16)
+    k = torch.nn.functional.normalize(torch.randn(B, T, H, K, device="cuda", dtype=torch.float32), dim=-1).to(
+        torch.bfloat16
+    )
     v = torch.randn(B, T, H, V, device="cuda", dtype=torch.bfloat16)
     beta = torch.sigmoid(torch.randn(B, T, H, device="cuda", dtype=torch.float32))
     # A is the block-lower-triangular (I - Akk)^-1; the kernel reads it triangularly, so
@@ -960,9 +930,7 @@ def test_recompute_w_u_fwd_triton():
         k=k, v=v, beta=beta, A=A, metadata=None, q=q, gk=gk, chunk_size=64, autotune=True
     )
 
-    gW, gU, gQG, gKG = _recompute_wu_ref(
-        k.double(), v.double(), beta.double(), A.double(), gk.double(), q.double()
-    )
+    gW, gU, gQG, gKG = _recompute_wu_ref(k.double(), v.double(), beta.double(), A.double(), gk.double(), q.double())
     rW, rU, rQG, rKG = _recompute_wu_ref(k, v, beta, A, gk, q)
     tag = f"NT={num_chunks} H={H}"
     assert_golden(w, gW, rW, torch.bfloat16, f"recompute_w_u w {tag}")
@@ -1058,9 +1026,7 @@ def test_delta_h_bwd_dhu(num_chunks, use_h0, use_dht):
     T = num_chunks * 64
     scale = K**-0.5
     q = torch.randn(B, T, H, K, device="cuda", dtype=torch.float32)
-    k = torch.nn.functional.normalize(
-        torch.randn(B, T, H, K, device="cuda", dtype=torch.float32), dim=-1
-    )
+    k = torch.nn.functional.normalize(torch.randn(B, T, H, K, device="cuda", dtype=torch.float32), dim=-1)
     w = torch.randn(B, T, H, K, device="cuda", dtype=torch.float32) * 0.1
     do = torch.randn(B, T, H, V, device="cuda", dtype=torch.float32)
     aqk = torch.randn(B, T, H, 64, device="cuda", dtype=torch.float32) * 0.1
@@ -1130,11 +1096,7 @@ def _inter_solve_ref(q, k, gk, beta, scale, chunk_size=64):
     gr = gf.reshape(B, num_chunks, chunk_size, H, K)
     qg = qf.reshape(B, num_chunks, chunk_size, H, K) * gr.exp2()
     kgi = kf.reshape(B, num_chunks, chunk_size, H, K) * (-gr).exp2()
-    kb = (
-        kf.reshape(B, num_chunks, chunk_size, H, K)
-        * bf.reshape(B, num_chunks, chunk_size, H)[..., None]
-        * gr.exp2()
-    )
+    kb = kf.reshape(B, num_chunks, chunk_size, H, K) * bf.reshape(B, num_chunks, chunk_size, H)[..., None] * gr.exp2()
     eye = torch.eye(chunk_size, dtype=acc, device=q.device)
     ones = torch.ones(chunk_size, chunk_size, dtype=acc, device=q.device)
     aqk = scale * torch.einsum("bnlhk,bnmhk->bnhlm", qg, kgi) * torch.tril(ones)
@@ -1159,23 +1121,19 @@ def test_chunk_kda_fwd_intra_factors_and_wu():
     T = num_chunks * 64
     scale = K**-0.5
     q = torch.randn(B, T, H, K, device="cuda", dtype=torch.bfloat16)
-    k = torch.nn.functional.normalize(
-        torch.randn(B, T, H, K, device="cuda", dtype=torch.float32), dim=-1
-    ).to(torch.bfloat16)
+    k = torch.nn.functional.normalize(torch.randn(B, T, H, K, device="cuda", dtype=torch.float32), dim=-1).to(
+        torch.bfloat16
+    )
     v = torch.randn(B, T, H, V, device="cuda", dtype=torch.bfloat16)
     g_inc = -torch.rand(B, T, H, K, device="cuda", dtype=torch.float32) * 0.05
     gk = g_inc.view(B, num_chunks, 64, H, K).cumsum(2).view(B, T, H, K)
     beta = torch.sigmoid(torch.randn(B, T, H, device="cuda", dtype=torch.float32))
 
-    w, u, _kg, Aqk, Akk = chunk_kda_fwd_intra(
-        q, k, v, gk, beta, scale, None, chunk_size=64, autotune=True
-    )
+    w, u, _kg, Aqk, Akk = chunk_kda_fwd_intra(q, k, v, gk, beta, scale, None, chunk_size=64, autotune=True)
 
     gAqk, gAkk = _inter_solve_ref(q.double(), k.double(), gk.double(), beta.double(), scale)
     rAqk, rAkk = _inter_solve_ref(q, k, gk, beta, scale)
-    gW, gU = _recompute_wu_ref(
-        k.double(), v.double(), beta.double(), gAkk, gk.double(), q.double()
-    )[:2]
+    gW, gU = _recompute_wu_ref(k.double(), v.double(), beta.double(), gAkk, gk.double(), q.double())[:2]
     rW, rU = _recompute_wu_ref(k, v, beta, rAkk, gk, q)[:2]
 
     tag = f"NT={num_chunks} H={H}"
@@ -1237,9 +1195,9 @@ def test_chunk_kda_bwd_intra():
     T = num_chunks * 64
     cu, chunk_indices = _dense_reference_routes(num_chunks)
     q = torch.randn(B, T, H, K, device="cuda", dtype=torch.bfloat16)
-    k = torch.nn.functional.normalize(
-        torch.randn(B, T, H, K, device="cuda", dtype=torch.float32), dim=-1
-    ).to(torch.bfloat16)
+    k = torch.nn.functional.normalize(torch.randn(B, T, H, K, device="cuda", dtype=torch.float32), dim=-1).to(
+        torch.bfloat16
+    )
     g = _perchunk_gate(cu, chunk_indices, T, H, K, gate_inc=0.05)
     beta = torch.sigmoid(torch.randn(B, T, H, device="cuda", dtype=torch.float32))
     # Incoming grads: dense random (the kernel masks to the non-strict causal triangle).
@@ -1273,9 +1231,7 @@ def test_chunk_kda_bwd_intra():
         cu_seqlens=cu,
         chunk_indices=chunk_indices,
     )
-    rdq, rdk, rdb, rdg = _bwd_intra_ref(
-        q, k, g, beta, dAqk, dAkk, cu_seqlens=cu, chunk_indices=chunk_indices
-    )
+    rdq, rdk, rdb, rdg = _bwd_intra_ref(q, k, g, beta, dAqk, dAkk, cu_seqlens=cu, chunk_indices=chunk_indices)
 
     tag = f"NT={num_chunks} H={H}"
     assert_golden(dq, gdq, rdq, torch.bfloat16, f"bwd_intra dq {tag}")
@@ -1308,9 +1264,7 @@ def test_chunk_kda_bwd_wy_dqkg():
     # A: per-chunk unit-lower-triangular (a plausible (I - Akk)^-1).
     A = _perchunk_unit_lower(cu, chunk_indices, T, HV)
 
-    dq, dk, dv2, dg, db, dA = chunk_kda_bwd_wy_triton(
-        q, k, v, v_new, g, beta, A, h, do, dh, dv, None, scale=scale
-    )
+    dq, dk, dv2, dg, db, dA = chunk_kda_bwd_wy_triton(q, k, v, v_new, g, beta, A, h, do, dh, dv, None, scale=scale)
 
     ref_args = (v_new, g, beta, A, h, do, dh, dv)
     gdq, gdk, gdv2, gdb, gdg, gdA = _bwd_wy_dqkg_ref(

@@ -65,33 +65,19 @@ def make_gdn_test_inputs(
     gate_shape = value_shape[:-1]
     q = F.normalize(torch.randn(q_shape, device="cuda", generator=generator), dim=-1).to(dtype)
     k = F.normalize(torch.randn(q_shape, device="cuda", generator=generator), dim=-1).to(dtype)
-    value = torch.randn(value_shape, device="cuda", dtype=dtype, generator=generator).mul_(
-        value_scale
-    )
+    value = torch.randn(value_shape, device="cuda", dtype=dtype, generator=generator).mul_(value_scale)
 
     match gate_pattern:
         case "model_range":
-            gate = (
-                torch.empty(gate_shape, device="cuda")
-                .uniform_(math.exp(-5.0), 1.0, generator=generator)
-                .log_()
-            )
+            gate = torch.empty(gate_shape, device="cuda").uniform_(math.exp(-5.0), 1.0, generator=generator).log_()
         case "mild":
-            gate = (
-                torch.empty(gate_shape, device="cuda")
-                .uniform_(0.5, 1.0, generator=generator)
-                .log_()
-            )
+            gate = torch.empty(gate_shape, device="cuda").uniform_(0.5, 1.0, generator=generator).log_()
         case "softplus":
             gate = -F.softplus(torch.randn(gate_shape, device="cuda", generator=generator))
         case "uniform_negative_twenty":
             gate = torch.full(gate_shape, -20.0, device="cuda")
         case "isolated_negative_twenty":
-            gate = (
-                torch.empty(gate_shape, device="cuda")
-                .uniform_(0.5, 1.0, generator=generator)
-                .log_()
-            )
+            gate = torch.empty(gate_shape, device="cuda").uniform_(0.5, 1.0, generator=generator).log_()
             gate[:, tokens // 2] = -20.0
         case "periodic_negative_twenty":
             gate = torch.full(gate_shape, -0.1, device="cuda")
@@ -151,9 +137,7 @@ def gdn_reference_vjp(
     )
     outputs = (output,) if final is None else (output, final)
     cotangents = (d_output,) if d_final_state is None else (d_output, d_final_state)
-    grads = torch.autograd.grad(
-        outputs, leaves, tuple(d.to(t.dtype) for d, t in zip(cotangents, outputs, strict=True))
-    )
+    grads = torch.autograd.grad(outputs, leaves, tuple(d.to(t.dtype) for d, t in zip(cotangents, outputs, strict=True)))
     return outputs, grads
 
 

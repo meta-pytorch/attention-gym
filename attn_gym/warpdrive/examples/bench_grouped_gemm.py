@@ -67,9 +67,7 @@ def _identity(acc):
 
 
 def _flex_grouped_mm(a, bt, offs, options):
-    return flex_gemm(
-        F.grouped_mm, (a, bt), _identity, gemm_kwargs={"offs": offs}, kernel_options=options
-    )
+    return flex_gemm(F.grouped_mm, (a, bt), _identity, gemm_kwargs={"offs": offs}, kernel_options=options)
 
 
 def _grouped_mm(a, bt, offs):
@@ -195,9 +193,7 @@ def run_shape(sizes: list[int], n, k, labels, samples, rounds) -> dict:
     shape = f"G={groups} M={tokens} N={n} K={k}"
     print(
         shape,
-        "  ".join(
-            f"{label} {us:.1f} us ({tflops[label]:.0f} TFLOP/s)" for label, us in best.items()
-        ),
+        "  ".join(f"{label} {us:.1f} us ({tflops[label]:.0f} TFLOP/s)" for label, us in best.items()),
         flush=True,
     )
     return {
@@ -214,9 +210,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     workload = parser.add_mutually_exclusive_group()
     workload.add_argument("--shape", type=int, nargs="*", choices=range(len(SHAPES)))
-    workload.add_argument(
-        "--sparse-decode", action="store_true", help="route 32 rows uniformly across 256 experts"
-    )
+    workload.add_argument("--sparse-decode", action="store_true", help="route 32 rows uniformly across 256 experts")
     parser.add_argument(
         "--variants",
         nargs="+",
@@ -238,9 +232,7 @@ def main() -> None:
         cases = [(skewed_sizes(g, m), n, k) for g, m, n, k in shapes]
     results = [run_shape(*case, args.variants, args.samples, args.rounds) for case in cases]
     if args.output is not None:
-        args.output.write_text(
-            json.dumps({"gpu": torch.cuda.get_device_name(), "results": results}, indent=2)
-        )
+        args.output.write_text(json.dumps({"gpu": torch.cuda.get_device_name(), "results": results}, indent=2))
 
 
 if __name__ == "__main__":

@@ -395,9 +395,7 @@ def chunk_kda_prepare(
     backend, autotune, schedule = options.backend, options.autotune, options.schedule
     if options.split_backward or options.split_forward:
         raise ValueError("split schedules are not supported by chunk_kda_prepare")
-    validate_kda_inputs(
-        q, k, v, gate, beta, None, cu_seqlens, op_name="chunk_kda_prepare", gate_name="gate"
-    )
+    validate_kda_inputs(q, k, v, gate, beta, None, cu_seqlens, op_name="chunk_kda_prepare", gate_name="gate")
     exact_recompute = options.exact_recompute
     if exact_recompute is None:
         exact_recompute = tracks_grad((q, k, v, gate, beta))
@@ -406,9 +404,7 @@ def chunk_kda_prepare(
     )
     _validate_fused_constraints(q, v)
     if q.dtype not in (torch.float16, torch.bfloat16) or k.dtype != q.dtype or v.dtype != q.dtype:
-        raise TypeError(
-            "chunk_kda_prepare requires q, k, and v to share dtype float16 or bfloat16"
-        )
+        raise TypeError("chunk_kda_prepare requires q, k, and v to share dtype float16 or bfloat16")
     backend = resolve_chunk_backend(backend, q)
     if backend == "warpdrive":
         validate_warpdrive_available(q)
@@ -433,9 +429,7 @@ def chunk_kda_prepare(
         elif exact_recompute and pieces is None:
             tape = ChunkKDAWarpdriveExactSaved
         saved = tape(q, k, v, gate, beta, cu_seqlens, *staged.plan_tables(launch))
-        return ChunkKDAWarpdrivePrepared(
-            saved, scale, fastmath, intra_chunk_dtypes, exact_recompute, pieces
-        )
+        return ChunkKDAWarpdrivePrepared(saved, scale, fastmath, intra_chunk_dtypes, exact_recompute, pieces)
     q, k, v, beta, metadata, cu_seqlens, chunk_offsets, scale = prepare_span(
         q, k, v, beta, cu_seqlens=cu_seqlens, scale=scale
     )
@@ -452,9 +446,7 @@ def chunk_kda_prepare(
         schedule=schedule,
         fastmath=fastmath,
     )
-    saved = ChunkKDASaved(
-        q, k, v, cumulative_gate, beta, factors.aqk, factors.akk, cu_seqlens, chunk_offsets
-    )
+    saved = ChunkKDASaved(q, k, v, cumulative_gate, beta, factors.aqk, factors.akk, cu_seqlens, chunk_offsets)
     return ChunkKDAPrepared(saved, factors, metadata, scale, autotune, schedule, fastmath)
 
 
@@ -721,9 +713,7 @@ def chunk_kda_prepare_backward(
     metadata = None
     if saved.cu_seqlens is not None:
         assert saved.chunk_offsets is not None
-        metadata = RaggedChunkMetadata.from_offsets(
-            saved.cu_seqlens, saved.chunk_offsets, saved.q.shape[1], CHUNK_SIZE
-        )
+        metadata = RaggedChunkMetadata.from_offsets(saved.cu_seqlens, saved.chunk_offsets, saved.q.shape[1], CHUNK_SIZE)
     initial_state = _normalize_state(initial_state)  # The backward recomputes the chain from it.
     prepared = _prepare_chunk_kda_bwd(
         saved.q,
@@ -742,9 +732,7 @@ def chunk_kda_prepare_backward(
         schedule=options.schedule,
         fastmath=fastmath,
     )
-    return ChunkKDABackward(
-        saved, d_output, initial_state, metadata, prepared, scale, options.autotune, fastmath
-    )
+    return ChunkKDABackward(saved, d_output, initial_state, metadata, prepared, scale, options.autotune, fastmath)
 
 
 __all__ = [

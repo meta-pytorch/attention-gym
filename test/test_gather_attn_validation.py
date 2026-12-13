@@ -95,9 +95,7 @@ def test_invalid_kernel_options(inputs, options, error, message):
         gather_attn(**inputs, impl=Impl.REFERENCE, kernel_options=options)
 
 
-@pytest.mark.parametrize(
-    "options", [{"bwd_recompute_p": False}, {"backend": "cute", "bwd_recompute_p": True}]
-)
+@pytest.mark.parametrize("options", [{"bwd_recompute_p": False}, {"backend": "cute", "bwd_recompute_p": True}])
 def test_recompute_p_option_is_valid(inputs, options):
     # Valid options reach device dispatch instead of failing option validation.
     with pytest.raises(ValueError, match="requires CUDA tensors"):
@@ -120,9 +118,7 @@ def test_public_reference_fullgraph(inputs, dynamic, impl):
     for tensor in differentiable:
         tensor.requires_grad_()
     compiled = torch.compile(gather_attn, backend="eager", fullgraph=True, dynamic=dynamic)
-    expected, expected_aux = gather_attn(
-        **inputs, impl=Impl.REFERENCE, return_aux=AuxRequest(lse=True)
-    )
+    expected, expected_aux = gather_attn(**inputs, impl=Impl.REFERENCE, return_aux=AuxRequest(lse=True))
     actual, actual_aux = compiled(**inputs, impl=impl, return_aux=AuxRequest(lse=True))
     torch.testing.assert_close(actual, expected)
     torch.testing.assert_close(actual_aux.lse, expected_aux.lse)
@@ -226,9 +222,7 @@ def test_public_reference_fullgraph_grouped_separate_values(inputs, paired):
             call[name] = call[name].split((2, 1), dim=-1)
         call["scale"] = 3**-0.5
     compiled = torch.compile(gather_attn, backend="eager", fullgraph=True)
-    expected, expected_aux = gather_attn(
-        **call, impl=Impl.REFERENCE, return_aux=AuxRequest(lse=True)
-    )
+    expected, expected_aux = gather_attn(**call, impl=Impl.REFERENCE, return_aux=AuxRequest(lse=True))
     actual, actual_aux = compiled(**call, impl=Impl.REFERENCE, return_aux=AuxRequest(lse=True))
     torch.testing.assert_close(actual, expected)
     torch.testing.assert_close(actual_aux.lse, expected_aux.lse)

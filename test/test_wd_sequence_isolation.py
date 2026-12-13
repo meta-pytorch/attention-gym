@@ -157,11 +157,7 @@ def _sequence_rows(name: str, results, lengths, victim: int | None = None):
         keep = [b for b in range(len(lengths)) if b != victim]
         return tensor[keep]
     bounds = [0, *itertools.accumulate(lengths)]
-    keep = [
-        torch.arange(bounds[b], bounds[b + 1], device=tensor.device)
-        for b in range(len(lengths))
-        if b != victim
-    ]
+    keep = [torch.arange(bounds[b], bounds[b + 1], device=tensor.device) for b in range(len(lengths)) if b != victim]
     return tensor[:, torch.cat(keep)]
 
 

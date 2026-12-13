@@ -61,11 +61,7 @@ def _triton_operands(
     if share_kv:
         heads = query.shape[1]
         pools = tuple(None if pool is None else pool.expand(-1, heads, -1, -1) for pool in pools)
-    sink = (
-        query.new_full((query.shape[1],), float("-inf"))
-        if attention_sink is None
-        else attention_sink.contiguous()
-    )
+    sink = query.new_full((query.shape[1],), float("-inf")) if attention_sink is None else attention_sink.contiguous()
     return query.contiguous(), kv_indices.contiguous(), sink, kv_heads, pools
 
 
@@ -94,9 +90,7 @@ def _gather_attn_fwd_cuda(
 ) -> tuple[Tensor, Tensor, list[Tensor | None]]:
     with torch.cuda.device(query.device):
         if backend not in ("cute", "triton"):
-            raise ValueError(
-                f"gather-attention operators require a concrete backend, got {backend!r}"
-            )
+            raise ValueError(f"gather-attention operators require a concrete backend, got {backend!r}")
         if sliding_window_size == 0 and kv_indices.shape[-1] == 0:
             output = _output_buffer(query, backend).zero_()
             if attention_sink is None:
@@ -177,9 +171,7 @@ def _gather_attn_fwd_cuda(
                     query.shape[1], kv_heads, sparse_v is not None
                 )
                 state = (
-                    _build_index_query_map(
-                        kv_indices, sparse_kv.shape[2], cu_seqlens, cu_seqlens_k
-                    )
+                    _build_index_query_map(kv_indices, sparse_kv.shape[2], cu_seqlens, cu_seqlens_k)
                     if needs_map
                     else (None, None)
                 )
@@ -231,8 +223,7 @@ def _gather_attn_bwd_cuda(
         if _empty_rope(query_rope):
             # Kernels see bare operands; autograd still needs gradients in the input shapes.
             empty_rope_grads = tuple(
-                None if rope is None else rope.new_empty(rope.shape)
-                for rope in (query_rope, sparse_rope, local_rope)
+                None if rope is None else rope.new_empty(rope.shape) for rope in (query_rope, sparse_rope, local_rope)
             )
             query_rope = sparse_rope = local_rope = None
         # Autograd passes the forward's concrete choice, even if determinism changes.
@@ -352,18 +343,14 @@ def _gather_attn_fwd_fake(
     if needs_backward and (sliding_window_size != 0 or kv_indices.shape[-1] != 0):
         if _empty_rope(query_rope):
             query_rope = None
-        if backend == "triton" and uses_grouped_schedule(
-            heads, sparse_kv.shape[1], sparse_v is not None
-        ):
+        if backend == "triton" and uses_grouped_schedule(heads, sparse_kv.shape[1], sparse_v is not None):
             state = [None, None]
         elif backend == "triton":
             topk = kv_indices.shape[2]
             state = (
                 [
                     kv_indices.new_empty((batch, tokens * topk), dtype=torch.int32),
-                    kv_indices.new_empty(
-                        (batch, sparse_tokens + 1), dtype=query_map_offset_dtype(tokens, topk)
-                    ),
+                    kv_indices.new_empty((batch, sparse_tokens + 1), dtype=query_map_offset_dtype(tokens, topk)),
                 ]
                 if query_rope is None
                 else [None, None]
@@ -374,16 +361,14 @@ def _gather_attn_fwd_fake(
             residual = query.new_empty((batch, tokens, heads, head_dim))
             if cu_seqlens is None:
                 # Match the native views, including singleton strides, without copying state.
-                kv = query.new_empty(
-                    (batch, 1, (0 if local_kv is None else tokens) + sparse_tokens, head_dim)
-                ).permute(0, 2, 1, 3)
+                kv = query.new_empty((batch, 1, (0 if local_kv is None else tokens) + sparse_tokens, head_dim)).permute(
+                    0, 2, 1, 3
+                )
                 cu_q = cu_kv = None
                 if local_kv is None:
                     kv = None
             else:
-                kv = query.new_empty(
-                    ((0 if local_kv is None else tokens) + sparse_tokens, 1, head_dim)
-                )
+                kv = query.new_empty(((0 if local_kv is None else tokens) + sparse_tokens, 1, head_dim))
                 cu_q = cu_seqlens.new_empty((cu_seqlens.numel() + 1,))
                 cu_kv = cu_seqlens.new_empty((cu_seqlens.numel() + 1,))
                 residual = residual.squeeze(0)
@@ -392,9 +377,9 @@ def _gather_attn_fwd_fake(
             kv_rope = None
             if query_rope is not None and local_kv is not None:
                 if cu_seqlens is None:
-                    kv_rope = query.new_empty(
-                        (batch, 1, tokens + sparse_tokens, query_rope.shape[-1])
-                    ).permute(0, 2, 1, 3)
+                    kv_rope = query.new_empty((batch, 1, tokens + sparse_tokens, query_rope.shape[-1])).permute(
+                        0, 2, 1, 3
+                    )
                 else:
                     kv_rope = query.new_empty((tokens + sparse_tokens, 1, query_rope.shape[-1]))
             empty_pool = local_kv is None and sparse_tokens == 0
@@ -403,9 +388,7 @@ def _gather_attn_fwd_fake(
                 kv_indices.new_empty((*prefix, width), dtype=torch.int32),
                 cu_q,
                 cu_kv,
-                None
-                if bwd_recompute_p or empty_pool
-                else query.new_empty((*prefix, heads, width)),
+                None if bwd_recompute_p or empty_pool else query.new_empty((*prefix, heads, width)),
                 None
                 if bwd_recompute_p or empty_pool
                 else query.new_empty((*prefix, width // 128, heads), dtype=torch.float32),

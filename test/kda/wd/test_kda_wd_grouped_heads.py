@@ -51,14 +51,10 @@ def test_grouped_head_gradients_sum_over_groups(monkeypatch, scheme, heads):
     num_sm = torch.cuda.get_device_properties().multi_processor_count
     lengths = [300, 77]
     table = PieceTable(2 * len(lengths)) if scheme == "chain" else None
-    monkeypatch.setattr(
-        driver.BackwardPlan, "build", lambda *args: driver.BackwardPlan(table, num_sm)
-    )
+    monkeypatch.setattr(driver.BackwardPlan, "build", lambda *args: driver.BackwardPlan(table, num_sm))
     offsets = cumulative_sequence_offsets(lengths)
     q, k, v, gate, beta, do = _inputs(lengths, *heads, seed=7)
-    grads = driver.kda_backward(
-        q, k, v, gate, beta, do, offsets, scale=DIM**-0.5, split=scheme == "split", **PRECISION
-    )
+    grads = driver.kda_backward(q, k, v, gate, beta, do, offsets, scale=DIM**-0.5, split=scheme == "split", **PRECISION)
     for got, t in zip(grads[:3], (q, k, v), strict=True):
         assert got.shape == t.shape and got.dtype == t.dtype
     references = []

@@ -119,9 +119,7 @@ def test_length_aware_chain_keeps_every_other_plan(family, monkeypatch):
 
     def plans(shape, length_aware_tokens):
         monkeypatch.setattr(driver, "LENGTH_AWARE_MIN_MEAN_TOKENS", length_aware_tokens)
-        return driver.ForwardPlan.build(*shape, 128, "cuda"), driver.BackwardPlan.build(
-            *shape, 128, "cuda"
-        )
+        return driver.ForwardPlan.build(*shape, 128, "cuda"), driver.BackwardPlan.build(*shape, 128, "cuda")
 
     grid = itertools.product((1, 2, 3, 4, 5, 8, 16, 64), (2, 4, 8, 16, 32, 64, 76, 96))
     for (num_seqs, heads), mean in itertools.product(grid, (256, 2048, 3072, 16384)):
@@ -140,9 +138,7 @@ def test_length_aware_chain_keeps_every_other_plan(family, monkeypatch):
 @pytest.mark.parametrize("num_sm", [120, 148, 152])
 @pytest.mark.parametrize("length_aware", [False, True], ids=["default", "forced_on"])
 @pytest.mark.parametrize("family", DRIVERS)
-def test_symbolic_saved_state_rows_hold_every_eager_tape(
-    family, length_aware, num_sm, monkeypatch
-):
+def test_symbolic_saved_state_rows_hold_every_eager_tape(family, length_aware, num_sm, monkeypatch):
     """Under ``torch.compile`` the saved-state rows come from the token and sequence counts
     (symbolic there, so no guard on either): enough for the piece states any pack's plans save.
     Where no shared-wave backward fits, the bound is exact: the length-aware chain's ``X`` and

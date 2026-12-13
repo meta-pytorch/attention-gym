@@ -157,9 +157,7 @@ def validate_tensor(
     mode 0, base alignment, unit inner stride, and nonnegative (TMA: 16-byte) outer strides."""
     if tensor is None:
         raise ValueError(f"{name} is required")
-    if tensor.ndim != len(shape) or any(
-        want is not None and want != got for want, got in zip(shape, tensor.shape)
-    ):
+    if tensor.ndim != len(shape) or any(want is not None and want != got for want, got in zip(shape, tensor.shape)):
         want = tuple("*" if extent is None else extent for extent in shape)
         raise ValueError(f"{name} must have shape {want}, got {tuple(tensor.shape)}")
     if tensor.shape[0] < min_rows:
@@ -188,16 +186,12 @@ def validate_work_table(work_items, work_count, scheduler_counter, *, min_rows: 
         min_rows=min_rows,
     )
     validate_tensor("work_count", work_count, (None,), ("int32",), align=4, min_rows=1)
-    validate_tensor(
-        "scheduler_counter", scheduler_counter, (None,), ("int32",), align=4, min_rows=1
-    )
+    validate_tensor("scheduler_counter", scheduler_counter, (None,), ("int32",), align=4, min_rows=1)
 
 
 def validate_state_series(name, tensor, rows, heads_out, dim_v, dim_k, dtypes, *, align=16):
     """Check a ``[rows, HO, V, K]`` state or checkpoint series with at least ``rows`` rows."""
-    validate_tensor(
-        name, tensor, (None, heads_out, dim_v, dim_k), dtypes, align=align, tma=True, min_rows=rows
-    )
+    validate_tensor(name, tensor, (None, heads_out, dim_v, dim_k), dtypes, align=align, tma=True, min_rows=rows)
 
 
 # ---- KDA forward -----------------------------------------------------------------------------
@@ -313,9 +307,7 @@ def validate_gdn_bwd_operands(
     if dgate is not None:
         validate_tensor("dgate", dgate, (tokens, heads_out), ("float32",))
     if dbeta is not None:
-        validate_tensor(
-            "dbeta", dbeta, (tokens, heads_out), (str(beta.dtype).removeprefix("torch."),)
-        )
+        validate_tensor("dbeta", dbeta, (tokens, heads_out), (str(beta.dtype).removeprefix("torch."),))
     return tokens, heads_out, num_seqs
 
 
@@ -358,9 +350,7 @@ def validate_gdn_bwd_bundle(
         dbeta=dbeta,
     )
     validate_cuda_tensors(q, checkpoints=checkpoints, tma_slots=tma_slots)
-    validate_tensor(
-        "tma_slots", tma_slots, (None, DESCRIPTOR_WORDS), ("int64",), align=128, compact=True
-    )
+    validate_tensor("tma_slots", tma_slots, (None, DESCRIPTOR_WORDS), ("int64",), align=128, compact=True)
     io = str(q.dtype).removeprefix("torch.")
     validate_state_series(
         "checkpoints",

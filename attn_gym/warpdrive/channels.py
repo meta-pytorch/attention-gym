@@ -116,12 +116,8 @@ class Tma:
         if type(self.tx_bytes) is not int or self.tx_bytes <= 0:
             raise ValueError(f"Tma.tx_bytes must be a positive int, got {self.tx_bytes!r}")
         modes = self.multicast
-        if not isinstance(modes, (str, tuple, list)) or any(
-            m not in MULTICAST_MODES for m in modes
-        ):
-            raise ValueError(
-                f"Tma.multicast must name cluster modes from {MULTICAST_MODES}, got {modes!r}"
-            )
+        if not isinstance(modes, (str, tuple, list)) or any(m not in MULTICAST_MODES for m in modes):
+            raise ValueError(f"Tma.multicast must name cluster modes from {MULTICAST_MODES}, got {modes!r}")
         object.__setattr__(self, "multicast", tuple(sorted(set(modes))))
 
 
@@ -170,14 +166,9 @@ def _fences(side: str, value) -> tuple[str, ...]:
     if value is None:
         return ()
     kinds = (value,) if isinstance(value, str) else value
-    if (
-        not isinstance(kinds, tuple)
-        or any(k not in FENCE_KINDS for k in kinds)
-        or len(set(kinds)) != len(kinds)
-    ):
+    if not isinstance(kinds, tuple) or any(k not in FENCE_KINDS for k in kinds) or len(set(kinds)) != len(kinds):
         raise ValueError(
-            f"{side} must be None, one of {FENCE_KINDS}, or an ordered tuple of distinct kinds, "
-            f"got {value!r}"
+            f"{side} must be None, one of {FENCE_KINDS}, or an ordered tuple of distinct kinds, got {value!r}"
         )
     return kinds
 
@@ -209,9 +200,7 @@ class RoundRobin:
             or any(not isinstance(role, str) or not role for role in roles)
             or len(set(roles)) != len(roles)
         ):
-            raise ValueError(
-                f"RoundRobin needs at least two distinct nonempty role names, got {roles!r}"
-            )
+            raise ValueError(f"RoundRobin needs at least two distinct nonempty role names, got {roles!r}")
         object.__setattr__(self, "roles", roles)
 
 
@@ -354,8 +343,7 @@ class Channel:
             for mech in self.mechanisms(side):
                 if mech not in (Threads, Warps, Umma) and not isinstance(mech, Tma):
                     raise ValueError(
-                        f"channel {side} mechanism must be Threads, Warps, Umma, or Tma(bytes), "
-                        f"got {mech!r}"
+                        f"channel {side} mechanism must be Threads, Warps, Umma, or Tma(bytes), got {mech!r}"
                     )
         if any(isinstance(mech, Tma) for mech in self.mechanisms("consumer")):
             raise ValueError("TMA is a producer mechanism")
@@ -365,8 +353,7 @@ class Channel:
         self.release_fence = _fences("release_fence", self.release_fence)
         if self.per_role and self.release_fence and set(self.consumer.values()) == {Umma}:
             raise ValueError(
-                "release_fence applies to the Threads/Warps roles of a per-role consumer, and "
-                "this one has none"
+                "release_fence applies to the Threads/Warps roles of a per-role consumer, and this one has none"
             )
         if isinstance(self.producer, Tma) and self.commit_fence:
             raise ValueError("TMA producers do not arrive, so they have no commit to fence")
@@ -375,22 +362,14 @@ class Channel:
         if self.buffer is not None:
             if self.payload is not None:
                 raise ValueError("a channel takes payload= or buffer=, not both")
-            named = (
-                {self.buffer.name: self.buffer}
-                if isinstance(self.buffer, SmemBuffer)
-                else self.buffer
-            )
+            named = {self.buffer.name: self.buffer} if isinstance(self.buffer, SmemBuffer) else self.buffer
             if (
                 not isinstance(named, dict)
                 or not named
-                or any(
-                    not isinstance(k, str) or not isinstance(v, SmemBuffer)
-                    for k, v in named.items()
-                )
+                or any(not isinstance(k, str) or not isinstance(v, SmemBuffer) for k, v in named.items())
             ):
                 raise ValueError(
-                    "channel buffer must be a SmemBuffer or a non-empty {name: SmemBuffer} dict, "
-                    f"got {self.buffer!r}"
+                    f"channel buffer must be a SmemBuffer or a non-empty {{name: SmemBuffer}} dict, got {self.buffer!r}"
                 )
             self.buffers = dict(named)
         for side in SIDES:
@@ -402,17 +381,12 @@ class Channel:
                 )
             if isinstance(sharing, RoundRobin):
                 if self.named:
-                    raise ValueError(
-                        f"{side}_sharing=RoundRobin(...) needs an mbarrier ring, not sync='named'"
-                    )
+                    raise ValueError(f"{side}_sharing=RoundRobin(...) needs an mbarrier ring, not sync='named'")
                 if isinstance(self.producer, Tma) and self.producer.multicast:
-                    raise ValueError(
-                        f"{side}_sharing=RoundRobin(...) needs CTA-local TMA without multicast"
-                    )
+                    raise ValueError(f"{side}_sharing=RoundRobin(...) needs CTA-local TMA without multicast")
                 if {"full_mask", "empty_mask"}.intersection(self.override or {}):
                     raise ValueError(
-                        f"{side}_sharing=RoundRobin(...) is CTA-local; multicast mask overrides "
-                        "are not supported"
+                        f"{side}_sharing=RoundRobin(...) is CTA-local; multicast mask overrides are not supported"
                     )
         if self.sync not in SYNC_KINDS:
             raise ValueError(f"channel sync must be one of {SYNC_KINDS}, got {self.sync!r}")
@@ -450,9 +424,7 @@ class Channel:
                 )
         if self.external is not None:
             if self.external not in SIDES:
-                raise ValueError(
-                    f"external must be 'producer' or 'consumer', got {self.external!r}"
-                )
+                raise ValueError(f"external must be 'producer' or 'consumer', got {self.external!r}")
             if self.named:
                 raise ValueError(
                     f"external={self.external!r} needs an mbarrier channel: raw code drives the "
@@ -485,9 +457,7 @@ class Channel:
                 )
         if self.named:
             if self.producer is not Threads or self.consumer is not Threads:
-                raise ValueError(
-                    "a named-barrier channel counts threads: both sides must be Threads (not Warps)"
-                )
+                raise ValueError("a named-barrier channel counts threads: both sides must be Threads (not Warps)")
             if self.override:
                 raise ValueError(
                     "a named-barrier channel takes no override: its count is the producer and "
@@ -517,32 +487,23 @@ class Channel:
         """Check a ``{role: mechanism}`` consumer and set ``consumer_roles`` to its keys."""
         roles = self.consumer
         if not roles or any(not isinstance(k, str) for k in roles):
-            raise ValueError(
-                f"a per-role consumer must be a non-empty {{role name: mechanism}} dict, got "
-                f"{roles!r}"
-            )
+            raise ValueError(f"a per-role consumer must be a non-empty {{role name: mechanism}} dict, got {roles!r}")
         if self.consumer_roles is not None:
-            raise ValueError(
-                "a per-role consumer dict names the consumer roles itself; drop consumer_roles="
-            )
-        if self.consumer_sharing is not Sharing.JOIN and not isinstance(
-            self.consumer_sharing, RoundRobin
-        ):
+            raise ValueError("a per-role consumer dict names the consumer roles itself; drop consumer_roles=")
+        if self.consumer_sharing is not Sharing.JOIN and not isinstance(self.consumer_sharing, RoundRobin):
             raise ValueError(
                 f"per-role consumer mechanisms need consumer_sharing=Sharing.JOIN or "
                 f"RoundRobin(...), got {self.consumer_sharing}"
             )
         if self.sync != "mbarrier":
             raise ValueError(
-                "per-role consumer mechanisms need an mbarrier channel: a named barrier counts "
-                "threads on both sides"
+                "per-role consumer mechanisms need an mbarrier channel: a named barrier counts threads on both sides"
             )
         if self.external == "consumer":
             raise ValueError("external='consumer' takes no consumer mechanisms: raw code signals")
         if isinstance(self.producer, Tma) and self.producer.multicast:
             raise ValueError(
-                "per-role consumer mechanisms are CTA-local only: the producer's TMA copies take "
-                "no multicast"
+                "per-role consumer mechanisms are CTA-local only: the producer's TMA copies take no multicast"
             )
         self.consumer_roles = tuple(roles)
 
@@ -648,9 +609,7 @@ class Channel:
         if self.turns(side) > 1:
             # Rotating instances contribute equally: count epoch 0's owner and all joiners.
             bound = [(ri, slot) for ri, slot in bound if self.epoch_walk(side, ri)[0] == 0]
-        return [
-            sum(contribution(ri) for ri, slot in bound if slot in (None, j)) for j in range(self.n)
-        ]
+        return [sum(contribution(ri) for ri, slot in bound if slot in (None, j)) for j in range(self.n)]
 
     def named_counts(self) -> list[int]:
         """Per-slot thread count of a named channel's barriers: producers plus consumers."""
@@ -671,8 +630,7 @@ class Slots(Channel):
         for side in SIDES:
             if self.sharing(side) is not Sharing.JOIN:
                 raise ValueError(
-                    f"{side}_sharing={self.sharing(side)} needs a Ring: a Slots caller names the "
-                    "slot itself"
+                    f"{side}_sharing={self.sharing(side)} needs a Ring: a Slots caller names the slot itself"
                 )
         self.fixed = True
         if self.n > 31:
@@ -729,14 +687,9 @@ class Barriers:
             if (
                 not isinstance(self.labels, (list, tuple))
                 or len(self.labels) != self.n
-                or any(
-                    not isinstance(s, str) or not s.strip() or s.splitlines() != [s]
-                    for s in self.labels
-                )
+                or any(not isinstance(s, str) or not s.strip() or s.splitlines() != [s] for s in self.labels)
             ):
-                raise ValueError(
-                    f"Barriers needs {self.n} non-empty single-line labels, got {self.labels!r}"
-                )
+                raise ValueError(f"Barriers needs {self.n} non-empty single-line labels, got {self.labels!r}")
             self.labels = tuple(self.labels)
 
 
@@ -800,9 +753,7 @@ class _Stage:
             self._record_raw(b)
         return project(tensor, axis, self.index, coord)
 
-    def access(
-        self, name: str | None = None, *, read: bool = False, write: bool = False, by="threads"
-    ):
+    def access(self, name: str | None = None, *, read: bool = False, write: bool = False, by="threads"):
         """Annotate an access to buffer ``name`` at this stage made through a tensor obtained
         elsewhere (for example a TMA copy function that selects the stage itself). No IR."""
         if not (read or write):
@@ -814,14 +765,10 @@ class _Stage:
         buffers, chan = self._end._buffers, self._end._chan
         if name is None:
             if len(buffers) != 1:
-                raise ProtocolError(
-                    f"channel {chan.name} has buffers {sorted(buffers)}; name the one to view"
-                )
+                raise ProtocolError(f"channel {chan.name} has buffers {sorted(buffers)}; name the one to view")
             name = next(iter(buffers))
         if name not in buffers:
-            raise ProtocolError(
-                f"channel {chan.name} has no buffer {name!r} (have {sorted(buffers)})"
-            )
+            raise ProtocolError(f"channel {chan.name} has no buffer {name!r} (have {sorted(buffers)})")
         return name, buffers[name]
 
     def _record_access(self, b: StageBuffer, read: bool, write: bool, by):
@@ -857,9 +804,7 @@ class Handle(_Stage):
     ``commit``/``release`` that passes its own replaces it.
     """
 
-    def __init__(
-        self, end, index, phase, label, is_producer: bool, opened: bool = True, skip=None
-    ):
+    def __init__(self, end, index, phase, label, is_producer: bool, opened: bool = True, skip=None):
         self._end = end
         self.index = index
         self.phase = phase
@@ -906,9 +851,7 @@ class Handle(_Stage):
         return new
 
     def describe(self) -> str:
-        return (
-            f"{self._end._chan.name}[{self._label}] {'acquire' if self._is_producer else 'wait'}"
-        )
+        return f"{self._end._chan.name}[{self._label}] {'acquire' if self._is_producer else 'wait'}"
 
     @property
     def full_barrier(self):
@@ -1071,10 +1014,7 @@ class Span(Handle):
         return f"{self._end._chan.name}[{self._label}] span"
 
     def _where(self, op: str) -> str:
-        return (
-            f"{self._end._trace.role_name}: {self.describe()} opened at {self.rec.site}: "
-            f"{op} at {user_site()}"
-        )
+        return f"{self._end._trace.role_name}: {self.describe()} opened at {self.rec.site}: {op} at {user_site()}"
 
     def _check_begun(self):
         if self._progress.begin_site is None:
@@ -1104,10 +1044,7 @@ class Span(Handle):
         """Wait for the stage (producer: empty, consumer: full) when ``i == 0``."""
         progress = self._progress
         if progress.begin_site is not None:
-            raise ProtocolError(
-                f"{self._where('begin()')} after begin() at {progress.begin_site}; a span "
-                "waits once"
-            )
+            raise ProtocolError(f"{self._where('begin()')} after begin() at {progress.begin_site}; a span waits once")
         self._trips(i, "begin")
         progress.begin_site, progress.loop = user_site(), current_block()
         self._end._check_hold(self.rec.slot, "span begin", self.rec.order)
@@ -1150,8 +1087,7 @@ class Span(Handle):
             trips = self._trips(i, op)
             if current_block() != progress.loop:
                 raise ProtocolError(
-                    f"{self._where(f'{op}(i)')} is in another loop than begin() at "
-                    f"{progress.begin_site}"
+                    f"{self._where(f'{op}(i)')} is in another loop than begin() at {progress.begin_site}"
                 )
             if trips > 1:
                 self.rec.held_in = progress.loop  # signals only in the loop's last trip
@@ -1211,9 +1147,7 @@ class Preview(_Stage):
             self._read_only("view(..., write=True)" if write else "view(..., read=False)")
         return super().view(name, *coord, read=True, by=by)
 
-    def access(
-        self, name: str | None = None, *, read: bool = True, write: bool = False, by="threads"
-    ):
+    def access(self, name: str | None = None, *, read: bool = True, write: bool = False, by="threads"):
         """Annotate a read of buffer ``name`` at the previewed stage (as ``Handle.access``)."""
         if write or not read:
             self._read_only("access(..., write=True)" if write else "access(..., read=False)")
@@ -1334,9 +1268,7 @@ class Token:
             copy._stale = "a branch merged it"
             return copy
         if self._why_stale() is not None:
-            copy._stale = self._stale or (
-                f"the value entering at {user_site()} (probed at {self._site}) is stale"
-            )
+            copy._stale = self._stale or (f"the value entering at {user_site()} (probed at {self._site}) is stale")
         if _region_op(block) in ("scf.for", "scf.while"):  # into a loop body: the back-edge
             self._bodies.append((block, copy._stale))  # is checked when the body uses it
             copy._carried_in = block
@@ -1430,9 +1362,7 @@ class _End:
                     f"buffer {name!r} (have {sorted(k for k, b in self._buffers.items() if b.storage)})"
                 )
             if not isinstance(part, StageView):
-                raise ProtocolError(
-                    f"{chan.name}.views({name}=...) takes a StageView, got {type(part).__name__}"
-                )
+                raise ProtocolError(f"{chan.name}.views({name}=...) takes a StageView, got {type(part).__name__}")
             extent = stage_extent(part.tensor, part.axis, f"{chan.name}.views({name}=...)")
             if extent != chan.n:
                 raise ProtocolError(
@@ -1449,9 +1379,7 @@ class _End:
             )
         if handle is not None and isinstance(self._chan.producer, Tma):
             # The pointer a TMA copy completes on: where liveness places the stage's fill.
-            self._trace.record(
-                self._chan.name, "tma pointer", handle._label, order=handle.rec.order
-            )
+            self._trace.record(self._chan.name, "tma pointer", handle._label, order=handle.rec.order)
         else:
             self._trace.record(self._chan.name, "barrier pointer", None)
 
@@ -1631,9 +1559,7 @@ class _End:
             # (same offset) receives the arrival.
             key = "full_mask" if isinstance(self, ProducerEnd) else "empty_mask"
             multicast = cluster is not None and (
-                cluster.pair
-                or any(cs != (r,) for r, cs in targets.items())
-                or key in (self._chan.override or {})
+                cluster.pair or any(cs != (r,) for r, cs in targets.items()) or key in (self._chan.override or {})
             )
             if multicast and isinstance(mask, dict):
                 mask = rank_value({r: mask[r] for r in self.ctas}, cluster_rank)
@@ -1687,9 +1613,7 @@ class _End:
             self._state = self._state ^ (1 << slot)
         elif self._stride == self._chan.n > 1 and not self._rec.resets:
             # A full lap keeps the stage. After raw state access, preserve in-place advance.
-            self._state = pipeline.PipelineState(
-                self._stride, self._state.count + self._stride, index, phase ^ 1
-            )
+            self._state = pipeline.PipelineState(self._stride, self._state.count + self._stride, index, phase ^ 1)
         else:
             advance_state(self._state, self._stride)
         self._advanced(slot, 1 if self._chan.fixed else self._stride)
@@ -1731,9 +1655,7 @@ class _End:
                 continue
             # Only a wait that runs in every trip of the span's loop provably runs before its
             # last-trip signal.
-            if held.closed_at is not None and (
-                held.held_in is None or current_block() != held.held_in
-            ):
+            if held.closed_at is not None and (held.held_in is None or current_block() != held.held_in):
                 continue
             apart = sum(n for n, block in steps[held.order : step] if block in enclosing)
             if apart < lap:
@@ -1830,9 +1752,7 @@ class _End:
             raise ProtocolError(f"{where}: this token was not returned by {chan.name}.{probe}()")
         self._check_slot(slot, op)
         if token._key != slot:
-            raise ProtocolError(
-                f"{where}: the token probed slot {token._key} (at {token._site}), not {slot}"
-            )
+            raise ProtocolError(f"{where}: the token probed slot {token._key} (at {token._site}), not {slot}")
         if token._stale is not None:
             raise ProtocolError(
                 f"{where}: the token probed at {token._site} was carried through a loop or "
@@ -1931,9 +1851,7 @@ class ProducerEnd(_End):
         loop: ``begin(i)`` waits until it is empty in the first iteration, ``commit(i)``
         publishes it in the last (``commit()`` after the loop). ``skip_fence`` as for
         ``acquire``."""
-        return self._span(
-            slot, "acquire", fence_skip(skip_fence, reason, f"{self._chan.name}.span")
-        )
+        return self._span(slot, "acquire", fence_skip(skip_fence, reason, f"{self._chan.name}.span"))
 
     def _arm(self, full, skip=None):
         """Expect the stage's transaction bytes on every waited full barrier. In a cross-CTA
@@ -1961,9 +1879,7 @@ class ProducerEnd(_End):
         role exit on pair-scoped channels whose consumer signals from another CTA.
         ``skip_fence="after"`` and ``reason`` as for ``acquire``."""
         if self._chan.named:
-            raise ProtocolError(
-                f"{self._chan.name}.tail() needs empty mbarriers, not sync='named'"
-            )
+            raise ProtocolError(f"{self._chan.name}.tail() needs empty mbarriers, not sync='named'")
         skip = fence_skip(skip_fence, reason, f"{self._chan.name}.tail", ("after",))
         self._check_current()
         self._trace.record(self._chan.name, "tail", None)
@@ -2191,9 +2107,7 @@ def _named_sync(barrier_id, threads: int):
     """Unaligned ``barrier.cta.sync``: roles reach a named barrier (a channel's, a
     ``NamedBarrier``, TMEM teardown) from different code sites, and lanes of one warp may
     arrive from divergent paths."""
-    _nvvm.barrier_cta_sync(
-        Int32(barrier_id).ir_value(), thread_count=Int32(threads).ir_value(), aligned=False
-    )
+    _nvvm.barrier_cta_sync(Int32(barrier_id).ir_value(), thread_count=Int32(threads).ir_value(), aligned=False)
 
 
 def _named_arrive(barrier_id, threads: int):

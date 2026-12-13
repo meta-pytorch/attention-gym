@@ -59,10 +59,7 @@ def _function_reference(fn: Callable[..., Any]) -> tuple[str, str]:
     module = fn.__module__
     qualname = fn.__qualname__
     if module == "__main__" or "<locals>" in qualname:
-        raise ValueError(
-            "parallel CuTeDSL compile functions must be decorated at module scope "
-            "in an importable module"
-        )
+        raise ValueError("parallel CuTeDSL compile functions must be decorated at module scope in an importable module")
     if not callable(getattr(fn, "precompile", None)):
         raise TypeError("precompile_many() requires a function decorated with jit_cache")
     return module, qualname
@@ -101,9 +98,7 @@ def _driver_error(returncode: int, stdout: str, stderr: str) -> str:
     return "\n".join(details) or f"compiler process exited with status {returncode}"
 
 
-def _run_driver(
-    command: list[str], timeout: float | None, poll: Callable[[], None]
-) -> tuple[int, str, str]:
+def _run_driver(command: list[str], timeout: float | None, poll: Callable[[], None]) -> tuple[int, str, str]:
     """Run the compiler process, calling ``poll`` between waits; its exit status and output.
 
     Its forked workers hold cache locks and its output pipes, so a timeout, an interruption or a
@@ -248,9 +243,7 @@ def _precompile_calls(
             + _driver_error(returncode, stdout, stderr)
         )
     if returncode != 0:
-        raise RuntimeError(
-            "parallel CuTeDSL precompilation failed:\n" + _driver_error(returncode, stdout, stderr)
-        )
+        raise RuntimeError("parallel CuTeDSL precompilation failed:\n" + _driver_error(returncode, stdout, stderr))
     report()
     return target
 

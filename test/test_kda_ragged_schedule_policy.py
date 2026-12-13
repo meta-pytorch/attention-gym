@@ -37,29 +37,19 @@ MANY_SEQUENCE_SHAPES = {
 def resolve_on_sm100(monkeypatch, subtasks, lengths, request, *, auto_persistent):
     """Resolve the flat plan for one packed shape as an SM100 device would."""
     monkeypatch.setattr(chunk_scheduler, "_multiprocessor_count", lambda device: SM100_SM_COUNT)
-    metadata = RaggedChunkMetadata(
-        None, None, chunk_capacity(sum(lengths), len(lengths), CHUNK_SIZE), CHUNK_SIZE
-    )
-    return GridScheduler(metadata).resolve_flat(
-        request, subtasks, "cuda", auto_persistent=auto_persistent
-    )
+    metadata = RaggedChunkMetadata(None, None, chunk_capacity(sum(lengths), len(lengths), CHUNK_SIZE), CHUNK_SIZE)
+    return GridScheduler(metadata).resolve_flat(request, subtasks, "cuda", auto_persistent=auto_persistent)
 
 
 @pytest.mark.parametrize("shape", sorted(MANY_SEQUENCE_SHAPES))
 def test_heavy_ragged_kernels_stay_static_under_auto(monkeypatch, shape):
     subtasks, lengths = MANY_SEQUENCE_SHAPES[shape]
-    generic = resolve_on_sm100(
-        monkeypatch, subtasks, lengths, ScheduleRequest.AUTO, auto_persistent=True
-    )
+    generic = resolve_on_sm100(monkeypatch, subtasks, lengths, ScheduleRequest.AUTO, auto_persistent=True)
     # The generic wave rule alone would pick the slower persistent variant here.
     assert generic is not None and generic > 0
-    static = resolve_on_sm100(
-        monkeypatch, subtasks, lengths, ScheduleRequest.AUTO, auto_persistent=False
-    )
+    static = resolve_on_sm100(monkeypatch, subtasks, lengths, ScheduleRequest.AUTO, auto_persistent=False)
     assert static is None
-    explicit = resolve_on_sm100(
-        monkeypatch, subtasks, lengths, ScheduleRequest.PERSISTENT, auto_persistent=False
-    )
+    explicit = resolve_on_sm100(monkeypatch, subtasks, lengths, ScheduleRequest.PERSISTENT, auto_persistent=False)
     assert explicit == generic
 
 
@@ -111,16 +101,12 @@ def test_public_chunk_kda_schedule_option_selects_kernels(monkeypatch):
     for module, name in persistent_kernels.items():
         monkeypatch.setattr(module, name, RecordingKernel(name, getattr(module, name)))
 
-    q, k, v, gate, beta = make_kda_test_inputs(
-        2048, heads=2, normalize_qk=True, requires_grad=True
-    )
+    q, k, v, gate, beta = make_kda_test_inputs(2048, heads=2, normalize_qk=True, requires_grad=True)
     cu_seqlens = cumulative_sequence_offsets([700, 1348])
     results = {}
     for schedule in ("auto", "static", "persistent"):
         launches.clear()
-        output = chunk_kda(
-            q, k, v, gate, beta, cu_seqlens=cu_seqlens, kernel_options={"schedule": schedule}
-        )[0]
+        output = chunk_kda(q, k, v, gate, beta, cu_seqlens=cu_seqlens, kernel_options={"schedule": schedule})[0]
         forward_launches = list(launches)
         grads = torch.autograd.grad(output.float().sum(), (q, k, v, gate, beta))
         backward_launches = launches[len(forward_launches) :]

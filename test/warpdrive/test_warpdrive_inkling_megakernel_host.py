@@ -30,9 +30,7 @@ def test_pytorch_paths_import_without_cutedsl():
         "from attn_gym.warpdrive.examples.megakernel.spec import SpecStep\n"
         "from attn_gym.warpdrive.examples.inkling_megakernel.chat import reply_parts\n"
     )
-    result = subprocess.run(
-        [sys.executable, "-c", probe], check=False, capture_output=True, text=True
-    )
+    result = subprocess.run([sys.executable, "-c", probe], check=False, capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
 
 

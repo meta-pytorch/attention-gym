@@ -18,9 +18,7 @@ gpu = pytest.mark.skipif(not CUDA, reason="NVIDIA SM80+ required")
 def test_indexer_batch_and_paged_whole_bits(backend, zero_weights):
     if backend == "cute" and torch.cuda.get_device_capability()[0] != 10:
         pytest.skip("CuTe selector requires SM100")
-    args = make_paged_indexer_test_inputs(
-        (1,), (4096,), heads=4, head_dim=128, page_size=64, tail=0
-    )
+    args = make_paged_indexer_test_inputs((1,), (4096,), heads=4, head_dim=128, page_size=64, tail=0)
     q, cache, weights, table, _cu_q, used = args
     if zero_weights:
         weights.zero_()
@@ -113,9 +111,7 @@ def test_dense_strided_inputs_skip_copies(ratio):
     keys = torch.randn(batch, tokens // ratio, dim, device="cuda", dtype=q.dtype)
     torch.cuda.reset_peak_memory_stats()
     before = torch.cuda.memory_allocated()
-    ids = lightning_indexer(
-        q, keys, weights, topk, causal=True, compress_ratio=ratio, kernel_options=OPTIONS
-    )
+    ids = lightning_indexer(q, keys, weights, topk, causal=True, compress_ratio=ratio, kernel_options=OPTIONS)
     extra = torch.cuda.max_memory_allocated() - before
     # Allow the output, score slab and offsets, but not even a copy of the smaller operand.
     assert extra < weights.nbytes
@@ -219,9 +215,7 @@ def test_indexer_opcheck_and_noncausal(permuted):
     from attn_gym.sparse.indexer.ops import _indexer_op, _paged_indexer_op
 
     args = make_paged_indexer_test_inputs(heads=4, head_dim=16, permuted=permuted)
-    torch.library.opcheck(
-        _paged_indexer_op, (*args, 7, 4, None, "triton"), {"batch_invariant": True}
-    )
+    torch.library.opcheck(_paged_indexer_op, (*args, 7, 4, None, "triton"), {"batch_invariant": True})
     q = torch.randn(2, 17, 4, 16, device="cuda", dtype=torch.bfloat16)
     k = torch.randn(2, 17, 16, device="cuda", dtype=q.dtype)
     w = torch.ones(q.shape[:-1], device="cuda", dtype=q.dtype)
@@ -255,9 +249,7 @@ def test_batch_invariant_validation(value):
 def test_invariant_large_reservation(backend):
     if backend == "cute" and torch.cuda.get_device_capability()[0] != 10:
         pytest.skip("CuTe selector requires SM100")
-    args = list(
-        make_paged_indexer_test_inputs((1, 1), (2, 2), heads=1, head_dim=16, compress_ratio=1)
-    )
+    args = list(make_paged_indexer_test_inputs((1, 1), (2, 2), heads=1, head_dim=16, compress_ratio=1))
     args[0].fill_(1)
     args[1].zero_()
     args[1][args[3][0, 0], 1] = 1
@@ -265,7 +257,5 @@ def test_invariant_large_reservation(backend):
     args[2].fill_(1)
     # 65,536 score tiles do not fit on CUDA grid Y; only the first page of each row is live.
     args[3] = torch.nn.functional.pad(args[3], (0, 32768 - args[3].size(1)), value=-1)
-    ids = paged_lightning_indexer(
-        *args, topk=1, compress_ratio=1, kernel_options={**OPTIONS, "backend": backend}
-    )
+    ids = paged_lightning_indexer(*args, topk=1, compress_ratio=1, kernel_options={**OPTIONS, "backend": backend})
     assert ids.tolist() == [[1], [0]]

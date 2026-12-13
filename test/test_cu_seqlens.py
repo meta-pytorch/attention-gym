@@ -20,9 +20,7 @@ def test_paged_metadata_accepts_empty_sequences_and_strided_page_tables():
     cu = torch.zeros(3, dtype=torch.int32)
     lengths = torch.zeros(2, dtype=torch.int32)
     table = torch.zeros((2, 4), dtype=torch.int32)[:, ::2]
-    validate_paged_metadata(
-        cu[:1], lengths[:0], ("block_table", table[:0]), device=cu.device, reference_name="query"
-    )
+    validate_paged_metadata(cu[:1], lengths[:0], ("block_table", table[:0]), device=cu.device, reference_name="query")
     validate_paged_metadata(
         cu,
         lengths,

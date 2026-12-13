@@ -25,9 +25,7 @@ def main(
     csv_path: Annotated[Path | None, typer.Option("--csv", help="Also write rows as CSV.")] = None,
     plot_path: Annotated[
         Path | None,
-        typer.Option(
-            "--plot", help="Write step time, throughput, and memory vs world size (matplotlib)."
-        ),
+        typer.Option("--plot", help="Write step time, throughput, and memory vs world size (matplotlib)."),
     ] = None,
 ) -> None:
     rows = [json.loads(path.read_text()) for path in files]
@@ -88,9 +86,7 @@ def _plot(rows: list[dict], path: Path) -> None:
     for (tokens, mode), group in _grouped(rows):
         worlds = [row["world_size"] for row in group]
         label = f"{mode} · {tokens / 2**20:g}M tokens"
-        axes[0].plot(
-            worlds, [row["step_ms_mean"] for row in group], styles.get(mode, "o-"), label=label
-        )
+        axes[0].plot(worlds, [row["step_ms_mean"] for row in group], styles.get(mode, "o-"), label=label)
         axes[1].plot(
             worlds,
             [row["tokens_per_s"] / 1e6 for row in group],

@@ -122,15 +122,11 @@ def make_fake_tma_slots(rows=None):
     """The compile-time stand-in of a slot buffer of ``rows`` (default: a fresh symbolic
     extent) compact, 128-byte aligned descriptors."""
     rows = cute.sym_int() if rows is None else rows
-    return make_fake_compact_tensor(
-        cutlass.Int64, (rows, DESCRIPTOR_WORDS), assumed_align=DESCRIPTOR_WORDS * 8
-    )
+    return make_fake_compact_tensor(cutlass.Int64, (rows, DESCRIPTOR_WORDS), assumed_align=DESCRIPTOR_WORDS * 8)
 
 
 @cute.jit
-def _slot_region(
-    slots: cute.Tensor, index: cutlass.Constexpr[int], edge: cutlass.Constexpr[int], keys
-) -> cute.Tensor:
+def _slot_region(slots: cute.Tensor, index: cutlass.Constexpr[int], edge: cutlass.Constexpr[int], keys) -> cute.Tensor:
     """Ragged tensor ``index``'s ``(edge, keys, DESCRIPTOR_WORDS)`` region of a
     ``(rows, DESCRIPTOR_WORDS)`` slot buffer (``tma_slot_rows`` rows). Strides and offsets
     are Int64: a launch with many keys can pass ``2**31`` words."""
@@ -280,9 +276,7 @@ def _box_rows(rt: RaggedTma, box: cute.Tensor, rows, coord: tuple):
     shape = box_shape(box)
     expected = cute.rank(rt.view) - 2  # view: (tokens, *modes 1..R-1, select)
     if cutlass.const_expr(len(coord) != expected):
-        raise ValueError(
-            f"ragged TMA coord {coord} needs {expected} entries, one per tensor mode after tokens"
-        )
+        raise ValueError(f"ragged TMA coord {coord} needs {expected} entries, one per tensor mode after tokens")
     # local_tile takes coordinates past the box's modes as element indices
     return cute.local_tile(tail_rows(rt, start, start + valid), shape, (0, *coord))
 
@@ -320,9 +314,7 @@ def ragged_store(rt: RaggedTma, src: cute.Tensor, rows, coord: tuple, desc):
     tma_store(rt.atom, src, _box_rows(rt, src, rows, coord), desc)
 
 
-def ragged_load_boxes(
-    rt: RaggedTma, boxes, rows, rest: tuple, barrier, desc, first_col=0, *, multicast=None
-):
+def ragged_load_boxes(rt: RaggedTma, boxes, rows, rest: tuple, barrier, desc, first_col=0, *, multicast=None):
     """``ragged_load`` the 2-D ``boxes`` from consecutive column boxes from ``first_col``, at
     coordinates ``rest`` of the modes after the columns."""
     for col, dst in enumerate(boxes):

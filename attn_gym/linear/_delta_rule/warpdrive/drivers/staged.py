@@ -106,9 +106,7 @@ def _apply_maps(
     h]``. With ``SEQUENCE_SLOTS``, slot ``pieces + s`` does the same for sequence ``s`` with
     ``sequence_maps`` into ``sequence_out``, an empty sequence copying. ``SEQ_BLOCK`` is
     ``summary.split_sequence_block``."""
-    state_strides = offset_strides(
-        (state_stride_seq, state_stride_head, state_stride_row), USE_INT64_OFFSETS
-    )
+    state_strides = offset_strides((state_stride_seq, state_stride_head, state_stride_row), USE_INT64_OFFSETS)
     slot, head = tl.program_id(0), tl.program_id(1)
     row_tile = tl.program_id(2)
     if USE_INT64_OFFSETS:
@@ -154,9 +152,7 @@ def _apply_maps(
 
 
 @triton.jit(do_not_specialize=["sequences", "tokens", "row"])
-def _zero_tail(
-    rows, cu, sequences, tokens, row, BLOCK: tl.constexpr, USE_INT64_OFFSETS: tl.constexpr
-):
+def _zero_tail(rows, cu, sequences, tokens, row, BLOCK: tl.constexpr, USE_INT64_OFFSETS: tl.constexpr):
     """Zero ``rows`` (``tokens`` rows of ``row`` elements) past the stream end ``cu[sequences]``,
     which no piece writes, in a grid-stride loop."""
     block_stride = offset_strides((BLOCK,), USE_INT64_OFFSETS)[0]
@@ -251,14 +247,10 @@ def plan(variant: _Variant, v: torch.Tensor, cu_seqlens: torch.Tensor) -> _Launc
     sequences = cu_seqlens.shape[0] - 1
     with initialized_cuda_device(v):
         device = cu_seqlens.device
-        span = summary.summary_span(
-            tokens, sequences, heads, device, b_t=variant.chunk, cost=variant.cost
-        )
+        span = summary.summary_span(tokens, sequences, heads, device, b_t=variant.chunk, cost=variant.cost)
         if not span:
             return None
-        return _Launch.prepare(
-            cu_seqlens, tokens, heads, None, variant.chunk, variant.cost, destinations=True
-        )
+        return _Launch.prepare(cu_seqlens, tokens, heads, None, variant.chunk, variant.cost, destinations=True)
 
 
 def plan_tables(launch: _Launch | None) -> tuple[torch.Tensor | None, ...]:
@@ -271,14 +263,11 @@ def restore_plan(tape: NamedTuple, *, batch_invariant: bool) -> _Launch | None:
     forward even when its own flag is False; it cannot pin a forward that ran unpinned."""
     if batch_invariant and not tape.batch_invariant:
         raise ValueError(
-            "kernel_options['batch_invariant']=True does not match the saved tape, whose "
-            "forward ran without it"
+            "kernel_options['batch_invariant']=True does not match the saved tape, whose forward ran without it"
         )
     if tape.plan_work_items is None:
         return None
-    return _Launch.restore(
-        tape.plan_work_items, tape.plan_work_count, tape.plan_cu_pieces, tape.plan_main_rows
-    )
+    return _Launch.restore(tape.plan_work_items, tape.plan_work_count, tape.plan_cu_pieces, tape.plan_main_rows)
 
 
 def _launchable(variant: _Variant, launch: _Launch | None, *operands: torch.Tensor) -> bool:
@@ -346,13 +335,9 @@ def _forward_pieces(
     split summaries do."""
     heads, dim_v = v.shape[1:]
     dim_k = k.shape[-1]
-    forward = _ForwardMaps.allocate(
-        launch, cu_seqlens.shape[0] - 1, heads, dim_v, dim_k, k.device, fastmath=fastmath
-    )
+    forward = _ForwardMaps.allocate(launch, cu_seqlens.shape[0] - 1, heads, dim_v, dim_k, k.device, fastmath=fastmath)
     summarize(forward.bias, forward.transition)
-    prefix = torch.empty(
-        launch.map_rows, heads, dim_v + dim_k, dim_k, dtype=torch.float32, device=k.device
-    )
+    prefix = torch.empty(launch.map_rows, heads, dim_v + dim_k, dim_k, dtype=torch.float32, device=k.device)
     forward.compose(launch, prefix=prefix)
     return ForwardPieces(launch, prefix, forward.maps, tinv)
 
@@ -467,22 +452,16 @@ def _backward_pieces(
     device = k.device
     shape = (cu_seqlens.shape[0] - 1, heads, dim_v, dim_k)
     checkpoints = torch.empty(checkpoint_rows, heads, dim_v, dim_k, dtype=k.dtype, device=device)
-    forward = _ForwardMaps.allocate(
-        launch, shape[0], heads, dim_v, dim_k, device, fastmath=fastmath
-    )
+    forward = _ForwardMaps.allocate(launch, shape[0], heads, dim_v, dim_k, device, fastmath=fastmath)
     entries = None
     if initial_state is not None:
         entries = torch.empty(launch.map_rows, *shape[1:], dtype=torch.float32, device=device)
 
     def local(prefix: torch.Tensor) -> None:
-        states, _ = _piece_states(
-            launch, prefix, initial_state, cu_seqlens, "initial_state", out=entries
-        )
+        states, _ = _piece_states(launch, prefix, initial_state, cu_seqlens, "initial_state", out=entries)
         recompute(states, checkpoints)
 
-    maps, suffix = summary._reverse_maps(
-        launch, forward, forward_summary, reverse_summary, local=local
-    )
+    maps, suffix = summary._reverse_maps(launch, forward, forward_summary, reverse_summary, local=local)
     return BackwardPieces(launch, suffix, maps, checkpoints, tinv)
 
 
@@ -657,9 +636,7 @@ def gdn_forward_from_pieces(
     if output_final_state:
         final = _sequence_states(cu_seqlens, heads, dim_v, dim_k, q.device)
     o = torch.empty(tokens, heads, dim_v, dtype=q.dtype, device=q.device)
-    op = gdn_prefill.GdnPrefillGmem(
-        TORCH_NAMES[q.dtype], "fp32", dim_k, dim_v, 1, True, output_final_state, False
-    )
+    op = gdn_prefill.GdnPrefillGmem(TORCH_NAMES[q.dtype], "fp32", dim_k, dim_v, 1, True, output_final_state, False)
     _, sms = op.work.launch_args(q.device)
     gdn_prefill.compile_gdn_prefill(op)(
         q, k, v, gate, None, o, states, final, pieces.tinv, launch.work_items, launch.work_count,

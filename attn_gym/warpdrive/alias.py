@@ -84,15 +84,13 @@ RULES = {
         "tcgen05.st completes only at tcgen05.wait::st; a thread handing stored columns to "
         "another thread or to tcgen05.mma waits (warpdrive's tmem_store fence) before it "
         "signals.",
-        f"PTX ISA 9.5 9.7.18.6.2.1.2 and 9.7.18.6.3 "
-        f"({PTX}#tcgen05-memory-consistency-model-inter-thread-sync)",
+        f"PTX ISA 9.5 9.7.18.6.2.1.2 and 9.7.18.6.3 ({PTX}#tcgen05-memory-consistency-model-inter-thread-sync)",
     ),
     "tmem_load": Rule(
         "tcgen05.ld completes only at tcgen05.wait::ld; a thread handing loaded columns to a "
         "later writer waits (warpdrive's tmem_load fence) before it signals, or stores from the "
         "same warp afterwards and waits for that store (ld -> st is pipelined).",
-        f"PTX ISA 9.5 9.7.18.6.2 and 9.7.18.6.3 "
-        f"({PTX}#tcgen05-memory-consistency-model-inter-thread-sync)",
+        f"PTX ISA 9.5 9.7.18.6.2 and 9.7.18.6.3 ({PTX}#tcgen05-memory-consistency-model-inter-thread-sync)",
     ),
     "complete_tx": Rule(
         "A TMA load's complete-tx publishes only that copy's bytes on its barrier; it does not "
@@ -113,8 +111,7 @@ RULES = {
         "pipelined; PTX also requires tcgen05.wait::ld/st before that sync, which the "
         "diagnostic assumes rather than checks, and tcgen05.fence::before/after_thread_sync "
         "around it, which the recorded barriers of a tcgen05 role emit.",
-        f"PTX ISA 9.5 9.7.18.6.2 and 9.7.18.6.3 "
-        f"({PTX}#tcgen05-memory-consistency-model-inter-thread-sync)",
+        f"PTX ISA 9.5 9.7.18.6.2 and 9.7.18.6.3 ({PTX}#tcgen05-memory-consistency-model-inter-thread-sync)",
     ),
     "stages": Rule(
         "A ring hands over one stage at a time: overlapping buffers bound to one channel must "
@@ -175,9 +172,7 @@ def named_barrier(barrier_id: int, number_of_threads: int, *, skip_fence=None, r
     cute.arch.barrier(barrier_id=barrier_id, number_of_threads=number_of_threads)
     after_sync(trace, skip)
     # Static IDs can be checked for collisions with allocated barriers.
-    _record(
-        "barrier", threads=number_of_threads, id=barrier_id if type(barrier_id) is int else None
-    )
+    _record("barrier", threads=number_of_threads, id=barrier_id if type(barrier_id) is int else None)
 
 
 # Per-role trace data
@@ -371,11 +366,7 @@ def declared_pairs(kernel) -> list[tuple[str, tuple[str, str]]]:
         for x, y in combinations(plan.regions.values(), 2):
             if x.alias_of is None and y.alias_of is None:
                 continue  # non-alias regions are disjoint
-            spans = [
-                range(plan.col(r.name, j), plan.col(r.name, j) + r.cols)
-                for r in (x, y)
-                for j in range(r.slots)
-            ]
+            spans = [range(plan.col(r.name, j), plan.col(r.name, j) + r.cols) for r in (x, y) for j in range(r.slots)]
             xs, ys = spans[: x.slots], spans[x.slots :]
             if any(_overlap(p, q) for p in xs for q in ys):
                 pairs.append(("tmem", (y.name, x.name)))
@@ -401,17 +392,12 @@ def _parts(kernel, ev, role: RoleEvents) -> list:
         warps = ev.data["warps"] or role.warps
         if not set(warps) <= set(role.warps):
             raise ProtocolError(
-                f"{role.name}: access to {name} @ {ev.site} names warps {warps}, outside the "
-                f"role's warps {role.warps}"
+                f"{role.name}: access to {name} @ {ev.site} names warps {warps}, outside the role's warps {role.warps}"
             )
         for w in warps:
             lanes = ev.data["lanes"]
             if lanes is None:
-                lanes = (
-                    range(128)
-                    if ev.data["agent"] == "umma"
-                    else range(32 * (w % 4), 32 * (w % 4) + 32)
-                )
+                lanes = range(128) if ev.data["agent"] == "umma" else range(32 * (w % 4), 32 * (w % 4) + 32)
             cols = ev.data["cols"]
             cols = range(width) if cols is None else _span(cols, w)
             lanes = _span(lanes, w)
@@ -443,12 +429,7 @@ def smem_stage_parts(res, role: RoleEvents, chan, producer: bool) -> list:
 
 def _conflicts(a: Access, b: Access) -> list[tuple]:
     """Warp pairs whose footprints overlap (``(None, None)`` for SMEM)."""
-    return [
-        (wa, wb)
-        for wa, la, sa in a.parts
-        for wb, lb, sb in b.parts
-        if _overlap(la, lb) and _overlap(sa, sb)
-    ]
+    return [(wa, wb) for wa, la, sa in a.parts for wb, lb, sb in b.parts if _overlap(la, lb) and _overlap(sa, sb)]
 
 
 # Completion of one access at a signal (the first hop of an ordering edge)
@@ -578,9 +559,7 @@ def completion(
         )
     if a.agent == "tma":
         if mech not in THREAD_SIGNALS:
-            return Finding(
-                HAZARD, "nothing waits for the TMA store's source reads", "wait_group_read"
-            )
+            return Finding(HAZARD, "nothing waits for the TMA store's source reads", "wait_group_read")
         if _bulk_done(_between(role, seq, pos_a, pos_e)):
             return None
         return Finding(
@@ -605,9 +584,7 @@ def completion(
     if a.storage[0] == "smem":  # RULES["proxy"]: a generic access before any async-proxy one
         kinds = ("smem_async",) if other.agent in ("tma", "umma") else ()
     else:
-        kinds = _required(
-            a.storage[0], (a.agent, a.read, a.write), (other.agent, other.read, other.write)
-        )
+        kinds = _required(a.storage[0], (a.agent, a.read, a.write), (other.agent, other.read, other.write))
     if not kinds:
         return None
     between = _between(role, seq, pos_a, pos_e)
@@ -674,10 +651,7 @@ def _same_period(first: Access, second: Access, warp_pairs, between=None) -> Fin
         between = first.role.events[first.index + 1 : second.index]
     ends = first.role.events[first.index], second.role.events[second.index]
     barrier = any(
-        e.kind == "barrier"
-        and e.data["threads"] == 32 * len(first.role.warps)
-        and _on_path(e, *ends)
-        for e in between
+        e.kind == "barrier" and e.data["threads"] == 32 * len(first.role.warps) and _on_path(e, *ends) for e in between
     )
     for wa, wb in warp_pairs:
         if wa != wb:  # TMEM warp indices, or (None, None) for SMEM
@@ -714,9 +688,7 @@ def _handoff_handles(acc: Access) -> list:
     # Round-robin epochs interleave roles, so this program-order handoff cannot match them.
     # _Graph._link uses guessed edges instead.
     return [
-        h
-        for h in acc.owning_handles
-        if not h.chan.internal and not h.chan.rotates and (h.chan.fixed or h.chan.n == 1)
+        h for h in acc.owning_handles if not h.chan.internal and not h.chan.rotates and (h.chan.fixed or h.chan.n == 1)
     ]
 
 
@@ -749,11 +721,7 @@ def _handoff(a: Access, b: Access, chan, slot, warp_pairs) -> list[Finding]:
         # opens. Overlapping lifetimes share one period.
         first, hf, second, hs = (a, ha, b, hb) if a.index < b.index else (b, hb, a, ha)
         close = _close_after(first.role, first.index, hf)
-        separated = (
-            hf is not hs
-            and close is not None
-            and close < _open_before(second.role, second.index, hs)
-        )
+        separated = hf is not hs and close is not None and close < _open_before(second.role, second.index, hs)
         if not separated:
             found = _same_period(first, second, warp_pairs)
             if found is not None:
@@ -786,11 +754,7 @@ def _handoff(a: Access, b: Access, chan, slot, warp_pairs) -> list[Finding]:
         seq = list(range(len(x.role.events)))
         close = _close_after(x.role, x.index, hx)
         if close is None:
-            failed.append(
-                Finding(
-                    UNVERIFIED, f"{x.describe()}: its {chan.name} handle never closes", "channel"
-                )
-            )
+            failed.append(Finding(UNVERIFIED, f"{x.describe()}: its {chan.name} handle never closes", "channel"))
             continue
         found = _completion(x, seq, x.index, close, other)
         if found is not None:
@@ -945,8 +909,7 @@ class _Graph:
                     elif chan.exclusive:
                         why = f"{label}: exclusive ring, epoch owners follow runtime skips"
                     elif chan.rotates and (
-                        src.epoch_walk(chan, producer)[1] > 1
-                        or dst.epoch_walk(chan, not producer)[1] > 1
+                        src.epoch_walk(chan, producer)[1] > 1 or dst.epoch_walk(chan, not producer)[1] > 1
                     ):
                         why = f"{label}: round-robin ring, epochs alternate between instances"
                     else:
@@ -960,9 +923,7 @@ class _Graph:
                             if len(cs) != len(ws) and cs:
                                 # Only the last wait is known to follow every traced commit.
                                 # Other pairings need guesses.
-                                why = _mismatch(
-                                    label, src, by_item, "commits", dst, waits, "waits"
-                                )
+                                why = _mismatch(label, src, by_item, "commits", dst, waits, "waits")
                                 self._guess(src, cs, dst, waits, item, why)
                             if not ws:
                                 continue
@@ -998,9 +959,7 @@ class _Graph:
         if equal:
             # A ring is exact only when no channel op sits in an inner loop.
             if not chan.fixed and any(
-                len(releases.get(i, []))
-                != len({self.seq[id(src)][p][0] for p in releases.get(i, [])})
-                for i in span
+                len(releases.get(i, [])) != len({self.seq[id(src)][p][0] for p in releases.get(i, [])}) for i in span
             ):
                 return
             distance = 1 if chan.fixed else chan.n
@@ -1248,9 +1207,7 @@ def _graph_order(graph: _Graph, x: Access, px: int, y: Access, py: int) -> tuple
     if reasons is None:
         return False, []
     if not reasons:  # a raw edge plus a failed completion: no guess involved
-        return False, failures or [
-            Finding(UNVERIFIED, f"{x.describe()} before {y.describe()}: {RAW_ONLY}", "channel")
-        ]
+        return False, failures or [Finding(UNVERIFIED, f"{x.describe()} before {y.describe()}: {RAW_ONLY}", "channel")]
     return False, [
         Finding(
             UNVERIFIED,
@@ -1337,8 +1294,7 @@ def check(view: AccessView) -> AliasReport:
         results.append(res)
         if kernel.cluster.size > 1:
             res.unverified.append(
-                f"{type(kernel.cluster).__name__} kernels are not modeled: the diagnostic "
-                "covers single-CTA kernels"
+                f"{type(kernel.cluster).__name__} kernels are not modeled: the diagnostic covers single-CTA kernels"
             )
             continue
         mine = {n: [a for a in accesses if a.storage == (kind, n)] for n in (x, y)}
@@ -1346,18 +1302,12 @@ def check(view: AccessView) -> AliasReport:
             if not mine[n]:
                 res.unverified.append(f"no annotated access to {n}")
             for role in roles:
-                raw = [
-                    e for e in role.events if e.kind == "raw" and e.data["storage"] == (kind, n)
-                ]
+                raw = [e for e in role.events if e.kind == "raw" and e.data["storage"] == (kind, n)]
                 if raw and not any(a.role is role for a in mine[n]):
-                    res.unverified.append(
-                        f"{role.name} acquires {n} without annotating its accesses @ {raw[0].site}"
-                    )
+                    res.unverified.append(f"{role.name} acquires {n} without annotating its accesses @ {raw[0].site}")
         for a in mine[x] + mine[y]:
             if a.role.raw:
-                res.unverified.append(
-                    f"raw role {a.role.name}: its synchronization is not visible"
-                )
+                res.unverified.append(f"raw role {a.role.name}: its synchronization is not visible")
         if kind == "smem":
             found = _stage_alignment(kernel, x, y)
             if isinstance(found, str):
@@ -1380,9 +1330,7 @@ def check(view: AccessView) -> AliasReport:
     return AliasReport(results)
 
 
-def _order(
-    a: Access, b: Access, warp_pairs, get_graph, raw_epochs: dict[str, str]
-) -> Finding | str | None:
+def _order(a: Access, b: Access, warp_pairs, get_graph, raw_epochs: dict[str, str]) -> Finding | str | None:
     """Return a missing edge, an unverified reason (str), or None for ordered accesses.
 
     One ordering channel shared by both accesses is enough.
@@ -1403,14 +1351,10 @@ def _order(
                 if why is None:
                     return None
                 if ring_stage:  # SMEM stages use only their own handles
-                    return (
-                        f"{a.describe()} and {b.describe()}: {why}; unknown epoch correspondence"
-                    )
+                    return f"{a.describe()} and {b.describe()}: {why}; unknown epoch correspondence"
                 continue  # another channel may still order these accesses
             found.append(failed[0])
-            if unverified is None and all(
-                f.severity != HAZARD and f.rule != "channel" for f in failed
-            ):
+            if unverified is None and all(f.severity != HAZARD and f.rule != "channel" for f in failed):
                 unverified = failed[0]
     if found and ring_stage:
         return next((f for f in found if f.severity == HAZARD), found[0])
@@ -1422,11 +1366,7 @@ def _order(
     if isinstance(graph, str):
         return graph
     try:
-        path = (
-            _same_role(graph, a, b, warp_pairs)
-            if a.role is b.role
-            else _cross_channel(graph, a, b)
-        )
+        path = _same_role(graph, a, b, warp_pairs) if a.role is b.role else _cross_channel(graph, a, b)
     except _TooLarge as exc:
         return f"{a.describe()} and {b.describe()}: {exc}; not modeled"
     if path is not None and path.rule == EPOCHS:
@@ -1447,7 +1387,6 @@ def report(rep: AliasReport, mode: str, kernel_name: str):
         names = ", ".join(f"{r.names[0]}~{r.names[1]}" for r in flagged)
         first = flagged[0].findings[0].describe()
         warnings.warn(
-            f"warpdrive: alias diagnostic flagged {names} in {kernel_name} (no error raised; see "
-            f"describe()): {first}",
+            f"warpdrive: alias diagnostic flagged {names} in {kernel_name} (no error raised; see describe()): {first}",
             stacklevel=3,
         )

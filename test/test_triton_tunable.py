@@ -34,9 +34,7 @@ def test_tuned_triton_kernel_mutates_its_output_exactly_once(isolated_winners):
     out = initial.clone()
 
     def launch():
-        accumulate[lambda meta: (triton.cdiv(meta["n"], meta["BLOCK"]),)](
-            x=x, out=out, n=1000, autotune=True
-        )
+        accumulate[lambda meta: (triton.cdiv(meta["n"], meta["BLOCK"]),)](x=x, out=out, n=1000, autotune=True)
 
     launch()  # benchmarks all three candidates, then launches the winner
     torch.testing.assert_close(out, initial + x)
@@ -60,9 +58,7 @@ def test_tuning_skips_candidates_exceeding_device_resources(isolated_winners):
 
     def launch(configs):
         tuner = TritonTuner(_row_sums_kernel, configs, key=lambda args: (args["n"],))
-        tuner[lambda meta: (triton.cdiv(meta["n"], meta["BLOCK"]),)](
-            x=x, out=out, n=1024, autotune=True
-        )
+        tuner[lambda meta: (triton.cdiv(meta["n"], meta["BLOCK"]),)](x=x, out=out, n=1024, autotune=True)
 
     launch([oversized, triton.Config({"BLOCK": 64})])
     torch.testing.assert_close(out, torch.full_like(out, 64 * 64))
@@ -87,9 +83,7 @@ def _launched_block(tuner, n=1000, *, autotune: bool) -> int:
 
 
 def test_launch_requires_the_autotune_keyword():
-    tuner = TritonTuner(
-        _write_block_kernel, [triton.Config({"BLOCK": 128})], key=lambda args: (args["n"],)
-    )
+    tuner = TritonTuner(_write_block_kernel, [triton.Config({"BLOCK": 128})], key=lambda args: (args["n"],))
     with pytest.raises(TypeError, match="autotune"):
         tuner[_block_grid](out=torch.zeros(128, device="cuda"), n=128)
 
@@ -136,9 +130,7 @@ def test_pinned_launch_skips_candidates_exceeding_device_resources(no_benchmarki
 
 
 @pytest.mark.parametrize("devices", [(0, 1), (1, 0)], ids=["fits-first", "limited-first"])
-def test_pinned_launch_picks_each_device_its_own_first_usable_candidate(
-    devices, no_benchmarking, monkeypatch
-):
+def test_pinned_launch_picks_each_device_its_own_first_usable_candidate(devices, no_benchmarking, monkeypatch):
     """Each device independently selects its first usable candidate."""
     first_usable_block = {0: 256, 1: 128}  # the first candidate does not fit device 1
     current_device = devices[0]

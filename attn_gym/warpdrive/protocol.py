@@ -210,11 +210,7 @@ def _user_frame(frame: FrameType | None = None) -> FrameType | None:
     frame = sys._getframe(1) if frame is None else frame
     while frame is not None:
         path = os.path.abspath(frame.f_code.co_filename)
-        if (
-            os.path.dirname(path) != _PACKAGE_DIR
-            and path != _CONTEXTLIB
-            and not path.startswith(_CUTEDSL_DIR)
-        ):
+        if os.path.dirname(path) != _PACKAGE_DIR and path != _CONTEXTLIB and not path.startswith(_CUTEDSL_DIR):
             return frame
         frame = frame.f_back
     return None
@@ -334,9 +330,7 @@ class Lineage:
         self._advances += 1
         self._copies[copy].seen = self._advances
 
-    def check(
-        self, copy: int, trace: RoleTrace, name: str, kind: str, returned_by: str | None = None
-    ) -> None:
+    def check(self, copy: int, trace: RoleTrace, name: str, kind: str, returned_by: str | None = None) -> None:
         """Raise if ``copy`` of ``name`` is stale.
 
         ``returned_by`` names the returning role at role exit; otherwise this is a use site.
@@ -598,8 +592,7 @@ class RoleTrace:
         site = user_site()
         if res.closed_at is not None:
             raise ProtocolError(
-                f"{self.role_name}: {res.what} closed twice: {res.closed_op} at "
-                f"{res.closed_at}, then {op} at {site}"
+                f"{self.role_name}: {res.what} closed twice: {res.closed_op} at {res.closed_at}, then {op} at {site}"
             )
         if res.region_bound and not last_trip and current_block() != res.block:
             raise ProtocolError(
@@ -616,8 +609,7 @@ class RoleTrace:
         handles = "; ".join(f"{r.what} opened at {r.site}" for r in self.open)
         if handles:
             raise ProtocolError(
-                f"{self.role_name}: handles never closed: {handles}. Close each handle in its "
-                "opening region."
+                f"{self.role_name}: handles never closed: {handles}. Close each handle in its opening region."
             )
         if self.live:
             items = "; ".join(f"{r.what} at {r.site}" for r in self.live)

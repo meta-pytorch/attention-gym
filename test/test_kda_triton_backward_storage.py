@@ -81,20 +81,12 @@ def test_portable_ragged_backward_fully_overwrites_active_outputs():
         "scale": 128**-0.5,
         "metadata": metadata,
     }
-    expected_dh, expected_initial, expected_dv = chunk_kda_bwd_delta_h_triton(
-        *delta_args, **delta_kwargs
-    )
+    expected_dh, expected_initial, expected_dv = chunk_kda_bwd_delta_h_triton(*delta_args, **delta_kwargs)
     with _poison_uninitialized_memory():
-        actual_dh, actual_initial, actual_dv = chunk_kda_bwd_delta_h_triton(
-            *delta_args, **delta_kwargs
-        )
+        actual_dh, actual_initial, actual_dv = chunk_kda_bwd_delta_h_triton(*delta_args, **delta_kwargs)
     assert expected_initial is actual_initial is None
-    torch.testing.assert_close(
-        actual_dh[:, :active_chunks], expected_dh[:, :active_chunks], rtol=0, atol=0
-    )
-    torch.testing.assert_close(
-        actual_dv[:, :active_tokens], expected_dv[:, :active_tokens], rtol=0, atol=0
-    )
+    torch.testing.assert_close(actual_dh[:, :active_chunks], expected_dh[:, :active_chunks], rtol=0, atol=0)
+    torch.testing.assert_close(actual_dv[:, :active_tokens], expected_dv[:, :active_tokens], rtol=0, atol=0)
 
     wy_args = (
         q,

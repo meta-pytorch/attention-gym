@@ -17,18 +17,10 @@ class NonPagedAttentionLayer(torch.nn.Module):
 
         # key, query, value projections for all heads, but in a batch
         total_head_dim = n_heads * head_dim
-        self.wqkv = torch.nn.Linear(
-            total_head_dim, 3 * total_head_dim, bias=False, device="cuda", dtype=dtype
-        )
-        self.wo = torch.nn.Linear(
-            total_head_dim, total_head_dim, bias=False, device="cuda", dtype=dtype
-        )
-        self.k_cache = torch.randn(
-            (bsz, n_heads, max_seq_len, head_dim), device="cuda", dtype=dtype
-        )
-        self.v_cache = torch.randn(
-            (bsz, n_heads, max_seq_len, head_dim), device="cuda", dtype=dtype
-        )
+        self.wqkv = torch.nn.Linear(total_head_dim, 3 * total_head_dim, bias=False, device="cuda", dtype=dtype)
+        self.wo = torch.nn.Linear(total_head_dim, total_head_dim, bias=False, device="cuda", dtype=dtype)
+        self.k_cache = torch.randn((bsz, n_heads, max_seq_len, head_dim), device="cuda", dtype=dtype)
+        self.v_cache = torch.randn((bsz, n_heads, max_seq_len, head_dim), device="cuda", dtype=dtype)
         self.freqs_cis = precompute_freqs_cis(block_size, self.head_dim, dtype=dtype)
 
     def forward(
@@ -49,9 +41,7 @@ class NonPagedAttentionLayer(torch.nn.Module):
         k = k.view(B, S, self.n_head, self.head_dim)
         v = v.view(B, S, self.n_head, self.head_dim)
 
-        freqs_cis = self.freqs_cis.unsqueeze(0)[
-            torch.zeros((B, 1), dtype=torch.int), input_pos
-        ]  # [B, S, D//2, 2]
+        freqs_cis = self.freqs_cis.unsqueeze(0)[torch.zeros((B, 1), dtype=torch.int), input_pos]  # [B, S, D//2, 2]
 
         q = apply_rotary_emb(q, freqs_cis)
         k = apply_rotary_emb(k, freqs_cis)
@@ -60,9 +50,7 @@ class NonPagedAttentionLayer(torch.nn.Module):
         self.k_cache[batch_idx.view(B, 1), :, input_pos] = k
         self.v_cache[batch_idx.view(B, 1), :, input_pos] = v
 
-        y = flex_attention(
-            q, self.k_cache, self.v_cache, block_mask=block_mask, score_mod=score_mod
-        )
+        y = flex_attention(q, self.k_cache, self.v_cache, block_mask=block_mask, score_mod=score_mod)
 
         y = y.transpose(1, 2).contiguous().view(B, S, -1)
 
@@ -80,12 +68,8 @@ class PagedAttentionLayer(torch.nn.Module):
 
         # key, query, value projections for all heads, but in a batch
         total_head_dim = n_heads * head_dim
-        self.wqkv = torch.nn.Linear(
-            total_head_dim, 3 * total_head_dim, bias=False, device="cuda", dtype=dtype
-        )
-        self.wo = torch.nn.Linear(
-            total_head_dim, total_head_dim, bias=False, device="cuda", dtype=dtype
-        )
+        self.wqkv = torch.nn.Linear(total_head_dim, 3 * total_head_dim, bias=False, device="cuda", dtype=dtype)
+        self.wo = torch.nn.Linear(total_head_dim, total_head_dim, bias=False, device="cuda", dtype=dtype)
 
         # allocate kv cache with batch size=1 for paged attention
         max_cached_seq_len = paged_attention.n_pages * paged_attention.page_size
@@ -107,9 +91,7 @@ class PagedAttentionLayer(torch.nn.Module):
         )
         self.paged_attention = paged_attention
 
-        self.freqs_cis = precompute_freqs_cis(
-            block_size, self.head_dim, dtype=dtype
-        )  # [block_size, D//2, 2]
+        self.freqs_cis = precompute_freqs_cis(block_size, self.head_dim, dtype=dtype)  # [block_size, D//2, 2]
 
     def forward(
         self,
@@ -128,9 +110,7 @@ class PagedAttentionLayer(torch.nn.Module):
         k = k.view(B, S, self.n_head, self.head_dim)
         v = v.view(B, S, self.n_head, self.head_dim)
 
-        freqs_cis = self.freqs_cis.unsqueeze(0)[
-            torch.zeros((B, 1), dtype=torch.int), input_pos
-        ]  # [B, S, D//2, 2]
+        freqs_cis = self.freqs_cis.unsqueeze(0)[torch.zeros((B, 1), dtype=torch.int), input_pos]  # [B, S, D//2, 2]
 
         q = apply_rotary_emb(q, freqs_cis)
         k = apply_rotary_emb(k, freqs_cis)
@@ -138,9 +118,7 @@ class PagedAttentionLayer(torch.nn.Module):
         q, k, v = (x.transpose(1, 2) for x in (q, k, v))
 
         # Comparing with NonPagedAttention, here is the only change for updating kv cache
-        self.paged_attention.assign(
-            batch_idx, input_pos, k, v, self.k_cache_paged, self.v_cache_paged
-        )
+        self.paged_attention.assign(batch_idx, input_pos, k, v, self.k_cache_paged, self.v_cache_paged)
 
         y = flex_attention(
             q,
@@ -159,9 +137,7 @@ class PagedAttentionLayer(torch.nn.Module):
 def apply_rotary_emb(x: Tensor, freqs_cis: Tensor) -> Tensor:
     # x: [B, S, H, D], freqs_cis: [B, S, D//2, 2]
     xshaped = x.float().reshape(*x.shape[:-1], -1, 2)  # [B, S, H, D//2, 2]
-    freqs_cis = freqs_cis.view(
-        xshaped.size(0), xshaped.size(1), 1, xshaped.size(3), 2
-    )  # [B, S, 1, D//2, 2]
+    freqs_cis = freqs_cis.view(xshaped.size(0), xshaped.size(1), 1, xshaped.size(3), 2)  # [B, S, 1, D//2, 2]
     x_out2 = torch.stack(
         [
             xshaped[..., 0] * freqs_cis[..., 0] - xshaped[..., 1] * freqs_cis[..., 1],
@@ -191,9 +167,7 @@ def apply_rope_scaling(freqs: torch.Tensor, rope_scaling: dict):
             new_freqs.append(freq / factor)
         else:
             assert low_freq_wavelen != high_freq_wavelen
-            smooth = (old_context_len / wavelen - low_freq_factor) / (
-                high_freq_factor - low_freq_factor
-            )
+            smooth = (old_context_len / wavelen - low_freq_factor) / (high_freq_factor - low_freq_factor)
             new_freqs.append((1 - smooth) * freq / factor + smooth * freq)
     return torch.tensor(new_freqs, dtype=freqs.dtype, device=freqs.device)
 

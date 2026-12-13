@@ -115,9 +115,7 @@ def _gather_attn_fwd(
     running_max = tl.full((BLOCK_M,), sink, tl.float32)
     running_sum = tl.full((BLOCK_M,), 1.0, tl.float32)
     # FP64 values promote the weighted sum, and a runtime loop cannot change its type.
-    accumulator = tl.zeros(
-        (BLOCK_M, BLOCK_D), tl.float64 if query.dtype == tl.float64 else tl.float32
-    )
+    accumulator = tl.zeros((BLOCK_M, BLOCK_D), tl.float64 if query.dtype == tl.float64 else tl.float32)
 
     # Each query has its own set of selected sparse entries.
     # Keep tl.range: unrolling makes compile time and code size grow with top-k.
@@ -228,10 +226,7 @@ def _resolved_sparse_tile(
         selected_idx = tl.load(selected_rows_ptr + offsets_k)
         selected_mask = dimension_mask[None, :]
     sparse_values = tl.load(
-        sparse_kv_ptr
-        + ptr_offset(
-            (batch, kv_head, selected_idx[:, None], offsets_d[None, :]), SPARSE_KV_STRIDES
-        ),
+        sparse_kv_ptr + ptr_offset((batch, kv_head, selected_idx[:, None], offsets_d[None, :]), SPARSE_KV_STRIDES),
         mask=selected_mask,
         other=0.0,
     )
@@ -239,10 +234,7 @@ def _resolved_sparse_tile(
         sparse_v = sparse_values
     else:
         sparse_v = tl.load(
-            sparse_v_ptr
-            + ptr_offset(
-                (batch, kv_head, selected_idx[:, None], offsets_d[None, :]), SPARSE_V_STRIDES
-            ),
+            sparse_v_ptr + ptr_offset((batch, kv_head, selected_idx[:, None], offsets_d[None, :]), SPARSE_V_STRIDES),
             mask=selected_mask,
             other=0.0,
         )
@@ -434,20 +426,15 @@ def _gather_attn_fwd_shared(
     elif TOPK:
         # Keep on-chip storage bounded when the selected set contains hundreds of entries.
         offsets_k = tl.arange(0, BLOCK_K)
-        for selected_start in tl.range(
-            0, tl.cast(TOPK, S.dtype), BLOCK_K, num_stages=SPARSE_STAGES
-        ):
+        for selected_start in tl.range(0, tl.cast(TOPK, S.dtype), BLOCK_K, num_stages=SPARSE_STAGES):
             selected_offsets = selected_start + offsets_k
             selected_idx = tl.load(
-                kv_indices_ptr
-                + ptr_offset((batch, sequence, selected_offsets), KV_INDICES_STRIDES),
+                kv_indices_ptr + ptr_offset((batch, sequence, selected_offsets), KV_INDICES_STRIDES),
                 mask=selected_offsets < TOPK,
                 other=-1,
             )
             selected_valid = (
-                (selected_offsets < TOPK)
-                & (selected_idx >= 0)
-                & (selected_idx < candidate_end - candidate_start)
+                (selected_offsets < TOPK) & (selected_idx >= 0) & (selected_idx < candidate_end - candidate_start)
             )
             selected_idx = tl.where(selected_valid, selected_idx, 0) + candidate_start
             # Only the shared-KV schedule reads raw indices: one KV head that is also V.
@@ -471,9 +458,7 @@ def _gather_attn_fwd_shared(
                     mask=selected_valid[:, None],
                     other=0.0,
                 )
-                logits = tl.dot(
-                    query_rope, tl.trans(sparse_rope), acc=logits, input_precision="tf32x3"
-                )
+                logits = tl.dot(query_rope, tl.trans(sparse_rope), acc=logits, input_precision="tf32x3")
             logits *= SCALE
             logits = tl.where(head_mask[:, None] & selected_valid[None, :], logits, -float("inf"))
             accumulator, running_max, running_sum = online_softmax_update(
@@ -521,9 +506,7 @@ def _gather_attn_fwd_shared(
                     mask=local_valid[:, None],
                     other=0.0,
                 )
-                logits = tl.dot(
-                    query_rope, tl.trans(local_rope), acc=logits, input_precision="tf32x3"
-                )
+                logits = tl.dot(query_rope, tl.trans(local_rope), acc=logits, input_precision="tf32x3")
             logits *= SCALE
             logits = tl.where(head_mask[:, None] & local_valid[None, :], logits, -float("inf"))
             accumulator, running_max, running_sum = online_softmax_update(
@@ -546,9 +529,7 @@ def _gather_attn_fwd_shared(
     )
 
 
-@triton.jit(
-    do_not_specialize=["LSE_BATCH_STRIDE", "LSE_HEAD_STRIDE", "num_documents", "num_tiles", "S"]
-)
+@triton.jit(do_not_specialize=["LSE_BATCH_STRIDE", "LSE_HEAD_STRIDE", "num_documents", "num_tiles", "S"])
 def _gather_attn_fwd_dense(
     query_ptr,
     sparse_kv_ptr,
@@ -593,9 +574,7 @@ def _gather_attn_fwd_dense(
     SPARSE_KV_STRIDES = offset_strides(SPARSE_KV_STRIDES, USE_INT64_OFFSETS)
     if not V_IS_K:
         SPARSE_V_STRIDES = offset_strides(SPARSE_V_STRIDES, USE_INT64_OFFSETS)
-    LSE_STRIDES = offset_strides(
-        (LSE_BATCH_STRIDE, LSE_HEAD_STRIDE, LSE_STRIDES[0]), USE_INT64_OFFSETS
-    )
+    LSE_STRIDES = offset_strides((LSE_BATCH_STRIDE, LSE_HEAD_STRIDE, LSE_STRIDES[0]), USE_INT64_OFFSETS)
 
     tile = tl.program_id(0).to(S.dtype)
     batch = tl.program_id(1)
@@ -612,10 +591,7 @@ def _gather_attn_fwd_dense(
     offsets_d = tl.arange(0, BLOCK_D)
     dimension_mask = offsets_d < D
     query = tl.load(
-        query_ptr
-        + ptr_offset(
-            (batch, heads[:, None], positions[:, None], offsets_d[None, :]), QUERY_STRIDES
-        ),
+        query_ptr + ptr_offset((batch, heads[:, None], positions[:, None], offsets_d[None, :]), QUERY_STRIDES),
         mask=row_mask[:, None] & dimension_mask[None, :],
         other=0.0,
     )
@@ -674,10 +650,7 @@ def _gather_attn_fwd_dense(
         running_max = new_max
 
     tl.store(
-        output_ptr
-        + ptr_offset(
-            (batch, heads[:, None], positions[:, None], offsets_d[None, :]), QUERY_STRIDES
-        ),
+        output_ptr + ptr_offset((batch, heads[:, None], positions[:, None], offsets_d[None, :]), QUERY_STRIDES),
         accumulator / tl.where(running_sum > 0, running_sum, 1.0)[:, None],
         mask=row_mask[:, None] & dimension_mask[None, :],
     )
@@ -752,9 +725,7 @@ def _gather_attn_fwd_tma(
     running_max = tl.full((BLOCK_M,), sink, tl.float32)
     running_sum = tl.full((BLOCK_M,), 1.0, tl.float32)
     # FP64 values promote the weighted sum, and a runtime loop cannot change its type.
-    accumulator = tl.zeros(
-        (BLOCK_M, BLOCK_D), tl.float64 if query.dtype == tl.float64 else tl.float32
-    )
+    accumulator = tl.zeros((BLOCK_M, BLOCK_D), tl.float64 if query.dtype == tl.float64 else tl.float32)
 
     for selected_slot in tl.range(0, TOPK):
         selected_idx = tl.load(
@@ -833,9 +804,7 @@ def prune_shared_forward_configs(configs, args):
     return [config for config in configs if config.kwargs["BLOCK_N"] == key_rows]
 
 
-_shared_forward_arguments_key = tuning_key(
-    "query_ptr", "H", "D", "ROPE_DIM", "TOPK", "WINDOW", "HAS_CU_SEQLENS"
-)
+_shared_forward_arguments_key = tuning_key("query_ptr", "H", "D", "ROPE_DIM", "TOPK", "WINDOW", "HAS_CU_SEQLENS")
 
 
 def shared_forward_key(args):
@@ -856,15 +825,9 @@ _FWD_SHARED = TritonTuner(
 )
 _FWD_TMA = TritonTuner(
     _gather_attn_fwd_tma,
-    [
-        triton.Config({}, num_warps=num_warps, num_stages=num_stages)
-        for num_warps in (4, 8)
-        for num_stages in (1, 3)
-    ],
+    [triton.Config({}, num_warps=num_warps, num_stages=num_stages) for num_warps in (4, 8) for num_stages in (1, 3)],
     # The fixed tile changes the winner, so it is part of the key.
-    key=tuning_key(
-        "query_desc", "H", "D", "TOPK", "WINDOW", "HAS_CU_SEQLENS", "BLOCK_M", "BLOCK_N"
-    ),
+    key=tuning_key("query_desc", "H", "D", "TOPK", "WINDOW", "HAS_CU_SEQLENS", "BLOCK_M", "BLOCK_N"),
 )
 
 ROPE_REQUIREMENTS = (
@@ -910,9 +873,7 @@ _FWD_GROUPED = TritonTuner(
         # Capping registers can fit a third 4-warp CTA per SM, worth a few spills.
         for num_warps, maxnreg in ((4, None), (4, 168), (8, None))
     ],
-    key=tuning_key(
-        "query_ptr", "H", "KV_HEADS", "V_IS_K", "D", "TOPK", "WINDOW", "HAS_CU_SEQLENS"
-    ),
+    key=tuning_key("query_ptr", "H", "KV_HEADS", "V_IS_K", "D", "TOPK", "WINDOW", "HAS_CU_SEQLENS"),
     prune=prune_grouped_forward_configs,
 )
 _FWD_DENSE = TritonTuner(
@@ -953,9 +914,7 @@ def forward_schedule(
             sliding_window_size=sliding_window_size,
         )
         return "grouped"
-    if can_use_shared_kv_schedule(
-        query, sparse_kv, local_kv, sliding_window_size, query_rope, sparse_rope, local_rope
-    ):
+    if can_use_shared_kv_schedule(query, sparse_kv, local_kv, sliding_window_size, query_rope, sparse_rope, local_rope):
         return "shared"
     if can_use_tma(query) and (local_kv is None or can_use_tma(local_kv)):
         return "tma"
@@ -1222,19 +1181,13 @@ def _launch_forward(
         if head_dim == 512
         else select_tiles(GENERIC_FORWARD_TILES, block_d, query.element_size(), query.device)
     )
-    num_local_tiles = (
-        triton.cdiv(sliding_window_size + block_m - 1, block_n) if sliding_window_size else 0
-    )
+    num_local_tiles = triton.cdiv(sliding_window_size + block_m - 1, block_n) if sliding_window_size else 0
     # The final local tile includes masked lanes past the final query.
     wide_counts = max(seq_len + block_m + block_n, sliding_window_size + block_m) >= 2**31
     grid = (triton.cdiv(seq_len, block_m), batch * heads)
     if schedule == "tma":
         query_desc = TensorDescriptor.from_tensor(query, [1, 1, block_m, block_d])
-        local_desc = (
-            None
-            if local_kv is None
-            else TensorDescriptor.from_tensor(local_kv, [1, 1, block_n, block_d])
-        )
+        local_desc = None if local_kv is None else TensorDescriptor.from_tensor(local_kv, [1, 1, block_n, block_d])
         output_desc = TensorDescriptor.from_tensor(output, [1, 1, block_m, block_d])
         launch_addressed(
             _FWD_TMA[grid],

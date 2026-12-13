@@ -34,7 +34,5 @@ def test_measured_input_wait_anchor(producer_end, deps, lane, spans, expected):
         tracks={1: [Track(lane, spans)]},
         input_wait=("compute +1", "poll"),
     )
-    data = json.loads(
-        re.search(r'<script type="application/json" id="data">(.*?)</script>', page, re.DOTALL)[1]
-    )
+    data = json.loads(re.search(r'<script type="application/json" id="data">(.*?)</script>', page, re.DOTALL)[1])
     assert data["waitEnd"] == expected

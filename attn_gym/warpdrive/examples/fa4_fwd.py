@@ -151,9 +151,7 @@ class FlashAttentionForward(WarpSpecialized):
         if head_dim not in HEAD_DIMS:
             raise ValueError(f"head_dim must be one of {HEAD_DIMS}, got {head_dim}")
         if not rescale_threshold >= 0.0:
-            raise ValueError(
-                f"rescale_threshold must be >= 0 (log2 units), got {rescale_threshold}"
-            )
+            raise ValueError(f"rescale_threshold must be >= 0 (log2 units), got {rescale_threshold}")
         self.tile_n, self.head_dim = tile_n, head_dim
         self.p_stores = tile_n // 32  # 16-column tcgen05.st of bf16 pairs per P tile
         self.split_p_stores = self.p_stores * SPLIT_P // 4
@@ -200,9 +198,7 @@ class FlashAttentionForward(WarpSpecialized):
         # Declare it even without split_p to keep role signatures fixed.
         self.p_last = Slots(Q_STAGE, Threads, Umma, commit_fence="tmem_store")
         self.stats = Slots(Q_STAGE, Threads, Threads, payload=(Float32, (M_BLOCK, 2)))
-        self.epi = Slots(
-            Q_STAGE, Threads, Threads, commit_fence="smem_async", buffer=self.smem_plan["O"]
-        )
+        self.epi = Slots(Q_STAGE, Threads, Threads, commit_fence="smem_async", buffer=self.smem_plan["O"])
         self.mufu = Turnstile(enabled=turnstile)
         self.tmem_plan = (
             TmemPlan()
@@ -222,8 +218,7 @@ class FlashAttentionForward(WarpSpecialized):
         if (self.tile_n, self.head_dim) != (128, 128):
             ts += f"_n{self.tile_n}_d{self.head_dim}"
         return (
-            f"warpdrive_fa4_fwd_{self.cluster.get_key()}_kv{self.kv_stages}{ts}_"
-            f"{self.work.get_key()}{self.trace_key()}"
+            f"warpdrive_fa4_fwd_{self.cluster.get_key()}_kv{self.kv_stages}{ts}_{self.work.get_key()}{self.trace_key()}"
         )
 
     @role(warps=14, regs=48)
@@ -245,17 +240,11 @@ class FlashAttentionForward(WarpSpecialized):
         thr_qk, thr_pv = thr
         mma_m = M_BLOCK * self.cluster.size
         m_blk, head, batch = item
-        gQ = cute.local_tile(
-            params.mQ[None, None, head, batch], (Q_STAGE * mma_m, self.head_dim), (m_blk, 0)
-        )
+        gQ = cute.local_tile(params.mQ[None, None, head, batch], (Q_STAGE * mma_m, self.head_dim), (m_blk, 0))
         gQ = layout_utils.select(cute.flat_divide(gQ, (mma_m,)), mode=[0, 2, 1])
         tQsQ, tQgQ = tma_partition_tiles(params.tma_q, params.sQ, thr_qk.partition_A(gQ))
-        gK = cute.local_tile(
-            params.mK[None, None, head, batch], (self.tile_n, self.head_dim), (None, 0)
-        )
-        gV = cute.local_tile(
-            params.mV[None, None, head, batch], (self.head_dim, self.tile_n), (0, None)
-        )
+        gK = cute.local_tile(params.mK[None, None, head, batch], (self.tile_n, self.head_dim), (None, 0))
+        gV = cute.local_tile(params.mV[None, None, head, batch], (self.head_dim, self.tile_n), (0, None))
         tKsK, tKgK = tma_partition_tiles(params.tma_k, params.sK, thr_qk.partition_B(gK))
         tVsV, tVgV = tma_partition_tiles(params.tma_v, params.sV, thr_pv.partition_B(gV))
         kv = kv.views(K=StageView(tKsK, axis=1), V=StageView(tVsV, axis=1))
@@ -320,10 +309,7 @@ class FlashAttentionForward(WarpSpecialized):
         # P as the TMEM A operand of PV: bf16 view of the S columns (2 elements per column).
         tOrP0 = thr_pv.make_fragment_A(cute.make_tensor(tmem.base, params.p_layout.outer))
         tOrP0 = tOrP0[None, None, None, 0]
-        tOrP = [
-            cute.make_tensor(tOrP0.iterator + tmem.cols("P", j) * 2, tOrP0.layout)
-            for j in range(Q_STAGE)
-        ]
+        tOrP = [cute.make_tensor(tOrP0.iterator + tmem.cols("P", j) * 2, tOrP0.layout) for j in range(Q_STAGE)]
         while work.valid:
             # S_j(0) = Q_j K_0^T. Q handles stay open across the KV loop.
             k0 = kv.wait()
@@ -441,9 +427,7 @@ class FlashAttentionForward(WarpSpecialized):
             cute.composition(tSAcc.layout, cute.make_layout((M_BLOCK, self.tile_n // 2))),
         )
         mma_m = M_BLOCK * self.cluster.size
-        tScS = thr_qk.partition_C(cute.make_identity_tensor((mma_m, self.tile_n)))[
-            (None, None), 0, 0
-        ]
+        tScS = thr_qk.partition_C(cute.make_identity_tensor((mma_m, self.tile_n)))[(None, None), 0, 0]
         ld_op = (
             tcgen05.copy.LdRed32x32bOp(tcgen05.copy.Repetition(32))
             if self.use_ldred_rowmax
@@ -451,9 +435,7 @@ class FlashAttentionForward(WarpSpecialized):
         )
         ld_atom = cute.make_copy_atom(ld_op, Float32)
         thr_ld = tcgen05.make_tmem_copy(ld_atom, tSAcc).get_slice(tidx)
-        st_atom = cute.make_copy_atom(
-            tcgen05.copy.St32x32bOp(tcgen05.copy.Repetition(16)), Float32
-        )
+        st_atom = cute.make_copy_atom(tcgen05.copy.St32x32bOp(tcgen05.copy.Repetition(16)), Float32)
         thr_st = tcgen05.make_tmem_copy(st_atom, tStP).get_slice(tidx)
         t = SimpleNamespace(
             tidx=tidx,
@@ -463,18 +445,14 @@ class FlashAttentionForward(WarpSpecialized):
             tStS=thr_ld.partition_S(tSAcc),
             tStP=thr_st.partition_D(tStP),
             rS_shape=thr_ld.partition_D(tScS).shape,
-            rP_shape=thr_st.partition_S(
-                cute.make_identity_tensor((M_BLOCK, self.tile_n // 2))
-            ).shape,
+            rP_shape=thr_st.partition_S(cute.make_identity_tensor((M_BLOCK, self.tile_n // 2))).shape,
         )
         while work.valid:
             sm = SoftmaxSm100.create(params.scale_log2, rescale_threshold=self.rescale_threshold)
             sm.reset()
             s, p_last, stats, mufu = self.softmax_step(stage, s, p_last, stats, mufu, sm, t, True)
             for _ in cutlass.range(params.n_blocks - 1, unroll=1):
-                s, p_last, stats, mufu = self.softmax_step(
-                    stage, s, p_last, stats, mufu, sm, t, False
-                )
+                s, p_last, stats, mufu = self.softmax_step(stage, s, p_last, stats, mufu, sm, t, False)
             with stats.produce(stage) as st:
                 st.data[tidx, 0] = sm.row_sum[0]
                 st.data[tidx, 1] = sm.row_max[0]
@@ -559,15 +537,11 @@ class FlashAttentionForward(WarpSpecialized):
                 inv_sum = cute.arch.rcp_approx(row_sum if not empty_row else 1.0)
                 # Final S_j commit: O_j holds the last PV. The epi handle is sO's stage j.
                 with s.consume(j), epi.produce(j) as eo:
-                    self.store_o_smem(
-                        params.mma_pv, thr_pv, tO[j], tidx, inv_sum, eo.view(write=True)
-                    )
+                    self.store_o_smem(params.mma_pv, thr_pv, tO[j], tidx, inv_sum, eo.view(write=True))
                 # FA4 work_q_block: Q tile j of the item, this CTA's 128 rows of it.
                 row = ((m_blk * Q_STAGE + j) * self.cluster.size + rank) * M_BLOCK + tidx
                 if row < params.seqlen_q:
-                    lse = (
-                        row_max * params.scale_log2 + cute.math.log2(row_sum, fastmath=True)
-                    ) * LN2
+                    lse = (row_max * params.scale_log2 + cute.math.log2(row_sum, fastmath=True)) * LN2
                     params.mLSE[batch, head, row] = lse if not empty_row else -Float32.inf
             work.advance()
         return s, stats, epi, work
@@ -615,9 +589,7 @@ class FlashAttentionForward(WarpSpecialized):
         )
         tiled_ld = tcgen05.make_tmem_copy(ld_atom, tO_i[(None, None), 0])
         thr_ld = tiled_ld.get_slice(tidx)
-        st_atom = sm100_utils.get_smem_store_op(
-            LayoutEnum.ROW_MAJOR, cutlass.BFloat16, Float32, tiled_ld
-        )
+        st_atom = sm100_utils.get_smem_store_op(LayoutEnum.ROW_MAJOR, cutlass.BFloat16, Float32, tiled_ld)
         tiled_st = cute.make_tiled_copy_D(st_atom, tiled_ld)
         tOtO_t2r = thr_ld.partition_S(tO_i[(None, None), None])
         tOsO_r2s = copy_utils.partition_D_position_independent(thr_ld, tOsO_i[(None, None), None])
@@ -645,9 +617,7 @@ class FlashAttentionForward(WarpSpecialized):
         """
         mma_m = M_BLOCK * self.cluster.size
         m_blk, head, batch = item
-        gO = cute.local_tile(
-            params.mO[None, None, head, batch], (Q_STAGE * mma_m, self.head_dim), (m_blk, 0)
-        )
+        gO = cute.local_tile(params.mO[None, None, head, batch], (Q_STAGE * mma_m, self.head_dim), (m_blk, 0))
         gO = layout_utils.select(cute.flat_divide(gO, (mma_m,)), mode=[0, 2, 1])
         if cutlass.const_expr(self.cluster.size > 1):  # this CTA's 128 rows of each tile
             gO = cute.flat_divide(gO, (M_BLOCK,))[None, rank, None, None]
@@ -712,9 +682,7 @@ class FlashAttentionForward(WarpSpecialized):
             p_layout=p_layout,
             scale_log2=scale_log2,
             s_layout=thr_qk.make_fragment_C(thr_qk.partition_shape_C((mma_m, self.tile_n))).layout,
-            o_layout=thr_pv.make_fragment_C(
-                thr_pv.partition_shape_C((mma_m, self.head_dim))
-            ).layout,
+            o_layout=thr_pv.make_fragment_C(thr_pv.partition_shape_C((mma_m, self.head_dim))).layout,
             n_blocks=mK.shape[0] // self.tile_n,
             seqlen_q=mQ.shape[0],
         )
@@ -735,16 +703,11 @@ class FlashAttentionForward(WarpSpecialized):
     ):
         bf16 = cutlass.BFloat16
         # (b, s, h, d) -> (s, d, h, b); V -> (d, s, h, b) so it is the MN-major B operand of PV.
-        mQ, mK, mV, mO = (
-            cute.make_tensor(t.iterator, cute.select(t.layout, mode=[1, 3, 2, 0]))
-            for t in (q, k, v, o)
-        )
+        mQ, mK, mV, mO = (cute.make_tensor(t.iterator, cute.select(t.layout, mode=[1, 3, 2, 0])) for t in (q, k, v, o))
         mV = cute.make_tensor(mV.iterator, cute.select(mV.layout, mode=[1, 0, 2, 3]))
         major = cute.nvgpu.OperandMajorMode
         group, mma_m = self.cluster.cta_group, M_BLOCK * self.cluster.size
-        mma_qk = sm100_utils.make_trivial_tiled_mma(
-            bf16, bf16, major.K, major.K, Float32, group, (mma_m, self.tile_n)
-        )
+        mma_qk = sm100_utils.make_trivial_tiled_mma(bf16, bf16, major.K, major.K, Float32, group, (mma_m, self.tile_n))
         mma_pv = sm100_utils.make_trivial_tiled_mma(
             bf16,
             bf16,
@@ -763,9 +726,7 @@ class FlashAttentionForward(WarpSpecialized):
         sK_layout = sm100_utils.make_smem_layout_b(mma_qk, tiler_qk, bf16, self.kv_stages)
         p_layout = sm100_utils.make_smem_layout_a(mma_pv, tiler_pv, bf16, Q_STAGE)
         sV_layout = sm100_utils.make_smem_layout_b(mma_pv, tiler_pv, bf16, self.kv_stages)
-        sO_layout = sm100_utils.make_smem_layout_epi(
-            bf16, LayoutEnum.ROW_MAJOR, (M_BLOCK, self.head_dim), Q_STAGE
-        )
+        sO_layout = sm100_utils.make_smem_layout_epi(bf16, LayoutEnum.ROW_MAJOR, (M_BLOCK, self.head_dim), Q_STAGE)
         load_op = cpasync.CopyBulkTensorTileG2SOp(group)
         vmnk = self.cluster.layout_vmnk().shape
         tma_q, mQ_t = cute.nvgpu.make_tiled_tma_atom_A(
@@ -869,9 +830,7 @@ def fa4_fwd(
     if any(t.dtype != torch.bfloat16 for t in (q, k, v)):
         raise TypeError("fa4_fwd expects bfloat16 q, k, v")
     if q.ndim != 4 or q.shape[-1] not in HEAD_DIMS or k.shape != v.shape:
-        raise ValueError(
-            f"expected (b, s, h, d) tensors with d in {HEAD_DIMS} and k.shape == v.shape"
-        )
+        raise ValueError(f"expected (b, s, h, d) tensors with d in {HEAD_DIMS} and k.shape == v.shape")
     if k.shape[0] != q.shape[0] or k.shape[2] != q.shape[2] or k.shape[3] != q.shape[3]:
         raise ValueError("q and k/v must share batch, head counts and head_dim (no GQA)")
     if k.shape[1] == 0 or k.shape[1] % tile_n:

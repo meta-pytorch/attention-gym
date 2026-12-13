@@ -38,9 +38,7 @@ pytestmark = pytest.mark.usefixtures("gather_attn_single_config")
 )
 def test_paired_training(backend, heads, dim, rope, local, window, packed, batch, saved):
     skip_unsupported(backend)
-    inputs = make_inputs(
-        heads=heads, latent_dim=dim, rope_dim=rope, local=local, with_docs=packed, batch=batch
-    )
+    inputs = make_inputs(heads=heads, latent_dim=dim, rope_dim=rope, local=local, with_docs=packed, batch=batch)
     ref_inputs = as_fp64(inputs)
     kwargs = {"sliding_window_size": window, "scale": 0.0625, "return_aux": AuxRequest(lse=True)}
     ref, ref_aux = gather_attn(**ref_inputs.kwargs(), **kwargs, impl="reference")
@@ -50,9 +48,9 @@ def test_paired_training(backend, heads, dim, rope, local, window, packed, batch
         kernel_options={"backend": backend, "bwd_recompute_p": not saved},
     )
     assert out.shape == latent(inputs.query).shape
-    grad = torch.randn(
-        *out.shape[:-2], out.shape[-1], out.shape[-2], device=out.device, dtype=out.dtype
-    ).transpose(-1, -2)
+    grad = torch.randn(*out.shape[:-2], out.shape[-1], out.shape[-2], device=out.device, dtype=out.dtype).transpose(
+        -1, -2
+    )
     ref_grads = torch.autograd.grad(ref, ref_inputs.differentiable(), grad.double())
     grads = torch.autograd.grad(out, inputs.differentiable(), grad)
     assert_numerics(out, ref, "output")
@@ -63,12 +61,8 @@ def test_paired_training(backend, heads, dim, rope, local, window, packed, batch
 
 
 def test_plain_tuple_and_named_tuple_are_equivalent():
-    inputs = make_inputs(
-        heads=2, latent_dim=8, rope_dim=4, seq_len=9, topk=3, device="cpu", dtype=torch.float64
-    )
-    plain = AttentionInputs(
-        **{name: tuple(x) if isinstance(x, RopePair) else x for name, x in inputs.kwargs().items()}
-    )
+    inputs = make_inputs(heads=2, latent_dim=8, rope_dim=4, seq_len=9, topk=3, device="cpu", dtype=torch.float64)
+    plain = AttentionInputs(**{name: tuple(x) if isinstance(x, RopePair) else x for name, x in inputs.kwargs().items()})
     kwargs = {"sliding_window_size": 3, "scale": 0.2, "impl": "reference"}
     a = gather_attn(**inputs.kwargs(), **kwargs)
     b = gather_attn(**plain.kwargs(), **kwargs)
@@ -80,9 +74,7 @@ def test_plain_tuple_and_named_tuple_are_equivalent():
         torch.testing.assert_close(x, y, atol=0, rtol=0)
 
 
-@pytest.mark.parametrize(
-    "backend,deterministic", [("triton", False), ("triton", True), ("cute", False)]
-)
+@pytest.mark.parametrize("backend,deterministic", [("triton", False), ("triton", True), ("cute", False)])
 def test_components_can_be_views_of_shared_storage(backend, deterministic, request):
     skip_unsupported(backend)
     if deterministic:
@@ -124,9 +116,7 @@ def test_invalid_pair_is_rejected(pair):
 
 
 def test_paired_query_requires_model_scale():
-    inputs = make_inputs(
-        heads=2, latent_dim=8, rope_dim=4, seq_len=9, topk=3, device="cpu", dtype=torch.float64
-    )
+    inputs = make_inputs(heads=2, latent_dim=8, rope_dim=4, seq_len=9, topk=3, device="cpu", dtype=torch.float64)
     with pytest.raises(ValueError, match="scale"):
         gather_attn(**inputs.kwargs(), sliding_window_size=0, impl="reference")
 
@@ -140,28 +130,18 @@ def test_local_none_requires_zero_window():
 
 def test_reference_matches_joint_score_and_latent_value_oracle():
     """A small direct oracle scores joint Q/K but sums only the latent values."""
-    inputs = make_inputs(
-        heads=2, latent_dim=8, rope_dim=4, seq_len=9, topk=3, device="cpu", dtype=torch.float64
-    )
+    inputs = make_inputs(heads=2, latent_dim=8, rope_dim=4, seq_len=9, topk=3, device="cpu", dtype=torch.float64)
     q, local, sparse = inputs.query, inputs.local_kv, inputs.sparse_kv
     boundaries = inputs.cu_seqlens.tolist()
     heads = []
     for h in range(2):
         rows = []
         for t in range(9):
-            doc = next(
-                i for i in range(len(boundaries) - 1) if boundaries[i] <= t < boundaries[i + 1]
-            )
+            doc = next(i for i in range(len(boundaries) - 1) if boundaries[i] <= t < boundaries[i + 1])
             begin, end = boundaries[doc : doc + 2]
             selected = [(local, j) for j in range(max(begin, t - 2), t + 1)]
-            selected += [
-                (sparse, begin + j)
-                for j in inputs.kv_indices[0, t].tolist()
-                if 0 <= j < end - begin
-            ]
-            keys = torch.stack(
-                [torch.cat((pool.latent[0, 0, j], pool.rope[0, 0, j])) for pool, j in selected]
-            )
+            selected += [(sparse, begin + j) for j in inputs.kv_indices[0, t].tolist() if 0 <= j < end - begin]
+            keys = torch.stack([torch.cat((pool.latent[0, 0, j], pool.rope[0, 0, j])) for pool, j in selected])
             values = torch.stack([pool.latent[0, 0, j] for pool, j in selected])
             joint_q = torch.cat((q.latent[0, h, t], q.rope[0, h, t]))
             scores = torch.cat((keys @ joint_q * 0.2, inputs.attention_sink[h : h + 1].double()))
@@ -236,9 +216,7 @@ def test_triton_sparse_only_avoids_unused_map_and_local_staging(monkeypatch):
         raise AssertionError("paired atomic backward does not use a reverse map")
 
     monkeypatch.setattr(backward, "_build_index_query_map", reject_map)
-    inputs = make_inputs(
-        heads=64, latent_dim=128, rope_dim=64, seq_len=1024, topk=16, with_docs=True, local=True
-    )
+    inputs = make_inputs(heads=64, latent_dim=128, rope_dim=64, seq_len=1024, topk=16, with_docs=True, local=True)
     with torch.no_grad():
         for t in inputs.local_kv:
             t.fill_(float("nan"))
@@ -257,9 +235,7 @@ def test_triton_sparse_only_avoids_unused_map_and_local_staging(monkeypatch):
     grads = torch.autograd.grad(out, inputs.differentiable(), go)
     torch.cuda.synchronize()
     peak_extra = torch.cuda.max_memory_allocated() - before
-    budget = (
-        sum(t.nbytes for t in inputs.query) + 16 * sum(t.nbytes for t in inputs.local_kv) + 1024**2
-    )
+    budget = sum(t.nbytes for t in inputs.query) + 16 * sum(t.nbytes for t in inputs.local_kv) + 1024**2
     assert peak_extra < budget, (peak_extra, budget)
     assert all(torch.isfinite(g).all() for g in grads)
     # Query components are first, followed by the two unused local components.
@@ -369,9 +345,7 @@ def test_triton_paired_dynamic_training(window, deterministic, request):
     counter = CompileCounterWithBackend("inductor")
     operation = torch.compile(gather_attn, fullgraph=True, dynamic=True, backend=counter)
     for tokens in (33, 49):
-        inputs = make_inputs(
-            heads=12, latent_dim=128, rope_dim=64, seq_len=tokens, local=bool(window)
-        )
+        inputs = make_inputs(heads=12, latent_dim=128, rope_dim=64, seq_len=tokens, local=bool(window))
         expected = triton_step(inputs, window)
         actual = triton_step(inputs, window, operation)
         for a, b in zip(actual, expected, strict=True):
@@ -412,9 +386,7 @@ def test_triton_paired_operator_contracts(window, rope_width, deterministic, req
     q, qr = (t.transpose(1, 2).contiguous().transpose(1, 2) for t in (q, qr))
     sp, sr = args["sparse_kv"]
     local, lr = (None, None) if args["local_kv"] is None else args["local_kv"]
-    indices, sink, cu, cuk = (
-        args[n] for n in ("kv_indices", "attention_sink", "cu_seqlens", "cu_seqlens_k")
-    )
+    indices, sink, cu, cuk = (args[n] for n in ("kv_indices", "attention_sink", "cu_seqlens", "cu_seqlens_k"))
     fwd = (q, sp, local, indices, sink, cu, cuk, window, True, 0.0625)
     ropes = {
         "query_rope": qr[..., :rope_width],
@@ -422,9 +394,7 @@ def test_triton_paired_operator_contracts(window, rope_width, deterministic, req
         "local_rope": None if lr is None else lr[..., :rope_width],
     }
     for training in (False, True):
-        torch.library.opcheck(
-            _gather_attn_fwd_op, (*fwd, training, "triton"), {**ropes, "autotune": True}
-        )
+        torch.library.opcheck(_gather_attn_fwd_op, (*fwd, training, "triton"), {**ropes, "autotune": True})
     out, lse, state = _gather_attn_fwd_op(*fwd, True, "triton", **ropes, autotune=True)
     if rope_width:
         assert state == [None, None]
@@ -465,13 +435,9 @@ def test_triton_paired_operator_contracts(window, rope_width, deterministic, req
         (128, 128, 64, True, 7, True, 1),
     ],
 )
-def test_triton_paired_determinism(
-    warn_only, after_forward, heads, dim, rope, local, window, packed, batch
-):
+def test_triton_paired_determinism(warn_only, after_forward, heads, dim, rope, local, window, packed, batch):
     skip_unsupported("triton")
-    inputs = make_inputs(
-        heads=heads, latent_dim=dim, rope_dim=rope, local=local, with_docs=packed, batch=batch
-    )
+    inputs = make_inputs(heads=heads, latent_dim=dim, rope_dim=rope, local=local, with_docs=packed, batch=batch)
     ref_inputs = as_fp64(inputs)
     kwargs = {"sliding_window_size": window, "scale": 0.0625}
     grad = torch.randn_like(latent(inputs.query))
@@ -633,9 +599,7 @@ def test_fa4_sparse_only_inactive_capacity_replay():
             sparse_kv=RopePair(*(t[:, :, :9].detach().requires_grad_() for t in ref.sparse_kv)),
             kv_indices=inputs.kv_indices[:, :21],
         )
-        expected = gather_attn(
-            **ref.kwargs(), sliding_window_size=0, scale=0.0625, impl="reference"
-        )
+        expected = gather_attn(**ref.kwargs(), sliding_window_size=0, scale=0.0625, impl="reference")
         grads = torch.autograd.grad(expected, ref.differentiable(), go.double())
         assert_numerics(captured[0][:, :, :21], expected, "active output")
         for i, (got, want) in enumerate(zip(captured[1:], grads, strict=True)):
@@ -652,15 +616,11 @@ def test_fa4_zero_capacity_pool_training(paired, with_sink, recompute):
     skip_unsupported("cute")
     from attn_gym.sparse.gather_attn.impl.ops import _gather_attn_bwd_op, _gather_attn_fwd_op
 
-    inputs = make_inputs(
-        rope_dim=64 if paired else 0, local=False, with_docs=False, with_sink=with_sink
-    )
+    inputs = make_inputs(rope_dim=64 if paired else 0, local=False, with_docs=False, with_sink=with_sink)
     inputs = AttentionInputs(
         **{
             **inputs.kwargs(),
-            "sparse_kv": tree_map(
-                lambda t: t[:, :, :0].detach().requires_grad_(), inputs.sparse_kv
-            ),
+            "sparse_kv": tree_map(lambda t: t[:, :, :0].detach().requires_grad_(), inputs.sparse_kv),
         }
     )
     q, qr = inputs.query if paired else (inputs.query, None)
@@ -673,9 +633,7 @@ def test_fa4_zero_capacity_pool_training(paired, with_sink, recompute):
         "query_rope": None if qr is None else qr.detach(),
         "sparse_rope": None if sr is None else sr.detach(),
     }
-    torch.library.opcheck(
-        _gather_attn_fwd_op, (*fwd, True, "cute", recompute), {**ropes, "autotune": True}
-    )
+    torch.library.opcheck(_gather_attn_fwd_op, (*fwd, True, "cute", recompute), {**ropes, "autotune": True})
     out, lse, state = _gather_attn_fwd_op(*fwd, True, "cute", recompute, **ropes, autotune=True)
     torch.library.opcheck(
         _gather_attn_bwd_op,
@@ -694,8 +652,6 @@ def test_fa4_zero_capacity_pool_training(paired, with_sink, recompute):
     grads = torch.autograd.grad(out, inputs.differentiable(), torch.randn_like(out))
     assert all(g.count_nonzero() == 0 for g in grads)
     if with_sink:
-        torch.testing.assert_close(
-            aux.lse, inputs.attention_sink[None, :, None].expand_as(aux.lse)
-        )
+        torch.testing.assert_close(aux.lse, inputs.attention_sink[None, :, None].expand_as(aux.lse))
     else:
         assert torch.isneginf(aux.lse).all()

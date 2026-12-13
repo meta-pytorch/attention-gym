@@ -66,9 +66,7 @@ def _training_inputs(
         requires_grad=True,
     )
     sequences = 1 if lengths is None else len(lengths)
-    initial_state = (
-        torch.randn(sequences, 2, 128, 128, device="cuda", dtype=torch.float32) / 32
-    ).requires_grad_()
+    initial_state = (torch.randn(sequences, 2, 128, 128, device="cuda", dtype=torch.float32) / 32).requires_grad_()
     cu_seqlens = None if lengths is None else cumulative_sequence_offsets(lengths)
     return (*inputs, initial_state), cu_seqlens
 
@@ -100,15 +98,11 @@ def _assert_training_matches_reference(
     assert actual_state is not None and reference_state is not None and high_state is not None
     d_output = torch.randn_like(actual_output)
     d_state = torch.randn_like(actual_state)
-    actual_gradients = torch.autograd.grad(
-        (actual_output, actual_state), actual_inputs, (d_output, d_state)
-    )
+    actual_gradients = torch.autograd.grad((actual_output, actual_state), actual_inputs, (d_output, d_state))
     reference_gradients = torch.autograd.grad(
         (reference_output, reference_state), reference_inputs, (d_output, d_state)
     )
-    high_gradients = torch.autograd.grad(
-        (high_output, high_state), high_inputs, (d_output.double(), d_state.double())
-    )
+    high_gradients = torch.autograd.grad((high_output, high_state), high_inputs, (d_output.double(), d_state.double()))
     for name, actual, high, reference in zip(
         ("output", "final_state", "dq", "dk", "dv", "dgate", "dbeta", "dinitial_state"),
         (actual_output, actual_state, *actual_gradients),
@@ -116,9 +110,7 @@ def _assert_training_matches_reference(
         (reference_output, reference_state, *reference_gradients),
         strict=True,
     ):
-        assert_low_precision_accuracy(
-            actual, high, reference, f"Portable chunk KDA {name}", source_dtype=dtype
-        )
+        assert_low_precision_accuracy(actual, high, reference, f"Portable chunk KDA {name}", source_dtype=dtype)
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
@@ -268,12 +260,8 @@ def test_portable_fullgraph_forward_backward(dtype: torch.dtype):
 
     d_output = torch.randn_like(expected_output)
     d_state = torch.randn_like(expected_state)
-    expected_gradients = torch.autograd.grad(
-        (expected_output, expected_state), eager_inputs, (d_output, d_state)
-    )
-    actual_gradients = torch.autograd.grad(
-        (actual_output, actual_state), compiled_inputs, (d_output, d_state)
-    )
+    expected_gradients = torch.autograd.grad((expected_output, expected_state), eager_inputs, (d_output, d_state))
+    actual_gradients = torch.autograd.grad((actual_output, actual_state), compiled_inputs, (d_output, d_state))
     for actual, expected in zip(actual_gradients, expected_gradients, strict=True):
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
@@ -356,9 +344,7 @@ def test_portable_outer_strided_cotangents():
     ).permute(0, 2, 1, 3)
     state_storage, d_state = strided_state_pool(2, 2, 128, 128, prefix=0)
     assert not d_output.is_contiguous() and not d_state.is_contiguous()
-    actual_gradients = torch.autograd.grad(
-        (actual_output, actual_state), actual_inputs, (d_output, d_state)
-    )
+    actual_gradients = torch.autograd.grad((actual_output, actual_state), actual_inputs, (d_output, d_state))
     expected_gradients = torch.autograd.grad(
         (expected_output, expected_state),
         expected_inputs,
@@ -408,9 +394,7 @@ def test_portable_cuda_graph_replays_packed_boundaries_and_backward():
         kernel_options={"autotune": False},
     )
     assert expected_state is not None
-    expected_gradients = torch.autograd.grad(
-        expected_output.float().sum() + expected_state.sum(), expected_inputs
-    )
+    expected_gradients = torch.autograd.grad(expected_output.float().sum() + expected_state.sum(), expected_inputs)
     graph.replay()
     torch.cuda.synchronize()
 
@@ -452,9 +436,7 @@ def test_portable_int64_specializations_match_default(monkeypatch):
 
 def test_paged_chunk_kda_uses_portable_route():
     """Advance paged state through the same portable factors as ordinary prefill."""
-    inputs = tuple(
-        tensor.detach() for tensor in make_kda_test_inputs(64, batch=1, heads=1, normalize_qk=True)
-    )
+    inputs = tuple(tensor.detach() for tensor in make_kda_test_inputs(64, batch=1, heads=1, normalize_qk=True))
     state_cache = torch.randn(2, 1, 128, 128, device="cuda")
     expected_cache = state_cache.clone()
     state_indices = torch.ones(1, device="cuda", dtype=torch.int32)
@@ -465,9 +447,7 @@ def test_paged_chunk_kda_uses_portable_route():
             output_final_state=True,
             kernel_options={"autotune": False},
         )
-        output = paged_chunk_kda(
-            *inputs, state_cache, state_indices, kernel_options={"autotune": False}
-        )
+        output = paged_chunk_kda(*inputs, state_cache, state_indices, kernel_options={"autotune": False})
     assert expected_state is not None
     expected_cache[state_indices.long()] = expected_state
     torch.testing.assert_close(output, expected_output, rtol=0, atol=0)

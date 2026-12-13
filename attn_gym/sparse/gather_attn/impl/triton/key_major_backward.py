@@ -139,16 +139,13 @@ def _tile_map_pairs(
     )
     bits = tl.where(
         valid,
-        tl.full(key.shape, 1, pair_masks_ptr.dtype.element_ty)
-        << (key % TILE).to(pair_masks_ptr.dtype.element_ty),
+        tl.full(key.shape, 1, pair_masks_ptr.dtype.element_ty) << (key % TILE).to(pair_masks_ptr.dtype.element_ty),
         0,
     )
     started_here, bits = tl.associative_scan((starts, bits), 0, _or_within_pairs)
     last = tl.arange(0, BLOCK) == BLOCK - 1
     tl.store(pair_masks_ptr + pair, bits, mask=ends & started_here)
-    tl.atomic_or(
-        pair_masks_ptr + pair, bits, mask=valid & ((ends & ~started_here) | (last & ~ends))
-    )
+    tl.atomic_or(pair_masks_ptr + pair, bits, mask=valid & ((ends & ~started_here) | (last & ~ends)))
 
 
 # The largest input torch.cumsum's CUDA scan handles in one piece; see _flat_cumsum.
@@ -212,9 +209,7 @@ def _build_sorted_tile_query_map(
     # int32 encoded keys halve the sort when they fit.
     narrow = (num_tiles * tile) << query_bits < 2**31 - 1
     sentinel = 2**31 - 1 if narrow else 2**63 - 1
-    keys = torch.full(
-        (batch, entries), sentinel, device=device, dtype=torch.int32 if narrow else torch.int64
-    )
+    keys = torch.full((batch, entries), sentinel, device=device, dtype=torch.int32 if narrow else torch.int64)
     _tile_map_keys[(batch * seq_len,)](
         selected_rows,
         counts,
@@ -295,9 +290,7 @@ def _query_tile_counts(
         if count > 0:
             slots = tl.arange(0, BLOCK_K)
             row_offsets = ptr_offset((row, slots), (TOPK, 1))
-            keys = tl.load(rows_ptr + row_offsets, mask=slots < count, other=2**31 - 1).to(
-                tl.int32
-            )
+            keys = tl.load(rows_ptr + row_offsets, mask=slots < count, other=2**31 - 1).to(tl.int32)
             keys = tl.sort(keys, descending=False)
             tl.store(sorted_rows_ptr + row_offsets, keys, mask=slots < TOPK)
             starts, _ = _query_pair_starts(keys, slots, TILE)
@@ -394,9 +387,7 @@ def _query_tile_pairs(
                 mask=ends,
                 other=0,
             )
-            destination = ptr_offset(
-                (batch, tile_start.to(tl.int64) + query_start + pair - first_pair), (ENTRIES, 1)
-            )
+            destination = ptr_offset((batch, tile_start.to(tl.int64) + query_start + pair - first_pair), (ENTRIES, 1))
             tl.store(pair_queries_ptr + destination, query, mask=ends)
             tl.store(pair_masks_ptr + destination, bits.to(tl.int32), mask=ends)
 
@@ -560,15 +551,11 @@ def _gather_attn_bwd_dsparse_kv_grouped(
     dimension_mask = offsets_d < D
     key_mask = (keys < SPARSE_SEQ_LEN)[:, None] & dimension_mask[None, :]
     key_offsets = (batch, kv_head, keys[:, None], offsets_d[None, :])
-    sparse_keys = tl.load(
-        sparse_kv_ptr + ptr_offset(key_offsets, SPARSE_KV_STRIDES), mask=key_mask, other=0.0
-    )
+    sparse_keys = tl.load(sparse_kv_ptr + ptr_offset(key_offsets, SPARSE_KV_STRIDES), mask=key_mask, other=0.0)
     if V_IS_K:
         sparse_v = sparse_keys
     else:
-        sparse_v = tl.load(
-            sparse_v_ptr + ptr_offset(key_offsets, SPARSE_V_STRIDES), mask=key_mask, other=0.0
-        )
+        sparse_v = tl.load(sparse_v_ptr + ptr_offset(key_offsets, SPARSE_V_STRIDES), mask=key_mask, other=0.0)
 
     pair_start = tl.load(tile_offsets_ptr + ptr_offset((batch, tile), TILE_OFFSETS_STRIDES))
     pair_end = tl.load(tile_offsets_ptr + ptr_offset((batch, tile + 1), TILE_OFFSETS_STRIDES))
@@ -602,12 +589,8 @@ def _gather_attn_bwd_dsparse_kv_grouped(
         probabilities = tl.where(selected, tl.exp(scores - lse[:, None]), 0.0)
         grad_probabilities = tl.dot(grad_output, tl.trans(sparse_v))
         # Mask unselected keys too: a NaN value or a nonfinite delta must not reach them.
-        grad_scores = tl.where(
-            selected, probabilities * (grad_probabilities - delta[:, None]), 0.0
-        )
-        grad_value = tl.dot(
-            tl.trans(grad_output), probabilities.to(grad_output.dtype), acc=grad_value
-        )
+        grad_scores = tl.where(selected, probabilities * (grad_probabilities - delta[:, None]), 0.0)
+        grad_value = tl.dot(tl.trans(grad_output), probabilities.to(grad_output.dtype), acc=grad_value)
         grad_key = tl.dot(tl.trans(query), grad_scores.to(query.dtype), acc=grad_key)
 
     store_mask = dimension_mask[:, None] & (keys < SPARSE_SEQ_LEN)[None, :]

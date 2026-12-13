@@ -169,9 +169,7 @@ def _table(rows: list[list[str]], right: set[int] = frozenset()) -> list[str]:
     widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
     lines = []
     for row in rows:
-        cells = [
-            c.rjust(w) if i in right else c.ljust(w) for i, (c, w) in enumerate(zip(row, widths))
-        ]
+        cells = [c.rjust(w) if i in right else c.ljust(w) for i, (c, w) in enumerate(zip(row, widths))]
         lines.append(("  " + "  ".join(cells)).rstrip())
     return lines
 
@@ -246,9 +244,7 @@ def channel_barriers(ch, cluster) -> list[tuple[str, str]]:
     """
     if ch.named:
         # One hardware barrier per slot and side; producers and consumers both arrive.
-        full_ids, empty_ids = (
-            [nb._allocated_id() for nb in bars] for bars in (ch.full_barriers, ch.empty_barriers)
-        )
+        full_ids, empty_ids = ([nb._allocated_id() for nb in bars] for bars in (ch.full_barriers, ch.empty_barriers))
         count = fmt_counts(ch.named_counts())
         named = f"full ids {full_ids}, empty ids {empty_ids}, {count} threads"
         if ch.turnstile is not None:
@@ -370,10 +366,7 @@ def _channels(kernel) -> str:
             details.append(
                 (
                     "external",
-                    (
-                        f"{ch.external} side driven by raw code; {counts} are the override's "
-                        "(unverified)"
-                    ),
+                    (f"{ch.external} side driven by raw code; {counts} are the override's (unverified)"),
                 )
             )
         scope = channel_scope(ch, kernel.cluster)
@@ -422,11 +415,7 @@ def _overrides(ch, cluster) -> list[_Override]:
     )
     for key, ours, overridden, theirs in fences:
         if ours and overridden and not ch.internal:
-            out.append(
-                _Override(
-                    f"{key} {'+'.join(ours)} -> {'+'.join(theirs) or 'none'}", ours != theirs
-                )
-            )
+            out.append(_Override(f"{key} {'+'.join(ours)} -> {'+'.join(theirs) or 'none'}", ours != theirs))
     return out
 
 
@@ -484,9 +473,7 @@ def _named_barriers(kernel) -> str:
         ops += [f"unverified: {note}" for note in users.get("unverified", ())]
         if not results.ready:
             ops = ["users known after a compile"]
-        rows.append(
-            [name, f"id {nb._allocated_id()}", f"{nb.threads} threads", "; ".join(ops) or "unused"]
-        )
+        rows.append([name, f"id {nb._allocated_id()}", f"{nb.threads} threads", "; ".join(ops) or "unused"])
     return "\n".join(["Named barriers", *_table(rows)])
 
 
@@ -499,9 +486,7 @@ def _streams(kernel) -> str:
         lines.append(f"  {name}  {st.describe()}")
         sched = next((r for r in kernel._ws_roles if r.fn is scheduler_role), None)
         if sched is not None:
-            lines.append(
-                f"{pad}scheduler warp {sched.first_warp} broadcasts over {st._channel_name(name, 'ring')}"
-            )
+            lines.append(f"{pad}scheduler warp {sched.first_warp} broadcasts over {st._channel_name(name, 'ring')}")
         else:
             grid = ""
             if _tile_grid(st):
@@ -543,15 +528,11 @@ def _smem(kernel) -> str:
     for name, buf in plan.buffers.items():
         res = resolved.get(name)
         size = "" if res is None or res.nbytes is None else f"{res.nbytes} B"
-        chans = [
-            n for n, ch in kernel._ws_chans.items() if any(b is buf for b in ch.buffers.values())
-        ]
+        chans = [n for n, ch in kernel._ws_chans.items() if any(b is buf for b in ch.buffers.values())]
         stages = ""  # the stage mode matters only to the channels binding the buffer
         if chans and res is not None and res.stages is not None:
             stages = f"{res.stages} stages (mode {buf.stage_axis})"
-        where = (
-            f"overlaps {buf.overlaps.name}" if buf.overlaps is not None else f"align {buf.align}"
-        )
+        where = f"overlaps {buf.overlaps.name}" if buf.overlaps is not None else f"align {buf.align}"
         rows.append(
             [
                 name,

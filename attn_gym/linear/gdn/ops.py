@@ -98,9 +98,7 @@ def _recurrent_backend():
     try:
         return importlib.import_module("attn_gym.linear.gdn.impl.fused")
     except ImportError as error:
-        raise ImportError(
-            "recurrent_gdn(impl='fused') requires CUDA with Triton support"
-        ) from error
+        raise ImportError("recurrent_gdn(impl='fused') requires CUDA with Triton support") from error
 
 
 register_lazy_cuda_impls(
@@ -160,12 +158,8 @@ def _chunk_fwd_with_state_fake(
     scale: float,
     autotune: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    output, inverse = _chunk_fwd_fake(
-        q, k, v, cumulative_gate, beta, initial_state, scale, autotune
-    )
-    final_state = q.new_empty(
-        q.shape[0], v.shape[2], v.shape[-1], q.shape[-1], dtype=torch.float32
-    )
+    output, inverse = _chunk_fwd_fake(q, k, v, cumulative_gate, beta, initial_state, scale, autotune)
+    final_state = q.new_empty(q.shape[0], v.shape[2], v.shape[-1], q.shape[-1], dtype=torch.float32)
     return output, final_state, inverse
 
 
@@ -301,9 +295,7 @@ def _chunk_bwd_with_state_grad_fake(
         autotune,
     )
     state_batch = q.shape[0] if cu_seqlens is None else cu_seqlens.shape[0] - 1
-    d_initial_state = q.new_empty(
-        state_batch, v.shape[2], v.shape[-1], q.shape[-1], dtype=torch.float32
-    )
+    d_initial_state = q.new_empty(state_batch, v.shape[2], v.shape[-1], q.shape[-1], dtype=torch.float32)
     return *outputs, d_initial_state
 
 
@@ -360,9 +352,7 @@ class _ChunkGDN(torch.autograd.Function):
         autotune,
         output_final_state,
     ):
-        cumulative_gate = _plain_gate_scan_op(
-            gate.unsqueeze(-1), cu_seqlens, chunk_offsets, False
-        ).squeeze(-1)
+        cumulative_gate = _plain_gate_scan_op(gate.unsqueeze(-1), cu_seqlens, chunk_offsets, False).squeeze(-1)
         if cu_seqlens is None:
             args = (q, k, v, cumulative_gate, beta, initial_state, scale, autotune)
             if output_final_state:
@@ -485,11 +475,7 @@ def chunk_forward(
     if cu_seqlens is None and (batch != 1 or tokens % 64):
         cu_seqlens, q, k, v, gate, beta = pack_dense_batch(q, k, v, gate, beta)
 
-    metadata = (
-        prepare_ragged_chunk_metadata(cu_seqlens, q.shape[1], 64)
-        if cu_seqlens is not None
-        else None
-    )
+    metadata = prepare_ragged_chunk_metadata(cu_seqlens, q.shape[1], 64) if cu_seqlens is not None else None
     chunk_offsets = None if metadata is None else metadata.chunk_offsets
     capacity = 0 if metadata is None else metadata.capacity
     result = _ChunkGDN.apply(

@@ -60,9 +60,7 @@ def tile_scales(scale: torch.Tensor, block_columns: int) -> torch.Tensor:
     experts, rows, blocks = scale.shape
     per_subtile = TILE_K // block_columns
     subtiles = -(-blocks // per_subtile)
-    padded = torch.zeros(
-        experts, rows, subtiles * per_subtile, dtype=torch.uint8, device=scale.device
-    )
+    padded = torch.zeros(experts, rows, subtiles * per_subtile, dtype=torch.uint8, device=scale.device)
     padded[..., :blocks] = scale.view(torch.uint8)
     tiles = padded.view(experts, rows // ROWS, COMPUTE_WARPS, ROWS_PER_WARP, subtiles, per_subtile)
     return tiles.permute(0, 1, 4, 2, 5, 3).contiguous()
@@ -143,9 +141,7 @@ class QuantExperts:
     def select(self, experts: torch.Tensor) -> "QuantExperts":
         """The experts ``experts`` (indices), in that order."""
         amax = None if self.amax is None else self.amax[experts]
-        return dataclasses.replace(
-            self, weight=self.weight[experts], scale=self.scale[experts], amax=amax
-        )
+        return dataclasses.replace(self, weight=self.weight[experts], scale=self.scale[experts], amax=amax)
 
     def checkpoint_tensors(self) -> tuple:
         """``(weight, scale, amax, denominator)`` as the checkpoint stores them
@@ -211,9 +207,7 @@ def load_quantized_inkling_weights(
     """``ref.load_inkling_weights`` with every layer's ``w13``/``w2`` a ``QuantExperts`` in
     checkpoint row order (bf16 checkpoint experts, if any, are rejected); ``activation_quant``
     as ``ref.load_inkling_weights``'."""
-    return ref.load_inkling_weights(
-        path_or_repo, device, QuantExperts.from_checkpoint, activation_quant
-    )
+    return ref.load_inkling_weights(path_or_repo, device, QuantExperts.from_checkpoint, activation_quant)
 
 
 def dense_layer(w: ref.LayerWeights, experts: torch.Tensor | None = None) -> ref.LayerWeights:

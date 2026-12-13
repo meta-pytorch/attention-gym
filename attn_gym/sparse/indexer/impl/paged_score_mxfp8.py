@@ -204,9 +204,7 @@ class PagedMXFP8Score(PagedWarpdriveScore):
             if share.tiles > 0:
                 with qsf.produce() as h:
                     native = cute.make_tensor(
-                        cute.recast_ptr(
-                            h.view("Qsf", write=True, by="threads").iterator, dtype=Uint32
-                        ),
+                        cute.recast_ptr(h.view("Qsf", write=True, by="threads").iterator, dtype=Uint32),
                         (4, 32),
                     )
                     # H <= 16, so only the first row group holds heads.
@@ -224,16 +222,12 @@ class PagedMXFP8Score(PagedWarpdriveScore):
                     tile = share.first + i * share.stride
                     with ksf.produce() as h:
                         native = cute.make_tensor(
-                            cute.recast_ptr(
-                                h.view("Ksf", write=True, by="threads").iterator, dtype=Uint32
-                            ),
+                            cute.recast_ptr(h.view("Ksf", write=True, by="threads").iterator, dtype=Uint32),
                             (4, 32),
                         )
                         for row_group in cutlass.range_constexpr(4):
                             row = 32 * row_group  # this lane's row is row + lane
-                            physical = cute.arch.shuffle_sync(
-                                page, slot * self.pages_per_tile + row // self.page_size
-                            )
+                            physical = cute.arch.shuffle_sync(page, slot * self.pages_per_tile + row // self.page_size)
                             candidate = tile * _TILE_CANDIDATES + row + lane
                             value = Uint32(_NEUTRAL_SCALES)
                             if candidate < share.visible and physical >= 0 and physical < pages:
@@ -284,9 +278,7 @@ class PagedMXFP8Score(PagedWarpdriveScore):
                 for _ in cutlass.range(share.tiles, unroll=0):
                     acc_empty = acc.acquire()
                     k_full = k.wait()
-                    tKsf = scale_tensor(
-                        ksf_base + acc_empty.index * self.sf_cols, k_layout, self.sf_cols
-                    )
+                    tKsf = scale_tensor(ksf_base + acc_empty.index * self.sf_cols, k_layout, self.sf_cols)
                     with (
                         ksf.consume() as scale,
                         unchecked(
@@ -345,12 +337,8 @@ class PagedMXFP8Score(PagedWarpdriveScore):
             layouts={
                 "K": k_layout,
                 "Q": q_layout,
-                "Qsf": blockscaled_utils.make_smem_layout_sfb(
-                    tiled_mma, self.mma_tile, SCALE_GROUP, self.q_stages
-                ),
-                "Ksf": blockscaled_utils.make_smem_layout_sfa(
-                    tiled_mma, self.mma_tile, SCALE_GROUP, self.k_stages
-                ),
+                "Qsf": blockscaled_utils.make_smem_layout_sfb(tiled_mma, self.mma_tile, SCALE_GROUP, self.q_stages),
+                "Ksf": blockscaled_utils.make_smem_layout_sfa(tiled_mma, self.mma_tile, SCALE_GROUP, self.k_stages),
             },
         )
         sK = self.buffer("K")
@@ -364,9 +352,7 @@ class PagedMXFP8Score(PagedWarpdriveScore):
             sK_pages=cute.make_tensor(sK.iterator, k_page_layout.outer),
             sK=sK,
             sQ=self.buffer("Q"),
-            acc_layout=tiled_mma.make_fragment_C(
-                cute.append(accumulator_shape, self.acc_stages)
-            ).layout,
+            acc_layout=tiled_mma.make_fragment_C(cute.append(accumulator_shape, self.acc_stages)).layout,
             weights=weights,
             table=table,
             cu_seqlens=cu_seqlens,
@@ -422,15 +408,11 @@ class PagedMXFP8Score(PagedWarpdriveScore):
                 OperandMajorMode.K,
             )
         )
-        k_layout = sm100_utils.make_smem_layout_a(
-            tiled_mma, self.mma_tile, self.dtype, self.k_stages
-        )
+        k_layout = sm100_utils.make_smem_layout_a(tiled_mma, self.mma_tile, self.dtype, self.k_stages)
         # One 128-byte swizzle atom spans D, so each page slot's rows are contiguous
         # 1 KiB-per-8-row blocks of the UMMA A layout: one TMA destination per page.
         atom = tcgen05.make_smem_layout_atom(
-            sm100_utils.get_smem_layout_atom_ab(
-                OperandMajorMode.K, self.dtype, (_TILE_CANDIDATES, self.head_dim)
-            ),
+            sm100_utils.get_smem_layout_atom_ab(OperandMajorMode.K, self.dtype, (_TILE_CANDIDATES, self.head_dim)),
             self.dtype,
         )
         k_page_layout = cute.tile_to_shape(
@@ -438,13 +420,9 @@ class PagedMXFP8Score(PagedWarpdriveScore):
             (self.page_size, self.head_dim, self.pages_per_tile, self.k_stages),
             order=(0, 2, 1, 3),
         )
-        q_layout = sm100_utils.make_smem_layout_b(
-            tiled_mma, self.mma_tile, self.dtype, self.q_stages
-        )
+        q_layout = sm100_utils.make_smem_layout_b(tiled_mma, self.mma_tile, self.dtype, self.q_stages)
         tma_load = cpasync.CopyBulkTensorTileG2SOp(tcgen05.CtaGroup.ONE)
-        k_pages = cute.make_tensor(
-            key_cache.iterator, cute.select(key_cache.layout, mode=[1, 2, 0])
-        )
+        k_pages = cute.make_tensor(key_cache.iterator, cute.select(key_cache.layout, mode=[1, 2, 0]))
         tma_atom_k, k_tma = cpasync.make_tiled_tma_atom(
             tma_load,
             k_pages,

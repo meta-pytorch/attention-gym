@@ -43,9 +43,7 @@ def _expected_from_warpdrive(inputs, initial_state, cu_seqlens):
 
 @pytest.mark.parametrize("pool_dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("io_dtype", [torch.bfloat16, torch.float16])
-def test_warpdrive_paged_matches_gather_scatter(
-    pool_dtype: torch.dtype, io_dtype: torch.dtype
-) -> None:
+def test_warpdrive_paged_matches_gather_scatter(pool_dtype: torch.dtype, io_dtype: torch.dtype) -> None:
     """Resumed, fresh, empty, and null routes match non-paged warpdrive bitwise."""
     q, k, value, gate, beta, _state, cu_seqlens = make_gdn_test_inputs(
         (65, 0, 0, 0, 127, 64), key_heads=1, value_heads=4, seed=11, dtype=io_dtype
@@ -62,9 +60,7 @@ def test_warpdrive_paged_matches_gather_scatter(
     initial_state = torch.zeros(6, 4, 128, 128, device="cuda")
     initial_state[0] = expected_pool[4]
     initial_state[2] = expected_pool[5]
-    expected_output, final_state = _expected_from_warpdrive(
-        (q, k, value, gate, beta), initial_state, cu_seqlens
-    )
+    expected_output, final_state = _expected_from_warpdrive((q, k, value, gate, beta), initial_state, cu_seqlens)
     expected_output = expected_output.clone()
     expected_output[:, 65:192] = 0  # null route
     expected_pool[4] = final_state[0]
@@ -95,9 +91,7 @@ def test_warpdrive_paged_dense_batch_without_mask_seeds_every_slot(
     pool_dtype: torch.dtype,
 ) -> None:
     """Dense inputs lower to packed and ``has_initial_state=None`` resumes every route."""
-    q, k, value, gate, beta, _state, _none = make_gdn_test_inputs(
-        96, batch=3, key_heads=2, value_heads=2, seed=23
-    )
+    q, k, value, gate, beta, _state, _none = make_gdn_test_inputs(96, batch=3, key_heads=2, value_heads=2, seed=23)
     state_indices = torch.tensor([3, 1, 2], device="cuda", dtype=torch.int32)
     pool = torch.randn(4, 2, 128, 128, device="cuda", dtype=pool_dtype)
     expected_pool = pool.clone()
@@ -110,9 +104,7 @@ def test_warpdrive_paged_dense_batch_without_mask_seeds_every_slot(
     expected_pool[state_indices.long()] = final_state.to(pool_dtype)
 
     with torch.no_grad():
-        output = paged_chunk_gdn(
-            q, k, value, gate, beta, pool, state_indices, kernel_options=_WARPDRIVE
-        )
+        output = paged_chunk_gdn(q, k, value, gate, beta, pool, state_indices, kernel_options=_WARPDRIVE)
 
     torch.testing.assert_close(output, expected_output.view_as(output), rtol=0, atol=0)
     torch.testing.assert_close(pool, expected_pool, rtol=0, atol=0)
@@ -120,9 +112,7 @@ def test_warpdrive_paged_dense_batch_without_mask_seeds_every_slot(
 
 @pytest.mark.parametrize("pool_dtype", [torch.float32, torch.bfloat16])
 def test_warpdrive_paged_rejects_grad_and_unsupported_pool_dtype(pool_dtype: torch.dtype) -> None:
-    q, k, value, gate, beta, _state, cu_seqlens = make_gdn_test_inputs(
-        (64,), key_heads=1, value_heads=1, seed=1
-    )
+    q, k, value, gate, beta, _state, cu_seqlens = make_gdn_test_inputs((64,), key_heads=1, value_heads=1, seed=1)
     state_indices = torch.ones(1, device="cuda", dtype=torch.int32)
     pool = torch.zeros(2, 1, 128, 128, device="cuda", dtype=pool_dtype)
     with pytest.raises(RuntimeError, match="inference-only"):
@@ -153,9 +143,7 @@ def test_warpdrive_paged_rejects_grad_and_unsupported_pool_dtype(pool_dtype: tor
 
 @pytest.mark.parametrize("pool_dtype", [torch.float32, torch.bfloat16])
 def test_warpdrive_paged_raw_operator_registration(pool_dtype: torch.dtype) -> None:
-    q, k, value, gate, beta, _state, cu_seqlens = make_gdn_test_inputs(
-        (64, 32), key_heads=1, value_heads=2, seed=2
-    )
+    q, k, value, gate, beta, _state, cu_seqlens = make_gdn_test_inputs((64, 32), key_heads=1, value_heads=2, seed=2)
     pool = torch.zeros(3, 2, 128, 128, device="cuda", dtype=pool_dtype)
     state_indices = torch.tensor([1, 2], device="cuda", dtype=torch.int32)
     torch.library.opcheck(
@@ -177,9 +165,7 @@ def test_warpdrive_paged_raw_operator_registration(pool_dtype: torch.dtype) -> N
 
 @pytest.mark.parametrize("pool_dtype", [torch.float32, torch.bfloat16])
 def test_warpdrive_paged_fullgraph_compile_and_cuda_graph_replay(pool_dtype: torch.dtype) -> None:
-    q, k, value, gate, beta, _state, cu_seqlens = make_gdn_test_inputs(
-        (65, 63), key_heads=1, value_heads=2, seed=7
-    )
+    q, k, value, gate, beta, _state, cu_seqlens = make_gdn_test_inputs((65, 63), key_heads=1, value_heads=2, seed=7)
     state_indices = torch.tensor([2, 1], device="cuda", dtype=torch.int32)
     has_initial_state = torch.tensor([True, False], device="cuda")
     seed_pool = torch.randn(3, 2, 128, 128, device="cuda", dtype=pool_dtype) * 0.01
@@ -214,9 +200,7 @@ def test_warpdrive_paged_fullgraph_compile_and_cuda_graph_replay(pool_dtype: tor
             kernel_options=_WARPDRIVE,
         )
         compiled_pool = seed_pool.clone()
-        actual = compiled(
-            q, k, value, gate, beta, compiled_pool, state_indices, has_initial_state, cu_seqlens
-        )
+        actual = compiled(q, k, value, gate, beta, compiled_pool, state_indices, has_initial_state, cu_seqlens)
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
         torch.testing.assert_close(compiled_pool, eager_pool, rtol=0, atol=0)
 
@@ -224,9 +208,7 @@ def test_warpdrive_paged_fullgraph_compile_and_cuda_graph_replay(pool_dtype: tor
         torch.cuda.synchronize()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            captured = compiled(
-                q, k, value, gate, beta, graph_pool, state_indices, has_initial_state, cu_seqlens
-            )
+            captured = compiled(q, k, value, gate, beta, graph_pool, state_indices, has_initial_state, cu_seqlens)
         graph_pool.copy_(seed_pool)
         graph.replay()
         torch.cuda.synchronize()
@@ -254,9 +236,7 @@ def _paged(inputs, pool, state_indices, cu_seqlens, has_initial_state=None):
 @pytest.mark.parametrize("pool_dtype", [torch.float32, torch.bfloat16])
 def test_warpdrive_paged_runs_the_v130_work_table(pool_dtype: torch.dtype) -> None:
     """The paged route compiles through the warmup forward bundle."""
-    q, k, value, gate, beta, _state, cu_seqlens = make_gdn_test_inputs(
-        (64, 32), key_heads=1, value_heads=2, seed=2
-    )
+    q, k, value, gate, beta, _state, cu_seqlens = make_gdn_test_inputs((64, 32), key_heads=1, value_heads=2, seed=2)
     pool = torch.zeros(3, 2, 128, 128, device="cuda", dtype=pool_dtype)
     state_indices = torch.tensor([1, 2], device="cuda", dtype=torch.int32)
     before = gdn_warmup_forward._compile_warmup_forward.cache_info()
@@ -268,9 +248,7 @@ def test_warpdrive_paged_runs_the_v130_work_table(pool_dtype: torch.dtype) -> No
 @pytest.mark.parametrize("pool_dtype", [torch.float32, torch.bfloat16])
 def test_warpdrive_paged_negative_and_zero_routes_are_null(pool_dtype: torch.dtype) -> None:
     """Non-positive routes zero their output (even over NaN padding) and never touch the pool."""
-    q, k, value, gate, beta, _state, cu_seqlens = make_gdn_test_inputs(
-        (64, 96, 32), key_heads=1, value_heads=2, seed=5
-    )
+    q, k, value, gate, beta, _state, cu_seqlens = make_gdn_test_inputs((64, 96, 32), key_heads=1, value_heads=2, seed=5)
     for tensor in (q, k, value, gate, beta):
         tensor[:, :160] = torch.nan
     state_indices = torch.tensor([-1, 0, 2], device="cuda", dtype=torch.int32)
@@ -301,9 +279,7 @@ def test_warpdrive_paged_empty_sequences_clear_fresh_and_preserve_resumed(
         (0, 0, 0, 64), key_heads=1, value_heads=2, seed=9
     )
     state_indices = torch.tensor([1, 2, 0, 3], device="cuda", dtype=torch.int32)
-    has_initial_state = (
-        torch.tensor([False, True, True, True], device="cuda") if with_mask else None
-    )
+    has_initial_state = torch.tensor([False, True, True, True], device="cuda") if with_mask else None
     pool = torch.randn(4, 2, 128, 128, device="cuda", dtype=pool_dtype)
     expected_pool = pool.clone()
     expected_output, final_state = _expected_from_warpdrive(
@@ -343,9 +319,7 @@ def test_warpdrive_paged_beyond_compaction_capacity_still_clears_fresh_empties(
     expected_pool = pool.clone()
     seeds = torch.zeros(num_seqs, 1, 128, 128, device="cuda")
     seeds[-1] = pool[4]
-    expected_output, final_state = _expected_from_warpdrive(
-        (q, k, value, gate, beta), seeds, cu_seqlens
-    )
+    expected_output, final_state = _expected_from_warpdrive((q, k, value, gate, beta), seeds, cu_seqlens)
     expected_pool[1] = 0
     expected_pool[2] = final_state[1]
     expected_pool[4] = final_state[-1]
@@ -358,16 +332,12 @@ def test_warpdrive_paged_beyond_compaction_capacity_still_clears_fresh_empties(
 
 @pytest.mark.parametrize("pool_dtype", [torch.float32, torch.bfloat16])
 def test_warpdrive_paged_driver_rejects_split_and_final_state(pool_dtype: torch.dtype) -> None:
-    q, k, value, gate, beta, _state, cu_seqlens = make_gdn_test_inputs(
-        (64,), key_heads=1, value_heads=1, seed=1
-    )
+    q, k, value, gate, beta, _state, cu_seqlens = make_gdn_test_inputs((64,), key_heads=1, value_heads=1, seed=1)
     pool = torch.zeros(2, 1, 128, 128, device="cuda", dtype=pool_dtype)
     state_indices = torch.ones(1, device="cuda", dtype=torch.int32)
     args = (q[0], k[0], value[0], gate[0].float(), beta[0].float(), cu_seqlens)
     with pytest.raises(ValueError, match="paged state"):
-        gdn_driver.gdn_forward(
-            *args, scale=1.0, initial_state=pool, state_indices=state_indices, split=True
-        )
+        gdn_driver.gdn_forward(*args, scale=1.0, initial_state=pool, state_indices=state_indices, split=True)
     with pytest.raises(ValueError, match="paged state"):
         gdn_driver.gdn_forward(
             *args,
@@ -391,9 +361,7 @@ def test_warpdrive_paged_writes_every_token_up_to_the_last_interval(
 ) -> None:
     """Every token in ``[0, cu_seqlens[-1])`` is written: sequence tokens with their output and
     null-route tokens with zeros. Rows past ``cu_seqlens[-1]`` are unspecified (not written)."""
-    q, k, value, gate, beta, _state, _cu = make_gdn_test_inputs(
-        (128,), key_heads=1, value_heads=2, seed=3
-    )
+    q, k, value, gate, beta, _state, _cu = make_gdn_test_inputs((128,), key_heads=1, value_heads=2, seed=3)
     cu_seqlens = torch.tensor([0, 32, 96], device="cuda", dtype=torch.int32)
     pool = torch.zeros(2, 2, 128, 128, device="cuda", dtype=pool_dtype)
     state_indices = torch.tensor([0, 1], device="cuda", dtype=torch.int32)

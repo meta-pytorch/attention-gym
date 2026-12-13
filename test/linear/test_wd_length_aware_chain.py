@@ -54,9 +54,9 @@ def _inputs(op, gate_scale):
         operands = make_gaussian_kda_inputs(tokens, heads, gate_scale=gate_scale, seed=5)
     else:
         pattern = "model_range" if gate_scale > 1 else "near_zero"
-        operands = make_gdn_test_inputs(
-            list(SKEWED), key_heads=heads, value_heads=heads, gate_pattern=pattern, seed=5
-        )[:5]
+        operands = make_gdn_test_inputs(list(SKEWED), key_heads=heads, value_heads=heads, gate_pattern=pattern, seed=5)[
+            :5
+        ]
     gen = torch.Generator(device="cuda").manual_seed(9)
     state = torch.randn(len(SKEWED), heads, 128, 128, device="cuda", generator=gen)
     return (*operands, state), cumulative_sequence_offsets(SKEWED)
@@ -65,9 +65,7 @@ def _inputs(op, gate_scale):
 def _run(op, inputs, cu_seqlens, cotangents):
     leaves = tuple(t.detach().clone().requires_grad_() for t in inputs)
     fn = chunk_kda if op == "kda" else chunk_gdn
-    output, final = fn(
-        *leaves, cu_seqlens=cu_seqlens, output_final_state=True, kernel_options=WARPDRIVE
-    )
+    output, final = fn(*leaves, cu_seqlens=cu_seqlens, output_final_state=True, kernel_options=WARPDRIVE)
     return (output, final, *torch.autograd.grad((output, final), leaves, cotangents))
 
 
@@ -77,9 +75,7 @@ def _reference(op, inputs, cu_seqlens, cotangents, dtype):
     operands = [t[:, :, heads] for t in inputs[:5]] + [inputs[5][:, heads]]
     d_output, d_final = cotangents[0][:, :, heads], cotangents[1][:, heads]
     if op == "kda":
-        outputs, grads = kda_reference_vjp(
-            operands, (d_output, d_final), dtype=dtype, cu_seqlens=cu_seqlens
-        )
+        outputs, grads = kda_reference_vjp(operands, (d_output, d_final), dtype=dtype, cu_seqlens=cu_seqlens)
     else:
         outputs, grads = gdn_reference_vjp(
             operands,
@@ -119,19 +115,14 @@ def test_length_aware_chain_matches_fp64_like_the_uncut_plan(monkeypatch, op, ga
     assert forward.chain.span_budget and forward.chain == backward.chain
     chain = _run(op, inputs, cu_seqlens, cotangents)
 
-    reference, low = (
-        _reference(op, inputs, cu_seqlens, cotangents, dtype)
-        for dtype in (torch.float64, torch.float32)
-    )
+    reference, low = (_reference(op, inputs, cu_seqlens, cotangents, dtype) for dtype in (torch.float64, torch.float32))
     names = ("o", "final", "dq", "dk", "dv", "dgate", "dbeta", "dstate")
     for name, got, base, want, want_low in zip(names, chain, uncut, reference, low, strict=True):
         heads = (slice(None),) * (1 if name in ("final", "dstate") else 2) + (REFERENCE_HEADS,)
         got, base = got[heads], base[heads]
         errors = relative_rms_error(got, want), relative_rms_error(base, want)
         assert errors[0] <= 1.05 * errors[1] + 1e-6, (name, *errors)
-        assert_matches_low_precision_reference(
-            got, want, want_low, name, source_dtype=inputs[2].dtype
-        )
+        assert_matches_low_precision_reference(got, want, want_low, name, source_dtype=inputs[2].dtype)
 
     empty = SKEWED.index(0)
     assert torch.equal(chain[1][empty], inputs[5][empty])

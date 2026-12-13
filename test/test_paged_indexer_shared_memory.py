@@ -41,21 +41,13 @@ def test_scoring_fits_99_kib_shared_memory(capability, page_size, heads, head_di
 
     Page 13 takes the pointer-gather kernel everywhere; page 64 takes TMA on SM120.
     """
-    args = make_paged_indexer_test_inputs(
-        heads=heads, head_dim=head_dim, page_size=page_size, dtype=dtype
-    )
+    args = make_paged_indexer_test_inputs(heads=heads, head_dim=head_dim, page_size=page_size, dtype=dtype)
     with compile_only_for_target(capability, MAX_SHARED_MEMORY) as launches:
         paged_lightning_indexer(*args, topk=7, kernel_options={"backend": "triton"})
 
-    expected = (
-        "paged_score_tma_kernel"
-        if capability >= (9, 0) and page_size % 32 == 0
-        else "paged_score_kernel"
-    )
+    expected = "paged_score_tma_kernel" if capability >= (9, 0) and page_size % 32 == 0 else "paged_score_kernel"
     assert expected in {launch.kernel for launch in launches}
-    too_large = {
-        launch.kernel: launch.shared for launch in launches if not launch.fits(MAX_SHARED_MEMORY)
-    }
+    too_large = {launch.kernel: launch.shared for launch in launches if not launch.fits(MAX_SHARED_MEMORY)}
     assert not too_large
 
 
@@ -66,9 +58,7 @@ def test_small_budget_tiles_match_reference(dtype, permuted):
 
     Visible counts 1024, 9, and 128 cover full, partial, and sub-tile candidate ranges.
     """
-    args = list(
-        make_paged_indexer_test_inputs(heads=128, head_dim=256, page_size=13, dtype=dtype, tail=1)
-    )
+    args = list(make_paged_indexer_test_inputs(heads=128, head_dim=256, page_size=13, dtype=dtype, tail=1))
     if permuted:
         # Strided head dimensions take the general-stride loads.
         for i in (0, 1):

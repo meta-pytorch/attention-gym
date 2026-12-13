@@ -57,9 +57,7 @@ def test_parsed_reply_rerenders_to_its_tokens(tokenizer):
     assert history[len(prompt + reply) :].startswith(stop)
 
 
-@pytest.mark.parametrize(
-    ("given", "effort"), [(None, "low"), ("high", "high"), ("0.5", 0.5), ("0", 0.0)]
-)
+@pytest.mark.parametrize(("given", "effort"), [(None, "low"), ("high", "high"), ("0.5", 0.5), ("0", 0.0)])
 def test_reasoning_effort_accepts_levels_and_numbers(given, effort):
     assert reasoning_effort(ChatOptions("reference", reasoning_effort=given)) == effort
 

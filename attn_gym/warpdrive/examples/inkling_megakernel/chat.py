@@ -82,9 +82,7 @@ DEFAULT_EFFORT = "low"
 EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 # A reply part: its author (a tool call's names the tool), kind (thinking, text, invoke_tool_json)
 # and body, closed by <|end_message|> or still streaming.
-PART = re.compile(
-    r"(?:<\|message_model\|>([^<]*))?<\|content_(\w+)\|>(.*?)(<\|end_message\|>|$)", re.DOTALL
-)
+PART = re.compile(r"(?:<\|message_model\|>([^<]*))?<\|content_(\w+)\|>(.*?)(<\|end_message\|>|$)", re.DOTALL)
 
 
 class Backend:
@@ -203,9 +201,7 @@ class Speculative(Backend):
     capturable = True
     verify_tokens = range(2, SYNC_EVERY + 1)  # the k it takes (a replay feeds SYNC_EVERY)
 
-    def __init__(
-        self, weights, cache: InklingCache, checkpoint: Path, tokens_per_step: int = SPEC_TOKENS
-    ):
+    def __init__(self, weights, cache: InklingCache, checkpoint: Path, tokens_per_step: int = SPEC_TOKENS):
         super().__init__(weights, cache, checkpoint)
         self.tokens_per_step = tokens_per_step
 
@@ -226,9 +222,7 @@ class SpecTorch(Speculative):
     """``Speculative`` over a ``spec.TorchTargetBlock`` and the torch drafter (static:
     capturable)."""
 
-    def __init__(
-        self, weights, cache: InklingCache, checkpoint: Path, tokens_per_step: int = SPEC_TOKENS
-    ):
+    def __init__(self, weights, cache: InklingCache, checkpoint: Path, tokens_per_step: int = SPEC_TOKENS):
         super().__init__(weights, cache, checkpoint, tokens_per_step)
         draft = load_dspark_weights(weights, checkpoint)
         self.visits = draft.config.target_visits
@@ -241,9 +235,7 @@ class SpecTorch(Speculative):
         """The oracle's prefill of ``ids`` at ``start ..``, also committing their drafter
         features; the last token's logits."""
         tokens = torch.tensor(ids, device="cuda")
-        logits, features = target_forward(
-            self.weights, tokens, start, self.cache, self.visits, all_logits=False
-        )
+        logits, features = target_forward(self.weights, tokens, start, self.cache, self.visits, all_logits=False)
         self.drafter.commit(features, torch.arange(start, start + len(ids), device="cuda"))
         return logits
 
@@ -256,9 +248,7 @@ class MegakernelSpec(Speculative):
     max_len_multiple = BLOCK  # the KV block
     verify_tokens = BLOCK_TOKENS
 
-    def __init__(
-        self, weights, cache: InklingCache, checkpoint: Path, tokens_per_step: int = SPEC_TOKENS
-    ):
+    def __init__(self, weights, cache: InklingCache, checkpoint: Path, tokens_per_step: int = SPEC_TOKENS):
         from attn_gym.warpdrive.examples.inkling_megakernel.draft import DSparkMegakernel
         from attn_gym.warpdrive.examples.inkling_megakernel.megakernel import (
             FEATURE_VISITS,
@@ -268,9 +258,7 @@ class MegakernelSpec(Speculative):
         super().__init__(weights, cache, checkpoint, tokens_per_step)
         draft = load_dspark_weights(weights, checkpoint)
         if draft.config.target_visits != (*FEATURE_VISITS, weights.config.num_visits):
-            raise ValueError(
-                f"the decoder exports features of {FEATURE_VISITS} and the final state"
-            )
+            raise ValueError(f"the decoder exports features of {FEATURE_VISITS} and the final state")
         k = self.tokens_per_step
         decoder = InklingDecoder(weights, block_tokens=k)
         self.target = DecoderTargetBlock(decoder, cache)
@@ -327,9 +315,7 @@ def assistant_message(text: str) -> dict:
 
 
 # A LoRA tensor of the language model's attention projections in a PEFT adapter.
-LORA_A = re.compile(
-    r"language_model\.layers\.(\d+)\.self_attn\.([qkvo])_proj\.linear\.lora_A\.weight$"
-)
+LORA_A = re.compile(r"language_model\.layers\.(\d+)\.self_attn\.([qkvo])_proj\.linear\.lora_A\.weight$")
 
 
 @torch.no_grad()
@@ -376,9 +362,7 @@ class InklingChatModel:
             merge_lora(self.weights, options.adapter)
         if options.loops is not None:
             check_loops(options)
-            self.weights = replace(
-                self.weights, config=replace(self.weights.config, num_passes=options.loops)
-            )
+            self.weights = replace(self.weights, config=replace(self.weights.config, num_passes=options.loops))
         # The chat feeds up to SYNC_EVERY positions past a stop token (a speculative step's
         # rejected ones included), then resumes at the stop token's position: its convolutions
         # read the kernel - 1 earlier ring rows, which that over-run must not have overwritten.
@@ -401,9 +385,7 @@ class InklingChatModel:
         """Thinking between markers; the closing marker waits for the part's end, so each
         text extends the previous one (the chat streams the difference)."""
         shown = []
-        for kind, text, closed in reply_parts(
-            self.tokenizer.decode(ids, skip_special_tokens=False)
-        ):
+        for kind, text, closed in reply_parts(self.tokenizer.decode(ids, skip_special_tokens=False)):
             if kind == "thinking":
                 text = f"[thinking]{text}" + ("[/thinking]\n" if closed else "")
             shown.append(text)
@@ -432,9 +414,7 @@ def check_options(options: ChatOptions):
     elif options.verify_tokens is not None:
         raise typer.BadParameter("--verify-tokens applies to the speculative backends")
     if options.max_len % backend.max_len_multiple:
-        raise typer.BadParameter(
-            f"--max-len must be a multiple of {backend.max_len_multiple} on {options.backend}"
-        )
+        raise typer.BadParameter(f"--max-len must be a multiple of {backend.max_len_multiple} on {options.backend}")
     reasoning_effort(options)
 
 
@@ -443,9 +423,7 @@ def check_loops(options: ChatOptions):
         if options.loops < 1:
             raise typer.BadParameter("--loops must be positive")
         if issubclass(BACKENDS[options.backend], Speculative):
-            raise typer.BadParameter(
-                "--loops requires a target-only backend: DSpark uses fixed feature visits"
-            )
+            raise typer.BadParameter("--loops requires a target-only backend: DSpark uses fixed feature visits")
 
 
 def verify_tokens(options: ChatOptions) -> int:

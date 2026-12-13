@@ -85,12 +85,8 @@ def test_example_writes_fastmath_and_kernel_options_through_to_the_core(monkeypa
 
         return recorded
 
-    monkeypatch.setattr(
-        delta_rule_training, "gate_transform", record("gate", delta_rule_training.gate_transform)
-    )
-    monkeypatch.setattr(
-        delta_rule_training, core_name, record("core", getattr(delta_rule_training, core_name))
-    )
+    monkeypatch.setattr(delta_rule_training, "gate_transform", record("gate", delta_rule_training.gate_transform))
+    monkeypatch.setattr(delta_rule_training, core_name, record("core", getattr(delta_rule_training, core_name)))
     options = {"backend": "fused"}
     model = DeltaRuleAttention(
         hidden_size=32,
@@ -125,9 +121,7 @@ def test_example_fused_backend_matches_reference_module(variant, head_dim, core)
         reference.A_log.uniform_(-1.0, 1.0)
         reference.dt_bias.uniform_(-1.0, 1.0)
     kernel_options = {"backend": "fused"} if core == "fused" else None
-    fused = DeltaRuleAttention(
-        **options, backend="fused", kernel_options=kernel_options, device="cuda"
-    )
+    fused = DeltaRuleAttention(**options, backend="fused", kernel_options=kernel_options, device="cuda")
     widen = 1.5 if core == "default" and variant == "kda" else 1.0
     fused.load_state_dict(reference.state_dict())
     hidden = torch.randn(2, 64, 32, device="cuda")
@@ -158,9 +152,7 @@ def test_example_reference_backend_accepts_low_precision_compute(variant):
     torch.manual_seed(6)
     options = {"hidden_size": 32, "num_heads": 1, "head_dim": 128, "variant": variant}
     fp32 = DeltaRuleAttention(**options, backend="reference", device="cuda")
-    bf16 = DeltaRuleAttention(
-        **options, backend="reference", compute_dtype=torch.bfloat16, device="cuda"
-    )
+    bf16 = DeltaRuleAttention(**options, backend="reference", compute_dtype=torch.bfloat16, device="cuda")
     bf16.load_state_dict(fp32.state_dict())
     hidden = torch.randn(1, 64, 32, device="cuda")
     expected = fp32(hidden, return_final_state=True)
@@ -169,9 +161,7 @@ def test_example_reference_backend_accepts_low_precision_compute(variant):
         ("output", actual.hidden_states, expected.hidden_states),
         ("final_state", actual.final_state, expected.final_state),
     ):
-        torch.testing.assert_close(
-            value.float(), target, rtol=0, atol=5e-2 * target.abs().max().item(), msg=name
-        )
+        torch.testing.assert_close(value.float(), target, rtol=0, atol=5e-2 * target.abs().max().item(), msg=name)
         assert_relative_rms_within(value, target, name, max_eps=8)
 
 
@@ -184,8 +174,7 @@ def test_context_parallel_module_overrides_only_the_stateful_stages():
     }
     assert overridden == {"__init__", "forward", "short_convolution", "delta_rule_core"}
     assert not any(
-        isinstance(value, ContextParallelRouting)
-        for value in vars(ContextParallelDeltaRuleAttention).values()
+        isinstance(value, ContextParallelRouting) for value in vars(ContextParallelDeltaRuleAttention).values()
     )
 
 
@@ -229,11 +218,7 @@ def test_example_fused_short_conv_supports_generic_width_and_state(
         state_actual,
         return_final_state=True,
     )
-    reference_state = (
-        qkv_expected.new_zeros(2, width - 1, channels)
-        if state_expected is None
-        else state_expected
-    )
+    reference_state = qkv_expected.new_zeros(2, width - 1, channels) if state_expected is None else state_expected
     reference_input = torch.cat((reference_state, qkv_expected), dim=1)
     expected = F.silu(
         F.conv1d(
@@ -371,11 +356,7 @@ def test_example_packed_matches_sequence_for_loop(monkeypatch, compute_dtype, va
     actual = model(packed_hidden, cu_seqlens=cu_seqlens).hidden_states
     assert fused_calls == {"short_conv": 1, "l2norm": 2, "gate": 1, "core": 1}
 
-    loop_outputs = [
-        model(loop_hidden[:, start:end]).hidden_states
-        for start, end in pairwise(offsets)
-        if start < end
-    ]
+    loop_outputs = [model(loop_hidden[:, start:end]).hidden_states for start, end in pairwise(offsets) if start < end]
     expected = torch.cat(loop_outputs, dim=1)
     torch.testing.assert_close(actual, expected)
     assert_relative_rms_within(actual, expected, "output", max_eps=PACKED_RMS_EPS)
@@ -384,9 +365,7 @@ def test_example_packed_matches_sequence_for_loop(monkeypatch, compute_dtype, va
     actual_gradient = torch.autograd.grad(actual, packed_hidden, cotangent)[0]
     expected_gradient = torch.autograd.grad(expected, loop_hidden, cotangent)[0]
     torch.testing.assert_close(actual_gradient, expected_gradient, rtol=3e-2, atol=3e-2)
-    assert_relative_rms_within(
-        actual_gradient, expected_gradient, "input gradient", max_eps=PACKED_RMS_EPS
-    )
+    assert_relative_rms_within(actual_gradient, expected_gradient, "input gradient", max_eps=PACKED_RMS_EPS)
 
 
 def _assert_masked_run_matches(names, actual, expected, active_tokens):
@@ -409,9 +388,7 @@ def _assert_masked_run_matches(names, actual, expected, active_tokens):
     ("variant", "captured_offsets", "replayed_offsets"),
     [
         pytest.param("kda", [0, 64, 128], [0, 33, 96], id="kda-fewer-tokens"),
-        pytest.param(
-            "kda", [0, 48, 96, 128], [0, 33, 96, 96], id="kda-fewer-tokens-and-sequences"
-        ),
+        pytest.param("kda", [0, 48, 96, 128], [0, 33, 96, 96], id="kda-fewer-tokens-and-sequences"),
         pytest.param(
             "kda",
             [0, 64, 128, 128, 128],
@@ -419,9 +396,7 @@ def _assert_masked_run_matches(names, actual, expected, active_tokens):
             id="kda-more-sequences-within-capacity",
         ),
         # The masking is variant-agnostic; one GDN case covers its 3-D raw-gate barrier.
-        pytest.param(
-            "gdn", [0, 48, 96, 128], [0, 33, 96, 96], id="gdn-fewer-tokens-and-sequences"
-        ),
+        pytest.param("gdn", [0, 48, 96, 128], [0, 33, 96, 96], id="gdn-fewer-tokens-and-sequences"),
     ],
 )
 def test_example_masked_capacity_matches_active_run_under_graph_replay(

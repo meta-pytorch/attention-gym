@@ -125,12 +125,8 @@ class CausalConv1dSiluForward(ShortConvKernel):
             inputs.fill(self.dtype.cute_type(0.0))
             for input_offset in cutlass.range_constexpr(self.times_per_block + self.width - 1):
                 input_time = time_start + input_offset - (self.width - 1)
-                if input_time >= 0 and (
-                    cutlass.const_expr(full_tile) or input_time < active_endpoint
-                ):
-                    inputs[(None, input_offset)].store(
-                        self.input_group(x, batch, input_time, channel_group).load()
-                    )
+                if input_time >= 0 and (cutlass.const_expr(full_tile) or input_time < active_endpoint):
+                    inputs[(None, input_offset)].store(self.input_group(x, batch, input_time, channel_group).load())
 
             tile_sequence, tile_sequence_start, tile_sequence_end = tile_sequence_bounds(
                 cu_seqlens,
@@ -177,8 +173,7 @@ class CausalConv1dSiluForward(ShortConvKernel):
                     else:
                         last_tap = self.width - 1
                         value = (
-                            inputs[(None, time_offset + last_tap)].load().to(Float32)
-                            * weights[(None, last_tap)].load()
+                            inputs[(None, time_offset + last_tap)].load().to(Float32) * weights[(None, last_tap)].load()
                         )
                         if time - last_tap >= sequence_start:
                             value = unrolled_dot(inputs, weights, time_offset, self.width)
@@ -194,9 +189,7 @@ class CausalConv1dSiluForward(ShortConvKernel):
                     value = self.activation.forward(value).to(self.dtype.cute_type)
                     if cutlass.const_expr(state_indices is not None):  # noqa: SIM102
                         if state_indices[sequence] <= 0:
-                            padding = cute.make_rmem_tensor(
-                                (self.channels_per_thread,), self.dtype.cute_type
-                            )
+                            padding = cute.make_rmem_tensor((self.channels_per_thread,), self.dtype.cute_type)
                             padding.fill(self.dtype.cute_type(0.0))
                             value = padding.load()
                     self.row_group(output_groups, batch, time, tokens, channel_group).store(value)
@@ -285,9 +278,7 @@ class CausalConv1dPagedForward(CausalConv1dSiluForward):
         stream,
     ):
         """Launch the mutable-history forward specialization."""
-        params = ForwardParams(
-            x, weight, output, cu_seqlens, state, state_indices, has_initial_state, tokens
-        )
+        params = ForwardParams(x, weight, output, cu_seqlens, state, state_indices, has_initial_state, tokens)
         time_blocks = cute.ceil_div(tokens, self.times_per_block)
         space = self.time_space(time_blocks, cute.size(state_indices), cu_seqlens)
         self.launch(params, space, stream)
@@ -324,8 +315,7 @@ class CausalConv1dSiluDecode(ShortConvKernel):
         """``paged`` takes ``state_indices``; ``use_has_initial_state`` takes the fresh-slot
         mask."""
         assert channels % config.channels_per_thread == 0, (
-            f"decode channels ({channels}) must be divisible by channels_per_thread "
-            f"({config.channels_per_thread})"
+            f"decode channels ({channels}) must be divisible by channels_per_thread ({config.channels_per_thread})"
         )
         super().__init__(channels, width, config, dtype, input_alignment, grid=grid)
         self.activation = activation
@@ -334,9 +324,7 @@ class CausalConv1dSiluDecode(ShortConvKernel):
 
     def get_name(self) -> str:
         """Name the artifact without the runtime-bound sequence axis."""
-        return (
-            f"{super().get_name()}_his{int(self.use_has_initial_state)}_{self.work.schedule.grid}"
-        )
+        return f"{super().get_name()}_his{int(self.use_has_initial_state)}_{self.work.schedule.grid}"
 
     def launch_options(self) -> dict:
         """Launch options pinning decode at 32 registers (a full SM: 2048 threads, at most 32
@@ -389,30 +377,22 @@ class CausalConv1dSiluDecode(ShortConvKernel):
             if active:
                 weights = self.load_weights(weight, channel)
 
-                taps = cute.make_rmem_tensor(
-                    (self.channels_per_thread, self.width), self.dtype.cute_type
-                )
+                taps = cute.make_rmem_tensor((self.channels_per_thread, self.width), self.dtype.cute_type)
                 if resumes_history(has_initial_state, sequence):
                     for row in cutlass.range_constexpr(self.width - 1):
-                        taps[(None, row)].store(
-                            state_groups[((0, 0, None), (slot, row, channel_group))].load()
-                        )
+                        taps[(None, row)].store(state_groups[((0, 0, None), (slot, row, channel_group))].load())
                 else:
                     # Fresh slots may contain NaNs: never load their old history.
                     taps.fill(self.dtype.cute_type(0.0))
-                taps[(None, self.width - 1)].store(
-                    x_groups[((0, None), (sequence, channel_group))].load()
-                )
+                taps[(None, self.width - 1)].store(x_groups[((0, None), (sequence, channel_group))].load())
 
                 output_groups[((0, None), (sequence, channel_group))].store(
-                    self.activation.forward(
-                        unrolled_dot(taps, weights, 0, self.width, explicit_fma=True)
-                    ).to(self.dtype.cute_type)
+                    self.activation.forward(unrolled_dot(taps, weights, 0, self.width, explicit_fma=True)).to(
+                        self.dtype.cute_type
+                    )
                 )
                 for row in cutlass.range_constexpr(self.width - 1):
-                    state_groups[((0, 0, None), (slot, row, channel_group))].store(
-                        taps[(None, row + 1)].load()
-                    )
+                    state_groups[((0, 0, None), (slot, row, channel_group))].store(taps[(None, row + 1)].load())
             else:
                 padding = cute.make_rmem_tensor((self.channels_per_thread,), self.dtype.cute_type)
                 padding.fill(self.dtype.cute_type(0.0))
@@ -488,9 +468,7 @@ class CausalConv1dPagedStateUpdate(ShortConvKernel):
                 state_groups = cute.zipped_divide(state, (1, 1, self.channels_per_thread))
 
                 for row in cutlass.range_constexpr(self.width - 1):
-                    values = cute.make_rmem_tensor(
-                        (self.channels_per_thread,), self.dtype.cute_type
-                    )
+                    values = cute.make_rmem_tensor((self.channels_per_thread,), self.dtype.cute_type)
                     values.fill(self.dtype.cute_type(0.0))
                     input_time = sequence_end - (self.width - 1) + row
                     if input_time >= sequence_start:
@@ -498,11 +476,7 @@ class CausalConv1dPagedStateUpdate(ShortConvKernel):
                     # For short sequences the source row is ``row + sequence_length``,
                     # so ascending stores cannot overwrite a value before it is read.
                     elif resumes_history(has_initial_state, sequence):
-                        values.store(
-                            state_groups[
-                                ((0, 0, None), (slot, row + sequence_length, channel_group))
-                            ].load()
-                        )
+                        values.store(state_groups[((0, 0, None), (slot, row + sequence_length, channel_group))].load())
                     state_groups[((0, 0, None), (slot, row, channel_group))].store(values.load())
 
     @cute.jit

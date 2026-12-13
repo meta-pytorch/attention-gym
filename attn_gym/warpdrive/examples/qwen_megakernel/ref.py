@@ -42,9 +42,7 @@ class YarnScaling:
         attention_factor = params.get("attention_factor")
         if attention_factor is None:
             m, m_all = params.get("mscale"), params.get("mscale_all_dim")
-            attention_factor = (
-                mscale(factor, m) / mscale(factor, m_all) if m and m_all else mscale(factor)
-            )
+            attention_factor = mscale(factor, m) / mscale(factor, m_all) if m and m_all else mscale(factor)
         return cls(
             factor=float(factor),
             original_max_position=int(original),
@@ -107,9 +105,7 @@ class QwenConfig:
         experts = config.get("num_experts") or config.get("num_local_experts")
         if experts:
             if config.get("decoder_sparse_step", 1) != 1 or config.get("mlp_only_layers"):
-                raise ValueError(
-                    "only Qwen3-MoE checkpoints with every layer sparse are supported"
-                )
+                raise ValueError("only Qwen3-MoE checkpoints with every layer sparse are supported")
             moe = {
                 "num_experts": experts,
                 "experts_per_token": config["num_experts_per_tok"],
@@ -195,8 +191,7 @@ class QwenWeights:
         return {
             field.name: getattr(self, field.name)
             for field in fields(self)
-            if field.name != "packed_gate_up"
-            and isinstance(getattr(self, field.name), torch.Tensor)
+            if field.name != "packed_gate_up" and isinstance(getattr(self, field.name), torch.Tensor)
         }
 
 
@@ -484,26 +479,17 @@ def decode_step_ref(
 
 def prompt_tokens(weights: QwenWeights, ctx_len: int, seed: int) -> torch.Tensor:
     generator = torch.Generator(device="cpu").manual_seed(seed)
-    return torch.randint(weights.config.vocab_size, (ctx_len,), generator=generator).to(
-        weights.embed.device
-    )
+    return torch.randint(weights.config.vocab_size, (ctx_len,), generator=generator).to(weights.embed.device)
 
 
 @torch.no_grad()
-def make_decode_state(
-    weights: QwenWeights, ctx_len: int, max_len: int, seed: int = 0
-) -> DecodeState:
+def make_decode_state(weights: QwenWeights, ctx_len: int, max_len: int, seed: int = 0) -> DecodeState:
     if not 0 < ctx_len < max_len:
         raise ValueError("Require 0 < ctx_len < max_len (space for at least one decode token)")
     config = weights.config
     shape = (config.num_layers, config.num_kv_heads, max_len, config.head_dim)
-    caches = tuple(
-        torch.empty(shape, device=weights.embed.device, dtype=weights.embed.dtype)
-        for _ in range(2)
-    )
-    logits = forward_tokens(
-        weights, prompt_tokens(weights, ctx_len, seed), 0, *caches, dtype=weights.embed.dtype
-    )
+    caches = tuple(torch.empty(shape, device=weights.embed.device, dtype=weights.embed.dtype) for _ in range(2))
+    logits = forward_tokens(weights, prompt_tokens(weights, ctx_len, seed), 0, *caches, dtype=weights.embed.dtype)
     return caches, logits.argmax(), ctx_len
 
 
@@ -578,9 +564,7 @@ def validate_against_hf(
     max_error = 0.0
     for offset in range(steps):
         logits = decode_step_ref(weights, token, pos + offset, *caches)
-        output = model(
-            hf_token.reshape(1, 1), past_key_values=output.past_key_values, use_cache=True
-        )
+        output = model(hf_token.reshape(1, 1), past_key_values=output.past_key_values, use_cache=True)
         expected = output.logits[0, -1].float()
         max_error = max(max_error, (logits - expected).abs().max().item())
         # One bf16 ULP at logit magnitude, plus headroom for GEMM summation order.
@@ -600,8 +584,4 @@ if __name__ == "__main__":
     parser.add_argument("--ctx-len", type=int, default=64)
     parser.add_argument("--steps", type=int, default=16)
     args = parser.parse_args()
-    print(
-        validate_against_hf(
-            load_qwen3_weights(args.model), args.model, ctx_len=args.ctx_len, steps=args.steps
-        )
-    )
+    print(validate_against_hf(load_qwen3_weights(args.model), args.model, ctx_len=args.ctx_len, steps=args.steps))

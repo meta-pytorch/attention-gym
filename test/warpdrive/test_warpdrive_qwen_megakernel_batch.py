@@ -33,9 +33,7 @@ SMALL = QwenConfig(
 
 def batch_state(weights, batch):
     """Sequences of different lengths (60 .. 459), each with its own cache."""
-    states = [
-        make_decode_state(weights, 60 + (37 * b) % 400, MAX_LEN, seed=b) for b in range(batch)
-    ]
+    states = [make_decode_state(weights, 60 + (37 * b) % 400, MAX_LEN, seed=b) for b in range(batch)]
     k = torch.stack([s[0][0] for s in states])
     v = torch.stack([s[0][1] for s in states])
     tokens = torch.stack([s[1].reshape(()) for s in states])
@@ -79,9 +77,7 @@ def test_batch_steps_atomic_schedule(requires_blackwell, stream_inputs):
     the budget, only row pos changes, and the next step reads the reference's K/V rows. Streamed
     inputs: each launch's NORM and act flags must be its own."""
     # A streamed projection spans two K partials; the resident case fits in one.
-    weights = random_weights(
-        dataclasses.replace(SMALL, hidden_size=2048) if stream_inputs else SMALL
-    )
+    weights = random_weights(dataclasses.replace(SMALL, hidden_size=2048) if stream_inputs else SMALL)
     batch = 17
     states = [make_decode_state(weights, 125 + b % 3, MAX_LEN, seed=b) for b in range(batch)]
     ours_k = torch.stack([s[0][0] for s in states])

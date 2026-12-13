@@ -95,16 +95,11 @@ def build_state_summaries(
         f"u must have shape {(1, tokens, heads, VAL_DIM)}, got {tuple(u.shape)}"
     )
     assert cumulative_gate.shape in (kg.shape, (1, tokens, heads)), (
-        f"cumulative_gate must have shape {tuple(kg.shape)} or {(1, tokens, heads)}, "
-        f"got {tuple(cumulative_gate.shape)}"
+        f"cumulative_gate must have shape {tuple(kg.shape)} or {(1, tokens, heads)}, got {tuple(cumulative_gate.shape)}"
     )
     assert kg.dtype in _IO_DTYPES, f"kg dtype must be bf16 or fp16, got {kg.dtype}"
-    assert w.dtype == kg.dtype and u.dtype == kg.dtype, (
-        f"kg/w/u dtypes must match, got {kg.dtype}/{w.dtype}/{u.dtype}"
-    )
-    assert cumulative_gate.dtype == torch.float32, (
-        f"cumulative_gate must be fp32, got {cumulative_gate.dtype}"
-    )
+    assert w.dtype == kg.dtype and u.dtype == kg.dtype, f"kg/w/u dtypes must match, got {kg.dtype}/{w.dtype}/{u.dtype}"
+    assert cumulative_gate.dtype == torch.float32, f"cumulative_gate must be fp32, got {cumulative_gate.dtype}"
     assert bounds.ndim == 2 and bounds.shape[1] == 2 and bounds.shape[0] > 0, (
         f"bounds must have shape [R, 2] with R > 0, got {tuple(bounds.shape)}"
     )
@@ -143,13 +138,9 @@ def build_state_summaries(
     state_bn = _select_block_columns(heads, capability)
     # The bounds live on the device, so the budget comes from the span's chunk count (a static
     # upper bound) and the device cuts the ranges' actual chunks into that many items.
-    budget = plan_work_budget(
-        cdiv(tokens, BT), heads * (SUMMARY_DIM // state_bn), properties.multi_processor_count
-    )
+    budget = plan_work_budget(cdiv(tokens, BT), heads * (SUMMARY_DIM // state_bn), properties.multi_processor_count)
     work, range_ids = work_table(bounds, budget)
-    partials = torch.empty(
-        (work.shape[0], heads, SUMMARY_DIM, KEY_DIM), dtype=torch.float32, device=device
-    )
+    partials = torch.empty((work.shape[0], heads, SUMMARY_DIM, KEY_DIM), dtype=torch.float32, device=device)
     launch_affine_summary_fwd(
         kg,
         w,
@@ -209,24 +200,15 @@ def build_state_grad_summaries(
     assert heads > 0, "build_state_grad_summaries requires at least one head"
     assert key_dim == KEY_DIM, f"build_state_grad_summaries requires K={KEY_DIM}, got {key_dim}"
     for name, tensor in (("kg", kg), ("w", w), ("dout", dout)):
-        assert tensor.shape == qg.shape, (
-            f"{name} must match qg shape {tuple(qg.shape)}, got {tuple(tensor.shape)}"
-        )
-    assert Aqk.shape == (1, tokens, heads, BT), (
-        f"Aqk must have shape {(1, tokens, heads, BT)}, got {tuple(Aqk.shape)}"
-    )
+        assert tensor.shape == qg.shape, f"{name} must match qg shape {tuple(qg.shape)}, got {tuple(tensor.shape)}"
+    assert Aqk.shape == (1, tokens, heads, BT), f"Aqk must have shape {(1, tokens, heads, BT)}, got {tuple(Aqk.shape)}"
     assert cumulative_gate.shape in (qg.shape, (1, tokens, heads)), (
-        f"cumulative_gate must have shape {tuple(qg.shape)} or {(1, tokens, heads)}, "
-        f"got {tuple(cumulative_gate.shape)}"
+        f"cumulative_gate must have shape {tuple(qg.shape)} or {(1, tokens, heads)}, got {tuple(cumulative_gate.shape)}"
     )
     assert qg.dtype in _IO_DTYPES, f"qg dtype must be bf16 or fp16, got {qg.dtype}"
     for name, tensor in (("kg", kg), ("w", w), ("dout", dout), ("Aqk", Aqk)):
-        assert tensor.dtype == qg.dtype, (
-            f"{name} dtype must match qg dtype {qg.dtype}, got {tensor.dtype}"
-        )
-    assert cumulative_gate.dtype == torch.float32, (
-        f"cumulative_gate must be fp32, got {cumulative_gate.dtype}"
-    )
+        assert tensor.dtype == qg.dtype, f"{name} dtype must match qg dtype {qg.dtype}, got {tensor.dtype}"
+    assert cumulative_gate.dtype == torch.float32, f"cumulative_gate must be fp32, got {cumulative_gate.dtype}"
     assert bounds.ndim == 2 and bounds.shape[1] == 2 and bounds.shape[0] > 0, (
         f"bounds must have shape [R, 2] with R > 0, got {tuple(bounds.shape)}"
     )
@@ -267,13 +249,9 @@ def build_state_grad_summaries(
 
     state_bn = _select_block_columns(heads, capability)
     # As in the forward: a static budget from the span's chunk count, ranges cut on the device.
-    budget = plan_work_budget(
-        cdiv(tokens, BT), heads * (SUMMARY_DIM // state_bn), properties.multi_processor_count
-    )
+    budget = plan_work_budget(cdiv(tokens, BT), heads * (SUMMARY_DIM // state_bn), properties.multi_processor_count)
     work, range_ids = work_table(bounds, budget)
-    partials = torch.empty(
-        (work.shape[0], heads, SUMMARY_DIM, KEY_DIM), dtype=torch.float32, device=device
-    )
+    partials = torch.empty((work.shape[0], heads, SUMMARY_DIM, KEY_DIM), dtype=torch.float32, device=device)
     launch_affine_summary_rev(
         qg,
         kg,

@@ -82,11 +82,7 @@ def l2norm_fwd_kernel(
 
 def _l2norm_row_stride(x: torch.Tensor) -> int:
     """Flatten batch/token for compact head rows, including interleaved QKV views."""
-    if (
-        x.stride(3) == 1
-        and x.stride(2) == x.shape[3]
-        and (x.shape[0] == 1 or x.stride(0) == x.shape[1] * x.stride(1))
-    ):
+    if x.stride(3) == 1 and x.stride(2) == x.shape[3] and (x.shape[0] == 1 or x.stride(0) == x.shape[1] * x.stride(1)):
         return x.stride(1)
     return 0
 
@@ -129,13 +125,9 @@ def _l2norm_fwd_cuda(
     block_dim = triton.next_power_of_2(head_dim)
     major = get_device_properties(x.device).major
     has_decode_metadata_shape = cu_seqlens is not None and cu_seqlens.shape[0] == tokens + 1
-    measured_decode_shape = (
-        x.dtype is torch.bfloat16 and head_dim == 128 and has_decode_metadata_shape
-    )
+    measured_decode_shape = x.dtype is torch.bfloat16 and head_dim == 128 and has_decode_metadata_shape
     tuned_major = None
-    if measured_decode_shape and (
-        major == 9 or (major == 10 and heads in (2, 4, 8, 16) and tokens <= 256)
-    ):
+    if measured_decode_shape and (major == 9 or (major == 10 and heads in (2, 4, 8, 16) and tokens <= 256)):
         tuned_major = major
     block_tokens, num_warps = _l2norm_launch_config(rows, tuned_major)
     row_stride = _l2norm_row_stride(x)
@@ -183,8 +175,7 @@ def _l2norm_fwd_fake(
 
 torch.library.define(
     "attn_gym::kda_l2norm_bwd",
-    "(Tensor x, Tensor rstd, Tensor d_output, Tensor? cu_seqlens=None, *, bool autotune) "
-    "-> Tensor",
+    "(Tensor x, Tensor rstd, Tensor d_output, Tensor? cu_seqlens=None, *, bool autotune) -> Tensor",
 )
 
 
@@ -300,9 +291,7 @@ def l2norm(
     order, so a row's output bits do not depend on the token count, head count, or
     ``cu_seqlens`` shape that select its launch config.
     """
-    autotune = validate_kernel_options(kernel_options, TUNING_OPTION_SPEC, op_name="l2norm")[
-        "autotune"
-    ]
+    autotune = validate_kernel_options(kernel_options, TUNING_OPTION_SPEC, op_name="l2norm")["autotune"]
     if not x.is_cuda:
         raise ValueError("l2norm requires a CUDA tensor")
     if x.dtype not in (torch.float16, torch.bfloat16, torch.float32):

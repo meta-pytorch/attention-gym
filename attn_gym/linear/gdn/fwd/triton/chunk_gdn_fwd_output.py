@@ -66,9 +66,7 @@ def chunk_fwd_kernel_o(
         if i_t >= load_ragged_chunk_count(chunk_offsets, num_sequences):
             return
         i_tg = i_t
-        i_n, i_t, token_start, _valid = load_ragged_chunk_work(
-            cu_seqlens, chunk_offsets, i_t, num_sequences, BT
-        )
+        i_n, i_t, token_start, _valid = load_ragged_chunk_work(cu_seqlens, chunk_offsets, i_t, num_sequences, BT)
         bos = token_start - i_t * BT
         eos = tl.load(cu_seqlens + ptr_offset((i_n + 1,), (1,))).to(tl.int32)
         T = eos - bos
@@ -144,9 +142,7 @@ _chunk_fwd_o = TritonTuner(
         triton.Config({"BK": 32, "BV": 32}, num_warps=2, num_stages=3),
     ],
     key=lambda a: (a["H"], a["HV"], a["K"], a["V"], a["q"].dtype, a["IS_VARLEN"]),
-    prune=lambda configs, a: [
-        c for c in configs if c.kwargs["BK"] <= a["K"] and c.kwargs["BV"] <= a["V"]
-    ],
+    prune=lambda configs, a: [c for c in configs if c.kwargs["BK"] <= a["K"] and c.kwargs["BV"] <= a["V"]],
 )
 
 
@@ -170,9 +166,7 @@ def chunk_gdn_fwd_output(
         if k.shape != q.shape or v.shape[:2] != q.shape[:2] or value_heads % key_heads:
             raise ValueError("dense fused chunk GDN requires matching Q/K and H % HK == 0")
         if batch != 1 or tokens % 64 or (key_dim, value_dim) not in ((64, 64), (128, 128)):
-            raise ValueError(
-                "dense fused chunk GDN requires B=1, complete BT64 chunks, and K=V in {64, 128}"
-            )
+            raise ValueError("dense fused chunk GDN requires B=1, complete BT64 chunks, and K=V in {64, 128}")
         chunks = tokens // 64
         cu_seqlens = chunk_offsets = None
         num_sequences = 0

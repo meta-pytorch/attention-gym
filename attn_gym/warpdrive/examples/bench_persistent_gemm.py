@@ -132,9 +132,7 @@ def main() -> None:
     shapes = SHAPES if not args.shape else [SHAPES[i] for i in args.shape]
     results = [run_shape(*shape, args.variants, args.samples, args.rounds) for shape in shapes]
     if args.output is not None:
-        args.output.write_text(
-            json.dumps({"gpu": torch.cuda.get_device_name(), "results": results}, indent=2)
-        )
+        args.output.write_text(json.dumps({"gpu": torch.cuda.get_device_name(), "results": results}, indent=2))
 
 
 if __name__ == "__main__":

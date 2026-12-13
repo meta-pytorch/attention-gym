@@ -26,17 +26,10 @@ def score_rows(
             for group in range(q.shape[-1] // 32):
                 channels = slice(32 * group, 32 * (group + 1))
                 block = torch.einsum("...thd,...sd->...ths", q[..., channels], k[..., channels])
-                factor = (
-                    q_scale[..., group, None].double()
-                    * k_scale[..., None, None, :, group].double()
-                )
+                factor = q_scale[..., group, None].double() * k_scale[..., None, None, :, group].double()
                 dots = (block * factor + dots).float()
         dots = dots.relu_()
-        weighted = (
-            dots * weights.unsqueeze(-1)
-            if torch.is_grad_enabled()
-            else dots.mul_(weights.unsqueeze(-1))
-        )
+        weighted = dots * weights.unsqueeze(-1) if torch.is_grad_enabled() else dots.mul_(weights.unsqueeze(-1))
         return weighted.sum(-2) * (1.0 / math.sqrt(q.shape[-2] * q.shape[-1]))
 
 

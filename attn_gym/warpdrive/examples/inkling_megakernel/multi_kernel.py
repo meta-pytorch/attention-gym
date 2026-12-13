@@ -343,11 +343,7 @@ class InklingMultiVisitKernel(InklingVisitKernel):
         )
 
     def get_name(self) -> str:
-        return (
-            super()
-            .get_name()
-            .replace("warpdrive_inkling_visit_", f"warpdrive_inkling_t{self.tokens}_")
-        )
+        return super().get_name().replace("warpdrive_inkling_visit_", f"warpdrive_inkling_t{self.tokens}_")
 
     def attention_rows(self) -> list[list[int]]:
         rows = [row for row in super().attention_rows() if row[0] == QKV]
@@ -401,9 +397,7 @@ class InklingMultiVisitKernel(InklingVisitKernel):
             if op < ROUTER:
                 w = self.load_attention(p, w, op, a, b, pos)
             elif op == ROUTER:
-                w = self.load_stages(
-                    w, p.tma_mlp[0], p.gmem_mlp[0], a, 0, self.hidden_k_tiles, "W"
-                )
+                w = self.load_stages(w, p.tma_mlp[0], p.gmem_mlp[0], a, 0, self.hidden_k_tiles, "W")
             elif (op == GATEUP) | (op == DOWN):
                 if union < 0:
                     with self.trace_region("route"):
@@ -448,17 +442,11 @@ class InklingMultiVisitKernel(InklingVisitKernel):
                     self.mlp_rows(p, op, a, b, epoch, tid, warp, lane, MLP_PROLOGUE)
                 mlp = Int32(1)
             if cutlass.const_expr(self.messages):
-                w, gathered = self.message_row(
-                    p, w, op, a, b, gathered, epoch, tid, warp, lane, item
-                )
+                w, gathered = self.message_row(p, w, op, a, b, gathered, epoch, tid, warp, lane, item)
             if op < ROUTER:
-                w, obuf = self.attention_row(
-                    p, w, op, a, b, item, obuf, pos, epoch, tid, warp, lane
-                )
+                w, obuf = self.attention_row(p, w, op, a, b, item, obuf, pos, epoch, tid, warp, lane)
             elif (op < MSGDOWN) | (op == REDUCE):
-                w, meta, union = self.mlp_row_tokens(
-                    p, w, meta, op, a, b, union, pos, epoch, tid, warp, lane, item
-                )
+                w, meta, union = self.mlp_row_tokens(p, w, meta, op, a, b, union, pos, epoch, tid, warp, lane, item)
             work.advance()
         advance_epoch(p.state, epoch, tid)
         return w, meta, work
@@ -620,9 +608,7 @@ class InklingMultiVisitKernel(InklingVisitKernel):
         polling the residual), or a gather of its gated streams (``common.gather``)."""
         per = self.hidden // COMPUTE_THREADS
         if cutlass.const_expr(kind >= ATTN_GATHER):
-            self.gather(
-                p, epoch, tid, warp, lane, mlp=kind == MLP_GATHER, token=t, backoff=BACKOFF_NS
-            )
+            self.gather(p, epoch, tid, warp, lane, mlp=kind == MLP_GATHER, token=t, backoff=BACKOFF_NS)
         elif cutlass.const_expr(kind == MLP_PROLOGUE):
             self.mlp_token_rows(p, t, epoch, tid, warp, lane)
         else:
@@ -1243,9 +1229,7 @@ class InklingMultiVisitKernel(InklingVisitKernel):
                                 column = t + 7 - 2 * c - e
                                 bias = self.pick_bias(tiles, mt, hh, column, (column % 2) == 1,
                                                       lane)  # fmt: skip
-                                bias = cutlass.select_(
-                                    pos + t - kp < self.extent, bias, Float32(0.0)
-                                )
+                                bias = cutlass.select_(pos + t - kp < self.extent, bias, Float32(0.0))
                                 sc = self.group_score(acc[mt][2 * hh + e], bias)
                                 sc = cutlass.select_((kp < pos) & (kp >= lo) & active, sc,
                                                      -Float32.inf)  # fmt: skip
@@ -1271,9 +1255,7 @@ class InklingMultiVisitKernel(InklingVisitKernel):
                                 p0 = cute.math.exp2(scores[k] - m_new)
                                 p1 = cute.math.exp2(scores[k + 1] - m_new)
                                 part = part + p0 + p1
-                                pa[mt, ks, 2 * half + hh] = cutlass.select_(
-                                    active, pack_bf16x2(p0, p1), zero
-                                )
+                                pa[mt, ks, 2 * half + hh] = cutlass.select_(active, pack_bf16x2(p0, p1), zero)
                         self.rescale(m, lsum, o, mt, hh, m_new, group_sum(part, 4))
                 # Rows from pos are stale, and in sliding layers rows before the first
                 # token's window are outside every token's, maybe NaN, and 0 * NaN is NaN:
@@ -1574,9 +1556,7 @@ class InklingMultiVisitKernel(InklingVisitKernel):
             acc = acc + vals[s]
         z = self.block_conv(p.ring_attn, p.attn_conv, col, pos, t, active, bf16_round(acc))
         if active:
-            publish(
-                p.resid, t * self.hidden + col, cutlass.select_(p.boundary != 0, z, h + z), epoch
-            )
+            publish(p.resid, t * self.hidden + col, cutlass.select_(p.boundary != 0, z, h + z), epoch)
 
     # --------------------------------------------------------------------- MLP
 
@@ -1807,9 +1787,7 @@ class InklingMultiVisitKernel(InklingVisitKernel):
             if cutlass.const_expr(self.activation_format == NVFP4):
                 m = block_max([vals[8 * r + e] for e in range(8)], 8)
                 for j in cutlass.range_constexpr(nt):
-                    partial[j] = f32_op(
-                        "max", partial[j], cutlass.select_(i == j, m, Float32(0.0))
-                    )
+                    partial[j] = f32_op("max", partial[j], cutlass.select_(i == j, m, Float32(0.0)))
         amax = [Float32(0.0)] * nt
         if cutlass.const_expr(self.activation_format == NVFP4):
             amax = cta_max(p.red, self.csync, partial, AMAX_RED, warp, lane)

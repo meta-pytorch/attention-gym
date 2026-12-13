@@ -92,9 +92,7 @@ def test_backward_driver_rejects_strided_offsets_before_aligning_them():
 def test_forward_op_names_a_malformed_operand(operand: str, entry_rows: int) -> None:
     """A wrong-rank operand is named before any output or tape is shaped from it."""
     tokens, heads, dim = 64, 2, 128
-    q, k, value = (
-        torch.randn(1, tokens, heads, dim, device="cuda", dtype=torch.bfloat16) for _ in range(3)
-    )
+    q, k, value = (torch.randn(1, tokens, heads, dim, device="cuda", dtype=torch.bfloat16) for _ in range(3))
     gate = torch.randn(1, tokens, heads, device="cuda", dtype=torch.float32)
     beta = torch.rand(1, tokens, heads, device="cuda", dtype=torch.float32)
     cu = torch.tensor([0, tokens], device="cuda", dtype=torch.int32)

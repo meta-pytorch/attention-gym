@@ -51,9 +51,7 @@ def test_sandwich_flex_matches_sdpa_with_grads():
 
     causal = torch.tril(torch.ones(S, S, device=device, dtype=torch.bool))
     bias = reference_sandwich_bias(H, S).to(device).float()
-    ref = F.scaled_dot_product_attention(
-        q, k, v, attn_mask=bias.masked_fill(~causal, float("-inf"))
-    )
+    ref = F.scaled_dot_product_attention(q, k, v, attn_mask=bias.masked_fill(~causal, float("-inf")))
     torch.testing.assert_close(out, ref, rtol=2e-3, atol=2e-3)
 
     grads = grad(out.sum(), (q, k, v))
@@ -71,9 +69,7 @@ def test_sandwich_flex_flash_backend():
     B, H, S, D = 2, 8, 512, 64
     device, dtype = "cuda", torch.bfloat16
     score_mod = generate_sandwich_bias(H, S, device=device)
-    block_mask = create_block_mask(
-        lambda b, h, q, kv: q >= kv, None, None, S, S, device=device, BLOCK_SIZE=(256, 128)
-    )
+    block_mask = create_block_mask(lambda b, h, q, kv: q >= kv, None, None, S, S, device=device, BLOCK_SIZE=(256, 128))
 
     q, k, v = (torch.randn(B, H, S, D, device=device, dtype=dtype) for _ in range(3))
     out = torch.compile(flex_attention)(

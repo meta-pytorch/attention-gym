@@ -100,8 +100,7 @@ def summarize_runs(runs: list[dict]) -> dict:
     durations = [
         duration
         for item in counted
-        if (duration := duration_seconds(item.get("run_started_at"), item.get("updated_at")))
-        is not None
+        if (duration := duration_seconds(item.get("run_started_at"), item.get("updated_at"))) is not None
     ]
     latest = counted[0] if counted else None
     success_rate = successes / len(counted) * 100 if counted else None
@@ -135,9 +134,7 @@ def compact_run(run: dict) -> dict:
     }
 
 
-def summarize_jobs(
-    workflow_name: str, runs: list[dict], jobs_by_run: dict[int, list[dict]]
-) -> list[dict]:
+def summarize_jobs(workflow_name: str, runs: list[dict], jobs_by_run: dict[int, list[dict]]) -> list[dict]:
     """Aggregate duration and success statistics for each job name in a workflow."""
     grouped: dict[str, list[dict]] = defaultdict(list)
     for workflow_run in runs:
@@ -151,8 +148,7 @@ def summarize_jobs(
         durations = [
             duration
             for job in counted
-            if (duration := duration_seconds(job.get("started_at"), job.get("completed_at")))
-            is not None
+            if (duration := duration_seconds(job.get("started_at"), job.get("completed_at"))) is not None
         ]
         successes = sum(job.get("conclusion") == "success" for job in counted)
         latest = completed[0] if completed else None
@@ -178,9 +174,7 @@ def failed_run_details(repository: str, run: dict, workflow_name: str, jobs: lis
         if conclusion_kind(job.get("conclusion")) != "failure":
             continue
         failed_steps = [
-            step["name"]
-            for step in job.get("steps", [])
-            if conclusion_kind(step.get("conclusion")) == "failure"
+            step["name"] for step in job.get("steps", []) if conclusion_kind(step.get("conclusion")) == "failure"
         ]
         try:
             log = run_command_for_log(repository, job["id"])
@@ -190,9 +184,7 @@ def failed_run_details(repository: str, run: dict, workflow_name: str, jobs: lis
             {
                 "name": job["name"],
                 "url": job.get("html_url"),
-                "duration_seconds": duration_seconds(
-                    job.get("started_at"), job.get("completed_at")
-                ),
+                "duration_seconds": duration_seconds(job.get("started_at"), job.get("completed_at")),
                 "failed_steps": failed_steps,
                 "tests": extract_pytest_failures(log),
             }
@@ -280,11 +272,7 @@ def build_dashboard(
 def load_dashboard(repository: str, runs_per_workflow: int, now: datetime) -> dict:
     """Fetch active and disabled workflows plus their recent runs and jobs."""
     response = github_api(f"repos/{repository}/actions/workflows?per_page=100")
-    workflows = [
-        workflow
-        for workflow in response["workflows"]
-        if workflow["path"] not in EXCLUDED_WORKFLOW_PATHS
-    ]
+    workflows = [workflow for workflow in response["workflows"] if workflow["path"] not in EXCLUDED_WORKFLOW_PATHS]
     runs_by_workflow = {}
     jobs_by_run = {}
 
@@ -297,9 +285,7 @@ def load_dashboard(repository: str, runs_per_workflow: int, now: datetime) -> di
         for workflow_run in workflow_runs:
             if workflow_run.get("status") != "completed":
                 continue
-            response = github_api(
-                f"repos/{repository}/actions/runs/{workflow_run['id']}/jobs?per_page=100"
-            )
+            response = github_api(f"repos/{repository}/actions/runs/{workflow_run['id']}/jobs?per_page=100")
             jobs_by_run[workflow_run["id"]] = response["jobs"]
 
     return build_dashboard(repository, workflows, runs_by_workflow, jobs_by_run, now)

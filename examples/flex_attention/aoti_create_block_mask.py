@@ -15,9 +15,7 @@ from torch.nn.attention.flex_attention import (
 from attn_gym.masks.causal import causal_mask
 
 # Suppress FutureWarning about LeafSpec deprecation in torch._dynamo
-warnings.filterwarnings(
-    "ignore", message=".*isinstance.*treespec.*LeafSpec.*", category=FutureWarning
-)
+warnings.filterwarnings("ignore", message=".*isinstance.*treespec.*LeafSpec.*", category=FutureWarning)
 
 
 def block_mask_equivalent(bm_1: BlockMask, bm_2: BlockMask) -> bool:
@@ -122,11 +120,7 @@ def produce_block_mask_aoti(
     block_size: tuple[int, int] | None = None,
 ) -> str:
     """Produce a block mask AOTI module and compile it to a package returns the path to the package"""
-    block_size = (
-        (_DEFAULT_SPARSE_BLOCK_SIZE, _DEFAULT_SPARSE_BLOCK_SIZE)
-        if block_size is None
-        else block_size
-    )
+    block_size = (_DEFAULT_SPARSE_BLOCK_SIZE, _DEFAULT_SPARSE_BLOCK_SIZE) if block_size is None else block_size
     bm_mod = BlockMaskProgram(q_len=Q_LEN, kv_len=KV_LEN, mask_mod=mask_mod, block_size=block_size)
     batch_stub = torch.empty(B, dtype=torch.int32)
     head_stub = torch.empty(H, dtype=torch.int32)
@@ -152,11 +146,7 @@ def create_block_mask_aoti(
 ) -> BlockMask:
     """Bootleg verison that doesnnt jit compile"""
     device_index = device.index if device.index is not None else 0
-    block_size = (
-        (_DEFAULT_SPARSE_BLOCK_SIZE, _DEFAULT_SPARSE_BLOCK_SIZE)
-        if block_size is None
-        else block_size
-    )
+    block_size = (_DEFAULT_SPARSE_BLOCK_SIZE, _DEFAULT_SPARSE_BLOCK_SIZE) if block_size is None else block_size
     batch_stub = torch.empty(B, dtype=torch.int32)
     head_stub = torch.empty(H, dtype=torch.int32)
     wrapped_ints = (batch_stub, head_stub)
@@ -212,9 +202,7 @@ def main() -> None:
         print("\nSkipping multi-GPU tests (requires 2+ GPUs)")
     else:
         for device_idx in [0, 1]:
-            jit = create_block_mask(
-                causal_mask, test_B, test_H, 128, 128, torch.device("cuda", device_idx)
-            )
+            jit = create_block_mask(causal_mask, test_B, test_H, 128, 128, torch.device("cuda", device_idx))
             aoti = create_block_mask_aoti(
                 path,
                 mask_mod=causal_mask,
@@ -225,9 +213,7 @@ def main() -> None:
                 device=torch.device("cuda", device_idx),
             )
             if not block_mask_equivalent(jit, aoti):
-                raise RuntimeError(
-                    f"BlockMask mismatch for B={test_B}, H={test_H} on device {device_idx}"
-                )
+                raise RuntimeError(f"BlockMask mismatch for B={test_B}, H={test_H} on device {device_idx}")
             print(f"✓ AOTI runtime test passed for B={test_B}, H={test_H} on device {device_idx}")
 
     print("\n✅ All tests passed!")

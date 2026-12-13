@@ -67,9 +67,7 @@ def _check_operand(name: str, tensor: Tensor, device: torch.device, field: str =
     # Validation runs on every decode call, so callers read query.device once and the full
     # name is formatted only on failure.
     if tensor.device != device:
-        raise ValueError(
-            f"{name}{field} must be on the same device as query, got {tensor.device} and {device}."
-        )
+        raise ValueError(f"{name}{field} must be on the same device as query, got {tensor.device} and {device}.")
     # A last dimension of size 0 or 1 is never strided over, so its stride is irrelevant.
     if tensor.stride(-1) != 1 and tensor.shape[-1] > 1:
         raise ValueError(f"{name}{field} must have a contiguous last dimension.")
@@ -91,24 +89,17 @@ def _validate_source(name: str, kv: PagedKV, query: Tensor, device: torch.device
             f"got {list(value_cache.shape)} and {list(key_cache.shape)}."
         )
     if key_cache.shape[3] != query.shape[2]:
-        raise ValueError(
-            f"{name}.key_cache head_dim must match query, got {key_cache.shape[3]} and "
-            f"{query.shape[2]}."
-        )
+        raise ValueError(f"{name}.key_cache head_dim must match query, got {key_cache.shape[3]} and {query.shape[2]}.")
     if min(key_cache.shape[1:]) <= 0 or value_cache.shape[3] <= 0:
         raise ValueError(f"{name} caches must have positive page size, heads, and head dims.")
     if query.shape[1] % key_cache.shape[2] != 0:
         raise ValueError(
-            f"query heads ({query.shape[1]}) must be a multiple of {name} KV heads "
-            f"({key_cache.shape[2]})."
+            f"query heads ({query.shape[1]}) must be a multiple of {name} KV heads ({key_cache.shape[2]})."
         )
     _check_operand(name, block_table, device, ".block_table")
     for field, tensor in ((".key_cache", key_cache), (".value_cache", value_cache)):
         if tensor.dtype != query.dtype:
-            raise ValueError(
-                f"{name}{field} must have the same dtype as query, got {tensor.dtype} and "
-                f"{query.dtype}."
-            )
+            raise ValueError(f"{name}{field} must have the same dtype as query, got {tensor.dtype} and {query.dtype}.")
         _check_operand(name, tensor, device, field)
 
 
@@ -126,15 +117,11 @@ def _validate_inputs(
 ) -> None:
     """Validate metadata only: reading tensor contents would synchronize CUDA execution."""
     if type(index_block_size) is not int or index_block_size < 1:
-        raise ValueError(
-            f"index_block_size must be a positive Python int, got {index_block_size!r}."
-        )
+        raise ValueError(f"index_block_size must be a positive Python int, got {index_block_size!r}.")
     if type(window_size) is not int or window_size < 0:
         raise ValueError(f"window_size must be a non-negative Python int, got {window_size!r}.")
     if query.ndim != 3 or min(query.shape[1:]) <= 0:
-        raise ValueError(
-            f"query must have shape [tokens, heads, head_dim], got {list(query.shape)}."
-        )
+        raise ValueError(f"query must have shape [tokens, heads, head_dim], got {list(query.shape)}.")
     if not query.is_floating_point():
         raise TypeError(f"query must have a floating-point dtype, got {query.dtype}.")
     device = query.device
@@ -158,13 +145,9 @@ def _validate_inputs(
             raise ValueError("window_kv must have the same KV heads and value head_dim as kv.")
 
     if indices.ndim != 2 or indices.shape[0] != query.shape[0]:
-        raise ValueError(
-            f"indices must have shape [{query.shape[0]}, topk], got {list(indices.shape)}."
-        )
+        raise ValueError(f"indices must have shape [{query.shape[0]}, topk], got {list(indices.shape)}.")
     if topk_length is not None and topk_length.shape != (query.shape[0],):
-        raise ValueError(
-            f"topk_length must have shape [{query.shape[0]}], got {list(topk_length.shape)}."
-        )
+        raise ValueError(f"topk_length must have shape [{query.shape[0]}], got {list(topk_length.shape)}.")
     for name, tensor in (("indices", indices), ("topk_length", topk_length)):
         if tensor is None:
             continue
@@ -174,14 +157,9 @@ def _validate_inputs(
 
     if attention_sink is not None:
         if attention_sink.shape != (query.shape[1],):
-            raise ValueError(
-                f"attention_sink must have shape [{query.shape[1]}], got "
-                f"{list(attention_sink.shape)}."
-            )
+            raise ValueError(f"attention_sink must have shape [{query.shape[1]}], got {list(attention_sink.shape)}.")
         if attention_sink.dtype not in (query.dtype, torch.float32):
-            raise TypeError(
-                f"attention_sink must use the query dtype or float32, got {attention_sink.dtype}."
-            )
+            raise TypeError(f"attention_sink must use the query dtype or float32, got {attention_sink.dtype}.")
         _check_operand("attention_sink", attention_sink, device)
 
 
@@ -312,9 +290,7 @@ def paged_sparse_decode(
         ``PagedSparseDecodeAux`` when ``return_aux`` is given.
     """
     selected_impl = resolve_impl(impl)
-    options = validate_kernel_options(
-        kernel_options, KERNEL_OPTION_SPEC, op_name="paged_sparse_decode"
-    )
+    options = validate_kernel_options(kernel_options, KERNEL_OPTION_SPEC, op_name="paged_sparse_decode")
     _validate_inputs(
         query,
         kv,
