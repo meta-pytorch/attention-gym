@@ -39,9 +39,19 @@ _MAX_SCORE_PAIRS = 512
 _SCORE_WORKSPACE_BYTES = 32 * 1024 * 1024
 
 
-def score_workspace_pairs(batch: int, tokens: int, candidates: int) -> int:
-    """Size a slab for positive B/T/S; return zero if a query pair cannot fit the budget."""
-    return min(_MAX_SCORE_PAIRS, batch * cdiv(tokens, 2), _SCORE_WORKSPACE_BYTES // (8 * candidates))
+def score_workspace_pairs(batch: int, tokens: int, candidates: int, *, sm_count: int) -> int:
+    """Size a slab for positive B/T/S; return zero if a query pair cannot fit the budget.
+
+    When the work spans several slabs, a slab larger than ``sm_count`` pairs is rounded down
+    to a multiple of it. This assumes the dense score kernel launches one CTA per pair with one
+    CTA resident per SM, so no score launch but the last ends in a partial wave; revisit it if
+    that kernel's grid or occupancy changes.
+    """
+    total = batch * cdiv(tokens, 2)
+    pairs = min(_MAX_SCORE_PAIRS, total, _SCORE_WORKSPACE_BYTES // (8 * candidates))
+    if pairs > sm_count and total > pairs:
+        pairs = (pairs // sm_count) * sm_count
+    return pairs
 
 
 @jit_cache
@@ -193,8 +203,6 @@ def _validate(q: torch.Tensor, k: torch.Tensor) -> None:
         )
     properties = get_device_properties(q.device)
     capability = (properties.major, properties.minor)
-    if scaled and capability not in ((10, 0), (10, 3)):
-        raise RuntimeError("MXFP8 CuTe indexing requires an SM100 or SM103 GPU")
     if not runs_sm100_kernels(capability):
         raise RuntimeError(f"this tcgen05 kernel requires {SM100_KERNELS_REQUIREMENT}")
 
@@ -236,7 +244,8 @@ def launch(
     if candidates == 0:
         return output.fill_(-1)
 
-    pairs = score_workspace_pairs(batch, tokens, candidates)
+    sm_count = get_device_properties(q.device).multi_processor_count
+    pairs = score_workspace_pairs(batch, tokens, candidates, sm_count=sm_count)
     if pairs == 0:
         raise ValueError("CuTe candidate capacity is too large for the 32 MiB score workspace")
     scores = torch.empty((pairs, 2, candidates), dtype=torch.float32, device=q.device)

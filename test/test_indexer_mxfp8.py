@@ -514,7 +514,7 @@ def test_mxfp8_triton_rejected(tokens, ratio, topk):
     if not torch.cuda.is_available() or torch.version.hip:
         pytest.skip("NVIDIA CUDA required")
     inputs = make_indexer_mxfp8_test_inputs(tokens, 32, 128, torch.bfloat16, compress_ratio=ratio)
-    with pytest.raises(ValueError, match=r"fused MXFP8 scoring requires the CuTe backend \(SM100 or SM103\)"):
+    with pytest.raises(ValueError, match=r"fused MXFP8 scoring requires the CuTe backend"):
         lightning_indexer(
             **inputs.kwargs(),
             topk=topk,

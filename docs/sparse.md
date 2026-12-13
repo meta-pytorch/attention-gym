@@ -114,7 +114,7 @@ scores resolved toward lower indices.
 | Restriction | CuTe | Triton |
 |---|---|---|
 | GPU | SM100, SM103, or SM107 | SM90 or newer |
-| Input dtype | FP16 or BF16, shared by all inputs; [MXFP8](#explicit-scale-mxfp8-scoring) on SM100/SM103 | FP16 or BF16, shared by all inputs |
+| Input dtype | FP16 or BF16, shared by all inputs; [MXFP8](#explicit-scale-mxfp8-scoring) | FP16 or BF16, shared by all inputs |
 | Heads `H` | Positive and even | `1..256` |
 | Head dimension `D` | Positive, divisible by 16 | `8..256`, divisible by 8 |
 | Sequence length `T` | `1..2**20` | `1..2**20` |
@@ -153,7 +153,7 @@ owns quantization: to represent an all-zero group, pass zero data with a positiv
 (E8M0 has no zero). Scale values and FP32 scoring intermediates, including the head sum
 before normalization, must be finite. The operation does not check values on device.
 
-The only fused dense MXFP8 scorer is Warpdrive on SM100/SM103, with `H` in `{32, 64}`
+The only fused dense MXFP8 scorer is Warpdrive on the SM100 family, with `H` in `{32, 64}`
 and `D=128`. On GB300, CuTeDSL 4.8.1 supports the default `sm_103a` target for MXFP8,
 not `CUTE_DSL_ARCH=sm_103f`. Q/K have the same alignment requirements as the CuTe FP16/BF16 path;
 scale tensors may have arbitrary nonnegative strides. The MMA warp consumes both the TMA-loaded
@@ -290,7 +290,7 @@ Each pair of scale factors applies inside its group's dot product, before ReLU. 
 consumes FP32 scores and returns the same sequence-local ID format as the BF16 path.
 
 The fused MXFP8 implementation targets compact H4/D128 decode with 64-candidate pages on
-SM100/SM103. It requires narrow scorer addressing, 16-byte-aligned payloads, and compact
+the SM100 family. It requires narrow scorer addressing, 16-byte-aligned payloads, and compact
 scale rows with a 4-byte-aligned base. There is no implicit BF16 conversion or Triton MXFP8
 scorer. Use `impl="reference"` for general scale layouts and head counts, or for unscaled
 E4M3FN with matching weights.

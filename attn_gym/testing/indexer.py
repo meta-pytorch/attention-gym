@@ -5,6 +5,7 @@ from typing import NamedTuple
 
 import torch
 
+from attn_gym._backends.arch import SM100_KERNELS_REQUIREMENT, cuda_runs_sm100_kernels
 from attn_gym.sparse.indexer import BlockScales
 from attn_gym.sparse.indexer.impl.reference import score_rows
 from attn_gym.testing import cumulative_sequence_offsets
@@ -97,11 +98,8 @@ def require_mxfp8_cuda() -> None:
     """Skip native MXFP8 cases without skipping CPU reference cases in the same module."""
     import pytest
 
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
-        (10, 0),
-        (10, 3),
-    ):
-        pytest.skip("native MXFP8 indexing requires SM100 or SM103")
+    if not cuda_runs_sm100_kernels():
+        pytest.skip(f"native MXFP8 indexing requires {SM100_KERNELS_REQUIREMENT}")
     pytest.importorskip("cutlass.cute")
 
 

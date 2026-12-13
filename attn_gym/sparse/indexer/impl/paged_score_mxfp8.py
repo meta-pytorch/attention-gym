@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Native block-scaled MXFP8 paged lightning-indexer scoring on SM100 and SM103.
+"""Native block-scaled MXFP8 paged lightning-indexer scoring on SM100-family GPUs.
 
 Scores E4M3FN Q/K, dequantized by E8M0 scales per 32 channels, with the routing, bounds
 and epilogue of :mod:`.paged_score_warpdrive`: each CTA owns a strided share of one query
@@ -535,7 +535,7 @@ def get_paged_mxfp8_score_runner(
     ``[pages, page_size, D/32]`` are contiguous E8M0. Call inside the caller's compile-target
     scope, on the query's device and stream. ``checked`` builds warpdrive's bounds-checked
     variant, for tests. The caller validates dtypes, shapes, compactness, alignment and the
-    SM100/SM103 device; the compiled ABI rejects other dtypes and ranks.
+    SM100-family device; the compiled ABI rejects other dtypes and ranks.
     """
     capacity = scores.shape[-1]
     operation = PagedMXFP8Score.get_or_build(
