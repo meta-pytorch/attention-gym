@@ -37,7 +37,7 @@ Roles and channels (12 warps)::
 
     load (8)  --k:   4 x [K0; K1] SMEM (TMA)-->        mma (9)
     mma       --acc: 4 x 128 TMEM columns (UMMA)-->    compute[0] (0-3) / compute[1] (4-7)
-    gate (11) --gate: 8 x cumsum/beta payload-->       compute[0] / compute[1]
+    gate (11) --gate: 8 x cumsum/beta SMEM-->          compute[0] / compute[1]
     compute   --tile: 4 x two 64 x 64 SMEM tiles-->    store (10): TMA store to tinv
 
 ``acc``, ``gate`` and ``tile`` alternate between the two compute instances by pair (round
@@ -200,6 +200,7 @@ class GdnTinv(WarpSpecialized):
         self.limit_chunks = limit_chunks
         self.io_dtype = CUTE_DTYPES[dtype_name]
         self.smem_plan = SmemPlan()
+        gate_buf = self.smem_plan.buffer("Gate", Float32)
         k_buf = self.smem_plan.buffer("K", self.io_dtype, align=1024)
         kb_buf = self.smem_plan.buffer("KB", self.io_dtype, align=1024, overlaps=k_buf)
         tile_buf = self.smem_plan.buffer("Tile", self.io_dtype, align=1024)
@@ -210,7 +211,7 @@ class GdnTinv(WarpSpecialized):
         # sequence-offset (domain_offset) views.
         self.k = Ring(K_STAGES, Tma(k_bytes), Umma, buffer={"K": k_buf, "KB": kb_buf})
         self.acc = Ring(ACC_STAGES, Umma, Warps, consumer_sharing=rr, release_fence="tmem_load")
-        self.gate = Ring(GATE_STAGES, Threads, Threads, consumer_sharing=rr, payload=(Float32, (B_T, 2, 2)))
+        self.gate = Ring(GATE_STAGES, Threads, Threads, consumer_sharing=rr, buffer=gate_buf)
         self.tile = Ring(
             TILE_STAGES,
             Warps,
@@ -570,7 +571,15 @@ class GdnTinv(WarpSpecialized):
         units,
         bound,
     ):
-        self.begin_roles(work=bound, layouts={"K": k_layout, "KB": kb_layout, "Tile": tile_layout})
+        self.begin_roles(
+            work=bound,
+            layouts={
+                "Gate": cute.make_layout((B_T, 2, 2, GATE_STAGES)),
+                "K": k_layout,
+                "KB": kb_layout,
+                "Tile": tile_layout,
+            },
+        )
         sK, sKB = self.buffer("K"), self.buffer("KB")
         acc_shape = tiled_mma.partition_shape_C((2 * B_T, 2 * B_T))
         acc_staged = tiled_mma.make_fragment_C(cute.append(acc_shape, ACC_STAGES))

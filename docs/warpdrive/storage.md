@@ -39,15 +39,15 @@ Layouts bind later because they often depend on the entry point's tiled MMA.
 
 - Supply a layout for **every** plan buffer, including overlaps. Plain and swizzled layouts
   work; allocation preserves dtype, alignment and swizzle.
-- Allocation follows declaration order, after internal barriers, payloads and TMEM
-  bookkeeping. You can continue allocating through the returned `smem` allocator.
+- Allocation follows declaration order, after barriers, TMEM bookkeeping and any
+  scheduler buffers. You can continue allocating through the returned `smem` allocator.
 - `self.buffer(name)` returns the whole tensor after `begin_roles()`. These tensors bypass
   handle stage selection and acquire no channel ownership.
 - `stage_axis` defaults to the last layout mode. For a bound buffer, that mode's extent must
   be static and equal the channel's stage count. A rank-1 layout is all stage mode: an
   unbound buffer may use one, but a bound buffer needs a per-stage mode, e.g. `(1, n)`.
 - `buffer=` takes one buffer or a nonempty dictionary of named buffers from this kernel's
-  plan. It cannot combine with `payload=`.
+  plan.
 
 ## The handle selects the stage
 
@@ -120,7 +120,7 @@ ring does not add: read stage 0 -> overwrite overlapping bytes in stage 1
 ```
 
 Each CTA in a cluster allocates its own copy at the same offset. Pair-scoped channels can
-bind buffers, but cannot own `payload`s. Binding derives `commit_fence="smem_async"` for
+bind buffers, but `h.data` still selects local SMEM. Binding derives `commit_fence="smem_async"` for
 `Threads`/`Warps` → `Umma` ([Storage and fences](channels.md#storage-and-fences)); it adds
 no DSMEM publication. `remote_scope` still defaults to `"cta"`. For ordinary memory read
 by a peer, follow the [pair memory-scope rules](clusters.md#memory-scope).

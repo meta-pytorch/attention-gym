@@ -33,6 +33,7 @@ from attn_gym.warpdrive import (
     RoleConfig,
     Sharing,
     Slots,
+    SmemPlan,
     Threads,
     Tmem,
     TmemPlan,
@@ -75,8 +76,11 @@ class SharedToy(WarpSpecialized):
             "cons": RoleConfig(warps=cons, shared_body=shared),
             "prod": RoleConfig(warps=prod),
         }
-        self.ring = Ring(STAGES, Threads, Threads, consumer_sharing=RR, payload=(Int32, (32,)))
-        self.named = Ring(STAGES, Threads, Threads, consumer_sharing=RR, sync="named", payload=(Int32, (32,)))
+        self.smem_plan = SmemPlan()
+        ring_buf = self.smem_plan.buffer("ring", Int32)
+        named_buf = self.smem_plan.buffer("named", Int32)
+        self.ring = Ring(STAGES, Threads, Threads, consumer_sharing=RR, buffer=ring_buf)
+        self.named = Ring(STAGES, Threads, Threads, consumer_sharing=RR, sync="named", buffer=named_buf)
         self.ex = NamedBarriers(barriers, threads=THREADS)
         self.tmem_plan = TmemPlan().region("acc", 32)
 
@@ -115,7 +119,9 @@ class SharedToy(WarpSpecialized):
 
     @cute.kernel
     def kernel(self, out_ring, out_named, out_local, trace):
-        smem = self.begin_roles()
+        smem = self.begin_roles(
+            layouts={"ring": cute.make_layout((32, self.ring.n)), "named": cute.make_layout((32, self.named.n))}
+        )
         scratch = smem.allocate_tensor(Int32, cute.make_layout(K * THREADS), 16)
         ctx = SimpleNamespace(out_ring=out_ring, out_named=out_named, out_local=out_local, scratch=scratch)
         self.run_roles(ctx, trace_buffer=trace)

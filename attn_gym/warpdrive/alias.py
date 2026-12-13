@@ -370,8 +370,9 @@ def declared_pairs(kernel) -> list[tuple[str, tuple[str, str]]]:
             xs, ys = spans[: x.slots], spans[x.slots :]
             if any(_overlap(p, q) for p in xs for q in ys):
                 pairs.append(("tmem", (y.name, x.name)))
+    buffers = kernel._ws_smem_buffers
     for (xn, x), (yn, y) in combinations(kernel._ws_results.smem.items(), 2):
-        if x.buffer.root is y.buffer.root and _overlap(
+        if buffers[xn].root is buffers[yn].root and _overlap(
             range(x.nbytes) if x.nbytes is not None else None,
             range(y.nbytes) if y.nbytes is not None else None,
         ):

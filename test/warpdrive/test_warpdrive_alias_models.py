@@ -524,7 +524,12 @@ class ReadsTmaFilledStage(Model):
     without a proxy fence a TMA refill may land in a stage still being read."""
 
     def __init__(self, producer, consumer, **fence):
-        self.ring = Ring(2, producer, consumer, payload=(cutlass.Int32, (32,)), **fence)
+        self.smem_plan = SmemPlan()
+        x = self.smem_plan.buffer("X", cutlass.Int32)
+        self.ring = Ring(2, producer, consumer, buffer=x, **fence)
+
+    def layouts(self):
+        return {"X": cute.make_layout((32, 2))}
 
     @role(warps=0)
     @cute.jit
@@ -602,28 +607,25 @@ class WritesStageForUmma(Model):
     """Generic-store producer with configurable consumer and storage.
 
     MMA reads through the async proxy; each writer needs a proxy fence to avoid stale reads.
-    ``storage`` is ``"payload"``, ``"buffer"``, or None for a TMEM handoff.
+    Use no SMEM buffer for a TMEM handoff.
     """
 
-    def __init__(self, producer, consumer, storage, **fence):
-        self.storage = storage
-        place = {}
-        if storage == "payload":
-            place = {"payload": (cutlass.Int32, (32,))}
-        elif storage == "buffer":
+    def __init__(self, producer, consumer, smem: bool, **fence):
+        x = None
+        if smem:
             self.smem_plan = SmemPlan()
-            place = {"buffer": self.smem_plan.buffer("X", cutlass.Int32, align=128)}
-        self.ring = Ring(2, producer, consumer, **place, **fence)
+            x = self.smem_plan.buffer("X", cutlass.Int32, align=128)
+        self.ring = Ring(2, producer, consumer, buffer=x, **fence)
 
     def layouts(self):
-        return {"X": cute.make_layout((32, 2))} if self.storage == "buffer" else {}
+        return {"X": cute.make_layout((32, 2))} if self.smem_plan is not None else {}
 
     @role(warps=0)
     @cute.jit
     def prod(self, ctx, *, ring: Producer):
         for _ in cutlass.range(ctx.n, unroll=1):
             with ring.produce() as h:
-                if cutlass.const_expr(self.storage is not None):
+                if cutlass.const_expr(self.smem_plan is not None):
                     h.data[cute.arch.lane_idx()] = 1
         return ring
 
@@ -637,18 +639,18 @@ class WritesStageForUmma(Model):
 
 
 @pytest.mark.parametrize(
-    "producer, consumer, storage, fence, fenced",
+    "producer, consumer, smem, fence, fenced",
     [
-        (Threads, Umma, "buffer", {}, True),
-        (Warps, Umma, "payload", {}, True),
-        (Threads, Umma, "buffer", {"commit_fence": ()}, False),
-        (Threads, Umma, None, {}, False),
-        (Threads, Threads, "buffer", {}, False),
+        (Threads, Umma, True, {}, True),
+        (Warps, Umma, True, {}, True),
+        (Threads, Umma, True, {"commit_fence": ()}, False),
+        (Threads, Umma, False, {}, False),
+        (Threads, Threads, True, {}, False),
     ],
-    ids=["threads_buffer", "warps_payload", "opt_out", "tmem_handoff", "threads_consumer"],
+    ids=["threads_buffer", "warps_buffer", "opt_out", "tmem_handoff", "threads_consumer"],
 )
 def test_thread_written_smem_for_umma_is_proxy_fenced_before_commit(
-    monkeypatch, producer, consumer, storage, fence, fenced
+    monkeypatch, producer, consumer, smem, fence, fenced
 ):
     """Every SMEM writer fences before committing to an MMA consumer.
 
@@ -657,7 +659,7 @@ def test_thread_written_smem_for_umma_is_proxy_fenced_before_commit(
     """
     names = ("fence_view_async_shared", "mbarrier_arrive")
     emitted = record_arch_calls(monkeypatch, {name: name for name in names})
-    op = WritesStageForUmma(producer, consumer, storage, **fence)
+    op = WritesStageForUmma(producer, consumer, smem, **fence)
     compile_probe.__wrapped__(op)  # traced, not cached
     assert emitted.count("fence_view_async_shared") == fenced
     if fenced:  # the full-barrier arrival must follow the fence
@@ -678,7 +680,7 @@ def test_thread_written_smem_for_umma_is_proxy_fenced_before_commit(
     ids=["derived", "explicit_default", "opt_out", "replaced"],
 )
 def test_describe_shows_a_replaced_commit_fence(fence, shown):
-    op = WritesStageForUmma(Threads, Umma, "buffer", commit_fence=fence)
+    op = WritesStageForUmma(Threads, Umma, True, commit_fence=fence)
     text = op.describe()
     assert ("commit_fence smem_async ->" in text) == (shown is not None), text
     if shown is not None:
@@ -687,11 +689,12 @@ def test_describe_shows_a_replaced_commit_fence(fence, shown):
 
 def test_external_producer_of_an_umma_channel_derives_no_commit_fence():
     """External producers supply their own fences."""
+    x = SmemPlan().buffer("X", cutlass.Int32)
     ring = Ring(
         2,
         Threads,
         Umma,
-        payload=(cutlass.Int32, (32,)),
+        buffer=x,
         external="producer",
         override={"full_counts": 1},
     )

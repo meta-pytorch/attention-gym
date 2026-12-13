@@ -29,6 +29,7 @@ from attn_gym.warpdrive import (
     Ring,
     SingleCta,
     Slots,
+    SmemPlan,
     StaticPersistent,
     Threads,
     Tma,
@@ -163,11 +164,11 @@ def test_pair_gemm_declared_graph():
     assert acc.empty_ctas == (0,) and acc.empty_counts[0] == [256, 256]
     # The leader's scheduler publishes into both CTAs (st.async bytes), and every consumer
     # releases the leader's slot: epilogue and load in both CTAs, the leader-only MMA and
-    # scheduler once: 2 x (128 + 32) + 32 + 32. The st.async payload completes by bytes; the
+    # scheduler once: 2 x (128 + 32) + 32 + 32. The st.async store completes by bytes; the
     # releases only hand the slot back, so they count at CTA scope.
     assert "  6      work.scheduler    40  leader\n" in text
     assert "  work_ring  Ring(2)  work.scheduler -> epilogue, load, mma, work.scheduler\n" in text
-    assert "scope     pair-scoped, remote_scope cta\n             storage   payload Int32(4,)\n" in text
+    assert "scope     pair-scoped, remote_scope cta\n             storage   buffer work_ring\n" in text
     work = op._ws_chans["work_ring"].scope
     assert work.full_counts == {0: [1, 1], 1: [1, 1]} and work.tx == 16
     assert work.empty_ctas == (0,) and work.empty_counts[0] == [384, 384]
@@ -227,7 +228,7 @@ def test_fa4_pair_declared_graph():
 # Placement and scope checks
 
 
-def _channel_op(cluster, ch, producer, consumers):
+def _channel_op(cluster, ch, producer, consumers, *, plan=None):
     """Place a warp-0 producer and consumers on channel ``ch``.
 
     ``producer`` selects its CTA placement. Each ``consumers`` entry is ``(warps, cta)``.
@@ -236,6 +237,7 @@ def _channel_op(cluster, ch, producer, consumers):
     class Op(WarpSpecialized):
         def __init__(self):
             self.cluster = cluster
+            self.smem_plan = plan
             self.ch = ch
 
         @role(warps=0, cta=producer)
@@ -274,16 +276,64 @@ class _LeaderOnlyTmem(WarpSpecialized):
          r"pin it with @role\(\.\.\., cta='leader'\)"),
         (lambda: _channel_op(PAIR, Slots(1, Tma(1024), Threads), "leader", [(1, "all")]),
          r"CTAs \[1\] wait on stages no TMA copy fills"),
-        (lambda: _channel_op(PAIR, Slots(1, Threads, Threads, payload=(cutlass.Int32, (4,))),
-                             "leader", [(1, "all")]),
-         "layer-owned payload is per-CTA SMEM"),
         (lambda: _LeaderOnlyTmem(), "every Tmem role .* is leader-only"),
     ],
-    ids=["unpinned_mma", "leader_tma_to_both", "pair_payload", "leader_only_tmem"],
+    ids=["unpinned_mma", "leader_tma_to_both", "leader_only_tmem"],
 )  # fmt: skip
 def test_placement_errors(make, message):
     with pytest.raises(ProtocolError, match=message):
         make()._collect()
+
+
+@pytest.mark.parametrize("scope", ["cta", "cluster"])
+def test_buffer_requires_a_local_writer(scope):
+    plan = SmemPlan()
+    words = plan.buffer("words", cutlass.Int32)
+    ch = Slots(1, Threads, Threads, buffer=words, remote_scope=scope)
+    # Even a cluster release cannot turn h.data into a peer address.
+    with pytest.raises(ProtocolError, match="unwritten CTA-local SMEM"):
+        _channel_op(PAIR, ch, "leader", [(1, "all")], plan=plan).describe()
+    # Both CTAs write, but only the leader reads its copy.
+    op = _channel_op(PAIR, ch, "all", [(1, "leader")], plan=plan)
+    op.describe()
+    assert op.ch.scope.pair and op.ch.remote_scope == scope
+
+
+@pytest.mark.parametrize("cluster,producer", [(PAIR, Threads), (PAIR, Tma(16)), (PAIRS_2X2, Tma(16, multicast="n"))])
+def test_pair_mma_needs_operands_in_both_ctas(cluster, producer):
+    plan = SmemPlan()
+    ch = Ring(2, producer, Umma, buffer=plan.buffer("operand", cutlass.Int32))
+    with pytest.raises(ProtocolError, match="unwritten CTA-local SMEM"):
+        _channel_op(cluster, ch, "leader", [(1, "leader")], plan=plan).describe()
+    _channel_op(cluster, ch, "all", [(1, "leader")], plan=plan).describe()
+
+
+@pytest.mark.parametrize("reader", ["all", "leader"])
+def test_buffer_requires_consistent_slot_placement(reader):
+    class MixedSlots(WarpSpecialized):
+        def __init__(self):
+            self.cluster = PAIR
+            self.smem_plan = SmemPlan()
+            words = self.smem_plan.buffer("words", cutlass.Int32)
+            self.ch = Slots(2, buffer=words)
+
+        @role(warps=0, cta="leader")
+        @cute.jit
+        def both(self, ch: Producer):
+            return ch
+
+        @role(warps=1)
+        @cute.jit
+        def first(self, ch: Producer[Instance]):
+            return ch
+
+        @role(warps=2, cta=reader)
+        @cute.jit
+        def use(self, ch: Consumer):
+            return ch
+
+    with pytest.raises(ProtocolError, match="slot 1.*producer CTAs"):
+        MixedSlots().describe()
 
 
 def test_valid_placements_derive_local_scopes():

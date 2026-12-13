@@ -283,6 +283,7 @@ class KdaRecompute(WarpSpecialized):
         self.ex_stages = RAW_STAGES if gate == "fp32" else 4
         io_t, f32 = self.io_dtype, Float32
         plan = self.smem_plan = SmemPlan()
+        sched_buf = plan.buffer("Ticket", Int32)
         # Upstream's SMEM order.
         buf = {
             "Kdecay": plan.buffer("Kdecay", io_t, align=1024),
@@ -323,7 +324,7 @@ class KdaRecompute(WarpSpecialized):
             buffer=None if gate == "fp32" else buf["Exchange"],
         )
         self.beta = Ring(RAW_STAGES, Warps, Warps, buffer=buf["Beta"])
-        self.sched = Ring(SCHED_STAGES, Warps, Warps, payload=(Int32, (1,)))
+        self.sched = Ring(SCHED_STAGES, Warps, Warps, buffer=sched_buf)
         smem_commit = "smem_async"  # generic SMEM stores, then tcgen05.mma / TMA reads
         self.kk = Ring(
             DECAY_STAGES,
@@ -1416,6 +1417,7 @@ class KdaRecompute(WarpSpecialized):
         )
         d_k, d_v = self.d_k, self.d_v
         layouts = {
+            "Ticket": cute.make_layout((1, SCHED_STAGES)),
             "Kdecay": cute.make_layout((d_k * B_T, DECAY_STAGES)),
             "Krestore": cute.make_layout((d_k * B_T, DECAY_STAGES)),
             "Kinv": cute.make_layout((d_k * B_T, DECAY_STAGES)),

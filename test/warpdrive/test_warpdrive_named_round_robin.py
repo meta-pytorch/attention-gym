@@ -354,8 +354,11 @@ class NamedRoundTrip(WarpSpecialized):
     def __init__(self, order: tuple[str, str], stages: int):
         self.order, self.stages = order, stages
         rr = RoundRobin(*order)
-        self.a = Ring(stages, consumer_sharing=rr, payload=(cutlass.Int32, (32,)))
-        self.b = Ring(stages, producer_sharing=rr, payload=(cutlass.Int32, (2, 32)))
+        self.smem_plan = SmemPlan()
+        a_buf = self.smem_plan.buffer("a", cutlass.Int32)
+        b_buf = self.smem_plan.buffer("b", cutlass.Int32)
+        self.a = Ring(stages, consumer_sharing=rr, buffer=a_buf)
+        self.b = Ring(stages, producer_sharing=rr, buffer=b_buf)
 
     @role(warps=0)
     @cute.jit
@@ -417,7 +420,7 @@ class NamedRoundTrip(WarpSpecialized):
 
     @cute.kernel
     def kernel(self, out, who, n: cutlass.Int32):
-        self.begin_roles()
+        self.begin_roles(layouts={"a": cute.make_layout((32, self.a.n)), "b": cute.make_layout((2, 32, self.b.n))})
         self.run_roles(SimpleNamespace(out=out, who=who, n=n))
 
     @cute.jit

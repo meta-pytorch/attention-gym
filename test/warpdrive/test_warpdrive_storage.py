@@ -188,8 +188,6 @@ def test_storage_declaration_errors():
         plan.buffer("B", cutlass.BFloat16, overlaps="C")
     with pytest.raises(ProtocolError, match="not in this plan"):
         plan.buffer("B", cutlass.BFloat16, overlaps=SmemPlan().buffer("A", cutlass.BFloat16))
-    with pytest.raises(ValueError, match="payload= or buffer=, not both"):
-        Ring(2, payload=(cutlass.Int32, (4,)), buffer=a)
     with pytest.raises(ValueError, match="SmemBuffer or a non-empty"):
         Ring(2, buffer={"A": "not a buffer"})
 
@@ -205,17 +203,14 @@ def test_channel_buffer_must_belong_to_the_kernels_plan():
 
 
 def test_buffer_keeps_remote_scope_and_pair_channels():
-    """Unlike a payload, a buffer implies no DSMEM publication: the default remote scope stays
-    "cta", and pair-scoped channels may bind one (the 2-CTA persistent GEMM's A/B ring)."""
+    """A buffer does not imply DSMEM publication, even for a 2-CTA MMA."""
     from attn_gym.warpdrive import CtaPair
     from attn_gym.warpdrive.examples.persistent_gemm import PersistentGemm
 
-    assert Ring(2, buffer=SmemPlan().buffer("A", cutlass.Int32)).remote_scope == "cta"
-    # A payload that thread arrivals publish derives a cluster-scope release; one a Tma producer
-    # completes by bytes (the cluster work ring) leaves only slot hand-backs, at CTA scope.
-    payload = (cutlass.Int32, (4,))
-    assert Ring(2, Threads, Threads, payload=payload).remote_scope == "cluster"
-    assert Ring(2, Tma(16), Threads, payload=payload).remote_scope == "cta"
+    x = SmemPlan().buffer("X", cutlass.Int32)
+    assert Ring(2, buffer=x).remote_scope == "cta"
+    assert Ring(2, Tma(16), Threads, buffer=x).remote_scope == "cta"
+    assert Ring(2, remote_scope="cluster").remote_scope == "cluster"
     text = PersistentGemm(cluster=CtaPair()).describe()
     ab = text[text.index("  ab ") : text.index("  acc ")]
     assert "pair-scoped" in ab and "storage   buffer A, B" in ab
@@ -240,6 +235,6 @@ def test_fa4_o_over_q_runs_correctly(requires_blackwell):
     qf, kf, vf = (x.float().transpose(1, 2) for x in (q, k, v))
     ref = torch.nn.functional.scaled_dot_product_attention(qf, kf, vf).transpose(1, 2)
     assert (out.float() - ref).abs().max().item() <= 2**-7 * ref.abs().max().item() + 4e-3
-    assert "O  BFloat16  65536 B  2 stages (mode -1)  overlaps Q" in op.describe()
+    assert "O BFloat16 65536 B 2 stages (mode -1) overlaps Q" in " ".join(op.describe().split())
     with pytest.raises(ValueError, match="overlap_o_q needs one work item per CTA"):
         FlashAttentionForward(overlap_o_q=True, schedule=StaticPersistent())

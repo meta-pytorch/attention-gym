@@ -32,6 +32,7 @@ from attn_gym.warpdrive import (
     RoleConfig,
     Sharing,
     Slots,
+    SmemPlan,
     Threads,
     Turn,
     Turnstile,
@@ -60,11 +61,14 @@ class RoundRobinToy(WarpSpecialized):
 
     def __init__(self, mode: str = "ok"):
         self.mode = mode
-        payload = (cutlass.Int32, (32,))
+        self.smem_plan = SmemPlan()
+        rr_buf = self.smem_plan.buffer("rr", cutlass.Int32)
+        nr_buf = self.smem_plan.buffer("nr", cutlass.Int32)
+        mail_buf = self.smem_plan.buffer("mail", cutlass.Int32)
         rr_stages = 2 if mode == "short_ring" else K_MID
         rr = Sharing.ROUND_ROBIN
-        self.rr = Ring(rr_stages, Threads, Threads, consumer_sharing=rr, payload=payload)
-        self.nr = Ring(K_MID, Threads, Threads, sync="named", producer_sharing=rr, payload=payload)
+        self.rr = Ring(rr_stages, Threads, Threads, consumer_sharing=rr, buffer=rr_buf)
+        self.nr = Ring(K_MID, Threads, Threads, sync="named", producer_sharing=rr, buffer=nr_buf)
         turnstile = None if mode == "no_turnstile" else "turn"
         self.mail = Ring(
             1,
@@ -73,7 +77,7 @@ class RoundRobinToy(WarpSpecialized):
             sync="named",
             producer_sharing=rr,
             turnstile=turnstile,
-            payload=payload,
+            buffer=mail_buf,
         )
         self.turn = Turnstile()
 
@@ -123,7 +127,13 @@ class RoundRobinToy(WarpSpecialized):
 
     @cute.kernel
     def kernel(self, out, who, n: cutlass.Int32):
-        self.begin_roles()
+        self.begin_roles(
+            layouts={
+                "rr": cute.make_layout((32, self.rr.n)),
+                "nr": cute.make_layout((32, K_MID)),
+                "mail": cute.make_layout((32, 1)),
+            }
+        )
         self.run_roles(SimpleNamespace(out=out, who=who, n=n))
 
     @cute.jit

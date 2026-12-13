@@ -193,7 +193,7 @@ Channels
              full      rank 0 1 x2, rank 1 1 x2, rank 2 1 x2, rank 3 1 x2, tx 16 B (leader-armed)
              empty     rank 0 736 x2
              scope     cross-CTA, remote_scope cta
-             storage   payload Int32(4,)
+             storage   buffer work_ring
   ...
 ```
 
@@ -204,27 +204,22 @@ Channels
 
 ## Memory scope
 
-`remote_scope` controls what thread arrivals publish, not where payload bytes live.
+`remote_scope` controls what thread arrivals publish, not which CTA's memory a load reads.
+The default is `"cta"`. TMA/MMA handoffs use their own completion mechanisms, and a
+release that just returns a stage need not publish data. For ordinary SMEM or global writes
+that a peer will read, set `remote_scope="cluster"` and use the correct peer address.
+Cluster scope emits a GPU-scope membar per arriving thread.
 
-| Channel data | Derived scope | Why |
-|---|---|---|
-| No `payload=` | `"cta"` | Normal TMA/MMA/TMEM ordering comes from those mechanisms; a release only returns a stage |
-| Thread producer writes and commits a payload | `"cluster"` | The commit must publish those words to the remote reader |
-| `Tma` producer fills a payload | `"cta"` | Bytes complete on the reader's FULL barrier; consumer releases publish no data |
+Each CTA allocates its own copy of every `SmemPlan` buffer at matching offsets. A consumer's
+`h.data` and canonical `h.view()` select **its own copy**, even with cluster scope.
+A leader-only thread producer cannot fill a bound buffer for consumers in both CTAs.
+For explicit DSMEM access, use a storage-free channel and address the peer yourself.
+A producer in every CTA can feed a leader-only consumer; two-CTA MMA reads its operands
+from both CTAs. [Proxy fences](channels.md#storage-and-fences) still apply.
 
-For ordinary SMEM/global writes **outside a payload** that a peer will read, explicitly set
-`remote_scope="cluster"` and use the correct peer address. warpdrive cannot infer either.
-Cluster scope emits a GPU-scope membar per arriving thread, which is expensive on
-per-item handoffs; use it only when the arrival must publish data.
-
-Storage is separate from that barrier ordering:
-
-- User cross-CTA channels cannot have `payload=`: layer-owned payloads are CTA-local.
-  The internal work ring is the exception; its scheduler fills every CTA's copy with `st.async`.
-- `SmemPlan` buffers may bind to cross-CTA channels. They allocate separately in each CTA at
-  matching offsets. `buffer=` leaves scope unchanged and derives a commit fence for
-  `Threads`/`Warps` -> `Umma`, as `payload=` does
-  ([Storage and fences](channels.md#storage-and-fences)).
+TMA channels check the CTAs reached by the copies. The broadcast scheduler instead
+writes each receiving CTA's work-ring buffer with `st.async`. The bytes complete its FULL
+barrier; the consumers' releases publish nothing and stay at CTA scope.
 
 See [alias checks](guarantees.md#aliases) before relying on cluster storage overlaps.
 
@@ -254,6 +249,9 @@ per-stage counts, unscaled bytes, self-targets and no producer tail. Masks are 1
 UMMA commit to its own CTA uses `1 << rank`.
 
 ### 2. Find the synchronization unit and counts
+
+Every slot must have the same set of producer CTAs and the same set of consumer CTAs.
+The arrival counts can vary by slot, but all slots share the same signal targets.
 
 For a cross-CTA channel, rank `r`'s unit is:
 
@@ -305,8 +303,8 @@ Examples and limits:
   check; descriptor legality remains yours.
 - `Tma.tx_bytes` always means bytes landing in **each CTA's SMEM per stage**. A copy delivers
   its box to every CTA in its mask. The declaration derives releases; it does not issue copies.
-- The internal scheduler is separate: rank 0 explicitly fills each target's payload and
-  arms unscaled payload bytes, not ordinary multicast TMA.
+- The internal scheduler is separate: rank 0 explicitly fills each target's work buffer and
+  arms unscaled work-item bytes, not ordinary multicast TMA.
 
 ### Why remote arming is safe
 

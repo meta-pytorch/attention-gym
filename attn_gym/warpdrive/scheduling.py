@@ -42,7 +42,7 @@ grid and the distribution:
   Claimed indices (``AtomicPersistent``, ``ClusterLaunchControl``) are claimed by a layer-owned
   scheduler warp, decoded once, and broadcast as ``[index, item words]`` over a ``Ring`` whose
   consumers are every role that takes a ``WorkCursor``. The layer derives the ring's arrival
-  counts, payload and fences, and the scheduler's warp (the lowest warp no role claims).
+  counts, buffers and fences, and the scheduler's warp (the lowest warp no role claims).
 
 Wherever decoding happens, the stream first runs its readiness hook once (``ready=PdlWait()``)
 and steps past items the mapping drops, so every role sees the same item sequence. Only valid
@@ -104,6 +104,7 @@ from attn_gym.warpdrive.protocol import (
     parent_block,
     user_site,
 )
+from attn_gym.warpdrive.storage import SmemPlan
 from attn_gym.warpdrive.tracing import pop_if, push_if
 
 AXES = ("m", "n", "l")
@@ -456,8 +457,10 @@ class IndexSchedule:
       digits and underscores. The default, the lowercased class name, ``stages`` and each other
       dataclass field as ``_<name><value>``, needs overriding when a value is not a short
       token. Also ``describe()``.
-    * ``fetch_channels()`` (broadcast): ``{name: Channel}`` of extra layer-owned channels whose
+    * ``fetch_channels(plan, name)`` (broadcast): ``{key: Channel}`` of extra layer-owned channels whose
       producer and consumer ends the scheduler warp both hold (CLC's response slot).
+      Declare any SMEM in ``plan``, prefixing names with the stream name, and supply its
+      layouts in ``fetch_layouts(name)`` at kernel entry.
 
     Device methods (``problem`` is the kernel's ``BoundWork``: ``total``, ``space``,
     ``workspace``, ``cs``, ``units()``, ``first_unit()``):
@@ -469,7 +472,7 @@ class IndexSchedule:
       function in every role.
     * ``claim_next(fetch, problem, index)`` (broadcast): claim the next index on the scheduler
       warp. ``index`` is the unit's previous index, valid or skipped; ``fetch`` maps each
-      ``fetch_channels`` name to its ``(producer end, consumer end)``. Called only when a ring
+      ``fetch_channels`` key to its ``(producer end, consumer end)``. Called only when a ring
       slot is free and the previous claim was valid.
     * ``close_claims(fetch, problem)`` (broadcast): runs once, after the unit's last claim, and
       closes claim state only (``AtomicPersistent`` reports and resets its counter). Roles may
@@ -517,8 +520,15 @@ class IndexSchedule:
     def describe(self) -> str:
         return type(self).__name__ + (f"(stages={self.stages})" if self.broadcast else "()")
 
-    def fetch_channels(self) -> dict:
-        """Extra layer-owned channels the scheduler warp holds both ends of."""
+    def fetch_channels(self, plan: SmemPlan, name: str) -> dict:
+        """Return channels by short key (e.g. ``"clc"``). The scheduler warp holds both ends.
+
+        Declare buffers in ``plan`` with the stream prefix and supply their layouts in ``fetch_layouts``.
+        """
+        return {}
+
+    def fetch_layouts(self, name: str) -> dict:
+        """Return layouts by full buffer name from ``fetch_channels`` (e.g. ``f"{name}_clc"``)."""
         return {}
 
     def first_index(self, problem):
@@ -929,14 +939,18 @@ class ClusterLaunchControl(IndexSchedule):
     def index_limit(self, total, units, cs: int):
         return total * cs  # the grid; a failed cancel returns the terminal index ``total``
 
-    def fetch_channels(self) -> dict:
+    def fetch_channels(self, plan: SmemPlan, name: str) -> dict:
         # The scheduler's private response slot: try_cancel completes 16 bytes on the full
         # barrier, like a TMA load. The response is read through the generic proxy and the next
         # try_cancel overwrites it through the async proxy, so the release is fenced: the
         # release_fence a Tma-filled channel derives for thread consumers.
-        clc = Slots(1, Tma(16), Threads, payload=(Int32, (4,)))
+        response = plan.buffer(f"{name}_clc", Int32)
+        clc = Slots(1, Tma(16), Threads, buffer=response)
         clc.internal = True  # completed by try_cancel, not by TMA copies
         return {"clc": clc}
+
+    def fetch_layouts(self, name: str) -> dict:
+        return {f"{name}_clc": cute.make_layout((4, 1))}
 
     def claim_next(self, fetch, problem, index):
         prod, cons = fetch["clc"]
@@ -1022,32 +1036,39 @@ class WorkStream:
         return 1 if self.owner is None else self.owner.cluster.size
 
     @property
-    def payload_words(self) -> int:
-        """Broadcast payload per stage: ``[index, item words]`` padded to 16 bytes."""
+    def stage_words(self) -> int:
+        """Broadcast words per stage: ``[index, item words]`` padded to 16 bytes."""
         return -(-(1 + self.mapping.words) // 4) * 4
 
     @staticmethod
     def _channel_name(name: str, key: str) -> str:
         return f"{name}_{key}"
 
-    def channel(self) -> Ring:
+    def scheduler_layouts(self) -> dict:
+        ring = self._channel_name(self.name, "ring")
+        extra = self.schedule.fetch_layouts(self.name)
+        if ring in extra:
+            raise ProtocolError(f"layout {ring} is reserved for the work ring")
+        return {ring: cute.make_layout((self.stage_words, self.schedule.stages)), **extra}
+
+    def channel(self, plan: SmemPlan) -> Ring:
         """The broadcast work ring.
 
         In a cluster, rank 0's scheduler fills every CTA's slot with ``st.async``, which is
-        TMA-like: one armed arrival plus payload bytes per CTA. The consumers' releases then
+        TMA-like: one armed arrival plus work-item bytes per CTA. The consumers' releases then
         publish nothing, so the ring derives ``remote_scope="cta"``; a cluster-scope release per
         receiving thread is measurably slower (docs/warpdrive/examples.md).
         """
-        payload = (Int32, (self.payload_words,))
+        items = plan.buffer(self._channel_name(self.name, "ring"), Int32)
         if self.cluster_size == 1:
-            return Ring(self.schedule.stages, Threads, Threads, payload=payload)
+            return Ring(self.schedule.stages, Threads, Threads, buffer=items)
         # st.async writes through the generic proxy (PTX ISA, st.async), so unlike a TMA fill
         # it needs no proxy fence after the consumers' reads.
         ring = Ring(
             self.schedule.stages,
-            Tma(4 * self.payload_words),
+            Tma(4 * self.stage_words),
             Threads,
-            payload=payload,
+            buffer=items,
             release_fence=(),
         )
         ring.internal = True  # leader-only producer filling consumer CTAs (no multicast TMA)

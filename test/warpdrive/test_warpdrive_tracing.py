@@ -26,6 +26,7 @@ from attn_gym.warpdrive import (
     Producer,
     ProtocolError,
     Ring,
+    SmemPlan,
     StaticPersistent,
     Threads,
     WarpSpecialized,
@@ -202,7 +203,9 @@ class RingRoles(WarpSpecialized):
     region with a payload."""
 
     def __init__(self):
-        self.ring = Ring(2, Threads, Threads, payload=(Int32, (32,)))
+        self.smem_plan = SmemPlan()
+        words_buf = self.smem_plan.buffer("words", Int32)
+        self.ring = Ring(2, Threads, Threads, buffer=words_buf)
         self.work = WorkStream(schedule=StaticPersistent())
 
     @role(warps=2)
@@ -228,7 +231,7 @@ class RingRoles(WarpSpecialized):
 
     @cute.kernel
     def kernel(self, out: cute.Tensor, trace: cute.Tensor, bound):
-        self.begin_roles(work=bound)
+        self.begin_roles(work=bound, layouts={"words": cute.make_layout((32, self.ring.n))})
         self.run_roles(SimpleNamespace(out=out), trace_buffer=trace)
 
     @cute.jit
@@ -346,7 +349,7 @@ class AdvanceInRegion(TracedRing):
 class RegionOutsideRoles(TracedRing):
     @cute.kernel
     def kernel(self, out: cute.Tensor, trace: cute.Tensor, bound):
-        self.begin_roles(work=bound)
+        self.begin_roles(work=bound, layouts={"words": cute.make_layout((32, self.ring.n))})
         with self.trace_region("setup"):
             pass
         self.run_roles(SimpleNamespace(out=out), trace_buffer=trace)
@@ -364,7 +367,7 @@ def test_globaltimer_needs_a_buffer_and_a_role():
     class NoBuffer(TracedRing):
         @cute.kernel
         def kernel(self, out: cute.Tensor, trace: cute.Tensor, bound):
-            self.begin_roles(work=bound)
+            self.begin_roles(work=bound, layouts={"words": cute.make_layout((32, self.ring.n))})
             self.run_roles(SimpleNamespace(out=out))
 
     with pytest.raises(ProtocolError, match="trace_buffer"):

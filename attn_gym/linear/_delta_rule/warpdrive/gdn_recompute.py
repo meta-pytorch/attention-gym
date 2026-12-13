@@ -225,6 +225,8 @@ class GdnRecompute(WarpSpecialized):
         self.k_stage_bytes = d_k // BOX * BOX_BYTES
         self.v_stage_bytes = d_v // BOX * BOX_BYTES
         self.smem_plan = SmemPlan()
+        sched_buf = self.smem_plan.buffer("Ticket", Int32)
+        gate_buf = self.smem_plan.buffer("Gate", Float32)
         k_buf = self.smem_plan.buffer("K", self.io_dtype, align=1024)
         v_buf = self.smem_plan.buffer("V", self.io_dtype, align=1024)
         tinv_buf = self.smem_plan.buffer("Tinv", self.io_dtype, align=1024)
@@ -232,8 +234,8 @@ class GdnRecompute(WarpSpecialized):
         self.k = Ring(K_STAGES, Tma(self.k_stage_bytes), Umma, buffer=k_buf)
         self.tinv = Ring(TINV_STAGES, Tma(BOX_BYTES), Umma, buffer=tinv_buf)
         self.v = Ring(V_STAGES, Tma(self.v_stage_bytes), Threads, buffer=v_buf)
-        self.sched = Ring(SCHED_STAGES, Warps, Warps, payload=(Int32, (1,)))
-        self.gate = Ring(GATE_STAGES, Threads, Threads, payload=(Float32, (B_T, 2)))
+        self.sched = Ring(SCHED_STAGES, Warps, Warps, buffer=sched_buf)
+        self.gate = Ring(GATE_STAGES, Threads, Threads, buffer=gate_buf)
         # One-way TMEM signals: reuse is ordered by the later signal in the same serial
         # recurrence, not by a second full/empty handshake (see SIGNALS).
         self.sig = Barriers(len(SIGNALS), counts=[count for _, count in SIGNALS])
@@ -827,6 +829,8 @@ class GdnRecompute(WarpSpecialized):
         self.begin_roles(
             work=bound,
             layouts={
+                "Ticket": cute.make_layout((1, SCHED_STAGES)),
+                "Gate": cute.make_layout((B_T, 2, GATE_STAGES)),
                 "K": k_layout,
                 "V": v_layout,
                 "Tinv": tinv_layout,

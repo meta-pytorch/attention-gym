@@ -27,6 +27,7 @@ from attn_gym.warpdrive import (
     Ring,
     RoleConfig,
     Slots,
+    SmemPlan,
     Threads,
     WarpSpecialized,
     role,
@@ -52,7 +53,9 @@ class ConfiguredCopy(WarpSpecialized):
 
     def __init__(self, roles: dict | None = None):
         self.roles = roles
-        self.data = Ring(2, Threads, Threads, payload=(cutlass.Int32, (32,)))
+        self.smem_plan = SmemPlan()
+        words_buf = self.smem_plan.buffer("words", cutlass.Int32)
+        self.data = Ring(2, Threads, Threads, buffer=words_buf)
 
     def get_name(self) -> str:
         # Deliberately independent of roles: the shared compile cache must distinguish them.
@@ -80,7 +83,7 @@ class ConfiguredCopy(WarpSpecialized):
 
     @cute.kernel
     def kernel(self, out: cute.Tensor, iterations: cutlass.Int32):
-        self.begin_roles()
+        self.begin_roles(layouts={"words": cute.make_layout((32, self.data.n))})
         self.run_roles(CopyCtx(out, iterations))
 
     @cute.jit
@@ -195,7 +198,7 @@ def test_resolved_placement_drives_pair_scope():
         def __init__(self, roles):
             super().__init__(roles)
             self.cluster = CtaPair()
-            # Pair payloads aren't yet supported: use the same graph as a pure handoff.
+            # Only the leader writes, so use a pure handoff rather than reading peer-local SMEM.
             self.data = Ring(2, Threads, Threads)
 
     op = PairHandoff({"load": replace(LOAD, cta="leader")})

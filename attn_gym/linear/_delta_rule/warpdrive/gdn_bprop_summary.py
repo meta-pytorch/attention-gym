@@ -167,6 +167,7 @@ class GdnBpropSummary(WarpSpecialized):
         self.qk_stage_bytes = d_k // BOX * BOX_BYTES
         self.do_stage_bytes = d_v // BOX * BOX_BYTES
         self.smem_plan = SmemPlan()
+        gate_buf = self.smem_plan.buffer("Gate", Float32)
         q_buf = self.smem_plan.buffer("Q", self.io_dtype, align=1024)
         k_buf = self.smem_plan.buffer("K", self.io_dtype, align=1024)
         do_buf = self.smem_plan.buffer("dO", self.io_dtype, align=1024)
@@ -184,7 +185,7 @@ class GdnBpropSummary(WarpSpecialized):
             wait=SPIN,
         )
         self.tinv = Ring(1, Tma(BOX_BYTES), Umma, buffer=tinv_buf, wait=SPIN)
-        self.gate = Ring(GATE_STAGES, Threads, Threads, payload=(Float32, (B_T, 2)), wait=SPIN)
+        self.gate = Ring(GATE_STAGES, Threads, Threads, buffer=gate_buf, wait=SPIN)
         # QK accumulator: the pairwise group releases it once its loads completed (a fenced
         # wait before the A math), so the next QK never waits: the MMA warp issues it after the
         # dU GEMM, which waited for the A tile those loads produced.
@@ -800,6 +801,7 @@ class GdnBpropSummary(WarpSpecialized):
         self.begin_roles(
             work=bound,
             layouts={
+                "Gate": cute.make_layout((B_T, 2, GATE_STAGES)),
                 "Q": q_layout,
                 "K": k_layout,
                 "dO": do_layout,

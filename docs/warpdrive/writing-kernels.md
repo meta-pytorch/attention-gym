@@ -104,7 +104,7 @@ self.tmem_plan = TmemPlan().region("acc", tile_n, acc_stages)
 self.work = WorkStream(schedule=OneShot())
 ```
 
-- `a` and `b` are buffers declared in `SmemPlan`. They hold the A/B payload; the channel
+- `a` and `b` are buffers declared in `SmemPlan`. They hold the A/B tiles; the channel
   separately owns barrier state that controls publication and reuse.
 - `stage_bytes` counts TMA's A and B writes for **one stage**. At the default tile size it is
   `(128 + 256) * 64 * 2` bytes for BF16. Do not multiply by ring depth.

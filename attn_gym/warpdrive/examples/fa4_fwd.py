@@ -17,7 +17,7 @@ Dependency graph (channels, all mbarriers; slot j = Q tile j):
     load --kv ring (TMA)--> mma         K_i and V_i alternate in one 3-stage ring
     mma --s[j] (UMMA)--> softmax[j] + correction   fan-out on S_j(i) full; the empty side is
                                         the join "P_j(i) written AND O_j rescaled" (256 arrivals)
-    softmax[j] --stats[j] (SMEM payload)--> correction   per-row rescale factor, then row sum/max
+    softmax[j] --stats[j] (SMEM buffer)--> correction   per-row rescale factor, then row sum/max
     mma --s[j] final commit--> correction + softmax[j]   final PV done (O_j ready to store);
                                         its release lets the next work item reuse S_j and O_j
     correction --epi[j] (sO)--> epilogue  TMA store of O
@@ -28,7 +28,7 @@ TMEM (512 columns at the defaults): S0 [0,128), S1 [128,256), O0 [256,384), O1 [
 P_j is bf16 packed two per column into the upper half of S_j ([64,128) of each S slot). S slots
 are ``tile_n`` columns and O slots ``head_dim``.
 
-``SmemPlan`` binds O, Q and K/V stages to epi, q and kv. V aliases K's stages.
+``SmemPlan`` binds stats, O, Q and K/V stages to stats, epi, q and kv. V aliases K's stages.
 ``overlap_o_q=True`` also aliases O over Q, saving 64 KB at the default dimensions.
 This requires one item per CTA: there is no epilogue -> load edge to prevent the next Q
 from overwriting O during its store. ``tmem.access`` and handle view annotations describe
@@ -176,6 +176,7 @@ class FlashAttentionForward(WarpSpecialized):
         self.kv_stages = kv_stages or 3 * cs
         bf16 = cutlass.BFloat16
         self.smem_plan = SmemPlan()
+        stats_buf = self.smem_plan.buffer("Stats", Float32)
         if not overlap_o_q:
             self.smem_plan.buffer("O", bf16, align=1024)
         q_buf = self.smem_plan.buffer("Q", bf16, align=1024)
@@ -197,7 +198,7 @@ class FlashAttentionForward(WarpSpecialized):
         # p_last publishes P stores after the split point; see SPLIT_P.
         # Declare it even without split_p to keep role signatures fixed.
         self.p_last = Slots(Q_STAGE, Threads, Umma, commit_fence="tmem_store")
-        self.stats = Slots(Q_STAGE, Threads, Threads, payload=(Float32, (M_BLOCK, 2)))
+        self.stats = Slots(Q_STAGE, Threads, Threads, buffer=stats_buf)
         self.epi = Slots(Q_STAGE, Threads, Threads, commit_fence="smem_async", buffer=self.smem_plan["O"])
         self.mufu = Turnstile(enabled=turnstile)
         self.tmem_plan = (
@@ -657,7 +658,13 @@ class FlashAttentionForward(WarpSpecialized):
     ):
         # K and V stages share one buffer: a tile_n x head_dim K tile and a head_dim x tile_n
         # V tile have the same bytes.
-        layouts = {"O": sO_layout, "Q": sQ_layout, "K": sK_layout, "V": sV_layout}
+        layouts = {
+            "Stats": cute.make_layout((M_BLOCK, 2, Q_STAGE)),
+            "O": sO_layout,
+            "Q": sQ_layout,
+            "K": sK_layout,
+            "V": sV_layout,
+        }
         self.begin_roles(work=bound, layouts=layouts)
         sO, sQ, sK, sV = self.buffer("O"), self.buffer("Q"), self.buffer("K"), self.buffer("V")
         rank = self.cluster.rank()

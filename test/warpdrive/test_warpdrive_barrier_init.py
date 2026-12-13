@@ -11,13 +11,15 @@ import cutlass
 from cuda.bindings import driver as cuda
 from cutlass import cute
 
-from attn_gym.warpdrive import Consumer, Producer, Ring, Threads, WarpSpecialized, role
+from attn_gym.warpdrive import Consumer, Producer, Ring, SmemPlan, Threads, WarpSpecialized, role
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
 
 
 class DeepRing(WarpSpecialized):
     def __init__(self, stages: int):
-        self.ch = Ring(stages, Threads, Threads, payload=(cutlass.Int32, (32,)))
+        self.smem_plan = SmemPlan()
+        words_buf = self.smem_plan.buffer("words", cutlass.Int32)
+        self.ch = Ring(stages, Threads, Threads, buffer=words_buf)
 
     @role(warps=4)
     @cute.jit
@@ -41,7 +43,7 @@ class DeepRing(WarpSpecialized):
 
     @cute.kernel
     def kernel(self, out: cute.Tensor, n: cutlass.Int32):
-        self.begin_roles()
+        self.begin_roles(layouts={"words": cute.make_layout((32, self.ch.n))})
         self.run_roles(SimpleNamespace(out=out, n=n))
 
     @cute.jit

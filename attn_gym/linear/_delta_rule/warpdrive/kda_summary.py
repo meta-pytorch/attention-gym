@@ -266,6 +266,7 @@ class KdaSummary(WarpSpecialized):
         self.ex_stages = RAW_STAGES if gate == "fp32" else 4
         io_t, f32 = self.io_dtype, Float32
         plan = self.smem_plan = SmemPlan()
+        sched_buf = plan.buffer("Ticket", Int32)
         buf = {
             "Kdecay": plan.buffer("Kdecay", io_t, align=1024),
             "Krestore": plan.buffer("Krestore", io_t, align=1024),
@@ -305,7 +306,7 @@ class KdaSummary(WarpSpecialized):
             buffer=None if gate == "fp32" else buf["Exchange"],
         )
         self.beta = Ring(RAW_STAGES, Warps, Warps, buffer=buf["Beta"])
-        self.sched = Ring(SCHED_STAGES, Warps, Warps, payload=(Int32, (1,)))
+        self.sched = Ring(SCHED_STAGES, Warps, Warps, buffer=sched_buf)
         smem_commit = "smem_async"  # generic SMEM stores, then tcgen05.mma reads
         # kk and tinv waits spin (the upstream waits): same median as suspend, without its
         # occasional +7% outlier launches.
@@ -1360,6 +1361,7 @@ class KdaSummary(WarpSpecialized):
         (g_load,) = make_ragged_tmas(g2s, (gate,), box_g, tma_slots, heads, 2)
         d_k, d_v = self.d_k, self.d_v
         layouts = {
+            "Ticket": cute.make_layout((1, SCHED_STAGES)),
             "Kdecay": cute.make_layout((d_k * B_T, DECAY_STAGES)),
             "Krestore": cute.make_layout((d_k * B_T, DECAY_STAGES)),
             "Kinv": cute.make_layout((d_k * B_T, DECAY_STAGES)),

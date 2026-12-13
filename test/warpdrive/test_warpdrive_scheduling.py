@@ -24,6 +24,7 @@ from attn_gym.warpdrive import (
     ProtocolError,
     Raster,
     SingleCta,
+    SmemPlan,
     StaticPersistent,
     WarpSpecialized,
     WorkCursor,
@@ -873,6 +874,53 @@ def test_describe_places_scheduler_and_counts():
     assert "scheduler warp 3 broadcasts over work_ring" in text
     local = ScheduleToy(StaticPersistent()).describe()
     assert "work_ring" not in local and "decoded locally in every role" in local
+
+
+def test_scheduler_buffers_survive_cache_restore(requires_blackwell, tmp_path, monkeypatch):
+    monkeypatch.setenv("WARPDRIVE_CACHE_DIR", str(tmp_path))
+    monkeypatch.delenv("CUTE_DSL_NO_CACHE", raising=False)
+    compile_count_toy.cache_clear()
+    schedule = ClusterLaunchControl(stages=3)
+    cold = CountToy(schedule, cluster=CtaPair())
+    compile_count_toy(cold)
+    text = cold.describe()
+    # Three 16-byte work items plus one CLC response per CTA. Only CLC uses the async proxy.
+    assert "SMEM plan: 64 B per CTA in 2 buffer(s)" in text
+    assert "storage   buffer work_ring\n" in text
+    assert "storage   buffer work_clc, release_fence smem_async" in text
+    compile_count_toy.cache_clear()
+    warm = CountToy(schedule, cluster=CtaPair())
+    compile_count_toy(warm)
+    assert compile_count_toy.cache_info().hits == 1
+    assert warm.describe() == text
+
+
+def test_scheduler_buffer_cannot_shadow_kernel_storage():
+    class Conflict(CountToy):
+        def __init__(self):
+            super().__init__(AtomicPersistent())
+            self.smem_plan = SmemPlan()
+            self.smem_plan.buffer("work_ring", Int32)
+
+    with pytest.raises(ProtocolError, match="work_ring.*reserved for the scheduler"):
+        Conflict().describe()
+
+
+def test_schedule_cannot_replace_work_ring():
+    class BadChannel(AtomicPersistent):
+        def fetch_channels(self, plan, name):
+            return {"ring": None}
+
+    class BadLayout(AtomicPersistent):
+        def fetch_layouts(self, name):
+            return {f"{name}_ring": None}
+
+    with pytest.raises(ProtocolError, match="work_ring.*reserved"):
+        CountToy(BadChannel()).describe()
+    op = CountToy(BadLayout())
+    op.describe()
+    with pytest.raises(ProtocolError, match="work_ring.*reserved"):
+        op.work.scheduler_layouts()
 
 
 class SchedulerInDefaultBudgetGroup(WarpSpecialized):

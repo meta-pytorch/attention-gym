@@ -480,9 +480,13 @@ Set `broadcast=True`, choose positive `stages`, and implement
 without another buffer. Only the rank-0 scheduler calls it, after acquiring a free work stage
 and while the previous claim is valid.
 
-The layer broadcasts `[index, *words]` and owns the work ring's payload, counts, fences,
-tails and drain. `fetch_channels()` may declare extra scheduler channels using the same
-channel derivation. `close_claims(fetch, problem)` runs once after the last claim; earlier
+The layer broadcasts `[index, *words]` and owns the work ring's buffer, counts, fences,
+tails and drain. `fetch_channels(plan, name)` can declare extra scheduler channels and
+their buffers in the scheduler's `SmemPlan`. Prefix buffer names with the stream name and
+supply their layouts in `fetch_layouts(name)`. For example, a stream named `work` with
+CLC reserves `work_ring` and `work_clc`; the kernel supplies neither layout.
+
+`close_claims(fetch, problem)` runs once after the last claim; earlier
 items can still be computing. **Close claim state there, not work:** no teardown, fixups or
 reductions.
 

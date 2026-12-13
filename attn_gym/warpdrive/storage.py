@@ -9,15 +9,15 @@ Declare buffers once and bind them to channels::
 
 Layouts bind at ``begin_roles(work=bound, layouts={"A": a_layout, ...})`` because they
 usually depend on the entry point's tiled MMA. Buffers allocate in declaration order,
-after the layer's barriers and payloads. ``self.buffer("A")`` returns the whole tensor;
+after the layer's barriers and TMEM bookkeeping. ``self.buffer("A")`` returns the whole tensor;
 ``h.data`` selects the handle's stage. Register partitions with
 ``end.views(A=StageView(tAsA, axis=1))`` and select them with ``h.view("A")``.
 Both use ``h.index``; there is no separate cursor.
 
 ``overlaps=`` reuses another buffer's bytes without adding to SMEM accounting. Several
 channels may bind one buffer. Each CTA owns a copy at the same offset, including in a
-CTA pair where 2-CTA MMA reads the peer's operands. Buffer bindings add no fences or
-DSMEM publication; the channel's ``remote_scope`` and fences still govern ordering.
+CTA pair where 2-CTA MMA reads the peer's operands. A binding can imply a proxy fence
+for a thread-to-UMMA handoff, but does not publish ordinary memory to a peer CTA.
 """
 
 from __future__ import annotations
@@ -117,7 +117,6 @@ class ResolvedBuffer:
     ``stage_span(s)`` is a half-open byte range relative to the root buffer.
     """
 
-    buffer: SmemBuffer
     tensor: object
     nbytes: int | None
     stages: int | None
@@ -146,7 +145,7 @@ def allocate(smem, buf: SmemBuffer, layout, resolved: dict) -> ResolvedBuffer:
         tensor = smem.allocate_tensor(buf.dtype, outer, buf.align, swizzle)
     else:
         parent = resolved[buf.overlaps.name]
-        dtype = None if buf.dtype is parent.buffer.dtype else buf.dtype
+        dtype = None if buf.dtype is buf.overlaps.dtype else buf.dtype
         tensor = cute.make_tensor(cute.recast_ptr(parent.tensor.iterator, swizzle, dtype), outer)
     width = 8 if buf.dtype is Boolean else buf.dtype.width  # Boolean occupies one byte in SMEM.
     cosize = cute.cosize(outer)
@@ -158,7 +157,7 @@ def allocate(smem, buf: SmemBuffer, layout, resolved: dict) -> ResolvedBuffer:
     stages = cute.size(outer, mode=[axis])
     stage_mode = cute.get(outer, mode=[axis])  # rank-1 layouts have int shape/stride, not tuples
     stride = _stage_stride(stage_mode.shape, stage_mode.stride)
-    out = ResolvedBuffer(buf, tensor, nbytes, stages if isinstance(stages, int) else None)
+    out = ResolvedBuffer(tensor, nbytes, stages if isinstance(stages, int) else None)
     if isinstance(stages, int) and stride is not None and nbytes is not None:
         stride_bits = stride * width
         stage_stride = stride_bits // 8
@@ -174,7 +173,7 @@ def allocate(smem, buf: SmemBuffer, layout, resolved: dict) -> ResolvedBuffer:
         root = resolved[buf.root.name]
         if nbytes is not None and root.nbytes is not None and nbytes > root.nbytes:
             raise ProtocolError(
-                f"SMEM buffer {buf.name} ({nbytes} B) overlaps {root.buffer.name}, which has only {root.nbytes} B"
+                f"SMEM buffer {buf.name} ({nbytes} B) overlaps {buf.root.name}, which has only {root.nbytes} B"
             )
     return out
 

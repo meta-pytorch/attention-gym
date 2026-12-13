@@ -130,7 +130,7 @@ What the layer supplies, checks and leaves to you:
     refilling itself. TMA fills and UMMA reads imply accesses to bound SMEM.
 
     `covered` means no missing or uncertain requirement for the accesses examined, not all
-    accesses. `payload=` accesses are unrecorded; missing annotations, raw roles/signals,
+    accesses. Missing annotations (including plain `h.data` uses), raw roles/signals,
     external peers and uncertain conditional or cross-channel ordering can be `unverified`.
     A required `tmem_store` or `tmem_load` fence absent from the trace is `unverified`, not
     `missing fence`: manual `tcgen05.wait` calls are invisible. Recorded fences between access

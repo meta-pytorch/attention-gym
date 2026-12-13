@@ -32,6 +32,7 @@ from attn_gym.warpdrive import (
     Ring,
     Sharing,
     Slots,
+    SmemPlan,
     Threads,
     Tma,
     Turn,
@@ -376,7 +377,9 @@ class SharedEnds(WarpSpecialized):
         self.sums = Ring(2, Threads, Threads, sync="named", producer_sharing=Sharing.ROUND_ROBIN)
         self.raw = Ring(2, override={"empty_counts": 1})
         self.per = Slots(2, Threads, Threads)
-        self.both = Ring(2, Threads, {"mma": Umma, "cuda": Warps}, payload=(cutlass.Int32, (32,)))
+        self.smem_plan = SmemPlan()
+        words_buf = self.smem_plan.buffer("words", cutlass.Int32)
+        self.both = Ring(2, Threads, {"mma": Umma, "cuda": Warps}, buffer=words_buf)
         self.turn = Ring(2, producer_sharing=Sharing.ROUND_ROBIN)
 
     @role(warps=0)
