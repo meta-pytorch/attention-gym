@@ -29,7 +29,7 @@ work table and the zeroed scheduler counter come from the caller (``work_tables`
 launch bundles, ``kda_common.uncut_work`` standalone). CTA ``b`` starts at item ``b``;
 the load warp claims the next item after issuing an item's loads and broadcasts it to every role.
 
-K/V/gate rows past a sequence end load as zeros (``ragged.RaggedTma``), as from
+K/V/gate rows past a sequence end load as zeros (``ragged_tma.RaggedTma``), as from
 upstream's per-sequence descriptors; beta is zero there.
 
 Roles (16 warps) and their handoffs. Two-way SMEM/TMA handoffs are warpdrive Rings; ``rr``
@@ -55,7 +55,6 @@ the same recurrence, so a channel's reuse wait would only lengthen the per-chunk
 from dataclasses import dataclass
 
 import cutlass
-import cutlass.utils.blackwell_helpers as sm100_utils
 import torch
 from cuda.bindings import driver as cuda
 from cutlass import Float32, Int32, cute
@@ -91,7 +90,19 @@ from attn_gym.warpdrive import (
     role,
 )
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_strided_tensor
-from attn_gym.warpdrive.compat import LayoutEnum
+from attn_gym.warpdrive.primitives.ragged_tma import (
+    RaggedTma,
+    make_fake_tma_slots,
+    new_tma_slots,
+    ragged_load_boxes,
+    segment_descriptors,
+    tma_slot_rows,
+)
+from attn_gym.warpdrive.primitives.tma_tiles import (
+    boxes_at,
+    swizzled_box,
+    tma_store_boxes,
+)
 
 from .common import (
     BATCH,
@@ -124,7 +135,6 @@ from .kda_common import (
     lds_f32,
     lds_v4,
     load_gate_prefix,
-    load_rows,
     load_state,
     load_v,
     mma_decay_16x16,
@@ -163,15 +173,7 @@ from .ptx import (
     tmem_ld,
     tmem_st,
 )
-from .ragged import (
-    RaggedTma,
-    fake_tma_slots,
-    make_ragged_tma,
-    new_tma_slots,
-    sequence_descriptors,
-    slot_region,
-    tma_slot_rows,
-)
+from .ragged import make_ragged_tmas
 from .umma import SWIZZLE_128B, MmaDesc, desc_opaque, instr_desc, mma_ts_op, smem_desc
 
 CG0_WARPS = [range(4), range(4, 8)]  # two round-robin compute-group-0 instances
@@ -480,7 +482,7 @@ class KdaRecompute(WarpSpecialized):
         head_k = head // params.k_ratio
         head_v = head // params.v_ratio
         loads = (params.k_load, params.g_load, params.v_load)
-        descs = sequence_descriptors(loads, start + seqlen, head, B_T, write_end > compute_start)
+        descs = segment_descriptors(loads, start + seqlen, head, write_end > compute_start)
         carry = Float32(0.0)
         token = compute_start * B_T + lane
         if lane < B_T and token < seqlen:
@@ -503,55 +505,23 @@ class KdaRecompute(WarpSpecialized):
         """TMA one chunk's K, Gate and V boxes (tokens ``rows = (token, valid)``, zero past
         them) into one ``raw`` stage through the item's ``descs``."""
         k_desc, g_desc, v_desc = descs
-        io_b = self.io_dtype.width // 8
+        io, io_b = self.io_dtype, self.io_dtype.width // 8
         g_cols = 128 // (self.gate_dtype.width // 8)
-        box = B_T * 128  # bytes of one 16-row 128-byte box
         with raw.produce() as h:
             h.access("K", write=True, by="tma")
             h.access("V", write=True, by="tma")
             h.access("Gate", write=True, by="tma")
             k_stage = h.index * (self.d_k * B_T * io_b)
-            for kb in cutlass.range_constexpr(self.d_k // 64):
-                load_rows(
-                    params.k_load,
-                    self.io_dtype,
-                    params.s_k + k_stage + kb * box,
-                    params.box_io,
-                    rows,
-                    head_k,
-                    kb,
-                    64,
-                    h.barrier,
-                    k_desc,
-                )
+            k_boxes = boxes_at(io, params.s_k + k_stage, params.box_io, self.d_k // 64)
+            ragged_load_boxes(params.k_load, k_boxes, rows, (head_k,), h.barrier, k_desc)
             g_stage = h.index * (self.d_k * B_T * (self.gate_dtype.width // 8))
-            for kb in cutlass.range_constexpr(self.d_k // g_cols):
-                load_rows(
-                    params.g_load,
-                    self.gate_dtype,
-                    params.s_g + g_stage + kb * box,
-                    params.box_g,
-                    rows,
-                    head,
-                    kb,
-                    g_cols,
-                    h.barrier,
-                    g_desc,
-                )
+            g_boxes = boxes_at(
+                self.gate_dtype, params.s_g + g_stage, params.box_g, self.d_k // g_cols
+            )
+            ragged_load_boxes(params.g_load, g_boxes, rows, (head,), h.barrier, g_desc)
             v_stage = h.index * (self.d_v * B_T * io_b)
-            for kb in cutlass.range_constexpr(self.d_v // 64):
-                load_rows(
-                    params.v_load,
-                    self.io_dtype,
-                    params.s_v + v_stage + kb * box,
-                    params.box_io,
-                    rows,
-                    head_v,
-                    kb,
-                    64,
-                    h.barrier,
-                    v_desc,
-                )
+            v_boxes = boxes_at(io, params.s_v + v_stage, params.box_io, self.d_v // 64)
+            ragged_load_boxes(params.v_load, v_boxes, rows, (head_v,), h.barrier, v_desc)
         return raw
 
     # ---- compute group 0 (warps 0-7): gate scan, decay operands, left state half --------
@@ -1281,25 +1251,8 @@ class KdaRecompute(WarpSpecialized):
         with ckpt.consume() as h:
             h.access(read=True, by="tma")
             base = params.s_ckpt + h.index * (self.d_k * self.d_v * 2)
-            for kb in cutlass.range_constexpr(self.d_k // 64):
-                src = cute.make_tensor(
-                    cute.make_ptr(
-                        self.io_dtype,
-                        base + kb * (self.d_v * 64 * 2),
-                        cute.AddressSpace.smem,
-                        assumed_align=1024,
-                    ),
-                    params.box_ckpt,
-                )
-                dst = cute.local_tile(params.mCkpt[None, None, head, row], (self.d_v, 64), (0, kb))
-                s, d = cpasync.tma_partition(
-                    params.tma_ckpt,
-                    0,
-                    cute.make_layout(1),
-                    cute.group_modes(src, 0, 2),
-                    cute.group_modes(dst, 0, 2),
-                )
-                cute.copy(params.tma_ckpt, s, d)
+            boxes = boxes_at(self.io_dtype, base, params.box_ckpt, self.d_k // 64)
+            tma_store_boxes(params.tma_ckpt, boxes, params.mCkpt[None, None, head, row])
             bulk_commit_group()
             bulk_wait_group(0, read=True)
         return ckpt
@@ -1500,31 +1453,13 @@ class KdaRecompute(WarpSpecialized):
         heads = Int32(gate.shape[1])
         k_ratio = heads // Int32(k.shape[1])
         v_ratio = heads // Int32(v.shape[1])
-        box_io = cute.select(
-            sm100_utils.make_smem_layout_epi(io, LayoutEnum.ROW_MAJOR, (B_T, 64), 1), mode=[0, 1]
-        )
-        g_cols = 128 // (gdt.width // 8)
-        box_g = cute.select(
-            sm100_utils.make_smem_layout_epi(gdt, LayoutEnum.ROW_MAJOR, (B_T, g_cols), 1),
-            mode=[0, 1],
-        )
-        box_ckpt = cute.select(
-            sm100_utils.make_smem_layout_epi(io, LayoutEnum.ROW_MAJOR, (self.d_v, 64), 1),
-            mode=[0, 1],
-        )
-
-        def tdh(t):  # (token, head, dim) -> (token, dim, head)
-            return cute.make_tensor(t.iterator, cute.select(t.layout, mode=[0, 2, 1]))
-
+        box_io = swizzled_box(io, B_T, 64)
+        box_g = swizzled_box(gdt, B_T, 128 // (gdt.width // 8))
+        box_ckpt = swizzled_box(io, self.d_v, 64)
         g2s = cpasync.CopyBulkTensorTileG2SOp(tcgen05.CtaGroup.ONE)
-
-        def ragged(op, t, box, cols, index):  # clipped at each sequence end, keyed by head
-            slots = slot_region(tma_slots, index, B_T, heads)
-            return make_ragged_tma(op, tdh(t), box, B_T, cols, slots)
-
-        k_load = ragged(g2s, k, box_io, 64, 0)
-        v_load = ragged(g2s, v, box_io, 64, 1)
-        g_load = ragged(g2s, gate, box_g, g_cols, 2)
+        # clipped at each sequence end, keyed by head
+        k_load, v_load = make_ragged_tmas(g2s, (k, v), box_io, tma_slots, heads)
+        (g_load,) = make_ragged_tmas(g2s, (gate,), box_g, tma_slots, heads, 2)
         ckpt_view = cute.make_tensor(
             checkpoints.iterator, cute.select(checkpoints.layout, mode=[2, 3, 1, 0])
         )
@@ -1630,7 +1565,7 @@ def compile_kda_recompute(op: KdaRecompute):
         make_fake_strided_tensor(i32, (rows, WORK_ITEM_FIELDS), contiguous_dim=None),
         make_fake_strided_tensor(i32, (1,)),
         make_fake_strided_tensor(i32, (cute.sym_int(),)),
-        fake_tma_slots(),
+        make_fake_tma_slots(),
         name=op.get_name(),
     )
 

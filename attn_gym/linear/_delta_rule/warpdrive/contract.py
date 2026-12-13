@@ -21,9 +21,11 @@ from attn_gym._backends.cute.utils import (
     tensor_supports_contiguous_dim,
     validate_tma_tensor,
 )
+from attn_gym.warpdrive.primitives.ragged_tma import (
+    DESCRIPTOR_WORDS,
+)
 
 from .common import CUTE_NAMES, GDN_B_T, WORK_ITEM_FIELDS, chunk_series_rows
-from .ragged import DESCRIPTOR_WORDS
 
 IO_DTYPES = ("bfloat16", "float16")
 SCALAR_DTYPES = ("float32", "bfloat16", "float16")

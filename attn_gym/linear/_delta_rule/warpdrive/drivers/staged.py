@@ -55,6 +55,9 @@ import triton.language as tl
 from attn_gym._backends.cute.utils import initialized_cuda_device, requires_int64_abi
 from attn_gym._backends.triton.utils import launch_addressed, offset_strides
 from attn_gym.linear._delta_rule.triton.group_sum import group_sum
+from attn_gym.warpdrive.primitives.ragged_tma import (
+    new_tma_slots,
+)
 
 from .. import (
     gdn_bprop,
@@ -68,7 +71,6 @@ from .. import (
 )
 from ..common import GDN_B_T, KDA_B_T, TORCH_NAMES, chunk_series_rows
 from ..kda_common import operand_dtypes
-from ..ragged import new_tma_slots
 from . import summary
 from .plan import SummaryCost, _num_sm
 from .summary import GDN_SUMMARY_COST, KDA_SUMMARY_COST, _ForwardMaps, _Launch

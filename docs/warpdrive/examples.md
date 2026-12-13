@@ -148,10 +148,12 @@ loading one group end per warp lane on a miss. A warp prefix sum of the 32 tile 
 and a ballot identify the group that owns the requested tile. Consecutive real-tile indices
 keep dropped entries from unbalancing static units' strided sequences.
 
-**Stopping stores at a group boundary.** A/out each use one descriptor plus
-`cute.domain_offset`; B is `(N, K, G)`, with group as a TMA coordinate. The output's ragged
-view has shape `(2^30, N, 2^31 - 1)`: its row mode ends at TMA's clipping boundary, and its
-third coordinate selects the group's end row. A partial group tile is clipped like a tensor edge.
+**Stopping stores at a group boundary.** A uses one descriptor plus `cute.domain_offset`;
+B is `(N, K, G)`, with group as a TMA coordinate. The output stores through a
+[ragged TMA](dropping-down.md#ragged-tma-clip-at-segment-ends) descriptor based at the
+output, which clips a store box at the group's end. Each item of a group ending before row
+128 (one store box) stores through its own copy of the descriptor, clipped at the group's end,
+that its store warp writes to a global slot.
 
 </details>
 

@@ -336,7 +336,7 @@ def test_named_channel_has_no_mbarrier_accessors():
 
 @pytest.fixture
 def decode():
-    """The example imports flash_attn.cute and quack; only its tests need them."""
+    """The example imports flash_attn.cute; only its tests need it."""
     return pytest.importorskip("attn_gym.warpdrive.examples.fa4_decode_swapab")
 
 

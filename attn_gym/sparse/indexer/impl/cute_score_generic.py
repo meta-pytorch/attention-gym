@@ -42,6 +42,7 @@ from attn_gym.warpdrive import (
     WorkStream,
     role,
 )
+from attn_gym.warpdrive.primitives.tma_tiles import tma_partition_tiles
 
 from .cute_kernel_base import IndexerScoreKernelBase, ScoreParams
 
@@ -178,20 +179,8 @@ class IndexerGenericScoreKernel(IndexerScoreKernelBase):
                 (0, None, None),
                 proj=(None, 1, 1),
             )
-            tKsK, tKgK = cpasync.tma_partition(
-                params.tma_k,
-                0,
-                cute.make_layout(1),
-                cute.group_modes(params.sK, 0, 3),
-                cute.group_modes(mma_zero.partition_A(gK), 0, 3),
-            )
-            tQsQ, tQgQ = cpasync.tma_partition(
-                params.tma_q,
-                0,
-                cute.make_layout(1),
-                cute.group_modes(params.sQ, 0, 3),
-                cute.group_modes(mma_zero.partition_B(gQ), 0, 3),
-            )
+            tKsK, tKgK = tma_partition_tiles(params.tma_k, params.sK, mma_zero.partition_A(gK))
+            tQsQ, tQgQ = tma_partition_tiles(params.tma_q, params.sQ, mma_zero.partition_B(gQ))
             ab = ab.views(K=StageView(tKsK, axis=1), Q=StageView(tQsQ, axis=1))
             for candidate_tile in cutlass.range(first_tile, tile_end, unroll=0):
                 for head_tile in cutlass.range(self.head_tiles, unroll=0):

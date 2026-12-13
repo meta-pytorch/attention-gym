@@ -38,7 +38,7 @@ compute_end, start, end, ...)``: chunks ``compute_end - 1`` down to ``write_star
 sequence at tokens ``[start, end)``. ``C`` lands at ``d_initial_state[sequence, head]`` when
 ``write_start == 0``; an item without chunks writes ``dS_end`` (zero unseeded).
 
-Q/K/gate/dO rows past a sequence end load as zeros (``ragged.RaggedTma``), as from
+Q/K/gate/dO rows past a sequence end load as zeros (``ragged_tma.RaggedTma``), as from
 upstream's per-sequence descriptors; beta is zero there.
 
 Roles (12 warps; upstream's idle warps 8-11 are not launched) and their handoffs::
@@ -66,7 +66,6 @@ device-written count) instead of upstream's atomic ticket scheduler.
 from dataclasses import dataclass
 
 import cutlass
-import cutlass.utils.blackwell_helpers as sm100_utils
 import torch
 from cuda.bindings import driver as cuda
 from cutlass import Float32, Int32, cute
@@ -94,7 +93,20 @@ from attn_gym.warpdrive import (
     role,
 )
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_strided_tensor
-from attn_gym.warpdrive.compat import LayoutEnum
+from attn_gym.warpdrive.primitives.ragged_tma import (
+    RaggedTma,
+    make_fake_tma_slots,
+    new_tma_slots,
+    ragged_load,
+    ragged_load_boxes,
+    segment_descriptors,
+    tma_slot_rows,
+)
+from attn_gym.warpdrive.primitives.tma_tiles import (
+    boxes_at,
+    smem_box,
+    swizzled_box,
+)
 
 from .common import (
     COMPUTE_END,
@@ -119,7 +131,6 @@ from .kda_common import (
     lds_f32,
     lds_v4,
     load_log_gate,
-    load_rows,
     load_state,
     mma_decay_16x16,
     opaque_i32,
@@ -148,15 +159,7 @@ from .ptx import (
     tmem_ld,
     tmem_st,
 )
-from .ragged import (
-    RaggedTma,
-    fake_tma_slots,
-    make_ragged_tma,
-    new_tma_slots,
-    sequence_descriptors,
-    slot_region,
-    tma_slot_rows,
-)
+from .ragged import make_ragged_tmas
 from .umma import (
     SWIZZLE_32B,
     SWIZZLE_128B,
@@ -349,13 +352,14 @@ class KdaBpropSummary(WarpSpecialized):
         """Q, K, gate, dO and beta of every chunk of one item, last chunk first."""
         _seq, head, write_start, compute_end, start, end = item
         seqlen = end - start
+        io = self.io_dtype
         head_q = head // params.q_ratio
         head_k = head // params.k_ratio
         # Beta one chunk ahead (zero past the sequence end), so its load latency hides
         # behind the next chunk's TMA issue.
         carry = self._beta(params, head, start, seqlen, compute_end - 1, lane)
         loads = (params.q_load, params.k_load, params.g_load, params.do_load)
-        descs = sequence_descriptors(loads, end, head, B_T, compute_end > write_start)
+        descs = segment_descriptors(loads, end, head, compute_end > write_start)
         q_desc, k_desc, g_desc, do_desc = descs
         for r in cutlass.range(compute_end - write_start, unroll=1):
             chunk = compute_end - 1 - r
@@ -366,60 +370,19 @@ class KdaBpropSummary(WarpSpecialized):
                 h.access("Gate", write=True, by="tma")
                 qk_stage = h.index * self.qk_stage_bytes
                 for kb in cutlass.range_constexpr(self.d_k // 64):
-                    load_rows(
-                        params.q_load,
-                        self.io_dtype,
-                        params.s_q + qk_stage + kb * (B_T * 128),
-                        params.box_io,
-                        rows,
-                        head_q,
-                        kb,
-                        64,
-                        h.barrier,
-                        q_desc,
-                    )
-                    load_rows(
-                        params.k_load,
-                        self.io_dtype,
-                        params.s_k + qk_stage + kb * (B_T * 128),
-                        params.box_io,
-                        rows,
-                        head_k,
-                        kb,
-                        64,
-                        h.barrier,
-                        k_desc,
-                    )
+                    off = kb * (B_T * 128)
+                    q_box = smem_box(io, params.s_q + qk_stage + off, params.box_io)
+                    ragged_load(params.q_load, q_box, rows, (kb, head_q), h.barrier, q_desc)
+                    k_box = smem_box(io, params.s_k + qk_stage + off, params.box_io)
+                    ragged_load(params.k_load, k_box, rows, (kb, head_k), h.barrier, k_desc)
                 g_stage = h.index * (self.d_k * B_T * 4)
-                for kb in cutlass.range_constexpr(self.d_k // 32):
-                    load_rows(
-                        params.g_load,
-                        Float32,
-                        params.s_g + g_stage + kb * (B_T * 128),
-                        params.box_g,
-                        rows,
-                        head,
-                        kb,
-                        32,
-                        h.barrier,
-                        g_desc,
-                    )
+                g_boxes = boxes_at(Float32, params.s_g + g_stage, params.box_g, self.d_k // 32)
+                ragged_load_boxes(params.g_load, g_boxes, rows, (head,), h.barrier, g_desc)
             with dout.produce() as h:
                 h.access(write=True, by="tma")
                 do_stage = h.index * self.do_stage_bytes
-                for kb in cutlass.range_constexpr(self.d_v // 64):
-                    load_rows(
-                        params.do_load,
-                        self.io_dtype,
-                        params.s_do + do_stage + kb * (B_T * 128),
-                        params.box_io,
-                        rows,
-                        head,
-                        kb,
-                        64,
-                        h.barrier,
-                        do_desc,
-                    )
+                do_boxes = boxes_at(io, params.s_do + do_stage, params.box_io, self.d_v // 64)
+                ragged_load_boxes(params.do_load, do_boxes, rows, (head,), h.barrier, do_desc)
             with beta.produce() as bh:
                 if lane < B_T:
                     bh.data[lane] = carry
@@ -1091,27 +1054,13 @@ class KdaBpropSummary(WarpSpecialized):
         heads = Int32(gate.shape[1])
         q_ratio = heads // Int32(q.shape[1])
         k_ratio = heads // Int32(k.shape[1])
-        box_io = cute.select(
-            sm100_utils.make_smem_layout_epi(io, LayoutEnum.ROW_MAJOR, (B_T, 64), 1), mode=[0, 1]
-        )
-        box_g = cute.select(
-            sm100_utils.make_smem_layout_epi(Float32, LayoutEnum.ROW_MAJOR, (B_T, 32), 1),
-            mode=[0, 1],
-        )
-
-        def tdh(t):  # (token, head, dim) -> (token, dim, head)
-            return cute.make_tensor(t.iterator, cute.select(t.layout, mode=[0, 2, 1]))
-
+        box_io = swizzled_box(io, B_T, 64)
+        box_g = swizzled_box(Float32, B_T, 32)
         g2s = cpasync.CopyBulkTensorTileG2SOp(tcgen05.CtaGroup.ONE)
-
-        def ragged(op, t, box, cols, index):  # clipped at each sequence end, keyed by head
-            slots = slot_region(tma_slots, index, B_T, heads)
-            return make_ragged_tma(op, tdh(t), box, B_T, cols, slots)
-
-        q_load = ragged(g2s, q, box_io, 64, 0)
-        k_load = ragged(g2s, k, box_io, 64, 1)
-        g_load = ragged(g2s, gate, box_g, 32, 2)
-        do_load = ragged(g2s, do, box_io, 64, 3)
+        # clipped at each sequence end, keyed by head
+        q_load, k_load = make_ragged_tmas(g2s, (q, k), box_io, tma_slots, heads)
+        (g_load,) = make_ragged_tmas(g2s, (gate,), box_g, tma_slots, heads, 2)
+        (do_load,) = make_ragged_tmas(g2s, (do,), box_io, tma_slots, heads, 3)
         d_k, d_v = self.d_k, self.d_v
         layouts = {
             "Kdecay": cute.make_layout((d_k * B_T, DECAY_STAGES)),
@@ -1224,7 +1173,7 @@ def compile_kda_bprop_summary(op: KdaBpropSummary):
         state() if op.seeded else None,
         make_fake_strided_tensor(i32, (cute.sym_int(), WORK_ITEM_FIELDS), contiguous_dim=None),
         make_fake_strided_tensor(i32, (1,)),
-        fake_tma_slots(),
+        make_fake_tma_slots(),
         Float32(1.0),
         name=op.get_name(),
     )

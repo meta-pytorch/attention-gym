@@ -113,7 +113,7 @@ from attn_gym.warpdrive import (
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
 from attn_gym.warpdrive.compat import LayoutEnum
 from attn_gym.warpdrive.examples.fa4_common import LOG2_E, umma
-from attn_gym.warpdrive.examples.tma_tiles import tma_partition_tiles
+from attn_gym.warpdrive.primitives.tma_tiles import tma_partition_tiles, tma_store
 
 TILE_M = 128  # Q rows per tile (the MMA N of S^T and dP^T)
 TILE_N = 128  # keys per work item (the MMA M; one compute thread pair per key row)
@@ -886,9 +886,8 @@ class FlashAttentionBackward(WarpSpecialized):
                 self.epi_sync_wg1.sync(aligned=True)
             block = (n_block * self.cluster.size + rank, wg)  # this CTA's key rows
             gD = cute.local_tile(mD[None, None, head, batch], (TILE_N, EPI_COLS), block)
-            tDsD, tDgD = tma_partition_tiles(tma, sD_wg, gD, tile_rank=2)
             if leader:
-                cute.copy(tma, tDsD, tDgD)
+                tma_store(tma, sD_wg, gD)
                 bulk_commit_group()
         if leader:
             bulk_wait_group(0, read=True)  # the tiles' SMEM is read before the CTA exits

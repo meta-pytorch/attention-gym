@@ -30,7 +30,7 @@ neither the recompute nor the bprop scans ``cu_seqlens``. The rows between one s
 chunk and the next base are padding; the series has ``chunk_series_rows(tokens, sequences, B_T)``
 rows.
 
-K and V rows past a chunk's sequence end load as zeros (``ragged.RaggedTma``), as from
+K and V rows past a chunk's sequence end load as zeros (``ragged_tma.RaggedTma``), as from
 upstream's per-sequence descriptors. Gates there are neutral (zero log) and the ``Tinv`` tile
 has zero rows and columns there, so those tokens' ``Y`` and ``U`` are zero and the state update
 adds nothing for them.
@@ -101,6 +101,20 @@ from attn_gym.warpdrive import (
     role,
 )
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_strided_tensor
+from attn_gym.warpdrive.primitives.ragged_tma import (
+    RaggedTma,
+    make_fake_tma_slots,
+    new_tma_slots,
+    ragged_load_boxes,
+    segment_descriptors,
+    tma_slot_rows,
+)
+from attn_gym.warpdrive.primitives.tma_tiles import (
+    stage_boxes,
+    swizzled_box,
+    tma_load_boxes,
+    tma_store_boxes,
+)
 
 from .common import (
     BOX,
@@ -125,20 +139,7 @@ from .ptx import (
     tmem_ld,
     tmem_st,
 )
-from .ragged import (
-    RaggedTma,
-    fake_tma_slots,
-    make_ragged_tmas,
-    new_tma_slots,
-    ragged_load_boxes,
-    sequence_descriptors,
-    smem_box,
-    stage_boxes,
-    swizzled_box,
-    tma_box_load,
-    tma_box_store,
-    tma_slot_rows,
-)
+from .ragged import make_ragged_tmas
 from .raw_signals import RawSignals
 from .umma import SWIZZLE_128B, MmaDesc, desc_opaque, instr_desc, mma_ts_step, smem_desc
 from .work_item import WorkItem
@@ -314,7 +315,7 @@ class GdnRecompute(WarpSpecialized):
         head_v = it.head // params.value_group
         if it.write_end > it.compute_start:
             loads = (params.k_load, params.v_load)
-            k_desc, v_desc = sequence_descriptors(loads, it.batch_end, it.head, B_T)
+            k_desc, v_desc = segment_descriptors(loads, it.batch_end, it.head)
             k = self.load_k(params, k, it, it.compute_start, head_k, k_desc)
             for chunk in cutlass.range(it.compute_start + 1, it.write_end, unroll=1):
                 k = self.load_k(params, k, it, chunk, head_k, k_desc)
@@ -330,7 +331,7 @@ class GdnRecompute(WarpSpecialized):
             h.access(write=True, by="tma")
             boxes = stage_boxes(params.sK, h.index, params.box_layout)
             ragged_load_boxes(
-                params.k_load, it.chunk_rows(chunk, B_T), head_k, boxes, h.barrier, desc
+                params.k_load, boxes, it.chunk_rows(chunk, B_T), (head_k,), h.barrier, desc
             )
         return k
 
@@ -340,7 +341,7 @@ class GdnRecompute(WarpSpecialized):
             h.access(write=True, by="tma")
             boxes = stage_boxes(params.sV, h.index, params.box_layout)
             ragged_load_boxes(
-                params.v_load, it.chunk_rows(chunk, B_T), head_v, boxes, h.barrier, desc
+                params.v_load, boxes, it.chunk_rows(chunk, B_T), (head_v,), h.barrier, desc
             )
         return v
 
@@ -348,11 +349,11 @@ class GdnRecompute(WarpSpecialized):
     def load_tinv(self, params: RecomputeParams, tinv, it: WorkItem, chunk):
         with tinv.produce() as h:
             h.access(write=True, by="tma")
-            base = params.sTinv.iterator.toint() + h.index * BOX_BYTES
-            dst = smem_box(self.io_dtype, base, params.box_layout)
+            boxes = stage_boxes(params.sTinv, h.index, params.box_layout)
             row = chunk_row(it.batch_start, it.batch, chunk, B_T)
-            src = cute.local_tile(params.mTinv[None, None, it.head, row], (B_T, B_T), (0, 0))
-            tma_box_load(params.tma_tinv, src, dst, h.barrier)
+            tma_load_boxes(
+                params.tma_tinv, params.mTinv[None, None, it.head, row], boxes, h.barrier
+            )
         return tinv
 
     # ---- gate (warp 4): cumulative log2 gate and its exp2 per chunk ----------------------
@@ -811,15 +812,8 @@ class GdnRecompute(WarpSpecialized):
     def store_checkpoint(self, params: RecomputeParams, ckpt, head, row):
         with ckpt.consume() as h:
             h.access(read=True, by="tma")
-            base = params.sCkpt.iterator.toint()
-            for kb in cutlass.range_constexpr(self.d_k // BOX):
-                src = smem_box(
-                    self.io_dtype, base + kb * self.d_v * BOX * 2, params.ckpt_box_layout
-                )
-                dst = cute.local_tile(
-                    params.mCkpt[None, None, head, row], (self.d_v, BOX), (0, kb)
-                )
-                tma_box_store(params.tma_ckpt, src, dst)
+            boxes = stage_boxes(params.sCkpt, 0, params.ckpt_box_layout)
+            tma_store_boxes(params.tma_ckpt, boxes, params.mCkpt[None, None, head, row])
             bulk_commit_group()
             bulk_wait_group(0, read=True)
         return ckpt
@@ -1021,7 +1015,7 @@ def compile_gdn_recompute(op: GdnRecompute):
         make_fake_strided_tensor(i32, (items, WORK_ITEM_FIELDS), contiguous_dim=None),
         make_fake_strided_tensor(i32, (1,)),
         make_fake_strided_tensor(i32, (cute.sym_int(),)),
-        fake_tma_slots(),
+        make_fake_tma_slots(),
         state,
         make_fake_strided_tensor(io, (ckpt_rows, heads, op.d_v, op.d_k), stride_divisibility=8),
         make_fake_strided_tensor(i32, (cute.sym_int(),)),

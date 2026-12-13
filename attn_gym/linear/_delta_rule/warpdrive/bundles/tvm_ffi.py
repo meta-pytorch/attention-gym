@@ -11,7 +11,6 @@ from cutlass import cute
 from attn_gym.warpdrive.cache import make_fake_compact_tensor, make_fake_strided_tensor
 
 from ..common import WORK_ITEM_FIELDS
-from ..ragged import DESCRIPTOR_WORDS
 
 
 def paged_pool_signature(dtype: Any, extent: Callable, align: int):
@@ -44,12 +43,6 @@ def make_dynamic_signature_tensor(
 
 def work_items_signature(rows: Any):
     return make_fake_compact_tensor(cutlass.Int32, (rows, WORK_ITEM_FIELDS))
-
-
-def tma_slots_signature(rows: Any):
-    return make_fake_compact_tensor(
-        cutlass.Int64, (rows, DESCRIPTOR_WORDS), assumed_align=DESCRIPTOR_WORDS * 8
-    )
 
 
 def make_counter_signature(entries: Any = 1):

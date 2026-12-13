@@ -34,6 +34,7 @@ from attn_gym.warpdrive.examples.grouped_gemm import (
     GroupedGemm,
     compile_grouped_gemm,
     grouped_gemm_reference,
+    output_tma_slots,
 )
 
 CALLS_PER_GRAPH = 20
@@ -156,9 +157,10 @@ def variants_for(a, b, offsets, labels: list[str]) -> dict:
             fn = compile_grouped_gemm(op)
             out = torch.empty(a.shape[0], b.shape[1], device=a.device, dtype=a.dtype)
             workspace, sms = op.work.launch_args(a.device)
+            slots = output_tma_slots(op, *out.shape, a.device)
 
-            def call(fn=fn, out=out, workspace=workspace, sms=sms):
-                fn(a, b, out, offsets, workspace, sms)
+            def call(fn=fn, out=out, workspace=workspace, slots=slots, sms=sms):
+                fn(a, b, out, offsets, workspace, slots, sms)
                 return out
 
             calls[label] = call

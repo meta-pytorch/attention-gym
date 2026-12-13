@@ -17,6 +17,10 @@ from typing import NamedTuple
 import torch
 
 from attn_gym._backends.arch import get_device_properties
+from attn_gym.warpdrive.primitives.ragged_tma import (
+    new_tma_slots,
+    tma_slot_rows,
+)
 
 from ..piece_chain import (
     CHAIN_MAX_PIECES,
@@ -26,7 +30,6 @@ from ..piece_chain import (
     min_piece_slots,
     piece_table_layout,
 )
-from ..ragged import new_tma_slots, tma_slot_rows
 from ..work_tables import (
     WORK_ITEM_FIELDS,
     chunk_scratch_rows,
@@ -352,7 +355,7 @@ def split_scratch(
 def tma_slots(*, tensors: int, b_t: int, keys: int, device) -> torch.Tensor:
     """One TMA descriptor slot buffer shared by the kernels of a forward or backward call. They
     run one after another; each uses at most ``tensors`` ragged tensors and ``keys`` item keys
-    (ordering contract: ``ragged.sequence_descriptors``)."""
+    (ordering contract: ``ragged_tma.segment_descriptors``)."""
     return new_tma_slots(tma_slot_rows(tensors, b_t, keys), device)
 
 

@@ -65,7 +65,6 @@ from cutlass import Float32, Int32, Int64, cute
 from cutlass.cute.nvgpu import OperandMajorMode, cpasync, tcgen05
 from cutlass.utils import get_smem_capacity_in_bytes
 from flash_attn.cute.pack_gqa import pack_gqa_layout, select_modes
-from quack import copy_utils
 
 from attn_gym.warpdrive import (
     Consumer,
@@ -98,7 +97,7 @@ from attn_gym.warpdrive import (
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
 from attn_gym.warpdrive.compat import FastDivmodDivisor
 from attn_gym.warpdrive.examples.fa4_common import LN2, LOG2_E, tile_row
-from attn_gym.warpdrive.examples.tma_tiles import tma_partition_tiles
+from attn_gym.warpdrive.primitives.tma_tiles import tma_partition_tiles, tma_store
 
 TILE_M = 128  # MMA M: KV tokens of one S subtile, head dims of one O tile (one lane per row)
 MMA_N_MIN = 8
@@ -447,25 +446,17 @@ class SwapABDecode(WarpSpecialized):
             # Each sQ stage holds tile_k dimensions for all query heads of this KV head.
             if r.n_blocks > 0:
                 gQ = cute.local_tile(params.mQ, (n, self.tile_k), (0, None, r.bh))
-                load_q, _, _ = copy_utils.tma_get_copy_fn(
-                    params.tma_q, 0, cute.make_layout(1), thr_qk.partition_B(gQ), params.sQ
-                )
+                tQsQ, tQgQ = tma_partition_tiles(params.tma_q, params.sQ, thr_qk.partition_B(gQ))
                 with q.produce() as h:
                     for dk in cutlass.range_constexpr(self.k_tiles):
-                        load_q(src_idx=dk, dst_idx=dk, tma_bar_ptr=h.barrier)
+                        cute.copy(
+                            params.tma_q, tQgQ[None, dk], tQsQ[None, dk], tma_bar_ptr=h.barrier
+                        )
             with epi.consume() as h:
                 sO = h.data
                 for dm in cutlass.range_constexpr(self.d_tiles):
                     gO = cute.local_tile(params.mO, (TILE_M, n), (dm, 0, r.bh, r.split))
-                    store_o, _, _ = copy_utils.tma_get_copy_fn(
-                        params.tma_o,
-                        0,
-                        cute.make_layout(1),
-                        sO[None, None, dm],
-                        gO,
-                        single_stage=True,
-                    )
-                    store_o()
+                    tma_store(params.tma_o, sO[None, None, dm], gO)
                 bulk_commit_group()
                 bulk_wait_group(0, read=True)  # sO overlaps the K ring: read before release
             work.advance()
