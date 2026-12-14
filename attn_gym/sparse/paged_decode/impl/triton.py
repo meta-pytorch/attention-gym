@@ -67,6 +67,7 @@ def _attend_tile(
     qk_scale,
     PAGE_SIZE: tl.constexpr,
     K_ROWS: tl.constexpr,
+    SHARED_KV: tl.constexpr = False,
 ):
     dims = tl.arange(0, q.shape[1])
     dims_v = tl.arange(0, acc.shape[1])
@@ -76,7 +77,15 @@ def _attend_tile(
     # folding them into its sum measured 2-3% slower from batch 4 up on B200.
     page = tl.load(table_row + entry // PAGE_SIZE, mask=valid, other=0).to(tl.int64)
     offset = entry % PAGE_SIZE
-    if K_ROWS:
+    if SHARED_KV:
+        # Latent MLA caches whose value_cache aliases key_cache load each row once.
+        v = tl.load(
+            K + ptr_offset((page[:, None], offset[:, None]), k_strides) + dims[None, :],
+            mask=valid[:, None],
+            other=0.0,
+        )
+        k = tl.trans(v)
+    elif K_ROWS:
         # Loading K in V's [entries, features] layout reuses the page/slot layout, saving
         # 0.8-2 us per call on the many-warp small-batch tiles.
         k = tl.load(
@@ -85,17 +94,22 @@ def _attend_tile(
             other=0.0,
         )
         k = tl.trans(k)
+        v = tl.load(
+            V + ptr_offset((page[:, None], offset[:, None]), v_strides) + dims_v[None, :],
+            mask=valid[:, None],
+            other=0.0,
+        )
     else:
         k = tl.load(
             K + ptr_offset((page[None, :], offset[None, :]), k_strides) + dims[:, None],
             mask=valid[None, :],
             other=0.0,
         )
-    v = tl.load(
-        V + ptr_offset((page[:, None], offset[:, None]), v_strides) + dims_v[None, :],
-        mask=valid[:, None],
-        other=0.0,
-    )
+        v = tl.load(
+            V + ptr_offset((page[:, None], offset[:, None]), v_strides) + dims_v[None, :],
+            mask=valid[:, None],
+            other=0.0,
+        )
     scores = tl.dot(q, k) * qk_scale
     scores = tl.where(valid[None, :], scores, float("-inf"))
     m_new = tl.maximum(m_i, tl.max(scores, axis=1))
@@ -180,6 +194,7 @@ def _paged_sparse_decode_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     K_ROWS: tl.constexpr,
+    SHARED_KV: tl.constexpr,
     SINGLE_TILE: tl.constexpr,
     USE_PDL: tl.constexpr,
     USE_INT64_OFFSETS: tl.constexpr,
@@ -309,6 +324,7 @@ def _paged_sparse_decode_kernel(
                 qk_scale,
                 PAGE_SIZE,
                 K_ROWS,
+                SHARED_KV,
             )
     else:
         for tile in range(split, sparse_tiles, num_splits):
@@ -339,6 +355,7 @@ def _paged_sparse_decode_kernel(
                 qk_scale,
                 PAGE_SIZE,
                 K_ROWS,
+                SHARED_KV,
             )
         if WINDOW > 0:
             w_table_row = WBlockTable + sequence.to(tl.int64) * stride_wtable
@@ -368,6 +385,7 @@ def _paged_sparse_decode_kernel(
                     qk_scale,
                     WINDOW_PAGE_SIZE,
                     K_ROWS,
+                    SHARED_KV,
                 )
 
     dims_v = tl.arange(0, HEAD_DIM_V)
@@ -472,8 +490,9 @@ def _tile_config(
     keep larger QSA budgets on the one-tile-per-split path (2048-block batch-1 decode: 9.2 us
     versus 16.6 us with looped 16-entry tiles).
 
-    From 4 pairs on, 64-entry tiles on 2 warps win for QSA. Combined K/V widths above 512 use
-    32-entry tiles and 8 warps; large head groups also need 8 warps to avoid Q/value accumulator
+    From 4 pairs on, 64-entry tiles on 2 warps win for QSA. Combined K/V widths of 513-1024
+    (D=512 MLA) use 32-entry tiles on 4 warps with 3 stages and row-layout K loads; wider
+    caches (>1024, e.g. D=1024) and large head groups use 8 warps to avoid Q/value accumulator
     spills. ``k_rows`` selects K loads in the same [entries, features] layout as V.
     """
     if num_programs <= 3:
@@ -481,22 +500,28 @@ def _tile_config(
             block_n = 32 if sparse_entries <= 4096 else 64
             return block_n, 8 if num_programs <= 2 else 4, 2, True
         return 16, 4, 2, True
+    if head_dim + head_dim_v > 1024:
+        # Beyond D=512+512 (e.g. D=1024), 4 warps spill heavily; 8 warps keep 0 spills.
+        return 32, 8, 3, True
     if head_dim + head_dim_v > 512:
-        return 32, 8, 2, False
+        # 32-entry tiles on 4 warps with 3 stages and row-layout K loads keep the 81-98 KiB
+        # SMEM footprint while doubling residency to 2 CTAs/SM at D=512 (MLA) without the
+        # 2x loop/softmax overhead of 16-entry tiles (1.14-1.89x faster on GB300).
+        return 32, 4, 3, True
     if block_m * (head_dim + head_dim_v) > 16384:
         return 64, 8, 2, False
     return 64, 2, 2, False
 
 
 @functools.cache
-def _cta_slots(device_index: int, smem_per_cta: int) -> int:
-    """Estimate concurrent CTAs from shared memory, with 1 KiB headroom and a 4-per-SM cap.
+def _cta_slots(device_index: int, smem_per_cta: int, max_per_sm: int = 4) -> int:
+    """Estimate concurrent CTAs from shared memory and an optional per-SM cap.
 
-    This split-selection heuristic does not model register or other residency limits.
+    Register pressure caps residency below the SMEM limit on wide (D=512) tiles.
     """
     properties = torch.cuda.get_device_properties(device_index)
     per_sm = properties.shared_memory_per_multiprocessor // (smem_per_cta + 1024)
-    return properties.multi_processor_count * max(1, min(per_sm, 4))
+    return properties.multi_processor_count * max(1, min(per_sm, max_per_sm))
 
 
 @functools.lru_cache(maxsize=256)
@@ -521,6 +546,15 @@ def _choose_splits(num_programs: int, num_tiles: int, slots: int) -> int:
         if cost < best_cost:
             best_cost, best_splits = cost, splits
     return best_splits
+
+
+def _aliases(a: Tensor, b: Tensor) -> bool:
+    if a is b:
+        return True
+    if a.is_meta or b.is_meta:
+        return False
+    ptr = a.data_ptr()
+    return ptr != 0 and ptr == b.data_ptr() and a.dtype == b.dtype and a.shape == b.shape and a.stride() == b.stride()
 
 
 def paged_sparse_decode(
@@ -564,22 +598,32 @@ def paged_sparse_decode(
     num_programs = num_rows * kv_heads
     topk = indices.shape[1]
     sparse_entries = topk * index_block_size
+    shared_kv = (
+        head_dim == head_dim_v
+        and _aliases(key_cache, value_cache)
+        and (shared_window or window_size == 0 or _aliases(window_key_cache, window_value_cache))
+    )
     block_n, num_warps, num_stages, k_rows = _tile_config(head_dim, head_dim_v, num_programs, sparse_entries, block_m)
-    smem_per_cta = query.element_size() * (block_m * head_dim + block_n * (head_dim + head_dim_v))
+    kv_width = head_dim if shared_kv else head_dim + head_dim_v
+    smem_per_cta = query.element_size() * (block_m * head_dim + block_n * kv_width)
     window_capacity = window_block_table.shape[1] * window_key_cache.shape[1]
     if window_size >= 2**31:
         # Key counts are int32. An oversized request covers the whole window source.
         window_size = min(window_capacity, 2**31 - 1)
     max_window = window_size + (index_block_size - 1 if shared_window else 0)
     num_tiles = triton.cdiv(sparse_entries, block_n) + triton.cdiv(max_window, block_n)
-    single_tile = shared_window and k_rows and num_tiles <= _MAX_SPLITS
+    low_batch = num_programs <= 3
+    single_tile = shared_window and low_batch and num_tiles <= _MAX_SPLITS
     num_tiles = max(num_tiles, 1)
-    if k_rows:
+    if low_batch:
         # A 512-block QSA budget already fills 128 sparse tiles; the incomplete block adds
         # one window tile. Capping at 128 splits gave one CTA two tiles and delayed the merge.
         num_splits = num_tiles if single_tile else min(num_tiles, 128)
     else:
-        num_splits = _choose_splits(num_programs, num_tiles, _cta_slots(query.device.index, smem_per_cta))
+        # Register pressure caps residency below the SMEM limit on wide tiles:
+        # 1 CTA/SM for 8-warp >1024 widths, 2 CTAs/SM for 4-warp D=512 tiles (202-255 regs).
+        max_per_sm = 1 if head_dim + head_dim_v > 1024 else 2 if head_dim + head_dim_v > 512 else 4
+        num_splits = _choose_splits(num_programs, num_tiles, _cta_slots(query.device.index, smem_per_cta, max_per_sm))
     use_pdl = num_splits > 1 and torch.cuda.get_device_capability(query.device)[0] >= 9
     if num_splits > 1:
         partial_out = torch.empty(num_splits, num_rows, num_heads, head_dim_v, dtype=torch.float32, device=query.device)
@@ -661,7 +705,8 @@ def paged_sparse_decode(
         NUM_HEADS=num_heads,
         BLOCK_M=block_m,
         BLOCK_N=block_n,
-        K_ROWS=k_rows,
+        K_ROWS=False if shared_kv else k_rows,
+        SHARED_KV=shared_kv,
         SINGLE_TILE=single_tile,
         USE_PDL=use_pdl,
         int64_offsets=_requires_int64_entry_offsets(

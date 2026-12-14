@@ -122,6 +122,8 @@ def paged_score_kernel(
     BD: tl.constexpr,
     Q_UNIT_D: tl.constexpr,
     K_UNIT_D: tl.constexpr,
+    Q_ALIGNED_16B: tl.constexpr,
+    K_ALIGNED_16B: tl.constexpr,
     USE_INT64_OFFSETS: tl.constexpr,
     KeyOffsets=None,
     CAUSAL: tl.constexpr = True,
@@ -171,18 +173,32 @@ def paged_score_kernel(
         # flatten without a copy). Each batch is one sequence of seq_len rows.
         token = row - sequence * seq_len
         batch_strides = offset_strides((stride_q_batch, stride_w_batch), USE_INT64_OFFSETS)
-        q_row = Q + sequence * batch_strides[0] + token * q_strides[0]
+        q_row_off = sequence * batch_strides[0] + token * q_strides[0]
         w_row = W + sequence * batch_strides[1] + token * w_strides[0]
     else:
-        q_row = Q + row * q_strides[0]
+        q_row_off = row * q_strides[0]
         w_row = W + row * w_strides[0]
+    if K_UNIT_D:
+        k_base = ptr_offset((page, slots[:, None]), k_strides[:2])
+        if K_ALIGNED_16B:
+            k_base = tl.multiple_of(k_base, (1, 8))
+        k_ptrs = K + k_base + dims[None, :]
+    else:
+        k_ptrs = K + ptr_offset((page, slots[:, None], dims[None, :]), k_strides)
     keys = tl.load(
-        K + ptr_offset((page, slots[:, None], dims[None, :]), k_strides),
+        k_ptrs,
         (candidates[:, None] < visible) & (dims[None, :] < D),
         0,
     )
+    if Q_UNIT_D:
+        q_base = q_row_off + heads[:, None] * q_strides[1]
+        if Q_ALIGNED_16B:
+            q_base = tl.multiple_of(q_base, (1, 8))
+        q_ptrs = Q + q_base + dims[None, :]
+    else:
+        q_ptrs = Q + q_row_off + ptr_offset((heads[:, None], dims[None, :]), q_strides[1:])
     query = tl.load(
-        q_row + ptr_offset((heads[:, None], dims[None, :]), q_strides[1:]),
+        q_ptrs,
         (heads[:, None] < H) & (dims[None, :] < D),
         0,
     )
@@ -296,23 +312,24 @@ def paged_radix_topk_kernel(
         return
     prefix = tl.full((), 0, tl.uint32)
     need = tl.full((), TOPK, tl.int32)
-    # Binary radix uses warp reductions instead of contended shared-memory
-    # histograms (the high exponent bytes often occupy only one or two bins).
-    for bit in range(31, -1, -1):
-        trial = prefix | (tl.full((), 1, tl.uint32) << bit)
-        above = tl.full((), 0, tl.int32)
+    bins = tl.arange(0, 256)
+    # 4-pass 8-bit MSB radix via tl.histogram: 5 global score passes instead of 34.
+    for shift in tl.static_range(24, -1, -8):
+        hist = tl.zeros((256,), tl.int32)
+        mask_hi = tl.full((), (0xFFFFFFFF << (shift + 8)) & 0xFFFFFFFF if shift < 24 else 0, tl.uint32)
         for start in range(0, visible, BLOCK):
             indices = start + offsets
             scores = tl.load(row_scores + start, indices < visible, 0)
             keys = float_radix_keys(scores)
-            above += tl.sum(((indices < visible) & (keys >= trial)).to(tl.int32), 0)
-        prefix = tl.where(above >= TOPK, trial, prefix)
-    strict = tl.full((), 0, tl.int32)
-    for start in range(0, visible, BLOCK):
-        indices = start + offsets
-        scores = tl.load(row_scores + start, indices < visible, 0)
-        strict += tl.sum(((indices < visible) & (float_radix_keys(scores) > prefix)).to(tl.int32), 0)
-    need -= strict
+            in_bucket = (indices < visible) & ((keys & mask_hi) == prefix)
+            digit = ((keys >> shift) & 0xFF).to(tl.int32)
+            hist += tl.histogram(digit, 256, mask=in_bucket)
+        total = tl.sum(hist, 0)
+        inclusive_ge = total - tl.cumsum(hist) + hist
+        d_thresh = tl.sum((inclusive_ge >= need).to(tl.int32), 0) - 1
+        strict_above = tl.sum(tl.where(bins > d_thresh, hist, 0), 0)
+        need -= strict_above
+        prefix |= d_thresh.to(tl.uint32) << shift
     # need is the number of equal boundary scores to retain. Prefix scans break
     # those ties toward lower IDs, and write selected IDs in sequence order.
     written = tl.full((), 0, tl.int32)
@@ -379,6 +396,16 @@ def compact_mxfp8_layout(
         and (query_positions is None or query_positions.stride(0) == 1)
         and query.data_ptr() % 16 == 0
         and key_cache.data_ptr() % 16 == 0
+    )
+
+
+def _is_16b_aligned_fp16(tensor: torch.Tensor) -> bool:
+    """Whether every row of a unit-last-stride 16-bit tensor starts on a 16-byte boundary."""
+    return (
+        tensor.stride(-1) == 1
+        and tensor.element_size() == 2
+        and tensor.data_ptr() % 16 == 0
+        and all(s % 8 == 0 for s in tensor.stride()[:-1])
     )
 
 
@@ -602,6 +629,8 @@ def launch(
                 # A slab holds at most 32 MiB: where tile count exceeds grid Y, its row count fits.
                 large_pool = tiles_per_row > 65535
                 grid = (tiles_per_row, rows) if large_pool else (rows, tiles_per_row)
+                q_unit_d = query.stride(-1) == 1
+                k_unit_d = key_cache.stride(-1) == 1
                 launch_addressed(
                     paged_score_kernel[grid],
                     query,
@@ -632,8 +661,10 @@ def launch(
                     bn,
                     max(16, triton.next_power_of_2(heads)),
                     max(16, triton.next_power_of_2(dim)),
-                    query.stride(-1) == 1,
-                    key_cache.stride(-1) == 1,
+                    q_unit_d,
+                    k_unit_d,
+                    _is_16b_aligned_fp16(query),
+                    _is_16b_aligned_fp16(key_cache),
                     # The slab's absolute row is not a storage offset on broadcast inputs.
                     int64_offsets=tokens >= 2**31,
                     num_warps=4,
@@ -663,6 +694,6 @@ def launch(
                     query_positions is not None,
                     block,
                     CAUSAL=causal,
-                    num_warps=4,
+                    num_warps=8 if block >= 1024 else 4,
                 )
     return output
