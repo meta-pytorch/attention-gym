@@ -49,11 +49,11 @@ from ._triton_common import finish_attention, natural_lse, selection_budget, win
 SHORT_QUERIES = 4
 # Sparse tile rows visit every entry before their position under a bitmap mask, while per-row
 # programs read only their topk * index_block_size selected entries. On GB300 QSA prefill
-# (512 x 4 selected entries), limits of 2048-8192 positions measured best at 8192 for 2 x 4096
-# prompts and within 2% of the best (6144) for an 8192-token prompt (PR #979).
-_TILE_POSITION_FACTOR = 4
+# (512 x 4 selected entries), factor 3 (6144 positions) matches full 2 x 4096 prompts, beats
+# factor 4 by 2% on 8192-token prompts, and avoids a 1.35x slowdown on 8192-context chunks.
+_TILE_POSITION_FACTOR = 3
 # Each tile row's bitmap covers the blocks below the tile limit; 8192 blocks bound the
-# workspace at 1 KiB per row (QSA's 512-block budget needs 2048). Each row's start is one more
+# workspace at 1 KiB per row (QSA's 512-block budget needs 1536). Each row's start is one more
 # int32 word in front of its bitmap.
 _MAX_BITMAP_BLOCKS = 8192
 _BITMAP_BLOCK_K = 128

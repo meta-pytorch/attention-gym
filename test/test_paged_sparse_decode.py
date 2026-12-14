@@ -437,7 +437,7 @@ def test_query_tiles_sparse_rows_skip_unmapped_pages(triton_compiles, monkeypatc
             kv_heads=1,
             head_dim=32,
             page_size=8,
-            topk=272,
+            topk=352,
             index_block_size=3,
         )
         # One block stays in bitmap word 31. The newest complete block crosses into word 32,
@@ -921,3 +921,56 @@ def test_fused_rejects_unsupported_head_dims():
     inputs = make_paged_sparse_decode_inputs([100], [1], heads=2, kv_heads=1, head_dim=96)
     with pytest.raises(ValueError, match="power of two"):
         paged_sparse_decode(**inputs)
+
+
+@requires_cuda
+@pytest.mark.parametrize("window_size", [0, 32])
+@pytest.mark.parametrize("batch", [1, 8])
+@pytest.mark.parametrize("alias_mode", ["same_tensor", "view", "unaliased_window"])
+def test_mla_shared_kv_matches_reference(batch, window_size, alias_mode):
+    """Aliased latent MLA caches match the reference at D=512, without mis-aliasing separate windows."""
+    if alias_mode == "unaliased_window" and window_size == 0:
+        pytest.skip("separate window aliasing only applies when window_size > 0")
+    inputs = make_paged_sparse_decode_inputs(
+        [256] * batch,
+        [1] * batch,
+        heads=16,
+        kv_heads=1,
+        head_dim=512,
+        head_dim_v=512,
+        page_size=64,
+        topk=64,
+        index_block_size=1,
+        window_size=window_size,
+        compress_ratio=4 if alias_mode == "unaliased_window" else 1,
+    )
+    kv = inputs["kv"]
+    value_cache = kv.key_cache if alias_mode != "view" else kv.key_cache[..., :512]
+    inputs["kv"] = PagedKV(kv.key_cache, value_cache, kv.block_table)
+    _assert_matches_reference(inputs)
+
+
+@requires_cuda
+def test_shared_kv_specialization_and_view_reuse(triton_compiles):
+    """Same-tensor and view aliases share one SHARED_KV compile; unaliased caches compile separately."""
+    inputs = make_paged_sparse_decode_inputs(
+        [256] * 8,
+        [1] * 8,
+        heads=16,
+        kv_heads=1,
+        head_dim=512,
+        head_dim_v=512,
+        page_size=64,
+        topk=64,
+        index_block_size=1,
+        window_size=0,
+    )
+    kv = inputs["kv"]
+    same_kv = {**inputs, "kv": PagedKV(kv.key_cache, kv.key_cache, kv.block_table)}
+    view_kv = {**inputs, "kv": PagedKV(kv.key_cache, kv.key_cache[..., :512], kv.block_table)}
+    out_same = paged_sparse_decode(**same_kv)
+    out_view = paged_sparse_decode(**view_kv)
+    assert torch.equal(out_same, out_view)
+    assert triton_compiles["_paged_sparse_decode_kernel"] == 1
+    paged_sparse_decode(**inputs)
+    assert triton_compiles["_paged_sparse_decode_kernel"] == 2
