@@ -99,6 +99,45 @@ def test_local_nan_cannot_cross_document_boundary(rope_dim, component):
         assert_numerics(got[:, :, 2:], ref[:, :, 2:], f"unaffected document {name} gradient")
 
 
+@pytest.mark.parametrize("rope_dim", [0, 64], ids=["bare", "paired"])
+@pytest.mark.parametrize("poison_target", ["doc0-q", "doc1-q", "doc1-do", "tail-q", "tail-do"])
+def test_local_query_and_grad_nan_cannot_cross_document_or_tail(rope_dim, poison_target):
+    """NaNs in another document's or padded tail's query/dO must not poison a clean document."""
+    skip_unsupported("triton")
+    seq_len = 64
+    is_tail = poison_target.startswith("tail-")
+    offsets = torch.tensor([0, 32] if is_tail else [0, 32, 64], device="cuda", dtype=torch.int32)
+    inputs = make_inputs(heads=16, latent_dim=128, rope_dim=rope_dim, seq_len=seq_len, topk=0, with_docs=False)
+    inputs = replace(inputs, cu_seqlens=offsets, cu_seqlens_k=offsets.clone())
+    ref_inputs = as_fp64(inputs)
+    poison_slice = slice(0, 32) if poison_target.startswith("doc0-") else slice(32, 64)
+    clean_slice = slice(32, 64) if poison_target.startswith("doc0-") else slice(0, 32)
+    if poison_target.endswith("-q"):
+        with torch.no_grad():
+            latent(inputs.query)[:, :, poison_slice].fill_(torch.nan)
+            latent(ref_inputs.query)[:, :, poison_slice].fill_(torch.nan)
+            if rope_dim:
+                inputs.query.rope[:, :, poison_slice].fill_(torch.nan)
+                ref_inputs.query.rope[:, :, poison_slice].fill_(torch.nan)
+    kwargs = {"sliding_window_size": 16, "scale": 0.0625}
+    expected = gather_attn(**ref_inputs.kwargs(), **kwargs, impl="reference")
+    actual = gather_attn(**inputs.kwargs(), **kwargs, kernel_options={"backend": "triton"})
+    grad_out = torch.randn_like(actual)
+    if poison_target.endswith("-do"):
+        grad_out[:, :, poison_slice] = torch.nan
+    else:
+        grad_out[:, :, poison_slice] = 0.0
+    actual_grads = torch.autograd.grad(actual, tensor_leaves((inputs.query, inputs.local_kv)), grad_out)
+    expected_grads = torch.autograd.grad(
+        expected, tensor_leaves((ref_inputs.query, ref_inputs.local_kv)), grad_out.double()
+    )
+    names = ("query latent", "query rope", "local latent", "local rope") if rope_dim else ("query", "local")
+    for name, got, ref in zip(names, actual_grads, expected_grads, strict=True):
+        assert_numerics(got[:, :, clean_slice], ref[:, :, clean_slice], f"clean document {name} gradient")
+        if is_tail and name.startswith("local"):
+            torch.testing.assert_close(got[:, :, 32:], torch.zeros_like(got[:, :, 32:]), atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("rope_dim", [0, 64], ids=["sequence-major", "paired-prefix-view"])
 def test_cute_preserves_aligned_query_storage(monkeypatch, rope_dim):
     skip_unsupported("cute")

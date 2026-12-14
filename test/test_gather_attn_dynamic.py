@@ -221,14 +221,28 @@ def test_sequence_lengths_reuse_triton_kernels(
         torch.use_deterministic_algorithms(previous)
     # Lse row strides are tuple elements, which Triton always specializes, so attention kernels
     # keep one binary per T % 16 class; the reverse-map kernel takes no T-sized strides, and the
-    # atomic dK/dV takes them as unspecialized scalars.
+    # atomic dK/dV takes them as unspecialized scalars. Shared-atomic never builds a reverse map,
+    # and deterministic shared-KV on SM90+ with 148+ KiB SMEM uses tiled key-major inversion.
+    from attn_gym._backends.arch import get_device_properties
+    from attn_gym._backends.triton.utils import can_use_tma
+
+    uses_shared_key_major = (
+        share_kv
+        and deterministic
+        and get_device_properties(torch.device("cuda")).shared_memory_per_block_optin >= 147456
+        and can_use_tma(torch.empty((1, 16, 32, 32), device="cuda", dtype=torch.bfloat16))
+    )
+    uses_map = not share_kv or (deterministic and not uses_shared_key_major)
     attention = {name: count for name, count in multi_document.items() if name.startswith("_gather_attn")}
-    assert multi_document["_index_query_map_keys"] == 1
+    assert multi_document["_index_query_map_keys"] == (1 if uses_map else 0)
     assert attention.pop("_gather_attn_bwd_dsparse_kv_shared_atomic", 1) == 1
     assert attention and set(attention.values()) == {2}, multi_document
     # One document adds at most its ``== 1`` binary per kernel, which the key kernel keeps.
     single_document = attention_compiles() - multi_document
-    assert single_document["_index_query_map_keys"] == 1
+    assert single_document["_index_query_map_keys"] == (1 if uses_map else 0)
+    if uses_shared_key_major:
+        # Key-major dK/dV does not specialize on document count, so single_document adds 0 for it.
+        single_document.pop("_gather_attn_bwd_dsparse_kv_grouped", None)
     assert set(single_document.values()) == {1}, single_document
 
 

@@ -196,6 +196,19 @@ def _gather_attn_fwd(
 
 
 @triton.jit
+def _online_softmax_update_log2(accumulator, running_max, running_sum, logits_log2, values):
+    """Merge one gather-attention tile into FP32 base-2 online-softmax state."""
+    tile_max = tl.max(logits_log2, axis=1)
+    new_max = tl.maximum(running_max, tile_max)
+    safe_max = tl.where(new_max == -float("inf"), 0.0, new_max)
+    alpha = tl.math.exp2(running_max - safe_max)
+    probabilities = tl.math.exp2(logits_log2 - safe_max[:, None])
+    accumulator = tl.dot(probabilities.to(values.dtype), values, acc=accumulator * alpha[:, None])
+    running_sum = running_sum * alpha + tl.sum(probabilities, axis=1)
+    return accumulator, new_max, running_sum
+
+
+@triton.jit
 def _resolved_sparse_tile(
     query,
     sparse_kv_ptr,
@@ -214,7 +227,7 @@ def _resolved_sparse_tile(
     SPARSE_KV_STRIDES,
     SPARSE_V_STRIDES,
     V_IS_K: tl.constexpr,
-    SCALE: tl.constexpr,
+    SCALE_LOG2: tl.constexpr,
     MASKED: tl.constexpr,
 ):
     """Merge one tile of compacted selections; only the last, partial tile is MASKED."""
@@ -238,12 +251,12 @@ def _resolved_sparse_tile(
             mask=selected_mask,
             other=0.0,
         )
-    logits = tl.dot(query, tl.trans(sparse_values), input_precision="tf32x3") * SCALE
+    logits = tl.dot(query, tl.trans(sparse_values)) * SCALE_LOG2
     if MASKED:
         logits = tl.where(head_mask[:, None] & selected_valid[None, :], logits, -float("inf"))
     else:
         logits = tl.where(head_mask[:, None], logits, -float("inf"))
-    return online_softmax_update(accumulator, running_max, running_sum, logits, sparse_v)
+    return _online_softmax_update_log2(accumulator, running_max, running_sum, logits, sparse_v)
 
 
 @triton.jit(do_not_specialize_on_alignment=["num_documents", "SPARSE_SEQ_LEN"])
@@ -362,8 +375,11 @@ def _gather_attn_fwd_shared(
             mask=head_mask[:, None],
             other=0.0,
         )
+    # Base-2 online softmax: running_max and logits carry a factor of log2(e).
+    LOG2E: tl.constexpr = 1.4426950408889634
+    SCALE_LOG2: tl.constexpr = SCALE * LOG2E
     sink = tl.load(attention_sink_ptr + offsets_h, mask=head_mask, other=0.0).to(tl.float32)
-    running_max = sink
+    running_max = sink * LOG2E
     running_sum = tl.full((BLOCK_H,), 1.0, tl.float32)
     accumulator = tl.zeros((BLOCK_H, BLOCK_D), tl.float32)
 
@@ -398,7 +414,7 @@ def _gather_attn_fwd_shared(
                 SPARSE_KV_STRIDES,
                 SPARSE_V_STRIDES,
                 V_IS_K,
-                SCALE,
+                SCALE_LOG2,
                 False,
             )
         if full_end < selected_count:
@@ -420,7 +436,7 @@ def _gather_attn_fwd_shared(
                 SPARSE_KV_STRIDES,
                 SPARSE_V_STRIDES,
                 V_IS_K,
-                SCALE,
+                SCALE_LOG2,
                 True,
             )
     elif TOPK:
@@ -447,7 +463,7 @@ def _gather_attn_fwd_shared(
                 mask=selected_valid[:, None] & dimension_mask[None, :],
                 other=0.0,
             )
-            logits = tl.dot(query, tl.trans(sparse_values), input_precision="tf32x3")
+            logits = tl.dot(query, tl.trans(sparse_values))
             if ROPE_DIM:
                 sparse_rope = tl.load(
                     sparse_rope_ptr
@@ -458,10 +474,10 @@ def _gather_attn_fwd_shared(
                     mask=selected_valid[:, None],
                     other=0.0,
                 )
-                logits = tl.dot(query_rope, tl.trans(sparse_rope), acc=logits, input_precision="tf32x3")
-            logits *= SCALE
+                logits = tl.dot(query_rope, tl.trans(sparse_rope), acc=logits)
+            logits *= SCALE_LOG2
             logits = tl.where(head_mask[:, None] & selected_valid[None, :], logits, -float("inf"))
-            accumulator, running_max, running_sum = online_softmax_update(
+            accumulator, running_max, running_sum = _online_softmax_update_log2(
                 accumulator, running_max, running_sum, logits, sparse_values
             )
 
@@ -495,7 +511,7 @@ def _gather_attn_fwd_shared(
                     mask=local_mask,
                     other=0.0,
                 )
-            logits = tl.dot(query, tl.trans(local_values), input_precision="tf32x3")
+            logits = tl.dot(query, tl.trans(local_values))
             if ROPE_DIM:
                 local_rope = tl.load(
                     local_rope_ptr
@@ -506,10 +522,10 @@ def _gather_attn_fwd_shared(
                     mask=local_valid[:, None],
                     other=0.0,
                 )
-                logits = tl.dot(query_rope, tl.trans(local_rope), acc=logits, input_precision="tf32x3")
-            logits *= SCALE
+                logits = tl.dot(query_rope, tl.trans(local_rope), acc=logits)
+            logits *= SCALE_LOG2
             logits = tl.where(head_mask[:, None] & local_valid[None, :], logits, -float("inf"))
-            accumulator, running_max, running_sum = online_softmax_update(
+            accumulator, running_max, running_sum = _online_softmax_update_log2(
                 accumulator, running_max, running_sum, logits, local_v
             )
 
@@ -524,7 +540,7 @@ def _gather_attn_fwd_shared(
     )
     tl.store(
         lse_ptr + ptr_offset((batch, offsets_h, sequence), LSE_STRIDES),
-        running_max + tl.log(running_sum),
+        (running_max + tl.math.log2(running_sum)) / LOG2E,
         mask=head_mask,
     )
 
@@ -795,29 +811,38 @@ def _gather_attn_fwd_tma(
 def prune_shared_forward_configs(configs, args):
     """Limit local tiles to those that fit the device's shared memory.
 
-    D <= 128 with a 64-key device tile tunes 64-, 128-, and 256-key local tiles; every other
-    case uses only the device's key tile.
+    D <= 128 with a 64-key device tile and an active window tunes 64-, 128-, and 256-key
+    local tiles; every other case uses only the device's key tile (avoiding dead BLOCK_N
+    variants when WINDOW == 0). Also tune SPARSE_STAGES (2, 3) when TOPK > 0.
     """
     _, key_rows = shared_forward_tiles(args["query_ptr"], args["ROPE_DIM"])
-    if key_rows == 64 and args["D"] <= 128:
-        return [config for config in configs if config.kwargs["BLOCK_N"] >= 64]
-    return [config for config in configs if config.kwargs["BLOCK_N"] == key_rows]
+    if args["WINDOW"] and key_rows == 64 and args["D"] <= 128:
+        allowed_n = {64, 128, 256}
+    else:
+        allowed_n = {key_rows}
+    allowed_stages = {2, 3} if args["TOPK"] and key_rows >= 32 else {2}
+    return [
+        config
+        for config in configs
+        if config.kwargs["BLOCK_N"] in allowed_n and config.kwargs["SPARSE_STAGES"] in allowed_stages
+    ]
 
 
 _shared_forward_arguments_key = tuning_key("query_ptr", "H", "D", "ROPE_DIM", "TOPK", "WINDOW", "HAS_CU_SEQLENS")
 
 
 def shared_forward_key(args):
-    """Include the device's key tile because it determines pruning."""
-    _, key_rows = shared_forward_tiles(args["query_ptr"], args["ROPE_DIM"])
-    return (*_shared_forward_arguments_key(args), key_rows)
+    """Include the device's forward tiles because they determine pruning and compiled shapes."""
+    block_h, key_rows = shared_forward_tiles(args["query_ptr"], args["ROPE_DIM"])
+    return (*_shared_forward_arguments_key(args), block_h, key_rows)
 
 
 _FWD_SHARED = TritonTuner(
     _gather_attn_fwd_shared,
     [
-        triton.Config({"BLOCK_N": block_n}, num_warps=num_warps, num_stages=1)
+        triton.Config({"BLOCK_N": block_n, "SPARSE_STAGES": stages}, num_warps=num_warps, num_stages=1)
         for block_n in (64, 128, 256, 32, 16)
+        for stages in (2, 3)
         for num_warps in (4, 8)
     ],
     key=shared_forward_key,
@@ -832,7 +857,7 @@ _FWD_TMA = TritonTuner(
 
 ROPE_REQUIREMENTS = (
     "Triton gather_attn supports key-only RoPE tensors only on the shared-KV schedule: "
-    "Ampere or newer, BF16, shared KV, 1-128 heads, latent width <= 128 or 512, RoPE width "
+    "Ampere or newer, BF16, shared KV, 1-128 heads, latent width <= 256 or 512, RoPE width "
     "16, 32, 64, or 128, with sparse RoPE (and local RoPE under a window) broadcast across heads."
 )
 
@@ -1167,7 +1192,6 @@ def _launch_forward(
             BLOCK_H=block_h,
             BLOCK_K=block_k,
             BLOCK_D=block_d,
-            SPARSE_STAGES=2,
             RESOLVED_INDICES=False,
             autotune=autotune,
         )

@@ -22,6 +22,8 @@ from attn_gym.testing.triton_budget import (
     emulate_device_dispatch,
 )
 
+SM80_CAPABILITY = (8, 0)
+SM80_MAX_SHARED_MEMORY = 166912
 SM86_CAPABILITY = (8, 6)
 SM86_MAX_SHARED_MEMORY = 101376
 # Consumer Blackwell has SM86's per-block limit, not datacenter Blackwell's.
@@ -92,11 +94,11 @@ def over_shared_memory(launches: list[Launch], limit: int) -> dict[str, int]:
 
 # (heads, head_dim, window, topk, forward kernel): torchtitan's DeepSeek-V4 debug model (CSA/HCA
 # top-k and SWA with an empty top-k), a pipelined local window, the flash model's D=512, and
-# smaller heads. BF16 with 16+ heads takes the shared-KV schedule unless D=256; fewer heads
-# keep the per-head kernels.
+# smaller heads. BF16 with 16+ heads and D <= 256 or D == 512 takes the shared-KV schedule;
+# fewer heads keep the per-head kernels.
 BUDGET_CASES = [
-    (16, 256, 16, 16, "_gather_attn_fwd"),
-    (16, 256, 16, 0, "_gather_attn_fwd"),
+    (16, 256, 16, 16, "_gather_attn_fwd_shared"),
+    (16, 256, 16, 0, "_gather_attn_fwd_shared"),
     (8, 256, 128, 16, "_gather_attn_fwd"),
     (32, 512, 128, 16, "_gather_attn_fwd_shared"),
     (16, 128, 128, 64, "_gather_attn_fwd_shared"),
@@ -137,8 +139,8 @@ def test_launches_after_compile_only_build_real_kernels():
 
 @pytest.mark.parametrize(
     "heads,latent_dim,rope_dim",
-    [(96, 512, 0), (96, 512, 64), (96, 512, 128), (128, 128, 128)],
-    ids=["mla-bare", "mla-paired", "mla-wide-rope", "widest-head-tile"],
+    [(96, 512, 0), (96, 512, 64), (96, 512, 128), (64, 256, 128), (128, 128, 128)],
+    ids=["mla-bare", "mla-paired", "mla-wide-rope", "d256-wide-rope", "widest-head-tile"],
 )
 @pytest.mark.parametrize("capability", [SM86_CAPABILITY, SM120_CAPABILITY], ids=["sm86", "sm120"])
 def test_shared_kv_launches_fit_99_kib_shared_memory(capability, heads, latent_dim, rope_dim):
@@ -192,6 +194,38 @@ def test_paired_deterministic_launches_fit_shared_memory(
     assert "_gather_attn_bwd_dsparse_kv" in kernels
     assert "_gather_attn_bwd_dsparse_kv_shared_atomic" not in kernels
     assert not over_shared_memory(launches, budget)
+
+
+@pytest.mark.parametrize(
+    "capability,budget",
+    [
+        (SM80_CAPABILITY, SM80_MAX_SHARED_MEMORY),
+        (SM90_CAPABILITY, SM90_MAX_SHARED_MEMORY),
+        (SM100_CAPABILITY, SM100_MAX_SHARED_MEMORY),
+    ],
+    ids=["sm80", "sm90", "sm100"],
+)
+@pytest.mark.parametrize("latent_dim", [128, 256, 512], ids=["d128", "d256", "d512"])
+@pytest.mark.parametrize("deterministic", [False, True], ids=["default", "deterministic"])
+def test_wide_mla_shared_kernels_fit_datacenter_budget(capability, budget, latent_dim, deterministic, request):
+    """Wide RoPE=128 shared-KV atomic, local, and deterministic key-major kernels fit SM80/SM90/SM100."""
+    skip_unsupported("triton")
+    if deterministic:
+        request.getfixturevalue("deterministic_algorithms")
+    heads = 96 if latent_dim == 512 else 64
+    inputs = make_mla_inputs(heads=heads, latent_dim=latent_dim, rope_dim=128, seq_len=64, topk=64, with_docs=False)
+    with compile_only_for_target(capability, budget) as launches:
+        output = gather_attn(
+            **inputs.kwargs(),
+            sliding_window_size=32,
+            scale=0.0625,
+            kernel_options={"backend": "triton"},
+        )
+        output.sum().backward()
+    tmem_limit = SM100_TENSOR_MEMORY_COLUMNS if capability == SM100_CAPABILITY else float("inf")
+    assert not over_shared_memory(launches, budget)
+    for launch in launches:
+        assert any(s <= budget and tm <= tmem_limit for s, tm in zip(launch.shared, launch.tmem)), launch.kernel
 
 
 @pytest.mark.parametrize("rope_dim", [0, 64], ids=["bare", "paired"])

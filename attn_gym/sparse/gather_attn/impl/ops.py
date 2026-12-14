@@ -12,8 +12,6 @@ from torch import Tensor
 
 from attn_gym._backends.autotune import should_autotune
 
-from .routing import query_map_offset_dtype, uses_grouped_schedule
-
 torch.library.define(
     "attn_gym::_gather_attn_fwd",
     "(Tensor query, Tensor sparse_kv, Tensor? local_kv, Tensor kv_indices, "
@@ -126,7 +124,6 @@ def _gather_attn_fwd_cuda(
                 local_rope=local_rope,
             )
         else:
-            from .triton.backward import _build_index_query_map
             from .triton.forward import _launch_forward
 
             query, kv_indices, sink, kv_heads, pools = _triton_operands(
@@ -165,16 +162,8 @@ def _gather_attn_fwd_cuda(
                 local_rope=local_rope,
             )
             if needs_backward:
-                # Save the full-width reverse map even if determinism is enabled after forward.
-                # Paired and grouped backward build their own maps when needed.
-                needs_map = query_rope is None and not uses_grouped_schedule(
-                    query.shape[1], kv_heads, sparse_v is not None
-                )
-                state = (
-                    _build_index_query_map(kv_indices, sparse_kv.shape[2], cu_seqlens, cu_seqlens_k)
-                    if needs_map
-                    else (None, None)
-                )
+                # Backward builds reverse maps lazily only on schedules that consume them.
+                state = (None, None)
         return output, lse, list(state) if needs_backward else []
 
 
@@ -343,18 +332,8 @@ def _gather_attn_fwd_fake(
     if needs_backward and (sliding_window_size != 0 or kv_indices.shape[-1] != 0):
         if _empty_rope(query_rope):
             query_rope = None
-        if backend == "triton" and uses_grouped_schedule(heads, sparse_kv.shape[1], sparse_v is not None):
+        if backend == "triton":
             state = [None, None]
-        elif backend == "triton":
-            topk = kv_indices.shape[2]
-            state = (
-                [
-                    kv_indices.new_empty((batch, tokens * topk), dtype=torch.int32),
-                    kv_indices.new_empty((batch, sparse_tokens + 1), dtype=query_map_offset_dtype(tokens, topk)),
-                ]
-                if query_rope is None
-                else [None, None]
-            )
         else:
             width = max((sliding_window_size + kv_indices.shape[2] + 127) // 128 * 128, 128)
             prefix = (batch, tokens) if cu_seqlens is None else (tokens,)

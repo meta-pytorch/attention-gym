@@ -58,7 +58,7 @@ def can_use_shared_kv_schedule(
         )
         and (1 if query_rope is not None else 16) <= heads <= 128
         and head_dim % 16 == 0
-        and (head_dim <= 128 or head_dim == 512)
+        and (head_dim <= 256 or head_dim == 512)
         and rope_ok
         and sliding_window_size <= 2048
         and get_device_properties(query.device).major >= 8
@@ -132,10 +132,15 @@ def shared_forward_tiles(query: torch.Tensor, rope_dim: int) -> tuple[int, int]:
     fits every accepted shape.
     """
     _, heads, _, head_dim = query.shape
-    # A smaller head tile keeps D=512 accumulators within on-chip resources.
+    # A smaller head tile keeps wide-head accumulators within on-chip resources.
+    # D <= 256 fits 64-head tiles in 512 TMEM columns on datacenter GPUs (160+ KiB SMEM);
+    # D = 512 needs <= 32 heads to stay within Blackwell's 512-column TMEM limit.
+    shared_budget = get_device_properties(query.device).shared_memory_per_block_optin
     block_h = max(16, triton.next_power_of_2(heads))
-    if head_dim > 128:
+    if head_dim > 256 or (head_dim > 128 and shared_budget < 163840):
         block_h = min(32, block_h)
+    elif head_dim > 128:
+        block_h = min(64, block_h)
     candidates = [TileConfig(block_h, key_rows, 4, 1, shared_rows=block_h + 2 * key_rows) for key_rows in (64, 32, 16)]
     row_width = max(16, triton.next_power_of_2(head_dim)) + rope_dim
     tile = select_tiles(candidates, row_width, query.element_size(), query.device)
