@@ -31,8 +31,9 @@ from dataclasses import dataclass
 import cutlass
 from cuda.bindings import driver as cuda
 from cutlass import Float32, Int32, Int64, Uint32, cute
+from cutlass._mlir import ir
 from cutlass._mlir.dialects import llvm
-from cutlass.cutlass_dsl import dsl_user_op
+from cutlass.cutlass_dsl import T, dsl_user_op
 
 from attn_gym.warpdrive import (
     Local,
@@ -48,7 +49,7 @@ from .cute_kernel_base import IndexerKernelBase
 
 _NUM_BINS_11 = 2048
 _NUM_BINS_10 = 1024
-_SHRINK_MAX = 2048  # 16 KiB for ordered keys and local KV indices.
+_SHRINK_MAX = 4096  # 32 KiB for ordered keys and local KV indices (avoids overflow on typical rows up to 64k).
 _BITMAP_BITS = _NUM_BINS_11 * 32  # One 8 KiB bitmap window of candidate indices.
 
 
@@ -56,6 +57,30 @@ _BITMAP_BITS = _NUM_BINS_11 * 32  # One 8 KiB bitmap window of candidate indices
 def float_bits(value: Float32, *, loc=None, ip=None) -> Uint32:
     """Reinterpret an FP32 register as unsigned bits without numerical conversion."""
     return Uint32(llvm.bitcast(Uint32.mlir_type, value.ir_value(), loc=loc, ip=ip))
+
+
+@dsl_user_op
+def ptr_to_int64(ptr, *, loc=None, ip=None) -> Int64:
+    """Return raw byte address of a pointer as Int64 for alignment checks."""
+    return Int64(llvm.ptrtoint(T.i64(), ptr.llvm_ptr, loc=loc, ip=ip))
+
+
+@dsl_user_op
+def load_f32x4(ptr, *, loc=None, ip=None) -> tuple[Float32, Float32, Float32, Float32]:
+    """16-byte-aligned vectorized global load of four consecutive FP32 scores."""
+    vec_ty = ir.VectorType.get([4], T.f32(), loc=loc)
+    vec = llvm.load(vec_ty, ptr.llvm_ptr, alignment=16, loc=loc, ip=ip)
+    return tuple(
+        Float32(
+            llvm.extractelement(
+                vec,
+                llvm.mlir_constant(ir.IntegerAttr.get(T.i32(), i), loc=loc, ip=ip),
+                loc=loc,
+                ip=ip,
+            )
+        )
+        for i in range(4)
+    )
 
 
 @cute.jit
@@ -398,6 +423,46 @@ class IndexerTopKKernel(IndexerRadixPrimitives, WarpSpecialized):
                 bitmap[i] = Int32(0)
             cute.arch.barrier()  # Protect warp_sums and the bitmap before the next window.
 
+    @cute.jit
+    def pass1_item(self, value: Float32, histogram):
+        """Bin one candidate's top 11 ordered-float bits into the pass-1 histogram."""
+        key = self.ordered_key(value)
+        bin0 = Int32((key >> 21) & Uint32(0x7FF))
+        cute.arch.atomic_add(histogram.iterator + bin0, Int32(1), sem="relaxed", scope="cta")
+
+    @cute.jit
+    def pass2_item(
+        self,
+        value: Float32,
+        idx: Int32,
+        emit_threshold: Int32,
+        bin0_threshold: Int32,
+        use_bitmap,
+        selected,
+        counters,
+        row_output,
+        histogram,
+        shrink_keys,
+        shrink_indices,
+        low: Uint32,
+        high: Uint32,
+    ):
+        """Process one candidate in pass 2: emit strict winners or stage the boundary bin."""
+        key = self.ordered_key(value)
+        bin0 = Int32((key >> 21) & Uint32(0x7FF))
+        if bin0 > emit_threshold:
+            self.emit(idx, use_bitmap, selected, counters, row_output)
+        elif bin0 == bin0_threshold:
+            low = min(low, key)
+            high = max(high, key)
+            bin1 = Int32((key >> 10) & Uint32(0x7FF))
+            cute.arch.atomic_add(histogram.iterator + bin1, Int32(1), sem="relaxed", scope="cta")
+            slot = cute.arch.atomic_add(counters.iterator + 2, Int32(1), sem="relaxed", scope="cta")
+            if slot < _SHRINK_MAX:
+                shrink_keys[slot] = key
+                shrink_indices[slot] = idx
+        return low, high
+
     @role(warps=0, raw=True)
     @cute.jit
     def select(self, params: SelectionParams, me: Local):
@@ -456,11 +521,25 @@ class IndexerTopKKernel(IndexerRadixPrimitives, WarpSpecialized):
                         selected[i] = Int32(0)
                 cute.arch.barrier()
 
+                # Partition [0, seg_len) into a 0..3 element unaligned prefix, 16-byte-aligned
+                # 4-float vectors, and a 0..3 element suffix for 128-bit global loads.
+                # ``scores`` is compact on its last axis (unit stride), so consecutive elements
+                # are contiguous in memory even after packed ``domain_offset``.
+                misalign = Int32((ptr_to_int64(row.iterator) >> 2) & Int64(3))
+                prefix = cutlass.min((Int32(4) - misalign) & Int32(3), seg_len)
+                vec_count = (seg_len - prefix) >> 2
+                bulk_end = prefix + (vec_count << 2)
+                base_ptr = row.iterator + prefix
+
                 # Pass 1: highest 11-bit histogram over exactly the valid row.
-                for i in range(tidx, seg_len, self.block_threads):
-                    key = self.ordered_key(row[i])
-                    bin0 = Int32((key >> 21) & Uint32(0x7FF))
-                    cute.arch.atomic_add(histogram.iterator + bin0, Int32(1), sem="relaxed", scope="cta")
+                for v in cutlass.range(tidx, vec_count, self.block_threads, unroll=1):
+                    f0, f1, f2, f3 = load_f32x4(base_ptr + (v << 2))
+                    for fv in (f0, f1, f2, f3):
+                        self.pass1_item(fv, histogram)
+                if tidx < prefix:
+                    self.pass1_item(row[tidx], histogram)
+                if bulk_end + tidx < seg_len:
+                    self.pass1_item(row[bulk_end + tidx], histogram)
                 cute.arch.barrier()
                 bin0_threshold, need0, bin0_count = self.find_threshold(
                     histogram,
@@ -480,20 +559,57 @@ class IndexerTopKKernel(IndexerRadixPrimitives, WarpSpecialized):
                 high = Uint32(0)
                 # Pass 2: emit strict winners and stage the boundary bin, tracking its
                 # exact key extrema; equal coarse radix bins alone do not establish a tie.
-                for i in range(tidx, seg_len, self.block_threads):
-                    key = self.ordered_key(row[i])
-                    bin0 = Int32((key >> 21) & Uint32(0x7FF))
-                    if bin0 > emit_threshold:
-                        self.emit(Int32(i), use_bitmap, selected, counters, row_output)
-                    elif bin0 == bin0_threshold:
-                        low = min(low, key)
-                        high = max(high, key)
-                        bin1 = Int32((key >> 10) & Uint32(0x7FF))
-                        cute.arch.atomic_add(histogram.iterator + bin1, Int32(1), sem="relaxed", scope="cta")
-                        slot = cute.arch.atomic_add(counters.iterator + 2, Int32(1), sem="relaxed", scope="cta")
-                        if slot < _SHRINK_MAX:
-                            shrink_keys[slot] = key
-                            shrink_indices[slot] = Int32(i)
+                for v in cutlass.range(tidx, vec_count, self.block_threads, unroll=1):
+                    idx0 = prefix + (v << 2)
+                    f0, f1, f2, f3 = load_f32x4(base_ptr + (v << 2))
+                    for off, fv in ((0, f0), (1, f1), (2, f2), (3, f3)):
+                        low, high = self.pass2_item(
+                            fv,
+                            Int32(idx0 + off),
+                            emit_threshold,
+                            bin0_threshold,
+                            use_bitmap,
+                            selected,
+                            counters,
+                            row_output,
+                            histogram,
+                            shrink_keys,
+                            shrink_indices,
+                            low,
+                            high,
+                        )
+                if tidx < prefix:
+                    low, high = self.pass2_item(
+                        row[tidx],
+                        Int32(tidx),
+                        emit_threshold,
+                        bin0_threshold,
+                        use_bitmap,
+                        selected,
+                        counters,
+                        row_output,
+                        histogram,
+                        shrink_keys,
+                        shrink_indices,
+                        low,
+                        high,
+                    )
+                if bulk_end + tidx < seg_len:
+                    low, high = self.pass2_item(
+                        row[bulk_end + tidx],
+                        Int32(bulk_end + tidx),
+                        emit_threshold,
+                        bin0_threshold,
+                        use_bitmap,
+                        selected,
+                        counters,
+                        row_output,
+                        histogram,
+                        shrink_keys,
+                        shrink_indices,
+                        low,
+                        high,
+                    )
                 if not take_all:
                     low = cute.arch.warp_redux_sync(low, "umin")
                     high = cute.arch.warp_redux_sync(high, "umax")
@@ -732,6 +848,7 @@ class IndexerTopKKernel(IndexerRadixPrimitives, WarpSpecialized):
         ``candidate_bounds`` selects the packed specialization; None selects from each
         query's full or causal candidate prefix.
         """
+        assert cutlass.const_expr(scores.stride[2] == 1)
         packed = "_packed" if cutlass.const_expr(candidate_bounds is not None) else ""
         self.kernel.set_name_prefix(f"{self.get_name()}{packed}")
         bound, config = self.row_launch_config(scores.shape[0] * 2)
