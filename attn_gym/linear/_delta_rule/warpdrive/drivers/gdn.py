@@ -50,9 +50,13 @@ CHAIN_COST_FWD = {
     64: ChainCost(piece=1.125, overhead_tokens=768),
     128: ChainCost(piece=1.25, overhead_tokens=1664),
 }
+# Two long pieces can win where the general D=128 backward fit always predicts a loss.
+# Fit: GB200 (152 SMs), 2026-12-13, BF16 stateless CUDA-graph train steps, 52–76 sequence-heads
+# and 512–16384 tokens per piece. Compare the automatic, two-piece and uncut backward plans with:
+#   python benchmarks/warpdrive_chain_plans.py out.jsonl --family gdn --dim 128 --case 4x8192x16
 CHAIN_COST_BWD = {
     64: ChainCost(piece=0.125, overhead_tokens=576),
-    128: ChainCost(piece=1.0, overhead_tokens=512),
+    128: ChainCost(piece=1.0, overhead_tokens=512, two_piece=(1.85, 800)),
 }
 
 

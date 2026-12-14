@@ -98,14 +98,18 @@ and the sequence's offset in the pack may change. This covers:
 By default, warpdrive uses the packed shape and SM count to choose how to parallelize a scan.
 It may split a long sequence into pieces, compute each piece's state transition, then compose
 those transitions. When sequences times heads leave SMs idle, every sequence is cut into one
-wave of equal-span pieces. KDA also chains larger packs (sequences times heads above half the SM
-count, with at least two SMs per head) whose mean length is at least 3072 tokens. The pack's
-total length divided by `num_sm // heads` sets a target span; only sequences at least two
-targets long are cut, each into equal pieces, so a balanced pack keeps one piece per sequence. GDN leaves those packs uncut. KDA inference forwards may
-instead share a preparation pass across two value tiles
-([Operand precision](#operand-precision)). Both can change rounding. With
-`batch_invariant` the forward and backward each scan the sequence without
-pieces, KDA skips shared prep, and staged summaries stay uncut. The forward may still split the
+wave of equal-span pieces. When two pieces fit but three do not, GDN's D=128 backward chains
+long pieces and its forward stays uncut. Like longer chains, this changes rounding and requires
+every transition actually composed to be representable: an overflowing transition can produce
+nonfinite gradients even when the uncut scan stays finite.
+
+KDA also chains larger packs (sequences times heads above half the SM count, with at least two
+SMs per head) whose mean length is at least 3072 tokens. Total tokens divided by `num_sm // heads`
+sets a target span; only sequences at least two targets long are cut, each into equal pieces,
+so a balanced pack keeps one piece per sequence. GDN leaves those packs uncut. KDA inference
+forwards may instead share a preparation pass across two value tiles, which can also change rounding
+([Operand precision](#operand-precision)). With `batch_invariant` the forward and backward each
+scan the sequence without pieces, KDA skips shared prep, and staged summaries stay uncut. The forward may still split the
 value dimension: the two tiles update independent state rows, so their width does not change
 rounding. A staged backward inherits the forward's setting even if backward omits the flag or
 passes `False`. Passing `True` after an unpinned forward raises.

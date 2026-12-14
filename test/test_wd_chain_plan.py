@@ -43,6 +43,9 @@ def chain(built, num_seqs: int) -> int | str:
         pytest.param((4096,) * 2, 16, {"gdn": 4, "kda": 4}, id="2x4096-h16"),
         # Two pieces of 1024 tokens on a full grid cost more than they save.
         pytest.param((2048,) * 4, 16, {"gdn": 0, "kda": 0}, id="4x2048-h16"),
+        pytest.param((8192,) * 4, 16, {"gdn": 2, "kda": 0}, id="4x8192-h16"),
+        pytest.param((8192,) * 4, 19, {"gdn": 0, "kda": 0}, id="4x8192-h19"),
+        pytest.param((16384,) * 4, 19, {"gdn": 2, "kda": 0}, id="4x16384-h19"),
         # The exact chain needs at least two pieces; 128 tiles leave no room for them.
         pytest.param((8192,) * 2, 64, {"gdn": 0, "kda": "length-aware"}, id="2x8192-h64"),
     ],

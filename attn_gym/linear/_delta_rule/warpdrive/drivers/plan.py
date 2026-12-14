@@ -56,7 +56,7 @@ DV_SPLIT_TILES = 2
 # single sequences 1x{512..16384} at H in {2..48} and 2-8 sequence packs up to 64 tiles, at D=64
 # (GDN) 1x{512..16384} at H in {2..64} and 2-8 sequence packs up to 128 tiles. At the geometry's
 # piece count the chosen plan was never more than 2% slower than the faster of the two at D=128,
-# and at D=64 never slower.
+# and at D=64 never slower. GDN's D=128 backward fits two pieces separately (see its driver).
 CHAIN_FILL_COST = 1.5
 
 # NOTE [Length-aware chain plan]
@@ -77,6 +77,7 @@ class ChainCost(NamedTuple):
 
     piece: float  # unchained tokens per chain token on an idle grid
     overhead_tokens: int
+    two_piece: tuple[float, int] | None = None  # (full-wave fill charge, fixed tokens)
 
 
 # NOTE [Summary split cost]
@@ -184,6 +185,9 @@ def _chain_pieces(
         return 0
     fill = min(1.0, num_seqs * pieces * heads_out / num_sm)
     tokens_per_piece = tokens / (num_seqs * pieces)
+    if pieces == 2 and cost.two_piece is not None:
+        fill_charge, fixed_tokens = cost.two_piece
+        return 2 if tokens_per_piece * (2 - fill_charge * fill) >= fixed_tokens else 0
     saved = tokens_per_piece * (pieces - cost.piece - CHAIN_FILL_COST * fill)
     return pieces if saved >= cost.overhead_tokens else 0
 
