@@ -194,25 +194,24 @@ def _gather_attn_bwd_cuda(
 ) -> tuple[Tensor | None, ...]:
     with torch.cuda.device(query.device):
         if sliding_window_size == 0 and kv_indices.shape[-1] == 0:
-            return tuple(
-                None if tensor is None else tensor.new_zeros(tensor.shape)
-                for tensor in (
-                    query,
-                    sparse_kv,
-                    local_kv,
-                    query_rope,
-                    sparse_rope,
-                    local_rope,
-                    attention_sink,
-                    sparse_v,
-                    local_v,
-                )
+            return (
+                _output_buffer(query, backend).zero_(),
+                sparse_kv.new_zeros(sparse_kv.shape),
+                None if local_kv is None else local_kv.new_zeros(local_kv.shape),
+                None if query_rope is None else _output_buffer(query_rope, backend).zero_(),
+                None if sparse_rope is None else sparse_rope.new_zeros(sparse_rope.shape),
+                None if local_rope is None else local_rope.new_zeros(local_rope.shape),
+                None if attention_sink is None else attention_sink.new_zeros(attention_sink.shape),
+                None if sparse_v is None else sparse_v.new_zeros(sparse_v.shape),
+                None if local_v is None else local_v.new_zeros(local_v.shape),
             )
         empty_rope_grads = None
         if _empty_rope(query_rope):
             # Kernels see bare operands; autograd still needs gradients in the input shapes.
-            empty_rope_grads = tuple(
-                None if rope is None else rope.new_empty(rope.shape) for rope in (query_rope, sparse_rope, local_rope)
+            empty_rope_grads = (
+                _output_buffer(query_rope, backend),
+                None if sparse_rope is None else sparse_rope.new_empty(sparse_rope.shape),
+                None if local_rope is None else local_rope.new_empty(local_rope.shape),
             )
             query_rope = sparse_rope = local_rope = None
         # Autograd passes the forward's concrete choice, even if determinism changes.
@@ -408,10 +407,10 @@ def _gather_attn_bwd_fake(
     autotune: bool,
 ) -> tuple[Tensor | None, ...]:
     return (
-        query.new_empty(query.shape),
+        _output_buffer(query, backend),
         sparse_kv.new_empty(sparse_kv.shape),
         None if local_kv is None else local_kv.new_empty(local_kv.shape),
-        None if query_rope is None else query_rope.new_empty(query_rope.shape),
+        None if query_rope is None else _output_buffer(query_rope, backend),
         None if sparse_rope is None else sparse_rope.new_empty(sparse_rope.shape),
         None if local_rope is None else local_rope.new_empty(local_rope.shape),
         None if attention_sink is None else attention_sink.new_empty(attention_sink.shape),

@@ -37,6 +37,7 @@ def _pack_kv_kernel(
     stride_packed_d,
     D: tl.constexpr,
     PACK: tl.constexpr,
+    BUILD_CU_SEQLENS: tl.constexpr,
     USE_INT64_OFFSETS: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
@@ -66,9 +67,9 @@ def _pack_kv_kernel(
             tl.store(packed_ptr, values, channel < D)
         else:
             values = tl.load(packed_ptr, channel < D, 0)
-            tl.store(unpacked_ptr, values, channel < D)
+            tl.store(unpacked_ptr, values.to(Local.dtype.element_ty), channel < D)
 
-    if PACK:
+    if BUILD_CU_SEQLENS:
         if row <= num_documents:
             query_end = tl.load(CuQ + row)
             sparse_end = tl.load(CuK + row)
@@ -93,9 +94,13 @@ def _launch_pack_kv(
     local_tokens, head_dim = local.shape[2:]
     sparse_tokens = sparse.shape[2]
     num_documents = cu_seqlens.numel() - 1
+    build_cu = extended_cu_seqlens is not None
+    grid_rows = max(local_tokens + sparse_tokens, num_documents + 2) if build_cu else (local_tokens + sparse_tokens)
+    if grid_rows == 0:
+        return
     with torch.cuda.device(local.device):
         launch_addressed(
-            _pack_kv_kernel[(max(local_tokens + sparse_tokens, num_documents + 2),)],
+            _pack_kv_kernel[(grid_rows,)],
             local,
             sparse,
             packed,
@@ -112,27 +117,37 @@ def _launch_pack_kv(
             packed.stride(2),
             head_dim,
             pack,
+            build_cu,
             BLOCK_D=triton.next_power_of_2(head_dim),
             num_warps=4,
         )
 
 
 def launch_pack_kv(
-    local: Tensor, sparse: Tensor, cu_seqlens: Tensor, cu_seqlens_k: Tensor
-) -> tuple[Tensor, Tensor, Tensor]:
-    """Pack validated [1, 1, T/S, D] KV and append an always-present tail document.
+    local: Tensor,
+    sparse: Tensor,
+    cu_seqlens: Tensor,
+    cu_seqlens_k: Tensor,
+    *,
+    build_cu_seqlens: bool = True,
+) -> tuple[Tensor, Tensor | None, Tensor | None]:
+    """Pack validated [1, 1, T/S, D] KV and optionally append an isolated tail document.
 
-    Returns [T + S, 1, D] KV, extended query offsets, and combined KV offsets.
-    Input offset tensors are contiguous int32 with matching document counts; their final
-    endpoints may precede capacity. No CUDA endpoint is read on the host.
+    Returns [T + S, 1, D] KV, and when ``build_cu_seqlens`` is True, extended query offsets
+    and combined KV offsets (otherwise ``None``). Input offset tensors are contiguous int32
+    with matching document counts; their final endpoints may precede capacity. No CUDA
+    endpoint is read on the host.
     """
     local_tokens, head_dim = local.shape[2:]
     sparse_tokens = sparse.shape[2]
     if local_tokens + sparse_tokens > torch.iinfo(torch.int32).max:
         raise ValueError("Combined KV capacity must fit in int32 FA4 offsets.")
     packed = local.new_empty((local_tokens + sparse_tokens, 1, head_dim))
-    extended_cu_seqlens = cu_seqlens.new_empty((cu_seqlens.numel() + 1,))
-    combined_cu_seqlens = torch.empty_like(extended_cu_seqlens)
+    if build_cu_seqlens:
+        extended_cu_seqlens = cu_seqlens.new_empty((cu_seqlens.numel() + 1,))
+        combined_cu_seqlens = torch.empty_like(extended_cu_seqlens)
+    else:
+        extended_cu_seqlens = combined_cu_seqlens = None
     _launch_pack_kv(
         local,
         sparse,
@@ -152,9 +167,12 @@ def launch_unpack_kv(
     sparse_shape: tuple[int, ...],
     cu_seqlens: Tensor,
     cu_seqlens_k: Tensor,
+    *,
+    dtype: torch.dtype | None = None,
 ) -> tuple[Tensor, Tensor]:
-    grad_local = grad_packed.new_empty(local_shape)
-    grad_sparse = grad_packed.new_empty(sparse_shape)
+    out_dtype = grad_packed.dtype if dtype is None else dtype
+    grad_local = grad_packed.new_empty(local_shape, dtype=out_dtype)
+    grad_sparse = grad_packed.new_empty(sparse_shape, dtype=out_dtype)
     _launch_pack_kv(
         grad_local,
         grad_sparse,
