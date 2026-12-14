@@ -121,7 +121,18 @@ from .ptx import (
     tmem_st,
 )
 from .ragged import make_ragged_tmas
-from .umma import SWIZZLE_128B, MmaDesc, desc_opaque, instr_desc, mma_ss, mma_ts, smem_desc
+from .umma import (
+    SWIZZLE_128B,
+    MmaDesc,
+    desc_opaque,
+    instr_desc,
+    m64_lanes,
+    mma_ss,
+    mma_tmem_access,
+    mma_tmem_view,
+    mma_ts,
+    smem_desc,
+)
 from .work_item import SummaryRows, chunk_rows
 
 BOX_BYTES = B_T * BOX * 2  # one 64 x 64 16-bit box
@@ -391,12 +402,11 @@ class GdnBpropSummary(WarpSpecialized):
         qk, _, _, _, _ = self._descs()
         qh.access("Q", read=True, by="umma")
         kh.access("K", read=True, by="umma")
-        tmem.access("a", write=True, by="umma")
         q_addr = params.sQ.iterator.toint() + qh.index * self.qk_stage_bytes
         k_addr = params.sK.iterator.toint() + kh.index * self.qk_stage_bytes
         desc_q = desc_opaque(smem_desc(q_addr, 16, 8 * 128, SWIZZLE_128B))
         desc_k = desc_opaque(smem_desc(k_addr, 16, 8 * 128, SWIZZLE_128B))
-        mma_ss(qk, desc_q, desc_k, tmem.ptr("a").toint(), False)
+        mma_ss(qk, desc_q, desc_k, mma_tmem_view(tmem, "a", B_T, read=True, write=True).toint(), False)
 
     @cute.jit
     def _mma_chunk(
@@ -431,9 +441,8 @@ class GdnBpropSummary(WarpSpecialized):
         if have:
             dih = dstate_in.wait()
             th = trip.acquire()  # the dU group read the previous dU
-            tmem.access("dstate_in", read=True, by="umma")
-            tmem.access("dvdk", write=True, by="umma")
-            mma_ts(dv_desc, tmem.ptr("dstate_in").toint(), desc_k, dvdk_col, False)
+            mma_tmem_access(tmem, "dvdk", self.d_v, read=True, write=True)
+            mma_ts(dv_desc, mma_tmem_view(tmem, "dstate_in", self.d_v, read=True).toint(), desc_k, dvdk_col, False)
             th.commit()
             dih.release()
         # ---- D += dO'^T @ Q ----------------------------------------------------------------
@@ -441,11 +450,10 @@ class GdnBpropSummary(WarpSpecialized):
         dsh = dstate.acquire()  # the state group rescaled D
         qh = q.wait()  # QK previewed this stage
         qh.access("Q", read=True, by="umma")
-        tmem.access("do_prime", read=True, by="umma")
-        tmem.access("dstate", read=True, write=True, by="umma")
+        mma_tmem_access(tmem, "dstate", self.d_v, read=True, write=True)
         q_addr = params.sQ.iterator.toint() + qh.index * self.qk_stage_bytes
         desc_qt = desc_opaque(smem_desc(q_addr, B_T * 128, 8 * 128, SWIZZLE_128B))
-        mma_ts(d_desc, tmem.ptr("do_prime").toint(), desc_qt, dstate_col, have)
+        mma_ts(d_desc, mma_tmem_view(tmem, "do_prime", self.d_v, read=True).toint(), desc_qt, dstate_col, have)
         qh.release()
         dph.release()
         # ---- dU (+)= dO^T @ A ----------------------------------------------------------------
@@ -454,7 +462,7 @@ class GdnBpropSummary(WarpSpecialized):
         th = trip.acquire()  # the dU group rescaled dV (or read the previous chunk's dU)
         doh.access("dO", read=True, by="umma")
         ath.access("A", read=True, by="umma")
-        tmem.access("dvdk", read=True, write=True, by="umma")
+        mma_tmem_access(tmem, "dvdk", self.d_v, read=True, write=True)
         do_addr = params.sdO.iterator.toint() + doh.index * self.do_stage_bytes
         desc_do = desc_opaque(smem_desc(do_addr, B_T * 128, 8 * 128, SWIZZLE_128B))
         a_addr = params.sA.iterator.toint()
@@ -471,18 +479,18 @@ class GdnBpropSummary(WarpSpecialized):
         th = trip.acquire()  # dU is in the du columns
         tih = tinv.wait()
         tih.access("Tinv", read=True, by="umma")
-        tmem.access("du", read=True, by="umma")
-        tmem.access("dy", write=True, by="umma")
         t_addr = params.sTinv.iterator.toint() + tih.index * BOX_BYTES
         desc_t = desc_opaque(smem_desc(t_addr, (B_T // 2) * 128, 8 * 128, SWIZZLE_128B))
-        mma_ts(dy_desc, tmem.ptr("du").toint(), desc_t, tmem.ptr("dy").toint(), False)
+        du_col = mma_tmem_view(tmem, "du", self.d_v, read=True).toint()
+        dy_col = mma_tmem_view(tmem, "dy", self.d_v, read=True, write=True).toint()
+        mma_ts(dy_desc, du_col, desc_t, dy_col, False)
         th.commit()
         tih.release()
         # ---- D += dY'^T @ K ------------------------------------------------------------------
         th = trip.acquire()  # dY' is in the du columns
-        tmem.access("du", read=True, by="umma")
-        tmem.access("dstate", read=True, write=True, by="umma")
-        mma_ts(d_desc, tmem.ptr("du").toint(), desc_kt, dstate_col, True)
+        mma_tmem_access(tmem, "du", self.d_v, read=True)
+        mma_tmem_access(tmem, "dstate", self.d_v, read=True, write=True)
+        mma_ts(d_desc, du_col, desc_kt, dstate_col, True)
         dsh.commit()
         th.commit()
         kh.release()
@@ -564,7 +572,7 @@ class GdnBpropSummary(WarpSpecialized):
                 doh.release()
                 # ---- dO' = dO * cumprod * scale -> the Q term's A operand -----------------
                 dph = do_prime.acquire()
-                tmem.access("do_prime", write=True)
+                tmem.access("do_prime", write=True, lanes=m64_lanes if d_v == 64 else None)
                 for half in cutlass.range_constexpr(dv_halves):
                     pack = []
                     for j in cutlass.range_constexpr(16):
@@ -578,7 +586,7 @@ class GdnBpropSummary(WarpSpecialized):
                     tmem_st("16x128b", ((lane_base + half * 16) << 16) + do_prime_col, pack)
                 dph.commit()
                 # ---- A = QK * decay * scale -> SMEM ---------------------------------------
-                tmem.access("a", read=True)
+                tmem.access("a", read=True, lanes=m64_lanes)
                 a_vec = tmem_ld("16x256b", 8, (lane_base << 16) + a_col)
                 cute.arch.fence_view_async_tmem_load()
                 a_pack = []
@@ -623,6 +631,7 @@ class GdnBpropSummary(WarpSpecialized):
         lane_base = 32 * (me.tmem_row // 32)
         dv_halves = d_v // 64
         n_vals = 32
+        lanes = m64_lanes if d_v == 64 else None
         dvdk_col = tmem.ptr("dvdk").toint()
         du_col = tmem.ptr("du").toint()
         dy_col = tmem.ptr("dy").toint()
@@ -641,7 +650,7 @@ class GdnBpropSummary(WarpSpecialized):
                     decay_scale = [cute.math.exp2(last_cumsumlog - col_cumsumlog[i], fastmath=True) for i in range(16)]
                     decay_vals = [decay_scale[(kv // 4) * 2 + kv % 2] for kv in range(n_vals)]
                     th = trip.wait()
-                    tmem.access("dvdk", read=True, write=True)
+                    tmem.access("dvdk", read=True, write=True, lanes=lanes)
                     dv = [
                         tmem_ld("16x256b", 8, ((lane_base + half * 16) << 16) + dvdk_col) for half in range(dv_halves)
                     ]
@@ -660,8 +669,8 @@ class GdnBpropSummary(WarpSpecialized):
                     th.release()
                 # ---- dU -> 16-bit, the dY GEMM's A operand ----------------------------------
                 th = trip.wait()
-                tmem.access("dvdk", read=True)
-                tmem.access("du", write=True)
+                tmem.access("dvdk", read=True, lanes=lanes)
+                tmem.access("du", write=True, lanes=lanes)
                 for half in cutlass.range_constexpr(dv_halves):
                     acc = tmem_ld("16x256b", 8, ((lane_base + half * 16) << 16) + dvdk_col)
                     cute.arch.fence_view_async_tmem_load()
@@ -673,8 +682,8 @@ class GdnBpropSummary(WarpSpecialized):
                 th.release()
                 # ---- dY' = -cumprod * dY -> 16-bit, the K term's A operand -------------------
                 th = trip.wait()
-                tmem.access("dy", read=True)
-                tmem.access("du", write=True)
+                tmem.access("dy", read=True, lanes=lanes)
+                tmem.access("du", write=True, lanes=lanes)
                 dy = [tmem_ld("16x256b", 8, ((lane_base + half * 16) << 16) + dy_col) for half in range(dv_halves)]
                 cute.arch.fence_view_async_tmem_load()
                 neg_one = Float32(-1.0)
@@ -740,7 +749,7 @@ class GdnBpropSummary(WarpSpecialized):
                     dh = dstate.wait()
                     ih = dstate_in.acquire()
                     gh = gate.wait()
-                    cumprod_top = gh.data[B_T - 1, 1]
+                    cumprod_top = gh.view(read=True)[B_T - 1, 1]
                     tmem.access("dstate", read=True, write=True)
                     tmem.access("dstate_in", write=True)
                     for i in cutlass.range_constexpr(n_ld):
@@ -758,8 +767,8 @@ class GdnBpropSummary(WarpSpecialized):
                     gh.release()
                 # ---- G: TMEM -> GMEM --------------------------------------------------------
                 dh = dstate.wait()
-                tmem.access("dstate", read=True)
                 if write_start == 0:
+                    tmem.access("dstate", read=True)
                     row_addr = (out.iterator + out.layout((piece, head, state_row, 0))).toint()
                     for i in cutlass.range_constexpr(n_ld):
                         vals = tmem_ld("32x32b", 32, dstate_col + i * 32)

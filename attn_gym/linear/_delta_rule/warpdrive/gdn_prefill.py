@@ -600,10 +600,13 @@ class GdnPrefill(WarpSpecialized):
         read of the stage, as MMAs complete in order). Returns ``(cg0, issued + 1)``."""
         # The raw kq wait below fences the GEMM.
         ch = cg0.acquire(skip_fence="after", reason=AFTER_FENCE_COVERED)
-        tmem.access("cg0", write=True, by="umma")
         stage = issued % KQ_STAGES
         cute.arch.mbarrier_wait(self.barrier_ptr("kq") + stage, (issued // KQ_STAGES) % 2)
         tcgen05_after_thread_sync()
+        rows = B_T if self.tinv_source == "gmem" else 2 * B_T
+        for slot in cutlass.range_constexpr(CG0_STAGES):
+            # ch.index selects one of these plan slots at runtime.
+            umma.mma_tmem_access(tmem, "cg0", rows, slot=slot, read=True, write=True)
         self.cg0_gemm(params, stage, cg0_col + ch.index * B_T, member)
         ch.commit()
         return cg0, issued + 1
@@ -1673,13 +1676,12 @@ class GdnPrefillCompute(GdnPrefill):
         # waits for member 1's (the MMA warp issues them in that order).
         tinv_base = params.sTinv.iterator.toint()
         c0 = cg0.wait(skip_fence="after", reason=AFTER_FENCE_COVERED)
-        tmem.access("cg0", read=True)
         t0 = tinv.acquire(skip_fence="before", reason=BEFORE_FENCE_COVERED)
         t0.access(write=True, by="threads")
         t0.access(read=True, by="threads")
         t_addr0 = tinv_base + t0.index * TILE_BYTES
         if pair_half == 0:
-            self.kk_epilogue(c0.index, t_addr0, kk_beta, decay_kk, me, tmem)
+            self.kk_epilogue(cg0_col + c0.index * B_T, t_addr0, kk_beta, decay_kk, me, tmem, 0)
         c_idx1 = c0.index
         t_addr1 = t_addr0
         if cutlass.const_expr(have_m1):
@@ -1690,7 +1692,7 @@ class GdnPrefillCompute(GdnPrefill):
             c_idx1 = c1.index
             t_addr1 = tinv_base + t1.index * TILE_BYTES
             if pair_half == 1:
-                self.kk_epilogue(c1.index, t_addr1, kk_beta, decay_kk, me, tmem)
+                self.kk_epilogue(cg0_col + c1.index * B_T, t_addr1, kk_beta, decay_kk, me, tmem, 1)
         a_acc = c0.index if pair_half == 1 else c_idx1
 
         # ---- pair inverse: warps 0-1 own member 0, warps 2-3 member 1 ------------------
@@ -1735,6 +1737,7 @@ class GdnPrefillCompute(GdnPrefill):
         g0.release()
         if cutlass.const_expr(have_m1):
             g1.release()
+        record_cg0_load(tmem)
         a_lo = tmem_ld("16x256b", 8, cg0_col + a_acc * B_T + lane_lo)
         a_hi = tmem_ld("16x256b", 8, cg0_col + a_acc * B_T + lane_hi)
         c0.release()  # tcgen05.wait::ld first
@@ -1769,13 +1772,14 @@ class GdnPrefillCompute(GdnPrefill):
         return gate, beta, cg0, tinv, a
 
     @cute.jit
-    def kk_epilogue(self, acc_idx, tile_addr, kk_beta, decay_kk, me, tmem):
+    def kk_epilogue(self, col, tile_addr, kk_beta, decay_kk, me, tmem, half: cutlass.Constexpr[int]):
         """This warp's 32 KK rows of one member: TMEM -> scaled 16-bit -> swizzled tile."""
         lane = me.lane
         half_row_base = (me.warp % 2) * 32
         lane_lo = (32 * (me.tmem_row // 32)) << 16
         lane_hi = (32 * (me.tmem_row // 32) + 16) << 16
-        col = tmem.ptr("cg0").toint() + acc_idx * B_T
+        (consumer,) = self.cg0.bound("consumer")
+        record_cg0_load(tmem, warps=consumer[0].warps[2 * half : 2 * half + 2])
         kk_lo = tmem_ld("16x256b", 8, col + lane_lo)
         kk_hi = tmem_ld("16x256b", 8, col + lane_hi)
         cute.arch.fence_view_async_tmem_load()
@@ -1808,6 +1812,12 @@ class GdnPrefillCompute(GdnPrefill):
         for c in cutlass.range_constexpr(B_T // 16):
             off = store_row * B_T + swizzle_xor_128b(store_row, store_col + c * 16)
             stmatrix(tile_addr + off * 2, pack[c * 4 : c * 4 + 4])
+
+
+def record_cg0_load(tmem, *, warps=None, lanes=None):
+    # A handle's dynamic ring index can select either plan slot, including across odd-length items.
+    for slot in range(CG0_STAGES):
+        tmem.access("cg0", slot, read=True, warps=warps, lanes=lanes)
 
 
 class GdnPrefillGmem(GdnPrefill):
@@ -1905,6 +1915,7 @@ class GdnPrefillGmem(GdnPrefill):
         for member in cutlass.range_constexpr(2 if have_m1 else 1):
             decay = decay_tile(params.sGate, g_idx[member], (row_lo, row_lo + 8), lane, mask_zero)
             ch = cg0.wait()
+            record_cg0_load(tmem, lanes=umma.m64_lanes)
             vals = tmem_ld("16x256b", 8, cg0_col + ch.index * B_T + lane_lo)
             ch.release()  # tcgen05.wait::ld first
             ah = a.acquire(skip_fence="both", reason=BOTH_FENCES_COVERED)

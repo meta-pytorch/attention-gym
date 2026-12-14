@@ -601,21 +601,20 @@ BUNDLES = [
 
 # Fence-check entries that stay "unverified" on these kernels, each audited against the code and
 # keyed by its report line (channel, side, effective fences): the fence is the one PTX requires,
-# and the check cannot see why. Accesses go through raw inline PTX (stmatrix, st.shared,
-# tcgen05.ld/st) or raw tmem.ptr/cols column lookups, so no annotation is recorded while the
-# handle is open; TMEM accesses count against every open handle (``fences._seen``), so another
-# channel's TMEM traffic inside a hold looks unmatched. Proxy rule: generic SMEM accesses
+# and the check cannot see why. Some inline PTX has no bound buffer or access annotation;
+# annotated TMEM accesses count against every open handle, so another channel's TMEM traffic
+# inside a hold can lack a counterpart. Proxy rule: generic SMEM accesses
 # followed by async-proxy ones (TMA, tcgen05.mma operands) need fence.proxy.async in each
 # accessing thread before its signal (PTX ISA 9.7.10.28.2, 9.7.18.6.5). TMEM: a tcgen05.st handed
 # on needs tcgen05.wait::st, a tcgen05.ld handed to another warp's writer needs tcgen05.wait::ld
 # (9.7.18.6.2, 9.7.18.6.4.4). Any other unverified entry (another fence at an audited site among
-# them), an unverified requirement the check names by fence kind, any missing fence, or any alias
-# finding fails.
+# them), a raw access inside a checked window, a requirement named by fence kind, any missing
+# fence, or any alias finding fails.
 _GENERIC_TO_UMMA = "generic stmatrix/st.shared writes read by tcgen05.mma need smem_async"
 _GENERIC_TO_TMA = "generic stores read by a TMA store need smem_async"
 _TILES = (
-    "the tinv/a/da/dm tiles share the Inter stage at fixed offsets and bind no buffer (binding "
-    "Inter to all four would alias them); stmatrix writes read by tcgen05.mma need smem_async"
+    "tinv/a use Inter; da/dm share Inter for 16-bit decay or use Inter32 for TF32 decay. The "
+    "channels bind no buffer for these subtiles; generic stores read by tcgen05.mma need smem_async"
 )
 FENCE_UNVERIFIED = {
     ("gdn_bprop", "q release_fence none"): (
@@ -638,30 +637,20 @@ FENCE_UNVERIFIED = {
     ),
     ("gdn_bprop", "dv commit_fence smem_async"): _GENERIC_TO_UMMA + " and by a TMA store",
     ("gdn_bprop_summary", "a_acc release_fence tmem_load"): (
-        "pairwise's tcgen05.ld of a precedes the next QK MMA write (wait::ld); the do_prime "
-        "stores inside the hold are handed on by do_prime's own wait::st"
-    ),
-    ("gdn_bprop_summary", "do_prime commit_fence tmem_store"): (
-        "tcgen05.st read by tcgen05.mma needs wait::st; the MMA side's tmem.ptr is raw"
-    ),
-    ("gdn_bprop_summary", "trip release_fence tmem_load+tmem_store"): (
-        "du loads dvdk/dy before MMA overwrites (wait::ld) and stores du/dvdk the next MMAs "
-        "read (wait::st); the MMA side's tmem.ptr is raw"
+        "pairwise's load of a is covered. Its do_prime stores have no MMA counterpart under "
+        "a_acc: do_prime's own commit orders those stores before the MMA read"
     ),
     ("gdn_bprop_summary", "dstate release_fence tmem_load+tmem_store"): (
-        "state loads dstate before MMA writes (wait::ld) and stores the rescaled dstate the MMA "
-        "reads (wait::st); its dstate_in stores in the same loop are dstate_in's"
+        "state's dstate load/store is covered. Its dstate_in store has no MMA counterpart under "
+        "dstate: dstate_in's own commit hands that operand to the MMA"
     ),
     ("gdn_bprop_summary", "dstate_in commit_fence tmem_store"): (
-        "tcgen05.st read by tcgen05.mma needs wait::st; the dstate accesses in the same loop are "
-        "handed on by dstate's release"
+        "the dstate_in store is covered. The dstate load/store in the same loop has no MMA "
+        "counterpart under dstate_in: dstate's release orders the accumulator reuse"
     ),
     ("gdn_tinv", "tile commit_fence smem_async"): (
         "the tile's generic writes are verified; the unmatched access is the TMEM acc load inside "
         "the hold, ordered by acc's own tmem_load release"
-    ),
-    ("gdn_prefill", "cg0 release_fence tmem_load"): (
-        "compute0's tcgen05.ld (raw tmem.ptr column) precedes the MMA warp's overwrite: wait::ld"
     ),
     ("gdn_prefill", "o commit_fence smem_async"): (
         _GENERIC_TO_TMA + "; sO is allocated ahead of the layer for the SMEM order, so o binds no buffer"
@@ -689,25 +678,22 @@ FENCE_UNVERIFIED = {
         "cg1's tcgen05.ld of qs precedes the MMA's qs writes, with no pipelining st: wait::ld"
     ),
     ("kda_bprop", "decay commit_fence smem_async"): (
-        _GENERIC_TO_UMMA + " (Qdecay/Kdecay); qk_raw's tcgen05.st inside the hold is qk_raw's"
+        "cg0's Q/K operand stores via params pointers are manual: K is proxy-fenced before KDI, "
+        "Q by the decay commit. The epilogue does not consume Scale; cg2 reads qraw/kraw via qk_raw"
     ),
-    ("kda_bprop", "qk_raw commit_fence tmem_store"): ("tcgen05.st read by cg2's tcgen05.ld: wait::st"),
     ("kda_bprop", "qk_raw release_fence tmem_load"): (
-        "cg2's tcgen05.ld precedes cg0's overwrite four chunks later: wait::ld; the state_in and "
-        "dkd loads inside the hold are those channels'"
+        "cg2's Q/K loads before cg0's overwrite are covered. cg2 also loads state_in and "
+        "dq/dkr/dki/dkd (and du for scaled dA); none are written by cg0 under qk_raw"
     ),
-    ("kda_bprop", "state_in commit_fence tmem_store"): (
-        "tcgen05.st read by tcgen05.mma and cg2's tcgen05.ld: wait::st"
-    ),
-    ("kda_bprop", "state_in release_fence tmem_load"): ("cg2's tcgen05.ld before cg0's overwrite: wait::ld"),
     ("kda_bprop", "tinv commit_fence smem_async"): _TILES,
     ("kda_bprop", "a commit_fence smem_async"): _TILES,
     ("kda_bprop", "da commit_fence smem_async"): _TILES,
     ("kda_bprop", "dm commit_fence smem_async"): _TILES,
-    ("kda_bprop", "dqk release_fence tmem_load"): (
-        "cg2's tcgen05.ld of dq/dkr/dki/dkd precede the next MMA writes: wait::ld completes all"
+    ("kda_bprop", "dstate commit_fence smem_async"): (
+        "cg1's generic SMEM Dstate stores are fenced before the MMA descriptor read; cg2 also "
+        "reads Dstate generically. The TMEM dstate/dstate_in accesses in the same cg1 hold have "
+        "no peer under this SMEM channel: they use DSTATE_ACC / DSTATE_IN signals"
     ),
-    ("kda_bprop", "dstate commit_fence smem_async"): (_GENERIC_TO_UMMA + " and by cg2's generic loads"),
     ("kda_bprop", "dq commit_fence smem_async"): _GENERIC_TO_TMA,
     ("kda_bprop", "dk commit_fence none"): (
         "no fence of its own: the same threads' dq commit runs fence.proxy.async after these "
@@ -738,8 +724,8 @@ def _unaudited(module: str, op) -> list[str]:
     report = op._ws_results.fences
     for r in report.results if report else []:
         site = f"{r.channel} {r.key} {'+'.join(r.fences) or 'none'}"
-        named = [u for u in r.unverified if u.startswith(FENCE_KINDS)]  # "tmem_load: ..."
-        if r.status != "covered" and ((module, site) not in FENCE_UNVERIFIED or named):
+        unaudited_reason = any(u.startswith((*FENCE_KINDS, "raw access by ")) for u in r.unverified)
+        if r.status != "covered" and ((module, site) not in FENCE_UNVERIFIED or unaudited_reason):
             out.append(r.describe())
     return out
 
@@ -794,10 +780,51 @@ def test_kernel_ptx_and_reports(requires_blackwell, tmp_path, case):
     assert not flagged, "\n".join(flagged)
 
 
+def test_kda_bprop_summary_tf32_state_term_handoffs(requires_blackwell):
+    """The TF32 solve stages dO between the state and output terms; check their distinct trip handles."""
+    from attn_gym.linear._delta_rule.warpdrive.kda_bprop_summary import KdaBpropSummary, compile_kda_bprop_summary
+    from attn_gym.warpdrive.alias import AccessView
+
+    op = KdaBpropSummary("bf16", 128, 64, True, **TF32, alias_check="strict")
+    compile_kda_bprop_summary.__wrapped__(op)  # inspect the fresh trace, not a cached aggregate verdict
+    view = AccessView(op, op._ws_role_events)
+    widths = {"dstate": 128, "dstate_in": 64, "du": 16, "dy": 16, "du_in": 16}  # instruction footprints
+    columns = {name: range(op.tmem_plan.col(name), op.tmem_plan.col(name) + w) for name, w in widths.items()}
+    for producer, epoch, reads, writes, rows_per_partition in (
+        (False, 0, set(), {"dstate", "dstate_in"}, 32),  # 32x32b seed stores
+        (True, 1, {"dstate_in", "dy"}, {"dy"}, 16),  # state term into dy
+        (False, 1, set(), {"du_in"}, 16),  # stage the TF32 dO input
+        (True, 2, {"du_in", "du"}, {"du"}, 16),  # TF32 dO @ A into du
+        (False, 2, {"dy", "du"}, {"du_in"}, 16),  # combine both terms for the solve
+    ):
+        accesses = [
+            a
+            for a in view.for_fence_side(op.trip, producer)
+            if a.storage[0] == "tmem" and any(h.chan is op.trip and h.order == epoch for h in a.owning_handles)
+        ]
+        for mode, names in (("read", reads), ("write", writes)):
+            actual = {
+                (a.storage[1], a.agent, warp, lane, col)
+                for a in accesses
+                if getattr(a, mode)
+                for warp, lanes, cols in a.parts
+                for lane in lanes
+                for col in cols
+            }
+            # MMA warp 9 issues for all four partitions; CG1 warps 4–7 each issue for their own.
+            expected = {
+                (name, "umma" if producer else "threads", 9 if producer else 4 + part, 32 * part + row, col)
+                for name in names
+                for part in range(4)
+                for row in range(rows_per_partition)
+                for col in columns[name]
+            }
+            assert actual == expected, (producer, epoch, mode)
+
+
 def test_dropped_audited_fence_fails(requires_blackwell, tmp_path):
-    """cg2 loads Q/K from the qk_raw TMEM ring and releases it to cg0's overwrite; without its
-    wait::ld the PTX stays fenced and the entry stays unverified, but with no fence: the
-    allowlist must reject it."""
+    """Dropping the wait::ld must identify cg2's Q/K loads before cg0's next write, even
+    though the release is already unverified for unrelated TMEM traffic."""
     from attn_gym.linear._delta_rule.warpdrive.kda_bprop import KdaBprop, compile_kda_bprop
 
     op = KdaBprop("bf16", "fp32", 128, 128, True, True, True, 152, beta_dtype="fp32", alias_check="strict")
@@ -806,7 +833,43 @@ def test_dropped_audited_fence_fails(requires_blackwell, tmp_path):
         warnings.simplefilter("ignore")
         _check(tmp_path, compile_kda_bprop, op)
     unaudited = _unaudited("kda_bprop", op)
-    assert len(unaudited) == 1 and "qk_raw release_fence none" in unaudited[0], unaudited
+    (failure,) = unaudited
+    assert "qk_raw release_fence none" in failure
+    for operand in ("qraw", "kraw"):
+        assert f"tmem_load: cg2 read {operand}" in failure
+
+
+def test_kda_bprop_dstate_requires_proxy_fence(requires_blackwell):
+    """Both the seed and capture stores must publish Dstate to the MMA's async proxy."""
+    from attn_gym.linear._delta_rule.warpdrive.kda_bprop import KdaBprop, compile_kda_bprop
+    from attn_gym.warpdrive.alias import AccessView
+    from attn_gym.warpdrive.protocol import ProtocolError
+
+    op = KdaBprop("bf16", "fp32", 128, 64, True, True, True, 152, beta_dtype="fp32", alias_check="strict")
+    op.dstate.commit_fence = ()
+    with pytest.raises(ProtocolError, match="dstate commit_fence none  missing fence"):
+        compile_kda_bprop.__wrapped__(op)
+    (failure,) = op._ws_results.fences.flagged
+    missing = [m for m in failure.missing if m.startswith("smem_async: cg1 write Dstate by threads @ ")]
+    cg1 = next(role for role in op._ws_role_events if role.name == "cg1")
+    missing_epochs = {
+        ev.data["handle"].order
+        for ev in cg1.events
+        if ev.kind == "close"
+        and ev.data["handle"].chan is op.dstate
+        and ev.data["handle"].producer
+        and any(f"before consumer umma read; handoff @ {ev.site}:" in m for m in missing)
+    }
+    assert missing_epochs == {0, 1}, failure.describe()
+
+    # The bound buffer can imply an MMA reader; the actual readers must also name their handle.
+    view = AccessView(op, op._ws_role_events)
+    readers = {
+        (a.role.name, a.agent)
+        for a in view.for_fence_side(op.dstate, False)
+        if a.storage == ("smem", "Dstate") and a.read and a.handle is not None and a.handle.chan is op.dstate
+    }
+    assert readers == {("mma", "umma"), ("cg2", "threads")}
 
 
 @pytest.mark.parametrize("case", BUNDLES, ids=_bundle_id)
