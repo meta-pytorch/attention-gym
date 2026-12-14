@@ -186,7 +186,7 @@ class IndexerMXFP8ScoreKernel(IndexerScoreKernel):
         """
         k_extent = params.scores.shape[2]
         while work.valid:
-            batch, _, query0, first, end, _ = self.pair_work(params, work.item[0])
+            batch, _, query0, first, end, _ = self.pair_work(params, work.item[0], work.item[1])
             k_scale = params.k_scale[batch, None, None]
             q_scales = self.load_scales(
                 params.q_scale[batch, None, None, None],
@@ -241,7 +241,7 @@ class IndexerMXFP8ScoreKernel(IndexerScoreKernel):
         ksf_base = tmem.ptr("Ksf")
         tQsf = scale_tensor(tmem.ptr("Qsf"), q_layout, self.sf_cols)
         while work.valid:
-            _, _, _, first, end, _ = self.pair_work(params, work.item[0])
+            _, _, _, first, end, _ = self.pair_work(params, work.item[0], work.item[1])
             q_full = q.wait()
             with qsf.consume() as scale:
                 # Without an MMA tile, no accumulator wait orders this copy before TMEM free.
@@ -308,7 +308,7 @@ class IndexerMXFP8ScoreKernel(IndexerScoreKernel):
         rW = cute.make_rmem_tensor((self.heads,), Float32)
         while work.valid:
             pair = self.upcast_offset(work.item[0])
-            batch, _, query0, first, end, _ = self.pair_work(params, pair)
+            batch, _, query0, first, end, _ = self.pair_work(params, pair, work.item[1])
             if me.tid < self.packed_heads:
                 query = query0 + me.tid // self.heads
                 value = Float32(0)
@@ -377,6 +377,7 @@ class IndexerMXFP8ScoreKernel(IndexerScoreKernel):
                 pair_start=pair_start,
                 score_scale=score_scale,
                 candidate_bounds=None,
+                ctas_per_pair=cutlass.Int32(bound.space[1]),
                 q_scale=q_scale,
                 k_scale=k_scale,
                 sKsf=self.buffer("Ksf"),
@@ -429,7 +430,7 @@ class IndexerMXFP8ScoreKernel(IndexerScoreKernel):
         pair_start = self.upcast_offset(pair_start)
         total_pairs = self.upcast_offset(weights.shape[0]) * cute.ceil_div(self.upcast_offset(weights.shape[1]), 2)
         pairs = cutlass.min(self.upcast_offset(scores.shape[0]), total_pairs - pair_start)
-        bound = self.work.bind(self.work_space(cutlass.Int32(pairs)))
+        bound = self.work.bind(self.work_space(cutlass.Int32(pairs), cutlass.Int32(scores.shape[2])))
         self.kernel.set_name_prefix(f"{self.get_name()}_w{weights.element_type.__name__.lower()}")
         self.kernel(
             tiled_mma,

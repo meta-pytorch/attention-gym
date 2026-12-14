@@ -55,6 +55,7 @@ class ScoreParams:
     pair_start: cutlass.Numeric
     score_scale: Float32
     candidate_bounds: cute.Tensor | None
+    ctas_per_pair: Int32
 
 
 class IndexerScoreKernelBase(IndexerKernelBase, WarpSpecialized):
@@ -75,6 +76,7 @@ class IndexerScoreKernelBase(IndexerKernelBase, WarpSpecialized):
     k_stages: int
     q_stages: int
     acc_stages = 2
+    splits_candidates = False
 
     def get_name(self) -> str:
         """Return a stable name for the shape, mask, weight layout, and offset width."""
@@ -160,6 +162,9 @@ class IndexerScoreKernelBase(IndexerKernelBase, WarpSpecialized):
         """Bind the K/Q buffers and any weight stage, then run the roles."""
         smem = self.begin_roles(work=bound, layouts={"K": k_layout, "Q": q_layout})
         accumulator_shape = tiled_mma.partition_shape_C(self.mma_tile[:2])
+        ctas_per_pair = (
+            cutlass.Int32(bound.space[1]) if cutlass.const_expr(self.splits_candidates) else cutlass.Int32(1)
+        )
         params = ScoreParams(
             tiled_mma=tiled_mma,
             tma_k=tma_atom_k,
@@ -175,6 +180,7 @@ class IndexerScoreKernelBase(IndexerKernelBase, WarpSpecialized):
             pair_start=pair_start,
             score_scale=score_scale,
             candidate_bounds=candidate_bounds,
+            ctas_per_pair=ctas_per_pair,
         )
         self.run_roles(params)
 
@@ -232,7 +238,7 @@ class IndexerScoreKernelBase(IndexerKernelBase, WarpSpecialized):
         # The public launcher slices the slab to the remaining pairs. A longer slab from a
         # direct caller keeps its extra rows untouched.
         pairs = cutlass.min(self.upcast_offset(scores.shape[0]), total_pairs - pair_start)
-        bound = self.work.bind(self.work_space(cutlass.Int32(pairs)))
+        bound = self.work.bind(self.work_space(cutlass.Int32(pairs), cutlass.Int32(scores.shape[2])))
         packed = "_packed" if cutlass.const_expr(candidate_bounds is not None) else ""
         self.kernel.set_name_prefix(f"{self.get_name()}_{q.element_type.__name__.lower()}{packed}")
         self.kernel(
