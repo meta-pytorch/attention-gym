@@ -11,10 +11,11 @@ import torch
 import triton
 import triton.language as tl
 
+from attn_gym._backends.triton.tune import TritonTuner, tuning_key
 from attn_gym._backends.triton.utils import launch_addressed, offset_strides, ptr_offset
 
 from ..routing import query_map_offset_dtype
-from .primitives import SELECTION_BLOCK
+from .primitives import SELECTION_BLOCK, get_device_properties
 
 
 @triton.jit
@@ -193,9 +194,9 @@ def _build_sorted_tile_query_map(
     host, including during CUDA graph capture. For packed sort keys the capacity is padded
     to a nonzero multiple of 16. Unused slots carry a sentinel and sort after every tile.
     """
-    # Pair masks hold one int32 bit per key of a tile, and the sort keys pack the key's
-    # position in its tile into log2(tile) bits.
-    assert tile <= 32 and tile & (tile - 1) == 0, tile
+    # Pair masks hold one bit per key of a tile (int32 up to 32 keys, int64 for 64 keys),
+    # and the sort keys pack the key's position in its tile into log2(tile) bits.
+    assert tile <= 64 and tile & (tile - 1) == 0, tile
     batch, seq_len, topk = selected_rows.shape
     device = selected_rows.device
     # Triton specializes integer arguments that are 1 or divisible by 16; a nonzero multiple of
@@ -232,8 +233,8 @@ def _build_sorted_tile_query_map(
     pair_ends = _flat_cumsum(starts.view(-1), pair_ends_dtype)
     del starts
     pair_queries = torch.empty((batch, entries), device=device, dtype=torch.int32)
-    # One int32 bit per key of a tile.
-    pair_masks = torch.zeros((batch, entries), device=device, dtype=torch.int32)
+    mask_dtype = torch.int64 if tile > 32 else torch.int32
+    pair_masks = torch.zeros((batch, entries), device=device, dtype=mask_dtype)
     # Unused slots sort after every tile.
     pair_tiles = torch.full((batch, entries), num_tiles, device=device, dtype=torch.int32)
     _tile_map_pairs[grid](
@@ -374,7 +375,8 @@ def _query_tile_pairs(
             first_pair = tl.associative_scan(tl.where(new_tile, pair, 0), 0, _maximum)
             next_start = tl.gather(starts, tl.minimum(slots + 1, BLOCK_K - 1), axis=0)
             ends = (slots < count) & (next_start | (slots == count - 1))
-            bits = tl.full((BLOCK_K,), 1, tl.uint32) << (keys % TILE)
+            mask_uint: tl.constexpr = tl.uint64 if TILE > 32 else tl.uint32
+            bits = tl.full((BLOCK_K,), 1, mask_uint) << (keys % TILE).to(mask_uint)
             _, bits = tl.associative_scan((starts, bits), 0, _or_within_pairs)
             tiles = keys // TILE
             tile_start = tl.load(
@@ -389,7 +391,7 @@ def _query_tile_pairs(
             )
             destination = ptr_offset((batch, tile_start.to(tl.int64) + query_start + pair - first_pair), (ENTRIES, 1))
             tl.store(pair_queries_ptr + destination, query, mask=ends)
-            tl.store(pair_masks_ptr + destination, bits.to(tl.int32), mask=ends)
+            tl.store(pair_masks_ptr + destination, bits.to(pair_masks_ptr.dtype.element_ty), mask=ends)
 
 
 @triton.jit
@@ -416,7 +418,8 @@ def _build_prefix_tile_query_map(selected_rows, counts, sparse_seq_len, tile):
     tile_totals = torch.empty((batch, num_tiles), device=device, dtype=offset_dtype)
     tile_offsets = torch.empty((batch, num_tiles + 1), device=device, dtype=offset_dtype)
     pair_queries = torch.empty((batch, entries), device=device, dtype=torch.int32)
-    pair_masks = torch.empty_like(pair_queries)
+    mask_dtype = torch.int64 if tile > 32 else torch.int32
+    pair_masks = torch.empty((batch, entries), device=device, dtype=mask_dtype)
     block_k = triton.next_power_of_2(topk)
     bins = triton.next_power_of_2(num_tiles)
     _query_tile_counts[(batch * seq_len,)](
@@ -471,7 +474,7 @@ def build_tile_query_map(
     tile: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Build deterministic key-major pairs, avoiding a full-capacity sort for bounded pools."""
-    assert tile <= 32 and tile & (tile - 1) == 0, tile
+    assert tile <= 64 and tile & (tile - 1) == 0, tile
     topk = selected_rows.shape[-1]
     num_tiles = triton.cdiv(sparse_seq_len, tile)
     # Bound the histogram and ensure its matrix is no larger than the selection capacity.
@@ -482,7 +485,7 @@ def build_tile_query_map(
     return _build_sorted_tile_query_map(selected_rows, counts, sparse_seq_len, tile)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["S", "SPARSE_SEQ_LEN"])
 def _gather_attn_bwd_dsparse_kv_grouped(
     query_rows,
     sparse_kv_ptr,
@@ -517,15 +520,23 @@ def _gather_attn_bwd_dsparse_kv_grouped(
     grad_dense_v_ptr=None,
     GRAD_DENSE_STRIDES=None,
     ADD_DENSE: tl.constexpr = False,
+    query_rope_rows=None,
+    sparse_rope_ptr=None,
+    grad_sparse_rope_ptr=None,
+    SPARSE_ROPE_STRIDES=None,
+    GRAD_SPARSE_ROPE_STRIDES=None,
+    ROPE_DIM: tl.constexpr = 0,
 ):
     """Accumulate one key tile's dK and dV over the (query, head) rows that selected it.
 
     Rows enumerate (pair, query head of this KV head's group); their query and output-gradient
     rows are TMA-gathered from (batch * heads * seq_len, D) views. dK and dV are accumulated
     transposed, (D, TILE), so all four products run as head-dimension-major MMAs. With V_IS_K
-    the key and value gradients add into one dKV. ADD_DENSE adds the dense tiles' FP32
-    contributions (``_gather_attn_bwd_dsparse_kv_dense``) before rounding.
+    a single accumulator sums both key and value gradients into one dKV. With ROPE_DIM,
+    separate key-only query and sparse RoPE operands join the scores and accumulate dK_rope.
+    ADD_DENSE adds the dense tiles' FP32 contributions before rounding.
     """
+    tl.static_assert(not ROPE_DIM or (KV_HEADS == 1 and V_IS_K))
     SPARSE_KV_STRIDES = offset_strides(SPARSE_KV_STRIDES, USE_INT64_OFFSETS)
     LSE_STRIDES = offset_strides(LSE_STRIDES, USE_INT64_OFFSETS)
     PAIR_STRIDES = offset_strides(PAIR_STRIDES, USE_INT64_OFFSETS)
@@ -534,6 +545,9 @@ def _gather_attn_bwd_dsparse_kv_grouped(
     if not V_IS_K:
         SPARSE_V_STRIDES = offset_strides(SPARSE_V_STRIDES, USE_INT64_OFFSETS)
         GRAD_SPARSE_V_STRIDES = offset_strides(GRAD_SPARSE_V_STRIDES, USE_INT64_OFFSETS)
+    if ROPE_DIM:
+        SPARSE_ROPE_STRIDES = offset_strides(SPARSE_ROPE_STRIDES, USE_INT64_OFFSETS)
+        GRAD_SPARSE_ROPE_STRIDES = offset_strides(GRAD_SPARSE_ROPE_STRIDES, USE_INT64_OFFSETS)
 
     tile = tl.program_id(0)
     kv_head = tl.program_id(1)
@@ -556,6 +570,14 @@ def _gather_attn_bwd_dsparse_kv_grouped(
         sparse_v = sparse_keys
     else:
         sparse_v = tl.load(sparse_v_ptr + ptr_offset(key_offsets, SPARSE_V_STRIDES), mask=key_mask, other=0.0)
+    if ROPE_DIM:
+        offsets_rope = tl.arange(0, ROPE_DIM)
+        sparse_rope = tl.load(
+            sparse_rope_ptr + ptr_offset((batch, 0, keys[:, None], offsets_rope[None, :]), SPARSE_ROPE_STRIDES),
+            mask=(keys < SPARSE_SEQ_LEN)[:, None],
+            other=0.0,
+        )
+        grad_rope = tl.zeros((ROPE_DIM, TILE), tl.float32)
 
     pair_start = tl.load(tile_offsets_ptr + ptr_offset((batch, tile), TILE_OFFSETS_STRIDES))
     pair_end = tl.load(tile_offsets_ptr + ptr_offset((batch, tile + 1), TILE_OFFSETS_STRIDES))
@@ -564,8 +586,12 @@ def _gather_attn_bwd_dsparse_kv_grouped(
         pair_end = pair_end.to(tl.int64)
     row_end = pair_end * GROUP
     grad_key = tl.zeros((BLOCK_D, TILE), tl.float32)
-    grad_value = tl.zeros((BLOCK_D, TILE), tl.float32)
+    if not V_IS_K:
+        grad_value = tl.zeros((BLOCK_D, TILE), tl.float32)
+    LOG2E: tl.constexpr = 1.4426950408889634
+    SCALE_LOG2: tl.constexpr = SCALE * LOG2E
     offsets_m = tl.arange(0, BLOCK_M)
+    shift_n = offsets_n.to(tl.uint64) if TILE > 32 else offsets_n
     for row_start in tl.range(pair_start * GROUP, row_end, BLOCK_M):
         rows = row_start + offsets_m
         row_mask = rows < row_end
@@ -574,7 +600,9 @@ def _gather_attn_bwd_dsparse_kv_grouped(
         pair_offsets = ptr_offset((batch, pair), PAIR_STRIDES)
         query_position = tl.load(pair_queries_ptr + pair_offsets, mask=row_mask, other=0)
         key_bits = tl.load(pair_masks_ptr + pair_offsets, mask=row_mask, other=0)
-        selected = ((key_bits[:, None] >> offsets_n[None, :]) & 1) != 0
+        if TILE > 32:
+            key_bits = key_bits.to(tl.uint64)
+        selected = ((key_bits[:, None] >> shift_n[None, :]) & 1) != 0
 
         flat_rows = (batch * H + head) * S + query_position
         # Masked rows gather past the last row, which TMA zero-fills.
@@ -582,22 +610,31 @@ def _gather_attn_bwd_dsparse_kv_grouped(
         query = query_rows.gather(gather_rows, 0)
         grad_output = grad_output_rows.gather(gather_rows, 0)
         statistic_offsets = ptr_offset((batch, head, query_position), LSE_STRIDES)
-        lse = tl.load(lse_ptr + statistic_offsets, mask=row_mask, other=0.0)
+        lse_log2 = tl.load(lse_ptr + statistic_offsets, mask=row_mask, other=0.0) * LOG2E
         delta = tl.load(delta_ptr + statistic_offsets, mask=row_mask, other=0.0)
 
-        scores = tl.dot(query, tl.trans(sparse_keys)) * SCALE
-        probabilities = tl.where(selected, tl.exp(scores - lse[:, None]), 0.0)
+        scores = tl.dot(query, tl.trans(sparse_keys))
+        if ROPE_DIM:
+            query_rope = query_rope_rows.gather(gather_rows, 0)
+            scores = tl.dot(query_rope, tl.trans(sparse_rope), acc=scores)
+        scores *= SCALE_LOG2
+        probabilities = tl.where(selected, tl.math.exp2(scores - lse_log2[:, None]), 0.0)
         grad_probabilities = tl.dot(grad_output, tl.trans(sparse_v))
         # Mask unselected keys too: a NaN value or a nonfinite delta must not reach them.
         grad_scores = tl.where(selected, probabilities * (grad_probabilities - delta[:, None]), 0.0)
-        grad_value = tl.dot(tl.trans(grad_output), probabilities.to(grad_output.dtype), acc=grad_value)
-        grad_key = tl.dot(tl.trans(query), grad_scores.to(query.dtype), acc=grad_key)
+        if V_IS_K:
+            grad_key = tl.dot(tl.trans(grad_output), probabilities.to(grad_output.dtype), acc=grad_key)
+            grad_key = tl.dot(tl.trans(query), (grad_scores * SCALE).to(query.dtype), acc=grad_key)
+        else:
+            grad_value = tl.dot(tl.trans(grad_output), probabilities.to(grad_output.dtype), acc=grad_value)
+            grad_key = tl.dot(tl.trans(query), grad_scores.to(query.dtype), acc=grad_key)
+        if ROPE_DIM:
+            grad_rope = tl.dot(tl.trans(query_rope), grad_scores.to(query_rope.dtype), acc=grad_rope)
 
     store_mask = dimension_mask[:, None] & (keys < SPARSE_SEQ_LEN)[None, :]
     store_offsets = (batch, kv_head, keys[None, :], offsets_d[:, None])
-    grad_key *= SCALE
-    if V_IS_K:
-        grad_key += grad_value
+    if not V_IS_K:
+        grad_key *= SCALE
     if ADD_DENSE:
         GRAD_DENSE_STRIDES = offset_strides(GRAD_DENSE_STRIDES, USE_INT64_OFFSETS)
         dense_offsets = ptr_offset(store_offsets, GRAD_DENSE_STRIDES)
@@ -615,3 +652,56 @@ def _gather_attn_bwd_dsparse_kv_grouped(
             grad_value,
             mask=store_mask,
         )
+    if ROPE_DIM:
+        tl.store(
+            grad_sparse_rope_ptr
+            + ptr_offset((batch, 0, keys[None, :], offsets_rope[:, None]), GRAD_SPARSE_ROPE_STRIDES),
+            grad_rope * SCALE,
+            mask=(keys < SPARSE_SEQ_LEN)[None, :],
+        )
+
+
+def _prune_key_major_configs(configs, args):
+    """Put the low-spill default first for each head dimension and fit device SMEM."""
+    head_dim = args["D"]
+    tile = args["TILE"]
+    sparse_kv = args.get("sparse_kv_ptr")
+    shared_budget = (
+        get_device_properties(sparse_kv.device).shared_memory_per_block_optin if sparse_kv is not None else 0
+    )
+    if head_dim > 256:
+        return [c for c in configs if c.kwargs["BLOCK_M"] == 64 and c.num_warps == 4 and c.num_stages == 1]
+    if head_dim > 128:
+        max_bm = 128 if shared_budget >= 163840 else 64
+        return [c for c in configs if c.num_stages == 1 and c.kwargs["BLOCK_M"] <= max_bm]
+    allow_stages2 = tile <= 32 and shared_budget >= 232000
+    ordered = [c for c in configs if c.num_stages == 1 or allow_stages2]
+    # For D <= 128, BLOCK_M=128 num_warps=4 num_stages=1 is the strongest pinned default on SM90+.
+    ordered.sort(key=lambda c: (c.kwargs["BLOCK_M"] != 128, c.num_stages != 1, c.num_warps != 4))
+    return ordered
+
+
+_key_major_base_key = tuning_key("sparse_kv_ptr", "H", "KV_HEADS", "V_IS_K", "D", "TILE")
+
+
+def _key_major_tuning_key(args):
+    sparse_kv = args["sparse_kv_ptr"]
+    shared_budget = get_device_properties(sparse_kv.device).shared_memory_per_block_optin
+    return (*_key_major_base_key(args), args.get("ROPE_DIM", 0), shared_budget)
+
+
+BWD_DSPARSE_KV_GROUPED = TritonTuner(
+    _gather_attn_bwd_dsparse_kv_grouped,
+    [
+        triton.Config({"BLOCK_M": block_m}, num_warps=num_warps, num_stages=num_stages)
+        for block_m, num_warps, num_stages in (
+            (64, 4, 1),
+            (128, 4, 1),
+            (128, 8, 2),
+            (128, 8, 1),
+            (64, 8, 1),
+        )
+    ],
+    key=_key_major_tuning_key,
+    prune=_prune_key_major_configs,
+)

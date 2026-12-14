@@ -241,7 +241,7 @@ def test_shared_schedule_head_dimensions(monkeypatch, head_dim):
     query = torch.empty(1, 16, 1, head_dim, dtype=torch.bfloat16, device="meta")
     kv = torch.empty(1, 1, 1, head_dim, dtype=query.dtype, device="meta").expand(-1, 16, -1, -1)
     eligible = primitives.can_use_shared_kv_schedule(query, kv, kv, 128)
-    assert eligible == (head_dim in (16, 64, 128, 512))
+    assert eligible == (head_dim in (16, 64, 128, 144, 256, 512))
 
 
 @pytest.mark.full_autotune
@@ -268,3 +268,90 @@ def test_d512_backward_config_pruning(kernel_name):
         assert {config["BLOCK_N"] for config in narrow_configs} == {64, 128}
     else:
         assert len(narrow_configs) == len(tuner._configs)
+
+
+@pytest.mark.parametrize("deterministic", [False, True], ids=["default", "deterministic"])
+def test_shared_schedule_d144_with_rope_and_split_k(deterministic, request):
+    """Non-power-of-two 128 < D < 256 with RoPE, split_k > 1, and odd-H head_splits=2 match FP64."""
+    from attn_gym.testing.gather_attn import as_fp64, assert_numerics
+    from attn_gym.testing.gather_attn import make_inputs as make_mla_inputs
+
+    if deterministic:
+        request.getfixturevalue("deterministic_algorithms")
+    # Small S=16 with topk=192 triggers split_k > 1 with non-divisible num_k_tiles % split_k != 0;
+    # H=65 with S=16 triggers head_splits=2 on _gather_attn_bwd_dlocal_kv_shared with odd head count.
+    inputs = make_mla_inputs(heads=65, latent_dim=144, rope_dim=64, seq_len=16, topk=192, with_docs=False)
+    ref_inputs = as_fp64(inputs)
+    options = {"sliding_window_size": 7, "scale": 0.0625}
+    expected = gather_attn(**ref_inputs.kwargs(), **options, impl=Impl.REFERENCE)
+    grad_out = torch.randn_like(expected)
+    expected_grads = torch.autograd.grad(expected, ref_inputs.differentiable(), grad_out)
+
+    actual = gather_attn(**inputs.kwargs(), **options, kernel_options={"backend": "triton"})
+    actual_grads = torch.autograd.grad(actual, inputs.differentiable(), grad_out.to(actual.dtype))
+    assert_numerics(actual, expected, "output")
+    for idx, (got, ref) in enumerate(zip(actual_grads, expected_grads, strict=True)):
+        assert_numerics(got, ref, f"gradient {idx}")
+
+
+@pytest.mark.parametrize("emulate_sm86", [False, True], ids=["shared-local", "generic-local"])
+def test_combined_pool_empty_topk_matches_reference(emulate_sm86):
+    """Direct combined-pool backward (local_kv=None, window>0, topk=0) reduces local gradients into sparse_kv."""
+    from contextlib import nullcontext
+
+    from attn_gym.sparse.gather_attn.impl.triton.backward import _launch_backward
+    from attn_gym.sparse.gather_attn.impl.triton.forward import _launch_forward
+    from attn_gym.testing.triton_budget import emulate_device_dispatch
+
+    generator = torch.Generator(device="cuda").manual_seed(11)
+    q = torch.randn(1, 16, 32, 128, device="cuda", dtype=torch.bfloat16, generator=generator)
+    kv = torch.randn(1, 1, 32, 128, device="cuda", dtype=torch.bfloat16, generator=generator)
+    indices = torch.empty(1, 32, 0, device="cuda", dtype=torch.int32)
+    sink = torch.zeros(16, device="cuda", dtype=torch.float32)
+    grad_out = torch.randn_like(q)
+
+    q_ref = q.double().requires_grad_()
+    kv_ref = kv.double().requires_grad_()
+    out_ref = gather_attn(
+        q_ref, kv_ref, kv_ref, indices, sink.double(), sliding_window_size=8, scale=0.0625, impl=Impl.REFERENCE
+    )
+    dq_ref, dkv_ref = torch.autograd.grad(out_ref, (q_ref, kv_ref), grad_out.double())
+
+    kv_expanded = kv.expand(-1, 16, -1, -1)
+    ctx = emulate_device_dispatch((8, 6), 101376) if emulate_sm86 else nullcontext()
+    with ctx:
+        out, lse = _launch_forward(
+            q,
+            kv_expanded,
+            kv_expanded,
+            indices,
+            sink,
+            None,
+            None,
+            sliding_window_size=8,
+            scale=0.0625,
+            kv_heads=1,
+            autotune=False,
+        )
+        dq, dsparse, dlocal, *_ = _launch_backward(
+            q,
+            kv_expanded,
+            None,
+            indices,
+            None,
+            None,
+            sink,
+            None,
+            None,
+            out,
+            lse,
+            grad_out,
+            sliding_window_size=8,
+            share_kv=True,
+            scale=0.0625,
+            kv_heads=1,
+            autotune=False,
+        )
+    assert dlocal is None
+    torch.testing.assert_close(dq.double(), dq_ref, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(dsparse.double(), dkv_ref, atol=2e-2, rtol=2e-2)

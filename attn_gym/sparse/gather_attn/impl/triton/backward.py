@@ -5,6 +5,7 @@ import triton
 import triton.language as tl
 from triton.tools.tensor_descriptor import TensorDescriptor
 
+from attn_gym._backends.arch import get_device_properties
 from attn_gym._backends.triton.tune import TritonTuner, tuning_key
 from attn_gym._backends.triton.utils import (
     can_use_tma,
@@ -16,7 +17,7 @@ from attn_gym._backends.triton.utils import (
 from ..routing import query_map_offset_dtype, uses_grouped_schedule
 from .dense_backward import BWD_DQ_DENSE, BWD_DSPARSE_KV_DENSE, document_key_tiles
 from .forward import ROPE_REQUIREMENTS
-from .key_major_backward import _gather_attn_bwd_dsparse_kv_grouped, build_tile_query_map
+from .key_major_backward import BWD_DSPARSE_KV_GROUPED, build_tile_query_map
 from .primitives import (
     DENSE_TILE_ROWS,
     TileConfig,
@@ -37,7 +38,11 @@ from .shared_backward import (
     BWD_DQ_SHARED,
     BWD_DSPARSE_KV_SHARED,
     BWD_DSPARSE_KV_SHARED_ATOMIC,
+    BWD_DSPARSE_KV_SHARED_ATOMIC_WIDE,
+    _gather_attn_bwd_dlocal_kv_shared,
     sparse_atomic_grid,
+    sparse_atomic_split_k,
+    sparse_atomic_wide_grid,
 )
 
 
@@ -899,8 +904,6 @@ def _launch_backward(
     # Keep FP16 partials in FP32 until every use of the KV row has contributed.
     reduce_partials = combined_pool or (share_kv and heads > 1)
     partial_dtype = torch.float32 if reduce_partials and query.dtype == torch.float16 else query.dtype
-    grad_local_kv = local_kv.new_empty(local_kv.shape, dtype=partial_dtype) if window else zero_local_grad(local_kv)
-    grad_local_rope = local_rope.new_empty(local_rope.shape) if window and rope_dim else zero_local_grad(local_rope)
 
     has_cu_seqlens = cu_seqlens is not None
     num_documents = cu_seqlens.numel() - 1 if has_cu_seqlens else 0
@@ -911,9 +914,42 @@ def _launch_backward(
     )
     if rope_dim and not use_shared_schedule:
         raise ValueError(ROPE_REQUIREMENTS)
+
+    def _can_use_key_major_tma(tensor: torch.Tensor) -> bool:
+        rows = tensor.view(-1, tensor.shape[-1])
+        return can_use_tma(rows.view(-1, 256) if tensor.shape[-1] == 512 else rows)
+
+    shared_budget = get_device_properties(query.device).shared_memory_per_block_optin if use_shared_schedule else 0
+    deterministic = torch.are_deterministic_algorithms_enabled()
+    use_shared_local = window > 0 and use_shared_schedule and shared_budget >= 147456
+    use_shared_key_major = (
+        use_shared_schedule
+        and deterministic
+        and heads >= 16
+        and shared_budget >= 147456
+        and _can_use_key_major_tma(query)
+        and (query_rope is None or can_use_tma(query_rope.view(-1, rope_dim)))
+        and batch * heads * seq_len < 2**31
+    )
+    delta = None
     if use_shared_schedule:
-        block_h = 16 if head_dim == 512 else max(16, min(32, triton.next_power_of_2(heads)))
-        block_k = 16 if head_dim == 512 else max(16, min(64, triton.next_power_of_2(topk)))
+        small_budget_wide = head_dim > 128 and shared_budget < 147456
+        if head_dim == 512:
+            block_h = 16
+            block_k = 16 if small_budget_wide else max(16, min(64, triton.next_power_of_2(topk)))
+        elif small_budget_wide:
+            block_h = 16
+            block_k = 16
+        elif head_dim <= 128:
+            block_h = max(16, min(64, triton.next_power_of_2(heads)))
+            block_k = max(16, min(64, triton.next_power_of_2(topk)))
+        else:
+            block_h = max(16, min(32, triton.next_power_of_2(heads)))
+            block_k = max(16, min(64, triton.next_power_of_2(topk)))
+        store_delta = use_shared_local or (
+            topk > 0 and sparse_seq_len > 0 and (not deterministic or use_shared_key_major)
+        )
+        delta = torch.empty_like(lse) if store_delta else None
         grad_sink_partials = torch.empty(batch, heads, seq_len, device=query.device, dtype=torch.float32)
         launch_addressed(
             BWD_DQ_SHARED[(seq_len, batch, triton.cdiv(heads, block_h))],
@@ -936,7 +972,7 @@ def _launch_backward(
             grad_query,
             grad_query_rope,
             grad_sink_partials,
-            None,
+            delta,
             QUERY_STRIDES=query.stride(),
             SPARSE_KV_STRIDES=sparse_kv.stride(),
             LOCAL_KV_STRIDES=optional_strides(kernel_local_kv),
@@ -952,7 +988,7 @@ def _launch_backward(
             H=heads,
             KV_HEADS=1,
             V_IS_K=True,
-            STORE_DELTA=False,
+            STORE_DELTA=store_delta,
             S=seq_len,
             D=head_dim,
             ROPE_DIM=rope_dim,
@@ -1022,7 +1058,68 @@ def _launch_backward(
         )
     grad_sink_fp32 = grad_sink_partials.sum(dim=(0, 2))
 
-    if window:
+    if use_shared_local:
+        local_block_n = 64 if (head_dim < 512 or shared_budget >= 220000) else 32
+        if head_dim == 512:
+            local_block_h = 32
+        elif head_dim > 128:
+            local_block_h = max(16, min(64, triton.next_power_of_2(heads)))
+        else:
+            local_block_h = max(16, min(128, triton.next_power_of_2(heads)))
+        local_num_warps = 4 if (head_dim == 512 and local_block_n == 32) else 8
+        head_splits = 2 if (triton.cdiv(seq_len, local_block_n) * batch < 256 and heads >= 2 * local_block_h) else 1
+        local_grad_dtype = torch.float32 if (head_splits > 1 or combined_pool) else local_kv.dtype
+        grad_local_kv = torch.empty(
+            (batch, head_splits, seq_len, head_dim), dtype=local_grad_dtype, device=local_kv.device
+        )
+        grad_local_rope = (
+            torch.empty(
+                (batch, head_splits, seq_len, rope_dim),
+                dtype=torch.float32 if head_splits > 1 else local_rope.dtype,
+                device=local_rope.device,
+            )
+            if rope_dim
+            else None
+        )
+        launch_addressed(
+            _gather_attn_bwd_dlocal_kv_shared[(triton.cdiv(seq_len, local_block_n), batch, head_splits)],
+            query,
+            local_kv,
+            query_rope,
+            kernel_local_rope,
+            cu_seqlens,
+            cu_seqlens_k,
+            grad_output,
+            lse,
+            delta,
+            grad_local_kv,
+            grad_local_rope,
+            QUERY_STRIDES=query.stride(),
+            LOCAL_KV_STRIDES=local_kv.stride(),
+            QUERY_ROPE_STRIDES=optional_strides(query_rope),
+            LOCAL_ROPE_STRIDES=optional_strides(kernel_local_rope),
+            num_documents=num_documents,
+            LSE_STRIDES=lse.stride(),
+            GRAD_LOCAL_KV_STRIDES=grad_local_kv.stride(),
+            GRAD_LOCAL_ROPE_STRIDES=optional_strides(grad_local_rope),
+            H=heads,
+            S=seq_len,
+            D=head_dim,
+            ROPE_DIM=rope_dim,
+            WINDOW=window,
+            SCALE=scale,
+            HAS_CU_SEQLENS=has_cu_seqlens,
+            int64_offsets=seq_len + local_block_n + window >= 2**31,
+            BLOCK_N=local_block_n,
+            BLOCK_H=local_block_h,
+            BLOCK_D=block_d,
+            head_splits=head_splits,
+            num_warps=local_num_warps,
+            num_stages=1,
+        )
+    elif window:
+        grad_local_kv = local_kv.new_empty(local_kv.shape, dtype=partial_dtype)
+        grad_local_rope = local_rope.new_empty(local_rope.shape) if rope_dim else zero_local_grad(local_rope)
         # Key-only RoPE adds a second operand tile; size the tiles for both.
         local_tile = (
             GENERIC_DLOCAL_KV_TILES[-1]
@@ -1109,13 +1206,26 @@ def _launch_backward(
                 num_warps=num_warps,
                 num_stages=num_stages,
             )
+    else:
+        grad_local_kv = zero_local_grad(local_kv)
+        grad_local_rope = zero_local_grad(local_rope)
+
+    def _reduce_shared_local(grad: torch.Tensor, target_dtype: torch.dtype) -> torch.Tensor:
+        if grad.shape[1] == 1:
+            return grad.to(target_dtype)
+        return grad.sum(dim=1, keepdim=True, dtype=torch.float32).to(target_dtype)
 
     grad_sparse_rope = None
     if topk == 0 or sparse_seq_len == 0:
         grad_sparse_kv = sparse_kv.new_zeros((batch, kv_heads, sparse_seq_len, head_dim))
         if sparse_rope is not None:
             grad_sparse_rope = sparse_rope.new_zeros((batch, kv_heads, sparse_seq_len, rope_dim))
-    elif use_shared_schedule and not torch.are_deterministic_algorithms_enabled():
+        if combined_pool:
+            grad_sparse_kv = (
+                _reduce_shared_local(grad_local_kv, sparse_kv.dtype) if share_kv else grad_local_kv.to(sparse_kv.dtype)
+            )
+            grad_local_kv = None
+    elif use_shared_schedule and not deterministic:
         grad_sparse_kv_fp32 = torch.zeros(
             batch, 1, sparse_seq_len, head_dim, device=sparse_kv.device, dtype=torch.float32
         )
@@ -1124,56 +1234,168 @@ def _launch_backward(
             if rope_dim
             else None
         )
+        if head_dim == 512 and heads > 16 and shared_budget >= 147456:
+            launch_addressed(
+                BWD_DSPARSE_KV_SHARED_ATOMIC_WIDE[sparse_atomic_wide_grid],
+                query,
+                sparse_kv,
+                query_rope,
+                sparse_rope,
+                kv_indices,
+                cu_seqlens,
+                cu_seqlens_k,
+                grad_output,
+                lse,
+                delta,
+                grad_sparse_kv_fp32,
+                grad_sparse_rope_fp32,
+                QUERY_STRIDES=query.stride(),
+                SPARSE_KV_STRIDES=sparse_kv.stride(),
+                QUERY_ROPE_STRIDES=optional_strides(query_rope),
+                SPARSE_ROPE_STRIDES=optional_strides(sparse_rope),
+                KV_INDICES_BATCH_STRIDE=kv_indices.stride(0),
+                KV_INDICES_STRIDES=kv_indices.stride()[1:],
+                num_documents=num_documents,
+                LSE_BATCH_STRIDE=lse.stride(0),
+                LSE_HEAD_STRIDE=lse.stride(1),
+                LSE_STRIDES=lse.stride()[2:],
+                GRAD_SPARSE_KV_STRIDES=grad_sparse_kv_fp32.stride(),
+                GRAD_SPARSE_ROPE_STRIDES=optional_strides(grad_sparse_rope_fp32),
+                H=heads,
+                S=seq_len,
+                ROPE_DIM=rope_dim,
+                SPARSE_SEQ_LEN=sparse_seq_len,
+                TOPK=topk,
+                SCALE=scale,
+                HAS_CU_SEQLENS=has_cu_seqlens,
+                int64_offsets=topk + 64 - 1 >= 2**31,
+                autotune=autotune,
+            )
+        else:
+            launch_addressed(
+                BWD_DSPARSE_KV_SHARED_ATOMIC[sparse_atomic_grid],
+                query,
+                sparse_kv,
+                sparse_kv,
+                query_rope,
+                sparse_rope,
+                kv_indices,
+                cu_seqlens,
+                cu_seqlens_k,
+                grad_output,
+                lse,
+                delta,
+                grad_sparse_kv_fp32,
+                grad_sparse_kv_fp32,
+                grad_sparse_rope_fp32,
+                QUERY_STRIDES=query.stride(),
+                SPARSE_KV_STRIDES=sparse_kv.stride(),
+                SPARSE_V_STRIDES=sparse_kv.stride(),
+                QUERY_ROPE_STRIDES=optional_strides(query_rope),
+                SPARSE_ROPE_STRIDES=optional_strides(sparse_rope),
+                KV_INDICES_BATCH_STRIDE=kv_indices.stride(0),
+                KV_INDICES_STRIDES=kv_indices.stride()[1:],
+                num_documents=num_documents,
+                LSE_BATCH_STRIDE=lse.stride(0),
+                LSE_HEAD_STRIDE=lse.stride(1),
+                LSE_STRIDES=lse.stride()[2:],
+                GRAD_SPARSE_KV_STRIDES=grad_sparse_kv_fp32.stride(),
+                GRAD_SPARSE_V_STRIDES=grad_sparse_kv_fp32.stride(),
+                GRAD_SPARSE_ROPE_STRIDES=optional_strides(grad_sparse_rope_fp32),
+                H=heads,
+                KV_HEADS=1,
+                V_IS_K=True,
+                S=seq_len,
+                D=head_dim,
+                ROPE_DIM=rope_dim,
+                SPARSE_SEQ_LEN=sparse_seq_len,
+                TOPK=topk,
+                SCALE=scale,
+                HAS_CU_SEQLENS=has_cu_seqlens,
+                int64_offsets=topk + 64 - 1 >= 2**31,
+                BLOCK_D=block_d,
+                split_k=sparse_atomic_split_k(batch, seq_len, 1, topk),
+                DENSE_TILE_QUERIES=0,
+                autotune=autotune,
+            )
+        if combined_pool:
+            grad_sparse_kv_fp32.add_(_reduce_shared_local(grad_local_kv, torch.float32))
+            grad_local_kv = None
+        grad_sparse_kv = grad_sparse_kv_fp32.to(sparse_kv.dtype)
+        if rope_dim:
+            grad_sparse_rope = grad_sparse_rope_fp32.to(sparse_rope.dtype)
+    elif use_shared_key_major:
+        # Deterministic shared-KV sparse dKV via tiled key-major inversion (3.6x-6.8x faster
+        # than the per-key CSR reverse map across D=128/256/512 and RoPE).
+        tile = 32
+        selected_rows, selected_counts, _, _ = resolve_selected_rows(
+            kv_indices, sparse_seq_len, cu_seqlens, cu_seqlens_k, mask_words=0
+        )
+        pair_queries, pair_masks, tile_offsets = build_tile_query_map(
+            selected_rows, selected_counts, sparse_seq_len, tile
+        )
+        grad_sparse_kv = torch.empty(
+            (batch, 1, sparse_seq_len, head_dim), dtype=sparse_kv.dtype, device=sparse_kv.device
+        )
+        grad_sparse_rope = (
+            torch.empty((batch, 1, sparse_seq_len, rope_dim), dtype=sparse_rope.dtype, device=sparse_rope.device)
+            if rope_dim
+            else None
+        )
+        query_desc = TensorDescriptor.from_tensor(query.view(-1, head_dim), [1, block_d])
+        grad_output_rows = grad_output.view(-1, head_dim)
+        grad_output_desc = TensorDescriptor.from_tensor(
+            grad_output_rows if _can_use_key_major_tma(grad_output_rows) else grad_output_rows.clone(), [1, block_d]
+        )
+        query_rope_desc = (
+            TensorDescriptor.from_tensor(query_rope.view(-1, rope_dim), [1, rope_dim]) if rope_dim else None
+        )
         launch_addressed(
-            BWD_DSPARSE_KV_SHARED_ATOMIC[sparse_atomic_grid],
-            query,
+            BWD_DSPARSE_KV_GROUPED[(triton.cdiv(sparse_seq_len, tile), 1, batch)],
+            query_desc,
             sparse_kv,
             sparse_kv,
-            query_rope,
-            sparse_rope,
-            kv_indices,
-            cu_seqlens,
-            cu_seqlens_k,
-            output,
-            grad_output,
+            grad_output_desc,
             lse,
-            grad_sparse_kv_fp32,
-            grad_sparse_kv_fp32,
-            grad_sparse_rope_fp32,
-            QUERY_STRIDES=query.stride(),
+            delta,
+            pair_queries,
+            pair_masks,
+            tile_offsets,
+            grad_sparse_kv,
+            grad_sparse_kv,
             SPARSE_KV_STRIDES=sparse_kv.stride(),
             SPARSE_V_STRIDES=sparse_kv.stride(),
-            QUERY_ROPE_STRIDES=optional_strides(query_rope),
-            SPARSE_ROPE_STRIDES=optional_strides(sparse_rope),
-            KV_INDICES_BATCH_STRIDE=kv_indices.stride(0),
-            KV_INDICES_STRIDES=kv_indices.stride()[1:],
-            num_documents=num_documents,
-            LSE_BATCH_STRIDE=lse.stride(0),
-            LSE_HEAD_STRIDE=lse.stride(1),
-            LSE_STRIDES=lse.stride()[2:],
-            GRAD_SPARSE_KV_STRIDES=grad_sparse_kv_fp32.stride(),
-            GRAD_SPARSE_V_STRIDES=grad_sparse_kv_fp32.stride(),
-            GRAD_SPARSE_ROPE_STRIDES=optional_strides(grad_sparse_rope_fp32),
+            LSE_STRIDES=lse.stride(),
+            PAIR_STRIDES=pair_queries.stride(),
+            TILE_OFFSETS_STRIDES=tile_offsets.stride(),
+            GRAD_SPARSE_KV_STRIDES=grad_sparse_kv.stride(),
+            GRAD_SPARSE_V_STRIDES=grad_sparse_kv.stride(),
             H=heads,
             KV_HEADS=1,
             V_IS_K=True,
             S=seq_len,
             D=head_dim,
-            ROPE_DIM=rope_dim,
             SPARSE_SEQ_LEN=sparse_seq_len,
-            TOPK=topk,
             SCALE=scale,
-            HAS_CU_SEQLENS=has_cu_seqlens,
+            int64_offsets=pair_queries.shape[1] * heads > 2**31 - 128,
+            TILE=tile,
             BLOCK_D=block_d,
-            DENSE_TILE_QUERIES=0,
+            query_rope_rows=query_rope_desc,
+            sparse_rope_ptr=sparse_rope,
+            grad_sparse_rope_ptr=grad_sparse_rope,
+            SPARSE_ROPE_STRIDES=optional_strides(sparse_rope),
+            GRAD_SPARSE_ROPE_STRIDES=optional_strides(grad_sparse_rope),
+            ROPE_DIM=rope_dim,
             autotune=autotune,
         )
-        grad_sparse_kv = grad_sparse_kv_fp32.to(sparse_kv.dtype)
-        if rope_dim:
-            grad_sparse_rope = grad_sparse_rope_fp32.to(sparse_rope.dtype)
+        if combined_pool:
+            grad_sparse_kv = (grad_sparse_kv.to(torch.float32) + _reduce_shared_local(grad_local_kv, torch.float32)).to(
+                sparse_kv.dtype
+            )
+            grad_local_kv = None
     else:
-        if rope_dim:
-            # The paired forward skips this map on the default atomic path.
+        if selected_queries is None or block_offsets is None:
+            # Build the reverse map lazily only on paths that consume it.
             selected_queries, block_offsets = _build_index_query_map(
                 kv_indices, sparse_seq_len, cu_seqlens, cu_seqlens_k
             )
@@ -1240,19 +1462,24 @@ def _launch_backward(
             autotune=autotune,
             **rope_args,
         )
-        if combined_pool:
+        if combined_pool and not use_shared_local:
             grad_sparse_kv_partials.add_(grad_local_kv)
             grad_local_kv = None
         grad_sparse_kv = (grad_sparse_kv_partials.sum(dim=1, keepdim=True) if share_kv else grad_sparse_kv_partials).to(
             sparse_kv.dtype
         )
+        if combined_pool and use_shared_local:
+            grad_sparse_kv = (grad_sparse_kv.to(torch.float32) + _reduce_shared_local(grad_local_kv, torch.float32)).to(
+                sparse_kv.dtype
+            )
+            grad_local_kv = None
         if rope_dim:
             grad_sparse_rope = grad_sparse_rope_partials.sum(dim=1, keepdim=True).to(sparse_rope.dtype)
 
     if share_kv and window and not combined_pool:
-        grad_local_kv = grad_local_kv.sum(dim=1, keepdim=True).to(local_kv.dtype)
+        grad_local_kv = _reduce_shared_local(grad_local_kv, local_kv.dtype)
         if rope_dim:
-            grad_local_rope = grad_local_rope.sum(dim=1, keepdim=True)
+            grad_local_rope = _reduce_shared_local(grad_local_rope, local_rope.dtype)
 
     return (
         grad_query,
@@ -1331,11 +1558,22 @@ def _launch_grouped_backward(
     has_cu_seqlens = cu_seqlens is not None
     num_documents = cu_seqlens.numel() - 1 if has_cu_seqlens else 0
     sparse_backward = topk > 0 and sparse_seq_len > 0
-    tile = 32
+    keys_per_doc = sparse_seq_len / max(1, num_documents)
+    tile = (
+        64
+        if (
+            head_dim <= 128
+            and sparse_seq_len >= 64
+            and topk >= 1024
+            and topk / max(1.0, keys_per_doc) >= 0.125
+            and batch * kv_heads * triton.cdiv(sparse_seq_len, 64) >= 256
+        )
+        else 32
+    )
     use_atomic = (
         sparse_backward
         and not torch.are_deterministic_algorithms_enabled()
-        and _prefer_atomic_dsparse_kv(group, head_dim, v_is_k, topk, sparse_seq_len / max(1, num_documents), tile)
+        and _prefer_atomic_dsparse_kv(group, head_dim, v_is_k, topk, keys_per_doc, tile)
     )
     key_major = sparse_backward and not use_atomic
     if key_major and batch * heads * seq_len >= 2**31:
@@ -1361,8 +1599,8 @@ def _launch_grouped_backward(
     selected_rows, selected_counts, masks, spans = resolve_selected_rows(
         kv_indices, sparse_seq_len, cu_seqlens, cu_seqlens_k, mask_words=mask_words
     )
-    # rowsum(dO * O) for the key-major and dense sparse passes, laid out like the LSE.
-    store_delta = key_major or dense_shape is not None
+    # rowsum(dO * O) for key-major, atomic, and dense sparse passes, laid out like the LSE.
+    store_delta = sparse_backward or dense_shape is not None
     delta = torch.empty(lse.shape, dtype=lse.dtype, device=lse.device) if store_delta else None
     tile_spans = None
     num_dense_tiles = 0
@@ -1456,8 +1694,8 @@ def _launch_grouped_backward(
         H=heads,
         KV_HEADS=kv_heads,
         V_IS_K=v_is_k,
-        # Only the key-major pass reads gather queries' rowsum; dense rows come from BWD_DQ_DENSE.
-        STORE_DELTA=key_major,
+        # Key-major and atomic sparse dK/dV both read gather queries' rowsum; dense rows come from BWD_DQ_DENSE.
+        STORE_DELTA=sparse_backward,
         S=seq_len,
         D=head_dim,
         ROPE_DIM=0,
@@ -1608,9 +1846,9 @@ def _launch_grouped_backward(
             kv_indices,
             cu_seqlens,
             cu_seqlens_k,
-            output,
             grad_output,
             lse,
+            delta,
             grad_sparse_kv_fp32,
             grad_sparse_v_fp32,
             None,
@@ -1638,7 +1876,9 @@ def _launch_grouped_backward(
             TOPK=topk,
             SCALE=scale,
             HAS_CU_SEQLENS=has_cu_seqlens,
+            int64_offsets=topk + 64 - 1 >= 2**31,
             BLOCK_D=block_d,
+            split_k=sparse_atomic_split_k(batch, seq_len, kv_heads, topk),
             tile_spans_ptr=tile_spans,
             DENSE_TILE_QUERIES=tile_queries,
             autotune=autotune,
@@ -1664,13 +1904,8 @@ def _launch_grouped_backward(
             TensorDescriptor.from_tensor(rows if can_use_tma(rows) else rows.clone(), [1, block_d])
             for rows in (query.view(-1, head_dim), grad_output.view(-1, head_dim))
         )
-        # Two 4-warp CTAs per SM overlap one CTA's gathers with the other's MMAs; software
-        # pipelining instead needs a third gather buffer and drops to one CTA per SM. 8 warps
-        # were never more than noise faster on B200 and up to 46% slower on 32k-token
-        # documents, so this one fixed config launches without tuning.
-        block_m = 64
         launch_addressed(
-            _gather_attn_bwd_dsparse_kv_grouped[(triton.cdiv(sparse_seq_len, tile), kv_heads, batch)],
+            BWD_DSPARSE_KV_GROUPED[(triton.cdiv(sparse_seq_len, tile), kv_heads, batch)],
             query_desc,
             sparse_kv,
             sparse_values,
@@ -1697,16 +1932,15 @@ def _launch_grouped_backward(
             SPARSE_SEQ_LEN=sparse_seq_len,
             SCALE=scale,
             # A tile starts at an arbitrary (pair, group head) row: include the masked tail.
-            int64_offsets=pair_queries.shape[1] * group > 2**31 - block_m,
+            int64_offsets=pair_queries.shape[1] * group > 2**31 - 128,
             TILE=tile,
-            BLOCK_M=block_m,
             BLOCK_D=block_d,
             grad_dense_kv_ptr=grad_dense_kv,
             grad_dense_v_ptr=grad_dense_v,
             GRAD_DENSE_STRIDES=None if grad_dense_kv is None else grad_dense_kv.stride(),
             ADD_DENSE=grad_dense_kv is not None,
-            num_warps=4,
-            num_stages=1,
+            ROPE_DIM=0,
+            autotune=autotune,
         )
 
     return (

@@ -153,25 +153,18 @@ def test_auto_fallback_reserves_only_triton_tape(monkeypatch, fallback, recomput
             kernel_options={"bwd_recompute_p": recompute},
         )
     maps = [t for t in saved if t.dtype == torch.int32 and t.ndim == 2]
-    assert len(maps) == 2
+    # Triton builds reverse maps lazily in backward only when a deterministic/generic schedule consumes them.
+    assert not maps
     assert all(t.device.type == "cuda" for t in saved)
-    assert sum(t.numel() * t.element_size() for t in maps) == (8192 * 32 + 8192 + 1) * 4
     # Q, local KV, sparse KV, output only: no additional BF16 FA4 KV/residual/P buffers.
     assert sum(t.dtype == torch.bfloat16 for t in saved) == 4
 
 
 @pytest.mark.parametrize("tokens,offset_dtype", [(2**30 - 1, torch.int32), (2**30, torch.int64)])
 def test_reverse_map_tape_widths(tokens, offset_dtype):
-    from attn_gym.sparse.gather_attn.impl.ops import _gather_attn_fwd_op
+    from attn_gym.sparse.gather_attn.impl.routing import query_map_offset_dtype
 
-    with FakeTensorMode():
-        q = torch.empty(1, 1, tokens, 16, device="cuda")
-        kv = torch.empty(1, 1, 7, 16, device="cuda")
-        indices = torch.empty(1, tokens, 2, dtype=torch.int32, device="cuda")
-        _, _, (queries, offsets) = _gather_attn_fwd_op(
-            q, kv, None, indices, None, None, None, 0, True, 1.0, True, "triton", autotune=False
-        )
-    assert (queries.dtype, offsets.dtype) == (torch.int32, offset_dtype)
+    assert query_map_offset_dtype(tokens, 2) == offset_dtype
 
 
 def test_reference_implementation_is_honored(cuda_inputs, fa4_available, monkeypatch):

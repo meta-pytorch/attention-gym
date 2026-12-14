@@ -597,14 +597,14 @@ def test_grouped_cuda_graph_replays_new_inputs(monkeypatch, base, mode):
     """
     _force_mode(monkeypatch, mode)
     key_major_launches = []
-    key_major_launch = backward._gather_attn_bwd_dsparse_kv_grouped
+    key_major_launch = backward.BWD_DSPARSE_KV_GROUPED
 
     class CountingLaunch:
         def __getitem__(self, grid):
             key_major_launches.append(grid)
             return key_major_launch[grid]
 
-    monkeypatch.setattr(backward, "_gather_attn_bwd_dsparse_kv_grouped", CountingLaunch())
+    monkeypatch.setattr(backward, "BWD_DSPARSE_KV_GROUPED", CountingLaunch())
     if base != "window":
         inputs, options = _dense_tile_inputs(24, 2, 256, True, True, base == "all-dense", "short")
     else:
@@ -840,6 +840,68 @@ def test_tile_query_map_counts_every_valid_selection(packed, dtype, dense, wide_
                 previous_query = query
                 actual += [(tile_index * tile + bit, query) for bit in range(tile) if bits >> bit & 1]
         assert sorted(actual) == sorted(expected_pairs)
+
+
+@pytest.mark.parametrize("sparse_tokens", [150, 2048], ids=["prefix", "sorted"])
+def test_tile_query_map_tile64_bit63_and_repeats(sparse_tokens):
+    """TILE=64 packs 64-bit masks (including sign bit 63) for both prefix and sorted maps."""
+    from attn_gym.sparse.gather_attn.impl.triton.key_major_backward import build_tile_query_map
+    from attn_gym.sparse.gather_attn.impl.triton.primitives import resolve_selected_rows
+
+    batch, tokens, topk, tile = 2, 16, 130, 64
+    generator = torch.Generator(device="cuda").manual_seed(7)
+    indices = torch.randint(
+        -1, sparse_tokens, (batch, tokens, topk), device="cuda", dtype=torch.int32, generator=generator
+    )
+    # Explicitly hit bit 63 (key % 64 == 63) and repeated keys across multiple tiles.
+    indices[:, :, 0] = 63
+    indices[:, :, 1] = 63
+    indices[:, :, 2] = 127
+    indices[:, :, 3] = 0
+    selected_rows, selected_counts, _, _ = resolve_selected_rows(indices, sparse_tokens, None, None)
+    pair_queries, pair_masks, tile_offsets = build_tile_query_map(selected_rows, selected_counts, sparse_tokens, tile)
+    assert pair_masks.dtype == torch.int64
+    pair_queries, pair_masks = pair_queries.cpu(), pair_masks.cpu()
+    tile_offsets, indices = tile_offsets.cpu(), indices.cpu()
+    for b in range(batch):
+        expected_pairs = [(key, q) for q in range(tokens) for key in indices[b, q].tolist() if 0 <= key < sparse_tokens]
+        actual = []
+        for tile_index in (tile_offsets[b, 1:] > tile_offsets[b, :-1]).nonzero().flatten().tolist():
+            for pair in range(tile_offsets[b, tile_index], tile_offsets[b, tile_index + 1]):
+                query, bits = pair_queries[b, pair].item(), pair_masks[b, pair].item()
+                assert bits != 0
+                actual += [(tile_index * tile + bit, query) for bit in range(tile) if (bits >> bit) & 1]
+        assert sorted(actual) == sorted(expected_pairs)
+
+
+@pytest.mark.parametrize("separate_values", [False, True], ids=["shared-v", "separate-v"])
+def test_grouped_tile64_backward_matches_reference(monkeypatch, separate_values):
+    """High-density D<=128 grouped backward selects TILE=64 and matches the FP64 reference."""
+    seen_tiles = []
+    real_build = backward.build_tile_query_map
+
+    def spy_build(*args, **kwargs):
+        seen_tiles.append(args[3] if len(args) > 3 else kwargs["tile"])
+        return real_build(*args, **kwargs)
+
+    monkeypatch.setattr(backward, "build_tile_query_map", spy_build)
+    inputs = make_gather_attn_test_inputs(
+        batch=2,
+        heads=16,
+        kv_heads=4,
+        head_dim=64,
+        tokens=32,
+        sparse_tokens=2048,
+        topk=1024,
+        separate_values=separate_values,
+        dtype=torch.bfloat16,
+    )
+    # Include bit-63 keys and duplicates so int64 mask shifts are exercised end-to-end.
+    inputs["kv_indices"][:, :, 0] = 63
+    inputs["kv_indices"][:, :, 1] = 63
+    inputs["kv_indices"][:, :, 2] = 127
+    _assert_matches_reference(inputs, "deterministic", sliding_window_size=8)
+    assert seen_tiles and set(seen_tiles) == {64}
 
 
 def _limit_flat_scans(monkeypatch, slice_length):
