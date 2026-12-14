@@ -467,6 +467,7 @@ def chain_buffers(
     state_x: torch.Tensor | None = None,
     state_m: torch.Tensor | None = None,
     scalar_transition: bool = False,
+    prefixes: bool = False,
 ) -> dict:
     """Piece table, work-item tables, scheduler rings and FP32 piece states of an exact chain
     of ``piece_slots`` slots (``PieceTable.slots``). ``state_x`` and ``state_m`` place the
@@ -483,13 +484,6 @@ def chain_buffers(
     def state(dim: int = dim_v) -> torch.Tensor:
         return torch.empty(piece_slots, heads_out, dim, dim_k, dtype=torch.float32, device=device)
 
-    if state_m is None:
-        state_m = (
-            torch.empty(piece_slots, heads_out, dtype=torch.float32, device=device)
-            if scalar_transition
-            else state(dim_k)
-        )
-
     buffers = {
         "cu_pieces": words(table.cu_pieces, piece_slots + 1),
         "main_rows": words(table.main_rows, num_seqs + 1),
@@ -498,10 +492,17 @@ def chain_buffers(
         "summary_count": words(table.summary_count, 1),
         "work_items": work_item_table(piece_slots * heads_out, device),
         "work_items_summary": work_item_table(table.item_rows, device),
-        "state_h": None if backward and state_x is not None else state(),
-        "state_m": state_m,
         "state_x": state() if state_x is None else state_x,
     }
+    if not prefixes:
+        buffers["state_h"] = None if backward and state_x is not None else state()
+        if state_m is None:
+            state_m = (
+                torch.empty(piece_slots, heads_out, dtype=torch.float32, device=device)
+                if scalar_transition
+                else state(dim_k)
+            )
+        buffers["state_m"] = state_m
     # KDA's summary claims work from a counter; GDN's is one-shot. The prologue zeroes
     # all counters in one contiguous buffer before their respective kernels launch.
     schedulers = int32(2 * (1 + summary_scheduler + backward), device)
