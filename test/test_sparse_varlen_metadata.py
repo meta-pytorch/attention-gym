@@ -25,12 +25,12 @@ def _indices(batch, tokens, slots, dtype, layout="contiguous", device="cuda"):
 @pytest.mark.parametrize(
     "dtype,batch,slots,candidates,q_offsets,k_offsets,layout,window",
     [
-        (torch.int64, 2, 257, 9, None, None, "strided", 31),
+        (torch.int64, 2, 1025, 9, None, None, "strided", 31),
         (torch.int32, 1, 7, 9, None, None, "transposed", 31),
         (torch.int32, 1, 7, 0, None, None, "contiguous", 31),
         (torch.int32, 2, 0, 9, None, None, "contiguous", 31),
         (torch.int64, 2, 0, 9, None, None, "strided", 0),
-        (torch.int64, 1, 257, 9, [0, 0, 3, 12, 12, 17, 17], [0, 0, 0, 2, 2, 3, 3], "strided", 31),
+        (torch.int64, 1, 1025, 9, [0, 0, 3, 12, 12, 17, 17], [0, 0, 0, 2, 2, 3, 3], "strided", 31),
         (torch.int32, 1, 7, 9, [0, 0, 3, 12, 12, 17, 17], [0, 0, 0, 2, 2, 3, 3], "transposed", 1),
         (torch.int32, 1, 0, 9, [0, 0, 3, 12, 12, 17, 17], [0, 0, 0, 2, 2, 3, 3], "contiguous", 31),
         (torch.int32, 1, 7, 0, [0, 0, 0], [0, 0, 0], "contiguous", 31),
@@ -169,7 +169,7 @@ def test_preparation_forced_int64_offsets(monkeypatch):
     from attn_gym.sparse.gather_attn.impl import indices as gather_indices
     from attn_gym.sparse.indexer.impl import triton as indexer_triton
 
-    indices = _indices(1, 19, 257, torch.int64, "strided", device)
+    indices = _indices(1, 19, 1025, torch.int64, "strided", device)
     cu_q = torch.tensor([0, 3, 12, 17], device="cuda", dtype=torch.int32)
     cu_k = torch.tensor([0, 0, 2, 3], device="cuda", dtype=torch.int32)
     monkeypatch.setattr(utils, "force_int64_offsets", False)

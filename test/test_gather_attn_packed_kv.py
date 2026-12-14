@@ -55,6 +55,16 @@ def test_packed_kv_permutation_and_inverse(tokens, candidates, q_offsets, k_offs
     for result, reference in zip(actual_grads, expected_grads):
         torch.testing.assert_close(result, reference, atol=0, rtol=0)
 
+    packed_only, no_q, no_k = pack_kv(local, sparse, cu_q, cu_k, build_cu_seqlens=False)
+    assert no_q is None and no_k is None
+    torch.testing.assert_close(packed_only, expected, atol=0, rtol=0)
+
+    cast_grads = unpack_kv(grad, local.shape, sparse.shape, cu_q, cu_k, dtype=torch.bfloat16)
+    for result, reference in zip(cast_grads, expected_grads, strict=True):
+        assert result.dtype == torch.bfloat16
+        assert result.is_contiguous()
+        torch.testing.assert_close(result, reference.to(torch.bfloat16), atol=0, rtol=0)
+
 
 def test_packed_kv_reuses_kernel_across_lengths(triton_compiles):
     """New token, candidate and document counts reuse the single- or multi-document kernel."""
@@ -65,9 +75,12 @@ def test_packed_kv_reuses_kernel_across_lengths(triton_compiles):
         local = torch.randn(1, 1, tokens, 24, device="cuda", requires_grad=True)
         sparse = torch.randn(1, 1, tokens // 3, 24, device="cuda", requires_grad=True)
         packed, _, _ = pack_kv(local, sparse, cu_q, cu_k)
+        pack_kv(local, sparse, cu_q, cu_k, build_cu_seqlens=False)
         unpack_kv(torch.ones_like(packed), local.shape, sparse.shape, cu_q, cu_k)
-    # Packing and unpacking each build one binary for one document and one for several.
-    assert triton_compiles["_pack_kv_kernel"] == 4
+        unpack_kv(torch.ones_like(packed), local.shape, sparse.shape, cu_q, cu_k, dtype=torch.bfloat16)
+    # Packing (with/without cu_seqlens) and unpacking (same/cast dtype) each build one
+    # binary for one document and one for several.
+    assert triton_compiles["_pack_kv_kernel"] == 8
 
 
 def test_packed_kv_replay_changes_document_boundaries():

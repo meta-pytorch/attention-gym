@@ -26,6 +26,8 @@ import torch
 
 from attn_gym._backends.arch import SM100_KERNELS_REQUIREMENT, runs_sm100_kernels
 
+from .ops import _output_buffer
+
 # ---------------------------------------------------------------------------
 # Validation
 # ---------------------------------------------------------------------------
@@ -223,7 +225,7 @@ def _launch_forward(
         else:
             from .packed_kv import launch_pack_kv
 
-            kv_rope, _, _ = launch_pack_kv(local_rope, sparse_rope, cu_seqlens, cu_seqlens_k)
+            kv_rope, _, _ = launch_pack_kv(local_rope, sparse_rope, cu_seqlens, cu_seqlens_k, build_cu_seqlens=False)
     operands = _sparse_mla_operands(q, kv, q_rope, kv_rope)
     operands = {name: None if tensor is None else tensor.detach() for name, tensor in operands.items()}
     operands["qv"].requires_grad_(needs_backward)
@@ -287,17 +289,14 @@ def _launch_backward(
 ]:
     if local_kv is None and sparse_kv.shape[2] == 0:
         # FA4 forward returns no probability or residual state for an empty pool.
-        return tuple(
-            None if tensor is None else tensor.new_zeros(tensor.shape)
-            for tensor in (
-                query,
-                sparse_kv,
-                local_kv,
-                query_rope,
-                sparse_rope,
-                local_rope,
-                attention_sink,
-            )
+        return (
+            _output_buffer(query, "cute").zero_(),
+            sparse_kv.new_zeros(sparse_kv.shape),
+            None,
+            None if query_rope is None else _output_buffer(query_rope, "cute").zero_(),
+            None if sparse_rope is None else sparse_rope.new_zeros(sparse_rope.shape),
+            None,
+            None if attention_sink is None else attention_sink.new_zeros(attention_sink.shape),
         )
     _check_backward_mode()
     from flash_attn.cute.interface import _flash_attn_bwd_sparse_mla
@@ -305,24 +304,22 @@ def _launch_backward(
     from .packed_kv import launch_unpack_kv
 
     kv, indices, cu_q, cu_kv, p, row_max, o_lo, kv_rope = state
+    packed = cu_seqlens is not None
     if local_kv is None:
-        kv = _sequence_major(sparse_kv, cu_seqlens is not None)
-        kv_rope = _sequence_major(sparse_rope, cu_seqlens is not None)
-    q = query.permute(0, 2, 1, 3)
-    out = output.permute(0, 2, 1, 3)
-    dout = grad_output.permute(0, 2, 1, 3)
+        kv = _sequence_major(sparse_kv, packed)
+        kv_rope = _sequence_major(sparse_rope, packed)
+    q = _sequence_major(query, packed)
+    out = _sequence_major(output, packed)
+    dout = _sequence_major(grad_output, packed)
     native_lse = lse.permute(0, 2, 1)
-    if cu_seqlens is not None:
-        q = q.squeeze(0)
-        out, dout, native_lse = out.squeeze(0), dout.squeeze(0), native_lse.squeeze(0)
-    # FA4 writes each query-component gradient directly into its final-layout buffer.
-    grad_query = query.new_empty(query.shape)
-    native_grad_query = grad_query.permute(0, 2, 1, 3)
-    if cu_seqlens is not None:
-        native_grad_query = native_grad_query.squeeze(0)
-    grad_query_rope = None if query_rope is None else query_rope.new_empty(query_rope.shape)
+    if packed:
+        native_lse = native_lse.squeeze(0)
+    # Allocate query gradients sequence-major (matching forward output) so FA4's
+    # dQdQv TMA stores write contiguous head tiles instead of striding across S.
+    grad_query = _output_buffer(query, "cute")
+    grad_query_rope = None if query_rope is None else _output_buffer(query_rope, "cute")
     _, dk, dv, _, dsink = _flash_attn_bwd_sparse_mla(
-        **_sparse_mla_operands(q, kv, _sequence_major(query_rope, cu_seqlens is not None), kv_rope),
+        **_sparse_mla_operands(q, kv, _sequence_major(query_rope, packed), kv_rope),
         out=out,
         dout=dout,
         lse=native_lse,
@@ -335,8 +332,8 @@ def _launch_backward(
         cu_seqlens_q=cu_q,
         cu_seqlens_k=cu_kv,
         recompute_p=bwd_recompute_p,
-        dqv=native_grad_query,
-        dq=_sequence_major(grad_query_rope, cu_seqlens is not None),
+        dqv=_sequence_major(grad_query, packed),
+        dq=_sequence_major(grad_query_rope, packed),
     )
 
     # FA4 may return FP32 scatter accumulators. The public autograd wrapper normally
@@ -347,17 +344,18 @@ def _launch_backward(
                 None if local is None else local.new_zeros(local.shape),
                 None if sparse is None else sparse.new_zeros(sparse.shape),
             )
-        grad = grad.to(sparse.dtype)
         if local is None:
-            native = grad.unsqueeze(0) if cu_seqlens is not None else grad
-            return None, native.permute(0, 2, 1, 3).clone(memory_format=torch.contiguous_format)
+            # With one KV head, dense (B, S, 1, D) and varlen (S, 1, D) share contiguous
+            # layout with (B, 1, S, D); cast once directly without a second copy.
+            casted = grad.to(sparse.dtype, memory_format=torch.contiguous_format)
+            return None, casted.reshape(sparse.shape)
         if cu_seqlens is None:
-            grad = grad.permute(0, 2, 1, 3)
-            return (
-                grad[:, :, : local.shape[2]].clone(memory_format=torch.contiguous_format),
-                grad[:, :, local.shape[2] :].clone(memory_format=torch.contiguous_format),
-            )
-        return launch_unpack_kv(grad, local.shape, sparse.shape, cu_seqlens, cu_seqlens_k)
+            # Slice before casting so we avoid allocating/converting a combined bf16 buffer.
+            local_len = local.shape[2]
+            grad_local = grad[:, :local_len].to(local.dtype, copy=True, memory_format=torch.contiguous_format)
+            grad_sparse = grad[:, local_len:].to(sparse.dtype, copy=True, memory_format=torch.contiguous_format)
+            return grad_local.reshape(local.shape), grad_sparse.reshape(sparse.shape)
+        return launch_unpack_kv(grad, local.shape, sparse.shape, cu_seqlens, cu_seqlens_k, dtype=sparse.dtype)
 
     grad_local, grad_sparse = split_grad(dv, local_kv, sparse_kv)
     grad_local_rope, grad_sparse_rope = split_grad(dk, local_rope, sparse_rope)

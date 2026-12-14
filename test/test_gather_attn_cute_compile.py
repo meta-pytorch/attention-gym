@@ -142,6 +142,8 @@ def test_compiled_aliases_use_fa4(fa4_launches, window):
     [
         (64, True, True, True),
         (64, True, True, False),
+        (64, False, True, True),
+        (64, False, True, False),
         (None, False, False, True),
         (0, False, False, True),
     ],

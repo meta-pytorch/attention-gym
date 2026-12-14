@@ -89,7 +89,7 @@ def build_gather_indices(
         return indices
     with torch.cuda.device(kv_indices.device):
         launch_addressed(
-            _build_gather_indices_kernel[(tokens, triton.cdiv(slots, 256), batch)],
+            _build_gather_indices_kernel[(tokens, triton.cdiv(slots, 1024), batch)],
             kv_indices,
             indices,
             cu_seqlens,
@@ -103,7 +103,7 @@ def build_gather_indices(
             slots,
             cu_seqlens is not None,
             has_local,
-            BLOCK=256,
+            BLOCK=1024,
             num_warps=4,
         )
     return indices
