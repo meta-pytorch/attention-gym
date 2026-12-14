@@ -92,6 +92,7 @@ def chain_forward_host(
     tma_slots: cute.Tensor,
     stream: cuda.CUstream,
 ) -> None:
+    prefill_op, prefill_sms = prefill_cfg
     piece_chain.launch_chain_tables(
         B_T,
         piece_slots,
@@ -111,6 +112,9 @@ def chain_forward_host(
         rows=tinv_rows,
         row_count=tinv_row_count,
         rows_b_t=B_T,
+        # The prefill runs a CTA per SM and each summary a CTA per row: up to one row per SM,
+        # order cannot shorten the critical path, so the tables skip the sort.
+        num_ctas=prefill_sms,
     )
     tinv_op, tinv_sms = tinv_cfg
     tinv_op.launch(
@@ -153,7 +157,6 @@ def chain_forward_host(
         None,
         stream,
     )
-    prefill_op, prefill_sms = prefill_cfg
     prefill_op.launch(
         q,
         k,
