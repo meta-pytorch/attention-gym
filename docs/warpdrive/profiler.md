@@ -147,8 +147,5 @@ Run these as `python examples/profiler/<name>.py`:
 - `cute_profiler_buffering.py`: one versus two stages, with pipeline analysis.
 - `measure_profiler_overhead.py`: the same kernel with profiling disabled and enabled.
 
-Implementation references: `attn_gym/warpdrive/{tracing,trace_session,pipeline_plan}.py` for
-warpdrive integration; and
-`test/profiler/` for recorder and analysis tests. The
-[`Qwen trace example`](https://github.com/meta-pytorch/attention-gym/blob/main/attn_gym/warpdrive/examples/qwen_megakernel/trace.py)
-shows instruction-row grouping and cross-CTA flows.
+See `attn_gym/warpdrive/{tracing,trace_session,pipeline_plan}.py` for warpdrive integration
+and `test/profiler/` for recorder and analysis tests.

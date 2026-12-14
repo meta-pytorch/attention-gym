@@ -234,6 +234,9 @@ porting a kernel. Docs live under [`docs/warpdrive/`](docs/warpdrive/index.md) a
 the checkout being used. Fuzz report labels name cases in `test/warpdrive_fuzz/{static,mutate}.py`;
 they are not a public error-code API.
 
+Keep the [Qwen3-0.6B megakernel](docs/warpdrive/examples.md#qwen3-decode-megakernel) a dense,
+batch-one teaching example. Model families, chat and serving are outside its scope.
+
 Warpdrive kernels compile through `jit_cache` with two extra rules:
 
 - Pass a kernel's static choices to its constructor: the key is the constructor call, and a
@@ -296,8 +299,6 @@ before changing the covered subsystem:
   int64 address arithmetic for every Triton kernel, its launcher and workspaces, with the IR check.
 - [`authoring-warpdrive`](.agents/skills/authoring-warpdrive/SKILL.md) —
   every new CuTeDSL kernel, warp-specialized or one uniform role, and ports to warpdrive.
-- [`adding-megakernel-model`](.agents/skills/adding-megakernel-model/SKILL.md) —
-  a new model on the shared decode megakernel package (`attn_gym/warpdrive/examples/megakernel/`).
 - [`adding-linear-attention-variants`](.agents/skills/adding-linear-attention-variants/SKILL.md) —
   GDN/KDA parity checklist, landing order, numerical contract, and kernel pitfalls for a new
   `attn_gym.linear` variant or execution path.

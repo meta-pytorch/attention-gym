@@ -1,6 +1,9 @@
-"""The Qwen3 decode megakernel's base: scratch layout, ``QwenDecodeMegakernel`` and its compile
-function, over the shared megakernel package (``examples.megakernel``: tile geometry, tagged
-words, the CUDA-core GEMV engine). See ``qwen_megakernel``."""
+"""One persistent launch per Qwen3-0.6B layer, then the tied LM head.
+
+The host assigns each CTA a dependency-ordered list of (opcode, layer, tile, split)
+rows. Warp 8 streams the row's weights or KV blocks into the same TMA ring while
+warps 0–7 poll for activations, consume stages, and publish the row's results.
+"""
 
 import math
 from dataclasses import dataclass
@@ -8,19 +11,14 @@ from dataclasses import dataclass
 import cutlass
 from cuda.bindings import driver as cuda
 from cutlass import BFloat16, Float32, Int32, Int64, cute
-from cutlass._mlir.extras import types as T
-from cutlass._mlir_helpers.arith import bitcast
 from cutlass.cute.nvgpu import cpasync
 
 from attn_gym.warpdrive import (
-    AtomicPersistent,
     Consumer,
     Local,
     NamedBarrier,
     Producer,
-    ProtocolError,
     Ring,
-    RoleConfig,
     SmemPlan,
     StageView,
     StaticPersistent,
@@ -28,191 +26,94 @@ from attn_gym.warpdrive import (
     Warps,
     WarpSpecialized,
     WorkCursor,
+    WorkMap,
     WorkStream,
     role,
 )
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
-from attn_gym.warpdrive.examples.megakernel.attention import (
-    EMPTY_MAX,
-    head_vec,
-    merge_states,
-    split_blocks,
-    split_scales,
-    stage_row,
-)
-from attn_gym.warpdrive.examples.megakernel.constants import (
+from attn_gym.warpdrive.primitives.tma_tiles import tma_partition_tiles
+
+from .attention import attention, combine_attention, publish_empty_partial, split_blocks
+from .ref import QwenConfig
+from .tagged import advance_epoch, fetch, publish
+from .tiles import (
     BLOCK,
     COMPUTE_THREADS,
     COMPUTE_WARPS,
     HEAD_DIM,
     LOG2E,
     ROWS,
-    SMEM_BYTES,
+    ROWS_PER_WARP,
     STAGE_BYTES,
     TILE_K,
-)
-from attn_gym.warpdrive.examples.megakernel.gemv import gemv_tile, owns_pair, owns_row, pair_value
-from attn_gym.warpdrive.examples.megakernel.regmath import (
     bf16_round,
+    gemv_tile,
     group_sum,
+    load_tiles,
     load_vec,
     store_vec,
 )
-from attn_gym.warpdrive.examples.megakernel.ring import (
-    kv_stages,
-    load_tiles,
-    ring_stages,
-    tma_partition,
-    weight_stages,
-)
-from attn_gym.warpdrive.examples.megakernel.table import InstructionTable
-from attn_gym.warpdrive.examples.megakernel.tagged import (
-    advance_epoch,
-    fetch,
-    publish,
-    scratch_offsets,
-    tagged_views,
-)
-from attn_gym.warpdrive.examples.qwen_megakernel.ref import QwenConfig
 
-# Every size but the head dimension (the package's HEAD_DIM) comes from the model
-# (QwenDecodeMegakernel, check_model).
 QWEN3_0_6B = QwenConfig()
-ATTN_SCALE = HEAD_DIM**-0.5
-O_SPLITS, DOWN_SPLITS = 4, 4  # split-K of o_proj (a quarter of the q heads each) and down
-LM_TILES = 8  # row tiles per LM-head item (batched or claimed; see schedule.lm_tiles)
-# Default KV splits. GB200, CUDA-graph medians in us at ctx 1024 / 8192, splits 4, 8, 16:
-# 8B (16 attention row groups) 2916 / 3759, 2937 / 3347, 3033 / 3417; 14B (40 groups)
-# 4624 / 5843, 4750 / 5613, 5111 / 5787; 32B (32 groups) 10435 / 13180, 10654 / 12035,
-# 11496 / 12509. Fewer splits win short contexts, 8 balances both.
-ATTN_ROWS, MIN_SPLITS = 128, 8
-REDUCE_TOKENS = 4  # batched residual reduce: tokens per poll
-POLL_WORDS = 32  # prologue: tagged words per thread per poll (bounds registers)
-PART_ELEMENTS = 8  # batch-one gate/up: residual elements (5 words each) per poll
-EXPERT_GROUPS = 4  # batched MoE: rows per expert, each a quarter of its gate/up or down tiles
-# Reason for the compute role's thread-sync fence skips (tcgen05 engines; the CUDA-core one
-# issues no tcgen05 ops, so they are no-ops there).
-COMPUTE_TMEM_FENCED = (
-    "the compute warps touch TMEM only in the engine's acc loads, which the acc wait and release fence"
-)
-
-QKV, ATTN, OPROJ, GATEUP, DOWN, LMHEAD, ROUTER, REDUCE, NORM = range(9)
-ALL_OPS = (QKV, ATTN, OPROJ, GATEUP, DOWN, LMHEAD, ROUTER, REDUCE, NORM)
-WORDS = 5  # op, layer, a, b, table row
-OP_NAMES = ("QKV", "ATTN", "OPROJ", "GATEUP", "DOWN", "LMHEAD", "ROUTER", "REDUCE", "NORM")
-SHARED_CHUNK = 64  # activation columns per epoch flag: one tcgen05 gate/up tile
-# Globaltimer records per role, launch and CTA: at least TRACE_EVENTS (headroom for the atomic
-# schedule's uneven claims; a static 0.6B launch gives a CTA ~5 rows), else TRACE_EVENTS_PER_ROW
-# per row of the launch CTA's share (a row records its work item and regions).
-TRACE_EVENTS, TRACE_EVENTS_PER_ROW = 256, 8
-WEIGHT_ATOMS = 6  # wqkv, wo, wgu, wd, LM head, router; the KV caches' atoms follow
+QKV, ATTN, OPROJ, GATEUP, DOWN, LMHEAD = range(6)
+O_SPLITS, DOWN_SPLITS = 4, 4
+SMEM_BYTES = 232448  # SM100's opt-in per-block limit; the runner queries its device
 
 
-def qkv_rows(model: QwenConfig) -> int:
-    """Rows of the fused [Wq; Wk; Wv]."""
-    return (model.num_q_heads + 2 * model.num_kv_heads) * HEAD_DIM
+@dataclass(frozen=True)
+class InstructionTable(WorkMap):
+    words = 4  # op, layer, tile, split
+    skips = True
 
+    def count64(self, space):
+        return Int64(space.shape[0])
 
-def mlp_width(model: QwenConfig) -> int:
-    """Columns of the MLP's activation: the intermediate size, or for a MoE model the routed
-    experts' activations side by side (slot s holds expert e_s's, scaled by its weight)."""
-    if model.is_moe:
-        return model.experts_per_token * model.moe_intermediate_size
-    return model.intermediate_size
+    def decode(self, index, space, state):
+        words = tuple(space[index, i] for i in range(self.words))
+        return words[0] >= 0, words, state  # a negative op pads a short CTA list
 
-
-def attention_groups(model: QwenConfig) -> tuple[int, int]:
-    """``(groups, per_row)``: an attention row serves ``per_row`` q heads of one kv head, 2
-    when the GQA group size is even (the kernel's register budget fits no more), else 1; a
-    layer has ``groups`` such rows per KV split. Each reads its kv head's KV blocks."""
-    per_row = 2 if model.num_q_heads // model.num_kv_heads % 2 == 0 else 1
-    return model.num_q_heads // per_row, per_row
+    def get_key(self) -> str:
+        return "qwen_instructions"
 
 
 class ScratchLayout:
-    """Offsets (in 64-bit words) of the tagged per-step intermediates."""
+    """Distinct per-layer ranges of tagged int64 words; vector-poll starts are 128 B aligned."""
 
-    def __init__(self, model: QwenConfig, splits: int, batch: int = 1, shared: bool = False):
-        layers, hidden = model.num_layers, model.hidden_size
-        groups, per_row = attention_groups(model)
-        # Every buffer has a leading token axis (``batch`` sequences decoded together).
-        self.shapes = {
-            "h_in": (batch, layers + 1, hidden),  # layer inputs (residual); [layers]: LM head's
-            "qkv": (batch, layers, qkv_rows(model)),
-            # Per attention row group (per_row q heads of one kv head) and KV split.
-            "attn_o": (batch, layers, groups, splits, per_row, HEAD_DIM),  # unnormalized O
-            "attn_ml": (batch, layers, groups, per_row, splits, 2),  # (m, l); log2 m
-            "o_part": (batch, layers, O_SPLITS, hidden),
-            # The residual after attention; h_in's per-token stride (layer [layers] unused).
-            "h_mid": (batch, layers + 1, hidden),
-            "act": (batch, layers, mlp_width(model)),
-            "d_part": (batch, layers, DOWN_SPLITS, hidden),
-            "router_logits": (batch, layers, model.num_experts or ROWS),  # MoE only
+    def __init__(self, op):
+        layers, h, g, s = op.layers, op.hidden, op.kv_heads, op.splits
+        shapes = {
+            "h_in": (layers + 1, h),  # last layer's output feeds the LM head
+            "qkv": (layers, op.qkv_rows),
+            "attn_o": (layers, g, s, op.per_row, HEAD_DIM),
+            "attn_ml": (layers, g, op.per_row, s, 2),  # log2 maxima and denominator sums
+            "o_part": (layers, O_SPLITS, h), "h_mid": (layers, h),
+            "act": (layers, op.inter), "d_part": (layers, DOWN_SPLITS, h),
+        }  # fmt: skip
+        self.ranges = {}
+        offset = 0
+        for name, shape in shapes.items():
+            n = math.prod(shape)
+            self.ranges[name] = (offset, n)
+            offset += (n + 15) // 16 * 16
+        self.size = offset
+
+    def views(self, scratch) -> dict:
+        return {
+            name: cute.make_tensor(scratch.iterator + offset, cute.make_layout((n,)))
+            for name, (offset, n) in self.ranges.items()
         }
-        # Batched MoE: the normalized MLP input per token, each expert's token list (count;
-        # entries t * top_k + rank; routing weights) and the per-(token, rank) down outputs.
-        moe_batch = model.is_moe and batch > 1
-        experts, top_k = model.num_experts or 1, model.experts_per_token or 1
-        self.shapes.update({
-            "x_mid": (batch, layers, hidden) if moe_batch else (1,),
-            "e_count": (layers, experts) if moe_batch else (1,),
-            "e_entry": (layers, experts, batch) if moe_batch else (1,),
-            "e_weight": (layers, experts, batch) if moe_batch else (1,),
-            "e_part": (batch, layers, top_k, hidden) if moe_batch else (1,),
-        })  # fmt: skip
-        # Shared inputs (QwenDecodeMegakernelTcStream): a flag per token of each normalized input
-        # (ln_in and ln_post per layer, then the final norm) and per act column chunk.
-        chunks = mlp_width(model) // SHARED_CHUNK
-        self.shapes.update({
-            "x_flags": (2 * layers + 1, batch) if shared else (1,),
-            "act_flags": (layers, chunks) if shared else (1,),
-        })  # fmt: skip
-        self.words = {name: math.prod(shape) for name, shape in self.shapes.items()}
-        self.offsets, self.size = scratch_offsets(self.words)
-
-
-class CudaCoreGemv:
-    """The GEMV engine on CUDA cores (the package's ``gemv``), batch one, in the engine protocol
-    the kernel dispatches through: ``compute_loop`` calls ``input_ready`` per GEMV row, ``gemv``
-    calls ``tile`` per 32-row tile and ``epilogue`` asks ``owns_row``, ``owns_pair`` and
-    ``pair_value``. Another engine (``tc.TcGen05Gemv``) supplies the same five."""
-
-    def input_ready(self, chans, new):
-        """Called by every compute thread for each GEMV row.
-        ``new`` is true when this CTA wrote and synchronized a new input; shared-input
-        readiness is handled by ``xload``."""
-        return chans
-
-    @cute.jit
-    def tile(self, p, chans, env, xbuf, k_tiles, warp, lane):
-        """``(values, row, chans)``: ``gemv_tile`` against ``p.xs[xbuf]`` (one value: this
-        engine runs batch one) over the weight ring ``chans[0]``."""
-        v, row, w = gemv_tile(chans[0], p.xs, xbuf, k_tiles, warp, lane)
-        return [v], row, (w, *chans[1:])
-
-    def owns_row(self, warp, lane):
-        return owns_row(lane)
-
-    def owns_pair(self, warp, lane):
-        return owns_pair(lane)
-
-    @cute.jit
-    def pair_value(self, v):
-        return pair_value(v)
 
 
 @dataclass(frozen=True)
 class MegakernelParams:
-    tma: tuple  # TMA atoms: wqkv, wo, wgu, wd, lm head, router, k cache, v cache
-    gmem: tuple  # their tile partitions: (TMA, row tiles, k tiles)
-    sW: StageView  # weight stage partition
-    sKV: StageView  # KV stage partition
-    xs: cute.Tensor  # (2, x_width) bf16 GEMV inputs, double-buffered by item
-    red: cute.Tensor  # (COMPUTE_WARPS,) fp32 block reduction
-    att: cute.Tensor  # (9, att_stride) fp32 per-warp attention states
-    qkvs: cute.Tensor  # ((per_row + 2) * HEAD_DIM,) fp32 an attention row's q heads, k and v
-    route: cute.Tensor  # (2, top_k) fp32 routing weights by rank, double-buffered by item
-    # Tagged int64 activations, flat row-major (ScratchLayout.shapes; see the *_index helpers).
+    tma: tuple  # wqkv, wo, wgu, wd, embed (LM head), k cache, v cache
+    gmem: tuple  # matching TMA partitions: (TMA, row tiles, column tiles)
+    sW: StageView
+    sKV: StageView
+    xs: cute.Tensor  # two shared GEMV input vectors, alternating on input changes
+    red: cute.Tensor  # one partial RMSNorm sum per warp
+    att: cute.Tensor  # per-warp online-softmax states, plus the new token's
+    qkvs: cute.Tensor  # the new token's two query heads, key and value
     h_in: cute.Tensor
     qkv: cute.Tensor
     attn_o: cute.Tensor
@@ -221,1337 +122,289 @@ class MegakernelParams:
     h_mid: cute.Tensor
     act: cute.Tensor
     d_part: cute.Tensor
-    router_logits: cute.Tensor
-    x_mid: cute.Tensor  # batched MoE (ScratchLayout)
-    e_count: cute.Tensor
-    e_entry: cute.Tensor
-    e_weight: cute.Tensor
-    e_part: cute.Tensor
-    x_flags: cute.Tensor  # shared-input epoch flags (ScratchLayout)
-    act_flags: cute.Tensor
-    exp: cute.Tensor  # batched MoE SMEM: the routing of a layer, then an expert row's tokens
-    logits: cute.Tensor  # (vocab,) fp32
-    state: cute.Tensor  # int32 (state_words,): step epoch, then per-launch CTA counts
-    step: cute.Tensor  # int32 [token, pos]
-    embed: cute.Tensor  # (vocab, hidden) bf16
-    ln_in: cute.Tensor  # (layers, hidden) bf16
+    logits: cute.Tensor
+    state: cute.Tensor  # epoch, then one completed-CTA counter per launch
+    step: cute.Tensor  # current token and position
+    embed: cute.Tensor
+    ln_in: cute.Tensor
     ln_post: cute.Tensor
-    q_norm: cute.Tensor  # (layers, HEAD_DIM) bf16
+    q_norm: cute.Tensor
     k_norm: cute.Tensor
-    final_norm: cute.Tensor  # (hidden,) bf16
-    rope: cute.Tensor  # (max_len, 2, HEAD_DIM) bf16 cos, sin
-    k_cache: cute.Tensor  # (layers * kv_heads * max_len, HEAD_DIM) bf16
+    final_norm: cute.Tensor
+    rope: cute.Tensor
+    k_cache: cute.Tensor
     v_cache: cute.Tensor
-    xscratch: cute.Tensor  # (ctas, x_slot) bf16 per-CTA GEMV inputs (QwenDecodeMegakernelTcStream)
-    xshared: cute.Tensor  # (shared_size,) bf16 inputs all CTAs read (QwenDecodeMegakernelTcStream)
-    launch: Int32  # this launch's index in the step: its layer, or ``layers`` for the LM head
-
-
-# The argument tensors in argument order: MegakernelParams fields, and the trace buffer.
-TENSOR_ARGS = (
-    "logits",
-    "state",
-    "step",
-    "trace_buffer",
-    "embed",
-    "ln_in",
-    "ln_post",
-    "q_norm",
-    "k_norm",
-    "final_norm",
-    "rope",
-    "k_cache",
-    "v_cache",
-    "xscratch",
-    "xshared",
-)
-
-
-def chunk_width(width: int, threads: int) -> int:
-    """The widest chunk (8, 4, 2 or 1 columns) that ``threads`` threads tile ``width`` columns with in
-    whole rounds; 8 keeps a GEMV input chunk one 16-byte group of ``x_index``."""
-    return next(c for c in (8, 4, 2, 1) if width % (threads * c) == 0)
+    launch: Int32
 
 
 class QwenDecodeMegakernel(WarpSpecialized):
-    rows, tile_k = ROWS, TILE_K  # a weight stage and work-item tile: rows x columns (16 KB)
-    x_tail = 0  # bf16 elements after each GEMV input that an engine may read
-    x_buffers = 2  # GEMV input buffers: the next row's input is written while one is read
-    max_batch = 1
-    streams_inputs = False  # GEMV inputs in global memory (QwenDecodeMegakernelTcStream)
-    shared_size = 8  # bf16 elements of the shared inputs (a stub unless shared)
-    x_slot = 64  # bf16 elements per CTA of the input scratch (a stub unless streaming)
+    rows = ROWS
+    splits = 16  # 128 attention items (8 KV heads) independent of the runtime context
 
-    def __init__(
-        self,
-        stages: int | None = None,
-        splits: int | None = None,
-        schedule: str = "static",
-        roles: dict[str, RoleConfig] | None = None,
-        model: QwenConfig = QWEN3_0_6B,
-        batch: int = 1,
-        *,
-        smem_bytes: int = SMEM_BYTES,
-    ):
-        """``stages``: weight/KV ring depth in 16 KB stages; by default the most that fit in
-        ``smem_bytes`` (the per-CTA shared-memory budget), up to ``MAX_STAGES``.
-        ``splits``: KV splits per attention row group (``attention_groups``: 8 for 0.6B,
-        so 8 x splits attention rows per layer); by default about ``ATTN_ROWS`` rows per layer,
-        at least ``MIN_SPLITS`` (0.6B and 1.7B: 16, larger models: 8). It is static
-        while the position is a runtime value, so pick it for the contexts a runner decodes,
-        not the capacity. On a 152-SM GB300, 19 (one 0.6B attention row per SM) is faster than
-        16 at long contexts and slower at short ones.
-        ``schedule``: ``"static"`` runs a host-assigned per-CTA row list (``StaticPersistent``
-        over a ``[slot][cta]`` table; needs every CTA resident), ``"atomic"`` claims rows in
-        dependency order (``AtomicPersistent``, one row decoded ahead).
-        ``roles``: placement by role name over the ``@role`` defaults.
-        ``model``: the Qwen3 shape (default Qwen3-0.6B); see ``check_model``.
-        ``batch``: sequences decoded per launch, one token each (up to the engine's
-        ``max_batch``; dense models only).
-
-        A step runs as ``launches`` programmatic-dependent launches of this kernel: one per
-        layer, then the LM head, each over that slice of the table."""
-        check_model(model)
-        if not 1 <= batch <= self.max_batch:
-            raise ValueError(f"batch must be in [1, {self.max_batch}] for this engine, got {batch}")
-        self.batch = batch
-        # Batched MoE: rows per (layer, expert) over the tokens routed there (``route_batch``).
-        self.moe_batched = model.is_moe and batch > 1
-        if self.moe_batched and model.num_experts != self.rows:
-            raise ValueError(f"batched MoE needs {self.rows} experts (one router tile)")
-        if self.moe_batched and (2 * model.moe_intermediate_size // self.rows) % EXPERT_GROUPS:
-            raise ValueError(f"batched MoE needs {EXPERT_GROUPS} groups of gate/up tiles")
-        # GEMV input rows stored in SMEM, S = batch: row t, column k at
-        # (k // 8) * S * 8 + t * 8 + k % 8. An MMA's B rows past the batch read the next column
-        # group (their D columns are discarded); see TcGen05Gemv.
-        self.x_rows = batch
-        self.model = model
-        self.layers, self.hidden = model.num_layers, model.hidden_size
-        self.inter, self.vocab = mlp_width(model), model.vocab_size
-        # MoE: the gate/up and down GEMVs gather slot s's rows from the routed expert e_s.
-        self.moe = model.is_moe
-        self.experts, self.top_k = model.num_experts, model.experts_per_token
-        self.expert_inter = model.moe_intermediate_size
+    def __init__(self, *, model: QwenConfig = QWEN3_0_6B, smem_bytes: int = SMEM_BYTES):
+        """The dense 0.6B layer geometry; small tests may use fewer layers and vocabulary tiles."""
+        if model.num_layers < 1 or model.vocab_size < ROWS or model.vocab_size % ROWS:
+            raise ValueError(f"need at least one layer and a vocabulary of whole {ROWS}-row tiles")
+        self.layers, self.hidden, self.inter = model.num_layers, model.hidden_size, model.intermediate_size
+        self.vocab, self.rms_eps = model.vocab_size, model.rms_eps
         self.q_heads, self.kv_heads = model.num_q_heads, model.num_kv_heads
-        self.qkv_rows = qkv_rows(model)
-        self.attn_groups, self.per_row = attention_groups(model)
-        self.group_size = self.q_heads // self.kv_heads  # q heads per kv head
-        self.heads_per_split = self.q_heads // O_SPLITS  # q heads in one o_proj split
-        # Weight stages per 32-row tile: QKV, GATEUP and LMHEAD read all hidden columns.
-        self.hidden_k_tiles = self.hidden // self.tile_k
-        self.oproj_k_tiles = self.heads_per_split * HEAD_DIM // self.tile_k
-        self.down_k_tiles = self.inter // self.tile_k // DOWN_SPLITS
-        # The longest GEMV input: the hidden vector, a down split or an o_proj split.
-        self.x_width = max(self.hidden, self.inter // DOWN_SPLITS, self.heads_per_split * HEAD_DIM)
-        if self.moe_batched:  # an expert down row's input is one expert's activation slot
-            self.x_width = max(self.x_width, self.expert_inter)
-        if schedule not in ("static", "atomic"):
-            raise ValueError(f"schedule must be 'static' or 'atomic', got {schedule!r}")
-        # The GEMV (ROWS_PER_WARP rows per warp), prologue (token_warps per token) and attention
-        # (8 positions per warp per block) tilings fix the compute role's size.
-        compute = (roles or {}).get("compute")
-        if compute is not None and [len(r) for r in compute.warps] != [COMPUTE_WARPS]:
-            raise ProtocolError(f"roles['compute'] must be one instance of {COMPUTE_WARPS} warps, got {compute.warps}")
-        self.roles = roles
-        if splits is None:
-            # A batch multiplies the attention rows: split each sequence's KV that much less.
-            splits = max(1, max(MIN_SPLITS, ATTN_ROWS // self.attn_groups) // batch)
-        if not 1 <= splits <= 32:
-            raise ValueError(f"splits must be in [1, 32], got {splits}")
-        self.splits = splits
-        self.stages = stages = ring_stages(self.fixed_smem_bytes(), stages, smem_bytes=smem_bytes)
-        self.scratch_layout = ScratchLayout(model, splits, batch, self.streams_inputs)
+        self.per_row = self.q_heads // self.kv_heads
+        self.qkv_rows = (self.q_heads + 2 * self.kv_heads) * HEAD_DIM
+        self.heads_per_split = self.q_heads // O_SPLITS
+        self.hidden_k_tiles = self.hidden // TILE_K
+        self.oproj_k_tiles = self.heads_per_split * HEAD_DIM // TILE_K
+        self.down_k_tiles = self.inter // DOWN_SPLITS // TILE_K
+        self.att_stride = self.per_row * (HEAD_DIM + 2)  # numerators, maxima, denominators
+        self.scratch_layout = ScratchLayout(self)
+
+        floats = COMPUTE_WARPS + (COMPUTE_WARPS + 1) * self.att_stride + (self.per_row + 2) * HEAD_DIM
+        fixed = 2 * self.hidden * 2 + floats * 4  # two bf16 GEMV inputs and the fp32 scratch
+        fit = (smem_bytes - fixed - 1024) // STAGE_BYTES  # leave room for barriers and alignment
+        self.stages = min(9, fit)
+        if self.stages < 2:
+            raise ValueError(f"need at least two ring stages, but only {fit} fit in {smem_bytes} bytes")
         self.smem_plan = SmemPlan()
         w = self.smem_plan.buffer("W", BFloat16, align=1024)
         kv = self.smem_plan.buffer("KV", BFloat16, align=1024, overlaps=w)
-        self.smem_plan.buffer("X", BFloat16, align=16)  # inputs are bf16-rounded: lossless
+        self.smem_plan.buffer("X", BFloat16, align=16)
         self.smem_plan.buffer("RED", Float32, align=16)
         self.smem_plan.buffer("ATT", Float32, align=16)
         self.smem_plan.buffer("QKVS", Float32, align=16)
-        self.smem_plan.buffer("ROUTE", Float32, align=16)
-        if self.moe_batched:
-            self.smem_plan.buffer("EXP", Float32, align=16)
-        # Compute reads stages with generic loads before TMA refills them. For a Tma-filled ring
-        # released by Warps the layer emits the fence.proxy.async on release.
-        self.w = Ring(stages, Tma(STAGE_BYTES), self.weight_consumers(), buffer={"W": w, "KV": kv})
+        # Both views describe the same stage: TMA fills it, then every compute warp
+        # finishes its generic loads before the ring's release permits a refill.
+        self.w = Ring(self.stages, Tma(STAGE_BYTES), Warps, buffer={"W": w, "KV": kv})
         self.csync = NamedBarrier(threads=COMPUTE_THREADS)
-        self.engine = CudaCoreGemv()
-        self.work = WorkStream(
-            mapping=InstructionTable(words=WORDS),
-            schedule=StaticPersistent() if schedule == "static" else AtomicPersistent(stages=1),
-        )
+        self.work = WorkStream(mapping=InstructionTable(), schedule=StaticPersistent())
 
     @property
     def launches(self) -> int:
-        """Launches per step: one per layer, then the LM head."""
         return self.layers + 1
 
     @property
     def state_words(self) -> int:
-        """Number of int32 state words: one epoch, then one completion counter per launch."""
         return 1 + self.launches
 
-    def weight_consumers(self):
-        """The weight ring's consumer mechanism (the engine may add an MMA warp)."""
-        return Warps
-
-    def fixed_smem_bytes(self) -> int:
-        """Shared memory besides the weight ring (``ring_stages`` adds the headroom)."""
-        floats = (
-            COMPUTE_WARPS  # RED
-            + (COMPUTE_WARPS + 1) * self.att_stride  # ATT
-            + (self.per_row + 2) * HEAD_DIM  # QKVS
-            + self.route_floats  # ROUTE
-        )
-        if self.moe_batched:
-            floats += self.exp_floats
-        x_bytes = 2 * self.x_buffers * self.x_stride
-        return x_bytes + 4 * floats
-
-    @property
-    def exp_floats(self) -> int:
-        """EXP: each token's experts and weights by rank, then an expert row's entries, weights
-        and token count."""
-        return 2 * self.batch * self.top_k + 2 * self.batch + 1
-
-    @property
-    def shares_mlp(self) -> bool:
-        """Whether dense MLP inputs are shared: gate/up reads NORM outputs, down reads activations."""
-        return self.streams_inputs and not self.moe
-
-    @property
-    def x_stride(self) -> int:
-        """bf16 elements of one GEMV input buffer: x_rows rows of x_width, plus the tail."""
-        return self.x_rows * self.x_width + self.x_tail
-
-    def x_index(self, t, k):
-        """Element of GEMV input row t, column k (see x_rows)."""
-        if cutlass.const_expr(self.x_rows == 1):
-            return k
-        return (k // 8) * (self.x_rows * 8) + t * 8 + k % 8
-
-    def x_buffer(self, p: MegakernelParams, xbuf):
-        return p.xs[xbuf % self.x_buffers, None]
-
-    @property
-    def route_floats(self) -> int:
-        """ROUTE: the top-k routing weights by rank, double-buffered like the GEMV input.
-        Dense models keep a stub."""
-        return 2 * self.route_width
-
-    @property
-    def route_width(self) -> int:
-        return self.top_k if self.moe else 2
-
-    @property
-    def att_stride(self) -> int:
-        """Floats per warp state in ATT: O of each q head, then their m, then their l."""
-        return self.per_row * (HEAD_DIM + 2)
-
     def get_name(self) -> str:
-        return (
-            f"warpdrive_qwen_decode_h{self.hidden}{f'_moe{self.experts}' if self.moe else ''}"
-            f"_s{self.stages}_kv{self.splits}{f'_b{self.batch}' if self.batch > 1 else ''}_"
-            f"{self.work.get_key()}{self.trace_key()}"
-        )
+        return f"warpdrive_qwen_decode_s{self.stages}_kv{self.splits}"
 
-    # ------------------------------------------------------------------ roles
-
-    @role(warps=COMPUTE_WARPS)
+    # Give the register-heavy reductions two warpgroups at 232 regs/thread. Warp 8
+    # uses only 40; setmaxnreg operates on whole warpgroups, so warps 9–11 are idle.
+    # The resulting 12-warp CTA fits one per SM, as the cross-CTA polls require.
+    @role(warps=COMPUTE_WARPS, regs=40)
     @cute.jit
     def load(self, p: MegakernelParams, *, w: Producer, work: WorkCursor):
         w = w.views(W=p.sW, KV=p.sKV)
-        tma_qkv, tma_o, tma_gu, tma_d, tma_lm, tma_router, tma_k, tma_v = p.tma
-        g_qkv, g_o, g_gu, g_d, g_lm, g_router, g_k, g_v = p.gmem
-        max_len = p.k_cache.shape[0] // (self.batch * self.layers * self.kv_heads)
-        # MoE: the expert rows to load follow the layer's routing, recomputed once per layer.
-        epoch = p.state[0] + 1
-        lane = cute.arch.lane_idx()
-        chosen = cute.make_rmem_tensor((max(self.top_k, 1),), Int32)
-        routed_layer = Int32(-1)
+        tma_qkv, tma_o, tma_gu, tma_d, tma_lm, tma_k, tma_v = p.tma
+        g_qkv, g_o, g_gu, g_d, g_lm, g_k, g_v = p.gmem
+        max_len = p.k_cache.shape[0] // (self.layers * self.kv_heads)
         while work.valid:
-            op, layer, a, b, _row = work.item
-            if cutlass.const_expr(self.moe and not self.moe_batched):
-                if ((op == GATEUP) | (op == DOWN)) & (layer != routed_layer):
-                    self.route(p, layer, lane, epoch, chosen)
-                    routed_layer = layer
-            if cutlass.const_expr(self.moe_batched):
-                if (op == GATEUP) | (op == DOWN):
-                    if self.expert_count(p, layer, a, epoch) > 0:
-                        if op == GATEUP:
-                            w = self.load_expert(p, w, GATEUP, layer, a, b)
-                        else:
-                            w = self.load_expert(p, w, DOWN, layer, a, b)
+            op, layer, a, b = work.item
             if op == ATTN:
-                t, split = self.attn_token(b)
-                blk0, blk1, _newest = split_blocks(p.step[t, 1], split, self.splits)
-                head = (t * self.layers + layer) * self.kv_heads + self.kv_head(a)
-                row0 = head * (max_len // BLOCK)
+                blk0, blk1, _ = split_blocks(p.step[1], b, self.splits)
+                row0 = (layer * self.kv_heads + a) * (max_len // BLOCK)
                 for blk in cutlass.range(blk0, blk1, unroll=1):
                     w = load_tiles(w, tma_k, g_k, row0 + blk, 0, 1, "KV")
                     w = load_tiles(w, tma_v, g_v, row0 + blk, 0, 1, "KV")
             elif op == QKV:
-                tile = layer * (self.qkv_rows // self.rows) + a
+                tile = layer * (self.qkv_rows // ROWS) + a
                 w = load_tiles(w, tma_qkv, g_qkv, tile, 0, self.hidden_k_tiles, "W")
             elif op == OPROJ:
-                tile = layer * (self.hidden // self.rows) + a
-                k_tiles = self.oproj_k_tiles
-                w = load_tiles(w, tma_o, g_o, tile, b * k_tiles, k_tiles, "W")
-            elif (op == REDUCE) | (op == NORM) | (((op == GATEUP) | (op == DOWN)) & self.moe_batched):
-                pass  # no weights, or loaded above
+                tile = layer * (self.hidden // ROWS) + a
+                w = load_tiles(w, tma_o, g_o, tile, b * self.oproj_k_tiles, self.oproj_k_tiles, "W")
             elif op == GATEUP:
-                tile = layer * (2 * self.inter // self.rows) + a
-                if cutlass.const_expr(self.moe):
-                    # Tile a of slot s is tile a % per_slot of expert e_s's gate/up rows.
-                    per_slot = 2 * self.expert_inter // self.rows
-                    expert = self.expert_of(chosen, a // per_slot)
-                    tile = (layer * self.experts + expert) * per_slot + a % per_slot
+                tile = layer * (2 * self.inter // ROWS) + a
                 w = load_tiles(w, tma_gu, g_gu, tile, 0, self.hidden_k_tiles, "W")
             elif op == DOWN:
-                tile = layer * (self.hidden // self.rows) + a
-                k_tiles = self.down_k_tiles
-                if cutlass.const_expr(self.moe):
-                    # Column tile kt of the routed activation is tile kt % per_slot of slot
-                    # kt // per_slot's expert down projection.
-                    per_slot = self.expert_inter // self.tile_k
-                    for k in cutlass.range_constexpr(k_tiles):
-                        kt = b * k_tiles + k
-                        expert = self.expert_of(chosen, kt // per_slot)
-                        row = (layer * self.experts + expert) * (self.hidden // self.rows) + a
-                        w = load_tiles(w, tma_d, g_d, row, kt % per_slot, 1, "W")
-                else:
-                    w = load_tiles(w, tma_d, g_d, tile, b * k_tiles, k_tiles, "W")
-            elif op == ROUTER:
-                tile = layer * (self.experts // self.rows) + a
-                w = load_tiles(w, tma_router, g_router, tile, 0, self.hidden_k_tiles, "W")
+                tile = layer * (self.hidden // ROWS) + a
+                w = load_tiles(w, tma_d, g_d, tile, b * self.down_k_tiles, self.down_k_tiles, "W")
             else:
-                for rt in cutlass.range(a, a + b, unroll=1):
-                    w = load_tiles(w, tma_lm, g_lm, rt, 0, self.hidden_k_tiles, "W")
+                w = load_tiles(w, tma_lm, g_lm, a, 0, self.hidden_k_tiles, "W")
             work.advance()
         return w, work
 
-    @cute.jit
-    def load_expert(self, p: MegakernelParams, w, kind: cutlass.Constexpr, layer, expert, group):
-        """Batched MoE: all of one expert's gate/up or down (``kind``) tiles."""
-        atoms, tiles = (p.tma[2], p.gmem[2]) if kind == GATEUP else (p.tma[3], p.gmem[3])
-        k_tiles, row_tiles = self.expert_tiles(kind)
-        first = ((layer * self.experts + expert) * EXPERT_GROUPS + group) * row_tiles
-        for rt in cutlass.range(first, first + row_tiles, unroll=1):
-            w = load_tiles(w, atoms, tiles, rt, 0, k_tiles, "W")
-        return w
-
-    def expert_tiles(self, op):
-        """Batched MoE: (k_tiles, row_tiles) of an expert row, group b of EXPERT_GROUPS: a share of
-        gate/up's 2 x expert width rows over the hidden columns, or of down's hidden rows over
-        the expert width."""
-        if op == GATEUP:
-            return self.hidden_k_tiles, 2 * self.expert_inter // self.rows // EXPERT_GROUPS
-        return self.expert_inter // self.tile_k, self.hidden // self.rows // EXPERT_GROUPS
-
-    @cute.jit
-    def expert_count(self, p: MegakernelParams, layer, expert, epoch):
-        """Batched MoE: how many tokens the router row sent to ``expert`` in ``layer``."""
-        count = cute.make_rmem_tensor((1,), Float32)
-        fetch([(p.e_count, layer * self.experts + expert, 1)], count, epoch)
-        return Int32(count[0])
-
-    @cute.jit
-    def route(self, p: MegakernelParams, layer, lane, epoch, chosen, weights=None, t=0):
-        """One warp's top-k routing of ``layer``, uniform across the warp: ``chosen`` (top_k Int32)
-        gets the experts by rank, largest router logit first, ties to the lower expert index
-        (the reference's stable sort). With ``weights`` (top_k floats), lane 0 also writes their
-        routing weights: softmax over all experts in fp32, renormalized over the top k when the
-        model's ``norm_topk_prob`` is set, and rounded to bf16, as HF does.
-
-        Router logits are bf16-rounded, so a logit and its index pack into one int32 key that
-        orders like (logit, -index): k rounds of a 5-shuffle warp max pick the top k."""
-        n = self.experts // 32  # lane l holds experts n*l .. n*l + n - 1
-        logits = cute.make_rmem_tensor((n,), Float32)
-        base = (t * self.layers + layer) * self.experts
-        fetch([(p.router_logits, base + n * lane, n)], logits, epoch)
-        keys = cute.make_rmem_tensor((n,), Int32)
-        for i in cutlass.range_constexpr(n):
-            bits = (Int32(bitcast(logits[i].ir_value(), T.i32())) >> 16) & 0xFFFF
-            # bf16 bits -> an unsigned order (flip negatives, set the sign of positives), then
-            # recentred so a signed compare keeps it.
-            order = cutlass.select_((bits & 0x8000) != 0, (~bits) & 0xFFFF, bits | 0x8000)
-            keys[i] = ((order - 0x8000) << 16) | (0xFFFF - (n * lane + i))
-        chosen_logits = cute.make_rmem_tensor((self.top_k,), Float32)
-        for r in cutlass.range_constexpr(self.top_k):
-            best = keys[0]
-            for i in cutlass.range_constexpr(1, n):
-                best = cutlass.max(best, keys[i])
-            for step in cutlass.range_constexpr(5):
-                best = cutlass.max(best, cute.arch.shuffle_sync_bfly(best, offset=16 >> step))
-            chosen[r] = 0xFFFF - (best & 0xFFFF)
-            order = (best >> 16) + 0x8000
-            bits = cutlass.select_((order & 0x8000) != 0, order & 0x7FFF, (~order) & 0xFFFF)
-            chosen_logits[r] = Float32(bitcast((bits << 16).ir_value(), T.f32()))
-            for i in cutlass.range_constexpr(n):
-                keys[i] = cutlass.select_(keys[i] == best, Int32(-(2**31)), keys[i])
-        if cutlass.const_expr(weights is not None):
-            top = chosen_logits[0]
-            total = Float32(0.0)
-            for i in cutlass.range_constexpr(n):
-                total = total + cute.math.exp2((logits[i] - top) * LOG2E)
-            total = group_sum(total, 32)
-            chosen_sum = Float32(0.0)
-            probs = cute.make_rmem_tensor((self.top_k,), Float32)
-            for r in cutlass.range_constexpr(self.top_k):
-                probs[r] = cute.math.exp2((chosen_logits[r] - top) * LOG2E) / total
-                chosen_sum = chosen_sum + probs[r]
-            if lane == 0:
-                for r in cutlass.range_constexpr(self.top_k):
-                    if cutlass.const_expr(self.model.norm_topk_prob):
-                        weights[r] = bf16_round(probs[r] / chosen_sum)
-                    else:
-                        weights[r] = bf16_round(probs[r])
-
-    @cute.jit
-    def expert_of(self, chosen, slot):
-        """The expert at rank ``slot`` of ``route``'s ``chosen`` (a select chain: no
-        dynamically indexed registers)."""
-        expert = chosen[0]
-        for r in cutlass.range_constexpr(1, self.top_k):
-            expert = cutlass.select_(slot == r, chosen[r], expert)
-        return expert
-
-    @role(warps=range(COMPUTE_WARPS))
+    @role(warps=range(COMPUTE_WARPS), regs=232)
     @cute.jit
     def compute(self, p: MegakernelParams, *, w: Consumer, work: WorkCursor, me: Local):
-        chans, work = self.compute_loop(p, (w,), work, me)
-        return chans[0], work
-
-    @cute.jit
-    def next_input(self, op, layer, a, b, xkey, xbuf):
-        """``(new, xkey, xbuf)``: whether GEMV row ``(op, layer, a, b)`` writes a new input to
-        ``xs[xbuf]`` (alternating) or reuses the previous one. Consecutive rows with the same key
-        share it; row 0 of layer 0's QKV, and with ``sums_parts`` of GATEUP (of ROUTER for MoE),
-        always runs the prologue: it publishes h_in[0] or h_mid."""
-        ks = cutlass.select_((op == OPROJ) | (op == DOWN), b, 0)
-        key = (op * (self.layers + 1) + layer) * 8 + ks
-        mid = ROUTER if self.moe else GATEUP  # the op whose row 0 publishes h_mid
-        publishes = (a == 0) & ((op == QKV) & (layer == 0))
-        if cutlass.const_expr(self.sums_parts):
-            publishes = publishes | ((a == 0) & (op == mid))
-        new = (key != xkey) | publishes
-        if cutlass.const_expr(self.moe_batched):
-            new = new | (op == GATEUP) | (op == DOWN)  # each expert gathers its own tokens
-        if new:
-            xkey = key
-            xbuf = 1 - xbuf
-        return new, xkey, xbuf
-
-    @cute.jit
-    def compute_loop(self, p: MegakernelParams, chans, work: WorkCursor, me: Local, env=()):
-        """The compute role over its rows; ``chans[0]`` is the weight ring, the rest belong to
-        the engine, and ``env`` holds the engine's loop-invariant values (TMEM tensors). Returns
-        the channel ends and the cursor."""
         tid, warp, lane = me.tid, me.warp, me.lane
         epoch = p.state[0] + 1
-        xkey = Int32(-1)
-        xbuf = Int32(0)
+        xkey, xbuf = Int32(-1), Int32(0)
         while work.valid:
-            op, layer, a, b, row = work.item
+            op, layer, a, b = work.item
             if op == ATTN:
-                t, split = self.attn_token(b)
-                pos = p.step[t, 1]
-                blk0, blk1, _newest = split_blocks(pos, split, self.splits)
+                pos = p.step[1]
+                blk0, blk1, _ = split_blocks(pos, b, self.splits)
                 if blk0 == blk1:
-                    self.publish_empty_partial(p, layer, a, split, t, epoch, tid)
+                    publish_empty_partial(self, p, layer, a, b, epoch, tid)
                 else:
-                    w = self.attention(p, chans[0], layer, a, split, t, pos, epoch, tid, warp, lane, row)
-                    chans = (w, *chans[1:])
-            elif op == REDUCE:
-                self.reduce_slots(p, layer, a, epoch, tid, row)
-            elif op == NORM:  # only in tables of kernels that share inputs
-                if cutlass.const_expr(self.streams_inputs):
-                    self.norm_row(p, layer, a, b, epoch, tid, warp, lane, row)
-            elif self.row_active(p, op, layer, a, epoch):
-                new, xkey, xbuf = self.next_input(op, layer, a, b, xkey, xbuf)
-                if cutlass.const_expr(self.streams_inputs):
-                    # NORM rows or gate/up produce a shared input; xload waits for its flags.
-                    new = new & (self.shared_input(op) == 0)
-                if new:
-                    ks = cutlass.select_((op == OPROJ) | (op == DOWN), b, 0)
-                    self.prologue(p, op, layer, a, ks, epoch, xbuf, tid, warp, lane, row)
-                    self.csync.sync(skip_fence="both", reason=COMPUTE_TMEM_FENCED)
-                chans = self.engine.input_ready(chans, new)
-                chans = self.gemv(p, chans, env, op, layer, a, b, epoch, xbuf, warp, lane, row)
-                if cutlass.const_expr(self.moe_batched):
-                    if op == ROUTER:
-                        self.route_batch(p, layer, epoch, tid, warp, lane)
-                # The last split publishes the residual its consumers read: down's next h_in, and
-                # o_proj's h_mid unless gate/up sums the partials itself (``sums_parts``).
-                last = b == DOWN_SPLITS - 1
-                reduces = op == DOWN
-                if cutlass.const_expr(self.moe_batched):
-                    reduces = op == OPROJ  # b is the expert's tile group; REDUCE rows sum down
-                elif cutlass.const_expr(not self.sums_parts):
-                    reduces = reduces | (op == OPROJ)
-                if cutlass.const_expr(self.batch == 1):
-                    if reduces & last & (tid < self.rows):
-                        col = a * self.rows + tid
-                        self.reduce_residual(p, op, layer, col, 0, 1, epoch, row)
-                elif reduces & last:
-                    # Every compute thread: column tid % rows, token group tid // rows.
-                    col = a * self.rows + tid % self.rows
-                    groups = COMPUTE_THREADS // self.rows
-                    self.reduce_residual(p, op, layer, col, tid // self.rows, groups, epoch, row)
-            work.advance()
-        # Every CTA has read the epoch by the time it finishes. A step's launches are one
-        # dependency chain sharing the epoch: they overlap, so each counts its own CTAs, and the
-        # last CTA of the step's last launch advances the epoch.
-        advance_epoch(p.state, epoch, tid, p.launch, self.launches)
-        return chans, work
-
-    # ------------------------------------------------------------ compute helpers
-
-    @cute.jit
-    def row_active(self, p: MegakernelParams, op, layer, a, epoch):
-        """False only for a batched MoE expert row with no tokens routed to its expert (every
-        role skips it alike)."""
-        active = True
-        if cutlass.const_expr(self.moe_batched):
-            if (op == GATEUP) | (op == DOWN):
-                active = self.expert_count(p, layer, a, epoch) > 0
-        return active
-
-    @cute.jit
-    def route_batch(self, p: MegakernelParams, layer, epoch, tid, warp, lane):
-        """Batched MoE, in the router row after it published every token's logits: each warp
-        routes whole tokens (``route``) into EXP, then thread e lists expert e's tokens in token
-        order (count, entries t * top_k + rank, routing weights) for the expert rows."""
-        k, batch = self.top_k, self.batch
-        for t in cutlass.range(warp, batch, COMPUTE_WARPS, unroll=1):
-            chosen = cute.make_rmem_tensor((k,), Int32)
-            weights = cute.make_rmem_tensor((k,), Float32)
-            self.route(p, layer, lane, epoch, chosen, weights, t)
-            if lane == 0:
-                for r in cutlass.range_constexpr(k):
-                    p.exp[t * k + r] = Float32(chosen[r])
-                    p.exp[batch * k + t * k + r] = weights[r]
-        self.csync.sync(skip_fence="both", reason=COMPUTE_TMEM_FENCED)
-        if tid < self.experts:
-            count = Int32(0)
-            base = (layer * self.experts + tid) * batch
-            for t in cutlass.range(batch, unroll=1):
-                for r in cutlass.range_constexpr(k):
-                    if Int32(p.exp[t * k + r]) == tid:
-                        publish(p.e_entry, base + count, Float32(t * k + r), epoch)
-                        publish(p.e_weight, base + count, p.exp[batch * k + t * k + r], epoch)
-                        count = count + 1
-            publish(p.e_count, layer * self.experts + tid, Float32(count), epoch)
-        # EXP is reused by the next row.
-        self.csync.sync(skip_fence="before", reason=COMPUTE_TMEM_FENCED)
-
-    @cute.jit
-    def reduce_slots(self, p: MegakernelParams, layer, a, epoch, tid, row):
-        """Batched MoE: next layer's residual columns a * rows .. of every token,
-        bf16(h_mid + bf16(sum of its top_k experts' down outputs, in rank order)); thread tid
-        takes column tid % rows of tokens tid // rows, + 2, ..."""
-        col = a * self.rows + tid % self.rows
-        groups = COMPUTE_THREADS // self.rows
-        k = self.top_k
-        for t in cutlass.range(tid // self.rows, self.batch, groups, unroll=1):
-            vals = cute.make_rmem_tensor((k + 1,), Float32)
-            segments = [(p.h_mid, self.hidden_index(t, layer, col), 1)]
-            for r in cutlass.range_constexpr(k):
-                segments.append((p.e_part, self.slot_index(t, layer, r, col), 1))
-            with self.trace_region("reduce.poll", payload=row):
-                fetch(segments, vals, epoch)
-            total = vals[1]
-            for r in cutlass.range_constexpr(2, k + 1):
-                total = total + vals[r]
-            h = bf16_round(vals[0] + bf16_round(total))
-            publish(p.h_in, self.hidden_index(t, layer + 1, col), h, epoch)
-
-    def slot_index(self, t, layer, rank, i):
-        """e_part: token t's rank-th expert's down output."""
-        return ((t * self.layers + layer) * self.top_k + rank) * self.hidden + i
-
-    @cute.jit
-    def attn_token(self, b):
-        """An attention row's (token, KV split) from its b word, t * splits + split."""
-        t = b // self.splits
-        return t, b - t * self.splits
-
-    @property
-    def sums_parts(self) -> bool:
-        """At batch one gate/up (the router for MoE) sums h_in and o_proj's partials itself, and
-        its row 0 publishes h_mid: one token's five words per element cost less than the hop
-        through o_proj's last split. Batched and streamed decoding read h_mid from o_proj."""
-        return self.batch == 1 and not self.streams_inputs
-
-    @property
-    def token_warps(self) -> int:
-        """Compute warps per token in the prologues: all 8 at batch one, then 4, 2 and 1 as the
-        batch fills the warps (8 // min(batch, 8) is a power of two)."""
-        return COMPUTE_WARPS // min(self.batch, COMPUTE_WARPS)
-
-    @cute.jit
-    def prologue(self, p: MegakernelParams, op, layer, a, ks, epoch, xbuf, tid, warp, lane, row):
-        """Fetch the row's inputs and write its GEMV input, one row per token, to ``xs[xbuf]``; the
-        caller syncs. Each token is built by a group of ``token_warps`` warps: below 8 tokens the
-        groups cover the batch in one round, so their block barriers line up."""
-        xs = self.x_buffer(p, xbuf)
-        if ((op == GATEUP) | (op == DOWN)) & self.moe_batched:
-            self.gather_expert_inputs(p, op, layer, a, epoch, xs, tid, warp, lane, row)
-        else:
-            group_warps = self.token_warps
-            threads = 32 * group_warps
-            gt = (warp % group_warps) * 32 + lane  # thread within the token's group
-            norm_weight = p.final_norm
-            if op == QKV:
-                norm_weight = p.ln_in[layer, None]
-            elif (op == GATEUP) | (op == ROUTER):
-                norm_weight = p.ln_post[layer, None]
-            span = self.inter // DOWN_SPLITS
-            groups = COMPUTE_WARPS // group_warps
-            for t0 in cutlass.range(0, self.batch, groups, unroll=1):
-                t = t0 + warp // group_warps
-                active = t < self.batch
+                    w = attention(self, p, w, layer, a, b, pos, epoch, tid, warp, lane)
+            else:
+                ks = cutlass.select_((op == OPROJ) | (op == DOWN), b, 0)
+                key = (op * (self.layers + 1) + layer) * 8 + ks
+                # A row may reuse its CTA's last input, except when it must also publish
+                # the embedding (first QKV tile) or the residual (first gate/up tile).
+                publishes = (a == 0) & (((op == QKV) & (layer == 0)) | (op == GATEUP))
+                if (key != xkey) | publishes:
+                    xkey, xbuf = key, 1 - xbuf
+                    self.prologue(p, op, layer, a, ks, epoch, p.xs[xbuf, None], tid, warp, lane)
+                    self.csync.sync()
+                k_tiles = self.hidden_k_tiles
                 if op == OPROJ:
-                    if active:
-                        self.combine_attention(p, layer, ks, t, epoch, xs, gt // 32, lane, row)
-                elif op == DOWN:
-                    if active:
-                        base = self.act_index(t, layer, ks * span)
-                        self.poll_input(p.act, base, span, xs, t, gt, threads, epoch, row)
-                else:
-                    self.normalize(
-                        p, op, layer, a, t, active, xs, norm_weight, gt, group_warps, warp, lane,
-                        epoch, row,
-                    )  # fmt: skip
-        if cutlass.const_expr(self.moe and not self.moe_batched):
-            if (op == GATEUP) & (warp == 0):
-                chosen = cute.make_rmem_tensor((self.top_k,), Int32)
-                self.route(p, layer, lane, epoch, chosen, p.route[xbuf, None])
+                    k_tiles = self.oproj_k_tiles
+                if op == DOWN:
+                    k_tiles = self.down_k_tiles
+                v, row, w = gemv_tile(w, p.xs[xbuf, None], k_tiles, warp, lane)
+                self.epilogue(p, op, layer, a, b, v, row, epoch, lane)
+                if (op == DOWN) & (b == DOWN_SPLITS - 1) & (tid < ROWS):
+                    self.reduce_down(p, layer, a * ROWS + tid, epoch)
+            work.advance()
+        advance_epoch(p.state, epoch, tid, p.launch, self.launches)
+        return w, work
 
     @cute.jit
-    def normalize(
-        self,
-        p: MegakernelParams,
-        op,
-        layer,
-        a,
-        t,
-        active,
-        xs,
-        norm_weight,
-        gt,
-        group_warps: cutlass.Constexpr,
-        warp,
-        lane,
-        epoch,
-        row,
-    ):
-        """Token t's HF RMSNorm input of a QKV, gate/up, router or LM-head row into ``xs``
-        (bf16(w * bf16(x * rsqrt))), by a group of ``group_warps`` warps (``gt``: the thread within
-        it; ``active``: the group has a token). QKV and the LM head read h_in, gate/up and the router
-        h_mid (with ``sums_parts`` the dense gate/up and MoE router sum it from h_in and o_proj's
-        partials, row 0 publishing it); layer 0's QKV reads the embedding, and its row 0
-        publishes h_in[0]."""
-        threads = 32 * group_warps
-        c = chunk_width(self.hidden, threads)
-        rounds = self.hidden // (threads * c)
-        # A thread's share stays in registers when it fits one poll (always at 8 warps per token,
-        # so NORM rows never read back their global output); else it is staged through xs.
-        held = rounds * c <= POLL_WORDS
-        x = cute.make_rmem_tensor((rounds * c if held else c,), Float32)
-        ss = Float32(0.0)
-        if active:
-            if (op == QKV) & (layer == 0):
-                for r in cutlass.range_constexpr(rounds):
-                    k0 = (r * threads + gt) * c
-                    e0 = r * c if held else 0
-                    for e in cutlass.range_constexpr(c):
-                        x[e0 + e] = Float32(p.embed[p.step[t, 0], k0 + e])
-                        if a == 0:
-                            publish(p.h_in, self.hidden_index(t, 0, k0 + e), x[e0 + e], epoch)
-                    if cutlass.const_expr(not held):
-                        store_vec(xs, self.x_index(t, k0), x, c)
-            elif self.sums_input(op):
-                self.sum_parts(p, x, xs, t, layer, a, gt, threads, c, rounds, held, epoch, row)
-            else:
-                buf = p.h_mid if (op == GATEUP) | (op == ROUTER) else p.h_in
-                base = self.hidden_index(t, layer, 0)
-                if cutlass.const_expr(held):
-                    segments = [(buf, base + (r * threads + gt) * c, c) for r in range(rounds)]
-                    with self.trace_region("poll", payload=row):
-                        fetch(segments, x, epoch)
-                else:
-                    self.poll_input(buf, base, self.hidden, xs, t, gt, threads, epoch, row)
-            for r in cutlass.range_constexpr(rounds):
-                if cutlass.const_expr(not held):
-                    x = load_vec(xs, self.x_index(t, (r * threads + gt) * c), c)
-                e0 = r * c if held else 0
-                for e in cutlass.range_constexpr(c):
-                    ss = ss + x[e0 + e] * x[e0 + e]
-        ss = group_sum(ss, 32)
-        if cutlass.const_expr(group_warps > 1):  # across the group's warps (every warp syncs)
-            if lane == 0:
-                p.red[warp] = ss
-            self.csync.sync(skip_fence="both", reason=COMPUTE_TMEM_FENCED)
-            first = warp // group_warps * group_warps
-            ss = Float32(0.0)
-            for i in cutlass.range_constexpr(group_warps):
-                ss = ss + p.red[first + i]
-        rinv = cute.math.rsqrt(ss / self.hidden + self.model.rms_eps)
-        if active:
-            for r in cutlass.range_constexpr(rounds):
-                k0 = (r * threads + gt) * c
-                if cutlass.const_expr(not held):
-                    x = load_vec(xs, self.x_index(t, k0), c)
-                e0 = r * c if held else 0
-                y = cute.make_rmem_tensor((c,), Float32)
-                wv = load_vec(norm_weight, k0, c)
-                for e in cutlass.range_constexpr(c):
-                    y[e] = bf16_round(wv[e] * bf16_round(x[e0 + e] * rinv))
-                store_vec(xs, self.x_index(t, k0), y, c)
-                if cutlass.const_expr(self.moe_batched):
-                    if op == ROUTER:  # the expert rows gather it (gather_expert_inputs)
-                        for e in cutlass.range_constexpr(c):
-                            index = (t * self.layers + layer) * self.hidden + k0 + e
-                            publish(p.x_mid, index, y[e], epoch)
-
-    @cute.jit
-    def gather_expert_inputs(self, p: MegakernelParams, op, layer, e, epoch, xs, tid, warp, lane, row):
-        """Batched MoE expert row: its token list into EXP, then input row i = entry i's token's
-        normalized MLP input (gate/up) or that token's rank's activation slot (down). Rows past
-        the count are stale; their MMA columns are discarded."""
-        k, batch = self.top_k, self.batch
-        entries = 2 * batch * k
-        count = self.expert_count(p, layer, e, epoch)
-        base = (layer * self.experts + e) * batch
-        # The previous expert row's epilogue has read its list.
-        self.csync.sync(skip_fence="both", reason=COMPUTE_TMEM_FENCED)
-        for i in cutlass.range(tid, count, COMPUTE_THREADS, unroll=1):
-            vals = cute.make_rmem_tensor((2,), Float32)
-            fetch([(p.e_entry, base + i, 1), (p.e_weight, base + i, 1)], vals, epoch)
-            p.exp[entries + i] = vals[0]
-            p.exp[entries + batch + i] = vals[1]
-        if tid == 0:
-            p.exp[entries + 2 * batch] = Float32(count)
-        self.csync.sync(skip_fence="both", reason=COMPUTE_TMEM_FENCED)
-        for i in cutlass.range(warp, count, COMPUTE_WARPS, unroll=1):
-            entry = Int32(p.exp[entries + i])
-            t = entry // k
-            if op == GATEUP:
-                src = (t * self.layers + layer) * self.hidden
-                self.poll_input(p.x_mid, src, self.hidden, xs, i, lane, 32, epoch, row)
-            else:
-                src = self.act_index(t, layer, (entry - t * k) * self.expert_inter)
-                self.poll_input(p.act, src, self.expert_inter, xs, i, lane, 32, epoch, row)
-
-    @cute.jit
-    def sums_input(self, op):
-        """Whether ``op``'s prologue sums h_mid from h_in and o_proj's partials (``sums_parts``)."""
-        sums = False
-        if cutlass.const_expr(self.sums_parts):
-            mid = ROUTER if self.moe else GATEUP
-            sums = op == mid
-        return sums
-
-    @cute.jit
-    def sum_parts(
-        self,
-        p: MegakernelParams,
-        x,
-        xs,
-        t,
-        layer,
-        a,
-        gt,
-        threads,
-        c,
-        rounds,
-        held: cutlass.Constexpr,
-        epoch,
-        row,
-    ):
-        """bf16(h_in + bf16(sum of o_proj's partials)) for this thread's chunks, summed in split
-        order, PART_ELEMENTS elements per poll: into ``x`` when ``held``, else staged chunk by chunk
-        in ``xs``. Row 0 publishes it as h_mid."""
-        per_poll = max(1, PART_ELEMENTS // c)
-        with self.trace_region("poll", payload=row):
-            for r0 in cutlass.range_constexpr(0, rounds, per_poll):
-                n = min(per_poll, rounds - r0)
-                vals = cute.make_rmem_tensor((n * c * (O_SPLITS + 1),), Float32)
-                starts = [((r0 + r) * threads + gt) * c for r in range(n)]
-                segments = [
-                    seg
-                    for k0 in starts
-                    for seg in [(p.h_in, self.hidden_index(t, layer, k0), c)]
-                    + [(p.o_part, self.part_index(t, layer, k, k0), c) for k in range(O_SPLITS)]
-                ]
-                fetch(segments, vals, epoch)
-                for r in cutlass.range_constexpr(n):
-                    v0 = r * c * (O_SPLITS + 1)
-                    k0 = starts[r]
-                    y = cute.make_rmem_tensor((c,), Float32)
-                    for e in cutlass.range_constexpr(c):
-                        total = vals[v0 + c + e]
-                        for k in cutlass.range_constexpr(1, O_SPLITS):
-                            total = total + vals[v0 + c * (k + 1) + e]
-                        y[e] = bf16_round(vals[v0 + e] + bf16_round(total))
-                        if cutlass.const_expr(held):
-                            x[(r0 + r) * c + e] = y[e]
-                        if a == 0:
-                            publish(p.h_mid, self.hidden_index(t, layer, k0 + e), y[e], epoch)
-                    if cutlass.const_expr(not held):
-                        store_vec(xs, self.x_index(t, k0), y, c)
-
-    @cute.jit
-    def poll_input(
-        self,
-        buf,
-        base,
-        width: cutlass.Constexpr,
-        xs,
-        t,
-        gt,
-        threads: cutlass.Constexpr,
-        epoch,
-        row,
-    ):
-        """Columns ``base .. base + width`` of a tagged buffer into GEMV input row t by ``threads``
-        threads: thread gt owns chunks ``r * threads + gt`` of ``chunk_width`` columns, polled
-        POLL_WORDS words at a time."""
-        c = chunk_width(width, threads)
-        rounds = width // (threads * c)
-        per_poll = max(1, POLL_WORDS // c)
-        for r0 in cutlass.range_constexpr(0, rounds, per_poll):
-            n = min(per_poll, rounds - r0)
-            vals = cute.make_rmem_tensor((c * n,), Float32)
-            segments = [(buf, base + ((r0 + r) * threads + gt) * c, c) for r in range(n)]
-            with self.trace_region("poll", payload=row):
-                fetch(segments, vals, epoch)
-            for r in cutlass.range_constexpr(n):
-                x = cute.make_rmem_tensor((c,), Float32)
-                for e in cutlass.range_constexpr(c):
-                    x[e] = vals[c * r + e]
-                store_vec(xs, self.x_index(t, ((r0 + r) * threads + gt) * c), x, c)
-
-    @cute.jit
-    def combine_attention(self, p: MegakernelParams, layer, ks, t, epoch, xs, warp, lane, row):
-        """Token t's o_proj input slice ``ks``, its heads merged from their KV-split partials and
-        dealt to the token group's ``token_warps`` warps (``warp``: within the group). A unit is a head,
-        or half a head when the group has more warps than heads; lane l of a unit merges dim
-        pairs l (and l + 32 for a whole head), one poll per unit. Lane l also fetches split
-        l % splits' (m, l) and the warp shares them by shuffles (splits <= 32)."""
-        splits = self.splits
-        halves = 2 if self.token_warps > self.heads_per_split else 1  # units per head
-        per_unit = 2 // halves  # dim halves of a unit
-        # Unrolled for one warp per token (few splits, a small body); a runtime loop otherwise, so
-        # many splits' unrolled loops are one copy (eight measured 4x slower at 0.6B, 16 splits).
-        units = self.heads_per_split * halves
-        unroll = units if self.token_warps == 1 else 1
-        for u in cutlass.range(warp, units, self.token_warps, unroll=unroll):
-            hh = u // halves
-            q_head = ks * self.heads_per_split + hh
-            group = q_head // self.per_row
-            head = q_head % self.per_row
-            # This lane's split's (m, l), then the unit's dims (2 lane', 2 lane' + 1) per split.
-            ml_base = self.attn_ml_index(t, layer, group, head, 0, 0)
-            segments = [(p.attn_ml, ml_base + 2 * (lane % splits), 2)]
-            for i in cutlass.range_constexpr(per_unit):
-                d = (lane + 32 * (u % halves + i)) * 2
-                for sp in cutlass.range_constexpr(splits):
-                    index = self.attn_o_index(t, layer, group, sp, head, d)
-                    segments.append((p.attn_o, index, 2))
-            vals = cute.make_rmem_tensor((2 + 2 * per_unit * splits,), Float32)
-            with self.trace_region("poll", payload=row):
-                fetch(segments, vals, epoch)
-            ms, den = split_scales(vals, splits)
-            for i in cutlass.range_constexpr(per_unit):
-                d = (lane + 32 * (u % halves + i)) * 2
-                num0 = Float32(0.0)
-                num1 = Float32(0.0)
-                for sp in cutlass.range_constexpr(splits):
-                    o = 2 + (i * splits + sp) * 2
-                    num0 = num0 + vals[o] * ms[sp]
-                    num1 = num1 + vals[o + 1] * ms[sp]
-                xs[self.x_index(t, hh * HEAD_DIM + d)] = BFloat16(num0 / den)
-                xs[self.x_index(t, hh * HEAD_DIM + d + 1)] = BFloat16(num1 / den)
-
-    def kv_head(self, group):
-        """The kv head of attention row group ``group`` (q heads ``group * per_row``, ...)."""
-        return group * self.per_row // self.group_size
-
-    def qkv_index(self, t, layer, i):
-        return (t * self.layers + layer) * self.qkv_rows + i
-
-    def hidden_index(self, t, layer, i):
-        """h_in, h_mid."""
-        return (t * (self.layers + 1) + layer) * self.hidden + i
-
-    def part_index(self, t, layer, split, i):
-        """o_part, d_part."""
-        return ((t * self.layers + layer) * O_SPLITS + split) * self.hidden + i
-
-    def act_index(self, t, layer, i):
-        return (t * self.layers + layer) * self.inter + i
-
-    @cute.jit
-    def reduce_residual(self, p: MegakernelParams, op, layer, col, group, groups, epoch, row):
-        """Publish the next layer's residual column ``col`` = bf16(h_mid + bf16(sum of the
-        down partials)), summed in split order like ``residual``.
-
-        The last down split runs it after publishing its own partial: that split finishes
-        last (its GATEUP rows are the second wave), and QKV and the LM head then fetch 1 word
-        per element instead of 5."""
-        base, parts, out, out_layer = p.h_mid, p.d_part, p.h_in, layer + 1
+    def prologue(self, p, op, layer, a, ks, epoch, xs, tid, warp, lane):
+        """Build the GEMV input from tagged partials (OPROJ, DOWN) or a residual RMSNorm."""
         if op == OPROJ:
-            base, parts, out, out_layer = p.h_in, p.o_part, p.h_mid, layer
-        if cutlass.const_expr(self.batch == 1):
-            self.reduce_tokens(p, base, parts, out, layer, out_layer, col, 0, 1, epoch, row)
+            combine_attention(self, p, layer, ks, epoch, xs, warp, lane)
+        elif op == DOWN:
+            span = self.inter // DOWN_SPLITS  # 768 activation columns, three per thread
+            base = layer * self.inter + ks * span + tid
+            rounds = span // COMPUTE_THREADS
+            vals = cute.make_rmem_tensor((rounds,), Float32)
+            fetch([(p.act, base + r * COMPUTE_THREADS, 1) for r in range(rounds)], vals, epoch)
+            for r in cutlass.range_constexpr(rounds):
+                xs[r * COMPUTE_THREADS + tid] = BFloat16(vals[r])
         else:
-            # Token group ``group`` of ``groups`` takes REDUCE_TOKENS tokens per poll (one round
-            # trip for all their words), every ``groups``-th such run.
-            step = groups * REDUCE_TOKENS
-            for t in cutlass.range(group * REDUCE_TOKENS, self.batch, step, unroll=1):
-                self.reduce_tokens(p, base, parts, out, layer, out_layer, col, t, REDUCE_TOKENS, epoch, row)
+            self.normalize(p, op, layer, a, xs, tid, warp, lane, epoch)
 
     @cute.jit
-    def reduce_tokens(self, p, base, parts, out, layer, out_layer, col, t0, count: cutlass.Constexpr, epoch, row):
-        """Residual column col of tokens t0 .. t0 + count - 1 (those below the batch)."""
-        vals = cute.make_rmem_tensor((count * (DOWN_SPLITS + 1),), Float32)
-        segments = []
-        for i in cutlass.range_constexpr(count):
-            t = cutlass.min(t0 + i, self.batch - 1)
-            segments.append((base, self.hidden_index(t, layer, col), 1))
-            for k in cutlass.range_constexpr(DOWN_SPLITS):
-                segments.append((parts, self.part_index(t, layer, k, col), 1))
-        with self.trace_region("reduce.poll", payload=row):
-            fetch(segments, vals, epoch)
-        for i in cutlass.range_constexpr(count):
-            total = vals[i * (DOWN_SPLITS + 1) + 1]
-            for k in cutlass.range_constexpr(2, DOWN_SPLITS + 1):
-                total = total + vals[i * (DOWN_SPLITS + 1) + k]
-            h = bf16_round(vals[i * (DOWN_SPLITS + 1)] + bf16_round(total))
-            if t0 + i < self.batch:
-                publish(out, self.hidden_index(t0 + i, out_layer, col), h, epoch)
-
-    def attn_o_index(self, t, layer, group, split, head, d):
-        """``head``: within the attention row group."""
-        index = ((t * self.layers + layer) * self.attn_groups + group) * self.splits + split
-        return (index * self.per_row + head) * HEAD_DIM + d
-
-    def attn_ml_index(self, t, layer, group, head, split, k):
-        """k = 0: m (log2 domain), 1: l. Consecutive q heads' words are contiguous."""
-        index = ((t * self.layers + layer) * self.attn_groups + group) * self.per_row + head
-        return (index * self.splits + split) * 2 + k
-
-    @cute.jit
-    def gemv(self, p: MegakernelParams, chans, env, op, layer, a, b, epoch, xbuf, warp, lane, row_index):
-        """The row's 32-row weight tiles through ``self.engine``, each result published by
-        ``epilogue`` (the LM head runs ``b`` tiles per row); returns the channel ends."""
-        k_tiles, row_tiles = self.gemv_tiles(op, b)
-        for t in cutlass.range(row_tiles, unroll=1):
-            with self.trace_region("stream", payload=row_index):
-                vals, row, chans = self.engine.tile(p, chans, env, xbuf, k_tiles, warp, lane)
-            self.epilogue(p, op, layer, a, b, t, vals, row, epoch, xbuf, warp, lane)
-            if cutlass.const_expr(self.shares_mlp):
-                if op == GATEUP:  # every CTA's down rows bulk-read this act chunk
-                    cute.arch.fence_proxy("async.global")
-                    self.csync.sync(skip_fence="before", reason=COMPUTE_TMEM_FENCED)
-                    if warp * 32 + lane == 0:
-                        cute.arch.fence_acq_rel_gpu()
-                        chunks = self.inter // SHARED_CHUNK
-                        publish(p.act_flags, layer * chunks + a, Float32(0.0), epoch)
-        return chans
-
-    @cute.jit
-    def gemv_tiles(self, op, b):
-        """``(k_tiles, row_tiles)``: weight stages per tile and tiles of a GEMV row."""
-        k_tiles = self.hidden_k_tiles
-        if op == OPROJ:
-            k_tiles = self.oproj_k_tiles
-        if op == DOWN:
-            k_tiles = self.down_k_tiles
-        row_tiles = cutlass.select_(op == LMHEAD, b, 1)
-        if cutlass.const_expr(self.moe_batched):
-            for kind in (GATEUP, DOWN):
-                expert_k, expert_rows = self.expert_tiles(kind)
-                k_tiles = cutlass.select_(op == kind, expert_k, k_tiles)
-                row_tiles = cutlass.select_(op == kind, expert_rows, row_tiles)
-        return k_tiles, row_tiles
-
-    @cute.jit
-    def epilogue(self, p: MegakernelParams, op, layer, a, b, tile, vals, row, epoch, xbuf, warp, lane):
-        """Publish one tile's results: ``vals[t]`` is token t's dot product of tile row ``row``,
-        valid on the lanes the engine says own it."""
-        if cutlass.const_expr(self.moe_batched):
-            if (op == GATEUP) | (op == DOWN):
-                # Row b holds group b of the expert's tiles.
-                per_group = self.expert_tiles(GATEUP)[1]
-                per_group = cutlass.select_(op == DOWN, self.expert_tiles(DOWN)[1], per_group)
-                first = b * per_group
-                self.expert_epilogue(p, op, layer, first + tile, vals, row, epoch, warp, lane)
-        for t in cutlass.range_constexpr(self.batch):
-            v = vals[t]
-            if cutlass.const_expr(self.moe_batched):
-                if (op == GATEUP) | (op == DOWN):
-                    op = -1  # published by expert_epilogue
-            if op == GATEUP:
-                # Tile rows alternate gate, up: the owner of gate row 2j gets up row 2j + 1's.
-                up = self.engine.pair_value(v)
-                if self.engine.owns_pair(warp, lane):
-                    g = bf16_round(v)
-                    silu = bf16_round(g / (1.0 + cute.math.exp2(-g * LOG2E)))
-                    out = bf16_round(silu * bf16_round(up))
-                    if cutlass.const_expr(self.moe):
-                        # Fold slot s's routing weight in here, so down sums plain partials.
-                        slot = a // (2 * self.expert_inter // self.rows)
-                        out = bf16_round(out * p.route[xbuf, slot])
-                    col = a * (self.rows // 2) + row // 2
-                    if cutlass.const_expr(self.shares_mlp):
-                        p.xshared[self.act_offset(layer) + self.x_index(t, col)] = BFloat16(out)
-                    else:
-                        publish(p.act, self.act_index(t, layer, col), out, epoch)
-            elif self.engine.owns_row(warp, lane):
-                if op == QKV:
-                    index = self.qkv_index(t, layer, a * self.rows + row)
-                    publish(p.qkv, index, bf16_round(v), epoch)
-                elif op == OPROJ:
-                    publish(p.o_part, self.part_index(t, layer, b, a * self.rows + row), v, epoch)
-                elif op == DOWN:
-                    publish(p.d_part, self.part_index(t, layer, b, a * self.rows + row), v, epoch)
-                elif op == ROUTER:
-                    index = (t * self.layers + layer) * self.experts + a * self.rows + row
-                    publish(p.router_logits, index, bf16_round(v), epoch)
-                elif op == LMHEAD:
-                    p.logits[t, (a + tile) * self.rows + row] = bf16_round(v)
-
-    @cute.jit
-    def expert_epilogue(self, p: MegakernelParams, op, layer, tile, vals, row, epoch, warp, lane):
-        """Batched MoE expert row: MMA column i is entry i of the expert's list (EXP): token
-        t, rank r. Gate/up publishes t's activation slot r times its routing weight, down t's
-        rank-r output."""
-        k, batch = self.top_k, self.batch
-        entries = 2 * batch * k
-        count = Int32(p.exp[entries + 2 * batch])
-        for i in cutlass.range_constexpr(batch):
-            v = vals[i]
-            entry = Int32(p.exp[entries + i])
-            t = entry // k
-            rank = entry - t * k
-            if op == GATEUP:
-                up = self.engine.pair_value(v)
-                if self.engine.owns_pair(warp, lane) & (i < count):
-                    g = bf16_round(v)
-                    silu = bf16_round(g / (1.0 + cute.math.exp2(-g * LOG2E)))
-                    out = bf16_round(silu * bf16_round(up))
-                    out = bf16_round(out * p.exp[entries + batch + i])
-                    col = rank * self.expert_inter + tile * (self.rows // 2) + row // 2
-                    publish(p.act, self.act_index(t, layer, col), out, epoch)
-            elif self.engine.owns_row(warp, lane) & (i < count):
-                index = self.slot_index(t, layer, rank, tile * self.rows + row)
-                publish(p.e_part, index, v, epoch)
-
-    @cute.jit
-    def publish_empty_partial(self, p: MegakernelParams, layer, group, split, t, epoch, tid):
-        """An attention row whose split has no KV blocks at this position (short contexts leave
-        most splits empty), past the newest (``split_blocks``): its partial is empty, m = -1e30
-        and l = 0 (zero weight in o_proj's merge) and O = 0, published at once without waiting
-        for QKV."""
-        heads = self.per_row
-        if tid < heads * HEAD_DIM:
-            hq = tid // HEAD_DIM
-            d = tid % HEAD_DIM
-            publish(p.attn_o, self.attn_o_index(t, layer, group, split, hq, d), 0.0, epoch)
-            if d == 0:
-                ml = self.attn_ml_index(t, layer, group, hq, split, 0)
-                publish(p.attn_ml, ml, Float32(EMPTY_MAX), epoch)
-                publish(p.attn_ml, ml + 1, Float32(0.0), epoch)
-
-    @cute.jit
-    def attention(
-        self,
-        p: MegakernelParams,
-        w,
-        layer,
-        group,
-        split,
-        t,
-        pos,
-        epoch,
-        tid,
-        warp,
-        lane,
-        row_index,
-    ):
-        """Flash-decoding partial of token ``t``'s attention row group ``group`` (``per_row`` q
-        heads of one kv head) over one KV split.
-
-        The new token's q heads, k and v are fetched once into SMEM. Warp w scores
-        positions 8w + 4i + g (i = 0, 1) of each 64-position block: lane group g = lane // 8
-        holds a position, lane j = lane % 8 its dims 8j..8j+7 and 64+8j..64+8j+7 (the
-        rotate-half pairs). Each warp keeps its own online-softmax state; the warps, plus the
-        new token in the newest split (``split_blocks``), merge through SMEM at the end."""
-        g = lane // 8
-        j = lane % 8
-        d0 = 8 * j
-        heads = self.per_row
-        kvh = self.kv_head(group)
-        max_len = p.k_cache.shape[0] // (self.batch * self.layers * self.kv_heads)
-        # Warps 0 .. heads - 1 norm and rotate the q heads, warp ``heads`` k: lane l owns dims
-        # 2l, 2l + 1 and their rotate-half partners 64 + 2l, 65 + 2l. Norm weights and RoPE
-        # depend on no other row, so they load before the fetch.
-        norm = cute.make_rmem_tensor((4,), Float32)
-        cos = cute.make_rmem_tensor((4,), Float32)
-        sin = cute.make_rmem_tensor((4,), Float32)
-        norm_weight = p.q_norm[layer, None]
-        if warp == heads:
-            norm_weight = p.k_norm[layer, None]
-        for half in cutlass.range_constexpr(2):
-            dim = 2 * lane + 64 * half
-            pair = load_vec(norm_weight, dim, 2)
-            cs = load_vec(p.rope[pos, 0, None], dim, 2)
-            sn = load_vec(p.rope[pos, 1, None], dim, 2)
-            for e in cutlass.range_constexpr(2):
-                norm[2 * half + e] = pair[e]
-                cos[2 * half + e] = cs[e]
-                sin[2 * half + e] = sn[e]
-        # Thread t fetches words 2t, 2t + 1 of [the group's q heads | k kvh | v kvh]. With one
-        # q head there are 384 words: threads past them refetch the last pair but do not store.
-        q_words = heads * HEAD_DIM
-        word = cutlass.min(2 * tid, q_words + 2 * HEAD_DIM - 2)
-        column = group * q_words + word
-        k_column = (self.q_heads + kvh) * HEAD_DIM + word - q_words
-        column = cutlass.select_(word >= q_words, k_column, column)
-        v_column = k_column + (self.kv_heads - 1) * HEAD_DIM
-        column = cutlass.select_(word >= q_words + HEAD_DIM, v_column, column)
-        raw = cute.make_rmem_tensor((2,), Float32)
-        with self.trace_region("poll", payload=row_index):
-            fetch([(p.qkv, self.qkv_index(t, layer, column), 2)], raw, epoch)
-        if cutlass.const_expr(q_words + 2 * HEAD_DIM < 2 * COMPUTE_THREADS):
-            if 2 * tid == word:
-                p.qkvs[word] = raw[0]
-                p.qkvs[word + 1] = raw[1]
+    def normalize(self, p, op, layer, tile, xs, tid, warp, lane, epoch):
+        c = self.hidden // COMPUTE_THREADS  # four adjacent hidden columns per thread
+        col = tid * c
+        base = layer * self.hidden + col
+        x = cute.make_rmem_tensor((c,), Float32)
+        weight = p.final_norm
+        if op == QKV:
+            weight = p.ln_in[layer, None]
+        elif op == GATEUP:
+            weight = p.ln_post[layer, None]
+        if (op == QKV) & (layer == 0):
+            for e in cutlass.range_constexpr(c):
+                x[e] = Float32(p.embed[p.step[0], col + e])
+                if tile == 0:
+                    publish(p.h_in, col + e, x[e], epoch)
+        elif op == GATEUP:
+            # Add o_proj's split-K partials in split order. The first gate/up tile
+            # also publishes this residual for the down projection's final addition.
+            parts = [(p.o_part, (layer * O_SPLITS + k) * self.hidden + col, c) for k in range(O_SPLITS)]
+            vals = cute.make_rmem_tensor(((O_SPLITS + 1) * c,), Float32)
+            fetch([(p.h_in, base, c)] + parts, vals, epoch)
+            for e in cutlass.range_constexpr(c):
+                total = vals[c + e]
+                for k in cutlass.range_constexpr(1, O_SPLITS):
+                    total = total + vals[(k + 1) * c + e]
+                x[e] = bf16_round(vals[e] + bf16_round(total))
+                if tile == 0:
+                    publish(p.h_mid, base + e, x[e], epoch)
         else:
-            p.qkvs[word] = raw[0]
-            p.qkvs[word + 1] = raw[1]
-        self.csync.sync(skip_fence="both", reason=COMPUTE_TMEM_FENCED)
-        if warp < heads + 1:
-            self.head_norm_rope(p.qkvs, warp * HEAD_DIM + 2 * lane, norm, cos, sin)
-        self.csync.sync(skip_fence="both", reason=COMPUTE_TMEM_FENCED)
-        q = cute.make_rmem_tensor((heads, 16), Float32)
-        for hq in cutlass.range_constexpr(heads):
-            qh = head_vec(p.qkvs, hq * HEAD_DIM, d0)
-            for e in cutlass.range_constexpr(16):
-                q[hq, e] = qh[e]
-        k_new = head_vec(p.qkvs, heads * HEAD_DIM, d0)
-        v_new = head_vec(p.qkvs, (heads + 1) * HEAD_DIM, d0)
-        with self.trace_region("attn.blocks", payload=row_index):
-            m = cute.make_rmem_tensor((heads,), Float32)  # running max (log2 domain), warp-uniform
-            lsum = cute.make_rmem_tensor((heads,), Float32)  # this lane group's sum of p
-            o = cute.make_rmem_tensor((heads, 16), Float32)  # this lane group's sum of p * v
-            m.fill(EMPTY_MAX)
-            lsum.fill(0.0)
-            o.fill(0.0)
-            blk0, blk1, newest_split = split_blocks(pos, split, self.splits)
-            for blk in cutlass.range(blk0, blk1, unroll=1):
-                sc = cute.make_rmem_tensor((heads, 2), Float32)  # (head, i)
-                with w.consume(skip_fence="both", reason=COMPUTE_TMEM_FENCED) as h:
-                    sK = h.data["KV"]
-                    for i in cutlass.range_constexpr(2):
-                        pt = 8 * warp + 4 * i + g
-                        kv = stage_row(sK, pt, d0)
-                        valid = blk * BLOCK + pt < pos
-                        for hq in cutlass.range_constexpr(heads):
-                            dot = Float32(0.0)
-                            for e in cutlass.range_constexpr(16):
-                                dot = dot + q[hq, e] * kv[e]
-                            dot = group_sum(dot, 8)
-                            score = bf16_round(bf16_round(dot) * ATTN_SCALE) * LOG2E
-                            sc[hq, i] = cutlass.select_(valid, score, -Float32.inf)
-                pr = cute.make_rmem_tensor((heads, 2), Float32)
-                for hq in cutlass.range_constexpr(heads):
-                    bm = cutlass.max(sc[hq, 0], sc[hq, 1])
-                    bm = cutlass.max(bm, cute.arch.shuffle_sync_bfly(bm, offset=8))
-                    bm = cutlass.max(bm, cute.arch.shuffle_sync_bfly(bm, offset=16))
-                    m_new = cutlass.max(m[hq], bm)
-                    alpha = cute.math.exp2(m[hq] - m_new)
-                    m[hq] = m_new
-                    pr[hq, 0] = cute.math.exp2(sc[hq, 0] - m_new)
-                    pr[hq, 1] = cute.math.exp2(sc[hq, 1] - m_new)
-                    lsum[hq] = lsum[hq] * alpha + pr[hq, 0] + pr[hq, 1]
-                    for e in cutlass.range_constexpr(16):
-                        o[hq, e] = o[hq, e] * alpha
-                with w.consume(skip_fence="both", reason=COMPUTE_TMEM_FENCED) as h:
-                    sV = h.data["KV"]
-                    for i in cutlass.range_constexpr(2):
-                        pt = 8 * warp + 4 * i + g
-                        if blk * BLOCK + pt < pos:  # masked: p is 0 but stale v may be NaN
-                            vv = stage_row(sV, pt, d0)
-                            for hq in cutlass.range_constexpr(heads):
-                                for e in cutlass.range_constexpr(16):
-                                    o[hq, e] = o[hq, e] + pr[hq, i] * vv[e]
-        # The new token belongs to the split of the last KV block (``split_blocks``), which also
-        # appends its K/V row at pos. Only that split's last block can hold pos, so only it
-        # TMA-loads that row (masked above), and it stores after its own loads completed: no
-        # async-proxy read races the generic store. When pos starts a new block, no split reads it.
-        newest = split == newest_split
-        # Of the kv head's groups, the first writes. The others read the block too but mask
-        # pos (K scores select -inf, V is skipped), so the racing store's value never matters.
-        if newest & (group * heads % self.group_size == 0):
-            if tid < 8:  # warp 0, lane group 0
-                row = ((t * self.layers + layer) * self.kv_heads + kvh) * max_len + pos
-                # A batch's caches can pass 2^31 elements: offset the row in 64 bits.
-                offset = Int64(row) * HEAD_DIM
-                row_layout = cute.make_layout((HEAD_DIM,))
-                k_row = cute.make_tensor(p.k_cache.iterator + offset, row_layout)
-                v_row = cute.make_tensor(p.v_cache.iterator + offset, row_layout)
-                for half in cutlass.range_constexpr(2):
-                    kf = cute.make_rmem_tensor((8,), Float32)
-                    vf = cute.make_rmem_tensor((8,), Float32)
-                    for e in cutlass.range_constexpr(8):
-                        kf[e] = k_new[half * 8 + e]
-                        vf[e] = v_new[half * 8 + e]
-                    store_vec(k_row, d0 + 64 * half, kf, 8)
-                    store_vec(v_row, d0 + 64 * half, vf, 8)
-        # Merge the four lane groups (they share m), then publish this warp's state to SMEM.
-        for hq in cutlass.range_constexpr(heads):
-            lsum[hq] = lsum[hq] + cute.arch.shuffle_sync_bfly(lsum[hq], offset=8)
-            lsum[hq] = lsum[hq] + cute.arch.shuffle_sync_bfly(lsum[hq], offset=16)
-            for e in cutlass.range_constexpr(16):
-                o[hq, e] = o[hq, e] + cute.arch.shuffle_sync_bfly(o[hq, e], offset=8)
-                o[hq, e] = o[hq, e] + cute.arch.shuffle_sync_bfly(o[hq, e], offset=16)
-        att = p.att
-        if g == 0:
-            for hq in cutlass.range_constexpr(heads):
-                for e in cutlass.range_constexpr(8):
-                    att[warp, hq * HEAD_DIM + d0 + e] = o[hq, e]
-                    att[warp, hq * HEAD_DIM + d0 + 64 + e] = o[hq, 8 + e]
-            if j == 0:
-                for hq in cutlass.range_constexpr(heads):
-                    att[warp, heads * HEAD_DIM + hq] = m[hq]
-                    att[warp, heads * HEAD_DIM + heads + hq] = lsum[hq]
-        if newest:
-            if warp == 0:  # entry COMPUTE_WARPS is the new token: m = its score, l = 1, O = v
-                for hq in cutlass.range_constexpr(heads):
-                    dot = Float32(0.0)
-                    for e in cutlass.range_constexpr(16):
-                        dot = dot + q[hq, e] * k_new[e]
-                    dot = group_sum(dot, 8)
-                    score = bf16_round(bf16_round(dot) * ATTN_SCALE) * LOG2E
-                    if g == 0:
-                        for e in cutlass.range_constexpr(8):
-                            att[COMPUTE_WARPS, hq * HEAD_DIM + d0 + e] = v_new[e]
-                            att[COMPUTE_WARPS, hq * HEAD_DIM + d0 + 64 + e] = v_new[8 + e]
-                        if j == 0:
-                            att[COMPUTE_WARPS, heads * HEAD_DIM + hq] = score
-                            att[COMPUTE_WARPS, heads * HEAD_DIM + heads + hq] = Float32(1.0)
-        self.csync.sync(skip_fence="both", reason=COMPUTE_TMEM_FENCED)
-        # Thread t merges dim t % HEAD_DIM of q head t // HEAD_DIM; with one q head, threads
-        # HEAD_DIM.. sit out (their head's ATT columns do not exist).
-        if cutlass.const_expr(heads * HEAD_DIM < COMPUTE_THREADS):
-            if tid < heads * HEAD_DIM:
-                self.merge_partials(p, layer, group, split, t, newest, tid, epoch)
-        else:
-            self.merge_partials(p, layer, group, split, t, newest, tid, epoch)
-        # The next attention row rewrites att and qkvs.
-        self.csync.sync(skip_fence="before", reason=COMPUTE_TMEM_FENCED)
-        return w
-
-    @cute.jit
-    def merge_partials(self, p: MegakernelParams, layer, group, split, t, newest, tid, epoch):
-        """Merge the warps' online-softmax states in ATT (plus the new token's in the newest split)
-        into this split's partial O, m and l for dim ``tid % HEAD_DIM`` of q head
-        ``tid // HEAD_DIM``, and publish them."""
-        hq = tid // HEAD_DIM
-        d = tid % HEAD_DIM
-        num, mx, den = merge_states(p.att, self.per_row, hq, d, newest)
-        publish(p.attn_o, self.attn_o_index(t, layer, group, split, hq, d), num, epoch)
-        if d == 0:
-            publish(p.attn_ml, self.attn_ml_index(t, layer, group, hq, split, 0), mx, epoch)
-            publish(p.attn_ml, self.attn_ml_index(t, layer, group, hq, split, 1), den, epoch)
-
-    @cute.jit
-    def head_norm_rope(self, head, base, weight, cos, sin):
-        """HF q/k RMSNorm then rotate-half RoPE of one head in SMEM, in place, by one warp.
-        This lane owns dims ``base``, ``base + 1`` and their partners ``base + 64``, ``+ 65``."""
-        x = cute.make_rmem_tensor((4,), Float32)
-        for half in cutlass.range_constexpr(2):
-            for e in cutlass.range_constexpr(2):
-                x[2 * half + e] = head[base + 64 * half + e]
+            fetch([(p.h_in, base, c)], x, epoch)
         ss = Float32(0.0)
-        for e in cutlass.range_constexpr(4):
+        for e in cutlass.range_constexpr(c):
             ss = ss + x[e] * x[e]
         ss = group_sum(ss, 32)
-        rinv = cute.math.rsqrt(ss / HEAD_DIM + self.model.rms_eps)
-        for e in cutlass.range_constexpr(2):
-            lo = bf16_round(weight[e] * bf16_round(x[e] * rinv))
-            hi = bf16_round(weight[2 + e] * bf16_round(x[2 + e] * rinv))
-            head[base + e] = bf16_round(bf16_round(lo * cos[e]) + bf16_round(-hi * sin[e]))
-            head[base + 64 + e] = bf16_round(bf16_round(hi * cos[2 + e]) + bf16_round(lo * sin[2 + e]))
+        if lane == 0:
+            p.red[warp] = ss
+        self.csync.sync()
+        ss = Float32(0.0)
+        for wi in cutlass.range_constexpr(COMPUTE_WARPS):
+            ss = ss + p.red[wi]
+        rinv = cute.math.rsqrt(ss / self.hidden + self.rms_eps)
+        weights = load_vec(weight, col, c)
+        for e in cutlass.range_constexpr(c):
+            x[e] = bf16_round(weights[e] * bf16_round(x[e] * rinv))
+        store_vec(xs, col, x, c)
 
-    # ----------------------------------------------------------------- kernel
+    @cute.jit
+    def epilogue(self, p, op, layer, a, b, v, row, epoch, lane):
+        lanes_per_row = 32 // ROWS_PER_WARP
+        col = a * ROWS + row
+        if op == GATEUP:
+            # Weight rows alternate gate and up. Send each up result to its gate's lane.
+            up = cute.arch.shuffle_sync_down(v, offset=lanes_per_row)
+            if lane % (2 * lanes_per_row) == 0:
+                g = bf16_round(v)
+                silu = bf16_round(g / (1.0 + cute.math.exp2(-g * LOG2E)))
+                out = bf16_round(silu * bf16_round(up))
+                publish(p.act, layer * self.inter + col // 2, out, epoch)
+        elif lane % lanes_per_row == 0:
+            if op == QKV:
+                publish(p.qkv, layer * self.qkv_rows + col, bf16_round(v), epoch)
+            elif op == OPROJ:
+                publish(p.o_part, (layer * O_SPLITS + b) * self.hidden + col, v, epoch)
+            elif op == DOWN:
+                publish(p.d_part, (layer * DOWN_SPLITS + b) * self.hidden + col, v, epoch)
+            else:
+                p.logits[col] = bf16_round(v)
+
+    @cute.jit
+    def reduce_down(self, p, layer, col, epoch):
+        """The last down split publishes the next residual, so each QKV/LM-head
+        consumer needs to poll only one word per element."""
+        vals = cute.make_rmem_tensor((DOWN_SPLITS + 1,), Float32)
+        parts = [(p.d_part, (layer * DOWN_SPLITS + k) * self.hidden + col, 1) for k in range(DOWN_SPLITS)]
+        fetch([(p.h_mid, layer * self.hidden + col, 1)] + parts, vals, epoch)
+        total = vals[1]
+        for k in cutlass.range_constexpr(2, DOWN_SPLITS + 1):
+            total = total + vals[k]
+        publish(p.h_in, (layer + 1) * self.hidden + col, bf16_round(vals[0] + bf16_round(total)), epoch)
 
     @cute.kernel
-    def kernel(self, tma, gtensors, scratch, tensors, bound, engine_args, launch):
-        # Only the step's first launch waits, for the epoch the previous step's last launch
-        # wrote. Every launch triggers its dependent at the start; later launches poll tagged
-        # activations instead of waiting for their predecessors to complete.
+    def kernel(self, tma, gtiles, scratch, tensors, bound, launch):
+        # Only layer zero waits, for the epoch from the previous step. Other launches
+        # may overlap as soon as CTAs retire; activations cross via tagged words.
         if launch == 0:
             cute.arch.griddepcontrol_wait()
         cute.arch.griddepcontrol_launch_dependents()
-        x_stride = self.x_stride
         layouts = {
-            "W": self.weight_stage_layout(),
-            "KV": kv_stages(self.stages),
-            "X": cute.make_layout((self.x_buffers, x_stride), stride=(x_stride, 1)),
+            "W": cute.make_ordered_layout((ROWS, TILE_K, self.stages), order=(1, 0, 2)),
+            "KV": cute.make_ordered_layout((BLOCK, HEAD_DIM, self.stages), order=(1, 0, 2)),
+            "X": cute.make_layout((2, self.hidden), stride=(self.hidden, 1)),
             "RED": cute.make_layout((COMPUTE_WARPS,)),
             "ATT": cute.make_layout((COMPUTE_WARPS + 1, self.att_stride), stride=(self.att_stride, 1)),
             "QKVS": cute.make_layout(((self.per_row + 2) * HEAD_DIM,)),
-            "ROUTE": cute.make_layout((2, self.route_width), stride=(self.route_width, 1)),
         }
-        if cutlass.const_expr(self.moe_batched):
-            layouts["EXP"] = cute.make_layout((self.exp_floats,))
-        layouts.update(self.extra_layouts())
         self.begin_roles(work=bound, layouts=layouts)
-        # Materialize the argument tensors here, in converged code: iterators and layouts are
-        # created lazily at first use, and a first use inside one role's dispatch branch would
-        # not dominate the other roles' uses.
-        tensors = dict(zip(TENSOR_ARGS, (cute.make_tensor(t.iterator, t.layout) for t in tensors)))
-        trace_buffer = tensors.pop("trace_buffer")
-        parts = self.tma_partitions(tma, gtensors, engine_args)
-        fields = dict(
+        sW, sKV = self.buffer("W"), self.buffer("KV")
+        parts = [tma_partition_tiles(a, sW if i < 5 else sKV, g, 2) for i, (a, g) in enumerate(zip(tma, gtiles))]
+        # CuTe materializes tensor iterators/layouts lazily. Force them in converged
+        # code so a first use in one role dominates their uses in both roles.
+        names = (
+            "logits",
+            "state",
+            "step",
+            "embed",
+            "ln_in",
+            "ln_post",
+            "q_norm",
+            "k_norm",
+            "final_norm",
+            "rope",
+            "k_cache",
+            "v_cache",
+        )
+        params = MegakernelParams(
             tma=tuple(tma),
             gmem=tuple(part[1] for part in parts),
             sW=StageView(parts[0][0], axis=1),
-            sKV=StageView(parts[WEIGHT_ATOMS][0], axis=1),
+            sKV=StageView(parts[5][0], axis=1),
             xs=self.buffer("X"),
             red=self.buffer("RED"),
             att=self.buffer("ATT"),
             qkvs=self.buffer("QKVS"),
-            route=self.buffer("ROUTE"),
-            exp=self.buffer("EXP") if self.moe_batched else self.buffer("ROUTE"),
-            **tagged_views(scratch, self.scratch_layout.words),
-            **tensors,
+            **self.scratch_layout.views(scratch),
+            **dict(zip(names, (cute.make_tensor(t.iterator, t.layout) for t in tensors))),
             launch=launch,
         )
-        self.run_roles(self.make_params(fields, engine_args), trace_buffer=trace_buffer)
-
-    def weight_stage_layout(self):
-        return weight_stages(self.stages)
-
-    def extra_layouts(self) -> dict:
-        """SMEM layouts of an engine's own buffers."""
-        return {}
-
-    def tma_partitions(self, tma, gtensors, engine_args):
-        return tma_partitions(tma, gtensors, self.buffer("W"), self.buffer("KV"))
-
-    def make_params(self, fields, engine_args):
-        return MegakernelParams(**fields)
-
-    def make_tma_atoms(self, weights, caches):
-        """TMA atoms, their global tile tensors and the engine's extra kernel arguments."""
-        tma, gtensors = make_tma_atoms(weights, caches)
-        return tma, gtensors, ()
+        self.run_roles(params)
 
     @cute.jit
     def __call__(
@@ -1561,153 +414,74 @@ class QwenDecodeMegakernel(WarpSpecialized):
         wgu: cute.Tensor,
         wd: cute.Tensor,
         embed: cute.Tensor,
-        lm_head: cute.Tensor,
-        router: cute.Tensor,
         k_cache: cute.Tensor,
         v_cache: cute.Tensor,
         scratch: cute.Tensor,
         logits: cute.Tensor,
         state: cute.Tensor,
         step: cute.Tensor,
-        trace_buffer: cute.Tensor,
         ln_in: cute.Tensor,
         ln_post: cute.Tensor,
         q_norm: cute.Tensor,
         k_norm: cute.Tensor,
         final_norm: cute.Tensor,
         rope: cute.Tensor,
-        xscratch: cute.Tensor,
-        xshared: cute.Tensor,
         table: cute.Tensor,
         workspace: cute.Tensor,
         max_ctas: Int32,
         launch: Int32,
         stream: cuda.CUstream,
     ):
-        weights = (wqkv, wo, wgu, wd, lm_head, router)
-        tma, gtensors, engine_args = self.make_tma_atoms(weights, (k_cache, v_cache))
+        tma, gtiles = make_tma_tiles((wqkv, wo, wgu, wd, embed), (k_cache, v_cache))
         bound = self.work.bind(table, workspace, max_ctas)
-        # TENSOR_ARGS order.
-        tensors = (
-            logits,
-            state,
-            step,
-            trace_buffer,
-            embed,
-            ln_in,
-            ln_post,
-            q_norm,
-            k_norm,
-            final_norm,
-            rope,
-            k_cache,
-            v_cache,
-            xscratch,
-            xshared,
-        )
+        tensors = (logits, state, step, embed, ln_in, ln_post, q_norm, k_norm, final_norm, rope, k_cache, v_cache)
         self.kernel.set_name_prefix(self.get_name())
-        self.kernel(tma, gtensors, scratch, tensors, bound, engine_args, launch).launch(
+        self.kernel(tma, gtiles, scratch, tensors, bound, launch).launch(
             **self.launch_config(bound), stream=stream, use_pdl=True
         )
 
 
-# Plain Python, not cute.jit: loops in a jit body are staged, so building lists of atoms and
-# views there leaks values out of the loop region.
-
-
-def make_tma_atoms(weights, caches, w_smem=None):
-    """TMA atoms and tile tensors: weight boxes of ``w_smem`` (default 32 x 256 row-major),
-    64 x 128 KV-cache boxes."""
+def make_tma_tiles(weights, caches):
+    """The five weight descriptors and two KV descriptors with their row/column tile views."""
     op = cpasync.CopyBulkTensorTileG2SOp()
-    if w_smem is None:
-        w_smem = cute.make_layout((ROWS, TILE_K), stride=(TILE_K, 1))
-    kv_smem = cute.make_layout((BLOCK, HEAD_DIM), stride=(HEAD_DIM, 1))
-    w_tile = cute.product_each(w_smem.shape)
-    pairs = [cpasync.make_tiled_tma_atom(op, src, w_smem, w_tile) for src in weights]
-    pairs += [cpasync.make_tiled_tma_atom(op, src, kv_smem, (BLOCK, HEAD_DIM)) for src in caches]
-    return tuple(a for a, _ in pairs), tuple(g for _, g in pairs)
-
-
-def tma_partitions(tma, gtensors, sW, sKV, w_tile=(ROWS, TILE_K)):
-    """``(smem, gmem)`` TMA partitions per atom (``ring.tma_partition``): the weights' ``w_tile``
-    boxes into ``sW``, then the caches' KV blocks into ``sKV``."""
-    caches = len(tma) - WEIGHT_ATOMS
-    targets = [(sW, w_tile)] * WEIGHT_ATOMS + [(sKV, (BLOCK, HEAD_DIM))] * caches
-    return [tma_partition(a, smem, g, box) for a, g, (smem, box) in zip(tma, gtensors, targets)]
+    atoms, tiles = [], []
+    for tensors, box in ((weights, (ROWS, TILE_K)), (caches, (BLOCK, HEAD_DIM))):
+        layout = cute.make_ordered_layout(box, order=(1, 0))
+        for src in tensors:
+            atom, g = cpasync.make_tiled_tma_atom(op, src, layout, box)
+            atoms.append(atom)
+            tiles.append(cute.local_tile(g, box, (None, None)))
+    return tuple(atoms), tuple(tiles)
 
 
 @jit_cache
 def compile_megakernel(op: QwenDecodeMegakernel):
-    """One compile serves every context length and cache capacity: ``max_len`` is dynamic."""
+    """One compile serves every context length and cache capacity."""
     bf16 = BFloat16
     cache_rows = cute.sym_int(divisibility=BLOCK)
     layers, hidden, vocab = op.layers, op.hidden, op.vocab
-    gate_up, down, router = packed_mlp_shapes(op)
     return compile_tvm_ffi(
         op,
         make_fake_compact_tensor(bf16, (layers * op.qkv_rows, hidden)),
         make_fake_compact_tensor(bf16, (layers * hidden, op.q_heads * HEAD_DIM)),
-        make_fake_compact_tensor(bf16, gate_up),
-        make_fake_compact_tensor(bf16, down),
-        make_fake_compact_tensor(bf16, (vocab, hidden)),  # embedding
-        make_fake_compact_tensor(bf16, (vocab, hidden)),  # LM head (the embedding when tied)
-        make_fake_compact_tensor(bf16, router),
+        make_fake_compact_tensor(bf16, (layers * 2 * op.inter, hidden)),
+        make_fake_compact_tensor(bf16, (layers * hidden, op.inter)),
+        make_fake_compact_tensor(bf16, (vocab, hidden)),  # tied embedding and LM head
         make_fake_compact_tensor(bf16, (cache_rows, HEAD_DIM)),
         make_fake_compact_tensor(bf16, (cache_rows, HEAD_DIM)),
-        make_fake_compact_tensor(Int64, (op.scratch_layout.size,)),
-        make_fake_compact_tensor(Float32, (op.batch, vocab)),
+        make_fake_compact_tensor(Int64, (op.scratch_layout.size,), assumed_align=32),  # four tagged words per poll
+        make_fake_compact_tensor(Float32, (vocab,)),
         make_fake_compact_tensor(Int32, (op.state_words,), assumed_align=4),
-        make_fake_compact_tensor(Int32, (op.batch, 2), assumed_align=4),
-        make_fake_compact_tensor(Int64, (cute.sym_int(),)),  # trace buffer; globaltimer only
+        make_fake_compact_tensor(Int32, (2,), assumed_align=4),
         make_fake_compact_tensor(bf16, (layers, hidden)),
         make_fake_compact_tensor(bf16, (layers, hidden)),
         make_fake_compact_tensor(bf16, (layers, HEAD_DIM)),
         make_fake_compact_tensor(bf16, (layers, HEAD_DIM)),
         make_fake_compact_tensor(bf16, (hidden,)),
         make_fake_compact_tensor(bf16, (cute.sym_int(), 2, HEAD_DIM)),
-        make_fake_compact_tensor(bf16, (cute.sym_int(), op.x_slot), assumed_align=16),
-        make_fake_compact_tensor(bf16, (op.shared_size,), assumed_align=16),
-        make_fake_compact_tensor(Int32, (cute.sym_int(), WORDS)),
+        make_fake_compact_tensor(Int32, (cute.sym_int(), InstructionTable.words)),
         make_fake_compact_tensor(Int32, (cute.sym_int(),)),
         Int32(1),
         Int32(0),
         name=op.get_name(),
     )
-
-
-# ---------------------------------------------------------------------- host side
-
-
-def packed_mlp_shapes(op: QwenDecodeMegakernel) -> tuple[tuple, tuple, tuple]:
-    """2-D shapes of the packed gate/up (rows interleaved), down and router weights. MoE stacks
-    them per (layer, expert); a dense model's router is a one-tile stub."""
-    layers, hidden = op.layers, op.hidden
-    if op.moe:
-        experts, inter = layers * op.experts, op.expert_inter
-        return (experts * 2 * inter, hidden), (experts * hidden, inter), (experts, hidden)
-    return (layers * 2 * op.inter, hidden), (layers * hidden, op.inter), (op.rows, hidden)
-
-
-def check_model(model: QwenConfig):
-    """Raise unless the kernel's tilings cover ``model``: 128-dim heads, o_proj splits of
-    whole 256-column tiles, a hidden size the norms split into 4-element multiples per thread,
-    whole 256-column down splits and 32-row LM-head tiles. Qwen3-4B fails the hidden size. MoE:
-    32, 64, 128 or 256 experts (a routing warp's lanes each hold a power-of-two share) and
-    expert widths of whole 256-column tiles."""
-    if model.head_dim != HEAD_DIM:
-        raise ValueError(f"head dim must be {HEAD_DIM}, got {model.head_dim}")
-    if model.num_q_heads % model.num_kv_heads:
-        raise ValueError("q heads must be a multiple of kv heads")
-    if model.num_q_heads % (2 * O_SPLITS):
-        raise ValueError(f"q heads must be a multiple of {2 * O_SPLITS}")
-    if model.hidden_size % (4 * COMPUTE_THREADS):
-        raise ValueError(f"hidden size must be a multiple of {4 * COMPUTE_THREADS}")
-    if mlp_width(model) % (DOWN_SPLITS * COMPUTE_THREADS):
-        raise ValueError(f"MLP width {mlp_width(model)} must be a multiple of {DOWN_SPLITS * COMPUTE_THREADS}")
-    if model.is_moe:
-        if model.num_experts not in (32, 64, 128, 256):
-            raise ValueError(f"need 32, 64, 128 or 256 experts, got {model.num_experts}")
-        if model.moe_intermediate_size % TILE_K:
-            raise ValueError(f"expert width must be a multiple of {TILE_K}")
-    if model.vocab_size % ROWS:
-        raise ValueError(f"vocabulary size must be a multiple of {ROWS}")

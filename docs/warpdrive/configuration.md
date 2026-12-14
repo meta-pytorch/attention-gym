@@ -179,7 +179,7 @@ Use [`Local`](roles.md#index-the-role-not-the-hardware) indices so `roles=` can 
 without changing its math. Raw `thread_idx()`/`warp_idx()` depend on placement.
 Some role sizes are fixed and checked at construction or trace time: GEMM epilogues,
 FA4 and decode softmax/correction, and backward reduce need 4 warps; backward compute
-needs 8; Qwen megakernel compute needs one instance of 8.
+needs 8. The Qwen3 decode example fixes its layout to eight compute warps and one load warp.
 
 Register dispatch uses one warpgroup-uniform branch per run of adjacent warpgroups with
 the same budget, then branches by role. `setmaxnreg` is `.sync.aligned` over a warpgroup;

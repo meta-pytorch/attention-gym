@@ -1,8 +1,4 @@
-"""Test self-contained schedule pages built from WorkStream.assignment.
-
-Every item appears once. GEMM views cover their work spaces; the megakernel view draws
-list_schedule's latency model and a traced overlay.
-"""
+"""Test self-contained schedule pages and the GEMM work assignments they render."""
 
 import json
 import math
@@ -13,10 +9,6 @@ import pytest
 
 pytest.importorskip("cutlass.cute")
 
-import itertools
-
-from attn_gym.warpdrive.examples import qwen_megakernel as mk
-from attn_gym.warpdrive.examples.qwen_megakernel import viz as mkv
 from attn_gym.warpdrive.examples.schedule_views import (
     grouped_gemm_view,
     grouped_tiles_decode,
@@ -133,71 +125,3 @@ def test_grouped_host_decode_covers_each_group_exactly():
             assert rows.get((g, n), []) == list(range(offsets[g] - size, offsets[g]))
     data = page_data(grouped_gemm_view(sizes, n_tiles * 256, 16))
     assert len(data["label"]) == sum(math.ceil(size / tile_m) for size in sizes) * n_tiles
-
-
-def test_megakernel_model_and_traced_overlay():
-    """The table runs list_schedule's CTAs (megakernel_view asserts it per CTA); rows wait
-    for their gates and their CTA, and the critical path runs from 0 to the makespan.
-    Compute work items become [table row, CTA, start, end] in us from the first compute start; load
-    items and regions are not spans but go on their role's tracks, regions one level down.
-    The overlay lands on the rows' drawn items."""
-    ctas, splits = 61, 4
-    op = mk.QwenDecodeMegakernel(splits=splits)
-    rows = mk.instruction_rows(op)
-    pred = mk.list_schedule(op, rows, ctas)
-    for p in pred:
-        assert all(p.start >= pred[g].end + mk.DEPENDENCY_LATENCY - 1e-9 for g in p.gates)
-        if p.after is None:
-            assert p.start == 0
-        else:  # the row that set its start: a gate plus the latency, or its CTA's previous row
-            latency = mk.DEPENDENCY_LATENCY if p.after in p.gates else 0.0
-            assert p.start == pred[p.after].end + latency
-    for cta in range(ctas):
-        spans = [(p.start, p.end) for p in pred if p.cta == cta]
-        assert all(a[1] <= b[0] + 1e-9 for a, b in itertools.pairwise(spans))
-    path = mkv.critical_path(pred)
-    assert pred[path[0]].start == 0 and pred[path[-1]].end == max(p.end for p in pred)
-
-    roles = [
-        SimpleNamespace(name="compute", first_warp=0, warps=range(8)),
-        SimpleNamespace(name="load", first_warp=8, warps=range(8, 9)),
-    ]
-    runner = SimpleNamespace(max_ctas=ctas, op=SimpleNamespace(splits=splits, _ws_roles=roles))
-    events = [
-        Range("compute", 5_000, 7_000, (1,), warp=0, payload=1),
-        Range("compute", 1_000, 2_500, (0,), warp=0, payload=0),
-        Range("load", 900, 1_000, (0,), warp=8, payload=0),
-        Range("poll", 1_200, 1_500, (0,), warp=0, payload=0),
-        Range("stream", 1_500, 2_500, (0,), warp=0, payload=0),
-    ]
-    data = mkv.overlay(events, runner)
-    assert data == {
-        "unit": "us",
-        "ctas": ctas,
-        "splits": splits,
-        "spans": [[0, 0, 0.0, 1.5], [1, 1, 4.0, 6.0]],
-        "tracks": [
-            [0, "compute w0-7", "compute", 0, 0.0, 1.5],
-            [0, "compute +1", "poll", 0, 0.2, 0.5],
-            [0, "compute +1", "stream", 0, 0.5, 1.5],
-            [0, "load w8", "load", 0, -0.1, 0.0],
-            [1, "compute w0-7", "compute", 1, 4.0, 6.0],
-        ],
-    }
-    page = page_data(mkv.megakernel_view(ctas, splits, data))
-    assert page["critical"] == path and sum(map(len, page["rows"])) == len(rows)
-    assert len(page["measured"]) == 2
-    op = page["kinds"][page["kind"][0]]  # work items are renamed after their instruction
-    assert page["tracks"]["0"] == [
-        ["compute w0-7", [[op, 0.0, 1.5, 0]]],
-        ["compute +1", [["poll", 0.2, 0.5, 0], ["stream", 0.5, 1.5, 0]]],
-        ["load w8", [[op, -0.1, 0.0, 0]]],
-    ]
-    data["spans"][1][1] = 2  # table row 1 runs on CTA 1: a capture of another table
-    with pytest.raises(ValueError, match="not of this static table"):
-        mkv.megakernel_view(ctas, splits, data)
-    del data["tracks"]  # a capture from before tracks existed
-    data["spans"][1][1] = 1
-    assert page_data(mkv.megakernel_view(ctas, splits, data))["tracks"] is None
-    with pytest.raises(ValueError, match="no compute work-item ranges"):
-        mkv.overlay(events[2:], runner)

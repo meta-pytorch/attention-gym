@@ -10,6 +10,10 @@ at most one directory below `examples/`:
 - **`examples/profiler/`** — intra-kernel profiler recordings on small CuTeDSL kernels; see the
   [profiler page](warpdrive/profiler.md#examples).
 
+CuTeDSL teaching kernels live under `attn_gym/warpdrive/examples/`. See the
+[Qwen3-0.6B decode megakernel](warpdrive/examples.md#qwen3-decode-megakernel) for a complete
+single-token step built from persistent per-layer launches.
+
 Run the commands below from the repository root.
 
 ## Interactive Notebooks

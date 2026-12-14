@@ -360,8 +360,6 @@ HOST_ONLY = (
     "schedule_html.py",
     "trace_session.py",
     "examples/schedule_views.py",
-    "examples/qwen_megakernel/viz.py",
-    "examples/qwen_megakernel/trace.py",
     "examples/qwen_megakernel/schedule.py",
     "examples/qwen_megakernel/runner.py",
 )
