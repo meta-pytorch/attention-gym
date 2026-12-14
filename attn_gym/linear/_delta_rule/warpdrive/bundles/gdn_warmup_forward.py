@@ -42,8 +42,8 @@ from attn_gym.warpdrive.primitives.ragged_tma import make_fake_tma_slots
 from .. import gdn_prefill, work_tables
 from ..common import GDN_B_T as B_T
 from ..contract import floating_tensor_dtype, get_dtype, paged_state_align
-from ..kda_common import state_align_suffix
 from ..state_checkpoints import CheckpointTensors, make_checkpoint_signature
+from ..state_rows import state_align_suffix
 from .tvm_ffi import (
     make_counter_signature,
     make_dynamic_signature_tensor,

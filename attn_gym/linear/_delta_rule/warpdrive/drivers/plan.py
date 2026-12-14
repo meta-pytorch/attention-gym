@@ -17,6 +17,7 @@ from typing import NamedTuple
 import torch
 
 from attn_gym._backends.arch import get_device_properties
+from attn_gym.linear._delta_rule.wd_support import MAX_WORK_ITEMS
 from attn_gym.warpdrive.primitives.ragged_tma import (
     new_tma_slots,
     tma_slot_rows,
@@ -145,11 +146,10 @@ def work_item_table(rows: int, device) -> torch.Tensor:
     The warpdrive kernels index the table and count its items in int32, so a call that would
     plan ``2**31`` table elements or more is rejected here, before any planner runs.
     """
-    limit = torch.iinfo(torch.int32).max // WORK_ITEM_FIELDS
-    if rows > limit:
+    if rows > MAX_WORK_ITEMS:
         raise ValueError(
             f"warpdrive needs {rows:,} work items for this call (one per sequence, head and "
-            f"piece), but its int32 work table holds at most {limit:,}; split the call into "
+            f"piece), but its int32 work table holds at most {MAX_WORK_ITEMS:,}; split the call into "
             "fewer sequences"
         )
     return torch.empty(rows, WORK_ITEM_FIELDS, dtype=torch.int32, device=device)
@@ -466,12 +466,14 @@ def chain_buffers(
     summary_scheduler: bool = True,
     state_x: torch.Tensor | None = None,
     state_m: torch.Tensor | None = None,
+    scalar_transition: bool = False,
 ) -> dict:
     """Piece table, work-item tables, scheduler rings and FP32 piece states of an exact chain
     of ``piece_slots`` slots (``PieceTable.slots``). ``state_x`` and ``state_m`` place the
     piece entry states and transitions in buffers the caller keeps (``saved_state_views``):
     those a forward saves for its backward, or the backward reading them, which then builds no
-    ``H`` (NOTE [Piece entry states] in ``drivers.kda``)."""
+    ``H`` (NOTE [Piece entry states] in ``drivers.kda``). A scalar-transition chain (Mamba2)
+    stores one log2 decay per piece slot and head in ``state_m`` instead of a matrix."""
     table = piece_table_layout(num_seqs, piece_slots, heads_out)
     piece_table = torch.zeros(table.nbytes // 4, dtype=torch.int32, device=device)
 
@@ -480,6 +482,13 @@ def chain_buffers(
 
     def state(dim: int = dim_v) -> torch.Tensor:
         return torch.empty(piece_slots, heads_out, dim, dim_k, dtype=torch.float32, device=device)
+
+    if state_m is None:
+        state_m = (
+            torch.empty(piece_slots, heads_out, dtype=torch.float32, device=device)
+            if scalar_transition
+            else state(dim_k)
+        )
 
     buffers = {
         "cu_pieces": words(table.cu_pieces, piece_slots + 1),
@@ -490,7 +499,7 @@ def chain_buffers(
         "work_items": work_item_table(piece_slots * heads_out, device),
         "work_items_summary": work_item_table(table.item_rows, device),
         "state_h": None if backward and state_x is not None else state(),
-        "state_m": state(dim_k) if state_m is None else state_m,
+        "state_m": state_m,
         "state_x": state() if state_x is None else state_x,
     }
     # KDA's summary claims work from a counter; GDN's is one-shot. The prologue zeroes

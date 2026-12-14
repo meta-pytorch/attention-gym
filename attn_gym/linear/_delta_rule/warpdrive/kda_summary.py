@@ -115,7 +115,6 @@ from .common import KDA_B_T as B_T
 from .contract import tma_divisibility
 from .kda_common import (
     OperandDtypes,
-    as_i32,
     beta_residual,
     box128,
     check_operand_dtypes,
@@ -169,6 +168,7 @@ from .ptx import (
     tmem_st,
 )
 from .ragged import make_ragged_tmas
+from .state_rows import as_i32
 from .umma import SWIZZLE_128B, MmaDesc, desc_opaque, instr_desc, mma_ts_op, smem_desc
 
 RAW_STAGES = 8
