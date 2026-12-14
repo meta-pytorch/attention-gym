@@ -106,6 +106,8 @@ from .common import (
     BATCH_START,
     COMPUTE_START,
     CUTE_DTYPES,
+    DSTATE_DST,
+    FINAL_DST,
     HEAD,
     TORCH_NAMES,
     WORK_ITEM_FIELDS,
@@ -240,10 +242,12 @@ class KdaSummary(WarpSpecialized):
         precision: OperandDtypes,
         beta_dtype: str | None = None,
         transition_only: bool = False,
+        skip_edges: tuple[bool, bool] = (False, False),
     ):
         if d_k not in HEAD_DIMS or d_v not in HEAD_DIMS:
             raise ValueError(f"the KDA summary serves d_k, d_v in {HEAD_DIMS}, got {d_k}, {d_v}")
         self.transition_only = transition_only
+        self.skip_first, self.skip_last = skip_edges
         # The chains this summary runs, as tstate barrier offsets (H then M).
         self.first_chain = M if transition_only else H
         if gate not in ("fp32", io):
@@ -384,6 +388,8 @@ class KdaSummary(WarpSpecialized):
     def get_name(self) -> str:
         name = f"wd_kda_summary_{self.io}_g{self.gate}_k{self.d_k}_v{self.d_v}"
         name += "_m" if self.transition_only else ""
+        name += "_skip_first" if self.skip_first else ""
+        name += "_skip_last" if self.skip_last else ""
         name += precision_suffix(self.io, self.precision)
         return name if self.fastmath else f"{name}_nofm"
 
@@ -395,11 +401,18 @@ class KdaSummary(WarpSpecialized):
         ``tile``."""
         row = params.work_items
         start = row[tile, BATCH_START]
+        begin, end = row[tile, COMPUTE_START], row[tile, WRITE_END]
+        # A dead endpoint is a nonempty piece with no chunk work, not an empty sequence
+        # (which would write an identity). Every role takes its trip count from this interval.
+        if cutlass.const_expr(self.skip_first):
+            end = begin if row[tile, DSTATE_DST] >= 0 else end
+        if cutlass.const_expr(self.skip_last):
+            end = begin if row[tile, FINAL_DST] >= 0 else end
         return (
             row[tile, BATCH],
             row[tile, HEAD],
-            row[tile, WRITE_END],
-            row[tile, COMPUTE_START],
+            end,
+            begin,
             start,
             row[tile, BATCH_END] - start,
         )

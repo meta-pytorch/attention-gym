@@ -626,6 +626,30 @@ def prefetch_m(sM, mM, buf_words, slot, heads_out, h, tidx, dim_k: cutlass.Const
     cute.arch.cp_async_commit_group()
 
 
+# NOTE [Dead backward summaries]
+# A forward walk steps X_{j+1} = X_j @ M_j + H_j; a reverse walk steps DX_{j-1} = DX_j @ M_j^T
+# + G_j. In either direction, two products may be skipped:
+# - Without a final-state destination the walk only stores the incoming state at its last slot;
+#   it takes one fewer step. In reverse, this skips G_0 (bprop computes d_initial_state itself).
+# - Without a seed the first product starts from zero. Take H_first + 0 (G_last + 0 in reverse)
+#   instead: 0 @ M can otherwise turn an overflowing transition into NaNs in a finite recurrence.
+#   Map walks must still multiply: their transition rows start at the identity, not zero.
+# The shared walks do this for both GDN and KDA, including the GDN staged split's reverse suffix
+# walk in drivers/summary.py. KDA's backward H/M summary takes zero chunk steps at the first
+# slot when saved entries replace the forward walk, and at the last without d_final_state.
+# Its G summary computes G_0, but the reverse walk never reads it.
+
+
+@cute.jit
+def walk_products(count, mSeed, mFinal, bias_rows: cutlass.Constexpr):
+    """Number of steps and index of the first that reads M (NOTE [Dead backward summaries])."""
+    products = count - Int32(1 if cutlass.const_expr(mFinal is None) else 0)
+    first = Int32(0)
+    if cutlass.const_expr(mSeed is None and bias_rows is None):
+        first = Int32(1) if products > Int32(0) else Int32(0)
+    return products, first
+
+
 @cute.jit
 def chain_walk_fma(
     dim_k: cutlass.Constexpr[int],
@@ -677,17 +701,20 @@ def chain_walk_fma(
         for c in cutlass.range_constexpr(cols):
             cur[rr, c] = seed_vals[c]
 
-    # A one-slot walk only copies its seed, unless the state leaving the slot is wanted.
-    if count == Int32(1 if cutlass.const_expr(mFinal is None) else 0):
-        if cutlass.const_expr(mX is not None):
-            for rr in cutlass.range_constexpr(own_rows):
-                state_row = chain_row(row_group, k_warp, Int32(rr), rows)
-                store_row_f32(
-                    element_addr(mX, seq_base, h, row0 + state_row, col0),
-                    [cur[rr, c] for c in range(cols)],
-                    cols,
-                )
-    else:
+    # ---- walk index 0 from a zero state: H_j alone (NOTE [Dead backward summaries]) ----------
+    products, first = walk_products(count, mSeed, mFinal, bias_rows)
+    if first > Int32(0):
+        slot = seq_base + walk_step(Int32(0), count, transpose)
+        for rr in cutlass.range_constexpr(own_rows):
+            row = row0 + chain_row(row_group, k_warp, Int32(rr), rows)
+            if cutlass.const_expr(mX is not None):
+                store_row_f32(element_addr(mX, slot, h, row, col0), [cur[rr, c] for c in range(cols)], cols)
+            h_vals = bias_row(mH, slot, h, row, col0, cols, bias_rows)
+            for c in cutlass.range_constexpr(cols):
+                cur[rr, c] = h_vals[c] + Float32(0.0)  # H = -0 must become +0 as with a finite zero product.
+
+    steps = products - first
+    if steps > Int32(0):
         for rr in cutlass.range_constexpr(own_rows):
             state_row = chain_row(row_group, k_warp, Int32(rr), rows)
             store_row_shared(
@@ -695,14 +722,12 @@ def chain_walk_fma(
                 [cur[rr, c] for c in range(cols)],
                 cols,
             )
-        first_step = Int32(0) if cutlass.const_expr(not transpose) else count - Int32(1)
-        prefetch_m(sM, mM, Int32(0), seq_base + first_step, heads_out, h, tidx, K)
+        prefetch_m(sM, mM, Int32(0), seq_base + walk_step(first, count, transpose), heads_out, h, tidx, K)
 
         # ---- walk ----------------------------------------------------------------------------
-        i = Int32(0)
-        while i < count:
-            step = i if cutlass.const_expr(not transpose) else count - Int32(1) - i
-            slot = seq_base + step
+        j = Int32(0)
+        while j < steps:
+            slot = seq_base + walk_step(first + j, count, transpose)
             for rr in cutlass.range_constexpr(own_rows):
                 row = row0 + chain_row(row_group, k_warp, Int32(rr), rows)
                 if cutlass.const_expr(mX is not None):
@@ -714,15 +739,15 @@ def chain_walk_fma(
                 h_vals = bias_row(mH, slot, h, row, col0, cols, bias_rows)
                 for c in cutlass.range_constexpr(cols):
                     piece_h[rr, c] = h_vals[c]
-            if i + Int32(1) < count:
-                next_step = step + Int32(1) if cutlass.const_expr(not transpose) else step - Int32(1)
-                next_buf_words = ((i + Int32(1)) % Int32(CHAIN_M_BUFFERS)) * Int32(m_words)
-                prefetch_m(sM, mM, next_buf_words, seq_base + next_step, heads_out, h, tidx, K)
+            if j + Int32(1) < steps:
+                next_slot = seq_base + walk_step(first + j + Int32(1), count, transpose)
+                next_buf_words = ((j + Int32(1)) % Int32(CHAIN_M_BUFFERS)) * Int32(m_words)
+                prefetch_m(sM, mM, next_buf_words, next_slot, heads_out, h, tidx, K)
                 cute.arch.cp_async_wait_group(1)
             else:
                 cute.arch.cp_async_wait_group(0)
             cute.arch.barrier()
-            buf_words = (i % Int32(CHAIN_M_BUFFERS)) * Int32(m_words)
+            buf_words = (j % Int32(CHAIN_M_BUFFERS)) * Int32(m_words)
 
             # ---- one sweep over the k tiles ------------------------------------------------
             acc.fill(0.0)
@@ -791,15 +816,17 @@ def chain_walk_fma(
                     cur[rr, c] = total[c]
                 store_row_shared(sWalk.iterator + walk_offset(Int32(0), op_row, col0, rows, K), total, cols)
             cute.arch.barrier()
-            i = i + Int32(1)
+            j = j + Int32(1)
+
+    # ---- the state leaving the walk: the final state, else the last slot's incoming state ----
+    exit_slot = seq_base + walk_step(count - Int32(1), count, transpose)
+    for rr in cutlass.range_constexpr(own_rows):
+        row = row0 + chain_row(row_group, k_warp, Int32(rr), rows)
+        vals = [cur[rr, c] for c in range(cols)]
         if cutlass.const_expr(mFinal is not None):
-            for rr in cutlass.range_constexpr(own_rows):
-                row = row0 + chain_row(row_group, k_warp, Int32(rr), rows)
-                store_row_f32(
-                    element_addr(mFinal, final_seq, h, row, col0),
-                    [cur[rr, c] for c in range(cols)],
-                    cols,
-                )
+            store_row_f32(element_addr(mFinal, final_seq, h, row, col0), vals, cols)
+        elif cutlass.const_expr(mX is not None):
+            store_row_f32(element_addr(mX, exit_slot, h, row, col0), vals, cols)
 
 
 @cute.jit
@@ -960,25 +987,33 @@ def chain_walk_mma(
         for e in cutlass.range_constexpr(row_cols):
             cur[r * row_cols + e] = vals[e]
 
-    # A one-slot walk only copies its seed, unless the state leaving the slot is wanted.
-    if count == Int32(1 if cutlass.const_expr(mFinal is None) else 0):
-        if cutlass.const_expr(mX is not None):
-            for r in cutlass.range_constexpr(m_tiles * 2):
+    # ---- walk index 0 from a zero state: H_j alone (NOTE [Dead backward summaries]) ----------
+    products, first = walk_products(count, mSeed, mFinal, bias_rows)
+    if first > Int32(0):
+        slot = seq_base + walk_step(Int32(0), count, transpose)
+        for r in cutlass.range_constexpr(m_tiles * 2):
+            row = row0 + state_rows[r]
+            if cutlass.const_expr(mX is not None):
                 store_row_f32(
-                    element_addr(mX, seq_base, h, row0 + state_rows[r], col0),
+                    element_addr(mX, slot, h, row, col0),
                     [cur[r * row_cols + e] for e in range(row_cols)],
                     row_cols,
                 )
-    else:
-        # M of walk index j sits in buffer j % CHAIN_MMA_M_BUFFERS; a step without a prefetch
-        # commits an empty group so the wait below always leaves the same groups in flight.
+            h_vals = bias_row(mH, slot, h, row, col0, row_cols, bias_rows)
+            for e in cutlass.range_constexpr(row_cols):
+                cur[r * row_cols + e] = h_vals[e] + Float32(0.0)  # Preserve the zero product's signed-zero behavior.
+
+    steps = products - first
+    if steps > Int32(0):
+        # M of step j sits in buffer j % CHAIN_MMA_M_BUFFERS; a step without a prefetch commits
+        # an empty group so the wait below always leaves the same groups in flight.
         for j in cutlass.range_constexpr(CHAIN_MMA_M_BUFFERS - 1):
-            if Int32(j) < count:
+            if Int32(j) < steps:
                 prefetch_m_tile(
                     sM,
                     mM,
                     Int32(j * m_words),
-                    seq_base + walk_step(Int32(j), count, transpose),
+                    seq_base + walk_step(first + Int32(j), count, transpose),
                     heads_out,
                     h,
                     tidx,
@@ -991,8 +1026,8 @@ def chain_walk_mma(
 
         # ---- walk ----------------------------------------------------------------------------
         i = Int32(0)
-        while i < count:
-            slot = seq_base + walk_step(i, count, transpose)
+        while i < steps:
+            slot = seq_base + walk_step(first + i, count, transpose)
             cute.arch.cp_async_wait_group(CHAIN_MMA_M_BUFFERS - 2)
             cute.arch.barrier()
             # After the copy wait (which would also wait for these loads) and ahead of the next
@@ -1008,12 +1043,12 @@ def chain_walk_mma(
                     )
                 piece_h += bias_row(mH, slot, h, row, col0, row_cols, bias_rows)
             ahead = i + Int32(CHAIN_MMA_M_BUFFERS - 1)
-            if ahead < count:
+            if ahead < steps:
                 prefetch_m_tile(
                     sM,
                     mM,
                     (ahead % Int32(CHAIN_MMA_M_BUFFERS)) * Int32(m_words),
-                    seq_base + walk_step(ahead, count, transpose),
+                    seq_base + walk_step(first + ahead, count, transpose),
                     heads_out,
                     h,
                     tidx,
@@ -1071,13 +1106,16 @@ def chain_walk_mma(
                 K,
             )
             i = i + Int32(1)
+
+    # ---- the state leaving the walk: the final state, else the last slot's incoming state ----
+    exit_slot = seq_base + walk_step(count - Int32(1), count, transpose)
+    for r in cutlass.range_constexpr(m_tiles * 2):
+        row = row0 + state_rows[r]
+        vals = [cur[r * row_cols + e] for e in range(row_cols)]
         if cutlass.const_expr(mFinal is not None):
-            for r in cutlass.range_constexpr(m_tiles * 2):
-                store_row_f32(
-                    element_addr(mFinal, final_seq, h, row0 + state_rows[r], col0),
-                    [cur[r * row_cols + e] for e in range(row_cols)],
-                    row_cols,
-                )
+            store_row_f32(element_addr(mFinal, final_seq, h, row, col0), vals, row_cols)
+        elif cutlass.const_expr(mX is not None):
+            store_row_f32(element_addr(mX, exit_slot, h, row, col0), vals, row_cols)
 
 
 @cute.jit
@@ -1338,6 +1376,7 @@ def launch_state_chain(
     final: cute.Tensor | None = None,
     bias_rows: cutlass.Constexpr[int | None] = None,
     first_row: cutlass.Constexpr[int] = 0,
+    checked: cutlass.Constexpr[bool] = False,
 ) -> None:
     """Chain the pieces' summaries into every slot's incoming state ``X`` (``transpose``: the
     backward recurrence over ``M^T``, last slot first), seeded by ``mSeed`` (zero when None,
@@ -1358,7 +1397,7 @@ def launch_state_chain(
     mG, mDX, mDSeed = reverse if cutlass.const_expr(reverse is not None) else (None,) * 3
     if cutlass.const_expr(bias_rows is not None):
         assert bias_rows == dim_v - dim_k and reverse is None, "a map chain runs alone"
-    StateChain(dim_v, dim_k, rows, transpose, reverse is not None, bias_rows, first_row).launch(
+    StateChain(dim_v, dim_k, rows, transpose, reverse is not None, bias_rows, first_row, checked=checked).launch(
         heads_out, num_seqs, mH, mM, mX, mSeed, mMainRows, mSeedIndices, mG, mDX, mDSeed, final,
         stream,
     )  # fmt: skip
@@ -1522,11 +1561,13 @@ def compile_state_chain(
     bias_rows: int | None = None,
     slot_states: bool = True,
     first_row: int = 0,
+    checked: bool = False,
 ):
     """Compile :func:`launch_state_chain`, ``paired`` with its transposed chain, with a
     ``final`` state, as a map chain over ``bias_rows`` bias rows, or without the
     ``slot_states`` (``X``) when only ``final`` is wanted, from state row ``first_row``; every
-    extent but ``V`` / ``K`` is symbolic (int64 with ``use_int64_offsets``)."""
+    extent but ``V`` / ``K`` is symbolic (int64 with ``use_int64_offsets``). ``checked`` builds
+    the index-checked kernel."""
     sym = cute.sym_int64 if use_int64_offsets else cute.sym_int
 
     @cute.jit
@@ -1563,6 +1604,7 @@ def compile_state_chain(
             final=mFinal,
             bias_rows=bias_rows,
             first_row=first_row,
+            checked=checked,
         )
 
     def state(dtype, d):
@@ -1594,7 +1636,7 @@ def compile_state_chain(
         name=f"wd_state_chain_{dim_v}_{dim_k}_{rows}_{int(transpose)}_"
         f"{(seed_dtype_name or 'none').lower()}_{int(routed)}_i64{int(use_int64_offsets)}_"
         f"p{int(paired)}{(reverse_seed_dtype_name or 'none').lower()}_f{int(final)}"
-        f"_b{bias_rows or 0}_x{int(slot_states)}_r{first_row}",
+        f"_b{bias_rows or 0}_x{int(slot_states)}_r{first_row}" + ("_checked" if checked else ""),
     )
 
 
@@ -1612,6 +1654,7 @@ def state_chain(
     reverse: tuple | None = None,
     final: torch.Tensor | None = None,
     first_row: int = 0,
+    checked: bool = False,
 ) -> None:
     """Run :func:`launch_state_chain` standalone: ``state_x[slot]`` receives every slot's
     incoming state from ``state_h`` / ``state_m`` and the per-sequence ``seed``; ``reverse =
@@ -1656,6 +1699,7 @@ def state_chain(
         bias_rows,
         state_x is not None,
         first_row,
+        checked,
     )
     fn(
         heads_out,

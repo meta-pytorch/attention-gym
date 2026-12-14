@@ -30,7 +30,7 @@ summary (``kda_bprop_summary``), the forward and reverse state chains in one lau
 series recompute (``kda_recompute``) and the bprop (``kda_bprop``). A launch given the forward's
 piece states (no ``state_h``) runs only the reverse chain: with an uncut forward's entry
 states (a 5-d ``state_x``) its H and M summary computes only M, and with a chain forward's
-``X`` and ``M`` that summary does not run."""
+``X`` and ``M`` that summary does not run. See NOTE [Dead backward summaries] in ``piece_chain``."""
 
 from functools import partial
 
@@ -255,7 +255,15 @@ def _compile_chain_backward(
     summary_op = None
     if forward_states != "chain":
         summary_op = kda_summary.KdaSummary(
-            io, gate_name, d_k, d_v, num_sm, fastmath, precision=precision, transition_only=entries
+            io,
+            gate_name,
+            d_k,
+            d_v,
+            num_sm,
+            fastmath,
+            precision=precision,
+            transition_only=entries,
+            skip_edges=(entries, dseed_dtype is None),
         )
     bwd_summary_op = kda_bprop_summary.bundle_hook(
         io_dtype, gate_dtype, d_k, d_o, fastmath=fastmath, precision=precision

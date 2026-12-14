@@ -286,6 +286,47 @@ def test_gdn_wd_chain_backward_mixed_small_beta_matches_reference(monkeypatch) -
     assert_gradients_match_references(inputs, d_output, inputs[5], d_final_state)
 
 
+@pytest.mark.parametrize("unstable", ["first", "last"])
+def test_gdn_wd_seedless_chain_ignores_overflowed_end_transition(unstable, monkeypatch) -> None:
+    """The transition overflows along e0, but the only live state and cotangent use e1."""
+    from attn_gym.linear import chunk_gdn
+    from attn_gym.linear._delta_rule.warpdrive.drivers import gdn, plan
+
+    length, heads, dim = 8192, 64, 128
+    args = (length, 1, heads, dim, torch.device("cuda"))
+    if gdn.ForwardPlan.build(*args).chain is not None or gdn.BackwardPlan.build(*args).chain != plan.PieceTable(2):
+        # Exercise the same dead end transitions even when the cost model would not choose this plan.
+        monkeypatch.setattr(plan, "_chain_pieces", lambda *args, reverse: 2 if reverse else 0)
+    q = torch.zeros((1, length, heads, dim), dtype=torch.bfloat16, device="cuda")
+    k, v, d_output = (torch.zeros_like(q) for _ in range(3))
+    gate = torch.zeros(q.shape[:-1], device="cuda")
+    beta = torch.zeros_like(gate)
+    block = slice(0, 256) if unstable == "first" else slice(-256, None)
+    k[:, block, :, 0], beta[:, block] = 1, 3  # M[e0, e0] = (-2)**256, even with zero incoming state.
+
+    # Write 1/2 into S[2, 1] just before the cut; read it and send its cotangent back across the cut.
+    write, read = length // 2 - 1, length // 2
+    k[:, write, :, 1], v[:, write, :, 2], beta[:, write] = 1, 1, 0.5
+    q[:, read, :, 1], d_output[:, read, :, 2] = 1, 1
+    leaves = [t.requires_grad_() for t in (q, k, v, gate, beta)]
+
+    def run(*, invariant: bool) -> tuple[torch.Tensor, ...]:
+        output, _ = chunk_gdn(
+            *leaves, scale=1.0, kernel_options={"backend": "warpdrive", "batch_invariant": invariant, "autotune": False}
+        )
+        return (output.detach(), *torch.autograd.grad(output, leaves, d_output))
+
+    uncut = run(invariant=True)
+    chained = run(invariant=False)
+    for name, got, want in zip(("output", "dq", "dk", "dv", "dgate", "dbeta"), chained, uncut, strict=True):
+        assert torch.isfinite(want).all(), name
+        assert torch.equal(got, want), name
+    output, dq, dk, dv, dgate, dbeta = chained
+    for half in (output[:, read, :, 2], dq[:, read, :, 1], dk[:, write, :, 1], dv[:, write, :, 2], dgate[:, read]):
+        assert (half == 0.5).all()
+    assert (dbeta[:, write] == 1).all()
+
+
 def test_gdn_wd_backward_rejects_mismatched_output_gradient_dtype() -> None:
     q, k, value, gate, beta, _state, cu_seqlens = make_gdn_test_inputs(
         (64,), key_heads=1, value_heads=1, dtype=torch.bfloat16, seed=143
