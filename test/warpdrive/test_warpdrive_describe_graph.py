@@ -46,9 +46,9 @@ from attn_gym.warpdrive.examples import (
     gemm,
     grouped_gemm,
     persistent_gemm,
-    qwen_megakernel,
     raw_interop,
 )
+from attn_gym.warpdrive.examples.qwen_megakernel.core import QwenDecodeMegakernel
 
 # Node: `  id<open>"line<br>line"<close>`; edge: `  src <link>|"label"| dst`.
 NODE = re.compile(r'^  (\w+)(?:\[\[|\[\(|\(\[|\{\{|\[|\()"(.*)"(?:\]\]|\)\]|\]\)|\}\}|\]|\))$')
@@ -573,7 +573,7 @@ EXAMPLES = {
     "fa4_bwd_2cta": lambda: optional_example("fa4_bwd", "FlashAttentionBackward2Cta"),
     "decode": lambda: optional_example("fa4_decode_swapab", "SwapABDecode", 32),
     "decode_shared_kv": lambda: optional_example("fa4_decode_swapab", "SharedKVDecode", 8),
-    "qwen_megakernel": qwen_megakernel.QwenDecodeMegakernel,
+    "qwen_megakernel": QwenDecodeMegakernel,
     "raw_interop": raw_interop.RawInterop,
 }
 

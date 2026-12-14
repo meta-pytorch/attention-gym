@@ -75,7 +75,7 @@ def example(name: str, kernel: tuple[str, str, str], expected: str, **kwargs):
         example("ex_grouped_gemm", ("grouped_gemm", "GroupedGemm", "compile_grouped_gemm"), FOUND),
         example(
             "ex_qwen_megakernel",
-            ("qwen_megakernel", "QwenDecodeMegakernel", "compile_megakernel"),
+            ("qwen_megakernel.core", "QwenDecodeMegakernel", "compile_megakernel"),
             BRANCH,
         ),
         example("ex_raw_interop", ("raw_interop", "RawInterop", "compile_raw_interop"), RAW),
