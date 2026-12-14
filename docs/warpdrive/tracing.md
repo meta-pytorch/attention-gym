@@ -213,11 +213,9 @@ Overlapping waits across roles are not additive kernel time.
 
 ### globaltimer
 
-Use `globaltimer` when the kernel accepts a trace buffer. Among the examples, only the Qwen
-megakernel does; enabling it on the others raises `ProtocolError` at compile time.
-
-Pass the buffer through to `run_roles`. Keep the argument in every build, compiled from a
-fake `Int64` tensor of shape `(cute.sym_int(),)`; disabled tracing ignores it.
+To use `globaltimer`, pass a trace buffer to `run_roles`; enabling this backend without the
+buffer raises `ProtocolError` at compile time. Keep the argument in every build, compiled
+from a fake `Int64` tensor of shape `(cute.sym_int(),)`; disabled tracing ignores it.
 
 ```python
 @cute.kernel
@@ -254,10 +252,8 @@ By default, when wait ranges are present and no custom `flows` or callbacks (`na
 `process`, `thread_dur`) are passed, it splits role envelopes into solid work slices and faded
 blocking waits (`>= min_wait_ns`), derives work labels and `args` from channel ops, adds
 blocking arrows for uniform-epoch CTA-local rings, and emits active-role and pending-tile
-counters. Pass `split_waits=False`, `flows`, or custom callbacks (as the
-[Qwen megakernel](examples.md#qwen3-decode-megakernel) does to link instruction rows across
-CTAs) to write raw ranges directly through `write_ranges` (wait fading still applies unless
-`thread_dur` is supplied).
+counters. Pass `split_waits=False`, `flows`, or custom callbacks to write raw ranges directly
+through `write_ranges` (wait fading still applies unless `thread_dur` is supplied).
 
 `work_item_ranges(session.ranges, role)` keys each work item's range of `role` by its payload,
 the work index; `work_item_spans(session.ranges, role)` turns them into `[item, cta, start,
@@ -458,23 +454,13 @@ rows[0]  # [(0, (0, 0, 0)), (148, (18, 4, 0)), ...]: CTA 0's tiles, in order
 Items with predicted spans get a timeline instead (drag or W/S to zoom, A/D to pan, click a row
 to focus a CTA), with dependency arrows on hover, a critical path with a per-segment table, and
 an optional measured overlay drawn as a second lane per CTA. Measured `tracks` (for example each role's
-ranges) expand under a CTA when it is focused. In a measured Qwen timeline, an overlapping
-producer points into the consumer bar at the end of its recorded input poll, if one poll can be
-matched to one scheduled gate. Otherwise hover outlines the producer without claiming a handoff
-time. Both endpoints are recorded timestamps. The scheduler selected the producer: the arrow
-does not identify which CTA actually released the poll or measure signal latency. Items with
-2-D coordinates get a work-space map.
-Two examples use it:
+ranges) expand under a CTA when it is focused. Dependency arrows describe the supplied schedule;
+they are not measurements of signal latency. Items with 2-D coordinates get a work-space map.
+For persistent and grouped GEMM:
 
 ```bash
-# persistent GEMM tiles per CTA and a grouped GEMM's groups
 python -m attn_gym.warpdrive.examples.schedule_views OUTDIR --ctas 152
-# the Qwen megakernel's instruction table under its latency model; --timeline overlays a
-# trace="globaltimer" capture with per-role tracks (overlay() in the module docstring writes it)
-python -m attn_gym.warpdrive.examples.qwen_megakernel.viz OUT.html --model Qwen/Qwen3-32B --ctas 152
 ```
-
-![The Qwen megakernel's predicted timeline with its critical path](images/qwen_megakernel_schedule.png)
 
 ![A 4096 x 4096 persistent GEMM on 152 CTAs: tiles per CTA and where each wave lands](images/persistent_gemm_schedule.png)
 

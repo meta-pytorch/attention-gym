@@ -273,8 +273,8 @@ that takes one configuration. The arguments must be picklable, and configuration
 be defined at module scope so workers can import them. Warpdrive kernels are pickled as their
 constructor call.
 
-To compile kernels of several compile functions in one batch (a model's visit, head and draft
-kernels), use `precompile_calls(calls)`, each item `(compile_fn, *args)`. Its
+To batch calls to different compile functions, use `precompile_calls(calls)`, with one
+`(compile_fn, *args)` tuple per call. Its
 `progress(done, total)` callback reports the calls that were not on disk as they land there,
 and is never called when every call is cached; `compile_fn.is_cached(*args)` tells the same
 without compiling.
