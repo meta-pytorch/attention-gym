@@ -146,21 +146,10 @@ def test_warpdrive_paged_raw_operator_registration(pool_dtype: torch.dtype) -> N
     q, k, value, gate, beta, _state, cu_seqlens = make_gdn_test_inputs((64, 32), key_heads=1, value_heads=2, seed=2)
     pool = torch.zeros(3, 2, 128, 128, device="cuda", dtype=pool_dtype)
     state_indices = torch.tensor([1, 2], device="cuda", dtype=torch.int32)
-    torch.library.opcheck(
-        chunk_gdn_warpdrive_packed_fwd_paged_op,
-        (
-            q,
-            k,
-            value,
-            gate.float(),
-            beta.float(),
-            pool,
-            state_indices,
-            None,
-            cu_seqlens,
-            128**-0.5,
-        ),
-    )
+    value = value.transpose(1, 2).contiguous().transpose(1, 2)
+    args = (q, k, value, gate.float(), beta.float(), pool, state_indices, None, cu_seqlens, 128**-0.5)
+    assert chunk_gdn_warpdrive_packed_fwd_paged_op(*args).is_contiguous()
+    torch.library.opcheck(chunk_gdn_warpdrive_packed_fwd_paged_op, args)
 
 
 @pytest.mark.parametrize("pool_dtype", [torch.float32, torch.bfloat16])

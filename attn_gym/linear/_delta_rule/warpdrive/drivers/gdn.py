@@ -340,7 +340,7 @@ def gdn_backward(
     ``batch_invariant`` pins the plan as in ``gdn_forward``. Pass the forward's
     ``entry_states``; the chain plan reads the piece states the forward saved there.
 
-    Returns ``(dq, dk, dv, dgate, dbeta, d_initial_state)`` with dq/dk at the q/k head count
+    Returns compact ``(dq, dk, dv, dgate, dbeta, d_initial_state)`` with dq/dk at the q/k head count
     (grouped heads are reduced in a fixed order) and fp32 dgate/dbeta.
     """
     # Validate the caller's offsets before the alignment copy, which would hide a strided layout.
@@ -368,14 +368,14 @@ def gdn_backward(
 
     dq_ho = empty(tokens, heads_out, dim_k, dtype=q.dtype)
     dk_ho = empty(tokens, heads_out, dim_k, dtype=q.dtype)
-    dv = torch.empty_like(v)
+    dv = empty(*v.shape, dtype=v.dtype)
     dgate = torch.empty(tokens, heads_out, dtype=torch.float32, device=device)
     dbeta = torch.empty(tokens, heads_out, dtype=torch.float32, device=device)
     d_initial_state = None
     if initial_state is not None:
         # Empty sequences emit no work item; their state cotangent passes through unchanged.
         d_initial_state = (
-            torch.zeros_like(initial_state)
+            initial_state.new_zeros(initial_state.shape)
             if d_final_state is None
             else d_final_state.clone(memory_format=torch.contiguous_format)
         )

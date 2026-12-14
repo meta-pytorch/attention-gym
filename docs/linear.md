@@ -225,8 +225,9 @@ The warpdrive chunk backend, the default on SM100-family GPUs, requires the opti
 dependencies, an SM100-family GPU, FP16/BF16 Q/K/V, and `K = V` of 64 or 128.
 Like the fused backend it runs gate, beta, and entry states in FP32 (returning their gradients in
 the caller's dtypes), packs dense batches into one sequence per row, and copies operands whose
-layout its kernels cannot address. It uses the same scalar natural-log gate contract and exact
-execution by default.
+layout its kernels cannot address. Its output, final state, and gradients are compact regardless
+of operand strides, so V unbound from a fused QKV projection costs no copy. It uses the same scalar
+natural-log gate contract and exact execution by default.
 
 #### Scalar gate numerical range
 
