@@ -56,7 +56,7 @@ def skip_unsupported(backend: str) -> None:
     if backend == "cute":
         if not cuda_runs_sm100_kernels():
             pytest.skip("SM100-family GPU required")
-        pytest.importorskip("flash_attn.cute.interface")
+        pytest.importorskip("cutlass.cute")
     elif torch.cuda.get_device_capability()[0] < 8:
         pytest.skip("Ampere or newer required for paired Triton")
 
