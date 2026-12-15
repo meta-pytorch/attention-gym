@@ -45,6 +45,8 @@ from attn_gym.warpdrive.channels import (
 from attn_gym.warpdrive.cluster import (
     ALL,
     LEADER,
+    PEER_LEADERS,
+    PEERS,
     RANK0,
     ROLE_PLACEMENTS,
     Cluster,
@@ -84,6 +86,7 @@ from attn_gym.warpdrive.scheduling import (
     WorkCursor,
     WorkStream,
     _Fetch,
+    relay_role,
     scheduler_role,
 )
 from attn_gym.warpdrive.storage import (
@@ -228,6 +231,10 @@ class _SchedulerFetch:
     """Internal annotation: the scheduler warp's private schedule channels (both ends)."""
 
 
+class _RelayStream:
+    """Internal annotation: ``(stream, problem, trace)`` for the peer-CTA work-ring relay warp."""
+
+
 class _Context:
     """Internal annotation: the parameter receives the context passed to ``run_roles``."""
 
@@ -311,6 +318,22 @@ def _context_type(ctx_types: dict) -> tuple[type | None, str | None]:
     if not derived:
         return None, None
     return derived[0], ctx_types[derived[0]]
+
+
+@dataclass(frozen=True)
+class _CtaView:
+    """The roles, warps, and channel endpoints active on one cluster CTA rank."""
+
+    rank: int
+    roles: tuple[RoleInstance, ...]
+    role_names: frozenset[str]
+    by_warp: dict[int, RoleInstance]
+
+    def producers(self, chan) -> tuple[RoleInstance, ...]:
+        return tuple(r for r, _ in chan.producers if r.name in self.role_names)
+
+    def consumers(self, chan) -> tuple[RoleInstance, ...]:
+        return tuple(r for r, _ in chan.consumers if r.name in self.role_names)
 
 
 @dataclass
@@ -678,7 +701,6 @@ class WarpSpecialized(metaclass=_KernelType):
             seen[id(obj)] = name
         cluster = self.cluster
         scheduler_plan = SmemPlan()
-        fetch_keys = {}
         for name, st in streams.items():
             st.name = name
             if st.owner is not None and st.owner is not self:
@@ -690,17 +712,7 @@ class WarpSpecialized(metaclass=_KernelType):
                     "__init__)"
                 )
             st.owner = self
-            if st.schedule.broadcast:
-                generated = {st._channel_name(name, "ring"): st.channel(scheduler_plan)}
-                fetch = st.schedule.fetch_channels(scheduler_plan, name)
-                if "ring" in fetch:
-                    raise ProtocolError(f"channel {name}_ring is reserved for the work ring")
-                fetch_keys[name] = tuple(fetch)
-                generated.update({st._channel_name(name, k): ch for k, ch in fetch.items()})
-                for k, ch in generated.items():
-                    if k in vars(self):
-                        raise ProtocolError(f"WorkStream {name}: attribute {k!r} is reserved for its scheduler")
-                    chans[k] = ch
+            st._peer_placement = None
         for name, group in groups.items():  # consecutive IDs: declared as consecutive barriers
             for i, nb in enumerate(group.barriers):
                 named_bars[f"{name}[{i}]"] = nb
@@ -717,22 +729,6 @@ class WarpSpecialized(metaclass=_KernelType):
             ch.consumers.clear()
         for ts in turns.values():
             ts.parties.clear()
-        # Keep small scheduler allocations ahead of the kernel's aligned tiles, in the
-        # same allocation and stage-validation pass as every other buffer.
-        buffers = scheduler_plan.buffers
-        if self.smem_plan is not None:
-            conflicts = buffers.keys() & self.smem_plan.buffers.keys()
-            if conflicts:
-                raise ProtocolError(f"SMEM buffer names {sorted(conflicts)} are reserved for the scheduler")
-            buffers.update(self.smem_plan.buffers)
-        self._ws_smem_buffers = buffers
-        for name, ch in chans.items():
-            for key, buf in ch.buffers.items():
-                if buffers.get(buf.name) is not buf:
-                    raise ProtocolError(
-                        f"channel {name}: buffer {key!r} ({buf.name}) is not a buffer of this "
-                        "kernel's smem_plan; declare it with self.smem_plan.buffer(...)"
-                    )
         roles = []
         ctx_types = {}  # annotated context type -> first "role.param" using it
         declared = {
@@ -795,8 +791,27 @@ class WarpSpecialized(metaclass=_KernelType):
                 roles.append(ri)
                 self._bind(ri, chans, turns)
         self._ws_ctx_type, self._ws_ctx_site = _context_type(ctx_types)
+        fetch_keys = {}
         for name, st in streams.items():
-            self._bind_stream(name, st, roles, chans, cluster, fetch_keys.get(name, ()))
+            keys = self._bind_stream(name, st, roles, chans, cluster, scheduler_plan)
+            if keys is not None:
+                fetch_keys[name] = keys
+        # Keep small scheduler allocations ahead of the kernel's aligned tiles, in the
+        # same allocation and stage-validation pass as every other buffer.
+        buffers = scheduler_plan.buffers
+        if self.smem_plan is not None:
+            conflicts = buffers.keys() & self.smem_plan.buffers.keys()
+            if conflicts:
+                raise ProtocolError(f"SMEM buffer names {sorted(conflicts)} are reserved for the scheduler")
+            buffers.update(self.smem_plan.buffers)
+        self._ws_smem_buffers = buffers
+        for name, ch in chans.items():
+            for key, buf in ch.buffers.items():
+                if buffers.get(buf.name) is not buf:
+                    raise ProtocolError(
+                        f"channel {name}: buffer {key!r} ({buf.name}) is not a buffer of this "
+                        "kernel's smem_plan; declare it with self.smem_plan.buffer(...)"
+                    )
         roles.sort(key=lambda r: r.first_warp)
         self._validate(chans, turns, roles)
         self._plan_registers(roles)
@@ -823,10 +838,11 @@ class WarpSpecialized(metaclass=_KernelType):
         self._ws_epoch_seqs = {}  # (owned-epoch channel, role) -> RoleTrace.epoch_sequence
         self._ws_raw_barrier_access = ""
 
-    @staticmethod
-    def _bind_stream(name: str, st: WorkStream, roles: list, chans: dict, cluster, fetch_keys: tuple[str, ...]):
-        """Check the stream's users. A broadcast schedule also gets the scheduler role, the work
-        ring's producer; the scheduler and every stream user consume the ring."""
+    def _bind_stream(
+        self, name: str, st: WorkStream, roles: list, chans: dict, cluster, scheduler_plan: SmemPlan
+    ) -> tuple[str, ...] | None:
+        """Validate the stream's users and, for broadcast schedules, allocate and wire its
+        internal channels, scheduler role, and optional peer-CTA relay role."""
         users = [r for r in roles if any(a is WorkCursor for _, a in r.params)]
         st.roles = [r.name for r in sorted(users, key=lambda r: r.first_warp)]
         if st.schedule.persistent:
@@ -839,7 +855,32 @@ class WarpSpecialized(metaclass=_KernelType):
                     f"`while {name}.valid: {name}.advance()`)"
                 )
         if not st.schedule.broadcast:
-            return
+            return None
+        peer_ctas = tuple(sorted({c for r in users for c in cluster.ctas(r.cta)} - {0}))
+        if peer_ctas:
+            st._peer_placement = PEERS if peer_ctas == cluster.ctas(PEERS) else PEER_LEADERS
+            assert peer_ctas == cluster.ctas(st._peer_placement), (
+                f"unexpected peer CTAs {peer_ctas} for cluster {cluster}"
+            )
+        ring = st._channel_name(name, "ring")
+        cluster_key = st._channel_name(name, "cluster")
+        cluster_ring = cluster_key if st._peer_placement is not None else None
+        generated = {ring: st.channel(scheduler_plan)}
+        reserved = {"ring", "cluster"}
+        if cluster_ring is not None:
+            generated[cluster_ring] = st.relay_channel(scheduler_plan)
+        fetch_chans = st.schedule.fetch_channels(scheduler_plan, name)
+        if conflict := reserved & fetch_chans.keys():
+            key = next(iter(sorted(conflict)))
+            raise ProtocolError(f"channel {name}_{key} is reserved for the work ring")
+        fetch_keys = tuple(fetch_chans)
+        generated.update({st._channel_name(name, k): ch for k, ch in fetch_chans.items()})
+        for k in (*generated, cluster_key):
+            if k in vars(self):
+                raise ProtocolError(f"WorkStream {name}: attribute {k!r} is reserved for its scheduler")
+        for k, ch in generated.items():
+            ch.name = k
+            chans[k] = ch
         owned = {w for r in roles for w in r.warps}
         warp = st.scheduler_warp
         if warp is None:
@@ -855,14 +896,15 @@ class WarpSpecialized(metaclass=_KernelType):
             regs = budgets.pop() if len(budgets) == 1 else min(b for b in budgets if b is not None)
         else:
             regs = min(any_regs) if any_regs else None
-        ring = st._channel_name(name, "ring")
         fetch = [st._channel_name(name, k) for k in fetch_keys]
-        params = [(ring, Producer), (name, _SchedulerCursor), (name, _SchedulerFetch)]
-        # In a cluster only rank 0 claims, and it publishes each item into every CTA. When rank
-        # 0 is the only leader (a CTA pair), the role keeps the leader placement.
+        # In a cluster only rank 0 claims. When rank 0 is the only leader (a CTA pair), the
+        # scheduler keeps the leader placement.
         placement = ALL
         if cluster.size > 1:
             placement = LEADER if cluster.ctas(LEADER) == (0,) else RANK0
+        params = [(ring, Producer), (name, _SchedulerCursor), (name, _SchedulerFetch)]
+        if cluster_ring is not None:
+            params.append((cluster_ring, Producer))
         sched = RoleInstance(
             f"{name}.scheduler",
             f"{name}.scheduler",
@@ -879,9 +921,27 @@ class WarpSpecialized(metaclass=_KernelType):
         chans[ring].producers.append((sched, None))
         for r in [*users, sched]:
             chans[ring].consumers.append((r, None))
+        if cluster_ring is not None:
+            relay = RoleInstance(
+                f"{name}.relay",
+                f"{name}.relay",
+                0,
+                warp,
+                1,
+                regs,
+                relay_role,
+                [(cluster_ring, Consumer), (ring, Producer), (name, _RelayStream)],
+                cta=st._peer_placement,
+            )
+            roles.append(relay)
+            st.roles.append(relay.name)
+            chans[ring].producers.append((relay, None))
+            chans[cluster_ring].producers.append((sched, None))
+            chans[cluster_ring].consumers.append((relay, None))
         for f in fetch:
             chans[f].producers.append((sched, None))
             chans[f].consumers.append((sched, None))
+        return fetch_keys
 
     @staticmethod
     def _bind(ri: RoleInstance, chans, turns):
@@ -976,10 +1036,11 @@ class WarpSpecialized(metaclass=_KernelType):
             raise ValueError("warp-specialized kernels need at least one role")
         owner = {}
         for r in roles:
-            for w in r.warps:
-                if w in owner:
-                    raise ValueError(f"warp {w} claimed by {owner[w]} and {r.name}")
-                owner[w] = r.name
+            for c in self.cluster.ctas(r.cta):
+                for w in r.warps:
+                    if (c, w) in owner:
+                        raise ValueError(f"warp {w} claimed by {owner[(c, w)]} and {r.name}")
+                    owner[(c, w)] = r.name
         for name, chan in chans.items():
             if chan.per_role:
                 unbound = [k for k in chan.consumer if all(r.role != k for r, _ in chan.consumers)]
@@ -1063,7 +1124,7 @@ class WarpSpecialized(metaclass=_KernelType):
         if uses_regs:
             for g in range(len(wg_regs)):
                 group = range(g * WARPGROUP, (g + 1) * WARPGROUP)
-                budgets = {owner[w].name: owner[w].regs for w in group if w in owner}
+                budgets = {r.name: r.regs for r in roles if any(w in group for w in r.warps)}
                 vals = set(budgets.values())
                 if len(vals) > 1:
                     raise ValueError(f"warpgroup {g} has mixed register budgets {budgets}")
@@ -1072,8 +1133,7 @@ class WarpSpecialized(metaclass=_KernelType):
                 idle = [w for w in group if w not in owner]
                 self._ws_padding += [(run, regs) for run in _runs(idle)]
             total = sum(
-                (regs if regs is not None else self._ws_default_regs) * len(warps) * WARP_SIZE
-                for warps, regs in [*((r.warps, r.regs) for r in roles), *self._ws_padding]
+                (regs if regs is not None else self._ws_default_regs) * WARPGROUP * WARP_SIZE for regs in wg_regs
             )
             # Every warp starts with default_regs, and setmaxnreg.inc only takes registers other
             # warps released. The budgets therefore share default_regs per launched thread,
@@ -1262,6 +1322,19 @@ class WarpSpecialized(metaclass=_KernelType):
         ranges.push(name, payload)
         yield
         ranges.pop(name, payload)
+
+    def _cta_view(self, rank: int) -> _CtaView:
+        """Return the roles, warp map, and channel-endpoint filters for cluster ``rank``."""
+        self._collect()
+        if not 0 <= rank < self.cluster.size:
+            raise ValueError(f"CTA rank {rank} is outside cluster of size {self.cluster.size}")
+        roles = tuple(r for r in self._ws_roles if rank in self.cluster.ctas(r.cta))
+        return _CtaView(
+            rank=rank,
+            roles=roles,
+            role_names=frozenset(r.name for r in roles),
+            by_warp={w: r for r in roles for w in r.warps},
+        )
 
     @property
     def num_warps(self) -> int:
@@ -1734,9 +1807,11 @@ class WarpSpecialized(metaclass=_KernelType):
             # TMEM base address and barrier initialization (PTX ISA 9.7.18.6.3).
             tcgen05_after_thread_sync()
         args = self._role_args(unit, instance, ctx, trace)
-        # A role looping over a WorkStream gets one range per work item (WorkCursor); any
-        # other role gets one over its whole body.
-        whole_range = ranges is not None and not any(isinstance(arg, WorkCursor) for arg in args)
+        # A role looping over a WorkStream (or relaying one) gets one range per work item;
+        # any other role gets one over its whole body.
+        whole_range = (
+            ranges is not None and not any(isinstance(arg, WorkCursor) for arg in args) and r.fn is not relay_role
+        )
         if whole_range:
             ranges.push(name)
         positional, keywords = [], {}
@@ -1903,6 +1978,8 @@ class WarpSpecialized(metaclass=_KernelType):
                     for k in self._ws_fetch_keys[pname]
                 }
                 args.append(_Fetch(st.schedule, ends, self._ws_problems[pname]))
+            elif ann is _RelayStream:
+                args.append((self._ws_streams[pname], self._ws_problems[pname], trace))
             elif ann is Instance:
                 args.append(r.index if instance is None else instance)
             elif ann is Local:

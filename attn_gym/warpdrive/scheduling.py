@@ -66,10 +66,11 @@ Clusters (``CtaPair``, ``Cluster``): a work item belongs to a cluster of ``cs`` 
 count clusters (``blockIdx.x // cs``, ``gridDim.x // cs``), and the grid launches ``cs``
 consecutive CTAs per cluster (launch cluster ``(cs, 1, 1)``). Local schedules compute the same
 sequence in every CTA. Broadcast schedules claim on cluster rank 0 only (a pair's leader): its
-scheduler warp publishes each decoded item into the work-ring slot of every CTA with
-``st.async``, whose bytes complete each CTA's full barrier, and the consumers in every CTA
-release rank 0's empty barrier. CLC cancels whole clusters, so its response decodes to
-``ctaid.x // cs``.
+scheduler warp writes rank 0's CTA-local ``work_ring`` directly and ``st.async``s each peer CTA's
+cluster-scoped ``work_cluster`` relay ring; the same scheduler warp in each peer CTA (otherwise
+idle) relays items into that CTA's local ``work_ring`` and releases rank 0's empty barrier,
+keeping cluster-scope releases off the worker roles. CLC cancels whole clusters, so its response
+decodes to ``ctaid.x // cs``.
 
 Counter lifetime (``AtomicPersistent``): the workspace holds ``[claims, finished]``. Each work
 unit's scheduler reports once after its last claim, and the last one to report zeroes both
@@ -91,7 +92,7 @@ import re
 from dataclasses import dataclass, field, fields, is_dataclass
 
 import cutlass
-from cutlass import Int32, Int64, Uint32, cute
+from cutlass import Boolean, Int32, Int64, Uint32, cute
 from cutlass._mlir.dialects import llvm
 
 from attn_gym.warpdrive.channels import Ring, Slots, Threads, Tma, Warps
@@ -438,8 +439,10 @@ class IndexSchedule:
       ``first_index``/``next_index``. ``True`` claims them with ``claim_next`` on a layer-owned
       scheduler warp, on cluster rank 0 only, and broadcasts the decoded items. The layer owns
       the ring, its counts, the drain, and publication to every CTA of a cluster.
-    * ``stages``: work-ring depth of a broadcast schedule, the decoded items buffered ahead of
-      the slowest role; a positive int.
+    * ``stages``: work-ring depth of a broadcast schedule (a positive int). In a single CTA this
+      bounds decoded items buffered ahead of the slowest role; in a cluster, ``work_ring`` and
+      ``work_cluster`` each hold ``stages`` slots so a peer relay may buffer up to ``stages``
+      additional items ahead of its local ring.
     * ``uses_max_ctas``: ``launch_units`` reads the ``max_ctas`` cap, so ``BoundWork.grid``
       requires one.
     * ``uses_workspace``: device code reads ``problem.workspace``, the int32 tensor from
@@ -989,13 +992,15 @@ class WorkStream:
     ready: Readiness | None = None
     scheduler_warp: int | None = None
     name: str = field(default="", init=False)
-    # Its users in warp order, then its scheduler (set by the layer; describe() lists them).
+    # Its users in warp order, then its scheduler and optional peer relay (set by the layer; describe() lists them).
     roles: list = field(default_factory=list, init=False)
     # The declaring kernel (set on attribute assignment); its cluster fixes CTAs per work unit.
     owner: object = field(default=None, init=False, repr=False, compare=False)
     # This trace's problem, handed over by the owner's begin_roles; single_item() reads it.
     _bound: BoundWork | None = field(default=None, init=False, repr=False, compare=False)
     _workspaces: dict = field(default_factory=dict, init=False, repr=False)
+    # Peer-CTA relay placement set by the layer ("peers", "peer_leaders", or None if local-only).
+    _peer_placement: str | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self):
         for arg, value, protocol, names in (
@@ -1047,25 +1052,47 @@ class WorkStream:
     def scheduler_layouts(self) -> dict:
         ring = self._channel_name(self.name, "ring")
         extra = self.schedule.fetch_layouts(self.name)
+        cluster_ring = self._channel_name(self.name, "cluster")
         if ring in extra:
             raise ProtocolError(f"layout {ring} is reserved for the work ring")
-        return {ring: cute.make_layout((self.stage_words, self.schedule.stages)), **extra}
+        if cluster_ring in extra:
+            raise ProtocolError(f"layout {cluster_ring} is reserved for the cluster work relay")
+        layout = cute.make_layout((self.stage_words, self.schedule.stages))
+        out = {ring: layout}
+        if self._peer_placement is not None:
+            out[cluster_ring] = layout
+        return {**out, **extra}
 
     def channel(self, plan: SmemPlan) -> Ring:
-        """The broadcast work ring.
+        """The CTA-local broadcast work ring.
 
-        In a cluster, rank 0's scheduler fills every CTA's slot with ``st.async``, which is
-        TMA-like: one armed arrival plus work-item bytes per CTA. Ordering consumer reads before
-        rank 0's next remote ``st.async`` refill requires ``remote_scope="cluster"`` (paired
-        cluster-scope releases on remote arrivals and cluster-scope acquire waits; PTX ISA 9.5
-        §9.7.15.16.19 Example 4). Using ``Warps`` (one elected arrival per warp) keeps that
-        cross-CTA ordering at 1/32 the remote-arrival traffic of ``Threads``.
+        Every CTA has its own local ring so worker roles never pay cross-CTA cluster releases.
+        In a cluster with peer consumers, rank 0's scheduler writes rank 0's local ring directly
+        and publishes to peer CTAs over ``relay_channel``; each peer's idle scheduler warp relays
+        from that cluster ring into its own CTA-local ring.
         """
         items = plan.buffer(self._channel_name(self.name, "ring"), Int32)
-        if self.cluster_size == 1:
-            return Ring(self.schedule.stages, Threads, Threads, buffer=items)
-        # st.async writes through the generic proxy (PTX ISA, st.async), so unlike a TMA fill
-        # it needs no proxy fence after the consumers' reads.
+        ring = Ring(self.schedule.stages, Threads, Threads, buffer=items)
+        if self._peer_placement is not None:
+            ring.local_only = True
+        return ring
+
+    def relay_channel(self, plan: SmemPlan) -> Ring:
+        """The cross-CTA work relay ring for clustered broadcast schedules.
+
+        Rank 0's scheduler fills each peer CTA's slot with ``st.async`` (one armed arrival plus
+        work-item bytes per peer CTA). Each peer CTA's relay warp waits with cluster-scope
+        acquire, republishes into its CTA-local ``work_ring``, then releases rank 0's empty
+        barrier with one elected cluster-scope release (PTX ISA 9.5 §9.7.15.16.19 Example 4),
+        keeping ``MEMBAR.ALL.GPU`` off the worker roles' critical path.
+        """
+        items = plan.buffer(self._channel_name(self.name, "cluster"), Int32)
+        # st.async writes through the generic proxy (PTX ISA 9.5 §9.7.9.12), so unlike a TMA
+        # fill it needs no proxy fence after the relay warp's reads.
+        # scope.tail is False: peer relays drain through the terminal sentinel and release
+        # rank 0's EMPTY barrier (Warps, one elected cluster release) before the kernel's
+        # cluster exit barrier (cluster_arrive()/cluster_wait()). Revisit if a future
+        # schedule adds a TMA/UMMA consumer or drops the sentinel drain.
         ring = Ring(
             self.schedule.stages,
             Tma(4 * self.stage_words),
@@ -1074,7 +1101,7 @@ class WorkStream:
             release_fence=(),
             remote_scope="cluster",
         )
-        ring.internal = True  # leader-only producer filling consumer CTAs (no multicast TMA)
+        ring.internal = True  # rank-0 producer filling peer CTAs with explicit st.async
         return ring
 
     def describe(self) -> str:
@@ -1943,21 +1970,12 @@ class _Fetch:
         self._schedule.close_claims(self._ends, self._problem)
 
 
-def _publish(h, index, words, total):
-    targets = h._transaction_ctas
-    if targets is not None:  # a cluster's ring: the bytes complete each full barrier
-        _publish_cluster(h.data.iterator, h.barrier, [index, *words], targets)
-    else:
-        _publish_local(h, index, words, total)
-
-
 @cute.jit
-def _publish_local(h, index, words, total):
+def _publish_local(h, index, words):
     with cute.arch.elect_one():
         h.data[0] = index
-        if index < total:
-            for i in cutlass.range_constexpr(len(words)):
-                h.data[1 + i] = words[i]
+        for i in cutlass.range_constexpr(len(words)):
+            h.data[1 + i] = words[i]
 
 
 @cute.jit
@@ -1974,10 +1992,10 @@ def _publish_cluster(slot_ptr, full, values, targets: cutlass.Constexpr):
 
 
 @cute.jit
-def _publish_kept(h, fetch, stream, problem, index, state):
-    """Publish into ``h`` the first kept item at or after ``index``, claiming past dropped
-    ones. Returns ``(fetch, state)``: the skip loop rebinds both, so the caller must take them
-    back."""
+def _publish_kept(h, fetch, stream, problem, index, state, peer=None):
+    """Publish into ``h`` (and peer relay ``peer`` when clustered) the first kept item at or
+    after ``index``, claiming past dropped ones. Returns ``(fetch, state)``: the skip loop
+    rebinds both, so the caller must take them back."""
     mapping = stream.mapping
     if cutlass.const_expr(mapping.skips):
         dropped, words, state = _decode_kept(mapping, index, problem.total, problem.space, state)
@@ -1986,18 +2004,22 @@ def _publish_kept(h, fetch, stream, problem, index, state):
             dropped, words, state = _decode_kept(mapping, index, problem.total, problem.space, state)
     else:
         words, state = stream.schedule._decode(index, problem, state)
-    _publish(h, index, words, problem.total)
+    if cutlass.const_expr(peer is not None):
+        _publish_cluster(peer.data.iterator, peer.barrier, [index, *words], peer._transaction_ctas)
+    _publish_local(h, index, words)
     return fetch, state
 
 
 @cute.jit
-def scheduler_role(kernel, ring, cursor: WorkCursor, fetch: _Fetch):
+def scheduler_role(kernel, ring, cursor: WorkCursor, fetch: _Fetch, peer_ring=None):
     """Layer-owned scheduler warp for broadcast schedules: claim, decode, publish, repeat.
 
-    A claim is made only once a ring slot is free, so a CTA reserves at most ``stages`` items
-    beyond what its slowest role has started, and only after the previous claim came back valid
-    (CLC forbids querying after a failed query). The scheduler consumes its own ring like every
-    other role, which keeps it in step with the CTA.
+    A claim is made only once rank 0's ring slot (and, when clustered, a ``work_cluster`` relay
+    slot) is free, and only after the previous claim came back valid (CLC forbids querying after
+    a failed query). On rank 0 this bounds claims to at most ``stages`` items beyond rank 0's
+    slowest role; peer CTAs may additionally buffer up to ``stages`` items in ``work_cluster``
+    ahead of their local ``work_ring``. The scheduler consumes its own ring like every other
+    role, which keeps it in step with the CTA.
     """
     stream = cursor._stream
     problem = cursor._problem
@@ -2009,14 +2031,64 @@ def scheduler_role(kernel, ring, cursor: WorkCursor, fetch: _Fetch):
         if cutlass.const_expr(stream.ready is not None):
             stream.ready.wait()
         state = _start(stream.mapping, problem.space)
-        with ring.produce() as h0:
-            fetch, state = _publish_kept(h0, fetch, stream, problem, cursor.index, state)
+        if cutlass.const_expr(peer_ring is None):
+            with ring.produce() as h0:
+                fetch, state = _publish_kept(h0, fetch, stream, problem, cursor.index, state)
+        else:
+            with ring.produce() as h0, peer_ring.produce() as hp0:
+                fetch, state = _publish_kept(h0, fetch, stream, problem, cursor.index, state, peer=hp0)
         cursor._receive()
         cursor._enter_item()
     while cursor.valid:
-        with ring.produce() as h:
-            index = fetch.claim_next(cursor.index)
-            fetch, state = _publish_kept(h, fetch, stream, problem, index, state)
+        if cutlass.const_expr(peer_ring is None):
+            with ring.produce() as h:
+                index = fetch.claim_next(cursor.index)
+                fetch, state = _publish_kept(h, fetch, stream, problem, index, state)
+        else:
+            with ring.produce() as h, peer_ring.produce() as hp:
+                index = fetch.claim_next(cursor.index)
+                fetch, state = _publish_kept(h, fetch, stream, problem, index, state, peer=hp)
         cursor.advance()
     fetch.close_claims()
-    return ring, cursor
+    if cutlass.const_expr(peer_ring is None):
+        return ring, cursor
+    return ring, peer_ring, cursor
+
+
+@cute.jit
+def relay_role(kernel, peer_ring, ring, relay):
+    """Peer-CTA work-ring relay: receive each item from rank 0 over the cluster-scoped relay
+    ring, republish into this CTA's local work ring, then release the cluster slot.
+
+    Runs on the scheduler warp in ranks ``1..cluster_size-1`` (idle under rank-0 scheduling),
+    so worker roles never execute cross-CTA cluster releases. Emits one trace range per valid
+    work item so peer captures join ``plan_from_warpdrive(op, cta=peer)``.
+    """
+    stream, problem, trace = relay
+    ranges = trace.ranges
+    publishes_first = _publishes_first(stream)
+    if cutlass.const_expr(publishes_first):
+        alive = Boolean(True)
+        cur = Int32(0)
+    else:
+        cur = Int32(stream.schedule.first_index(problem))
+        alive = cur < problem.total
+    while alive:
+        if cutlass.const_expr(ranges is not None and not publishes_first):
+            ranges.push(trace.role_name)
+        h_in = peer_ring.wait()
+        index = Int32(h_in.data[0])
+        words = tuple(Int32(h_in.data[1 + i]) for i in range(stream.mapping.words))
+        if cutlass.const_expr(ranges is not None and publishes_first):
+            push_if(ranges, index < problem.total, trace.role_name)
+        with ring.produce() as h_out:
+            _publish_local(h_out, index, words)
+        h_in.release()
+        if cutlass.const_expr(ranges is not None):
+            if cutlass.const_expr(publishes_first):
+                pop_if(ranges, index < problem.total, trace.role_name, index)
+            else:
+                ranges.pop(trace.role_name, cur)
+                cur = index
+        alive = index < problem.total
+    return peer_ring, ring

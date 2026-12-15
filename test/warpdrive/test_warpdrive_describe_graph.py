@@ -556,7 +556,9 @@ def test_html_routes_feedback_handoffs_around_the_boxes():
                 )
                 assert clear, f"feedback into {ends[1]} crosses {g.details[nid]['title']}"
     assert min(lanes) > floor and len(set(lanes)) == len(lanes)
-    op = persistent_gemm.PersistentGemm(schedule=ClusterLaunchControl(), cluster=CtaPair())
+    # Single-CTA: a paired CLC kernel routes work.scheduler -> work_cluster -> work.relay ->
+    # work_ring -> work.scheduler across columns as a feedback edge under the boxes.
+    op = persistent_gemm.PersistentGemm(schedule=ClusterLaunchControl())
     page = Page(op.describe(format="html"))
     assert not any("feedback" in classes for classes, _ in page.wires), "short loops stay put"
 
@@ -635,3 +637,7 @@ def test_every_example_draws_well_formed_graphs(make):
     for i, (x0, y0, w0, h0) in enumerate(boxes):
         for x1, y1, w1, h1 in boxes[i + 1 :]:
             assert x0 + w0 <= x1 or x1 + w1 <= x0 or y0 + h0 <= y1 or y1 + h1 <= y0
+    if "work.relay" in {r.name for r in op._ws_roles}:
+        relay_detail = next(d for d in g.details.values() if d["title"] == "work.relay")
+        assert relay_detail["placement"] != "runs on cluster rank 0 only"
+        assert "peer" in relay_detail["placement"]

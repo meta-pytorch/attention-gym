@@ -168,12 +168,15 @@ def _streams(kernel, graph: Graph, roles: dict) -> None:
             (r.name for r in kernel._ws_roles if r.fn is scheduler_role and r.role == f"{name}.scheduler"),
             None,
         )
-        users = [r for r in st.roles if r != sched]
+        relay = next((r.name for r in kernel._ws_roles if r.role == f"{name}.relay"), None)
+        internal = {r for r in (sched, relay) if r is not None}
+        users = [r for r in st.roles if r not in internal]
         # The work ring already connects broadcast users. Local decoding by every role
         # needs no separate stream edges.
         if sched is not None:
+            extra = f" (peer relay via {st._channel_name(name, 'cluster')})" if relay is not None else ""
             how, targets = (
-                f"claimed by {sched}, broadcast over {st._channel_name(name, 'ring')}",
+                f"claimed by {sched}, broadcast over {st._channel_name(name, 'ring')}{extra}",
                 [sched],
             )
         elif set(users) == set(roles):

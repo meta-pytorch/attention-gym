@@ -199,10 +199,18 @@ def _other_handoff(s: alias.Access, t: alias.Access | None, chan, kind: str) -> 
 
 def _counterparts(kernel, roles, s: alias.Access, rec, other: str, theirs, pairs, res: FenceResult):
     chan = rec.chan
+    s_ctas = None
+    if chan.local_only and kernel.cluster.size > 1:
+        src_ri = next((ri for ri in kernel._ws_roles if ri.name == s.role.name), None)
+        if src_ri is not None:
+            s_ctas = set(kernel.cluster.ctas(src_ri.cta))
     matches = []
     for ri, slot in chan.bound(other):
-        # An end bound to one slot never touches the others.
+        # An end bound to one slot never touches the others; on a CTA-local channel with
+        # disjoint-CTA participants, roles that share no CTA never synchronize.
         if ri.raw or (slot is not None and slot != rec.slot):
+            continue
+        if s_ctas is not None and not (s_ctas & set(kernel.cluster.ctas(ri.cta))):
             continue
         default = default_access(chan.mechanism(other, ri.role), other)
         same_storage = [

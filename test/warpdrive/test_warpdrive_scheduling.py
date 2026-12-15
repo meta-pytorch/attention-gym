@@ -884,9 +884,10 @@ def test_scheduler_buffers_survive_cache_restore(requires_blackwell, tmp_path, m
     cold = CountToy(schedule, cluster=CtaPair())
     compile_count_toy(cold)
     text = cold.describe()
-    # Three 16-byte work items plus one CLC response per CTA. Only CLC uses the async proxy.
-    assert "SMEM plan: 64 B per CTA in 2 buffer(s)" in text
+    # Three 16-byte local work items, three 16-byte relay items, plus one CLC response per CTA.
+    assert "SMEM plan: 112 B per CTA in 3 buffer(s)" in text
     assert "storage   buffer work_ring\n" in text
+    assert "storage   buffer work_cluster\n" in text
     assert "storage   buffer work_clc, release_fence smem_async" in text
     compile_count_toy.cache_clear()
     warm = CountToy(schedule, cluster=CtaPair())

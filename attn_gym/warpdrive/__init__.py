@@ -90,8 +90,8 @@ nothing. ``plan_from_warpdrive(kernel, cta=0)`` exports matching ``PipelinePlan`
 
 Ordinary cross-CTA thread arrivals default to ``remote_scope="cta"``: they count arrivals
 but do not order ordinary memory. Multicast ``Tma -> Threads/Warps`` channels and the
-cluster ``work_ring`` derive ``remote_scope="cluster"`` automatically; any other pair-scoped
-channel publishing DSMEM or global memory read by another CTA must set
+cluster ``work_cluster`` relay derive ``remote_scope="cluster"`` automatically; any other
+pair-scoped channel publishing DSMEM or global memory read by another CTA must set
 ``remote_scope="cluster"`` explicitly.
 """
 
