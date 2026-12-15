@@ -129,11 +129,15 @@ class GlobaltimerTrace:
         self.max_events_per_unit = roles * events_per_role
         bx, by, bz = cute.arch.block_idx()
         gx, gy, _ = cute.arch.grid_dim()
-        unit = Int32(bx + gx * (by + gy * bz))
+        unit = Int64(bx) + Int64(gx) * (Int64(by) + Int64(gy) * Int64(bz))
         # A buffer with fewer units than the grid has CTAs records the first ones only.
         slice_size = 1 + 4 * self.max_events_per_unit
-        recorded = (Int64(unit) + 1) * slice_size <= Int64(cute.size(self.buffer))
-        self.unit = cutlass.select_(recorded, unit, Int32(-1))  # -1: not recorded
+        recorded = (
+            (unit >= Int64(0))
+            & (unit <= Int64(0x7FFFFFFF))
+            & ((unit + Int64(1)) * Int64(slice_size) <= Int64(cute.size(self.buffer)))
+        )
+        self.unit = cutlass.select_(recorded, Int32(unit), Int32(-1))  # -1: not recorded
         self.tags: list[str] = []
 
     def tag(self, name: str) -> int:
@@ -179,7 +183,7 @@ class GlobaltimerRanges(Ranges):
         depth = self.close_range(name)
         trace = self.trace
         slot = self.count[0]
-        self.count[0] = slot + 1
+        self.count[0] = cutlass.select_(slot < Int32(trace.events_per_role), slot + Int32(1), slot)
         end_range(
             trace.buffer,
             trace.unit,

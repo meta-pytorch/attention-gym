@@ -128,14 +128,15 @@ def module_closure(source: Path, roots: _PackageRoots = _WARPDRIVE_ROOTS) -> tup
 
 
 def _hash_module_closure(hasher: Any, module_name: str) -> bool:
-    """Hash an imported module's ``module_closure``; False when it has no Python source."""
+    """Hash a module's ``module_closure``; False when it has no Python source file."""
     module = sys.modules.get(module_name)
     module_file = getattr(module, "__file__", None)
-    if module_file is None or not module_file.endswith(".py"):
+    if module_file is None or not module_file.endswith(".py") or not Path(module_file).is_file():
         return False
     roots = _WARPDRIVE_ROOTS
     # Under python -m, __name__ is __main__ but the spec still identifies the package.
-    top = (module.__spec__.name if module.__spec__ else module_name).partition(".")[0]
+    spec = getattr(module, "__spec__", None)
+    top = (spec.name if spec else module_name).partition(".")[0]
     if top != roots[0][0]:
         roots += tuple((top, Path(p).resolve()) for p in getattr(sys.modules.get(top), "__path__", ()))
     # Sort by logical labels, not the machine-dependent order of the two package directories.
@@ -150,7 +151,7 @@ def _hash_module_closure(hasher: Any, module_name: str) -> bool:
 
 @functools.cache
 def module_source_digest(module_name: str) -> str | None:
-    """Hash an imported module's ``module_closure``; None for a module without Python source.
+    """Hash a module's ``module_closure``; None for a module without Python source.
 
     A class passed as a compile argument keys by its module and name only. Include this digest
     in its ``__cute_cache_key__`` so that editing a class defined outside the compile
@@ -184,7 +185,11 @@ def source_fingerprint(
     )
     hasher.update(pickle.dumps(stamps, protocol=pickle.HIGHEST_PROTOCOL))
 
-    _hash_module_closure(hasher, fn.__module__)
+    if not _hash_module_closure(hasher, fn.__module__):
+        raise TypeError(
+            f"jit_cache requires {fn.__qualname__!r} to belong to a module in sys.modules "
+            f"with a .py source file (got module {fn.__module__!r})"
+        )
 
     for extra_source in extra_sources:
         path = Path(extra_source).expanduser().resolve()

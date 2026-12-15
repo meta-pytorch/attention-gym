@@ -96,7 +96,7 @@ _SIGNALS = (
 )
 _BARRIER_ARRIVE = re.compile(r"^(?:bar|barrier)(?:\.cta)?\.arrive\b")
 _BARRIER_SYNC = re.compile(r"^(?:bar|barrier)(?:\.cta)?\.(?:sync|red)\b")
-_RELEASE = re.compile(r"^(?:st|red|atom)\..*\.release\b|^(?:st|red|atom)\.release\b")
+_RELEASE = re.compile(r"^(?:st|red|atom)\.(?:\S*\.)?(?:release|acq_rel)\b")
 _COMMITTED = ("tcgen05.mma", "tcgen05.cp", "tcgen05.shift")  # what a tcgen05.commit tracks
 _NORETURN = ("__assertfail",)  # a failed device assert traps
 _LABEL = re.compile(r"^([A-Za-z_$][\w$]*):(?!:)\s*(.*)$")

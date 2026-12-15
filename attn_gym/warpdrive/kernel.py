@@ -8,6 +8,7 @@ import importlib
 import inspect
 import itertools
 import pickle
+import sys
 import warnings
 from collections.abc import Mapping
 from contextlib import contextmanager
@@ -1140,11 +1141,20 @@ class WarpSpecialized(metaclass=_KernelType):
         streams = self._streams()
         parts = [self, self.cluster]
         parts += [part for s in streams for part in (s.schedule, s.mapping, s.ready)]
-        modules = sorted({c.__module__ for part in parts for c in type(part).__mro__})
+        modules: set[str] = set()
+        for part in parts:
+            for cls in type(part).__mro__:
+                mod = cls.__module__
+                if mod not in sys.modules:
+                    raise TypeError(
+                        f"{cls.__qualname__}: module {mod!r} is not in sys.modules, so its source "
+                        "cannot be hashed for jit_cache"
+                    )
+                modules.add(mod)
         return (
             *self._call_key(streams),
             self.role_config_key(),
-            tuple((m, module_source_digest(m)) for m in modules),
+            tuple((m, module_source_digest(m)) for m in sorted(modules)),
         )
 
     def __cute_runtime_key__(self) -> tuple:
@@ -1195,7 +1205,7 @@ class WarpSpecialized(metaclass=_KernelType):
         results = self._ws_results
         if not results.ready:
             return None
-        smem = {name: replace(res, tensor=None) for name, res in results.smem.items()}
+        smem = {name: replace(res, tensor=None, base_ptr=None) for name, res in results.smem.items()}
         return replace(results, smem=smem)
 
     def __cute_restore_trace__(self, record: TraceResults | None) -> None:
@@ -1321,8 +1331,9 @@ class WarpSpecialized(metaclass=_KernelType):
         """``{channel: ([full id per slot], [empty id per slot])}`` of the named-barrier
         channels, the IDs behind their ``full_barriers``/``empty_barriers``.
 
-        Channels take IDs from 15 down, the layer owns 1 and 2, and declared ``NamedBarrier``s
-        take IDs from 3 up (each has its own ``.id``). Hand-picked IDs in user code must avoid
+        Channels take IDs from 15 down, ID 0 is reserved for CTA synchronization (``sync_threads``
+        / ``bar.sync 0``), the layer owns 1 and 2, and declared ``NamedBarrier``s take IDs from 3
+        up (each has its own ``.id``). Hand-picked IDs in user code must avoid
         all of them; ``alias.named_barrier`` calls are checked at trace time.
         """
         self._collect()
