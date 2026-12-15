@@ -356,8 +356,13 @@ Positive `state_indices` must be unique and within the pool; non-positive routes
 touching it. `has_initial_state=False` gives paged prefill a zero history before it overwrites a
 fresh slot.
 
+All three take `impl`. The default `"fused"` runs the CuTeDSL kernels on NVIDIA GPUs, which need
+`attn-gym[linear]`, and the PyTorch implementation on ROCm; other devices need `"reference"`.
+`impl="reference"` runs the PyTorch implementation on any device. It accumulates in FP32,
+supports the activations `None` and `"silu"`, and validates `kernel_options` without using them.
+
 `causal_conv1d` and `causal_conv1d_decode` never benchmark; `kernel_options` can override their
-default schedules. To tune `causal_conv1d` explicitly, call `tune_causal_conv1d` and pass its
+default CuTeDSL schedules. To tune `causal_conv1d` explicitly, call `tune_causal_conv1d` and pass its
 result as `kernel_options=tuned.kernel_options()`.
 
 ::: attn_gym.linear.causal_conv1d

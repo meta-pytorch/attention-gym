@@ -1,0 +1,259 @@
+# Copyright (c) 2025 Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
+"""Public short-convolution operations."""
+
+from __future__ import annotations
+
+import torch
+
+from attn_gym.linear.short_conv import reference
+from attn_gym.linear.short_conv.reference import final_conv_state
+from attn_gym.linear.short_conv.types import (
+    DECODE_KERNEL_OPTION_SPEC,
+    KERNEL_OPTION_SPEC,
+    ShortConvDecodeKernelOptions,
+    ShortConvKernelOptions,
+)
+from attn_gym.linear.short_conv.validation import (
+    validate_decode_inputs,
+    validate_inputs,
+    validate_paged_inputs,
+    validate_schedules,
+)
+from attn_gym.linear.types import Impl, resolve_impl
+from attn_gym.types import validate_kernel_options
+
+
+def _cutedsl_backend(impl: Impl, x: torch.Tensor, op_name: str):
+    """Return the CuTeDSL backend if ``impl`` runs it, or None for the PyTorch implementation."""
+    if impl is Impl.REFERENCE:
+        return None
+    if not x.is_cuda:
+        raise ValueError(f"{op_name}(impl='fused') requires a CUDA tensor; use impl='reference' on {x.device.type}")
+    # ROCm runs the PyTorch implementation until a fused HIP kernel lands.
+    if torch.version.hip is not None:
+        return None
+    # An import statement, unlike importlib.import_module, traces under torch.compile(fullgraph=True).
+    try:
+        from attn_gym.linear.short_conv import cute
+    except ImportError as error:
+        raise ImportError(
+            f"{op_name}(impl='fused') on NVIDIA requires the optional CuTeDSL backend: pip install attn-gym[linear]"
+        ) from error
+    return cute
+
+
+def _require_inference_only(op_name: str, *tensors: torch.Tensor) -> None:
+    if torch.is_grad_enabled() and any(tensor.requires_grad for tensor in tensors):
+        raise RuntimeError(
+            f"{op_name} is inference-only and has no backward; use "
+            "causal_conv1d for training or call under torch.no_grad()"
+        )
+
+
+def causal_conv1d(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    activation: str | None = None,
+    cu_seqlens: torch.Tensor | None = None,
+    initial_state: torch.Tensor | None = None,
+    return_final_state: bool = False,
+    impl: Impl | str = Impl.FUSED,
+    kernel_options: ShortConvKernelOptions | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Apply causal depthwise convolution with an optional fused activation.
+
+    Width is inferred from ``weight.shape[1]``. The CuTeDSL kernels specialize it at compile
+    time, and their schedule fields control register shapes, vector partitioning, unrolled
+    loops, and block mapping, so changing one compiles and caches a distinct kernel.
+
+    Args:
+        x: FP16, BF16, or FP32 input with shape ``[B, T, C]`` and contiguous channels. Batch
+            and token strides are arbitrary, so slices, permutations, and expanded views are
+            read in place. Each batch row is convolved as an independent sequence.
+        weight: Contiguous depthwise weights with shape ``[C, W]`` matching
+            ``x`` dtype and device.
+        activation: Optional activation fused into the convolution epilogue and
+            recomputed by the backward kernels. ``None`` applies no activation;
+            ``"silu"`` is built in and :func:`register_activation` adds custom
+            names for the CuTeDSL kernels. The name is an ordinary string argument,
+            so compiled graphs specialize on it like any other static scalar.
+        cu_seqlens: Optional contiguous int32 offsets on ``x.device`` delimiting independent
+            sequences in a packed ``[1, T, C]`` input. Offsets must be nondecreasing,
+            begin at zero, and end at an active endpoint ``L <= T``; repeated offsets
+            represent empty padding slots for static-shape CUDA Graph replay. Only
+            output positions before ``L`` are defined.
+        initial_state: Optional causal history with shape ``[N, W - 1, C]``, where
+            ``N`` is the dense batch size or the number of packed sequences. Absence
+            is equivalent to an all-zero history.
+        return_final_state: Return the final ``W - 1`` input positions with the output.
+        impl: ``"fused"`` (default) runs the CuTeDSL kernels on NVIDIA GPUs, which need
+            ``attn-gym[linear]``, and the PyTorch implementation on ROCm; other devices need
+            ``"reference"``. ``"reference"`` runs the PyTorch implementation, which accumulates
+            in FP32 and supports the activations ``None`` and ``"silu"``, on any device. There
+            is no automatic fallback between the two.
+        kernel_options: Optional :class:`ShortConvKernelOptions` selecting the CuTeDSL forward
+            and gradient schedules. There is no ``autotune`` key: this operation never
+            benchmarks. The PyTorch implementation validates and ignores them.
+
+    Returns:
+        A contiguous tensor with the same shape, dtype, and device as ``x``. The input
+        gradient is also computed contiguous and flows back through any view that produced
+        ``x``. For packed input, only output and input-gradient positions in ``[0, L)`` are
+        defined; parameter, state, and final-state values exclude the inactive suffix. When
+        ``return_final_state`` is true, also returns ``[N, W - 1, C]`` history.
+    """
+    selected_impl = resolve_impl(impl)
+    options = validate_kernel_options(kernel_options, KERNEL_OPTION_SPEC, op_name="causal_conv1d")
+    validate_inputs(x, weight, cu_seqlens, initial_state)
+    validate_schedules(options, x.shape[2], packed=cu_seqlens is not None)
+    history = None if weight.shape[1] == 1 else initial_state
+    if (cutedsl := _cutedsl_backend(selected_impl, x, "causal_conv1d")) is not None:
+        output = cutedsl.causal_conv1d_cuda(x, weight, cu_seqlens, history, activation, options)
+    else:
+        output = reference.causal_conv1d(x, weight, activation=activation, cu_seqlens=cu_seqlens, initial_state=history)
+    if initial_state is not None and weight.shape[1] == 1:
+        output = output + initial_state.sum()
+    if not return_final_state:
+        return output
+    return output, final_conv_state(x, initial_state, weight.shape[1] - 1, cu_seqlens)
+
+
+def paged_causal_conv1d(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    state_cache: torch.Tensor,
+    state_indices: torch.Tensor,
+    *,
+    activation: str | None = None,
+    cu_seqlens: torch.Tensor | None = None,
+    has_initial_state: torch.Tensor | None = None,
+    impl: Impl | str = Impl.FUSED,
+) -> torch.Tensor:
+    """Apply multi-token convolution while advancing a paged history in place.
+
+    Args:
+        x: ``[B, T, C]`` input with contiguous channels. Batch and token strides are
+            arbitrary, as in a column slice of a fused projection, and are read in place.
+            With ``cu_seqlens``, ``B`` must be one and the physical token axis contains
+            packed logical sequences.
+        weight: Contiguous depthwise weights ``[C, W]`` with ``W >= 2``.
+        state_cache: Mutable history pool ``[num_slots, W - 1, C]``. Each slot
+            must be compact, while padding between slots is supported. The CuTeDSL
+            kernels need a 16-byte aligned storage base.
+        state_indices: Contiguous int32 slot indices, one per logical sequence.
+            Positive indices must be unique and less than ``state_cache.shape[0]``.
+            Non-positive entries produce zero output and leave the pool untouched.
+        activation: ``None``, ``"silu"``, or a name registered for the CuTeDSL kernels.
+        cu_seqlens: Optional contiguous int32 packed boundaries ``[N + 1]``.
+        has_initial_state: Optional contiguous bool mask with one entry per
+            sequence. False entries read zero history before overwriting the slot.
+        impl: ``"fused"`` or ``"reference"``, as for :func:`causal_conv1d`.
+
+    Returns:
+        The activated contiguous output with the same shape and dtype as ``x``. For packed
+        input, only rows before ``cu_seqlens[-1]`` are defined. ``state_cache`` is advanced in place.
+        Empty fresh sequences clear their selected history; empty resumed sequences
+        preserve it.
+
+    In the CuTeDSL kernels, batch size, token capacity, and sequence count bind at launch and
+    reuse a compiled kernel. Packed/dense mode, optional-mask presence, channels, width, dtype,
+    activation, schedule, and address width remain specialized.
+
+    This operation is inference-only. Use :func:`causal_conv1d` for autograd.
+    """
+    selected_impl = resolve_impl(impl)
+    _require_inference_only("paged_causal_conv1d", x, weight, state_cache)
+    if (cutedsl := _cutedsl_backend(selected_impl, x, "paged_causal_conv1d")) is not None:
+        # The custom op checks the tensor contract.
+        return cutedsl.paged_causal_conv1d_cuda(
+            x, weight, state_cache, state_indices, has_initial_state, cu_seqlens, activation
+        )
+    validate_paged_inputs(x, weight, state_cache, state_indices, has_initial_state, cu_seqlens)
+    return reference.paged_causal_conv1d(
+        x,
+        weight,
+        state_cache,
+        state_indices,
+        activation=activation,
+        cu_seqlens=cu_seqlens,
+        has_initial_state=has_initial_state,
+    )
+
+
+def causal_conv1d_decode(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    state: torch.Tensor,
+    *,
+    activation: str | None = None,
+    state_indices: torch.Tensor | None = None,
+    has_initial_state: torch.Tensor | None = None,
+    impl: Impl | str = Impl.FUSED,
+    kernel_options: ShortConvDecodeKernelOptions | None = None,
+) -> torch.Tensor:
+    """Advance the convolution by one token per sequence over a paged history.
+
+    The decode counterpart to :func:`causal_conv1d`. The CuTeDSL kernel is fused: one program
+    reads a slot's history, convolves the new token in, and writes the shifted history back, so
+    no gather or scatter surrounds the call.
+
+    Args:
+        x: ``[num_sequences, C]`` input, one token per sequence, matching ``weight`` and
+            ``state`` in dtype. Channels must be contiguous; the row stride is arbitrary,
+            as in a column slice of a fused projection, and rows are read in place.
+        weight: Contiguous depthwise weights ``[C, W]``. ``W >= 2``; a width-1
+            convolution carries no history and needs no update.
+        state: Causal history ``[num_slots, W - 1, C]`` holding each slot's trailing
+            ``W - 1`` inputs, oldest first -- the layout :func:`causal_conv1d` takes as
+            ``initial_state`` and returns as its final state. Advanced **in place**: the
+            rows shift left and ``x`` becomes the newest. Each slot must be contiguous,
+            but padding between slots is supported. The CuTeDSL kernel needs 16-byte aligned
+            storage, since its launcher cannot realign it without losing the update.
+        activation: ``None``, ``"silu"``, or a name registered for the CuTeDSL kernels with
+            :func:`register_activation`.
+        state_indices: Optional contiguous int32 slot indices, one per sequence, selecting
+            rows of a paged ``state`` pool. Without them, sequence ``i`` uses slot ``i``.
+            Positive slots must be distinct. Non-positive entries produce zero output and
+            leave the pool untouched.
+        has_initial_state: Optional contiguous bool mask on ``x.device``, one entry per
+            sequence. ``True`` reads the selected history; ``False`` starts from zeros without
+            reading that slot, even if it contains NaNs. ``None`` resumes every live
+            slot. Non-positive explicit indices remain inactive regardless of this mask;
+            without ``state_indices``, slot zero is a valid sequence slot.
+        impl: ``"fused"`` or ``"reference"``, as for :func:`causal_conv1d`.
+        kernel_options: Optional :class:`ShortConvDecodeKernelOptions` selecting the CuTeDSL
+            schedule. The PyTorch implementation validates and ignores them.
+
+    Returns:
+        The activated contiguous output ``[num_sequences, C]``, same dtype as ``x``.
+
+    Inference-only: the single-token step has no backward, so gradient-tracking inputs
+    are rejected when autograd is enabled.
+    """
+    selected_impl = resolve_impl(impl)
+    options = validate_kernel_options(kernel_options, DECODE_KERNEL_OPTION_SPEC, op_name="causal_conv1d_decode")
+    _require_inference_only("causal_conv1d_decode", x, weight, state)
+    if (cutedsl := _cutedsl_backend(selected_impl, x, "causal_conv1d_decode")) is not None:
+        # The custom op checks the tensor contract and the schedule.
+        return cutedsl.causal_conv1d_decode_cuda(
+            x, weight, state, state_indices, has_initial_state, activation, options["forward_config"]
+        )
+    validate_decode_inputs(x, weight, state, state_indices, has_initial_state)
+    validate_schedules(options, x.shape[1])
+    return reference.causal_conv1d_decode(
+        x,
+        weight,
+        state,
+        activation=activation,
+        state_indices=state_indices,
+        has_initial_state=has_initial_state,
+    )
+
+
+__all__ = ["causal_conv1d", "causal_conv1d_decode", "paged_causal_conv1d"]

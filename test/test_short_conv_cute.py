@@ -14,16 +14,13 @@ import torch.nn.functional as F
 pytest.importorskip("cutlass")
 
 import attn_gym.linear.short_conv.cute as cute_backend
-from attn_gym.linear.short_conv import activations, backward
+from attn_gym.linear.short_conv import activations, backward, causal_conv1d, causal_conv1d_decode, paged_causal_conv1d
 from attn_gym.linear.short_conv.cute import (
     ShortConvConfig,
     ShortConvDecodeKernelOptions,
     ShortConvKernelOptions,
     ShortConvTunedConfig,
     _candidate_configs,
-    causal_conv1d,
-    causal_conv1d_decode,
-    paged_causal_conv1d,
     tune_causal_conv1d,
 )
 from attn_gym.linear.short_conv.ops import (
@@ -2713,7 +2710,7 @@ def test_short_conv_decode_validates_inputs_and_config(paged_short_conv_inputs):
         causal_conv1d_decode(x[:0], weight, state, state_indices=slots[:0])
     with pytest.raises(ValueError, match="weight must have shape"):
         causal_conv1d_decode(x, weight[:-1], state, state_indices=slots)
-    with pytest.raises(ValueError, match="CUDA FP16, BF16, or FP32 tensor with contiguous channels"):
+    with pytest.raises(ValueError, match="FP16, BF16, or FP32 tensor with contiguous channels"):
         causal_conv1d_decode(x.double(), weight, state, state_indices=slots)
     with pytest.raises(ValueError, match="contiguous channels"):
         causal_conv1d_decode(x.t().contiguous().t(), weight, state, state_indices=slots)

@@ -23,7 +23,7 @@ from attn_gym.linear.kda import (
     recurrent_kda,
     recurrent_kda_decode,
 )
-from attn_gym.linear.short_conv import ops as _short_conv_ops
+from attn_gym.linear.short_conv import causal_conv1d, causal_conv1d_decode, paged_causal_conv1d
 from attn_gym.linear.types import (
     GateTransform,
     Impl,
@@ -37,12 +37,7 @@ from attn_gym.linear.types import (
 # Missing backends raise an actionable ImportError.
 if TYPE_CHECKING:
     from attn_gym.linear.kda import l2norm
-    from attn_gym.linear.short_conv import (
-        causal_conv1d,
-        causal_conv1d_decode,
-        paged_causal_conv1d,
-        register_activation,
-    )
+    from attn_gym.linear.short_conv import register_activation
 
 KDA_OPS = [
     "chunk_kda",
@@ -81,12 +76,7 @@ GENERIC_OPS = [
 
 __all__ = GDN_OPS + GENERIC_OPS + KDA_OPS  # noqa: PLE0605 -- built from the op groups above
 
-_SHORT_CONV_EXPORTS = {
-    "causal_conv1d",
-    "causal_conv1d_decode",
-    "paged_causal_conv1d",
-    "register_activation",
-}
+_SHORT_CONV_EXPORTS = {"register_activation"}
 
 
 def __getattr__(name: str):

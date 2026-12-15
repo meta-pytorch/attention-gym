@@ -10,8 +10,11 @@ from attn_gym.linear import (  # noqa: F401 -- eagerly bound exports must import
     GateTransform,
     Impl,
     ReplayState,
+    causal_conv1d,
+    causal_conv1d_decode,
     chunk_gdn,
     gate_transform,
+    paged_causal_conv1d,
     paged_chunk_gdn,
     recurrent_gdn,
 )
