@@ -1648,6 +1648,25 @@ def test_paged_chunk_kda_replay_rejects_routes_aliasing_the_state_pool(backend: 
         assert torch.equal(tensor, original)
 
 
+@pytest.mark.parametrize("extra", ["state_indices", "has_initial_state"])
+def test_raw_replay_prepare_rejects_extra_route_metadata_before_mutation(extra, monkeypatch):
+    from attn_gym.linear.kda.fwd.triton import paged_replay
+
+    inputs = _inputs(batch=1, tokens=1, requires_grad=False)
+    pool = torch.zeros(2, 1, 128, 128, device="cuda")
+    routes = torch.ones(2 if extra == "state_indices" else 1, device="cuda", dtype=torch.int32)
+    mask = torch.ones(2 if extra == "has_initial_state" else 1, device="cuda", dtype=torch.bool)
+    replay = tuple(t.new_zeros((2, 64, *t.shape[2:])) for t in inputs) + (routes.new_zeros(2),)
+    buffers = (pool, *replay)
+    before = [t.clone() for t in buffers]
+    # An extra route would make this last gather write beyond its one-row destination.
+    monkeypatch.setattr(paged_replay, "gather_paged_states", lambda *_: pytest.fail("unsafe gather"))
+    with pytest.raises(ValueError, match=extra):
+        chunk_replay_prepare_op(*inputs, *buffers, routes, mask)
+    for actual, original in zip(buffers, before, strict=True):
+        assert torch.equal(actual, original)
+
+
 def test_paged_chunk_kda_replay_custom_op_registration():
     """Validate mutation schemas and fake metadata for replay cache operations."""
     q, k, v, gate, beta = _inputs(batch=2, tokens=1, heads=2, requires_grad=False)

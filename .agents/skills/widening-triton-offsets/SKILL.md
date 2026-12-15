@@ -117,7 +117,8 @@ the kernel is not hot.
 
 ## What the check does not see
 
-- Int32 additions that overflow. Keep sums of two large quantities in int64. The width
+- A loop counter can wrap on its final increment: step over bounded block indices or use int64.
+- Other int32 additions that overflow. Keep sums of two large quantities in int64. The width
   predicate already selects int64 from exactly `2**31` elements, where offsets still fit but a
   count or one-past-the-end index does not.
 - Offsets formed on the host, and the dtype of host-built index tensors.

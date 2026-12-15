@@ -136,7 +136,7 @@ output, final_state = chunk_gdn(query, key, value, gate, beta, output_final_stat
   `[num_slots, H, V, K]` cache rows in place for inference prefill without caller-side
   gather/scatter copies.
 - A warpdrive chunk implementation, the default on SM100-family GPUs, with the same public
-  training/state contract and direct paged-cache prefill.
+  training/state contract. Paged GDN scans each sequence without pieces and updates the cache directly.
 - An inference-only fused recurrent implementation on CUDA, including mutable paged state caches
   shaped `[num_slots, H, V, K]` selected by `state_indices`.
 - Autograd for the reference and fused chunk implementations, including initial-state gradients.
@@ -644,10 +644,11 @@ are equal and both calls run the same plan:
   `kernel_options={"autotune": False}`, or the same tuning winners, on both calls.
 - **Plans:** apart from those configurations the fused backend has a single plan. warpdrive's plan
   depends on the packed shape and SM count: it may share KDA prep or pick a piece-chain plan
-  ([Batch invariance](#batch-invariance)), while paged replay always runs the unchained plan.
-  Either choice rounds differently, so a replay step can differ at rounding level from a
-  `chunk_kda` call with a different batch composition or sequence length unless both calls set
-  `batch_invariant=True` ([Determinism](determinism.md#warpdrive-chunk-kernels)).
+  ([Batch invariance](#batch-invariance)). Paged replay plans each pass from its own pack, and a
+  prefix pass that writes state checkpoints runs the unchained plan. Each choice rounds
+  differently, so a replay step can differ at rounding level from a `chunk_kda` call with a
+  different batch composition or sequence length unless both calls set `batch_invariant=True`
+  ([Determinism](determinism.md#warpdrive-chunk-kernels)).
 
 To select warpdrive explicitly, pass `kernel_options={"backend": "warpdrive"}` to `chunk_kda`
 ([Chunk backend selection](#chunk-backend-selection)). As on Triton, homogeneous FP16 or BF16
@@ -675,7 +676,15 @@ backward computes the exact unsplit recurrence's gradient rather than the deriva
 forward. The
 implementation chooses the split count from the input geometry; no public split-size knob is
 exposed. Split schedules currently require a no-state call, so context parallelism never uses them.
-Warpdrive `paged_chunk_kda` updates the selected cache slots directly. It does not support
+
+Without replay or checkpoints, warpdrive `paged_chunk_kda` can use the same piece chains as
+`chunk_kda`. Given the same pack, FP32 entry states, math options and preparation plan, the
+active routes' output rows match bit for bit, and each updated slot holds the unpaged FP32
+final state cast to the pool dtype. Null routes zero their rows; rows past `cu_seqlens[-1]`
+are unspecified. On uncut packs paged KDA uses the inference preparation plan, so setting
+`exact_recompute=True` on `chunk_kda` can break equality ([Operand precision](#operand-precision)).
+Checkpointed calls scan each sequence without pieces. With replay the pool stores the last
+complete 64-token boundary, not necessarily the final state. Paged KDA does not support
 forgetting-horizon splits.
 
 `kernel_options={"schedule": "persistent"}` is for CUDA graphs whose replays can carry far fewer

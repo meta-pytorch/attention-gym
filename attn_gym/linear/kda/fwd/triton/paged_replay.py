@@ -21,27 +21,20 @@ import triton.language as tl
 
 from attn_gym._backends.triton.utils import launch_addressed, ptr_offset
 from attn_gym.linear._delta_rule.constants import DEFAULT_CHUNK_SIZE
+from attn_gym.linear._delta_rule.paged_state import validate_has_initial_state, validate_state_indices
 from attn_gym.linear._delta_rule.state_checkpoints import (
     checkpoint_writes,
     state_checkpoints_from_op_args,
     validate_state_checkpoints_metadata,
 )
 from attn_gym.linear._delta_rule.triton.chunk_scheduler import assert_packed_offsets
+from attn_gym.linear._delta_rule.triton.paged_state import block_offsets, gather_paged_states
 from attn_gym.linear._delta_rule.triton.state_checkpoints import store_checkpoint
 from attn_gym.linear.kda.validation import replay_pack_capacity
 
 # Host arithmetic on this value yields ``tl.constexpr`` objects, which Triton treats as
 # compile-time constants even in runtime argument slots; cast such sizes with ``int()``.
 _CHUNK_SIZE = tl.constexpr(DEFAULT_CHUNK_SIZE)
-
-
-@triton.jit
-def _block_offsets(BLOCK: tl.constexpr, USE_INT64_OFFSETS: tl.constexpr):
-    """Return this program's element offsets, widened before the block product can overflow."""
-    block = tl.program_id(0)
-    if USE_INT64_OFFSETS:
-        block = block.to(tl.int64)
-    return block * BLOCK + tl.arange(0, BLOCK)
 
 
 def _packed_rows_are_disjoint(left: torch.Tensor, right: torch.Tensor) -> bool:
@@ -206,7 +199,7 @@ def _pack_prefill_kernel(
     USE_INT64_OFFSETS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    offset = _block_offsets(BLOCK, USE_INT64_OFFSETS)
+    offset = block_offsets(BLOCK, USE_INT64_OFFSETS)
     feature_size = num_heads * head_dim
     feature = offset % feature_size
     packed_token = offset // feature_size
@@ -324,7 +317,7 @@ def _scatter_output_kernel(
     USE_INT64_OFFSETS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    offset = _block_offsets(BLOCK, USE_INT64_OFFSETS)
+    offset = block_offsets(BLOCK, USE_INT64_OFFSETS)
     in_bounds = offset < num_elements
     output_token = offset // feature_size
     feature = offset % feature_size
@@ -362,7 +355,7 @@ def _commit_tail_kernel(
     USE_INT64_OFFSETS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    offset = _block_offsets(BLOCK, USE_INT64_OFFSETS)
+    offset = block_offsets(BLOCK, USE_INT64_OFFSETS)
     feature_size = num_heads * head_dim
     sequence_size = _CHUNK_SIZE * feature_size
     in_bounds = offset < num_elements
@@ -404,7 +397,7 @@ def _gather_counts_kernel(
     USE_INT64_OFFSETS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    active_index = _block_offsets(BLOCK, USE_INT64_OFFSETS)
+    active_index = block_offsets(BLOCK, USE_INT64_OFFSETS)
     in_bounds = active_index < num_active
     slot = tl.load(state_indices + active_index, mask=in_bounds, other=0).to(tl.int64)
     count = tl.load(
@@ -438,7 +431,7 @@ def _update_and_gather_kernel(
     USE_INT64_OFFSETS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    offset = _block_offsets(BLOCK, USE_INT64_OFFSETS)
+    offset = block_offsets(BLOCK, USE_INT64_OFFSETS)
     in_bounds = offset < num_elements
     feature = offset % feature_size
     remaining = offset // feature_size
@@ -466,39 +459,6 @@ def _update_and_gather_kernel(
 
 
 @triton.jit
-def _gather_state_kernel(
-    state_cache,
-    state_indices,
-    has_initial_state,
-    active_state,
-    state_stride_s: tl.constexpr,
-    active_stride_b: tl.constexpr,
-    state_size: tl.constexpr,
-    num_elements,
-    use_has_initial_state: tl.constexpr,
-    USE_INT64_OFFSETS: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    offset = _block_offsets(BLOCK, USE_INT64_OFFSETS)
-    in_bounds = offset < num_elements
-    state_offset = offset % state_size
-    active_index = offset // state_size
-    slot = tl.load(state_indices + active_index, mask=in_bounds, other=0).to(tl.int64)
-    active = in_bounds & (slot > 0)
-    if use_has_initial_state:
-        active &= tl.load(has_initial_state + active_index, mask=in_bounds, other=0)
-    tl.store(
-        active_state + ptr_offset((active_index, state_offset), (active_stride_b, 1)),
-        tl.load(
-            state_cache + ptr_offset((slot, state_offset), (state_stride_s, 1)),
-            mask=active,
-            other=0.0,
-        ),
-        mask=in_bounds,
-    )
-
-
-@triton.jit
 def _commit_state_kernel(
     final_state,
     state_indices,
@@ -517,7 +477,7 @@ def _commit_state_kernel(
     USE_INT64_OFFSETS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    offset = _block_offsets(BLOCK, USE_INT64_OFFSETS)
+    offset = block_offsets(BLOCK, USE_INT64_OFFSETS)
     in_bounds = offset < num_elements
     state_offset = offset % state_size
     active_index = offset // state_size
@@ -573,6 +533,9 @@ def prepare_paged_chunk_replay(
     has_initial_state: torch.Tensor | None,
 ) -> tuple[torch.Tensor, ...]:
     """Append one token and gather active replay windows and boundary states."""
+    num_active = q.shape[0]
+    validate_state_indices(state_indices, num_active, q.device)
+    validate_has_initial_state(has_initial_state, num_active, q.device)
     _validate_replay_aliases(
         (
             ("q", replay_q),
@@ -593,7 +556,6 @@ def prepare_paged_chunk_replay(
             ("has_initial_state", has_initial_state),
         ),
     )
-    num_active = q.shape[0]
     active_counts = replay_count.new_empty((num_active,))
     active_state = state_cache.new_empty((num_active, *state_cache.shape[1:]))
     active_caches = tuple(
@@ -639,21 +601,7 @@ def prepare_paged_chunk_replay(
             BLOCK=block,
         )
 
-    state_size = state_cache.shape[1] * state_cache.shape[2] * state_cache.shape[3]
-    num_state_elements = num_active * state_size
-    launch_addressed(
-        _gather_state_kernel[(triton.cdiv(num_state_elements, block),)],
-        state_cache,
-        state_indices,
-        has_initial_state if has_initial_state is not None else state_indices,
-        active_state,
-        state_stride_s=state_cache.stride(0),
-        active_stride_b=active_state.stride(0),
-        state_size=state_size,
-        num_elements=num_state_elements,
-        use_has_initial_state=has_initial_state is not None,
-        BLOCK=block,
-    )
+    gather_paged_states(state_cache, state_indices, has_initial_state, active_state)
     return (*active_caches, active_state, active_counts)
 
 
@@ -851,24 +799,8 @@ def gather_paged_chunk_state(
     state_indices: torch.Tensor,
 ) -> torch.Tensor:
     """Gather post-prefix boundary states for the fixed tail pass."""
-    num_sequences = state_indices.shape[0]
-    active_state = state_cache.new_empty((num_sequences, *state_cache.shape[1:]))
-    state_size = state_cache.shape[1] * state_cache.shape[2] * state_cache.shape[3]
-    num_elements = num_sequences * state_size
-    block = 256
-    launch_addressed(
-        _gather_state_kernel[(triton.cdiv(num_elements, block),)],
-        state_cache,
-        state_indices,
-        state_indices,
-        active_state,
-        state_stride_s=state_cache.stride(0),
-        active_stride_b=active_state.stride(0),
-        state_size=state_size,
-        num_elements=num_elements,
-        use_has_initial_state=False,
-        BLOCK=block,
-    )
+    active_state = state_cache.new_empty((state_indices.shape[0], *state_cache.shape[1:]))
+    gather_paged_states(state_cache, state_indices, None, active_state)
     return active_state
 
 

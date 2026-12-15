@@ -14,7 +14,13 @@ from dataclasses import replace
 import torch
 
 from attn_gym._backends.cute.utils import align_tensor_base
+from attn_gym.linear._delta_rule.paged_state import (
+    validate_has_initial_state,
+    validate_state_indices,
+    validate_state_pool,
+)
 from attn_gym.linear._delta_rule.triton.group_sum import group_sum
+from attn_gym.linear._delta_rule.triton.paged_state import gather_paged_states, scatter_paged_states
 from attn_gym.linear.types import StateCheckpoints
 
 from ..bundles.kda_chain_backward import build_chain_backward, run_chain_backward
@@ -114,7 +120,8 @@ def kda_forward(
     With ``state_indices`` the call is paged: ``initial_state`` is a ``[P,H,V,K]`` pool updated in
     place through the routes (non-positive routes are null; the optional uint8
     ``has_initial_state`` marks resumed slots, zero marks fresh ones) and no final state is
-    returned. Paged calls use the unchunked plans (uncut or value-dimension split).
+    returned. Paged calls use the uncut or value-dimension split plan when not running a piece
+    chain (NOTE [Paged piece chain]).
 
     NOTE [Piece entry states]: a forward differentiated by a chain backward hands it the FP32
     state entering each backward piece, so the backward recomputes every piece from the
@@ -152,19 +159,31 @@ def kda_forward(
         plan = ForwardPlan.build(tokens, num_seqs, heads_out, dim_v, device)
     if split:
         plan = replace(plan, chain=None, tiles_per_head=1)
-    if paged and plan.chain:
-        # The piece chain has no paged routing; seed and store through the prefill instead, with
-        # the unchained plan's own d_v split (and shared prep) rather than a chain plan's tiles.
+    if paged and plan.chain and state_checkpoints is not None:
+        # Only the unchained prefill can write checkpoints.
         plan = ForwardPlan.uncut(num_seqs, heads_out, dim_v, plan.num_sm)
     o = torch.empty_like(v)
     final_state = None
-    if output_final_state:
+    if paged and plan.chain:
+        # NOTE [Paged piece chain]: the chain reads dense FP32 seeds (zero for fresh or null
+        # routes). Its walk consumes them before the prefill writes final states on the same stream.
+        if cu_seqlens.dtype != torch.int32:
+            raise ValueError("paged KDA piece chains require int32 cu_seqlens")
+        pool = initial_state
+        validate_state_pool(pool, heads=heads_out, value_dim=dim_v, key_dim=dim_k, device=device)
+        validate_state_indices(state_indices, num_seqs, device)
+        validate_has_initial_state(has_initial_state, num_seqs, device, dtype=torch.uint8)
+        initial_state = torch.empty((num_seqs, heads_out, dim_v, dim_k), dtype=torch.float32, device=device)
+        gather_paged_states(pool, state_indices, has_initial_state, initial_state)
+        final_state = initial_state
+    elif output_final_state:
         shape = (num_seqs, heads_out, dim_v, dim_k)
         if initial_state is None:
             make = torch.empty if nonempty else torch.zeros
             final_state = make(shape, dtype=torch.float32, device=device)
-        elif nonempty:
-            # Every sequence writes its whole final state; keep the entry state's layout.
+        elif nonempty or plan.chain:
+            # Every sequence writes its whole final state, an empty one in the chain too (its
+            # last piece stores the seed); keep the entry state's layout.
             final_state = torch.empty_like(initial_state)
         else:
             # Compacted empty sequences emit no work: seed their final state here.
@@ -222,6 +241,9 @@ def kda_forward(
             num_seqs=num_seqs,
             scale=scale,
         )
+        if paged:
+            scatter_paged_states(final_state, o, cu_seqlens, state_indices, pool, has_initial_state)
+            return o, None
         return o, final_state
 
     # The shared prep rounds differently from per-tile prep, and the pack selects it.
