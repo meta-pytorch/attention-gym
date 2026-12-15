@@ -27,15 +27,17 @@ def make_checkpoint_signature(dtype, use_int64_offsets: bool) -> CheckpointTenso
 
 
 @cute.jit
-def checkpoint_row(checkpoints: CheckpointTensors | None, routes, batch, seqlen, head, row):
-    """Resolve this work item's request once. A disabled target never matches a boundary."""
+def checkpoint_row(checkpoints: CheckpointTensors | None, routes, batch, length, head, row, start_in_sequence=0):
+    """Resolve the request in this item's (start, start + length] interval, relative to its start."""
     result = None
     if cutlass.const_expr(checkpoints is not None):
         pos = checkpoints.checkpoint_positions[batch]
         slot = checkpoints.checkpoint_slots[batch]
-        valid = (routes[batch] > 0) & (slot > 0) & (pos > 0) & (pos <= seqlen) & (pos % DEFAULT_CHUNK_SIZE == 0)
+        local = pos - start_in_sequence
+        enabled = (routes[batch] > 0) & (slot > 0)
+        valid = enabled & (local > 0) & (local <= length) & (pos % DEFAULT_CHUNK_SIZE == 0)
         result = (
-            cutlass.select_(valid, pos, -1),
+            cutlass.select_(valid, local, -1),
             checkpoints.state_pool[cutlass.max(slot, 0), head, row, None],
         )
     return result

@@ -142,9 +142,6 @@ def warmup_forward_host(
             work_count,
             stream,
         )
-    entries = None
-    if cutlass.const_expr(entry_states is not None):
-        entries = (entry_states, cu_seqlens, pieces)
     # Up to one item per CTA runs unsorted (num_ctas): the prefills claim one item per CTA there.
     work_tables.launch_work_table(
         B_T,
@@ -217,7 +214,9 @@ def warmup_forward_host(
             tma_slots,
             scale,
             stream,
-            entries=entries,
+            entry_states=entry_states,
+            cu_seqlens=cu_seqlens,
+            pieces=pieces,
             checkpoints=checkpoints,
         )
 

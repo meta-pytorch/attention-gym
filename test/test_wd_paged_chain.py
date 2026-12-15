@@ -7,6 +7,7 @@ pytest.importorskip("cutlass.cute", reason="the warpdrive backend requires CuTeD
 
 from attn_gym._backends.arch import cuda_runs_sm100_kernels
 from attn_gym.linear import StateCheckpoints, chunk_kda, paged_chunk_kda
+from attn_gym.linear._delta_rule.warpdrive import kda_prefill
 from attn_gym.linear._delta_rule.warpdrive.bundles import kda_chain_forward
 from attn_gym.linear._delta_rule.warpdrive.drivers import kda
 from attn_gym.testing import cumulative_sequence_offsets, strided_state_pool
@@ -90,27 +91,59 @@ def test_paged_chain_matches_unpaged_bitwise(dtype, monkeypatch) -> None:
     _assert_bitwise(storage, expected, "state pool and padding")
 
 
+@pytest.mark.parametrize(
+    "table,stop,shared,checked",
+    [
+        (kda.PieceTable(21), 192, True, False),
+        (kda.PieceTable(15, span_budget=8), 2048, False, False),
+        (kda.PieceTable(15, span_budget=8), 2048, False, True),
+    ],
+)
 @torch.no_grad()
-def test_sequence_end_checkpoint_matches_updated_slot_on_a_chained_shape() -> None:
-    lengths, heads = (32768,), 16
-    _chained(lengths, heads)
-    inputs = make_kda_test_inputs(sum(lengths), heads=heads, seed=7)
-    pool = torch.zeros(3, heads, 128, 128, device="cuda")
-    pool[2].fill_(float("nan"))
-    checkpoints = StateCheckpoints(
-        pool,
-        torch.tensor(lengths, dtype=torch.int32, device="cuda"),
-        torch.full((1,), 2, dtype=torch.int32, device="cuda"),
+def test_chain_checkpoints(monkeypatch, table, stop, shared, checked):
+    # Seq 1 duplicates seq 0 up to `stop`. Shared wave: 192 is the first piece end.
+    # Length-aware: both sequences have earlier cuts at 688 and 1376, so seq 1's final
+    # is the same scan as seq 0's checkpoint 672 tokens into its last piece.
+    lengths = (2064, stop, 256, 16, 79, 0, 256)
+    sm = torch.cuda.get_device_properties().multi_processor_count
+    monkeypatch.setattr(kda.ForwardPlan, "build", lambda *_: kda.ForwardPlan(table, 1, sm))
+    inputs = make_kda_test_inputs(sum(lengths), heads=2, seed=7, gate_scale=0.01)
+    for x in inputs:
+        x[:, 2064 : 2064 + stop].copy_(x[:, :stop])
+    routes = torch.tensor([1, 2, 0, 3, 4, 5, 6], dtype=torch.int32, device="cuda")
+    cu = cumulative_sequence_offsets(lengths)
+    cache = torch.randn(14, 2, 128, 128, device="cuda", generator=torch.Generator("cuda").manual_seed(3)).bfloat16()
+    cache[1].copy_(cache[2])
+    pool = cache if shared else cache.float()
+    expected_cache = cache.clone()
+    output, final = _unpaged_reference(inputs, cu, expected_cache, routes, None)
+    expected_pool = expected_cache if shared else pool.clone()
+    expected_pool[7], expected_pool[13] = final[1], final[6]
+    requests = StateCheckpoints(
+        pool, routes.new_tensor([stop, 0, 64, 64, 63, 64, 256]), torch.arange(7, 14, device="cuda", dtype=torch.int32)
     )
-    paged_chunk_kda(
-        *inputs,
-        pool,
-        torch.ones(1, dtype=torch.int32, device="cuda"),
-        cu_seqlens=cumulative_sequence_offsets(lengths),
-        state_checkpoints=checkpoints,
-        kernel_options=WARPDRIVE,
+    if checked:
+        make = kda_prefill.KdaPrefill
+
+        def checked_op(*args, **kwargs):
+            nonlocal op
+            op = make(*args, checked=True, alias_check="strict", **kwargs)
+            return op
+
+        op = None
+        monkeypatch.setattr(kda_prefill, "KdaPrefill", checked_op)
+        compile_chain = kda_chain_forward._compile_chain_forward
+        monkeypatch.setattr(compile_chain, "by_args", compile_chain.__wrapped__)
+    actual = paged_chunk_kda(
+        *inputs, cache, routes, cu_seqlens=cu, state_checkpoints=requests, kernel_options=WARPDRIVE
     )
-    _assert_bitwise(pool[2], pool[1], "checkpoint at the sequence end")
+    _assert_bitwise(actual, output, "output")
+    _assert_bitwise(cache, expected_cache, "cache")
+    _assert_bitwise(pool, expected_pool, "checkpoints")
+    if checked:
+        checks = op.checks()
+        assert checks.liveness not in ("error", "possible deadlock"), op.describe()
+        assert "missing fence" not in checks.fences.values(), op.describe()
 
 
 @torch.no_grad()

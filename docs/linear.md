@@ -249,6 +249,12 @@ For each sequence, pass the number of **new tokens in this call** before the sel
 and the pool slot that should receive its state. A non-positive destination skips the sequence.
 The scheduler can choose a different prefix on the next call.
 
+When warpdrive KDA chains pieces of a long sequence ([Batch invariance](#batch-invariance)), the
+piece that reaches the selected prefix publishes it: the checkpoint is that piece's scan from its
+chained entry state. A checkpoint at an aligned sequence end and the updated slot hold the same
+FP32 state, each cast to its own pool's dtype, so an FP32 checkpoint pool beside a BF16 running
+cache may store different values.
+
 ```python
 from attn_gym.linear import StateCheckpoints, paged_chunk_gdn
 
@@ -644,10 +650,10 @@ are equal and both calls run the same plan:
   `kernel_options={"autotune": False}`, or the same tuning winners, on both calls.
 - **Plans:** apart from those configurations the fused backend has a single plan. warpdrive's plan
   depends on the packed shape and SM count: it may share KDA prep or pick a piece-chain plan
-  ([Batch invariance](#batch-invariance)). Paged replay plans each pass from its own pack, and a
-  prefix pass that writes state checkpoints runs the unchained plan. Each choice rounds
-  differently, so a replay step can differ at rounding level from a `chunk_kda` call with a
-  different batch composition or sequence length unless both calls set `batch_invariant=True`
+  ([Batch invariance](#batch-invariance)). Paged replay plans each pass from its own pack. Each
+  choice rounds differently, so a replay step can differ at rounding level from a `chunk_kda`
+  call with a different batch composition or sequence length unless both calls set
+  `batch_invariant=True`
   ([Determinism](determinism.md#warpdrive-chunk-kernels)).
 
 To select warpdrive explicitly, pass `kernel_options={"backend": "warpdrive"}` to `chunk_kda`
@@ -677,15 +683,14 @@ forward. The
 implementation chooses the split count from the input geometry; no public split-size knob is
 exposed. Split schedules currently require a no-state call, so context parallelism never uses them.
 
-Without replay or checkpoints, warpdrive `paged_chunk_kda` can use the same piece chains as
-`chunk_kda`. Given the same pack, FP32 entry states, math options and preparation plan, the
+Without replay, warpdrive `paged_chunk_kda` plans like `chunk_kda`, with or without state
+checkpoints. Given the same pack, FP32 entry states, math options and preparation plan, the
 active routes' output rows match bit for bit, and each updated slot holds the unpaged FP32
 final state cast to the pool dtype. Null routes zero their rows; rows past `cu_seqlens[-1]`
 are unspecified. On uncut packs paged KDA uses the inference preparation plan, so setting
 `exact_recompute=True` on `chunk_kda` can break equality ([Operand precision](#operand-precision)).
-Checkpointed calls scan each sequence without pieces. With replay the pool stores the last
-complete 64-token boundary, not necessarily the final state. Paged KDA does not support
-forgetting-horizon splits.
+With replay the pool stores the last complete 64-token boundary, not necessarily the final state.
+Paged KDA does not support forgetting-horizon splits.
 
 `kernel_options={"schedule": "persistent"}` is for CUDA graphs whose replays can carry far fewer
 tokens than the capacity they were captured for. The default static grid launches one CTA per

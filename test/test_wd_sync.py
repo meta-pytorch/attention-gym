@@ -12,8 +12,7 @@ Calls that skip a fence another one already provides (``skip_fence=``, a raw hel
 build (recorded over test/gdn, test/kda and test/linear). Each kernel case also traces with
 strict alias and fence diagnostics and allows only the audited fence entries in
 ``FENCE_UNVERIFIED``. Launch bundles run the same kernel
-classes; the paged prefill states compile only inside a warmup-forward bundle, so those bundles
-are cases too. Compile-only: a few seconds each.
+classes; paged prefills and chain checkpoints need their bundles to exercise the production path. Compile-only: a few seconds each.
 """
 
 from __future__ import annotations
@@ -919,3 +918,11 @@ def test_dropped_tma_audit_fails(restore, audited_tma_channels, monkeypatch, req
             op.__cute_restore_trace__(TraceResults(ready=True, tma={"k": TmaReport(unverified=["unknown bytes"])}))
         else:
             compile_gdn_tinv.__wrapped__(op)
+
+
+@pytest.mark.parametrize("checkpoint_dtype", [None, FP32, BF16])
+def test_chain_checkpoint_ptx_is_fenced(requires_blackwell, tmp_path, checkpoint_dtype):
+    from attn_gym.linear._delta_rule.warpdrive.bundles.kda_chain_forward import _compile_chain_forward
+
+    args = (BF16, FP32, FP32, I32, FP32, FP32, FP32, 128, 128, 16, 152, False, OperandDtypes("tf32", "bf16"))
+    _check(tmp_path, _compile_chain_forward, *args, checkpoint_dtype=checkpoint_dtype)
