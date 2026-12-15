@@ -20,12 +20,10 @@ PyTorch or FA4 feature.
 | Reuse CUTLASS or FA4 tile orders | [external_maps.py](https://github.com/meta-pytorch/attention-gym/blob/main/attn_gym/warpdrive/examples/external_maps.py) | [External tile orders](scheduling.md#external-tile-orders-subclass-workmap) |
 | Visualize which CTA runs each item | [schedule_views.py](https://github.com/meta-pytorch/attention-gym/blob/main/attn_gym/warpdrive/examples/schedule_views.py) | [Tracing](tracing.md#see-which-cta-runs-what) |
 
-Run the `bench_*.py` scripts under a GPU reservation. The GEMM and FA4 drivers warm up and
-capture each variant on a side stream, then rotate which variant replays first in each round.
-Compare variants from the same run. With `--output`, the GEMM drivers save the GPU and
-per-round medians; the FA4 drivers also save package versions, source hashes and every replay
-sample. Historical GEMM and FA4 results used the previous timing method; see the
-[drivers at `3ecb6ee1`](https://github.com/meta-pytorch/attention-gym/tree/3ecb6ee1/attn_gym/warpdrive/examples).
+The GEMM and FA4 `bench_*.py` drivers warm up and capture each variant on a side stream, then
+rotate which variant replays first in each round. Compare variants from the same run. With
+`--output`, the GEMM drivers save the GPU and per-round medians; the FA4 drivers also save
+package versions, source hashes and every replay sample.
 
 ## GEMM
 
@@ -72,9 +70,8 @@ against how evenly tiles fill resident CTAs. There is no shape-based selector; b
 shapes you run.
 
 ```bash
-gpu-run --timeout 1800 auto -- timeout --signal=TERM --kill-after=5s 900s \
-  .venv/bin/python -m attn_gym.warpdrive.examples.bench_persistent_gemm \
-  --variants mm single pair pair_n256 pair_clc --output agent_space/persistent_gemm.json
+python -m attn_gym.warpdrive.examples.bench_persistent_gemm \
+  --variants mm single pair pair_n256 pair_clc --output persistent_gemm.json
 ```
 
 Variants are `mm` (`torch.mm`), `single`/`pair` with optional `_late` (`early_release=False`),
@@ -160,9 +157,7 @@ that its store warp writes to a global slot.
 tiles waste about twice as many, so `CtaPair()` pays only with few groups and large N.
 
 ```bash
-gpu-run --timeout 1800 auto -- timeout --signal=TERM --kill-after=5s 900s \
-  .venv/bin/python -m attn_gym.warpdrive.examples.bench_grouped_gemm \
-  --output agent_space/grouped_gemm.json
+python -m attn_gym.warpdrive.examples.bench_grouped_gemm --output grouped_gemm.json
 ```
 
 The default shapes use skewed routing with 1/8 of the experts idle. To measure sparse work
@@ -241,9 +236,7 @@ out, lse = fa4_fwd(
   the score bytes loaded.
 
 ```bash
-gpu-run --timeout 1800 auto -- timeout --signal=TERM --kill-after=5s 60s \
-  .venv/bin/python -m attn_gym.warpdrive.examples.bench_fa4_fwd \
-  --shape 0 --output agent_space/fa4_fwd.json
+python -m attn_gym.warpdrive.examples.bench_fa4_fwd --shape 0 --output fa4_fwd.json
 ```
 
 Shapes 0-2 are `(batch, heads, length)` `(4,16,4096)`, `(2,16,8192)` and `(8,16,1024)`, head
@@ -342,9 +335,8 @@ reference within FA4's own error.
 dK/dV are deterministic across launches; dQ is not, as in FA4.
 
 ```bash
-gpu-run --timeout 600 auto -- timeout --signal=TERM --kill-after=10s 1500s \
-  .venv/bin/python -m attn_gym.warpdrive.examples.bench_fa4_bwd \
-  --output agent_space/bwd.json  # add --causal for the causal rows
+python -m attn_gym.warpdrive.examples.bench_fa4_bwd \
+  --output bwd.json  # add --causal for the causal rows
 ```
 
 The bench graph-replays one whole backward call (preprocess, main kernel, postprocess) per
@@ -419,9 +411,8 @@ Tips for short decodes, where setup and tail dominate:
   waiting for the final O slots.
 
 ```bash
-gpu-run --timeout 1800 auto -- timeout --signal=TERM --kill-after=5s 900s \
-  .venv/bin/python -m attn_gym.warpdrive.examples.bench_fa4_decode \
-  --output agent_space/decode.json  # add --shared-kv for the shared ring
+python -m attn_gym.warpdrive.examples.bench_fa4_decode \
+  --output decode.json  # add --shared-kv for the shared ring
 ```
 
 The bench runs FA4's prepare/decode/combine against the port's decode/combine on seven dense
@@ -438,8 +429,7 @@ compute-sanitizer racecheck reports RAW hazards between correction's lane-0 stor
 threads arrive on the one-shot `sum_done` named barrier after the stores and the load warp
 syncs before reading, which publishes ordinary SMEM writes
 ([one-shot done flag](channels.md#one-shot-done-flag)); FA4's own decode reports the same
-handoff. `test/warpdrive/test_warpdrive_decode.py::test_decode_stats_handoff` isolates the
-handoff for a sanitizer run. New access pairs need a fresh audit.
+handoff. New access pairs need a fresh audit.
 
 ### Shared KV ring
 

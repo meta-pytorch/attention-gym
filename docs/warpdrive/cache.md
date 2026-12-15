@@ -64,12 +64,12 @@ def gemm(a, b, out, ab_stages=4):
     compile_gemm(Gemm.get_or_build(ab_stages=ab_stages))(a, b, out)
 ```
 
-- `Kernel.get_or_build(*args, **kwargs)` returns the kernel for that constructor call, built on
-  the first request (about 1 µs afterwards). Kernels are immutable, so reusing one is safe. Its
-  work stream's scheduler workspace is shared too: concurrent launches of a broadcast schedule on
-  different streams need kernels of their own (`Kernel(...)`).
-- `compile_fn(op)` remembers the build it served on `op`, so the next call with that kernel
-  costs about 0.6 µs on a GB300 host. The key is derived from the call, never written by hand;
+- `Kernel.get_or_build(*args, **kwargs)` returns the kernel for that constructor call, building
+  it on the first request and caching it afterwards. Kernels are immutable, so reusing one is
+  safe. Its work stream's scheduler workspace is shared too: concurrent launches of a broadcast
+  schedule on different streams need kernels of their own (`Kernel(...)`).
+- `compile_fn(op)` remembers the build it served on `op`, avoiding full key derivation on
+  repeat calls. The key is derived from the call, never written by hand;
   `cache_clear()` and a fork remove this function's entries from the memos of all live kernels,
   including those kept by `get_or_build`. Switching targets refreshes only the calling
   instance's memo for this function.
