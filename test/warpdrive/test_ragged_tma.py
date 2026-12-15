@@ -373,3 +373,76 @@ def test_ragged_3d_boxes_of_4d_tensor(requires_blackwell):
     torch.testing.assert_close(boxes, expected_boxes, rtol=0, atol=0)
     slot_rows = (slots.view(2, EDGE, BOX_KEYS, DESCRIPTOR_WORDS) != -1).any(-1).cpu()
     torch.testing.assert_close(slot_rows, written[None, :, None].expand(2, EDGE, BOX_KEYS))
+
+
+def test_ragged_checked_build_traps_undersized_slots(requires_blackwell):
+    """Under ``checked=True``, writing a per-segment descriptor past the caller's ``slots``
+    buffer triggers a device bounds trap rather than silently corrupting adjacent memory."""
+    import subprocess
+    import sys
+
+    code = (
+        "import torch\n"
+        "from test.warpdrive.test_ragged_tma import COLS, EDGE, RaggedMulticastLoad, compile_ragged_mcast\n"
+        "from attn_gym.warpdrive.primitives.ragged_tma import new_tma_slots, tma_slot_rows\n"
+        "offsets = torch.tensor([0, 5], dtype=torch.int32, device='cuda')\n"
+        "src = torch.randn(16, COLS, device='cuda', dtype=torch.bfloat16)\n"
+        "boxes = torch.zeros(1, 1, EDGE, COLS, device='cuda', dtype=torch.bfloat16)\n"
+        "guarded = new_tma_slots(tma_slot_rows(1, EDGE, 1), src.device).fill_(-1)\n"
+        "compile_ragged_mcast(RaggedMulticastLoad(1, checked=True))(src, boxes, offsets, guarded[:1])\n"
+        "torch.cuda.synchronize()\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], check=False, capture_output=True, text=True)
+    assert proc.returncode != 0, "expected device-side bounds assertion on undersized slots buffer"
+    assert "assert" in (proc.stderr + proc.stdout).lower()
+
+
+class _OobKeyKernel(WarpSpecialized):
+    """Module-level kernel so Python 3.10–3.12 can recover source in a subprocess."""
+
+    def __init__(self):
+        self.smem_plan = SmemPlan()
+
+    @role(warps=0, raw=True)
+    @cute.jit
+    def body(self, ctx):
+        segment_descriptors((ctx.rt,), cutlass.Int32(4), ctx.key)
+
+    @cute.kernel
+    def kernel(self, rt, key: cutlass.Int32):
+        self.begin_roles()
+        self.run_roles(SimpleNamespace(rt=rt, key=key), entry_sync=False)
+
+    @cute.jit
+    def __call__(self, src, slots, key: cutlass.Int32, stream):
+        box = cute.make_layout((EDGE, COLS), stride=(COLS, 1))
+        rt = make_ragged_tma(cpasync.CopyBulkTensorTileG2SOp(), src, box, slots, keys=1, index=0)
+        self.kernel(rt, key).launch(**self.launch_config(grid=(1, 1, 1)), stream=stream)
+
+
+def test_ragged_checked_build_traps_oob_key_inside_multi_tensor_slots(requires_blackwell):
+    """Under ``checked=True``, ``key >= keys`` traps even when ``slots`` holds later tensors."""
+    import subprocess
+    import sys
+
+    code = (
+        "import torch, cutlass\n"
+        "from cutlass import cute\n"
+        "from attn_gym.warpdrive.cache import compile_tvm_ffi, make_fake_compact_tensor\n"
+        "from attn_gym.warpdrive.primitives.ragged_tma import (\n"
+        "    make_fake_tma_slots, new_tma_slots, tma_slot_rows\n"
+        ")\n"
+        "from test.warpdrive.test_ragged_tma import COLS, EDGE, _OobKeyKernel\n"
+        "src = torch.randn(16, COLS, device='cuda', dtype=torch.bfloat16)\n"
+        "slots = new_tma_slots(tma_slot_rows(2, EDGE, 1), src.device).fill_(-1)\n"
+        "fake = make_fake_compact_tensor(cutlass.BFloat16, (cute.sym_int(), COLS), assumed_align=16)\n"
+        "fn = compile_tvm_ffi(_OobKeyKernel(checked=True), fake, make_fake_tma_slots(), cutlass.Int32(0), name='wd_rag_oob_key')\n"
+        "fn(src, slots, 0)\n"
+        "torch.cuda.synchronize()\n"
+        "print('legal key passed', flush=True)\n"
+        "fn(src, slots, 1)\n"
+        "torch.cuda.synchronize()\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], check=False, capture_output=True, text=True)
+    assert proc.returncode != 0 and "legal key passed" in proc.stdout, (proc.stdout, proc.stderr)
+    assert "ragged TMA slot key" in (proc.stderr + proc.stdout), (proc.stdout, proc.stderr)
