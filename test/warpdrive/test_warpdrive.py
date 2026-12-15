@@ -466,6 +466,87 @@ def test_trace_time_errors(make, message):
     raises_protocol(message, lambda: compile_toy(make()))
 
 
+class ClosedHandleToy(Toy):
+    """Uses a stage after its handle closed (an error) or a legitimate pattern near a close."""
+
+    def __init__(self, mode: str):
+        self.mode = mode
+        self.smem_plan = SmemPlan()
+        self.ch = Ring(2, Threads, Threads, buffer=self.smem_plan.buffer("words", cutlass.Int32))
+
+    @role(warps=0)
+    @cute.jit
+    def prod(self, ch: Producer, ctx):
+        lane = cute.arch.lane_idx()
+        mode = self.mode
+        for _ in cutlass.range(ctx.n, unroll=1):
+            if cutlass.const_expr(mode == "access_after_commit"):
+                h = ch.acquire()
+                h.commit()
+                h.access(write=True)
+            elif cutlass.const_expr(mode in ("span_after_signal", "span_guarded")):
+                s = ch.span()
+                for v in cutlass.range(2):
+                    s.begin(v)
+                    s.commit(v)
+                    if cutlass.const_expr(mode == "span_after_signal"):
+                        s.access(write=True)
+                    elif v < 1:  # guarded branch after commit(v) may run only before the signalling last trip
+                        s.view(write=True)[lane] = v
+            elif cutlass.const_expr(mode == "raw_signal_accepted"):
+                h = ch.acquire()
+                h.data[lane] = lane
+                h.commit(signal=False)
+                cute.arch.mbarrier_arrive(h.full_barrier)
+            else:
+                with ch.produce() as h:
+                    h.data[lane] = lane
+        return ch
+
+    @role(warps=1)
+    @cute.jit
+    def cons(self, ch: Consumer, ctx):
+        lane = cute.arch.lane_idx()
+        mode = self.mode
+        acc = cutlass.Int32(0)
+        for _ in cutlass.range(ctx.n, unroll=1):
+            if cutlass.const_expr(mode == "data_after_release"):
+                h = ch.wait()
+                h.release()
+                acc += h.data[lane]
+            elif cutlass.const_expr(mode == "view_after_raw_release"):
+                h = ch.wait()
+                h.release(signal=False)
+                acc += h.view(read=True)[lane]
+                cute.arch.mbarrier_arrive(h.empty_barrier)
+            else:
+                with ch.consume() as h:
+                    acc += h.data[lane]
+        ctx.out[lane] = acc
+        return ch
+
+
+CLOSED = r"ch\[i\] (wait|acquire|span) opened at test_warpdrive\.py:\d+ is used \({op}\) at test_warpdrive\.py:\d+ after its handle closed \({close} at "
+
+
+@pytest.mark.parametrize(
+    "mode, op, close",
+    [
+        pytest.param("data_after_release", "data", "release", id="data_after_release"),
+        pytest.param("view_after_raw_release", r"view\(\)", r"release\(raw signal\)", id="view_after_raw_release"),
+        pytest.param("access_after_commit", r"access\(\)", "commit", id="access_after_commit"),
+        pytest.param("span_after_signal", r"access\(\)", "commit", id="span_after_signal"),
+    ],
+)
+def test_stage_use_after_close_raises(mode, op, close):
+    raises_protocol(CLOSED.format(op=op, close=close), lambda: compile_toy(ClosedHandleToy(mode)))
+
+
+@pytest.mark.parametrize("mode", ["span_guarded", "raw_signal_accepted"])
+def test_stage_uses_before_close_compile(mode):
+    compile_toy(ClosedHandleToy(mode))
+
+
 # Role context: a typed frozen dataclass, or a namespace
 
 

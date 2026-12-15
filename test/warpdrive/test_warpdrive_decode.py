@@ -107,6 +107,17 @@ class RoundRobinToy(WarpSpecialized):
             if cutlass.const_expr(self.mode == "outside_turn"):
                 with mail.produce() as h:
                     h.data[lane] = value
+            elif cutlass.const_expr(self.mode.startswith("rendezvous")):
+                with turn.turn():
+                    h = mail.acquire()
+                    h.data[lane] = value
+                    h.commit(wait=True)
+                    if cutlass.const_expr(self.mode == "rendezvous_read"):
+                        value = h.data[lane]
+                    elif cutlass.const_expr(self.mode == "rendezvous_write"):
+                        h.view(write=True)[lane] = value
+                if cutlass.const_expr(self.mode == "rendezvous_read_after_turn"):
+                    value = h.data[lane]
             else:
                 with turn.turn(), mail.produce() as h:
                     h.data[lane] = value
@@ -187,10 +198,20 @@ def test_round_robin_and_named_describe():
         ("id_collision", r"named_barrier\(8\) at .* uses a barrier ID owned by channel mail"),
         ("short_ring", r"3 round-robin consumers need a multiple of 3 stages, got 2"),
         ("wait_mbarrier", r"commit\(wait=True\) on rr\[i\] acquire: only a named-barrier"),
+        ("rendezvous_write", r"mail\[i\] acquire opened at .* is used \(view\(\)\) at .* after its handle closed"),
+        (
+            "rendezvous_read_after_turn",
+            r"mail\[i\] acquire opened at .* is used \(data\) at .* after its handle closed",
+        ),
     ],
 )
 def test_named_channel_errors(mode, message):
     _raises_protocol(message, lambda: compile_toy(RoundRobinToy(mode)))
+
+
+def test_named_rendezvous_read_compiles():
+    """After commit(wait=True) the stage stays readable inside the turn (channels.md's shared max)."""
+    compile_toy(RoundRobinToy("rendezvous_read"))
 
 
 def _consumer_pair(width2=1):

@@ -251,7 +251,10 @@ class Misuse(Toy):
         ("named_peek", r"named\.peek\(\) at .*cannot be probed or previewed"),
         ("preview_write", r"view\(\.\.\., write=True\) on ch\[i\] peek .*read-only borrow"),
         ("preview_release", r"release\(\) on ch\[i\] peek .*read-only borrow"),
-        ("preview_stale", r"after its epoch was handed back \(release at .*\): a stale preview"),
+        (
+            "preview_stale",
+            r"ch\[i\] peek taken at .* after its handle closed \(release at .*Use a preview only before",
+        ),
         ("preview_region", r"ch\[i\] peek taken at .* in a different dynamic region"),
         ("preview_unconsumed", r"previews no later wait consumes: ch\[i\] peek at"),
         ("preview_state", r"ch\[i\] peek taken at .*: end\.state was read or assigned before"),

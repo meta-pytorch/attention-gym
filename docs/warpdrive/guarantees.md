@@ -37,8 +37,20 @@ What the layer supplies, checks and leaves to you:
     across regions. No handle, span or preview may remain live at role exit. Tokens are bound
     to their end, slot, epoch and region; loop carries are checked at entry and back-edge.
     `token=` accepts only a `Token`, not a Boolean.
-    These checks do not prove runtime preview matching or catch every access before a span's
-    wait or after a handle closes. Stop using storage when you hand it back.
+    `h.data`, `h.view(...)` or `h.access(...)` on a closed handle raises, naming where it was
+    opened, used and closed, even before the raw signal of a `signal=False` close and after
+    `retire()`, whose stage no peer receives; a preview
+    raises once the handle owning its epoch closes. A span's `commit(i)`/`release(i)` signals
+    only in the loop's last trip: a use traced after it directly in the loop body (or after the
+    loop) raises, since that trip runs it after the signal, but a use nested in a branch or
+    inner loop of the body may run only on earlier trips (never, in a one-trip loop) and is
+    not checked. After a named channel's `commit(wait=True)` the stage stays readable: its next
+    fill waits for this producer's next acquire or, when producers take the stage in turn, for
+    the next turn, so a read after the turn raises. A write annotation still raises; `h.data`
+    is accepted, and consumers are assumed to only read the stage.
+    These checks do not prove runtime preview matching, catch accesses before a span's wait,
+    or track tensors and pointers taken before the close. Stop using a stage once its handle
+    closes (`commit`, `release` or `retire`).
 
 3. <a id="participation"></a>**Participation and reuse.** Managed channels track stages and
     phases, derive arrival counts, and publish/reuse stages through the declared mechanisms.
