@@ -95,11 +95,14 @@ output store finishes. It matters where the epilogue is long relative to the mai
 (short-K pairs); the second accumulator stage matters more, most where the epilogue is as
 long as the mainloop.
 
-Work-ring scope is a tile-boundary cost too: cluster-scope thread arrivals emit a
-`MEMBAR.ALL.GPU` per receiving thread. Work payloads become ready from completed bytes and
-their releases publish nothing, so the layer derives `remote_scope="cta"` for them
-([scheduling](scheduling.md)); avoid forcing cluster scope on a ring whose release publishes
-no data.
+Work-ring scope is a tile-boundary cost too: ordering consumer reads before rank 0's next remote
+`st.async` refill requires `remote_scope="cluster"` (paired cluster-scope remote releases and
+cluster-scope acquire waits; PTX ISA 9.5 §9.7.15.16.19 Example 4). On SM103 both cluster-scope
+releases and cluster-scope waits emit `MEMBAR.ALL.GPU` in SASS; using `Warps` (one elected lane
+per warp, `@P0 MEMBAR.ALL.GPU`) and keeping local rank-0 arrivals CTA-scoped ([scheduling](scheduling.md))
+avoids per-thread release membars (measured GB300 `PersistentGemm(tile_n=256, ClusterLaunchControl)`:
+`CtaPair` short-K `2048x2048x1024` 60.9 → 66.2 µs / +8.7%, med-K `4096x4096x4096` 93.4 → 94.4 µs / +1.1%,
+`Cluster(2,2,pair=True)` short-K 83.7 → 100.6 µs / +20.2%).
 
 </details>
 

@@ -209,8 +209,9 @@ not when computation finishes. All ring consumers also receive a terminal marker
 not work.
 
 For cluster broadcasts, rank 0 uses `st.async` to fill every CTA's stage and complete its
-FULL barrier. Receivers release the stage with `remote_scope="cta"`: they publish no data.
-Cluster-scope releases would add a GPU-scope membar per item in every receiving thread.
+FULL barrier. Receivers release the stage via `Warps` (one elected lane per warp) with
+`remote_scope="cluster"` (local rank-0 arrivals remain CTA-scoped), paired with cluster-scope
+acquire waits so rank 0 cannot overwrite a peer CTA's slot before its reads complete.
 
 ### The grid and empty work
 

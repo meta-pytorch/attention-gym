@@ -189,26 +189,29 @@ Channels
              empty     rank 0 256 x2, rank 2 256 x2
              scope     cross-CTA, commit_mask rank 0 0b0011, rank 2 0b1100, remote_scope cta
   work_ring  Ring(2)  work.scheduler -> epilogue, load, mma, work.scheduler
-             signal    Tma(16 B) -> Threads
+             signal    Tma(16 B) -> Warps
              full      rank 0 1 x2, rank 1 1 x2, rank 2 1 x2, rank 3 1 x2, tx 16 B (leader-armed)
-             empty     rank 0 736 x2
-             scope     cross-CTA, remote_scope cta
+             empty     rank 0 23 x2
+             scope     cross-CTA, remote_scope cluster
              storage   buffer work_ring
   ...
 ```
 
 - `ab`: each leader arms 60 KiB for its pair; every CTA waits for two leaders' releases.
 - `acc`: ownership stays inside each pair—rank 0 commits to 0–1, rank 2 to 2–3.
-- `work_ring`: `736 = 4 * (128 + 32) + 2 * 32 + 32` arriving threads: epilogue/load in
+- `work_ring`: `23 = 4 * (4 + 1) + 2 * 1 + 1` elected warps: epilogue/load in
   all CTAs, MMA in two leaders, and one scheduler.
 
 ## Memory scope
 
-`remote_scope` controls what thread arrivals publish, not which CTA's memory a load reads.
-The default is `"cta"`. TMA/MMA handoffs use their own completion mechanisms, and a
-release that just returns a stage need not publish data. For ordinary SMEM or global writes
-that a peer will read, set `remote_scope="cluster"` and use the correct peer address.
-Cluster scope emits a GPU-scope membar per arriving thread.
+`remote_scope` controls the memory scope of cross-CTA remote arrivals and waits, not which CTA's
+memory a load reads. The default is `"cta"` (except multicast `Tma -> Threads/Warps` channels and
+the cluster `work_ring`, which default to `"cluster"`). TMA/UMMA handoffs use their own completion
+mechanisms. For ordinary SMEM or global accesses ordered across CTAs (including `st.async` or
+multicast TMA refills read by generic loads), use `remote_scope="cluster"`, which emits
+`.release.cluster` on remote arrivals (keeping local arrivals CTA-scoped) and `.acquire.cluster` on
+waits. Prefer `Warps` over `Threads` on cluster-scoped consumer rings so one elected lane per warp
+issues the remote arrival.
 
 Each CTA allocates its own copy of every `SmemPlan` buffer at matching offsets. A consumer's
 `h.data` and canonical `h.view()` select **its own copy**, even with cluster scope.
@@ -219,7 +222,8 @@ from both CTAs. [Proxy fences](channels.md#storage-and-fences) still apply.
 
 TMA channels check the CTAs reached by the copies. The broadcast scheduler instead
 writes each receiving CTA's work-ring buffer with `st.async`. The bytes complete its FULL
-barrier; the consumers' releases publish nothing and stay at CTA scope.
+barrier; the consumers' warp-elected releases and waits use `remote_scope="cluster"` so
+peer reads of the work-ring slot are ordered before rank 0's next `st.async` refill.
 
 See [alias checks](guarantees.md#aliases) before relying on cluster storage overlaps.
 

@@ -401,8 +401,13 @@ def _overrides(ch, cluster) -> list[_Override]:
         out.append(_Override(text, ours != theirs))
     if ch.wait != "suspend":
         out.append(_Override(f"wait {ch.wait}"))
-    if ch.remote_scope_overridden:
-        out.append(_Override(f"remote_scope cta -> {ch.remote_scope}", ch.remote_scope != "cta"))
+    if ch.remote_scope_overridden and not ch.internal:
+        out.append(
+            _Override(
+                f"remote_scope {ch.derived_remote_scope} -> {ch.remote_scope}",
+                ch.remote_scope != ch.derived_remote_scope,
+            )
+        )
     # Internal channels own their fences; the st.async work ring needs none.
     fences = (
         ("commit_fence", ch.derived_commit_fence, ch.commit_fence_overridden, ch.commit_fence),

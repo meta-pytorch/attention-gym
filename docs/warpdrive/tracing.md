@@ -60,10 +60,10 @@ Channels
              empty     leader 256 x2
              scope     pair-scoped, commit_mask 0b11, remote_scope cta
   work_ring  Ring(2)  work.scheduler -> epilogue, load, mma, work.scheduler
-             signal    Tma(16 B) -> Threads
+             signal    Tma(16 B) -> Warps
              full      leader 1 x2, peer 1 x2, tx 16 B (leader-armed)
-             empty     leader 384 x2
-             scope     pair-scoped, remote_scope cta
+             empty     leader 12 x2
+             scope     pair-scoped, remote_scope cluster
              storage   buffer work_ring
   work_clc   Slots(1) work.scheduler -> work.scheduler
              signal    Tma(16 B) -> Threads
