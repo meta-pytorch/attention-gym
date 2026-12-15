@@ -51,10 +51,7 @@ head dimensions divisible by 16 and at most 256, unit inner KV strides, and a wi
 Paged attention and indexer selection remain nondifferentiable.
 
 The FP16 invariant path keeps small attention weights through the value product instead of
-rounding the weights to FP16 first. On GB300, warm CUDA Graph medians before and after this
-precision fix (`c2b5138c` vs. `64b90a13`) were 16.55 → 22.20 µs for gather with 128 query
-tokens, 256 selected keys and head dimension 128. A paged batch of 16 at head dimension 256
-changed from 5.317 to 5.319 ms. These compare two opt-in implementations, not the default path.
+rounding the weights to FP16 first.
 
 All four options default to false. Reference implementations validate and ignore them. The
 fixed arithmetic and extra selection metadata need not match the default kernels' output bits
@@ -156,8 +153,8 @@ owns quantization: to represent an all-zero group, pass zero data with a positiv
 before normalization, must be finite. The operation does not check values on device.
 
 The only fused dense MXFP8 scorer is Warpdrive on the SM100 family, with `H` in `{32, 64}`
-and `D=128`. On GB300, CuTeDSL 4.8.1 supports the default `sm_103a` target for MXFP8,
-not `CUTE_DSL_ARCH=sm_103f`. Q/K have the same alignment requirements as the CuTe FP16/BF16 path;
+and `D=128`. On SM103, MXFP8 requires the default `sm_103a` target rather than
+`CUTE_DSL_ARCH=sm_103f`. Q/K have the same alignment requirements as the CuTe FP16/BF16 path;
 scale tensors may have arbitrary nonnegative strides. The MMA warp consumes both the TMA-loaded
 Q/K and the packed scale blocks; the existing radix Top-K reads the resulting FP32 scores.
 Deterministic mode changes selection, not scoring. Triton does not support MXFP8.
@@ -296,17 +293,6 @@ the SM100 family. It requires narrow scorer addressing, 16-byte-aligned payloads
 scale rows with a 4-byte-aligned base. There is no implicit BF16 conversion or Triton MXFP8
 scorer. Use `impl="reference"` for general scale layouts and head counts, or for unscaled
 E4M3FN with matching weights.
-
-**Scale-copy completion.** A CTA with no tiles issues no scale copies. For tile `i` (zero-based),
-warp 4's elected lane issues the K-scale copy and commits to accumulator FULL slot `i % 2` after
-issuing the MMAs. The epilogue waits on that slot at parity `(i // 2) % 2` before releasing it.
-This includes the last tile: an odd tail waits on slot 0. Only after the epilogue and MMA warp
-rendezvous can the allocator free TMEM.
-
-CuTeDSL can unroll the epilogue into fixed-slot waits that the PTX checker cannot match to the
-indexed commit. The two scale copies use `unchecked("copy-drain", reason=...)` for this handoff;
-recheck the issuing lane, slot and parity if the protocol changes. Other copies and the TMEM
-load/store drain and fence checks remain active.
 
 ::: attn_gym.sparse.indexer.paged_lightning_indexer
 
@@ -558,9 +544,7 @@ keeps its original order.
   sequence count, split count, sparse capacity, and block-table widths are runtime values.
   Tile width and warp count depend on the number of (row, KV head) pairs, head dimensions,
   and sparse budget. With fixed head dimensions and sparse budget, varying batch size uses
-  at most three producer tile configurations. In `attn_gym/sparse/paged_decode/impl/triton.py`,
-  `_tile_config` documents the measured tile heuristics and `_choose_splits` and the launcher
-  document split selection.
+  at most three producer tile configurations.
 
   Each split stores an unnormalized weighted-value sum, exponential sum, and maximum. The
   merge rescales these to a common maximum and normalizes once; a single split writes the
@@ -576,69 +560,17 @@ choices fixed, sparse capacities within the same tile and offset-width classes r
 kernel; the merge specializes on a power-of-two split bucket. Oversized positive block ids are
 masked out before block-to-entry multiplication can overflow.
 
-The B200 measurements reported in `fcd43a0a` used the earlier rectangular launch. For
-Qwen3.8-Flash-Next QSA (24/2 heads per rank at TP1, 6/1 at TP4, BF16, head dim 256,
-four-token index blocks, page 64, context 32,771), cold-cache batch-1 timings were:
-
-| Per-rank shape | Selected blocks | Fused | vLLM attention | Speedup |
-|---|---:|---:|---:|---:|
-| TP4, 6/1 heads | 512 | 6.83 us | 9.89 us | 1.45x |
-| TP1, 24/2 heads | 512 | 8.37 us | 10.53 us | 1.26x |
-| TP4, 6/1 heads | 2048 | 9.18 us | 18.08 us | 1.97x |
-| TP1, 24/2 heads | 2048 | 11.71 us | 23.63 us | 2.02x |
-
-That comparison used vLLM's native QSA kernel at commit `9f03b510c335` and excluded its
-index-expansion kernel. With 512-block budgets at batch 256, both reached roughly 5 TB/s and
-performed within 2% of each other, about 63% of advertised B200 bandwidth and 72% of a
-separately measured 6.95 TB/s streaming-read ceiling. Timings depend on the cache state and
-whether the context ends on a complete index block.
-
-The benchmark supports `--cold` to evict K/V from L2 before each call, then warm Q and routing
-metadata, and `--json <path>` to save results. Cold timings use GPU timestamps from the first
-attention kernel's start to the last kernel's end, including split/merge dependencies even when
-kernel lifetimes overlap. Warm timings use repeated calls within a CUDA graph. Both alternate
-implementations to reduce ordering bias.
-
-`SOL us` is a bandwidth-only speed-of-light estimate: logical K/V bytes per query and KV head,
-plus Q/O and selected block ids, divided by peak HBM bandwidth (8 TB/s by default on B200;
-override with `--peak-bandwidth-tbps`). It excludes launch latency, intermediate buffers,
-and repeated metadata traffic. `--measured-bandwidth-tbps` adds a ceiling based on a separately
-measured streaming read. Warm-cache results and reuse across multiple queries can exceed an
-HBM estimate, so use cold-cache results when assessing bandwidth utilization.
+To benchmark `paged_sparse_decode` on your hardware, run
+`benchmarks/sparse/paged_sparse_decode_benchmark.py`. Pass `--cold` to evict K/V from L2 before
+each call (measuring HBM bandwidth utilization), `--json <path>` to save results, and
+`--peak-bandwidth-tbps` / `--measured-bandwidth-tbps` to calibrate the `SOL us` bandwidth-only
+speed-of-light estimate:
 
 ```bash
 python benchmarks/sparse/paged_sparse_decode_benchmark.py \
   --heads 6 --kv-heads 1 --context 32771 --cold \
   --vllm-root /path/to/vllm --peak-bandwidth-tbps 8 \
-  --json agent_space/paged_decode_cold.json
-```
-
-To reproduce the **mixed prefill/decode layouts** measured in [#1032](https://github.com/meta-pytorch/attention-gym/pull/1032),
-run this from the repo root on each revision. The baseline is `861643b4`; its input factory supplies
-that batch's exact host maximum. The length vectors and padded row capacities below are fixed;
-only the live rows belong to requests. The timings exclude input generation and graph capture.
-
-```python
-from functools import partial
-
-import torch.nn.functional as F
-
-from attn_gym.sparse import paged_sparse_decode
-from attn_gym.testing.paged_decode import make_paged_sparse_decode_inputs
-from benchmarks.sparse.paged_sparse_decode_benchmark import replay_times
-
-cases = [
-    ([0, 1, 1, 64, 0, 1, 1, 1], [0, 257, 2048, 1024, 0, 127, 8192, 513], 96),
-    ([0, 1, 1, 1] * 15 + [1, 96, 0, 1], [0, 128, 2048, 4096] * 15 + [1024, 2048, 0, 257], 160),
-]
-for queries, keys, capacity in cases:
-    inputs = make_paged_sparse_decode_inputs(keys, queries, seed=15433)
-    pad = capacity - sum(queries)
-    inputs["query"] = F.pad(inputs["query"], (0, 0, 0, 0, 0, pad))
-    inputs["indices"] = F.pad(inputs["indices"], (0, 0, 0, pad), value=-1)
-    inputs["topk_length"] = F.pad(inputs["topk_length"], (0, pad))
-    (elapsed_us,) = replay_times([partial(paged_sparse_decode, **inputs)], replays=64, rounds=9)
-    print(f"{len(queries)} requests, {sum(queries)}/{capacity} live rows: {elapsed_us:.2f} us")
+  --json paged_decode_cold.json
 ```
 
 ::: attn_gym.sparse.paged_decode.paged_sparse_decode

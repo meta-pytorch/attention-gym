@@ -35,9 +35,8 @@ Switching from Triton to warpdrive changes more than speed:
 
 - **Numerics.** KDA uses 16-token chunks on warpdrive and 64-token chunks on Triton. GDN uses
   64-token chunks on both, but the kernels round differently. Do not expect bitwise equality
-  across backends. On captured BF16 KDA inputs, default warpdrive had lower output and gradient
-  errors against FP64 than Triton did; [Operand precision](#operand-precision) compares all
-  three BF16 choices. Pass `{"backend": "fused"}` to keep using Triton.
+  across backends. For BF16 KDA precision choices, see [Operand precision](#operand-precision).
+  Pass `{"backend": "fused"}` to keep using Triton.
 - **KDA gate range.** The recommended training floor for both FP16 and BF16 is about `-5.25` on
   warpdrive and `-5.914` on Triton. The default
   `bound_gate` floor of `-5` fits both ([KDA gate contract](#kimi-delta-attention)).
@@ -47,37 +46,10 @@ Switching from Triton to warpdrive changes more than speed:
   ([Batch invariance](#batch-invariance), [Determinism](determinism.md#warpdrive-chunk-kernels)).
   Triton needs no batch-invariance flag for document-aligned context parallelism
   ([Document-aligned fragments](#document-aligned-fragments-cp-invariant-bits)).
-- **Speed.** On GB300, the default was faster than Triton on every measured BF16 GDN and KDA
-  prefill and training shape below; small single-sequence calls gain least. For BF16 KDA operand
-  choices, see [Operand precision](#operand-precision). Across ten FP16 KDA shapes, the geometric
-  mean speedups over the faster of pinned and autotuned Triton were 2.6× forward and 1.5×
-  forward + backward. At 1 × 2048 tokens and eight heads, forward + backward was 2–4% slower.
-  These timings predate the FP16 backward scale-placement change, which made FP16 forward +
-  backward 1–6% slower on the three shapes in [Operand precision](#operand-precision). Other
-  shapes and GPU models can give different results.
-
-**Default versus Triton.** GB300, PR #907 on main 278c4f60, PyTorch `2.16.0.dev20261113+cu134`,
-CuTeDSL 4.8.1, BF16 Q/K/V, head width 128. Each cell is warm CUDA Graph replay in µs, Triton
-(`"fused"`, autotuned, the previous default) / default (`"auto"`, warpdrive here), with the
-ratio in parentheses; medians of five interleaved rounds.
-Prefill is a forward without gradients; training is a forward plus the gradients of every input.
-**States** passes an initial state and returns the final one. Reproduce with
-`python examples/linear/chunk_backend_benchmark.py --rounds 5 --replays 50`.
-
-| Op | B × T, H | States | Prefill (µs) | Training (µs) |
-| --- | --- | --- | ---: | ---: |
-| GDN | 1 × 8192, 16 | no | 283 / 126 (2.24×) | 1173 / 420 (2.79×) |
-| GDN | 1 × 8192, 16 | yes | 280 / 126 (2.22×) | 1173 / 425 (2.76×) |
-| GDN | 8 × 2048, 16 | no | 385 / 68 (5.68×) | 1620 / 374 (4.33×) |
-| GDN | 8 × 2048, 16 | yes | 390 / 76 (5.13×) | 1629 / 395 (4.12×) |
-| GDN | 1 × 2048, 8 | no | 72 / 55 (1.30×) | 262 / 164 (1.60×) |
-| GDN | 1 × 2048, 8 | yes | 72 / 61 (1.16×) | 260 / 174 (1.50×) |
-| KDA | 1 × 8192, 16 | no | 387 / 208 (1.86×) | 1681 / 783 (2.15×) |
-| KDA | 1 × 8192, 16 | yes | 389 / 210 (1.85×) | 1685 / 790 (2.13×) |
-| KDA | 8 × 2048, 16 | no | 636 / 146 (4.37×) | 2371 / 886 (2.67×) |
-| KDA | 8 × 2048, 16 | yes | 643 / 152 (4.24×) | 2384 / 898 (2.65×) |
-| KDA | 1 × 2048, 8 | no | 77 / 70 (1.10×) | 317 / 221 (1.44×) |
-| KDA | 1 × 2048, 8 | yes | 78 / 74 (1.06×) | 320 / 227 (1.41×) |
+- **Speed.** On supported SM100-family GPUs, warpdrive is generally faster than Triton for prefill
+  and training, with the smallest gains on small single-sequence workloads. For BF16 KDA
+  accuracy-versus-speed trade-offs, see [Operand precision](#operand-precision). Benchmark both
+  backends on your shapes with `python examples/linear/chunk_backend_benchmark.py`.
 
 External packages can also provide fused `chunk_kda` and `chunk_gdn` implementations for other
 PyTorch device types, with their own `kernel_options`. See
@@ -95,39 +67,19 @@ and the sequence's offset in the pack may change. This covers:
 - Staged handles: `run` and state summaries in both directions. In context parallelism this
   covers unchanged rank-local fragments, not a different split of a document across ranks.
 
-By default, warpdrive uses the packed shape and SM count to choose how to parallelize a scan.
-It may split a long sequence into pieces, compute each piece's state transition, then compose
-those transitions. When sequences times heads leave SMs idle, every sequence is cut into one
-wave of equal-span pieces. When two pieces fit but three do not, GDN's D=128 backward chains
-long pieces and its forward stays uncut. Like longer chains, this changes rounding and requires
-every transition actually composed to be representable: an overflowing transition can produce
-nonfinite gradients even when the uncut scan stays finite.
-
-KDA also chains larger packs (sequences times heads above half the SM count, with at least two
-SMs per head) whose mean length is at least 3072 tokens. Total tokens divided by `num_sm // heads`
-sets a target span; only sequences at least two targets long are cut, each into equal pieces,
-so a balanced pack keeps one piece per sequence. GDN leaves those packs uncut. KDA inference
-forwards may instead share a preparation pass across two value tiles, which can also change rounding
-([Operand precision](#operand-precision)). With `batch_invariant` the forward and backward each
-scan the sequence without pieces, KDA skips shared prep, and staged summaries stay uncut. The forward may still split the
+By default, warpdrive chooses its execution plan from the packed shape and SM count: it may
+split long sequences into parallel pieces whose state transitions are composed, or share a KDA
+inference preparation pass across two value tiles ([Operand precision](#operand-precision)). Both
+choices can change floating-point rounding, and piece chaining requires every composed transition
+to remain representable (an overflowing transition can produce nonfinite gradients even when an
+uncut scan stays finite). With `batch_invariant`, forward and backward each scan sequences without
+pieces, KDA skips shared prep, and staged summaries stay uncut. The forward may still split the
 value dimension: the two tiles update independent state rows, so their width does not change
 rounding. A staged backward inherits the forward's setting even if backward omits the flag or
-passes `False`. Passing `True` after an unpinned forward raises.
+passes `False`; passing `True` after an unpinned forward raises.
 
-The flag uses existing kernels. It leaves the default plan unchanged when neither direction
-uses a piece chain, KDA does not share prep, and staged summaries do not split. Packs with a few
-long sequences can be slower because they lose parallelism across pieces. The table
-shows that trade-off in warm CUDA Graph replay on GB300 (BF16, median of three interleaved
-rounds). The KDA measurements predate the matched TF32 backward kernels.
-
-| Shape | Forward off → on (µs) | Forward + backward off → on (µs) |
-| --- | ---: | ---: |
-| KDA 1 x 32768, 4 heads | 332 → 1938 (5.8x) | 1187 → 9759 (8.2x) |
-| KDA 1 x 32768, 16 heads | 592 → 1943 (3.3x) | 2274 → 9800 (4.3x) |
-| KDA 64 x 512, 16 heads | 246 → 246 (1.0x) | 1278 → 1278 (1.0x) |
-| GDN 1 x 32768, 4 heads | 152 → 707 (4.6x) | 574 → 4059 (7.1x) |
-| GDN 1 x 32768, 16 heads | 270 → 712 (2.6x) | 1099 → 4080 (3.7x) |
-| GDN 64 x 512, 16 heads | 123 → 123 (1.0x) | 684 → 685 (1.0x) |
+Packs with many short sequences are largely unaffected because they already run uncut. Packs with
+a few long sequences run slower because they give up parallelism across pieces.
 
 Select `"warpdrive"` explicitly. A forward call cannot request `batch_invariant` with `"auto"`,
 `"fused"`, `split_forward` or `split_backward`. The split schedules use the shape of the pack.
@@ -241,33 +193,15 @@ exponents. The numerical contract requires finite prefix sums and enough FP32 pr
 these decay differences. Mixing extremely negative isolated gates with ordinary-sized gates can
 lose subsequent small increments; it is not an unrestricted "no lower bound" contract.
 
-For example, the following maximum output errors relative to an independent FP64 token recurrence
-were measured on GB300 (SM103), PyTorch `2.16.0.dev20261112+cu134`, and CuTeDSL 4.8.1, with BF16
-Q/K/V, FP32 gates, two heads, `K = V = 128`, packed lengths `[200, 65, 0, 127]`, and seed 21.
-One gate every 37 tokens has the listed value; other gates
-are in `[-1, 0]`. Error is `max(abs(output - reference)) / max(abs(reference))`:
+Avoid isolated gates of magnitude `1e5` or larger among ordinary-sized gates (spikes around
+`-1e4` remain well behaved, while `-1e6` and below degrade rapidly). Uniformly large negative
+gates down to around `-1e30` do not suffer the same cancellation, though values near `-1e38`
+can overflow the FP32 chunk prefix and produce NaNs. Neither backend clamps gates or validates
+their values.
 
-| Isolated gate | Triton fused error | warpdrive error |
-| --- | --- | --- |
-| `-1e4` | 0.6% | 0.6% |
-| `-1e5` | 1.5% | 1.6% |
-| `-1e6` | 7.2% | 13.5% |
-| `-1e7` | 159% | 373% |
-
-Avoid isolated gates of magnitude `1e5` or larger among ordinary-sized gates. Spikes down to `-1e4`
-and uniform gates down to `-1e30` were accurate in this workload; uniform huge gates do not lose
-small increments in the same way. Uniform gates near `-1e38` can overflow the FP32 chunk prefix
-and produce NaNs. These are empirical examples, not a universal safe lower bound: the distribution
-within each chunk matters. Neither backend clamps gates or validates their values. The supported
-isolated and uniform cases are covered by `test/linear/test_gdn_gate_range.py`.
-
-At uniform gates of `-20` (the tested case), so little state carries between tokens that the
-FP16/BF16 warpdrive backward does not keep `dgate` relatively accurate. Its absolute error stays
-within one Q/K/V dtype epsilon times the largest absolute FP64 value among `dq`, `dk`, `dv` and
-`dbeta`, and the other gradients keep their usual accuracy
-(`test_gdn_wd_backward_uniform_negative_twenty_matches_reference` in
-`test/gdn/wd/test_gdn_wd_backward.py`). This is a measured case, not a bound for other gate
-distributions.
+Under strongly negative uniform gates (for example, around `-20`), so little state carries
+between tokens that `dgate` loses relative accuracy in FP16/BF16 warpdrive backward, while its
+absolute error stays small compared to the other gradients (which retain their usual accuracy).
 
 The fused recurrent implementation requires CUDA with Triton, Q/K/V in FP16, BF16, or FP32, and
 `K <= 256`. Packed offsets must begin at zero, be nondecreasing, and end within the physical token
@@ -385,8 +319,7 @@ KDA-specific spelling of `kind="bounded"` for per-channel gates with `lower_boun
 Both producers default to `fastmath=True`; see [Fast math and precision](#fast-math-and-precision).
 
 `impl="fused"` uses portable Triton kernels for both kinds and both gate shapes on every CUDA
-architecture. On GB300 they took 1.1-1.2x the forward time and 1.1-1.25x the backward time of
-the removed per-channel `D=128` CuTeDSL gate kernels (BF16, 16-134M elements). The backward
+architecture. The backward
 reduces the `A_log` and `dt_bias` gradients in FP32 from per-block partials, so they are
 deterministic. The Triton bounded backward evaluates `sigmoid'(x)` as `e / (1 + e)^2` with
 `e = exp(-|x|)`, so saturated logits keep gradients that `s * (1 - s)` would cancel to zero. The
@@ -637,46 +570,20 @@ loss scaling), or concentrating the decay on one token all reduce the margin. Fo
 uniform `-5.25`, `2^-g` reaches about `2^114` after 15 tokens. With a unit key and a score
 gradient of `2^15`, their product already exceeds the FP32 range.
 
-FP16 cannot hold the inverse decay after all 16 gates at `-5.25` (about `2^121`). Warpdrive
-FP16 therefore uses TF32 decay operands and forms the state-gradient products from the unscaled
-cotangent and
-`K_restore`, whose factors stay at or below one; it shares the gate range of the BF16 contract
-above. In a benchmark predating the matched FP16 backward (normalized inputs, one 512-token
-sequence, two heads, plus ragged sequences), FP16 relative RMS errors from a uniform
-`-0.1` to `-5.25` and for Kimi-style gates were 0.05% on the output, 0.03-0.06% on dq, dk, dv and
-dbeta and 0.05-0.14% on dgate, against 0.08%, 0.03-0.09% and 0.11-0.20% for fused FP16; the
-forward is non-finite past the same `-126 * ln(2)` bound. The matched backward changed FP16
-gradient errors on captured training inputs by under 1%. Finite does not mean accurate near the
-bound, in either dtype: a decayed operand too small for its TF32 or BF16 operand rounds to zero
-before the inverse decay cancels it. With sixteen `-5.45` gates, `k = e0` and a query component
-of `2^-13` on that channel (`scale=1`, only the last token writing a unit value), the output was 0
-instead of `2^-13`, with or without `fastmath`. The products with the recurrent state also still
-read FP16 `Q_decay` and `K_decay`, which flush below the FP16 range: with five `-3.5` gates, an
-entry-state value of 4096, a unit query selecting it and `beta = 0`, warpdrive and fused FP16
-both returned 0 where the exact output is the FP16-normal `1.03e-4` (BF16: `1.03e-4`). The FP16
-backward also stages the FP32 state cotangent `dS` itself as an FP16 operand. Each element must
-round within 65504 (an exit cotangent of 65520 made dk, dv, dgate and dbeta non-finite where 65504
-was accurate), but that per-element limit is not a safe loss-scaling bound: products built from
-`dS` are also cast to FP16 before later factors shrink them. `dU = dS K_restore` is cast before
-`beta` scales it, so one token with zero gate, a normalized key of 64 components `1/8`, `beta =
-1/8` and a `dS` row of 8192 on those components gave dv = inf where the exact value is 8192.
-As in BF16, the query term of the entry-state gradient reads the forward's unscaled `Q_decay`
-and `scale * dO` cast to FP16. With the default `scale = 1 / sqrt(K)` or any `scale <= 1` that
-cast cannot exceed `|dO|`; with `scale > 1`, each element of `scale * dO` must round within
-65504: `q = e0 / 2`, `scale = 2` and `dO = 32768 e0` make the entry-state gradient non-finite
-where the exact value is 32768.
-`K_restore = k 2^(g_last - g)` falls below the smallest FP16 subnormal, `2^-24`, once
-`g_last - g < -24 - log2|k|`, and then rounds up to `2^-24` or down to zero even when its product
-with `dS` is FP16-normal, so the gradients lose or misstate that term: a key `2^-11 e0` followed
-by fourteen `-ln 2` gates on its channel gave dv = 0 instead of `2^-13` (thirteen gates:
-accurate). This rounding is shared with the forward, whose state update reads the same FP16
-`K_restore`: with a value of 4096 at that first token, the FP16 final state was 0 instead of
-`2^-13`. Widening `dS` alone therefore cannot recover the term; a TF32 or power-of-two-scaled
-fix has to keep the key's range before that cast, in the forward and the backward, and the full
-backward kernel has no tensor or shared memory left for it without a redesign. These limits are not checked at runtime. The training
-example uses the Kimi-style FP32 transform
-`lower_bound * sigmoid(exp(A_log) * (raw_gate.float() + dt_bias))`, but that model policy is not
-part of the public KDA API.
+FP16 cannot hold the inverse decay across 16 steep gates, so warpdrive FP16 uses TF32 decay
+operands and shares the BF16 gate range above. However, recurrent-state interactions and backward
+state-cotangent intermediates are still staged in FP16:
+
+- Keep keys L2-normalized and keep states, state cotangents, and intermediate products
+  (state-cotangent-by-decayed-key products before `beta` scaling, and `scale * d_output` when
+  `scale > 1`) well within the FP16 finite range (`<= 65504`).
+- Steep decays can flush FP16-staged decayed queries and keys below the smallest FP16 subnormal
+  (`2^-24`) to zero even when the exact product with the state or cotangent would be normal.
+
+These range limits are not checked at runtime; prefer BF16 if state magnitudes, loss scaling, or
+decays can push intermediates outside FP16 range. The training example uses the Kimi-style FP32
+transform `lower_bound * sigmoid(exp(A_log) * (raw_gate.float() + dt_bias))`, which is model
+policy rather than part of the public KDA API.
 
 Both cores select their implementation with `impl`: `"fused"` runs the optimized kernels
 and enforces their constraints (the chunked core requires `head_dim=128` and Ampere or newer,
@@ -685,8 +592,8 @@ preserves homogeneous FP16/BF16 Q/K/V, normalizes FP32 or mixed inputs to BF16, 
 inference-only), while `"reference"`
 runs the eager FP32 oracle behind the identical packed contract on any hardware and head
 dimension, and stays differentiable. There is no automatic fallback between implementations, and
-the chunk-versus-recurrent switch is caller policy (on B200 the scan wins below roughly 32 tokens
-per sequence).
+the chunk-versus-recurrent switch is caller policy (the recurrent scan typically wins for short
+sequences of a few dozen tokens or fewer).
 
 `recurrent_kda_decode` is the serving-specific one-token path. It consumes
 channel-major post-convolution QKV (`[Q for all heads | K for all heads | V for all
@@ -736,14 +643,11 @@ are equal and both calls run the same plan:
   full-stream call can reduce in a different order. Bitwise agreement needs
   `kernel_options={"autotune": False}`, or the same tuning winners, on both calls.
 - **Plans:** apart from those configurations the fused backend has a single plan. warpdrive's plan
-  depends on how many sequences are packed and how long they are: with few sequences times heads per
-  GPU it splits the value dimension, and a long full-stream `chunk_kda`, or a pack of many
-  sequences with a mean length of at least 3072 tokens, can pick a piece-chain plan
+  depends on the packed shape and SM count: it may share KDA prep or pick a piece-chain plan
   ([Batch invariance](#batch-invariance)), while paged replay always runs the unchained plan.
   Either choice rounds differently, so a replay step can differ at rounding level from a
-  `chunk_kda` call that packs a different number of sequences, or from one over a stream long
-  enough to chain, even with the same request and head count
-  ([Determinism](determinism.md#warpdrive-chunk-kernels)).
+  `chunk_kda` call with a different batch composition or sequence length unless both calls set
+  `batch_invariant=True` ([Determinism](determinism.md#warpdrive-chunk-kernels)).
 
 To select warpdrive explicitly, pass `kernel_options={"backend": "warpdrive"}` to `chunk_kda`
 ([Chunk backend selection](#chunk-backend-selection)). As on Triton, homogeneous FP16 or BF16
@@ -765,10 +669,10 @@ only where its cumulative decay has crossed the kernel's threshold, and each cut
 entry state from zero over a short warmup window. Gates that never forget produce no cuts and
 reproduce the unsplit result exactly; when cuts are accepted the result stays within the
 low-precision error budget while exposing several times the parallel work. The threshold is a
-margin of bits past the output dtype's half-ulp, not an underflow; see the module docstring and
-`DEFAULT_LOG2_THRESHOLD` in `attn_gym/linear/_delta_rule/warpdrive/work_tables.py`. `split_forward`
-affects only the forward recurrence: unless `split_backward` is also enabled, backward computes the
-exact unsplit recurrence's gradient rather than the derivative of the split forward. The
+margin of bits past the output dtype's half-ulp, not an underflow.
+`split_forward` affects only the forward recurrence: unless `split_backward` is also enabled,
+backward computes the exact unsplit recurrence's gradient rather than the derivative of the split
+forward. The
 implementation chooses the split count from the input geometry; no public split-size knob is
 exposed. Split schedules currently require a no-state call, so context parallelism never uses them.
 Warpdrive `paged_chunk_kda` updates the selected cache slots directly. It does not support
@@ -777,9 +681,9 @@ forgetting-horizon splits.
 `kernel_options={"schedule": "persistent"}` is for CUDA graphs whose replays can carry far fewer
 tokens than the capacity they were captured for. The default static grid launches one CTA per
 capacity chunk, so a replay at 1/16 of capacity still pays for the empty CTAs; the persistent grid
-strides over only the active work. Below roughly a quarter of capacity active, persistent wins
-(measured 0.1-0.7x the static time on GB200); at full capacity it loses (1.1-2.4x). Outputs are
-bitwise identical. For packed inputs it requires the TMA output path (Hopper or newer). The
+strides over only the active work. Persistent scheduling wins when only a small fraction of
+capacity is active (roughly below a quarter) and is slower at full capacity. Outputs are bitwise
+identical. For packed inputs it requires the TMA output path (Hopper or newer). The
 warpdrive backend accepts every `schedule` value and ignores it: its persistent grids follow the SM
 count and always stride over the active work only, so it needs no option for over-captured graphs.
 
@@ -796,60 +700,36 @@ T = TF32, F = FP16. **Match** asks whether backward reconstructs the forward's r
 not whether gradients are exact in real arithmetic. **Causal** means
 that at fixed shape and plan, later tokens cannot change earlier output bits through rounding.
 This assumes finite intermediates; even a masked product of zero and NaN can produce NaN.
-**FP64 error vs fused** ranks each choice against Triton by its error from the FP64 recurrence,
-for the output and all five input gradients on the BF16 capture below. **Speed** ranks forward +
-backward on the three BF16 shapes. Dashes mean native FP16 is outside this BF16 comparison.
+**Accuracy vs Triton** and **Speed** summarize the relative BF16 training trade-offs against an
+FP64 reference (native FP16 is outside the BF16 comparison).
 
-| Choice | Operands | Match | Causal | FP64 error vs fused | Speed | Use when |
+| Choice | Operands | Match | Causal | Accuracy vs Triton | Speed | Use when |
 | --- | --- | --- | --- | --- | --- | --- |
-| `"bf16"` | B/B/B | Yes¹ | Yes | Higher | Fastest | Minimize BF16 training time |
-| `"tf32+bf16"` (BF16 default) | T/B/B | Yes¹ | Yes | Lower | Second | Balance accuracy and speed |
-| `"tf32"` | T/T/B | Yes¹ | Yes | Lowest | Third | Minimize numerical error |
+| `"bf16"` | B/B/B | Yes¹ | Yes | Lower | Fastest | Minimize BF16 training time |
+| `"tf32+bf16"` (BF16 default) | T/B/B | Yes¹ | Yes | Higher | Second | Balance accuracy and speed |
+| `"tf32"` | T/T/B | Yes¹ | Yes | Highest | Third | Minimize numerical error |
 | FP16 inputs (fixed, no option) | T/F/F | Yes¹ | Yes | — | — | Native FP16 |
 | Triton fused | Separate kernels | No² | Yes | Baseline | Fourth | Use the portable backend |
 
 ¹ On the per-tile path all four warpdrive choices reconstruct the forward's rounded operands,
-native FP16 included, although its error and speed fall outside the BF16 comparison.
-Backward keeps the output scale outside the rounded query and score tiles and multiplies the
-unscaled state cotangent by the same rounded `K_restore` used in the forward state update.
-The shared-prep forward is an exception for every choice: it folds the inverse and beta into
-records for both the output and state updates. Backward recomputes the per-tile formula and can
-round differently. `kernel_options["exact_recompute"]` chooses between them. Omitted, it is
-inferred from grad mode: a forward that autograd records (`torch.compile` decides while
-tracing) runs per-tile, while `torch.no_grad`, `torch.inference_mode` and inputs without
-`requires_grad` keep the shared prep. Per-tile costs the small packs that would share the prep
-1.1-1.9x forward time and up to 1.3x forward + backward. `True` runs per-tile even without
-autograd; `False` keeps the shared prep under autograd, trading exact gradients for speed.
-`chunk_kda_prepare` infers the option at `prepare`. A caller that differentiates `run` inside
-its own autograd function, where grad mode is off, passes `True` to keep its staged forward
-off the shared prep; `context_parallel_kda` does.
-Forward and backward may also choose their piece-chain plans independently. When an uncut
-forward meets a chain backward, the forward stores its FP32 state at each backward piece start
-(one `[H, V, K]` state per piece, 64 KiB per head: 8 MiB at 1 x 2048 tokens and eight heads)
-and the backward recomputes every piece from it. `chunk_kda` stores them only when autograd
-records the call, so `True` under `no_grad` changes the forward's math but not its memory.
-Composing the pieces' entry states from FP32 summaries instead rounded them apart from the
-forward's sequential updates, by up to about 4e-3 relative in the last chunk's BF16 gradients
-under weak gates. The backward then needs only the
-pieces' transitions for its reverse state chain. On a GB300 (CUDA graphs, BF16 and FP16, 1-4
-sequences of 512-4096 tokens) the backward ran 6-43 µs faster and the forward 2-11 µs slower,
-so forward + backward took 0-9% less time; peak memory fell by the 4-9 MiB of summary states the
-backward no longer builds. When both plans chain the same piece table, the forward instead keeps
-its state chain's piece entry states `X` and its summary's transitions `M`, two FP32
-`[H, V, K]` states per slot (18 MiB at 1 x 32768 tokens and 16 heads on a GB300), and the
-backward runs neither the summary nor its forward state chain; `chunk_gdn` does the same. The
-gradients then follow the forward's states even where the backward's paired launch would walk
-on tensor cores and the forward walked on FMA (few sequence-heads). The length-aware chain
-(`N·H > num_sm / 2`) pairs the same way over its `N + num_sm // H` slots (34 MiB at 8
-sequences and 16 heads on a GB200). Under `torch.compile` the buffer is sized from the
-symbolic token and sequence counts without reading the plans, so the graph does not guard on
-the token count; it can exceed what the plans use. With `S = num_sm // (N·H)` it holds
-`N·min(16, S)` states when `S >= 2` and twice that when `S >= 3` (18 MiB at 1 x 8192 tokens
-and 16 heads on a GB300). Below `S = 2`, KDA allocates the length-aware chain's
-`2·(N + num_sm // H)` states for packs whose mean length reaches 3072 tokens and two sentinel
-states (2 MiB at 16 heads) for shorter ones, because PyTorch guards on whether a buffer is
-empty. Buffers that are empty anyway (GDN below `S = 2`, KDA with `H > num_sm / 2`) compile a
-second graph.
+including native FP16. The shared-prep forward is an exception: it folds the inverse and beta
+into shared records, while backward recomputes the per-tile formula and can round differently.
+`kernel_options["exact_recompute"]` controls this choice:
+
+- **Omitted (default):** inferred from grad mode (`True` when autograd records the call,
+  `False` under `torch.no_grad`, `torch.inference_mode`, or when no input requires grad).
+- **`True`:** forces the per-tile path even without autograd, trading speed on small packs for
+  matching forward/backward numerics.
+- **`False`:** allows shared prep even under autograd, trading exact backward operand matching
+  for faster small-pack execution.
+
+`chunk_kda_prepare` infers `exact_recompute` at `prepare`. Callers that differentiate `run`
+inside a custom autograd function (where grad mode is off) should pass
+`kernel_options={"exact_recompute": True}`; `context_parallel_kda` does so automatically. When
+autograd records an `exact_recompute` call whose backward uses a piece-chain plan (and for
+`chunk_gdn`), forward saves intermediate FP32 piece states on the tape so backward recomputes from
+the exact states forward produced (under `torch.compile`, that buffer is conservatively sized from
+symbolic shapes to avoid token-count guards).
 
 ² Triton uses 64-token chunks and its own factorization. It builds diagonal inverse blocks in
 FP32 and stores the assembled inverse and attention scores in the Q/K/V kernel dtype. Its
@@ -865,25 +745,6 @@ precision to its backward preparation.
 A precision choice incompatible with the kernel dtype raises
 `ValueError` before dispatch. Triton and `impl="reference"` validate but ignore the option.
 For bitwise comparisons across calls, see [Determinism](determinism.md#warpdrive-chunk-kernels).
-
-**Measurements.** GB300, November 2026, PyTorch `2.16.0.dev20261113+cu134`, CuTeDSL 4.8.1,
-BF16 Q/K/V, head width 128. Errors are relative RMS (error norm / reference norm) against an
-FP64 recurrence, in units of 1e-3. The inputs are 4096 tokens × 8 heads from step 600 of
-`examples/linear/delta_rule_training.py`. Lower is better; rounding the FP64 output to BF16
-alone gives about 1.66 in these units on the full capture.
-
-Each latency cell gives **forward / forward + backward**, in µs of warm CUDA Graph replay
-(median of three interleaved rounds; normalized Q/K, gates sampled uniformly in [-5, 0],
-Triton autotuning enabled). The columns are A: 1 × 8192 tokens, 16 heads; B: 8 × 2048, 16 heads;
-C: 1 × 2048, 8 heads. The `"bf16"` row was timed separately on the same GPU model. The FP16-input
-path is not part of this BF16 comparison.
-
-| Choice | Output | dq | dk | dv | dgate | dbeta | A (µs) | B (µs) | C (µs) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `"bf16"` | 3.78 | 3.27 | 3.38 | 3.24 | 4.81 | 2.87 | 193/716 | 121/769 | 68/212 |
-| `"tf32+bf16"` | 3.45 | 2.90 | 2.99 | 2.92 | 2.72 | 2.46 | 209/774 | 146/868 | 70/220 |
-| `"tf32"` | 1.82 | 1.83 | 1.94 | 1.78 | 1.62 | 0.73 | 230/860 | 164/980 | 72/229 |
-| Triton fused | 3.60 | 2.98 | 3.03 | 2.99 | 2.87 | 2.51 | 388/1659 | 637/2355 | 77/315 |
 
 ### Fast math and precision
 
@@ -909,11 +770,11 @@ warpdrive's forward and backward (`chunk_kda`, and the staged handles' `run` whe
 unsplit CP summaries give bitwise-identical results in both modes while every in-chunk decay stays
 at or above `2^-126`, as the [KDA gate contract](#kimi-delta-attention) implies. Split CP
 summaries, and the staged passes over their pieces, do not: they compose their pieces in 3xTF32
-with `True` and on the FP32 FMA walk with `False`, which round differently (by up to about `6e-7`
-of the largest map entry in our tests) even when no decay flushes. Below `2^-126`, `False` keeps
+with `True` and in FP32 with `False`, which round differently at FP32 precision even when no
+decay flushes. Below `2^-126`, `False` keeps
 the gate exponentials and their reciprocals from flushing, so a decayed state or summary entry
-stays an FP32 subnormal instead of zero. The exception is the 16-row tensor-core walk of the piece
-chain (used when sequences x heads x 16 exceeds the SM count): its TF32 operands flush subnormal
+stays an FP32 subnormal instead of zero. The exception is the tensor-core walk of the piece
+chain (used on larger packs): its TF32 operands flush subnormal
 carried states to zero. The reciprocal of the in-chunk decay stays finite while every
 aligned 16-token per-channel sum exceeds about `-128 * ln(2)` (a uniform gate of at least `-5.54`)
 instead of `-126 * ln(2)`. Results stay finite there only while each key entry times that
@@ -962,7 +823,7 @@ options to an op.
 ### Terminology and index spaces
 
 Anything a plan is built from is **global**; anything that touches a tensor on a rank is
-**local**. `attn_gym.linear.context_parallel` carries the canonical `NOTE [Terminology]`.
+**local**.
 
 | term | meaning | space |
 |---|---|---|
@@ -1018,13 +879,11 @@ dq, dk, dv, dgate, dbeta, _ = grads.run(d_final_state)
 ```
 
 Read `prepared.saved` after the `run` that the backward differentiates. Under
-`exact_recompute`, a warpdrive `run` that takes the public op's plan (uncut summaries, or split
-ones whose staged pieces cannot launch with 32-bit offsets) rebinds it to a tape that holds that
-run's piece entry states, which a chain backward reads (see the KDA `exact_recompute` note
-above). An earlier tape keeps an earlier run's states, and `chunk_kda_prepare_backward` rejects a
-tape read before any `run`. The warpdrive KDA tape stores raw gates and sequence boundaries,
-not cumulative gates or Triton chunk offsets. To keep it across an autograd boundary, save
-its type along with its tensors rather than unpacking a fixed field list.
+`exact_recompute`, a warpdrive `run` may rebind `prepared.saved` to a tape holding that run's
+entry states for backward (see [Operand precision](#operand-precision)). An earlier tape keeps an
+earlier run's states, and `chunk_kda_prepare_backward` rejects a tape read before any `run` when
+piece entry states are required. To keep `prepared.saved` across an autograd boundary, save its
+type along with its tensors rather than unpacking a fixed field list.
 
 Each `bounds` row names one local `cu_seqlens` segment (or a whole-chunk run inside one), and
 one call returns every row's map; the context-parallel routing supplies the rows. Both backends
@@ -1104,8 +963,7 @@ not accept `initial_state` or `output_final_state=False`. Every index it uses co
 routing tensors, so a CUDA Graph captured around it replays for any document layout and fragment
 table within the routing caps: capture with `plan.routing(device, slots=S, max_subsequences=N)`
 (at most `S` fragments per rank, `N` segments per span, the same span length), then copy each new
-layout's routing tensors into the captured ones (`test/test_context_parallel_distributed.py`
-checks small and highly fragmented layout changes). Eager callers pass no caps.
+layout's routing tensors into the captured ones. Eager callers pass no caps.
 
 The host plan is not rerun by graph replay. Before each replay, build the new plan outside
 capture, arrange the new inputs in its span order, and copy its routing values into the existing
@@ -1114,9 +972,9 @@ The process group, per-rank span length, routing caps, and convolution history w
 
 The recipe returns `N` exit-state rows; only those where `routing.terminal` is set are true final
 states. Boolean indexing produces a variable-size result and synchronizes, so keep all `N` rows
-inside capture and use a fixed-shape device mask or a per-row cotangent buffer. The replay test
-updates that cotangent buffer before each replay, setting nonterminal rows to zero. Host-side
-`plan.terminal` indices are useful outside capture, or when terminal rows never change; capturing
+inside capture and use a fixed-shape device mask or a per-row cotangent buffer. Update that
+cotangent buffer before each replay, setting nonterminal rows to zero. Host-side `plan.terminal`
+indices are useful outside capture, or when terminal rows never change; capturing
 an index selection from them does **not** make it follow later layouts. Update routing only
 between complete forward/backward steps, not while backward still needs the previous layout.
 
@@ -1133,23 +991,12 @@ to ranks, longest first onto the least-loaded rank, so ranks stay within one doc
 each other. What it cannot do is split a document that does not fit on one rank; that is what
 the summaries above are for.
 
-This guarantee applies to Triton. Pass `kernel_options={"backend": "fused"}` to select it.
-Warpdrive's default plan depends on packed shape and SM count, so changing which documents
-share a rank can change a document's results. For example, KDA's forward takes the d_v-split prep
-path while `num_seqs * heads` stays below about half the SM count, and a long document can leave
-the forward piece chain for it when packed with a single other one. Above half the SM count (with at least two
-SMs per head), a KDA pack whose mean length reaches 3072 tokens takes the length-aware chain,
-whose target span is the pack's total length divided by `num_sm // heads`, so the pack's total
-and mean lengths also decide a document's bits. On a 152-SM GB300 with two heads, packing a document with 40 others
-instead of at most one moved about 62% of its output elements by one bf16 ulp (relative L2
-4.5e-3, within the 1% that the plan tests allow). In those public calls without states, its
-gradients stayed bitwise equal, including through the backward piece chain; that observation
-does not cover the stateful staged gradients of a full context parallel step. The public
-warpdrive `chunk_gdn` forward stayed bitwise across the d_v split and the forward piece chain.
-Its backward piece chain did not: taken for a few long documents, it changed dk, dv, dgate and
-dbeta at rounding level (relative L2 at most 2.3e-4), while dq stayed bitwise. GDN's warpdrive
-recipe runs these kernels, so the same holds for it; `test/test_context_parallel_distributed.py`
-checks the document-aligned bits for short documents, which take no chain.
+This guarantee applies to Triton (`kernel_options={"backend": "fused"}`). Warpdrive's default
+plan depends on the packed shape and SM count, so changing which documents share a rank can change
+rounding in forward outputs or backward gradients. To get bitwise CP invariance for unchanged
+rank-local fragments on warpdrive, pass
+`kernel_options={"backend": "warpdrive", "batch_invariant": True}`
+([Batch invariance](#batch-invariance)).
 
 ### warpdrive local execution
 
@@ -1160,80 +1007,30 @@ kernels, for KDA (`chunk_kda_prepare`, `context_parallel_kda`) and GDN (`chunk_g
 range as an affine map of its entry state, exchange and compose the maps, then run the local pass
 from the composed state.
 
-*Forward.* `prepare` stores only the inputs; warpdrive keeps its WY factors on chip and never
-writes them out. `state_summaries` produces each range's `[B; A]` map (`S_exit = S_entry @ A + B`)
-with a native summary kernel (`kda_summary`, or `gdn_summary` after one `gdn_tinv` pass for the
-chunk inverses) that carries two chains over the range: one from a zero entry state, whose final
-state is `B`, and one from the identity with the value term disabled, whose final state is `A`.
-Which ranges are summarized and how their rows are ordered is decided on the device, so the call
-is CUDA Graph replayable and an empty range yields the identity map. Every range must be a
-subsequence (one rank's piece of a document, one segment of the local `cu_seqlens`), which is
-all the CP recipes ever request; a nonempty range that is not one is filled with NaN. `run` is
-warpdrive's forward from the composed entry state.
+*Forward and backward.* `prepare` keeps WY factors on chip rather than materializing Triton
+factors. `state_summaries` builds each subsequence's `[B; A]` map (`S_exit = S_entry @ A + B`)
+on the device so calls remain CUDA Graph replayable, returning the identity for empty ranges.
+Every nonempty range must be a whole local `cu_seqlens` subsequence (otherwise it is filled with
+NaN). `state_grad_summaries` produces the reverse `[C; R]` map (`R = A^T`, and `C` is the
+entry-state cotangent under a zero exit cotangent), and `run` executes warpdrive's stateful
+forward or backward from the composed entry state or exit cotangent.
 
-*Backward.* In a CP step `run` is warpdrive's own stateful backward
-(`kda_chunk_warpdrive_packed_bwd_with_state`, `gdn_chunk_warpdrive_packed_bwd_with_state`): the state pass from the saved entry state writes
-checkpoints, then the backward consumes them together with the exit cotangent, returning the
-token gradients and the entry-state cotangent. `state_grad_summaries` produces each
-subsequence's `[C; R]` map: `C` is the entry-state cotangent of the range's outputs under a zero
-exit cotangent (`kda_bprop_summary`, `gdn_bprop_summary`), and `R` is the forward transition
-transposed. No fused factors are computed anywhere on the warpdrive path. The summary kernels scan
-a range's 16-token (KDA) or 64-token (GDN) chunks serially, one CTA per (range, head), so a few
-long subsequences on few heads would leave most SMs idle. When the span's shape does that
-(NOTE [Summary split cost] in `warpdrive/drivers/plan.py`), a device planner cuts each selected
-subsequence into pieces of one span length, the kernels summarize every (piece, head) in
-parallel, and the piece state chain composes each subsequence's pieces in order in 3xTF32, or in
-FP32 with `fastmath=False`, whose subnormal decays 3xTF32 would round. Both directions use the
-forward's piece length, and the reverse map is the exact adjoint of the composed forward map: `R`
-is its `A` transposed bit for bit, and `C` sums every piece's cotangent through the transposed
-transitions of the pieces before it, as the forward composed them (3xTF32 products added in piece
-order; NOTE [Reverse maps are the forward's adjoint] in `warpdrive/drivers/summary.py`), so the
-gradients are those of the function the forward ran. On a GB300 this takes the KDA forward summary
-of a single 8192-token subsequence at four heads from about 550 µs to about 85 µs (CUDA-graph
-time). The forward and reverse passes behind `state_grad_summaries` overlap on a side stream.
+*Automatic piece splitting.* When a span has only a few long subsequences and would leave most SMs
+idle, a device planner splits each subsequence into parallel pieces, summarizes every piece in
+parallel, and composes them in piece order (in 3xTF32, or in FP32 when `fastmath=False`).
+Backward uses the forward's piece plan so the reverse map is the exact adjoint of the composed
+forward map, and `run` reuses those pieces rather than rescanning from scratch. Because piece
+maps are built from the inputs at `prepare` and `prepare_backward`, do not mutate a split
+handle's inputs before its last use, and capture `prepare`/`prepare_backward` inside any CUDA
+Graph that replays new input values (as `context_parallel_kda` and `context_parallel_gdn` do).
 
-*Staged passes over the pieces.* When the summaries split, the local pass reuses their pieces (NOTE
-[Staged piece plans] in `warpdrive/drivers/staged.py`). `prepare` plans the pieces and keeps the
-plan on its tape, summarizes every piece of every sequence once and composes them, keeping each
-piece's entry map; then `state_summaries` only gathers the composed maps, and `run` turns the entry
-state into every piece's entry state with one 3xTF32 product (a sequence's first piece takes the
-entry state itself) and runs the prefill over all pieces at once. `prepare_backward` runs the
-tape's plan whatever its own options or operands: it recomposes the forward's entry maps bit for
-bit, recomputes the checkpoints from the entry states the forward's prefill started from, and
-builds the reverse maps, so `run` applies the exit cotangent and runs the backward over the pieces.
-Its entry-state cotangent is `d_final_state @ R + C` with the sequence's gathered `[C; R]`, the
-adjoint of the forward's entry-state application; an empty sequence passes its state and
-cotangent through bit for bit. The maps are built once from the inputs at `prepare`
-(`prepare_backward`), so a split handle's inputs must not change before its last use, and to replay
-its summaries or `run` over new input values from a CUDA graph, capture `prepare`
-(`prepare_backward`) with them, as `context_parallel_kda`/`context_parallel_gdn` do. Against
-#926, whose split handles reran the public op in `run`, on a GB300 (CUDA-graph time of prepare,
-summaries and run; medians of three interleaved rounds), one 2048-token sequence at eight heads
-takes a KDA CP step's forward from about 129 µs to about 100 µs and its backward from about 198 µs
-to about 179 µs, and GDN's from about 103 µs to about 80 µs and about 158 µs to about 143 µs; one
-8192-token sequence at four heads takes KDA's from about 219 µs to about 149 µs and about 357 µs to
-about 263 µs.
-
-*Numerics.* KDA's warpdrive kernels chunk at 16 tokens: a document cut on 16-token boundaries
-whose fragments exchange warpdrive's own state and cotangent reproduces the unsharded warpdrive
-gradients bit for bit, but the composed entry states do not, so KDA under CP is its own numerical
-baseline, neither the fused CP baseline nor unsharded warpdrive. A split summary's bits depend on
-the span's token, sequence and head counts and the SM count (they fix the piece length), not on
-the bounds or on other sequences' contents; `kernel_options={"backend": "warpdrive",
-"batch_invariant": True}` on the staged handles scans every subsequence uncut instead, so its
-summaries and `run` keep their bits when their neighbors change
-([Batch invariance](#batch-invariance)). Compared with FP64, split maps are as accurate as the
-unsplit scan,
-whose 16-bit state operands already round the maps by about 4e-3 (bias) to 2e-2 (transition)
-relative L2 over thousands of tokens, so split and unsplit maps differ at that level
-(`test/test_wd_summary_split.py`). The same goes for the staged passes over the pieces: their
-outputs, final states and gradients follow the piece length and are not the bits of the public
-op on the same stream, but they are as close to FP64 as the public op's and depend neither on
-the bounds nor on whether `run` comes before the summaries (`test/test_wd_staged_pieces.py`).
-GDN's warpdrive kernels chunk at 64 tokens like the fused ones; sharded GDN matches the FP32
-reference as closely as unsharded warpdrive and fused CP do (`test/test_delta_rule_stages.py`).
-The staged handles and this recipe are eager-only; `torch.compile` is not supported through
-them.
+*Numerics and compilation.* KDA's warpdrive kernels chunk at 16 tokens and GDN's at 64 tokens.
+Split summaries and staged passes over pieces differ at rounding level from an unsplit scan or an
+unsharded call, while maintaining the same accuracy against FP32/FP64 references. A split
+summary's bits depend on the span shape and SM count; pass
+`kernel_options={"backend": "warpdrive", "batch_invariant": True}` to scan every subsequence
+uncut ([Batch invariance](#batch-invariance)). The staged handles and this recipe are eager-only;
+`torch.compile` is not supported through them.
 
 ::: attn_gym.linear.context_parallel.context_parallel_chunk
 

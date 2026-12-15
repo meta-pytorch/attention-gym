@@ -106,10 +106,9 @@ cuDNN-frontend GDN/KDA kernels use:
 self.trip = Ring(1, Umma, Threads, wait="spin")  # a serial MMA <-> CUDA-core handoff
 ```
 
-Spinning can shorten a serial chain of handoffs that are usually satisfied quickly (GDN's
-backward summary reached parity with cuDNN only this way), but the spinning warps compete for
-issue slots with co-resident warps (spinning every wait made the KDA prefill ~1% slower).
-Choose it per channel and measure. It applies to `acquire`/`wait`, span `begin` and
+Spinning can shorten a serial chain of handoffs that are usually satisfied quickly, but the
+spinning warps compete for issue slots with co-resident warps. Choose it per channel and
+measure. It applies to `acquire`/`wait`, span `begin` and
 `peek`; probes, producer tails and named channels are unaffected. `describe()` lists
 `wait spin` under the channel.
 
@@ -266,10 +265,8 @@ If it can peek, every pass keeps the configured release fences: a preview made o
 previous loop trip can be this pass's last read, even when tracing saw no outstanding
 preview here. The fence and alias diagnostics use the same decision. Access through another
 channel aliasing this storage is not covered: order that access yourself.
-The KDA prefill's two `prepare_qk` instances join every `input_tiles` epoch but
-read alternate ones; passing over the other instance's epochs this way dropped one
-`fence.proxy.async` per chunk and made the kernel 0.9-1.7% faster (GB300, CuTeDSL 4.8.1,
-8x4096 H32: 451.3 → 447.1 us with per-instance bodies, 453.5 → 445.9 us with a shared body).
+For joining consumers that take turns reading alternate epochs, passing over skipped epochs
+this way avoids emitting an unnecessary release fence on every unread turn.
 
 Pass over every epoch the end joins, including the ones after its last read before the role
 returns. A stage released by fewer consumers than join it never refills, so a producer that
