@@ -178,6 +178,34 @@ class MmaDesc:
         return self.tile_k_hw * self.bpe_a // 4
 
 
+def m64_lanes(warp: int) -> range:
+    """An M=64 MMA uses the low 16 TMEM lanes of each 32-lane subpartition."""
+    start = 32 * (warp % 4)
+    return range(start, start + 16)
+
+
+def _mma_lanes(rows: int) -> tuple[range, ...]:
+    if rows == 128:
+        return (range(128),)
+    if rows == 64:
+        return tuple(m64_lanes(partition) for partition in range(4))
+    raise ValueError(f"unsupported MMA row count {rows}")
+
+
+def mma_tmem_access(tmem, name: str, rows: int, *, slot: int = 0, **access):
+    """Record one dense single-CTA MMA operand, including the disjoint M=64 lane ranges."""
+    for lanes in _mma_lanes(rows):
+        tmem.access(name, slot, by="umma", lanes=lanes, **access)
+
+
+def mma_tmem_view(tmem, name: str, rows: int, **access):
+    """As mma_tmem_access, but project the operand's pointer at the instruction using it."""
+    first, *rest = _mma_lanes(rows)
+    for lanes in rest:
+        tmem.access(name, by="umma", lanes=lanes, **access)
+    return tmem.view(name, by="umma", lanes=first, **access)
+
+
 @cute.jit
 def _mma_ss_ptx(tmem_d, desc_a, desc_b, idesc: cutlass.Constexpr[int], accumulate):
     inline_ptx(

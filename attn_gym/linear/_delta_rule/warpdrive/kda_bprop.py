@@ -220,8 +220,10 @@ from .umma import (
     MmaDesc,
     desc_opaque,
     instr_desc,
+    m64_lanes,
     mma_ss_op,
     mma_ss_tf32_op,
+    mma_tmem_access,
     mma_ts_all_op,
     smem_desc,
     tf32_k_major_desc,
@@ -544,13 +546,16 @@ class KdaBprop(WarpSpecialized):
             release_fence="tmem_load",
             wait=CHANNEL_WAIT,
         )
-        # The 16 x 16 tiles share upstream's interleaved ``Inter`` stage (A, T, dA, dM, -dM).
+        # With 16-bit decay the 16 x 16 tiles share upstream's interleaved ``Inter`` stage (A, T, dA,
+        # dM, -dM); with TF32 decay, dA and dM move to ``Inter32`` (see TF32_INTER_TILES).
         smem = "smem_async"
         self.tinv = Ring(self.solve_stages, Threads, Umma, commit_fence=smem, wait=CHANNEL_WAIT)
         self.a = Ring(self.solve_stages, Threads, Umma, commit_fence=smem, wait=CHANNEL_WAIT)
         self.da = Ring(tf32_stages, Threads, Umma, commit_fence=smem, wait=CHANNEL_WAIT)
         self.dm = Ring(tf32_stages, Threads, Umma, commit_fence=smem, wait=CHANNEL_WAIT)
         self.da_diag = Ring(DIAG_STAGES, Threads, Threads, buffer=buf["Diag"], wait=CHANNEL_WAIT)
+        # Only cg2's dkd load is inside its dqk handle. Its release also drains dq, dki,
+        # conditional dkr and (with scaled dA) du, read after raw signals before dqk.wait().
         self.dqk = Ring(1, Umma, Threads, release_fence="tmem_load", wait=CHANNEL_WAIT)
         self.dstate = Ring(
             1,
@@ -662,6 +667,34 @@ class KdaBprop(WarpSpecialized):
     def lane_base(self, tmem, warp):
         """TMEM address of lane 0 of this warp's 32-lane subpartition (column 0)."""
         return tmem.base.toint() + ((32 * (warp & 3)) << 16)
+
+    def record_col_access(self, tmem, name: str, *, read: bool = False, write: bool = False, rows: int = 128) -> None:
+        """Record the tcgen05.ld/st footprint at the instruction using the columns.
+
+        A rotating instruction accesses one slot at runtime; the trace covers all slots its
+        handle index can select. A 16-row fragment touches only the low half of each subpartition.
+        """
+        for slot in range(self.tmem_plan.regions[name].slots):
+            tmem.access(name, slot, read=read, write=write, lanes=m64_lanes if rows == 64 else None)
+
+    def access_col(self, tmem, name: str, **access) -> int:
+        """As record_col_access, returning the base column before stage selection."""
+        self.record_col_access(tmem, name, **access)
+        return self.tmem_plan.col(name)
+
+    def qk_read_col(self, tmem, lane_base, qh):
+        """Precompute both stage addresses on wait, but trace each read where it issues."""
+        cols = {name: lane_base + self.tmem_plan.col(name) + qh.index * (B_T // 2) for name in ("qraw", "kraw")}
+
+        def read_col(name: str):
+            self.record_col_access(tmem, name, read=True, rows=self.d_k)
+            return cols[name]
+
+        return read_col
+
+    def read_state_operand(self, tmem):
+        for slot in range(self.tmem_plan.regions["state_in"].slots):
+            mma_tmem_access(tmem, "state_in", self.d_k, slot=slot, read=True)
 
     # ---- load (warp 14): Q, K, Gate, V, dO, checkpoints; the next item -----------------
 
@@ -916,8 +949,8 @@ class KdaBprop(WarpSpecialized):
             q_words[t2] = _lds_u16_pair(s_q + a0, s_q + a1)
             k_words[t2] = _lds_u16_pair(s_k + a0, s_k + a1)
         qslot = qh.index * (B_T // 2)
-        tmem_st("32x32b", lane_base + tmem.cols("qraw") + qslot, [q_words[i] for i in range(8)])
-        tmem_st("32x32b", lane_base + tmem.cols("kraw") + qslot, [k_words[i] for i in range(8)])
+        tmem_st("32x32b", lane_base + self.access_col(tmem, "qraw", write=True) + qslot, [q_words[i] for i in range(8)])
+        tmem_st("32x32b", lane_base + self.access_col(tmem, "kraw", write=True) + qslot, [k_words[i] for i in range(8)])
         qh.commit()
         # Every exp2 exchange store lands before its reads.
         self.cg0_sync.sync(aligned=True, skip_fence="both", reason=BOTH_FENCES_COVERED)
@@ -1010,7 +1043,7 @@ class KdaBprop(WarpSpecialized):
             ldm_col = ((lane >> 3) & 1) << 3
             k_base = warp * channel_rows
             k_seg_off = (k_base // 64) * (d_v * 64)
-            state_col = lane_base + tmem.cols("state_in") + sih.index * (d_v // 2)
+            state_col = lane_base + self.access_col(tmem, "state_in", write=True, rows=d_k) + sih.index * (d_v // 2)
             for blk in cutlass.range_constexpr(d_v // 16):
                 dv_row = blk * 16 + ldm_row
                 frag_lo = ldmatrix(
@@ -1136,6 +1169,8 @@ class KdaBprop(WarpSpecialized):
         s_scale = params.s_scale + stage * (self.d_k * 4)
         src = params.dstate_in
         addr = (src.iterator + src.layout((batch, head, value_dim, 0))).toint()
+        dstate_col = self.access_col(tmem, "dstate", write=True)
+        dstate_in_col = self.access_col(tmem, "dstate_in", write=True)
         for i in cutlass.range(self.d_k // 16, unroll=1):
             block = cute.make_rmem_tensor((16,), Float32)
             for g in cutlass.range_constexpr(4):
@@ -1149,13 +1184,15 @@ class KdaBprop(WarpSpecialized):
                     block[g * 4 + 2 * t], block[g * 4 + 2 * t + 1] = fmul2(
                         block[g * 4 + 2 * t], block[g * 4 + 2 * t + 1], f[2 * t], f[2 * t + 1]
                     )
-            tmem_st("32x32b", lane_base + tmem.cols("dstate") + i * 16, [block[j] for j in range(16)])
-            tmem_st("32x32b", lane_base + tmem.cols("dstate_in") + i * 8, words)
+            tmem_st("32x32b", lane_base + dstate_col + i * 16, [block[j] for j in range(16)])
+            tmem_st("32x32b", lane_base + dstate_in_col + i * 8, words)
         cute.arch.fence_view_async_tmem_store()
         before_sync_and_arrive(tsig + DSTATE_IN)
+        tmem.access("dstate_in", read=True)
         for i in cutlass.range_constexpr(self.d_k // 16):
-            words = tmem_ld("32x32b", 8, lane_base + tmem.cols("dstate_in") + i * 8, Int32)
+            words = tmem_ld("32x32b", 8, lane_base + dstate_in_col + i * 8, Int32)
             if row_valid:
+                dh.access(write=True)
                 for half in cutlass.range_constexpr(2):
                     self.store_dstate_words(params, value_dim, i * 16 + half * 8, words[4 * half :])
         dh.commit()
@@ -1398,8 +1435,10 @@ class KdaBprop(WarpSpecialized):
             stage = nxt & 1
             self.sig_wait("scale", tsig + SCALE + stage, (nxt >> 1) & 1)
             s_scale = params.s_scale + stage * (self.d_k * 4)
+            dstate_col = self.access_col(tmem, "dstate", read=True, write=True)
+            dstate_in_col = self.access_col(tmem, "dstate_in", write=True)
             for i in cutlass.range(self.d_k // 32, unroll=1):
-                vec = tmem_ld("32x32b", 32, lane_base + tmem.cols("dstate") + i * 32)
+                vec = tmem_ld("32x32b", 32, lane_base + dstate_col + i * 32)
                 scaled = cute.make_rmem_tensor((32,), Float32)
                 for g in cutlass.range_constexpr(8):
                     f = ld_shared_f32(s_scale + 4 * (i * 32 + g * 4), 4)
@@ -1407,13 +1446,14 @@ class KdaBprop(WarpSpecialized):
                         k = g * 4 + 2 * t
                         scaled[k], scaled[k + 1] = fmul2(vec[k], vec[k + 1], f[2 * t], f[2 * t + 1])
                 words = [fp32_to_fp16(vec[2 * p], vec[2 * p + 1], dtype=io) for p in range(16)]
-                tmem_st("32x32b", lane_base + tmem.cols("dstate_in") + i * 16, words)
+                tmem_st("32x32b", lane_base + dstate_in_col + i * 16, words)
                 tmem_st(
                     "32x32b",
-                    lane_base + tmem.cols("dstate") + i * 32,
+                    lane_base + dstate_col + i * 32,
                     [scaled[j] for j in range(32)],
                 )
                 if row_valid:
+                    dsh.access(write=True)
                     for q in cutlass.range_constexpr(4):
                         self.store_dstate_words(params, value_dim, i * 32 + q * 8, words[4 * q :])
             cute.arch.fence_view_async_tmem_store()
@@ -1578,24 +1618,25 @@ class KdaBprop(WarpSpecialized):
             eg[t] = lds_f32(s_ex + segment_gate_offset(t, channel, f32_seg))
         rh.release()
         qh = qk_raw.wait(skip_fence="after", reason=AFTER_FENCE_COVERED)
-        qraw_col = lane_base + tmem.cols("qraw") + qh.index * (B_T // 2)
-        kraw_col = lane_base + tmem.cols("kraw") + qh.index * (B_T // 2)
+        read_col = self.qk_read_col(tmem, lane_base, qh)
 
         # ---- dGate last: sum_v dS[v, c] S[c, v] ------------------------------------------------
         dgate_last = Float32(0.0)
         sih = state_in.wait(skip_fence="after", reason=AFTER_FENCE_COVERED)
         if has_dstate:
             dsh = dstate.wait()
+            state_col = self.access_col(tmem, "state_in", read=True)
             for trip in cutlass.range(d_v // 32, unroll=1):
                 svec = tmem_ld(
                     "32x32b",
                     16,
-                    lane_base + tmem.cols("state_in") + sih.index * (d_v // 2) + trip * 16,
+                    lane_base + state_col + sih.index * (d_v // 2) + trip * 16,
                     Int32,
                 )
                 hacc = cute.make_rmem_tensor((8,), Float32)
                 for i in cutlass.range_constexpr(8):
                     hacc[i] = opaque_f32_zero()
+                dsh.access(read=True)
                 for j in cutlass.range_constexpr(16):
                     v0 = trip * 32 + 2 * j
                     s0 = _half(svec[j], 0, io)
@@ -1627,8 +1668,8 @@ class KdaBprop(WarpSpecialized):
         if has_dstate:
             self.sig_wait("dkr", tsig + DKR, n_dkr & 1)
             n_dkr += 1
-            dkr = tmem_ld("32x32b", B_T, lane_base + tmem.cols("dkr"))
-            kr = tmem_ld("32x32b", B_T // 2, kraw_col, Int32)
+            dkr = tmem_ld("32x32b", B_T, lane_base + self.access_col(tmem, "dkr", read=True))
+            kr = tmem_ld("32x32b", B_T // 2, read_col("kraw"), Int32)
             for t in cutlass.range_constexpr(B_T):
                 inv = eg[B_T - 1] * cute.math.rcp(eg[t], approx=True, ftz=self.fastmath)
                 dk_hat = inv * dkr[t]
@@ -1638,9 +1679,9 @@ class KdaBprop(WarpSpecialized):
 
         # ---- dQ: combine the state and score contributions before applying 2^g ---------------------
         self.sig_wait("dq", tsig + DQ, n & 1)  # dQ, dK inv and dK restore are early dqk publications
-        dqv = tmem_ld("32x32b", B_T, lane_base + tmem.cols("dq"))
+        dqv = tmem_ld("32x32b", B_T, lane_base + self.access_col(tmem, "dq", read=True))
         if cutlass.const_expr(self.scaled_da):
-            dqa = tmem_ld("32x32b", B_T, lane_base + tmem.cols("du"))
+            dqa = tmem_ld("32x32b", B_T, lane_base + self.access_col(tmem, "du", read=True))
             for t in cutlass.range_constexpr(B_T):
                 state = dqv[t] if chunk >= self.first_state_chunk else Float32(0.0)
                 dq_n[t] = eg[t] * _fma_rn(state, scale, dqa[t])
@@ -1652,13 +1693,13 @@ class KdaBprop(WarpSpecialized):
 
         # ---- dK inv part: 2^-g (dA - dM) term ---------------------------------------------------
         self.sig_wait("dki", tsig + DKI, n & 1)
-        dki = tmem_ld("32x32b", B_T, lane_base + tmem.cols("dki"))
+        dki = tmem_ld("32x32b", B_T, lane_base + self.access_col(tmem, "dki", read=True))
         for t in cutlass.range_constexpr(B_T):
             dk_n[t] = dk_n[t] + dki[t] * cute.math.rcp(eg[t], approx=True, ftz=self.fastmath)
 
         # ---- dK decay part: -2^g term ---------------------------------------------------------------
         dqh = dqk.wait()
-        dkd = tmem_ld("32x32b", B_T, lane_base + tmem.cols("dkd"))
+        dkd = tmem_ld("32x32b", B_T, lane_base + self.access_col(tmem, "dkd", read=True))
         for t in cutlass.range_constexpr(B_T):
             dg[t] = _mul_rn(-eg[t], dkd[t])
             dk_n[t] = _add_rn(dk_n[t], dg[t])
@@ -1672,8 +1713,8 @@ class KdaBprop(WarpSpecialized):
         ddh.release(skip_fence="before", reason=BEFORE_FENCE_COVERED)
 
         # ---- dGate finalize --------------------------------------------------------------------------
-        qf = tmem_ld("32x32b", B_T // 2, qraw_col, Int32)
-        kf = tmem_ld("32x32b", B_T // 2, kraw_col, Int32)
+        qf = tmem_ld("32x32b", B_T // 2, read_col("qraw"), Int32)
+        kf = tmem_ld("32x32b", B_T // 2, read_col("kraw"), Int32)
         for t in cutlass.range_constexpr(B_T):
             q_v = _half(qf[t // 2], t % 2, io)
             k_v = _half(kf[t // 2], t % 2, io)
@@ -1770,8 +1811,7 @@ class KdaBprop(WarpSpecialized):
         # Last-token decay per channel (token 15: quad 3, rep 1, m 1).
         exp_last = [shfl_idx(eg[4 + cs * 2 + 1], quad_base + 3) for cs in range(2)]
         qh = qk_raw.wait(skip_fence="after", reason=AFTER_FENCE_COVERED)
-        qraw_col = lane_base + tmem.cols("qraw") + qh.index * (B_T // 2)
-        kraw_col = lane_base + tmem.cols("kraw") + qh.index * (B_T // 2)
+        read_col = self.qk_read_col(tmem, lane_base, qh)
 
         # ---- dGate last: sum_v dS[v, c] S[c, v] ------------------------------------------------
         last_frag = cute.make_rmem_tensor((2,), Float32)
@@ -1783,12 +1823,13 @@ class KdaBprop(WarpSpecialized):
             svec = tmem_ld(
                 "16x256b",
                 d_v // 16,
-                lane_base + tmem.cols("state_in") + sih.index * (d_v // 2),
+                lane_base + self.access_col(tmem, "state_in", read=True, rows=64) + sih.index * (d_v // 2),
                 Int32,
             )
             hacc = cute.make_rmem_tensor((8,), Float32)
             for i in cutlass.range_constexpr(8):
                 hacc[i] = opaque_f32_zero()
+            dsh.access(read=True)
             for cs in cutlass.range_constexpr(2):
                 for rep in cutlass.range_constexpr(d_v // 16):
                     for m in cutlass.range_constexpr(2):
@@ -1828,8 +1869,8 @@ class KdaBprop(WarpSpecialized):
         if has_dstate:
             self.sig_wait("dkr", tsig + DKR, n_dkr & 1)
             n_dkr += 1
-            dkr = tmem_ld("16x256b", B_T // 8, lane_base + tmem.cols("dkr"))
-            kr = tmem_ld("16x256b", B_T // 16, kraw_col, Int32)
+            dkr = tmem_ld("16x256b", B_T // 8, lane_base + self.access_col(tmem, "dkr", read=True, rows=64))
+            kr = tmem_ld("16x256b", B_T // 16, read_col("kraw"), Int32)
             for cs in cutlass.range_constexpr(2):
                 for rep in cutlass.range_constexpr(2):
                     src = quad_base + (quad >> 1) + rep * 2
@@ -1845,9 +1886,9 @@ class KdaBprop(WarpSpecialized):
 
         # ---- dQ, dK inv part, dK decay part -------------------------------------------------------
         self.sig_wait("dq", tsig + DQ, n & 1)
-        dqv = tmem_ld("16x256b", B_T // 8, lane_base + tmem.cols("dq"))
+        dqv = tmem_ld("16x256b", B_T // 8, lane_base + self.access_col(tmem, "dq", read=True, rows=64))
         if cutlass.const_expr(self.scaled_da):
-            dqa = tmem_ld("16x256b", B_T // 8, lane_base + tmem.cols("du"))
+            dqa = tmem_ld("16x256b", B_T // 8, lane_base + self.access_col(tmem, "du", read=True, rows=64))
             for k in cutlass.range_constexpr(8):
                 state = dqv[k] if chunk >= self.first_state_chunk else Float32(0.0)
                 dq_f[k] = eg[k] * _fma_rn(state, scale, dqa[k])
@@ -1857,11 +1898,11 @@ class KdaBprop(WarpSpecialized):
                 lo, hi = fmul2(eg[k], eg[k + 1], scale, scale)
                 dq_f[k], dq_f[k + 1] = fmul2(lo, hi, dqv[k], dqv[k + 1])
         self.sig_wait("dki", tsig + DKI, n & 1)
-        dki = tmem_ld("16x256b", B_T // 8, lane_base + tmem.cols("dki"))
+        dki = tmem_ld("16x256b", B_T // 8, lane_base + self.access_col(tmem, "dki", read=True, rows=64))
         for k in cutlass.range_constexpr(8):
             dk_f[k] = dk_f[k] + dki[k] * cute.math.rcp(eg[k], approx=True, ftz=self.fastmath)
         dqh = dqk.wait()
-        dkd = tmem_ld("16x256b", B_T // 8, lane_base + tmem.cols("dkd"))
+        dkd = tmem_ld("16x256b", B_T // 8, lane_base + self.access_col(tmem, "dkd", read=True, rows=64))
         for k in cutlass.range_constexpr(8):
             dg[k] = _mul_rn(-eg[k], dkd[k])
             dk_f[k] = _add_rn(dk_f[k], dg[k])
@@ -1877,8 +1918,8 @@ class KdaBprop(WarpSpecialized):
         ddh.release(skip_fence="before", reason=BEFORE_FENCE_COVERED)
 
         # ---- dGate finalize --------------------------------------------------------------------------
-        qf = tmem_ld("16x256b", B_T // 16, qraw_col, Int32)
-        kf = tmem_ld("16x256b", B_T // 16, kraw_col, Int32)
+        qf = tmem_ld("16x256b", B_T // 16, read_col("qraw"), Int32)
+        kf = tmem_ld("16x256b", B_T // 16, read_col("kraw"), Int32)
         for cs in cutlass.range_constexpr(2):
             for rep in cutlass.range_constexpr(2):
                 src = quad_base + (quad >> 1) + rep * 2
@@ -2352,6 +2393,7 @@ class KdaBprop(WarpSpecialized):
                     self.sig_wait("do_full", do_full + stage, sphase)  # dO landed (see ``self.do``)
                     state_col = col["state_in"] + sih.index * (d_v // 2)
                     if chunk >= self.first_state_chunk:
+                        self.read_state_operand(tmem)
                         mma_ts_all_op(
                             self.g_state_t,
                             state_col,
@@ -2409,6 +2451,7 @@ class KdaBprop(WarpSpecialized):
                     self.sig_wait("u_smem", tsig + U_SMEM, n & 1, fence=False)
                     if has_dstate:
                         dsh = dstate.wait()
+                        dsh.access(read=True, by="umma")  # A descriptor d_dstate_t0 addresses this single stage.
                         mma_ss_op(
                             self.g_dstate_u,
                             desc_opaque(d_dstate_t0),
@@ -2456,6 +2499,9 @@ class KdaBprop(WarpSpecialized):
                     # ---- dK decay part = state(T) @ (beta dY)^T -----------------------------------
                     self.sig_wait("dv_full", dv_full + stage, sphase)  # dV staged (see ``self.dv``)
                     if chunk >= self.first_state_chunk:
+                        self.read_state_operand(tmem)
+                        # The first K step initializes dkd; subsequent steps accumulate into it.
+                        mma_tmem_access(tmem, "dkd", d_k, read=True, write=True)
                         mma_ts_all_op(
                             self.g_state_t,
                             state_col,
@@ -2480,6 +2526,8 @@ class KdaBprop(WarpSpecialized):
                             neg=True,
                         )
                         umma_commit(tsig + DKI, elect)
+                        # The second TF32 K step accumulates even without a checkpoint.
+                        mma_tmem_access(tmem, "dkd", d_k, read=True, write=True)
                         if chunk >= self.first_state_chunk:
                             self.tf32_gemm(tf32_a["ki"] + op32, d_int32, DM, col["dkd"], True, elect)
                         if chunk < self.first_state_chunk:
@@ -2488,8 +2536,10 @@ class KdaBprop(WarpSpecialized):
                         mma_ss_op(self.g_kt_dt, d_kd_t, d_int + 4 * slot, col["dki"], True, elect)
                         umma_commit(tsig + DKI, elect)
                         if chunk >= self.first_state_chunk:
+                            mma_tmem_access(tmem, "dkd", d_k, read=True, write=True)
                             mma_ss_op(self.g_kt_d, d_ki_t, d_int + 3 * slot, col["dkd"], True, elect)
                         if chunk < self.first_state_chunk:
+                            mma_tmem_access(tmem, "dkd", d_k, write=True)
                             mma_ss_op(self.g_kt_d, d_ki_t, d_int + 3 * slot, col["dkd"], False, elect)
                     qh.commit()
                     mh.release()
