@@ -1,0 +1,1040 @@
+"""Tests for native warpdrive sparse MLA backward (non-deterministic and bitwise-deterministic)."""
+
+from __future__ import annotations
+
+import pytest
+import torch
+
+from attn_gym._backends.arch import cuda_runs_sm100_kernels
+
+pytest.importorskip("cutlass.cute")
+
+from attn_gym.sparse.gather_attn.impl.warpdrive_mla_bwd import (
+    compile_dk_bwd,
+    compile_dq_dqv_bwd,
+    compile_main_bwd,
+    sparse_mla_bwd,
+)
+from attn_gym.sparse.gather_attn.impl.warpdrive_mla_bwd.preprocess import (
+    SparseMlaBwdPreprocessKernel,
+    compile_dsink_reduce,
+    compile_preprocess,
+)
+from attn_gym.sparse.gather_attn.impl.warpdrive_mla_fwd import sparse_mla_fwd
+
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available() or not cuda_runs_sm100_kernels(),
+    reason="SM100-family GPU required for warpdrive sparse MLA backward",
+)
+
+BF16 = torch.bfloat16
+DV = 512
+
+
+def _cu(lens: list[int]) -> torch.Tensor:
+    return torch.tensor([0, *torch.tensor(lens).cumsum(0).tolist()], device="cuda", dtype=torch.int32)
+
+
+def _make_operands(q_lead: tuple[int, ...], k_lead: tuple[int, ...], H: int, D: int = 64, *, sink: bool = False):
+    q = torch.randn(*q_lead, H, D, device="cuda", dtype=BF16) * 0.2 if D > 0 else None
+    qv = torch.randn(*q_lead, H, DV, device="cuda", dtype=BF16) * 0.2
+    k = torch.randn(*k_lead, 1, D, device="cuda", dtype=BF16) * 0.2 if D > 0 else None
+    v = torch.randn(*k_lead, 1, DV, device="cuda", dtype=BF16) * 0.2
+    dout = torch.randn(*q_lead, H, DV, device="cuda", dtype=BF16) * 0.2
+    s = torch.randn(H, device="cuda", dtype=torch.float32) * 0.4 if sink else None
+    return q, qv, k, v, dout, s, (D + DV) ** -0.5
+
+
+def _ref_mla_bwd_batched(q, qv, k, v, idx, dout, scale, *, causal: bool = False, sink=None):
+    """Exact FP32 autograd reference for batched sparse MLA forward + backward."""
+    B, Sq, H, _ = qv.shape
+    Sk, K = v.shape[1], idx.shape[-1]
+    qv_f = qv.float().detach().requires_grad_(True)
+    v_f = v.float().detach().requires_grad_(True)
+    q_f = q.float().detach().requires_grad_(True) if q is not None else None
+    k_f = k.float().detach().requires_grad_(True) if k is not None else None
+    sink_f = sink.float().detach().requires_grad_(True) if sink is not None else None
+
+    if Sk == 0:
+        lse = (
+            sink_f.view(1, 1, H).expand(B, Sq, H).clone()
+            if sink_f is not None
+            else torch.full((B, Sq, H), float("-inf"), device=qv.device, dtype=torch.float32)
+        )
+        return (
+            torch.zeros_like(qv),
+            torch.zeros_like(qv),
+            lse,
+            torch.zeros((B, Sq, H, K), device=qv.device, dtype=qv.dtype),
+            torch.full((B, Sq, K // 128, H), float("-inf"), device=qv.device, dtype=torch.float32),
+            torch.zeros_like(q_f) if q_f is not None else None,
+            torch.zeros_like(k_f) if k_f is not None else None,
+            torch.zeros_like(v_f),
+            torch.zeros_like(qv_f),
+            torch.zeros_like(sink_f) if sink_f is not None else None,
+        )
+
+    k_lim = torch.arange(Sq, device=qv.device).view(1, Sq, 1) + 1 + Sk - Sq if causal else Sk
+    valid = (idx >= 0) & (idx < k_lim)
+    safe_idx = idx.clamp(0, max(Sk - 1, 0))
+    b_idx = torch.arange(B, device=qv.device).view(B, 1, 1)
+    v_g = v_f.squeeze(2)[b_idx, safe_idx]
+
+    S = torch.einsum("bshd,bskd->bshk", qv_f, v_g)
+    if q_f is not None and k_f is not None:
+        S = S + torch.einsum("bshd,bskd->bshk", q_f, k_f.squeeze(2)[b_idx, safe_idx])
+
+    S_masked = S.masked_fill(~valid.unsqueeze(2), float("-inf"))
+    S_scaled = S_masked * scale
+    if sink_f is not None:
+        lse = torch.logsumexp(torch.cat([S_scaled, sink_f.view(1, 1, H, 1).expand(B, Sq, H, 1)], dim=-1), dim=-1)
+    else:
+        lse = torch.logsumexp(S_scaled, dim=-1)
+
+    S_grp = S_masked.view(B, Sq, H, K // 128, 128)
+    row_max_h = S_grp.max(dim=-1).values
+    rm_safe = torch.where(torch.isneginf(row_max_h), torch.zeros_like(row_max_h), row_max_h)
+    p_unnorm = (
+        torch.exp((S_grp - rm_safe.unsqueeze(-1)) * scale)
+        .masked_fill(~valid.view(B, Sq, 1, K // 128, 128), 0.0)
+        .view(B, Sq, H, K)
+    )
+    row_max = row_max_h.transpose(2, 3).contiguous()
+
+    lse_safe = torch.where(torch.isneginf(lse), torch.zeros_like(lse), lse)
+    P = torch.exp(S_scaled - lse_safe.unsqueeze(-1)).masked_fill(~valid.unsqueeze(2), 0.0)
+    out_f = torch.einsum("bshk,bskd->bshd", P, v_g)
+    (out_f * dout.float()).sum().backward()
+
+    out_bf16 = out_f.to(qv.dtype).detach()
+    o_lo = (out_f - out_bf16.float()).to(qv.dtype).detach()
+    return (
+        out_bf16,
+        o_lo,
+        lse.detach(),
+        p_unnorm.to(qv.dtype).detach(),
+        row_max.detach(),
+        q_f.grad.detach() if q_f is not None else None,
+        k_f.grad.detach() if k_f is not None else None,
+        v_f.grad.detach(),
+        qv_f.grad.detach(),
+        sink_f.grad.detach() if sink_f is not None else None,
+    )
+
+
+def _ref_mla_bwd_varlen(q, qv, k, v, idx, dout, cu_q, cu_k, scale, *, causal: bool = False, sink=None):
+    """Exact FP32 autograd reference for varlen sparse MLA forward + backward."""
+    parts = {name: [] for name in ("out", "o_lo", "lse", "p", "rm", "dq", "dk", "dv", "dqv")}
+    dsink_acc = torch.zeros_like(sink, dtype=torch.float32) if sink is not None else None
+    for d in range(cu_q.shape[0] - 1):
+        qs, qe, ks, ke = int(cu_q[d]), int(cu_q[d + 1]), int(cu_k[d]), int(cu_k[d + 1])
+        if qe == qs:
+            if ke > ks:
+                if k is not None:
+                    parts["dk"].append(torch.zeros((ke - ks, 1, k.shape[-1]), device=k.device, dtype=torch.float32))
+                parts["dv"].append(torch.zeros((ke - ks, 1, v.shape[-1]), device=v.device, dtype=torch.float32))
+            continue
+        res = _ref_mla_bwd_batched(
+            q[qs:qe].unsqueeze(0) if q is not None else None,
+            qv[qs:qe].unsqueeze(0),
+            k[ks:ke].unsqueeze(0) if k is not None else None,
+            v[ks:ke].unsqueeze(0),
+            idx[qs:qe].unsqueeze(0),
+            dout[qs:qe].unsqueeze(0),
+            scale,
+            causal=causal,
+            sink=sink,
+        )
+        for name, t in zip(("out", "o_lo", "lse", "p", "rm", "dq", "dk", "dv", "dqv"), res[:9]):
+            if t is not None:
+                parts[name].append(t.squeeze(0))
+        if dsink_acc is not None:
+            dsink_acc = dsink_acc + res[9]
+    cat = lambda key: torch.cat(parts[key], dim=0) if parts[key] else None
+    return (
+        cat("out"),
+        cat("o_lo"),
+        cat("lse"),
+        cat("p"),
+        cat("rm"),
+        cat("dq") if q is not None else None,
+        cat("dk") if k is not None else None,
+        cat("dv"),
+        cat("dqv"),
+        dsink_acc,
+    )
+
+
+def _assert_grads_close(dq, dk, dv, dqv, dsink, rq, rk, rv, rqv, rsink):
+    for name, got, ref, base_atol in (
+        ("dqv", dqv, rqv, 2e-3),
+        ("dv", dv, rv, 5e-3),
+        ("dq", dq, rq, 2e-3),
+        ("dk", dk, rk, 5e-3),
+        ("dsink", dsink, rsink, 5e-3),
+    ):
+        if ref is None:
+            continue
+        assert got is not None and torch.isfinite(got).all(), f"{name} non-finite"
+        torch.testing.assert_close(got.float(), ref, atol=max(base_atol, 5e-3 * float(ref.abs().max())), rtol=2e-2)
+
+
+@pytest.mark.parametrize(
+    ("B", "Sq", "Sk", "H", "D", "K", "recompute_p", "causal", "det", "use_sink", "use_olo"),
+    [
+        # Primary H=128 paths (2-CTA dQ/dQv + standalone dK)
+        (1, 64, 512, 128, 64, 256, True, False, False, False, False),
+        (1, 64, 512, 128, 64, 256, True, True, True, True, True),
+        (1, 32, 384, 128, 64, 256, False, False, False, False, False),
+        (1, 32, 384, 128, 64, 256, False, True, True, True, True),
+        (2, 48, 512, 128, 64, 512, True, True, True, False, False),
+        # Primary H=64 paths (1-CTA dQ/dQv + fused dK_rope when recompute_p=True)
+        (1, 64, 512, 64, 64, 256, True, False, False, False, False),
+        (1, 64, 512, 64, 64, 256, True, True, True, True, True),
+        (1, 32, 384, 64, 64, 256, False, True, True, True, False),
+        (2, 48, 512, 64, 64, 512, True, False, True, False, False),
+        # Non-tile-multiple head counts + boundary H=1, H=65 + non-pow2 top_k=384
+        (2, 32, 256, 96, 64, 256, True, True, True, True, False),
+        (2, 32, 256, 48, 64, 256, True, False, False, False, False),
+        (1, 32, 256, 32, 64, 128, True, True, True, False, False),
+        (1, 16, 256, 1, 64, 128, True, True, True, True, False),
+        (1, 16, 384, 65, 64, 384, True, False, True, False, False),
+        # No-RoPE (head_dim == 0)
+        (1, 48, 384, 128, 0, 256, True, False, True, False, False),
+        (1, 48, 384, 64, 0, 256, False, True, False, True, False),
+    ],
+)
+def test_batched_correctness(B, Sq, Sk, H, D, K, recompute_p, causal, det, use_sink, use_olo):
+    torch.manual_seed(100 + H + K + int(det) * 7 + int(causal) * 3)
+    q, qv, k, v, dout, sink, scale = _make_operands((B, Sq), (B, Sk), H, D, sink=use_sink)
+    idx = torch.randint(0, Sk, (B, Sq, K), device="cuda", dtype=torch.int32)
+    idx[:, :, :6] = idx[:, :, 0:1]
+    idx[:, :, -9:-3] = -1
+    idx[:, :, -3:] = Sk + 5
+
+    out, o_lo, lse, _, _, *refs = _ref_mla_bwd_batched(q, qv, k, v, idx, dout, scale, causal=causal, sink=sink)
+    if not recompute_p:
+        # Exercise the real native forward tape end-to-end.
+        out, lse, p_unnorm, row_max, o_lo = sparse_mla_fwd(
+            qv, v, idx, q_rope=q, k_rope=k, softmax_scale=scale, causal=causal, attention_sink=sink, return_p=True
+        )
+    else:
+        p_unnorm = row_max = None
+    grads = sparse_mla_bwd(
+        dout,
+        out,
+        qv,
+        v,
+        lse,
+        idx,
+        q=q,
+        k=k,
+        p=p_unnorm,
+        row_max=row_max,
+        o_lo=o_lo if use_olo else None,
+        softmax_scale=scale,
+        causal=causal,
+        attention_sink=sink,
+        recompute_p=recompute_p,
+        deterministic=det,
+    )
+    torch.cuda.synchronize()
+    _assert_grads_close(*grads, *refs)
+
+
+@pytest.mark.parametrize(
+    ("H", "recompute_p", "causal", "det", "token_chunk"),
+    [
+        (128, True, False, False, None),
+        (128, True, True, True, None),
+        (128, True, True, True, 23),
+        (128, False, True, False, 29),
+        (64, True, True, True, 19),
+        (64, False, False, True, None),
+    ],
+)
+def test_varlen_correctness(H, recompute_p, causal, det, token_chunk):
+    torch.manual_seed(2026 + H + int(det) * 11 + int(causal) * 5)
+    q_lens, k_lens, K = [17, 0, 35, 29], [192, 64, 256, 300], 256
+    cu_q, cu_k = _cu(q_lens), _cu(k_lens)
+    q, qv, k, v, dout, sink, scale = _make_operands((int(cu_q[-1]),), (int(cu_k[-1]),), H, sink=True)
+    idx_parts = []
+    for ql, kl in zip(q_lens, k_lens):
+        if ql == 0:
+            continue
+        di = torch.randint(0, kl, (ql, K), device="cuda", dtype=torch.int32)
+        di[:, :4], di[:, -5:-2], di[:, -2:] = di[:, 0:1], -1, kl + 3
+        idx_parts.append(di)
+    idx = torch.cat(idx_parts, dim=0)
+
+    out, o_lo, lse, p_unnorm, row_max, *refs = _ref_mla_bwd_varlen(
+        q, qv, k, v, idx, dout, cu_q, cu_k, scale, causal=causal, sink=sink
+    )
+    grads = sparse_mla_bwd(
+        dout,
+        out,
+        qv,
+        v,
+        lse,
+        idx,
+        q=q,
+        k=k,
+        p=None if recompute_p else p_unnorm,
+        row_max=None if recompute_p else row_max,
+        o_lo=o_lo,
+        softmax_scale=scale,
+        causal=causal,
+        cu_seqlens_q=cu_q,
+        cu_seqlens_k=cu_k,
+        attention_sink=sink,
+        recompute_p=recompute_p,
+        token_chunk=token_chunk,
+        deterministic=det,
+    )
+    torch.cuda.synchronize()
+    _assert_grads_close(*grads, *refs)
+
+
+@pytest.mark.parametrize("det", [False, True])
+@pytest.mark.parametrize("recompute_p", [True, False])
+def test_batched_token_chunk_with_causal_k_clamp(det, recompute_p):
+    """Chunked batched backward (including early causal chunks where k_end <= 0) matches unchunked."""
+    torch.manual_seed(77 + int(det) * 13 + int(recompute_p))
+    q, qv, k, v, dout, sink, scale = _make_operands((1, 60), (1, 40), 128, sink=True)
+    idx = torch.randint(0, 40, (1, 60, 256), device="cuda", dtype=torch.int32)
+    idx[:, :, -4:] = -1
+    out, o_lo, lse, p_unnorm, row_max, *refs = _ref_mla_bwd_batched(
+        q, qv, k, v, idx, dout, scale, causal=True, sink=sink
+    )
+    kw = {
+        "q": q,
+        "k": k,
+        "p": None if recompute_p else p_unnorm,
+        "row_max": None if recompute_p else row_max,
+        "o_lo": o_lo,
+        "softmax_scale": scale,
+        "causal": True,
+        "attention_sink": sink,
+        "recompute_p": recompute_p,
+        "deterministic": det,
+    }
+    g_ch = sparse_mla_bwd(dout, out, qv, v, lse, idx, token_chunk=16, **kw)
+    g_un = sparse_mla_bwd(dout, out, qv, v, lse, idx, token_chunk=None, **kw)
+    torch.cuda.synchronize()
+    _assert_grads_close(*g_ch, *refs)
+    for got, ref, tol in zip(g_ch, g_un, (1e-5, 1e-4, 1e-4, 1e-5, 1e-5)):
+        torch.testing.assert_close(got, ref, atol=tol, rtol=tol)
+
+
+@pytest.mark.parametrize("det", [False, True])
+def test_all_masked_and_extreme_duplicates_and_prealloc(det):
+    """Verify all-masked rows, OOB rows, 100% duplicate keys, and preallocated accumulation buffers."""
+    torch.manual_seed(999 + int(det))
+    q, qv, k, v, dout, _, scale = _make_operands((1, 24), (1, 128), 128)
+    idx = torch.randint(0, 128, (1, 24, 256), device="cuda", dtype=torch.int32)
+    idx[:, 0, :], idx[:, 1, :], idx[:, 2, :] = -1, 138, 7
+    out, _, lse, _, _, *refs = _ref_mla_bwd_batched(q, qv, k, v, idx, dout, scale)
+
+    dv_init, dk_init = torch.full_like(v, 0.25, dtype=torch.float32), torch.full_like(k, -0.5, dtype=torch.float32)
+    dv_buf, dk_buf, dq_buf, dqv_buf = dv_init.clone(), dk_init.clone(), torch.empty_like(q), torch.empty_like(qv)
+    dq, dk, dv, dqv, _ = sparse_mla_bwd(
+        dout,
+        out,
+        qv,
+        v,
+        lse,
+        idx,
+        q=q,
+        k=k,
+        softmax_scale=scale,
+        recompute_p=True,
+        deterministic=det,
+        dq=dq_buf,
+        dk=dk_buf,
+        dv=dv_buf,
+        dqv=dqv_buf,
+    )
+    torch.cuda.synchronize()
+    assert dq is dq_buf and dk is dk_buf and dv is dv_buf and dqv is dqv_buf
+    _assert_grads_close(dq, dk - dk_init, dv - dv_init, dqv, None, *refs)
+
+
+@pytest.mark.parametrize(
+    ("H", "recompute_p", "det", "varlen"),
+    [
+        (128, True, False, False),
+        (128, True, True, False),
+        (128, False, False, False),
+        (64, True, False, False),
+        (64, True, True, False),
+        (128, True, True, True),
+    ],
+)
+def test_checked_builds(H, recompute_p, det, varlen):
+    """Run warpdrive checked=True builds on multi-tile, duplicate-key, and masked inputs."""
+    torch.manual_seed(314 + H + int(det) * 3 + int(varlen) * 5)
+    K = 256
+    if varlen:
+        cu_q, cu_k = _cu([9, 12]), _cu([128, 172])
+        q, qv, k, v, dout, sink, scale = _make_operands((21,), (300,), H, sink=True)
+        idx = torch.cat(
+            [
+                torch.randint(0, 128, (9, K), device="cuda", dtype=torch.int32),
+                torch.randint(0, 172, (12, K), device="cuda", dtype=torch.int32),
+            ],
+            dim=0,
+        )
+        idx[:, :3], idx[0, :] = idx[:, 0:1], -1
+        out, _, lse, p_unnorm, row_max, *refs = _ref_mla_bwd_varlen(
+            q, qv, k, v, idx, dout, cu_q, cu_k, scale, causal=True, sink=sink
+        )
+    else:
+        cu_q = cu_k = None
+        q, qv, k, v, dout, sink, scale = _make_operands((1, 16), (1, 256), H, sink=True)
+        idx = torch.randint(0, 256, (1, 16, K), device="cuda", dtype=torch.int32)
+        idx[:, :, :4], idx[:, 0, :] = idx[:, :, 0:1], -1
+        out, _, lse, p_unnorm, row_max, *refs = _ref_mla_bwd_batched(q, qv, k, v, idx, dout, scale, sink=sink)
+
+    grads = sparse_mla_bwd(
+        dout,
+        out,
+        qv,
+        v,
+        lse,
+        idx,
+        q=q,
+        k=k,
+        p=None if recompute_p else p_unnorm,
+        row_max=None if recompute_p else row_max,
+        softmax_scale=scale,
+        causal=varlen,
+        cu_seqlens_q=cu_q,
+        cu_seqlens_k=cu_k,
+        attention_sink=sink,
+        recompute_p=recompute_p,
+        deterministic=det,
+        checked=True,
+    )
+    torch.cuda.synchronize()
+    _assert_grads_close(*grads, *refs)
+
+
+@pytest.mark.parametrize(
+    ("H", "recompute_p", "varlen", "token_chunk"),
+    [(128, True, False, None), (64, True, False, None), (128, False, False, None), (128, True, True, 47)],
+)
+def test_bitwise_determinism_10x(H, recompute_p, varlen, token_chunk):
+    """Verify 10 consecutive deterministic runs produce bit-identical gradients."""
+    torch.manual_seed(1337 + H + int(varlen))
+    K = 512
+    if varlen:
+        q_lens, k_lens = [64, 96, 80], [512, 640, 512]
+        cu_q, cu_k = _cu(q_lens), _cu(k_lens)
+        q, qv, k, v, dout, sink, scale = _make_operands((int(cu_q[-1]),), (int(cu_k[-1]),), H, sink=True)
+        idx = torch.cat(
+            [torch.randint(0, kl // 4, (ql, K), device="cuda", dtype=torch.int32) for ql, kl in zip(q_lens, k_lens)],
+            dim=0,
+        )
+        out, _, lse, p_unnorm, row_max, *_ = _ref_mla_bwd_varlen(
+            q, qv, k, v, idx, dout, cu_q, cu_k, scale, causal=True, sink=sink
+        )
+    else:
+        cu_q = cu_k = None
+        q, qv, k, v, dout, sink, scale = _make_operands((1, 256), (1, 512), H, sink=True)
+        idx = torch.randint(0, 128, (1, 256, K), device="cuda", dtype=torch.int32)
+        idx[:, :, -5:] = -1
+        out, _, lse, p_unnorm, row_max, *_ = _ref_mla_bwd_batched(q, qv, k, v, idx, dout, scale, causal=True, sink=sink)
+
+    baseline = None
+    for run in range(10):
+        res = sparse_mla_bwd(
+            dout,
+            out,
+            qv,
+            v,
+            lse,
+            idx,
+            q=q,
+            k=k,
+            p=None if recompute_p else p_unnorm,
+            row_max=None if recompute_p else row_max,
+            softmax_scale=scale,
+            causal=True,
+            cu_seqlens_q=cu_q,
+            cu_seqlens_k=cu_k,
+            attention_sink=sink,
+            recompute_p=recompute_p,
+            token_chunk=token_chunk,
+            deterministic=True,
+        )
+        torch.cuda.synchronize()
+        if baseline is None:
+            baseline = res
+        else:
+            for name, a, b in zip(("dq", "dk", "dv", "dqv", "dsink"), baseline, res):
+                assert torch.equal(a, b), f"Run {run} differed bitwise on {name}"
+
+
+def test_float16_and_dtype_mismatch_rejected():
+    """Sparse MLA backward is BF16-only; float16 and mismatched dtypes must raise ValueError."""
+    q, qv, k, v, dout, _, _ = _make_operands((1, 8), (1, 128), 64)
+    out = torch.randn_like(qv)
+    lse = torch.zeros(1, 8, 64, device="cuda", dtype=torch.float32)
+    idx = torch.randint(0, 128, (1, 8, 128), device="cuda", dtype=torch.int32)
+    with pytest.raises(ValueError, match="bfloat16"):
+        sparse_mla_bwd(dout.half(), out.half(), qv.half(), v.half(), lse, idx, q=q.half(), k=k.half())
+    with pytest.raises(ValueError, match="o_lo.dtype"):
+        sparse_mla_bwd(dout, out, qv, v, lse, idx, q=q, k=k, o_lo=out.half())
+
+
+@pytest.mark.parametrize("det", [False, True])
+@pytest.mark.parametrize("varlen", [False, True])
+def test_empty_queries(det, varlen):
+    """Empty query inputs return cleanly and preserve preallocated dK/dV buffers untouched."""
+    q_lead, k_lead = ((0,), (64,)) if varlen else ((1, 0), (1, 64))
+    q, qv, k, v, dout, sink, _ = _make_operands(q_lead, k_lead, 64, sink=True)
+    out = torch.empty_like(qv)
+    lse = torch.empty(*q_lead, 64, device="cuda", dtype=torch.float32)
+    idx = torch.empty(*q_lead, 128, device="cuda", dtype=torch.int32)
+    cu_q, cu_k = (_cu([0, 0]), _cu([32, 32])) if varlen else (None, None)
+
+    dq, dk, dv, dqv, dsink = sparse_mla_bwd(
+        dout,
+        out,
+        qv,
+        v,
+        lse,
+        idx,
+        q=q,
+        k=k,
+        cu_seqlens_q=cu_q,
+        cu_seqlens_k=cu_k,
+        attention_sink=sink,
+        deterministic=det,
+    )
+    assert dq.shape == q.shape and dqv.shape == qv.shape
+    assert torch.count_nonzero(dk) == 0 and torch.count_nonzero(dv) == 0 and torch.count_nonzero(dsink) == 0
+
+    dv_pre, dk_pre = torch.full_like(v, 0.5, dtype=torch.float32), torch.full_like(k, -0.25, dtype=torch.float32)
+    _, dk2, dv2, _, _ = sparse_mla_bwd(
+        dout,
+        out,
+        qv,
+        v,
+        lse,
+        idx,
+        q=q,
+        k=k,
+        cu_seqlens_q=cu_q,
+        cu_seqlens_k=cu_k,
+        deterministic=det,
+        dk=dk_pre,
+        dv=dv_pre,
+    )
+    assert dv2 is dv_pre and dk2 is dk_pre
+    assert torch.equal(dv2, torch.full_like(v, 0.5, dtype=torch.float32))
+    assert torch.equal(dk2, torch.full_like(k, -0.25, dtype=torch.float32))
+
+
+@pytest.mark.parametrize("det", [False, True])
+def test_varlen_zero_len_k_doc(det):
+    """Varlen document with len_k == 0 and len_q > 0 must mask all keys cleanly."""
+    torch.manual_seed(404 + int(det))
+    q_lens, k_lens = [12, 8, 16], [128, 0, 192]
+    cu_q, cu_k = _cu(q_lens), _cu(k_lens)
+    q, qv, k, v, dout, sink, scale = _make_operands((int(cu_q[-1]),), (int(cu_k[-1]),), 128, sink=True)
+    idx = torch.cat(
+        [torch.randint(0, kl or 16, (ql, 128), device="cuda", dtype=torch.int32) for ql, kl in zip(q_lens, k_lens)],
+        dim=0,
+    )
+    out, o_lo, lse, _, _, *refs = _ref_mla_bwd_varlen(q, qv, k, v, idx, dout, cu_q, cu_k, scale, sink=sink)
+    grads = sparse_mla_bwd(
+        dout,
+        out,
+        qv,
+        v,
+        lse,
+        idx,
+        q=q,
+        k=k,
+        o_lo=o_lo,
+        softmax_scale=scale,
+        cu_seqlens_q=cu_q,
+        cu_seqlens_k=cu_k,
+        attention_sink=sink,
+        recompute_p=True,
+        deterministic=det,
+    )
+    torch.cuda.synchronize()
+    _assert_grads_close(*grads, *refs)
+
+
+def test_dynamic_shape_compile_reuse():
+    """Verify dynamic shapes reuse compiles across non-det, det, varlen, preprocess, dsink, and load-P hdim."""
+    caches = (compile_main_bwd, compile_dq_dqv_bwd, compile_dk_bwd, compile_preprocess, compile_dsink_reduce)
+    for fn in caches:
+        fn.cache_clear()
+    sizes = lambda: tuple(fn.cache_info().currsize for fn in caches)
+
+    def _run(q_lead, k_lead, K, *, det, recompute_p=True, D=64, cu_q=None, cu_k=None):
+        q, qv, k, v, dout, sink, scale = _make_operands(q_lead, k_lead, 128, D, sink=True)
+        out = torch.randn_like(qv)
+        lse = torch.zeros(*q_lead, 128, device="cuda", dtype=torch.float32)
+        sk_bound = int(min(cu_k[1:] - cu_k[:-1])) if cu_k is not None else k_lead[-1]
+        idx = torch.randint(0, sk_bound, (*q_lead, K), device="cuda", dtype=torch.int32)
+        p = None if recompute_p else torch.zeros(*q_lead, 128, K, device="cuda", dtype=BF16)
+        rm = None if recompute_p else torch.zeros(*q_lead, K // 128, 128, device="cuda", dtype=torch.float32)
+        sparse_mla_bwd(
+            dout,
+            out,
+            qv,
+            v,
+            lse,
+            idx,
+            q=q,
+            k=k,
+            p=p,
+            row_max=rm,
+            softmax_scale=scale,
+            cu_seqlens_q=cu_q,
+            cu_seqlens_k=cu_k,
+            attention_sink=sink,
+            recompute_p=recompute_p,
+            deterministic=det,
+        )
+        torch.cuda.synchronize()
+
+    for det in (False, True):
+        _run((1, 1), (1, 128), 128, det=det)
+        before = sizes()
+        for B, Sq, Sk, K in [(1, 16, 256, 256), (2, 17, 300, 128), (3, 32, 512, 512)]:
+            _run((B, Sq), (B, Sk), K, det=det)
+        assert sizes() == before
+
+    _run((1,), (128,), 128, det=True, cu_q=_cu([1]), cu_k=_cu([128]))
+    before = sizes()
+    for ql, kl, K in [([16, 16], [128, 256], 256), ([5, 17, 9], [140, 200, 180], 384)]:
+        _run((sum(ql),), (sum(kl),), K, det=True, cu_q=_cu(ql), cu_k=_cu(kl))
+    assert sizes() == before
+
+    # recompute_p=False must not fragment compile_main_bwd cache on unused hdim (0 vs 64).
+    _run((1, 8), (1, 128), 128, det=False, recompute_p=False, D=0)
+    main_before = compile_main_bwd.cache_info().currsize
+    _run((1, 8), (1, 128), 128, det=False, recompute_p=False, D=64)
+    assert compile_main_bwd.cache_info().currsize == main_before
+
+
+@pytest.mark.parametrize("recompute_p", [True, False])
+def test_large_logit_recompute_and_load_p(recompute_p):
+    """Natural-logit centering before LOG2_E prevents exp2 overflow/underflow at q=kv=16000."""
+    B, Sq, Sk, H, D, K, scale = 1, 2, 16, 64, 64, 128, 1.75
+    qv = torch.full((B, Sq, H, DV), 16000.0, device="cuda", dtype=BF16)
+    v = torch.full((B, Sk, 1, DV), 16000.0, device="cuda", dtype=BF16)
+    q = torch.full((B, Sq, H, D), 16000.0, device="cuda", dtype=BF16)
+    k = torch.full((B, Sk, 1, D), 16000.0, device="cuda", dtype=BF16)
+    idx = torch.full((B, Sq, K), -1, device="cuda", dtype=torch.int32)
+    idx[:, :, 0] = 0
+    raw_dot = float((D + DV) * 16000 * 16000)
+    lse = torch.full((B, Sq, H), raw_dot * scale, device="cuda", dtype=torch.float32)
+    out = torch.full((B, Sq, H, DV), 16000.0, device="cuda", dtype=BF16)
+    dout = torch.ones((B, Sq, H, DV), device="cuda", dtype=BF16)
+    p = torch.zeros((B, Sq, H, K), device="cuda", dtype=BF16)
+    p[:, :, :, 0] = 1.0
+    row_max = torch.full((B, Sq, K // 128, H), raw_dot, device="cuda", dtype=torch.float32)
+    sink = torch.full((H,), -1e9, device="cuda", dtype=torch.float32)
+
+    dq, dk, dv, dqv, dsink = sparse_mla_bwd(
+        dout,
+        out,
+        qv,
+        v,
+        lse,
+        idx,
+        q=q,
+        k=k,
+        p=None if recompute_p else p,
+        row_max=None if recompute_p else row_max,
+        softmax_scale=scale,
+        attention_sink=sink,
+        recompute_p=recompute_p,
+    )
+    assert all(torch.isfinite(g).all() for g in (dq, dk, dv, dqv, dsink))
+    torch.testing.assert_close(
+        dv[0, 0, 0], torch.full((DV,), float(Sq * H), device="cuda", dtype=torch.float32), atol=1.0, rtol=1e-2
+    )
+
+
+def test_packed_capacity_tail_nan_does_not_contaminate_dsink():
+    """Inactive packed capacity rows (>= live_cu_seqlens_q[-1]) must not poison dSink."""
+    qv = torch.zeros((2, 1, DV), device="cuda", dtype=BF16)
+    v = torch.ones((2, 1, DV), device="cuda", dtype=BF16)
+    out = torch.full((2, 1, DV), 0.5, device="cuda", dtype=BF16)
+    dout = torch.tensor([1.0, 0.0], device="cuda", dtype=BF16).view(2, 1, 1).expand(2, 1, DV).contiguous()
+    lse = torch.full((2, 1), float(torch.log(torch.tensor(2.0))), device="cuda", dtype=torch.float32)
+    idx = torch.full((2, 128), -1, device="cuda", dtype=torch.int32)
+    idx[0, 0] = 0
+    cu_q, live_cu_q = _cu([1, 1]), _cu([1])
+    sink = torch.zeros((1,), device="cuda", dtype=torch.float32)
+
+    _, _, _, _, dsink_clean = sparse_mla_bwd(
+        dout,
+        out,
+        qv,
+        v,
+        lse,
+        idx,
+        softmax_scale=1.0,
+        cu_seqlens_q=cu_q,
+        cu_seqlens_k=cu_q,
+        live_cu_seqlens_q=live_cu_q,
+        attention_sink=sink,
+    )
+    out_nan = out.clone()
+    out_nan[1] = float("nan")
+    _, _, _, _, dsink_nan = sparse_mla_bwd(
+        dout,
+        out_nan,
+        qv,
+        v,
+        lse,
+        idx,
+        softmax_scale=1.0,
+        cu_seqlens_q=cu_q,
+        cu_seqlens_k=cu_q,
+        live_cu_seqlens_q=live_cu_q,
+        attention_sink=sink,
+    )
+    assert torch.isfinite(dsink_nan).all()
+    torch.testing.assert_close(dsink_nan, dsink_clean, atol=0, rtol=0)
+
+
+def test_score_accumulation_order_matches_forward_under_cancellation():
+    """Recompute-P must accumulate RoPE before latent halves so cancelling terms match forward LSE."""
+    q = torch.zeros(1, 1, 64, DV, dtype=BF16, device="cuda")
+    kv = torch.zeros(1, 4, 1, DV, dtype=BF16, device="cuda")
+    q_rope = torch.zeros(1, 1, 64, 64, dtype=BF16, device="cuda")
+    k_rope = torch.zeros(1, 4, 1, 64, dtype=BF16, device="cuda")
+    q[:, :, :, 0], q[:, :, :, 256] = 16384.0, 16384.0
+    kv[:, :2, :, 0], kv[:, :2, :, 256], kv[:, :2, :, 1] = 2048.0, -2048.0, 1.0
+    q_rope[:, :, :, 0], k_rope[:, :2, :, 0] = 1.0, -1.0
+    idx = torch.full((1, 1, 128), -1, dtype=torch.int32, device="cuda")
+    idx[0, 0, 0], idx[0, 0, 1] = 0, 1
+
+    out, lse, saved_p, row_max, o_lo = sparse_mla_fwd(
+        q, kv, idx, q_rope=q_rope, k_rope=k_rope, softmax_scale=1.0, return_p=True
+    )
+    dout = torch.zeros_like(out)
+    dout[:, :, :, 1] = 1.0
+    _, _, dv_saved, _, _ = sparse_mla_bwd(
+        dout,
+        out,
+        q,
+        kv,
+        lse,
+        idx,
+        q=q_rope,
+        k=k_rope,
+        softmax_scale=1.0,
+        p=saved_p,
+        row_max=row_max,
+        o_lo=o_lo,
+        recompute_p=False,
+    )
+    _, _, dv_recomp, _, _ = sparse_mla_bwd(
+        dout,
+        out,
+        q,
+        kv,
+        lse,
+        idx,
+        q=q_rope,
+        k=k_rope,
+        softmax_scale=1.0,
+        recompute_p=True,
+    )
+    expected = torch.tensor([32.0, 32.0], device="cuda")
+    torch.testing.assert_close(dv_saved[0, :2, 0, 1], expected, atol=0, rtol=0)
+    torch.testing.assert_close(dv_recomp[0, :2, 0, 1], expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("det", [False, True])
+def test_direct_varlen_packed_tail_past_cu_seqlens_checked(det):
+    """Direct launcher with unextended cu_seqlens and extra packed tail rows must not read OOB."""
+    torch.manual_seed(77 + int(det))
+    live_q, pad_q, total_k = 6, 4, 16
+    cu_q, cu_k = _cu([3, 3]), _cu([8, 8])
+    q, qv, k, v, dout, _, scale = _make_operands((live_q + pad_q,), (total_k,), 128)
+    idx = torch.randint(0, 8, (live_q + pad_q, 128), device="cuda", dtype=torch.int32)
+    out, lse, _, _, o_lo = sparse_mla_fwd(
+        qv,
+        v,
+        idx,
+        q_rope=q,
+        k_rope=k,
+        softmax_scale=scale,
+        causal=True,
+        cu_seqlens_q=cu_q,
+        cu_seqlens_k=cu_k,
+        save_o_lo=True,
+    )
+    _, _, _, _, _, *refs = _ref_mla_bwd_varlen(
+        q[:live_q], qv[:live_q], k, v, idx[:live_q], dout[:live_q], cu_q, cu_k, scale, causal=True
+    )
+    dq, dk, dv, dqv, _ = sparse_mla_bwd(
+        dout,
+        out,
+        qv,
+        v,
+        lse,
+        idx,
+        q=q,
+        k=k,
+        o_lo=o_lo,
+        softmax_scale=scale,
+        causal=True,
+        cu_seqlens_q=cu_q,
+        cu_seqlens_k=cu_k,
+        deterministic=det,
+        checked=True,
+    )
+    _assert_grads_close(dq[:live_q], dk, dv, dqv[:live_q], None, *refs)
+    assert torch.count_nonzero(dq[live_q:]) == 0 and torch.count_nonzero(dqv[live_q:]) == 0
+
+
+@pytest.mark.parametrize("saved_p", [False, True], ids=["recompute-p", "saved-p"])
+@pytest.mark.parametrize("token_chunk", [None, 1], ids=["unchunked", "chunk1"])
+def test_causal_dq_ignores_nan_future_keys(saved_p, token_chunk):
+    """dQ/dQv/dK must enforce the same causal upper bound as forward (including chunked causal)."""
+    q = torch.ones((1, 2, 1, 64), device="cuda", dtype=BF16)
+    qv = torch.ones((1, 2, 1, DV), device="cuda", dtype=BF16)
+    k = torch.ones((1, 2, 1, 64), device="cuda", dtype=BF16)
+    v = torch.ones((1, 2, 1, DV), device="cuda", dtype=BF16)
+    k[:, 1], v[:, 1] = float("nan"), float("nan")
+    idx = torch.full((1, 2, 128), -1, device="cuda", dtype=torch.int32)
+    idx[0, 0, 0], idx[0, 0, 1], idx[0, 1, 0] = 0, 1, 0
+    out, lse, p_buf, row_max, o_lo = sparse_mla_fwd(
+        qv, v, idx, q_rope=q, k_rope=k, softmax_scale=1.0, causal=True, return_p=saved_p, save_o_lo=True
+    )
+    assert torch.isfinite(out).all()
+    dq, dk, dv, dqv, _ = sparse_mla_bwd(
+        torch.ones_like(out),
+        out,
+        qv,
+        v,
+        lse,
+        idx,
+        q=q,
+        k=k,
+        o_lo=o_lo,
+        p=p_buf if saved_p else None,
+        row_max=row_max if saved_p else None,
+        recompute_p=not saved_p,
+        softmax_scale=1.0,
+        causal=True,
+        token_chunk=token_chunk,
+    )
+    assert torch.isfinite(dq).all() and torch.isfinite(dqv).all()
+    assert torch.count_nonzero(dq[:, 0]) == 0 and torch.count_nonzero(dqv[:, 0]) == 0
+    assert torch.count_nonzero(dk[:, 1]) == 0 and torch.count_nonzero(dv[:, 1]) == 0
+
+
+def test_saved_p_rejects_mismatched_tape_shapes():
+    q = torch.zeros((1, 2, 1, DV), device="cuda", dtype=BF16)
+    v = torch.zeros((1, 4, 1, DV), device="cuda", dtype=BF16)
+    lse = torch.zeros((1, 2, 1), device="cuda", dtype=torch.float32)
+    idx = torch.zeros((1, 2, 256), device="cuda", dtype=torch.int32)
+    p_ok = torch.zeros((1, 2, 1, 256), device="cuda", dtype=BF16)
+    rm_short = torch.zeros((1, 2, 1, 1), device="cuda", dtype=torch.float32)  # needs 256 // 128 == 2 groups
+    with pytest.raises(ValueError, match="row_max.shape"):
+        sparse_mla_bwd(q, q, q, v, lse, idx, p=p_ok, row_max=rm_short, recompute_p=False, softmax_scale=1.0)
+    with pytest.raises(ValueError, match="p.shape"):
+        sparse_mla_bwd(
+            q,
+            q,
+            q,
+            v,
+            lse,
+            idx,
+            p=p_ok[..., :128],
+            row_max=torch.zeros((1, 2, 2, 1), device="cuda"),
+            recompute_p=False,
+            softmax_scale=1.0,
+        )
+
+
+def test_mla_bwd_64bit_addressing_ptx(tmp_path):
+    """Preprocess, dQ/dQv gather, and dK scatter must use 64-bit coordinate math (no 32-bit stride overflow)."""
+    import re
+
+    import cutlass
+
+    from attn_gym.sparse.gather_attn.impl.warpdrive_mla_bwd.dk import SparseMlaBwdDkKernel
+    from attn_gym.sparse.gather_attn.impl.warpdrive_mla_bwd.dq_dqv import SparseMlaBwdDqDqvKernel
+    from attn_gym.warpdrive.cache.target import CompileTarget, compile_target_scope
+    from attn_gym.warpdrive.ptx_check import capture_ptx, read_ptx
+
+    cases = [
+        (
+            "preprocess_h128",
+            lambda: compile_preprocess.__wrapped__(
+                SparseMlaBwdPreprocessKernel.get_or_build(cutlass.BFloat16, 128, 512, True, True)
+            ),
+        ),
+        (
+            "dq_dqv_h64_varlen",
+            lambda: compile_dq_dqv_bwd.__wrapped__(
+                SparseMlaBwdDqDqvKernel.get_or_build(cutlass.BFloat16, 64, 64, 512, True, True)
+            ),
+        ),
+        (
+            "dk_h128_det",
+            lambda: compile_dk_bwd.__wrapped__(
+                SparseMlaBwdDkKernel.get_or_build(cutlass.BFloat16, 128, 64, False, True, True)
+            ),
+        ),
+    ]
+    bad_bf16 = re.compile(r"mul\.wide\.s32\s+%rd\d+,\s*%r\d+,\s*2;")
+    bad_shift_widen = re.compile(
+        r"shl\.b32\s+%r\d+,\s*%r\d+,\s*(6|9|16);\s*\n\s*(?:add\.s32|or\.b32)[^\n]*\n\s*mul\.wide\.[su]32"
+    )
+    good_64 = re.compile(r"shl\.b64|mul\.lo\.s64|mad\.lo\.s64")
+    for name, fn in cases:
+        sub = tmp_path / name
+        sub.mkdir()
+        with compile_target_scope(CompileTarget("cuda", configured_arch="sm_103a")), capture_ptx(sub) as out:
+            fn()
+        ptx = read_ptx(next(out.glob("*.ptx")))
+        assert good_64.search(ptx), f"{name} missing 64-bit GMEM offset math"
+        assert not bad_bf16.search(ptx), f"{name} emitted 32-bit BF16 GMEM offset widening"
+        if name != "dq_dqv_h64_varlen":  # dq_dqv intra-top_k index tile load is bounded by top_k
+            assert not bad_shift_widen.search(ptx), f"{name} emitted 32-bit shifted-stride widening"
+
+
+def test_choose_det_num_workers_bounds():
+    from attn_gym.sparse._warpdrive_det_reduce import choose_det_num_workers
+
+    assert choose_det_num_workers(0, 148, 1024) == 1
+    assert choose_det_num_workers(4, 148, 1024) == 4
+    assert choose_det_num_workers(1000, 148, 1024) == 148
+    assert choose_det_num_workers(1000, 148, 100, workspace_budget_bytes=1000) == 2
+    assert choose_det_num_workers(1000, 148, 1000, workspace_budget_bytes=100) == 1
+
+
+@pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize(
+    "num_workers,num_elems,accumulate,checked",
+    [(1, 16, False, True), (7, 512, True, True), (5, 13, False, True), (9, 515, True, True), (16, 1024, False, False)],
+)
+def test_reduce_deterministic_accum_bitwise_oracle(out_dtype, num_workers, num_elems, accumulate, checked):
+    from attn_gym.sparse._warpdrive_det_reduce import reduce_deterministic_accum
+
+    gen = torch.Generator(device="cuda").manual_seed(42)
+    accum = torch.randn((num_workers, num_elems), dtype=torch.float32, device="cuda", generator=gen)
+    init = torch.randn((num_elems,), dtype=out_dtype, device="cuda", generator=gen)
+    out = init.clone() if accumulate else torch.empty((num_elems,), dtype=out_dtype, device="cuda")
+    reduce_deterministic_accum(accum, out, accumulate=accumulate, checked=checked)
+    ref = init.to(torch.float32) if accumulate else torch.zeros((num_elems,), dtype=torch.float32, device="cuda")
+    for w in range(num_workers):
+        ref = ref + accum[w]
+    assert torch.equal(out, ref.to(out_dtype))
+
+
+def test_reduce_deterministic_accum_cache_and_validation():
+    from attn_gym.sparse._warpdrive_det_reduce import compile_deterministic_reduce, reduce_deterministic_accum
+
+    compile_deterministic_reduce.cache_clear()
+    for num_workers, num_elems in [(1, 1), (4, 16), (7, 515), (9, 1024)]:
+        reduce_deterministic_accum(
+            torch.ones((num_workers, num_elems), dtype=torch.float32, device="cuda"),
+            torch.empty((num_elems,), dtype=torch.float32, device="cuda"),
+        )
+    info = compile_deterministic_reduce.cache_info()
+    assert info.currsize == 1 and info.hits + info.misses == 4
+
+    a = torch.arange(258, device="cuda", dtype=torch.float32).view(2, 129)
+    with pytest.raises(ValueError, match="overlap"):
+        reduce_deterministic_accum(a, a.flatten()[128:257])
+    with pytest.raises(ValueError, match="must match out.shape"):
+        reduce_deterministic_accum(
+            torch.zeros((2, 8), device="cuda", dtype=torch.float32),
+            torch.zeros((4,), device="cuda", dtype=torch.float32),
+        )
+
+
+def test_reduce_deterministic_accum_ptx_vectorized_and_64bit(tmp_path):
+    """Lock in 128-bit TensorSSA vector loads/stores and full 64-bit length ABI."""
+    import cutlass
+
+    from attn_gym.sparse._warpdrive_det_reduce import (
+        DeterministicAccumReduceKernel,
+        compile_deterministic_reduce,
+    )
+    from attn_gym.warpdrive.cache.target import compile_target_scope, detect_compile_target
+    from attn_gym.warpdrive.ptx_check import capture_ptx, read_ptx
+
+    op = DeterministicAccumReduceKernel.get_or_build(cutlass.Float32, accumulate=False, checked=False)
+    with compile_target_scope(detect_compile_target(torch.cuda.current_device())), capture_ptx(tmp_path) as out:
+        compile_deterministic_reduce.__wrapped__(op)
+    ptx = read_ptx(next(out.glob("*.ptx")))
+    assert any(op_ld in ptx for op_ld in ("ld.global.v2.b64", "ld.global.v4.b32", "ld.global.v4.f32"))
+    assert any(op_st in ptx for op_st in ("st.global.v2.b64", "st.global.v4.b32", "st.global.v4.f32"))
+    assert "oi64" in ptx and ".param .u64" in ptx
+
+
+def test_preallocated_output_overlap_rejected():
+    """Preallocated gradient buffers overlapping live inputs or each other must fail loudly."""
+    qv = torch.zeros((1, 2, 128, DV), device="cuda", dtype=BF16)
+    q = torch.zeros((1, 2, 128, 64), device="cuda", dtype=BF16)
+    v = torch.zeros((1, 4, 1, DV), device="cuda", dtype=BF16)
+    k = torch.zeros((1, 4, 1, 64), device="cuda", dtype=BF16)
+    lse = torch.zeros((1, 2, 128), device="cuda", dtype=torch.float32)
+    idx = torch.zeros((1, 2, 128), device="cuda", dtype=torch.int32)
+    with pytest.raises(ValueError, match="overlap"):
+        sparse_mla_bwd(qv, qv, qv, v, lse, idx, q=q, k=k, dq=q, softmax_scale=1.0)
+    v_big = torch.zeros((1, 2, 128, DV), device="cuda", dtype=BF16)
+    v_alias = v_big.view(-1)[: 4 * DV].view(1, 4, 1, DV)
+    k_big = torch.zeros((1, 2, 128, 64), device="cuda", dtype=BF16)
+    k_alias = k_big.view(-1)[: 4 * 64].view(1, 4, 1, 64)
+    with pytest.raises(ValueError, match="overlap"):
+        sparse_mla_bwd(qv, qv, qv, v_alias, lse, idx, q=q, k=k, dqv=v_big, softmax_scale=1.0)
+    with pytest.raises(ValueError, match="overlap"):
+        sparse_mla_bwd(qv, qv, qv, v, lse, idx, q=q, k=k_alias, dq=k_big, softmax_scale=1.0)
+    shared = torch.zeros((1, 2, 128, DV), device="cuda", dtype=BF16)
+    with pytest.raises(ValueError, match="overlap"):
+        sparse_mla_bwd(
+            qv,
+            qv,
+            qv,
+            v,
+            lse,
+            idx,
+            q=q,
+            k=k,
+            dqv=shared,
+            dq=shared.view(-1)[: q.numel()].view_as(q),
+            softmax_scale=1.0,
+        )
+
+
+def test_cuda_graph_capture_and_replay():
+    """sparse_mla_bwd launch path is capture-safe and replays cleanly with mutated input buffers."""
+    torch.manual_seed(0)
+    b, sq, sk, h, top_k = 1, 4, 64, 64, 128
+    qv = torch.randn((b, sq, h, DV), device="cuda", dtype=BF16) * 0.2
+    q = torch.randn((b, sq, h, 64), device="cuda", dtype=BF16) * 0.2
+    v = torch.randn((b, sk, 1, DV), device="cuda", dtype=BF16) * 0.2
+    k = torch.randn((b, sk, 1, 64), device="cuda", dtype=BF16) * 0.2
+    idx = torch.randint(0, sk, (b, sq, top_k), device="cuda", dtype=torch.int32)
+    out, lse, _, _, o_lo = sparse_mla_fwd(qv, v, idx, q_rope=q, k_rope=k, causal=True, save_o_lo=True)
+    dout = torch.randn_like(out)
+    # Warm up compilation outside graph capture.
+    sparse_mla_bwd(dout, out, qv, v, lse, idx, q=q, k=k, o_lo=o_lo, causal=True, deterministic=True)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        grads_g = sparse_mla_bwd(dout, out, qv, v, lse, idx, q=q, k=k, o_lo=o_lo, causal=True, deterministic=True)
+    dout.mul_(0.5)
+    graph.replay()
+    grads_e = sparse_mla_bwd(dout, out, qv, v, lse, idx, q=q, k=k, o_lo=o_lo, causal=True, deterministic=True)
+    for g_graph, g_eager in zip(grads_g[:4], grads_e[:4], strict=True):
+        torch.testing.assert_close(g_graph, g_eager, atol=0, rtol=0)
