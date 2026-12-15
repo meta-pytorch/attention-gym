@@ -268,7 +268,7 @@ def test_strict_mode_raises_on_a_missing_fence():
 def test_refilled_ring_verdicts(fence, mode, expected):
     op = RefilledRing(fence, mode)
     assert trace(op) == []
-    assert verdict(op, "ring", "release_fence") == expected
+    assert verdict(op, "ring", "release_fence") == expected, op.describe()
     if mode == "opted_out":
         assert "unchecked fence @" in op.describe()
 
@@ -467,6 +467,192 @@ def test_fenced_umma_commit_syncs_the_warp_after_the_fence(tmp_path):
     for commit in commits:
         fence = max(i for i in range(commit) if "fence.proxy.async" in lines[i])
         assert any("bar.warp.sync" in line for line in lines[fence:commit]), "\n".join(lines[fence : commit + 1])
+
+
+class UmmaSmemRead(Model):
+    """Per-role TMA ring with Umma and Threads consumers; ``mma`` may read the stage generically,
+    through ``h.data``, or through another channel bound to an ``overlaps=`` alias."""
+
+    alias_check = "strict"
+
+    def __init__(self, mode):
+        self.mode = mode
+        self.smem_plan = SmemPlan()
+        x = self.smem_plan.buffer("X", cutlass.Int32, align=128)
+        y = self.smem_plan.buffer("Y", cutlass.Int32, align=128, overlaps=x)
+        self.ring = Ring(2, Tma(128), {"mma": Umma, "cuda": Threads}, buffer=x, release_fence="smem_async")
+        self.b = Ring(2, Threads, Threads, buffer=y)
+
+    def layouts(self):
+        return {"X": cute.make_layout((32, 2)), "Y": cute.make_layout((32, 2))}
+
+    @role(warps=0)
+    @cute.jit
+    def load(self, ctx, *, ring: Producer, b: Producer):
+        for _ in cutlass.range(ctx.n, unroll=1):
+            with ring.produce():
+                pass
+            with b.produce():
+                pass
+        return ring, b
+
+    @role(warps=1)
+    @cute.jit
+    def mma(self, ctx, *, ring: Consumer, b: Consumer):
+        for _ in cutlass.range(ctx.n, unroll=1):
+            with ring.consume() as h:
+                if cutlass.const_expr(self.mode == "generic"):
+                    h.access(read=True)
+                elif cutlass.const_expr(self.mode == "raw"):
+                    _ = h.data
+                h.access(read=True, by="umma")
+            with b.consume() as hb:
+                if cutlass.const_expr(self.mode == "overlap"):
+                    hb.access(read=True)
+                elif cutlass.const_expr(self.mode == "raw_overlap"):
+                    _ = hb.data
+        return ring, b
+
+    @role(warps=2)
+    @cute.jit
+    def cuda(self, ctx, *, ring: Consumer):
+        for _ in cutlass.range(ctx.n, unroll=1):
+            with ring.consume() as h:
+                h.access(read=True)
+        return ring
+
+
+UMMA_GENERIC = "an Umma role's generic access is not checked"
+UMMA_TMEM = "an Umma role's TMEM load or store is not checked"
+SPAN_HELD = "may run while the span still holds the stage"
+
+
+@pytest.mark.parametrize(
+    "mode, expected, reason",
+    [
+        pytest.param("generic", "unverified", UMMA_GENERIC, id="generic"),
+        pytest.param("raw", "unverified", "raw access by mma", id="raw"),
+        pytest.param("overlap", "unverified", UMMA_GENERIC, id="overlap"),
+        pytest.param("raw_overlap", "unverified", "raw access by mma", id="raw_overlap"),
+        pytest.param("umma_only", "covered", None, id="umma_only"),
+    ],
+)
+def test_umma_role_generic_smem_accesses(mode, expected, reason):
+    op = UmmaSmemRead(mode)
+    assert trace(op) == []
+    assert verdict(op, "ring", "release_fence") == expected, op.describe()
+    assert reason is None or reason in op.describe(), op.describe()
+
+
+class TmemExplicitFence(Model):
+    """Explicit TMEM release fences: an Umma role's ``tcgen05.ld`` and a Threads role's TMEM read
+    in a span loop outside ``begin(i)..release(i)`` must not report ``covered``."""
+
+    alias_check = "warn"
+
+    def __init__(self, mode, release_fence):
+        self.mode = mode
+        self.tmem_plan = TmemPlan().region("P", 64).region("Q", 64)
+        self.ring = Ring(2, Umma, {"mma": Umma, "cuda": Threads}, release_fence=release_fence)
+
+    def layouts(self):
+        return {}
+
+    @role(warps=0)
+    @cute.jit
+    def prod(self, ctx, *, ring: Producer, tmem: Tmem):
+        for _ in cutlass.range(ctx.n, unroll=1):
+            with ring.produce():
+                tmem.access("P", write=True, by="umma")
+                tmem.access("Q", read=True, by="umma")
+        return ring
+
+    @role(warps=1)
+    @cute.jit
+    def mma(self, ctx, *, ring: Consumer, tmem: Tmem):
+        for _ in cutlass.range(ctx.n, unroll=1):
+            with ring.consume():
+                if cutlass.const_expr(self.mode == "umma_load"):
+                    tmem.access("P", read=True)
+        return ring
+
+    @role(warps=range(4, 8))
+    @cute.jit
+    def cuda(self, ctx, *, ring: Consumer, tmem: Tmem):
+        for _ in cutlass.range(ctx.n, unroll=1):
+            sp = ring.span()
+            for i in cutlass.range(2):
+                if cutlass.const_expr(self.mode == "span_outside"):
+                    if i == 1:
+                        tmem.access("P", read=True)
+                elif cutlass.const_expr(self.mode == "span_outside_raw"):
+                    if i == 1:
+                        _ = tmem.cols("P")
+                sp.begin(i)
+                tmem.access("Q", write=True)
+                if cutlass.const_expr(self.mode not in ("span_outside", "span_outside_raw")):
+                    tmem.access("P", read=True)
+                sp.release(i)
+        return ring
+
+
+@pytest.mark.parametrize(
+    "mode, fence, expected, reason",
+    [
+        pytest.param("umma_load", ("tmem_store", "tmem_load"), "unverified", UMMA_TMEM, id="umma_load"),
+        pytest.param("span_outside", "tmem_store", "unverified", SPAN_HELD, id="span_outside"),
+        pytest.param("span_outside_raw", "tmem_store", "unverified", SPAN_HELD, id="span_outside_raw"),
+        pytest.param("covered", ("tmem_store", "tmem_load"), "covered", None, id="covered"),
+    ],
+)
+def test_umma_and_span_tmem_explicit_fences(mode, fence, expected, reason):
+    op = TmemExplicitFence(mode, fence)
+    assert trace(op) == []
+    assert verdict(op, "ring", "release_fence") == expected, op.describe()
+    assert reason is None or reason in op.describe(), op.describe()
+
+
+class PeerSpanHidesTmemStore(Model):
+    """The Threads producer loads P with no ``tmem_load`` fence; the consumer overwrites P in its
+    span after ``release(i)`` (still holding the stage in trip 0), so the producer's side must be
+    ``unverified`` rather than ``covered``."""
+
+    alias_check = "warn"
+
+    def __init__(self):
+        self.tmem_plan = TmemPlan().region("P", 64)
+        self.ring = Ring(1, Threads, Threads, commit_fence=(), release_fence="tmem_store")
+
+    def layouts(self):
+        return {}
+
+    @role(warps=range(4))
+    @cute.jit
+    def prod(self, ctx, *, ring: Producer, tmem: Tmem):
+        for _ in cutlass.range(ctx.n, unroll=1):
+            with ring.produce():
+                tmem.access("P", read=True)
+        return ring
+
+    @role(warps=range(4, 8))
+    @cute.jit
+    def cons(self, ctx, *, ring: Consumer, tmem: Tmem):
+        for _ in cutlass.range(ctx.n, unroll=1):
+            sp = ring.span()
+            for i in cutlass.range(2):
+                sp.begin(i)
+                tmem.access("P", read=True)
+                sp.release(i)
+                if i == 0:
+                    tmem.access("P", write=True)
+        return ring
+
+
+def test_peer_span_tmem_use_leaves_the_other_side_unverified():
+    op = PeerSpanHidesTmemStore()
+    assert trace(op) == []
+    assert verdict(op, "ring", "commit_fence") == "unverified", op.describe()
+    assert SPAN_HELD in op.describe(), op.describe()
 
 
 @pytest.mark.parametrize("annotation", ["raw", "missing"])

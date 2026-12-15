@@ -723,7 +723,10 @@ def _unaudited(module: str, op) -> list[str]:
     report = op._ws_results.fences
     for r in report.results if report else []:
         site = f"{r.channel} {r.key} {'+'.join(r.fences) or 'none'}"
-        unaudited_reason = any(u.startswith((*FENCE_KINDS, "raw access by ")) for u in r.unverified)
+        # Fence kinds, raw accesses, span-loop TMEM uses and an Umma role's generic accesses are audited per
+        # access, not per site.
+        per_access = (*FENCE_KINDS, "raw access by ", "TMEM use by ")
+        unaudited_reason = r.umma_generic or any(u.startswith(per_access) for u in r.unverified)
         if r.status != "covered" and ((module, site) not in FENCE_UNVERIFIED or unaudited_reason):
             out.append(r.describe())
     return out

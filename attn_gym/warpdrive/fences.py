@@ -9,9 +9,12 @@ TMA fills imply SMEM even without ``buffer=``. External sides get no
 default fence. Cross-CTA placement does not change these defaults.
 
 ``check`` checks explicit overrides against annotations recorded while channel handles
-were open, including reuse of a ring's own stage. It uses ``alias.Access`` footprints
-and reports through ``alias_check``. Explicit values replace defaults; the check never
-changes emitted fences.
+were open, including reuse of a ring's own stage. It examines a side's thread roles; an
+Umma role's annotated generic SMEM or TMEM access anywhere in its trace that may overlap the
+channel's stages is always ``unverified``, as is any role's TMEM access in a span's loop after
+the span's last-trip ``commit(i)``/``release(i)``. It uses ``alias.Access`` footprints and
+reports through ``alias_check``. Explicit values replace defaults; the check never changes
+emitted fences.
 """
 
 from __future__ import annotations
@@ -144,15 +147,18 @@ class FenceResult:
     fences: tuple[str, ...]
     missing: list[str] = field(default_factory=list)
     unverified: list[str] = field(default_factory=list)
+    # An Umma role's generic accesses, each unverified; kept apart from other reasons so an audit
+    # of known unverified sides still sees a new one.
+    umma_generic: list[str] = field(default_factory=list)
 
     @property
     def status(self) -> FenceStatus:
-        return MISSING if self.missing else UNVERIFIED if self.unverified else COVERED
+        return MISSING if self.missing else UNVERIFIED if self.unverified or self.umma_generic else COVERED
 
     def describe(self) -> str:
         head = f"  {self.channel} {self.key} {'+'.join(self.fences) or 'none'}  {self.status}"
         lines = [head, *(f"      missing {m}" for m in dict.fromkeys(self.missing))]
-        lines += [f"      unverified: {r}" for r in dict.fromkeys(self.unverified)]
+        lines += [f"      unverified: {r}" for r in dict.fromkeys(self.unverified + self.umma_generic)]
         return "\n".join(lines)
 
 
@@ -285,14 +291,14 @@ def _check_side(view: alias.AccessView, chan, side: str, pairs) -> FenceResult:
     if chan.external == other:
         res.unverified.append(f"external {other}: its accesses are not visible")
         return res
-    signalling = {
-        ri.name for ri, _ in chan.bound(side) if default_access(chan.mechanism(side, ri.role), side).agent == "threads"
-    }
+    agents = {ri.name: default_access(chan.mechanism(side, ri.role), side).agent for ri, _ in chan.bound(side)}
+    signalling = {name for name, agent in agents.items() if agent == "threads"}
+    umma = {name for name, agent in agents.items() if agent == "umma"}
     if not signalling:
         res.unverified.append("no signalling thread role")
     mine = [s for s in view.for_fence_side(chan, producer) if s.role.name in signalling]
     theirs = view.for_fence_side(chan, not producer)
-    for name in signalling:
+    for name in sorted(signalling):
         if not any(s.role.name == name for s in mine):
             res.unverified.append(f"no recorded access by {name} while holding {chan.name}")
     by_name = {role.name: role for role in roles}
@@ -304,16 +310,80 @@ def _check_side(view: alias.AccessView, chan, side: str, pairs) -> FenceResult:
                 continue
             matches = _counterparts(kernel, by_name, s, rec, other, theirs, pairs, res)
             _check_handoff(s, rec, other, matches, res)
-    involved = signalling | {ri.name for ri, _ in chan.bound(other)}
+    # An Umma role's generic accesses are judged role-wide by physical overlap with the channel's
+    # stages, not by the handle that took them: an aliased name, another channel's handle, or a use
+    # after a span's release(i) (which may run on an earlier trip, while the span still holds the
+    # stage) all reach the same bytes.
+    for role in roles:
+        if role.name not in umma:
+            continue
+        for i, ev in enumerate(role.events):
+            if ev.kind == "access" and ev.data["agent"] == "threads" and not ev.opted_out:
+                if _may_hold_stage(kernel, chan, ev.data["storage"]):
+                    s = alias.Access.from_event(kernel, role, i)
+                    res.umma_generic.append(f"{s.describe()}: {_UMMA_SMEM if s.storage[0] == 'smem' else _UMMA_TMEM}")
+    involved = signalling | umma | {ri.name for ri, _ in chan.bound(other)}
     for role in roles:
         if role.name not in involved:
             continue
         if role.raw:
             res.unverified.append(f"raw role {role.name}: its accesses are not visible")
         for ev in role.events:
-            if ev.kind == "raw" and any(h.chan is chan for h in ev.open):
+            if ev.kind != "raw":
+                continue
+            # A raw stage use (h.data) counts by its own channel, not the trace-time open set: one after
+            # a span's release(i) may run on an earlier trip, while the span still holds the stage. An
+            # Umma role's may be a generic access of any buffer overlapping the stages. A raw TMEM view
+            # (tmem.cols) may only address MMA operands, so it counts only while the channel may be held.
+            storage = ev.data["storage"]
+            umma_stage_use = role.name in umma and storage[0] == "smem" and _may_hold_stage(kernel, chan, storage)
+            if umma_stage_use or ev.data.get("chan") == chan.name or any(h.chan is chan for h in ev.open):
                 res.unverified.append(f"raw access by {role.name} @ {ev.site}")
+    for role in roles:
+        res.unverified += _tmem_uses_in_held_spans(role, chan)
     return res
+
+
+def _tmem_uses_in_held_spans(role: alias.RoleEvents, chan) -> list[str]:
+    """A span waits in its counted loop's first trip (``begin(i)``) and signals in the last (an
+    in-loop ``commit(i)``/``release(i)``) or after the loop, so it holds the stage across the whole
+    loop, though the trace opens and closes it in every trip's body. A TMEM access, annotated or
+    raw, in that loop but outside the traced open window (before ``begin(i)`` or after the close)
+    may run while the span holds the stage. Its ordering against either side is unknown, so it
+    leaves both sides of the channel ``unverified``."""
+    loops = [  # (span record, its counted loop's body)
+        (ev.data["handle"], ev.where)
+        for ev in role.events
+        if ev.kind == "open" and ev.data["once"] == "first" and ev.data["handle"].chan is chan
+    ]
+    return [
+        f"TMEM use by {role.name} @ {ev.site} in {chan.name}'s span loop, outside begin(i)..commit(i)/release(i), "
+        "may run while the span still holds the stage"
+        for ev in role.events
+        if ev.kind in ("access", "raw") and ev.data["storage"][0] == "tmem" and not ev.opted_out
+        if any(ev.where[: len(where)] == where and rec not in ev.open for rec, where in loops)
+    ]
+
+
+# An Umma role's MMA access is implied. Its generic accesses need these sequences before the next
+# fill or overwrite, and the trace sees neither each lane's completion nor the warp sync.
+_UMMA_SMEM = (
+    "an Umma role's generic access is not checked: each accessing lane must run fence_async_shared(), the "
+    "warp synchronize (cute.arch.sync_warp()), then the elected lane commit"
+)
+_UMMA_TMEM = (
+    "an Umma role's TMEM load or store is not checked: its tcgen05.commit does not complete tcgen05.ld/st, so "
+    "each accessing lane must wait for it (tcgen05.wait::ld/st) and run tcgen05_before_thread_sync(), and the "
+    "warp synchronize before the elected lane commits"
+)
+
+
+def _may_hold_stage(kernel, chan, storage: tuple[str, str]) -> bool:
+    """Whether ``storage`` may overlap a stage of ``chan``: an SMEM buffer that may share bytes
+    with one the channel binds (``alias.smem_overlap``), or any TMEM region, since no channel
+    binds TMEM."""
+    kind, name = storage
+    return kind == "tmem" or any(alias.smem_overlap(kernel, name, b.name) for b in chan.buffers.values())
 
 
 def check(view: alias.AccessView) -> FenceReport:
