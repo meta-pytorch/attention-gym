@@ -26,13 +26,17 @@ class PagedSparseDecodeKernelOptions(TypedDict, total=False):
     """Override the backend. The warpdrive (CuTe) kernel needs an SM100-family GPU, bfloat16,
     head dims that are multiples of 64 with ``head_dim <= 576`` and
     ``head_dim_v <= min(head_dim, 512)``, and 16-byte aligned rows; explicit ``"cute"`` raises
-    otherwise, without CuTeDSL and with ``batch_invariant``. When omitted, eligible inputs use
-    warpdrive where Triton cannot run (head dims that are not powers of two, such as 576/512, or
-    more than 32 query heads per KV head at ``head_dim = 512``), for ``head_dim = 512`` with
-    more than one query row, at least 64 keys per row and 8192 row-keys, and for
-    ``head_dim = 128`` prefill that Triton would run as query tiles over at least 2048 selected
-    entries; everything else, and every input when CuTeDSL is not installed, uses Triton (see
-    ``impl/routing.py::auto_selects_warpdrive`` for the measurements)."""
+    otherwise or without CuTeDSL. With ``batch_invariant=True``, ``backend="cute"`` launches
+    the shared native warpdrive batch-invariant kernel (bit-identical to ``gather_attn`` with
+    ``backend="cute", batch_invariant=True``); automatic selection with ``batch_invariant=True``
+    prefers Triton where supported and falls back to warpdrive where Triton cannot run (such as
+    ``head_dim=576/head_dim_v=512``). When ``batch_invariant=False`` and ``backend`` is omitted,
+    eligible inputs use warpdrive where Triton cannot run (head dims that are not powers of two,
+    such as 576/512, or more than 32 query heads per KV head at ``head_dim = 512``), for
+    ``head_dim = 512`` with more than one query row, at least 64 keys per row and 8192 row-keys,
+    and for ``head_dim = 128`` prefill that Triton would run as query tiles over at least 2048
+    selected entries; everything else, and every input when CuTeDSL is not installed, uses
+    Triton (see ``impl/routing.py::auto_selects_warpdrive`` for the measurements)."""
 
 
 KERNEL_OPTION_SPEC: KernelOptionSpec = {"batch_invariant": (bool, False), "backend": (("cute", "triton"), None)}
@@ -290,8 +294,12 @@ def paged_sparse_decode(
             split reductions, independent of batch size and graph padding. It preserves
             output/LSE bits and matches batch-invariant ``gather_attn`` for the same
             ordered selected tokens followed by the window, Q/K/V, scale and sink.
-            Head dimensions must be <= 512, and the expanded selection width
-            (``indices.shape[1] * index_block_size``) must fit in int32 for nonempty launches.
+            Triton supports power-of-two head dimensions <= 512; ``backend='cute'`` on
+            SM100-family GPUs supports BF16 64-aligned ``head_dim <= 576`` and
+            ``head_dim_v <= min(head_dim, 512)`` (auto-selected where Triton cannot run, such as
+            ``head_dim=576/head_dim_v=512``) with block-table capacities < 2**31. The expanded
+            selection width (``indices.shape[1] * index_block_size``) must fit in int32 for
+            nonempty launches.
             Defaults to False. The guarantee assumes one GPU model and software stack.
             ``{"backend": "cute" | "triton"}`` selects the fused backend. Reference validates
             and ignores these options.

@@ -50,10 +50,12 @@ class GatherAttnKernelOptions(TuningOptions, total=False):
     recomputes and ignores this option."""
 
     batch_invariant: bool
-    """Use fixed Triton forward arithmetic, independent of batching and packing.
+    """Use fixed forward arithmetic, independent of batching and packing.
     Defaults to False. Preserves output/LSE bits for the same ordered keys, sink and scale
-    on one GPU model/software stack. The fixed forward never tunes. Fused backward raises
-    because packing can change its reduction order. Explicit CuTe requests are rejected."""
+    on one GPU model/software stack (including bit-identical parity with ``paged_sparse_decode``
+    under the same backend). Supports both Triton (default) and native warpdrive CuTe
+    (``backend="cute"`` on SM100-family GPUs for BF16 64-aligned head dims). The fixed forward
+    never tunes. Fused backward raises because packing can change its reduction order."""
 
 
 KERNEL_OPTION_SPEC: KernelOptionSpec = {
@@ -514,17 +516,16 @@ def gather_attn(
         if paired and query_rope.shape[-1] > 0 and not share_kv:
             raise ValueError("Fused paired attention requires a single shared KV head.")
         backend = options["backend"]
-        if options["batch_invariant"]:
-            if backend == "cute":
-                raise ValueError("batch_invariant gather_attn requires backend='triton'")
+        batch_invariant = options["batch_invariant"]
+        if batch_invariant and backend is None:
             backend = "triton"
         grouped = uses_grouped_schedule(query_latent.shape[1], kv_heads, sparse_v is not None)
-        if grouped and backend == "cute":
+        if grouped and backend == "cute" and not batch_invariant:
             raise ValueError(
                 "the CuTe gather_attn backend requires keys that are also the values and "
                 "one KV head; use kernel_options={'backend': 'triton'} or impl='reference'"
             )
-        if grouped:
+        if grouped and not (batch_invariant and backend == "cute"):
             kv_tensors = (sparse_latent, local_latent, sparse_v, local_v)
             require_grouped_schedule(
                 query_latent,
