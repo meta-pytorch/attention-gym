@@ -458,7 +458,7 @@ class TraceResults:
     opt_outs: list[OptOut | FenceSkip] = field(default_factory=list)
     uses: dict[tuple[str, str], int] = field(default_factory=dict)  # waits/acquires per work item
     named_users: dict[str, dict[str, list[str]]] = field(default_factory=dict)
-    ownership: dict[str, str] = field(default_factory=dict)
+    ownership: dict[str, ownership.OwnershipReport] = field(default_factory=dict)
     liveness: Liveness | None = None
     trace_tags: list[str] = field(default_factory=list)  # globaltimer range names
 

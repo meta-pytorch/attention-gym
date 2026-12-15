@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import warnings
 from collections import deque
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from functools import cache, cached_property
 from itertools import combinations
@@ -38,6 +39,7 @@ from cutlass import cute
 from attn_gym.warpdrive import fences
 from attn_gym.warpdrive.protocol import PTX, Event, ProtocolError, current_trace, fence_skip
 from attn_gym.warpdrive.thread_sync import after_sync, before_sync
+from attn_gym.warpdrive.tmem import footprint_span
 
 if TYPE_CHECKING:
     from attn_gym.warpdrive.kernel import WarpSpecialized
@@ -356,7 +358,10 @@ class AliasReport:
 
 
 def _overlap(a: range | None, b: range | None) -> bool:
-    return a is None or b is None or (a.start < b.stop and b.start < a.stop)
+    """Overlap of contiguous spans; even an unknown span cannot overlap an empty one."""
+    if a is None or b is None:
+        return (a is None or bool(a)) and (b is None or bool(b))
+    return max(a.start, b.start) < min(a.stop, b.stop)
 
 
 def declared_pairs(kernel) -> list[tuple[str, tuple[str, str]]]:
@@ -381,7 +386,7 @@ def declared_pairs(kernel) -> list[tuple[str, tuple[str, str]]]:
 
 
 def _span(value, warp: int) -> range:
-    return value(warp) if callable(value) else value
+    return footprint_span(value(warp) if callable(value) else value)
 
 
 def _parts(kernel, ev, role: RoleEvents) -> list:
@@ -805,8 +810,15 @@ def program(role: RoleEvents, keep=None) -> list:
     return root
 
 
-def _unroll(role: RoleEvents, items: int) -> list[tuple[int, int]]:
-    """Return ``(event index, item)`` pairs in program order.
+@dataclass
+class _Scope:
+    """End position of one dynamic region invocation, set after emitting its body."""
+
+    stop: int = 0
+
+
+def _unroll(role: RoleEvents, items: int) -> tuple[list[tuple[int, int]], list[_Scope]]:
+    """Return ``(event index, item)`` pairs and their enclosing scopes.
 
     Dynamic loops repeat twice, the work loop ``items`` times, and branches once.
     Prologue events use item -1; epilogue events use item ``items``. A span's open
@@ -814,8 +826,9 @@ def _unroll(role: RoleEvents, items: int) -> list[tuple[int, int]]:
     and last repetition.
     """
     out: list = []
+    scopes: list[_Scope] = []
 
-    def emit(children, item, first=True, last=True):
+    def emit(children, item, scope, outer, first=True, last=True):
         for c in children:
             if len(out) > UNROLL_LIMIT:
                 raise _TooLarge(f"role {role.name} unrolls past {UNROLL_LIMIT} events")
@@ -823,33 +836,36 @@ def _unroll(role: RoleEvents, items: int) -> list[tuple[int, int]]:
                 once = role.events[c].data.get("once")
                 if once is None or (first if once == "first" else last):
                     out.append((c, item))
-            elif c.key == role.item_key:
-                for it in range(items):
-                    emit(c.body, it, it == 0, it == items - 1)
+                    # Span.begin(i) (once="first") requires a counted loop (n >= 1) directly
+                    # inside the span's opening region, so its wait runs whenever outer does.
+                    scopes.append(outer if once == "first" else scope)
             else:
-                repetitions = 2 if c.kind == "loop" else 1
+                nested = _Scope()
+                repetitions = items if c.key == role.item_key else 2 if c.kind == "loop" else 1
                 for r in range(repetitions):
-                    emit(c.body, item, r == 0, r == repetitions - 1)
+                    emit(c.body, r if c.key == role.item_key else item, nested, scope, r == 0, r == repetitions - 1)
+                nested.stop = len(out)
 
-    item = -1
+    item, root = -1, _Scope()
     for c in program(role):
+        emit([c], item, root, root)
         if not isinstance(c, int) and c.key == role.item_key:
-            emit([c], item)
             item = items
-        else:
-            emit([c], item)
-    return out
+    root.stop = len(out)
+    return out, scopes
 
 
 class _Graph:
     def __init__(self, roles: list[RoleEvents], items: int, raw_epochs: dict[str, str]):
         self.roles = roles
-        self.seq = {id(r): _unroll(r, items) for r in roles}
+        self.seq = {}
+        self.scopes = {}
         self.pos = {}  # (role id, event index) -> positions
         for r in roles:
+            self.seq[id(r)], self.scopes[id(r)] = _unroll(r, items)
             for p, (e, _) in enumerate(self.seq[id(r)]):
                 self.pos.setdefault((id(r), e), []).append(p)
-        self.edges: dict = {}  # (role id, pos) -> [(role id, pos)]
+        self.edges: dict = {}  # (role id, pos) -> [(destination role, pos, guess reason or None)]
         # signal=False leaves signaling to raw code. Pairs ordered only by these edges
         # are unverified, not potential hazards.
         self.raw_edges: dict = {}
@@ -979,7 +995,7 @@ class _Graph:
     def _edge(self, src, p, dst, q):
         close = src.events[self.seq[id(src)][p][0]]
         edges = self.edges if close.data["signal"] else self.raw_edges
-        edges.setdefault((id(src), p), []).append((dst, q))
+        edges.setdefault((id(src), p), []).append((dst, q, None))
 
     def _guess(self, src, closes, dst, opens, item, why):
         """Every close of ``item`` may precede any matching open of that item or the next."""
@@ -1005,92 +1021,60 @@ class _Graph:
             else:
                 del self.guess_edges[key]
 
-    def _next_search_state(self, todo: deque[tuple]) -> tuple:
-        self.steps += 1
-        if self.steps > SEARCH_LIMIT:
-            raise _TooLarge(f"the ordering search passed {SEARCH_LIMIT} steps")
-        return todo.popleft()
+    def _walk(
+        self, source: int, pos: int, *, raw: bool, check: Callable[[int], bool] | None = None, guess: bool = False
+    ) -> Iterator[tuple[tuple[int, int], bool, tuple[str, ...]]]:
+        """Yield reachable positions, whether a signal was crossed, and any guess reasons.
 
-    def _channel_edges(self, rid: int, p: int, raw: bool) -> list[tuple[RoleEvents, int]]:
-        edges = self.edges.get((rid, p), [])
-        return edges + self.raw_edges.get((rid, p), []) if raw else edges
+        After a transfer, the matching wait orders later events only in its enclosing region:
+        outside it the wait could have been skipped. This applies to intermediate relays as
+        well as to the final access. ``stop`` is that region's end, or None before the first
+        hop.
+        """
+        start = (source, pos, None)
+        seen, todo = {start}, deque([(start, ())])
+        while todo:
+            self.steps += 1
+            if self.steps > SEARCH_LIMIT:
+                raise _TooLarge(f"the ordering search passed {SEARCH_LIMIT} steps")
+            (rid, p, stop), reasons = todo.popleft()
+            yield (rid, p), stop is not None, reasons
+            nxt = []
+            if p + 1 < (len(self.seq[rid]) if stop is None else stop):
+                nxt.append(((rid, p + 1, stop), reasons))
+            key = (rid, p)
+            edges = self.edges.get(key, [])
+            if raw:
+                edges = edges + self.raw_edges.get(key, [])
+            if guess:
+                edges = edges + self.guess_edges.get(key, [])
+            if edges and (stop is not None or check is None or check(p)):
+                for dst, q, why in edges:
+                    drid = id(dst)
+                    if guess and drid == source and q <= pos:
+                        continue  # a guessed path cannot return to or before its start
+                    used = (*reasons, why) if why is not None and why not in reasons else reasons
+                    nxt.append(((drid, q, self.scopes[drid][q].stop), used))
+            for state, used in nxt:
+                if state not in seen:
+                    seen.add(state)
+                    todo.append((state, used))
 
     def _forward(self, rid, p) -> set:
         """Return instances ``(role id, position)`` reachable by established or raw ordering."""
-        seen, todo = {(rid, p)}, deque([(rid, p)])
-        while todo:
-            rid, p = self._next_search_state(todo)
-            nxt = [(rid, p + 1)] if p + 1 < len(self.seq[rid]) else []
-            nxt += [(id(dst), q) for dst, q in self._channel_edges(rid, p, raw=True)]
-            for state in nxt:
-                if state not in seen:
-                    seen.add(state)
-                    todo.append(state)
-        return seen
+        return {target for target, _, _ in self._walk(rid, p, raw=True)}
 
     def reachable(self, a: Access, pos_a: int, check, raw: bool = False) -> set:
-        """Return instances reachable after a completed signal leaves ``a``'s role.
-
-        ``check(pos_e)`` must hold at that first signal. ``raw=True`` also treats
-        ``signal=False`` closes as signals. Instances are ``(role id, position)`` pairs.
-        """
-        start = (id(a.role), pos_a, False)
-        seen, todo = {start}, deque([start])
-        while todo:
-            rid, p, left = self._next_search_state(todo)
-            nxt = []
-            if p + 1 < len(self.seq[rid]):
-                nxt.append((rid, p + 1, left))
-            for dst, q in self._channel_edges(rid, p, raw):
-                if not left and not check(p):
-                    continue
-                nxt.append((id(dst), q, True))
-            for state in nxt:
-                if state not in seen:
-                    seen.add(state)
-                    todo.append(state)
-        return {(rid, p) for rid, p, left in seen if left}
+        """Instances reachable after a first signal at which ``check(pos_e)`` holds."""
+        return {target for target, left, _ in self._walk(id(a.role), pos_a, raw=raw, check=check) if left}
 
     def guessed(self, a: Access, pos_a: int):
-        """Return a function giving the guessed edges needed to reach each target.
-
-        The search ignores completion and treats ``signal=False`` closes as signals. The
-        result is a tuple of guess reasons, or None if no path exists. A guessed path means
-        the missing edge may be unknown epoch correspondence, not an established gap.
-        Returning to ``a``'s role at or before ``pos_a`` would form a cycle, so those states
-        are excluded.
-        """
-        start = (id(a.role), pos_a, False)
-        parent: dict = {start: None}
-        todo = deque([start])
-        while todo:
-            rid, p, left = self._next_search_state(todo)
-            nxt = []
-            if p + 1 < len(self.seq[rid]):
-                nxt.append(((rid, p + 1, left), None))
-            for dst, q in self._channel_edges(rid, p, raw=True):
-                nxt.append(((id(dst), q, True), None))
-            for dst, q, why in self.guess_edges.get((rid, p), []):
-                nxt.append(((id(dst), q, True), why))
-            for state, why in nxt:
-                if state[0] == start[0] and state[1] <= pos_a:
-                    continue
-                if state not in parent:
-                    parent[state] = ((rid, p, left), why)
-                    todo.append(state)
-
-        def reasons(target):
-            state = (*target, True)
-            if state not in parent:
-                return None
-            used = []
-            while parent[state] is not None:
-                state, why = parent[state]
-                if why is not None:
-                    used.append(why)
-            return tuple(dict.fromkeys(reversed(used)))
-
-        return reasons
+        """Return a lookup of the guess reasons for a path, ignoring completion."""
+        found = {}
+        for target, left, reasons in self._walk(id(a.role), pos_a, raw=True, guess=True):
+            if left:
+                found.setdefault(target, reasons)
+        return found.get
 
 
 def _mismatch(label, src, src_ops, src_what, dst, dst_ops, dst_what) -> str:

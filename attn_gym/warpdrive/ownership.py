@@ -12,37 +12,52 @@ if its previous wait was of epoch ``e - n`` or later (``docs/warpdrive/channels.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from typing import Literal
+
 from attn_gym.warpdrive.channels import SIDES, RoundRobin, Sharing
 from attn_gym.warpdrive.protocol import ProtocolError
 
+OwnershipStatus = Literal["verified", "requires rendezvous", "unverified"]
 
-def check(kernel, epoch_seqs: dict) -> dict[str, str]:
-    """Each owned-epoch channel's verdict, by channel name. ``epoch_seqs`` maps
+
+@dataclass(frozen=True)
+class OwnershipReport:
+    """Epoch-ownership verdict and detail text for one channel."""
+
+    verdict: OwnershipStatus
+    detail: str
+
+
+def check(kernel, epoch_seqs: dict) -> dict[str, OwnershipReport]:
+    """Each owned-epoch channel's report, by channel name. ``epoch_seqs`` maps
     ``(channel, role instance)`` to that role's ``RoleTrace.epoch_sequence``."""
     persistent = any(st.schedule.persistent for st in kernel._ws_streams.values())
-    verdicts = {}
+    reports = {}
     for name, ch in kernel._ws_chans.items():
         if ch.owned_epochs:
-            verdicts[name] = _epoch_ownership(name, ch, epoch_seqs, persistent)
-    return verdicts
+            reports[name] = _epoch_ownership(name, ch, epoch_seqs, persistent)
+    return reports
 
 
-def _epoch_ownership(name: str, ch, epoch_seqs: dict, persistent: bool) -> str:
-    """``check``'s verdict for one channel."""
+def _epoch_ownership(name: str, ch, epoch_seqs: dict, persistent: bool) -> OwnershipReport:
+    """``check``'s report for one channel."""
     if not any(isinstance(ch.sharing(side), RoundRobin) for side in SIDES):
         joined = [side for side in SIDES if ch.sharing(side) is Sharing.JOIN]
         if not joined:
-            return "unverified (both sides take turns)"
+            return OwnershipReport("unverified", "unverified (both sides take turns)")
         # Legacy rings may override the barrier count and drive it from fewer joining ends.
         if len(ch.bound(joined[0])) != 1:
-            return f"unverified (several joining {joined[0]}s)"
+            return OwnershipReport("unverified", f"unverified (several joining {joined[0]}s)")
     walks = {side: [(ri.name, *ch.epoch_walk(side, ri)) for ri, _ in ch.bound(side)] for side in SIDES}
     traced = {who: epoch_seqs[(name, who)] for side in SIDES for who, _, _ in walks[side]}
     dynamic = [seq for seq in traced.values() if isinstance(seq, str)]
     if dynamic:
-        return f"unverified ({dynamic[0]})"
+        return OwnershipReport("unverified", f"unverified ({dynamic[0]})")
     if len({per_item for per_item, _ in traced.values()} - {None}) > 1:
-        return "unverified (some roles use it once per work item, others once per launch)"
+        return OwnershipReport(
+            "unverified", "unverified (some roles use it once per work item, others once per launch)"
+        )
     per_item = any(scope for scope, _ in traced.values())
     unit = "work item" if per_item else "launch"
     seqs = {who: seq for who, (_, seq) in traced.items()}
@@ -153,17 +168,26 @@ def _epoch_ownership(name: str, ch, epoch_seqs: dict, persistent: bool) -> str:
             "must add up to every epoch once"
         )
         raise ProtocolError(f"channel {name}: epoch {e} of {total} per {unit} is waited by {who}; {rule}")
+    # A retire consumes an empty credit without publishing anything to release.
+    # The next acquire of that physical slot is one ring lap later, possibly in a later item.
+    for e in sorted(retired):
+        if continues or e + ch.n < total:
+            raise ProtocolError(
+                f"channel {name}: retired epoch {e} has no consumer to release slot {e % ch.n}; "
+                f"epoch {e + ch.n} cannot acquire it again"
+            )
     counts = {}
     if ch.turns("producer") > 1:
         counts.update(acquired)
     if ch.turns("consumer") > 1 or ch.exclusive:
         counts.update((who, len(mine)) for who, mine in waited.items())
     share = ", ".join(f"{who} {count}" for who, count in counts.items())
-    verdict = f"verified: {total - len(retired)} epochs per {unit} ({share})"
+    detail = f"verified: {total - len(retired)} epochs per {unit} ({share})"
     if blind is not None:
         who, e = blind
-        verdict += (
+        detail += (
             f"; {who}'s wait of epoch {e} is exact only after epoch {e - ch.n} was "
             "filled, which it did not observe: order it with a rendezvous"
         )
-    return verdict
+        return OwnershipReport("requires rendezvous", detail)
+    return OwnershipReport("verified", detail)

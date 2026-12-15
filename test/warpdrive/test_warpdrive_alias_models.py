@@ -14,8 +14,9 @@ pytest.importorskip("cutlass.cute")
 import cutlass
 from cutlass import cute
 from protocol_probe import compile_probe, compile_quietly
+from test_warpdrive_thread_sync import _ld, _st
 
-from attn_gym.testing.warpdrive import alias_section, status
+from attn_gym.testing.warpdrive import alias_section, raises_protocol, status
 from attn_gym.warpdrive import (
     Consumer,
     Producer,
@@ -1240,3 +1241,163 @@ def test_load_completes_only_through_a_store_on_every_path(load, store, wait, si
     assert (found is None) == completed, found
     if not completed:
         assert (found.severity, found.rule) == (UNVERIFIED, "tmem_load")
+
+
+class Handoff(Model):
+    """Warps 0 and 4 share TMEM lanes. Only a handoff between the store and load can order them."""
+
+    def __init__(self, handoff: str, columns: range = range(32)):
+        self.handoff = handoff
+        self.columns = columns
+        self.ch = Ring(1, commit_fence="tmem_store")
+        self.tmem_plan = TmemPlan().region("X", 32).alias("Y", of="X", offset=0, cols=1)
+
+    @cute.jit
+    def store(self, tmem):
+        ptr = tmem.view("X", write=True, cols=self.columns)
+        if cutlass.const_expr(bool(self.columns)):
+            _st(ptr.toint(), cute.arch.lane_idx())
+
+    @role(warps=0)
+    @cute.jit
+    def sender(self, ctx, *, ch: Producer, tmem: Tmem):
+        if cutlass.const_expr(self.handoff != "same_branch"):
+            self.store(tmem)
+        if cutlass.const_expr(self.handoff == "always"):
+            ch.acquire().commit()
+        elif cutlass.const_expr(self.handoff == "loop"):
+            for _ in cutlass.range(ctx.n):
+                ch.acquire().commit()
+        elif cutlass.const_expr(self.handoff != "none"):
+            if ctx.n > 0:
+                if cutlass.const_expr(self.handoff == "same_branch"):
+                    self.store(tmem)
+                ch.acquire().commit()
+        return ch
+
+    @role(warps=4)
+    @cute.jit
+    def receiver(self, ctx, *, ch: Consumer, tmem: Tmem):
+        if cutlass.const_expr(self.handoff == "always"):
+            ch.wait().release()
+        elif cutlass.const_expr(self.handoff == "loop"):
+            for _ in cutlass.range(ctx.n):
+                ch.wait().release()
+        elif cutlass.const_expr(self.handoff != "none"):
+            if ctx.n > 0:
+                ch.wait().release()
+                if cutlass.const_expr(self.handoff == "same_branch"):
+                    _ld(tmem.view("Y", read=True).toint())
+        if cutlass.const_expr(self.handoff != "same_branch"):
+            _ld(tmem.view("Y", read=True).toint())
+        return ch
+
+
+@pytest.mark.parametrize("handoff", ["branch", "loop"])
+def test_skippable_handoff_does_not_order_unconditional_tmem(handoff):
+    raises_protocol("no channel path orders them", lambda: compile_probe(Handoff(handoff, alias_check="strict")))
+
+
+@pytest.mark.parametrize("handoff", ["always", "same_branch"])
+def test_handoff_on_the_access_path_orders_tmem(handoff):
+    op = Handoff(handoff, alias_check="strict")
+    compile_probe(op)
+    assert op.checks().aliases == {("Y", "X"): "no hazard found"}
+
+
+class RelayedHandoff(Handoff):
+    """The final wait is unconditional, but the relay can send without waiting for the writer."""
+
+    def __init__(self):
+        super().__init__("always")
+        self.done = Ring(1)
+
+    @role(warps=2)
+    @cute.jit
+    def relay(self, ctx, *, ch: Consumer, done: Producer):
+        if ctx.n > 0:
+            ch.wait().release()
+        done.acquire().commit()
+        return ch, done
+
+    @role(warps=4)
+    @cute.jit
+    def receiver(self, ctx, *, done: Consumer, tmem: Tmem):
+        done.wait().release()
+        _ld(tmem.view("Y", read=True).toint())
+        return done
+
+
+def test_skippable_wait_does_not_publish_an_access_through_a_relay():
+    raises_protocol("no channel path orders them", lambda: compile_probe(RelayedHandoff(alias_check="strict")))
+
+
+def test_descending_columns_conflict_at_column_zero():
+    op = Handoff("none", range(31, -1, -1), alias_check="strict")
+    raises_protocol("no channel path orders them", lambda: compile_probe(op))
+
+
+def test_empty_footprint_does_not_conflict():
+    op = Handoff("none", range(0, 8, -1), alias_check="strict")
+    compile_probe(op)
+    assert op.checks().aliases == {("Y", "X"): "no hazard found"}
+
+
+def test_non_range_footprint_callback_raises():
+    op = Handoff("none", {4: range(32)}.get, alias_check="strict")
+    with pytest.raises(TypeError, match="TMEM lanes/cols footprint must be a range"):
+        compile_probe(op)
+
+
+class HoistedStore(Handoff):
+    """Unconditional store ordered by a conditional publish whose matching wait encloses the load."""
+
+    def __init__(self):
+        super().__init__("same_branch")
+
+    @role(warps=0)
+    @cute.jit
+    def sender(self, ctx, *, ch: Producer, tmem: Tmem):
+        self.store(tmem)
+        if ctx.n > 0:
+            ch.acquire().commit()
+        return ch
+
+
+def test_write_before_conditional_publish_orders_guarded_read():
+    op = HoistedStore(alias_check="strict")
+    compile_probe(op)
+    assert op.checks().aliases == {("Y", "X"): "no hazard found"}
+
+
+class SpanReadAfterLoop(Handoff):
+    """A span's counted loop (n >= 1) runs begin(0) before post-loop reads inside the span."""
+
+    def __init__(self, guarded: bool = False):
+        super().__init__("always")
+        self.guarded = guarded
+
+    @role(warps=4)
+    @cute.jit
+    def receiver(self, ctx, *, ch: Consumer, tmem: Tmem):
+        if cutlass.const_expr(self.guarded):
+            if ctx.n > 0:
+                s = ch.span()
+                for v in cutlass.range(2):
+                    s.begin(v)
+                s.release()
+            _ld(tmem.view("Y", read=True).toint())
+        else:
+            s = ch.span()
+            for v in cutlass.range(2):
+                s.begin(v)
+            _ld(tmem.view("Y", read=True).toint())
+            s.release()
+        return ch
+
+
+def test_span_read_after_counted_loop_is_ordered():
+    op = SpanReadAfterLoop(alias_check="strict")
+    compile_probe(op)
+    assert op.checks().aliases == {("Y", "X"): "no hazard found"}
+    raises_protocol("no channel path orders them", lambda: compile_probe(SpanReadAfterLoop(True, alias_check="strict")))

@@ -245,9 +245,9 @@ def _channel_facts(kernel, name: str, ch) -> tuple[str, ...]:
     report = kernel._ws_results.tma.get(name)
     if report is not None:
         lines.append(f"tma {_tma_verdict(report)}")
-    verdict = kernel._ws_results.ownership.get(name)
-    if verdict is not None:
-        lines.append(f"epochs {verdict}")
+    report = kernel._ws_results.ownership.get(name)
+    if report is not None:
+        lines.append(f"epochs {report.detail}")
     return tuple(lines)
 
 
