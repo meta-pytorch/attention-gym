@@ -222,7 +222,8 @@ What the layer supplies, checks and leaves to you:
     own completion before the signal (`release_fence="tmem_load"`). Raw waits and signals (`Barriers`, external sides, barrier pointers,
     native named barriers) need `tcgen05_before_thread_sync()`/`tcgen05_after_thread_sync()`
     by hand ([dropping down](dropping-down.md#tcgen05-thread-sync-fences-on-raw-synchronization)).
-    With ptxas on GB300 each fence measured as a stall, needed or not. A fence is redundant
+    Each fence can constrain instruction scheduling or introduce stalls even when redundant. A
+    fence is redundant
     where another of its kind already provides its ordering on every path: a before fence
     orders the thread's earlier `tcgen05` operations before all its later synchronizations,
     an after fence its later operations after all earlier ones. A managed wait or signal opts
@@ -243,17 +244,6 @@ What the layer supplies, checks and leaves to you:
     rendezvous with no identifiable completion handoff. A `tcgen05.commit` by itself is not
     an observation of completion. See [what the PTX check recognizes](dropping-down.md#tmem-copy-completion-at-teardown);
     a clean result is not a proof of matched epochs across warps.
-
-    Historical cost ([PR #883](https://github.com/meta-pytorch/attention-gym/pull/883)): making
-    `tcgen05` ordering across managed thread synchronization explicit constrains compiler
-    instruction scheduling. The recorded before/after comparison found bit-identical outputs and
-    gradients across 66 cases (380 tensors); it did not demonstrate a wrong-answer failure from
-    the missing fences. In the measured GB300 builds the fences emitted no additional SASS
-    instructions, but kernel times changed: `kda_bprop` at K=128 +2.5–3.7%, `gdn_prefill`
-    +0.7–2.0%, `gdn_bprop` at d64 up to +1.9%, `kda_recompute` up to +2.2%; most other kernels
-    were within −2.5% to +1%. These are historical measurements for the tested builds, not an
-    overhead guarantee. When comparing against pre-fence revisions, account for the added
-    ordering constraints even if instruction counts are unchanged.
 
 12. <a id="hardware-assumptions"></a>**Hardware assumptions.** Channels assume `tcgen05`
     completion orders MMA SMEM reads before later generic writes; PTX states this proxy

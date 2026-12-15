@@ -164,8 +164,8 @@ following guarantees apply to Triton:
   configuration, sums over K in a fixed order, and no FMA fusion. `l2norm` makes
   the same split: its forward always reduces in a fixed order, and its `autotune`
   option only pins the backward configuration. Autotuning and prefetching still
-  run. The option costs up to ~20% GPU time on long prefills and ~9% on decode
-  (GB300). The fused decode ops (`recurrent_kda_decode`, `recurrent_gdn_decode`)
+  run. The fixed reduction order adds runtime overhead on long prefills and
+  decode. The fused decode ops (`recurrent_kda_decode`, `recurrent_gdn_decode`)
   do not support it. For batch-invariant decode, apply `gate_transform`, the beta
   sigmoid and `l2norm` yourself, then call the scan with one token per sequence.
 - **CUDA-graph replay: bitwise** by construction, and the intended serving mode
@@ -198,7 +198,7 @@ for the selection rule. Set `kernel_options={"backend": "fused"}` to use Triton 
   covers paged updates (including replay), staged `run` and summaries, and unchanged rank-local
   fragments in context parallelism. It does not cover repartitioning a document across ranks.
   A few long sequences lose parallelism; see [Batch invariance](linear.md#batch-invariance)
-  for the plan details and measurements.
+  for details.
 - **Across operand precisions: not guaranteed.** For BF16 KDA, `"bf16"` and the default `"tf32+bf16"`
   round decay operands differently in both directions. Native FP16 KDA has a single precision
   ([Operand precision](linear.md#operand-precision)).
