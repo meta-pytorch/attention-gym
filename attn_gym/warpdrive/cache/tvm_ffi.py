@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import functools
 import re
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import torch
 
-from .jit import EXPORT_FUNCTION_NAME, _load_compiled
+from . import jit
 
 _VALID_NAME = re.compile(r"[a-z][a-z0-9_]*\Z")
 
@@ -87,23 +89,38 @@ def make_fake_compact_tensor(
     return cute.runtime.make_fake_compact_tensor(dtype, shape, stride_order=stride_order, assumed_align=assumed_align)
 
 
-class CrossCompiledKernel:
-    """Load a cross-compiled object for launch without relying on the persistent cache.
+def _export_object(compiled: Any) -> bytes:
+    with tempfile.TemporaryDirectory() as directory:
+        obj = Path(directory) / "kernel.o"
+        compiled.export_to_c(object_file_path=str(obj), function_name=jit.EXPORT_FUNCTION_NAME)
+        return obj.read_bytes()
 
-    When the requested architecture is incompatible with ordinal 0, CuTeDSL produces an
-    exportable object but no execution engine. Load its TVM-FFI entry point for calls on the
-    target GPU and retain the original exporter so ``jit_cache`` can still persist the build.
+
+class ObjectKernel:
+    """A kernel run from the bytes of its exported TVM-FFI object.
+
+    ``jit_cache`` persists exactly these bytes, so a build loaded from disk runs the same
+    object as the one returned by the compile. The object is loaded on the first call, so a
+    compile worker that only exports it never loads it.
     """
 
-    def __init__(self, compiled: Any) -> None:
-        self.export_to_c = compiled.export_to_c
+    def __init__(self, data: bytes) -> None:
+        self.data = data
+
+    @functools.cached_property
+    def _launch(self) -> Any:
         with tempfile.TemporaryDirectory() as directory:
             obj = Path(directory) / "kernel.o"
-            self.export_to_c(object_file_path=str(obj), function_name=EXPORT_FUNCTION_NAME)
-            self._launch = _load_compiled(obj)
+            obj.write_bytes(self.data)
+            return jit._load_compiled(obj)
 
     def __call__(self, *args: Any) -> Any:
         return self._launch(*args)
+
+    def export_to_c(self, object_file_path: str, function_name: str = jit.EXPORT_FUNCTION_NAME) -> None:
+        if function_name != jit.EXPORT_FUNCTION_NAME:
+            raise ValueError(f"the object exports {jit.EXPORT_FUNCTION_NAME!r}, not {function_name!r}")
+        Path(object_file_path).write_bytes(self.data)
 
 
 def compile_tvm_ffi(
@@ -112,6 +129,7 @@ def compile_tvm_ffi(
     name: str | None = None,
     opt_level: int | None = None,
     gpu_arch: str | None = None,
+    transform_object: Callable[[bytes], bytes] | None = None,
 ) -> Any:
     """Compile a fake-tensor signature with the TVM-FFI environment-stream ABI.
 
@@ -124,6 +142,14 @@ def compile_tvm_ffi(
     changes the generated code, so a caller that needs a specific level must pass it. Every
     compile also passes ``compat.COMPILE_OPTIONS``, which pins C semantics for signed ``%``.
     ``gpu_arch`` overrides CuTeDSL's default target, which otherwise comes from ordinal 0.
+    Without an execution engine for that target, the build is exported and loaded as an
+    ``ObjectKernel``.
+
+    ``transform_object`` rewrites the exported native object (the bytes of the ``.o``) before
+    it is loaded, for post-link changes CuTeDSL cannot express, such as patching relocations.
+    The result is an ``ObjectKernel`` of the transformed bytes, which ``jit_cache`` persists.
+    The transform is part of the disk key only through the compile module's imports; name its
+    source in ``extra_sources`` if the compile module does not import it.
     """
     if name is None:
         get_name = getattr(entrypoint, "get_name", None)
@@ -160,13 +186,14 @@ def compile_tvm_ffi(
     scope = getattr(entrypoint, "__cute_trace_scope__", None)
     with compile_scope(), indexing(False) if scope is None else scope():
         compiled = compile_fn(entrypoint, *compile_args, stream)
-    if gpu_arch is not None and compiled.engine is None:
-        return CrossCompiledKernel(compiled)
-    return compiled
+    if transform_object is None and (gpu_arch is None or compiled.engine is not None):
+        return compiled
+    data = _export_object(compiled)
+    return ObjectKernel(data if transform_object is None else transform_object(data))
 
 
 __all__ = [
-    "CrossCompiledKernel",
+    "ObjectKernel",
     "compile_tvm_ffi",
     "make_fake_compact_tensor",
     "make_fake_strided_tensor",
