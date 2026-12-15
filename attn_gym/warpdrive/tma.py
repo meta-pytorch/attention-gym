@@ -17,14 +17,16 @@ Tensor copies count once per stage only when directly in the acquiring region or
 active lane issues a copy.
 
 Only recognized mismatches raise. Unknown IR, atoms, pointers, dynamic loops or branches
-mark the channel unverified in ``describe()`` and warn once per kernel. IR inspection avoids
-DSL value casters because calling them emits ops. No user-code changes are required.
+mark the channel unverified in ``describe()``; only a fresh ``checked=True`` trace warns.
+IR inspection avoids DSL value casters because calling them emits ops. No user-code changes are required.
 """
 
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+
+from cutlass._mlir import ir
 
 from attn_gym.warpdrive.cluster import LEADER
 from attn_gym.warpdrive.protocol import ProtocolError
@@ -131,14 +133,14 @@ class _Copy:
     nbytes: int | None  # None: not countable (dynamic layout or unparsed type)
     in_stage_region: bool  # issued in the region that acquired the stage (runs once per stage)
     bulk: bool = False  # a cp.async.bulk (non-tensor) load
-    unelected: bool = False  # a bulk copy outside elect_one(): issued by every active lane
+    whole_warp_issues: int = 0  # provable bulk issues (32 lanes x executions per acquired stage)
     # Mask mode: "m" or "n" from Cluster.multicast, "?" if unknown, None if not multicast.
     multicast: str | None = None
 
 
 @dataclass
 class _Stage:
-    """Every barrier use of one acquired stage; bytes are compared only when complete."""
+    """Barrier uses of one acquired stage, for a bulk-byte lower bound or a complete byte total."""
 
     use: TmaUse
     copies: list = field(default_factory=list)
@@ -162,15 +164,15 @@ def stage_closed(trace, handle) -> None:
     """Analyze the barrier uses of one TMA stage when its handle closes."""
     for use in trace.tma_bars:
         if use.handle is handle and use.result is None:
-            use.result = _copies(use)
+            use.result = _copies(use, trace.root)
 
 
 def check_role(trace, cluster, reports: dict) -> None:
     """Check all TMA barrier uses traced in one role.
 
-    Check the CTA group of every copy traced to a channel barrier. Compare stage bytes
-    only when every barrier use was traced and no TMA copies remain unattributed;
-    otherwise mark the channel unverified.
+    Check each recognized copy's CTA group. Reject a stage if its proven whole-warp bulk
+    bytes exceed the arm, even when other copies are unknown. Require an exact byte match
+    only when accounting is complete; otherwise mark the channel unverified.
     """
     stages: dict[int, _Stage] = {}
     partial_chans: dict[str, str] = {}  # channel -> why its per-stage totals may be partial
@@ -181,7 +183,7 @@ def check_role(trace, cluster, reports: dict) -> None:
         stage = None
         if use.handle is not None:
             stage = stages.setdefault(id(use.handle), _Stage(use))
-        copies, ops, problem = use.result or _copies(use)
+        copies, ops, problem = use.result or _copies(use, trace.root)
         reached.extend(ops)
         if use.opted_out:
             report.opted_out = True
@@ -198,7 +200,6 @@ def check_role(trace, cluster, reports: dict) -> None:
                 stage.incomplete.append(problem)
             else:
                 partial_chans.setdefault(use.chan.name, problem)
-            continue
         need = required_group(use.chan, cluster)
         modes = use.chan.producer.multicast
         for cp in copies:
@@ -223,9 +224,20 @@ def check_role(trace, cluster, reports: dict) -> None:
             why.append(partial_chans[use.chan.name])
         if untracked:
             why.append(untracked)
-        for cp in stage.copies:
-            if cp.unelected:
-                why.append(f"the bulk copy at {cp.site} sits outside elect_one(), so every lane issues it")
+        # One producing CTA's share of the armed bytes.
+        want = use.chan.scope.tx // use.chan.derived_scope.tx_ctas
+        whole_warp = [cp for cp in stage.copies if cp.whole_warp_issues]
+        if whole_warp:
+            issued = sum(
+                cp.whole_warp_issues * cp.nbytes for cp in whole_warp if cp.nbytes is not None and cp.multicast != "?"
+            )
+            sites = ", ".join(dict.fromkeys(cp.site for cp in whole_warp))
+            if issued > want:
+                raise ProtocolError(
+                    f"{trace.role_name}: at {sites} every lane issues a bulk copy to channel {use.chan.name}: "
+                    f"at least {issued} bytes exceeds the {want} armed per CTA; use elect_one() for a single issuer"
+                )
+            why.append(f"the bulk copy at {sites} sits outside elect_one(), so every lane issues it")
         if any(cp.nbytes is None or not cp.in_stage_region for cp in stage.copies):
             why.append("a copy sits in a nested loop/branch or has a dynamic layout")
         if why:
@@ -233,25 +245,63 @@ def check_role(trace, cluster, reports: dict) -> None:
         if why or stage.opted_out or use.chan.name in opted_out_chans:
             continue
         got = sum(cp.nbytes for cp in stage.copies)
-        # One producing CTA's share of the armed bytes.
-        want = use.chan.scope.tx // use.chan.derived_scope.tx_ctas
         if got != want:
             raise ProtocolError(_bytes_message(trace.role_name, use, stage.copies, got, want))
         report.stage_bytes.add(got)  # per CTA, like Tma.tx_bytes
 
 
-def _copies(use: TmaUse) -> tuple[list[_Copy], list, str | None]:
-    """Return copies using ``use.value``, their ``set_value`` ops, and any inspection error."""
+def _whole_warp_issues(block: ir.Block, stage: ir.Block, root: ir.Block) -> int:
+    """Count bulk issues per acquire; enclosing loops choose stages, not copies per stage."""
+    issues = 32  # roles start on whole warps
+    inside_stage = True
+    while True:
+        if block == stage:
+            inside_stage = False
+        if block == root:
+            return 0 if inside_stage else issues
+        op = block.owner.operation
+        if op.name != "scf.for" or "unsignedCmp" in op.attributes:
+            return 0
+        lower, upper, step = op.operands[:3]
+        if ir.Value.__eq__(lower, upper):  # DSL integer equality would emit a comparison op
+            return 0
+        bounds = []
+        for value in (lower, upper, step):
+            owner = value.owner
+            if isinstance(owner, ir.Block):
+                if inside_stage or owner.owner.operation.name != "cuda.kernel":
+                    return 0  # unknown trips per stage, or a possibly divergent loop
+                bounds.append(None)  # a kernel argument is uniform across the warp
+            elif owner.operation.name == "arith.constant":
+                bounds.append(owner.attributes["value"].value)
+            else:
+                return 0
+        lo, hi, stride = bounds
+        if (lo is not None and hi is not None and lo >= hi) or (stride is not None and stride <= 0):
+            return 0
+        if inside_stage:
+            issues *= (hi - lo + stride - 1) // stride
+        block = op.block
+
+
+def _copies(use: TmaUse, root: ir.Block) -> tuple[list[_Copy], list, str | None]:
+    """Return recognized copies, reached ``set_value`` ops, and a reason if accounting is incomplete."""
     copies, ops = [], []
     try:
-        for operand in use.value.uses:
+        operands = list(use.value.uses)
+    except (AttributeError, KeyError, IndexError, ValueError, RuntimeError) as e:
+        return copies, ops, f"cannot inspect barrier uses at {use.site}: {type(e).__name__}: {e}"
+    problem = None
+    for operand in operands:
+        try:
             op = operand.owner.operation
             if not _is_tma_bar(op):
                 continue
             ops.append(op)
             kind = _kind(op)
             if kind is None:
-                return [], ops, f"unrecognized TMA atom {str(op.results[0].type)[:60]!r}"
+                problem = f"unrecognized TMA atom {str(op.results[0].type)[:60]!r}"
+                continue
             group, multicast, bulk = kind
             copy_bits = re.search(r"copy_bits = (\d+)", str(op.results[0].type))
             for copy_op in _copy_ops(op):
@@ -260,12 +310,12 @@ def _copies(use: TmaUse) -> tuple[list[_Copy], list, str | None]:
                 elected = _elect_parent(copy_op)
                 direct = region is not None and copy_op.block == region
                 in_stage = (region is not None and elected is not None and elected == region) or (direct and not bulk)
-                unelected = bulk and direct
+                issues = _whole_warp_issues(copy_op.block, region, root) if bulk and region is not None else 0
                 mode = _mask_mode(copy_op) if multicast else None
-                copies.append(_Copy(use.site, group, nbytes, in_stage, bulk, unelected, mode))
-    except (AttributeError, KeyError, IndexError, ValueError, RuntimeError) as e:
-        return [], ops, f"cannot inspect the IR at {use.site}: {type(e).__name__}: {e}"
-    return copies, ops, None
+                copies.append(_Copy(use.site, group, nbytes, in_stage, bulk, issues, mode))
+        except (AttributeError, KeyError, IndexError, ValueError, RuntimeError) as e:
+            problem = f"cannot inspect the IR at {use.site}: {type(e).__name__}: {e}"
+    return copies, ops, problem
 
 
 def _is_tma_bar(op) -> bool:

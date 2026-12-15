@@ -104,8 +104,12 @@ What the layer supplies, checks and leaves to you:
     channel barrier pointers to recognized
     tensor/bulk copies. Wrong CTA groups, undeclared multicast and complete byte-count
     mismatches raise. Tensor copies count in the handle's region or its `elect_one()` block;
-    bulk copies require that block. Unknown atoms, masks, pointers, nested/conditional copies
-    or incomplete totals leave uses unverified. `verified` covers recognized uses only; some
+    bulk copies require that block for single-issuer accounting. If known whole-warp bulk
+    copies together exceed the bytes armed for one acquire, the check raises even if other
+    copies are unverified. It counts constant-trip loops inside the stage, not iterations
+    of the loop that acquires it. Empty loops contribute nothing; unknown per-stage trip
+    counts and lane-dependent control flow do not establish an over-issue.
+    Unknown atoms, masks, pointers or incomplete totals leave uses unverified. `verified` covers recognized uses only; some
     barriers may be opted out. `no copies` is not validation.
 
     You supply valid descriptors, partitions, disjoint writes and legal bulk transfer sizes.

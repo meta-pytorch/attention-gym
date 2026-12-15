@@ -541,11 +541,10 @@ KERNELS += [
 BF16, FP32, I32 = cutlass.BFloat16, cutlass.Float32, cutlass.Int32
 
 
-def _gdn_paged(has_initial_state: bool, tiles_per_head: int, state_dtype=FP32) -> tuple:
-    """``gdn_warmup_forward._compile_warmup_forward`` arguments: BF16 inputs,
-    selectable state dtype, seed indices, paged state, natural-log gates, d 128."""
+def _gdn_paged(has_initial_state: bool, tiles_per_head: int, state_dtype=FP32, io_dtype=BF16) -> tuple:
+    """Paged GDN warmup-forward arguments: seed indices, natural-log gates, d 128."""
     states = (True, True, True, True, has_initial_state)
-    return (BF16, state_dtype, FP32, FP32, None, 152, *states, 128, 128, tiles_per_head, False)
+    return (io_dtype, state_dtype, FP32, FP32, None, 152, *states, 128, 128, tiles_per_head, False)
 
 
 def _kda_paged(paged_state: int, tiles_per_head: int, state_dtype=FP32) -> tuple:
@@ -579,6 +578,8 @@ BUNDLES = [
     ("kda_warmup_forward", _kda_paged(2, 1)),
     ("kda_warmup_forward", _kda_paged(1, 2)),
     ("kda_warmup_forward", _kda_paged(2, 2)),
+    ("gdn_warmup_forward", _gdn_paged(True, 2, FP32, cutlass.Float16)),
+    ("gdn_warmup_forward", _gdn_paged(True, 2, BF16, cutlass.Float16)),
     ("gdn_warmup_forward", _gdn_paged(True, 1, BF16)),
     ("gdn_warmup_forward", _gdn_paged(False, 2, BF16)),
     ("kda_warmup_forward", _kda_paged(2, 1, BF16)),
@@ -813,3 +814,45 @@ def test_bundle_ptx_is_fenced(requires_blackwell, tmp_path, case):
     module, args, *kwargs = case
     mod = importlib.import_module(f"{PACKAGE}.bundles.{module}")
     _check(tmp_path, mod._compile_warmup_forward, *args, **(kwargs[0] if kwargs else {}))
+
+
+@pytest.mark.parametrize("saved_entries,exit_cotangent", [(False, False), (True, False), (True, True)])
+def test_chain_backward_bundle_reports(requires_blackwell, saved_entries, exit_cotangent):
+    """Saved entries remove V from the summary stage; without an exit cotangent it skips the last piece."""
+    from attn_gym.linear._delta_rule.warpdrive.bundles.kda_chain_backward import _compile_chain_backward
+
+    _compile_chain_backward.__wrapped__(
+        BF16,
+        FP32,
+        FP32,
+        I32,
+        seed_dtype=None,
+        dseed_dtype=FP32 if exit_cotangent else None,
+        has_dstate0=exit_cotangent,
+        d_k=128,
+        d_v=128,
+        d_o=128,
+        chain_rows=16,
+        num_sm=152,
+        use_int64_offsets=False,
+        precision=OperandDtypes("tf32", "bf16" if saved_entries else "tf32"),
+        saved_x_rank=5 if saved_entries else None,
+    )
+
+
+@pytest.mark.parametrize("restore", [False, True], ids=["trace", "restore"])
+def test_dropped_tma_audit_fails(restore, audited_tma_channels, monkeypatch, request):
+    from attn_gym.linear._delta_rule.warpdrive.gdn_tinv import GdnTinv, compile_gdn_tinv
+    from attn_gym.warpdrive.kernel import TraceResults
+    from attn_gym.warpdrive.tma import TmaReport
+
+    if not restore:
+        request.getfixturevalue("requires_blackwell")
+    op = GdnTinv("bf16", 128, beta_dtype="fp32")
+    kernel = f"{PACKAGE}.gdn_tinv.GdnTinv"
+    monkeypatch.setitem(audited_tma_channels, kernel, audited_tma_channels[kernel] - {"k"})
+    with pytest.raises(AssertionError, match=rf"{kernel}: unaudited TMA channels \['k'\]"):
+        if restore:
+            op.__cute_restore_trace__(TraceResults(ready=True, tma={"k": TmaReport(unverified=["unknown bytes"])}))
+        else:
+            compile_gdn_tinv.__wrapped__(op)

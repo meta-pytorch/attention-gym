@@ -568,9 +568,7 @@ def test_tma_refilled_stage_is_proxy_fenced_before_release(monkeypatch, producer
     names = ("fence_view_async_shared", "mbarrier_arrive")
     emitted = record_arch_calls(monkeypatch, {name: name for name in names})
     op = ReadsTmaFilledStage(producer, consumer, **fence)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")  # the Tma producer issues no copies
-        compile_probe.__wrapped__(op)  # traced, not cached
+    compile_probe.__wrapped__(op)  # traced, not cached
     assert emitted.count("fence_view_async_shared") == fenced
     if fenced:  # the fence precedes the consumer's arrival on the empty barrier
         assert emitted[emitted.index("fence_view_async_shared") + 1] == "mbarrier_arrive"

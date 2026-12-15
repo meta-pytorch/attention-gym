@@ -197,9 +197,10 @@ in with two methods:
 - `__cute_trace_record__()` returns a picklable record of the information collected.
 - `__cute_restore_trace__(record)` restores it onto the object receiving a cache hit.
 
-Normal memory and disk hits restore these records. Warpdrive uses them to restore `describe()`,
-check reports and warnings. The advanced `by_static_key` and `by_args` lookup paths
-below do not restore records on their fast-path hits.
+Normal memory and disk hits restore these records for `describe()` and `checks()`. Restoring
+a record reports alias, fence and liveness findings, but does not repeat warnings about
+[unverified TMA copies](tracing.md#tma-checks). The advanced `by_static_key` and `by_args`
+lookup paths below do not restore records on their fast-path hits.
 
 ### Force a new trace
 
