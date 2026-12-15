@@ -656,8 +656,10 @@ Declare it in `__init__` and use `self.<name>` in managed or raw roles. An epoch
 completes after `threads` arrivals through `sync()` or `arrive()`.
 
 - Default calls are unaligned, so participants can reach them from different code sites.
-- `aligned=True` emits `bar.sync`/`bar.arrive`: every thread of each participating warp must
-  execute that same instruction convergently, as GEMM epilogues do.
+- `aligned=True` emits `bar.sync`/`bar.arrive` (`.aligned`): every thread of each participating
+  warp must execute it convergently with identical operands, as GEMM epilogues do. Keep the
+  unaligned default when roles reach a barrier from different sites (PTX's normative `.aligned`
+  rule requires CTA-uniform control flow, and `synccheck` flags aligned multi-site `bar.sync`).
 - IDs allocate from 3 upward in declaration order, independently of channels allocating
   from 15 downward. Collection rejects declarations exceeding the shared 13-ID budget.
 - `.id` and `.threads` support native calls, e.g.

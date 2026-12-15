@@ -1,12 +1,55 @@
 """SMEM box layouts and views, and TMA copies between them and tiles of a TMA coordinate
 tensor."""
 
+from dataclasses import dataclass
+
 import cutlass
 import cutlass.utils.blackwell_helpers as sm100_utils
 from cutlass import cute
 from cutlass.cute.nvgpu import cpasync
 
 from attn_gym.warpdrive.compat import LayoutEnum
+from attn_gym.warpdrive.tma import record_multicast_split
+
+
+@dataclass(frozen=True)
+class TiledTma:
+    """A tiled TMA ``CopyAtom`` paired with its constructor's ``num_multicast`` split.
+
+    CuTeDSL drops ``num_multicast`` from the device atom's type across ``@cute.kernel``
+    (NVIDIA/cutlass#4067). Passing a ``TiledTma`` carries that static factor across the
+    launch boundary with no extra kernel argument; call ``unwrap()`` or the ``tma_*`` helpers
+    after ``begin_roles()`` (which clears per-trace maps, as for ``Cluster.multicast``) so
+    the split is recorded for warpdrive's TMA byte check (earlier calls fall back to
+    ``unverified``).
+    """
+
+    atom: object
+    num_multicast: int = 1
+
+    def __post_init__(self):
+        if type(self.num_multicast) is not int or self.num_multicast < 1:
+            raise ValueError(f"num_multicast must be a positive int, got {self.num_multicast!r}")
+
+    def __extract_mlir_values__(self):
+        return self.atom.__extract_mlir_values__()
+
+    def __new_from_mlir_values__(self, values):
+        return TiledTma(self.atom.__new_from_mlir_values__(values), self.num_multicast)
+
+    def unwrap(self):
+        """Record this atom's multicast split on its device IR value and return the ``CopyAtom``."""
+        record_multicast_split(self.atom, self.num_multicast)
+        return self.atom
+
+
+def wrap_tma(atom, num_multicast: int = 1) -> TiledTma:
+    """Pair a tiled TMA ``CopyAtom`` with its constructor's ``num_multicast`` factor."""
+    return TiledTma(atom, num_multicast)
+
+
+def _unwrap_tma(atom):
+    return atom.unwrap() if isinstance(atom, TiledTma) else atom
 
 
 def tma_partition_tiles(atom, smem, gmem, tile_rank: int = 3, *, multicast=None):
@@ -19,6 +62,7 @@ def tma_partition_tiles(atom, smem, gmem, tile_rank: int = 3, *, multicast=None)
     or global tile indices, stay intact. Use rank 3 for ``(MMA, MMA_M, MMA_K)`` operands
     or rank 2 for ``(M, N)`` epilogue tiles and SMEM boxes. Either input may omit the outer modes.
     """
+    atom = _unwrap_tma(atom)
     coord, layout = (0, cute.make_layout(1)) if multicast is None else (multicast.coord, multicast.layout)
     return cpasync.tma_partition(
         atom,
@@ -72,6 +116,7 @@ def tma_load(atom, gmem: cute.Tensor, smem: cute.Tensor, barrier, desc=None, *, 
     """TMA the box ``gmem`` (a tile of ``atom``'s coordinate view) into ``smem``, completing
     on ``barrier``. ``desc``: a descriptor pointer to issue through instead of ``atom``'s.
     ``multicast``: as in ``tma_partition_tiles``, with ``mask`` (None when not multicast)."""
+    atom = _unwrap_tma(atom)
     s, g = tma_partition_tiles(atom, smem, gmem, cute.rank(smem), multicast=multicast)
     mcast = {} if cutlass.const_expr(multicast is None or multicast.mask is None) else {"mcast_mask": multicast.mask}
     cute.copy(atom, g, s, tma_bar_ptr=barrier, tma_desc_ptr=desc, **mcast)
@@ -81,6 +126,7 @@ def tma_load(atom, gmem: cute.Tensor, smem: cute.Tensor, barrier, desc=None, *, 
 def tma_store(atom, smem: cute.Tensor, gmem: cute.Tensor, desc=None):
     """TMA-store the SMEM box ``smem`` to the tile ``gmem`` of ``atom``'s coordinate view;
     ``desc`` as in ``tma_load``."""
+    atom = _unwrap_tma(atom)
     s, g = tma_partition_tiles(atom, smem, gmem, cute.rank(smem))
     cute.copy(atom, s, g, tma_desc_ptr=desc)
 

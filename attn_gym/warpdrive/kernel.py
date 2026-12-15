@@ -93,7 +93,7 @@ from attn_gym.warpdrive.storage import (
     stage_extent,
 )
 from attn_gym.warpdrive.thread_sync import tcgen05_after_thread_sync, tcgen05_before_thread_sync
-from attn_gym.warpdrive.tma import TmaReport, clear_multicast_masks
+from attn_gym.warpdrive.tma import TmaReport, clear_trace_maps
 from attn_gym.warpdrive.tma import check_role as check_tma
 from attn_gym.warpdrive.tmem import TmemPlan, TmemView
 from attn_gym.warpdrive.tracing import IketRanges, IketTrace
@@ -1409,7 +1409,7 @@ class WarpSpecialized(metaclass=_KernelType):
                 )
         for nb in self._ws_named_bars.values():  # count only this trace's native ID reads
             nb._native_outside_roles = False
-        clear_multicast_masks()
+        clear_trace_maps()
         if set(problems) != set(self._ws_streams):
             raise ProtocolError(
                 f"begin_roles needs a problem for each WorkStream {sorted(self._ws_streams)}, got {sorted(problems)}"
