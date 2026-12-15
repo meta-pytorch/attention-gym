@@ -110,12 +110,37 @@ def _reset_shared_compile_wrapper() -> Iterator[None]:
     reset_code(wrap_inline(len).__code__)
 
 
-@pytest.fixture(autouse=True)
-def _check_real_kernel_fences(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Reject missing-fence verdicts in shipped kernels traced or restored during the test.
+_DELTA = "attn_gym.linear._delta_rule.warpdrive"
 
-    Kernels built inside the compile function restore no report on a cache hit;
-    this checks them only on a cold compile.
+
+@pytest.fixture(scope="session")
+def audited_tma_channels() -> dict[str, set[str]]:
+    """These loads fill fixed-size stages box by box; the checker cannot count all the bytes."""
+    return {
+        f"{_DELTA}.gdn_bprop.GdnBprop": {"k", "q", "v", "do", "state"},
+        f"{_DELTA}.gdn_bprop_summary.GdnBpropSummary": {"k", "q", "dout", "tinv"},
+        f"{_DELTA}.gdn_prefill.GdnPrefillCompute": {"kq", "v"},  # interleaved K/Q and V tiles
+        f"{_DELTA}.gdn_prefill.GdnPrefillGmem": {"kq", "v", "tinv"},  # also loads inverse tiles
+        f"{_DELTA}.gdn_recompute.GdnRecompute": {"k", "v", "tinv"},
+        f"{_DELTA}.gdn_summary.GdnSummary": {"k", "tinv", "v"},  # one tiled load of each per chunk
+        f"{_DELTA}.gdn_tinv.GdnTinv": {"k"},  # two interleaved K tiles per pair, including ragged members
+        f"{_DELTA}.kda_bprop.KdaBprop": {"raw", "do", "state"},
+        f"{_DELTA}.kda_bprop_summary.KdaBpropSummary": {"raw", "dout"},  # Q/K/gate share raw; dO has its own stage
+        f"{_DELTA}.kda_prefill.KdaPrefill": {"input_tiles"},
+        f"{_DELTA}.kda_prefill.KdaLoadPairPrefill": {"input_tiles"},
+        f"{_DELTA}.kda_prep_prefill.KdaPrepPrefill": {"raw", "rec"},
+        f"{_DELTA}.kda_recompute.KdaRecompute": {"raw"},
+        f"{_DELTA}.kda_summary.KdaSummary": {"raw"},  # K, gate, and optional V share one stage
+    }
+
+
+@pytest.fixture(autouse=True)
+def _check_real_kernel_reports(monkeypatch: pytest.MonkeyPatch, audited_tma_channels: dict[str, set[str]]) -> None:
+    """Audit shipped kernels that trace or restore a report in this pytest process.
+
+    The hook does not run in compiler workers or Python subprocesses launched by tests.
+    Bundles that build kernels internally have no kernel argument to restore on a cache hit.
+    test_wd_sync forces in-process traces of the GDN/KDA kernel and bundle matrix.
     """
     if importlib.util.find_spec("cutlass") is None:
         return
@@ -125,8 +150,14 @@ def _check_real_kernel_fences(monkeypatch: pytest.MonkeyPatch) -> None:
 
     def report(op):
         original(op)
-        if type(op).__module__.startswith("attn_gym."):
-            assert "missing fence" not in op.checks().fences.values(), op.describe()
+        cls = type(op)
+        if cls.__module__.startswith("attn_gym."):
+            checks = op.checks()
+            assert "missing fence" not in checks.fences.values(), op.describe()
+            unverified = {name for name, channel in checks.channels.items() if channel.tma == "unverified"}
+            kernel = f"{cls.__module__}.{cls.__qualname__}"
+            unaudited = unverified.difference(audited_tma_channels.get(kernel, ()))
+            assert not unaudited, f"{kernel}: unaudited TMA channels {sorted(unaudited)}\n{op.describe()}"
 
     monkeypatch.setattr(module.WarpSpecialized, "_report_trace", report)
 

@@ -486,6 +486,13 @@ Pass `h.barrier` as `tma_bar_ptr=` for tensor loads or `mbar_ptr=` for bulk
 checker can relate the copy to the channel declaration. The report names copy sites,
 CTA groups and counted bytes per stage per CTA; bulk copies appear as `cp.async.bulk`.
 
+An `unverified` channel means the checker could not prove the copy total or scope, not that
+it found a mismatch. Inspect `op.checks().channels[name].tma` for the verdict and
+`op.describe()` for the reason, including on cache hits. To see a warning, compile directly
+with `checked=True` and force a fresh trace: `compile_many` workers capture stderr on success,
+and restoring the report does not repeat the warning. A recognized mismatch raises regardless
+of `checked`.
+
 Bulk copies do not elect a lane themselves: issue them inside `elect_one()` and give them
 flat contiguous views. See [TMA checks](guarantees.md#tma) for recognized mismatches,
 unverified uses and the separate context check.

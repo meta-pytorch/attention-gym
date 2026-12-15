@@ -274,7 +274,6 @@ def test_the_error_names_the_held_stage_and_its_release():
         (lambda: SkipHold(3), "skip"),
     ],
 )
-@pytest.mark.filterwarnings("ignore:warpdrive. TMA check could not verify")  # no copies issued
 def test_waits_that_do_not_need_a_held_stage_compile(make, key):
     compile_toy(make(), f"free_{key}")
 

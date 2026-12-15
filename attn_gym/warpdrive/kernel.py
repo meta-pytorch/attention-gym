@@ -1199,8 +1199,8 @@ class WarpSpecialized(metaclass=_KernelType):
         return replace(results, smem=smem)
 
     def __cute_restore_trace__(self, record: TraceResults | None) -> None:
-        """Load a cached build's trace record, so ``describe()`` and the warnings match a cold
-        compile. An instance that traced, or already took a record, keeps its own. Restored
+        """Load a cached build's trace record and report alias, fence and liveness findings.
+        An instance that traced, or already took a record, keeps its own. Restored
         SMEM entries have no tensors: ``buffer()`` works only while tracing. The record holds
         everything ``describe()`` and the reports read, so restoring collects no roles: the
         cached-launch path stays cheap for a fresh instance (``describe()`` collects on demand)."""
@@ -1666,6 +1666,13 @@ class WarpSpecialized(metaclass=_KernelType):
                     report.unverified.append("no TMA copy completes on a barrier taken from the layer (raw pointer?)")
         results.ready = True
         self._report_trace()
+        if self.checked and (unverified := [n for n, rep in results.tma.items() if rep.unverified]):
+            details = "; ".join(f"{n}: {results.tma[n].status()}" for n in unverified)
+            warnings.warn(
+                f"warpdrive: TMA check could not verify channel(s) {unverified} (no error "
+                f"raised; see describe()): {details}",
+                stacklevel=2,
+            )
 
     def _report_trace(self):
         """Report findings under each check's mode, after tracing or cache restoration."""
@@ -1675,14 +1682,6 @@ class WarpSpecialized(metaclass=_KernelType):
             alias.report(results.alias, self.alias_check, type(self).__name__)
         if results.fences is not None:
             fences.report(results.fences, self.alias_check, type(self).__name__)
-        unverified = [n for n, rep in results.tma.items() if rep.unverified]
-        if unverified:
-            details = "; ".join(f"{n}: {results.tma[n].status()}" for n in unverified)
-            warnings.warn(
-                f"warpdrive: TMA check could not verify channel(s) {unverified} (no error "
-                f"raised; see describe()): {details}",
-                stacklevel=2,
-            )
 
     @cute.jit
     def _dispatch_group(self, group, ctx, warp_idx, rank):
