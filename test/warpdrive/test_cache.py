@@ -154,6 +154,70 @@ def test_compile_tvm_ffi_adds_fake_stream_and_typed_option(monkeypatch):
     assert options == [cute.EnableTVMFFI, *COMPILE_OPTIONS] and isinstance(level, cute.OptLevel)
 
 
+def test_transformed_object_is_what_runs_and_what_the_disk_cache_reloads(isolated_cache, monkeypatch):
+    cute = pytest.importorskip("cutlass.cute")
+    from attn_gym.warpdrive.cache.tvm_ffi import ObjectKernel
+    from attn_gym.warpdrive.compat import COMPILE_OPTIONS
+
+    compiles = 0
+    loads = []
+
+    def fake_compile(entrypoint, *args):
+        nonlocal compiles
+        compiles += 1
+        return FakeCompiled("native")
+
+    def record_load(path: Path) -> FakeCompiled:
+        loads.append(path.read_text())
+        return load_fake_compiled(path)
+
+    monkeypatch.setattr(cute, "compile", {(cute.EnableTVMFFI, *COMPILE_OPTIONS): fake_compile})
+    monkeypatch.setattr(cute.runtime, "make_fake_stream", lambda **_: None)
+    monkeypatch.setattr(cute_cache, "_load_compiled", record_load)
+
+    class EntryPoint:
+        def set_name_prefix(self, name: str) -> None:
+            pass
+
+    @cute_cache.jit_cache
+    def compile_kernel():
+        return compile_tvm_ffi(
+            EntryPoint(), name="patched_kernel", transform_object=lambda data: data.replace(b"native", b"patched")
+        )
+
+    kernel = compile_kernel()
+    assert isinstance(kernel, ObjectKernel) and not loads  # exporting it to disk did not load it
+    assert kernel() == "patched" and loads == ["func:patched"]
+    with pytest.raises(ValueError, match="exports"):
+        kernel.export_to_c(str(isolated_cache / "other.o"), function_name="other")
+
+    compile_kernel.cache_clear()
+    assert compile_kernel()() == "patched"
+    assert compiles == 1
+
+
+def test_cross_compiled_build_runs_its_exported_object(isolated_cache, monkeypatch):
+    cute = pytest.importorskip("cutlass.cute")
+    from attn_gym.warpdrive.cache.tvm_ffi import ObjectKernel
+
+    class NoEngine(FakeCompiled):
+        engine = None
+
+    class AnyOptions:
+        def __getitem__(self, options):
+            return lambda *_: NoEngine("foreign")
+
+    monkeypatch.setattr(cute, "compile", AnyOptions())
+    monkeypatch.setattr(cute.runtime, "make_fake_stream", lambda **_: None)
+
+    class EntryPoint:
+        def set_name_prefix(self, name: str) -> None:
+            pass
+
+    kernel = compile_tvm_ffi(EntryPoint(), name="foreign_kernel", gpu_arch="sm_90a")
+    assert isinstance(kernel, ObjectKernel) and kernel() == "foreign"
+
+
 FIRST_NAN = struct.unpack("!d", bytes.fromhex("7ff8000000000001"))[0]
 OTHER_NAN = struct.unpack("!d", bytes.fromhex("7ff8000000000002"))[0]
 

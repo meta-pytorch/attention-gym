@@ -263,6 +263,15 @@ These fast-path hits return only the compiled function. They do not restore trac
 reevaluate `uncached`, so use them only when reusing the same compiled arguments and when no
 fresh trace is needed.
 
+### Patch the exported object
+
+`compile_tvm_ffi(..., transform_object=fn)` passes the exported native object (the bytes of the
+`.o`) through `fn` before loading it, for post-link changes CuTeDSL cannot express, such as
+patching relocations. The compile returns an `ObjectKernel` that runs the transformed bytes on its
+first call, and `jit_cache` persists those same bytes, so a disk hit runs the patched object too.
+The transform's source is part of the disk key when the compile module reaches it through its
+imports (see [What the key covers](#what-the-key-covers)); otherwise list it in `extra_sources`.
+
 ### Compile several variants in parallel
 
 Use `compile_many(fn, calls)` to compile variants in worker processes and then load the results
