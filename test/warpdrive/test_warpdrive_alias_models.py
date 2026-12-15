@@ -1112,6 +1112,163 @@ def test_initial_empty_stage_does_not_order_two_readers(guarded):
     assert op.checks().aliases[("P", "S")] == "potential hazard", alias_section(op)
 
 
+# Two channels binding one buffer overlap themselves (X ~ X).
+
+ACROSS_CHANNELS = r"no channel path orders them; ordering outside channel paths"
+SHIFTED = r"a\[0\]: an earlier branch or unmatched loop may change which epoch"
+
+
+class SlotsSharingOneBuffer(Model):
+    """Two Slots channels bind X: ``prod`` writes slot 0 through ``a`` then ``b``. With ``overlap``, ``a`` also
+    binds Y over X, and ``cons`` reads Y through ``a``."""
+
+    # - unordered: base path; no channel path orders b's write after cons's read of a.
+    # - ordered: second a.produce(0) waits for cons to release the first exchange before b writes.
+    # - raw_later: ordered, but cons reads slot 0 through the second a exchange's unannotated h.data.
+    # - raw_other_slot: cons annotates slot 1 of a, then reads slot 0 via unannotated h.data.
+    # - shifted_if: conditional extra a exchange before the main one may shift which epoch pairs.
+    # - unequal_pub: 2 commits (last conditional) vs 3 consumes (2 conditional) leaves last commit unlinked.
+
+    def __init__(self, mode: str, slots: int = 2, overlap: bool = False):
+        self.mode, self.slots = mode, slots
+        self.read = "Y" if overlap else "X"
+        self.smem_plan = SmemPlan()
+        x = self.smem_plan.buffer("X", cutlass.Int32, align=128)
+        buffers = {"X": x, "Y": self.smem_plan.buffer("Y", cutlass.Int32, overlaps=x)} if overlap else x
+        self.a = Slots(slots, Threads, Threads, buffer=buffers)
+        self.b = Slots(slots, Threads, Threads, buffer=x)
+
+    def layouts(self):
+        return dict.fromkeys(self.smem_plan.buffers, cute.make_layout((64, self.slots)))
+
+    @role(warps=0)
+    @cute.jit
+    def prod(self, ctx, *, a: Producer, b: Producer):
+        lane = cute.arch.lane_idx()
+        m = self.mode
+        if cutlass.const_expr(m == "raw_other_slot"):
+            with a.produce(1) as h:
+                h.view(write=True)[lane] = ctx.n
+        if cutlass.const_expr(m == "shifted_if"):
+            if ctx.n > 0:
+                with a.produce(0) as h0:
+                    h0.view(write=True)[lane] = ctx.n
+        with a.produce(0) as h:
+            h.view("X", write=True)[lane] = ctx.n
+        if cutlass.const_expr(m in ("ordered", "raw_later")):
+            with a.produce(0):  # waits for cons to release the first exchange
+                pass
+        with b.produce(0) as h:
+            h.view(write=True)[lane] = ctx.n + 1
+        if cutlass.const_expr(m == "unequal_pub"):
+            if ctx.n > 0:
+                with a.produce(0):
+                    pass
+        return a, b
+
+    @role(warps=1)
+    @cute.jit
+    def cons(self, ctx, *, a: Consumer, b: Consumer):
+        lane = cute.arch.lane_idx()
+        m = self.mode
+        if cutlass.const_expr(m == "raw_other_slot"):
+            with a.consume(1) as h:
+                h.view(read=True)[lane]
+        if cutlass.const_expr(m == "unequal_pub"):
+            if ctx.n == 1:
+                with a.consume(0):
+                    pass
+            if ctx.n > 1:
+                with a.consume(0):
+                    pass
+        with a.consume(0) as h:
+            if cutlass.const_expr(m == "raw_other_slot"):
+                h.data[lane]
+            else:
+                h.view(self.read, read=True)[lane]
+        if cutlass.const_expr(m == "ordered"):
+            with a.consume(0):
+                pass
+        elif cutlass.const_expr(m == "raw_later"):
+            with a.consume(0) as h:
+                h.data[lane]
+        elif cutlass.const_expr(m == "shifted_if"):
+            if ctx.n > 0:
+                with a.consume(0):
+                    pass
+        with b.consume(0) as h:
+            h.view(read=True)[lane]
+        return a, b
+
+
+class ConditionalRelay(Model):
+    """X's slot 0 goes from writer through a to relay, then through b to reader; relay's exchange
+    with writer and its first b commit sit in a branch, or with ``loop`` in a loop of ``n`` trips.
+    Skipping it (``n == 0``), relay's unconditional b commit takes reader's first epoch without
+    waiting on a, so reader's read races writer's write. With ``unequal``, reader's later,
+    optional b waits are gone."""
+
+    def __init__(self, loop: bool = False, unequal: bool = False):
+        self.loop, self.unequal = loop, unequal
+        self.smem_plan = SmemPlan()
+        x = self.smem_plan.buffer("X", cutlass.Int32, align=128)
+        self.a = Slots(2, Threads, Threads, buffer=x)
+        self.b = Slots(2, Threads, Threads, buffer=x)
+
+    def layouts(self):
+        return {"X": cute.make_layout((64, 2))}
+
+    @role(warps=0)
+    @cute.jit
+    def writer(self, ctx, *, a: Producer):
+        with a.produce(0) as h:
+            h.view(write=True)[cute.arch.lane_idx()] = ctx.n
+        if cutlass.const_expr(self.loop):
+            for _ in cutlass.range(ctx.n, unroll=1):
+                with a.produce(0):
+                    pass
+        elif ctx.n > 0:
+            with a.produce(0):
+                pass
+        return a
+
+    @role(warps=1)
+    @cute.jit
+    def relay(self, ctx, *, a: Consumer, b: Producer):
+        if cutlass.const_expr(self.loop):
+            for _ in cutlass.range(ctx.n, unroll=1):
+                with a.consume(0):
+                    pass
+                with b.produce(0):
+                    pass
+        elif ctx.n > 0:
+            with a.consume(0):
+                pass
+            with b.produce(0):
+                pass
+        with b.produce(0):
+            pass
+        with a.consume(0):
+            pass
+        return a, b
+
+    @role(warps=2)
+    @cute.jit
+    def reader(self, ctx, *, b: Consumer):
+        with b.consume(0) as h:
+            h.view(read=True)[cute.arch.lane_idx()]
+        if cutlass.const_expr(self.unequal):
+            pass
+        elif cutlass.const_expr(self.loop):
+            for _ in cutlass.range(ctx.n, unroll=1):
+                with b.consume(0):
+                    pass
+        elif ctx.n > 0:
+            with b.consume(0):
+                pass
+        return b
+
+
 HAZARD, UNVERIFIED, SAFE = "potential hazard", "unverified", "no hazard found"
 CHANNEL = r"no channel path orders them \[channel\]"
 VERDICTS = {  # id: (model, pair, status, evidence regex in the alias section)
@@ -1175,6 +1332,61 @@ VERDICTS = {  # id: (model, pair, status, evidence regex in the alias section)
         "s: round-robin ring, epochs alternate between instances",
     ),
     "round_robin_early_read": (lambda: RoundRobinRoundTrip(early=True), "P ~ S", HAZARD, CHANNEL),
+    # One buffer bound by two channels (X ~ X): channel-ordered is safe; unordered,
+    # raw-on-other-slot, shifted-epoch, and conditional-last-commit cases are unverified.
+    "buffer_across_slots_ordered": (lambda: SlotsSharingOneBuffer("ordered"), "X ~ X", SAFE, ""),
+    "buffer_across_slots_unordered": (lambda: SlotsSharingOneBuffer("unordered"), "X ~ X", UNVERIFIED, ACROSS_CHANNELS),
+    "buffer_raw_annotated_on_another_slot": (
+        lambda: SlotsSharingOneBuffer("raw_other_slot"),
+        "X ~ X",
+        UNVERIFIED,
+        r"cons acquires X through a without annotating its accesses",
+    ),
+    "buffer_shifted_if_before_reuse": (lambda: SlotsSharingOneBuffer("shifted_if"), "X ~ X", UNVERIFIED, SHIFTED),
+    "buffer_unequal_count_publication": (
+        lambda: SlotsSharingOneBuffer("unequal_pub"),
+        "X ~ X",
+        UNVERIFIED,
+        r"a\[0\]: \w+ \w+ [23] vs \w+ \w+ [23] per traced work item",
+    ),
+    # A commit in a branch or loop that a later unconditional one may replace orders no wait.
+    "buffer_conditional_relay": (ConditionalRelay, "X ~ X", UNVERIFIED, r"b\[0\]: an earlier branch"),
+    "buffer_conditional_relay_unequal": (
+        lambda: ConditionalRelay(unequal=True),
+        "X ~ X",
+        UNVERIFIED,
+        r"b\[0\]: \w+ \w+ 2 vs \w+ \w+ 1 per traced work item",
+    ),
+    "buffer_loop_relay": (lambda: ConditionalRelay(loop=True), "X ~ X", UNVERIFIED, r"b\[0\]: an earlier branch"),
+    "buffer_loop_relay_unequal": (
+        lambda: ConditionalRelay(loop=True, unequal=True),
+        "X ~ X",
+        UNVERIFIED,
+        r"b\[0\]: \w+ \w+ 3 vs \w+ \w+ 1 per traced work item",
+    ),
+    # Raw h.data is covered only by an annotation through its own handle, not the slot's earlier one.
+    "buffer_raw_through_later_handle": (
+        lambda: SlotsSharingOneBuffer("raw_later"),
+        "X ~ X",
+        UNVERIFIED,
+        r"cons acquires X through a without annotating its accesses",
+    ),
+    # One-stage channels have no distinct stages to overlap; ordering still decides.
+    "buffer_one_slot_ordered": (lambda: SlotsSharingOneBuffer("ordered", slots=1), "X ~ X", SAFE, ""),
+    "buffer_one_slot_unordered": (
+        lambda: SlotsSharingOneBuffer("unordered", slots=1),
+        "X ~ X",
+        UNVERIFIED,
+        ACROSS_CHANNELS,
+    ),
+    # Y over X, both bound to one-stage a: ordering decides, as for one buffer.
+    "overlap_one_slot_ordered": (lambda: SlotsSharingOneBuffer("ordered", 1, overlap=True), "Y ~ X", SAFE, ""),
+    "overlap_one_slot_unordered": (
+        lambda: SlotsSharingOneBuffer("unordered", 1, overlap=True),
+        "Y ~ X",
+        HAZARD,
+        CHANNEL,
+    ),
 }
 
 

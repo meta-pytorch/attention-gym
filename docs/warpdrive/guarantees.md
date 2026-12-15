@@ -179,21 +179,44 @@ What the layer supplies, checks and leaves to you:
     `remote_scope="cluster"`; neither is inferred.
 
 8. <a id="aliases"></a>**Aliases.** The alias diagnostic examines annotated conflicting pairs
-    of declared SMEM overlaps and TMEM aliases, not arbitrary kernel accesses. A
+    of declared SMEM overlaps and TMEM aliases, not arbitrary kernel accesses. A buffer bound
+    by several channels is an overlap of itself (`X ~ X`), examined across those channels; two
+    of its accesses that no channel path orders are `unverified`, never a hazard, since what
+    the model does not order (barriers, branches, sub-stage footprints) may separate them. A
     `potential hazard` has a missing modeled ordering edge; `unverified` lacks enough
     information; `no hazard found` is not proof of safe aliasing. `alias_check="warn"` reports
     findings, `"strict"` raises on hazards, and `"off"` skips analysis.
 
-    The model covers single-CTA handoffs and cross-channel paths, unrolling dynamic loops
-    twice and persistent work for two items. Ring reuse orders only its own statically disjoint
-    stage spans. Ring-stage SMEM across channels, round-robin matching, cross-channel paths
-    through exclusive rings and unequal traced counts can remain unverified. Ring reuse inside
-    an inner work-item loop adds no modeled edge. Fan-out readers and fan-in writers are not
-    ordered with each other. SMEM accesses of a role are one thread set, so there is no
-    cross-warp SMEM check. Clusters are unverified.
+    The model covers single-CTA handoffs and cross-channel paths, unrolling dynamic loops twice
+    and persistent work for two items. Ring reuse orders only its own statically disjoint stage
+    spans (a one-stage ring has no other stage). Ring-stage SMEM across channels, round-robin
+    matching, cross-channel paths through exclusive rings and unequal traced counts can remain
+    unverified. Channel edges pair the k-th commit with the k-th wait, and each release with the
+    acquire a ring's stage count (or a slot's one) later, in trace order. A branch or loop that
+    holds an earlier exchange of a role but not a later one may shift the later one's epoch (a
+    skipped optional acquire leaves a later one the initial credit), and so may an exchange's
+    own branch when a loop repeats it. Such an edge is unverified unless both roles reach the
+    channel through the same region shapes and every shifting region is a loop. Matching loops
+    are assumed to run the same trips, as liveness assumes; loop bounds are not read, so two
+    loops whose trips split differently between the roles (`n` then `4 - n` exchanges against
+    `4 - n` then `n`) can give `no hazard found` on a race. A branch never keeps a shifted edge,
+    even one mirrored under complementary predicates, and a commit or release in a branch or
+    loop that a later one of its channel and slot lies outside keeps no edge (in a loop, unless
+    both roles mirror it): when the region is skipped, the later one takes its epoch. When a
+    work item's traced counts differ, its commits are linked only to its last wait, and a
+    `Slots` item's releases only to the next item's first acquire, and only when the item's last
+    commit or release runs on every run of the item (no branch or loop encloses it inside the
+    item); this assumes each item's exchanges balance at run time. Ring reuse inside an inner
+    work-item loop adds no modeled edge. Fan-out readers and fan-in writers are not ordered with
+    each other. SMEM accesses of a role are one thread set, so there is no cross-warp SMEM
+    check. Clusters are unverified.
 
     Annotations must cover actual accesses; raw pointers and `h.data` do not annotate later
-    uses. A signal hands a `tcgen05.ld` to a later writer only after `tmem_load`, or after a
+    uses. A role's unannotated stage use (`h.data`, or `h.view()` without `read`/`write`)
+    leaves the pair `unverified` unless the role annotates an access through the same handle;
+    an annotation through another epoch's handle or elsewhere in the role does not cover
+    it. A raw TMEM view (`tmem.cols`, `tmem.ptr`) has no handle, so any annotation of the
+    region by its role covers it. A signal hands a `tcgen05.ld` to a later writer only after `tmem_load`, or after a
     later `tcgen05.st` by each loading warp and then `tmem_store` (a same-warp `ld -> st` is
     pipelined); otherwise the pair is `unverified`, since a manual `tcgen05.wait::ld` is
     invisible. A thread's SMEM or TMEM access published by an `Umma` signal is `unverified`,
