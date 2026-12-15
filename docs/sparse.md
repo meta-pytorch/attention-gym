@@ -405,11 +405,11 @@ the query's bare/paired form, even when the local window is zero.
 
 ### Backends and compilation
 
-Automatic fused selection prefers eligible CuTe/FA4 calls on SM100-family GPUs, otherwise it
-selects Triton. This is **not a general paired-input fallback**: nonempty rotary components
-run only on the restricted Triton shared-KV schedule below. In particular, nonempty paired
-FP16 calls are not supported by either fused backend; use the reference implementation for
-those inputs.
+Automatic fused selection prefers eligible native warpdrive CuTe calls on SM100-family GPUs,
+otherwise it selects Triton. This is **not a general paired-input fallback**: nonempty rotary
+components run only on the CuTe sparse MLA kernel or the restricted Triton shared-KV schedule
+below. In particular, nonempty paired FP16 calls are not supported by either fused backend;
+use the reference implementation for those inputs.
 
 Here `H` is the query head count, `D` the latent width, `R` the rotary width, and `W` the local
 window size. All query/KV components must share a dtype and device; the optional sink can
@@ -420,7 +420,7 @@ For a nonempty selection or local window the Triton call supports at most
 65,535 query heads, the CUDA grid Y/Z limit. A batch with `batch_size * H > 65535` and `H <= 65535`
 runs in batch slabs; it does not split a single sequence's heads.
 
-| Input form | CuTe (FA4 sparse MLA) | Triton |
+| Input form | CuTe (native warpdrive sparse MLA) | Triton |
 |---|---|---|
 | Bare tensors | SM100-family GPU, BF16, one KV head used for both keys and values, `1 <= H <= 128`, `D = 512`; no additional window-size bound in the adapter | With shared values and one or `H` KV heads, the generic CUDA path supports FP16/BF16/FP32 with no fixed `D` or `W` eligibility bounds. A specialized BF16 shared-KV schedule requires `16 <= H <= 128` and uses the same GPU, `D`, `W`, and latent-stride constraints as nonempty pairs below, without rotary requirements. Other inputs use the grouped schedule above. |
 | Nonempty `(latent, rope)` pairs (`R > 0`) | Same CuTe constraints as bare, with `R = 64` | Compute capability major >= 8 (Ampere or newer, including Hopper and SM120), BF16, one shared KV head, `1 <= H <= 128`, `D` in `{16, 32, ..., 128, 512}`, `R` in `{16, 32, 64, 128}`, `0 <= W <= 2048`; shared-schedule stride requirements below must hold. Head tiles are padded to at least 16 rows. No generic paired path. |
@@ -446,11 +446,11 @@ positive width can launch.
 - Generic Triton uses stride-aware KV loads when a tensor-descriptor layout is unavailable;
   the shared schedule's unit-KV-feature-stride restriction does not constrain that bare or
   zero-width fallback.
-- CuTe's eligibility predicate does not impose query/KV stride bounds. FA4 applies its own
-  layout normalization and may copy incompatible layouts. A singleton sink whose stride is
-  not 1 is excluded from automatic CuTe selection, even if PyTorch regards it as contiguous.
-  FA4 must provide sparse-MLA sink support when a sink is supplied, and head-padding support
-  when `H < 128` (FA4 4.0.0b32+); default probability recomputation requires 4.0.0b33+.
+- CuTe's eligibility predicate does not impose query/KV stride bounds. The warpdrive adapter
+  preserves zero-copy 16-byte-aligned row-contiguous views and materializes only incompatible
+  layouts. Attention sinks (including singleton strided views), arbitrary `1 <= H <= 128`,
+  and `bwd_recompute_p=True|False` are supported natively via `cutlass.cute` with no external
+  `flash-attn` dependency.
 
 Pool rows that no query selects must be finite on Triton's grouped schedule (separate values or
 `1 < kv_heads < H`). With `W = 0`, tiles of nearby queries whose selections fall in a short
@@ -461,15 +461,15 @@ rather than leaving it NaN.
 
 With `local_kv=None`, Attention Gym passes the latent and rotary sparse pools as separate
 operands without concatenating components or packing the pools. Eligible native layouts avoid
-pool copies; FA4 may normalize other layouts. Supplying a local pool packs both pools into
-FA4's candidate order. When `W = 0` and the sparse slot count is zero, fused attention instead
-uses the common trivial-empty path: zero output, sink-inclusive LSE, no attention kernel
-launch, and deterministic zero output-loss gradients, independent of backend kernel eligibility.
+pool copies; the adapter normalizes only incompatible layouts. Supplying a local pool packs
+both pools into the candidate order. When `W = 0` and the sparse slot count is zero, fused
+attention instead uses the common trivial-empty path: zero output, sink-inclusive LSE, no
+attention kernel launch, and deterministic zero output-loss gradients, independent of backend
+kernel eligibility.
 
 Both forward and backward support `torch.compile(fullgraph=True)`; static-shape CUDA Graph
 training replay is supported, including Inductor's `mode="reduce-overhead"`. Tensor metadata
-and determinism are guarded; device and installed FA4 capabilities are constant for a compiled
-graph. Changing the installed dependency requires retracing or restarting.
+is guarded; device and installed CuTeDSL capabilities are constant for a compiled graph.
 
 Use `kernel_options={"backend": "cute"}` or `{"backend": "triton"}` to require a backend;
 launch errors propagate without retrying another backend. The CuTe backend defaults to
@@ -477,10 +477,12 @@ launch errors propagate without retrying another backend. The CuTe backend defau
 LSE can be requested with `return_aux=AuxRequest(lse=True)` and is nondifferentiable on fused
 backends. Selection itself remains nondifferentiable.
 
-FA4 sparse backward is not deterministic. Automatic selection uses Triton when deterministic
-algorithms are enabled. The Triton kernels autotune by default, and their candidates differ in
-floating-point order, so the winner picked by timing decides the output bits. Deterministic
-algorithms, or `kernel_options={"autotune": False}`, launch each kernel's pinned configuration
+Both fused backends support `torch.use_deterministic_algorithms(True)`: the native warpdrive
+CuTe sparse MLA backward switches to a bitwise-deterministic per-worker private-slice
+reduction, and Triton switches to pinned configurations and output-owned sparse reduction.
+The Triton kernels autotune by default, and their candidates differ in floating-point order,
+so the winner picked by timing decides the output bits. Deterministic algorithms, or
+`kernel_options={"autotune": False}`, launch each Triton kernel's pinned configuration
 instead (see [Determinism](determinism.md#autotuned-kernels)). Triton shared-KV backward uses
 atomic sparse-gradient accumulation by default, including paired rotary inputs. Enabling
 deterministic algorithms selects an output-owned reduction in both strict and warn-only mode.

@@ -1,14 +1,11 @@
 """
-Tests for the CuTe DSL (SM100 family) backend of gather attention.
+Tests for the native warpdrive CuTe DSL (SM100 family) backend of gather attention.
 
 Validates forward and backward precision against an FP64 eager baseline.
 CuTe constraints: head_dim=512, 1 <= nheads <= 128, share_kv=True, dtype=bfloat16, SM100 family.
-Fewer than 128 heads require FA4's sparse-MLA head-padding support.
 
 Compiled training and CUDA graph replay are covered in test_gather_attn_cute_compile.py.
 """
-
-import inspect
 
 import pytest
 import torch
@@ -24,16 +21,7 @@ def _skip_no_sm100():
         pytest.skip("CUDA required for CuTe backend")
     if not cuda_runs_sm100_kernels():
         pytest.skip("SM100-family GPU required for CuTe backend")
-
-
-def skip_unsupported_cute_sink(sink_dtype: torch.dtype | None) -> None:
-    """Skip only sink cases until the installed sparse-MLA kernel supports them."""
-    if sink_dtype is None:
-        return
-    mla = pytest.importorskip("flash_attn.cute.flash_fwd_mla_sm100")
-    # The public flash_attn_func already accepted sinks before the MLA kernel did.
-    if "learnable_sink" not in inspect.signature(mla.FlashAttentionMLAForwardSm100.__call__).parameters:
-        pytest.skip("installed FA4 sparse-MLA kernel does not support attention sinks yet")
+    pytest.importorskip("cutlass.cute", reason="gather-attention CuTe tests require CuTeDSL")
 
 
 # ---------------------------------------------------------------------------
@@ -60,7 +48,6 @@ def check_cute_precision(
     This ensures eager, CuTe, and FP64 all see the same quantized values
     so that the FP64 baseline isolates arithmetic error without input-quantization noise.
     """
-    skip_unsupported_cute_sink(sink_dtype)
     head_dim = 512
     seed = 77
     device = torch.device("cuda")
@@ -175,18 +162,13 @@ def check_cute_precision(
     ],
 )
 def test_cute_dependency_smoke(heads, kernel_options, sink_dtype):
-    """Exercise auto dispatch through the real FA4 forward and backward, when supported."""
+    """Exercise auto dispatch through the native warpdrive forward and backward."""
     from attn_gym.sparse.gather_attn.api import _select_backend
-    from attn_gym.sparse.gather_attn.impl.cute import _fa4_available
 
     _skip_no_sm100()
-    if not _fa4_available(with_sink=sink_dtype is not None, padded_heads=heads != 128):
-        pytest.skip("installed FA4 does not support the requested sparse-MLA features")
     query = torch.empty(1, heads, 8, 512, device="cuda", dtype=torch.bfloat16)
     sink = torch.empty(heads * 2, device="cuda", dtype=sink_dtype)[::2] if sink_dtype is not None else None
-    # A singleton strided sink is unsupported by FA4's layout conversion.
-    expected_backend = "triton" if heads == 1 and sink is not None else "cute"
-    assert _select_backend(query, sink, True, num_keys=6) == expected_backend
+    assert _select_backend(query, sink, True, num_keys=6) == "cute"
     check_cute_precision(
         batch=1,
         num_topk=2,
@@ -204,14 +186,12 @@ def test_cute_dependency_smoke(heads, kernel_options, sink_dtype):
 @pytest.mark.parametrize("kernel_options", [None, {"backend": "cute"}], ids=["auto", "forced"])
 @pytest.mark.parametrize("warn_only", [False, True], ids=["strict", "warn-only"])
 def test_cute_determinism_enabled_after_forward(kernel_options, warn_only):
+    """Enabling deterministic mode after forward runs bitwise-deterministic CuTe backward."""
     from attn_gym.sparse.gather_attn.api import _select_backend
-    from attn_gym.sparse.gather_attn.impl.cute import _fa4_available
 
     _skip_no_sm100()
-    if not _fa4_available(with_sink=False):
-        pytest.skip("FA4 is not installed")
     query = torch.randn(1, 128, 8, 512, device="cuda", dtype=torch.bfloat16, requires_grad=True)
-    kv = torch.randn(1, 1, 8, 512, device="cuda", dtype=torch.bfloat16)
+    kv = torch.randn(1, 1, 8, 512, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     indices = torch.zeros(1, 8, 2, device="cuda", dtype=torch.int32)
     was_enabled = torch.are_deterministic_algorithms_enabled()
     was_warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
@@ -230,16 +210,11 @@ def test_cute_determinism_enabled_after_forward(kernel_options, warn_only):
         assert not aux.lse.requires_grad
         with pytest.raises(RuntimeError, match="does not require grad"):
             aux.lse.sum().backward()
-        if warn_only:
-            (expected_grad,) = torch.autograd.grad(out.sum(), query, retain_graph=True)
         torch.use_deterministic_algorithms(True, warn_only=warn_only)
-        if warn_only:
-            with pytest.warns(UserWarning, match="use kernel_options"):
-                out.sum().backward()
-            torch.testing.assert_close(query.grad, expected_grad)
-        else:
-            with pytest.raises(RuntimeError, match="use kernel_options"):
-                out.sum().backward()
+        g1 = torch.autograd.grad(out.sum(), (query, kv), retain_graph=True)
+        g2 = torch.autograd.grad(out.sum(), (query, kv))
+        for a, b in zip(g1, g2, strict=True):
+            assert torch.equal(a, b)
     finally:
         torch.use_deterministic_algorithms(was_enabled, warn_only=was_warn_only)
 
@@ -273,7 +248,6 @@ def test_cute_determinism_enabled_after_forward(kernel_options, warn_only):
 def test_cute_precision_vs_fp64(num_topk, packed, seq_len, sparse_seq_len, sliding_window_size, sink_dtype, scale):
     """Cover the original shape grid with representative sink/scale forward and gradients."""
     _skip_no_sm100()
-    pytest.importorskip("flash_attn.cute", reason="gather-attention CuTe tests require FA4")
     check_cute_precision(
         batch=1 if packed else 2,
         num_topk=num_topk,
@@ -321,11 +295,7 @@ def _bytes_saved_for_backward(heads, kernel_options):
 @pytest.mark.parametrize("heads", [24, 64, 128])
 def test_cute_recompute_p_default_saves_no_probabilities(heads):
     """By default the backward recomputes the probabilities instead of saving them."""
-    from attn_gym.sparse.gather_attn.impl.cute import _fa4_available
-
     _skip_no_sm100()
-    if not _fa4_available(with_sink=True, padded_heads=heads != 128):
-        pytest.skip("installed FA4 does not support the requested sparse-MLA features")
     saved_p = _bytes_saved_for_backward(heads, {"backend": "cute", "bwd_recompute_p": False})
     default = _bytes_saved_for_backward(heads, {"backend": "cute"})
     # bf16 probabilities: heads x tokens x (window + top-k) padded to a multiple of 128.
@@ -337,11 +307,7 @@ def test_cute_recompute_p_default_saves_no_probabilities(heads):
 @pytest.mark.parametrize("heads", [24, 64, 128])
 @pytest.mark.parametrize("packed", [False, True], ids=["dense", "packed"])
 def test_cute_recompute_p_precision_vs_fp64(heads, bwd_recompute_p, packed):
-    from attn_gym.sparse.gather_attn.impl.cute import _fa4_available
-
     _skip_no_sm100()
-    if not _fa4_available(with_sink=True, padded_heads=heads != 128):
-        pytest.skip("installed FA4 does not support the requested sparse-MLA features")
     options = {"backend": "cute"}
     if bwd_recompute_p is not None:
         options["bwd_recompute_p"] = bwd_recompute_p
@@ -379,8 +345,6 @@ def test_cute_recompute_p_precision_vs_fp64(heads, bwd_recompute_p, packed):
 def test_cute_lse_matches_manual_computation(sink_dtype, scale):
     """Returned LSE from CuTe backend matches manual logsumexp over all logits."""
     _skip_no_sm100()
-    pytest.importorskip("flash_attn.cute", reason="gather-attention CuTe tests require FA4")
-    skip_unsupported_cute_sink(sink_dtype)
     device = torch.device("cuda")
     dtype = torch.bfloat16
     batch, heads, seq_len, head_dim = 1, 128, 64, 512
