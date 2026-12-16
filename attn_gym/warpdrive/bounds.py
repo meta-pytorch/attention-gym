@@ -130,6 +130,24 @@ _checks_itself = False  # the checks' own ops are not checked
 _originals = None  # CuTeDSL's functions, while the checks stand in for them
 
 
+def check_index(value, extent, label: str) -> None:
+    """In an active checked build, verify ``0 <= value < extent`` (respecting ``unchecked("bounds")``)."""
+    if _originals is None or _checks_itself:
+        return
+    site = user_site()
+    if opt := active_opt_out("bounds"):
+        opt.suppressed.append(f"{label} @ {site}")
+        return
+    index, bound = _constant(value), _constant(extent)
+    if index is not None and bound is not None:
+        if not 0 <= index < bound:
+            _fail(f"{site}: {label} {index} outside [0, {bound})")
+    elif _gpu_module() is None:
+        raise IndexError(f"{site}: {label} or its bound is dynamic in host launch code")
+    else:
+        _compare(Int64(value), Int64(extent), f"{site}: {label} outside [0, {extent})")
+
+
 def _check(rule, what: str, tensor, crd, ip) -> None:
     """Apply ``rule`` where the checked op is inserted, unless an opt-out block is open."""
     global _checks_itself

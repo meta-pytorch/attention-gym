@@ -58,6 +58,7 @@ from cutlass import cute
 from cutlass.cute.arch import inline_ptx
 from cutlass.cute.nvgpu import cpasync
 
+from attn_gym.warpdrive import bounds
 from attn_gym.warpdrive.cache import make_fake_compact_tensor
 from attn_gym.warpdrive.primitives.tma_tiles import box_shape, tma_load, tma_store
 
@@ -92,18 +93,28 @@ def tail_rows(rt: "RaggedTma", start, box_end):
 
 class RaggedTma(NamedTuple):
     """TMA boxes of ``edge`` rows of a packed ``(tokens, *rest)`` tensor, clipped at each box's
-    segment end. ``atom`` and ``view`` are the ``tail_view`` descriptor and its TMA coordinates
-    and ``slots`` the ``(edge, keys, DESCRIPTOR_WORDS)`` int64 global slots of the per-segment
-    descriptors. Build with ``make_ragged_tma``."""
+    segment end. ``atom`` and ``view`` are the ``tail_view`` descriptor and its TMA coordinates,
+    ``slots`` is the ``(rows, DESCRIPTOR_WORDS)`` int64 global slot buffer (retaining its real
+    ``rows`` extent for bounds checks), and ``region`` carries static ``edge``/``index`` and
+    ``keys`` as ``make_layout((edge, keys), stride=(index, 0))``. Build with ``make_ragged_tma``."""
 
     atom: cute.CopyAtom
     view: cute.Tensor
     slots: cute.Tensor
+    region: cute.Layout
 
     @property
     def edge(self) -> int:
         """Static box height and clipping edge; the slots have one row per short segment end."""
-        return self.slots.shape[0]
+        return self.region.shape[0]
+
+    @property
+    def keys(self):
+        return self.region.shape[1]
+
+    @property
+    def index(self) -> int:
+        return self.region.stride[0]
 
 
 def tma_slot_rows(tensors: int, edge: int, keys: int) -> int:
@@ -123,18 +134,6 @@ def make_fake_tma_slots(rows=None):
     extent) compact, 128-byte aligned descriptors."""
     rows = cute.sym_int() if rows is None else rows
     return make_fake_compact_tensor(cutlass.Int64, (rows, DESCRIPTOR_WORDS), assumed_align=DESCRIPTOR_WORDS * 8)
-
-
-@cute.jit
-def _slot_region(slots: cute.Tensor, index: cutlass.Constexpr[int], edge: cutlass.Constexpr[int], keys) -> cute.Tensor:
-    """Ragged tensor ``index``'s ``(edge, keys, DESCRIPTOR_WORDS)`` region of a
-    ``(rows, DESCRIPTOR_WORDS)`` slot buffer (``tma_slot_rows`` rows). Strides and offsets
-    are Int64: a launch with many keys can pass ``2**31`` words."""
-    keys = cutlass.Int64(keys)
-    shape = (edge, keys, DESCRIPTOR_WORDS)
-    stride = (keys * DESCRIPTOR_WORDS, cutlass.Int64(DESCRIPTOR_WORDS), 1)
-    region = index * edge * keys * DESCRIPTOR_WORDS
-    return cute.make_tensor(slots.iterator + region, cute.make_layout(shape, stride=stride))
 
 
 @cute.jit
@@ -159,10 +158,18 @@ def make_ragged_tma(
     give; ``segment_descriptors`` raises for such a tensor."""
     tiler = box_shape(box_layout)
     edge = tiler[0]
+    if cutlass.const_expr(
+        isinstance(slots.shape[0], int) and isinstance(keys, int) and (index + 1) * edge * keys > slots.shape[0]
+    ):
+        raise IndexError(
+            f"ragged TMA slots buffer has {slots.shape[0]} rows, need at least {(index + 1) * edge * keys} "
+            f"(index={index}, edge={edge}, keys={keys})"
+        )
     atom, view = cpasync.make_tiled_tma_atom(
         op, tail_view(tensor, edge), box_layout, tiler, num_multicast=num_multicast
     )
-    return RaggedTma(atom, view, _slot_region(slots, index, edge, keys))
+    region = cute.make_layout((edge, cutlass.Int64(keys)), stride=(index, 0))
+    return RaggedTma(atom, view, slots, region)
 
 
 def _descriptor_type(space: cute.AddressSpace):
@@ -212,7 +219,18 @@ def _write_descriptors(rts: tuple, end, key) -> tuple:
     edge``: the shared one with token extent ``end`` and select extent 1); returns the slots'
     addresses."""
     gmem = cute.AddressSpace.gmem
-    descs = [_descriptor_at(rt.slots[end, key, None].iterator.toint(), gmem) for rt in rts]
+    for rt in rts:
+        bounds.check_index(end, rt.edge, "ragged TMA segment end")
+        bounds.check_index(key, rt.keys, "ragged TMA slot key")
+    descs = [
+        _descriptor_at(
+            rt.slots[
+                (cutlass.Int64(rt.index * rt.edge) + cutlass.Int64(end)) * rt.keys + cutlass.Int64(key), None
+            ].iterator.toint(),
+            gmem,
+        )
+        for rt in rts
+    ]
     with cute.arch.elect_one():
         for rt, desc in zip(rts, descs):
             tokens, select = _clip_modes(rt)
