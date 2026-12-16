@@ -236,6 +236,11 @@ def causal_conv1d_decode(
 
     Inference-only: the single-token step has no backward, so gradient-tracking inputs
     are rejected when autograd is enabled.
+
+    On SM90 and newer, small CuTeDSL launches are programmatic dependent launches, also inside
+    a CUDA graph: the kernel may start during the preceding kernel's tail but waits for it to
+    finish before touching memory, so results do not depend on it (see NOTE [Programmatic
+    decode launches]).
     """
     selected_impl = resolve_impl(impl)
     options = validate_kernel_options(kernel_options, DECODE_KERNEL_OPTION_SPEC, op_name="causal_conv1d_decode")

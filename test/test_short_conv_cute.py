@@ -10,6 +10,8 @@ from types import FunctionType
 import pytest
 import torch
 import torch.nn.functional as F
+import triton
+import triton.language as tl
 
 pytest.importorskip("cutlass")
 
@@ -2736,34 +2738,95 @@ def test_short_conv_decode_advances_only_the_named_slots(
 
 
 def test_short_conv_decode_advances_strided_state_slots(paged_short_conv_inputs):
-    """Address slots in a page-padded state pool without touching the padding."""
-    torch.manual_seed(2)
-    x, weight, compact_state, slots = paged_short_conv_inputs()
-    num_slots, state_rows, channels = compact_state.shape
-    num_state_elements = state_rows * channels
-    alignment_elements = 16 // compact_state.element_size()
-    padding = alignment_elements - num_state_elements % alignment_elements
-    storage = torch.randn(
-        num_slots,
-        num_state_elements + padding,
-        device=compact_state.device,
-        dtype=compact_state.dtype,
+    """Address slots in a padded state pool without touching the padding, bitwise equal to a
+    compact pool. A pitch that keeps every slot's channel-group vector aligned reuses the vector
+    kernel; one that misaligns it takes the element-wise kernel."""
+    compile_fn = cute_backend._compile_decode
+    compile_fn.cache_clear()
+    torch.manual_seed(5)
+    x, weight, compact, slots = paged_short_conv_inputs(sequences=5, channels=1024)
+    initial = compact.clone()
+    # Pin the four-channel schedule: architecture defaults may own one channel per thread,
+    # which no slot stride misaligns.
+    decode = functools.partial(
+        causal_conv1d_decode,
+        activation="silu",
+        state_indices=slots,
+        kernel_options={"forward_config": ShortConvConfig(128, 4, 1)},
     )
-    state = storage[:, :num_state_elements].view(num_slots, state_rows, channels)
-    state.copy_(compact_state)
-    expected_padding = storage[:, num_state_elements:].clone()
-    history, expected_state = _decode_history_reference(x, state, slots, None)
+    expected = decode(x, weight, compact)
+    elements = compact[0].numel()
+    # Four padding elements keep every slot aligned for the 8-byte channel-group vector; one
+    # keeps the storage 16-byte aligned but misaligns three of every four slots.
+    for padding, kernels in ((4, 1), (1, 2)):
+        storage = torch.randn(compact.shape[0], elements + padding, device="cuda", dtype=x.dtype)
+        state = storage[:, :elements].view(compact.shape)
+        state.copy_(initial)
+        expected_padding = storage[:, elements:].clone()
 
-    actual = causal_conv1d_decode(x, weight, state, activation="silu", state_indices=slots)
+        actual = decode(x, weight, state)
 
-    torch.testing.assert_close(actual, _reference(history, weight)[:, -1], rtol=2e-2, atol=2e-2)
-    torch.testing.assert_close(state, expected_state, rtol=0, atol=0)
-    torch.testing.assert_close(
-        storage[:, num_state_elements:],
-        expected_padding,
-        rtol=0,
-        atol=0,
-    )
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        torch.testing.assert_close(state, compact, rtol=0, atol=0)
+        torch.testing.assert_close(storage[:, elements:], expected_padding, rtol=0, atol=0)
+        assert compile_fn.cache_info().currsize == kernels, padding
+
+
+@triton.jit
+def _release_then_copy(source, destination, delay_ns, BLOCK: tl.constexpr):
+    """Release dependent launches, wait ``delay_ns``, then copy one ``BLOCK``-element row."""
+    tl.extra.cuda.gdc_launch_dependents()
+    start = tl.extra.cuda.globaltimer()
+    while tl.extra.cuda.globaltimer() - start < delay_ns:
+        pass
+    offsets = tl.arange(0, BLOCK)
+    tl.store(destination + offsets, tl.load(source + offsets))
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() < (9, 0),
+    reason="programmatic launches need SM90",
+)
+def test_short_conv_decode_waits_for_a_producer_that_releases_it_early():
+    """A producer releases its dependents 20 us before writing the decode's input, so a
+    programmatic decode that skipped its wait would read the stale input. A second decode reads
+    the first's output, as the next layer does, and the first releases its dependents before
+    storing. Graph replay reliably launches each decode inside that window; eager launches,
+    paying host launch latency, may not."""
+    torch.manual_seed(19)
+    channels, width = 2048, 4
+    source = torch.randn(1, channels, device="cuda", dtype=torch.bfloat16)
+    x = torch.zeros_like(source)
+    weights = torch.randn(2, channels, width, device="cuda", dtype=x.dtype)
+    states = torch.randn(2, 2, width - 1, channels, device="cuda", dtype=x.dtype)
+    slots = torch.ones(1, device="cuda", dtype=torch.int32)
+    initial_states = states.clone()
+    assert cute_backend._programmatic_decode(x, cute_backend._default_decode_config(x, width, "silu"))
+
+    def step():
+        _release_then_copy[(1,)](source, x, 20_000, BLOCK=channels)
+        first = causal_conv1d_decode(x, weights[0], states[0], activation="silu", state_indices=slots)
+        return first, causal_conv1d_decode(first, weights[1], states[1], activation="silu", state_indices=slots)
+
+    step()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = step()
+    for _ in range(3):
+        source.normal_()
+        x.zero_()
+        states.copy_(initial_states)
+        graph.replay()
+        torch.cuda.synchronize()
+
+        # Each decode's advanced state holds the input it read: its producer's finished output.
+        layer_input = source
+        for weight, state, initial_state, output in zip(weights, states, initial_states, captured, strict=True):
+            history, expected_state = _decode_history_reference(layer_input, initial_state, slots, None)
+            torch.testing.assert_close(state, expected_state, rtol=0, atol=0)
+            torch.testing.assert_close(output, _reference(history, weight)[:, -1], rtol=2e-2, atol=2e-2)
+            layer_input = output
 
 
 def test_short_conv_decode_ignores_padding_slots(paged_short_conv_inputs):
@@ -3243,16 +3306,27 @@ def _routed_slots(sequences: int):
 
 
 def test_short_conv_decode_folds_sequences_past_grid_limit():
-    """One decode kernel serves sequence counts up to 65535; a second serves larger counts."""
+    """One decode kernel serves sequence counts up to 65535; a second serves larger counts.
+
+    On SM90+ the small counts that launch programmatically (NOTE [Programmatic decode
+    launches]) add one more kernel, shared by every count up to the CTA bound.
+    """
     compile_fn = cute_backend._compile_decode
     compile_fn.cache_clear()
     torch.manual_seed(131)
     channels, width = 1032, 4
     weight = torch.randn(channels, width, device="cuda", dtype=torch.bfloat16)
-    # The default decode schedule may depend on the sequence count (H100 narrows small batches),
-    # so pin one schedule to count only the grid-folding specializations.
-    kernel_options = {"forward_config": ShortConvTunedConfig.default(weight.dtype).forward}
-    for sequences, specializations in _SEQUENCE_COUNT_CLASSES:
+    # Pinned: architecture defaults change channel ownership with the sequence count.
+    config = ShortConvConfig(128, 4, 1)
+    properties = torch.cuda.get_device_properties(weight.device)
+    channel_blocks = math.ceil(channels / (config.threads * config.channels_per_thread))
+    programmatic_bound = cute_backend._PROGRAMMATIC_DECODE_CTAS_PER_SM * properties.multi_processor_count
+    programmatic_bound //= channel_blocks
+    programmatic = properties.major >= 9
+    # One kernel per class seen so far: programmatic or not, and a 1d or folded grid.
+    launch_classes = set()
+    for sequences in (1, 16, 17, programmatic_bound, programmatic_bound + 1, 65535, 65536, 3, 65537):
+        launch_classes.add((programmatic and sequences <= programmatic_bound, sequences > 65535))
         x = torch.randn(sequences, channels, device="cuda", dtype=weight.dtype)
         state = torch.randn(sequences + 1, width - 1, channels, device="cuda", dtype=x.dtype)
         slots, _, resumed = _routed_slots(sequences)
@@ -3265,13 +3339,13 @@ def test_short_conv_decode_folds_sequences_past_grid_limit():
             activation="silu",
             state_indices=slots,
             has_initial_state=resumed,
-            kernel_options=kernel_options,
+            kernel_options={"forward_config": config},
         )
 
         expected = _reference(history, weight)[:, -1]
         torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
         torch.testing.assert_close(state, expected_state, rtol=0, atol=0)
-        assert compile_fn.cache_info().currsize == specializations, sequences
+        assert compile_fn.cache_info().currsize == len(launch_classes), sequences
 
 
 def test_short_conv_decode_compile_ignores_the_time_tile():
