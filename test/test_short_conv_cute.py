@@ -2713,7 +2713,7 @@ def test_short_conv_decode_custom_op_registration(paged_short_conv_inputs, dtype
 def test_short_conv_decode_validates_inputs_and_config(paged_short_conv_inputs):
     """Reject malformed tensor contracts and channel-incompatible schedules."""
     x, weight, state, slots = paged_short_conv_inputs(channels=6)
-    with pytest.raises(ValueError, match="positive sequence and channel"):
+    with pytest.raises(ValueError, match="positive row and channel"):
         causal_conv1d_decode(x[:0], weight, state, state_indices=slots[:0])
     with pytest.raises(ValueError, match="weight must have shape"):
         causal_conv1d_decode(x, weight[:-1], state, state_indices=slots)
@@ -3376,10 +3376,21 @@ def _spec_reference(x, weight, state, slots, accepted, cu_seqlens, activation):
     return output, expected_state
 
 
+def _assert_spec_output(actual, expected, activation):
+    """Rows the reference zeroes (padding, null slots, accepted counts outside the history) are
+    exactly zero; the rest match within one rounding step of the storage dtype. FP32 SiLU uses
+    the registry's fast tanh."""
+    zero_rows = (expected == 0).all(-1)
+    assert zero_rows.any()
+    assert not actual[zero_rows].any()
+    tolerance = {torch.bfloat16: 1e-2, torch.float16: 1e-3}.get(actual.dtype, 2e-5 if activation == "silu" else 1e-6)
+    torch.testing.assert_close(actual[~zero_rows].double(), expected[~zero_rows], rtol=tolerance, atol=tolerance)
+
+
 @pytest.mark.parametrize("activation", ["silu", None])
 @pytest.mark.parametrize("num_drafts", [1, 3])
 @pytest.mark.parametrize("width", [2, 3, 4])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
 def test_short_conv_spec_decode_matches_reference(
     deterministic_algorithms, monkeypatch, dtype, width, num_drafts, activation
 ):
@@ -3390,9 +3401,7 @@ def test_short_conv_spec_decode_matches_reference(
     x, weight, state, storage, slot_table, accepted, cu_seqlens = _spec_inputs(
         dtype=dtype, width=width, num_drafts=num_drafts
     )
-    expected, expected_state = _spec_reference(
-        x, weight, state, slot_table[:, 0], accepted, cu_seqlens, activation
-    )
+    expected, expected_state = _spec_reference(x, weight, state, slot_table[:, 0], accepted, cu_seqlens, activation)
     initial_storage = storage.clone()
 
     # Column zero of a strided slot table names each row's conv slot.
@@ -3405,13 +3414,10 @@ def test_short_conv_spec_decode_matches_reference(
         spec_decode=SpecDecodeHistory(cu_seqlens, accepted),
     )
 
-    tolerance = 2e-2 if dtype == torch.bfloat16 else 2e-3
-    torch.testing.assert_close(actual.double(), expected, rtol=tolerance, atol=tolerance)
+    _assert_spec_output(actual, expected, activation)
     torch.testing.assert_close(state, expected_state, rtol=0, atol=0)
     state_elements = state.shape[1] * state.shape[2]
-    torch.testing.assert_close(
-        storage[:, state_elements:], initial_storage[:, state_elements:], rtol=0, atol=0
-    )
+    torch.testing.assert_close(storage[:, state_elements:], initial_storage[:, state_elements:], rtol=0, atol=0)
 
 
 def _uniform_spec_reference(x, weight, state, slots, accepted, activation):
@@ -3432,9 +3438,7 @@ def _uniform_spec_reference(x, weight, state, slots, accepted, activation):
     ("dtype", "channels", "config", "slot_padding"),
     [
         pytest.param(torch.bfloat16, 4096, None, 8, id="default-channel-pairs"),
-        pytest.param(
-            torch.bfloat16, 4096, ShortConvConfig(128, 8, 1), 1, id="16B-odd-slot-stride"
-        ),
+        pytest.param(torch.bfloat16, 4096, ShortConvConfig(128, 8, 1), 1, id="16B-odd-slot-stride"),
         pytest.param(torch.float32, 4096, ShortConvConfig(128, 4, 1), 8, id="fp32-16B"),
         pytest.param(torch.bfloat16, 96, ShortConvConfig(64, 8, 1), 8, id="partial-block"),
     ],
@@ -3454,9 +3458,7 @@ def test_short_conv_spec_decode_channel_groups(dtype, channels, config, slot_pad
         slots=32,
         slot_padding=slot_padding,
     )
-    expected, expected_state = _spec_reference(
-        x, weight, state, slot_table[:, 0], accepted, cu_seqlens, "silu"
-    )
+    expected, expected_state = _spec_reference(x, weight, state, slot_table[:, 0], accepted, cu_seqlens, "silu")
     initial_storage = storage.clone()
     actual = causal_conv1d_decode(
         x,
@@ -3467,13 +3469,58 @@ def test_short_conv_spec_decode_channel_groups(dtype, channels, config, slot_pad
         spec_decode=SpecDecodeHistory(cu_seqlens, accepted),
         kernel_options=None if config is None else {"forward_config": config},
     )
-    tolerance = 2e-2 if dtype == torch.bfloat16 else 2e-3
-    torch.testing.assert_close(actual.double(), expected, rtol=tolerance, atol=tolerance)
+    _assert_spec_output(actual, expected, "silu")
     torch.testing.assert_close(state, expected_state, rtol=0, atol=0)
     state_elements = state.shape[1] * state.shape[2]
-    torch.testing.assert_close(
-        storage[:, state_elements:], initial_storage[:, state_elements:], rtol=0, atol=0
-    )
+    torch.testing.assert_close(storage[:, state_elements:], initial_storage[:, state_elements:], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("layout", ["row_pitch", "odd_row_pitch", "misaligned", "expanded_tokens"])
+def test_short_conv_spec_decode_reads_strided_input_in_place(monkeypatch, dtype, layout):
+    """Verify channel-contiguous rows in place, bitwise equal to their contiguous copy.
+
+    Row-pitched and expanded rows keep the vector signature; odd pitches and misaligned
+    storage take the element-aligned one.
+    """
+    _, weight, state, _, slot_table, accepted, cu_seqlens = _spec_inputs(dtype=dtype, width=4, num_drafts=3)
+    _, x = _strided_input(layout, (int(cu_seqlens[-1]) + 2, weight.shape[0]), dtype)
+    kwargs = {
+        "activation": "silu",
+        "state_indices": slot_table[:, 0],
+        "spec_decode": SpecDecodeHistory(cu_seqlens, accepted),
+        "kernel_options": {"forward_config": ShortConvConfig(64, 4, 1)},
+    }
+    expected_state = state.clone()
+    expected = causal_conv1d_decode(x.clone(memory_format=torch.contiguous_format), weight, expected_state, **kwargs)
+    launches = _record_input_launches(monkeypatch, cute_backend._compile_spec_decode)
+    actual = causal_conv1d_decode(x, weight, state, **kwargs)
+
+    assert actual.is_contiguous()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(state, expected_state, rtol=0, atol=0)
+    _assert_input_launches(launches, x, general=layout in ("odd_row_pitch", "misaligned"))
+
+
+def test_short_conv_spec_decode_forced_int64_matches_default(monkeypatch):
+    """Widen row-pitched input, output and strided slot-index addresses without changing bits."""
+    compile_fn = forward._compile_spec_decode
+    compile_fn.cache_clear()
+    _, weight, state, _, slot_table, accepted, cu_seqlens = _spec_inputs(dtype=torch.bfloat16, width=4, num_drafts=3)
+    _, x = _strided_input("row_pitch", (int(cu_seqlens[-1]) + 2, weight.shape[0]), torch.bfloat16)
+    kwargs = {
+        "activation": "silu",
+        "state_indices": slot_table[:, 0],
+        "spec_decode": SpecDecodeHistory(cu_seqlens, accepted),
+    }
+    expected_state = state.clone()
+    expected = causal_conv1d_decode(x, weight, expected_state, **kwargs)
+    monkeypatch.setattr(cute_backend, "requires_int64_abi", lambda *tensors: True)
+    actual = causal_conv1d_decode(x, weight, state, **kwargs)
+
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(state, expected_state, rtol=0, atol=0)
+    assert compile_fn.cache_info().currsize == 2
 
 
 def test_short_conv_spec_decode_reuses_compile_across_counts():
@@ -3493,9 +3540,7 @@ def test_short_conv_spec_decode_reuses_compile_across_counts():
         cu_seqlens = torch.arange(sequences + 1, device="cuda", dtype=torch.int32) * row_tokens
         rows = sequences * row_tokens
         x = torch.randn(rows + sequences % 3, channels, device="cuda").bfloat16()
-        expected, expected_state = _uniform_spec_reference(
-            x, weight, state, slot_ids, accepted, "silu"
-        )
+        expected, expected_state = _uniform_spec_reference(x, weight, state, slot_ids, accepted, "silu")
         actual = causal_conv1d_decode(
             x,
             weight,
@@ -3536,17 +3581,17 @@ def test_short_conv_spec_decode_checked_build(monkeypatch, width):
     """A bounds-checked build (warpdrive ``checked=True``) matches the reference on rows with no,
     one, partial, full and past-the-slot token counts, plus padding rows."""
     build = forward.CausalConv1dSpecDecode.get_or_build
-    monkeypatch.setattr(
-        forward.CausalConv1dSpecDecode,
-        "get_or_build",
-        lambda *args, **kwargs: build(*args, checked=True, **kwargs),
-    )
+    built = []
+
+    def build_checked(*args, **kwargs):
+        built.append(build(*args, checked=True, **kwargs))
+        return built[-1]
+
+    monkeypatch.setattr(forward.CausalConv1dSpecDecode, "get_or_build", build_checked)
     x, weight, state, _, slot_table, accepted, cu_seqlens = _spec_inputs(
         dtype=torch.bfloat16, width=width, num_drafts=3
     )
-    expected, expected_state = _spec_reference(
-        x, weight, state, slot_table[:, 0], accepted, cu_seqlens, "silu"
-    )
+    expected, expected_state = _spec_reference(x, weight, state, slot_table[:, 0], accepted, cu_seqlens, "silu")
     actual = causal_conv1d_decode(
         x,
         weight,
@@ -3555,22 +3600,30 @@ def test_short_conv_spec_decode_checked_build(monkeypatch, width):
         state_indices=slot_table[:, 0],
         spec_decode=SpecDecodeHistory(cu_seqlens, accepted),
     )
-    torch.testing.assert_close(actual.double(), expected, rtol=2e-2, atol=2e-2)
+    _assert_spec_output(actual, expected, "silu")
     torch.testing.assert_close(state, expected_state, rtol=0, atol=0)
+    [op] = built
+    assert op.checked
+    checks = op.checks()
+    assert not checks.channels and not checks.aliases and not checks.fences, op.describe()
 
 
 def test_short_conv_spec_decode_steps_equal_dense_conv_over_accepted_tokens():
-    """Chained verify steps reproduce one dense convolution over the accepted stream."""
+    """Chained verify steps reproduce one dense convolution over the accepted stream, including
+    after rows shorter than ``num_drafts + 1`` leave stale rows at the end of the slot."""
     torch.manual_seed(3)
-    width, num_drafts, channels, steps = 4, 3, 64, 6
+    width, num_drafts, channels = 4, 3, 64
+    lengths = (4, 2, 1, 3, 4, 1, 2, 4, 3)
+    keeps = (2, 2, 1, 3, 1, 1, 2, 4, 2)
     weight = torch.randn(channels, width, device="cuda", dtype=torch.float32) * 0.5
     state = torch.zeros(2, width - 1 + num_drafts, channels, device="cuda")
     slots = torch.tensor([1], device="cuda", dtype=torch.int32)
-    cu_seqlens = torch.tensor([0, num_drafts + 1], device="cuda", dtype=torch.int32)
+    cu_seqlens = torch.zeros(2, device="cuda", dtype=torch.int32)
     accepted = torch.tensor([width - 1], device="cuda", dtype=torch.int32)
     stream, outputs = [], []
-    for step in range(steps):
-        x = torch.randn(num_drafts + 1, channels, device="cuda")
+    for length, keep in zip(lengths, keeps, strict=True):
+        x = torch.randn(length, channels, device="cuda")
+        cu_seqlens[1] = length
         out = causal_conv1d_decode(
             x,
             weight,
@@ -3579,20 +3632,21 @@ def test_short_conv_spec_decode_steps_equal_dense_conv_over_accepted_tokens():
             state_indices=slots,
             spec_decode=SpecDecodeHistory(cu_seqlens, accepted),
         )
-        keep = 1 + step % (num_drafts + 1)
         stream.append(x[:keep])
         outputs.append(out[:keep])
         accepted.fill_(keep)
 
     dense = causal_conv1d(torch.cat(stream).unsqueeze(0), weight, activation="silu")[0]
-    torch.testing.assert_close(torch.cat(outputs), dense, rtol=2e-3, atol=2e-3)
+    torch.testing.assert_close(torch.cat(outputs), dense, rtol=2e-5, atol=2e-5)
 
 
 def test_short_conv_spec_decode_cuda_graph_replays_new_routing():
-    """Slots, accepted counts, and row offsets are read on device at replay."""
-    x, weight, state, _, slot_table, accepted, cu_seqlens = _spec_inputs(
-        dtype=torch.bfloat16, width=4, num_drafts=3
-    )
+    """Slots, accepted counts, and row offsets are read on device at replay.
+
+    The replay reverses the row lengths and starts the rows at token zero, so the leading
+    padding token joins a row, every row moves, and a trailing token becomes padding.
+    """
+    x, weight, state, _, slot_table, accepted, cu_seqlens = _spec_inputs(dtype=torch.bfloat16, width=4, num_drafts=3)
     slots = slot_table[:, 0].clone()
     kwargs = {
         "activation": "silu",
@@ -3605,22 +3659,21 @@ def test_short_conv_spec_decode_cuda_graph_replays_new_routing():
     with torch.cuda.graph(graph):
         captured = causal_conv1d_decode(x, weight, state, **kwargs)
 
+    lengths = cu_seqlens.diff().flip(0)
+    cu_seqlens[0] = 0
+    cu_seqlens[1:] = lengths.cumsum(0)
     slots.copy_(slots.flip(0))
     accepted.copy_(torch.ones_like(accepted))
     initial_state = state.clone()
     graph.replay()
 
-    expected, expected_state = _spec_reference(
-        x, weight, initial_state, slots, accepted, cu_seqlens, "silu"
-    )
-    torch.testing.assert_close(captured.double(), expected, rtol=2e-2, atol=2e-2)
+    expected, expected_state = _spec_reference(x, weight, initial_state, slots, accepted, cu_seqlens, "silu")
+    _assert_spec_output(captured, expected, "silu")
     torch.testing.assert_close(state, expected_state, rtol=0, atol=0)
 
 
 def test_short_conv_spec_decode_custom_op_registration():
-    x, weight, state, _, slot_table, accepted, cu_seqlens = _spec_inputs(
-        dtype=torch.bfloat16, width=4, num_drafts=3
-    )
+    x, weight, state, _, slot_table, accepted, cu_seqlens = _spec_inputs(dtype=torch.bfloat16, width=4, num_drafts=3)
     torch.library.opcheck(
         _spec_decode_op,
         (x, weight, state.clone(), slot_table[:, 0], cu_seqlens, accepted, None, "silu"),
