@@ -4,7 +4,8 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Short-convolution forward, paged history updates and single-token decode kernels."""
+"""Short-convolution forward, paged history updates, and single-token and speculative decode
+kernels."""
 
 from __future__ import annotations
 
@@ -577,4 +578,172 @@ def _compile_decode(op: CausalConv1dSiluDecode):
         _fake_decode_state(op.dtype, op.width, op.channels),
         _fake_indices(op.paged),
         _fake_has_initial_state(op.use_has_initial_state),
+    )
+
+
+@dataclass(frozen=True)
+class SpecDecodeParams:
+    """The tensors one launch reads and writes."""
+
+    x: cute.Tensor
+    weight: cute.Tensor
+    output: cute.Tensor
+    state: cute.Tensor
+    state_indices: cute.Tensor
+    cu_seqlens: cute.Tensor
+    num_accepted_tokens: cute.Tensor
+
+
+class CausalConv1dSpecDecode(ShortConvKernel):
+    """Convolve speculative verify rows over each slot's sliding history.
+
+    CTA ``(channel_block, sequence)`` owns ``threads * channels_per_thread`` channels of row
+    ``sequence``: tokens ``cu_seqlens[sequence] .. cu_seqlens[sequence + 1]`` of ``x``, whose
+    history is rows ``num_accepted_tokens[sequence] - 1 ..`` of slot
+    ``state_indices[sequence]``, a ``[rows, C]`` slot with ``rows = W - 1 + k``. Each thread
+    keeps its channels' ``W - 1`` history rows and the row's first ``rows - W + 2`` inputs in
+    registers (inputs are loaded before anything is stored), writes every output, and rewrites
+    the slot from row zero as the last ``W - 2`` history rows followed by the inputs. Inputs
+    past ``rows - W + 2`` still produce outputs from a rolling register window but are not
+    saved. Non-positive slots and accepted counts outside ``[1, rows - W + 2]`` produce zero
+    output and leave the pool untouched; empty rows are untouched. Each CTA also zeroes every
+    ``N``-th output row outside ``[cu_seqlens[0], cu_seqlens[-1])`` for its channels.
+
+    The caller owns ``0 <= cu_seqlens[0] <= ... <= cu_seqlens[N] <= T``; the kernel only clamps
+    the row ends and the leading padding to ``T``. ``rows`` is a compile key and sizes the
+    statically unrolled register window, so the launcher bounds it. There is no shared memory
+    and no cross-thread communication: each thread reads and writes only its own channel group,
+    and the slot's reads all precede its writes in that thread's program order.
+    """
+
+    kernel_kind = "spec_decode"
+    time_tiled = False
+
+    def __init__(
+        self,
+        channels: int,
+        width: int,
+        rows: int,
+        config: ShortConvConfig,
+        dtype: CuteDType,
+        input_alignment: int,
+        activation: Activation,
+        grid: str,
+        use_int64_offsets: bool = False,
+    ):
+        if width < 2 or rows < width - 1:
+            raise ValueError(f"need W >= 2 and rows >= W - 1, got W={width}, rows={rows}")
+        assert channels % config.channels_per_thread == 0, (
+            f"spec decode channels ({channels}) must be divisible by channels_per_thread ({config.channels_per_thread})"
+        )
+        super().__init__(channels, width, config, dtype, input_alignment, use_int64_offsets, grid)
+        self.rows = rows
+        self.saved_tokens = rows - width + 2
+        self.activation = activation
+
+    def get_name(self) -> str:
+        """Name the artifact without the runtime-bound token, row and slot counts."""
+        return f"{super().get_name()}_r{self.rows}_a{self.input_alignment}_{self.work.schedule.grid}"
+
+    @cute.jit
+    def run_item(self, params: SpecDecodeParams, thread_idx: Int32, item):
+        """Verify one channel group of one row (see the class docstring)."""
+        W, cpt, saved = self.width, self.channels_per_thread, self.saved_tokens
+        channel_block, _, sequence = item
+        group = channel_block * self.threads + thread_idx
+        if group * cpt < self.channels:
+            x = cute.zipped_divide(params.x, (1, cpt))
+            output = cute.zipped_divide(params.output, (1, cpt))
+            state = cute.zipped_divide(params.state, (1, 1, cpt))
+            tokens = Int32(cute.size(params.x, mode=[0]))
+            sequences = cute.size(params.cu_seqlens) - 1
+            bos = Int32(params.cu_seqlens[sequence])
+            eos = cutlass.min(Int32(params.cu_seqlens[sequence + 1]), tokens)
+            length = eos - bos
+            slot = Int32(params.state_indices[self.upcast_offset(sequence)])
+            offset = Int32(params.num_accepted_tokens[sequence]) - 1
+            zeros = cute.make_rmem_tensor((cpt,), self.dtype.cute_type)
+            zeros.fill(self.dtype.cute_type(0.0))
+
+            if (slot <= 0) | (offset < 0) | (offset > saved - 1):
+                for token in cutlass.range(bos, eos, unroll=1):
+                    output[((0, None), (self.upcast_offset(token), group))].store(zeros.load())
+            elif length > 0:
+                weights = self.load_weights(params.weight, group * cpt)
+                # Columns 0 .. W - 2: history rows offset ..; then the row's saved inputs. Every
+                # load issues before any store; rows past the end repeat the last input.
+                window = cute.make_rmem_tensor((cpt, W - 1 + saved), self.dtype.cute_type)
+                for row in cutlass.range_constexpr(W - 1):
+                    window[(None, row)].store(state[((0, 0, None), (slot, offset + row, group))].load())
+                for index in cutlass.range_constexpr(saved):
+                    source = self.upcast_offset(bos + cutlass.min(Int32(index), length - 1))
+                    window[(None, W - 1 + index)].store(x[((0, None), (source, group))].load())
+
+                for row in cutlass.range_constexpr(W - 2):
+                    state[((0, 0, None), (slot, row, group))].store(window[(None, row + 1)].load())
+                for index in cutlass.range_constexpr(saved):
+                    if index < length:
+                        state[((0, 0, None), (slot, W - 2 + index, group))].store(window[(None, W - 1 + index)].load())
+                        value = unrolled_dot(window, weights, index, W, explicit_fma=True)
+                        output[((0, None), (self.upcast_offset(bos + index), group))].store(
+                            self.activation.forward(value).to(self.dtype.cute_type)
+                        )
+
+                if length > saved:
+                    # Longer rows: roll the last W - 1 inputs and save nothing past the slot.
+                    ring = cute.make_rmem_tensor((cpt, W), self.dtype.cute_type)
+                    for column in cutlass.range_constexpr(W - 1):
+                        ring[(None, column)].store(window[(None, saved + column)].load())
+                    for token in cutlass.range(bos + saved, eos, unroll=1):
+                        ring[(None, W - 1)].store(x[((0, None), (self.upcast_offset(token), group))].load())
+                        value = unrolled_dot(ring, weights, 0, W, explicit_fma=True)
+                        output[((0, None), (self.upcast_offset(token), group))].store(
+                            self.activation.forward(value).to(self.dtype.cute_type)
+                        )
+                        for column in cutlass.range_constexpr(W - 1):
+                            ring[(None, column)].store(ring[(None, column + 1)].load())
+
+            # Padding rows before the first and after the last packed token.
+            first = cutlass.min(Int32(params.cu_seqlens[0]), tokens)
+            last = Int32(params.cu_seqlens[sequences])
+            for token in cutlass.range(sequence, first, sequences, unroll=1):
+                output[((0, None), (self.upcast_offset(token), group))].store(zeros.load())
+            for token in cutlass.range(last + sequence, tokens, sequences, unroll=1):
+                output[((0, None), (self.upcast_offset(token), group))].store(zeros.load())
+
+    @cute.jit
+    def __call__(
+        self,
+        x: cute.Tensor,
+        weight: cute.Tensor,
+        output: cute.Tensor,
+        state: cute.Tensor,
+        state_indices: cute.Tensor,
+        cu_seqlens: cute.Tensor,
+        num_accepted_tokens: cute.Tensor,
+        stream,
+    ):
+        """Launch one CTA per (channel block, row)."""
+        params = SpecDecodeParams(x, weight, output, state, state_indices, cu_seqlens, num_accepted_tokens)
+        self.launch(params, (self.channel_blocks, 1, cute.size(cu_seqlens) - 1), stream)
+
+
+@jit_cache
+def _compile_spec_decode(op: CausalConv1dSpecDecode):
+    """Compile one specialization, shared across token, row and slot counts."""
+    sym_int = cute.sym_int64 if op.use_int64_offsets else cute.sym_int32
+    return compile_tvm_ffi(
+        op,
+        _fake_input(op.dtype, op.channels, op.input_alignment, op.use_int64_offsets, outer_modes=1),
+        _fake_matrix(op.dtype, op.channels, op.width),
+        _fake_dynamic_rows(op.dtype, op.channels, op.use_int64_offsets),
+        cute.runtime.make_fake_tensor(
+            op.dtype.cute_type,
+            (cute.sym_int32(), op.rows, op.channels),
+            stride=(cute.sym_int64(), op.channels, 1),
+            assumed_align=16,
+        ),
+        cute.runtime.make_fake_tensor(Int32, (sym_int(),), stride=(sym_int(),), assumed_align=4),
+        _fake_indices(True),
+        _fake_indices(True),
     )
