@@ -23,6 +23,7 @@ from attn_gym.linear.short_conv.cute import (
     _candidate_configs,
     tune_causal_conv1d,
 )
+from attn_gym.linear.short_conv.forward import EMPTY_SEQUENCES_PER_ITEM
 from attn_gym.linear.short_conv.ops import (
     short_conv_backward_op as _backward_op,
 )
@@ -280,6 +281,7 @@ def _paged_prefill_reference(
     state_indices: torch.Tensor,
     has_initial_state: torch.Tensor | None,
     cu_seqlens: torch.Tensor | None,
+    forward_config: ShortConvConfig | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Apply the existing compact-state path around explicit gather and scatter."""
     initial_state, slots, live = _gather_history(state, state_indices, has_initial_state)
@@ -290,6 +292,7 @@ def _paged_prefill_reference(
         cu_seqlens=cu_seqlens,
         initial_state=initial_state,
         return_final_state=True,
+        kernel_options=None if forward_config is None else {"forward_config": forward_config},
     )
     expected_state = state.clone()
     expected_state[slots[live]] = final_state[live]
@@ -2068,6 +2071,103 @@ def test_paged_short_conv_prefill_matches_gather_scatter(
     torch.testing.assert_close(state, expected_state, rtol=0, atol=0)
 
 
+def _check_paged_prefill_layout(lengths: list[int], width: int, times_per_block: int, dtype: torch.dtype):
+    """Run the fused paged prefill over packed ``lengths`` with dead, padding and fresh slots,
+    at a capacity equal to the active endpoint and one past a further tile, and require the
+    compact path's bits for the active outputs and every slot."""
+    channels = 24
+    config = ShortConvConfig(32, 4, times_per_block)
+    sequences = len(lengths)
+    offsets = F.pad(torch.tensor(lengths, device="cuda").cumsum(0), (1, 0)).to(torch.int32)
+    active = int(offsets[-1])
+    order = torch.arange(sequences, device="cuda")
+    state_indices = ((torch.randperm(sequences, device="cuda") + 1) * (order % 7 != 5)).to(torch.int32)
+    state_indices[order % 11 == 4] = -1
+    has_initial_state = order % 3 != 1
+    weight = torch.randn(channels, width, device="cuda", dtype=dtype)
+    for capacity in (max(active, 1), active + times_per_block + 1):
+        x = torch.randn(1, capacity, channels, device="cuda", dtype=dtype)
+        state = torch.randn(sequences + 2, width - 1, channels, device="cuda", dtype=dtype)
+        expected_output, expected_state = _paged_prefill_reference(
+            x, weight, state, state_indices, has_initial_state, offsets, config
+        )
+        with torch.no_grad():
+            actual = cute_backend._launch_paged_forward(
+                x, weight, state, state_indices, has_initial_state, offsets, config, activation="silu"
+            )
+        torch.testing.assert_close(actual[:, :active], expected_output[:, :active], rtol=0, atol=0)
+        torch.testing.assert_close(state, expected_state, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("width", [2, 4, 5])
+@pytest.mark.parametrize("times_per_block", [1, 4, 8, 16])
+def test_paged_short_conv_prefill_owns_sequences_at_every_tile_offset(times_per_block: int, width: int, dtype):
+    """Start sequences at every offset of a time tile, so early outputs of sequences starting in
+    the last W - 2 positions spill into the next tile, and end with empty sequences at a tile
+    boundary both before and at the capacity (NOTE [Fused paged history advance])."""
+    torch.manual_seed(141)
+    period = times_per_block + width + 1
+    lengths = [(7 * index + 3) % period for index in range(4 * period)]
+    lengths[-1] += -sum(lengths) % times_per_block  # The active endpoint is a tile boundary.
+    _check_paged_prefill_layout([*lengths, 0, 0], width, times_per_block, dtype)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("times_per_block", [1, 4, 8])
+def test_paged_short_conv_prefill_advances_padded_empty_sequences(times_per_block: int, dtype: torch.dtype):
+    """Runs of empty sequences longer than two empty-sequence items, at the start, inside a tile,
+    at a tile boundary, at a ragged active endpoint and at the capacity, plus an all-empty
+    prefill: each slot advances exactly once, a fresh one to zeros (NOTE [Fused paged history
+    advance])."""
+    torch.manual_seed(157)
+    padding = [0] * (2 * EMPTY_SEQUENCES_PER_ITEM + 3)
+    # Starts at 0, a mid-tile empty run at token 1, the tile boundary times_per_block, then the endpoint.
+    _check_paged_prefill_layout(
+        padding + [1] + padding + [times_per_block - 1] + padding + [3] + padding, 4, times_per_block, dtype
+    )
+    _check_paged_prefill_layout(padding, 4, times_per_block, dtype)
+
+
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("tokens", [64, 8256])
+def test_paged_short_conv_prefill_default_schedules_match_gather_scatter(tokens: int, packed: bool):
+    """Both default 16-bit schedules, chosen by capacity, including the register-capped large
+    one, match the compact path running the same schedule."""
+    torch.manual_seed(151)
+    channels, width = 256, 4
+    if packed:
+        lengths = (1, tokens // 2 - 1, tokens // 2 - 3, 0, 3)
+        offsets = F.pad(torch.tensor(lengths, device="cuda").cumsum(0), (1, 0)).to(torch.int32)
+        x = torch.randn(1, tokens, channels, device="cuda", dtype=torch.bfloat16)
+    else:
+        offsets = None
+        x = torch.randn(5, tokens // 5 + 1, channels, device="cuda", dtype=torch.bfloat16)
+    state_indices = torch.tensor((3, 0, 6, 2, 5), device="cuda", dtype=torch.int32)
+    has_initial_state = torch.tensor((True, True, False, True, False), device="cuda")
+    weight = torch.randn(channels, width, device="cuda", dtype=x.dtype)
+    state = torch.randn(8, width - 1, channels, device="cuda", dtype=x.dtype)
+    config = cute_backend._default_paged_config(x, packed=packed)
+    assert (config.times_per_block == 8) == (x.numel() > 1 << 21)
+    expected_output, expected_state = _paged_prefill_reference(
+        x, weight, state, state_indices, has_initial_state, offsets, config
+    )
+
+    with torch.no_grad():
+        actual = paged_causal_conv1d(
+            x,
+            weight,
+            state,
+            state_indices,
+            activation="silu",
+            cu_seqlens=offsets,
+            has_initial_state=has_initial_state,
+        )
+
+    torch.testing.assert_close(actual, expected_output, rtol=0, atol=0)
+    torch.testing.assert_close(state, expected_state, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("activation", [None, "silu"])
 def test_paged_short_conv_one_token_matches_decode(dtype: torch.dtype, activation: str | None):
@@ -2186,8 +2286,8 @@ def test_paged_short_conv_prefill_reads_strided_input_in_place(
 ):
     """Prefill channel-contiguous views in place, bitwise equal to their contiguous copy.
 
-    Both the forward and state-update kernels receive the view's storage and batch/token
-    strides; odd row pitches and misaligned storage take the general signature.
+    The fused kernel receives the view's storage and batch/token strides; odd row pitches and
+    misaligned storage take the general signature.
     """
     torch.manual_seed(108)
     channels, width = 12, 4
@@ -2216,11 +2316,7 @@ def test_paged_short_conv_prefill_reads_strided_input_in_place(
     actual_state = initial_state.clone()
     with torch.no_grad():
         expected = run(x.clone(memory_format=torch.contiguous_format), expected_state)
-        launches = _record_input_launches(
-            monkeypatch,
-            cute_backend._compile_paged_forward,
-            cute_backend._compile_paged_state_update,
-        )
+        launches = _record_input_launches(monkeypatch, cute_backend._compile_paged_forward)
         actual = run(x, actual_state)
 
     assert actual.is_contiguous()
@@ -2426,12 +2522,8 @@ def test_paged_short_conv_prefill_reuses_jit_cache(packed: bool, with_mask: bool
     torch.manual_seed(112)
     channels, width = 12, 4
     weight = torch.randn(channels, width, device="cuda", dtype=torch.bfloat16)
-    compile_functions = (
-        cute_backend._compile_paged_forward,
-        cute_backend._compile_paged_state_update,
-    )
-    for compile_fn in compile_functions:
-        compile_fn.cache_clear()
+    compile_fn = cute_backend._compile_paged_forward
+    compile_fn.cache_clear()
 
     if packed:
         cases = (
@@ -2476,8 +2568,7 @@ def test_paged_short_conv_prefill_reuses_jit_cache(packed: bool, with_mask: bool
             # Packed output beyond the active endpoint is deliberately undefined.
             torch.testing.assert_close(actual[:, :active_tokens], expected_output[:, :active_tokens], rtol=0, atol=0)
             torch.testing.assert_close(state, expected_state, rtol=0, atol=0)
-            for compile_fn in compile_functions:
-                _assert_specializations(compile_fn, calls=call + 1, specializations=1)
+            _assert_specializations(compile_fn, calls=call + 1, specializations=1)
 
 
 def test_paged_short_conv_prefill_cuda_graph_replays_routing():
@@ -3205,14 +3296,18 @@ def test_short_conv_decode_compile_ignores_the_time_tile():
     compile_fn.cache_clear()
 
 
-def test_paged_short_conv_prefill_folds_sequences_past_grid_limit(monkeypatch):
-    """Packed state updates reuse one kernel up to 65535 sequences and a second above that."""
-    compile_fn = cute_backend._compile_paged_state_update
+def test_paged_short_conv_prefill_reuses_one_kernel_past_sequence_grid_limit(monkeypatch):
+    """The fused packed prefill tiles time only, so one kernel serves every sequence count, with
+    many empty and short sequences sharing each tile (NOTE [Fused paged history advance])."""
+    compile_fn = cute_backend._compile_paged_forward
     compile_fn.cache_clear()
     torch.manual_seed(137)
+    schedules = set()
 
     def run(sequences: int):
         x, weight, initial_state, offsets = _many_packed_sequences(sequences)
+        schedule = cute_backend._default_paged_config(x, packed=True)
+        schedules.add(schedule)
         slots, live, resumed = _routed_slots(sequences)
         state = torch.randn(sequences + 1, *initial_state.shape[1:], device="cuda", dtype=x.dtype)
         state[slots[live].long()] = initial_state[live]
@@ -3226,6 +3321,7 @@ def test_paged_short_conv_prefill_folds_sequences_past_grid_limit(monkeypatch):
                 cu_seqlens=offsets,
                 initial_state=initial_state * resumed[:, None, None],
                 return_final_state=True,
+                kernel_options={"forward_config": schedule},
             )
             expected[:, (~live).repeat_interleave(offsets.diff())] = 0
             expected_state[slots[live].long()] = final_state[live]
@@ -3248,14 +3344,15 @@ def test_paged_short_conv_prefill_folds_sequences_past_grid_limit(monkeypatch):
                 torch.testing.assert_close(value, reference, rtol=0, atol=0)
         return paged, actual
 
-    for sequences, specializations in _SEQUENCE_COUNT_CLASSES:
+    for sequences, _ in _SEQUENCE_COUNT_CLASSES:
         paged, actual = run(sequences)
-        assert compile_fn.cache_info().currsize == specializations, sequences
-    # Rerun the last sequence count on the folded grid through the 64-bit ABI.
+        # The capacity selects the schedule; the sequence count never specializes.
+        assert compile_fn.cache_info().currsize == len(schedules), sequences
+    # Rerun the last sequence count through the 64-bit ABI.
     monkeypatch.setattr(cute_backend, "requires_int64_abi", lambda *tensors: True)
     for value, reference in zip(paged(), actual, strict=True):
         torch.testing.assert_close(value, reference, rtol=0, atol=0)
-    assert compile_fn.cache_info().currsize == specializations + 1
+    assert compile_fn.cache_info().currsize == len(schedules) + 1
 
 
 def test_short_conv_initial_state_gradient_folds_sequences_past_grid_limit(monkeypatch):

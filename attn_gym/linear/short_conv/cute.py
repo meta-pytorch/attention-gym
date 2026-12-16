@@ -49,14 +49,14 @@ from attn_gym.linear.short_conv.backward import (
     _compile_weight_gradient,
 )
 from attn_gym.linear.short_conv.forward import (
+    EMPTY_SEQUENCES_PER_ITEM,
+    PAGED_PREFILL_LARGE_CONFIG,
     CausalConv1dPagedForward,
-    CausalConv1dPagedStateUpdate,
     CausalConv1dSiluDecode,
     CausalConv1dSiluForward,
     _compile_decode,
     _compile_forward,
     _compile_paged_forward,
-    _compile_paged_state_update,
 )
 from attn_gym.linear.short_conv.types import (
     ShortConvConfig,
@@ -150,11 +150,19 @@ def _sequence_grid(sequences: int) -> str:
     return OneShot.grid_for((1, 1, sequences))
 
 
-def _time_grid(rows: int, packed: bool, tokens: int, channels: int, config: ShortConvConfig) -> str:
+def _time_grid(
+    rows: int,
+    packed: bool,
+    tokens: int,
+    channels: int,
+    config: ShortConvConfig,
+    extra_time_blocks: int = 0,
+) -> str:
     """Pick the static grid of NOTE [Long-sequence launch grids] for one time-tiled launch over
-    ``rows`` dense batch rows (one packed row), or raise when no grid can launch the space."""
+    ``rows`` dense batch rows (one packed row) and ``extra_time_blocks`` items besides the time
+    tiles, or raise when no grid can launch the space."""
     space = (
-        cdiv(tokens, config.times_per_block),
+        cdiv(tokens, config.times_per_block) + extra_time_blocks,
         cdiv(channels, config.threads * config.channels_per_thread),
         1 if packed else rows,
     )
@@ -448,6 +456,22 @@ def _default_decode_config(x: torch.Tensor, width: int, activation: str | None) 
     return _compatible_config(default, x.shape[1])
 
 
+# A 16-bit paged prefill of at most this many capacity elements (``x.numel()``) has too few
+# tiles to fill a GB300 with the large schedule; narrow tiles keep its latency down.
+_SMALL_PAGED_PREFILL_ELEMENTS = 1 << 21
+
+
+def _default_paged_config(x: torch.Tensor, *, packed: bool) -> ShortConvConfig:
+    """Select the measured GB300 paged-prefill schedule from the host-known capacity."""
+    if x.dtype is torch.float32:
+        default = ShortConvTunedConfig.default(x.dtype, packed=packed).forward
+    elif x.numel() <= _SMALL_PAGED_PREFILL_ELEMENTS:
+        default = ShortConvConfig(128, 2, 4)
+    else:
+        default = PAGED_PREFILL_LARGE_CONFIG
+    return _compatible_config(default, x.shape[2])
+
+
 def _candidate_configs(
     kind: str,
     channels: int,
@@ -629,7 +653,7 @@ def _launch_paged_forward(
     *,
     activation: str | None,
 ) -> torch.Tensor:
-    """Run paged prefill and advance selected history slots in place."""
+    """Run paged prefill and advance selected history slots in place in one launch."""
     resolved_activation = resolve_activation(activation)
     weight = align_tensor_base(weight)
     if state.data_ptr() % 16 != 0:
@@ -639,22 +663,27 @@ def _launch_paged_forward(
     packed = cu_seqlens is not None
     dtype = SHORT_CONV_DTYPES[x.dtype]
     output = x.new_empty(x.shape)
-    use_int64_offsets = _needs_int64(x, output)
-    # Both kernels share channel ownership, so they read x through one signature.
-    input_alignment = _input_alignment(x, config)
-    forward_kernel = CausalConv1dPagedForward.get_or_build(
+    kernel = CausalConv1dPagedForward.get_or_build(
         channels,
         width,
         config,
         dtype,
-        input_alignment,
+        _input_alignment(x, config),
         resolved_activation,
         packed,
         has_initial_state is not None,
-        use_int64_offsets,
-        _time_grid(state_indices.shape[0], packed, tokens, channels, config),
+        _needs_int64(x, output),
+        # Packed launches begin with the empty-sequence items of NOTE [Fused paged history advance].
+        _time_grid(
+            state_indices.shape[0],
+            packed,
+            tokens,
+            channels,
+            config,
+            cdiv(state_indices.shape[0], EMPTY_SEQUENCES_PER_ITEM) if packed else 0,
+        ),
     )
-    _compile_paged_forward(forward_kernel)(
+    _compile_paged_forward(kernel)(
         x,
         weight,
         output.view(batches * tokens, channels),
@@ -662,25 +691,6 @@ def _launch_paged_forward(
         state,
         state_indices,
         has_initial_state,
-        tokens,
-    )
-    state_kernel = CausalConv1dPagedStateUpdate.get_or_build(
-        channels,
-        width,
-        ShortConvConfig(config.threads, config.channels_per_thread, 1),
-        dtype,
-        input_alignment,
-        packed,
-        has_initial_state is not None,
-        _sequence_grid(state_indices.shape[0]),
-        use_int64_offsets,
-    )
-    _compile_paged_state_update(state_kernel)(
-        x,
-        state,
-        state_indices,
-        has_initial_state,
-        cu_seqlens,
         tokens,
     )
     return output
@@ -711,10 +721,8 @@ def _cute_short_conv_paged_fwd_cuda(
     *,
     activation: str | None = None,
 ) -> torch.Tensor:
-    """Launch paged prefill with the tuned forward defaults."""
+    """Launch paged prefill with the measured default schedule."""
     validate_paged_inputs(x, weight, state, state_indices, has_initial_state, cu_seqlens)
-    default = ShortConvTunedConfig.default(x.dtype, packed=cu_seqlens is not None).forward
-    config = _compatible_config(default, x.shape[2])
     return _launch_paged_forward(
         x,
         weight,
@@ -722,7 +730,7 @@ def _cute_short_conv_paged_fwd_cuda(
         state_indices,
         has_initial_state,
         cu_seqlens,
-        config,
+        _default_paged_config(x, packed=cu_seqlens is not None),
         activation=activation,
     )
 
