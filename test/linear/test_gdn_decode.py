@@ -494,12 +494,8 @@ def reference_spec_decode(inputs, slots, table, cu_seqlens):
         (24, 8, 32, torch.bfloat16, (10, 0), (8, 4)),
     ],
 )
-def test_spec_decode_launch_config(
-    value_dim, sequence_heads, width, qkv_dtype, capability, expected
-):
-    config = _spec_decode_launch_config(
-        sequence_heads, 1, value_dim, value_dim, width, qkv_dtype, capability
-    )
+def test_spec_decode_launch_config(value_dim, sequence_heads, width, qkv_dtype, capability, expected):
+    config = _spec_decode_launch_config(sequence_heads, 1, value_dim, value_dim, width, qkv_dtype, capability)
     assert config == expected
 
 
@@ -599,9 +595,7 @@ def test_spec_decode_reuses_kernels_across_batches_and_widths(triton_compiles):
             strided_16.view(64, 8, 16)[:sequences, :width, 0],
         ):
             run_spec_decode(sliced, table[:, 0].contiguous(), table, cu_seqlens)
-        configs.add(
-            _spec_decode_launch_config(sequences, 4, 128, 128, width, torch.bfloat16, capability)
-        )
+        configs.add(_spec_decode_launch_config(sequences, 4, 128, 128, width, torch.bfloat16, capability))
 
     # One binary per (BV, warps) the heuristic picked, not per batch, width or table stride.
     assert triton_compiles["_recurrent_delta_rule_spec_decode_kernel"] == len(configs)
@@ -609,9 +603,7 @@ def test_spec_decode_reuses_kernels_across_batches_and_widths(triton_compiles):
 
 @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
 def test_spec_decode_custom_op_registration(state_dtype):
-    inputs = make_decode_inputs(
-        batch=3, heads=1, key_dim=16, value_dim=8, num_slots=5, state_dtype=state_dtype
-    )
+    inputs = make_decode_inputs(batch=3, heads=1, key_dim=16, value_dim=8, num_slots=5, state_dtype=state_dtype)
     torch.library.opcheck(
         recurrent_spec_decode_op,
         (
