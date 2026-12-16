@@ -250,9 +250,17 @@ What the layer supplies, checks and leaves to you:
     a clean result is not a proof of matched epochs across warps.
 
 12. <a id="hardware-assumptions"></a>**Hardware assumptions.** Channels assume `tcgen05`
-    completion orders MMA SMEM reads before later generic writes; PTX states this proxy
-    ordering for `cp.async.bulk` and `wgmma`, not `tcgen05`. Channels also assume CTA-scope
-    releases order reads before a remote refill.
+    completion orders MMA SMEM reads before later generic writes (PTX states this proxy ordering
+    for `cp.async.bulk` and `wgmma`, not `tcgen05`). Cross-CTA generic-memory reuse (`work_ring`
+    `st.async` refills, multicast `Tma -> Threads/Warps`, and any channel with
+    `remote_scope="cluster"`) uses paired cluster-scope remote releases
+    (`mbarrier.arrive.release.cluster.shared::cluster`) and cluster-scope acquire waits
+    (`mbarrier.try_wait.parity.acquire.cluster.shared::cta`). Cross-CTA channels that keep
+    `remote_scope="cta"` (e.g. `Umma`/count-only handoffs) do not establish cross-CTA generic
+    memory ordering and assume no generic read/write ordering is needed across CTAs.
+    `entry_sync=True` emits `barrier.cluster.arrive.relaxed` + `wait`, which pairs with
+    `fence.mbarrier_init.release.cluster` to publish barrier initialization, not ordinary user
+    SMEM written before `run_roles()`.
 
 13. **Reports and tests.** `describe()` checks declarations before compilation; body reports
     appear after tracing or [cache restoration](cache.md#cached-builds-were-never-traced).

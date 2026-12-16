@@ -80,7 +80,7 @@ from attn_gym.warpdrive.cluster import (
     rank_in,
     rank_value,
 )
-from attn_gym.warpdrive.compat import NATIVE_MULTI_ADVANCE, mbarrier_arrive
+from attn_gym.warpdrive.compat import NATIVE_MULTI_ADVANCE, mbarrier_arrive, mbarrier_try_wait, mbarrier_wait
 from attn_gym.warpdrive.fences import FENCE_KINDS, derived_fences
 from attn_gym.warpdrive.protocol import (
     FENCE_SKIPS,
@@ -250,13 +250,18 @@ class Channel:
     to what the producer fills (they only issued TMA stores or MMAs from it, or fenced
     themselves); ``describe()`` prints any value that replaces either default.
 
-    ``remote_scope``: memory scope of thread arrivals on a pair-scoped channel's barriers in the
-    other CTA. ``"cta"`` only counts arrivals: right for TMEM/TMA/MMA handoffs ordered by their
-    own fences and for stage reuse, and what CUTLASS and FA4 pipelines use. ``"cluster"`` is a
-    cluster-scope release. The default is ``"cta"``.
-    **Rule:** a pair-scoped channel whose signal publishes ordinary memory (SMEM read through
-    DSMEM, or global memory) that the other CTA reads must set ``remote_scope="cluster"``.
-    This does not turn a local SMEM view into a peer address.
+    ``remote_scope``: memory scope of cross-CTA arrivals and waits on a pair/cluster-scoped
+    channel's barriers. ``"cta"`` only counts arrivals: right for TMEM/TMA/MMA handoffs ordered
+    by their own completion mechanisms (such as ``Tma -> Umma``). ``"cluster"`` pairs
+    cluster-scope remote releases (``mbarrier.arrive.release.cluster.shared::cluster``; local
+    arrivals stay CTA-scoped) with cluster-scope acquire waits
+    (``mbarrier.try_wait.parity.acquire.cluster.shared::cta``), as required by PTX ISA 9.5
+    §9.7.15.16.19 Example 4 to order generic-memory accesses across CTAs. Multicast
+    ``Tma -> Threads/Warps`` channels derive ``"cluster"``; other channels default to ``"cta"``.
+    **Rule:** any cross-CTA channel whose signal publishes or protects ordinary memory (SMEM
+    filled via ``st.async`` or multicast TMA and read by generic loads, DSMEM, or global memory)
+    across CTAs must use ``remote_scope="cluster"``. This does not turn a local SMEM view into a
+    peer address.
 
     ``override``: replace derived values of the channel's ``cluster.Scope``. The user value
     wins, and ``describe()`` prints it next to the derived one, flagging differences. Keys:
@@ -311,6 +316,7 @@ class Channel:
     scope: object = field(default=None, init=False, repr=False)
     derived_scope: object = field(default=None, init=False, repr=False)
     cluster: object = field(default=None, init=False, repr=False)
+    derived_remote_scope: str = field(default="cta", init=False, repr=False)
     remote_scope_overridden: bool = field(default=False, init=False, repr=False)
     derived_commit_fence: tuple = field(default=(), init=False, repr=False)
     commit_fence_overridden: bool = field(default=False, init=False, repr=False)
@@ -458,9 +464,15 @@ class Channel:
         unknown = set(self.override or {}) - set(SCOPE_OVERRIDES)
         if unknown:
             raise ValueError(f"unknown override keys {sorted(unknown)}; one of {SCOPE_OVERRIDES}")
+        consumer_mechs = set(self.consumer.values()) if self.per_role else {self.consumer}
+        self.derived_remote_scope = (
+            "cluster"
+            if isinstance(self.producer, Tma) and self.producer.multicast and (consumer_mechs & {Threads, Warps})
+            else "cta"
+        )
         self.remote_scope_overridden = self.remote_scope is not None
         if self.remote_scope is None:
-            self.remote_scope = "cta"
+            self.remote_scope = self.derived_remote_scope
         # The proxy rules behind both defaults are fences.RULES.
         self.derived_commit_fence, self.derived_release_fence = derived_fences(self)
         if not self.release_fence_overridden:
@@ -1035,7 +1047,7 @@ class Span(Handle):
         def wait():
             bar = end._empty(self.index) if self._is_producer else end._full(self.index)
             with wait_range(end._trace, f"{end._chan.name}.{op}"):
-                _parity_wait(bar, self.phase, end._chan.wait)
+                _parity_wait(bar, self.phase, end._chan.wait, _wait_scope(end._chan))
             after_sync(end._trace, self._skip)
 
         if_generate(i == 0, wait)
@@ -1566,16 +1578,17 @@ class _End:
         if not self._chan.scope.pair:
             cute.arch.mbarrier_arrive(bar)
             return
-        # See Channel.remote_scope: a cluster-scope release orders generic-memory data for
-        # the other CTA's waiter; "cta" (CUTLASS's default) only counts the arrival.
-        # Ordering this thread's reads before remote refill is an assumption at CTA scope
-        # (docs/warpdrive/guarantees.md, Hardware assumptions).
+        # See Channel.remote_scope: cluster-scope releases on remote arrivals (paired with
+        # cluster-scope acquire waits) order generic-memory accesses across CTAs; local arrivals
+        # to this CTA's own barrier stay CTA-scoped.
         scope = _nvvm.MemScopeKind.CLUSTER if self._chan.remote_scope == "cluster" else None
         shared = set(targets.values())
         if len(shared) == 1:  # every CTA of the role signals the same ranks
             for c in shared.pop():
                 if self.ctas == (c,):
-                    mbarrier_arrive(bar, scope=scope)
+                    mbarrier_arrive(bar)
+                elif scope is not None and c in self.ctas:
+                    _arrive_local_or_remote(bar, c, scope)
                 else:
                     mbarrier_arrive(bar, c, scope=scope)
             return
@@ -1584,8 +1597,14 @@ class _End:
         assert len(widths) == 1, targets
         rank = cluster_rank()
         for k in range(widths.pop()):
-            c = rank_value({r: cs[k] for r, cs in targets.items()}, rank)
-            mbarrier_arrive(bar, c, scope=scope)
+            by_rank = {r: cs[k] for r, cs in targets.items()}
+            c = rank_value(by_rank, rank)
+            if all(r == t for r, t in by_rank.items()):
+                mbarrier_arrive(bar)
+            elif scope is not None and any(r == t for r, t in by_rank.items()):
+                _arrive_local_or_remote(bar, c, scope)
+            else:
+                mbarrier_arrive(bar, c, scope=scope)
 
     def _next(self, slot: int | None):
         """Advance the end and return (index, phase, label) for the validated slot."""
@@ -1706,7 +1725,7 @@ class _End:
         self._check_slot(slot, op)
         index, phase, label = self._current(slot)
         self._trace.record(self._chan.name, op, label)
-        token = Token(self, slot, cute.arch.mbarrier_try_wait(bar(index), phase))
+        token = Token(self, slot, mbarrier_try_wait(bar(index), phase, scope=_wait_scope(self._chan)))
         token._minted = True
         return token
 
@@ -1798,7 +1817,7 @@ class _End:
         else:
             with wait_range(self._trace, f"{chan.name}.{op}"):
                 bar = self._empty(index) if producer else self._full(index)
-                _wait(bar, phase, ready, chan.wait)
+                _wait(bar, phase, ready, chan.wait, _wait_scope(chan))
             after_sync(self._trace, skip)
         return index, phase, label
 
@@ -1865,16 +1884,17 @@ class ProducerEnd(_End):
         self._check_current()
         self._trace.record(self._chan.name, "tail", None)
         n = self._chan.n
+        scope = _wait_scope(self._chan)
         with wait_range(self._trace, f"{self._chan.name}.tail"):
             if self._chan.fixed:
                 # Only slots this end acquired: another instance's slot keeps its own parity.
                 for j in sorted(self._rec.steps):
-                    cute.arch.mbarrier_wait(self._empty(j), (self._state >> j) & 1)
+                    mbarrier_wait(self._empty(j), (self._state >> j) & 1, scope=scope)
             else:
                 st = self._state.clone()
                 # Only drain this producer's stages, even when another producer ends earlier.
                 for _ in range(n // self._stride):
-                    cute.arch.mbarrier_wait(self._empty(st.index), st.phase)
+                    mbarrier_wait(self._empty(st.index), st.phase, scope=scope)
                     advance_state(st, self._stride)
         after_sync(self._trace, skip)
 
@@ -1977,7 +1997,7 @@ class ConsumerEnd(_End):
         self._check_hold(slot, "peek")
         self._trace.record(self._chan.name, "peek", label)
         with wait_range(self._trace, f"{self._chan.name}.peek"):
-            _parity_wait(self._full(index), phase, self._chan.wait)
+            _parity_wait(self._full(index), phase, self._chan.wait, _wait_scope(self._chan))
         after_sync(self._trace, skip)
         preview = Preview(self, index, phase, slot)
         self._rec.previews.append(preview)
@@ -2058,30 +2078,44 @@ def advance_state(state: pipeline.PipelineState, count: int | Int32) -> pipeline
     return state
 
 
-def _wait(bar, phase, ready, mode: str):
-    """Blocking parity wait on ``bar``; with a probe's ``ready``, only if the probe failed."""
-    if ready is None:
-        _parity_wait(bar, phase, mode)
-    else:
-        if_generate(ready == 0, lambda: _parity_wait(bar, phase, mode))
-
-
-def _parity_wait(bar, phase, mode: str):
-    """Wait for ``bar`` to complete phase ``phase``: ``"suspend"`` with the suspend-time hint,
-    ``"spin"`` by retrying a hint-less ``try_wait`` (``Channel.wait``)."""
-    if mode == "spin":
-        _spin_wait(bar, phase)
-    else:
-        cute.arch.mbarrier_wait(bar, phase)
+def _wait_scope(chan: Channel):
+    """Acquire scope for mbarrier waits on ``chan``: cluster when ``remote_scope=='cluster'``."""
+    return _nvvm.MemScopeKind.CLUSTER if (chan.scope.pair and chan.remote_scope == "cluster") else None
 
 
 @cute.jit
-def _spin_wait(bar, phase):
+def _arrive_local_or_remote(bar, target, scope: cutlass.Constexpr):
+    """Local CTA-scope arrival when ``cluster_rank() == target``, else remote arrival with ``scope``."""
+    if cluster_rank() == Int32(target):
+        mbarrier_arrive(bar)
+    else:
+        mbarrier_arrive(bar, target, scope=scope)
+
+
+def _wait(bar, phase, ready, mode: str, scope=None):
+    """Blocking parity wait on ``bar``; with a probe's ``ready``, only if the probe failed."""
+    if ready is None:
+        _parity_wait(bar, phase, mode, scope)
+    else:
+        if_generate(ready == 0, lambda: _parity_wait(bar, phase, mode, scope))
+
+
+def _parity_wait(bar, phase, mode: str, scope=None):
+    """Wait for ``bar`` to complete phase ``phase``: ``"suspend"`` with the suspend-time hint,
+    ``"spin"`` by retrying a hint-less ``try_wait`` (``Channel.wait``)."""
+    if mode == "spin":
+        _spin_wait(bar, phase, scope)
+    else:
+        mbarrier_wait(bar, phase, scope=scope)
+
+
+@cute.jit
+def _spin_wait(bar, phase, scope: cutlass.Constexpr = None):
     # The peeled first probe is the fast path of a satisfied wait: a single-site loop is smaller
     # but made the GDN backward summary 4% slower (229.0 vs 220.9 us at 1x131072 H2).
-    ready = cute.arch.mbarrier_try_wait(bar, phase)
+    ready = mbarrier_try_wait(bar, phase, scope=scope)
     while not ready:
-        ready = cute.arch.mbarrier_try_wait(bar, phase)
+        ready = mbarrier_try_wait(bar, phase, scope=scope)
 
 
 def _named_sync(barrier_id, threads: int):

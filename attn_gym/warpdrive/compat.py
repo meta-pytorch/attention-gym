@@ -6,7 +6,8 @@ kernel or launch hot path. Keep renamed APIs here so kernels use stable names.
 
 from importlib.metadata import version
 
-from cutlass import Int32, cute
+import cutlass
+from cutlass import Boolean, Int32, cute
 from cutlass._mlir import ir
 from cutlass._mlir.dialects import llvm, nvvm
 from cutlass.cute.tensor import _Tensor as TENSOR_CLASS  # indexes every tensor (bounds.py)
@@ -148,6 +149,81 @@ else:
         )
 
 
+@dsl_user_op
+def mbarrier_try_wait(
+    mbar_ptr: cute.Pointer,
+    phase: int | Int32,
+    *,
+    scope: nvvm.MemScopeKind | None = None,
+    loc=None,
+    ip=None,
+) -> Boolean:
+    """``mbarrier.try_wait.parity`` with an optional memory scope (default CTA)."""
+    if scope is None:
+        return cute.arch.mbarrier_try_wait(mbar_ptr, phase, loc=loc, ip=ip)
+    return Boolean(
+        nvvm.mbarrier_wait_parity(
+            mbar_ptr.to_llvm_ptr(loc=loc, ip=ip),
+            Int32(phase).ir_value(loc=loc, ip=ip),
+            nvvm.MBarrierWaitKind.TRY,
+            scope=scope,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _mbarrier_try_wait_timelimit(
+    mbar_ptr: cute.Pointer,
+    phase: int | Int32,
+    timeout_ns: int | Int32,
+    *,
+    scope: nvvm.MemScopeKind,
+    loc=None,
+    ip=None,
+) -> Boolean:
+    if hasattr(nvvm, "mbarrier_try_wait_parity_timelimit"):
+        return Boolean(
+            nvvm.mbarrier_try_wait_parity_timelimit(
+                mbar_ptr.to_llvm_ptr(loc=loc, ip=ip),
+                Int32(phase).ir_value(loc=loc, ip=ip),
+                Int32(timeout_ns).ir_value(loc=loc, ip=ip),
+                scope=scope,
+                loc=loc,
+                ip=ip,
+            )
+        )
+    return Boolean(
+        nvvm.mbarrier_wait_parity(
+            mbar_ptr.to_llvm_ptr(loc=loc, ip=ip),
+            Int32(phase).ir_value(loc=loc, ip=ip),
+            nvvm.MBarrierWaitKind.TRY,
+            scope=scope,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@cute.jit
+def mbarrier_wait(
+    mbar_ptr: cute.Pointer,
+    phase: int | Int32,
+    *,
+    scope: cutlass.Constexpr = None,
+) -> None:
+    """Blocking parity wait on ``mbar_ptr`` with an optional memory scope (default CTA)."""
+    if cutlass.const_expr(scope is None):
+        cute.arch.mbarrier_wait(mbar_ptr, phase)
+    else:
+        # 10 ms suspend-time hint, matching cute.arch.mbarrier_wait.
+        suspend_hint_ns = Int32(10_000_000)
+        ready = _mbarrier_try_wait_timelimit(mbar_ptr, phase, suspend_hint_ns, scope=scope)
+        while not ready:
+            ready = _mbarrier_try_wait_timelimit(mbar_ptr, phase, suspend_hint_ns, scope=scope)
+
+
 __all__ = [
     "COMPILE_OPTIONS",
     "CUTEDSL_VERSION",
@@ -163,5 +239,7 @@ __all__ = [
     "dsl_user_op",
     "get_num_tmem_alloc_cols",
     "mbarrier_arrive",
+    "mbarrier_try_wait",
+    "mbarrier_wait",
     "store_async_dsmem",
 ]

@@ -88,9 +88,11 @@ nothing. ``plan_from_warpdrive(kernel, cta=0)`` exports matching ``PipelinePlan`
 ``join``, ``analyze_pipeline`` and ``write_pipeline_perfetto`` in
 ``attn_gym.warpdrive.profiler.pipeline``. See ``tracing.py``.
 
-Cross-CTA thread arrivals default to ``remote_scope="cta"``: they count arrivals but do not
-order ordinary memory. A pair-scoped channel publishing DSMEM or global memory read by
-another CTA must use ``remote_scope="cluster"``. The layer cannot detect this requirement.
+Ordinary cross-CTA thread arrivals default to ``remote_scope="cta"``: they count arrivals
+but do not order ordinary memory. Multicast ``Tma -> Threads/Warps`` channels and the
+cluster ``work_ring`` derive ``remote_scope="cluster"`` automatically; any other pair-scoped
+channel publishing DSMEM or global memory read by another CTA must set
+``remote_scope="cluster"`` explicitly.
 """
 
 import importlib

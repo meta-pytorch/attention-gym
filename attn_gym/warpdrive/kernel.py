@@ -54,7 +54,7 @@ from attn_gym.warpdrive.cluster import (
     rank_in,
     rank_value,
 )
-from attn_gym.warpdrive.compat import SmemAllocator, TmemAllocator
+from attn_gym.warpdrive.compat import SmemAllocator, TmemAllocator, mbarrier_arrive, mbarrier_wait
 from attn_gym.warpdrive.describe import KernelChecks, describe_kernel, kernel_checks
 from attn_gym.warpdrive.fences import FenceReport
 from attn_gym.warpdrive.liveness import Liveness
@@ -1842,8 +1842,8 @@ class WarpSpecialized(metaclass=_KernelType):
             if cutlass.const_expr(self.cluster.pair):
                 bar = self._ws_tmem_dealloc_bar
                 peer = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster()) ^ 1
-                cute.arch.mbarrier_arrive(bar, peer)
-                cute.arch.mbarrier_wait(bar, 0)
+                mbarrier_arrive(bar, peer, scope=nvvm.MemScopeKind.CLUSTER)
+                mbarrier_wait(bar, 0, scope=nvvm.MemScopeKind.CLUSTER)
             tcgen05_after_thread_sync()
             cute.arch.dealloc_tmem(ptr, self.tmem_plan.alloc_cols, is_two_cta=self.cluster.pair)
 

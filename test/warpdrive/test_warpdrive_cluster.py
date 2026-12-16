@@ -36,6 +36,7 @@ from attn_gym.warpdrive import (
     Tmem,
     TmemPlan,
     Umma,
+    Warps,
     WarpSpecialized,
     WorkCursor,
     WorkStream,
@@ -162,16 +163,15 @@ def test_pair_gemm_declared_graph():
     acc = op.acc.scope
     assert acc.full_counts == {0: [1, 1], 1: [1, 1]} and acc.full_mask == 0b11
     assert acc.empty_ctas == (0,) and acc.empty_counts[0] == [256, 256]
-    # The leader's scheduler publishes into both CTAs (st.async bytes), and every consumer
-    # releases the leader's slot: epilogue and load in both CTAs, the leader-only MMA and
-    # scheduler once: 2 x (128 + 32) + 32 + 32. The st.async store completes by bytes; the
-    # releases only hand the slot back, so they count at CTA scope.
+    # The leader's scheduler publishes into both CTAs (st.async bytes), and one elected lane per
+    # consumer warp releases the leader's slot with cluster scope on remote arrivals: epilogue and
+    # load in both CTAs, the leader-only MMA and scheduler once: 2 x (4 + 1) + 1 + 1.
     assert "  6      work.scheduler    40  leader\n" in text
     assert "  work_ring  Ring(2)  work.scheduler -> epilogue, load, mma, work.scheduler\n" in text
-    assert "scope     pair-scoped, remote_scope cta\n             storage   buffer work_ring\n" in text
+    assert "scope     pair-scoped, remote_scope cluster\n             storage   buffer work_ring\n" in text
     work = op._ws_chans["work_ring"].scope
     assert work.full_counts == {0: [1, 1], 1: [1, 1]} and work.tx == 16
-    assert work.empty_ctas == (0,) and work.empty_counts[0] == [384, 384]
+    assert work.empty_ctas == (0,) and work.empty_counts[0] == [12, 12]
     assert not op._ws_chans["work_clc"].scope.pair
 
 
@@ -187,11 +187,11 @@ def test_2x2_gemm_declared_graph():
     assert ab.empty_counts == {r: [2] * op.ab.n for r in range(4)}
     # The accumulator stays per pair: each leader commits into its own pair's CTAs.
     assert op.acc.scope.empty_targets == {0: (0,), 1: (0,), 2: (2,), 3: (2,)}
-    # One scheduler per cluster (rank 0) publishes to all four CTAs; every stream user of every
-    # CTA releases rank 0's slot: 4 x (128 + 32) for epilogue and load, 2 x 32 for the leaders'
-    # MMA warps, 32 for the scheduler.
+    # One scheduler per cluster (rank 0) publishes to all four CTAs; one elected lane per stream
+    # warp of every CTA releases rank 0's slot: 4 x (4 + 1) for epilogue and load, 2 x 1 for the
+    # leaders' MMA warps, 1 for the scheduler.
     work = op._ws_chans["work_ring"].scope
-    assert work.full_ctas == (0, 1, 2, 3) and work.empty_counts[0] == [736, 736]
+    assert work.full_ctas == (0, 1, 2, 3) and work.empty_counts[0] == [23, 23]
     assert "  cluster  cluster 2 x 2 (M x N), tcgen05 CtaGroup.TWO, leaders = even ranks" in text
     assert "full      rank 0 1 x6, rank 2 1 x6, tx 61440 B (leader-armed)\n" in text
     assert "scope     cross-CTA, multicast n, release_mask 0b1111, tail\n" in text
@@ -755,3 +755,104 @@ def test_pair_fa4_three_clusters_turnstile(requires_blackwell, schedule, split_p
     """6 CTAs = 3 clusters, each running ~43 items: every slot and ring wraps."""
     check_fa4_twice(8, 16, 1024, 384, schedule=SCHEDULES[schedule], max_ctas=6, turnstile=True,
                     cluster=PAIR, split_p=split_p)  # fmt: skip
+
+
+def test_multicast_tma_thread_consumer_derives_cluster_scope():
+    """Multicast TMA -> Threads/Warps reads remote-filled SMEM and releases a peer empty barrier."""
+    assert Ring(2, Tma(16, multicast="n"), Threads).remote_scope == "cluster"
+    assert Ring(2, Tma(16, multicast="n"), Warps).remote_scope == "cluster"
+    assert Ring(2, Tma(16, multicast="n"), Umma).remote_scope == "cta"
+    assert Ring(2, Tma(16), Threads).remote_scope == "cta"
+    override = Ring(2, Tma(16, multicast="n"), Threads, remote_scope="cta")
+    assert override.remote_scope == "cta" and override.derived_remote_scope == "cluster"
+
+
+@pytest.mark.parametrize("wait_mode", ["suspend", "spin"])
+def test_cluster_remote_scope_emits_acquire_cluster_waits_and_local_cta_arrives(
+    requires_blackwell, tmp_path, wait_mode
+):
+    """remote_scope='cluster' must pair cluster-scope remote arrives with cluster-scope acquire
+    waits (both suspend and spin/probe paths), while keeping local-only arrivals CTA-scoped."""
+    from attn_gym.warpdrive.ptx_check import capture_ptx
+    from test.warpdrive.kernel_ptx import dumped_ptx
+
+    class ScopeProbe(WarpSpecialized):
+        def __init__(self, mode: str):
+            self.cluster = PAIR
+            self.work = WorkStream()
+            self.remote = Ring(1, Threads, Warps, remote_scope="cluster", wait=mode)
+            self.local_only = Ring(1, Threads, Threads, remote_scope="cluster", wait=mode)
+
+        @role(warps=0, cta="leader")
+        @cute.jit
+        def prod(self, _params, remote: Producer, local_only: Producer, work: WorkCursor):
+            while work.valid:
+                tok = remote.try_acquire()
+                with remote.acquire(token=tok), local_only.acquire():
+                    pass
+                work.advance()
+            return remote, local_only, work
+
+        @role(warps=1, cta="all")
+        @cute.jit
+        def cons(self, _params, remote: Consumer, work: WorkCursor):
+            while work.valid:
+                tok = remote.try_wait()
+                with remote.wait(token=tok):
+                    pass
+                work.advance()
+            return remote, work
+
+        @role(warps=2, cta="leader")
+        @cute.jit
+        def local_cons(self, _params, local_only: Consumer, work: WorkCursor):
+            while work.valid:
+                with local_only.wait():
+                    pass
+                work.advance()
+            return local_only, work
+
+        @cute.jit
+        def __call__(self):
+            bound = self.work.bind((1, 1, 1))
+            self._kernel(bound).launch(**self.launch_config(bound))
+
+        @cute.kernel
+        def _kernel(self, bound):
+            self.begin_roles(work=bound)
+            self.run_roles(SimpleNamespace())
+
+    op = ScopeProbe(wait_mode)
+    with capture_ptx(tmp_path):
+        cute.compile(op)
+    ptx = dumped_ptx(tmp_path)
+    assert "mbarrier.try_wait.parity.acquire.cluster.shared::cta" in ptx
+    if wait_mode == "suspend":
+        assert ", 10000000;" in ptx
+    assert "mbarrier.arrive.release.cluster.shared::cluster" in ptx
+    # Local arrivals stay CTA-scoped (never cluster-scoped on shared::cta).
+    assert "mbarrier.arrive.release.cluster.shared::cta" not in ptx
+    assert "mbarrier.arrive.shared.b64" in ptx or "mbarrier.arrive.shared::cta" in ptx
+    # Elected arrival lane must not emit a warp-wide shuffle between elect.sync and the remote arrive.
+    after_elect = ptx.split("elect.sync", 1)[1]
+    assert "shfl.sync" not in after_elect.split("mbarrier.arrive.release.cluster.shared::cluster", 1)[0]
+
+
+@pytest.mark.parametrize(
+    "name,schedule,cluster",
+    [
+        ("tmem_teardown_only", StaticPersistent(), PAIR),
+        ("work_ring_only", ClusterLaunchControl(), Cluster(2, 1, pair=False)),
+    ],
+)
+def test_cluster_acquire_waits_isolated_for_work_ring_and_tmem_teardown(
+    requires_blackwell, tmp_path, name, schedule, cluster
+):
+    """Verify cluster-scope acquire waits + remote releases independently for _free_tmem and work_ring."""
+    from attn_gym.warpdrive.examples.persistent_gemm import compile_persistent_gemm
+    from test.warpdrive.kernel_ptx import compile_ptx
+
+    op = PersistentGemm(schedule=schedule, cluster=cluster)
+    ptx = compile_ptx(tmp_path, compile_persistent_gemm, op)
+    assert "mbarrier.try_wait.parity.acquire.cluster.shared::cta" in ptx
+    assert "mbarrier.arrive.release.cluster.shared::cluster" in ptx

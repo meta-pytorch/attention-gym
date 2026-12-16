@@ -94,7 +94,7 @@ import cutlass
 from cutlass import Int32, Int64, Uint32, cute
 from cutlass._mlir.dialects import llvm
 
-from attn_gym.warpdrive.channels import Ring, Slots, Threads, Tma
+from attn_gym.warpdrive.channels import Ring, Slots, Threads, Tma, Warps
 from attn_gym.warpdrive.compat import dsl_user_op, store_async_dsmem
 from attn_gym.warpdrive.protocol import (
     Lineage,
@@ -1055,9 +1055,11 @@ class WorkStream:
         """The broadcast work ring.
 
         In a cluster, rank 0's scheduler fills every CTA's slot with ``st.async``, which is
-        TMA-like: one armed arrival plus work-item bytes per CTA. The consumers' releases then
-        publish nothing, so the ring derives ``remote_scope="cta"``; a cluster-scope release per
-        receiving thread is measurably slower (docs/warpdrive/examples.md).
+        TMA-like: one armed arrival plus work-item bytes per CTA. Ordering consumer reads before
+        rank 0's next remote ``st.async`` refill requires ``remote_scope="cluster"`` (paired
+        cluster-scope releases on remote arrivals and cluster-scope acquire waits; PTX ISA 9.5
+        §9.7.15.16.19 Example 4). Using ``Warps`` (one elected arrival per warp) keeps that
+        cross-CTA ordering at 1/32 the remote-arrival traffic of ``Threads``.
         """
         items = plan.buffer(self._channel_name(self.name, "ring"), Int32)
         if self.cluster_size == 1:
@@ -1067,9 +1069,10 @@ class WorkStream:
         ring = Ring(
             self.schedule.stages,
             Tma(4 * self.stage_words),
-            Threads,
+            Warps,
             buffer=items,
             release_fence=(),
+            remote_scope="cluster",
         )
         ring.internal = True  # leader-only producer filling consumer CTAs (no multicast TMA)
         return ring
