@@ -98,8 +98,9 @@ from attn_gym.warpdrive import (
     bulk_wait_group,
     fence_async_shared,
     role,
+    wait_for_earlier_grids,
 )
-from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_strided_tensor
+from attn_gym.warpdrive.cache import compile_tvm_ffi, get_compile_target, jit_cache, make_fake_strided_tensor
 from attn_gym.warpdrive.primitives.ragged_tma import (
     RaggedTma,
     make_fake_tma_slots,
@@ -382,6 +383,8 @@ class GdnBprop(WarpSpecialized):
         self.tinv = Ring(1, Threads, Umma, buffer=tinv_buf)
         self.dm = Ring(1, Threads, Umma, commit_fence="smem_async")
         self.u = Ring(1, Threads, Umma, commit_fence="smem_async")
+        # The dM core GEMM reads Z in sdQ as operand A: rewriting it relies on assumption H1,
+        # unconfirmed for A (docs/warpdrive/guarantees.md#assumptions).
         self.z = Ring(1, Threads, Umma, commit_fence="smem_async")
         self.dq = Ring(1, Threads, Threads, buffer=dq_buf, commit_fence="smem_async")
         self.dk = Ring(1, Threads, Threads, buffer=dk_buf, commit_fence="smem_async")
@@ -764,6 +767,7 @@ class GdnBprop(WarpSpecialized):
                 mma_ts(d["ks"], dsin_col, desc_k, dvdk_col, False)
                 if elect_sync():
                     SIG.commit(sig, "du_scale_full")
+                    # Nothing waits for the CTA's last arrival before exit (assumption H2).
                     SIG.commit(sig, "dstate_in_free")
             # ---- dQ inter = state^T @ dO -> dq accumulator --------------------------------------
             doh = do.wait(skip_fence="after", reason=AFTER_FENCE_COVERED)
@@ -980,8 +984,9 @@ class GdnBprop(WarpSpecialized):
             bs = bh.index
             g_beta = [s_beta[warp * 16 + lane // 4 + ((kv // 2) % 2) * 8, bs] for kv in range(n_vals)]
             # ---- KK epilogue: L = KK * strict decay -> sKK; M_kk = Beta L -> sDm -----------
-            # sDm is free: its last reader, the previous chunk's dM-terms GEMM, completed
-            # before this chunk's kk_full commit.
+            # sDm is free: its last reader, the previous chunk's dM-terms GEMM (Dm as B),
+            # completed before this chunk's kk_full commit; these stores follow that wait with
+            # no proxy fence (assumption H1).
             ph = SIG.wait(sig, ph, "kk_full")
             kk_vec = tmem_ld("16x256b", 8, acc_a)
             l_pack = []
@@ -1080,6 +1085,8 @@ class GdnBprop(WarpSpecialized):
             # ---- dM epilogue: sDm = -Beta[i] strict * (Z U^T) (T's reader, the Z GEMM, ------
             # ---- completed before dm_acc_full). FP16 stages s Z (s = max(Beta, 2^-10)), so ---
             # ---- row i is undone here in FP32. ----------------------------------------------
+            # The Z GEMM reads T as B; the dM stores follow this raw commit's wait with no proxy
+            # fence (assumption H1, docs/warpdrive/guarantees.md#assumptions).
             ph = SIG.wait(sig, ph, "dm_acc_full")
             dm_vec = tmem_ld("16x256b", 8, acc_a)
             dm_beta = g_beta
@@ -1579,6 +1586,7 @@ class GdnBprop(WarpSpecialized):
             fence_async_shared()
             qh.release()
             # ---- dQ -> sdQ (over Z: the dM core GEMM, its reader, precedes dq_total_full) ------
+            # That GEMM reads Z as operand A (assumption H1, unconfirmed for A).
             ph = SIG.wait(sig, ph, "dq_total_full")
             dq_regs = []
             for half in cutlass.range_constexpr(halves):
@@ -1886,6 +1894,8 @@ class GdnBprop(WarpSpecialized):
                 SIG.before_sync_and_arrive(sig, "dstate_in_full")
             if chunk >= it.write_start + 1:
                 ph = SIG.wait(sig, ph, "state_dot_done")
+                # dk_scale_full ordered the dK inter GEMM's operand-A read of sDstate before this
+                # rewrite, and k's release since then fenced the proxies.
                 self._dstate_to_smem(lane0, dstate_col, state_row, row_valid)
                 SIG.before_sync_and_arrive(sig, "dstate_smem_full")
             else:
@@ -2056,8 +2066,9 @@ class GdnBprop(WarpSpecialized):
         gate, beta, dgate, dbeta, dstate_in, dstate0, items, count, scheduler,
         box_layout, ckpt_box_layout, q_group, k_group, v_group, scale, units, trace, bound,
     ):  # fmt: skip
-        # The work table and checkpoints come from the preceding launches.
-        cute.arch.griddepcontrol_wait()
+        # The work table and checkpoints come from the preceding launches. Not launched with PDL,
+        # stream order covers them today; the wait and the proxy fence cover a PDL caller.
+        wait_for_earlier_grids()
         layouts = {name: cute.make_layout(shape) for name, shape in self._buffer_shapes.items()}
         self.begin_roles(work=bound, layouts=layouts)
         params = BpropParams(
@@ -2245,6 +2256,7 @@ def compile_gdn_bprop(op: GdnBprop):
         make_fake_tma_slots(),
         name=op.get_name(),
         opt_level=2,  # upstream's level (the chain bundle compiles the bprop at 2 as well)
+        gpu_arch=get_compile_target().gpu_arch,
     )
 
 

@@ -521,6 +521,11 @@ class CausalConv1dSiluDecode(ShortConvKernel):
 
     kernel_kind = "decode"
     time_tiled = False
+    # Only generic loads and stores (no TMA, bulk copy or cp.async) touch global memory, so the
+    # programmatic launch's wait needs no async-proxy fence. The fence would cost time in a decode
+    # whose programmatic launch #1148 added to recover 0.1-0.3 us per call
+    # (test_short_conv_compile.py checks its PTX).
+    pdl_async_proxy = False
 
     def __init__(
         self,

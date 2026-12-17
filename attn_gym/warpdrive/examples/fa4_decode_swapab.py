@@ -117,8 +117,9 @@ class SplitKV(WorkMap):
 
     Without ``per_sequence``, each sequence has ``num_splits`` and split is the fastest axis.
     With it, indices are split-major and int32 ``table[b]`` caps sequence b's split count;
-    later splits are dropped. A preceding kernel may write the table: use ``ready=PdlWait()``.
-    The fourth item word is the count used to divide that sequence's KV range.
+    later splits are dropped. A preceding kernel may write the table: use
+    ``ready=PdlWait(async_proxy=True)``. The fourth item word is the count used to divide that
+    sequence's KV range.
     """
 
     per_sequence: bool = False
@@ -290,7 +291,10 @@ class SwapABDecode(WarpSpecialized):
         # Shared: each stage holds a K tile or a V^T tile, read with its own MMA layout.
         v_buf = self.smem_plan.buffer("V", bf16, align=1024, overlaps=k_buf if shared_kv else None)
         # O reuses K after the final O commit: S full -> P -> PV -> O full completes all
-        # QK reads and, with shared K/V, all PV reads.
+        # QK reads and, with shared K/V, all PV reads. The generic O stores over those A
+        # operands rely on assumption H1 (docs/warpdrive/guarantees.md#assumptions): over V on
+        # its operand-A case, over K on its transitive case, since the waited O commit tracks
+        # only mma_pv's MMAs and mma_qk's reads reach it through S, P and PV.
         o_buf = self.smem_plan.buffer("O", Float32, align=1024, overlaps=k_buf)
 
         self.q = Ring(1, Tma(n * head_dim * 2), Umma)
@@ -340,7 +344,9 @@ class SwapABDecode(WarpSpecialized):
         )
         _ = self.tmem_plan.alloc_cols  # raises when the plan exceeds 512 columns
         mapping = SplitKV(per_sequence)
-        self.work = WorkStream(mapping=mapping, schedule=OneShot(), ready=PdlWait() if per_sequence else None)
+        self.work = WorkStream(
+            mapping=mapping, schedule=OneShot(), ready=PdlWait(async_proxy=True) if per_sequence else None
+        )
 
     def default_kv_stages(self) -> tuple[int, int]:
         """Reserve one SMEM stage below capacity and split the rest about 7:5 between K/V.

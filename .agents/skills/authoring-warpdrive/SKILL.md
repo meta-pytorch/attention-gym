@@ -76,6 +76,14 @@ Follow the guide's lifecycle, prologue and launch sections. In particular:
 - For raw synchronization, overrides or opt-outs, explain the exact ordering supplied instead.
   Never suppress a check just to obtain a successful compile. Inspect unverified TMA/alias
   sites rather than interpreting silence as proof.
+- Follow every ordering rule PTX states, such as `tcgen05.wait::ld` before a signal that lets
+  another thread overwrite the loaded TMEM columns. To depart from a stated rule, or to rely on
+  behavior PTX does not state, stay within what an entry of the contract's
+  [assumptions](../../../docs/warpdrive/guarantees.md#assumptions) says NVIDIA confirmed and
+  cite its label at the site. New reliance on an unconfirmed case, or on behavior no entry
+  covers, needs NVIDIA's confirmation, recorded in an entry with its basis and sites, or a fix
+  that follows PTX. An upstream kernel, a hardware observation or a passing test alone is not a
+  basis.
 - Raw waits and signals in a TMEM or MMA role need the tcgen05 thread-sync fences that managed
   ones emit ([dropping down](../../../docs/warpdrive/dropping-down.md#tcgen05-thread-sync-fences-on-raw-synchronization));
   run `ptx_check.check_tcgen05_sync` on the kernel's PTX to find a missing one. Drop a

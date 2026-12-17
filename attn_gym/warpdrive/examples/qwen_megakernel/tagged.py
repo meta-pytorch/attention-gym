@@ -60,14 +60,21 @@ def fetch(segments, out, epoch):
 
 
 @cute.jit
-def advance_epoch(state, epoch, tid, launch, launches: cutlass.Constexpr):
-    """Each launch counts its own CTAs because launches overlap. The last CTA to finish
-    the final launch publishes the epoch the next step will advance from."""
+def advance_epoch(state, epoch, tid, launch):
+    """Each launch keeps its own epoch and counts its own CTAs because launches overlap. The
+    last CTA to finish publishes the epoch the launch advances from in the next step.
+
+    Only this launch reads its epoch word, so every reader finishes before the write: the
+    caller's CTA barrier orders its threads' reads before thread 0's acq_rel count, which the
+    last count acquires. The next step reads it after its launch 0's wait.
+
+    The launches' epochs stay equal, as ``fetch`` requires, only because every step runs every
+    launch: after a step that stops partway, the next step's polls never match (assumption E2,
+    docs/warpdrive/guarantees.md#assumptions)."""
     if tid == 0:
         ctas = cute.arch.grid_dim()[0]
-        counter = state.iterator + 1 + launch
+        counter = state.iterator + 2 * launch + 1
         finished = cute.arch.atomic_add(counter, Int32(1), sem="acq_rel", scope="gpu")
         if finished == ctas - 1:
             cute.arch.atomic_exch(counter, Int32(0), scope="gpu")
-            if launch == launches - 1:
-                state[0] = epoch
+            state[2 * launch] = epoch

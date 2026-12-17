@@ -99,8 +99,9 @@ from attn_gym.warpdrive import (
     bulk_commit_group,
     bulk_wait_group,
     role,
+    wait_for_earlier_grids,
 )
-from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_strided_tensor
+from attn_gym.warpdrive.cache import compile_tvm_ffi, get_compile_target, jit_cache, make_fake_strided_tensor
 from attn_gym.warpdrive.primitives.ragged_tma import (
     RaggedTma,
     make_fake_tma_slots,
@@ -161,9 +162,10 @@ SCHED_STAGES = 2
 #   state: MMA -> compute. Rescaled/restaged after KV completion; the next KV waits for du,
 #       published after the rescale's TMEM-store fence.
 # KS/U loads precede the same warp's Y/dU TMEM stores; the tcgen05.ld -> st pipeline and the
-# wait::st before publication order those reads before the accumulators are reused (a register
-# dependency alone would not order memory). No separate tcgen05.wait::ld belongs on this chain;
-# a path that publishes without those stores and their wait cannot reuse this argument.
+# wait::st before publication order those reads before the accumulators are reused (assumption
+# H4, docs/warpdrive/guarantees.md#assumptions; a register dependency alone would not order
+# memory). No separate tcgen05.wait::ld belongs on this chain; a path that publishes without
+# those stores and their wait cannot reuse this argument.
 # Each item's final state wait drains KV before the next item can seed or reuse any columns.
 # Parities belong to the physical CTA and carry across items, including conditional KS steps.
 SIGNALS = (("state_in", 128), ("y", 128), ("du", 128), ("ks", 1), ("u", 1), ("state", 1))
@@ -823,8 +825,9 @@ class GdnRecompute(WarpSpecialized):
         trace,
         bound,
     ):
-        # The work table and Tinv tiles come from the preceding launches.
-        cute.arch.griddepcontrol_wait()
+        # The work table and Tinv tiles come from the preceding launches (the wait and the proxy
+        # fence TMA loads of their outputs need).
+        wait_for_earlier_grids()
         k_layout, v_layout, tinv_layout, ckpt_layout = layouts
         self.begin_roles(
             work=bound,
@@ -1002,6 +1005,7 @@ def compile_gdn_recompute(op: GdnRecompute):
         Int32(1),
         make_fake_strided_tensor(cutlass.Int64, (cute.sym_int(),)) if op.trace_backend == "globaltimer" else None,
         name=op.get_name(),
+        gpu_arch=get_compile_target().gpu_arch,
     )
 
 

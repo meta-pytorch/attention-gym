@@ -225,6 +225,8 @@ multicast TMA refills read by generic loads), use `remote_scope="cluster"`, whic
 `.release.cluster` on remote arrivals (keeping local arrivals CTA-scoped) and `.acquire.cluster` on
 waits. Prefer `Warps` over `Threads` on cluster-scoped consumer rings so one elected lane per warp
 issues the remote arrival.
+Cross-CTA releases that keep `remote_scope="cta"` only count toward the peer barrier; ordering
+their reads before the other CTA's refill relies on [assumption H3](guarantees.md#assumptions).
 
 Each CTA allocates its own copy of every `SmemPlan` buffer at matching offsets. A consumer's
 `h.data` and canonical `h.view()` select **its own copy**, even with cluster scope.

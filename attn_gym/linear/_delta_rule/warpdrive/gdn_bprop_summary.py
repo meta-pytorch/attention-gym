@@ -84,8 +84,9 @@ from attn_gym.warpdrive import (
     WorkCursor,
     WorkStream,
     role,
+    wait_for_earlier_grids,
 )
-from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_strided_tensor
+from attn_gym.warpdrive.cache import compile_tvm_ffi, get_compile_target, jit_cache, make_fake_strided_tensor
 from attn_gym.warpdrive.primitives.ragged_tma import (
     RaggedTma,
     make_fake_tma_slots,
@@ -804,8 +805,9 @@ class GdnBpropSummary(WarpSpecialized):
         scale,
         bound,
     ):
-        # The work table and T tiles come from the preceding launches.
-        cute.arch.griddepcontrol_wait()
+        # The work table and T tiles come from the preceding launches (the wait and the proxy fence
+        # TMA loads of their outputs need).
+        wait_for_earlier_grids()
         q_layout, k_layout, do_layout, square_layout = layouts
         self.begin_roles(
             work=bound,
@@ -942,6 +944,7 @@ def compile_gdn_bprop_summary(op: GdnBpropSummary):
         make_fake_strided_tensor(i32, (cute.sym_int(),)),
         Int32(1),
         name=op.get_name(),
+        gpu_arch=get_compile_target().gpu_arch,
     )
 
 

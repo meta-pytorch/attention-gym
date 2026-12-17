@@ -75,7 +75,7 @@ from attn_gym.warpdrive import (
     bulk_wait_group,
     role,
 )
-from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_strided_tensor
+from attn_gym.warpdrive.cache import compile_tvm_ffi, get_compile_target, jit_cache, make_fake_strided_tensor
 from attn_gym.warpdrive.primitives.ragged_tma import (
     RaggedTma,
     make_fake_tma_slots,
@@ -296,7 +296,7 @@ class KdaPrepPrefill(WarpSpecialized):
         )
         if self.tf32_solve:  # the tf32 Y operand of the O GEMM
             self.tmem_plan.region("y32", B_T)
-        self.work = WorkStream(schedule=OneShot(grid="1d"), ready=PdlWait())
+        self.work = WorkStream(schedule=OneShot(grid="1d"), ready=PdlWait(async_proxy=True))
         # MMA geometry: KS/QS (TMEM state operand x k_decay/q_decay), O (TMEM Y x the 16 x 16
         # A tile), the state update (TMEM Y x MN-major T), split in two key halves at d_k = 128.
         self.n_update = d_k // 2 if d_k // 2 >= 64 else d_k
@@ -994,6 +994,7 @@ class KdaPrepPrefill(WarpSpecialized):
                     with self.trace_region("uin.wait"):
                         spin_wait(tstate + UIN, cum & 1)
                     mma_ts_op(td, uin_col, desc_t, state_col, 0, have_state, elect)
+                    # Only the next chunk waits for this, so the CTA's last one is unwaited (H2).
                     umma_commit(tstate + SACC_L + (cum & 3), elect)
                     if cutlass.const_expr(split):
                         mma_ts_op(
@@ -1275,6 +1276,7 @@ def compile_kda_prep_prefill(op: KdaPrepPrefill):
         make_fake_tma_slots(),
         Float32(1.0),
         name=op.get_name(),
+        gpu_arch=get_compile_target().gpu_arch,
     )
 
 

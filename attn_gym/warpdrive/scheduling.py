@@ -44,7 +44,7 @@ grid and the distribution:
   consumers are every role that takes a ``WorkCursor``. The layer derives the ring's arrival
   counts, buffers and fences, and the scheduler's warp (the lowest warp no role claims).
 
-Wherever decoding happens, the stream first runs its readiness hook once (``ready=PdlWait()``)
+Wherever decoding happens, the stream first runs its readiness hook once (``ready=PdlWait(...)``)
 and steps past items the mapping drops, so every role sees the same item sequence. Only valid
 indices are decoded, except by a ``WorkMap.decodes_any_index`` mapping.
 
@@ -331,27 +331,74 @@ class Readiness:
 
     ``wait()`` runs on the device once per decoding site (each role in local mode, the scheduler
     warp in broadcast mode), before the first ``decode``, and must return in every warp that
-    calls it. ``get_key()`` (host) names the hook in the compile key.
+    calls it. In broadcast mode every other role that takes a ``WorkCursor`` then runs
+    ``received()`` once, right after it receives its first item (published after the
+    scheduler's ``wait()``), for what each thread must do itself; the default does nothing.
+    ``get_key()`` (host) names the hook in the compile key.
     """
 
     def wait(self):
         raise NotImplementedError
 
+    def received(self):
+        pass
+
     def get_key(self) -> str:
         return type(self).__name__.lower() + _field_key(self)
 
 
-@dataclass(frozen=True)
+def wait_for_earlier_grids():
+    """Run ``griddepcontrol.wait`` and then ``fence.proxy.async.global`` in the calling thread,
+    after which it may read, TMA loads included, whatever the grids this one depends on under
+    programmatic dependent launch wrote, and overwrite it with TMA stores.
+
+    The wait makes the prerequisite grids' writes visible, but PTX gives proxy ordering only to
+    CUDA API synchronization, not to ``griddepcontrol`` (PTX ISA 8.9.4), and asks for a proxy
+    fence between generic writes and async-proxy accesses of one location (9.7.10.28.2); TMA
+    stores need it too, since PTX orders async-proxy accesses of one address only within a
+    thread block (generic-proxy ones without that restriction, 8.9.5). PTX does not state that
+    the wait orders those writes before the fence (assumption E4,
+    docs/warpdrive/guarantees.md#assumptions). A proxy fence acts in its own thread, and no
+    handoff inside the grid is stated to carry the earlier grids' writes, so every thread that
+    reads them runs both itself. A repeated wait returns at once."""
+    cute.arch.griddepcontrol_wait()
+    cute.arch.fence_proxy("async.global")
+
+
+@dataclass(frozen=True, kw_only=True)
 class PdlWait(Readiness):
-    """Readiness hook: ``griddepcontrol.wait`` before the first mapping-dependent read, for
-    mappings that read tables written by the preceding kernel under programmatic dependent
-    launch."""
+    """Readiness hook for kernels that read what the preceding kernels wrote under programmatic
+    dependent launch: every role that takes a cursor waits before its first item, as ``wait()``
+    where it decodes, and, in a claimed schedule, as ``received()`` after the scheduler warp's
+    first item reaches it.
+
+    ``async_proxy`` (required): whether the kernel accesses the earlier grids' data through the
+    async proxy (TMA loads and stores, bulk copies and prefetches). True runs
+    ``wait_for_earlier_grids``, ``griddepcontrol.wait`` and then ``fence.proxy.async.global``,
+    in every role. False runs only ``griddepcontrol.wait``, which makes those writes visible to
+    generic loads and stores: for a kernel that issues no async-proxy access of global memory,
+    where the fence would order nothing."""
+
+    async_proxy: bool
+
+    def __post_init__(self):
+        if type(self.async_proxy) is not bool:
+            raise TypeError(f"PdlWait.async_proxy must be a bool, got {self.async_proxy!r}")
 
     def wait(self):
-        cute.arch.griddepcontrol_wait()
+        self._wait()
+
+    def received(self):
+        self._wait()
+
+    def _wait(self):
+        if self.async_proxy:
+            wait_for_earlier_grids()
+        else:
+            cute.arch.griddepcontrol_wait()
 
     def get_key(self) -> str:
-        return "pdl"
+        return "pdl" if self.async_proxy else "pdl_generic"
 
 
 # --------------------------------------------------------------------------- #
@@ -1778,6 +1825,8 @@ class WorkCursor:
             return cur
         else:
             cur._receive()
+            if cutlass.const_expr(stream.ready is not None):
+                stream.ready.received()
         cur._enter_item()
         return cur
 

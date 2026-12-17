@@ -219,7 +219,7 @@ class Walk(WarpSpecialized):
         self.k, self.stages = k, stages
         self.smem_plan = SmemPlan()
         self.smem_plan.buffer("M", Float32, align=128)
-        self.work = WorkStream(schedule=OneShot(grid="3d"), ready=PdlWait())
+        self.work = WorkStream(schedule=OneShot(grid="3d"), ready=PdlWait(async_proxy=True))
 
     @role(warps=range(4), raw=True)
     @cute.jit
@@ -236,8 +236,11 @@ class Walk(WarpSpecialized):
 - **One role, all warps.** `@role(warps=range(n))`, or set `self.roles` in the constructor when
   the warp count depends on a constructor argument. Index threads with `me.tid`.
 - **The work item.** A raw role reads its single item with `self.work.single_item()`; a managed
-  role loops `while work.valid:` over a `WorkCursor`. `PdlWait()` readiness places the
-  `griddepcontrol.wait` of a programmatic dependent launch before the first decode.
+  role loops `while work.valid:` over a `WorkCursor`. `PdlWait(async_proxy=True)`
+  readiness runs `wait_for_earlier_grids()` (the `griddepcontrol.wait` of a programmatic
+  dependent launch, then a global proxy fence) in every role before its first item;
+  `async_proxy=False` runs only the wait, for a kernel with no TMA or bulk access of global
+  memory ([scheduling](scheduling.md)).
 - **Declared SMEM.** Declare buffers in `smem_plan`, give their layouts (stage mode outermost) to
   `begin_roles`, and pass `self.buffer(name)` to the role. These buffers belong to no channel:
   `describe()` lists them, but no warpdrive check covers raw accesses to them. State the

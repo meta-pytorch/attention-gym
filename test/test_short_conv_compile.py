@@ -51,6 +51,40 @@ def test_host_policy_does_not_invalidate_short_conv_compiles(compiler):
 
 
 @pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() < (9, 0),
+    reason="programmatic launches need SM90",
+)
+def test_programmatic_decode_waits_without_a_proxy_fence(tmp_path):
+    """The programmatic decode accesses global memory only with generic loads and stores, so
+    every thread runs ``griddepcontrol.wait`` before its first global access and before it
+    returns, no async-proxy access of global memory follows, and no proxy fence is spent on
+    ordering one (``PdlWait(async_proxy=False)``). Compile only: nothing launches."""
+    from attn_gym.linear.short_conv.forward import CausalConv1dSiluDecode, _compile_decode
+    from attn_gym.warpdrive.ptx_check import capture_ptx, check_executes, global_async_access, read_ptx
+
+    config = cute.ShortConvConfig(128, 8, 1)
+    op = CausalConv1dSiluDecode(
+        2048,
+        4,
+        config,
+        cute.SHORT_CONV_DTYPES[torch.bfloat16],
+        16,
+        cute.resolve_activation("silu"),
+        paged=True,
+        grid=cute._sequence_grid(1),
+        state_alignment=16,
+        programmatic_launch=True,
+    )
+    with capture_ptx(tmp_path) as out:
+        _compile_decode.__wrapped__(op)  # uncached: a cached kernel has no PTX
+    (path,) = out.glob("*.ptx")
+    ptx = read_ptx(path)
+    assert not check_executes(ptx, r"griddepcontrol\.wait", end=r"(?:ld|st|atom|red)\.(?:[\w:]+\.)*?global|ret|exit")
+    assert not check_executes(ptx, "(?!)", end=global_async_access)
+    assert "fence.proxy.async" not in ptx
+
+
+@pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 0),
     reason="requires SM80+",
 )

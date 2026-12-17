@@ -74,7 +74,7 @@ from attn_gym.warpdrive import (
     WorkStream,
     role,
 )
-from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_strided_tensor
+from attn_gym.warpdrive.cache import compile_tvm_ffi, get_compile_target, jit_cache, make_fake_strided_tensor
 from attn_gym.warpdrive.primitives.ragged_tma import (
     RaggedTma,
     make_fake_tma_slots,
@@ -682,6 +682,7 @@ def compile_gdn_summary(op: GdnSummary):
         make_fake_strided_tensor(i32, (cute.sym_int(),)),
         Int32(1),
         name=op.get_name(),
+        gpu_arch=get_compile_target().gpu_arch,
     )
 
 

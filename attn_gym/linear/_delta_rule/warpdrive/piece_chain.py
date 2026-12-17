@@ -1238,7 +1238,7 @@ class StateChain(WarpSpecialized):
             self.smem_plan.buffer("Walk", Float32)
             self.smem_plan.buffer("Part", Float32)  # the four k slices' partials
             self.smem_plan.buffer("M", Float32, align=128)  # CHAIN_M_BUFFERS stages
-        self.work = WorkStream(schedule=OneShot(grid="3d"), ready=PdlWait())
+        self.work = WorkStream(schedule=OneShot(grid="3d"), ready=PdlWait(async_proxy=True))
 
     def get_name(self) -> str:
         return (

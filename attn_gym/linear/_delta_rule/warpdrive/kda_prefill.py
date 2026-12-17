@@ -92,6 +92,7 @@ from attn_gym.warpdrive import (
 )
 from attn_gym.warpdrive.cache import (
     compile_tvm_ffi,
+    get_compile_target,
     jit_cache,
     make_fake_compact_tensor,
     make_fake_strided_tensor,
@@ -231,8 +232,9 @@ assert QS_STAGES >= 2, "stage_state's late output_accum release needs two O accu
 #   state-update path. Both U operands are overwritten only after the next U completes.
 # The TMEM loads need no tcgen05.wait::ld where the same warp issues a tcgen05.st after them
 # and completes it (wait::st) before the signal that lets the MMA overwrite their columns: a
-# warp's ld -> st pair is pipelined (PTX ISA 9.7.18.6.2), while a register dependency orders no
-# memory (9.7.18.6.4.5). Each load names its store; drain_o has none and waits for its loads.
+# warp's ld -> st pair is pipelined (PTX ISA 9.7.18.6.2), and that the store's wait completes the
+# load is assumption H4 (docs/warpdrive/guarantees.md#assumptions), while a register dependency
+# orders no memory (9.7.18.6.4.5). Each load names its store; drain_o has none and waits for its loads.
 # final_state's loads precede the next item's stores, or on the CTA's last item the layer's
 # teardown, which completes every TMEM user's loads before the allocator warp frees TMEM.
 # Physical slot order. Each state-update pair occupies adjacent slots (cumulative CTA epoch & 1).
@@ -465,7 +467,7 @@ class KdaPrefill(WarpSpecialized):
         )
         if self.tf32_solve:  # the tf32 U operand of A U
             self.tmem_plan.region("u32", B_T)
-        self.work = WorkStream(schedule=OneShot(grid="1d"), ready=PdlWait())
+        self.work = WorkStream(schedule=OneShot(grid="1d"), ready=PdlWait(async_proxy=True))
         # MMA geometry: KS/QS (TMEM state operand x K/Q decay), U and O (TMEM Y/U x the 16 x 16
         # T_inv/A tiles, intra-chunk dtype), the state update (TMEM U x MN-major K_restore),
         # split in two key halves when d_k = 128.
@@ -1857,6 +1859,8 @@ class KdaPrefill(WarpSpecialized):
                                     cutlass.Boolean(sb + k > 0),
                                     elect,
                                 )
+                    # This role's raw stage returns order its B reads before the producers' generic
+                    # stores (assumption H1); nothing waits for the last ones before exit (H2).
                     kh.release(signal=False)  # the role's elected lane commits (below)
                     umma_commit(kh.empty_barrier, elect)
                     # ---- U = T_inv Y ------------------------------------------------------------
@@ -1878,6 +1882,7 @@ class KdaPrefill(WarpSpecialized):
                         spin_wait(state_signals + STATE_SLOT["state_update_inputs_ready"], n_uin & 1)
                     n_uin += 1
                     mma_ts_op(krd, uin_col, desc_kr, state_col, 0, have_state, elect)
+                    # Only the next chunk waits for this, so the CTA's last one is unwaited (H2).
                     umma_commit(state_signals + STATE_SLOT["left_state_updated_even"] + (cum & 1), elect)
                     if cutlass.const_expr(split):
                         mma_ts_op(
@@ -2213,6 +2218,7 @@ def compile_kda_prefill(op: KdaPrefill):
         Float32(1.0),
         name=op.get_name(),
         opt_level=2,  # the launch bundles' level
+        gpu_arch=get_compile_target().gpu_arch,
     )
 
 

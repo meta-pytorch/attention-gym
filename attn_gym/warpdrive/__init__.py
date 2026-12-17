@@ -154,6 +154,7 @@ _EXPORTS = {
         "WorkCursor",
         "WorkMap",
         "WorkStream",
+        "wait_for_earlier_grids",
     ),
     "attn_gym.warpdrive.storage": ("SmemPlan", "StageView"),
     "attn_gym.warpdrive.thread_sync": (
@@ -228,6 +229,7 @@ __all__ = [
     "tcgen05_after_thread_sync",
     "tcgen05_before_thread_sync",
     "unchecked",
+    "wait_for_earlier_grids",
 ]
 
 

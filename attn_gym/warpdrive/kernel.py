@@ -1367,6 +1367,15 @@ class WarpSpecialized(metaclass=_KernelType):
     def num_threads(self) -> int:
         return self.num_warps * WARP_SIZE
 
+    def role_warps(self, name: str) -> tuple[int, ...]:
+        """The warps that run role ``name`` (every instance of it), for host-side checks of its
+        code such as a PTX path query (``ptx_check.check_executes``) on their threads."""
+        self._collect()
+        warps = tuple(w for r in self._ws_roles if r.role == name for w in r.warps)
+        if not warps:
+            raise KeyError(f"{type(self).__name__} has no role {name!r}")
+        return warps
+
     def describe(self, format: str = "text") -> str:
         """Plain-text summary of what the layer derived (``describe.py``): roles and register
         budgets, channels (per-CTA arrival counts, TMA bytes, masks, overrides, TMA check

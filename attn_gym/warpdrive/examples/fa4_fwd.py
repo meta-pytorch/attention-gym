@@ -182,7 +182,9 @@ class FlashAttentionForward(WarpSpecialized):
         q_buf = self.smem_plan.buffer("Q", bf16, align=1024)
         k_buf = self.smem_plan.buffer("K", bf16, align=1024)
         v_buf = self.smem_plan.buffer("V", bf16, align=1024, overlaps=k_buf)  # K/V share stages
-        if overlap_o_q:  # FA4's overlap_sO_sQ: O reuses Q's bytes once the item's QKs are done
+        # FA4's overlap_sO_sQ: O reuses Q's bytes once the item's QKs are done. The generic O
+        # stores after the waited S commit rely on assumption H1 (docs/warpdrive/guarantees.md#assumptions).
+        if overlap_o_q:
             self.smem_plan.buffer("O", bf16, align=1024, overlaps=q_buf)
         q_bytes, kv_bytes = M_BLOCK * head_dim * 2, tile_n * head_dim * 2  # bf16 tiles
         self.q = Slots(Q_STAGE, Tma(q_bytes), Umma, producer_role="load", buffer=q_buf)
@@ -195,7 +197,10 @@ class FlashAttentionForward(WarpSpecialized):
             consumer_roles=("softmax", "correction"),
             release_fence="tmem_store",  # P (softmax) and rescaled O (correction) via tcgen05.st
         )
-        # p_last publishes P stores after the split point; see SPLIT_P.
+        # p_last publishes P stores after the split point; see SPLIT_P. In a pair, the peer's
+        # CTA-scope arrivals publish its TMEM stores to the leader's MMA (assumption H3,
+        # docs/warpdrive/guarantees.md#assumptions): returns of s publish P (all of it without
+        # split_p) and rescaled O, and p_last the rest of P.
         # Declare it even without split_p to keep role signatures fixed.
         self.p_last = Slots(Q_STAGE, Threads, Umma, commit_fence="tmem_store")
         self.stats = Slots(Q_STAGE, Threads, Threads, buffer=stats_buf)
@@ -554,7 +559,9 @@ class FlashAttentionForward(WarpSpecialized):
 
     @cute.jit
     def rescale_o(self, thr_pv, tO, tidx, scale):
-        """Scale this thread's O row, 16 columns at a time."""
+        """Scale this thread's O row, 16 columns at a time. The loads complete through the stores'
+        ``wait::st``, which the caller's ``s`` release runs (assumption H4,
+        docs/warpdrive/guarantees.md#assumptions)."""
         cols = 16
         mma_m = M_BLOCK * self.cluster.size
         tOcO = thr_pv.partition_C(cute.make_identity_tensor((mma_m, self.head_dim)))

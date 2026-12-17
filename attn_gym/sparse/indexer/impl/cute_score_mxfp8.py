@@ -43,7 +43,7 @@ from .cute_kernel_base import ScoreParams
 from .cute_score import IndexerScoreKernel
 from .cute_score_inputs import fake_score_operands
 from .mxfp8_mma import SCALE_GROUP, scale_layouts, scale_tensor, score_tile
-from .mxfp8_scale_copy import copy_scales
+from .mxfp8_scale_copy import copy_scales, fence_before_scale_rewrite
 
 
 @dataclass(frozen=True)
@@ -200,6 +200,7 @@ class IndexerMXFP8ScoreKernel(IndexerScoreKernel):
                 k_scale, first * self.tile_candidates, k_extent, me.lane, False, self.contiguous_k_scales
             )
             with qsf.produce() as h:
+                fence_before_scale_rewrite()
                 self.store_scales(q_scales, h.view("Qsf", write=True, by="threads"), me.lane, self.contiguous_q_scales)
             for tile in cutlass.range(first, end, unroll=0):
                 upcoming = self.load_scales(
@@ -211,6 +212,7 @@ class IndexerMXFP8ScoreKernel(IndexerScoreKernel):
                     self.contiguous_k_scales,
                 )
                 with ksf.produce() as h:
+                    fence_before_scale_rewrite()
                     self.store_scales(
                         k_scales, h.view("Ksf", write=True, by="threads"), me.lane, self.contiguous_k_scales
                     )

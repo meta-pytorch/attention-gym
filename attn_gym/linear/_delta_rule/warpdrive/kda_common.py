@@ -92,7 +92,11 @@ def warp_arrive(bar, fence: cutlass.Constexpr[bool] = True):
 
 @cute.jit
 def umma_commit(bar, elect):
-    """``tcgen05.commit`` of the issuing lane's MMAs to ``bar``."""
+    """``tcgen05.commit`` of the issuing lane's MMAs to ``bar``.
+
+    A waited commit that frees an SMEM operand for generic stores relies on assumption H1,
+    and one that nothing waits for before exit on H2 (docs/warpdrive/guarantees.md#assumptions).
+    """
     if elect:
         cute.nvgpu.tcgen05.commit(bar)
 

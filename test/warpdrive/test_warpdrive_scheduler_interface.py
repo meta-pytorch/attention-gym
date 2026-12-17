@@ -51,11 +51,13 @@ from attn_gym.warpdrive import (
 from attn_gym.warpdrive.cache import (
     canonical_key,
     compile_tvm_ffi,
+    get_compile_target,
     jit_cache,
     make_fake_compact_tensor,
 )
 from attn_gym.warpdrive.examples.gemm import Gemm
 from attn_gym.warpdrive.examples.packed_work import PackedWork
+from attn_gym.warpdrive.ptx_check import check_executes, global_async_access
 from attn_gym.warpdrive.scheduling import tile_grid_dims
 
 # Custom schedules, written against the public protocol only.
@@ -1012,7 +1014,7 @@ class PackedToy(StreamToy):
     PRODUCER_THREADS = 128
 
     def __init__(self, schedule, cluster=None, mapping=None):
-        super().__init__(schedule, mapping or PackedWork(), cluster, PdlWait())
+        super().__init__(schedule, mapping or PackedWork(), cluster, PdlWait(async_proxy=True))
 
     @cute.jit
     def visit(self, r: int, index, item, k, ctx):
@@ -1082,7 +1084,29 @@ def compile_packed_toy(op: PackedToy):
         make_fake_compact_tensor(i32, (2, cute.sym_int())),
         *(make_fake_compact_tensor(i32, (cute.sym_int(),)) for _ in range(2)),
         *(Int32(1) for _ in range(5)),
+        gpu_arch=get_compile_target().gpu_arch,
     )
+
+
+@pytest.mark.parametrize("cluster", [SingleCta(), CtaPair()], ids=["single", "pair"])
+@pytest.mark.parametrize("schedule", BUILTIN)
+def test_pdl_wait_fences_every_role(sm100_target, tmp_path, schedule, cluster):
+    """Every thread of both roles, in every CTA, runs ``griddepcontrol.wait`` and then
+    ``fence.proxy.async.global`` itself before it returns or accesses global memory through the
+    async proxy (``global_async_access``): in a claimed schedule after receiving its first item,
+    since neither the scheduler warp's wait nor the work handoff (the CTA-local ``work_ring``,
+    filled in a pair's peer CTA by the ``work.relay`` role from ``work_cluster``) is stated to
+    carry the earlier grids' writes."""
+    ptx = compile_ptx(tmp_path, compile_packed_toy, PackedToy(SCHEDULES[schedule], cluster))
+    roles = range(3 * 32)  # a: warp 0, b: warps 1-2
+    wait, fence = r"griddepcontrol\.wait", r"fence\.proxy\.async\.global"
+
+    def end(text: str) -> bool:
+        return re.match(r"ret|exit", text) is not None or global_async_access(text)
+
+    missing = check_executes(ptx, wait, end=end, threads=roles)
+    missing += check_executes(ptx, fence, start=wait, end=end, threads=roles)
+    assert not [f.describe() for f in missing if "_produce_kernel_" not in f.kernel]
 
 
 @dataclass(frozen=True)

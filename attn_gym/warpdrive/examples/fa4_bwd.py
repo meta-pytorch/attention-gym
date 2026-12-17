@@ -243,6 +243,8 @@ class FlashAttentionBackward(WarpSpecialized):
         plan.buffer("dQacc", Float32, align=1024)
         # dkv publication completes the last operand reads: dK/dV read Q/dO; in a pair,
         # S/dP read K/V. Epilogue tiles can reuse those bytes because OneShot has no later load.
+        # Their generic stores after the waited commit rely on assumption H1
+        # (docs/warpdrive/guarantees.md#assumptions).
         plan.buffer("dKepi", bf16, align=1024, overlaps=k_buf if pair else q_buf)
         plan.buffer("dVepi", bf16, align=1024, overlaps=v_buf if pair else do_buf)
         tile_bytes = TILE_M * HEAD_DIM * 2
@@ -266,11 +268,16 @@ class FlashAttentionBackward(WarpSpecialized):
         self.lse = Ring(self.q_stages, Tma(TILE_M * 4), Warps, buffer=lse_buf)
         dpsum_fence = () if pair else None
         self.dpsum = Ring(1, Tma(TILE_M * 4), Warps, buffer=dpsum_buf, release_fence=dpsum_fence)
+        # In a pair, the peer's returns of s and dp publish its TMEM P and dS to the leader's dV
+        # and dK MMAs through a CTA-scope arrival (assumption H3,
+        # docs/warpdrive/guarantees.md#assumptions).
         self.s = Ring(1, Umma, Warps, release_fence="tmem_store")  # P stored over S
         self.dp = Ring(1, Umma, Warps, release_fence="tmem_store")  # dS stored over dP
         if pair:
             # ds hands over sdS/sdSx; dp hands TMEM dS to dK. Disable the derived commit fence:
             # make_ds fences SMEM stores before the exchange, and compute waits for S loads.
+            # Rewriting sdS after the leader's cta_group::2 release extends assumption H1
+            # (docs/warpdrive/guarantees.md#assumptions).
             self.ds = Ring(1, Warps, Umma, buffer={"dS": ds_buf, "dSx": dsx_buf}, commit_fence=())
         else:
             # dS is handed over both in TMEM (tcgen05.st over dP) and in SMEM (sdS): both fences.
@@ -766,6 +773,9 @@ class FlashAttentionBackward(WarpSpecialized):
         tcgen05_before_thread_sync()
         cute.arch.sync_warp()
         with cute.arch.elect_one():
+            # A CTA-scope arrival publishes this CTA's sdS stores to the leader's dQ MMA and
+            # orders its S loads before that MMA writes dQ over S's tail (assumption H3,
+            # docs/warpdrive/guarantees.md#assumptions).
             cute.arch.mbarrier_arrive(ds.full_barrier(0), peer_cta_rank_in_cluster=Int32(0))
 
     @cute.jit

@@ -25,12 +25,15 @@ import importlib
 import inspect
 import re
 import warnings
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 import pytest
 
 pytest.importorskip("cutlass.cute")
 
 import cutlass
+from cutlass.cutlass_dsl.cutlass import CutlassBaseDSL
 
 from attn_gym.linear._delta_rule.warpdrive.kda_bprop import DSTATE_RELEASE_HANDS_NO_STATE_IN
 from attn_gym.linear._delta_rule.warpdrive.kda_bprop_summary import DSCALE_HANDS_NO_TMEM
@@ -42,8 +45,11 @@ from attn_gym.warpdrive.ptx_check import (
     TMEM_DRAIN_TAG,
     capture_ptx,
     check_bulk_copies,
+    check_executes,
     check_tcgen05_sync,
     check_tmem_handoffs,
+    global_async_access,
+    global_async_read,
     read_ptx,
 )
 
@@ -748,24 +754,128 @@ def _unaudited(module: str, op) -> list[str]:
     return out
 
 
-def _ptx(directory, build, *args, lineinfo=False, **kwargs) -> str:
-    with capture_ptx(directory, lineinfo=lineinfo) as out:
+PDL_WAIT, PROXY_FENCE = r"griddepcontrol\.wait", r"fence\.proxy\.async\.global"
+
+
+def _pdl_unfenced(ptx: str, pdl: dict[str, bool]) -> list:
+    """In each kernel launched with programmatic dependent launch (``pdl``: each kernel's
+    ``use_pdl``), the async-proxy accesses of global memory, TMA loads and bulk prefetches and
+    TMA stores (``global_async_access``), that a path from the kernel entry reaches without
+    ``griddepcontrol.wait`` followed by ``fence.proxy.async.global``: the earlier grids' writes
+    are visible only after the wait, griddepcontrol carries no proxy ordering (see
+    ``wait_for_earlier_grids``), and a TMA store may overwrite bytes an earlier grid wrote
+    generically. Each thread's own path counts; a fence in another warp (a scheduler) does not."""
+    unwaited = check_executes(ptx, PDL_WAIT, end=global_async_access)
+    return [
+        f for f in unwaited + check_executes(ptx, PROXY_FENCE, start=PDL_WAIT, end=global_async_access) if pdl[f.kernel]
+    ]
+
+
+@contextmanager
+def _pdl_launches() -> Iterator[dict[str, bool]]:
+    """Whether each kernel launched by the compiles inside the block is launched with
+    programmatic dependent launch, by its PTX entry name."""
+    original = vars(CutlassBaseDSL)["cuda_launch_func"]
+    pdl = {}
+
+    def record(stream, kernel, *args, use_pdl=False, **kwargs):
+        pdl[str(kernel).rpartition("@")[2]] = bool(use_pdl)  # @kernels::@<entry>
+        return original.__func__(stream, kernel, *args, use_pdl=use_pdl, **kwargs)
+
+    CutlassBaseDSL.cuda_launch_func = staticmethod(record)
+    try:
+        yield pdl
+    finally:
+        CutlassBaseDSL.cuda_launch_func = original
+
+
+def _compile_ptx(directory, build, *args, lineinfo=False, **kwargs) -> tuple[str, dict[str, bool]]:
+    """The PTX of a compile and its kernels' ``use_pdl`` (see ``_pdl_launches``)."""
+    with capture_ptx(directory, lineinfo=lineinfo) as out, _pdl_launches() as pdl:
         build.__wrapped__(*args, **kwargs)  # uncached: a cached kernel has no PTX
     (path,) = out.glob("*.ptx")
-    return read_ptx(path)
+    return read_ptx(path), pdl
 
 
 def _findings(tmp_path, build, *args, lineinfo=False, **kwargs) -> list:
-    """PTX checker findings of a compile. ``lineinfo``: compile with line information, which names
-    each finding's source."""
-    ptx = _ptx(tmp_path, build, *args, lineinfo=lineinfo, **kwargs)
-    findings = check_tcgen05_sync(ptx, teardown_barrier=TMEM_TEARDOWN_BARRIER_ID) + check_bulk_copies(ptx)
+    """PTX checker findings of a compile, ``_pdl_unfenced`` included. ``lineinfo``: compile with
+    line information, which names each finding's source."""
+    ptx, pdl = _compile_ptx(tmp_path, build, *args, lineinfo=lineinfo, **kwargs)
+    findings = check_tcgen05_sync(ptx, teardown_barrier=TMEM_TEARDOWN_BARRIER_ID)
+    findings += check_bulk_copies(ptx) + _pdl_unfenced(ptx, pdl)
     return findings + check_tmem_handoffs(ptx)
 
 
 def _check(tmp_path, build, *args, **kwargs):
     findings = _findings(tmp_path, build, *args, **kwargs)
     assert not findings, "\n".join(f.describe() for f in findings)
+
+
+def _guarded(ptx: str, condition: str) -> str:
+    """The PTX with every PDL wait and global proxy fence run only where ``condition`` (on
+    ``%rm``, set to ``%tid.x`` or ``%ctaid.x`` by a ``mov`` prefix) holds."""
+    for instruction in ("griddepcontrol.wait;", "fence.proxy.async.global;"):
+        block = f"{{ .reg .pred %pm; .reg .b32 %rm; {condition}; @%pm {instruction} }}"
+        ptx = ptx.replace(f"\t{instruction}\n", f"\t{block}\n")
+    return ptx
+
+
+@pytest.mark.parametrize("cls", ["KdaPrepPrefill", "GdnPrefillCompute", "KdaBpropSummary", "GdnRecompute"])
+def test_pdl_wait_fences_tma_loads(sm100_target, tmp_path, cls):
+    """In every thread, every TMA load follows a PDL wait and then the global proxy fence
+    (``wait_for_earlier_grids``): KdaPrepPrefill TMA-loads what KdaPrep stores generically
+    (``PdlWait``); GdnPrefillCompute and KdaBpropSummary wait in their load roles, GdnRecompute
+    at entry. Removing the fence or every wait, running the wait and the fence only in CTA 0, or
+    only in a warp that issues no TMA load, fails the check, also with the loads' qualifiers in
+    another order, and so does a bulk prefetch, tensor or not, between the wait and the fence."""
+    module, _, args, dtypes = next(case for case in KERNELS if case[1] == cls)
+    mod = importlib.import_module(f"{PACKAGE}.{module}")
+    op = getattr(mod, cls)(*args, **dtypes)
+    ptx, pdl = _compile_ptx(tmp_path, getattr(mod, COMPILE[module]), op)
+    assert all(pdl.values())
+    assert not _pdl_unfenced(ptx, pdl), "\n".join(f.describe() for f in _pdl_unfenced(ptx, pdl))
+    for instruction in ("fence.proxy.async.global;", "griddepcontrol.wait;"):
+        assert _pdl_unfenced(ptx.replace(instruction, ""), pdl)
+    # The loads spelled with their source space last, which ptxas also accepts.
+    respelled = ptx.replace(".global.tile.mbarrier::complete_tx::bytes", ".tile.mbarrier::complete_tx::bytes.global")
+    assert respelled != ptx and _pdl_unfenced(respelled.replace("fence.proxy.async.global;", ""), pdl)
+    assert _pdl_unfenced(_guarded(ptx, "mov.u32 %rm, %ctaid.x; setp.eq.u32 %pm, %rm, 0"), pdl)
+    for prefetch in ("prefetch.L2.global [%rp], 16", "prefetch.tensor.2d.L2.global.tile [%rp, {%rc, %rc}]"):
+        block = f"{{ .reg .b64 %rp; .reg .b32 %rc; cp.async.bulk.{prefetch}; }}\n\tfence.proxy.async.global;"
+        assert _pdl_unfenced(ptx.replace("fence.proxy.async.global;", block, 1), pdl), prefetch
+    # A warp that issues no TMA load, as a scheduler warp would.
+    idle = next(
+        w
+        for w in range(op.num_threads // 32)
+        if not check_executes(ptx, "(?!)", end=global_async_read, threads=[32 * w])
+    )
+    only_idle = f"mov.u32 %rm, %tid.x; shr.u32 %rm, %rm, 5; setp.eq.u32 %pm, %rm, {idle}"
+    assert _pdl_unfenced(_guarded(ptx, only_idle), pdl)
+
+
+def test_pdl_wait_fences_tma_stores(sm100_target, tmp_path):
+    """KdaRecompute TMA-stores its state checkpoints over bytes an earlier grid may have written
+    generically (``test/kda/test_wd_kda_recompute.py`` fills them first): the storing warp's own
+    wait and global proxy fence precede the stores (E4). Running the fence in every warp but that
+    one fails the check, though every TMA load is still fenced."""
+    module, _, args, dtypes = next(case for case in KERNELS if case[1] == "KdaRecompute")
+    mod = importlib.import_module(f"{PACKAGE}.{module}")
+    op = mod.KdaRecompute(*args, **dtypes)
+    ptx, pdl = _compile_ptx(tmp_path, getattr(mod, COMPILE[module]), op)
+    assert all(pdl.values())
+    assert not _pdl_unfenced(ptx, pdl), "\n".join(f.describe() for f in _pdl_unfenced(ptx, pdl))
+
+    def tma_store(text: str) -> bool:
+        return global_async_access(text) and not global_async_read(text)
+
+    (store_warp,) = (
+        w for w in range(op.num_threads // 32) if check_executes(ptx, "(?!)", end=tma_store, threads=[32 * w])
+    )
+    others = f"mov.u32 %rm, %tid.x; shr.u32 %rm, %rm, 5; setp.ne.u32 %pm, %rm, {store_warp}"
+    block = f"{{ .reg .pred %pm; .reg .b32 %rm; {others}; @%pm fence.proxy.async.global; }}"
+    unfenced = ptx.replace("\tfence.proxy.async.global;\n", f"\t{block}\n")
+    found = _pdl_unfenced(unfenced, pdl)
+    assert found and all(tma_store(f.text) for f in found), "\n".join(f.describe() for f in found)
 
 
 @pytest.mark.parametrize("solve_dtype", ["bf16", "tf32"])
@@ -972,7 +1082,8 @@ def test_bundle_ptx_is_fenced(requires_blackwell, tmp_path, case):
 
 
 def _tags(tmp_path) -> int:
-    """The arrives that ``unchecked("tmem-drain")`` tagged in the PTX ``_ptx`` captured in ``tmp_path``."""
+    """The arrives that ``unchecked("tmem-drain")`` tagged in the PTX ``_compile_ptx`` captured in
+    ``tmp_path``."""
     (path,) = tmp_path.glob("*.ptx")
     return read_ptx(path).count(f"mbarrier.arrive.shared.b64 {TMEM_DRAIN_TAG},")
 

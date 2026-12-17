@@ -190,6 +190,17 @@ def requires_blackwell() -> None:
 
 
 @pytest.fixture
+def sm100_target() -> Iterator[None]:
+    """Compile for sm_100a on any host, for a PTX check that runs nothing; only compiles that
+    pass the scoped target's architecture (``get_compile_target().gpu_arch``) follow it. A
+    module's GPU gate lets a test that takes this fixture through."""
+    from attn_gym.warpdrive.cache.target import CompileTarget, compile_target_scope
+
+    with compile_target_scope(CompileTarget("cuda", configured_arch="sm_100a")):
+        yield
+
+
+@pytest.fixture
 def native_paged_indexer_target(monkeypatch: pytest.MonkeyPatch) -> None:
     """Let paged scorer dispatch and compilation use the query device's native ISA."""
     monkeypatch.delenv("CUTE_DSL_ARCH", raising=False)

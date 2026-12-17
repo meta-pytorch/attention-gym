@@ -452,6 +452,7 @@ def derive_scope(chan, cluster) -> Scope:
             # own tcgen05.commit arrivals are pending. NVIDIA's CuTeDSL team describes this as
             # hardware behavior the PTX spec does not state; exit does not wait for arrivals
             # another CTA's commits send it, so cross-CTA UMMA releases below do tail.
+            # Assumption H2 in docs/warpdrive/guarantees.md#assumptions;
             # https://gist.github.com/drisspg/432df41753f97f7c419223a541d6d074
             tail=False,
             full_mask=local_mask("producer", chan.producers),
