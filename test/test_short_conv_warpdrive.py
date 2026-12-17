@@ -31,7 +31,6 @@ _COMPILE_FUNCTIONS = (
     "_compile_forward",
     "_compile_paged_forward",
     "_compile_decode",
-    "_compile_paged_state_update",
     "_compile_input_gradient",
     "_compile_weight_gradient",
     "_compile_initial_state_gradient",
@@ -173,6 +172,19 @@ def _run_inference_cases():
             results += [out[:, : int(offsets[-1])], state.clone()]
             dense = torch.randn(6, 3, channels, device="cuda", dtype=dtype)
             results += [paged_causal_conv1d(dense, weight, state, slots), state.clone()]
+            # Past the small-prefill capacity, the 16-bit default takes 8-token tiles: sequences
+            # shorter than W - 1, early outputs spilling into the next tile, a 4K-token sequence,
+            # and empty sequences at an aligned and a ragged active endpoint.
+            many_slots = torch.tensor([3, -1, 7, 1, 0, 9, 2, 5, 11], device="cuda", dtype=torch.int32)
+            many_mask = torch.arange(9, device="cuda") % 3 != 1
+            large = torch.randn(1, 4113, channels, device="cuda", dtype=dtype)
+            for tail in (3, 5):
+                offsets = _offsets([0, 2, 1, 7, 9, 4066, tail, 0, 0])
+                out = paged_causal_conv1d(
+                    large, weight, state, many_slots, activation="silu", cu_seqlens=offsets,
+                    has_initial_state=many_mask,
+                )  # fmt: skip
+                results += [out[:, : int(offsets[-1])], state.clone()]
     return results
 
 
@@ -180,7 +192,6 @@ _FORWARD_TYPES = {forward.CausalConv1dSiluForward}
 _INFERENCE_TYPES = {
     forward.CausalConv1dSiluDecode,
     forward.CausalConv1dPagedForward,
-    forward.CausalConv1dPagedStateUpdate,
 }
 _PORTABLE_BACKWARD_TYPES = {
     forward.CausalConv1dSiluForward,

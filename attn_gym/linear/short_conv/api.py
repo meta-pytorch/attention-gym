@@ -162,8 +162,9 @@ def paged_causal_conv1d(
         preserve it.
 
     In the CuTeDSL kernels, batch size, token capacity, and sequence count bind at launch and
-    reuse a compiled kernel. Packed/dense mode, optional-mask presence, channels, width, dtype,
-    activation, schedule, and address width remain specialized.
+    reuse a compiled kernel; the capacity only picks one of two 16-bit schedules, small or large.
+    Packed/dense mode, optional-mask presence, channels, width, dtype, activation, schedule, and
+    address width remain specialized.
 
     This operation is inference-only. Use :func:`causal_conv1d` for autograd.
     """

@@ -11,7 +11,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import cutlass
-from cuda.bindings import driver as cuda
 from cutlass import Float32, Int32, cute
 
 from attn_gym._backends.cute.ragged import load_ragged_token_count
@@ -25,8 +24,8 @@ from attn_gym.linear.short_conv._common import (
     _fake_matrix,
     advance_sequence_bounds,
     history_dot,
+    last_sequence_starting_at,
     resumes_history,
-    sequence_span,
     tile_sequence_bounds,
     unrolled_dot,
 )
@@ -40,6 +39,34 @@ from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache
 # before loading weights or allocating tile-local registers. Active CTAs also clamp
 # their input window and stores to L. The inactive output suffix is intentionally
 # undefined and is masked by the KDA wrapper before another operation consumes it.
+
+# NOTE [Fused paged history advance]
+# Paged prefill reads each sequence's old history and overwrites the same slot in one launch, so
+# exactly one CTA per channel block, the sequence's owner, touches each slot. A non-empty
+# sequence belongs to the time tile holding its first token. That tile computes the sequence's
+# first W - 1 outputs, the only ones that read the old history, even where they spill past it
+# (the next tile skips them), then writes the new history: the sequence's last W - 1 inputs,
+# shifted behind the old history for a sequence shorter than W - 1. Empty sequences hold no
+# token: CUDA Graph replays pad their requests with them, often hundreds at the active endpoint,
+# too many for one CTA to walk. The packed time axis therefore begins with
+# ceil(N / EMPTY_SEQUENCES_PER_ITEM) extra items, each advancing the empty sequences among a fixed
+# range of sequence indices, and tiles skip empty sequences. Placing these items before the
+# tiles rather than after them measured 0.82-0.89x the time on large GB300 prefills (CuTeDSL
+# 4.8.1 with its bundled CUDA 13.4.59 ptxas). The gain is ptxas code generation (the tile index
+# math leaves the uniform datapath), not the order itself, so re-measure on toolchain updates.
+# Each thread reads and writes only its own channels, so program order puts the reads before
+# the writes without a barrier.
+
+# Per-thread register cap of the large paged-prefill default; see
+# CausalConv1dPagedForward.launch_options.
+PAGED_PREFILL_REGISTERS = 96
+
+# The 16-bit paged-prefill default for capacities too large for narrow tiles; the register cap
+# applies to it alone.
+PAGED_PREFILL_LARGE_CONFIG = ShortConvConfig(64, 4, 8)
+
+# Sequence indices covered by one empty-sequence item; see NOTE [Fused paged history advance].
+EMPTY_SEQUENCES_PER_ITEM = 8
 
 
 @dataclass(frozen=True)
@@ -151,48 +178,64 @@ class CausalConv1dSiluForward(ShortConvKernel):
                     else:
                         sequence_start = Int32(0)
 
-                    if cutlass.const_expr(initial_state is not None):
-                        value = unrolled_dot(inputs, weights, time_offset, self.width)
-                        if time - (self.width - 1) < sequence_start:
-                            value = history_dot(
-                                inputs,
-                                weights,
-                                initial_groups,
-                                sequence,
-                                Int32(time),
-                                sequence_start,
-                                time_offset,
-                                channel_group,
-                                self.channels_per_thread,
-                                self.width,
-                                state_indices,
-                                has_initial_state,
-                            )
-                    elif cutlass.const_expr(cu_seqlens is None):
-                        value = unrolled_dot(inputs, weights, time_offset, self.width)
-                    else:
-                        last_tap = self.width - 1
-                        value = (
-                            inputs[(None, time_offset + last_tap)].load().to(Float32) * weights[(None, last_tap)].load()
-                        )
-                        if time - last_tap >= sequence_start:
+                    # A paged sequence's first W - 1 outputs read its old history, so only the tile
+                    # holding its first token computes them; see NOTE [Fused paged history advance].
+                    owned = True
+                    if cutlass.const_expr(state_indices is not None and time_offset < self.width - 2):
+                        owned = sequence_start >= time_start or time - (self.width - 1) >= sequence_start
+                    if owned:
+                        if cutlass.const_expr(initial_state is not None):
+                            value = unrolled_dot(inputs, weights, time_offset, self.width)
+                            if time - (self.width - 1) < sequence_start:
+                                value = history_dot(
+                                    inputs,
+                                    weights,
+                                    initial_groups,
+                                    sequence,
+                                    Int32(time),
+                                    sequence_start,
+                                    time_offset,
+                                    channel_group,
+                                    self.channels_per_thread,
+                                    self.width,
+                                    state_indices,
+                                    has_initial_state,
+                                )
+                        elif cutlass.const_expr(cu_seqlens is None):
                             value = unrolled_dot(inputs, weights, time_offset, self.width)
                         else:
-                            for step in cutlass.range_constexpr(self.width - 1):
-                                tap = self.width - 2 - step
-                                if time + tap - last_tap >= sequence_start:
-                                    value = (
-                                        value
-                                        + inputs[(None, time_offset + tap)].load().to(Float32)
-                                        * weights[(None, tap)].load()
-                                    )
-                    value = self.activation.forward(value).to(self.dtype.cute_type)
-                    if cutlass.const_expr(state_indices is not None):  # noqa: SIM102
-                        if state_indices[sequence] <= 0:
-                            padding = cute.make_rmem_tensor((self.channels_per_thread,), self.dtype.cute_type)
-                            padding.fill(self.dtype.cute_type(0.0))
-                            value = padding.load()
-                    self.row_group(output_groups, batch, time, tokens, channel_group).store(value)
+                            last_tap = self.width - 1
+                            value = (
+                                inputs[(None, time_offset + last_tap)].load().to(Float32)
+                                * weights[(None, last_tap)].load()
+                            )
+                            if time - last_tap >= sequence_start:
+                                value = unrolled_dot(inputs, weights, time_offset, self.width)
+                            else:
+                                for step in cutlass.range_constexpr(self.width - 1):
+                                    tap = self.width - 2 - step
+                                    if time + tap - last_tap >= sequence_start:
+                                        value = cute.math.fma(
+                                            inputs[(None, time_offset + tap)].load().to(Float32),
+                                            weights[(None, tap)].load(),
+                                            value,
+                                        )
+                        value = self.activation.forward(value).to(self.dtype.cute_type)
+                        if cutlass.const_expr(state_indices is not None):  # noqa: SIM102
+                            if state_indices[sequence] <= 0:
+                                value = self.zero_group()
+                        self.row_group(output_groups, batch, time, tokens, channel_group).store(value)
+            if cutlass.const_expr(state_indices is not None):
+                self.advance_owned_histories(
+                    params,
+                    batch,
+                    Int32(time_start),
+                    tile_sequence,
+                    tile_sequence_start,
+                    tile_sequence_end,
+                    active_endpoint,
+                    channel_group,
+                )
 
     @cute.jit
     def run_item(self, params: ForwardParams, thread_idx: Int32, item):
@@ -230,7 +273,8 @@ class CausalConv1dSiluForward(ShortConvKernel):
 
 
 class CausalConv1dPagedForward(CausalConv1dSiluForward):
-    """Launch forward with direct paged-history addressing.
+    """Launch forward with direct paged-history addressing, advancing each selected history in
+    place (NOTE [Fused paged history advance]).
 
     ``use_has_initial_state`` takes the fresh-slot mask ``has_initial_state``.
     """
@@ -264,6 +308,181 @@ class CausalConv1dPagedForward(CausalConv1dSiluForward):
         )
         self.use_has_initial_state = use_has_initial_state
 
+    def launch_options(self) -> dict:
+        """Launch options holding the large-prefill default at the unfused register count.
+
+        Measured on GB300 with CuTeDSL 4.8.1 and its bundled CUDA 13.4.59 ptxas: for the 16-bit,
+        width-4 ``PAGED_PREFILL_LARGE_CONFIG``, ptxas left to itself takes 108 registers, which
+        leaves 9 CTAs per SM (1.12x slower on a 16 x 8192-token prefill). Bounded to 96
+        registers, the separate forward's count and the most that keeps 10 CTAs per SM, it spills
+        16 bytes (11 local accesses) and is still the faster build. Re-check the cap when the
+        toolchain or this kernel changes. Other schedules keep ptxas's choice: they are
+        unmeasured, or serve prefills too small to fill the GPU.
+        """
+        config = ShortConvConfig(self.threads, self.channels_per_thread, self.times_per_block)
+        if not (
+            self.width == 4
+            and config == PAGED_PREFILL_LARGE_CONFIG
+            and self.dtype.cute_type.width == 16
+            and self.input_alignment == 8
+            and not self.use_int64_offsets
+            and self.activation.name in ("silu", None)
+        ):
+            return {}
+        return self.register_cap(PAGED_PREFILL_REGISTERS)
+
+    @cute.jit
+    def run_item(self, params: ForwardParams, thread_idx: Int32, item):
+        """Run one capacity tile, or advance one range of empty packed sequences (NOTE [Fused
+        paged history advance])."""
+        if cutlass.const_expr(params.cu_seqlens is None):
+            CausalConv1dSiluForward.run_item(self, params, thread_idx, item)
+        else:
+            time_block, channel_block, batch = item
+            empty_blocks = cute.ceil_div(cute.size(params.state_indices), EMPTY_SEQUENCES_PER_ITEM)
+            if time_block >= empty_blocks:
+                CausalConv1dSiluForward.run_item(
+                    self, params, thread_idx, (time_block - empty_blocks, channel_block, batch)
+                )
+            else:
+                channel_group = channel_block * self.threads + thread_idx
+                if channel_group * self.channels_per_thread < self.channels:
+                    self.advance_empty_histories(params, time_block, channel_group)
+
+    @cute.jit
+    def advance_owned_histories(
+        self,
+        params: ForwardParams,
+        batch: Int32,
+        time_start: Int32,
+        tile_sequence: Int32,
+        tile_sequence_start: Int32,
+        tile_sequence_end: Int32,
+        active_endpoint: Int32,
+        channel_group: Int32,
+    ):
+        """Advance every non-empty sequence starting in this tile; see NOTE [Fused paged history
+        advance].
+
+        The tile's sequence bounds come from its entry lookup, so a tile that holds no sequence
+        start loads nothing more. Empty sequences between two owned ones are skipped by one
+        search, not walked.
+        """
+        cu_seqlens = params.cu_seqlens
+        if cutlass.const_expr(cu_seqlens is None):
+            if time_start == 0:
+                self.advance_history(params, batch, batch, Int32(0), params.tokens, time_start, channel_group)
+        else:
+            # The tile's first sequence starts at its first token, or in an earlier tile. Each
+            # iteration starts with cu_seqlens[sequence] == start.
+            sequence = tile_sequence + 1
+            start = tile_sequence_end
+            if tile_sequence_start == time_start:
+                sequence = tile_sequence
+                start = time_start
+            # Subtraction avoids overflowing the last physical tile's upper edge.
+            while start - time_start < self.times_per_block and start < active_endpoint:
+                end = Int32(cu_seqlens[sequence + 1])
+                if end == start:
+                    sequence = last_sequence_starting_at(cu_seqlens, sequence, start)
+                    end = Int32(cu_seqlens[sequence + 1])
+                self.advance_history(params, batch, sequence, start, end, time_start, channel_group)
+                sequence = sequence + 1
+                start = end
+
+    @cute.jit
+    def advance_history(
+        self,
+        params: ForwardParams,
+        batch: Int32,
+        sequence: Int32,
+        sequence_start: Int32,
+        sequence_end: Int32,
+        time_start: Int32,
+        channel_group: Int32,
+    ):
+        """Compute a sequence's early outputs past the tile at ``time_start``, which holds its first
+        token and read its old history, then overwrite its slot with the new history."""
+        x, state, state_indices = params.x, params.initial_state, params.state_indices
+        slot = state_indices[sequence]
+        output_groups = cute.zipped_divide(params.output, (1, self.channels_per_thread))
+        for offset in cutlass.range_constexpr(1, self.width - 1):
+            # Both differences avoid overflowing past the sequence end or the tile.
+            if offset < sequence_end - sequence_start and sequence_start - time_start + offset >= self.times_per_block:
+                time = sequence_start + offset
+                # Reloaded here so the tile loop's weights die with it.
+                weights = self.load_weights(params.weight, channel_group * self.channels_per_thread)
+                window = cute.make_rmem_tensor((self.channels_per_thread, self.width), self.dtype.cute_type)
+                window.fill(self.dtype.cute_type(0.0))
+                for tap in cutlass.range_constexpr(self.width):
+                    input_time = time + tap - (self.width - 1)
+                    if input_time >= sequence_start:
+                        window[(None, tap)].store(self.input_group(x, batch, input_time, channel_group).load())
+                value = history_dot(
+                    window,
+                    weights,
+                    state,
+                    sequence,
+                    time,
+                    sequence_start,
+                    0,
+                    channel_group,
+                    self.channels_per_thread,
+                    self.width,
+                    state_indices,
+                    params.has_initial_state,
+                )
+                value = self.activation.forward(value).to(self.dtype.cute_type)
+                if slot <= 0:
+                    value = self.zero_group()
+                self.row_group(output_groups, batch, time, params.tokens, channel_group).store(value)
+        self.write_history(params, batch, sequence, sequence_start, sequence_end, slot, channel_group)
+
+    @cute.jit
+    def advance_empty_histories(self, params: ForwardParams, empty_block: Int32, channel_group: Int32):
+        """Advance the empty sequences among the ``empty_block``-th range of sequence indices. The
+        range's offsets load together, before any slot is written."""
+        cu_seqlens = params.cu_seqlens
+        sequences = Int32(cute.size(cu_seqlens)) - 1
+        first = empty_block * EMPTY_SEQUENCES_PER_ITEM
+        offsets = cute.make_rmem_tensor((EMPTY_SEQUENCES_PER_ITEM + 1,), Int32)
+        for index in cutlass.range_constexpr(EMPTY_SEQUENCES_PER_ITEM + 1):
+            if first + index <= sequences:
+                offsets[index] = cu_seqlens[first + index]
+        for index in cutlass.range_constexpr(EMPTY_SEQUENCES_PER_ITEM):
+            sequence = first + index
+            if sequence < sequences and offsets[index] == offsets[index + 1]:
+                start = offsets[index]
+                slot = params.state_indices[sequence]
+                self.write_history(params, Int32(0), sequence, start, start, slot, channel_group)
+
+    @cute.jit
+    def write_history(
+        self,
+        params: ForwardParams,
+        batch: Int32,
+        sequence: Int32,
+        sequence_start: Int32,
+        sequence_end: Int32,
+        slot: Int32,
+        channel_group: Int32,
+    ):
+        """Overwrite a live slot with the sequence's last W - 1 inputs behind its old history."""
+        if slot > 0:
+            state_groups = cute.zipped_divide(params.initial_state, (1, 1, self.channels_per_thread))
+            # Read every new row before writing any: a short sequence shifts old rows down.
+            rows = cute.make_rmem_tensor((self.channels_per_thread, self.width - 1), self.dtype.cute_type)
+            rows.fill(self.dtype.cute_type(0.0))
+            for row in cutlass.range_constexpr(self.width - 1):
+                input_time = sequence_end - (self.width - 1) + row
+                if input_time >= sequence_start:
+                    rows[(None, row)].store(self.input_group(params.x, batch, input_time, channel_group).load())
+                elif resumes_history(params.has_initial_state, sequence):
+                    source = (slot, row + sequence_end - sequence_start, channel_group)
+                    rows[(None, row)].store(state_groups[((0, 0, None), source)].load())
+            for row in cutlass.range_constexpr(self.width - 1):
+                state_groups[((0, 0, None), (slot, row, channel_group))].store(rows[(None, row)].load())
+
     @cute.jit
     def __call__(
         self,
@@ -280,6 +499,9 @@ class CausalConv1dPagedForward(CausalConv1dSiluForward):
         """Launch the mutable-history forward specialization."""
         params = ForwardParams(x, weight, output, cu_seqlens, state, state_indices, has_initial_state, tokens)
         time_blocks = cute.ceil_div(tokens, self.times_per_block)
+        if cutlass.const_expr(cu_seqlens is not None):
+            # See NOTE [Fused paged history advance].
+            time_blocks += cute.ceil_div(cute.size(state_indices), EMPTY_SEQUENCES_PER_ITEM)
         space = self.time_space(time_blocks, cute.size(state_indices), cu_seqlens)
         self.launch(params, space, stream)
 
@@ -335,9 +557,7 @@ class CausalConv1dSiluDecode(ShortConvKernel):
         ptxas gives the BF16 ones more registers, which costs resident CTAs per SM, and all fit
         32 without spilling. Wider groups (8 x 16-bit, 4 x FP32), scalar loads and width 5 spill
         at 32, and the other measured decodes compile to the same code under the bound, so they
-        keep ptxas's choice. With a bound above one CTA, CuTeDSL also derives a shared-memory
-        carveout (0, all L1), which is slower where the bound leaves the code unchanged, so the
-        driver default is kept.
+        keep ptxas's choice.
         """
         if not (
             self.use_has_initial_state
@@ -349,10 +569,7 @@ class CausalConv1dSiluDecode(ShortConvKernel):
             and self.activation.name in ("silu", None)
         ):
             return {}
-        return {
-            "min_blocks_per_mp": 2048 // self.threads,
-            "preferred_smem_carveout": int(cuda.CUshared_carveout.CU_SHAREDMEM_CARVEOUT_DEFAULT),
-        }
+        return self.register_cap(32)
 
     @cute.jit
     def run_item(self, params: DecodeParams, thread_idx: Int32, item):
@@ -387,16 +604,12 @@ class CausalConv1dSiluDecode(ShortConvKernel):
                 taps[(None, self.width - 1)].store(x_groups[((0, None), (sequence, channel_group))].load())
 
                 output_groups[((0, None), (sequence, channel_group))].store(
-                    self.activation.forward(unrolled_dot(taps, weights, 0, self.width, explicit_fma=True)).to(
-                        self.dtype.cute_type
-                    )
+                    self.activation.forward(unrolled_dot(taps, weights, 0, self.width)).to(self.dtype.cute_type)
                 )
                 for row in cutlass.range_constexpr(self.width - 1):
                     state_groups[((0, 0, None), (slot, row, channel_group))].store(taps[(None, row + 1)].load())
             else:
-                padding = cute.make_rmem_tensor((self.channels_per_thread,), self.dtype.cute_type)
-                padding.fill(self.dtype.cute_type(0.0))
-                output_groups[((0, None), (sequence, channel_group))].store(padding.load())
+                output_groups[((0, None), (sequence, channel_group))].store(self.zero_group())
 
     @cute.jit
     def __call__(
@@ -412,87 +625,6 @@ class CausalConv1dSiluDecode(ShortConvKernel):
         """Launch the configured decode specialization."""
         params = DecodeParams(x, weight, output, state, state_indices, has_initial_state)
         self.launch(params, (self.channel_blocks, 1, cute.size(x, mode=[0])), stream)
-
-
-@dataclass(frozen=True)
-class PagedStateParams:
-    x: cute.Tensor
-    state: cute.Tensor
-    state_indices: cute.Tensor
-    has_initial_state: cute.Tensor | None
-    cu_seqlens: cute.Tensor | None
-    tokens: Int32
-
-
-class CausalConv1dPagedStateUpdate(ShortConvKernel):
-    """Write each sequence's final causal history directly into its selected slot."""
-
-    kernel_kind = "paged_state"
-    time_tiled = False
-
-    def __init__(
-        self,
-        channels: int,
-        width: int,
-        config: ShortConvConfig,
-        dtype: CuteDType,
-        input_alignment: int,
-        packed: bool,
-        use_has_initial_state: bool,
-        grid: str,
-        use_int64_offsets: bool = False,
-    ):
-        super().__init__(channels, width, config, dtype, input_alignment, use_int64_offsets, grid)
-        self.packed = packed
-        self.use_has_initial_state = use_has_initial_state
-
-    def get_name(self) -> str:
-        """Name the artifact without the runtime-bound sequence axis."""
-        return f"{super().get_name()}_{self.work.schedule.grid}"
-
-    @cute.jit
-    def run_item(self, params: PagedStateParams, thread_idx: Int32, item):
-        """Advance one selected history slot without a compact staging tensor."""
-        x, state, state_indices = params.x, params.state, params.state_indices
-        has_initial_state, cu_seqlens = params.has_initial_state, params.cu_seqlens
-        tokens = params.tokens
-        channel_block, _, sequence = item
-        channel_group = channel_block * self.threads + thread_idx
-        channel = channel_group * self.channels_per_thread
-
-        if channel < self.channels:
-            slot = state_indices[sequence]
-            if slot > 0:
-                batch, sequence_start, sequence_end = sequence_span(cu_seqlens, sequence, tokens)
-                sequence_length = sequence_end - sequence_start
-                state_groups = cute.zipped_divide(state, (1, 1, self.channels_per_thread))
-
-                for row in cutlass.range_constexpr(self.width - 1):
-                    values = cute.make_rmem_tensor((self.channels_per_thread,), self.dtype.cute_type)
-                    values.fill(self.dtype.cute_type(0.0))
-                    input_time = sequence_end - (self.width - 1) + row
-                    if input_time >= sequence_start:
-                        values.store(self.input_group(x, batch, input_time, channel_group).load())
-                    # For short sequences the source row is ``row + sequence_length``,
-                    # so ascending stores cannot overwrite a value before it is read.
-                    elif resumes_history(has_initial_state, sequence):
-                        values.store(state_groups[((0, 0, None), (slot, row + sequence_length, channel_group))].load())
-                    state_groups[((0, 0, None), (slot, row, channel_group))].store(values.load())
-
-    @cute.jit
-    def __call__(
-        self,
-        x: cute.Tensor,
-        state: cute.Tensor,
-        state_indices: cute.Tensor,
-        has_initial_state: cute.Tensor | None,
-        cu_seqlens: cute.Tensor | None,
-        tokens: Int32,
-        stream,
-    ):
-        """Launch one state-update task per sequence and channel group."""
-        params = PagedStateParams(x, state, state_indices, has_initial_state, cu_seqlens, tokens)
-        self.launch(params, (self.channel_blocks, 1, cute.size(state_indices)), stream)
 
 
 @jit_cache
@@ -548,20 +680,6 @@ def _compile_paged_forward(op: CausalConv1dPagedForward):
         _fake_decode_state(op.dtype, op.width, op.channels),
         _fake_indices(True),
         _fake_has_initial_state(op.use_has_initial_state),
-        Int32(0),
-    )
-
-
-@jit_cache
-def _compile_paged_state_update(op: CausalConv1dPagedStateUpdate):
-    """Compile paged state updates with runtime token and sequence counts and input strides."""
-    return compile_tvm_ffi(
-        op,
-        _fake_input(op.dtype, op.channels, op.input_alignment, op.use_int64_offsets),
-        _fake_decode_state(op.dtype, op.width, op.channels),
-        _fake_indices(True),
-        _fake_has_initial_state(op.use_has_initial_state),
-        _fake_indices(op.packed),
         Int32(0),
     )
 

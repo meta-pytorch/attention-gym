@@ -11,6 +11,7 @@ from __future__ import annotations
 from typing import ClassVar
 
 import cutlass
+from cuda.bindings import driver as cuda
 from cutlass import Float32, Int32, Int64, cute
 
 from attn_gym._backends.cute.device import upper_bound
@@ -18,7 +19,7 @@ from attn_gym._backends.cute.utils import CuteDType
 from attn_gym.linear.short_conv.types import ShortConvConfig
 from attn_gym.utils import cdiv
 from attn_gym.warpdrive.cache import make_fake_strided_tensor
-from attn_gym.warpdrive.kernel import WARP_SIZE, Local, RoleConfig, WarpSpecialized, role
+from attn_gym.warpdrive.kernel import REGS_PER_SM, WARP_SIZE, Local, RoleConfig, WarpSpecialized, role
 from attn_gym.warpdrive.scheduling import BoundWork, OneShot, WorkStream
 
 
@@ -75,28 +76,41 @@ def advance_sequence_bounds(
 
 
 @cute.jit
+def last_sequence_starting_at(cu_seqlens: cute.Tensor, sequence: Int32, start: Int32):
+    """Return the last sequence at or after ``sequence`` that starts at ``start``.
+
+    Given ``cu_seqlens[sequence] == start`` before the active endpoint, this is the non-empty
+    sequence starting there, past any empty ones. The binary search takes fixed power-of-two
+    steps: ``upper_bound``'s loop, in its place, made ptxas spill the large paged-prefill tile
+    under its register cap.
+    """
+    sequences = Int32(cute.size(cu_seqlens)) - 1
+    for bit in cutlass.range_constexpr(30, -1, -1):
+        # Subtraction avoids overflowing past the last sequence.
+        if (1 << bit) < sequences - sequence:  # noqa: SIM102
+            if Int32(cu_seqlens[sequence + (1 << bit)]) <= start:
+                sequence = sequence + (1 << bit)
+    return sequence
+
+
+@cute.jit
 def unrolled_dot(
     inputs: cute.Tensor,
     weights: cute.Tensor,
     input_offset: cutlass.Constexpr,
     width: cutlass.Constexpr,
-    explicit_fma: cutlass.Constexpr = False,
 ):
-    """Build a descending compile-time convolution dot product."""
+    """Build a descending compile-time convolution dot product.
+
+    Explicit FMAs keep the accumulation independent of masking and of the compiler's
+    contraction choices, which otherwise change with the surrounding code (a product shared
+    with another expression is not fused): forward, paged prefill and decode round alike.
+    """
     last_tap = width - 1
     value = inputs[(None, input_offset + last_tap)].load().to(Float32) * weights[(None, last_tap)].load()
     for step in cutlass.range_constexpr(width - 1):
         tap = width - 2 - step
-        if cutlass.const_expr(explicit_fma):
-            # Keep decode's accumulation order independent of masking and compiler
-            # contraction decisions (scalar multiplies plus packed adds need not fuse).
-            value = cute.math.fma(
-                inputs[(None, input_offset + tap)].load().to(Float32),
-                weights[(None, tap)].load(),
-                value,
-            )
-        else:
-            value = value + inputs[(None, input_offset + tap)].load().to(Float32) * weights[(None, tap)].load()
+        value = cute.math.fma(inputs[(None, input_offset + tap)].load().to(Float32), weights[(None, tap)].load(), value)
     return value
 
 
@@ -181,9 +195,11 @@ def history_dot(
     """Evaluate an early convolution dot product from staged input and history.
 
     ``state`` is compact channel-grouped history, or a paged pool when ``state_indices``
-    is given.
+    is given. It accumulates like ``unrolled_dot``, so the paged forward, which also evaluates
+    outputs past its tile (NOTE [Fused paged history advance]), matches the compact-state
+    forward bit for bit.
     """
-    products = cute.make_rmem_tensor((channels_per_thread, width), Float32)
+    taps = cute.make_rmem_tensor((channels_per_thread, width), Float32)
     for tap in cutlass.range_constexpr(width):
         input_time = output_time + tap - (width - 1)
         input_value = cute.make_rmem_tensor((channels_per_thread,), Float32)
@@ -205,12 +221,8 @@ def history_dot(
                     width,
                 )
             )
-        products[(None, tap)].store(input_value.load() * weights[(None, tap)].load())
-    return products.load().reduce(
-        cute.ReductionOp.ADD,
-        Float32(0.0),
-        reduction_profile=(None, 1),
-    )
+        taps[(None, tap)].store(input_value.load())
+    return unrolled_dot(taps, weights, 0, width)
 
 
 class ShortConvKernel(WarpSpecialized):
@@ -275,6 +287,18 @@ class ShortConvKernel(WarpSpecialized):
         """Extra ``launch`` options beyond grid and block."""
         return {}
 
+    def register_cap(self, registers: int) -> dict:
+        """Launch options bounding each thread to ``registers`` through resident CTAs per SM.
+
+        With a bound above one CTA, CuTeDSL also derives a shared-memory carveout (0, all L1),
+        which measured slower where the bound leaves the code unchanged, so the driver default
+        is kept.
+        """
+        return {
+            "min_blocks_per_mp": REGS_PER_SM // (registers * self.threads),
+            "preferred_smem_carveout": int(cuda.CUshared_carveout.CU_SHAREDMEM_CARVEOUT_DEFAULT),
+        }
+
     @cute.jit
     def launch(self, params, space, stream):
         """Launch one CTA per item of ``space``."""
@@ -315,6 +339,13 @@ class ShortConvKernel(WarpSpecialized):
                 weights[channel_offset, tap] = Float32(weight[channel + channel_offset, tap])
         return weights
 
+    @cute.jit
+    def zero_group(self):
+        """A zero channel group, the output of a sequence without a live slot."""
+        zeros = cute.make_rmem_tensor((self.channels_per_thread,), self.dtype.cute_type)
+        zeros.fill(self.dtype.cute_type(0.0))
+        return zeros.load()
+
     @property
     def channel_blocks(self) -> int:
         """Number of CTAs needed to cover the channels, with one channel group per thread."""
@@ -354,7 +385,7 @@ class ShortConvKernel(WarpSpecialized):
 # compiling.
 
 # NOTE [Sequence launch grids]
-# The kernels without a time axis (decode, paged state update, initial-state gradient) run one
+# The kernels without a time axis (decode, initial-state gradient) run one
 # CTA per (channel block, row, sequence) item of a warpdrive ``OneShot`` stream and read it with
 # ``single_item()``. Rows are the ``W - 1`` history positions of the initial-state
 # gradient and a single row elsewhere. The sequence is the stream's ``l``. The launcher picks
