@@ -407,6 +407,9 @@ See [raw code and opt-outs](guarantees.md#opt-outs) for accepted kinds and scope
 `unchecked("liveness")` leaves the protocol unverified; the other checks stay active.
 `unchecked("bounds")` keeps an index or view offset that is outside its tensor on purpose out
 of a [checked build](#checked-builds)'s checks.
+`unchecked("raw-buffer")` records why a role may take a channel's buffer through `self.buffer()`
+without binding the channel, and takes the call off the
+[unbound buffer](guarantees.md#unbound-buffers) list.
 A [span](channels.md#spans), a [carried token](channels.md#try-tokens) or raw barriers may
 express the protocol without suppressing a check.
 

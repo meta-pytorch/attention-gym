@@ -48,13 +48,17 @@ class KernelChecks:
     ``fences`` maps each explicit fence to its status, keyed by ``(channel, "commit_fence"``
     or ``"release_fence")``. Both are empty before compilation or with ``alias_check="off"``.
     ``liveness`` is ``"error"`` or ``"possible deadlock"`` with a finding, None before
-    compilation or with ``liveness_check="off"``.
+    compilation or with ``liveness_check="off"``. ``unbound_buffers`` names the buffers role bodies
+    take through ``self.buffer()`` without binding every channel that binds them or a buffer that
+    may overlap them: inspection findings, never raised; empty before compilation or with
+    ``alias_check="off"``.
     """
 
     channels: dict[str, ChannelChecks]
     aliases: dict[tuple[str, str], AliasStatus]
     fences: dict[tuple[str, str], FenceStatus]
     liveness: str | None = None
+    unbound_buffers: tuple[str, ...] = ()
 
 
 def kernel_checks(kernel) -> KernelChecks:
@@ -73,9 +77,10 @@ def kernel_checks(kernel) -> KernelChecks:
     fence_rep = results.fences
     fences = {} if fence_rep is None else {(r.channel, r.key): r.status for r in fence_rep.results}
     live = results.liveness
-    if live is None:
-        return KernelChecks(channels, aliases, fences)
-    return KernelChecks(channels, aliases, fences, live.verdict)
+    unbound = () if rep is None else tuple(dict.fromkeys(u.buffer for u in rep.unbound))
+    return KernelChecks(
+        channels, aliases, fences, liveness=None if live is None else live.verdict, unbound_buffers=unbound
+    )
 
 
 def describe_kernel(kernel) -> str:
@@ -565,15 +570,25 @@ def _fences(kernel) -> str:
 
 def _opt_outs(kernel) -> str:
     opt_outs = kernel._ws_results.opt_outs
-    checks = [o for o in opt_outs if isinstance(o, OptOut)]
-    # One line per skip site: a call traced several times (an unrolled loop, a shared helper)
-    # registers a skip each time.
+    # One line per site: a block or call traced several times (an unrolled loop, a helper shared
+    # by roles) registers an opt-out each time, and is stale only if none of them suppressed.
+    sites: dict = {}
     skips: dict = {}
     for o in opt_outs:
-        if isinstance(o, FenceSkip):
+        if isinstance(o, OptOut):
+            sites.setdefault((o.check, o.reason, o.site), []).append(o)
+        elif isinstance(o, FenceSkip):
             key = (o.skips, o.reason, o.site, o.op, o.role)
             merged = skips.setdefault(key, FenceSkip(*key))
             merged.suppressed += o.suppressed
+    checks = [
+        OptOut(
+            *key,
+            role=", ".join(dict.fromkeys(o.role for o in group if o.role)) or None,
+            suppressed=[s for o in group for s in o.suppressed],
+        )
+        for key, group in sites.items()
+    ]
     sections = []
     if checks:
         sections.append("\n".join(["Unchecked opt-outs", *(f"  {o.describe()}" for o in checks)]))

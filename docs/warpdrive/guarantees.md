@@ -216,8 +216,22 @@ What the layer supplies, checks and leaves to you:
     leaves the pair `unverified` unless the role annotates an access through the same handle;
     an annotation through another epoch's handle or elsewhere in the role does not cover
     it. A raw TMEM view (`tmem.cols`, `tmem.ptr`) has no handle, so any annotation of the
-    region by its role covers it. A signal hands a `tcgen05.ld` to a later writer only after `tmem_load`, or after a
-    later `tcgen05.st` by each loading warp and then `tmem_store` (a same-warp `ld -> st` is
+    region by its role covers it. `self.buffer()` tensors belong to no channel. <a id="unbound-buffers"></a>A role body
+    (or a helper it calls) that takes a buffer through `self.buffer()` without binding every
+    channel that binds it or a buffer that may overlap it (an `overlaps=` alias bound elsewhere
+    counts whether or not the buffer itself is bound, and so does an extent that cannot rule an
+    overlap out) is listed in
+    `describe()` as an `unbound buffer`, an inspection finding that never warns or raises
+    (`"off"` skips it): the channels it does not bind neither wait for nor count the role, so a
+    refill can overwrite a stage the role still reads unless something the model does not see
+    orders them, and a lookup (`cute.size(self.buffer("X"))`) need not access the buffer at
+    all. Binding one of two channels is not enough, as for `X ~ X` pairs. Bind the role, or
+    record the ordering with `unchecked("raw-buffer", reason=...)`, which takes the call off
+    the list; a raw role cannot bind. A raw role, which may drive a channel's `external` side,
+    is not listed for that channel; a managed role is. Tensors taken in the prologue, where no
+    role is known, and views passed to roles through the context are invisible to this check.
+    A signal hands a `tcgen05.ld` to a later writer only after `tmem_load`, or after a later
+    `tcgen05.st` by each loading warp and then `tmem_store` (a same-warp `ld -> st` is
     pipelined); otherwise the pair is `unverified`, since a manual `tcgen05.wait::ld` is
     invisible. A thread's SMEM or TMEM access published by an `Umma` signal is `unverified`,
     never a hazard: the elected `tcgen05.commit` publishes it only after each lane fences (or
@@ -252,12 +266,15 @@ What the layer supplies, checks and leaves to you:
     `skip_fence=...` and `skip_teardown_drain(...)` drop redundant `tcgen05` thread-sync work
     ([thread-sync](#thread-sync)); they need a reason and change no check.
 
-    `unchecked(check, reason=...)` accepts `"tma"`, `"fence"`, `"liveness"`, `"bounds"` and
-    `"copy-drain"`. The first four respectively exclude copies through barrier pointers obtained inside the
+    `unchecked(check, reason=...)` accepts `"tma"`, `"fence"`, `"liveness"`, `"bounds"`,
+    `"copy-drain"` and `"raw-buffer"`. The first four respectively exclude copies through barrier pointers obtained inside the
     block, annotated accesses from the fence check, channel/barrier ops from liveness (making
     the kernel unverified), or the indices and view offsets inside the block from a checked
     build's checks. `"copy-drain"` waives the PTX copy-completion diagnostic for one SMEM-to-TMEM
-    copy whose handoff was verified separately. `describe()` records the reason and site.
+    copy whose handoff was verified separately. `"raw-buffer"` takes `self.buffer()` calls
+    inside the block off the [unbound buffer](#unbound-buffers) list; `describe()` marks a
+    block that waives no call in any role `(stale opt-out?)`. `describe()` records the reason
+    and site.
     Other checks stay active. Leave an access unannotated to exclude it from alias analysis;
     use a span, carried token or raw protocol where the managed form does not fit. None of
     these adds ordering. Trace bookkeeping is process-global: compile in isolated processes,

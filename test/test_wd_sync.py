@@ -778,6 +778,7 @@ def test_kernel_ptx_and_reports(requires_blackwell, tmp_path, case):
         _check(tmp_path, getattr(mod, COMPILE[module]), op)
     unaudited = _unaudited(module, op)
     assert not unaudited, "\n".join(unaudited)
+    assert op.checks().unbound_buffers == (), op.describe()
     flagged = [r.describe() for r in op._ws_results.alias.results if r.status != "no hazard found"]
     assert not flagged, "\n".join(flagged)
 

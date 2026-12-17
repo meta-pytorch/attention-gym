@@ -42,10 +42,13 @@ Layouts bind later because they often depend on the entry point's tiled MMA.
 - Allocation follows declaration order, after barriers, TMEM bookkeeping and any
   scheduler buffers. You can continue allocating through the returned `smem` allocator.
 - `self.buffer(name)` returns the whole tensor after `begin_roles()`. These tensors bypass
-  handle stage selection and acquire no channel ownership.
+  handle stage selection and acquire no channel ownership, and their accesses are not
+  related to the channels that bind the buffer. A role body's call that does not bind all of
+  those channels, and those of every buffer that may overlap it, is listed as an
+  [unbound buffer](guarantees.md#unbound-buffers).
 - `stage_axis` defaults to the last layout mode. For a bound buffer, that mode's extent must
-  be static and equal the channel's stage count. A rank-1 layout is all stage mode: an
-  unbound buffer may use one, but a bound buffer needs a per-stage mode, e.g. `(1, n)`.
+  be static and equal the channel's stage count. A rank-1 layout is all stage mode: a buffer
+  no channel binds may use one, but a bound buffer needs a per-stage mode, e.g. `(1, n)`.
 - `buffer=` takes one buffer or a nonempty dictionary of named buffers from this kernel's
   plan.
 
