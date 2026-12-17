@@ -559,6 +559,8 @@ class KdaPrepPrefill(WarpSpecialized):
                             a1 = Float32(cutlass.select_(active, a1, Float32(0.0)))
                         words.append(fp32_to_fp16(a0, a1, dtype=self.io_dtype))
                     stmatrix(params.s_o + oh.index * (B_T * D_V * 2) + 2 * ov, words, trans=True)
+                    # Complete the loads before the commit; o_acc's release then waits for nothing.
+                    cute.arch.fence_view_async_tmem_load()
                     oh.commit()
                     oa.release(skip_fence="before", reason=BEFORE_FENCE_COVERED)
                 sched, tile = next_tile(sched)
@@ -596,6 +598,9 @@ class KdaPrepPrefill(WarpSpecialized):
         # Completed waits on the KS accumulator and the right-half state updates.
         n_ks = Int32(0)
         n_upd = Int32(0)
+        # State reads at each item's end. Checkpoints route through paged state, which stores the
+        # final state, so no configuration builds checkpoints alone; keying on them is defensive.
+        reads_end_state = self.store_final_state or params.checkpoints is not None
         while work.valid:
             unit, _, _ = work.item
             total = params.work_count[0]
@@ -653,8 +658,8 @@ class KdaPrepPrefill(WarpSpecialized):
                         spin_wait(tstate + SACC_R + (n_upd & 3), (n_upd >> 2) & 1, fence=False)
                     n_upd += 1
                     with self.trace_region("odone.wait"):  # the last O GEMM read the Y operand
-                        # Paged calls store final state, so checkpoint reads also retain this fence.
-                        spin_wait(tstate + ODONE, (n_upd - 1) & 1, fence=self.store_final_state)
+                        # The item-end state reads (final state, checkpoint) follow this wait.
+                        spin_wait(tstate + ODONE, (n_upd - 1) & 1, fence=reads_end_state)
                     store_checkpoint(checkpoint, write_end * B_T, cols["state"], lane < 16, 0, self.d_k)
                 if cutlass.const_expr(self.store_final_state):
                     self.final_state(
@@ -669,6 +674,11 @@ class KdaPrepPrefill(WarpSpecialized):
                         active,
                         clear_empty,
                     )
+                if cutlass.const_expr(reads_end_state):
+                    # The next item's KV GEMMs rewrite the state after the ticket release: complete
+                    # the final-state and checkpoint loads (here, outside the guarded stores, which a
+                    # wait would split).
+                    cute.arch.fence_view_async_tmem_load()
                 sched, tile = next_tile(sched)
             work.advance()
         return raw, sched, work

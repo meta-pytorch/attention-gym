@@ -480,6 +480,8 @@ class FlashAttentionForward(WarpSpecialized):
         else:
             cute.copy(t.thr_ld, t.tStS, rS)
             row_max, acc_scale = sm.update_row_max(rS.load(), is_first)
+        # Complete the S_j loads before the stats commit and the MUFU turn signal other roles.
+        cute.arch.fence_view_async_tmem_load()
         with stats.produce(stage) as st:
             st.data[t.tidx, 0] = Float32(1.0) if is_first else acc_scale
         sm.scale_subtract_rowmax(rS, row_max)
@@ -539,6 +541,9 @@ class FlashAttentionForward(WarpSpecialized):
                 # Final S_j commit: O_j holds the last PV. The epi handle is sO's stage j.
                 with s.consume(j), epi.produce(j) as eo:
                     self.store_o_smem(params.mma_pv, thr_pv, tO[j], tidx, inv_sum, eo.view(write=True))
+                    # The s release lets the next item's first PV overwrite O_j, and its
+                    # tmem_store fence completes no load: wait for the O_j loads here.
+                    cute.arch.fence_view_async_tmem_load()
                 # FA4 work_q_block: Q tile j of the item, this CTA's 128 rows of it.
                 row = ((m_blk * Q_STAGE + j) * self.cluster.size + rank) * M_BLOCK + tidx
                 if row < params.seqlen_q:

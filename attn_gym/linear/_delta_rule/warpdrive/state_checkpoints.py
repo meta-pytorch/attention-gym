@@ -55,6 +55,9 @@ def store_checkpoint(
     """Read only columns this role owns, after its update wait and before it decays them again.
 
     The destination is independent of the running cache's dtype, alignment and slot stride.
+    The TMEM loads stay outstanding: inside the chunk loop the same thread's state-operand
+    ``tcgen05.st`` and its ``wait::st`` complete them (PTX ISA 9.7.18.6.2) before the operand-ready
+    signal; at an item's end the caller waits (``tcgen05.wait::ld``) before its next signal.
     """
     if cutlass.const_expr(checkpoint is not None):
         position, dst = checkpoint

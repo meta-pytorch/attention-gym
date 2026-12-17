@@ -50,3 +50,9 @@ def test_importing_attn_gym_loads_neither_the_layer_nor_cutlass():
     )
     loaded = subprocess.run([sys.executable, "-c", probe], check=True, capture_output=True, text=True).stdout
     assert loaded.strip() == "[]"
+
+
+def test_ptx_checks_import_without_cutlass():
+    """The PTX checks read text, so they import without CuTeDSL, an optional extra."""
+    probe = "import sys\nsys.modules['cutlass'] = None\nimport attn_gym.warpdrive.ptx_check"
+    subprocess.run([sys.executable, "-c", probe], check=True)

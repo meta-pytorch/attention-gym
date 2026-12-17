@@ -74,7 +74,9 @@ def gemm(a, b, out, ab_stages=4):
   including those kept by `get_or_build`. Switching targets refreshes only the calling
   instance's memo for this function.
 - A memo hit restores no trace record: the instance already holds the record its first call
-  restored or traced, so `describe()` and the reports are unaffected.
+  restored or traced, so `describe()` and the reports are unaffected. A call whose other
+  arguments also keep trace records (the second kernel of a bundle) skips the memo, so each of
+  them gets its record.
 
 Compile functions take only the kernel: every compile-time choice, operand dtypes included, is
 a constructor argument. Keep the objects a kernel's settings hold (cluster, schedules, maps,
@@ -199,8 +201,10 @@ in with two methods:
 
 Normal memory and disk hits restore these records for `describe()` and `checks()`. Restoring
 a record reports alias, fence and liveness findings, but does not repeat warnings about
-[unverified TMA copies](tracing.md#tma-checks). The advanced `by_static_key` and `by_args`
-lookup paths below do not restore records on their fast-path hits.
+[unverified TMA copies](tracing.md#tma-checks). A kernel that already reported its own findings
+reports nothing on a hit: when a direct `cute.compile` traced it, a hit on a `compile_tvm_ffi`
+build replaces its reports with the build's silently, even when they differ. The advanced
+`by_static_key` and `by_args` lookup paths below do not restore records on their fast-path hits.
 
 ### Force a new trace
 

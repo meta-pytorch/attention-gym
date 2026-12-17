@@ -401,6 +401,41 @@ def compile_traced_ring(op):
     )
 
 
+def _compile_ring_directly(op):
+    return cute.compile(
+        op,
+        make_fake_compact_tensor(Int32, (cute.sym_int(),), assumed_align=4),
+        make_fake_compact_tensor(cutlass.Int64, (cute.sym_int(),)),
+        make_fake_compact_tensor(Int32, (cute.sym_int(),)),
+        cuda.CUstream(0),
+    )
+
+
+@jit_cache(persistent=False)
+def compile_ring_directly(op):
+    return _compile_ring_directly(op)
+
+
+RING_RANGES = {"prod", "cons", "store", "ring.acquire", "ring.wait"}
+
+
+def test_direct_compile_keeps_its_range_names(requires_blackwell):
+    """A direct ``cute.compile`` finishes the trace, so ``trace_session`` takes the kernel (the
+    session is not entered: nothing is allocated or launched). A ``jit_cache`` function around
+    that compile keeps the range names cold and for a fresh instance's memory hit."""
+    op = RingRoles().with_settings(trace_backend="globaltimer")
+    _compile_ring_directly(op)
+    assert set(op._ws_results.trace_tags) == RING_RANGES
+    trace_session(op, CTAS)
+    compile_ring_directly.cache_clear()
+    for _ in ("cold", "memory"):
+        op = RingRoles().with_settings(trace_backend="globaltimer")
+        compile_ring_directly(op)
+        assert set(op._ws_results.trace_tags) == RING_RANGES
+        trace_session(op, CTAS)
+    assert compile_ring_directly.cache_info().hits == 1
+
+
 def _run_traced(op, num_ctas, **kwargs):
     fn = compile_traced_ring(op)
     workspace, _ = op.work.launch_args("cuda")

@@ -1184,6 +1184,11 @@ class KdaPrefill(WarpSpecialized):
                         active,
                         clear_empty,
                     )
+                if cutlass.const_expr(self.store_final_state or params.checkpoints is not None):
+                    # The next item's KV GEMMs rewrite the state after the ticket release: complete
+                    # the final-state and checkpoint loads (here, outside the guarded stores, which a
+                    # wait would split).
+                    cute.arch.fence_view_async_tmem_load()
                 next_work_item, tile = next_tile(next_work_item)
             work.advance()
         return (
@@ -1509,12 +1514,13 @@ class KdaPrefill(WarpSpecialized):
         _l, _lb, _c, ov_lo, ov_hi, _pc, _pcx, _vd, _rv = geo
         oa = output_accum.wait()
         o_lo, o_hi = self.load_o(geo, oa.index)
-        # Paged calls store final state, so checkpoint reads also retain this fence.
-        skip = None if self.store_final_state else "after"
+        # The item-end state reads (final state, checkpoint) follow this wait.
+        skip = None if self.store_final_state or params.checkpoints is not None else "after"
         with output_tiles.produce(skip_fence=skip, reason=AFTER_FENCE_COVERED) as oh:
             self.stage_o(params, oh, o_lo, o_hi, ov_lo, ov_hi, active)
-        # No TMEM store follows these loads before release, unlike in stage_state_chunk: wait.
-        cute.arch.fence_view_async_tmem_load()
+            # No TMEM store follows these loads before the signals, unlike in stage_state_chunk:
+            # wait before the commit, which comes before the release.
+            cute.arch.fence_view_async_tmem_load()
         oa.release(skip_fence="before", reason=BEFORE_FENCE_COVERED)
         return output_accum, output_tiles
 

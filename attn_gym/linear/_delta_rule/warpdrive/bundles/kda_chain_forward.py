@@ -411,7 +411,8 @@ def build_chain_forward(
     precision, fastmath and the checkpoint pool's dtype select the build. Slot, head and sequence
     counts and the piece rule (``span_budget``, NOTE [Length-aware pieces] in ``piece_chain``) are runtime
     values. With validated ``checkpoints``, the piece that reaches an active route's selected prefix publishes it."""
-    # The prefill fences its final TMEM state loads only when it stores the final state.
+    # The paged chain, the only caller with checkpoints, always stores the final state; checkpoints
+    # alone are compiled and checked (test_wd_sync) but never run.
     if checkpoints is not None and final_state is None:
         raise ValueError("chain checkpoints require a final state")
     pool = None if checkpoints is None else checkpoints.state_pool

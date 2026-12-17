@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import os
 import sys
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from types import FrameType
@@ -12,7 +13,7 @@ from types import FrameType
 import cutlass
 from cutlass._mlir import ir
 
-from attn_gym.warpdrive._copy_drain import mark_copy_drain_site
+from attn_gym.warpdrive._ptx_marks import mark_copy_drain_site, respell_tmem_drain_arrives
 
 _PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__))
 _CONTEXTLIB = os.path.abspath(contextlib.__file__)  # frames of @contextmanager wrappers
@@ -34,9 +35,13 @@ class ProtocolError(Exception):
 #             which reports the kernel unverified instead of checking them
 #   bounds    tensor indices inside the block are not checked in a checked=True build
 #   copy-drain  one native S-to-T copy is identified in line-info PTX for the teardown check
+#   tmem-drain  the native thread mbarrier arrives inside the block are respelled with a tag in
+#             the PTX (ptx_check.check_tmem_handoffs skips them as handing no TMEM to a tcgen05
+#             side); it raises for one it cannot respell
 # Use a span across a counted loop. ``signal=False`` omits the signal, not the handle close.
 # Leave alias accesses unannotated, carry a Token, or use raw barriers.
-CHECKS = ("tma", "fence", "liveness", "bounds", "copy-drain")
+CHECKS = ("tma", "fence", "liveness", "bounds", "copy-drain", "tmem-drain")
+_PTX_SITES = ("copy-drain", "tmem-drain")  # waivers that mark the instructions inside, which cannot nest
 
 
 @dataclass
@@ -124,21 +129,27 @@ def unchecked(check: str, *, reason: str):
         raise ValueError(f"unknown check {check!r}; one of {CHECKS}")
     if not isinstance(reason, str) or not reason.strip():
         raise ValueError("unchecked(...) needs a non-empty reason")
-    if check == "copy-drain" and active_opt_out(check) is not None:
-        raise ProtocolError("unchecked('copy-drain') sites cannot be nested")
+    if check in _PTX_SITES and active_opt_out(check) is not None:
+        raise ProtocolError(f"unchecked({check!r}) sites cannot be nested")
     opt = OptOut(check, reason, user_site())
     _SEEN.append(opt)
     _ACTIVE.append(opt)
     try:
+        if check not in _PTX_SITES:
+            yield opt
+            return
         if check == "copy-drain":
             line = len(_SEEN)
             with mark_copy_drain_site(opt.site, line):
                 yield opt
-            if trace := current_trace():
-                opt.role = trace.role_name
             opt.suppressed.append(f"tcgen05.cp (PTX audit site {line})")
         else:
-            yield opt
+            with respell_tmem_drain_arrives(opt.site) as arrives:
+                yield opt
+            if arrives:  # none: describe() reports a stale opt-out
+                opt.suppressed.append(f"{len(arrives)} mbarrier arrive(s)")
+        if trace := current_trace():
+            opt.role = trace.role_name
     finally:
         _ACTIVE.remove(opt)
 
@@ -182,22 +193,43 @@ def take_opt_outs() -> list[OptOut | FenceSkip]:
 
 
 _compiles = 0  # compile_scope() blocks in progress
+_EPILOGUE: Callable[[list[OptOut | FenceSkip]], None] | None = None  # takes the open epilogue's opt-outs
 
 
 @contextmanager
 def compile_scope():
-    """The opt-outs entered inside belong to the kernel compiled there, including those of its
-    launch function, which runs before its roles are traced. An enclosing compile's are set
-    aside, the blocks it is inside of too: they are about its code, not this kernel's."""
-    global _SEEN, _ACTIVE, _compiles
-    outer, active = _SEEN, _ACTIVE
-    _SEEN, _ACTIVE = [], []
+    """The opt-outs entered inside belong to the kernels compiled there. Those traced before a
+    kernel's ``begin_roles()`` belong to it, unless an earlier kernel of the compile ran its roles:
+    they are then in that kernel's epilogue (``begin_epilogue``). An enclosing compile's are set
+    aside, the blocks it is inside of too: they are about its code, not these kernels'. A compile
+    that fails closes no epilogue, so the kernel whose epilogue was open publishes no trace record."""
+    global _SEEN, _ACTIVE, _EPILOGUE, _compiles
+    outer = _SEEN, _ACTIVE, _EPILOGUE
+    _SEEN, _ACTIVE, _EPILOGUE = [], [], None
     _compiles += 1
     try:
         yield
+        end_epilogue()
     finally:
         _compiles -= 1
-        _SEEN, _ACTIVE = outer, active
+        _SEEN, _ACTIVE, _EPILOGUE = outer
+
+
+def begin_epilogue(finish: Callable[[list[OptOut | FenceSkip]], None]) -> None:
+    """Inside a compile_scope(), the opt-outs entered from here on belong to the kernel whose roles
+    just finished: its code after ``run_roles()`` is traced up to the next kernel's
+    ``begin_roles()`` (in a compile of several kernels) or the end of the compile, which end the
+    epilogue (``end_epilogue``) and pass them to ``finish``."""
+    global _EPILOGUE
+    _EPILOGUE = finish
+
+
+def end_epilogue() -> None:
+    """Pass the opt-outs entered since ``begin_epilogue`` to its ``finish``."""
+    global _EPILOGUE
+    if _EPILOGUE is not None:
+        _EPILOGUE(take_opt_outs())
+    _EPILOGUE = None
 
 
 def compiling() -> bool:
@@ -235,6 +267,13 @@ def _frame_site(frame) -> str:
 def user_site() -> str:
     """``file:line`` of the innermost caller outside this package."""
     return _frame_site(_user_frame())
+
+
+def user_location() -> ir.Location | None:
+    """The innermost caller outside this package as an MLIR location (None if there is none):
+    line information, and the PTX checks reading it, then name the user's call, not the layer."""
+    frame = _user_frame()
+    return None if frame is None else ir.Location.file(frame.f_code.co_filename, frame.f_lineno, 0)
 
 
 def current_block():

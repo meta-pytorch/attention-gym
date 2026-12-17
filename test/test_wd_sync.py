@@ -5,7 +5,11 @@ d_v split, the gate dtype, the prefill variant) without either cache and runs
 ``ptx_check.check_tcgen05_sync`` on every path of its PTX: a tcgen05 operation after a wait
 needs ``tcgen05.fence::after_thread_sync``, a signal after a tcgen05 operation needs
 ``::before_thread_sync`` (PTX ISA 9.7.18.6.3), and every path reaching the TMEM teardown
-rendezvous completes its loads and stores. The layer emits the fences on managed
+rendezvous completes its loads and stores. ``check_tmem_handoffs`` also requires every thread
+mbarrier arrive to follow the completion of the thread's TMEM loads and stores; only
+kda_bprop_summary's dscale releases and kda_bprop's dstate release waive it (``unchecked("tmem-drain")``,
+pinned by ``TMEM_DRAIN_WAIVERS``).
+The layer emits the fences on managed
 synchronization and the drain at teardown; the kernels' raw signals emit their own fences.
 Calls that skip a fence another one already provides (``skip_fence=``, a raw helper's
 ``fence=False``) are proven only here, per configuration. The configurations are those the public ops and drivers
@@ -18,6 +22,8 @@ classes; paged prefills and chain checkpoints need their bundles to exercise the
 from __future__ import annotations
 
 import importlib
+import inspect
+import re
 import warnings
 
 import pytest
@@ -26,13 +32,18 @@ pytest.importorskip("cutlass.cute")
 
 import cutlass
 
+from attn_gym.linear._delta_rule.warpdrive.kda_bprop import DSTATE_RELEASE_HANDS_NO_STATE_IN
+from attn_gym.linear._delta_rule.warpdrive.kda_bprop_summary import DSCALE_HANDS_NO_TMEM
 from attn_gym.linear._delta_rule.warpdrive.kda_common import OperandDtypes
 from attn_gym.warpdrive.fences import FENCE_KINDS
 from attn_gym.warpdrive.named import TMEM_TEARDOWN_BARRIER_ID
+from attn_gym.warpdrive.protocol import OptOut
 from attn_gym.warpdrive.ptx_check import (
+    TMEM_DRAIN_TAG,
     capture_ptx,
     check_bulk_copies,
     check_tcgen05_sync,
+    check_tmem_handoffs,
     read_ptx,
 )
 
@@ -703,6 +714,14 @@ FENCE_UNVERIFIED = {
 }
 
 
+# The unchecked("tmem-drain") waivers a module may hold, as (role, reason); each must tag
+# exactly one arrive.
+TMEM_DRAIN_WAIVERS = {
+    "kda_bprop": {("cg2", DSTATE_RELEASE_HANDS_NO_STATE_IN)},
+    "kda_bprop_summary": {("cg1", DSCALE_HANDS_NO_TMEM)},
+}
+
+
 def _kernel_id(case) -> str:
     module, cls, args, kwargs = case
     precision = kwargs.get("precision") or [kwargs[k] for k in ("solve_dtype",) if k in kwargs]
@@ -729,13 +748,23 @@ def _unaudited(module: str, op) -> list[str]:
     return out
 
 
-def _check(tmp_path, build, *args, **kwargs):
-    with capture_ptx(tmp_path) as out:
+def _ptx(directory, build, *args, lineinfo=False, **kwargs) -> str:
+    with capture_ptx(directory, lineinfo=lineinfo) as out:
         build.__wrapped__(*args, **kwargs)  # uncached: a cached kernel has no PTX
     (path,) = out.glob("*.ptx")
-    ptx = read_ptx(path)
-    findings = check_tcgen05_sync(ptx, teardown_barrier=TMEM_TEARDOWN_BARRIER_ID)
-    findings += check_bulk_copies(ptx)
+    return read_ptx(path)
+
+
+def _findings(tmp_path, build, *args, lineinfo=False, **kwargs) -> list:
+    """PTX checker findings of a compile. ``lineinfo``: compile with line information, which names
+    each finding's source."""
+    ptx = _ptx(tmp_path, build, *args, lineinfo=lineinfo, **kwargs)
+    findings = check_tcgen05_sync(ptx, teardown_barrier=TMEM_TEARDOWN_BARRIER_ID) + check_bulk_copies(ptx)
+    return findings + check_tmem_handoffs(ptx)
+
+
+def _check(tmp_path, build, *args, **kwargs):
+    findings = _findings(tmp_path, build, *args, **kwargs)
     assert not findings, "\n".join(f.describe() for f in findings)
 
 
@@ -775,6 +804,9 @@ def test_kernel_ptx_and_reports(requires_blackwell, tmp_path, case):
         _check(tmp_path, getattr(mod, COMPILE[module]), op)
     unaudited = _unaudited(module, op)
     assert not unaudited, "\n".join(unaudited)
+    drains = [o for o in op._ws_results.opt_outs if isinstance(o, OptOut) and o.check == "tmem-drain"]
+    assert {(o.role, o.reason) for o in drains} == TMEM_DRAIN_WAIVERS.get(module, set()), op.describe()
+    assert [o.suppressed for o in drains] == [["1 mbarrier arrive(s)"]] * len(drains), op.describe()
     flagged = [r.describe() for r in op._ws_results.alias.results if r.status != "no hazard found"]
     assert not flagged, "\n".join(flagged)
 
@@ -821,16 +853,77 @@ def test_kda_bprop_summary_tf32_state_term_handoffs(requires_blackwell):
             assert actual == expected, (producer, epoch, mode)
 
 
+@pytest.mark.parametrize("seeded", [False, True], ids=["unseeded", "seeded"])
+def test_kda_bprop_summary_trip_completes_the_dstate_stores(requires_blackwell, tmp_path, seeded):
+    """CG1's dscale releases follow its D/D16 stores under unchecked("tmem-drain"), each waiver
+    covering that one arrive: the handoff to the MMA warp is the trip release after the block.
+    Without trip's tmem_store fence the check reports that release after each waived block (the
+    seed's when seeded, the rescale's)."""
+    from attn_gym.linear._delta_rule.warpdrive import kda_bprop_summary
+    from attn_gym.linear._delta_rule.warpdrive.kda_bprop_summary import (
+        KdaBpropSummary,
+        compile_kda_bprop_summary,
+    )
+
+    op = KdaBpropSummary("bf16", 128, 128, seeded)
+    op.trip.release_fence = ("tmem_load",)  # in place, on the built channel
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        found = _findings(tmp_path, compile_kda_bprop_summary, op, lineinfo=True)
+    assert found and {f.rule for f in found} == {"tmem-drain"}, [f.describe() for f in found]
+    assert all(f.source.startswith("kda_bprop_summary.py:") for f in found), [f.describe() for f in found]
+    waivers = re.findall(r"unchecked tmem-drain @ kda_bprop_summary\.py:(\d+): .* -> (.*)", op.describe())
+    assert [arrives for _, arrives in waivers] == ["1 mbarrier arrive(s)"] * (1 + seeded), waivers
+    source = inspect.getsource(kda_bprop_summary).splitlines()
+    # The first trip release after each waiver's block (source lines count from 1).
+    releases = {
+        next(n for n in range(int(site), len(source)) if source[n].strip() == "th.release()") + 1 for site, _ in waivers
+    }
+    reported = {int(f.source.rpartition(":")[2]) for f in found}
+    assert releases <= reported, (releases, reported)
+
+
+@pytest.mark.parametrize(
+    "args",
+    [("bf16", "fp32", 128, 128, True, True, True, 152), ("bf16", "bf16", 64, 64, False, True, False, 152)],
+    ids=["dk128", "dk64-split"],
+)
+def test_kda_bprop_state_in_release_completes_the_state_loads(requires_blackwell, tmp_path, args):
+    """cg2's dstate release follows its state_in loads under unchecked("tmem-drain"), covering
+    that one arrive: the next write of those columns waits for the state_in release after it.
+    Without state_in's tmem_load fence the check reports that release."""
+    from attn_gym.linear._delta_rule.warpdrive import kda_bprop
+    from attn_gym.linear._delta_rule.warpdrive.kda_bprop import KdaBprop, compile_kda_bprop
+
+    op = KdaBprop(*args, beta_dtype="fp32")
+    op.state_in.release_fence = ()  # in place, on the built channel
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        found = _findings(tmp_path, compile_kda_bprop, op, lineinfo=True)
+    assert found and {f.rule for f in found} == {"tmem-drain"}, [f.describe() for f in found]
+    waivers = re.findall(r"unchecked tmem-drain @ kda_bprop\.py:(\d+): .* -> (.*)", op.describe())
+    assert [arrives for _, arrives in waivers] == ["1 mbarrier arrive(s)"], waivers
+    source = inspect.getsource(kda_bprop).splitlines()
+    ((site, _),) = waivers
+    release = next(n for n in range(int(site), len(source)) if source[n].strip().startswith("sih.release(")) + 1
+    assert release in {int(f.source.rpartition(":")[2]) for f in found}, [f.describe() for f in found]
+
+
 def test_dropped_audited_fence_fails(requires_blackwell, tmp_path):
     """Dropping the wait::ld must identify cg2's Q/K loads before cg0's next write, even
-    though the release is already unverified for unrelated TMEM traffic."""
+    though the release is already unverified for unrelated TMEM traffic; the TMEM handoff
+    check also reports that release."""
     from attn_gym.linear._delta_rule.warpdrive.kda_bprop import KdaBprop, compile_kda_bprop
 
     op = KdaBprop("bf16", "fp32", 128, 128, True, True, True, 152, beta_dtype="fp32", alias_check="strict")
     op.qk_raw.release_fence = ()  # in place, on the built channel: the audit must catch it
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        _check(tmp_path, compile_kda_bprop, op)
+        found = _findings(tmp_path, compile_kda_bprop, op, lineinfo=True)
+    assert found and {f.rule for f in found} == {"tmem-drain"}, [f.describe() for f in found]
+    lines, first = inspect.getsourcelines(KdaBprop.cg2_chunk)
+    release = first + next(n for n, text in enumerate(lines) if text.strip() == "qh.release()")
+    assert f"kda_bprop.py:{release}" in {f.source for f in found}, [f.describe() for f in found]
     unaudited = _unaudited("kda_bprop", op)
     (failure,) = unaudited
     assert "qk_raw release_fence none" in failure
@@ -878,12 +971,22 @@ def test_bundle_ptx_is_fenced(requires_blackwell, tmp_path, case):
     _check(tmp_path, mod._compile_warmup_forward, *args, **(kwargs[0] if kwargs else {}))
 
 
+def _tags(tmp_path) -> int:
+    """The arrives that ``unchecked("tmem-drain")`` tagged in the PTX ``_ptx`` captured in ``tmp_path``."""
+    (path,) = tmp_path.glob("*.ptx")
+    return read_ptx(path).count(f"mbarrier.arrive.shared.b64 {TMEM_DRAIN_TAG},")
+
+
 @pytest.mark.parametrize("saved_entries,exit_cotangent", [(False, False), (True, False), (True, True)])
-def test_chain_backward_bundle_reports(requires_blackwell, saved_entries, exit_cotangent):
-    """Saved entries remove V from the summary stage; without an exit cotangent it skips the last piece."""
+def test_chain_backward_bundle_reports(requires_blackwell, tmp_path, saved_entries, exit_cotangent):
+    """Saved entries remove V from the summary stage; without an exit cotangent it skips the last
+    piece. The bundle's KdaBprop and KdaBpropSummary hold the waived releases, which the PTX checks
+    read from their tags."""
     from attn_gym.linear._delta_rule.warpdrive.bundles.kda_chain_backward import _compile_chain_backward
 
-    _compile_chain_backward.__wrapped__(
+    _check(
+        tmp_path,
+        _compile_chain_backward,
         BF16,
         FP32,
         FP32,
@@ -900,6 +1003,18 @@ def test_chain_backward_bundle_reports(requires_blackwell, saved_entries, exit_c
         precision=OperandDtypes("tf32", "bf16" if saved_entries else "tf32"),
         saved_x_rank=5 if saved_entries else None,
     )
+    assert _tags(tmp_path) > 0
+
+
+@pytest.mark.parametrize("has_state", [False, True], ids=["stateless", "state"])
+def test_warmup_backward_bundle_ptx_is_fenced(requires_blackwell, tmp_path, has_state):
+    """The uncut backward bundle also runs KdaBprop and KdaBpropSummary."""
+    from attn_gym.linear._delta_rule.warpdrive.bundles.kda_warmup_backward import _compile_warmup_backward
+
+    state = FP32 if has_state else None
+    args = (None, 152, BF16, FP32, FP32, state, I32, 128, 128, has_state, has_state, False, TF32["precision"])
+    _check(tmp_path, _compile_warmup_backward, *args)
+    assert _tags(tmp_path) > 0
 
 
 @pytest.mark.parametrize("restore", [False, True], ids=["trace", "restore"])
@@ -920,9 +1035,15 @@ def test_dropped_tma_audit_fails(restore, audited_tma_channels, monkeypatch, req
             compile_gdn_tinv.__wrapped__(op)
 
 
-@pytest.mark.parametrize("checkpoint_dtype", [None, FP32, BF16])
-def test_chain_checkpoint_ptx_is_fenced(requires_blackwell, tmp_path, checkpoint_dtype):
+@pytest.mark.parametrize(
+    "final_state_dtype, checkpoint_dtype",
+    [(FP32, None), (FP32, FP32), (FP32, BF16), (None, FP32)],
+    ids=["final", "final-fp32-checkpoints", "final-bf16-checkpoints", "checkpoints-only"],
+)
+def test_chain_checkpoint_ptx_is_fenced(requires_blackwell, tmp_path, final_state_dtype, checkpoint_dtype):
+    """The item-end checkpoint loads are fenced and completed with or without a final state."""
     from attn_gym.linear._delta_rule.warpdrive.bundles.kda_chain_forward import _compile_chain_forward
 
-    args = (BF16, FP32, FP32, I32, FP32, FP32, FP32, 128, 128, 16, 152, False, OperandDtypes("tf32", "bf16"))
+    precision = OperandDtypes("tf32", "bf16")
+    args = (BF16, FP32, FP32, I32, FP32, final_state_dtype, FP32, 128, 128, 16, 152, False, precision)
     _check(tmp_path, _compile_chain_forward, *args, checkpoint_dtype=checkpoint_dtype)

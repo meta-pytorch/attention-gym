@@ -73,6 +73,7 @@ from cutlass._mlir.dialects import nvvm as _nvvm
 from cutlass._mlir.dialects import scf
 from cutlass.cutlass_dsl import if_generate
 
+from attn_gym.warpdrive._ptx_marks import locate_arrives
 from attn_gym.warpdrive.cluster import (
     ALL,
     MULTICAST_MODES,
@@ -90,6 +91,7 @@ from attn_gym.warpdrive.protocol import (
     current_block,
     fence_skip,
     parent_block,
+    user_location,
     user_site,
 )
 from attn_gym.warpdrive.storage import SmemBuffer, StageView, project, stage_extent
@@ -1531,13 +1533,14 @@ class _End:
             before_sync(self._trace, skip)
             self._named_arrive(chan.full_barriers if producer else chan.empty_barriers, index)
             return
-        self._arrive(
-            mech,
-            self._full(index) if producer else self._empty(index),
-            fence,
-            chan.scope.full_mask if producer else chan.scope.empty_mask,
-            skip,
-        )
+        with locate_arrives(user_location()):  # a finding names the role's call
+            self._arrive(
+                mech,
+                self._full(index) if producer else self._empty(index),
+                fence,
+                chan.scope.full_mask if producer else chan.scope.empty_mask,
+                skip,
+            )
 
     def _arrive(self, mech, bar, fence, mask, skip=None):
         """Signal ``bar`` in each CTA of ``self.targets``; ``mask``: the ``tcgen05.commit``
@@ -1843,7 +1846,8 @@ class ProducerEnd(_End):
         skip = fence_skip(skip_fence, reason, f"{self._chan.name}.acquire")
         index, phase, label = self._take(slot, token, "acquire", skip)
         if isinstance(self._chan.producer, Tma):  # never a named channel (Threads only)
-            self._arm(self._full(index), skip)
+            with locate_arrives(user_location()):
+                self._arm(self._full(index), skip)
         return Handle(self, index, phase, label, True, skip=skip)
 
     produce = acquire  # ``with end.produce(...) as h:`` reads better for nested scopes
@@ -2203,7 +2207,8 @@ class _TurnScope:
         if exc_type is None and e._ts.enabled:
             nxt = (e._seat + 1) % len(e._ts.parties)
             before_sync(e._trace, self._skip)
-            cute.arch.mbarrier_arrive(e._bars + nxt)
+            with locate_arrives(user_location()):
+                cute.arch.mbarrier_arrive(e._bars + nxt)
             e._phase = e._phase ^ 1
             e._trace.record(e._ts.name, "pass", nxt)
         return False

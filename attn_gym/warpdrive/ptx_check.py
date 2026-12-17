@@ -1,4 +1,4 @@
-"""Static checks of a kernel's PTX: tcgen05 thread-sync fences, the teardown drain, bulk copies.
+"""Static checks of a kernel's PTX: tcgen05 thread-sync fences, the TMEM drains, bulk copies.
 
 Besides the standard memory-consistency mechanisms, PTX orders an asynchronous tcgen05
 operation (``mma``, ``cp``, ``shift``, ``ld``, ``st``) of one thread against another thread's
@@ -13,11 +13,19 @@ intraprocedural control-flow path of each kernel in a PTX module and reports:
   from a tcgen05 operation without a ``before_thread_sync`` in between. A ``tcgen05.commit``
   performs the fence for the MMAs, copies and shifts it tracks, not for loads and stores;
 - ``drain`` (with ``teardown_barrier``): the TMEM teardown rendezvous reachable from a
-  ``tcgen05.ld``/``st`` without its ``tcgen05.wait::ld``/``wait::st``;
+  ``tcgen05.ld``/``st`` without its completing ``tcgen05.wait::ld``/``wait::st``, under the
+  completion rule of ``check_tmem_handoffs`` (``_tmem_completion``): a load followed by a
+  pipelined store of the same thread completes with the store's wait, and a TMEM load or store
+  spelling outside that rule raises;
 - ``copy-drain`` (with ``teardown_barrier``): a possible issuer path from an S-to-T
   ``tcgen05.cp`` to teardown (or an exit bypassing it) without a commit with an identifiable
   completion handoff.
-  See ``_copy_drains`` for the recognized waits and the limits of this diagnostic.
+  See ``_copy_drain_check._copy_drains`` for the recognized waits and the limits of this diagnostic.
+
+For ``drain`` the teardown is a barrier synchronization on ``teardown_barrier``; one whose barrier ID
+is in a register counts wherever that register may hold it (see ``_teardowns``). ``copy-drain`` counts
+only a ``bar.sync``, ``barrier.sync`` or ``barrier.cta.sync`` (qualifiers in that order)
+whose first operand is the literal ID.
 
 The ``after``, ``before`` and ``drain`` checks do not evaluate branch conditions or guards, so a
 path through code that never runs on one thread (for example from one role's body into
@@ -26,16 +34,17 @@ wait completes nothing. A ``tcgen05`` instruction other than the fences, ``commi
 and allocation counts as an asynchronous operation, one a commit fences only if it is an
 ``mma``, ``cp`` or ``shift``. Calls (other than to ``__assertfail``, which
 does not return) and indirect branches raise ``ValueError``: the check has no call summaries.
-So does a module it cannot split into kernels: an unparsed function header, unbalanced braces,
+So does code that ``statements`` cannot classify, and a module it
+cannot split into kernels: an unparsed function header, unbalanced braces,
 or no ``.entry`` with a body. Kernels are found independent of line layout.
 Acquire loads (flag spins) are not waits here, and only the teardown's completion of TMEM loads
-and stores is checked, not an in-loop handoff's (the alias and fence diagnostics own those).
+and stores is checked here; ``check_tmem_handoffs`` checks an in-loop handoff's.
 ``bar.warp.sync`` (a warp's lanes converge) and ``griddepcontrol.wait`` (an earlier grid
 finished) are neither signals nor waits here.
 
 ``check_bulk_copies`` checks the bulk copies whose source is the CTA's shared memory (a TMA
 store, a ``cp.async.bulk`` or ``cp.reduce.async.bulk`` out of it), which a role body issues by
-hand, and reports:
+hand, classified by ``bulk_copy`` (a bulk copy it cannot classify raises), and reports:
 
 - ``proxy``: such a copy reachable from the same thread's shared-memory store (a shared ``st``,
   ``atom`` or ``red``, ``stmatrix``) without a ``fence.proxy.async`` in between. The copy reads
@@ -50,9 +59,21 @@ hand, and reports:
 These rules leave out the paths that a branch or guard on the thread ID rules out (see
 ``_threads``): a kernel dispatches its roles on the warp index, and a role tests one condition
 twice (a store under ``if warp == 0``, its wait under another), so a path through every branch
-crosses roles and pairs a store with a skipped wait. A condition on anything else (data,
-``elect.sync``, a predicate register written twice) is taken both ways. A kernel without a
-one-dimensional ``.reqntid`` is checked on every path.
+crosses roles and pairs a store with a skipped wait. Values follow each path, so a register
+rewritten later (a loop counter reusing it) keeps its value on the paths before. A condition on
+anything else (data, ``elect.sync``, a register that paths reach with different values) is
+taken both ways. A kernel without a one-dimensional ``.reqntid`` (its whole dimension list,
+which may span lines) is checked on every path. In a block of ``.reqntid N, 1, 1``, %tid.y and
+%tid.z are 0 and %ntid is (N, 1, 1), so a warp index computed from the linear thread ID is
+decided too.
+
+``check_tmem_handoffs`` reports ``tmem-drain``: a thread mbarrier arrive reachable from the same
+thread's ``tcgen05.ld``/``st`` without its completing wait. It follows the same per-thread paths and
+skips the arrives that ``unchecked("tmem-drain")`` respelled with its tag.
+
+Every check but ``copy-drain`` reads kernel bodies through one lexer, ``statements``, which raises for
+code it cannot classify rather than skipping it. ``copy-drain`` keeps the PTX reader it was validated
+with (``_copy_drain_check``).
 
 ``capture_ptx`` dumps the PTX of the CuTeDSL compiles inside a block.
 """
@@ -60,16 +81,17 @@ one-dimensional ``.reqntid`` is checked on every path.
 from __future__ import annotations
 
 import re
-from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 
-from attn_gym.warpdrive._copy_drain import UNCHECKED_COPY_DRAIN_FILE
+from attn_gym.warpdrive._copy_drain_check import copy_drains
+from attn_gym.warpdrive._ptx_marks import TMEM_DRAIN_TAG
+from attn_gym.warpdrive._ptx_statements import UINT, Statement, integer, statements, strip_comments
 
-RULES = ("after", "before", "drain", "copy-drain", "proxy", "exit")
+RULES = ("after", "before", "drain", "copy-drain", "tmem-drain", "proxy", "exit")
 
 _SYNCHRONOUS = tuple(
     f"tcgen05.{name}"
@@ -94,22 +116,12 @@ _SIGNALS = (
     "cp.async.mbarrier.arrive",
     "barrier.cluster.arrive",
 )
-_BARRIER_ARRIVE = re.compile(r"^(?:bar|barrier)(?:\.cta)?\.arrive\b")
-_BARRIER_SYNC = re.compile(r"^(?:bar|barrier)(?:\.cta)?\.(?:sync|red)\b")
 _RELEASE = re.compile(r"^(?:st|red|atom)\.(?:\S*\.)?(?:release|acq_rel)\b")
 _COMMITTED = ("tcgen05.mma", "tcgen05.cp", "tcgen05.shift")  # what a tcgen05.commit tracks
 _NORETURN = ("__assertfail",)  # a failed device assert traps
-_LABEL = re.compile(r"^([A-Za-z_$][\w$]*):(?!:)\s*(.*)$")
-_LINE_END = re.compile(r"^(?:[A-Za-z_$][\w$]*:(?!:)\s*$|\.file\b)")
-_UINT = r"(?:0[xX][0-9a-fA-F]+|0[bB][01]+|0[0-7]*|[1-9]\d*)"
-_POSITION = rf"({_UINT}U?)\s+({_UINT}U?)\s+({_UINT}U?)"
-_INLINED_AT = rf"\s*,\s*function_name\s+[\w.$%]+(?:\s*\+\s*{_UINT}U?)?\s*,\s*inlined_at\s+{_POSITION}"
-# Also match a bare directive name so unsupported operands raise rather than hiding code.
-_LOC = re.compile(rf"(?<![\w$.])\.(loc(?:_intermediate)?)\b(?:\s+{_POSITION}(?:{_INLINED_AT})?(?![\w$]|\s*,))?")
-
-# The next statement may start on this line. Reject unknown operands rather than letting
-# them masquerade as an opcode and absorb the instruction that follows them.
-_AFTER_LOC = re.compile(r"[ \t]*(?:$|[;{}@.]|[\w$]+[.:]|\w+\s*;|(?:bra|call|pmevent)\s)", re.MULTILINE)
+# A thread arrive, the signal check_tmem_handoffs checks: mbarrier.arrive or arrive_drop, with
+# .expect_tx, .noComplete and remote forms; cp.async.mbarrier.arrive (a copy's completion) is not one.
+_THREAD_ARRIVE = re.compile(r"mbarrier\.arrive(?:_drop)?\b")
 
 
 @dataclass(frozen=True)
@@ -134,6 +146,9 @@ class Finding:
             "drain": "TMEM teardown rendezvous with an uncompleted tcgen05.ld/st",
             "copy-drain": "TMEM teardown or exit reachable from tcgen05.cp without a recognized "
             "completion handoff; check the copy's commit and who waits before deallocation",
+            "tmem-drain": "mbarrier arrive before this thread's tcgen05.ld/st completed "
+            "(tcgen05.wait::ld/st): the waiter, or a role it signals, may write loaded columns or read "
+            "stored ones",
             "proxy": "bulk copy reads shared memory after this thread's store without fence.proxy.async",
             "exit": "return while a bulk copy may still read shared memory (no commit_group and wait_group 0)",
         }[self.rule]
@@ -154,73 +169,25 @@ class _Instr:
     guard: tuple[str, bool] | None  # the predicate and the value it runs the instruction on
     scopes: tuple[int, ...]  # enclosing brace scopes, innermost last
     source: str = ""  # file:line of the latest .loc directive
-    unchecked_copy_drain: bool = False  # this instruction has its own audit .loc
-
-
-def _statements(lines: list[str], first: int):
-    """(line number, kind, text, scope chain) of each label and instruction. A brace opens a
-    scope at the start of a statement; inside one (``{%r1, %r2}``) it is an operand vector."""
-    scopes, counter = [0], 0
-    text, line, depth = "", first, 0  # the statement so far, its first line, vector depth
-
-    def flush():
-        stmt = text.strip()
-        label = _LABEL.match(stmt)
-        if label:
-            yield line, "label", label.group(1), tuple(scopes)
-            stmt = label.group(2).strip()
-        if stmt:
-            yield line, "instr", " ".join(stmt.split()), tuple(scopes)
-
-    for number, raw in enumerate(lines, first):
-        for ch in raw.split("//", 1)[0] + "\n":
-            if not text.strip():
-                text, line = text if ch.isspace() else "", number
-                if ch == "{":
-                    counter += 1
-                    scopes.append(counter)
-                    continue
-                if ch == "}":
-                    scopes.pop()
-                    continue
-            if ch == "{":
-                depth += 1
-            elif ch == "}":
-                depth -= 1
-            if ch == ";" and depth == 0:
-                yield from flush()
-                text = ""
-            elif ch == "\n" and depth == 0 and _LINE_END.match(text.strip() or "-"):
-                yield from flush()  # a label or a .file directive ends its line
-                text = ""
-            else:
-                text += ch
+    no_tmem_handoff: bool = False  # an arrive unchecked("tmem-drain") tagged
 
 
 _FUNCTION = re.compile(r"(?<![\w$.])\.(?:entry|func)\b")
 _HEADER = re.compile(r"\.(entry|func)\s*(?:\([^()]*\)\s*)?([A-Za-z_$%][\w$]*)\s*\(")
-_COMMENTS_AND_STRINGS = re.compile(r'("(?:[^"\\\n]|\\.)*")|//[^\n]*|/\*.*?\*/', re.DOTALL)
 _BRACES = re.compile(r"[{};]")
+_ENTRY_PRAGMA = re.compile(r'\.pragma\s*""(?:\s*,\s*"")*\s*\Z')
 
 
-def _strip_comments(ptx: str, *, keep_strings: bool) -> str:
-    def replace(match):
-        if match[1] is not None:
-            return match[1] if keep_strings else '""'
-        return " " + "\n" * match[0].count("\n")
-
-    return _COMMENTS_AND_STRINGS.sub(replace, ptx)
-
-
-def _kernels(ptx: str) -> Iterator[tuple[str, int, list[str], str]]:
-    """(name, first line number, body lines, directives between the header and the body) of
-    each ``.entry``/``.func`` with a body.
+def _kernels(ptx: str) -> Iterator[tuple[str, int, str, str]]:
+    """(name, the line number of the body's opening brace, the body, the directives between
+    the header and the body) of each ``.entry``/``.func`` with a body, comments and string
+    contents removed.
 
     Module-level statements end at ``;`` or a body's closing brace, wherever lines break: a
     header may span lines and a body may share its braces' lines. A function header that does
     not parse, unbalanced braces, or a module without an ``.entry`` body raise."""
     # Drop comments and string contents (.file paths, pragmas), keeping every line break.
-    text = _strip_comments(ptx, keep_strings=False)
+    text = strip_comments(ptx, keep_strings=False)
     start, opened, depth, head, has_entry = 0, 0, 0, None, False
     for token in _BRACES.finditer(text):
         at, char = token.start(), token.group()
@@ -228,12 +195,13 @@ def _kernels(ptx: str) -> Iterator[tuple[str, int, list[str], str]]:
             depth += {"{": 1, "}": -1}.get(char, 0)
             if depth == 0 and head:  # a body closes; after an initializer the statement goes on
                 has_entry = has_entry or head.group(1) == "entry"
-                # .loc has no terminator: split off its operands, not the rest of its line.
-                body = _LOC.sub(_end_location, text[opened + 1 : at]).split("\n")
-                yield head.group(2), _line(text, opened), body, text[head.end() : opened]
+                yield head.group(2), _line(text, opened), text[opened + 1 : at], text[head.end() : opened]
                 start = at + 1
         elif char == ";":
-            start = at + 1
+            # A pragma between a function header and its body (``.entry k() .pragma "nounroll";``)
+            # ends at ";", but the header still names the body that follows.
+            if not (_ENTRY_PRAGMA.search(text, start, at) and _FUNCTION.search(text, start, at)):
+                start = at + 1
         elif char == "{":
             depth, opened, head = 1, at, _header(text, start, at)
         else:
@@ -259,33 +227,7 @@ def _line(text: str, index: int) -> int:
     return text.count("\n", 0, index) + 1
 
 
-_GUARD = re.compile(r"@\s*(!?)\s*(\S+)\s+(.*)")
 _RETURNS = ("ret", "ret.uni", "exit")
-_INTEGER = re.compile(rf"(-?)({_UINT})U?$")
-
-
-def _integer(text: str) -> int | None:
-    """The value of a PTX integer literal (decimal, hexadecimal, octal or binary), else None."""
-    literal = _INTEGER.match(text)
-    if not literal:
-        return None
-    digits = literal.group(2)
-    prefixed = {"0x": 16, "0b": 2}.get(digits[:2].lower())
-    value = int(digits[2:], prefixed) if prefixed else int(digits, 8 if digits[0] == "0" else 10)
-    return -value if literal.group(1) else value
-
-
-def _end_location(match: re.Match[str]) -> str:
-    """Terminate a primary location (or discard an intermediate one), preserving PTX lines."""
-    intermediate = match[1] == "loc_intermediate"
-    if match[2] is None or (intermediate and match[5]) or not _AFTER_LOC.match(match.string, match.end()):
-        fragment = match.string[match.start() : match.start() + 80]
-        raise ValueError(f"unparsed PTX .{match[1]} directive: {fragment!r}")
-    newlines = "\n" * match[0].count("\n")
-    if intermediate:
-        return newlines + ";"  # The secondary debug table does not change the primary location.
-    file, line, column = map(_integer, match.group(2, 3, 4))
-    return f".loc {file} {line} {column};{newlines}"
 
 
 def _operands(text: str) -> tuple[str, ...]:
@@ -301,34 +243,83 @@ def _operands(text: str) -> tuple[str, ...]:
     return (*out, current.strip()) if current.strip() else tuple(out)
 
 
-def _parse(body: list[str], first: int, files: dict[str, str]):
-    """The instructions and labels of a kernel body. Raises for a call or an indirect branch."""
-    instrs, labels, source = [], {}, ""
-    unchecked_copy_drain = False
-    for number, kind, text, scopes in _statements(body, first):
-        if kind == "label":
-            labels[(scopes[-1], text)] = len(instrs)
+_NUMBERED = re.compile(r"(.*?)(\d+)")
+# The special registers' names (PTX ISA 10): a declared variable of one of them is not the
+# hardware register.
+_SPECIAL = re.compile(
+    r"%(?:n?tid|laneid|n?warpid|n?ctaid|n?smid|gridid|n?clusterid|cluster_n?ctaid|cluster_n?ctarank"
+    r"|is_explicit_cluster|lanemask_(?:eq|le|lt|ge|gt)|clock(?:64|_hi)?|globaltimer(?:_lo|_hi)?"
+    r"|(?:total|aggr|dynamic)_smem_size|reserved_smem_offset_\w+|current_graph_exec|pm\d+(?:_64)?|envreg\d+)"
+)
+
+
+class _Scopes:
+    """The variables each brace scope declares, so that a name resolves to its declaration: an
+    inner scope's ``.reg .pred p`` is a different register from an outer ``p``, and an inner
+    ``.param`` a different variable from a kernel parameter. A name declared in a nested scope is
+    renamed ``name@scope``, which no PTX identifier spells, and so is a declared variable named
+    like a special register (``.reg .b32 %laneid``), in any scope: the checks read the special
+    registers' values from the thread, not what the code writes into such a variable. A
+    declaration ``statements`` cannot read raises there: binding its names to an outer variable
+    could prove a guard that never holds."""
+
+    def __init__(self):
+        # (prefix, count) per scope: a name, or with a count the range prefix0 to prefix<count-1>
+        self.declared: dict[int, list[tuple[str, int | None]]] = {}
+
+    def declare(self, statement: Statement) -> None:
+        if statement.declares:
+            self.declared.setdefault(statement.scopes[-1], []).extend(statement.declares)
+
+    def _lookup(self, name: str, scopes: tuple[int, ...]) -> tuple[int | None, str]:
+        """The scope declaring ``name`` (None if none does) and its canonical spelling. As ptxas
+        reads a range, p01 and p1 both name p<2>'s p1, and p0<2> declares neither."""
+        numbered = _NUMBERED.fullmatch(name)
+        for scope in reversed(scopes):
+            for prefix, count in self.declared.get(scope, ()):
+                if count is None and name == prefix:
+                    return scope, name
+                if count is not None and numbered and numbered[1] == prefix and int(numbered[2]) < count:
+                    return scope, f"{prefix}{int(numbered[2])}"
+        return None, name
+
+    def resolve(self, operand: str, scopes: tuple[int, ...]) -> str:
+        """``operand`` with each variable spelled canonically and, where a nested scope declares
+        it or it is named like a special register, renamed after its scope; the kernel body's
+        other registers keep their names."""
+
+        def rename(match: re.Match[str]) -> str:
+            name, dot, component = match[0].partition(".")
+            scope, name = self._lookup(name, scopes)
+            renamed = scope is not None and (scope != scopes[0] or _SPECIAL.fullmatch(name))
+            return f"{name}@{scope}{dot}{component}" if renamed else f"{name}{dot}{component}"
+
+        return _REGISTER.sub(rename, operand)
+
+
+def _parse(body: str, first: int, files: dict[int, str]):
+    """The instructions and labels of a kernel body. Raises for a call or an indirect branch.
+    A register declared in a nested scope (an inline-asm block) is renamed after its scope in
+    operands and guards, so the checks never mistake it for an outer register it shadows."""
+    instrs, labels = [], {}
+    declared = _Scopes()
+    for statement in statements(body, first):
+        for label in statement.labels:
+            labels[(statement.scopes[-1], label)] = len(instrs)
+        declared.declare(statement)
+        if not statement.opcode:  # labels before a brace or the end, a declaration, a pragma
             continue
-        if text.startswith(".loc "):
-            _, file, line, column = text.split()
-            path = files.get(file, file)
-            source = f"{path.rsplit('/', 1)[-1]}:{line}"
-            unchecked_copy_drain = path == UNCHECKED_COPY_DRAIN_FILE and line != "0" and column == "1"
-            continue
-        if text.startswith("."):  # a declaration (.reg, .shared, .pragma, ...)
-            continue
-        guard = None
-        if text.startswith("@"):
-            negated, predicate, text = _GUARD.match(text + " ").groups()
-            guard, text = (predicate, not negated), text.strip()
-        opcode = text.split(None, 1)[0] if text else ""
-        instrs.append(_Instr(number, text, opcode, _operands(text), guard, scopes, source, unchecked_copy_drain))
-        # A waiver needs its own .loc on the copy; ordinary source attribution can carry on.
-        unchecked_copy_drain = False
+        loc, opcode, text, scopes = statement.loc, statement.opcode, statement.text, statement.scopes
+        guard = statement.guard and (declared.resolve(statement.guard[0], scopes), statement.guard[1])
+        operands = tuple(declared.resolve(o, scopes) for o in _operands(text))
+        source = f"{files.get(loc[0], str(loc[0])).rsplit('/', 1)[-1]}:{loc[1]}" if loc else ""
+        tagged = bool(_THREAD_ARRIVE.match(opcode)) and _operands(text)[:1] == (TMEM_DRAIN_TAG,)
+        instrs.append(_Instr(statement.line, text, opcode, operands, guard, scopes, source, tagged))
     last = instrs[-1] if instrs else None
-    falls = last and (last.guard or last.opcode not in (*_RETURNS, "trap", "bra", "bra.uni"))
+    falls = last is None or last.guard or last.opcode not in (*_RETURNS, "trap", "bra", "bra.uni")
     if falls or len(instrs) in labels.values():
-        # Control that runs off the end of the body, or branches to a label there, returns.
+        # Control that runs off the end of the body (an empty one too), or branches to a label
+        # there, returns.
         line, source = (last.line, last.source) if last else (first, "")
         instrs.append(_Instr(line, "ret", "ret", (), None, (0,), source))
     for i in range(len(instrs)):
@@ -365,52 +356,58 @@ def _callee(ins: _Instr) -> str:
     return next((name for name in (o.strip() for o in operands.split(",")) if name), "")
 
 
+def _cta_barrier(ins: _Instr) -> str | None:
+    """``"sync"``, ``"arrive"`` or ``"red"`` for a CTA barrier instruction (``bar`` or ``barrier``,
+    whatever the order of its qualifiers: ptxas reads ``barrier.aligned.sync`` as
+    ``barrier.sync.aligned``), None for another instruction, ``bar.warp.sync`` and the
+    ``barrier.cluster`` ones included. A CTA barrier without one of those operations raises."""
+    base, *qualifiers = ins.opcode.split(".")
+    if base not in ("bar", "barrier") or {"warp", "cluster"} & set(qualifiers):
+        return None
+    operations = [q for q in qualifiers if q in ("sync", "arrive", "red")]
+    if len(operations) != 1:
+        raise ValueError(f"PTX line {ins.line}: unrecognized barrier {ins.opcode!r}")
+    return operations[0]
+
+
 def _first_int(ins: _Instr) -> int | None:
     """An instruction's first operand when it is a literal (a barrier ID, a group count)."""
-    return _integer(ins.operands[0]) if ins.operands else None
+    return integer(ins.operands[0]) if ins.operands else None
 
 
 # Flags of the dataflow state, each with the index of the instruction that set it (or None). _PENDING_MMA holds
-# the operations a tcgen05.commit fences (_COMMITTED), _PENDING_LDST every other one.
-_SYNCED, _PENDING_LDST, _PENDING_MMA, _LOADED, _STORED = range(5)
+# the operations a tcgen05.commit fences (_COMMITTED), _PENDING_LDST every other one. The flags from
+# _UNCOMPLETED on are the TMEM accesses not yet completed (_tmem_completion).
+_SYNCED, _PENDING_LDST, _PENDING_MMA, _UNCOMPLETED = range(4)
 
 
-def _transfer(ins: _Instr, index: int, state: tuple, *, teardown_barrier) -> tuple[tuple, list]:
+def _transfer(ins: _Instr, index: int, state: tuple, *, teardowns: set[int]) -> tuple[tuple, list]:
     """The state after ``ins`` (instruction ``index``), and the (rule, origin index) of each rule
-    ``ins`` breaks."""
+    ``ins`` breaks. ``teardowns``: the instructions that may be the TMEM teardown rendezvous."""
     state, broken = list(state), []
     op = ins.opcode
     # A tcgen05 instruction outside the synchronous ones counts as an asynchronous operation.
     is_async = op.startswith("tcgen05.") and not op.startswith(_SYNCHRONOUS)
-    is_sync = _BARRIER_SYNC.match(op) is not None
-    signals = (
-        is_sync or op.startswith(_SIGNALS) or _BARRIER_ARRIVE.match(op) is not None or _RELEASE.match(op) is not None
-    )
+    barrier = _cta_barrier(ins)
+    is_sync = barrier in ("sync", "red")
+    signals = is_sync or barrier == "arrive" or op.startswith(_SIGNALS) or _RELEASE.match(op) is not None
     if (is_async or op.startswith("tcgen05.dealloc")) and state[_SYNCED] is not None:
         broken.append(("after", state[_SYNCED]))
     pending = [i for i in (state[_PENDING_LDST], state[_PENDING_MMA]) if i is not None]
     if signals and pending:
         broken.append(("before", min(pending)))
-    outstanding = [i for i in (state[_LOADED], state[_STORED]) if i is not None]
-    teardown = teardown_barrier is not None and _first_int(ins) == teardown_barrier
-    if is_sync and teardown and outstanding:
-        broken.append(("drain", min(outstanding)))
+    if index in teardowns and (outstanding := _earliest(*state[_UNCOMPLETED:])) is not None:
+        broken.append(("drain", outstanding))
     if op == "tcgen05.fence::after_thread_sync":
         state[_SYNCED] = None
     elif op == "tcgen05.fence::before_thread_sync":
         state[_PENDING_LDST] = state[_PENDING_MMA] = None
     elif op.startswith("tcgen05.commit"):
         state[_PENDING_MMA] = None
-    elif op.startswith("tcgen05.wait::ld"):
-        state[_LOADED] = None
-    elif op.startswith("tcgen05.wait::st"):
-        state[_STORED] = None
+    state[_UNCOMPLETED:] = _tmem_completion(ins, index, tuple(state[_UNCOMPLETED:]))
     if is_async:
         pending = _PENDING_MMA if op.startswith(_COMMITTED) else _PENDING_LDST
         state[pending] = index if state[pending] is None else state[pending]
-        if op.startswith(("tcgen05.ld", "tcgen05.st")):
-            flag = _LOADED if op.startswith("tcgen05.ld") else _STORED
-            state[flag] = index if state[flag] is None else state[flag]
     if is_sync or op.startswith(_WAITS):
         state[_SYNCED] = index if state[_SYNCED] is None else state[_SYNCED]
     return tuple(state), broken
@@ -424,9 +421,10 @@ def _join(a: tuple | None, b: tuple) -> tuple:
 
 def _may_analysis(instrs, labels, decided: dict[int, bool], transfer, flags: int) -> dict:
     """A forward may-analysis to a fixed point: each of ``flags`` flags holds the earliest
-    instruction that set it on some path reaching the instruction. ``decided``: whether each
-    guarded instruction runs, where that is known. Returns the earliest origin of each
-    (instruction, rule) that ``transfer`` reports broken."""
+    instruction that set it on some path reaching the instruction (``entry`` at the kernel
+    entry, all unset by default). ``decided``: whether each guarded instruction runs, where that
+    is known. Returns the earliest origin of each (instruction, rule) that ``transfer`` reports
+    broken."""
     states: list[tuple | None] = [None] * len(instrs)
     states[0] = (None,) * flags
     work, found = [0], {}
@@ -454,12 +452,12 @@ def _findings(name: str, instrs, found: dict) -> list[Finding]:
     return findings
 
 
-def _files(ptx: str) -> dict[str, str]:
+def _files(ptx: str) -> dict[int, str]:
     return {
-        str(_integer(index)): path
+        integer(index): path
         for index, path in re.findall(
-            rf'^\s*\.file\s+({_UINT}U?)\s+"([^"]+)"',
-            _strip_comments(ptx, keep_strings=True),
+            rf'^\s*\.file\s+({UINT}U?)\s+"([^"]+)"',
+            strip_comments(ptx, keep_strings=True),
             flags=re.MULTILINE,
         )
     }
@@ -471,15 +469,129 @@ def check_tcgen05_sync(ptx: str, *, teardown_barrier: int | None = None) -> list
     check for undrained TMEM loads/stores and possible orphaned S-to-T copies. An empty result
     is not proof of cross-warp copy completion. A module without an ``.entry`` body, or one
     whose functions do not parse, raises ``ValueError``."""
-    files, findings = _files(ptx), []
-    transfer = partial(_transfer, teardown_barrier=teardown_barrier)
+    files, kernels = _files(ptx), {}
     for name, first, body, directives in _kernels(ptx):
         instrs, labels = _parse(body, first, files)
-        if instrs:
-            found = _may_analysis(instrs, labels, {}, transfer, 5)
-            if teardown_barrier is not None and any(i.opcode.startswith("tcgen05.cp.") for i in instrs):
-                found.update(_copy_drains(instrs, labels, directives, teardown_barrier))
-            findings += _findings(name, instrs, found)
+        teardowns = set() if teardown_barrier is None else _teardowns(instrs, labels, directives, teardown_barrier)
+        transfer = partial(_transfer, teardowns=teardowns)
+        found = _may_analysis(instrs, labels, {}, transfer, _UNCOMPLETED + _COMPLETION_FLAGS)
+        kernels[name] = _findings(name, instrs, found)
+    if teardown_barrier is not None:  # copy-drain reads the module itself (_copy_drain_check)
+        for name, end, copy in copy_drains(ptx, teardown_barrier):
+            finding = Finding(name, "copy-drain", end.line, end.text, copy.line, copy.text, end.source, copy.source)
+            kernels[name].append(finding)
+    return [f for findings in kernels.values() for f in sorted(findings, key=lambda f: f.line)]
+
+
+# ---- TMEM handoffs at thread signals ---------------------------------------------------
+
+_TMEM_SHAPES = frozenset(("16x64b", "16x128b", "16x256b", "32x32b", "16x32bx2"))
+_TMEM_NUMS = frozenset(f"x{2**k}" for k in range(8))
+_TMEM_PACK = {"ld": "pack::16b", "st": "unpack::16b"}
+
+
+def _tmem_access(ins: _Instr) -> str | None:
+    """``"ld"`` or ``"st"`` for the ``tcgen05.ld``/``st.sync.aligned.<shape>.<num>[.pack::16b |
+    .unpack::16b].b32`` forms (9.7.18.8-9), which PTX ISA 9.7.18.6.2 pipelines with each other, in
+    any qualifier order; ``"other-ld"`` for a ``ld.red`` or ``spcompress`` load, which completes only
+    with its own wait::ld; None for an instruction that is neither. Another ``tcgen05.ld``/``st``
+    spelling raises: what completes it is unknown."""
+    base, _, rest = ins.opcode.partition(".")
+    kind, _, rest = rest.partition(".")
+    if base != "tcgen05" or kind not in ("ld", "st"):
+        return None
+    qualifiers = rest.split(".")
+    if kind == "ld" and {"red", "spcompress"} & set(qualifiers):
+        return "other-ld"
+    plain = set(qualifiers) - {_TMEM_PACK[kind]}
+    if (
+        len(set(qualifiers)) == len(qualifiers)
+        and len(plain & _TMEM_SHAPES) == len(plain & _TMEM_NUMS) == 1
+        and plain - _TMEM_SHAPES - _TMEM_NUMS == {"sync", "aligned", "b32"}
+    ):
+        return kind
+    raise ValueError(f"PTX line {ins.line}: unrecognized TMEM {'load' if kind == 'ld' else 'store'} {ins.opcode!r}")
+
+
+_COMPLETION_FLAGS = 4
+
+
+def _tmem_completion(ins: _Instr, index: int, state: tuple) -> tuple:
+    """The TMEM accesses of this thread not yet completed after ``ins`` (instruction ``index``), as
+    flags: the earliest uncompleted pipelined load (``_tmem_access``), other load and store, and
+    the earliest load that either wait completes: one a later store pipelines
+    (``tcgen05.ld.sync.aligned`` -> ``tcgen05.st.sync.aligned``, PTX ISA 9.7.18.6.2), so the
+    store's ``wait::st`` completes it too. A store followed by a pipelined load still needs its own
+    ``wait::st``: ``wait::ld`` waits for prior loads (9.7.18.8.5), and the same-thread example of
+    9.7.18.6.4.2 waits for the store before the load. That order is reported though it may be
+    complete, a known false alarm. The teardown drain and ``check_tmem_handoffs`` share this
+    rule."""
+    loaded, other_load, stored, pipelined = state
+    op = ins.opcode
+    if op.startswith("tcgen05.wait::ld"):
+        loaded = other_load = pipelined = None
+    elif op.startswith("tcgen05.wait::st"):
+        stored = pipelined = None
+    match _tmem_access(ins):
+        case "ld":
+            loaded = index if loaded is None else loaded
+        case "other-ld":
+            other_load = index if other_load is None else other_load
+        case "st":
+            stored = index if stored is None else stored
+            pipelined, loaded = _earliest(pipelined, loaded), None
+    return loaded, other_load, stored, pipelined
+
+
+def _handoff_transfer(ins: _Instr, index: int, state: tuple) -> tuple[tuple, list]:
+    """A thread arrive reached with an uncompleted TMEM access (``_tmem_completion``) breaks
+    ``tmem-drain``, unless ``unchecked("tmem-drain")`` tagged it."""
+    broken = []
+    if _THREAD_ARRIVE.match(ins.opcode) and not ins.no_tmem_handoff and (origin := _earliest(*state)) is not None:
+        broken.append(("tmem-drain", origin))
+    return _tmem_completion(ins, index, state), broken
+
+
+def _earliest(*flags: int | None) -> int | None:
+    return min((i for i in flags if i is not None), default=None)
+
+
+def check_tmem_handoffs(ptx: str) -> list[Finding]:
+    """``tmem-drain`` findings of every kernel in the PTX module ``ptx``: a thread's
+    ``mbarrier.arrive`` (or ``arrive_drop``) reachable from its own ``tcgen05.ld``/``st``
+    without the matching ``tcgen05.wait::ld``/``wait::st`` in between. A ``tcgen05.ld.sync.aligned``
+    pipelined by a later ``tcgen05.st.sync.aligned`` completes with it (PTX ISA 9.7.18.6.2,
+    ``_tmem_completion``); ``ld.red`` and the ``spcompress`` loads need their own ``wait::ld``. The arrive may
+    let another thread's tcgen05 operation, or the deallocation, reach the cells, directly or
+    through a signal of its waiter: a write of loaded cells, a read of stored ones. Only that
+    completion orders them: a register dependency on the loaded values does not (9.7.18.6.4.4,
+    9.7.18.6.4.5). The check does not know who waits, so it checks every thread mbarrier
+    arrive, managed and raw.
+
+    The check skips an arrive that ``unchecked("tmem-drain", reason=...)`` respelled: one whose
+    state register is ``%warpdrive_tmem_drain``. That tag is the waiver, as the ``unchecked`` block
+    is in the source: however many copies of a waived arrive the compiler leaves (unrolled,
+    duplicated or none), each is skipped. Production and line-info builds carry the same tags.
+    ``%warpdrive_`` names are reserved: inline PTX that spells one opts out by hand.
+    Named-barrier arrives and syncs, ``cp.async.mbarrier.arrive``, ``barrier.cluster.arrive``,
+    ``mbarrier.complete_tx``, ``st.async``/``red.async`` with ``mbarrier::complete_tx``, release
+    stores and ``tcgen05.commit`` are not checked, nor which cells the waiter accesses.
+    Paths follow ``check_bulk_copies``: per thread, conditions on anything but the thread ID
+    taken both ways. Raises like ``check_tcgen05_sync`` otherwise."""
+    return _thread_findings(ptx, _handoff_transfer, _COMPLETION_FLAGS)
+
+
+def _thread_findings(ptx: str, transfer, flags: int) -> list[Finding]:
+    """The findings of ``transfer`` (a ``_may_analysis`` with ``flags`` flags) on the paths that
+    each thread of each kernel in ``ptx`` can take (``_threads``)."""
+    files, findings = _files(ptx), []
+    for name, first, body, directives in _kernels(ptx):
+        instrs, labels = _parse(body, first, files)
+        found: dict = {}
+        for decided in _threads(instrs, labels, directives):
+            for key, origin in _may_analysis(instrs, labels, decided, transfer, flags).items():
+                found[key] = min(origin, found.get(key, origin))
+        findings += _findings(name, instrs, found)
     return findings
 
 
@@ -489,9 +601,9 @@ def check_tcgen05_sync(ptx: str, *, teardown_barrier: int | None = None) -> list
 # role's warp range) is a constant of each thread, so a branch or guard on it is decided.
 
 _LANES = range(32)
-_BLOCK = re.compile(r"\.reqntid\s+([^\n]*)")
+_BLOCK = re.compile(r"\.reqntid\b([^.{]*)")  # its dimension list, wherever lines break
 _TYPE = re.compile(r"\.(?:([bus])(8|16|32|64)|pred)$")
-_REGISTER = re.compile(r"(?<![\w$.%])[%A-Za-z_$][\w$.]*")
+_REGISTER = re.compile(r"(?<![\w$.%@])[%A-Za-z_$][\w$]*(?:@\d+)?(?:\.[\w$.]*)?")
 _COMPARE = {
     "eq": lambda a, b: a == b,
     "ne": lambda a, b: a != b,
@@ -519,8 +631,11 @@ _BINARY = {
 def _results(ins: _Instr) -> list[str]:
     """The registers ``ins`` may write: those of its operands before the first address, or of its
     first operand (a vector's elements, the ``d|p`` pair of a sync op). A component (``%v.x``)
-    stands for its vector register. For an instruction that writes none, this only leaves a
-    register it reads unknown."""
+    stands for its vector register. A barrier sync or arrive writes none (its first operand is
+    the barrier ID); for another instruction that writes none, this only leaves a register it
+    reads unknown."""
+    if _cta_barrier(ins) in ("sync", "arrive"):
+        return []
     address = next((n for n, o in enumerate(ins.operands) if o.startswith("[")), 1)
     names = (r for o in ins.operands[:address] for r in _REGISTER.findall(o))
     return [r.partition(".")[0] for r in names]
@@ -528,11 +643,14 @@ def _results(ins: _Instr) -> list[str]:
 
 def _evaluate(ins: _Instr, values: dict, special: dict) -> tuple[int, ...] | None:
     """The value in each lane that ``ins`` writes, when it follows from the thread ID: integer
-    moves, arithmetic, comparisons and selects of such values, and a shuffle of one lane's."""
+    moves, arithmetic, comparisons and selects of such values, and a shuffle of one lane's.
+    A signed result is kept sign-extended, since PTX sign-extends it into a wider destination
+    register (a ``.s16`` result into a 32-bit one), and any other result zero-extended; a
+    reader takes the bits of its own width."""
     typed = _TYPE.search(ins.opcode)
 
     def operand(o: str) -> tuple[int, ...] | None:
-        literal = _integer(o)  # a vector component (a dotted name) is never a known value
+        literal = integer(o)  # a vector component (a dotted name) is never a known value
         known = None if "." in o else values.get(o)
         return special.get(o) or (known if literal is None else (literal,) * 32)
 
@@ -543,11 +661,16 @@ def _evaluate(ins: _Instr, values: dict, special: dict) -> tuple[int, ...] | Non
     mask, signed = (1 << bits) - 1, typed.group(1) == "s"
 
     def number(v: int) -> int:
+        if typed.group(1) is None:  # a predicate: any nonzero value is true (PTX ISA 4.5.3)
+            return int(v != 0)
         v &= mask
         return v - (1 << bits) if signed and v >> (bits - 1) else v
 
+    def result(v: int) -> int:
+        return number(v) if signed else v & mask
+
     def lanes(fn) -> tuple[int, ...]:
-        return tuple(int(fn(*(number(a[lane]) for a in args))) & mask for lane in _LANES)
+        return tuple(result(int(fn(*(number(a[lane]) for a in args)))) for lane in _LANES)
 
     name = ins.opcode[: typed.start()]
     match name.split(".", 1)[0], len(args):
@@ -555,14 +678,16 @@ def _evaluate(ins: _Instr, values: dict, special: dict) -> tuple[int, ...] | Non
             return lanes(lambda a: a)
         case "not", 1:
             return lanes(lambda a: ~a)
+        case "mad", 3 if name == "mad.lo":
+            return lanes(lambda a, b, c: a * b + c)
         case "shl" | "shr", 2:  # the count is unsigned 32-bit whatever the type, and clamped
             counts = [min(bits, b & 0xFFFFFFFF) for b in args[1]]
             shift = int.__lshift__ if name == "shl" else int.__rshift__  # arithmetic if signed
-            return tuple(shift(number(a), b) & mask for a, b in zip(args[0], counts, strict=True))
+            return tuple(result(shift(number(a), b)) for a, b in zip(args[0], counts, strict=True))
         case "setp", 2 if name[5:] in _COMPARE:
             return lanes(_COMPARE[name[5:]])
         case "selp", 3:
-            return tuple((a if p else b) & mask for a, b, p in zip(*args, strict=True))
+            return tuple(result(a if p else b) for a, b, p in zip(*args, strict=True))
         case "shfl", 4 if name == "shfl.sync.idx":
             source, index, clamp, members = args
             if len(set(index)) == 1 and 0 <= index[0] < 32 and set(clamp) == {31}:
@@ -573,360 +698,168 @@ def _evaluate(ins: _Instr, values: dict, special: dict) -> tuple[int, ...] | Non
     return None
 
 
-def _lane_values(instrs, labels, warp: int) -> dict[str, tuple[int, ...] | None]:
-    """The 32 lane values of each register that ``warp`` writes, None where they do not follow
-    from the thread ID. A register holds one value if every instruction that the warp can run
-    and that writes it gives that value, so the walk repeats until the values, and with them
-    the instructions the warp can run, stop changing."""
-    special = {"%tid.x": tuple(warp * 32 + lane for lane in _LANES), "%laneid": tuple(_LANES)}
-    values: dict[str, tuple[int, ...] | None] = {}
-
-    def runs(ins: _Instr) -> bool | None:
-        if ins.guard is None:
-            return True
-        lanes = values.get(ins.guard[0])
-        decisions = {bool(v) == ins.guard[1] for v in lanes} if lanes else {True, False}
-        return decisions.pop() if len(decisions) == 1 else None
-
+def _guard_inputs(instrs, roots: Iterable[str] = ()) -> set[str]:
+    """The registers that guards (branch predicates included) and ``roots`` depend on, through
+    the instructions that write them."""
+    needed = {ins.guard[0] for ins in instrs if ins.guard}.union(roots)
+    writers = [(set(_results(ins)), set(_REGISTER.findall(" ".join(ins.operands)))) for ins in instrs]
     while True:
-        before = dict(values)
-        seen, work = set(), [0]
-        while work:
-            i = work.pop()
-            if i in seen:
-                continue
-            seen.add(i)
-            ins, ran = instrs[i], runs(instrs[i])
-            if ran is not False:
-                results = _results(ins)
-                # A second result (the complement in setp's p|q, shfl's in-range predicate) and
-                # a vector's elements hold other values than the one modelled.
-                single = results == list(ins.operands[:1])
-                value = _evaluate(ins, values, special) if single else None
-                for register in results:
-                    same = register not in values or values[register] == value
-                    values[register] = value if same else None
-            work += _next(instrs, labels, i, ran)
-        if values == before:
-            return values
+        more = set().union(*(reads for results, reads in writers if results & needed)) - needed
+        if not more:
+            return needed
+        needed |= more
+
+
+def _thread_registers(warp: int, width: int) -> dict[str, tuple[int, ...]]:
+    """The 32 lane values of the thread-ID special registers in ``warp`` of a one-dimensional
+    block of ``width`` threads (``.reqntid width, 1, 1``)."""
+    constants = {"%tid.y": 0, "%tid.z": 0, "%ntid.x": width, "%ntid.y": 1, "%ntid.z": 1}
+    special = {"%tid.x": tuple(warp * 32 + lane for lane in _LANES), "%laneid": tuple(_LANES)}
+    return special | {name: (value,) * 32 for name, value in constants.items()}
+
+
+def _guard_lanes(instrs, labels, needed: set[str], warp: int, width: int) -> dict[int, tuple[int, ...]]:
+    """Each guarded instruction that ``warp`` of a one-dimensional block of ``width`` threads can
+    reach, with its predicate's 32 lane values where they follow from the thread ID. ``needed``:
+    the ``_guard_inputs``, the only registers tracked."""
+    states = _lane_states(instrs, labels, needed, _thread_registers(warp, width))
+    return {i: states[i][instrs[i].guard[0]] for i in states if instrs[i].guard and instrs[i].guard[0] in states[i]}
+
+
+def _lane_states(instrs, labels, needed: set[str], special: dict) -> dict[int, dict[str, tuple[int, ...]]]:
+    """The 32 lane values of the ``needed`` registers on entry to each instruction a warp can
+    reach, where they follow from the values of ``special`` registers. Values
+    flow along the paths the warp can take: where paths with different values of a register
+    meet, it is unknown, so a register reused for a loop counter keeps its value on the paths
+    before."""
+    states: dict[int, dict[str, tuple[int, ...]]] = {0: {}}
+    work = [0]
+    while work:
+        i = work.pop()
+        ins, values = instrs[i], states[i]
+        lanes = values.get(ins.guard[0]) if ins.guard else None
+        decisions = {bool(v) == ins.guard[1] for v in lanes} if lanes else {True, False}
+        ran = True if ins.guard is None else decisions.pop() if len(decisions) == 1 else None
+        out = values
+        results = needed.intersection(_results(ins)) if ran is not False else ()
+        if results:
+            # A second result (the complement in setp's p|q, shfl's in-range predicate) and a
+            # vector's elements hold other values than the one modelled.
+            single = _results(ins) == list(ins.operands[:1])
+            value = _evaluate(ins, values, special) if single else None
+            out = dict(values)
+            for register in results:
+                if value is not None and (ran or values.get(register) == value):
+                    out[register] = value
+                else:  # unknown, or it may keep a different value where the guard is false
+                    out.pop(register, None)
+        for j in _next(instrs, labels, i, ran):
+            old = states.get(j)
+            new = out if old is None else {r: v for r, v in old.items() if out.get(r) == v}
+            if old is None or new != old:
+                states[j] = new
+                work.append(j)
+    return states
 
 
 def _threads(instrs, labels, directives: str) -> Iterator[dict[int, bool]]:
     """Which guarded instructions run, for each thread of the kernel that differs in it: the
-    ``decided`` of ``_may_analysis``. ``%tid.x`` gives the warp and lane only in the
-    one-dimensional block of a ``.reqntid`` (``.maxntid`` bounds the thread count, not each
-    dimension); any other kernel, and a last partial warp, get one thread with nothing decided."""
-    block = _BLOCK.search(directives)
-    dims = [_integer(d.strip()) for d in block.group(1).split(",")] if block else []
+    ``decided`` of ``_may_analysis``. The thread-ID registers (``_thread_registers``) give the
+    warp and lane only in the one-dimensional block of a ``.reqntid`` (``.maxntid`` bounds the
+    thread count, not each dimension); any other kernel, and a last partial warp, get one thread
+    with nothing decided."""
+    dims = _block(directives)
     if not dims or None in dims or any(d != 1 for d in dims[1:]):
         yield {}
         return
     warps, rest = divmod(dims[0], 32)
     if rest:
         yield {}
-    seen = set()
+    seen, needed = set(), _guard_inputs(instrs)
     for warp in range(warps):
-        values = _lane_values(instrs, labels, warp)
-        guards = [
-            (i, values[ins.guard[0]], ins.guard[1])
-            for i, ins in enumerate(instrs)
-            if ins.guard and values.get(ins.guard[0])
-        ]
+        guards = sorted(_guard_lanes(instrs, labels, needed, warp, dims[0]).items())
         for lane in _LANES:
-            decided = tuple((i, bool(v[lane]) == runs_on) for i, v, runs_on in guards)
+            decided = tuple((i, bool(v[lane]) == instrs[i].guard[1]) for i, v in guards)
             if decided not in seen:
                 seen.add(decided)
                 yield dict(decided)
 
 
-# ---- S-to-T copies at TMEM teardown ----------------------------------------------------
+def _block(directives: str) -> list[int | None]:
+    """The block dimensions that a kernel's ``.reqntid`` lists (None for one that is no integer
+    literal); [] without one."""
+    block = _BLOCK.search(directives)
+    return [integer(d.strip()) for d in block[1].split(",")] if block else []
 
 
-def _blocking_wait(instrs, labels, i: int) -> bool:
-    """A parity wait/test in a spin that cannot fall through until its predicate is true.
-
-    A probe by itself (or a timed try_wait whose result is discarded) witnesses nothing.
-    Recognize `wait; @!ready bra wait` and CuTeDSL's `wait; @ready bra done; bra wait; done:`.
-    """
-    ins = instrs[i]
-    if ins.guard or not ins.opcode.startswith(("mbarrier.try_wait.", "mbarrier.test_wait.")):
-        return False
-    if i + 1 == len(instrs):
-        return False
-    branch = instrs[i + 1]
-    if not branch.opcode.startswith("bra") or not branch.guard:
-        return False
-    pred, sense = branch.guard
-    if pred != ins.operands[0]:
-        return False
-    target = _next(instrs, labels, i + 1, True)
-    if not sense:
-        return target == [i]
-    return (
-        target == [i + 3]
-        and i + 2 < len(instrs)
-        and instrs[i + 2].opcode in ("bra", "bra.uni")
-        and not instrs[i + 2].guard
-        and _next(instrs, labels, i + 2, True) == [i]
-    )
-
-
-@dataclass(frozen=True)
-class _BarrierAddress:
-    # An issuer's wait must use this pointer unchanged. A peer often constructs its own
-    # pointer into the same ring (the SMEM base, literal displacement and indexed mode).
-    pointer: str
-    offset: int
-    family: tuple[str, int, bool] | None
-
-
-def _barrier_addresses(instrs, accesses: dict[int, str]) -> dict[int, _BarrierAddress]:
-    """Match direct addresses and the same SMEM ring base + literal offset + 8*stage.
-
-    A ring family can identify a *possible* peer handoff, not a matching stage or phase.
-    Only look through single-definition registers; don't guess an alias for an unknown index.
-    """
-    definitions = {}
-    for ins in instrs:
-        for reg in _results(ins):
-            definitions[reg] = None if reg in definitions or ins.guard else ins
-
-    def parts(reg, seen):
-        op = definitions.get(reg)
-        if not op or reg in seen:
-            return reg, 0, ""
-        if op.opcode in ("add.s32", "add.u32", "add.s64", "add.u64"):
-            a, b = op.operands[1:]
-            for base, displacement in ((a, b), (b, a)):
-                delta = _integer(displacement)
-                stage = definitions.get(displacement)
-                indexed = stage and stage.opcode == "shl.b32" and stage.operands[-1] == "3"
-                if delta is not None or indexed:
-                    root, offset, index = parts(base, seen | {reg})
-                    if delta is not None:
-                        return root, offset + delta, index
-                    if not index:
-                        return root, offset, stage.operands[1]
-        return reg, 0, ""
-
-    addresses = {}
-    for i, operand in accesses.items():
-        address = re.fullmatch(r"\[(%r(?:d)?\d+|\d+)(?:\s*\+\s*(\d+))?\]", operand)
-        if address:
-            base, offset, stage = parts(address[1], set())
-            displacement = int(address[2] or 0)
-            # Without reaching definitions a register assigned in two roles is not a common
-            # base. Leave other address spellings (e.g. inline-asm locals) unrecognized.
-            stable = base not in definitions or definitions[base] is not None
-            family = (base, offset + displacement, bool(stage)) if stable else None
-            addresses[i] = _BarrierAddress(address[1], displacement, family)
-    return addresses
-
-
-def _publication_waits(instrs, labels, waits: dict) -> set[int]:
-    """Peer waits whose parity starts at zero, the freshly initialized barrier's phase.
-
-    A producer's EMPTY acquire starts at one: it can succeed *before* the first commit
-    and need never observe the final release. Don't count that loop as a peer handoff. On
-    forward CFG edges (before a loop's back edge), intersect known zero-valued registers;
-    only literals and unguarded moves establish zero. Unknown initial parity gets no credit.
-    This identifies candidate FULL waits, not the epoch they consume on every iteration.
-    """
-    incoming = {0: frozenset()}
-    publications = set()
+def _teardowns(instrs, labels, directives: str, teardown: int) -> set[int]:
+    """The barrier syncs that may be the TMEM teardown rendezvous, named barrier ``teardown``: by
+    that literal ID, or an ID register that may hold it in some thread, where its value follows
+    from the thread ID as guards' do (``_lane_states``), and wherever it is unknown. A reduction
+    (``barrier.red``) names the barrier in its second operand, after its result."""
+    syncs = {}
     for i, ins in enumerate(instrs):
-        if i not in incoming:
-            continue
-        zeros = incoming.pop(i)
-        if i in waits and ".parity." in ins.opcode:
-            parity = ins.operands[2]
-            if _integer(parity) == 0 or parity in zeros:
-                publications.add(i)
-        written = _results(ins)
-        out = zeros.difference(written)
-        if not ins.guard and ins.opcode.startswith("mov.") and len(ins.operands) == 2:
-            dst, src = ins.operands
-            if _integer(src) == 0 or src in zeros:
-                out = out | {dst}
-        for j in _next(instrs, labels, i, None if ins.guard else True):
-            if j > i:
-                incoming[j] = out if j not in incoming else incoming[j] & out
-    return publications
-
-
-def _copy_predicate(ins: _Instr, facts: frozenset, leader: bool) -> tuple[str, bool] | None:
-    """A predicate set by this thread's full-warp election or by negating a known predicate."""
-    if ins.opcode == "elect.sync" and _integer(ins.operands[-1]) in (-1, 0xFFFFFFFF):
-        predicate = ins.operands[0].partition("|")[2]
-        if predicate.startswith("%"):
-            return predicate, leader
-    if ins.opcode == "not.pred":
-        dst, src = ins.operands
-        if dst.startswith("%"):
-            if (src, True) in facts:
-                return dst, False
-            if (src, False) in facts:
-                return dst, True
-    return None
-
-
-def _copy_paths(
-    instrs,
-    labels,
-    decided,
-    stops,
-    leader: bool,
-    *,
-    start=0,
-    known=frozenset(),
-    commits=None,
-    waits=None,
-    peer_waits=(),
-    predecessors=None,
-):
-    """Reachable instructions and facts true on *every* arriving path. In the walk from an
-    issue, stop at a possible completion witness. Remember a branch's predicate until it is
-    rewritten, e.g. the same zero-trip test guarding the copy and the consuming loop."""
-    states, work, arrivals = {start: known}, [start], set()
-    while work:
-        i = work.pop()
-        ins, facts = instrs[i], states[i]
-        runs = (True,)
-        if ins.guard:
-            pred, value = ins.guard
-            if i in decided:
-                runs = (decided[i],)
-            elif (pred, value) in facts:
-                runs = (True,)
-            elif (pred, not value) in facts:
-                runs = (False,)
-            else:
-                runs = (False, True)
-        for run in runs:
-            out = facts
-            if ins.guard and ins.guard[0].startswith("%"):
-                out = out | {(ins.guard[0], ins.guard[1] == run)}
-            if run:
-                if i in stops:
-                    arrivals.add(i)
-                    continue
-                # A redefinition (including the next iteration of a loop) invalidates a fact.
-                predicate = _copy_predicate(ins, out, leader)
-                written = _results(ins)
-                out = frozenset(f for f in out if f[0] not in written)
-                if predicate is not None:
-                    out = out | {predicate}
-                if commits is not None and i in commits:
-                    addr = commits[i]
-                    if addr.family in peer_waits:
-                        continue
-                    out = out | {(addr.pointer, "barrier", addr.offset)}
-                if waits is not None and i in waits:
-                    addr = waits[i]
-                    if (addr.pointer, "barrier", addr.offset) in out:
-                        continue
-            for j in _next(instrs, labels, i, run):
-                if predecessors is not None:
-                    predecessors.setdefault(j, set()).add(i)
-                joined = out if j not in states else states[j] & out
-                if j not in states or joined != states[j]:
-                    states[j] = joined
-                    work.append(j)
-    return states, arrivals
-
-
-def _copy_drains(instrs, labels, directives, teardown):
-    """Look for a thread path from `tcgen05.cp` to teardown that can bypass every witnessed
-    commit. A later MMA, fence, unrelated wait, or wait::ld/st is not a completion witness.
-
-    A commit is a candidate when the issuer subsequently spin-waits on its barrier or another
-    participant can wait on its ring before teardown. This is a diagnostic, not proof of a
-    matched epoch: peer path feasibility, dynamic slots, parity and indirect handoffs are not
-    proved. The check does not depend on a copy atom, scale layout or loop trip count.
-    """
-    ends = {i for i, ins in enumerate(instrs) if _BARRIER_SYNC.match(ins.opcode) and _first_int(ins) == teardown}
-    if not ends:
-        return {}
-    waits = _barrier_addresses(
-        instrs,
-        {i: ins.operands[1] for i, ins in enumerate(instrs) if _blocking_wait(instrs, labels, i)},
-    )
-    commits = _barrier_addresses(
-        instrs,
-        {
-            i: ins.operands[0]
-            for i, ins in enumerate(instrs)
-            if ins.opcode
-            in (
-                "tcgen05.commit.cta_group::1.mbarrier::arrive::one.b64",
-                "tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64",
-            )
-        },
-    )
-    publications = _publication_waits(instrs, labels, waits)
-    copies = {i for i, ins in enumerate(instrs) if ins.opcode.startswith("tcgen05.cp.")}
-    # Exclude a uniquely attributed origin *before* findings at a common sink are merged.
-    # Missing or ambiguous attribution leaves the copy checked.
-    sites = Counter(instrs[i].source for i in copies)
-    copies = {i for i in copies if not instrs[i].unchecked_copy_drain or sites[instrs[i].source] != 1}
-    stops = ends.union(i for i, ins in enumerate(instrs) if ins.opcode in _RETURNS)
-    # A commit tracks only its issuing thread's operations. Repeated full-mask elect.sync
-    # picks the same leader; neither lane zero nor any other lane is specified by PTX.
-    leaders = (True, False) if any(ins.opcode == "elect.sync" for ins in instrs) else (False,)
-    participants, peer_groups = [], []
-    for decided in _threads(instrs, labels, directives):
-        possible_issues, possible_waits = set(), []
-        for leader in leaders:
-            predecessors = {}
-            paths, arrivals = _copy_paths(instrs, labels, decided, stops, leader, predecessors=predecessors)
-            # A peer which returns without reaching teardown cannot order deallocation.
-            toward = ends.intersection(arrivals)
-            work = list(toward)
-            while work:
-                earlier = predecessors.get(work.pop(), set()) - toward
-                toward.update(earlier)
-                work.extend(earlier)
-            possible_issues.update(copies.intersection(paths))
-            possible_waits.append({waits[i].family for i in toward & publications if waits[i].family is not None})
-            participants.append((decided, leader, paths))
-        # The two election alternatives need not represent distinct threads. Require that
-        # a peer class cannot issue the copy and can observe the commit in either alternative.
-        peer_groups.append((possible_issues, set.intersection(*possible_waits)))
-    findings = {}
-    for decided, leader, paths in participants:
-        for origin in copies.intersection(paths):
-            if decided.get(origin) is False:
-                continue
-            # Only a distinct participant can be the peer witness: a wait by the issuer
-            # *before* this copy (e.g. its acquire of an initially empty stage) cannot count.
-            peers = {a for issues, observers in peer_groups if origin not in issues for a in observers}
-            known = paths[origin]
-            if guard := instrs[origin].guard:
-                if (guard[0], not guard[1]) in known:
-                    continue
-                known = known | {guard}
-            _, arrivals = _copy_paths(
-                instrs,
-                labels,
-                decided,
-                stops,
-                leader,
-                start=origin + 1,
-                known=known,
-                commits=commits,
-                waits=waits,
-                peer_waits=peers,
-            )
-            for end in arrivals:
-                key = end, "copy-drain"
-                findings[key] = min(origin, findings.get(key, origin))
-    return findings
+        if (barrier := _cta_barrier(ins)) in ("sync", "red"):
+            position = 0 if barrier == "sync" else 1
+            if len(ins.operands) <= position:
+                raise ValueError(f"PTX line {ins.line}: barrier without an ID: {ins.text}")
+            syncs[i] = ins.operands[position]
+    found = {i for i, barrier in syncs.items() if integer(barrier) == teardown}
+    held = {i: barrier for i, barrier in syncs.items() if integer(barrier) is None}
+    if not held:
+        return found
+    dims = _block(directives)
+    one_dimensional = dims and None not in dims and all(d == 1 for d in dims[1:])
+    warps = range(dims[0] // 32) if one_dimensional else ()
+    specials = [_thread_registers(w, dims[0]) for w in warps]
+    if not one_dimensional or dims[0] % 32:  # threads whose ID is not known
+        specials.append({})
+    needed = _guard_inputs(instrs, held.values())
+    for special in specials:
+        states = _lane_states(instrs, labels, needed, special)
+        found |= {i for i, barrier in held.items() if i in states and teardown in states[i].get(barrier, (teardown,))}
+    return found
 
 
 # ---- bulk copies out of shared memory --------------------------------------------------
 
-# The CTA's shared memory is the second, source, state space of the copy.
-_READS_SHARED = re.compile(r"cp(?:\.reduce)?\.async\.bulk\..*(?:global|shared::cluster)\.shared::cta")
+_STATE_SPACES = frozenset(("global", "shared::cta", "shared::cluster"))
+_COMPLETIONS = {"mbarrier::complete_tx::bytes": "mbarrier", "bulk_group": "bulk_group"}
+_NOT_COPIES = ("commit_group", "wait_group", "prefetch")  # the cp.async.bulk instructions besides copies
+
+
+@dataclass(frozen=True)
+class BulkCopy:
+    """A ``cp.async.bulk`` or ``cp.reduce.async.bulk`` copy, tensor or not: its ``destination`` and
+    ``source`` state spaces, and the ``completion`` it signals, ``"mbarrier"``
+    (``mbarrier::complete_tx::bytes``) or ``"bulk_group"``."""
+
+    destination: str
+    source: str
+    completion: str
+
+
+def bulk_copy(opcode: str) -> BulkCopy | None:
+    """The bulk copy that ``opcode`` names, read from its qualifiers in any order: the first state
+    space it names is the destination, the second the source (PTX ISA 9.7.9.25). None for another
+    instruction, and for a bulk prefetch, ``commit_group`` or ``wait_group``. A bulk copy without
+    exactly two state spaces and one completion it knows raises ``ValueError``."""
+    head, dot, rest = opcode.partition(".async.bulk")
+    qualifiers = rest.split(".")[1:]
+    if (
+        head not in ("cp", "cp.reduce")
+        or not dot
+        or rest[:1] not in ("", ".")
+        or qualifiers[:1] in [[q] for q in _NOT_COPIES]
+    ):
+        return None
+    spaces = [q for q in qualifiers if q in _STATE_SPACES]
+    completions = [_COMPLETIONS[q] for q in qualifiers if q in _COMPLETIONS]
+    if len(spaces) != 2 or len(completions) != 1:
+        raise ValueError(f"unrecognized bulk copy {opcode!r}")
+    return BulkCopy(*spaces, *completions)
+
+
 _SHARED_STORE = re.compile(r"stmatrix\.|(?:st|atom|red)\.(?:(?!async\.)[\w:]+\.)*?shared(?:::\w+)?(?:\.|$)")
 # The earliest shared store since a proxy fence, bulk read since a commit, and committed bulk
 # read since a wait for every group.
@@ -936,10 +869,14 @@ _WRITTEN, _ISSUED, _GROUPED = range(3)
 def _bulk_transfer(ins: _Instr, index: int, state: tuple) -> tuple[tuple, list]:
     state, broken = list(state), []
     op = ins.opcode
-    if _READS_SHARED.match(op):
+    try:
+        copy = bulk_copy(op)
+    except ValueError as error:
+        raise ValueError(f"PTX line {ins.line}: {error}") from None
+    if copy is not None and copy.source == "shared::cta":
         if state[_WRITTEN] is not None:
             broken.append(("proxy", state[_WRITTEN]))
-        if "bulk_group" in op and state[_ISSUED] is None:  # else it completes on an mbarrier
+        if copy.completion == "bulk_group" and state[_ISSUED] is None:  # else it completes on an mbarrier
             state[_ISSUED] = index
     elif op == "cp.async.bulk.commit_group":
         reading = [i for i in (state[_ISSUED], state[_GROUPED]) if i is not None]
@@ -960,23 +897,23 @@ def _bulk_transfer(ins: _Instr, index: int, state: tuple) -> tuple[tuple, list]:
 def check_bulk_copies(ptx: str) -> list[Finding]:
     """``proxy`` and ``exit`` findings of every kernel in the PTX module ``ptx`` (see the module
     docstring), on the paths each of its threads can take. Raises like ``check_tcgen05_sync``."""
-    files, findings = _files(ptx), []
-    for name, first, body, directives in _kernels(ptx):
-        instrs, labels = _parse(body, first, files)
-        found: dict = {}
-        for decided in _threads(instrs, labels, directives) if instrs else ():
-            for key, origin in _may_analysis(instrs, labels, decided, _bulk_transfer, 3).items():
-                found[key] = min(origin, found.get(key, origin))
-        findings += _findings(name, instrs, found)
-    return findings
+    return _thread_findings(ptx, _bulk_transfer, 3)
 
 
 @contextmanager
-def capture_ptx(directory: Path | str) -> Iterator[Path]:
+def capture_ptx(directory: Path | str, *, lineinfo: bool = False) -> Iterator[Path]:
     """Dump the PTX of every CuTeDSL compile inside the block into ``directory`` (created),
     as ``<n>.sm_*.ptx``. Compile through ``compile_fn.__wrapped__(...)``: a cached kernel
-    produces no PTX."""
+    produces no PTX. ``lineinfo=True`` compiles with line information (the
+    ``unchecked("copy-drain")`` audit sites of ``check_tcgen05_sync`` need it): it adds
+    ``cute.GenerateLineInfo(True)`` to ``compat.COMPILE_OPTIONS``, which every ``compile_tvm_ffi``
+    compile passes. Both patches are process-global, so compiles in other threads
+    must not overlap the block. Wrap only ``__wrapped__`` compiles: a cached ``compile_fn`` call
+    that misses would store a line-info build under a key without line information."""
+    from cutlass import cute
     from cutlass.base_dsl.compiler import Compiler
+
+    from attn_gym.warpdrive import compat
 
     out = Path(directory)
     out.mkdir(parents=True, exist_ok=True)
@@ -992,11 +929,15 @@ def capture_ptx(directory: Path | str) -> Iterator[Path]:
         pipeline = pipeline.replace("cute-to-nvvm{", "cute-to-nvvm{" + option, 1)
         return original(self, module, pipeline, *args, **kwargs)
 
+    options = compat.COMPILE_OPTIONS
+    if lineinfo:
+        compat.COMPILE_OPTIONS = (*options, cute.GenerateLineInfo(True))
     Compiler.compile = compile_with_ptx
     try:
         yield out
     finally:
         Compiler.compile = original
+        compat.COMPILE_OPTIONS = options
 
 
 def read_ptx(path: Path | str) -> str:

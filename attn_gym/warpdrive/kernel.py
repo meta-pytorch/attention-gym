@@ -76,8 +76,10 @@ from attn_gym.warpdrive.protocol import (
     ProtocolError,
     ProtocolLog,
     RoleTrace,
+    begin_epilogue,
     compiling,
     current_trace,
+    end_epilogue,
     take_opt_outs,
     tracing_role,
     user_site,
@@ -471,9 +473,14 @@ SETTINGS = (
 
 @dataclass
 class TraceResults:
-    """Reports built during a trace; only a finished set can be saved with a compiled kernel."""
+    """Reports built during a trace. ``ready``: the trace finished, so ``describe()`` and the
+    trace tools can read them. ``final``: they also hold the opt-outs of the kernel's code after
+    ``run_roles()`` (``publish``), which only the end of a ``compile_tvm_ffi`` compile closes. A
+    cached record replaces reports that are not ready, and a final record also replaces ready
+    reports that are not final, without reporting its findings even when they differ."""
 
     ready: bool = False
+    final: bool = False
     tma: dict[str, TmaReport] = field(default_factory=dict)
     smem: dict[str, ResolvedBuffer] = field(default_factory=dict)
     alias: AliasReport | None = None
@@ -484,6 +491,11 @@ class TraceResults:
     ownership: dict[str, ownership.OwnershipReport] = field(default_factory=dict)
     liveness: Liveness | None = None
     trace_tags: list[str] = field(default_factory=list)  # globaltimer range names
+
+    def publish(self, epilogue: list[OptOut | FenceSkip]) -> None:
+        """Mark the reports final, with the opt-outs of the kernel's code after ``run_roles()``."""
+        self.opt_outs += epilogue
+        self.final = True
 
 
 # Kernel.get_or_build(): one instance per class and constructor call.
@@ -543,7 +555,8 @@ class _KernelType(type):
             except TypeError as error:
                 frozen = error
         object.__setattr__(kernel, "_ws_init_key", frozen)
-        # The builds jit_cache served this instance, valid for its life: nothing keyed changes.
+        # The builds jit_cache served this instance. Nothing keyed changes, but a memo hit restores
+        # no trace record, so _reset_trace empties it when it discards the reports those builds left.
         object.__setattr__(kernel, "__cute_memo__", {})
         object.__setattr__(kernel, "_ws_init", init)  # constructed: public attributes are fixed
         return kernel
@@ -830,7 +843,11 @@ class WarpSpecialized(metaclass=_KernelType):
         self._ws_fetch_keys = fetch_keys
 
     def _reset_trace(self):
-        """Start a trace with fresh reports, even if it fails before finishing."""
+        """Start a trace with fresh reports, even if it fails before finishing. Discarding a
+        finished trace's reports also empties the instance's ``jit_cache`` memo, whose hits restore
+        no record: the next call then goes through the cache lookup, which restores the build's."""
+        if vars(self).get("_ws_results") is not None and self._ws_results.ready:
+            object.__setattr__(self, "__cute_memo__", {})
         self._ws_results = TraceResults()
         self._ws_log = ProtocolLog() if self.trace_protocol else None
         # What a trace records for _finish_trace's checks.
@@ -1255,13 +1272,12 @@ class WarpSpecialized(metaclass=_KernelType):
         self._reset_trace()
         with indexing(self.checked):
             yield
-        self._ws_results.opt_outs += take_opt_outs()  # launch function opt-outs
 
     def __cute_trace_record__(self) -> TraceResults | None:
         """What a trace left for ``describe()``, pipeline plans and the trace-time warnings, as
-        plain data; None when this instance was not traced. ``jit_cache`` stores it beside the
-        compiled kernel and passes it to ``__cute_restore_trace__`` on every call it serves from
-        memory or disk."""
+        plain data; None when no trace of this instance finished. A direct ``cute.compile`` leaves a
+        record that is not final (``TraceResults``). ``jit_cache`` stores it beside the compiled
+        kernel and passes it to ``__cute_restore_trace__`` on every call it serves from memory or disk."""
         results = self._ws_results
         if not results.ready:
             return None
@@ -1270,16 +1286,21 @@ class WarpSpecialized(metaclass=_KernelType):
 
     def __cute_restore_trace__(self, record: TraceResults | None) -> None:
         """Load a cached build's trace record and report alias, fence and liveness findings.
-        An instance that traced, or already took a record, keeps its own. Restored
-        SMEM entries have no tensors: ``buffer()`` works only while tracing. The record holds
+        An instance keeps final reports, and ready ones unless the record is final: the reports of
+        a failed or direct compile give way to a ``compile_tvm_ffi`` build's. Only an instance
+        without ready reports reports the record's findings, so a repeated hit reports nothing,
+        and a final record replaces ready reports silently, even when its findings differ from
+        those the instance reported (a direct compile with other arguments). Restored SMEM
+        entries have no tensors: ``buffer()`` works only while tracing. The record holds
         everything ``describe()`` and the reports read, so restoring collects no roles: the
         cached-launch path stays cheap for a fresh instance (``describe()`` collects on demand)."""
         current = vars(self).get("_ws_results")
-        if record is None or (current is not None and current.ready):
+        ready = current is not None and current.ready
+        if record is None or (ready and (current.final or not record.final)):
             return
-        results = pickle.loads(pickle.dumps(record))  # this instance's own reports
-        self._ws_results = results
-        self._report_trace()
+        self._ws_results = pickle.loads(pickle.dumps(record))  # this instance's own reports
+        if not ready:
+            self._report_trace()
 
     def _trace_settings(self) -> tuple:
         """The trace settings that change the generated code (the compile key's part)."""
@@ -1472,6 +1493,7 @@ class WarpSpecialized(metaclass=_KernelType):
         # The kernel's role code has its own checked setting inside any compile_tvm_ffi, whose
         # exit restores the setting if this trace fails.
         if compiling():
+            end_epilogue()  # of the kernel traced before this one in the compile
             self._ws_checking_outside = set_checking(self.checked)
         else:
             take_opt_outs()  # a direct compile may follow an earlier failed trace
@@ -1749,6 +1771,10 @@ class WarpSpecialized(metaclass=_KernelType):
                 if not (report.copies or report.opted_out or report.unverified):
                     report.unverified.append("no TMA copy completes on a barrier taken from the layer (raw pointer?)")
         results.ready = True
+        if compiling():  # final once the code after run_roles() adds its opt-outs
+            begin_epilogue(results.publish)
+        # A direct cute.compile never publishes: its reports lack the epilogue's opt-outs, so a
+        # cache hit replaces them with a final record.
         self._report_trace()
         if self.checked and (unverified := [n for n, rep in results.tma.items() if rep.unverified]):
             details = "; ".join(f"{n}: {results.tma[n].status()}" for n in unverified)
