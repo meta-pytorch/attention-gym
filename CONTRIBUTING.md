@@ -24,7 +24,9 @@ We actively welcome your pull requests.
 3. If you've changed APIs, update the documentation.
 4. Ensure the test suite passes.
 5. Make sure your code lints.
-6. If you haven't already, complete the Contributor License Agreement ("CLA").
+6. If callers must change their code, or outputs change bits on purpose, add an `## Upgrading` or
+   `## Numerics` section to the PR description ([details](docs/developers/releasing.md)).
+7. If you haven't already, complete the Contributor License Agreement ("CLA").
 
 ## Contributor License Agreement ("CLA")
 In order to accept your pull request, we need you to submit a CLA. You only need

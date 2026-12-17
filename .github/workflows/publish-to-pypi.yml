@@ -119,6 +119,28 @@ jobs:
     - name: Publish distributions
       uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
 
+  release-notes:
+    name: Publish GitHub release notes
+    needs: publish-to-pypi
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: read
+
+    steps:
+    - name: Checkout repository with tags
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+    - name: Create or update the release
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+        RELEASE_TAG: ${{ github.ref_name }}
+      run: python3 .github/scripts/release_notes.py "$RELEASE_TAG" --publish
+
   verify-pypi-install:
     name: Verify PyPI installation
     needs: publish-to-pypi
