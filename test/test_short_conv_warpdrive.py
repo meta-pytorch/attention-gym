@@ -11,11 +11,12 @@ import torch
 pytest.importorskip("cutlass")
 
 import attn_gym.linear.short_conv.cute as cute_backend
-from attn_gym.linear.short_conv import backward, forward
-from attn_gym.linear.short_conv.cute import (
+from attn_gym.linear.short_conv import (
     ShortConvConfig,
+    backward,
     causal_conv1d,
     causal_conv1d_decode,
+    forward,
     paged_causal_conv1d,
 )
 

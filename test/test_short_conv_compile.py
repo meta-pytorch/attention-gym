@@ -7,7 +7,7 @@ import torch
 
 pytest.importorskip("cutlass")
 
-from attn_gym.linear.short_conv import cute
+from attn_gym.linear.short_conv import causal_conv1d, cute
 from attn_gym.linear.short_conv.ops import short_conv_decode_op, short_conv_paged_forward_op
 
 
@@ -77,7 +77,7 @@ def test_parallel_tuning_reuses_worker_compiles_for_training(tmp_path, monkeypat
         input_grad_configs=configs,
         weight_grad_configs=configs,
     )
-    torch.autograd.grad(cute.causal_conv1d(x, weight, kernel_options=tuned.kernel_options()), (x, weight), dy)
+    torch.autograd.grad(causal_conv1d(x, weight, kernel_options=tuned.kernel_options()), (x, weight), dy)
     for fn in compilers:
         info = fn.cache_info()
         assert info.currsize == len(configs), fn.__name__

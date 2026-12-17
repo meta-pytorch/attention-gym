@@ -14,16 +14,13 @@ import torch.nn.functional as F
 pytest.importorskip("cutlass")
 
 import attn_gym.linear.short_conv.cute as cute_backend
-from attn_gym.linear.short_conv import activations, backward
+from attn_gym.linear.short_conv import activations, backward, causal_conv1d, causal_conv1d_decode, paged_causal_conv1d
 from attn_gym.linear.short_conv.cute import (
     ShortConvConfig,
     ShortConvDecodeKernelOptions,
     ShortConvKernelOptions,
     ShortConvTunedConfig,
     _candidate_configs,
-    causal_conv1d,
-    causal_conv1d_decode,
-    paged_causal_conv1d,
     tune_causal_conv1d,
 )
 from attn_gym.linear.short_conv.ops import (
@@ -2713,7 +2710,7 @@ def test_short_conv_decode_validates_inputs_and_config(paged_short_conv_inputs):
         causal_conv1d_decode(x[:0], weight, state, state_indices=slots[:0])
     with pytest.raises(ValueError, match="weight must have shape"):
         causal_conv1d_decode(x, weight[:-1], state, state_indices=slots)
-    with pytest.raises(ValueError, match="CUDA FP16, BF16, or FP32 tensor with contiguous channels"):
+    with pytest.raises(ValueError, match="FP16, BF16, or FP32 tensor with contiguous channels"):
         causal_conv1d_decode(x.double(), weight, state, state_indices=slots)
     with pytest.raises(ValueError, match="contiguous channels"):
         causal_conv1d_decode(x.t().contiguous().t(), weight, state, state_indices=slots)
@@ -3161,6 +3158,9 @@ def test_short_conv_decode_folds_sequences_past_grid_limit():
     torch.manual_seed(131)
     channels, width = 1032, 4
     weight = torch.randn(channels, width, device="cuda", dtype=torch.bfloat16)
+    # The default decode schedule may depend on the sequence count (H100 narrows small batches),
+    # so pin one schedule to count only the grid-folding specializations.
+    kernel_options = {"forward_config": ShortConvTunedConfig.default(weight.dtype).forward}
     for sequences, specializations in _SEQUENCE_COUNT_CLASSES:
         x = torch.randn(sequences, channels, device="cuda", dtype=weight.dtype)
         state = torch.randn(sequences + 1, width - 1, channels, device="cuda", dtype=x.dtype)
@@ -3168,7 +3168,13 @@ def test_short_conv_decode_folds_sequences_past_grid_limit():
         history, expected_state = _decode_history_reference(x, state, slots, resumed)
 
         actual = causal_conv1d_decode(
-            x, weight, state, activation="silu", state_indices=slots, has_initial_state=resumed
+            x,
+            weight,
+            state,
+            activation="silu",
+            state_indices=slots,
+            has_initial_state=resumed,
+            kernel_options=kernel_options,
         )
 
         expected = _reference(history, weight)[:, -1]
