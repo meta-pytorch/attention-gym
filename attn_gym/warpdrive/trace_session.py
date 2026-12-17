@@ -58,6 +58,52 @@ def _roles(kernel) -> list:
     return kernel._ws_roles
 
 
+def _cta_views(kernel) -> tuple | None:
+    cta_view = getattr(kernel, "_cta_view", None)
+    cluster = getattr(kernel, "cluster", None)
+    if cta_view is None or cluster is None:
+        return None
+    return tuple(cta_view(rank) for rank in range(cluster.size))
+
+
+def _role_lookup(kernel, *, first_warp_only: bool = False):
+    """Return ``(cta, warp) -> RoleInstance | None`` for rank-aware trace lookup.
+
+    Disjoint-CTA roles (such as ``work.scheduler`` on rank 0 and ``work.relay`` on peer ranks)
+    share a hardware warp, so warp-only maps would mislabel one as the other.
+    """
+    views = _cta_views(kernel)
+    if views is not None:
+        cluster_size = len(views)
+        by_rank = [{r.first_warp: r for r in view.roles} if first_warp_only else view.by_warp for view in views]
+
+        def lookup(cta: tuple[int, ...], warp: int | None):
+            if warp is None:
+                return None
+            return by_rank[cta[0] % cluster_size if cta else 0].get(warp)
+
+        return lookup
+
+    cluster = getattr(kernel, "cluster", None)
+    cluster_size = cluster.size if cluster is not None else 1
+    ctas_fn = getattr(cluster, "ctas", None)
+    table: dict[tuple[int, int], object] = {}
+    for role in _roles(kernel):
+        ranks = ctas_fn(getattr(role, "cta", "all")) if ctas_fn is not None else tuple(range(cluster_size))
+        warps = (role.first_warp,) if first_warp_only else getattr(role, "warps", (role.first_warp,))
+        for rank in ranks:
+            for warp in warps:
+                table[rank, warp] = role
+
+    def fallback_lookup(cta: tuple[int, ...], warp: int | None):
+        if warp is None:
+            return None
+        rank = cta[0] % cluster_size if cta else 0
+        return table.get((rank, warp))
+
+    return fallback_lookup
+
+
 @contextmanager
 def capture(kernel, num_ctas: int, trace_path, device) -> Iterator[ProfileSession]:
     roles = _roles(kernel)
@@ -69,9 +115,11 @@ def capture(kernel, num_ctas: int, trace_path, device) -> Iterator[ProfileSessio
         device=device,
     ) as session:
         yield session
-    lanes = {r.first_warp: r.name for r in roles}
+    role_at = _role_lookup(kernel)
     counts = Counter((item.cta, item.warp) for item in session.ranges)
-    full = sorted({lanes[warp] for (_, warp), n in counts.items() if n >= capacity})
+    full = sorted(
+        {role.name for (cta, warp), n in counts.items() if n >= capacity and (role := role_at(cta, warp)) is not None}
+    )
     if full:
         warnings.warn(
             f"warpdrive trace: role(s) {full} filled their {capacity} records in some CTA; "
@@ -345,6 +393,21 @@ class _ChannelInfo:
     uniform_epochs: bool
     prod_non_join: bool = False
     cons_non_join: bool = False
+    cluster_size: int = 1
+    producers_by_rank: dict[int, tuple[str, ...]] | None = None
+    consumers_by_rank: dict[int, tuple[str, ...]] | None = None
+
+    def producers_for(self, cta: tuple[int, ...]) -> tuple[str, ...]:
+        if self.producers_by_rank is None:
+            return self.producers
+        rank = cta[0] % self.cluster_size if cta else 0
+        return self.producers_by_rank.get(rank, self.producers)
+
+    def consumers_for(self, cta: tuple[int, ...]) -> tuple[str, ...]:
+        if self.consumers_by_rank is None:
+            return self.consumers
+        rank = cta[0] % self.cluster_size if cta else 0
+        return self.consumers_by_rank.get(rank, self.consumers)
 
 
 def _outermost_non_wait_names(track: list[Range]) -> set[str]:
@@ -371,15 +434,14 @@ def _role_metadata(
     role_first_warp: dict[str, int] = {}
     role_order: dict[str, int] = {}
     if kernel is not None:
-        warp_to_role: dict[int, str] = {}
+        role_at = _role_lookup(kernel)
         for order, role in enumerate(_roles(kernel)):
             role_first_warp[role.name] = role.first_warp
             role_order[role.name] = order
-            for warp in getattr(role, "warps", (role.first_warp,)):
-                warp_to_role[warp] = role.name
         for item in ranges:
-            if item.warp in warp_to_role:
-                track_roles[item.cta, item.warp] = warp_to_role[item.warp]
+            role = role_at(item.cta, item.warp)
+            if role is not None:
+                track_roles[item.cta, item.warp] = role.name
         return track_roles, role_first_warp, role_order
     by_track: dict[tuple[tuple[int, ...], int], list[Range]] = defaultdict(list)
     for item in ranges:
@@ -401,21 +463,54 @@ def _channel_metadata(kernel) -> dict[str, _ChannelInfo]:
         return {}
     raw_chans = getattr(kernel, "_ws_chans", None) or {}
     cluster = getattr(kernel, "cluster", None)
-    cluster_is_single = cluster is None or getattr(cluster, "size", 1) == 1
+    cluster_size = getattr(cluster, "size", 1) if cluster is not None else 1
+    views = _cta_views(kernel)
+    ctas_fn = getattr(cluster, "ctas", None)
     info: dict[str, _ChannelInfo] = {}
     for cname, ch in raw_chans.items():
         prods = tuple(p.name for p, _ in ch.producers)
         cons = tuple(c.name for c, _ in ch.consumers)
         scope = getattr(ch, "scope", None)
-        cta_local = not scope.pair if scope is not None else cluster_is_single
+        cta_local = not scope.pair if scope is not None else cluster_size == 1
         sharing = getattr(ch, "sharing", None)
         prod_non_join = callable(sharing) and sharing("producer") != Sharing.JOIN
         cons_non_join = callable(sharing) and sharing("consumer") != Sharing.JOIN
         owned_epochs = getattr(ch, "owned_epochs", prod_non_join or cons_non_join)
         fixed = getattr(ch, "fixed", False)
         slot_bound = any(slot is not None for _, slot in (*ch.producers, *ch.consumers))
-        uniform = cta_local and not fixed and not owned_epochs and not slot_bound and len(prods) == 1 and bool(cons)
-        info[cname] = _ChannelInfo(ch.n, prods, cons, uniform, prod_non_join, cons_non_join or fixed or slot_bound)
+        prods_by_rank = cons_by_rank = None
+        if cta_local and cluster_size > 1:
+            if views is not None:
+                prods_by_rank = {rank: tuple(p.name for p in views[rank].producers(ch)) for rank in range(cluster_size)}
+                cons_by_rank = {rank: tuple(c.name for c in views[rank].consumers(ch)) for rank in range(cluster_size)}
+            elif ctas_fn is not None:
+                prods_by_rank = {
+                    rank: tuple(p.name for p, _ in ch.producers if rank in ctas_fn(getattr(p, "cta", "all")))
+                    for rank in range(cluster_size)
+                }
+                cons_by_rank = {
+                    rank: tuple(c.name for c, _ in ch.consumers if rank in ctas_fn(getattr(c, "cta", "all")))
+                    for rank in range(cluster_size)
+                }
+        if prods_by_rank is not None and cons_by_rank is not None:
+            active_ranks = [r for r in range(cluster_size) if prods_by_rank[r] or cons_by_rank[r]]
+            single_prod = bool(active_ranks) and all(
+                len(prods_by_rank[r]) == 1 and bool(cons_by_rank[r]) for r in active_ranks
+            )
+        else:
+            single_prod = len(prods) == 1 and bool(cons)
+        uniform = cta_local and not fixed and not owned_epochs and not slot_bound and single_prod
+        info[cname] = _ChannelInfo(
+            ch.n,
+            prods,
+            cons,
+            uniform,
+            prod_non_join,
+            cons_non_join or fixed or slot_bound,
+            cluster_size,
+            prods_by_rank,
+            cons_by_rank,
+        )
     return info
 
 
@@ -542,21 +637,23 @@ def _wait_args(item: Range, role: str, channels: dict[str, _ChannelInfo]) -> dic
         return args
     info = channels.get(ch)
     if info is not None:
-        prods, cons = ", ".join(info.producers), ", ".join(info.consumers)
+        rank_prods = info.producers_for(item.cta)
+        rank_cons = info.consumers_for(item.cta)
+        prods, cons = ", ".join(rank_prods), ", ".join(rank_cons)
         args.update(ring_depth=info.depth, producers=prods, consumers=cons)
         if kind in _DATA_WAIT_OPS:
             if prods:
-                args["waiting_on"] = f"one of {prods}" if info.prod_non_join and len(info.producers) > 1 else prods
+                args["waiting_on"] = f"one of {prods}" if info.prod_non_join and len(rank_prods) > 1 else prods
             src_desc = (
                 f"{prods} (rotating ownership)"
-                if info.prod_non_join and len(info.producers) > 1
+                if info.prod_non_join and len(rank_prods) > 1
                 else (prods or "external producer")
             )
             args["meaning"] = f"{role} waiting for data from {src_desc} on {ch} (depth={info.depth})"
         elif kind in ("acquire", "tail"):
             if cons:
-                args["waiting_on"] = f"one of {cons}" if info.cons_non_join and len(info.consumers) > 1 else cons
-            freed_by = f"one of {cons}" if info.cons_non_join and len(info.consumers) > 1 else cons
+                args["waiting_on"] = f"one of {cons}" if info.cons_non_join and len(rank_cons) > 1 else cons
+            freed_by = f"one of {cons}" if info.cons_non_join and len(rank_cons) > 1 else cons
             freed = f", freed by {freed_by}" if cons else ""
             action = "waiting for empty slot" if kind == "acquire" else "draining outstanding slots"
             args["meaning"] = f"{role} {action} on {ch} (depth={info.depth}){freed}"
@@ -732,23 +829,22 @@ def _blocking_flows(
             continue
         dst_idx = next_work_after.get(idx, idx)
         dst_start = slices[dst_idx].item.start_ns
+        rank_prods = info.producers_for(item.cta)
+        rank_cons = info.consumers_for(item.cta)
         src_idx: int | None = None
-        if kind in _DATA_WAIT_OPS:
-            prod = info.producers[0]
+        if kind in _DATA_WAIT_OPS and len(rank_prods) == 1:
+            prod = rank_prods[0]
             pevs = op_events.get((item.cta, prod, ch, "acquire"), ())
             if occ < len(pevs) and pevs[occ].end_ns <= item.end_ns:
                 before_ns = min(item.end_ns, pevs[occ + 1].start_ns) if occ + 1 < len(pevs) else item.end_ns
                 src_idx = _find_last_work(item.cta, prod, pevs[occ].end_ns, before_ns, dst_start)
         elif (
-            kind == "acquire"
-            and occ >= info.depth
-            and len(info.consumers) == 1
-            and role_num_warps.get(info.consumers[0], 1) == 1
+            kind == "acquire" and occ >= info.depth and len(rank_cons) == 1 and role_num_warps.get(rank_cons[0], 1) == 1
         ):
             # Only single-warp single-consumer rings have an unambiguous slot releaser
             # without release timestamps.
             target_occ = occ - info.depth
-            con = info.consumers[0]
+            con = rank_cons[0]
             cevs = op_events.get((item.cta, con, ch, "wait"), ())
             if target_occ < len(cevs) and cevs[target_occ].end_ns <= item.end_ns:
                 before_ns = (
@@ -861,9 +957,13 @@ def _add_trace_counters(
     )
     for ch, _ in uniform_stalls.most_common(6):
         info = channels[ch]
-        prod = info.producers[0]
         occ_events: list[tuple[int, int]] = []
         for cta in ctas:
+            rank_prods = info.producers_for(cta)
+            rank_cons = info.consumers_for(cta)
+            if len(rank_prods) != 1 or not rank_cons:
+                continue
+            prod = rank_prods[0]
             prod_warp = role_first_warp.get(prod)
             if prod_warp is None:
                 continue
@@ -873,7 +973,7 @@ def _add_trace_counters(
             # Use the latest matching wait across all recorded warps of each consumer role.
             consumer_warp_lists: list[list[Range]] = []
             missing_consumer = False
-            for con in info.consumers:
+            for con in rank_cons:
                 con_lists = [
                     op_events_by_warp[cta, con, w, ch, "wait"]
                     for w in warps_for_role.get((cta, con), ())
@@ -897,7 +997,9 @@ def _add_trace_counters(
                 occ_events.append((pickup_end - origin, -1))
         if not occ_events:
             continue
-        prods, cons = ",".join(info.producers), ",".join(info.consumers)
+        label_prods = info.producers_for(ctas[0]) if len(ctas) == 1 else info.producers
+        label_cons = info.consumers_for(ctas[0]) if len(ctas) == 1 else info.consumers
+        prods, cons = ",".join(label_prods), ",".join(label_cons)
         stall_parts = []
         if wait_stalls[ch]:
             stall_parts.append(f"{cons} waited {wait_stalls[ch] / 1e3:.1f}us for data")
@@ -1134,15 +1236,24 @@ def role_tracks(ranges: list[Range], kernel, origin_ns: int) -> list[list]:
     ``n`` deep inside them, such as ``trace_region``s, on ``"<role> +n"``; a range with its
     enclosing range's span nests inside it, the role's own range outermost. Ranges recorded by no
     role's first warp (compact records) are skipped."""
-    roles = {r.first_warp: r for r in _roles(kernel)}
+    role_at = _role_lookup(kernel, first_warp_only=True)
     # Ranges nest per recording unit (the whole cta tuple); rows name the CTA by cta[0].
     by_warp: dict[tuple[tuple[int, ...], int], list[Range]] = defaultdict(list)
+    roles_by_track: dict[tuple[tuple[int, ...], int], object] = {}
     for item in ranges:
-        if item.warp in roles:
-            by_warp[item.cta, item.warp].append(item)
+        if item.warp is None:
+            continue
+        key = (item.cta, item.warp)
+        role = roles_by_track.get(key)
+        if role is None:
+            role = role_at(item.cta, item.warp)
+            if role is None:
+                continue
+            roles_by_track[key] = role
+        by_warp[key].append(item)
     rows = []
     for (cta, warp), items in sorted(by_warp.items()):
-        role = roles[warp]
+        role = roles_by_track[cta, warp]
         first, last = role.warps[0], role.warps[-1]
         outer = f"{role.name} w{first}" + (f"-{last}" if last != first else "")
         items.sort(key=lambda r: (r.start_ns, -r.end_ns, r.name != role.name))

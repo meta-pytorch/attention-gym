@@ -92,12 +92,19 @@ function ctaMap(ref, item) {
   item.ctas.forEach((cta, rank) => {
     const y = 8 + rank * rowH;
     let crowded = 0; // names wider than their warps drop to lower lines in turn
+    const activeWarps = new Set();
+    roles.forEach(([, r]) => {
+      if (r.ctas[rank].here) r.warps.forEach((w) => activeWarps.add(w));
+    });
     g += `<text x="0" y="${y + 15}" class="map-cta">${escapeText(cta.label)}</text>`;
     for (let w = 0; w < item.num_warps; w++) {
       g += `<rect class="map-warp" x="${xOf(w)}" y="${y}" width="${cell - 3}" height="20" rx="2"/>`;
     }
     roles.forEach(([id, r]) => {
       const here = r.ctas[rank].here, first = r.warps[0], last = r.warps[r.warps.length - 1];
+      // Disjoint-CTA roles (e.g. work.scheduler and work.relay) share a warp: skip absent
+      // overlays where an active role owns that warp on this rank.
+      if (!here && r.warps.some((w) => activeWarps.has(w))) return;
       const cls = "map-role" + (id === ref ? " me" : "") + (here ? "" : " absent");
       const right = xOf(last) + cell - 3;
       g += `<rect class="${cls}" x="${xOf(first)}" y="${y}" width="${right - xOf(first)}" height="20" rx="2"/>`;

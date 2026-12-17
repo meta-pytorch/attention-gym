@@ -274,11 +274,21 @@ def _role_box(n, r, kernel) -> _Box:
 
 def _placement(cluster, cta: str) -> tuple[str, str]:
     """Badge and sentence for a ``cta=`` placement, from the ranks it resolves to."""
-    if len(cluster.ctas(cta)) == cluster.size:  # includes cta="leader" without pairs
+    ranks = cluster.ctas(cta)
+    if len(ranks) == cluster.size:  # includes cta="leader" without pairs
         return f"all {cluster.size} CTAs", "runs on every CTA of the cluster"
     if cta == "leader":
         return "leader CTA", "runs on the leader CTA of each MMA pair"
-    return "rank 0", "runs on cluster rank 0 only"
+    if cta == "rank0":
+        return "rank 0", "runs on cluster rank 0 only"
+    if cta == "peers":
+        if is_pair(cluster):
+            return "peer CTA", "runs on the peer CTA (rank 1)"
+        return "peer CTAs", f"runs on peer CTAs (ranks {ranks[0]}\u2013{ranks[-1]})"
+    if cta == "peer_leaders":
+        listed = ", ".join(str(r) for r in ranks)
+        return "peer leaders", f"runs on non-zero pair leaders (ranks {listed})"
+    return cta, f"runs on cluster ranks {list(ranks)}"
 
 
 def _chip_badges(names: list[str], kernel, ch, override_differs: bool | None) -> list[tuple[str, str]]:

@@ -92,14 +92,18 @@ output store finishes. It matters where the epilogue is long relative to the mai
 (short-K pairs); the second accumulator stage matters more, most where the epilogue is as
 long as the mainloop.
 
-Work-ring scope is a tile-boundary cost too: ordering consumer reads before rank 0's next remote
+Work-ring scope is a tile-boundary cost too: ordering peer reads before rank 0's next remote
 `st.async` refill requires `remote_scope="cluster"` (paired cluster-scope remote releases and
-cluster-scope acquire waits; PTX ISA 9.5 §9.7.15.16.19 Example 4). On SM103 both cluster-scope
-releases and cluster-scope waits emit `MEMBAR.ALL.GPU` in SASS; using `Warps` (one elected lane
-per warp, `@P0 MEMBAR.ALL.GPU`) and keeping local rank-0 arrivals CTA-scoped ([scheduling](scheduling.md))
-avoids per-thread release membars (measured GB300 `PersistentGemm(tile_n=256, ClusterLaunchControl)`:
-`CtaPair` short-K `2048x2048x1024` 60.9 → 66.2 µs / +8.7%, med-K `4096x4096x4096` 93.4 → 94.4 µs / +1.1%,
-`Cluster(2,2,pair=True)` short-K 83.7 → 100.6 µs / +20.2%).
+cluster-scope acquire waits; PTX ISA 9.5 §9.7.15.16.19 Example 4). On SM103, cluster-scope
+remote releases emit `MEMBAR.ALL.GPU` in SASS (draining in-flight GMEM traffic on whichever warp
+executes them), whereas cluster-scope acquire waits emit predicated `CCTL.IVALL`. Broadcast
+schedules therefore relay peer items through the otherwise-idle peer scheduler warp (`work.relay`
+over `work_cluster`, [scheduling](scheduling.md)), keeping worker roles (`load`, `mma`, `epilogue`)
+on CTA-local `work_ring` with zero worker `MEMBAR.ALL.GPU` releases (matched GB300
+`PersistentGemm(tile_n=256, ClusterLaunchControl)` CUDA-graph medians vs direct worker cluster
+releases: `4096×4096×256` 11.00 vs 13.10 µs (−16.0%) on `CtaPair` and 11.06 vs 13.26 µs (−16.6%)
+on `Cluster(2,2,pair=True)`; `4096×4096×1024` 23.30 vs 23.67 µs (−1.6%) and 24.32 vs 24.72 µs
+(−1.6%)).
 
 </details>
 

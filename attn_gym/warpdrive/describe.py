@@ -482,9 +482,17 @@ def _streams(kernel) -> str:
     for name, st in kernel._ws_streams.items():
         pad = " " * (2 + len(name) + 2)
         lines.append(f"  {name}  {st.describe()}")
-        sched = next((r for r in kernel._ws_roles if r.fn is scheduler_role), None)
+        sched = next(
+            (r for r in kernel._ws_roles if r.fn is scheduler_role and r.role == f"{name}.scheduler"),
+            None,
+        )
+        relay = None
         if sched is not None:
-            lines.append(f"{pad}scheduler warp {sched.first_warp} broadcasts over {st._channel_name(name, 'ring')}")
+            relay = next((r for r in kernel._ws_roles if r.role == f"{name}.relay"), None)
+            extra = f" (peer relay via {st._channel_name(name, 'cluster')})" if relay is not None else ""
+            lines.append(
+                f"{pad}scheduler warp {sched.first_warp} broadcasts over {st._channel_name(name, 'ring')}{extra}"
+            )
         else:
             grid = ""
             if _tile_grid(st):
@@ -497,7 +505,8 @@ def _streams(kernel) -> str:
                     }[st.schedule.grid]
                 )
             lines.append(f"{pad}decoded locally in every role{grid}")
-        users = [r for r in st.roles if sched is None or r != sched.name]
+        internal = {r.name for r in (sched, relay) if r is not None}
+        users = [r for r in st.roles if r not in internal]
         lines.append(f"{pad}roles: {', '.join(users)}")
     return "\n".join(lines)
 

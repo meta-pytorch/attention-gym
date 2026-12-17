@@ -296,11 +296,11 @@ def check(kernel, roles: list[RoleEvents]) -> dict:
         used_by = [instances[r] for r in dict.fromkeys(used["sync"] + used["arrive"])]
         native = [instances[r] for r in used["native"] if r in instances]
         for rank in range(kernel.cluster.size):
-            in_rank = [r for r in kernel._ws_roles if rank in kernel.cluster.ctas(r.cta)]
-            here = [r for r in used_by if r in in_rank]
+            view = kernel._cta_view(rank)
+            here = [r for r in used_by if r.name in view.role_names]
             total = sum(r.num_threads for r in here)
             where = f" in CTA rank {rank}" if kernel.cluster.size > 1 else ""
-            if not (outside or any(r in in_rank for r in native)):
+            if not (outside or any(r.name in view.role_names for r in native)):
                 if 0 < total < nb.threads:
                     raise ProtocolError(
                         f"NamedBarrier {name} counts {nb.threads} threads, but the roles "
@@ -309,7 +309,7 @@ def check(kernel, roles: list[RoleEvents]) -> dict:
                     )
                 continue
             # Native callers can be any thread that runs here (a role, or kernel code).
-            runs = kernel.num_threads if outside else sum(r.num_threads for r in in_rank)
+            runs = kernel.num_threads if outside else sum(r.num_threads for r in view.roles)
             if runs < nb.threads:
                 raise ProtocolError(
                     f"NamedBarrier {name} counts {nb.threads} threads, but only {runs} run "

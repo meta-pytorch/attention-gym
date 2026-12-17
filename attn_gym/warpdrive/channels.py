@@ -324,6 +324,8 @@ class Channel:
     release_fence_overridden: bool = field(default=False, init=False, repr=False)
     # Layer-owned channels (the scheduler's rings) publish without TMA copies.
     internal: bool = field(default=False, init=False, repr=False)
+    # Per-CTA local channel whose roles differ by rank (the clustered local work ring).
+    local_only: bool = field(default=False, init=False, repr=False)
     # ``buffer`` normalized to {name: SmemBuffer}; a single buffer is keyed by its plan name.
     buffers: dict = field(default_factory=dict, init=False, repr=False)
     # sync="named": a NamedBarrier per slot for each side, allocated by the kernel.

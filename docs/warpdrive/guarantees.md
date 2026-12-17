@@ -251,7 +251,7 @@ What the layer supplies, checks and leaves to you:
 
 12. <a id="hardware-assumptions"></a>**Hardware assumptions.** Channels assume `tcgen05`
     completion orders MMA SMEM reads before later generic writes (PTX states this proxy ordering
-    for `cp.async.bulk` and `wgmma`, not `tcgen05`). Cross-CTA generic-memory reuse (`work_ring`
+    for `cp.async.bulk` and `wgmma`, not `tcgen05`). Cross-CTA generic-memory reuse (`work_cluster`
     `st.async` refills, multicast `Tma -> Threads/Warps`, and any channel with
     `remote_scope="cluster"`) uses paired cluster-scope remote releases
     (`mbarrier.arrive.release.cluster.shared::cluster`) and cluster-scope acquire waits

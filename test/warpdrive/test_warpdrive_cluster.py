@@ -3,6 +3,7 @@
 GEMM and FA4 run on CTA pairs and larger clusters under every schedule.
 """
 
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -163,15 +164,21 @@ def test_pair_gemm_declared_graph():
     acc = op.acc.scope
     assert acc.full_counts == {0: [1, 1], 1: [1, 1]} and acc.full_mask == 0b11
     assert acc.empty_ctas == (0,) and acc.empty_counts[0] == [256, 256]
-    # The leader's scheduler publishes into both CTAs (st.async bytes), and one elected lane per
-    # consumer warp releases the leader's slot with cluster scope on remote arrivals: epilogue and
-    # load in both CTAs, the leader-only MMA and scheduler once: 2 x (4 + 1) + 1 + 1.
+    # The leader's scheduler publishes locally into its own CTA-local work_ring and over the
+    # cluster-scoped work_cluster relay to the peer's idle scheduler warp (work.relay), keeping
+    # cluster-scope releases off epilogue, load, and MMA.
     assert "  6      work.scheduler    40  leader\n" in text
-    assert "  work_ring  Ring(2)  work.scheduler -> epilogue, load, mma, work.scheduler\n" in text
-    assert "scope     pair-scoped, remote_scope cluster\n             storage   buffer work_ring\n" in text
+    assert "  6      work.relay        40  peers\n" in text
+    assert "  work_ring     Ring(2)  work.scheduler, work.relay -> epilogue, load, mma, work.scheduler\n" in text
+    assert "scope     CTA-local\n                storage   buffer work_ring\n" in text
+    assert "  work_cluster  Ring(2)  work.scheduler -> work.relay\n" in text
+    assert "scope     pair-scoped, remote_scope cluster\n                storage   buffer work_cluster\n" in text
     work = op._ws_chans["work_ring"].scope
-    assert work.full_counts == {0: [1, 1], 1: [1, 1]} and work.tx == 16
-    assert work.empty_ctas == (0,) and work.empty_counts[0] == [12, 12]
+    assert not work.pair and work.full_counts == {0: [32, 32], 1: [32, 32]}
+    assert work.empty_counts == {0: [224, 224], 1: [160, 160]}
+    relay = op._ws_chans["work_cluster"].scope
+    assert relay.pair and relay.full_ctas == (1,) and relay.full_counts[1] == [1, 1] and relay.tx == 16
+    assert relay.empty_ctas == (0,) and relay.empty_counts[0] == [1, 1]
     assert not op._ws_chans["work_clc"].scope.pair
 
 
@@ -187,16 +194,18 @@ def test_2x2_gemm_declared_graph():
     assert ab.empty_counts == {r: [2] * op.ab.n for r in range(4)}
     # The accumulator stays per pair: each leader commits into its own pair's CTAs.
     assert op.acc.scope.empty_targets == {0: (0,), 1: (0,), 2: (2,), 3: (2,)}
-    # One scheduler per cluster (rank 0) publishes to all four CTAs; one elected lane per stream
-    # warp of every CTA releases rank 0's slot: 4 x (4 + 1) for epilogue and load, 2 x 1 for the
-    # leaders' MMA warps, 1 for the scheduler.
+    # One scheduler per cluster (rank 0) publishes locally to rank 0's work_ring and relays to
+    # ranks 1..3 via work_cluster, where each peer's work.relay copies into its CTA-local work_ring.
     work = op._ws_chans["work_ring"].scope
-    assert work.full_ctas == (0, 1, 2, 3) and work.empty_counts[0] == [23, 23]
+    assert not work.pair and work.empty_counts == {0: [224, 224], 1: [160, 160], 2: [192, 192], 3: [160, 160]}
+    relay = op._ws_chans["work_cluster"].scope
+    assert relay.pair and relay.full_ctas == (1, 2, 3) and relay.empty_counts[0] == [3, 3]
     assert "  cluster  cluster 2 x 2 (M x N), tcgen05 CtaGroup.TWO, leaders = even ranks" in text
     assert "full      rank 0 1 x6, rank 2 1 x6, tx 61440 B (leader-armed)\n" in text
     assert "scope     cross-CTA, multicast n, release_mask 0b1111, tail\n" in text
     assert "commit_mask rank 0 0b0011, rank 2 0b1100" in text
     assert "  6      work.scheduler    40  rank0\n" in text
+    assert "  6      work.relay        40  peers\n" in text
 
 
 def test_flat_2x2_multicasts_both_operands():
@@ -827,8 +836,21 @@ def test_cluster_remote_scope_emits_acquire_cluster_waits_and_local_cta_arrives(
         cute.compile(op)
     ptx = dumped_ptx(tmp_path)
     assert "mbarrier.try_wait.parity.acquire.cluster.shared::cta" in ptx
+    cluster_hint = re.findall(
+        r"mbarrier\.try_wait\.parity\.acquire\.cluster\.shared::cta\.b64\s+%p\d+,\s*\[[^\]]+\],\s*[^,;\n]+,\s*([^;\n]+);",
+        ptx,
+    )
     if wait_mode == "suspend":
-        assert ", 10000000;" in ptx
+        assert cluster_hint, "expected 4-operand cluster try_wait with suspend hint"
+        for op_hint in cluster_hint:
+            op_hint = op_hint.strip()
+            assert (
+                op_hint == "10000000"
+                or f"mov.b32 \t{op_hint}, 10000000;" in ptx
+                or f"mov.b32 {op_hint}, 10000000;" in ptx
+            )
+    else:
+        assert not cluster_hint
     assert "mbarrier.arrive.release.cluster.shared::cluster" in ptx
     # Local arrivals stay CTA-scoped (never cluster-scoped on shared::cta).
     assert "mbarrier.arrive.release.cluster.shared::cta" not in ptx
@@ -856,3 +878,220 @@ def test_cluster_acquire_waits_isolated_for_work_ring_and_tmem_teardown(
     ptx = compile_ptx(tmp_path, compile_persistent_gemm, op)
     assert "mbarrier.try_wait.parity.acquire.cluster.shared::cta" in ptx
     assert "mbarrier.arrive.release.cluster.shared::cluster" in ptx
+    if name == "work_ring_only":
+        # Only the single peer work.relay warp emits a cluster-scope release; worker roles stay CTA-local.
+        assert ptx.count("mbarrier.arrive.release.cluster.shared::cluster") == 1
+
+
+@pytest.mark.parametrize("kind", ["clc", "atomic"])
+def test_cluster_relay_leader_only_peers_and_skipping_map(requires_blackwell, kind):
+    """Peer relay handles peer_leaders placement (2x2 with leader-only users), skipping maps
+    (_publishes_first=True), stages=1, and excess clusters (total < grid)."""
+    from cutlass import Int32
+    from cutlass.cute.runtime import from_dlpack
+
+    from attn_gym.warpdrive import AtomicPersistent
+    from attn_gym.warpdrive.scheduling import WorkMap
+
+    schedule = ClusterLaunchControl(stages=1) if kind == "clc" else AtomicPersistent(stages=1)
+
+    from dataclasses import dataclass
+
+    @dataclass(frozen=True)
+    class OddOnly(WorkMap):
+        skips = True
+
+        def count64(self, space):
+            return space
+
+        def decode(self, index, space, state):
+            return (index & 1) == 1, (index,), state
+
+        def unpack(self, words):
+            return words[0]
+
+    class PeerLeaderToy(WarpSpecialized):
+        def __init__(self, sched, mapping, grid_clusters=0):
+            self.cluster = PAIRS_2X2
+            self.work = WorkStream(mapping=mapping, schedule=sched)
+            self._grid_clusters = grid_clusters
+
+        @role(warps=0, cta="leader")
+        @cute.jit
+        def worker(self, work: WorkCursor, ctx):
+            r = self.cluster.rank()
+            while work.valid:
+                idx = work.index
+                item_idx = work.item[0] if isinstance(self.work.mapping, Raster) else work.item
+                with cute.arch.elect_one():
+                    if item_idx == idx:
+                        cute.arch.atomic_add(ctx.seen.iterator + ctx.seen.layout((r, idx)), Int32(1), scope="gpu")
+                work.advance()
+            return work
+
+        @cute.jit
+        def __call__(self, seen, workspace, max_ctas):
+            space = (seen.shape[1], 1, 1) if isinstance(self.work.mapping, Raster) else seen.shape[1]
+            bound = self.work.bind(space, workspace=workspace, max_ctas=max_ctas)
+            cfg = self.launch_config(bound)
+            if self._grid_clusters > 0:
+                cfg["grid"] = (self._grid_clusters * self.cluster.size, 1, 1)
+            self._kernel(seen, bound).launch(**cfg)
+
+        @cute.kernel
+        def _kernel(self, seen, bound):
+            self.begin_roles(work=bound)
+            self.run_roles(SimpleNamespace(seen=seen))
+
+    cases = [
+        # Default launch with multi-item raster.
+        (Raster(), 7, 0, 0, [1, 1, 1, 1, 1, 1, 1]),
+        # _publishes_first=True with skips.
+        (OddOnly(), 7, 0, 0, [0, 1, 0, 1, 0, 1, 0]),
+        # _publishes_first=True, all skipped -> 0 kept items.
+        (OddOnly(), 1, 0, 0, [0]),
+    ]
+    if kind == "atomic":
+        # 1 cluster (4 CTAs) across 7 items forces ring wraps; oversized 3-cluster grid on 2 items
+        # genuinely exercises an initially-invalid cluster (first_index >= total).
+        cases.append((Raster(), 7, 4, 0, [1, 1, 1, 1, 1, 1, 1]))
+        cases.append((Raster(), 2, 0, 3, [1, 1]))
+        cases.append((OddOnly(), 2, 0, 3, [0, 1]))
+
+    for mapping, n_items, cap_ctas, grid_clusters, expect in cases:
+        op = PeerLeaderToy(schedule, mapping, grid_clusters=grid_clusters)
+        op.describe()
+        assert op._ws_chans["work_cluster"].scope.full_ctas == (2,)
+        assert op._ws_chans["work_cluster"].scope.empty_counts[0] == [1]
+        seen = torch.zeros((4, n_items), dtype=torch.int32, device="cuda")
+        ws, max_ctas = op.work.launch_args(seen.device)
+        if cap_ctas:
+            max_ctas = cap_ctas
+        cute.compile(op, from_dlpack(seen), from_dlpack(ws), max_ctas)(from_dlpack(seen), from_dlpack(ws), max_ctas)
+        torch.cuda.synchronize()
+        expected = torch.tensor(expect, dtype=torch.int32, device="cuda")
+        # Both pair leaders (ranks 0 and 2) observed every kept item once; non-leaders (1, 3) ran nothing.
+        assert torch.equal(seen[0], expected)
+        assert torch.equal(seen[2], expected)
+        assert int(seen[1].sum()) == 0 and int(seen[3].sum()) == 0
+
+
+def test_cta_view_and_relay_tail_and_single_cta_cluster_reservation():
+    """_CtaView projects per-rank roles/warps/endpoints; work_cluster sets scope.tail=False;
+    single-CTA broadcast streams still reserve the <stream>_cluster attribute and SMEM layout."""
+    from attn_gym.warpdrive import (
+        AtomicPersistent,
+        Raster,
+        Ring,
+        Threads,
+        WarpSpecialized,
+        WorkCursor,
+        WorkStream,
+        role,
+    )
+
+    op = PersistentGemm(schedule=ClusterLaunchControl(), cluster=CtaPair(), tile_n=256)
+    v0, v1 = op._cta_view(0), op._cta_view(1)
+    assert "work.scheduler" in v0.role_names and "work.relay" not in v0.role_names
+    assert "work.relay" in v1.role_names and "work.scheduler" not in v1.role_names
+    sched_warp = next(r.first_warp for r in v0.roles if r.name == "work.scheduler")
+    assert v0.by_warp[sched_warp].name == "work.scheduler"
+    assert v1.by_warp[sched_warp].name == "work.relay"
+    ring = op._ws_chans["work_ring"]
+    assert [r.name for r in v0.producers(ring)] == ["work.scheduler"]
+    assert [r.name for r in v1.producers(ring)] == ["work.relay"]
+    assert "mma" in {r.name for r in v0.consumers(ring)} and "mma" not in {r.name for r in v1.consumers(ring)}
+    assert op._ws_chans["work_cluster"].scope.tail is False
+    with pytest.raises(ValueError, match="outside cluster"):
+        op._cta_view(2)
+
+    class CollidingAttr(WarpSpecialized):
+        def __init__(self):
+            self.work = WorkStream(mapping=Raster(), schedule=AtomicPersistent(stages=1))
+            self.work_cluster = Ring(1, Threads, Threads)
+
+        @role(warps=0)
+        @cute.jit
+        def worker(self, work: WorkCursor, work_cluster: Producer, ctx):
+            return work, work_cluster
+
+    with pytest.raises(ProtocolError, match="work_cluster.*reserved"):
+        CollidingAttr().describe()
+
+    class _BadSchedule(AtomicPersistent):
+        def fetch_layouts(self, name):
+            return {f"{name}_cluster": None}
+
+    st = WorkStream(mapping=Raster(), schedule=_BadSchedule(stages=1))
+    st.name = "work"
+    with pytest.raises(ProtocolError, match="work_cluster.*reserved"):
+        st.scheduler_layouts()
+
+
+def test_local_only_per_rank_per_slot_liveness_and_fences_rank_filter():
+    """local_only channels reject unpaired producers/consumers per rank and slot; fences.py
+    ignores disjoint-CTA counterparts on local_only channels."""
+    from types import SimpleNamespace
+
+    from attn_gym.warpdrive import Ring, Slots, Threads
+    from attn_gym.warpdrive.alias import Access, RoleEvents
+    from attn_gym.warpdrive.cluster import PEERS, derive_scope
+    from attn_gym.warpdrive.fences import FenceResult, _counterparts
+    from attn_gym.warpdrive.kernel import RoleInstance
+
+    def _ri(name: str, cta: str) -> RoleInstance:
+        return RoleInstance(name, name, 0, 0, 1, None, lambda: None, [], cta=cta)
+
+    # Consumer on rank 1 with no producer on rank 1 -> ProtocolError
+    ch_missing_prod = Ring(2, Threads, Threads)
+    ch_missing_prod.name = "r"
+    ch_missing_prod.local_only = True
+    ch_missing_prod.producers = [(_ri("p", "leader"), None)]
+    ch_missing_prod.consumers = [(_ri("c", "all"), None)]
+    with pytest.raises(ProtocolError, match="CTA rank 1 with no producer"):
+        derive_scope(ch_missing_prod, CtaPair())
+
+    # Producer on rank 1 with no consumer on rank 1 -> ProtocolError
+    ch_missing_cons = Ring(2, Threads, Threads)
+    ch_missing_cons.name = "r"
+    ch_missing_cons.local_only = True
+    ch_missing_cons.producers = [(_ri("p", "all"), None)]
+    ch_missing_cons.consumers = [(_ri("c", "leader"), None)]
+    with pytest.raises(ProtocolError, match="CTA rank 1 with no consumer"):
+        derive_scope(ch_missing_cons, CtaPair())
+
+    # Slot-specific mismatch on rank 1 slot 1 -> ProtocolError
+    sl = Slots(2, Threads, Threads)
+    sl.name = "s"
+    sl.local_only = True
+    sl.producers = [(_ri("p0", "all"), 0), (_ri("p1", "leader"), 1)]
+    sl.consumers = [(_ri("c0", "all"), 0), (_ri("c1", "all"), 1)]
+    with pytest.raises(ProtocolError, match="slot 1.*CTA rank 1 with no producer"):
+        derive_scope(sl, CtaPair())
+
+    # External producer on rank 1 is allowed.
+    ch_ext = Ring(2, Threads, Threads, external="producer", override={"full_counts": 1})
+    ch_ext.name = "ext"
+    ch_ext.local_only = True
+    ch_ext.consumers = [(_ri("c", "all"), None)]
+    assert derive_scope(ch_ext, CtaPair()).pair is False
+
+    # fences._counterparts skips disjoint-CTA counterparts on local_only channels.
+    p0, p1 = _ri("p0", "leader"), _ri("p1", PEERS)
+    c0, c1 = _ri("c0", "leader"), _ri("c1", PEERS)
+    ch = Ring(1, Threads, Threads)
+    ch.name = "local_ring"
+    ch.local_only = True
+    ch.producers = [(p0, None), (p1, None)]
+    ch.consumers = [(c0, None), (c1, None)]
+    kernel = SimpleNamespace(cluster=CtaPair(), _ws_roles=[p0, p1, c0, c1])
+    re_p0 = RoleEvents("p0", (0,), False, [], None)
+    re_c0 = RoleEvents("c0", (1,), False, [], None)
+    re_c1 = RoleEvents("c1", (1,), False, [], None)
+    s = Access(kernel, re_p0, 0, ("smem", "buf"), 0, False, True, "threads", (), "site")
+    rec = SimpleNamespace(chan=ch, slot=None, producer=True)
+    res = FenceResult("local_ring", "release_fence", ())
+    _counterparts(kernel, {"p0": re_p0, "c0": re_c0, "c1": re_c1}, s, rec, "consumer", [], set(), res)
+    # Only c0 (same CTA rank 0) is considered; c1 (disjoint CTA rank 1) must not appear.
+    assert any("by c0" in u for u in res.unverified)
+    assert not any("by c1" in u for u in res.unverified)

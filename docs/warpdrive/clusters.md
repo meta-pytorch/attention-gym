@@ -148,8 +148,11 @@ the 2x2 work item is a **256 x 448 cluster tile**. Each pair offsets the item's 
 by its position: `m * pairs_m + mi`, `n * pairs_n + ni`. On a ragged edge, entire pairs can
 be out of bounds; TMA zero-fills loads and clips stores.
 
-The rank-0 scheduler publishes each item to all four CTAs. Its ring's rank-0 EMPTY barrier
-counts every stream user in every CTA. `launch_args()` caps a persistent grid at the estimated
+The rank-0 scheduler writes rank 0's CTA-local `work_ring` and broadcasts each item over
+`work_cluster` to the three peer CTAs, where `work.relay` republishes into each peer's local
+`work_ring` and issues the cluster-scope release back to rank 0. Rank 0's `work_cluster` EMPTY
+barrier counts one elected arrival per peer relay (3), while each CTA's `work_ring` EMPTY barrier
+counts only its own local consumers. `launch_args()` caps a persistent grid at the estimated
 resident cluster capacity ([grid cap](scheduling.md#grid-cap)).
 
 ### What the 2x2 GEMM derives
@@ -173,40 +176,50 @@ Roles
   4      load              40  all
   5      mma               40  leader
   6      work.scheduler    40  rank0
+  6      work.relay        40  peers
   7      (padding)         40
 
 Channels
-  ab         Ring(6)  load -> mma
-             signal    Tma(30720 B) -> Umma
-             full      rank 0 1 x6, rank 2 1 x6, tx 61440 B (leader-armed)
-             empty     rank 0 2 x6, rank 1 2 x6, rank 2 2 x6, rank 3 2 x6
-             scope     cross-CTA, multicast n, release_mask 0b1111, tail
-             storage   buffer A, B
-             tma       verified CtaGroup.TWO, 30720 B/stage per CTA @ persistent_gemm.py:194,195
-  acc        Ring(2)  mma -> epilogue
-             signal    Umma -> Threads
-             full      rank 0 1 x2, rank 1 1 x2, rank 2 1 x2, rank 3 1 x2
-             empty     rank 0 256 x2, rank 2 256 x2
-             scope     cross-CTA, commit_mask rank 0 0b0011, rank 2 0b1100, remote_scope cta
-  work_ring  Ring(2)  work.scheduler -> epilogue, load, mma, work.scheduler
-             signal    Tma(16 B) -> Warps
-             full      rank 0 1 x2, rank 1 1 x2, rank 2 1 x2, rank 3 1 x2, tx 16 B (leader-armed)
-             empty     rank 0 23 x2
-             scope     cross-CTA, remote_scope cluster
-             storage   buffer work_ring
+  ab            Ring(6)  load -> mma
+                signal    Tma(30720 B) -> Umma
+                full      rank 0 1 x6, rank 2 1 x6, tx 61440 B (leader-armed)
+                empty     rank 0 2 x6, rank 1 2 x6, rank 2 2 x6, rank 3 2 x6
+                scope     cross-CTA, multicast n, release_mask 0b1111, tail
+                storage   buffer A, B
+                tma       verified CtaGroup.TWO, 30720 B/stage per CTA @ persistent_gemm.py:194,195
+  acc           Ring(2)  mma -> epilogue
+                signal    Umma -> Threads
+                full      rank 0 1 x2, rank 1 1 x2, rank 2 1 x2, rank 3 1 x2
+                empty     rank 0 256 x2, rank 2 256 x2
+                scope     cross-CTA, commit_mask rank 0 0b0011, rank 2 0b1100, remote_scope cta
+  work_ring     Ring(2)  work.scheduler, work.relay -> epilogue, load, mma, work.scheduler
+                signal    Threads -> Threads
+                full      32 x2
+                empty     rank 0 224 x2, rank 1 160 x2, rank 2 192 x2, rank 3 160 x2
+                scope     CTA-local
+                storage   buffer work_ring
+  work_cluster  Ring(2)  work.scheduler -> work.relay
+                signal    Tma(16 B) -> Warps
+                full      rank 1 1 x2, rank 2 1 x2, rank 3 1 x2, tx 16 B (leader-armed)
+                empty     rank 0 3 x2
+                scope     cross-CTA, remote_scope cluster
+                storage   buffer work_cluster
   ...
 ```
 
 - `ab`: each leader arms 60 KiB for its pair; every CTA waits for two leaders' releases.
 - `acc`: ownership stays inside each pair—rank 0 commits to 0–1, rank 2 to 2–3.
-- `work_ring`: `23 = 4 * (4 + 1) + 2 * 1 + 1` elected warps: epilogue/load in
-  all CTAs, MMA in two leaders, and one scheduler.
+- `work_cluster` / `work_ring`: rank 0's scheduler writes rank 0's CTA-local `work_ring`
+  directly and `st.async`s peers 1–3 via `work_cluster`. Each peer's idle scheduler warp
+  (`work.relay`) copies the item into that CTA's local `work_ring`, then sends one elected
+  cluster-scope release to rank 0 (`empty rank 0 3 x2`), keeping `MEMBAR.ALL.GPU` off the
+  epilogue, load, and MMA roles.
 
 ## Memory scope
 
 `remote_scope` controls the memory scope of cross-CTA remote arrivals and waits, not which CTA's
 memory a load reads. The default is `"cta"` (except multicast `Tma -> Threads/Warps` channels and
-the cluster `work_ring`, which default to `"cluster"`). TMA/UMMA handoffs use their own completion
+the cluster `work_cluster` relay, which default to `"cluster"`). TMA/UMMA handoffs use their own completion
 mechanisms. For ordinary SMEM or global accesses ordered across CTAs (including `st.async` or
 multicast TMA refills read by generic loads), use `remote_scope="cluster"`, which emits
 `.release.cluster` on remote arrivals (keeping local arrivals CTA-scoped) and `.acquire.cluster` on
@@ -220,10 +233,11 @@ For explicit DSMEM access, use a storage-free channel and address the peer yours
 A producer in every CTA can feed a leader-only consumer; two-CTA MMA reads its operands
 from both CTAs. [Proxy fences](channels.md#storage-and-fences) still apply.
 
-TMA channels check the CTAs reached by the copies. The broadcast scheduler instead
-writes each receiving CTA's work-ring buffer with `st.async`. The bytes complete its FULL
-barrier; the consumers' warp-elected releases and waits use `remote_scope="cluster"` so
-peer reads of the work-ring slot are ordered before rank 0's next `st.async` refill.
+TMA channels check the CTAs reached by the copies. The broadcast scheduler instead writes each
+peer CTA's `work_cluster` relay buffer with `st.async`. The bytes complete its FULL barrier; each
+peer's `work.relay` warp copies into its CTA-local `work_ring` and releases rank 0's `work_cluster`
+EMPTY barrier with `remote_scope="cluster"`, ordering peer reads before rank 0's next `st.async`
+refill while keeping worker roles on a CTA-local ring.
 
 See [alias checks](guarantees.md#aliases) before relying on cluster storage overlaps.
 

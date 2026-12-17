@@ -32,10 +32,10 @@ def plan_from_warpdrive(kernel, *, cta: int = 0, name: str | None = None) -> Pip
     per-end ``Resource.epoch_walks``. Only pairs of joining ends contribute uniform edges on
     such a ring; ``schedule`` cannot turn the rotating ends' role ranges into epoch timings.
     """
-    kernel._collect()
+    view = kernel._cta_view(cta)
     cluster = kernel.cluster
-    roles = [r for r in kernel._ws_roles if cta in cluster.ctas(r.cta)]
-    in_cta = {r.name for r in roles}
+    roles = list(view.roles)
+    in_cta = view.role_names
     plan = PipelinePlan(
         name or _kernel_name(kernel),
         iteration_name="work item" if kernel._ws_streams else "launch",
@@ -46,8 +46,8 @@ def plan_from_warpdrive(kernel, *, cta: int = 0, name: str | None = None) -> Pip
         plan.add_region(Region(r.name, r.name, r.name, 0, 1))
     channels = {}
     for cname, ch in kernel._ws_chans.items():
-        producers = [p.name for p, _ in ch.producers if p.name in in_cta]
-        consumers = [c.name for c, _ in ch.consumers if c.name in in_cta]
+        producers = [p.name for p in view.producers(ch)]
+        consumers = [c.name for c in view.consumers(ch)]
         if any(p != c for p in producers for c in consumers):
             walks = ()
             if any(isinstance(ch.sharing(s), RoundRobin) for s in SIDES):

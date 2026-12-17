@@ -44,48 +44,56 @@ Roles
   4      load              40  all
   5      mma               40  leader
   6      work.scheduler    40  leader
+  6      work.relay        40  peers
   7      (padding)         40
 
 Channels
-  ab         Ring(6)  load -> mma
-             signal    Tma(30720 B) -> Umma
-             full      leader 1 x6, tx 61440 B (leader-armed)
-             empty     leader 1 x6, peer 1 x6
-             scope     pair-scoped, release_mask 0b11, tail
-             storage   buffer A, B
-             tma       verified CtaGroup.TWO, 30720 B/stage per CTA @ persistent_gemm.py:194,195
-  acc        Ring(2)  mma -> epilogue
-             signal    Umma -> Threads
-             full      leader 1 x2, peer 1 x2
-             empty     leader 256 x2
-             scope     pair-scoped, commit_mask 0b11, remote_scope cta
-  work_ring  Ring(2)  work.scheduler -> epilogue, load, mma, work.scheduler
-             signal    Tma(16 B) -> Warps
-             full      leader 1 x2, peer 1 x2, tx 16 B (leader-armed)
-             empty     leader 12 x2
-             scope     pair-scoped, remote_scope cluster
-             storage   buffer work_ring
-  work_clc   Slots(1) work.scheduler -> work.scheduler
-             signal    Tma(16 B) -> Threads
-             full      1, tx 16 B
-             empty     32
-             scope     CTA-local
-             storage   buffer work_clc, release_fence smem_async
+  ab            Ring(6)  load -> mma
+                signal    Tma(30720 B) -> Umma
+                full      leader 1 x6, tx 61440 B (leader-armed)
+                empty     leader 1 x6, peer 1 x6
+                scope     pair-scoped, release_mask 0b11, tail
+                storage   buffer A, B
+                tma       verified CtaGroup.TWO, 30720 B/stage per CTA @ persistent_gemm.py:194,195
+  acc           Ring(2)  mma -> epilogue
+                signal    Umma -> Threads
+                full      leader 1 x2, peer 1 x2
+                empty     leader 256 x2
+                scope     pair-scoped, commit_mask 0b11, remote_scope cta
+  work_ring     Ring(2)  work.scheduler, work.relay -> epilogue, load, mma, work.scheduler
+                signal    Threads -> Threads
+                full      32 x2
+                empty     leader 224 x2, peer 160 x2
+                scope     CTA-local
+                storage   buffer work_ring
+  work_cluster  Ring(2)  work.scheduler -> work.relay
+                signal    Tma(16 B) -> Warps
+                full      peer 1 x2, tx 16 B (leader-armed)
+                empty     leader 1 x2
+                scope     pair-scoped, remote_scope cluster
+                storage   buffer work_cluster
+  work_clc      Slots(1) work.scheduler -> work.scheduler
+                signal    Tma(16 B) -> Threads
+                full      1, tx 16 B
+                empty     32
+                scope     CTA-local
+                storage   buffer work_clc, release_fence smem_async
 
 Streams
   work  ClusterLaunchControl(stages=2), Raster(along=m, swizzle=8)
-        scheduler warp 6 broadcasts over work_ring
+        scheduler warp 6 broadcasts over work_ring (peer relay via work_cluster)
         roles: epilogue, load, mma
 
 TMEM: 448 columns used, 512 allocated
   tmem acc [0, 224), [224, 448)
 
-SMEM plan: 200752 B per CTA in 5 buffer(s), plus alignment padding
-  work_ring  Int32        32 B  2 stages (mode -1)  align 16    -> work_ring
-  work_clc   Int32        16 B  1 stages (mode -1)  align 16    -> work_clc
-  A          BFloat16  98304 B  6 stages (mode -1)  align 1024  -> ab
-  B          BFloat16  86016 B  6 stages (mode -1)  align 1024  -> ab
-  C          BFloat16  16384 B                      align 128
+SMEM plan: 200784 B per CTA in 6 buffer(s), plus alignment padding
+  work_ring     Int32        32 B  2 stages (mode -1)  align 16    -> work_ring
+  work_cluster  Int32        32 B  2 stages (mode -1)  align 16    -> work_cluster
+  work_clc      Int32        16 B  1 stages (mode -1)  align 16    -> work_clc
+  A             BFloat16  98304 B  6 stages (mode -1)  align 1024  -> ab
+  B             BFloat16  86016 B  6 stages (mode -1)  align 1024  -> ab
+  C             BFloat16  16384 B                      align 128
 ```
 
 Read one channel at a time:
@@ -95,9 +103,11 @@ Read one channel at a time:
   both CTAs (`release_mask 0b11`).
 - **`acc`:** UMMA completion publishes to both CTAs. Its leader-owned EMPTY barrier waits
   for `2 * 128 = 256` epilogue threads before reuse.
-- **`work_ring`:** the scheduler in the padding warpgroup broadcasts each CLC claim to all
-  roles in both CTAs. `work_clc` is its response slot. These names derive from stream `work`:
-  `work.scheduler`, `work_ring`, `work_clc`.
+- **`work_ring` / `work_cluster`:** the scheduler in the padding warpgroup writes the
+  leader's CTA-local `work_ring` directly and `st.async`s the peer over `work_cluster`, where
+  the peer's idle scheduler warp (`work.relay`) republishes into the peer's local `work_ring`.
+  `work_clc` is the scheduler's CLC response slot. These names derive from stream `work`:
+  `work.scheduler`, `work.relay`, `work_ring`, `work_cluster`, `work_clc`.
 - **Storage:** SMEM buffers hold data; barriers track readiness. `SmemPlan` adds sizes,
   stage modes, overlaps and channel bindings after layouts are traced, plus the
   [alias diagnostic](storage.md#check-declared-aliases) for declared overlaps.
@@ -521,9 +531,10 @@ globaltimer capture, join `session.ranges` with `cta=(c,)`. Open the resulting t
 
 The join is strict: every recording warp must record each of its role's ranges once per
 iteration, so `iterations` must be the number of work items the joined CTA ran (the error names
-it). A role without a work cursor records one range per launch and joins only a one-iteration
-timeline. With `waits=True`, the wait ranges nested in a role's range become its region's
-measured wait, which the blocker analysis uses instead of inferring one.
+it). A role without a work cursor (other than the layer's per-item `work.relay` role) records
+one range per launch and joins only a one-iteration timeline. With `waits=True`, the wait ranges
+nested in a role's range become its region's measured wait, which the blocker analysis uses
+instead of inferring one.
 
 The two `cta` arguments use different coordinates: `plan_from_warpdrive(cta=0)` selects a
 **cluster rank**; `join(cta=(0, 0, 0))` selects a **captured logical CTA** (IKET's CTA id, or a

@@ -208,10 +208,14 @@ role:      receive item       -> release stage -> compute item
 not when computation finishes. All ring consumers also receive a terminal marker, which is
 not work.
 
-For cluster broadcasts, rank 0 uses `st.async` to fill every CTA's stage and complete its
-FULL barrier. Receivers release the stage via `Warps` (one elected lane per warp) with
-`remote_scope="cluster"` (local rank-0 arrivals remain CTA-scoped), paired with cluster-scope
-acquire waits so rank 0 cannot overwrite a peer CTA's slot before its reads complete.
+For cluster broadcasts, rank 0 writes its own CTA-local `work_ring` directly and uses `st.async`
+to fill each peer CTA's `work_cluster` relay ring (completing its FULL barrier). On each peer CTA
+with stream consumers, the otherwise-idle scheduler warp (`work.relay`) waits on `work_cluster`
+with cluster-scope acquire, republishes into that CTA's local `work_ring`, and releases rank 0's
+`work_cluster` EMPTY barrier with one elected cluster-scope release (`Warps`, `remote_scope="cluster"`).
+Worker roles in every CTA therefore consume only a CTA-local `work_ring` and never emit
+`MEMBAR.ALL.GPU` cluster releases. Each ring holds `stages` slots (rank 0 stays within `stages`
+items of its own slowest role, while a peer relay can buffer up to `stages` more in `work_cluster`).
 
 ### The grid and empty work
 
@@ -485,7 +489,8 @@ The layer broadcasts `[index, *words]` and owns the work ring's buffer, counts, 
 tails and drain. `fetch_channels(plan, name)` can declare extra scheduler channels and
 their buffers in the scheduler's `SmemPlan`. Prefix buffer names with the stream name and
 supply their layouts in `fetch_layouts(name)`. For example, a stream named `work` with
-CLC reserves `work_ring` and `work_clc`; the kernel supplies neither layout.
+CLC reserves `work_ring`, `work_clc`, and (in clusters with peer consumers) `work_cluster`;
+the kernel supplies none of those layouts.
 
 `close_claims(fetch, problem)` runs once after the last claim; earlier
 items can still be computing. **Close claim state there, not work:** no teardown, fixups or
