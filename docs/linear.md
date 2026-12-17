@@ -363,7 +363,8 @@ slots during multi-token prefill and advances them in place, while `causal_conv1
 the same for one token per sequence. Both are inference-only and support padding between slots.
 Positive `state_indices` must be unique and within the pool; non-positive routes return zero without
 touching it. `has_initial_state=False` gives paged prefill a zero history before it overwrites a
-fresh slot.
+fresh slot. A sequence split across calls, with its history carried in compact state, a paged slot
+or decode, gets the same output bits as one `causal_conv1d` call over the whole sequence.
 
 `causal_conv1d` and `causal_conv1d_decode` never benchmark; `kernel_options` can override their
 default schedules. To tune `causal_conv1d` explicitly, call `tune_causal_conv1d` and pass its
