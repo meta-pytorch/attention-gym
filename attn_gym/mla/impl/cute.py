@@ -232,7 +232,7 @@ class PagedMLADecodeFA4:
             softmax_scale=args.scale,
             causal=True,
             pack_gqa=True,
-            num_splits=0,
+            num_splits=0,  # Only used for "auto"; an explicit config owns the split count.
             return_lse=args.return_lse,
             config=None if config == "auto" else config,
         )
@@ -252,6 +252,7 @@ def paged_mla_decode(
     scale: float,
     return_lse: bool,
     autotune: bool,
+    batch_invariant: bool = False,
     max_seqlen_k: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Run FA4's absorbed MLA forward over the paged latent cache."""
@@ -269,11 +270,28 @@ def paged_mla_decode(
         scale,
         return_lse,
     )
+    config = None
+    if batch_invariant:
+        from flash_attn.cute.config import MlaFwdConfig
+
+        # Pin the full config: even with one split, FA4 can change the kernel and
+        # key tile with batch size and max_seqlen_q. The 128-key path serves all heads.
+        config = MlaFwdConfig(
+            kernel="1cta",
+            tile_m=128,
+            tile_n=128,
+            q_stage=1,
+            num_splits=1,
+            pack_gqa=True,
+            use_clc_scheduler=False,
+            s_ahead=False,
+        )
     return run_tunable(
         PagedMLADecodeFA4,
         args,
+        config=config,
         # Empty inputs have nothing to time, and their winner would claim a real bucket.
-        autotune=autotune and q_latent.shape[0] > 0 and block_table.shape[1] > 0,
+        autotune=autotune and config is None and q_latent.shape[0] > 0 and block_table.shape[1] > 0,
     )[0]
 
 

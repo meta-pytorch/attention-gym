@@ -85,6 +85,7 @@ def test_reference_matches_bottom_right_causal_dense_attention():
         max_seqlen_q=3,
         scale=scale,
         impl=Impl.REFERENCE,
+        kernel_options={"batch_invariant": True, "autotune": True},
         return_aux=AuxRequest(lse=True),
     )
     lse = aux.lse
@@ -279,6 +280,57 @@ def test_fused_matches_reference(num_heads, block_size):
     _fused_reference_check(inputs, call)(out, aux.lse)
 
 
+@pytest.mark.skipif(not CUTE_CAPABLE, reason="Batch-invariant paged MLA requires FlashAttention-4")
+@pytest.mark.parametrize("num_heads, num_queries, block_size", [(16, 1, 64), (96, 3, 128)])
+def test_batch_invariant_output_and_lse(num_heads, num_queries, block_size, no_benchmarking):
+    """A longer neighbor changes the split heuristic and can change FA4's key tile."""
+    pytest.importorskip("flash_attn.cute")
+    mixed = _make_fused_inputs([9, num_queries, 2, 1], [4097, 1000, 63, 0], num_heads=num_heads, block_size=block_size)
+    rows = slice(9, 9 + num_queries)
+    alone = {
+        **mixed,
+        "q_latent": mixed["q_latent"][rows],
+        "q_rope": mixed["q_rope"][rows],
+        "block_table": mixed["block_table"][1:2, : math.ceil(1000 / block_size)],
+        "cu_seqlens_q": cumulative_sequence_offsets([num_queries], device="cuda"),
+        "seqused_k": mixed["seqused_k"][1:2],
+    }
+    call = {
+        "max_seqlen_q": num_queries,
+        "max_seqlen_k": 1000,
+        "scale": 1 / math.sqrt(192),
+        "return_aux": AuxRequest(lse=True),
+    }
+    expected, expected_aux = paged_mla_decode(**alone, **call, kernel_options={"batch_invariant": True})
+    _fused_reference_check(alone, call)(expected, expected_aux.lse)
+
+    # The 128-key TMA path loads the full page, so its unused values must be finite.
+    for name in ("latent_cache", "rope_cache"):
+        mixed[name][alone["block_table"][0, -1], 1000 % block_size :] = 99.0 if block_size == 128 else float("nan")
+    decode = functools.partial(
+        paged_mla_decode,
+        **mixed,
+        max_seqlen_q=9,
+        max_seqlen_k=4097,
+        scale=call["scale"],
+        kernel_options={"batch_invariant": True, "autotune": True},
+    )
+    out, aux = decode(return_aux=AuxRequest(lse=True))
+    for actual in (out, decode()):
+        assert torch.equal(actual[rows].view(torch.uint8), expected.view(torch.uint8))
+    assert torch.equal(aux.lse[rows].view(torch.uint8), expected_aux.lse.view(torch.uint8))
+    assert torch.count_nonzero(out[-1]) == 0
+    assert torch.isneginf(aux.lse[-1]).all()
+
+
+@requires_fused
+def test_batch_invariant_rejects_fa3(monkeypatch):
+    inputs = _make_fused_inputs([1], [17], num_heads=16)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (9, 0))
+    with pytest.raises(ValueError, match="batch_invariant=True requires FlashAttention-4"):
+        paged_mla_decode(**inputs, max_seqlen_q=1, scale=1.0, kernel_options={"batch_invariant": True})
+
+
 @requires_fused
 @pytest.mark.parametrize("num_heads", [16, 96])
 @pytest.mark.parametrize("return_lse", [False, True])
@@ -287,6 +339,11 @@ def test_fused_operator_registration(return_lse, num_heads):
     counts that do not divide 128."""
     pytest.importorskip(FUSED_MODULE)
     inputs = _make_fused_inputs([1, 2, 1], [17, 300, 64], num_heads=num_heads)
+    op = (
+        torch.ops.attn_gym.paged_mla_decode_with_lse.default
+        if return_lse
+        else torch.ops.attn_gym.paged_mla_decode.default
+    )
     for layout in (
         inputs,
         {
@@ -295,21 +352,24 @@ def test_fused_operator_registration(return_lse, num_heads):
         },
     ):
         for max_seqlen_k in (None, 300):
-            torch.library.opcheck(
-                torch.ops.attn_gym.paged_mla_decode_with_lse.default
-                if return_lse
-                else torch.ops.attn_gym.paged_mla_decode.default,
-                (*layout.values(), 2, max_seqlen_k, 1 / math.sqrt(192), False),
-            )
+            args = (*layout.values(), 2, max_seqlen_k, 1 / math.sqrt(192), False)
+            torch.library.opcheck(op, args)
+            if CUTE_CAPABLE:
+                torch.library.opcheck(op, (*args, True))
 
 
 @requires_fused
-def test_fused_fullgraph_compile_reuses_one_graph():
+@pytest.mark.parametrize("batch_invariant", [False, True] if CUTE_CAPABLE else [False])
+def test_fused_fullgraph_compile_reuses_one_graph(batch_invariant):
     """One dynamic graph serves changing batches and bounds and matches eager exactly."""
     pytest.importorskip(FUSED_MODULE)
     counter = CompileCounterWithBackend("inductor")
     compiled = torch.compile(paged_mla_decode, fullgraph=True, dynamic=True, backend=counter)
-    call = {"scale": 1 / math.sqrt(192), "return_aux": AuxRequest(lse=True)}
+    call = {
+        "scale": 1 / math.sqrt(192),
+        "return_aux": AuxRequest(lse=True),
+        "kernel_options": {"batch_invariant": batch_invariant},
+    }
     frame_counts = []
     # No two sizes are equal (tokens, num_sequences + 1, block-table width, heads, head dims,
     # max_seqlen_q), so duck sizing adds no guards.
