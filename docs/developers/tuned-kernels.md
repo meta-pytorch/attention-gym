@@ -56,6 +56,15 @@ would sacrifice most tuning.
   processes. The process-wide compile target does not follow device switches. The lookup,
   cached per device index, took 0.3 µs per call in a tight loop and 0.8 µs between GPU
   operations on GB200; over half the tight-loop cost was `torch.cuda.current_device()`.
+- **Default `autotune` by numerics, per operation.** Issue #777 came from tuning that picks
+  between floating-point orders. An operation whose candidates all produce identical output,
+  auxiliary-output (such as LSE), state and gradient bits can tune by default: the winner changes
+  only speed. Otherwise it defaults to pinned. Candidates that only repartition independent
+  outputs are the usual way to get there, but that is not proof by itself: `num_warps` can change
+  a `tl.sum` tree and layout can change FMA fusion (`fixed_tree_sum`), so test bit identity.
+  Prefer fixing the reduction order and tuning only independent work when measurements show
+  little performance cost; record the tradeoff when keeping a configuration-dependent order.
+  Operations that predate this rule keep their defaults until they are revisited.
 - **Make `autotune` a kernel option.** Unifying linear operations' keyword argument with
   `gather_attn`'s typed `kernel_options` key deliberately broke the keyword. `fastmath` remains
   a keyword because it changes the result, not just the kernel.

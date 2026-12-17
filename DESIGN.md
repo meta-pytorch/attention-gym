@@ -569,6 +569,15 @@ correctness checks and debugging. For a given sequence, its output should not de
 A slow eager or recurrent implementation may provide this guarantee. Optimized chunked
 implementations may advertise a weaker numerical contract if the distinction is explicit.
 
+When measurements show the cost is small, keep each output's arithmetic fixed across
+configurations and call boundaries: reduction order, precision and rounding, including for a
+sequence that runs in one call or is split across prefill, resumed prefill and decode. Tune how
+independent outputs are partitioned rather than how they are computed; kernel variants with
+different configurations then compute identical bits, so tuning and call splitting do not change
+results. A fixed tile width alone is not enough (warp counts change `tl.sum` trees; layout changes
+FMA fusion), so verify each claimed split-call or cross-backend guarantee with a bitwise test, and
+record the tradeoff when a faster schedule needs a configuration-dependent order.
+
 For `recurrent_gdn` and `recurrent_kda`, opt in with
 `kernel_options={"batch_invariant": True}`. Without it, output bits can change with batch shape.
 See `docs/determinism.md` for the full contract and limitations.

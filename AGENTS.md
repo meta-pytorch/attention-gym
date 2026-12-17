@@ -125,10 +125,24 @@ performance:
 
 ## Tuned Kernels and Reproducibility
 
-For operations that tune, default to tuning except in `paged_mla_decode` (default off). Pin every
-tuned kernel in forward and backward under `kernel_options={"autotune": False}` or
-`torch.use_deterministic_algorithms(True)`. See the
-[design note](docs/developers/tuned-kernels.md) for issue #777, rationale, and measurements.
+Prefer numerics-preserving designs: when measurements show the cost is small, keep each output's
+arithmetic fixed across configurations and call boundaries (reduction order, precision and
+rounding), and tune only how independent outputs are partitioned. A fixed tile width alone is not
+enough: `num_warps` can change a `tl.sum` tree (`fixed_tree_sum` in
+`attn_gym/_backends/triton/utils.py` avoids it) and layout can change FMA fusion. Verify bit
+identity separately for any claimed split-call or cross-backend guarantee, and record the
+tradeoff when keeping a configuration-dependent order.
+
+Default an operation's `autotune` option to `True` only if every eligible candidate, for the same
+inputs and math options on the same hardware and software stack, produces identical output
+(including auxiliary outputs such as LSE), state and gradient bits; otherwise default it to
+`False`. Test candidate bit identity when the default is `True`, and give the reason for the
+default in the option's docstring. Existing operations keep their defaults until revisited:
+`True` for the chunk and recurrent linear operations, `l2norm` (backward only) and `gather_attn`,
+`False` for `paged_mla_decode`. Some existing candidates change bits; see issue #777 and the
+[design note](docs/developers/tuned-kernels.md) for rationale and measurements. Pin every tuned
+kernel in forward and backward under `kernel_options={"autotune": False}` or
+`torch.use_deterministic_algorithms(True)`.
 
 - Use `TritonTuner` (`attn_gym/_backends/triton/tune.py`), never `triton.autotune`. List the
   heuristic default first: pinning selects the first candidate left by `prune` that the device
@@ -149,8 +163,9 @@ tuned kernel in forward and backward under `kernel_options={"autotune": False}` 
 - When migrating tuners or changing candidates, key, or prune, verify bit-identical pinned
   results against the base commit and provide a warm before/after tuned-latency table.
 - Use `no_benchmarking` (`test/conftest.py`) to test forward and backward under both ways to pin:
-  `{"autotune": False}` and deterministic mode with default options. Compare bits where schedules
-  match; `test/test_gather_attn_autotune.py` compares forward outputs and LSE because deterministic
+  `{"autotune": False}`, and deterministic mode with `{"autotune": True}` (with a default-off
+  option, default options would not exercise `should_autotune`). Check the operation's default
+  separately. Compare bits where schedules match; `test/test_gather_attn_autotune.py` compares forward outputs and LSE because deterministic
   mode changes its backward schedules.
 
 ## Host Work in Capture-Safe Paths
