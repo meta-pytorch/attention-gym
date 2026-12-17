@@ -52,21 +52,21 @@ def _convolve(x, weight, cu_seqlens, history, positions=None):
             output = output + window[:, tap : tap + tokens] * taps[:, tap]
         return output
     sequence, offset, active = positions or _packed_positions(cu_seqlens, tokens)
-    # Positions past the active endpoint read zeros, so a NaN suffix reaches neither the outputs
-    # nor the gradients.
+    # Zeroing suffix inputs and suffix output cotangents keeps NaNs in either out of the outputs
+    # and gradients.
     active = active[:, None]
-    padded = F.pad(x[0].float(), (0, 0, width - 1, 0))
+    padded = F.pad(torch.where(active, x[0].float(), 0.0), (0, 0, width - 1, 0))
     # Gather from an FP32 copy so the history gradient also accumulates in FP32.
     history = None if history is None else history.float()
-    output = torch.where(active, padded[width - 1 :], 0.0) * taps[:, width - 1]
+    output = padded[width - 1 :] * taps[:, width - 1]
     for tap in range(width - 2, -1, -1):
         earlier = 0.0
         if history is not None:
             row = (offset + tap).clamp(max=width - 2)
-            earlier = torch.where(active, history[sequence, row], 0.0)
-        inside = (offset >= width - 1 - tap)[:, None] & active
+            earlier = history[sequence, row]
+        inside = (offset >= width - 1 - tap)[:, None]
         output = output + torch.where(inside, padded[tap : tap + tokens], earlier) * taps[:, tap]
-    return output.unsqueeze(0)
+    return torch.where(active, output, 0.0).unsqueeze(0)
 
 
 def dense_final_conv_state(

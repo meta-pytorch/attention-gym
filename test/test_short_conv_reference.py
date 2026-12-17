@@ -105,8 +105,9 @@ def test_forward_backward_and_final_state_match_reference(with_history, packed, 
     _assert_close(output[:, :active], expected[:, :active], dtype, "output", low[:, :active])
     torch.testing.assert_close(final_state.double(), expected_final, rtol=0, atol=0)
 
-    # Gradients see only active positions, even from a non-zero cotangent past the endpoint.
+    # Gradients see only active positions, even from a NaN cotangent past the endpoint.
     grad_output, grad_final = torch.randn_like(output), torch.randn_like(final_state)
+    grad_output[:, active:] = float("nan")
     grads = torch.autograd.grad((output, final_state), inputs, (grad_output, grad_final))
     expected_grads = torch.autograd.grad(
         (expected, expected_final), references, (grad_output.double(), grad_final.double())

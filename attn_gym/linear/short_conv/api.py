@@ -102,8 +102,8 @@ def causal_conv1d(
             benchmarks. The PyTorch implementation validates and ignores them.
 
     Returns:
-        A contiguous tensor with the same shape, dtype, and device as ``x``. The input
-        gradient is also computed contiguous and flows back through any view that produced
+        A contiguous tensor with the same shape, dtype, and device as ``x``. The CuTeDSL
+        implementation also computes the input gradient contiguous; it flows back through any view that produced
         ``x``. For packed input, only output and input-gradient positions in ``[0, L)`` are
         defined; parameter, state, and final-state values exclude the inactive suffix. When
         ``return_final_state`` is true, also returns ``[N, W - 1, C]`` history.
