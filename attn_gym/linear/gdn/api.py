@@ -37,7 +37,7 @@ from attn_gym.linear.types import (
     resolve_impl,
 )
 from attn_gym.linear.types import SplitOptions as KernelOptions
-from attn_gym.types import validate_kernel_options
+from attn_gym.types import BATCH_INVARIANT_OPTION_SPEC, BatchInvariantOptions, validate_kernel_options
 
 
 def chunk_gdn(
@@ -417,6 +417,7 @@ def recurrent_gdn_decode(
     spec_decode: SpecDecodeCheckpoints | None = None,
     scale: float | None = None,
     out: torch.Tensor | None = None,
+    kernel_options: BatchInvariantOptions | None = None,
 ) -> torch.Tensor:
     """Run ordinary or speculative paged GDN decode with fused preprocessing.
 
@@ -460,6 +461,8 @@ def recurrent_gdn_decode(
         out: Optional caller-owned contiguous output buffer shaped ``[1, T, H, V]`` in
             ``packed_qkv.dtype`` on the same device. When supplied, the kernel writes
             into and returns this exact tensor. It must not alias any input.
+        kernel_options: Set ``{"batch_invariant": True}`` to keep output and checkpoint bits
+            independent of batch size and neighbors. This does not match chunked GDN arithmetic.
 
     Returns:
         Decode output shaped ``[1, T, H, V]`` in ``packed_qkv.dtype``, where ``T`` is
@@ -467,6 +470,7 @@ def recurrent_gdn_decode(
         ``out`` itself when supplied. The operation is inference-only and advances
         ``state_cache`` in place, retaining speculative prefix checkpoints.
     """
+    options = validate_kernel_options(kernel_options, BATCH_INVARIANT_OPTION_SPEC, op_name="recurrent_gdn_decode")
     cu_seqlens, checkpoint_slots = (None, None) if spec_decode is None else spec_decode
     num_tokens, heads, value_dim, key_dim = validate_decode_inputs(
         packed_qkv,
@@ -509,6 +513,7 @@ def recurrent_gdn_decode(
         spec_decode,
         out,
         scale,
+        options["batch_invariant"],
     )
 
 

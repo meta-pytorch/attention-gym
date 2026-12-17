@@ -83,13 +83,13 @@ torch.library.define(
     "attn_gym::gdn_recurrent_decode",
     "(Tensor packed_qkv, Tensor raw_gate, Tensor raw_beta, Tensor A_log, Tensor dt_bias,"
     " Tensor(a!) state_cache, Tensor state_indices, Tensor? has_initial_state, Tensor(b!) out,"
-    " float scale) -> ()",
+    " float scale, bool batch_invariant=False) -> ()",
 )
 torch.library.define(
     "attn_gym::gdn_recurrent_spec_decode",
     "(Tensor packed_qkv, Tensor raw_gate, Tensor raw_beta, Tensor A_log, Tensor dt_bias,"
     " Tensor(a!) state_cache, Tensor state_indices, Tensor cu_seqlens,"
-    " Tensor checkpoint_slots, Tensor(b!) out, float scale) -> ()",
+    " Tensor checkpoint_slots, Tensor(b!) out, float scale, bool batch_invariant=False) -> ()",
 )
 
 
@@ -323,6 +323,7 @@ def _recurrent_decode_fake(
     has_initial_state: torch.Tensor | None,
     out: torch.Tensor,
     scale: float,
+    batch_invariant: bool = False,
 ) -> None:
     """The decode op returns nothing and mutates preallocated buffers; no metadata to fake."""
 
@@ -340,6 +341,7 @@ def _recurrent_spec_decode_fake(
     checkpoint_slots: torch.Tensor,
     out: torch.Tensor,
     scale: float,
+    batch_invariant: bool = False,
 ) -> None:
     """The speculative op mutates caller-owned state and output buffers."""
 
@@ -643,6 +645,7 @@ def recurrent_decode_forward(
     spec_decode: SpecDecodeCheckpoints | None,
     out: torch.Tensor,
     scale: float,
+    batch_invariant: bool,
 ) -> torch.Tensor:
     """Invoke the lazily loaded fused decode implementation."""
     if not packed_qkv.is_cuda:
@@ -664,6 +667,7 @@ def recurrent_decode_forward(
             *spec_decode,
             out,
             scale,
+            batch_invariant,
         )
     else:
         recurrent_decode_op(
@@ -677,6 +681,7 @@ def recurrent_decode_forward(
             has_initial_state,
             out,
             scale,
+            batch_invariant,
         )
     return out
 

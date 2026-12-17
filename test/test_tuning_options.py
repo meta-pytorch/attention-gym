@@ -14,7 +14,13 @@ from attn_gym.mla import api as mla_api
 from attn_gym.mla import paged_mla_decode
 from attn_gym.sparse.gather_attn import api as gather_attn_api
 from attn_gym.sparse.indexer import api as indexer_api
-from attn_gym.types import TUNING_OPTION_SPEC, TuningOptions, validate_kernel_options
+from attn_gym.types import (
+    BATCH_INVARIANT_OPTION_SPEC,
+    TUNING_OPTION_SPEC,
+    BatchInvariantOptions,
+    TuningOptions,
+    validate_kernel_options,
+)
 
 
 def short_conv_specs(decode: bool) -> tuple[dict, type]:
@@ -26,6 +32,8 @@ def short_conv_specs(decode: bool) -> tuple[dict, type]:
 # Each specification with the TypedDict that documents it.
 OPTION_SPECS = {
     "tuning": lambda: (TUNING_OPTION_SPEC, TuningOptions),
+    "batch_invariant": lambda: (BATCH_INVARIANT_OPTION_SPEC, BatchInvariantOptions),
+    "l2norm": lambda: (linear_types.L2NORM_OPTION_SPEC, linear_types.L2NormKernelOptions),
     "chunk_gdn": lambda: (linear_types.SPLIT_OPTION_SPEC, linear_types.SplitOptions),
     "chunk_kda": lambda: (linear_types.KERNEL_OPTION_SPEC, linear_types.KernelOptions),
     "recurrent": lambda: (
@@ -155,6 +163,24 @@ def test_kda_validates_exact_recompute(name, value):
     operation = getattr(kda, name)
     with pytest.raises(TypeError, match=r"kernel_options\['exact_recompute'\] must be a bool"):
         operation(*kda_inputs(), kernel_options={"exact_recompute": value})
+
+
+@pytest.mark.parametrize("op", [linear.recurrent_kda_decode, linear.recurrent_gdn_decode])
+def test_decode_validates_kernel_options(op):
+    tensors = [torch.empty(0)] * 7
+    with pytest.raises(TypeError, match="batch_invariant"):
+        op(*tensors, kernel_options={"batch_invariant": 1})
+    with pytest.raises(ValueError, match="autotune"):
+        op(*tensors, kernel_options={"autotune": True})
+
+
+def test_gate_validates_and_ignores_reference_options():
+    args = torch.randn(1, 4, 1, 8), torch.randn(1), torch.randn(1, 8)
+    expected = kda.bound_gate(*args, impl="reference")
+    actual = kda.bound_gate(*args, impl="reference", kernel_options={"batch_invariant": True})
+    assert torch.equal(actual, expected)
+    with pytest.raises(TypeError, match="batch_invariant"):
+        kda.bound_gate(*args, impl="reference", kernel_options={"batch_invariant": 1})
 
 
 def test_paged_mla_decode_validates_its_kernel_options():

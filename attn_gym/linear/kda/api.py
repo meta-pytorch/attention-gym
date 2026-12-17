@@ -62,7 +62,7 @@ from attn_gym.linear.types import (
     StateCheckpoints,
     resolve_impl,
 )
-from attn_gym.types import validate_kernel_options
+from attn_gym.types import BATCH_INVARIANT_OPTION_SPEC, BatchInvariantOptions, validate_kernel_options
 
 _DECODE_GATE_TRANSFORMS = {
     "bounded": True,
@@ -601,6 +601,7 @@ def recurrent_kda_decode(
     lower_bound: float = -5.0,
     scale: float | None = None,
     out: torch.Tensor | None = None,
+    kernel_options: BatchInvariantOptions | None = None,
 ) -> torch.Tensor:
     """Run one-token paged KDA decode with preprocessing fused into the recurrence.
 
@@ -635,6 +636,8 @@ def recurrent_kda_decode(
         out: Optional caller-owned contiguous output buffer shaped ``[1, B, H, V]``
             in ``packed_qkv.dtype`` on the same device. When supplied, the kernel
             writes into and returns this exact tensor. It must not alias any input.
+        kernel_options: Set ``{"batch_invariant": True}`` to keep output and updated state bits
+            independent of batch size and neighbors. This does not match chunked KDA arithmetic.
 
     Returns:
         Decode output shaped ``[1, B, H, V]`` in ``packed_qkv.dtype``. This is
@@ -644,6 +647,7 @@ def recurrent_kda_decode(
     the output projection from recurrent state are performed in one Triton kernel.
     The operation is inference-only and advances ``state_cache`` in place.
     """
+    options = validate_kernel_options(kernel_options, BATCH_INVARIANT_OPTION_SPEC, op_name="recurrent_kda_decode")
     batch, heads, value_dim, key_dim = validate_decode_inputs(
         packed_qkv,
         raw_gate,
@@ -695,6 +699,7 @@ def recurrent_kda_decode(
         lower_bound,
         use_lower_bound,
         scale,
+        options["batch_invariant"],
     )
 
 

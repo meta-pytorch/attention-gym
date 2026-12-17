@@ -12,6 +12,7 @@ import torch
 
 from attn_gym.linear._delta_rule.gate import gate_transform
 from attn_gym.linear.types import GateTransform, Impl
+from attn_gym.types import BatchInvariantOptions
 
 
 def bound_gate(
@@ -22,6 +23,7 @@ def bound_gate(
     lower_bound: float = -5.0,
     fastmath: bool = True,
     impl: Impl | str = Impl.FUSED,
+    kernel_options: BatchInvariantOptions | None = None,
 ) -> torch.Tensor:
     """Map projection outputs to bounded per-channel natural-log decays.
 
@@ -42,6 +44,7 @@ def bound_gate(
             for either value; ``chunk_kda`` has its own flag.
         impl: ``"reference"`` uses ordinary PyTorch. ``"fused"`` uses private kernels (see
             ``gate_transform``) and requires FP16, BF16, or FP32 logits.
+        kernel_options: ``batch_invariant`` follows ``gate_transform``.
     """
     if raw_gate.ndim != 4:
         raise ValueError(f"raw_gate must have shape [B, T, H, D], got {tuple(raw_gate.shape)}")
@@ -53,4 +56,5 @@ def bound_gate(
         lower_bound=lower_bound,
         fastmath=fastmath,
         impl=impl,
+        kernel_options=kernel_options,
     )

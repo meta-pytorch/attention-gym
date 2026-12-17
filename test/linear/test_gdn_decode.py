@@ -102,7 +102,9 @@ def reference_decode(inputs: dict[str, torch.Tensor], scale: float | None = None
     ("state_dtype", "steps"),
     [(torch.float32, 1), (torch.bfloat16, 4)],
 )
+@pytest.mark.parametrize("batch_invariant", [False, True])
 def test_decode_matches_reference(
+    batch_invariant: bool,
     key_heads: int | None,
     dtype: torch.dtype,
     state_dtype: torch.dtype,
@@ -124,6 +126,7 @@ def test_decode_matches_reference(
             inputs["state_cache"],
             inputs["state_indices"],
             scale=scale,
+            kernel_options={"batch_invariant": batch_invariant},
         )
         tolerance = 1e-5 if dtype is torch.float32 else 3e-2
         assert output.dtype == dtype and output.shape[0] == 1
@@ -241,7 +244,8 @@ def test_decode_readout_uses_unrounded_state():
     torch.testing.assert_close(pool, expected_pool, rtol=0, atol=0)
 
 
-def test_decode_padding_and_fresh_slots():
+@pytest.mark.parametrize("batch_invariant", [False, True])
+def test_decode_padding_and_fresh_slots(batch_invariant: bool):
     """Nonpositive slots produce zero output; fresh slots start from zero and overwrite."""
     inputs = make_decode_inputs()
     inputs["state_indices"] = torch.tensor([0, 2, 4], device="cuda", dtype=torch.int32)
@@ -261,6 +265,7 @@ def test_decode_padding_and_fresh_slots():
         inputs["state_cache"],
         inputs["state_indices"],
         has_initial_state=has_initial_state,
+        kernel_options={"batch_invariant": batch_invariant},
     )
 
     torch.testing.assert_close(output[0, 0], torch.zeros_like(output[0, 0]), rtol=0, atol=0)
@@ -446,7 +451,7 @@ def run_spec_decode(inputs, slots, table, cu_seqlens, **kwargs) -> torch.Tensor:
     )
 
 
-def reference_spec_decode(inputs, slots, table, cu_seqlens):
+def reference_spec_decode(inputs, slots, table, cu_seqlens, *, batch_invariant):
     """Run ordinary decode per token in FP32 and save each prefix state to its table column.
 
     Null read slots make the row padding, and tokens past the table's last column save nothing.
@@ -470,6 +475,7 @@ def reference_spec_decode(inputs, slots, table, cu_seqlens):
                 inputs["dt_bias"],
                 working,
                 int32([1]),
+                kernel_options={"batch_invariant": batch_invariant},
             )[0, 0]
             if column < width and table[sequence, column] > 0:
                 pool[table[sequence, column]] = working[1]
@@ -520,7 +526,8 @@ def test_spec_decode_launch_config(value_dim, sequence_heads, width, qkv_dtype, 
         (torch.bfloat16, torch.bfloat16),
     ],
 )
-def test_spec_decode_matches_token_reference(key_heads, offsets, accepted, dtype, state_dtype):
+@pytest.mark.parametrize("batch_invariant", [False, True])
+def test_spec_decode_matches_token_reference(key_heads, offsets, accepted, dtype, state_dtype, batch_invariant):
     """Each sequence resumes its read slot and saves every prefix; others are zero."""
     inputs = make_decode_inputs(
         batch=8, key_heads=key_heads, num_slots=10, dtype=dtype, state_dtype=state_dtype, seed=11
@@ -529,10 +536,13 @@ def test_spec_decode_matches_token_reference(key_heads, offsets, accepted, dtype
     table = int32([[9, 0, 8, 0, 7, 0, 6, 0], [5, 0, 4, 0, 3, 0, 2, 0]])[:, ::2]
     cu_seqlens = int32(offsets)
     slots = read_slots(table, int32(accepted))
-    expected_output, expected_pool = reference_spec_decode(inputs, slots, table, cu_seqlens)
+    expected_output, expected_pool = reference_spec_decode(
+        inputs, slots, table, cu_seqlens, batch_invariant=batch_invariant
+    )
     out = torch.full_like(expected_output[None], float("nan"))
 
-    assert run_spec_decode(inputs, slots, table, cu_seqlens, out=out) is out
+    options = {"batch_invariant": batch_invariant}
+    assert run_spec_decode(inputs, slots, table, cu_seqlens, out=out, kernel_options=options) is out
 
     # The kernel keeps state in registers across tokens while the oracle launches once per
     # token, so FP32 checkpoints can differ by a few ULPs; BF16 checkpoints round once each.
@@ -541,15 +551,39 @@ def test_spec_decode_matches_token_reference(key_heads, offsets, accepted, dtype
     torch.testing.assert_close(inputs["state_cache"], expected_pool, **pool_tolerance)
 
 
-def test_spec_decode_branches_from_slot_outside_table():
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
+def test_spec_decode_batch_invariant(state_dtype: torch.dtype):
+    """Verify every prefix alone and with ragged neighbors, padding and a wider slot table."""
+    inputs = make_decode_inputs(
+        batch=9, key_heads=2, key_dim=128, value_dim=128, num_slots=9, state_dtype=state_dtype, seed=17
+    )
+    single = {
+        **inputs,
+        "packed_qkv": inputs["packed_qkv"][3:6],
+        "raw_gate": inputs["raw_gate"][:, 3:6],
+        "raw_beta": inputs["raw_beta"][:, 3:6],
+        "state_cache": inputs["state_cache"].clone(),
+    }
+    options = {"batch_invariant": True}
+    alone = run_spec_decode(single, int32([1]), int32([[2, 3, 4]]), int32([0, 3]), kernel_options=options)
+    table = int32([[5, 6, 0, 0, 0], [2, 3, 4, 0, 0], [7, 0, 0, 0, 0], [8, 0, 0, 0, 0]])
+    batched = run_spec_decode(inputs, int32([5, 1, 7, 0]), table, int32([1, 3, 6, 7, 8]), kernel_options=options)
+    assert torch.equal(batched[:, 3:6].view(torch.uint8), alone.view(torch.uint8))
+    assert torch.equal(inputs["state_cache"][2:5].view(torch.uint8), single["state_cache"][2:5].view(torch.uint8))
+
+
+@pytest.mark.parametrize("batch_invariant", [False, True])
+def test_spec_decode_branches_from_slot_outside_table(batch_invariant: bool):
     """The read slot need not be in the checkpoint table, and the pool slot it names is kept."""
     inputs = make_decode_inputs(batch=5, num_slots=10, seed=13)
     table = int32([[2, 3, 4], [6, 7, 8]])
     cu_seqlens, slots = int32([0, 3, 5]), int32([9, 6])
-    expected_output, expected_pool = reference_spec_decode(inputs, slots, table, cu_seqlens)
+    expected_output, expected_pool = reference_spec_decode(
+        inputs, slots, table, cu_seqlens, batch_invariant=batch_invariant
+    )
     original_branch = inputs["state_cache"][9].clone()
 
-    out = run_spec_decode(inputs, slots, table, cu_seqlens)
+    out = run_spec_decode(inputs, slots, table, cu_seqlens, kernel_options={"batch_invariant": batch_invariant})
 
     torch.testing.assert_close(out[0], expected_output, rtol=1e-5, atol=1e-6)
     torch.testing.assert_close(inputs["state_cache"], expected_pool, rtol=1e-5, atol=5e-7)

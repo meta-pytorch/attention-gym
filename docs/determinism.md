@@ -165,9 +165,9 @@ following guarantees apply to Triton:
   the same split: its forward always reduces in a fixed order, and its `autotune`
   option only pins the backward configuration. Autotuning and prefetching still
   run. The fixed reduction order adds runtime overhead on long prefills and
-  decode. The fused decode ops (`recurrent_kda_decode`, `recurrent_gdn_decode`)
-  do not support it. For batch-invariant decode, apply `gate_transform`, the beta
-  sigmoid and `l2norm` yourself, then call the scan with one token per sequence.
+  decode. The fused decode ops (`recurrent_kda_decode`, `recurrent_gdn_decode`) also accept
+  `batch_invariant`. They include preprocessing in the same kernel and need not match a
+  separately preprocessed scan.
 - **CUDA-graph replay: bitwise** by construction, and the intended serving mode
   for decode.
 - **Across lowerings: never bitwise.** Dense versus packed, chunked versus

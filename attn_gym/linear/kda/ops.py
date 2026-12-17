@@ -138,7 +138,7 @@ torch.library.define(
     "attn_gym::kda_recurrent_decode",
     "(Tensor packed_qkv, Tensor raw_gate, Tensor raw_beta, Tensor A_log, Tensor dt_bias,"
     " Tensor(a!) state_cache, Tensor state_indices, Tensor? has_initial_state, Tensor(b!) out,"
-    " float lower_bound, bool use_lower_bound, float scale) -> ()",
+    " float lower_bound, bool use_lower_bound, float scale, bool batch_invariant=False) -> ()",
 )
 
 _DELTA_H_ARGS = (
@@ -615,6 +615,7 @@ def _recurrent_decode_fake(
     lower_bound: float,
     use_lower_bound: bool,
     scale: float,
+    batch_invariant: bool = False,
 ) -> None:
     del (
         packed_qkv,
@@ -629,6 +630,7 @@ def _recurrent_decode_fake(
         lower_bound,
         use_lower_bound,
         scale,
+        batch_invariant,
     )
 
 
@@ -783,6 +785,7 @@ def recurrent_decode_forward(
     lower_bound: float,
     use_lower_bound: bool,
     scale: float,
+    batch_invariant: bool,
 ) -> torch.Tensor:
     """Invoke the lazily loaded fused decode implementation."""
     if not packed_qkv.is_cuda:
@@ -805,6 +808,7 @@ def recurrent_decode_forward(
         lower_bound,
         use_lower_bound,
         scale,
+        batch_invariant,
     )
     return out
 

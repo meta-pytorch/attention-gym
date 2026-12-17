@@ -19,11 +19,9 @@ scan in :mod:`attn_gym.linear._delta_rule.recurrent`, with the cache storing the
     state += outer(k, delta)
     out    = scale * l2norm(q) @ state
 
-It has no ``batch_invariant`` mode: it picks its launch config from the batch size and sums with
-``tl.sum``, FMA fusion on, so a sequence's bits can change with the batch. For batch-invariant
-decode, apply ``gate_transform``, the beta sigmoid and ``l2norm`` outside, then run the scan with
-one token per sequence, an FP32 state pool and ``kernel_options={"batch_invariant": True}``.
-TODO: add the scan's ``batch_invariant`` mode here.
+Ordinary and speculative decode both choose their launch configuration from the batch shape.
+``batch_invariant`` fixes the reduction order over K for normalization, update and readout,
+and disables FMA fusion so those configuration changes cannot change the rounding.
 
 Gate transforms (`USE_LOWER_BOUND` selects the first):
 
@@ -42,7 +40,7 @@ import triton
 import triton.language as tl
 
 from attn_gym._backends.arch import get_device_properties
-from attn_gym._backends.triton.utils import launch_addressed, offset_strides, ptr_offset
+from attn_gym._backends.triton.utils import fixed_tree_sum, launch_addressed, offset_strides, ptr_offset
 from attn_gym.linear._delta_rule.recurrent import GateKind
 from attn_gym.linear._delta_rule.triton.paged_state import resolve_paged_state
 
@@ -130,8 +128,15 @@ def _spec_decode_launch_config(
 
 
 @triton.jit
-def _inv_l2_norm(x):
-    return tl.rsqrt(tl.sum(x * x) + 1e-6)
+def _sum_k(x, BATCH_INVARIANT: tl.constexpr):
+    if BATCH_INVARIANT:
+        return fixed_tree_sum(x)
+    return tl.sum(x, axis=-1)
+
+
+@triton.jit
+def _inv_l2_norm(x, BATCH_INVARIANT: tl.constexpr):
+    return tl.rsqrt(_sum_k(x * x, BATCH_INVARIANT) + 1e-6)
 
 
 @triton.jit
@@ -152,9 +157,9 @@ def _log_decay(b_gate_input, b_a, lower_bound, USE_LOWER_BOUND: tl.constexpr):
 
 
 @triton.jit
-def _delta_rule_update(b_state, b_k, b_v, raw_beta, token, beta_token_stride, i_h):
+def _delta_rule_update(b_state, b_k, b_v, raw_beta, token, beta_token_stride, i_h, BATCH_INVARIANT: tl.constexpr):
     """Apply a ``sigmoid(raw_beta[token, i_h])``-gated delta-rule write to a decayed tile."""
-    b_delta = b_v - tl.sum(b_state * b_k[None, :], axis=1)
+    b_delta = b_v - _sum_k(b_state * b_k[None, :], BATCH_INVARIANT)
     b_delta *= tl.sigmoid(tl.load(raw_beta + token * beta_token_stride + i_h).to(tl.float32))
     return b_state + b_delta[:, None] * b_k[None, :]
 
@@ -189,6 +194,7 @@ def _recurrent_delta_rule_decode_kernel(
     SCALAR_GATE: tl.constexpr,
     USE_HAS_INITIAL_STATE: tl.constexpr,
     LATE_QUERY: tl.constexpr,
+    BATCH_INVARIANT: tl.constexpr,
 ):
     pid = tl.program_id(0).to(tl.int64)
     NV = tl.cdiv(V, BV)
@@ -228,8 +234,8 @@ def _recurrent_delta_rule_decode_kernel(
     b_k = tl.load(p_qkv + HK * K + ptr_offset((i_hk, o_k), (K, 1)), mask=m_k, other=0.0).to(tl.float32)
     b_v = tl.load(p_qkv + 2 * HK * K + ptr_offset((i_h, o_v), (V, 1)), mask=m_v, other=0.0).to(tl.float32)
     if not LATE_QUERY:
-        b_q *= _inv_l2_norm(b_q) * scale
-    b_k *= _inv_l2_norm(b_k)
+        b_q *= _inv_l2_norm(b_q, BATCH_INVARIANT) * scale
+    b_k *= _inv_l2_norm(b_k, BATCH_INVARIANT)
 
     if SCALAR_GATE:
         b_gate_input = tl.load(raw_gate + i_n * gate_token_stride + i_h).to(tl.float32)
@@ -246,13 +252,13 @@ def _recurrent_delta_rule_decode_kernel(
         b_state *= tl.exp(b_gate)
     else:
         b_state *= tl.exp(b_gate)[None, :]
-    b_state = _delta_rule_update(b_state, b_k, b_v, raw_beta, i_n, beta_token_stride, i_h)
+    b_state = _delta_rule_update(b_state, b_k, b_v, raw_beta, i_n, beta_token_stride, i_h, BATCH_INVARIANT)
     if LATE_QUERY:
         # Store before loading Q so state loads can issue earlier. The readout still uses FP32.
         tl.store(state_cache + p_state, b_state, mask=m_vk)
         b_q = tl.load(p_q, mask=m_k, other=0.0).to(tl.float32)
-        b_q *= _inv_l2_norm(b_q) * scale
-    b_o = tl.sum(b_state * b_q[None, :], axis=1)
+        b_q *= _inv_l2_norm(b_q, BATCH_INVARIANT) * scale
+    b_o = _sum_k(b_state * b_q[None, :], BATCH_INVARIANT)
     tl.store(output + ptr_offset((row, o_v), (V, 1)), b_o.to(output.dtype.element_ty), mask=m_v)
     if not LATE_QUERY:
         tl.store(state_cache + p_state, b_state, mask=m_vk)
@@ -323,6 +329,7 @@ def _recurrent_delta_rule_spec_decode_kernel(
     V: tl.constexpr,
     BK: tl.constexpr,
     BV: tl.constexpr,
+    BATCH_INVARIANT: tl.constexpr,
     USE_INT64_OFFSETS: tl.constexpr,
 ):
     """Advance ragged speculative sequences and checkpoint every candidate prefix.
@@ -379,12 +386,12 @@ def _recurrent_delta_rule_spec_decode_kernel(
                 mask=m_v,
                 other=0.0,
             ).to(tl.float32)
-            b_q *= _inv_l2_norm(b_q) * scale
-            b_k *= _inv_l2_norm(b_k)
+            b_q *= _inv_l2_norm(b_q, BATCH_INVARIANT) * scale
+            b_k *= _inv_l2_norm(b_k, BATCH_INVARIANT)
             b_gate_input = tl.load(raw_gate + token * gate_token_stride + i_h).to(tl.float32)
             b_state *= tl.exp(_log_decay(b_gate_input + b_dt_bias, b_a, 0.0, False))
-            b_state = _delta_rule_update(b_state, b_k, b_v, raw_beta, token, beta_token_stride, i_h)
-            b_o = tl.sum(b_state * b_q[None, :], axis=1)
+            b_state = _delta_rule_update(b_state, b_k, b_v, raw_beta, token, beta_token_stride, i_h, BATCH_INVARIANT)
+            b_o = _sum_k(b_state * b_q[None, :], BATCH_INVARIANT)
             tl.store(
                 output + ptr_offset((token * H + i_h, o_v), (V, 1)),
                 b_o.to(output.dtype.element_ty),
@@ -423,6 +430,7 @@ def launch_recurrent_delta_rule_decode(
     key_heads: int,
     lower_bound: float,
     scale: float,
+    batch_invariant: bool,
     has_initial_state: torch.Tensor | None,
     op_name: str,
 ) -> None:
@@ -448,6 +456,7 @@ def launch_recurrent_delta_rule_decode(
         key_heads: Number of q/k heads packed into ``packed_qkv``.
         lower_bound: Finite nonpositive bound used only by ``GateTransform.BOUNDED``.
         scale: Query scale folded into the in-kernel L2 normalization.
+        batch_invariant: Use fixed-order reductions without FMA fusion across launch configurations.
         has_initial_state: Optional per-sequence booleans; False marks freshly assigned
             slots whose bytes are garbage, so the step starts from the zero state and
             overwrites the slot.
@@ -502,7 +511,9 @@ def launch_recurrent_delta_rule_decode(
         SCALAR_GATE=gate_kind is GateKind.SCALAR,
         USE_HAS_INITIAL_STATE=has_initial_state is not None,
         LATE_QUERY=late_query,
+        BATCH_INVARIANT=batch_invariant,
         num_warps=num_warps,
+        **({"enable_fp_fusion": False} if batch_invariant else {}),
         **({"maxnreg": maxnreg} if maxnreg is not None else {}),
     )
 
@@ -521,6 +532,7 @@ def launch_recurrent_delta_rule_spec_decode(
     *,
     key_heads: int,
     scale: float,
+    batch_invariant: bool,
     op_name: str,
 ) -> None:
     """Launch scalar-gated speculative decode with one state checkpoint per token.
@@ -585,7 +597,9 @@ def launch_recurrent_delta_rule_spec_decode(
         V=value_dim,
         BK=triton.next_power_of_2(key_dim),
         BV=block_v,
+        BATCH_INVARIANT=batch_invariant,
         num_warps=num_warps,
+        **({"enable_fp_fusion": False} if batch_invariant else {}),
     )
 
 
