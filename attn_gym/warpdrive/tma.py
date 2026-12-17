@@ -2,7 +2,7 @@
 
 Tensor loads pass ``tma_bar_ptr`` to ``cute.copy``; bulk ``cp.async.bulk`` loads pass
 ``mbar_ptr``. A ``CtaGroup.TWO`` tensor load completes on the pair leader's barrier from
-either CTA. ``CtaGroup.ONE`` and bulk loads complete on the issuing CTA's barrier.
+either CTA. ``CtaGroup.ONE`` and bulk loads complete on each destination CTA's barrier.
 A scope or ``Tma(tx_bytes)`` mismatch can leave a barrier hung or complete it early.
 
 The check records SSA values of TMA full-barrier pointers from ``handle.barrier`` and
@@ -10,11 +10,12 @@ The check records SSA values of TMA full-barrier pointers from ``handle.barrier`
 reads the atom kind and ``copy_bits``, and checks:
 
 * completion scope against the channel's derived scope;
-* bytes copied per acquired stage against ``Scope.tx``, per producing CTA.
+* bytes arriving per acquired stage against ``Scope.tx`` at each physical barrier.
 
 Tensor copies count once per stage only when directly in the acquiring region or its
 ``elect_one()`` block. Bulk copies require that ``elect_one()`` block: without it, every
-active lane issues a copy.
+active lane issues a copy. Cross-CTA counts model a matched acquisition in the declared
+producer CTAs; they do not prove that runtime loop trip counts match across CTAs.
 
 Only recognized mismatches raise. Unknown IR, atoms, pointers, dynamic loops or branches
 mark the channel unverified in ``describe()``; only a fresh ``checked=True`` trace warns.
@@ -46,14 +47,25 @@ KINDS = {
 }
 
 
-# Masks from Cluster.multicast: SSA hash or ("const", bits) -> multicast mode. Tracing is
-# single-threaded; begin_roles clears this.
+# Per-trace side tables populated by helpers during device tracing (single-threaded;
+# cleared by begin_roles via clear_trace_maps):
+# - _MASKS: Cluster.multicast mask SSA hash or ("const", bits) -> multicast mode.
+# - _SPLITS: TiledTma device CopyAtom SSA hash -> descriptor num_multicast factor.
 _MASKS: dict = {}
+_SPLITS: dict[int, int] = {}
 
 
 def record_multicast_mask(mask, mode: str) -> None:
     """Record a mask ``Cluster.multicast`` built for ``mode``."""
     _MASKS.setdefault(_mask_key(mask.ir_value()), mode)
+
+
+def record_multicast_split(atom, split: int) -> None:
+    """Record a device TMA ``CopyAtom``'s ``num_multicast`` descriptor split for byte checks."""
+    if type(split) is not int or split < 1:
+        raise ValueError(f"TMA multicast split must be a positive int, got {split!r}")
+    for val in atom.__extract_mlir_values__():
+        _SPLITS[hash(val)] = split
 
 
 def _mask_key(value) -> int | tuple[str, int | None]:
@@ -66,20 +78,21 @@ def _mask_key(value) -> int | tuple[str, int | None]:
 
 
 def _constant_bits(op) -> int | None:
-    match = re.match(r"(-?\d+)", str(op.attributes["value"]))
-    return int(match.group(1)) & 0xFFFF if match else None
+    val = op.attributes["value"].value if "value" in op.attributes else None
+    return val & 0xFFFF if isinstance(val, int) and not isinstance(val, bool) else None
 
 
-def clear_multicast_masks() -> None:
+def clear_trace_maps() -> None:
     _MASKS.clear()
+    _SPLITS.clear()
 
 
 @dataclass
 class TmaUse:
-    """A full-barrier pointer of a TMA channel handed to user code."""
+    """A full-barrier pointer handed to user code, or an armed stage with no such use."""
 
     chan: object
-    value: object  # the pointer's ir.Value
+    value: object | None  # the pointer's ir.Value; None when no pointer was taken
     site: str
     handle: object | None  # the HandleRecord of the acquired stage; None for end.full_barrier
     opted_out: bool = False  # taken inside unchecked("tma"): its copies are not checked
@@ -162,9 +175,13 @@ def required_group(chan, cluster) -> str | None:
 
 def stage_closed(trace, handle) -> None:
     """Analyze the barrier uses of one TMA stage when its handle closes."""
-    for use in trace.tma_bars:
-        if use.handle is handle and use.result is None:
+    uses = [use for use in trace.tma_bars if use.handle is handle]
+    for use in uses:
+        if use.result is None:
             use.result = _copies(use, trace.root)
+    if not uses and handle.chan.checks_tma and handle.chan.scope.tx and handle.closed_op != "retire":
+        opted_out = trace.opt_out("tma", f"{handle.what} at {handle.site}")
+        trace.tma_bars.append(TmaUse(handle.chan, None, handle.site, handle, opted_out))
 
 
 def check_role(trace, cluster, reports: dict) -> None:
@@ -174,7 +191,7 @@ def check_role(trace, cluster, reports: dict) -> None:
     bytes exceed the arm, even when other copies are unknown. Require an exact byte match
     only when accounting is complete; otherwise mark the channel unverified.
     """
-    stages: dict[int, _Stage] = {}
+    stages: dict[object, _Stage] = {}
     partial_chans: dict[str, str] = {}  # channel -> why its per-stage totals may be partial
     opted_out_chans: set[str] = set()  # end.full_barrier() taken inside unchecked("tma")
     reached = []
@@ -182,7 +199,7 @@ def check_role(trace, cluster, reports: dict) -> None:
         report = reports.setdefault(use.chan.name, TmaReport())
         stage = None
         if use.handle is not None:
-            stage = stages.setdefault(id(use.handle), _Stage(use))
+            stage = stages.setdefault(use.handle, _Stage(use))
         copies, ops, problem = use.result or _copies(use, trace.root)
         reached.extend(ops)
         if use.opted_out:
@@ -214,20 +231,26 @@ def check_role(trace, cluster, reports: dict) -> None:
         if stage is not None:
             stage.copies.extend(copies)
         else:  # end.full_barrier(i): stage unknown, so totals of every stage may be partial
-            partial_chans.setdefault(use.chan.name, f"end.full_barrier() copy at {use.site}")
+            reason = f"end.full_barrier() copy at {use.site}"
+            partial_chans.setdefault(use.chan.name, reason)
+            report.unverified.append(reason)
+    if not stages:
+        return
     untracked = _untracked_tma_copies(trace.root, reached)
-    for stage in stages.values():
-        use, rec = stage.use, stage.use.handle
+    conditional_acquires = {
+        ev.data["handle"] for ev in trace.events if ev.kind == "open" and any(kind == "if" for _, kind in ev.where)
+    }
+    for rec, stage in stages.items():
+        use = stage.use
         report = reports[use.chan.name]
         why = list(stage.incomplete)
         if use.chan.name in partial_chans:
             why.append(partial_chans[use.chan.name])
         if untracked:
             why.append(untracked)
-        # One producing CTA's share of the armed bytes.
-        want = use.chan.scope.tx // use.chan.derived_scope.tx_ctas
         whole_warp = [cp for cp in stage.copies if cp.whole_warp_issues]
         if whole_warp:
+            want = use.chan.scope.tx
             issued = sum(
                 cp.whole_warp_issues * cp.nbytes for cp in whole_warp if cp.nbytes is not None and cp.multicast != "?"
             )
@@ -238,16 +261,43 @@ def check_role(trace, cluster, reports: dict) -> None:
                     f"at least {issued} bytes exceeds the {want} armed per CTA; use elect_one() for a single issuer"
                 )
             why.append(f"the bulk copy at {sites} sits outside elect_one(), so every lane issues it")
+        if rec in conditional_acquires and (
+            use.chan.derived_scope.tx_ctas > 1 or any(cp.multicast for cp in stage.copies)
+        ):
+            why.append("a conditional acquire may omit CTAs whose copies contribute to the same barrier")
+        if any(cp.multicast == "?" for cp in stage.copies):
+            why.append("unknown multicast destinations")
+        if any(cp.multicast and not cp.bulk and cp.nbytes is None for cp in stage.copies):
+            why.append("unknown tensor multicast descriptor split or copy layout")
         if any(cp.nbytes is None or not cp.in_stage_region for cp in stage.copies):
             why.append("a copy sits in a nested loop/branch or has a dynamic layout")
         if why:
             report.unverified.append(f"bytes of {rec.what} at {rec.site}: {why[0]}")
         if why or stage.opted_out or use.chan.name in opted_out_chans:
             continue
-        got = sum(cp.nbytes for cp in stage.copies)
+        report.stage_bytes.update(_check_stage_bytes(trace.role_name, stage, cluster))
+
+
+def _check_stage_bytes(role: str, stage: _Stage, cluster) -> set[int]:
+    """Check exact credits at each armed barrier; report payload per destination CTA as in Tma(tx_bytes)."""
+    use = stage.use
+    placement = next(ri.cta for ri, _ in use.chan.producers if ri.role == use.handle.role)
+    issuers = cluster.ctas(placement)
+    armed = use.chan.scope.full_ctas or issuers
+    arrivals = dict.fromkeys(armed, 0)
+    landed = {}
+    for cp in stage.copies:
+        for src in issuers:
+            destinations = cluster.line(src, cp.multicast) if cp.multicast else (src,)
+            for dst in destinations:
+                bar = cluster.group(dst)[0] if cp.group == "TWO" else dst
+                arrivals[bar] = arrivals.get(bar, 0) + cp.nbytes
+                landed[dst] = landed.get(dst, 0) + cp.nbytes
+    for bar, got in arrivals.items():
+        want = use.chan.scope.tx if bar in armed else 0
         if got != want:
-            raise ProtocolError(_bytes_message(trace.role_name, use, stage.copies, got, want))
-        report.stage_bytes.add(got)  # per CTA, like Tma.tx_bytes
+            raise ProtocolError(_bytes_message(role, use, stage.copies, bar, got, want))
+    return set(landed.values())
 
 
 def _whole_warp_issues(block: ir.Block, stage: ir.Block, root: ir.Block) -> int:
@@ -287,6 +337,12 @@ def _whole_warp_issues(block: ir.Block, stage: ir.Block, root: ir.Block) -> int:
 def _copies(use: TmaUse, root: ir.Block) -> tuple[list[_Copy], list, str | None]:
     """Return recognized copies, reached ``set_value`` ops, and a reason if accounting is incomplete."""
     copies, ops = [], []
+    if use.value is None:
+        return (
+            [],
+            [],
+            f"no TMA copy completes on a barrier taken from the layer for {use.handle.what} at {use.site} (raw pointer?)",
+        )
     try:
         operands = list(use.value.uses)
     except (AttributeError, KeyError, IndexError, ValueError, RuntimeError) as e:
@@ -302,16 +358,16 @@ def _copies(use: TmaUse, root: ir.Block) -> tuple[list[_Copy], list, str | None]
             if kind is None:
                 problem = f"unrecognized TMA atom {str(op.results[0].type)[:60]!r}"
                 continue
-            group, multicast, bulk = kind
+            group, multicast, bulk, split = kind
             copy_bits = re.search(r"copy_bits = (\d+)", str(op.results[0].type))
             for copy_op in _copy_ops(op):
-                nbytes = _copy_bytes(copy_op, copy_bits, bulk)
+                mode, override = _multicast_fields(copy_op) if multicast else (None, False)
+                nbytes = _copy_bytes(copy_op, copy_bits, bulk, None if override else split)
                 region = use.handle.block if use.handle is not None else None
                 elected = _elect_parent(copy_op)
                 direct = region is not None and copy_op.block == region
                 in_stage = (region is not None and elected is not None and elected == region) or (direct and not bulk)
                 issues = _whole_warp_issues(copy_op.block, region, root) if bulk and region is not None else 0
-                mode = _mask_mode(copy_op) if multicast else None
                 copies.append(_Copy(use.site, group, nbytes, in_stage, bulk, issues, mode))
         except (AttributeError, KeyError, IndexError, ValueError, RuntimeError) as e:
             problem = f"cannot inspect the IR at {use.site}: {type(e).__name__}: {e}"
@@ -346,8 +402,8 @@ def _untracked_tma_copies(root, reached: list) -> str | None:
     return f"{extra} TMA copy(ies) use a barrier the layer did not hand out" if extra else None
 
 
-def _kind(set_value) -> tuple[str, bool, bool] | None:
-    """Return ``(CTA group, multicast, bulk)`` for a tensor or bulk G2S atom.
+def _kind(set_value) -> tuple[str, bool, bool, int | None] | None:
+    """Return ``(CTA group, multicast, bulk, descriptor split)`` for a tensor or bulk G2S atom.
 
     Follow ``set_value`` to the base atom. Bulk copies complete at the barrier offset in
     the issuing CTA, or every masked CTA, like ``CtaGroup.ONE`` tensor loads.
@@ -356,11 +412,17 @@ def _kind(set_value) -> tuple[str, bool, bool] | None:
     while op.name == SET_VALUE:  # earlier fields set on the same atom
         op = op.operands[0].owner.operation  # atom-typed values have no DSL caster
     if op.name == MAKE_ATOM and str(op.results[0].type).startswith(BULK_G2S):
-        return "ONE", "mcast = true" in str(op.results[0].type), True
+        return "ONE", "mcast = true" in str(op.results[0].type), True, 1
     if op.name != MAKE_EXEC:
         return None
-    kind = re.match(r"!cute_nvgpu\.atom\.non_exec_tiled_tma_load<(\w+),", str(op.operands[0].type))
-    return (*KINDS[kind.group(1)], False) if kind and kind.group(1) in KINDS else None
+    atom = op.operands[0]
+    kind = re.match(r"!cute_nvgpu\.atom\.non_exec_tiled_tma_load<(\w+),", str(atom.type))
+    if not kind or kind.group(1) not in KINDS:
+        return None
+    group, multicast = KINDS[kind.group(1)]
+    # CuTeDSL omits num_multicast from device atom types across @cute.kernel (NVIDIA/cutlass#4067).
+    # Raw multicast tensor atoms stay unverified unless carried via TiledTma / wrap_tma.
+    return group, multicast, False, _SPLITS.get(hash(atom)) if multicast else 1
 
 
 def _atom_label(group: str) -> str:
@@ -378,14 +440,18 @@ def _elect_parent(copy_op):
     return None
 
 
-def _mask_mode(copy_op) -> str:
-    """A multicast copy's mask mode from ``Cluster.multicast``, or '?' for an unknown mask."""
+def _multicast_fields(copy_op) -> tuple[str, bool]:
+    """The mask mode and whether an explicit descriptor pointer replaces the atom's box."""
+    mode, override = None, False
     op = copy_op.operands[0].owner.operation
     while op.name == SET_VALUE:
-        if "<mcast_mask>" in str(op.attributes["field"]):
-            return _MASKS.get(_mask_key(op.operands[1]), "?")
+        field = str(op.attributes["field"])
+        if mode is None and "<mcast_mask>" in field:
+            mode = _MASKS.get(_mask_key(op.operands[1]), "?")
+        if "<tma_descriptor_ptr>" in field:
+            override = True
         op = op.operands[0].owner.operation
-    return "?"
+    return mode or "?", override
 
 
 def _copy_ops(set_value) -> list:
@@ -402,24 +468,32 @@ def _copy_ops(set_value) -> list:
     return out
 
 
-def _copy_bytes(copy_op, copy_bits, bulk: bool) -> int | None:
-    """Count the bytes one ``cute.copy`` delivers, or None for an unrecognized type.
+def _copy_bytes(copy_op, copy_bits, bulk: bool, split: int | None) -> int | None:
+    """Bytes one issuer delivers to each destination, or None if unknown.
 
-    The static SMEM destination must contain a whole number of ``copy_bits`` boxes.
-    A bulk copy without ``copy_bits`` moves the destination in one instruction.
+    The SMEM destination must contain whole copy_bits boxes. A multicast tensor descriptor
+    splits each box across ``split`` issuers; a bulk instruction always sends all its bytes.
     """
-    if copy_bits is None and not bulk:
+    if not split or (copy_bits is None and not bulk):
         return None
-    text = str(copy_op)
-    dst = re.search(r'!cute\.memref<([a-z]+)(\d+)\w*, smem[^"]*"([^"]*)">\) -> \(\)\s*$', text)
-    if "operandSegmentSizes = array<i32: 1, 1, 1, 0>" not in text or dst is None:
+    if "operandSegmentSizes" not in copy_op.attributes or list(copy_op.attributes["operandSegmentSizes"]) != [
+        1,
+        1,
+        1,
+        0,
+    ]:
+        return None
+    # Avoid copy_op.operands[2]: CuTeDSL's !cute.memref value caster emits cute.get_iter at the
+    # current insertion point, breaking SSA dominance when the copy lives in a nested region.
+    dst = re.search(r'!cute\.memref<([a-z]+)(\d+)\w*, smem[^"]*"([^"]*)">\) -> \(\)\s*$', str(copy_op))
+    if dst is None:
         return None
     size = _shape_size(dst.group(3).split(":")[0])
     if size is None:
         return None
     bits = int(dst.group(2)) * size
     box = int(copy_bits.group(1)) if copy_bits is not None else 8
-    return bits // 8 if bits % box == 0 and bits % 8 == 0 else None
+    return bits // (8 * split) if box and bits % box == 0 and box % (8 * split) == 0 else None
 
 
 def _shape_size(text: str) -> int | None:
@@ -450,7 +524,8 @@ def _shape_size(text: str) -> int | None:
 def _group_message(role: str, use: TmaUse, cp: _Copy, need: str, cluster) -> str:
     chan = use.chan
     if cp.bulk:
-        what = "a cp.async.bulk copy, which completes on the issuing CTA's barrier"
+        where = "each masked CTA's" if cp.multicast else "the issuing CTA's"
+        what = f"a cp.async.bulk copy, which completes on {where} barrier"
     else:
         what = f"a CtaGroup.{cp.group} atom"
     head = (
@@ -492,14 +567,27 @@ def _multicast_message(role: str, use: TmaUse, cp: _Copy) -> str:
     )
 
 
-def _bytes_message(role: str, use: TmaUse, copies: list, got: int, want: int) -> str:
+def _bytes_message(role: str, use: TmaUse, copies: list, bar: int, got: int, want: int) -> str:
     chan, rec = use.chan, use.handle
     sites = ", ".join(dict.fromkeys(cp.site for cp in copies))
-    effect = "never completes (hang)" if got < want else "completes before every copy lands"
-    per_cta = " per CTA" if chan.scope.pair else ""
+    if want == 0:
+        effect = "is never armed"
+    elif got < want:
+        effect = "never completes (hang)"
+    else:
+        effect = "completes before every copy lands"
+    ctas = chan.derived_scope.tx_ctas
+    per_cta, rem = divmod(got, ctas)
+    detail = ""
+    if ctas > 1 and not rem and want == chan.producer.tx_bytes * ctas:
+        detail = f" (the copies deliver {per_cta} bytes per CTA, but the layer arms {chan.producer.tx_bytes} per CTA)"
+    fix = (
+        "fix the tx override or the copies"
+        if chan.override and "tx" in chan.override
+        else f"declare Tma({per_cta}) or fix the copies"
+    )
     return (
         f"{role}: {rec.what} opened at {rec.site}: the TMA copies at {sites} deliver {got} "
-        f"bytes{per_cta}, but the layer arms {want}{per_cta} (channel {chan.name}, "
-        f"Tma({chan.producer.tx_bytes})), so the stage's full barrier {effect}; declare "
-        f"Tma({got}) or fix the copies"
+        f"bytes, but the layer arms {want} (channel {chan.name}, Tma({chan.producer.tx_bytes})), "
+        f"so the stage's full barrier in CTA rank {bar} {effect}{detail}; {fix}"
     )

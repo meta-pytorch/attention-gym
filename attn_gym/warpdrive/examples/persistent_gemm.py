@@ -71,7 +71,7 @@ from attn_gym.warpdrive import (
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
 from attn_gym.warpdrive.compat import LayoutEnum
 from attn_gym.warpdrive.examples.gemm import check_gemm_args
-from attn_gym.warpdrive.primitives.tma_tiles import tma_partition_tiles
+from attn_gym.warpdrive.primitives.tma_tiles import tma_partition_tiles, wrap_tma
 
 CTA_TILE_M, TILE_K = 128, 64  # per-CTA output rows and K step; tile N is a constructor argument
 EPI_TILE_NS = (16, 32, 64)  # TMA store box widths: 32 B to 128 B bf16 rows, up to the SW128 atom
@@ -424,8 +424,8 @@ class PersistentGemm(WarpSpecialized):
         acc_staged = tiled_mma.make_fragment_C(cute.append(acc_shape, self.acc_stages))
         params = PersistentGemmParams(
             tiled_mma=tiled_mma,
-            tma_a=tma_a,
-            tma_b=tma_b,
+            tma_a=tma_a.unwrap(),
+            tma_b=tma_b.unwrap(),
             tile_m=pair_m,
             tile_n=pair_n,
             **loads,
@@ -506,6 +506,8 @@ class PersistentGemm(WarpSpecialized):
             tiled_mma,
             vmnk,
         )
+        tma_a = wrap_tma(tma_a, self.pairs_mn[1])
+        tma_b = wrap_tma(tma_b, self.pairs_mn[0])
         c_layout = sm100_utils.make_smem_layout_epi(self.dtype, self.c_layout, self.epi_tile, self.c_stages)
         tma_c, mC_tma = cpasync.make_tiled_tma_atom(
             cpasync.CopyBulkTensorTileS2GOp(), c, cute.select(c_layout, mode=[0, 1]), self.epi_tile

@@ -194,7 +194,7 @@ bulk_wait_group(0, read=True)  # cute.arch.cp_async_bulk_wait_group(...)
 named_barrier(barrier_id, number_of_threads=128)  # cute.arch.barrier(...)
 ```
 
-These are separate examples, **not a synchronization recipe**. IDs 1 and 2 are reserved;
+These are separate examples, **not a synchronization recipe**. IDs 0, 1 and 2 are reserved;
 avoid allocated channel/barrier IDs too. Prefer a declared
 [`NamedBarrier`](channels.md#named-barriers), whose `sync()` records the same event, or
 choose an available ID with the correct participant count.

@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from cutlass import Int32, cute
 from cutlass._mlir import ir
 
+from attn_gym.warpdrive import bounds
 from attn_gym.warpdrive.alias import RoleEvents
 from attn_gym.warpdrive.channels import _named_arrive, _named_sync
 from attn_gym.warpdrive.protocol import ProtocolError, current_trace, fence_skip
@@ -28,6 +29,7 @@ from attn_gym.warpdrive.tracing import wait_range
 WARP_SIZE = 32
 MAX_THREADS = 1024  # CUDA's block limit
 # Named barrier ids owned by the layer; user code must not reuse them.
+CTA_SYNC_BARRIER_ID = 0  # sync_threads() / bar.sync 0
 TMEM_PTR_BARRIER_ID = 1
 TMEM_TEARDOWN_BARRIER_ID = 2
 # Named-barrier channels take IDs from the top down and declared NamedBarriers from the bottom
@@ -42,8 +44,17 @@ class NamedBarrier:
 
     ``sync()`` arrives and waits (``barrier.cta.sync``); ``arrive()`` does not wait
     (``barrier.cta.arrive``). Both default to unaligned forms, so lanes and warps may call
-    from different sites. ``aligned=True`` uses ``bar.sync``/``bar.arrive`` and requires
-    every thread of each participating warp to execute the same instruction convergently.
+    from different sites. ``aligned=True`` uses ``bar.sync``/``bar.arrive`` (the ``.aligned``
+    forms): every thread of each participating warp must execute the call convergently with
+    identical operands.
+
+    Note [aligned named barriers]: PTX's normative ``.aligned`` rule requires CTA-uniform
+    control flow, though its producer/consumer example and CUTLASS pair aligned
+    ``bar.arrive``/``bar.sync`` across converged warp subsets. Keep the unaligned default when
+    roles reach a barrier from different sites (``compute-sanitizer --tool synccheck`` flags
+    aligned multi-site ``bar.sync``). TODO: confirm per-warp ``.aligned``
+    ``bar.arrive``/``bar.sync`` semantics with NVIDIA (``NamedProbe("prod_cons")`` passes
+    ``compute-sanitizer --tool synccheck`` on GB300).
 
     ``id`` exposes the ID for native calls, which the layer cannot observe. Reading it
     during a kernel trace marks native participation as possible: incomplete observed
@@ -118,8 +129,8 @@ class NamedBarriers:
     the same participation checks as ``n`` separate ``NamedBarrier`` declarations. A runtime
     index that is the ``Instance`` of a shared-body role is checked as barrier ``i`` for
     instance ``i``; any other runtime index counts as native use of every barrier (see
-    ``NamedBarrier.id``), so short participation is unverified rather than an error. A runtime
-    index is not bounds-checked: one past the end names whatever ID follows.
+    ``NamedBarrier.id``), so short participation is unverified rather than an error. A
+    checked build traps on a runtime index outside ``[0, n)``.
     """
 
     n: int
@@ -158,7 +169,9 @@ class _IndexedBarrier:
         self._group, self._index = group, index
 
     def _id(self):
-        return Int32(self._group.barriers[0]._allocated_id()) + self._index
+        group = self._group
+        bounds.check_index(self._index, group.n, f"NamedBarriers {group.name} index")
+        return Int32(group.barriers[0]._allocated_id()) + self._index
 
     def sync(self, *, aligned: bool = False, skip_fence=None, reason=None):
         skip = fence_skip(skip_fence, reason, f"{self._group.name}[i].sync")
@@ -228,7 +241,13 @@ def check(kernel, roles: list[RoleEvents]) -> dict:
     unverified; a count above the threads that run in that CTA still raises.
     """
     taken = {i: f"channel {name}" for name, ids in kernel._ws_named.items() for i in (*ids[0], *ids[1])}
-    taken.update({TMEM_PTR_BARRIER_ID: "the layer", TMEM_TEARDOWN_BARRIER_ID: "the layer"})
+    taken.update(
+        {
+            CTA_SYNC_BARRIER_ID: "CTA sync_threads()",
+            TMEM_PTR_BARRIER_ID: "the layer",
+            TMEM_TEARDOWN_BARRIER_ID: "the layer",
+        }
+    )
     taken.update(
         {
             nb._allocated_id(): f"NamedBarrier {name} (call {name}.sync() or {name}.arrive())"
@@ -238,6 +257,7 @@ def check(kernel, roles: list[RoleEvents]) -> dict:
     users = {name: {"sync": [], "arrive": [], "native": [], "unverified": []} for name in kernel._ws_named_bars}
     channel_bars = {nb.name: nb for ch in kernel._ws_chans.values() for nb in (*ch.full_barriers, *ch.empty_barriers)}
     ops = {"barrier": "sync", "barrier_arrive": "arrive", "barrier_native": "native"}
+    instances = {r.name: r for r in kernel._ws_roles}
     for role_events in roles:
         for ev in role_events.events:
             if ev.kind not in ops:
@@ -268,7 +288,6 @@ def check(kernel, roles: list[RoleEvents]) -> dict:
                     f"{role_events.name}: named_barrier({barrier_id}) at {ev.site} uses a "
                     f"barrier ID owned by {taken[barrier_id]}; pick an unused ID"
                 )
-    instances = {r.name: r for r in kernel._ws_roles}
     for name, nb in kernel._ws_named_bars.items():
         used = users[name]
         outside = nb._native_outside_roles  # kernel code every role's threads may run

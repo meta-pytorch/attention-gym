@@ -92,7 +92,7 @@ What the layer supplies, checks and leaves to you:
     budget. Recorded calls check available participating threads per CTA;
     `alias.named_barrier` also checks static IDs for collisions. Native calls are invisible:
     reading `.id` can make missing participation unverified, but cannot justify a count above
-    the available threads. Raw IDs must avoid 1, 2 and all allocated IDs.
+    the available threads. Raw IDs must avoid 0, 1, 2 and all allocated IDs.
 
     A named barrier shared between roles leaves liveness unverified. Supply an acknowledgement for a
     reusable arrive/sync protocol. The alias model credits an intervening sync covering exactly
