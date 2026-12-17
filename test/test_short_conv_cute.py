@@ -1239,6 +1239,8 @@ def test_short_conv_custom_op_registration(packed: bool):
     _, strided_x = _strided_input("odd_row_pitch" if packed else "permuted", tuple(x.shape), x.dtype)
     for view in (x, strided_x):
         torch.library.opcheck(_forward_op, (view, weight, cu_seqlens, None, fwd))
+        if packed:
+            torch.library.opcheck(_forward_op, (view, weight, cu_seqlens, None, fwd), {"batch_invariant": True})
         torch.library.opcheck(
             _backward_op,
             (view, weight, grad_output, cu_seqlens, None, *grads),
@@ -1293,14 +1295,21 @@ def test_short_conv_constant_history_skips_its_gradient_kernel(monkeypatch):
     torch.autograd.grad(output, (x, weight), torch.randn_like(output))
 
 
-def test_short_conv_fullgraph_forward_and_backward():
-    """Keep batched opaque operators inside a strict compiled graph."""
-    x, weight = _inputs(batch=2)
+@pytest.mark.parametrize("packed", [False, True])
+def test_short_conv_fullgraph_forward_and_backward(packed):
+    """Compile the dense default and batch-invariant packed forward with implicit history."""
+    x, weight = _inputs(batch=1 if packed else 2)
     grad_output = torch.randn_like(x)
-
-    expected_output = causal_conv1d(x, weight, activation="silu")
+    kwargs = {"activation": "silu"}
+    if packed:
+        kwargs.update(
+            cu_seqlens=torch.tensor([0, 5, 17], device="cuda", dtype=torch.int32),
+            kernel_options={"batch_invariant": True},
+        )
+    expected_output = causal_conv1d(x, weight, **kwargs)
     compiled = torch.compile(causal_conv1d, fullgraph=True)
-    actual_output = compiled(x, weight, activation="silu")
+    actual_output = compiled(x, weight, **kwargs)
+    torch.testing.assert_close(actual_output, expected_output, rtol=0, atol=0)
     _assert_grad_match(actual_output, expected_output, (x, weight), grad_output, weight_atol=2e-1)
 
 
@@ -1403,7 +1412,8 @@ def test_short_conv_width_one_preserves_empty_state_gradients():
     torch.testing.assert_close(grad_x, torch.zeros_like(packed_x), rtol=0, atol=0)
 
 
-def test_short_conv_final_state_preserves_unused_initial_state_gradient():
+@pytest.mark.parametrize("batch_invariant", [False, True])
+def test_short_conv_final_state_preserves_unused_initial_state_gradient(batch_invariant):
     """Return a shaped zero state gradient when new input fully replaces history."""
     x, weight = _inputs(tokens=7, width=3)
     initial_state = torch.randn(
@@ -1420,6 +1430,7 @@ def test_short_conv_final_state_preserves_unused_initial_state_gradient():
         activation="silu",
         initial_state=initial_state,
         return_final_state=True,
+        kernel_options={"batch_invariant": batch_invariant},
     )
     (grad_initial_state,) = torch.autograd.grad(
         final_state,
@@ -1621,6 +1632,13 @@ def test_short_conv_persistent_tma_input_gradient_validates_route():
         )
 
     if torch.cuda.get_device_capability() >= (9, 0):
+        x, weight = _inputs(tokens=32, channels=512)
+        options = {"batch_invariant": True, "persistent_tma_input_gradient": True}
+        with pytest.raises(ValueError, match="batch_invariant training does not support persistent_tma_input_gradient"):
+            causal_conv1d(x, weight, cu_seqlens=cu_seqlens, kernel_options=options)
+        with torch.no_grad():
+            causal_conv1d(x, weight, cu_seqlens=cu_seqlens, kernel_options=options)
+
         # The staged route exists, but an odd row pitch cannot feed TMA in place.
         _, x = _strided_input("odd_row_pitch", (1, 32, 512), torch.bfloat16, requires_grad=True)
         weight = torch.randn(512, 4, device="cuda", dtype=x.dtype, requires_grad=True)
@@ -1758,6 +1776,18 @@ def test_short_conv_registered_custom_activation():
     torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
 
     _assert_grad_match(actual, expected, (x, weight), grad_output)
+
+
+def test_short_conv_batch_invariant_rejects_custom_activations(paged_short_conv_inputs):
+    activations.register_activation("tanh", _tanh_activation, _tanh_activation_derivative)
+    x, weight, state, slots = paged_short_conv_inputs()
+    kwargs = {"activation": "tanh", "kernel_options": {"batch_invariant": True}}
+    with pytest.raises(ValueError, match="batch_invariant requires a built-in activation"):
+        causal_conv1d(x[None], weight, **kwargs)
+    with pytest.raises(ValueError, match="batch_invariant requires a built-in activation"):
+        paged_causal_conv1d(x[:, None], weight, state, slots, **kwargs)
+    with pytest.raises(ValueError, match="batch_invariant requires a built-in activation"):
+        causal_conv1d_decode(x, weight, state, state_indices=slots, **kwargs)
 
 
 def _make_scaled(scale: float):
@@ -2932,12 +2962,14 @@ def test_short_conv_kernel_options_are_specific_to_each_operation(paged_short_co
 
 @pytest.mark.parametrize(
     "keyword",
-    ["forward_config", "input_grad_config", "weight_grad_config", "persistent_tma_input_gradient"],
+    ["forward_config", "input_grad_config", "weight_grad_config", "persistent_tma_input_gradient", "batch_invariant"],
 )
 def test_short_conv_kernel_knobs_are_not_keyword_arguments(paged_short_conv_inputs, keyword):
-    x, weight, state, _ = paged_short_conv_inputs(channels=6)
+    x, weight, state, slots = paged_short_conv_inputs(channels=6)
     with pytest.raises(TypeError, match="unexpected keyword argument"):
         causal_conv1d(x[None], weight, **{keyword: None})
+    with pytest.raises(TypeError, match="unexpected keyword argument"):
+        paged_causal_conv1d(x[:, None], weight, state, slots, **{keyword: None})
     with pytest.raises(TypeError, match="unexpected keyword argument"):
         causal_conv1d_decode(x, weight, state, **{keyword: None})
 
@@ -3171,8 +3203,8 @@ def _assert_training_reference(
             torch.testing.assert_close(value.double(), high, rtol=3e-2, atol=3e-2)
 
 
-@pytest.mark.parametrize("packed", [False, True])
-def test_short_conv_training_public_dynamic_fullgraph(packed: bool, fresh_compile_cache):
+@pytest.mark.parametrize("packed,batch_invariant", [(False, False), (True, False), (False, True)])
+def test_short_conv_training_public_dynamic_fullgraph(packed: bool, batch_invariant: bool, fresh_compile_cache):
     compiled = torch.compile(causal_conv1d, fullgraph=True, dynamic=True)
     for batch, tokens, boundaries in (
         [(1, 16, [0, 16]), (1, 33, [0, 0, 7, 33])] if packed else [(2, 16, None), (3, 33, None)]
@@ -3188,7 +3220,14 @@ def test_short_conv_training_public_dynamic_fullgraph(packed: bool, fresh_compil
         )
         offsets = None if boundaries is None else torch.tensor(boundaries, device="cuda", dtype=torch.int32)
         incoming = torch.randn_like(x)
-        actual = compiled(x, weight, activation="silu", cu_seqlens=offsets, initial_state=initial)
+        actual = compiled(
+            x,
+            weight,
+            activation="silu",
+            cu_seqlens=offsets,
+            initial_state=initial,
+            kernel_options={"batch_invariant": batch_invariant},
+        )
         gradients = torch.autograd.grad(actual, (x, weight, initial), incoming)
         _assert_training_reference(actual, gradients, x, weight, initial, incoming, boundaries)
 
@@ -3241,9 +3280,11 @@ def test_short_conv_training_graph_replays_boundaries(route: str, tokens: int):
         _assert_training_reference(output, gradients, x, weight, initial, incoming, boundaries)
 
 
-@pytest.mark.parametrize("packed", [False, True])
-@pytest.mark.parametrize("with_state", [False, True])
-def test_short_conv_training_forward_reuses_tail_classes(packed, with_state):
+@pytest.mark.parametrize(
+    "packed,with_state,batch_invariant",
+    [(False, False, False), (False, True, False), (True, False, False), (True, True, False), (True, False, True)],
+)
+def test_short_conv_training_forward_reuses_tail_classes(packed, with_state, batch_invariant):
     """Dense full physical tiles are one bounded class; packed launches never key on T."""
     compile_fn = cute_backend._compile_forward
     compile_fn.cache_clear()
@@ -3263,7 +3304,14 @@ def test_short_conv_training_forward_reuses_tail_classes(packed, with_state):
         with torch.no_grad():
             x[:, active:].fill_(float("nan"))
             incoming[:, active:].fill_(float("nan"))
-        actual = causal_conv1d(x, weight, activation="silu", cu_seqlens=offsets, initial_state=initial)
+        actual = causal_conv1d(
+            x,
+            weight,
+            activation="silu",
+            cu_seqlens=offsets,
+            initial_state=initial,
+            kernel_options={"batch_invariant": batch_invariant},
+        )
         gradients = torch.autograd.grad(actual, (x, weight) if initial is None else (x, weight, initial), incoming)
         _assert_training_reference(actual, gradients, x, weight, initial, incoming, boundaries)
         specializations = 2 if call >= 2 and not packed else 1

@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import torch
 
+from attn_gym.linear._delta_rule.span import pack_dense_batch
+from attn_gym.linear._delta_rule.validation import tracks_grad
 from attn_gym.linear.short_conv import reference
 from attn_gym.linear.short_conv.reference import final_conv_state
 from attn_gym.linear.short_conv.types import (
@@ -25,10 +27,10 @@ from attn_gym.linear.short_conv.validation import (
     validate_schedules,
 )
 from attn_gym.linear.types import Impl, resolve_impl
-from attn_gym.types import validate_kernel_options
+from attn_gym.types import BATCH_INVARIANT_OPTION_SPEC, BatchInvariantOptions, validate_kernel_options
 
 
-def _cutedsl_backend(impl: Impl, x: torch.Tensor, op_name: str):
+def _cutedsl_backend(impl: Impl, x: torch.Tensor, op_name: str, *, batch_invariant: bool):
     """Return the CuTeDSL backend if ``impl`` runs it, or None for the PyTorch implementation."""
     if impl is Impl.REFERENCE:
         return None
@@ -36,6 +38,8 @@ def _cutedsl_backend(impl: Impl, x: torch.Tensor, op_name: str):
         raise ValueError(f"{op_name}(impl='fused') requires a CUDA tensor; use impl='reference' on {x.device.type}")
     # ROCm runs the PyTorch implementation until a fused HIP kernel lands.
     if torch.version.hip is not None:
+        if batch_invariant:
+            raise ValueError(f"{op_name} on ROCm does not support batch_invariant=True")
         return None
     # An import statement, unlike importlib.import_module, traces under torch.compile(fullgraph=True).
     try:
@@ -45,6 +49,12 @@ def _cutedsl_backend(impl: Impl, x: torch.Tensor, op_name: str):
             f"{op_name}(impl='fused') on NVIDIA requires the optional CuTeDSL backend: pip install attn-gym[linear]"
         ) from error
     return cute
+
+
+def _validate_invariant_activation(batch_invariant: bool, activation: str | None) -> None:
+    # Registered functions can inspect their register fragment, whose width depends on the batch.
+    if batch_invariant and activation not in (None, "silu"):
+        raise ValueError("batch_invariant requires a built-in activation (None or 'silu')")
 
 
 def _require_inference_only(op_name: str, *tensors: torch.Tensor) -> None:
@@ -75,7 +85,8 @@ def causal_conv1d(
     Args:
         x: FP16, BF16, or FP32 input with shape ``[B, T, C]`` and contiguous channels. Batch
             and token strides are arbitrary, so slices, permutations, and expanded views are
-            read in place. Each batch row is convolved as an independent sequence.
+            read in place except when invariant training needs to pack dense rows.
+            Each batch row is convolved as an independent sequence.
         weight: Contiguous depthwise weights with shape ``[C, W]`` matching
             ``x`` dtype and device.
         activation: Optional activation fused into the convolution epilogue and
@@ -100,6 +111,15 @@ def causal_conv1d(
         kernel_options: Optional :class:`ShortConvKernelOptions` selecting the CuTeDSL forward
             and gradient schedules. There is no ``autotune`` key: this operation never
             benchmarks. The PyTorch implementation validates and ignores them.
+            For CuTeDSL, ``{"batch_invariant": True}`` requires ``None`` or ``"silu"``.
+            With fixed inputs, weights, history, activation, hardware and software, a
+            sequence's output and final history keep their bits across batch sizes,
+            neighbors, and dense or packed layouts. All use the same newest-first FP32
+            FMAs, including zero history at packed boundaries. With fixed upstream gradients,
+            the input and initial-history gradients also keep their bits. The shared weight
+            gradient reduces across sequences and is excluded. Invariant training packs dense
+            rows (tile indices including the gradient halo must fit int32) and uses the direct input-gradient kernel,
+            so ``persistent_tma_input_gradient`` is unavailable.
 
     Returns:
         A contiguous tensor with the same shape, dtype, and device as ``x``. The CuTeDSL
@@ -113,15 +133,29 @@ def causal_conv1d(
     validate_inputs(x, weight, cu_seqlens, initial_state)
     validate_schedules(options, x.shape[2], packed=cu_seqlens is not None)
     history = None if weight.shape[1] == 1 else initial_state
-    if (cutedsl := _cutedsl_backend(selected_impl, x, "causal_conv1d")) is not None:
+    cutedsl = _cutedsl_backend(selected_impl, x, "causal_conv1d", batch_invariant=options["batch_invariant"])
+    if cutedsl is not None:
+        _validate_invariant_activation(options["batch_invariant"], activation)
+        dense_shape = None
+        if options["batch_invariant"] and tracks_grad((x, weight, history)):
+            if options["persistent_tma_input_gradient"]:
+                raise ValueError("batch_invariant training does not support persistent_tma_input_gradient")
+            if cu_seqlens is None:
+                # Dense and packed dX contract different products. Pack the history gather too:
+                # its backward accumulates into zero, unlike a dense slice that copies -0.
+                dense_shape = x.shape
+                cu_seqlens, x = pack_dense_batch(x)
         output = cutedsl.causal_conv1d_cuda(x, weight, cu_seqlens, history, activation, options)
+        if dense_shape is not None:
+            output = output.view(dense_shape)
     else:
         output = reference.causal_conv1d(x, weight, activation=activation, cu_seqlens=cu_seqlens, initial_state=history)
+    preserve_bits = cutedsl is not None and options["batch_invariant"]
     if initial_state is not None and weight.shape[1] == 1:
-        output = output + initial_state.sum()
+        output = reference.with_empty_state_grad(output, initial_state, preserve_bits=preserve_bits)
     if not return_final_state:
         return output
-    return output, final_conv_state(x, initial_state, weight.shape[1] - 1, cu_seqlens)
+    return output, final_conv_state(x, initial_state, weight.shape[1] - 1, cu_seqlens, preserve_bits=preserve_bits)
 
 
 def paged_causal_conv1d(
@@ -134,6 +168,7 @@ def paged_causal_conv1d(
     cu_seqlens: torch.Tensor | None = None,
     has_initial_state: torch.Tensor | None = None,
     impl: Impl | str = Impl.FUSED,
+    kernel_options: BatchInvariantOptions | None = None,
 ) -> torch.Tensor:
     """Apply multi-token convolution while advancing a paged history in place.
 
@@ -154,6 +189,10 @@ def paged_causal_conv1d(
         has_initial_state: Optional contiguous bool mask with one entry per
             sequence. False entries read zero history before overwriting the slot.
         impl: ``"fused"`` or ``"reference"``, as for :func:`causal_conv1d`.
+        kernel_options: ``{"batch_invariant": True}`` extends :func:`causal_conv1d`'s
+            CuTeDSL output and history guarantee to the updated slots. Both schedules
+            already use the same tap order and a single writer per slot and channel.
+            The PyTorch implementation validates and ignores this option.
 
     Returns:
         The activated contiguous output with the same shape and dtype as ``x``. For packed
@@ -169,8 +208,11 @@ def paged_causal_conv1d(
     This operation is inference-only. Use :func:`causal_conv1d` for autograd.
     """
     selected_impl = resolve_impl(impl)
+    options = validate_kernel_options(kernel_options, BATCH_INVARIANT_OPTION_SPEC, op_name="paged_causal_conv1d")
     _require_inference_only("paged_causal_conv1d", x, weight, state_cache)
-    if (cutedsl := _cutedsl_backend(selected_impl, x, "paged_causal_conv1d")) is not None:
+    cutedsl = _cutedsl_backend(selected_impl, x, "paged_causal_conv1d", batch_invariant=options["batch_invariant"])
+    if cutedsl is not None:
+        _validate_invariant_activation(options["batch_invariant"], activation)
         # The custom op checks the tensor contract.
         return cutedsl.paged_causal_conv1d_cuda(
             x, weight, state_cache, state_indices, has_initial_state, cu_seqlens, activation
@@ -229,7 +271,10 @@ def causal_conv1d_decode(
             without ``state_indices``, slot zero is a valid sequence slot.
         impl: ``"fused"`` or ``"reference"``, as for :func:`causal_conv1d`.
         kernel_options: Optional :class:`ShortConvDecodeKernelOptions` selecting the CuTeDSL
-            schedule. The PyTorch implementation validates and ignores them.
+            schedule. ``{"batch_invariant": True}`` gives the output and updated slots
+            the same guarantee as :func:`paged_causal_conv1d`: batch size can change
+            channel grouping and launch mode, but not the per-channel FP32 tap order.
+            The PyTorch implementation validates and ignores these options.
 
     Returns:
         The activated contiguous output ``[num_sequences, C]``, same dtype as ``x``.
@@ -245,7 +290,9 @@ def causal_conv1d_decode(
     selected_impl = resolve_impl(impl)
     options = validate_kernel_options(kernel_options, DECODE_KERNEL_OPTION_SPEC, op_name="causal_conv1d_decode")
     _require_inference_only("causal_conv1d_decode", x, weight, state)
-    if (cutedsl := _cutedsl_backend(selected_impl, x, "causal_conv1d_decode")) is not None:
+    cutedsl = _cutedsl_backend(selected_impl, x, "causal_conv1d_decode", batch_invariant=options["batch_invariant"])
+    if cutedsl is not None:
+        _validate_invariant_activation(options["batch_invariant"], activation)
         # The custom op checks the tensor contract and the schedule.
         return cutedsl.causal_conv1d_decode_cuda(
             x, weight, state, state_indices, has_initial_state, activation, options["forward_config"]

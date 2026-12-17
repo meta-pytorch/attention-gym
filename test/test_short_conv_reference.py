@@ -421,6 +421,8 @@ def test_reference_enforces_the_shared_contract():
         causal_conv1d_decode(
             x[:, 0], weight, state[:1], kernel_options={"forward_config": ShortConvConfig(128, 5, 1)}, impl="reference"
         )
+    with pytest.raises(ValueError, match="unsupported paged_causal_conv1d kernel options: forward_config"):
+        paged_causal_conv1d(x, weight, state, state_indices, kernel_options={"forward_config": None}, impl="reference")
     with pytest.raises(ValueError, match="unknown impl"):
         causal_conv1d(x, weight, impl="triton")
 
@@ -430,6 +432,7 @@ def test_reference_validates_and_ignores_cutedsl_kernel_options():
     weight = torch.randn(12, 4, device=DEVICE)
     cu_seqlens = torch.tensor((0, 2, 6), device=DEVICE, dtype=torch.int32)
     options = {
+        "batch_invariant": True,
         "forward_config": ShortConvConfig(128, 4, 16),
         "persistent_tma_input_gradient": True,
     }
@@ -437,6 +440,27 @@ def test_reference_validates_and_ignores_cutedsl_kernel_options():
         causal_conv1d(x, weight, cu_seqlens=cu_seqlens, kernel_options=options, impl="reference"),
         causal_conv1d(x, weight, cu_seqlens=cu_seqlens, impl="reference"),
     )
+
+
+def test_reference_validates_batch_invariance_for_all_operations():
+    x = torch.randn(1, 3, 12, device=DEVICE)
+    weight = torch.randn(12, 4, device=DEVICE)
+    pool = torch.randn(2, 3, 12, device=DEVICE)
+    slots = torch.tensor([1], dtype=torch.int32, device=DEVICE)
+    for op, args in (
+        (causal_conv1d, (x, weight)),
+        (paged_causal_conv1d, (x, weight, pool, slots)),
+        (causal_conv1d_decode, (x[:, 0], weight, pool[:1])),
+    ):
+        with pytest.raises(TypeError, match="batch_invariant.*must be a bool"):
+            op(*args, impl="reference", kernel_options={"batch_invariant": 1})
+        saved = pool.clone()
+        expected = op(*args, impl="reference")
+        expected_pool = pool.clone()
+        pool.copy_(saved)
+        actual = op(*args, impl="reference", kernel_options={"batch_invariant": True})
+        assert torch.equal(actual, expected)
+        assert torch.equal(pool, expected_pool)
 
 
 def test_compiled_operations_match_eager():
@@ -484,7 +508,7 @@ def test_compiled_operations_match_eager():
     torch.testing.assert_close(results[1], results[0])
 
 
-def _fake_cuda_operations():
+def _fake_cuda_operations(kernel_options=None):
     """Run each operation on CUDA metadata; tensors are built at their final shapes because a
     CPU-only PyTorch cannot take views of fake CUDA tensors."""
 
@@ -494,9 +518,9 @@ def _fake_cuda_operations():
     x, weight, pool = empty(1, 8, 12), empty(12, 4), empty(3, 3, 12)
     token, state, slots = empty(1, 12), empty(1, 3, 12), empty(1, dtype=torch.int32)
     return [
-        lambda impl: causal_conv1d(x, weight, impl=impl),
-        lambda impl: paged_causal_conv1d(x, weight, pool, slots, impl=impl),
-        lambda impl: causal_conv1d_decode(token, weight, state, impl=impl),
+        lambda impl: causal_conv1d(x, weight, impl=impl, kernel_options=kernel_options),
+        lambda impl: paged_causal_conv1d(x, weight, pool, slots, impl=impl, kernel_options=kernel_options),
+        lambda impl: causal_conv1d_decode(token, weight, state, impl=impl, kernel_options=kernel_options),
     ]
 
 
@@ -525,6 +549,14 @@ def test_fused_runs_cutedsl_on_nvidia_and_pytorch_on_rocm(monkeypatch, impl, hip
         for run in _fake_cuda_operations():
             run(impl)
     assert calls == [backend] * 3
+
+
+def test_fused_rocm_rejects_batch_invariance(monkeypatch):
+    monkeypatch.setattr(torch.version, "hip", "7.0")
+    with FakeTensorMode():
+        for run in _fake_cuda_operations({"batch_invariant": True}):
+            with pytest.raises(ValueError, match="ROCm does not support batch_invariant"):
+                run("fused")
 
 
 def test_fused_on_nvidia_without_cutedsl_raises_instead_of_falling_back(monkeypatch):

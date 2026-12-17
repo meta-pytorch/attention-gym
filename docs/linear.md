@@ -376,6 +376,14 @@ All three take `impl`. The default `"fused"` runs the CuTeDSL kernels on NVIDIA 
 `impl="reference"` runs the PyTorch implementation on any device. It accumulates in FP32,
 supports the activations `None` and `"silu"`, and validates `kernel_options` without using them.
 
+All three CuTeDSL operations accept `kernel_options={"batch_invariant": True}` with the built-in
+activations (`None` and `"silu"`). This covers forward output and history. With the same upstream
+gradients, `causal_conv1d` also preserves input and initial-history gradients. The weight gradient
+sums contributions across the batch and is not covered. Invariant training packs dense rows
+(the last tile and its gradient halo must fit in int32) and uses the direct input-gradient kernel.
+It does not support `persistent_tma_input_gradient=True`. Registered activations and the fused
+ROCm fallback reject invariant mode.
+
 `causal_conv1d` and `causal_conv1d_decode` never benchmark; `kernel_options` can override their
 default CuTeDSL schedules. To tune `causal_conv1d` explicitly, call `tune_causal_conv1d` and pass its
 result as `kernel_options=tuned.kernel_options()`.

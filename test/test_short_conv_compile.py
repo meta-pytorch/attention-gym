@@ -45,7 +45,9 @@ def test_host_policy_does_not_invalidate_short_conv_compiles(compiler):
     module = root / (compiler.__module__.rsplit(".", 1)[1] + ".py")
     dependencies = set(module_closure(module))
     assert {module, root / "_common.py", root / "activations.py"} <= dependencies
-    assert not {root / "cute.py", root / "ops.py", root.parents[1] / "_backends/tune.py"} & dependencies
+    assert (
+        not {root / "cute.py", root / "ops.py", root / "types.py", root.parents[1] / "_backends/tune.py"} & dependencies
+    )
     other_family = "backward.py" if module.name == "forward.py" else "forward.py"
     assert root / other_family not in dependencies
 

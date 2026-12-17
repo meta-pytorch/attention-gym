@@ -69,17 +69,26 @@ def _convolve(x, weight, cu_seqlens, history, positions=None):
     return torch.where(active, output, 0.0).unsqueeze(0)
 
 
+def with_empty_state_grad(values: torch.Tensor, empty_state: torch.Tensor, *, preserve_bits: bool) -> torch.Tensor:
+    """Keep a shaped zero gradient for unused history without erasing signed zeros in invariant mode."""
+    if preserve_bits:
+        # A packed output has one batch row even when there are many empty histories.
+        return torch.cat((values, empty_state.reshape(values.shape[0], 0, values.shape[2])), dim=1)
+    return values + empty_state.sum()
+
+
 def dense_final_conv_state(
     x: torch.Tensor,
     initial_state: torch.Tensor | None,
     state_length: int,
+    *,
+    preserve_bits: bool,
 ) -> torch.Tensor:
     """Return the final dense history for a positive state length."""
     if x.shape[1] >= state_length:
         if initial_state is None:
             return x[:, -state_length:].clone()
-        # Preserve the shaped zero gradient of replaced caller history.
-        return x[:, -state_length:] + initial_state[:, :0].sum()
+        return with_empty_state_grad(x[:, -state_length:], initial_state[:, :0], preserve_bits=preserve_bits)
     prefix = (
         x.new_zeros(x.shape[0], state_length - x.shape[1], x.shape[2])
         if initial_state is None
@@ -117,6 +126,8 @@ def final_conv_state(
     initial_state: torch.Tensor | None,
     state_length: int,
     cu_seqlens: torch.Tensor | None = None,
+    *,
+    preserve_bits: bool = False,
 ) -> torch.Tensor:
     """Return each sequence's final short history without copying the complete input."""
     if state_length == 0:
@@ -124,7 +135,7 @@ def final_conv_state(
         final_state = x[:, :0].expand(num_sequences, -1, -1).clone()
         return final_state if initial_state is None else final_state + initial_state
     if cu_seqlens is None:
-        return dense_final_conv_state(x, initial_state, state_length)
+        return dense_final_conv_state(x, initial_state, state_length, preserve_bits=preserve_bits)
     return packed_final_conv_state(x, initial_state, state_length, cu_seqlens)
 
 

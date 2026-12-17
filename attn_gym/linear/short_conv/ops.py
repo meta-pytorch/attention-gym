@@ -17,7 +17,7 @@ import torch
 torch.library.define(
     "attn_gym::_cute_short_conv_fwd",
     "(Tensor x, Tensor weight, Tensor? cu_seqlens, Tensor? initial_state, int[3] schedule,"
-    " *, str? activation=None) -> Tensor",
+    " *, str? activation=None, bool batch_invariant=False) -> Tensor",
 )
 torch.library.define(
     "attn_gym::_cute_short_conv_decode",
@@ -32,7 +32,7 @@ torch.library.define(
 _BACKWARD_ARGS = (
     "(Tensor x, Tensor weight, Tensor grad_output, Tensor? cu_seqlens, {initial_state},"
     " int[3] input_schedule, int[3] weight_schedule, bool persistent_tma_input_gradient,"
-    " *, str? activation=None)"
+    " *, str? activation=None, bool batch_invariant=False)"
 )
 torch.library.define(
     "attn_gym::_cute_short_conv_bwd",
