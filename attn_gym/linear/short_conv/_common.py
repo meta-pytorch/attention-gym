@@ -195,7 +195,7 @@ def history_dot(
     ``state`` is compact channel-grouped history, or a paged pool when ``state_indices``
     is given.
     """
-    products = cute.make_rmem_tensor((channels_per_thread, width), Float32)
+    taps = cute.make_rmem_tensor((channels_per_thread, width), Float32)
     for tap in cutlass.range_constexpr(width):
         input_time = output_time + tap - (width - 1)
         input_value = cute.make_rmem_tensor((channels_per_thread,), Float32)
@@ -217,12 +217,15 @@ def history_dot(
                     width,
                 )
             )
-        products[(None, tap)].store(input_value.load() * weights[(None, tap)].load())
-    return products.load().reduce(
-        cute.ReductionOp.ADD,
-        Float32(0.0),
-        reduction_profile=(None, 1),
-    )
+        taps[(None, tap)].store(input_value.load())
+    # Accumulate like ``unrolled_dot``, from the last tap down, so a row near a sequence or call
+    # start rounds exactly as it would mid-sequence or in decode, wherever its taps come from.
+    last_tap = width - 1
+    value = taps[(None, last_tap)].load() * weights[(None, last_tap)].load()
+    for step in cutlass.range_constexpr(width - 1):
+        tap = width - 2 - step
+        value = value + taps[(None, tap)].load() * weights[(None, tap)].load()
+    return value
 
 
 class ShortConvKernel(WarpSpecialized):

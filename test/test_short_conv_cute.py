@@ -2122,6 +2122,57 @@ def test_paged_short_conv_one_token_matches_decode(dtype: torch.dtype, activatio
                 torch.testing.assert_close(paged_state, expected_state, rtol=0, atol=0, equal_nan=True)
 
 
+@pytest.mark.parametrize("width", [2, 3, 4])
+def test_split_short_conv_matches_one_pass_bitwise(width: int):
+    """Inference splits a sequence where training does not: a fresh paged prefill, a resumed
+    paged prefill and one-token decodes must equal one ``causal_conv1d`` pass bitwise (RL needs
+    the generator's and the trainer's logprobs to match exactly). Each of many sequences splits
+    at its own point, so every early row near a call start is exercised."""
+    torch.manual_seed(width)
+    channels, sequences, prefill, decodes = 4096, 2048, 16, 3
+    length = prefill + decodes
+    x = torch.randn(sequences, length, channels, device="cuda").to(torch.bfloat16)
+    weight = torch.randn(channels, width, device="cuda").to(torch.bfloat16)
+    splits = torch.arange(sequences, device="cuda") % (prefill - 1) + 1
+    offsets = torch.arange(0, sequences * length + 1, length, device="cuda", dtype=torch.int32)
+    slots = torch.arange(1, sequences + 1, device="cuda", dtype=torch.int32)
+    state = torch.zeros(sequences + 1, width - 1, channels, device="cuda", dtype=x.dtype)
+    positions = torch.arange(length, device="cuda")
+    first_call = positions[None] < splits[:, None]
+    second_call = ~first_call & (positions[None] < prefill)
+
+    with torch.no_grad():
+        expected = causal_conv1d(x.reshape(1, -1, channels), weight, activation="silu", cu_seqlens=offsets)
+        expected = expected.reshape(sequences, length, channels)
+        actual = torch.empty_like(expected)
+        for resumed, call in enumerate((first_call, second_call)):
+            call_offsets = torch.zeros(sequences + 1, device="cuda", dtype=torch.int32)
+            call_offsets[1:] = call.sum(1).cumsum(0)
+            actual[call] = paged_causal_conv1d(
+                x[call].unsqueeze(0),
+                weight,
+                state,
+                slots,
+                activation="silu",
+                cu_seqlens=call_offsets,
+                has_initial_state=torch.full((sequences,), bool(resumed), device="cuda"),
+            ).squeeze(0)
+        for time in range(prefill, length):
+            actual[:, time] = causal_conv1d_decode(
+                x[:, time].contiguous(), weight, state, activation="silu", state_indices=slots
+            )
+        zero_history = causal_conv1d(
+            x.reshape(1, -1, channels),
+            weight,
+            activation="silu",
+            cu_seqlens=offsets,
+            initial_state=torch.zeros(sequences, width - 1, channels, device="cuda", dtype=x.dtype),
+        ).reshape(sequences, length, channels)
+
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(zero_history, expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize(
     "batches,tokens,channels,expected",
     [(32767, 65536, 1, False), (32768, 65536, 1, True), (32767, 65536, 2, True)],
