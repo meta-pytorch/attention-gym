@@ -750,3 +750,55 @@ def test_alias_through_an_exclusive_ring_is_unverified(mode, expected):
     assert status(op, "P ~ S") == expected
     if mode == "exclusive":
         assert "kv: exclusive ring, epoch owners follow runtime skips" in alias_section(op)
+
+
+class RetireSecondSlot(PerItem):
+    def __init__(self, schedule, rounds=1):
+        super().__init__(schedule, "retire")
+        self.rounds = rounds
+
+    @role(warps=0)
+    @cute.jit
+    def prod(self, ctx, *, kv: Producer, work: WorkCursor):
+        while work.valid:
+            for _ in cutlass.range_constexpr(self.rounds):
+                kv.acquire().commit()
+                kv.acquire().retire()
+            work.advance()
+        return kv, work
+
+    @role(warps=1)
+    @cute.jit
+    def a(self, ctx, *, kv: Consumer, work: WorkCursor):
+        while work.valid:
+            for _ in cutlass.range_constexpr(self.rounds):
+                kv.wait().release()
+                kv.skip(1)
+            work.advance()
+        return kv, work
+
+    @role(warps=2)
+    @cute.jit
+    def b(self, ctx, *, kv: Consumer, work: WorkCursor):
+        while work.valid:
+            kv.skip(2 * self.rounds)
+            work.advance()
+        return kv, work
+
+
+@pytest.mark.parametrize("schedule, rounds", [(StaticPersistent(), 1), (OneShot(), 2)], ids=["next_item", "same_item"])
+def test_ring_needs_an_empty_arrival_to_reuse_a_retired_slot(schedule, rounds):
+    op = RetireSecondSlot(schedule, rounds)
+    _raises_protocol("retired epoch 1.*slot 1", lambda: compile_probe(op))
+
+
+def test_one_shot_ring_may_retire_a_slot_it_does_not_reuse():
+    op = RetireSecondSlot(OneShot())
+    compile_probe(op)
+    assert op.checks().channels["kv"].epochs == "verified"
+
+
+def test_epoch_checks_expose_unobserved_parity_rendezvous():
+    op = Wide()
+    compile_toy(op)
+    assert op.checks().channels["kv"].epochs == "requires rendezvous"

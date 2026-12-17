@@ -13,6 +13,7 @@ from typing import Literal
 
 from attn_gym.warpdrive.channels import SIDES, Barriers, RoundRobin, Threads, Tma, Umma, Warps
 from attn_gym.warpdrive.fences import FenceStatus
+from attn_gym.warpdrive.ownership import OwnershipStatus
 from attn_gym.warpdrive.protocol import FenceSkip, OptOut
 from attn_gym.warpdrive.scheduling import _tile_grid, scheduler_role
 
@@ -20,7 +21,7 @@ WIDTH = 100  # wrap channel flows past this many columns
 _LABEL = 8  # width of the channel detail labels ("override")
 NOT_CHECKED = "not checked yet"  # no traced or restored result
 TmaVerdict = Literal["verified", "unverified", "opted out", "no copies", "not checked yet"]
-EpochsVerdict = Literal["verified", "unverified", "not checked yet"]
+EpochsVerdict = OwnershipStatus | Literal["not checked yet"]
 AliasStatus = Literal["no hazard found", "unverified", "potential hazard"]
 
 
@@ -29,8 +30,9 @@ class ChannelChecks:
     """One channel's verdicts, with None for checks that do not apply.
 
     ``tma`` checks copies from a managed ``Tma`` producer (``TmaReport.verdict``).
-    ``epochs`` checks round-robin or exclusive epoch ownership. Applicable checks are
-    ``NOT_CHECKED`` until compilation or cache restoration.
+    ``epochs`` checks round-robin or exclusive epoch ownership. ``"requires rendezvous"``
+    means ownership balances but the trace cannot establish a wait's parity. Applicable
+    checks are ``NOT_CHECKED`` until compilation or cache restoration.
     """
 
     tma: TmaVerdict | None = None
@@ -64,7 +66,7 @@ def kernel_checks(kernel) -> KernelChecks:
         epochs = None
         if ch.owned_epochs:
             ownership = results.ownership.get(name)
-            epochs = NOT_CHECKED if ownership is None else ownership_verdict(ownership)
+            epochs = NOT_CHECKED if ownership is None else ownership.verdict
         channels[name] = ChannelChecks(tma, epochs)
     rep = results.alias
     aliases = {} if rep is None else {r.names: r.status for r in rep.results}
@@ -74,10 +76,6 @@ def kernel_checks(kernel) -> KernelChecks:
     if live is None:
         return KernelChecks(channels, aliases, fences)
     return KernelChecks(channels, aliases, fences, live.verdict)
-
-
-def ownership_verdict(ownership: str) -> str:
-    return "verified" if ownership.startswith("verified") else "unverified"
 
 
 def describe_kernel(kernel) -> str:
@@ -357,7 +355,7 @@ def _channels(kernel) -> str:
         if checks[name].epochs == NOT_CHECKED:
             details.append(("epochs", "ownership not traced"))
         elif checks[name].epochs is not None:
-            details.append(("epochs", kernel._ws_results.ownership[name]))
+            details.append(("epochs", kernel._ws_results.ownership[name].detail))
         if ch.external is not None:
             counts = ch.external_counts.replace("_", " ")
             details.append(

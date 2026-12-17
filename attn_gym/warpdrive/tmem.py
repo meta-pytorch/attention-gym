@@ -87,6 +87,16 @@ class TmemPlan:
 TMEM_AGENTS = ("threads", "umma")
 
 
+def footprint_span(indices: range) -> range:
+    """Conservative interval covering the visited lanes or columns, independent of step."""
+    if not isinstance(indices, range):
+        raise TypeError(f"TMEM lanes/cols footprint must be a range, got {indices!r}")
+    if not indices:
+        return range(0)
+    first, last = indices[0], indices[-1]
+    return range(min(first, last), max(first, last) + 1)
+
+
 class TmemView:
     """A device TMEM base pointer and plan, with per-role access annotations.
 
@@ -95,7 +105,8 @@ class TmemView:
     ``by="threads"`` means ``tcgen05.ld/st``; ``by="umma"`` means an MMA A read or D write.
 
     ``warps`` defaults to the role's warps. ``lanes`` and ``cols`` accept ranges or
-    functions of the warp index; columns are relative to the region. By default, threads
+    functions of the warp index; columns are relative to the region. The diagnostic covers
+    the interval from the first to the last visited index, including gaps. By default, threads
     cover their warp's 32-lane subpartition starting at ``32 * (warp % 4)``, MMA covers
     all 128 lanes, and both cover the region's full column range.
     """
@@ -183,8 +194,10 @@ class TmemView:
         self._col(name, slot)  # validates the region and slot
         width = self._plan.regions[name].cols
         for what, value, limit in (("lanes", lanes, 128), ("cols", cols, width)):
-            if isinstance(value, range) and (value.start < 0 or value.stop > limit):
-                raise ValueError(f"TMEM access {what} {value} leaves {name} ([0, {limit}))")
+            if isinstance(value, range):
+                span = footprint_span(value)
+                if span.start < 0 or span.stop > limit:
+                    raise ValueError(f"TMEM access {what} {value} leaves {name} ([0, {limit}))")
         if self._trace is not None:
             self._trace.event(
                 "access",
