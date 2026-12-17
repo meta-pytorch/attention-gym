@@ -69,6 +69,30 @@ def paged_chunk(operation: Callable, inputs: Callable[[], Tensors], options) -> 
     return output, state_cache
 
 
+@pytest.mark.parametrize("operation", [paged_chunk_kda, paged_chunk_gdn])
+def test_batch_invariant_paged_slots(operation, no_benchmarking):
+    """Repack a request after another sequence; compare its output and entire updated slot."""
+    inputs = kda_inputs() if operation is paged_chunk_kda else gdn_inputs()
+    initial = torch.randn(3, 2, 128, 128, device="cuda") / 8
+    slots = torch.tensor([2, 1], device="cuda", dtype=torch.int32)
+    prefix = 61
+
+    def run(start):
+        pool = initial.clone()
+        cu = cumulative_sequence_offsets([prefix, TOKENS - prefix]) if start == 0 else None
+        output = operation(
+            *(x[:, start:] for x in inputs),
+            pool,
+            slots if start == 0 else slots[1:],
+            cu_seqlens=cu,
+            kernel_options={"batch_invariant": True},
+        )
+        return output[:, prefix - start :], pool[1]
+
+    for alone, packed in zip(run(prefix), run(0), strict=True):
+        assert torch.equal(alone.view(torch.uint8), packed.view(torch.uint8))
+
+
 def test_batch_invariant_preprocessing(no_benchmarking):
     """A decode row and its cotangent must survive a change of L2 launch geometry."""
     torch.manual_seed(42)

@@ -15,7 +15,7 @@ from attn_gym.linear._delta_rule.recurrent_ops import (
     recurrent_fwd_no_state_fake,
     recurrent_fwd_paged_fake,
 )
-from attn_gym.linear._delta_rule.span import pack_dense_batch
+from attn_gym.linear._delta_rule.span import pack_dense_batch, requires_packing
 from attn_gym.linear._delta_rule.state_checkpoints import state_checkpoint_op_args
 from attn_gym.linear._delta_rule.validation import require_inference_only
 from attn_gym.linear._lazy import register_lazy_cuda_impls
@@ -33,7 +33,7 @@ torch.library.define(
 _CHUNK_BWD_ARGS = (
     "(Tensor q, Tensor k, Tensor v, Tensor cumulative_gate, Tensor beta, Tensor inverse, "
     "Tensor d_output, Tensor? d_final_state, Tensor? initial_state, Tensor? cu_seqlens, "
-    "Tensor? chunk_offsets, float scale, bool autotune)"
+    "Tensor? chunk_offsets, float scale, bool autotune, bool batch_invariant=False)"
 )
 torch.library.define(
     "attn_gym::gdn_chunk_bwd",
@@ -264,6 +264,7 @@ def _chunk_bwd_fake(
     chunk_offsets: torch.Tensor | None,
     scale: float,
     autotune: bool,
+    batch_invariant: bool = False,
 ) -> tuple[torch.Tensor, ...]:
     del inverse, d_output, d_final_state, initial_state, cu_seqlens, chunk_offsets, scale
     del autotune
@@ -285,6 +286,7 @@ def _chunk_bwd_with_state_grad_fake(
     chunk_offsets: torch.Tensor | None,
     scale: float,
     autotune: bool,
+    batch_invariant: bool = False,
 ) -> tuple[torch.Tensor, ...]:
     outputs = _chunk_bwd_fake(
         q,
@@ -300,6 +302,7 @@ def _chunk_bwd_with_state_grad_fake(
         chunk_offsets,
         scale,
         autotune,
+        batch_invariant,
     )
     state_batch = q.shape[0] if cu_seqlens is None else cu_seqlens.shape[0] - 1
     d_initial_state = q.new_empty(state_batch, v.shape[2], v.shape[-1], q.shape[-1], dtype=torch.float32)
@@ -377,6 +380,7 @@ class _ChunkGDN(torch.autograd.Function):
         capacity,
         scale,
         autotune,
+        batch_invariant,
         output_final_state,
     ):
         cumulative_gate = _plain_gate_scan_op(gate.unsqueeze(-1), cu_seqlens, chunk_offsets, False).squeeze(-1)
@@ -417,6 +421,7 @@ class _ChunkGDN(torch.autograd.Function):
         )
         ctx.scale = scale
         ctx.autotune = autotune
+        ctx.batch_invariant = batch_invariant
         ctx.set_materialize_grads(False)
         if output_final_state:
             return output, final_state
@@ -453,13 +458,14 @@ class _ChunkGDN(torch.autograd.Function):
             ctx.scale,
             # The mode can change between an eager forward and its backward.
             should_autotune(ctx.autotune),
+            ctx.batch_invariant,
         )
         if initial_state is not None:
             dq, dk, dv, d_gate, db, d_initial_state = chunk_bwd_with_state_grad_op(*args)
         else:
             dq, dk, dv, d_gate, db = chunk_bwd_op(*args)
             d_initial_state = None
-        return dq, dk, dv, d_gate, db, d_initial_state, None, None, None, None, None, None
+        return dq, dk, dv, d_gate, db, d_initial_state, None, None, None, None, None, None, None
 
 
 def _validate_fused_chunk_qkv(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> None:
@@ -487,6 +493,7 @@ def chunk_forward(
     scale: float,
     output_final_state: bool,
     autotune: bool,
+    batch_invariant: bool,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Route dense inputs and invoke the fused scalar chunk forward operator.
 
@@ -497,9 +504,7 @@ def chunk_forward(
     batch, tokens = q.shape[:2]
     if cu_seqlens is not None and batch != 1:
         raise ValueError("explicit packed chunk_gdn requires batch size one")
-    # The dense kernels specialize for complete BT64 chunks. Flatten other dense inputs and
-    # synthesize one packed segment per batch row so tails stay masked and never cross batches.
-    if cu_seqlens is None and (batch != 1 or tokens % 64):
+    if cu_seqlens is None and requires_packing(batch, tokens, batch_invariant):
         cu_seqlens, q, k, v, gate, beta = pack_dense_batch(q, k, v, gate, beta)
 
     metadata = prepare_ragged_chunk_metadata(cu_seqlens, q.shape[1], 64) if cu_seqlens is not None else None
@@ -517,6 +522,7 @@ def chunk_forward(
         capacity,
         scale,
         autotune,
+        batch_invariant,
         output_final_state,
     )
     if output_final_state:

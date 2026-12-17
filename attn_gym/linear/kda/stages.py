@@ -99,6 +99,15 @@ class ChunkKDASaved(NamedTuple):
     cu_seqlens: torch.Tensor | None
     chunk_offsets: torch.Tensor | None
 
+    batch_invariant = False
+
+
+class ChunkKDAInvariantSaved(ChunkKDASaved):
+    """Keep the uncut summary plan when autograd rebuilds the tape from its tensors."""
+
+    __slots__ = ()
+    batch_invariant = True
+
 
 class ChunkKDAWarpdriveSaved(NamedTuple):
     """Forward tensors a warpdrive ``chunk_kda_prepare`` stores for ``chunk_kda_prepare_backward``.
@@ -224,6 +233,7 @@ class ChunkKDAPrepared:
             self.saved.cumulative_gate,
             bounds,
             fastmath=self.fastmath,
+            batch_invariant=self.saved.batch_invariant,
         )
 
     def run(
@@ -385,7 +395,7 @@ def chunk_kda_prepare(
     ``fastmath`` follows ``chunk_kda`` and applies to preparation, summaries, and ``run``.
     Pass the same value to ``chunk_kda_prepare_backward``. Backend selection, autotuning and
     operand precision follow ``chunk_kda`` for both the local pass and summaries. The staged API
-    does not accept split schedules. With an explicit warpdrive backend, ``batch_invariant`` keeps
+    does not accept split schedules. ``batch_invariant`` keeps
     a sequence's summaries and local ``run`` bitwise independent of its neighbors.
     ``exact_recompute`` is inferred from grad mode here, at ``prepare``. A caller that
     differentiates ``run`` inside its own autograd function, where grad mode is off, passes
@@ -431,7 +441,7 @@ def chunk_kda_prepare(
         saved = tape(q, k, v, gate, beta, cu_seqlens, *staged.plan_tables(launch))
         return ChunkKDAWarpdrivePrepared(saved, scale, fastmath, intra_chunk_dtypes, exact_recompute, pieces)
     q, k, v, beta, metadata, cu_seqlens, chunk_offsets, scale = prepare_span(
-        q, k, v, beta, cu_seqlens=cu_seqlens, scale=scale
+        q, k, v, beta, cu_seqlens=cu_seqlens, scale=scale, batch_invariant=options.batch_invariant
     )
     cumulative_gate = _plain_gate_scan_op(gate.float(), cu_seqlens, chunk_offsets, False)
     factors = _prepare_chunk_kda_fwd(
@@ -446,7 +456,8 @@ def chunk_kda_prepare(
         schedule=schedule,
         fastmath=fastmath,
     )
-    saved = ChunkKDASaved(q, k, v, cumulative_gate, beta, factors.aqk, factors.akk, cu_seqlens, chunk_offsets)
+    tape = ChunkKDAInvariantSaved if options.batch_invariant else ChunkKDASaved
+    saved = tape(q, k, v, cumulative_gate, beta, factors.aqk, factors.akk, cu_seqlens, chunk_offsets)
     return ChunkKDAPrepared(saved, factors, metadata, scale, autotune, schedule, fastmath)
 
 
@@ -485,6 +496,7 @@ class ChunkKDABackward:
             self.scale,
             bounds,
             fastmath=self.fastmath,
+            batch_invariant=self.saved.batch_invariant,
         )
 
     def run(
@@ -661,7 +673,7 @@ def chunk_kda_prepare_backward(
     schedule and tuning policy. The tape selects the backend: a warpdrive tape
     (:class:`ChunkKDAWarpdriveSaved`) returns :class:`ChunkKDAWarpdriveBackward`.
     ``"backend"`` may be omitted or ``"auto"``; ``"fused"`` or ``"warpdrive"`` must name the tape's
-    backend. A warpdrive backward reuses the forward's summary pieces and inherits its
+    backend. Backward reuses the forward's summary plan and inherits its
     ``batch_invariant`` setting. Requesting ``True`` after an unpinned forward raises. Pass a
     warpdrive ``exact_recompute`` tape read after the ``run`` being differentiated (NOTE
     [Staged entry states]); one read before any ``run`` raises when that run records piece
@@ -672,7 +684,7 @@ def chunk_kda_prepare_backward(
     options = resolve_kernel_options(
         kernel_options,
         op_name="chunk_kda_prepare_backward",
-        tape_backend="warpdrive" if warpdrive else "fused",
+        tape=("warpdrive" if warpdrive else "fused", saved.batch_invariant),
     )
     intra_chunk_dtypes = resolve_intra_chunk_dtypes(
         options.intra_chunk_dtypes,
@@ -684,7 +696,7 @@ def chunk_kda_prepare_backward(
     if warpdrive:
         from attn_gym.linear._delta_rule.warpdrive.drivers import staged
 
-        launch = staged.restore_plan(saved, batch_invariant=options.batch_invariant)
+        launch = staged.restore_plan(saved)
         if saved.entry_states is None and _entry_state_rows(saved) is not None:
             raise ValueError(
                 "this exact_recompute tape holds no piece entry states: pass the prepared "
@@ -737,6 +749,7 @@ def chunk_kda_prepare_backward(
 
 __all__ = [
     "ChunkKDABackward",
+    "ChunkKDAInvariantSaved",
     "ChunkKDAPrepared",
     "ChunkKDASaved",
     "ChunkKDAWarpdriveBackward",

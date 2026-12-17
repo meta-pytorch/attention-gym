@@ -364,6 +364,7 @@ def chunk_gdn_bwd(
     metadata: RaggedChunkMetadata | None,
     scale: float,
     autotune: bool,
+    batch_invariant: bool,
 ) -> tuple[torch.Tensor, ...]:
     """Differentiate dense or packed fused chunk GDN through one shared protocol."""
     validate_supported_device(q)
@@ -402,6 +403,7 @@ def chunk_gdn_bwd(
         prepared,
         scale,
         autotune=autotune,
+        batch_invariant=batch_invariant,
     )
 
 
@@ -420,6 +422,7 @@ def _finish_chunk_gdn_bwd(
     scale: float,
     *,
     autotune: bool,
+    batch_invariant: bool,
 ) -> tuple[torch.Tensor, ...]:
     """Finish the local gradients from recomputed factors and the exit-state cotangent.
 
@@ -453,6 +456,7 @@ def _finish_chunk_gdn_bwd(
         metadata,
         scale,
         autotune=autotune,
+        batch_invariant=batch_invariant,
     )
     return dq, dk, dv, d_gate, db, d_initial_state
 
@@ -489,6 +493,7 @@ def _gdn_chunk_bwd_cuda(
     chunk_offsets: torch.Tensor | None,
     scale: float,
     autotune: bool,
+    batch_invariant: bool = False,
 ) -> tuple[torch.Tensor, ...]:
     """Registered dense or packed backward without an initial-state gradient output."""
     dq, dk, dv, dg, db, _d_initial_state = chunk_gdn_bwd(
@@ -504,6 +509,7 @@ def _gdn_chunk_bwd_cuda(
         resolve_backward_metadata(q, cu_seqlens, chunk_offsets),
         scale,
         autotune,
+        batch_invariant,
     )
     return dq, dk, dv, dg, db
 
@@ -522,6 +528,7 @@ def _gdn_chunk_bwd_with_state_grad_cuda(
     chunk_offsets: torch.Tensor | None,
     scale: float,
     autotune: bool,
+    batch_invariant: bool = False,
 ) -> tuple[torch.Tensor, ...]:
     """Registered dense or packed backward preserving the initial-state gradient."""
     return chunk_gdn_bwd(
@@ -537,6 +544,7 @@ def _gdn_chunk_bwd_with_state_grad_cuda(
         resolve_backward_metadata(q, cu_seqlens, chunk_offsets),
         scale,
         autotune,
+        batch_invariant,
     )
 
 

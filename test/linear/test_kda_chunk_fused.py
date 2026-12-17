@@ -1482,7 +1482,14 @@ def test_paged_chunk_kda_packed_replay_matches_independent_sequences(
 
 @_replay_backends
 @pytest.mark.parametrize("mode", ["decode", "prefill"])
-def test_paged_chunk_kda_replay_compile_and_cuda_graph(mode: str, backend: str):
+@pytest.mark.parametrize(
+    "options",
+    [
+        pytest.param({"schedule": "static", "autotune": False}, id="pinned"),
+        pytest.param({"batch_invariant": True}, id="batch-invariant"),
+    ],
+)
+def test_paged_chunk_kda_replay_compile_and_cuda_graph(mode: str, backend: str, options: dict[str, object]):
     """Compile and CUDA-graph replay the public decode and packed-prefill routes."""
     torch.manual_seed(49 if mode == "decode" else 52)
     q, k, v, gate, beta = _inputs(
@@ -1522,7 +1529,7 @@ def test_paged_chunk_kda_replay_compile_and_cuda_graph(mode: str, backend: str):
             state_indices,
             cu_seqlens=cu_seqlens,
             has_initial_state=has_initial_state,
-            kernel_options={"backend": backend, "schedule": "static", "autotune": False},
+            kernel_options={"backend": backend, **options},
             replay_state=replay_state,
         )
 

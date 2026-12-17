@@ -15,7 +15,7 @@ from attn_gym.linear._delta_rule.chunk_schedule import (
     prepare_ragged_chunk_metadata,
 )
 from attn_gym.linear._delta_rule.constants import DEFAULT_CHUNK_SIZE as _CHUNK_SIZE
-from attn_gym.linear._delta_rule.span import pack_dense_batch
+from attn_gym.linear._delta_rule.span import pack_dense_batch, requires_packing
 from attn_gym.linear._delta_rule.state_checkpoints import state_checkpoint_op_args
 from attn_gym.linear._delta_rule.validation import require_inference_only
 from attn_gym.linear.kda.impl.replay import replay_paged_chunk_forward
@@ -212,6 +212,7 @@ def chunk_forward(
     output_final_state: bool = False,
     fastmath: bool = True,
     autotune: bool,
+    batch_invariant: bool,
     schedule: ScheduleRequest = ScheduleRequest.AUTO,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Normalize per-token natural-log gates and invoke the fused chunk operators."""
@@ -221,10 +222,9 @@ def chunk_forward(
     q, k, v, gate, beta = cast_to_kernel_dtypes(q, k, v, gate, beta)
     beta = beta.contiguous()
     batch, tokens = output_shape[:2]
-    metadata = prepare_ragged_chunk_metadata(cu_seqlens, tokens, _CHUNK_SIZE) if cu_seqlens is not None else None
-    if metadata is None and (batch != 1 or tokens % _CHUNK_SIZE != 0):
+    if cu_seqlens is None and requires_packing(batch, tokens, batch_invariant):
         cu_seqlens, q, k, v, gate, beta = pack_dense_batch(q, k, v, gate, beta)
-        metadata = prepare_ragged_chunk_metadata(cu_seqlens, batch * tokens, _CHUNK_SIZE)
+    metadata = prepare_ragged_chunk_metadata(cu_seqlens, q.shape[1], _CHUNK_SIZE) if cu_seqlens is not None else None
     if initial_state is not None:
         initial_state = initial_state.float().contiguous()
     cu_seqlens = None if metadata is None else metadata.cu_seqlens
@@ -277,6 +277,7 @@ def paged_chunk_forward(
     cu_seqlens: torch.Tensor | None = None,
     has_initial_state: torch.Tensor | None = None,
     autotune: bool,
+    batch_invariant: bool,
     schedule: ScheduleRequest = ScheduleRequest.AUTO,
     replay_state: ReplayState | None = None,
     state_checkpoints: StateCheckpoints | None = None,
@@ -325,6 +326,7 @@ def paged_chunk_forward(
             scale=q.shape[-1] ** -0.5,
             fastmath=True,
             autotune=autotune,
+            batch_invariant=batch_invariant,
             schedule=schedule,
         ),
         paged_forward=partial(_paged_chunk_state_forward, autotune=autotune, schedule=schedule),

@@ -217,8 +217,9 @@ def test_replay_calls_ignore_the_batch() -> None:
 def test_option_validation() -> None:
     inputs = _inputs("kda", 64, torch.bfloat16, seed=0)
     q, k, v, gate, beta = (inputs[name] for name in ("q", "k", "v", "gate", "beta"))
-    with pytest.raises(ValueError, match="requires kernel_options\\['backend'\\]='warpdrive'"):
-        chunk_kda(q, k, v, gate, beta, kernel_options={"batch_invariant": True})
+    auto, _ = chunk_kda(q, k, v, gate, beta, kernel_options={"batch_invariant": True})
+    explicit, _ = chunk_kda(q, k, v, gate, beta, kernel_options=INVARIANT)
+    assert _same_bits(auto, explicit)
     for split in ("split_forward", "split_backward"):
         with pytest.raises(ValueError, match="batch_invariant excludes the split schedules"):
             chunk_kda(q, k, v, gate, beta, kernel_options={**INVARIANT, split: True})

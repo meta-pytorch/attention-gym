@@ -654,14 +654,14 @@ def test_prepare_backward_takes_the_backend_from_the_tape(op):
     prepared = op.prepare(q, k, v, gate, beta)
     backward = partial(op.prepare_backward, prepared.saved, None, None, scale=prepared.scale)
     assert type(backward(kernel_options={"backend": "auto"})) is type(backward())
+    with pytest.raises(ValueError, match="does not match the saved"):
+        backward(kernel_options={"batch_invariant": True})
     if op.warpdrive:
         invariant = {"backend": "warpdrive", "batch_invariant": True}
         pinned = op.prepare(q, k, v, gate, beta, kernel_options=invariant)
         assert op.prepare_backward(
             pinned.saved, None, None, scale=pinned.scale, kernel_options={"batch_invariant": True}
         ).batch_invariant
-        with pytest.raises(ValueError, match="does not match the saved"):
-            backward(kernel_options={"batch_invariant": True})
         mismatch = {"backend": "fused"}
     else:
         mismatch = {"backend": "warpdrive", "batch_invariant": True}
@@ -670,18 +670,40 @@ def test_prepare_backward_takes_the_backend_from_the_tape(op):
 
 
 @requires_kda_target
-@pytest.mark.parametrize("op", [KDA, GDN], ids=["kda", "gdn"])
-def test_fused_stages_reject_batch_invariant(op):
-    """Fused stages reject the warpdrive-only summary option rather than ignoring it."""
-    q, k, v, gate, beta = op.make_inputs(128, seed=8)
-    with pytest.raises(ValueError, match="batch_invariant requires"):
-        op.prepare(q, k, v, gate, beta, kernel_options={"batch_invariant": True})
-    prepared = op.prepare(q, k, v, gate, beta)
-    with pytest.raises(ValueError, match="batch_invariant requires"):
-        op.prepare_backward(
-            prepared.saved, None, None, scale=prepared.scale,
-            kernel_options={"batch_invariant": True},
-        )  # fmt: skip
+@pytest.mark.parametrize("op", [KDA, GDN, GDN._replace(key_heads=1)], ids=["kda", "gdn", "gdn-grouped"])
+def test_fused_batch_invariant(op, no_benchmarking):
+    """An aligned singleton and the same document behind a ragged neighbor use one arithmetic order."""
+    options = {**FUSED, "batch_invariant": True}
+    length, prefix = 1536, 2579  # Cross the summary split threshold and move off the chunk grid.
+    inputs = op.make_inputs(prefix + length, seed=8)
+    inputs[3].mul_(0.001)  # Keep contributions from distant chunks in both summary maps.
+    states = torch.randn(2, op.value_heads, HEAD_DIM, HEAD_DIM, device="cuda") / 8
+    d_output = torch.randn_like(inputs[2])
+    d_final = torch.randn_like(states)
+
+    def run(packed):
+        start = 0 if packed else prefix
+        tokens = [x[:, start:].detach().requires_grad_() for x in inputs]
+        initial = states if packed else states[-1:]
+        initial = initial.detach().requires_grad_()
+        cu = torch.tensor([0, prefix, prefix + length], device="cuda", dtype=torch.int32) if packed else None
+        dy, dh = d_output[:, start:], d_final[-len(initial) :]
+        output, final = op.chunk(*tokens, initial, cu_seqlens=cu, output_final_state=True, kernel_options=options)
+        *grads, d_initial = torch.autograd.grad((output, final), (*tokens, initial), (dy, dh))
+        bounds = torch.tensor([[prefix - start, prefix - start + length]], device="cuda", dtype=torch.int32)
+        prepared = op.prepare(*tokens, cu_seqlens=cu, kernel_options=options)
+        summary = prepared.state_summaries(bounds)
+        local, exit_state = prepared.run(initial, output_final_state=True)
+        # The backward must inherit the plan even when no options accompany the saved tensors.
+        saved = type(prepared.saved)._make(prepared.saved)
+        backward = op.prepare_backward(saved, dy, initial, scale=prepared.scale)
+        reverse = backward.state_grad_summaries(bounds)
+        *local_grads, entry_grad = backward.run(dh)
+        rows = [x[:, -length:] for x in (output, *grads, local, *local_grads)]
+        return (*rows, final[-1], d_initial[-1], exit_state[-1], entry_grad[-1], summary, reverse)
+
+    for alone, packed in zip(run(False), run(True), strict=True):
+        assert torch.equal(alone.contiguous().view(torch.uint8), packed.contiguous().view(torch.uint8))
 
 
 @requires_warpdrive

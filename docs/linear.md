@@ -28,8 +28,8 @@ FP16 KDA follows the same rule as BF16, including paged calls that write
 [state checkpoints](#paged-state-checkpoints-gdn-and-kda).
 
 Selection does not depend on batch size or sequence lengths. A staged backward uses the backend
-saved by its forward. Select `"warpdrive"` explicitly on forward calls to use `split_forward`,
-`split_backward` or [`batch_invariant`](#batch-invariance).
+saved by its forward. Select `"warpdrive"` explicitly to use `split_forward` or `split_backward`.
+[`batch_invariant`](#batch-invariance) works with either backend.
 
 Switching from Triton to warpdrive changes more than speed:
 
@@ -44,8 +44,8 @@ Switching from Triton to warpdrive changes more than speed:
   run to run, but its plan follows the packed shape and the SM count, so a sequence's bits can
   depend on the rest of the batch unless `batch_invariant` pins it
   ([Batch invariance](#batch-invariance), [Determinism](determinism.md#warpdrive-chunk-kernels)).
-  Triton needs no batch-invariance flag for document-aligned context parallelism
-  ([Document-aligned fragments](#document-aligned-fragments-cp-invariant-bits)).
+  Triton can change reduction order when it tunes for a different token count or switches
+  between dense and packed kernels.
 - **Speed.** On supported SM100-family GPUs, warpdrive is generally faster than Triton for prefill
   and training, with the smallest gains on small single-sequence workloads. For BF16 KDA
   accuracy-versus-speed trade-offs, see [Operand precision](#operand-precision). Benchmark both
@@ -57,7 +57,7 @@ PyTorch device types, with their own `kernel_options`. See
 
 ### Batch invariance
 
-Set `kernel_options={"backend": "warpdrive", "batch_invariant": True}` if a sequence must give
+Set `kernel_options={"batch_invariant": True}` if a sequence must give
 the same results alone or packed with other sequences. Keep its tokens, entry state, incoming
 gradients, math options, GPU model and software fixed. Its neighbors, their lengths and order,
 and the sequence's offset in the pack may change. This covers:
@@ -67,6 +67,12 @@ and the sequence's offset in the pack may change. This covers:
 - Staged handles: `run` and state summaries in both directions. In context parallelism this
   covers unchanged rank-local fragments, not a different split of a document across ranks.
 
+This option does not change which backend runs. On Triton it disables chunk autotuning,
+uses packed kernels even for a single sequence of whole chunks, and scans each summary range
+without splitting it. This avoids changing reduction order when a neighbor changes the span
+length. On either backend, a staged backward inherits the forward's setting even if backward
+omits the flag or passes `False`; passing `True` after an unpinned forward raises.
+
 By default, warpdrive chooses its execution plan from the packed shape and SM count: it may
 split long sequences into parallel pieces whose state transitions are composed, or share a KDA
 inference preparation pass across two value tiles ([Operand precision](#operand-precision)). Both
@@ -75,14 +81,15 @@ to remain representable (an overflowing transition can produce nonfinite gradien
 uncut scan stays finite). With `batch_invariant`, forward and backward each scan sequences without
 pieces, KDA skips shared prep, and staged summaries stay uncut. The forward may still split the
 value dimension: the two tiles update independent state rows, so their width does not change
-rounding. A staged backward inherits the forward's setting even if backward omits the flag or
-passes `False`; passing `True` after an unpinned forward raises.
+rounding.
 
 Packs with many short sequences are largely unaffected because they already run uncut. Packs with
 a few long sequences run slower because they give up parallelism across pieces.
 
-Select `"warpdrive"` explicitly. A forward call cannot request `batch_invariant` with `"auto"`,
-`"fused"`, `split_forward` or `split_backward`. The split schedules use the shape of the pack.
+Do not combine `batch_invariant` with `split_forward` or `split_backward`. The split schedules
+use the shape of the pack. Changing the backend, switching to a recurrent kernel, or stopping
+and restarting in the middle of a chunk can still change the bits. For KDA, use a
+[replay buffer](#replay-backed-kda-decode) to preserve chunk boundaries across calls.
 
 ## Gated Delta Rule
 
@@ -309,9 +316,8 @@ it only resets the count to zero. Publish the slots after both operations; neith
 alone produces a complete replay checkpoint. Resume with `has_initial_state=True` (or omit it).
 See the
 [prefix-cache example](https://github.com/meta-pytorch/attention-gym/blob/main/examples/linear/kda_prefix_cache_checkpoints.py)
-for a bitwise comparison against a full prefill. It pins `{"backend": "fused"}` on every
-call to keep the same numerical plan when saving and resuming. To use warpdrive, pin
-`{"backend": "warpdrive", "batch_invariant": True}` when bitwise resume across batch shapes matters.
+for a bitwise comparison against a full prefill. It uses `{"batch_invariant": True}` on every
+call so that changing the batch when saving and resuming does not change the numerical plan.
 
 ::: attn_gym.linear.StateCheckpoints
 
@@ -622,14 +628,18 @@ gate activation, beta sigmoid, recurrence, output, and state-cache update run in
 Triton kernel. Callers may provide a stable output buffer for allocation-free CUDA
 Graph replay.
 
-Token-at-a-time decode groups floating-point additions differently than 64-row `chunk_kda`
-training, so decode drifts from training numerics.
+### Replay-backed KDA decode
+
+To match chunked training during decode, use `paged_chunk_kda` with `replay_state` and pass
+`kernel_options={"batch_invariant": True}` to both it and `chunk_kda`. An invariant recurrent
+step still groups additions differently than chunked training. The
 [`examples/linear/kda_zero_drift_decode.py`](https://github.com/meta-pytorch/attention-gym/blob/main/examples/linear/kda_zero_drift_decode.py)
-replays the current partial chunk with `chunk_kda` from the last FP32 boundary state, which
-makes decode match training bit for bit when both calls use the same kernels and plan. The
-example disables Triton autotuning. Warpdrive plans from the packed shape and SM count, so even
-on the same GPU two shapes can choose different plans
-([Determinism](determinism.md#warpdrive-chunk-kernels)).
+example prefills part of a chunk, then decodes one token at a time. Pass the **same state pool
+and replay buffer** on every call. The pool holds the last completed 64-token boundary and the
+buffer holds the unfinished suffix. Replaying that suffix restores the training reduction order.
+Requests can pause or change position in a packed batch. Keep each request's slot in both
+caches, and reorder `state_indices` to match the new batch. Switching to state-only decode
+would discard the unfinished suffix.
 
 For replay-backed `paged_chunk_kda`, a serving engine can plan its pool before allocating
 device memory. `ReplayState.slot_layout(num_heads, head_dim)` returns the per-slot shape and
@@ -654,6 +664,8 @@ prefix and tail chunk passes run on the backend that `kernel_options["backend"]`
 result reproduces that backend's `chunk_kda` over the whole stream bit for bit when the inputs
 are equal and both calls run the same plan:
 
+- **Math:** use the same backend and operand precision. Keep `chunk_kda` at its default
+  `scale=1/sqrt(K)` and `fastmath=True`, since `paged_chunk_kda` fixes both.
 - **Inputs:** replay casts Q/K/V to BF16 and stores boundary states in the pool's dtype. The
   guarantee therefore holds for BF16 Q/K/V and an FP32 pool. FP16 inputs match a BF16-cast
   `chunk_kda` instead (with `intra_chunk_dtypes` resolved as for BF16 inputs), and a BF16 pool
@@ -661,7 +673,7 @@ are equal and both calls run the same plan:
 - **Kernel configurations:** the fused backend autotunes some kernels per token-count bucket and
   packed mode (the output kernel picks `BK` 32 or 64), so a 64-token replay window and a
   full-stream call can reduce in a different order. Bitwise agreement needs
-  `kernel_options={"autotune": False}`, or the same tuning winners, on both calls.
+  `kernel_options={"batch_invariant": True}` on both calls, or matching configurations.
 - **Plans:** apart from those configurations the fused backend has a single plan. warpdrive's plan
   depends on the packed shape and SM count: it may share KDA prep or pick a piece-chain plan
   ([Batch invariance](#batch-invariance)). Paged replay plans each pass from its own pack. Each
@@ -669,6 +681,8 @@ are equal and both calls run the same plan:
   call with a different batch composition or sequence length unless both calls set
   `batch_invariant=True`
   ([Determinism](determinism.md#warpdrive-chunk-kernels)).
+
+### Warpdrive chunk KDA
 
 To select warpdrive explicitly, pass `kernel_options={"backend": "warpdrive"}` to `chunk_kda`
 ([Chunk backend selection](#chunk-backend-selection)). As on Triton, homogeneous FP16 or BF16
@@ -1012,19 +1026,15 @@ If every fragment boundary is a document boundary, no rank needs another rank's 
 document runs from the zero state to its end on the rank that owns it, exactly as the unsharded
 op runs it. The recipe above then composes nothing (every entry state is zero), and its output,
 gradients, and final states are **bitwise identical for any CP degree and any document-aligned
-fragment table, including CP=1**; for KDA they are also bitwise the public `chunk_kda`. Nothing
-else is required: no flag, no tiling, no change to the kernels. `document_aligned_fragments` in
+fragment table, including CP=1**, with `kernel_options={"batch_invariant": True}` on all calls.
+`document_aligned_fragments` in
 `examples/linear/delta_rule_context_parallel.py` (`--partition documents`) assigns whole documents
 to ranks, longest first onto the least-loaded rank, so ranks stay within one document's length of
 each other. What it cannot do is split a document that does not fit on one rank; that is what
 the summaries above are for.
 
-This guarantee applies to Triton (`kernel_options={"backend": "fused"}`). Warpdrive's default
-plan depends on the packed shape and SM count, so changing which documents share a rank can change
-rounding in forward outputs or backward gradients. To get bitwise CP invariance for unchanged
-rank-local fragments on warpdrive, pass
-`kernel_options={"backend": "warpdrive", "batch_invariant": True}`
-([Batch invariance](#batch-invariance)).
+For documents split across ranks, the [batch invariance](#batch-invariance) guarantee covers
+unchanged rank-local fragments, not a different partition of a document.
 
 ### warpdrive local execution
 

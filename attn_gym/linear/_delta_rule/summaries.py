@@ -27,7 +27,7 @@ MIN_CHUNKS_PER_ITEM = 16
 MAX_RANGES = 65535 - 1024
 
 
-def plan_work_budget(max_chunks: int, work_tiles: int, sm_count: int) -> int:
+def plan_work_budget(max_chunks: int, work_tiles: int, sm_count: int, *, batch_invariant: bool = False) -> int:
     """Return how many work items to scan concurrently for a span of at most ``max_chunks``.
 
     The chunk recurrence is a serial chain per CTA, so when ``work_tiles`` (column tiles times
@@ -35,6 +35,9 @@ def plan_work_budget(max_chunks: int, work_tiles: int, sm_count: int) -> int:
     ``compose_work_items`` folds the range maps. ``max_chunks`` is a static upper bound (the span
     length); the items themselves are cut on the device by ``plan_work_items``.
     """
+    if batch_invariant:
+        # A budget of one scans whole ranges without composing shape-dependent partials.
+        return 1
     return max(1, min(max_chunks // MIN_CHUNKS_PER_ITEM, sm_count // work_tiles))
 
 
@@ -56,6 +59,7 @@ def build_state_summaries(
     bounds: torch.Tensor,
     *,
     fastmath: bool = True,
+    batch_invariant: bool = False,
 ) -> torch.Tensor:
     """Compute one packed affine state summary per token range of a stream's WY chunk factors.
 
@@ -71,6 +75,7 @@ def build_state_summaries(
             64-token chunk grid, ``stop`` on the grid or at the sequence's end (a partial last
             chunk is neutralized in-kernel). The values are not checked (that would sync);
             other ranges return a plausible but wrong map.
+        batch_invariant: Scan each range whole, independent of the surrounding span.
         fastmath: Use the flushing approximate ``exp2`` for the per-chunk state decay. Pass
             the same value the local chunk pass used so the summary decays match its own.
 
@@ -138,7 +143,12 @@ def build_state_summaries(
     state_bn = _select_block_columns(heads, capability)
     # The bounds live on the device, so the budget comes from the span's chunk count (a static
     # upper bound) and the device cuts the ranges' actual chunks into that many items.
-    budget = plan_work_budget(cdiv(tokens, BT), heads * (SUMMARY_DIM // state_bn), properties.multi_processor_count)
+    budget = plan_work_budget(
+        cdiv(tokens, BT),
+        heads * (SUMMARY_DIM // state_bn),
+        properties.multi_processor_count,
+        batch_invariant=batch_invariant,
+    )
     work, range_ids = work_table(bounds, budget)
     partials = torch.empty((work.shape[0], heads, SUMMARY_DIM, KEY_DIM), dtype=torch.float32, device=device)
     launch_affine_summary_fwd(
@@ -167,6 +177,7 @@ def build_state_grad_summaries(
     bounds: torch.Tensor,
     *,
     fastmath: bool = True,
+    batch_invariant: bool = False,
 ) -> torch.Tensor:
     """Compute one packed reverse affine summary per token range of a stream.
 
@@ -181,6 +192,7 @@ def build_state_grad_summaries(
         scale: Query scaling factor used by the local backward recurrence.
         bounds: ``int32 [R, 2]`` device tensor of half-open token ranges ``[start, stop)``; the
             same contract as ``build_state_summaries``.
+        batch_invariant: Scan each range whole, independent of the surrounding span.
         fastmath: Select fast or non-fast per-chunk decay, matching the local backward.
 
     Returns:
@@ -249,7 +261,12 @@ def build_state_grad_summaries(
 
     state_bn = _select_block_columns(heads, capability)
     # As in the forward: a static budget from the span's chunk count, ranges cut on the device.
-    budget = plan_work_budget(cdiv(tokens, BT), heads * (SUMMARY_DIM // state_bn), properties.multi_processor_count)
+    budget = plan_work_budget(
+        cdiv(tokens, BT),
+        heads * (SUMMARY_DIM // state_bn),
+        properties.multi_processor_count,
+        batch_invariant=batch_invariant,
+    )
     work, range_ids = work_table(bounds, budget)
     partials = torch.empty((work.shape[0], heads, SUMMARY_DIM, KEY_DIM), dtype=torch.float32, device=device)
     launch_affine_summary_rev(

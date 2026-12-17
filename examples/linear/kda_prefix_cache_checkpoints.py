@@ -20,9 +20,8 @@ HEADS = 2
 HEAD_DIM = 128  # Required by fused paged_chunk_kda.
 TOKENS = 200  # Each request's prompt length.
 SLOT_A, SLOT_B, SLOT_REFERENCE = 1, 2, 3  # Slot 0 is the null slot.
-# Pin the backend and its launch configurations on every call so the bitwise comparison
-# does not mix numerical plans.
-OPTIONS = {"backend": "fused", "autotune": False}
+# Keep the numerical plan fixed across the full prompt and the shorter suffix.
+OPTIONS = {"batch_invariant": True}
 
 
 def make_prompt(seed: int, tokens: int) -> tuple[torch.Tensor, ...]:
