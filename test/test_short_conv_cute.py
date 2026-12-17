@@ -3158,6 +3158,9 @@ def test_short_conv_decode_folds_sequences_past_grid_limit():
     torch.manual_seed(131)
     channels, width = 1032, 4
     weight = torch.randn(channels, width, device="cuda", dtype=torch.bfloat16)
+    # The default decode schedule may depend on the sequence count (H100 narrows small batches),
+    # so pin one schedule to count only the grid-folding specializations.
+    kernel_options = {"forward_config": ShortConvTunedConfig.default(weight.dtype).forward}
     for sequences, specializations in _SEQUENCE_COUNT_CLASSES:
         x = torch.randn(sequences, channels, device="cuda", dtype=weight.dtype)
         state = torch.randn(sequences + 1, width - 1, channels, device="cuda", dtype=x.dtype)
@@ -3165,7 +3168,13 @@ def test_short_conv_decode_folds_sequences_past_grid_limit():
         history, expected_state = _decode_history_reference(x, state, slots, resumed)
 
         actual = causal_conv1d_decode(
-            x, weight, state, activation="silu", state_indices=slots, has_initial_state=resumed
+            x,
+            weight,
+            state,
+            activation="silu",
+            state_indices=slots,
+            has_initial_state=resumed,
+            kernel_options=kernel_options,
         )
 
         expected = _reference(history, weight)[:, -1]
