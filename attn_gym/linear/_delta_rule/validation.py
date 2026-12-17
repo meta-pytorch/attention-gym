@@ -186,9 +186,7 @@ def validate_decode_inputs(
             or checkpoint_slots.shape[1] < 1
             or checkpoint_slots.dtype != torch.int32
         ):
-            raise ValueError(
-                f"checkpoint_slots must be int32 with shape ({batch}, num_speculative_tokens + 1)"
-            )
+            raise ValueError(f"checkpoint_slots must be int32 with shape ({batch}, num_speculative_tokens + 1)")
         spec_metadata = (cu_seqlens, checkpoint_slots)
     if num_slots < 1 or heads < 1 or key_dim < 1 or value_dim < 1:
         raise ValueError(f"state_cache must have nonempty dimensions, got {tuple(state_cache.shape)}")

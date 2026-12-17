@@ -338,9 +338,7 @@ def _recurrent_delta_rule_spec_decode_kernel(
     i_nh = pid // NV
     i_n, i_h = i_nh // H, i_nh % H
     i_hk = i_h // (H // HK)
-    table_strides = offset_strides(
-        (checkpoint_slots_stride_n, checkpoint_slots_stride_t), USE_INT64_OFFSETS
-    )
+    table_strides = offset_strides((checkpoint_slots_stride_n, checkpoint_slots_stride_t), USE_INT64_OFFSETS)
     o_k = tl.arange(0, BK)
     o_v = i_v * BV + tl.arange(0, BV)
     m_k = o_k < K
@@ -370,9 +368,7 @@ def _recurrent_delta_rule_spec_decode_kernel(
         for token_offset in range(eos - bos):
             token = bos + token_offset
             p_qkv = packed_qkv + token * qkv_token_stride
-            b_q = tl.load(p_qkv + ptr_offset((i_hk, o_k), (K, 1)), mask=m_k, other=0.0).to(
-                tl.float32
-            )
+            b_q = tl.load(p_qkv + ptr_offset((i_hk, o_k), (K, 1)), mask=m_k, other=0.0).to(tl.float32)
             b_k = tl.load(
                 p_qkv + HK * K + ptr_offset((i_hk, o_k), (K, 1)),
                 mask=m_k,
@@ -387,9 +383,7 @@ def _recurrent_delta_rule_spec_decode_kernel(
             b_k *= _inv_l2_norm(b_k)
             b_gate_input = tl.load(raw_gate + token * gate_token_stride + i_h).to(tl.float32)
             b_state *= tl.exp(_log_decay(b_gate_input + b_dt_bias, b_a, 0.0, False))
-            b_state = _delta_rule_update(
-                b_state, b_k, b_v, raw_beta, token, beta_token_stride, i_h
-            )
+            b_state = _delta_rule_update(b_state, b_k, b_v, raw_beta, token, beta_token_stride, i_h)
             b_o = tl.sum(b_state * b_q[None, :], axis=1)
             tl.store(
                 output + ptr_offset((token * H + i_h, o_v), (V, 1)),
@@ -411,9 +405,7 @@ def _recurrent_delta_rule_spec_decode_kernel(
                     (state_batch_stride, V * K, K, 1),
                 )
                 tl.store(state_cache + p_final, b_state, mask=m_vk)
-    _zero_padding_rows(
-        output, cu_seqlens, i_n, i_h, o_v, m_v, num_tokens, num_sequences, H, V, USE_INT64_OFFSETS
-    )
+    _zero_padding_rows(output, cu_seqlens, i_n, i_h, o_v, m_v, num_tokens, num_sequences, H, V, USE_INT64_OFFSETS)
 
 
 def launch_recurrent_delta_rule_decode(

@@ -490,9 +490,7 @@ def recurrent_gdn_decode(
         )
     for name, tensor in (("raw_gate", raw_gate), ("raw_beta", raw_beta)):
         if tensor.shape != (1, num_tokens, heads) or tensor.stride(2) != 1:
-            raise ValueError(
-                f"{name} must have shape {(1, num_tokens, heads)} with contiguous heads"
-            )
+            raise ValueError(f"{name} must have shape {(1, num_tokens, heads)} with contiguous heads")
     if dt_bias.shape != (heads,) or dt_bias.dtype != torch.float32 or not dt_bias.is_contiguous():
         raise ValueError(f"dt_bias must be contiguous float32 with shape ({heads},)")
 
