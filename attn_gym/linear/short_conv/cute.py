@@ -225,6 +225,35 @@ def _input_alignment(x: torch.Tensor, config: ShortConvConfig, *, tma: bool = Fa
     return x.element_size()
 
 
+def _state_alignment(state: torch.Tensor, config: ShortConvConfig) -> int:
+    """Select the widest channel-group vector, in bytes, that every slot of ``state`` keeps
+    aligned: the storage is 16-byte aligned, so only the slot stride can break a vector."""
+    vector = min(TMA_ALIGNMENT_BYTES, config.channels_per_thread * state.element_size())
+    return vector if state.stride(0) * state.element_size() % vector == 0 else state.element_size()
+
+
+# NOTE [Programmatic decode launches]
+# A one-token decode moves a few KiB to a few MiB, so on SM90+ its launch latency is a large part
+# of its cost. A programmatic dependent launch hides it behind the preceding kernel's tail when
+# that kernel releases its dependents early (cuBLAS GEMMs such as the input projection do, and so
+# does another programmatic launch exiting); the decode waits for the predecessor before any
+# memory access, so the result is unchanged. Launching early also places CTAs on the SMs that are
+# free at that moment, beside the still-running predecessor; a large grid then crowds those SMs.
+# On GB300 behind a cuBLAS input projection, grids up to about 2.5 CTAs per SM gained 0.1-0.8 us
+# per call while 3.4 and more lost up to 1 us, so only grids of at most two CTAs per SM launch
+# programmatically. The bound depends only on host-known shapes. The decode in turn releases its
+# own dependents once its loads are issued, so the next kernel (the next layer's projection)
+# launches into the decode's tail; releasing before the loads measured slower in a decode chain.
+_PROGRAMMATIC_DECODE_CTAS_PER_SM = 2
+
+
+def _programmatic_decode(x: torch.Tensor, config: ShortConvConfig) -> bool:
+    """Whether a decode launch is programmatic; see NOTE [Programmatic decode launches]."""
+    properties = get_device_properties(x.device)
+    ctas = x.shape[0] * cdiv(x.shape[1], config.threads * config.channels_per_thread)
+    return properties.major >= 9 and ctas <= _PROGRAMMATIC_DECODE_CTAS_PER_SM * properties.multi_processor_count
+
+
 def _full_time_tiles(tokens: int, config: ShortConvConfig, *, packed: bool) -> bool:
     """Whether a dense forward can skip tail bounds because every time tile is full.
 
@@ -636,7 +665,9 @@ def _launch_decode(
         resolved_activation,
         state_indices is not None,
         _sequence_grid(x.shape[0]),
+        _state_alignment(state, config),
         has_initial_state is not None,
+        _programmatic_decode(x, config),
     )
     _compile_decode(kernel)(x, weight, output, state, state_indices, has_initial_state)
     return output

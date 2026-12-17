@@ -20,7 +20,7 @@ from attn_gym.linear.short_conv.types import ShortConvConfig
 from attn_gym.utils import cdiv
 from attn_gym.warpdrive.cache import make_fake_strided_tensor
 from attn_gym.warpdrive.kernel import REGS_PER_SM, WARP_SIZE, Local, RoleConfig, WarpSpecialized, role
-from attn_gym.warpdrive.scheduling import BoundWork, OneShot, WorkStream
+from attn_gym.warpdrive.scheduling import BoundWork, OneShot, PdlWait, WorkStream
 
 
 @cute.jit
@@ -232,8 +232,12 @@ class ShortConvKernel(WarpSpecialized):
     item, one channel group per thread. warpdrive supplies the kernel structure (the item from
     a ``OneShot`` stream, see NOTE [Long-sequence launch grids] and NOTE [Sequence launch
     grids], and any SMEM declared in ``smem_plan``); subclasses implement
-    ``run_item(params, thread, item)``. Launches set no cluster attribute and are not
-    programmatic dependent launches.
+    ``run_item(params, thread, item)``. Launches set no cluster attribute. With
+    ``programmatic_launch`` they are programmatic dependent launches: every warp waits
+    (``griddepcontrol.wait``, before it reads its work item) until the preceding kernel has
+    finished and flushed its writes, so no memory access overlaps that kernel. A subclass may
+    release its dependents before it exits (``griddepcontrol.launch_dependents``); they wait
+    for the whole grid in turn.
 
     Every compile-time choice is a constructor argument, the input signature's included: the
     compile functions take only the kernel and derive their fake tensors from its attributes.
@@ -253,6 +257,7 @@ class ShortConvKernel(WarpSpecialized):
         input_alignment: int,
         use_int64_offsets: bool = False,
         grid: str = "3d",
+        programmatic_launch: bool = False,
     ):
         self.channels = channels
         self.width = width
@@ -262,8 +267,9 @@ class ShortConvKernel(WarpSpecialized):
         self.dtype = dtype
         self.input_alignment = input_alignment
         self.use_int64_offsets = use_int64_offsets
+        self.programmatic_launch = programmatic_launch
         self.roles = {"run": RoleConfig(range(config.threads // WARP_SIZE), raw=True)}
-        self.work = WorkStream(schedule=OneShot(grid=grid))
+        self.work = WorkStream(schedule=OneShot(grid=grid), ready=PdlWait() if programmatic_launch else None)
 
     @role(warps=0, raw=True)
     @cute.jit
@@ -307,7 +313,9 @@ class ShortConvKernel(WarpSpecialized):
         # Short convolution has always launched without a cluster attribute.
         del config["cluster"]
         self.kernel.set_name_prefix(self.get_name())
-        self.kernel(params, work).launch(**config, **self.launch_options(), stream=stream)
+        self.kernel(params, work).launch(
+            **config, **self.launch_options(), use_pdl=self.programmatic_launch, stream=stream
+        )
 
     @cute.jit
     def upcast_offset(self, value):
@@ -372,6 +380,8 @@ class ShortConvKernel(WarpSpecialized):
             name += f"_{self.work.schedule.grid}"
         if self.use_int64_offsets:
             name += "_i64"
+        if self.programmatic_launch:
+            name += "_pdl"
         return name
 
 

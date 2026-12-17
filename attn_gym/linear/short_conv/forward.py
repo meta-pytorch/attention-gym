@@ -532,21 +532,27 @@ class CausalConv1dSiluDecode(ShortConvKernel):
         activation: Activation,
         paged: bool,
         grid: str,
+        state_alignment: int,
         use_has_initial_state: bool = False,
+        programmatic_launch: bool = False,
     ):
         """``paged`` takes ``state_indices``; ``use_has_initial_state`` takes the fresh-slot
-        mask."""
+        mask. ``state_alignment`` bytes bound the state pool's slot stride, as
+        ``input_alignment`` bounds the input's row stride."""
         assert channels % config.channels_per_thread == 0, (
             f"decode channels ({channels}) must be divisible by channels_per_thread ({config.channels_per_thread})"
         )
-        super().__init__(channels, width, config, dtype, input_alignment, grid=grid)
+        super().__init__(
+            channels, width, config, dtype, input_alignment, grid=grid, programmatic_launch=programmatic_launch
+        )
         self.activation = activation
         self.paged = paged
+        self.state_alignment = state_alignment
         self.use_has_initial_state = use_has_initial_state
 
     def get_name(self) -> str:
         """Name the artifact without the runtime-bound sequence axis."""
-        return f"{super().get_name()}_his{int(self.use_has_initial_state)}_{self.work.schedule.grid}"
+        return f"{super().get_name()}_sa{self.state_alignment}_his{int(self.use_has_initial_state)}_{self.work.schedule.grid}"
 
     def launch_options(self) -> dict:
         """Launch options pinning decode at 32 registers (a full SM: 2048 threads, at most 32
@@ -592,7 +598,7 @@ class CausalConv1dSiluDecode(ShortConvKernel):
             state_groups = cute.zipped_divide(state, (1, 1, self.channels_per_thread))
 
             if active:
-                weights = self.load_weights(weight, channel)
+                weights = self.load_weight_group(weight, channel_group)
 
                 taps = cute.make_rmem_tensor((self.channels_per_thread, self.width), self.dtype.cute_type)
                 if resumes_history(has_initial_state, sequence):
@@ -602,6 +608,10 @@ class CausalConv1dSiluDecode(ShortConvKernel):
                     # Fresh slots may contain NaNs: never load their old history.
                     taps.fill(self.dtype.cute_type(0.0))
                 taps[(None, self.width - 1)].store(x_groups[((0, None), (sequence, channel_group))].load())
+                if cutlass.const_expr(self.programmatic_launch):
+                    # Every load is issued: let the next kernel launch into the tail. It still waits
+                    # for this grid to finish before reading its outputs.
+                    cute.arch.griddepcontrol_launch_dependents()
 
                 output_groups[((0, None), (sequence, channel_group))].store(
                     self.activation.forward(unrolled_dot(taps, weights, 0, self.width)).to(self.dtype.cute_type)
@@ -610,6 +620,23 @@ class CausalConv1dSiluDecode(ShortConvKernel):
                     state_groups[((0, 0, None), (slot, row, channel_group))].store(taps[(None, row + 1)].load())
             else:
                 output_groups[((0, None), (sequence, channel_group))].store(self.zero_group())
+
+    @cute.jit
+    def load_weight_group(self, weight: cute.Tensor, channel_group):
+        """Load this thread's ``[channels_per_thread, W]`` weights, one contiguous block of the
+        ``[C, W]`` matrix, with the widest vectors its alignment allows (per-element loads
+        merge only within one channel's taps).
+
+        Decode's counterpart of ``load_weights``. The forward and backward kernels keep the
+        per-element loads: the vector form, measured only on decode, would change their code
+        generation, including the register-capped paged prefill's.
+        """
+        source = cute.zipped_divide(weight, (self.channels_per_thread, self.width))[((None, None), (channel_group, 0))]
+        staged = cute.make_fragment_like(source)
+        cute.autovec_copy(source, staged)
+        weights = cute.make_rmem_tensor((self.channels_per_thread, self.width), Float32)
+        weights.store(staged.load().to(Float32))
+        return weights
 
     @cute.jit
     def __call__(
@@ -642,13 +669,18 @@ def _compile_forward(op: CausalConv1dSiluForward):
     )
 
 
-def _fake_decode_state(dtype: CuteDType, width: int, channels: int):
-    """Create a state pool with a dynamic slot stride and compact slot contents."""
+def _fake_decode_state(dtype: CuteDType, width: int, channels: int, state_alignment: int | None = None):
+    """Create a state pool with a dynamic slot stride and compact slot contents.
+
+    ``state_alignment`` bytes bound the slot stride, so a channel group of any slot loads and
+    stores as one vector; without it every access is a scalar element access.
+    """
+    divisibility = 1 if state_alignment is None else state_alignment * 8 // dtype.cute_type.width
     return cute.runtime.make_fake_tensor(
         dtype.cute_type,
         (cute.sym_int32(), width - 1, channels),
         stride=(
-            cute.sym_int64(),
+            cute.sym_int64(divisibility=divisibility),
             channels,
             1,
         ),
@@ -686,13 +718,14 @@ def _compile_paged_forward(op: CausalConv1dPagedForward):
 
 @jit_cache
 def _compile_decode(op: CausalConv1dSiluDecode):
-    """Compile one decode specialization, shared across batch sizes and pool depths."""
+    """Compile one decode specialization, shared across batch sizes within a grid and launch
+    class (NOTE [Programmatic decode launches]) and pool depths."""
     return compile_tvm_ffi(
         op,
         _fake_input(op.dtype, op.channels, op.input_alignment, outer_modes=1),
         _fake_matrix(op.dtype, op.channels, op.width),
         _fake_dynamic_rows(op.dtype, op.channels),
-        _fake_decode_state(op.dtype, op.width, op.channels),
+        _fake_decode_state(op.dtype, op.width, op.channels, op.state_alignment),
         _fake_indices(op.paged),
         _fake_has_initial_state(op.use_has_initial_state),
     )
