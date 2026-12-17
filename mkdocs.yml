@@ -99,6 +99,7 @@ nav:
   - Development:
       - developers/index.md
       - CI Health: developers/ci-health.md
+      - Releasing: developers/releasing.md
       - Tuned Kernels: developers/tuned-kernels.md
       - External Backends: developers/external-backends.md
 

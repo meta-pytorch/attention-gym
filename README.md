@@ -53,7 +53,10 @@ pip install "attn-gym[viz]"     # Visualization and example dependencies
 > Attention Gym is under active development. We reserve the right to make
 > backward-incompatible changes between releases. If you depend on a particular API or kernel
 > behavior, hard-pin the version you test, for example:
-> `pip install "attn-gym[linear]==X.Y.Z"`.
+> `pip install "attn-gym[linear]==X.Y.Z"`. When bumping it, point your agent at the
+> [release notes](https://github.com/meta-pytorch/attention-gym/releases) of every version after
+> your pin: their `Upgrading` sections say what to change, and their `Numerics` sections name
+> the outputs whose bits changed on purpose.
 
 ## 💻 Usage
 

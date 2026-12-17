@@ -123,6 +123,13 @@ performance:
 - Use one spelling per option across operations. Breaking a public signature to restore this is
   acceptable; disclose it in the PR.
 
+## Upgrade and Numerics Notes
+
+Users pin a version and migrate with each release's notes, which the tag pipeline collects from
+PR descriptions. Add `## Upgrading` when a caller must change code or options, and `## Numerics`
+when a public operation's output or gradient bits change on purpose; leave out a section that does
+not apply. [Releasing](docs/developers/releasing.md) defines what each must contain.
+
 ## Tuned Kernels and Reproducibility
 
 For operations that tune, default to tuning except in `paged_mla_decode` (default off). Pin every
