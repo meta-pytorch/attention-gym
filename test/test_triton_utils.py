@@ -6,6 +6,8 @@
 
 """Tests for utilities shared by hand-written Triton kernels."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -16,6 +18,7 @@ triton = pytest.importorskip("triton")
 tl = pytest.importorskip("triton.language")
 triton_utils = pytest.importorskip("attn_gym._backends.triton.utils")
 fixed_tree_sum = triton_utils.fixed_tree_sum
+grid_limit_violation = triton_utils.grid_limit_violation
 ptr_offset = triton_utils.ptr_offset
 requires_int64_offsets = triton_utils.requires_int64_offsets
 
@@ -153,3 +156,21 @@ def test_fixed_tree_sum_matches_adjacent_pairs_under_every_layout(width):
                         num_warps=num_warps,
                     )
             assert torch.equal(output, expected), (m, n, num_warps)
+
+
+def test_grid_limit_violation_reports_the_first_limit_a_grid_passes(monkeypatch):
+    """CUDA caps each grid axis and Triton's NVIDIA launcher the block product; HIP also caps the
+    threads along axis 0."""
+    device = torch.device("cuda", 0)
+    monkeypatch.setattr(torch.version, "hip", None)
+    for grid in ((2**31 - 1,), (1, 65535, 32767), (2**15, 2**16 - 1), (2**10, 2**10, 2**11 - 1)):
+        assert grid_limit_violation(grid, device, num_warps=4) is None, grid
+    assert "2147483648 thread blocks on grid axis 0" in grid_limit_violation((2**31,), device, 1)
+    assert "65536 thread blocks on grid axis 1" in grid_limit_violation((1, 65536), device, 1)
+    assert "65536 thread blocks on grid axis 2" in grid_limit_violation((1, 1, 65536), device, 1)
+    assert "2147483648 thread blocks in total" in grid_limit_violation((2**16, 2**15), device, 1)
+    assert "2147483648 thread blocks in total" in grid_limit_violation((2**10, 2**10, 2**11), device, 1)
+    monkeypatch.setattr(torch.version, "hip", "7.0")
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(warp_size=64))
+    assert grid_limit_violation((2**26 - 1,), device, 1) is None
+    assert "4294967296 threads on grid axis 0" in grid_limit_violation((2**24,), device, 4)

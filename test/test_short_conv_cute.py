@@ -294,7 +294,7 @@ def _paged_prefill_reference(
         cu_seqlens=cu_seqlens,
         initial_state=initial_state,
         return_final_state=True,
-        kernel_options=None if forward_config is None else {"forward_config": forward_config},
+        kernel_options=None if forward_config is None else {"backend": "warpdrive", "forward_config": forward_config},
     )
     expected_state = state.clone()
     expected_state[slots[live]] = final_state[live]
@@ -469,7 +469,7 @@ def test_short_conv_folded_batch_grid_matches_pytorch(monkeypatch, channels):
         (1, 1, 17, "silu", None),
         (4, 1, 17, "silu", None),
         (5, 1, 17, "silu", None),
-        (4, 3, 19, "silu", {"weight_grad_config": ShortConvConfig(128, 4, 8)}),
+        (4, 3, 19, "silu", {"backend": "warpdrive", "weight_grad_config": ShortConvConfig(128, 4, 8)}),
         (4, 1, 17, None, None),
     ],
 )
@@ -1596,7 +1596,7 @@ def test_short_conv_public_persistent_tma_input_gradient_matches_static():
             activation="silu",
             cu_seqlens=cu_seqlens,
             initial_state=state,
-            kernel_options={"persistent_tma_input_gradient": True},
+            kernel_options={"backend": "warpdrive", "persistent_tma_input_gradient": True},
         ),
         fullgraph=True,
     )
@@ -1620,7 +1620,7 @@ def test_short_conv_persistent_tma_input_gradient_validates_route():
     """Reject the explicit option when no packed TMA input-gradient route exists."""
     x, weight = _inputs(tokens=32, channels=12)
     with pytest.raises(ValueError, match="require packed cu_seqlens"):
-        causal_conv1d(x, weight, kernel_options={"persistent_tma_input_gradient": True})
+        causal_conv1d(x, weight, kernel_options={"backend": "warpdrive", "persistent_tma_input_gradient": True})
 
     cu_seqlens = torch.tensor([0, 32], device="cuda", dtype=torch.int32)
     with pytest.raises(ValueError, match="require the staged input-gradient"):
@@ -1628,12 +1628,12 @@ def test_short_conv_persistent_tma_input_gradient_validates_route():
             x,
             weight,
             cu_seqlens=cu_seqlens,
-            kernel_options={"persistent_tma_input_gradient": True},
+            kernel_options={"backend": "warpdrive", "persistent_tma_input_gradient": True},
         )
 
     if torch.cuda.get_device_capability() >= (9, 0):
         x, weight = _inputs(tokens=32, channels=512)
-        options = {"batch_invariant": True, "persistent_tma_input_gradient": True}
+        options = {"backend": "warpdrive", "batch_invariant": True, "persistent_tma_input_gradient": True}
         with pytest.raises(ValueError, match="batch_invariant training does not support persistent_tma_input_gradient"):
             causal_conv1d(x, weight, cu_seqlens=cu_seqlens, kernel_options=options)
         with torch.no_grad():
@@ -1646,7 +1646,7 @@ def test_short_conv_persistent_tma_input_gradient_validates_route():
             x,
             weight,
             cu_seqlens=cu_seqlens,
-            kernel_options={"persistent_tma_input_gradient": True},
+            kernel_options={"backend": "warpdrive", "persistent_tma_input_gradient": True},
         )
         with pytest.raises(ValueError, match="16-byte aligned"):
             output.sum().backward()
@@ -2916,18 +2916,18 @@ def test_short_conv_decode_validates_inputs_and_config(paged_short_conv_inputs):
         torch.ones(3, device="cpu", dtype=torch.bool),
         torch.ones(6, device="cuda", dtype=torch.bool)[::2],
     ):
-        with pytest.raises(ValueError, match="has_initial_state must be contiguous bool"):
+        with pytest.raises(ValueError, match="has_initial_state must be a contiguous torch.bool"):
             causal_conv1d_decode(x, weight, state, state_indices=slots, has_initial_state=mask)
-        with pytest.raises(ValueError, match="has_initial_state must be contiguous bool"):
+        with pytest.raises(ValueError, match="has_initial_state must be a contiguous torch.bool"):
             _decode_op(x, weight, state, slots, has_initial_state=mask)
-        with pytest.raises(ValueError, match="has_initial_state must be contiguous bool"):
+        with pytest.raises(ValueError, match="has_initial_state must be a contiguous torch.bool"):
             _decode_op(x, weight, state, slots, (64, 2, 8), has_initial_state=mask)
 
 
 @pytest.mark.parametrize(
     ("options", "error", "message"),
     [
-        ({"autotune": False}, ValueError, "unsupported {op} kernel options: autotune"),
+        ({"tune": False}, ValueError, "unsupported {op} kernel options: tune"),
         ({"forward_config": None}, TypeError, "'forward_config'. must be a ShortConvConfig"),
         ({"forward_config": (64, 2, 8)}, TypeError, "'forward_config'. must be a ShortConvConfig"),
     ],
@@ -2946,7 +2946,7 @@ def test_short_conv_kernel_options_reject_unknown_keys_and_wrong_types(
 def test_short_conv_forward_rejects_non_integer_gradient_schedule(paged_short_conv_inputs, option):
     x, weight, _, _ = paged_short_conv_inputs()
     with pytest.raises(TypeError, match=f"{option}.*int"):
-        causal_conv1d(x[None], weight, kernel_options={option: ShortConvConfig(128, 2, 8.5)})
+        causal_conv1d(x[None], weight, kernel_options={"backend": "warpdrive", option: ShortConvConfig(128, 2, 8.5)})
 
 
 def test_short_conv_kernel_options_are_specific_to_each_operation(paged_short_conv_inputs):
@@ -3128,7 +3128,7 @@ def test_short_conv_training_reuses_jit_cache(
             activation="silu",
             cu_seqlens=offsets,
             initial_state=initial,
-            kernel_options={"persistent_tma_input_gradient": route == "persistent"},
+            kernel_options={"backend": "warpdrive", "persistent_tma_input_gradient": route == "persistent"},
         )
         inputs = (x, weight, initial) if with_state else (x, weight)
         gradients = torch.autograd.grad(actual, inputs, incoming)
@@ -3251,7 +3251,7 @@ def test_short_conv_training_graph_replays_boundaries(route: str, tokens: int):
             activation="silu",
             cu_seqlens=offsets,
             initial_state=initial,
-            kernel_options={"persistent_tma_input_gradient": route == "persistent"},
+            kernel_options={"backend": "warpdrive", "persistent_tma_input_gradient": route == "persistent"},
         )
         return output, torch.autograd.grad(output, (x, weight, initial), incoming)
 
@@ -3443,7 +3443,7 @@ def test_paged_short_conv_prefill_reuses_one_kernel_past_sequence_grid_limit(mon
                 cu_seqlens=offsets,
                 initial_state=initial_state * resumed[:, None, None],
                 return_final_state=True,
-                kernel_options={"forward_config": schedule},
+                kernel_options={"backend": "warpdrive", "forward_config": schedule},
             )
             expected[:, (~live).repeat_interleave(offsets.diff())] = 0
             expected_state[slots[live].long()] = final_state[live]

@@ -111,8 +111,12 @@ class ShortConvTunedConfig:
         return cls(*_DEFAULT_SCHEDULES[dtype == torch.float32, packed])
 
     def kernel_options(self) -> ShortConvKernelOptions:
-        """Return these specializations as ``kernel_options`` for :func:`causal_conv1d`."""
+        """Return these specializations as ``kernel_options`` for :func:`causal_conv1d`.
+
+        They select ``backend="warpdrive"``, which the schedule keys require.
+        """
         return {
+            "backend": "warpdrive",
             "forward_config": self.forward,
             "input_grad_config": self.input_gradient,
             "weight_grad_config": self.weight_gradient,
@@ -893,11 +897,6 @@ torch.library.impl(
 )
 
 
-@torch.library.register_fake("attn_gym::_cute_short_conv_fwd")
-def _forward_fake(x: torch.Tensor, *args, **kwargs) -> torch.Tensor:
-    return x.new_empty(x.shape)
-
-
 @torch.library.register_fake("attn_gym::_cute_short_conv_decode")
 def _decode_fake(x, weight, state, state_indices, schedule=None, *, activation=None, has_initial_state=None):
     validate_decode_inputs(x, weight, state, state_indices, has_initial_state)
@@ -912,26 +911,6 @@ def _paged_forward_fake(x, weight, state, state_indices, has_initial_state, cu_s
     validate_paged_inputs(x, weight, state, state_indices, has_initial_state, cu_seqlens)
     _validate_cuda_input(x, allow_meta=True)
     return x.new_empty(x.shape)
-
-
-@torch.library.register_fake("attn_gym::_cute_short_conv_bwd")
-def _backward_fake(x: torch.Tensor, weight: torch.Tensor, *args, **kwargs) -> tuple[torch.Tensor, torch.Tensor]:
-    """Describe backward output metadata without invoking the compiler."""
-    return x.new_empty(x.shape), weight.new_empty(weight.shape)
-
-
-@torch.library.register_fake("attn_gym::_cute_short_conv_bwd_with_state_grad")
-def _backward_with_state_grad_fake(
-    x: torch.Tensor,
-    weight: torch.Tensor,
-    grad_output: torch.Tensor,
-    cu_seqlens: torch.Tensor | None,
-    initial_state: torch.Tensor,
-    *args,
-    **kwargs,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Describe stateful backward output metadata without invoking the compiler."""
-    return *_backward_fake(x, weight), torch.empty_like(initial_state)
 
 
 class _ShortConv(torch.autograd.Function):

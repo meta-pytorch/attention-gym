@@ -1,7 +1,8 @@
-"""Tests for the PyTorch short convolution and the runtime dispatch of the public operations.
+"""Tests for the short-convolution contract and the runtime dispatch of the public operations.
 
-The numerical tests call the public operations with ``impl="reference"`` and run on any device.
-References convolve every sequence independently in FP64 from its explicit history.
+The numerical tests call the public operations with ``impl="reference"`` and run on any device;
+the training contract also runs on CUDA through each fused backend. References convolve every
+sequence independently in FP64 from its explicit history.
 """
 
 import sys
@@ -11,6 +12,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.nn.functional as F
+from short_conv_testing import assert_bitwise
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 from attn_gym.linear import short_conv
@@ -21,10 +23,19 @@ from attn_gym.linear.short_conv import (
     causal_conv1d_decode,
     paged_causal_conv1d,
 )
-from attn_gym.testing.kda import assert_low_precision_accuracy
+from attn_gym.linear.short_conv import ops as short_conv_ops
+from attn_gym.linear.types import Impl
+from attn_gym.testing.kda import assert_low_precision_accuracy, cumulative_sequence_offsets
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
-requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA graphs")
+requires_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+
+# ``causal_conv1d`` arguments selecting each implementation held to the training contract's FP32
+# error budget. CuTeDSL's fast-math SiLU is tested against its own budget in test_short_conv_cute.py.
+TRAINING_BACKENDS = {
+    "reference": {"impl": "reference"},
+    "triton": pytest.param({"kernel_options": {"backend": "fused"}}, marks=requires_gpu),
+}
 
 
 def _assert_close(actual, expected, dtype, name, low=None):
@@ -40,7 +51,7 @@ def _convolve(extended, weight, activation):
     return F.silu(output) if activation == "silu" else output
 
 
-def _reference(x, weight, cu_seqlens, initial_state):
+def _reference(x, weight, cu_seqlens, initial_state, activation="silu"):
     """Per-sequence outputs and final histories for dense or packed input, in ``x.dtype``."""
     width = weight.shape[1]
     if cu_seqlens is None:
@@ -56,7 +67,7 @@ def _reference(x, weight, cu_seqlens, initial_state):
             history = initial_state[sequence]
         extended = torch.cat((history, x[batch, start:end]))
         if end > start:
-            output[batch, start:end] = _convolve(extended, weight, "silu")
+            output[batch, start:end] = _convolve(extended, weight, activation)
         final_states.append(extended[extended.shape[0] - (width - 1) :])
     return output, torch.stack(final_states)
 
@@ -65,7 +76,8 @@ def _reference(x, weight, cu_seqlens, initial_state):
 @pytest.mark.parametrize("width", [1, 4])
 @pytest.mark.parametrize("packed", [False, True])
 @pytest.mark.parametrize("with_history", [False, True])
-def test_forward_backward_and_final_state_match_reference(with_history, packed, width, dtype):
+@pytest.mark.parametrize("backend", TRAINING_BACKENDS.values(), ids=TRAINING_BACKENDS)
+def test_forward_backward_and_final_state_match_reference(backend, with_history, packed, width, dtype):
     """Packed input holds empty and length-1 documents and a NaN suffix past the endpoint.
 
     Width one has an empty history, which still receives its (empty) gradient.
@@ -83,25 +95,35 @@ def test_forward_backward_and_final_state_match_reference(with_history, packed, 
         x = torch.randn(3, 2, channels, device=DEVICE, dtype=dtype)
     weight = torch.randn(channels, width, device=DEVICE, dtype=dtype)
     history = torch.randn(sequences, width - 1, channels, device=DEVICE, dtype=dtype)
-    inputs = (x, weight, history) if with_history else (x, weight)
-    for tensor in inputs:
-        tensor.requires_grad_()
+    _check_against_fp64(backend, x, weight, cu_seqlens, history if with_history else None, "silu", active)
+
+
+def _check_against_fp64(backend, x, weight, cu_seqlens, history, activation, active):
+    """Check output, final state and every gradient against the FP64 reference.
+
+    Rows past ``active`` get a NaN cotangent, which must not reach any gradient.
+    """
+    dtype = x.dtype
+    inputs = [tensor.detach().requires_grad_() for tensor in (x, weight, history) if tensor is not None]
+
+    def history_of(tensors):
+        return tensors[2] if history is not None else None
+
     output, final_state = causal_conv1d(
-        x,
-        weight,
-        activation="silu",
+        *inputs[:2],
+        activation=activation,
         cu_seqlens=cu_seqlens,
-        initial_state=history if with_history else None,
+        initial_state=history_of(inputs),
         return_final_state=True,
-        impl="reference",
+        **backend,
     )
     assert output.shape == x.shape and output.dtype == dtype and output.is_contiguous()
     references = [tensor.detach().double().requires_grad_() for tensor in inputs]
-    expected, expected_final = _reference(*references[:2], cu_seqlens, references[2] if with_history else None)
+    expected, expected_final = _reference(*references[:2], cu_seqlens, history_of(references), activation)
     # The reference evaluated in FP32 sets the error budget: the FP64 reference rounded to FP32
     # leaves no room for FP32 arithmetic. It runs on the CPU because CUDA convolutions may use TF32.
     lows = [tensor.detach().cpu().float().requires_grad_() for tensor in inputs]
-    low, low_final = _reference(*lows[:2], cu_seqlens, lows[2] if with_history else None)
+    low, low_final = _reference(*lows[:2], cu_seqlens, history_of(lows), activation)
     _assert_close(output[:, :active], expected[:, :active], dtype, "output", low[:, :active])
     torch.testing.assert_close(final_state.double(), expected_final, rtol=0, atol=0)
 
@@ -120,6 +142,77 @@ def test_forward_backward_and_final_state_match_reference(with_history, packed, 
         if index == 0:
             grad, expected_grad, low_grad = grad[:, :active], expected_grad[:, :active], low_grad[:, :active]
         _assert_close(grad, expected_grad, dtype, f"gradient {index}", low_grad)
+
+
+# Shapes that cross the Triton backward's 64-row weight-gradient chunks and its channel tiles.
+DENSE = {"batch": 2, "tokens": 150, "channels": 300, "width": 4}
+PACKED = {"tokens": 160, "channels": 260, "width": 3, "lengths": [0, 1, 3, 64, 0, 70]}
+
+
+@requires_gpu
+@pytest.mark.parametrize(
+    ("shape", "dtype", "activation"),
+    [
+        (DENSE, torch.bfloat16, "silu"),
+        (DENSE, torch.float32, "silu"),
+        (PACKED, torch.float16, "silu"),
+        # The backward without an activation is a separate kernel specialization.
+        (PACKED, torch.bfloat16, None),
+    ],
+    ids=["dense-bf16", "dense-fp32", "packed-fp16", "packed-bf16-no-activation"],
+)
+def test_chunked_and_channel_tiled_inputs_match_reference(shape, dtype, activation):
+    lengths = shape.get("lengths")
+    cu_seqlens = None
+    if lengths is None:
+        x = torch.randn(shape["batch"], shape["tokens"], shape["channels"], device=DEVICE, dtype=dtype)
+        sequences, active = shape["batch"], shape["tokens"]
+    else:
+        cu_seqlens = cumulative_sequence_offsets(lengths, device=DEVICE)
+        x = torch.randn(1, shape["tokens"], shape["channels"], device=DEVICE, dtype=dtype)
+        sequences, active = len(lengths), sum(lengths)
+        x[:, active:] = float("nan")
+    weight = torch.randn(shape["channels"], shape["width"], device=DEVICE, dtype=dtype)
+    history = torch.randn(sequences, shape["width"] - 1, shape["channels"], device=DEVICE, dtype=dtype)
+    _check_against_fp64({"kernel_options": {"backend": "fused"}}, x, weight, cu_seqlens, history, activation, active)
+
+
+@pytest.mark.parametrize("backend", TRAINING_BACKENDS.values(), ids=TRAINING_BACKENDS)
+def test_token_major_input_split_across_calls_matches_one_call(backend):
+    """The final state of a token-major view, here rows of the input itself, is contiguous, so it
+    resumes the next call directly."""
+    x = torch.randn(10, 2, 16, device=DEVICE).transpose(0, 1)
+    weight = torch.randn(16, 4, device=DEVICE)
+
+    def convolve(part, state):
+        return causal_conv1d(part, weight, activation="silu", initial_state=state, return_final_state=True, **backend)
+
+    whole, whole_state = convolve(x, None)
+    head, carried = convolve(x[:, :4], None)
+    assert carried.is_contiguous()
+    tail, tail_state = convolve(x[:, 4:], carried)
+    assert_bitwise((torch.cat((head, tail), dim=1), tail_state), (whole, whole_state))
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize("backend", TRAINING_BACKENDS.values(), ids=TRAINING_BACKENDS)
+def test_negative_zeros_keep_their_sign(backend, dtype):
+    """The gradient dependencies on a replaced or empty history never turn -0.0 into +0.0."""
+    x = torch.full((2, 5, 16), -0.0, device=DEVICE, dtype=dtype)
+    # Width one: an empty history equals none.
+    weight = torch.ones(16, 1, device=DEVICE, dtype=dtype)
+    with_empty = causal_conv1d(x, weight, initial_state=x[:, :0].clone(), **backend)
+    assert_bitwise([with_empty], [causal_conv1d(x, weight, **backend)])
+    assert with_empty.signbit().all()
+    # Width two: a carried -0.0 history resumes with the bits of one call.
+    weight = torch.ones(16, 2, device=DEVICE, dtype=dtype)
+    history = torch.full((2, 1, 16), -0.0, device=DEVICE, dtype=dtype)
+    whole = causal_conv1d(x, weight, initial_state=history, **backend)
+    head, carried = causal_conv1d(x[:, :2], weight, initial_state=history, return_final_state=True, **backend)
+    assert carried.signbit().all()
+    tail = causal_conv1d(x[:, 2:], weight, initial_state=carried, **backend)
+    assert_bitwise([torch.cat((head, tail), dim=1)], [whole])
+    assert whole.signbit().all()
 
 
 def test_width_one_preserves_empty_state_gradients():
@@ -287,7 +380,7 @@ def test_decode_null_fresh_and_implicit_rows(width, activation, dtype):
     torch.testing.assert_close(state.cpu(), expected_state, rtol=0, atol=0)
 
 
-@requires_cuda
+@requires_gpu
 def test_decode_cuda_graph_replay_is_bitwise_eager():
     """Capture one decode step, then replay changed rows, routes, freshness, and history."""
     torch.manual_seed(4)
@@ -330,7 +423,7 @@ def test_decode_cuda_graph_replay_is_bitwise_eager():
             assert (output[replay] == 0).all()
 
 
-@requires_cuda
+@requires_gpu
 def test_paged_prefill_cuda_graph_replays_boundaries_and_routing():
     torch.manual_seed(5)
     dtype, channels, width = torch.bfloat16, 12, 4
@@ -398,7 +491,7 @@ def test_reference_enforces_the_shared_contract():
         paged_causal_conv1d(x, weight[:, :1].contiguous(), state[:, :0], state_indices, impl="reference")
     with pytest.raises(ValueError, match="state must have shape"):
         causal_conv1d_decode(x[:, 0], weight, state, impl="reference")
-    with pytest.raises(ValueError, match="has_initial_state must be contiguous bool"):
+    with pytest.raises(ValueError, match="has_initial_state must be a contiguous torch.bool"):
         paged_causal_conv1d(
             x,
             weight,
@@ -409,14 +502,26 @@ def test_reference_enforces_the_shared_contract():
         )
     with pytest.raises(ValueError, match="unknown activation"):
         causal_conv1d(x, weight, activation="tanh", impl="reference")
-    with pytest.raises(ValueError, match="unsupported causal_conv1d kernel options: autotune"):
-        causal_conv1d(x, weight, kernel_options={"autotune": True}, impl="reference")
+    with pytest.raises(ValueError, match="unsupported causal_conv1d kernel options: tune"):
+        causal_conv1d(x, weight, kernel_options={"tune": True}, impl="reference")
+    with pytest.raises(ValueError, match="kernel_options\\['backend'\\] must be"):
+        causal_conv1d(x, weight, kernel_options={"backend": "triton"}, impl="reference")
     with pytest.raises(TypeError, match="must be a ShortConvConfig"):
         causal_conv1d_decode(x[:, 0], weight, state[:1], kernel_options={"forward_config": 128}, impl="reference")
     with pytest.raises(ValueError, match="threads must be a warp multiple"):
-        causal_conv1d(x, weight, kernel_options={"forward_config": ShortConvConfig(48, 4, 16)}, impl="reference")
+        causal_conv1d(
+            x,
+            weight,
+            kernel_options={"backend": "warpdrive", "forward_config": ShortConvConfig(48, 4, 16)},
+            impl="reference",
+        )
     with pytest.raises(ValueError, match="persistent TMA input gradients require packed cu_seqlens"):
-        causal_conv1d(x, weight, kernel_options={"persistent_tma_input_gradient": True}, impl="reference")
+        causal_conv1d(
+            x,
+            weight,
+            kernel_options={"backend": "warpdrive", "persistent_tma_input_gradient": True},
+            impl="reference",
+        )
     with pytest.raises(ValueError, match="C must be divisible"):
         causal_conv1d_decode(
             x[:, 0], weight, state[:1], kernel_options={"forward_config": ShortConvConfig(128, 5, 1)}, impl="reference"
@@ -427,12 +532,40 @@ def test_reference_enforces_the_shared_contract():
         causal_conv1d(x, weight, impl="triton")
 
 
-def test_reference_validates_and_ignores_cutedsl_kernel_options():
+_SCHEDULE = ShortConvConfig(128, 4, 16)
+
+
+@pytest.mark.parametrize(
+    ("option", "backend"),
+    [
+        ({"forward_config": _SCHEDULE}, None),
+        ({"forward_config": _SCHEDULE}, "fused"),
+        ({"input_grad_config": _SCHEDULE}, "auto"),
+        ({"weight_grad_config": _SCHEDULE}, "fused"),
+        ({"persistent_tma_input_gradient": True}, "auto"),
+        # An explicit default is a CuTeDSL request too.
+        ({"persistent_tma_input_gradient": False}, None),
+    ],
+    ids=lambda value: next(iter(value), None) if isinstance(value, dict) else str(value),
+)
+def test_cutedsl_schedules_require_the_warpdrive_backend(option, backend):
+    """Every implementation rejects a CuTeDSL schedule unless warpdrive is requested explicitly."""
+    x = torch.randn(1, 6, 12, device=DEVICE)
+    weight = torch.randn(12, 4, device=DEVICE)
+    options = option if backend is None else {**option, "backend": backend}
+    for impl in ("reference", "fused"):
+        with pytest.raises(ValueError, match=rf"{next(iter(option))} requires kernel_options\['backend'\]='warpdrive'"):
+            causal_conv1d(x, weight, kernel_options=options, impl=impl)
+
+
+def test_reference_validates_and_ignores_kernel_options():
     x = torch.randn(1, 6, 12, device=DEVICE)
     weight = torch.randn(12, 4, device=DEVICE)
     cu_seqlens = torch.tensor((0, 2, 6), device=DEVICE, dtype=torch.int32)
     options = {
         "batch_invariant": True,
+        "backend": "warpdrive",
+        "autotune": False,
         "forward_config": ShortConvConfig(128, 4, 16),
         "persistent_tma_input_gradient": True,
     }
@@ -508,7 +641,7 @@ def test_compiled_operations_match_eager():
     torch.testing.assert_close(results[1], results[0])
 
 
-def _fake_cuda_operations(kernel_options=None):
+def _fake_cuda_operations(kernel_options=None, backend=None):
     """Run each operation on CUDA metadata; tensors are built at their final shapes because a
     CPU-only PyTorch cannot take views of fake CUDA tensors."""
 
@@ -517,20 +650,19 @@ def _fake_cuda_operations(kernel_options=None):
 
     x, weight, pool = empty(1, 8, 12), empty(12, 4), empty(3, 3, 12)
     token, state, slots = empty(1, 12), empty(1, 3, 12), empty(1, dtype=torch.int32)
+    options = kernel_options if backend is None else {**(kernel_options or {}), "backend": backend}
     return [
-        lambda impl: causal_conv1d(x, weight, impl=impl, kernel_options=kernel_options),
+        lambda impl: causal_conv1d(x, weight, impl=impl, kernel_options=options),
         lambda impl: paged_causal_conv1d(x, weight, pool, slots, impl=impl, kernel_options=kernel_options),
         lambda impl: causal_conv1d_decode(token, weight, state, impl=impl, kernel_options=kernel_options),
     ]
 
 
-@pytest.mark.parametrize(
-    ("impl", "hip", "backend"),
-    [("fused", None, "cutedsl"), ("fused", "7.0", "pytorch"), ("reference", None, "pytorch")],
-    ids=["nvidia", "rocm", "reference"],
-)
-def test_fused_runs_cutedsl_on_nvidia_and_pytorch_on_rocm(monkeypatch, impl, hip, backend):
-    calls = []
+OPERATIONS = ("causal_conv1d", "paged_causal_conv1d", "causal_conv1d_decode")
+
+
+def _probe_backends(monkeypatch, calls):
+    """Replace every backend with a probe recording its name."""
 
     def probe(name):
         def run(x, *args, **kwargs):
@@ -539,16 +671,59 @@ def test_fused_runs_cutedsl_on_nvidia_and_pytorch_on_rocm(monkeypatch, impl, hip
 
         return run
 
-    names = ("causal_conv1d", "paged_causal_conv1d", "causal_conv1d_decode")
-    cutedsl = SimpleNamespace(**{f"{name}_cuda": probe("cutedsl") for name in names})
-    monkeypatch.setattr(short_conv, "cute", cutedsl, raising=False)
-    for name in names:
+    cute = SimpleNamespace(**{f"{name}_cuda": probe("cutedsl") for name in OPERATIONS})
+    monkeypatch.setattr(short_conv, "cute", cute, raising=False)
+    monkeypatch.setattr(short_conv_ops, "TritonShortConv", SimpleNamespace(apply=probe("triton")))
+    for name in OPERATIONS:
         monkeypatch.setattr(api.reference, name, probe("pytorch"))
+
+
+@pytest.mark.parametrize(
+    ("hip", "backend", "batch_invariant", "expected"),
+    [
+        (None, "auto", False, "cutedsl"),
+        (None, "auto", True, "cutedsl"),
+        (None, "warpdrive", False, "cutedsl"),
+        (None, "fused", False, "triton"),
+        ("7.0", "auto", False, "triton"),
+    ],
+    ids=["nvidia", "nvidia-batch-invariant", "nvidia-warpdrive", "nvidia-fused", "rocm"],
+)
+def test_backend_policy(monkeypatch, hip, backend, batch_invariant, expected):
+    """``"auto"`` runs CuTeDSL on NVIDIA and Triton on ROCm for every operation with a Triton
+    backend, and explicit requests are never rerouted. ``batch_invariant`` is a CuTeDSL mode, so
+    NVIDIA's default keeps it there."""
+    monkeypatch.setattr(torch.version, "hip", hip)
+    with FakeTensorMode():
+        x = torch.empty(1, device="cuda")
+    for op in OPERATIONS[:1]:
+        assert api._select_backend(Impl.FUSED, backend, x, op, batch_invariant=batch_invariant) == expected, op
+        assert api._select_backend(Impl.REFERENCE, backend, x, op, batch_invariant=batch_invariant) == "reference"
+
+
+@pytest.mark.parametrize(
+    ("hip", "expected"),
+    [(None, ["cutedsl", "pytorch"] * 3), ("7.0", ["triton", "pytorch"] + ["pytorch", "pytorch"] * 2)],
+    ids=["nvidia", "rocm"],
+)
+def test_each_operation_runs_its_default_backend(monkeypatch, hip, expected):
+    """Operations without a Triton backend run the PyTorch implementation on ROCm; ``impl="reference"``
+    runs PyTorch everywhere."""
+    calls = []
+    _probe_backends(monkeypatch, calls)
     monkeypatch.setattr(torch.version, "hip", hip)
     with FakeTensorMode():
         for run in _fake_cuda_operations():
-            run(impl)
-    assert calls == [backend] * 3
+            run("fused")
+            run("reference")
+    assert calls == expected
+
+
+def test_warpdrive_backend_on_rocm_raises_instead_of_rerouting(monkeypatch):
+    _probe_backends(monkeypatch, [])
+    monkeypatch.setattr(torch.version, "hip", "7.0")
+    with FakeTensorMode(), pytest.raises(ValueError, match="backend='warpdrive'.*requires an NVIDIA GPU"):
+        _fake_cuda_operations(backend="warpdrive")[0]("fused")
 
 
 def test_fused_rocm_rejects_batch_invariance(monkeypatch):
@@ -559,7 +734,18 @@ def test_fused_rocm_rejects_batch_invariance(monkeypatch):
                 run("fused")
 
 
+def test_the_triton_backend_rejects_batch_invariance():
+    """An explicit Triton request rejects the CuTeDSL batch-invariant mode with every implementation."""
+    x = torch.randn(1, 6, 12, device=DEVICE)
+    weight = torch.randn(12, 4, device=DEVICE)
+    for impl in ("reference", "fused"):
+        with pytest.raises(ValueError, match=r"batch_invariant=True requires CuTeDSL; .*'fused' runs Triton"):
+            causal_conv1d(x, weight, impl=impl, kernel_options={"backend": "fused", "batch_invariant": True})
+
+
 def test_fused_on_nvidia_without_cutedsl_raises_instead_of_falling_back(monkeypatch):
+    calls = []
+    _probe_backends(monkeypatch, calls)
     monkeypatch.setattr(torch.version, "hip", None)
     monkeypatch.setitem(sys.modules, "attn_gym.linear.short_conv.cute", None)
     monkeypatch.delattr(short_conv, "cute", raising=False)
@@ -567,6 +753,9 @@ def test_fused_on_nvidia_without_cutedsl_raises_instead_of_falling_back(monkeypa
         for run in _fake_cuda_operations():
             with pytest.raises(ImportError, match=r"attn-gym\[linear\]"):
                 run("fused")
+        # Only an explicit request runs Triton.
+        _fake_cuda_operations(backend="fused")[0]("fused")
+    assert calls == ["triton"]
 
 
 def test_fused_rejects_devices_without_a_fused_backend():

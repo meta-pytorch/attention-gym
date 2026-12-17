@@ -371,22 +371,64 @@ Positive `state_indices` must be unique and within the pool; non-positive routes
 touching it. `has_initial_state=False` gives paged prefill a zero history before it overwrites a
 fresh slot.
 
-All three take `impl`. The default `"fused"` runs the CuTeDSL kernels on NVIDIA GPUs, which need
-`attn-gym[linear]`, and the PyTorch implementation on ROCm; other devices need `"reference"`.
-`impl="reference"` runs the PyTorch implementation on any device. It accumulates in FP32,
-supports the activations `None` and `"silu"`, and validates `kernel_options` without using them.
+All three take `impl`. For `paged_causal_conv1d` and `causal_conv1d_decode`, the default
+`"fused"` runs the CuTeDSL kernels on NVIDIA GPUs, which need `attn-gym[linear]`, and the PyTorch
+implementation on ROCm; other devices need `"reference"`. `impl="reference"` runs the PyTorch
+implementation on any device. It accumulates in FP32, supports the activations `None` and
+`"silu"`, and validates `kernel_options` without using them.
+
+`causal_conv1d` with `impl="fused"` has two backends, chosen by `kernel_options["backend"]`:
+
+| `backend` | NVIDIA | ROCm |
+|---|---|---|
+| `"auto"` (default) | CuTeDSL; raises `ImportError` without `attn-gym[linear]` | Triton |
+| `"fused"` | Triton | Triton |
+| `"warpdrive"` | CuTeDSL | raises `ValueError` |
+
+No backend falls back to another. The portable Triton backend supports the activations `None` and
+`"silu"`; activations added with `register_activation` run on warpdrive only. It sums each output's
+taps in FP32 newest first, without FMA contraction, and applies the activation to the FP32 sum.
+Without an activation, outputs equal the eager reference bitwise in every dtype; `torch.compile` can
+fuse the reference's arithmetic differently, so a compiled reference need not match. SiLU outputs
+are not bitwise: before rounding to the input dtype, their absolute error is at most
+`2 * eps * max(1, |y|)`, with `eps` the FP32 machine epsilon. Splitting a sequence across calls
+(final history passed back in) reproduces one call bitwise, and an all-zero history gives the bits
+of no history.
+
+The backward keeps every intermediate in FP32 and rounds once, when it stores a gradient:
+
+| Value | Computed | Rounded to the input dtype |
+|---|---|---|
+| output cotangent times the SiLU derivative | FP32, preactivation recomputed from the input | never stored |
+| input and history gradients | FP32 sums over the later rows' cotangents | once, at the store |
+| weight gradient | FP32 partials over fixed 64-row chunks, summed in order without atomics, then one FP32 sum over (batch, chunk) | once, after the sum |
+
+So a BF16 or FP16 call gives its FP32 computation on the upcast inputs, rounded once. This covers
+the gradient through the convolution output only: a `return_final_state=True` history is a
+separate autograd branch, and autograd adds its cotangent to the already rounded input and history
+gradients in the input dtype. The output, input and history gradients of a sequence do not depend
+on what else is in the batch. The weight gradient's bits do: its chunks and their sum follow the
+batch layout (dense or packed, `B`, `T`), so the same sequences batched differently round it
+differently.
+
+The Triton backend tunes its launch configurations by default (`kernel_options={"autotune": False}`
+or deterministic algorithms pin them). Every candidate computes the same bits, so tuning only
+changes speed. The CuTeDSL schedules (`forward_config`, `input_grad_config`, `weight_grad_config`,
+`persistent_tma_input_gradient`) require `backend="warpdrive"` and raise otherwise, so that the
+default backend can change without silently ignoring them. CuTeDSL never benchmarks: it launches
+fixed default schedules unless these options name others. To tune it explicitly, call
+`tune_causal_conv1d` and pass its result as `kernel_options=tuned.kernel_options()`, which names
+the backend. `causal_conv1d_decode` never benchmarks either; `kernel_options` can override its
+default CuTeDSL schedule.
 
 All three CuTeDSL operations accept `kernel_options={"batch_invariant": True}` with the built-in
 activations (`None` and `"silu"`). This covers forward output and history. With the same upstream
 gradients, `causal_conv1d` also preserves input and initial-history gradients. The weight gradient
 sums contributions across the batch and is not covered. Invariant training packs dense rows
 (the last tile and its gradient halo must fit in int32) and uses the direct input-gradient kernel.
-It does not support `persistent_tma_input_gradient=True`. Registered activations and the fused
-ROCm fallback reject invariant mode.
-
-`causal_conv1d` and `causal_conv1d_decode` never benchmark; `kernel_options` can override their
-default CuTeDSL schedules. To tune `causal_conv1d` explicitly, call `tune_causal_conv1d` and pass its
-result as `kernel_options=tuned.kernel_options()`.
+It does not support `persistent_tma_input_gradient=True`. Registered activations, the Triton
+backend (`backend="fused"`, or `"auto"` on ROCm) and the PyTorch fallback on ROCm reject invariant
+mode; `impl="reference"` validates and ignores it.
 
 ::: attn_gym.linear.causal_conv1d
 

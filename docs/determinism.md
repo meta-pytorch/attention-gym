@@ -122,7 +122,8 @@ Every operation that tunes can also launch pinned configurations chosen without 
   `gather_attn` resolves it inside its CUDA op implementations at launch.
 - `kernel_options={"autotune": False}` pins one call of any operation that tunes: `chunk_kda`,
   `paged_chunk_kda`, `recurrent_kda`, `chunk_gdn`, `paged_chunk_gdn`, `recurrent_gdn`,
-  `l2norm`, the context-parallel and staged chunk operations, and `gather_attn`.
+  `l2norm`, the context-parallel and staged chunk operations, `gather_attn`, and the Triton
+  backend of `causal_conv1d`.
   `paged_mla_decode` tunes only with `{"autotune": True}`.
 
 Tuning needs one eager call per workload before CUDA graph capture: a capture that reaches an
@@ -185,8 +186,9 @@ following guarantees apply to Triton:
   reuses the cached winner afterwards; `{"autotune": False}` pins every stage to its fixed heuristic
   configuration instead, so kernel selection is repeatable across processes and
   cache states. With the same option, `recurrent_kda` uses its host shape heuristic without
-  tuning. `causal_conv1d` never benchmarks: it launches fixed default schedules
-  unless `kernel_options` names others, so it has no `autotune` key.
+  tuning. `causal_conv1d` pins its Triton backend the same way, and every Triton candidate
+  computes the same bits; its CuTeDSL backend never benchmarks, launching fixed default
+  schedules unless `kernel_options` names others.
 - **`recurrent_kda` and `recurrent_gdn` with `kernel_options={"batch_invariant": True}`:
   bitwise across batches.** On one GPU model and software stack, a sequence gets
   the same output and final-state bits alone, among empty slots, or decoded one
