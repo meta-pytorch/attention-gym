@@ -69,6 +69,7 @@ TUNED_OPERATIONS = [
     (gdn, "chunk_gdn_prepare"),
     (gdn, "chunk_gdn_prepare_backward"),
     (gdn, "context_parallel_gdn"),
+    (linear, "causal_conv1d"),
 ]
 
 

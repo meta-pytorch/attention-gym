@@ -97,6 +97,13 @@ def ptr_offset(indices, strides):
     return offset
 
 
+@triton.jit
+def ceil_div(size, BLOCK: tl.constexpr):
+    """``ceil(size / BLOCK)`` for a positive ``size``. ``tl.cdiv`` forms ``size + BLOCK - 1``, which
+    wraps in int32 for sizes near ``2**31``."""
+    return (size - 1) // BLOCK + 1
+
+
 @triton.constexpr_function
 def _tree_levels(width: int) -> int:
     return width.bit_length() - 1
@@ -201,6 +208,34 @@ def _any_spans_past_int32(values, exact: bool) -> bool:
         if (exact or value.untyped_storage().nbytes() >= 2**31) and _spans_past_int32(value):
             return True
     return False
+
+
+# CUDA's grid limits: 2**31 - 1 blocks on axis 0 and 65535 on axes 1 and 2. Triton's NVIDIA launcher
+# also multiplies the three axes in signed 32-bit arithmetic and silently skips a launch whose
+# product overflows, so the product must stay below 2**31 too.
+_MAX_GRID = (2**31 - 1, 65535, 65535)
+_MAX_PROGRAMS = 2**31 - 1
+# HIP requires gridDim.x * blockDim.x < 2**32. Triton's blocks are warp_size * num_warps threads along
+# x and one along y and z.
+_MAX_HIP_THREADS_X = 2**32 - 1
+
+
+def grid_limit_violation(grid: tuple[int, ...], device: torch.device, num_warps: int) -> str | None:
+    """Describe the first launch limit a grid of ``num_warps``-warp programs passes, or return None.
+
+    Triton launches nothing and reports no error for some grids past these limits, so callers
+    check them from shape metadata before launching.
+    """
+    for axis, (blocks, limit) in enumerate(zip(grid, _MAX_GRID)):
+        if blocks > limit:
+            return f"{blocks} thread blocks on grid axis {axis}, more than the limit of {limit}"
+    if (programs := math.prod(grid)) > _MAX_PROGRAMS:
+        return f"{programs} thread blocks in total, more than the limit of {_MAX_PROGRAMS}"
+    if torch.version.hip is not None:
+        threads = grid[0] * torch.cuda.get_device_properties(device).warp_size * num_warps
+        if threads > _MAX_HIP_THREADS_X:
+            return f"{threads} threads on grid axis 0, more than HIP's limit of {_MAX_HIP_THREADS_X}"
+    return None
 
 
 def launch_addressed(launcher, *args, int64_offsets: bool = False, **kwargs) -> None:

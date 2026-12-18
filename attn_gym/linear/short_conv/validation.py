@@ -15,7 +15,9 @@ from typing import Any
 import torch
 
 from attn_gym._cu_seqlens import validate_packed_offsets
-from attn_gym.linear.short_conv.types import ShortConvConfig
+from attn_gym.linear._delta_rule.paged_state import validate_has_initial_state, validate_state_indices
+from attn_gym.linear.short_conv.types import CUTEDSL_OPTION_SPEC, ShortConvConfig
+from attn_gym.types import KernelOptionSpec, validate_kernel_options
 
 _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 
@@ -65,21 +67,6 @@ def _validate_state_pool(x: torch.Tensor, weight: torch.Tensor, state: torch.Ten
         raise ValueError("state slots must not overlap")
 
 
-def _validate_sequence_vector(
-    x: torch.Tensor,
-    tensor: torch.Tensor | None,
-    sequences: int,
-    dtype: torch.dtype,
-    name: str,
-) -> None:
-    """Validate an optional contiguous per-sequence vector on ``x.device``."""
-    if tensor is not None and (
-        tensor.shape != (sequences,) or tensor.dtype != dtype or tensor.device != x.device or not tensor.is_contiguous()
-    ):
-        dtype_name = str(dtype).removeprefix("torch.")
-        raise ValueError(f"{name} must be contiguous {dtype_name} with shape ({sequences},) on x.device")
-
-
 def validate_decode_inputs(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -104,8 +91,9 @@ def validate_decode_inputs(
     if slots < 1 or state.ndim != 3 or state.shape != expected_state:
         raise ValueError(f"state must have shape {expected_state}, got {tuple(state.shape)}")
     _validate_state_pool(x, weight, state)
-    _validate_sequence_vector(x, state_indices, sequences, torch.int32, "state_indices")
-    _validate_sequence_vector(x, has_initial_state, sequences, torch.bool, "has_initial_state")
+    if state_indices is not None:
+        validate_state_indices(state_indices, sequences, x.device)
+    validate_has_initial_state(has_initial_state, sequences, x.device)
 
 
 def validate_paged_inputs(
@@ -127,8 +115,8 @@ def validate_paged_inputs(
     if state.ndim != 3 or state.shape[1:] != expected_tail or state.shape[0] < 1:
         raise ValueError(f"state must have shape [num_slots, {expected_tail[0]}, {channels}], got {tuple(state.shape)}")
     _validate_state_pool(x, weight, state)
-    _validate_sequence_vector(x, state_indices, sequences, torch.int32, "state_indices")
-    _validate_sequence_vector(x, has_initial_state, sequences, torch.bool, "has_initial_state")
+    validate_state_indices(state_indices, sequences, x.device)
+    validate_has_initial_state(has_initial_state, sequences, x.device)
 
 
 def validate_config(config: ShortConvConfig, channels: int, name: str) -> None:
@@ -143,6 +131,39 @@ def validate_config(config: ShortConvConfig, channels: int, name: str) -> None:
         raise ValueError(f"{name}.times_per_block must be positive")
 
 
+def resolve_kernel_options(
+    kernel_options: Mapping[str, Any] | None, spec: KernelOptionSpec, *, op_name: str
+) -> dict[str, Any]:
+    """Validate ``kernel_options`` against ``spec``, fill defaults, and enforce backend constraints.
+
+    CuTeDSL keys require an explicit ``backend="warpdrive"``. A key counts when present, so an
+    explicit default such as ``persistent_tma_input_gradient=False`` is rejected too.
+    ``batch_invariant=True`` is a CuTeDSL mode that ``"auto"`` also accepts on NVIDIA, so only an
+    explicit ``backend="fused"`` rejects it.
+    """
+    options = validate_kernel_options(kernel_options, spec, op_name=op_name)
+    if options["backend"] == "fused" and options["batch_invariant"]:
+        raise ValueError("batch_invariant=True requires CuTeDSL; kernel_options['backend']='fused' runs Triton")
+    if kernel_options is not None and options["backend"] != "warpdrive":
+        for name in CUTEDSL_OPTION_SPEC:
+            if name in kernel_options:
+                raise ValueError(f"{name} requires kernel_options['backend']='warpdrive'")
+    return options
+
+
+def validate_triton_activation(activation: str | None) -> None:
+    """Reject activations the Triton kernels do not implement.
+
+    Names added with ``register_activation`` compile only into the CuTeDSL kernels. This check needs
+    neither backend, so it runs in fake implementations too.
+    """
+    if activation not in (None, "silu"):
+        raise ValueError(
+            f"the Triton backend supports the activations None and 'silu', not {activation!r}; activations "
+            "added with register_activation run only with kernel_options={'backend': 'warpdrive'}"
+        )
+
+
 def validate_schedules(options: Mapping[str, Any], channels: int, packed: bool = False) -> None:
     """Reject kernel options that no CuTeDSL launch accepts, whichever implementation runs."""
     for name in ("forward_config", "input_grad_config", "weight_grad_config"):
@@ -153,9 +174,11 @@ def validate_schedules(options: Mapping[str, Any], channels: int, packed: bool =
 
 
 __all__ = [
+    "resolve_kernel_options",
     "validate_config",
     "validate_decode_inputs",
     "validate_inputs",
     "validate_paged_inputs",
     "validate_schedules",
+    "validate_triton_activation",
 ]

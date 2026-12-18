@@ -72,8 +72,18 @@ def test_gate_transform_enum_is_shared_with_decode():
 
 
 def test_linear_base_import_keeps_cutedsl_lazy():
-    """The optional CuTeDSL backend must never become an eager import."""
-    script = "import sys, attn_gym.linear; assert 'cutlass' not in sys.modules"
+    """The optional CuTeDSL backend must never become an eager import, and the Triton short
+    convolution loads on first execution while its fake implementation already exists for tracing."""
+    script = (
+        "import sys, torch, attn_gym.linear\n"
+        "from torch._subclasses.fake_tensor import FakeTensorMode\n"
+        "assert 'cutlass' not in sys.modules\n"
+        "with FakeTensorMode():\n"
+        "    x = torch.empty(1, 4, 8, device='cuda')\n"
+        "    output = torch.ops.attn_gym._triton_short_conv_fwd(x, torch.empty(8, 2, device='cuda'), None, None, False)\n"
+        "assert output.shape == x.shape\n"
+        "assert not [name for name in sys.modules if name.startswith('attn_gym.linear.short_conv.fused')]\n"
+    )
     subprocess.run([sys.executable, "-c", script], check=True)
 
 

@@ -124,7 +124,9 @@ _PORTABLE = ShortConvConfig(64, 2, 8)
 
 
 def _run_portable_backward_cases():
-    return _run_backward_cases({"input_grad_config": _PORTABLE, "weight_grad_config": _PORTABLE})
+    return _run_backward_cases(
+        {"backend": "warpdrive", "input_grad_config": _PORTABLE, "weight_grad_config": _PORTABLE}
+    )
 
 
 def _run_staged_backward_cases():
@@ -141,7 +143,9 @@ def _run_persistent_backward_cases():
         (([1], 96), False),
         (([24], 24), False),
     )
-    persistent = _run_backward_cases({"persistent_tma_input_gradient": True}, cases, dtypes=(torch.bfloat16,))
+    persistent = _run_backward_cases(
+        {"backend": "warpdrive", "persistent_tma_input_gradient": True}, cases, dtypes=(torch.bfloat16,)
+    )
     return persistent + _run_backward_cases(None, cases[2:], dtypes=(torch.bfloat16,))
 
 
