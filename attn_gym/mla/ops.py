@@ -18,13 +18,13 @@ torch.library.define(
     "attn_gym::paged_mla_decode",
     "(Tensor q_latent, Tensor q_rope, Tensor latent_cache, Tensor rope_cache,"
     " Tensor block_table, Tensor cu_seqlens_q, Tensor seqused_k, SymInt max_seqlen_q,"
-    " SymInt? max_seqlen_k, float scale, bool autotune) -> Tensor",
+    " SymInt? max_seqlen_k, float scale, bool autotune, bool batch_invariant=False) -> Tensor",
 )
 torch.library.define(
     "attn_gym::paged_mla_decode_with_lse",
     "(Tensor q_latent, Tensor q_rope, Tensor latent_cache, Tensor rope_cache,"
     " Tensor block_table, Tensor cu_seqlens_q, Tensor seqused_k, SymInt max_seqlen_q,"
-    " SymInt? max_seqlen_k, float scale, bool autotune) -> (Tensor, Tensor)",
+    " SymInt? max_seqlen_k, float scale, bool autotune, bool batch_invariant=False) -> (Tensor, Tensor)",
 )
 
 
@@ -40,6 +40,7 @@ def _decode_cuda(
     max_seqlen_k: int | None,
     scale: float,
     autotune: bool,
+    batch_invariant: bool = False,
     *,
     return_lse: bool,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -49,9 +50,15 @@ def _decode_cuda(
     if runs_sm100_kernels(capability):
         # Autotuning allocates and captures graphs on the current device.
         with torch.cuda.device(q_latent.device):
-            return cute.paged_mla_decode(*args, **options, max_seqlen_k=max_seqlen_k, autotune=autotune)
+            return cute.paged_mla_decode(
+                *args, **options, max_seqlen_k=max_seqlen_k, autotune=autotune, batch_invariant=batch_invariant
+            )
     if capability in fa3.SUPPORTED_CAPABILITIES:
-        # FlashAttention-3 takes no kernel config or key-length hint.
+        # Even with one split, FA3 can switch causal and paged-TMA paths with max_seqlen_q.
+        if batch_invariant:
+            raise ValueError(
+                "paged_mla_decode with batch_invariant=True requires FlashAttention-4, not FlashAttention-3."
+            )
         return fa3.paged_mla_decode(*args, **options)
     raise ValueError(
         "The fused paged_mla_decode requires SM90 (FlashAttention-3) or "
@@ -84,9 +91,10 @@ def _decode_fake(
     max_seqlen_k: int | None,
     scale: float,
     autotune: bool,
+    batch_invariant: bool = False,
 ) -> torch.Tensor:
     del q_rope, latent_cache, rope_cache, block_table, cu_seqlens_q, seqused_k
-    del max_seqlen_q, max_seqlen_k, scale, autotune
+    del max_seqlen_q, max_seqlen_k, scale, autotune, batch_invariant
     # Both backends return contiguous outputs regardless of query strides.
     return q_latent.new_empty(q_latent.shape)
 
@@ -104,7 +112,8 @@ def _decode_with_lse_fake(
     max_seqlen_k: int | None,
     scale: float,
     autotune: bool,
+    batch_invariant: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     del q_rope, latent_cache, rope_cache, block_table, cu_seqlens_q, seqused_k
-    del max_seqlen_q, max_seqlen_k, scale, autotune
+    del max_seqlen_q, max_seqlen_k, scale, autotune, batch_invariant
     return q_latent.new_empty(q_latent.shape), q_latent.new_empty(q_latent.shape[:2], dtype=torch.float32)

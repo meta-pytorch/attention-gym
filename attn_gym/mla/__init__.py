@@ -2,6 +2,13 @@
 
 from attn_gym.types import Impl, TuningOptions
 
-from .api import AuxRequest, PagedMLADecodeAux, paged_mla_decode
+from .api import AuxRequest, PagedMLADecodeAux, PagedMLADecodeKernelOptions, paged_mla_decode
 
-__all__ = ["AuxRequest", "Impl", "PagedMLADecodeAux", "TuningOptions", "paged_mla_decode"]
+__all__ = [
+    "AuxRequest",
+    "Impl",
+    "PagedMLADecodeAux",
+    "PagedMLADecodeKernelOptions",
+    "TuningOptions",
+    "paged_mla_decode",
+]

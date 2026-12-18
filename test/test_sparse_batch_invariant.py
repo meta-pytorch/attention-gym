@@ -306,7 +306,8 @@ def test_gather_matches_paged_bits(tail, grouped):
 
 
 @blackwell
-def test_gather_backward_and_fullgraph(no_benchmarking):
+@pytest.mark.parametrize("batch_invariant", [False, True])
+def test_gather_backward_and_fullgraph(batch_invariant, no_benchmarking):
     inputs = make_gather_attn_test_inputs(
         batch=1,
         heads=6,
@@ -321,15 +322,17 @@ def test_gather_backward_and_fullgraph(no_benchmarking):
     )
     inputs.pop("attention_sink", None)
     leaves = [x.requires_grad_() for x in inputs.values() if x is not None and x.is_floating_point()]
-    # Backward tuning follows autotune as usual; pin it so no_benchmarking can hold.
-    actual = torch.compile(gather_attn, fullgraph=True)(
-        **inputs, sliding_window_size=3, kernel_options={**OPTIONS, "autotune": False}
-    )
-    expected = gather_attn(**inputs, sliding_window_size=3, impl="reference")
-    grad = torch.randn_like(actual)
-    actual_grads = torch.autograd.grad(actual, leaves, grad)
-    expected_grads = torch.autograd.grad(expected, leaves, grad)
+    options = {"batch_invariant": batch_invariant, "autotune": False}
+    actual = torch.compile(gather_attn, fullgraph=True)(**inputs, sliding_window_size=3, kernel_options=options)
+    expected = gather_attn(**inputs, sliding_window_size=3, impl="reference", kernel_options=options)
     torch.testing.assert_close(actual, expected, rtol=0.03, atol=0.01)
+    grad = torch.randn_like(actual)
+    expected_grads = torch.autograd.grad(expected, leaves, grad)
+    if batch_invariant:
+        with pytest.raises(RuntimeError, match="gather_attn backward.*batch_invariant"):
+            torch.autograd.grad(actual, leaves, grad)
+        return
+    actual_grads = torch.autograd.grad(actual, leaves, grad)
     for a, e in zip(actual_grads, expected_grads):
         torch.testing.assert_close(a, e, rtol=0.06, atol=0.06)
         assert (a.float() - e.float()).norm() / e.float().norm().clamp_min(1e-6) < 0.03
@@ -367,13 +370,11 @@ def test_gather_operator_contract(permuted, no_benchmarking):
         True,
         32**-0.5,
     )
-    options = {**OPTIONS, "autotune": True}
-    torch.library.opcheck(_gather_attn_fwd_op, (*args, True, "triton"), options)
-    out, lse, state = _gather_attn_fwd_op(*args, True, "triton", **options)
+    torch.library.opcheck(_gather_attn_fwd_op, (*args, False, "triton"), {**OPTIONS, "autotune": True})
+    out, lse, state = _gather_attn_fwd_op(*args, True, "triton", autotune=False)
     torch.library.opcheck(
         _gather_attn_bwd_op,
         (*args[:4], state, *args[4:7], out, lse, torch.randn_like(out), *args[7:], "triton"),
-        # The fixed forward above never tunes; backward tunes unless pinned.
         {"autotune": False},
     )
 

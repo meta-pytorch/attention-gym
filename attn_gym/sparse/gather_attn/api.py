@@ -51,8 +51,8 @@ class GatherAttnKernelOptions(TuningOptions, total=False):
     batch_invariant: bool
     """Use fixed Triton forward arithmetic, independent of batching and packing.
     Defaults to False. Preserves output/LSE bits for the same ordered keys, sink and scale
-    on one GPU model/software stack. The fixed forward never tunes; backward tuning still
-    follows ``autotune`` and its bits are not covered. Explicit CuTe requests are rejected."""
+    on one GPU model/software stack. The fixed forward never tunes. Fused backward raises
+    because packing can change its reduction order. Explicit CuTe requests are rejected."""
 
 
 KERNEL_OPTION_SPEC: KernelOptionSpec = {

@@ -43,7 +43,7 @@ class _GatherAttnFunction(torch.autograd.Function):
             sliding_window_size,
             share_kv,
             scale,
-            True,
+            not batch_invariant,  # Only supported backwards need a reverse query map.
             backend,
             bwd_recompute_p,
             query_rope,
@@ -73,6 +73,7 @@ class _GatherAttnFunction(torch.autograd.Function):
         )
         ctx.options = (sliding_window_size, share_kv, scale, backend, bwd_recompute_p)
         ctx.autotune = autotune
+        ctx.batch_invariant = batch_invariant
         ctx.mark_non_differentiable(lse)
         return output, lse
 
@@ -115,6 +116,7 @@ class _GatherAttnFunction(torch.autograd.Function):
             sparse_v,
             local_v,
             autotune=ctx.autotune,
+            batch_invariant=ctx.batch_invariant,
         )
         return (
             *(dq, ds, dl, None, dsink, None, None, None, None, None, None, None),

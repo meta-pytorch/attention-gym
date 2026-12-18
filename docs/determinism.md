@@ -135,6 +135,38 @@ The pinned configuration follows the input shapes and GPU model. For otherwise d
 kernels, bits repeat across processes and cache states on one GPU model and software stack,
 not across GPU architectures.
 
+## Batch invariance across operations
+
+**Repeatability** compares two runs of the same batch. **Batch invariance** compares one
+request alone and with different neighbors, including a different position or batch size.
+Pass `kernel_options={"batch_invariant": True}` to each optimized operation in the path.
+Keep the request's input bits, initial state, math options, backend, GPU model and software
+fixed. Neither deterministic algorithms nor `autotune=False` alone enforces this contract.
+
+| Operation | What can change by default | What the option protects |
+| --- | --- | --- |
+| [Chunk KDA/GDN](linear.md#batch-invariance), including paged and staged calls | Triton tuning and dense vs. packed lowering; warpdrive piece plans; summary splits | Output, state, per-sequence gradients and summaries. No approximate split schedules. |
+| Recurrent KDA/GDN | The scan tile and reduction order | Output and state. Use FP32 state to match a single scan across calls. |
+| Fused KDA/GDN decode | Normalization, update and readout reductions | Output and updated slots, including GDN speculative checkpoints. |
+| `l2norm` | Backward reduction tile | Forward already uses a fixed order; the option also pins the input gradient. |
+| `gate_transform` and `bound_gate` | No batch-dependent forward reduction | Already pointwise, including the input gradient. Shared parameter gradients sum across the batch. |
+| [Short convolution](linear.md#stateful-short-convolution), including paged and decode | Boundary handling and history copies can change signed zeros | CuTeDSL output, history and per-request input/history gradients with built-in activations, not the shared weight gradient. |
+| `paged_mla_decode` | FlashAttention kernel and split-KV count | Output and LSE on FlashAttention-4, overriding tuning. Keep unused cache rows finite. FlashAttention-3 rejects the option. |
+| [Lightning indexers](sparse.md#batch-invariance), dense and paged | Scoring and Top-K tie breaking | Identical selected IDs for FP16/BF16. Native MXFP8 has no invariant mode. |
+| [Gather and paged sparse attention](sparse.md#batch-invariance) | Attention tiling and key grouping | Output and LSE for the same ordered keys. Fused gather backward raises. |
+
+The option does not make different algorithms agree. In particular, **invariant recurrent
+KDA is not chunked KDA**. For training-equivalent serving, keep BF16 Q/K/V, an FP32 pool and a
+[replay buffer](linear.md#replay-backed-kda-decode) across prefill and decode. GDN has no chunk
+replay buffer: for arbitrary call boundaries use the invariant recurrent scan throughout.
+
+Reference implementations validate but ignore kernel options. External handlers define their
+own contracts. Mask and score functions do not select the surrounding PyTorch FlexAttention
+kernel; they can also depend explicitly on a batch index. `copy_replay_tails`, `active_token_mask`,
+`mask_inactive_tokens`, `mask_inactive_token_gradients` and distributed copies only move or
+select values, so they need no flag. The guarantee applies only to
+active rows with valid, nonconflicting state routes, not to padding or shared-parameter sums.
+
 ## KDA determinism
 
 The Triton fused KDA kernels contain no atomics and are bitwise deterministic for a fixed
@@ -216,7 +248,7 @@ for the selection rule. Set `kernel_options={"backend": "fused"}` to use Triton 
 `kernel_options={"batch_invariant": True}`. This fixes the forward arithmetic across packing and
 between whole-document/paged index selection or gather/paged attention for identical logical
 inputs on one GPU model and software stack. Deterministic mode or disabling autotuning alone does
-not guarantee this. Gather backward is supported, without a bitwise-gradient guarantee. See
+not guarantee this. Fused `gather_attn` backward raises with this option. See
 [Sparse attention](sparse.md#batch-invariance) for the input contract.
 
 ## References

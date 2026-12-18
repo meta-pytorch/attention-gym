@@ -9,8 +9,9 @@ and deterministic Top-K, with lower IDs winning equal scores and valid IDs ascen
 chooses only the selector. This opt-in is independent of global deterministic mode. It requires
 identical queries, weights and transformed candidate keys; it does not change upstream projections.
 
-Scoring supports FP16/BF16 on SM80+, H <= 128, D <= 256 and candidate capacity <= 2**22,
-not native MXFP8. For nonzero `topk`, each unpacked document's uncompressed length must fit in
+Scoring supports FP16/BF16 on SM80+, H <= 128, D <= 256 and candidate capacity <= 2**22.
+Both fused indexers reject native MXFP8 in this mode, regardless of the selector backend.
+For nonzero `topk`, each unpacked document's uncompressed length must fit in
 int32; the batch total can exceed that limit. For packed `lightning_indexer`, capacity is the
 entire `k.shape[1]`, including padding, not the longest document. The CuTe score workspace
 uses that full row width: at 131,072 query rows and 32,768 packed candidates, a slab holds one
@@ -47,8 +48,10 @@ Gather uses Triton and rejects an explicit CuTe request in this mode. It support
 head dimensions up to 512, and nonempty key-only RoPE up to 128 on the existing BF16 shared-KV
 schedule. Separate values or `1 < kv_heads < heads` still require SM100-family hardware, BF16,
 head dimensions divisible by 16 and at most 256, unit inner KV strides, and a window of at most
-2048. The gather backward follows `autotune` as usual; **only forward is bitwise invariant**.
-Paged attention and indexer selection remain nondifferentiable.
+2048. **Fused `gather_attn` backward raises in this mode.** Repacking can change the order
+of gradient accumulation even with deterministic algorithms enabled. Forward still accepts
+inputs with `requires_grad=True`. To train, omit `batch_invariant` or set it to `False` on
+the forward call. Paged attention and indexer selection remain nondifferentiable.
 
 The FP16 invariant path keeps small attention weights through the value product instead of
 rounding the weights to FP16 first.

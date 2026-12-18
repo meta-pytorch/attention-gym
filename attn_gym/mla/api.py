@@ -9,7 +9,9 @@ from torch import Tensor
 from attn_gym._backends.autotune import should_autotune
 from attn_gym._cu_seqlens import validate_paged_metadata
 from attn_gym.types import (
+    BATCH_INVARIANT_OPTION_SPEC,
     AuxRequest,
+    BatchInvariantOptions,
     Impl,
     KernelOptionSpec,
     TuningOptions,
@@ -20,8 +22,12 @@ from attn_gym.types import (
 from . import ops  # noqa: F401  # registers the attn_gym::paged_mla_decode ops
 from .impl import reference
 
-# Unlike other tuned operations, tuning is off unless requested.
-KERNEL_OPTION_SPEC: KernelOptionSpec = {"autotune": (bool, False)}
+
+class PagedMLADecodeKernelOptions(TuningOptions, BatchInvariantOptions, total=False):
+    """Paged MLA decode defaults to no tuning. Batch invariance overrides tuning on FA4."""
+
+
+KERNEL_OPTION_SPEC: KernelOptionSpec = {**BATCH_INVARIANT_OPTION_SPEC, "autotune": (bool, False)}
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,7 +118,7 @@ def paged_mla_decode(
     max_seqlen_k: int | None = None,
     scale: float,
     impl: Impl | str = Impl.FUSED,
-    kernel_options: TuningOptions | None = None,
+    kernel_options: PagedMLADecodeKernelOptions | None = None,
     return_aux: None = ...,
 ) -> Tensor: ...
 
@@ -131,7 +137,7 @@ def paged_mla_decode(
     max_seqlen_k: int | None = None,
     scale: float,
     impl: Impl | str = Impl.FUSED,
-    kernel_options: TuningOptions | None = None,
+    kernel_options: PagedMLADecodeKernelOptions | None = None,
     return_aux: AuxRequest,
 ) -> tuple[Tensor, PagedMLADecodeAux]: ...
 
@@ -149,7 +155,7 @@ def paged_mla_decode(
     max_seqlen_k: int | None = None,
     scale: float,
     impl: Impl | str = Impl.FUSED,
-    kernel_options: TuningOptions | None = None,
+    kernel_options: PagedMLADecodeKernelOptions | None = None,
     return_aux: AuxRequest | None = None,
 ) -> Tensor | tuple[Tensor, PagedMLADecodeAux]:
     """Attend packed queries to a paged, compressed MLA cache without expanding it.
@@ -193,10 +199,18 @@ def paged_mla_decode(
         impl: ``Impl.FUSED`` (default) runs FlashAttention's absorbed MLA kernel:
             FlashAttention-4 on SM100-family GPUs, FlashAttention-3 on SM90. Both support
             ``torch.compile``. ``Impl.REFERENCE`` runs eager PyTorch on CPU or CUDA.
-        kernel_options: Kernel options, see :class:`attn_gym.types.TuningOptions`.
-            ``"autotune"`` defaults to ``False`` for this operation. If True, benchmark
-            FlashAttention-4's MLA kernels and split counts on the first call of each workload
-            bucket and launch the fastest; winners are cached in memory and on disk. Buckets
+        kernel_options: Both options default to ``False``. On FlashAttention-4,
+            ``"batch_invariant": True`` pins the kernel and disables split-KV and tuning,
+            even with ``"autotune": True``. With fixed inputs, page size, GPU model and
+            software, a request's output and LSE bits are independent of batch size,
+            position, neighbors and length bounds. Keep unused rows in the last cache
+            page finite: a full-page load can multiply masked values by zero.
+            FlashAttention-3 does not support this mode. The reference validates and
+            ignores both options.
+
+            Otherwise, ``"autotune": True`` benchmarks FlashAttention-4's MLA kernels and
+            split counts on the first call of each workload bucket and launches the fastest;
+            winners are cached in memory and on disk. Buckets
             are the head count, block size, and power-of-two buckets of ``max_seqlen_q``, the
             sequence count, and ``max_seqlen_k``. Run each bucket once before CUDA graph
             capture; an untuned bucket raises ``RuntimeError`` there. Tuning has no effect on
@@ -209,7 +223,7 @@ def paged_mla_decode(
         the output and ``PagedMLADecodeAux``. Rows past ``cu_seqlens_q[-1]`` are undefined.
     """
     selected_impl = resolve_impl(impl)
-    autotune = validate_kernel_options(kernel_options, KERNEL_OPTION_SPEC, op_name="paged_mla_decode")["autotune"]
+    options = validate_kernel_options(kernel_options, KERNEL_OPTION_SPEC, op_name="paged_mla_decode")
     _validate_inputs(
         q_latent,
         q_rope,
@@ -251,7 +265,8 @@ def paged_mla_decode(
                 max_seqlen_q,
                 max_seqlen_k,
                 scale,
-                should_autotune(autotune),
+                should_autotune(options["autotune"]),
+                options["batch_invariant"],
             )
             if return_lse:
                 out, lse = torch.ops.attn_gym.paged_mla_decode_with_lse.default(*args)

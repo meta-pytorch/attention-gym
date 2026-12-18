@@ -32,7 +32,7 @@ torch.library.define(
     "Tensor grad_output, int sliding_window_size, bool share_kv, float scale, "
     "str backend, bool bwd_recompute_p=True, Tensor? query_rope=None, "
     "Tensor? sparse_rope=None, Tensor? local_rope=None, Tensor? sparse_v=None, "
-    "Tensor? local_v=None, *, bool autotune) "
+    "Tensor? local_v=None, *, bool autotune, bool batch_invariant=False) "
     "-> (Tensor, Tensor, Tensor?, Tensor?, Tensor?, Tensor?, Tensor?, Tensor?, Tensor?)",
 )
 
@@ -143,7 +143,6 @@ def _gather_attn_fwd_cuda(
             )
             sparse_kv, local_kv, sparse_v, local_v, sparse_rope, local_rope = pools
             if batch_invariant:
-                # The fixed forward never tunes, like l2norm; backward still follows autotune.
                 from ..._batch_invariant import gather_forward as launch_forward
             else:
                 launch_forward = partial(_launch_forward, autotune=should_autotune(autotune))
@@ -202,7 +201,14 @@ def _gather_attn_bwd_cuda(
     local_v: Tensor | None = None,
     *,
     autotune: bool,
+    batch_invariant: bool = False,
 ) -> tuple[Tensor | None, ...]:
+    # AOTAutograd traces backward during forward; reject only when backward executes.
+    if batch_invariant:
+        raise RuntimeError(
+            "Fused gather_attn backward does not support batch_invariant=True. "
+            "Disable batch_invariant in the forward call to compute gradients."
+        )
     with torch.cuda.device(query.device):
         if sliding_window_size == 0 and kv_indices.shape[-1] == 0:
             return tuple(
@@ -427,6 +433,7 @@ def _gather_attn_bwd_fake(
     local_v: Tensor | None = None,
     *,
     autotune: bool,
+    batch_invariant: bool = False,
 ) -> tuple[Tensor | None, ...]:
     return (
         query.new_empty(query.shape),

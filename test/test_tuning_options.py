@@ -48,7 +48,7 @@ OPTION_SPECS = {
         indexer_api.KERNEL_OPTION_SPEC,
         indexer_api.IndexerKernelOptions,
     ),
-    "paged_mla_decode": lambda: (mla_api.KERNEL_OPTION_SPEC, TuningOptions),
+    "paged_mla_decode": lambda: (mla_api.KERNEL_OPTION_SPEC, mla.PagedMLADecodeKernelOptions),
     "causal_conv1d": lambda: short_conv_specs(decode=False),
     "causal_conv1d_decode": lambda: short_conv_specs(decode=True),
 }
@@ -185,7 +185,11 @@ def test_gate_validates_and_ignores_reference_options():
 
 def test_paged_mla_decode_validates_its_kernel_options():
     tensors = [torch.empty(0)] * 7
-    for kernel_options, error in (({"autotune": 1}, TypeError), ({"tune": True}, ValueError)):
+    for kernel_options, error in (
+        ({"autotune": 1}, TypeError),
+        ({"batch_invariant": 1}, TypeError),
+        ({"tune": True}, ValueError),
+    ):
         with pytest.raises(error, match="kernel_options|kernel options"):
             paged_mla_decode(
                 *tensors,
