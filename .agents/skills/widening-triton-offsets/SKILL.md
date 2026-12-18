@@ -41,6 +41,13 @@ element offsets to widen.
    `strides = offset_strides((H * K * V, K * V), USE_INT64_OFFSETS)`, then
    `ptr_offset((chunk, head), strides)`. A product with a typed stride has the address width
    whatever the index's type, so compile-time strides need this as much as runtime ones.
+   Group each strided operand's axes in one stride tuple. Prefer a tuple argument when its
+   members can specialize. Triton 3.9 does not apply `do_not_specialize` to tuple members: when
+   compile reuse needs a layout-dependent stride at runtime, pass it as a separate scalar at the
+   launch boundary and group it inside the kernel
+   ([kernel specialization](../../../docs/developers/kernel-specialization.md)). A TMA descriptor
+   already carries its strides, and a contiguous workspace allocated by the launcher needs no
+   caller-supplied strides.
 4. **Widen an index before any other multiply.** Program ids, loop counters, and values loaded
    from routing tensors (`cu_seqlens`, chunk offsets, selections) are int32. In the int64
    specialization, convert them with `.to(tl.int64)` before they are multiplied by a block size,

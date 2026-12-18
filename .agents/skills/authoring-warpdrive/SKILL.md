@@ -60,6 +60,10 @@ Follow the guide's lifecycle, prologue and launch sections. In particular:
 
 - Return current endpoints, cursors and turnstile seats; helpers return and callers reassign
   state. Do not restore a saved pre-loop snapshot.
+- Reuse the plain CuTeDSL building blocks in
+  [`primitives/`](../../../attn_gym/warpdrive/primitives/) (TMA tile copies, ragged TMA) rather
+  than hand-rolling them, and `attn_gym/warpdrive/compat.py` for APIs that differ between
+  CuTeDSL versions.
 - Take role-local thread/warp indices from `me: Local`, not raw `thread_idx()`/`warp_idx()`,
   so `roles=` overrides keep them right; TMEM rows use `me.tmem_row`.
 - Keep the declared participants in each handoff; predicate data accesses, not lane-dependent
@@ -68,7 +72,8 @@ Follow the guide's lifecycle, prologue and launch sections. In particular:
   of storage identity, layout validity or safe aliasing.
 - Use the current example's compile helper and fake runtime ABI (the
   [compile cache](../../../docs/warpdrive/cache.md) explains keys). Put static choices in the
-  constructor so they reach the cache key, validate runtime alignment/compactness before relying on them, and keep scheduler
+  constructor so they reach the cache key; assigning a public attribute afterwards raises.
+  Validate runtime alignment/compactness before relying on them, and keep scheduler
   workspaces disjoint across concurrent launches.
 - Launch with `compile_fn(Kernel.get_or_build(...))` on every call
   ([hot path](../../../docs/warpdrive/cache.md#launch-from-a-hot-path)); do not hand-build keys,
@@ -90,7 +95,7 @@ Follow the guide's lifecycle, prologue and launch sections. In particular:
 
 ## Validate and hand back
 
-Use the repository's [testing tiers](../../../AGENTS.md#warpdrive-testing-tiers) and its GPU
+Use the repository's [testing tiers](../../../docs/warpdrive/testing.md) and its GPU
 reservation rules. Verify imports point at this checkout before running tests. Keep launches
 bounded by a process timeout; a timeout is a failure requiring diagnosis, not a performance
 measurement or permission to extend the run.

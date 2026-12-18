@@ -40,7 +40,7 @@ title may name a different main change); read them with `git log --grep '(#NNN)'
   `test/linear/test_gdn_symbolic_schema.py`): Dynamo reuse across lengths, plus kernel-level
   compile and tuning counts across the specialization classes (`1`, multiples of 16, other values,
   bucket edges) with the `triton_compiles` fixture and the tuner winner cache (#653-#672).
-- R kernels that follow `AGENTS.md` "Kernel Specialization for Dynamic Shapes": token, sequence,
+- R kernels that follow `docs/developers/kernel-specialization.md`: token, sequence,
   and capacity counts at runtime (`do_not_specialize` in Triton), tuning keys bucketed by what moves
   the winner, and size-derived constexprs clamped (#672).
 
@@ -50,7 +50,7 @@ title may name a different main change); read them with `git log --grep '(#NNN)'
   GDN and KDA use `<v>/fwd/triton/`, `<v>/bwd/triton/`, and `<v>/impl/`; a smaller variant may keep
   one `<v>/triton/` package.
 - R Triton address arithmetic correct past `2**31` elements (`widening-triton-offsets`; #1068).
-- O CuTeDSL kernels compiled through module-level `@jit_cache` functions (`AGENTS.md`; #585).
+- O CuTeDSL kernels compiled through module-level `@jit_cache` functions (`docs/warpdrive/cache.md`; #585).
 - O a warpdrive backend in `<v>/impl/warpdrive.py` and `warpdrive_ops.py`, with kernels on the
   shared `_delta_rule/warpdrive` layer (GDN #841, #843; KDA #842, #843; cuDNN replaced #844),
   selected by `backend="auto"` on SM100-family GPUs (#907, #912), and serving paged prefix

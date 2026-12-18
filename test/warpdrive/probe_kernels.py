@@ -1,7 +1,7 @@
 """Host-only kernel factory for declaration tests: nothing built here is compiled.
 
-Traced code shared between test modules would escape the ``jit_cache`` source key (see "Adding
-CuTeDSL Kernels" in AGENTS.md), so keep compiled toys in their own test module.
+Traced code shared between test modules would escape the ``jit_cache`` source key (see "Make
+source dependencies visible" in docs/warpdrive/cache.md), so keep compiled toys in their own test module.
 """
 
 from attn_gym.warpdrive import WarpSpecialized

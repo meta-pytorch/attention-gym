@@ -1,7 +1,74 @@
-# Tuned kernels: design notes
+# Tuned kernels
 
-Authoring rules live in `AGENTS.md` ("Public Operation Options" and "Tuned Kernels and
-Reproducibility"); the user contract is in [Determinism](../determinism.md#autotuned-kernels).
+Follow the authoring rules below before adding or changing a tuned kernel. The rest of the page
+records the design and its measurements. The user contract is in
+[Determinism](../determinism.md#autotuned-kernels).
+
+## Authoring rules
+
+### Numerics
+
+- Prefer numerics-preserving designs when measurements show the cost is small. Keep each
+  output's arithmetic fixed across configurations and call boundaries (reduction order,
+  precision and rounding), and tune only how independent outputs are partitioned.
+- A fixed tile width alone is not enough. `num_warps` can change a `tl.sum` tree
+  (`fixed_tree_sum` in `attn_gym/_backends/triton/utils.py` avoids it), and layout can change
+  FMA fusion.
+- Verify bit identity separately for any claimed split-call or cross-backend guarantee. Record
+  the tradeoff when keeping a configuration-dependent order.
+
+### The `autotune` default
+
+- Default an operation's `autotune` option to `True` only if every eligible candidate produces
+  identical output (including auxiliary outputs such as LSE), state and gradient bits, for the
+  same inputs and math options on the same hardware and software stack. Otherwise default it to
+  `False`.
+- When the default is `True`, test candidate bit identity. Give the reason for the default in
+  the option's docstring.
+- Existing operations keep their defaults until revisited: `True` for the chunk and recurrent
+  linear operations, `l2norm` (backward only) and `gather_attn`; `False` for
+  `paged_mla_decode`. Some existing candidates change bits ([#777](#the-problem)).
+- Pin every tuned kernel in forward and backward under `kernel_options={"autotune": False}` or
+  `torch.use_deterministic_algorithms(True)`.
+
+### Tuners
+
+- Use `TritonTuner` (`attn_gym/_backends/triton/tune.py`), never `triton.autotune`. List the
+  heuristic default first: pinning selects the first candidate left by `prune` that the device
+  can run. The tuning `key` must determine what `prune` keeps.
+- Use `run_tunable` (`attn_gym/_backends/tune.py`) for CuTeDSL. Pinning selects
+  `default_config`.
+- Launch `tuner[grid](..., autotune=autotune)`. The keyword is required. `False` launches the
+  pinned candidate, which may not benchmark or read the winner cache.
+- A heuristic that depends on the shape belongs in `prune`, which lists its choice first (the
+  recurrent scan).
+- Never tune state-mutating recurrences: benchmarking is unsafe. Keep them pinned regardless of
+  the option and say so in their docstrings.
+
+### Resolving the request
+
+- Keep deterministic-mode policy out of tuners. Resolve the `kernel_options["autotune"]`
+  request with `should_autotune` (`attn_gym/_backends/autotune.py`).
+- Pass the resolved bool through every launch and custom-op schema as a required argument. A
+  default would hide a launch that was never wired.
+- Resolve the stored request again in autograd backward and in staged handles' `run`: eager code
+  can change the mode between phases. An autograd Function may store the bool its forward
+  resolved instead of the raw request; deterministic mode at backward still pins.
+- `gather_attn` resolves inside its CUDA ops.
+
+### Checks
+
+- When migrating tuners or changing candidates, key or prune, verify bit-identical pinned
+  results against the base commit. Provide a warm before/after tuned-latency table and record
+  each side's winners.
+- Use `no_benchmarking` (`test/conftest.py`) to test forward and backward under both ways to
+  pin: `{"autotune": False}`, and deterministic mode with `{"autotune": True}`. With a
+  default-off option, default options would not exercise `should_autotune`. Check the
+  operation's default separately.
+- Compare bits where schedules match. `test/test_gather_attn_autotune.py` compares forward
+  outputs and LSE because deterministic mode changes its backward schedules.
+- Check winner reuse across shapes by counting `tune` calls under `isolated_winners`.
+- Bucket tuning keys as [kernel specialization](kernel-specialization.md) describes.
 
 ## The problem
 
@@ -25,17 +92,13 @@ would sacrifice most tuning.
 
 ## Decisions
 
-- **Policy belongs to operations, not tuners.** `should_autotune(requested)` disables tuning in
-  deterministic mode; operations pass the resolved bool to `TritonTuner` and `run_tunable`.
-  Reading `torch.are_deterministic_algorithms_enabled()` in tuners would hide public behavior
-  in infrastructure and would not have covered `triton.autotune` kernels. Autograd backward
-  and staged handles' `run` resolve the stored request again: eager code can change the mode
-  after forward or `prepare`.
-- **Pin the first usable Triton candidate.** A `tuner[grid](..., autotune=False)` launch follows
-  `prune` and skips candidates the device cannot run, as tuning already did: some do not fit
-  devices with 99 KiB shared memory. The choice is cached per device and tuning key, so the key
-  must determine pruning; `_FWD_SHARED` gained the device key tile for this reason. CuTeDSL pins
-  `default_config`.
+- **Policy belongs to operations, not tuners** ([rules](#resolving-the-request)). Reading
+  `torch.are_deterministic_algorithms_enabled()` in tuners would hide public behavior in
+  infrastructure and would not have covered `triton.autotune` kernels.
+- **Pin the first usable Triton candidate** ([rules](#tuners)). Pinning skips candidates the
+  device cannot run, as tuning already did: some do not fit devices with 99 KiB shared memory.
+  The choice is cached per device and tuning key, which is why `_FWD_SHARED` gained the device
+  key tile.
 - **Express a shape heuristic as candidate order.** The recurrent scan's `prune` lists the
   configuration its shape heuristic picks first, so untuned and paged launches go through the
   tuner like every other pinned launch, bit-identical to the separate launch they replaced.
@@ -56,15 +119,10 @@ would sacrifice most tuning.
   processes. The process-wide compile target does not follow device switches. The lookup,
   cached per device index, took 0.3 µs per call in a tight loop and 0.8 µs between GPU
   operations on GB200; over half the tight-loop cost was `torch.cuda.current_device()`.
-- **Default `autotune` by numerics, per operation.** Issue #777 came from tuning that picks
-  between floating-point orders. An operation whose candidates all produce identical output,
-  auxiliary-output (such as LSE), state and gradient bits can tune by default: the winner changes
-  only speed. Otherwise it defaults to pinned. Candidates that only repartition independent
-  outputs are the usual way to get there, but that is not proof by itself: `num_warps` can change
-  a `tl.sum` tree and layout can change FMA fusion (`fixed_tree_sum`), so test bit identity.
-  Prefer fixing the reduction order and tuning only independent work when measurements show
-  little performance cost; record the tradeoff when keeping a configuration-dependent order.
-  Operations that predate this rule keep their defaults until they are revisited.
+- **Default `autotune` by numerics, per operation** ([rules](#the-autotune-default)). Issue #777
+  came from tuning that picks between floating-point orders; when every candidate produces
+  identical bits, the winner changes only speed. Repartitioning independent outputs is the usual
+  way to get there, but only a bit-identity test proves it ([numerics](#numerics)).
 - **Make `autotune` a kernel option.** Unifying linear operations' keyword argument with
   `gather_attn`'s typed `kernel_options` key deliberately broke the keyword. `fastmath` remains
   a keyword because it changes the result, not just the kernel.
@@ -132,9 +190,3 @@ Winner-cache misses became cheaper because `run_tunable` times fewer launches th
 | Recurrent scan | 1.8 s | 0.47 s |
 
 Measurement scripts were scratch files, not checked in.
-
-## Checks to repeat when touching a tuned kernel
-
-Follow `AGENTS.md` for base-commit pinned-bit comparisons, `no_benchmarking`
-(`test/conftest.py`), and warm before/after tuned latency; record each side's winners.
-Check winner reuse across shapes by counting `tune` calls under `isolated_winners`.

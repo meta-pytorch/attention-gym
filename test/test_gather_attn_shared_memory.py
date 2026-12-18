@@ -7,7 +7,14 @@ small-budget tiles on the local GPU against the eager reference.
 
 On Blackwell, FP32 D=256 selected a forward tile that fit shared memory but not tensor memory
 (``Required: 576, Hardware limit: 512``). The SM100 compile-only test checks both budgets for
-every launch; the Blackwell reference test runs every production tuning candidate.
+every launch.
+
+Tests pin each tuner to its first (heuristic default) candidate after pruning, so compile-only
+checks build one config per launch instead of every candidate. They require that candidate to fit,
+which is stricter than production: a pinned launch falls back to the next candidate that fits.
+The local-GPU FP32 and Blackwell reference tests keep ``full_autotune`` with empty winner caches:
+they attempt every eligible tuning candidate on real hardware, and only the winner is checked
+against the reference.
 """
 
 import pytest
@@ -21,6 +28,8 @@ from attn_gym.testing.triton_budget import (
     compile_only_for_target,
     emulate_device_dispatch,
 )
+
+pytestmark = pytest.mark.usefixtures("gather_attn_single_config")
 
 SM86_CAPABILITY = (8, 6)
 SM86_MAX_SHARED_MEMORY = 101376
@@ -254,11 +263,15 @@ def test_fp32_window_launches_fit_shared_memory(capability, max_shared_memory, h
     assert not too_large
 
 
+@pytest.mark.full_autotune
+@pytest.mark.usefixtures("isolated_winners")
 @pytest.mark.parametrize("head_dim", [128, 256])
 def test_fp32_window_training_matches_reference(head_dim):
-    """FP32 local-window outputs and gradients match the FP64 reference on the local GPU.
+    """FP32 local-window outputs and gradients match the FP64 reference on the local GPU. Tuning
+    attempts every eligible candidate; only the winner is compared.
 
-    D=128 previously raised OutOfResources on A10G; D=256 did so on H100.
+    D=128 previously raised OutOfResources on A10G; D=256 did so on H100. On Blackwell these
+    are also the FP32 D=128 and D=256 cases of ``test_blackwell_tiles_match_reference``.
     """
     if not torch.cuda.is_available():
         pytest.skip("CUDA required for Triton")
@@ -309,10 +322,23 @@ def test_sm100_launches_fit_shared_and_tensor_memory(dtype, head_dim):
     assert not too_large
 
 
-@pytest.mark.parametrize("head_dim", [64, 128, 256, 512])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32], ids=["bf16", "fp32"])
+@pytest.mark.full_autotune
+@pytest.mark.usefixtures("isolated_winners")
+# test_fp32_window_training_matches_reference runs FP32 D=128 and D=256 on Blackwell too.
+@pytest.mark.parametrize(
+    "dtype,head_dim",
+    [
+        pytest.param(torch.bfloat16, 64, id="bf16-64"),
+        pytest.param(torch.bfloat16, 128, id="bf16-128"),
+        pytest.param(torch.bfloat16, 256, id="bf16-256"),
+        pytest.param(torch.bfloat16, 512, id="bf16-512"),
+        pytest.param(torch.float32, 64, id="fp32-64"),
+        pytest.param(torch.float32, 512, id="fp32-512"),
+    ],
+)
 def test_blackwell_tiles_match_reference(dtype, head_dim):
-    """Tiles and tuned configs selected on Blackwell compute the reference forward and grads."""
+    """Tiles and tuned configs selected on Blackwell compute the reference forward and grads.
+    Tuning attempts every eligible candidate; only the winner is compared."""
     if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] not in (10, 11):
         pytest.skip("Blackwell (SM10x/SM11x) GPU required")
     inputs = make_inputs(4, head_dim, topk=8, dtype=dtype, seq_len=128)

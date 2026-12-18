@@ -198,9 +198,8 @@ Use `op.describe()` before and after compilation, and read each result against t
 including appropriate sanitizer checks. Investigate a timeout as a failure; do not extend
 the run until it passes.
 
-Run the [repository testing tiers](https://github.com/meta-pytorch/attention-gym/blob/main/AGENTS.md#warpdrive-testing-tiers) before
-tuning stages, warps, registers, layouts or schedules. Hold workload and numerical checks
-fixed across measurements. More stages or fewer instructions alone do not establish speed.
+Run the [testing tiers](testing.md) before tuning stages, warps, registers, layouts or
+schedules. Hold workload and numerical checks fixed across measurements. More stages or fewer instructions alone do not establish speed.
 
 ## Kernels without warp specialization
 

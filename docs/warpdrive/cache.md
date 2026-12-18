@@ -49,7 +49,9 @@ The kernel receives real tensors when you call the returned compiled function, n
 
 Define the compile function at module scope, rather than inside another function. Its arguments
 must capture all choices that affect the generated code. For warpdrive kernels, pass static
-choices to the kernel constructor rather than assigning attributes afterwards.
+choices, settings included, to the kernel constructor: the constructor call is the key, and
+assigning a public attribute after construction raises. Use `op.with_settings(...)` to derive a
+kernel with different settings.
 
 `compile_tvm_ffi` accepts fake tensors, not real `torch.Tensor` inputs. Use
 `make_fake_compact_tensor` for compact layouts or `make_fake_strided_tensor` for explicit strides.
@@ -222,6 +224,16 @@ def compile_gemm(op: Gemm):
 without reading or filling either cache; returning `False` uses normal caching. The hook is
 explicit: `jit_cache` does not check `trace_protocol` on its own. Use plain `@jit_cache` unless
 your compile helper needs this behavior.
+
+### Tests that assert on tracing
+
+Only a test that asserts on tracing itself bypasses the cache: IKET ranges, monkeypatched trace
+hooks, or the PTX of a compile. Other tests rely on restored records. Bypass it in one of two
+ways:
+
+- Take the `traced_compiles` fixture (`test/conftest.py`), which disables the disk cache, and
+  call `compile_fn.cache_clear()` to drop in-process entries.
+- Call `compile_fn.__wrapped__(...)`, which compiles that one call without either cache.
 
 ## Test specialization reuse
 

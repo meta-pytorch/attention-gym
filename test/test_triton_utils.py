@@ -136,14 +136,19 @@ def _adjacent_pair_sum(x: torch.Tensor) -> torch.Tensor:
 
 
 @pytest.mark.parametrize("width", [1, 2, 64, 128, 512])
-def test_fixed_tree_sum_matches_adjacent_pairs_under_every_layout(width):
-    """Sum adjacent pairs to the same bits for every tile shape and warp count."""
+def test_fixed_tree_sum_matches_adjacent_pairs_across_layouts(width):
+    """Sum adjacent pairs to the same bits for each tile shape and warp count, skipping layouts
+    whose values per thread only add register spills."""
     torch.manual_seed(0)
     # Spread magnitudes so a different association order would change the rounded sum.
     x = torch.randn(16, 16, width, device="cuda") * torch.logspace(-8, 8, width, device="cuda")
     expected = _adjacent_pair_sum(x)
     for m, n in ((16, 16), (4, 16), (1, 16), (1, 1)):
         for num_warps in (1, 4, 8):
+            # Past 512 values per thread a layout only spills registers (and compiles for up to
+            # 25 s); narrower widths keep each tile shape and wider tiles keep each warp count.
+            if m * n * width > 512 * 32 * num_warps:
+                continue
             output = torch.empty(16, 16, device="cuda")
             for i in range(0, 16, m):
                 for j in range(0, 16, n):

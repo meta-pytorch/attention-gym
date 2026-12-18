@@ -85,7 +85,7 @@ class MyOp:
     @staticmethod
     def tuning_key(args: Args, *, target: CompileTarget) -> tuple[int]:
         """Identify workloads that may safely reuse one benchmark winner."""
-        return (args.q.shape[1],)
+        return (1 << max(args.q.shape[1] - 1, 0).bit_length(),)  # bucket the varlen token count
 
     @staticmethod
     def configs(args: Args) -> tuple[MyConfig, ...]:
@@ -122,8 +122,9 @@ seven static/class methods above.
 - `tuning_key(*runtime_args, target=...)` defines when an autotuned winner may be reused. Return
   host-visible tensor metadata and target facts only; never read device values or synchronize, because
   the key must remain valid during CUDA Graph replay. Use `()` when `compile_call(...)` already
-  distinguishes every relevant workload. Exact keys are the safe starting point; introduce buckets
-  only after measurements establish stable winner regions.
+  distinguishes every relevant workload. Bucket varlen sizes as
+  [kernel specialization](../../../docs/developers/kernel-specialization.md) requires; exact-size
+  tuning is only the measurement baseline that each bucket winner must match.
 - `configs(...)` may inspect runtime shape, stride, dtype, alignment, or device facts.
 - `compile(...)` owns fake tensors and the cached artifact boundary.
 - `compile_call(...)` prevents runtime tensors from leaking into cache keys or subprocess payloads.
@@ -186,7 +187,8 @@ Reject `config=` with tuning and reject `configs=` without tuning rather than si
 tuning through `kernel_options={"autotune": ...}`, not a separate `autotune` keyword argument.
 They resolve it with `should_autotune` (`attn_gym/_backends/autotune.py`) and pass the bool as
 `tune`; deterministic algorithms disable timing-based selection. See "Public Operation Options"
-and "Tuned Kernels and Reproducibility" in `AGENTS.md`.
+in `AGENTS.md` and the authoring rules in
+[tuned kernels](../../../docs/developers/tuned-kernels.md#authoring-rules).
 If target metadata is supplied explicitly, install it before generating candidates so `configs(...)`
 and compilation observe the same target. On heterogeneous multi-GPU hosts, derive that target from
 the runtime tensor's device rather than the process's current device. The installed target is
@@ -276,10 +278,11 @@ For `tune=True`, `run_tunable` should:
 
 Before enabling tuning, force every generated candidate through `config=` in correctness tests and compare it with an independent reference; a benchmark cannot detect a wrong fast candidate. Direct benchmarking also assumes repeatable launches.
 
-`run_tunable(...)` performs a final launch after benchmarking. For a destructive or accumulating op,
-call `tune(...)` directly, restore all inputs and outputs after it returns, then execute the winner once
-through the ordinary explicit-config path. A benchmark callback that restores only between samples is
-insufficient because it cannot prepare state for the final launch.
+`run_tunable(...)` performs one final launch after benchmarking. For an op that mutates its inputs,
+define `benchmark_reset(*runtime_args)` on the kernel: it snapshots the mutable state and returns a
+restore callable that `run_tunable` runs before every candidate launch and before the final launch,
+so the caller observes exactly one launch (see `run_tunable` in `attn_gym/_backends/tune.py`). Never
+tune a state-mutating recurrence, such as a paged scan: pin it regardless of `tune`.
 
 Winners are shared by GPU model (the current CUDA device's name and compute capability), not
 by device index. Within a model they are memoized by `tuning_key`, so a key that holds an exact
@@ -289,7 +292,8 @@ bucket of the quantity that changes the candidate set or the winner, such as
 `min(pow2_ceil(capacity), 2 * sm_count)` or work waves per SM, and check that the bucket winner
 stays within noise of exact-size tuning across the bucket.
 
-A fully warm run must not start the compiler process. It still benchmarks requested candidates unless a separate baked selector chooses one without tuning.
+A fully warm run must not start the compiler process or benchmark: `run_tunable` reuses a stored
+winner for a matching invocation. A custom `benchmark=` bypasses winner reuse and always times.
 
 ## `torch.compile` Boundary
 

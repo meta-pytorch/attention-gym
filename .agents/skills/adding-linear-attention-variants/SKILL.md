@@ -91,14 +91,16 @@ with this skill.
   follows `widening-triton-offsets` (#1068).
 - Config prune rules must leave a candidate for small dimensions (a `BP` prune rejected every
   tile for `P < 32`).
-- Autotuning a kernel that advances a paged pool in place advances it once per candidate: pass
-  `TritonTuner(reset=...)` that snapshots only the routed slots, never the whole pool.
+- Autotuning a kernel that advances a paged pool in place advances it once per candidate. Never
+  tune state-mutating recurrences: pin them regardless of `autotune`, as the paged launches in
+  `_delta_rule/recurrent.py` do, and say so in their docstrings.
 - Ops that write `out` or a state cache must reject aliasing with `torch._C._overlaps`, as
   `_delta_rule/decode.py` does.
 - Triton elementwise epilogues on `tl.dot` accumulators (an output gate, a skip term) can cost
   more than a separate elementwise kernel; reload a tensor for its accumulator-layout use rather
   than reusing the MMA operand copy. Keep `numel` specialized in vectorized elementwise kernels,
-  the element-count exception in `AGENTS.md` "Kernel Specialization for Dynamic Shapes":
+  the element-count exception in
+  [kernel specialization](../../../docs/developers/kernel-specialization.md):
   `do_not_specialize` on it cost 2.5x through lost vectorization. Every other size that only feeds
   bounds, grids, or offsets stays runtime.
 - Check `n_regs`/`n_spills` of every candidate config (compiled-kernel metadata) before
@@ -115,7 +117,6 @@ A variant change is done when:
 
 - `pytest -n 6` passes for the variant's CPU and GPU tests, including the numerics file;
 - every new numerical regression has been shown to fail on the previous commit;
-- `mkdocs build` succeeds, and `docs/linear.md` and the `AGENTS.md` overview list the new
-  operations;
+- `mkdocs build` succeeds, and `docs/linear.md` lists the new operations;
 - a fresh-context review of the full diff has run, plus a numerics-focused review by a separate
   reviewer briefed with [numerics.md](numerics.md) for any kernel or tolerance change.

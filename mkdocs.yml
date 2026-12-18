@@ -93,6 +93,7 @@ nav:
           - Guide: warpdrive/profiler.md
           - Reference: warpdrive/profiler-reference.md
       - Compile cache: warpdrive/cache.md
+      - Testing: warpdrive/testing.md
       - Configuration: warpdrive/configuration.md
       - GEMM, attention and Qwen3 decode: warpdrive/examples.md
   - Examples: examples.md
@@ -101,6 +102,7 @@ nav:
       - CI Health: developers/ci-health.md
       - Releasing: developers/releasing.md
       - Tuned Kernels: developers/tuned-kernels.md
+      - Kernel Specialization: developers/kernel-specialization.md
       - External Backends: developers/external-backends.md
 
 markdown_extensions:
