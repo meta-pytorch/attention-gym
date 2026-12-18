@@ -34,15 +34,18 @@ class ShortConvPagedKernelOptions(BatchInvariantOptions, total=False):
     rerouted."""
 
 
-class ShortConvDecodeKernelOptions(BatchInvariantOptions, total=False):
-    """Kernel options of :func:`causal_conv1d_decode`."""
+class ShortConvDecodeKernelOptions(ShortConvPagedKernelOptions, total=False):
+    """Kernel options of :func:`causal_conv1d_decode`.
+
+    There is no ``autotune`` key: the step updates ``state`` in place and is never tuned.
+    """
 
     forward_config: ShortConvConfig
-    """Forward schedule specialization. Defaults to a measured schedule for the inputs and
-    device."""
+    """CuTeDSL forward schedule specialization; requires ``backend="warpdrive"``. Defaults to a
+    measured schedule for the inputs and device."""
 
 
-class ShortConvKernelOptions(ShortConvDecodeKernelOptions, ShortConvPagedKernelOptions, TuningOptions, total=False):
+class ShortConvKernelOptions(ShortConvDecodeKernelOptions, TuningOptions, total=False):
     """Kernel options of :func:`causal_conv1d`.
 
     The CuTeDSL schedule keys (``forward_config``, ``input_grad_config``, ``weight_grad_config``,
@@ -80,7 +83,7 @@ CUTEDSL_OPTION_SPEC: KernelOptionSpec = {
     "persistent_tma_input_gradient": (bool, False),
 }
 DECODE_KERNEL_OPTION_SPEC: KernelOptionSpec = {
-    **BATCH_INVARIANT_OPTION_SPEC,
+    **PAGED_KERNEL_OPTION_SPEC,
     "forward_config": CUTEDSL_OPTION_SPEC["forward_config"],
 }
 KERNEL_OPTION_SPEC: KernelOptionSpec = {**PAGED_KERNEL_OPTION_SPEC, **CUTEDSL_OPTION_SPEC, **TUNING_OPTION_SPEC}

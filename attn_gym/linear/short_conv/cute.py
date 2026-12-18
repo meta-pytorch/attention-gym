@@ -810,7 +810,7 @@ def _cute_short_conv_decode_cuda(
     activation: str | None = None,
     has_initial_state: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    validate_decode_inputs(x, weight, state, state_indices, has_initial_state)
+    validate_decode_inputs(x, weight, state, state_indices, has_initial_state, reject_aliasing=True)
     validate_compact_slots(state)
     validate_contiguous(weight=weight)
     if schedule is None:

@@ -1,8 +1,11 @@
-"""The portable Triton backend of ``causal_conv1d``: numerics, tuning, and registration.
+"""The portable Triton backend of ``causal_conv1d``: numerics, tuning, and registration, plus
+the checks shared by every Triton short-convolution operation: one-pass bits across operations,
+supported activations, and portability.
 
 The shared training contract against the FP64 reference runs in ``test_short_conv_reference.py``.
 """
 
+import functools
 import re
 from types import SimpleNamespace
 
@@ -16,7 +19,14 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from attn_gym._backends import tune as tune_module
 from attn_gym._backends.triton import utils as triton_utils
 from attn_gym.linear._lazy import register_lazy_cuda_impls
-from attn_gym.linear.short_conv import causal_conv1d, fused, fused_paged, paged_causal_conv1d
+from attn_gym.linear.short_conv import (
+    causal_conv1d,
+    causal_conv1d_decode,
+    fused,
+    fused_decode,
+    fused_paged,
+    paged_causal_conv1d,
+)
 from attn_gym.linear.short_conv import ops as short_conv_ops
 from attn_gym.testing import cumulative_sequence_offsets
 
@@ -170,6 +180,40 @@ def test_splitting_a_sequence_across_calls_matches_one_pass(activation, packed):
         piece, state = call(x[:, start:end], state)
         pieces.append(piece.reshape(2, end - start, -1))
     assert_bitwise((torch.cat(pieces, dim=1), state), (whole.reshape(2, 100, -1), whole_state))
+
+
+@pytest.mark.parametrize(
+    ("dtype", "width", "activation"),
+    [(torch.float32, 4, None), (torch.float32, 2, "silu"), (torch.bfloat16, 3, "silu")],
+    ids=["fp32-w4", "fp32-w2-silu", "bf16-w3-silu"],
+)
+def test_sequence_split_across_operations_matches_one_pass(dtype, width, activation):
+    """A prefix through ``causal_conv1d``, a resumed ``paged_causal_conv1d`` chunk and several
+    ``causal_conv1d_decode`` steps give the bits of one ``causal_conv1d`` pass and its final state."""
+    prefix, chunk, steps, channels = 37, 45, 5, 160
+    x = torch.randn(1, prefix + chunk + steps, channels, device="cuda", dtype=dtype)
+    weight = torch.randn(channels, width, device="cuda", dtype=dtype)
+    history = torch.randn(1, width - 1, channels, device="cuda", dtype=dtype)
+    convolve = functools.partial(causal_conv1d, activation=activation, return_final_state=True, kernel_options=FUSED)
+    expected, expected_state = convolve(x, weight, initial_state=history)
+
+    pieces, state = convolve(x[:, :prefix], weight, initial_state=history)
+    pool = torch.randn(4, width - 1, channels, device="cuda", dtype=dtype)
+    pool[2] = state[0]
+    slot = torch.tensor((2,), device="cuda", dtype=torch.int32)
+    pieces = [pieces]
+    pieces.append(
+        paged_causal_conv1d(
+            x[:, prefix : prefix + chunk], weight, pool, slot, activation=activation, kernel_options=FUSED
+        )
+    )
+    for token in range(prefix + chunk, x.shape[1]):
+        decoded = causal_conv1d_decode(
+            x[:, token], weight, pool, activation=activation, state_indices=slot, kernel_options=FUSED
+        )
+        pieces.append(decoded[:, None])
+
+    assert_bitwise((torch.cat(pieces, dim=1), pool[2]), (expected, expected_state[0]))
 
 
 @pytest.mark.parametrize(
@@ -370,7 +414,7 @@ def test_nonfinite_values_reach_gradients_only_through_rows_of_their_sequence(ca
     torch.testing.assert_close(actual, expected, equal_nan=True)
 
 
-@pytest.mark.parametrize("operation", ["causal_conv1d", "paged_causal_conv1d"])
+@pytest.mark.parametrize("operation", ["causal_conv1d", "paged_causal_conv1d", "causal_conv1d_decode"])
 def test_registered_activations_name_the_warpdrive_backend(operation):
     """Every Triton operation rejects activations other than None and SiLU; a name added with
     ``register_activation`` runs only on the warpdrive backend."""
@@ -380,6 +424,9 @@ def test_registered_activations_name_the_warpdrive_backend(operation):
         "causal_conv1d": lambda activation: causal_conv1d(x, weight, activation=activation, kernel_options=FUSED),
         "paged_causal_conv1d": lambda activation: paged_causal_conv1d(
             x, weight, state, routes, activation=activation, kernel_options=FUSED
+        ),
+        "causal_conv1d_decode": lambda activation: causal_conv1d_decode(
+            x[:, 0], weight, state[:1], activation=activation, kernel_options=FUSED
         ),
     }[operation]
     with pytest.raises(ValueError, match="supports the activations None and 'silu', not 'gelu'"):
@@ -391,7 +438,7 @@ def test_registered_activations_name_the_warpdrive_backend(operation):
 
 
 # Every module holding Triton short-convolution kernels.
-_TRITON_MODULES = (fused, fused_paged)
+_TRITON_MODULES = (fused, fused_paged, fused_decode)
 
 
 def _compile_every_kernel():
@@ -414,6 +461,11 @@ def _compile_every_kernel():
         kernel_options=FUSED,
     )
     paged_causal_conv1d(x.view(2, 25, 72), weight, state, routes, kernel_options=FUSED)
+    token = torch.randn(2, 72, device="cuda", dtype=torch.bfloat16)
+    causal_conv1d_decode(
+        token, weight, state, activation="silu", state_indices=routes, has_initial_state=resumed, kernel_options=FUSED
+    )
+    causal_conv1d_decode(token, weight, state[:2], kernel_options=FUSED)
 
 
 def _constant(spec, name):

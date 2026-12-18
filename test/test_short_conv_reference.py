@@ -527,7 +527,11 @@ def test_reference_enforces_the_shared_contract():
         )
     with pytest.raises(ValueError, match="C must be divisible"):
         causal_conv1d_decode(
-            x[:, 0], weight, state[:1], kernel_options={"forward_config": ShortConvConfig(128, 5, 1)}, impl="reference"
+            x[:, 0],
+            weight,
+            state[:1],
+            kernel_options={"backend": "warpdrive", "forward_config": ShortConvConfig(128, 5, 1)},
+            impl="reference",
         )
     with pytest.raises(ValueError, match="unsupported paged_causal_conv1d kernel options: forward_config"):
         paged_causal_conv1d(x, weight, state, state_indices, kernel_options={"forward_config": None}, impl="reference")
@@ -552,13 +556,19 @@ _SCHEDULE = ShortConvConfig(128, 4, 16)
     ids=lambda value: next(iter(value), None) if isinstance(value, dict) else str(value),
 )
 def test_cutedsl_schedules_require_the_warpdrive_backend(option, backend):
-    """Every implementation rejects a CuTeDSL schedule unless warpdrive is requested explicitly."""
+    """Every implementation rejects a CuTeDSL schedule unless warpdrive is requested explicitly,
+    including decode's ``forward_config``."""
     x = torch.randn(1, 6, 12, device=DEVICE)
     weight = torch.randn(12, 4, device=DEVICE)
+    state = torch.randn(1, 3, 12, device=DEVICE)
+    name = next(iter(option))
     options = option if backend is None else {**option, "backend": backend}
     for impl in ("reference", "fused"):
-        with pytest.raises(ValueError, match=rf"{next(iter(option))} requires kernel_options\['backend'\]='warpdrive'"):
+        with pytest.raises(ValueError, match=rf"{name} requires kernel_options\['backend'\]='warpdrive'"):
             causal_conv1d(x, weight, kernel_options=options, impl=impl)
+        if name == "forward_config":
+            with pytest.raises(ValueError, match=rf"{name} requires kernel_options\['backend'\]='warpdrive'"):
+                causal_conv1d_decode(x[:, 0], weight, state, kernel_options=options, impl=impl)
 
 
 def test_reference_validates_and_ignores_kernel_options():
@@ -694,6 +704,9 @@ POOL_UPDATES = {
     "paged_causal_conv1d": lambda token, weight, state, routes, **kwargs: paged_causal_conv1d(
         token[None], weight, state, routes, **kwargs
     ),
+    "causal_conv1d_decode": lambda token, weight, state, routes, **kwargs: causal_conv1d_decode(
+        token, weight, state, state_indices=routes, **kwargs
+    ),
 }
 
 
@@ -735,7 +748,7 @@ def _fake_cuda_operations(kernel_options=None, backend=None):
     return [
         lambda impl: causal_conv1d(x, weight, impl=impl, kernel_options=options),
         lambda impl: paged_causal_conv1d(x, weight, pool, slots, impl=impl, kernel_options=options),
-        lambda impl: causal_conv1d_decode(token, weight, state, impl=impl, kernel_options=kernel_options),
+        lambda impl: causal_conv1d_decode(token, weight, state, impl=impl, kernel_options=options),
     ]
 
 
@@ -755,7 +768,8 @@ def _probe_backends(monkeypatch, calls):
     cute = SimpleNamespace(**{f"{name}_cuda": probe("cutedsl") for name in OPERATIONS})
     monkeypatch.setattr(short_conv, "cute", cute, raising=False)
     monkeypatch.setattr(short_conv_ops, "TritonShortConv", SimpleNamespace(apply=probe("triton")))
-    monkeypatch.setattr(short_conv_ops, "triton_short_conv_paged_forward_op", probe("triton"))
+    for name in ("triton_short_conv_paged_forward_op", "triton_short_conv_decode_op"):
+        monkeypatch.setattr(short_conv_ops, name, probe("triton"))
     for name in OPERATIONS:
         monkeypatch.setattr(api.reference, name, probe("pytorch"))
 
@@ -772,25 +786,23 @@ def _probe_backends(monkeypatch, calls):
     ids=["nvidia", "nvidia-batch-invariant", "nvidia-warpdrive", "nvidia-fused", "rocm"],
 )
 def test_backend_policy(monkeypatch, hip, backend, batch_invariant, expected):
-    """``"auto"`` runs CuTeDSL on NVIDIA and Triton on ROCm for every operation with a Triton
-    backend, and explicit requests are never rerouted. ``batch_invariant`` is a CuTeDSL mode, so
-    NVIDIA's default keeps it there."""
+    """``"auto"`` runs CuTeDSL on NVIDIA and Triton on ROCm, and explicit requests are never
+    rerouted. ``batch_invariant`` is a CuTeDSL mode, so NVIDIA's default keeps it there."""
     monkeypatch.setattr(torch.version, "hip", hip)
     with FakeTensorMode():
         x = torch.empty(1, device="cuda")
-    for op in OPERATIONS[:2]:
+    for op in OPERATIONS:
         assert api._select_backend(Impl.FUSED, backend, x, op, batch_invariant=batch_invariant) == expected, op
         assert api._select_backend(Impl.REFERENCE, backend, x, op, batch_invariant=batch_invariant) == "reference"
 
 
 @pytest.mark.parametrize(
     ("hip", "expected"),
-    [(None, ["cutedsl", "pytorch"] * 3), ("7.0", ["triton", "pytorch"] * 2 + ["pytorch", "pytorch"])],
+    [(None, ["cutedsl", "pytorch"] * 3), ("7.0", ["triton", "pytorch"] * 3)],
     ids=["nvidia", "rocm"],
 )
 def test_each_operation_runs_its_default_backend(monkeypatch, hip, expected):
-    """Operations without a Triton backend run the PyTorch implementation on ROCm; ``impl="reference"``
-    runs PyTorch everywhere."""
+    """Every operation defaults to CuTeDSL on NVIDIA and Triton on ROCm; ``impl="reference"`` runs PyTorch."""
     calls = []
     _probe_backends(monkeypatch, calls)
     monkeypatch.setattr(torch.version, "hip", hip)
@@ -805,7 +817,7 @@ def test_warpdrive_backend_on_rocm_raises_instead_of_rerouting(monkeypatch):
     _probe_backends(monkeypatch, [])
     monkeypatch.setattr(torch.version, "hip", "7.0")
     with FakeTensorMode():
-        for run in _fake_cuda_operations(backend="warpdrive")[:2]:
+        for run in _fake_cuda_operations(backend="warpdrive"):
             with pytest.raises(ValueError, match="backend='warpdrive'.*requires an NVIDIA GPU"):
                 run("fused")
 
@@ -830,6 +842,8 @@ def test_the_triton_backend_rejects_batch_invariance():
             causal_conv1d(x, weight, impl=impl, kernel_options=options)
         with pytest.raises(ValueError, match=r"batch_invariant=True requires CuTeDSL; .*'fused' runs Triton"):
             paged_causal_conv1d(x, weight, pool, slots, impl=impl, kernel_options=options)
+        with pytest.raises(ValueError, match=r"batch_invariant=True requires CuTeDSL; .*'fused' runs Triton"):
+            causal_conv1d_decode(x[:, 0], weight, pool[:1], impl=impl, kernel_options=options)
 
 
 def test_fused_on_nvidia_without_cutedsl_raises_instead_of_falling_back(monkeypatch):
@@ -843,9 +857,9 @@ def test_fused_on_nvidia_without_cutedsl_raises_instead_of_falling_back(monkeypa
             with pytest.raises(ImportError, match=r"attn-gym\[linear\]"):
                 run("fused")
         # Only an explicit request runs Triton.
-        for run in _fake_cuda_operations(backend="fused")[:2]:
+        for run in _fake_cuda_operations(backend="fused"):
             run("fused")
-    assert calls == ["triton"] * 2
+    assert calls == ["triton"] * 3
 
 
 def test_fused_rejects_devices_without_a_fused_backend():
