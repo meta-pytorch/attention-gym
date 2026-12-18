@@ -10,6 +10,7 @@ pytest.importorskip("cutlass.cute")
 
 import cutlass
 from cutlass import cute
+from kernel_ptx import compile_ptx
 from protocol_probe import compile_probe
 
 from attn_gym.testing.warpdrive import alias_section
@@ -429,6 +430,43 @@ def test_implied_async_reader_applies_only_to_its_bound_slot(fence_slot_0, expec
     op = SlotBoundReaders(fence_slot_0)
     trace(op)
     assert verdict(op, "ds", "commit_fence") == expected, op.describe()
+
+
+class FencedUmmaCommit(Model):
+    """An MMA role's commit with a declared fence: the fence orders only its own lane's accesses."""
+
+    def __init__(self):
+        self.smem_plan = SmemPlan()
+        x = self.smem_plan.buffer("X", cutlass.Int32, align=128)
+        self.ring = Ring(2, Umma, Threads, buffer=x, commit_fence="smem_async")
+
+    @role(warps=0)
+    @cute.jit
+    def mma(self, ctx, *, ring: Producer):
+        for _ in cutlass.range(ctx.n, unroll=1):
+            with ring.produce():
+                pass
+        return ring
+
+    @role(warps=1)
+    @cute.jit
+    def read(self, ctx, *, ring: Consumer):
+        for _ in cutlass.range(ctx.n, unroll=1):
+            with ring.consume() as h:
+                h.access(read=True, by="tma")
+        return ring
+
+
+def test_fenced_umma_commit_syncs_the_warp_after_the_fence(tmp_path):
+    """A proxy fence acts per thread. bar.warp.sync orders the other lanes' fenced accesses before
+    the elected lane's tcgen05.commit (PTX ISA, bar.warp.sync); elect.sync is documented only to
+    converge the warp."""
+    lines = compile_ptx(tmp_path, compile_probe, FencedUmmaCommit()).splitlines()
+    commits = [i for i, line in enumerate(lines) if "tcgen05.commit" in line]
+    assert commits
+    for commit in commits:
+        fence = max(i for i in range(commit) if "fence.proxy.async" in lines[i])
+        assert any("bar.warp.sync" in line for line in lines[fence:commit]), "\n".join(lines[fence : commit + 1])
 
 
 @pytest.mark.parametrize("annotation", ["raw", "missing"])

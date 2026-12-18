@@ -84,7 +84,7 @@ The mechanisms choose what completes the handoff:
 | Mechanism | Signal/completion |
 |---|---|
 | `Tma(tx_bytes)` | Acquire arms the full barrier's expected bytes; TMA copies complete it. Commit adds no arrival. |
-| `Umma` | An elected `tcgen05.commit` signals completion of the issuing thread's prior MMAs. |
+| `Umma` | An elected `tcgen05.commit` signals completion of the issuing thread's prior MMAs. With a declared fence, every lane fences and the warp syncs first. |
 | `Threads` | Every thread of every bound role arrives. |
 | `Warps` | All bound threads participate; each warp syncs, then one elected lane arrives. |
 
