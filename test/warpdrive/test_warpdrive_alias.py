@@ -38,9 +38,20 @@ from attn_gym.warpdrive import (
 
 
 class AliasRing(PreviewOverlap):
-    def __init__(self, annotated: bool = True):
-        super().__init__(Umma)
+    """A TMA load writes Q, but the producer publishes it by a Threads signal, not the TMA
+    transaction count: a potential hazard against the consumer's preview read of P."""
+
+    def __init__(self, annotated: bool = True, consumer=Threads, p_first: bool = True):
+        super().__init__(consumer, p_first)
         self.annotated = annotated
+
+    @role(warps=0)
+    @cute.jit
+    def prod(self, ctx, *, c: Producer):
+        for _ in cutlass.range(ctx.n, unroll=1):
+            with c.produce() as h:
+                h.access("Q", write=True, by="tma")
+        return c
 
     @role(warps=1)
     @cute.jit
@@ -66,7 +77,7 @@ def test_alias_warning_restores_from_disk(tmp_path, monkeypatch):
     _, cold_alias = compile_quietly(cold, compile_alias_ring)
     assert len(cold_alias) == 1 and "Q~P" in cold_alias[0]
     assert status(cold, "Q ~ P") == "potential hazard"
-    assert "cons read P by threads" in alias_section(cold)
+    assert "prod write Q by tma" in alias_section(cold)
 
     compile_toy.cache_clear()
     warm = AliasRing()
@@ -90,6 +101,14 @@ def test_alias_strict_off_and_unannotated():
     _, alias = compile_quietly(off, compile_alias_ring)
     assert alias == [] and "Alias diagnostic" not in off.describe()
     assert off.checks().aliases == {}
+
+
+@pytest.mark.parametrize("p_first", [True, False])
+def test_alias_strict_raises_on_a_hazard_beside_an_unverified_access(p_first):
+    """An Umma consumer's preview read is only unverified, but the producer's TMA write still
+    races it: strict mode raises whichever overlapping buffer is declared first."""
+    op = AliasRing(consumer=Umma, p_first=p_first, alias_check="strict")
+    raises_protocol(r"prod write Q by tma", lambda: compile_toy(op, op.label))
 
 
 @pytest.fixture(scope="module")

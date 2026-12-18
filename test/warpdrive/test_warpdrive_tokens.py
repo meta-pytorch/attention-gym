@@ -361,14 +361,16 @@ def test_valid_uses_compile(mode):
 
 class PreviewOverlap(Toy):
     """The producer writes Q, the consumer previews P (Q overlaps P) and then owns the epoch
-    with a wait. ``consumer``: the release mechanism that must publish the preview's read."""
+    with a wait. ``consumer``: the release mechanism that must publish the preview's read.
+    ``p_first``: P is declared first and Q overlaps it; otherwise the reverse."""
 
-    def __init__(self, consumer):
-        self.label = f"overlap_{consumer.__name__.lower()}"
+    def __init__(self, consumer, p_first: bool = True):
+        self.label = f"overlap_{consumer.__name__.lower()}{'' if p_first else '_q_first'}"
         self.smem_plan = SmemPlan()
-        p = self.smem_plan.buffer("P", cutlass.Int32)
-        q = self.smem_plan.buffer("Q", cutlass.Int32, overlaps=p)
-        self.c = Ring(2, Threads, consumer, buffer={"P": p, "Q": q})
+        first, second = ("P", "Q") if p_first else ("Q", "P")
+        buffers = {first: self.smem_plan.buffer(first, cutlass.Int32)}
+        buffers[second] = self.smem_plan.buffer(second, cutlass.Int32, overlaps=buffers[first])
+        self.c = Ring(2, Threads, consumer, buffer=buffers)
 
     @cute.kernel
     def kernel(self, out: cute.Tensor, n: cutlass.Int32, delay: cutlass.Int64):
@@ -393,7 +395,7 @@ class PreviewOverlap(Toy):
         return c
 
 
-@pytest.mark.parametrize("consumer, expected", [(Threads, "no hazard found"), (Umma, "potential hazard")])
+@pytest.mark.parametrize("consumer, expected", [(Threads, "no hazard found"), (Umma, "unverified")])
 def test_preview_reads_are_checked_against_the_owning_release(consumer, expected):
     op = PreviewOverlap(consumer)
     with warnings.catch_warnings():
@@ -401,7 +403,7 @@ def test_preview_reads_are_checked_against_the_owning_release(consumer, expected
         compile_toy(op, op.label)
     text = alias_section(op)
     assert re.search(rf"(P ~ Q|Q ~ P) \(smem\)  {expected}", text), text
-    if consumer is Umma:  # the Umma release does not publish the preview's thread read
+    if consumer is Umma:  # the Umma release publishes the preview's thread read only after an unseen warp sync
         assert "cons read P by threads" in text and "[commit]" in text, text
 
 

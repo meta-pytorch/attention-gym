@@ -131,7 +131,29 @@ What the layer supplies, checks and leaves to you:
     generic SMEM reads before a TMA refill and generic SMEM writes before an UMMA read;
     [explicit values replace defaults](channels.md#storage-and-fences). The fence check compares
     explicit overrides against annotated accesses while handles were open, including a ring
-    refilling itself. TMA fills and UMMA reads imply accesses to bound SMEM.
+    refilling itself. TMA fills and UMMA reads imply accesses to bound SMEM. On a side with an
+    explicit `commit_fence` or `release_fence`, an `Umma` role's MMA access is implied, but its
+    generic accesses that may overlap the channel's stages, anywhere in the role's trace, leave
+    the side `unverified`, never `covered`: annotated SMEM accesses to a buffer that may share
+    bytes with one the channel binds (an MMA role that also loads per-stage scale factors, say),
+    its plain `h.data` uses of such a buffer, and every annotated `tcgen05.ld/st`, since no
+    channel binds TMEM. Overlap is physical, not by handle: an `overlaps=` alias, another
+    channel's handle and a use after a span's `release(i)` all count. A raw TMEM view
+    (`tmem.cols`, `tmem.ptr`), which may only address MMA operands, counts only where the role
+    may hold the channel: inside its handle, or anywhere in a span's loop (below).
+    Before the elected `tcgen05.commit`, each accessing lane must run `fence_async_shared()` (or
+    wait for its `tcgen05.ld/st`, then run `tcgen05_before_thread_sync()`, which the commit
+    supplies only for its MMAs) and the warp synchronize (`cute.arch.sync_warp()`); the check
+    sees neither. A declared fence on an `Umma` side runs in every lane, then the warp
+    synchronizes, before the elected commit, but a per-role ring's `Umma` role runs no release
+    fence.
+
+    In any role, a span's `begin(i)` waits only in its loop's first trip and its
+    `commit(i)`/`release(i)` signals only in the last (or the span closes after the loop), so the
+    span holds the stage across the whole loop. A TMEM access, annotated or raw, in that loop but
+    before `begin(i)` or after the close in the trace may run while the span holds the stage (on a
+    later or an earlier trip), and leaves both sides of the channel `unverified`. A raw stage use
+    (`h.data`) of the channel leaves it `unverified` wherever it is traced.
 
     `covered` means no missing or uncertain requirement for the accesses examined, not all
     accesses. Missing annotations (including plain `h.data` uses), raw roles/signals,
@@ -162,7 +184,11 @@ What the layer supplies, checks and leaves to you:
     uses. A signal hands a `tcgen05.ld` to a later writer only after `tmem_load`, or after a
     later `tcgen05.st` by each loading warp and then `tmem_store` (a same-warp `ld -> st` is
     pipelined); otherwise the pair is `unverified`, since a manual `tcgen05.wait::ld` is
-    invisible. When a shared channel handoff fails only on such an unverified completion, the
+    invisible. A thread's SMEM or TMEM access published by an `Umma` signal is `unverified`,
+    never a hazard: the elected `tcgen05.commit` publishes it only after each lane fences (or
+    waits for its `tcgen05.ld/st` and runs `tcgen05_before_thread_sync()`) and the warp
+    synchronizes, which the trace does not see.
+    When a shared channel handoff fails only on such an unverified completion, the
     pair stays `unverified` even if the cross-channel graph finds no other path. The teardown
     drain covers role exit. The model assumes raw synchronization carries the
     [thread-sync fences](#thread-sync) that managed synchronization emits. Declare every TMEM
