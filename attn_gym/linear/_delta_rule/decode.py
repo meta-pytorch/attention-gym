@@ -21,7 +21,8 @@ scan in :mod:`attn_gym.linear._delta_rule.recurrent`, with the cache storing the
 
 Ordinary and speculative decode both choose their launch configuration from the batch shape.
 ``batch_invariant`` fixes the reduction order over K for normalization, update and readout,
-and disables FMA fusion so those configuration changes cannot change the rounding.
+and disables implicit FMA fusion (using an explicit FMA only for the rank-1 state
+update) so those configuration changes cannot change the rounding.
 
 Gate transforms (`USE_LOWER_BOUND` selects the first):
 
@@ -161,6 +162,14 @@ def _delta_rule_update(b_state, b_k, b_v, raw_beta, token, beta_token_stride, i_
     """Apply a ``sigmoid(raw_beta[token, i_h])``-gated delta-rule write to a decayed tile."""
     b_delta = b_v - _sum_k(b_state * b_k[None, :], BATCH_INVARIANT)
     b_delta *= tl.sigmoid(tl.load(raw_beta + token * beta_token_stride + i_h).to(tl.float32))
+    if BATCH_INVARIANT:
+        # Explicit FMA keeps the rank-1 update fused under enable_fp_fusion=False (and Triton 3.10+)
+        # without reintroducing layout-dependent implicit fusion or spilling wide-K state tiles.
+        return tl.fma(
+            tl.broadcast_to(b_delta[:, None], b_state.shape),
+            tl.broadcast_to(b_k[None, :], b_state.shape),
+            b_state,
+        )
     return b_state + b_delta[:, None] * b_k[None, :]
 
 
@@ -456,7 +465,8 @@ def launch_recurrent_delta_rule_decode(
         key_heads: Number of q/k heads packed into ``packed_qkv``.
         lower_bound: Finite nonpositive bound used only by ``GateTransform.BOUNDED``.
         scale: Query scale folded into the in-kernel L2 normalization.
-        batch_invariant: Use fixed-order reductions without FMA fusion across launch configurations.
+        batch_invariant: Use fixed-order reductions and disable implicit FMA fusion across launch
+            configurations (keeping an explicit FMA for the rank-1 state update).
         has_initial_state: Optional per-sequence booleans; False marks freshly assigned
             slots whose bytes are garbage, so the step starts from the zero state and
             overwrites the slot.
