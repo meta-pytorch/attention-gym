@@ -136,7 +136,8 @@ cute.arch.mbarrier_arrive(empty)
 
 `attn_gym.warpdrive.ptx_check.check_tcgen05_sync(ptx)` reports every intraprocedural path of a
 compiled kernel's PTX where one is missing, counting a guarded fence, commit or wait as possibly
-skipped and rejecting calls; `capture_ptx(dir)` dumps the PTX of an uncached compile. It does
+skipped and rejecting calls other than `__assertfail` (traps) and `cudaGraphSetConditional`
+(returns without changing the checked state). `capture_ptx(dir)` dumps the PTX of an uncached compile. It does
 not check that an in-loop handoff completed its TMEM loads and stores before the signal.
 
 ### TMEM copy completion at teardown
@@ -268,10 +269,12 @@ from its base is accessible. The module docstring records the faults and the mea
 alternatives. The grouped GEMM's output and the linear attention kernels
 (`attn_gym/linear/_delta_rule/warpdrive/ragged.py`) use it.
 
-`attn_gym.warpdrive.primitives` holds this module and `tma_tiles` (SMEM box layouts and views,
+`attn_gym.warpdrive.primitives` holds this module, `tma_tiles` (SMEM box layouts and views,
 TMA partitioning with `tma_partition_tiles` and the copies `tma_load`, `tma_store`,
-`tma_load_boxes` and `tma_store_boxes`; loads accept `multicast=`). Both are plain CuTeDSL:
-no roles, channels or model layouts, usable from kernels not built on warpdrive.
+`tma_load_boxes` and `tma_store_boxes`; loads accept `multicast=`) and `graph_cond`
+(`set_graph_conditional`, which sets a CUDA-graph conditional node from the device; the host
+side is `attn_gym._backends.cuda_graph_if.GraphIf`). All are plain CuTeDSL: no roles, channels
+or model layouts, usable from kernels not built on warpdrive.
 
 ### Override counts, bytes or masks
 
