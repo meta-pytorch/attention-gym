@@ -124,14 +124,14 @@ Use `op.checks()` for structured verdicts from the same reports:
 checks = op.checks()
 checks.channels["ab"].tma  # "verified"
 checks.channels["acc"].tma  # None: no TMA check
-checks.aliases  # {("P", "S"): "no hazard found", ...} for declared overlaps
+checks.aliases  # {("P", "S"): "no hazard found", ...}; ("X", "X") for a buffer several channels bind
 ```
 
 | Field | Values | `describe()` line |
 |---|---|---|
 | `channels[name].tma` | `"verified"`, `"unverified"`, `"opted out"`, `"no copies"`, `"not checked yet"`; `None` without a [TMA check](#tma-checks) | `tma` |
 | `channels[name].epochs` | `"verified"`, `"requires rendezvous"`, `"unverified"`, `"not checked yet"`; `None` without round-robin or exclusive sharing | `epochs` |
-| `aliases[(name, overlapped)]` | `"no hazard found"`, `"unverified"`, `"potential hazard"`; empty before a compile or with `alias_check="off"` | `name ~ overlapped` in the alias diagnostic |
+| `aliases[(name, overlapped)]`, `(X, X)` for a buffer several channels bind | `"no hazard found"`, `"unverified"`, `"potential hazard"`; empty before a compile or with `alias_check="off"` | `name ~ overlapped` (`X ~ X`) in the alias diagnostic |
 | `fences[(channel, "commit_fence" or "release_fence")]` | `"covered"`, `"unverified"`, `"missing fence"` per explicit fence; empty before a compile or with `alias_check="off"` | the [fence check](channels.md#checking-explicit-fences) |
 | `liveness` | `"verified"`, `"no deadlock found"`, `"unverified"`, `"possible deadlock"`, `"error"`; `None` before compilation or with `liveness_check="off"` | `liveness` |
 

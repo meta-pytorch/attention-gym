@@ -105,7 +105,9 @@ self.kv = Ring(kv_stages, Tma(stage_bytes), Umma, buffer={"K": k, "V": v})
 
 V reuses the root allocation from its first byte, with V's dtype, swizzle and layout.
 It adds no storage, must fit, and cannot require stricter alignment. Allocation checks
-static byte sizes, not dynamic ones. Multiple channels can bind a buffer without reallocating.
+static byte sizes, not dynamic ones. Multiple channels can bind a buffer without reallocating;
+the alias diagnostic then compares accesses through different channels (`X ~ X`) and reports
+those that no channel path orders as unverified.
 
 The alias checker can separate rotating roles by their stages only when the stage spans are
 known in *physical bytes*. If a pointer swizzle could move an address into a neighboring stage,
