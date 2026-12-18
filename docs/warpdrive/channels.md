@@ -611,7 +611,8 @@ with mufu.turn():
 ```
 
 `commit(wait=True)` also waits on FULL, making the producers' prior writes visible to each
-other. It runs the ordinary `commit_fence`. It cannot combine with `signal=False` or run on
+other. The stage stays readable through the closed handle (inside the turn, when producers
+take it in turn); an annotated write (`write=True`) raises. It runs the ordinary `commit_fence`. It cannot combine with `signal=False` or run on
 an mbarrier channel. FA4's decode uses it for the shared running max.
 
 Initialization and reuse:

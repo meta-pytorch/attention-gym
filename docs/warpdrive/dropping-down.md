@@ -84,7 +84,10 @@ A handle exposes `h.index`, `h.phase`, `h.full_barrier` (also `h.barrier`),
 `h.empty_barrier`, `h.data` and `h.view(...)`.
 
 `h.commit(signal=False)` or `h.release(signal=False)` closes the handle without signaling.
-Supply the signal, effective count and [fences](channels.md#storage-and-fences). See
+Supply the signal, effective count and [fences](channels.md#storage-and-fences). Close the
+handle after the stage's last use; the raw signal may come later (a deferred signal can follow
+an iteration after the close). `h.data`, `h.view(...)` and `h.access(...)` raise once it is
+closed, while its barrier pointers stay usable. See
 [raw code and opt-outs](guarantees.md#opt-outs) for which checks remain.
 
 Changing a count does not make a one-lane release safe. Conceptually:
