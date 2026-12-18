@@ -24,6 +24,7 @@ from attn_gym.linear._delta_rule.triton.chunk_scheduler import (
     load_ragged_chunk_count,
     load_ragged_chunk_work,
 )
+from attn_gym.linear._delta_rule.triton.group_sum import group_sum
 from attn_gym.linear._delta_rule.validation import validate_chunk_grid_y
 
 
@@ -451,6 +452,7 @@ def chunk_gdn_bwd_wy(
     scale: float,
     *,
     autotune: bool,
+    batch_invariant: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Differentiate scalar-GDN's chunk output and WY representation.
 
@@ -628,13 +630,14 @@ def chunk_gdn_bwd_wy(
     d_k_expanded = d_k_direct + d_k_wy
     if groups == 1:
         return d_q_expanded.to(q.dtype), d_k_expanded.to(k.dtype), d_value, d_gate, d_beta
-    return (
-        d_q_expanded.view(batch, tokens, key_heads, groups, key_dim).sum(dim=3).to(q.dtype),
-        d_k_expanded.view(batch, tokens, key_heads, groups, key_dim).sum(dim=3).to(k.dtype),
-        d_value,
-        d_gate,
-        d_beta,
-    )
+    if batch_invariant:
+        # ATen's reduction tree over value heads can change with the number of token rows.
+        dq = group_sum(d_q_expanded, groups, out_dtype=q.dtype)
+        dk = group_sum(d_k_expanded, groups, out_dtype=k.dtype)
+    else:
+        dq = d_q_expanded.view(batch, tokens, key_heads, groups, key_dim).sum(dim=3).to(q.dtype)
+        dk = d_k_expanded.view(batch, tokens, key_heads, groups, key_dim).sum(dim=3).to(k.dtype)
+    return dq, dk, d_value, d_gate, d_beta
 
 
 __all__ = ["chunk_gdn_bwd_wy"]

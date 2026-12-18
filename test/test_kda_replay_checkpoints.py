@@ -26,10 +26,7 @@ from attn_gym.testing.kda import cumulative_sequence_offsets, make_kda_test_inpu
 
 
 def options(backend: str) -> dict[str, object]:
-    if backend == "warpdrive":
-        # Compare packed replay against an independent single-sequence chunk.
-        return {"backend": backend, "batch_invariant": True}
-    return {"backend": backend, "schedule": "static", "autotune": False}
+    return {"backend": backend, "batch_invariant": True}
 
 
 @pytest.fixture
@@ -640,6 +637,46 @@ def test_copy_replay_tails_reuses_binary_across_packed_shapes(cuda: None, triton
         )
         torch.testing.assert_close(replay.count[destinations], int32([n - 1 for n in lengths]))
     assert triton_compiles.total() == 1
+
+
+@torch.no_grad()
+def test_replay_matches_full_chunk_across_batch_changes(
+    cuda: None, checkpoint_backend: str, no_benchmarking: None
+) -> None:
+    """A decodes across a boundary while B waits, then both resume in reverse order."""
+    a = make_kda_test_inputs(131, seed=41, gate_scale=0.1, normalize_qk=True)
+    b = make_kda_test_inputs(70, seed=42, gate_scale=0.1, normalize_qk=True)
+    opts = options(checkpoint_backend)
+    pool = torch.zeros(3, 1, 128, 128, device="cuda")
+    replay = replay_buffers([0, 0, 0])
+
+    def advance(inputs, slots, lengths=None):
+        return paged_chunk_kda(
+            *inputs,
+            pool,
+            int32(slots),
+            cu_seqlens=None if lengths is None else cumulative_sequence_offsets(lengths),
+            replay_state=replay,
+            kernel_options=opts,
+        )
+
+    first = [torch.cat((y[:, :29], x[:, :62]), dim=1) for x, y in zip(a, b, strict=True)]
+    b_start, a_start = advance(first, [2, 1], [29, 62]).split([29, 62], dim=1)
+    steps = [advance([x[:, t : t + 1] for x in a], [1]) for t in (62, 63)]
+    last = [torch.cat((x[:, 64:], y[:, 29:]), dim=1) for x, y in zip(a, b, strict=True)]
+    a_end, b_end = advance(last, [1, 2], [67, 41]).split([67, 41], dim=1)
+
+    for slot, inputs, pieces in ((1, a, [a_start, *steps, a_end]), (2, b, [b_start, b_end])):
+        expected, _ = chunk_kda(*inputs, kernel_options=opts)
+        assert torch.equal(torch.cat(pieces, dim=1).view(torch.uint8), expected.view(torch.uint8))
+        boundary = inputs[0].shape[1] // 64 * 64
+        tail = inputs[0].shape[1] - boundary
+        _, state = chunk_kda(*(x[:, :boundary] for x in inputs), output_final_state=True, kernel_options=opts)
+        assert state is not None
+        assert torch.equal(pool[slot].view(torch.uint8), state[0].view(torch.uint8))
+        assert replay.count[slot] == tail
+        for cache, x in zip(replay[:-1], inputs, strict=True):
+            assert torch.equal(cache[slot, :tail].view(torch.uint8), x[0, boundary:].view(torch.uint8))
 
 
 @pytest.mark.parametrize("prefix", [150, 128], ids=["mid-chunk", "chunk-boundary"])

@@ -88,28 +88,37 @@ def resolve_chunk_kernel_options(
     spec: KernelOptionSpec,
     *,
     op_name: str,
-    tape_backend: str | None = None,
+    tape: tuple[str, bool] | None = None,
 ) -> dict[str, Any]:
     """Resolve chunk options using ``SPLIT_OPTION_SPEC`` or an extension of it.
 
-    Split schedules and ``batch_invariant`` require an explicit ``backend="warpdrive"`` and
-    exclude each other: the split work tables follow the stream's shape.
+    Only split schedules require explicit warpdrive. Batch invariance pins Triton tiles
+    and excludes split schedules, whose work tables follow the stream's shape.
 
     A staged backward inherits its saved forward's backend when the caller omits the backend
-    or requests ``"auto"``. An explicit backend must match the saved one.
+    or requests ``"auto"``. An explicit backend must match the saved one. The tape also
+    records whether the forward was invariant; a backward cannot change that plan.
     """
     options = validate_kernel_options(kernel_options, spec, op_name=op_name)
-    if tape_backend is not None:
+    if tape is not None:
+        tape_backend, invariant = tape
         if options["backend"] not in ("auto", tape_backend):
             raise ValueError(
                 f"kernel_options['backend']={options['backend']!r} does not match the saved {tape_backend!r} tape"
             )
         options["backend"] = tape_backend
-    for name in ("split_backward", "split_forward", "batch_invariant"):
+        if options["batch_invariant"] and not invariant:
+            raise ValueError(
+                "kernel_options['batch_invariant']=True does not match the saved tape, whose forward ran without it"
+            )
+        options["batch_invariant"] = invariant
+    for name in ("split_backward", "split_forward"):
         if options.get(name) and options["backend"] != "warpdrive":
             raise ValueError(f"{name} requires kernel_options['backend']='warpdrive'")
-    if options["batch_invariant"] and (options["split_backward"] or options["split_forward"]):
-        raise ValueError("batch_invariant excludes the split schedules")
+    if options["batch_invariant"]:
+        if options["split_backward"] or options["split_forward"]:
+            raise ValueError("batch_invariant excludes the split schedules")
+        options["autotune"] = False
     return options
 
 

@@ -170,12 +170,13 @@ following guarantees apply to Triton:
   separately preprocessed scan.
 - **CUDA-graph replay: bitwise** by construction, and the intended serving mode
   for decode.
-- **Across lowerings: never bitwise.** Dense versus packed, chunked versus
+- **Across lowerings: not guaranteed.** Dense versus packed, chunked versus
   recurrent, and fused versus reference are different kernels with different
   reduction orders. They agree numerically, not bit-for-bit — for example, the
   dense and packed chunk lowerings match bitwise everywhere except the FP32
   gradient at the internal chunk-scan boundary, whose software reduction chains
-  compile with different schedules.
+  compile with different schedules. Chunk calls with `batch_invariant` avoid that distinction
+  by using the packed lowering even for a dense singleton.
 
 The reference implementations compute in FP32 even inside an autocast region.
 

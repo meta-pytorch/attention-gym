@@ -17,9 +17,13 @@ from attn_gym.linear._delta_rule.chunk_schedule import (
     RaggedChunkMetadata,
     prepare_ragged_chunk_metadata,
 )
+from attn_gym.linear._delta_rule.constants import DEFAULT_CHUNK_SIZE as CHUNK_SIZE
 from attn_gym.linear._delta_rule.validation import resolve_scale
 
-CHUNK_SIZE = 64
+
+def requires_packing(batch: int, tokens: int, batch_invariant: bool) -> bool:
+    """The dense Triton path requires one row of whole chunks and can round gradients differently."""
+    return batch_invariant or batch != 1 or tokens % CHUNK_SIZE != 0
 
 
 def dense_cu_seqlens(batch: int, tokens: int, device: torch.device) -> torch.Tensor:
@@ -34,7 +38,8 @@ def pack_dense_batch(
 ) -> tuple[torch.Tensor, ...]:
     """Flatten dense ``[B, T, ...]`` tensors into one packed row.
 
-    Returns ``(cu_seqlens, *packed)`` with one logical sequence per batch row.
+    Returns ``(cu_seqlens, *packed)`` with one logical sequence per batch row so
+    a partial chunk never reads into the next sequence.
     """
     batch, tokens = tensors[0].shape[:2]
     cu_seqlens = dense_cu_seqlens(batch, tokens, tensors[0].device)
@@ -64,14 +69,15 @@ def prepare_span(
     *,
     cu_seqlens: torch.Tensor | None,
     scale: float | None,
+    batch_invariant: bool = False,
 ) -> PreparedSpan:
     """Normalize the operands of a ``B=1`` span and build its chunk schedule.
 
-    A dense span with a partial tail chunk runs as one packed sequence; ``torch.arange`` keeps that
-    launch capture-safe.
+    Run partial chunks and invariant spans as packed sequences. This keeps a standalone
+    full chunk on the same lowering as a chunk with neighbors.
     """
     tokens = q.shape[1]
-    if cu_seqlens is None and tokens % CHUNK_SIZE:
+    if cu_seqlens is None and requires_packing(1, tokens, batch_invariant):
         cu_seqlens = dense_cu_seqlens(1, tokens, q.device)
     q, k, v, beta, scale = normalize_span(q, k, v, beta, scale=scale)
     metadata = None if cu_seqlens is None else prepare_ragged_chunk_metadata(cu_seqlens, tokens, CHUNK_SIZE)

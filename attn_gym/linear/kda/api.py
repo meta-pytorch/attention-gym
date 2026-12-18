@@ -156,8 +156,9 @@ def chunk_kda(
             Replay-backed ``paged_chunk_kda`` uses BF16 even for FP16 inputs. Incompatible
             choices raise on the CUDA and reference paths. See "Operand precision" in
             ``docs/linear.md``.
-            With explicit warpdrive, ``"batch_invariant": True`` keeps each sequence's outputs,
-            final state and gradients bitwise independent of its neighbors.
+            ``"batch_invariant": True`` keeps each sequence's outputs, final state and gradients
+            bitwise independent of its neighbors. It pins Triton tiles or disables warpdrive
+            piece splitting, without changing the backend.
             ``"exact_recompute"`` (omit to infer it from grad mode) keeps a warpdrive forward
             off the shared prep that the backward's recompute does not reproduce.
 
@@ -261,6 +262,7 @@ def _chunk_kda_cuda(
         output_final_state=output_final_state,
         fastmath=fastmath,
         autotune=should_autotune(options.autotune),
+        batch_invariant=options.batch_invariant,
         schedule=options.schedule,
     )
 
@@ -399,6 +401,7 @@ def paged_chunk_kda(
         cu_seqlens=cu_seqlens,
         has_initial_state=has_initial_state,
         autotune=should_autotune(options.autotune),
+        batch_invariant=options.batch_invariant,
         schedule=options.schedule,
         replay_state=replay_state,
         state_checkpoints=state_checkpoints,

@@ -258,13 +258,8 @@ def plan_tables(launch: _Launch | None) -> tuple[torch.Tensor | None, ...]:
     return (None,) * 4 if launch is None else launch.saved()
 
 
-def restore_plan(tape: NamedTuple, *, batch_invariant: bool) -> _Launch | None:
-    """Restore the saved piece tables, or None for uncut summaries. Backward inherits a pinned
-    forward even when its own flag is False; it cannot pin a forward that ran unpinned."""
-    if batch_invariant and not tape.batch_invariant:
-        raise ValueError(
-            "kernel_options['batch_invariant']=True does not match the saved tape, whose forward ran without it"
-        )
+def restore_plan(tape: NamedTuple) -> _Launch | None:
+    """Restore the saved piece tables, or None for uncut summaries."""
     if tape.plan_work_items is None:
         return None
     return _Launch.restore(tape.plan_work_items, tape.plan_work_count, tape.plan_cu_pieces, tape.plan_main_rows)

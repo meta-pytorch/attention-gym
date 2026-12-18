@@ -113,6 +113,8 @@ def run_with_gradients(
     inputs: tuple[torch.Tensor, ...],
     impl: str,
     cu_seqlens: torch.Tensor | None = None,
+    *,
+    batch_invariant: bool = False,
 ) -> tuple[torch.Tensor, ...]:
     """Run output/state and all input gradients under one shared scalar loss."""
     output, state = chunk_gdn(
@@ -121,6 +123,7 @@ def run_with_gradients(
         cu_seqlens=cu_seqlens,
         output_final_state=True,
         impl=impl,
+        kernel_options={"batch_invariant": batch_invariant},
     )
     assert state is not None
     gradients = torch.autograd.grad(output.float().square().mean() + state.float().square().mean(), inputs)
@@ -237,6 +240,45 @@ def test_fused_chunk_matches_low_precision_reference(
         for sequence, length in enumerate(lengths):
             if length == 0:
                 torch.testing.assert_close(actual[1][sequence], inputs[5][sequence], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("with_state", [False, True])
+def test_batch_invariant_grouped_head_gradients(with_state: bool):
+    """Changing the row count can change ATen's reduction tree over shared Q/K heads."""
+    q, k, v, gate, beta, state = make_inputs(batch=2, tokens=1, key_heads=1, value_heads=64, head_dim=64)
+    for x in (q, k, v, gate, state):
+        x.zero_()
+    beta.fill_(1)
+    # With zero keys, dQ sums the entry states and dK sums the values. The small
+    # middle term survives only if the two unit contributions cancel first.
+    state[:, :3, 0, 0] = torch.tensor([1.0, 2**-25, -1.0], device=q.device)
+    v[:, 0, :, 0] = state[:, :, 0, 0]
+    state[:, 0, 0, 1] = 2
+    v[:, 0, 0, 1] = 3
+
+    def run(batch: int):
+        query, key = q[:batch].requires_grad_(), k[:batch].requires_grad_()
+        output, final = chunk_gdn(
+            query,
+            key,
+            v[:batch],
+            gate[:batch],
+            beta[:batch],
+            state[:batch] if with_state else None,
+            scale=1.0,
+            output_final_state=True,
+            kernel_options={"batch_invariant": True},
+        )
+        assert final is not None
+        dq, dk = torch.autograd.grad(
+            output[..., 0].sum() + final[..., 0, 0].sum() + final[..., 1, 1].sum(), (query, key)
+        )
+        assert dq[0, 0, 0, 1] == (2 if with_state else 0)
+        assert dk[0, 0, 0, 1] == 3
+        return dq, dk
+
+    for alone, batched in zip(run(1), run(2), strict=True):
+        assert torch.equal(alone.view(torch.uint8), batched[:1].view(torch.uint8))
 
 
 def test_fp16_fused_chunk_matches_reference():
@@ -1285,19 +1327,22 @@ def test_backward_cuda_graph_replay(head_dim: int):
         torch.testing.assert_close(result, reference, rtol=0, atol=0)
 
 
-def test_backward_reuses_kernels_across_packed_shapes(triton_compiles):
+@pytest.mark.parametrize("batch_invariant", [False, True])
+def test_backward_reuses_kernels_across_packed_shapes(triton_compiles, batch_invariant):
     """New token and sequence counts launch the Triton backward compiled for an earlier shape."""
     kernels = (
         "chunk_gdn_bwd_dqkwg_kernel",
         "chunk_gdn_bwd_wy_kernel",
         "chunk_gdn_bwd_gate_cumsum_kernel",
     )
+    if batch_invariant:
+        kernels += ("group_sum_kernel",)
     # The first shape may compile every candidate config while tuning; nothing compiles after.
     first_shape: dict[str, int] = {}
     # Sequence and token counts cover Triton's integer classes: one, a multiple of 16, other.
     for lengths in ((70, 58), (64,), (1,), (37, 43, 65), (9,) * 16, (16,) * 16):
         *inputs, cu_seqlens = make_gdn_test_inputs(lengths, key_heads=1, value_heads=2, key_dim=64, requires_grad=True)
-        run_with_gradients(tuple(inputs), "fused", cu_seqlens)
+        run_with_gradients(tuple(inputs), "fused", cu_seqlens, batch_invariant=batch_invariant)
         torch.cuda.synchronize()
         first_shape = first_shape or {name: triton_compiles[name] for name in kernels}
     assert all(first_shape.values()), first_shape

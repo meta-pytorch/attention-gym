@@ -122,9 +122,9 @@ class BackendOptions(TuningOptions, total=False):
 
 
 class SplitOptions(BackendOptions, total=False):
-    """warpdrive plan options of chunk KDA and chunk GDN (``chunk_gdn``'s ``KernelOptions``).
+    """Plan options of chunk KDA and chunk GDN (``chunk_gdn``'s ``KernelOptions``).
 
-    All default to ``False`` and require an explicit ``backend="warpdrive"``. The approximate
+    The split schedules default to ``False`` and require explicit ``backend="warpdrive"``. The approximate
     forgetting-horizon split schedules reject calls with recurrent state; they help only when
     ``B * H`` does not fill the GPU and every head forgets quickly.
     """
@@ -139,9 +139,9 @@ class SplitOptions(BackendOptions, total=False):
     """Keep a sequence's results bitwise independent of its neighbors on the same hardware and
     software. Covers outputs, final states and gradients; paged updates (including KDA replay);
     and staged summaries and ``run``. The default is ``False``: plans follow the packed shape
-    and SM count. With ``True``, both directions scan whole sequences. This can be slower for
-    a few long sequences. For forward calls, set ``"backend": "warpdrive"`` explicitly. Do not
-    combine this option with split schedules.
+    and SM count. With ``True``, warpdrive scans whole sequences and Triton uses pinned packed
+    kernels without autotuning. Both backends scan summaries without splitting. This can be
+    slower for a few long sequences. Do not combine this option with split schedules.
     See "Batch invariance" in ``docs/linear.md``."""
 
 
