@@ -41,4 +41,4 @@ cd attention-gym
 pip install -e .
 ```
 
-Requires PyTorch 2.5+. See the [PyTorch FlexAttention docs](https://docs.pytorch.org/docs/stable/nn.attention.flex_attention.html) for API details.
+Requires PyTorch 2.11+. See the [PyTorch FlexAttention docs](https://docs.pytorch.org/docs/stable/nn.attention.flex_attention.html) for API details.

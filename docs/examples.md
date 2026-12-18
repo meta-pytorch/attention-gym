@@ -69,7 +69,7 @@ python examples/flex_attention/flex_flash_attention.py --mode benchmark   # Just
 python examples/flex_attention/flex_flash_attention.py --mode compare     # Just numerical accuracy
 ```
 
-Reports both numerical accuracy (max absolute error vs FP32 reference) and performance (ms, TFLOPS) for forward and backward passes. Requires PyTorch >= 2.10 and flash-attn with CuTeDSL support.
+Reports both numerical accuracy (max absolute error vs FP32 reference) and performance (ms, TFLOPS) for forward and backward passes. Requires flash-attn with CuTeDSL support.
 
 ## Multi-Head Latent Attention (MLA)
 

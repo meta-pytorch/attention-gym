@@ -24,8 +24,9 @@ path through code that never runs on one thread (for example from one role's bod
 another's) counts too, and a guarded instruction may or may not run: a guarded fence, commit or
 wait completes nothing. A ``tcgen05`` instruction other than the fences, ``commit``, the waits
 and allocation counts as an asynchronous operation, one a commit fences only if it is an
-``mma``, ``cp`` or ``shift``. Calls (other than to ``__assertfail``, which
-does not return) and indirect branches raise ``ValueError``: the check has no call summaries.
+``mma``, ``cp`` or ``shift``. Only two calls have summaries: ``__assertfail`` does not return,
+and ``cudaGraphSetConditional`` returns without affecting the checked operations. Other calls
+and indirect branches raise ``ValueError``.
 So does a module it cannot split into kernels: an unparsed function header, unbalanced braces,
 or no ``.entry`` with a body. Kernels are found independent of line layout.
 Acquire loads (flag spins) are not waits here, and only the teardown's completion of TMEM loads
@@ -104,6 +105,7 @@ _BARRIER_SYNC = re.compile(r"^(?:bar|barrier)(?:\.cta)?\.(?:sync|red)\b")
 _RELEASE = re.compile(r"^(?:st|red|atom)\.(?:\S*\.)?(?:release|acq_rel)\b")
 _COMMITTED = ("tcgen05.mma", "tcgen05.cp", "tcgen05.shift")  # what a tcgen05.commit tracks
 _NORETURN = ("__assertfail",)  # a failed device assert traps
+_TRANSPARENT_CALLS = ("cudaGraphSetConditional",)  # return without affecting the checked operations
 _LABEL = re.compile(r"^([A-Za-z_$][\w$]*):(?!:)\s*(.*)$")
 _LINE_END = re.compile(r"^(?:[A-Za-z_$][\w$]*:(?!:)\s*$|\.file\b)")
 _UINT = r"(?:0[xX][0-9a-fA-F]+|0[bB][01]+|0[0-7]*|[1-9]\d*)"
@@ -314,7 +316,7 @@ def _operands(text: str) -> tuple[str, ...]:
 
 
 def _parse(body: list[str], first: int, files: dict[str, str]):
-    """The instructions and labels of a kernel body. Raises for a call or an indirect branch."""
+    """The instructions and labels of a kernel body. Raises for unknown calls or indirect branches."""
     instrs, labels, source = [], {}, ""
     unchecked_copy_drain = False
     for number, kind, text, scopes in _statements(body, first):
@@ -362,8 +364,12 @@ def _next(instrs, labels, i: int, runs: bool | None) -> list[int]:
         if index is None:
             raise ValueError(f"PTX line {ins.line}: branch to unknown label {target!r}")
         return nxt if runs is False else [index] if runs else [index, *nxt]
-    if op.startswith("call") and _callee(ins) not in _NORETURN:
-        raise ValueError(f"PTX line {ins.line}: calls are not supported (no call summaries)")
+    if op.startswith("call"):
+        callee = _callee(ins)
+        if callee in _TRANSPARENT_CALLS:
+            return nxt
+        if callee not in _NORETURN:
+            raise ValueError(f"PTX line {ins.line}: calls are not supported without a call summary")
     if op.startswith("brx"):
         raise ValueError(f"PTX line {ins.line}: indirect branches are not supported")
     if op in (*_RETURNS, "trap") or op.startswith("call"):
