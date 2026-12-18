@@ -16,6 +16,7 @@ import attn_gym.linear.kda.context_parallel as kda_context_parallel
 from attn_gym.linear import (
     TuningOptions,
     chunk_gdn,
+    gate_transform,
     l2norm,
     paged_chunk_gdn,
     paged_chunk_kda,
@@ -66,6 +67,28 @@ def paged_chunk(operation: Callable, inputs: Callable[[], Tensors], options) -> 
     with torch.no_grad():
         output = operation(q, k, v, gate, beta, state_cache, state_indices, kernel_options=options)
     return output, state_cache
+
+
+def test_batch_invariant_preprocessing(no_benchmarking):
+    """A decode row and its cotangent must survive a change of L2 launch geometry."""
+    torch.manual_seed(42)
+    # Cross 2048 rows and move the target off the first row of the backward tile.
+    x = torch.randn(1, 514, 4, 128, device="cuda", dtype=torch.bfloat16)
+    dy = torch.randn_like(x)
+    a_log, bias = torch.randn(4, device="cuda"), torch.randn(4, 128, device="cuda")
+    options = {"batch_invariant": True}
+
+    def run(start):
+        rows = x[:, start:].requires_grad_()
+        cu = cumulative_sequence_offsets([1] * rows.shape[1])
+        normalized = l2norm(rows, cu_seqlens=cu, kernel_options=options)
+        gate = gate_transform(rows, a_log, bias, kind="bounded", lower_bound=-5, kernel_options=options)
+        (dx_norm,) = torch.autograd.grad(normalized, rows, dy[:, start:])
+        (dx_gate,) = torch.autograd.grad(gate, rows, dy[:, start:].float())
+        return normalized, gate, dx_norm, dx_gate
+
+    for alone, batched in zip(run(x.shape[1] - 1), run(0), strict=True):
+        assert torch.equal(alone.view(torch.uint8), batched[:, -1:].view(torch.uint8))
 
 
 def l2norm_output_and_gradient(options: TuningOptions | None) -> Tensors:

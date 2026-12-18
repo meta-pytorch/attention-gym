@@ -28,6 +28,14 @@ def resolve_impl(impl: Impl | str) -> Impl:
         raise ValueError(f"unknown impl {impl!r}; expected one of {valid}") from None
 
 
+class BatchInvariantOptions(TypedDict, total=False):
+    """Control per-request reproducibility in optimized kernels."""
+
+    batch_invariant: bool
+    """Keep a request's forward results bitwise identical when its batch neighbors change.
+    Defaults to False. See the operation's contract for state, gradients and restrictions."""
+
+
 class TuningOptions(TypedDict, total=False):
     """Kernel tuning control shared by public operations that tune."""
 
@@ -43,6 +51,7 @@ KernelOptionSpec = Mapping[str, tuple[type | tuple[str, ...], object]]
 ``accepted`` is ``bool``, a tuple of allowed strings, or a class checked with ``isinstance``.
 """
 
+BATCH_INVARIANT_OPTION_SPEC: KernelOptionSpec = {"batch_invariant": (bool, False)}
 TUNING_OPTION_SPEC: KernelOptionSpec = {"autotune": (bool, True)}
 
 

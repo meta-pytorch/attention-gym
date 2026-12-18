@@ -23,6 +23,7 @@ import torch
 import torch.nn.functional as F
 
 from attn_gym.linear.types import GateTransform, Impl, resolve_gate_transform, resolve_impl
+from attn_gym.types import BATCH_INVARIANT_OPTION_SPEC, BatchInvariantOptions, validate_kernel_options
 
 _SUPPORTED_FUSED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 
@@ -180,6 +181,7 @@ def gate_transform(
     lower_bound: float | None = None,
     fastmath: bool = True,
     impl: Impl | str = Impl.FUSED,
+    kernel_options: BatchInvariantOptions | None = None,
 ) -> torch.Tensor:
     """Map raw gate projections to per-token natural-log decays.
 
@@ -204,10 +206,14 @@ def gate_transform(
         impl: ``"reference"`` uses ordinary PyTorch. ``"fused"`` uses Triton kernels for both
             kinds and gate shapes on every CUDA architecture and requires FP16, BF16, or FP32
             ``raw_gate``.
+        kernel_options: The fused forward and raw-gate gradient are already pointwise, so
+            ``"batch_invariant": True`` needs no schedule change. Parameter gradients sum over
+            the batch and are not covered. The reference validates but ignores this option.
 
     Raises:
         ValueError: On shape, ``lower_bound``, or unsupported fused configurations.
     """
+    validate_kernel_options(kernel_options, BATCH_INVARIANT_OPTION_SPEC, op_name="gate_transform")
     kind = resolve_gate_transform(kind)
     _validate_gate_inputs(raw_gate, A_log, dt_bias)
     lower_bound = _validate_lower_bound(kind, lower_bound)

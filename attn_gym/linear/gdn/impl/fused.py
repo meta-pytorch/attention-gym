@@ -35,6 +35,7 @@ def _gdn_recurrent_decode_cuda(
     has_initial_state: torch.Tensor | None,
     output: torch.Tensor,
     scale: float,
+    batch_invariant: bool = False,
 ) -> None:
     """Advance one token per sequence with GDN preprocessing fused into the step."""
     heads, value_dim, key_dim = state_cache.shape[1:]
@@ -54,6 +55,7 @@ def _gdn_recurrent_decode_cuda(
         key_heads=key_heads,
         lower_bound=0.0,
         scale=scale,
+        batch_invariant=batch_invariant,
         has_initial_state=has_initial_state,
         op_name="recurrent_gdn_decode",
     )
@@ -71,6 +73,7 @@ def _gdn_recurrent_spec_decode_cuda(
     checkpoint_slots: torch.Tensor,
     output: torch.Tensor,
     scale: float,
+    batch_invariant: bool = False,
 ) -> None:
     """Verify speculative tokens and checkpoint every resulting GDN state."""
     heads, value_dim, key_dim = state_cache.shape[1:]
@@ -88,6 +91,7 @@ def _gdn_recurrent_spec_decode_cuda(
         output,
         key_heads=key_heads,
         scale=scale,
+        batch_invariant=batch_invariant,
         op_name="recurrent_gdn_decode",
     )
 

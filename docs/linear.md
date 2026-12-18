@@ -112,8 +112,8 @@ when few sequences leave the GPU idle and every head forgets quickly; heads that
 uncut. `recurrent_gdn(..., impl="fused")` selects the inference-only Triton scan. Pass
 `kernel_options={"batch_invariant": True}` to `recurrent_gdn` or `recurrent_kda` to make a
 sequence's bits independent of the rest of the batch
-(see [Determinism](determinism.md#kda-determinism)); for the chunk ops, select warpdrive
-explicitly ([Batch invariance](#batch-invariance)). These kernel controls live in
+(see [Determinism](determinism.md#kda-determinism)). The fused decode operations also accept
+this option, including speculative GDN checkpoints. These kernel controls live in
 `kernel_options`, including `{"autotune": False}`, which launches each tuned kernel's pinned
 configuration (see [Autotuned kernels](determinism.md#autotuned-kernels)); options that change the
 math, such as `fastmath`, are keyword arguments.

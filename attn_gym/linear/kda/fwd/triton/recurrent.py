@@ -43,6 +43,7 @@ def _kda_recurrent_decode_cuda(
     lower_bound: float,
     use_lower_bound: bool,
     scale: float,
+    batch_invariant: bool = False,
 ) -> None:
     launch_recurrent_delta_rule_decode(
         packed_qkv,
@@ -59,6 +60,7 @@ def _kda_recurrent_decode_cuda(
         key_heads=state_cache.shape[1],
         lower_bound=lower_bound,
         scale=scale,
+        batch_invariant=batch_invariant,
         has_initial_state=has_initial_state,
         op_name="recurrent_kda_decode",
     )

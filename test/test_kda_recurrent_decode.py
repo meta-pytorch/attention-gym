@@ -121,7 +121,9 @@ def _reference_decode(
     ],
 )
 @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("batch_invariant", [False, True])
 def test_recurrent_decode_matches_reference(
+    batch_invariant: bool,
     dtype: torch.dtype,
     gate_transform: str,
     lower_bound: float,
@@ -148,6 +150,7 @@ def test_recurrent_decode_matches_reference(
         state_indices,
         gate_transform=gate_transform,
         lower_bound=lower_bound,
+        kernel_options={"batch_invariant": batch_invariant},
     )
     expected, expected_cache = _reference_decode(
         packed_qkv,
@@ -283,6 +286,7 @@ def test_decode_launcher_grouped_vector_gate_matches_expanded():
             key_heads=query.shape[1],
             lower_bound=0.0,
             scale=dim**-0.5,
+            batch_invariant=False,
             has_initial_state=None,
             op_name="test",
         )
@@ -373,13 +377,23 @@ def test_recurrent_decode_padding_slots_are_ignored():
     torch.testing.assert_close(state_cache[0], before[0], rtol=0, atol=0)
 
 
-def test_recurrent_decode_key_dim_boundary():
+@pytest.mark.parametrize("batch_invariant", [False, True])
+def test_recurrent_decode_key_dim_boundary(batch_invariant: bool):
     inputs = _decode_inputs(batch=1, heads=1, key_dim=256, value_dim=16, dtype=torch.float32)
     packed_qkv, raw_gate, raw_beta, A_log, dt_bias, _, state_cache, state_indices = inputs
     before = state_cache.clone()
     expected, expected_cache = _reference_decode(packed_qkv, raw_gate, raw_beta, A_log, dt_bias, before, state_indices)
 
-    output = recurrent_kda_decode(packed_qkv, raw_gate, raw_beta, A_log, dt_bias, state_cache, state_indices)
+    output = recurrent_kda_decode(
+        packed_qkv,
+        raw_gate,
+        raw_beta,
+        A_log,
+        dt_bias,
+        state_cache,
+        state_indices,
+        kernel_options={"batch_invariant": batch_invariant},
+    )
     torch.testing.assert_close(output, expected, rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(state_cache, expected_cache, rtol=1e-5, atol=1e-5)
 

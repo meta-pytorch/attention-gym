@@ -10,7 +10,8 @@ from attn_gym._backends.arch import get_device_properties
 from attn_gym._backends.autotune import should_autotune
 from attn_gym._backends.triton.utils import fixed_tree_sum, ptr_offset
 from attn_gym._cu_seqlens import validate_packed_offsets
-from attn_gym.types import TUNING_OPTION_SPEC, TuningOptions, validate_kernel_options
+from attn_gym.linear.types import L2NORM_OPTION_SPEC, L2NormKernelOptions
+from attn_gym.types import validate_kernel_options
 
 # A Triton pointer does not carry tensor shape or stride metadata. The registered-operator
 # boundary keeps runtime stride tuples opaque to Dynamo while preserving ptr_offset indexing.
@@ -276,7 +277,7 @@ def l2norm(
     eps: float = 1e-6,
     *,
     cu_seqlens: torch.Tensor | None = None,
-    kernel_options: TuningOptions | None = None,
+    kernel_options: L2NormKernelOptions | None = None,
 ) -> torch.Tensor:
     """Normalize rows, optionally stopping at a packed device endpoint.
 
@@ -284,14 +285,15 @@ def l2norm(
     output and input gradient. Packed callers must hide the inactive suffix from
     later consumers and parameter reductions.
 
-    ``kernel_options`` is a :class:`attn_gym.types.TuningOptions`: ``"autotune"`` (default
-    ``True``) benchmarks backward tile configurations. ``False`` launches one fixed
+    ``kernel_options={"autotune": True}`` (default) benchmarks backward tile configurations.
+    ``"autotune": False`` or ``"batch_invariant": True`` launches one fixed
     configuration, so the input gradient is reproducible across processes and autotune cache
     states. The forward never autotunes, and it reduces each row in a fixed
     order, so a row's output bits do not depend on the token count, head count, or
     ``cu_seqlens`` shape that select its launch config.
     """
-    autotune = validate_kernel_options(kernel_options, TUNING_OPTION_SPEC, op_name="l2norm")["autotune"]
+    options = validate_kernel_options(kernel_options, L2NORM_OPTION_SPEC, op_name="l2norm")
+    autotune = options["autotune"] and not options["batch_invariant"]
     if not x.is_cuda:
         raise ValueError("l2norm requires a CUDA tensor")
     if x.dtype not in (torch.float16, torch.bfloat16, torch.float32):

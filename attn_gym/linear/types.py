@@ -12,7 +12,15 @@ from typing import Literal, NamedTuple, get_args
 import torch
 
 from attn_gym.linear._delta_rule.constants import DEFAULT_CHUNK_SIZE
-from attn_gym.types import TUNING_OPTION_SPEC, Impl, KernelOptionSpec, TuningOptions, resolve_impl
+from attn_gym.types import (
+    BATCH_INVARIANT_OPTION_SPEC,
+    TUNING_OPTION_SPEC,
+    BatchInvariantOptions,
+    Impl,
+    KernelOptionSpec,
+    TuningOptions,
+    resolve_impl,
+)
 
 
 class StateCheckpoints(NamedTuple):
@@ -179,6 +187,10 @@ class KernelOptions(SplitOptions, total=False):
     backward, and other backends ignore it. See "Operand precision" in ``docs/linear.md``."""
 
 
+class L2NormKernelOptions(TuningOptions, BatchInvariantOptions, total=False):
+    """L2 normalization always fixes forward order. Batch invariance also pins backward."""
+
+
 class RecurrentKernelOptions(TuningOptions, total=False):
     """Options shared by the fused ``recurrent_gdn`` and ``recurrent_kda`` scans."""
 
@@ -186,8 +198,8 @@ class RecurrentKernelOptions(TuningOptions, total=False):
     """Keep output and final-state bits identical across batches on the same GPU model and
     software stack. Defaults to ``False`` for speed; ``"autotune": False`` alone is not enough.
     Token-by-token equivalence requires FP32 state; BF16 state rounds between calls.
-    Autotuning and prefetching remain available. The fused ``recurrent_gdn_decode`` and
-    ``recurrent_kda_decode`` ops do not support this option.
+    Autotuning and prefetching remain available. Fused decode has its own invariant mode;
+    the two operations need not agree bit for bit.
     See ``docs/determinism.md`` for the full contract and performance costs."""
 
 
@@ -197,7 +209,7 @@ SPLIT_OPTION_SPEC: KernelOptionSpec = {
     "backend": (("auto", "fused", "warpdrive"), "auto"),
     "split_backward": (bool, False),
     "split_forward": (bool, False),
-    "batch_invariant": (bool, False),
+    **BATCH_INVARIANT_OPTION_SPEC,
 }
 KERNEL_OPTION_SPEC: KernelOptionSpec = {
     **SPLIT_OPTION_SPEC,
@@ -207,7 +219,8 @@ KERNEL_OPTION_SPEC: KernelOptionSpec = {
     # ``None``: inferred from grad mode at the call (``chunk_forward``, ``chunk_kda_prepare``).
     "exact_recompute": (bool, None),
 }
-RECURRENT_OPTION_SPEC: KernelOptionSpec = {**TUNING_OPTION_SPEC, "batch_invariant": (bool, False)}
+RECURRENT_OPTION_SPEC: KernelOptionSpec = {**TUNING_OPTION_SPEC, **BATCH_INVARIANT_OPTION_SPEC}
+L2NORM_OPTION_SPEC: KernelOptionSpec = {**TUNING_OPTION_SPEC, **BATCH_INVARIANT_OPTION_SPEC}
 
 
 class GateTransform(str, Enum):
@@ -235,6 +248,7 @@ __all__ = [
     "GateTransform",
     "Impl",
     "KernelOptions",
+    "L2NormKernelOptions",
     "RecurrentKernelOptions",
     "ReplayState",
     "SpecDecodeCheckpoints",
