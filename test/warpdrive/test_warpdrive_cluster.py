@@ -782,8 +782,9 @@ def test_cluster_remote_scope_emits_acquire_cluster_waits_and_local_cta_arrives(
 ):
     """remote_scope='cluster' must pair cluster-scope remote arrives with cluster-scope acquire
     waits (both suspend and spin/probe paths), while keeping local-only arrivals CTA-scoped."""
+    from kernel_ptx import dumped_ptx
+
     from attn_gym.warpdrive.ptx_check import capture_ptx
-    from test.warpdrive.kernel_ptx import dumped_ptx
 
     class ScopeProbe(WarpSpecialized):
         def __init__(self, mode: str):
@@ -871,8 +872,9 @@ def test_cluster_acquire_waits_isolated_for_work_ring_and_tmem_teardown(
     requires_blackwell, tmp_path, name, schedule, cluster
 ):
     """Verify cluster-scope acquire waits + remote releases independently for _free_tmem and work_ring."""
+    from kernel_ptx import compile_ptx
+
     from attn_gym.warpdrive.examples.persistent_gemm import compile_persistent_gemm
-    from test.warpdrive.kernel_ptx import compile_ptx
 
     op = PersistentGemm(schedule=schedule, cluster=cluster)
     ptx = compile_ptx(tmp_path, compile_persistent_gemm, op)
