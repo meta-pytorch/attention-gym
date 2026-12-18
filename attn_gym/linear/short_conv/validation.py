@@ -14,6 +14,7 @@ from typing import Any
 
 import torch
 
+from attn_gym._backends.layout import layout_overlaps
 from attn_gym._cu_seqlens import validate_packed_offsets
 from attn_gym.linear._delta_rule.paged_state import validate_has_initial_state, validate_state_indices
 from attn_gym.linear.short_conv.types import CUTEDSL_OPTION_SPEC, ShortConvConfig
@@ -23,6 +24,8 @@ _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 
 
 def _validate_channel_contiguous_input(x: torch.Tensor) -> None:
+    # Unit channel stride lets every backend read x, the largest operand, with vectorized,
+    # coalesced loads.
     if x.dtype not in _SUPPORTED_DTYPES or x.stride(-1) != 1:
         raise ValueError("x must be an FP16, BF16, or FP32 tensor with contiguous channels")
 
@@ -41,8 +44,8 @@ def validate_inputs(
     _validate_channel_contiguous_input(x)
     if weight.ndim != 2 or weight.shape[0] != x.shape[2] or weight.shape[1] < 1:
         raise ValueError(f"weight must have shape [C, W] with W positive, got {tuple(weight.shape)}")
-    if weight.dtype != x.dtype or weight.device != x.device or not weight.is_contiguous():
-        raise ValueError("weight must match x dtype and be contiguous on x.device")
+    if weight.dtype != x.dtype or weight.device != x.device:
+        raise ValueError("weight must match x dtype and be on x.device")
     if cu_seqlens is not None:
         if x.shape[0] != 1:
             raise ValueError("packed cu_seqlens require x to have batch size 1")
@@ -52,19 +55,41 @@ def validate_inputs(
         expected_state = (state_sequences, weight.shape[1] - 1, x.shape[2])
         if initial_state.shape != expected_state:
             raise ValueError(f"initial_state must have shape {expected_state}, got {tuple(initial_state.shape)}")
-        if initial_state.dtype != x.dtype or initial_state.device != x.device or not initial_state.is_contiguous():
-            raise ValueError("initial_state must match x dtype and be contiguous on x.device")
+        if initial_state.dtype != x.dtype or initial_state.device != x.device:
+            raise ValueError("initial_state must match x dtype and be on x.device")
 
 
-def _validate_state_pool(x: torch.Tensor, weight: torch.Tensor, state: torch.Tensor) -> None:
-    """Validate a mutable history pool of compact, non-overlapping ``[W - 1, C]`` slots."""
-    channels = x.shape[-1]
+def _validate_state_pool(x: torch.Tensor, state: torch.Tensor) -> None:
+    """Validate a mutable history pool whose elements occupy distinct memory, in any layout.
+
+    The CuTeDSL kernels also need compact slots (``validate_compact_slots``).
+    """
     if state.dtype != x.dtype or state.device != x.device:
         raise ValueError("state must match x dtype and be on x.device")
-    if state.stride()[1:] != (channels, 1):
-        raise ValueError("state must be contiguous within each [W - 1, C] slot")
-    if state.stride(0) < (weight.shape[1] - 1) * channels:
+    if layout_overlaps(state.shape, state.stride()):
         raise ValueError("state slots must not overlap")
+
+
+def validate_compact_slots(state: torch.Tensor) -> None:
+    """Require each ``[W - 1, C]`` slot of a history pool to be contiguous."""
+    if state.stride()[1:] != (state.shape[2], 1):
+        raise ValueError("state must be contiguous within each [W - 1, C] slot")
+
+
+def validate_contiguous(**tensors: torch.Tensor | None) -> None:
+    """Require the operands the CuTeDSL kernels address as compact arrays to be contiguous."""
+    for name, tensor in tensors.items():
+        if tensor is not None and not tensor.is_contiguous():
+            raise ValueError(
+                f"the CuTeDSL backend requires a contiguous {name}; kernel_options={{'backend': 'fused'}} takes any layout"
+            )
+
+
+def _reject_aliasing(state: torch.Tensor, read_only: tuple[torch.Tensor | None, ...]) -> None:
+    # The predicate is a non-traceable C++ check, so only opaque backend implementations request
+    # it; public graph-visible validation stays structural.
+    if any(tensor is not None and torch._C._overlaps(state, tensor) for tensor in read_only):
+        raise ValueError("the state pool must not alias read-only inputs")
 
 
 def validate_decode_inputs(
@@ -82,15 +107,15 @@ def validate_decode_inputs(
     _validate_channel_contiguous_input(x)
     if weight.ndim != 2 or weight.shape[0] != x.shape[1] or weight.shape[1] < 2:
         raise ValueError(f"weight must have shape [{x.shape[1]}, W] with W >= 2, got {tuple(weight.shape)}")
-    if weight.dtype != x.dtype or weight.device != x.device or not weight.is_contiguous():
-        raise ValueError("weight must match x dtype and be contiguous on x.device")
+    if weight.dtype != x.dtype or weight.device != x.device:
+        raise ValueError("weight must match x dtype and be on x.device")
 
     sequences, channels = x.shape
     slots = sequences if state_indices is None else (state.shape[0] if state.ndim == 3 else -1)
     expected_state = (slots, weight.shape[1] - 1, channels)
     if slots < 1 or state.ndim != 3 or state.shape != expected_state:
         raise ValueError(f"state must have shape {expected_state}, got {tuple(state.shape)}")
-    _validate_state_pool(x, weight, state)
+    _validate_state_pool(x, state)
     if state_indices is not None:
         validate_state_indices(state_indices, sequences, x.device)
     validate_has_initial_state(has_initial_state, sequences, x.device)
@@ -103,8 +128,13 @@ def validate_paged_inputs(
     state_indices: torch.Tensor,
     has_initial_state: torch.Tensor | None,
     cu_seqlens: torch.Tensor | None,
+    *,
+    reject_aliasing: bool = False,
 ) -> None:
-    """Validate multi-token convolution over a mutable paged history pool."""
+    """Validate multi-token convolution over a mutable paged history pool.
+
+    Backend implementations pass ``reject_aliasing=True`` to reject a pool overlapping a read-only input.
+    """
     validate_inputs(x, weight, cu_seqlens)
     if weight.shape[1] < 2:
         raise ValueError("paged causal convolution requires W >= 2; width one carries no history")
@@ -114,9 +144,11 @@ def validate_paged_inputs(
     expected_tail = (weight.shape[1] - 1, channels)
     if state.ndim != 3 or state.shape[1:] != expected_tail or state.shape[0] < 1:
         raise ValueError(f"state must have shape [num_slots, {expected_tail[0]}, {channels}], got {tuple(state.shape)}")
-    _validate_state_pool(x, weight, state)
+    _validate_state_pool(x, state)
     validate_state_indices(state_indices, sequences, x.device)
     validate_has_initial_state(has_initial_state, sequences, x.device)
+    if reject_aliasing:
+        _reject_aliasing(state, (x, weight, state_indices, has_initial_state, cu_seqlens))
 
 
 def validate_config(config: ShortConvConfig, channels: int, name: str) -> None:
@@ -175,7 +207,9 @@ def validate_schedules(options: Mapping[str, Any], channels: int, packed: bool =
 
 __all__ = [
     "resolve_kernel_options",
+    "validate_compact_slots",
     "validate_config",
+    "validate_contiguous",
     "validate_decode_inputs",
     "validate_inputs",
     "validate_paged_inputs",

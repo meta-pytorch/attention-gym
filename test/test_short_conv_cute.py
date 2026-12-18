@@ -2902,6 +2902,8 @@ def test_short_conv_decode_validates_inputs_and_config(paged_short_conv_inputs):
         causal_conv1d_decode(x, weight.cpu(), state, state_indices=slots)
     with pytest.raises(ValueError, match="state must match x dtype"):
         causal_conv1d_decode(x, weight, state.cpu(), state_indices=slots)
+    with pytest.raises(ValueError, match="contiguous within each"):
+        causal_conv1d_decode(x, weight, state.transpose(1, 2).contiguous().transpose(1, 2), state_indices=slots)
     with pytest.raises(ValueError, match="C must be divisible"):
         causal_conv1d_decode(
             x,

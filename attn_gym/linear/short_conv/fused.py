@@ -79,6 +79,17 @@ def batch_rows(base, batch, batch_stride, token_stride, BATCH_ALIGNED: tl.conste
 
 
 @triton.jit
+def layout_strides(strides, compact, USE_INT64_OFFSETS: tl.constexpr):
+    """Type an operand's runtime ``strides``, or its ``compact`` ones when the launcher passed None.
+
+    NOTE [Triton short-convolution specialization] explains why a contiguous operand passes None.
+    """
+    if strides is None:
+        strides = compact
+    return offset_strides(strides, USE_INT64_OFFSETS)
+
+
+@triton.jit
 def row_spans(cu_seqlens, batch, rows, tokens, num_sequences, USE_INT64_OFFSETS: tl.constexpr):
     """Return each row's ``(sequence, first row, length)``.
 
@@ -128,13 +139,12 @@ def window(inputs, span, position, channels, LEADS: tl.constexpr, C: tl.constexp
 
 
 @triton.jit
-def coefficients(weight, channels, C: tl.constexpr, W: tl.constexpr):
+def coefficients(weight, weight_strides, channels, C: tl.constexpr, W: tl.constexpr):
     """Load the FP32 taps of ``channels`` once, as a tuple of ``W`` rows ``[1, BLOCK_C]``."""
     taps = ()
     for tap in tl.static_range(W):
-        taps = taps + (
-            tl.load(weight + ptr_offset((channels, tap), (W, 1)), mask=channels < C, other=0.0).to(tl.float32)[None, :],
-        )
+        tap_weights = tl.load(weight + ptr_offset((channels, tap), weight_strides), mask=channels < C, other=0.0)
+        taps = taps + (tap_weights.to(tl.float32)[None, :],)
     return taps
 
 
@@ -227,6 +237,8 @@ def short_conv_fwd_kernel(
     num_sequences,
     x_batch_stride,
     x_token_stride,
+    weight_strides,
+    state_strides,
     C: tl.constexpr,
     W: tl.constexpr,
     SILU: tl.constexpr,
@@ -241,9 +253,9 @@ def short_conv_fwd_kernel(
     inputs = (
         x_rows,
         x_token_stride,
-        coefficients(weight, channels, C, W),
+        coefficients(weight, layout_strides(weight_strides, (W, 1), USE_INT64_OFFSETS), channels, C, W),
         state,
-        offset_strides(((W - 1) * C, C, 1), USE_INT64_OFFSETS),
+        layout_strides(state_strides, ((W - 1) * C, C, 1), USE_INT64_OFFSETS),
     )
     rows = block * BLOCK_T + tl.arange(0, BLOCK_T)
     span = row_spans(cu_seqlens, batch, rows, tokens, num_sequences, USE_INT64_OFFSETS)
@@ -275,6 +287,8 @@ def short_conv_bwd_kernel(
     x_token_stride,
     grad_batch_stride,
     grad_token_stride,
+    weight_strides,
+    state_strides,
     C: tl.constexpr,
     W: tl.constexpr,
     SILU: tl.constexpr,
@@ -295,8 +309,9 @@ def short_conv_bwd_kernel(
     chunks = ceil_div(tokens, CHUNK)
     batch, chunk, channels = program_tile(chunks, C, BLOCK_C, USE_INT64_OFFSETS)
     x_rows, x_token_stride = batch_rows(x, batch, x_strides[0], x_strides[1], BATCH_ALIGNED)
-    taps = coefficients(weight, channels, C, W)
-    inputs = (x_rows, x_token_stride, taps, state, offset_strides(((W - 1) * C, C, 1), USE_INT64_OFFSETS))
+    taps = coefficients(weight, layout_strides(weight_strides, (W, 1), USE_INT64_OFFSETS), channels, C, W)
+    state_strides = layout_strides(state_strides, ((W - 1) * C, C, 1), USE_INT64_OFFSETS)
+    inputs = (x_rows, x_token_stride, taps, state, state_strides)
     grads = batch_rows(grad_output, batch, grad_strides[0], grad_strides[1], BATCH_ALIGNED)
     zero = tl.zeros((1, BLOCK_C), tl.float32)
     # The input-gradient sums of the W - 1 previous rows.
@@ -379,6 +394,8 @@ def short_conv_state_grad_kernel(
     x_token_stride,
     grad_batch_stride,
     grad_token_stride,
+    weight_strides,
+    state_strides,
     C: tl.constexpr,
     W: tl.constexpr,
     SILU: tl.constexpr,
@@ -389,7 +406,10 @@ def short_conv_state_grad_kernel(
     """Write each sequence's history gradient: the input gradient at positions ``1 - W`` to ``-1``."""
     x_strides = offset_strides((x_batch_stride, x_token_stride), USE_INT64_OFFSETS)
     grad_strides = offset_strides((grad_batch_stride, grad_token_stride), USE_INT64_OFFSETS)
-    state_strides = offset_strides(((W - 1) * C, C, 1), USE_INT64_OFFSETS)
+    weight_strides = layout_strides(weight_strides, (W, 1), USE_INT64_OFFSETS)
+    # The gradient is the launcher's contiguous allocation.
+    grad_state_strides = offset_strides(((W - 1) * C, C, 1), USE_INT64_OFFSETS)
+    state_strides = layout_strides(state_strides, grad_state_strides, USE_INT64_OFFSETS)
     sequence, _, channels = program_tile(1, C, BLOCK_C, USE_INT64_OFFSETS)
     history = tl.arange(0, BLOCK_H)
     zero = tl.zeros(history.shape, tl.int32)
@@ -401,11 +421,11 @@ def short_conv_state_grad_kernel(
         batch = sequence
         span = (zero + sequence, zero, zero + tokens)
     x_rows, x_token_stride = batch_rows(x, batch, x_strides[0], x_strides[1], False)
-    inputs = (x_rows, x_token_stride, coefficients(weight, channels, C, W), state, state_strides)
+    inputs = (x_rows, x_token_stride, coefficients(weight, weight_strides, channels, C, W), state, state_strides)
     grads = batch_rows(grad_output, batch, grad_strides[0], grad_strides[1], False)
     gradient = input_gradient_rows(inputs, grads, span, history - (W - 1), channels, SILU, C, W)
     tl.store(
-        grad_state + ptr_offset((sequence, history[:, None], channels[None, :]), state_strides),
+        grad_state + ptr_offset((sequence, history[:, None], channels[None, :]), grad_state_strides),
         gradient.to(grad_state.dtype.element_ty),
         mask=(history < W - 1)[:, None] & (channels[None, :] < C),
     )
@@ -510,6 +530,11 @@ def padded_rows_need_int64(x: torch.Tensor, padding: int) -> bool:
     return (batch * tokens + padding) * channels >= 2**31
 
 
+def strided_layout(tensor: torch.Tensor | None) -> tuple[int, ...] | None:
+    """The strides a kernel takes for ``tensor``: None when it is absent or contiguous."""
+    return None if tensor is None or tensor.is_contiguous() else tensor.stride()
+
+
 def sequence_count(x: torch.Tensor, cu_seqlens: torch.Tensor | None) -> int:
     return x.shape[0] if cu_seqlens is None else cu_seqlens.shape[0] - 1
 
@@ -521,6 +546,10 @@ def sequence_count(x: torch.Tensor, cu_seqlens: torch.Tensor | None) -> int:
 # 16, or neither). A kernel thus compiles one variant per class combination, never one per size.
 # On GB300 (BF16, B=4, T=4096, C=4096, SiLU) dropping either made the forward 1.46x slower and the
 # fastest backward candidate 3-4% slower.
+# A weight or history (training initial_state) passes its strides as a runtime tuple only when it is
+# not contiguous. A contiguous one passes None and the kernel folds its compact strides from C and
+# W: as runtime values they compiled to more address arithmetic and, for C not a multiple of 16,
+# scalar instead of vector history loads.
 def launch_specialization(x, weight, activation, *operands) -> dict[str, object]:
     channels, width = weight.shape
     return {
@@ -555,6 +584,8 @@ def triton_short_conv_fwd_cuda(
         sequence_count(x, cu_seqlens),
         x.stride(0),
         x.stride(1),
+        strided_layout(weight),
+        strided_layout(initial_state),
         autotune=autotune,
         int64_offsets=padded_rows_need_int64(x, FORWARD_PADDING),
         **launch_specialization(x, weight, activation),
@@ -603,6 +634,8 @@ def launch_backward(
         x.stride(1),
         grad_output.stride(0),
         grad_output.stride(1),
+        strided_layout(weight),
+        strided_layout(initial_state),
         autotune=autotune,
         # The last chunk is padded to a full chunk and looks ahead W - 1 rows.
         int64_offsets=padded_rows_need_int64(x, WEIGHT_GRAD_CHUNK + width - 1),
@@ -615,7 +648,7 @@ def launch_backward(
 
     grad_state = None
     if compute_state_grad:
-        grad_state = torch.empty_like(initial_state)
+        grad_state = initial_state.new_empty(initial_state.shape)
         launch_addressed(
             short_conv_state_grad_kernel[state_grid],
             x,
@@ -629,6 +662,8 @@ def launch_backward(
             x.stride(1),
             grad_output.stride(0),
             grad_output.stride(1),
+            strided_layout(weight),
+            strided_layout(initial_state),
             C=channels,
             W=width,
             SILU=specialization["SILU"],

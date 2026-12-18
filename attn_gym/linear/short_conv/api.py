@@ -20,8 +20,10 @@ from attn_gym.linear.short_conv.reference import final_conv_state
 from attn_gym.linear.short_conv.types import (
     DECODE_KERNEL_OPTION_SPEC,
     KERNEL_OPTION_SPEC,
+    PAGED_KERNEL_OPTION_SPEC,
     ShortConvDecodeKernelOptions,
     ShortConvKernelOptions,
+    ShortConvPagedKernelOptions,
 )
 from attn_gym.linear.short_conv.validation import (
     resolve_kernel_options,
@@ -31,7 +33,7 @@ from attn_gym.linear.short_conv.validation import (
     validate_schedules,
 )
 from attn_gym.linear.types import Impl, resolve_impl
-from attn_gym.types import BATCH_INVARIANT_OPTION_SPEC, BatchInvariantOptions, validate_kernel_options
+from attn_gym.types import validate_kernel_options
 
 
 def _validate_invariant_activation(batch_invariant: bool, activation: str | None) -> None:
@@ -123,8 +125,8 @@ def causal_conv1d(
             and token strides are arbitrary, so slices, permutations, and expanded views are
             read in place except when invariant training needs to pack dense rows.
             Each batch row is convolved as an independent sequence.
-        weight: Contiguous depthwise weights with shape ``[C, W]`` matching
-            ``x`` dtype and device.
+        weight: Depthwise weights with shape ``[C, W]`` matching ``x`` dtype and device, in any
+            layout; the CuTeDSL kernels need them contiguous.
         activation: Optional activation fused into the convolution epilogue and
             recomputed by the backward kernels. ``None`` applies no activation;
             ``"silu"`` is built in and :func:`register_activation` adds custom
@@ -137,8 +139,8 @@ def causal_conv1d(
             represent empty padding slots for static-shape CUDA Graph replay. Only
             output positions before ``L`` are defined.
         initial_state: Optional causal history with shape ``[N, W - 1, C]``, where
-            ``N`` is the dense batch size or the number of packed sequences. Absence
-            is equivalent to an all-zero history.
+            ``N`` is the dense batch size or the number of packed sequences, in any layout; the
+            CuTeDSL kernels need it contiguous. Absence is equivalent to an all-zero history.
         return_final_state: Return the final ``W - 1`` input positions with the output.
         impl: ``"fused"`` (default) runs the kernels that ``kernel_options["backend"]`` selects:
             by default CuTeDSL on NVIDIA GPUs, which needs ``attn-gym[linear]``, and Triton on
@@ -215,7 +217,7 @@ def paged_causal_conv1d(
     cu_seqlens: torch.Tensor | None = None,
     has_initial_state: torch.Tensor | None = None,
     impl: Impl | str = Impl.FUSED,
-    kernel_options: BatchInvariantOptions | None = None,
+    kernel_options: ShortConvPagedKernelOptions | None = None,
 ) -> torch.Tensor:
     """Apply multi-token convolution while advancing a paged history in place.
 
@@ -224,24 +226,25 @@ def paged_causal_conv1d(
             arbitrary, as in a column slice of a fused projection, and are read in place.
             With ``cu_seqlens``, ``B`` must be one and the physical token axis contains
             packed logical sequences.
-        weight: Contiguous depthwise weights ``[C, W]`` with ``W >= 2``.
-        state_cache: Mutable history pool ``[num_slots, W - 1, C]``. Each slot
-            must be compact, while padding between slots is supported. The CuTeDSL
-            kernels need a 16-byte aligned storage base.
+        weight: Depthwise weights ``[C, W]`` with ``W >= 2``, in any layout; the CuTeDSL kernels need
+            them contiguous.
+        state_cache: Mutable history pool ``[num_slots, W - 1, C]`` in any layout whose elements
+            do not overlap. The CuTeDSL kernels need contiguous slots (padding between slots
+            is supported) and a 16-byte aligned storage base.
         state_indices: Contiguous int32 slot indices, one per logical sequence.
             Positive indices must be unique and less than ``state_cache.shape[0]``.
             Non-positive entries produce zero output and leave the pool untouched.
-        activation: ``None``, ``"silu"``, or a name registered for the CuTeDSL kernels.
+        activation: ``None``, ``"silu"``, or a name registered for the CuTeDSL kernels, which
+            the Triton kernels reject.
         cu_seqlens: Optional contiguous int32 packed boundaries ``[N + 1]``.
         has_initial_state: Optional contiguous bool mask with one entry per
             sequence. False entries read zero history before overwriting the slot.
-        impl: ``"fused"`` runs the CuTeDSL kernels on NVIDIA GPUs and, until Triton kernels
-            land for this operation, the PyTorch implementation on ROCm; ``"reference"`` runs
-            the PyTorch implementation on any device.
-        kernel_options: ``{"batch_invariant": True}`` extends :func:`causal_conv1d`'s
-            CuTeDSL output and history guarantee to the updated slots. Both schedules
-            already use the same tap order and a single writer per slot and channel.
-            The PyTorch implementation validates and ignores this option.
+        impl: ``"fused"`` (default) runs the backend ``kernel_options["backend"]`` selects, as for
+            :func:`causal_conv1d`. ``"reference"`` runs the PyTorch implementation on any device.
+        kernel_options: Optional :class:`ShortConvPagedKernelOptions` selecting the backend; the pool
+            advances in place, so nothing is tuned. ``{"batch_invariant": True}`` extends
+            :func:`causal_conv1d`'s CuTeDSL output and history guarantee to the updated slots; the
+            Triton backend rejects it. The PyTorch implementation validates and ignores them.
 
     Returns:
         The activated contiguous output with the same shape and dtype as ``x``. For packed
@@ -252,20 +255,28 @@ def paged_causal_conv1d(
     In the CuTeDSL kernels, batch size, token capacity, and sequence count bind at launch and
     reuse a compiled kernel; the capacity only picks one of two 16-bit schedules, small or large.
     Packed/dense mode, optional-mask presence, channels, width, dtype, activation, schedule, and
-    address width remain specialized.
+    address width remain specialized. The Triton kernels do the same, also specializing whether a
+    dense batch stride is a multiple of 16 elements, and keep :func:`causal_conv1d`'s tap order.
 
     This operation is inference-only. Use :func:`causal_conv1d` for autograd.
     """
     selected_impl = resolve_impl(impl)
-    options = validate_kernel_options(kernel_options, BATCH_INVARIANT_OPTION_SPEC, op_name="paged_causal_conv1d")
+    options = resolve_kernel_options(kernel_options, PAGED_KERNEL_OPTION_SPEC, op_name="paged_causal_conv1d")
     require_inference_only((x, weight, state_cache), _inference_only_message("paged_causal_conv1d"))
-    cutedsl = _cutedsl_backend(selected_impl, x, "paged_causal_conv1d", batch_invariant=options["batch_invariant"])
-    if cutedsl is not None:
-        _validate_invariant_activation(options["batch_invariant"], activation)
-        # The custom op checks the tensor contract.
-        return cutedsl.paged_causal_conv1d_cuda(
-            x, weight, state_cache, state_indices, has_initial_state, cu_seqlens, activation
-        )
+    # The custom ops check the tensor contract.
+    match _select_backend(
+        selected_impl, options["backend"], x, "paged_causal_conv1d", batch_invariant=options["batch_invariant"]
+    ):
+        case "triton":
+            return short_conv_ops.triton_short_conv_paged_forward_op(
+                x, weight, state_cache, state_indices, has_initial_state, cu_seqlens, activation=activation
+            )
+        case "cutedsl":
+            cute = _import_cutedsl("paged_causal_conv1d")
+            _validate_invariant_activation(options["batch_invariant"], activation)
+            return cute.paged_causal_conv1d_cuda(
+                x, weight, state_cache, state_indices, has_initial_state, cu_seqlens, activation
+            )
     validate_paged_inputs(x, weight, state_cache, state_indices, has_initial_state, cu_seqlens)
     return reference.paged_causal_conv1d(
         x,
@@ -299,14 +310,15 @@ def causal_conv1d_decode(
         x: ``[num_sequences, C]`` input, one token per sequence, matching ``weight`` and
             ``state`` in dtype. Channels must be contiguous; the row stride is arbitrary,
             as in a column slice of a fused projection, and rows are read in place.
-        weight: Contiguous depthwise weights ``[C, W]``. ``W >= 2``; a width-1
-            convolution carries no history and needs no update.
+        weight: Depthwise weights ``[C, W]`` in any layout; the CuTeDSL kernel needs them
+            contiguous. ``W >= 2``; a width-1 convolution carries no history and needs no update.
         state: Causal history ``[num_slots, W - 1, C]`` holding each slot's trailing
             ``W - 1`` inputs, oldest first -- the layout :func:`causal_conv1d` takes as
             ``initial_state`` and returns as its final state. Advanced **in place**: the
-            rows shift left and ``x`` becomes the newest. Each slot must be contiguous,
-            but padding between slots is supported. The CuTeDSL kernel needs 16-byte aligned
-            storage, since its launcher cannot realign it without losing the update.
+            rows shift left and ``x`` becomes the newest. Any layout whose elements do not
+            overlap is accepted. The CuTeDSL kernel needs contiguous slots (padding between
+            slots is supported) and 16-byte aligned storage, since its launcher cannot realign
+            it without losing the update.
         activation: ``None``, ``"silu"``, or a name registered for the CuTeDSL kernels with
             :func:`register_activation`.
         state_indices: Optional contiguous int32 slot indices, one per sequence, selecting
