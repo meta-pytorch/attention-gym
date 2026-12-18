@@ -122,7 +122,11 @@ class Tma:
 
 
 class Umma:
-    """Side signalled by one elected ``tcgen05.commit``."""
+    """Side signalled by one elected ``tcgen05.commit``.
+
+    A declared fence acts per thread, so every thread runs it, then the warp's ``bar.warp.sync``
+    orders the lanes' fenced accesses before the elected commit, as for ``Warps``.
+    """
 
 
 class Threads:
@@ -1558,6 +1562,8 @@ class _End:
             )
             if multicast and isinstance(mask, dict):
                 mask = rank_value({r: mask[r] for r in self.ctas}, cluster_rank)
+            if fence:
+                cute.arch.sync_warp()
             with cute.arch.elect_one():
                 if multicast:
                     cute.nvgpu.tcgen05.commit(bar, mask, cluster.cta_group)
