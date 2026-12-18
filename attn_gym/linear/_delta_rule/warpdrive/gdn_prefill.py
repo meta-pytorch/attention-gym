@@ -860,6 +860,9 @@ class GdnPrefill(WarpSpecialized):
         else:
             state_gmem_row = (tid // 32) * 16 + (tid % 32) % 16
             state_row_valid = (tid % 32) < 16
+        # State reads at each item's end. Checkpoints route through paged state, which stores the
+        # final state, so no configuration builds checkpoints alone; keying on them is defensive.
+        reads_end_state = self.store_final_state or params.checkpoints is not None
         total = params.work_count[0]
         tile = unit
         while tile < total:
@@ -931,8 +934,8 @@ class GdnPrefill(WarpSpecialized):
                     )
                 # The last KV GEMM's state: the final state. The next item's KV GEMMs follow
                 # this item's last loads in compute1's order (§7 items 5-7).
-                # Paged calls store final state, so checkpoint reads also retain this fence.
-                skip = None if self.store_final_state else "after"
+                # The item-end state reads (final state, checkpoint) follow this wait.
+                skip = None if reads_end_state else "after"
                 sh = state.wait(skip_fence=skip, reason=AFTER_FENCE_COVERED)
                 tmem.access("state", read=True)
                 store_checkpoint(
@@ -965,6 +968,11 @@ class GdnPrefill(WarpSpecialized):
                         head_o,
                         seed_row,
                     )
+            if cutlass.const_expr(reads_end_state):
+                # The next item's KV GEMMs rewrite the state after the ticket release: complete the
+                # final-state and checkpoint loads (here, outside the guarded stores, which a wait
+                # would split).
+                cute.arch.fence_view_async_tmem_load()
             tile, ticket = self.next_tile(ticket)
         return gate, v, state, qs, cg1, o, ticket
 

@@ -66,6 +66,9 @@ def _when(index: int, n: int, *lines: str) -> str:
         ((STORE, REDUCE), ["proxy"]),  # it completes on an mbarrier: no group to wait for
         ((COPY, COMMIT, "\tcp.async.bulk.wait_group.read 0x0;"), []),
         ((COPY, COMMIT, "\t@ %p1 " + WAIT.strip()), ["exit"]),
+        # Qualifiers in another order (ptxas accepts them): the state spaces still read in order.
+        ((STORE, "\tcp.async.bulk.global.bulk_group.shared::cta [%rd1], [%r4], 16;"), ["proxy", "exit"]),
+        ((STORE, "\tcp.async.bulk.shared::cta.mbarrier::complete_tx::bytes.global [%r4], [%rd1], 16, [%r8];"), []),
     ],
     ids=[
         "fenced-store",
@@ -84,10 +87,28 @@ def _when(index: int, n: int, *lines: str) -> str:
         "reduce-to-cluster",
         "hex-wait",
         "spaced-guard",
+        "store-qualifiers-reordered",
+        "load-qualifiers-reordered",
     ],
 )
 def test_rules(lines, rules):
     assert _rules(*lines) == rules
+
+
+@pytest.mark.parametrize(
+    "copy",
+    [
+        "cp.async.bulk.global.shared.bulk_group [%rd1], [%r4], 16;",
+        "cp.async.bulk.global.shared::cta [%rd1], [%r4], 16;",
+        "cp.async.bulk.global.shared::cta.bulk_group.mbarrier::complete_tx::bytes [%rd1], [%r4], 16;",
+    ],
+    ids=["unqualified-shared", "no-completion", "two-completions"],
+)
+def test_unclassified_bulk_copies_raise(copy):
+    """A bulk copy whose state spaces or completion the check cannot tell raises rather than being
+    skipped."""
+    with pytest.raises(ValueError, match="unrecognized bulk copy"):
+        _rules(STORE, "\t" + copy)
 
 
 @pytest.mark.parametrize("who", [WARP, LANE], ids=["warp", "lane"])
@@ -102,7 +123,7 @@ def test_roles_are_checked_apart(who):
     )
     assert _rules(*lines, block=".reqntid 64, 1, 1") == []
     assert _rules(*lines) == ["proxy"]
-    for block in (".reqntid 64, 2, 1", ".maxntid 64, 1, 1", ".reqntid 48"):
+    for block in (".reqntid 64, 2, 1", ".reqntid 64\n, 2", ".maxntid 64, 1, 1", ".reqntid 48"):
         # %tid.x does not give the lane, the launch may be (32, 2, 1), a warp is partial
         assert _rules(*lines, block=block) == ["proxy"]
     assert _rules(*lines, block=".reqntid 0x40") == []
@@ -126,6 +147,20 @@ def test_a_guard_on_the_thread_id_is_decided():
     )
     assert _rules(*lines, "\t@%p2 " + WAIT.strip(), block=".reqntid 64, 1, 1") == []
     assert _rules(*lines, "\t@!%p2 " + WAIT.strip(), block=".reqntid 64, 1, 1") == ["exit"]
+
+
+@pytest.mark.parametrize(
+    "inner",
+    ["\t.reg .b32 %r8;", "\t.reg .align 4 .b32 %r8;", "\t.reg .b32 %r<0x10>;", ""],
+    ids=["name", "aligned", "range", "outer"],
+)
+def test_a_guard_resolves_registers_by_scope(inner):
+    """A block that declares its own %r8 (by name, aligned, or in a range) leaves the outer one
+    zero, so the fence never runs."""
+    lines = ("\tmov.u32 %r8, 0;", "\t{", inner, "\tmov.u32 %r8, 1;", "\t}", "\tsetp.ne.u32 %p1, %r8, 0;", STORE)
+    assert _rules(*lines, "\t@%p1 " + FENCE.strip(), COPY, COMMIT, WAIT, block=".reqntid 32") == (
+        ["proxy"] if inner else []
+    )
 
 
 def test_only_a_single_result_takes_the_compared_value():

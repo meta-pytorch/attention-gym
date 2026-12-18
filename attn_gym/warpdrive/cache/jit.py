@@ -361,9 +361,11 @@ def jit_cache(
 
     A first argument with a ``__cute_memo__`` dict (a warpdrive kernel) remembers the build
     it was served, keyed by the remaining arguments, so the next call with the same object is a
-    dictionary lookup. The object replaces that dict whenever anything its key reads changes;
-    switching that object's target goes through the normal cache lookup. ``cache_clear()``
-    and a fork remove this function's entries from the memos of all live arguments.
+    dictionary lookup. That lookup restores no trace record, so a call whose other arguments also
+    keep one takes the normal cache lookup. The object replaces that dict whenever anything its
+    key reads changes or it discards the trace record those builds restored; switching that
+    object's target goes through the normal cache lookup. ``cache_clear()`` and a fork remove
+    this function's entries from the memos of all live arguments.
 
     Args:
         persistent: False keeps only the process-local cache.
@@ -509,9 +511,12 @@ def jit_cache(
         memo = getattr(args[0], "__cute_memo__", None) if args else None
         if memo is None or kwargs:
             return lookup(args, kwargs, target)
-        rest = fast_key(args[1:]) if len(args) > 1 else ()
-        if rest is None:
-            return lookup(args, kwargs, target)
+        rest = ()
+        if len(args) > 1:
+            # A memo hit restores no trace record, so other arguments that keep one take the lookup.
+            rest = None if _trace_holders(args[1:], {}) else fast_key(args[1:])
+            if rest is None:
+                return lookup(args, kwargs, target)
         with state_lock:
             last_target, builds = memo.get(memo_token, (None, None))
             if last_target is not target:

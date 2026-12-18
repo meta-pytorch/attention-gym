@@ -191,12 +191,18 @@ What the layer supplies, checks and leaves to you:
     `skip_fence=...` and `skip_teardown_drain(...)` drop redundant `tcgen05` thread-sync work
     ([thread-sync](#thread-sync)); they need a reason and change no check.
 
-    `unchecked(check, reason=...)` accepts `"tma"`, `"fence"`, `"liveness"`, `"bounds"` and
-    `"copy-drain"`. The first four respectively exclude copies through barrier pointers obtained inside the
+    `unchecked(check, reason=...)` accepts `"tma"`, `"fence"`, `"liveness"`, `"bounds"`,
+    `"copy-drain"` and `"tmem-drain"`. The first four respectively exclude copies through barrier pointers obtained inside the
     block, annotated accesses from the fence check, channel/barrier ops from liveness (making
     the kernel unverified), or the indices and view offsets inside the block from a checked
     build's checks. `"copy-drain"` waives the PTX copy-completion diagnostic for one SMEM-to-TMEM
-    copy whose handoff was verified separately. `describe()` records the reason and site.
+    copy whose handoff was verified separately; `"tmem-drain"` waives the PTX
+    [TMEM handoff](dropping-down.md#tmem-loads-and-stores-before-a-handoff) check for the
+    native thread mbarrier arrives inside the block, which it tags in the PTX (it raises for one
+    other than a CTA-scope release on the CTA's own barrier). PTX register names starting
+    `%warpdrive_` and the source file `<warpdrive-unchecked-copy-drain>` are reserved for these
+    two waivers: code that spells one by hand opts out of the check, as the block would.
+    `describe()` records the reason and site.
     Other checks stay active. Leave an access unannotated to exclude it from alias analysis;
     use a span, carried token or raw protocol where the managed form does not fit. None of
     these adds ordering. Trace bookkeeping is process-global: compile in isolated processes,
@@ -223,7 +229,8 @@ What the layer supplies, checks and leaves to you:
     before the teardown rendezvous; the allocator warp fences after it (after a pair's dealloc
     handshake) before `tcgen05.dealloc`. MMAs and copies are not drained there: they complete
     through their commits, which their consumers waited for. In-loop handoffs still need their
-    own completion before the signal (`release_fence="tmem_load"`). Raw waits and signals (`Barriers`, external sides, barrier pointers,
+    own completion before the signal (`release_fence="tmem_load"`, or
+    `cute.arch.fence_view_async_tmem_load()` by hand). Raw waits and signals (`Barriers`, external sides, barrier pointers,
     native named barriers) need `tcgen05_before_thread_sync()`/`tcgen05_after_thread_sync()`
     by hand ([dropping down](dropping-down.md#tcgen05-thread-sync-fences-on-raw-synchronization)).
     Each fence can constrain instruction scheduling or introduce stalls even when redundant. A
@@ -242,8 +249,13 @@ What the layer supplies, checks and leaves to you:
     reason, site and the instructions it dropped; the layer does not prove the skip safe.
     `ptx_check.check_tcgen05_sync` checks every
     intraprocedural PTX path of a compiled kernel for both fences and the teardown drain; it
-    counts a guarded instruction as possibly skipped, rejects calls, and does not check in-loop
-    TMEM completion between threads. With `teardown_barrier=TMEM_TEARDOWN_BARRIER_ID` it also
+    counts a guarded instruction as possibly skipped and rejects calls.
+    `ptx_check.check_tmem_handoffs` checks in-loop completion: it reports a thread
+    `mbarrier.arrive` reachable from that thread's own `tcgen05.ld`/`st` without the matching
+    `tcgen05.wait::ld`/`::st`. It checks every such arrive, managed or raw, whoever waits (a
+    waiter without `tcgen05` operations may pass the handoff on), except
+    the arrives that `unchecked("tmem-drain")` sites tagged; not named-barrier handoffs, nor
+    which columns the waiter accesses. With `teardown_barrier=TMEM_TEARDOWN_BARRIER_ID`, `check_tcgen05_sync` also
     reports a `copy-drain` finding if a `tcgen05.cp` (SMEM to TMEM) has an issuer path to that
     rendezvous with no identifiable completion handoff. A `tcgen05.commit` by itself is not
     an observation of completion. See [what the PTX check recognizes](dropping-down.md#tmem-copy-completion-at-teardown);

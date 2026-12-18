@@ -281,7 +281,8 @@ For every new or ported warpdrive kernel:
 - Capture fresh **production** PTX for each distinct memory/synchronization protocol. Run
   the applicable [repo PTX checks](docs/warpdrive/dropping-down.md) and `cutracer lint`
   from the `drisspg/CUTracer` fork. For TMEM, pass `teardown_barrier=TMEM_TEARDOWN_BARRIER_ID`
-  to `check_tcgen05_sync`. Inspect findings and coverage gaps; a clean lint is not a runtime verdict.
+  to `check_tcgen05_sync`, and run `check_tmem_handoffs(ptx)`. Inspect findings and coverage
+  gaps; a clean lint is not a runtime verdict.
 - For new or changed async handoffs or TMEM lifetimes, trace those boundary cases with
   `cutracer races-run` using a matching fork CLI and native library, then inspect
   `cutracer races-coverage`. Record the revision, inputs and uncovered rules. If the tool

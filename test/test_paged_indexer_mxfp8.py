@@ -308,35 +308,42 @@ def test_checked_paged_mxfp8_score_ring_wrap(monkeypatch):
             )
 
 
-def test_paged_mxfp8_score_handoffs(tmp_path, monkeypatch):
+def test_paged_mxfp8_score_handoffs(tmp_path):
     require_mxfp8_cuda()
-    from cutlass import cute
-
     from attn_gym.sparse.indexer.impl.paged_score_mxfp8 import (
         PagedMXFP8Score,
         compile_paged_mxfp8_score,
     )
-    from attn_gym.warpdrive import compat
+    from attn_gym.testing.warpdrive import code_without_line_info
     from attn_gym.warpdrive.cache.target import compile_target_scope, detect_compile_target
     from attn_gym.warpdrive.named import TMEM_TEARDOWN_BARRIER_ID
     from attn_gym.warpdrive.ptx_check import (
         capture_ptx,
         check_bulk_copies,
         check_tcgen05_sync,
+        check_tmem_handoffs,
         read_ptx,
     )
 
-    monkeypatch.setattr(compat, "COMPILE_OPTIONS", (*compat.COMPILE_OPTIONS, cute.GenerateLineInfo(True)))
     op = PagedMXFP8Score("bfloat16", 4, 128, 64, False)
-    with (
-        compile_target_scope(detect_compile_target(torch.cuda.current_device())),
-        capture_ptx(tmp_path) as out,
-    ):
-        compile_paged_mxfp8_score.__wrapped__(op)
-    (ptx_file,) = out.glob("*.ptx")
-    ptx = read_ptx(ptx_file)
-    findings = check_tcgen05_sync(ptx, teardown_barrier=TMEM_TEARDOWN_BARRIER_ID)
-    findings += check_bulk_copies(ptx)
+
+    def compile_ptx(directory, lineinfo):
+        with (
+            compile_target_scope(detect_compile_target(torch.cuda.current_device())),
+            capture_ptx(directory, lineinfo=lineinfo) as out,
+        ):
+            compile_paged_mxfp8_score.__wrapped__(op)
+        (ptx_file,) = out.glob("*.ptx")
+        return read_ptx(ptx_file)
+
+    ptx, lined = compile_ptx(tmp_path / "production", False), compile_ptx(tmp_path / "lineinfo", True)
+    # Only line information marks the scale copy that unchecked("copy-drain") audits.
+    assert code_without_line_info(lined) == code_without_line_info(ptx)
+    findings = [f for f in check_tcgen05_sync(ptx, teardown_barrier=TMEM_TEARDOWN_BARRIER_ID) if f.rule != "copy-drain"]
+    findings += [
+        f for f in check_tcgen05_sync(lined, teardown_barrier=TMEM_TEARDOWN_BARRIER_ID) if f.rule == "copy-drain"
+    ]
+    findings += check_bulk_copies(ptx) + check_tmem_handoffs(ptx)
     assert not findings, "\n".join(f.describe() for f in findings)
     checks = op.checks()
     assert checks.channels["q"].tma == checks.channels["k"].tma == "verified", op.describe()

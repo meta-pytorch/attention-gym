@@ -133,8 +133,107 @@ cute.arch.mbarrier_arrive(empty)
 
 `attn_gym.warpdrive.ptx_check.check_tcgen05_sync(ptx)` reports every intraprocedural path of a
 compiled kernel's PTX where one is missing, counting a guarded fence, commit or wait as possibly
-skipped and rejecting calls; `capture_ptx(dir)` dumps the PTX of an uncached compile. It does
-not check that an in-loop handoff completed its TMEM loads and stores before the signal.
+skipped and rejecting calls; `capture_ptx(dir)` dumps the PTX of an uncached compile. Every
+check but `copy-drain` reads kernel bodies through one lexer (`ptx_check.statements`) and raises on
+code it cannot classify rather than skipping it; `copy-drain` keeps the PTX reader it was validated
+with ([below](#tmem-copy-completion-at-teardown)). The
+[TMEM handoff check](#tmem-loads-and-stores-before-a-handoff) covers in-loop load and store
+completion before a signal.
+
+### TMEM loads and stores before a handoff
+
+A `tcgen05.ld` returns its registers asynchronously: using them waits for them, but orders no
+memory. Before a signal lets another thread's `tcgen05` write (or the deallocation) reach the
+loaded columns, complete the load with `tcgen05.wait::ld`
+(`cute.arch.fence_view_async_tmem_load()`, or `release_fence="tmem_load"` on a managed
+release) ([ISA 9.7.18.6.4.4-5](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#tcgen05-memory-consistency-model)).
+A store needs `wait::st` likewise. A load followed by a store from the same thread completes
+with the store's wait: `tcgen05.ld.sync.aligned -> tcgen05.st.sync.aligned`, from one warp, is
+pipelined, so the two access TMEM in issue order
+([ISA 9.7.18.6.2](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#tcgen05-memory-consistency-model-pipelined-instructions)).
+That the store's `wait::st` therefore completes the load is our reading: PTX states the order of
+the accesses, and that `wait::st` waits for the thread's prior stores
+([ISA 9.7.18.8.5](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#tcgen05-instructions-tcgen05-wait)),
+not that one wait covers both. Shipped kernels rely on it: most delta-rule kernels and FA4's
+forward complete in-loop loads through a later store's `wait::st` (`store_checkpoint` among
+them). A store followed by a pipelined load, which 9.7.18.6.2 also lists, still needs its own
+`wait::st` here: `wait::ld` waits for prior loads, and the same-thread example of
+[ISA 9.7.18.6.4.2](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#tcgen05-memory-consistency-model-canonical-sync-patterns-non-pipelined-same-thread)
+waits for the store before the load. The checks report that order, a false alarm if the load's
+wait does complete the store; no shipped kernel relies on it. The pairings of 9.7.18.6.2 name
+neither `tcgen05.ld.red` nor the `spcompress` loads: they complete only with
+their own `wait::ld`.
+
+`ptx_check.check_tmem_handoffs(ptx)` reports, per thread and on every intraprocedural path, an
+`mbarrier.arrive` reached from that thread's own `tcgen05.ld`/`st` without the completing
+wait (rule `tmem-drain`). The PTX does not say who waits on a barrier, and a waiter with no
+`tcgen05` operation of its own (a scheduler, a ticket or SMEM consumer) may pass the handoff
+on to a role that has one, so it checks every thread mbarrier arrive (`arrive`, `arrive_drop`,
+with `expect_tx` and remote forms): managed `Threads`/`Warps` signals, raw `Barriers` arrives
+and turnstile passes. It does not check named-barrier handoffs (`sync="named"` rings,
+`NamedBarrier` syncs), which need the same completion, other signals
+(`cp.async.mbarrier.arrive`, `barrier.cluster.arrive`, `mbarrier.complete_tx`, `st.async`
+and `red.async` with `mbarrier::complete_tx`, release stores, `tcgen05.commit`), nor which
+columns a waiter accesses. The arrive of a managed signal, a turnstile pass or a TMA stage's
+arming carries the location of the role's call, so its finding names that line.
+
+Complete the access: PTX requires the thread's `wait::ld` (or `wait::st`) between its last
+access and the arrive, whatever ptxas emits for it. Put it just before the signal, outside a branch that guards the access:
+inside, it splits a basic block and can change register allocation. Keep the waiver for an arrive where completing is not wanted and no `tcgen05`
+operation can reach the cells before a later completed signal from the loader; name that chain
+in the reason:
+
+`kda_bprop_summary` waives its two `dscale` releases this way: CG1 releases `dscale` right
+after storing D and D16, but that release only frees CG0's SMEM slot, and the MMA warp reaches
+D and D16 only after CG1's next `trip` release, whose `release_fence` waits for the stores:
+
+```python
+with unchecked("tmem-drain", reason=DSCALE_HANDS_NO_TMEM), dscale.consume() as dh:
+    ...  # tcgen05.st of D and D16
+th.release()  # trip: wait::st, then the arrive the MMA warp waits on
+```
+
+`kda_bprop` waives cg2's `dstate` release, which follows its `state_in` loads: that release only
+lets cg1 acquire `dstate` and write regions cg2 has not loaded, and only cg0 writes the
+`state_in` columns, after acquiring the stage that cg2's `state_in` release frees; that release's
+`release_fence` waits for the loads right after the waived arrive.
+
+The waiver tags each native thread mbarrier arrive inside its block in the PTX itself: it emits
+the same instruction as inline assembly whose state register, declared in a scope of its own, is
+named `%warpdrive_tmem_drain`:
+
+```
+{
+	.reg .b64 %warpdrive_tmem_drain;
+	mbarrier.arrive.shared.b64 %warpdrive_tmem_drain, [%r1], %r2;
+}
+```
+
+ptxas compiles it to the code of the arrive it replaces, since the state is unused. The asm has
+side effects and clobbers memory, so LLVM moves no memory access, fence or other side effect
+across it, as the arrive's release needs. `check_tmem_handoffs` skips every arrive so tagged. The
+tag is the waiver, as the `unchecked` block is in the source: production and line-info builds
+carry the same tags, so check production PTX, and the PTX alone decides, also for a build
+restored from the compile cache. Each copy the compiler leaves of a waived arrive (an unrolled
+or duplicated one) is skipped; one it eliminates leaves nothing to check.
+
+The block tags only a native CTA-scope release arrive on the CTA's own barrier
+(`cute.arch.mbarrier_arrive` without a peer rank, or a managed `Threads`/`Warps` signal), and
+raises for another form (a relaxed, cluster-scope, remote or multicast arrive). An arrive written
+as inline PTX (`cute.arch.inline_ptx`) keeps its spelling, so the check still reads it. The block
+may enclose any traced code, in a role or after `run_roles()`. `describe()` lists the site, its
+role, the reason and the number of arrives it tagged, and reports a block that tagged none as a
+stale opt-out. In a compile of several kernels, a block after one kernel's `run_roles()` and before
+the next one's `begin_roles()` is listed for the first. Blocks after `run_roles()` are listed only
+for a compile through `compile_tvm_ffi` (a `@jit_cache` compile function), whose end closes the
+last kernel's epilogue; a direct `cute.compile` lists only the blocks up to `run_roles()`, and a
+later cache hit on a `compile_tvm_ffi` build gives the kernel that build's full list. The tags,
+and so the check's verdict, are the same either way.
+
+PTX names starting `%warpdrive_` are reserved for these tags, as is the source file of the
+`copy-drain` waiver (`<warpdrive-unchecked-copy-drain>`, [below](#tmem-copy-completion-at-teardown)):
+no compiler emits them, so the checks read one as the waiver. Code that spells one by hand (a
+register in inline PTX, an explicit `ir.Location`) opts out of the check as the block would.
 
 ### TMEM copy completion at teardown
 
@@ -173,7 +272,8 @@ Always inspect the named copy, commit and wait. If the checker cannot recognize 
 you have verified, enclose just its SMEM-to-TMEM `cute.copy` (or the helper issuing it) in
 `with unchecked("copy-drain", reason=...):`. Name the issuing thread’s commit and the wait
 that observes it before teardown. The waiver is attached to the native copy, not its role,
-helper name, or teardown barrier. Capture PTX with line information (`CUTE_DSL_LINEINFO=1`
+helper name, or teardown barrier: it gives the copy a location in the reserved source file
+`<warpdrive-unchecked-copy-drain>`. Capture PTX with line information (`CUTE_DSL_LINEINFO=1`
 before compilation) so the checker can identify that instruction. Without an unambiguous
 location it checks the copy as usual. Other copies and fence and load/store checks are
 unaffected. This is a manual audit, not a synchronization primitive.
@@ -198,7 +298,10 @@ qh = q.wait()
 `"before"` part is the handle's closing signal, so a `with` block takes it from the opening
 call. `skip_fence=None` ignores `reason`, which keeps a configuration-dependent skip one call.
 `tmem.skip_teardown_drain("load"|"store"|"both", reason=...)` drops a role's TMEM teardown
-waits when it issues no access of that kind or completes the last one on every path. Run
+waits when it issues no access of that kind or completes the last one on every path. The drain
+rule counts an access completed as `check_tmem_handoffs` does
+([above](#tmem-loads-and-stores-before-a-handoff)): a `tcgen05.ld` followed by a pipelined
+`tcgen05.st` of the same thread completes with that store's `wait::st`. Run
 `check_tcgen05_sync` on every configuration the skips depend on: the layer records them in
 `describe()` but does not prove them ([thread-sync](guarantees.md#thread-sync)).
 
@@ -210,12 +313,24 @@ A role that stores to shared memory and TMA-stores it by hand needs
 `ptx_check.check_bulk_copies(ptx)` reports a thread that can reach a bulk copy out of its CTA's
 shared memory (a TMA store, a `cp.async.bulk` or `cp.reduce.async.bulk`) from its own
 shared-memory store without the fence, or can return without the commit and wait.
+`ptx_check.bulk_copy(opcode)` classifies a bulk copy by its qualifiers, in any order, into its
+destination and source state spaces and its completion; the check raises on a bulk copy it
+cannot classify that way (an unqualified `.shared`, say).
 
 The check leaves out the paths that a test of the thread ID rules out, so a store in one role
 and a copy in another are not paired, and a store under `if warp == 0` meets its wait under a
-second `if warp == 0`. That needs a one-dimensional `.reqntid` block; a condition on data or
+second `if warp == 0`. That needs a one-dimensional `.reqntid` block (read as its whole
+dimension list, across lines too), where `%tid.y` and `%tid.z` are 0 and `%ntid` is `(N, 1, 1)`, so
+a warp index computed from the linear thread ID is decided too; a condition on data or
 `elect.sync` is taken both ways, so a copy and its wait under two tests of such a condition are
-reported. It does not compare the stored and the copied buffers, does not see another thread's
+reported. Values follow each path, so a register that a later loop reuses keeps its value on the
+paths before. A register declared inside a brace block (an inline-asm `.reg`) is its own
+register, apart from any outer one of the same name; one declared with a special register's name
+(`%laneid`, `%tid`) is an ordinary register, not the hardware one. A predicate constant is true
+when nonzero, and a signed narrow result is sign-extended into its wider destination.
+`check_tmem_handoffs` decides guards the same way. A declaration
+or statement the check cannot parse raises. It does not compare the stored and the copied
+buffers, does not see another thread's
 store or one through a generic address, and treats only the kernel's return as the end of a
 role.
 

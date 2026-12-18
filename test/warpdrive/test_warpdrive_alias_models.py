@@ -12,6 +12,7 @@ import pytest
 pytest.importorskip("cutlass.cute")
 
 import cutlass
+from cuda.bindings import driver as cuda
 from cutlass import cute
 from protocol_probe import compile_probe, compile_quietly
 from test_warpdrive_thread_sync import _ld, _st
@@ -38,6 +39,7 @@ from attn_gym.warpdrive import (
     role,
 )
 from attn_gym.warpdrive.alias import RoleEvents, completion
+from attn_gym.warpdrive.cache import jit_cache, make_fake_compact_tensor
 from attn_gym.warpdrive.protocol import Event
 
 
@@ -1190,6 +1192,45 @@ def test_alias_verdicts(case):
     text = alias_section(op)
     assert status(op, pair) == expected, text
     assert re.search(evidence, text), text
+
+
+@jit_cache(persistent=False)
+def compile_directly(op):
+    """A direct ``cute.compile`` of a probe, whose trace record is ready but not final."""
+    unused = make_fake_compact_tensor(cutlass.Int32, (1,), assumed_align=4)
+    return cute.compile(op, unused, cutlass.Int32(1), cuda.CUstream(0))
+
+
+def test_cache_hits_keep_a_direct_compiles_reports(requires_blackwell):
+    """A ``jit_cache`` function around a direct ``cute.compile`` reports the alias diagnostic
+    once: the hits, by keyword so that each takes the cache lookup, keep the instance's reports and
+    report nothing, even when the diagnostic becomes an error."""
+    compile_directly.cache_clear()
+    op = RingTmemHandoff(1, waited=False)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        for _ in range(4):
+            compile_directly(op=op)
+    assert sum("alias diagnostic" in str(w.message) for w in caught) == 1
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message="warpdrive: alias diagnostic")
+        compile_directly(op=op)
+    assert compile_directly.cache_info().hits == 4
+
+
+def test_a_cached_build_after_a_direct_compile_reports_nothing_again(requires_blackwell):
+    """A cache hit on a ``compile_tvm_ffi`` build gives an instance that a direct
+    ``cute.compile`` traced the build's final record without reporting the alias diagnostic again:
+    the compile reported it, and the hit serves the build even when the diagnostic is an error."""
+    compile_probe.cache_clear()
+    built, alias = compile_quietly(RingTmemHandoff(1, waited=False))
+    assert len(alias) == 1
+    op = RingTmemHandoff(1, waited=False)
+    _, alias = compile_quietly(op, compile_directly.__wrapped__)
+    assert len(alias) == 1
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message="warpdrive: alias diagnostic")
+        assert compile_probe(op) is built
 
 
 def _event(kind: str, where: tuple = (), /, **data) -> Event:

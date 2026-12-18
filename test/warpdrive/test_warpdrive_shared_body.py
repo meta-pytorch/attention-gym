@@ -144,6 +144,14 @@ def compile_toy(op):
     return compile_tvm_ffi(op, ring, named, local, trace, name=name)
 
 
+def _compile_directly(op):
+    """A direct ``cute.compile`` of the toy, outside ``compile_tvm_ffi``."""
+    ring = make_fake_compact_tensor(Int32, (EPOCHS,), assumed_align=4)
+    local = make_fake_compact_tensor(Int32, (K * THREADS, 4), assumed_align=4)
+    trace = make_fake_compact_tensor(cutlass.Int64, (cute.sym_int(),))
+    return cute.compile(op, ring, ring, local, trace, cuda.CUstream(0))
+
+
 def _outputs():
     out_ring = torch.full((EPOCHS,), -1, dtype=torch.int32, device="cuda")
     out_local = torch.full((K * THREADS, 4), -1, dtype=torch.int32, device="cuda")
@@ -193,16 +201,22 @@ def test_shared_body_compiles_one_body(requires_blackwell, tmp_path):
         assert all(f"cons[{j}]" in text for j in range(K))
         users = op._ws_results.named_users
         assert [users[f"ex[{j}]"]["sync"] for j in range(K)] == [[f"cons[{j}]"] for j in range(K)]
-        ring = make_fake_compact_tensor(Int32, (EPOCHS,), assumed_align=4)
-        local = make_fake_compact_tensor(Int32, (K * THREADS, 4), assumed_align=4)
-        trace = make_fake_compact_tensor(cutlass.Int64, (cute.sym_int(),))
-        compiled = cute.compile(SharedToy(shared), ring, ring, local, trace, cuda.CUstream(0))
+        compiled = _compile_directly(SharedToy(shared))
         obj = bytes(_aot_support.export_module_to_bytes(compiled.ir_module, format="o", opt_level=3, enable_pic=True))
         cubin = tmp_path / f"toy{int(shared)}.cubin"
         cubin.write_bytes(obj[[m.start() for m in re.finditer(b"\x7fELF", obj)][1] :])
         sass = subprocess.check_output([disassembler, str(cubin)], text=True)
         waits[shared] = sass.count("SYNCS.PHASECHK.TRANS64.TRYWAIT")
     assert waits[True] < waits[False]
+
+
+def test_direct_compile_names_the_barrier_users(requires_blackwell):
+    """A direct ``cute.compile`` finishes the trace, so ``describe()`` names each instance's
+    named-barrier users."""
+    op = SharedToy(True)
+    _compile_directly(op)
+    text = op.describe()
+    assert all(f"sync by cons[{j}]" in text for j in range(K)), text
 
 
 @pytest.mark.parametrize("placement", ["ascending", "gapped"])

@@ -342,6 +342,20 @@ def decode():
     return pytest.importorskip("attn_gym.warpdrive.examples.fa4_decode_swapab")
 
 
+@pytest.mark.parametrize("kernel, tile_hq", [("SwapABDecode", 32), ("SwapABDecode", 8), ("SharedKVDecode", 8)])
+def test_decode_ptx_handoffs(requires_blackwell, decode, tmp_path, kernel, tile_hq):
+    """Every thread signal of the decode kernel follows the completion of the thread's TMEM
+    loads and stores (``ptx_check.check_tmem_handoffs``); compile-only."""
+    from attn_gym.warpdrive.ptx_check import capture_ptx, check_tmem_handoffs, read_ptx
+
+    with warnings.catch_warnings(), capture_ptx(tmp_path) as out:
+        warnings.simplefilter("ignore")
+        decode.compile_decode.__wrapped__(getattr(decode, kernel)(tile_hq))
+    (path,) = out.glob("*.ptx")
+    findings = check_tmem_handoffs(read_ptx(path))
+    assert not findings, "\n".join(f.describe() for f in findings)
+
+
 def reference_partials(q, k, v, splits, used, counts, tile_n=256):
     """fp32 split partials of FA4's split rule over ``tile_n``-token blocks; (O, LSE, owned)."""
     b, _, h, d = q.shape

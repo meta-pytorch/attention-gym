@@ -13,7 +13,7 @@ Connect them with channels:
 
 ```python
 self.ab = Ring(3, Tma((128 + 256) * 64 * 2), Umma)
-self.acc = Ring(1, Umma, Threads)
+self.acc = Ring(1, Umma, Threads, release_fence="tmem_load")
 ```
 
 You (your agent) still choose the tiles, layouts, warps and register budgets. warpdrive handles the barrier
@@ -63,7 +63,7 @@ class Gemm(WarpSpecialized):  # excerpt; other roles and the kernel prologue are
         a = self.smem_plan.buffer("A", cutlass.BFloat16, align=1024)
         b = self.smem_plan.buffer("B", cutlass.BFloat16, align=1024)
         self.ab = Ring(3, Tma((128 + 256) * 64 * 2), Umma, buffer={"A": a, "B": b})
-        self.acc = Ring(1, Umma, Threads)
+        self.acc = Ring(1, Umma, Threads, release_fence="tmem_load")
         self.tmem_plan = TmemPlan().region("acc", 256)
         self.work = WorkStream(schedule=OneShot())
 

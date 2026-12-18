@@ -87,6 +87,11 @@ Follow the guide's lifecycle, prologue and launch sections. In particular:
   ([hand-written TMA stores](../../../docs/warpdrive/dropping-down.md#hand-written-tma-stores));
   run `ptx_check.check_bulk_copies` on the kernel's PTX to find a missing one. A TMEM ring
   whose stage is reused declares `release_fence="tmem_load"` when its consumer loads from it.
+  Run `ptx_check.check_tmem_handoffs(ptx)` to find a thread mbarrier arrive before the thread's
+  TMEM loads or stores completed. Complete them with `cute.arch.fence_view_async_tmem_load()`
+  (or `_store()`) between the last access and the arrive, outside a guarded branch, which it
+  would split; `unchecked("tmem-drain", reason=...)` naming the ordering chain is the exception,
+  and the check skips the arrives it tagged. The check does not cover named-barrier handoffs.
 
 ## Validate and hand back
 

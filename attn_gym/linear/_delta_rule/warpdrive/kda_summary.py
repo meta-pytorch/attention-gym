@@ -823,6 +823,9 @@ class KdaSummary(WarpSpecialized):
                             spin_wait(tstate + chain + SACC_R + (n_upd & 1), (n_upd >> 1) & 1)
                     n_upd += 1
                 self.store_states(params, geo, piece, head, write_end, seqlen)
+                # The next item's GEMMs rewrite H and M after the ticket release: complete the
+                # state loads (here, not in store_states' guarded branch, which it would split).
+                cute.arch.fence_view_async_tmem_load()
                 sched, tile = next_tile(sched)
             work.advance()
         return raw, beta, exchange, sched, work

@@ -99,7 +99,7 @@ The GEMM constructor contains these declarations (an excerpt, not a standalone k
 
 ```python
 self.ab = Ring(ab_stages, Tma(stage_bytes), Umma, buffer={"A": a, "B": b})
-self.acc = Ring(acc_stages, Umma, Threads)
+self.acc = Ring(acc_stages, Umma, Threads, release_fence="tmem_load")
 self.tmem_plan = TmemPlan().region("acc", tile_n, acc_stages)
 self.work = WorkStream(schedule=OneShot())
 ```
@@ -109,6 +109,8 @@ self.work = WorkStream(schedule=OneShot())
 - `stage_bytes` counts TMA's A and B writes for **one stage**. At the default tile size it is
   `(128 + 256) * 64 * 2` bytes for BF16. Do not multiply by ring depth.
 - `self.acc` controls the accumulator lifetime; `TmemPlan` allocates its TMEM columns.
+  `release_fence="tmem_load"` completes the epilogue's `tcgen05.ld` before its release lets the
+  MMA overwrite the stage: a register dependency on the loaded values orders no memory.
 - Parameter names connect roles: `ab: Producer` and `ab: Consumer` both bind to `self.ab`.
 
 `@role(warps=4)` names warp **index 4**, not four warps. Use `warps=range(4)` for warps 0–3.
