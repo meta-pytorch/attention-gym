@@ -71,6 +71,19 @@ CHAIN_FILL_COST = 1.5
 # same table from the lengths, so the forward hands its backward its chain's X and M
 # (``saved_states``), never uncut-forward entry states.
 
+# NOTE [Paired dead-zone chain]
+# At CHAIN_MIN_PIECES_REVERSE <= num_sm // (num_seqs * heads_out) < CHAIN_MIN_PIECES (two slots
+# per sequence and head) the backward may chain two pieces but the forward does not, so a training
+# step can pair an uncut forward with a backward that rebuilds the summaries and forward state
+# chain itself.
+# A driver may pass ``paired_tokens`` for a forward that saves its piece states and the
+# backward reading them: both then take the length-aware table, so the forward keeps its X and M
+# and the backward runs neither the summary nor the forward state chain. It wins on skewed packs
+# (the long sequence no longer scans serially) and, from a minimum mean length, on balanced ones.
+# A forward that saves nothing never takes it: lengths stay on the device, and there a balanced
+# pack runs the d_v split 1.2-1.6x faster than any chain while a skewed pack of the same shape
+# runs the chain several times faster, so no shape rule serves both.
+
 
 class ChainCost(NamedTuple):
     """One driver direction's chain cost; see NOTE [Chain plan cost]."""
@@ -192,14 +205,26 @@ def _chain_pieces(
     return pieces if saved >= cost.overhead_tokens else 0
 
 
+def _mean_reaches(tokens: int, num_seqs: int, min_mean_tokens: int | None) -> bool:
+    """Whether the pack's mean length reaches ``min_mean_tokens``; never when it is None."""
+    return min_mean_tokens is not None and tokens >= min_mean_tokens * max(1, num_seqs)
+
+
+def paired_dead_zone_chain(
+    tokens: int, num_seqs: int, heads_out: int, num_sm: int, min_mean_tokens: int | None
+) -> bool:
+    """Whether the shape takes the paired dead-zone chain (NOTE [Paired dead-zone chain])."""
+    if not _mean_reaches(tokens, num_seqs, min_mean_tokens):
+        return False
+    return CHAIN_MIN_PIECES_REVERSE <= num_sm // (max(1, num_seqs) * heads_out) < CHAIN_MIN_PIECES
+
+
 def length_aware_chain(tokens: int, num_seqs: int, heads_out: int, num_sm: int, min_mean_tokens: int | None) -> bool:
     """Whether the shape takes the length-aware chain (NOTE [Length-aware chain plan])."""
-    num_seqs = max(1, num_seqs)
     return (
-        min_mean_tokens is not None
+        _mean_reaches(tokens, num_seqs, min_mean_tokens)
         and num_sm // heads_out >= 2
-        and num_sm // (num_seqs * heads_out) < CHAIN_MIN_PIECES_REVERSE
-        and tokens >= min_mean_tokens * num_seqs
+        and num_sm // (max(1, num_seqs) * heads_out) < CHAIN_MIN_PIECES_REVERSE
     )
 
 
@@ -212,6 +237,12 @@ class PieceTable(NamedTuple):
     span_budget: int = 0
 
 
+def _length_aware_table(num_seqs: int, heads_out: int, num_sm: int) -> PieceTable:
+    """The length-aware chain's table: an SM budget per head (NOTE [Length-aware pieces])."""
+    budget = num_sm // heads_out
+    return PieceTable(min_piece_slots(num_seqs, budget), budget)
+
+
 def _chain_table(
     tokens: int,
     num_seqs: int,
@@ -220,17 +251,20 @@ def _chain_table(
     b_t: int,
     cost: ChainCost,
     length_aware_tokens: int | None,
+    paired_tokens: int | None,
     *,
     reverse: bool,
 ) -> PieceTable | None:
-    """The exact chain's table if it pays, else the length-aware chain's for packs of a mean
+    """The length-aware table for the paired dead-zone chain (NOTE [Paired dead-zone chain]),
+    else the exact chain's table if it pays, else the length-aware chain's for packs of a mean
     length of at least ``length_aware_tokens`` (NOTE [Length-aware chain plan]), else None."""
+    if paired_dead_zone_chain(tokens, num_seqs, heads_out, num_sm, paired_tokens):
+        return _length_aware_table(num_seqs, heads_out, num_sm)
     pieces = _chain_pieces(tokens, num_seqs, heads_out, num_sm, b_t, cost, reverse=reverse)
     if pieces:
         return PieceTable(num_seqs * pieces)
     if length_aware_chain(tokens, num_seqs, heads_out, num_sm, length_aware_tokens):
-        budget = num_sm // heads_out
-        return PieceTable(min_piece_slots(num_seqs, budget), budget)
+        return _length_aware_table(num_seqs, heads_out, num_sm)
     return None
 
 
@@ -257,8 +291,10 @@ class ForwardPlan:
         b_t: int,
         chain_cost: ChainCost,
         length_aware_tokens: int | None = None,
+        paired_tokens: int | None = None,
     ):
-        """The chain of ``_chain_table``, else uncut."""
+        """The chain of ``_chain_table``, else uncut. Pass ``paired_tokens`` only for a forward
+        that saves its piece states for the backward (NOTE [Paired dead-zone chain])."""
         num_sm = _num_sm(device)
         table = _chain_table(
             tokens,
@@ -268,6 +304,7 @@ class ForwardPlan:
             b_t,
             chain_cost,
             length_aware_tokens,
+            paired_tokens,
             reverse=False,
         )
         if table:
@@ -313,10 +350,22 @@ class BackwardPlan:
         b_t: int,
         chain_cost: ChainCost,
         length_aware_tokens: int | None = None,
+        paired_tokens: int | None = None,
     ):
-        """See ``ForwardPlan.for_shape``; pass the forward's ``length_aware_tokens``."""
+        """See ``ForwardPlan.for_shape``; pass the forward's ``length_aware_tokens``, and its
+        ``paired_tokens`` only when reading the piece states that forward saved."""
         num_sm = _num_sm(device)
-        table = _chain_table(tokens, num_seqs, heads_out, num_sm, b_t, chain_cost, length_aware_tokens, reverse=True)
+        table = _chain_table(
+            tokens,
+            num_seqs,
+            heads_out,
+            num_sm,
+            b_t,
+            chain_cost,
+            length_aware_tokens,
+            paired_tokens,
+            reverse=True,
+        )
         return cls(table, num_sm)
 
     @classmethod
@@ -428,7 +477,16 @@ def saved_state_views(
     return {"state_x": view[:slots], "state_m": view[slots:rows]}
 
 
-def saved_rows_bound(tokens, num_seqs, heads_out: int, device, length_aware_tokens: int | None, *, entries: bool):
+def saved_rows_bound(
+    tokens,
+    num_seqs,
+    heads_out: int,
+    device,
+    length_aware_tokens: int | None,
+    *,
+    entries: bool,
+    paired_tokens: int | None = None,
+):
     """Rows that hold ``saved_rows`` of every pack of ``tokens`` tokens in ``num_seqs``
     sequences, without reading any plan: both may be symbolic sizes under ``torch.compile``,
     and nothing here guards on them.
@@ -442,6 +500,8 @@ def saved_rows_bound(tokens, num_seqs, heads_out: int, device, length_aware_toke
       ``length_aware_tokens`` (NOTE [Length-aware chain plan]). Shorter packs there get two
       sentinel rows: PyTorch's tensor metadata guards on whether a buffer is empty, so an
       empty one would compile them a second graph.
+    - At two slots, the paired dead-zone chain's ``X`` and ``M`` for packs of a mean length of
+      at least ``paired_tokens`` (NOTE [Paired dead-zone chain]), two sentinel rows below it.
     """
     num_sm = _num_sm(device)
     slots = num_sm // (num_seqs * heads_out)
@@ -451,6 +511,11 @@ def saved_rows_bound(tokens, num_seqs, heads_out: int, device, length_aware_toke
     forward_chains = torch.sym_min(1, slots // CHAIN_MIN_PIECES)
     rows = wave * (backward_chains + forward_chains if entries else 2 * forward_chains)
     budget = num_sm // heads_out
+    if paired_tokens is not None:
+        # 1 exactly when the backward chains and the forward does not.
+        dead_zone = backward_chains - forward_chains
+        long_enough = torch.sym_min(1, tokens // (num_seqs * paired_tokens)) if paired_tokens else 1
+        rows = torch.sym_max(rows, 2 * dead_zone * torch.sym_max(1, (num_seqs + budget) * long_enough))
     if length_aware_tokens is None or budget < 2:
         return rows
     long_enough = torch.sym_min(1, tokens // (num_seqs * length_aware_tokens)) if length_aware_tokens else 1

@@ -168,7 +168,7 @@ def test_chain_checkpoints(monkeypatch, family, table, shared, variant):
     family = FAMILIES[family]
     stop = lengths[1]
     sm = torch.cuda.get_device_properties().multi_processor_count
-    monkeypatch.setattr(family.driver.ForwardPlan, "build", lambda *_: family.driver.ForwardPlan(pieces, 1, sm))
+    monkeypatch.setattr(family.driver.ForwardPlan, "build", lambda *_, **__: family.driver.ForwardPlan(pieces, 1, sm))
     inputs = family.make_inputs(lengths, 2)
     for x in inputs:
         x[:, lengths[0] : lengths[0] + stop].copy_(x[:, :stop])
@@ -226,7 +226,7 @@ def test_gdn_chain_checkpoint_differs_from_batch_invariant_control(monkeypatch):
     lengths, pieces = CHECKPOINT_PACKS["gdn", "length-aware"]
     family = FAMILIES["gdn"]
     sm = torch.cuda.get_device_properties().multi_processor_count
-    monkeypatch.setattr(family.driver.ForwardPlan, "build", lambda *_: family.driver.ForwardPlan(pieces, 1, sm))
+    monkeypatch.setattr(family.driver.ForwardPlan, "build", lambda *_, **__: family.driver.ForwardPlan(pieces, 1, sm))
     inputs = family.make_inputs(lengths, 2)
     for x in inputs:
         x[:, lengths[0] : lengths[0] + lengths[1]].copy_(x[:, : lengths[1]])
@@ -260,7 +260,7 @@ def test_chain_checkpoint_pool_alone_selects_the_wide_abi(monkeypatch, family):
     lengths, pieces = CHECKPOINT_PACKS[family, "shared"]
     family = FAMILIES[family]
     sm = torch.cuda.get_device_properties().multi_processor_count
-    monkeypatch.setattr(family.driver.ForwardPlan, "build", lambda *_: family.driver.ForwardPlan(pieces, 1, sm))
+    monkeypatch.setattr(family.driver.ForwardPlan, "build", lambda *_, **__: family.driver.ForwardPlan(pieces, 1, sm))
     inputs = family.make_inputs(lengths, 1)
     cu = cumulative_sequence_offsets(lengths)
     routes = torch.arange(1, len(lengths) + 1, dtype=torch.int32, device="cuda")
@@ -317,7 +317,7 @@ def test_paged_chain_reuses_its_compiles_across_packs(family, triton_compiles) -
 @pytest.mark.parametrize("family", FAMILIES)
 def test_driver_rejects_bad_metadata_before_gather(family, bad, monkeypatch) -> None:
     driver = FAMILIES[family].driver
-    monkeypatch.setattr(driver.ForwardPlan, "build", lambda *_: driver.ForwardPlan(PieceTable(4), 1, 1))
+    monkeypatch.setattr(driver.ForwardPlan, "build", lambda *_, **__: driver.ForwardPlan(PieceTable(4), 1, 1))
     monkeypatch.setattr(triton_paged_state, "gather_paged_states", lambda *_: pytest.fail("unsafe gather"))
     pool = torch.empty(3, 2, 129 if bad == "inner_padding" else 128, 128, device="cuda")[:, :, :128]
     routes = torch.ones(3 if bad == "extra_routes" else 2, device="cuda", dtype=torch.int32)

@@ -123,7 +123,9 @@ def test_warpdrive_backward_zeroes_only_the_dgate_tail(monkeypatch, family, head
     def chain(num_seqs):
         return PieceTable(4 * num_seqs) if plan == "chain" else None
 
-    monkeypatch.setattr(driver.BackwardPlan, "build", lambda *args: replace(build(*args), chain=chain(args[1])))
+    monkeypatch.setattr(
+        driver.BackwardPlan, "build", lambda *args, **kwargs: replace(build(*args, **kwargs), chain=chain(args[1]))
+    )
     cases = ((256, (191, 256, 255, 0)),)
     if plan == "uncut":
         cases = ((1, (0, 1)), (16, (16, 3)), (65, (64, 0)), *cases)
