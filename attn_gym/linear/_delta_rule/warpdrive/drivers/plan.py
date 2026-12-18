@@ -12,11 +12,13 @@ from __future__ import annotations
 import functools
 import math
 from dataclasses import dataclass
+from fractions import Fraction
 from typing import NamedTuple
 
 import torch
 
 from attn_gym._backends.arch import get_device_properties
+from attn_gym.warpdrive.cache import module_source_digest
 from attn_gym.warpdrive.primitives.ragged_tma import (
     new_tma_slots,
     tma_slot_rows,
@@ -82,7 +84,39 @@ CHAIN_FILL_COST = 1.5
 # (the long sequence no longer scans serially) and, from a minimum mean length, on balanced ones.
 # A forward that saves nothing never takes it: lengths stay on the device, and there a balanced
 # pack runs the d_v split 1.2-1.6x faster than any chain while a skewed pack of the same shape
-# runs the chain several times faster, so no shape rule serves both.
+# runs the chain several times faster, so no shape rule serves both (NOTE [Device plan rule]).
+
+# NOTE [Device plan rule]
+# In the dead zone (two slots per sequence and head, NOTE [Paired dead-zone chain]) a forward may
+# leave the choice between its uncut plan and the length-aware chain to the work table, which
+# decides from cu_seqlens on the device (``work_tables.choose_device_plan``). The table takes the
+# length-aware geometry (NOTE [Length-aware pieces] in piece_chain): budget = num_sm // heads_out,
+# span = max(1, ceil(total_chunks / budget)), and a sequence of c chunks takes count = max(1,
+# c // span) slots of own = ceil(c / count) chunks. The uncut plan costs its longest sequence, the
+# chain its longest piece at NOTE [Chain plan cost]'s price, with the fill of every slot the counts
+# allow (a sequence may fill fewer, so this overcharges):
+#
+#     b_t * longest >= b_t * piece * (cost.piece + CHAIN_FILL_COST * fill) + cost.overhead_tokens
+#                      + b_t * cost.device_margin_chunks
+#     fill = min(1, sum(count) * heads_out / num_sm)
+#
+# With a measured branch margin the chain must beat it strictly; otherwise ties still chain.
+# ``PlanRule`` holds the coefficients in eighths and scales both sides by
+# 8 * num_sm, so the host and the device evaluate the same integers exactly (no float rounding or
+# contraction to mirror). The longest sequence and piece are rounded to chunks and the maximum over
+# sequences, unlike the exact chain's mean (``_chain_pieces``).
+#
+# The host settles the call where no pack of the shape lets the chain win (``chain_can_win``).
+# cu_seqlens may end before T (CUDA-graph capacity padding), so the bound may use only the active
+# chunks, at most C = ceil(T / b_t). When the chain wins, its longest sequence (m <= C chunks)
+# has a count k with 2 <= k <= min(budget, m): a single slot has piece = m and loses (cost.piece
+# >= 1), and k <= m // span <= total_chunks / ceil(total_chunks / budget) <= budget. Its piece is
+# at least ceil(m / k) and the counts sum to at least num_seqs - 1 + k, and the rule only gets
+# harder as either grows, so the chain wins at (m, ceil(m / k), num_seqs - 1 + k). For a fixed k
+# the uncut side minus the chain side rises with m between multiples of k and is linear in q at
+# m = q * k, so over k <= m <= C it peaks at m = C or at m = k * (C // k). A span taken from C
+# would be unsound: the span steps up at multiples of budget, so a shorter active pack can cut its
+# longest sequence finer.
 
 
 class ChainCost(NamedTuple):
@@ -91,6 +125,71 @@ class ChainCost(NamedTuple):
     piece: float  # unchained tokens per chain token on an idle grid
     overhead_tokens: int
     two_piece: tuple[float, int] | None = None  # (full-wave fill charge, fixed tokens)
+    device_margin_chunks: int = 0  # only for the conditional chain, never the host plan
+
+
+class PlanRule(NamedTuple):
+    """The chain-versus-uncut rule of a forward's device plan in integers (NOTE [Device plan
+    rule]): its ``ChainCost`` and ``CHAIN_FILL_COST`` in eighths of a token, the SM count the
+    fill is measured against and the chunk size. The work table takes it as a static choice and
+    traces :meth:`chain_wins`."""
+
+    piece_eighths: int
+    fill_eighths: int
+    fixed_cost: int  # minimum saving in units of 1 / (8 * num_sm) tokens
+    num_sm: int
+    b_t: int
+
+    @classmethod
+    def of(cls, cost: ChainCost, num_sm: int, b_t: int) -> PlanRule:
+        piece, fill = 8 * Fraction(cost.piece), 8 * Fraction(CHAIN_FILL_COST)
+        if piece.denominator != 1 or fill.denominator != 1 or piece < 8:
+            raise ValueError(f"the device plan needs a piece cost of at least 1 in eighths, got {cost.piece}")
+        fixed = 8 * num_sm * (cost.overhead_tokens + b_t * cost.device_margin_chunks)
+        # One integer unit turns the inclusive comparison into a strict one at the margin.
+        return cls(int(piece), int(fill), fixed + int(cost.device_margin_chunks > 0), num_sm, b_t)
+
+    def chain_wins(self, longest, piece, filled, heads_out):
+        """Whether the chain beats the uncut plan: ``longest`` and ``piece`` in chunks, ``filled``
+        slots per head. Python ints on the host, Int64 values in the work table, which traces
+        this as is: plain arithmetic, with ``|`` in place of the fill's min (the chain wins at
+        min(a, b) iff it wins at a or at b)."""
+        uncut = 8 * self.num_sm * self.b_t * longest
+        idle = self.b_t * piece * self.piece_eighths * self.num_sm + self.fixed_cost
+        per_sm = self.b_t * piece * self.fill_eighths
+        return (uncut >= idle + per_sm * filled * heads_out) | (uncut >= idle + per_sm * self.num_sm)
+
+    def chain_terms(self, lengths, heads_out: int) -> tuple[int, int, int]:
+        """``(longest, piece, filled)`` of :meth:`chain_wins` for a pack of sequence ``lengths`` in
+        tokens: the length-aware chain's geometry (NOTE [Length-aware pieces]) as the work table
+        computes it."""
+        chunks = [-(-length // self.b_t) for length in lengths]
+        total_chunks = -(-sum(lengths) // self.b_t)
+        span = max(1, -(-total_chunks // (self.num_sm // heads_out)))
+        counts = [max(1, c // span) for c in chunks]
+        piece = max(max(1, -(-c // count)) for c, count in zip(chunks, counts))
+        return max(chunks), piece, sum(counts)
+
+    def picks_chain(self, lengths, heads_out: int) -> bool:
+        """The device decision on a pack of sequence ``lengths`` in tokens, on the host."""
+        return bool(self.chain_wins(*self.chain_terms(lengths, heads_out), heads_out))
+
+    def __cute_cache_key__(self):
+        # The work table traces chain_wins from this module, outside its own imports.
+        return tuple(self), module_source_digest(__name__)
+
+
+def chain_can_win(tokens: int, num_seqs: int, heads_out: int, rule: PlanRule) -> bool:
+    """Whether a pack of ``num_seqs`` sequences within ``tokens`` tokens (``cu_seqlens`` may end
+    before them) might let the device rule pick the chain. False rules that out for every such
+    pack and settles the uncut plan on the host; True can be conservative (NOTE [Device plan
+    rule])."""
+    capacity = -(-tokens // rule.b_t)
+    for count in range(2, min(rule.num_sm // heads_out, capacity) + 1):
+        for longest in (capacity, capacity - capacity % count):
+            if rule.chain_wins(longest, -(-longest // count), num_seqs - 1 + count, heads_out):
+                return True
+    return False
 
 
 # NOTE [Summary split cost]
@@ -210,13 +309,17 @@ def _mean_reaches(tokens: int, num_seqs: int, min_mean_tokens: int | None) -> bo
     return min_mean_tokens is not None and tokens >= min_mean_tokens * max(1, num_seqs)
 
 
+def dead_zone(num_seqs: int, heads_out: int, num_sm: int) -> bool:
+    """Two slots per sequence and head, where the backward may chain and the forward does not
+    (NOTE [Paired dead-zone chain])."""
+    return CHAIN_MIN_PIECES_REVERSE <= num_sm // (max(1, num_seqs) * heads_out) < CHAIN_MIN_PIECES
+
+
 def paired_dead_zone_chain(
     tokens: int, num_seqs: int, heads_out: int, num_sm: int, min_mean_tokens: int | None
 ) -> bool:
     """Whether the shape takes the paired dead-zone chain (NOTE [Paired dead-zone chain])."""
-    if not _mean_reaches(tokens, num_seqs, min_mean_tokens):
-        return False
-    return CHAIN_MIN_PIECES_REVERSE <= num_sm // (max(1, num_seqs) * heads_out) < CHAIN_MIN_PIECES
+    return _mean_reaches(tokens, num_seqs, min_mean_tokens) and dead_zone(num_seqs, heads_out, num_sm)
 
 
 def length_aware_chain(tokens: int, num_seqs: int, heads_out: int, num_sm: int, min_mean_tokens: int | None) -> bool:
