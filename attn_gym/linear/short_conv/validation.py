@@ -98,8 +98,13 @@ def validate_decode_inputs(
     state: torch.Tensor,
     state_indices: torch.Tensor | None,
     has_initial_state: torch.Tensor | None = None,
+    *,
+    reject_aliasing: bool = False,
 ) -> None:
-    """Validate the one-token in-place decode tensor contract."""
+    """Validate the one-token in-place decode tensor contract.
+
+    Backend implementations pass ``reject_aliasing=True`` to reject a pool overlapping a read-only input.
+    """
     if x.ndim != 2:
         raise ValueError(f"x must have shape [num_sequences, C], got {tuple(x.shape)}")
     if x.shape[0] < 1 or x.shape[1] < 1:
@@ -119,6 +124,8 @@ def validate_decode_inputs(
     if state_indices is not None:
         validate_state_indices(state_indices, sequences, x.device)
     validate_has_initial_state(has_initial_state, sequences, x.device)
+    if reject_aliasing:
+        _reject_aliasing(state, (x, weight, state_indices, has_initial_state))
 
 
 def validate_paged_inputs(

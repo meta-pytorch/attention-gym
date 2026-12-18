@@ -1947,7 +1947,7 @@ def test_short_conv_decode_supported_dtypes(dtype: torch.dtype, rtol: float, ato
     [
         (132, 4, None, None),  # Preserve the default four-channel ownership too.
         (133, 4, None, None),
-        (134, 5, {"forward_config": ShortConvConfig(64, 2, 8)}, "silu"),
+        (134, 5, {"backend": "warpdrive", "forward_config": ShortConvConfig(64, 2, 8)}, "silu"),
     ],
 )
 def test_short_conv_decode_fresh_history(dtype, channels, width, options, activation):
@@ -1991,7 +1991,7 @@ def test_short_conv_decode_fresh_implicit_slot_zero(dtype):
     state[0].fill_(float("nan"))
     mask = torch.tensor((False, True), device="cuda")
     history, expected_state = _decode_history_reference(x, state, None, mask)
-    options: ShortConvDecodeKernelOptions = {"forward_config": ShortConvConfig(32, 1, 1)}
+    options: ShortConvDecodeKernelOptions = {"backend": "warpdrive", "forward_config": ShortConvConfig(32, 1, 1)}
     actual = causal_conv1d_decode(x, weight, state, has_initial_state=mask, kernel_options=options)
     expected = _plain_conv_reference(history.double(), weight.double())[:, -1]
     torch.testing.assert_close(actual.double(), expected, rtol=torch.finfo(dtype).eps, atol=2e-6)
@@ -2728,7 +2728,7 @@ def test_short_conv_decode_fullgraph_forward(
 ):
     """Match eager output and history bitwise, reusing dynamic graphs across sequence counts."""
     torch.manual_seed(4)
-    options = None if config is None else {"forward_config": config}
+    options = None if config is None else {"backend": "warpdrive", "forward_config": config}
     dynamic = True if len(sequence_counts) > 1 else None
     compiled = torch.compile(causal_conv1d_decode, fullgraph=True, dynamic=dynamic)
     with torch._dynamo.config.patch(error_on_recompile=True):
@@ -2782,7 +2782,7 @@ def test_short_conv_decode_advances_strided_state_slots(paged_short_conv_inputs)
         causal_conv1d_decode,
         activation="silu",
         state_indices=slots,
-        kernel_options={"forward_config": ShortConvConfig(128, 4, 1)},
+        kernel_options={"backend": "warpdrive", "forward_config": ShortConvConfig(128, 4, 1)},
     )
     expected = decode(x, weight, compact)
     elements = compact[0].numel()
@@ -2910,7 +2910,7 @@ def test_short_conv_decode_validates_inputs_and_config(paged_short_conv_inputs):
             weight,
             state,
             state_indices=slots,
-            kernel_options={"forward_config": ShortConvConfig(64, 4, 8)},
+            kernel_options={"backend": "warpdrive", "forward_config": ShortConvConfig(64, 4, 8)},
         )
     for mask in (
         torch.ones(2, device="cuda", dtype=torch.bool),
@@ -2976,7 +2976,7 @@ def test_short_conv_kernel_knobs_are_not_keyword_arguments(paged_short_conv_inpu
         causal_conv1d_decode(x, weight, state, **{keyword: None})
 
 
-@pytest.mark.parametrize("options", [None, {"forward_config": ShortConvConfig(64, 1, 8)}])
+@pytest.mark.parametrize("options", [None, {"backend": "warpdrive", "forward_config": ShortConvConfig(64, 1, 8)}])
 def test_short_conv_decode_cuda_graph_replays_fresh_routing(options, tmp_path):
     """Replay changing masks and indices on dirty reused slots with one fused kernel."""
     torch.manual_seed(111)
@@ -3389,7 +3389,7 @@ def test_short_conv_decode_folds_sequences_past_grid_limit():
             activation="silu",
             state_indices=slots,
             has_initial_state=resumed,
-            kernel_options={"forward_config": config},
+            kernel_options={"backend": "warpdrive", "forward_config": config},
         )
 
         expected = _reference(history, weight)[:, -1]
@@ -3411,7 +3411,7 @@ def test_short_conv_decode_compile_ignores_the_time_tile():
             x,
             weight,
             state.clone(),
-            kernel_options={"forward_config": ShortConvConfig(64, 2, times_per_block)},
+            kernel_options={"backend": "warpdrive", "forward_config": ShortConvConfig(64, 2, times_per_block)},
         )
         for times_per_block in (1, 16, 17)
     ]

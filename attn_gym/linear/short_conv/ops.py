@@ -19,7 +19,11 @@ import torch
 
 from attn_gym._backends.autotune import should_autotune
 from attn_gym.linear._lazy import register_lazy_cuda_impls
-from attn_gym.linear.short_conv.validation import validate_paged_inputs, validate_triton_activation
+from attn_gym.linear.short_conv.validation import (
+    validate_decode_inputs,
+    validate_paged_inputs,
+    validate_triton_activation,
+)
 
 torch.library.define(
     "attn_gym::_cute_short_conv_fwd",
@@ -68,6 +72,11 @@ torch.library.define(
     _TRITON_BACKWARD_ARGS.format(initial_state="Tensor initial_state") + " -> (Tensor, Tensor, Tensor)",
 )
 torch.library.define(
+    "attn_gym::_triton_short_conv_decode",
+    "(Tensor x, Tensor weight, Tensor(a!) state, Tensor? state_indices, Tensor? has_initial_state,"
+    " *, str? activation=None) -> Tensor",
+)
+torch.library.define(
     "attn_gym::_triton_short_conv_paged_fwd",
     "(Tensor x, Tensor weight, Tensor(a!) state, Tensor state_indices,"
     " Tensor? has_initial_state, Tensor? cu_seqlens, *, str? activation=None) -> Tensor",
@@ -100,6 +109,13 @@ def _triton_paged_forward_fake(x, weight, state, state_indices, has_initial_stat
     return x.new_empty(x.shape)
 
 
+@torch.library.register_fake("attn_gym::_triton_short_conv_decode")
+def _triton_decode_fake(x, weight, state, state_indices, has_initial_state, *, activation=None):
+    validate_decode_inputs(x, weight, state, state_indices, has_initial_state)
+    validate_triton_activation(activation)
+    return x.new_empty(x.shape)
+
+
 def _register_triton_kernels(module: str, *ops: str) -> None:
     """Register each operator's CUDA implementation, imported on first execution.
 
@@ -115,6 +131,7 @@ _register_triton_kernels(
     "fused", "_triton_short_conv_fwd", "_triton_short_conv_bwd", "_triton_short_conv_bwd_with_state_grad"
 )
 _register_triton_kernels("fused_paged", "_triton_short_conv_paged_fwd")
+_register_triton_kernels("fused_decode", "_triton_short_conv_decode")
 
 # Keeps the ADInplaceOrView registrations below alive.
 _LIBRARY = torch.library.Library("attn_gym", "FRAGMENT")
@@ -137,7 +154,12 @@ def _bump_state_after(op: torch._ops.OpOverload):
     return redispatch_then_bump
 
 
-for _name in ("_cute_short_conv_paged_fwd", "_triton_short_conv_paged_fwd"):
+for _name in (
+    "_cute_short_conv_decode",
+    "_cute_short_conv_paged_fwd",
+    "_triton_short_conv_decode",
+    "_triton_short_conv_paged_fwd",
+):
     _LIBRARY.impl(
         _name, _bump_state_after(getattr(torch.ops.attn_gym, _name).default), "ADInplaceOrView", with_keyset=True
     )
@@ -151,6 +173,7 @@ triton_short_conv_forward_op = torch.ops.attn_gym._triton_short_conv_fwd.default
 triton_short_conv_backward_op = torch.ops.attn_gym._triton_short_conv_bwd.default
 triton_short_conv_backward_with_state_grad_op = torch.ops.attn_gym._triton_short_conv_bwd_with_state_grad.default
 triton_short_conv_paged_forward_op = torch.ops.attn_gym._triton_short_conv_paged_fwd.default
+triton_short_conv_decode_op = torch.ops.attn_gym._triton_short_conv_decode.default
 
 
 class TritonShortConv(torch.autograd.Function):
@@ -191,6 +214,7 @@ __all__ = [
     "short_conv_paged_forward_op",
     "triton_short_conv_backward_op",
     "triton_short_conv_backward_with_state_grad_op",
+    "triton_short_conv_decode_op",
     "triton_short_conv_forward_op",
     "triton_short_conv_paged_forward_op",
 ]
