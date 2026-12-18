@@ -1,6 +1,7 @@
 """Shared operands and score-selection error checks for lightning indexers."""
 
 import math
+import re
 from typing import NamedTuple
 
 import torch
@@ -9,6 +10,7 @@ from attn_gym._backends.arch import SM100_KERNELS_REQUIREMENT, cuda_runs_sm100_k
 from attn_gym.sparse.indexer import BlockScales
 from attn_gym.sparse.indexer.impl.reference import score_rows
 from attn_gym.testing import cumulative_sequence_offsets
+from attn_gym.warpdrive.ptx_check import SHARED_STORE, check_executes
 
 # Bound each [B, H, query_tile, S] FP64 temporary, not the logical test shape.
 _SCORE_TILE_BYTES = 64 * 1024 * 1024
@@ -101,6 +103,64 @@ def require_mxfp8_cuda() -> None:
     if not cuda_runs_sm100_kernels():
         pytest.skip(f"native MXFP8 indexing requires {SM100_KERNELS_REQUIREMENT}")
     pytest.importorskip("cutlass.cute")
+
+
+_WAIT = r"mbarrier\.(?:try|test)_wait"
+_SCALE_FENCE = r"fence\.proxy\.async(?:\.shared::cta)?$"
+
+
+def _scale_lanes(op) -> list[int]:
+    return [32 * warp + lane for warp in op.role_warps("scales") for lane in range(32)]
+
+
+def _scale_stages(ptx: str, lanes: list[int]) -> dict[str, list]:
+    """Each mbarrier wait of the scale role (an EMPTY wait: the role only produces), with the
+    shared-memory stores a path reaches from it before another wait: the stage it acquired."""
+    waits = sorted({f.text for f in check_executes(ptx, "(?!)", end=_WAIT, threads=lanes)})
+    stages = {}
+    for wait in waits:
+        others = rf"(?!{re.escape(wait)}$){_WAIT}"
+        stages[wait] = check_executes(ptx, others, end=SHARED_STORE, start=rf"{re.escape(wait)}$", threads=lanes)
+    return stages
+
+
+def check_scale_rewrite_fences(ptx: str, op) -> None:
+    """The scale role writes the Q and K scale stages that the MMA warp's ``tcgen05.cp`` reads
+    through the async proxy, so in every lane each shared-memory store that one of its waits can
+    reach has a ``fence.proxy.async`` executing on every path from the wait. Asserts that, and
+    that each of the role's waits reaches stores of its own: the Q and the K stage are acquired
+    at separate waits, so a store the pattern misses leaves its stage's wait with none."""
+    lanes = _scale_lanes(op)
+    stages = _scale_stages(ptx, lanes)
+    assert len(stages) >= 2 and all(stages.values()), {w: len(s) for w, s in stages.items()}
+    missing = check_executes(ptx, _SCALE_FENCE, end=SHARED_STORE, start=_WAIT, threads=lanes)
+    assert not missing, "\n".join(f.describe() for f in missing)
+
+
+def scale_fence_mutants(ptx: str, op) -> dict[str, str]:
+    """``ptx`` with every shared-memory proxy fence deleted, or run in lane 0 only; and for
+    each stage of ``_scale_stages``, with only that stage's fence deleted, its stores spelled
+    as written or as ``st.volatile.shared``."""
+    fence = "\tfence.proxy.async.shared::cta;"
+    lane_zero = "\tmov.u32 %r_mut, %laneid;\n\tsetp.eq.u32 %p_mut, %r_mut, 0;\n\t@%p_mut fence.proxy.async.shared::cta;"
+    assert fence in ptx
+    mutants = {"deleted": ptx.replace(fence, ""), "lane-0-only": ptx.replace(fence, lane_zero)}
+    lanes, lines = _scale_lanes(op), ptx.split("\n")
+    for n, (wait, stores) in enumerate(_scale_stages(ptx, lanes).items()):
+        others = rf"(?!{re.escape(wait)}$){_WAIT}|{SHARED_STORE}"
+        fences = {
+            f.line for f in check_executes(ptx, others, end=_SCALE_FENCE, start=rf"{re.escape(wait)}$", threads=lanes)
+        }
+        assert fences, wait
+        unfenced = ["" if i + 1 in fences else line for i, line in enumerate(lines)]
+        mutants[f"stage-{n}"] = "\n".join(unfenced)
+        respelled = {f.line for f in stores}
+        volatile = [
+            l.replace("st.shared.", "st.volatile.shared.") if i + 1 in respelled else l for i, l in enumerate(unfenced)
+        ]
+        assert volatile != unfenced, wait
+        mutants[f"stage-{n}-volatile"] = "\n".join(volatile)
+    return mutants
 
 
 def random_block_scales(payload: torch.Tensor, rng: torch.Generator, *, low: int = -4, high: int = 5) -> torch.Tensor:

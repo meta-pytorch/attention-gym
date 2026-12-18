@@ -219,6 +219,11 @@ defines the access pairs used by both default derivation and the
 If only one path needs it, call `fence_view_async_tmem_load()` there instead (persistent
 GEMM's `early_release`). Channel fences run on every managed signal.
 `smem_async` orders generic SMEM accesses against the async proxy (TMA, `tcgen05.mma`).
+Channel fences run before a signal, so none orders the consumer's earlier async-proxy reads
+before the producer's next generic writes to the stage. After a waited `tcgen05.mma` commit
+the layer relies on [assumption H1](guarantees.md#assumptions) for that. A `Threads` or
+`Warps` producer feeding a stage that `tcgen05.cp` reads needs its own `fence.proxy.async`
+after its EMPTY wait, before its first store, as the MXFP8 indexers' scale warps do.
 
 `commit_fence`/`release_fence` accept a string or ordered tuple of distinct kinds. For
 example, FA4 backward's dS uses `commit_fence=("tmem_store", "smem_async")` to hand over both

@@ -79,7 +79,7 @@ from attn_gym.warpdrive import (
     bulk_wait_group,
     role,
 )
-from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_strided_tensor
+from attn_gym.warpdrive.cache import compile_tvm_ffi, get_compile_target, jit_cache, make_fake_strided_tensor
 from attn_gym.warpdrive.primitives.ragged_tma import (
     RaggedTma,
     descriptor_at,
@@ -766,6 +766,7 @@ def compile_gdn_tinv(op: GdnTinv):
         make_fake_tma_slots(),
         Int32(1),
         name=op.get_name(),
+        gpu_arch=get_compile_target().gpu_arch,
     )
 
 

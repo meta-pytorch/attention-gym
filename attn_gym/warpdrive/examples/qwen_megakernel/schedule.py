@@ -47,7 +47,9 @@ def instructions(op: QwenDecodeMegakernel, layer: int) -> Iterator[Instruction]:
 def build_tables(op: QwenDecodeMegakernel, ctas: int) -> list[torch.Tensor]:
     """Assign each tile to the CTA predicted to finish it first. The earliest unfinished tile
     on the resident grid can always run: its producers appear earlier in dependency order, and
-    each CTA runs its assigned tiles in that order. StaticPersistent reads slot-major tables.
+    each CTA runs its assigned tiles in that order. This needs every CTA resident at once
+    (assumption E1, docs/warpdrive/guarantees.md#assumptions). StaticPersistent reads
+    slot-major tables.
     """
     # Approximate row costs in microseconds, fit to GB200 compute-warp timings at 1024 tokens.
     # The table serves all positions; only the attention kernel needs the real context length.

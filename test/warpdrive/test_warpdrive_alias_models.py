@@ -1114,6 +1114,32 @@ def test_initial_empty_stage_does_not_order_two_readers(guarded):
     assert op.checks().aliases[("P", "S")] == "potential hazard", alias_section(op)
 
 
+class ReadWriteAccessHandoff(Model):
+    """``a`` reads and writes S in one access, then hands S through a ``tmem_store`` commit to
+    ``b``, which writes P over it. One access records no order between its read and its write,
+    so its write is no later store that completes the read (assumption H4 needs one)."""
+
+    def __init__(self):
+        self.r = Ring(1, Threads, Threads, commit_fence="tmem_store", release_fence="tmem_store")
+        self.tmem_plan = TmemPlan().region("S", 32).alias("P", of="S", offset=0, cols=32)
+
+    @role(warps=0)
+    @cute.jit
+    def a(self, ctx, *, r: Producer, tmem: Tmem):
+        for _ in cutlass.range(ctx.n, unroll=1):
+            with r.produce():
+                tmem.access("S", read=True, write=True)
+        return r
+
+    @role(warps=4)
+    @cute.jit
+    def b(self, ctx, *, r: Consumer, tmem: Tmem):
+        for _ in cutlass.range(ctx.n, unroll=1):
+            with r.consume():
+                tmem.access("P", write=True)
+        return r
+
+
 HAZARD, UNVERIFIED, SAFE = "potential hazard", "unverified", "no hazard found"
 CHANNEL = r"no channel path orders them \[channel\]"
 VERDICTS = {  # id: (model, pair, status, evidence regex in the alias section)
@@ -1135,6 +1161,12 @@ VERDICTS = {  # id: (model, pair, status, evidence regex in the alias section)
         r"tcgen05\.ld completes only at .*\[tmem_load\]",
     ),
     "ring2": (lambda: RingTmemHandoff(2), "P ~ S", HAZARD, CHANNEL),
+    "read_write_access": (
+        ReadWriteAccessHandoff,
+        "P ~ S",
+        UNVERIFIED,
+        r"tcgen05\.ld completes only at .*\[tmem_load\]",
+    ),
     # One handoff fails twice: an unverified store and an MMA read a thread arrival cannot
     # complete. The hazard must not hide behind the unverified finding.
     "umma_read_thread_release": (UmmaReadReleasedByThreads, "P ~ S", HAZARD, r"\[commit\]"),

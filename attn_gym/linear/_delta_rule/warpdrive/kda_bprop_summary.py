@@ -92,8 +92,9 @@ from attn_gym.warpdrive import (
     WorkStream,
     role,
     unchecked,
+    wait_for_earlier_grids,
 )
-from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_strided_tensor
+from attn_gym.warpdrive.cache import compile_tvm_ffi, get_compile_target, jit_cache, make_fake_strided_tensor
 from attn_gym.warpdrive.primitives.ragged_tma import (
     RaggedTma,
     make_fake_tma_slots,
@@ -863,7 +864,10 @@ class KdaBpropSummary(WarpSpecialized):
                 du_lo = scale_du(du_lo, params.scale, cols["dy"], have)
                 if cutlass.const_expr(self.d_v == 128):
                     du_hi = scale_du(du_hi, params.scale, cols["dy"] + hi, have)
-                # Scale dO between the unscaled dU read and the Q-term read; trip orders both.
+                # Scale dO between the unscaled dU read and the Q-term read; trip orders both. With
+                # no fence.proxy.async after the trip wait, the dU MMA's read of dO as operand A
+                # precedes these stores only under assumption H1, unconfirmed for A
+                # (docs/warpdrive/guarantees.md#assumptions).
                 addr = params.s_do + ((base + r) & 1) * self.do_stage_bytes
                 stage_scaled_do(addr, addr, ov_lo, params.scale, io)
                 if cutlass.const_expr(self.d_v == 128):
@@ -1000,8 +1004,9 @@ class KdaBpropSummary(WarpSpecialized):
         layouts,
         bound,
     ):
-        # The work table and the preceding launches' outputs.
-        cute.arch.griddepcontrol_wait()
+        # The work table and the preceding launches' outputs (the wait and the proxy fence TMA
+        # loads of them need).
+        wait_for_earlier_grids()
         self.begin_roles(work=bound, layouts=layouts)
         addr = {name: self.buffer(name).iterator.toint() for name in self.buf}
         params = KdaBpropSummaryParams(
@@ -1178,6 +1183,7 @@ def compile_kda_bprop_summary(op: KdaBpropSummary):
         make_fake_tma_slots(),
         Float32(1.0),
         name=op.get_name(),
+        gpu_arch=get_compile_target().gpu_arch,
     )
 
 

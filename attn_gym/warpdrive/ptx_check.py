@@ -47,10 +47,14 @@ store, a ``cp.async.bulk`` or ``cp.reduce.async.bulk`` out of it), which a role 
 hand, classified by ``bulk_copy`` (a bulk copy it cannot classify raises), and reports:
 
 - ``proxy``: such a copy reachable from the same thread's shared-memory store (a shared ``st``,
-  ``atom`` or ``red``, ``stmatrix``) without a ``fence.proxy.async`` in between. The copy reads
-  through the async proxy, which a generic store is not ordered before. The stored and the
-  copied buffers are not compared, and neither a store by another thread nor one through a
-  generic address (``st`` with no state space) is seen;
+  ``atom`` or ``red``, ``stmatrix``, and the weak ``st.async`` that completes on an mbarrier,
+  which writes through the generic proxy and may target the thread's own CTA) without a
+  ``fence.proxy.async`` in between. The copy reads through the async proxy, which a generic store
+  is not ordered before. The stored and the copied buffers are not compared, so an ``st.async``
+  into another CTA counts like an unrelated ``st.shared``: a possible finding. A ``red.async``
+  and a release ``st.async`` do not count: they write global memory, and a shared ``red.async``
+  always another CTA. Neither a store by another thread nor one through a generic address
+  (``st`` with no state space) is seen;
 - ``exit``: a return reachable from such a copy that completes through a bulk group, without
   its ``cp.async.bulk.commit_group`` and a later ``cp.async.bulk.wait_group[.read] 0``: the copy
   may still read shared memory when the thread returns, and PTX states no drain there. The
@@ -67,6 +71,12 @@ which may span lines) is checked on every path. In a block of ``.reqntid N, 1, 1
 %tid.z are 0 and %ntid is (N, 1, 1), so a warp index computed from the linear thread ID is
 decided too.
 
+``check_executes`` answers a question about one kernel's ordering protocol rather than a rule:
+for the threads it selects, does an instruction (a wait, a fence) execute on every path from one
+point to another? It decides the same branches and guards as ``_threads``, also from the CTA
+index and the kernel parameters it is given, so a guard that turns the instruction off for a
+thread, or a data-dependent branch around it, leaves a path without it.
+
 ``check_tmem_handoffs`` reports ``tmem-drain``: a thread mbarrier arrive reachable from the same
 thread's ``tcgen05.ld``/``st`` without its completing wait. It follows the same per-thread paths and
 skips the arrives that ``unchecked("tmem-drain")`` respelled with its tag.
@@ -81,7 +91,7 @@ with (``_copy_drain_check``).
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
@@ -91,7 +101,7 @@ from attn_gym.warpdrive._copy_drain_check import copy_drains
 from attn_gym.warpdrive._ptx_marks import TMEM_DRAIN_TAG
 from attn_gym.warpdrive._ptx_statements import UINT, Statement, integer, statements, strip_comments
 
-RULES = ("after", "before", "drain", "copy-drain", "tmem-drain", "proxy", "exit")
+RULES = ("after", "before", "drain", "copy-drain", "tmem-drain", "proxy", "exit", "required")
 
 _SYNCHRONOUS = tuple(
     f"tcgen05.{name}"
@@ -128,7 +138,8 @@ _THREAD_ARRIVE = re.compile(r"mbarrier\.arrive(?:_drop)?\b")
 class Finding:
     """``rule`` (one of ``RULES``) reported at PTX line ``line`` (``text``), reached from the
     operation at ``origin`` (``origin_text``). ``source``/``origin_source``: the ``file:line``
-    of each from the PTX ``.loc`` directives (compile with ``CUTE_DSL_LINEINFO=1``), else ""."""
+    of each from the PTX ``.loc`` directives (compile with ``CUTE_DSL_LINEINFO=1``), else "".
+    ``thread``: the ``%tid.x`` of a thread that takes the path, where the check names one."""
 
     kernel: str
     rule: str
@@ -138,6 +149,7 @@ class Finding:
     origin_text: str
     source: str = ""
     origin_source: str = ""
+    thread: int | None = None
 
     def describe(self) -> str:
         what = {
@@ -151,7 +163,10 @@ class Finding:
             "stored ones",
             "proxy": "bulk copy reads shared memory after this thread's store without fence.proxy.async",
             "exit": "return while a bulk copy may still read shared memory (no commit_group and wait_group 0)",
+            "required": "reachable without the required instruction executing",
         }[self.rule]
+        if self.thread is not None:
+            what += f" in thread {self.thread}"
         here = f" ({self.source})" if self.source else ""
         there = f" ({self.origin_source})" if self.origin_source else ""
         return (
@@ -419,14 +434,14 @@ def _join(a: tuple | None, b: tuple) -> tuple:
     return tuple(x if y is None else y if x is None else min(x, y) for x, y in zip(a, b, strict=True))
 
 
-def _may_analysis(instrs, labels, decided: dict[int, bool], transfer, flags: int) -> dict:
+def _may_analysis(instrs, labels, decided: dict[int, bool], transfer, flags: int, entry: tuple | None = None) -> dict:
     """A forward may-analysis to a fixed point: each of ``flags`` flags holds the earliest
     instruction that set it on some path reaching the instruction (``entry`` at the kernel
     entry, all unset by default). ``decided``: whether each guarded instruction runs, where that
     is known. Returns the earliest origin of each (instruction, rule) that ``transfer`` reports
     broken."""
     states: list[tuple | None] = [None] * len(instrs)
-    states[0] = (None,) * flags
+    states[0] = entry or (None,) * flags
     work, found = [0], {}
     while work:
         i = work.pop()
@@ -444,11 +459,12 @@ def _may_analysis(instrs, labels, decided: dict[int, bool], transfer, flags: int
     return found
 
 
-def _findings(name: str, instrs, found: dict) -> list[Finding]:
+def _findings(name: str, instrs, found: dict, threads: dict | None = None) -> list[Finding]:
     findings = []
     for (i, rule), origin in sorted(found.items()):
         ins, src = instrs[i], instrs[origin]
-        findings.append(Finding(name, rule, ins.line, ins.text, src.line, src.text, ins.source, src.source))
+        thread = (threads or {}).get((i, rule))
+        findings.append(Finding(name, rule, ins.line, ins.text, src.line, src.text, ins.source, src.source, thread))
     return findings
 
 
@@ -521,11 +537,11 @@ def _tmem_completion(ins: _Instr, index: int, state: tuple) -> tuple:
     flags: the earliest uncompleted pipelined load (``_tmem_access``), other load and store, and
     the earliest load that either wait completes: one a later store pipelines
     (``tcgen05.ld.sync.aligned`` -> ``tcgen05.st.sync.aligned``, PTX ISA 9.7.18.6.2), so the
-    store's ``wait::st`` completes it too. A store followed by a pipelined load still needs its own
-    ``wait::st``: ``wait::ld`` waits for prior loads (9.7.18.8.5), and the same-thread example of
-    9.7.18.6.4.2 waits for the store before the load. That order is reported though it may be
-    complete, a known false alarm. The teardown drain and ``check_tmem_handoffs`` share this
-    rule."""
+    store's ``wait::st`` completes it too (assumption H4, docs/warpdrive/guarantees.md#assumptions).
+    A store followed by a pipelined load still needs its own ``wait::st``: ``wait::ld`` waits for prior
+    loads (9.7.18.8.5), and the same-thread example of 9.7.18.6.4.2 waits for the store before the
+    load. That order is reported though it may be complete, a known false alarm. The teardown drain
+    and ``check_tmem_handoffs`` share this rule."""
     loaded, other_load, stored, pipelined = state
     op = ins.opcode
     if op.startswith("tcgen05.wait::ld"):
@@ -581,17 +597,30 @@ def check_tmem_handoffs(ptx: str) -> list[Finding]:
     return _thread_findings(ptx, _handoff_transfer, _COMPLETION_FLAGS)
 
 
-def _thread_findings(ptx: str, transfer, flags: int) -> list[Finding]:
-    """The findings of ``transfer`` (a ``_may_analysis`` with ``flags`` flags) on the paths that
-    each thread of each kernel in ``ptx`` can take (``_threads``)."""
+def _thread_findings(
+    ptx: str,
+    transfer,
+    flags: int,
+    *,
+    entry: tuple | None = None,
+    threads: list[int] | None = None,
+    inputs=None,
+    name_threads: bool = False,
+) -> list[Finding]:
+    """The findings of ``transfer`` (a ``_may_analysis`` with ``flags`` flags, ``entry`` at the
+    kernel entry) on the paths that each thread of each kernel in ``ptx`` can take (``_threads``
+    of ``threads``, deciding guards also from ``inputs(kernel, instrs, directives)``).
+    ``name_threads``: each finding names a thread whose path reaches it."""
     files, findings = _files(ptx), []
     for name, first, body, directives in _kernels(ptx):
         instrs, labels = _parse(body, first, files)
-        found: dict = {}
-        for decided in _threads(instrs, labels, directives):
-            for key, origin in _may_analysis(instrs, labels, decided, transfer, flags).items():
-                found[key] = min(origin, found.get(key, origin))
-        findings += _findings(name, instrs, found)
+        values = inputs(name, instrs, directives) if inputs else None
+        found, who = {}, {}
+        for tid, decided in _threads(instrs, labels, directives, values, threads):
+            for key, origin in _may_analysis(instrs, labels, decided, transfer, flags, entry).items():
+                if key not in found or origin < found[key]:
+                    found[key], who[key] = origin, tid
+        findings += _findings(name, instrs, found, who if name_threads else None)
     return findings
 
 
@@ -645,7 +674,7 @@ def _evaluate(ins: _Instr, values: dict, special: dict) -> tuple[int, ...] | Non
     """The value in each lane that ``ins`` writes, when it follows from the thread ID: integer
     moves, arithmetic, comparisons and selects of such values, and a shuffle of one lane's.
     A signed result is kept sign-extended, since PTX sign-extends it into a wider destination
-    register (a ``.s16`` result into a 32-bit one), and any other result zero-extended; a
+    register (an ``ld.param.s16`` into a 32-bit one), and any other result zero-extended; a
     reader takes the bits of its own width."""
     typed = _TYPE.search(ins.opcode)
 
@@ -675,6 +704,8 @@ def _evaluate(ins: _Instr, values: dict, special: dict) -> tuple[int, ...] | Non
     name = ins.opcode[: typed.start()]
     match name.split(".", 1)[0], len(args):
         case "mov", 1:
+            return lanes(lambda a: a)
+        case "ld", 1 if name == "ld.param":  # a parameter given a value (an address operand)
             return lanes(lambda a: a)
         case "not", 1:
             return lanes(lambda a: ~a)
@@ -718,17 +749,21 @@ def _thread_registers(warp: int, width: int) -> dict[str, tuple[int, ...]]:
     return special | {name: (value,) * 32 for name, value in constants.items()}
 
 
-def _guard_lanes(instrs, labels, needed: set[str], warp: int, width: int) -> dict[int, tuple[int, ...]]:
+def _guard_lanes(
+    instrs, labels, needed: set[str], warp: int, width: int, inputs: dict[str, int] | None
+) -> dict[int, tuple[int, ...]]:
     """Each guarded instruction that ``warp`` of a one-dimensional block of ``width`` threads can
-    reach, with its predicate's 32 lane values where they follow from the thread ID. ``needed``:
-    the ``_guard_inputs``, the only registers tracked."""
-    states = _lane_states(instrs, labels, needed, _thread_registers(warp, width))
+    reach, with its predicate's 32 lane values where they follow from the thread ID and ``inputs``
+    (values of special registers such as ``%ctaid.x``, and of ``ld.param`` addresses such as
+    ``[name]``). ``needed``: the ``_guard_inputs``, the only registers tracked."""
+    special = _thread_registers(warp, width) | {name: (value,) * 32 for name, value in (inputs or {}).items()}
+    states = _lane_states(instrs, labels, needed, special)
     return {i: states[i][instrs[i].guard[0]] for i in states if instrs[i].guard and instrs[i].guard[0] in states[i]}
 
 
 def _lane_states(instrs, labels, needed: set[str], special: dict) -> dict[int, dict[str, tuple[int, ...]]]:
     """The 32 lane values of the ``needed`` registers on entry to each instruction a warp can
-    reach, where they follow from the values of ``special`` registers. Values
+    reach, where they follow from the values of ``special`` registers (and addresses). Values
     flow along the paths the warp can take: where paths with different values of a register
     meet, it is unknown, so a register reused for a loop counter keeps its value on the paths
     before."""
@@ -762,27 +797,39 @@ def _lane_states(instrs, labels, needed: set[str], special: dict) -> dict[int, d
     return states
 
 
-def _threads(instrs, labels, directives: str) -> Iterator[dict[int, bool]]:
-    """Which guarded instructions run, for each thread of the kernel that differs in it: the
-    ``decided`` of ``_may_analysis``. The thread-ID registers (``_thread_registers``) give the
-    warp and lane only in the one-dimensional block of a ``.reqntid`` (``.maxntid`` bounds the
-    thread count, not each dimension); any other kernel, and a last partial warp, get one thread
-    with nothing decided."""
+def _threads(
+    instrs, labels, directives: str, inputs: dict[str, int] | None = None, tids=None
+) -> Iterator[tuple[int | None, dict[int, bool]]]:
+    """Which guarded instructions run, for each thread of the kernel that differs in it: a
+    ``%tid.x`` that takes it (None if nothing is decided) and the ``decided`` of
+    ``_may_analysis``. ``inputs``: as for ``_guard_lanes``; ``tids``: the threads to consider
+    (every thread by default). The thread-ID registers (``_thread_registers``) give the warp and
+    lane only in the one-dimensional block of a ``.reqntid`` (``.maxntid`` bounds the thread count,
+    not each dimension); any other kernel, and a last partial warp, get one thread with nothing
+    decided. An empty selection, or a selected ``%tid.x`` outside a ``.reqntid`` block, raises
+    ``ValueError``."""
     dims = _block(directives)
-    if not dims or None in dims or any(d != 1 for d in dims[1:]):
-        yield {}
+    width = dims[0] if dims else None  # the block's x extent, where .reqntid gives it
+    if tids is not None and not tids:
+        raise ValueError("no threads selected")
+    if tids is not None and width is not None and any(t >= width for t in tids):
+        raise ValueError(f"threads {[t for t in tids if t >= width]} are outside the block of {width}")
+    if width is None or None in dims or any(d != 1 for d in dims[1:]):
+        yield None, {}
         return
-    warps, rest = divmod(dims[0], 32)
-    if rest:
-        yield {}
-    seen, needed = set(), _guard_inputs(instrs)
-    for warp in range(warps):
-        guards = sorted(_guard_lanes(instrs, labels, needed, warp, dims[0]).items())
-        for lane in _LANES:
-            decided = tuple((i, bool(v[lane]) == instrs[i].guard[1]) for i, v in guards)
-            if decided not in seen:
-                seen.add(decided)
-                yield dict(decided)
+    whole = width - width % 32
+    selected = range(width) if tids is None else tids
+    if any(t >= whole for t in selected):
+        yield None, {}
+    seen, guards, needed = set(), {}, _guard_inputs(instrs)
+    for tid in (t for t in selected if t < whole):
+        warp, lane = divmod(tid, 32)
+        if warp not in guards:
+            guards[warp] = sorted(_guard_lanes(instrs, labels, needed, warp, width, inputs).items())
+        decided = tuple((i, bool(v[lane]) == instrs[i].guard[1]) for i, v in guards[warp])
+        if decided not in seen:
+            seen.add(decided)
+            yield tid, dict(decided)
 
 
 def _block(directives: str) -> list[int | None]:
@@ -819,6 +866,105 @@ def _teardowns(instrs, labels, directives: str, teardown: int) -> set[int]:
         states = _lane_states(instrs, labels, needed, special)
         found |= {i for i, barrier in held.items() if i in states and teardown in states[i].get(barrier, (teardown,))}
     return found
+
+
+# ---- whether an instruction executes on every path -------------------------------------
+
+_PARAMETER = re.compile(rf"\.param((?:\s*\.align\s+{UINT}|\s*\.[\w:]+)+)\s+([%A-Za-z_$][\w$]*)")
+
+
+def _parameters(directives: str) -> list[tuple[str, int] | None]:
+    """The name and bit width of each formal parameter of a kernel whose header text after the
+    opening parenthesis is ``directives``, where it is a scalar integer; None for any other
+    parameter, which keeps its slot."""
+    items, current, depth = [], "", 0
+    for ch in directives:
+        if depth == 0 and ch in ",)":
+            items.append(current.strip())
+            current = ""
+            if ch == ")":
+                break
+            continue
+        depth += (ch in "([") - (ch in ")]")
+        current += ch
+    slots = []
+    for item in items if items != [""] else []:
+        parameter = _PARAMETER.fullmatch(item)
+        types = re.findall(r"\.[bsu](8|16|32|64)\b", parameter[1]) if parameter else []
+        slots.append((parameter[2], int(types[0])) if len(types) == 1 else None)
+    return slots
+
+
+def check_executes(
+    ptx: str,
+    required: str | Callable[[str], bool],
+    *,
+    end: str | Callable[[str], bool],
+    start: str | Callable[[str], bool] | None = None,
+    threads: Iterable[int] | None = None,
+    ctaid: int | None = None,
+    params: dict[int, int] | None = None,
+) -> list[Finding]:
+    r"""A ``required`` finding for each instruction matching ``end`` that a selected thread can
+    reach from one matching ``start`` (the kernel entry by default) on a path where no
+    instruction matching ``required`` executes, in every kernel of the PTX module ``ptx``. The
+    patterns are regular expressions matched at the start of an instruction's text without its
+    guard (``r"griddepcontrol\.wait"``, ``r"ret|exit"``), or predicates on that text
+    (``global_bulk_copy``, ``global_async_read`` and ``global_async_access``, which read qualifiers in
+    any order).
+
+    ``threads``: the ``%tid.x`` values to check (every thread by default; one outside a kernel's
+    ``.reqntid`` block raises ``ValueError``); threads that decide every guard alike are checked
+    once, and a finding names one of them. A branch or guard is
+    decided for a thread when it follows from its ``%tid.x``, ``%laneid``, ``ctaid`` (as
+    ``%ctaid.x``) and ``params`` (a value for each scalar integer kernel parameter by index,
+    negative from the end, read with an ``ld.param`` no wider than it), through the integer
+    instructions it models; any other branch is taken both ways and any other guarded
+    instruction may or may not run. So a required instruction counts only where it surely runs;
+    a start or end counts wherever it may. Raises like ``check_tcgen05_sync``, and for a
+    parameter index or an empty ``threads`` it cannot apply."""
+    matches = [re.compile(p).match if isinstance(p, str) else p for p in (required, end, start)]
+    if threads is not None:  # a sorted list, which every kernel of the module reads again
+        threads = sorted(set(threads))
+        if threads and threads[0] < 0:
+            raise ValueError(f"thread {threads[0]} is not a %tid.x")
+
+    def inputs(kernel: str, instrs, directives: str) -> dict[str, int]:
+        values = _parameter_inputs(kernel, instrs, _parameters(directives), params or {})
+        return values if ctaid is None else values | {"%ctaid.x": ctaid}
+
+    transfer, entry = partial(_required_transfer, *matches), (0,) if start is None else None
+    return _thread_findings(ptx, transfer, 1, entry=entry, threads=threads, inputs=inputs, name_threads=True)
+
+
+def _parameter_inputs(kernel: str, instrs, slots: list, params: dict[int, int]) -> dict[str, int]:
+    """The ``ld.param`` address of each parameter in ``params``, with its value. Raises for an index
+    that names no scalar integer parameter, and for a load wider than the parameter: it would
+    also read bytes no value was given for."""
+    inputs = {}
+    for index, value in params.items():
+        slot = slots[index] if -len(slots) <= index < len(slots) else None
+        if slot is None:
+            raise ValueError(f"{kernel}: parameter {index} is not a scalar integer parameter")
+        address, width = f"[{slot[0]}]", slot[1]
+        inputs[address] = value
+        for ins in instrs:
+            typed = _TYPE.search(ins.opcode)
+            if ins.opcode.startswith("ld.param") and address in ins.operands[1:]:
+                if not (typed and typed[2] and int(typed[2]) <= width):
+                    raise ValueError(f"{kernel}: PTX line {ins.line} loads parameter {index} as {ins.opcode}")
+    return inputs
+
+
+def _required_transfer(required, end, start, ins: _Instr, index: int, state: tuple) -> tuple[tuple, list]:
+    """The flag holds the earliest start (or the entry) since the last required instruction on
+    some path."""
+    broken = [("required", state[0])] if end(ins.text) and state[0] is not None else []
+    if start is not None and start(ins.text) and state[0] is None:
+        state = (index,)
+    if required(ins.text):
+        state = (None,)
+    return state, broken
 
 
 # ---- bulk copies out of shared memory --------------------------------------------------
@@ -860,7 +1006,52 @@ def bulk_copy(opcode: str) -> BulkCopy | None:
     return BulkCopy(*spaces, *completions)
 
 
-_SHARED_STORE = re.compile(r"stmatrix\.|(?:st|atom|red)\.(?:(?!async\.)[\w:]+\.)*?shared(?:::\w+)?(?:\.|$)")
+def global_bulk_copy(text: str) -> bool:
+    """Whether the instruction ``text`` is a bulk copy out of global memory (a TMA load, a non-tensor
+    ``cp.async.bulk`` or ``cp.reduce.async.bulk``), as ``bulk_copy`` classifies it: a predicate for
+    ``check_executes``, for a query that a path reaches a copy."""
+    copy = bulk_copy(text.partition(" ")[0])
+    return copy is not None and copy.source == "global"
+
+
+def global_async_read(text: str) -> bool:
+    """Whether the instruction ``text`` reads global memory through the async proxy: a bulk copy
+    out of global memory (``global_bulk_copy``) or a bulk prefetch, tensor or not, whose source is
+    global. A prefetch completes nothing, so it is no copy (``global_bulk_copy``), but PTX treats it
+    as a weak memory operation (``cp.async.bulk.prefetch``, ``cp.async.bulk.prefetch.tensor``), so a
+    proxy fence after generic writes must precede it too: a predicate for the fence queries of
+    ``check_executes``. A bulk prefetch without ``.global`` raises ``ValueError``."""
+    opcode = text.partition(" ")[0]
+    qualifiers = opcode.split(".")
+    if qualifiers[:4] == ["cp", "async", "bulk", "prefetch"]:
+        if "global" not in qualifiers:
+            raise ValueError(f"unrecognized bulk prefetch {opcode!r}")
+        return True
+    return global_bulk_copy(text)
+
+
+def global_async_access(text: str) -> bool:
+    """Whether the instruction ``text`` reads or writes global memory through the async proxy: an
+    async-proxy read (``global_async_read``), or a bulk copy into global memory (a TMA store, a
+    ``cp.async.bulk`` or ``cp.reduce.async.bulk`` out of shared memory), as ``bulk_copy``
+    classifies it: a predicate for the fence queries of ``check_executes`` that cover writes as
+    well as reads. Raises like ``global_async_read``."""
+    copy = bulk_copy(text.partition(" ")[0])
+    return global_async_read(text) or (copy is not None and copy.destination == "global")
+
+
+# A generic-proxy store to shared memory, as a pattern for ``check_executes``. The weak ``st.async``
+# that completes on an mbarrier (``.mbarrier::complete_tx::bytes`` anywhere among its qualifiers, which
+# ptxas reads in any order) writes through the generic proxy into cluster shared memory, with or
+# without ``.shared::cluster``, and may target the thread's own CTA (PTX ISA 9.7.10.12); whatever its
+# address, it counts like any ``st.shared``. The release ``st.async`` and ``red.async`` write global
+# memory, and the shared ``red.async`` must target another CTA (PTX ISA 9.7.15.7): neither writes a
+# buffer of the thread's own CTA.
+SHARED_STORE = (
+    r"stmatrix\.|st\.async(?:\.(?!release\b|global\b)[\w:]+)*?\.mbarrier::complete_tx::bytes(?:[.\s]|$)"
+    r"|(?:st|atom|red)\.(?!async\.)(?:[\w:]+\.)*?shared(?:::\w+)?(?:[.\s]|$)"
+)
+_SHARED_STORE = re.compile(SHARED_STORE)
 # The earliest shared store since a proxy fence, bulk read since a commit, and committed bulk
 # read since a wait for every group.
 _WRITTEN, _ISSUED, _GROUPED = range(3)

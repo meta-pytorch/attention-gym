@@ -151,8 +151,8 @@ A store needs `wait::st` likewise. A load followed by a store from the same thre
 with the store's wait: `tcgen05.ld.sync.aligned -> tcgen05.st.sync.aligned`, from one warp, is
 pipelined, so the two access TMEM in issue order
 ([ISA 9.7.18.6.2](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#tcgen05-memory-consistency-model-pipelined-instructions)).
-That the store's `wait::st` therefore completes the load is our reading: PTX states the order of
-the accesses, and that `wait::st` waits for the thread's prior stores
+That the store's `wait::st` therefore completes the load is our reading, assumption
+[H4](guarantees.md#assumptions): PTX states the order of the accesses, and that `wait::st` waits for the thread's prior stores
 ([ISA 9.7.18.8.5](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#tcgen05-instructions-tcgen05-wait)),
 not that one wait covers both. Shipped kernels rely on it: most delta-rule kernels and FA4's
 forward complete in-loop loads through a later store's `wait::st` (`store_checkpoint` among
@@ -333,6 +333,36 @@ or statement the check cannot parse raises. It does not compare the stored and t
 buffers, does not see another thread's
 store or one through a generic address, and treats only the kernel's return as the end of a
 role.
+
+### A protocol of your own: does an instruction always execute?
+
+For an ordering protocol the layer does not model (a `griddepcontrol` chain, a raw proxy fence
+before a hand-issued copy), `ptx_check.check_executes(ptx, required, end=..., start=None,
+threads=None, ctaid=None, params=None)` reports each instruction matching `end` that a thread
+can reach from one matching `start` (the kernel entry by default) on a path where no
+instruction matching `required` executes. The patterns are regular expressions matched at the
+start of an instruction without its guard, such as `r"fence\.proxy\.async\.global"`, or
+predicates on that text, such as `ptx_check.global_bulk_copy`, which matches a bulk copy out of
+global memory through `bulk_copy`, whatever the order of its qualifiers. For a proxy fence's
+reach use `ptx_check.global_async_read`, which also matches a bulk prefetch, tensor or not: a
+prefetch completes nothing, but it reads global memory through the async proxy. When writes
+must be ordered too, use `ptx_check.global_async_access`, which adds bulk copies into global
+memory (TMA stores, `cp.async.bulk` and `cp.reduce.async.bulk` out of shared memory).
+
+It decides branches and guards from each thread's `%tid.x` and lane with the evaluation that
+`check_bulk_copies` and `check_tmem_handoffs` use, and also from
+`ctaid` (`%ctaid.x`) and `params` (values of scalar integer kernel parameters by
+index, negative from the end, read with an `ld.param` no wider than the parameter), through the
+integer instructions it models; a value any other instruction writes is unknown. A required
+instruction counts only where it surely runs: a guard that turns it off, or a branch on data
+around it, leaves a path without it. Registers resolve as for `check_bulk_copies`, and a signed
+narrow parameter load (`ld.param.s16`) is sign-extended into its wider destination. A kernel
+with an empty body still reaches its return, and its threads are still checked against its
+block. A declaration or statement it cannot parse raises, as do an empty `threads` and a
+parameter index that names no scalar integer parameter. `threads` must lie inside each kernel's
+`.reqntid` block; `op.role_warps(name)` gives a role's warps. To ask whether a thread reaches an instruction at
+all, pass a `required` pattern that matches nothing (`"(?!)"`). `ptx_check.SHARED_STORE`
+matches the generic shared-memory stores that `check_bulk_copies` sees, for use as a pattern.
 
 ### Ragged TMA: clip at segment ends
 

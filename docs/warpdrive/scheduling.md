@@ -396,7 +396,7 @@ length only after readiness:
 from attn_gym.warpdrive import AtomicPersistent, PdlWait, WorkStream
 from attn_gym.warpdrive.examples.packed_work import PackedWork
 
-self.work = WorkStream(mapping=PackedWork(words=3), schedule=AtomicPersistent(), ready=PdlWait())
+self.work = WorkStream(mapping=PackedWork(words=3), schedule=AtomicPersistent(), ready=PdlWait(async_proxy=True))
 # In the entry point: table is int32 (capacity, 3), length is an int32 device tensor.
 bound = self.work.bind((table, length), workspace, max_ctas)
 ```
@@ -426,17 +426,34 @@ before `ready` returns) and not written during it. `LastEntry(table, scale)` rea
 (`__extract_mlir_values__`/`__new_from_mlir_values__`). Only local schedules take a limit, and
 `assignment()` ignores it.
 
-`PdlWait()` issues `griddepcontrol.wait` once per decoding site: each local role, or the
-broadcast scheduler. It supplies only the wait, not the producer or dependent-launch setup.
+`PdlWait(async_proxy=True)` runs `wait_for_earlier_grids()`, a `griddepcontrol.wait` and then
+`fence.proxy.async.global`, in every role that takes a cursor before its first item: in each
+local role, and under a broadcast schedule in the scheduler warp and in every other role once
+its first item arrives. It supplies only the wait, not the producer or dependent-launch setup.
+`async_proxy` is a required choice for the whole kernel: `PdlWait(async_proxy=False)` runs only
+the `griddepcontrol.wait`, for a kernel that accesses the earlier grids' data only with generic
+loads and stores (no TMA, bulk copy or bulk prefetch of global memory), where the fence orders
+nothing; the short-convolution decode is one.
+The fence lets TMA load whatever the earlier grids wrote, and TMA-store over it: PTX gives proxy ordering to CUDA API
+synchronization, not to `griddepcontrol`, and orders async-proxy accesses of one address (a TMA
+store, then a TMA load) only within a thread block, unlike generic-proxy ones. Each thread waits
+and fences itself: a proxy fence acts in its own thread, and PTX does not state that the work
+handoff (the CTA-local `work_ring`, which in a cluster's peer CTA the `work.relay` role fills
+from the `work_cluster` ring rank 0 writes by `st.async`) carries the earlier grids' writes. That
+the wait orders those writes before the fence is a reading PTX does not state
+([assumption E4](guarantees.md#assumptions)). A kernel that waits at entry rather than through
+its stream calls `wait_for_earlier_grids()` in every thread.
 See the PDL tests in
 [test_warpdrive_scheduler_interface.py](https://github.com/meta-pytorch/attention-gym/blob/main/test/warpdrive/test_warpdrive_scheduler_interface.py).
 A custom `Readiness` supplies `wait()` and `get_key()`; the wait must terminate in every
-calling warp.
+calling warp. Under a broadcast schedule, the other roles run its `received()` after their
+first item, for what every thread must do itself (`PdlWait` waits, and fences with
+`async_proxy=True`); the default does nothing.
 
 Split work also needs distinct indices. A split-K map can return `(tile, split)` and its K
 range, dropping empty splits; a later kernel reduces partials. The decode example's
 `SplitKV` returns `(split, kv_head, batch, splits)`. With per-sequence counts from a preceding
-kernel, it drops excess splits after `PdlWait()`.
+kernel, it drops excess splits after `PdlWait(async_proxy=True)`.
 
 ## Custom index schedules
 

@@ -65,7 +65,7 @@ from attn_gym.warpdrive import (
 from attn_gym.warpdrive.cache import compile_tvm_ffi, get_compile_target, jit_cache
 
 from .mxfp8_mma import SCALE_GROUP, scale_layouts, scale_tensor, score_tile
-from .mxfp8_scale_copy import copy_scales
+from .mxfp8_scale_copy import copy_scales, fence_before_scale_rewrite
 from .paged_score_warpdrive import (
     _HEAD_TILE,
     _TILE_CANDIDATES,
@@ -203,6 +203,7 @@ class PagedMXFP8Score(PagedWarpdriveScore):
             share = self.row_work(params, work.item, lane)
             if share.tiles > 0:
                 with qsf.produce() as h:
+                    fence_before_scale_rewrite()
                     native = cute.make_tensor(
                         cute.recast_ptr(h.view("Qsf", write=True, by="threads").iterator, dtype=Uint32),
                         (4, 32),
@@ -221,6 +222,7 @@ class PagedMXFP8Score(PagedWarpdriveScore):
                         page = self.batch_pages(params, share, i, lane, page)
                     tile = share.first + i * share.stride
                     with ksf.produce() as h:
+                        fence_before_scale_rewrite()
                         native = cute.make_tensor(
                             cute.recast_ptr(h.view("Ksf", write=True, by="threads").iterator, dtype=Uint32),
                             (4, 32),

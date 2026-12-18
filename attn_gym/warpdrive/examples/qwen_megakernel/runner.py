@@ -3,7 +3,7 @@
 The host packs the weights and deals each launch's instruction table to resident CTAs.
 Programmatic dependent launches let the next layer start streaming weights as CTAs
 finish the previous layer. Its compute warps wait for activations in tagged scratch;
-the final launch advances the epoch so the same buffers can be reused next step.
+every launch advances its own epoch word so the same buffers can be reused next step.
 """
 
 import torch

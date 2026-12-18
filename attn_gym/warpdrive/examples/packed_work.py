@@ -3,7 +3,7 @@
 A preceding kernel writes one row per item and a device-side length. The host needs only
 capacity, not the length. For packed attention::
 
-    self.work = WorkStream(mapping=PackedWork(), schedule=AtomicPersistent(), ready=PdlWait())
+    self.work = WorkStream(mapping=PackedWork(), schedule=AtomicPersistent(), ready=PdlWait(async_proxy=True))
     bound = self.work.bind((table, length), workspace, max_ctas)  # in the jit entry point
 
     while work.valid:  # in a role taking `work: WorkCursor`
@@ -16,7 +16,7 @@ capacity, not the length. For packed attention::
 indices below ``length[0]``. Skipped indices still cost scheduling work; keep capacity
 close to the expected length.
 
-The readiness hook runs before decoding. ``PdlWait()`` makes the producer's writes visible
+The readiness hook runs before decoding. ``PdlWait(async_proxy=...)`` makes the producer's writes visible
 under programmatic dependent launch. The table and length must stay unchanged after readiness,
 and ``length[0] >= 0``. A length above capacity keeps every row; decode never exceeds capacity.
 

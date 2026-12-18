@@ -65,5 +65,9 @@ class RawSignals:
 
     @cute.jit
     def commit(self, bars, name: cutlass.Constexpr[str]):
-        """``tcgen05.commit`` to signal ``name``; the caller elects the issuing thread."""
+        """``tcgen05.commit`` to signal ``name``; the caller elects the issuing thread.
+
+        A waited commit that frees an SMEM operand for generic stores relies on assumption H1,
+        and one that nothing waits for before exit on H2 (docs/warpdrive/guarantees.md#assumptions).
+        """
         cute.nvgpu.tcgen05.commit(bars + self.index[name])

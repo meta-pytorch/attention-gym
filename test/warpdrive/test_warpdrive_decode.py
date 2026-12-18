@@ -8,6 +8,7 @@ serialized by a turnstile. Decode tests compare with an fp32 reference and, when
 
 import math
 import pickle
+import re
 import warnings
 from types import SimpleNamespace
 
@@ -342,17 +343,52 @@ def decode():
     return pytest.importorskip("attn_gym.warpdrive.examples.fa4_decode_swapab")
 
 
-@pytest.mark.parametrize("kernel, tile_hq", [("SwapABDecode", 32), ("SwapABDecode", 8), ("SharedKVDecode", 8)])
-def test_decode_ptx_handoffs(requires_blackwell, decode, tmp_path, kernel, tile_hq):
+@pytest.mark.parametrize(
+    "kernel, tile_hq, per_sequence",
+    [
+        ("SwapABDecode", 32, False),
+        ("SwapABDecode", 8, False),
+        ("SharedKVDecode", 8, False),
+        ("SwapABDecode", 32, True),
+        ("SharedKVDecode", 8, True),
+    ],
+)
+def test_decode_ptx_handoffs(requires_blackwell, decode, tmp_path, kernel, tile_hq, per_sequence):
     """Every thread signal of the decode kernel follows the completion of the thread's TMEM
-    loads and stores (``ptx_check.check_tmem_handoffs``); compile-only."""
-    from attn_gym.warpdrive.ptx_check import capture_ptx, check_tmem_handoffs, read_ptx
+    loads and stores (``ptx_check.check_tmem_handoffs``). A ``per_sequence`` kernel waits for
+    the earlier grid it is chained after with programmatic dependent launch: in every thread each
+    async-proxy read of global memory (``global_async_read``: a TMA load or a bulk prefetch)
+    follows ``griddepcontrol.wait`` and then ``fence.proxy.async.global``
+    (``wait_for_earlier_grids``), and the check fails a bulk prefetch put just before the fence.
+    Compile-only."""
+    from attn_gym.warpdrive.ptx_check import (
+        capture_ptx,
+        check_executes,
+        check_tmem_handoffs,
+        global_async_read,
+        global_bulk_copy,
+        read_ptx,
+    )
 
     with warnings.catch_warnings(), capture_ptx(tmp_path) as out:
         warnings.simplefilter("ignore")
-        decode.compile_decode.__wrapped__(getattr(decode, kernel)(tile_hq))
+        decode.compile_decode.__wrapped__(getattr(decode, kernel)(tile_hq, per_sequence=per_sequence))
     (path,) = out.glob("*.ptx")
-    findings = check_tmem_handoffs(read_ptx(path))
+    ptx = read_ptx(path)
+    findings = check_tmem_handoffs(ptx)
+    if per_sequence:
+        wait, fence = r"griddepcontrol\.wait", r"fence\.proxy\.async\.global"
+
+        def unfenced(ptx: str) -> list:
+            missing = check_executes(ptx, wait, end=global_async_read)
+            return missing + check_executes(ptx, fence, start=wait, end=global_async_read)
+
+        assert check_executes(ptx, "(?!)", end=global_bulk_copy), "no TMA load reached"
+        findings += unfenced(ptx)
+        pointer = re.search(r"ld\.param\.[bu]64\s+(%rd\d+),", ptx)[1]
+        at = re.search(rf"^\t{fence};$", ptx, re.MULTILINE).start()
+        prefetch = f"\tcp.async.bulk.prefetch.L2.global [{pointer}], 16;\n"
+        assert unfenced(ptx[:at] + prefetch + ptx[at:]), "a prefetch before the fence passes"
     assert not findings, "\n".join(f.describe() for f in findings)
 
 

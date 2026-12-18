@@ -83,6 +83,7 @@ from attn_gym.warpdrive import (
 )
 from attn_gym.warpdrive.cache import (
     compile_tvm_ffi,
+    get_compile_target,
     jit_cache,
     make_fake_compact_tensor,
     make_fake_strided_tensor,
@@ -357,7 +358,7 @@ class KdaSummary(WarpSpecialized):
                 .region(f"uin_{chain}", B_T // 2)
             )
         self.tmem_plan = tmem_plan
-        self.work = WorkStream(schedule=OneShot(grid="1d"), ready=PdlWait())
+        self.work = WorkStream(schedule=OneShot(grid="1d"), ready=PdlWait(async_proxy=True))
         # MMA geometry per chain (M = d_v rows for H, d_k for M): KS (TMEM state operand x
         # K_decay), U (TMEM Y x the 16 x 16 T_inv tile), the state update (TMEM U x MN-major
         # K_restore), split in two key halves when d_k = 128.
@@ -1196,6 +1197,8 @@ class KdaSummary(WarpSpecialized):
                             if have_h:
                                 n_sin_h = self.ks_gemm(params, tstate, cols, H, n_sin_h, kh, elect)
                         n_sin_m = self.ks_gemm(params, tstate, cols, M, n_sin_m, kh, elect)
+                    # This role's raw stage returns order its B reads before the producers' generic
+                    # stores (assumption H1); nothing waits for the last ones before exit (H2).
                     kh.release(signal=False)  # the role's elected lane commits (below)
                     umma_commit(kh.empty_barrier, elect)
                     # ---- U_X = T_inv Y_X --------------------------------------------------------
@@ -1244,6 +1247,7 @@ class KdaSummary(WarpSpecialized):
                             have_h if chain == H else have_m,
                             elect,
                         )
+                        # Only the next chunk waits for this: the CTA's last one is unwaited (H2).
                         umma_commit(tstate + chain + SACC_L + (cum & 1), elect)
                         if cutlass.const_expr(split):
                             mma_ts_op(
@@ -1473,6 +1477,7 @@ def compile_kda_summary(op: KdaSummary):
         make_fake_tma_slots(),
         name=op.get_name(),
         opt_level=2,  # the chain forward's level (every KDA module compiles at 2)
+        gpu_arch=get_compile_target().gpu_arch,
     )
 
 

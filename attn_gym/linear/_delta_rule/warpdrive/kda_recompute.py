@@ -89,7 +89,7 @@ from attn_gym.warpdrive import (
     bulk_wait_group,
     role,
 )
-from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_strided_tensor
+from attn_gym.warpdrive.cache import compile_tvm_ffi, get_compile_target, jit_cache, make_fake_strided_tensor
 from attn_gym.warpdrive.primitives.ragged_tma import (
     RaggedTma,
     make_fake_tma_slots,
@@ -370,7 +370,7 @@ class KdaRecompute(WarpSpecialized):
             .region("yin", B_T * solve_t.width // 32)  # one 16- or 32-bit operand
             .region("uin", B_T // 2)
         )
-        self.work = WorkStream(schedule=OneShot(grid="1d"), ready=PdlWait())
+        self.work = WorkStream(schedule=OneShot(grid="1d"), ready=PdlWait(async_proxy=True))
         # MMA geometry: KS (TMEM state operand x K_decay), U (TMEM Y x the 16 x 16 T tile), the
         # state update (TMEM U x MN-major K_restore), split in two key halves when d_k = 128.
         self.n_update = d_k // 2 if d_k // 2 >= 64 else d_k
@@ -1284,6 +1284,8 @@ class KdaRecompute(WarpSpecialized):
                             )
                         n_sin += 1
                         umma_commit(tstate + KS, elect)
+                    # This role's raw stage returns order its B reads before the producers' generic
+                    # stores (assumption H1); nothing waits for the last ones before exit (H2).
                     kh.release(signal=False)  # the role's elected lane commits (below)
                     umma_commit(kh.empty_barrier, elect)
                     qh = restore.wait(skip_fence="after", reason=AFTER_FENCE_COVERED)
@@ -1310,6 +1312,7 @@ class KdaRecompute(WarpSpecialized):
                         spin_wait(tstate + UIN, n_uin & 1)
                     n_uin += 1
                     mma_ts_op(krd, uin_col, desc_kr, state_col, 0, have_state, elect)
+                    # Only the next chunk waits for this, so the CTA's last one is unwaited (H2).
                     umma_commit(tstate + SACC_L + (cum & 1), elect)
                     if cutlass.const_expr(split):
                         mma_ts_op(
@@ -1516,6 +1519,7 @@ def compile_kda_recompute(op: KdaRecompute):
         make_fake_strided_tensor(i32, (cute.sym_int(),)),
         make_fake_tma_slots(),
         name=op.get_name(),
+        gpu_arch=get_compile_target().gpu_arch,
     )
 
 

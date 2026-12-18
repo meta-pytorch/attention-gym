@@ -127,7 +127,7 @@ from attn_gym.warpdrive import (
     role,
     unchecked,
 )
-from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_strided_tensor
+from attn_gym.warpdrive.cache import compile_tvm_ffi, get_compile_target, jit_cache, make_fake_strided_tensor
 from attn_gym.warpdrive.primitives.ragged_tma import (
     RaggedTma,
     make_fake_tma_slots,
@@ -527,7 +527,9 @@ class KdaBprop(WarpSpecialized):
             wait=CHANNEL_WAIT,
         )
         # One decay stage holds K decay, K inv, Q decay and 2^g_last; cg0 publishes the first
-        # two and the last early (tsig KDI / SCALE) and commits after Q decay.
+        # two and the last early (tsig KDI / SCALE) and commits after Q decay. The MMAs read Q
+        # decay, K inv and K decay as operand A: rewriting them relies on assumption H1,
+        # unconfirmed for A, as does rewriting the dstate stage below.
         self.decay = Ring(
             DECAY_STAGES,
             Threads,
@@ -583,8 +585,8 @@ class KdaBprop(WarpSpecialized):
         self.dk = Ring(1, Threads, Threads, commit_fence=(), buffer=buf["Dk"], wait=CHANNEL_WAIT)
         self.dgate = Ring(1, Threads, Threads, commit_fence=smem, buffer=buf["Dgate"], wait=CHANNEL_WAIT)
         # The MMA warp reads dV (dK decay part) without releasing it, as upstream: cg1 rewrites
-        # a stage after the epilogue's release, two chunks later, after waiting for K S of that
-        # chunk, whose commit covers the dK decay GEMM.
+        # a stage after the epilogue's release, two chunks later, after waiting for U_ACC of that
+        # chunk, whose commit covers the dK decay GEMM, and fencing the proxies after the U stores.
         self.dv = Ring(DV_STAGES, Threads, Threads, commit_fence=smem, buffer=buf["Dv"], wait=CHANNEL_WAIT)
         self.sched = Ring(SCHED_STAGES, Warps, Warps, buffer=sched_buf, wait=CHANNEL_WAIT)
         signal_counts = (*TSIG_COUNTS, 1) if self.tf32_solve else TSIG_COUNTS
@@ -608,7 +610,7 @@ class KdaBprop(WarpSpecialized):
             .region("qraw", B_T // 2, self.qk_raw_stages)
             .region("kraw", B_T // 2, self.qk_raw_stages)
         )
-        self.work = WorkStream(schedule=OneShot(grid="1d"), ready=PdlWait())
+        self.work = WorkStream(schedule=OneShot(grid="1d"), ready=PdlWait(async_proxy=True))
 
         # ---- GEMM geometry (upstream's MmaDesc set) ----------------------------------------
         def desc(m, n, k, *, at=False, bt=False):
@@ -1000,6 +1002,8 @@ class KdaBprop(WarpSpecialized):
         # ---- K decay = K 2^g, K inv = K 2^-g ----------------------------------------------------
         op_stage = stage * (d_k * B_T * 2)
         if cutlass.const_expr(self.tf32_solve) and n > 0:
+            # The MMAs' K_restore reads are ordered before the stores below by the waited commit
+            # alone (assumption H1); the last chunk's commit is never waited (H2).
             self.sig_wait("krestore_empty", tsig + KRESTORE_FREE, (n - 1) & 1, fence=False)
         for half in cutlass.range_constexpr(dk_halves):
             lo, hi = half * 8, (half + 1) * 8
@@ -1325,6 +1329,8 @@ class KdaBprop(WarpSpecialized):
         before_sync_and_arrive(tsig + DU_IN)
 
         # ---- U -> sU ---------------------------------------------------------------------------
+        # U_ACC also orders the previous chunk's dK-restore MMA reads of sU (B) before these
+        # stores (assumption H1).
         self.sig_wait("u_acc", tsig + U_ACC, ph)
         u_lo = tmem_ld("16x256b", 2, lane_base + tmem.cols("u"))
         u_hi = [Float32(0.0)] * 8
@@ -1338,6 +1344,8 @@ class KdaBprop(WarpSpecialized):
         before_sync_and_arrive(tsig + U_SMEM)
 
         # ---- dY -> sdY -------------------------------------------------------------------------
+        # DY_ACC orders the Q state term's read of scaled dO here as operand A before the dY
+        # stores (assumption H1, unconfirmed for A).
         self.sig_wait("dy_acc", tsig + DY_ACC, ph)
         dy_lo = tmem_ld("16x256b", 2, lane_base + tmem.cols("kstate"))
         dy_hi = [Float32(0.0)] * 8
@@ -3021,6 +3029,7 @@ def compile_kda_bprop(op: KdaBprop):
         None,
         name=op.get_name(),
         opt_level=OPT_LEVEL,
+        gpu_arch=get_compile_target().gpu_arch,
     )
 
 

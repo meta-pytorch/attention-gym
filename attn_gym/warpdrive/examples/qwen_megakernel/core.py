@@ -11,6 +11,7 @@ from dataclasses import dataclass
 import cutlass
 from cuda.bindings import driver as cuda
 from cutlass import BFloat16, Float32, Int32, Int64, cute
+from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import cpasync
 
 from attn_gym.warpdrive import (
@@ -30,7 +31,7 @@ from attn_gym.warpdrive import (
     WorkStream,
     role,
 )
-from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
+from attn_gym.warpdrive.cache import compile_tvm_ffi, get_compile_target, jit_cache, make_fake_compact_tensor
 from attn_gym.warpdrive.primitives.tma_tiles import tma_partition_tiles
 
 from .attention import attention, combine_attention, publish_empty_partial, split_blocks
@@ -123,7 +124,7 @@ class MegakernelParams:
     act: cute.Tensor
     d_part: cute.Tensor
     logits: cute.Tensor
-    state: cute.Tensor  # epoch, then one completed-CTA counter per launch
+    state: cute.Tensor  # per launch: its epoch, then its completed-CTA counter
     step: cute.Tensor  # current token and position
     embed: cute.Tensor
     ln_in: cute.Tensor
@@ -182,14 +183,15 @@ class QwenDecodeMegakernel(WarpSpecialized):
 
     @property
     def state_words(self) -> int:
-        return 1 + self.launches
+        return 2 * self.launches
 
     def get_name(self) -> str:
         return f"warpdrive_qwen_decode_s{self.stages}_kv{self.splits}"
 
     # Give the register-heavy reductions two warpgroups at 232 regs/thread. Warp 8
     # uses only 40; setmaxnreg operates on whole warpgroups, so warps 9–11 are idle.
-    # The resulting 12-warp CTA fits one per SM, as the cross-CTA polls require.
+    # The resulting 12-warp CTA fits one per SM, as the cross-CTA polls require (assumption
+    # E1, docs/warpdrive/guarantees.md#assumptions).
     @role(warps=COMPUTE_WARPS, regs=40)
     @cute.jit
     def load(self, p: MegakernelParams, *, w: Producer, work: WorkCursor):
@@ -197,6 +199,11 @@ class QwenDecodeMegakernel(WarpSpecialized):
         tma_qkv, tma_o, tma_gu, tma_d, tma_lm, tma_k, tma_v = p.tma
         g_qkv, g_o, g_gu, g_d, g_lm, g_k, g_v = p.gmem
         max_len = p.k_cache.shape[0] // (self.layers * self.kv_heads)
+        # The previous step stored K/V rows with generic stores. PTX asks for fence.proxy.async
+        # between generic and async-proxy accesses to one location and lets only CUDA API
+        # synchronization (stream order), not griddepcontrol, carry proxy ordering: fence after
+        # the launch chain (see kernel), before this warp's first TMA read.
+        cute.arch.fence_proxy("async.global")
         while work.valid:
             op, layer, a, b = work.item
             if op == ATTN:
@@ -226,7 +233,7 @@ class QwenDecodeMegakernel(WarpSpecialized):
     @cute.jit
     def compute(self, p: MegakernelParams, *, w: Consumer, work: WorkCursor, me: Local):
         tid, warp, lane = me.tid, me.warp, me.lane
-        epoch = p.state[0] + 1
+        epoch = p.state[2 * p.launch] + 1
         xkey, xbuf = Int32(-1), Int32(0)
         while work.valid:
             op, layer, a, b = work.item
@@ -257,7 +264,10 @@ class QwenDecodeMegakernel(WarpSpecialized):
                 if (op == DOWN) & (b == DOWN_SPLITS - 1) & (tid < ROWS):
                     self.reduce_down(p, layer, a * ROWS + tid, epoch)
             work.advance()
-        advance_epoch(p.state, epoch, tid, p.launch, self.launches)
+        # Order every compute warp's read of the epoch (above, even in a CTA with no work)
+        # before thread 0 counts the CTA as finished; see advance_epoch.
+        self.csync.sync()
+        advance_epoch(p.state, epoch, tid, p.launch)
         return w, work
 
     @cute.jit
@@ -359,11 +369,21 @@ class QwenDecodeMegakernel(WarpSpecialized):
 
     @cute.kernel
     def kernel(self, tma, gtiles, scratch, tensors, bound, launch):
-        # Only layer zero waits, for the epoch from the previous step. Other launches
-        # may overlap as soon as CTAs retire; activations cross via tagged words.
+        # Launches of one step exchange data only through tagged words (tag and value in one
+        # word, read with relaxed gpu loads). Every other input is written before the step and
+        # stays stable while read: a launch's epoch word changes only after its last reader
+        # (advance_epoch), and the last KV block's TMA also loads rows at and past pos,
+        # which attention masks and stores (row pos) only after that load. Launch 0 waits at
+        # entry, and a release fence before CTA 0's trigger carries the inputs to each next
+        # launch. That fence runs in one lane of one CTA instead of every thread; the other
+        # CTAs trigger unfenced (assumption E2, docs/warpdrive/guarantees.md#assumptions).
         if launch == 0:
             cute.arch.griddepcontrol_wait()
-        cute.arch.griddepcontrol_launch_dependents()
+        if cute.arch.block_idx()[0] != 0:
+            cute.arch.griddepcontrol_launch_dependents()
+        elif cute.arch.thread_idx()[0] == self.num_threads - 32:
+            llvm.fence(llvm.AtomicOrdering.release, syncscope="device")  # fence.release.gpu
+            cute.arch.griddepcontrol_launch_dependents()
         layouts = {
             "W": cute.make_ordered_layout((ROWS, TILE_K, self.stages), order=(1, 0, 2)),
             "KV": cute.make_ordered_layout((BLOCK, HEAD_DIM, self.stages), order=(1, 0, 2)),
@@ -405,6 +425,12 @@ class QwenDecodeMegakernel(WarpSpecialized):
             launch=launch,
         )
         self.run_roles(params)
+        # PTX requires every dependent grid to run griddepcontrol.wait. Later launches run it
+        # before exit in one idle lane per CTA, which reaches it right after dispatch, so no
+        # role waits. Each launch then completes only after its predecessor, so the next step's
+        # launch 0 waits for the whole step (E2).
+        if (launch != 0) & (cute.arch.thread_idx()[0] == self.num_threads - 32):
+            cute.arch.griddepcontrol_wait()
 
     @cute.jit
     def __call__(
@@ -484,4 +510,5 @@ def compile_megakernel(op: QwenDecodeMegakernel):
         Int32(1),
         Int32(0),
         name=op.get_name(),
+        gpu_arch=get_compile_target().gpu_arch,
     )

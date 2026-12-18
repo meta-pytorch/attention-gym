@@ -239,7 +239,9 @@ class ShortConvKernel(WarpSpecialized):
     (``griddepcontrol.wait``, before it reads its work item) until the preceding kernel has
     finished and flushed its writes, so no memory access overlaps that kernel. A subclass may
     release its dependents before it exits (``griddepcontrol.launch_dependents``); they wait
-    for the whole grid in turn.
+    for the whole grid in turn. ``pdl_async_proxy`` says whether that wait is followed by the
+    global proxy fence (``PdlWait(async_proxy=...)``): a kernel that accesses earlier grids'
+    data through the async proxy (TMA, bulk copies) needs it.
 
     Every compile-time choice is a constructor argument, the input signature's included: the
     compile functions take only the kernel and derive their fake tensors from its attributes.
@@ -249,6 +251,7 @@ class ShortConvKernel(WarpSpecialized):
     kernel_kind: ClassVar[str]
     time_tiled: ClassVar[bool] = True
     tma_stage_tokens: ClassVar[int] = 0
+    pdl_async_proxy: ClassVar[bool] = True
 
     def __init__(
         self,
@@ -271,7 +274,8 @@ class ShortConvKernel(WarpSpecialized):
         self.use_int64_offsets = use_int64_offsets
         self.programmatic_launch = programmatic_launch
         self.roles = {"run": RoleConfig(range(config.threads // WARP_SIZE), raw=True)}
-        self.work = WorkStream(schedule=OneShot(grid=grid), ready=PdlWait() if programmatic_launch else None)
+        ready = PdlWait(async_proxy=self.pdl_async_proxy) if programmatic_launch else None
+        self.work = WorkStream(schedule=OneShot(grid=grid), ready=ready)
 
     @role(warps=0, raw=True)
     @cute.jit

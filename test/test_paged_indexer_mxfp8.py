@@ -7,9 +7,11 @@ from attn_gym.sparse import BlockScales, paged_lightning_indexer
 from attn_gym.testing.indexer import (
     assert_mxfp8_score_row,
     assert_paged_indexer_selection,
+    check_scale_rewrite_fences,
     make_paged_indexer_test_inputs,
     random_block_scales,
     require_mxfp8_cuda,
+    scale_fence_mutants,
 )
 
 pytestmark = pytest.mark.usefixtures("native_paged_indexer_target")
@@ -308,14 +310,13 @@ def test_checked_paged_mxfp8_score_ring_wrap(monkeypatch):
             )
 
 
-def test_paged_mxfp8_score_handoffs(tmp_path):
-    require_mxfp8_cuda()
+def test_paged_mxfp8_score_handoffs(tmp_path, sm100_target):
+    pytest.importorskip("cutlass.cute.nvgpu.tcgen05", reason="CuTeDSL 4.7+ required")
     from attn_gym.sparse.indexer.impl.paged_score_mxfp8 import (
         PagedMXFP8Score,
         compile_paged_mxfp8_score,
     )
     from attn_gym.testing.warpdrive import code_without_line_info
-    from attn_gym.warpdrive.cache.target import compile_target_scope, detect_compile_target
     from attn_gym.warpdrive.named import TMEM_TEARDOWN_BARRIER_ID
     from attn_gym.warpdrive.ptx_check import (
         capture_ptx,
@@ -328,10 +329,7 @@ def test_paged_mxfp8_score_handoffs(tmp_path):
     op = PagedMXFP8Score("bfloat16", 4, 128, 64, False)
 
     def compile_ptx(directory, lineinfo):
-        with (
-            compile_target_scope(detect_compile_target(torch.cuda.current_device())),
-            capture_ptx(directory, lineinfo=lineinfo) as out,
-        ):
+        with capture_ptx(directory, lineinfo=lineinfo) as out:
             compile_paged_mxfp8_score.__wrapped__(op)
         (ptx_file,) = out.glob("*.ptx")
         return read_ptx(ptx_file)
@@ -347,6 +345,10 @@ def test_paged_mxfp8_score_handoffs(tmp_path):
     assert not findings, "\n".join(f.describe() for f in findings)
     checks = op.checks()
     assert checks.channels["q"].tma == checks.channels["k"].tma == "verified", op.describe()
+    check_scale_rewrite_fences(ptx, op)
+    for mutant in scale_fence_mutants(ptx, op).values():
+        with pytest.raises(AssertionError):
+            check_scale_rewrite_fences(mutant, op)
 
 
 def test_fp64_dequantized_oracle(route):

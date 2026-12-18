@@ -386,7 +386,7 @@ The roles keep FA4's placement: QK and PV MMA warps, K/V-load plus split-LSE war
 Q-load/O-store warp, two alternating softmax warpgroups, and correction warpgroup.
 
 - `SplitKV` supplies `(split, kv_head, batch, splits)` items; the fourth word is the sequence's
-  split count. Per-sequence counts are read after `PdlWait()`; indices past the count are
+  split count. Per-sequence counts are read after `PdlWait(async_proxy=True)`; indices past the count are
   dropped.
 - `Sharing.ROUND_ROBIN` on S, P and row-max/row-sum mailboxes gives softmax[i] blocks
   i, i+2, … with one warpgroup's counts. **OneShot only:** after an odd block count, another
@@ -494,12 +494,15 @@ while eight compute warps execute their CTA's rows. Between CTAs, each producer 
 64-bit word containing an FP32 value and the current step's epoch. Consumers poll for that
 epoch so they never mistake a previous step's activation for the current one. The static
 schedule relies on the grid making progress: reserve the GPU rather than running alongside
-another grid of spinning CTAs.
+another grid of spinning CTAs ([assumption E1](guarantees.md#assumptions)).
 
 **Why stop at a layer boundary?** The next QKV projection needs the whole residual vector,
 which the previous layer's CTAs already publish in global memory. No on-chip result has to be
 spilled just to launch the next layer. With CUDA programmatic dependent launches, its CTAs can
 start as SMs become free and poll for the residual using the same protocol as within a layer.
+Only the first launch of a step waits for the previous step at entry; the others read what
+was written before the step through a fence chain and wait before exit
+([assumption E2](guarantees.md#assumptions)).
 
 On a dedicated SM100-family GPU (for example, a GB200), install the `linear` extra,
 `huggingface_hub` and `safetensors`. The benchmark loads `Qwen/Qwen3-0.6B` from Hugging Face

@@ -67,7 +67,7 @@ from attn_gym.warpdrive import (
     fence_async_shared,
     role,
 )
-from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_strided_tensor
+from attn_gym.warpdrive.cache import compile_tvm_ffi, get_compile_target, jit_cache, make_fake_strided_tensor
 from attn_gym.warpdrive.primitives.ragged_tma import (
     RaggedTma,
     make_fake_tma_slots,
@@ -249,7 +249,7 @@ class KdaPrep(WarpSpecialized):
         # Orders every other buffer: the four warps sync on it four times per item (upstream
         # barrier 1); the comments at each sync name the lifetimes it closes.
         self.item_sync = NamedBarrier(threads=128)
-        self.work = WorkStream(schedule=OneShot(grid="1d"), ready=PdlWait())
+        self.work = WorkStream(schedule=OneShot(grid="1d"), ready=PdlWait(async_proxy=True))
 
     def tma_slot_rows(self, heads: int) -> int:
         """Rows of the TMA slot buffer: Q, K and gate, keyed by head."""
@@ -874,6 +874,7 @@ def compile_kda_prep(op: KdaPrep):
         make_fake_strided_tensor(i32, (1,)),
         make_fake_tma_slots(),
         name=op.get_name(),
+        gpu_arch=get_compile_target().gpu_arch,
     )
 
 

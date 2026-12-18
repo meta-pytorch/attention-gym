@@ -1258,7 +1258,7 @@ class SplitWalk(TableKernel):
         self.smem_plan.buffer("partial", Float32)
         self.smem_plan.buffer("warmup", Int32)
         self.smem_plan.buffer("pre", Float32)
-        self.work = WorkStream(schedule=OneShot(grid="3d"), ready=PdlWait())
+        self.work = WorkStream(schedule=OneShot(grid="3d"), ready=PdlWait(async_proxy=True))
 
     @role(warps=range(WALK_WARPS), raw=True)
     @cute.jit

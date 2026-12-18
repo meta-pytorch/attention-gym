@@ -91,7 +91,7 @@ RULES = {
     "tmem_load": Rule(
         "tcgen05.ld completes only at tcgen05.wait::ld; a thread handing loaded columns to a "
         "later writer waits (warpdrive's tmem_load fence) before it signals, or stores from the "
-        "same warp afterwards and waits for that store (ld -> st is pipelined).",
+        "same warp afterwards and waits for that store (ld -> st is pipelined; assumption H4).",
         f"PTX ISA 9.5 9.7.18.6.2 and 9.7.18.6.3 ({PTX}#tcgen05-memory-consistency-model-inter-thread-sync)",
     ),
     "complete_tx": Rule(
@@ -111,7 +111,7 @@ RULES = {
         "Warps of one role are ordered within a handle only by a barrier over the whole role "
         "between the two accesses (record it with named_barrier). Different warps are never "
         "pipelined; PTX also requires tcgen05.wait::ld/st before that sync, which the "
-        "diagnostic assumes rather than checks, and tcgen05.fence::before/after_thread_sync "
+        "diagnostic assumes rather than checks (assumption K3), and tcgen05.fence::before/after_thread_sync "
         "around it, which the recorded barriers of a tcgen05 role emit.",
         f"PTX ISA 9.5 9.7.18.6.2 and 9.7.18.6.3 ({PTX}#tcgen05-memory-consistency-model-inter-thread-sync)",
     ),
@@ -440,7 +440,9 @@ def _conflicts(a: Access, b: Access) -> list[tuple]:
 
 # Completion of one access at a signal (the first hop of an ordering edge)
 
-# For each fence kind a completion may need: the rule a missing one breaks, and why.
+# For each fence kind a completion may need: the rule a missing one breaks, and why. The
+# tcgen05 thread-sync fences are not among them: managed synchronization emits them, and raw
+# synchronization is assumed to (assumption K2, docs/warpdrive/guarantees.md#assumptions).
 _FENCES = {
     "tmem_store": (
         "tmem_store",
@@ -450,7 +452,7 @@ _FENCES = {
         "tmem_load",
         (
             "tcgen05.ld completes only at tcgen05.wait::ld (tmem_load), or at tcgen05.wait::st "
-            "after a later tcgen05.st of every warp that loaded"
+            "after a later tcgen05.st of every warp that loaded (assumption H4)"
         ),
     ),
     "smem_async": (
@@ -515,8 +517,14 @@ def _load_waited(a, between: list, signal_fences, role_warps) -> bool:
     """Whether every warp that made TMEM load ``a`` later stored to TMEM and waited for that
     store (a ``tmem_store`` fence after it, standalone or run by a managed signal, or the
     signal's own ``signal_fences``): a same-warp ``ld -> st`` is pipelined, so waiting for the
-    store waits for the load. An access that also writes is its own later store."""
-    stored = access_warps(a.parts, role_warps) if a.write else set()
+    store waits for the load (assumption H4, docs/warpdrive/guarantees.md#assumptions). An
+    annotated read is taken to be such a pipelined load: the annotation does not say whether the
+    PTX is a ``tcgen05.ld.red`` or spcompress load, which only its own wait completes.
+    ``ptx_check.check_tmem_handoffs`` reports those before an unwaived thread mbarrier arrive,
+    but not before a named barrier or the other signals it does not check (assumptions H4 and
+    K3). An access that also writes (``tmem.view(..., read=True, write=True)``) records no order
+    between its read and its write, so only a separate later store event completes its read."""
+    stored: set = set()
     waited: set = set()
     for ev in between:
         d = ev.data
@@ -575,6 +583,10 @@ def completion(
         )
     if a.agent == "umma":
         if mech == "Umma":
+            # For SMEM operands this credits the commit with ordering the MMA's reads before a
+            # later generic write without fence.proxy.async (assumption H1,
+            # docs/warpdrive/guarantees.md#assumptions). A tcgen05.cp read (also by="umma")
+            # gets the same credit, which H1 leaves unconfirmed (assumption K4).
             return None
         return Finding(
             HAZARD,
@@ -656,6 +668,8 @@ def _same_period(first: Access, second: Access, warp_pairs, between=None) -> Fin
     if between is None:
         between = first.role.events[first.index + 1 : second.index]
     ends = first.role.events[first.index], second.role.events[second.index]
+    # A role-wide barrier orders two warps' TMEM accesses; their tcgen05.wait::ld/st before it
+    # is assumed, not checked (assumption K3, docs/warpdrive/guarantees.md#assumptions).
     barrier = any(
         e.kind == "barrier" and e.data["threads"] == 32 * len(first.role.warps) and _on_path(e, *ends) for e in between
     )

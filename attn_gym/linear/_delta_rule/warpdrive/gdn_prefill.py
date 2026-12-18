@@ -101,8 +101,9 @@ from attn_gym.warpdrive import (
     bulk_wait_group,
     fence_async_shared,
     role,
+    wait_for_earlier_grids,
 )
-from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_strided_tensor
+from attn_gym.warpdrive.cache import compile_tvm_ffi, get_compile_target, jit_cache, make_fake_strided_tensor
 from attn_gym.warpdrive.compat import SmemAllocator
 from attn_gym.warpdrive.primitives.ragged_tma import (
     RaggedTma,
@@ -271,10 +272,9 @@ class GdnPrefill(WarpSpecialized):
             external="consumer",
             override={"empty_counts": 1},
         )
-        # compute1 consumes V into registers (ldmatrix) and publishes Y (tcgen05.wait::st)
-        # before it releases the stage, so no generic read is pending: no proxy fence (as
-        # CUTLASS's PipelineTmaAsync consumer release).
-        self.v = Ring(V_STAGES, Tma(B_T * d_v * 2), Threads, release_fence=(), buffer=v_buf)
+        # compute1 reads V with generic ldmatrix; the derived release fence (smem_async) orders
+        # those reads before the next TMA fill.
+        self.v = Ring(V_STAGES, Tma(B_T * d_v * 2), Threads, buffer=v_buf)
         self.gate = Ring(GATE_STAGES, Threads, Threads, buffer=gate_buf)
         if compute:
             # cp.async fills: one noinc arrival per gate lane, as the Threads count expects.
@@ -773,7 +773,9 @@ class GdnPrefill(WarpSpecialized):
                             cutlass.Boolean(True) if k > 0 else cutlass.Boolean(have_state),
                         )
                     self.commit_to("state")
-                    with cute.arch.elect_one():  # releases the KQ stage (§7 item 2)
+                    # Releases the KQ stage (§7 item 2). The load warp waits only before a refill,
+                    # so the last returns are unwaited at exit (assumption H2).
+                    with cute.arch.elect_one():
                         cute.nvgpu.tcgen05.commit(kq_empty + kq_idx)
                     done = done + 1
                     # The next decayed U follows this chunk's KV GEMM (§7 item 6).
@@ -1154,6 +1156,7 @@ class GdnPrefill(WarpSpecialized):
         skip = "both" if valid_state else "before"
         reason = BOTH_FENCES_COVERED if valid_state else BEFORE_FENCE_COVERED
         vh = v.wait(skip_fence=skip, reason=reason)
+        vh.access(read=True)  # the ldmatrix reads below, which the release fence orders before the refill
         v_stage = params.sV.iterator.toint() + vh.index * (B_T * self.d_v * 2)
         v_frag = []
         for half in cutlass.range_constexpr(dv_halves):
@@ -1332,8 +1335,9 @@ class GdnPrefill(WarpSpecialized):
         bound,
     ):
         # The prologue that writes the item table and zeroes the claim counter precedes this
-        # launch (programmatic dependent launch).
-        cute.arch.griddepcontrol_wait()
+        # launch (programmatic dependent launch): the wait and the proxy fence TMA loads of the
+        # earlier grids' outputs need.
+        wait_for_earlier_grids()
         compute = self.tinv_source == "compute"
         # O and KQ ahead of the layer's barriers (see __init__): every SmemAllocator draws
         # from the kernel's one running allocation, in program order.
@@ -2016,6 +2020,7 @@ def compile_gdn_prefill(op: GdnPrefill):
         Float32(1.0),
         Int32(1),
         name=op.get_name(),
+        gpu_arch=get_compile_target().gpu_arch,
     )
 
 

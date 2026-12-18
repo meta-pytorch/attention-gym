@@ -26,6 +26,14 @@ REDUCE = (
     "\tcp.reduce.async.bulk.shared::cluster.shared::cta.mbarrier::complete_tx::bytes.add.u32 [%r6], [%r4], %r7, [%r8];"
 )
 STMATRIX = "\tstmatrix.sync.aligned.m8n8.x4.shared.b16 [%r4], {%r5, %r6, %r7, %r8};"
+# Into the cluster address of the thread's own CTA (mapa of its own rank), as a CuTeDSL
+# store_async_dsmem to its own rank compiles.
+ST_ASYNC = "\tst.async.shared::cluster.mbarrier::complete_tx::bytes.v4.b32 [%r4], {%r5, %r6, %r7, %r8}, [%r8];"
+ST_ASYNC_TYPE_FIRST = (
+    "\tst.async.shared::cluster.v4.b32.mbarrier::complete_tx::bytes [%r4], {%r5, %r6, %r7, %r8}, [%r8];"
+)
+# Into another CTA: PTX requires red.async's destination to be in a different CTA.
+RED_ASYNC = "\tred.async.relaxed.cluster.shared::cluster.mbarrier::complete_tx::bytes.add.u32 [%r4], %r5, [%r8];"
 COMMIT = "\tcp.async.bulk.commit_group;"
 WAIT = "\tcp.async.bulk.wait_group.read 0;"
 # The warp index as CuTeDSL computes it, and each lane's index.
@@ -69,6 +77,16 @@ def _when(index: int, n: int, *lines: str) -> str:
         # Qualifiers in another order (ptxas accepts them): the state spaces still read in order.
         ((STORE, "\tcp.async.bulk.global.bulk_group.shared::cta [%rd1], [%r4], 16;"), ["proxy", "exit"]),
         ((STORE, "\tcp.async.bulk.shared::cta.mbarrier::complete_tx::bytes.global [%r4], [%rd1], 16, [%r8];"), []),
+        # The weak st.async writes through the generic proxy, also into the thread's own CTA, with
+        # or without .shared::cluster and with its qualifiers in any order (ptxas assembles the
+        # type-first spelling to the same code); red.async never writes the thread's own CTA, and the release
+        # st.async writes global memory (an NVVM intrinsic emits it, here to a flag after the fence).
+        ((ST_ASYNC, COPY, COMMIT, WAIT), ["proxy"]),
+        ((ST_ASYNC, FENCE, COPY, COMMIT, WAIT), []),
+        ((ST_ASYNC.replace(".shared::cluster", ""), COPY, COMMIT, WAIT), ["proxy"]),
+        ((ST_ASYNC_TYPE_FIRST, COPY, COMMIT, WAIT), ["proxy"]),
+        ((RED_ASYNC, COPY, COMMIT, WAIT), []),
+        ((STORE, FENCE, "\tst.async.release.gpu.global.b32 [%rd2], %r5;", COPY, COMMIT, WAIT), []),
     ],
     ids=[
         "fenced-store",
@@ -89,6 +107,12 @@ def _when(index: int, n: int, *lines: str) -> str:
         "spaced-guard",
         "store-qualifiers-reordered",
         "load-qualifiers-reordered",
+        "unfenced-st-async",
+        "fenced-st-async",
+        "st-async-without-state-space",
+        "st-async-type-first",
+        "remote-red-async",
+        "global-release-st-async",
     ],
 )
 def test_rules(lines, rules):

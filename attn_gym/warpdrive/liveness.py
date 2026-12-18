@@ -98,7 +98,8 @@ def check(kernel, roles: list) -> Liveness:
         looped = frozenset(ev.data.get("chan") for ev in ops if ev.where)
         deepest = max((channels[name].stages for name in looped if name), default=0)
         trips = sorted({1, 2, deepest + 1}) if looped else [1]
-        # What the model takes on trust. With any of it a cycle is a warning, never a raise.
+        # What the model takes on trust (assumption K1, docs/warpdrive/guarantees.md#assumptions). With any of it a
+        # cycle is a warning, never a raise.
         assumed = []
         if looped:
             counts = f"{', '.join(map(str, trips[:-1]))} and {trips[-1]}"

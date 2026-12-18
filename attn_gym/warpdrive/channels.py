@@ -258,7 +258,10 @@ class Channel:
 
     ``remote_scope``: memory scope of cross-CTA arrivals and waits on a pair/cluster-scoped
     channel's barriers. ``"cta"`` only counts arrivals: right for TMEM/TMA/MMA handoffs ordered
-    by their own completion mechanisms (such as ``Tma -> Umma``). ``"cluster"`` pairs
+    by their own completion mechanisms (such as ``Tma -> Umma``); PTX states no
+    synchronization between two CTAs at that scope, so a handoff that needs one (a stage's
+    reads ordered before the peer's refill, TMEM stores published to the peer's MMA) relies
+    on assumption H3 (docs/warpdrive/guarantees.md#assumptions). ``"cluster"`` pairs
     cluster-scope remote releases (``mbarrier.arrive.release.cluster.shared::cluster``; local
     arrivals stay CTA-scoped) with cluster-scope acquire waits
     (``mbarrier.try_wait.parity.acquire.cluster.shared::cta``), as required by PTX ISA 9.5
@@ -1554,7 +1557,7 @@ class _End:
         if mech is Umma:
             # A tcgen05.commit performs tcgen05.fence::before_thread_sync for its MMAs itself.
             # Stage reuse assumes tcgen05.commit orders MMA SMEM reads before later generic
-            # writes. See docs/warpdrive/guarantees.md, Hardware assumptions.
+            # writes (assumption H1, docs/warpdrive/guarantees.md#assumptions).
             #
             # Without pairs a commit to this CTA's own barrier needs no mask. Every tcgen05 op of
             # a pair kernel is cta_group::2; the multicast mask names the CTAs whose barrier
@@ -1592,6 +1595,8 @@ class _End:
         # See Channel.remote_scope: cluster-scope releases on remote arrivals (paired with
         # cluster-scope acquire waits) order generic-memory accesses across CTAs; local arrivals
         # to this CTA's own barrier stay CTA-scoped.
+        # CTA-scope remote arrivals synchronize nothing with the other CTA by themselves: a
+        # handoff that needs it relies on assumption H3 (docs/warpdrive/guarantees.md#assumptions).
         scope = _nvvm.MemScopeKind.CLUSTER if self._chan.remote_scope == "cluster" else None
         shared = set(targets.values())
         if len(shared) == 1:  # every CTA of the role signals the same ranks

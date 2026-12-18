@@ -268,8 +268,10 @@ def segment_descriptors(rts: tuple, segment_end, key, moves_rows=True) -> tuple:
     CTA's. Kernels sharing a slot buffer run one
     after another (stream order, or PDL with ``griddepcontrol.wait`` before any
     item, which waits for the previous grid and its TMAs to complete), so no slot is rewritten
-    while a TMA reads it. One release fence covers all of an item's descriptors: each fence costs
-    about a microsecond on the issuing warp."""
+    while a TMA reads it; under PDL that the wait also orders the earlier grid's tensormap-proxy
+    reads before these generic writes is assumption E5 (``docs/warpdrive/guarantees.md``). One
+    release fence covers all of an item's descriptors: each fence costs about a microsecond on
+    the issuing warp."""
     edge = rts[0].edge
     if cutlass.const_expr(any(rt.edge != edge for rt in rts)):
         raise ValueError(f"segment_descriptors needs ragged TMAs of one edge: {rts}")

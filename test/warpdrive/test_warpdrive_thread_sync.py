@@ -1042,6 +1042,97 @@ def compile_pipelined_pair_toy(op):
     return compile_tvm_ffi(op, out, name="pipelined_pair_toy")
 
 
+class AnnotatedReadToy(WarpSpecialized):
+    """``a`` loads S, stores Y and hands S over ``r``, whose commit waits for the store;
+    ``b`` then writes P over S. The annotations record a read of S and a later write of Y.
+    ``sync``: the ring's synchronization; ``store_first``: ``a`` stores Y before it loads S."""
+
+    def __init__(self, sync: str = "mbarrier", store_first: bool = False):
+        self.store_first = store_first
+        self.r = Ring(1, Threads, Threads, sync=sync, commit_fence="tmem_store", release_fence="tmem_store")
+        self.tmem_plan = TmemPlan().region("S", 32).alias("P", of="S", offset=0, cols=32).region("Y", 32)
+
+    @role(warps=0)
+    @cute.jit
+    def a(self, ctx, *, r: Producer, tmem: Tmem, me: Local):
+        for _ in cutlass.range(2, unroll=1):
+            with r.produce():
+                if cutlass.const_expr(self.store_first):
+                    _st(tmem.view("Y", write=True).toint(), me.tid)
+                ctx.out[me.tid] = _ld(tmem.view("S", read=True).toint())
+                if cutlass.const_expr(not self.store_first):
+                    _st(tmem.view("Y", write=True).toint(), me.tid)
+        return r
+
+    @role(warps=4)
+    @cute.jit
+    def b(self, ctx, *, r: Consumer, tmem: Tmem, me: Local):
+        for _ in cutlass.range(2, unroll=1):
+            with r.consume():
+                _st(tmem.view("P", write=True).toint(), me.tid + 17)
+        return r
+
+    @cute.kernel
+    def kernel(self, out):
+        self.begin_roles()
+        self.run_roles(SimpleNamespace(out=out))
+
+    @cute.jit
+    def __call__(self, out: cute.Tensor, stream: cuda.CUstream):
+        self.kernel.set_name_prefix("warpdrive_annotated_read_toy")
+        self.kernel(out).launch(grid=(1, 1, 1), block=(self.num_threads, 1, 1), stream=stream)
+
+
+@jit_cache
+def compile_annotated_read_toy(op):
+    out = make_fake_compact_tensor(Int32, (32,), assumed_align=4)
+    return compile_tvm_ffi(op, out, name="annotated_read_toy")
+
+
+def test_alias_model_takes_annotated_reads_for_pipelined_loads(requires_blackwell, tmp_path):
+    """The alias model credits ``a``'s annotated read of S to its later store's wait (assumption
+    H4) whatever load the PTX issues, so the PTX check is the backstop: the compiled pipelined load
+    passes both, and respelled as a ``tcgen05.ld.red``, which only its own ``wait::ld`` completes,
+    it is reported by the handoff check while the alias verdict, read from the annotations, stays."""
+    op = AnnotatedReadToy()
+    text, found = _ptx_findings(compile_annotated_read_toy, op, tmp_path)
+    assert op.checks().aliases[("P", "S")] == "no hazard found"
+    assert not found, [f.describe() for f in found]
+    reduced = _load_reduced(text)
+    assert [(f.rule, f.origin_text.split(".")[2]) for f in check_tmem_handoffs(reduced)] == [("tmem-drain", "red")]
+
+
+def _load_reduced(ptx: str) -> str:
+    """``ptx`` with its one plain TMEM load respelled as a ``tcgen05.ld.red``."""
+    load = r"tcgen05\.ld\.sync\.aligned\.32x32b\.x1\.b32 \{(%r\d+)\}, (\[%r\d+\]);"
+    red = r"{ .reg .b32 extra, max; tcgen05.ld.red.sync.aligned.32x32b.x2.max.f32 {\1, extra}, max, \2; }"
+    reduced, loads = re.subn(load, red, ptx)
+    assert loads == 1
+    return reduced
+
+
+@pytest.mark.parametrize(
+    "store_first, reduce, verdict",
+    [(False, True, "no hazard found"), (True, False, "unverified")],
+    ids=["ld-red", "st-ld"],
+)
+@pytest.mark.filterwarnings("ignore:warpdrive. alias diagnostic")  # the unverified pair
+def test_named_barrier_handoffs_have_no_ptx_backstop(requires_blackwell, tmp_path, store_first, reduce, verdict):
+    """The PTX checks read TMEM completion only before thread mbarrier arrivals (assumption K3), so
+    they report nothing for loads handed over a named barrier (``barrier.arrive``) that only
+    their own ``wait::ld`` completes: the load respelled as a ``tcgen05.ld.red``, which the alias
+    model passes (H4), or a compiled store, plain load, ``wait::st`` and named arrival, which it
+    leaves unverified. Documents the gap: a check that covers named barriers fails this test."""
+    op = AnnotatedReadToy(sync="named", store_first=store_first)
+    text, found = _ptx_findings(compile_annotated_read_toy, op, tmp_path)
+    assert op.checks().aliases[("P", "S")] == verdict
+    assert re.search(r"\bbarrier\.arrive\b", text) and "mbarrier.arrive" not in text
+    if reduce:
+        text = _load_reduced(text)
+        found = check_tcgen05_sync(text, teardown_barrier=TMEM_TEARDOWN_BARRIER_ID) + check_tmem_handoffs(text)
+    assert not found, [f.describe() for f in found]
+
+
 @pytest.mark.parametrize("order", ["ld-st", "st-ld"])
 def test_teardown_drain_credits_a_load_to_a_later_store_s_wait(requires_blackwell, tmp_path, order):
     """Compiled, a load, a store of the same cells and ``wait::st`` before teardown pass the drain.
