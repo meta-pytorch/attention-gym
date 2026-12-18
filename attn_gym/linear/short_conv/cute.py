@@ -34,6 +34,7 @@ from attn_gym._backends.cute.utils import (
     tensor_supports_contiguous_dim,
 )
 from attn_gym._backends.tune import tune
+from attn_gym.linear._delta_rule.validation import tracks_grad
 from attn_gym.linear.short_conv import ops as short_conv_ops
 from attn_gym.linear.short_conv._common import ShortConvKernel
 from attn_gym.linear.short_conv.activations import Activation, resolve_activation
@@ -303,13 +304,14 @@ class _TrainingProblem:
         x = self.x
         return _time_grid(x.shape[0], self.offsets is not None, x.shape[1], x.shape[2], config)
 
-    def forward(self, config: ShortConvConfig, output: torch.Tensor) -> _KernelCall:
+    def forward(self, config: ShortConvConfig, output: torch.Tensor, *, batch_invariant: bool = False) -> _KernelCall:
         tokens = self.x.shape[1]
         kernel = CausalConv1dSiluForward.get_or_build(
             *self._static(config, _input_alignment(self.x, config)),
             _needs_int64(self.x, self.weight, output, self.state),
             _full_time_tiles(tokens, config, packed=self.offsets is not None),
             self.grid(config),
+            batch_invariant and self.offsets is not None and self.state is None and self.weight.shape[1] > 1,
         )
         return _KernelCall(kernel, (self.x, self.weight, output, self.offsets, self.state, tokens))
 
@@ -320,10 +322,12 @@ class _TrainingProblem:
         dx: torch.Tensor,
         *,
         persistent: bool = False,
+        batch_invariant: bool = False,
     ) -> _KernelCall:
         x = self.x
         packed = self.offsets is not None
-        eligible = _supports_tma(
+        # TMA eligibility depends on the batch's alignment and changes the FP32 reduction.
+        eligible = not batch_invariant and _supports_tma(
             config,
             _input_tma_schedule(x.dtype, packed),
             x.shape[2],
@@ -347,10 +351,11 @@ class _TrainingProblem:
             _needs_int64(x, self.weight, dy, dx, self.state),
             self.grid(config),
         )
+        zero_history = batch_invariant and packed and self.state is None and self.weight.shape[1] > 1
         kernel = (
             CausalConv1dSiluInputGradientTma.get_or_build(*static, workers)
             if use_tma
-            else CausalConv1dSiluInputGradient.get_or_build(*static)
+            else CausalConv1dSiluInputGradient.get_or_build(*static, zero_history)
         )
         return _KernelCall(kernel, (x, self.weight, dy, dx, self.offsets, self.state, x.shape[1]))
 
@@ -391,10 +396,11 @@ def _launch_forward(
     initial_state: torch.Tensor | None = None,
     *,
     activation: str | None,
+    batch_invariant: bool = False,
 ) -> torch.Tensor:
     problem = _TrainingProblem(x, weight, cu_seqlens, initial_state, resolve_activation(activation))
     output = x.new_empty(x.shape)
-    call = problem.forward(config, output.flatten(0, 1))
+    call = problem.forward(config, output.flatten(0, 1), batch_invariant=batch_invariant)
     _compile_forward(call.kernel)(*call.operands)
     return output
 
@@ -410,13 +416,20 @@ def _launch_backward(
     compute_initial_state_grad: bool = True,
     *,
     persistent_tma_input_gradient: bool = False,
+    batch_invariant: bool = False,
     activation: str | None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """Launch on ``x`` in place; autograd routes its contiguous gradient back through any view."""
     problem = _TrainingProblem(x, weight, cu_seqlens, initial_state, resolve_activation(activation))
     dy = align_tensor_base(grad_output.contiguous()).flatten(0, 1)
     grad_x = x.new_empty(x.shape)
-    dx = problem.input_gradient(input_config, dy, grad_x.flatten(0, 1), persistent=persistent_tma_input_gradient)
+    dx = problem.input_gradient(
+        input_config,
+        dy,
+        grad_x.flatten(0, 1),
+        persistent=persistent_tma_input_gradient,
+        batch_invariant=batch_invariant,
+    )
     _compile_input_gradient(dx.kernel)(*dx.operands)
     partials = problem.partials(weight_config)
     dw = problem.weight_gradient(weight_config, dy, partials)
@@ -735,8 +748,17 @@ def _cute_short_conv_fwd_cuda(
     schedule: list[int],
     *,
     activation: str | None = None,
+    batch_invariant: bool = False,
 ) -> torch.Tensor:
-    return _launch_forward(x, weight, ShortConvConfig(*schedule), cu_seqlens, initial_state, activation=activation)
+    return _launch_forward(
+        x,
+        weight,
+        ShortConvConfig(*schedule),
+        cu_seqlens,
+        initial_state,
+        activation=activation,
+        batch_invariant=batch_invariant,
+    )
 
 
 torch.library.impl("attn_gym::_cute_short_conv_fwd", "CUDA", _cute_short_conv_fwd_cuda)
@@ -810,6 +832,7 @@ def _cute_short_conv_bwd_cuda(
     persistent_tma_input_gradient: bool,
     *,
     activation: str | None = None,
+    batch_invariant: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Keep the configured first-order backward launchers opaque.
 
@@ -826,6 +849,7 @@ def _cute_short_conv_bwd_cuda(
         initial_state,
         compute_initial_state_grad=False,
         persistent_tma_input_gradient=persistent_tma_input_gradient,
+        batch_invariant=batch_invariant,
         activation=activation,
     )
     return grad_x, grad_weight
@@ -842,6 +866,7 @@ def _cute_short_conv_bwd_with_state_grad_cuda(
     persistent_tma_input_gradient: bool,
     *,
     activation: str | None = None,
+    batch_invariant: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute the configured first-order backward including the state gradient."""
     grad_x, grad_weight, grad_initial_state = _launch_backward(
@@ -854,6 +879,7 @@ def _cute_short_conv_bwd_with_state_grad_cuda(
         initial_state,
         compute_initial_state_grad=True,
         persistent_tma_input_gradient=persistent_tma_input_gradient,
+        batch_invariant=batch_invariant,
         activation=activation,
     )
     return grad_x, grad_weight, grad_initial_state
@@ -921,12 +947,19 @@ class _ShortConv(torch.autograd.Function):
         input_grad: ShortConvConfig,
         weight_grad: ShortConvConfig,
         persistent: bool,
+        batch_invariant: bool,
     ) -> torch.Tensor:
         ctx.save_for_backward(x, weight, cu_seqlens, initial_state)
-        ctx.activation = activation
+        ctx.backward_kwargs = {"activation": activation, "batch_invariant": batch_invariant}
         ctx.backward_config = (input_grad.as_tuple(), weight_grad.as_tuple(), persistent)
         return short_conv_ops.short_conv_forward_op(
-            x, weight, cu_seqlens, initial_state, forward.as_tuple(), activation=activation
+            x,
+            weight,
+            cu_seqlens,
+            initial_state,
+            forward.as_tuple(),
+            activation=activation,
+            batch_invariant=batch_invariant,
         )
 
     @staticmethod
@@ -936,12 +969,12 @@ class _ShortConv(torch.autograd.Function):
         args = x, weight, grad_output, cu_seqlens, initial_state, *ctx.backward_config
         if ctx.needs_input_grad[3]:
             grad_x, grad_weight, grad_state = short_conv_ops.short_conv_backward_with_state_grad_op(
-                *args, activation=ctx.activation
+                *args, **ctx.backward_kwargs
             )
         else:
-            grad_x, grad_weight = short_conv_ops.short_conv_backward_op(*args, activation=ctx.activation)
+            grad_x, grad_weight = short_conv_ops.short_conv_backward_op(*args, **ctx.backward_kwargs)
             grad_state = None
-        return grad_x, grad_weight, None, grad_state, None, None, None, None, None
+        return grad_x, grad_weight, None, grad_state, None, None, None, None, None, None
 
 
 def causal_conv1d_cuda(
@@ -966,6 +999,18 @@ def causal_conv1d_cuda(
     forward = options["forward_config"] or _compatible_config(defaults.forward, channels)
     input_grad = options["input_grad_config"] or _compatible_config(defaults.input_gradient, channels)
     weight_grad = options["weight_grad_config"] or _compatible_config(defaults.weight_gradient, channels)
+    if options["batch_invariant"]:
+        # The kernels form int32 time indices before masking the last tile. dX also
+        # reads up to W-1 future gradients. Dense training can pack B*T close to 2**31.
+        tiles = [(forward, 0)]
+        if tracks_grad((x, weight, initial_state)):
+            tiles.extend(((input_grad, weight.shape[1] - 1), (weight_grad, 0)))
+        for config, halo in tiles:
+            tile = config.times_per_block
+            if x.shape[1] > min(INT32_MAX, (INT32_MAX + 1 - halo) // tile * tile):
+                raise ValueError(
+                    "batch_invariant short convolution requires the token count, last tile and halo to fit int32"
+                )
     if persistent_tma_input_gradient:
         # The opaque backward checks the physical target and pointer alignment at execution.
         major = 9 if torch.compiler.is_compiling() else get_device_properties(x.device).major
@@ -981,6 +1026,7 @@ def causal_conv1d_cuda(
         input_grad,
         weight_grad,
         persistent_tma_input_gradient,
+        options["batch_invariant"],
     )
 
 

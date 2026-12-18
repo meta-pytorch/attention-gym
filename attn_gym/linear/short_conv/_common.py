@@ -16,7 +16,7 @@ from cutlass import Float32, Int32, Int64, cute
 
 from attn_gym._backends.cute.device import upper_bound
 from attn_gym._backends.cute.utils import CuteDType
-from attn_gym.linear.short_conv.types import ShortConvConfig
+from attn_gym.linear.short_conv.config import ShortConvConfig
 from attn_gym.utils import cdiv
 from attn_gym.warpdrive.cache import make_fake_strided_tensor
 from attn_gym.warpdrive.kernel import REGS_PER_SM, WARP_SIZE, Local, RoleConfig, WarpSpecialized, role
@@ -181,7 +181,7 @@ def load_paged_history(
 def history_dot(
     inputs: cute.Tensor,
     weights: cute.Tensor,
-    state: cute.Tensor,
+    state: cute.Tensor | None,
     sequence: Int32,
     output_time: Int32,
     sequence_start: Int32,
@@ -194,9 +194,9 @@ def history_dot(
 ):
     """Evaluate an early convolution dot product from staged input and history.
 
-    ``state`` is compact channel-grouped history, or a paged pool when ``state_indices``
-    is given. It accumulates like ``unrolled_dot``, so the paged forward, which also evaluates
-    outputs past its tile (NOTE [Fused paged history advance]), matches the compact-state
+    ``state`` is implicit zero history, compact channel-grouped history, or a paged pool when
+    ``state_indices`` is given. All three use ``unrolled_dot``, so even the paged forward's
+    outputs past its tile (NOTE [Fused paged history advance]) match the compact-state
     forward bit for bit.
     """
     taps = cute.make_rmem_tensor((channels_per_thread, width), Float32)
@@ -205,6 +205,8 @@ def history_dot(
         input_value = cute.make_rmem_tensor((channels_per_thread,), Float32)
         if input_time >= sequence_start:
             input_value.store(inputs[(None, input_offset + tap)].load().to(Float32))
+        elif cutlass.const_expr(state is None):
+            input_value.fill(Float32(0.0))
         elif cutlass.const_expr(state_indices is None):
             input_value.store(load_history(state, sequence, input_time, sequence_start, channel_group, width))
         else:

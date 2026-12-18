@@ -104,17 +104,23 @@ class CausalConv1dSiluForward(ShortConvKernel):
         use_int64_offsets: bool = False,
         full_time_tiles: bool = False,
         grid: str = "3d",
+        zero_history: bool = False,
     ):
         super().__init__(channels, width, config, dtype, input_alignment, use_int64_offsets, grid)
         self.activation = activation
         self.packed = packed
         self.has_initial_state = has_initial_state
+        # Packed input normally skips missing taps. For batch invariance, include the same
+        # zero FMAs as dense input: skipping them can leave a different sign on a zero result.
+        self.zero_history = zero_history
         # The exact launch grid and T % BT == 0 prove full physical tile ownership.
         # Other calls classify each CTA against the runtime active endpoint.
         self.full_time_tiles = full_time_tiles
 
     def get_name(self) -> str:
         name = super().get_name()
+        if self.zero_history:
+            return f"{name}_zerohistory"
         return f"{name}_fulltiles" if self.full_time_tiles else name
 
     @cute.jit
@@ -184,7 +190,7 @@ class CausalConv1dSiluForward(ShortConvKernel):
                     if cutlass.const_expr(state_indices is not None and time_offset < self.width - 2):
                         owned = sequence_start >= time_start or time - (self.width - 1) >= sequence_start
                     if owned:
-                        if cutlass.const_expr(initial_state is not None):
+                        if cutlass.const_expr(initial_state is not None or self.zero_history):
                             value = unrolled_dot(inputs, weights, time_offset, self.width)
                             if time - (self.width - 1) < sequence_start:
                                 value = history_dot(

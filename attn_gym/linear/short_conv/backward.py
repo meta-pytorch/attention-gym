@@ -113,6 +113,40 @@ class CausalConv1dSiluInputGradient(ShortConvGradientKernel):
 
     kernel_kind = "dx"
 
+    def __init__(
+        self,
+        channels: int,
+        width: int,
+        config: ShortConvConfig,
+        dtype: CuteDType,
+        input_alignment: int,
+        activation: Activation,
+        packed: bool,
+        has_initial_state: bool,
+        use_int64_offsets: bool = False,
+        grid: str = "3d",
+        zero_history: bool = False,
+    ):
+        super().__init__(
+            channels,
+            width,
+            config,
+            dtype,
+            input_alignment,
+            activation,
+            packed,
+            has_initial_state,
+            use_int64_offsets,
+            grid,
+        )
+        # Recompute preactivations with the same newest-first FMA chain used when a history
+        # tensor is present so a fresh sequence's dX matches beside a resumed neighbor.
+        self.zero_history = zero_history
+
+    def get_name(self) -> str:
+        name = super().get_name()
+        return f"{name}_zerohistory" if self.zero_history else name
+
     @cute.jit
     def run_item(self, params: GradientParams, thread_idx: Int32, item):
         """Compute ``times_per_block`` input-gradient tokens of one packed channel group."""
@@ -168,13 +202,13 @@ class CausalConv1dSiluInputGradient(ShortConvGradientKernel):
                             output_sequence_end,
                             Int32(output_time),
                         )
-                    if cutlass.const_expr(initial_state is not None):
+                    if cutlass.const_expr(initial_state is not None or self.zero_history):
                         value = unrolled_dot(inputs, weights, output_offset, self.width)
                         if output_time - (self.width - 1) < output_sequence_start:
                             value = history_dot(
                                 inputs,
                                 weights,
-                                initial_groups,
+                                initial_groups if cutlass.const_expr(initial_state is not None) else None,
                                 output_sequence,
                                 Int32(output_time),
                                 output_sequence_start,

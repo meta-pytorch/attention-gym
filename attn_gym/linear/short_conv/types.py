@@ -8,23 +8,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import TypedDict
+from attn_gym.linear.short_conv.config import ShortConvConfig
+from attn_gym.types import BATCH_INVARIANT_OPTION_SPEC, BatchInvariantOptions, KernelOptionSpec
 
 
-@dataclass(frozen=True)
-class ShortConvConfig:
-    """Compile-time launch and register-tiling specialization."""
-
-    threads: int
-    channels_per_thread: int
-    times_per_block: int
-
-    def as_tuple(self) -> tuple[int, int, int]:
-        return self.threads, self.channels_per_thread, self.times_per_block
-
-
-class ShortConvDecodeKernelOptions(TypedDict, total=False):
+class ShortConvDecodeKernelOptions(BatchInvariantOptions, total=False):
     """Kernel options of :func:`causal_conv1d_decode`."""
 
     forward_config: ShortConvConfig
@@ -53,10 +41,8 @@ class ShortConvKernelOptions(ShortConvDecodeKernelOptions, total=False):
     otherwise."""
 
 
-# Unannotated: the CuTeDSL kernels import this module, and importing attn_gym.types for
-# KernelOptionSpec would add that module to their compile cache key.
-DECODE_KERNEL_OPTION_SPEC = {"forward_config": (ShortConvConfig, None)}
-KERNEL_OPTION_SPEC = {
+DECODE_KERNEL_OPTION_SPEC: KernelOptionSpec = {**BATCH_INVARIANT_OPTION_SPEC, "forward_config": (ShortConvConfig, None)}
+KERNEL_OPTION_SPEC: KernelOptionSpec = {
     **DECODE_KERNEL_OPTION_SPEC,
     "input_grad_config": (ShortConvConfig, None),
     "weight_grad_config": (ShortConvConfig, None),
