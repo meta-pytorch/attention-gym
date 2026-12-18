@@ -16,6 +16,7 @@ import torch
 from attn_gym._backends.cute.utils import align_tensor_base
 from attn_gym._cu_seqlens import validate_packed_offsets
 from attn_gym.linear._delta_rule.triton.group_sum import group_sum
+from attn_gym.linear._delta_rule.triton.paged_state import gather_chain_seeds, scatter_paged_states
 from attn_gym.linear.types import StateCheckpoints
 
 from .. import gdn_bprop
@@ -125,7 +126,8 @@ def gdn_forward(
     that sequence ``b`` reads from and writes back to slot ``state_indices[b]`` in place (see
     ``common.resolve_paged_state`` for the null, fresh and resumed route rules and
     the optional uint8 ``has_initial_state`` mask); the call returns no separate final state.
-    Paged calls run the uncut or d_v-split table, never the chain or the approximate split.
+    Paged calls never run the approximate split. They run the uncut or d_v-split table, or the
+    unpaged piece chain between a state gather and scatter (NOTE [Paged piece chain]).
     """
     # The kernels never differentiate.
     q, k, v, gate, beta, cu_seqlens = (align_tensor_base(t.detach()) for t in (q, k, v, gate, beta, cu_seqlens))
@@ -150,15 +152,20 @@ def gdn_forward(
     if split:
         # The approximate forgetting-horizon split replaces the exact schemes.
         plan = replace(plan, chain=None, tiles_per_head=1)
-    if paged and plan.chain:
-        # The chain seeds pieces through the state chain, which has no route predicates: take the
-        # unchained plan with its own d_v split instead of a chain plan without its pieces.
+    if paged and plan.chain and state_checkpoints is not None:
+        # Only the unchained prefill can write checkpoints.
         plan = ForwardPlan.uncut(num_seqs, heads_out, dim_v, plan.num_sm)
     if entry_states is not None and (paged or split or batch_invariant):
         raise ValueError("only an unsplit, unpaged, unpinned forward saves its chain states")
     o = torch.empty(tokens, heads_out, dim_v, dtype=q.dtype, device=device)
     final_state = None
-    if output_final_state:
+    if paged and plan.chain:
+        # NOTE [Paged piece chain]: the seeds double as the final-state buffer.
+        pool = initial_state
+        initial_state = final_state = gather_chain_seeds(
+            pool, state_indices, has_initial_state, cu_seqlens, heads=heads_out, dim_v=dim_v, dim_k=dim_k
+        )
+    elif output_final_state:
         shape = (num_seqs, heads_out, dim_v, dim_k)
         # A chain emits a final slot even for an empty sequence. Only the compacted uncut
         # table can skip rows, which must then start at the entry state (or zero).
@@ -226,6 +233,9 @@ def gdn_forward(
             num_seqs=num_seqs,
             scale=scale,
         )
+        if paged:
+            scatter_paged_states(final_state, o, cu_seqlens, state_indices, pool, has_initial_state)
+            return o, None
         return o, final_state
 
     n_tiles = num_seqs * heads_out * plan.tiles_per_head

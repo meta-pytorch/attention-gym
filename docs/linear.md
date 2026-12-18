@@ -144,7 +144,7 @@ output, final_state = chunk_gdn(query, key, value, gate, beta, output_final_stat
   [replay-backed decode](#replay-backed-chunk-decode) without caller-side
   gather/scatter copies.
 - A warpdrive chunk implementation, the default on SM100-family GPUs, with the same public
-  training/state contract. Paged GDN scans each sequence without pieces and updates the cache directly.
+  training/state contract. Paged GDN plans like `chunk_gdn` ([Paged GDN plans](#paged-gdn-plans)).
 - An inference-only fused recurrent implementation on CUDA, including mutable paged state caches
   shaped `[num_slots, H, V, K]` selected by `state_indices`.
 - Autograd for the reference and fused chunk implementations, including initial-state gradients.
@@ -192,6 +192,22 @@ the caller's dtypes), packs dense batches into one sequence per row, and copies 
 layout its kernels cannot address. Its output, final state, and gradients are compact regardless
 of operand strides, so V unbound from a fused QKV projection costs no copy. It uses the same scalar
 natural-log gate contract and exact execution by default.
+
+#### Paged GDN plans
+
+Without replay or state checkpoints, warpdrive `paged_chunk_gdn` plans like `chunk_gdn`. On packs
+where the chunk call splits long sequences into pieces ([Batch invariance](#batch-invariance)),
+the paged call gathers the routed FP32 entry states, runs the same piece chain and scatters the
+final states back to the pool. Given the same pack, FP32 entry states and options, the active
+routes' output rows match `chunk_gdn` bit for bit, and each updated slot holds the unpaged FP32
+final state cast to the pool dtype. Null routes zero their rows; rows past `cu_seqlens[-1]` are
+unspecified. Besides the chain workspace that `chunk_gdn` also allocates (per-piece FP32 states
+and chunk-inverse tiles), the chain path needs one temporary FP32 state per sequence (2 MiB at
+H32, D128). Other packs, and checkpointed calls, scan each sequence without pieces and update the
+cache directly. Because the plan depends on the whole pack, a sequence's default bits depend on
+the sequences packed with it; `kernel_options={"batch_invariant": True}` scans every sequence
+without pieces, so its bits do not. With replay the pool stores the last complete 64-token
+boundary, not necessarily the final state ([Replay-backed chunk decode](#replay-backed-chunk-decode)).
 
 #### Scalar gate numerical range
 
