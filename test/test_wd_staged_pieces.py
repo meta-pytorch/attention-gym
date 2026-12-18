@@ -273,7 +273,7 @@ def test_staged_pieces_without_states_match_zero_states(variant):
 
 def test_staged_pieces_compile_once_across_sequence_and_head_counts(triton_compiles):
     """The entry-state, adjoint and tail kernels compile once per direction across sequence
-    counts, lengths and head counts (AGENTS.md, kernel specialization); the planner's buckets are
+    counts, lengths and head counts (docs/developers/kernel-specialization.md); the planner's buckets are
     test_wd_summary_split.py's."""
     inputs, d_output, _, _ = _operands(KDA)
     cases = [([37, 0, 4000, 1500], 2), ([3000, 2000, 17], 1), ([5000], 2), ([1300] * 4, 1)]

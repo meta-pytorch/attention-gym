@@ -55,7 +55,7 @@ def _imported_names(source: Path, package: str) -> frozenset[str]:
 
     Relative names in strings (``importlib.import_module(".mod", __package__)``) are not
     followed. That is how host-only code that tracing never runs stays out of the key (see
-    "Adding CuTeDSL Kernels" in AGENTS.md).
+    "Make source dependencies visible" in docs/warpdrive/cache.md).
     """
     names: set[str] = set()
     for node in ast.walk(ast.parse(source.read_bytes(), filename=str(source))):

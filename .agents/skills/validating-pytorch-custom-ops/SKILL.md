@@ -279,37 +279,10 @@ public API routes through `Function.apply`. Notes:
 
 ## Compiler-visible Triton pattern
 
-```python
-import torch
-import triton
-import triton.language as tl
-from torch import Tensor
-
-
-@triton.jit
-def add_kernel(x_ptr, y_ptr, output_ptr, size, BLOCK: tl.constexpr):
-    block = tl.program_id(0)
-    offsets = block * BLOCK + tl.arange(0, BLOCK)
-    mask = offsets < size
-    x = tl.load(x_ptr + offsets, mask=mask)
-    y = tl.load(y_ptr + offsets, mask=mask)
-    tl.store(output_ptr + offsets, x + y, mask=mask)
-
-
-@torch.library.triton_op("attn_gym::add", mutates_args={})
-def add(x: Tensor, y: Tensor) -> Tensor:
-    output = torch.empty_like(x)
-    size = x.numel()
-    grid = lambda meta: (triton.cdiv(size, meta["BLOCK"]),)
-    torch.library.wrap_triton(add_kernel)[grid](
-        x,
-        y,
-        output,
-        size,
-        BLOCK=256,
-    )
-    return output
-```
+Wrap the launcher in `@torch.library.triton_op("attn_gym::<name>", mutates_args=...)` and launch
+through `torch.library.wrap_triton(kernel)[grid](...)`. `attn_gym/linear/kda/fwd/triton/masking.py`
+is a complete small example. Its kernel computes addresses in int64; every Triton kernel follows
+[`widening-triton-offsets`](../widening-triton-offsets/SKILL.md).
 
 Keep cross-variant Triton infrastructure in `attn_gym._backends.triton` only after it has multiple
 callers. Variant-specific kernels, schemas, fake behavior, and autograd remain in the variant
@@ -446,9 +419,9 @@ def test_compiled_forward_and_backward():
     eager_inputs = make_inputs(requires_grad=True)
     compiled_inputs = clone_inputs(eager_inputs)
 
-    expected = operation(*eager_inputs, backend="triton")
+    expected = operation(*eager_inputs, kernel_options={"backend": "fused"})
     compiled_operation = torch.compile(operation, fullgraph=True)
-    actual = compiled_operation(*compiled_inputs, backend="triton")
+    actual = compiled_operation(*compiled_inputs, kernel_options={"backend": "fused"})
 
     torch.testing.assert_close(actual.output, expected.output, atol=ATOL, rtol=RTOL)
     torch.testing.assert_close(
@@ -491,21 +464,17 @@ silently specialized.
 
 Dynamo reuse does not cover the kernels behind the operator boundary. A Triton constexpr, a
 default-specialized int, an exact-size autotune key, or a CuTeDSL `jit_cache` argument can still
-compile or re-benchmark for each new length. Follow the AGENTS.md "Kernel Specialization for
-Dynamic Shapes" rules and assert kernel-level reuse across the specialization classes:
+compile or re-benchmark for each new length. Follow
+[kernel specialization](../../../docs/developers/kernel-specialization.md) and assert kernel-level
+reuse across the specialization classes. Use the `triton_compiles` fixture (`test/conftest.py`):
+it counts binaries per kernel name and keeps the address-width hook running underneath, which
+replacing `jit_post_compile_hook` yourself would drop.
 
 ```python
-def test_new_lengths_reuse_compiled_kernel(monkeypatch):
-    compiled = []
-
-    def count(**kwargs):
-        if kwargs["fn"].name == "_my_kernel":
-            compiled.append(kwargs["key"])
-
-    monkeypatch.setattr(triton.knobs.runtime, "jit_post_compile_hook", count)
+def test_new_lengths_reuse_compiled_kernel(triton_compiles):
     for tokens in (1, 1023, 1024, 1097):  # == 1, other, multiple of 16
         operation(*make_inputs(tokens))
-    assert len(compiled) <= 1
+    assert triton_compiles["_my_kernel"] == 1
 ```
 
 For CuTeDSL compile functions assert `compile_fn.cache_info().currsize`; for tunables assert that

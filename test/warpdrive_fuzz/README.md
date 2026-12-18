@@ -31,7 +31,7 @@ distinguish layer bugs from harness bugs, toolchain limits and invalid programs.
 
 ## Run
 
-Use the [repository tiers](../../AGENTS.md#warpdrive-testing-tiers). The normal tier runs the
+Use the [repository tiers](../../docs/warpdrive/testing.md). The normal tier runs the
 unmarked regressions in `test_static.py` (compile-only, a few seconds) and skips every test
 marked `fuzz`. Quick fuzz (`-m fuzz`) is explicit: the seeded cases in `test_static.py` and the
 mutant check, which needs a GPU reservation. Long campaigns require the scope described in

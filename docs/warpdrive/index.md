@@ -120,25 +120,21 @@ scheduling. `op.describe(format="mermaid")` draws the pipeline. See
 
 ## Tests
 
-From the repository root:
+From the repository root, install the test dependencies, then run the
+[suites](testing.md#suites):
 
 ```bash
 pip install -e ".[tests,linear,dev]"  # uv: add --prerelease allow
-pytest -n 12 test/warpdrive test/profiler test/warpdrive_fuzz
-pytest -n 12 -m fuzz test/warpdrive test/warpdrive_fuzz
 ```
 
-The `tests` extra supplies `perfetto`, which the tracing and profiler tests import. The first
-pytest command runs the normal suite, including the fuzz regressions in
-`test/warpdrive_fuzz/test_static.py`; tests marked `fuzz` are skipped by default. The second
-opts into those (seeded declaration and mutation fuzzing, and the check that synthetic layer
-bugs fail the tests). Compiled kernels stay in the [compile cache](cache.md), so a second
-run mostly loads them. FA4 tests skip without `flash_attn.cute`. Long campaigns follow the
-[fuzz harness guide](https://github.com/meta-pytorch/attention-gym/blob/main/test/warpdrive_fuzz/README.md).
+The `tests` extra supplies `perfetto`, which the tracing and profiler tests import. Compiled
+kernels stay in the [compile cache](cache.md), so a second run mostly loads them. FA4 tests skip
+without `flash_attn.cute`.
 
 The suite covers numerical correctness and determinism, shape reuse, schedules, CTA pairs and
 larger clusters, protocol errors, raw/managed synchronization, TMA and alias diagnostics, and
-both trace backends' paths into the profiler.
+both trace backends' paths into the profiler. [Testing](testing.md#every-new-or-ported-kernel)
+says what each new kernel needs.
 
 <details markdown="1">
 <summary>Testing another CuTeDSL version</summary>

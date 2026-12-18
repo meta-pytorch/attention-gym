@@ -413,8 +413,11 @@ def test_warpdrive_kernel_options_are_strict() -> None:
     for name in ("split_backward", "split_forward", "batch_invariant"):
         with pytest.raises(TypeError, match="must be a bool"):
             resolve_kernel_options({name: 1})
+    for name in ("split_backward", "split_forward"):
         with pytest.raises(ValueError, match="requires.*warpdrive"):
             resolve_kernel_options({name: True})
+    # Batch invariance runs on every backend and pins tuning.
+    assert resolve_kernel_options({"batch_invariant": True}) == default._replace(batch_invariant=True, autotune=False)
 
 
 @pytest.mark.parametrize("option", ["split_backward", "split_forward"])

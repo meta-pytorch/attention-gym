@@ -1359,8 +1359,8 @@ class WarpSpecialized(metaclass=_KernelType):
         if format == "text":
             return describe_kernel(self)
         # Host-only renderers. Importing them at call time by relative name keeps them out of
-        # every kernel's compile key, which hashes the modules a kernel imports (AGENTS.md,
-        # "Adding CuTeDSL Kernels").
+        # every kernel's compile key, which hashes the modules a kernel imports
+        # (docs/warpdrive/cache.md, "Make source dependencies visible").
         return importlib.import_module(".describe_graph", __package__).describe_graph(self, format)
 
     def checks(self) -> KernelChecks:

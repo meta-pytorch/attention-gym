@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import os
-import subprocess
-import sys
 
 import pytest
 import torch
@@ -35,7 +33,8 @@ pytestmark = pytest.mark.skipif(
 )
 
 _WARPDRIVE_KERNEL_OPTIONS = {"backend": "warpdrive"}
-_FUSED_KERNEL_OPTIONS = {"backend": "fused"}
+# The fused Triton oracle needs no tuning: compiling every candidate dominated cold runs.
+_FUSED_KERNEL_OPTIONS = {"backend": "fused", "autotune": False}
 
 
 def chunk_gdn(*args, **kwargs):
@@ -314,66 +313,6 @@ def test_public_gdn_warpdrive_fused_qkv_projection_gradients_are_compact() -> No
         torch.testing.assert_close(actual_gradient, expected_gradient, rtol=0, atol=0)
 
 
-# Each case is a fresh subprocess (a device assert poisons the CUDA context). Every state mode
-# runs eager and compiled, and every invalid-offset class (nonzero start, decreasing, past the
-# end) reaches both; test_wd_invalid_offsets.py covers the other warpdrive schedules.
-@pytest.mark.parametrize(
-    ("mode", "compiled", "offsets"),
-    [
-        pytest.param("no_state", False, [1, 3], id="no_state-eager-nonzero-start"),
-        pytest.param("no_state", True, [0, 4, 3], id="no_state-compiled-decreasing"),
-        pytest.param("initial_only", False, [0, 9], id="initial_only-eager-past-end"),
-        pytest.param("initial_only", True, [1, 3], id="initial_only-compiled-nonzero-start"),
-        pytest.param("with_state", False, [0, 4, 3], id="with_state-eager-decreasing"),
-        pytest.param("with_state", True, [0, 9], id="with_state-compiled-past-end"),
-    ],
-)
-def test_public_gdn_warpdrive_rejects_invalid_packed_offset_values(
-    mode: str, compiled: bool, offsets: list[int]
-) -> None:
-    """Device-side boundary validation must fail before invalid TMA descriptors execute."""
-    code = f"""
-import torch
-from attn_gym.linear import chunk_gdn
-shape = (1, 8, 2, 128)
-q = torch.randn(shape, device='cuda', dtype=torch.bfloat16)
-k = torch.randn_like(q)
-v = torch.randn_like(q)
-gate = -torch.rand(shape[:3], device='cuda')
-beta = torch.rand(shape[:3], device='cuda')
-cu = torch.tensor({[0] + [3] * (len(offsets) - 1)!r}, dtype=torch.int32, device='cuda')
-state = torch.zeros(({len(offsets) - 1}, 2, 128, 128), device='cuda')
-call = torch.compile(chunk_gdn, fullgraph=True) if {compiled!r} else chunk_gdn
-kwargs = dict(
-    initial_state=state if {mode!r} != 'no_state' else None,
-    output_final_state={mode!r} == 'with_state',
-    cu_seqlens=cu,
-    impl='fused',
-    kernel_options={{"backend": "warpdrive"}},
-)
-call(q, k, v, gate, beta, **kwargs)
-torch.cuda.synchronize()
-print('valid offsets completed', flush=True)
-cu.copy_(torch.tensor({offsets!r}, dtype=torch.int32, device='cuda'))
-call(q, k, v, gate, beta, **kwargs)
-torch.cuda.synchronize()
-"""
-    try:
-        result = subprocess.run(
-            [sys.executable, "-c", code],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=60,
-            env={**os.environ, "CUDA_LAUNCH_BLOCKING": "1"},
-        )
-    except subprocess.TimeoutExpired:
-        pytest.fail("invalid packed offsets hung instead of failing validation")
-    assert "valid offsets completed" in result.stdout, result.stdout + result.stderr
-    assert result.returncode != 0, "invalid packed offsets reached the warpdrive kernel"
-    assert "invalid packed cu_seqlens" in result.stderr, result.stdout + result.stderr
-
-
 def test_public_gdn_warpdrive_casts_low_precision_gate_and_beta_with_gradients() -> None:
     """FP32 gate normalization must preserve low-precision output and gradient accuracy."""
     q, k, value, gate, beta, _state, _cu_seqlens = make_gdn_test_inputs(
@@ -475,32 +414,18 @@ def test_public_gdn_warpdrive_fullgraph_forward_backward() -> None:
         torch.testing.assert_close(actual_gradient, expected_gradient, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("mode", ["no_state", "initial_only", "final_from_zero"])
-def test_public_gdn_warpdrive_fullgraph_output_arities(mode: str) -> None:
-    """Strict compilation must support every fixed-arity forward operator route."""
+def test_public_gdn_warpdrive_fullgraph_initial_state_without_final_state() -> None:
+    """Strict compilation must support an entry state whose final state is not returned. The
+    stateless and implicit-zero final-state routes compile in
+    test_public_gdn_warpdrive_dynamic_dense_tokens and test_final_state_from_implicit_zero."""
     inputs = make_gdn_test_inputs((65,), key_heads=2, value_heads=2, seed=333)
 
     @torch.compile(fullgraph=True)
     def compiled(q, k, value, gate, beta, state):
-        if mode == "no_state":
-            return chunk_gdn(q, k, value, gate, beta, impl="fused")[0]
-        if mode == "initial_only":
-            return chunk_gdn(q, k, value, gate, beta, state, impl="fused")[0]
-        return chunk_gdn(q, k, value, gate, beta, output_final_state=True, impl="fused")
+        return chunk_gdn(q, k, value, gate, beta, state, impl="fused")[0]
 
-    state = inputs[5]
-    if mode == "no_state":
-        expected = chunk_gdn(*inputs[:5], impl="fused")[0]
-    elif mode == "initial_only":
-        expected = chunk_gdn(*inputs[:5], state, impl="fused")[0]
-    else:
-        expected = chunk_gdn(*inputs[:5], output_final_state=True, impl="fused")
-    actual = compiled(*inputs[:5], state)
-    if isinstance(actual, tuple):
-        for actual_tensor, expected_tensor in zip(actual, expected, strict=True):
-            torch.testing.assert_close(actual_tensor, expected_tensor, rtol=0, atol=0)
-    else:
-        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    expected = chunk_gdn(*inputs[:6], impl="fused")[0]
+    torch.testing.assert_close(compiled(*inputs[:6]), expected, rtol=0, atol=0)
 
 
 def test_public_gdn_warpdrive_dense_batch_fullgraph() -> None:

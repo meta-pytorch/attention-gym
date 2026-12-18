@@ -1,6 +1,6 @@
 """warpdrive GDN/KDA specialization: changing sizes must not recompile.
 
-AGENTS.md (Kernel Specialization for Dynamic Shapes) keeps token, sequence, and head counts out of
+docs/developers/kernel-specialization.md keeps token, sequence, and head counts out of
 compile keys. With the plan pinned, one compiled host per direction must serve every shape class
 (one token, multiples of the 16- and 64-token chunks, other values, chunk edges, empty
 sequences), and a dynamic ``torch.compile`` graph must serve changing sizes without recompiling.
