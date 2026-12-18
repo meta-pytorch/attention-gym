@@ -51,6 +51,10 @@ OPTION_SPECS = {
     "paged_mla_decode": lambda: (mla_api.KERNEL_OPTION_SPEC, mla.PagedMLADecodeKernelOptions),
     "causal_conv1d": lambda: short_conv_specs(decode=False),
     "causal_conv1d_decode": lambda: short_conv_specs(decode=True),
+    "paged_causal_conv1d": lambda: (
+        short_conv_types.PAGED_KERNEL_OPTION_SPEC,
+        short_conv_types.ShortConvPagedKernelOptions,
+    ),
 }
 # Module and name, because the staged and context-parallel operations load lazily.
 TUNED_OPERATIONS = [

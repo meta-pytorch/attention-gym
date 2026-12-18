@@ -16,7 +16,12 @@ from attn_gym.linear._lazy import lazy_exports
 # until a fused call or a backend export first needs it.
 from attn_gym.linear.short_conv import ops as _ops
 from attn_gym.linear.short_conv.api import causal_conv1d, causal_conv1d_decode, paged_causal_conv1d
-from attn_gym.linear.short_conv.types import ShortConvConfig, ShortConvDecodeKernelOptions, ShortConvKernelOptions
+from attn_gym.linear.short_conv.types import (
+    ShortConvConfig,
+    ShortConvDecodeKernelOptions,
+    ShortConvKernelOptions,
+    ShortConvPagedKernelOptions,
+)
 
 if TYPE_CHECKING:
     from attn_gym.linear.short_conv.activations import register_activation
@@ -38,6 +43,7 @@ __all__ = sorted(  # noqa: PLE0605 -- backend exports resolve lazily
         "ShortConvConfig",
         "ShortConvDecodeKernelOptions",
         "ShortConvKernelOptions",
+        "ShortConvPagedKernelOptions",
         "causal_conv1d",
         "causal_conv1d_decode",
         "paged_causal_conv1d",

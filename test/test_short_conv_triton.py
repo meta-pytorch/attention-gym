@@ -10,13 +10,13 @@ import pytest
 import torch
 import torch.nn.functional as F
 import triton
-from short_conv_testing import assert_bitwise
+from short_conv_testing import KERNEL_BACKENDS, assert_bitwise
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 from attn_gym._backends import tune as tune_module
 from attn_gym._backends.triton import utils as triton_utils
 from attn_gym.linear._lazy import register_lazy_cuda_impls
-from attn_gym.linear.short_conv import causal_conv1d, fused
+from attn_gym.linear.short_conv import causal_conv1d, fused, fused_paged, paged_causal_conv1d
 from attn_gym.linear.short_conv import ops as short_conv_ops
 from attn_gym.testing import cumulative_sequence_offsets
 
@@ -120,6 +120,20 @@ def test_strided_inputs_match_contiguous_inputs():
     for view in (permuted, pitched.requires_grad_()):
         assert not view.is_contiguous()
         assert_bitwise(_run(view, weight, None, history), expected)
+
+
+@pytest.mark.parametrize("backend", KERNEL_BACKENDS)
+def test_strided_weight_and_history_match_contiguous_ones(backend):
+    """Triton reads a channel-strided weight and history in place, with the contiguous copies' bits and
+    gradients; the CuTeDSL kernels require them contiguous."""
+    x, weight, _, history = _problem(batch=3, tokens=70, channels=48, state=True)
+    strided_weight = weight.detach().t().contiguous().t().requires_grad_()
+    strided_history = history.detach().transpose(1, 2).contiguous().transpose(1, 2).requires_grad_()
+    if backend["kernel_options"]["backend"] == "warpdrive":
+        with pytest.raises(ValueError, match="CuTeDSL backend requires a contiguous weight"):
+            _run(x, strided_weight, None, strided_history, **backend)
+        return
+    assert_bitwise(_run(x, strided_weight, None, strided_history), _run(x, weight, None, history))
 
 
 @pytest.mark.parametrize("packed", [False, True])
@@ -356,25 +370,50 @@ def test_nonfinite_values_reach_gradients_only_through_rows_of_their_sequence(ca
     torch.testing.assert_close(actual, expected, equal_nan=True)
 
 
-def test_registered_activations_name_the_warpdrive_backend():
-    """A name added with ``register_activation`` runs only on the warpdrive backend."""
-    x, weight, _, _ = _problem()
+@pytest.mark.parametrize("operation", ["causal_conv1d", "paged_causal_conv1d"])
+def test_registered_activations_name_the_warpdrive_backend(operation):
+    """Every Triton operation rejects activations other than None and SiLU; a name added with
+    ``register_activation`` runs only on the warpdrive backend."""
+    x, weight, state = (torch.zeros(shape, device="cuda") for shape in ((1, 4, 16), (16, 4), (2, 3, 16)))
+    routes = torch.ones(1, device="cuda", dtype=torch.int32)
+    run = {
+        "causal_conv1d": lambda activation: causal_conv1d(x, weight, activation=activation, kernel_options=FUSED),
+        "paged_causal_conv1d": lambda activation: paged_causal_conv1d(
+            x, weight, state, routes, activation=activation, kernel_options=FUSED
+        ),
+    }[operation]
     with pytest.raises(ValueError, match="supports the activations None and 'silu', not 'gelu'"):
-        causal_conv1d(x, weight, activation="gelu", kernel_options=FUSED)
+        run("gelu")
     activations = pytest.importorskip("attn_gym.linear.short_conv.activations")
     activations.register_activation("triton-test-identity", activations._identity, activations._identity_derivative)
     with pytest.raises(ValueError, match="register_activation run only with kernel_options=.*warpdrive"):
-        causal_conv1d(x, weight, activation="triton-test-identity", kernel_options=FUSED)
+        run("triton-test-identity")
 
 
 # Every module holding Triton short-convolution kernels.
-_TRITON_MODULES = (fused,)
+_TRITON_MODULES = (fused, fused_paged)
 
 
 def _compile_every_kernel():
     """Compile representative specializations of every Triton short-convolution kernel."""
     _run(*_problem(tokens=150, lengths=[60, 0, 80], state=True))
     _run(*_problem(batch=2, tokens=70, width=2, state=True, dtype=torch.float32), activation=None)
+    weight = torch.randn(72, 4, device="cuda", dtype=torch.bfloat16)
+    state = torch.randn(4, 3, 72, device="cuda", dtype=torch.bfloat16)
+    routes = torch.tensor((1, 3), device="cuda", dtype=torch.int32)
+    resumed = torch.tensor((True, False), device="cuda")
+    x = torch.randn(1, 50, 72, device="cuda", dtype=torch.bfloat16)
+    paged_causal_conv1d(
+        x,
+        weight,
+        state,
+        routes,
+        activation="silu",
+        cu_seqlens=cumulative_sequence_offsets([20, 25]),
+        has_initial_state=resumed,
+        kernel_options=FUSED,
+    )
+    paged_causal_conv1d(x.view(2, 25, 72), weight, state, routes, kernel_options=FUSED)
 
 
 def _constant(spec, name):
@@ -408,14 +447,20 @@ def test_kernels_compile_for_rocm(triton_compiles, monkeypatch, wide):
         _compile_every_kernel()
     finally:
         triton.knobs.runtime.jit_post_compile_hook = previous
+    barriers_checked = 0
     for function, spec in specializations:
         source = ASTSource(function.jit_function, spec["signature"], spec["constants"], spec["configs"][0])
         options = {"num_warps": spec["num_warps"], "enable_fp_fusion": spec["enable_fp_fusion"]}
         compiled = triton.compile(source, target=GPUTarget("hip", "gfx950", 64), options=options)
         assert compiled.asm["hsaco"], function.name
+        if function.name == "short_conv_paged_history_kernel":
+            # Every thread reads its slot's old rows before any thread overwrites them.
+            assert "s_barrier" in compiled.asm["amdgcn"]
+            barriers_checked += 1
         if not _constant(spec, "SILU"):
             # Without SiLU's exp, any FP32 FMA is a tap product contracted against enable_fp_fusion.
             assert not re.search(r"\bv_(pk_)?fmac?_", compiled.asm["amdgcn"]), function.name
+    assert barriers_checked > 0
     kernels = {name for module in _TRITON_MODULES for name in vars(module) if name.endswith("_kernel")}
     assert {function.name for function, _ in specializations} == kernels
 
@@ -477,6 +522,21 @@ _PADDED_LAUNCHES = {
         1,
         fused.WEIGHT_GRAD_CHUNK + 3,
         lambda x, weight: fused.launch_backward(x, weight, torch.empty_like(x), None, None, None, False, False),
+    ),
+    # The last 32-row time tile; the history kernel forms no row past the input.
+    "paged": (
+        fused_paged,
+        ("short_conv_paged_output_kernel", "short_conv_paged_history_kernel"),
+        128,
+        32,
+        lambda x, weight: fused_paged.triton_short_conv_paged_fwd_cuda(
+            x,
+            weight,
+            torch.empty(2, 3, x.shape[2], device="cuda"),
+            torch.empty(1, device="cuda", dtype=torch.int32),
+            None,
+            None,
+        ),
     ),
 }
 

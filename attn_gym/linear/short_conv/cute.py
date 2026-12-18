@@ -65,7 +65,9 @@ from attn_gym.linear.short_conv.types import (
     ShortConvKernelOptions,
 )
 from attn_gym.linear.short_conv.validation import (
+    validate_compact_slots,
     validate_config,
+    validate_contiguous,
     validate_decode_inputs,
     validate_inputs,
     validate_paged_inputs,
@@ -591,6 +593,7 @@ def tune_causal_conv1d(
     # compiler driver; compile those candidates in this process instead.
     parallel_compile = parallel_compile and resolved_activation.crosses_process_boundary
     validate_inputs(x, weight, cu_seqlens, initial_state)
+    validate_contiguous(weight=weight, initial_state=initial_state)
     _validate_cuda_input(x, allow_meta=False)
     if grad_output.shape != x.shape or grad_output.dtype != x.dtype:
         raise ValueError("grad_output must match x shape and dtype")
@@ -779,7 +782,9 @@ def _cute_short_conv_paged_fwd_cuda(
     activation: str | None = None,
 ) -> torch.Tensor:
     """Launch paged prefill with the measured default schedule."""
-    validate_paged_inputs(x, weight, state, state_indices, has_initial_state, cu_seqlens)
+    validate_paged_inputs(x, weight, state, state_indices, has_initial_state, cu_seqlens, reject_aliasing=True)
+    validate_compact_slots(state)
+    validate_contiguous(weight=weight)
     return _launch_paged_forward(
         x,
         weight,
@@ -806,6 +811,8 @@ def _cute_short_conv_decode_cuda(
     has_initial_state: torch.Tensor | None = None,
 ) -> torch.Tensor:
     validate_decode_inputs(x, weight, state, state_indices, has_initial_state)
+    validate_compact_slots(state)
+    validate_contiguous(weight=weight)
     if schedule is None:
         config = _default_decode_config(x, weight.shape[1], activation)
     else:
@@ -900,6 +907,8 @@ torch.library.impl(
 @torch.library.register_fake("attn_gym::_cute_short_conv_decode")
 def _decode_fake(x, weight, state, state_indices, schedule=None, *, activation=None, has_initial_state=None):
     validate_decode_inputs(x, weight, state, state_indices, has_initial_state)
+    validate_compact_slots(state)
+    validate_contiguous(weight=weight)
     _validate_cuda_input(x, allow_meta=True)
     if schedule is not None:
         validate_config(ShortConvConfig(*schedule), x.shape[1], "forward_config")
@@ -909,6 +918,8 @@ def _decode_fake(x, weight, state, state_indices, schedule=None, *, activation=N
 @torch.library.register_fake("attn_gym::_cute_short_conv_paged_fwd")
 def _paged_forward_fake(x, weight, state, state_indices, has_initial_state, cu_seqlens, *, activation=None):
     validate_paged_inputs(x, weight, state, state_indices, has_initial_state, cu_seqlens)
+    validate_compact_slots(state)
+    validate_contiguous(weight=weight)
     _validate_cuda_input(x, allow_meta=True)
     return x.new_empty(x.shape)
 
@@ -968,6 +979,7 @@ def causal_conv1d_cuda(
 
     ``initial_state`` is None for width one, and ``options`` are validated kernel options.
     """
+    validate_contiguous(weight=weight, initial_state=initial_state)
     persistent_tma_input_gradient = options["persistent_tma_input_gradient"]
     resolve_activation(activation)
     channels = x.shape[2]

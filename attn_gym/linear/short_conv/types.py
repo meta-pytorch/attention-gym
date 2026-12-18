@@ -20,6 +20,20 @@ from attn_gym.types import (
 )
 
 
+class ShortConvPagedKernelOptions(BatchInvariantOptions, total=False):
+    """Kernel options of :func:`paged_causal_conv1d`; every option type with a ``backend`` key extends it.
+
+    There is no ``autotune`` key: paged prefill advances the history pool in place, so it is
+    never benchmarked, and the Triton kernels use a fixed tile.
+    """
+
+    backend: Literal["auto", "fused", "warpdrive"]
+    """Choose the fused backend. ``"auto"`` (default) runs CuTeDSL on NVIDIA GPUs, which needs
+    ``attn-gym[linear]``, and Triton on ROCm. ``"fused"`` requires the portable Triton kernels on
+    any CUDA or HIP GPU; ``"warpdrive"`` requires CuTeDSL on NVIDIA. Explicit requests are never
+    rerouted."""
+
+
 class ShortConvDecodeKernelOptions(BatchInvariantOptions, total=False):
     """Kernel options of :func:`causal_conv1d_decode`."""
 
@@ -28,7 +42,7 @@ class ShortConvDecodeKernelOptions(BatchInvariantOptions, total=False):
     device."""
 
 
-class ShortConvKernelOptions(ShortConvDecodeKernelOptions, TuningOptions, total=False):
+class ShortConvKernelOptions(ShortConvDecodeKernelOptions, ShortConvPagedKernelOptions, TuningOptions, total=False):
     """Kernel options of :func:`causal_conv1d`.
 
     The CuTeDSL schedule keys (``forward_config``, ``input_grad_config``, ``weight_grad_config``,
@@ -40,12 +54,6 @@ class ShortConvKernelOptions(ShortConvDecodeKernelOptions, TuningOptions, total=
     candidate computes bitwise-identical outputs and gradients, so tuning changes only speed.
     The CuTeDSL kernels ignore it and launch measured or given schedules.
     """
-
-    backend: Literal["auto", "fused", "warpdrive"]
-    """Choose the fused backend. ``"auto"`` (default) runs CuTeDSL on NVIDIA GPUs, which needs
-    ``attn-gym[linear]``, and Triton on ROCm. ``"fused"`` requires the portable Triton kernels on
-    any CUDA or HIP GPU; ``"warpdrive"`` requires CuTeDSL on NVIDIA. Explicit requests are never
-    rerouted."""
 
     input_grad_config: ShortConvConfig
     """Input-gradient schedule specialization."""
@@ -60,6 +68,10 @@ class ShortConvKernelOptions(ShortConvDecodeKernelOptions, TuningOptions, total=
     otherwise."""
 
 
+PAGED_KERNEL_OPTION_SPEC: KernelOptionSpec = {
+    **BATCH_INVARIANT_OPTION_SPEC,
+    "backend": (("auto", "fused", "warpdrive"), "auto"),
+}
 # Keys only the CuTeDSL kernels read; they require an explicit ``backend="warpdrive"``.
 CUTEDSL_OPTION_SPEC: KernelOptionSpec = {
     "forward_config": (ShortConvConfig, None),
@@ -71,9 +83,4 @@ DECODE_KERNEL_OPTION_SPEC: KernelOptionSpec = {
     **BATCH_INVARIANT_OPTION_SPEC,
     "forward_config": CUTEDSL_OPTION_SPEC["forward_config"],
 }
-KERNEL_OPTION_SPEC: KernelOptionSpec = {
-    **BATCH_INVARIANT_OPTION_SPEC,
-    **CUTEDSL_OPTION_SPEC,
-    "backend": (("auto", "fused", "warpdrive"), "auto"),
-    **TUNING_OPTION_SPEC,
-}
+KERNEL_OPTION_SPEC: KernelOptionSpec = {**PAGED_KERNEL_OPTION_SPEC, **CUTEDSL_OPTION_SPEC, **TUNING_OPTION_SPEC}

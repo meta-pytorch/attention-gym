@@ -5,6 +5,7 @@ the training contract also runs on CUDA through each fused backend. References c
 sequence independently in FP64 from its explicit history.
 """
 
+import functools
 import sys
 from itertools import pairwise
 from types import SimpleNamespace
@@ -12,7 +13,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.nn.functional as F
-from short_conv_testing import assert_bitwise
+from short_conv_testing import KERNEL_BACKENDS, assert_bitwise
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 from attn_gym.linear import short_conv
@@ -479,7 +480,7 @@ def test_reference_enforces_the_shared_contract():
         causal_conv1d(x[:, :0], weight, impl="reference")
     with pytest.raises(ValueError, match="FP16, BF16, or FP32"):
         causal_conv1d(x.double(), weight.double(), impl="reference")
-    with pytest.raises(ValueError, match="weight must match x dtype and be contiguous on x.device"):
+    with pytest.raises(ValueError, match="weight must match x dtype and be on x.device"):
         causal_conv1d(x, weight.to("meta"), impl="reference")
     with pytest.raises(ValueError, match="cu_seqlens must be contiguous int32"):
         causal_conv1d(x, weight, cu_seqlens=torch.tensor((0, 4), device=DEVICE), impl="reference")
@@ -491,6 +492,8 @@ def test_reference_enforces_the_shared_contract():
         paged_causal_conv1d(x, weight[:, :1].contiguous(), state[:, :0], state_indices, impl="reference")
     with pytest.raises(ValueError, match="state must have shape"):
         causal_conv1d_decode(x[:, 0], weight, state, impl="reference")
+    with pytest.raises(ValueError, match="state slots must not overlap"):
+        paged_causal_conv1d(x, weight, state[:1].expand(4, -1, -1), state_indices, impl="reference")
     with pytest.raises(ValueError, match="has_initial_state must be a contiguous torch.bool"):
         paged_causal_conv1d(
             x,
@@ -641,6 +644,84 @@ def test_compiled_operations_match_eager():
     torch.testing.assert_close(results[1], results[0])
 
 
+@requires_gpu
+@pytest.mark.parametrize("implementation", KERNEL_BACKENDS)
+@pytest.mark.parametrize("operand", ["x", "weight", "state_indices", "has_initial_state", "cu_seqlens"])
+def test_kernels_reject_a_pool_aliasing_a_read_only_input(operand, implementation):
+    """A slot write could change an input another program has yet to read, so the kernels reject
+    an operand overlapping the pool. Every pool update shares this check; each one's wiring is
+    tested below."""
+    state = torch.randn(9, 1, 16, device="cuda")
+    flat = state.view(-1)
+    arguments = {
+        "x": torch.randn(1, 8, 16, device="cuda"),
+        "weight": torch.randn(16, 2, device="cuda"),
+        "state_indices": torch.arange(1, 3, device="cuda", dtype=torch.int32),
+        "has_initial_state": None,
+        "cu_seqlens": torch.tensor((0, 4, 8), device="cuda", dtype=torch.int32),
+    }
+    views = {
+        "x": lambda: flat[16:144].view(1, 8, 16),
+        "weight": lambda: flat[:32].view(16, 2),
+        "state_indices": lambda: flat.view(torch.int32)[:2],
+        "has_initial_state": lambda: flat.view(torch.bool)[:2],
+        "cu_seqlens": lambda: flat.view(torch.int32)[:3],
+    }
+    arguments[operand] = views[operand]()
+    x, weight, routes = (arguments.pop(name) for name in ("x", "weight", "state_indices"))
+    with pytest.raises(ValueError, match="the state pool must not alias read-only inputs"):
+        paged_causal_conv1d(x, weight, state, routes, **arguments, **implementation)
+
+
+@requires_gpu
+@pytest.mark.parametrize("implementation", KERNEL_BACKENDS)
+def test_read_only_inputs_may_share_memory_with_each_other(implementation):
+    """Only the pool must stay apart: ``x`` and ``weight`` in one allocation run like separate tensors."""
+    buffer = torch.randn(8 * 16 + 16 * 2, device="cuda")
+    x = buffer[: 8 * 16].view(1, 8, 16)
+    weight = buffer[8 * 16 :].view(16, 2)
+    state = torch.randn(9, 1, 16, device="cuda")
+    routes = torch.tensor((3, 1), device="cuda", dtype=torch.int32)
+    cu_seqlens = torch.tensor((0, 4, 8), device="cuda", dtype=torch.int32)
+    run = functools.partial(paged_causal_conv1d, state_indices=routes, cu_seqlens=cu_seqlens, **implementation)
+    expected_state = state.clone()
+    expected = run(x.clone(), weight.clone(), state_cache=expected_state)
+    assert_bitwise((run(x, weight, state_cache=state), state), (expected, expected_state))
+
+
+# Each in-place pool update, advancing slot ``routes`` of ``state`` by one ``[1, C]`` token.
+POOL_UPDATES = {
+    "paged_causal_conv1d": lambda token, weight, state, routes, **kwargs: paged_causal_conv1d(
+        token[None], weight, state, routes, **kwargs
+    ),
+}
+
+
+@requires_gpu
+@pytest.mark.parametrize("implementation", KERNEL_BACKENDS)
+@pytest.mark.parametrize("operation", POOL_UPDATES)
+def test_only_an_accepted_update_bumps_the_pool_version(operation, implementation):
+    """``causal_conv1d`` saves its ``initial_state`` for the weight gradient. A call rejected for
+    an input inside that pool leaves its autograd version, so backward still runs; advancing a slot
+    bumps it, so backward raises instead of reading the new history."""
+    x = torch.ones(2, 1, 1, device="cuda")
+    weight = torch.ones(1, 2, device="cuda", requires_grad=True)
+    state = torch.ones(2, 1, 1, device="cuda")
+    output = causal_conv1d(x, weight, initial_state=state, kernel_options={"backend": "fused", "autotune": False})
+    version = state._version
+    routes = torch.ones(1, device="cuda", dtype=torch.int32)
+    update = functools.partial(POOL_UPDATES[operation], weight=weight.detach(), state=state, routes=routes)
+    with torch.no_grad(), pytest.raises(ValueError, match="the state pool must not alias read-only inputs"):
+        update(state[1], **implementation)
+    assert state._version == version
+    (grad,) = torch.autograd.grad(output.sum(), weight, retain_graph=True)
+    assert torch.equal(grad, torch.tensor([[2.0, 2.0]], device="cuda"))
+    with torch.no_grad():
+        update(torch.zeros(1, 1, device="cuda"), **implementation)
+    with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+        output.sum().backward()
+
+
 def _fake_cuda_operations(kernel_options=None, backend=None):
     """Run each operation on CUDA metadata; tensors are built at their final shapes because a
     CPU-only PyTorch cannot take views of fake CUDA tensors."""
@@ -653,7 +734,7 @@ def _fake_cuda_operations(kernel_options=None, backend=None):
     options = kernel_options if backend is None else {**(kernel_options or {}), "backend": backend}
     return [
         lambda impl: causal_conv1d(x, weight, impl=impl, kernel_options=options),
-        lambda impl: paged_causal_conv1d(x, weight, pool, slots, impl=impl, kernel_options=kernel_options),
+        lambda impl: paged_causal_conv1d(x, weight, pool, slots, impl=impl, kernel_options=options),
         lambda impl: causal_conv1d_decode(token, weight, state, impl=impl, kernel_options=kernel_options),
     ]
 
@@ -674,6 +755,7 @@ def _probe_backends(monkeypatch, calls):
     cute = SimpleNamespace(**{f"{name}_cuda": probe("cutedsl") for name in OPERATIONS})
     monkeypatch.setattr(short_conv, "cute", cute, raising=False)
     monkeypatch.setattr(short_conv_ops, "TritonShortConv", SimpleNamespace(apply=probe("triton")))
+    monkeypatch.setattr(short_conv_ops, "triton_short_conv_paged_forward_op", probe("triton"))
     for name in OPERATIONS:
         monkeypatch.setattr(api.reference, name, probe("pytorch"))
 
@@ -696,14 +778,14 @@ def test_backend_policy(monkeypatch, hip, backend, batch_invariant, expected):
     monkeypatch.setattr(torch.version, "hip", hip)
     with FakeTensorMode():
         x = torch.empty(1, device="cuda")
-    for op in OPERATIONS[:1]:
+    for op in OPERATIONS[:2]:
         assert api._select_backend(Impl.FUSED, backend, x, op, batch_invariant=batch_invariant) == expected, op
         assert api._select_backend(Impl.REFERENCE, backend, x, op, batch_invariant=batch_invariant) == "reference"
 
 
 @pytest.mark.parametrize(
     ("hip", "expected"),
-    [(None, ["cutedsl", "pytorch"] * 3), ("7.0", ["triton", "pytorch"] + ["pytorch", "pytorch"] * 2)],
+    [(None, ["cutedsl", "pytorch"] * 3), ("7.0", ["triton", "pytorch"] * 2 + ["pytorch", "pytorch"])],
     ids=["nvidia", "rocm"],
 )
 def test_each_operation_runs_its_default_backend(monkeypatch, hip, expected):
@@ -722,8 +804,10 @@ def test_each_operation_runs_its_default_backend(monkeypatch, hip, expected):
 def test_warpdrive_backend_on_rocm_raises_instead_of_rerouting(monkeypatch):
     _probe_backends(monkeypatch, [])
     monkeypatch.setattr(torch.version, "hip", "7.0")
-    with FakeTensorMode(), pytest.raises(ValueError, match="backend='warpdrive'.*requires an NVIDIA GPU"):
-        _fake_cuda_operations(backend="warpdrive")[0]("fused")
+    with FakeTensorMode():
+        for run in _fake_cuda_operations(backend="warpdrive")[:2]:
+            with pytest.raises(ValueError, match="backend='warpdrive'.*requires an NVIDIA GPU"):
+                run("fused")
 
 
 def test_fused_rocm_rejects_batch_invariance(monkeypatch):
@@ -738,9 +822,14 @@ def test_the_triton_backend_rejects_batch_invariance():
     """An explicit Triton request rejects the CuTeDSL batch-invariant mode with every implementation."""
     x = torch.randn(1, 6, 12, device=DEVICE)
     weight = torch.randn(12, 4, device=DEVICE)
+    pool = torch.randn(2, 3, 12, device=DEVICE)
+    slots = torch.tensor([1], dtype=torch.int32, device=DEVICE)
+    options = {"backend": "fused", "batch_invariant": True}
     for impl in ("reference", "fused"):
         with pytest.raises(ValueError, match=r"batch_invariant=True requires CuTeDSL; .*'fused' runs Triton"):
-            causal_conv1d(x, weight, impl=impl, kernel_options={"backend": "fused", "batch_invariant": True})
+            causal_conv1d(x, weight, impl=impl, kernel_options=options)
+        with pytest.raises(ValueError, match=r"batch_invariant=True requires CuTeDSL; .*'fused' runs Triton"):
+            paged_causal_conv1d(x, weight, pool, slots, impl=impl, kernel_options=options)
 
 
 def test_fused_on_nvidia_without_cutedsl_raises_instead_of_falling_back(monkeypatch):
@@ -754,8 +843,9 @@ def test_fused_on_nvidia_without_cutedsl_raises_instead_of_falling_back(monkeypa
             with pytest.raises(ImportError, match=r"attn-gym\[linear\]"):
                 run("fused")
         # Only an explicit request runs Triton.
-        _fake_cuda_operations(backend="fused")[0]("fused")
-    assert calls == ["triton"]
+        for run in _fake_cuda_operations(backend="fused")[:2]:
+            run("fused")
+    assert calls == ["triton"] * 2
 
 
 def test_fused_rejects_devices_without_a_fused_backend():
