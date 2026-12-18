@@ -11,11 +11,10 @@ from attn_gym._backends.autotune import should_autotune
 from attn_gym.linear._delta_rule.chunk_ops import _plain_gate_scan_op
 from attn_gym.linear._delta_rule.chunk_schedule import (
     ScheduleRequest,
-    chunk_capacity,
     prepare_ragged_chunk_metadata,
 )
 from attn_gym.linear._delta_rule.constants import DEFAULT_CHUNK_SIZE as _CHUNK_SIZE
-from attn_gym.linear._delta_rule.replay import replay_paged_chunk_forward
+from attn_gym.linear._delta_rule.replay import replay_chunk_capacity, replay_paged_chunk_forward
 from attn_gym.linear._delta_rule.span import pack_dense_batch, requires_packing
 from attn_gym.linear._delta_rule.state_checkpoints import state_checkpoint_op_args
 from attn_gym.linear._delta_rule.validation import require_inference_only
@@ -289,26 +288,8 @@ def paged_chunk_forward(
         "paged_chunk_kda is inference-only; call under torch.no_grad() or torch.inference_mode()",
     )
 
-    if replay_state is None:
-        return _paged_chunk_state_forward(
-            q,
-            k,
-            v,
-            gate,
-            beta,
-            state_cache,
-            state_indices,
-            cu_seqlens=cu_seqlens,
-            has_initial_state=has_initial_state,
-            autotune=autotune,
-            schedule=schedule,
-            state_checkpoints=state_checkpoints,
-        )
-
-    # Both replay paths run one 64-token row per request. Check that pass before decode
-    # appends to the replay cache or prefill advances the state pool in its prefix pass.
-    sequences = state_indices.shape[0]
-    validate_output_chunk_grid(chunk_capacity(sequences * _CHUNK_SIZE, sequences, _CHUNK_SIZE), schedule)
+    if replay_state is not None:
+        validate_output_chunk_grid(replay_chunk_capacity(state_indices.shape[0]), schedule)
     return replay_paged_chunk_forward(
         q,
         k,

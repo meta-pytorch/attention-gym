@@ -10,14 +10,14 @@ import torch
 from attn_gym._backends.arch import get_device_properties
 from attn_gym._backends.autotune import should_autotune
 from attn_gym.linear._delta_rule.chunk_ops import _plain_gate_scan_op
-from attn_gym.linear._delta_rule.chunk_schedule import chunk_capacity, prepare_ragged_chunk_metadata
+from attn_gym.linear._delta_rule.chunk_schedule import prepare_ragged_chunk_metadata
 from attn_gym.linear._delta_rule.constants import DEFAULT_CHUNK_SIZE as _CHUNK_SIZE
 from attn_gym.linear._delta_rule.recurrent_ops import (
     recurrent_fwd_fake,
     recurrent_fwd_no_state_fake,
     recurrent_fwd_paged_fake,
 )
-from attn_gym.linear._delta_rule.replay import replay_paged_chunk_forward
+from attn_gym.linear._delta_rule.replay import replay_chunk_capacity, replay_paged_chunk_forward
 from attn_gym.linear._delta_rule.span import pack_dense_batch, requires_packing
 from attn_gym.linear._delta_rule.state_checkpoints import state_checkpoint_op_args
 from attn_gym.linear._delta_rule.validation import require_inference_only, validate_chunk_grid_y
@@ -510,7 +510,7 @@ def chunk_forward(
     if cu_seqlens is None and requires_packing(batch, tokens, batch_invariant):
         cu_seqlens, q, k, v, gate, beta = pack_dense_batch(q, k, v, gate, beta)
 
-    metadata = prepare_ragged_chunk_metadata(cu_seqlens, q.shape[1], 64) if cu_seqlens is not None else None
+    metadata = prepare_ragged_chunk_metadata(cu_seqlens, q.shape[1], _CHUNK_SIZE) if cu_seqlens is not None else None
     chunk_offsets = None if metadata is None else metadata.chunk_offsets
     capacity = 0 if metadata is None else metadata.capacity
     result = _ChunkGDN.apply(
@@ -560,26 +560,8 @@ def paged_chunk_forward(
         (q, k, v, gate, beta, state_cache, *(replay_state or ())),
         "paged_chunk_gdn is inference-only; call under torch.no_grad() or torch.inference_mode()",
     )
-    if replay_state is None:
-        return _paged_chunk_state_forward(
-            q,
-            k,
-            v,
-            gate,
-            beta,
-            state_cache,
-            state_indices,
-            cu_seqlens=cu_seqlens,
-            has_initial_state=has_initial_state,
-            scale=scale,
-            autotune=autotune,
-            state_checkpoints=state_checkpoints,
-        )
-
-    # Both replay paths run one 64-token row per request. Check that pass before decode
-    # appends to the replay cache or prefill advances the state pool in its prefix pass.
-    sequences = state_indices.shape[0]
-    validate_chunk_grid_y(chunk_capacity(sequences * _CHUNK_SIZE, sequences, _CHUNK_SIZE), "chunk_gdn")
+    if replay_state is not None:
+        validate_chunk_grid_y(replay_chunk_capacity(state_indices.shape[0]), "chunk_gdn")
     return replay_paged_chunk_forward(
         q,
         k,

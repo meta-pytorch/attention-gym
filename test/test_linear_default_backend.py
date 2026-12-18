@@ -348,7 +348,6 @@ def _run_paged(family, backend, *, compiled=False, route="aligned", checkpoint_a
 def test_default_paged_routes_run_warpdrive(family, route, compiled):
     """Default paged outputs and state, eager or compiled, match warpdrive bit for bit, and
     Triton within tolerance."""
-
     default = _run_paged(family, "auto", compiled=compiled, route=route)
     _assert_bitwise(default, _run_paged(family, "warpdrive", route=route))
     output, pool, *replay = default

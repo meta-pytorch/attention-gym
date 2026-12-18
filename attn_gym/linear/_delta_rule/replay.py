@@ -17,6 +17,8 @@ from typing import Protocol
 
 import torch
 
+from attn_gym.linear._delta_rule.chunk_schedule import chunk_capacity
+from attn_gym.linear._delta_rule.constants import DEFAULT_CHUNK_SIZE as _CHUNK_SIZE
 from attn_gym.linear._delta_rule.replay_ops import (
     chunk_replay_commit_op,
     chunk_replay_prefill_commit_op,
@@ -32,7 +34,7 @@ from attn_gym.linear.types import ReplayState, StateCheckpoints
 
 
 class ChunkForward(Protocol):
-    """A chunk forward over dense ``[B, 64, H, D]`` replay windows from FP32 entry states."""
+    """A chunk forward over dense 64-token replay windows from FP32 entry states."""
 
     def __call__(
         self,
@@ -63,10 +65,15 @@ class PagedChunkForward(Protocol):
         state_cache: torch.Tensor,
         state_indices: torch.Tensor,
         *,
-        cu_seqlens: torch.Tensor,
+        cu_seqlens: torch.Tensor | None,
         has_initial_state: torch.Tensor | None,
         state_checkpoints: StateCheckpoints | None,
     ) -> torch.Tensor: ...
+
+
+def replay_chunk_capacity(num_sequences: int) -> int:
+    """Bound the 64-token replay pass (one row per request) so callers check grid Y before mutation."""
+    return chunk_capacity(num_sequences * _CHUNK_SIZE, num_sequences, _CHUNK_SIZE)
 
 
 def replay_paged_chunk_forward(
@@ -77,7 +84,7 @@ def replay_paged_chunk_forward(
     beta: torch.Tensor,
     state_cache: torch.Tensor,
     state_indices: torch.Tensor,
-    replay_state: ReplayState,
+    replay_state: ReplayState | None,
     *,
     cu_seqlens: torch.Tensor | None,
     has_initial_state: torch.Tensor | None,
@@ -85,12 +92,26 @@ def replay_paged_chunk_forward(
     paged_forward: PagedChunkForward,
     state_checkpoints: StateCheckpoints | None = None,
 ) -> torch.Tensor:
-    """Run replay-backed decode (one token per dense batch row) or streaming prefill.
+    """Run plain paged forward when ``replay_state`` is absent, otherwise replay-backed decode
+    (one token per dense batch row) or streaming prefill.
 
-    Checkpoint positions count new tokens only. The state pool receives the last complete chunk
-    boundary at or before the requested position, if one was completed during this call. The
-    caller retains the intervening replay tokens separately.
+    Checkpoint positions count new tokens only. With replay, the state pool receives the last
+    complete chunk boundary at or before the requested position, if one was completed during
+    this call. The caller retains the intervening replay tokens separately.
     """
+    if replay_state is None:
+        return paged_forward(
+            q,
+            k,
+            v,
+            gate,
+            beta,
+            state_cache,
+            state_indices,
+            cu_seqlens=cu_seqlens,
+            has_initial_state=has_initial_state,
+            state_checkpoints=state_checkpoints,
+        )
     replay_q, replay_k, replay_v, replay_gate, replay_beta, replay_count = replay_state
     if cu_seqlens is None and q.shape[1] == 1:
         (
@@ -123,7 +144,7 @@ def replay_paged_chunk_forward(
             active_v,
             active_gate,
             active_beta,
-            active_state.float(),
+            active_state,
             output_final_state=True,
         )
         assert final_state is not None
@@ -199,10 +220,10 @@ def replay_paged_chunk_forward(
         tail_v,
         tail_gate,
         tail_beta,
-        chunk_replay_state_gather_op(state_cache, state_indices).float(),
+        chunk_replay_state_gather_op(state_cache, state_indices),
         output_final_state=False,
     )
-    output_template = v if v.dtype == q.dtype else q.new_empty(v.shape)
+    # GDN requires matching Q/V dtypes; mixed-dtype KDA has equal heads and K=V=128.
     return chunk_replay_prefill_commit_op(
         prefix_output,
         tail_output,
@@ -220,7 +241,7 @@ def replay_paged_chunk_forward(
         replay_gate,
         replay_beta,
         replay_count,
-        output_template,
+        v if v.dtype == q.dtype else q,
     )
 
 
@@ -272,4 +293,4 @@ def copy_replay_tails(
     )
 
 
-__all__ = ["ChunkForward", "PagedChunkForward", "copy_replay_tails", "replay_paged_chunk_forward"]
+__all__ = ["copy_replay_tails", "replay_chunk_capacity", "replay_paged_chunk_forward"]

@@ -286,7 +286,11 @@ def validate_replay_state(
     *,
     scalar_gate: bool = False,
 ) -> None:
-    """Check replay cache shapes, dtypes and disjoint slot strides without reading device data."""
+    """Check replay cache shapes, dtypes and disjoint slot strides without reading device data.
+
+    ``q`` supplies key heads and width, ``v`` supplies value heads and width, and
+    ``scalar_gate=True`` selects the ``(64, H)`` scalar gate cache used by GDN.
+    """
     layout = ReplayState.slot_layout(
         v.shape[2],
         q.shape[3],

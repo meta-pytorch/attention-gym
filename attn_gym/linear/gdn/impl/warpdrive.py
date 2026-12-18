@@ -239,19 +239,6 @@ def paged_chunk_forward(
     )
     validate_warpdrive_constraints(q, k, value)
     paged_forward = partial(_paged_chunk_state_forward, scale=scale, batch_invariant=batch_invariant)
-    if replay_state is None:
-        return paged_forward(
-            q,
-            k,
-            value,
-            gate,
-            beta,
-            state_cache,
-            state_indices,
-            cu_seqlens=cu_seqlens,
-            has_initial_state=has_initial_state,
-            state_checkpoints=state_checkpoints,
-        )
     return replay_paged_chunk_forward(
         q,
         k,

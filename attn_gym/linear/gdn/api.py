@@ -235,8 +235,9 @@ def paged_chunk_gdn(
         replay_state: Optional persistent token cache for replay-backed decode and streaming
             prefill. When supplied, ``state_cache`` stores each slot's last completed 64-token
             chunk boundary and ``replay_state`` stores the unfinished suffix so chunked execution
-            reproduces ``chunk_gdn`` over the whole stream (with matching ``batch_invariant``,
-            backend, scale, BF16 Q/K/V, and an FP32 ``state_cache``). Allocate slots with
+            reproduces ``chunk_gdn`` over the whole stream (with ``batch_invariant=True`` on
+            both calls, matching backend and scale, BF16 Q/K/V, and an FP32 ``state_cache``).
+            Allocate slots with
             ``ReplayState.slot_layout(H, K, key_heads=HK, scalar_gate=True)``.
         state_checkpoints: Optional per-sequence checkpoints written into caller-chosen slots of a
             state pool. See :class:`attn_gym.linear.StateCheckpoints` for layout and boundary

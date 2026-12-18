@@ -140,7 +140,8 @@ output, final_state = chunk_gdn(query, key, value, gate, beta, output_final_stat
 - A Triton fused chunk pipeline on CUDA capability 8.0+ with dense and packed inputs, grouped
   Q/K heads, tails, empty sequences, initial/final state, strict `torch.compile`, and CUDA Graph
   support. On CUDA capability 8.0+, `paged_chunk_gdn` advances selected
-  `[num_slots, H, V, K]` cache rows in place for inference prefill without caller-side
+  `[num_slots, H, V, K]` cache rows in place for inference prefill and
+  [replay-backed decode](#replay-backed-chunk-decode) without caller-side
   gather/scatter copies.
 - A warpdrive chunk implementation, the default on SM100-family GPUs, with the same public
   training/state contract. Paged GDN scans each sequence without pieces and updates the cache directly.
@@ -724,7 +725,7 @@ replay_state = ReplayState(
 replay_state.count.zero_()
 ```
 
-The current fused KDA kernel requires key and value dimensions of 128; GDN supports 64 and 128.
+The current fused KDA kernel requires key and value dimensions of 128; GDN supports equal `K = V` of 64 or 128.
 A pool may pad the stride between slots, and the count tensor may be shaped `[num_slots, 1]`
 or `[num_slots]`.
 
@@ -740,10 +741,11 @@ when the inputs are equal and both calls run the same plan:
   guarantee therefore holds for BF16 Q/K/V and an FP32 pool. FP16 inputs match a BF16-cast
   `chunk_kda` / `chunk_gdn` instead (with KDA `intra_chunk_dtypes` resolved as for BF16 inputs),
   and a BF16 pool rounds each completed boundary state before the next call resumes from it.
-- **Kernel configurations:** the fused backend autotunes some kernels per token-count bucket and
-  packed mode (the output kernel picks `BK` 32 or 64), so a 64-token replay window and a
-  full-stream call can reduce in a different order. Bitwise agreement needs
-  `kernel_options={"batch_invariant": True}` on both calls, or matching configurations.
+- **Kernel configurations:** the fused backend autotunes its kernels per shape/mode bucket
+  (for example, the output kernel picks `BK` in `{32, 64}` for KDA and `{32, 64, 128}` for
+  GDN), so a 64-token replay window and a full-stream call can reduce in a different order.
+  Bitwise agreement needs `kernel_options={"batch_invariant": True}` on both calls, or
+  matching configurations.
 - **Plans:** apart from those configurations the fused backend has a single plan. warpdrive's plan
   depends on the packed shape and SM count: it may share KDA prep or pick a piece-chain plan
   ([Batch invariance](#batch-invariance)). Paged replay plans each pass from its own pack. Each

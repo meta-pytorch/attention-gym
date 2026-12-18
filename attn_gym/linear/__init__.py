@@ -14,7 +14,6 @@ from attn_gym.linear._delta_rule.replay import copy_replay_tails
 from attn_gym.linear.gdn import chunk_gdn, paged_chunk_gdn, recurrent_gdn, recurrent_gdn_decode
 from attn_gym.linear.kda import (
     KernelOptions,
-    ReplayState,
     active_token_mask,
     chunk_kda,
     mask_inactive_token_gradients,
@@ -28,6 +27,7 @@ from attn_gym.linear.types import (
     GateTransform,
     Impl,
     RecurrentKernelOptions,
+    ReplayState,
     SpecDecodeCheckpoints,
     StateCheckpoints,
     TuningOptions,

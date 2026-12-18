@@ -11,7 +11,7 @@ import triton.language as tl
 from attn_gym.linear._delta_rule.constants import DEFAULT_CHUNK_SIZE
 from attn_gym.linear._delta_rule.paged_state import validate_has_initial_state
 from attn_gym.linear._delta_rule.triton.chunk_scheduler import assert_packed_offsets
-from attn_gym.linear._delta_rule.triton.paged_replay import _validate_replay_aliases
+from attn_gym.linear._delta_rule.triton.paged_replay import _token_strides, _validate_replay_aliases
 from attn_gym.linear._delta_rule.validation import (
     SUPPORTED_ACTIVATION_DTYPES,
     require_inference_only,
@@ -71,7 +71,7 @@ def _copy_replay_tails_kernel(
     beta_h,
     SLOT_STRIDES: tl.constexpr,
     COUNT_STRIDE: tl.constexpr,
-    HEADS: tl.constexpr,
+    WIDTHS: tl.constexpr,
     DIMS: tl.constexpr,
     FEATURE_TILES: tl.constexpr,
     CHUNK: tl.constexpr,
@@ -118,7 +118,7 @@ def _copy_replay_tails_kernel(
         (beta_t, beta_h, 0),
     )
     for i in tl.static_range(5):
-        width = HEADS[i] * DIMS[i]
+        width = WIDTHS[i]
         head = feature // DIMS[i]
         dim = feature % DIMS[i]
         inner = head * input_strides[i][1] + dim * input_strides[i][2]
@@ -151,12 +151,9 @@ def copy_replay_tails_cuda(
         raise ValueError("copy_replay_tails requires CUDA inputs")
     inputs = (q, k, v, gate, beta)
     replay = ReplayState(replay_q, replay_k, replay_v, replay_gate, replay_beta, replay_count)
-    if gate.ndim == 4:
-        scalar_gate = False
-    elif gate.ndim == 3:
-        scalar_gate = True
-    else:
+    if gate.ndim not in (3, 4):
         raise ValueError(f"copy_replay_tails expects a 3D scalar or 4D vector gate, got {tuple(gate.shape)}")
+    scalar_gate = gate.ndim == 3
     validate_delta_rule_inputs(
         *inputs,
         None,
@@ -166,7 +163,15 @@ def copy_replay_tails_cuda(
         vector_gate=not scalar_gate,
         allow_grouped_heads=scalar_gate,
     )
-    if any(tensor.dtype not in SUPPORTED_ACTIVATION_DTYPES for tensor in inputs):
+    if scalar_gate:
+        if not all(tensor.is_floating_point() for tensor in inputs):
+            raise ValueError("copy_replay_tails inputs must have floating-point dtypes")
+        if k.dtype != q.dtype or v.dtype != q.dtype:
+            raise ValueError("q, k, and v must have the same dtype")
+        if q.dtype not in SUPPORTED_ACTIVATION_DTYPES:
+            supported = ", ".join(str(dtype) for dtype in SUPPORTED_ACTIVATION_DTYPES)
+            raise TypeError(f"copy_replay_tails Q/K/V inputs must use one of {supported}")
+    elif any(tensor.dtype not in SUPPORTED_ACTIVATION_DTYPES for tensor in inputs):
         supported = ", ".join(str(dtype) for dtype in SUPPORTED_ACTIVATION_DTYPES)
         raise TypeError(f"copy_replay_tails inputs must use one of {supported}")
     if not replay_count.ndim:
@@ -200,23 +205,13 @@ def copy_replay_tails_cuda(
         ),
     )
 
-    _, tokens, key_heads, key_dim = q.shape
-    value_heads, value_dim = v.shape[2:]
-    heads = (key_heads, key_heads, value_heads, value_heads, value_heads)
-    dims = (key_dim, key_dim, value_dim, 1 if scalar_gate else key_dim, 1)
+    tokens = q.shape[1]
+    widths = tuple(t.stride(1) for t in replay[:-1])
+    dims = tuple(t.shape[3] if t.ndim == 4 else 1 for t in inputs)
     block_t, block_f = 8, 64
-    feature_tiles = triton.cdiv(max(h * d for h, d in zip(heads, dims, strict=True)), block_f)
+    feature_tiles = triton.cdiv(max(widths), block_f)
     grid = (num_sequences * feature_tiles, triton.cdiv(DEFAULT_CHUNK_SIZE, block_t))
-    input_strides = (
-        *q.stride()[1:],
-        *k.stride()[1:],
-        *v.stride()[1:],
-        gate.stride(1),
-        gate.stride(2),
-        0 if scalar_gate else gate.stride(3),
-        beta.stride(1),
-        beta.stride(2),
-    )
+    input_strides = (*q.stride()[1:], *k.stride()[1:], *v.stride()[1:], *_token_strides(gate)[1:], *beta.stride()[1:])
     _copy_replay_tails_kernel[grid](
         inputs,
         replay[:-1],
@@ -231,7 +226,7 @@ def copy_replay_tails_cuda(
         *input_strides,
         tuple(t.stride(0) for t in replay[:-1]),
         replay_count.stride(0),
-        heads,
+        widths,
         dims,
         feature_tiles,
         DEFAULT_CHUNK_SIZE,

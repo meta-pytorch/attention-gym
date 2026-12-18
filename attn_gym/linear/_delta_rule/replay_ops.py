@@ -3,8 +3,7 @@
 """Torch-only contracts for shared delta-rule replay cache operators.
 
 Register before graph capture; import Triton launchers only during CUDA dispatch.
-The historical KDA operator names are retained so this ownership move does not
-change graph targets or register a second operator boundary.
+Operators keep their original ``kda_`` names so existing exported graphs and compile caches still resolve them.
 """
 
 from __future__ import annotations
@@ -110,7 +109,7 @@ def _chunk_replay_prepare_fake(
         replay_v.new_empty((num_active, *replay_v.shape[1:])),
         replay_gate.new_empty((num_active, *replay_gate.shape[1:])),
         replay_beta.new_empty((num_active, *replay_beta.shape[1:])),
-        state_cache.new_empty((num_active, *state_cache.shape[1:])),
+        state_cache.new_empty((num_active, *state_cache.shape[1:]), dtype=torch.float32),
         state_indices.new_empty((num_active,)),
     )
 
@@ -197,7 +196,7 @@ def _chunk_replay_state_gather_fake(
     state_cache: torch.Tensor,
     state_indices: torch.Tensor,
 ) -> torch.Tensor:
-    return state_cache.new_empty((state_indices.shape[0], *state_cache.shape[1:]))
+    return state_cache.new_empty((state_indices.shape[0], *state_cache.shape[1:]), dtype=torch.float32)
 
 
 @torch.library.register_fake("attn_gym::kda_chunk_replay_prefill_commit")
