@@ -110,9 +110,10 @@ The script resets compiler state and uses fresh Inductor caches between runs so 
 ## Autotuned kernels
 
 Autotuned kernels benchmark candidates on a winner-cache miss and reuse the winner.
-Candidates differ in floating-point order (tile sizes, warps per block), so timing noise can
-change the selected configuration and output bits across processes, ranks, and winner-cache
-states.
+Candidates can differ in floating-point order (tile sizes, warps per block). When they do, timing
+noise can change the selected configuration and output, state or gradient bits across processes,
+ranks, and winner-cache states. Some operations tune such candidates by default; each
+operation's `kernel_options` documents its default.
 
 Every operation that tunes can also launch pinned configurations chosen without timing:
 
