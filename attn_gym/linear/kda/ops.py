@@ -55,7 +55,7 @@ torch.library.define(
     "Tensor cu_seqlens, "
     "Tensor chunk_offsets, bool autotune, str schedule, "
     "Tensor(b!)? checkpoint_states=None, Tensor? checkpoint_positions=None, "
-    "Tensor? checkpoint_slots=None) -> Tensor",
+    "Tensor? checkpoint_slots=None, Tensor? write_state=None) -> Tensor",
 )
 
 _CHUNK_BWD_ARGS = (
@@ -115,7 +115,7 @@ torch.library.define(
     "Tensor? chunk_offsets, "
     "SymInt capacity, bool fastmath=True, "
     "Tensor(b!)? checkpoint_states=None, Tensor? checkpoint_positions=None, "
-    "Tensor? checkpoint_slots=None) -> (Tensor, Tensor)",
+    "Tensor? checkpoint_slots=None, Tensor? write_state=None) -> (Tensor, Tensor)",
 )
 
 
@@ -287,6 +287,7 @@ def _chunk_fwd_ragged_paged_fake(
     checkpoint_states: torch.Tensor | None = None,
     checkpoint_positions: torch.Tensor | None = None,
     checkpoint_slots: torch.Tensor | None = None,
+    write_state: torch.Tensor | None = None,
 ) -> torch.Tensor:
     del (
         k,
@@ -468,8 +469,10 @@ def _delta_h_paged_fake(
     checkpoint_states: torch.Tensor | None = None,
     checkpoint_positions: torch.Tensor | None = None,
     checkpoint_slots: torch.Tensor | None = None,
+    write_state: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     del w, gk, state_cache, state_indices, has_initial_state, cu_seqlens, chunk_offsets
+    del checkpoint_states, checkpoint_positions, checkpoint_slots, write_state
     del fastmath
     return _delta_h_fake_common(k, u, capacity)
 

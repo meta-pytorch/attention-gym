@@ -296,7 +296,6 @@ def paged_chunk_forward(
         replay_state,
         cu_seqlens=cu_seqlens,
         has_initial_state=has_initial_state,
-        chunk_forward=partial(chunk_forward, scale=scale, **options),
         paged_forward=paged_forward,
         state_checkpoints=state_checkpoints,
     )
@@ -317,6 +316,7 @@ def _paged_chunk_state_forward(
     intra_chunk_dtypes: str,
     batch_invariant: bool,
     state_checkpoints: StateCheckpoints | None = None,
+    write_state: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Advance selected state-cache slots with the paged warpdrive KDA forward."""
     output_dtype, output_shape = q.dtype, value.shape
@@ -337,6 +337,7 @@ def _paged_chunk_state_forward(
         intra_chunk_dtypes,
         batch_invariant,
         *state_checkpoint_op_args(state_checkpoints),
+        write_state,
     )
     return output.reshape(output_shape).to(output_dtype)
 

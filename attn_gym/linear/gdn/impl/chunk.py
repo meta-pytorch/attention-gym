@@ -274,6 +274,7 @@ def _gdn_chunk_fwd_packed_paged_cuda(
     checkpoint_states: torch.Tensor | None = None,
     checkpoint_positions: torch.Tensor | None = None,
     checkpoint_slots: torch.Tensor | None = None,
+    write_state: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run packed scalar GDN while advancing selected cache slots in place.
 
@@ -293,7 +294,7 @@ def _gdn_chunk_fwd_packed_paged_cuda(
     if cumulative_gate.shape != v.shape[:3] or beta.shape != v.shape[:3]:
         raise ValueError("cumulative_gate and beta must have shape [B,T,H]")
     require_fp32(cumulative_gate=cumulative_gate, beta=beta)
-    paged_state = validate_paged_state(q, v, state_cache, cu_seqlens, state_indices, has_initial_state)
+    paged_state = validate_paged_state(q, v, state_cache, cu_seqlens, state_indices, has_initial_state, write_state)
     q, k, v = (normalize_tma_rows(tensor) for tensor in (q, k, v))
     cumulative_gate, beta = (normalize_compact_tensor(tensor) for tensor in (cumulative_gate, beta))
 

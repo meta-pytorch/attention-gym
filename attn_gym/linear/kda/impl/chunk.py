@@ -407,12 +407,13 @@ def _chunk_kda_fwd_ragged_paged_cuda(
     checkpoint_states: torch.Tensor | None = None,
     checkpoint_positions: torch.Tensor | None = None,
     checkpoint_slots: torch.Tensor | None = None,
+    write_state: torch.Tensor | None = None,
 ) -> torch.Tensor:
     q, k, v = _prepare_private_abi(q, k, v, cumulative_gate, beta, None)
     # The pool check sizes heads from V; chunk KDA has no grouped heads, so Q must agree.
     if v.shape[2] != q.shape[2]:
         raise ValueError("the private chunk_kda ABI requires matching q and v head counts")
-    paged_state = validate_paged_state(q, v, state_cache, cu_seqlens, state_indices, has_initial_state)
+    paged_state = validate_paged_state(q, v, state_cache, cu_seqlens, state_indices, has_initial_state, write_state)
     metadata = RaggedChunkMetadata.from_offsets(cu_seqlens, chunk_offsets, q.shape[1], _CHUNK_SIZE)
     request = ScheduleRequest(schedule)
     # Reject the output grid before the recurrence advances the caller's state pool.

@@ -40,7 +40,7 @@ import torch
 from cutlass import cute
 
 from attn_gym._backends.cute.utils import requires_int64_abi
-from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache
+from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
 from attn_gym.warpdrive.primitives.ragged_tma import make_fake_tma_slots
 
 from .. import kda_prefill, kda_prep, kda_prep_prefill, work_tables
@@ -101,6 +101,7 @@ def warmup_forward_host(
     state_out: cute.Tensor | None,
     state_indices: cute.Tensor | None,
     has_initial_state: cute.Tensor | None,
+    write_state: cute.Tensor | None,
     work_items: cute.Tensor,
     work_count: cute.Tensor,
     item_scratch: cute.Tensor | None,
@@ -156,6 +157,7 @@ def warmup_forward_host(
         num_ctas=num_sms,
         state_indices=state_indices,
         has_initial_state=has_initial_state,
+        write_state=write_state,
         rows=prep_rows,
         row_count=prep_row_count,
         rows_b_t=B_T if cutlass.const_expr(prep_op is not None) else 0,
@@ -242,6 +244,7 @@ def _compile_warmup_forward(
     state_align: int = 16,
     entry_states: bool = False,
     checkpoint_dtype=None,
+    has_write_state: bool = False,
 ):
     """Compile the warmup / uncut forward host for one static config over fake tensors that repeat
     the standalone builds' placeholders; absent tensors have a None dtype. ``paged_state`` is 0
@@ -335,6 +338,11 @@ def _compile_warmup_forward(
     )
     if checkpoint_dtype is not None:
         name += f"_ckpt_{checkpoint_dtype.__name__.lower()}"
+    if has_write_state:
+        name += "_wmask"
+    write_mask = (
+        make_fake_compact_tensor(cutlass.Uint8, (cute.sym_int(),), assumed_align=1) if has_write_state else None
+    )
     return compile_tvm_ffi(
         warmup_forward_host,
         split,
@@ -355,6 +363,7 @@ def _compile_warmup_forward(
         state_signature(state_out_dtype),
         routes,
         mask,
+        write_mask,
         work_items_signature(extent()),
         counter(),  # work_count
         work_items_signature(extent()) if split else None,
@@ -530,6 +539,7 @@ def build_warmup_forward(
     prep_row_count=None,
     state_indices=None,
     has_initial_state=None,
+    write_state=None,
     intra_chunk_dtypes,
     fastmath=True,
     entry_states=None,
@@ -619,6 +629,8 @@ def build_warmup_forward(
             raise ValueError("has_initial_state must be a contiguous uint8 mask")
     elif has_initial_state is not None:
         raise ValueError("has_initial_state requires state_indices")
+    elif write_state is not None:
+        raise ValueError("write_state requires state_indices")
     paged_state = 0 if state_indices is None else 1 + (has_initial_state is not None)
     state_align = 16 if state_indices is None else paged_state_align(state_in)
     pool = None if checkpoints is None else checkpoints.state_pool
@@ -643,6 +655,7 @@ def build_warmup_forward(
         state_align,
         entry_states is not None,
         floating_tensor_dtype(pool),
+        write_state is not None,
     )
     return compiled, facts
 
@@ -678,6 +691,7 @@ def run_warmup_forward(
     checkpoints=None,
     entry_states=None,
     pieces: int = 0,
+    write_state=None,
 ) -> None:
     """Replay the warmup or uncut forward: one crossing into the DSL for the table, prologue,
     prep and prefill launches, on the current Torch stream. The plan validated the contract at
@@ -715,6 +729,7 @@ def run_warmup_forward(
         state_out,
         state_indices,
         has_initial_state,
+        write_state,
         work_items,
         work_count,
         item_scratch if split else None,

@@ -288,6 +288,8 @@ def paged_chunk_forward(
         "paged_chunk_kda is inference-only; call under torch.no_grad() or torch.inference_mode()",
     )
 
+    # The paged op always uses the packed ragged schedule, which is already batch-invariant.
+    del batch_invariant
     if replay_state is not None:
         validate_output_chunk_grid(replay_chunk_capacity(state_indices.shape[0]), schedule)
     return replay_paged_chunk_forward(
@@ -302,14 +304,6 @@ def paged_chunk_forward(
         cu_seqlens=cu_seqlens,
         has_initial_state=has_initial_state,
         state_checkpoints=state_checkpoints,
-        chunk_forward=partial(
-            chunk_forward,
-            scale=q.shape[-1] ** -0.5,
-            fastmath=True,
-            autotune=autotune,
-            batch_invariant=batch_invariant,
-            schedule=schedule,
-        ),
         paged_forward=partial(_paged_chunk_state_forward, autotune=autotune, schedule=schedule),
     )
 
@@ -328,6 +322,7 @@ def _paged_chunk_state_forward(
     autotune: bool,
     schedule: ScheduleRequest,
     state_checkpoints: StateCheckpoints | None = None,
+    write_state: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run the original paged state-only chunk path."""
     output_dtype = q.dtype
@@ -360,6 +355,7 @@ def _paged_chunk_state_forward(
         autotune,
         schedule.value,
         *state_checkpoint_op_args(state_checkpoints),
+        write_state,
     )
     return output.reshape(output_shape).to(output_dtype)
 

@@ -688,3 +688,88 @@ def test_prefix_cache_example_restores_checkpoint_and_replay_tail(
 
     monkeypatch.setitem(example.OPTIONS, "backend", checkpoint_backend)
     assert example.restore_shared_prefix(prefix) == 128
+
+
+@pytest.mark.parametrize("packed", [False, True], ids=["dense", "packed"])
+@pytest.mark.parametrize("pool_dtype", [torch.float32, torch.bfloat16])
+@torch.no_grad()
+def test_kda_paged_write_state_mask_contract(
+    cuda: None, checkpoint_backend: str, packed: bool, pool_dtype: torch.dtype
+) -> None:
+    """Per-sequence write_state commits True slots, preserves resumed False slots, and zeroes fresh False slots."""
+    from attn_gym.linear.kda.impl.fused import ScheduleRequest
+    from attn_gym.linear.kda.impl.fused import _paged_chunk_state_forward as fused_paged
+    from attn_gym.linear.kda.impl.warpdrive import _paged_chunk_state_forward as wd_paged
+
+    lengths = [64, 64, 64, 64, 64] if not packed else [64, 96, 64, 32, 64]
+    routes = [1, 2, 3, 4, 0]
+    has_init = torch.tensor([True, False, True, False, True], device="cuda")
+    write_state = torch.tensor([True, True, False, False, True], device="cuda")
+    cu = cumulative_sequence_offsets(lengths) if packed else None
+    inputs = make_kda_test_inputs(
+        sum(lengths) if packed else 64,
+        batch=1 if packed else len(lengths),
+        heads=2,
+        seed=127,
+    )[:5]
+    q, k, v, gate, beta = inputs
+    pool = torch.randn(6, 2, 128, 128, device="cuda", dtype=pool_dtype) * 0.05
+    pool[2].fill_(float("nan"))
+    pool[4].fill_(float("nan"))
+    initial_pool = pool.clone()
+    slots = int32(routes)
+    opts = {"backend": checkpoint_backend, "batch_invariant": True}
+
+    if checkpoint_backend == "warpdrive":
+        actual = wd_paged(
+            q,
+            k,
+            v,
+            gate,
+            beta,
+            pool,
+            slots,
+            cu_seqlens=cu,
+            has_initial_state=has_init,
+            scale=q.shape[-1] ** -0.5,
+            intra_chunk_dtypes="tf32+bf16",
+            batch_invariant=True,
+            state_checkpoints=None,
+            write_state=write_state,
+        )
+    else:
+        actual = fused_paged(
+            q,
+            k,
+            v,
+            gate,
+            beta,
+            pool,
+            slots,
+            cu_seqlens=cu,
+            has_initial_state=has_init,
+            autotune=False,
+            schedule=ScheduleRequest.AUTO,
+            state_checkpoints=None,
+            write_state=write_state,
+        )
+
+    token_start = 0
+    for idx, (length, slot) in enumerate(zip(lengths, routes, strict=True)):
+        seq_in = [x[:, token_start : token_start + length] if packed else x[idx : idx + 1] for x in inputs]
+        token_start += length
+        if slot <= 0:
+            continue
+        init_s = initial_pool[slot : slot + 1].float() if bool(has_init[idx]) else None
+        ref_out, ref_state = chunk_kda(*seq_in, initial_state=init_s, output_final_state=True, kernel_options=opts)
+        assert ref_state is not None
+        actual_seq = actual[:, token_start - length : token_start] if packed else actual[idx : idx + 1]
+        assert torch.equal(actual_seq.view(torch.uint8), ref_out.view(torch.uint8))
+        if bool(write_state[idx]):
+            assert torch.equal(pool[slot].view(torch.uint8), ref_state[0].to(pool_dtype).view(torch.uint8))
+        elif bool(has_init[idx]):
+            assert torch.equal(pool[slot].view(torch.uint8), initial_pool[slot].view(torch.uint8))
+        else:
+            assert torch.equal(pool[slot], torch.zeros_like(pool[slot]))
+    assert torch.equal(pool[0].view(torch.uint8), initial_pool[0].view(torch.uint8))
+    assert torch.equal(pool[5].view(torch.uint8), initial_pool[5].view(torch.uint8))

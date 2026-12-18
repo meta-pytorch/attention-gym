@@ -252,6 +252,7 @@ def validate_paged_state(
     cu_seqlens: torch.Tensor | None,
     state_indices: torch.Tensor,
     has_initial_state: torch.Tensor | None = None,
+    write_state: torch.Tensor | None = None,
 ) -> PagedState:
     """Validate and package the shared mutable ``[slots, H, V, K]`` state contract.
 
@@ -267,6 +268,7 @@ def validate_paged_state(
         value_dim=v.shape[-1],
         key_dim=q.shape[3],
         device=q.device,
+        write_state=write_state,
     )
 
 

@@ -944,13 +944,20 @@ class GdnPrefill(WarpSpecialized):
                     self.d_k,
                 )
                 if cutlass.const_expr(self.store_final_state):
-                    store_final = state_active
-                    final_row = seed_row
-                    if cutlass.const_expr(not self.paged_state):
-                        final_row = params.work_items[tile, FINAL_DST]
-                        store_final = final_row >= 0
-                    if store_final:
-                        dst = params.state_out[state_gmem_row + v_offset, None, head_o, final_row]
+                    final_dst = params.work_items[tile, FINAL_DST]
+                    if cutlass.const_expr(self.paged_state):
+                        if state_active:
+                            if final_dst >= 0:
+                                dst = params.state_out[state_gmem_row + v_offset, None, head_o, seed_row]
+                                store_tmem_state(dst, lane0 + state_col, state_row_valid, 0, self.d_k, self.state_align)
+                            elif final_dst == Int32(-2):
+                                g_out = params.state_out[None, None, head_o, seed_row]
+                                out_dtype = params.state_out.element_type
+                                for c in cutlass.range(self.d_k, unroll=1):  # cold: fresh replay slot
+                                    if state_row_valid:
+                                        g_out[state_gmem_row + v_offset, c] = Float32(0.0).to(out_dtype)
+                    elif final_dst >= 0:
+                        dst = params.state_out[state_gmem_row + v_offset, None, head_o, final_dst]
                         store_tmem_state(dst, lane0 + state_col, state_row_valid, 0, self.d_k, self.state_align)
                 sh.release(signal=False)
             else:

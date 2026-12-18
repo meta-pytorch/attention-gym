@@ -101,6 +101,7 @@ def kda_forward(
     split: bool = False,
     state_indices: torch.Tensor | None = None,
     has_initial_state: torch.Tensor | None = None,
+    write_state: torch.Tensor | None = None,
     state_checkpoints: StateCheckpoints | None = None,
     fastmath: bool = True,
     intra_chunk_dtypes: str,
@@ -146,6 +147,10 @@ def kda_forward(
             raise ValueError("paged KDA needs a state pool and no final state or split schedule")
         initial_state = initial_state.detach()
     else:
+        if has_initial_state is not None:
+            raise ValueError("has_initial_state requires state_indices")
+        if write_state is not None:
+            raise ValueError("write_state requires state_indices")
         if state_checkpoints is not None:
             raise ValueError("state_checkpoints requires paged state_indices")
         initial_state = None if initial_state is None else align_tensor_base(initial_state.detach())
@@ -159,6 +164,8 @@ def kda_forward(
         plan = ForwardPlan.build(tokens, num_seqs, heads_out, dim_v, device)
     if split:
         plan = replace(plan, chain=None, tiles_per_head=1)
+    if paged and plan.chain and write_state is not None:
+        plan = ForwardPlan.uncut(num_seqs, heads_out, dim_v, plan.num_sm)
     o = torch.empty_like(v)
     final_state = None
     if paged and plan.chain:
@@ -292,6 +299,7 @@ def kda_forward(
         checkpoints=state_checkpoints,
         state_indices=state_indices,
         has_initial_state=has_initial_state,
+        write_state=write_state,
         work_items=work_items,
         work_count=work_count,
         item_scratch=item_scratch,
@@ -347,6 +355,7 @@ def kda_forward(
         state_checkpoints,
         entry_states,
         pieces,
+        write_state=write_state,
     )
     return o, final_state
 

@@ -1386,6 +1386,8 @@ def write_item(
     src,
     mRowBase,
     mSlotRows,
+    mHasInitialState=None,
+    mWriteState=None,
 ):
     """Table row ``dst`` from source item ``src``: the staged row (``"staged"``), the
     synthesized uncut item ``(0, nc, 0, nc)`` (``"uncut"``) or the whole-piece item of the
@@ -1416,7 +1418,16 @@ def write_item(
         mWorkItems[dst, COMPUTE_END] = batch_num_chunks
         mWorkItems[dst, BATCH_START] = batch_start
         mWorkItems[dst, BATCH_END] = batch_end
-        mWorkItems[dst, FINAL_DST] = batch_idx
+        # -1 skips final-state writeback; -2 zeroes a fresh paged slot without storing the
+        # computed mid-chunk state (replay decode/tail when a chunk does not complete).
+        final_dst = batch_idx
+        if cutlass.const_expr(mWriteState is not None):
+            if mWriteState[batch_idx] == 0:
+                final_dst = Int32(-1)
+                if cutlass.const_expr(mHasInitialState is not None):
+                    if mHasInitialState[batch_idx] == 0:
+                        final_dst = Int32(-2)
+        mWorkItems[dst, FINAL_DST] = final_dst
         mWorkItems[dst, DSTATE_DST] = batch_idx
     else:
         for f in cutlass.range_constexpr(WORK_ITEM_FIELDS):
@@ -1512,6 +1523,7 @@ def order_body(
     mSlotRows: cute.Tensor | None = None,
     mStateIndices: cute.Tensor | None = None,
     mHasInitialState: cute.Tensor | None = None,
+    mWriteState: cute.Tensor | None = None,
 ):
     """Bitonic-sort the table rows by ``compute_end - compute_start``, longest first, into
     ``work_items``. ``source`` is ``"staged"`` (the split walk's ``mStaging`` rows, ``mCount``
@@ -1576,6 +1588,8 @@ def order_body(
                 src,
                 mRowBase,
                 mSlotRows,
+                mHasInitialState,
+                mWriteState,
             )
             i = i + Int32(ORDER_THREADS)
     else:
@@ -1638,6 +1652,8 @@ def order_body(
                     sIdx[i2],
                     mRowBase,
                     mSlotRows,
+                    mHasInitialState,
+                    mWriteState,
                 )
                 i2 = i2 + Int32(ORDER_THREADS)
         else:
@@ -1681,6 +1697,8 @@ def order_body(
                         sIdx[i],
                         mRowBase,
                         mSlotRows,
+                        mHasInitialState,
+                        mWriteState,
                     )
 
 
@@ -1795,6 +1813,7 @@ class WorkTableArgs:
     scheduler: cute.Tensor | None
     state_indices: cute.Tensor | None
     has_initial_state: cute.Tensor | None
+    write_state: cute.Tensor | None
     rows: cute.Tensor | None
     row_count: cute.Tensor | None
     tail_rows: cute.Tensor | None
@@ -1833,6 +1852,7 @@ class WorkTable(TablePrologue):
                 num_ctas=self.num_ctas,
                 mStateIndices=a.state_indices,
                 mHasInitialState=a.has_initial_state,
+                mWriteState=a.write_state,
             )
         else:
             if cutlass.const_expr(a.rows is not None):
@@ -1855,6 +1875,7 @@ def launch_work_table(
     num_ctas: cutlass.Constexpr[int] = 0,
     state_indices: cute.Tensor | None = None,
     has_initial_state: cute.Tensor | None = None,
+    write_state: cute.Tensor | None = None,
     rows: cute.Tensor | None = None,
     row_count: cute.Tensor | None = None,
     rows_b_t: cutlass.Constexpr[int] = 0,
@@ -1879,6 +1900,7 @@ def launch_work_table(
         scheduler,
         state_indices,
         has_initial_state,
+        write_state,
         rows,
         row_count,
         tail_rows,

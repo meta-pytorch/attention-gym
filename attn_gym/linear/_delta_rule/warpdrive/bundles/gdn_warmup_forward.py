@@ -79,6 +79,7 @@ def warmup_forward_host(
     state_out: cute.Tensor | None,
     seed_indices: cute.Tensor | None,
     has_initial_state: cute.Tensor | None,
+    write_state: cute.Tensor | None,
     work_items: cute.Tensor,
     work_count: cute.Tensor,
     item_scratch: cute.Tensor | None,
@@ -120,6 +121,7 @@ def warmup_forward_host(
         stream,
         state_indices=seed_indices if cutlass.const_expr(has_initial_state is not None) else None,
         has_initial_state=has_initial_state,
+        write_state=write_state,
     )
     prefill_op, prefill_sms = prefill_cfg
     prefill_op.launch(
@@ -164,6 +166,7 @@ def _compile_warmup_forward(
     use_int64_offsets,
     state_align=16,
     checkpoint_dtype=None,
+    has_write_state=False,
 ):
     """Compile the warmup or uncut forward launch for one static configuration (dtypes, gate and
     state flags, split-table geometry, d_v split, device target); every extent is symbolic.
@@ -211,6 +214,8 @@ def _compile_warmup_forward(
     name += state_align_suffix(state_align)
     if checkpoint_dtype is not None:
         name += f"_ckpt_{checkpoint_dtype.__name__.lower()}"
+    if has_write_state:
+        name += "_wmask"
     return compile_tvm_ffi(
         warmup_forward_host,
         split,
@@ -229,6 +234,7 @@ def _compile_warmup_forward(
         state() if store_final_state else None,
         make_counter_signature(extent()) if has_seed_indices else None,
         make_fake_compact_tensor(cutlass.Uint8, (extent(),), assumed_align=1) if has_initial_state else None,
+        make_fake_compact_tensor(cutlass.Uint8, (extent(),), assumed_align=1) if has_write_state else None,
         work_items_signature(extent()),
         make_counter_signature(extent()),  # work_count
         work_items_signature(extent()) if split is not None else None,
@@ -262,6 +268,7 @@ def build_warmup_forward(
     b_t,
     tiles_per_head=1,
     has_initial_state=None,
+    write_state=None,
     paged_state=False,
 ):
     """Return ``(compiled, facts)`` for the warmup or uncut forward over the buffers of one plan:
@@ -298,6 +305,7 @@ def build_warmup_forward(
         use_int64_offsets,
         paged_state_align(state_in) if paged_state else 16,
         floating_tensor_dtype(pool),
+        write_state is not None,
     )
     return compiled, facts
 
@@ -325,6 +333,7 @@ def run_warmup_forward(
     checkpoints,
     *,
     scale,
+    write_state=None,
 ) -> None:
     """Replay the warmup or uncut forward in one call on the current stream."""
     compiled(
@@ -341,6 +350,7 @@ def run_warmup_forward(
         state_out,
         seed_indices,
         has_initial_state,
+        write_state,
         work_items,
         work_count,
         item_scratch if facts is not None else None,

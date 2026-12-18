@@ -42,7 +42,7 @@ torch.library.define(
     "(Tensor q, Tensor k, Tensor v, Tensor gate, Tensor beta, Tensor(a!) state_cache, "
     "Tensor state_indices, Tensor? has_initial_state, Tensor cu_seqlens, float scale, "
     'str intra_chunk_dtypes="bf16", bool batch_invariant=False, Tensor(b!)? checkpoint_states=None, '
-    "Tensor? checkpoint_positions=None, Tensor? checkpoint_slots=None) -> Tensor",
+    "Tensor? checkpoint_positions=None, Tensor? checkpoint_slots=None, Tensor? write_state=None) -> Tensor",
 )
 torch.library.define(
     "attn_gym::kda_chunk_warpdrive_packed_local_bwd",
@@ -202,6 +202,7 @@ def _packed_fwd_paged_cuda(
     checkpoint_states=None,
     checkpoint_positions=None,
     checkpoint_slots=None,
+    write_state=None,
 ):
     template = value
     # The pool is advanced in place, so it is validated rather than copied.
@@ -221,6 +222,7 @@ def _packed_fwd_paged_cuda(
         device=q.device,
         read_only_inputs=(q, k, value, gate, beta, cu_seqlens),
         checkpoints=checkpoints,
+        write_state=write_state,
     )
     output, _ = backend.run_forward(
         q,
@@ -446,6 +448,7 @@ def _packed_fwd_paged_fake(
     checkpoint_states=None,
     checkpoint_positions=None,
     checkpoint_slots=None,
+    write_state=None,
 ):
     return _empty_like_token_operand(value)
 

@@ -107,6 +107,7 @@ def gdn_forward(
     split: bool = False,
     state_indices: torch.Tensor | None = None,
     has_initial_state: torch.Tensor | None = None,
+    write_state: torch.Tensor | None = None,
     state_checkpoints: StateCheckpoints | None = None,
     batch_invariant: bool = False,
     entry_states: torch.Tensor | None = None,
@@ -136,6 +137,8 @@ def gdn_forward(
             raise ValueError("paged state needs the pool as initial_state and no final state/split")
     elif has_initial_state is not None:
         raise ValueError("has_initial_state requires state_indices")
+    elif write_state is not None:
+        raise ValueError("write_state requires state_indices")
     elif state_checkpoints is not None:
         raise ValueError("state_checkpoints requires paged state_indices")
     tokens, _, dim_k = q.shape
@@ -248,6 +251,7 @@ def gdn_forward(
         state_out=state_out,
         seed_indices=state_indices,
         has_initial_state=has_initial_state,
+        write_state=write_state,
         checkpoints=state_checkpoints,
         chunk_scratch=chunk_scratch,
         split=split,
@@ -280,6 +284,7 @@ def gdn_forward(
         slots,
         state_checkpoints,
         scale=scale,
+        write_state=write_state,
     )
     return o, final_state
 

@@ -827,9 +827,13 @@ class KdaPrepPrefill(WarpSpecialized):
                     row = slot
                 dst = out[row, head_o, value_dim + v_offset, None]
                 store_tmem_state(dst, cols["state"], row_valid, 0, self.d_k, self.state_align)
+            elif cutlass.const_expr(self.paged_state > 0):
+                if row_valid and active and final_dst == Int32(-2):
+                    for k in cutlass.range(self.d_k, unroll=1):  # cold: fresh replay slot
+                        out[slot, head_o, value_dim + v_offset, k] = Float32(0.0).to(out.element_type)
         else:
             if cutlass.const_expr(self.paged_state > 0):
-                if row_valid and owns and clear_empty:
+                if row_valid and active and clear_empty and final_dst != Int32(-1):
                     for k in cutlass.range(self.d_k, unroll=1):  # cold: empty items
                         out[slot, head_o, value_dim + v_offset, k] = Float32(0.0).to(out.element_type)
             else:

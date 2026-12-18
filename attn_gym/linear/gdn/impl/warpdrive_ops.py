@@ -49,7 +49,7 @@ torch.library.define(
     "(Tensor q, Tensor k, Tensor value, Tensor gate, Tensor beta, Tensor(a!) state_cache, "
     "Tensor state_indices, Tensor? has_initial_state, Tensor cu_seqlens, float scale, "
     "bool batch_invariant=False, Tensor(b!)? checkpoint_states=None, "
-    "Tensor? checkpoint_positions=None, Tensor? checkpoint_slots=None) -> Tensor",
+    "Tensor? checkpoint_positions=None, Tensor? checkpoint_slots=None, Tensor? write_state=None) -> Tensor",
 )
 torch.library.define(
     "attn_gym::gdn_chunk_warpdrive_packed_bwd",
@@ -150,6 +150,7 @@ def _packed_fwd_paged_cuda(
     checkpoint_states: Tensor | None = None,
     checkpoint_positions: Tensor | None = None,
     checkpoint_slots: Tensor | None = None,
+    write_state: Tensor | None = None,
 ) -> Tensor:
     """Advance selected pool slots in place; the pool itself is never copied."""
     q, k, value = (normalize_tma_tensor(tensor) for tensor in (q, k, value))
@@ -170,6 +171,7 @@ def _packed_fwd_paged_cuda(
         device=q.device,
         read_only_inputs=(q, k, value, gate, beta, cu_seqlens),
         checkpoints=checkpoints,
+        write_state=write_state,
     )
     output, _ = backend.run_forward(
         q,
@@ -309,6 +311,7 @@ def _packed_fwd_paged_fake(
     checkpoint_states: Tensor | None = None,
     checkpoint_positions: Tensor | None = None,
     checkpoint_slots: Tensor | None = None,
+    write_state: Tensor | None = None,
 ) -> Tensor:
     """Describe the paged forward launcher; the pool mutation is declared in the schema."""
     return value.new_empty(value.shape)

@@ -250,7 +250,6 @@ def paged_chunk_forward(
         replay_state,
         cu_seqlens=cu_seqlens,
         has_initial_state=has_initial_state,
-        chunk_forward=partial(chunk_forward, scale=scale, batch_invariant=batch_invariant),
         paged_forward=paged_forward,
         state_checkpoints=state_checkpoints,
     )
@@ -270,6 +269,7 @@ def _paged_chunk_state_forward(
     scale: float,
     batch_invariant: bool,
     state_checkpoints: StateCheckpoints | None = None,
+    write_state: Tensor | None = None,
 ) -> Tensor:
     """Advance selected state-cache slots with the paged warpdrive GDN forward."""
     batch = q.shape[0]
@@ -292,6 +292,7 @@ def _paged_chunk_state_forward(
         scale,
         batch_invariant,
         *state_checkpoint_op_args(state_checkpoints),
+        write_state,
     )
     return output.reshape(output_shape)
 

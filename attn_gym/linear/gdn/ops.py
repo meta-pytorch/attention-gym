@@ -65,7 +65,7 @@ torch.library.define(
     "Tensor(a!) state_cache, Tensor state_indices, Tensor? has_initial_state, "
     "Tensor cu_seqlens, Tensor chunk_offsets, SymInt capacity, float scale, bool autotune, "
     "Tensor(b!)? checkpoint_states=None, Tensor? checkpoint_positions=None, "
-    "Tensor? checkpoint_slots=None) "
+    "Tensor? checkpoint_slots=None, Tensor? write_state=None) "
     "-> Tensor",
 )
 _RECURRENT_ARGS = (
@@ -248,6 +248,7 @@ def _chunk_fwd_packed_paged_fake(
     checkpoint_states: torch.Tensor | None = None,
     checkpoint_positions: torch.Tensor | None = None,
     checkpoint_slots: torch.Tensor | None = None,
+    write_state: torch.Tensor | None = None,
 ) -> torch.Tensor:
     return torch.empty(v.shape, dtype=q.dtype, device=v.device)
 
@@ -560,6 +561,8 @@ def paged_chunk_forward(
         (q, k, v, gate, beta, state_cache, *(replay_state or ())),
         "paged_chunk_gdn is inference-only; call under torch.no_grad() or torch.inference_mode()",
     )
+    # The paged op always uses the packed schedule, which is already batch-invariant.
+    del batch_invariant
     if replay_state is not None:
         validate_chunk_grid_y(replay_chunk_capacity(state_indices.shape[0]), "chunk_gdn")
     return replay_paged_chunk_forward(
@@ -574,12 +577,6 @@ def paged_chunk_forward(
         cu_seqlens=cu_seqlens,
         has_initial_state=has_initial_state,
         state_checkpoints=state_checkpoints,
-        chunk_forward=partial(
-            chunk_forward,
-            scale=scale,
-            autotune=autotune,
-            batch_invariant=batch_invariant,
-        ),
         paged_forward=partial(_paged_chunk_state_forward, scale=scale, autotune=autotune),
     )
 
@@ -598,6 +595,7 @@ def _paged_chunk_state_forward(
     scale: float,
     autotune: bool,
     state_checkpoints: StateCheckpoints | None = None,
+    write_state: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run the state-only paged chunk GDN path."""
     output_shape = v.shape
@@ -623,6 +621,7 @@ def _paged_chunk_state_forward(
         scale,
         autotune,
         *state_checkpoint_op_args(state_checkpoints),
+        write_state,
     )
     return output.reshape(output_shape)
 

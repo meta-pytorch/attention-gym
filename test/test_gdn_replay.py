@@ -18,7 +18,7 @@ from attn_gym.linear._delta_rule.replay_ops import (
     chunk_replay_state_gather_op,
     copy_replay_tails_op,
 )
-from attn_gym.testing import cumulative_sequence_offsets
+from attn_gym.testing import cumulative_sequence_offsets, sentinel_state_checkpoints
 from attn_gym.testing.gdn import make_gdn_test_inputs
 
 
@@ -612,3 +612,158 @@ def test_gdn_replay_prefill_transposed_reuses_pack_kernel(cuda: None, triton_com
             assert torch.equal(pool.view(torch.uint8), ref_pool.view(torch.uint8))
             _assert_replay_equal(replay, ref_replay)
     assert triton_compiles.get("_pack_prefill_kernel", 0) == 0
+
+
+@pytest.mark.parametrize("packed", [False, True], ids=["dense", "packed"])
+@pytest.mark.parametrize("pool_dtype", [torch.float32, torch.bfloat16])
+@torch.no_grad()
+def test_gdn_paged_write_state_mask_contract(
+    cuda: None, checkpoint_backend: str, packed: bool, pool_dtype: torch.dtype
+) -> None:
+    """Per-sequence write_state commits True slots, preserves resumed False slots, and zeroes fresh False slots."""
+    from attn_gym.linear.gdn.impl.warpdrive import _paged_chunk_state_forward as wd_paged
+    from attn_gym.linear.gdn.ops import _paged_chunk_state_forward as fused_paged
+
+    # Dense: (write, has_init) = (T,T), (T,F), (F,T), (F,F), null slot 0.
+    # Packed adds empty fresh (F,F), empty resumed (F,T), and 128-token (F,T) with a boundary-64 checkpoint.
+    if not packed:
+        lengths = [64, 64, 64, 64, 64]
+        routes = [1, 2, 3, 4, 0]
+        has_init = torch.tensor([True, False, True, False, True], device="cuda")
+        write_state = torch.tensor([True, True, False, False, True], device="cuda")
+        checkpoints = None
+    else:
+        lengths = [64, 96, 128, 32, 0, 0, 64]
+        routes = [1, 2, 3, 4, 5, 6, 0]
+        has_init = torch.tensor([True, False, True, False, False, True, True], device="cuda")
+        write_state = torch.tensor([True, True, False, False, False, False, True], device="cuda")
+        checkpoints = sentinel_state_checkpoints([0, 0, 64, 0, 0, 0, 0], (4, 128, 128))
+    cu = _int32([0, *torch.tensor(lengths).cumsum(0).tolist()]) if packed else None
+    inputs = make_gdn_test_inputs(
+        sum(lengths) if packed else 64,
+        batch=1 if packed else len(lengths),
+        key_heads=2,
+        value_heads=4,
+        seed=123,
+    )[:5]
+    q, k, v, gate, beta = inputs
+    num_slots = max(routes) + 2
+    pool = torch.randn(num_slots, 4, 128, 128, device="cuda", dtype=pool_dtype) * 0.05
+    for idx, slot in enumerate(routes):
+        if slot > 0 and not bool(has_init[idx]):
+            pool[slot].fill_(float("nan"))
+    initial_pool = pool.clone()
+    slots = _int32(routes)
+    opts = {"backend": checkpoint_backend, "batch_invariant": True}
+
+    scale = q.shape[-1] ** -0.5
+    if checkpoint_backend == "warpdrive":
+        actual = wd_paged(
+            q,
+            k,
+            v,
+            gate,
+            beta,
+            pool,
+            slots,
+            cu_seqlens=cu,
+            has_initial_state=has_init,
+            scale=scale,
+            batch_invariant=True,
+            state_checkpoints=checkpoints,
+            write_state=write_state,
+        )
+    else:
+        actual = fused_paged(
+            q,
+            k,
+            v,
+            gate,
+            beta,
+            pool,
+            slots,
+            cu_seqlens=cu,
+            has_initial_state=has_init,
+            scale=scale,
+            autotune=False,
+            state_checkpoints=checkpoints,
+            write_state=write_state,
+        )
+
+    token_start = 0
+    for idx, (length, slot) in enumerate(zip(lengths, routes, strict=True)):
+        seq_in = [x[:, token_start : token_start + length] if packed else x[idx : idx + 1] for x in inputs]
+        token_start += length
+        if slot <= 0:
+            continue
+        if length == 0:
+            if bool(has_init[idx]):
+                assert torch.equal(pool[slot].view(torch.uint8), initial_pool[slot].view(torch.uint8))
+            else:
+                assert torch.equal(pool[slot], torch.zeros_like(pool[slot]))
+            continue
+        init_s = initial_pool[slot : slot + 1].float() if bool(has_init[idx]) else None
+        ref_out, ref_state = chunk_gdn(*seq_in, initial_state=init_s, output_final_state=True, kernel_options=opts)
+        assert ref_state is not None
+        actual_seq = actual[:, token_start - length : token_start] if packed else actual[idx : idx + 1]
+        assert torch.equal(actual_seq.view(torch.uint8), ref_out.view(torch.uint8))
+        if bool(write_state[idx]):
+            assert torch.equal(pool[slot].view(torch.uint8), ref_state[0].to(pool_dtype).view(torch.uint8))
+        elif bool(has_init[idx]):
+            assert torch.equal(pool[slot].view(torch.uint8), initial_pool[slot].view(torch.uint8))
+        else:
+            assert torch.equal(pool[slot], torch.zeros_like(pool[slot]))
+        if checkpoints is not None and int(checkpoints.checkpoint_positions[idx].item()) == 64:
+            _, ckpt_ref = chunk_gdn(
+                *(x[:, :64] for x in seq_in), initial_state=init_s, output_final_state=True, kernel_options=opts
+            )
+            assert ckpt_ref is not None
+            ckpt_slot = int(checkpoints.checkpoint_slots[idx].item())
+            assert torch.equal(checkpoints.state_pool[ckpt_slot].view(torch.uint8), ckpt_ref[0].view(torch.uint8))
+    assert torch.equal(pool[0].view(torch.uint8), initial_pool[0].view(torch.uint8))
+    assert torch.equal(pool[-1].view(torch.uint8), initial_pool[-1].view(torch.uint8))
+
+
+@pytest.mark.parametrize("token_innermost", [False, True])
+@pytest.mark.parametrize("with_checkpoints", [False, True])
+@torch.no_grad()
+def test_gdn_chunk_replay_decode_prepare_opcheck(cuda: None, token_innermost: bool, with_checkpoints: bool) -> None:
+    """chunk_replay_decode_prepare_op passes torch.library.opcheck for GDN grouped scalar-gate layout."""
+    from attn_gym.linear._delta_rule.replay_ops import chunk_replay_decode_prepare_op
+
+    inputs = make_gdn_test_inputs(1, batch=4, key_heads=2, value_heads=4, seed=131)[:5]
+    q, k, v = (x.to(torch.bfloat16) for x in inputs[:3])
+    gate, beta = inputs[3].float(), inputs[4].float()
+    pool = torch.zeros(6, 4, 128, 128, device="cuda")
+    replay = _make_replay(6, key_heads=2, value_heads=4, counts=[0, 5, 63, 0, 62, 0])
+    if token_innermost:
+        replay = ReplayState(
+            *(buf.transpose(1, 2).contiguous().transpose(1, 2) for buf in replay[:-1]),
+            replay.count,
+        )
+    slots = _int32([1, 2, 3, 4])
+    has_init = torch.tensor([True, True, False, True], device="cuda")
+    ckpt_args = (None, None, None)
+    if with_checkpoints:
+        saved = sentinel_state_checkpoints([1, 1, 1, 0], (4, 128, 128))
+        ckpt_args = (saved.state_pool, saved.checkpoint_positions, saved.checkpoint_slots)
+    torch.library.opcheck(
+        chunk_replay_decode_prepare_op,
+        (q, k, v, gate, beta, pool, *replay, slots, has_init, *ckpt_args),
+    )
+
+
+@torch.no_grad()
+def test_gdn_replay_decode_kernels_reuse_compiles_across_batch_sizes(cuda: None, triton_compiles) -> None:
+    """Decode prepare kernels reuse one binary across batch sizes 1, 16, and 17."""
+    pool = torch.zeros(19, 2, 128, 128, device="cuda")
+    replay = _make_replay(19, key_heads=1, value_heads=2)
+    opts = {"backend": "fused", "batch_invariant": True}
+    for index, batch in enumerate((1, 16, 17)):
+        inputs = make_gdn_test_inputs(1, batch=batch, key_heads=1, value_heads=2, seed=140 + index)[:5]
+        slots = torch.arange(1, batch + 1, device="cuda", dtype=torch.int32)
+        if index == 1:
+            triton_compiles.clear()
+        paged_chunk_gdn(*inputs, pool, slots, replay_state=replay, kernel_options=opts)
+    assert triton_compiles.get("_prepare_decode_counts_kernel", 0) == 0
+    assert triton_compiles.get("_update_and_gather_kernel", 0) == 0

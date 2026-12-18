@@ -421,6 +421,63 @@ def _gather_counts_kernel(
     tl.store(active_counts + active_index, count, mask=in_bounds)
 
 
+@triton.jit(do_not_specialize=["num_active"])
+def _prepare_decode_counts_kernel(
+    replay_count,
+    state_indices,
+    has_initial_state,
+    active_counts,
+    write_state,
+    checkpoint_positions,
+    checkpoint_slots,
+    paged_checkpoint_positions,
+    paged_checkpoint_slots,
+    count_stride_s: tl.constexpr,
+    num_active,
+    chunk_size: tl.constexpr,
+    use_has_initial_state: tl.constexpr,
+    USE_INT64_OFFSETS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    active_index = block_offsets(BLOCK, USE_INT64_OFFSETS)
+    in_bounds = active_index < num_active
+    slot = tl.load(state_indices + active_index, mask=in_bounds, other=0).to(tl.int64)
+    active = in_bounds & (slot > 0)
+    count = tl.load(replay_count + slot * count_stride_s, mask=active, other=0)
+    if use_has_initial_state:
+        count = tl.where(
+            tl.load(has_initial_state + active_index, mask=in_bounds, other=0),
+            count,
+            0,
+        )
+    completes_chunk = count == chunk_size - 1
+    tl.store(active_counts + active_index, count, mask=in_bounds)
+    tl.store(write_state + active_index, completes_chunk, mask=in_bounds)
+    tl.store(
+        replay_count + slot * count_stride_s,
+        tl.where(completes_chunk, 0, count + 1),
+        mask=active,
+    )
+    if checkpoint_positions is not None:
+        position = tl.load(checkpoint_positions + active_index, mask=active, other=0)
+        publish = active & completes_chunk & (position == 1)
+        target = tl.load(checkpoint_slots + active_index, mask=active, other=0)
+        tl.device_assert(
+            tl.where(active & ~publish, target, 0) <= 0,
+            "invalid state checkpoint position",
+        )
+        tl.store(
+            paged_checkpoint_positions + active_index,
+            tl.where(publish, chunk_size, 0),
+            mask=in_bounds,
+        )
+        tl.store(
+            paged_checkpoint_slots + active_index,
+            tl.where(publish, target, 0),
+            mask=in_bounds,
+        )
+
+
 @triton.jit
 def _update_and_gather_kernel(
     replay_cache,
@@ -434,35 +491,55 @@ def _update_and_gather_kernel(
     head_dim: tl.constexpr,
     num_tokens: tl.constexpr,
     feature_size: tl.constexpr,
-    num_elements,
+    FEATURE_CONTIGUOUS: tl.constexpr,
     USE_INT64_OFFSETS: tl.constexpr,
-    BLOCK: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+    BLOCK_F: tl.constexpr,
 ):
-    offset = block_offsets(BLOCK, USE_INT64_OFFSETS)
-    in_bounds = offset < num_elements
-    feature = offset % feature_size
-    remaining = offset // feature_size
-    token = remaining % num_tokens
-    active_index = remaining // num_tokens
-
-    slot = tl.load(state_indices + active_index, mask=in_bounds, other=0).to(tl.int64)
-    active = in_bounds & (slot > 0)
-    count = tl.load(active_counts + active_index, mask=in_bounds, other=0)
-    head = feature // head_dim
-    dim = feature % head_dim
-    cache_offset = ptr_offset((slot, token, head, dim), cache_strides)
-    current_offset = ptr_offset((active_index, 0, head, dim), current_strides)
-    active_offset = ptr_offset((active_index, token, head, dim), active_strides)
-    cache_ptr = replay_cache + cache_offset
-    is_current = active & (token == count)
-    value = tl.load(cache_ptr, mask=active & (token < count), other=0.0)
-    value = tl.where(
-        is_current,
-        tl.load(current + current_offset, mask=is_current, other=0.0),
-        value,
-    )
-    tl.store(cache_ptr, value, mask=is_current)
-    tl.store(active_cache + active_offset, value, mask=in_bounds)
+    index_type: tl.constexpr = tl.int64 if USE_INT64_OFFSETS else tl.int32
+    active_index = tl.program_id(0).to(index_type)
+    pid_t = tl.program_id(1).to(index_type)
+    pid_f = tl.program_id(2).to(index_type)
+    slot = tl.load(state_indices + active_index).to(tl.int64)
+    count = tl.load(active_counts + active_index)
+    token_base = pid_t * BLOCK_T
+    tokens = token_base + tl.arange(0, BLOCK_T).to(index_type)
+    features = pid_f * BLOCK_F + tl.arange(0, BLOCK_F).to(index_type)
+    token_mask = tokens < num_tokens
+    feature_mask = features < feature_size
+    mask2d = token_mask[:, None] & feature_mask[None, :]
+    act_s = offset_strides(active_strides, USE_INT64_OFFSETS)
+    if FEATURE_CONTIGUOUS:
+        active_offset = active_index * act_s[0] + tokens[:, None] * act_s[1] + features[None, :]
+    else:
+        head = features // head_dim
+        dim = features % head_dim
+        active_offset = ptr_offset((active_index, tokens[:, None], head[None, :], dim[None, :]), act_s)
+    if (slot <= 0) | (token_base > count):
+        tl.store(
+            active_cache + active_offset,
+            tl.zeros([BLOCK_T, BLOCK_F], dtype=active_cache.dtype.element_ty),
+            mask=mask2d,
+        )
+        return
+    cache_s = offset_strides(cache_strides, USE_INT64_OFFSETS)
+    cur_s = offset_strides(current_strides, USE_INT64_OFFSETS)
+    if FEATURE_CONTIGUOUS:
+        cache_offset = slot * cache_s[0] + tokens[:, None] * cache_s[1] + features[None, :]
+        cur_cache_offset = slot * cache_s[0] + count.to(index_type) * cache_s[1] + features
+        current_offset = active_index * cur_s[0] + features
+    else:
+        head = features // head_dim
+        dim = features % head_dim
+        cache_offset = ptr_offset((slot, tokens[:, None], head[None, :], dim[None, :]), cache_s)
+        cur_cache_offset = ptr_offset((slot, count.to(index_type), head, dim), cache_s)
+        current_offset = ptr_offset((active_index, 0, head, dim), cur_s)
+    value = tl.load(replay_cache + cache_offset, mask=mask2d & (tokens[:, None] < count), other=0.0)
+    if (count >= token_base) & (count < token_base + BLOCK_T):
+        current_value = tl.load(current + current_offset, mask=feature_mask, other=0.0)
+        tl.store(replay_cache + cur_cache_offset, current_value, mask=feature_mask)
+        value = tl.where((tokens[:, None] == count) & feature_mask[None, :], current_value[None, :], value)
+    tl.store(active_cache + active_offset, value, mask=mask2d)
 
 
 @triton.jit
@@ -582,34 +659,157 @@ def prepare_paged_chunk_replay(
         BLOCK=count_block,
     )
 
-    block = 256
-    for cache, current, active_cache in zip(
+    _launch_update_and_gather(
         (replay_q, replay_k, replay_v, replay_gate, replay_beta),
         (q, k, v, gate, beta),
         active_caches,
-        strict=True,
-    ):
-        feature_size = current.shape[2] * (current.shape[3] if current.ndim == 4 else 1)
-        num_elements = num_active * cache.shape[1] * feature_size
+        state_indices,
+        active_counts,
+    )
+    gather_paged_states(state_cache, state_indices, has_initial_state, active_state)
+    return (*active_caches, active_state, active_counts)
+
+
+def _is_feature_contiguous(strides: tuple[int, int, int, int], head_dim: int) -> bool:
+    return strides[3] == 1 and strides[2] == head_dim
+
+
+def _launch_update_and_gather(
+    caches: tuple[torch.Tensor, ...],
+    currents: tuple[torch.Tensor, ...],
+    active_caches: tuple[torch.Tensor, ...],
+    state_indices: torch.Tensor,
+    active_counts: torch.Tensor,
+) -> None:
+    num_active = state_indices.shape[0]
+    for cache, current, active_cache in zip(caches, currents, active_caches, strict=True):
+        head_dim = current.shape[3] if current.ndim == 4 else 1
+        feature_size = current.shape[2] * head_dim
+        num_tokens = cache.shape[1]
+        cache_strides = _token_strides(cache)
+        current_strides = _token_strides(current)
+        active_strides = _token_strides(active_cache)
+        feature_contiguous = (
+            _is_feature_contiguous(cache_strides, head_dim)
+            and _is_feature_contiguous(current_strides, head_dim)
+            and _is_feature_contiguous(active_strides, head_dim)
+        )
+        if feature_size >= 512:
+            block_t, block_f = 4, 512
+        else:
+            block_t = triton.next_power_of_2(num_tokens)
+            block_f = max(32, triton.next_power_of_2(feature_size))
+        grid = (num_active, triton.cdiv(num_tokens, block_t), triton.cdiv(feature_size, block_f))
         launch_addressed(
-            _update_and_gather_kernel[(triton.cdiv(num_elements, block),)],
+            _update_and_gather_kernel[grid],
             cache,
             current,
             state_indices,
             active_counts,
             active_cache,
-            cache_strides=_token_strides(cache),
-            current_strides=_token_strides(current),
-            active_strides=_token_strides(active_cache),
-            head_dim=current.shape[-1] if current.ndim == 4 else 1,
-            num_tokens=cache.shape[1],
+            cache_strides=cache_strides,
+            current_strides=current_strides,
+            active_strides=active_strides,
+            head_dim=head_dim,
+            num_tokens=num_tokens,
             feature_size=feature_size,
-            num_elements=num_elements,
-            BLOCK=block,
+            FEATURE_CONTIGUOUS=feature_contiguous,
+            BLOCK_T=block_t,
+            BLOCK_F=block_f,
         )
 
-    gather_paged_states(state_cache, state_indices, has_initial_state, active_state)
-    return (*active_caches, active_state, active_counts)
+
+def prepare_paged_chunk_replay_decode(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    gate: torch.Tensor,
+    beta: torch.Tensor,
+    state_cache: torch.Tensor,
+    replay_q: torch.Tensor,
+    replay_k: torch.Tensor,
+    replay_v: torch.Tensor,
+    replay_gate: torch.Tensor,
+    replay_beta: torch.Tensor,
+    replay_count: torch.Tensor,
+    state_indices: torch.Tensor,
+    has_initial_state: torch.Tensor | None,
+    checkpoint_states: torch.Tensor | None = None,
+    checkpoint_positions: torch.Tensor | None = None,
+    checkpoint_slots: torch.Tensor | None = None,
+) -> tuple[torch.Tensor | None, ...]:
+    """Append one decode token, advance replay counts, and build state-write / checkpoint masks."""
+    num_active = q.shape[0]
+    validate_state_indices(state_indices, num_active, q.device)
+    validate_has_initial_state(has_initial_state, num_active, q.device)
+    checkpoints = state_checkpoints_from_op_args(checkpoint_states, checkpoint_positions, checkpoint_slots)
+    if checkpoints is not None:
+        validate_state_checkpoints_metadata(
+            checkpoints,
+            num_sequences=num_active,
+            state_shape=state_cache.shape[1:],
+            device=q.device,
+        )
+    _validate_replay_aliases(
+        (
+            ("q", replay_q),
+            ("k", replay_k),
+            ("v", replay_v),
+            ("gate", replay_gate),
+            ("beta", replay_beta),
+            ("count", replay_count),
+        ),
+        state_cache,
+        (
+            ("q", q),
+            ("k", k),
+            ("v", v),
+            ("gate", gate),
+            ("beta", beta),
+            ("state_indices", state_indices),
+            ("has_initial_state", has_initial_state),
+            ("checkpoint_positions", checkpoint_positions),
+            ("checkpoint_slots", checkpoint_slots),
+        ),
+    )
+    active_counts = replay_count.new_empty((num_active,))
+    write_state = torch.empty((num_active,), dtype=torch.bool, device=q.device)
+    paged_checkpoint_positions = (
+        q.new_empty((0,), dtype=torch.int32) if checkpoint_positions is None else torch.empty_like(checkpoint_positions)
+    )
+    paged_checkpoint_slots = (
+        q.new_empty((0,), dtype=torch.int32) if checkpoint_slots is None else torch.empty_like(checkpoint_slots)
+    )
+    active_caches = tuple(
+        cache.new_empty((num_active, *cache.shape[1:]))
+        for cache in (replay_q, replay_k, replay_v, replay_gate, replay_beta)
+    )
+    count_block = 128
+    launch_addressed(
+        _prepare_decode_counts_kernel[(triton.cdiv(num_active, count_block),)],
+        replay_count,
+        state_indices,
+        has_initial_state if has_initial_state is not None else state_indices,
+        active_counts,
+        write_state,
+        checkpoint_positions,
+        checkpoint_slots,
+        paged_checkpoint_positions,
+        paged_checkpoint_slots,
+        count_stride_s=replay_count.stride(0),
+        num_active=num_active,
+        chunk_size=_CHUNK_SIZE,
+        use_has_initial_state=has_initial_state is not None,
+        BLOCK=count_block,
+    )
+    _launch_update_and_gather(
+        (replay_q, replay_k, replay_v, replay_gate, replay_beta),
+        (q, k, v, gate, beta),
+        active_caches,
+        state_indices,
+        active_counts,
+    )
+    return (*active_caches, active_counts, write_state, paged_checkpoint_positions, paged_checkpoint_slots)
 
 
 def commit_paged_chunk_replay(
