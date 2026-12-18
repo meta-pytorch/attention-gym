@@ -137,7 +137,7 @@ def test_chain_checkpoints(monkeypatch, family, table, shared, variant):
     family = FAMILIES[family]
     stop = lengths[1]
     sm = torch.cuda.get_device_properties().multi_processor_count
-    monkeypatch.setattr(family.driver.ForwardPlan, "build", lambda *_: family.driver.ForwardPlan(pieces, 1, sm))
+    monkeypatch.setattr(family.driver.ForwardPlan, "build", lambda *_, **__: family.driver.ForwardPlan(pieces, 1, sm))
     inputs = family.make_inputs(lengths, 2)
     for x in inputs:
         x[:, lengths[0] : lengths[0] + stop].copy_(x[:, :stop])
@@ -195,7 +195,7 @@ def test_gdn_chain_checkpoint_differs_from_batch_invariant_control(monkeypatch):
     lengths, pieces = CHECKPOINT_PACKS["gdn", "length-aware"]
     family = FAMILIES["gdn"]
     sm = torch.cuda.get_device_properties().multi_processor_count
-    monkeypatch.setattr(family.driver.ForwardPlan, "build", lambda *_: family.driver.ForwardPlan(pieces, 1, sm))
+    monkeypatch.setattr(family.driver.ForwardPlan, "build", lambda *_, **__: family.driver.ForwardPlan(pieces, 1, sm))
     inputs = family.make_inputs(lengths, 2)
     for x in inputs:
         x[:, lengths[0] : lengths[0] + lengths[1]].copy_(x[:, : lengths[1]])
@@ -229,7 +229,7 @@ def test_chain_checkpoint_pool_alone_selects_the_wide_abi(monkeypatch, family):
     lengths, pieces = CHECKPOINT_PACKS[family, "shared"]
     family = FAMILIES[family]
     sm = torch.cuda.get_device_properties().multi_processor_count
-    monkeypatch.setattr(family.driver.ForwardPlan, "build", lambda *_: family.driver.ForwardPlan(pieces, 1, sm))
+    monkeypatch.setattr(family.driver.ForwardPlan, "build", lambda *_, **__: family.driver.ForwardPlan(pieces, 1, sm))
     inputs = family.make_inputs(lengths, 1)
     cu = cumulative_sequence_offsets(lengths)
     routes = torch.arange(1, len(lengths) + 1, dtype=torch.int32, device="cuda")
@@ -280,3 +280,38 @@ def test_paged_chain_reuses_its_compiles_across_packs(family, triton_compiles) -
     assert after.currsize == before.currsize
     assert after.hits + after.misses == before.hits + before.misses + len(packs) - 1
     assert not triton_compiles, dict(triton_compiles)
+
+
+def test_dead_zone_inference_keeps_the_uncut_plan() -> None:
+    """At two SMs per sequence and head only a forward that saves its piece states for a
+    backward chains (NOTE [Chain plans]); a skewed pack there would chain several
+    times faster, a balanced pack of the same shape 1.2x slower. ``paged_chunk_gdn`` and no-grad
+    ``chunk_gdn`` keep the uncut d_v split, the plan before the paired chain: with slow gates their
+    bits equal those of the ``batch_invariant`` call, which pins the uncut plan."""
+    device = torch.device("cuda")
+    lengths = [12000, 900, 0, 231]
+    num_sm = torch.cuda.get_device_properties(device).multi_processor_count
+    heads = num_sm // (2 * len(lengths))
+    plan_args = (sum(lengths), len(lengths), heads, 128, device)
+    assert gdn.ForwardPlan.build(*plan_args) == gdn.ForwardPlan.uncut(len(lengths), heads, 128, num_sm)
+    assert gdn.ForwardPlan.build(*plan_args, True).chain
+    inputs = make_gdn_test_inputs(lengths, key_heads=1, value_heads=heads, gate_pattern="near_zero")
+    q, k, value, gate, beta = inputs[:5]
+    offsets = cumulative_sequence_offsets(lengths)
+    seed = torch.randn(len(lengths), heads, 128, 128, device=device) * 0.01
+    pool = torch.cat([torch.full_like(seed[:1], float("nan")), seed])  # slot 0 is the null route
+    routes = torch.arange(1, len(lengths) + 1, dtype=torch.int32, device=device)
+    with torch.no_grad():
+        output = paged_chunk_gdn(
+            q, k, value, gate, beta, pool, routes, cu_seqlens=offsets, kernel_options=WARPDRIVE
+        )  # fmt: skip
+        expected, final = chunk_gdn(
+            q, k, value, gate, beta, seed, cu_seqlens=offsets, output_final_state=True, kernel_options=WARPDRIVE
+        )  # fmt: skip
+        uncut, uncut_final = chunk_gdn(
+            q, k, value, gate, beta, seed, cu_seqlens=offsets, output_final_state=True,
+            kernel_options={**WARPDRIVE, "batch_invariant": True},
+        )  # fmt: skip
+    for got, got_final in ((output, pool[1:]), (expected, final)):
+        assert torch.equal(got, uncut)
+        assert torch.equal(got_final, uncut_final)

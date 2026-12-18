@@ -45,22 +45,24 @@ from .plan import (
 )
 from .plan import ForwardPlan as _ForwardPlan
 
-# See NOTE [Chain plan cost] in plan.py; keyed by head dimension as in GDN. The prep d_v split is
-# strong enough that three forward pieces on a full grid never beat it.
+# Chain plan constants (NOTE [Chain plans] in plan.py), costs keyed by head dimension as in GDN.
+#
+# Exact-chain costs. The prep d_v split is strong enough that three forward pieces on a full grid
+# never beat it.
 CHAIN_COST_FWD = {128: ChainCost(piece=1.5, overhead_tokens=2560)}
 CHAIN_COST_BWD = {128: ChainCost(piece=1.0, overhead_tokens=256)}
-# The unseeded cost above rejects two slots per sequence/head even on long packs. With saved
-# entries the backward skips the H summary and forward state chain. A GB300 BF16 sweep found
-# two slots profitable from this mean length (4 x 2048, 16 heads: 768 -> 694 us fwd+bwd).
+# Two slots: the backward cost above rejects them even on long packs. With saved entries the
+# backward skips the H summary and forward state chain. A GB300 BF16 sweep found two slots
+# profitable from this mean length (4 x 2048, 16 heads: 768 -> 694 us fwd+bwd).
 TWO_PIECE_MIN_MEAN_TOKENS = 2048
-PREP_TILE_FRACTION = 0.475
-# NOTE [Length-aware chain plan] in plan.py. The threshold bounds what a balanced pack pays for
-# the chain's fixed cost: 8 sequences of 1024/3072/4096 tokens trained 1.094/1.028/1.017x slower
-# than uncut, while skewed 32768-token packs ran 0.25-0.5x (GB200, H16, D=128, BF16 CUDA-graph
-# train steps, 5fce404d). A/B with --length-aware-tokens 0 and with off:
+# Length-aware chain. The threshold bounds what a balanced pack pays for the chain's fixed cost:
+# 8 sequences of 1024/3072/4096 tokens trained 1.094/1.028/1.017x slower than uncut, while skewed
+# 32768-token packs ran 0.25-0.5x (GB200, H16, D=128, BF16 CUDA-graph train steps, 5fce404d). A/B
+# with --length-aware-tokens 0 and with off:
 #   python benchmarks/chunk_delta.py --op kda --case=packed_8x{1024,3072,4096}_h16
 #     --case packed_skewed_h16 --case packed_30k_plus7_h16
 LENGTH_AWARE_MIN_MEAN_TOKENS = 3072
+PREP_TILE_FRACTION = 0.475
 
 
 class ForwardPlan(_ForwardPlan):

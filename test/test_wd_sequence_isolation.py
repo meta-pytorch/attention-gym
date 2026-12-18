@@ -68,12 +68,12 @@ def _pin_plans(monkeypatch, family: str, scheme: str) -> bool:
     monkeypatch.setattr(
         driver.ForwardPlan,
         "build",
-        lambda *args: driver.ForwardPlan(table(args[1], fwd_pieces), tiles, num_sm),
+        lambda *args, **_: driver.ForwardPlan(table(args[1], fwd_pieces), tiles, num_sm),
     )
     monkeypatch.setattr(
         driver.BackwardPlan,
         "build",
-        lambda *args: driver.BackwardPlan(table(args[1], bwd_pieces), num_sm),
+        lambda *args, **_: driver.BackwardPlan(table(args[1], bwd_pieces), num_sm),
     )
     if family == "kda":
         monkeypatch.setattr(driver, "PREP_TILE_FRACTION", 1.0 if prep else 0.0)

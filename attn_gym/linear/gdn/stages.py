@@ -227,8 +227,8 @@ class ChunkGDNWarpdrivePrepared:
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Finish the local forward from one FP32 ``[N, HV, V, K]`` entry state per sequence.
 
-        Dispatches as the public warpdrive ``chunk_gdn`` does, so the bits match it, unless the
-        summaries split.
+        Dispatches as the public warpdrive ``chunk_gdn`` does without autograd, so the bits match
+        that call, unless the summaries split.
         """
         saved = self.saved
         inputs = (saved.q, saved.k, saved.v, saved.gate, saved.beta)

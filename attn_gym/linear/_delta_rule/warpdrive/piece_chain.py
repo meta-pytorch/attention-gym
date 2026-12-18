@@ -231,7 +231,7 @@ def sequence_pieces(b_t: cutlass.Constexpr[int], pieces: Int32, mCu: cute.Tensor
     of a ``pieces``-piece chain over ``mCu``, from one thread (the same integer steps, serially).
     Its pieces start every ``span`` chunks; a one-slot sequence's span covers it. Mirrors only
     the shared-wave rule: uncut-forward entry states never meet a length-aware backward (NOTE
-    [Length-aware chain plan] in ``drivers.plan``)."""
+    [Chain plans] in ``drivers.plan``)."""
     shared_wave = Int32(0)
     num_seqs = Int32(mCu.shape[0]) - Int32(1)
     total_chunks = (Int32(mCu[num_seqs]) - Int32(mCu[0]) + Int32(b_t - 1)) // Int32(b_t)

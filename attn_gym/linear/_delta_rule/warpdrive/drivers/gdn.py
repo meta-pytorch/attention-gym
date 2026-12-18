@@ -44,39 +44,51 @@ from .plan import (
 from .plan import ForwardPlan as _ForwardPlan
 
 B_T = GDN_B_T
-# See NOTE [Chain plan cost] in plan.py; keyed by head dimension. With 48 heads (three pieces on a
-# full grid) the D=128 forward chain beats the d_v split only past ~5-6k tokens per piece; on GB200
-# it lost at 1x16384 (393 vs 370 us) and won at 1x40960 (848 vs 901 us). D=64 has no d_v split
-# and a quarter of the summary state, so its chain pays off on shorter pieces: 1x4096 H2 forward
-# 45 vs 100 us uncut, backward 1x1024 H16 70 vs 96 us.
+
+# Chain plan constants (NOTE [Chain plans] in plan.py), costs keyed by head dimension.
+#
+# Exact-chain forward cost. With 48 heads (three pieces on a full grid) the D=128 forward chain
+# beats the d_v split only past ~5-6k tokens per piece; on GB200 it lost at 1x16384 (393 vs
+# 370 us) and won at 1x40960 (848 vs 901 us). D=64 has no d_v split and a quarter of the summary
+# state, so its chain pays off on shorter pieces: 1x4096 H2 forward 45 vs 100 us uncut, backward
+# 1x1024 H16 70 vs 96 us.
 CHAIN_COST_FWD = {
     64: ChainCost(piece=1.125, overhead_tokens=768),
     128: ChainCost(piece=1.25, overhead_tokens=1664),
 }
-# Two long pieces can win where the general D=128 backward fit always predicts a loss.
-# Fit: GB200 (152 SMs), 2026-12-13, BF16 stateless CUDA-graph train steps, 52–76 sequence-heads
-# and 512–16384 tokens per piece. Compare the automatic, two-piece and uncut backward plans with:
+# Exact-chain backward cost. Two long pieces can win where the general D=128 backward fit always
+# predicts a loss. Fit: GB200 (152 SMs), 2026-12-13, BF16 stateless CUDA-graph train steps, 52–76
+# sequence-heads and 512–16384 tokens per piece. Compare the automatic, two-piece and uncut
+# backward plans with:
 #   python benchmarks/warpdrive_chain_plans.py out.jsonl --family gdn --dim 128 --case 4x8192x16
 CHAIN_COST_BWD = {
     64: ChainCost(piece=0.125, overhead_tokens=576),
     128: ChainCost(piece=1.0, overhead_tokens=512, two_piece=(1.85, 800)),
 }
-
-
-# NOTE [Length-aware chain plan] in plan.py; off for GDN. Its chain forward runs T^-1 as its own
-# pass and launches the summary and state chain even when no sequence splits, so balanced packs
-# lose: 8 x 1024-8192 tokens trained 1.08-1.24x slower than uncut, skewed 32768-token packs ran
-# 0.3-0.6x (GB200, H16, D=128, BF16 CUDA-graph train steps, 5fce404d). A/B as is and with
-# --length-aware-tokens 0:
+# Length-aware chain: off for GDN. Its chain forward runs T^-1 as its own pass and launches the
+# summary and state chain even when no sequence splits, so balanced packs lose: 8 x 1024-8192
+# tokens trained 1.08-1.24x slower than uncut, skewed 32768-token packs ran 0.3-0.6x (GB200, H16,
+# D=128, BF16 CUDA-graph train steps, 5fce404d). A/B as is and with --length-aware-tokens 0:
 #   python benchmarks/chunk_delta.py --op gdn --head-dim 128
 #     --case=packed_8x{1024,3072,4096,8192}_h16
 #     --case packed_skewed_h16 --case packed_30k_plus7_h16
 LENGTH_AWARE_MIN_MEAN_TOKENS = None
+# Paired chain: the minimum mean length at which a training step at two slots per sequence takes
+# the length-aware chain in both directions. From this mean, balanced packs trained 0.93-0.99x the
+# time of the shipped plans (uncut forward, unpaired backward); below it they trained up to 1.03x
+# (D=128, 1536 tokens) and 1.12x (1024 tokens). D=64 already gains 1-3% at 1536 tokens; one
+# threshold keeps the compile-time bound free of the head dimension. Skewed packs trained
+# 0.31-0.87x (GB300, Hv 4-64, BF16 CUDA-graph train steps as in benchmarks/chunk_delta.py,
+# 2026-12-17). A/B against None, which restores the unpaired plans.
+PAIRED_MIN_MEAN_TOKENS = 2048
 
 
 class ForwardPlan(_ForwardPlan):
     @classmethod
-    def build(cls, tokens: int, num_seqs: int, heads_out: int, dim_v: int, device) -> ForwardPlan:
+    def build(
+        cls, tokens: int, num_seqs: int, heads_out: int, dim_v: int, device, with_entries: bool = False
+    ) -> ForwardPlan:
+        """``with_entries``: the forward saves its piece states for the backward."""
         return cls.for_shape(
             tokens,
             num_seqs,
@@ -86,6 +98,7 @@ class ForwardPlan(_ForwardPlan):
             b_t=B_T,
             chain_cost=CHAIN_COST_FWD[dim_v],
             length_aware_tokens=LENGTH_AWARE_MIN_MEAN_TOKENS,
+            paired_tokens=PAIRED_MIN_MEAN_TOKENS if with_entries else None,
         )
 
 
@@ -116,7 +129,8 @@ def gdn_forward(
     piece entry states ``X`` and transitions ``M`` in ``entry_states`` (FP32 ``[rows, HO, V,
     K]``, at least ``saved_state_rows(...)`` rows) for ``gdn_backward``, which then runs neither
     the summary nor the forward state chain (NOTE [Piece entry states] in ``drivers.kda``).
-    Otherwise the buffer is left untouched.
+    Otherwise the buffer is left untouched. Passing it also plans the forward as one that saves
+    (``ForwardPlan.build(..., with_entries=True)``; NOTE [Chain plans] in plan.py).
 
     ``state_indices`` switches to paged state: ``initial_state`` is a ``[slots, HO, V, K]`` pool
     that sequence ``b`` reads from and writes back to slot ``state_indices[b]`` in place (see
@@ -147,7 +161,7 @@ def gdn_forward(
     if batch_invariant:
         plan = ForwardPlan.invariant(num_seqs, heads_out, dim_v, device)
     else:
-        plan = ForwardPlan.build(tokens, num_seqs, heads_out, dim_v, device)
+        plan = ForwardPlan.build(tokens, num_seqs, heads_out, dim_v, device, with_entries=entry_states is not None)
     if split:
         # The approximate forgetting-horizon split replaces the exact schemes.
         plan = replace(plan, chain=None, tiles_per_head=1)
@@ -177,7 +191,7 @@ def gdn_forward(
         saved = {}
         if entry_states is not None:
             # The guard above leaves ``plan`` this shape's built plan.
-            backward = BackwardPlan.build(tokens, num_seqs, heads_out, dim_v, device)
+            backward = BackwardPlan.build(tokens, num_seqs, heads_out, dim_v, device, with_entries=True)
             saved = saved_state_views(entry_states, plan, backward, heads_out, dim_v, dim_k, device, entries=False)
         chain = chain_buffers(
             num_seqs,
@@ -306,7 +320,10 @@ def _tinv_buffers(tokens: int, num_pieces: int, heads_out: int, dtype) -> dict[s
 
 class BackwardPlan(_BackwardPlan):
     @classmethod
-    def build(cls, tokens: int, num_seqs: int, heads_out: int, dim_v: int, device) -> BackwardPlan:
+    def build(
+        cls, tokens: int, num_seqs: int, heads_out: int, dim_v: int, device, with_entries: bool = False
+    ) -> BackwardPlan:
+        """``with_entries``: the backward reads the piece states its forward saved."""
         return cls.for_shape(
             tokens,
             num_seqs,
@@ -315,6 +332,7 @@ class BackwardPlan(_BackwardPlan):
             b_t=B_T,
             chain_cost=CHAIN_COST_BWD[dim_v],
             length_aware_tokens=LENGTH_AWARE_MIN_MEAN_TOKENS,
+            paired_tokens=PAIRED_MIN_MEAN_TOKENS if with_entries else None,
         )
 
 
@@ -322,8 +340,8 @@ def saved_state_rows(tokens: int, num_seqs: int, heads_out: int, dim_v: int, dev
     """Rows of the ``X`` and ``M`` a forward of this shape saves for its backward
     (``plan.saved_rows``), 0 when the plans do not pair. ``saved_state_rows_bound`` bounds
     every token count's."""
-    forward = ForwardPlan.build(tokens, num_seqs, heads_out, dim_v, device)
-    backward = BackwardPlan.build(tokens, num_seqs, heads_out, dim_v, device)
+    forward = ForwardPlan.build(tokens, num_seqs, heads_out, dim_v, device, with_entries=True)
+    backward = BackwardPlan.build(tokens, num_seqs, heads_out, dim_v, device, with_entries=True)
     return saved_rows(forward, backward, entries=False)
 
 
@@ -331,7 +349,15 @@ def saved_state_rows_bound(tokens, num_seqs, heads_out: int, device):
     """Rows that hold ``saved_state_rows`` of any pack of ``tokens`` tokens in ``num_seqs``
     sequences, without a guard on either (symbolic sizes under ``torch.compile``); see
     ``plan.saved_rows_bound``."""
-    return saved_rows_bound(tokens, num_seqs, heads_out, device, LENGTH_AWARE_MIN_MEAN_TOKENS, entries=False)
+    return saved_rows_bound(
+        tokens,
+        num_seqs,
+        heads_out,
+        device,
+        LENGTH_AWARE_MIN_MEAN_TOKENS,
+        entries=False,
+        paired_tokens=PAIRED_MIN_MEAN_TOKENS,
+    )
 
 
 def gdn_backward(
@@ -370,7 +396,7 @@ def gdn_backward(
     if batch_invariant:
         plan = BackwardPlan.invariant(device)
     else:
-        plan = BackwardPlan.build(tokens, num_seqs, heads_out, dim_v, device)
+        plan = BackwardPlan.build(tokens, num_seqs, heads_out, dim_v, device, with_entries=entry_states is not None)
     if split:
         plan = replace(plan, chain=None)
     num_pieces = plan.chain.slots if plan.chain else num_seqs
@@ -398,7 +424,7 @@ def gdn_backward(
     if plan.chain:
         saved = {}
         if entry_states is not None:
-            forward = ForwardPlan.build(tokens, num_seqs, heads_out, dim_v, device)
+            forward = ForwardPlan.build(tokens, num_seqs, heads_out, dim_v, device, with_entries=True)
             saved = saved_state_views(entry_states, forward, plan, heads_out, dim_v, dim_k, device, entries=False)
         chain = chain_buffers(
             num_seqs,
