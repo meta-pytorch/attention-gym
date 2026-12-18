@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+from functools import partial
 
 import torch
 
@@ -10,16 +11,18 @@ from attn_gym._backends.arch import get_device_properties
 from attn_gym._backends.autotune import should_autotune
 from attn_gym.linear._delta_rule.chunk_ops import _plain_gate_scan_op
 from attn_gym.linear._delta_rule.chunk_schedule import prepare_ragged_chunk_metadata
+from attn_gym.linear._delta_rule.constants import DEFAULT_CHUNK_SIZE as _CHUNK_SIZE
 from attn_gym.linear._delta_rule.recurrent_ops import (
     recurrent_fwd_fake,
     recurrent_fwd_no_state_fake,
     recurrent_fwd_paged_fake,
 )
+from attn_gym.linear._delta_rule.replay import replay_chunk_capacity, replay_paged_chunk_forward
 from attn_gym.linear._delta_rule.span import pack_dense_batch, requires_packing
 from attn_gym.linear._delta_rule.state_checkpoints import state_checkpoint_op_args
-from attn_gym.linear._delta_rule.validation import require_inference_only
+from attn_gym.linear._delta_rule.validation import require_inference_only, validate_chunk_grid_y
 from attn_gym.linear._lazy import register_lazy_cuda_impls
-from attn_gym.linear.types import SpecDecodeCheckpoints, StateCheckpoints
+from attn_gym.linear.types import ReplayState, SpecDecodeCheckpoints, StateCheckpoints
 
 _CHUNK_ARGS = (
     "(Tensor q, Tensor k, Tensor v, Tensor cumulative_gate, Tensor beta, "
@@ -487,11 +490,11 @@ def chunk_forward(
     v: torch.Tensor,
     gate: torch.Tensor,
     beta: torch.Tensor,
-    initial_state: torch.Tensor | None,
+    initial_state: torch.Tensor | None = None,
     *,
-    cu_seqlens: torch.Tensor | None,
+    cu_seqlens: torch.Tensor | None = None,
     scale: float,
-    output_final_state: bool,
+    output_final_state: bool = False,
     autotune: bool,
     batch_invariant: bool,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -507,7 +510,7 @@ def chunk_forward(
     if cu_seqlens is None and requires_packing(batch, tokens, batch_invariant):
         cu_seqlens, q, k, v, gate, beta = pack_dense_batch(q, k, v, gate, beta)
 
-    metadata = prepare_ragged_chunk_metadata(cu_seqlens, q.shape[1], 64) if cu_seqlens is not None else None
+    metadata = prepare_ragged_chunk_metadata(cu_seqlens, q.shape[1], _CHUNK_SIZE) if cu_seqlens is not None else None
     chunk_offsets = None if metadata is None else metadata.chunk_offsets
     capacity = 0 if metadata is None else metadata.capacity
     result = _ChunkGDN.apply(
@@ -544,6 +547,8 @@ def paged_chunk_forward(
     has_initial_state: torch.Tensor | None,
     scale: float,
     autotune: bool,
+    batch_invariant: bool,
+    replay_state: ReplayState | None = None,
     state_checkpoints: StateCheckpoints | None = None,
 ) -> torch.Tensor:
     """Normalize inputs and advance selected state-cache slots with chunk GDN.
@@ -552,15 +557,54 @@ def paged_chunk_forward(
     """
     _validate_fused_chunk_qkv(q, k, v)
     require_inference_only(
-        (q, k, v, gate, beta, state_cache),
+        (q, k, v, gate, beta, state_cache, *(replay_state or ())),
         "paged_chunk_gdn is inference-only; call under torch.no_grad() or torch.inference_mode()",
     )
+    if replay_state is not None:
+        validate_chunk_grid_y(replay_chunk_capacity(state_indices.shape[0]), "chunk_gdn")
+    return replay_paged_chunk_forward(
+        q,
+        k,
+        v,
+        gate,
+        beta,
+        state_cache,
+        state_indices,
+        replay_state,
+        cu_seqlens=cu_seqlens,
+        has_initial_state=has_initial_state,
+        state_checkpoints=state_checkpoints,
+        chunk_forward=partial(
+            chunk_forward,
+            scale=scale,
+            autotune=autotune,
+            batch_invariant=batch_invariant,
+        ),
+        paged_forward=partial(_paged_chunk_state_forward, scale=scale, autotune=autotune),
+    )
 
+
+def _paged_chunk_state_forward(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    gate: torch.Tensor,
+    beta: torch.Tensor,
+    state_cache: torch.Tensor,
+    state_indices: torch.Tensor,
+    *,
+    cu_seqlens: torch.Tensor | None,
+    has_initial_state: torch.Tensor | None,
+    scale: float,
+    autotune: bool,
+    state_checkpoints: StateCheckpoints | None = None,
+) -> torch.Tensor:
+    """Run the state-only paged chunk GDN path."""
     output_shape = v.shape
     if cu_seqlens is None:
         cu_seqlens, q, k, v, gate, beta = pack_dense_batch(q, k, v, gate, beta)
 
-    metadata = prepare_ragged_chunk_metadata(cu_seqlens, q.shape[1], 64)
+    metadata = prepare_ragged_chunk_metadata(cu_seqlens, q.shape[1], _CHUNK_SIZE)
     cumulative_gate = _plain_gate_scan_op(
         gate.unsqueeze(-1), metadata.cu_seqlens, metadata.chunk_offsets, False
     ).squeeze(-1)

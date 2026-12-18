@@ -3,7 +3,9 @@
 from attn_gym.linear._lazy import lazy_exports
 from attn_gym.linear.gdn.api import (
     KernelOptions,
+    ReplayState,
     chunk_gdn,
+    copy_replay_tails,
     paged_chunk_gdn,
     recurrent_gdn,
     recurrent_gdn_decode,
@@ -24,7 +26,9 @@ __getattr__ = lazy_exports(__name__, _BACKEND_EXPORTS, requirement="CUDA kernel 
 __all__ = sorted(  # noqa: PLE0605 -- backend exports resolve lazily
     [
         "KernelOptions",
+        "ReplayState",
         "chunk_gdn",
+        "copy_replay_tails",
         "paged_chunk_gdn",
         "recurrent_gdn",
         "recurrent_gdn_decode",

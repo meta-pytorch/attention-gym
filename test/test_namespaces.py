@@ -35,6 +35,7 @@ EXPORTS = {
         attn_gym.linear,
         {
             "ReplayState",
+            "copy_replay_tails",
             "gate_transform",
             "GateTransform",
             "chunk_gdn",

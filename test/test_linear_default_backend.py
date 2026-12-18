@@ -137,13 +137,18 @@ def _run_paged_kda(prefix=0, replay=False, dtype=torch.bfloat16, kernel_options=
         )
 
 
-def _run_paged_gdn(prefix=0, kernel_options=None, checkpoints=False):
+def _run_paged_gdn(prefix=0, replay=False, kernel_options=None, checkpoints=False):
     _storage, pool, indices = _pool(prefix)
+    replay_state = None
+    if replay:
+        layout = ReplayState.slot_layout(2, 128, scalar_gate=True)
+        replay_state = ReplayState(*(torch.zeros((3, *shape), dtype=dt, device="cuda") for shape, dt in layout))
     with torch.no_grad():
         paged_chunk_gdn(
             *_gdn_inputs(),
             pool,
             indices,
+            replay_state=replay_state,
             kernel_options=kernel_options,
             state_checkpoints=_checkpoints(checkpoints),
         )
@@ -164,11 +169,13 @@ SERVED = {
     "paged_chunk_kda fp16": lambda: _run_paged_kda(dtype=torch.float16),
     "paged_chunk_gdn aligned pool": lambda: _run_paged_gdn(),
     "paged_chunk_kda replay_state": lambda: _run_paged_kda(replay=True),
+    "paged_chunk_gdn replay_state": lambda: _run_paged_gdn(replay=True),
     "paged_chunk_kda misaligned pool": lambda: _run_paged_kda(prefix=1),
     "paged_chunk_gdn misaligned pool": lambda: _run_paged_gdn(prefix=1),
     "paged_chunk_kda state_checkpoints": lambda: _run_paged_kda(checkpoints=True),
     "paged_chunk_kda replay_state state_checkpoints": lambda: _run_paged_kda(replay=True, checkpoints=True),
     "paged_chunk_gdn state_checkpoints": lambda: _run_paged_gdn(checkpoints=True),
+    "paged_chunk_gdn replay_state state_checkpoints": lambda: _run_paged_gdn(replay=True, checkpoints=True),
 }
 
 
@@ -316,7 +323,7 @@ def _run_paged(family, backend, *, compiled=False, route="aligned", checkpoint_a
     pool.mul_(0.01)
     extra = {}
     if route == "replay":
-        layout = ReplayState.slot_layout(2, 128)
+        layout = ReplayState.slot_layout(2, 128, scalar_gate=family == "gdn")
         extra["replay_state"] = ReplayState(
             *(torch.zeros((3, *shape), dtype=dt, device="cuda") for shape, dt in layout)
         )
@@ -341,8 +348,6 @@ def _run_paged(family, backend, *, compiled=False, route="aligned", checkpoint_a
 def test_default_paged_routes_run_warpdrive(family, route, compiled):
     """Default paged outputs and state, eager or compiled, match warpdrive bit for bit, and
     Triton within tolerance."""
-    if family == "gdn" and route == "replay":
-        pytest.skip("replay_state is KDA-only")
     default = _run_paged(family, "auto", compiled=compiled, route=route)
     _assert_bitwise(default, _run_paged(family, "warpdrive", route=route))
     output, pool, *replay = default

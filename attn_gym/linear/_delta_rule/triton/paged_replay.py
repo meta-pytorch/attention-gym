@@ -4,7 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Active-slot cache movement for streaming paged chunk KDA.
+"""Active-slot cache movement for streaming paged chunk KDA and GDN.
 
 Request counts, batch sizes, and token counts reach the kernels as runtime arguments so
 serving traffic does not recompile them. Element-count bounds keep Triton's default
@@ -19,7 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
-from attn_gym._backends.triton.utils import launch_addressed, ptr_offset
+from attn_gym._backends.triton.utils import launch_addressed, offset_strides, ptr_offset
 from attn_gym.linear._delta_rule.constants import DEFAULT_CHUNK_SIZE
 from attn_gym.linear._delta_rule.paged_state import validate_has_initial_state, validate_state_indices
 from attn_gym.linear._delta_rule.state_checkpoints import (
@@ -30,7 +30,7 @@ from attn_gym.linear._delta_rule.state_checkpoints import (
 from attn_gym.linear._delta_rule.triton.chunk_scheduler import assert_packed_offsets
 from attn_gym.linear._delta_rule.triton.paged_state import block_offsets, gather_paged_states
 from attn_gym.linear._delta_rule.triton.state_checkpoints import store_checkpoint
-from attn_gym.linear.kda.validation import replay_pack_capacity
+from attn_gym.linear._delta_rule.validation import replay_pack_capacity
 
 # Host arithmetic on this value yields ``tl.constexpr`` objects, which Triton treats as
 # compile-time constants even in runtime argument slots; cast such sizes with ``int()``.
@@ -174,7 +174,14 @@ def _plan_prefill_kernel(
     )
 
 
-@triton.jit(do_not_specialize=["source_batch_stride"])
+@triton.jit(
+    do_not_specialize=[
+        "source_batch_stride",
+        "source_token_stride",
+        "source_head_stride",
+        "source_dim_stride",
+    ]
+)
 def _pack_prefill_kernel(
     source,
     replay_cache,
@@ -187,7 +194,9 @@ def _pack_prefill_kernel(
     tail,
     output_route,
     source_batch_stride,
-    source_inner_strides: tl.constexpr,
+    source_token_stride,
+    source_head_stride,
+    source_dim_stride,
     replay_strides: tl.constexpr,
     prefix_strides: tl.constexpr,
     tail_strides: tl.constexpr,
@@ -255,11 +264,9 @@ def _pack_prefill_kernel(
                     head,
                     dim,
                 ),
-                (
-                    source_batch_stride,
-                    source_inner_strides[0],
-                    source_inner_strides[1],
-                    source_inner_strides[2],
+                offset_strides(
+                    (source_batch_stride, source_token_stride, source_head_stride, source_dim_stride),
+                    USE_INT64_OFFSETS,
                 ),
             ),
             mask=active & ~from_replay,
@@ -557,7 +564,7 @@ def prepare_paged_chunk_replay(
         ),
     )
     active_counts = replay_count.new_empty((num_active,))
-    active_state = state_cache.new_empty((num_active, *state_cache.shape[1:]))
+    active_state = state_cache.new_empty((num_active, *state_cache.shape[1:]), dtype=torch.float32)
     active_caches = tuple(
         cache.new_empty((num_active, *cache.shape[1:]))
         for cache in (replay_q, replay_k, replay_v, replay_gate, replay_beta)
@@ -757,8 +764,8 @@ def prepare_paged_chunk_prefill(
         num_heads = source.shape[2]
         head_dim = source.shape[3] if source.ndim == 4 else 1
         num_elements = max_pack_tokens * num_heads * head_dim
-        # The batch strides depend on the token count, so they stay out of the compiled
-        # kernel: the source one is a runtime scalar and the prefix one is never used.
+        # Source strides can scale with T (for example in token-innermost conv views), so
+        # pass all four as runtime scalars and group them inside the kernel.
         source_strides = _token_strides(source)
         launch_addressed(
             _pack_prefill_kernel[(triton.cdiv(num_elements, pack_block),)],
@@ -773,7 +780,9 @@ def prepare_paged_chunk_prefill(
             tail,
             output_route,
             source_batch_stride=0 if is_packed else source_strides[0],
-            source_inner_strides=source_strides[1:],
+            source_token_stride=source_strides[1],
+            source_head_stride=source_strides[2],
+            source_dim_stride=source_strides[3],
             replay_strides=_token_strides(replay_cache),
             prefix_strides=(0, *_token_strides(prefix)[1:]),
             tail_strides=_token_strides(tail),
@@ -799,7 +808,7 @@ def gather_paged_chunk_state(
     state_indices: torch.Tensor,
 ) -> torch.Tensor:
     """Gather post-prefix boundary states for the fixed tail pass."""
-    active_state = state_cache.new_empty((state_indices.shape[0], *state_cache.shape[1:]))
+    active_state = state_cache.new_empty((state_indices.shape[0], *state_cache.shape[1:]), dtype=torch.float32)
     gather_paged_states(state_cache, state_indices, None, active_state)
     return active_state
 

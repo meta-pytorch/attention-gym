@@ -8,6 +8,7 @@ from functools import partial
 
 import torch
 
+from attn_gym.linear._delta_rule.replay import replay_paged_chunk_forward
 from attn_gym.linear._delta_rule.span import pack_dense_batch
 from attn_gym.linear._delta_rule.state_checkpoints import state_checkpoint_op_args
 from attn_gym.linear._delta_rule.validation import (
@@ -16,7 +17,6 @@ from attn_gym.linear._delta_rule.validation import (
     tracks_grad,
 )
 from attn_gym.linear._delta_rule.wd_support import entry_state_rows as _entry_state_rows
-from attn_gym.linear.kda.impl.replay import replay_paged_chunk_forward
 from attn_gym.linear.kda.impl.warpdrive_ops import (
     chunk_warpdrive_packed_bwd_with_exit_cotangent_op,
     chunk_warpdrive_packed_bwd_with_state_op,
@@ -285,19 +285,6 @@ def paged_chunk_forward(
     validate_warpdrive_constraints(q, value)
     options = {"intra_chunk_dtypes": intra_chunk_dtypes, "batch_invariant": batch_invariant}
     paged_forward = partial(_paged_chunk_state_forward, scale=scale, **options)
-    if replay_state is None:
-        return paged_forward(
-            q,
-            k,
-            value,
-            gate,
-            beta,
-            state_cache,
-            state_indices,
-            cu_seqlens=cu_seqlens,
-            has_initial_state=has_initial_state,
-            state_checkpoints=state_checkpoints,
-        )
     return replay_paged_chunk_forward(
         q,
         k,

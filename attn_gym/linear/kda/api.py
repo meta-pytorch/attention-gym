@@ -26,14 +26,15 @@ from attn_gym.backends import dispatch_fused
 from attn_gym.linear._delta_rule.constants import DEFAULT_CHUNK_SIZE as _CHUNK_SIZE
 from attn_gym.linear._delta_rule.recurrent_ops import validate_recurrent_state_mode
 from attn_gym.linear._delta_rule.reference import reference_delta_rule
+from attn_gym.linear._delta_rule.replay import copy_replay_tails
 from attn_gym.linear._delta_rule.state_checkpoints import validate_state_checkpoints
 from attn_gym.linear._delta_rule.validation import (
-    require_inference_only,
     resolve_chunk_backend,
     resolve_decode_out,
     resolve_scale,
     validate_decode_inputs,
     validate_paged_state,
+    validate_replay_state,
 )
 from attn_gym.linear.kda.constants import LOG2_E
 from attn_gym.linear.kda.impl.fused import chunk_forward as _fused_chunk_forward
@@ -43,7 +44,6 @@ from attn_gym.linear.kda.impl.warpdrive import (
     paged_chunk_forward as _warpdrive_paged_chunk_forward,
 )
 from attn_gym.linear.kda.naive import naive_chunk_kda, naive_recurrent_kda
-from attn_gym.linear.kda.ops import copy_replay_tails_op
 from attn_gym.linear.kda.ops import recurrent_decode_forward as _fused_recurrent_decode_forward
 from attn_gym.linear.kda.ops import recurrent_forward as _fused_recurrent_forward
 from attn_gym.linear.kda.validation import (
@@ -51,7 +51,6 @@ from attn_gym.linear.kda.validation import (
     resolve_intra_chunk_dtypes,
     resolve_kernel_options,
     validate_kda_inputs,
-    validate_replay_state,
 )
 from attn_gym.linear.types import (
     RECURRENT_OPTION_SPEC,
@@ -405,54 +404,6 @@ def paged_chunk_kda(
         schedule=options.schedule,
         replay_state=replay_state,
         state_checkpoints=state_checkpoints,
-    )
-
-
-def copy_replay_tails(
-    replay_state: ReplayState,
-    inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
-    *,
-    cu_seqlens: torch.Tensor,
-    state_indices: torch.Tensor,
-    checkpoint_positions: torch.Tensor,
-    checkpoint_slots: torch.Tensor,
-    has_initial_state: torch.Tensor | None = None,
-) -> None:
-    """Copy the unfinished KDA chunk for each selected prefix into its destination replay slot.
-
-    Call immediately **before** packed ``paged_chunk_kda`` on the same stream, with the same
-    Q, K, V, gate, beta inputs, replay state, packed offsets and source routing. The helper
-    reads the pre-call counts (zero for a fresh route). Pass the positions and slots used by
-    ``StateCheckpoints``; publish the destinations only after both calls complete. This op
-    copies replay data, not the recurrent boundary state.
-
-    Positions count new tokens in this call. With 19 buffered tokens and position 50, the
-    last completed boundary is at new-token position 45: copy input rows [45:50] and set the
-    count to five. At position 45, just reset the count. Inactive routes, non-positive
-    destinations and prefixes that reach no boundary in this call do not write.
-
-    The contiguous int32 position and slot vectors have one entry per sequence. Written slots
-    must be in bounds, distinct, and disjoint from **all** active source slots. The replay
-    buffers may share packed pages but their rows must not overlap one another or the inputs.
-    Mixed-dtype views of one allocation work in eager mode and CUDA graphs. For
-    ``torch.compile(fullgraph=True)``, use separate backing allocations: AOTAutograd cannot
-    functionalize mutations of differently typed views on the same storage. This inference-only
-    CUDA operation updates the destination buffers and counts in place.
-    """
-    require_inference_only((*inputs, *replay_state), "copy_replay_tails is inference-only")
-    q, k, v, gate, beta = inputs
-    copy_replay_tails_op(
-        q,
-        k,
-        v,
-        gate,
-        beta,
-        *replay_state,
-        cu_seqlens,
-        state_indices,
-        has_initial_state,
-        checkpoint_positions,
-        checkpoint_slots,
     )
 
 

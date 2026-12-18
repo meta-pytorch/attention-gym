@@ -16,6 +16,13 @@ import torch.nn.functional as F
 
 from attn_gym._backends.arch import cuda_runs_sm100_kernels
 from attn_gym.linear import ReplayState, chunk_kda, paged_chunk_kda
+from attn_gym.linear._delta_rule.replay_ops import (
+    chunk_replay_commit_op,
+    chunk_replay_prefill_commit_op,
+    chunk_replay_prefill_prepare_op,
+    chunk_replay_prepare_op,
+    chunk_replay_state_gather_op,
+)
 from attn_gym.linear._delta_rule.triton.chunk_scheduler import prepare_ragged_chunk_metadata
 from attn_gym.linear.kda.constants import LOG2_E, MAX_GATE_LOWER_BOUND_MAGNITUDE
 from attn_gym.linear.kda.naive import chunk_cumsum_ref, naive_chunk_kda
@@ -25,11 +32,6 @@ from attn_gym.linear.kda.ops import (
     chunk_fwd_op,
     chunk_fwd_ragged_paged_op,
     chunk_fwd_with_state_op,
-    chunk_replay_commit_op,
-    chunk_replay_prefill_commit_op,
-    chunk_replay_prefill_prepare_op,
-    chunk_replay_prepare_op,
-    chunk_replay_state_gather_op,
 )
 from attn_gym.testing.kda import (
     assert_low_precision_accuracy,
@@ -1593,7 +1595,7 @@ def test_paged_chunk_kda_replay_shapes_reuse_compiled_kernels(
     """New batch sizes and prefill lengths reuse the compiled replay-cache kernels."""
     from triton.runtime.jit import KernelInterface
 
-    from attn_gym.linear.kda.fwd.triton import paged_replay
+    from attn_gym.linear._delta_rule.triton import paged_replay
 
     replay_kernels = {name for name, value in vars(paged_replay).items() if isinstance(value, KernelInterface)}
     num_slots = 1 + max(requests for _, _, requests in shapes)
@@ -1657,7 +1659,7 @@ def test_paged_chunk_kda_replay_rejects_routes_aliasing_the_state_pool(backend: 
 
 @pytest.mark.parametrize("extra", ["state_indices", "has_initial_state"])
 def test_raw_replay_prepare_rejects_extra_route_metadata_before_mutation(extra, monkeypatch):
-    from attn_gym.linear.kda.fwd.triton import paged_replay
+    from attn_gym.linear._delta_rule.triton import paged_replay
 
     inputs = _inputs(batch=1, tokens=1, requires_grad=False)
     pool = torch.zeros(2, 1, 128, 128, device="cuda")
