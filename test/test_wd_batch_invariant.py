@@ -186,32 +186,31 @@ def test_paged_calls_ignore_the_pack(family: str) -> None:
         assert changed == (family == "kda"), name
 
 
-def test_replay_calls_ignore_the_batch() -> None:
+@pytest.mark.parametrize("family", ["kda", "gdn"])
+def test_replay_calls_ignore_the_batch(family: str) -> None:
     """A request gets the same output alone or with neighbors during both prefill and replay."""
     tokens, prefill, batch = 100, 70, 40
-    inputs = _inputs("kda", tokens, torch.bfloat16, seed=5, batch=batch)
+    inputs = _inputs(family, tokens, torch.bfloat16, seed=5, batch=batch)
+    paged = paged_chunk_kda if family == "kda" else paged_chunk_gdn
+    layout = ReplayState.slot_layout(HEADS, DIM, scalar_gate=family == "gdn")
 
     def serve(requests: int, options) -> torch.Tensor:
         state_cache = torch.zeros(requests + 1, HEADS, DIM, DIM, device="cuda")
         replay = ReplayState(
-            *(
-                torch.zeros((requests + 1, *shape), device="cuda", dtype=dtype)
-                for shape, dtype in ReplayState.slot_layout(HEADS, DIM)
-            )
+            *(torch.zeros((requests + 1, *shape), device="cuda", dtype=dtype) for shape, dtype in layout)
         )
         slots = torch.arange(1, requests + 1, dtype=torch.int32, device="cuda")
         outputs = []
         with torch.no_grad():
             for start, stop in ((0, prefill), *((t, t + 1) for t in range(prefill, tokens))):
                 window = (inputs[name][:requests, start:stop] for name in ("q", "k", "v", "gate", "beta"))
-                outputs.append(
-                    paged_chunk_kda(*window, state_cache, slots, kernel_options=options, replay_state=replay)
-                )
+                outputs.append(paged(*window, state_cache, slots, kernel_options=options, replay_state=replay))
         return torch.cat(outputs, dim=1)[0]
 
     assert _same_bits(serve(1, INVARIANT), serve(batch, INVARIANT))
-    default = {"backend": "warpdrive"}
-    assert not _same_bits(serve(1, default), serve(batch, default))
+    if family == "kda":
+        default = {"backend": "warpdrive"}
+        assert not _same_bits(serve(1, default), serve(batch, default))
 
 
 def test_option_validation() -> None:

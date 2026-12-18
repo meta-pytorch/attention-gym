@@ -33,7 +33,7 @@ class StateCheckpoints(NamedTuple):
     and inactive sequences do not write. An invalid position for a selected slot is a caller
     error: debug kernels can assert, and an untouched slot must not be published.
 
-    With KDA replay, the stored state is the last 64-token boundary reached by the requested
+    With replay, the stored state is the last 64-token boundary reached by the requested
     position, counting the slot's previously buffered tokens. No state is published before
     the first completed chunk or past the sequence. To resume mid-chunk, the caller must also
     preserve the trailing replay inputs and count; an exact boundary needs a zero count.
@@ -75,7 +75,7 @@ class SpecDecodeCheckpoints(NamedTuple):
 
 
 class ReplayState(NamedTuple):
-    """Persistent token cache used by replay-backed paged KDA.
+    """Persistent token cache used by replay-backed paged KDA and GDN.
 
     The Q, K, and V caches use BF16, gate and beta use FP32, and count uses int32.
     """
@@ -89,24 +89,36 @@ class ReplayState(NamedTuple):
 
     @staticmethod
     def slot_layout(
-        num_heads: int, head_dim: int, *, value_dim: int | None = None
+        num_heads: int,
+        head_dim: int,
+        *,
+        value_dim: int | None = None,
+        key_heads: int | None = None,
+        scalar_gate: bool = False,
     ) -> tuple[tuple[tuple[int, ...], torch.dtype], ...]:
         """Return per-slot (shape, dtype) pairs in q, k, v, gate, beta, count order.
 
-        The slot dimension is excluded. Value width defaults to the key width.
-        Count has one element per slot; paged KDA also accepts a flat count vector.
+        The slot dimension is excluded. Value width defaults to the key width, and ``key_heads``
+        defaults to ``num_heads`` (the value-head count). Set ``scalar_gate=True`` for
+        scalar-gate operations such as GDN, whose gate cache has shape ``(64, num_heads)``
+        instead of ``(64, num_heads, head_dim)``. Count has one element per slot; paged replay
+        also accepts a flat count vector.
         """
         value_dim = head_dim if value_dim is None else value_dim
-        if num_heads < 1 or head_dim < 1 or value_dim < 1:
+        key_heads = num_heads if key_heads is None else key_heads
+        if num_heads < 1 or head_dim < 1 or value_dim < 1 or key_heads < 1:
             raise ValueError("replay slot head count and dimensions must be positive")
-        token_heads = (DEFAULT_CHUNK_SIZE, num_heads)
-        key = ((*token_heads, head_dim), torch.bfloat16)
+        if num_heads % key_heads != 0:
+            raise ValueError(f"num_heads ({num_heads}) must be divisible by key_heads ({key_heads})")
+        value_token_heads = (DEFAULT_CHUNK_SIZE, num_heads)
+        key = ((DEFAULT_CHUNK_SIZE, key_heads, head_dim), torch.bfloat16)
+        gate_shape = value_token_heads if scalar_gate else (*value_token_heads, head_dim)
         return (
             key,
             key,
-            ((*token_heads, value_dim), torch.bfloat16),
-            (key[0], torch.float32),
-            (token_heads, torch.float32),
+            ((*value_token_heads, value_dim), torch.bfloat16),
+            (gate_shape, torch.float32),
+            (value_token_heads, torch.float32),
             ((1,), torch.int32),
         )
 
@@ -137,7 +149,7 @@ class SplitOptions(BackendOptions, total=False):
 
     batch_invariant: bool
     """Keep a sequence's results bitwise independent of its neighbors on the same hardware and
-    software. Covers outputs, final states and gradients; paged updates (including KDA replay);
+    software. Covers outputs, final states and gradients; paged updates (including replay);
     and staged summaries and ``run``. The default is ``False``: plans follow the packed shape
     and SM count. With ``True``, warpdrive scans whole sequences and Triton uses pinned packed
     kernels without autotuning. Both backends scan summaries without splitting. This can be

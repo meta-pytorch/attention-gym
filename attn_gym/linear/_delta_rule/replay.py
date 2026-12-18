@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Replay-backed paged chunk KDA, shared by the fused and warpdrive backends.
+"""Replay-backed paged chunk KDA and GDN, shared by the fused and warpdrive backends.
 
 ``state_cache`` holds each slot's state at its last complete 64-token chunk boundary and
-``replay_state`` the unfinished suffix (see ``paged_chunk_kda``). The Triton replay-cache
-kernels move tokens and boundary states in and out of those caches; a chunk backend supplies
-only the two forwards below. Because both backends' chunk forwards are prefix-invariant and
-restart exactly from an FP32 boundary state, replay reproduces the backend's ``chunk_kda`` over
-the whole stream whenever both run the same plan (docs/linear.md).
+``replay_state`` the unfinished suffix (see ``paged_chunk_kda`` and ``paged_chunk_gdn``).
+The Triton replay-cache kernels move tokens and boundary states in and out of those caches; a
+chunk backend supplies only the two forwards below. Because both backends' chunk forwards are
+prefix-invariant and restart exactly from an FP32 boundary state, replay reproduces the
+backend's ``chunk_kda`` or ``chunk_gdn`` over the whole stream whenever both run the same plan
+(docs/linear.md).
 """
 
 from __future__ import annotations
@@ -16,15 +17,17 @@ from typing import Protocol
 
 import torch
 
-from attn_gym.linear._delta_rule.span import dense_cu_seqlens
-from attn_gym.linear._delta_rule.state_checkpoints import state_checkpoint_op_args
-from attn_gym.linear.kda.ops import (
+from attn_gym.linear._delta_rule.replay_ops import (
     chunk_replay_commit_op,
     chunk_replay_prefill_commit_op,
     chunk_replay_prefill_prepare_op,
     chunk_replay_prepare_op,
     chunk_replay_state_gather_op,
+    copy_replay_tails_op,
 )
+from attn_gym.linear._delta_rule.span import dense_cu_seqlens
+from attn_gym.linear._delta_rule.state_checkpoints import state_checkpoint_op_args
+from attn_gym.linear._delta_rule.validation import require_inference_only
 from attn_gym.linear.types import ReplayState, StateCheckpoints
 
 
@@ -120,7 +123,7 @@ def replay_paged_chunk_forward(
             active_v,
             active_gate,
             active_beta,
-            active_state,
+            active_state.float(),
             output_final_state=True,
         )
         assert final_state is not None
@@ -196,9 +199,10 @@ def replay_paged_chunk_forward(
         tail_v,
         tail_gate,
         tail_beta,
-        chunk_replay_state_gather_op(state_cache, state_indices),
+        chunk_replay_state_gather_op(state_cache, state_indices).float(),
         output_final_state=False,
     )
+    output_template = v if v.dtype == q.dtype else q.new_empty(v.shape)
     return chunk_replay_prefill_commit_op(
         prefix_output,
         tail_output,
@@ -216,8 +220,56 @@ def replay_paged_chunk_forward(
         replay_gate,
         replay_beta,
         replay_count,
-        q,
+        output_template,
     )
 
 
-__all__ = ["replay_paged_chunk_forward"]
+def copy_replay_tails(
+    replay_state: ReplayState,
+    inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+    *,
+    cu_seqlens: torch.Tensor,
+    state_indices: torch.Tensor,
+    checkpoint_positions: torch.Tensor,
+    checkpoint_slots: torch.Tensor,
+    has_initial_state: torch.Tensor | None = None,
+) -> None:
+    """Copy the unfinished KDA or GDN chunk for each selected prefix into its destination replay slot.
+
+    Call immediately **before** packed ``paged_chunk_kda`` or ``paged_chunk_gdn`` on the same
+    stream, with the same Q, K, V, gate, beta inputs, replay state, packed offsets and source
+    routing. The helper reads the pre-call counts (zero for a fresh route). Pass the positions
+    and slots used by ``StateCheckpoints``; publish the destinations only after both calls
+    complete. This op copies replay data, not the recurrent boundary state.
+
+    Positions count new tokens in this call. With 19 buffered tokens and position 50, the
+    last completed boundary is at new-token position 45: copy input rows [45:50] and set the
+    count to five. At position 45, just reset the count. Inactive routes, non-positive
+    destinations and prefixes that reach no boundary in this call do not write.
+
+    The contiguous int32 position and slot vectors have one entry per sequence. Written slots
+    must be in bounds, distinct, and disjoint from **all** active source slots. The replay
+    buffers may share packed pages but their rows must not overlap one another or the inputs.
+    Mixed-dtype views of one allocation work in eager mode and CUDA graphs. For
+    ``torch.compile(fullgraph=True)``, use separate backing allocations: AOTAutograd cannot
+    functionalize mutations of differently typed views on the same storage. This inference-only
+    CUDA operation updates the destination buffers and counts in place.
+    """
+    require_inference_only((*inputs, *replay_state), "copy_replay_tails is inference-only")
+    q, k, v, gate, beta = inputs
+    copy_replay_tails_op(
+        q,
+        k,
+        v,
+        gate,
+        beta,
+        *replay_state,
+        cu_seqlens,
+        state_indices,
+        has_initial_state,
+        checkpoint_positions,
+        checkpoint_slots,
+    )
+
+
+__all__ = ["ChunkForward", "PagedChunkForward", "copy_replay_tails", "replay_paged_chunk_forward"]

@@ -10,6 +10,7 @@ from attn_gym._backends.autotune import should_autotune
 from attn_gym.backends import dispatch_fused
 from attn_gym.linear._delta_rule.recurrent_ops import validate_recurrent_state_mode
 from attn_gym.linear._delta_rule.reference import reference_delta_rule
+from attn_gym.linear._delta_rule.replay import copy_replay_tails
 from attn_gym.linear._delta_rule.state_checkpoints import validate_state_checkpoints
 from attn_gym.linear._delta_rule.validation import (
     resolve_chunk_backend,
@@ -18,6 +19,7 @@ from attn_gym.linear._delta_rule.validation import (
     resolve_scale,
     validate_decode_inputs,
     validate_paged_state,
+    validate_replay_state,
 )
 from attn_gym.linear.gdn.impl.reference import chunk_forward, recurrent_forward
 from attn_gym.linear.gdn.impl.warpdrive import chunk_forward as warpdrive_chunk_forward
@@ -32,6 +34,7 @@ from attn_gym.linear.types import (
     SPLIT_OPTION_SPEC,
     Impl,
     RecurrentKernelOptions,
+    ReplayState,
     SpecDecodeCheckpoints,
     StateCheckpoints,
     resolve_impl,
@@ -197,6 +200,7 @@ def paged_chunk_gdn(
     has_initial_state: torch.Tensor | None = None,
     scale: float | None = None,
     kernel_options: KernelOptions | None = None,
+    replay_state: ReplayState | None = None,
     state_checkpoints: StateCheckpoints | None = None,
 ) -> torch.Tensor:
     """Apply inference-only chunk GDN while advancing a paged state cache in place.
@@ -223,13 +227,21 @@ def paged_chunk_gdn(
             entries start from zero and overwrite the selected slot.
         scale: Query scale. Defaults to ``1 / sqrt(K)``.
         kernel_options: Backend selection and batch invariance follow ``chunk_gdn``. Paged
-            execution does not support split schedules. Triton tunes its factor and output kernels
-            unless ``"batch_invariant": True``, ``"autotune": False`` or deterministic algorithms
-            pin them. The recurrence that advances ``state_cache`` never tunes; neither does warpdrive.
-
+            execution does not support split schedules. The fused Triton backend is limited
+            to CUDA's 65,535-chunk static grid-y ceiling (checked before replay mutation).
+            Triton tunes its factor and output kernels unless ``"batch_invariant": True``,
+            ``"autotune": False`` or deterministic algorithms pin them. The recurrence that
+            advances ``state_cache`` never tunes; neither does warpdrive.
+        replay_state: Optional persistent token cache for replay-backed decode and streaming
+            prefill. When supplied, ``state_cache`` stores each slot's last completed 64-token
+            chunk boundary and ``replay_state`` stores the unfinished suffix so chunked execution
+            reproduces ``chunk_gdn`` over the whole stream (with matching ``batch_invariant``,
+            backend, scale, BF16 Q/K/V, and an FP32 ``state_cache``). Allocate slots with
+            ``ReplayState.slot_layout(H, K, key_heads=HK, scalar_gate=True)``.
         state_checkpoints: Optional per-sequence checkpoints written into caller-chosen slots of a
             state pool. See :class:`attn_gym.linear.StateCheckpoints` for layout and boundary
-            semantics.
+            semantics. With replay, only the completed boundary state is saved. The caller must
+            separately preserve any replay tail needed to resume.
 
     Returns:
         The output in ``q.dtype``. ``state_cache`` is advanced in place.
@@ -247,6 +259,9 @@ def paged_chunk_gdn(
         has_initial_state,
     )
     validate_state_checkpoints(state_checkpoints, q, v, cu_seqlens)
+    if replay_state is not None:
+        replay_state = ReplayState(*replay_state)
+        validate_replay_state(replay_state, q, v, state_cache.shape[0], scalar_gate=True)
     backend = resolve_chunk_backend(options["backend"], q)
     scale = resolve_scale(scale, q.shape[-1])
     gate, beta, _ = cast_to_kernel_dtypes(gate, beta, None)
@@ -263,6 +278,7 @@ def paged_chunk_gdn(
             has_initial_state=has_initial_state,
             scale=scale,
             batch_invariant=options["batch_invariant"],
+            replay_state=replay_state,
             state_checkpoints=state_checkpoints,
         )
     return fused_paged_chunk_forward(
@@ -277,6 +293,8 @@ def paged_chunk_gdn(
         has_initial_state=has_initial_state,
         scale=scale,
         autotune=should_autotune(options["autotune"]),
+        batch_invariant=options["batch_invariant"],
+        replay_state=replay_state,
         state_checkpoints=state_checkpoints,
     )
 
@@ -521,7 +539,9 @@ def recurrent_gdn_decode(
 
 __all__ = [
     "KernelOptions",
+    "ReplayState",
     "chunk_gdn",
+    "copy_replay_tails",
     "paged_chunk_gdn",
     "recurrent_gdn",
     "recurrent_gdn_decode",

@@ -4,9 +4,12 @@
 
 from __future__ import annotations
 
+from functools import partial
+
 import torch
 from torch import Tensor
 
+from attn_gym.linear._delta_rule.replay import replay_paged_chunk_forward
 from attn_gym.linear._delta_rule.span import pack_dense_batch
 from attn_gym.linear._delta_rule.state_checkpoints import state_checkpoint_op_args
 from attn_gym.linear._delta_rule.validation import require_inference_only, tracks_grad
@@ -19,7 +22,7 @@ from attn_gym.linear.gdn.impl.warpdrive_ops import (
     chunk_gdn_warpdrive_packed_fwd_paged_op,
     validate_warpdrive_available,
 )
-from attn_gym.linear.types import StateCheckpoints
+from attn_gym.linear.types import ReplayState, StateCheckpoints
 
 
 def validate_warpdrive_constraints(q: Tensor, k: Tensor, value: Tensor) -> None:
@@ -221,19 +224,67 @@ def paged_chunk_forward(
     has_initial_state: Tensor | None,
     scale: float,
     batch_invariant: bool,
+    replay_state: ReplayState | None = None,
     state_checkpoints: StateCheckpoints | None = None,
 ) -> Tensor:
-    """Advance selected ``state_cache`` slots in place with the warpdrive chunk kernel."""
+    """Advance selected ``state_cache`` slots in place with the warpdrive chunk kernel,
+    optionally through replay-backed decode and prefill."""
     if not q.is_cuda:
         raise ValueError("the warpdrive GDN backend requires CUDA tensors")
     if not torch.compiler.is_compiling():
         validate_warpdrive_available(q)
     require_inference_only(
-        (q, k, value, gate, beta, state_cache),
+        (q, k, value, gate, beta, state_cache, *(replay_state or ())),
         "paged_chunk_gdn is inference-only; call under torch.no_grad() or torch.inference_mode()",
     )
     validate_warpdrive_constraints(q, k, value)
+    paged_forward = partial(_paged_chunk_state_forward, scale=scale, batch_invariant=batch_invariant)
+    if replay_state is None:
+        return paged_forward(
+            q,
+            k,
+            value,
+            gate,
+            beta,
+            state_cache,
+            state_indices,
+            cu_seqlens=cu_seqlens,
+            has_initial_state=has_initial_state,
+            state_checkpoints=state_checkpoints,
+        )
+    return replay_paged_chunk_forward(
+        q,
+        k,
+        value,
+        gate,
+        beta,
+        state_cache,
+        state_indices,
+        replay_state,
+        cu_seqlens=cu_seqlens,
+        has_initial_state=has_initial_state,
+        chunk_forward=partial(chunk_forward, scale=scale, batch_invariant=batch_invariant),
+        paged_forward=paged_forward,
+        state_checkpoints=state_checkpoints,
+    )
 
+
+def _paged_chunk_state_forward(
+    q: Tensor,
+    k: Tensor,
+    value: Tensor,
+    gate: Tensor,
+    beta: Tensor,
+    state_cache: Tensor,
+    state_indices: Tensor,
+    *,
+    cu_seqlens: Tensor | None,
+    has_initial_state: Tensor | None,
+    scale: float,
+    batch_invariant: bool,
+    state_checkpoints: StateCheckpoints | None = None,
+) -> Tensor:
+    """Advance selected state-cache slots with the paged warpdrive GDN forward."""
     batch = q.shape[0]
     output_shape = value.shape
     if cu_seqlens is None:

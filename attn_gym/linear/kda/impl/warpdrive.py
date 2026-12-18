@@ -8,6 +8,7 @@ from functools import partial
 
 import torch
 
+from attn_gym.linear._delta_rule.replay import replay_paged_chunk_forward
 from attn_gym.linear._delta_rule.span import pack_dense_batch
 from attn_gym.linear._delta_rule.state_checkpoints import state_checkpoint_op_args
 from attn_gym.linear._delta_rule.validation import (
@@ -16,7 +17,6 @@ from attn_gym.linear._delta_rule.validation import (
     tracks_grad,
 )
 from attn_gym.linear._delta_rule.wd_support import entry_state_rows as _entry_state_rows
-from attn_gym.linear.kda.impl.replay import replay_paged_chunk_forward
 from attn_gym.linear.kda.impl.warpdrive_ops import (
     chunk_warpdrive_packed_bwd_with_exit_cotangent_op,
     chunk_warpdrive_packed_bwd_with_state_op,

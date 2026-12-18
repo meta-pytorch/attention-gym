@@ -4,7 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Active-slot cache movement for streaming paged chunk KDA.
+"""Active-slot cache movement for streaming paged chunk KDA and GDN.
 
 Request counts, batch sizes, and token counts reach the kernels as runtime arguments so
 serving traffic does not recompile them. Element-count bounds keep Triton's default
@@ -30,7 +30,7 @@ from attn_gym.linear._delta_rule.state_checkpoints import (
 from attn_gym.linear._delta_rule.triton.chunk_scheduler import assert_packed_offsets
 from attn_gym.linear._delta_rule.triton.paged_state import block_offsets, gather_paged_states
 from attn_gym.linear._delta_rule.triton.state_checkpoints import store_checkpoint
-from attn_gym.linear.kda.validation import replay_pack_capacity
+from attn_gym.linear._delta_rule.validation import replay_pack_capacity
 
 # Host arithmetic on this value yields ``tl.constexpr`` objects, which Triton treats as
 # compile-time constants even in runtime argument slots; cast such sizes with ``int()``.

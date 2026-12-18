@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Copy packed KDA inputs into checkpoint slots before prefill advances the source counts."""
+"""Copy packed KDA or GDN inputs into checkpoint slots before prefill advances the source counts."""
 
 from __future__ import annotations
 
@@ -11,9 +11,13 @@ import triton.language as tl
 from attn_gym.linear._delta_rule.constants import DEFAULT_CHUNK_SIZE
 from attn_gym.linear._delta_rule.paged_state import validate_has_initial_state
 from attn_gym.linear._delta_rule.triton.chunk_scheduler import assert_packed_offsets
-from attn_gym.linear._delta_rule.validation import require_inference_only
-from attn_gym.linear.kda.fwd.triton.paged_replay import _validate_replay_aliases
-from attn_gym.linear.kda.validation import validate_kda_inputs, validate_replay_state
+from attn_gym.linear._delta_rule.triton.paged_replay import _validate_replay_aliases
+from attn_gym.linear._delta_rule.validation import (
+    SUPPORTED_ACTIVATION_DTYPES,
+    require_inference_only,
+    validate_delta_rule_inputs,
+    validate_replay_state,
+)
 from attn_gym.linear.types import ReplayState
 
 
@@ -114,7 +118,7 @@ def _copy_replay_tails_kernel(
         (beta_t, beta_h, 0),
     )
     for i in tl.static_range(5):
-        width = HEADS * DIMS[i]
+        width = HEADS[i] * DIMS[i]
         head = feature // DIMS[i]
         dim = feature % DIMS[i]
         inner = head * input_strides[i][1] + dim * input_strides[i][2]
@@ -147,11 +151,28 @@ def copy_replay_tails_cuda(
         raise ValueError("copy_replay_tails requires CUDA inputs")
     inputs = (q, k, v, gate, beta)
     replay = ReplayState(replay_q, replay_k, replay_v, replay_gate, replay_beta, replay_count)
-    validate_kda_inputs(*inputs, None, cu_seqlens, op_name="copy_replay_tails", gate_name="gate")
+    if gate.ndim == 4:
+        scalar_gate = False
+    elif gate.ndim == 3:
+        scalar_gate = True
+    else:
+        raise ValueError(f"copy_replay_tails expects a 3D scalar or 4D vector gate, got {tuple(gate.shape)}")
+    validate_delta_rule_inputs(
+        *inputs,
+        None,
+        cu_seqlens,
+        op_name="copy_replay_tails",
+        gate_name="gate",
+        vector_gate=not scalar_gate,
+        allow_grouped_heads=scalar_gate,
+    )
+    if any(tensor.dtype not in SUPPORTED_ACTIVATION_DTYPES for tensor in inputs):
+        supported = ", ".join(str(dtype) for dtype in SUPPORTED_ACTIVATION_DTYPES)
+        raise TypeError(f"copy_replay_tails inputs must use one of {supported}")
     if not replay_count.ndim:
         raise ValueError("replay_state count tensor requires a slot dimension")
     num_slots = replay_count.shape[0]
-    validate_replay_state(replay, q, v, num_slots)
+    validate_replay_state(replay, q, v, num_slots, scalar_gate=scalar_gate)
     num_sequences = cu_seqlens.shape[0] - 1
     routes = (
         ("state_indices", state_indices),
@@ -179,11 +200,23 @@ def copy_replay_tails_cuda(
         ),
     )
 
-    _, tokens, heads, key_dim = q.shape
-    dims = (key_dim, key_dim, v.shape[3], key_dim, 1)
+    _, tokens, key_heads, key_dim = q.shape
+    value_heads, value_dim = v.shape[2:]
+    heads = (key_heads, key_heads, value_heads, value_heads, value_heads)
+    dims = (key_dim, key_dim, value_dim, 1 if scalar_gate else key_dim, 1)
     block_t, block_f = 8, 64
-    feature_tiles = triton.cdiv(heads * max(dims), block_f)
+    feature_tiles = triton.cdiv(max(h * d for h, d in zip(heads, dims, strict=True)), block_f)
     grid = (num_sequences * feature_tiles, triton.cdiv(DEFAULT_CHUNK_SIZE, block_t))
+    input_strides = (
+        *q.stride()[1:],
+        *k.stride()[1:],
+        *v.stride()[1:],
+        gate.stride(1),
+        gate.stride(2),
+        0 if scalar_gate else gate.stride(3),
+        beta.stride(1),
+        beta.stride(2),
+    )
     _copy_replay_tails_kernel[grid](
         inputs,
         replay[:-1],
@@ -195,7 +228,7 @@ def copy_replay_tails_cuda(
         checkpoint_slots,
         tokens,
         num_slots,
-        *(stride for t in inputs for stride in t.stride()[1:]),
+        *input_strides,
         tuple(t.stride(0) for t in replay[:-1]),
         replay_count.stride(0),
         heads,

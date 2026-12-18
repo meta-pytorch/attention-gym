@@ -16,7 +16,7 @@ from attn_gym.linear import (
     copy_replay_tails,
     paged_chunk_kda,
 )
-from attn_gym.linear.kda.ops import chunk_replay_commit_op
+from attn_gym.linear._delta_rule.replay_ops import chunk_replay_commit_op
 from attn_gym.testing import (
     CHECKPOINT_SENTINEL,
     assert_checkpoints_into_cache_match,
@@ -322,7 +322,7 @@ def test_replay_checkpoint_commit_operator_registration(
 def test_raw_replay_checkpoint_commit_rejects_invalid_metadata_without_device_execution(
     invalid: str,
 ) -> None:
-    from attn_gym.linear.kda.fwd.triton.paged_replay import commit_paged_chunk_replay
+    from attn_gym.linear._delta_rule.triton.paged_replay import commit_paged_chunk_replay
 
     final_state = torch.empty(2, 1, 128, 128)
     slots = torch.tensor([1, 2], dtype=torch.int32)

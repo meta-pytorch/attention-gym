@@ -63,7 +63,7 @@ gradients, math options, GPU model and software fixed. Its neighbors, their leng
 and the sequence's offset in the pack may change. This covers:
 
 - `chunk_kda` and `chunk_gdn`: output, final state and all gradients.
-- Paged KDA (including replay) and GDN: output and updated state slots.
+- Paged KDA and GDN (including replay): output and updated state slots.
 - Staged handles: `run` and state summaries in both directions. In context parallelism this
   covers unchanged rank-local fragments, not a different split of a document across ranks.
 
@@ -88,8 +88,8 @@ a few long sequences run slower because they give up parallelism across pieces.
 
 Do not combine `batch_invariant` with `split_forward` or `split_backward`. The split schedules
 use the shape of the pack. Changing the backend, switching to a recurrent kernel, or stopping
-and restarting in the middle of a chunk can still change the bits. For KDA, use a
-[replay buffer](#replay-backed-kda-decode) to preserve chunk boundaries across calls.
+and restarting in the middle of a chunk can still change the bits. Use a
+[replay buffer](#replay-backed-chunk-decode) to preserve chunk boundaries across calls.
 
 ## Gated Delta Rule
 
@@ -253,7 +253,7 @@ layer loop.
 
 ### Paged state checkpoints (GDN and KDA)
 
-`paged_chunk_gdn`, `paged_chunk_kda` (with or without `replay_state`), and paged `recurrent_gdn`
+`paged_chunk_gdn` and `paged_chunk_kda` (each with or without `replay_state`), and paged `recurrent_gdn`
 (with `state_indices`, including `kernel_options={"batch_invariant": True}`) accept
 `state_checkpoints=StateCheckpoints(...)`. While advancing the running state cache, they write
 selected post-update states directly into caller-chosen slots of a state pool. These checkpoints
@@ -301,14 +301,14 @@ supply in-bounds destination slots, unique among writers and not routed by the c
 the cache. Keep the position and slot vectors disjoint from storage the call mutates, including
 replay counts. The kernel reads these vectors while updating the caches.
 
-**KDA replay.** Positions still count only new tokens. The recurrent state, however, lives at
+**Replay.** Positions still count only new tokens. The recurrent state, however, lives at
 the last completed 64-token boundary, counting any tokens already buffered by a resumed slot.
 For example, with 19 buffered tokens, position 45 is exactly a boundary. Position 50 selects
 the same boundary state and needs five additional replay tokens to resume. A position before
 the first completed boundary or outside the sequence publishes nothing.
 
 Checkpointing writes the **boundary state only**. To make the selected slots resumable, call
-`copy_replay_tails` **before** packed `paged_chunk_kda` on the same CUDA stream. Pass both
+`copy_replay_tails` **before** packed `paged_chunk_kda` or `paged_chunk_gdn` on the same CUDA stream. Pass both
 operations the same routing and requested positions, with destination slots distinct from all
 active sources. The helper reads each source's pre-call count (zero for a fresh slot), copies
 the trailing Q, K, V, gate and beta inputs and sets the destination count. At an exact boundary
@@ -693,11 +693,12 @@ gate activation, beta sigmoid, recurrence, output, and state-cache update run in
 Triton kernel. Callers may provide a stable output buffer for allocation-free CUDA
 Graph replay.
 
-### Replay-backed KDA decode
+### Replay-backed chunk decode
 
-To match chunked training during decode, use `paged_chunk_kda` with `replay_state` and pass
-`kernel_options={"batch_invariant": True}` to both it and `chunk_kda`. An invariant recurrent
-step still groups additions differently than chunked training. The
+To match chunked training during decode, use `paged_chunk_kda` or `paged_chunk_gdn` with
+`replay_state` and pass `kernel_options={"batch_invariant": True}` to both it and `chunk_kda` /
+`chunk_gdn`. An invariant recurrent step still groups additions differently than chunked
+training. The
 [`examples/linear/kda_zero_drift_decode.py`](https://github.com/meta-pytorch/attention-gym/blob/main/examples/linear/kda_zero_drift_decode.py)
 example prefills part of a chunk, then decodes one token at a time. Pass the **same state pool
 and replay buffer** on every call. The pool holds the last completed 64-token boundary and the
@@ -706,35 +707,39 @@ Requests can pause or change position in a packed batch. Keep each request's slo
 caches, and reorder `state_indices` to match the new batch. Switching to state-only decode
 would discard the unfinished suffix.
 
-For replay-backed `paged_chunk_kda`, a serving engine can plan its pool before allocating
-device memory. `ReplayState.slot_layout(num_heads, head_dim)` returns the per-slot shape and
-dtype of each cache in constructor order. To initialize empty slots, only the counts need to be zero:
+For replay-backed `paged_chunk_kda` or `paged_chunk_gdn`, a serving engine can plan its pool
+before allocating device memory. `ReplayState.slot_layout(num_heads, head_dim)` returns the
+per-slot shape and dtype of each cache in constructor order (for GDN, pass
+`key_heads=local_key_heads, scalar_gate=True`). To initialize empty slots, only the counts need
+to be zero:
 
 ```python
 import torch
 from attn_gym.linear import ReplayState
 
-layout = ReplayState.slot_layout(local_num_heads, head_dim)
+layout = ReplayState.slot_layout(local_num_heads, head_dim)  # GDN: add key_heads=..., scalar_gate=True
 replay_state = ReplayState(
     *(torch.empty((num_slots, *shape), dtype=dtype, device=device) for shape, dtype in layout)
 )
 replay_state.count.zero_()
 ```
 
-The current fused KDA kernel requires key and value dimensions of 128. A pool may pad the
-stride between slots, and the count tensor may be shaped `[num_slots, 1]` or `[num_slots]`.
+The current fused KDA kernel requires key and value dimensions of 128; GDN supports 64 and 128.
+A pool may pad the stride between slots, and the count tensor may be shaped `[num_slots, 1]`
+or `[num_slots]`.
 
 Replay runs on either chunk backend. Triton kernels maintain the replay caches for both, and the
 prefix and tail chunk passes run on the backend that `kernel_options["backend"]` selects. The
-result reproduces that backend's `chunk_kda` over the whole stream bit for bit when the inputs
-are equal and both calls run the same plan:
+result reproduces that backend's `chunk_kda` or `chunk_gdn` over the whole stream bit for bit
+when the inputs are equal and both calls run the same plan:
 
-- **Math:** use the same backend and operand precision. Keep `chunk_kda` at its default
-  `scale=1/sqrt(K)` and `fastmath=True`, since `paged_chunk_kda` fixes both.
+- **Math:** use the same backend and operand precision. For KDA, keep `chunk_kda` at its default
+  `scale=1/sqrt(K)` and `fastmath=True`, since `paged_chunk_kda` fixes both. For GDN, pass the
+  same `scale` to `chunk_gdn` and `paged_chunk_gdn`.
 - **Inputs:** replay casts Q/K/V to BF16 and stores boundary states in the pool's dtype. The
   guarantee therefore holds for BF16 Q/K/V and an FP32 pool. FP16 inputs match a BF16-cast
-  `chunk_kda` instead (with `intra_chunk_dtypes` resolved as for BF16 inputs), and a BF16 pool
-  rounds each completed boundary state before the next call resumes from it.
+  `chunk_kda` / `chunk_gdn` instead (with KDA `intra_chunk_dtypes` resolved as for BF16 inputs),
+  and a BF16 pool rounds each completed boundary state before the next call resumes from it.
 - **Kernel configurations:** the fused backend autotunes some kernels per token-count bucket and
   packed mode (the output kernel picks `BK` 32 or 64), so a 64-token replay window and a
   full-stream call can reduce in a different order. Bitwise agreement needs
@@ -743,7 +748,7 @@ are equal and both calls run the same plan:
   depends on the packed shape and SM count: it may share KDA prep or pick a piece-chain plan
   ([Batch invariance](#batch-invariance)). Paged replay plans each pass from its own pack. Each
   choice rounds differently, so a replay step can differ at rounding level from a `chunk_kda`
-  call with a different batch composition or sequence length unless both calls set
+  or `chunk_gdn` call with a different batch composition or sequence length unless both calls set
   `batch_invariant=True`
   ([Determinism](determinism.md#warpdrive-chunk-kernels)).
 

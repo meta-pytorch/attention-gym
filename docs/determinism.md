@@ -158,9 +158,8 @@ fixed. Neither deterministic algorithms nor `autotune=False` alone enforces this
 | [Gather and paged sparse attention](sparse.md#batch-invariance) | Attention tiling and key grouping | Output and LSE for the same ordered keys. Fused gather backward raises. |
 
 The option does not make different algorithms agree. In particular, **invariant recurrent
-KDA is not chunked KDA**. For training-equivalent serving, keep BF16 Q/K/V, an FP32 pool and a
-[replay buffer](linear.md#replay-backed-kda-decode) across prefill and decode. GDN has no chunk
-replay buffer: for arbitrary call boundaries use the invariant recurrent scan throughout.
+KDA/GDN is not chunked KDA/GDN**. For training-equivalent serving, keep BF16 Q/K/V, an FP32
+pool and a [replay buffer](linear.md#replay-backed-chunk-decode) across prefill and decode.
 
 Reference implementations validate but ignore kernel options. External handlers define their
 own contracts. Mask and score functions do not select the surrounding PyTorch FlexAttention

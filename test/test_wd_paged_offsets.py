@@ -37,7 +37,7 @@ call = paged_chunk_kda if family == "kda" else paged_chunk_gdn
 options = {{"backend": "warpdrive"}}
 extra = {{}}
 if replay:
-    layout = ReplayState.slot_layout(H, 128)
+    layout = ReplayState.slot_layout(H, 128, scalar_gate=family == "gdn")
     extra["replay_state"] = ReplayState(
         *(torch.zeros(4, *shape, dtype=dtype, device="cuda") for shape, dtype in layout)
     )
@@ -53,8 +53,8 @@ with torch.no_grad():
 
 @pytest.mark.parametrize(
     ("family", "replay"),
-    [("gdn", False), ("kda", False), ("kda", True)],
-    ids=["gdn", "kda", "kda-replay"],
+    [("gdn", False), ("gdn", True), ("kda", False), ("kda", True)],
+    ids=["gdn", "gdn-replay", "kda", "kda-replay"],
 )
 @pytest.mark.parametrize(
     "offsets",

@@ -85,7 +85,7 @@ def test_reference_api_imports_without_optional_kernel_dependencies():
 
         from torch._dynamo.testing import CompileCounter
         from torch._subclasses.fake_tensor import FakeTensorMode
-        from attn_gym.linear import ReplayState
+        from attn_gym.linear import ReplayState, paged_chunk_gdn
 
         for tokens in (1, 2):
             with FakeTensorMode():
@@ -108,6 +108,24 @@ def test_reference_api_imports_without_optional_kernel_dependencies():
                     raise RuntimeError("paged KDA must trace as one graph")
                 if (output.shape, output.dtype, output.device) != (q.shape, q.dtype, q.device):
                     raise RuntimeError("paged KDA returned incorrect output metadata")
+
+                q_gdn = torch.empty(2, tokens, 1, 128, dtype=torch.bfloat16, device="cuda")
+                v_gdn = torch.empty(2, tokens, 2, 128, dtype=torch.bfloat16, device="cuda")
+                gate_gdn = torch.empty(2, tokens, 2, device="cuda")
+                replay_gdn = ReplayState(*(
+                    torch.empty((4, *shape), dtype=dtype, device="cuda")
+                    for shape, dtype in ReplayState.slot_layout(2, 128, key_heads=1, scalar_gate=True)
+                ))
+                counter_gdn = CompileCounter()
+                compiled_gdn = torch.compile(paged_chunk_gdn, backend=counter_gdn, fullgraph=True)
+                output_gdn = compiled_gdn(
+                    q_gdn, q_gdn, v_gdn, gate_gdn, beta, state, indices,
+                    replay_state=replay_gdn, kernel_options={"backend": "fused", "autotune": False},
+                )
+                if counter_gdn.frame_count != 1:
+                    raise RuntimeError("paged GDN must trace as one graph")
+                if (output_gdn.shape, output_gdn.dtype, output_gdn.device) != (v_gdn.shape, v_gdn.dtype, v_gdn.device):
+                    raise RuntimeError("paged GDN returned incorrect output metadata")
         """
     )
 

@@ -12,7 +12,9 @@ import torch
 
 from attn_gym._backends.arch import cuda_runs_sm100_kernels
 from attn_gym._cu_seqlens import validate_cu_seqlens, validate_packed_offsets
+from attn_gym.linear._delta_rule.constants import DEFAULT_CHUNK_SIZE as _CHUNK_SIZE
 from attn_gym.linear._delta_rule.paged_state import PagedState, validate_has_initial_state
+from attn_gym.linear.types import ReplayState
 from attn_gym.types import KernelOptionSpec, validate_kernel_options
 
 SUPPORTED_ACTIVATION_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
@@ -268,21 +270,78 @@ def validate_paged_state(
     )
 
 
-__all__ = [
-    "SUPPORTED_ACTIVATION_DTYPES",
-    "require_inference_only",
-    "resolve_chunk_backend",
-    "resolve_chunk_kernel_options",
-    "resolve_decode_out",
-    "resolve_scale",
-    "validate_decode_inputs",
-    "validate_delta_rule_inputs",
-    "validate_has_initial_state",
-    "validate_paged_state",
-]
+def replay_pack_capacity(tokens: int, sequences: int) -> int:
+    """Bound new tokens plus up to one unfinished chunk per sequence for int32 routing."""
+    capacity = tokens + (_CHUNK_SIZE - 1) * sequences
+    if capacity >= 2**31:
+        raise ValueError("replay pack token count must fit int32 packed offsets")
+    return capacity
+
+
+def validate_replay_state(
+    replay_state: ReplayState,
+    q: torch.Tensor,
+    v: torch.Tensor,
+    num_slots: int,
+    *,
+    scalar_gate: bool = False,
+) -> None:
+    """Check replay cache shapes, dtypes and disjoint slot strides without reading device data."""
+    layout = ReplayState.slot_layout(
+        v.shape[2],
+        q.shape[3],
+        value_dim=v.shape[3],
+        key_heads=q.shape[2],
+        scalar_gate=scalar_gate,
+    )
+    for name, tensor, (slot_shape, expected_dtype) in zip(
+        ReplayState._fields[:-1], replay_state[:-1], layout[:-1], strict=True
+    ):
+        expected_shape = (num_slots, *slot_shape)
+        if tensor.shape != expected_shape:
+            raise ValueError(f"replay_state {name} tensor must have shape {expected_shape}, got {tuple(tensor.shape)}")
+        if tensor.dtype != expected_dtype or tensor.device != q.device:
+            raise TypeError(f"replay_state {name} tensor must use {expected_dtype} on the input device")
+        expected_stride = 1
+        dense_inner = True
+        for size, stride in reversed(tuple(zip(tensor.shape[2:], tensor.stride()[2:]))):
+            dense_inner &= size == 1 or stride == expected_stride
+            expected_stride *= size
+        if not dense_inner or tensor.stride(1) != expected_stride:
+            raise ValueError(f"replay_state {name} tensor must have dense per-token rows")
+        if num_slots > 1 and tensor.stride(0) < _CHUNK_SIZE * expected_stride:
+            raise ValueError(f"replay_state {name} tensor slots must not overlap")
+    count_shape, count_dtype = layout[-1]
+    if replay_state.count.shape not in ((num_slots,), (num_slots, *count_shape)):
+        raise ValueError(
+            f"replay_state count tensor must have shape ({num_slots},) or "
+            f"({num_slots}, 1), got {tuple(replay_state.count.shape)}"
+        )
+    if replay_state.count.dtype != count_dtype or replay_state.count.device != q.device:
+        raise TypeError("replay_state count tensor must be int32 on the input device")
+    if num_slots > 1 and replay_state.count.stride(0) == 0:
+        raise ValueError("replay_state count tensor slots must not overlap")
+    # Invariant: callers initialize counts to zero, and replay kernels keep them in [0, 63].
 
 
 def validate_chunk_grid_y(chunks: int, op: str) -> None:
     """Reject a static launch with more chunks than CUDA's grid Y holds, before any mutation."""
     if chunks > 65535:
         raise ValueError(f"fused {op} exceeds CUDA's grid-y limit of 65,535 chunks: {chunks}")
+
+
+__all__ = [
+    "SUPPORTED_ACTIVATION_DTYPES",
+    "replay_pack_capacity",
+    "require_inference_only",
+    "resolve_chunk_backend",
+    "resolve_chunk_kernel_options",
+    "resolve_decode_out",
+    "resolve_scale",
+    "validate_chunk_grid_y",
+    "validate_decode_inputs",
+    "validate_delta_rule_inputs",
+    "validate_has_initial_state",
+    "validate_paged_state",
+    "validate_replay_state",
+]
