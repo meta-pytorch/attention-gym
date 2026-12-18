@@ -1,5 +1,6 @@
 """Ragged TMA clips each box at its segment's end, through the shared descriptor or a slot."""
 
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -383,7 +384,7 @@ def test_ragged_checked_build_traps_undersized_slots(requires_blackwell):
 
     code = (
         "import torch\n"
-        "from test.warpdrive.test_ragged_tma import COLS, EDGE, RaggedMulticastLoad, compile_ragged_mcast\n"
+        "from test_ragged_tma import COLS, EDGE, RaggedMulticastLoad, compile_ragged_mcast\n"
         "from attn_gym.warpdrive.primitives.ragged_tma import new_tma_slots, tma_slot_rows\n"
         "offsets = torch.tensor([0, 5], dtype=torch.int32, device='cuda')\n"
         "src = torch.randn(16, COLS, device='cuda', dtype=torch.bfloat16)\n"
@@ -392,7 +393,9 @@ def test_ragged_checked_build_traps_undersized_slots(requires_blackwell):
         "compile_ragged_mcast(RaggedMulticastLoad(1, checked=True))(src, boxes, offsets, guarded[:1])\n"
         "torch.cuda.synchronize()\n"
     )
-    proc = subprocess.run([sys.executable, "-c", code], check=False, capture_output=True, text=True)
+    proc = subprocess.run(
+        [sys.executable, "-c", code], cwd=Path(__file__).parent, check=False, capture_output=True, text=True
+    )
     assert proc.returncode != 0, "expected device-side bounds assertion on undersized slots buffer"
     assert "assert" in (proc.stderr + proc.stdout).lower()
 
@@ -432,7 +435,7 @@ def test_ragged_checked_build_traps_oob_key_inside_multi_tensor_slots(requires_b
         "from attn_gym.warpdrive.primitives.ragged_tma import (\n"
         "    make_fake_tma_slots, new_tma_slots, tma_slot_rows\n"
         ")\n"
-        "from test.warpdrive.test_ragged_tma import COLS, EDGE, _OobKeyKernel\n"
+        "from test_ragged_tma import COLS, EDGE, _OobKeyKernel\n"
         "src = torch.randn(16, COLS, device='cuda', dtype=torch.bfloat16)\n"
         "slots = new_tma_slots(tma_slot_rows(2, EDGE, 1), src.device).fill_(-1)\n"
         "fake = make_fake_compact_tensor(cutlass.BFloat16, (cute.sym_int(), COLS), assumed_align=16)\n"
@@ -443,6 +446,8 @@ def test_ragged_checked_build_traps_oob_key_inside_multi_tensor_slots(requires_b
         "fn(src, slots, 1)\n"
         "torch.cuda.synchronize()\n"
     )
-    proc = subprocess.run([sys.executable, "-c", code], check=False, capture_output=True, text=True)
+    proc = subprocess.run(
+        [sys.executable, "-c", code], cwd=Path(__file__).parent, check=False, capture_output=True, text=True
+    )
     assert proc.returncode != 0 and "legal key passed" in proc.stdout, (proc.stdout, proc.stderr)
     assert "ragged TMA slot key" in (proc.stderr + proc.stdout), (proc.stdout, proc.stderr)

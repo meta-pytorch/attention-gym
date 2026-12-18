@@ -109,12 +109,12 @@ def test_globaltimer_trace_saturates_excess_events_and_records_safely(requires_b
     """GlobaltimerRanges saturates its event counter at capacity and records valid events."""
     cutlass = pytest.importorskip("cutlass")
     from cutlass import cute
+    from kernel_ptx import dumped_ptx
 
     from attn_gym.warpdrive import Local, WarpSpecialized, role
     from attn_gym.warpdrive.cache import compile_tvm_ffi, make_fake_compact_tensor
     from attn_gym.warpdrive.profiler import profile_session
     from attn_gym.warpdrive.ptx_check import capture_ptx
-    from test.warpdrive.kernel_ptx import dumped_ptx
 
     class _OverfillTraceKernel(WarpSpecialized):
         def __init__(self):
