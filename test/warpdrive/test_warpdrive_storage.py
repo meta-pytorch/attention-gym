@@ -92,6 +92,8 @@ class StorageToy(WarpSpecialized):
             x_layout = cute.make_layout((32, stages), stride=(-1, 32))
         if cutlass.const_expr(self.mode == "negative_stage"):
             y_layout = cute.make_layout((32, stages), stride=(1, -32))
+        if cutlass.const_expr(self.mode == "misaligned_swizzle"):
+            x_layout = cute.make_composed_layout(cute.make_swizzle(1, 0, 2), 0, x_layout)
         self.kernel.set_name_prefix("warpdrive_storage_toy")
         self.kernel(out, outf, n, x_layout, y_layout).launch(
             grid=(1, 1, 1), block=(self.num_threads, 1, 1), stream=stream
@@ -136,6 +138,7 @@ def test_buffer_views_project_each_handles_stage(requires_blackwell):
         ("overlap_too_big", r"SMEM buffer Y \(768 B\) overlaps X, which has only 384 B"),
         ("negative_tile", r"SMEM buffer X: layout reaches 31 elements before"),
         ("negative_stage", r"SMEM buffer Y: layout reaches 64 elements before"),
+        ("misaligned_swizzle", r"SMEM buffer X: swizzle .* can misalign 4-byte elements"),
     ],
 )
 def test_storage_trace_time_errors(mode, message):
@@ -197,6 +200,15 @@ def test_storage_declaration_errors():
         plan.buffer("B", cutlass.BFloat16, overlaps=SmemPlan().buffer("A", cutlass.BFloat16))
     with pytest.raises(ValueError, match="SmemBuffer or a non-empty"):
         Ring(2, buffer={"A": "not a buffer"})
+
+
+def test_alias_needs_natural_element_alignment():
+    plan = SmemPlan()
+    root = plan.buffer("bytes", cutlass.Uint8, align=1)
+    with pytest.raises(ValueError, match="needs 4-byte alignment"):
+        plan.buffer("words", cutlass.Float32, align=1, overlaps=root)
+    words = plan.buffer("words", cutlass.Int32, align=1)
+    plan.buffer("floats", cutlass.Float32, align=1, overlaps=words)
 
 
 def test_channel_buffer_must_belong_to_the_kernels_plan():

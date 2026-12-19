@@ -81,10 +81,15 @@ class SmemPlan:
                 raise TypeError(f"SMEM buffer {name}: overlaps must be a SmemBuffer, got {type(overlaps).__name__}")
             if self.buffers.get(overlaps.name) is not overlaps:
                 raise ProtocolError(f"SMEM buffer {name} overlaps {overlaps.name!r}, which is not in this plan")
-            if overlaps.root.align % align:
+            # SmemAllocator raises owned allocations to natural alignment. Recasting
+            # a pointer for an alias does not, even if its element type is wider.
+            root = overlaps.root
+            available = max(root.align, root.dtype.width // 8)
+            required = max(align, dtype.width // 8)
+            if root.align % align or available % required:
                 raise ValueError(
-                    f"SMEM buffer {name} needs {align}-byte alignment, but it overlaps "
-                    f"{overlaps.root.name} ({overlaps.root.align}-byte aligned)"
+                    f"SMEM buffer {name} needs {required}-byte alignment, but it overlaps "
+                    f"{root.name} (declared align={root.align})"
                 )
         buf = SmemBuffer(name, dtype, align, stage_axis, overlaps)
         self.buffers[name] = buf
@@ -178,18 +183,23 @@ def allocate(smem, buf: SmemBuffer, layout, resolved: dict) -> ResolvedBuffer:
 
     swizzle = inner if is_composed else None
     block = _swizzle_block_bytes(swizzle)
-    if swizzle is not None and block is None:
+    if block is None:
         raise ProtocolError(
             f"SMEM buffer {buf.name}: cannot bound physical footprint of composed inner layout {swizzle!r}"
         )
-    phys_bytes = ((nbytes + block - 1) // block) * block if (nbytes is not None and nbytes > 0 and block) else nbytes
+    if block > 1 and swizzle.num_shift > 0:
+        # A right shift can XOR a varying address bit into the byte lane of
+        # an element. E.g. S<1,0,2> sends a 4-byte store at byte 4 to byte 5.
+        if (1 << swizzle.num_base) < width // 8 < (block << swizzle.num_shift):
+            raise ProtocolError(f"SMEM buffer {buf.name}: swizzle {swizzle} can misalign {width // 8}-byte elements")
+    phys_bytes = ((nbytes + block - 1) // block) * block if nbytes is not None else None
 
     if buf.overlaps is None:
-        if block and block > 1 and buf.align % block != 0:
+        if buf.align % block != 0:
             raise ProtocolError(
                 f"SMEM buffer {buf.name}: swizzle {swizzle} requires {block}-byte alignment, got align={buf.align}"
             )
-        if block and block > 1 and phys_bytes is not None and nbytes is not None and phys_bytes > nbytes:
+        if phys_bytes is not None and nbytes is not None and phys_bytes > nbytes:
             raise ProtocolError(
                 f"SMEM buffer {buf.name}: swizzle {swizzle} spans {phys_bytes} B, exceeding layout size {nbytes} B"
             )
@@ -206,15 +216,14 @@ def allocate(smem, buf: SmemBuffer, layout, resolved: dict) -> ResolvedBuffer:
             base_ptr = base_u8
     else:
         root = resolved[buf.root.name]
-        if block and block > 1 and buf.root.align % block != 0:
+        if buf.root.align % block != 0:
             raise ProtocolError(
                 f"SMEM buffer {buf.name}: swizzle {swizzle} requires {block}-byte root alignment, "
                 f"but {buf.root.name} has align={buf.root.align}"
             )
-        check_bytes = phys_bytes if phys_bytes is not None else nbytes
-        if check_bytes is not None and root.nbytes is not None and check_bytes > root.nbytes:
+        if phys_bytes is not None and root.nbytes is not None and phys_bytes > root.nbytes:
             raise ProtocolError(
-                f"SMEM buffer {buf.name} ({check_bytes} B) overlaps {buf.root.name}, which has only {root.nbytes} B"
+                f"SMEM buffer {buf.name} ({phys_bytes} B) overlaps {buf.root.name}, which has only {root.nbytes} B"
             )
         base_ptr = root.base_ptr
         if offset == 0:
@@ -243,24 +252,11 @@ def allocate(smem, buf: SmemBuffer, layout, resolved: dict) -> ResolvedBuffer:
             stride_bits % 8 == 0
             and nbits % 8 == 0
             and 0 < stage_bytes <= stage_stride
-            and _preserves_stages(swizzle, buf.root.align, stage_stride, stage_bytes)
+            and stage_stride % block == 0
+            and stage_bytes % block == 0
         ):
             out.stage_stride, out.stage_bytes = stage_stride, stage_bytes
     return out
-
-
-def _preserves_stages(swizzle, align: int, stride: int, size: int) -> bool:
-    """Whether pointer swizzling keeps a stage inside its outer layout's byte interval."""
-    if swizzle is None:
-        return True
-    if not isinstance(swizzle, cute.Swizzle):
-        return False
-    if not swizzle.num_bits:
-        return True
-    # Sw<B,M,S> XORs B address bits starting at M (M-S for a negative shift). It cannot
-    # move a byte across a block boundary above those bits. Check both ends of every stage.
-    block = 1 << (swizzle.num_base + max(0, -swizzle.num_shift) + swizzle.num_bits)
-    return all(n % block == 0 for n in (align, stride, size))
 
 
 def _stage_stride(shape, stride) -> int | None:
