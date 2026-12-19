@@ -25,6 +25,7 @@ from attn_gym.warpdrive import (
     Instance,
     OneShot,
     Producer,
+    ProtocolError,
     Ring,
     RoundRobin,
     Sharing,
@@ -266,6 +267,22 @@ def _prod(self, ctx, *, ch: Producer):
 @cute.jit
 def _cons(self, ctx, *, ch: Consumer):
     return ch
+
+
+def test_second_kernel_cannot_rebind_a_collected_channel():
+    @role(warps=range(1, 5))
+    @cute.jit
+    def wide(self, ch: Consumer):
+        return ch
+
+    ring = Ring(1)
+    first = probe_kernel({"ch": lambda: ring}, {"prod": _prod, "cons": _cons})
+    second = probe_kernel({"ch": lambda: ring}, {"prod": _prod, "cons": wide})
+    first.describe()
+    with pytest.raises(ProtocolError, match="belongs to another kernel"):
+        second.describe()
+    # The first kernel still has one consumer warp, not four.
+    assert first._barrier_plan()[0] == [("ch", 0, {0: [32, 32]})]
 
 
 def test_external_side_binds_no_role():

@@ -1,4 +1,6 @@
+import copy
 import math
+import pickle
 import re
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -264,6 +266,42 @@ def test_slots_buffer_round_trip(requires_blackwell):
         fn(out, n)
         expected = sum((2 * i + j) * 32 for i in range(n) for j in range(2)) + 2 * n * lane
         torch.testing.assert_close(out, expected.to(torch.int32))
+
+
+def test_copied_turnstiles_bind_independent_participants():
+    template = Turnstile()
+
+    class Copied(TurnToy):
+        def __init__(self, width):
+            self.ts = copy.copy(template)
+            self.roles = {"worker": RoleConfig([range(width), range(width, 2 * width)])}
+
+    first = Copied(1)
+    second = Copied(2)
+    first.describe()
+    second.describe()
+    assert first._barrier_plan()[0] == [("ts", 0, {0: [32, 32]})]
+    assert second._barrier_plan()[0] == [("ts", 0, {0: [64, 64]})]
+
+
+class GivenTurnToy(TurnToy):
+    def __init__(self, ts):
+        self.ts = ts
+        self.missing = False
+
+
+def test_declaration_argument_survives_replay():
+    """A declaration passed to the constructor is claimed by the kernel built from it; the
+    stored call that ``with_settings`` and pickling replay must stay unclaimed."""
+    ts = Turnstile()
+    kernel = GivenTurnToy(ts)
+    kernel.describe()
+    with pytest.raises(ProtocolError, match="belongs to another kernel"):
+        GivenTurnToy(ts).describe()
+    for _ in range(2):
+        copy.copy(kernel).describe()
+        kernel.with_settings().describe()
+        pickle.loads(pickle.dumps(kernel)).describe()
 
 
 def test_turnstile_alternates_seats(requires_blackwell):

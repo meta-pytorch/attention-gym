@@ -26,6 +26,10 @@ producer acquires EMPTY stage
 The stage count is capacity, not a consumer count. FULL/EMPTY barriers hold protocol state,
 not data. Omit `buffer=` when the channel only synchronizes roles.
 
+Create fresh channels and turnstiles in each kernel's `__init__` and fresh scheduler channels
+in `fetch_channels`. Collection binds each declaration to the roles that determine its barrier
+counts. Another kernel cannot reuse it, even by copying it after collection.
+
 Roles receive [producer and consumer ends](roles.md#arguments) by parameter name.
 Use a handle to hold one stage while working on it:
 
