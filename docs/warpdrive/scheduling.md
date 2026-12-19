@@ -164,7 +164,8 @@ The axis is the launch-grid dimension that carries the walked coordinate: `"x"`,
 index is the axis coordinate and `total` is its extent, so a [limit](#a-device-read-limit)
 bounds that coordinate. This schedule needs plain `Raster()`. On a cluster of `cs` CTAs,
 `axis="x"` launches `cs` CTAs per worker along x and every CTA of a cluster walks the same
-coordinates; `"y"` and `"z"` need a single-CTA cluster.
+coordinates; `"y"` and `"z"` need a single-CTA cluster and cap workers at the CUDA grid
+limit of 65535, even with a larger `max_ctas`.
 
 `TilePersistent(axis, units=n)` fixes the grid's axis extent and stride at compile time.
 CTAs past the work extent run nothing; `max_ctas` is ignored. Bucket `n` to bound the number
@@ -287,7 +288,8 @@ Use `launch_config(bound)` or `bound.grid()` for this check. Failure gives a zer
 which CUDA rejects instead of running wrapped work. A hand-built grid is your responsibility.
 The failed launch leaves no sticky CUDA error, but invalidates active CUDA-graph capture.
 
-Raster runtime extents become Int32 before binding; passing wider values cannot enlarge the
+Raster rejects static extents above `2**31 - 1` unless the space is statically empty.
+Runtime extents become Int32 before binding; passing wider values cannot enlarge the
 supported space. Custom mapping arithmetic and other launch resources must
 independently fit Int32 and CUDA limits.
 
@@ -423,8 +425,9 @@ from attn_gym.warpdrive import LastEntry
 bound = self.work.bind((chunk_capacity, 1, 1), None, max_ctas, limit=LastEntry(chunk_offsets))
 ```
 
-Indices at or past the limit are terminal: no role decodes them, `single_item()` reports them
-invalid, and a limit of 0 runs nothing. Each role reads the limit itself, so `read()` must give
+Indices at or past the limit are terminal: `single_item()` reports them invalid, and a limit
+of 0 runs nothing. A `decodes_any_index` mapping may still compute unused words for terminal
+indices. Each role reads the limit itself, so `read()` must give
 every role and CTA the same value: it may read only memory written before the launch (or
 before `ready` returns) and not written during it. `LastEntry(table, scale)` reads
 `scale * table[size - 1]`; a custom `Limit` implements `read()` and the DSL-value protocol

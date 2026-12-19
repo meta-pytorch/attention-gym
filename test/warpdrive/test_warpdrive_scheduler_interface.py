@@ -1347,6 +1347,17 @@ def test_tile_persistent_rejections():
             stream.assignment((4, 4, 2), 4)
 
 
+@pytest.mark.parametrize("axis,space", [("y", (1, 65536, 1)), ("z", (1, 1, 65536))])
+def test_tile_persistent_caps_workers_at_the_grid_limit(axis, space):
+    stream = WorkStream(schedule=TilePersistent(axis))
+    grid = stream.bind(space, max_ctas=65536).grid()
+    assert grid["xyz".index(axis)] == 65535
+    assert int(stream.schedule.launch_units(Int32(65536), Int32(65536))) == 65535
+    rows = stream.assignment(space, max_ctas=65536)
+    assert len(rows) == 65535
+    assert [i for i, _ in rows[0]] == [0, 65535]
+
+
 def test_tile_persistent_launch_bounds_the_axis_not_the_space():
     """The Int32 launch check bounds the axis coordinate: a space of 3e9 items whose
     coordinates all fit launches."""
