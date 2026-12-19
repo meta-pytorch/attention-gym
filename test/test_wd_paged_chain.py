@@ -15,10 +15,12 @@ from attn_gym.linear import StateCheckpoints, chunk_gdn, chunk_kda, paged_chunk_
 from attn_gym.linear._delta_rule.triton import paged_state as triton_paged_state
 from attn_gym.linear._delta_rule.warpdrive import gdn_prefill, kda_prefill
 from attn_gym.linear._delta_rule.warpdrive.bundles import gdn_chain_forward, kda_chain_forward
+from attn_gym.linear._delta_rule.warpdrive.common import BATCH
 from attn_gym.linear._delta_rule.warpdrive.drivers import gdn, kda
 from attn_gym.linear._delta_rule.warpdrive.drivers.plan import PieceTable
+from attn_gym.linear.kda.naive import l2norm_fwd_ref
 from attn_gym.testing import assert_bitwise, cumulative_sequence_offsets, make_gdn_test_inputs, strided_state_pool
-from attn_gym.testing.kda import make_kda_test_inputs
+from attn_gym.testing.kda import assert_low_precision_accuracy, kda_reference, make_kda_test_inputs
 
 pytestmark = pytest.mark.skipif(not cuda_runs_sm100_kernels(), reason="warpdrive requires an SM100-family GPU")
 WARPDRIVE = {"backend": "warpdrive"}
@@ -126,6 +128,89 @@ def test_paged_chain_matches_unpaged_bitwise(family, dtype) -> None:
         assert_bitwise(storage[2], initial[2], "empty resumed slot and padding")
     assert_bitwise(output, reference, "output")
     assert_bitwise(storage, expected, "state pool and padding")
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("num_sm", [19, 17])
+def test_split_summary_walk_on_replay(num_sm, monkeypatch) -> None:
+    # The H32 geometry on 152 SMs (two turns) or 136 (three turns) at one eighth scale. Slow
+    # decay keeps the seed and both parts of every summary visible in later pieces.
+    heads, tokens = 4, 509
+    plan = kda.ForwardPlan(kda.PieceTable(4), 1, num_sm)
+    turns = kda.summary_turns(1, 4, heads, num_sm)
+    assert turns == {19: 2, 17: 3}[num_sm]
+    monkeypatch.setattr(kda.ForwardPlan, "build", lambda *_: plan)
+    allocate = kda.chain_buffers
+    chain = {}
+
+    def buffers(*args, **kwargs):
+        nonlocal chain
+        chain = allocate(*args, **kwargs)
+        return chain
+
+    monkeypatch.setattr(kda, "chain_buffers", buffers)
+    inputs = make_kda_test_inputs(tokens, heads=heads, gate_scale=0.001, seed=7)
+    cu = cumulative_sequence_offsets((tokens,))
+    routes = cu.new_tensor([1])
+    initial = 0.05 * torch.randn(2, heads, 128, 128, device="cuda", generator=torch.Generator("cuda").manual_seed(3))
+    pool = initial.clone()
+
+    # Without fused normalization, this same geometry must keep chunk_kda's composition order.
+    expected = initial.clone()
+    plain, _ = _unpaged_reference(FAMILIES["kda"], inputs, cu, expected, routes, None)
+    output = paged_chunk_kda(*inputs, pool, routes, cu_seqlens=cu, kernel_options=WARPDRIVE)
+    assert_bitwise(output, plain, "unfused output")
+    assert_bitwise(pool, expected, "unfused pool")
+    pool.copy_(initial)
+    resumed = routes > 0
+
+    def paged():
+        return paged_chunk_kda(
+            *inputs, pool, routes, cu_seqlens=cu, has_initial_state=resumed, qk_l2norm=True, kernel_options=WARPDRIVE
+        )
+
+    def reference(length: int, dtype: torch.dtype, seed: torch.Tensor | None):
+        q, k, v, g, beta = (x[:, :length].to(dtype) for x in inputs)
+        state = None if seed is None else seed[1:].to(dtype)
+        return kda_reference(l2norm_fwd_ref(q), l2norm_fwd_ref(k), v, g, beta, state)
+
+    eager = paged()
+    final = pool.clone()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        output = paged()
+    for length, slots, summaries, seed in (
+        (0, [0], 0, initial),
+        (47, [0, 1, 2], 3, initial),
+        # Pieces of three chunks split only into thirds.
+        (143, [0, 2, 4] if turns == 2 else [0, 1, 2], 5 if turns == 2 else 3, None),
+        (tokens, [0, 2, 4, 6], 7, initial),
+        (1, [0], 0, -initial),  # No summary rows, but slot zero still needs the new seed.
+    ):
+        pool.copy_(initial if seed is None else seed)
+        resumed.fill_(seed is not None)
+        cu[1] = length
+        graph.replay()
+        assert chain["summary_count"].item() == summaries * heads
+        main = chain["work_items"][: chain["main_count"].item()]
+        assert main[::heads, BATCH].tolist() == slots
+        if length == 0:
+            assert_bitwise(pool, initial, "empty sequence")
+            continue
+        if length == tokens:
+            assert_bitwise(output, eager, "output")
+            assert_bitwise(pool, final, "pool")
+        out64, state64 = reference(length, torch.float64, seed)
+        out32, state32 = reference(length, torch.float32, seed)
+        assert_low_precision_accuracy(output[:, :length], out64, out32, "output")
+        assert_low_precision_accuracy(pool[1:], state64, state32, "state")
+
+    pool.copy_(initial)
+    routes.zero_()
+    cu[1] = tokens
+    graph.replay()
+    assert_bitwise(output, torch.zeros_like(output), "null output")
+    assert_bitwise(pool, initial, "null pool")
 
 
 # Sequence 1 duplicates sequence 0 up to its own length, so its final state is the scan sequence 0

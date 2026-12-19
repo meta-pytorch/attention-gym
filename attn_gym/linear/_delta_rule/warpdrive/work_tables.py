@@ -1375,6 +1375,21 @@ def piece_item_bounds(b_t: cutlass.Constexpr[int], n_heads_out, mCuPieces, mRowB
 
 
 @cute.jit
+def write_whole_item(items, dst, slot, head, start, end, chunks, final_dst, dstate_dst):
+    """An independent sequence or piece, with no warmup on either side."""
+    items[dst, BATCH] = slot
+    items[dst, HEAD] = head
+    items[dst, WRITE_START] = Int32(0)
+    items[dst, WRITE_END] = chunks
+    items[dst, COMPUTE_START] = Int32(0)
+    items[dst, COMPUTE_END] = chunks
+    items[dst, BATCH_START] = start
+    items[dst, BATCH_END] = end
+    items[dst, FINAL_DST] = final_dst
+    items[dst, DSTATE_DST] = dstate_dst
+
+
+@cute.jit
 def write_item(
     source: cutlass.Constexpr[str],
     b_t: cutlass.Constexpr[int],
@@ -1391,33 +1406,11 @@ def write_item(
     synthesized uncut item ``(0, nc, 0, nc)`` (``"uncut"``) or the whole-piece item of the
     piece table (``"chain"``, ``mCuSeqlens`` being ``cu_pieces``)."""
     if cutlass.const_expr(source == "chain"):
-        slot, head_idx, row_start, row_end, num_chunks, final_dst, dstate_dst = piece_item_bounds(
-            b_t, n_heads_out, mCuSeqlens, mRowBase, mSlotRows, src
-        )
-        mWorkItems[dst, BATCH] = slot
-        mWorkItems[dst, HEAD] = head_idx
-        mWorkItems[dst, WRITE_START] = Int32(0)
-        mWorkItems[dst, WRITE_END] = num_chunks
-        mWorkItems[dst, COMPUTE_START] = Int32(0)
-        mWorkItems[dst, COMPUTE_END] = num_chunks
-        mWorkItems[dst, BATCH_START] = row_start
-        mWorkItems[dst, BATCH_END] = row_end
-        mWorkItems[dst, FINAL_DST] = final_dst
-        mWorkItems[dst, DSTATE_DST] = dstate_dst
+        bounds = piece_item_bounds(b_t, n_heads_out, mCuSeqlens, mRowBase, mSlotRows, src)
+        write_whole_item(mWorkItems, dst, *bounds)
     elif cutlass.const_expr(source == "uncut"):
-        batch_idx, head_idx, batch_start, batch_end, batch_num_chunks = gen_item_bounds(
-            b_t, n_heads_out, mCuSeqlens, src
-        )
-        mWorkItems[dst, BATCH] = batch_idx
-        mWorkItems[dst, HEAD] = head_idx
-        mWorkItems[dst, WRITE_START] = Int32(0)
-        mWorkItems[dst, WRITE_END] = batch_num_chunks
-        mWorkItems[dst, COMPUTE_START] = Int32(0)
-        mWorkItems[dst, COMPUTE_END] = batch_num_chunks
-        mWorkItems[dst, BATCH_START] = batch_start
-        mWorkItems[dst, BATCH_END] = batch_end
-        mWorkItems[dst, FINAL_DST] = batch_idx
-        mWorkItems[dst, DSTATE_DST] = batch_idx
+        batch, head, start, end, chunks = gen_item_bounds(b_t, n_heads_out, mCuSeqlens, src)
+        write_whole_item(mWorkItems, dst, batch, head, start, end, chunks, batch, batch)
     else:
         for f in cutlass.range_constexpr(WORK_ITEM_FIELDS):
             mWorkItems[dst, Int32(f)] = mStaging[src, Int32(f)]
@@ -1493,6 +1486,15 @@ def compact_sequences(
 
 
 @cute.jit
+def reset_scheduler(scheduler, tidx):
+    if tidx == 0:
+        i = Int32(0)
+        while i < scheduler.shape[0]:
+            scheduler[i] = Int32(0)
+            i += 1
+
+
+@cute.jit
 def order_body(
     source: cutlass.Constexpr[str],
     b_t: cutlass.Constexpr[int],
@@ -1522,13 +1524,8 @@ def order_body(
     CTA) and past ``ORDER_CAPACITY`` the rows copy through unsorted. ``sKey`` / ``sIdx`` hold
     ``ORDER_CAPACITY`` Int32 and ``sSpread`` two. One CTA of ``ORDER_THREADS`` threads, all of
     which must call it (CTA barriers inside)."""
-    # ---- zero the scheduler counters ---------------------------------------------------------
     if cutlass.const_expr(mScheduler is not None):
-        if tidx == 0:
-            si = Int32(0)
-            while si < mScheduler.shape[0]:
-                mScheduler[si] = Int32(0)
-                si = si + Int32(1)
+        reset_scheduler(mScheduler, tidx)
 
     # The uncut table emits no item for a sequence without tokens (unless its fresh paged slot
     # needs clearing), so padded cu_seqlens cost neither sort slots nor main-kernel tiles.
