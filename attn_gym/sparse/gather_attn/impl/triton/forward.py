@@ -13,7 +13,7 @@ from attn_gym._backends.triton.utils import (
     ptr_offset,
 )
 
-from ..routing import require_grouped_schedule, uses_grouped_schedule
+from ..routing import uses_grouped_schedule
 from .primitives import (
     DENSE_TILE_ROWS,
     TileConfig,
@@ -111,8 +111,10 @@ def _gather_attn_fwd(
             cu_seqlens_ptr, cu_seqlens_k_ptr, offsets_m, num_documents, S, USE_INT64_OFFSETS
         )
 
-    sink = tl.load(attention_sink_ptr + head).to(tl.float32)
-    running_max = tl.full((BLOCK_M,), sink, tl.float32)
+    if attention_sink_ptr is not None:
+        running_max = tl.full((BLOCK_M,), tl.load(attention_sink_ptr + head).to(tl.float32), tl.float32)
+    else:
+        running_max = tl.full((BLOCK_M,), -float("inf"), tl.float32)
     running_sum = tl.full((BLOCK_M,), 1.0, tl.float32)
     # FP64 values promote the weighted sum, and a runtime loop cannot change its type.
     accumulator = tl.zeros((BLOCK_M, BLOCK_D), tl.float64 if query.dtype == tl.float64 else tl.float32)
@@ -362,8 +364,10 @@ def _gather_attn_fwd_shared(
             mask=head_mask[:, None],
             other=0.0,
         )
-    sink = tl.load(attention_sink_ptr + offsets_h, mask=head_mask, other=0.0).to(tl.float32)
-    running_max = sink
+    if attention_sink_ptr is not None:
+        running_max = tl.load(attention_sink_ptr + offsets_h, mask=head_mask, other=0.0).to(tl.float32)
+    else:
+        running_max = tl.full((BLOCK_H,), -float("inf"), tl.float32)
     running_sum = tl.full((BLOCK_H,), 1.0, tl.float32)
     accumulator = tl.zeros((BLOCK_H, BLOCK_D), tl.float32)
 
@@ -608,8 +612,10 @@ def _gather_attn_fwd_dense(
 
     # Base-2 online softmax: the running max and logits carry a factor of log2(e).
     LOG2E: tl.constexpr = 1.4426950408889634
-    sink = tl.load(attention_sink_ptr + heads, mask=row_mask, other=0.0).to(tl.float32)
-    running_max = sink * LOG2E
+    if attention_sink_ptr is not None:
+        running_max = tl.load(attention_sink_ptr + heads, mask=row_mask, other=0.0).to(tl.float32) * LOG2E
+    else:
+        running_max = tl.full((BLOCK_M,), -float("inf"), tl.float32)
     running_sum = tl.full((BLOCK_M,), 1.0, tl.float32)
     accumulator = tl.zeros((BLOCK_M, BLOCK_D), tl.float32)
     mask_rows = masks_ptr + (batch.to(tl.int64) * S + positions) * MASK_WORDS
@@ -721,8 +727,10 @@ def _gather_attn_fwd_tma(
             cu_seqlens_ptr, cu_seqlens_k_ptr, offsets_m, num_documents, S, USE_INT64_OFFSETS
         )
 
-    sink = tl.load(attention_sink_ptr + head).to(tl.float32)
-    running_max = tl.full((BLOCK_M,), sink, tl.float32)
+    if attention_sink_ptr is not None:
+        running_max = tl.full((BLOCK_M,), tl.load(attention_sink_ptr + head).to(tl.float32), tl.float32)
+    else:
+        running_max = tl.full((BLOCK_M,), -float("inf"), tl.float32)
     running_sum = tl.full((BLOCK_M,), 1.0, tl.float32)
     # FP64 values promote the weighted sum, and a runtime loop cannot change its type.
     accumulator = tl.zeros((BLOCK_M, BLOCK_D), tl.float64 if query.dtype == tl.float64 else tl.float32)
@@ -892,7 +900,6 @@ def forward_schedule(
     sparse_kv: torch.Tensor,
     local_kv: torch.Tensor | None,
     sparse_v: torch.Tensor | None,
-    local_v: torch.Tensor | None,
     *,
     kv_heads: int,
     sliding_window_size: int,
@@ -902,17 +909,12 @@ def forward_schedule(
 ) -> str:
     """Name the forward kernel for these inputs: grouped, shared, tma, or generic.
 
-    Separate values and 1 < kv_heads < heads run only on the grouped schedule; inputs it
-    cannot run raise rather than fall back to a schedule that would ignore them. Every other
-    input keeps the shared/TMA/generic choice it had before grouped support existed.
+    Separate values and 1 < kv_heads < heads run only on the grouped schedule; the operator's
+    ``check_fused_inputs`` rejects inputs it cannot run rather than fall back to a schedule that
+    would ignore them. Every other input keeps the shared/TMA/generic choice it had before
+    grouped support existed.
     """
     if uses_grouped_schedule(query.shape[1], kv_heads, sparse_v is not None):
-        kv_tensors = [sparse_kv, local_kv, sparse_v, local_v]
-        require_grouped_schedule(
-            query,
-            [tensor for tensor in kv_tensors if tensor is not None],
-            sliding_window_size=sliding_window_size,
-        )
         return "grouped"
     if can_use_shared_kv_schedule(query, sparse_kv, local_kv, sliding_window_size, query_rope, sparse_rope, local_rope):
         return "shared"
@@ -926,7 +928,7 @@ def _launch_grouped_forward(
     sparse_kv: torch.Tensor,
     local_kv: torch.Tensor | None,
     kv_indices: torch.Tensor,
-    attention_sink: torch.Tensor,
+    attention_sink: torch.Tensor | None,
     cu_seqlens: torch.Tensor | None,
     cu_seqlens_k: torch.Tensor | None,
     sliding_window_size: int,
@@ -1056,7 +1058,7 @@ def _launch_forward(
     sparse_kv: torch.Tensor,
     local_kv: torch.Tensor | None,
     kv_indices: torch.Tensor,
-    attention_sink: torch.Tensor,
+    attention_sink: torch.Tensor | None,
     cu_seqlens: torch.Tensor | None,
     cu_seqlens_k: torch.Tensor | None,
     sliding_window_size: int,
@@ -1070,7 +1072,7 @@ def _launch_forward(
     local_rope: torch.Tensor | None = None,
     autotune: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Launch forward with query, indices, and sink made contiguous by the opaque op.
+    """Launch forward with query, indices, and sink (None without one) made contiguous by the opaque op.
 
     ``kv_heads`` is the KV head count before the op broadcasts a single shared head. Without
     separate values the keys are also the values, so the output is as wide as ``query``.
@@ -1085,7 +1087,6 @@ def _launch_forward(
         sparse_kv,
         local_kv,
         sparse_v,
-        local_v,
         kv_heads=kv_heads,
         sliding_window_size=sliding_window_size,
         query_rope=query_rope,

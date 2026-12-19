@@ -651,6 +651,7 @@ def test_fa4_zero_capacity_pool_training(paired, with_sink, recompute):
     assert out.count_nonzero() == 0
     grads = torch.autograd.grad(out, inputs.differentiable(), torch.randn_like(out))
     assert all(g.count_nonzero() == 0 for g in grads)
+    assert aux.lse.is_contiguous()
     if with_sink:
         torch.testing.assert_close(aux.lse, inputs.attention_sink[None, :, None].expand_as(aux.lse))
     else:

@@ -24,7 +24,7 @@ from functools import cache
 
 import torch
 
-from attn_gym._backends.arch import SM100_KERNELS_REQUIREMENT, runs_sm100_kernels
+from attn_gym._backends.arch import SM100_KERNELS_REQUIREMENT, device_runs_sm100_kernels
 
 # ---------------------------------------------------------------------------
 # Validation
@@ -94,7 +94,7 @@ def _environment_supported(device: torch.device, with_sink: bool, padded_heads: 
 
     Do not pass tensors or hide model sizes/determinism here: the caller guards those.
     """
-    if not runs_sm100_kernels(torch.cuda.get_device_capability(device)):
+    if not device_runs_sm100_kernels(device):
         return False
     return _fa4_available(with_sink, padded_heads=padded_heads)
 
@@ -110,6 +110,16 @@ def is_supported(query, attention_sink, share_kv, query_rope) -> bool:
     # An explicit branch guards symbolic head counts and passes a concrete bool to the probe.
     padded_heads = False if query.shape[1] == 128 else True  # noqa: SIM211
     return _environment_supported(query.device, attention_sink is not None, padded_heads)
+
+
+@cache
+def _launchers():
+    """Import FA4's interface and the Triton index kernels once, on the first launch."""
+    from flash_attn.cute import interface
+
+    from . import indices, packed_kv
+
+    return interface, indices, packed_kv
 
 
 def _check_backward_mode() -> None:
@@ -145,10 +155,8 @@ def _prepare_inputs(
     cu_seqlens_k: torch.Tensor | None,
     sliding_window_size: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
-    from .indices import build_gather_indices
-    from .packed_kv import launch_pack_kv
-
-    indices = build_gather_indices(
+    _, index_kernels, packed_kv = _launchers()
+    indices = index_kernels.build_gather_indices(
         kv_indices,
         cu_seqlens,
         cu_seqlens_k,
@@ -178,7 +186,7 @@ def _prepare_inputs(
     if cu_seqlens is None:
         kv = torch.cat([local_kv, sparse_kv], dim=2).permute(0, 2, 1, 3)
         return query.permute(0, 2, 1, 3), kv, indices, None, None
-    kv, cu_q, cu_kv = launch_pack_kv(local_kv, sparse_kv, cu_seqlens, cu_seqlens_k)
+    kv, cu_q, cu_kv = packed_kv.launch_pack_kv(local_kv, sparse_kv, cu_seqlens, cu_seqlens_k)
     return query.squeeze(0).transpose(0, 1), kv, indices[0], cu_q, cu_kv
 
 
@@ -200,14 +208,11 @@ def _launch_forward(
     sparse_rope: torch.Tensor | None = None,
     local_rope: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor | None, ...]]:
-    if query.device.type != "cuda":
-        raise ValueError("CuTe backend requires CUDA tensors.")
-    if not runs_sm100_kernels(torch.cuda.get_device_capability(query.device)):
+    if not device_runs_sm100_kernels(query.device):
         raise ValueError(f"CuTe backend requires {SM100_KERNELS_REQUIREMENT}.")
     if (violation := _metadata_violation(query, share_kv, query_rope, report_heads=True)) is not None:
         raise violation
-    from flash_attn.cute.interface import _flash_attn_fwd
-
+    interface, _, packed_kv = _launchers()
     q, kv, indices, cu_q, cu_kv = _prepare_inputs(
         query, local_kv, sparse_kv, kv_indices, cu_seqlens, cu_seqlens_k, sliding_window_size
     )
@@ -221,13 +226,11 @@ def _launch_forward(
         elif cu_seqlens is None:
             kv_rope = torch.cat((local_rope, sparse_rope), dim=2).permute(0, 2, 1, 3)
         else:
-            from .packed_kv import launch_pack_kv
-
-            kv_rope, _, _ = launch_pack_kv(local_rope, sparse_rope, cu_seqlens, cu_seqlens_k)
+            kv_rope, _, _ = packed_kv.launch_pack_kv(local_rope, sparse_rope, cu_seqlens, cu_seqlens_k)
     operands = _sparse_mla_operands(q, kv, q_rope, kv_rope)
     operands = {name: None if tensor is None else tensor.detach() for name, tensor in operands.items()}
     operands["qv"].requires_grad_(needs_backward)
-    out, lse, p, row_max, o_lo = _flash_attn_fwd(
+    out, lse, p, row_max, o_lo = interface._flash_attn_fwd(
         **operands,
         cu_seqlens_q=cu_q,
         cu_seqlens_k=cu_kv,
@@ -245,7 +248,7 @@ def _launch_forward(
         # Preserve FA4's sequence-major storage without making the custom Function
         # return a view. The fake advertises the same strides.
         out.permute(0, 2, 1, 3).detach(),
-        lse.permute(0, 2, 1).contiguous(),
+        lse.permute(0, 2, 1).detach(),
         (
             None if local_kv is None else kv,
             indices,
@@ -300,10 +303,7 @@ def _launch_backward(
             )
         )
     _check_backward_mode()
-    from flash_attn.cute.interface import _flash_attn_bwd_sparse_mla
-
-    from .packed_kv import launch_unpack_kv
-
+    interface, _, packed_kv = _launchers()
     kv, indices, cu_q, cu_kv, p, row_max, o_lo, kv_rope = state
     if local_kv is None:
         kv = _sequence_major(sparse_kv, cu_seqlens is not None)
@@ -321,7 +321,7 @@ def _launch_backward(
     if cu_seqlens is not None:
         native_grad_query = native_grad_query.squeeze(0)
     grad_query_rope = None if query_rope is None else query_rope.new_empty(query_rope.shape)
-    _, dk, dv, _, dsink = _flash_attn_bwd_sparse_mla(
+    _, dk, dv, _, dsink = interface._flash_attn_bwd_sparse_mla(
         **_sparse_mla_operands(q, kv, _sequence_major(query_rope, cu_seqlens is not None), kv_rope),
         out=out,
         dout=dout,
@@ -357,7 +357,7 @@ def _launch_backward(
                 grad[:, :, : local.shape[2]].clone(memory_format=torch.contiguous_format),
                 grad[:, :, local.shape[2] :].clone(memory_format=torch.contiguous_format),
             )
-        return launch_unpack_kv(grad, local.shape, sparse.shape, cu_seqlens, cu_seqlens_k)
+        return packed_kv.launch_unpack_kv(grad, local.shape, sparse.shape, cu_seqlens, cu_seqlens_k)
 
     grad_local, grad_sparse = split_grad(dv, local_kv, sparse_kv)
     grad_local_rope, grad_sparse_rope = split_grad(dk, local_rope, sparse_rope)
