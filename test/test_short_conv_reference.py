@@ -5,6 +5,7 @@ the training contract also runs on CUDA through each fused backend. References c
 sequence independently in FP64 from its explicit history.
 """
 
+import contextlib
 import functools
 import sys
 from itertools import pairwise
@@ -700,6 +701,41 @@ def test_read_only_inputs_may_share_memory_with_each_other(implementation):
     assert_bitwise((run(x, weight, state_cache=state), state), (expected, expected_state))
 
 
+@requires_gpu
+@pytest.mark.parametrize("fake", [False, True], ids=["cuda", "fake"])
+@pytest.mark.parametrize(
+    ("backend", "changes", "match"),
+    [
+        ("cute", {"initial_state": "short"}, "initial_state must have shape"),
+        ("cute", {"schedule": [32, 4, 1]}, "C must be divisible"),
+        ("cute", {"weight": "strided"}, "contiguous"),
+        ("triton", {"initial_state": "short"}, "initial_state must have shape"),
+        ("triton", {"activation": "not-an-activation"}, "activation"),
+    ],
+)
+def test_raw_training_forward_operators_check_their_inputs(backend, changes, match, fake):
+    """The registered forward operators check raw callers, eager or traced: a short history would
+    be read out of bounds."""
+    if backend == "cute":
+        pytest.importorskip("cutlass")
+        import attn_gym.linear.short_conv.cute  # noqa: F401  registers the CUDA kernel
+    x = torch.randn(1, 8, 66, device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn(66, 4, device="cuda", dtype=x.dtype)
+    if changes.get("weight") == "strided":
+        weight = torch.randn(4, 66, device="cuda", dtype=x.dtype).T
+    history = torch.randn(1, 2, 66, device="cuda", dtype=x.dtype) if "initial_state" in changes else None
+    mode = FakeTensorMode() if fake else contextlib.nullcontext()
+    if fake:
+        x, weight = mode.from_tensor(x), mode.from_tensor(weight)
+        history = None if history is None else mode.from_tensor(history)
+    with mode, pytest.raises((TypeError, ValueError), match=match):
+        if backend == "cute":
+            short_conv_ops.short_conv_forward_op(x, weight, None, history, changes.get("schedule", [128, 2, 1]))
+        else:
+            activation = changes.get("activation")
+            short_conv_ops.triton_short_conv_forward_op(x, weight, None, history, False, activation=activation)
+
+
 # Each in-place pool update, advancing slot ``routes`` of ``state`` by one ``[1, C]`` token.
 POOL_UPDATES = {
     "paged_causal_conv1d": lambda token, weight, state, routes, **kwargs: paged_causal_conv1d(
@@ -769,8 +805,11 @@ def _probe_backends(monkeypatch, calls):
     cute = SimpleNamespace(**{f"{name}_cuda": probe("cutedsl") for name in OPERATIONS})
     monkeypatch.setattr(short_conv, "cute", cute, raising=False)
     monkeypatch.setattr(short_conv_ops, "TritonShortConv", SimpleNamespace(apply=probe("triton")))
+    # The pool updates call their operators.
     for name in ("triton_short_conv_paged_forward_op", "triton_short_conv_decode_op"):
         monkeypatch.setattr(short_conv_ops, name, probe("triton"))
+    for name in ("short_conv_paged_forward_op", "short_conv_decode_op"):
+        monkeypatch.setattr(short_conv_ops, name, probe("cutedsl"))
     for name in OPERATIONS:
         monkeypatch.setattr(api.reference, name, probe("pytorch"))
 

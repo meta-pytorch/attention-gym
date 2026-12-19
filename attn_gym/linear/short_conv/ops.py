@@ -13,14 +13,18 @@ the Triton CUDA implementations register lazily and import Triton when one first
 
 from __future__ import annotations
 
+import functools
 import importlib
+from types import ModuleType
 
 import torch
 
 from attn_gym._backends.autotune import should_autotune
 from attn_gym.linear._lazy import register_lazy_cuda_impls
 from attn_gym.linear.short_conv.validation import (
+    validate_cute_forward,
     validate_decode_inputs,
+    validate_inputs,
     validate_paged_inputs,
     validate_triton_activation,
 )
@@ -83,7 +87,16 @@ torch.library.define(
 )
 
 
-def _forward_fake(x, *args, **kwargs):
+@torch.library.register_fake("attn_gym::_cute_short_conv_fwd")
+def _cute_forward_fake(x, weight, cu_seqlens, initial_state, schedule, *, activation=None, batch_invariant=False):
+    validate_cute_forward(x, weight, cu_seqlens, initial_state, schedule)
+    return x.new_empty(x.shape)
+
+
+@torch.library.register_fake("attn_gym::_triton_short_conv_fwd")
+def _triton_forward_fake(x, weight, cu_seqlens, initial_state, autotune, *, activation=None):
+    validate_inputs(x, weight, cu_seqlens, initial_state)
+    validate_triton_activation(activation)
     return x.new_empty(x.shape)
 
 
@@ -95,9 +108,8 @@ def _backward_with_state_grad_fake(x, weight, grad_output, cu_seqlens, initial_s
     return *_backward_fake(x, weight), initial_state.new_empty(initial_state.shape)
 
 
-# The training operators of both backends share their output metadata.
+# The training backward operators of both backends share their output metadata.
 for _backend in ("cute", "triton"):
-    torch.library.register_fake(f"attn_gym::_{_backend}_short_conv_fwd", _forward_fake)
     torch.library.register_fake(f"attn_gym::_{_backend}_short_conv_bwd", _backward_fake)
     torch.library.register_fake(f"attn_gym::_{_backend}_short_conv_bwd_with_state_grad", _backward_with_state_grad_fake)
 
@@ -116,14 +128,18 @@ def _triton_decode_fake(x, weight, state, state_indices, has_initial_state, *, a
     return x.new_empty(x.shape)
 
 
+@functools.cache
+def _triton_module(module: str) -> ModuleType:
+    return importlib.import_module(f"attn_gym.linear.short_conv.{module}")
+
+
 def _register_triton_kernels(module: str, *ops: str) -> None:
     """Register each operator's CUDA implementation, imported on first execution.
 
     Operator ``_<name>`` runs ``<module>.<name>_cuda``.
     """
     register_lazy_cuda_impls(
-        lambda: importlib.import_module(f"attn_gym.linear.short_conv.{module}"),
-        {op: f"{op.removeprefix('_')}_cuda" for op in ops},
+        functools.partial(_triton_module, module), {op: f"{op.removeprefix('_')}_cuda" for op in ops}
     )
 
 
@@ -181,7 +197,7 @@ class TritonShortConv(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x, weight, cu_seqlens, initial_state, activation, autotune):
-        validate_triton_activation(activation)
+        # The forward operator checks the tensors and the activation.
         ctx.save_for_backward(x, weight, cu_seqlens, initial_state)
         ctx.activation = activation
         # Backward resolves the request again: deterministic mode may change in between.

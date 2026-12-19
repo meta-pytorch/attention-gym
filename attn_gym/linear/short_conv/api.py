@@ -27,7 +27,10 @@ from attn_gym.linear.short_conv.types import (
 )
 from attn_gym.linear.short_conv.validation import (
     resolve_kernel_options,
+    validate_channel_contiguous_input,
+    validate_config,
     validate_decode_inputs,
+    validate_initial_state,
     validate_inputs,
     validate_paged_inputs,
     validate_schedules,
@@ -153,12 +156,18 @@ def causal_conv1d(
     """
     selected_impl = resolve_impl(impl)
     options = resolve_kernel_options(kernel_options, KERNEL_OPTION_SPEC, op_name="causal_conv1d")
-    validate_inputs(x, weight, cu_seqlens, initial_state)
-    validate_schedules(options, x.shape[2], packed=cu_seqlens is not None)
-    history = None if weight.shape[1] == 1 else initial_state
-    match _select_backend(
+    backend = _select_backend(
         selected_impl, options["backend"], x, "causal_conv1d", batch_invariant=options["batch_invariant"]
-    ):
+    )
+    if backend == "reference" or x.ndim != 3 or weight.ndim != 2:
+        # Otherwise the registered forward operators check the tensors; the shapes read before
+        # they run need their ranks, so this raises for malformed ones.
+        validate_inputs(x, weight, cu_seqlens, initial_state)
+    # Schedules are checked before the operator schema converts their fields to ints.
+    validate_schedules(options, x.shape[2], packed=cu_seqlens is not None)
+    width = weight.shape[1]
+    history = None if width == 1 else initial_state
+    match backend:
         case "reference":
             output = reference.causal_conv1d(
                 x, weight, activation=activation, cu_seqlens=cu_seqlens, initial_state=history
@@ -175,6 +184,8 @@ def causal_conv1d(
                 if options["persistent_tma_input_gradient"]:
                     raise ValueError("batch_invariant training does not support persistent_tma_input_gradient")
                 if cu_seqlens is None:
+                    # Packing hides the channel stride the forward operator checks.
+                    validate_channel_contiguous_input(x)
                     # Dense and packed dX contract different products. Pack the history gather too:
                     # its backward accumulates into zero, unlike a dense slice that copies -0.
                     dense_shape = x.shape
@@ -182,11 +193,14 @@ def causal_conv1d(
             output = cute.causal_conv1d_cuda(x, weight, cu_seqlens, history, activation, options)
             if dense_shape is not None:
                 output = output.view(dense_shape)
-    if initial_state is not None and weight.shape[1] == 1:
+    if initial_state is not None and width == 1:
+        if backend != "reference":
+            # The operator ran without the empty history; it checked everything else.
+            validate_initial_state(x, weight, cu_seqlens, initial_state)
         output = reference.with_empty_state_grad(output, initial_state)
     if not return_final_state:
         return output
-    return output, final_conv_state(x, initial_state, weight.shape[1] - 1, cu_seqlens)
+    return output, final_conv_state(x, initial_state, width - 1, cu_seqlens)
 
 
 def paged_causal_conv1d(
@@ -245,7 +259,7 @@ def paged_causal_conv1d(
     selected_impl = resolve_impl(impl)
     options = resolve_kernel_options(kernel_options, PAGED_KERNEL_OPTION_SPEC, op_name="paged_causal_conv1d")
     require_inference_only((x, weight, state_cache), _inference_only_message("paged_causal_conv1d"))
-    # The custom ops check the tensor contract.
+    # The registered operators check the tensor contract.
     match _select_backend(
         selected_impl, options["backend"], x, "paged_causal_conv1d", batch_invariant=options["batch_invariant"]
     ):
@@ -254,10 +268,10 @@ def paged_causal_conv1d(
                 x, weight, state_cache, state_indices, has_initial_state, cu_seqlens, activation=activation
             )
         case "cutedsl":
-            cute = _import_cutedsl("paged_causal_conv1d")
+            _import_cutedsl("paged_causal_conv1d")
             _validate_invariant_activation(options["batch_invariant"], activation)
-            return cute.paged_causal_conv1d_cuda(
-                x, weight, state_cache, state_indices, has_initial_state, cu_seqlens, activation
+            return short_conv_ops.short_conv_paged_forward_op(
+                x, weight, state_cache, state_indices, has_initial_state, cu_seqlens, activation=activation
             )
     validate_paged_inputs(x, weight, state_cache, state_indices, has_initial_state, cu_seqlens)
     return reference.paged_causal_conv1d(
@@ -337,7 +351,7 @@ def causal_conv1d_decode(
     selected_impl = resolve_impl(impl)
     options = resolve_kernel_options(kernel_options, DECODE_KERNEL_OPTION_SPEC, op_name="causal_conv1d_decode")
     require_inference_only((x, weight, state), _inference_only_message("causal_conv1d_decode"))
-    # The custom ops check the tensor contract and the schedule.
+    # The registered operators check the tensor contract and the schedule.
     match _select_backend(
         selected_impl, options["backend"], x, "causal_conv1d_decode", batch_invariant=options["batch_invariant"]
     ):
@@ -346,10 +360,20 @@ def causal_conv1d_decode(
                 x, weight, state, state_indices, has_initial_state, activation=activation
             )
         case "cutedsl":
-            cute = _import_cutedsl("causal_conv1d_decode")
+            _import_cutedsl("causal_conv1d_decode")
             _validate_invariant_activation(options["batch_invariant"], activation)
-            return cute.causal_conv1d_decode_cuda(
-                x, weight, state, state_indices, has_initial_state, activation, options["forward_config"]
+            config = options["forward_config"]
+            if config is not None:
+                # Checked before the operator schema converts its fields to ints.
+                validate_config(config, x.shape[-1], "forward_config")
+            return short_conv_ops.short_conv_decode_op(
+                x,
+                weight,
+                state,
+                state_indices,
+                None if config is None else config.as_tuple(),
+                activation=activation,
+                has_initial_state=has_initial_state,
             )
     validate_decode_inputs(x, weight, state, state_indices, has_initial_state)
     validate_schedules(options, x.shape[1])
