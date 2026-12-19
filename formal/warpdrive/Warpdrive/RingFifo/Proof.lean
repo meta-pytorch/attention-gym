@@ -358,4 +358,25 @@ theorem standardFirstLap (hd : 0 < d) (hB : Assumes B .standard)
   obtain ⟨e, p⟩ := h.producerWait.2.1 lap
   exact ⟨e, p, by simp [Documented]⟩
 
+theorem ringContract : RingContract := by
+  intro d B low hd hB
+  refine
+    { refines := fun _ _ r st => refines hd hB r st
+      complete := fun _ _ r fs => complete hd hB r fs
+      delivered := fun _ r => delivered hd hB r
+      exclusive := fun _ r => exclusive hd hB r
+      bounded := fun _ r => bounded hd hB r
+      fullWaits := fun _ r _ => fullWaitTargets hd hB r
+      emptyWaits := fun s r free waits => ?_ }
+  have h := r.inv hd hB
+  by_cases lap : 1 ≤ s.pLap
+  · exact .inl ⟨lap, h.producerTargets lap⟩
+  · obtain ⟨e, p⟩ := h.producerWait.2.1 (by omega)
+    cases low with
+    | standard => exact .inr ⟨rfl, by omega, e, p⟩
+    | reuse =>
+      have := h.wrapped
+      simp [free] at this
+      exact absurd (this.mp (by simpa [waitsOnEmpty] using waits)) lap
+
 end Warpdrive.RingFifo
