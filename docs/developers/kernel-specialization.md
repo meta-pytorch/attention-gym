@@ -33,6 +33,22 @@ giving up measured steady-state performance.
 - **Bound constexprs.** Clamp or bucket size-derived constexprs, such as `next_power_of_2(N)`
   arange widths, so the variant count stays small.
 
+## SM10x resource budgets
+
+Default shared kernel paths to SM100, SM103, and SM107. A shared instruction set does not
+imply the same resource budget or the same best tile. Check the exact instruction form and
+target, then budget SMEM per CTA and TMEM columns per allocation before choosing a tile or
+pipeline depth. Keep the common launch eligible; specialize only the configurations that need
+different limits or measurably benefit.
+
+- **SMEM:** The [CUDA compute capability tables](https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/compute-capabilities.html)
+  list 228 KiB per SM and 227 KiB per CTA on SM100/103. SM107 supports up to 328 KiB per SM
+  and 327 KiB per CTA with the oversized shared-memory mode explicitly enabled.
+- **TMEM:** The [PTX allocation rules](https://docs.nvidia.com/cuda/parallel-thread-execution/)
+  (Table 58) cap non-exclusive allocations at 512 columns. SM107 can reach 576 columns only with
+  exclusive allocation; SM100/103 still cap at 512. An exclusive allocation cannot
+  coexist with another live allocation.
+
 ## Prove it
 
 - Add a test that varies shapes across the specialization classes: `1`, multiples of 16, other
