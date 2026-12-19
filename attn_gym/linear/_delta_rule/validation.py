@@ -11,6 +11,7 @@ from typing import Any, Literal
 import torch
 
 from attn_gym._backends.arch import cuda_runs_sm100_kernels
+from attn_gym._backends.layout import layout_overlaps
 from attn_gym._cu_seqlens import validate_cu_seqlens, validate_packed_offsets
 from attn_gym.linear._delta_rule.constants import DEFAULT_CHUNK_SIZE as _CHUNK_SIZE
 from attn_gym.linear._delta_rule.paged_state import PagedState, validate_has_initial_state
@@ -243,6 +244,15 @@ def resolve_decode_out(
     if not out.is_contiguous():
         raise ValueError("out must be contiguous")
     return out
+
+
+def validate_output_aliases(output: torch.Tensor, others: Iterable[torch.Tensor | None]) -> None:
+    """Reject an output that writes one element twice or shares storage with another operand.
+    The predicates are not traceable, so compiled callers check at an opaque operator."""
+    if layout_overlaps(output.shape, output.stride()):
+        raise ValueError("the output must not address an element twice")
+    if any(other is not None and torch._C._overlaps(output, other) for other in others):
+        raise ValueError("the output must not alias the inputs or the state pools")
 
 
 def validate_paged_state(

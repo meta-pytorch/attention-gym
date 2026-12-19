@@ -130,6 +130,7 @@ def test_warpdrive_paged_raw_operator_registration(pool_dtype: torch.dtype) -> N
             None,
             cu_seqlens,
             128**-0.5,
+            torch.empty_like(value),
             *PRECISION.values(),
         ),
     )

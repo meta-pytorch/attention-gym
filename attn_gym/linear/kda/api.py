@@ -29,10 +29,12 @@ from attn_gym.linear._delta_rule.reference import reference_delta_rule
 from attn_gym.linear._delta_rule.replay import copy_replay_tails
 from attn_gym.linear._delta_rule.state_checkpoints import validate_state_checkpoints
 from attn_gym.linear._delta_rule.validation import (
+    require_inference_only,
     resolve_chunk_backend,
     resolve_decode_out,
     resolve_scale,
     validate_decode_inputs,
+    validate_output_aliases,
     validate_paged_state,
     validate_replay_state,
 )
@@ -281,6 +283,7 @@ def paged_chunk_kda(
     kernel_options: KernelOptions | None = None,
     replay_state: ReplayState | None = None,
     state_checkpoints: StateCheckpoints | None = None,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Apply inference-only chunk KDA while advancing a paged state cache in place.
 
@@ -337,9 +340,17 @@ def paged_chunk_kda(
             state pool. See :class:`attn_gym.linear.StateCheckpoints` for layout and boundary
             semantics. With replay, only the completed boundary state is saved. The caller must
             separately preserve any replay tail needed to resume.
+        out: Optional caller-owned output shaped like ``v`` in ``q.dtype`` on ``q.device``, for
+            example a view into a larger layer buffer. It must not address an element twice or
+            share storage with any input, the state cache or the checkpoint pool. Warpdrive writes
+            it directly when its last dimension is contiguous and its base and other strides are
+            16-byte aligned, and copies into it otherwise. Rows the output leaves unspecified stay
+            unspecified. Eager calls check aliasing; under ``torch.compile``, as for the state
+            pool, only a direct warpdrive write is checked.
 
     Returns:
-        The output in ``q.dtype``. ``state_cache`` is advanced in place.
+        The output in ``q.dtype``, which is ``out`` itself when supplied. ``state_cache`` is advanced
+        in place.
 
     Under ``torch.no_grad()`` or ``torch.inference_mode()``, a warpdrive call validates each
     tensor layout once and replays later calls of that layout with fewer host checks. Each CUDA
@@ -358,9 +369,10 @@ def paged_chunk_kda(
         kernel_options,
         replay_state,
         state_checkpoints,
+        out,
     )
     output = paged_fast_path(
-        key, q, k, v, gate, beta, state_cache, state_indices, cu_seqlens, has_initial_state, state_checkpoints
+        key, q, k, v, gate, beta, state_cache, state_indices, cu_seqlens, has_initial_state, state_checkpoints, out
     )
     if output is not None:
         return output
@@ -392,6 +404,13 @@ def paged_chunk_kda(
     if options.split_backward or options.split_forward:
         raise ValueError("split schedules are not supported by paged_chunk_kda")
     validate_state_checkpoints(state_checkpoints, q, v, cu_seqlens)
+    if out is not None:
+        if out.shape != v.shape or out.dtype != q.dtype or out.device != q.device:
+            raise ValueError(f"out must have shape {tuple(v.shape)} and q's dtype and device")
+        require_inference_only((out,), "paged_chunk_kda writes out in place; call it without autograd")
+        if not torch.compiler.is_compiling():
+            inputs = (q, k, v, gate, beta, state_cache, state_indices, cu_seqlens, has_initial_state)
+            validate_output_aliases(out, (*inputs, *(state_checkpoints or ()), *(replay_state or ())))
     backend = resolve_chunk_backend(options.backend, q)
     if replay_state is not None:
         replay_state = ReplayState(*replay_state)
@@ -413,6 +432,7 @@ def paged_chunk_kda(
             state_checkpoints=state_checkpoints,
             intra_chunk_dtypes=intra_chunk_dtypes,
             batch_invariant=options.batch_invariant,
+            out=out,
         )
         remember_paged_layout(
             key,
@@ -425,12 +445,14 @@ def paged_chunk_kda(
             state_indices,
             cu_seqlens,
             has_initial_state,
+            state_checkpoints,
+            out,
             scale=scale,
             intra_chunk_dtypes=intra_chunk_dtypes,
             batch_invariant=options.batch_invariant,
         )
         return output
-    return _fused_paged_chunk_forward(
+    output = _fused_paged_chunk_forward(
         q,
         k,
         v,
@@ -446,6 +468,7 @@ def paged_chunk_kda(
         replay_state=replay_state,
         state_checkpoints=state_checkpoints,
     )
+    return output if out is None else out.copy_(output)
 
 
 def recurrent_kda(

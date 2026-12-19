@@ -319,7 +319,7 @@ def checkpoint_operator_inputs(rule: Rule, backend: str = "fused") -> tuple[torc
                 chunk_warpdrive_packed_fwd_paged_op as op,
             )
 
-            args += ("bf16",)
+            args += (torch.empty_like(v), "bf16")
         return op, (*args, False, *saved)
 
     metadata = prepare_ragged_chunk_metadata(cu_seqlens, 128, 64)

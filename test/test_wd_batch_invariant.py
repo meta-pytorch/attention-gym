@@ -276,7 +276,7 @@ def _op_args(family: str, name: str, dtype) -> tuple:
         }[name]
     dtypes = "tf32+fp16" if dtype == torch.float16 else "tf32+bf16"
     return {
-        "fwd_paged": (*operands, pool, slots, None, cu, scale, dtypes),
+        "fwd_paged": (*operands, pool, slots, None, cu, scale, torch.empty_like(x["v"]), dtypes),
         "local_bwd": (*operands, do, cu, False, scale, True, dtypes),
         "bwd_with_state": (*operands, do, cu, state, d_state, scale, True, dtypes),
         "bwd_with_exit_cotangent": (*operands, do, cu, d_state, scale, True, dtypes),
@@ -301,6 +301,8 @@ def test_pre_option_op_calls_bind_as_before(family: str, name: str) -> None:
     def results(*extra):
         args = _op_args(family, name, torch.bfloat16)
         out = op(*args, *extra)
+        if out is None:  # KDA's paged forward writes its output argument.
+            out = args[10]
         return (out if isinstance(out, tuple) else (out,)) + ((args[5],) if name == "fwd_paged" else ())
 
     for got, want in zip(results(), results(False), strict=True):

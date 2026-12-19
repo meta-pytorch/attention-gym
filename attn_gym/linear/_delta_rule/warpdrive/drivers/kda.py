@@ -108,8 +108,10 @@ def kda_forward(
     batch_invariant: bool = False,
     exact_recompute: bool = False,
     entry_states: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Packed [T,H,D] KDA; gate is a natural-log channel decay, state is [N,H,V,K].
+    ``out`` (shaped like ``v``) receives the output instead of a new tensor.
     ``fastmath=False`` selects the non-flushing gate exponentials. ``intra_chunk_dtypes`` is
     the public operand-precision option (NOTE [KDA operand precision] in ``kda_common``).
     ``batch_invariant`` pins the plan (``ForwardPlan``) so a sequence's bits do not depend on
@@ -146,7 +148,7 @@ def kda_forward(
         if entry_states is not None or exact_recompute:
             raise ValueError("only an exact-recompute, unsplit, unpaged forward stores entry states")
         pool = initial_state.detach()
-        o = torch.empty_like(v)
+        o = torch.empty_like(v) if out is None else out
         launch = PagedForward(
             q,
             k,
@@ -178,7 +180,7 @@ def kda_forward(
         plan = ForwardPlan.build(tokens, num_seqs, heads_out, dim_v, device)
     if split:
         plan = replace(plan, chain=None, tiles_per_head=1)
-    o = torch.empty_like(v)
+    o = torch.empty_like(v) if out is None else out
     final_state = None
     if output_final_state:
         shape = (num_seqs, heads_out, dim_v, dim_k)

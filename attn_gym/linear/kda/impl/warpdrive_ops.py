@@ -9,7 +9,7 @@ from collections.abc import Callable
 
 import torch
 
-from attn_gym._backends.cute import normalize_tma_tensor
+from attn_gym._backends.cute import normalize_tma_tensor, tensor_supports_tma
 from attn_gym._cu_seqlens import validate_packed_offsets
 from attn_gym.linear._delta_rule.operand_layout import (
     normalize_cu_seqlens,
@@ -22,6 +22,7 @@ from attn_gym.linear._delta_rule.state_checkpoints import (
     state_checkpoints_from_op_args,
     validate_state_checkpoints,
 )
+from attn_gym.linear._delta_rule.validation import validate_output_aliases
 
 # The non-paged forward. An absent ``initial_state`` is zero; without ``output_final_state`` the
 # final state is empty. ``entry_rows`` sizes the piece entry states a chain backward reads (NOTE
@@ -40,9 +41,9 @@ torch.library.define(
 torch.library.define(
     "attn_gym::kda_chunk_warpdrive_packed_fwd_paged",
     "(Tensor q, Tensor k, Tensor v, Tensor gate, Tensor beta, Tensor(a!) state_cache, "
-    "Tensor state_indices, Tensor? has_initial_state, Tensor cu_seqlens, float scale, "
+    "Tensor state_indices, Tensor? has_initial_state, Tensor cu_seqlens, float scale, Tensor(c!) output, "
     'str intra_chunk_dtypes="bf16", bool batch_invariant=False, Tensor(b!)? checkpoint_states=None, '
-    "Tensor? checkpoint_positions=None, Tensor? checkpoint_slots=None) -> Tensor",
+    "Tensor? checkpoint_positions=None, Tensor? checkpoint_slots=None) -> ()",
 )
 torch.library.define(
     "attn_gym::kda_chunk_warpdrive_packed_local_bwd",
@@ -197,13 +198,15 @@ def _packed_fwd_paged_cuda(
     has_initial_state,
     cu_seqlens,
     scale,
+    output,
     intra_chunk_dtypes="bf16",
     batch_invariant=False,
     checkpoint_states=None,
     checkpoint_positions=None,
     checkpoint_slots=None,
 ):
-    template = value
+    others = (q, k, value, gate, beta, cu_seqlens, state_cache, state_indices, has_initial_state)
+    validate_output_aliases(output, (*others, checkpoint_states, checkpoint_positions, checkpoint_slots))
     # The pool is advanced in place, so it is validated rather than copied.
     q, k, value, gate, beta, cu_seqlens = _normalize_operands(q, k, value, gate, beta, cu_seqlens)
     validate_packed_offsets(cu_seqlens, q.device, require_cuda=True)
@@ -222,7 +225,9 @@ def _packed_fwd_paged_cuda(
         read_only_inputs=(q, k, value, gate, beta, cu_seqlens),
         checkpoints=checkpoints,
     )
-    output, _ = backend.run_forward(
+    # The launcher writes TMA-compatible rows; any other layout receives a copy.
+    target = output if tensor_supports_tma(output) else torch.empty_like(value)
+    backend.run_forward(
         q,
         k,
         value,
@@ -234,8 +239,10 @@ def _packed_fwd_paged_cuda(
         output_final_state=False,
         intra_chunk_dtypes=intra_chunk_dtypes,
         batch_invariant=batch_invariant,
+        output=target,
     )
-    return _restore_layout(output, value, template)
+    if target is not output:
+        output.copy_(target)
 
 
 def _packed_bwd_cuda(
@@ -441,13 +448,14 @@ def _packed_fwd_paged_fake(
     has_initial_state,
     cu_seqlens,
     scale,
+    output,
     intra_chunk_dtypes="bf16",
     batch_invariant=False,
     checkpoint_states=None,
     checkpoint_positions=None,
     checkpoint_slots=None,
 ):
-    return _empty_like_token_operand(value)
+    return None
 
 
 def _token_gradients_fake(q, k, value, gate, beta):

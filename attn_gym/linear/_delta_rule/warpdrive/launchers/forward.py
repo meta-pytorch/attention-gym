@@ -46,6 +46,7 @@ def run_forward_on_current_device(
     batch_invariant: bool = False,
     exact_recompute: bool = False,
     entry_states: torch.Tensor | None = None,
+    output: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Validate and launch one packed forward invocation.
 
@@ -58,7 +59,8 @@ def run_forward_on_current_device(
     piece chains and shared KDA prep; it does not forbid splitting the value dimension.
     ``exact_recompute`` keeps the plan to the kernels the backward recomputes (``kda_forward``).
     ``entry_states`` receives the piece entry states a chain backward reads (NOTE [Piece entry
-    states] in ``drivers.kda``).
+    states] in ``drivers.kda``). ``output``, shaped like ``value``, receives the output instead of
+    a new tensor.
     """
     paged_state = state if isinstance(state, PagedState) else None
     if split and (state is not None or output_final_state):
@@ -91,6 +93,13 @@ def run_forward_on_current_device(
     if not tensor_supports_contiguous_dim(beta, alignment_bytes=4):
         raise TypeError("beta requires a contiguous, element-aligned inner mode")
     validate_packed_offsets(cu_seqlens, q.device)
+    if output is not None and (
+        output.shape != value.shape
+        or output.dtype != q.dtype
+        or output.device != q.device
+        or not tensor_supports_tma(output)
+    ):
+        raise ValueError("output must match value's shape, q's dtype and device, with TMA-compatible rows")
 
     num_sequences = cu_seqlens.shape[0] - 1
     if paged_state is not None:
@@ -107,7 +116,7 @@ def run_forward_on_current_device(
     if output_final_state and initial_state is None:
         raise ValueError("output_final_state requires an initial_state buffer")
 
-    output, final_state = kda_forward(
+    o, final_state = kda_forward(
         q[0],
         k[0],
         value[0],
@@ -127,8 +136,9 @@ def run_forward_on_current_device(
         batch_invariant=batch_invariant,
         exact_recompute=exact_recompute,
         entry_states=entry_states,
+        out=None if output is None else output[0],
     )
-    return output.unsqueeze(0), final_state
+    return o.unsqueeze(0) if output is None else output, final_state
 
 
 def run_forward(
@@ -149,6 +159,7 @@ def run_forward(
     batch_invariant: bool = False,
     exact_recompute: bool = False,
     entry_states: torch.Tensor | None = None,
+    output: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Launch under the input tensor's CUDA device guard."""
     if not q.is_cuda:
@@ -171,6 +182,7 @@ def run_forward(
             batch_invariant=batch_invariant,
             exact_recompute=exact_recompute,
             entry_states=entry_states,
+            output=output,
         )
 
 

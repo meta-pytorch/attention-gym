@@ -10,6 +10,7 @@ from typing import NamedTuple
 
 import torch
 
+from attn_gym._backends.cute import tensor_supports_tma
 from attn_gym.linear._delta_rule.replay import replay_paged_chunk_forward
 from attn_gym.linear._delta_rule.span import pack_dense_batch
 from attn_gym.linear._delta_rule.state_checkpoints import state_checkpoint_op_args
@@ -20,6 +21,7 @@ from attn_gym.linear._delta_rule.validation import (
 )
 from attn_gym.linear._delta_rule.wd_support import entry_state_rows as _entry_state_rows
 from attn_gym.linear.kda.impl.warpdrive_ops import (
+    _empty_like_token_operand,
     _normalize_operands,
     chunk_warpdrive_packed_bwd_with_exit_cotangent_op,
     chunk_warpdrive_packed_bwd_with_state_op,
@@ -276,9 +278,11 @@ def paged_chunk_forward(
     state_checkpoints: StateCheckpoints | None = None,
     intra_chunk_dtypes: str,
     batch_invariant: bool,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Advance selected state-cache slots with the warpdrive KDA kernels, optionally through
-    replay-backed decode and prefill; ``batch_invariant`` pins the plans of both."""
+    replay-backed decode and prefill; ``batch_invariant`` pins the plans of both. A replay
+    copies its output into ``out``."""
     require_inference_only(
         (q, k, value, gate, beta, state_cache, *(replay_state or ())),
         "paged_chunk_kda is inference-only; call under torch.no_grad() or torch.inference_mode()",
@@ -288,7 +292,21 @@ def paged_chunk_forward(
     validate_warpdrive_constraints(q, value)
     options = {"intra_chunk_dtypes": intra_chunk_dtypes, "batch_invariant": batch_invariant}
     paged_forward = partial(_paged_chunk_state_forward, scale=scale, **options)
-    return replay_paged_chunk_forward(
+    if replay_state is None:
+        return paged_forward(
+            q,
+            k,
+            value,
+            gate,
+            beta,
+            state_cache,
+            state_indices,
+            cu_seqlens=cu_seqlens,
+            has_initial_state=has_initial_state,
+            state_checkpoints=state_checkpoints,
+            out=out,
+        )
+    output = replay_paged_chunk_forward(
         q,
         k,
         value,
@@ -303,6 +321,7 @@ def paged_chunk_forward(
         paged_forward=paged_forward,
         state_checkpoints=state_checkpoints,
     )
+    return output if out is None else out.copy_(output)
 
 
 def _paged_chunk_state_forward(
@@ -320,13 +339,17 @@ def _paged_chunk_state_forward(
     intra_chunk_dtypes: str,
     batch_invariant: bool,
     state_checkpoints: StateCheckpoints | None = None,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Advance selected state-cache slots with the paged warpdrive KDA forward."""
+    """Advance selected state-cache slots with the paged warpdrive KDA forward; the kernels write
+    ``out`` unless it needs a cast or the dense batch is packed."""
     output_dtype, output_shape = q.dtype, value.shape
     q, k, value, gate, beta = cast_to_kernel_dtypes(q, k, value, gate, beta)
     if cu_seqlens is None:
         cu_seqlens, q, k, value, gate, beta = pack_dense_batch(q, k, value, gate, beta)
-    output = chunk_warpdrive_packed_fwd_paged_op(
+    direct = out is not None and out.dtype == q.dtype and out.shape == value.shape
+    output = out if direct else _empty_like_token_operand(value)
+    chunk_warpdrive_packed_fwd_paged_op(
         q,
         k,
         value,
@@ -337,11 +360,14 @@ def _paged_chunk_state_forward(
         has_initial_state,
         cu_seqlens,
         scale,
+        output,
         intra_chunk_dtypes,
         batch_invariant,
         *state_checkpoint_op_args(state_checkpoints),
     )
-    return output.reshape(output_shape).to(output_dtype)
+    if out is None:
+        return output.reshape(output_shape).to(output_dtype)
+    return out if direct else out.copy_(output.reshape(output_shape))
 
 
 # NOTE [Paged fast path]
@@ -403,6 +429,7 @@ def paged_layout_key(
     kernel_options,
     replay_state,
     state_checkpoints,
+    out,
 ):
     """The NOTE [Paged fast path] key of an eligible call, else None."""
     if (
@@ -427,6 +454,7 @@ def paged_layout_key(
         state_indices,
         cu_seqlens,
         has_initial_state,
+        out,
         *(state_checkpoints or ()),
     )
     # An empty view's data pointer does not identify its storage (``_storage``).
@@ -454,6 +482,8 @@ def remember_paged_layout(
     state_indices: torch.Tensor,
     cu_seqlens: torch.Tensor,
     has_initial_state: torch.Tensor | None,
+    state_checkpoints: StateCheckpoints | None,
+    out: torch.Tensor | None,
     *,
     scale: float,
     intra_chunk_dtypes: str,
@@ -469,7 +499,8 @@ def remember_paged_layout(
         del _LAYOUTS[next(iter(_LAYOUTS))]
     operands = (q, k, value, gate, beta, cu_seqlens)
     kernel_operands = _normalize_operands(*cast_to_kernel_dtypes(q, k, value, gate, beta), cu_seqlens)
-    if any(a is not b or a.data_ptr() % 16 for a, b in zip(operands, kernel_operands)):
+    copied = any(a is not b or a.data_ptr() % 16 for a, b in zip(operands, kernel_operands))
+    if copied or (out is not None and not tensor_supports_tma(out)):
         _LAYOUTS[key] = None
         return
     output = torch.empty_like(value[0], device="meta")
@@ -490,16 +521,24 @@ def paged_fast_path(
     cu_seqlens: torch.Tensor,
     has_initial_state: torch.Tensor | None,
     state_checkpoints: StateCheckpoints | None,
+    out: torch.Tensor | None,
 ) -> torch.Tensor | None:
     """Replay a remembered layout (NOTE [Paged fast path]); None takes the validated path."""
     layout = _LAYOUTS.get(key)
     if layout is None:
         return None
     read_only = (q, k, value, gate, beta, cu_seqlens, state_indices, has_initial_state)
-    if _storage(state_cache) in {_storage(tensor) for tensor in read_only if tensor is not None}:
+    storages = {_storage(tensor) for tensor in read_only if tensor is not None}
+    if _storage(state_cache) in storages or (
+        out is not None
+        and _storage(out) in storages | {_storage(tensor) for tensor in (state_cache, *(state_checkpoints or ()))}
+    ):
         return None
     operands = (q[0], k[0], value[0], gate[0], beta[0])
-    output = torch.empty_strided(layout.output_shape, layout.output_stride, dtype=q.dtype, device=q.device)
+    if out is None:
+        output = torch.empty_strided(layout.output_shape, layout.output_stride, dtype=q.dtype, device=q.device)
+    else:
+        output = out[0]
     has_initial_state = None if has_initial_state is None else has_initial_state.view(torch.uint8)
     args = (*operands, output, cu_seqlens, state_cache, state_indices, has_initial_state, state_checkpoints)
     # Capture allocates the graph's own scratch.
@@ -517,7 +556,7 @@ def paged_fast_path(
             batch_invariant=layout.batch_invariant,
         )
     launch(*args, layout.scale)
-    return output.unsqueeze(0)
+    return output.unsqueeze(0) if out is None else out
 
 
 def clear_paged_layouts() -> None:
