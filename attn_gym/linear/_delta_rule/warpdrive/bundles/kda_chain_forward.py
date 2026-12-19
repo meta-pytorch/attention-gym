@@ -19,9 +19,9 @@
 # (python/cudnn/linear_attention/frost/kernel/kda_chain_forward_f16.py); the host nests the chain
 # prologue and the summary/prefill Ops and compiles through a @jit_cache function over fake TVM-FFI
 # signatures (+int64 variants), launching live tensors on the current Torch stream (unused
-# device/stream arguments dropped); launch-contract validation of the plan buffers; upstream-only
-# constexpr knobs pruned (safe_gate, A_log/dt_bias, beta sigmoid, allow_neg_eigval, Q/K L2 norm);
-# Ruff formatting. Every launch is a warpdrive (CuTeDSL 4.6.2) kernel and the chain
+# device/stream arguments dropped); launch-contract validation of the plan buffers; the bounded
+# gate (safe_gate, A_log/dt_bias), beta sigmoid and Q/K L2 norm as optional fused input
+# transforms, allow_neg_eigval pruned; Ruff formatting. Every launch is a warpdrive (CuTeDSL 4.6.2) kernel and the chain
 # prologue builds only tables (no per-piece descriptor arrays); the batch-invariant length rule and
 # piece cadence are gone.
 
@@ -54,12 +54,20 @@ from ..contract import (
     offsets_dtype,
     op_dtype_name,
     validate_cuda_tensors,
+    validate_input_prep,
     validate_kda_forward_operands,
     validate_kda_forward_states,
     validate_seqlens,
     validate_tensor,
 )
-from ..kda_common import OperandDtypes, operand_dtypes
+from ..kda_common import (
+    NO_INPUT_PREP,
+    BoundedGate,
+    InputPrep,
+    OperandDtypes,
+    make_bounded_gate_signature,
+    operand_dtypes,
+)
 from ..state_checkpoints import CheckpointTensors, make_checkpoint_signature
 from .tvm_ffi import make_counter_signature, make_dynamic_signature_tensor, work_items_signature
 
@@ -104,6 +112,7 @@ def chain_forward_host(
     tma_slots: cute.Tensor,
     checkpoints: CheckpointTensors | None,
     checkpoint_routes: cute.Tensor | None,
+    bounded_gate: BoundedGate | None,
     stream: cuda.CUstream,
 ) -> None:
     piece_chain.launch_chain_tables(
@@ -138,6 +147,7 @@ def chain_forward_host(
         scheduler_summary,
         tma_slots,
         stream,
+        bounded_gate=bounded_gate,
     )
     piece_chain.launch_state_chain(
         dim_v,
@@ -173,6 +183,7 @@ def chain_forward_host(
         stream,
         checkpoints=checkpoints,
         cu_seqlens=cu_seqlens,
+        bounded_gate=bounded_gate,
     )
 
 
@@ -194,13 +205,15 @@ def _compile_chain_forward(
     fastmath: bool = True,
     checkpoint_dtype=None,
     save_transitions: bool = False,
+    input_prep: InputPrep = NO_INPUT_PREP,
 ):
     """Compile the chain forward host for one static config over fake tensors that repeat the
     standalone builds' placeholders.  Absent tensors have a None dtype. ``precision`` holds the
     resolved operand dtypes (``kda_common.operand_dtypes``); ``checkpoint_dtype`` is the dtype of
     the optional checkpoint pool. Without ``save_transitions`` the summary skips each sequence's
     last piece, which the state chain never reads (NOTE [Dead backward summaries] in
-    ``piece_chain``)."""
+    ``piece_chain``). ``input_prep`` selects the fused input transforms (NOTE [Fused input prep] in
+    kda_common)."""
     i64 = use_int64_offsets
     io, gate_name = op_dtype_name(io_dtype), op_dtype_name(gate_dtype)
     summary_op = kda_summary.KdaSummary(
@@ -212,6 +225,7 @@ def _compile_chain_forward(
         fastmath,
         precision=precision,
         skip_edges=(False, not save_transitions),
+        input_prep=input_prep,
     )
     prefill_op = kda_prefill.KdaPrefill(
         io,
@@ -225,6 +239,7 @@ def _compile_chain_forward(
         num_sm,
         fastmath,
         precision=precision,
+        input_prep=input_prep,
     )
     static = (
         final_state_dtype is not None,
@@ -253,6 +268,7 @@ def _compile_chain_forward(
         name += f"_ckpt_{checkpoint_dtype.__name__.lower()}"
     if save_transitions:
         name += "_save_m"
+    name += input_prep.suffix()
 
     extent = cute.sym_int64 if i64 else cute.sym_int
     tensor = partial(make_dynamic_signature_tensor, use_int64_offsets=i64)
@@ -286,6 +302,7 @@ def _compile_chain_forward(
         make_fake_tma_slots(extent()),
         make_checkpoint_signature(checkpoint_dtype, i64),
         make_counter_signature(cute.sym_int()) if checkpoint_dtype is not None else None,
+        make_bounded_gate_signature(input_prep),
         name=name,
         opt_level=2,
     )
@@ -423,13 +440,18 @@ def build_chain_forward(
     fastmath=True,
     checkpoints=None,
     save_transitions=False,
+    bounded_gate=None,
+    input_prep=NO_INPUT_PREP,
 ):
     """Validate the buffers and return the compiled bundle used by ``run_chain_forward``.
     Dtypes, feature dimensions, state options, chain rows, SM count, offset width, operand
     precision, fastmath, the checkpoint pool's dtype and ``save_transitions`` (``state_m`` is
     saved for a backward that may read the last piece's transition) select the build. Slot, head and sequence
     counts and the piece rule (``span_budget``, NOTE [Length-aware pieces] in ``piece_chain``) are runtime
-    values. With validated ``checkpoints``, the piece that reaches an active route's selected prefix publishes it."""
+    values. With validated ``checkpoints``, the piece that reaches an active route's selected prefix publishes it.
+    ``input_prep`` selects the fused input transforms and ``bounded_gate`` holds the bounded gate's
+    parameters (NOTE [Fused input prep] in kda_common)."""
+    validate_input_prep(input_prep, bounded_gate, gate)
     # The prefill fences its final TMEM state loads only when it stores the final state.
     if checkpoints is not None and final_state is None:
         raise ValueError("chain checkpoints require a final state")
@@ -507,6 +529,7 @@ def build_chain_forward(
         bool(fastmath),
         floating_tensor_dtype(pool),
         bool(save_transitions),
+        input_prep,
     )
 
 
@@ -531,6 +554,7 @@ def run_chain_forward(
     scale: float,
     checkpoints=None,
     checkpoint_routes=None,
+    bounded_gate=None,
 ) -> None:
     """Replay the four launches on the current Torch stream, using the build's buffers."""
     compiled(
@@ -567,4 +591,5 @@ def run_chain_forward(
         tma_slots,
         checkpoints,
         checkpoint_routes,
+        bounded_gate,
     )

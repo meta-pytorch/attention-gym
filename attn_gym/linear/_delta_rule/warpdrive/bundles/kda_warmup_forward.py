@@ -20,9 +20,10 @@
 # prefill, and prep-prefill Ops and compiles through a @jit_cache function over fake TVM-FFI
 # signatures (+int64 variants), launching live tensors on the current Torch stream (unused
 # device/stream arguments dropped); launch-contract validation of the plan buffers; optional
-# paged-state routes through the prologue compaction and the prefill; upstream-only constexpr knobs
-# pruned (safe_gate, A_log/dt_bias, beta sigmoid, allow_neg_eigval, Q/K L2 norm, expand_num, the
-# log2_threshold override); Ruff formatting. The split table, the work-table prologue (with the
+# paged-state routes through the prologue compaction and the prefill; the bounded gate (safe_gate,
+# A_log/dt_bias), beta sigmoid and Q/K L2 norm as optional fused input transforms, other
+# upstream-only constexpr knobs pruned (allow_neg_eigval, expand_num, the log2_threshold
+# override); Ruff formatting. The split table, the work-table prologue (with the
 # prep's row table), the prep and the prefills run as CuTeDSL 4.6.2 kernels, so
 # no descriptor workspace is built.
 
@@ -54,14 +55,19 @@ from ..contract import (
     op_dtype_name,
     paged_state_align,
     validate_cuda_tensors,
+    validate_input_prep,
     validate_kda_forward_operands,
     validate_kda_forward_states,
     validate_tensor,
     validate_work_table,
 )
 from ..kda_common import (
+    NO_INPUT_PREP,
+    BoundedGate,
+    InputPrep,
     OperandDtypes,
     a_record_words,
+    make_bounded_gate_signature,
     operand_dtypes,
     state_align_suffix,
 )
@@ -117,6 +123,7 @@ def warmup_forward_host(
     pieces: cutlass.Int32,
     entry_states: cute.Tensor | None,
     checkpoints: CheckpointTensors | None,
+    bounded_gate: BoundedGate | None,
     stream: cuda.CUstream,
 ) -> None:
     """``split`` is the split table's :class:`~work_tables.SplitStatic` (None: the uncut
@@ -175,6 +182,7 @@ def warmup_forward_host(
             prep_row_count,
             tma_slots,
             stream,
+            bounded_gate=bounded_gate,
         )
         prefill_op.launch(
             v,
@@ -218,6 +226,7 @@ def warmup_forward_host(
             cu_seqlens=cu_seqlens,
             pieces=pieces,
             checkpoints=checkpoints,
+            bounded_gate=bounded_gate,
         )
 
 
@@ -242,15 +251,19 @@ def _compile_warmup_forward(
     state_align: int = 16,
     entry_states: bool = False,
     checkpoint_dtype=None,
+    input_prep: InputPrep = NO_INPUT_PREP,
 ):
     """Compile the warmup / uncut forward host for one static config over fake tensors that repeat
     the standalone builds' placeholders; absent tensors have a None dtype. ``paged_state`` is 0
     without paged routing, 1 with per-sequence routes and 2 with routes plus the fresh-slot byte
     mask; ``state_align`` is the state rows' byte alignment (``paged_state_align``).
     ``precision`` holds the resolved operand dtypes (``kda_common.operand_dtypes``).
-    ``entry_states`` stores a chain backward's piece entry states (per-tile prefill only)."""
+    ``entry_states`` stores a chain backward's piece entry states (per-tile prefill only).
+    ``input_prep`` selects the fused input transforms (NOTE [Fused input prep] in kda_common)."""
     if entry_states and (prep or split is not None or paged_state):
         raise ValueError("only the uncut per-tile prefill stores piece entry states")
+    if input_prep.bounded_gate and split is not None:
+        raise ValueError("the split table reads natural-log gates")
     i64 = use_int64_offsets
     io, gate_name = op_dtype_name(io_dtype), op_dtype_name(gate_dtype)
     states = (state_in_dtype is not None, state_out_dtype is not None, paged_state, num_sms)
@@ -273,6 +286,7 @@ def _compile_warmup_forward(
             num_sms,
             fastmath,
             precision=precision,
+            input_prep=input_prep,
         )
     else:
         prefill_cls = kda_prefill.prefill_for_tiles(tiles_per_head)
@@ -287,6 +301,7 @@ def _compile_warmup_forward(
             state_align=state_align,
             precision=precision,
             entry_states=entry_states,
+            input_prep=input_prep,
         )
     static = (
         num_sms,
@@ -332,6 +347,7 @@ def _compile_warmup_forward(
         + f"_{precision.decay_dtype}_{precision.solve_dtype}"
         + ("" if fastmath else "_nofm")
         + ("_entry" if entry_states else "")
+        + input_prep.suffix()
     )
     if checkpoint_dtype is not None:
         name += f"_ckpt_{checkpoint_dtype.__name__.lower()}"
@@ -369,6 +385,7 @@ def _compile_warmup_forward(
         cutlass.Int32(0),  # pieces
         tensor(cutlass.Float32, 5) if entry_states else None,
         make_checkpoint_signature(checkpoint_dtype, i64),
+        make_bounded_gate_signature(input_prep),
         name=name,
         opt_level=2,
     )
@@ -534,6 +551,8 @@ def build_warmup_forward(
     fastmath=True,
     entry_states=None,
     pieces=0,
+    bounded_gate=None,
+    input_prep=NO_INPUT_PREP,
 ):
     """Compile (persisted per static config: dtypes, dims, the split-K
     geometry, the d_v split, state presence, the int64 ABI) the warmup or uncut forward launch over
@@ -545,8 +564,10 @@ def build_warmup_forward(
     the state at one selected prefix per sequence. ``fastmath=False`` selects the non-flushing
     gate exponentials. The requested operand precision selects the kernel variant.
     ``entry_states`` stores the state entering each piece of a ``pieces``-piece chain backward
-    (``pieces`` is a launch argument)."""
+    (``pieces`` is a launch argument). ``input_prep`` selects the fused input transforms and
+    ``bounded_gate`` holds the bounded gate's parameters (NOTE [Fused input prep] in kda_common)."""
     del pieces
+    validate_input_prep(input_prep, bounded_gate, gate)
     # Attention Gym modification: validate the launch contract before selecting a compiled ABI.
     _validate_launch(
         q=q,
@@ -643,6 +664,7 @@ def build_warmup_forward(
         state_align,
         entry_states is not None,
         floating_tensor_dtype(pool),
+        input_prep,
     )
     return compiled, facts
 
@@ -678,6 +700,7 @@ def run_warmup_forward(
     checkpoints=None,
     entry_states=None,
     pieces: int = 0,
+    bounded_gate=None,
 ) -> None:
     """Replay the warmup or uncut forward: one crossing into the DSL for the table, prologue,
     prep and prefill launches, on the current Torch stream. The plan validated the contract at
@@ -731,4 +754,5 @@ def run_warmup_forward(
         int(pieces),
         entry_states,
         checkpoints,
+        bounded_gate,
     )

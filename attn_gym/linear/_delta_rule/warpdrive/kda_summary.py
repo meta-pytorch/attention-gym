@@ -4,7 +4,8 @@
 # Derived from cudnn-frontend v1.30.0 (python/cudnn/linear_attention/frost/kernel/
 # kda_summary_f16.py), rewritten by Attention Gym in 2026 on attn_gym.warpdrive roles and
 # channels with CuTeDSL 4.6.2 APIs: one TMA descriptor per tensor replaces the per-piece
-# descriptor arrays, and the zero-seeded H with the natural-log gate is the only form.
+# descriptor arrays, and the zero-seeded H is the only form, its gate natural-log or the bounded gate
+# of the optional fused input transforms (with an unrounded beta sigmoid and an eps-added K L2 norm).
 
 """KDA piece summaries (BT = 16, per-key-channel decay) for SM100.
 
@@ -116,17 +117,24 @@ from .common import (
 from .common import KDA_B_T as B_T
 from .contract import tma_divisibility
 from .kda_common import (
+    NO_INPUT_PREP,
+    BoundedGate,
+    InputPrep,
     OperandDtypes,
     as_i32,
+    beta_padding,
     beta_residual,
+    beta_weight,
     box128,
     check_operand_dtypes,
     decay_fragment_offsets,
     decay_stage_addresses,
     decay_tile,
     gate_fragment,
+    gate_lane,
     gate_offset,
     invert_solve,
+    l2_normalize,
     ldg_l2_f32,
     lds_f32,
     lds_v4,
@@ -204,6 +212,7 @@ class KdaSummaryParams:
     box_io: cute.ComposedLayout  # one 16 x 64 16-bit swizzled box
     box_g: cute.ComposedLayout  # one 16 x 128-byte gate box
     beta: cute.Tensor  # (token, head)
+    bounded_gate: BoundedGate | None
     state_h: cute.Tensor | None  # (piece, head, d_v, d_k) fp32; None when transition_only
     state_m: cute.Tensor  # (piece, head, d_k, d_k) fp32
     work_items: cute.Tensor  # (rows, WORK_ITEM_FIELDS)
@@ -228,7 +237,8 @@ class KdaSummary(WarpSpecialized):
     ``fastmath=False`` exponentiates the gates with the non-flushing ``exp2`` and reciprocal.
     Use the forward's decay dtype for KK and its solve dtype for the inverse and Y. The
     state update reads U in the input dtype. ``transition_only`` runs only the M chain (a
-    backward handed the pieces' entry states needs no H); its M has the bits of the full one."""
+    backward handed the pieces' entry states needs no H); its M has the bits of the full one.
+    ``input_prep`` selects the fused input transforms (NOTE [Fused input prep] in kda_common)."""
 
     def __init__(
         self,
@@ -243,6 +253,7 @@ class KdaSummary(WarpSpecialized):
         beta_dtype: str | None = None,
         transition_only: bool = False,
         skip_edges: tuple[bool, bool] = (False, False),
+        input_prep: InputPrep = NO_INPUT_PREP,
     ):
         if d_k not in HEAD_DIMS or d_v not in HEAD_DIMS:
             raise ValueError(f"the KDA summary serves d_k, d_v in {HEAD_DIMS}, got {d_k}, {d_v}")
@@ -255,6 +266,7 @@ class KdaSummary(WarpSpecialized):
         check_operand_dtypes(io, precision)
         self.io, self.gate, self.d_k, self.d_v, self.num_ctas = io, gate, d_k, d_v, num_ctas
         self.fastmath = fastmath
+        self.input_prep = input_prep
         self.precision = precision
         # Standalone compiles read these; a bundle's host passes its own tensors (None).
         self.beta_dtype = beta_dtype
@@ -391,7 +403,7 @@ class KdaSummary(WarpSpecialized):
         name += "_skip_first" if self.skip_first else ""
         name += "_skip_last" if self.skip_last else ""
         name += precision_suffix(self.io, self.precision)
-        return name if self.fastmath else f"{name}_nofm"
+        return (name if self.fastmath else f"{name}_nofm") + self.input_prep.suffix()
 
     # ---- work decode -------------------------------------------------------------------
 
@@ -455,9 +467,9 @@ class KdaSummary(WarpSpecialized):
 
     @cute.jit
     def beta_row(self, params, start, seqlen, head, chunk, lane):
-        """Lane ``lane``'s beta of ``chunk`` as fp32 (zero past the piece end and on lanes past
-        the chunk), loaded through L2 only (``ldg_l2_f32``)."""
-        value = Float32(0.0)
+        """Lane ``lane``'s raw beta of ``chunk`` as fp32 (``beta_padding`` past the piece end and
+        on lanes past the chunk), loaded through L2 only (``ldg_l2_f32``)."""
+        value = beta_padding(self.input_prep.beta_sigmoid, Float32)
         token = chunk * B_T + lane
         if lane < B_T and token < seqlen:
             beta = params.beta
@@ -477,10 +489,11 @@ class KdaSummary(WarpSpecialized):
         descs = segment_descriptors(loads, start + seqlen, head, write_end > compute_start)
         carry = self.beta_row(params, start, seqlen, head, compute_start, lane)
         for chunk in cutlass.range(compute_start, write_end, 1, unroll=1):
+            weight = beta_weight(carry, self.input_prep.beta_sigmoid, self.fastmath)
             with beta.produce() as bh:
                 bh.access(write=True, by="threads")
                 if lane < B_T:
-                    sts_f32(params.s_beta + bh.index * (B_T * 4) + 4 * lane, carry)
+                    sts_f32(params.s_beta + bh.index * (B_T * 4) + 4 * lane, weight)
             carry = self.beta_row(params, start, seqlen, head, chunk + 1, lane)
             rows = (start + chunk * B_T, cutlass.min(seqlen - chunk * B_T, B_T))
             raw = self.load_chunk(params, raw, rows, head_k, head_v, head, descs)
@@ -561,7 +574,8 @@ class KdaSummary(WarpSpecialized):
             total = params.work_count[0]
             tile = Int32(unit)
             while tile < total:
-                _p, _h, write_end, compute_start, _s, seqlen = self.item(params, tile)
+                _p, head, write_end, compute_start, _s, seqlen = self.item(params, tile)
+                gate = gate_lane(params.bounded_gate, head, channel)
                 n_local = write_end - compute_start
                 for local in cutlass.range((stage + cum_base) & 1, n_local, 2, unroll=1):
                     c = cum_base + local
@@ -588,6 +602,7 @@ class KdaSummary(WarpSpecialized):
                         segment,
                         col,
                         cols,
+                        gate,
                     )
                 cum_base += n_local
                 sched, tile = next_tile(sched)
@@ -618,6 +633,7 @@ class KdaSummary(WarpSpecialized):
         segment,
         col,
         cols,
+        gate,
     ):
         io = self.io_dtype
         d_k = self.d_k
@@ -628,7 +644,7 @@ class KdaSummary(WarpSpecialized):
         g_stage_bytes = d_k * B_T * (self.gate_dtype.width // 8)
         s_gate = params.s_g + rh.index * g_stage_bytes
         # ---- gate prefix scan (log2 domain), exp2 -------------------------------------------
-        g, ragged = load_gate_prefix(s_gate, gate_offsets, chunk_start, seqlen, self.gate_dtype, self.fastmath)
+        g, ragged = load_gate_prefix(s_gate, gate_offsets, chunk_start, seqlen, self.gate_dtype, self.fastmath, gate)
         if cutlass.const_expr(self.gate == "fp32"):
             s_ex = s_gate  # in place over this raw gate stage
         else:
@@ -651,6 +667,8 @@ class KdaSummary(WarpSpecialized):
         for i in cutlass.range_constexpr(dk_halves * 4):
             lo, hi = f16x2_to_f32(k_words[i], dtype=io)
             raw_k += [lo, hi]
+        if cutlass.const_expr(self.input_prep.qk_l2norm):
+            raw_k = l2_normalize(raw_k)
         exp_g = []
         for half in cutlass.range_constexpr(dk_halves):
             exp_g += gate_fragment(s_ex, decay_row, half * 64 + lane_in_row * 8)
@@ -1301,6 +1319,7 @@ class KdaSummary(WarpSpecialized):
         box_io,
         box_g,
         beta,
+        bounded_gate,
         state_h,
         state_m,
         work_items,
@@ -1321,6 +1340,7 @@ class KdaSummary(WarpSpecialized):
             box_io=box_io,
             box_g=box_g,
             beta=beta,
+            bounded_gate=bounded_gate,
             state_h=state_h,
             state_m=state_m,
             work_items=work_items,
@@ -1355,10 +1375,12 @@ class KdaSummary(WarpSpecialized):
         tma_slots: cute.Tensor,  # (>= self.tma_slot_rows(heads), 16) int64
         stream: cuda.CUstream,
         trace_buffer: cute.Tensor | None = None,
+        bounded_gate: BoundedGate | None = None,
     ):
         """Launch on ``num_ctas`` CTAs (PDL); callable from another ``@cute.jit`` host such as
         a launch bundle, after a kernel that wrote ``work_items``/``work_count`` and zeroed
         ``scheduler``."""
+        assert (bounded_gate is not None) == self.input_prep.bounded_gate, "the gate follows the op configuration"
         io, gdt = self.io_dtype, self.gate_dtype
         heads = Int32(gate.shape[1])
         k_ratio = heads // Int32(k.shape[1])
@@ -1398,6 +1420,7 @@ class KdaSummary(WarpSpecialized):
             box_io,
             box_g,
             beta,
+            bounded_gate,
             state_h,
             state_m,
             work_items,

@@ -11,6 +11,7 @@ TMA descriptors cannot work. Nothing here traces or launches a kernel.
 """
 
 import functools
+import math
 from collections.abc import Callable, Sequence
 
 import cutlass
@@ -245,6 +246,22 @@ def validate_kda_forward_states(q, v, heads_out, num_seqs, *, align: int = 16, *
                 align=align,
                 min_rows=0 if routed else num_seqs,
             )
+
+
+def validate_input_prep(input_prep, bounded_gate, gate) -> None:
+    """Check the fused input transforms' runtime parameters against the ``[T, H, K]`` gate (NOTE
+    [Fused input prep] in kda_common): FP32 ``A_log [H]`` and ``dt_bias [H, K]``, and a finite,
+    nonpositive ``lower_bound``."""
+    if (bounded_gate is not None) != input_prep.bounded_gate:
+        raise ValueError("the bounded gate's parameters must match input_prep.bounded_gate")
+    if bounded_gate is None:
+        return
+    a_log, dt_bias, lower_bound = bounded_gate
+    validate_cuda_tensors(gate, A_log=a_log, dt_bias=dt_bias)
+    validate_tensor("A_log", a_log, (gate.shape[1],), ("float32",), align=4, compact=True)
+    validate_tensor("dt_bias", dt_bias, gate.shape[1:], ("float32",), align=4, compact=True)
+    if not isinstance(lower_bound, float) or not math.isfinite(lower_bound) or lower_bound > 0:
+        raise ValueError(f"lower_bound must be a finite, nonpositive float, got {lower_bound!r}")
 
 
 # ---- GDN backward ----------------------------------------------------------------------------
