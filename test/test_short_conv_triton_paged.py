@@ -11,7 +11,7 @@ import pytest
 import torch
 from short_conv_testing import KERNEL_BACKENDS, assert_bitwise, clone_pool, padded_pool
 
-from attn_gym.linear.short_conv import paged_causal_conv1d
+from attn_gym.linear.short_conv import causal_conv1d_decode, paged_causal_conv1d
 from attn_gym.linear.short_conv.ops import triton_short_conv_paged_forward_op
 from attn_gym.testing.kda import assert_low_precision_accuracy
 
@@ -153,22 +153,35 @@ def test_reads_strided_operands_in_place(layout):
     assert_bitwise((actual, state), (expected, expected_state))
 
 
+@pytest.mark.parametrize("operation", ["paged", "decode"])
 @pytest.mark.parametrize("backend", KERNEL_BACKENDS)
-def test_strided_weight_matches_a_contiguous_one(backend):
-    """Triton reads a channel-strided weight in place; the CuTeDSL kernels require it contiguous."""
-    x, cu_seqlens, routes, resumed, end = _packed_case(torch.bfloat16, 96)
-    weight = torch.randn(96, 4, device="cuda", dtype=x.dtype)
+def test_strided_weight_matches_a_contiguous_one(operation, backend):
+    """Triton reads strided weights in place; CuTeDSL requires contiguous weights."""
+    channels = 96 if operation == "paged" else 300
+    weight = torch.randn(channels, 4, device="cuda", dtype=torch.bfloat16)
+    if operation == "paged":
+        x, offsets, routes, resumed, end = _packed_case(weight.dtype, channels)
+        state = torch.randn(10, 3, channels, device="cuda", dtype=weight.dtype)
+
+        def run(weight, state):
+            return paged_causal_conv1d(
+                x, weight, state, routes, activation="silu", cu_seqlens=offsets, has_initial_state=resumed, **backend
+            )[:, :end]
+    else:
+        x = torch.randn(3, channels + 5, device="cuda", dtype=weight.dtype)[:, 2 : 2 + channels]
+        state = torch.randn(3, 3, channels, device="cuda", dtype=weight.dtype)
+
+        def run(weight, state):
+            return causal_conv1d_decode(x, weight, state, activation="silu", **backend)
+
     strided_weight = weight.t().contiguous().t()
-    state = torch.randn(10, 3, 96, device="cuda", dtype=x.dtype)
-    expected_state = state.clone()
-    kwargs = {"activation": "silu", "cu_seqlens": cu_seqlens, "has_initial_state": resumed}
     if backend["kernel_options"]["backend"] == "warpdrive":
         with pytest.raises(ValueError, match="CuTeDSL backend requires a contiguous weight"):
-            paged_causal_conv1d(x, strided_weight, state, routes, **kwargs, **backend)
+            run(strided_weight, state)
         return
-    expected = _run(x, weight, expected_state, routes, **kwargs)
-    actual = _run(x, strided_weight, state, routes, **kwargs)
-    assert_bitwise((actual[:, :end], state), (expected[:, :end], expected_state))
+    expected_state = state.clone()
+    expected = run(weight, expected_state)
+    assert_bitwise((run(strided_weight, state), state), (expected, expected_state))
 
 
 def test_all_empty_sequences_clear_or_keep_their_slots():
