@@ -1229,7 +1229,7 @@ def test_paged_chunk_kda_validates_public_contract():
 
     with pytest.raises(ValueError, match="paged state pool must have shape"):
         paged_chunk_kda(q, k, v, gate, beta, pool[:, :, :-1], slots)
-    with pytest.raises(ValueError, match="state pool must be on q.device"):
+    with pytest.raises(ValueError, match="state pool must be on the inputs' device"):
         paged_chunk_kda(q, k, v, gate, beta, pool.cpu(), slots)
     with pytest.raises(ValueError, match="state_indices must be"):
         paged_chunk_kda(q, k, v, gate, beta, pool, slots.long())
