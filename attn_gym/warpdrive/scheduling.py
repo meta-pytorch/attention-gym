@@ -74,8 +74,9 @@ decodes to ``ctaid.x // cs``.
 
 Counter lifetime (``AtomicPersistent``): the workspace holds ``[claims, finished]``. Each work
 unit's scheduler reports once after its last claim, and the last one to report zeroes both
-words. Launches ordered on one stream, including CUDA-graph replays, therefore reuse one
-workspace with no host reset. Concurrently running launches must not share a workspace.
+words. Eager launches ordered on one stream can reuse that workspace without another reset.
+During graph capture, ``launch_args`` records a zero-fill of a private workspace: replay order
+need not follow capture order. Concurrent launches must not share mutable scheduler counters.
 
 Custom schedules subclass the public protocols the built-ins use: ``IndexSchedule`` (next
 index), ``WorkMap`` (index -> ``(keep, item)``) and ``Readiness`` (a wait before the first
@@ -1177,9 +1178,11 @@ class WorkStream:
     def launch_args(self, device, max_ctas: int | None = None):
         """``(workspace, max_ctas)`` for the compiled entry point.
 
-        One workspace is cached per (device, current stream): launches on one stream run in
-        order, so they may share it. A schedule that reads no workspace gets one placeholder per
-        device, which the kernel never reads or writes.
+        Eager launches reuse one workspace per (device, current stream). During CUDA graph
+        capture, each call allocates its own workspace and records its zero-fill: graphs
+        captured on the same stream can replay independently. A workspace obtained before
+        capture still requires ordered reuse. Schedules that read no workspace share one
+        untouched placeholder per device instead.
 
         ``max_ctas`` defaults to the CTAs of every cluster that can be resident at once (the SM
         count for one CTA; fewer for clusters that do not tile the GPCs), so a persistent grid
@@ -1202,6 +1205,9 @@ class WorkStream:
                 new = torch.empty if capturing else torch.zeros
                 ws = self._workspaces[device] = new(words, dtype=torch.int32, device=device)
             return ws, max_ctas or sms
+        with torch.cuda.device(index):
+            if torch.cuda.is_current_stream_capturing():
+                return torch.zeros(words, dtype=torch.int32, device=device), max_ctas or sms
         stream = torch.cuda.current_stream(device).cuda_stream
         ws = self._workspaces.get((device, stream))
         if ws is None:
