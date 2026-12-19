@@ -45,3 +45,12 @@ export PATH=$HOME/.elan/bin:$PATH
 (cd formal/warpdrive && lake build)
 CUTE_DSL_ARCH=sm_100a .venv/bin/python -m pytest -q test/warpdrive/test_formal_smem_stages.py
 ```
+
+## Review record
+
+- **Verdict:** changes required, addressed in `027045c9` and `0f7dc931`, re-review pending.
+- **Statement revision:** `47379f31`; reviewed by an independent agent, not the proof
+  author, following [SpecReview.md](SpecReview.md).
+- **Source:** `storage.py:allocate` at `b29aa08f`; allocator placement excluded.
+- **Evidence:** build and CPU comparisons passed, now including the profile and contract.
+  `wholeBlocks` witnesses SW128; `notContiguous` refutes a no-padding requirement.

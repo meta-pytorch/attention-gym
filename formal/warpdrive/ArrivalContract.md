@@ -48,3 +48,13 @@ proves the encoding. `ClusterTargets.emptyMask_bit` still answers **which** GEMM
 belong; a balanced swap can preserve every count. `JoinCounter` and `CountRing` still handle
 pending-count updates and reuse across phases; this result is only the initial total, not
 their authenticated return history.
+
+## Review record
+
+- **Verdict:** changes required, addressed in `81fac652`, re-review pending.
+- **Statement revision:** `48edf33a`; reviewed by an independent agent, not the proof
+  author, following [SpecReview.md](SpecReview.md).
+- **Sources:** rechecked the table against `channels.py:arrivals`, `Channel.slot_counts`,
+  `_End._arrive`, `_thread_arrive`, `_arm_targets` and `cluster.py:derive_scope` at `16e0087b`.
+- **Evidence:** build and CPU replay passed with the corrected totals above. New controls
+  distinguish admission failures from harmless mask duplicates. No device execution.

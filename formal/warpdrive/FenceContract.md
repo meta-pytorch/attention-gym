@@ -44,3 +44,12 @@ wait modes and multicast modes collapse to the selector inputs; no GPU is involv
 (cd formal/warpdrive && PATH=$HOME/.elan/bin:$PATH lake build)
 PATH=$HOME/.elan/bin:$PATH .venv/bin/python -m pytest -n 6 test/warpdrive/test_formal_fence_spec.py
 ```
+
+## Review record
+
+- **Verdict:** changes required, addressed in `98bd9e8f`, re-review pending.
+- **Statement revision:** `6cf98438`; reviewed by an independent agent, not the proof
+  author, following [SpecReview.md](SpecReview.md). `98bd9e8f` removed the TMA exclusion.
+- **Sources:** host selector at `b9aa2415`; PTX 9.5 interpretations above, not an ISA audit.
+- **Evidence:** build and CPU enumeration passed. The grade and `mmaReuse` disclosure now
+  match the selector claim. The new premise controls do not test hardware ordering.
