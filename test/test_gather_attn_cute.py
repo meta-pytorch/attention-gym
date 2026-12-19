@@ -423,6 +423,8 @@ def test_cute_lse_matches_manual_computation(sink_dtype, scale):
     lse_eager = aux_eager.lse
 
     assert lse_cute.shape == (batch, heads, seq_len)
+    # The operator keeps FA4's token-major LSE for backward; the public result is contiguous.
+    assert lse_cute.is_contiguous()
     assert lse_eager.shape == (batch, heads, seq_len)
     # CuTe operates in bf16/fp32 so allow tolerance comparable to the forward output.
     torch.testing.assert_close(lse_cute.double(), lse_eager, atol=0.05, rtol=0.02)

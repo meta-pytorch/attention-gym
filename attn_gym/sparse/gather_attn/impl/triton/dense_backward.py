@@ -67,6 +67,7 @@ def _gather_attn_bwd_dq_dense(
     MASK_WORDS: tl.constexpr,
     SCALE: tl.constexpr,
     HAS_CU_SEQLENS: tl.constexpr,
+    HAS_SINK: tl.constexpr,
     USE_INT64_OFFSETS: tl.constexpr,
     TILE_QUERIES: tl.constexpr,
     BLOCK_M: tl.constexpr,
@@ -85,14 +86,15 @@ def _gather_attn_bwd_dq_dense(
     if not V_IS_K:
         SPARSE_V_STRIDES = offset_strides(SPARSE_V_STRIDES, USE_INT64_OFFSETS)
     LSE_STRIDES = offset_strides((LSE_BATCH_STRIDE, LSE_HEAD_STRIDE, LSE_STRIDES[0]), USE_INT64_OFFSETS)
-    GRAD_SINK_PARTIALS_STRIDES = offset_strides(
-        (
-            GRAD_SINK_PARTIALS_BATCH_STRIDE,
-            GRAD_SINK_PARTIALS_HEAD_STRIDE,
-            GRAD_SINK_PARTIALS_STRIDES[0],
-        ),
-        USE_INT64_OFFSETS,
-    )
+    if HAS_SINK:
+        GRAD_SINK_PARTIALS_STRIDES = offset_strides(
+            (
+                GRAD_SINK_PARTIALS_BATCH_STRIDE,
+                GRAD_SINK_PARTIALS_HEAD_STRIDE,
+                GRAD_SINK_PARTIALS_STRIDES[0],
+            ),
+            USE_INT64_OFFSETS,
+        )
 
     GROUP: tl.constexpr = H // KV_HEADS
     CHUNKS: tl.constexpr = (TILE_QUERIES * GROUP + BLOCK_M - 1) // BLOCK_M
@@ -169,13 +171,14 @@ def _gather_attn_bwd_dq_dense(
         grad_query * SCALE,
         mask=matrix_mask,
     )
-    sink = tl.load(attention_sink_ptr + heads, mask=row_mask, other=0.0)
-    sink_probability = tl.where(lse == -float("inf"), 0.0, tl.exp(sink - lse))
-    tl.store(
-        grad_sink_partials_ptr + ptr_offset((batch, heads, positions), GRAD_SINK_PARTIALS_STRIDES),
-        -sink_probability * delta,
-        mask=row_mask,
-    )
+    if HAS_SINK:
+        sink = tl.load(attention_sink_ptr + heads, mask=row_mask, other=0.0)
+        sink_probability = tl.where(lse == -float("inf"), 0.0, tl.exp(sink - lse))
+        tl.store(
+            grad_sink_partials_ptr + ptr_offset((batch, heads, positions), GRAD_SINK_PARTIALS_STRIDES),
+            -sink_probability * delta,
+            mask=row_mask,
+        )
 
 
 def _prune_dq_dense_configs(configs, args):

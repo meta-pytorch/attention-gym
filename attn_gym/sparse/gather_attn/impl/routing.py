@@ -4,6 +4,8 @@ from collections.abc import Sequence
 
 import torch
 
+from attn_gym._backends.arch import get_device_properties
+
 
 def query_map_offset_dtype(seq_len: int, topk: int) -> torch.dtype:
     """Query IDs are int32; exclusive offsets may reach seq_len * topk."""
@@ -26,17 +28,17 @@ def require_grouped_schedule(
 ) -> None:
     """Raise unless the grouped Blackwell schedule can run these inputs.
 
-    Reads metadata only, so the public API checks before dispatch (also while tracing) and the
-    forward checks again for direct backend callers. ``kv_tensors`` holds every key and value
+    Reads metadata only; ``check_fused_inputs`` runs it for the public API and the forward
+    operator and its fake. ``kv_tensors`` holds every key and value
     pool the kernels gather from in place; the backend makes the query contiguous itself.
     Head dimensions above 256 are excluded because separate K and V tiles then exceed shared
     memory, and the dense tiles' 128-row operands need datacenter Blackwell's shared memory.
     """
     head_dim = query.shape[-1]
-    major, minor = torch.cuda.get_device_capability(query.device)
     violation = None
-    if major != 10:
-        violation = f"an SM100-family GPU, got SM{major}{minor}"
+    # Meta tensors trace shapes only, so only CUDA tensors have a GPU to check.
+    if query.is_cuda and (properties := get_device_properties(query.device)).major != 10:
+        violation = f"an SM100-family GPU, got SM{properties.major}{properties.minor}"
     elif query.dtype != torch.bfloat16:
         violation = f"bfloat16 inputs, got {query.dtype}"
     elif any(tensor.stride(-1) != 1 for tensor in kv_tensors):
