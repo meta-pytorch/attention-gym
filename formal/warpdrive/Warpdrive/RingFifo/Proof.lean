@@ -379,4 +379,6 @@ theorem ringContract : RingContract := by
       simp [free] at this
       exact absurd (this.mp (by simpa [waitsOnEmpty] using waits)) lap
 
+#print axioms ringContract
+
 end Warpdrive.RingFifo

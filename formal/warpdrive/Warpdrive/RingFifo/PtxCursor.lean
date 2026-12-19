@@ -56,6 +56,22 @@ set_option maxHeartbeats 2000000 in
 theorem physicalLines : [reuse, gemm].all (fun ls => ls.all (fun l => !l.toList.contains '\n')) = true := by
   decide +kernel
 
+/-- A block comment can span selected lines and hide them; line selection cannot see it.
+Require that the source opens none. PTX has no string literals, so any `/*` opens one. -/
+def opensComment : List Char → Bool
+  | '/' :: '*' :: _ => true
+  | _ :: cs => opensComment cs
+  | [] => false
+
+set_option maxRecDepth 8000 in
+set_option maxHeartbeats 15000000 in
+theorem noBlockComments : [reuse, gemm].all (fun ls => ls.all (fun l => !opensComment l.toList)) = true := by
+  decide +kernel
+
+/-- Control: commenting out the producer loop (lines 61–106) leaves every selected line
+intact but is rejected. -/
+example : (reuse.set 60 "/*").all (fun l => !opensComment l.toList) = false := by decide +kernel
+
 inductive Profile where
   | reuseP | reuseC | gemmP | gemmC
   deriving DecidableEq, Repr

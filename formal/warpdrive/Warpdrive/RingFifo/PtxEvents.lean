@@ -1,7 +1,8 @@
 import Warpdrive.RingFifo.PtxCursor
 
 /-! Operand binding in the two-stage reuse fixture. A site is an *issued instruction*,
-not a barrier completion. Polls can time out, elections can choose different lanes,
+not a barrier completion. Polls can time out, the two elections are modeled as
+independent (an over-approximation: PTX gives one leader per warp and mask),
 and an issued copy need not have landed yet. -/
 namespace Warpdrive.RingFifo.PtxEvents
 open PtxInt PtxCursor
@@ -16,7 +17,10 @@ private def addr (s : String) : Option Addr := do
   let ']' :: rev := rest.reverse | none
   match (fields '+' rev.reverse).map String.mk with
   | [r] => return ⟨← reg "%r" r, 0⟩
-  | [r, off] => return ⟨← reg "%r" r, ← reg "" off⟩
+  | [r, off] => do
+    let disp ← reg "" off
+    guard (disp < 2^31)  -- PTX displacements are signed 32-bit
+    return ⟨← reg "%r" r, disp⟩
   | _ => none
 
 inductive Site where
@@ -35,7 +39,10 @@ def decodeSite (line : String) : Option Site := do
   match op, args with
   | "mbarrier.init.shared.b64", [a,n] => return .init (← addr a) (← reg "%r" n)
   | "fence.mbarrier_init.release.cluster", [""] => return .initFence
-  | "mbarrier.try_wait.parity.shared.b64", ["P1",a,p,t] => return .poll (← addr a) (← reg "%r" p) (← reg "" t)
+  | "mbarrier.try_wait.parity.shared.b64", ["P1",a,p,t] => do
+    let timeout ← reg "" t
+    guard (timeout < 2^32)  -- the suspend-time hint is a .u32
+    return .poll (← addr a) (← reg "%r" p) timeout
   | "mbarrier.arrive.expect_tx.shared.b64", [d,a,n] =>
     let _ ← reg "%rd" d; return .arm (← addr a) (← reg "%r" n)
   | "mbarrier.arrive.shared.b64", [d,a,n] =>
@@ -53,6 +60,14 @@ not just instructions with an `mbarrier.` prefix. An unrecognized candidate fail
 def inventory (source : List String) : Option (List (Nat × Site)) :=
   (source.zipIdx.filter (fun (line, _) => contains "mbarrier".toList line.toList)).mapM fun (line, n) => do
     return (n+1, ← decodeSite line)
+
+/-- Controls: a timeout or displacement too wide for its 32-bit operand is rejected. -/
+example : decodeSite "\tmbarrier.try_wait.parity.shared.b64 P1, [%r19], %r36, 10000000;" ≠ none := by
+  decide
+example : decodeSite "\tmbarrier.try_wait.parity.shared.b64 P1, [%r19], %r36, 4294967296;" = none := by
+  decide
+example : decodeSite "\tmbarrier.try_wait.parity.shared.b64 P1, [%r19+2147483648], %r36, 1;" = none := by
+  decide
 
 theorem reuseInventory : inventory reuse = some [
     (46, .init ⟨15,0⟩ 16), (48, .init ⟨15,16⟩ 17), (50, .initFence),

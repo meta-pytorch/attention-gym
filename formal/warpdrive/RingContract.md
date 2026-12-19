@@ -14,7 +14,7 @@ satisfies the following.
 | --- | --- |
 | `refines` | Every ring step is a step of a bounded FIFO of capacity `d`: the producer starts an item only while fewer than `d` are unconsumed, and the consumer reads only published items. |
 | `complete` | Every FIFO step the contract allows is taken by a ring step. The ring never blocks where the FIFO could proceed (single step, not a progress guarantee). |
-| `delivered` | The consumer reads items `0, 1, 2, …` in order, each exactly once, from the stage the producer wrote it to. |
+| `delivered` | The items the consumer has read are exactly `0, 1, 2, …` in order: no gaps and no duplicates. Together with `Step.wait`, each comes from the stage the producer wrote it to. This is a safety property; it does not say every published item is eventually read. |
 | `exclusive` | The producer and the consumer never hold the same stage. |
 | `bounded` | `consumed ≤ produced ≤ consumed + d`. |
 | `fullWaitTargets` | Under either lowering, every FULL wait uses a documented operand equal to the parity of its target phase, and the target is the current or immediately preceding phase (`Targets`). |
@@ -44,13 +44,15 @@ rule, and termination.
 
 - **The contract is grade M** in [Verified.md](Verified.md)'s terms: a Lean proof about a model
   of the ring.
-- **The statement is reviewed.** It was reviewed under [SpecReview.md](SpecReview.md) at
-  `7ee555a6` and accepted for the profile above. [Controls.lean](Warpdrive/RingFifo/Controls.lean)
-  supplies two things:
-  - reachable wraps at depths 2 and 3;
-  - eleven mutants that must fail. These include a producer that never waits, a missing phase
-    flip, an early or late reuse latch, capacity `d+1`, a wrong FULL parity, a repeated item ID
-    with correct counters, and a stale or wrong-bit wait target.
+- **The statement is reviewed** under [SpecReview.md](SpecReview.md); see the review record
+  below. [Controls.lean](Warpdrive/RingFifo/Controls.lean) supplies:
+  - reachable wraps at depths 2 and 3, with every step kind and both ends holding at once;
+  - seven mutants that must fail, each a changed implementation or capacity: a producer that
+    never waits, a missing phase flip, an early or late reuse latch, capacity `d+1`, a wrong
+    FULL parity, and a repeated item ID with correct counters;
+  - two examples where a passing parity bit names the wrong generation;
+  - two bootstrap checks: the standard lowering depends on the fresh-barrier convention, and
+    the reuse lowering does not.
 - **Fidelity is checked against the real code.** `test/warpdrive/test_formal_ring_spec.py`
   drives the real CUTLASS `PipelineState` and Warpdrive's `_take` reuse decisions on CPU, and
   compares them with the Lean definitions.
@@ -59,7 +61,11 @@ rule, and termination.
   - the cursor arithmetic of both reuse ends and both GEMM ring ends computes `advance` for
     every in-domain register value;
   - the reuse barrier sites have the right addresses and operands;
-  - every completed loop path of the reuse kernel admits `Step.acquire` or `Step.wait`.
+  - every completed loop path of the reuse kernel admits `Step.acquire` or `Step.wait`,
+    **provided** the PTX cursor matches the model's held-or-next cursor at the loop header,
+    the end is free, the barrier arena fits in 32 bits, and a successful poll at the computed
+    address means `B.passes` for the model barrier (`PtxAdmission.ringAdmission`). Replay over
+    any number of turns (`prefixReplay`) does not establish these premises.
 
   Still missing: deriving `commit` and `release` from elected TMA transactions and joined
   arrivals, and the whole-module quantifier that grade F requires.
@@ -67,6 +73,26 @@ rule, and termination.
 Unlike the earlier per-slot results (`Parity`, `RingTail`), this contract covers every depth
 and the whole ring at once. It isolates the single PTX case it relies on, and proves that the
 reuse lowering avoids that case.
+
+## Review record
+
+- **Verdict:** accepted for the aggregate, stride-one mbarrier-ring profile, grade M.
+- **Statement revision:** `7ee555a6` (`Spec.lean`). Later commits changed only proofs, controls
+  and documentation.
+- **Reviewer:** an independent agent, not the proof author, following [SpecReview.md](SpecReview.md).
+- **Sources:**
+  - `kernel.py:WarpSpecialized._make_end`;
+  - CUTLASS `pipeline/helpers.py:make_pipeline_state`, `PipelineState.advance`;
+  - `channels.py:_End.__init__`, `_next`, `_take`, `_reuse_wait`;
+  - PTX 9.5 §9.7.15.16.5.1, .8, .12 and .19.
+- **Issues found and resolved:**
+  - the model's cursor and `commit` are not the code's register or handle close; this is now
+    stated in the profile;
+  - a parity bit does not identify a phase; fixed by `Targets`;
+  - the quantifiers lived in proof signatures; fixed by the closed `RingContract`.
+- **Excluded:** per-participant arrivals, physical barrier binding, poll-before-next-arrive,
+  payload visibility, termination, and other `Ring` profiles (named barriers, tail and drain,
+  tokens, previews, several leases).
 
 ## Re-run
 
