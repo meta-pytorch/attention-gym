@@ -164,8 +164,8 @@ def Swizzle.admits : Swizzle → Nat → Nat → Nat → DType → Bool
   | .sw343, lo, hi, base, dt => lo % 128 = 0 && hi % 128 = 0 && base % dt.bytes = 0
   | .unsupported, _, _, _, _ => false
 
-/-- More conservative than `ResolvedBuffer.stage_span`: check the slot, root capacity
-and the effect of the pointer swizzle on the entire interval, not just its outer layout. -/
+/-- Check the slot, root capacity and pointer swizzle on the entire interval.
+Unlike `ResolvedBuffer.stage_span`, these spans include the supplied root address. -/
 def View.span? (v : View) (stage : Nat) : Option Span :=
   match v.layout.stage with
   | [m] =>
