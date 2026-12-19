@@ -276,9 +276,9 @@ def paged_chunk_forward(
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Advance selected state-cache slots with the warpdrive KDA kernels, optionally through
-    replay-backed decode and prefill; ``batch_invariant`` pins the plans of both. A validated
+    the replay-backed packed pass; ``batch_invariant`` pins its plan. A validated
     caller-owned ``out`` receives the output: the plain paged forward stores into it when the
-    kernels run in its dtype, other paths copy into it."""
+    kernels run in its dtype, replay's unpack stores into it and other paths copy into it."""
     require_inference_only(
         (q, k, value, gate, beta, state_cache, *(replay_state or ())),
         "paged_chunk_kda is inference-only; call under torch.no_grad() or torch.inference_mode()",
@@ -298,7 +298,6 @@ def paged_chunk_forward(
         replay_state,
         cu_seqlens=cu_seqlens,
         has_initial_state=has_initial_state,
-        chunk_forward=partial(chunk_forward, scale=scale, **options),
         paged_forward=partial(_paged_chunk_state_forward, scale=scale, **options),
         state_checkpoints=state_checkpoints,
         out=out,

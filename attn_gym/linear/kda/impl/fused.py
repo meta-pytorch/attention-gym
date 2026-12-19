@@ -282,16 +282,20 @@ def paged_chunk_forward(
     state_checkpoints: StateCheckpoints | None = None,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Run paged chunk prefill or replay-backed decode. A validated ``out`` receives a copy of
-    the output."""
+    """Run paged chunk prefill, optionally through the replay-backed packed pass. A validated
+    ``out`` receives the output: replay's unpack stores into it, the plain paged forward's
+    result is copied."""
     _validate_fused_constraints(q, v)
     require_inference_only(
         (q, k, v, gate, beta, state_cache, *(replay_state or ())),
         "paged_chunk_kda is inference-only; call under torch.no_grad() or torch.inference_mode()",
     )
 
+    # batch_invariant only selects the packed schedule, which the paged op always uses;
+    # Triton configurations stay pinned through autotune.
+    del batch_invariant
     if replay_state is not None:
-        validate_output_chunk_grid(replay_chunk_capacity(state_indices.shape[0]), schedule)
+        validate_output_chunk_grid(replay_chunk_capacity(q.shape[0] * q.shape[1], state_indices.shape[0]), schedule)
     return replay_paged_chunk_forward(
         q,
         k,
@@ -304,14 +308,6 @@ def paged_chunk_forward(
         cu_seqlens=cu_seqlens,
         has_initial_state=has_initial_state,
         state_checkpoints=state_checkpoints,
-        chunk_forward=partial(
-            chunk_forward,
-            scale=q.shape[-1] ** -0.5,
-            fastmath=True,
-            autotune=autotune,
-            batch_invariant=batch_invariant,
-            schedule=schedule,
-        ),
         paged_forward=partial(_paged_chunk_state_forward, autotune=autotune, schedule=schedule),
         out=out,
     )

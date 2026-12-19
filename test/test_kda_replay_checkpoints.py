@@ -16,7 +16,6 @@ from attn_gym.linear import (
     copy_replay_tails,
     paged_chunk_kda,
 )
-from attn_gym.linear._delta_rule.replay_ops import chunk_replay_commit_op
 from attn_gym.testing import (
     CHECKPOINT_SENTINEL,
     assert_checkpoints_into_cache_match,
@@ -289,123 +288,6 @@ def test_replay_checkpoints_read_changed_graph_metadata(
         torch.testing.assert_close(saved.state_pool, expected_states, rtol=0, atol=0)
     if execution == "fullgraph":
         assert counter.frame_count == 1
-
-
-@pytest.mark.parametrize("wide_offsets", [False, True])
-@torch.no_grad()
-def test_replay_checkpoint_commit_operator_registration(
-    cuda: None, monkeypatch: pytest.MonkeyPatch, wide_offsets: bool
-) -> None:
-    if wide_offsets:
-        monkeypatch.setattr("attn_gym._backends.triton.utils.force_int64_offsets", True)
-    final_state = torch.randn(4, 1, 128, 128, device="cuda")
-    slots = int32([2, 3, 0, 4])
-    flags = torch.tensor([True, True, True, False], device="cuda")
-    active_counts = int32([63, 17, 0, 0])
-    state_cache = torch.randn(6, 1, 128, 128, device="cuda")
-    replay_count = torch.zeros(6, device="cuda", dtype=torch.int32)
-    saved = sentinel_state_checkpoints([1] * 4, (1, 128, 128))
-    args = (final_state, slots, flags, active_counts, state_cache, replay_count)
-    if not wide_offsets:
-        torch.library.opcheck(chunk_replay_commit_op, (*args, *saved))
-        # Slot 5 is not routed and can receive the checkpoint in the state cache itself.
-        alias = StateCheckpoints(state_cache, saved.checkpoint_positions, int32([5, 0, 0, 0]))
-        torch.library.opcheck(chunk_replay_commit_op, (*args, *alias))
-        saved.state_pool.fill_(CHECKPOINT_SENTINEL)
-    chunk_replay_commit_op(*args, *saved)
-    torch.testing.assert_close(saved.state_pool[1], final_state[0], rtol=0, atol=0)
-    assert torch.all(saved.state_pool[2:] == CHECKPOINT_SENTINEL)
-    assert torch.all(saved.state_pool[0] == CHECKPOINT_SENTINEL)
-
-
-@pytest.mark.parametrize("invalid", ["dtype", "positions", "slots", "pool"])
-def test_raw_replay_checkpoint_commit_rejects_invalid_metadata_without_device_execution(
-    invalid: str,
-) -> None:
-    from attn_gym.linear._delta_rule.triton.paged_replay import commit_paged_chunk_replay
-
-    final_state = torch.empty(2, 1, 128, 128)
-    slots = torch.tensor([1, 2], dtype=torch.int32)
-    active_counts = torch.tensor([63, 63], dtype=torch.int32)
-    state_cache = torch.empty(3, 1, 128, 128)
-    replay_count = torch.zeros(3, dtype=torch.int32)
-    pool = torch.empty_like(state_cache, dtype=torch.float16 if invalid == "dtype" else torch.float32)
-    with pytest.raises((TypeError, ValueError), match="checkpoint"):
-        commit_paged_chunk_replay(
-            final_state,
-            slots,
-            None,
-            active_counts,
-            state_cache,
-            replay_count,
-            None if invalid == "pool" else pool,
-            None if invalid == "positions" else slots,
-            None if invalid == "slots" else slots,
-        )
-
-
-@torch.no_grad()
-def test_replay_checkpoint_commit_writes_a_pool_with_any_unit_head_stride(cuda: None) -> None:
-    # A singleton head may have arbitrary stride even though the pool is dense per slot.
-    final = torch.randn(2, 1, 128, 128, device="cuda")
-    slots = int32([1, 2])
-    counts = int32([63, 63])
-    cache = torch.zeros(3, 1, 128, 128, device="cuda")
-    replay_count = torch.zeros(3, device="cuda", dtype=torch.int32)
-    pool = torch.full((4, 128, 128), CHECKPOINT_SENTINEL, device="cuda").unsqueeze(0).transpose(0, 1)
-    assert pool.is_contiguous() and pool.stride(1) == 4 * 128 * 128
-    saved = StateCheckpoints(pool, int32([1, 1]), int32([3, 1]))
-    chunk_replay_commit_op(final, slots, None, counts, cache, replay_count, *saved)
-    torch.testing.assert_close(pool[[3, 1]], final, rtol=0, atol=0)
-    assert torch.all(pool[[0, 2]] == CHECKPOINT_SENTINEL)
-
-
-@torch.no_grad()
-def test_replay_checkpoint_commit_reuses_runtime_positions(cuda: None, triton_compiles):
-    for sequences, position in ((9, 1), (16, 0), (17, 1024)):
-        final = torch.arange(sequences * 128 * 128, device="cuda", dtype=torch.float32).reshape(sequences, 1, 128, 128)
-        cache = torch.zeros(sequences + 1, 1, 128, 128, device="cuda")
-        slots = torch.arange(1, sequences + 1, device="cuda", dtype=torch.int32)
-        counts = torch.full_like(slots, 63)
-        replay_count = torch.zeros(sequences + 1, device="cuda", dtype=torch.int32)
-        saved = sentinel_state_checkpoints([position] * sequences, (1, 128, 128), spare=0)
-        chunk_replay_commit_op(final, slots, None, counts, cache, replay_count, *saved)
-        if position == 1:
-            torch.testing.assert_close(saved.state_pool[1:], final, rtol=0, atol=0)
-        else:
-            assert torch.all(saved.state_pool == CHECKPOINT_SENTINEL)
-    assert triton_compiles["_commit_state_kernel"] == 1
-
-
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_properties(0).total_memory < 16 * 1024**3,
-    reason="the executed-overflow regression allocates about 8.6 GiB",
-)
-@torch.no_grad()
-def test_replay_checkpoint_commit_executes_offsets_past_int32() -> None:
-    # The last request's first element sits past INT32_MAX: its program must widen before
-    # multiplying by the block size, or its route, count and checkpoint slot lookups wrap.
-    sequences = 2**31 // (128 * 128) + 1
-    final = torch.zeros(sequences, 1, 128, 128, device="cuda")
-    final[-1].normal_()
-    slots = torch.zeros(sequences, device="cuda", dtype=torch.int32)
-    slots[-1] = 1
-    counts = torch.zeros_like(slots)
-    counts[-1] = 63
-    cache = torch.zeros(2, 1, 128, 128, device="cuda")
-    replay_count = int32([63, 63])
-    saved = StateCheckpoints(torch.full_like(cache, CHECKPOINT_SENTINEL), slots.clone(), slots.clone())
-    chunk_replay_commit_op(final, slots, None, counts, cache, replay_count, *saved)
-    torch.testing.assert_close(cache[1], final[-1], rtol=0, atol=0)
-    torch.testing.assert_close(saved.state_pool[1], final[-1], rtol=0, atol=0)
-    assert replay_count[1].item() == 0
-
-    # Reuse the allocation as the checkpoint pool: only its store needs 64-bit addressing.
-    source = torch.randn(1, 1, 128, 128, device="cuda")
-    replay_count.fill_(63)
-    into_last_slot = StateCheckpoints(final, int32([1]), int32([sequences - 1]))
-    chunk_replay_commit_op(source, slots[-1:], None, counts[-1:], cache, replay_count, *into_last_slot)
-    torch.testing.assert_close(final[-1], source[0], rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("execution", ["cuda_graph", "fullgraph"])
@@ -688,6 +570,30 @@ def test_prefix_cache_example_restores_checkpoint_and_replay_tail(
 
     monkeypatch.setitem(example.OPTIONS, "backend", checkpoint_backend)
     assert example.restore_shared_prefix(prefix) == 128
+
+
+@torch.no_grad()
+def test_warpdrive_kda_replay_without_batch_invariance_matches_chunk_kda(requires_blackwell: None) -> None:
+    """Unpinned warpdrive replay (shared KDA prep may run) still commits the boundary state and
+    outputs of an unpinned chunk_kda over the whole stream for one request."""
+    pytest.importorskip("cutlass")
+    opts = {"backend": "warpdrive", "batch_invariant": False}
+    inputs = make_kda_test_inputs(300, heads=2, seed=131, gate_scale=0.1, normalize_qk=True)
+    pool = torch.zeros(3, 2, 128, 128, device="cuda")
+    replay = ReplayState(
+        *(torch.zeros((3, *shape), device="cuda", dtype=dtype) for shape, dtype in ReplayState.slot_layout(2, 128))
+    )
+    steps = ((0, 150), (150, 151), (151, 200), (200, 203), (203, 300))
+    outputs = [
+        paged_chunk_kda(*(x[:, start:end] for x in inputs), pool, int32([2]), kernel_options=opts, replay_state=replay)
+        for start, end in steps
+    ]
+    expected, _ = chunk_kda(*inputs, kernel_options=opts)
+    _, boundary_state = chunk_kda(*(x[:, :256] for x in inputs), output_final_state=True, kernel_options=opts)
+    assert boundary_state is not None
+    assert torch.equal(torch.cat(outputs, 1).view(torch.uint8), expected.view(torch.uint8))
+    assert torch.equal(pool[2].view(torch.uint8), boundary_state[0].view(torch.uint8))
+    assert int(replay.count[2]) == 300 - 256
 
 
 @pytest.mark.parametrize("packed", [False, True], ids=["dense", "packed"])
