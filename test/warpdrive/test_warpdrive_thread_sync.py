@@ -41,6 +41,7 @@ from attn_gym.warpdrive.protocol import fence_skip, teardown_skip
 from attn_gym.warpdrive.ptx_check import (
     UNCHECKED_COPY_DRAIN_FILE,
     check_bulk_copies,
+    check_cluster_arrivals,
     check_tcgen05_sync,
 )
 
@@ -65,6 +66,26 @@ AFTER = "\ttcgen05.fence::after_thread_sync;"
 BEFORE = "\ttcgen05.fence::before_thread_sync;"
 MMA = "\t{ .reg .pred p; setp.ne.b32 p, %r6, 0; tcgen05.mma.cta_group::1.kind::f16 [%r1], %rd2, %rd3, %r4, p; }"
 COMMIT = "\ttcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%r1];"
+
+
+@pytest.mark.parametrize("scope", ["", ".release.cta"])
+def test_cluster_arrivals_match_peer_barriers_by_offset(scope):
+    ptx = _entry(f"""
+        add.s32 %r2, %r1, 160;
+        mapa.shared::cluster.u32 %r3, %r2, 0;
+        mbarrier.arrive{scope}.shared::cluster.b64 _, [%r3], 1;
+        mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%r3], 1;
+        mbarrier.arrive.expect_tx.shared::cluster.b64 _, [%r3], 16;
+        mbarrier.arrive.shared.b64 %rd1, [%r2];
+        add.s32 %r4, %r1, 168;
+        mapa.shared::cluster.u32 %r5, %r4, 0;
+        mbarrier.arrive.shared::cluster.b64 _, [%r5], 1;
+        add.s32 %r6, %r1, 160;
+        mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 %p1, [%r6], 0;
+    """)
+    (finding,) = check_cluster_arrivals(ptx)
+    assert finding.rule == "cluster-arrive"
+    assert "[%r3]" in finding.text and "[%r6]" in finding.origin_text
 
 
 def _rules(*lines: str, **kwargs) -> list[str]:
@@ -481,7 +502,7 @@ def _ptx_findings(build, op, tmp_path):
     """Checker findings in the PTX of an uncached compile of ``op``."""
     text = compile_ptx(tmp_path, build, op)
     sync = check_tcgen05_sync(text, teardown_barrier=TMEM_TEARDOWN_BARRIER_ID)
-    return text, sync + check_bulk_copies(text)
+    return text, sync + check_bulk_copies(text) + check_cluster_arrivals(text)
 
 
 def test_toy_hands_tmem_back_and_forth(requires_blackwell):
@@ -595,7 +616,7 @@ def test_gemm_epilogue_completes_its_loads_before_releasing_the_accumulator(requ
 @pytest.mark.parametrize("pair", [False, True], ids=["cta", "pair"])
 def test_fa4_bwd_ptx_is_fenced(requires_blackwell, tmp_path, pair):
     """The pair's raw dS arrival (``signal_ds``) follows the compute role's tcgen05.ld of S,
-    whose tail the MMA role's dQ overwrites."""
+    whose tail the MMA role's dQ overwrites. It must also publish the peer's dS at cluster scope."""
     pytest.importorskip("flash_attn.cute")
     from attn_gym.warpdrive.examples.fa4_bwd import (
         FlashAttentionBackward,

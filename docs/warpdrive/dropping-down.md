@@ -112,6 +112,16 @@ This supplies **only** the local arrival, not fences or remote targets. `Threads
 from every bound thread. Other sparse counts need an override and your own participation
 and ordering argument.
 
+### Raw signals across CTAs
+
+To publish ordinary writes to a peer, call `warpdrive.arrive_cluster(bar, target)` with the
+local barrier pointer and the target CTA rank. It arrives once, with a cluster release from
+peers and a local release on the target. Pair it with a cluster acquire on the target.
+Lane fences and election remain yours. `ptx_check.check_cluster_arrivals(ptx)` flags plain
+CTA-scoped remote arrivals on cluster-acquired barriers with matching SMEM offsets and indexing
+modes. It cannot match a fixed stage to a dynamic one. It does not check transaction arms or
+hand-offs where both sides use CTA scope.
+
 ### tcgen05 thread-sync fences on raw synchronization
 
 Besides the standard memory-consistency mechanisms, PTX orders one thread's `tcgen05` operation
