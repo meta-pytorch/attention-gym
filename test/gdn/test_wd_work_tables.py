@@ -247,6 +247,105 @@ def test_work_table_reuses_one_compile_across_runtime_shapes():
     assert info.hits + info.misses == len(cases), info
 
 
+# ---- device plan -------------------------------------------------------------------------------
+
+
+def plan_rule(dim):
+    from attn_gym.linear._delta_rule.warpdrive.drivers import gdn
+    from attn_gym.linear._delta_rule.warpdrive.drivers.plan import PlanRule
+
+    return PlanRule.of(gdn.CHAIN_COST_FWD[dim], num_sms(), 64)
+
+
+def run_device_plan(lens, heads, rule, tokens=None, **kwargs):
+    """The table of a device plan over a ``heads``-head pack; ``tokens`` past the lengths pads
+    ``cu_seqlens`` as a CUDA-graph capacity does."""
+    tokens = sum(lens) if tokens is None else tokens
+    return run_uncut(cu_of(lens), heads, 64, plan=rule, plan_heads=heads, tokens=tokens, **kwargs)
+
+
+def device_plan_packs(rule):
+    """Hand-picked packs, both sides of the rule's boundary for one long sequence at a few head
+    counts, and random dead-zone packs: ``(lens, heads, tokens)``."""
+    from attn_gym.linear._delta_rule.warpdrive.drivers.plan import dead_zone
+
+    sms = rule.num_sm
+    cases = [
+        ([5376, 0], 32, 5440),  # capacity padding past a span step (5440 tokens are 85 chunks)
+        ([32768, 0], 32, None),
+        ([16384, 16384], 32, None),
+        ([1000, 2000], 32, None),
+        ([0, 0], 32, None),
+        ([4096, *[100] * 14], 4, None),
+        ([(i * 37) % 501 for i in range(1500)], 1, None),  # past one sequence per thread
+    ]
+    for num_seqs in (2, 4):
+        for heads in (h for h in range(1, sms) if dead_zone(num_seqs, h, sms)):
+            picks = [rule.picks_chain([64 * c, *[0] * (num_seqs - 1)], heads) for c in range(400)]
+            for c in (c for c in range(1, 400) if picks[c] != picks[c - 1]):
+                cases += [
+                    ([64 * c, *[0] * (num_seqs - 1)], heads, None),
+                    ([64 * c - 1, *[0] * (num_seqs - 1)], heads, None),
+                ]
+    gen = torch.Generator().manual_seed(0)
+    for _ in range(100):
+        num_seqs = int(torch.randint(2, 5, (1,), generator=gen))
+        heads = sms // (2 * num_seqs)
+        lens = torch.randint(0, 12000, (num_seqs,), generator=gen).tolist()
+        cases.append((lens, heads, sum(lens) + int(torch.randint(0, 3000, (1,), generator=gen))))
+    return cases
+
+
+@pytest.mark.parametrize("dim", [64, 128])
+def test_device_plan_table_follows_the_rule(dim):
+    """Block 0 builds the uncut table, or where the rule picks the chain an empty one with the
+    scheduler zeroed. A chain pick shows as an empty table where the uncut table has items."""
+    rule = plan_rule(dim)
+    chained = 0
+    for lens, heads, tokens in device_plan_packs(rule):
+        items, count, sched = run_device_plan(lens, heads, rule, tokens)
+        n, rows = uncut_reference(cu_of(lens), heads, 64)
+        assert sched.tolist() == [0] * 4
+        if rule.picks_chain(lens, heads):
+            chained += n > 0
+            assert count.item() == 0 and (items == SENTINEL).all(), (lens, heads)
+        else:
+            assert count.item() == n and items[:n].tolist() == rows, (lens, heads)
+    assert chained > 10
+
+
+def test_checked_device_plan_table_agrees():
+    """The index-checked build decides and builds as the unchecked one: one sequence, one past a
+    thread per sequence, and both choices."""
+    rule = plan_rule(128)
+    for lens, heads in [
+        ([300], 60),
+        ([32768, 0], 32),
+        ([16384, 16384], 32),
+        ([(i * 37) % 501 for i in range(1500)], 1),
+    ]:
+        for x, y in zip(run_device_plan(lens, heads, rule), run_device_plan(lens, heads, rule, checked=True)):
+            assert torch.equal(x, y)
+
+
+def test_device_plan_table_reuses_one_compile_across_dead_zone_shapes():
+    """Lengths, padding, sequence and head counts are runtime values of the device plan's table."""
+    rule = plan_rule(128)
+    wt().compile_work_table.cache_clear()
+    cases = [
+        ([5376, 0], 32, 5440),
+        ([16384, 16384], 32, None),
+        ([1000] * 4, 16, None),
+        ([7] * 3, 20, 64),
+        ([64], 60, None),
+    ]
+    for lens, heads, tokens in cases:
+        run_device_plan(lens, heads, rule, tokens)
+    info = wt().compile_work_table.cache_info()
+    assert info.currsize == 1, info
+    assert info.hits + info.misses == len(cases), info
+
+
 # ---- split planner -----------------------------------------------------------------------------
 
 

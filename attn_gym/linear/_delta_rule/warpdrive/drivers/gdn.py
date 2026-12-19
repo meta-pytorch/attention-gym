@@ -49,7 +49,10 @@ B_T = GDN_B_T
 # 45 vs 100 us uncut, backward 1x1024 H16 70 vs 96 us.
 CHAIN_COST_FWD = {
     64: ChainCost(piece=1.125, overhead_tokens=768),
-    128: ChainCost(piece=1.25, overhead_tokens=1664),
+    # GB300 BF16 dense graph replay, Hv32, 2026-12-18: uncut took 201 -> 736 us for
+    # 8192+0 -> 32768+0 (~46 tokens/us). At 8192+0 the forced plans tied but picking
+    # the chain cost another 20 us. Cover dispatch and model error, not just the IF node.
+    128: ChainCost(piece=1.25, overhead_tokens=1664, device_margin_chunks=(20 * 46 + B_T - 1) // B_T),
 }
 # Two long pieces can win where the general D=128 backward fit always predicts a loss.
 # Fit: GB200 (152 SMs), 2026-12-13, BF16 stateless CUDA-graph train steps, 52–76 sequence-heads
