@@ -6,24 +6,34 @@ heads sharing one KV head on N, so small head groups still fill the 128-row MMA.
 Roles (9 warps by default; 12 warps padded to 3 warpgroups with ``setmaxnreg`` at ``N = 64``)::
 
     warps 0-3         softmax  S -> P (bf16, SMEM), running max/sum, O rescale, epilogue (256 regs at N=64)
-    warp 4            mma      QK(j + 1) then PV(j): S^T = K Q^T, O^T += V^T P^T (72 regs at N=64; 5-7 idle)
+    warp 4            mma      QK / PV: S^T = K Q^T, O^T += V^T P^T (72 regs at N=64; 5-7 idle)
     warps 5-8 (8-11)  gather   subclass-defined: resolves entries and cp.async-fills Q/K/V subtiles (168 regs at N=64)
 
 Channels (one item per CTA)::
 
-    q      Ring(1)       gather -cp.async-> mma           Q (N heads x total_k_dim) in sQ
-    k      Ring(n_k)     gather -cp.async-> mma           (128 entries x 64 dims) K subtiles
-    v      Ring(n_v)     gather -cp.async-> mma           (128 dims x 64 entries) V^T subtiles
-    mask   Ring(4)       gather -> softmax                one validity word per entry
-    s      Ring(2)       mma -UMMA-> softmax              S^T in TMEM
-    p      Ring(2)       softmax -> mma                   P^T in SMEM (smem_async fence)
-    o      Ring(1)       mma -UMMA-> softmax              O^T in TMEM; softmax rescales O(j - 1)
-                                                          before releasing it to PV(j)
+    q      Ring(1)         gather -cp.async-> mma    Q (N heads x total_k_dim) in sQ
+    k      Ring(n_k)       gather -cp.async-> mma    separate: (128 x 64) K subtiles;
+                                                     shared-KV: 32 KiB (128 x 128) K/V^T stages
+    v      Ring(n_v)       gather -cp.async-> mma    separate: (128 x 64) V^T subtiles;
+                                                     shared-KV: optional (128 x 64) RoPE/K-tail slabs
+    mask   Ring(4)         gather -> softmax         one validity word per entry
+    s      Ring(2)         mma -UMMA-> softmax       S^T in TMEM
+    p      Ring(p_stages)  softmax -> mma            P^T in SMEM (smem_async fence)
+    o      Ring(1)         mma -UMMA-> softmax       O^T in TMEM; softmax rescales O(j - 1)
+                                                     before releasing it to PV(j)
 
-The gather issues K(0), then K(j + 1) followed by V(j), the order in which the MMA warp consumes
-them, so neither ring can stall the other. Each gather thread's ``cp.async.mbarrier.arrive.noinc``
-is its arrival on the 128-thread full barrier (``commit(signal=False)``), and the MMA warp issues
-``fence.proxy.async.shared::cta`` after each full wait and before its MMAs read the stage.
+In separate-KV mode (``share_kv=False``), gather issues K(0), then K(j + 1) followed by V(j),
+matching the MMA warp's order. In shared-KV mode (``share_kv=True``, when V aliases a prefix of
+K), each 32 KiB ``k`` stage holds two adjacent SW128 ``[128, 64]`` slabs read K-major as ``K``
+and MN-major as ``V^T`` with zero transpose; ``mma`` holds the ``d_tiles`` stage handles across
+``QK(j) -> PV(j)`` and releases each ``d_tile`` immediately after its ``PV`` completes. When
+SMEM is tight with K-tail / RoPE slabs (``overlap_p_rope=True``), ``sP`` (1 stage) overlaps
+``sR`` (1 stage) with disjoint lifetimes: ``mma`` commits ``S(j)`` before ``softmax`` writes
+``sP(j)`` and holds the last ``R`` handle until after ``PV(j)`` releases ``sP(j)``.
+
+Gather threads publish every ``q``/``k``/``v`` stage via :meth:`SwapABSparseFwdBase.publish`
+(draining their ``cp.async`` group and emitting warpdrive's derived writer-side ``smem_async``
+commit fence before arriving on the full barrier).
 
 Scores, maxima, sinks and split statistics stay in scaled natural-logit units; only a centered
 difference such as ``score - max`` is multiplied by ``log2(e)`` before ``exp2``.
@@ -36,6 +46,7 @@ import math
 
 import cutlass
 import cutlass.utils.blackwell_helpers as sm100_utils
+import torch
 from cutlass import Float32, Int32, Int64, cute
 from cutlass.cute.nvgpu import OperandMajorMode, tcgen05
 
@@ -71,6 +82,7 @@ S_STAGES = 2
 P_STAGES = 2
 MASK_STAGES = 4
 OFFSET_BUFFERS = 3  # V(j) reads block j's offsets/addresses while block j + 1 resolves
+OFFSET_BUFFERS_SHARED = 2  # single-gather needs only double-buffered offsets (no V(s - 1) lag)
 SOFTMAX_WARPS = range(4)
 MMA_WARP = 4
 GATHER_WARPS = range(5, 9)
@@ -100,6 +112,98 @@ def kv_stage_plan(group: int, total_k_dim: int, head_dim_v: int, *, addr_arrays:
         raise ValueError(f"total_k_dim={total_k_dim} with {n} heads leaves {total} K/V stages")
     n_k = min(max(2, total * k_tiles // per_block), total - 2)
     return n_k, total - n_k, ctas
+
+
+def is_prefix_alias(key: torch.Tensor, value: torch.Tensor) -> bool:
+    """Return True when ``value`` aliases ``key[..., :Dv]`` with identical element addresses."""
+    if value.dtype != key.dtype or value.ndim != key.ndim:
+        return False
+    if value.shape[:-1] != key.shape[:-1] or value.shape[-1] > key.shape[-1]:
+        return False
+    if value.data_ptr() != key.data_ptr():
+        return False
+    return all(value.stride(d) == key.stride(d) for d in range(key.ndim) if key.shape[d] > 1)
+
+
+@functools.lru_cache(maxsize=64)
+def shared_kv_stage_plan(
+    group: int,
+    total_k_dim: int,
+    head_dim_v: int,
+    *,
+    addr_arrays: int = 1,
+) -> tuple[int, int, int, bool, int] | None:
+    """Return ``(n_kv, n_r, p_stages, overlap_p_rope, resident_ctas)`` or ``None`` if it cannot fit.
+
+    Each ``kv`` stage is 32 KiB (two adjacent ``[128, 64]`` SW128 slabs = one ``d_tile``).
+    Each ``r`` stage is 16 KiB (one ``[128, 64]`` SW128 RoPE / K-only slab).
+    """
+    n = tile_hq_for(group)
+    k_tiles = total_k_dim // TILE_K
+    v_tiles = head_dim_v // TILE_K
+    r_tiles = k_tiles - v_tiles
+    d_tiles = -(-head_dim_v // TILE_M)
+    if v_tiles <= 0 or r_tiles < 0:
+        return None
+
+    kv_stage = TILE_M * TILE_M * 2  # 32 KiB per d_tile pair
+    r_stage = TILE_M * TILE_K * 2  # 16 KiB per RoPE / K-tail slab
+    p_stage = n * TILE_M * 2  # 4 / 8 / 16 KiB for N = 16 / 32 / 64
+
+    # sQ + sValid + offset/addr arrays + softmax stats + mbarriers/alignment headroom (<= 1 KiB actual).
+    base_fixed = (
+        n * total_k_dim * 2
+        + MASK_STAGES * TILE_M * 4
+        + addr_arrays * OFFSET_BUFFERS_SHARED * TILE_M * 8
+        + 11 * n * 4
+        + 2048
+    )
+    capacity = SmemAllocator.capacity_in_bytes("sm_100")
+
+    # Prefer 2 resident CTAs/SM when half of SMEM holds a full block (plus RoPE if any) with P=2.
+    half = capacity // 2 - 1024
+    r_min = r_stage if r_tiles > 0 else 0
+    n_kv_half = (half - base_fixed - P_STAGES * p_stage - r_min) // kv_stage
+    # N=64's 12-warp setmaxnreg budgets use 63,488 registers/CTA, so only one fits per 65,536-register SM.
+    if n != 64 and n_kv_half >= d_tiles:
+        n_kv = min(n_kv_half, 2 * d_tiles)
+        n_r = 0
+        if r_tiles > 0:
+            rem_r = half - base_fixed - P_STAGES * p_stage - n_kv * kv_stage
+            n_r = max(1, min(2 * r_tiles, rem_r // r_stage))
+        return n_kv, n_r, P_STAGES, False, 2
+
+    # 1 resident CTA/SM: maximize n_kv (capped at 2 * d_tiles), breaking ties in favor of
+    # P_STAGES=2 and non-overlapping R/P.
+    candidates: list[tuple[int, bool, int]] = [
+        (P_STAGES, False, P_STAGES * p_stage + r_min),
+        (1, False, p_stage + r_min),
+    ]
+    if r_tiles > 0 and p_stage <= r_stage:
+        candidates.append((1, True, r_stage))
+
+    best: tuple[int, int, bool, int] | None = None  # (n_kv, p_stages, overlap, pr_bytes)
+    for p_stages, overlap, pr_bytes in candidates:
+        n_kv = min((capacity - base_fixed - pr_bytes) // kv_stage, 2 * d_tiles)
+        if n_kv >= d_tiles and (best is None or n_kv > best[0]):
+            best = (n_kv, p_stages, overlap, pr_bytes)
+
+    if best is None:
+        return None
+    n_kv, p_stages, overlap, _ = best
+    if r_tiles == 0:
+        n_r = 0
+    elif overlap:
+        n_r = 1
+    else:
+        rem_r = capacity - base_fixed - p_stages * p_stage - n_kv * kv_stage
+        n_r = max(1, min(2 * r_tiles, rem_r // r_stage))
+    return n_kv, n_r, p_stages, overlap, 1
+
+
+def can_share_kv(group: int, total_k_dim: int, head_dim_v: int, *, addr_arrays: int = 1) -> bool:
+    """Return True when shared-KV single-gather fits in SMEM for this shape."""
+    return shared_kv_stage_plan(group, total_k_dim, head_dim_v, addr_arrays=addr_arrays) is not None
 
 
 def strided_fake(dtype, shape, *, contiguous: bool = True, divisibility: int = 1):
@@ -155,7 +259,7 @@ class SwapABSparseFwdBase(WarpSpecialized):
         - **Roles**: 9 warps by default (``softmax`` 0-3, ``mma`` 4, ``gather`` 5-8); at
           ``N = 64``, pads to 12 warps with warpgroup-aligned ``setmaxnreg`` budgets
           (``256 / 72 / 168`` on warps ``0-3 / 4 / 8-11``) and tiles the ``O`` rescale into
-          ``4 x 16`` columns so softmax compiles with zero register spills.
+          ``2 x 32`` columns so softmax compiles with zero register spills.
 
     Subclasses call :meth:`init_swapab_9warp` from ``__init__`` and implement ``row_work`` and
     the ``gather`` role (decorated with ``@role(warps=GATHER_WARPS)``).
@@ -168,6 +272,7 @@ class SwapABSparseFwdBase(WarpSpecialized):
         head_dim_v: int,
         *,
         addr_arrays: int = 2,
+        share_kv: bool = False,
         split: bool = False,
         sink_dtype: str | None = None,
         return_lse: bool = False,
@@ -181,9 +286,27 @@ class SwapABSparseFwdBase(WarpSpecialized):
         self.n = tile_hq_for(group)
         self.head_blocks = -(-group // self.n)
         self.k_tiles = total_k_dim // TILE_K
+        self.v_tiles = head_dim_v // TILE_K
+        self.r_tiles = self.k_tiles - self.v_tiles
         self.d_tiles = -(-head_dim_v // TILE_M)  # O tiles; D_v = 64 zero-pads to one tile
-        n_k, n_v, _ = kv_stage_plan(group, total_k_dim, head_dim_v, addr_arrays=addr_arrays)
-        self.kv_stages = (n_k, n_v)
+        self.share_kv = share_kv
+
+        if share_kv:
+            plan = shared_kv_stage_plan(group, total_k_dim, head_dim_v, addr_arrays=addr_arrays)
+            if plan is None:
+                raise ValueError(f"share_kv=True does not fit SMEM for group={group}, D={total_k_dim}, Dv={head_dim_v}")
+            n_kv, n_r, p_stages, overlap_p_rope, resident = plan
+            self.kv_stages = (n_kv, n_r)
+            self.p_stages = p_stages
+            self.overlap_p_rope = overlap_p_rope
+            self.resident_ctas = resident
+        else:
+            n_k, n_v, resident = kv_stage_plan(group, total_k_dim, head_dim_v, addr_arrays=addr_arrays)
+            self.kv_stages = (n_k, n_v)
+            self.p_stages = P_STAGES
+            self.overlap_p_rope = False
+            self.resident_ctas = resident
+
         if self.n == 64:
             # 12 warps (3 warpgroups, 168 default regs -> 504 warpgroup-regs pool): 256 + 72 + 168 = 496 <= 504.
             self.roles = {
@@ -193,19 +316,40 @@ class SwapABSparseFwdBase(WarpSpecialized):
             }
         bf16 = cutlass.BFloat16
         self.smem_plan = SmemPlan()
-        p_buf = self.smem_plan.buffer("P", bf16, align=1024)
-        self.smem_plan.buffer("Q", bf16, align=1024)
-        k_buf = self.smem_plan.buffer("K", bf16, align=1024)
-        v_buf = self.smem_plan.buffer("V", bf16, align=1024)
-        mask_buf = self.smem_plan.buffer("Valid", Int32)
         # Generic cp.async writers drain their copy group and emit warpdrive's smem_async
         # commit fence before arriving on each Q/K/V full barrier.
-        self.q = Ring(1, Threads, Umma, commit_fence="smem_async")
-        self.k = Ring(n_k, Threads, Umma, buffer=k_buf)
-        self.v = Ring(n_v, Threads, Umma, buffer=v_buf)
+        if share_kv:
+            n_kv, n_r = self.kv_stages
+            if self.r_tiles > 0 and self.overlap_p_rope:
+                r_buf = self.smem_plan.buffer("R", bf16, align=1024)
+                p_buf = self.smem_plan.buffer("P", bf16, align=1024, overlaps=r_buf)
+            else:
+                p_buf = self.smem_plan.buffer("P", bf16, align=1024)
+                r_buf = self.smem_plan.buffer("R", bf16, align=1024) if self.r_tiles > 0 else None
+            self.smem_plan.buffer("Q", bf16, align=1024)
+            k_buf = self.smem_plan.buffer("K", bf16, align=1024)
+            v_buf = self.smem_plan.buffer("V", bf16, align=1024, overlaps=k_buf)
+            mask_buf = self.smem_plan.buffer("Valid", Int32)
+
+            self.q = Ring(1, Threads, Umma, commit_fence="smem_async")
+            self.k = Ring(n_kv, Threads, Umma, buffer={"K": k_buf, "V": v_buf})
+            # Reuse `v` channel for optional RoPE/K-tail slabs (r_tiles > 0) when share_kv=True.
+            self.v = Ring(max(1, n_r), Threads, Umma, buffer=r_buf)
+        else:
+            n_k, n_v = self.kv_stages
+            p_buf = self.smem_plan.buffer("P", bf16, align=1024)
+            self.smem_plan.buffer("Q", bf16, align=1024)
+            k_buf = self.smem_plan.buffer("K", bf16, align=1024)
+            v_buf = self.smem_plan.buffer("V", bf16, align=1024)
+            mask_buf = self.smem_plan.buffer("Valid", Int32)
+
+            self.q = Ring(1, Threads, Umma, commit_fence="smem_async")
+            self.k = Ring(n_k, Threads, Umma, buffer=k_buf)
+            self.v = Ring(n_v, Threads, Umma, buffer=v_buf)
+
         self.mask = Ring(MASK_STAGES, Threads, Threads, buffer=mask_buf)
         self.s = Ring(S_STAGES, Umma, Threads, release_fence="tmem_load")
-        self.p = Ring(P_STAGES, Threads, Umma, buffer=p_buf)  # derived smem_async commit fence
+        self.p = Ring(self.p_stages, Threads, Umma, buffer=p_buf)  # derived smem_async commit fence
         self.o = Ring(1, Umma, Threads, release_fence="tmem_store")
         self.gather_sync = NamedBarrier(threads=128)
         self.softmax_sync = NamedBarrier(threads=128)
@@ -215,7 +359,7 @@ class SwapABSparseFwdBase(WarpSpecialized):
 
     @cute.jit
     def make_mmas_and_layouts(self):
-        """Construct ``(mma_qk, mma_pv, sQ_layout, sK_layout, sV_layout, sP_layout)``."""
+        """Construct ``(mma_qk, mma_pv, sQ_layout, sK_layout, sV_layout, sR_layout, sP_layout)``."""
         bf16 = cutlass.BFloat16
         n = self.n
         one = tcgen05.CtaGroup.ONE
@@ -224,16 +368,28 @@ class SwapABSparseFwdBase(WarpSpecialized):
         # in neither V nor P: both MN-major.
         mma_qk = sm100_utils.make_trivial_tiled_mma(bf16, bf16, major.K, major.K, Float32, one, (TILE_M, n))
         mma_pv = sm100_utils.make_trivial_tiled_mma(bf16, bf16, major.MN, major.MN, Float32, one, (TILE_M, n))
-        tiler = (TILE_M, n, TILE_K)
-        n_k, n_v = self.kv_stages
-        sQ_layout = sm100_utils.make_smem_layout_b(mma_qk, tiler, bf16, self.k_tiles)
-        sK_layout = sm100_utils.make_smem_layout_a(mma_qk, tiler, bf16, n_k)
-        sV_layout = sm100_utils.make_smem_layout_a(mma_pv, tiler, bf16, n_v)
-        sP_layout = sm100_utils.make_smem_layout_b(mma_pv, (None, n, TILE_M), bf16, P_STAGES)
-        return mma_qk, mma_pv, sQ_layout, sK_layout, sV_layout, sP_layout
+        tiler_k = (TILE_M, n, TILE_K)
+        sQ_layout = sm100_utils.make_smem_layout_b(mma_qk, tiler_k, bf16, self.k_tiles)
+        sP_layout = sm100_utils.make_smem_layout_b(mma_pv, (None, n, TILE_M), bf16, self.p_stages)
+        if cutlass.const_expr(self.share_kv):
+            n_kv, n_r = self.kv_stages
+            tiler_kv = (TILE_M, n, TILE_M)  # 32 KiB = two adjacent [128, 64] SW128 slabs
+            sK_layout = sm100_utils.make_smem_layout_a(mma_qk, tiler_kv, bf16, n_kv)
+            sV_layout = sm100_utils.make_smem_layout_a(mma_pv, tiler_kv, bf16, n_kv)
+            sR_layout = (
+                sm100_utils.make_smem_layout_a(mma_qk, tiler_k, bf16, n_r)
+                if cutlass.const_expr(self.r_tiles > 0)
+                else None
+            )
+        else:
+            n_k, n_v = self.kv_stages
+            sK_layout = sm100_utils.make_smem_layout_a(mma_qk, tiler_k, bf16, n_k)
+            sV_layout = sm100_utils.make_smem_layout_a(mma_pv, tiler_k, bf16, n_v)
+            sR_layout = None
+        return mma_qk, mma_pv, sQ_layout, sK_layout, sV_layout, sR_layout, sP_layout
 
     @cute.jit
-    def begin_swapab_smem(self, bound, sQ_layout, sK_layout, sV_layout, sP_layout):
+    def begin_swapab_smem(self, bound, sQ_layout, sK_layout, sV_layout, sR_layout, sP_layout):
         """Initialize roles and allocate the shared softmax/stats SMEM buffers."""
         layouts = {
             "P": sP_layout,
@@ -242,6 +398,8 @@ class SwapABSparseFwdBase(WarpSpecialized):
             "V": sV_layout,
             "Valid": cute.make_layout((TILE_M, MASK_STAGES)),
         }
+        if cutlass.const_expr(self.share_kv and self.r_tiles > 0):
+            layouts["R"] = sR_layout
         smem = self.begin_roles(work=bound, layouts=layouts)
         n = self.n
         f32_vec = cute.make_layout((n,))
@@ -249,6 +407,7 @@ class SwapABSparseFwdBase(WarpSpecialized):
             "sQ": self.buffer("Q"),
             "sK": self.buffer("K"),
             "sV": self.buffer("V"),
+            "sR": self.buffer("R") if cutlass.const_expr(self.share_kv and self.r_tiles > 0) else None,
             "sP": self.buffer("P"),
             "sValid": self.buffer("Valid"),
             "sBlockMax": smem.allocate_tensor(Float32, cute.make_layout((4, n), stride=(n, 1)), 16),
@@ -325,54 +484,135 @@ class SwapABSparseFwdBase(WarpSpecialized):
         tmem: Tmem,
         me: Local,
     ):
-        """Issue ``QK(j + 1)`` ahead of ``PV(j)`` into TMEM ``S`` and ``O`` for each work item."""
+        """Issue ``QK`` and ``PV`` into TMEM ``S`` and ``O`` for each work item."""
         mma_qk, mma_pv = params.mma_qk, params.mma_pv
         qk_atom = cute.make_mma_atom(mma_qk.op)
         pv_atom = cute.make_mma_atom(mma_pv.op)
         tCrQ = mma_qk.make_fragment_B(params.sQ)
-        k = k.views(K=StageView(mma_qk.make_fragment_A(params.sK), axis=3))
-        v = v.views(V=StageView(mma_pv.make_fragment_A(params.sV), axis=3))
         p = p.views(P=StageView(mma_pv.make_fragment_B(params.sP), axis=3))
         tStS, tOtO = self.tmem_tensors(params, tmem)
         k_blocks = TILE_K // MMA_K
-        while work.valid:
-            w = self.row_work(params, work.item, me.lane)
-            if w.n_blocks > 0:
-                qh = q.wait()
-                k, s = self.issue_qk(qk_atom, tCrQ, tStS, k, s, k_blocks)
-                for j in cutlass.range(w.n_blocks, unroll=1):
-                    if j + 1 < w.n_blocks:
-                        k, s = self.issue_qk(qk_atom, tCrQ, tStS, k, s, k_blocks)
-                    ph = p.wait()
-                    oh = o.acquire()
-                    for dt in cutlass.range_constexpr(self.d_tiles):
-                        acc = tOtO[None, None, None, dt]
-                        for half in cutlass.range_constexpr(TILE_M // TILE_K):
-                            vh = v.wait()
-                            for i in cutlass.range_constexpr(k_blocks):
-                                if cutlass.const_expr(half == 0 and i == 0):
+
+        if cutlass.const_expr(self.share_kv):
+            k = k.views(
+                K=StageView(mma_qk.make_fragment_A(params.sK), axis=3),
+                V=StageView(mma_pv.make_fragment_A(params.sV), axis=3),
+            )
+            if cutlass.const_expr(self.r_tiles > 0):
+                v = v.views(R=StageView(mma_qk.make_fragment_A(params.sR), axis=3))
+            pv_steps = TILE_M // MMA_K
+            while work.valid:
+                w = self.row_work(params, work.item, me.lane)
+                if w.n_blocks > 0:
+                    qh = q.wait()
+                    for j in cutlass.range(w.n_blocks, unroll=1):
+                        # QK(j): consume d_tiles of 32 KiB KV stages and hold handles for PV(j).
+                        sh = s.acquire()
+                        acc_s = tStS[None, None, None, sh.index]
+                        k_handles = []
+                        for dt in cutlass.range_constexpr(self.d_tiles):
+                            kh = k.wait()
+                            for c2 in cutlass.range_constexpr(2):
+                                kt = dt * 2 + c2
+                                if cutlass.const_expr(kt < self.v_tiles):
+                                    for i in cutlass.range_constexpr(k_blocks):
+                                        qk_atom.set(tcgen05.Field.ACCUMULATE, kt > 0 or i > 0)
+                                        cute.gemm(
+                                            qk_atom,
+                                            acc_s,
+                                            kh.view("K", None, None, c2 * k_blocks + i, read=True, by="umma"),
+                                            tCrQ[None, None, i, kt],
+                                            acc_s,
+                                        )
+                            k_handles.append(kh)
+                        last_rh = None
+                        if cutlass.const_expr(self.r_tiles > 0):
+                            for rt in cutlass.range_constexpr(self.r_tiles):
+                                rh = v.wait()
+                                kt = self.v_tiles + rt
+                                for i in cutlass.range_constexpr(k_blocks):
+                                    qk_atom.set(tcgen05.Field.ACCUMULATE, True)
+                                    cute.gemm(
+                                        qk_atom,
+                                        acc_s,
+                                        rh.view("R", None, None, i, read=True, by="umma"),
+                                        tCrQ[None, None, i, kt],
+                                        acc_s,
+                                    )
+                                if cutlass.const_expr(self.overlap_p_rope and rt == self.r_tiles - 1):
+                                    last_rh = rh
+                                else:
+                                    rh.release()
+                        sh.commit()
+
+                        # PV(j): reuse held KV stages MN-major as V^T, releasing each d_tile immediately.
+                        ph = p.wait()
+                        oh = o.acquire()
+                        for dt in cutlass.range_constexpr(self.d_tiles):
+                            kh = k_handles[dt]
+                            acc_o = tOtO[None, None, None, dt]
+                            for step in cutlass.range_constexpr(pv_steps):
+                                if cutlass.const_expr(step == 0):
                                     pv_atom.set(tcgen05.Field.ACCUMULATE, j > 0)
                                 cute.gemm(
                                     pv_atom,
-                                    acc,
-                                    vh.view("V", None, None, i),
-                                    ph.view("P", None, None, half * k_blocks + i),
-                                    acc,
+                                    acc_o,
+                                    kh.view("V", None, None, step, read=True, by="umma"),
+                                    ph.view("P", None, None, step, read=True, by="umma"),
+                                    acc_o,
                                 )
                                 pv_atom.set(tcgen05.Field.ACCUMULATE, True)
-                            vh.release()
-                    ph.release()
-                    oh.commit()
-                qh.release()
-            else:
-                with o.produce():  # the epilogue's O epoch, with no MMA behind it
-                    pass
-            work.advance()
+                            kh.release()
+                        ph.release()
+                        if cutlass.const_expr(self.overlap_p_rope):
+                            last_rh.release()
+                        oh.commit()
+                    qh.release()
+                else:
+                    with o.produce():  # the epilogue's O epoch, with no MMA behind it
+                        pass
+                work.advance()
+        else:
+            k = k.views(K=StageView(mma_qk.make_fragment_A(params.sK), axis=3))
+            v = v.views(V=StageView(mma_pv.make_fragment_A(params.sV), axis=3))
+            while work.valid:
+                w = self.row_work(params, work.item, me.lane)
+                if w.n_blocks > 0:
+                    qh = q.wait()
+                    k, s = self.issue_qk(qk_atom, tCrQ, tStS, k, s, k_blocks)
+                    for j in cutlass.range(w.n_blocks, unroll=1):
+                        if j + 1 < w.n_blocks:
+                            k, s = self.issue_qk(qk_atom, tCrQ, tStS, k, s, k_blocks)
+                        ph = p.wait()
+                        oh = o.acquire()
+                        for dt in cutlass.range_constexpr(self.d_tiles):
+                            acc = tOtO[None, None, None, dt]
+                            for half in cutlass.range_constexpr(TILE_M // TILE_K):
+                                vh = v.wait()
+                                for i in cutlass.range_constexpr(k_blocks):
+                                    if cutlass.const_expr(half == 0 and i == 0):
+                                        pv_atom.set(tcgen05.Field.ACCUMULATE, j > 0)
+                                    cute.gemm(
+                                        pv_atom,
+                                        acc,
+                                        vh.view("V", None, None, i),
+                                        ph.view("P", None, None, half * k_blocks + i),
+                                        acc,
+                                    )
+                                    pv_atom.set(tcgen05.Field.ACCUMULATE, True)
+                                vh.release()
+                        ph.release()
+                        oh.commit()
+                    qh.release()
+                else:
+                    with o.produce():  # the epilogue's O epoch, with no MMA behind it
+                        pass
+                work.advance()
         return q, k, v, s, p, o, work
 
     @cute.jit
     def issue_qk(self, atom, tCrQ, tStS, k: Consumer, s: Producer, k_blocks: cutlass.Constexpr[int]):
-        """Issue one block's ``S^T = K Q^T`` over the K subtiles."""
+        """Issue one block's ``S^T = K Q^T`` over the K subtiles (separate-KV path)."""
         sh = s.acquire()
         acc = tStS[None, None, None, sh.index]
         for kt in cutlass.range_constexpr(self.k_tiles):
@@ -412,8 +652,9 @@ class SwapABSparseFwdBase(WarpSpecialized):
         thr_t2r = t2r.get_slice(tidx)
         vec_layout = thr_t2r.partition_D(tS_0).layout
         vec_size = cute.cosize(vec_layout)
-        # At N=64, tile O rescale into 4 x 16-col TMEM ops so acc fits beside the 64 live row_sums.
-        o_sub_cols = 16 if n == 64 else n
+        # At N=64, tile O rescale into 2 x 32-col TMEM ops (sub-outer) to halve TMEM round trips
+        # and reuse hoisted sAlpha across d_tiles with zero register spills.
+        o_sub_cols = 32 if n == 64 else n
         o_subs = n // o_sub_cols
         tO_sub0 = cute.local_tile(tOtO[(None, None), 0, 0, 0], (TILE_M, o_sub_cols), (0, 0))
         rep_o = tcgen05.Repetition(o_sub_cols)
@@ -480,17 +721,20 @@ class SwapABSparseFwdBase(WarpSpecialized):
                     row_sum[h] = row_sum[h] * params.sAlpha[h] + prob
                     probs[h] = prob.to(cutlass.BFloat16)
                 with p.produce() as ph:
-                    sP_view = cute.composition(ph.data, sP_view_layout)
+                    sP_view = cute.composition(ph.view(write=True), sP_view_layout)
                     cute.autovec_copy(probs, thr_r2s_p.partition_D(sP_view))
                 if j > 0:
                     oh = o.wait()
-                    rescale = cutlass.Boolean(False)
-                    for h in cutlass.range_constexpr(n):
-                        rescale = rescale | (params.sAlpha[h] != Float32(1.0))
-                    if rescale:
-                        for dt in cutlass.range_constexpr(self.d_tiles):
-                            tO = tOtO[(None, None), 0, 0, dt]
-                            for sub in cutlass.range_constexpr(o_subs):
+                    for sub in cutlass.range_constexpr(o_subs):
+                        alpha_sub = cute.make_rmem_tensor(vec_o_layout, Float32)
+                        rescale = cutlass.Boolean(False)
+                        for h in cutlass.range_constexpr(o_sub_cols):
+                            a = params.sAlpha[sub * o_sub_cols + h]
+                            alpha_sub[h] = a
+                            rescale = rescale | (a != Float32(1.0))
+                        if rescale:
+                            for dt in cutlass.range_constexpr(self.d_tiles):
+                                tO = tOtO[(None, None), 0, 0, dt]
                                 acc = cute.make_rmem_tensor(vec_o_layout, Float32)
                                 tO_sub = (
                                     tO
@@ -500,7 +744,7 @@ class SwapABSparseFwdBase(WarpSpecialized):
                                 cute.copy(t2r_o, thr_t2r_o.partition_S(tO_sub), acc)
                                 cute.arch.fence_view_async_tmem_load()
                                 for h in cutlass.range_constexpr(o_sub_cols):
-                                    acc[h] = acc[h] * params.sAlpha[sub * o_sub_cols + h]
+                                    acc[h] = acc[h] * alpha_sub[h]
                                 cute.copy(r2t_o, acc, thr_r2t_o.partition_D(tO_sub))
                     oh.release()
             o = self.epilogue(params, w, o, tOtO, t2r, thr_t2r, vec_layout, row_sum, tidx, lane, warp)
