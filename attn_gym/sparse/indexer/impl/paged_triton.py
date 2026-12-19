@@ -9,7 +9,7 @@ import torch
 import triton
 import triton.language as tl
 
-from attn_gym._backends.arch import SM100_KERNELS_REQUIREMENT, runs_sm100_kernels
+from attn_gym._backends.arch import SM100_KERNELS_REQUIREMENT, get_device_properties, runs_sm100_kernels
 from attn_gym._backends.triton.utils import (
     _document_ids,
     can_use_tma,
@@ -401,22 +401,13 @@ def launch(
     causal=True,
 ):
     """Score paged keys in slabs and return sequence-local Top-K IDs with -1 padding."""
-    capability = torch.cuda.get_device_capability(query.device)
+    properties = get_device_properties(query.device)
+    capability = (properties.major, properties.minor)
     if torch.version.hip or capability[0] < 8:
         raise ValueError("paged_lightning_indexer requires an SM80+ NVIDIA GPU.")
-    mxfp8 = q_scale is not None or k_scale is not None
+    # The operator's check_paged_indexer owns precision: scales come in pairs, with E4M3FN Q/K.
+    mxfp8 = q_scale is not None
     if mxfp8:
-        from ..validation import validate_precision
-
-        validate_precision(
-            query,
-            key_cache,
-            weights,
-            q_scale,
-            k_scale,
-            paged=True,
-            batch_invariant=batch_invariant,
-        )
         if backend != "cute" or not runs_sm100_kernels(capability):
             raise ValueError(f"fused paged MXFP8 scoring requires the CuTe backend on {SM100_KERNELS_REQUIREMENT}.")
         if not compact_mxfp8_layout(query, key_cache, weights, block_table, seqused_k, query_positions):

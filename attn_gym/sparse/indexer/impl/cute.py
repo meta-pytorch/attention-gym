@@ -15,13 +15,12 @@ import torch
 
 from attn_gym._backends.arch import (
     SM100_KERNELS_REQUIREMENT,
+    device_runs_sm100_kernels,
     get_device_properties,
-    runs_sm100_kernels,
 )
 from attn_gym._backends.cute import (
     TMA_ALIGNMENT_BYTES,
     tensor_supports_contiguous_dim,
-    tensor_supports_tma,
 )
 from attn_gym._backends.cute.utils import cute_dtype, initialized_cuda_device, requires_int64_abi
 from attn_gym.utils import cdiv
@@ -183,11 +182,27 @@ def _compile_topk_kernel(operation, has_candidate_bounds: bool) -> Callable[...,
     )
 
 
+def _tma_aligned_ignoring_singletons(tensor: torch.Tensor) -> bool:
+    """Unit last stride, aligned base, and aligned strides on every non-singleton outer mode.
+
+    Singleton strides address no other slice; TVM-FFI normalizes them for TMA.
+    """
+    element_size = tensor.element_size()
+    return (
+        tensor.stride(-1) == 1
+        and tensor.data_ptr() % TMA_ALIGNMENT_BYTES == 0
+        and all(
+            size == 1 or stride * element_size % TMA_ALIGNMENT_BYTES == 0
+            for size, stride in zip(tensor.shape[:-1], tensor.stride()[:-1])
+        )
+    )
+
+
 def _validate(q: torch.Tensor, k: torch.Tensor) -> None:
     """Validate SM100-family kernel limits and Q/K base alignment.
 
-    Ranks, shape agreement, devices, dtype agreement, and ``topk``/``compress_ratio``
-    are checked by the public ``lightning_indexer`` API.
+    Ranks, positive shapes and their agreement, devices, and dtype agreement are checked by
+    the operator's ``check_indexer``.
     """
     _, queries, heads, head_dim = q.shape
     if queries > _MAX_SEQUENCE:
@@ -201,15 +216,12 @@ def _validate(q: torch.Tensor, k: torch.Tensor) -> None:
         raise ValueError("MXFP8 CuTe indexing requires H in {32, 64} and D=128")
     if q.dtype not in (torch.float16, torch.bfloat16, torch.float8_e4m3fn):
         raise TypeError(f"q must be float16, bfloat16 or float8_e4m3fn, got {q.dtype}")
-    # Singleton strides do not address another slice; TVM-FFI normalizes them for TMA.
-    if any(tensor.numel() and not tensor_supports_tma(tensor.squeeze()) for tensor in (q, k)):
+    if any(tensor.numel() and not _tma_aligned_ignoring_singletons(tensor) for tensor in (q, k)):
         raise ValueError(
             f"q and k require unit last strides and {TMA_ALIGNMENT_BYTES}-byte aligned "
             "bases and non-singleton outer strides"
         )
-    properties = get_device_properties(q.device)
-    capability = (properties.major, properties.minor)
-    if not runs_sm100_kernels(capability):
+    if not device_runs_sm100_kernels(q.device):
         raise RuntimeError(f"this tcgen05 kernel requires {SM100_KERNELS_REQUIREMENT}")
 
 
@@ -283,7 +295,8 @@ def launch(
             score_kernel = _compile_scores(*score_args, weights.stride(-1) == 1, packed)
         topk_kernel = _compile_topk(topk, causal, compress_ratio, use_int64_offsets, deterministic, packed)
 
-    q, k, weights = q.detach(), k.detach(), weights.detach()
+    if q.requires_grad or k.requires_grad or weights.requires_grad:
+        q, k, weights = q.detach(), k.detach(), weights.detach()
     scale = cutlass.Float32(1.0 / math.sqrt(heads * head_dim))
     total_pairs = batch * cdiv(tokens, 2)
     operands = (q, k, weights, q_scale, k_scale) if scaled else (q, k, weights)

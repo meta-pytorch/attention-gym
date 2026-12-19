@@ -5,11 +5,10 @@ from typing import Literal, NamedTuple, TypedDict
 import torch
 from torch import Tensor
 
-from attn_gym._cu_seqlens import validate_cu_seqlens_pair
 from attn_gym.types import Impl, KernelOptionSpec, resolve_impl, validate_kernel_options
 
 from .ops import _indexer_op
-from .validation import unpack_block_scales, validate_dense_candidate_count, validate_precision
+from .validation import check_indexer, unpack_block_scales
 
 
 class BlockScales(NamedTuple):
@@ -35,7 +34,7 @@ KERNEL_OPTION_SPEC: KernelOptionSpec = {
 }
 
 
-def _validate_inputs(
+def _check_argument_types(
     q: Tensor,
     k: Tensor,
     weights: Tensor,
@@ -44,70 +43,18 @@ def _validate_inputs(
     compress_ratio: int,
     cu_seqlens: Tensor | None,
     cu_seqlens_k: Tensor | None,
-    q_scale: Tensor | None,
-    k_scale: Tensor | None,
 ) -> None:
-    """Validate metadata without synchronizing or inspecting tensor values."""
-    # --- type checks ---
-    for name, tensor in {"q": q, "k": k, "weights": weights}.items():
-        if not isinstance(tensor, torch.Tensor):
+    """Check the Python types the operator schema would otherwise coerce or reject opaquely."""
+    optional = {"cu_seqlens": cu_seqlens, "cu_seqlens_k": cu_seqlens_k}
+    for name, tensor in {"q": q, "k": k, "weights": weights, **optional}.items():
+        if not isinstance(tensor, torch.Tensor) and (tensor is not None or name not in optional):
             raise TypeError(f"{name} must be a torch.Tensor, got {type(tensor).__name__}.")
-
     if not isinstance(topk, int) or isinstance(topk, bool):
         raise TypeError(f"topk must be a Python int, got {type(topk).__name__}.")
-
     if not isinstance(causal, bool):
         raise TypeError(f"causal must be a bool, got {type(causal).__name__}.")
-
     if not isinstance(compress_ratio, int) or isinstance(compress_ratio, bool):
         raise TypeError(f"compress_ratio must be a Python int, got {type(compress_ratio).__name__}.")
-    if compress_ratio < 1:
-        raise ValueError(f"compress_ratio must be positive, got {compress_ratio}.")
-    if compress_ratio != 1 and not causal:
-        raise ValueError("compress_ratio != 1 requires causal selection; pass causal=True.")
-
-    # --- ndim ---
-    if q.ndim != 4:
-        raise ValueError(f"q must have shape [B, T, H, D], got {list(q.shape)}.")
-    if k.ndim != 3:
-        raise ValueError(f"k must have shape [B, S, D], got {list(k.shape)}.")
-    if weights.ndim != 3:
-        raise ValueError(f"weights must have shape [B, T, H], got {list(weights.shape)}.")
-
-    batch, queries, heads, head_dim = q.shape
-    candidates = k.shape[1]
-
-    # --- positive dimensions ---
-    if min(batch, queries, heads, head_dim) <= 0:
-        raise ValueError("All q dimensions must be positive.")
-
-    # --- shape agreement ---
-    if k.shape[0] != batch or k.shape[2] != head_dim:
-        raise ValueError(f"k must have shape [B={batch}, S, D={head_dim}], got {list(k.shape)}.")
-    if tuple(weights.shape) != (batch, queries, heads):
-        raise ValueError(f"weights must have shape {[batch, queries, heads]}, got {list(weights.shape)}.")
-
-    # --- dtype and optional FP8 scales ---
-    validate_precision(q, k, weights, q_scale, k_scale)
-
-    # --- device ---
-    if k.device != q.device:
-        raise ValueError(f"k must be on the same device as q, but got {k.device} and {q.device}.")
-    if weights.device != q.device:
-        raise ValueError(f"weights must be on the same device as q, but got {weights.device} and {q.device}.")
-
-    # --- topk range ---
-    if topk < 0:
-        raise ValueError(f"topk must be non-negative, got {topk}.")
-
-    if q_scale is not None and (cu_seqlens is not None or cu_seqlens_k is not None):
-        raise ValueError("MXFP8 indexing does not support packed cu_seqlens.")
-    validate_cu_seqlens_pair(cu_seqlens, cu_seqlens_k, batch=batch, device=q.device)
-
-    # Packed pools contain the sum of independently floored document lengths.
-    # Their device-resident offsets and per-document counts are caller invariants.
-    if cu_seqlens is None:
-        validate_dense_candidate_count(queries, candidates, compress_ratio)
 
 
 def lightning_indexer(
@@ -235,38 +182,29 @@ def lightning_indexer(
 
     selected_impl = resolve_impl(impl)
     q_scale, k_scale = unpack_block_scales(scales)
-    _validate_inputs(q, k, weights, topk, causal, compress_ratio, cu_seqlens, cu_seqlens_k, q_scale, k_scale)
+    _check_argument_types(q, k, weights, topk, causal, compress_ratio, cu_seqlens, cu_seqlens_k)
     options = validate_kernel_options(kernel_options, KERNEL_OPTION_SPEC, op_name="lightning_indexer")
-    match selected_impl:
-        case Impl.REFERENCE:
-            from .impl import reference
+    # The reference honors the math, not the kernel options.
+    batch_invariant = options["batch_invariant"] and selected_impl == Impl.FUSED
+    args = (
+        q,
+        k,
+        weights,
+        topk,
+        causal,
+        compress_ratio,
+        options["backend"] or "auto",
+        cu_seqlens,
+        cu_seqlens_k,
+        q_scale,
+        k_scale,
+    )
+    if selected_impl == Impl.REFERENCE:
+        # The fused operator runs this check itself.
+        check_indexer(*args, fused=False, batch_invariant=False)
+        from .impl import reference
 
-            return reference.launch(
-                q,
-                k,
-                weights,
-                topk,
-                causal,
-                compress_ratio,
-                cu_seqlens,
-                cu_seqlens_k,
-                q_scale,
-                k_scale,
-            )
-        case Impl.FUSED:
-            if not q.is_cuda:
-                raise ValueError("the fused lightning_indexer requires CUDA tensors")
-            return _indexer_op(
-                q,
-                k,
-                weights,
-                topk,
-                causal,
-                compress_ratio,
-                options["backend"] or "auto",
-                cu_seqlens,
-                cu_seqlens_k,
-                q_scale,
-                k_scale,
-                batch_invariant=options["batch_invariant"],
-            )
+        return reference.launch(q, k, weights, topk, causal, compress_ratio, cu_seqlens, cu_seqlens_k, q_scale, k_scale)
+    if not q.is_cuda:
+        raise ValueError("the fused lightning_indexer requires CUDA tensors")
+    return _indexer_op(*args, batch_invariant=batch_invariant)
