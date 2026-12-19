@@ -34,9 +34,11 @@ class ProtocolError(Exception):
 #             which reports the kernel unverified instead of checking them
 #   bounds    tensor indices inside the block are not checked in a checked=True build
 #   copy-drain  one native S-to-T copy is identified in line-info PTX for the teardown check
+#   raw-buffer  self.buffer() calls inside the block are left off the unbound buffer list
+#             (alias.unbound_buffers); describe() marks a site that waived none in any role stale
 # Use a span across a counted loop. ``signal=False`` omits the signal, not the handle close.
 # Leave alias accesses unannotated, carry a Token, or use raw barriers.
-CHECKS = ("tma", "fence", "liveness", "bounds", "copy-drain")
+CHECKS = ("tma", "fence", "liveness", "bounds", "copy-drain", "raw-buffer")
 
 
 @dataclass
@@ -365,8 +367,9 @@ class Event:
 
     ``where`` lists enclosing dynamic regions outermost first as ``(block key, kind)``:
     ``loop`` for ``scf.for``/``scf.while``, ``if`` or ``other``. ``open`` holds the active
-    handle records. ``opted_out`` marks an access inside ``unchecked("fence")`` or a channel or
-    barrier op inside ``unchecked("liveness")``.
+    handle records. ``opted_out`` marks an access inside ``unchecked("fence")``, a channel or
+    barrier op inside ``unchecked("liveness")``, or an ``unbound_buffer`` (a ``self.buffer()``
+    call outside the buffer's channels) inside ``unchecked("raw-buffer")``.
     """
 
     kind: str
@@ -463,6 +466,8 @@ class RoleTrace:
         self.open_turns: set[str] = set()  # turnstiles whose turn this role holds here
         self.instance = instance  # a shared body's runtime instance index (kernel._dispatch)
         self.instances = instances  # the instances this trace stands for
+        self.channels: frozenset[str] = frozenset()  # the channels the role binds (kernel._dispatch)
+        self.raw = False  # a raw role (kernel._dispatch)
         # The role issues tcgen05 operations (a Tmem or Umma role): its managed waits and
         # signals take the tcgen05 thread-sync fences (thread_sync.before_sync/after_sync).
         self.tcgen05 = False
@@ -493,6 +498,8 @@ class RoleTrace:
         elif kind in ("op", "barrier", "barrier_arrive"):
             what = data.get("chan") or getattr(data.get("barrier"), "name", "named barrier")
             opted_out = self.opt_out("liveness", f"{what} at {site}")
+        elif kind == "unbound_buffer":
+            opted_out = self.opt_out("raw-buffer", f"self.buffer({data['buffer']!r}) at {site}")
         ev = Event(kind, data, site, self.where(), tuple(self.open), opted_out)
         self.events.append(ev)
         return ev

@@ -134,6 +134,7 @@ checks.aliases  # {("P", "S"): "no hazard found", ...}; ("X", "X") for a buffer 
 | `aliases[(name, overlapped)]`, `(X, X)` for a buffer several channels bind | `"no hazard found"`, `"unverified"`, `"potential hazard"`; empty before a compile or with `alias_check="off"` | `name ~ overlapped` (`X ~ X`) in the alias diagnostic |
 | `fences[(channel, "commit_fence" or "release_fence")]` | `"covered"`, `"unverified"`, `"missing fence"` per explicit fence; empty before a compile or with `alias_check="off"` | the [fence check](channels.md#checking-explicit-fences) |
 | `liveness` | `"verified"`, `"no deadlock found"`, `"unverified"`, `"possible deadlock"`, `"error"`; `None` before compilation or with `liveness_check="off"` | `liveness` |
+| `unbound_buffers` | names of buffers role bodies take through `self.buffer()` without binding all their channels ([unbound buffer](guarantees.md#unbound-buffers), an inspection finding); empty before a compile or with `alias_check="off"` | `unbound buffer` in the alias diagnostic |
 
 `describe()` supplies the evidence: copy sites, byte counts, epoch shares and findings.
 `"not checked yet"` means no report is available for that check, including after a trace

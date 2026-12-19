@@ -98,6 +98,7 @@ from attn_gym.warpdrive import (
     bulk_wait_group,
     fence_async_shared,
     role,
+    unchecked,
 )
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_strided_tensor
 from attn_gym.warpdrive.primitives.ragged_tma import (
@@ -168,6 +169,12 @@ SCHED_STAGES = 2
 # FP16 Z staging floor (a power of two, so Beta = 0 stays exact); see cg1's Z publish.
 Z_FP16_BETA_FLOOR = 2.0**-10
 TAIL_SENTINEL = 1 << 28  # a row past any table: ends the work loop
+# Why the MMA warp may read Z in the dQ tile, which only the dq ring binds (mma_item).
+Z_IN_DQ = (
+    "cg1 stages Z in the dQ tile under the bufferless z ring while holding dq's stage, and rewrites "
+    "the tile with dQ only after waiting for the raw dq_total_full signal: that tcgen05.commit, issued "
+    "by this warp after the dM-core MMA, tracks the MMA's read of Z"
+)
 
 
 # The raw TMEM-chain signals: (name, arriving role). Arrival counts follow the role: one
@@ -811,7 +818,9 @@ class GdnBprop(WarpSpecialized):
             doh.release()
             # ---- dM core = Z(sdQ) @ U^T -> acc_a ------------------------------------------------
             zh = z.wait()
-            mma_ss(d["da"], sdesc("dQ", 16), sdesc("V", 16), acc_a, False)
+            with unchecked("raw-buffer", reason=Z_IN_DQ):
+                desc_z = sdesc("dQ", 16)
+            mma_ss(d["da"], desc_z, sdesc("V", 16), acc_a, False)
             if elect_sync():
                 SIG.commit(sig, "dm_acc_full")
             vh.release()

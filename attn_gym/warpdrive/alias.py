@@ -335,15 +335,26 @@ class AliasResult:
         return "\n".join(lines)
 
 
+@dataclass(frozen=True)
+class UnboundBuffer:
+    """An inspection finding of ``unbound_buffers``: a ``self.buffer()`` call outside the
+    channels binding ``buffer``, described by ``text``. It is listed, never warned or raised."""
+
+    buffer: str
+    text: str
+
+
 @dataclass
 class AliasReport:
     results: list
+    unbound: list[UnboundBuffer] = field(default_factory=list)
 
     def describe(self) -> str:
-        if not self.results:
+        lines = [*(r.describe() for r in self.results), *(f"  unbound buffer: {u.text}" for u in self.unbound)]
+        if not lines:
             return ""
         head = "Alias diagnostic (bug finder: reports potential hazards; never proves safety)"
-        return "\n".join([head, *(r.describe() for r in self.results)])
+        return "\n".join([head, *lines])
 
     @property
     def hazards(self) -> list:
@@ -1365,13 +1376,39 @@ def _stage_alignment(kernel, x: str, y: str) -> Finding | str | None:
     return None
 
 
+def unbound_buffers(roles: list[RoleEvents]) -> list[UnboundBuffer]:
+    """Each ``self.buffer()`` call in a role body, outside ``unchecked("raw-buffer")``, that takes
+    a buffer that may overlap buffers (itself included) bound to channels the role does not
+    bind (a raw role may leave out a channel with an external side, which it may drive). Those
+    channels' handoffs neither wait for nor count the role; whatever orders its accesses with
+    theirs, if anything, is code the trace does not model, and a lookup need not access the
+    buffer at all. So each call is an inspection
+    finding, never a hazard. Prologue calls and tensors passed through the context are not
+    seen; see docs/warpdrive/guarantees.md#unbound-buffers."""
+    uses: dict[tuple, list[str]] = {}
+    for role in roles:
+        for ev in role.events:
+            if ev.kind == "unbound_buffer" and not ev.opted_out:
+                uses.setdefault((ev.data["buffer"], ev.data["channels"], ev.site), []).append(role.name)
+    return [
+        UnboundBuffer(
+            buffer,
+            f"self.buffer({buffer!r}) @ {site} by {', '.join(dict.fromkeys(names))}, not bound to "
+            f"{', '.join(channels)}: {'their' if len(channels) > 1 else 'its'} handoffs neither wait for nor "
+            "count the role, so any ordering of its accesses with theirs is unchecked",
+        )
+        for (buffer, channels, site), names in uses.items()
+    ]
+
+
 def check(view: AccessView) -> AliasReport:
     """Run the diagnostic over the roles traced in one compile."""
     kernel, roles = view.kernel, view.roles
     results = []
+    unbound = unbound_buffers(roles)
     pairs = view.declared_pairs
     if not pairs:
-        return AliasReport(results)
+        return AliasReport(results, unbound)
     raw_epochs: dict[str, str] = {}
     for role in roles:
         # Any participant can redirect a counted arrival, even for two untouched ends.
@@ -1448,7 +1485,7 @@ def check(view: AccessView) -> AliasReport:
                 res.unverified.append(found)
             elif found is not None and all(f.text != found.text for f in res.findings):
                 res.findings.append(found)
-    return AliasReport(results)
+    return AliasReport(results, unbound)
 
 
 def _annotated_by(raw: Event, accesses: list[Access]) -> bool:
@@ -1516,7 +1553,8 @@ def _order(a: Access, b: Access, warp_pairs, get_graph, raw_epochs: dict[str, st
 
 
 def report(rep: AliasReport, mode: str, kernel_name: str):
-    """Warn about findings, or raise on potential hazards in strict mode."""
+    """Warn about findings, or raise on potential hazards in strict mode. Unbound buffer uses
+    are only listed in ``describe()``."""
     if mode == "strict" and rep.hazards:
         raise ProtocolError(f"warpdrive alias diagnostic (strict):\n{rep.describe()}")
     flagged = rep.flagged

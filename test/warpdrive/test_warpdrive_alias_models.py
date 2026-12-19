@@ -36,6 +36,7 @@ from attn_gym.warpdrive import (
     fence_async_shared,
     named_barrier,
     role,
+    unchecked,
 )
 from attn_gym.warpdrive.alias import RoleEvents, completion
 from attn_gym.warpdrive.protocol import Event
@@ -1613,3 +1614,105 @@ def test_span_read_after_counted_loop_is_ordered():
     compile_probe(op)
     assert op.checks().aliases == {("Y", "X"): "no hazard found"}
     raises_protocol("no channel path orders them", lambda: compile_probe(SpanReadAfterLoop(True, alias_check="strict")))
+
+
+# Role-body self.buffer() calls outside a buffer's binding channels are listed as inspection findings.
+
+RAW_BUFFER_REASON = "test: a raw barrier orders this read"
+
+
+class UnboundBufferReader(Model):
+    """``prep`` publishes X to ``softmax`` through ``meta``; ``mode`` controls whether the unbound
+    ``mma`` role or the bound ``softmax`` role calls ``self.buffer()``. In ``partial`` mode ``side``
+    (prep -> mma) binds X too, so ``softmax`` binds only one of its owners."""
+
+    def __init__(self, mode: str, alias_check: str = "strict"):
+        self.mode = mode
+        self.alias_check = alias_check
+        self.smem_plan = SmemPlan()
+        x = self.smem_plan.buffer("X", cutlass.Int32, align=128)
+        if mode == "overlap":
+            self.smem_plan.buffer("Y", cutlass.Int32, align=128, overlaps=x)
+        self.meta = Ring(2, Threads, Threads, buffer=x)
+        self.side = Ring(2, Threads, Threads, buffer=x if mode == "partial" else None)
+
+    def layouts(self):
+        layout = cute.make_layout((32, 2))
+        return {"X": layout, "Y": layout} if self.mode == "overlap" else {"X": layout}
+
+    @role(warps=0)
+    @cute.jit
+    def prep(self, ctx, *, meta: Producer, side: Producer):
+        for _ in cutlass.range(ctx.n, unroll=1):
+            with meta.produce() as h:
+                h.access(write=True)
+            with side.produce():
+                pass
+        return meta, side
+
+    @role(warps=1)
+    @cute.jit
+    def softmax(self, ctx, *, meta: Consumer):
+        for _ in cutlass.range(ctx.n, unroll=1):
+            with meta.consume() as h:
+                h.access(read=True)
+        if cutlass.const_expr(self.mode in ("bound", "partial")):
+            self.buffer("X")[1, 1] = cutlass.Int32(0)
+        elif cutlass.const_expr(self.mode in ("opted_out_shared", "opted_out_bound")):
+            self.read_raw()
+        return meta
+
+    @role(warps=2)
+    @cute.jit
+    def mma(self, ctx, *, side: Consumer):
+        for _ in cutlass.range(ctx.n, unroll=1):
+            with side.consume():
+                pass
+        if cutlass.const_expr(self.mode in ("opted_out", "opted_out_shared")):
+            self.read_raw()
+        elif cutlass.const_expr(self.mode in ("unbound", "overlap")):
+            x = self.buffer("Y" if self.mode == "overlap" else "X")
+            x[0, 1] = x[0, 0]
+        return side
+
+    def read_raw(self):
+        """One opt-out site, traced by every role that calls it."""
+        with unchecked("raw-buffer", reason=RAW_BUFFER_REASON):
+            x = self.buffer("X")
+        x[0, 1] = x[0, 0]
+
+
+WAIVED = rf"mma: '{RAW_BUFFER_REASON}' -> self\.buffer\('X'\) at "
+STALE = rf"'{RAW_BUFFER_REASON}' -> nothing \(stale opt-out\?\)"
+
+
+@pytest.mark.parametrize(
+    "mode, alias_check, expected, opt_out",
+    [
+        pytest.param("unbound", "strict", ("X", "mma", "meta"), None, id="unbound"),
+        pytest.param("unbound", "off", (), None, id="unbound_off"),
+        pytest.param("overlap", "strict", ("Y", "mma", "meta"), None, id="overlap"),
+        pytest.param("partial", "strict", ("X", "softmax", "side"), None, id="partial"),
+        pytest.param("bound", "strict", (), None, id="bound"),
+        pytest.param("opted_out", "strict", (), WAIVED, id="opted_out"),
+        # A site traced by a role it waives for and one it does not is one line, not stale.
+        pytest.param("opted_out_shared", "strict", (), WAIVED, id="opted_out_shared"),
+        pytest.param("opted_out_bound", "strict", (), STALE, id="opted_out_bound"),
+    ],
+)
+def test_unbound_buffer_listing(mode, alias_check, expected, opt_out):
+    op = UnboundBufferReader(mode, alias_check)
+    _, warned = compile_quietly(op, compile_probe.__wrapped__)
+    assert warned == [], warned
+    assert op.checks().unbound_buffers == expected[:1], op.describe()
+    text = op.describe()
+    if expected:
+        name, role_name, channel = expected
+        assert re.search(
+            rf"unbound buffer: self\.buffer\('{name}'\).* by {role_name}, not bound to {channel}:", text
+        ), text
+    else:
+        assert "unbound buffer" not in text, text
+    assert len(re.findall("unchecked raw-buffer @", text)) == int(opt_out is not None), text
+    if opt_out is not None:
+        assert re.search(rf"unchecked raw-buffer @ [^\n]*: {opt_out}", text), text

@@ -1585,13 +1585,35 @@ class WarpSpecialized(metaclass=_KernelType):
             self._ws_buffers[name] = bound
 
     def buffer(self, name: str):
-        """The whole tensor of ``smem_plan`` buffer ``name`` (valid after ``begin_roles``)."""
+        """The whole tensor of ``smem_plan`` buffer ``name`` (valid after ``begin_roles``).
+
+        A role body's call is recorded for the alias diagnostic's inspection list
+        (``alias.unbound_buffers``) when the role does not bind every channel that binds the
+        buffer or a buffer that may overlap it; docs/warpdrive/guarantees.md#unbound-buffers
+        states the rule."""
         resolved = self._ws_results.smem
         if name not in resolved:
             raise ProtocolError(
                 f"no allocated SMEM buffer named {name!r} (have {sorted(resolved)}); "
                 "declare it in smem_plan and call begin_roles(layouts=...) first"
             )
+        trace = current_trace()
+        if trace is not None:
+            # Binding one owner leaves the others' refills unordered, and the owners are physical: every
+            # buffer that may overlap this one adds its channels, whatever name the role spells (an
+            # overlap the extents cannot rule out adds owners, never exempts). A raw role may drive an
+            # external side it cannot bind.
+            owners = dict.fromkeys([name, *(o for o in resolved if alias.smem_overlap(self, name, o))])
+            unbound = tuple(
+                dict.fromkeys(
+                    c
+                    for other in owners
+                    for c in resolved[other].channels
+                    if c not in trace.channels and not (trace.raw and self._ws_chans[c].external)
+                )
+            )
+            if unbound:
+                trace.event("unbound_buffer", buffer=name, channels=unbound)
         return resolved[name].tensor
 
     def _barrier_init_runs(self, plan: list) -> list[tuple[int, int, dict[int, int]]]:
@@ -1802,6 +1824,12 @@ class WarpSpecialized(metaclass=_KernelType):
         log = None if r.raw else self._ws_log
         trace = RoleTrace(name, log, ranges, self.trace_waits, instance=instance, instances=len(unit))
         trace.tcgen05 = self._issues_tcgen05(r)
+        trace.raw = r.raw
+        trace.channels = frozenset(
+            chan_name
+            for chan_name, ch in self._ws_chans.items()
+            if any(b is ri for b, _ in ch.producers + ch.consumers for ri in unit)
+        )
         if trace.tcgen05:
             # Orders the role's first tcgen05 operation after the CTA sync that published the
             # TMEM base address and barrier initialization (PTX ISA 9.7.18.6.3).
