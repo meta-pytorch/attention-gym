@@ -10,12 +10,21 @@ Generation tags on deliveries are ghost information and never gate their executi
 namespace Warpdrive.Phase
 open RingFifo
 
+/-- A projected pair of endpoints of an external handoff. For a join, several pairs
+may project the same send or receive. Pair copies need not execute simultaneously. -/
+structure Hop where
+  channel : Nat
+  generation : Nat
+  sender : Nat
+  receiver : Nat
+  deriving DecidableEq, Repr
+
 inductive Node where
   | issue (g payer : Nat)
   | pass (g waiter : Nat)
-  | fresh
-  | send (hop : Nat)
-  | receive (hop : Nat)
+  | fresh (waiter : Nat)
+  | send (hop : Hop)
+  | receive (hop : Hop)
   deriving DecidableEq, Repr
 
 structure Participant where
@@ -35,13 +44,13 @@ structure Plan where
   payers : Nat
   waiters : Nat → Nat
   operand : Nat → Nat → Nat := fun g _ => g % 2
-  bootstrap : Bool := false
+  bootstrap : Nat := 0
   terminal : Nat → Prop := fun _ => False
   async : Nat → Nat → Bool := fun _ _ => false
-  hops : Nat := 0
+  hops : List Hop := []
   owner : Node → Participant
-  release : Nat → Scope := fun _ => .cta
-  acquire : Nat → Scope := fun _ => .cta
+  release : Hop → Scope := fun _ => .cta
+  acquire : Hop → Scope := fun _ => .cta
   wordRelease : Nat → Nat → Scope := fun _ _ => .cta
   wordAcquire : Nat → Nat → Scope := fun _ _ => .cta
   prior : Node → List Node
@@ -51,8 +60,8 @@ def Plan.epoch (p : Plan) (g : Nat) := p.stage + g * p.depth
 def Plan.live (p : Plan) : Node → Prop
   | .issue g i => g < p.phases ∧ i < p.payers
   | .pass g w => g < p.phases ∧ w < p.waiters g
-  | .fresh => p.bootstrap = true
-  | .send h | .receive h => h < p.hops
+  | .fresh w => w < p.bootstrap
+  | .send h | .receive h => h ∈ p.hops
 
 /-- Only local program order and certified *external* passing waits gate role events.
 No edge from issue order to delivery order, nor from a queried lap inequality. -/
@@ -68,7 +77,7 @@ structure ScopeCompatible (p : Plan) : Prop where
   join : ∀ g i w, p.live (.issue g i) → p.live (.pass g w) →
     (p.owner (.issue g i)).cta = (p.owner (.pass g w)).cta ∨
     (p.wordRelease g i = .cluster ∧ p.wordAcquire g w = .cluster)
-  handoff : ∀ h, h < p.hops → (p.owner (.send h)).cta = (p.owner (.receive h)).cta ∨
+  handoff : ∀ h, h ∈ p.hops → (p.owner (.send h)).cta = (p.owner (.receive h)).cta ∨
     (p.release h = .cluster ∧ p.acquire h = .cluster)
 
 /-- Intended dependency graph. The join edge abbreviates issue → delivery → completion
@@ -100,14 +109,14 @@ structure PlanWitness (p : Plan) : Prop where
     ∀ w, w < p.waiters g → Path p (.pass g w) (.issue (g+1) i)
   lower : ∀ g w, p.live (.pass (g+1) w) →
     ∃ v, v < p.waiters g ∧ BeforeProbe p (.pass g v) (.pass (g+1) w)
-  first : p.bootstrap = true → ∀ i, p.live (.issue 0 i) → Path p .fresh (.issue 0 i)
+  first : ∀ w, w < p.bootstrap → ∀ i, p.live (.issue 0 i) → Path p (.fresh w) (.issue 0 i)
 
 /-- `Barrier` supplies PTX ISA 9.5 §9.7.15.16.19 on documented operands only. -/
 structure IsaLaws where
   barrier : Barrier
 
 structure Bootstrap (p : Plan) (isa : IsaLaws) : Prop where
-  fresh : p.bootstrap = true → FreshPasses isa.barrier
+  fresh : 0 < p.bootstrap → FreshPasses isa.barrier
 
 structure State where
   done : List Node := []
@@ -148,7 +157,7 @@ inductive Step (p : Plan) (isa : IsaLaws) : State → State → Prop where
       Step p isa s (s.mark (.pass g w))
   | retry {s g w} : Ready p s (.pass g w) → ¬ isa.barrier.passes s.completed (p.operand g w) →
       Step p isa s s
-  | fresh {s} : Ready p s .fresh → isa.barrier.passes s.completed 1 → Step p isa s (s.mark .fresh)
+  | fresh {s w} : Ready p s (.fresh w) → isa.barrier.passes s.completed 1 → Step p isa s (s.mark (.fresh w))
 
 inductive Reachable (p : Plan) (isa : IsaLaws) : State → Prop where
   | init : Reachable p isa {}
@@ -183,7 +192,7 @@ structure Safe (p : Plan) (isa : IsaLaws) (s : State) : Prop where
     (isa.barrier.passes s.completed (p.operand g w) ↔ s.completed = g + 1)
   retry : ∀ g w, Ready p s (.pass g w) → ¬ isa.barrier.passes s.completed (p.operand g w) →
     s.completed = g
-  bootstrap : Ready p s .fresh → s.completed = 0 ∧ isa.barrier.passes s.completed 1
+  bootstrap : ∀ w, Ready p s (.fresh w) → s.completed = 0 ∧ isa.barrier.passes s.completed 1
   reuse : ∀ g i, Ready p s (.issue (g+1) i) → g < s.completed ∧ Observed s g ∧
     ∀ w, w < p.waiters g → Node.pass g w ∈ s.done
   exit : AtRetirement p s → TerminalSafe p s
