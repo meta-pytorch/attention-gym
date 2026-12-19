@@ -86,6 +86,7 @@ class MainBwdParams:
     mQr: cute.Tensor | None
     mKr: cute.Tensor | None
     mLseLog2: cute.Tensor | None
+    mInvSum: cute.Tensor | None
     mQr2: cute.Tensor | None
     mdK: cute.Tensor | None
     mCuSeqlensQ: cute.Tensor | None
@@ -176,6 +177,7 @@ class SparseMlaBwdMainKernel(WarpSpecialized):
         recompute_p: bool,
         varlen: bool,
         deterministic: bool,
+        has_bwd_stats: bool = False,
     ):
         assert hdim in (0, 64), f"expected hdim in (0, 64), got {hdim}"
         assert hdimv == 512, f"expected hdimv == 512, got {hdimv}"
@@ -190,6 +192,7 @@ class SparseMlaBwdMainKernel(WarpSpecialized):
         self.recompute_p = recompute_p
         self.varlen = varlen
         self.deterministic = deterministic
+        self.has_bwd_stats = bool(has_bwd_stats) and self.recompute_p
 
         self.has_rope = recompute_p and (hdim == 64)
         self.tile_m = sparse_mla_qhead_tile(nheads)
@@ -344,6 +347,7 @@ class SparseMlaBwdMainKernel(WarpSpecialized):
         mQ: cute.Tensor | None,  # (b, s_q, h, d) or (total_q, h, d); recompute-P + rope
         mK: cute.Tensor | None,  # (b, s_k, 1, d) or (total_k, 1, d); recompute-P + rope
         mLseLog2: cute.Tensor | None,  # (b, s_q, tile_m) or (total_q, tile_m); recompute-P
+        mInvSum: cute.Tensor | None,  # (b, s_q, h) or (total_q, h); recompute-P + bwd_stats
         mdK: cute.Tensor | None,  # == mK (or (2*W, ...) when det); fused dK_rope only
         mCuSeqlensQ: cute.Tensor | None,
         mCuSeqlensK: cute.Tensor | None,
@@ -565,6 +569,7 @@ class SparseMlaBwdMainKernel(WarpSpecialized):
             tma_tensor_Qr,
             mK,
             mLseLog2,
+            mInvSum,
             tma_tensor_Qr2,
             mdK,
             mCuSeqlensQ,
@@ -622,6 +627,7 @@ class SparseMlaBwdMainKernel(WarpSpecialized):
         mQr: cute.Tensor | None,
         mKr: cute.Tensor | None,
         mLseLog2: cute.Tensor | None,
+        mInvSum: cute.Tensor | None,
         mQr2: cute.Tensor | None,
         mdK: cute.Tensor | None,
         mCuSeqlensQ: cute.Tensor | None,
@@ -741,6 +747,7 @@ class SparseMlaBwdMainKernel(WarpSpecialized):
             mQr=mQr,
             mKr=mKr,
             mLseLog2=mLseLog2,
+            mInvSum=mInvSum,
             mQr2=mQr2,
             mdK=mdK,
             mCuSeqlensQ=mCuSeqlensQ,
@@ -1442,6 +1449,7 @@ class SparseMlaBwdMainKernel(WarpSpecialized):
 
         tdPsdPsum_nm = self._broadcast_nm_view(params.sdPsum, thr_VdO, thr_copy_t2r)
         tdPsStats_nm = self._broadcast_nm_view(params.sStats, thr_VdO, thr_copy_t2r)
+        cS_nm = reshape_acc_to_mn(tdPcdP_t2r[(None, 0), None, None])
         num_groups = params.topk_length // Int32(self.cluster_tile_n)
 
         while work.valid:
@@ -1467,6 +1475,20 @@ class SparseMlaBwdMainKernel(WarpSpecialized):
                 tdPsLse_cur = tdPsStats_nm[0, None, h_lse.index]
                 tdPrLse_f32 = cute.make_rmem_tensor(tdPsLse_cur.shape, Float32)
                 cute.autovec_copy(tdPsLse_cur, tdPrLse_f32)
+                if const_expr(self.has_bwd_stats):
+                    tdPrInvSum_f32 = cute.make_rmem_tensor(tdPsLse_cur.shape, Float32)
+                    cS_heads = cS_nm[0, None]
+                    b64 = Int64(batch_idx)
+                    tok64 = Int64(m_block)
+                    for j in cutlass.range_constexpr(cute.size(tdPrInvSum_f32)):
+                        head_coord = cS_heads[j][1]
+                        val = Float32(0.0)
+                        if head_coord < Int32(self.nheads):
+                            if const_expr(self.varlen):
+                                val = Float32(params.mInvSum[tok64, Int64(head_coord)])
+                            else:
+                                val = Float32(params.mInvSum[b64, tok64, Int64(head_coord)])
+                        tdPrInvSum_f32[j] = val
 
             for n_block_group in cutlass.range(num_groups, unroll=1):
                 n_block = Int32(2) * n_block_group + cta_rank
@@ -1500,12 +1522,18 @@ class SparseMlaBwdMainKernel(WarpSpecialized):
                         cute.copy(tiled_copy_t2r, tStS_t2r, rS_t2r)
                         self.compute_bar.sync()
 
-                    # 2. exponent = (S * softmax_scale - lse) * LOG2_E (centered in natural-logit units before LOG2_E)
+                    # 2. Center before scaling when bwd_stats are supplied so tied extreme logits
+                    #    yield exactly 0 before exp2; otherwise center against natural-log LSE.
                     rS_nm = reshape_acc_to_mn(rS_t2r[(None, 0), None, None])
-                    for n in cutlass.range_constexpr(cute.size(rS_nm.shape[0])):
-                        rS_nm[n, None].store(
-                            (rS_nm[n, None].load() * params.softmax_scale - tdPrLse_f32.load()) * Float32(LOG2_E)
-                        )
+                    if const_expr(self.has_bwd_stats):
+                        scale_log2 = params.softmax_scale * Float32(LOG2_E)
+                        for n in cutlass.range_constexpr(cute.size(rS_nm.shape[0])):
+                            rS_nm[n, None].store((rS_nm[n, None].load() - tdPrLse_f32.load()) * scale_log2)
+                    else:
+                        for n in cutlass.range_constexpr(cute.size(rS_nm.shape[0])):
+                            rS_nm[n, None].store(
+                                (rS_nm[n, None].load() * params.softmax_scale - tdPrLse_f32.load()) * Float32(LOG2_E)
+                            )
 
                     # 3. Apply validity bitmask (force masked rows to -inf -> P = 0) and clamp <= 0.0
                     num_rows = cute.size(rS_nm.shape[0])
@@ -1516,7 +1544,6 @@ class SparseMlaBwdMainKernel(WarpSpecialized):
                             rBitmask[w] = params.sBitmask[w, h_bm.index]
                         self.compute_bar.sync()
 
-                    cS_nm = reshape_acc_to_mn(tdPcdP_t2r[(None, 0), None, None])
                     for n in cutlass.range_constexpr(num_rows):
                         m_coord = cS_nm[n, 0][0]
                         valid = Boolean(False)
@@ -1529,10 +1556,13 @@ class SparseMlaBwdMainKernel(WarpSpecialized):
                         for i in cutlass.range_constexpr(cute.size(rS_cur)):
                             rS_cur[i] = cutlass.min(rS_cur[i], Float32(0.0)) if valid else -Float32.inf
 
-                    # 4. P^T = exp2(exponent)
+                    # 4. P^T = exp2(exponent) (* inv_sum when has_bwd_stats)
                     for i in cutlass.range_constexpr(0, cute.size(rS_t2r), 2):
                         rS_t2r[i] = cute.math.exp2(rS_t2r[i], fastmath=True)
                         rS_t2r[i + 1] = cute.math.exp2(rS_t2r[i + 1], fastmath=True)
+                    if const_expr(self.has_bwd_stats):
+                        for n in cutlass.range_constexpr(cute.size(rS_nm.shape[0])):
+                            rS_nm[n, None].store(rS_nm[n, None].load() * tdPrInvSum_f32.load())
                     rPt_f32 = rS_t2r
                     rPt.store(rPt_f32.load().to(dtype))
 
@@ -1826,6 +1856,7 @@ def compile_main_bwd(op: SparseMlaBwdMainKernel):
     recompute_p = op.recompute_p
     varlen = op.varlen
     deterministic = op.deterministic
+    has_bwd_stats = op.has_bwd_stats
     tile_m = op.tile_m
     has_rope = op.has_rope
     fuse_dk = op.fuse_dk_rope
@@ -1853,6 +1884,7 @@ def compile_main_bwd(op: SparseMlaBwdMainKernel):
     mQ = make_compact_fake(dtype_cute, (*q_lead, nheads, hdim), div16) if has_rope else None
     mK = make_strided_fake(dtype_cute, (*k_lead, 1, hdim), div16) if has_rope else None
     mLseLog2 = make_compact_fake(Float32, (*q_lead, tile_m), div32) if recompute_p else None
+    mInvSum = make_strided_fake(Float32, (*q_lead, nheads), 1) if (recompute_p and has_bwd_stats) else None
     dk_shape = (det_slices, *k_lead, 1, hdim) if deterministic else (*k_lead, 1, hdim)
     mdK = make_strided_fake(Float32, dk_shape, div32) if fuse_dk else None
     mCuQ = make_compact_fake(Int32, (b_plus_1,), 1) if varlen else None
@@ -1873,6 +1905,7 @@ def compile_main_bwd(op: SparseMlaBwdMainKernel):
         mQ,
         mK,
         mLseLog2,
+        mInvSum,
         mdK,
         mCuQ,
         mCuK,

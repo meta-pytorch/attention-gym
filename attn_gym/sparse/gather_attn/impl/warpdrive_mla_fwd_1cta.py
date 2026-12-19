@@ -498,6 +498,8 @@ class Mla1CtaParams:
     saved_p: cute.Tensor | None
     row_max: cute.Tensor | None
     o_lo: cute.Tensor | None
+    bwd_max: cute.Tensor | None
+    bwd_inv_sum: cute.Tensor | None
     scale: Float32
     s_layout: cute.Layout
     o_layout: cute.Layout
@@ -530,6 +532,7 @@ class SparseMlaFwd1CtaKernel(WarpSpecialized):
         store_o_lo: bool,
         sink_dtype: type | None,
         index_dtype: type = Int32,
+        store_bwd_stats: bool = False,
     ):
         if not 1 <= nheads <= 64:
             raise ValueError(f"expected 1 <= H <= 64, got {nheads}")
@@ -541,6 +544,7 @@ class SparseMlaFwd1CtaKernel(WarpSpecialized):
         self.sink_dtype = None if sink_dtype is None else cute_dtype(sink_dtype).cute_type
         self.has_sink = self.sink_dtype is not None
         self.index_dtype = index_dtype
+        self.store_bwd_stats = bool(store_bwd_stats)
         self.cluster = SingleCta()
         self.work = WorkStream(mapping=Raster(), schedule=ClusterLaunchControl(stages=1), scheduler_warp=10)
         self.pair_bar = NamedBarriers(2, threads=64)
@@ -598,6 +602,8 @@ class SparseMlaFwd1CtaKernel(WarpSpecialized):
         saved_p: cute.Tensor | None,
         row_max: cute.Tensor | None,
         o_lo: cute.Tensor | None,
+        bwd_max: cute.Tensor | None,
+        bwd_inv_sum: cute.Tensor | None,
         scale: Float32,
         stream: cuda.CUstream,
     ):
@@ -637,6 +643,8 @@ class SparseMlaFwd1CtaKernel(WarpSpecialized):
             saved_p,
             row_max,
             o_lo,
+            bwd_max,
+            bwd_inv_sum,
             scale,
             s_layout,
             o_layout,
@@ -1264,6 +1272,9 @@ class SparseMlaFwd1CtaKernel(WarpSpecialized):
                         else row_max_nat + cute.math.log2(denom, fastmath=True) * math.log(2.0)
                     )
                 p.lse[b64, t64, h64] = lse
+                if const_expr(self.store_bwd_stats):
+                    p.bwd_max[b64, t64, h64] = raw_max
+                    p.bwd_inv_sum[b64, t64, h64] = scale
             for split in cutlass.range_constexpr(2):
                 with o.consume(split):
                     tmem.access("O", split, read=True)
@@ -1313,6 +1324,8 @@ def compile_sparse_mla_fwd_1cta(op: SparseMlaFwd1CtaKernel):
         aligned((b, sq, h, top_k)) if op.store_p else None,
         make_fake_strided_tensor(Float32, (b, sq, cute.sym_int(), h)) if op.store_p else None,
         aligned(qo) if op.store_o_lo else None,
+        make_fake_strided_tensor(Float32, (b, sq, h)) if op.store_bwd_stats else None,
+        make_fake_strided_tensor(Float32, (b, sq, h)) if op.store_bwd_stats else None,
         Float32(1.0),
         name="sparse_mla_fwd_1cta",
         opt_level=3,
@@ -1335,6 +1348,8 @@ def sparse_mla_fwd_1cta(
     return_p: bool = False,
     bwd_recompute_p: bool = True,
     save_o_lo: bool | None = None,
+    bwd_max: torch.Tensor | None = None,
+    bwd_inv_sum: torch.Tensor | None = None,
     checked: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
     """Return ``(O, LSE, P, row_max, O_lo)`` for 1-CTA shared-KV sparse MLA (``1 <= H <= 64``).
@@ -1355,6 +1370,8 @@ def sparse_mla_fwd_1cta(
         return_p=return_p,
         bwd_recompute_p=bwd_recompute_p,
         save_o_lo=save_o_lo,
+        bwd_max=bwd_max,
+        bwd_inv_sum=bwd_inv_sum,
         max_heads=64,
         allow_int64_indices=True,
         fn_name="sparse_mla_fwd_1cta",
@@ -1365,6 +1382,9 @@ def sparse_mla_fwd_1cta(
     target = detect_compile_target(q_latent.device.index)
     sink_type = None if attention_sink is None else cute_dtype(attention_sink.dtype).cute_type
     idx_type = Int32 if kv_indices.dtype == torch.int32 else Int64
+    build_kwargs = {"index_dtype": idx_type, "checked": checked}
+    if bwd_max is not None:
+        build_kwargs["store_bwd_stats"] = True
     op = SparseMlaFwd1CtaKernel.get_or_build(
         h,
         q_rope is not None,
@@ -1373,8 +1393,7 @@ def sparse_mla_fwd_1cta(
         save,
         low,
         sink_type,
-        index_dtype=idx_type,
-        checked=checked,
+        **build_kwargs,
     )
     with compile_target_scope(target):
         kernel = compile_sparse_mla_fwd_1cta(op)
@@ -1393,6 +1412,8 @@ def sparse_mla_fwd_1cta(
             _as_varlen_batched(p, varlen),
             _as_varlen_batched(maxima, varlen),
             _as_varlen_batched(o_lo, varlen),
+            _as_varlen_batched(bwd_max, varlen),
+            _as_varlen_batched(bwd_inv_sum, varlen),
             scale,
         )
     return result

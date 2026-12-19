@@ -940,6 +940,12 @@ def test_mla_bwd_64bit_addressing_ptx(tmp_path):
             ),
         ),
         (
+            "preprocess_h128_bwdstats",
+            lambda: compile_preprocess.__wrapped__(
+                SparseMlaBwdPreprocessKernel.get_or_build(cutlass.BFloat16, 128, 512, False, True, True, True)
+            ),
+        ),
+        (
             "dq_dqv_h64_varlen",
             lambda: compile_dq_dqv_bwd.__wrapped__(
                 SparseMlaBwdDqDqvKernel.get_or_build(cutlass.BFloat16, 64, 64, 512, True, True)
@@ -1121,3 +1127,297 @@ def test_cuda_graph_capture_and_replay():
     grads_e = sparse_mla_bwd(dout, out, qv, v, lse, idx, q=q, k=k, o_lo=o_lo, causal=True, deterministic=True)
     for g_graph, g_eager in zip(grads_g[:4], grads_e[:4], strict=True):
         torch.testing.assert_close(g_graph, g_eager, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("heads", [1, 64, 128])
+@pytest.mark.parametrize("recompute_p", [True, False], ids=["recompute-p", "saved-p"])
+@pytest.mark.parametrize("det", [False, True], ids=["nondet", "det"])
+@requires_blackwell
+def test_extreme_tied_logits_bwd_stats_mozi_repro(heads, recompute_p, det):
+    """Tied extreme logits where FP32 LSE absorbs ln(K) must still yield exact 1/K weights."""
+    q = torch.full((1, 1, heads, DV), 16000.0, dtype=BF16, device="cuda")
+    kv = torch.full((1, 1, 1, DV), 16000.0, dtype=BF16, device="cuda")
+    idx = torch.zeros((1, 1, 128), dtype=torch.int32, device="cuda")
+    bwd_max = torch.empty((1, 1, heads), dtype=torch.float32, device="cuda")
+    bwd_inv_sum = torch.empty((1, 1, heads), dtype=torch.float32, device="cuda")
+    out, lse, p_buf, row_max, o_lo = sparse_mla_fwd(
+        q,
+        kv,
+        idx,
+        softmax_scale=1.75,
+        bwd_recompute_p=recompute_p,
+        save_o_lo=True,
+        bwd_max=bwd_max,
+        bwd_inv_sum=bwd_inv_sum,
+    )
+    dout = torch.ones_like(out)
+    _, _, dv, dqv, _ = sparse_mla_bwd(
+        dout,
+        out,
+        q,
+        kv,
+        lse,
+        idx,
+        p=p_buf if not recompute_p else None,
+        row_max=row_max if not recompute_p else None,
+        o_lo=o_lo,
+        bwd_max=bwd_max,
+        bwd_inv_sum=bwd_inv_sum,
+        softmax_scale=1.75,
+        recompute_p=recompute_p,
+        deterministic=det,
+    )
+    torch.testing.assert_close(dv, torch.full_like(dv, float(heads)), atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(dqv, torch.zeros_like(dqv), atol=1e-3, rtol=1e-3)
+
+
+@pytest.mark.parametrize("heads", [1, 64, 128])
+@pytest.mark.parametrize("recompute_p", [True, False], ids=["recompute-p", "saved-p"])
+@requires_blackwell
+def test_extreme_tied_logits_sagan_repro(heads, recompute_p):
+    """Two identical KV rows at 4096^2 (FP32 ULP > ln(2)) must yield dKV[..., 1] == 0.5 * H."""
+    q = torch.zeros((1, 1, heads, DV), dtype=BF16, device="cuda")
+    q[..., 0] = 4096.0
+    kv = torch.zeros((1, 2, 1, DV), dtype=BF16, device="cuda")
+    kv[:, :, :, 0] = 4096.0
+    kv[:, :, :, 1] = 1.0
+    idx = torch.full((1, 1, 128), -1, dtype=torch.int32, device="cuda")
+    idx[0, 0, 0], idx[0, 0, 1] = 0, 1
+    bwd_max = torch.empty((1, 1, heads), dtype=torch.float32, device="cuda")
+    bwd_inv_sum = torch.empty((1, 1, heads), dtype=torch.float32, device="cuda")
+    out, lse, p_buf, row_max, o_lo = sparse_mla_fwd(
+        q,
+        kv,
+        idx,
+        softmax_scale=1.0,
+        bwd_recompute_p=recompute_p,
+        save_o_lo=True,
+        bwd_max=bwd_max,
+        bwd_inv_sum=bwd_inv_sum,
+    )
+    dout = torch.zeros_like(out)
+    dout[..., 1] = 1.0
+    _, _, dv, _, _ = sparse_mla_bwd(
+        dout,
+        out,
+        q,
+        kv,
+        lse,
+        idx,
+        p=p_buf if not recompute_p else None,
+        row_max=row_max if not recompute_p else None,
+        o_lo=o_lo,
+        bwd_max=bwd_max,
+        bwd_inv_sum=bwd_inv_sum,
+        softmax_scale=1.0,
+        recompute_p=recompute_p,
+    )
+    expected = torch.full((2,), 0.5 * heads, dtype=torch.float32, device="cuda")
+    torch.testing.assert_close(dv[0, :, 0, 1], expected, atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.parametrize("heads", [1, 64, 128])
+@pytest.mark.parametrize("recompute_p", [True, False], ids=["recompute-p", "saved-p"])
+@requires_blackwell
+def test_extreme_tied_sink_bwd_stats_matches_fp64(heads, recompute_p):
+    """Tied extreme attention_sink == raw_max * scale must match FP64 dSink and dKV."""
+    scale = 1.75
+    raw_max_val = 16000.0 * 16000.0 * DV
+    q = torch.full((1, 1, heads, DV), 16000.0, dtype=BF16, device="cuda")
+    kv = torch.full((1, 1, 1, DV), 16000.0, dtype=BF16, device="cuda")
+    idx = torch.zeros((1, 1, 128), dtype=torch.int32, device="cuda")
+    sink = torch.full((heads,), raw_max_val * scale, dtype=torch.float32, device="cuda")
+    bwd_max = torch.empty((1, 1, heads), dtype=torch.float32, device="cuda")
+    bwd_inv_sum = torch.empty((1, 1, heads), dtype=torch.float32, device="cuda")
+    out, lse, p_buf, row_max, o_lo = sparse_mla_fwd(
+        q,
+        kv,
+        idx,
+        softmax_scale=scale,
+        attention_sink=sink,
+        bwd_recompute_p=recompute_p,
+        save_o_lo=True,
+        bwd_max=bwd_max,
+        bwd_inv_sum=bwd_inv_sum,
+    )
+    dout = torch.ones_like(out)
+    _, _, dv, _, dsink = sparse_mla_bwd(
+        dout,
+        out,
+        q,
+        kv,
+        lse,
+        idx,
+        p=p_buf if not recompute_p else None,
+        row_max=row_max if not recompute_p else None,
+        o_lo=o_lo,
+        bwd_max=bwd_max,
+        bwd_inv_sum=bwd_inv_sum,
+        softmax_scale=scale,
+        attention_sink=sink,
+        recompute_p=recompute_p,
+    )
+    # Exact FP64 reference via autograd on 128 tied keys + 1 tied sink.
+    q64 = q.double().detach().requires_grad_()
+    kv64 = kv.double().detach().requires_grad_()
+    sink64 = sink.double().detach().requires_grad_()
+    scores = torch.einsum("bshd,bthd->bsht", q64, kv64.expand(-1, 128, -1, -1)) * float(
+        torch.tensor(scale, dtype=torch.float32)
+    )
+    logits = torch.cat([scores, sink64.view(1, 1, heads, 1)], dim=-1)
+    probs = torch.softmax(logits, dim=-1)[..., :128]
+    out64 = torch.einsum("bsht,bthd->bshd", probs, kv64.expand(-1, 128, -1, -1))
+    dv_ref, dsink_ref = torch.autograd.grad(out64, (kv64, sink64), torch.ones_like(out64))
+    torch.testing.assert_close(dv.double(), dv_ref, atol=0.0, rtol=2e-2)
+    torch.testing.assert_close(dsink.double(), dsink_ref, atol=0.0, rtol=2e-2)
+
+
+@pytest.mark.parametrize("heads", [1, 64, 128])
+@pytest.mark.parametrize("recompute_p", [True, False], ids=["recompute-p", "saved-p"])
+@requires_blackwell
+def test_extreme_tied_sink_fractional_scale_mul_rn(heads, recompute_p):
+    """At 12288 * 8192 * 0.1f, contracting sink - raw_max*scale into FMA shifts sink by +0.25 (+28% dSink error)."""
+    scale = 0.1
+    raw_max_f32 = torch.tensor(12288.0 * 8192.0, dtype=torch.float32)
+    sink_val = float(raw_max_f32 * torch.tensor(scale, dtype=torch.float32))
+    q = torch.zeros((1, 1, heads, DV), dtype=BF16, device="cuda")
+    kv = torch.zeros((1, 1, 1, DV), dtype=BF16, device="cuda")
+    q[..., 0] = 12288.0
+    kv[..., 0] = 8192.0
+    kv[..., 1] = 1.0
+    idx = torch.zeros((1, 1, 128), dtype=torch.int32, device="cuda")
+    sink = torch.full((heads,), sink_val, dtype=torch.float32, device="cuda")
+    bwd_max = torch.empty((1, 1, heads), dtype=torch.float32, device="cuda")
+    bwd_inv_sum = torch.empty((1, 1, heads), dtype=torch.float32, device="cuda")
+    out, lse, p_buf, row_max, o_lo = sparse_mla_fwd(
+        q,
+        kv,
+        idx,
+        softmax_scale=scale,
+        attention_sink=sink,
+        bwd_recompute_p=recompute_p,
+        save_o_lo=True,
+        bwd_max=bwd_max,
+        bwd_inv_sum=bwd_inv_sum,
+    )
+    dout = torch.zeros_like(out)
+    dout[..., 1] = 1.0
+    _, _, dv, _, dsink = sparse_mla_bwd(
+        dout,
+        out,
+        q,
+        kv,
+        lse,
+        idx,
+        p=p_buf if not recompute_p else None,
+        row_max=row_max if not recompute_p else None,
+        o_lo=o_lo,
+        bwd_max=bwd_max,
+        bwd_inv_sum=bwd_inv_sum,
+        softmax_scale=scale,
+        attention_sink=sink,
+        recompute_p=recompute_p,
+    )
+    # Exact tie across 128 keys + 1 sink under FP32-rounded center: p_key = p_sink = 1/129.
+    expected_dv = torch.full((), heads * (128.0 / 129.0), dtype=torch.float64, device="cuda")
+    expected_dsink = torch.full((heads,), -(128.0 / (129.0 * 129.0)), dtype=torch.float64, device="cuda")
+    torch.testing.assert_close(dv[0, 0, 0, 1].double(), expected_dv, atol=0.0, rtol=2e-2)
+    torch.testing.assert_close(dsink.double(), expected_dsink, atol=0.0, rtol=2e-2)
+
+
+def test_bwd_stats_varlen_chunked_and_validation():
+    """Varlen + token_chunk with bwd_stats matches FP64, and malformed bwd_stats fail loudly."""
+    heads = 24
+    cu_q = _cu([2, 2])
+    cu_k = _cu([1, 1])
+    q = torch.full((4, heads, DV), 16000.0, dtype=BF16, device="cuda")
+    kv = torch.full((2, 1, DV), 16000.0, dtype=BF16, device="cuda")
+    idx = torch.zeros((4, 128), dtype=torch.int32, device="cuda")
+    bwd_max = torch.empty((4, heads), dtype=torch.float32, device="cuda")
+    bwd_inv_sum = torch.empty((4, heads), dtype=torch.float32, device="cuda")
+    out, lse, p_buf, row_max, o_lo = sparse_mla_fwd(
+        q,
+        kv,
+        idx,
+        softmax_scale=1.75,
+        cu_seqlens_q=cu_q,
+        cu_seqlens_k=cu_k,
+        bwd_recompute_p=False,
+        save_o_lo=True,
+        bwd_max=bwd_max,
+        bwd_inv_sum=bwd_inv_sum,
+        checked=True,
+    )
+    dout = torch.ones_like(out)
+    for recomp in (True, False):
+        _, _, dv, _, _ = sparse_mla_bwd(
+            dout,
+            out,
+            q,
+            kv,
+            lse,
+            idx,
+            p=p_buf if not recomp else None,
+            row_max=row_max if not recomp else None,
+            o_lo=o_lo,
+            bwd_max=bwd_max,
+            bwd_inv_sum=bwd_inv_sum,
+            softmax_scale=1.75,
+            cu_seqlens_q=cu_q,
+            cu_seqlens_k=cu_k,
+            recompute_p=recomp,
+            token_chunk=2,
+            checked=True,
+        )
+        # Each of the 2 docs has 2 queries attending to its single key across 24 heads -> 2 * 24 = 48.
+        torch.testing.assert_close(dv, torch.full_like(dv, float(2 * heads)), atol=1e-2, rtol=1e-3)
+
+    # Validation: paired, float32, shape, and non-overlapping.
+    with pytest.raises(ValueError, match="bwd_max and bwd_inv_sum"):
+        sparse_mla_fwd(q, kv, idx, cu_seqlens_q=cu_q, cu_seqlens_k=cu_k, bwd_max=bwd_max)
+    with pytest.raises(ValueError, match="overlap"):
+        sparse_mla_fwd(q, kv, idx, cu_seqlens_q=cu_q, cu_seqlens_k=cu_k, bwd_max=bwd_max, bwd_inv_sum=bwd_max)
+    with pytest.raises(ValueError, match="bwd_max and bwd_inv_sum"):
+        sparse_mla_bwd(dout, out, q, kv, lse, idx, cu_seqlens_q=cu_q, cu_seqlens_k=cu_k, bwd_max=bwd_max)
+    with pytest.raises(ValueError, match="float32"):
+        sparse_mla_bwd(
+            dout,
+            out,
+            q,
+            kv,
+            lse,
+            idx,
+            cu_seqlens_q=cu_q,
+            cu_seqlens_k=cu_k,
+            bwd_max=bwd_max.to(BF16),
+            bwd_inv_sum=bwd_inv_sum,
+        )
+    with pytest.raises(ValueError, match="bwd_max.shape"):
+        sparse_mla_bwd(
+            dout,
+            out,
+            q,
+            kv,
+            lse,
+            idx,
+            cu_seqlens_q=cu_q,
+            cu_seqlens_k=cu_k,
+            bwd_max=bwd_max[:2],
+            bwd_inv_sum=bwd_inv_sum,
+        )
+    dv_buf = torch.zeros((2, 1, DV), dtype=torch.float32, device="cuda")
+    bwd_alias = dv_buf.view(-1)[: 4 * heads].view(4, heads)
+    with pytest.raises(ValueError, match="overlap"):
+        sparse_mla_bwd(
+            dout,
+            out,
+            q,
+            kv,
+            lse,
+            idx,
+            cu_seqlens_q=cu_q,
+            cu_seqlens_k=cu_k,
+            bwd_max=bwd_alias,
+            bwd_inv_sum=bwd_inv_sum,
+            dv=dv_buf,
+        )

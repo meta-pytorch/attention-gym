@@ -9,6 +9,7 @@ import cuda.bindings.driver as cuda
 import cutlass
 import torch
 from cutlass import Float32, Int32, Int64, const_expr, cute
+from cutlass.cute.arch import inline_ptx
 
 from attn_gym._backends.cute.utils import cute_dtype, initialized_cuda_device
 from attn_gym.sparse.gather_attn.impl.warpdrive_mla_bwd.gather import (
@@ -43,6 +44,8 @@ class PreprocessParams:
     mRowMax: cute.Tensor | None
     mScaleP: cute.Tensor | None
     mLiveCuQ: cute.Tensor | None
+    mBwdMax: cute.Tensor | None
+    mBwdInvSum: cute.Tensor | None
     softmax_scale: Float32
 
 
@@ -67,6 +70,7 @@ class SparseMlaBwdPreprocessKernel(WarpSpecialized):
         recompute_p: bool = True,
         has_o_lo: bool = False,
         has_live_cu_q: bool = False,
+        has_bwd_stats: bool = False,
     ):
         assert head_dim_v % 32 == 0
         self.dtype_cute = dtype_cute
@@ -76,6 +80,7 @@ class SparseMlaBwdPreprocessKernel(WarpSpecialized):
         self.recompute_p = recompute_p
         self.has_o_lo = has_o_lo
         self.has_live_cu_q = has_live_cu_q
+        self.has_bwd_stats = bool(has_bwd_stats)
         self.work = WorkStream(mapping=Raster(), schedule=OneShot(grid="1d"))
 
     @cute.jit
@@ -90,6 +95,8 @@ class SparseMlaBwdPreprocessKernel(WarpSpecialized):
         mRowMax: cute.Tensor | None,  # (total_tokens, num_groups, nheads) or None
         mScaleP: cute.Tensor | None,  # (total_tokens, num_groups, qhead_tile) or None
         mLiveCuQ: cute.Tensor | None,  # (live_num_seqs + 1,) or None
+        mBwdMax: cute.Tensor | None,  # (total_tokens, nheads) or None
+        mBwdInvSum: cute.Tensor | None,  # (total_tokens, nheads) or None
         softmax_scale: Float32,
         stream: cuda.CUstream,
     ):
@@ -106,6 +113,8 @@ class SparseMlaBwdPreprocessKernel(WarpSpecialized):
             mRowMax,
             mScaleP,
             mLiveCuQ,
+            mBwdMax,
+            mBwdInvSum,
             softmax_scale,
             bound,
         ).launch(**self.launch_config(bound), stream=stream)
@@ -122,6 +131,8 @@ class SparseMlaBwdPreprocessKernel(WarpSpecialized):
         mRowMax: cute.Tensor | None,
         mScaleP: cute.Tensor | None,
         mLiveCuQ: cute.Tensor | None,
+        mBwdMax: cute.Tensor | None,
+        mBwdInvSum: cute.Tensor | None,
         softmax_scale: Float32,
         bound,
     ):
@@ -136,6 +147,8 @@ class SparseMlaBwdPreprocessKernel(WarpSpecialized):
             mRowMax=mRowMax,
             mScaleP=mScaleP,
             mLiveCuQ=mLiveCuQ,
+            mBwdMax=mBwdMax,
+            mBwdInvSum=mBwdInvSum,
             softmax_scale=softmax_scale,
         )
         self.run_roles(params)
@@ -188,26 +201,49 @@ class SparseMlaBwdPreprocessKernel(WarpSpecialized):
                         acc = acc + r_prod[e]
 
                 acc = warp_reduce(acc, operator.add)
-                lse_val = Float32(params.mLse[tok64, h64])
-                lse_nat = lse_val if lse_val != -Float32.inf else Float32(0.0)
 
-                if lane_idx == Int32(0):
-                    params.mDpsum[tok64, h64] = acc
-                    if const_expr(self.recompute_p):
-                        params.mLseLog2[tok64, h64] = lse_nat
+                if const_expr(self.has_bwd_stats):
+                    raw_max = Float32(params.mBwdMax[tok64, h64])
+                    if lane_idx == Int32(0):
+                        params.mDpsum[tok64, h64] = acc
+                        if const_expr(self.recompute_p):
+                            params.mLseLog2[tok64, h64] = raw_max if raw_max != -Float32.inf else Float32(0.0)
 
-                if const_expr(not self.recompute_p):
-                    num_groups = params.mRowMax.shape[1]
-                    g = lane_idx
-                    while g < num_groups:
-                        g64 = Int64(g)
-                        rm = Float32(params.mRowMax[tok64, g64, h64])
-                        sc = Float32(0.0)
-                        if (rm != -Float32.inf) & (lse_val != -Float32.inf) & (lse_val != Float32.inf):
-                            exp_arg = (params.softmax_scale * rm - lse_val) * Float32(LOG2_E)
-                            sc = cute.math.exp2(cutlass.min(exp_arg, Float32(0.0)), fastmath=True)
-                        params.mScaleP[tok64, g64, h64] = sc
-                        g = g + Int32(cute.arch.WARP_SIZE)
+                    if const_expr(not self.recompute_p):
+                        inv_sum = Float32(params.mBwdInvSum[tok64, h64])
+                        scale_log2 = params.softmax_scale * Float32(LOG2_E)
+                        num_groups = params.mRowMax.shape[1]
+                        g = lane_idx
+                        while g < num_groups:
+                            g64 = Int64(g)
+                            rm = Float32(params.mRowMax[tok64, g64, h64])
+                            sc = Float32(0.0)
+                            if (rm != -Float32.inf) & (raw_max != -Float32.inf):
+                                exp_arg = (rm - raw_max) * scale_log2
+                                sc = cute.math.exp2(cutlass.min(exp_arg, Float32(0.0)), fastmath=True) * inv_sum
+                            params.mScaleP[tok64, g64, h64] = sc
+                            g = g + Int32(cute.arch.WARP_SIZE)
+                else:
+                    lse_val = Float32(params.mLse[tok64, h64])
+                    lse_nat = lse_val if lse_val != -Float32.inf else Float32(0.0)
+
+                    if lane_idx == Int32(0):
+                        params.mDpsum[tok64, h64] = acc
+                        if const_expr(self.recompute_p):
+                            params.mLseLog2[tok64, h64] = lse_nat
+
+                    if const_expr(not self.recompute_p):
+                        num_groups = params.mRowMax.shape[1]
+                        g = lane_idx
+                        while g < num_groups:
+                            g64 = Int64(g)
+                            rm = Float32(params.mRowMax[tok64, g64, h64])
+                            sc = Float32(0.0)
+                            if (rm != -Float32.inf) & (lse_val != -Float32.inf) & (lse_val != Float32.inf):
+                                exp_arg = (params.softmax_scale * rm - lse_val) * Float32(LOG2_E)
+                                sc = cute.math.exp2(cutlass.min(exp_arg, Float32(0.0)), fastmath=True)
+                            params.mScaleP[tok64, g64, h64] = sc
+                            g = g + Int32(cute.arch.WARP_SIZE)
             else:
                 if lane_idx == Int32(0):
                     params.mDpsum[tok64, h64] = Float32(0.0)
@@ -242,6 +278,10 @@ def compile_preprocess(op: SparseMlaBwdPreprocessKernel):
     mRowMax = make_compact_fake(Float32, (total_tokens, num_groups, op.nheads), 1) if not op.recompute_p else None
     mScaleP = make_compact_fake(Float32, (total_tokens, num_groups, op.qhead_tile), 1) if not op.recompute_p else None
     mLiveCuQ = make_compact_fake(Int32, (live_cu_len,), 1) if op.has_live_cu_q else None
+    mBwdMax = make_compact_fake(Float32, (total_tokens, op.nheads), 1) if op.has_bwd_stats else None
+    mBwdInvSum = (
+        make_compact_fake(Float32, (total_tokens, op.nheads), 1) if (op.has_bwd_stats and not op.recompute_p) else None
+    )
 
     return compile_tvm_ffi(
         op,
@@ -254,6 +294,8 @@ def compile_preprocess(op: SparseMlaBwdPreprocessKernel):
         mRowMax,
         mScaleP,
         mLiveCuQ,
+        mBwdMax,
+        mBwdInvSum,
         Float32(1.0),
         name="sparse_mla_bwd_preprocess",
         opt_level=2,
@@ -270,10 +312,14 @@ def run_bwd_preprocess(
     recompute_p: bool,
     row_max: torch.Tensor | None = None,
     o_lo: torch.Tensor | None = None,
+    bwd_max: torch.Tensor | None = None,
+    bwd_inv_sum: torch.Tensor | None = None,
     live_cu_seqlens_q: torch.Tensor | None = None,
     checked: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     """Compute tile-padded ``(dpsum, lse_log2, scale_p)`` in one fused warpdrive launch."""
+    if (bwd_max is None) != (bwd_inv_sum is None):
+        raise ValueError("run_bwd_preprocess: bwd_max and bwd_inv_sum must both be provided or both None")
     try:
         dtype_cute = cute_dtype(out.dtype).cute_type
     except TypeError as exc:
@@ -292,6 +338,11 @@ def run_bwd_preprocess(
     dout_2d = dout.contiguous().reshape(total_tokens, nheads, head_dim_v)
     olo_2d = o_lo.contiguous().reshape(total_tokens, nheads, head_dim_v) if o_lo is not None else None
     lse_2d = lse.contiguous().reshape(total_tokens, nheads)
+    has_bwd_stats = bwd_max is not None
+    bwd_max_2d = bwd_max.contiguous().reshape(total_tokens, nheads) if has_bwd_stats else None
+    bwd_inv_sum_2d = (
+        bwd_inv_sum.contiguous().reshape(total_tokens, nheads) if (has_bwd_stats and not recompute_p) else None
+    )
 
     dpsum = torch.empty(*lead_shape, qhead_tile, dtype=torch.float32, device=out.device)
     dpsum_2d = dpsum.reshape(total_tokens, qhead_tile)
@@ -312,15 +363,17 @@ def run_bwd_preprocess(
         scale_p_3d = scale_p.reshape(total_tokens, num_groups, qhead_tile)
 
     live_cu_q = None if live_cu_seqlens_q is None else live_cu_seqlens_q.contiguous().to(torch.int32)
-    op = SparseMlaBwdPreprocessKernel.get_or_build(
-        dtype_cute,
-        nheads=nheads,
-        head_dim_v=head_dim_v,
-        recompute_p=recompute_p,
-        has_o_lo=o_lo is not None,
-        has_live_cu_q=live_cu_q is not None,
-        checked=checked,
-    )
+    preprocess_kwargs = {
+        "nheads": nheads,
+        "head_dim_v": head_dim_v,
+        "recompute_p": recompute_p,
+        "has_o_lo": o_lo is not None,
+        "has_live_cu_q": live_cu_q is not None,
+        "checked": checked,
+    }
+    if has_bwd_stats:
+        preprocess_kwargs["has_bwd_stats"] = True
+    op = SparseMlaBwdPreprocessKernel.get_or_build(dtype_cute, **preprocess_kwargs)
     with compile_target_scope(detect_compile_target(out.device.index)):
         compiled = compile_preprocess(op)
     with initialized_cuda_device(out):
@@ -334,6 +387,8 @@ def run_bwd_preprocess(
             row_max_3d,
             scale_p_3d,
             live_cu_q,
+            bwd_max_2d,
+            bwd_inv_sum_2d,
             float(softmax_scale),
         )
     return dpsum, lse_log2, scale_p
@@ -351,18 +406,22 @@ class DsinkParams:
     mSink: cute.Tensor
     mDSink: cute.Tensor
     mLiveCuQ: cute.Tensor | None
+    mBwdMax: cute.Tensor | None
+    mBwdInvSum: cute.Tensor | None
+    softmax_scale: Float32
     sReduce: cute.Tensor
 
 
 class SparseMlaBwdDsinkReduceKernel(WarpSpecialized):
-    """Bitwise-deterministic per-head reduction ``dsink[h] = -sum_t(dpsum[t, h] * exp(sink[h] - lse[t, h]))``."""
+    """Bitwise-deterministic per-head reduction ``dsink[h] = -sum_t(dpsum[t, h] * p_sink[t, h])``."""
 
     cluster = SingleCta()
     _NUM_WARPS = 8
 
-    def __init__(self, sink_dtype_cute: type, has_live_cu_q: bool = False):
+    def __init__(self, sink_dtype_cute: type, has_live_cu_q: bool = False, has_bwd_stats: bool = False):
         self.sink_dtype_cute = sink_dtype_cute
         self.has_live_cu_q = has_live_cu_q
+        self.has_bwd_stats = bool(has_bwd_stats)
         self.smem_plan = SmemPlan()
         self.smem_plan.buffer("reduce", Float32, align=16)
         self.work = WorkStream(mapping=Raster(), schedule=OneShot(grid="1d"))
@@ -375,10 +434,23 @@ class SparseMlaBwdDsinkReduceKernel(WarpSpecialized):
         mSink: cute.Tensor,  # (nheads,)
         mDSink: cute.Tensor,  # (nheads,)
         mLiveCuQ: cute.Tensor | None,  # (live_num_seqs + 1,) or None
+        mBwdMax: cute.Tensor | None,  # (rows, nheads) or None
+        mBwdInvSum: cute.Tensor | None,  # (rows, nheads) or None
+        softmax_scale: Float32,
         stream: cuda.CUstream,
     ):
         bound = self.work.bind((mSink.shape[0], 1, 1))
-        self.kernel(mDpsum, mLse, mSink, mDSink, mLiveCuQ, bound).launch(**self.launch_config(bound), stream=stream)
+        self.kernel(
+            mDpsum,
+            mLse,
+            mSink,
+            mDSink,
+            mLiveCuQ,
+            mBwdMax,
+            mBwdInvSum,
+            softmax_scale,
+            bound,
+        ).launch(**self.launch_config(bound), stream=stream)
 
     @cute.kernel
     def kernel(
@@ -388,6 +460,9 @@ class SparseMlaBwdDsinkReduceKernel(WarpSpecialized):
         mSink: cute.Tensor,
         mDSink: cute.Tensor,
         mLiveCuQ: cute.Tensor | None,
+        mBwdMax: cute.Tensor | None,
+        mBwdInvSum: cute.Tensor | None,
+        softmax_scale: Float32,
         bound,
     ):
         self.begin_roles(work=bound, layouts={"reduce": cute.make_layout((self._NUM_WARPS,))})
@@ -397,6 +472,9 @@ class SparseMlaBwdDsinkReduceKernel(WarpSpecialized):
             mSink=mSink,
             mDSink=mDSink,
             mLiveCuQ=mLiveCuQ,
+            mBwdMax=mBwdMax,
+            mBwdInvSum=mBwdInvSum,
+            softmax_scale=softmax_scale,
             sReduce=self.buffer("reduce"),
         )
         self.run_roles(params)
@@ -423,15 +501,37 @@ class SparseMlaBwdDsinkReduceKernel(WarpSpecialized):
             head64 = Int64(head_idx)
             while row < live_rows:
                 row64 = Int64(row)
-                lse_val = Float32(params.mLse[row64, head64])
                 dpsum_val = Float32(params.mDpsum[row64, head64])
                 sink_prob = Float32(0.0)
-                if lse_val == -Float32.inf:
-                    sink_prob = Float32(1.0)
-                elif lse_val != Float32.inf:
-                    sink_prob = cute.math.exp2(
-                        cutlass.min((sink_val - lse_val) * Float32(LOG2_E), Float32(0.0)), fastmath=True
-                    )
+                if const_expr(self.has_bwd_stats):
+                    raw_max = Float32(params.mBwdMax[row64, head64])
+                    inv_sum = Float32(params.mBwdInvSum[row64, head64])
+                    if raw_max == -Float32.inf:
+                        sink_prob = Float32(1.0) if sink_val != -Float32.inf else Float32(0.0)
+                    elif sink_val == -Float32.inf:
+                        sink_prob = Float32(0.0)
+                    else:
+                        # Match forward's FP32-rounded product so SASS does not contract
+                        # sink_val - raw_max * softmax_scale into FFMA on fractional-scale ties.
+                        row_max_nat = inline_ptx(
+                            "mul.rn.f32 $0, $1, $2;",
+                            write_only_types=[Float32],
+                            read_only_args=[raw_max, params.softmax_scale],
+                        )
+                        if (sink_val == Float32.inf) | ((sink_val - row_max_nat) >= Float32(60.0)):
+                            sink_prob = Float32(1.0)
+                        else:
+                            sink_prob = (
+                                cute.math.exp2((sink_val - row_max_nat) * Float32(LOG2_E), fastmath=True) * inv_sum
+                            )
+                else:
+                    lse_val = Float32(params.mLse[row64, head64])
+                    if lse_val == -Float32.inf:
+                        sink_prob = Float32(1.0)
+                    elif lse_val != Float32.inf:
+                        sink_prob = cute.math.exp2(
+                            cutlass.min((sink_val - lse_val) * Float32(LOG2_E), Float32(0.0)), fastmath=True
+                        )
                 acc = acc - sink_prob * dpsum_val
                 row = row + Int32(num_threads)
 
@@ -464,6 +564,8 @@ def compile_dsink_reduce(op: SparseMlaBwdDsinkReduceKernel):
     mSink = make_compact_fake(op.sink_dtype_cute, (nheads,), 1)
     mDSink = make_compact_fake(op.sink_dtype_cute, (nheads,), 1)
     mLiveCuQ = make_compact_fake(Int32, (live_cu_len,), 1) if op.has_live_cu_q else None
+    mBwdMax = make_compact_fake(Float32, (rows, nheads), 1) if op.has_bwd_stats else None
+    mBwdInvSum = make_compact_fake(Float32, (rows, nheads), 1) if op.has_bwd_stats else None
     return compile_tvm_ffi(
         op,
         mDpsum,
@@ -471,6 +573,9 @@ def compile_dsink_reduce(op: SparseMlaBwdDsinkReduceKernel):
         mSink,
         mDSink,
         mLiveCuQ,
+        mBwdMax,
+        mBwdInvSum,
+        Float32(1.0),
         name="sparse_mla_bwd_dsink_reduce",
         opt_level=2,
         gpu_arch=get_compile_target().gpu_arch,
@@ -482,28 +587,35 @@ def run_bwd_dsink_reduce(
     lse: torch.Tensor,
     attention_sink: torch.Tensor,
     *,
+    softmax_scale: float = 1.0,
+    bwd_max: torch.Tensor | None = None,
+    bwd_inv_sum: torch.Tensor | None = None,
     live_cu_seqlens_q: torch.Tensor | None = None,
     checked: bool = False,
 ) -> torch.Tensor:
     """Compute ``dsink`` (same dtype/shape as ``attention_sink``) deterministically."""
+    if (bwd_max is None) != (bwd_inv_sum is None):
+        raise ValueError("run_bwd_dsink_reduce: bwd_max and bwd_inv_sum must both be provided or both None")
     nheads = attention_sink.shape[0]
     rows = lse.numel() // nheads
     dpsum_2d = dpsum_valid.reshape(rows, nheads)
     lse_2d = lse.contiguous().reshape(rows, nheads)
     sink_1d = attention_sink.contiguous()
+    has_bwd_stats = bwd_max is not None
+    bwd_max_2d = bwd_max.contiguous().reshape(rows, nheads) if has_bwd_stats else None
+    bwd_inv_sum_2d = bwd_inv_sum.contiguous().reshape(rows, nheads) if has_bwd_stats else None
     try:
         sink_dtype_cute = cute_dtype(sink_1d.dtype).cute_type
     except TypeError as exc:
         raise ValueError(f"run_bwd_dsink_reduce: unsupported dtype {sink_1d.dtype}") from exc
     live_cu_q = None if live_cu_seqlens_q is None else live_cu_seqlens_q.contiguous().to(torch.int32)
     dsink = torch.empty_like(sink_1d)
-    op = SparseMlaBwdDsinkReduceKernel.get_or_build(
-        sink_dtype_cute,
-        has_live_cu_q=live_cu_q is not None,
-        checked=checked,
-    )
+    dsink_kwargs = {"has_live_cu_q": live_cu_q is not None, "checked": checked}
+    if has_bwd_stats:
+        dsink_kwargs["has_bwd_stats"] = True
+    op = SparseMlaBwdDsinkReduceKernel.get_or_build(sink_dtype_cute, **dsink_kwargs)
     with compile_target_scope(detect_compile_target(lse.device.index)):
         compiled = compile_dsink_reduce(op)
     with initialized_cuda_device(lse):
-        compiled(dpsum_2d, lse_2d, sink_1d, dsink, live_cu_q)
+        compiled(dpsum_2d, lse_2d, sink_1d, dsink, live_cu_q, bwd_max_2d, bwd_inv_sum_2d, float(softmax_scale))
     return dsink
