@@ -243,3 +243,38 @@ def test_warpdrive_public_forward_preserves_large_finite_state() -> None:
         low_precision,
         "large-state output",
     )
+
+
+def test_chain_forward_keeps_piece_order_with_a_row_per_cta(monkeypatch) -> None:
+    """With at most one work row per CTA, the chain forward's tables keep piece/head order
+    rather than sorting the rows by length."""
+    from attn_gym.linear import chunk_kda
+    from attn_gym.linear._delta_rule.warpdrive.drivers import kda
+
+    # Six slots of 21 chunks: each 62-chunk sequence gets pieces of 21, 21 and 20 chunks.
+    lengths, heads, slots = (992, 992), 2, 6
+    num_sm = torch.cuda.get_device_properties(0).multi_processor_count
+    monkeypatch.setattr(kda.ForwardPlan, "build", lambda *args: kda.ForwardPlan(kda.PieceTable(slots), 1, num_sm))
+    tables = []
+    allocate = kda.chain_buffers
+
+    def record(*args, **kwargs):
+        tables.append(allocate(*args, **kwargs))
+        return tables[-1]
+
+    monkeypatch.setattr(kda, "chain_buffers", record)
+    q, k, value, gate, beta = make_kda_test_inputs(sum(lengths), heads=heads)
+    chunk_kda(
+        q,
+        k,
+        value,
+        gate,
+        beta,
+        cu_seqlens=cumulative_sequence_offsets(lengths),
+        kernel_options={"backend": "warpdrive"},
+    )
+    (chain,) = tables
+    piece_order = [[slot, head] for slot in range(slots) for head in range(heads)]
+    for name, count in (("work_items", "main_count"), ("work_items_summary", "summary_count")):
+        rows = chain[name][: chain[count].item(), :2]
+        assert rows.tolist() == piece_order, name

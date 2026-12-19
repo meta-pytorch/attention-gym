@@ -636,7 +636,8 @@ def prefetch_m(sM, mM, buf_words, slot, heads_out, h, tidx, dim_k: cutlass.Const
 #   Map walks must still multiply: their transition rows start at the identity, not zero.
 # The shared walks do this for both GDN and KDA, including the GDN staged split's reverse suffix
 # walk in drivers/summary.py. KDA's backward H/M summary takes zero chunk steps at the first
-# slot when saved entries replace the forward walk, and at the last without d_final_state.
+# slot when saved entries replace the forward walk, and at the last without d_final_state. Its
+# forward summary takes none at the last slot unless it saves the transitions for a backward.
 # Its G summary computes G_0, but the reverse walk never reads it.
 
 
