@@ -236,7 +236,7 @@ def cuda() -> None:
 
 @pytest.fixture(params=["fused", "warpdrive"])
 def checkpoint_backend(request: pytest.FixtureRequest) -> str:
-    """Run the paged checkpoint contract on both chunk backends where available."""
+    """Run a paged chunk contract on both chunk backends where available."""
     if request.param == "warpdrive":
         request.getfixturevalue("requires_blackwell")
         pytest.importorskip("cutlass")
