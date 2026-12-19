@@ -12,6 +12,7 @@ from attn_gym.linear._delta_rule.warpdrive.work_tables import (
     build_split_table,
     chunk_scratch_rows,
 )
+from attn_gym.linear.kda.impl.warpdrive_ops import chunk_warpdrive_packed_fwd_op
 from attn_gym.linear.kda.validation import DEFAULT_INTRA_CHUNK_DTYPES
 from attn_gym.testing.kda import (
     assert_matches_low_precision_reference,
@@ -173,23 +174,16 @@ def test_warpdrive_split_table_rejects_invalid_geometry_and_capacity() -> None:
         build_split_table(gate, cu_seqlens, **_split_buffers(tokens, heads, 1), n_tiles=heads, **geometry)
 
 
-def test_warpdrive_forward_rejects_misaligned_tma() -> None:
+def test_warpdrive_forward_operator_copies_misaligned_tma() -> None:
+    """The launcher checks no layout: the registered operator copies an operand whose base the
+    TMA signature cannot address, so the result matches a compact operand bit for bit."""
     q, k, value, gate, beta, cu_seqlens, _ = _inputs()
+    args = (k, value, gate, beta, None, cu_seqlens, q.shape[-1] ** -0.5, False, False, False, True, False)
+    tail = (PRECISION["intra_chunk_dtypes"], False, 0)
+    expected = chunk_warpdrive_packed_fwd_op(q, *args, *tail)[0]
     storage = torch.empty(q.numel() + 1, dtype=q.dtype, device="cuda")
-    misaligned_q = storage[1:].view_as(q)
-    with pytest.raises(TypeError, match="TMA-compatible inner mode"):
-        run_forward(
-            misaligned_q,
-            k,
-            value,
-            gate,
-            beta,
-            cu_seqlens,
-            None,
-            scale=None,
-            output_final_state=False,
-            **PRECISION,
-        )
+    misaligned_q = storage[1:].view_as(q).copy_(q)
+    torch.testing.assert_close(chunk_warpdrive_packed_fwd_op(misaligned_q, *args, *tail)[0], expected, rtol=0, atol=0)
 
 
 def test_warpdrive_public_forward_preserves_large_finite_state() -> None:

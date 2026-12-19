@@ -3,8 +3,11 @@
 """Validation of a paged chunk call, shared by `paged_chunk_gdn` and `paged_chunk_kda`.
 
 Every check runs before the call moves any state. Structural checks read shapes and strides, so
-they trace under `torch.compile`. The output checks that need the real tensor (inference mode,
-alignment and aliasing) run in an opaque operator, so compiled calls make them too.
+they trace under `torch.compile`. The checks that need real tensors (``out``'s inference mode,
+alignment and aliasing) run inline in an eager call (``runs_eagerly``), otherwise in an opaque
+operator, so compiled calls make them too. The pool's aliasing is checked against the inputs the
+kernels read, after any cast: by the warpdrive operator, or by the implementation when an eager call
+runs that operator's body directly.
 
 The public check owns a caller-owned ``out``'s relation to the call (aliasing, inference mode); the
 raw operators own only what makes their stores safe (``paged_output_rows`` and alignment), so the
@@ -17,6 +20,7 @@ from __future__ import annotations
 import torch
 from torch._higher_order_ops.effects import _EffectType
 
+from attn_gym._backends.dispatch import runs_eagerly
 from attn_gym.linear._delta_rule.paged_state import (
     PagedState,
     validate_paged_output_alignment,
@@ -62,12 +66,18 @@ def paged_output_rows(out: torch.Tensor, like: torch.Tensor, dtype: torch.dtype)
         raise ValueError("out must be contiguous within each [H, V] token row")
     if batch > 1 and tokens > 1 and out.stride(0) != tokens * out.stride(1):
         raise ValueError("dense-batch out must pack its batch rows into one token axis")
-    rows = out.view(batch * tokens, heads, dim_v)
-    token_stride = heads * dim_v if batch * tokens == 1 else rows.stride(0)
-    if token_stride < heads * dim_v:
+    rows = packed_rows(out)
+    if rows.stride(0) < heads * dim_v:
         raise ValueError("out token rows must not overlap")
-    strides = (token_stride, dim_v, 1)
-    # Size-one axes get the strides the kernels expect.
+    return rows
+
+
+def packed_rows(out: torch.Tensor) -> torch.Tensor:
+    """View ``[B, T, H, V]`` output rows that ``paged_output_rows`` accepts as the ``[B*T, H, V]``
+    rows the kernels store into, with the strides they expect on size-one axes."""
+    batch, tokens, heads, dim_v = out.shape
+    rows = out.view(batch * tokens, heads, dim_v)
+    strides = (heads * dim_v if batch * tokens == 1 else rows.stride(0), dim_v, 1)
     return rows if rows.stride() == strides else rows.as_strided(rows.shape, strides)
 
 
@@ -85,23 +95,33 @@ def validate_paged_chunk_call(
     state_checkpoints: StateCheckpoints | None,
     replay_state: ReplayState | None,
     out: torch.Tensor | None,
+    warpdrive: bool,
     scalar_gate: bool = False,
-) -> ReplayState | None:
+) -> tuple[ReplayState | None, bool]:
     """Validate the state, checkpoints, replay state and caller-owned ``out`` of a paged chunk call
-    (operands already validated) and return the replay state as a ``ReplayState``.
-    ``scalar_gate=True`` selects GDN's replay gate layout."""
+    (operands already validated) on the ``warpdrive`` or fused backend. Return the replay state as a
+    ``ReplayState``, and whether the warpdrive paged forward may run its operator's body directly
+    (``runs_eagerly``), skipping the operator's check; it then checks the pool's aliasing itself
+    (``validate_pool_aliasing``). ``scalar_gate=True`` selects GDN's replay gate layout."""
     validate_state_checkpoints(state_checkpoints, q, v, cu_seqlens)
+    if replay_state is not None:
+        replay_state = ReplayState(*replay_state)
+    inputs = (q, k, v, gate, beta, cu_seqlens)
+    # Decided once, on the caller's tensors: the implementation casts and packs them.
+    eager = (out is not None or (warpdrive and replay_state is None)) and runs_eagerly(
+        *inputs, state_cache, state_indices, has_initial_state, out, *(state_checkpoints or ()), *(replay_state or ())
+    )
+    direct = eager and warpdrive and replay_state is None
     paged_state = validate_paged_state(
         q, v, state_cache, cu_seqlens, state_indices, has_initial_state, state_checkpoints
     )
     if replay_state is not None:
-        replay_state = ReplayState(*replay_state)
         validate_replay_state(replay_state, q, v, state_cache.shape[0], scalar_gate=scalar_gate)
     if out is not None:
         rows = paged_output_rows(out, v, q.dtype)
-        operands = [q, k, v, gate, beta, cu_seqlens, *paged_state.operands, *(replay_state or ())]
-        _validate_paged_output_op(rows, operands)
-    return replay_state
+        operands = [*inputs, *paged_state.operands, *(replay_state or ())]
+        (validate_paged_output_storage if eager else _validate_paged_output_op)(rows, operands)
+    return replay_state, direct
 
 
 def validate_paged_operator_call(
@@ -139,4 +159,9 @@ def validate_paged_operator_call(
     return paged_state, rows
 
 
-__all__ = ["paged_output_rows", "validate_paged_chunk_call", "validate_paged_operator_call"]
+__all__ = [
+    "packed_rows",
+    "paged_output_rows",
+    "validate_paged_chunk_call",
+    "validate_paged_operator_call",
+]

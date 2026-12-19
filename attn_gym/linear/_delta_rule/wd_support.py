@@ -7,10 +7,21 @@ read it without loading any kernel module.
 
 import torch
 
+from attn_gym._backends.arch import SM100_KERNELS_REQUIREMENT, device_runs_sm100_kernels
+
 # Head dimensions every GDN/KDA kernel compiles for (keys and values alike).
 HEAD_DIMS = (64, 128)
 # Q/K/V dtypes the kernels read, and the names their compile keys use.
 IO_DTYPE_NAMES = {torch.float16: "fp16", torch.bfloat16: "bf16"}
+
+
+def validate_warpdrive_device(q: torch.Tensor, family: str) -> None:
+    """Check that the warpdrive ``family`` (``"GDN"`` or ``"KDA"``) kernels can run on ``q``'s device,
+    without importing them."""
+    if not q.is_cuda:
+        raise ValueError(f"the warpdrive {family} backend requires CUDA tensors")
+    if not device_runs_sm100_kernels(q.device):
+        raise ValueError(f"the warpdrive {family} backend requires {SM100_KERNELS_REQUIREMENT}")
 
 
 def entry_state_rows(driver, gate: torch.Tensor, value: torch.Tensor, cu_seqlens: torch.Tensor):

@@ -16,14 +16,15 @@ import torch
 from torch import Tensor
 
 from attn_gym._backends.cute import normalize_tma_tensor
-from attn_gym._cu_seqlens import validate_packed_offsets
 from attn_gym.linear._delta_rule.operand_layout import (
+    check_packed_forward,
     normalize_cu_seqlens,
     normalize_saved_states,
     normalize_scalar_rows,
-    require_rank4,
 )
 from attn_gym.linear._delta_rule.paged_call import validate_paged_operator_call
+from attn_gym.linear._delta_rule.paged_state import PagedState
+from attn_gym.linear._delta_rule.wd_support import HEAD_DIMS
 
 # All results are compact whatever the operand strides: the launchers allocate them so, and
 # reproducing a caller's gapped token rows (V unbound from a fused QKV projection) would cost
@@ -94,7 +95,26 @@ def _state_shape(q: Tensor, value: Tensor, rows) -> tuple:
     return (rows, value.shape[2], value.shape[3], q.shape[3])
 
 
-def _packed_fwd_cuda(
+def _check_forward(q, k, value, gate, beta, cu_seqlens, initial_state, scale, *, split, batch_invariant, final):
+    return check_packed_forward(
+        q,
+        k,
+        value,
+        gate,
+        beta,
+        cu_seqlens,
+        initial_state,
+        scale=scale,
+        split=split,
+        batch_invariant=batch_invariant,
+        output_final_state=final,
+        head_dims=HEAD_DIMS,
+        vector_gate=False,
+        family="GDN",
+    )
+
+
+def packed_forward(
     q: Tensor,
     k: Tensor,
     value: Tensor,
@@ -108,14 +128,13 @@ def _packed_fwd_cuda(
     output_final_state: bool,
     entry_rows: int,
 ) -> tuple[Tensor, Tensor, Tensor]:
-    """Run the fixed-arity forward launcher; its prologue kernel checks the packed boundaries."""
-    require_rank4(q=q, value=value)
+    """The non-paged forward operator's body, for operands its check accepts
+    (``_check_forward``); the prologue kernel checks the packed boundaries."""
     q, k, value = (normalize_tma_tensor(tensor) for tensor in (q, k, value))
     if initial_state is not None:
         initial_state = normalize_tma_tensor(initial_state)
     gate, beta = (normalize_scalar_rows(tensor) for tensor in (gate, beta))
     cu_seqlens = normalize_cu_seqlens(cu_seqlens)
-    validate_packed_offsets(cu_seqlens, q.device, require_cuda=True)
     entry_states = q.new_empty(_state_shape(q, value, entry_rows), dtype=torch.float32)
     output, final_state = _forward_backend().run_forward(
         q,
@@ -137,6 +156,82 @@ def _packed_fwd_cuda(
     return output, final_state, entry_states
 
 
+def paged_forward(
+    q: Tensor,
+    k: Tensor,
+    value: Tensor,
+    gate: Tensor,
+    beta: Tensor,
+    paged_state: PagedState,
+    cu_seqlens: Tensor,
+    scale: float,
+    out: Tensor,
+    batch_invariant: bool,
+) -> None:
+    """The paged forward operator's body, for operands, ``[T, H, V]`` output rows and a pool its
+    check accepts (``validate_paged_operator_call``, ``_check_forward``). The pool and ``out``
+    are never copied."""
+    q, k, value = (normalize_tma_tensor(tensor) for tensor in (q, k, value))
+    gate, beta = (normalize_scalar_rows(tensor) for tensor in (gate, beta))
+    _forward_backend().run_forward(
+        q,
+        k,
+        value,
+        gate,
+        beta,
+        normalize_cu_seqlens(cu_seqlens),
+        paged_state,
+        scale=scale,
+        output_final_state=False,
+        batch_invariant=batch_invariant,
+        out=out,
+    )
+
+
+def _packed_fwd_cuda(
+    q: Tensor,
+    k: Tensor,
+    value: Tensor,
+    gate: Tensor,
+    beta: Tensor,
+    initial_state: Tensor | None,
+    cu_seqlens: Tensor,
+    scale: float,
+    split: bool,
+    batch_invariant: bool,
+    output_final_state: bool,
+    entry_rows: int,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Check a direct call, then run ``packed_forward``."""
+    scale = _check_forward(
+        q,
+        k,
+        value,
+        gate,
+        beta,
+        cu_seqlens,
+        initial_state,
+        scale,
+        split=split,
+        batch_invariant=batch_invariant,
+        final=output_final_state,
+    )
+    return packed_forward(
+        q,
+        k,
+        value,
+        gate,
+        beta,
+        initial_state,
+        cu_seqlens,
+        scale,
+        split,
+        batch_invariant,
+        output_final_state,
+        entry_rows,
+    )
+
+
 def _packed_fwd_paged_cuda(
     q: Tensor,
     k: Tensor,
@@ -154,8 +249,11 @@ def _packed_fwd_paged_cuda(
     checkpoint_positions: Tensor | None = None,
     checkpoint_slots: Tensor | None = None,
 ) -> None:
-    """Advance selected pool slots in place and store into ``out``; neither is ever copied. The
-    caller's operands are validated before any is normalized into a copy."""
+    """Check a direct call (the operands before any is normalized into a copy), then run
+    ``paged_forward``."""
+    scale = _check_forward(
+        q, k, value, gate, beta, cu_seqlens, None, scale, split=False, batch_invariant=batch_invariant, final=False
+    )
     paged_state, out = validate_paged_operator_call(
         q,
         k,
@@ -171,23 +269,7 @@ def _packed_fwd_paged_cuda(
         checkpoint_positions,
         checkpoint_slots,
     )
-    q, k, value = (normalize_tma_tensor(tensor) for tensor in (q, k, value))
-    gate, beta = (normalize_scalar_rows(tensor) for tensor in (gate, beta))
-    cu_seqlens = normalize_cu_seqlens(cu_seqlens)
-    validate_packed_offsets(cu_seqlens, q.device, require_cuda=True)
-    _forward_backend().run_forward(
-        q,
-        k,
-        value,
-        gate,
-        beta,
-        cu_seqlens,
-        paged_state,
-        scale=scale,
-        output_final_state=False,
-        batch_invariant=batch_invariant,
-        out=out,
-    )
+    paged_forward(q, k, value, gate, beta, paged_state, cu_seqlens, scale, out, batch_invariant)
 
 
 def _run_packed_bwd(
@@ -379,5 +461,7 @@ __all__ = [
     "chunk_gdn_warpdrive_packed_bwd_with_state_op",
     "chunk_gdn_warpdrive_packed_fwd_op",
     "chunk_gdn_warpdrive_packed_fwd_paged_op",
+    "packed_forward",
+    "paged_forward",
     "validate_warpdrive_available",
 ]

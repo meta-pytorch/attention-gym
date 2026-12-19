@@ -549,14 +549,15 @@ def test_only_a_recorded_forward_stores_entry_states(monkeypatch) -> None:
     inputs = make_gaussian_kda_inputs(tokens, heads)
     options = {**WARPDRIVE, "exact_recompute": True}
     stores = []
-    forward_op = impl.chunk_warpdrive_packed_fwd_op
+    # Eager public calls run the operator's body directly.
+    forward_op = impl.packed_forward
 
     def recording_op(*args):
         if args[-1]:  # entry_rows
             stores.append(args[-1])
         return forward_op(*args)
 
-    monkeypatch.setattr(impl, "chunk_warpdrive_packed_fwd_op", recording_op)
+    monkeypatch.setattr(impl, "packed_forward", recording_op)
     leaves = clone_kda_inputs(inputs, requires_grad=True)
     recorded = chunk_kda(*leaves, kernel_options=options)[0].detach()
     assert len(stores) == 1

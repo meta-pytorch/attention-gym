@@ -13,6 +13,7 @@ from attn_gym.linear._delta_rule.warpdrive.launchers.gdn_backward import (
     chunk_gdn_bwd_warpdrive_packed,
 )
 from attn_gym.linear._delta_rule.warpdrive.launchers.gdn_forward import run_forward
+from attn_gym.linear.gdn.impl.warpdrive_ops import chunk_gdn_warpdrive_packed_fwd_op
 from attn_gym.testing import make_gdn_test_inputs
 
 pytestmark = pytest.mark.skipif(
@@ -112,44 +113,31 @@ def test_gdn_wd_outer_strides_match_compact_forward_and_backward(pad_state) -> N
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
-def test_gdn_wd_forward_rejects_misaligned_and_noncontiguous_inner_modes() -> None:
-    """The launcher must reject layouts that violate its advertised TMA signature."""
+def test_gdn_wd_forward_operator_copies_misaligned_and_noncontiguous_inner_modes() -> None:
+    """The launcher checks no layout: the registered operator copies the operands (and offsets)
+    whose layout the kernels cannot address, so the result matches compact operands bit for bit."""
     q, k, value, gate, beta, state, cu_seqlens = make_gdn_test_inputs(
         (64,), key_heads=2, value_heads=2, dtype=torch.bfloat16, seed=227
     )
+    args = (k, value, gate, beta, state, cu_seqlens, q.shape[-1] ** -0.5, False, False, True, 0)
+    expected = chunk_gdn_warpdrive_packed_fwd_op(q, *args)
     storage = torch.empty(q.numel() + 1, dtype=q.dtype, device=q.device)
     misaligned_q = storage[1:].view_as(q).copy_(q)
-    with pytest.raises(TypeError, match="TMA-compatible"):
-        run_forward(
-            misaligned_q,
-            k,
-            value,
-            gate,
-            beta,
-            cu_seqlens,
-            state,
-            scale=None,
-            output_final_state=True,
-        )
-
     inner_storage = torch.empty(q.numel() * 2, dtype=q.dtype, device=q.device)
     noncontiguous_inner_q = torch.as_strided(
         inner_storage,
         q.shape,
         (q.stride(0) * 2, q.stride(1) * 2, q.stride(2) * 2, 2),
     ).copy_(q)
-    with pytest.raises(TypeError, match="TMA-compatible"):
-        run_forward(
-            noncontiguous_inner_q,
-            k,
-            value,
-            gate,
-            beta,
-            cu_seqlens,
-            state,
-            scale=None,
-            output_final_state=True,
-        )
+    for strided_q in (misaligned_q, noncontiguous_inner_q):
+        actual = chunk_gdn_warpdrive_packed_fwd_op(strided_q, *args)
+        for got, want in zip(actual[:2], expected[:2], strict=True):
+            torch.testing.assert_close(got, want, rtol=0, atol=0)
+    strided_offsets = torch.stack((cu_seqlens, cu_seqlens), dim=1)[:, 0]
+    assert not strided_offsets.is_contiguous()
+    actual = chunk_gdn_warpdrive_packed_fwd_op(q, *args[:5], strided_offsets, *args[6:])
+    for got, want in zip(actual[:2], expected[:2], strict=True):
+        torch.testing.assert_close(got, want, rtol=0, atol=0)
 
 
 def test_gdn_wd_forced_int64_forward_backward_matches_int32(monkeypatch) -> None:
