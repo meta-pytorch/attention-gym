@@ -1,7 +1,7 @@
 # The phase contract: no waiter can be lapped
 
-**Grade M, model only. Review: changes required; addressed in `e4a6c9f7`, `36ccb559`,
-`392f20fe` and `d43ed3b2`; independent re-review pending.**
+**Grade M, model only. Review: accepted for the fixed-ticket single-word model profile at
+`984d50d1` (re-review 2026-12-19). `Gdn.safe` and `Kda.safe` remain conditional on open premises.**
 [Statement](Warpdrive/Phase/Spec.lean) ·
 [Proof](Warpdrive/Phase/Proof.lean) · [Executions](Warpdrive/Phase/Execution.lean) ·
 [Plans](Warpdrive/Phase/Plans.lean) · [Controls](Warpdrive/Phase/Controls.lean).
@@ -110,7 +110,57 @@ soundness, host/DSL fidelity and PTX lowering. Re-run with Lean 4.19:
 CPU fidelity is next: the recipe below requires driving the real role loops on two
 revisions, not just re-evaluating the model's arithmetic. No fidelity run is claimed.
 
-## Review record (original review, before the fixes above)
+## Review record
+
+### Re-review, 2026-12-19
+
+- **Verdict:** accepted for [fixed-ticket single-word model profile, grade M]. `Gdn.safe` and
+  `Kda.safe` are accepted as **conditional** on the open obligations `Gdn.FullAfterEmpty` and
+  `Kda.ReturnPath`; this is not a claim that either kernel is safe. No fidelity run exists.
+- **Revision:** `984d50d1`; statement `02833fc6` (`Spec.lean`), controls `a42fcde6`. Fixes reviewed:
+  `02833fc6`, `5553aa61`, `b40b07f1`, `a42fcde6`, `984d50d1`. Lean 4.19 build green.
+  `phaseContract`, `retirement_reachable`, `Gdn.safe`, `Kda.safe` and all 21 control theorems use at most
+  only `propext`, `Classical.choice`, `Quot.sound`; `AtExit.unobserved` uses none.
+- **Reviewer:** an independent agent, not the proof author, following [SpecReview.md](SpecReview.md).
+- **Per item (numbers from the original review below):**
+  1. Resolved. `LapHole` and `FalsePass` are reachable from `init` and conclude `¬ Safe` through
+     `reuse` and `probe`: `unconditional_wait_without_return`, `gdn_flip_through`,
+     `unseeded_scale_through` (128 lanes), `chunk_odone_item_wait`, `weak_remote_scope`,
+     `early_probe`, `per_item_reset` (128 lanes) and `wrong_shift`. `gdn_flip` and
+     `unseeded_scale_skip` prove `CannotExit`, a deadlock and not a safety kill; the document says
+     so. `item_label_safe` proves the terminal relabel is safe, so no violation was owed for it;
+     `item_end_not_exit` shows only that the item boundary is not an exit cut.
+  2. Resolved. `Bootstrap` is defined in `Execution.lean` and is a premise of
+     `retirement_reachable` only. `Safe.bootstrap` is now `completed = 0`, derived from
+     `PlanWitness.first`. `fresh_premise_needed` is described as blocked exit with safety intact.
+  3. Resolved as scoped. `OpenRun.external` admits a reported success without its send, and the
+     two `safe` theorems take `Matched` as a named premise with the cg1/MMA waiters and the
+     two-word induction stated as open. The reviewer checked in a scratch file, at width 1 and two
+     generations, that the premise is satisfiable (`reports s h := send h ∈ s.done`) and necessary
+     (`reports := True` gives an `OpenRun` state with `Ready (.issue 1 0)`, `completed = 0` and
+     `¬ Safe`). Neither check is in the tree.
+  4. Resolved (`land` docstring and the opening paragraph).
+  5. Resolved. `join`, `wordRelease`, `wordAcquire` and `PlanWitness.stage` are deleted; `inputs`,
+     `dag`, `depth`, `stage` and `epoch` are marked as outside prefix safety.
+  6. Resolved. `TerminalSafe` is `completed = phases`; the credit exception is `AtExit.unobserved`.
+  7. Resolved in the projections section.
+- **Not blocking, recommended:**
+  - Add the two `Matched` checks from item 3 to `Controls.lean`; today no committed control shows
+    the open premises matter.
+  - `PlanWitness.balance` and `suffix` (and `Plan.terminal`) are not used by `phaseContract`, only by
+    `AtExit.unobserved`. The premise list should say so, as it does for `inputs` and `dag`.
+  - `flipThrough` and `skipThrough` change two fields each (delete the wait, rewire its successor).
+    That is one source-level change, but `gdn_flip_through`, `wrong_shift`, `early_probe` and
+    `weak_remote_scope` run at width 1, not 128. The `Controls.lean` module docstring still calls
+    them all "rejection controls".
+  - `early_probe` is shown only on the fresh-passing barrier. On the other barrier the same state
+    violates `Safe.retry`; this is not proved in the tree.
+- **Still excluded:** fidelity to the real role loops (recipe below, not run), the joint-word
+  inductions behind `FullAfterEmpty` and `ReturnPath`, binding of `gdn_stream`/`kda_stream` sites
+  to plan nodes, and everything in the exclusions above. A change to `Spec.lean`, either plan or
+  the source revision `6542a1ec` reopens this sign-off.
+
+### Original review (before the fixes)
 
 - **Verdict:** changes required. Not accepted for the fixed-ticket single-word profile, grade M,
   until items 1–3 are resolved; items 4–7 need wording only.
