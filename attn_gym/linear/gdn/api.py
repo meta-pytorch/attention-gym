@@ -29,8 +29,8 @@ from attn_gym.linear.gdn.ops import recurrent_decode_forward
 from attn_gym.linear.gdn.ops import recurrent_forward as fused_recurrent_forward
 from attn_gym.linear.gdn.validation import cast_to_kernel_dtypes, validate_gdn_inputs
 from attn_gym.linear.types import (
+    GDN_KERNEL_OPTION_SPEC,
     RECURRENT_OPTION_SPEC,
-    SPLIT_OPTION_SPEC,
     Impl,
     RecurrentKernelOptions,
     ReplayState,
@@ -38,7 +38,7 @@ from attn_gym.linear.types import (
     StateCheckpoints,
     resolve_impl,
 )
-from attn_gym.linear.types import SplitOptions as KernelOptions
+from attn_gym.linear.types import GDNKernelOptions as KernelOptions
 from attn_gym.types import BATCH_INVARIANT_OPTION_SPEC, BatchInvariantOptions, validate_kernel_options
 
 
@@ -94,8 +94,9 @@ def chunk_gdn(
             ``"warpdrive"`` to require that backend (see "Chunk backend selection" in
             ``docs/linear.md``). With an explicit warpdrive backend,
             ``split_forward`` and ``split_backward`` enable approximate forgetting-horizon
-            schedules for calls without an initial or returned state (see
-            :class:`attn_gym.linear.types.SplitOptions`). Triton benchmarks candidate
+            schedules for calls without an initial or returned state, and ``device_plan`` lets
+            CUDA-graph replays choose the forward plan from their lengths (see
+            :class:`attn_gym.linear.types.GDNKernelOptions`). Triton benchmarks candidate
             configurations by default; ``"autotune": False`` or deterministic algorithms pin the
             forward and backward configurations. Warpdrive selects a plan without benchmarking.
             ``"batch_invariant": True`` keeps each sequence's outputs, final state and gradients
@@ -125,7 +126,7 @@ def chunk_gdn(
             kernel_options=kernel_options,
         )
 
-    resolve_chunk_kernel_options(kernel_options, SPLIT_OPTION_SPEC, op_name="chunk_gdn")
+    resolve_chunk_kernel_options(kernel_options, GDN_KERNEL_OPTION_SPEC, op_name="chunk_gdn")
     return reference_delta_rule(
         chunk_forward,
         q,
@@ -154,7 +155,7 @@ def _chunk_gdn_cuda(
     output_final_state: bool,
     kernel_options: KernelOptions | Mapping[str, object] | None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    options = resolve_chunk_kernel_options(kernel_options, SPLIT_OPTION_SPEC, op_name="chunk_gdn")
+    options = resolve_chunk_kernel_options(kernel_options, GDN_KERNEL_OPTION_SPEC, op_name="chunk_gdn")
     gate, beta, initial_state = cast_to_kernel_dtypes(gate, beta, initial_state)
     if resolve_chunk_backend(options["backend"], q) == "warpdrive":
         return warpdrive_chunk_forward(
@@ -170,6 +171,7 @@ def _chunk_gdn_cuda(
             split_backward=options["split_backward"],
             split_forward=options["split_forward"],
             batch_invariant=options["batch_invariant"],
+            device_plan=options["device_plan"],
         )
     return fused_chunk_forward(
         q,
@@ -226,10 +228,10 @@ def paged_chunk_gdn(
         has_initial_state: Optional contiguous boolean mask, one per logical sequence. False
             entries start from zero and overwrite the selected slot.
         scale: Query scale. Defaults to ``1 / sqrt(K)``.
-        kernel_options: Backend selection and batch invariance follow ``chunk_gdn``. Paged
-            execution does not support split schedules. The fused Triton backend is limited
-            to CUDA's 65,535-chunk static grid-y ceiling (checked before replay mutation).
-            Triton tunes its factor and output kernels unless ``"batch_invariant": True``,
+        kernel_options: Backend selection, batch invariance and ``device_plan`` follow
+            ``chunk_gdn``. Paged execution does not support split schedules. The fused Triton
+            backend is limited to CUDA's 65,535-chunk static grid-y ceiling (checked before replay
+            mutation). Triton tunes its factor and output kernels unless ``"batch_invariant": True``,
             ``"autotune": False`` or deterministic algorithms pin them. The recurrence that
             advances ``state_cache`` never tunes; neither does warpdrive.
         replay_state: Optional persistent token cache for replay-backed decode and streaming
@@ -254,7 +256,7 @@ def paged_chunk_gdn(
     Returns:
         The output in ``q.dtype`` (``out`` when given). ``state_cache`` is advanced in place.
     """
-    options = resolve_chunk_kernel_options(kernel_options, SPLIT_OPTION_SPEC, op_name="paged_chunk_gdn")
+    options = resolve_chunk_kernel_options(kernel_options, GDN_KERNEL_OPTION_SPEC, op_name="paged_chunk_gdn")
     if options["split_backward"] or options["split_forward"]:
         raise ValueError("split schedules are not supported by paged_chunk_gdn")
     validate_gdn_inputs(q, k, v, gate, beta, None, cu_seqlens)
@@ -289,6 +291,7 @@ def paged_chunk_gdn(
             has_initial_state=has_initial_state,
             scale=scale,
             batch_invariant=options["batch_invariant"],
+            device_plan=options["device_plan"],
             replay_state=replay_state,
             state_checkpoints=state_checkpoints,
             out=out,

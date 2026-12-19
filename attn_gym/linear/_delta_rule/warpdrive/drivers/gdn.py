@@ -9,17 +9,23 @@ SMs idle. Workspace regions are ordinary Torch allocations.
 
 from __future__ import annotations
 
+import functools
 from dataclasses import replace
 
 import torch
 
+from attn_gym._backends.cuda_graph_if import GraphIf, is_capturing
 from attn_gym._backends.cute.utils import align_tensor_base
 from attn_gym._cu_seqlens import validate_packed_offsets
 from attn_gym.linear._delta_rule.triton.group_sum import group_sum
-from attn_gym.linear._delta_rule.triton.paged_state import gather_chain_seeds, scatter_paged_states
+from attn_gym.linear._delta_rule.triton.paged_state import (
+    chain_seed_buffer,
+    gather_paged_states,
+    scatter_paged_states,
+)
 from attn_gym.linear.types import StateCheckpoints
 
-from .. import gdn_bprop
+from .. import gdn_bprop, work_tables
 from ..bundles.gdn_chain_backward import build_chain_backward, run_chain_backward
 from ..bundles.gdn_chain_forward import build_chain_forward, run_chain_forward
 from ..bundles.gdn_warmup_backward import build_warmup_backward, run_warmup_backward
@@ -30,6 +36,7 @@ from ..piece_chain import chain_rows_per_cta
 from .plan import BackwardPlan as _BackwardPlan
 from .plan import (
     ChainCost,
+    PieceTable,
     chain_buffers,
     int32,
     saved_rows,
@@ -93,9 +100,17 @@ def _work_count(device) -> torch.Tensor:
 class ForwardPlan(_ForwardPlan):
     @classmethod
     def build(
-        cls, tokens: int, num_seqs: int, heads_out: int, dim_v: int, device, with_entries: bool = False
+        cls,
+        tokens: int,
+        num_seqs: int,
+        heads_out: int,
+        dim_v: int,
+        device,
+        with_entries: bool = False,
+        device_plan: bool = False,
     ) -> ForwardPlan:
-        """``with_entries``: the forward saves its piece states for the backward."""
+        """``with_entries``: the forward saves its piece states for the backward. ``device_plan``:
+        a dead-zone pack may leave the plan to the work table (``ForwardPlan.device_chain``)."""
         return cls.for_shape(
             tokens,
             num_seqs,
@@ -106,6 +121,7 @@ class ForwardPlan(_ForwardPlan):
             chain_cost=CHAIN_COST_FWD[dim_v],
             length_aware_tokens=LENGTH_AWARE_MIN_MEAN_TOKENS,
             paired_tokens=PAIRED_MIN_MEAN_TOKENS if with_entries else None,
+            device_plan=device_plan,
         )
 
 
@@ -125,12 +141,15 @@ def gdn_forward(
     has_initial_state: torch.Tensor | None = None,
     state_checkpoints: StateCheckpoints | None = None,
     batch_invariant: bool = False,
+    device_plan: bool = False,
     entry_states: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Packed ``[T, H, D]`` scalar-GDN forward. ``gate`` is the natural-log decay ``[T, HO]``.
     ``batch_invariant`` pins the plan (``ForwardPlan``) so a sequence's bits do not depend on
-    the rest of the pack.
+    the rest of the pack. ``device_plan`` under CUDA-graph capture lets each replay choose
+    between the uncut plan and the length-aware chain from its ``cu_seqlens`` where the shape
+    cannot decide (NOTE [Device plan forward]); eager calls ignore it.
 
     A chain forward whose backward chains the same pieces (``plan.saved_states``) keeps its
     piece entry states ``X`` and transitions ``M`` in ``entry_states`` (FP32 ``[rows, HO, V,
@@ -168,7 +187,15 @@ def gdn_forward(
     if batch_invariant:
         plan = ForwardPlan.invariant(num_seqs, heads_out, dim_v, device)
     else:
-        plan = ForwardPlan.build(tokens, num_seqs, heads_out, dim_v, device, with_entries=entry_states is not None)
+        plan = ForwardPlan.build(
+            tokens,
+            num_seqs,
+            heads_out,
+            dim_v,
+            device,
+            with_entries=entry_states is not None,
+            device_plan=device_plan and is_capturing(device),
+        )
     if split:
         # The approximate forgetting-horizon split replaces the exact schemes.
         plan = replace(plan, chain=None, tiles_per_head=1)
@@ -176,13 +203,7 @@ def gdn_forward(
         raise ValueError("only an unsplit, unpaged, unpinned forward saves its chain states")
     o = torch.empty(tokens, heads_out, dim_v, dtype=q.dtype, device=device) if out is None else out
     final_state = None
-    if paged and plan.chain:
-        # NOTE [Paged piece chain]: the seeds double as the final-state buffer.
-        pool = initial_state
-        initial_state = final_state = gather_chain_seeds(
-            pool, state_indices, has_initial_state, cu_seqlens, heads=heads_out, dim_v=dim_v, dim_k=dim_k
-        )
-    elif output_final_state:
+    if output_final_state:
         shape = (num_seqs, heads_out, dim_v, dim_k)
         # A chain emits a final slot even for an empty sequence. Only the compacted uncut
         # table can skip rows, which must then start at the entry state (or zero).
@@ -193,47 +214,19 @@ def gdn_forward(
         else:
             final_state = torch.zeros(shape, dtype=torch.float32, device=device)
     slots = tma_slots(tensors=4, b_t=B_T, keys=heads_out * plan.tiles_per_head, device=device)
-    if plan.chain:
-        piece_slots = plan.chain.slots
+    chain_table = plan.chain or (plan.device_chain and plan.device_chain.table)
+    if chain_table:
         saved = {}
-        if entry_states is not None:
+        if plan.chain and entry_states is not None:
             # The guard above leaves ``plan`` this shape's built plan.
             backward = BackwardPlan.build(tokens, num_seqs, heads_out, dim_v, device, with_entries=True)
             saved = saved_state_views(entry_states, plan, backward, heads_out, dim_v, dim_k, device, entries=False)
-        chain = chain_buffers(
-            num_seqs,
-            piece_slots,
-            heads_out,
-            dim_v,
-            dim_k,
-            device,
-            backward=False,
-            summary_scheduler=False,
-            **saved,
-        )
-        chain.update(_tinv_buffers(tokens, piece_slots, heads_out, q.dtype, device))
-        # The builders cache compiled launches by their static configuration; everything
-        # shape-dependent is recomputed per call.
-        launch = build_chain_forward(
-            q=q,
-            k=k,
-            v=v,
-            gate=gate,
-            beta=beta,
-            o=o,
-            tinv=chain["tinv"],
-            state_h=chain["state_h"],
-            state_m=chain["state_m"],
-            state_x=chain["state_x"],
-            seed=initial_state,
-            final_state=final_state,
-            b_t=B_T,
-            chain_rows=chain_rows_per_cta(dim_v, dim_k, num_seqs, heads_out, plan.num_sm),
-            num_sm=plan.num_sm,
-            checkpoints=state_checkpoints,
-        )
-        run_chain_forward(
-            launch,
+        run_chain = _chain_forward(
+            chain_table,
+            saved,
+            initial_state,
+            final_state,
+            slots,
             q,
             k,
             v,
@@ -241,21 +234,14 @@ def gdn_forward(
             beta,
             o,
             cu_seqlens,
-            chain,
-            initial_state,
-            final_state,
-            slots,
-            piece_slots=piece_slots,
-            span_budget=plan.chain.span_budget,
-            heads_out=heads_out,
-            num_seqs=num_seqs,
             scale=scale,
+            num_sm=plan.num_sm,
             checkpoints=state_checkpoints,
-            checkpoint_routes=state_indices if state_checkpoints is not None else None,
+            state_indices=state_indices,
+            has_initial_state=has_initial_state,
         )
-        if paged:
-            scatter_paged_states(final_state, o, cu_seqlens, state_indices, pool, has_initial_state)
-            return o, None
+    if plan.chain:
+        run_chain()
         return o, final_state
 
     n_tiles = num_seqs * heads_out * plan.tiles_per_head
@@ -287,8 +273,10 @@ def gdn_forward(
         num_sm=plan.num_sm,
         b_t=B_T,
         paged_state=paged,
+        work_table=plan.device_chain is None,
     )
-    run_warmup_forward(
+    run_prefill = functools.partial(
+        run_warmup_forward,
         compiled,
         facts,
         q,
@@ -311,7 +299,141 @@ def gdn_forward(
         state_checkpoints,
         scale=scale,
     )
+    if plan.device_chain is None:
+        run_prefill()
+        return o, final_state
+
+    # NOTE [Device plan forward]
+    # Under CUDA-graph capture with ``device_plan``, a dead-zone pack that might chain
+    # (``ForwardPlan.device_chain``) captures both plans, and each replay runs one. The work table
+    # launches alone: it decides from cu_seqlens (NOTE [Device plan rule] in plan.py), sets the
+    # condition of an IF node that depends on it, and on a chain leaves the uncut table empty, so
+    # the uncut prefill beside the IF node claims no work (nor descriptor slots, which the chain
+    # shares). The IF body holds the ordinary chain launch (``_chain_forward``, with the paged seed
+    # gather and scatter), which the graph skips on an uncut pick. Every buffer of both plans is
+    # allocated before the work table launches: ``GraphIf.fork`` takes the stream's last node as
+    # the decision, and the body may not allocate. Uncut leaves the final state's empty rows at
+    # their initial value, and the chain overwrites every row, so both share the buffer above.
+    # Eager calls never reach this path, so the first capture compiles both plans and the
+    # deciding work table unless the on-disk cache holds them.
+    # TODO: revisit if users hit slow or failing first captures; an eager call with
+    # device_plan could compile them without launching.
+    cond = GraphIf.open(device)
+    with cond:
+        work_tables.build_work_table(
+            cu_seqlens,
+            work_items,
+            work_count,
+            n_heads_out=heads_out * plan.tiles_per_head,
+            b_t=B_T,
+            # The dead zone fits even the two d_v tiles in one wave. Keep compacted
+            # sequence/head order: sorting by length cannot shorten that wave.
+            num_ctas=plan.num_sm,
+            scheduler=scheduler,
+            state_indices=state_indices if has_initial_state is not None else None,
+            has_initial_state=has_initial_state,
+            tokens=tokens,
+            plan=plan.device_chain.rule,
+            plan_heads=heads_out,
+            cond_handle=cond.handle,
+        )
+        cond.fork()
+        run_prefill()
+        with cond.body():
+            run_chain()
     return o, final_state
+
+
+def _chain_forward(
+    table: PieceTable,
+    saved: dict,
+    seed: torch.Tensor | None,
+    final_state: torch.Tensor | None,
+    slots: torch.Tensor,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    gate: torch.Tensor,
+    beta: torch.Tensor,
+    o: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    *,
+    scale: float,
+    num_sm: int,
+    checkpoints: StateCheckpoints | None,
+    state_indices: torch.Tensor | None,
+    has_initial_state: torch.Tensor | None,
+):
+    """Allocate the chain forward's buffers over ``table`` (``saved`` places its ``X`` and ``M``,
+    ``saved_state_views``), compile it and return its launch, which allocates nothing. With paged
+    ``state_indices``, ``seed`` is the pool: the launch gathers the seeds into a dense buffer that
+    doubles as the final state, chains, and scatters them back (NOTE [Paged piece chain]);
+    checkpoints publish through the same routes."""
+    tokens, _, dim_k = q.shape
+    heads_out, dim_v = gate.shape[1], v.shape[-1]
+    num_seqs = cu_seqlens.shape[0] - 1
+    device = q.device
+    chain = chain_buffers(
+        num_seqs, table.slots, heads_out, dim_v, dim_k, device, backward=False, summary_scheduler=False, **saved
+    )
+    chain.update(_tinv_buffers(tokens, table.slots, heads_out, q.dtype, device))
+    pool = None
+    if state_indices is not None:
+        pool = seed
+        seed = final_state = chain_seed_buffer(
+            pool, state_indices, has_initial_state, cu_seqlens, heads=heads_out, dim_v=dim_v, dim_k=dim_k
+        )
+    # The builders cache compiled launches by their static configuration; everything
+    # shape-dependent is recomputed per call.
+    launch = build_chain_forward(
+        q=q,
+        k=k,
+        v=v,
+        gate=gate,
+        beta=beta,
+        o=o,
+        tinv=chain["tinv"],
+        state_h=chain["state_h"],
+        state_m=chain["state_m"],
+        state_x=chain["state_x"],
+        seed=seed,
+        final_state=final_state,
+        b_t=B_T,
+        chain_rows=chain_rows_per_cta(dim_v, dim_k, num_seqs, heads_out, num_sm),
+        num_sm=num_sm,
+        checkpoints=checkpoints,
+    )
+    run = functools.partial(
+        run_chain_forward,
+        launch,
+        q,
+        k,
+        v,
+        gate,
+        beta,
+        o,
+        cu_seqlens,
+        chain,
+        seed,
+        final_state,
+        slots,
+        piece_slots=table.slots,
+        span_budget=table.span_budget,
+        heads_out=heads_out,
+        num_seqs=num_seqs,
+        scale=scale,
+        checkpoints=checkpoints,
+        checkpoint_routes=state_indices if checkpoints is not None else None,
+    )
+    if pool is None:
+        return run
+
+    def run_paged():
+        gather_paged_states(pool, state_indices, has_initial_state, seed)
+        run()
+        scatter_paged_states(final_state, o, cu_seqlens, state_indices, pool, has_initial_state)
+
+    return run_paged
 
 
 def _tinv_buffers(tokens: int, num_pieces: int, heads_out: int, dtype, device) -> dict:

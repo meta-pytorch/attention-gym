@@ -134,7 +134,7 @@ class BackendOptions(TuningOptions, total=False):
 
 
 class SplitOptions(BackendOptions, total=False):
-    """Plan options of chunk KDA and chunk GDN (``chunk_gdn``'s ``KernelOptions``).
+    """Plan options of chunk KDA and chunk GDN.
 
     The split schedules default to ``False`` and require explicit ``backend="warpdrive"``. The approximate
     forgetting-horizon split schedules reject calls with recurrent state; they help only when
@@ -155,6 +155,21 @@ class SplitOptions(BackendOptions, total=False):
     kernels without autotuning. Both backends scan summaries without splitting. This can be
     slower for a few long sequences. Do not combine this option with split schedules.
     See "Batch invariance" in ``docs/linear.md``."""
+
+
+class GDNKernelOptions(SplitOptions, total=False):
+    """warpdrive plan options of ``chunk_gdn`` and ``paged_chunk_gdn``
+    (``attn_gym.linear.gdn.KernelOptions``)."""
+
+    device_plan: bool
+    """Under CUDA-graph capture, let each replay choose the forward plan from its own
+    ``cu_seqlens`` where the packed shape cannot decide it: at two SMs per sequence and head, a
+    skewed pack runs the piece chain faster and a balanced pack of the same shape the uncut scan.
+    Default ``False``. Eager calls accept and ignore it. Outputs, final states, checkpoints and
+    updated pool slots equal those of the plan chosen bit for bit, so they can differ from the same
+    call without the option; gradients do not change. Requires an explicit
+    ``"backend": "warpdrive"`` and excludes ``batch_invariant`` and ``split_forward``.
+    See "Device plan choice" in ``docs/linear.md``."""
 
 
 IntraChunkDtypes = Literal["tf32+bf16", "tf32", "bf16"]
@@ -223,6 +238,7 @@ SPLIT_OPTION_SPEC: KernelOptionSpec = {
     "split_forward": (bool, False),
     **BATCH_INVARIANT_OPTION_SPEC,
 }
+GDN_KERNEL_OPTION_SPEC: KernelOptionSpec = {**SPLIT_OPTION_SPEC, "device_plan": (bool, False)}
 KERNEL_OPTION_SPEC: KernelOptionSpec = {
     **SPLIT_OPTION_SPEC,
     "schedule": (("auto", "static", "persistent"), "auto"),
@@ -257,6 +273,7 @@ def resolve_gate_transform(kind: GateTransform | str) -> GateTransform:
 
 __all__ = [
     "BackendOptions",
+    "GDNKernelOptions",
     "GateTransform",
     "Impl",
     "KernelOptions",
