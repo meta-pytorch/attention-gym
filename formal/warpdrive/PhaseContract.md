@@ -1,22 +1,27 @@
 # The phase contract: no waiter can be lapped
 
-**Grade M, model only; not independently reviewed.** [Statement](Warpdrive/Phase/Spec.lean) ·
+**Grade M, model only. Review: changes required; addressed in `e4a6c9f7`, `36ccb559`,
+`392f20fe` and `d43ed3b2`; independent re-review pending.**
+[Statement](Warpdrive/Phase/Spec.lean) ·
 [Proof](Warpdrive/Phase/Proof.lean) · [Executions](Warpdrive/Phase/Execution.lean) ·
 [Plans](Warpdrive/Phase/Plans.lean) · [Controls](Warpdrive/Phase/Controls.lean).
 
 `Warpdrive.Phase.phaseContract : PhaseContract` quantifies over finite plans for one
 initialized word (destination, allocation, side, stage) and **all reachable prefixes**.
-For depth `d`, generation `g` means epoch `stage + g*d`. Each fixed unit ticket issues
-once and may land in any order. `land` joins the current payer set and resets it on
-completion (PTX ISA 9.5 §9.7.15.16.8, zero transaction debt). Ghost generation tags do
-not steer the join. `CountsAndTargetsExact` shows no payment crosses a generation.
+For depth `d`, generation `g` means epoch `stage + g*d`. Each fixed unit ticket can
+issue once and land in any order. `land` resets when all **payer identities** are present;
+hardware counts anonymous arrivals (PTX ISA 9.5 §9.7.15.16.8, zero transaction debt).
+Ghost generation tags do not steer the join. `CountsAndTargetsExact.exactDelivery`
+excludes a repeat payer before reset on certified prefixes, so the two counts agree
+there. A multi-payer mutant can under-count completions in the model.
 
 For every attempt, including retries, `RingFifo.Targets` holds: failure sees `g`
 completions, success `g+1`. Every next issue, not just the first delivery, follows
 **all** declared waits on the previous generation. This strengthens §9.7.15.16.5.1:
 “at least one … operation must be performed which returns `True` for `waitComplete`
-before an … arrive-on operation in the subsequent primary phase.” At storage retirement
-only a declared final credit on this word may be unobserved.
+before an … arrive-on operation in the subsequent primary phase.” `Safe.exit` establishes
+`completed = phases` at retirement. Separately, `AtExit.unobserved` derives the final-credit
+exception from the role cut, `balance` and `suffix` alone, without a delivery invariant.
 
 ## Premises and boundary
 
@@ -25,37 +30,87 @@ only a declared final credit on this word may be unobserved.
   later probe needs a path from a prior-generation pass into **entry**. This sufficient
   profile is stricter than merely knowing the prior completion. Join edges belong to
   the intended graph, not the probe guard. Prefix induction justifies them after a pass.
-- `ScopeCompatible`: same participant for program order; covering scopes for transfers.
-  External `send → receive` pairs project a particular contribution and matching passing
-  wait. Their binding, convergence and independent exactness are assumed, not inferred
-  from role labels or issue order. No proof of composition across dependent words.
-- `IsaLaws` wraps `RingFifo.Barrier` (§9.7.15.16.19). `Bootstrap` requires `FreshPasses`
-  only for fresh parity-one waits; these are not observations. `AtRetirement` requires
-  all role events and synchronous payments, plus separate evidence for **each** deferred
-  commit. Item end is not exit. `retirement_reachable` constructs one retiring schedule
-  per certified projection; this is not fairness, progress or enabled-step correspondence.
+  `inputs` and `dag` support schedule construction, not prefix safety. `depth`, `stage`
+  and `epoch` are indexing metadata used by `Kda.stage_epoch` and `Kda.live_epoch`;
+  the safety induction works in generations. There is no generic stage-bound premise.
+- `ScopeCompatible`: same participant for program order; covering scopes for external
+  transfers. The scope of this word's own arrivals is outside the theorem. In closed
+  `Reachable`, a properly scoped external receive already requires its matching send.
+  In `OpenRun`, an external system can also report a successful wait **without** that
+  guard. `Matched` requires the corresponding send in the prefix for each reported
+  contribution. The two `safe` theorems use the obligations below to close such runs.
+  Projection of physical lanes, event binding and convergence are not proved.
+- `IsaLaws` wraps `RingFifo.Barrier` (§9.7.15.16.19). `Safe.bootstrap` says only that
+  a ready fresh wait sees zero completions. `phaseContract` does not require that it
+  passes. `retirement_reachable` uses `Bootstrap` (`FreshPasses` if there are fresh
+  waits) to construct one retiring schedule per closed projection. Fresh successes are
+  not observations. Existence is not fairness, progress or enabled-step correspondence.
+- `AtExit` requires all role events and synchronous payments. `AtRetirement` also
+  discharges **each** deferred commit; `async` matters for the cut but cannot exempt
+  a payment at retirement. Item end is not exit.
 
 ## Two projections of `6542a1ec`
 
 `Gdn.certified` and `Kda.certified` cover arbitrary lists of chunk counts and seed flags,
-including intervening empty items. `gdn_stream` and `kda_stream` check carried indices.
-Both use 128 individual issuer and waiter lanes. Paths below are under
+including intervening empty items. `Item.seeded` models static `use_dstate_in` (`:1776`),
+not per-item `seed` (`:1783`); mixed flags overapproximate real CTA configurations.
+`gdn_stream` and `kda_stream` are list arithmetic only: plans use totals, with no theorem
+binding the sites to plan nodes. Both use 128 individual issuer and waiter lanes. Paths below are under
 `attn_gym/linear/_delta_rule/warpdrive/` at that revision.
 
 - `Gdn.safe`: `state_dot_done` EMPTY, depth one. cg2 waits fresh then on the preceding
   release before each seed/nonfinal write → `dstate_smem_full` → cg0 waits and releases
   only with incoming dS (`gdn_bprop.py:1065–1075,1673,1798–1800,1891–1893`). Last credit unused.
+  **Open: `Gdn.FullAfterEmpty`.** cg0's FULL wait (`:1067`) must cover all matching cg2
+  sends. That guarantee depends on cg2 waiting for EMPTY (`:1891`) before the next FULL
+  publication; EMPTY in turn depends on cg0's FULL wait. Discharging the premise needs
+  a joint induction including the cg1 (`:1379`) and MMA (`:810`) FULL waiters. Neither
+  is modeled by this projection; the premise states the needed cg0 consequence only.
 - `Kda.safe`: SCALE, depth two. cg1 waits at item start or capture → NBDY_IN → MMA wait
   → MMA decay release → cg0 acquire two chunks later → SCALE issue
   (`kda_bprop.py:935–939,1122,1375,1438,2469,2548`). No unused SCALE credit.
+  **Open: `Kda.ReturnPath`.** `nbdyIn` requires the MMA wait (`:2469`) to cover every
+  cg1 NBDY_IN payment for chunk `j+2*g`, after its SCALE wait. `decayEmpty` requires
+  cg0's acquire for the next lap to cover that MMA release, not just the earlier
+  epilogue payment. Neither external word's generation discipline follows from SCALE.
 
-Controls cover wraps, reversed commit delivery, a failed retry, missing/ungated waits,
-wrong parity, scope and retirement. Excludes dynamic TMA byte debt (`TmaBytesExact`),
+## What the controls distinguish
+
+The closed-model controls start from `init`. Rejection by a sufficient certificate is
+secondary evidence, not the failure criterion.
+
+- `LapHole` witnesses a ready second issue, no completion, no prior observation and
+  `¬ Safe` via `reuse`. `chunk_odone_item_wait`, `unconditional_wait_without_return`
+  (also `ungated_scope` and `lap_hole_observable`), `gdn_flip_through` and
+  `unseeded_scale_through` reach it. The last two bypass the missing wait while
+  retaining cg2 send order or all 128 NBDY_IN contributions and the decay hop.
+  `weak_remote_scope` puts a remote release on that return path: weakening only its
+  scope opens the hole. The original isolated transfer could not affect word safety
+  and is not counted as a kill.
+- `FalsePass` exhibits an enabled passing step and `¬ Safe` via `probe`: `early_probe`
+  at zero completions on the fresh-passing barrier, `per_item_reset` (128 lanes) and
+  `wrong_shift` at one completion instead of two.
+- `CannotExit` rules out **every** reachable exit, hence retirement. `gdn_flip` and
+  `unseeded_scale_skip` retain edges to deleted waits, unlike the bypass variants.
+  `release_without_acquire` and `missing_nbdy_or_joined_payer` likewise leave an
+  enforced dependency dead. `fresh_premise_needed` blocks exit on the non-passing
+  fresh barrier without falsifying safety.
+- `item_label_safe` proves that changing only the terminal label is **not** a safety
+  kill. `item_end_not_exit` instead exhibits the completed first item where retiring
+  early would violate `TerminalSafe`; `AtExit` correctly excludes that cut.
+  `pending_terminal_commit` exhibits a role exit that is not retirement.
+- `gdn_wrap`, `kda_wrap` and `commit_order_false` exercise wraps, reverse delivery and
+  a real failed retry. They are positive executions, not premise-rejection tests.
+
+Excludes dynamic TMA byte debt (`TmaBytesExact`),
 physical initialization, aliasing, payload visibility, schedule extraction, template
 soundness, host/DSL fidelity and PTX lowering. Re-run with Lean 4.19:
 `cd formal/warpdrive && PATH=$HOME/.elan/bin:$PATH lake build`.
 
-## Review record
+CPU fidelity is next: the recipe below requires driving the real role loops on two
+revisions, not just re-evaluating the model's arithmetic. No fidelity run is claimed.
+
+## Review record (original review, before the fixes above)
 
 - **Verdict:** changes required. Not accepted for the fixed-ticket single-word profile, grade M,
   until items 1–3 are resolved; items 4–7 need wording only.
