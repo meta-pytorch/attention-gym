@@ -158,13 +158,29 @@ def normalize_compact_tensor(
     *,
     alignment_bytes: int = 128,
 ) -> torch.Tensor:
-    """Copy unless the full tensor is compact with aligned slice origins."""
-    if tensor.is_contiguous() and tensor_supports_contiguous_dim(
-        tensor,
-        alignment_bytes=alignment_bytes,
+    """Copy unless the full tensor is compact with aligned slice origins or already has the copy's layout.
+
+    The copy has the dense strides of the shape and a base from the caching allocator, aligned
+    far past any ``alignment_bytes`` used here. It cannot realign slice origins that the shape
+    itself misaligns, such as FP32 rows of four heads (16 bytes), so a dense tensor with an
+    aligned base is returned as is.
+    """
+    if tensor.is_contiguous() and (
+        tensor_supports_contiguous_dim(tensor, alignment_bytes=alignment_bytes)
+        or (tensor.data_ptr() % alignment_bytes == 0 and _has_dense_strides(tensor))
     ):
         return tensor
     return tensor.clone(memory_format=torch.contiguous_format)
+
+
+def _has_dense_strides(tensor: torch.Tensor) -> bool:
+    """Whether every stride, size-one modes included, equals that of a new contiguous tensor."""
+    expected = 1
+    for size, stride in zip(reversed(tensor.shape), reversed(tensor.stride()), strict=True):
+        if stride != expected:
+            return False
+        expected *= max(size, 1)
+    return True
 
 
 __all__ = [
