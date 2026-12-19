@@ -28,8 +28,11 @@ from attn_gym.sparse._warpdrive_common import ensure_16b_aligned
 from attn_gym.sparse._warpdrive_fwd import (
     GATHER_WARPS,
     OFFSET_BUFFERS,
+    OFFSET_BUFFERS_SHARED,
     SwapABSparseFwdBase,
+    can_share_kv,
     compact_fake,
+    is_prefix_alias,
     strided_fake,
 )
 from attn_gym.sparse._warpdrive_routing import (
@@ -70,10 +73,10 @@ class BatchInvariantParams:
     query: cute.Tensor  # (R, H, D)
     query_rope: cute.Tensor | None  # (R, H, Dr)
     key: cute.Tensor  # (pages, page_size, KV, D)
-    value: cute.Tensor  # (pages, page_size, KV, Dv)
+    value: cute.Tensor | None  # (pages, page_size, KV, Dv), None when share_kv=True
     key_rope: cute.Tensor | None  # (pages, page_size, KV, Dr)
     wkey: cute.Tensor  # (wpages, wpage_size, KV, D)
-    wvalue: cute.Tensor  # (wpages, wpage_size, KV, Dv)
+    wvalue: cute.Tensor | None  # (wpages, wpage_size, KV, Dv), None when share_kv=True
     wkey_rope: cute.Tensor | None  # (wpages, wpage_size, KV, Dr)
     table: cute.Tensor | None  # (B, max_pages) int32
     wtable: cute.Tensor | None  # (B, max_wpages) int32
@@ -86,10 +89,11 @@ class BatchInvariantParams:
     sQ: cute.Tensor
     sK: cute.Tensor
     sV: cute.Tensor
+    sR: cute.Tensor | None
     sP: cute.Tensor
     sValid: cute.Tensor
     sKAddr: cute.Tensor
-    sVAddr: cute.Tensor
+    sVAddr: cute.Tensor | None
     sRAddr: cute.Tensor | None
     sBlockMax: cute.Tensor
     sRowSum: cute.Tensor
@@ -146,7 +150,10 @@ class WarpdriveBatchInvariantAttnKernel(SwapABSparseFwdBase):
         idx_bits: int,
         sink_dtype: str | None,
         return_lse: bool,
+        share_kv: bool = False,
     ):
+        if share_kv and head_dim_v > head_dim:
+            raise ValueError(f"share_kv=True requires head_dim_v <= head_dim, got {head_dim_v} > {head_dim}")
         self.head_dim = head_dim
         self.rope_dim = rope_dim
         self.total_k_dim = head_dim + rope_dim
@@ -155,11 +162,13 @@ class WarpdriveBatchInvariantAttnKernel(SwapABSparseFwdBase):
         self.k_tiles_lat = head_dim // TILE_K
         self.k_tiles_rope = rope_dim // TILE_K
         norm_sink_dtype = None if sink_dtype is None else cute_dtype(sink_dtype).name
+        addr_arrays = (2 if rope_dim > 0 else 1) if share_kv else (3 if rope_dim > 0 else 2)
         self.init_swapab_9warp(
             group,
             self.total_k_dim,
             head_dim_v,
-            addr_arrays=3 if rope_dim > 0 else 2,
+            addr_arrays=addr_arrays,
+            share_kv=share_kv,
             split=False,
             sink_dtype=norm_sink_dtype,
             return_lse=return_lse,
@@ -167,13 +176,22 @@ class WarpdriveBatchInvariantAttnKernel(SwapABSparseFwdBase):
 
     def get_name(self) -> str:
         """Return a unique kernel name encoding schedule shape, mode, and optional features."""
-        n_k, n_v = self.kv_stages
+        s0, s1 = self.kv_stages
         mode = "paged" if self.paged else "gather"
+        flags = "".join(
+            f"_{name}"
+            for name, on in (
+                ("shkv", self.share_kv),
+                ("ovpr", self.overlap_p_rope),
+                ("lse", self.return_lse),
+            )
+            if on
+        )
         sink = f"_sink{self.sink_dtype}" if self.sink_dtype else ""
-        lse = "_lse" if self.return_lse else ""
+        stage_tag = f"kv{s0}r{s1}p{self.p_stages}" if self.share_kv else f"k{s0}v{s1}"
         return (
             f"warpdrive_bi_{mode}_g{self.group}_hq{self.n}_d{self.head_dim}_dv{self.head_dim_v}"
-            f"_r{self.rope_dim}_i{self.idx_bits}_k{n_k}v{n_v}{sink}{lse}{self.trace_key()}"
+            f"_r{self.rope_dim}_i{self.idx_bits}_{stage_tag}{flags}{sink}{self.trace_key()}"
         )
 
     @cute.jit
@@ -221,7 +239,8 @@ class WarpdriveBatchInvariantAttnKernel(SwapABSparseFwdBase):
                     page = w.seq
                     slot = entry
                 k_addr = _token_byte_addr(params.key, page, slot, kv_head)
-                v_addr = _token_byte_addr(params.value, page, slot, kv_head)
+                if cutlass.const_expr(not self.share_kv):
+                    v_addr = _token_byte_addr(params.value, page, slot, kv_head)
                 if cutlass.const_expr(self.rope_dim > 0):
                     r_addr = _token_byte_addr(params.key_rope, page, slot, kv_head)
             else:
@@ -234,7 +253,8 @@ class WarpdriveBatchInvariantAttnKernel(SwapABSparseFwdBase):
                     wpage = w.seq
                     wslot = entry
                 k_addr = _token_byte_addr(params.wkey, wpage, wslot, kv_head)
-                v_addr = _token_byte_addr(params.wvalue, wpage, wslot, kv_head)
+                if cutlass.const_expr(not self.share_kv):
+                    v_addr = _token_byte_addr(params.wvalue, wpage, wslot, kv_head)
                 if cutlass.const_expr(self.rope_dim > 0):
                     r_addr = _token_byte_addr(params.wkey_rope, wpage, wslot, kv_head)
         return k_addr, v_addr, r_addr
@@ -252,7 +272,7 @@ class WarpdriveBatchInvariantAttnKernel(SwapABSparseFwdBase):
         work: WorkCursor,
         me: Local,
     ):
-        """Load Q once, then pipeline ``K(s)`` and ``V(s - 1)`` cp.async gathers across sparse and window entries.
+        """Load Q once, then stream ``K``/``V`` (or shared-KV + optional RoPE) cp.async gathers.
 
         Stages resolved 64-bit token byte addresses in ``sKAddr``/``sVAddr``/``sRAddr`` and publishes
         per-entry validity to the softmax warps via ``mask``.
@@ -261,82 +281,152 @@ class WarpdriveBatchInvariantAttnKernel(SwapABSparseFwdBase):
         sub_row = t >> 3
         chunk = t & 7
         swz = (chunk ^ (sub_row & 7)) << 4
-        stage_bytes = TILE_M * TILE_K * 2
+        slab_bytes = TILE_M * TILE_K * 2  # 16 KiB
         sK_base = params.sK.iterator.toint()
-        sV_base = params.sV.iterator.toint()
         sQ_base = params.sQ.iterator.toint()
         dummy_gmem = Int64(params.key.iterator.toint())
-        while work.valid:
-            w = self.row_work(params, work.item, me.lane)
-            if w.n_blocks > 0:
-                qh = q.acquire()
-                self.load_q_slab(params.query, w, t, sQ_base, dim_width=self.head_dim)
-                if cutlass.const_expr(self.rope_dim > 0):
-                    self.load_q_slab(
-                        params.query_rope,
-                        w,
-                        t,
-                        sQ_base,
-                        dim_width=self.rope_dim,
-                        k_tiles_offset=self.k_tiles_lat,
-                    )
-                self.publish(qh)
-                k_addr, v_addr, r_addr = self.resolve_entry(params, w, Int32(0), t)
-                for s in cutlass.range(w.n_blocks + 1, unroll=1):
-                    if s < w.n_blocks:
-                        buf = s % OFFSET_BUFFERS
+
+        if cutlass.const_expr(self.share_kv):
+            kv_stage_bytes = TILE_M * TILE_M * 2  # 32 KiB
+            sR_base = params.sR.iterator.toint() if cutlass.const_expr(self.r_tiles > 0) else Int32(0)
+            while work.valid:
+                w = self.row_work(params, work.item, me.lane)
+                if w.n_blocks > 0:
+                    qh = q.acquire()
+                    self.load_q_slab(params.query, w, t, sQ_base, dim_width=self.head_dim)
+                    if cutlass.const_expr(self.rope_dim > 0):
+                        self.load_q_slab(
+                            params.query_rope,
+                            w,
+                            t,
+                            sQ_base,
+                            dim_width=self.rope_dim,
+                            k_tiles_offset=self.k_tiles_lat,
+                        )
+                    self.publish(qh)
+                    k_addr, _, r_addr = self.resolve_entry(params, w, Int32(0), t)
+                    for s in cutlass.range(w.n_blocks, unroll=1):
+                        buf = s % OFFSET_BUFFERS_SHARED
                         with mask.produce() as mh:
                             params.sValid[t, mh.index] = cutlass.select_(k_addr != 0, Int32(1), Int32(0))
                         params.sKAddr[t, buf] = k_addr
-                        params.sVAddr[t, buf] = v_addr
                         if cutlass.const_expr(self.rope_dim > 0):
                             params.sRAddr[t, buf] = r_addr
                         self.gather_sync.sync()
-                        for kt in cutlass.range_constexpr(self.k_tiles_lat):
+                        # Hoist this thread's 8 row addresses once per block; issue 256 B contiguous per token (c2 inner).
+                        row_addrs = cute.make_rmem_tensor((8,), Int64)
+                        for r_idx in cutlass.range_constexpr(8):
+                            row_addrs[r_idx] = params.sKAddr[sub_row + 16 * r_idx, buf]
+                        for dt in cutlass.range_constexpr(self.d_tiles):
                             kh = k.acquire()
-                            stage = sK_base + kh.index * stage_bytes
-                            col_bytes = Int64((kt * TILE_K + chunk * 8) * 2)
-                            for r in cutlass.range_constexpr(8):
-                                row_addr = params.sKAddr[sub_row + 16 * r, buf]
+                            stage = sK_base + kh.index * kv_stage_bytes
+                            for r_idx in cutlass.range_constexpr(8):
+                                row_addr = row_addrs[r_idx]
                                 valid = row_addr != 0
-                                src = cutlass.select_(valid, row_addr + col_bytes, dummy_gmem)
-                                dst = stage + (sub_row + 16 * r) * 128 + swz
-                                cp_async_16b(dst, src, valid)
+                                base_addr = row_addr + Int64(chunk * 16)
+                                row_dst = (sub_row + 16 * r_idx) * 128 + swz
+                                for c2 in cutlass.range_constexpr(2):
+                                    kt = dt * 2 + c2
+                                    dst = stage + c2 * slab_bytes + row_dst
+                                    if cutlass.const_expr(kt < self.v_tiles):
+                                        src = cutlass.select_(valid, base_addr + Int64(kt * TILE_K * 2), dummy_gmem)
+                                        cp_async_16b(dst, src, valid)
+                                    else:
+                                        cp_async_16b(dst, dummy_gmem, False)
+                            kh.access("K", write=True)
                             self.publish(kh)
-                        if cutlass.const_expr(self.rope_dim > 0):
-                            for rt in cutlass.range_constexpr(self.k_tiles_rope):
+                        if cutlass.const_expr(self.r_tiles > 0):
+                            for rt in cutlass.range_constexpr(self.r_tiles):
+                                rh = v.acquire()
+                                stage = sR_base + rh.index * slab_bytes
+                                kt = self.v_tiles + rt
+                                is_lat = cutlass.const_expr(kt < self.k_tiles_lat)
+                                col_bytes = Int64(((kt if is_lat else kt - self.k_tiles_lat) * TILE_K + chunk * 8) * 2)
+                                addr_buf = params.sKAddr if is_lat else params.sRAddr
+                                for r_idx in cutlass.range_constexpr(8):
+                                    row_addr = addr_buf[sub_row + 16 * r_idx, buf]
+                                    valid = row_addr != 0
+                                    src = cutlass.select_(valid, row_addr + col_bytes, dummy_gmem)
+                                    dst = stage + (sub_row + 16 * r_idx) * 128 + swz
+                                    cp_async_16b(dst, src, valid)
+                                rh.access("R", write=True)
+                                self.publish(rh)
+                        if s + 1 < w.n_blocks:
+                            k_addr, _, r_addr = self.resolve_entry(params, w, s + 1, t)
+                work.advance()
+        else:
+            sV_base = params.sV.iterator.toint()
+            while work.valid:
+                w = self.row_work(params, work.item, me.lane)
+                if w.n_blocks > 0:
+                    qh = q.acquire()
+                    self.load_q_slab(params.query, w, t, sQ_base, dim_width=self.head_dim)
+                    if cutlass.const_expr(self.rope_dim > 0):
+                        self.load_q_slab(
+                            params.query_rope,
+                            w,
+                            t,
+                            sQ_base,
+                            dim_width=self.rope_dim,
+                            k_tiles_offset=self.k_tiles_lat,
+                        )
+                    self.publish(qh)
+                    k_addr, v_addr, r_addr = self.resolve_entry(params, w, Int32(0), t)
+                    for s in cutlass.range(w.n_blocks + 1, unroll=1):
+                        if s < w.n_blocks:
+                            buf = s % OFFSET_BUFFERS
+                            with mask.produce() as mh:
+                                params.sValid[t, mh.index] = cutlass.select_(k_addr != 0, Int32(1), Int32(0))
+                            params.sKAddr[t, buf] = k_addr
+                            params.sVAddr[t, buf] = v_addr
+                            if cutlass.const_expr(self.rope_dim > 0):
+                                params.sRAddr[t, buf] = r_addr
+                            self.gather_sync.sync()
+                            for kt in cutlass.range_constexpr(self.k_tiles_lat):
                                 kh = k.acquire()
-                                stage = sK_base + kh.index * stage_bytes
-                                col_bytes = Int64((rt * TILE_K + chunk * 8) * 2)
+                                stage = sK_base + kh.index * slab_bytes
+                                col_bytes = Int64((kt * TILE_K + chunk * 8) * 2)
                                 for r in cutlass.range_constexpr(8):
-                                    row_addr = params.sRAddr[sub_row + 16 * r, buf]
+                                    row_addr = params.sKAddr[sub_row + 16 * r, buf]
                                     valid = row_addr != 0
                                     src = cutlass.select_(valid, row_addr + col_bytes, dummy_gmem)
                                     dst = stage + (sub_row + 16 * r) * 128 + swz
                                     cp_async_16b(dst, src, valid)
                                 self.publish(kh)
-                    if s >= 1:
-                        buf = (s - 1) % OFFSET_BUFFERS
-                        for dt in cutlass.range_constexpr(self.d_tiles):
-                            for half in cutlass.range_constexpr(TILE_M // TILE_K):
-                                vh = v.acquire()
-                                stage = sV_base + vh.index * stage_bytes
-                                for rr in cutlass.range_constexpr(4):
-                                    token = sub_row + 16 * rr
-                                    row_addr = params.sVAddr[half * TILE_K + token, buf]
-                                    valid = row_addr != 0
-                                    for c2 in cutlass.range_constexpr(2):
-                                        dst = stage + c2 * (TILE_K * 128) + token * 128 + swz
-                                        if cutlass.const_expr(dt * TILE_M + c2 * TILE_K < self.head_dim_v):
-                                            dim_bytes = Int64((dt * TILE_M + c2 * TILE_K + chunk * 8) * 2)
-                                            src = cutlass.select_(valid, row_addr + dim_bytes, dummy_gmem)
-                                            cp_async_16b(dst, src, valid)
-                                        else:
-                                            cp_async_16b(dst, dummy_gmem, False)
-                                self.publish(vh)
-                    if s + 1 < w.n_blocks:
-                        k_addr, v_addr, r_addr = self.resolve_entry(params, w, s + 1, t)
-            work.advance()
+                            if cutlass.const_expr(self.rope_dim > 0):
+                                for rt in cutlass.range_constexpr(self.k_tiles_rope):
+                                    kh = k.acquire()
+                                    stage = sK_base + kh.index * slab_bytes
+                                    col_bytes = Int64((rt * TILE_K + chunk * 8) * 2)
+                                    for r in cutlass.range_constexpr(8):
+                                        row_addr = params.sRAddr[sub_row + 16 * r, buf]
+                                        valid = row_addr != 0
+                                        src = cutlass.select_(valid, row_addr + col_bytes, dummy_gmem)
+                                        dst = stage + (sub_row + 16 * r) * 128 + swz
+                                        cp_async_16b(dst, src, valid)
+                                    self.publish(kh)
+                        if s >= 1:
+                            buf = (s - 1) % OFFSET_BUFFERS
+                            for dt in cutlass.range_constexpr(self.d_tiles):
+                                for half in cutlass.range_constexpr(TILE_M // TILE_K):
+                                    vh = v.acquire()
+                                    stage = sV_base + vh.index * slab_bytes
+                                    for rr in cutlass.range_constexpr(4):
+                                        token = sub_row + 16 * rr
+                                        row_addr = params.sVAddr[half * TILE_K + token, buf]
+                                        valid = row_addr != 0
+                                        for c2 in cutlass.range_constexpr(2):
+                                            dst = stage + c2 * (TILE_K * 128) + token * 128 + swz
+                                            if cutlass.const_expr(dt * TILE_M + c2 * TILE_K < self.head_dim_v):
+                                                dim_bytes = Int64((dt * TILE_M + c2 * TILE_K + chunk * 8) * 2)
+                                                src = cutlass.select_(valid, row_addr + dim_bytes, dummy_gmem)
+                                                cp_async_16b(dst, src, valid)
+                                            else:
+                                                cp_async_16b(dst, dummy_gmem, False)
+                                    self.publish(vh)
+                        if s + 1 < w.n_blocks:
+                            k_addr, v_addr, r_addr = self.resolve_entry(params, w, s + 1, t)
+                work.advance()
         return q, k, v, mask, work
 
     @cute.kernel
@@ -347,10 +437,10 @@ class WarpdriveBatchInvariantAttnKernel(SwapABSparseFwdBase):
         query: cute.Tensor,
         query_rope: cute.Tensor | None,
         key: cute.Tensor,
-        value: cute.Tensor,
+        value: cute.Tensor | None,
         key_rope: cute.Tensor | None,
         wkey: cute.Tensor,
-        wvalue: cute.Tensor,
+        wvalue: cute.Tensor | None,
         wkey_rope: cute.Tensor | None,
         table: cute.Tensor | None,
         wtable: cute.Tensor | None,
@@ -363,6 +453,7 @@ class WarpdriveBatchInvariantAttnKernel(SwapABSparseFwdBase):
         sQ_layout: cute.ComposedLayout,
         sK_layout: cute.ComposedLayout,
         sV_layout: cute.ComposedLayout,
+        sR_layout: cute.ComposedLayout | None,
         sP_layout: cute.ComposedLayout,
         page_div: FastDivmodDivisor,
         wpage_div: FastDivmodDivisor,
@@ -370,8 +461,10 @@ class WarpdriveBatchInvariantAttnKernel(SwapABSparseFwdBase):
         bound,
     ):
         """Allocate shared SMEM rings and address staging buffers, then dispatch the 9-warp roles."""
-        smem, shared = self.begin_swapab_smem(bound, sQ_layout, sK_layout, sV_layout, sP_layout)
-        addr_layout = cute.make_layout((TILE_M, OFFSET_BUFFERS))
+        smem, shared = self.begin_swapab_smem(bound, sQ_layout, sK_layout, sV_layout, sR_layout, sP_layout)
+        addr_bufs = OFFSET_BUFFERS_SHARED if self.share_kv else OFFSET_BUFFERS
+        addr_layout = cute.make_layout((TILE_M, addr_bufs))
+        sVAddr = None if cutlass.const_expr(self.share_kv) else smem.allocate_tensor(Int64, addr_layout, 16)
         sRAddr = smem.allocate_tensor(Int64, addr_layout, 16) if cutlass.const_expr(self.rope_dim > 0) else None
         params = BatchInvariantParams(
             mma_qk=mma_qk,
@@ -393,7 +486,7 @@ class WarpdriveBatchInvariantAttnKernel(SwapABSparseFwdBase):
             out=out,
             lse=lse,
             sKAddr=smem.allocate_tensor(Int64, addr_layout, 16),
-            sVAddr=smem.allocate_tensor(Int64, addr_layout, 16),
+            sVAddr=sVAddr,
             sRAddr=sRAddr,
             page_div=page_div,
             wpage_div=wpage_div,
@@ -408,10 +501,10 @@ class WarpdriveBatchInvariantAttnKernel(SwapABSparseFwdBase):
         query: cute.Tensor,
         query_rope: cute.Tensor | None,
         key: cute.Tensor,
-        value: cute.Tensor,
+        value: cute.Tensor | None,
         key_rope: cute.Tensor | None,
         wkey: cute.Tensor,
-        wvalue: cute.Tensor,
+        wvalue: cute.Tensor | None,
         wkey_rope: cute.Tensor | None,
         table: cute.Tensor | None,
         wtable: cute.Tensor | None,
@@ -425,7 +518,7 @@ class WarpdriveBatchInvariantAttnKernel(SwapABSparseFwdBase):
         stream: cuda.CUstream,
     ):
         """Build MMA/SMEM layouts and page divisors, bind the 3D one-shot grid, and launch ``kernel``."""
-        mma_qk, mma_pv, sQ_layout, sK_layout, sV_layout, sP_layout = self.make_mmas_and_layouts()
+        mma_qk, mma_pv, sQ_layout, sK_layout, sV_layout, sR_layout, sP_layout = self.make_mmas_and_layouts()
         page_div = FastDivmodDivisor(key.shape[1] if cutlass.const_expr(self.paged) else Int32(1))
         wpage_div = FastDivmodDivisor(wkey.shape[1] if cutlass.const_expr(self.paged) else Int32(1))
         bound = self.work.bind((query.shape[0], key.shape[2] * self.head_blocks, 1))
@@ -452,12 +545,16 @@ class WarpdriveBatchInvariantAttnKernel(SwapABSparseFwdBase):
             sQ_layout,
             sK_layout,
             sV_layout,
+            sR_layout,
             sP_layout,
             page_div,
             wpage_div,
             scale,
             bound,
-        ).launch(**self.launch_config(bound), stream=stream)
+        ).launch(
+            **self.launch_config(bound, min_blocks_per_mp=1 if self.resident_ctas == 1 else None),
+            stream=stream,
+        )
 
 
 @jit_cache
@@ -481,10 +578,10 @@ def compile_batch_invariant_attn(op: WarpdriveBatchInvariantAttnKernel):
         strided_fake(bf16, (rows, heads, d), divisibility=8),
         strided_fake(bf16, (rows, heads, dr), divisibility=8) if dr > 0 else None,
         cache(pages, page_size, d),
-        cache(pages, page_size, dv),
+        None if op.share_kv else cache(pages, page_size, dv),
         cache(pages, page_size, dr) if dr > 0 else None,
         cache(wpages, wpage_size, d),
-        cache(wpages, wpage_size, dv),
+        None if op.share_kv else cache(wpages, wpage_size, dv),
         cache(wpages, wpage_size, dr) if dr > 0 else None,
         table,
         wtable,
@@ -554,8 +651,13 @@ def _launch_warpdrive(
     paged = table is not None
     idx_bits = 32 if rows_idx.dtype == torch.int32 else 64
     sink_dtype = None if sink is None else cute_dtype(sink.dtype).name
+    share_kv = (
+        is_prefix_alias(key, value)
+        and is_prefix_alias(wkey, wvalue)
+        and can_share_kv(group, head_dim + rope_dim, head_dim_v, addr_arrays=2 if rope_dim > 0 else 1)
+    )
     op = WarpdriveBatchInvariantAttnKernel.get_or_build(
-        group, head_dim, head_dim_v, rope_dim, paged, idx_bits, sink_dtype, return_lse, checked=checked
+        group, head_dim, head_dim_v, rope_dim, paged, idx_bits, sink_dtype, return_lse, share_kv, checked=checked
     )
     with compile_target_scope(detect_compile_target(query.device.index)):
         fn = compile_batch_invariant_attn(op)
@@ -576,10 +678,10 @@ def _launch_warpdrive(
             _align_once(query),
             _align_once(query_rope),
             _align_once(key),
-            _align_once(value),
+            None if share_kv else _align_once(value),
             _align_once(key_rope),
             _align_once(wkey),
-            _align_once(wvalue),
+            None if share_kv else _align_once(wvalue),
             _align_once(wkey_rope),
             table,
             wtable,
