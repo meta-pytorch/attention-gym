@@ -45,23 +45,16 @@ from attn_gym.warpdrive.primitives.ragged_tma import make_fake_tma_slots
 
 from .. import kda_prefill, kda_prep, kda_prep_prefill, work_tables
 from ..common import KDA_B_T as B_T
-from ..common import TORCH_NAMES, WORK_ITEM_FIELDS, chunk_series_rows
+from ..common import TORCH_NAMES
 from ..contract import (
     floating_tensor_dtype,
     get_dtype,
-    memoize_launch_check,
     offsets_dtype,
     op_dtype_name,
     paged_state_align,
-    validate_cuda_tensors,
-    validate_kda_forward_operands,
-    validate_kda_forward_states,
-    validate_tensor,
-    validate_work_table,
 )
 from ..kda_common import (
     OperandDtypes,
-    a_record_words,
     operand_dtypes,
     state_align_suffix,
 )
@@ -374,128 +367,6 @@ def _compile_warmup_forward(
     )
 
 
-@memoize_launch_check
-def _validate_launch(
-    *,
-    q,
-    k,
-    v,
-    gate,
-    beta,
-    o,
-    cu_seqlens,
-    state_in,
-    state_out,
-    work_items,
-    work_count,
-    item_scratch,
-    chunk_scratch,
-    scheduler,
-    split,
-    n_tiles,
-    ideal_chunks,
-    num_sm,
-    b_t,
-    tiles_per_head,
-    prep,
-    a_words,
-    state_indices,
-    prep_k_decay=None,
-    prep_q_decay=None,
-    prep_t=None,
-    prep_a=None,
-    prep_diag=None,
-    prep_rows=None,
-    prep_row_count=None,
-):
-    """Check the warmup / uncut forward buffers of one plan (``n_tiles`` = sequences x heads x
-    value tiles; ``a_words`` int32 words per ``a`` record)."""
-    if b_t != B_T:
-        raise ValueError(f"the KDA forward runs b_t={B_T} chunks, got {b_t}")
-    tokens, heads_out, num_seqs = validate_kda_forward_operands(q, k, v, gate, beta, o, cu_seqlens)
-    paged = state_indices is not None
-    validate_kda_forward_states(
-        q,
-        v,
-        heads_out,
-        num_seqs,
-        # The prefills realign a paged pool's unaligned rows (NOTE [Unaligned state rows]).
-        align=state_in.element_size() if paged else 16,
-        state_in=(state_in, paged),
-        state_out=(state_out, paged),
-    )
-    validate_cuda_tensors(
-        q,
-        work_items=work_items,
-        work_count=work_count,
-        item_scratch=item_scratch,
-        chunk_scratch=chunk_scratch,
-        scheduler=scheduler,
-        state_indices=state_indices,
-    )
-    dim_v = v.shape[2]
-    if num_sm < 1 or tiles_per_head < 1 or dim_v % tiles_per_head or (split and tiles_per_head != 1):
-        raise ValueError("num_sm must be positive and tiles_per_head must divide d_v (1 under the split table)")
-    if n_tiles != num_seqs * heads_out * tiles_per_head:
-        raise ValueError("n_tiles must equal sequences x output heads x tiles_per_head")
-    if paged:
-        validate_tensor("state_indices", state_indices, (num_seqs,), ("int32",), align=4, compact=True)
-    table_rows = n_tiles
-    if split:
-        if ideal_chunks:
-            table_rows = work_tables.max_work_items(tokens, num_seqs, heads_out, ideal_chunks, b_t, num_sm)
-        validate_tensor(
-            "item_scratch",
-            item_scratch,
-            (None, WORK_ITEM_FIELDS),
-            ("int32",),
-            compact=True,
-            min_rows=table_rows,
-        )
-        validate_tensor(
-            "chunk_scratch",
-            chunk_scratch,
-            (None, heads_out),
-            ("float32",),
-            align=4,
-            min_rows=work_tables.chunk_scratch_rows(tokens, num_seqs, b_t),
-        )
-    validate_work_table(work_items, work_count, scheduler, min_rows=table_rows)
-    if prep:
-        validate_cuda_tensors(
-            q,
-            prep_k_decay=prep_k_decay,
-            prep_q_decay=prep_q_decay,
-            prep_t=prep_t,
-            prep_a=prep_a,
-            prep_diag=prep_diag,
-            prep_rows=prep_rows,
-            prep_row_count=prep_row_count,
-        )
-        rows, dim_k, io = (
-            chunk_series_rows(tokens, num_seqs, b_t),
-            q.shape[2],
-            (str(q.dtype).removeprefix("torch."),),
-        )
-        for name, tensor in (
-            ("prep_k_decay", prep_k_decay),
-            ("prep_q_decay", prep_q_decay),
-            ("prep_t", prep_t),
-        ):
-            validate_tensor(name, tensor, (None, heads_out, b_t, dim_k), io, tma=True, min_rows=rows)
-        validate_tensor(
-            "prep_a",
-            prep_a,
-            (None, heads_out, a_words),
-            ("int32",),
-            tma=True,
-            min_rows=rows,
-        )
-        validate_tensor("prep_diag", prep_diag, (None, heads_out, dim_k), ("float32",), tma=True, min_rows=rows)
-        validate_tensor("prep_rows", prep_rows, (None, 4), ("int32",), compact=True, min_rows=rows)
-        validate_tensor("prep_row_count", prep_row_count, (None,), ("int32",), align=4, min_rows=1)
-
-
 def build_warmup_forward(
     *,
     q,
@@ -547,39 +418,6 @@ def build_warmup_forward(
     ``entry_states`` stores the state entering each piece of a ``pieces``-piece chain backward
     (``pieces`` is a launch argument)."""
     del pieces
-    # Attention Gym modification: validate the launch contract before selecting a compiled ABI.
-    _validate_launch(
-        q=q,
-        k=k,
-        v=v,
-        gate=gate,
-        beta=beta,
-        o=o,
-        cu_seqlens=cu_seqlens,
-        state_in=state_in,
-        state_out=state_out,
-        work_items=work_items,
-        work_count=work_count,
-        item_scratch=item_scratch,
-        chunk_scratch=chunk_scratch,
-        scheduler=scheduler,
-        split=split,
-        n_tiles=n_tiles,
-        ideal_chunks=ideal_chunks,
-        num_sm=num_sm,
-        b_t=b_t,
-        tiles_per_head=tiles_per_head,
-        prep=prep,
-        prep_k_decay=prep_k_decay,
-        prep_q_decay=prep_q_decay,
-        prep_t=prep_t,
-        prep_a=prep_a,
-        prep_diag=prep_diag,
-        prep_rows=prep_rows,
-        prep_row_count=prep_row_count,
-        a_words=a_record_words(operand_dtypes(TORCH_NAMES[q.dtype], intra_chunk_dtypes)),
-        state_indices=state_indices,
-    )
     facts = None
     if split:
         facts = work_tables.split_table_facts(
