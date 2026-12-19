@@ -36,6 +36,8 @@ gate stays per value head.
 
 from __future__ import annotations
 
+from typing import NamedTuple
+
 import torch
 import triton
 import triton.language as tl
@@ -49,6 +51,17 @@ from attn_gym.linear._delta_rule.triton.paged_state import resolve_paged_state
 from attn_gym.linear.types import GateTransform
 
 
+class DecodeLaunch(NamedTuple):
+    """One-token decode launch: value tile rows, warps, Q read after the state store, register cap, and
+    value tiles per program."""
+
+    block_v: int
+    num_warps: int
+    late_query: bool = False
+    maxnreg: int | None = None
+    value_tiles: int = 1
+
+
 def _decode_launch_config(
     batch: int,
     heads: int,
@@ -60,30 +73,35 @@ def _decode_launch_config(
     gate_kind: GateKind,
     *,
     supports_maxnreg: bool,
-) -> tuple[int, int, bool, int | None]:
-    """Select (value tile, warps, late query, register cap) for one-token decode."""
+) -> DecodeLaunch:
+    """Select the launch for one-token decode."""
     if value_dim <= 32:
-        return min(triton.next_power_of_2(value_dim), 8), 4, False, None
+        return DecodeLaunch(min(triton.next_power_of_2(value_dim), 8), 4)
 
     measured_shape = qkv_dtype is torch.bfloat16 and key_dim == value_dim == 128
     tuned_major = capability[0] if measured_shape else None
     sequence_heads = batch * heads
     if tuned_major == 10:
-        # GB200: BV8 wins up to 1024 sequence-heads and for these smaller GDN head counts.
+        bf16_gdn = gate_kind is GateKind.SCALAR and state_dtype is torch.bfloat16
+        if bf16_gdn and capability == (10, 0) and sequence_heads > 128:
+            # Four pipelined 8-row tiles per program keep enough state loads in flight to reach
+            # HBM bandwidth on B200/GB200.
+            return DecodeLaunch(16, 2) if sequence_heads < 512 else DecodeLaunch(8, 1, value_tiles=4)
+        # Other GB200/GB300 decode: BV8 wins up to 1024 sequence-heads and for these smaller GDN head counts.
         if sequence_heads <= 1024 or (gate_kind is GateKind.SCALAR and heads in (2, 4, 8, 16) and batch <= 256):
             if sequence_heads <= 32:
-                return 8, 4, False, None
+                return DecodeLaunch(8, 4)
             if sequence_heads <= 128:
-                return 8, 2, False, None
-            return 8, 1, False, None
+                return DecodeLaunch(8, 2)
+            return DecodeLaunch(8, 1)
         if state_dtype is torch.bfloat16 and capability in ((10, 0), (10, 3)):
             if gate_kind is GateKind.SCALAR:
-                # Delaying Q on this large GDN tile was measured on GB300 only.
-                return 16, 1, capability == (10, 3), None
+                # Only GB300 GDN reaches this tile; delaying Q on it was measured there.
+                return DecodeLaunch(16, 1, late_query=True)
             # B200 benefits even when the uncapped KDA binary already uses 128 registers.
             if supports_maxnreg:
-                return 16, 1, False, 128
-        return 16, 1, False, None
+                return DecodeLaunch(16, 1, maxnreg=128)
+        return DecodeLaunch(16, 1)
 
     if tuned_major == 9 and gate_kind is GateKind.SCALAR:
         # The H100 scalar-gate crossover is between 96 and 104 sequence-heads.
@@ -96,7 +114,7 @@ def _decode_launch_config(
     else:
         block_v = 16
         num_warps = 2 if sequence_heads <= 8 else 1
-    return min(triton.next_power_of_2(value_dim), block_v), num_warps, False, None
+    return DecodeLaunch(min(triton.next_power_of_2(value_dim), block_v), num_warps)
 
 
 def _spec_decode_launch_config(
@@ -173,9 +191,59 @@ def _delta_rule_update(b_state, b_k, b_v, raw_beta, token, beta_token_stride, i_
     return b_state + b_delta[:, None] * b_k[None, :]
 
 
-# Use a flat 1D grid of B * H * ceil(V / BV) programs. Each program owns one
-# (batch row, value head, V tile), processes all K channels for that tile, and gets
-# contiguous K-dimension accesses from the [V, K] state layout.
+@triton.jit
+def _load_query_key(p_qkv, i_hk, o_k, m_k, HK: tl.constexpr, K: tl.constexpr, LATE_QUERY: tl.constexpr):
+    """Load this head's raw q (unless delayed by LATE_QUERY) and k in FP32."""
+    b_q = tl.zeros(o_k.shape, dtype=tl.float32)
+    if not LATE_QUERY:
+        b_q = tl.load(p_qkv + ptr_offset((i_hk, o_k), (K, 1)), mask=m_k, other=0.0).to(tl.float32)
+    b_k = tl.load(p_qkv + HK * K + ptr_offset((i_hk, o_k), (K, 1)), mask=m_k, other=0.0).to(tl.float32)
+    return b_q, b_k
+
+
+@triton.jit
+def _normalize_and_decay(
+    b_q,
+    b_k,
+    raw_gate,
+    A_log,
+    dt_bias,
+    lower_bound,
+    scale,
+    i_n,
+    i_h,
+    o_k,
+    m_k,
+    gate_token_stride,
+    K: tl.constexpr,
+    USE_LOWER_BOUND: tl.constexpr,
+    SCALAR_GATE: tl.constexpr,
+    LATE_QUERY: tl.constexpr,
+    BATCH_INVARIANT: tl.constexpr,
+):
+    """L2-normalize q (scaled) and k, and return the state decay for this token and value head."""
+    if not LATE_QUERY:
+        b_q *= _inv_l2_norm(b_q, BATCH_INVARIANT) * scale
+    b_k *= _inv_l2_norm(b_k, BATCH_INVARIANT)
+    if SCALAR_GATE:
+        b_gate_input = tl.load(raw_gate + i_n * gate_token_stride + i_h).to(tl.float32)
+        b_gate_input += tl.load(dt_bias + i_h).to(tl.float32)
+    else:
+        # The gate decays each value head's own state; only q/k are shared across a group.
+        p_gate = raw_gate + i_n * gate_token_stride + ptr_offset((i_h, o_k), (K, 1))
+        b_gate_input = tl.load(p_gate, mask=m_k, other=0.0).to(tl.float32)
+        b_gate_input += tl.load(dt_bias + ptr_offset((i_h, o_k), (K, 1)), mask=m_k, other=0.0).to(tl.float32)
+    b_a = tl.exp(tl.load(A_log + i_h).to(tl.float32))
+    b_decay = tl.exp(_log_decay(b_gate_input, b_a, lower_bound, USE_LOWER_BOUND))
+    if not SCALAR_GATE:
+        b_decay = b_decay[None, :]
+    return b_q, b_k, b_decay
+
+
+# Use a flat 1D grid of B * H * ceil(V / (V_TILES * BV)) programs. Each program owns one
+# (batch row, value head) and V_TILES consecutive BV-row tiles, processes all K channels for
+# each tile, and gets contiguous K-dimension accesses from the [V, K] state layout. Looping over
+# several tiles shares the q/k/gate preprocessing and lets the compiler prefetch the next tile.
 @triton.jit
 def _recurrent_delta_rule_decode_kernel(
     packed_qkv,
@@ -204,19 +272,18 @@ def _recurrent_delta_rule_decode_kernel(
     USE_HAS_INITIAL_STATE: tl.constexpr,
     LATE_QUERY: tl.constexpr,
     BATCH_INVARIANT: tl.constexpr,
+    V_TILES: tl.constexpr,
 ):
     pid = tl.program_id(0).to(tl.int64)
-    NV = tl.cdiv(V, BV)
-    i_v = pid % NV
+    NV = tl.cdiv(V, V_TILES * BV)
+    i_c = pid % NV
     i_nh = pid // NV
     i_n, i_h = i_nh // H, i_nh % H
     i_hk = i_h // (H // HK)
 
     o_k = tl.arange(0, BK)
-    o_v = i_v * BV + tl.arange(0, BV)
+    o_v = i_c * V_TILES * BV + tl.arange(0, BV)
     m_k = o_k < K
-    m_v = o_v < V
-    m_vk = m_v[:, None] & m_k[None, :]
 
     state_slot, state_active, load_initial = resolve_paged_state(
         i_n,
@@ -227,50 +294,46 @@ def _recurrent_delta_rule_decode_kernel(
     )
     row = i_n * H + i_h
     if not state_active:
-        tl.store(output + ptr_offset((row, o_v), (V, 1)), 0.0, mask=m_v)
+        for i_v in tl.static_range(V_TILES):
+            tl.store(output + ptr_offset((row, o_v + i_v * BV), (V, 1)), 0.0, mask=o_v + i_v * BV < V)
         return
 
-    p_state = ptr_offset(
-        (state_slot, i_h, o_v[:, None], o_k[None, :]),
-        (state_batch_stride, V * K, K, 1),
-    )
-    b_state = tl.load(state_cache + p_state, mask=m_vk & load_initial, other=0.0).to(tl.float32)
-
     p_qkv = packed_qkv + i_n * qkv_token_stride
-    p_q = p_qkv + ptr_offset((i_hk, o_k), (K, 1))
-    if not LATE_QUERY:
-        b_q = tl.load(p_q, mask=m_k, other=0.0).to(tl.float32)
-    b_k = tl.load(p_qkv + HK * K + ptr_offset((i_hk, o_k), (K, 1)), mask=m_k, other=0.0).to(tl.float32)
-    b_v = tl.load(p_qkv + 2 * HK * K + ptr_offset((i_h, o_v), (V, 1)), mask=m_v, other=0.0).to(tl.float32)
-    if not LATE_QUERY:
-        b_q *= _inv_l2_norm(b_q, BATCH_INVARIANT) * scale
-    b_k *= _inv_l2_norm(b_k, BATCH_INVARIANT)
-
-    if SCALAR_GATE:
-        b_gate_input = tl.load(raw_gate + i_n * gate_token_stride + i_h).to(tl.float32)
-        b_gate_input += tl.load(dt_bias + i_h).to(tl.float32)
-    else:
-        # The gate decays each value head's own state; only q/k are shared across a group.
-        p_gate = raw_gate + i_n * gate_token_stride + ptr_offset((i_h, o_k), (K, 1))
-        b_gate_input = tl.load(p_gate, mask=m_k, other=0.0).to(tl.float32)
-        b_gate_input += tl.load(dt_bias + ptr_offset((i_h, o_k), (K, 1)), mask=m_k, other=0.0).to(tl.float32)
-    b_a = tl.exp(tl.load(A_log + i_h).to(tl.float32))
-    b_gate = _log_decay(b_gate_input, b_a, lower_bound, USE_LOWER_BOUND)
-
-    if SCALAR_GATE:
-        b_state *= tl.exp(b_gate)
-    else:
-        b_state *= tl.exp(b_gate)[None, :]
-    b_state = _delta_rule_update(b_state, b_k, b_v, raw_beta, i_n, beta_token_stride, i_h, BATCH_INVARIANT)
-    if LATE_QUERY:
-        # Store before loading Q so state loads can issue earlier. The readout still uses FP32.
-        tl.store(state_cache + p_state, b_state, mask=m_vk)
-        b_q = tl.load(p_q, mask=m_k, other=0.0).to(tl.float32)
-        b_q *= _inv_l2_norm(b_q, BATCH_INVARIANT) * scale
-    b_o = _sum_k(b_state * b_q[None, :], BATCH_INVARIANT)
-    tl.store(output + ptr_offset((row, o_v), (V, 1)), b_o.to(output.dtype.element_ty), mask=m_v)
-    if not LATE_QUERY:
-        tl.store(state_cache + p_state, b_state, mask=m_vk)
+    decay_args = (raw_gate, A_log, dt_bias, lower_bound, scale, i_n, i_h, o_k, m_k, gate_token_stride)
+    if V_TILES > 1:
+        b_q, b_k = _load_query_key(p_qkv, i_hk, o_k, m_k, HK, K, LATE_QUERY)
+        b_q, b_k, b_decay = _normalize_and_decay(
+            b_q, b_k, *decay_args, K, USE_LOWER_BOUND, SCALAR_GATE, LATE_QUERY, BATCH_INVARIANT
+        )
+    # Later tiles' state loads are pipelined behind the current tile's update. A single tile keeps
+    # its q/k work between the state and value loads.
+    for i_v in tl.range(0, V_TILES, num_stages=3):
+        o_v_tile = o_v + i_v * BV
+        m_v = o_v_tile < V
+        m_vk = m_v[:, None] & m_k[None, :]
+        p_state = ptr_offset(
+            (state_slot, i_h, o_v_tile[:, None], o_k[None, :]),
+            (state_batch_stride, V * K, K, 1),
+        )
+        b_state = tl.load(state_cache + p_state, mask=m_vk & load_initial, other=0.0).to(tl.float32)
+        if V_TILES == 1:
+            b_q, b_k = _load_query_key(p_qkv, i_hk, o_k, m_k, HK, K, LATE_QUERY)
+        b_v = tl.load(p_qkv + 2 * HK * K + ptr_offset((i_h, o_v_tile), (V, 1)), mask=m_v, other=0.0).to(tl.float32)
+        if V_TILES == 1:
+            b_q, b_k, b_decay = _normalize_and_decay(
+                b_q, b_k, *decay_args, K, USE_LOWER_BOUND, SCALAR_GATE, LATE_QUERY, BATCH_INVARIANT
+            )
+        b_state *= b_decay
+        b_state = _delta_rule_update(b_state, b_k, b_v, raw_beta, i_n, beta_token_stride, i_h, BATCH_INVARIANT)
+        if LATE_QUERY:
+            # Store before loading Q so state loads can issue earlier. The readout still uses FP32.
+            tl.store(state_cache + p_state, b_state, mask=m_vk)
+            b_q = tl.load(p_qkv + ptr_offset((i_hk, o_k), (K, 1)), mask=m_k, other=0.0).to(tl.float32)
+            b_q *= _inv_l2_norm(b_q, BATCH_INVARIANT) * scale
+        b_o = _sum_k(b_state * b_q[None, :], BATCH_INVARIANT)
+        tl.store(output + ptr_offset((row, o_v_tile), (V, 1)), b_o.to(output.dtype.element_ty), mask=m_v)
+        if not LATE_QUERY:
+            tl.store(state_cache + p_state, b_state, mask=m_vk)
 
 
 @triton.jit
@@ -483,7 +546,7 @@ def launch_recurrent_delta_rule_decode(
     heads, value_dim, key_dim = state_cache.shape[1:]
     assert key_heads > 0 and heads % key_heads == 0
     device = get_device_properties(packed_qkv.device)
-    block_v, num_warps, late_query, maxnreg = _decode_launch_config(
+    block_v, num_warps, late_query, maxnreg, value_tiles = _decode_launch_config(
         batch,
         heads,
         key_dim,
@@ -494,7 +557,7 @@ def launch_recurrent_delta_rule_decode(
         gate_kind,
         supports_maxnreg=torch.version.hip is None,
     )
-    grid = (triton.cdiv(value_dim, block_v) * batch * heads,)
+    grid = (triton.cdiv(value_dim, block_v * value_tiles) * batch * heads,)
     _recurrent_delta_rule_decode_kernel[grid](
         packed_qkv,
         raw_gate,
@@ -522,6 +585,7 @@ def launch_recurrent_delta_rule_decode(
         USE_HAS_INITIAL_STATE=has_initial_state is not None,
         LATE_QUERY=late_query,
         BATCH_INVARIANT=batch_invariant,
+        V_TILES=value_tiles,
         num_warps=num_warps,
         **({"enable_fp_fusion": False} if batch_invariant else {}),
         **({"maxnreg": maxnreg} if maxnreg is not None else {}),
