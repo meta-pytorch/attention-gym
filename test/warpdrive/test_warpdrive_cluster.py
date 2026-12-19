@@ -317,6 +317,19 @@ def test_pair_mma_needs_operands_in_both_ctas(cluster, producer):
     _channel_op(cluster, ch, "all", [(1, "leader")], plan=plan).describe()
 
 
+@pytest.mark.parametrize("producer", [Threads, Warps])
+@pytest.mark.parametrize("remote_scope", [None, "cta", "cluster"])
+def test_pair_mma_orders_generic_operand_writes(producer, remote_scope):
+    plan = SmemPlan()
+    ch = Ring(2, producer, Umma, buffer=plan.buffer("operand", cutlass.Int32), remote_scope=remote_scope)
+    op = _channel_op(PAIR, ch, "all", [(1, "leader")], plan=plan)
+    op.describe()
+    assert op.ch.scope.full_targets[1] == (0,)
+    assert op.ch.commit_fence == ("smem_async",)
+    assert op.ch.derived_remote_scope == "cluster"
+    assert op.ch.remote_scope == (remote_scope or "cluster")
+
+
 @pytest.mark.parametrize("reader", ["all", "leader"])
 def test_buffer_requires_consistent_slot_placement(reader):
     class MixedSlots(WarpSpecialized):

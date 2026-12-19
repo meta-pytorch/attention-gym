@@ -261,7 +261,8 @@ class Channel:
     arrivals stay CTA-scoped) with cluster-scope acquire waits
     (``mbarrier.try_wait.parity.acquire.cluster.shared::cta``), as required by PTX ISA 9.5
     §9.7.15.16.19 Example 4 to order generic-memory accesses across CTAs. Multicast
-    ``Tma -> Threads/Warps`` channels derive ``"cluster"``; other channels default to ``"cta"``.
+    ``Tma -> Threads/Warps`` and buffered ``Threads/Warps -> Umma`` channels derive
+    ``"cluster"``; other channels default to ``"cta"``.
     **Rule:** any cross-CTA channel whose signal publishes or protects ordinary memory (SMEM
     filled via ``st.async`` or multicast TMA and read by generic loads, DSMEM, or global memory)
     across CTAs must use ``remote_scope="cluster"``. This does not turn a local SMEM view into a
@@ -472,17 +473,16 @@ class Channel:
         unknown = set(self.override or {}) - set(SCOPE_OVERRIDES)
         if unknown:
             raise ValueError(f"unknown override keys {sorted(unknown)}; one of {SCOPE_OVERRIDES}")
-        consumer_mechs = set(self.consumer.values()) if self.per_role else {self.consumer}
+        self.derived_commit_fence, self.derived_release_fence = derived_fences(self)
+        # Peer writers publish both CTAs' operands to the MMA issuer. The lane-local
+        # proxy fence cannot replace a cluster release/acquire across that handoff.
+        multicast = isinstance(self.producer, Tma) and self.producer.multicast
         self.derived_remote_scope = (
-            "cluster"
-            if isinstance(self.producer, Tma) and self.producer.multicast and (consumer_mechs & {Threads, Warps})
-            else "cta"
+            "cluster" if self.derived_commit_fence or (multicast and self.derived_release_fence) else "cta"
         )
         self.remote_scope_overridden = self.remote_scope is not None
         if self.remote_scope is None:
             self.remote_scope = self.derived_remote_scope
-        # The proxy rules behind both defaults are fences.RULES.
-        self.derived_commit_fence, self.derived_release_fence = derived_fences(self)
         if not self.release_fence_overridden:
             self.release_fence = self.derived_release_fence
         if not self.commit_fence_overridden:
