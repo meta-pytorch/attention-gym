@@ -691,7 +691,14 @@ class WarpSpecialized(metaclass=_KernelType):
             *named_bars.items(),
             *groups.items(),
         )
+        # Rebinding clears the old parties and changes the counts a collected kernel will
+        # initialize. Claim before mutating any declaration; a token avoids a kernel cycle.
+        owner = vars(self).setdefault("_ws_binding_owner", object())
         for name, obj in (*declarations, *streams.items()):
+            if isinstance(obj, (Channel, Turnstile)) and vars(obj).setdefault("_binding_owner", owner) is not owner:
+                raise ProtocolError(
+                    f"{name}: this {type(obj).__name__} belongs to another kernel; create it in __init__"
+                )
             if id(obj) in seen:
                 raise ProtocolError(
                     f"attributes {seen[id(obj)]!r} and {name!r} use the same declaration; "
