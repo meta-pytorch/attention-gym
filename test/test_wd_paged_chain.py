@@ -80,12 +80,13 @@ def _unpaged_reference(
     pool: torch.Tensor,
     routes: torch.Tensor,
     resumed: torch.Tensor | None,
+    kernel_options: dict = WARPDRIVE,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run the unpaged chunk call on the routed seeds; update the caller's expected pool."""
     loads = routes > 0 if resumed is None else (routes > 0) & resumed
     seed = torch.where(loads[:, None, None, None], pool[routes.clamp_min(0).long()].float(), 0)
     output, final = family.chunk(
-        *inputs, seed, cu_seqlens=cu_seqlens, output_final_state=True, kernel_options=WARPDRIVE
+        *inputs, seed, cu_seqlens=cu_seqlens, output_final_state=True, kernel_options=kernel_options
     )
     for sequence, slot in enumerate(routes.tolist()):
         if slot <= 0:
@@ -143,12 +144,15 @@ def test_paged_chain_matches_unpaged_bitwise(family, dtype, monkeypatch) -> None
 
 
 # Sequence 1 duplicates sequence 0 up to its own length, so its final state is the scan sequence 0
-# checkpoints there. Shared wave: that is sequence 0's first piece end (192 tokens). Length-aware:
-# both long sequences have earlier cuts at 688 and 1376, so the checkpoint lies 672 tokens into
-# sequence 0's last piece.
+# checkpoints there. Shared wave: that is sequence 0's first piece end (KDA 16-token chunks: 192
+# tokens; GDN 64-token chunks: 384). Length-aware: both long sequences have the same earlier cuts
+# (KDA 688 and 1376; GDN 2752 and 5504), so the checkpoint lies inside sequence 0's last piece
+# (672 or 2688 tokens in). GDN's sequence 3 also publishes its aligned end.
 CHECKPOINT_PACKS = {
     ("kda", "shared"): ((2064, 192, 256, 16, 79, 0, 256), PieceTable(21)),
     ("kda", "length-aware"): ((2064, 2048, 256, 16, 79, 0, 256), PieceTable(15, span_budget=8)),
+    ("gdn", "shared"): ((4096, 384, 256, 64, 79, 0, 256), PieceTable(21)),
+    ("gdn", "length-aware"): ((8256, 8192, 1024, 64, 316, 0, 1024), PieceTable(15, span_budget=8)),
 }
 
 
@@ -162,8 +166,7 @@ CHECKPOINT_PACKS = {
     ],
     ids=["shared-bf16", "shared-fp32-wide", "length-aware-fp32", "length-aware-bf16-checked"],
 )
-# Paged GDN does not chain checkpointed calls yet.
-@pytest.mark.parametrize("family", ["kda"])
+@pytest.mark.parametrize("family", FAMILIES)
 @torch.no_grad()
 def test_chain_checkpoints(monkeypatch, family, table, shared, variant):
     lengths, pieces = CHECKPOINT_PACKS[family, table]
@@ -218,6 +221,78 @@ def test_chain_checkpoints(monkeypatch, family, table, shared, variant):
         checks = op.checks()
         assert checks.liveness not in ("error", "possible deadlock"), op.describe()
         assert "missing fence" not in checks.fences.values(), op.describe()
+
+
+@torch.no_grad()
+def test_gdn_chain_checkpoint_differs_from_batch_invariant_control(monkeypatch):
+    """The resumed length-aware GDN pack publishes a checkpoint inside sequence 0's last piece.
+    The chained default and the uncut ``batch_invariant`` call each match their own unpaged plan,
+    and their checkpoints differ, so the chained checks above see the chain's entry states."""
+    lengths, pieces = CHECKPOINT_PACKS["gdn", "length-aware"]
+    family = FAMILIES["gdn"]
+    sm = torch.cuda.get_device_properties().multi_processor_count
+    monkeypatch.setattr(family.driver.ForwardPlan, "build", lambda *_: family.driver.ForwardPlan(pieces, 1, sm))
+    inputs = family.make_inputs(lengths, 2)
+    for x in inputs:
+        x[:, lengths[0] : lengths[0] + lengths[1]].copy_(x[:, : lengths[1]])
+    cu = cumulative_sequence_offsets(lengths)
+    routes = torch.arange(1, len(lengths) + 1, dtype=torch.int32, device="cuda")
+    generator = torch.Generator("cuda").manual_seed(5)
+    initial = torch.randn(2 * len(lengths) + 1, 2, 128, 128, device="cuda", generator=generator) * 0.01
+    initial[1].copy_(initial[2])
+    positions = routes.new_tensor([lengths[1], 0, 0, 0, 0, 0, 0])
+    checkpoints = {}
+    for invariant in (False, True):
+        options = {**WARPDRIVE, "batch_invariant": invariant}
+        cache = initial.clone()
+        expected_cache = initial.clone()
+        output, final = _unpaged_reference(family, inputs, cu, expected_cache, routes, None, options)
+        requests = StateCheckpoints(cache, positions, routes + len(lengths))
+        actual = family.paged(*inputs, cache, routes, cu_seqlens=cu, state_checkpoints=requests, kernel_options=options)
+        # Sequence 1 duplicates sequence 0's prefix, so its final state is the checkpoint.
+        expected_cache[len(lengths) + 1] = final[1]
+        _assert_bitwise(actual, output, f"output, batch_invariant={invariant}")
+        _assert_bitwise(cache, expected_cache, f"cache and checkpoint, batch_invariant={invariant}")
+        checkpoints[invariant] = cache[len(lengths) + 1]
+    assert not torch.equal(checkpoints[False], checkpoints[True])
+
+
+@pytest.mark.parametrize("family", FAMILIES)
+@torch.no_grad()
+def test_chain_checkpoint_pool_alone_selects_the_wide_abi(monkeypatch, family):
+    """A one-head checkpoint pool whose unused head stride passes INT32_MAX is the only wide
+    tensor: the chain compiles its int64 ABI for it and publishes the narrow pool's state."""
+    lengths, pieces = CHECKPOINT_PACKS[family, "shared"]
+    family = FAMILIES[family]
+    sm = torch.cuda.get_device_properties().multi_processor_count
+    monkeypatch.setattr(family.driver.ForwardPlan, "build", lambda *_: family.driver.ForwardPlan(pieces, 1, sm))
+    inputs = family.make_inputs(lengths, 1)
+    cu = cumulative_sequence_offsets(lengths)
+    routes = torch.arange(1, len(lengths) + 1, dtype=torch.int32, device="cuda")
+    positions = routes.new_tensor([lengths[1], 0, 0, 0, 0, 0, 0])
+    slots = routes + len(lengths)
+    initial = torch.randn(len(lengths) + 1, 1, 128, 128, device="cuda") * 0.01
+    narrow = torch.zeros(2 * len(lengths) + 1, 1, 128, 128, device="cuda")
+    wide = torch.zeros_like(narrow).as_strided(narrow.shape, (128 * 128, 2**31, 128, 1))
+    widths = []
+
+    def record(*tensors, requires_int64_abi=family.chain_bundle.requires_int64_abi):
+        widths.append(requires_int64_abi(*tensors))
+        return widths[-1]
+
+    monkeypatch.setattr(family.chain_bundle, "requires_int64_abi", record)
+    results = []
+    for pool in (narrow, wide):
+        cache = initial.clone()
+        requests = StateCheckpoints(pool, positions, slots)
+        output = family.paged(
+            *inputs, cache, routes, cu_seqlens=cu, state_checkpoints=requests, kernel_options=WARPDRIVE
+        )
+        results.append((output, cache, pool[:, 0]))
+    assert widths == [False, True]
+    assert results[0][2][len(lengths) + 1].abs().sum() > 0
+    for (narrow_result, wide_result), name in zip(zip(*results), ("output", "cache", "checkpoints"), strict=True):
+        _assert_bitwise(wide_result, narrow_result, name)
 
 
 @pytest.mark.parametrize("family", FAMILIES)

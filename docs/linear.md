@@ -195,19 +195,19 @@ natural-log gate contract and exact execution by default.
 
 #### Paged GDN plans
 
-Without replay or state checkpoints, warpdrive `paged_chunk_gdn` plans like `chunk_gdn`. On packs
-where the chunk call splits long sequences into pieces ([Batch invariance](#batch-invariance)),
-the paged call gathers the routed FP32 entry states, runs the same piece chain and scatters the
+Without replay, warpdrive `paged_chunk_gdn` plans like `chunk_gdn`, with or without state
+checkpoints. On packs where the chunk call splits long sequences into pieces
+([Batch invariance](#batch-invariance)), the paged call gathers the routed FP32 entry states, runs the same piece chain and scatters the
 final states back to the pool. Given the same pack, FP32 entry states and options, the active
 routes' output rows match `chunk_gdn` bit for bit, and each updated slot holds the unpaged FP32
 final state cast to the pool dtype. Null routes zero their rows; rows past `cu_seqlens[-1]` are
 unspecified. Besides the chain workspace that `chunk_gdn` also allocates (per-piece FP32 states
 and chunk-inverse tiles), the chain path needs one temporary FP32 state per sequence (2 MiB at
-H32, D128). Other packs, and checkpointed calls, scan each sequence without pieces and update the
-cache directly. Because the plan depends on the whole pack, a sequence's default bits depend on
-the sequences packed with it; `kernel_options={"batch_invariant": True}` scans every sequence
-without pieces, so its bits do not. With replay the pool stores the last complete 64-token
-boundary, not necessarily the final state ([Replay-backed chunk decode](#replay-backed-chunk-decode)).
+H32, D128). Other packs scan each sequence without pieces and update the cache directly.
+Because the plan depends on the whole pack, a sequence's default bits depend on the sequences
+packed with it; `kernel_options={"batch_invariant": True}` scans every sequence without pieces,
+so its bits do not. With replay the pool stores the last complete 64-token boundary, not
+necessarily the final state ([Replay-backed chunk decode](#replay-backed-chunk-decode)).
 
 #### Scalar gate numerical range
 
@@ -282,7 +282,7 @@ For each sequence, pass the number of **new tokens in this call** before the sel
 and the pool slot that should receive its state. A non-positive destination skips the sequence.
 The scheduler can choose a different prefix on the next call.
 
-When warpdrive KDA chains pieces of a long sequence ([Batch invariance](#batch-invariance)), the
+When warpdrive KDA or GDN chains pieces of a long sequence ([Batch invariance](#batch-invariance)), the
 piece that reaches the selected prefix publishes it: the checkpoint is that piece's scan from its
 chained entry state. A checkpoint at an aligned sequence end and the updated slot hold the same
 FP32 state, each cast to its own pool's dtype, so an FP32 checkpoint pool beside a BF16 running

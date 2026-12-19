@@ -44,7 +44,8 @@ from attn_gym.warpdrive.primitives.ragged_tma import make_fake_tma_slots
 from .. import gdn_prefill, gdn_summary, gdn_tinv, piece_chain
 from ..common import GDN_B_T as B_T
 from ..contract import floating_tensor_dtype, get_dtype
-from .tvm_ffi import make_dynamic_signature_tensor, work_items_signature
+from ..state_checkpoints import CheckpointTensors, make_checkpoint_signature
+from .tvm_ffi import make_counter_signature, make_dynamic_signature_tensor, work_items_signature
 
 OPT_LEVEL = 2
 
@@ -90,6 +91,8 @@ def chain_forward_host(
     state_x_prefill: cute.Tensor,
     final_state: cute.Tensor | None,
     tma_slots: cute.Tensor,
+    checkpoints: CheckpointTensors | None,
+    checkpoint_routes: cute.Tensor | None,
     stream: cuda.CUstream,
 ) -> None:
     prefill_op, prefill_sms = prefill_cfg
@@ -166,7 +169,7 @@ def chain_forward_host(
         o,
         state_x_prefill,
         final_state,
-        None,
+        checkpoint_routes,
         None,
         tinv,
         work_items,
@@ -176,6 +179,8 @@ def chain_forward_host(
         scale,
         cutlass.Int32(prefill_sms),
         stream,
+        checkpoints=checkpoints,
+        cu_seqlens=cu_seqlens,
     )
 
 
@@ -192,11 +197,13 @@ def _compile_chain_forward(
     d_v,
     chain_rows,
     use_int64_offsets,
+    checkpoint_dtype=None,
 ):
     """Compile the chain forward launch for one static configuration (dtypes, heads-independent
     state presence, dims, chain rows, device target); every extent is symbolic.
     ``use_int64_offsets`` widens the extents for tensors past the int32 ABI (strides are always
-    int64, as upstream traced them)."""
+    int64, as upstream traced them). ``checkpoint_dtype`` is the dtype of the optional checkpoint
+    pool."""
     extent = cute.sym_int64 if use_int64_offsets else cute.sym_int
     tensor = partial(make_dynamic_signature_tensor, use_int64_offsets=use_int64_offsets)
 
@@ -224,6 +231,8 @@ def _compile_chain_forward(
     dtypes = (io_dtype, state_dtype, final_dtype, gate_dtype, beta_dtype, seed_dtype)
     name = "gdn_chain_forward_" + "_".join(str(int(flag)) for flag in flags)
     name += "_" + "_".join("none" if dtype is None else dtype.__name__.lower() for dtype in dtypes)
+    if checkpoint_dtype is not None:
+        name += f"_ckpt_{checkpoint_dtype.__name__.lower()}"
     return compile_tvm_ffi(
         chain_forward_host,
         tinv_cfg,
@@ -258,6 +267,8 @@ def _compile_chain_forward(
         summary_state(),  # state_x_prefill
         tensor(final_dtype, 4),
         make_fake_tma_slots(extent()),
+        make_checkpoint_signature(checkpoint_dtype, use_int64_offsets),
+        make_counter_signature(cute.sym_int()) if checkpoint_dtype is not None else None,
         name=name,
         opt_level=OPT_LEVEL,
     )
@@ -280,10 +291,16 @@ def build_chain_forward(
     b_t,
     chain_rows,
     num_sm,
+    checkpoints=None,
 ):
     """Return the compiled chain forward launch over the buffers of one plan: compiled (and
     persisted) once per static configuration (dtypes, dims, seed and final-state presence,
-    chain rows, device)."""
+    chain rows, device, the checkpoint pool's dtype). With validated ``checkpoints``, the piece
+    that reaches an active route's selected prefix publishes it."""
+    # The prefill fences its final TMEM state loads only when it stores the final state.
+    if checkpoints is not None and final_state is None:
+        raise ValueError("chain checkpoints require a final state")
+    pool = None if checkpoints is None else checkpoints.state_pool
     if b_t != B_T:
         raise ValueError(f"the GDN chain runs b_t={B_T} chunks, got {b_t}")
     if state_h.dtype != state_x.dtype or state_h.dtype != state_m.dtype:
@@ -302,6 +319,7 @@ def build_chain_forward(
         state_x,
         seed,
         final_state,
+        pool,
     )
     return _compile_chain_forward.by_args(
         get_dtype(q.dtype),
@@ -315,6 +333,7 @@ def build_chain_forward(
         int(v.shape[2]),
         int(chain_rows),
         use_int64_offsets,
+        floating_tensor_dtype(pool),
     )
 
 
@@ -337,8 +356,11 @@ def run_chain_forward(
     heads_out: int,
     num_seqs: int,
     scale: float,
+    checkpoints=None,
+    checkpoint_routes=None,
 ) -> None:
-    """Replay the five chain-forward launches in one call on the current stream."""
+    """Replay the five chain-forward launches in one call on the current stream. Pass the
+    build's ``checkpoints`` with the per-sequence ``checkpoint_routes`` (null routes never publish)."""
     state_h, state_m, state_x = chain["state_h"], chain["state_m"], chain["state_x"]
     compiled(
         piece_slots,
@@ -374,4 +396,6 @@ def run_chain_forward(
         state_x,
         final_state,
         tma_slots,
+        checkpoints,
+        checkpoint_routes,
     )

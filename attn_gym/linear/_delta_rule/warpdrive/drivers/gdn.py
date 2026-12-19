@@ -152,9 +152,6 @@ def gdn_forward(
     if split:
         # The approximate forgetting-horizon split replaces the exact schemes.
         plan = replace(plan, chain=None, tiles_per_head=1)
-    if paged and plan.chain and state_checkpoints is not None:
-        # Only the unchained prefill can write checkpoints.
-        plan = ForwardPlan.uncut(num_seqs, heads_out, dim_v, plan.num_sm)
     if entry_states is not None and (paged or split or batch_invariant):
         raise ValueError("only an unsplit, unpaged, unpinned forward saves its chain states")
     o = torch.empty(tokens, heads_out, dim_v, dtype=q.dtype, device=device)
@@ -213,6 +210,7 @@ def gdn_forward(
             b_t=B_T,
             chain_rows=chain_rows_per_cta(dim_v, dim_k, num_seqs, heads_out, plan.num_sm),
             num_sm=plan.num_sm,
+            checkpoints=state_checkpoints,
         )
         run_chain_forward(
             launch,
@@ -232,6 +230,8 @@ def gdn_forward(
             heads_out=heads_out,
             num_seqs=num_seqs,
             scale=scale,
+            checkpoints=state_checkpoints,
+            checkpoint_routes=state_indices if state_checkpoints is not None else None,
         )
         if paged:
             scatter_paged_states(final_state, o, cu_seqlens, state_indices, pool, has_initial_state)

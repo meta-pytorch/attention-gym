@@ -60,7 +60,6 @@ from cuda.bindings import driver as cuda
 from cutlass import Float32, Int32, cute
 from cutlass.cute.nvgpu import cpasync, tcgen05
 
-from attn_gym._backends.cute.device import upper_bound
 from attn_gym.linear._delta_rule.wd_support import HEAD_DIMS, standalone_dtype
 from attn_gym.warpdrive import (
     AFTER_FENCE_COVERED,
@@ -191,7 +190,7 @@ from .ptx import (
     tmem_st,
 )
 from .ragged import make_ragged_tmas
-from .state_checkpoints import CheckpointTensors, checkpoint_row, store_checkpoint
+from .state_checkpoints import CheckpointTensors, item_checkpoint_row, store_checkpoint
 from .umma import (
     SWIZZLE_128B,
     MmaDesc,
@@ -527,13 +526,18 @@ class KdaPrefill(WarpSpecialized):
 
     @cute.jit
     def item_checkpoint(self, params: KdaPrefillParams, batch, start, seqlen, head_o, row):
-        """A chain item's batch is a piece slot: find its sequence among the starts (not the end sentinel)."""
-        offset = 0
-        if cutlass.const_expr(params.checkpoints is not None and not self.paged_state):
-            cu = params.cu_seqlens
-            batch = upper_bound(cu, start, Int32(1), Int32(cu.shape[0]) - 1) - 1
-            offset = start - Int32(cu[batch])
-        return checkpoint_row(params.checkpoints, params.checkpoint_routes, batch, seqlen, head_o, row, offset)
+        """Resolve the item's checkpoint request; only an unpaged call chains."""
+        return item_checkpoint_row(
+            params.checkpoints,
+            params.checkpoint_routes,
+            params.cu_seqlens,
+            not self.paged_state,
+            batch,
+            start,
+            seqlen,
+            head_o,
+            row,
+        )
 
     @cute.jit
     def item_entry(self, params: KdaPrefillParams, batch, head_o, v_offset, row):
