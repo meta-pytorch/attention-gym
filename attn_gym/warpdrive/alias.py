@@ -1356,15 +1356,16 @@ def _same_role(graph: _Graph, a: Access, b: Access, warp_pairs) -> Finding | Non
 def _stage_alignment(kernel, x: str, y: str) -> Finding | str | None:
     smem = kernel._ws_results.smem
     rx, ry = smem[x], smem[y]
-    # A shared channel's handoff orders only accesses to the same stage (``_order``), so stage s
-    # of one buffer must not overlap stage t != s of the other. Binding requires each buffer's
-    # stage count to equal the channel's, so one stage each leaves no such pair: every handle
-    # addresses stage 0, the whole buffer, and the access pairs are still checked for ordering.
+    # A ring handoff orders the same stage across epochs. Fixed slots instead name
+    # their literal stage: _conflicts and _order check the actual slot pairs, including
+    # cross-slot overlaps. An unused slot need not be disjoint from a live one.
     if rx.stages == ry.stages == 1:
         return None
     for chan in set(rx.channels) & set(ry.channels):
         if rx.stage_span(0) is None or ry.stage_span(0) is None:
             return f"channel {chan}: stage spans of {x} and {y} are not static and disjoint"
+        if kernel._ws_chans[chan].fixed:
+            continue
         for s in range(rx.stages):
             for t in range(ry.stages):
                 if s != t and _overlap(range(*rx.stage_span(s)), range(*ry.stage_span(t))):
