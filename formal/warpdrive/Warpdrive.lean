@@ -1,6 +1,7 @@
 import Warpdrive.Admission
 import Warpdrive.Verified
 import Warpdrive.Raster.Controls
+import Warpdrive.Fence.Controls
 import Warpdrive.RingFifo.Proof
 import Warpdrive.RingFifo.Controls
 import Warpdrive.TmemLease

@@ -76,7 +76,7 @@ def defaultAccess : Mech → Side → Access
   | _, .consumer => rd
 
 /-- What `derived_fences` reads from a channel. `consumers` lists the side's distinct
-mechanisms; `smem` is `payload=` or `buffer=`. -/
+mechanisms; `smem` records a nonempty `buffers` mapping from `buffer=`. -/
 structure Channel where
   producer : Mech
   consumers : List Mech
