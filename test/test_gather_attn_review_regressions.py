@@ -102,7 +102,7 @@ def test_local_nan_cannot_cross_document_boundary(rope_dim, component):
 @pytest.mark.parametrize("rope_dim", [0, 64], ids=["sequence-major", "paired-prefix-view"])
 def test_cute_preserves_aligned_query_storage(monkeypatch, rope_dim):
     skip_unsupported("cute")
-    import flash_attn.cute.interface as fa4
+    from attn_gym.sparse.gather_attn.impl import warpdrive_mla_fwd
 
     inputs = make_inputs(heads=64, seq_len=17, topk=8, rope_dim=rope_dim, local=False)
     storage = torch.randn(1, 17, 64, 512 + rope_dim, device="cuda", dtype=torch.bfloat16, requires_grad=True)
@@ -112,15 +112,15 @@ def test_cute_preserves_aligned_query_storage(monkeypatch, rope_dim):
     ref_inputs = as_fp64(inputs)
     expected_pointer = q.data_ptr()
     launches = []
-    original = fa4._flash_attn_fwd
+    original = warpdrive_mla_fwd.sparse_mla_fwd
 
     @wraps(original)
-    def observe(*args, **kwargs):
-        assert kwargs["qv"].data_ptr() == expected_pointer, "FA4 query was unnecessarily repacked"
+    def observe(q_latent, *args, **kwargs):
+        assert q_latent.data_ptr() == expected_pointer, "CuTe query was unnecessarily repacked"
         launches.append(True)
-        return original(*args, **kwargs)
+        return original(q_latent, *args, **kwargs)
 
-    monkeypatch.setattr(fa4, "_flash_attn_fwd", observe)
+    monkeypatch.setattr(warpdrive_mla_fwd, "sparse_mla_fwd", observe)
     options = {"sliding_window_size": 0, "scale": 0.0625}
     expected = gather_attn(**ref_inputs.kwargs(), **options, impl="reference")
     grad = torch.randn_like(latent(inputs.query))
