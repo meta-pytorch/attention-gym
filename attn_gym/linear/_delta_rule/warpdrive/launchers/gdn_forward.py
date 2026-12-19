@@ -41,6 +41,7 @@ def run_forward_on_current_device(
     output_final_state: bool,
     split: bool = False,
     batch_invariant: bool = False,
+    device_plan: bool = False,
     entry_states: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -49,14 +50,17 @@ def run_forward_on_current_device(
     A ``PagedState`` is advanced in place and produces no separate final state. ``split``
     enables the approximate forgetting-horizon work table (see ``work_tables.py``)
     and is available only without recurrent state. ``batch_invariant`` instead scans whole
-    sequences; value tiles may split without changing a sequence's bits. ``entry_states``
-    receives the piece states a chain backward reads (``gdn_forward``). ``out`` holds optional
-    validated ``[T, H, V]`` output rows (``paged_output_rows``).
+    sequences; value tiles may split without changing a sequence's bits. ``device_plan`` lets a
+    CUDA-graph capture choose the plan from the replayed lengths (``gdn_forward``).
+    ``entry_states`` receives the piece states a chain backward reads (``gdn_forward``). ``out``
+    holds optional validated ``[T, H, V]`` output rows (``paged_output_rows``).
     """
     if split and (state is not None or output_final_state):
         raise ValueError("the split forward schedule requires a no-state call")
     if split and batch_invariant:
         raise ValueError("batch_invariant excludes the split schedules")
+    if device_plan and (split or batch_invariant):
+        raise ValueError("device_plan excludes batch_invariant and the split forward")
     paged_state = state if isinstance(state, PagedState) else None
     initial_state = paged_state.cache if paged_state is not None else state
     scale = resolve_scale(scale, q.shape[-1])
@@ -116,6 +120,7 @@ def run_forward_on_current_device(
         has_initial_state=None if paged_state is None else paged_state.byte_mask,
         state_checkpoints=None if paged_state is None else paged_state.checkpoints,
         batch_invariant=batch_invariant,
+        device_plan=device_plan,
         entry_states=entry_states,
         out=out,
     )
@@ -135,6 +140,7 @@ def run_forward(
     output_final_state: bool,
     split: bool = False,
     batch_invariant: bool = False,
+    device_plan: bool = False,
     entry_states: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -154,6 +160,7 @@ def run_forward(
             output_final_state=output_final_state,
             split=split,
             batch_invariant=batch_invariant,
+            device_plan=device_plan,
             entry_states=entry_states,
             out=out,
         )

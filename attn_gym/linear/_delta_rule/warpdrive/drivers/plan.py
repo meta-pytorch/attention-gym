@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import functools
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
 from typing import NamedTuple
 
@@ -340,6 +340,14 @@ class PieceTable(NamedTuple):
     span_budget: int = 0
 
 
+class DeviceChain(NamedTuple):
+    """The length-aware chain a device plan may run instead of the uncut table, and the rule the
+    work table picks it by, the one the host gate checked (NOTE [Device plan rule])."""
+
+    table: PieceTable
+    rule: PlanRule
+
+
 def _length_aware_table(num_seqs: int, heads_out: int, num_sm: int) -> PieceTable:
     """The length-aware chain's table: an SM budget per head (NOTE [Length-aware pieces])."""
     budget = num_sm // heads_out
@@ -376,11 +384,13 @@ class ForwardPlan:
     """Forward scheme for one (shape, device): the exact chain over ``chain``, or an uncut table
     whose tiles optionally split d_v. Plans are shape-dependent by design; bitwise ownership
     invariance holds within a plan. Each driver subclasses this with a ``build`` over its own
-    tile size."""
+    tile size. An uncut plan with a ``device_chain`` leaves the choice between itself and that
+    length-aware chain to the work table (NOTE [Device plan rule])."""
 
     chain: PieceTable | None
     tiles_per_head: int
     num_sm: int
+    device_chain: DeviceChain | None = None
 
     @classmethod
     def for_shape(
@@ -395,9 +405,12 @@ class ForwardPlan:
         chain_cost: ChainCost,
         length_aware_tokens: int | None = None,
         paired_tokens: int | None = None,
+        device_plan: bool = False,
     ):
         """The chain of ``_chain_table``, else uncut. Pass ``paired_tokens`` only for a forward
-        that saves its piece states for the backward (NOTE [Paired dead-zone chain])."""
+        that saves its piece states for the backward (NOTE [Paired dead-zone chain]). With
+        ``device_plan``, an uncut plan in the dead zone whose packs might chain carries the
+        length-aware chain as its ``device_chain`` (NOTE [Device plan rule])."""
         num_sm = _num_sm(device)
         table = _chain_table(
             tokens,
@@ -412,7 +425,13 @@ class ForwardPlan:
         )
         if table:
             return cls(table, 1, num_sm)
-        return cls.uncut(num_seqs, heads_out, dim_v, num_sm)
+        plan = cls.uncut(num_seqs, heads_out, dim_v, num_sm)
+        if not (device_plan and dead_zone(num_seqs, heads_out, num_sm)):
+            return plan
+        rule = PlanRule.of(chain_cost, num_sm, b_t)
+        if not chain_can_win(tokens, num_seqs, heads_out, rule):
+            return plan
+        return replace(plan, device_chain=DeviceChain(_length_aware_table(num_seqs, heads_out, num_sm), rule))
 
     @classmethod
     def invariant(cls, num_seqs: int, heads_out: int, dim_v: int, device):
@@ -502,8 +521,9 @@ def split_scratch(
 
 def tma_slots(*, tensors: int, b_t: int, keys: int, device) -> torch.Tensor:
     """One TMA descriptor slot buffer shared by the kernels of a forward or backward call. They
-    run one after another; each uses at most ``tensors`` ragged tensors and ``keys`` item keys
-    (ordering contract: ``ragged_tma.segment_descriptors``)."""
+    run one after another, or beside a kernel that claims no item and so writes no slot (NOTE
+    [Device plan forward] in the GDN driver); each uses at most ``tensors`` ragged tensors and
+    ``keys`` item keys (ordering contract: ``ragged_tma.segment_descriptors``)."""
     return new_tma_slots(tma_slot_rows(tensors, b_t, keys), device)
 
 
@@ -645,7 +665,9 @@ def chain_buffers(
     those a forward saves for its backward, or the backward reading them, which then builds no
     ``H`` (NOTE [Piece entry states] in ``drivers.kda``)."""
     table = piece_table_layout(num_seqs, piece_slots, heads_out)
-    piece_table = torch.zeros(table.nbytes // 4, dtype=torch.int32, device=device)
+    # The chain prologue writes every consumed word, including padded piece offsets.
+    # A memset here would delay the decision even on replays that skip the chain.
+    piece_table = int32(table.nbytes // 4, device)
 
     def words(offset: int, count: int) -> torch.Tensor:
         return piece_table[offset // 4 : offset // 4 + count]

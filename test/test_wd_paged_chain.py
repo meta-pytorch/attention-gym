@@ -318,7 +318,10 @@ def test_paged_chain_reuses_its_compiles_across_packs(family, triton_compiles) -
 def test_driver_rejects_bad_metadata_before_gather(family, bad, monkeypatch) -> None:
     driver = FAMILIES[family].driver
     monkeypatch.setattr(driver.ForwardPlan, "build", lambda *_, **__: driver.ForwardPlan(PieceTable(4), 1, 1))
-    monkeypatch.setattr(triton_paged_state, "gather_paged_states", lambda *_: pytest.fail("unsafe gather"))
+    # KDA gathers through gather_chain_seeds, GDN through its own binding.
+    for module in (triton_paged_state, driver):
+        if hasattr(module, "gather_paged_states"):
+            monkeypatch.setattr(module, "gather_paged_states", lambda *_: pytest.fail("unsafe gather"))
     pool = torch.empty(3, 2, 129 if bad == "inner_padding" else 128, 128, device="cuda")[:, :, :128]
     routes = torch.ones(3 if bad == "extra_routes" else 2, device="cuda", dtype=torch.int32)
     mask = torch.ones(2, device="cuda", dtype=torch.bool if bad == "mask_dtype" else torch.uint8)

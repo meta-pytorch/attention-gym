@@ -59,6 +59,11 @@ def _capture(stream: torch.cuda.Stream) -> tuple[rt.cudaGraph_t, list[rt.cudaGra
     return (graph, list(tail[:count])) if status == _ACTIVE else None
 
 
+def is_capturing(device: torch.device) -> bool:
+    """Whether ``device``'s current stream is capturing, so ``GraphIf.open(device)`` returns a node."""
+    return _capture(torch.cuda.current_stream(device)) is not None
+
+
 @contextlib.contextmanager
 def _body_stream(device: torch.device) -> Iterator[torch.cuda.ExternalStream]:
     idle = _IDLE_BODY_STREAMS.setdefault(device.index, [])

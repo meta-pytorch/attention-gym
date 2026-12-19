@@ -69,7 +69,7 @@ from typing import NamedTuple
 import cutlass
 import torch
 from cuda.bindings import driver as cuda
-from cutlass import Float32, Int32, Int64, cute
+from cutlass import Float32, Int32, Int64, Uint32, Uint64, cute
 
 from attn_gym._backends.cute.device import upper_bound
 from attn_gym.warpdrive import (
@@ -88,6 +88,7 @@ from attn_gym.warpdrive.cache import (
     make_fake_compact_tensor,
     make_fake_strided_tensor,
 )
+from attn_gym.warpdrive.primitives.graph_cond import set_graph_conditional
 
 from .common import (
     BATCH,
@@ -1850,6 +1851,7 @@ class WorkTableArgs:
     row_count: cute.Tensor | None
     tail_rows: cute.Tensor | None
     plan_heads: Int32 | None
+    cond_handle: Uint64 | None
 
 
 class WorkTable(TablePrologue):
@@ -1857,7 +1859,8 @@ class WorkTable(TablePrologue):
     ``source`` rows (:func:`order_body`), and block 1 (bound ``rows``) builds the chunk row
     table of ``rows_b_t``-token chunks on its first warp. With a device plan (``plan``, a
     ``drivers.plan.PlanRule``) block 0 first decides between the uncut table and the chain
-    (:func:`choose_device_plan`), and on a chain leaves the table empty (no items, scheduler
+    (:func:`choose_device_plan`), sets the CUDA-graph conditional ``cond_handle`` to the choice
+    (1: chain; handle 0: no capture), and on a chain leaves the table empty (no items, scheduler
     zeroed)."""
 
     NAME = "wd_work_table"
@@ -1874,6 +1877,9 @@ class WorkTable(TablePrologue):
                 self.order(a, tidx)
             else:
                 chain = choose_device_plan(self.plan, tidx, a.cu_seqlens, a.plan_heads, self.buffer("key"))
+                if tidx == Int32(0):
+                    # Every launch sets it: the handle has no per-launch default.
+                    set_graph_conditional(a.cond_handle, Uint32(chain))
                 if chain == Int32(0):
                     self.order(a, tidx)
                 elif tidx == Int32(0):
@@ -1932,6 +1938,7 @@ def launch_work_table(
     checked: cutlass.Constexpr[bool] = False,
     plan: cutlass.Constexpr = None,
     plan_heads: Int32 | None = None,
+    cond_handle: Uint64 | None = None,
 ) -> None:
     """The main kernels' table prologue: check ``cu_seqlens`` against the ``tokens`` packed
     tokens (:func:`check_packed_offsets`), order ``staging`` (the split rows; ``None`` for the
@@ -1940,8 +1947,8 @@ def launch_work_table(
     gate cotangent as ``tail_rows`` to have the inactive rows zeroed. Callable from a launch
     bundle's ``@cute.jit`` host; the next launch waits on it through PDL. ``checked`` builds the
     kernel with index checks. A device plan (``plan``, a ``drivers.plan.PlanRule``, with the
-    ``plan_heads`` heads of the chain) first decides between this uncut table and the chain
-    (:class:`WorkTable`)."""
+    ``plan_heads`` heads of the chain and the CUDA-graph conditional ``cond_handle``) first
+    decides between this uncut table and the chain (:class:`WorkTable`)."""
     source = "uncut" if cutlass.const_expr(staging is None) else "staged"
     args = WorkTableArgs(
         n_heads_out,
@@ -1957,6 +1964,7 @@ def launch_work_table(
         row_count,
         tail_rows,
         plan_heads,
+        cond_handle,
     )
     WorkTable(source, b_t, num_ctas, rows_b_t, plan, checked=checked).launch(args, stream)
 
@@ -2113,7 +2121,7 @@ def compile_work_table(
 ):
     """Compile :func:`launch_work_table` for one static configuration; extents are symbolic
     (int64 with ``use_int64_offsets``). ``plan`` (a ``drivers.plan.PlanRule``) builds the device
-    plan's table, whose chain head count is a runtime argument."""
+    plan's table, whose chain head count and conditional handle are runtime arguments."""
 
     @cute.jit
     def entry(
@@ -2129,6 +2137,7 @@ def compile_work_table(
         rows,
         row_count,
         plan_heads,
+        cond_handle,
         stream,
     ):
         launch_work_table(
@@ -2150,6 +2159,7 @@ def compile_work_table(
             checked=checked,
             plan=plan,
             plan_heads=plan_heads,
+            cond_handle=cond_handle,
         )
 
     sym = cute.sym_int64 if use_int64_offsets else cute.sym_int
@@ -2168,6 +2178,7 @@ def compile_work_table(
         make_fake_strided_tensor(cutlass.Int32, (sym(), 4), contiguous_dim=None) if rows_b_t else None,
         _int32_table(sym()) if rows_b_t else None,
         Int32(0) if plan else None,
+        Uint64(0) if plan else None,
         opt_level=OPT_LEVEL,
         name=f"wd_work_table_{int(staged)}_{b_t}_{num_ctas}_{int(scheduler)}_{int(paged)}"
         f"_{rows_b_t}_i64{int(use_int64_offsets)}" + ("_plan" if plan else "") + ("_checked" if checked else ""),
@@ -2194,12 +2205,14 @@ def build_work_table(
     checked: bool = False,
     plan=None,
     plan_heads: int | None = None,
+    cond_handle: int = 0,
 ) -> None:
     """Run :func:`launch_work_table` standalone. With ``staging`` the split rows (``work_count``
     holds their count) are ordered; without it the uncut table is built from ``cu_seqlens``.
     ``tokens`` bounds ``cu_seqlens[-1]``; the default bounds nothing. ``checked`` runs the
     kernel's index-checked build. ``plan`` (a ``drivers.plan.PlanRule``) first decides the device
-    plan of a ``plan_heads``-head chain (:class:`WorkTable`)."""
+    plan of a ``plan_heads``-head chain into the CUDA-graph conditional ``cond_handle``
+    (``cuda_graph_if.GraphIf.handle``; 0 sets none) (:class:`WorkTable`)."""
     if (plan is None) != (plan_heads is None):
         raise ValueError("a device plan needs plan and plan_heads together")
     if (state_indices is None) != (has_initial_state is None):
@@ -2237,4 +2250,5 @@ def build_work_table(
         rows,
         row_count,
         plan_heads,
+        cond_handle if plan is not None else None,
     )

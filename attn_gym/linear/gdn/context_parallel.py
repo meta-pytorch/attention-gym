@@ -37,7 +37,8 @@ def context_parallel_gdn(
     """Run ``chunk_gdn`` over this rank's span with state exchanged by all-gather.
 
     See ``attn_gym.linear.context_parallel.context_parallel_chunk`` for the argument contract;
-    ``scale`` and ``kernel_options`` follow ``chunk_gdn``, without the split schedules.
+    ``scale`` and ``kernel_options`` follow ``chunk_gdn``, without the split schedules or
+    ``device_plan``.
     ``"backend"`` selects the kernels of the local pass and summaries as in ``chunk_gdn``.
     """
     stages = StagedOp(

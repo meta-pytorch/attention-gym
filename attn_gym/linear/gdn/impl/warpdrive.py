@@ -72,10 +72,12 @@ class ChunkGdnWarpdrivePacked(torch.autograd.Function):
     """Attach autograd to packed scalar-GDN warpdrive calls with optional recurrent state.
 
     Forward and backward normally choose their own plans from the packed shape. When forward
-    sets ``batch_invariant``, both run unchained. An absent initial state is an implicit zero,
-    independent of whether the caller requests or differentiates the final state. When autograd
-    records the call (``differentiated``) and both plans chain the same pieces, the forward saves
-    its piece states for the backward (NOTE [Piece entry states] in the warpdrive KDA driver).
+    sets ``batch_invariant``, both run unchained. ``device_plan`` changes the forward only: the
+    backward plans from the shape and reads no state of a forward the device planned. An absent
+    initial state is an implicit zero, independent of whether the caller requests or
+    differentiates the final state. When autograd records the call (``differentiated``) and both
+    plans chain the same pieces, the forward saves its piece states for the backward (NOTE [Piece
+    entry states] in the warpdrive KDA driver).
     """
 
     @staticmethod
@@ -93,6 +95,7 @@ class ChunkGdnWarpdrivePacked(torch.autograd.Function):
         split_backward: bool,
         split_forward: bool,
         batch_invariant: bool,
+        device_plan: bool,
         differentiated: bool,
     ) -> Tensor | tuple[Tensor, Tensor]:
         ctx.scale = scale
@@ -115,6 +118,7 @@ class ChunkGdnWarpdrivePacked(torch.autograd.Function):
             batch_invariant,
             output_final_state,
             entry_rows if saves_states else 0,
+            device_plan,
         )
         ctx.save_for_backward(
             q,
@@ -151,7 +155,7 @@ class ChunkGdnWarpdrivePacked(torch.autograd.Function):
             split=ctx.split_backward,
             entry_states=entry_states,
         )
-        return *gradients, *(None,) * 7
+        return *gradients, *(None,) * 8
 
 
 def chunk_forward(
@@ -168,6 +172,7 @@ def chunk_forward(
     split_backward: bool = False,
     split_forward: bool = False,
     batch_invariant: bool,
+    device_plan: bool,
 ) -> tuple[Tensor, Tensor | None]:
     """Run scalar GDN through the warpdrive backend behind the shared chunk contract.
 
@@ -203,6 +208,7 @@ def chunk_forward(
         split_backward,
         split_forward,
         batch_invariant,
+        device_plan,
         differentiated,
     )
     if output_final_state:
@@ -224,6 +230,7 @@ def paged_chunk_forward(
     has_initial_state: Tensor | None,
     scale: float,
     batch_invariant: bool,
+    device_plan: bool,
     replay_state: ReplayState | None = None,
     state_checkpoints: StateCheckpoints | None = None,
     out: Tensor | None = None,
@@ -251,8 +258,12 @@ def paged_chunk_forward(
         replay_state,
         cu_seqlens=cu_seqlens,
         has_initial_state=has_initial_state,
-        chunk_forward=partial(chunk_forward, scale=scale, batch_invariant=batch_invariant),
-        paged_forward=partial(_paged_chunk_state_forward, scale=scale, batch_invariant=batch_invariant),
+        # Replay's decode and tail packs hold at most one chunk per sequence, which never chains,
+        # so only the paged prefix pack takes device_plan.
+        chunk_forward=partial(chunk_forward, scale=scale, batch_invariant=batch_invariant, device_plan=False),
+        paged_forward=partial(
+            _paged_chunk_state_forward, scale=scale, batch_invariant=batch_invariant, device_plan=device_plan
+        ),
         state_checkpoints=state_checkpoints,
         out=out,
     )
@@ -271,6 +282,7 @@ def _paged_chunk_state_forward(
     has_initial_state: Tensor | None,
     scale: float,
     batch_invariant: bool,
+    device_plan: bool,
     state_checkpoints: StateCheckpoints | None = None,
     out: Tensor | None = None,
 ) -> Tensor:
@@ -296,6 +308,7 @@ def _paged_chunk_state_forward(
         output.view(1, -1, *output.shape[2:]),
         batch_invariant,
         *state_checkpoint_op_args(state_checkpoints),
+        device_plan,
     )
     return output
 

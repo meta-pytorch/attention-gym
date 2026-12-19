@@ -25,7 +25,8 @@
 
 """One compiled launch for the GDN warmup, uncut and dv_split forwards: the split-K table (plan,
 scan and walk, warmup only), the work-table prologue and the prefill, issued from a single host so
-the Python side crosses into the DSL once per call. All three are warpdrive kernels
+the Python side crosses into the DSL once per call. A device plan launches its work table on its
+own (``work_tables.build_work_table``) and this bundle with the prefill alone. All three are warpdrive kernels
 (``work_tables`` and ``gdn_prefill``); they address every sequence through
 ``ragged_tma`` descriptors, so the launch needs only the small early-end slot buffer."""
 
@@ -57,6 +58,7 @@ OPT_LEVEL = 2
 @cute.jit
 def warmup_forward_host(
     split: cutlass.Constexpr,
+    work_table: cutlass.Constexpr[bool],
     prefill_cfg: cutlass.Constexpr,
     tiles_per_head: cutlass.Constexpr[int],
     n_heads_out: cutlass.Int32,
@@ -89,7 +91,8 @@ def warmup_forward_host(
     stream: cuda.CUstream,
 ) -> None:
     """``split`` is the split table's :class:`~work_tables.SplitStatic` (None: the uncut
-    table); the eight scalars after it are its runtime values (zeros when uncut)."""
+    table); the eight scalars after it are its runtime values (zeros when uncut). Without
+    ``work_table`` the prefill reads a table an earlier launch built."""
     if cutlass.const_expr(split is not None):
         work_tables.launch_split_table(
             split,
@@ -108,19 +111,20 @@ def warmup_forward_host(
             work_count,
             stream,
         )
-    work_tables.launch_work_table(
-        B_T,
-        cutlass.Int32(gate.shape[1]) * cutlass.Int32(tiles_per_head),
-        cutlass.Int32(gate.shape[0]),
-        cu_seqlens,
-        item_scratch,
-        work_count,
-        work_items,
-        scheduler,
-        stream,
-        state_indices=seed_indices if cutlass.const_expr(has_initial_state is not None) else None,
-        has_initial_state=has_initial_state,
-    )
+    if cutlass.const_expr(work_table):
+        work_tables.launch_work_table(
+            B_T,
+            cutlass.Int32(gate.shape[1]) * cutlass.Int32(tiles_per_head),
+            cutlass.Int32(gate.shape[0]),
+            cu_seqlens,
+            item_scratch,
+            work_count,
+            work_items,
+            scheduler,
+            stream,
+            state_indices=seed_indices if cutlass.const_expr(has_initial_state is not None) else None,
+            has_initial_state=has_initial_state,
+        )
     prefill_op, prefill_sms = prefill_cfg
     prefill_op.launch(
         q,
@@ -164,12 +168,13 @@ def _compile_warmup_forward(
     use_int64_offsets,
     state_align=16,
     checkpoint_dtype=None,
+    work_table=True,
 ):
     """Compile the warmup or uncut forward launch for one static configuration (dtypes, gate and
     state flags, split-table geometry, d_v split, device target); every extent is symbolic.
     ``use_int64_offsets`` widens the extents for tensors past the int32 ABI (strides are always
     int64, as upstream traced them). ``state_align`` is the state rows' byte alignment
-    (``paged_state_align``)."""
+    (``paged_state_align``). Without ``work_table`` the launch runs the prefill alone."""
     extent = cute.sym_int64 if use_int64_offsets else cute.sym_int
     tensor = partial(make_dynamic_signature_tensor, use_int64_offsets=use_int64_offsets)
 
@@ -211,9 +216,12 @@ def _compile_warmup_forward(
     name += state_align_suffix(state_align)
     if checkpoint_dtype is not None:
         name += f"_ckpt_{checkpoint_dtype.__name__.lower()}"
+    if not work_table:
+        name += "_prefill_only"
     return compile_tvm_ffi(
         warmup_forward_host,
         split,
+        work_table,
         prefill_cfg,
         tiles_per_head,
         *(cutlass.Int32(0) for _ in range(4)),
@@ -263,11 +271,13 @@ def build_warmup_forward(
     tiles_per_head=1,
     has_initial_state=None,
     paged_state=False,
+    work_table=True,
 ):
     """Return ``(compiled, facts)`` for the warmup or uncut forward over the buffers of one plan:
     the launch is compiled (and persisted) once per static configuration, so every shape-dependent
     value is a launch argument. ``facts`` is the split table's
-    :class:`~work_tables.SplitTableFacts`, None for the uncut table."""
+    :class:`~work_tables.SplitTableFacts`, None for the uncut table. Without ``work_table`` the
+    launch runs the uncut prefill alone over a table built beforehand."""
     if b_t != B_T:
         raise ValueError(f"the GDN forward runs b_t={B_T} chunks, got {b_t}")
     facts = None
@@ -298,6 +308,7 @@ def build_warmup_forward(
         use_int64_offsets,
         paged_state_align(state_in) if paged_state else 16,
         floating_tensor_dtype(pool),
+        work_table,
     )
     return compiled, facts
 
