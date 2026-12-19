@@ -639,7 +639,10 @@ class WarpSpecialized(metaclass=_KernelType):
             raise self._ws_init
         cls = type(self)
         signature = _init_signature(cls)
-        call = signature.bind(None, *self._ws_init[0], **self._ws_init[1])
+        # Replay a copy: the new kernel claims the declarations it is given, and the stored
+        # call must stay unclaimed for later replays and pickling.
+        args, kwargs = copy.deepcopy(self._ws_init)
+        call = signature.bind(None, *args, **kwargs)
         settings = self._settings()
         for name, value in changes.items():
             if name in signature.parameters and name != "self":
@@ -693,7 +696,8 @@ class WarpSpecialized(metaclass=_KernelType):
                 # declarations can share lists through a shallow copy, so replace them.
                 if vars(obj).setdefault("_binding_owner", token) is not token:
                     raise ProtocolError(
-                        f"{name}: this {type(obj).__name__} belongs to another kernel; create a fresh declaration"
+                        f"{name}: this {type(obj).__name__} belongs to another kernel (a copy of a collected "
+                        "declaration keeps its owner); create a fresh declaration"
                     )
                 claimed.append(obj)
                 if isinstance(obj, Channel):
@@ -1030,10 +1034,7 @@ class WarpSpecialized(metaclass=_KernelType):
                 ends = [ch.bound(side) for side in SIDES]
                 if (
                     cluster.size != 1
-                    or any(
-                        len(bound) != 1 or bound[0][0].num_warps != 1 or bound[0][0].raw
-                        for bound in ends
-                    )
+                    or any(len(bound) != 1 or bound[0][0].num_warps != 1 or bound[0][0].raw for bound in ends)
                     or ends[0][0][0] is ends[1][0][0]
                 ):
                     raise ProtocolError(
@@ -1453,9 +1454,7 @@ class WarpSpecialized(metaclass=_KernelType):
             raise ProtocolError(f"no barriers named {name!r} (have {sorted(self._ws_bars)})")
         ch = self._ws_chans.get(name)
         if ch is not None and ch.wait == "reuse":
-            raise ProtocolError(
-                f"channel {name}: barrier_ptr() is not supported with wait='reuse'"
-            )
+            raise ProtocolError(f"channel {name}: barrier_ptr() is not supported with wait='reuse'")
         self._ws_raw_barrier_access = f"{name} at {user_site()}"
         return self._ws_bars[name]
 

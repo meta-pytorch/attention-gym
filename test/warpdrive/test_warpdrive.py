@@ -1,5 +1,6 @@
 import copy
 import math
+import pickle
 import re
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -281,6 +282,25 @@ def test_copied_turnstiles_bind_independent_participants():
     second.describe()
     assert first._barrier_plan()[0] == [("ts", 0, {0: [32, 32]})]
     assert second._barrier_plan()[0] == [("ts", 0, {0: [64, 64]})]
+
+
+class GivenTurnToy(TurnToy):
+    def __init__(self, ts):
+        self.ts = ts
+        self.missing = False
+
+
+def test_declaration_argument_survives_replay():
+    """A declaration passed to the constructor is claimed by the kernel built from it; the
+    stored call that ``with_settings`` and pickling replay must stay unclaimed."""
+    kernel = GivenTurnToy(Turnstile())
+    for replay in (
+        kernel.with_settings(),
+        kernel.with_settings(),
+        pickle.loads(pickle.dumps(kernel)),
+        pickle.loads(pickle.dumps(kernel)),
+    ):
+        replay.describe()
 
 
 def test_turnstile_alternates_seats(requires_blackwell):
