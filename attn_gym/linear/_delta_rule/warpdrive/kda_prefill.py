@@ -76,6 +76,7 @@ from attn_gym.warpdrive import (
     PdlWait,
     Producer,
     Ring,
+    RoleConfig,
     RoundRobin,
     Sharing,
     SmemPlan,
@@ -371,6 +372,17 @@ class KdaPrefill(WarpSpecialized):
         # A and KK from tf32 decay tiles (NOTE [TF32 decay operands] in ``kda_common``).
         self.tf32_decay = precision.decay_dtype == "tf32"
         self.decay_t = Float32 if self.tf32_decay else self.io_dtype
+        if paged_state and d_k == d_v == 128 and self.tf32_decay:
+            # Give the service warps room for wide KK and QK fragments without increasing
+            # the CTA's register budget: 128 threads × (144 + 144 + 128 + 96) = 65,536.
+            self.roles = {
+                "prepare_qk": RoleConfig([range(4), range(4, 8)], regs=144, shared_body=True),
+                "stage_state": RoleConfig(range(8, 12), regs=128),
+                "invert_chunk": RoleConfig(12, regs=96),
+                "recurrent_mma": RoleConfig(13, regs=96),
+                "load_inputs": RoleConfig(14, regs=96),
+                "score_and_store": RoleConfig(15, regs=96),
+            }
         # T^-1, Y, A and U operand dtype (NOTE [KDA operand precision]): tf32 takes fp32 tiles
         # and TMEM operands for the .kind::tf32 U and A U MMAs.
         self.tf32_solve = precision.solve_dtype == "tf32"
