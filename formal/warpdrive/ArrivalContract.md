@@ -51,10 +51,19 @@ their authenticated return history.
 
 ## Review record
 
-- **Verdict:** changes required, addressed in `81fac652`, re-review pending.
-- **Statement revision:** `48edf33a`; reviewed by an independent agent, not the proof
-  author, following [SpecReview.md](SpecReview.md).
-- **Sources:** rechecked the table against `channels.py:arrivals`, `Channel.slot_counts`,
-  `_End._arrive`, `_thread_arrive`, `_arm_targets` and `cluster.py:derive_scope` at `16e0087b`.
-- **Evidence:** build and CPU replay passed with the corrected totals above. New controls
-  distinguish admission failures from harmless mask duplicates. No device execution.
+- **Verdict:** accepted for [one managed FULL or EMPTY slot and phase, admitted rosters, initial
+  count against modeled arrivals per CTA rank; grade M]. Independent re-review, not by the proof
+  author, following [SpecReview.md](SpecReview.md), 2026-12-19 at `b63a5b11`. The first review
+  required changes.
+- **Statement revision:** `48edf33a`, unchanged since the first review.
+- **Sources:** `channels.py` and `cluster.py` are unchanged from `16e0087b` to `b63a5b11`.
+  `kernel.py` changed in declaration claiming and collection (`f83a96fc`, `b63a5b11`), not in
+  `_bind`'s checks, `_check_signal_once`, `_check_turns` or `_check_role_rotation`.
+- **Required items closed:** the README reports the measured 8 kernels, 270 checks and 34
+  claims; the pin is reachable; `unequalWidth`, `unequalParticipation`, `wideArm`,
+  `duplicateTarget` and `outsideCluster` show each `Admitted` clause matters, with the UMMA
+  duplicate exception stated.
+- **Evidence:** `lake build` passed, with `arrivalContract` on standard axioms only. Both tests
+  in `test_formal_arrival.py` passed without skips. Recounted 8 / 270 / 34 from the replay.
+- **Open, not blocking:** `emit` remains the author's device model, tied to code only by the
+  CPU replay. The `#guard` comparisons use the evaluator, not the kernel.
