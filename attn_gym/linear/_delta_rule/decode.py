@@ -101,7 +101,7 @@ def _decode_launch_config(
             and capability in ((10, 0), (10, 3))
             and supports_maxnreg
         ):
-            # B200/GB300 KDA benefits even when the uncapped binary already uses 128 registers.
+            # B200 benefits even when the uncapped KDA binary already uses 128 registers.
             return DecodeLaunch(16, 1, maxnreg=128)
         return DecodeLaunch(16, 1)
 
