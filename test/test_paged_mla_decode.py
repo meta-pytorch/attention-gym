@@ -2,6 +2,7 @@
 
 import functools
 import math
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -11,6 +12,7 @@ from attn_gym._backends import tune as tune_module
 from attn_gym._backends.arch import cuda_runs_sm100_kernels
 from attn_gym._backends.tune import run_tunable
 from attn_gym.mla import AuxRequest, Impl, paged_mla_decode
+from attn_gym.mla import ops as mla_ops
 from attn_gym.mla.impl import cute, fa3
 from attn_gym.testing import cumulative_sequence_offsets
 from attn_gym.testing.kda import (
@@ -140,6 +142,29 @@ def test_rejects_mismatched_metadata():
     for max_seqlen_k in (0, -1, 1.5, True, torch.tensor(3)):
         with pytest.raises(ValueError, match="max_seqlen_k must be None or a positive"):
             decode(max_seqlen_k=max_seqlen_k)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize(
+    ("update", "error", "match"),
+    [
+        (lambda i: {"block_table": i["block_table"].mT.contiguous().mT}, ValueError, "block_table must have a contig"),
+        (lambda i: {"q_rope": i["q_rope"].float()}, ValueError, "q_rope must have the same dtype"),
+        (lambda i: {"q_latent": i["q_latent"].detach().requires_grad_()}, ValueError, "q_latent requires grad"),
+        (lambda i: {"max_seqlen_q": 0}, ValueError, "max_seqlen_q must be a positive"),
+    ],
+)
+def test_operator_checks_inputs(update, error, match):
+    """Raw operator callers get the public checks, which the eager public call also runs through it."""
+    inputs = _make_inputs(
+        [1, 2], [17, 40], num_heads=16, latent_dim=512, rope_dim=64, block_size=16, dtype=torch.bfloat16, device="cuda"
+    )
+    call = {**inputs, "max_seqlen_q": 2, "scale": 1.0}
+    call.update(update(call))
+    with pytest.raises(error, match=match):
+        torch.ops.attn_gym.paged_mla_decode.default(
+            *(call[name] for name in inputs), call["max_seqlen_q"], None, call["scale"], False
+        )
 
 
 def test_autotune_buckets_workloads_at_power_of_two_edges():
@@ -326,7 +351,7 @@ def test_batch_invariant_output_and_lse(num_heads, num_queries, block_size, no_b
 @requires_fused
 def test_batch_invariant_rejects_fa3(monkeypatch):
     inputs = _make_fused_inputs([1], [17], num_heads=16)
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (9, 0))
+    monkeypatch.setattr(mla_ops, "get_device_properties", lambda device: SimpleNamespace(major=9, minor=0))
     with pytest.raises(ValueError, match="batch_invariant=True requires FlashAttention-4"):
         paged_mla_decode(**inputs, max_seqlen_q=1, scale=1.0, kernel_options={"batch_invariant": True})
 
@@ -503,3 +528,15 @@ def test_every_autotune_candidate_matches_reference(num_heads, query_lengths):
             check(out, lse)
         except Exception as error:
             raise AssertionError(f"autotune candidate {config} failed") from error
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("bound", ["max_seqlen_q", "max_seqlen_k"])
+def test_compiled_calls_reject_bool_bounds(bound):
+    """The schema converts bools to SymInt, so the public operation checks bounds before dispatch."""
+    inputs = _make_inputs(
+        [1, 2], [17, 40], num_heads=16, latent_dim=512, rope_dim=64, block_size=16, dtype=torch.bfloat16, device="cuda"
+    )
+    call = {**inputs, "max_seqlen_q": 2, "scale": 1.0, bound: True}
+    with pytest.raises(ValueError, match=f"{bound} must be"):
+        torch.compile(paged_mla_decode, backend="eager")(**call)

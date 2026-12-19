@@ -718,7 +718,7 @@ def test_forced_int64_matches_default(name, monkeypatch):
 @requires_cuda
 def test_unused_window_reuses_narrow_decode(triton_compiles, monkeypatch):
     from attn_gym._backends.triton import utils
-    from attn_gym.sparse.paged_decode.ops import _decode_cuda
+    from attn_gym.sparse.paged_decode.ops import decode
     from attn_gym.testing.triton_budget import compile_only_for_target
 
     inputs = make_paged_sparse_decode_inputs(
@@ -732,13 +732,13 @@ def test_unused_window_reuses_narrow_decode(triton_compiles, monkeypatch):
             # Only the disabled window changes: its large cache would require wide addressing.
             cache = window.key_cache.new_empty((pages, 64, 1, 16))
             inputs["window_kv"] = PagedKV(cache, cache, window.block_table)
-            _decode_cuda(*paged_decode_op_args(inputs), return_lse=False)
+            decode(*paged_decode_op_args(inputs), return_lse=False)
     assert triton_compiles["_paged_sparse_decode_kernel"] == 1
 
 
 @requires_cuda
 def test_compile_with_int64_sequence_count():
-    from attn_gym.sparse.paged_decode.ops import _decode_cuda
+    from attn_gym.sparse.paged_decode.ops import decode
     from attn_gym.testing.triton_budget import compile_only_for_target
 
     # Meta tensors give the real launcher a wide request count without allocating the offsets.
@@ -748,7 +748,7 @@ def test_compile_with_int64_sequence_count():
     cache = query.unsqueeze(0)
     props = torch.cuda.get_device_properties()
     with compile_only_for_target((props.major, props.minor), props.shared_memory_per_block_optin) as launches:
-        _decode_cuda(
+        decode(
             query,
             cache,
             cache,
@@ -917,7 +917,70 @@ def test_rejects_invalid_inputs(update, error, match):
 
 
 @requires_cuda
+def test_operator_rejects_strided_block_table():
+    """The default kernel reads tables with a unit inner stride; raw operator calls are checked too."""
+    inputs = make_paged_sparse_decode_inputs([40, 9], [1, 2], head_dim=32)
+    kv = inputs["kv"]
+    inputs["kv"] = PagedKV(kv.key_cache, kv.value_cache, kv.block_table.T.contiguous().T)
+    with pytest.raises(ValueError, match="kv.block_table must have a contiguous last dimension"):
+        decode_op(*paged_decode_op_args(inputs))
+    with pytest.raises(ValueError, match="kv.block_table must have a contiguous last dimension"):
+        paged_sparse_decode(**inputs)
+
+
+@requires_cuda
 def test_fused_rejects_unsupported_head_dims():
     inputs = make_paged_sparse_decode_inputs([100], [1], heads=2, kv_heads=1, head_dim=96)
     with pytest.raises(ValueError, match="power of two"):
         paged_sparse_decode(**inputs)
+
+
+@requires_cuda
+@pytest.mark.parametrize(
+    ("update", "match"),
+    [
+        (lambda i: {"window_size": True}, "window_size must be a non-negative Python int"),
+        (lambda i: {"index_block_size": torch.tensor(1)}, "index_block_size must be a positive Python int"),
+        (lambda i: {"window_kv": PagedKV(None, None, None)}, "window_kv must hold key_cache"),
+    ],
+)
+def test_compiled_calls_check_arguments_the_schema_converts(update, match):
+    """The operator schema turns bools and scalar tensors into ints and drops PagedKV, so the
+    public operation checks them before dispatch."""
+    inputs = make_paged_sparse_decode_inputs([40, 9], [1, 2], head_dim=32, topk=16)
+    inputs.update(update(inputs))
+    with pytest.raises(ValueError, match=match):
+        torch.compile(paged_sparse_decode, backend="eager")(**inputs)
+
+
+@pytest.mark.parametrize("query", [torch.empty(3, 2, 0), torch.empty(())], ids=["zero-width", "scalar"])
+def test_default_scale_leaves_malformed_queries_to_the_shape_check(query):
+    inputs = make_paged_sparse_decode_inputs([40, 9], [1, 2], device="cpu", dtype=torch.float32)
+    with pytest.raises(ValueError, match="query must have shape"):
+        paged_sparse_decode(**inputs | {"query": query}, impl="reference")
+
+
+def test_missing_block_table_is_rejected():
+    """validate_paged_metadata skips a missing table because the window's is optional; the KV
+    source's is required."""
+    inputs = make_paged_sparse_decode_inputs([40, 9], [1, 2], device="cpu", dtype=torch.float32)
+    inputs["kv"] = dataclasses.replace(inputs["kv"], block_table=None)
+    with pytest.raises(ValueError, match="kv.block_table must be a tensor"):
+        paged_sparse_decode(**inputs, impl="reference")
+
+
+@requires_cuda
+def test_scalar_checks_do_not_read_cuda_tensors():
+    from attn_gym.mla.ops import check_bound_types
+    from attn_gym.sparse.paged_decode.ops import check_scalar_types
+
+    value = torch.tensor(1, device="cuda")
+    previous = torch.cuda.get_sync_debug_mode()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        with pytest.raises(ValueError, match="got Tensor"):
+            check_scalar_types(value, 0)
+        with pytest.raises(ValueError, match="got Tensor"):
+            check_bound_types(value, None)
+    finally:
+        torch.cuda.set_sync_debug_mode(previous)
