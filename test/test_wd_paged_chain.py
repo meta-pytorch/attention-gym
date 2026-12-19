@@ -16,7 +16,13 @@ from attn_gym.linear._delta_rule.warpdrive import gdn_prefill, kda_prefill
 from attn_gym.linear._delta_rule.warpdrive.bundles import gdn_chain_forward, kda_chain_forward
 from attn_gym.linear._delta_rule.warpdrive.drivers import gdn, kda
 from attn_gym.linear._delta_rule.warpdrive.drivers.plan import PieceTable
-from attn_gym.testing import assert_bitwise, cumulative_sequence_offsets, make_gdn_test_inputs, strided_state_pool
+from attn_gym.testing import (
+    assert_bitwise,
+    cumulative_sequence_offsets,
+    make_gdn_test_inputs,
+    paged_chunk_reference,
+    strided_state_pool,
+)
 from attn_gym.testing.kda import make_kda_test_inputs
 
 pytestmark = pytest.mark.skipif(not cuda_runs_sm100_kernels(), reason="warpdrive requires an SM100-family GPU")
@@ -56,45 +62,14 @@ def _chained(lengths, heads, driver) -> None:
         pytest.skip("the planner does not chain this pack on this GPU")
 
 
-def _poison_allocations(monkeypatch) -> None:
-    """Fill floating ``torch.empty``/``torch.empty_like`` allocations with NaN, so a row the chain skips shows."""
-    for name in ("empty", "empty_like"):
-        allocate = getattr(torch, name)
-
-        def poisoned(*args, allocate=allocate, **kwargs):
-            tensor = allocate(*args, **kwargs)
-            return tensor.fill_(float("nan")) if tensor.is_floating_point() else tensor
-
-        monkeypatch.setattr(torch, name, poisoned)
-
-
-def _unpaged_reference(
-    family: Family,
-    inputs: tuple[torch.Tensor, ...],
-    cu_seqlens: torch.Tensor,
-    pool: torch.Tensor,
-    routes: torch.Tensor,
-    resumed: torch.Tensor | None,
-    kernel_options: dict = WARPDRIVE,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Run the unpaged chunk call on the routed seeds; update the caller's expected pool."""
-    loads = routes > 0 if resumed is None else (routes > 0) & resumed
-    seed = torch.where(loads[:, None, None, None], pool[routes.clamp_min(0).long()].float(), 0)
-    output, final = family.chunk(
-        *inputs, seed, cu_seqlens=cu_seqlens, output_final_state=True, kernel_options=kernel_options
-    )
-    for sequence, slot in enumerate(routes.tolist()):
-        if slot <= 0:
-            output[:, cu_seqlens[sequence] : cu_seqlens[sequence + 1]] = 0
-        elif cu_seqlens[sequence] != cu_seqlens[sequence + 1] or not loads[sequence]:
-            pool[slot] = final[sequence]
-    return output, final
+def _unpaged_reference(family, inputs, cu_seqlens, pool, routes, resumed, kernel_options=WARPDRIVE):
+    return paged_chunk_reference(family.chunk, inputs, cu_seqlens, pool, routes, resumed, kernel_options)
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["resumed", "mixed-graph"])
 @pytest.mark.parametrize("family", FAMILIES)
 @torch.no_grad()
-def test_paged_chain_matches_unpaged_bitwise(family, dtype, monkeypatch) -> None:
+def test_paged_chain_matches_unpaged_bitwise(family, dtype, monkeypatch, request) -> None:
     single = dtype == torch.float32
     lengths = (32768,) if single else (16384, 4096, 8192, 0, 4096, 2048, 0, 1024)
     # The KDA and GDN planners chain the mixed pack at different head counts.
@@ -115,7 +90,8 @@ def test_paged_chain_matches_unpaged_bitwise(family, dtype, monkeypatch) -> None
     def paged():
         return family.paged(*inputs, pool, routes, cu_seqlens=cu, has_initial_state=resumed, kernel_options=WARPDRIVE)
 
-    _poison_allocations(monkeypatch)
+    # NaN-filled allocations show any row the chain skips; ``monkeypatch.undo`` lifts them.
+    request.getfixturevalue("nan_filled_empty")
     output = paged()
     if resumed is not None:
         graph = torch.cuda.CUDAGraph()
@@ -313,8 +289,11 @@ def test_paged_chain_reuses_its_compiles_across_packs(family, triton_compiles) -
     assert not triton_compiles, dict(triton_compiles)
 
 
-@pytest.mark.parametrize("bad", ["extra_routes", "inner_padding", "mask_dtype", "int64_cu_seqlens"])
-@pytest.mark.parametrize("family", FAMILIES)
+# Both drivers validate in the shared ``gather_chain_seeds``; each runs two of the four kinds.
+@pytest.mark.parametrize(
+    ("family", "bad"),
+    [("gdn", "extra_routes"), ("kda", "inner_padding"), ("gdn", "mask_dtype"), ("kda", "int64_cu_seqlens")],
+)
 def test_driver_rejects_bad_metadata_before_gather(family, bad, monkeypatch) -> None:
     driver = FAMILIES[family].driver
     monkeypatch.setattr(driver.ForwardPlan, "build", lambda *_: driver.ForwardPlan(PieceTable(4), 1, 1))

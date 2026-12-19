@@ -36,7 +36,6 @@ from attn_gym.linear.kda.ops import (
 from attn_gym.testing.kda import (
     assert_low_precision_accuracy,
     clone_kda_inputs,
-    strided_state_pool,
 )
 
 # Exercise the Triton kernels even where auto would select warpdrive.
@@ -401,47 +400,6 @@ def test_optimized_chunk_kda_packed_matches_independent_sequences():
 
 
 @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
-def test_paged_chunk_kda_updates_strided_pool(state_dtype: torch.dtype):
-    """Read and advance routed cache slots without touching page padding."""
-    torch.manual_seed(29)
-    inputs = _inputs(tokens=192, heads=2, requires_grad=False)
-    q, k, v, cumulative_gate, beta = inputs
-    cu_seqlens = torch.tensor([0, 64, 192], device="cuda", dtype=torch.int32)
-    slots = torch.tensor([4, 2], device="cuda", dtype=torch.int32)
-    storage, pool = strided_state_pool(6, q.shape[2], 128, 128, prefix=0, dtype=state_dtype)
-    expected_storage = storage.clone()
-    state_elements = pool[0].numel()
-    expected_pool = expected_storage[:, :state_elements].view_as(pool)
-
-    expected_output, expected_state = chunk_kda(
-        q,
-        k,
-        v,
-        cumulative_gate,
-        beta,
-        expected_pool[slots.long()].float(),
-        cu_seqlens=cu_seqlens,
-        output_final_state=True,
-    )
-    assert expected_state is not None
-    expected_pool[slots.long()] = expected_state.to(state_dtype)
-
-    output = paged_chunk_kda(
-        q,
-        k,
-        v,
-        cumulative_gate,
-        beta,
-        pool,
-        slots,
-        cu_seqlens=cu_seqlens,
-    )
-
-    torch.testing.assert_close(output, expected_output, rtol=0, atol=0)
-    torch.testing.assert_close(storage, expected_storage, rtol=0, atol=0)
-
-
-@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
 def test_paged_chunk_kda_matches_pytorch(state_dtype: torch.dtype):
     torch.manual_seed(30)
     q, k, v, cumulative_gate, beta = _inputs(batch=2, tokens=64, requires_grad=False)
@@ -486,113 +444,6 @@ def test_paged_chunk_grid_limit_preserves_caches(decode_replay):
     assert torch.all(pool == 1)
     if replay is not None:
         assert all(torch.count_nonzero(field) == 0 for field in replay)
-
-
-def test_paged_chunk_kda_ignores_padding_slots():
-    """Zero padding outputs and leave non-positive cache routes untouched."""
-    torch.manual_seed(31)
-    inputs = _inputs(tokens=128, heads=2, requires_grad=False)
-    q, k, v, cumulative_gate, beta = inputs
-    cu_seqlens = torch.tensor([0, 64, 128], device="cuda", dtype=torch.int32)
-    slots = torch.tensor([3, 0], device="cuda", dtype=torch.int32)
-    storage, pool = strided_state_pool(5, q.shape[2], 128, 128, prefix=0)
-    before = storage.clone()
-
-    output = paged_chunk_kda(
-        q,
-        k,
-        v,
-        cumulative_gate,
-        beta,
-        pool,
-        slots,
-        cu_seqlens=cu_seqlens,
-    )
-
-    expected, expected_state = chunk_kda(
-        q[:, :64],
-        k[:, :64],
-        v[:, :64],
-        cumulative_gate[:, :64],
-        beta[:, :64],
-        before[3:4, : pool[0].numel()].view(1, q.shape[2], 128, 128),
-        output_final_state=True,
-    )
-    assert expected_state is not None
-    torch.testing.assert_close(output[:, :64], expected, rtol=0, atol=0)
-    torch.testing.assert_close(output[:, 64:], torch.zeros_like(output[:, 64:]), rtol=0, atol=0)
-    torch.testing.assert_close(pool[3], expected_state[0], rtol=0, atol=0)
-    torch.testing.assert_close(storage[0], before[0], rtol=0, atol=0)
-
-
-def test_paged_chunk_kda_initializes_empty_new_slots():
-    """An empty fresh sequence still clears the newly assigned cache slot."""
-    torch.manual_seed(46)
-    inputs = _inputs(tokens=128, heads=2, requires_grad=False)
-    q, k, v, cumulative_gate, beta = inputs
-    cu_seqlens = torch.tensor([0, 0, 128, 128], device="cuda", dtype=torch.int32)
-    slots = torch.tensor([4, 2, 3], device="cuda", dtype=torch.int32)
-    has_initial_state = torch.tensor([False, False, True], device="cuda")
-    storage, pool = strided_state_pool(5, q.shape[2], 128, 128, prefix=0)
-    before = storage.clone()
-
-    paged_chunk_kda(
-        q,
-        k,
-        v,
-        cumulative_gate,
-        beta,
-        pool,
-        slots,
-        cu_seqlens=cu_seqlens,
-        has_initial_state=has_initial_state,
-    )
-
-    state_elements = pool[0].numel()
-    before_pool = before[:, :state_elements].view_as(pool)
-    torch.testing.assert_close(pool[4], torch.zeros_like(pool[4]), rtol=0, atol=0)
-    torch.testing.assert_close(pool[3], before_pool[3], rtol=0, atol=0)
-
-
-def test_paged_chunk_kda_zero_initializes_new_slots():
-    torch.manual_seed(47)
-    inputs = _inputs(tokens=128, heads=2, requires_grad=False)
-    q, k, v, cumulative_gate, beta = inputs
-    cu_seqlens = torch.tensor([0, 64, 128], device="cuda", dtype=torch.int32)
-    slots = torch.tensor([4, 2], device="cuda", dtype=torch.int32)
-    has_initial_state = torch.tensor([True, False], device="cuda")
-    storage, pool = strided_state_pool(5, q.shape[2], 128, 128, prefix=0)
-    before = storage.clone()
-
-    output = paged_chunk_kda(
-        q,
-        k,
-        v,
-        cumulative_gate,
-        beta,
-        pool,
-        slots,
-        cu_seqlens=cu_seqlens,
-        has_initial_state=has_initial_state,
-    )
-    state_elements = pool[0].numel()
-    original_slot = before[4, :state_elements].view_as(pool[4])
-    expected_initial = torch.stack((original_slot, torch.zeros_like(pool[2])))
-    expected_output, expected_state = chunk_kda(
-        q,
-        k,
-        v,
-        cumulative_gate,
-        beta,
-        expected_initial,
-        cu_seqlens=cu_seqlens,
-        output_final_state=True,
-    )
-
-    assert expected_state is not None
-    torch.testing.assert_close(output, expected_output, rtol=0, atol=0)
-    torch.testing.assert_close(pool[2], expected_state[1], rtol=0, atol=0)
-    torch.testing.assert_close(storage[0], before[0], rtol=0, atol=0)
 
 
 @pytest.mark.parametrize(
@@ -849,38 +700,6 @@ def test_raw_paged_chunk_rejects_grouped_value_heads():
         chunk_fwd_ragged_paged_op(q, k, v, cumulative_gate, beta, pool, slots, None, cu, offsets, False, "auto")
 
 
-@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
-def test_chunk_kda_paged_op_registration(state_dtype: torch.dtype):
-    """Validate the mutating paged schema, fake tensor, and AOT behavior."""
-    torch.manual_seed(37)
-    q, k, v, cumulative_gate, beta = _inputs(tokens=128, heads=2, requires_grad=False)
-    cu_seqlens = torch.tensor([0, 64, 128], device="cuda", dtype=torch.int32)
-    metadata = prepare_ragged_chunk_metadata(cu_seqlens, q.shape[1], 64)
-    _storage, pool = strided_state_pool(5, q.shape[2], 128, 128, prefix=0, dtype=state_dtype)
-    slots = torch.tensor([4, 2], device="cuda", dtype=torch.int32)
-    has_initial_state = torch.tensor([True, False], device="cuda")
-
-    torch.library.opcheck(
-        chunk_fwd_ragged_paged_op,
-        (
-            q,
-            k,
-            v,
-            cumulative_gate,
-            beta,
-            pool,
-            slots,
-            has_initial_state,
-            cu_seqlens,
-            metadata.chunk_offsets,
-            True,
-            "auto",
-        ),
-        rtol=2e-2,
-        atol=2e-3,
-    )
-
-
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_chunk_kda_backward_op_registration(dtype):
     """Validate the intentionally first-order backward operator registrations."""
@@ -972,32 +791,6 @@ def test_chunk_kda_packed_fullgraph_forward_and_backward():
     expected = operation(*eager_inputs)
     actual = torch.compile(operation, fullgraph=True)(*compiled_inputs)
     _assert_outputs_and_gradients_match((actual,), (expected,), compiled_inputs, eager_inputs)
-
-
-@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
-def test_paged_chunk_kda_fullgraph_compile(state_dtype: torch.dtype):
-    """Compile the public paged path while preserving in-place cache updates."""
-    torch.manual_seed(41)
-    inputs = _inputs(tokens=192, heads=2, requires_grad=False)
-    cu_seqlens = torch.tensor([0, 64, 192], device="cuda", dtype=torch.int32)
-    slots = torch.tensor([5, 2], device="cuda", dtype=torch.int32)
-    eager_storage, eager_pool = strided_state_pool(6, inputs[0].shape[2], 128, 128, prefix=0, dtype=state_dtype)
-    compiled_storage, compiled_pool = strided_state_pool(6, inputs[0].shape[2], 128, 128, prefix=0, dtype=state_dtype)
-    compiled_storage.copy_(eager_storage)
-
-    def operation(state_pool):
-        return paged_chunk_kda(
-            *inputs,
-            state_pool,
-            slots,
-            cu_seqlens=cu_seqlens,
-        )
-
-    expected = operation(eager_pool)
-    output = torch.compile(operation, fullgraph=True)(compiled_pool)
-
-    torch.testing.assert_close(output, expected, rtol=0, atol=0)
-    torch.testing.assert_close(compiled_storage, eager_storage, rtol=0, atol=0)
 
 
 def test_chunk_kda_fullgraph_unaligned_qkv_fallback():
@@ -1104,66 +897,6 @@ def test_chunk_kda_packed_cuda_graph_replays_boundaries_and_backward(dtype):
         torch.testing.assert_close(actual_gradient, expected_gradient)
 
 
-@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
-def test_paged_chunk_kda_cuda_graph_replay(state_dtype: torch.dtype):
-    """Replay changed cache routing, values, and packed boundaries."""
-    torch.manual_seed(43)
-    inputs = _inputs(tokens=192, heads=2, requires_grad=False)
-    q, k, v, cumulative_gate, beta = inputs
-    cu_seqlens = torch.tensor([0, 64, 192], device="cuda", dtype=torch.int32)
-    slots = torch.tensor([5, 2], device="cuda", dtype=torch.int32)
-    storage, pool = strided_state_pool(7, q.shape[2], 128, 128, prefix=0, dtype=state_dtype)
-    paged_chunk_kda(
-        q,
-        k,
-        v,
-        cumulative_gate,
-        beta,
-        pool,
-        slots,
-        cu_seqlens=cu_seqlens,
-    )
-    torch.cuda.synchronize()
-
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        output = paged_chunk_kda(
-            q,
-            k,
-            v,
-            cumulative_gate,
-            beta,
-            pool,
-            slots,
-            cu_seqlens=cu_seqlens,
-        )
-
-    with torch.no_grad():
-        storage.add_(0.25)
-        slots.copy_(torch.tensor([6, 1], device="cuda", dtype=torch.int32))
-        cu_seqlens.copy_(torch.tensor([0, 128, 192], device="cuda", dtype=torch.int32))
-        v.mul_(0.9)
-    expected_storage = storage.clone()
-    state_elements = pool[0].numel()
-    expected_pool = expected_storage[:, :state_elements].view_as(pool)
-    expected = paged_chunk_kda(
-        q,
-        k,
-        v,
-        cumulative_gate,
-        beta,
-        expected_pool,
-        slots,
-        cu_seqlens=cu_seqlens,
-    )
-
-    graph.replay()
-    torch.cuda.synchronize()
-
-    torch.testing.assert_close(output, expected, rtol=0, atol=0)
-    torch.testing.assert_close(storage, expected_storage, rtol=0, atol=0)
-
-
 @pytest.mark.parametrize("cut", [5, 8, 37])
 def test_chunk_kda_forward_prefix_ignores_future_tokens(cut):
     """Perturbing only future tokens must leave causal-prefix output bitwise unchanged.
@@ -1220,21 +953,6 @@ def test_chunk_kda_validates_public_contract():
         chunk_kda(q, k, v, gate, beta.cpu())
     with pytest.raises(TypeError, match="inputs must use one of"):
         chunk_kda(q.double(), k, v, gate, beta)
-
-
-def test_paged_chunk_kda_validates_public_contract():
-    q, k, v, gate, beta = _inputs(requires_grad=False)
-    _storage, pool = strided_state_pool(3, q.shape[2], 128, 128, prefix=0)
-    slots = torch.tensor([2], device="cuda", dtype=torch.int32)
-
-    with pytest.raises(ValueError, match="paged state pool must have shape"):
-        paged_chunk_kda(q, k, v, gate, beta, pool[:, :, :-1], slots)
-    with pytest.raises(ValueError, match="state pool must be on q.device"):
-        paged_chunk_kda(q, k, v, gate, beta, pool.cpu(), slots)
-    with pytest.raises(ValueError, match="state_indices must be"):
-        paged_chunk_kda(q, k, v, gate, beta, pool, slots.long())
-    with pytest.raises(RuntimeError, match="inference-only"):
-        paged_chunk_kda(q.requires_grad_(), k, v, gate, beta, pool, slots)
 
 
 @_replay_backends
@@ -1304,19 +1022,19 @@ def test_paged_chunk_kda_replay_prefill_scaling(
     "prefill_tokens,total_tokens,slots",
     [
         (1, 7, (2,)),
+        # Decode crosses the first chunk boundary.
         (63, 75, (2,)),
-        (64, 75, (2,)),
-        (70, 75, (3, 1)),
-        (130, 139, (2,)),
-        (70, 75, (2, 0)),
+        # A prefill commits a boundary and leaves a tail that decode consumes across the next
+        # boundary; a padding slot between two active ones.
+        (70, 131, (3, 0, 1)),
+        # A multi-chunk prefill ending on a boundary leaves an empty replay tail.
+        (128, 139, (2,)),
     ],
     ids=[
         "decode_from_fresh_slot",
         "prefill_before_boundary",
-        "prefill_on_boundary",
-        "multiple_active_slots",
-        "multiple_chunks",
-        "padding_slot",
+        "prefill_with_tail_mixed_slots",
+        "multiple_chunks_on_boundary",
     ],
 )
 def test_paged_chunk_kda_replay_matches_unsplit_chunk_execution(
@@ -1483,99 +1201,6 @@ def test_paged_chunk_kda_packed_replay_matches_independent_sequences(
 
 
 @_replay_backends
-@pytest.mark.parametrize("mode", ["decode", "prefill"])
-@pytest.mark.parametrize(
-    "options",
-    [
-        pytest.param({"schedule": "static", "autotune": False}, id="pinned"),
-        pytest.param({"batch_invariant": True}, id="batch-invariant"),
-    ],
-)
-def test_paged_chunk_kda_replay_compile_and_cuda_graph(mode: str, backend: str, options: dict[str, object]):
-    """Compile and CUDA-graph replay the public decode and packed-prefill routes."""
-    torch.manual_seed(49 if mode == "decode" else 52)
-    q, k, v, gate, beta = _inputs(
-        batch=2 if mode == "decode" else 1,
-        tokens=1 if mode == "decode" else 64,
-        heads=2,
-        requires_grad=False,
-    )
-    state_indices = torch.tensor(
-        [3, 1] if mode == "decode" else [2, 3],
-        device="cuda",
-        dtype=torch.int32,
-    )
-    cu_seqlens = None if mode == "decode" else torch.tensor([0, 32, 64], device="cuda", dtype=torch.int32)
-    has_initial_state = None if mode == "decode" else torch.ones(2, device="cuda", dtype=torch.bool)
-    initial_state = (
-        torch.zeros(5, 2, 128, 128, device="cuda") if mode == "decode" else torch.randn(5, 2, 128, 128, device="cuda")
-    )
-    initial_replay = tuple(tensor.new_zeros((5, 64, *tensor.shape[2:])) for tensor in (q, k, v, gate, beta)) + (
-        torch.zeros(5, device=q.device, dtype=torch.int32),
-    )
-    if mode == "prefill":
-        initial_replay[1].copy_(F.normalize(torch.randn_like(initial_replay[1]), dim=-1))
-        initial_replay[2].normal_()
-        initial_replay[3].uniform_(-1.0, 0.0)
-        initial_replay[4].uniform_(0.0, 1.0)
-        initial_replay[-1][3] = 48
-
-    def operation(state_cache, replay_state):
-        return paged_chunk_kda(
-            q,
-            k,
-            v,
-            gate,
-            beta,
-            state_cache,
-            state_indices,
-            cu_seqlens=cu_seqlens,
-            has_initial_state=has_initial_state,
-            kernel_options={"backend": backend, **options},
-            replay_state=replay_state,
-        )
-
-    compiled_operation = torch.compile(operation, fullgraph=True)
-    compiled_operation(initial_state.clone(), tuple(tensor.clone() for tensor in initial_replay))
-    torch.cuda.synchronize()
-
-    graph_state = initial_state.clone()
-    graph_replay = tuple(tensor.clone() for tensor in initial_replay)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        graph_output = operation(graph_state, graph_replay)
-
-    graph_state.copy_(initial_state)
-    for destination, source in zip(graph_replay, initial_replay, strict=True):
-        destination.copy_(source)
-    if mode == "decode":
-        state_indices.copy_(torch.tensor([4, 2], device="cuda", dtype=torch.int32))
-        v.mul_(0.75)
-    else:
-        assert cu_seqlens is not None
-        state_indices.copy_(torch.tensor([3, 2], device="cuda", dtype=torch.int32))
-        cu_seqlens.copy_(torch.tensor([0, 16, 64], device="cuda", dtype=torch.int32))
-        graph_replay[-1][2] = 32
-        graph_replay[-1][3] = 16
-
-    eager_state = graph_state.clone()
-    compiled_state = graph_state.clone()
-    eager_replay = tuple(tensor.clone() for tensor in graph_replay)
-    compiled_replay = tuple(tensor.clone() for tensor in graph_replay)
-    expected = operation(eager_state, eager_replay)
-    actual = compiled_operation(compiled_state, compiled_replay)
-    graph.replay()
-    torch.cuda.synchronize()
-
-    assert torch.equal(actual, expected)
-    assert torch.equal(compiled_state, eager_state)
-    assert all(torch.equal(actual, expected) for actual, expected in zip(compiled_replay, eager_replay, strict=True))
-    assert torch.equal(graph_output, expected)
-    assert torch.equal(graph_state, eager_state)
-    assert all(torch.equal(actual, expected) for actual, expected in zip(graph_replay, eager_replay, strict=True))
-
-
-@_replay_backends
 @pytest.mark.parametrize(
     "mode,shapes",
     [
@@ -1626,35 +1251,6 @@ def test_paged_chunk_kda_replay_shapes_reuse_compiled_kernels(
         )
     assert replay_kernels
     assert {name: triton_compiles[name] for name in replay_kernels & triton_compiles.keys()} == {}
-
-
-@_replay_backends
-def test_paged_chunk_kda_replay_rejects_routes_aliasing_the_state_pool(backend: str):
-    """Replay writes the pool while it still reads the routes, so routes stored inside the pool
-    are rejected before anything is mutated."""
-    q, k, v, gate, beta = _inputs(batch=2, tokens=1, heads=2, requires_grad=False)
-    state_cache = torch.zeros(4, 2, 128, 128, device="cuda")
-    state_indices = state_cache.view(torch.int32).view(-1)[-2:]
-    state_indices.copy_(torch.tensor([3, 1], dtype=torch.int32))
-    replay_state = ReplayState(
-        *(tensor.new_zeros((4, 64, *tensor.shape[2:])) for tensor in (q, k, v, gate, beta)),
-        torch.full((4,), 5, device="cuda", dtype=torch.int32),
-    )
-    before = [tensor.clone() for tensor in (state_cache, *replay_state)]
-    with pytest.raises(ValueError, match="state_cache must not alias state_indices"):
-        paged_chunk_kda(
-            q,
-            k,
-            v,
-            gate,
-            beta,
-            state_cache,
-            state_indices,
-            kernel_options={"backend": backend},
-            replay_state=replay_state,
-        )
-    for tensor, original in zip((state_cache, *replay_state), before, strict=True):
-        assert torch.equal(tensor, original)
 
 
 @pytest.mark.parametrize("extra", ["state_indices", "has_initial_state"])

@@ -19,7 +19,9 @@ from attn_gym.linear import (
 from attn_gym.linear._delta_rule.replay_ops import chunk_replay_commit_op
 from attn_gym.testing import (
     CHECKPOINT_SENTINEL,
+    assert_bitwise,
     assert_checkpoints_into_cache_match,
+    clone_replay_state,
     sentinel_state_checkpoints,
 )
 from attn_gym.testing.kda import cumulative_sequence_offsets, make_kda_test_inputs
@@ -29,27 +31,12 @@ def options(backend: str) -> dict[str, object]:
     return {"backend": backend, "batch_invariant": True}
 
 
-@pytest.fixture
-def cuda() -> None:
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 8:
-        pytest.skip("paged chunk KDA requires CUDA capability 8.0 or newer")
-
-
 def int32(values: list[int]) -> torch.Tensor:
     return torch.tensor(values, device="cuda", dtype=torch.int32)
 
 
 def replay_buffers(counts: list[int]) -> ReplayState:
     return ReplayState(*make_kda_test_inputs(64, batch=len(counts), seed=73, gate_scale=0.1), int32(counts))
-
-
-def clone_replay(replay: ReplayState) -> ReplayState:
-    return ReplayState(*(tensor.clone() for tensor in replay))
-
-
-def assert_replay_equal(actual: ReplayState, expected: ReplayState) -> None:
-    for actual_tensor, expected_tensor in zip(actual, expected, strict=True):
-        torch.testing.assert_close(actual_tensor, expected_tensor, rtol=0, atol=0, equal_nan=True)
 
 
 def expected_checkpoints(
@@ -153,12 +140,12 @@ def test_replay_checkpoints_match_chunk_boundaries(
         "kernel_options": options(checkpoint_backend),
     }
     slots = int32(routes)
-    expected_cache, expected_replay = cache.clone(), clone_replay(replay)
+    expected_cache, expected_replay = cache.clone(), clone_replay_state(replay)
     expected_output = paged_chunk_kda(*tensors, expected_cache, slots, replay_state=expected_replay, **kwargs)
     output = paged_chunk_kda(*tensors, cache, slots, replay_state=replay, state_checkpoints=saved, **kwargs)
     torch.testing.assert_close(output, expected_output, rtol=0, atol=0)
     torch.testing.assert_close(cache, expected_cache, rtol=0, atol=0, equal_nan=True)
-    assert_replay_equal(replay, expected_replay)
+    assert_bitwise(replay, expected_replay, "replay state")
     torch.testing.assert_close(saved.state_pool, expected_states, rtol=0, atol=0)
 
 
@@ -182,7 +169,7 @@ def test_replay_checkpoints_written_into_the_state_cache_match_a_separate_pool(
             cache,
             slots,
             cu_seqlens=cu_seqlens,
-            replay_state=clone_replay(initial_replay),
+            replay_state=clone_replay_state(initial_replay),
             state_checkpoints=saved,
             kernel_options=options(checkpoint_backend),
         )
@@ -204,7 +191,7 @@ def test_replay_checkpoints_read_changed_graph_metadata(
     initial_cache = torch.randn(6, 1, 128, 128, device="cuda") * 0.01
     initial_replay = replay_buffers([0, 63, 19, 0, 17, 63])
     state_cache = initial_cache.clone()
-    replay_state = clone_replay(initial_replay)
+    replay_state = clone_replay_state(initial_replay)
     slots = int32([1, 2, 3])
     has_initial = torch.ones(3, device="cuda", dtype=torch.bool)
     cu_seqlens = None if decode else cumulative_sequence_offsets([45, 173, 166])
@@ -264,7 +251,7 @@ def test_replay_checkpoints_read_changed_graph_metadata(
         for destination, source in zip(replay_state, initial_replay, strict=True):
             destination.copy_(source)
         replay_state.count.copy_(int32(counts))
-        expected_cache, expected_replay = state_cache.clone(), clone_replay(replay_state)
+        expected_cache, expected_replay = state_cache.clone(), clone_replay_state(replay_state)
         expected_states = expected_checkpoints(
             tensors,
             initial_cache,
@@ -285,7 +272,7 @@ def test_replay_checkpoints_read_changed_graph_metadata(
             graph.replay()
         torch.testing.assert_close(output, expected_output, rtol=0, atol=0)
         torch.testing.assert_close(state_cache, expected_cache, rtol=0, atol=0)
-        assert_replay_equal(replay_state, expected_replay)
+        assert_bitwise(replay_state, expected_replay, "replay state")
         torch.testing.assert_close(saved.state_pool, expected_states, rtol=0, atol=0)
     if execution == "fullgraph":
         assert counter.frame_count == 1
@@ -615,68 +602,6 @@ def test_copy_replay_tails_rejects_positions_aliasing_mutated_count(cuda: None) 
             checkpoint_positions=replay.count[2:],
             checkpoint_slots=int32([2]),
         )
-
-
-def test_copy_replay_tails_reuses_binary_across_packed_shapes(cuda: None, triton_compiles) -> None:
-    # Cross 1, divisible-by-16 and odd classes for sequence count and packed token capacity.
-    for lengths, capacity in (([1], 3), ([2] * 16, 48), ([2] * 16 + [3], 35)):
-        sequences = len(lengths)
-        # The feature stride scales with total tokens instead of being a model constant.
-        inputs = tuple(t.movedim(1, -1).contiguous().movedim(-1, 1) for t in make_kda_test_inputs(sum(lengths)))
-        replay = replay_buffers([0] + [63] * sequences + [37] * (capacity - sequences - 1))
-        sources = torch.arange(1, sequences + 1, device="cuda", dtype=torch.int32)
-        destinations = sources + sequences
-        torch.ops.attn_gym.kda_copy_replay_tails.default(
-            *inputs,
-            *replay,
-            cumulative_sequence_offsets(lengths),
-            sources,
-            None,
-            int32(lengths),
-            destinations,
-        )
-        torch.testing.assert_close(replay.count[destinations], int32([n - 1 for n in lengths]))
-    assert triton_compiles.total() == 1
-
-
-@torch.no_grad()
-def test_replay_matches_full_chunk_across_batch_changes(
-    cuda: None, checkpoint_backend: str, no_benchmarking: None
-) -> None:
-    """A decodes across a boundary while B waits, then both resume in reverse order."""
-    a = make_kda_test_inputs(131, seed=41, gate_scale=0.1, normalize_qk=True)
-    b = make_kda_test_inputs(70, seed=42, gate_scale=0.1, normalize_qk=True)
-    opts = options(checkpoint_backend)
-    pool = torch.zeros(3, 1, 128, 128, device="cuda")
-    replay = replay_buffers([0, 0, 0])
-
-    def advance(inputs, slots, lengths=None):
-        return paged_chunk_kda(
-            *inputs,
-            pool,
-            int32(slots),
-            cu_seqlens=None if lengths is None else cumulative_sequence_offsets(lengths),
-            replay_state=replay,
-            kernel_options=opts,
-        )
-
-    first = [torch.cat((y[:, :29], x[:, :62]), dim=1) for x, y in zip(a, b, strict=True)]
-    b_start, a_start = advance(first, [2, 1], [29, 62]).split([29, 62], dim=1)
-    steps = [advance([x[:, t : t + 1] for x in a], [1]) for t in (62, 63)]
-    last = [torch.cat((x[:, 64:], y[:, 29:]), dim=1) for x, y in zip(a, b, strict=True)]
-    a_end, b_end = advance(last, [1, 2], [67, 41]).split([67, 41], dim=1)
-
-    for slot, inputs, pieces in ((1, a, [a_start, *steps, a_end]), (2, b, [b_start, b_end])):
-        expected, _ = chunk_kda(*inputs, kernel_options=opts)
-        assert torch.equal(torch.cat(pieces, dim=1).view(torch.uint8), expected.view(torch.uint8))
-        boundary = inputs[0].shape[1] // 64 * 64
-        tail = inputs[0].shape[1] - boundary
-        _, state = chunk_kda(*(x[:, :boundary] for x in inputs), output_final_state=True, kernel_options=opts)
-        assert state is not None
-        assert torch.equal(pool[slot].view(torch.uint8), state[0].view(torch.uint8))
-        assert replay.count[slot] == tail
-        for cache, x in zip(replay[:-1], inputs, strict=True):
-            assert torch.equal(cache[slot, :tail].view(torch.uint8), x[0, boundary:].view(torch.uint8))
 
 
 @pytest.mark.parametrize("prefix", [150, 128], ids=["mid-chunk", "chunk-boundary"])

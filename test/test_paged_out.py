@@ -7,10 +7,11 @@ from functools import partial
 import pytest
 import torch
 
-from attn_gym.linear import ReplayState, StateCheckpoints, paged_chunk_gdn, paged_chunk_kda
+from attn_gym.linear import StateCheckpoints, paged_chunk_gdn, paged_chunk_kda
 from attn_gym.linear._delta_rule.paged_state import tensors_overlap
 from attn_gym.testing import (
     assert_bitwise,
+    clone_replay_state,
     cumulative_sequence_offsets,
     make_paged_test_inputs,
     unstorable_outputs,
@@ -53,8 +54,10 @@ def _routed_rows(tensor: torch.Tensor, dtype: torch.dtype = torch.bfloat16) -> t
     return tensor[1].view(dtype).flatten()[: 64 * ROW].view(1, 64, HEADS, DIM)
 
 
-@pytest.mark.parametrize("gap", [0, 64], ids=["compact", "gapped"])
-@pytest.mark.parametrize("pack", list(PACKS))
+# Padded rows on the chained pack (warpdrive's chain bundle) and compact rows on the mixed one; padded
+# rows through the warmup bundle run in ``test_out_packs_dense_batches`` and
+# ``test_out_shares_storage_with_disjoint_operands``.
+@pytest.mark.parametrize(("pack", "gap"), [("long", 64), ("mixed", 0)], ids=["long-gapped", "mixed-compact"])
 @pytest.mark.parametrize("family", FAMILIES)
 @torch.no_grad()
 def test_out_slice_matches_returned_output(family, checkpoint_backend, pack, gap, monkeypatch) -> None:
@@ -145,7 +148,7 @@ def test_out_with_replay_matches_returned_output(family, checkpoint_backend) -> 
     paged, opts = _paged(family), _options(checkpoint_backend)
     replay, pool = zero_replay_state(family, 3), _pool(3)
     routes = torch.tensor([2, 1], dtype=torch.int32, device="cuda")
-    expected_replay, expected_pool = ReplayState(*(t.clone() for t in replay)), pool.clone()
+    expected_replay, expected_pool = clone_replay_state(replay), pool.clone()
     steps = (
         (make_paged_test_inputs(family, 300), {"cu_seqlens": cumulative_sequence_offsets([200, 100])}),
         (make_paged_test_inputs(family, 1, batch=2), {}),
@@ -188,25 +191,26 @@ def test_fresh_output_is_compact_for_head_major_value(family, checkpoint_backend
     assert_bitwise(output, expected, "output")
 
 
+# Both public calls check ``out`` through ``validate_paged_chunk_call`` before they select a
+# backend, so one backend covers all and the cases alternate between the families.
 @pytest.mark.parametrize(
-    "bad",
+    ("family", "bad"),
     [
-        "misaligned_base",
-        "misaligned_token_stride",
-        "dtype",
-        "shape",
-        "head_rows",
-        "batch_rows",
-        "overlapping_token_rows",
-        "zero_token_stride",
-        "requires_grad",
-        "inference_tensor",
+        ("gdn", "misaligned_base"),
+        ("kda", "misaligned_token_stride"),
+        ("gdn", "dtype"),
+        ("kda", "shape"),
+        ("gdn", "head_rows"),
+        ("kda", "batch_rows"),
+        ("gdn", "overlapping_token_rows"),
+        ("kda", "zero_token_stride"),
+        ("gdn", "requires_grad"),
+        ("kda", "inference_tensor"),
     ],
 )
-@pytest.mark.parametrize("family", FAMILIES)
-def test_out_rejects_unusable_outputs_before_the_update(family, checkpoint_backend, bad) -> None:
-    """Every backend rejects these outputs before advancing the pool, including the ones whose
-    copy into ``out`` would silently overwrite rows or fail after the update."""
+def test_out_rejects_unusable_outputs_before_the_update(family, bad) -> None:
+    """These outputs are rejected before the pool advances, including the ones whose copy into
+    ``out`` would silently overwrite rows or fail after the update."""
     batch = 2 if bad == "batch_rows" else 1
     inputs = make_paged_test_inputs(family, 64, batch=batch)
     shape = (batch, 64, HEADS, DIM)
@@ -227,7 +231,7 @@ def test_out_rejects_unusable_outputs_before_the_update(family, checkpoint_backe
     expected_pool = pool.clone()
     routes = torch.arange(1, batch + 1, dtype=torch.int32, device="cuda")
     with torch.no_grad(), pytest.raises((ValueError, TypeError, RuntimeError), match="out"):
-        _paged(family)(*inputs, pool, routes, kernel_options=_options(checkpoint_backend), out=out)
+        _paged(family)(*inputs, pool, routes, kernel_options=_options("fused"), out=out)
     assert_bitwise(pool, expected_pool, "pool")
 
 
@@ -262,22 +266,23 @@ def test_inference_tensor_out_is_written_under_inference_mode(family, checkpoint
     assert_bitwise(out, expected, "output")
 
 
+# The alias check runs in ``validate_paged_chunk_call`` before backend selection, like the
+# layout checks above: one backend, with the cases alternating between the families.
 @pytest.mark.parametrize(
-    ("target", "replay"),
+    ("family", "target", "replay"),
     [
-        ("v", False),
-        ("v", True),
-        ("state_cache", False),
-        ("state_cache", True),
-        ("wrapped_state_cache", False),
-        ("checkpoints", False),
-        ("checkpoints", True),
-        ("replay_v", True),
+        ("gdn", "v", False),
+        ("kda", "v", True),
+        ("kda", "state_cache", False),
+        ("gdn", "state_cache", True),
+        ("gdn", "wrapped_state_cache", False),
+        ("kda", "checkpoints", False),
+        ("gdn", "checkpoints", True),
+        ("kda", "replay_v", True),
     ],
 )
-@pytest.mark.parametrize("family", FAMILIES)
 @torch.no_grad()
-def test_out_rejects_aliasing_an_operand(family, checkpoint_backend, target, replay) -> None:
+def test_out_rejects_aliasing_an_operand(family, target, replay) -> None:
     """An ``out`` overlapping anything the call reads or writes raises before any state moves,
     whether the kernels store into it or the call copies its result there (replay, fused). A
     separately wrapped view of an operand's memory (``torch.from_dlpack``) counts."""
@@ -308,7 +313,7 @@ def test_out_rejects_aliasing_an_operand(family, checkpoint_backend, target, rep
             pool,
             routes,
             cu_seqlens=cumulative_sequence_offsets([64]),
-            kernel_options=_options(checkpoint_backend),
+            kernel_options=_options("fused"),
             replay_state=replay_state,
             state_checkpoints=checkpoints,
             out=out,
