@@ -166,9 +166,9 @@ QS_STAGES = 2
 #          before the state update. Rewritten after the O GEMM reads it: KS(c+1) completion
 #          (CG2 waits it) or, at an item's first unseeded chunk, ODONE.
 #   SACC_L / SACC_R (4 stages)  left / right state update committed; CG0 / CG2 read the state.
-#   ODONE  the chunk's O GEMM completed (MMA commits every chunk; CG2 waits only for an item's
-#          last, before the next item may rewrite the Y operand without a KS wait. Absent
-#          upstream, where that rewrite can overtake the in-flight O GEMM).
+#   ODONE  the last O GEMM read Y. MMA commits and CG2 waits once per nonempty item, before
+#          the next item may rewrite Y without a KS wait. A commit per chunk would reuse the
+#          barrier without a successful wait on each phase.
 #   Y32    tf32 Y operand of the O GEMM (CG2, ``tf32_solve`` only), published after UIN so its
 #          store stays off the state update's path; MMA waits before the O GEMM. Rewritten when
 #          the io Y operand is.
@@ -596,6 +596,7 @@ class KdaPrepPrefill(WarpSpecialized):
         # Completed waits on the KS accumulator and the right-half state updates.
         n_ks = Int32(0)
         n_upd = Int32(0)
+        odone_phase = Int32(0)
         while work.valid:
             unit, _, _ = work.item
             total = params.work_count[0]
@@ -654,7 +655,8 @@ class KdaPrepPrefill(WarpSpecialized):
                     n_upd += 1
                     with self.trace_region("odone.wait"):  # the last O GEMM read the Y operand
                         # Paged calls store final state, so checkpoint reads also retain this fence.
-                        spin_wait(tstate + ODONE, (n_upd - 1) & 1, fence=self.store_final_state)
+                        spin_wait(tstate + ODONE, odone_phase, fence=self.store_final_state)
+                    odone_phase ^= 1
                     store_checkpoint(checkpoint, write_end * B_T, cols["state"], lane < 16, 0, self.d_k)
                 if cutlass.const_expr(self.store_final_state):
                     self.final_state(
@@ -1008,8 +1010,9 @@ class KdaPrepPrefill(WarpSpecialized):
                     umma_commit(oh.full_barrier, elect)
                     kh.release(signal=False)  # the role's elected lane commits
                     umma_commit(kh.empty_barrier, elect)
-                    umma_commit(tstate + ODONE, elect)
                     cum += 1
+                if n_local > 0:
+                    umma_commit(tstate + ODONE, elect)
                 sched, tile = next_tile(sched)
             work.advance()
         return rec, o_acc, sched, work
