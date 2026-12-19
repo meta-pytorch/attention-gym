@@ -160,7 +160,7 @@ from .ptx import (
     tmem_st,
 )
 from .ragged import make_ragged_tmas
-from .state_checkpoints import CheckpointTensors, checkpoint_row, store_checkpoint
+from .state_checkpoints import CheckpointTensors, item_checkpoint_row, store_checkpoint
 from .work_item import WorkItem, chunk_rows
 
 BOX_ELEMS = B_T * BOX  # one 64-row x 128-byte swizzled TMA box of 16-bit values
@@ -190,7 +190,10 @@ class PrefillParams:
     state_in: object  # (d_v, d_k, gate head, sequence or pool slot)
     state_out: object
     checkpoints: CheckpointTensors | None
-    seed_indices: object  # paged: per-sequence pool route
+    # Paged or with checkpoints: per-sequence pool route, which seeds a paged item and selects
+    # where checkpoints publish (a null route never publishes).
+    routes: cute.Tensor | None
+    cu_seqlens: cute.Tensor | None  # a chain's checkpoints: locate each piece's sequence
     has_initial_state: object  # paged: uint8 per sequence
     work_items: cute.Tensor  # (rows, 10) int32
     work_count: cute.Tensor  # (1,) int32
@@ -865,21 +868,14 @@ class GdnPrefill(WarpSpecialized):
         while tile < total:
             item = WorkItem(params.work_items, tile)
             head_o, v_offset = self.head(item.head)
-            checkpoint = checkpoint_row(
-                params.checkpoints,
-                params.seed_indices,
-                item.batch,
-                item.batch_end - item.batch_start,
-                head_o,
-                state_gmem_row + v_offset,
-            )
+            checkpoint = self.item_checkpoint(params, item, head_o, state_gmem_row + v_offset)
             seed_row = item.batch
             state_active = cutlass.Boolean(True)
             load_initial = cutlass.Boolean(True)
             clear_empty = cutlass.Boolean(False)
             if cutlass.const_expr(self.paged_state):
                 seed_row, state_active, load_initial, clear_empty = resolve_paged_state(
-                    item.batch, params.seed_indices, params.has_initial_state
+                    item.batch, params.routes, params.has_initial_state
                 )
             n_local = item.forward_chunks
             if n_local > 0:
@@ -967,6 +963,21 @@ class GdnPrefill(WarpSpecialized):
                     )
             tile, ticket = self.next_tile(ticket)
         return gate, v, state, qs, cg1, o, ticket
+
+    @cute.jit
+    def item_checkpoint(self, params: PrefillParams, item: WorkItem, head_o, row):
+        """Resolve the item's checkpoint request; only an unpaged call chains."""
+        return item_checkpoint_row(
+            params.checkpoints,
+            params.routes,
+            params.cu_seqlens,
+            not self.paged_state,
+            item.batch,
+            item.batch_start,
+            item.batch_end - item.batch_start,
+            head_o,
+            row,
+        )
 
     @cute.jit
     def publish_tmem(self, name: str):
@@ -1303,9 +1314,10 @@ class GdnPrefill(WarpSpecialized):
         beta,
         state_in,
         state_out,
-        seed_indices,
+        routes,
         has_initial_state,
         checkpoints,
+        cu_seqlens,
         work_items,
         work_count,
         scheduler,
@@ -1355,7 +1367,8 @@ class GdnPrefill(WarpSpecialized):
             state_in=state_in,
             state_out=state_out,
             checkpoints=checkpoints,
-            seed_indices=seed_indices,
+            routes=routes,
+            cu_seqlens=cu_seqlens,
             has_initial_state=has_initial_state,
             work_items=work_items,
             work_count=work_count,
@@ -1427,7 +1440,7 @@ class GdnPrefill(WarpSpecialized):
         o: cute.Tensor,  # (tokens, heads, d_v * tiles_per_head)
         state_in: cute.Tensor | None,  # (sequences, heads, d_v * tiles_per_head, d_k)
         state_out: cute.Tensor | None,
-        seed_indices: cute.Tensor | None,
+        routes: cute.Tensor | None,  # per-sequence pool routes: paged seeds and checkpoint publication
         has_initial_state: cute.Tensor | None,
         tinv: cute.Tensor | None,  # gmem: (tinv rows, heads, 64, 64)
         work_items: cute.Tensor,
@@ -1438,9 +1451,13 @@ class GdnPrefill(WarpSpecialized):
         max_ctas: Int32,
         stream: cuda.CUstream,
         checkpoints: CheckpointTensors | None = None,
+        cu_seqlens: cute.Tensor | None = None,
     ):
         """Launch on ``max_ctas`` CTAs after the item-table prologue; callable from another
-        ``@cute.jit`` host, such as a fused launch bundle."""
+        ``@cute.jit`` host, such as a fused launch bundle. A chain's checkpoints read each
+        sequence's route from ``routes`` and locate its pieces through ``cu_seqlens``."""
+        chain_checkpoints = checkpoints is not None and not self.paged_state
+        assert not chain_checkpoints or cu_seqlens is not None, "chain checkpoints require cu_seqlens"
         io = self.io_dtype
         heads_out = Int32(gate.shape[1]) * self.tiles_per_head
         box_layout = swizzled_box(io, B_T, 64)
@@ -1480,9 +1497,10 @@ class GdnPrefill(WarpSpecialized):
             beta,
             state_view(state_in),
             state_view(state_out),
-            seed_indices,
+            routes if cutlass.const_expr(self.paged_state or checkpoints is not None) else None,
             has_initial_state,
             checkpoints,
+            cu_seqlens if cutlass.const_expr(chain_checkpoints) else None,
             work_items,
             work_count,
             scheduler,

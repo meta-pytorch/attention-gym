@@ -3,8 +3,9 @@
 from typing import NamedTuple
 
 import cutlass
-from cutlass import cute
+from cutlass import Int32, cute
 
+from attn_gym._backends.cute.device import upper_bound
 from attn_gym.linear._delta_rule.constants import DEFAULT_CHUNK_SIZE
 
 from .bundles.tvm_ffi import make_counter_signature, make_dynamic_signature_tensor
@@ -41,6 +42,28 @@ def checkpoint_row(checkpoints: CheckpointTensors | None, routes, batch, length,
             checkpoints.state_pool[cutlass.max(slot, 0), head, row, None],
         )
     return result
+
+
+@cute.jit
+def item_checkpoint_row(
+    checkpoints: CheckpointTensors | None,
+    routes,
+    cu_seqlens,
+    chained: cutlass.Constexpr[bool],
+    batch,
+    start,
+    length,
+    head,
+    row,
+):
+    """``checkpoint_row`` of a prefill item covering tokens ``[start, start + length)``. A chain
+    item's ``batch`` is a piece slot: find its sequence among the starts of ``cu_seqlens`` (not
+    the end sentinel) and test the piece's interval of it."""
+    offset = 0
+    if cutlass.const_expr(checkpoints is not None and chained):
+        batch = upper_bound(cu_seqlens, start, Int32(1), Int32(cu_seqlens.shape[0]) - 1) - 1
+        offset = start - Int32(cu_seqlens[batch])
+    return checkpoint_row(checkpoints, routes, batch, length, head, row, offset)
 
 
 @cute.jit

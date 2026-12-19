@@ -930,3 +930,11 @@ def test_chain_checkpoint_ptx_is_fenced(requires_blackwell, tmp_path, checkpoint
 
     args = (BF16, FP32, FP32, I32, FP32, FP32, FP32, 128, 128, 16, 152, False, OperandDtypes("tf32", "bf16"))
     _check(tmp_path, _compile_chain_forward, *args, checkpoint_dtype=checkpoint_dtype)
+
+
+@pytest.mark.parametrize("checkpoint_dtype", [None, FP32, BF16])
+def test_gdn_chain_checkpoint_ptx_is_fenced(requires_blackwell, tmp_path, checkpoint_dtype):
+    from attn_gym.linear._delta_rule.warpdrive.bundles.gdn_chain_forward import _compile_chain_forward
+
+    args = (BF16, FP32, FP32, FP32, FP32, FP32, 152, 128, 128, 16, False)
+    _check(tmp_path, _compile_chain_forward, *args, checkpoint_dtype=checkpoint_dtype)

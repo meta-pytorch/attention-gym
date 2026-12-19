@@ -221,13 +221,15 @@ def test_checkpoint_graph_replay_reads_changed_positions_slots_and_routes(
 
 
 @torch.no_grad()
-def test_compiled_chain_checkpoint_replay(requires_blackwell, monkeypatch) -> None:
+def test_compiled_chain_checkpoint_replay(rule: Rule, requires_blackwell, monkeypatch) -> None:
     pytest.importorskip("cutlass.cute")
-    from attn_gym.linear._delta_rule.warpdrive.drivers import kda
+    from attn_gym.linear._delta_rule.warpdrive.drivers import gdn, kda
+    from attn_gym.linear._delta_rule.warpdrive.drivers.plan import PieceTable
 
+    driver = gdn if rule == "gdn" else kda
     sms = torch.cuda.get_device_properties().multi_processor_count
-    monkeypatch.setattr(kda.ForwardPlan, "build", lambda *_: kda.ForwardPlan(kda.PieceTable(8), 1, sms))
-    _check_checkpoint_replay("kda", {"backend": "warpdrive"}, "compiled_cuda_graph")
+    monkeypatch.setattr(driver.ForwardPlan, "build", lambda *_: driver.ForwardPlan(PieceTable(8), 1, sms))
+    _check_checkpoint_replay(rule, {"backend": "warpdrive"}, "compiled_cuda_graph")
 
 
 def _check_checkpoint_replay(rule, opts, execution):
