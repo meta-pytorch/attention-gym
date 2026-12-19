@@ -12,6 +12,7 @@ import importlib
 import torch
 from torch import Tensor
 
+from .._warpdrive_routing import bi_unsupported_reason
 from .impl import routing
 
 # Top-level packages whose absence means CuTeDSL is not installed (or not importable).
@@ -33,6 +34,20 @@ def _warpdrive_module(*, required: bool):
     """Import the CuTeDSL kernel module once routing chose it; None without CuTeDSL unless required."""
     try:
         return importlib.import_module(".impl.warpdrive", __package__)
+    except ImportError as error:
+        if (error.name or "").partition(".")[0] not in _CUTEDSL_PACKAGES:
+            raise
+        if required:
+            raise ValueError(
+                "backend='cute' paged_sparse_decode needs CuTeDSL (nvidia-cutlass-dsl); use backend='triton'."
+            ) from error
+        return None
+
+
+def _warpdrive_bi_module(*, required: bool):
+    """Import the native warpdrive batch-invariant module lazily."""
+    try:
+        return importlib.import_module(".._warpdrive_batch_invariant", __package__)
     except ImportError as error:
         if (error.name or "").partition(".")[0] not in _CUTEDSL_PACKAGES:
             raise
@@ -70,32 +85,41 @@ def _decode_cuda(
     # An unused separate cache must not force wide addressing or a new specialization.
     window_kv = kv if shared_window or window_size == 0 else (window_key, window_value, window_table)
     args = (query, kv, indices, cu_q, used, topk_length, window_kv, sink, index_block_size, window_size, scale)
-    if batch_invariant and backend == "cute":
-        raise ValueError("batch_invariant paged_sparse_decode requires backend='triton'.")
-    if not batch_invariant and backend != "triton":
-        reason = routing.warpdrive_unsupported_reason(
-            query, kv, indices, None if shared_window else window_kv, index_block_size
-        )
-        if reason is not None and backend == "cute":
-            raise ValueError(f"backend='cute' paged_sparse_decode {reason}; use backend='triton'.")
-        if backend == "cute" or (
-            reason is None
-            and routing.auto_selects_warpdrive(query, kv, indices, index_block_size, window_size, shared_window)
-        ):
-            warpdrive = _warpdrive_module(required=backend == "cute")
-            if warpdrive is not None:
-                return warpdrive.paged_sparse_decode_warpdrive(
-                    *args, shared_window=shared_window, return_lse=return_lse
-                )
-    reason = routing.triton_unsupported_reason(query, value, key.shape[2], register_tile=not batch_invariant)
-    if reason is not None:
-        raise ValueError(f"The fused paged_sparse_decode {reason}; use impl='reference'.")
-    if batch_invariant:
-        from .._batch_invariant import paged_forward
-    else:
-        from .impl.triton import paged_sparse_decode as paged_forward
-
     with torch.cuda.device(query.get_device()):
+        if batch_invariant:
+            triton_reason = routing.triton_unsupported_reason(query, value, key.shape[2], register_tile=False)
+            if backend == "cute" or (backend is None and triton_reason is not None):
+                reason = bi_unsupported_reason(query, query.shape[-1], value.shape[-1], 0, key.shape[2])
+                if reason is None:
+                    wd_bi = _warpdrive_bi_module(required=backend == "cute")
+                    if wd_bi is not None:
+                        return wd_bi.paged_forward(*args, shared_window=shared_window, return_lse=return_lse)
+                elif backend == "cute":
+                    fallback = "backend='triton'" if triton_reason is None else "impl='reference'"
+                    raise ValueError(f"backend='cute' batch_invariant paged_sparse_decode {reason}; use {fallback}.")
+        if not batch_invariant and backend != "triton":
+            reason = routing.warpdrive_unsupported_reason(
+                query, kv, indices, None if shared_window else window_kv, index_block_size
+            )
+            if reason is not None and backend == "cute":
+                raise ValueError(f"backend='cute' paged_sparse_decode {reason}; use backend='triton'.")
+            if backend == "cute" or (
+                reason is None
+                and routing.auto_selects_warpdrive(query, kv, indices, index_block_size, window_size, shared_window)
+            ):
+                warpdrive = _warpdrive_module(required=backend == "cute")
+                if warpdrive is not None:
+                    return warpdrive.paged_sparse_decode_warpdrive(
+                        *args, shared_window=shared_window, return_lse=return_lse
+                    )
+        reason = routing.triton_unsupported_reason(query, value, key.shape[2], register_tile=not batch_invariant)
+        if reason is not None:
+            raise ValueError(f"The fused paged_sparse_decode {reason}; use impl='reference'.")
+        if batch_invariant:
+            from .._batch_invariant import paged_forward
+        else:
+            from .impl.triton import paged_sparse_decode as paged_forward
+
         return paged_forward(*args, shared_window=shared_window, return_lse=return_lse)
 
 

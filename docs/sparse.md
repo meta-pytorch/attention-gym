@@ -19,16 +19,21 @@ query pair per SM on GPUs with 128 to 512 SMs, so scoring and selection each lau
 a 148-SM GPU when `0 < topk < 32,768`.
 
 `gather_attn` and `paged_sparse_decode` also accept `batch_invariant`. They preserve output and
-LSE bits for identical Q/K/V, scale, sink, and ordered keys, including across the two APIs.
-Each CTA owns up to 16 query heads; tiles depend on the device, dtype and feature widths, not
-batch shape. Selection padding is compacted, preserving order and duplicates, followed by the
-local window. Qwen's caller expands four-token block IDs and appends the incomplete tail on the
-gather side.
+LSE bits for identical Q/K/V, scale, sink, and ordered keys, including across the two APIs
+under the same backend (`backend="triton"`, the default, or native warpdrive `backend="cute"`
+on SM100-family GPUs for BF16 64-aligned head dims, including `head_dim=576/head_dim_v=512`
+where `paged_sparse_decode` automatically selects warpdrive). Under `backend="cute"`, both APIs
+share one unsplit `WarpdriveBatchInvariantAttnKernel` (`attn_gym/sparse/_warpdrive_batch_invariant.py`)
+that processes compacted selected keys followed by the local window in fixed 128-key blocks with
+`tcgen05` `Q@K^T` / `P@V` and natural-logit softmax centering. Under `backend="triton"`, each CTA
+owns up to 16 query heads; tiles depend on the device, dtype and feature widths, not batch shape.
+Selection padding is compacted, preserving order and duplicates, followed by the local window.
+Qwen's caller expands four-token block IDs and appends the incomplete tail on the gather side.
 
 Batch-invariant paged decode allocates scratch for `tokens × topk × index_block_size`
 expanded entry IDs, even when `topk_length` is small or the selection is all padding.
 For a nonempty launch, `topk × index_block_size` must fit in the per-query signed int32 count.
-Each ID costs 4 bytes (8 if a sparse page-table row can address at least `2**31` entries),
+Each ID costs 4 bytes (or 8 bytes on Triton when a sparse page-table row can address at least `2**31` entries; `backend="cute"` requires block-table capacities below `2**31`),
 plus 28 bytes per query row for its count and window metadata. For example, 131,072 rows,
 512 selected blocks per row and four entries per block need 1 GiB for int32 IDs alone.
 
@@ -44,14 +49,16 @@ output = paged_sparse_decode(
 )
 ```
 
-Gather uses Triton and rejects an explicit CuTe request in this mode. It supports FP16/BF16/FP32,
-head dimensions up to 512, and nonempty key-only RoPE up to 128 on the existing BF16 shared-KV
-schedule. Separate values or `1 < kv_heads < heads` still require SM100-family hardware, BF16,
-head dimensions divisible by 16 and at most 256, unit inner KV strides, and a window of at most
-2048. **Fused `gather_attn` backward raises in this mode.** Repacking can change the order
-of gradient accumulation even with deterministic algorithms enabled. Forward still accepts
-inputs with `requires_grad=True`. To train, omit `batch_invariant` or set it to `False` on
-the forward call. Paged attention and indexer selection remain nondifferentiable.
+Gather defaults to Triton in this mode and also accepts explicit `backend="cute"` on
+SM100-family GPUs for BF16 64-aligned head dimensions (shared-KV MLA and general grouped/separate
+K/V). Triton supports FP16/BF16/FP32, head dimensions up to 512, and nonempty key-only RoPE up to
+128 on the existing BF16 shared-KV schedule. Separate values or `1 < kv_heads < heads` on Triton
+still require SM100-family hardware, BF16, head dimensions divisible by 16 and at most 256, unit
+inner KV strides, and a window of at most 2048. **Fused `gather_attn` backward raises in this
+mode.** Repacking can change the order of gradient accumulation even with deterministic algorithms
+enabled. Forward still accepts inputs with `requires_grad=True`. To train, omit `batch_invariant`
+or set it to `False` on the forward call. Paged attention and indexer selection remain
+nondifferentiable.
 
 The FP16 invariant path keeps small attention weights through the value product instead of
 rounding the weights to FP16 first.
@@ -554,11 +561,14 @@ keeps its original order.
   (`attn_gym/sparse/paged_decode/impl/warpdrive.py`) needs an SM100-family GPU, BF16, head
   dimensions that are multiples of 64 with `head_dim <= 576` and
   `head_dim_v <= min(head_dim, 512)` (so DeepSeek V3.2's 576/512 latent runs fused), and 16-byte
-  aligned query and cache rows; it does not support `batch_invariant`. Each CTA gathers 128
-  entries per step with `cp.async` into swizzled SMEM and runs QK and PV on `tcgen05` with the
-  query heads in the MMA's N dimension; small grids split each row's blocks and merge the FP32
-  partials in ascending split order. Batch, query length, page size, index block size and topk
-  are runtime values. It does not reuse K/V across prefill queries.
+  aligned query and cache rows. With `batch_invariant=True`, `backend="cute"` (and automatic
+  selection for shapes Triton cannot run, such as `head_dim=576/head_dim_v=512`) runs the shared
+  unsplit `WarpdriveBatchInvariantAttnKernel` (`attn_gym/sparse/_warpdrive_batch_invariant.py`).
+  Without `batch_invariant`, each CTA gathers 128 entries per step with `cp.async` into swizzled
+  SMEM and runs QK and PV on `tcgen05` with the query heads in the MMA's N dimension; small grids
+  split each row's blocks and merge the FP32 partials in ascending split order. Batch, query
+  length, page size, index block size and topk are runtime values. It does not reuse K/V across
+  prefill queries.
 - The Triton backend runs a producer and, when splitting, a merge kernel on CUDA.
   The producer launches over packed query rows and looks up each row’s request in
   `cu_seqlens_q` on the GPU. The same CUDA Graph can replay different mixtures of prefill and
