@@ -15,7 +15,6 @@ upstream ``CUTE_DSL_NO_CACHE`` switch is still respected.
 from __future__ import annotations
 
 import ctypes
-import enum
 import errno
 import functools
 import logging
@@ -298,7 +297,7 @@ def _publish_compiled(compiled: Any, destination: Path) -> None:
         temporary_path.unlink(missing_ok=True)
 
 
-_PLAIN_TYPES = frozenset({int, bool, str, bytes, type(None), torch.dtype, torch.device})
+_SCALAR_TYPES = frozenset({int, bool, str, bytes, type(None), torch.dtype, torch.device})
 
 
 @functools.cache
@@ -308,28 +307,35 @@ def _target_key(target: CompileTarget) -> bytes:
 
 
 def fast_key(item: Any) -> tuple[Any, ...] | None:
-    """Key a plain static value without pickling, or return None to use the pickled key.
+    """Key a launch argument without canonicalizing it, or return None to use the canonical key.
+    Equal results imply equal canonical keys.
 
-    Each value is tagged with its type, so values equal across types (``True == 1``) stay
-    apart, as in the pickled key. Floats key on ``float.hex`` so ``0.0`` and ``-0.0`` differ;
-    every NaN payload hexes to ``'nan'``, so NaN takes the pickled key.
+    Admits scalars of an exact type, non-NaN floats (by ``float.hex``, so ``0.0`` and ``-0.0``
+    differ), exact tuples, classes (by identity), and objects whose ``__cute_runtime_key__()``
+    returns data admitted here (``docs/warpdrive/cache.md``). Each value is tagged with its type,
+    so ``True`` and ``1`` stay apart.
     """
     item_type = type(item)
-    # One set lookup, not a chain of isinstance patterns: this runs per value per launch.
-    match item:
-        case _ if item_type in _PLAIN_TYPES or isinstance(item, (type, enum.Enum)):
-            return (item_type, item)
-        case float() if not math.isnan(item):
-            return (item_type, item.hex())
-        case tuple() if item_type is tuple:  # NamedTuples keep their type via the pickled key.
-            parts = tuple(map(fast_key, item))
-            return None if None in parts else (tuple, *parts)
-        case _ if hasattr(item_type, "__cute_runtime_key__"):
-            # An object with a cheap in-process key (a warpdrive kernel) keys on it instead of
-            # its full compile key; the class tags it, as the module and name do on disk.
-            return (item_type, item.__cute_runtime_key__())
-        case _:
-            return None
+    metaclass = type(item_type)
+    # Exact-type checks lead: this runs per value per launch.
+    if metaclass is type and item_type in _SCALAR_TYPES:
+        return (item_type, item)
+    if item_type is float:
+        return None if math.isnan(item) else (float, item.hex())
+    if item_type is tuple:
+        parts = tuple(map(fast_key, item))
+        return None if None in parts else (tuple, *parts)
+    if isinstance(item, type):  # a class compares as its metaclass defines
+        plain = item_type.__eq__ is type.__eq__ and item_type.__hash__ is type.__hash__
+        return (type, item) if plain else None
+    if not hasattr(item_type, "__cute_runtime_key__"):
+        return None
+    # The key's type tag compares as its metaclass defines.
+    if metaclass.__eq__ is not type.__eq__ or metaclass.__hash__ is not type.__hash__:
+        return None
+    key = item.__cute_runtime_key__()
+    key = None if key is None else fast_key(key)
+    return None if key is None else (item_type, key)
 
 
 def _artifact_exists(path: Path) -> bool:

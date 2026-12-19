@@ -82,8 +82,31 @@ Compile functions take only the kernel: every compile-time choice, operand dtype
 a constructor argument. Keep the objects a kernel's settings hold (cluster, schedules, maps,
 readiness) immutable, as warpdrive's own frozen dataclasses are.
 
+In memory, `get_or_build` and `jit_cache` key a call without canonicalizing it when every
+argument is a scalar of an exact type, a non-NaN float, an exact tuple of such values, a class
+(by identity, so CUTLASS numeric classes such as `Float32` qualify), or an object implementing
+`__cute_runtime_key__()`. Anything else, such as a list, a dataclass, a named tuple, an enum or a
+subclass of a scalar type, makes the call canonicalize its arguments on every launch.
+`__cute_runtime_key__()` returns plain data from that set covering every static choice; the cache
+adds the object's type, and `None` asks for the canonical key. Warpdrive kernels, the built-in
+short-convolution activations, `CuteDType`, `ShortConvConfig`, KDA's `OperandDtypes` and
+`SplitStatic` implement it. These keys never change the disk key.
+
 Any `jit_cache` argument can opt in: a first argument with a `__cute_memo__` dict attribute,
 which the object replaces whenever anything its key reads changes.
+
+### Checklist: fast warm launches
+
+For a kernel on a hot launch path (every step or every layer):
+
+- Pass constructor and `jit_cache` arguments from that set: scalars, tuples, CUTLASS numeric
+  classes, or `CuteDType` (`cute_dtype()` in `attn_gym/_backends/cute/utils.py`) for an operand
+  dtype.
+- Give a config type of your own a `__cute_runtime_key__()` that returns every static field, and
+  pin it with `assert_runtime_keys_consistent`.
+- Add a warm-launch test: launch once, then launch again under
+  `forbid_canonical_keys(monkeypatch)`, which fails if the second launch canonicalizes. Both
+  helpers live in `attn_gym/testing/compile_cache.py`.
 
 ### Launch on a different stream
 

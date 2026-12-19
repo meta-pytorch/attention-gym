@@ -11,6 +11,7 @@ import pytest
 import torch
 
 from attn_gym._backends.arch import cuda_runs_sm100_kernels
+from attn_gym.testing.compile_cache import assert_runtime_keys_consistent, forbid_canonical_keys
 from attn_gym.testing.kda import assert_matches_low_precision_reference
 
 pytestmark = pytest.mark.skipif(
@@ -176,6 +177,19 @@ def test_kda_prep_ignores_the_next_sequence_past_a_ragged_tail():
     rows = 37 // B_T + 1  # the first sequence's record rows
     for name in ("k_decay", "q_decay", "t", "a", "diag"):
         assert torch.equal(poisoned[name][:rows], clean[name][:rows]), name
+
+
+def test_operand_dtypes_take_typed_keys():
+    from attn_gym.linear._delta_rule.warpdrive import kda_common
+
+    assert_runtime_keys_consistent([*kda_common.INTRA_CHUNK_DTYPES.values(), kda_common.FP16_OPERAND_DTYPES])
+
+
+def test_warm_kda_prep_skips_canonical_keys(monkeypatch):
+    inputs = _inputs((64,), 2, 2, 2, 128, torch.bfloat16, torch.float32, torch.float32)
+    _run(*inputs)
+    forbid_canonical_keys(monkeypatch)
+    _run(*inputs)
 
 
 def test_kda_prep_reuses_one_compile_across_runtime_shapes():

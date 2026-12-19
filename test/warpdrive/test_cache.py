@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import dataclasses
+import enum
 import gc
 import importlib.util
+import math
 import multiprocessing
 import os
 import shutil
@@ -13,12 +16,15 @@ import time
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import NamedTuple
 
 import pytest
+import torch
 
 from attn_gym.testing.compile_cache import (
     CompileConfig,
     FakeCompiled,
+    assert_runtime_keys_consistent,
     compile_test_variant,
     load_fake_compiled,
     record_worker_compiles,
@@ -97,8 +103,6 @@ def wait_for_processes(processes, timeout: float = 15.0) -> None:
 
 
 def test_compile_tvm_ffi_enforces_the_compile_contract():
-    import torch
-
     with pytest.raises(TypeError, match=r"get_name\(\) or name="):
         compile_tvm_ffi(object())
     with pytest.raises(ValueError, match="lowercase"):
@@ -242,6 +246,66 @@ def test_runtime_cache_preserves_scalar_representation(isolated_cache, first, se
     for value in (first, second, first, second):
         assert compile_kernel(value)() == describe(value)
     assert compile_kernel.cache_info() == cute_cache.CacheInfo(hits=2, misses=2, currsize=2)
+
+
+class FloatLike(float):
+    pass
+
+
+@dataclasses.dataclass(frozen=True)
+class Frozen:
+    value: object
+
+
+class Pair(NamedTuple):
+    value: object
+
+
+class Color(enum.Enum):
+    RED = 1
+
+
+class LooseMeta(type):
+    """Makes every class it creates equal, so only identity tells them apart."""
+
+    def __eq__(cls, other):
+        return isinstance(other, LooseMeta)
+
+    def __hash__(cls):
+        return 0
+
+
+@dataclasses.dataclass(frozen=True)
+class Hooked:
+    """Supplies its field as its in-memory key, so the key's types must stay tagged."""
+
+    value: object
+
+    def __cute_runtime_key__(self) -> object:
+        return self.value
+
+
+class LooseHooked(Hooked, metaclass=LooseMeta):
+    pass
+
+
+def test_fast_key_admits_scalars_tuples_classes_and_runtime_key_hooks():
+    assert_runtime_keys_consistent(
+        [
+            *(0, 1, True, 0.0, -0.0, "a", None, b"a", torch.float32, torch.device("cpu")),
+            *((), (1, (True, "a")), int, bool, Pair),
+            *(Hooked(1), Hooked(True), Hooked(-0.0), Hooked((1, torch.float32))),
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    "value",
+    [math.nan, FloatLike(1.0), [1], {1: "a"}, (1, [1]), Frozen(1), Pair(1), Color.RED, LooseMeta("Loose", (), {})]
+    + [Hooked(None), Hooked([1]), LooseHooked(1)],
+)
+def test_fast_key_falls_back_outside_its_closed_set(value):
+    assert cute_cache.fast_key(value) is None
 
 
 def test_uncached_calls_bypass_both_caches(isolated_cache):
@@ -558,7 +622,6 @@ def test_persistent_cache_can_be_disabled_with_an_option(isolated_cache):
 
 def test_bad_fork_check_precedes_cached_target_lookup(monkeypatch):
     """Reject a child that inherited a target cached by its parent."""
-    import torch
 
     class Properties:
         major = 10

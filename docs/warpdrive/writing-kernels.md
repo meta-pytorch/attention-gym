@@ -173,7 +173,7 @@ The complete example separates setup into four parts:
 |---|---|
 | **Entry point** | Build atoms/descriptors and bind runtime work. Name the inner kernel with `set_name_prefix(...)`; launch with `self.launch_config(bound)`. Persistent schedules pass `launch_args()` through the entry point ([Bind and launch](scheduling.md#bind-and-launch)). |
 | **Kernel prologue** | Call `begin_roles(work=bound, layouts=...)` in converged code. Get buffers, build partitions and frozen params, then call `run_roles(params)`. Annotate every TMEM-using role with `tmem: Tmem` for teardown. |
-| **Compile helper** | Use a [`jit_cache`](cache.md) function and follow the [compile-key contract](roles.md#compile-keys). Use fake compact tensors for a compact ABI. Key every static code choice; runtime dimensions may stay dynamic within their constraints. |
+| **Compile helper** | Use a [`jit_cache`](cache.md) function and follow the [compile-key contract](roles.md#compile-keys). Use fake compact tensors for a compact ABI. Key every static code choice; runtime dimensions may stay dynamic within their constraints. On a hot launch path, follow the [fast warm launch checklist](cache.md#checklist-fast-warm-launches). |
 | **Python wrapper** | Validate dtype, device, rank, related shapes, compactness, alignment and output overlap before relying on that ABI. Define empty-output and empty-reduction behavior. |
 
 Handle zero K explicitly: it must not publish an uninitialized sum. The wrapper checks the

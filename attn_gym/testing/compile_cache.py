@@ -8,11 +8,14 @@ from __future__ import annotations
 import os
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from attn_gym.warpdrive.cache import jit as cute_cache
+from attn_gym.warpdrive.cache._key import canonical_key
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     import pytest
 
 _DRIVER_LOG_ENV = "ATTN_GYM_TEST_CUTE_DRIVER_LOG"
@@ -38,6 +41,42 @@ class FakeCompiled:
 
     def export_to_c(self, object_file_path: str, function_name: str) -> None:
         Path(object_file_path).write_text(f"{function_name}:{self.value}")
+
+
+def forbid_canonical_keys(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail any later ``get_or_build`` or ``jit_cache`` lookup that canonicalizes its arguments,
+    which a warm launch of typed-key arguments never does."""
+    from attn_gym.warpdrive import kernel  # imports CuTeDSL, which CPU-only tests lack
+
+    def canonicalized(*args, **kwargs):
+        raise AssertionError("a warm launch canonicalized its arguments")
+
+    monkeypatch.setattr(kernel, "canonical_key", canonicalized)
+    monkeypatch.setattr(cute_cache, "_make_runtime_key", canonicalized)
+
+
+def typed_canonical_key(value: Any) -> Any:
+    """The canonical key with every leaf's type spelled out, so 1 and True or 0.0 and -0.0
+    differ, as they do in the pickled keys."""
+
+    def typed(part):
+        if type(part) is tuple:
+            return tuple(map(typed, part))
+        return (type(part).__module__, type(part).__qualname__, repr(part))
+
+    return typed(canonical_key(value))
+
+
+def assert_runtime_keys_consistent(values: Iterable[Any]) -> None:
+    """Every value takes a typed in-memory key (``fast_key``), and values sharing one have equal
+    canonical keys: a type implementing ``__cute_runtime_key__`` covers every static choice."""
+    canonical_by_key: dict[Any, set] = {}
+    for value in values:
+        key = cute_cache.fast_key(value)
+        assert key is not None, f"{value!r} has no typed key"
+        canonical_by_key.setdefault(key, set()).add(typed_canonical_key(value))
+    merged = [canonical for canonical in canonical_by_key.values() if len(canonical) > 1]
+    assert not merged, merged
 
 
 def load_fake_compiled(path: Path) -> FakeCompiled:

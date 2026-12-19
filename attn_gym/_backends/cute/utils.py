@@ -28,6 +28,9 @@ class CuteDType(NamedTuple):
     cute_type: type
     name: str
 
+    def __cute_runtime_key__(self) -> tuple[str, str, str]:
+        return (self.cute_type.__module__, self.cute_type.__qualname__, self.name)
+
 
 @cache
 def cute_dtype(dtype: str | torch.dtype | type) -> CuteDType:

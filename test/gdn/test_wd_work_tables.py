@@ -10,11 +10,14 @@ CuTeDSL floor.
 from __future__ import annotations
 
 import math
+from unittest.mock import Mock
 
 import pytest
 import torch
 
 from attn_gym._backends.arch import cuda_runs_sm100_kernels
+from attn_gym.testing.compile_cache import assert_runtime_keys_consistent
+from attn_gym.warpdrive.cache import jit
 
 pytestmark = pytest.mark.skipif(
     not cuda_runs_sm100_kernels(),
@@ -420,11 +423,17 @@ def test_checked_split_table_agrees(channels, b_t):
     assert items[:n].tolist() == staged_reference(checked[0], n)
 
 
-def test_split_table_reuses_one_compile_across_runtime_shapes():
+def test_split_static_takes_typed_keys():
+    static = wt().SplitStatic(b_t=64, scan_rows=1, gate_channels=2, overhead_chunks=3, warmup_cap=4, num_sms=148)
+    assert_runtime_keys_consistent([static, static._replace(scan_rows=True), static._replace(num_sms=152)])
+
+
+def test_split_table_reuses_one_compile_across_runtime_shapes(monkeypatch):
     """Tokens, sequences and heads are runtime values of one specialization per scan-row
     bucket."""
     w = wt()
     w.compile_split_table.cache_clear()
+    monkeypatch.setattr(jit, "_make_runtime_key", Mock(side_effect=AssertionError("canonicalized a launch key")))
     cases = [([20000, 50], 2), ([3000, 3000, 7000], 3), ([12345], 2), ([900] * 9, 5)]
     buckets = set()
     for lens, heads in cases:
