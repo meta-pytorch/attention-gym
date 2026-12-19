@@ -2,6 +2,23 @@
 
 **Definition first: [what "formally verified" means for a Warpdrive kernel](Verified.md)** ([Lean](Warpdrive/Verified.lean)). It fixes the clauses, the trusted base and the evidence grades, and records the status at this commit: no kernel is formally verified yet.
 
+## Contracts
+
+Each contract is one closed Lean proposition in a spec file you can review on its own. It is
+proved separately, reviewed under [SpecReview.md](SpecReview.md) with mutation controls, and
+checked against the real Python code. Grades are those of [Verified.md](Verified.md).
+
+| Contract | Claim | Grade | Binding to real code |
+| --- | --- | --- | --- |
+| [Ring](RingContract.md) | An mbarrier `Ring` is a bounded FIFO of capacity `d`. Items are read in order, never twice, and never from a stage the producer holds. Every wait targets the right phase. `wait="reuse"` needs no undocumented PTX case. | M | CPU fidelity test against `PipelineState` and `_take`. A Lean decoder proves the compiled cursor arithmetic (reuse and GEMM) and the reuse loop's barrier sites ([RingTranslation.md](RingTranslation.md)). |
+
+**Bugs found by this work:**
+- the preview fence dropped across loop backedges ([HandleUse.md](HandleUse.md));
+- the CLC coordinate query was unguarded ([CancelWork.md](CancelWork.md));
+- the atomic workspace was shared across captured graphs ([DynamicWork.md](DynamicWork.md)).
+
+## Background
+
 **Start here: [Warpdrive GEMM Walkthrough](gemm_walkthrough.html) ([run the notebook](gemm_walkthrough.ipynb)).** Follow one real output tile from the TMA load through MMA to the predicated store, and test what it means for both input copies to have completed. The [companion proof walkthrough](verified.html) ([notebook](verified.ipynb)) compares a valid reader, a late load and a copy of the wrong tile. [Bring your own claim](Extend.md) shows how to specialize a theorem without changing the runtime. The [kernel contract map](KernelContracts.md) covers work assignment, token freshness, publication, safe reuse and progress.
 
 [Default and optional proofs](Extend.md): for the supported `Tma → Threads` profile the offline checker supplies the managed handoff with no user-written Lean. Authors may import `Capture.handoff` and prove properties of their own stores in a [separate file](clients/OwnOutput.lean).
