@@ -66,7 +66,8 @@ def _validate_state_pool(x: torch.Tensor, state: torch.Tensor) -> None:
     """
     if state.dtype != x.dtype or state.device != x.device:
         raise ValueError("state must match x dtype and be on x.device")
-    if layout_overlaps(state.shape, state.stride()):
+    # A contiguous pool, the common case, cannot overlap; skip the stride walk.
+    if not state.is_contiguous() and layout_overlaps(state.shape, state.stride()):
         raise ValueError("state slots must not overlap")
 
 
@@ -190,6 +191,21 @@ def resolve_kernel_options(
     return options
 
 
+def validate_cute_forward(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    cu_seqlens: torch.Tensor | None,
+    initial_state: torch.Tensor | None,
+    schedule: list[int],
+) -> ShortConvConfig:
+    """Check the CuTeDSL training forward operator's operands and return its schedule."""
+    validate_inputs(x, weight, cu_seqlens, initial_state)
+    validate_contiguous(weight=weight, initial_state=initial_state)
+    config = ShortConvConfig(*schedule)
+    validate_config(config, x.shape[2], "forward_config")
+    return config
+
+
 def validate_triton_activation(activation: str | None) -> None:
     """Reject activations the Triton kernels do not implement.
 
@@ -217,6 +233,7 @@ __all__ = [
     "validate_compact_slots",
     "validate_config",
     "validate_contiguous",
+    "validate_cute_forward",
     "validate_decode_inputs",
     "validate_inputs",
     "validate_paged_inputs",

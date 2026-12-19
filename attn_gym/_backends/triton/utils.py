@@ -9,6 +9,7 @@ from torch._subclasses.fake_tensor import is_fake
 from triton.language.extra import libdevice
 from triton.tools.tensor_descriptor import TensorDescriptor
 
+from attn_gym._backends.arch import get_device_properties
 from attn_gym._backends.layout import storage_cosize
 
 # Kernels fold natural-log inputs into the faster exp2 with ``exp(x) == exp2(x * LOG2_E)``.
@@ -232,7 +233,7 @@ def grid_limit_violation(grid: tuple[int, ...], device: torch.device, num_warps:
     if (programs := math.prod(grid)) > _MAX_PROGRAMS:
         return f"{programs} thread blocks in total, more than the limit of {_MAX_PROGRAMS}"
     if torch.version.hip is not None:
-        threads = grid[0] * torch.cuda.get_device_properties(device).warp_size * num_warps
+        threads = grid[0] * get_device_properties(device).warp_size * num_warps
         if threads > _MAX_HIP_THREADS_X:
             return f"{threads} threads on grid axis 0, more than HIP's limit of {_MAX_HIP_THREADS_X}"
     return None
@@ -255,22 +256,20 @@ def launch_addressed(launcher, *args, int64_offsets: bool = False, **kwargs) -> 
 
 def can_use_tensor_descriptor(tensor: torch.Tensor, *, require_address: bool = False) -> bool:
     """Check descriptor layout, optionally requiring a verifiably aligned runtime address."""
-    if not tensor.is_cuda or not 1 <= tensor.ndim <= 5:
+    shape = tensor.shape
+    if not tensor.is_cuda or not 1 <= len(shape) <= 5:
         return False
 
+    strides = tensor.stride()
     element_size = tensor.element_size()
-    if (
-        tensor.shape[-1] > 256
-        or tensor.stride(-1) != 1
-        or any(size == 0 for size in tensor.shape)
-        or any(stride * element_size % 16 for stride in tensor.stride()[:-1])
-    ):
+    if shape[-1] > 256 or strides[-1] != 1 or 0 in shape or any(stride * element_size % 16 for stride in strides[:-1]):
         return False
 
     # Dynamo preflights descriptor metadata; the address is only known at launch.
     if torch.compiler.is_compiling():
         return not require_address
-    if is_fake(tensor):
+    # A fake tensor is a subclass; an exact Tensor skips the probe.
+    if type(tensor) is not torch.Tensor and is_fake(tensor):
         return not require_address and tensor.storage_offset() * element_size % 16 == 0
     # A DLPack import may start at a misaligned address even with zero storage_offset.
     return tensor.data_ptr() % 16 == 0
@@ -294,7 +293,7 @@ def can_use_tma(tensor: torch.Tensor) -> bool:
     """Return whether a real tensor can be passed to Triton's hardware TMA path."""
     return (
         can_use_tensor_descriptor(tensor, require_address=True)
-        and torch.cuda.get_device_capability(tensor.device)[0] >= 9
+        and get_device_properties(tensor.device).major >= 9
         and descriptor_extents_fit(tensor)
     )
 
