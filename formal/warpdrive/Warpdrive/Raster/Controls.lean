@@ -35,4 +35,9 @@ theorem inclusive_end_fails :
   intro h
   exact absurd (h edge.count (Nat.le_refl _)) (by unfold Shape.contains; decide)
 
+/-- Without `Raster.__post_init__`'s positive width, a valid index leaves the box. -/
+theorem zero_swizzle : ¬ Bijection ⟨2, 3, 1⟩ (decode .m ⟨2, 3, 1⟩ 0) := by
+  intro h
+  exact absurd (h.inside 3 (by decide)) (by unfold Shape.contains; decide)
+
 end Warpdrive.Raster.Controls
