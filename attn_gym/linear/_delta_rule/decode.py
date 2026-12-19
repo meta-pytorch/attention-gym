@@ -93,9 +93,7 @@ def _decode_launch_config(
             if capability == (10, 7) and sequence_heads >= 512:
                 # Four pipelined tiles saturate HBM4 on VR200: 8-row from 512, 16-row from 1024.
                 return (
-                    DecodeLaunch(8, 1, value_tiles=4)
-                    if sequence_heads < 1024
-                    else DecodeLaunch(16, 1, value_tiles=4)
+                    DecodeLaunch(8, 1, value_tiles=4) if sequence_heads < 1024 else DecodeLaunch(16, 1, value_tiles=4)
                 )
         # Other Blackwell decode: BV8 wins up to 1024 sequence_heads and for small FP32 GDN head counts.
         if sequence_heads <= 1024 or (gate_kind is GateKind.SCALAR and heads in (2, 4, 8, 16) and batch <= 256):
