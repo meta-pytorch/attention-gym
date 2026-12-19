@@ -16,8 +16,9 @@ Both use ``h.index``; there is no separate cursor.
 
 ``overlaps=`` reuses another buffer's bytes without adding to SMEM accounting. Several
 channels may bind one buffer. Each CTA owns a copy at the same offset, including in a
-CTA pair where 2-CTA MMA reads the peer's operands. A binding can imply a proxy fence
-for a thread-to-UMMA handoff, but does not publish ordinary memory to a peer CTA.
+CTA pair where 2-CTA MMA reads the peer's operands. Buffered Threads/Warps-to-UMMA
+handoffs default to a proxy fence and cluster-scope ordering so the pair's MMA issuer
+sees both CTAs' writes. Binding does not supply peer addressing.
 """
 
 from __future__ import annotations
