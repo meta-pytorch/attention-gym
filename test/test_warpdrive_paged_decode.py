@@ -92,6 +92,26 @@ SCENARIOS = {
         "head_dim_v": 512,
         "topk": 512,
     },
+    "mla_d576_dv512_g32": {
+        **MLA,
+        "seqlens": [5000, 300],
+        "query_lens": [1, 2],
+        "heads": 32,
+        "head_dim": 576,
+        "head_dim_v": 512,
+        "topk": 512,
+    },
+    "mla_d576_dv512_separate_values": {
+        "kv_heads": 1,
+        "latent_values": False,
+        "index_block_size": 1,
+        "seqlens": [2000, 300],
+        "query_lens": [1, 2],
+        "heads": 32,
+        "head_dim": 576,
+        "head_dim_v": 512,
+        "topk": 256,
+    },
     "mla_h128_two_head_tiles": {
         **MLA,
         "seqlens": [600, 200],
@@ -206,6 +226,7 @@ def _launch(inputs: dict, *, num_splits: int, checked: bool):
 CHECKED = {
     "zero_and_one_block": {"seqlens": [0, 100], "query_lens": [1, 1], "heads": 6, "kv_heads": 1, "topk": 8},
     "wrap_rings_d512": {**SCENARIOS["mla_d512"], "seqlens": [5000, 300], "query_lens": [1, 1]},
+    "mla_d576_g32": {**SCENARIOS["mla_d576_dv512_g32"], "seqlens": [600, 200], "query_lens": [1, 1], "topk": 256},
     "mla_d576_g64": {**SCENARIOS["mla_d576_dv512"], "seqlens": [600, 200], "query_lens": [1, 1], "topk": 256},
     "ragged_separate_window": SCENARIOS["separate_window_pages"],
     "prefill_d128": SCENARIOS["chunked_prefill"],
@@ -220,20 +241,72 @@ def test_checked_build_matches_reference(name, num_splits):
     _assert_close_to_reference(inputs, out, lse)
 
 
-def test_checked_build_reports_no_protocol_findings():
+@pytest.mark.parametrize(
+    "case,build_args,expect_vk_clean",
+    [
+        ("wrap_rings_d512", (8, 512, 512, False, True, True, "fp32", True, True), True),
+        ("mla_d576_g32", (32, 576, 512, False, False, True, None, True, True), True),
+        ("mla_d576_g64", (64, 576, 512, False, False, True, None, True, True), True),
+        ("prefill_d128", (12, 128, 128, False, False, True, "fp32", True, False), False),
+    ],
+    ids=["shkv_d512", "shkv_g32_d576_ovpr", "shkv_g64_d576_ovpr", "sepkv_d128"],
+)
+def test_checked_build_reports_no_protocol_findings(case, build_args, expect_vk_clean):
     from attn_gym.warpdrive.alias import HAZARD
     from attn_gym.warpdrive.fences import MISSING
 
-    inputs = make_paged_sparse_decode_inputs(**CHECKED["wrap_rings_d512"])
+    inputs = make_paged_sparse_decode_inputs(**CHECKED[case])
     _launch(inputs, num_splits=1, checked=True)
     wd = _wd()
-    op = wd.PagedSparseDecodeKernel.get_or_build(8, 512, 512, False, True, True, "fp32", True, checked=True)
+    op = wd.PagedSparseDecodeKernel.get_or_build(*build_args, checked=True)
     checks = op.checks()
     # The cp.async fills and dynamic block counts are outside the static proofs ("unverified");
     # what must not appear is a finding.
     assert checks.liveness not in ("error", "possible deadlock"), checks
     assert HAZARD not in checks.aliases.values(), checks
+    if expect_vk_clean:
+        assert checks.aliases.get(("V", "K")) == "no hazard found", checks
+        pairs = {r.names: r.pairs for r in op._ws_results.alias.results}
+        assert pairs["V", "K"] > 0
+        if op.overlap_p_rope:
+            # Cross-ring ordering is unverified, but the diagnostic must examine the overlap.
+            assert pairs["P", "R"] > 0
     assert checks.fences and MISSING not in checks.fences.values(), checks
+
+
+@pytest.mark.parametrize("group,resident_ctas", [(16, 2), (32, 2), (64, 1)])
+def test_shared_kv_residency_when_half_smem_fits(group, resident_ctas):
+    from attn_gym.sparse._warpdrive_fwd import shared_kv_stage_plan
+
+    assert shared_kv_stage_plan(group, 128, 128)[-1] == resident_ctas
+
+
+def test_shared_kv_plan_alias_detection_and_split_heuristic():
+    from attn_gym.sparse._warpdrive_fwd import is_prefix_alias, shared_kv_stage_plan
+
+    base = torch.empty(2, 4, 1, 576, device="cuda", dtype=torch.bfloat16)
+    assert is_prefix_alias(base, base[..., :512])
+    assert is_prefix_alias(base, base)
+    assert not is_prefix_alias(base, base[..., :512].clone())
+    assert not is_prefix_alias(base, base[..., 64:576])
+    assert not is_prefix_alias(base, base[:, :1, :, :512].expand(-1, 4, -1, -1))
+    offset_key = base[:, 1:]
+    assert is_prefix_alias(offset_key, offset_key[..., :512])
+
+    # G32 and G64 D576/Dv512 enable disjoint-lifetime P/R overlap; G16 D576/Dv512 does not need it.
+    assert shared_kv_stage_plan(16, 576, 512) == (5, 2, 2, False, 1)
+    assert shared_kv_stage_plan(32, 576, 512) == (5, 1, 1, True, 1)
+    assert shared_kv_stage_plan(64, 576, 512) == (4, 1, 1, True, 1)
+    assert shared_kv_stage_plan(64, 512, 512) == (4, 0, 1, False, 1)
+    assert shared_kv_stage_plan(64, 576, 512, addr_arrays=2) == (4, 1, 1, True, 1)
+    assert shared_kv_stage_plan(64, 640, 512, addr_arrays=2) is None
+
+    choose = _wd()._choose_splits
+    # Programs > slots // 2 stay unsplit rather than spilling into a second wave + combine.
+    assert choose(128, 16, 152, 1) == 1
+    assert choose(77, 16, 152, 1) == 1
+    assert choose(76, 16, 152, 1) == 2
+    assert choose(16, 16, 152, 2) == 16
 
 
 @pytest.mark.parametrize("splits", [1, 2], indirect=True, ids=["unsplit", "split"])
@@ -535,13 +608,16 @@ def test_cache_offsets_beyond_int32():
     torch.testing.assert_close(actual, expected, atol=2e-2, rtol=2e-2)
 
 
-# One build per synchronization protocol: unsplit and split epilogues, one and four O tiles
-# (the D_v = 64 zero-padded tile), shared and separate windows, one and four head blocks.
+# One build per synchronization protocol: separate-KV and shared-KV (including overlap_p_rope=True
+# at G32/G64 D576/Dv512), unsplit and split epilogues, odd Dv=64, and shared/separate windows.
 PTX_BUILDS = {
-    "qsa_d128_unsplit": (12, 128, 128, False, False, True, "fp32", True),
-    "qsa_d128_split_separate": (12, 128, 128, True, True, False, None, False),
-    "mla_d576_split": (64, 576, 512, True, False, True, None, False),
-    "mla_dv64": (16, 128, 64, False, True, True, None, True),
+    "qsa_d128_unsplit_sepkv": (12, 128, 128, False, False, True, "fp32", True, False),
+    "qsa_d128_split_separate_sepkv": (12, 128, 128, True, True, False, None, False, False),
+    "mla_d576_split_sepkv": (64, 576, 512, True, False, True, None, False, False),
+    "mla_d576_g32_unsplit_shkv_ovpr": (32, 576, 512, False, False, True, None, True, True),
+    "mla_d576_g64_split_shkv_ovpr": (64, 576, 512, True, False, True, None, False, True),
+    "mla_d512_g16_unsplit_shkv": (16, 512, 512, False, False, True, "fp32", True, True),
+    "mla_dv64_shkv": (16, 128, 64, False, True, True, None, True, True),
 }
 
 

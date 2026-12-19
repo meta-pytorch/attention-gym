@@ -146,10 +146,15 @@ def test_gather_batch_and_packing_invariance_and_reference(head_dim, kv_heads, s
 
 
 @_REQUIRE_SM100
-@pytest.mark.parametrize("rope_dim,window", [(64, 0), (64, 17), (128, 0)])
-def test_gather_mla_rope_batch_and_padding_invariance(rope_dim, window):
+@pytest.mark.parametrize(
+    "rope_dim,window,topk",
+    [(64, 0, 140), (64, 17, 140), (128, 0, 140), pytest.param(64, 0, 3 * 128 + 17, id="separate_key_rope_pr_wrap")],
+)
+def test_gather_mla_rope_batch_and_padding_invariance(rope_dim, window, topk):
     torch.manual_seed(1)
-    inputs = make_inputs(heads=64, latent_dim=512, rope_dim=rope_dim, seq_len=19, topk=140, local=bool(window)).kwargs()
+    inputs = make_inputs(
+        heads=64, latent_dim=512, rope_dim=rope_dim, seq_len=19, topk=topk, local=bool(window)
+    ).kwargs()
     kwargs = {"sliding_window_size": window, "scale": 0.0625, "return_aux": AuxRequest(lse=True)}
     with torch.no_grad():
         expected, ea = gather_attn(**inputs, **kwargs, kernel_options=CUTE_BI)
@@ -208,16 +213,22 @@ def test_gather_matches_paged_bits_warpdrive(tail, grouped):
 
 
 @_REQUIRE_SM100
-def test_paged_d576_dv512_auto_batch_invariant_and_invariance():
+@pytest.mark.parametrize(
+    "heads,latent_values",
+    [(32, False), (32, True), (64, True)],
+    ids=["g32_sepkv", "g32_shkv_ovpr", "g64_shkv_ovpr"],
+)
+def test_paged_d576_dv512_auto_batch_invariant_and_invariance(heads, latent_values):
     """D576/Dv512 (unsupported by Triton) runs warpdrive automatically under batch_invariant=True."""
     torch.manual_seed(3)
     single = make_paged_sparse_decode_inputs(
         [260],
         [3],
-        heads=32,
+        heads=heads,
         kv_heads=1,
         head_dim=576,
         head_dim_v=512,
+        latent_values=latent_values,
         topk=40,
         index_block_size=4,
         attention_sink=True,
@@ -351,7 +362,9 @@ def test_checked_build_and_compile_cache_reuse():
         local_v=None,
         checked=True,
     )
-    op = wbi.WarpdriveBatchInvariantAttnKernel.get_or_build(8, 128, 128, 0, False, 32, "bf16", True, checked=True)
+    op = wbi.WarpdriveBatchInvariantAttnKernel.get_or_build(
+        8, 128, 128, 0, False, 32, "bf16", True, False, checked=True
+    )
     checks = op.checks()
     assert checks.liveness not in ("error", "possible deadlock"), checks
     assert "potential hazard" not in checks.aliases.values(), checks
@@ -359,6 +372,46 @@ def test_checked_build_and_compile_cache_reuse():
     ref, ra = gather_attn(**inputs, sliding_window_size=0, impl="reference", return_aux=AuxRequest(lse=True))
     torch.testing.assert_close(out, ref, rtol=3e-2, atol=2e-2)
     torch.testing.assert_close(lse, ra.lse, rtol=1e-4, atol=1e-4)
+
+    # Checked shared-KV MLA build with separate key_rope (G64 D512+R64, overlap_p_rope=True, addr_arrays=2).
+    mla = make_inputs(heads=64, latent_dim=512, rope_dim=64, seq_len=12, topk=140, local=True).kwargs()
+    mla["kv_indices"][:, 0, :] = -1
+    q_lat, q_rope = mla["query"]
+    sk_lat, sk_rope = mla["sparse_kv"]
+    lk_lat, lk_rope = mla["local_kv"]
+    out_m, lse_m = wbi.gather_forward(
+        q_lat,
+        sk_lat,
+        lk_lat,
+        mla["kv_indices"],
+        mla["attention_sink"],
+        mla["cu_seqlens"],
+        mla["cu_seqlens_k"],
+        5,
+        0.0625,
+        kv_heads=1,
+        query_rope=q_rope,
+        sparse_rope=sk_rope,
+        local_rope=lk_rope,
+        checked=True,
+    )
+    op_m = wbi.WarpdriveBatchInvariantAttnKernel.get_or_build(
+        64, 512, 512, 64, False, 32, "fp32", True, True, checked=True
+    )
+    assert op_m.overlap_p_rope
+    checks_m = op_m.checks()
+    assert checks_m.liveness not in ("error", "possible deadlock"), checks_m
+    assert "potential hazard" not in checks_m.aliases.values(), checks_m
+    assert checks_m.aliases.get(("V", "K")) == "no hazard found", checks_m
+    pairs = {r.names: r.pairs for r in op_m._ws_results.alias.results}
+    assert pairs["V", "K"] > 0
+    assert pairs["P", "R"] > 0
+    assert checks_m.fences and "missing fence" not in checks_m.fences.values(), checks_m
+    ref_m, ra_m = gather_attn(
+        **mla, sliding_window_size=5, scale=0.0625, impl="reference", return_aux=AuxRequest(lse=True)
+    )
+    torch.testing.assert_close(out_m, ref_m, rtol=3e-2, atol=2e-2)
+    torch.testing.assert_close(lse_m, ra_m.lse, rtol=1e-4, atol=1e-4)
 
     # Dynamic-shape compile-cache reuse across specialization classes (1, 16, 17).
     wbi.compile_batch_invariant_attn.cache_clear()
@@ -558,8 +611,11 @@ def test_paged_and_gather_opcheck_cute_bi():
     )
 
 
-@pytest.mark.parametrize("paged,rope_dim", [(False, 64), (True, 0)])
-def test_meta_64bit_addressing_ptx(tmp_path, paged, rope_dim):
+@pytest.mark.parametrize(
+    "paged,rope_dim,share_kv",
+    [(False, 64, False), (False, 64, True), (True, 0, False), (True, 0, True)],
+)
+def test_meta_64bit_addressing_ptx(tmp_path, paged, rope_dim, share_kv):
     """``Meta[R, 3]`` subscripts must widen to 64-bit byte offsets without 32-bit ``mul.lo.s32 ..., 3`` wrap."""
     import re
 
@@ -567,7 +623,7 @@ def test_meta_64bit_addressing_ptx(tmp_path, paged, rope_dim):
     from attn_gym.warpdrive.cache.target import CompileTarget, compile_target_scope
     from attn_gym.warpdrive.ptx_check import capture_ptx, read_ptx
 
-    op = wbi.WarpdriveBatchInvariantAttnKernel.get_or_build(8, 128, 128, rope_dim, paged, 32, "bf16", True)
+    op = wbi.WarpdriveBatchInvariantAttnKernel.get_or_build(8, 128, 128, rope_dim, paged, 32, "bf16", True, share_kv)
     with compile_target_scope(CompileTarget("cuda", configured_arch="sm_103a")), capture_ptx(tmp_path) as out:
         wbi.compile_batch_invariant_attn.__wrapped__(op)
     ptx = read_ptx(next(out.glob("*.ptx")))
@@ -577,3 +633,30 @@ def test_meta_64bit_addressing_ptx(tmp_path, paged, rope_dim):
     assert re.search(r"mul\.wide\.[su]32\s+%rd\d+,\s*%r\d+,\s*24;|(?:mul|mad)\.lo\.s64", ptx), (
         "expected 64-bit Meta[R, 3] byte-offset scaling"
     )
+
+
+BI_PTX_BUILDS = {
+    "paged_g64_d576_dv512_shkv_ovpr": (64, 576, 512, 0, True, 32, "fp32", True, True),
+    "gather_g64_d512_r64_shkv_ovpr": (64, 512, 512, 64, False, 32, "fp32", True, True),
+    "gather_g64_d512_r64_sepkv": (64, 512, 512, 64, False, 32, "fp32", True, False),
+}
+
+
+@pytest.mark.parametrize("name", BI_PTX_BUILDS)
+def test_bi_production_ptx_passes_tcgen05_checks(name, tmp_path, monkeypatch):
+    from cutlass import cute
+
+    from attn_gym.sparse import _warpdrive_batch_invariant as wbi
+    from attn_gym.warpdrive import compat
+    from attn_gym.warpdrive.cache.target import CompileTarget, compile_target_scope
+    from attn_gym.warpdrive.named import TMEM_TEARDOWN_BARRIER_ID
+    from attn_gym.warpdrive.ptx_check import capture_ptx, check_bulk_copies, check_tcgen05_sync, read_ptx
+
+    monkeypatch.setattr(compat, "COMPILE_OPTIONS", (*compat.COMPILE_OPTIONS, cute.GenerateLineInfo(True)))
+    op = wbi.WarpdriveBatchInvariantAttnKernel.get_or_build(*BI_PTX_BUILDS[name])
+    with compile_target_scope(CompileTarget("cuda", configured_arch="sm_103a")), capture_ptx(tmp_path) as out:
+        wbi.compile_batch_invariant_attn.__wrapped__(op)
+    (ptx_file,) = out.glob("*.ptx")
+    ptx = read_ptx(ptx_file)
+    findings = check_tcgen05_sync(ptx, teardown_barrier=TMEM_TEARDOWN_BARRIER_ID) + check_bulk_copies(ptx)
+    assert not findings, "\n".join(f.describe() for f in findings)

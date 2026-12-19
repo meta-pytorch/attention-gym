@@ -22,10 +22,14 @@ from attn_gym.sparse._warpdrive_fwd import (
     GATHER_WARPS,
     LOG2_E,
     OFFSET_BUFFERS,
+    OFFSET_BUFFERS_SHARED,
     SwapABSparseFwdBase,
+    can_share_kv,
     compact_fake,
     finalize_row_stats,
+    is_prefix_alias,
     kv_stage_plan,
+    shared_kv_stage_plan,
     strided_fake,
     warp_reduce_max,
 )
@@ -65,7 +69,7 @@ class DecodeParams:
     mma_pv: cute.TiledMma
     query: cute.Tensor  # (T, H, D)
     key: cute.Tensor  # (pages, page_size, KV, D)
-    value: cute.Tensor  # (pages, page_size, KV, Dv)
+    value: cute.Tensor | None  # (pages, page_size, KV, Dv), None when share_kv=True
     table: cute.Tensor  # (B, width)
     wkey: cute.Tensor | None
     wvalue: cute.Tensor | None
@@ -82,10 +86,11 @@ class DecodeParams:
     sQ: cute.Tensor
     sK: cute.Tensor
     sV: cute.Tensor
+    sR: cute.Tensor | None
     sP: cute.Tensor
     sValid: cute.Tensor  # (128, MASK_STAGES)
-    sKOff: cute.Tensor  # (128, OFFSET_BUFFERS) Int64 element offsets, -1 when invalid
-    sVOff: cute.Tensor
+    sKOff: cute.Tensor  # (128, off_bufs) Int64 element offsets, -1 when invalid
+    sVOff: cute.Tensor | None
     sBlockMax: cute.Tensor  # (4, N)
     sRowSum: cute.Tensor  # (4, N)
     sMax: cute.Tensor  # (N,) running max of the scaled (natural-logit) scores
@@ -149,6 +154,7 @@ class PagedSparseDecodeKernel(SwapABSparseFwdBase):
         has_topk_length: bool,
         sink_dtype: str | None,
         return_lse: bool,
+        share_kv: bool = False,
     ):
         if head_dim % TILE_K or not 0 < head_dim <= 576:
             raise ValueError(f"head_dim must be a multiple of {TILE_K} up to 576, got {head_dim}")
@@ -163,7 +169,8 @@ class PagedSparseDecodeKernel(SwapABSparseFwdBase):
             group,
             head_dim,
             head_dim_v,
-            addr_arrays=2,
+            addr_arrays=1 if share_kv else 2,
+            share_kv=share_kv,
             split=split,
             sink_dtype=sink_dtype,
             return_lse=return_lse,
@@ -171,10 +178,12 @@ class PagedSparseDecodeKernel(SwapABSparseFwdBase):
 
     def get_name(self) -> str:
         """Return the PTX/kernel symbol prefix encoding this build's static specialization."""
-        n_k, n_v = self.kv_stages
+        s0, s1 = self.kv_stages
         flags = "".join(
             f"_{name}"
             for name, on in (
+                ("shkv", self.share_kv),
+                ("ovpr", self.overlap_p_rope),
                 ("split", self.split),
                 ("sepwin", self.separate_window),
                 ("topklen", self.has_topk_length),
@@ -183,9 +192,10 @@ class PagedSparseDecodeKernel(SwapABSparseFwdBase):
             if on
         )
         sink = f"_sink{self.sink_dtype}" if self.sink_dtype else ""
+        stage_tag = f"kv{s0}r{s1}p{self.p_stages}" if self.share_kv else f"k{s0}v{s1}"
         return (
             f"warpdrive_paged_sparse_decode_g{self.group}_hq{self.n}_d{self.head_dim}_dv{self.head_dim_v}"
-            f"_k{n_k}v{n_v}{flags}{sink}{self.trace_key()}"
+            f"_{stage_tag}{flags}{sink}{self.trace_key()}"
         )
 
     # ------------------------------------------------------------------ work
@@ -263,7 +273,8 @@ class PagedSparseDecodeKernel(SwapABSparseFwdBase):
                         page_idx, page_slot = divmod(Int32(entry), params.page_div)
                         page = params.table[w.seq, page_idx]
                         k_off = Int64(params.key.layout((page, page_slot, w.kv_head, 0)))
-                        v_off = Int64(params.value.layout((page, page_slot, w.kv_head, 0)))
+                        if cutlass.const_expr(not self.share_kv):
+                            v_off = Int64(params.value.layout((page, page_slot, w.kv_head, 0)))
         else:
             col = (block - w.n_sparse_blocks) * TILE_M + t
             if col < w.num_window:
@@ -276,19 +287,23 @@ class PagedSparseDecodeKernel(SwapABSparseFwdBase):
                 page_idx, page_slot = divmod(entry, div)
                 page = table[w.seq, page_idx]
                 k_off = Int64(key.layout((page, page_slot, w.kv_head, 0)))
-                v_off = Int64(value.layout((page, page_slot, w.kv_head, 0)))
+                if cutlass.const_expr(not self.share_kv):
+                    v_off = Int64(value.layout((page, page_slot, w.kv_head, 0)))
         return k_off, v_off
 
     @cute.jit
     def block_bases(self, params: DecodeParams, w: RowWork, block: Int32):
         """Global byte addresses of the K and V sources of a block (block-uniform)."""
         k_base = params.key.iterator.toint()
-        v_base = params.value.iterator.toint()
+        v_base = Int64(0)
+        if cutlass.const_expr(not self.share_kv):
+            v_base = Int64(params.value.iterator.toint())
         if cutlass.const_expr(self.separate_window):  # noqa: SIM102 (static)
             if block >= w.n_sparse_blocks:
                 k_base = params.wkey.iterator.toint()
-                v_base = params.wvalue.iterator.toint()
-        return Int64(k_base), Int64(v_base)
+                if cutlass.const_expr(not self.share_kv):
+                    v_base = Int64(params.wvalue.iterator.toint())
+        return Int64(k_base), v_base
 
     @role(warps=GATHER_WARPS)
     @cute.jit
@@ -308,60 +323,117 @@ class PagedSparseDecodeKernel(SwapABSparseFwdBase):
         sub_row = t >> 3  # rows sub_row + 16 * r of a 128-entry block
         chunk = t & 7  # 16-byte column chunk within a 64-dim subtile
         swz = (chunk ^ (sub_row & 7)) << 4
-        stage_bytes = TILE_M * TILE_K * 2
+        slab_bytes = TILE_M * TILE_K * 2  # 16 KiB
         sK_base = params.sK.iterator.toint()
-        sV_base = params.sV.iterator.toint()
         sQ_base = params.sQ.iterator.toint()
-        while work.valid:
-            w = self.row_work(params, work.item, me.lane)
-            if w.n_blocks > 0:
-                qh = q.acquire()
-                self.load_q_slab(params.query, w, t, sQ_base, dim_width=self.head_dim)
-                self.publish(qh)
-                # Resolve one block ahead: block s + 1's index and page-table loads are in
-                # flight while block s's copies are issued.
-                k_off, v_off = self.resolve_entry(params, w, w.first, t)
-                for s in cutlass.range(w.n_blocks + 1, unroll=1):
-                    if s < w.n_blocks:
-                        buf = s % OFFSET_BUFFERS
+
+        if cutlass.const_expr(self.share_kv):
+            kv_stage_bytes = TILE_M * TILE_M * 2  # 32 KiB
+            sR_base = params.sR.iterator.toint() if cutlass.const_expr(self.r_tiles > 0) else Int32(0)
+            while work.valid:
+                w = self.row_work(params, work.item, me.lane)
+                if w.n_blocks > 0:
+                    qh = q.acquire()
+                    self.load_q_slab(params.query, w, t, sQ_base, dim_width=self.head_dim)
+                    self.publish(qh)
+                    k_off, _ = self.resolve_entry(params, w, w.first, t)
+                    for s in cutlass.range(w.n_blocks, unroll=1):
+                        buf = s % OFFSET_BUFFERS_SHARED
                         params.sKOff[t, buf] = k_off
-                        params.sVOff[t, buf] = v_off
                         with mask.produce() as mh:
                             params.sValid[t, mh.index] = cutlass.select_(k_off >= 0, Int32(1), Int32(0))
                         self.gather_sync.sync()
                         k_base, _ = self.block_bases(params, w, w.first + s)
-                        for kt in cutlass.range_constexpr(self.k_tiles):
-                            kh = k.acquire()
-                            stage = sK_base + kh.index * stage_bytes
-                            for r in cutlass.range_constexpr(8):
-                                row_off = params.sKOff[sub_row + 16 * r, buf]
-                                off = cutlass.max(row_off, Int64(0)) + Int64(kt * TILE_K) + Int64(chunk * 8)
-                                dst = stage + (sub_row + 16 * r) * 128 + swz
-                                cp_async_16b(dst, k_base + off * 2, row_off >= 0)
-                            self.publish(kh)
-                    if s >= 1:
-                        buf = (s - 1) % OFFSET_BUFFERS
-                        _, v_base = self.block_bases(params, w, w.first + s - 1)
+                        # Hoist this thread's 8 row offsets once per block; issue 256 B contiguous per token (c2 inner).
+                        row_offs = cute.make_rmem_tensor((8,), Int64)
+                        for r_idx in cutlass.range_constexpr(8):
+                            row_offs[r_idx] = params.sKOff[sub_row + 16 * r_idx, buf]
                         for dt in cutlass.range_constexpr(self.d_tiles):
-                            for half in cutlass.range_constexpr(TILE_M // TILE_K):
-                                vh = v.acquire()
-                                stage = sV_base + vh.index * stage_bytes
-                                for rr in cutlass.range_constexpr(4):
-                                    token = sub_row + 16 * rr
-                                    row_off = params.sVOff[half * TILE_K + token, buf]
-                                    for c2 in cutlass.range_constexpr(2):
-                                        if cutlass.const_expr(dt * TILE_M + c2 * TILE_K < self.head_dim_v):
-                                            dim = dt * TILE_M + c2 * TILE_K + chunk * 8
-                                            off = cutlass.max(row_off, Int64(0)) + Int64(dim)
-                                            dst = stage + c2 * (TILE_K * 128) + token * 128 + swz
-                                            cp_async_16b(dst, v_base + off * 2, row_off >= 0)
-                                        else:  # D_v = 64 pads O's tile with zero V^T rows
-                                            dst = stage + c2 * (TILE_K * 128) + token * 128 + swz
-                                            cp_async_16b(dst, v_base, False)
-                                self.publish(vh)
-                    if s + 1 < w.n_blocks:
-                        k_off, v_off = self.resolve_entry(params, w, w.first + s + 1, t)
-            work.advance()
+                            kh = k.acquire()
+                            stage = sK_base + kh.index * kv_stage_bytes
+                            for r_idx in cutlass.range_constexpr(8):
+                                row_off = row_offs[r_idx]
+                                valid = row_off >= 0
+                                base_off = cutlass.max(row_off, Int64(0)) + Int64(chunk * 8)
+                                row_dst = (sub_row + 16 * r_idx) * 128 + swz
+                                for c2 in cutlass.range_constexpr(2):
+                                    kt = dt * 2 + c2
+                                    dst = stage + c2 * slab_bytes + row_dst
+                                    if cutlass.const_expr(kt < self.v_tiles):
+                                        off = base_off + Int64(kt * TILE_K)
+                                        cp_async_16b(dst, k_base + off * 2, valid)
+                                    else:
+                                        # Odd v_tiles (e.g. Dv=64, 192): zero-fill upper half of 32 KiB stage.
+                                        cp_async_16b(dst, k_base, False)
+                            kh.access("K", write=True)
+                            self.publish(kh)
+                        if cutlass.const_expr(self.r_tiles > 0):
+                            for rt in cutlass.range_constexpr(self.r_tiles):
+                                rh = v.acquire()
+                                stage = sR_base + rh.index * slab_bytes
+                                kt = self.v_tiles + rt
+                                for r_idx in cutlass.range_constexpr(8):
+                                    row_off = row_offs[r_idx]
+                                    off = cutlass.max(row_off, Int64(0)) + Int64(kt * TILE_K) + Int64(chunk * 8)
+                                    dst = stage + (sub_row + 16 * r_idx) * 128 + swz
+                                    cp_async_16b(dst, k_base + off * 2, row_off >= 0)
+                                rh.access("R", write=True)
+                                self.publish(rh)
+                        if s + 1 < w.n_blocks:
+                            k_off, _ = self.resolve_entry(params, w, w.first + s + 1, t)
+                work.advance()
+        else:
+            sV_base = params.sV.iterator.toint()
+            while work.valid:
+                w = self.row_work(params, work.item, me.lane)
+                if w.n_blocks > 0:
+                    qh = q.acquire()
+                    self.load_q_slab(params.query, w, t, sQ_base, dim_width=self.head_dim)
+                    self.publish(qh)
+                    # Resolve one block ahead: block s + 1's index and page-table loads are in
+                    # flight while block s's copies are issued.
+                    k_off, v_off = self.resolve_entry(params, w, w.first, t)
+                    for s in cutlass.range(w.n_blocks + 1, unroll=1):
+                        if s < w.n_blocks:
+                            buf = s % OFFSET_BUFFERS
+                            params.sKOff[t, buf] = k_off
+                            params.sVOff[t, buf] = v_off
+                            with mask.produce() as mh:
+                                params.sValid[t, mh.index] = cutlass.select_(k_off >= 0, Int32(1), Int32(0))
+                            self.gather_sync.sync()
+                            k_base, _ = self.block_bases(params, w, w.first + s)
+                            for kt in cutlass.range_constexpr(self.k_tiles):
+                                kh = k.acquire()
+                                stage = sK_base + kh.index * slab_bytes
+                                for r in cutlass.range_constexpr(8):
+                                    row_off = params.sKOff[sub_row + 16 * r, buf]
+                                    off = cutlass.max(row_off, Int64(0)) + Int64(kt * TILE_K) + Int64(chunk * 8)
+                                    dst = stage + (sub_row + 16 * r) * 128 + swz
+                                    cp_async_16b(dst, k_base + off * 2, row_off >= 0)
+                                self.publish(kh)
+                        if s >= 1:
+                            buf = (s - 1) % OFFSET_BUFFERS
+                            _, v_base = self.block_bases(params, w, w.first + s - 1)
+                            for dt in cutlass.range_constexpr(self.d_tiles):
+                                for half in cutlass.range_constexpr(TILE_M // TILE_K):
+                                    vh = v.acquire()
+                                    stage = sV_base + vh.index * slab_bytes
+                                    for rr in cutlass.range_constexpr(4):
+                                        token = sub_row + 16 * rr
+                                        row_off = params.sVOff[half * TILE_K + token, buf]
+                                        for c2 in cutlass.range_constexpr(2):
+                                            if cutlass.const_expr(dt * TILE_M + c2 * TILE_K < self.head_dim_v):
+                                                dim = dt * TILE_M + c2 * TILE_K + chunk * 8
+                                                off = cutlass.max(row_off, Int64(0)) + Int64(dim)
+                                                dst = stage + c2 * (TILE_K * 128) + token * 128 + swz
+                                                cp_async_16b(dst, v_base + off * 2, row_off >= 0)
+                                            else:  # D_v = 64 pads O's tile with zero V^T rows
+                                                dst = stage + c2 * (TILE_K * 128) + token * 128 + swz
+                                                cp_async_16b(dst, v_base, False)
+                                    self.publish(vh)
+                        if s + 1 < w.n_blocks:
+                            k_off, v_off = self.resolve_entry(params, w, w.first + s + 1, t)
+                work.advance()
         return q, k, v, mask, work
 
     # ------------------------------------------------------------------ launch
@@ -373,7 +445,7 @@ class PagedSparseDecodeKernel(SwapABSparseFwdBase):
         mma_pv: cute.TiledMma,
         query: cute.Tensor,
         key: cute.Tensor,
-        value: cute.Tensor,
+        value: cute.Tensor | None,
         table: cute.Tensor,
         wkey: cute.Tensor | None,
         wvalue: cute.Tensor | None,
@@ -390,6 +462,7 @@ class PagedSparseDecodeKernel(SwapABSparseFwdBase):
         sQ_layout: cute.ComposedLayout,
         sK_layout: cute.ComposedLayout,
         sV_layout: cute.ComposedLayout,
+        sR_layout: cute.ComposedLayout | None,
         sP_layout: cute.ComposedLayout,
         page_div: FastDivmodDivisor,
         wpage_div: FastDivmodDivisor,
@@ -406,8 +479,10 @@ class PagedSparseDecodeKernel(SwapABSparseFwdBase):
         if cutlass.const_expr(self.split):
             # The combine kernel's griddepcontrol.wait still waits for this grid to finish.
             cute.arch.griddepcontrol_launch_dependents()
-        smem, shared = self.begin_swapab_smem(bound, sQ_layout, sK_layout, sV_layout, sP_layout)
-        off_layout = cute.make_layout((TILE_M, OFFSET_BUFFERS))
+        smem, shared = self.begin_swapab_smem(bound, sQ_layout, sK_layout, sV_layout, sR_layout, sP_layout)
+        off_bufs = OFFSET_BUFFERS_SHARED if self.share_kv else OFFSET_BUFFERS
+        off_layout = cute.make_layout((TILE_M, off_bufs))
+        sVOff = None if cutlass.const_expr(self.share_kv) else smem.allocate_tensor(Int64, off_layout, 16)
         params = DecodeParams(
             mma_qk=mma_qk,
             mma_pv=mma_pv,
@@ -428,7 +503,7 @@ class PagedSparseDecodeKernel(SwapABSparseFwdBase):
             partial_out=partial_out,
             partial_stats=partial_stats,
             sKOff=smem.allocate_tensor(Int64, off_layout, 16),
-            sVOff=smem.allocate_tensor(Int64, off_layout, 16),
+            sVOff=sVOff,
             page_div=page_div,
             wpage_div=wpage_div,
             block_div=block_div,
@@ -447,7 +522,7 @@ class PagedSparseDecodeKernel(SwapABSparseFwdBase):
         self,
         query: cute.Tensor,
         key: cute.Tensor,
-        value: cute.Tensor,
+        value: cute.Tensor | None,
         table: cute.Tensor,
         wkey: cute.Tensor | None,
         wvalue: cute.Tensor | None,
@@ -468,7 +543,7 @@ class PagedSparseDecodeKernel(SwapABSparseFwdBase):
         stream: cuda.CUstream,
     ):
         """Build MMA atoms, SMEM layouts, fast divmods, and launch the paged decode grid."""
-        mma_qk, mma_pv, sQ_layout, sK_layout, sV_layout, sP_layout = self.make_mmas_and_layouts()
+        mma_qk, mma_pv, sQ_layout, sK_layout, sV_layout, sR_layout, sP_layout = self.make_mmas_and_layouts()
         page_size = key.shape[1]
         sparse_cap = table.shape[1] * page_size
         page_div = FastDivmodDivisor(page_size)
@@ -502,6 +577,7 @@ class PagedSparseDecodeKernel(SwapABSparseFwdBase):
             sQ_layout,
             sK_layout,
             sV_layout,
+            sR_layout,
             sP_layout,
             page_div,
             wpage_div,
@@ -513,7 +589,10 @@ class PagedSparseDecodeKernel(SwapABSparseFwdBase):
             num_splits,
             scale,
             bound,
-        ).launch(**self.launch_config(bound), stream=stream)
+        ).launch(
+            **self.launch_config(bound, min_blocks_per_mp=1 if self.resident_ctas == 1 else None),
+            stream=stream,
+        )
 
 
 @dataclass(frozen=True)
@@ -649,7 +728,7 @@ def compile_paged_decode(op: PagedSparseDecodeKernel):
         wpages, wpage_size, wwidth = cute.sym_int64(), cute.sym_int(), cute.sym_int()
         window = (
             strided_fake(bf16, (wpages, wpage_size, kv_heads, d), divisibility=8),
-            strided_fake(bf16, (wpages, wpage_size, kv_heads, dv), divisibility=8),
+            None if op.share_kv else strided_fake(bf16, (wpages, wpage_size, kv_heads, dv), divisibility=8),
             strided_fake(i32, (seqs, wwidth), contiguous=False),
         )
     sink = None
@@ -664,7 +743,7 @@ def compile_paged_decode(op: PagedSparseDecodeKernel):
         op,
         strided_fake(bf16, (rows, heads, d), divisibility=8),
         cache(d),
-        cache(dv),
+        None if op.share_kv else cache(dv),
         strided_fake(i32, (seqs, width), contiguous=False),
         *window,
         strided_fake(i32, (rows, topk), contiguous=False),
@@ -711,13 +790,12 @@ def _choose_splits(programs: int, num_blocks: int, sm_count: int, resident: int)
     """Split a row's blocks until the grid covers about one wave of CTAs.
 
     Small grids fill every resident CTA slot: their splits are a few blocks long, so latency
-    dominates. Grids of at least half an SM wave target one CTA per SM, leaving long splits
-    and a cheaper combine. On GB300 (152 SMs, two resident CTAs at D128/D256) this measured
-    11.5 versus 13.0 us for 16-row H24/KV2 D128 decode (10 versus 5 splits) and 36.7 versus
-    42.4 us for 64-row (2 versus 3 splits).
+    dominates. Grids of at least half an SM wave target one CTA per SM; when ``programs`` already
+    exceeds half the target slots, stay unsplit (``slots // programs == 1``) rather than spilling
+    into a partial second wave plus a split-combine pass.
     """
     slots = sm_count * resident if 2 * programs < sm_count else sm_count
-    if programs >= slots:
+    if programs > slots // 2:
         return 1
     return max(1, min(-(-slots // programs), num_blocks, MAX_SPLITS))
 
@@ -755,13 +833,20 @@ def paged_sparse_decode_warpdrive(
     lse = torch.empty(rows, heads, dtype=torch.float32, device=query.device) if return_lse else None
     if rows == 0 or seqused_k.shape[0] == 0:
         return out, lse
+    separate = not shared_window
+    aliased = is_prefix_alias(key, value) and (not separate or is_prefix_alias(wkey, wvalue))
+    share_kv = aliased and can_share_kv(group, head_dim, head_dim_v, addr_arrays=1)
     window_cap = wtable.shape[1] * wkey.shape[1]
     window_size = min(window_size, window_cap, INT32_LIMIT)
     max_window = window_size + (index_block_size - 1 if shared_window else 0)
     num_blocks = max(1, -(-(indices.shape[1] * index_block_size) // TILE_M) + -(-max_window // TILE_M))
     if num_splits is None:
         programs = rows * key.shape[2] * -(-group // tile_hq_for(group))
-        resident = kv_stage_plan(group, head_dim, head_dim_v)[2]
+        resident = (
+            shared_kv_stage_plan(group, head_dim, head_dim_v, addr_arrays=1)[4]
+            if share_kv
+            else kv_stage_plan(group, head_dim, head_dim_v)[2]
+        )
         num_splits = _choose_splits(
             programs, num_blocks, get_device_properties(query.device).multi_processor_count, resident
         )
@@ -769,7 +854,6 @@ def paged_sparse_decode_warpdrive(
         raise ValueError(f"num_splits must be in [1, {MAX_SPLITS}], got {num_splits}")
     split = num_splits > 1
     sink_dtype = None if attention_sink is None else cute_dtype(attention_sink.dtype).name
-    separate = not shared_window
     op = PagedSparseDecodeKernel.get_or_build(
         group,
         head_dim,
@@ -779,6 +863,7 @@ def paged_sparse_decode_warpdrive(
         topk_length is not None,
         sink_dtype if not split else None,
         return_lse and not split,
+        share_kv,
         checked=checked,
     )
     partials = (None, None)
@@ -798,9 +883,9 @@ def paged_sparse_decode_warpdrive(
         decode(
             query,
             key,
-            value,
+            None if share_kv else value,
             table,
-            *((wkey, wvalue, wtable) if separate else (None, None, None)),
+            *((wkey, None if share_kv else wvalue, wtable) if separate else (None, None, None)),
             indices,
             topk_length,
             cu_seqlens_q,
