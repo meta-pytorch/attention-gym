@@ -16,7 +16,7 @@ from attn_gym.linear._delta_rule.warpdrive import gdn_prefill, kda_prefill
 from attn_gym.linear._delta_rule.warpdrive.bundles import gdn_chain_forward, kda_chain_forward
 from attn_gym.linear._delta_rule.warpdrive.drivers import gdn, kda
 from attn_gym.linear._delta_rule.warpdrive.drivers.plan import PieceTable
-from attn_gym.testing import cumulative_sequence_offsets, make_gdn_test_inputs, strided_state_pool
+from attn_gym.testing import assert_bitwise, cumulative_sequence_offsets, make_gdn_test_inputs, strided_state_pool
 from attn_gym.testing.kda import make_kda_test_inputs
 
 pytestmark = pytest.mark.skipif(not cuda_runs_sm100_kernels(), reason="warpdrive requires an SM100-family GPU")
@@ -49,11 +49,6 @@ FAMILIES = {
     "kda": Family(chunk_kda, paged_chunk_kda, kda, kda_chain_forward, kda_prefill, "KdaPrefill", _kda_inputs),
     "gdn": Family(chunk_gdn, paged_chunk_gdn, gdn, gdn_chain_forward, gdn_prefill, "GdnPrefillGmem", _gdn_inputs),
 }
-
-
-def _assert_bitwise(actual: torch.Tensor, expected: torch.Tensor, name: str) -> None:
-    assert actual.dtype == expected.dtype and actual.shape == expected.shape, name
-    assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8)), name
 
 
 def _chained(lengths, heads, driver) -> None:
@@ -137,10 +132,10 @@ def test_paged_chain_matches_unpaged_bitwise(family, dtype, monkeypatch) -> None
     expected_pool = expected[:, : pool[0].numel()].view_as(pool)
     reference, final = _unpaged_reference(family, inputs, cu, expected_pool, routes, resumed)
     if resumed is not None:
-        _assert_bitwise(final[3], torch.zeros_like(final[3]), "empty fresh sequence")
-        _assert_bitwise(storage[2], initial[2], "empty resumed slot and padding")
-    _assert_bitwise(output, reference, "output")
-    _assert_bitwise(storage, expected, "state pool and padding")
+        assert_bitwise(final[3], torch.zeros_like(final[3]), "empty fresh sequence")
+        assert_bitwise(storage[2], initial[2], "empty resumed slot and padding")
+    assert_bitwise(output, reference, "output")
+    assert_bitwise(storage, expected, "state pool and padding")
 
 
 # Sequence 1 duplicates sequence 0 up to its own length, so its final state is the scan sequence 0
@@ -214,9 +209,9 @@ def test_chain_checkpoints(monkeypatch, family, table, shared, variant):
         # The checkpointed call ran the chain.
         after = compile_chain.cache_info()
         assert after.hits + after.misses == before.hits + before.misses + 1
-    _assert_bitwise(actual, output, "output")
-    _assert_bitwise(cache, expected_cache, "cache")
-    _assert_bitwise(pool, expected_pool, "checkpoints")
+    assert_bitwise(actual, output, "output")
+    assert_bitwise(cache, expected_cache, "cache")
+    assert_bitwise(pool, expected_pool, "checkpoints")
     if op is not None:
         checks = op.checks()
         assert checks.liveness not in ("error", "possible deadlock"), op.describe()
@@ -251,8 +246,8 @@ def test_gdn_chain_checkpoint_differs_from_batch_invariant_control(monkeypatch):
         actual = family.paged(*inputs, cache, routes, cu_seqlens=cu, state_checkpoints=requests, kernel_options=options)
         # Sequence 1 duplicates sequence 0's prefix, so its final state is the checkpoint.
         expected_cache[len(lengths) + 1] = final[1]
-        _assert_bitwise(actual, output, f"output, batch_invariant={invariant}")
-        _assert_bitwise(cache, expected_cache, f"cache and checkpoint, batch_invariant={invariant}")
+        assert_bitwise(actual, output, f"output, batch_invariant={invariant}")
+        assert_bitwise(cache, expected_cache, f"cache and checkpoint, batch_invariant={invariant}")
         checkpoints[invariant] = cache[len(lengths) + 1]
     assert not torch.equal(checkpoints[False], checkpoints[True])
 
@@ -292,7 +287,7 @@ def test_chain_checkpoint_pool_alone_selects_the_wide_abi(monkeypatch, family):
     assert widths == [False, True]
     assert results[0][2][len(lengths) + 1].abs().sum() > 0
     for (narrow_result, wide_result), name in zip(zip(*results), ("output", "cache", "checkpoints"), strict=True):
-        _assert_bitwise(wide_result, narrow_result, name)
+        assert_bitwise(wide_result, narrow_result, name)
 
 
 @pytest.mark.parametrize("family", FAMILIES)

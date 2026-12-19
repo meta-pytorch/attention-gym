@@ -227,6 +227,13 @@ def release_cuda_memory() -> Iterator[None]:
     torch.cuda.empty_cache()
 
 
+@pytest.fixture
+def cuda() -> None:
+    """Skip unless the paged chunk kernels can run (CUDA capability 8.0 or newer)."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 8:
+        pytest.skip("paged chunk kernels require CUDA capability 8.0 or newer")
+
+
 @pytest.fixture(params=["fused", "warpdrive"])
 def checkpoint_backend(request: pytest.FixtureRequest) -> str:
     """Run the paged checkpoint contract on both chunk backends where available."""

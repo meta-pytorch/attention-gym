@@ -9,10 +9,11 @@ shared with decode runs in ``test_short_conv_reference.py``.
 
 import pytest
 import torch
-from short_conv_testing import KERNEL_BACKENDS, assert_bitwise, clone_pool, padded_pool
+from short_conv_testing import KERNEL_BACKENDS, clone_pool, padded_pool
 
 from attn_gym.linear.short_conv import causal_conv1d_decode, paged_causal_conv1d
 from attn_gym.linear.short_conv.ops import triton_short_conv_paged_forward_op
+from attn_gym.testing import assert_bitwise
 from attn_gym.testing.kda import assert_low_precision_accuracy
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="the Triton kernels need a GPU")

@@ -273,9 +273,12 @@ def paged_chunk_forward(
     state_checkpoints: StateCheckpoints | None = None,
     intra_chunk_dtypes: str,
     batch_invariant: bool,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Advance selected state-cache slots with the warpdrive KDA kernels, optionally through
-    replay-backed decode and prefill; ``batch_invariant`` pins the plans of both."""
+    replay-backed decode and prefill; ``batch_invariant`` pins the plans of both. A validated
+    caller-owned ``out`` receives the output: the plain paged forward stores into it when the
+    kernels run in its dtype, other paths copy into it."""
     require_inference_only(
         (q, k, value, gate, beta, state_cache, *(replay_state or ())),
         "paged_chunk_kda is inference-only; call under torch.no_grad() or torch.inference_mode()",
@@ -284,7 +287,6 @@ def paged_chunk_forward(
         validate_warpdrive_available(q)
     validate_warpdrive_constraints(q, value)
     options = {"intra_chunk_dtypes": intra_chunk_dtypes, "batch_invariant": batch_invariant}
-    paged_forward = partial(_paged_chunk_state_forward, scale=scale, **options)
     return replay_paged_chunk_forward(
         q,
         k,
@@ -297,8 +299,9 @@ def paged_chunk_forward(
         cu_seqlens=cu_seqlens,
         has_initial_state=has_initial_state,
         chunk_forward=partial(chunk_forward, scale=scale, **options),
-        paged_forward=paged_forward,
+        paged_forward=partial(_paged_chunk_state_forward, scale=scale, **options),
         state_checkpoints=state_checkpoints,
+        out=out,
     )
 
 
@@ -317,13 +320,16 @@ def _paged_chunk_state_forward(
     intra_chunk_dtypes: str,
     batch_invariant: bool,
     state_checkpoints: StateCheckpoints | None = None,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Advance selected state-cache slots with the paged warpdrive KDA forward."""
-    output_dtype, output_shape = q.dtype, value.shape
+    """Advance selected state-cache slots with the paged warpdrive KDA forward, storing into
+    ``out`` when the kernels run in its dtype, else into a fresh compact output in the kernels'
+    dtype (FP32 Q/K/V compute in BF16)."""
     q, k, value, gate, beta = cast_to_kernel_dtypes(q, k, value, gate, beta)
+    output = out if out is not None and out.dtype == value.dtype else value.new_empty(value.shape)
     if cu_seqlens is None:
         cu_seqlens, q, k, value, gate, beta = pack_dense_batch(q, k, value, gate, beta)
-    output = chunk_warpdrive_packed_fwd_paged_op(
+    chunk_warpdrive_packed_fwd_paged_op(
         q,
         k,
         value,
@@ -334,11 +340,13 @@ def _paged_chunk_state_forward(
         has_initial_state,
         cu_seqlens,
         scale,
+        # Dense batches pack their output rows into one token axis (``paged_output_rows``).
+        output.view(1, -1, *output.shape[2:]),
         intra_chunk_dtypes,
         batch_invariant,
         *state_checkpoint_op_args(state_checkpoints),
     )
-    return output.reshape(output_shape).to(output_dtype)
+    return output
 
 
 __all__ = ["chunk_forward", "paged_chunk_forward"]

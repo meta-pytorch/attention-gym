@@ -22,15 +22,12 @@ from attn_gym.linear._delta_rule.operand_layout import (
     normalize_scalar_rows,
     require_rank4,
 )
-from attn_gym.linear._delta_rule.paged_state import PagedState
-from attn_gym.linear._delta_rule.state_checkpoints import (
-    state_checkpoints_from_op_args,
-    validate_state_checkpoints,
-)
+from attn_gym.linear._delta_rule.paged_call import validate_paged_operator_call
 
 # All results are compact whatever the operand strides: the launchers allocate them so, and
 # reproducing a caller's gapped token rows (V unbound from a fused QKV projection) would cost
-# a copy here and slow the caller's next op.
+# a copy here and slow the caller's next op. The paged forward stores into an output its caller
+# allocates (compact, or a validated caller-owned buffer).
 
 # The non-paged forward. An absent ``initial_state`` is zero; without ``output_final_state`` the
 # final state is empty. ``entry_rows`` sizes the piece states a chain backward reads
@@ -44,12 +41,14 @@ torch.library.define(
 )
 # The dispatcher omits trailing arguments set to their schema defaults, so the Python
 # implementations and fakes below need those defaults too.
+# The paged forward checks that it can store into ``out``, not that ``out`` aliases nothing, and
+# leaves its autograd version alone: its caller owns both (``paged_call.py``).
 torch.library.define(
     "attn_gym::gdn_chunk_warpdrive_packed_fwd_paged",
     "(Tensor q, Tensor k, Tensor value, Tensor gate, Tensor beta, Tensor(a!) state_cache, "
-    "Tensor state_indices, Tensor? has_initial_state, Tensor cu_seqlens, float scale, "
+    "Tensor state_indices, Tensor? has_initial_state, Tensor cu_seqlens, float scale, Tensor(c!) out, "
     "bool batch_invariant=False, Tensor(b!)? checkpoint_states=None, "
-    "Tensor? checkpoint_positions=None, Tensor? checkpoint_slots=None) -> Tensor",
+    "Tensor? checkpoint_positions=None, Tensor? checkpoint_slots=None) -> ()",
 )
 torch.library.define(
     "attn_gym::gdn_chunk_warpdrive_packed_bwd",
@@ -146,32 +145,34 @@ def _packed_fwd_paged_cuda(
     has_initial_state: Tensor | None,
     cu_seqlens: Tensor,
     scale: float,
+    out: Tensor,
     batch_invariant: bool = False,
     checkpoint_states: Tensor | None = None,
     checkpoint_positions: Tensor | None = None,
     checkpoint_slots: Tensor | None = None,
-) -> Tensor:
-    """Advance selected pool slots in place; the pool itself is never copied."""
+) -> None:
+    """Advance selected pool slots in place and store into ``out``; neither is ever copied. The
+    caller's operands are validated before any is normalized into a copy."""
+    paged_state, out = validate_paged_operator_call(
+        q,
+        k,
+        value,
+        gate,
+        beta,
+        state_cache,
+        state_indices,
+        has_initial_state,
+        cu_seqlens,
+        out,
+        checkpoint_states,
+        checkpoint_positions,
+        checkpoint_slots,
+    )
     q, k, value = (normalize_tma_tensor(tensor) for tensor in (q, k, value))
     gate, beta = (normalize_scalar_rows(tensor) for tensor in (gate, beta))
     cu_seqlens = normalize_cu_seqlens(cu_seqlens)
     validate_packed_offsets(cu_seqlens, q.device, require_cuda=True)
-    backend = _forward_backend()
-    checkpoints = state_checkpoints_from_op_args(checkpoint_states, checkpoint_positions, checkpoint_slots)
-    validate_state_checkpoints(checkpoints, q, value, cu_seqlens)
-    paged_state = PagedState.validate(
-        state_cache,
-        state_indices,
-        has_initial_state,
-        num_sequences=cu_seqlens.shape[0] - 1,
-        heads=value.shape[2],
-        value_dim=value.shape[3],
-        key_dim=q.shape[3],
-        device=q.device,
-        read_only_inputs=(q, k, value, gate, beta, cu_seqlens),
-        checkpoints=checkpoints,
-    )
-    output, _ = backend.run_forward(
+    _forward_backend().run_forward(
         q,
         k,
         value,
@@ -182,8 +183,8 @@ def _packed_fwd_paged_cuda(
         scale=scale,
         output_final_state=False,
         batch_invariant=batch_invariant,
+        out=out,
     )
-    return output
 
 
 def _run_packed_bwd(
@@ -305,13 +306,14 @@ def _packed_fwd_paged_fake(
     has_initial_state: Tensor | None,
     cu_seqlens: Tensor,
     scale: float,
+    out: Tensor,
     batch_invariant: bool = False,
     checkpoint_states: Tensor | None = None,
     checkpoint_positions: Tensor | None = None,
     checkpoint_slots: Tensor | None = None,
-) -> Tensor:
-    """Describe the paged forward launcher; the pool mutation is declared in the schema."""
-    return value.new_empty(value.shape)
+) -> None:
+    """The pool, checkpoint and output mutations are declared in the schema."""
+    return
 
 
 def _compact_gradients(q: Tensor, k: Tensor, value: Tensor, gate: Tensor, beta: Tensor) -> tuple[Tensor, ...]:

@@ -1,0 +1,142 @@
+# SPDX-License-Identifier: BSD-3-Clause
+
+"""Validation of a paged chunk call, shared by `paged_chunk_gdn` and `paged_chunk_kda`.
+
+Every check runs before the call moves any state. Structural checks read shapes and strides, so
+they trace under `torch.compile`. The output checks that need the real tensor (inference mode,
+alignment and aliasing) run in an opaque operator, so compiled calls make them too.
+
+The public check owns a caller-owned ``out``'s relation to the call (aliasing, inference mode); the
+raw operators own only what makes their stores safe (``paged_output_rows`` and alignment), so the
+rows an implementation allocates itself cost no alias scan. A direct caller of a raw operator owns
+its output's aliasing and autograd version.
+"""
+
+from __future__ import annotations
+
+import torch
+from torch._higher_order_ops.effects import _EffectType
+
+from attn_gym.linear._delta_rule.paged_state import (
+    PagedState,
+    validate_paged_output_alignment,
+    validate_paged_output_storage,
+)
+from attn_gym.linear._delta_rule.state_checkpoints import state_checkpoints_from_op_args, validate_state_checkpoints
+from attn_gym.linear._delta_rule.validation import validate_paged_state, validate_replay_state
+from attn_gym.linear.types import ReplayState, StateCheckpoints
+
+torch.library.define("attn_gym::validate_paged_output", "(Tensor out, Tensor?[] operands) -> ()")
+torch.library.impl("attn_gym::validate_paged_output", ("CPU", "CUDA"), validate_paged_output_storage)
+
+
+@torch.library.register_fake("attn_gym::validate_paged_output")
+def _validate_paged_output_fake(out: torch.Tensor, operands: list[torch.Tensor | None]) -> None:
+    return None
+
+
+_validate_paged_output_op = torch.ops.attn_gym.validate_paged_output.default
+# Compiled graphs drop an operator without outputs or mutations; an ordered effect keeps the check,
+# and unlike a declared mutation it hands the check the real tensors rather than functionalized
+# copies. It reads every operand, so it runs before any operator that writes one.
+torch.library._register_effectful_op(_validate_paged_output_op, _EffectType.ORDERED)
+
+
+def paged_output_rows(out: torch.Tensor, like: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """Return a caller-owned paged chunk output as ``[tokens, H, V]`` rows once its layout lets the
+    kernels store into it in place (it is never copied): ``like``'s shape in ``dtype`` on its device,
+    not requiring grad, contiguous ``[H, V]`` token rows that do not overlap, and dense batch rows
+    that pack into one token axis. A size-one axis carries no layout: one-token rows (decode) step by
+    the batch stride, a single row's stride is unused, and so is a single head's. ``validate_paged_output_storage``
+    checks the rest on the real tensor."""
+    if out.shape != like.shape:
+        raise ValueError(f"out must have shape {tuple(like.shape)}, got {tuple(out.shape)}")
+    if out.dtype != dtype:
+        raise TypeError(f"out must use q.dtype ({dtype}), got {out.dtype}")
+    if out.device != like.device:
+        raise ValueError("out must be on q.device")
+    if out.requires_grad:
+        raise ValueError("out must not require grad: paged chunk calls are inference-only")
+    batch, tokens, heads, dim_v = out.shape
+    if out.stride(-1) != 1 or (heads > 1 and out.stride(-2) != dim_v):
+        raise ValueError("out must be contiguous within each [H, V] token row")
+    if batch > 1 and tokens > 1 and out.stride(0) != tokens * out.stride(1):
+        raise ValueError("dense-batch out must pack its batch rows into one token axis")
+    rows = out.view(batch * tokens, heads, dim_v)
+    token_stride = heads * dim_v if batch * tokens == 1 else rows.stride(0)
+    if token_stride < heads * dim_v:
+        raise ValueError("out token rows must not overlap")
+    strides = (token_stride, dim_v, 1)
+    # Size-one axes get the strides the kernels expect.
+    return rows if rows.stride() == strides else rows.as_strided(rows.shape, strides)
+
+
+def validate_paged_chunk_call(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    gate: torch.Tensor,
+    beta: torch.Tensor,
+    state_cache: torch.Tensor,
+    state_indices: torch.Tensor,
+    *,
+    cu_seqlens: torch.Tensor | None,
+    has_initial_state: torch.Tensor | None,
+    state_checkpoints: StateCheckpoints | None,
+    replay_state: ReplayState | None,
+    out: torch.Tensor | None,
+    scalar_gate: bool = False,
+) -> ReplayState | None:
+    """Validate the state, checkpoints, replay state and caller-owned ``out`` of a paged chunk call
+    (operands already validated) and return the replay state as a ``ReplayState``.
+    ``scalar_gate=True`` selects GDN's replay gate layout."""
+    validate_state_checkpoints(state_checkpoints, q, v, cu_seqlens)
+    paged_state = validate_paged_state(
+        q, v, state_cache, cu_seqlens, state_indices, has_initial_state, state_checkpoints
+    )
+    if replay_state is not None:
+        replay_state = ReplayState(*replay_state)
+        validate_replay_state(replay_state, q, v, state_cache.shape[0], scalar_gate=scalar_gate)
+    if out is not None:
+        rows = paged_output_rows(out, v, q.dtype)
+        operands = [q, k, v, gate, beta, cu_seqlens, *paged_state.operands, *(replay_state or ())]
+        _validate_paged_output_op(rows, operands)
+    return replay_state
+
+
+def validate_paged_operator_call(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    value: torch.Tensor,
+    gate: torch.Tensor,
+    beta: torch.Tensor,
+    state_cache: torch.Tensor,
+    state_indices: torch.Tensor,
+    has_initial_state: torch.Tensor | None,
+    cu_seqlens: torch.Tensor,
+    out: torch.Tensor,
+    checkpoint_states: torch.Tensor | None,
+    checkpoint_positions: torch.Tensor | None,
+    checkpoint_slots: torch.Tensor | None,
+) -> tuple[PagedState, torch.Tensor]:
+    """Validate a raw paged forward operator's real operands before any is normalized into a copy:
+    direct callers bypass ``validate_paged_chunk_call``. Returns the paged state and ``out``'s
+    ``[tokens, H, V]`` rows once the kernels can store into them; their aliasing is the caller's."""
+    checkpoints = state_checkpoints_from_op_args(checkpoint_states, checkpoint_positions, checkpoint_slots)
+    validate_state_checkpoints(checkpoints, q, value, cu_seqlens)
+    rows = paged_output_rows(out, value, q.dtype)
+    validate_paged_output_alignment(rows)
+    paged_state = validate_paged_state(
+        q,
+        value,
+        state_cache,
+        cu_seqlens,
+        state_indices,
+        has_initial_state,
+        checkpoints,
+        read_only_inputs=(q, k, value, gate, beta, cu_seqlens),
+    )
+    return paged_state, rows
+
+
+__all__ = ["paged_output_rows", "validate_paged_chunk_call", "validate_paged_operator_call"]

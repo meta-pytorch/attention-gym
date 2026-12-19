@@ -24,17 +24,15 @@ import torch
 from attn_gym._backends.autotune import should_autotune
 from attn_gym.backends import dispatch_fused
 from attn_gym.linear._delta_rule.constants import DEFAULT_CHUNK_SIZE as _CHUNK_SIZE
+from attn_gym.linear._delta_rule.paged_call import validate_paged_chunk_call
 from attn_gym.linear._delta_rule.recurrent_ops import validate_recurrent_state_mode
 from attn_gym.linear._delta_rule.reference import reference_delta_rule
 from attn_gym.linear._delta_rule.replay import copy_replay_tails
-from attn_gym.linear._delta_rule.state_checkpoints import validate_state_checkpoints
 from attn_gym.linear._delta_rule.validation import (
     resolve_chunk_backend,
     resolve_decode_out,
     resolve_scale,
     validate_decode_inputs,
-    validate_paged_state,
-    validate_replay_state,
 )
 from attn_gym.linear.kda.constants import LOG2_E
 from attn_gym.linear.kda.impl.fused import chunk_forward as _fused_chunk_forward
@@ -280,6 +278,7 @@ def paged_chunk_kda(
     kernel_options: KernelOptions | None = None,
     replay_state: ReplayState | None = None,
     state_checkpoints: StateCheckpoints | None = None,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Apply inference-only chunk KDA while advancing a paged state cache in place.
 
@@ -302,7 +301,7 @@ def paged_chunk_kda(
         cu_seqlens: Packed offsets shaped ``[N + 1]`` for batch-one inputs, as
             contiguous ``int32`` on ``q.device``. They start at zero, never
             decrease, may repeat for empty sequences, and may end before ``T``; output rows
-            past ``cu_seqlens[-1]`` are not written and hold unspecified values.
+            past ``cu_seqlens[-1]`` are unspecified.
         has_initial_state: Optional contiguous boolean mask, one per logical sequence.
             False entries ignore the selected cache contents and start from zero before
             advancing that slot. This is useful when a slot has just been assigned.
@@ -336,9 +335,16 @@ def paged_chunk_kda(
             state pool. See :class:`attn_gym.linear.StateCheckpoints` for layout and boundary
             semantics. With replay, only the completed boundary state is saved. The caller must
             separately preserve any replay tail needed to resume.
+        out: Optional caller-owned output shaped like ``v`` in ``q.dtype``, for example a slice of
+            a serving engine's buffer, with contiguous, 16-byte aligned ``[H, V]`` token rows. It must
+            not overlap another operand or require grad; see "Caller-owned paged outputs" in
+            ``docs/linear.md`` for the full contract. Layouts the kernels cannot store into raise
+            before any state moves. Rows past ``cu_seqlens[-1]`` are unspecified; null routes zero
+            their rows. Warpdrive without replay stores into ``out`` directly when
+            Q/K/V are FP16 or BF16; other paths copy their result into it.
 
     Returns:
-        The output in ``q.dtype``. ``state_cache`` is advanced in place.
+        The output in ``q.dtype`` (``out`` when given). ``state_cache`` is advanced in place.
     """
     validate_kda_inputs(
         q,
@@ -351,13 +357,19 @@ def paged_chunk_kda(
         op_name="paged_chunk_kda",
         gate_name="gate",
     )
-    validate_paged_state(
+    replay_state = validate_paged_chunk_call(
         q,
+        k,
         v,
+        gate,
+        beta,
         state_cache,
-        cu_seqlens,
         state_indices,
+        cu_seqlens=cu_seqlens,
         has_initial_state=has_initial_state,
+        state_checkpoints=state_checkpoints,
+        replay_state=replay_state,
+        out=out,
     )
     options = resolve_kernel_options(kernel_options, op_name="paged_chunk_kda")
     # Replay runs Q/K/V in BF16, so FP16 replay calls resolve the option as their BF16 cast.
@@ -367,11 +379,7 @@ def paged_chunk_kda(
     )
     if options.split_backward or options.split_forward:
         raise ValueError("split schedules are not supported by paged_chunk_kda")
-    validate_state_checkpoints(state_checkpoints, q, v, cu_seqlens)
     backend = resolve_chunk_backend(options.backend, q)
-    if replay_state is not None:
-        replay_state = ReplayState(*replay_state)
-        validate_replay_state(replay_state, q, v, state_cache.shape[0])
     if backend == "warpdrive":
         return _warpdrive_paged_chunk_forward(
             q,
@@ -388,6 +396,7 @@ def paged_chunk_kda(
             state_checkpoints=state_checkpoints,
             intra_chunk_dtypes=intra_chunk_dtypes,
             batch_invariant=options.batch_invariant,
+            out=out,
         )
     return _fused_paged_chunk_forward(
         q,
@@ -404,6 +413,7 @@ def paged_chunk_kda(
         schedule=options.schedule,
         replay_state=replay_state,
         state_checkpoints=state_checkpoints,
+        out=out,
     )
 
 

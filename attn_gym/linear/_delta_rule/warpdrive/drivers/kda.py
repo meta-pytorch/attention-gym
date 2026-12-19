@@ -103,6 +103,7 @@ def kda_forward(
     batch_invariant: bool = False,
     exact_recompute: bool = False,
     entry_states: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Packed [T,H,D] KDA; gate is a natural-log channel decay, state is [N,H,V,K].
     ``fastmath=False`` selects the non-flushing gate exponentials. ``intra_chunk_dtypes`` is
@@ -116,7 +117,8 @@ def kda_forward(
     place through the routes (non-positive routes are null; the optional uint8
     ``has_initial_state`` marks resumed slots, zero marks fresh ones) and no final state is
     returned. Paged calls use the uncut or value-dimension split plan when not running a piece
-    chain (NOTE [Paged piece chain]).
+    chain (NOTE [Paged piece chain]). ``out`` holds optional validated ``[T, H, V]`` output
+    rows (``paged_output_rows``) written in place of a fresh allocation.
 
     NOTE [Piece entry states]: a forward differentiated by a chain backward hands it the FP32
     state entering each backward piece, so the backward recomputes every piece from the
@@ -154,7 +156,8 @@ def kda_forward(
         plan = ForwardPlan.build(tokens, num_seqs, heads_out, dim_v, device)
     if split:
         plan = replace(plan, chain=None, tiles_per_head=1)
-    o = torch.empty_like(v)
+    # A fresh output keeps v's layout, which the operator's fake implementation reports.
+    o = torch.empty_like(v) if out is None else out
     final_state = None
     if paged and plan.chain:
         # NOTE [Paged piece chain]: the seeds double as the final-state buffer.

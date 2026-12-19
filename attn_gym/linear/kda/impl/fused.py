@@ -280,8 +280,10 @@ def paged_chunk_forward(
     schedule: ScheduleRequest = ScheduleRequest.AUTO,
     replay_state: ReplayState | None = None,
     state_checkpoints: StateCheckpoints | None = None,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Run paged chunk prefill or replay-backed decode."""
+    """Run paged chunk prefill or replay-backed decode. A validated ``out`` receives a copy of
+    the output."""
     _validate_fused_constraints(q, v)
     require_inference_only(
         (q, k, v, gate, beta, state_cache, *(replay_state or ())),
@@ -311,6 +313,7 @@ def paged_chunk_forward(
             schedule=schedule,
         ),
         paged_forward=partial(_paged_chunk_state_forward, autotune=autotune, schedule=schedule),
+        out=out,
     )
 
 
@@ -328,9 +331,10 @@ def _paged_chunk_state_forward(
     autotune: bool,
     schedule: ScheduleRequest,
     state_checkpoints: StateCheckpoints | None = None,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Run the original paged state-only chunk path."""
-    output_dtype = q.dtype
+    """Run the original paged state-only chunk path into a fresh BF16 output; the caller copies it
+    into ``out`` (``PagedChunkForward``)."""
     output_shape = q.shape
     q, k, v = (tensor.to(torch.bfloat16) for tensor in (q, k, v))
     gate = gate.float()
@@ -361,7 +365,7 @@ def _paged_chunk_state_forward(
         schedule.value,
         *state_checkpoint_op_args(state_checkpoints),
     )
-    return output.reshape(output_shape).to(output_dtype)
+    return output.reshape(output_shape)
 
 
 __all__ = ["chunk_forward", "paged_chunk_forward"]

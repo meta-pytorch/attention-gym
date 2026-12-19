@@ -226,9 +226,11 @@ def paged_chunk_forward(
     batch_invariant: bool,
     replay_state: ReplayState | None = None,
     state_checkpoints: StateCheckpoints | None = None,
+    out: Tensor | None = None,
 ) -> Tensor:
     """Advance selected ``state_cache`` slots in place with the warpdrive chunk kernel,
-    optionally through replay-backed decode and prefill."""
+    optionally through replay-backed decode and prefill. A validated caller-owned ``out``
+    receives the output: the plain paged forward stores into it, replay copies into it."""
     if not q.is_cuda:
         raise ValueError("the warpdrive GDN backend requires CUDA tensors")
     if not torch.compiler.is_compiling():
@@ -238,7 +240,6 @@ def paged_chunk_forward(
         "paged_chunk_gdn is inference-only; call under torch.no_grad() or torch.inference_mode()",
     )
     validate_warpdrive_constraints(q, k, value)
-    paged_forward = partial(_paged_chunk_state_forward, scale=scale, batch_invariant=batch_invariant)
     return replay_paged_chunk_forward(
         q,
         k,
@@ -251,8 +252,9 @@ def paged_chunk_forward(
         cu_seqlens=cu_seqlens,
         has_initial_state=has_initial_state,
         chunk_forward=partial(chunk_forward, scale=scale, batch_invariant=batch_invariant),
-        paged_forward=paged_forward,
+        paged_forward=partial(_paged_chunk_state_forward, scale=scale, batch_invariant=batch_invariant),
         state_checkpoints=state_checkpoints,
+        out=out,
     )
 
 
@@ -270,16 +272,16 @@ def _paged_chunk_state_forward(
     scale: float,
     batch_invariant: bool,
     state_checkpoints: StateCheckpoints | None = None,
+    out: Tensor | None = None,
 ) -> Tensor:
-    """Advance selected state-cache slots with the paged warpdrive GDN forward."""
-    batch = q.shape[0]
-    output_shape = value.shape
+    """Advance selected state-cache slots with the paged warpdrive GDN forward, storing into
+    ``out`` or a fresh compact output."""
+    output = value.new_empty(value.shape) if out is None else out
     if cu_seqlens is None:
         cu_seqlens, q, k, value, gate, beta = pack_dense_batch(q, k, value, gate, beta)
-    elif batch != 1:
+    elif q.shape[0] != 1:
         raise ValueError("packed cu_seqlens require q to have batch size one")
-
-    output = chunk_gdn_warpdrive_packed_fwd_paged_op(
+    chunk_gdn_warpdrive_packed_fwd_paged_op(
         q,
         k,
         value,
@@ -290,10 +292,12 @@ def _paged_chunk_state_forward(
         has_initial_state,
         cu_seqlens,
         scale,
+        # Dense batches pack their output rows into one token axis (``paged_output_rows``).
+        output.view(1, -1, *output.shape[2:]),
         batch_invariant,
         *state_checkpoint_op_args(state_checkpoints),
     )
-    return output.reshape(output_shape)
+    return output
 
 
 __all__ = [

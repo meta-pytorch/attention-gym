@@ -13,7 +13,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 import triton
-from short_conv_testing import KERNEL_BACKENDS, assert_bitwise
+from short_conv_testing import KERNEL_BACKENDS
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 from attn_gym._backends import tune as tune_module
@@ -28,7 +28,7 @@ from attn_gym.linear.short_conv import (
     paged_causal_conv1d,
 )
 from attn_gym.linear.short_conv import ops as short_conv_ops
-from attn_gym.testing import cumulative_sequence_offsets
+from attn_gym.testing import assert_bitwise, cumulative_sequence_offsets
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
 

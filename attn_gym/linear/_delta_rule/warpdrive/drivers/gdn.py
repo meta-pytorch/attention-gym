@@ -111,6 +111,7 @@ def gdn_forward(
     state_checkpoints: StateCheckpoints | None = None,
     batch_invariant: bool = False,
     entry_states: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Packed ``[T, H, D]`` scalar-GDN forward. ``gate`` is the natural-log decay ``[T, HO]``.
     ``batch_invariant`` pins the plan (``ForwardPlan``) so a sequence's bits do not depend on
@@ -128,6 +129,9 @@ def gdn_forward(
     the optional uint8 ``has_initial_state`` mask); the call returns no separate final state.
     Paged calls never run the approximate split. They run the uncut or d_v-split table, or the
     unpaged piece chain between a state gather and scatter (NOTE [Paged piece chain]).
+
+    ``out`` holds optional validated ``[T, HO, V]`` output rows in q's dtype (``paged_output_rows``),
+    written in place of a fresh allocation and returned.
     """
     # The kernels never differentiate.
     q, k, v, gate, beta, cu_seqlens = (align_tensor_base(t.detach()) for t in (q, k, v, gate, beta, cu_seqlens))
@@ -154,7 +158,7 @@ def gdn_forward(
         plan = replace(plan, chain=None, tiles_per_head=1)
     if entry_states is not None and (paged or split or batch_invariant):
         raise ValueError("only an unsplit, unpaged, unpinned forward saves its chain states")
-    o = torch.empty(tokens, heads_out, dim_v, dtype=q.dtype, device=device)
+    o = torch.empty(tokens, heads_out, dim_v, dtype=q.dtype, device=device) if out is None else out
     final_state = None
     if paged and plan.chain:
         # NOTE [Paged piece chain]: the seeds double as the final-state buffer.

@@ -8,6 +8,7 @@ import torch
 
 from attn_gym._backends.autotune import should_autotune
 from attn_gym.backends import dispatch_fused
+from attn_gym.linear._delta_rule.paged_call import validate_paged_chunk_call
 from attn_gym.linear._delta_rule.recurrent_ops import validate_recurrent_state_mode
 from attn_gym.linear._delta_rule.reference import reference_delta_rule
 from attn_gym.linear._delta_rule.replay import copy_replay_tails
@@ -18,8 +19,6 @@ from attn_gym.linear._delta_rule.validation import (
     resolve_decode_out,
     resolve_scale,
     validate_decode_inputs,
-    validate_paged_state,
-    validate_replay_state,
 )
 from attn_gym.linear.gdn.impl.reference import chunk_forward, recurrent_forward
 from attn_gym.linear.gdn.impl.warpdrive import chunk_forward as warpdrive_chunk_forward
@@ -202,6 +201,7 @@ def paged_chunk_gdn(
     kernel_options: KernelOptions | None = None,
     replay_state: ReplayState | None = None,
     state_checkpoints: StateCheckpoints | None = None,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Apply inference-only chunk GDN while advancing a paged state cache in place.
 
@@ -222,7 +222,7 @@ def paged_chunk_gdn(
         cu_seqlens: Optional packed offsets shaped ``[N + 1]`` for batch-one inputs. Values
             must start at zero, be nondecreasing, and end at or before the physical token
             capacity ``T``; the tensor defines one interval per ``state_indices`` entry.
-            Output rows past ``cu_seqlens[-1]`` are not written and hold unspecified values.
+            Output rows past ``cu_seqlens[-1]`` are unspecified.
         has_initial_state: Optional contiguous boolean mask, one per logical sequence. False
             entries start from zero and overwrite the selected slot.
         scale: Query scale. Defaults to ``1 / sqrt(K)``.
@@ -243,26 +243,36 @@ def paged_chunk_gdn(
             state pool. See :class:`attn_gym.linear.StateCheckpoints` for layout and boundary
             semantics. With replay, only the completed boundary state is saved. The caller must
             separately preserve any replay tail needed to resume.
+        out: Optional caller-owned output shaped like ``v`` in ``q.dtype``, for example a slice of
+            a serving engine's buffer, with contiguous, 16-byte aligned ``[H, V]`` token rows. It must
+            not overlap another operand or require grad; see "Caller-owned paged outputs" in
+            ``docs/linear.md`` for the full contract. Layouts the kernels cannot store into raise
+            before any state moves. Rows past ``cu_seqlens[-1]`` are unspecified; null routes zero
+            their rows. Warpdrive stores into ``out`` directly without replay;
+            replay and the fused backend copy their result into it.
 
     Returns:
-        The output in ``q.dtype``. ``state_cache`` is advanced in place.
+        The output in ``q.dtype`` (``out`` when given). ``state_cache`` is advanced in place.
     """
     options = resolve_chunk_kernel_options(kernel_options, SPLIT_OPTION_SPEC, op_name="paged_chunk_gdn")
     if options["split_backward"] or options["split_forward"]:
         raise ValueError("split schedules are not supported by paged_chunk_gdn")
     validate_gdn_inputs(q, k, v, gate, beta, None, cu_seqlens)
-    validate_paged_state(
+    replay_state = validate_paged_chunk_call(
         q,
+        k,
         v,
+        gate,
+        beta,
         state_cache,
-        cu_seqlens,
         state_indices,
-        has_initial_state,
+        cu_seqlens=cu_seqlens,
+        has_initial_state=has_initial_state,
+        state_checkpoints=state_checkpoints,
+        replay_state=replay_state,
+        out=out,
+        scalar_gate=True,
     )
-    validate_state_checkpoints(state_checkpoints, q, v, cu_seqlens)
-    if replay_state is not None:
-        replay_state = ReplayState(*replay_state)
-        validate_replay_state(replay_state, q, v, state_cache.shape[0], scalar_gate=True)
     backend = resolve_chunk_backend(options["backend"], q)
     scale = resolve_scale(scale, q.shape[-1])
     gate, beta, _ = cast_to_kernel_dtypes(gate, beta, None)
@@ -281,6 +291,7 @@ def paged_chunk_gdn(
             batch_invariant=options["batch_invariant"],
             replay_state=replay_state,
             state_checkpoints=state_checkpoints,
+            out=out,
         )
     return fused_paged_chunk_forward(
         q,
@@ -297,6 +308,7 @@ def paged_chunk_gdn(
         batch_invariant=options["batch_invariant"],
         replay_state=replay_state,
         state_checkpoints=state_checkpoints,
+        out=out,
     )
 
 

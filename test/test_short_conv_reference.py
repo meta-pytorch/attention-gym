@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.nn.functional as F
-from short_conv_testing import KERNEL_BACKENDS, assert_bitwise
+from short_conv_testing import KERNEL_BACKENDS
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 from attn_gym.linear import short_conv
@@ -26,6 +26,7 @@ from attn_gym.linear.short_conv import (
 )
 from attn_gym.linear.short_conv import ops as short_conv_ops
 from attn_gym.linear.types import Impl
+from attn_gym.testing import assert_bitwise
 from attn_gym.testing.kda import assert_low_precision_accuracy, cumulative_sequence_offsets
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"

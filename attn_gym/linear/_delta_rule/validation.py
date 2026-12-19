@@ -14,7 +14,7 @@ from attn_gym._backends.arch import cuda_runs_sm100_kernels
 from attn_gym._cu_seqlens import validate_cu_seqlens, validate_packed_offsets
 from attn_gym.linear._delta_rule.constants import DEFAULT_CHUNK_SIZE as _CHUNK_SIZE
 from attn_gym.linear._delta_rule.paged_state import PagedState, validate_has_initial_state
-from attn_gym.linear.types import ReplayState
+from attn_gym.linear.types import ReplayState, StateCheckpoints
 from attn_gym.types import KernelOptionSpec, validate_kernel_options
 
 SUPPORTED_ACTIVATION_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
@@ -252,8 +252,13 @@ def validate_paged_state(
     cu_seqlens: torch.Tensor | None,
     state_indices: torch.Tensor,
     has_initial_state: torch.Tensor | None = None,
+    checkpoints: StateCheckpoints | None = None,
+    *,
+    read_only_inputs: tuple[torch.Tensor, ...] = (),
 ) -> PagedState:
-    """Validate and package the shared mutable ``[slots, H, V, K]`` state contract.
+    """Package the shared mutable ``[slots, H, V, K]`` state contract after validating the pool,
+    routes and mask (callers validate ``checkpoints`` themselves). Opaque implementations pass
+    ``read_only_inputs`` for the pool's alias check (``PagedState.validate``).
 
     The pool carries one state per value head, so grouped-head callers size ``H`` from ``v``.
     """
@@ -267,6 +272,8 @@ def validate_paged_state(
         value_dim=v.shape[-1],
         key_dim=q.shape[3],
         device=q.device,
+        read_only_inputs=read_only_inputs,
+        checkpoints=checkpoints,
     )
 
 
