@@ -516,16 +516,23 @@ class SparseMlaBwdDqDqvKernel(WarpSpecialized):
             gather.load_index_topk(Int32(0), 0)
             gather.load_index_topk(Int32(1), 1)
             for it in cutlass.range(k_tile_cnt // Int32(2), unroll=1):
+                h0 = kv.acquire()
+                if const_expr(self.compute_dq):  # noqa: SIM102
+                    if const_expr(self.is_h64) or is_first_cta:
+                        gather.load_tile(mK_cur, params.sK[None, None, None, h0.index], "K", 0)
+                gather.load_tile(mV_cur, params.sV[None, None, None, h0.index], "V", 0)
+                cute.arch.cp_async_commit_group()
+                h1 = kv.acquire()
+                if const_expr(self.compute_dq):  # noqa: SIM102
+                    if const_expr(self.is_h64) or is_first_cta:
+                        gather.load_tile(mK_cur, params.sK[None, None, None, h1.index], "K", 1)
+                gather.load_tile(mV_cur, params.sV[None, None, None, h1.index], "V", 1)
+                cute.arch.cp_async_commit_group()
+                cute.arch.cp_async_wait_group(1)
+                h0.commit()
+                cute.arch.cp_async_wait_group(0)
+                h1.commit()
                 for buf in cutlass.range_constexpr(2):
-                    h = kv.acquire()
-                    if const_expr(self.compute_dq):  # noqa: SIM102
-                        if const_expr(self.is_h64) or is_first_cta:
-                            gather.load_tile(mK_cur, params.sK[None, None, None, h.index], "K", buf)
-                    gather.load_tile(mV_cur, params.sV[None, None, None, h.index], "V", buf)
-                    cute.arch.cp_async_commit_group()
-                    cute.arch.cp_async_wait_group(0)
-                    h.commit()
-
                     n_prefetch = Int32(2) * it + Int32(buf + 2)
                     n_prefetch = n_prefetch if n_prefetch < k_tile_cnt else k_tile_cnt - Int32(1)
                     gather.load_index_topk(n_prefetch, buf)

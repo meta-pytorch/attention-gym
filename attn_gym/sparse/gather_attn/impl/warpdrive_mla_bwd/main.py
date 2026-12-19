@@ -215,13 +215,13 @@ class SparseMlaBwdMainKernel(WarpSpecialized):
         self.mma_tiler_dKr = (self.cluster_tile_n, self.hdim, self.tile_m) if self.fuse_dk_rope else None
 
         # Role register budgets: zero-spill 224/144/64/80 at tile_m=128 & recompute_p=True
-        if self.tile_m == 128 and self.recompute_p:
+        if self.tile_m == 128:
             self.roles = {
-                "compute": RoleConfig(range(4), regs=224),
-                "epilogue": RoleConfig(range(4, 8), regs=144),
-                "load": RoleConfig(8, regs=64),
-                "mma": RoleConfig(9, regs=64, cta="leader"),
-                "relay": RoleConfig(11, regs=64),
+                "compute": RoleConfig(range(4), regs=224 if self.recompute_p else 160),
+                "epilogue": RoleConfig(range(4, 8), regs=144 if self.recompute_p else 136),
+                "load": RoleConfig(8, regs=64 if self.recompute_p else 136),
+                "mma": RoleConfig(9, regs=64 if self.recompute_p else 136, cta="leader"),
+                "relay": RoleConfig(11, regs=64 if self.recompute_p else 136),
                 "cpasync_load": RoleConfig(range(12, 16), regs=80),
             }
 
@@ -1768,7 +1768,6 @@ class SparseMlaBwdMainKernel(WarpSpecialized):
 
                             stage = Int32(2) * wg_half + Int32(i % 2)
                             cute.copy(tiled_copy_r2s, tRS_rdV_cur, tRS_sdVs[split][None, None, None, stage])
-                            cute.arch.fence_view_async_shared()
                             self.epi_bar.sync()
 
                             tSR_rdV = cute.make_rmem_tensor(tdVrdV_out_shape, Float32)
@@ -1779,6 +1778,10 @@ class SparseMlaBwdMainKernel(WarpSpecialized):
                                     tSR_rdV[None, None, None, w],
                                 )
 
+                            # Atomic path uses only registers after its last S2R. Handoff
+                            # fences the generic reads before the load role can overwrite mux.
+                            if const_expr(i == 3 and self.dv_staging_aliases_operand and not self.deterministic):
+                                h_epi.release()
                             scatter_fp32x4_2half(
                                 mdV_cur,
                                 sdVs[split],
@@ -1798,7 +1801,7 @@ class SparseMlaBwdMainKernel(WarpSpecialized):
 
                         self.epi_bar.sync()
 
-                    if const_expr(self.dv_staging_aliases_operand):
+                    if const_expr(self.dv_staging_aliases_operand and self.deterministic):
                         h_epi.release()
 
                 if const_expr(self.fuse_dk_rope):

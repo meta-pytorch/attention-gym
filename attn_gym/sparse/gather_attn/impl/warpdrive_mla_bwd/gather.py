@@ -290,11 +290,20 @@ def umma_gemm(
     tCrB: cute.Tensor,
     zero_init: cutlass.Constexpr[bool] = False,
 ) -> None:
-    """Issue a tcgen05 UMMA over all K-blocks of ``tCrA`` and ``tCrB`` without mutating ``tiled_mma``."""
+    """Issue a grouped tcgen05 UMMA over all K-blocks without mutating ``tiled_mma``.
+
+    Grouping into a runtime ``unroll=1`` outer loop keeps MMA descriptor lifetimes local so
+    ``ptxas -O3`` avoids hoisting descriptors into stack spills.
+    """
     atom = cute.make_mma_atom(tiled_mma.op)
-    for k_block in cutlass.range_constexpr(cute.size(tCrA.shape[2])):
-        atom.set(tcgen05.Field.ACCUMULATE, (not zero_init) if k_block == 0 else True)
-        cute.gemm(atom, acc, tCrA[None, None, k_block], tCrB[None, None, k_block], acc)
+    k_blocks = cute.size(tCrA.shape[2])
+    group = 4 if const_expr(k_blocks >= 8 and k_blocks % 4 == 0) else (2 if const_expr(k_blocks % 2 == 0) else 1)
+    assert k_blocks % group == 0
+    for outer in cutlass.range(k_blocks // group, unroll=1):
+        for inn in cutlass.range_constexpr(group):
+            kb = outer * group + inn
+            atom.set(tcgen05.Field.ACCUMULATE, outer != Int32(0) if const_expr(zero_init and inn == 0) else True)
+            cute.gemm(atom, acc, tCrA[None, None, kb], tCrB[None, None, kb], acc)
 
 
 @cute.jit
