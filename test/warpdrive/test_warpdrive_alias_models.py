@@ -1119,6 +1119,42 @@ ACROSS_CHANNELS = r"no channel path orders them; ordering outside channel paths"
 SHIFTED = r"a\[0\]: an earlier branch or unmatched loop may change which epoch"
 
 
+class PitchedSlots(Model):
+    """Y[1] aliases the second half of X[0]. Publishing slot 1 first leaves them unordered."""
+
+    def __init__(self, read_slot: int, *, annotate: bool = True):
+        self.read_slot = read_slot
+        self.annotate = annotate
+        self.smem_plan = SmemPlan()
+        x = self.smem_plan.buffer("X", cutlass.Int32)
+        y = self.smem_plan.buffer("Y", cutlass.Int32, overlaps=x)
+        self.ch = Slots(2, Threads, Threads, buffer={"X": x, "Y": y})
+
+    def layouts(self):
+        return {"X": cute.make_layout((64, 2)), "Y": cute.make_layout((32, 2))}
+
+    @role(warps=0)
+    @cute.jit
+    def prod(self, ctx, *, ch: Producer):
+        with ch.produce(1):
+            pass
+        with ch.produce(0) as h:
+            h.access("X", write=True)
+        return ch
+
+    @role(warps=1)
+    @cute.jit
+    def cons(self, ctx, *, ch: Consumer):
+        with ch.consume(self.read_slot) as h:
+            if cutlass.const_expr(self.annotate):
+                h.access("Y", read=True)
+            else:
+                h.data["Y"][cute.arch.lane_idx()]
+        with ch.consume(1 - self.read_slot):
+            pass
+        return ch
+
+
 class SlotsSharingOneBuffer(Model):
     """Two Slots channels bind X: ``prod`` writes slot 0 through ``a`` then ``b``. With ``overlap``, ``a`` also
     binds Y over X, and ``cons`` reads Y through ``a``."""
@@ -1273,6 +1309,14 @@ class ConditionalRelay(Model):
 HAZARD, UNVERIFIED, SAFE = "potential hazard", "unverified", "no hazard found"
 CHANNEL = r"no channel path orders them \[channel\]"
 VERDICTS = {  # id: (model, pair, status, evidence regex in the alias section)
+    "pitched_slots_ordered": (lambda: PitchedSlots(0), "Y ~ X", SAFE, ""),
+    "pitched_slots_race": (lambda: PitchedSlots(1), "Y ~ X", HAZARD, CHANNEL),
+    "pitched_slots_unannotated": (
+        lambda: PitchedSlots(1, annotate=False),
+        "Y ~ X",
+        UNVERIFIED,
+        r"cons acquires Y .*without annotating its accesses",
+    ),
     "ring1": (lambda: RingTmemHandoff(1), "P ~ S", SAFE, ""),
     # tcgen05.ld completes only at tcgen05.wait::ld: a release without it may let the next MMA
     # overwrite columns a load still reads.

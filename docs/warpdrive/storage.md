@@ -38,7 +38,9 @@ self.run_roles(params)
 Layouts bind later because they often depend on the entry point's tiled MMA.
 
 - Supply a layout for **every** plan buffer, including overlaps. Plain and swizzled layouts
-  work; allocation preserves dtype, alignment and swizzle.
+  work; allocation preserves dtype, alignment and swizzle. Static negative strides must not
+  reach before the allocation. Aliases need natural element alignment, and a pointer swizzle
+  must preserve it.
 - Allocation follows declaration order, after barriers, TMEM bookkeeping and any
   scheduler buffers. You can continue allocating through the returned `smem` allocator.
 - `self.buffer(name)` returns the whole tensor after `begin_roles()`. These tensors bypass
@@ -123,6 +125,11 @@ channel epochs. Ordinary ring reuse is not enough when different stages overlap:
 ring orders:       read stage 0 -> release stage 0 -> overwrite stage 0
 ring does not add: read stage 0 -> overwrite overlapping bytes in stage 1
 ```
+
+For `Slots`, the diagnostic compares the literal slots used by annotated accesses. A
+cross-slot overlap needs ordering only if both sides are used and at least one writes.
+An unannotated `h.data` use is unverified; overlapping slot layouts alone don't raise in
+strict mode. For a rotating `Ring`, the diagnostic checks every pair of distinct stages.
 
 Each CTA in a cluster allocates its own copy at the same offset. Pair-scoped channels can
 bind buffers, but `h.data` still selects local SMEM. Binding derives `commit_fence="smem_async"` for
