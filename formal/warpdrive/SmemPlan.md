@@ -9,7 +9,8 @@ every coordinate and byte of both BF16 layouts, and every 1024-byte-aligned K ba
 ## From declarations to bytes
 
 [`storage.py`](../../attn_gym/warpdrive/storage.py) allocates an owned buffer or
-recasts the *immediate parent's pointer*, without advancing it. Size and declared
+recasts the **root allocation's** byte-zero pointer, adding only the view's own
+composition offset. Size and declared
 alignment are checked against the ultimate **root**, not the immediate parent. A
 chain `A ← B ← C` may therefore have `B` smaller than `C`; `C` may use a different
 dtype and a stricter alignment than `B` if it still fits and aligns at `A`.
@@ -50,6 +51,7 @@ CuTeDSL's `cutlass/cute/core.py` and CUTLASS `include/cute/{pointer_swizzle,swiz
 
 | Interface | What a successful check proves |
 | --- | --- |
+| [`SmemStages.stageContract`](SmemStagesContract.md) | A whole family of aligned, in-bounds, ordered stage intervals exists under the static layout profile. |
 | `View.span_sound` | Every declared element byte for the queried slot lies in the returned half-open interval and in the original root allocation. |
 | `separate_sound` | A specified pair of stages cannot touch the same modeled byte, even for independently resolved views placed in the same address space. |
 | `otherStagesSeparate_sound` | Across two multi-stage views of equal depth, *every* pair of distinct stages is byte-disjoint. The conclusion requires no caller-supplied bound on the stage numbers. |
@@ -114,9 +116,9 @@ def observe(smem, buf, layout, table):
     if buf.name == "V":
         half = allocate(smem, replace(buf, name="Vhalf"),
                         cute.make_layout((8192, 3), stride=(1, 8192)), table)
-        probe = SimpleNamespace(_ws_smem={
+        probe = SimpleNamespace(_ws_results=SimpleNamespace(smem={
             "Vhalf": replace(half, channels=["kv"]), "K": replace(table["K"], channels=["kv"]),
-        })
+        }))
         print(alias._stage_alignment(probe, "Vhalf", "K").describe())
     return view
 
