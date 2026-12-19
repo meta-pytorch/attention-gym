@@ -8,17 +8,17 @@ open RasterWork
 
 inductive Along where | m | n
 
-private def swapShape : Along → Shape → Shape
+def swapShape : Along → Shape → Shape
   | .m, s => s | .n, s => ⟨s.n, s.m, s.l⟩
 
-private def swapTile : Along → Tile → Tile
+def swapTile : Along → Tile → Tile
   | .m, t => t | .n, t => ⟨t.n, t.m, t.l⟩
 
-private def indexStart (a b swizzle r : Nat) := (r / (min swizzle b * a)) * swizzle
+def indexStart (a b swizzle r : Nat) := (r / (min swizzle b * a)) * swizzle
 
 private def width (b swizzle start : Nat) := min swizzle (b - start)
 
-private def inBand (a start w r : Nat) : Nat × Nat :=
+def inBand (a start w r : Nat) : Nat × Nat :=
   let offset := r - start * a
   let row := offset / w
   (row, start + (offset - row * w))
@@ -145,11 +145,11 @@ private theorem plane_item {a b swizzle r : Nat} (hs : 0 < swizzle) (hr : r < b 
 private theorem area (d : Along) (s : Shape) : (swapShape d s).n * (swapShape d s).m = s.m * s.n := by
   cases d <;> simp [swapShape, Nat.mul_comm]
 
-private theorem oriented (d : Along) {s : Shape} {t : Tile} :
+theorem oriented (d : Along) {s : Shape} {t : Tile} :
     (swapShape d s).contains (swapTile d t) ↔ s.contains t := by
   cases d <;> simp [swapShape, swapTile, Shape.contains, and_left_comm]
 
-private theorem swap_twice (d : Along) (t : Tile) : swapTile d (swapTile d t) = t := by cases d <;> rfl
+theorem swap_twice (d : Along) (t : Tile) : swapTile d (swapTile d t) = t := by cases d <;> rfl
 
 /-- Every valid index decodes in range and can be recovered from its tile. -/
 theorem item_spec (d : Along) {s : Shape} {swizzle i : Nat} (hs : 0 < swizzle) (hi : i < s.count) :
@@ -206,14 +206,5 @@ theorem eachTileOnce (d : Along) {s : Shape} {swizzle grid : Nat} (hs : 0 < swiz
   refine ⟨turn, ⟨valid, hit ▸ decoded⟩, ?_⟩
   rintro other ⟨ok, visited⟩
   exact unique other ⟨ok, (item_spec d hs ok).2.symm.trans (congrArg (rank d s swizzle) visited)⟩
-
-/-- `2 × 10` with swizzle 8: only columns 8 and 9 remain. Keeping the nominal
-width changes a valid second-row tile into the nonexistent column 10. -/
-example : let s : Shape := ⟨2, 10, 1⟩
-    let wrong := fun i => inBand s.m (indexStart s.m s.n 8 i) 8 i
-    WorkCoverage.index (2 : Fin 4) 4 = 18 ∧ 18 < s.count ∧
-      item .m s 8 18 = ⟨1, 8, 0⟩ ∧ item .n ⟨10, 2, 1⟩ 8 18 = ⟨8, 1, 0⟩ ∧
-      wrong 18 = (0, 10) ∧ ¬ s.contains ⟨(wrong 18).1, (wrong 18).2, 0⟩ ∧
-      (∀ i : Fin s.count, wrong i ≠ (1, 8)) := by unfold Shape.contains; decide
 
 end Warpdrive.RasterBand
