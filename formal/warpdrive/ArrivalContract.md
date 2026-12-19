@@ -1,6 +1,6 @@
 # Does each barrier get the count it was initialized with?
 
-**Grade M, not independently reviewed.** [`ArrivalContract`](Warpdrive/Arrival/Spec.lean)
+**Grade M.** [`ArrivalContract`](Warpdrive/Arrival/Spec.lean)
 is a closed proposition, proved as [`Warpdrive.Arrival.arrivalContract`](Warpdrive/Arrival/Proof.lean).
 Fix one channel, FULL or EMPTY, one slot and one phase. For any admitted roster of sites
 and any CTA rank `d`, `programmed sites d` equals the number of occurrences of `d` in
@@ -14,7 +14,7 @@ commit mask selects exactly a listed destination, including no high bits.
 | `Tma`: one per arming CTA | One elected `arrive.expect_tx` per armed target. Copies contribute bytes, not arrivals. |
 | `Umma`: one per issuing CTA | One elected commit pays one ticket per set bit at completion. |
 
-**Input boundary** (Python revision `375cafa5`). `kernel.py:_bind`, role placement,
+**Input boundary** (Python revision `16e0087b`). `kernel.py:_bind`, role placement,
 `channels.py:Channel.slot_counts` and `cluster.py:derive_scope` resolve a row per sending
 instance/source CTA, with its slot, owner and targets already selected. `Admitted` requires
 nonempty spans, single-warp TMA/UMMA roles, duplicate-free in-range targets and equal width
@@ -28,11 +28,14 @@ It excludes named barriers, raw code, overrides, transaction bytes, visibility a
 **Evidence.** [`test_formal_arrival.py`](../../test/warpdrive/test_formal_arrival.py) replays
 `_signal` and `_arm` per warp, replacing device instructions with CPU observations. It checks
 recipients per source and payments against `_barrier_init_runs` for all active waiters, then
-compares the real counts with both Lean functions. Eight profiles cover JointGemm, clustered
+compares the real counts with both Lean functions. Eight kernels cover JointGemm, clustered
 PersistentGemm and scheduler relay, multicast, fixed `Consumer[Instance]`, rotation and exclusive
 ownership (270 active rank/slot checks, 34 distinct Lean comparisons). No PTX or GPU execution.
 [Controls](Warpdrive/Arrival/Controls.lean) drop JointGemm's 129th ticket, charge two idle
-warps, shift the pair mask by one, and exhibit an admitted change of owner.
+warps, shift the pair mask by one, and exhibit an admitted change of owner. Count mismatches
+also expose unequal widths, changed lane participation, two-warp TMA, duplicate thread
+targets and out-of-cluster UMMA bits. UMMA masks collapse duplicates, so they need no
+`Nodup`. A wide TMA payer alone can balance; its width restriction models source admission.
 
 ```bash
 export PATH=$HOME/.elan/bin:$PATH
