@@ -68,6 +68,49 @@ byte addresses **without modular wrap**. The roles of the sites are:
 a validly decoded poll using the index register as parity. These are operand facts, not
 proofs that a descriptor delivers 8192 bytes or that every counted lane arrives.
 
+## Which paths issue them?
+
+[`PtxLoop.reuseTurn`](Warpdrive/RingFifo/PtxLoop.lean) interprets **every line** from the
+producer header through its backedge (62–105), or the consumer header through its backedge
+(115–146). Unlike the arithmetic slice, the local-turn theorem checks that code *between*
+selected sites does not change the result. All word and predicate inputs are arbitrary,
+subject only to the index, phase and arena bounds above. Every completed turn has the
+following trace; both continue and exit edges get the actual countdown predicate.
+
+| Lane | Local ring trace, in order |
+| --- | --- |
+| Producer | EMPTY poll packet **iff the old `wrapped` bit is true**; arm FULL iff this lane wins election 1; issue the copy to FULL iff it wins election 2. The two winners need not be the same lane. |
+| Consumer | FULL poll packet; proxy fence; one EMPTY arrival. Both paths through the lane-zero payload read rejoin before the fence. |
+
+A packet means any finite number of failed polls followed by one successful poll, all on
+the same address and parity. `completedPolls` proves this characterization from probe and
+branch microsteps. It does **not** assert there is a successful poll. `tokenize` folds the
+wait gadget only when the braces, local declaration, local label, poll, ordinary `@!P1`
+retry and end of scope match. `link` accepts forward jumps to unique labels and a final
+conditional backedge to the header. Unsupported lines or targets reject the region.
+
+The semantics projects onto one lane's integer registers and ring issues. It treats
+`elect.sync` results as independent choices, captures a conversion from a shared load as
+an arbitrary destination word, and pins the forms of the other non-ring instructions
+that do not write these register banks. It does not make potentially faulting accesses
+safe or supply the memory effects of a TMA copy. These choices, the instruction decoder,
+the tiny forward linker and their interpretation are the parts to review against PTX 9.4.
+The normalizer used *in the proof* is not an oracle: Lean checks definitional equality
+with `decodeTurn`.
+
+[`PtxAdmission.ringAdmission`](Warpdrive/RingFifo/PtxAdmission.lean) connects the local path
+to the actual `Step.acquire` or `Step.wait` constructor. Its premises are explicit: the
+held-or-next cursor matches at the header, the end is free, and a successful poll at the
+computed physical address means `B.passes` for the abstract barrier at admission. First
+use needs no EMPTY observation. `commit` and `release` are **not** derived from per-lane
+issues: the missing refinement is from elected transactions and joined arrivals, including
+asynchronous completion, to the counts the FIFO model observes.
+
+**Path controls.** `wrongSkip` replaces `not.pred` with `mov.pred`: valid PTX now polls
+parity 1 on the very first acquire. `hiddenClobber` leaves the cursor slice unchanged but
+clobbers its phase on the elected copy path; only that whole-turn path fails. Inverting
+the scoped retry polarity or branching outside the checked region rejects the region.
+
 ## Evidence and trust
 
 - **Proved for the decoded slices:** the byte/line identity, successful decode, arithmetic,
@@ -75,10 +118,14 @@ proofs that a descriptor delivers 8192 bytes or that every counted lane arrives.
   grade F **for that fragment property only**. Under the strict [Verified.md](Verified.md)
   definition there is **no grade-F kernel clause**: the quantifier is over inputs to a
   local straight-line fragment, not all reachable traces of the module.
-- **Still a reviewed slice selection:** the endpoints and live-ins/outs in the table are
-  identified by inspection. Other code could clobber them, skip a selected line, or never
-  enter the loop. The arithmetic theorem alone cannot exclude that. The ring/queue model
-  remains M; the existing bounded all-lane extraction in [Reuse.md](Reuse.md) is C.
+- **Local path evidence:** for the two reuse header-to-backedge intervals the same
+  closed, artifact-linked fragment reasoning covers every completed path under the
+  per-lane issue semantics. The choice of role intervals, entry into the headers from
+  dispatch, arena provenance (`%r1`), and the treatment of memory and async operations
+  are not proved by the decoder. For GEMM, selection/noninterference of the arithmetic
+  sites is still by inspection. The abstract ring/queue and conditional barrier
+  interpretation remain M; the existing bounded all-lane PTX extraction in
+  [Reuse.md](Reuse.md) is C. No host-plan (H) or observed (O) result is needed here.
 - Trust Lean 4.19.0 and its kernel, the file input to `include_str`, the identification of
   those files with the assembler input, and the transcription of the supported opcode
   meanings from PTX 9.4. No `native_decide`, Python, PTX toolchain, GPU run or hardware
