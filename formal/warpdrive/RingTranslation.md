@@ -82,6 +82,11 @@ following trace; both continue and exit edges get the actual countdown predicate
 | Producer | EMPTY poll packet **iff the old `wrapped` bit is true**; arm FULL iff this lane wins election 1; issue the copy to FULL iff it wins election 2. The two winners need not be the same lane. |
 | Consumer | FULL poll packet; proxy fence; one EMPTY arrival. Both paths through the lane-zero payload read rejoin before the fence. |
 
+[`PtxTrace.prefixReplay`](Warpdrive/RingFifo/PtxTrace.lean) composes those turns. For a
+prefix of **any length** that takes the intervening backedges, replay on only the initial
+base, `(index,phase)`, wrapped bit and lane choices produces *exactly* the issued traces
+and final cursor. The arena base is preserved, not supplied anew on each iteration.
+
 A packet means any finite number of failed polls followed by one successful poll, all on
 the same address and parity. `completedPolls` proves this characterization from probe and
 branch microsteps. It does **not** assert there is a successful poll. `tokenize` folds the
@@ -113,14 +118,22 @@ the scoped retry polarity or branching outside the checked region rejects the re
 
 ## Evidence and trust
 
+[`WitnessDecode`](Warpdrive/WitnessDecode.lean) already pins both whole `tma-toy` variants
+to a typed rendering. [`CursorLowering`](Warpdrive/CursorLowering.lean) executes its
+selected arithmetic, and `Admission.firstWaitOutsideWindow` locates the default first
+EMPTY operand. [`Ptx94`](Warpdrive/Ptx94.lean) and [`TmaWitness`](Warpdrive/TmaWitness.lean)
+prove ordering from an admitted **phase-model run** and explicit interpretation laws,
+not from every execution of these different reuse bytes. `ringAdmission` does not import
+those conclusions as an ISA semantics.
+
 - **Proved for the decoded slices:** the byte/line identity, successful decode, arithmetic,
-  and reuse flag equalities above are closed Lean facts. They have the artifact link of
-  grade F **for that fragment property only**. Under the strict [Verified.md](Verified.md)
-  definition there is **no grade-F kernel clause**: the quantifier is over inputs to a
-  local straight-line fragment, not all reachable traces of the module.
-- **Local path evidence:** for the two reuse header-to-backedge intervals the same
-  closed, artifact-linked fragment reasoning covers every completed path under the
-  per-lane issue semantics. The choice of role intervals, entry into the headers from
+  and reuse flag equalities above are closed Lean facts, not a grade-C checker verdict.
+  These are all-input correctness proofs for the decoded fragments. Under the strict
+  [Verified.md](Verified.md) grading of **kernel clauses**, do not report them as F:
+  they do not quantify over all reachable traces of either entire module.
+- **Local path evidence:** for the two reuse header-to-backedge intervals, the same
+  artifact-linked fragment reasoning covers every completed path and every finite
+  prefix of completed turns under the per-lane issue semantics. The choice of role intervals, entry into the headers from
   dispatch, arena provenance (`%r1`), and the treatment of memory and async operations
   are not proved by the decoder. For GEMM, selection/noninterference of the arithmetic
   sites is still by inspection. The abstract ring/queue and conditional barrier

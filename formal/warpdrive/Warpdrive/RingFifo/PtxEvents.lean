@@ -99,14 +99,19 @@ def atSite (src : List String) (k : Point) (s : Regs) : Option Issue := do
   let site ← decodeSite (← src[k.line - 1]?)
   project src k.prelude s (fun t => site.issue t)
 
-def expected (k : Point) (s : Regs) : Issue :=
-  let full := (s.r 1).toNat + 8 * (k.index s).toNat
+def Point.operands (k : Point) (base index phase : Nat) : Issue :=
+  let full := base + 8 * index
   let empty := full + 16
   match k with
   | .initFull => .init full 1 | .initEmpty => .init empty 32 | .initFence => .initFence
-  | .emptyPoll => .poll empty (s.r 36).toNat 10000000
+  | .emptyPoll => .poll empty phase 10000000
   | .armFull => .arm full 8192 | .issueFull => .copy full
-  | .fullPoll => .poll full (s.r 39).toNat 10000000 | .returnEmpty => .arrive empty 1
+  | .fullPoll => .poll full phase 10000000 | .returnEmpty => .arrive empty 1
+
+def expected (k : Point) (s : Regs) : Issue :=
+  let phase := match k with
+    | .emptyPoll => (s.r 36).toNat | .fullPoll => (s.r 39).toNat | _ => 0
+  k.operands (s.r 1).toNat (k.index s).toNat phase
 
 private theorem stageAddress (b i : Word) (off : Nat) (fit : b.toNat + 32 ≤ 2^32)
     (hi : i.toNat < 2) (ho : off ≤ 16) :

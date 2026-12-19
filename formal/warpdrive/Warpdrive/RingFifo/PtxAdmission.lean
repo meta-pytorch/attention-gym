@@ -49,14 +49,14 @@ theorem ringAdmission {B : Barrier} {q : State} {r : Role} {o : Choices} {s : Re
     have seen : .polls o.failedPolls (expected .emptyPoll s) ∈ t.events := by
       rw [log]; apply List.mem_map.mpr
       exact ⟨.poll .emptyPoll, by simp [marks, hdr.wrapped rfl, wrapped], rfl⟩
-    exact poll.empty _ (idx ▸ hdr.indexBound) _ _ _ (by simpa [expected, Point.index, idx, phase] using seen)
+    exact poll.empty _ (idx ▸ hdr.indexBound) _ _ _ (by simpa [expected, Point.operands, Point.index, idx, phase] using seen)
   | consumer =>
     change (s.r 40).toNat = q.cIndex at idx
     change (s.r 39).toNat = q.cPhase at phase
     apply Step.wait free
     have seen : .polls o.failedPolls (expected .fullPoll s) ∈ t.events := by
       rw [log]; exact List.mem_map.mpr ⟨.poll .fullPoll, by simp [marks], rfl⟩
-    exact poll.full _ (idx ▸ hdr.indexBound) _ _ _ (by simpa [expected, Point.index, idx, phase] using seen)
+    exact poll.full _ (idx ▸ hdr.indexBound) _ _ _ (by simpa [expected, Point.operands, Point.index, idx, phase] using seen)
 
 #print axioms ringAdmission
 
