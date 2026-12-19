@@ -37,15 +37,12 @@ PATH="$PWD/../../agent_space/toolchains/lean-4.19.0-linux_aarch64/bin:$PATH" \
 | `pairRequires s k m t` | some rule of `matching_rules(s, m, t)` has kind `k` |
 | `required` | `required`, in `FENCE_KINDS` order |
 | `defaultAccess` | `default_access` |
-| `derived` | `derived_fences`; `Channel.smem` stands for `payload=` or `buffer=` |
+| `derived` | `derived_fences`; `Channel.smem` stands for bound `buffer=` storage |
 | `Channel.fences` | `Channel.fences` in [`channels.py`](../../attn_gym/warpdrive/channels.py), derived values only |
 
-The transcription was compared once against the Python by enumeration: 72 single-pair
-`required` results over both storages, 2 all-pairs results for kind order, and 168
-`derived_fences` results (4 producers × 7 consumer sets × storage declared or not × 3
-`external` settings, with `payload=` and `buffer=` agreeing). The 242 lines were identical.
-The two scratch scripts live in the gitignored `agent_space/fence_policy/`, so this is not a
-regression test. `fences.check` (the trace-time check of explicit overrides) is not modelled.
+The [fence contract](FenceContract.md) reuses this selector for a closed, per-role statement
+and a CPU regression against `required`, `derived_fences` and `Channel.fences`. It does not
+model `fences.check` (the trace-time check of explicit overrides).
 
 Proved about the transcription:
 
