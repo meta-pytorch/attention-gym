@@ -729,8 +729,9 @@ The current fused KDA kernel requires key and value dimensions of 128; GDN suppo
 A pool may pad the stride between slots, and the count tensor may be shaped `[num_slots, 1]`
 or `[num_slots]`.
 
-Replay runs on either chunk backend. Triton kernels maintain the replay caches for both, and the
-prefix and tail chunk passes run on the backend that `kernel_options["backend"]` selects. The
+Replay runs on either chunk backend. Triton kernels maintain the replay caches for both (warpdrive
+one-token decode appends its token in its own kernel), and the prefix and tail chunk passes run
+on the backend that `kernel_options["backend"]` selects. The
 result reproduces that backend's `chunk_kda` or `chunk_gdn` over the whole stream bit for bit
 when the inputs are equal and both calls run the same plan:
 
@@ -753,6 +754,16 @@ when the inputs are equal and both calls run the same plan:
   or `chunk_gdn` call with a different batch composition or sequence length unless both calls set
   `batch_invariant=True`
   ([Determinism](determinism.md#warpdrive-chunk-kernels)).
+
+On warpdrive, one-token GDN decode (dense `[B, 1, ...]` inputs) skips the chunk replay: a
+Triton kernel advances the counts, then one CuTeDSL kernel computes only the new token's row of
+the replayed chunk, appends the token to the replay buffer and, when the chunk completes,
+updates the pool and checkpoint. Its bits equal the chunk replay's, with either
+`batch_invariant` value, up to the sign of exact zeros; this was verified on GB200 (SM100). It
+needs 16-byte aligned rows in the pool and the Q/K/V replay buffers, as `slot_layout`
+allocations give; other layouts run the chunk replay. With 16 key heads, 32 value heads, `K = V
+= 128` and 128 sequences on a GB200, a decode step in a CUDA graph averages 69 us with a BF16
+pool and 105 us with an FP32 pool, against 199 us and 229 us for the chunk replay.
 
 ### Warpdrive chunk KDA
 

@@ -5,14 +5,16 @@
 ``state_cache`` holds each slot's state at its last complete 64-token chunk boundary and
 ``replay_state`` the unfinished suffix (see ``paged_chunk_kda`` and ``paged_chunk_gdn``).
 The Triton replay-cache kernels manage the 64-token tail buffer and per-sequence ``write_state``
-masks; a chunk backend supplies only ``paged_forward`` below, which reads and conditionally
-advances ``state_cache`` in place. Because both backends' chunk forwards are prefix-invariant and
+masks; a chunk backend supplies ``paged_forward`` below, which reads and conditionally
+advances ``state_cache`` in place, and may supply a ``decode_forward`` that replaces the chunk
+replay of one-token decode. Because both backends' chunk forwards are prefix-invariant and
 restart exactly from an FP32 boundary state, replay reproduces the backend's ``chunk_kda`` or
 ``chunk_gdn`` over the whole stream whenever both run the same plan (docs/linear.md).
 """
 
 from __future__ import annotations
 
+from functools import partial
 from typing import Protocol
 
 import torch
@@ -56,6 +58,29 @@ class PagedChunkForward(Protocol):
     ) -> torch.Tensor: ...
 
 
+class ReplayDecodeForward(Protocol):
+    """A one-token replay decode: appends each sequence's token to its replay tail, advances the
+    counts and, when the token completes a 64-token chunk, the state pool and its optional
+    checkpoint. Inputs are BF16 Q/K/V and FP32 gate/beta shaped ``[B, 1, ...]``; returns the
+    ``[B, 1, H, V]`` output in V's dtype, bitwise equal (up to the sign of exact zeros) to
+    ``replay_decode_by_chunk_forward`` over the backend's paged forward."""
+
+    def __call__(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        gate: torch.Tensor,
+        beta: torch.Tensor,
+        state_cache: torch.Tensor,
+        state_indices: torch.Tensor,
+        replay_state: ReplayState,
+        *,
+        has_initial_state: torch.Tensor | None,
+        state_checkpoints: StateCheckpoints | None,
+    ) -> torch.Tensor: ...
+
+
 def replay_chunk_capacity(num_sequences: int) -> int:
     """Bound the 64-token replay pass (one row per request) so callers check grid Y before mutation."""
     return chunk_capacity(num_sequences * _CHUNK_SIZE, num_sequences, _CHUNK_SIZE)
@@ -75,9 +100,11 @@ def replay_paged_chunk_forward(
     has_initial_state: torch.Tensor | None,
     paged_forward: PagedChunkForward,
     state_checkpoints: StateCheckpoints | None = None,
+    decode_forward: ReplayDecodeForward | None = None,
 ) -> torch.Tensor:
     """Run plain paged forward when ``replay_state`` is absent, otherwise replay-backed decode
-    (one token per dense batch row) or streaming prefill.
+    (one token per dense batch row) or streaming prefill. A backend's ``decode_forward``
+    replaces the chunk replay of decode.
 
     Checkpoint positions count new tokens only. With replay, the state pool receives the last
     complete chunk boundary at or before the requested position, if one was completed during
@@ -98,56 +125,17 @@ def replay_paged_chunk_forward(
         )
     replay_q, replay_k, replay_v, replay_gate, replay_beta, replay_count = replay_state
     if cu_seqlens is None and q.shape[1] == 1:
-        (
-            active_q,
-            active_k,
-            active_v,
-            active_gate,
-            active_beta,
-            active_counts,
-            write_state,
-            paged_checkpoint_positions,
-            paged_checkpoint_slots,
-        ) = chunk_replay_decode_prepare_op(
-            q.to(torch.bfloat16),
-            k.to(torch.bfloat16),
-            v.to(torch.bfloat16),
-            gate.float(),
-            beta.float(),
-            state_cache,
-            replay_q,
-            replay_k,
-            replay_v,
-            replay_gate,
-            replay_beta,
-            replay_count,
-            state_indices,
-            has_initial_state,
-            *state_checkpoint_op_args(state_checkpoints),
-        )
-        decode_checkpoints = None
-        if state_checkpoints is not None:
-            decode_checkpoints = StateCheckpoints(
-                state_checkpoints.state_pool,
-                paged_checkpoint_positions,
-                paged_checkpoint_slots,
-            )
-        output = paged_forward(
-            active_q,
-            active_k,
-            active_v,
-            active_gate,
-            active_beta,
+        inputs = (q.to(torch.bfloat16), k.to(torch.bfloat16), v.to(torch.bfloat16), gate.float(), beta.float())
+        decode = decode_forward or partial(replay_decode_by_chunk_forward, paged_forward=paged_forward)
+        output = decode(
+            *inputs,
             state_cache,
             state_indices,
-            cu_seqlens=None,
+            replay_state,
             has_initial_state=has_initial_state,
-            state_checkpoints=decode_checkpoints,
-            write_state=write_state,
+            state_checkpoints=state_checkpoints,
         )
-        # A gather, not advanced indexing: it traces with fake CUDA tensors (#890).
-        token_indices = active_counts.to(torch.int64).reshape(-1, 1, 1, 1)
-        return output.gather(1, token_indices.expand(-1, 1, output.shape[2], output.shape[3])).to(q.dtype)
+        return output.to(q.dtype)
 
     if cu_seqlens is None:
         cu_seqlens = dense_cu_seqlens(q.shape[0], q.shape[1], q.device)
@@ -238,6 +226,75 @@ def replay_paged_chunk_forward(
     )
 
 
+def replay_decode_by_chunk_forward(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    gate: torch.Tensor,
+    beta: torch.Tensor,
+    state_cache: torch.Tensor,
+    state_indices: torch.Tensor,
+    replay_state: ReplayState,
+    *,
+    has_initial_state: torch.Tensor | None,
+    state_checkpoints: StateCheckpoints | None,
+    paged_forward: PagedChunkForward,
+) -> torch.Tensor:
+    """One-token replay decode by the backend's paged forward over each slot's whole replayed
+    chunk, keeping the row of the new token (the ``ReplayDecodeForward`` contract)."""
+    replay_q, replay_k, replay_v, replay_gate, replay_beta, replay_count = replay_state
+    (
+        active_q,
+        active_k,
+        active_v,
+        active_gate,
+        active_beta,
+        active_counts,
+        write_state,
+        paged_checkpoint_positions,
+        paged_checkpoint_slots,
+    ) = chunk_replay_decode_prepare_op(
+        q,
+        k,
+        v,
+        gate,
+        beta,
+        state_cache,
+        replay_q,
+        replay_k,
+        replay_v,
+        replay_gate,
+        replay_beta,
+        replay_count,
+        state_indices,
+        has_initial_state,
+        *state_checkpoint_op_args(state_checkpoints),
+    )
+    decode_checkpoints = None
+    if state_checkpoints is not None:
+        decode_checkpoints = StateCheckpoints(
+            state_checkpoints.state_pool,
+            paged_checkpoint_positions,
+            paged_checkpoint_slots,
+        )
+    output = paged_forward(
+        active_q,
+        active_k,
+        active_v,
+        active_gate,
+        active_beta,
+        state_cache,
+        state_indices,
+        cu_seqlens=None,
+        has_initial_state=has_initial_state,
+        state_checkpoints=decode_checkpoints,
+        write_state=write_state,
+    )
+    # A gather, not advanced indexing: it traces with fake CUDA tensors (#890).
+    token_indices = active_counts.to(torch.int64).reshape(-1, 1, 1, 1)
+    return output.gather(1, token_indices.expand(-1, 1, output.shape[2], output.shape[3]))
+
+
 def copy_replay_tails(
     replay_state: ReplayState,
     inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
@@ -286,4 +343,10 @@ def copy_replay_tails(
     )
 
 
-__all__ = ["copy_replay_tails", "replay_chunk_capacity", "replay_paged_chunk_forward"]
+__all__ = [
+    "ReplayDecodeForward",
+    "copy_replay_tails",
+    "replay_chunk_capacity",
+    "replay_decode_by_chunk_forward",
+    "replay_paged_chunk_forward",
+]

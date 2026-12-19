@@ -16,10 +16,11 @@ from attn_gym.linear._delta_rule.validation import require_inference_only, track
 from attn_gym.linear._delta_rule.wd_support import HEAD_DIMS, IO_DTYPE_NAMES
 from attn_gym.linear._delta_rule.wd_support import entry_state_rows as _entry_state_rows
 from attn_gym.linear.gdn.impl.warpdrive_ops import (
+    _paged_chunk_state_forward,
     chunk_gdn_warpdrive_packed_bwd_op,
     chunk_gdn_warpdrive_packed_bwd_with_state_op,
     chunk_gdn_warpdrive_packed_fwd_op,
-    chunk_gdn_warpdrive_packed_fwd_paged_op,
+    chunk_gdn_warpdrive_replay_decode_op,
     validate_warpdrive_available,
 )
 from attn_gym.linear.types import ReplayState, StateCheckpoints
@@ -238,7 +239,7 @@ def paged_chunk_forward(
         "paged_chunk_gdn is inference-only; call under torch.no_grad() or torch.inference_mode()",
     )
     validate_warpdrive_constraints(q, k, value)
-    paged_forward = partial(_paged_chunk_state_forward, scale=scale, batch_invariant=batch_invariant)
+    options = {"scale": scale, "batch_invariant": batch_invariant}
     return replay_paged_chunk_forward(
         q,
         k,
@@ -250,12 +251,13 @@ def paged_chunk_forward(
         replay_state,
         cu_seqlens=cu_seqlens,
         has_initial_state=has_initial_state,
-        paged_forward=paged_forward,
+        paged_forward=partial(_paged_chunk_state_forward, **options),
         state_checkpoints=state_checkpoints,
+        decode_forward=partial(_replay_decode, **options),
     )
 
 
-def _paged_chunk_state_forward(
+def _replay_decode(
     q: Tensor,
     k: Tensor,
     value: Tensor,
@@ -263,38 +265,29 @@ def _paged_chunk_state_forward(
     beta: Tensor,
     state_cache: Tensor,
     state_indices: Tensor,
+    replay_state: ReplayState,
     *,
-    cu_seqlens: Tensor | None,
     has_initial_state: Tensor | None,
+    state_checkpoints: StateCheckpoints | None,
     scale: float,
     batch_invariant: bool,
-    state_checkpoints: StateCheckpoints | None = None,
-    write_state: Tensor | None = None,
 ) -> Tensor:
-    """Advance selected state-cache slots with the paged warpdrive GDN forward."""
-    batch = q.shape[0]
-    output_shape = value.shape
-    if cu_seqlens is None:
-        cu_seqlens, q, k, value, gate, beta = pack_dense_batch(q, k, value, gate, beta)
-    elif batch != 1:
-        raise ValueError("packed cu_seqlens require q to have batch size one")
-
-    output = chunk_gdn_warpdrive_packed_fwd_paged_op(
+    """One-token replay decode (``replay.ReplayDecodeForward``) by the row-j kernel, or by the
+    chunk replay when the pool or replay rows are not 16-byte vectors."""
+    return chunk_gdn_warpdrive_replay_decode_op(
         q,
         k,
         value,
         gate,
         beta,
         state_cache,
+        *replay_state,
         state_indices,
         has_initial_state,
-        cu_seqlens,
         scale,
         batch_invariant,
         *state_checkpoint_op_args(state_checkpoints),
-        write_state,
     )
-    return output.reshape(output_shape)
 
 
 __all__ = [

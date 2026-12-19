@@ -1533,16 +1533,26 @@ def decay_tile(sG, g_idx, rows, lane, mask_zero):
 
 
 @cute.jit
-def store_scaled(tile_addr, st_row, col0, vals, decay, factors, dtype: cutlass.Constexpr):
+def store_scaled(
+    tile_addr,
+    st_row,
+    col0,
+    vals,
+    decay,
+    factors,
+    dtype: cutlass.Constexpr,
+    blocks: cutlass.Constexpr[int] = B_T // 16,
+):
     """``vals * decay * factor`` (factor per value pair) as 16-bit, stmatrix into row ``st_row``
-    of a swizzled 64 x 64 tile (the 16 x 64 band of one 16x256b fragment)."""
+    of a swizzled 64 x 64 tile (the 16 x 64 band of one 16x256b fragment). Only the first
+    ``blocks`` 16-column blocks are stored."""
     pack = []
-    for k in cutlass.range_constexpr(16):
+    for k in cutlass.range_constexpr(4 * blocks):
         p0, p1 = fmul2(vals[2 * k], vals[2 * k + 1], decay[2 * k], decay[2 * k + 1])
         f = factors[k]
         v0, v1 = fmul2(p0, p1, f, f)
         pack.append(fp32_to_fp16(v0, v1, dtype=dtype))
-    for c in cutlass.range_constexpr(B_T // 16):
+    for c in cutlass.range_constexpr(blocks):
         off = st_row * B_T + swizzle_xor_128b(st_row, col0 + c * 16)
         stmatrix(tile_addr + off * 2, pack[c * 4 : c * 4 + 4])
 

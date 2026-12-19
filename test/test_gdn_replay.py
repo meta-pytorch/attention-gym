@@ -767,3 +767,275 @@ def test_gdn_replay_decode_kernels_reuse_compiles_across_batch_sizes(cuda: None,
         paged_chunk_gdn(*inputs, pool, slots, replay_state=replay, kernel_options=opts)
     assert triton_compiles.get("_prepare_decode_counts_kernel", 0) == 0
     assert triton_compiles.get("_update_and_gather_kernel", 0) == 0
+
+
+def _decode_kernel():
+    pytest.importorskip("cutlass")
+    from attn_gym.linear._delta_rule.warpdrive import gdn_replay_decode
+
+    return gdn_replay_decode
+
+
+def _shift_by_one_element(tensor: torch.Tensor) -> torch.Tensor:
+    """The same values one element past a fresh allocation: element-aligned rows the row-j
+    kernel declines."""
+    base = tensor.new_empty(tensor.numel() + 1)
+    shifted = base[1:].view(tensor.shape)
+    shifted.copy_(tensor)
+    return shifted
+
+
+def _gapped(tensor: torch.Tensor) -> torch.Tensor:
+    """The same values as the second half of a fused projection's rows (gapped outer strides)."""
+    fused = tensor.new_zeros(*tensor.shape[:-1], 2 * tensor.shape[-1])
+    fused[..., tensor.shape[-1] :] = tensor
+    return fused[..., tensor.shape[-1] :]
+
+
+def _chunk_replay_decode(*args, batch_invariant: bool = True, **kwargs) -> torch.Tensor:
+    """The warpdrive replay decode by the chunk replay, the oracle of the row-j kernel."""
+    from functools import partial
+
+    from attn_gym.linear._delta_rule.replay import replay_paged_chunk_forward
+    from attn_gym.linear.gdn.impl.warpdrive_ops import _paged_chunk_state_forward
+
+    paged_forward = partial(_paged_chunk_state_forward, scale=0.3, batch_invariant=batch_invariant)
+    return replay_paged_chunk_forward(*args, cu_seqlens=None, paged_forward=paged_forward, **kwargs)
+
+
+def _assert_live_replay_equal(actual: ReplayState, expected: ReplayState) -> None:
+    """Counts and the tail rows a later step reads; the chunk replay also writes dead row 63."""
+    assert torch.equal(actual.count, expected.count)
+    live = torch.arange(64, device="cuda") < expected.count
+    for got, want in zip(actual[:-1], expected[:-1], strict=True):
+        assert torch.equal(got[live].view(torch.uint8), want[live].view(torch.uint8))
+
+
+@pytest.mark.parametrize(
+    "pool_dtype,head_dim,checkpoint_dtype,has_initial_state,misaligned",
+    [
+        (torch.bfloat16, 128, torch.float32, True, None),
+        (torch.float32, 128, torch.bfloat16, True, None),
+        (torch.bfloat16, 64, torch.bfloat16, True, None),
+        (torch.float32, 64, None, False, None),
+        (torch.float32, 128, torch.float32, True, "replay"),
+        (torch.bfloat16, 128, None, True, "pool"),
+    ],
+    ids=[
+        "bf16_pool",
+        "fp32_pool_bf16_checkpoints",
+        "d64_bf16_pool",
+        "d64_no_initial_state",
+        "misaligned_replay",
+        "misaligned_pool",
+    ],
+)
+@torch.no_grad()
+def test_gdn_warpdrive_replay_decode_matches_chunk_replay(
+    requires_blackwell: None,
+    pool_dtype: torch.dtype,
+    head_dim: int,
+    checkpoint_dtype: torch.dtype | None,
+    has_initial_state: bool,
+    misaligned: str | None,
+) -> None:
+    """The row-j decode kernel leaves output, pool, checkpoints and every replay row a later step
+    reads bitwise equal to the chunk replay, through null and fresh slots, a mid-chunk reset, a
+    completed chunk, grouped heads and gapped inputs. Element-aligned pool or replay rows take the
+    chunk replay."""
+    compile_fn = _decode_kernel().compile_gdn_replay_decode
+    batch, num_slots, key_heads, value_heads = 4, 6, 2, 4
+    torch.manual_seed(5)
+    pool = (torch.randn(num_slots, value_heads, head_dim, head_dim, device="cuda") * 0.25).to(pool_dtype)
+    replay = _make_replay(num_slots, key_heads=key_heads, value_heads=value_heads, head_dim=head_dim)
+    pools = [_shift_by_one_element(pool) if misaligned == "pool" else pool.clone(), pool]
+    replays = [_clone_replay(replay), replay]
+    if misaligned == "replay":
+        replays[0] = ReplayState(*(_shift_by_one_element(t) for t in replay[:3]), *_clone_replay(replay)[3:])
+    checkpoint_pools = [
+        torch.full((4, value_heads, head_dim, head_dim), -7.0, device="cuda", dtype=checkpoint_dtype or torch.float32)
+        for _ in range(2)
+    ]
+    state_indices = _int32([0, 2, 3, 5])  # slot 0 pads its row
+    info = compile_fn.cache_info()
+    launches_before = info.hits + info.misses
+    for step in range(66):  # one completed chunk, then one token of the next
+        inputs = make_gdn_test_inputs(
+            1, batch=batch, key_heads=key_heads, value_heads=value_heads, key_dim=head_dim, seed=300 + step
+        )
+        q, k, v = (_gapped(x.to(torch.bfloat16)) for x in inputs[:3])
+        gate, beta = inputs[3:5]
+        fresh = None
+        if has_initial_state:
+            fresh = torch.ones(batch, device="cuda", dtype=torch.bool)
+            fresh[1] = step != 0
+            fresh[2] = step != 17
+            if step in (0, 17):  # a fresh slot's stale state is never read
+                for pool_ in pools:
+                    pool_[state_indices[1 if step == 0 else 2]] = float("nan")
+        checkpoints = [None, None]
+        if checkpoint_dtype is not None:
+            # Rows 1 and 3 complete their chunk at step 63; a positive destination elsewhere is invalid.
+            slots = _int32([0, 2, 0, 3] if step == 63 else [0] * batch)
+            checkpoints = [StateCheckpoints(p, _int32([1] * batch), slots) for p in checkpoint_pools]
+        actual = paged_chunk_gdn(
+            q, k, v, gate, beta, pools[0], state_indices, has_initial_state=fresh, scale=0.3,
+            kernel_options={"backend": "warpdrive", "batch_invariant": True}, replay_state=replays[0],
+            state_checkpoints=checkpoints[0],
+        )  # fmt: skip
+        expected = _chunk_replay_decode(
+            q, k, v, gate, beta, pools[1], state_indices, replays[1], has_initial_state=fresh,
+            state_checkpoints=checkpoints[1],
+        )  # fmt: skip
+        assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8)), step
+        if step == 62:  # every live row before the completed slots restart their tails
+            _assert_live_replay_equal(replays[0], replays[1])
+    assert torch.equal(pools[0].view(torch.uint8), pools[1].view(torch.uint8))
+    _assert_live_replay_equal(replays[0], replays[1])
+    if checkpoint_dtype is not None:
+        assert torch.equal(checkpoint_pools[0].view(torch.uint8), checkpoint_pools[1].view(torch.uint8))
+        published = (checkpoint_pools[0] != -7.0).flatten(1).any(1).tolist()
+        assert published == [False, False, True, True]
+    info = compile_fn.cache_info()
+    assert (info.hits + info.misses > launches_before) == (misaligned is None)
+
+
+@pytest.mark.parametrize("batch_invariant", [True, False])
+@torch.no_grad()
+def test_gdn_warpdrive_replay_decode_matches_chunk_replay_at_block_edges(
+    requires_blackwell: None, batch_invariant: bool
+) -> None:
+    """One decode step at every token-block edge, with underflowing gates, values scaled by
+    2**20 and 2**-20, and zero queries, matches the chunk replay. Enough sequences that the chunk
+    replay takes its unsplit value-width plan, which the small batches elsewhere do not reach.
+    Outputs compare by value: exact zeros may differ in sign."""
+    _decode_kernel()
+    edges = (0, 15, 16, 31, 32, 47, 48, 62, 63)
+    batch = 5 * len(edges)  # 180 (sequence, value head) pairs: an unsplit value width up to 359 SMs
+    torch.manual_seed(11)
+    replay = _make_replay(
+        batch + 1, key_heads=2, value_heads=4, counts=[0] + [edges[i % len(edges)] for i in range(batch)]
+    )
+    replay.q.copy_(torch.randn_like(replay.q, dtype=torch.float32))
+    replay.k.copy_(torch.nn.functional.normalize(torch.randn_like(replay.k, dtype=torch.float32), dim=-1))
+    replay.v.copy_(torch.randn_like(replay.v, dtype=torch.float32))
+    replay.gate.copy_(-torch.rand_like(replay.gate) * 0.2)
+    replay.gate[1::3, ::7] = -40.0  # exp2 of the cumulative gate underflows past these tokens
+    replay.beta.copy_(torch.rand_like(replay.beta))
+    magnitude = 2.0 ** torch.tensor([20.0, -20.0, 0.0], device="cuda").repeat(batch // 3 + 1)[: batch + 1]
+    replay.v.mul_(magnitude.view(-1, 1, 1, 1).to(torch.bfloat16))
+    pool = torch.randn(batch + 1, 4, 128, 128, device="cuda") * magnitude.view(-1, 1, 1, 1)
+    q, k, v, gate, beta = make_gdn_test_inputs(1, batch=batch, key_heads=2, value_heads=4, seed=17)[:5]
+    q, k, v = (x.to(torch.bfloat16) for x in (q, k, v))
+    q[::5] = 0
+    slots = torch.arange(1, batch + 1, device="cuda", dtype=torch.int32)
+    pools, replays = [pool.clone(), pool], [_clone_replay(replay), replay]
+    actual = paged_chunk_gdn(
+        q, k, v, gate, beta, pools[0], slots, scale=0.3, replay_state=replays[0],
+        kernel_options={"backend": "warpdrive", "batch_invariant": batch_invariant},
+    )  # fmt: skip
+    expected = _chunk_replay_decode(
+        q, k, v, gate, beta, pools[1], slots, replays[1], has_initial_state=None, batch_invariant=batch_invariant
+    )
+    assert torch.isfinite(expected).all()
+    assert torch.equal(actual, expected)
+    assert torch.equal(pools[0], pools[1])
+    _assert_live_replay_equal(replays[0], replays[1])
+
+
+@pytest.mark.parametrize("permuted", [False, True], ids=["compact", "permuted"])
+@pytest.mark.parametrize("with_checkpoints", [False, True])
+@torch.no_grad()
+def test_gdn_warpdrive_replay_decode_opcheck(requires_blackwell: None, with_checkpoints: bool, permuted: bool) -> None:
+    """The row-j decode op passes opcheck with grouped heads, a completing row, and compact or
+    permuted layouts of every input."""
+    _decode_kernel()
+    from attn_gym.linear.gdn.impl.warpdrive_ops import chunk_gdn_warpdrive_replay_decode_op
+
+    def heads_major(tensor: torch.Tensor) -> torch.Tensor:
+        return tensor.transpose(0, 2).contiguous().transpose(0, 2) if permuted else tensor.contiguous()
+
+    q, k, v, gate, beta = make_gdn_test_inputs(1, batch=4, key_heads=2, value_heads=4, seed=131)[:5]
+    q, k, v = (heads_major(x.to(torch.bfloat16)) for x in (q, k, v))
+    gate, beta = (heads_major(x.float()) for x in (gate, beta))
+    pool = torch.zeros(6, 4, 128, 128, device="cuda", dtype=torch.bfloat16)
+    # Slot 2 completes its chunk; slot 3 starts fresh.
+    replay = _make_replay(6, key_heads=2, value_heads=4, counts=[0, 5, 63, 0, 62, 0])
+    if permuted:
+        replay = ReplayState(*(buf.transpose(1, 2).contiguous().transpose(1, 2) for buf in replay[:-1]), replay.count)
+    has_init = torch.tensor([True, True, False, True], device="cuda")
+    ckpt_args = (None, None, None)
+    if with_checkpoints:
+        ckpt_pool = torch.zeros(3, 4, 128, 128, device="cuda")
+        ckpt_args = (ckpt_pool, _int32([0, 1, 0, 0]), _int32([0, 2, 0, 0]))
+    torch.library.opcheck(
+        chunk_gdn_warpdrive_replay_decode_op,
+        (q, k, v, gate, beta, pool, *replay, _int32([1, 2, 3, 4]), has_init, 0.1, True, *ckpt_args),
+    )
+
+
+@torch.no_grad()
+def test_gdn_warpdrive_replay_decode_rejects_queries_aliasing_the_replay(requires_blackwell: None) -> None:
+    """A query viewing replay rows is rejected before any cache changes, even when its
+    misalignment makes the kernel route copy it."""
+    _decode_kernel()
+    replay = _make_replay(3, key_heads=1, value_heads=2, counts=[0, 5, 0])
+    pool = torch.zeros(3, 2, 128, 128, device="cuda")
+    inputs = list(make_gdn_test_inputs(1, batch=1, key_heads=1, value_heads=2, seed=9)[:5])
+    inputs[0] = replay.q.view(-1)[1 : 1 + 128].view(1, 1, 1, 128)  # one element past a row start
+    before = _clone_replay(replay), pool.clone()
+    with pytest.raises(ValueError, match="alias"):
+        paged_chunk_gdn(*inputs, pool, _int32([1]), replay_state=replay, kernel_options={"backend": "warpdrive"})
+    _assert_replay_equal(replay, before[0])
+    assert torch.equal(pool, before[1])
+
+
+@torch.no_grad()
+def test_gdn_warpdrive_replay_decode_reuses_compiles_across_shapes(requires_blackwell: None, triton_compiles) -> None:
+    """The row-j kernel and the counts kernel reuse one binary across batch, slot and head counts."""
+    compile_fn = _decode_kernel().compile_gdn_replay_decode
+    opts = {"backend": "warpdrive", "batch_invariant": True}
+    for index, (batch, num_slots, key_heads, value_heads) in enumerate(((1, 3, 1, 2), (16, 19, 2, 4), (17, 40, 1, 4))):
+        pool = torch.zeros(num_slots, value_heads, 128, 128, device="cuda")
+        replay = _make_replay(num_slots, key_heads=key_heads, value_heads=value_heads)
+        inputs = make_gdn_test_inputs(1, batch=batch, key_heads=key_heads, value_heads=value_heads, seed=150 + index)
+        slots = torch.arange(1, batch + 1, device="cuda", dtype=torch.int32)
+        if index == 1:
+            triton_compiles.clear()
+            compiled = compile_fn.cache_info()
+        paged_chunk_gdn(*inputs[:5], pool, slots, replay_state=replay, kernel_options=opts)
+    info = compile_fn.cache_info()
+    assert (info.currsize, info.misses) == (compiled.currsize, compiled.misses)
+    assert info.hits == compiled.hits + 2
+    assert triton_compiles.get("_prepare_decode_counts_kernel", 0) == 0
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
+@torch.no_grad()
+def test_gdn_warpdrive_replay_decode_launches_on_the_input_device(requires_blackwell: None) -> None:
+    """With inputs on cuda:1 and cuda:0 current, every decode kernel runs on cuda:1 (peer access
+    would let a wrong-device launch compute the right values) and cuda:0 stays current."""
+    from torch.profiler import ProfilerActivity, profile
+
+    _decode_kernel()
+    if torch.cuda.get_device_capability(1) != torch.cuda.get_device_capability(0):
+        pytest.skip("cuda:1 must run the same kernels as cuda:0")
+
+    device = torch.device("cuda", 1)
+    inputs = [x.to(device) for x in make_gdn_test_inputs(1, batch=3, key_heads=1, value_heads=2, seed=7)[:5]]
+    pool = torch.zeros(4, 2, 128, 128, device=device)
+    layout = ReplayState.slot_layout(2, 128, key_heads=1, scalar_gate=True)
+    replay = ReplayState(*(torch.zeros((4, *shape), device=device, dtype=dtype) for shape, dtype in layout))
+    slots = torch.tensor([1, 2, 3], device=device, dtype=torch.int32)
+    opts = {"backend": "warpdrive", "batch_invariant": True}
+    with torch.cuda.device(0):
+        paged_chunk_gdn(*inputs, pool, slots, replay_state=replay, kernel_options=opts)  # compile outside the trace
+        torch.cuda.synchronize(device)
+        with profile(activities=[ProfilerActivity.CUDA]) as trace:
+            paged_chunk_gdn(*inputs, pool, slots, replay_state=replay, kernel_options=opts)
+            torch.cuda.synchronize(device)
+        assert torch.cuda.current_device() == 0
+    kernels = {e.name: e.device_index for e in trace.events() if e.device_type == torch.autograd.DeviceType.CUDA}
+    assert "_prepare_decode_counts_kernel" in kernels
+    assert any("gdn_replay_decode" in name for name in kernels)
+    assert set(kernels.values()) == {1}, kernels

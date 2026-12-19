@@ -10,11 +10,12 @@ own fixed kernel ABIs and device-side boundary validation.
 from __future__ import annotations
 
 import importlib
+from functools import partial
 
 import torch
 from torch import Tensor
 
-from attn_gym._backends.cute import normalize_tma_tensor
+from attn_gym._backends.cute import normalize_tma_tensor, tensor_supports_contiguous_dim
 from attn_gym._cu_seqlens import validate_packed_offsets
 from attn_gym.linear._delta_rule.operand_layout import (
     normalize_cu_seqlens,
@@ -23,10 +24,15 @@ from attn_gym.linear._delta_rule.operand_layout import (
     require_rank4,
 )
 from attn_gym.linear._delta_rule.paged_state import PagedState
+from attn_gym.linear._delta_rule.replay import replay_decode_by_chunk_forward
+from attn_gym.linear._delta_rule.replay_ops import _paged_replay_backend
+from attn_gym.linear._delta_rule.span import pack_dense_batch
 from attn_gym.linear._delta_rule.state_checkpoints import (
+    state_checkpoint_op_args,
     state_checkpoints_from_op_args,
     validate_state_checkpoints,
 )
+from attn_gym.linear.types import ReplayState, StateCheckpoints
 
 # All results are compact whatever the operand strides: the launchers allocate them so, and
 # reproducing a caller's gapped token rows (V unbound from a fused QKV projection) would cost
@@ -51,6 +57,17 @@ torch.library.define(
     "bool batch_invariant=False, Tensor(b!)? checkpoint_states=None, "
     "Tensor? checkpoint_positions=None, Tensor? checkpoint_slots=None, Tensor? write_state=None) -> Tensor",
 )
+# One-token replay decode (``replay.ReplayDecodeForward``): q, k, value [B, 1, ...] BF16, gate and
+# beta [B, 1, H] FP32; returns the [B, 1, H, V] BF16 output. ``batch_invariant`` reaches only the
+# chunk replay that serves pools and replay buffers without 16-byte rows.
+torch.library.define(
+    "attn_gym::gdn_chunk_warpdrive_replay_decode",
+    "(Tensor q, Tensor k, Tensor value, Tensor gate, Tensor beta, Tensor(a!) state_cache, "
+    "Tensor(b!) replay_q, Tensor(c!) replay_k, Tensor(d!) replay_v, Tensor(e!) replay_gate, "
+    "Tensor(f!) replay_beta, Tensor(g!) replay_count, Tensor state_indices, Tensor? has_initial_state, "
+    "float scale, bool batch_invariant, Tensor(h!)? checkpoint_states=None, "
+    "Tensor? checkpoint_positions=None, Tensor? checkpoint_slots=None) -> Tensor",
+)
 torch.library.define(
     "attn_gym::gdn_chunk_warpdrive_packed_bwd",
     "(Tensor q, Tensor k, Tensor value, Tensor gate, Tensor beta, Tensor d_output, "
@@ -71,6 +88,14 @@ def _forward_backend() -> object:
     """Lazily import the optional forward launcher."""
     try:
         return importlib.import_module("attn_gym.linear._delta_rule.warpdrive.launchers.gdn_forward")
+    except ImportError as error:
+        raise ImportError("the warpdrive GDN backend requires CUDA and attn-gym[linear]") from error
+
+
+def _replay_decode_backend() -> object:
+    """Lazily import the row-j replay decode kernel."""
+    try:
+        return importlib.import_module("attn_gym.linear._delta_rule.warpdrive.gdn_replay_decode")
     except ImportError as error:
         raise ImportError("the warpdrive GDN backend requires CUDA and attn-gym[linear]") from error
 
@@ -188,6 +213,107 @@ def _packed_fwd_paged_cuda(
     return output
 
 
+def _replay_decode_cuda(
+    q: Tensor,
+    k: Tensor,
+    value: Tensor,
+    gate: Tensor,
+    beta: Tensor,
+    state_cache: Tensor,
+    replay_q: Tensor,
+    replay_k: Tensor,
+    replay_v: Tensor,
+    replay_gate: Tensor,
+    replay_beta: Tensor,
+    replay_count: Tensor,
+    state_indices: Tensor,
+    has_initial_state: Tensor | None,
+    scale: float,
+    batch_invariant: bool,
+    checkpoint_states: Tensor | None = None,
+    checkpoint_positions: Tensor | None = None,
+    checkpoint_slots: Tensor | None = None,
+) -> Tensor:
+    """Decode with the row-j kernel when the pool and replay rows are 16-byte vectors; otherwise
+    replay the chunk through the paged forward, which addresses any element-aligned rows."""
+    # The public wrapper skips its own check under torch.compile, and both routes mutate caches.
+    validate_warpdrive_available(q)
+    replay_state = ReplayState(replay_q, replay_k, replay_v, replay_gate, replay_beta, replay_count)
+    rows = (state_cache, replay_q, replay_k, replay_v)
+    if not all(tensor_supports_contiguous_dim(tensor, alignment_bytes=16) for tensor in rows):
+        return replay_decode_by_chunk_forward(
+            q, k, value, gate, beta, state_cache, state_indices, replay_state,
+            has_initial_state=has_initial_state,
+            state_checkpoints=state_checkpoints_from_op_args(checkpoint_states, checkpoint_positions, checkpoint_slots),
+            paged_forward=partial(_paged_chunk_state_forward, scale=scale, batch_invariant=batch_invariant),
+        )  # fmt: skip
+    # Kernel resolution and allocations run before the counts kernel commits this token.
+    with torch.cuda.device(q.device):
+        launch = _replay_decode_backend().build_gdn_replay_decode(
+            q.shape[-1],
+            value.shape[-1],
+            state_cache.dtype,
+            has_initial_state=has_initial_state is not None,
+            checkpoint_dtype=None if checkpoint_states is None else checkpoint_states.dtype,
+        )
+        tokens = [normalize_tma_tensor(tensor[:, 0]) for tensor in (q, k, value)]
+        output = value.new_empty((value.shape[0], *value.shape[2:]))
+        # The counts kernel validates aliasing against the caller's views, not their copies.
+        counts, _, _, publish_slots = _paged_replay_backend().prepare_decode_counts(
+            q, k, value, gate, beta, state_cache, *replay_state, state_indices, has_initial_state,
+            checkpoint_states, checkpoint_positions, checkpoint_slots, chunk_replay=False,
+        )  # fmt: skip
+        launch(
+            output,
+            *tokens, gate[:, 0], beta[:, 0], *replay_state[:-1], state_cache, state_indices, counts,
+            has_initial_state, checkpoint_states, publish_slots if checkpoint_states is not None else None,
+            scale=scale,
+        )  # fmt: skip
+    return output.unsqueeze(1)
+
+
+def _paged_chunk_state_forward(
+    q: Tensor,
+    k: Tensor,
+    value: Tensor,
+    gate: Tensor,
+    beta: Tensor,
+    state_cache: Tensor,
+    state_indices: Tensor,
+    *,
+    cu_seqlens: Tensor | None,
+    has_initial_state: Tensor | None,
+    scale: float,
+    batch_invariant: bool,
+    state_checkpoints: StateCheckpoints | None = None,
+    write_state: Tensor | None = None,
+) -> Tensor:
+    """Advance selected state-cache slots with the paged warpdrive GDN forward."""
+    batch = q.shape[0]
+    output_shape = value.shape
+    if cu_seqlens is None:
+        cu_seqlens, q, k, value, gate, beta = pack_dense_batch(q, k, value, gate, beta)
+    elif batch != 1:
+        raise ValueError("packed cu_seqlens require q to have batch size one")
+
+    output = chunk_gdn_warpdrive_packed_fwd_paged_op(
+        q,
+        k,
+        value,
+        gate,
+        beta,
+        state_cache,
+        state_indices,
+        has_initial_state,
+        cu_seqlens,
+        scale,
+        batch_invariant,
+        *state_checkpoint_op_args(state_checkpoints),
+        write_state,
+    )
+    return output.reshape(output_shape)
+
+
 def _run_packed_bwd(
     q: Tensor,
     k: Tensor,
@@ -266,6 +392,7 @@ def _packed_bwd_with_state_cuda(
 
 torch.library.impl("attn_gym::gdn_chunk_warpdrive_packed_fwd", "CUDA", _packed_fwd_cuda)
 torch.library.impl("attn_gym::gdn_chunk_warpdrive_packed_fwd_paged", "CUDA", _packed_fwd_paged_cuda)
+torch.library.impl("attn_gym::gdn_chunk_warpdrive_replay_decode", "CUDA", _replay_decode_cuda)
 torch.library.impl("attn_gym::gdn_chunk_warpdrive_packed_bwd", "CUDA", _run_packed_bwd)
 torch.library.impl(
     "attn_gym::gdn_chunk_warpdrive_packed_bwd_with_state",
@@ -314,6 +441,32 @@ def _packed_fwd_paged_fake(
     write_state: Tensor | None = None,
 ) -> Tensor:
     """Describe the paged forward launcher; the pool mutation is declared in the schema."""
+    return value.new_empty(value.shape)
+
+
+@torch.library.register_fake("attn_gym::gdn_chunk_warpdrive_replay_decode")
+def _replay_decode_fake(
+    q: Tensor,
+    k: Tensor,
+    value: Tensor,
+    gate: Tensor,
+    beta: Tensor,
+    state_cache: Tensor,
+    replay_q: Tensor,
+    replay_k: Tensor,
+    replay_v: Tensor,
+    replay_gate: Tensor,
+    replay_beta: Tensor,
+    replay_count: Tensor,
+    state_indices: Tensor,
+    has_initial_state: Tensor | None,
+    scale: float,
+    batch_invariant: bool,
+    checkpoint_states: Tensor | None = None,
+    checkpoint_positions: Tensor | None = None,
+    checkpoint_slots: Tensor | None = None,
+) -> Tensor:
+    """Describe the compact decode output; the cache mutations are declared in the schema."""
     return value.new_empty(value.shape)
 
 
@@ -368,6 +521,7 @@ def _packed_bwd_with_state_fake(
 
 chunk_gdn_warpdrive_packed_fwd_op = torch.ops.attn_gym.gdn_chunk_warpdrive_packed_fwd.default
 chunk_gdn_warpdrive_packed_fwd_paged_op = torch.ops.attn_gym.gdn_chunk_warpdrive_packed_fwd_paged.default
+chunk_gdn_warpdrive_replay_decode_op = torch.ops.attn_gym.gdn_chunk_warpdrive_replay_decode.default
 chunk_gdn_warpdrive_packed_bwd_op = torch.ops.attn_gym.gdn_chunk_warpdrive_packed_bwd.default
 chunk_gdn_warpdrive_packed_bwd_with_state_op = torch.ops.attn_gym.gdn_chunk_warpdrive_packed_bwd_with_state.default
 
@@ -377,5 +531,6 @@ __all__ = [
     "chunk_gdn_warpdrive_packed_bwd_with_state_op",
     "chunk_gdn_warpdrive_packed_fwd_op",
     "chunk_gdn_warpdrive_packed_fwd_paged_op",
+    "chunk_gdn_warpdrive_replay_decode_op",
     "validate_warpdrive_available",
 ]

@@ -452,7 +452,8 @@ def _prepare_decode_counts_kernel(
         )
     completes_chunk = count == chunk_size - 1
     tl.store(active_counts + active_index, count, mask=in_bounds)
-    tl.store(write_state + active_index, completes_chunk, mask=in_bounds)
+    if write_state is not None:
+        tl.store(write_state + active_index, completes_chunk, mask=in_bounds)
     tl.store(
         replay_count + slot * count_stride_s,
         tl.where(completes_chunk, 0, count + 1),
@@ -466,11 +467,12 @@ def _prepare_decode_counts_kernel(
             tl.where(active & ~publish, target, 0) <= 0,
             "invalid state checkpoint position",
         )
-        tl.store(
-            paged_checkpoint_positions + active_index,
-            tl.where(publish, chunk_size, 0),
-            mask=in_bounds,
-        )
+        if paged_checkpoint_positions is not None:
+            tl.store(
+                paged_checkpoint_positions + active_index,
+                tl.where(publish, chunk_size, 0),
+                mask=in_bounds,
+            )
         tl.store(
             paged_checkpoint_slots + active_index,
             tl.where(publish, target, 0),
@@ -740,6 +742,54 @@ def prepare_paged_chunk_replay_decode(
 ) -> tuple[torch.Tensor | None, ...]:
     """Append one decode token, advance replay counts, and build state-write / checkpoint masks."""
     num_active = q.shape[0]
+    # Allocated before the counts advance, so a failed allocation leaves the caches unchanged.
+    active_caches = tuple(
+        cache.new_empty((num_active, *cache.shape[1:]))
+        for cache in (replay_q, replay_k, replay_v, replay_gate, replay_beta)
+    )
+    active_counts, write_state, paged_checkpoint_positions, paged_checkpoint_slots = prepare_decode_counts(
+        q, k, v, gate, beta, state_cache, replay_q, replay_k, replay_v, replay_gate, replay_beta, replay_count,
+        state_indices, has_initial_state, checkpoint_states, checkpoint_positions, checkpoint_slots,
+        chunk_replay=True,
+    )  # fmt: skip
+    _launch_update_and_gather(
+        (replay_q, replay_k, replay_v, replay_gate, replay_beta),
+        (q, k, v, gate, beta),
+        active_caches,
+        state_indices,
+        active_counts,
+    )
+    return (*active_caches, active_counts, write_state, paged_checkpoint_positions, paged_checkpoint_slots)
+
+
+def prepare_decode_counts(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    gate: torch.Tensor,
+    beta: torch.Tensor,
+    state_cache: torch.Tensor,
+    replay_q: torch.Tensor,
+    replay_k: torch.Tensor,
+    replay_v: torch.Tensor,
+    replay_gate: torch.Tensor,
+    replay_beta: torch.Tensor,
+    replay_count: torch.Tensor,
+    state_indices: torch.Tensor,
+    has_initial_state: torch.Tensor | None,
+    checkpoint_states: torch.Tensor | None,
+    checkpoint_positions: torch.Tensor | None,
+    checkpoint_slots: torch.Tensor | None,
+    *,
+    chunk_replay: bool,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor]:
+    """Validate a one-token replay decode and advance its counts. Returns each sequence's buffered
+    tokens before this one (zero for a fresh slot), its state-write mask, and the checkpoint
+    position (64 or 0) and slot (or 0) that this token's completed chunk publishes. The mask
+    and positions feed only the chunk replay's paged forward and are None unless
+    `chunk_replay`. Without checkpoints the slot vector, and in chunk replay the position
+    vector, are empty."""
+    num_active = q.shape[0]
     validate_state_indices(state_indices, num_active, q.device)
     validate_has_initial_state(has_initial_state, num_active, q.device)
     checkpoints = state_checkpoints_from_op_args(checkpoint_states, checkpoint_positions, checkpoint_slots)
@@ -773,16 +823,16 @@ def prepare_paged_chunk_replay_decode(
         ),
     )
     active_counts = replay_count.new_empty((num_active,))
-    write_state = torch.empty((num_active,), dtype=torch.bool, device=q.device)
-    paged_checkpoint_positions = (
-        q.new_empty((0,), dtype=torch.int32) if checkpoint_positions is None else torch.empty_like(checkpoint_positions)
-    )
+    write_state = torch.empty((num_active,), dtype=torch.bool, device=q.device) if chunk_replay else None
+    paged_checkpoint_positions = None
+    if chunk_replay:
+        paged_checkpoint_positions = (
+            q.new_empty((0,), dtype=torch.int32)
+            if checkpoint_positions is None
+            else torch.empty_like(checkpoint_positions)
+        )
     paged_checkpoint_slots = (
         q.new_empty((0,), dtype=torch.int32) if checkpoint_slots is None else torch.empty_like(checkpoint_slots)
-    )
-    active_caches = tuple(
-        cache.new_empty((num_active, *cache.shape[1:]))
-        for cache in (replay_q, replay_k, replay_v, replay_gate, replay_beta)
     )
     count_block = 128
     launch_addressed(
@@ -802,14 +852,7 @@ def prepare_paged_chunk_replay_decode(
         use_has_initial_state=has_initial_state is not None,
         BLOCK=count_block,
     )
-    _launch_update_and_gather(
-        (replay_q, replay_k, replay_v, replay_gate, replay_beta),
-        (q, k, v, gate, beta),
-        active_caches,
-        state_indices,
-        active_counts,
-    )
-    return (*active_caches, active_counts, write_state, paged_checkpoint_positions, paged_checkpoint_slots)
+    return active_counts, write_state, paged_checkpoint_positions, paged_checkpoint_slots
 
 
 def commit_paged_chunk_replay(
@@ -1082,6 +1125,7 @@ __all__ = [
     "commit_paged_chunk_prefill",
     "commit_paged_chunk_replay",
     "gather_paged_chunk_state",
+    "prepare_decode_counts",
     "prepare_paged_chunk_prefill",
     "prepare_paged_chunk_replay",
 ]

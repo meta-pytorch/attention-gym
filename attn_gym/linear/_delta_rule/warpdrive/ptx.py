@@ -378,6 +378,16 @@ def ffma2(a_lo, a_hi, b_lo, b_hi, c_lo, c_hi):
 
 
 @cute.jit
+def cp_async_16(smem_addr, gmem_addr):
+    """``cp.async.cg`` of 16 bytes from global address ``gmem_addr`` (Int64, 16-byte aligned) to
+    32-bit shared address ``smem_addr``; completes through the issuing thread's commit groups."""
+    inline_ptx(
+        "{ .reg .u64 g; cvta.to.global.u64 g, $1; cp.async.cg.shared.global [$0], [g], 16; }",
+        read_only_args=[Int32(smem_addr), cutlass.Int64(gmem_addr)],
+    )
+
+
+@cute.jit
 def shfl_down(value, offset: cutlass.Constexpr[int], clamp: cutlass.Constexpr[int] = 31):
     return cute.arch.shuffle_sync(value, offset, FULL_MASK, clamp, kind=SHFL_DOWN)
 
