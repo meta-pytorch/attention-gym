@@ -153,12 +153,41 @@ theorem chunk_odone_item_wait : LapHole (odone 2) ∧ ¬ PlanWitness (odone 2) :
   have := cert.balance 1 (by decide)
   simp [odone] at this
 
+/-- The three GDN mutations agree through the first cg0 release. -/
+private def released : State :=
+  {done := [.issue 0 0, .receive ⟨0,0,0,0⟩, .send ⟨0,0,0,0⟩, .fresh 0]}
+
+private theorem firstRelease (p : Plan)
+    (fresh : Ready p {} (.fresh 0))
+    (send : Ready p {done := [.fresh 0]} (.send ⟨0,0,0,0⟩))
+    (receive : Ready p {done := [.send ⟨0,0,0,0⟩, .fresh 0]} (.receive ⟨0,0,0,0⟩))
+    (issue : Ready p {done := [.receive ⟨0,0,0,0⟩, .send ⟨0,0,0,0⟩, .fresh 0]} (.issue 0 0)) :
+    Reachable p (isa true) released := by
+  have r : Reachable p (isa true) {} := .init
+  exact (((r.step (.fresh fresh rfl)).step (.send send)).step (.receive receive)).step (.issue issue)
+
 /-- Deleting the inter-item cg2 wait while retaining its outgoing edge blocks FULL. -/
 private def flipped := { Gdn.empty 2 1 with waiters := fun _ => 0 }
 
 theorem gdn_flip (law : IsaLaws) : CannotExit flipped law ∧ ¬ PlanWitness flipped :=
   dangling (a := .pass 0 0) (b := .send ⟨0,1,0,0⟩) (by simp [Plan.live, flipped])
     (by unfold Plan.live; decide) (by decide) (.inl rfl) law
+
+/-- A flip in place of a wait leaves only local cg2 send order. Both FULL handoffs
+can now finish before the first EMPTY release even lands. -/
+private def flipThrough :=
+  { flipped with prior := fun n => if n = Node.send ⟨0,1,0,0⟩ then [.send ⟨0,0,0,0⟩] else flipped.prior n }
+
+theorem gdn_flip_through : LapHole flipThrough ∧ ¬ PlanWitness flipThrough := by
+  have r : Reachable flipThrough (isa true) released := by
+    apply firstRelease <;> simp [Ready, Plan.live, Plan.needs, flipThrough, flipped, Gdn.empty]
+  have a := r.step (.send (h := ⟨0,1,0,0⟩) (by
+    simp [Ready, Plan.live, Plan.needs, flipThrough, flipped, Gdn.empty, released]))
+  have b := a.step (.receive (h := ⟨0,1,0,0⟩) (by
+    simp [Ready, Plan.live, Plan.needs, flipThrough, flipped, Gdn.empty, State.mark, released]))
+  refine ⟨hole b ?_ rfl (by simp [Observed, State.mark, released]), ?_⟩
+  · simp [Ready, Plan.live, Plan.needs, flipThrough, flipped, Gdn.empty, State.mark, released]
+  · exact fun cert => Nat.not_lt_zero _ (cert.lap 0 0 ⟨by decide, by decide⟩).1
 
 /-- Keep *all* the waits but remove the gate on the next unseeded first release.
 Even imposing local cg0 issue order cannot force cg2's wait to have run. -/
@@ -177,12 +206,9 @@ theorem ungated_scope : ScopeCompatible ungated := by
   · exact (Gdn.scope 2 1).localOrder _ _ live (by simpa [ungated, h] using m)
 
 theorem lap_hole_observable : LapHole ungated := by
-  have r : Reachable ungated (isa true) {} := .init
-  have a := r.step (.fresh (w := 0) (by simp [Ready, Plan.live, Plan.needs, ungated, Gdn.empty]) rfl)
-  have b := a.step (.send (h := ⟨0,0,0,0⟩) (by simp [Ready, Plan.live, Plan.needs, ungated, Gdn.empty, State.mark]))
-  have c := b.step (.receive (h := ⟨0,0,0,0⟩) (by simp [Ready, Plan.live, Plan.needs, ungated, Gdn.empty, State.mark]))
-  have d := c.step (.issue (g := 0) (i := 0) (by simp [Ready, Plan.live, Plan.needs, ungated, Gdn.empty, State.mark]))
-  exact hole d (by simp [Ready, Plan.live, Plan.needs, ungated, Gdn.empty, State.mark]) rfl (by simp [Observed, State.mark])
+  have r : Reachable ungated (isa true) released := by
+    apply firstRelease <;> simp [Ready, Plan.live, Plan.needs, ungated, Gdn.empty]
+  exact hole r (by simp [Ready, Plan.live, Plan.needs, ungated, Gdn.empty, released]) rfl (by simp [Observed, released])
 
 theorem unconditional_wait_without_return : LapHole ungated ∧ ¬ PlanWitness ungated := by
   refine ⟨lap_hole_observable, ?_⟩
@@ -207,6 +233,65 @@ theorem unseeded_scale_skip (law : IsaLaws) :
       ¬ PlanWitness (skipped [⟨1,false⟩, ⟨1,false⟩, ⟨1,false⟩])) := by
   constructor <;> apply dangling (a := .pass 0 0) (b := .send ⟨0,0,0,0⟩) <;>
     first | exact .inl rfl | unfold Plan.live; decide | decide
+
+/-- If cg1 continues past the skipped first SCALE wait, its NBDY_IN payments
+are no longer gated. Keep the full join and both hops through decay EMPTY. -/
+private def skipThrough (xs : List Item) :=
+  let p := skipped xs
+  { p with prior := fun n => match n with
+    | .send ⟨0,0,_,_⟩ => []
+    | _ => p.prior n }
+
+private theorem skipHole (xs : List Item) (three : (xs.map Item.chunks).sum = 3)
+    (missing : (skipped xs).waiters 0 = 0) : LapHole (skipThrough xs) ∧ ¬ PlanWitness (skipThrough xs) := by
+  let p := skipThrough xs
+  let nbdy (w : Nat) : Hop := ⟨0,0,w,0⟩
+  let decay : Hop := ⟨1,0,0,0⟩
+  have join (k : Nat) (bound : k ≤ 128) : ∃ s, Reachable p (isa true) s ∧ s.completed = 0 ∧
+      ∀ n, n ∈ s.done ↔ n = .issue 0 0 ∨ ∃ w, w < k ∧ (n = .send (nbdy w) ∨ n = .receive (nbdy w)) := by
+    induction k with
+    | zero =>
+      have r : Reachable p (isa true) {} := .init
+      have a := r.step (.issue (g := 0) (i := 0) (by
+        simp [Ready, Plan.live, Plan.needs, p, skipThrough, skipped, Kda.plan, Kda.scale, three]))
+      exact ⟨_, a, rfl, by simp [State.mark]⟩
+    | succ k ih =>
+      obtain ⟨s, r, zero, mem⟩ := ih (by omega)
+      have live : nbdy k ∈ p.hops := by
+        simp [nbdy, p, skipThrough, skipped, Kda.plan, Kda.scale, three, show k < 128 from bound]
+      have a := r.step (.send (h := nbdy k) ⟨live, by simp [mem, nbdy], by simp [Plan.needs, p, skipThrough, nbdy]⟩)
+      have b := a.step (.receive (h := nbdy k) ⟨live, by simp [State.mark, mem, nbdy], by
+        intro x need _
+        have eq : x = .send (nbdy k) := List.mem_singleton.mp need
+        exact List.mem_cons.mpr (.inl eq)⟩)
+      refine ⟨_, b, zero, ?_⟩
+      intro n
+      simp only [State.mark, List.mem_cons, mem, Nat.lt_succ_iff_lt_or_eq, or_and_right, exists_or,
+        exists_eq_left, or_assoc, or_left_comm, or_comm]
+  obtain ⟨s, r, zero, mem⟩ := join 128 (Nat.le_refl _)
+  have live : decay ∈ p.hops := by simp [decay, p, skipThrough, skipped, Kda.plan, Kda.scale, three]
+  have a := r.step (.send (h := decay) ⟨live, by simp [mem, nbdy, decay], by
+    intro x need _
+    obtain ⟨w, hw, rfl⟩ := List.mem_map.mp (show x ∈ (List.range 128).map (fun w => Node.receive (nbdy w)) from need)
+    exact (mem _).mpr (.inr ⟨w, List.mem_range.mp hw, .inr rfl⟩)⟩)
+  have b := a.step (.receive (h := decay) ⟨live, by simp [State.mark, mem, nbdy, decay], by
+    intro x need _
+    exact List.mem_cons.mpr (.inl (List.mem_singleton.mp need))⟩)
+  refine ⟨hole b ?_ zero (by simp [Observed, State.mark, mem]), ?_⟩
+  · refine ⟨?_, by simp [State.mark, mem], ?_⟩
+    · simp [Plan.live, p, skipThrough, skipped, Kda.plan, Kda.scale, three]
+    · intro x need _
+      exact List.mem_cons.mpr (.inl (List.mem_singleton.mp need))
+  · intro cert
+    have pos : 0 < (skipped xs).waiters 0 := (cert.lap 0 0 (by
+      simp [Plan.live, skipThrough, skipped, Kda.plan, Kda.scale, three])).1
+    omega
+
+theorem unseeded_scale_through :
+    (LapHole (skipThrough [⟨3,false⟩]) ∧ ¬ PlanWitness (skipThrough [⟨3,false⟩])) ∧
+    (LapHole (skipThrough [⟨1,false⟩, ⟨1,false⟩, ⟨1,false⟩]) ∧
+      ¬ PlanWitness (skipThrough [⟨1,false⟩, ⟨1,false⟩, ⟨1,false⟩])) :=
+  ⟨skipHole _ rfl rfl, skipHole _ rfl rfl⟩
 
 /-- A premature success, not just an operand mismatch. -/
 def FalsePass (p : Plan) (count : Nat) := ∃ s, Reachable p (isa true) s ∧ s.completed = count ∧
@@ -352,17 +437,15 @@ even though that item's only payment is complete and labeled terminal. -/
 theorem item_end_not_exit : (∃ s, Reachable itemEnd (isa true) s ∧ itemEnd.terminal 0 ∧
     s.completed = 1 ∧ ¬ Observed s 0 ∧ ¬ AtExit itemEnd s ∧ ¬ TerminalSafe itemEnd s) ∧
     ¬ PlanWitness itemEnd := by
-  have r : Reachable itemEnd (isa true) {} := .init
-  have a := r.step (.fresh (w := 0) (by simp [Ready, Plan.live, Plan.needs, itemEnd, Gdn.empty]) rfl)
-  have b := a.step (.send (h := ⟨0,0,0,0⟩) (by simp [Ready, Plan.live, Plan.needs, itemEnd, Gdn.empty, State.mark]))
-  have c := b.step (.receive (h := ⟨0,0,0,0⟩) (by simp [Ready, Plan.live, Plan.needs, itemEnd, Gdn.empty, State.mark]))
-  have d := c.step (.issue (g := 0) (i := 0) (by simp [Ready, Plan.live, Plan.needs, itemEnd, Gdn.empty, State.mark]))
-  have e := d.step (.deliver (g := 0) (i := 0) (by simp [Pending, Plan.live, itemEnd, Gdn.empty, State.mark]))
+  have r : Reachable itemEnd (isa true) released := by
+    apply firstRelease <;> simp [Ready, Plan.live, Plan.needs, itemEnd, Gdn.empty]
+  have e := r.step (.deliver (g := 0) (i := 0) (by simp [Pending, Plan.live, itemEnd, Gdn.empty, released]))
+  change Reachable itemEnd (isa true) {released with delivered := [(0,0)], completed := 1} at e
   refine ⟨⟨_, e, trivial, rfl, ?_, ?_, ?_⟩, ?_⟩
-  · unfold land; dsimp only; split <;> simp [Observed, State.mark]
+  · simp [Observed, released]
   · intro exit
     have m := exit.1 (.pass 0 0) ⟨by decide, by decide⟩
-    unfold land at m; dsimp only at m; split at m <;> simp [State.mark] at m
+    simp [released] at m
   · change ¬ (1 = 2); decide
   · intro cert
     have bad : 1 = 2 := cert.suffix 0 (by decide) trivial
