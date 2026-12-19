@@ -1077,6 +1077,9 @@ def test_preallocated_output_overlap_rejected():
     k = torch.zeros((1, 4, 1, 64), device="cuda", dtype=BF16)
     lse = torch.zeros((1, 2, 128), device="cuda", dtype=torch.float32)
     idx = torch.zeros((1, 2, 128), device="cuda", dtype=torch.int32)
+    # Without RoPE the public backward preallocates only dqv.
+    with pytest.raises(ValueError, match="preallocated dqv must not overlap qv"):
+        sparse_mla_bwd(torch.empty_like(qv), torch.empty_like(qv), qv, v, lse, idx, dqv=qv)
     with pytest.raises(ValueError, match="overlap"):
         sparse_mla_bwd(qv, qv, qv, v, lse, idx, q=q, k=k, dq=q, softmax_scale=1.0)
     v_big = torch.zeros((1, 2, 128, DV), device="cuda", dtype=BF16)
