@@ -287,6 +287,28 @@ def test_warpdrive_commit_boundary_without_batch_invariance(
     assert_bitwise(committed[1:], checkpoints.state_pool[1 : len(lengths) + 1], "boundary states")
 
 
+@pytest.mark.parametrize("num_sequences", [5, 300, 2100])
+@torch.no_grad()
+def test_warpdrive_gdn_commit_uniform_pack_matches_ordered_table(
+    requires_blackwell, deterministic_algorithms, monkeypatch, num_sequences
+) -> None:
+    """Whole 64-token sequences commit their exit state, so the uniform commit table spread
+    over several CTAs (past 512 and 4096 items here) must match the plain ordered table."""
+    pytest.importorskip("cutlass.cute")
+    forward = _paged_forward("gdn", "warpdrive", batch_invariant=True)
+    inputs = make_gdn_test_inputs(64 * num_sequences, key_heads=1, value_heads=2, seed=131)[:5]
+    cu = torch.arange(0, 64 * num_sequences + 1, 64, device="cuda", dtype=torch.int32)
+    routes = torch.arange(1, num_sequences + 1, device="cuda", dtype=torch.int32)
+    pool = torch.randn(num_sequences + 1, 2, 128, 128, device="cuda") * 0.05
+    has_init = torch.arange(num_sequences, device="cuda") % 3 != 0
+    # Fill fresh allocations so a table row the spread build skips cannot reuse the plain run's.
+    monkeypatch.setattr(torch.utils.deterministic, "fill_uninitialized_memory", True)
+    expected_pool = pool.clone()
+    expected = forward(*inputs, expected_pool, routes, cu_seqlens=cu, has_initial_state=has_init)
+    actual = forward(*inputs, pool, routes, cu_seqlens=cu, has_initial_state=has_init, commit_boundary=True)
+    assert_bitwise((actual, pool), (expected, expected_pool), "output and pool")
+
+
 @pytest.mark.parametrize("family", FAMILIES)
 @torch.no_grad()
 def test_paged_routes_past_compaction_capacity(family, requires_blackwell) -> None:
