@@ -11,7 +11,7 @@ import torch
 from cutlass import Float32, Int32, Int64, const_expr, cute
 from cutlass.cute.arch import inline_ptx
 
-from attn_gym._backends.cute.utils import cute_dtype, initialized_cuda_device
+from attn_gym._backends.cute.utils import cute_dtype
 from attn_gym.sparse.gather_attn.impl.warpdrive_mla_bwd.gather import (
     LOG2_E,
     make_compact_fake,
@@ -30,7 +30,7 @@ from attn_gym.warpdrive import (
     role,
 )
 from attn_gym.warpdrive.cache import compile_tvm_ffi, get_compile_target, jit_cache
-from attn_gym.warpdrive.cache.target import compile_target_scope, detect_compile_target
+from attn_gym.warpdrive.cache.target import compile_target_scope, detect_cuda_compile_target
 
 
 @dataclass(frozen=True)
@@ -374,9 +374,9 @@ def run_bwd_preprocess(
     if has_bwd_stats:
         preprocess_kwargs["has_bwd_stats"] = True
     op = SparseMlaBwdPreprocessKernel.get_or_build(dtype_cute, **preprocess_kwargs)
-    with compile_target_scope(detect_compile_target(out.device.index)):
+    with compile_target_scope(detect_cuda_compile_target(out.device.index)):
         compiled = compile_preprocess(op)
-    with initialized_cuda_device(out):
+    with torch.cuda.device_of(out):
         compiled(
             out_2d,
             dout_2d,
@@ -614,8 +614,8 @@ def run_bwd_dsink_reduce(
     if has_bwd_stats:
         dsink_kwargs["has_bwd_stats"] = True
     op = SparseMlaBwdDsinkReduceKernel.get_or_build(sink_dtype_cute, **dsink_kwargs)
-    with compile_target_scope(detect_compile_target(lse.device.index)):
+    with compile_target_scope(detect_cuda_compile_target(lse.device.index)):
         compiled = compile_dsink_reduce(op)
-    with initialized_cuda_device(lse):
+    with torch.cuda.device_of(lse):
         compiled(dpsum_2d, lse_2d, sink_1d, dsink, live_cu_q, bwd_max_2d, bwd_inv_sum_2d, float(softmax_scale))
     return dsink

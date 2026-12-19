@@ -13,6 +13,7 @@ import torch
 cutlass = pytest.importorskip("cutlass")
 
 from attn_gym._backends.arch import cutedsl_targets_rubin
+from attn_gym.sparse.gather_attn.impl import warpdrive_mla_fwd_1cta
 from attn_gym.sparse.gather_attn.impl.warpdrive_mla_fwd import (
     SparseMlaFwdKernel,
     _sparse_mla_fwd_2cta,
@@ -26,6 +27,7 @@ from attn_gym.sparse.gather_attn.impl.warpdrive_mla_fwd_1cta import (
     sparse_mla_fwd_1cta,
 )
 from attn_gym.testing.kda import assert_relative_rms_within
+from attn_gym.warpdrive.cache.target import detect_cuda_compile_target
 
 pytestmark = pytest.mark.usefixtures("requires_blackwell")
 BF16 = torch.bfloat16
@@ -313,8 +315,33 @@ def test_packed_capacity_past_last_document_is_empty(causal, with_sink):
     torch.testing.assert_close(lse, expected_lse, atol=2e-6, rtol=1e-6)
 
 
+def test_cuda_compile_target_respects_arch_override(monkeypatch):
+    device = torch.cuda.current_device()
+    physical = torch.cuda.get_device_capability(device)
+    for arch, capability, ldred in (
+        ("sm_100a", (10, 0), False),
+        ("sm_103a", (10, 3), True),
+        ("sm_107a", (10, 7), True),
+    ):
+        monkeypatch.setenv("CUTE_DSL_ARCH", arch)
+        target = detect_cuda_compile_target(device)
+        assert target.capability == physical
+        assert target.effective_capability == capability
+        assert _supports_ldred_rowmax(target) is ldred
+    monkeypatch.delenv("CUTE_DSL_ARCH")
+    assert detect_cuda_compile_target(device).effective_capability == physical
+
+
+def test_cuda_compile_target_rejects_bad_fork_on_cache_hit(monkeypatch):
+    device = torch.cuda.current_device()
+    detect_cuda_compile_target(device)
+    monkeypatch.setattr(torch.cuda, "_is_in_bad_fork", lambda: True)
+    with pytest.raises(RuntimeError, match="forked CUDA child"):
+        detect_cuda_compile_target(device)
+
+
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two CUDA devices")
-def test_launches_on_operand_device():
+def test_launches_on_operand_device(monkeypatch):
     current = torch.cuda.current_device()
     other = (current + 1) % torch.cuda.device_count()
     torch.zeros(1, device=current)  # Initialize the ambient GPU's context as well.
@@ -329,6 +356,15 @@ def test_launches_on_operand_device():
     torch.cuda.synchronize(other)
     for tensor, ref in zip(actual[:2], expected[:2], strict=True):
         torch.testing.assert_close(tensor, ref, atol=0, rtol=0)
+
+    def fail_launch(*args):
+        assert torch.cuda.current_device() == other
+        raise RuntimeError("simulated launch failure")
+
+    monkeypatch.setattr(warpdrive_mla_fwd_1cta, "compile_sparse_mla_fwd_1cta", lambda op: fail_launch)
+    with pytest.raises(RuntimeError, match="simulated launch failure"):
+        sparse_mla_fwd(q, kv, idx, q_rope=qr, k_rope=kr, causal=True)
+    assert torch.cuda.current_device() == current
 
 
 @pytest.mark.parametrize("sq,sk", [(0, 17), (3, 0)])
@@ -425,6 +461,23 @@ def test_float16_is_rejected(bad_dtype_operand):
         sparse_mla_fwd(
             tensors["q"], tensors["kv"], _indices(1, 2, 128)[None], q_rope=tensors["qr"], k_rope=tensors["kr"]
         )
+
+
+@pytest.mark.parametrize(
+    "strides,offset",
+    [
+        pytest.param((1024, 512, 512, 1), 1, id="misaligned-base"),
+        pytest.param((2048, 1024, 1024, 2), 0, id="nonunit-inner-stride"),
+        pytest.param((1040, 513, 512, 1), 0, id="misaligned-row-stride"),
+        pytest.param((1024, 512, 513, 1), 0, id="misaligned-singleton-stride"),
+    ],
+)
+def test_rejects_invalid_tma_layout(strides, offset):
+    q = torch.empty(2048, device="cuda", dtype=BF16).as_strided((1, 2, 1, 512), strides, offset)
+    kv = q.new_empty(1, 0, 1, 512)
+    idx = torch.empty((1, 2, 128), device="cuda", dtype=torch.int32)
+    with pytest.raises(ValueError, match="contiguous and 16-byte aligned"):
+        sparse_mla_fwd(q, kv, idx)
 
 
 @pytest.mark.parametrize("h,top_k", [(0, 128), (129, 128), (64, 0), (64, 129)])

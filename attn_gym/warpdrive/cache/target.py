@@ -98,6 +98,12 @@ def _query_compile_target(device_index: int, configured_arch: str | None) -> Com
     )
 
 
+def detect_cuda_compile_target(device_index: int) -> CompileTarget:
+    """Resolve the target for a known CUDA device without repeating device discovery."""
+    _reject_bad_fork()
+    return _query_compile_target(device_index, os.getenv("CUTE_DSL_ARCH"))
+
+
 def detect_compile_target(device: int | None = None) -> CompileTarget:
     """Query target metadata in a process allowed to use the CUDA driver."""
     import torch
