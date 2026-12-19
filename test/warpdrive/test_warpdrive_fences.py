@@ -10,6 +10,7 @@ pytest.importorskip("cutlass.cute")
 
 import cutlass
 from cutlass import cute
+from cutlass._mlir import ir
 from kernel_ptx import compile_ptx
 from protocol_probe import compile_probe
 
@@ -29,8 +30,11 @@ from attn_gym.warpdrive import (
     Umma,
     Warps,
     WarpSpecialized,
+    channels,
     fence_async_shared,
+    protocol,
     role,
+    thread_sync,
     unchecked,
 )
 from attn_gym.warpdrive.fences import RULES, Access, required
@@ -126,6 +130,30 @@ def test_named_barrier_needs_no_channel_fences():
     x = SmemPlan().buffer("X", cutlass.Int32)
     named = Ring(2, Threads, Threads, sync="named", buffer=x)
     assert (named.commit_fence, named.release_fence) == ((), ())
+
+
+@pytest.mark.parametrize("opening", ["after", "both"])
+@pytest.mark.parametrize("closing", [None, "after"])
+def test_named_commit_wait_has_its_own_after_fence(monkeypatch, opening, closing):
+    """Skipping the acquire wait's fence must not weaken a later FULL rendezvous."""
+    events = []
+    monkeypatch.setattr(protocol, "_SEEN", [])
+    monkeypatch.setattr(thread_sync, "tcgen05_before_thread_sync", lambda: events.append("before"))
+    monkeypatch.setattr(thread_sync, "tcgen05_after_thread_sync", lambda: events.append("after"))
+    monkeypatch.setattr(channels, "_named_sync", lambda barrier, count: events.append(barrier))
+    chan = Slots(1, Threads, Threads, sync="named")
+    chan.empty_barriers = (SimpleNamespace(_allocated_id=lambda: "empty", threads=64),)
+    chan.full_barriers = (SimpleNamespace(_allocated_id=lambda: "full", threads=64),)
+    with ir.Context(), ir.Location.unknown():
+        module = ir.Module.create()
+        with ir.InsertionPoint(module.body):
+            trace = protocol.RoleTrace("producer", None)
+            trace.tcgen05 = True
+            end = channels.ProducerEnd(chan, None, {}, trace, None, 0)
+            handle = end.acquire(0, skip_fence=opening, reason="another fence after EMPTY")
+            handle.commit(wait=True, skip_fence=closing, reason="another fence after FULL")
+    assert events[events.index("full") + 1 :] == (["after"] if closing is None else [])
+    assert "after" not in events[: events.index("full")]
 
 
 # Trace-time check of explicit fences
@@ -467,6 +495,42 @@ def test_fenced_umma_commit_syncs_the_warp_after_the_fence(tmp_path):
     for commit in commits:
         fence = max(i for i in range(commit) if "fence.proxy.async" in lines[i])
         assert any("bar.warp.sync" in line for line in lines[fence:commit]), "\n".join(lines[fence : commit + 1])
+
+
+class FencedUmmaRelease(Model):
+    def __init__(self, fence, preview):
+        self.preview = preview
+        self.smem_plan = SmemPlan()
+        x = self.smem_plan.buffer("X", cutlass.Int32, align=128)
+        self.ring = Ring(2, Tma(128), Umma, buffer=x, release_fence=fence)
+
+    @role(warps=0)
+    @cute.jit
+    def load(self, ctx, *, ring: Producer):
+        ring.acquire().commit()
+        return ring
+
+    @role(warps=1)
+    @cute.jit
+    def mma(self, ctx, *, ring: Consumer):
+        if cutlass.const_expr(self.preview):
+            ring.peek().view()
+            ring.consume_unread()
+        else:
+            ring.wait().release()
+        return ring
+
+
+@pytest.mark.parametrize("kind", ["smem_async", "tmem_load", "tmem_store"])
+@pytest.mark.parametrize("preview", [False, True])
+def test_umma_release_orders_all_lanes_before_election(tmp_path, kind, preview):
+    lines = compile_ptx(tmp_path, compile_probe, FencedUmmaRelease(kind, preview)).splitlines()
+    commit = next(i for i, line in enumerate(lines) if "tcgen05.commit" in line)
+    wait = {"smem_async": "fence.proxy.async", "tmem_load": "tcgen05.wait::ld", "tmem_store": "tcgen05.wait::st"}[kind]
+    fence = max(i for i in range(commit) if wait in lines[i])
+    sync = next(i for i in range(fence, commit) if "bar.warp.sync" in lines[i])
+    if kind != "smem_async":
+        assert any("tcgen05.fence::before_thread_sync" in line for line in lines[fence:sync])
 
 
 class UmmaSmemRead(Model):

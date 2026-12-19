@@ -176,7 +176,8 @@ What the layer supplies, checks and leaves to you:
     Missing fences warn, or raise with `alias_check="strict"`; `"off"` skips analysis.
     The check inserts no fences. Complete TMA stores, raw async copies and TMEM accesses before
     reuse. Ordinary writes read by another CTA need the correct peer address and
-    `remote_scope="cluster"`; neither is inferred.
+    `remote_scope="cluster"`. The [scope defaults](clusters.md#memory-scope) cover some managed
+    handoffs; the layer never supplies peer addressing or sets the scope of raw signals.
 
 8. <a id="aliases"></a>**Aliases.** The alias diagnostic examines annotated conflicting pairs
     of declared SMEM overlaps and TMEM aliases, not arbitrary kernel accesses. A buffer bound
@@ -294,7 +295,9 @@ What the layer supplies, checks and leaves to you:
     It emits
     `before_thread_sync` before every managed thread signal: `Threads`/`Warps` arrivals, TMA
     arming, named arrivals and syncs, turnstile passes. A `tcgen05.commit` (`Umma` signal)
-    performs it itself. Whether one synchronization carries `tcgen05` ordering depends on what
+    performs it for the MMAs it tracks, not for the lanes' TMEM loads or stores. An `Umma`
+    signal with `tmem_load` or `tmem_store` also fences each lane before the warp sync.
+    Whether one synchronization carries `tcgen05` ordering depends on what
     other roles do after theirs, so every one of these roles' synchronizations is fenced,
     including waits for TMA fills. At role exit every TMEM user completes its loads and stores
     (`tcgen05.wait::ld`/`::st`: neither a register dependency nor a barrier does) and fences
@@ -311,7 +314,8 @@ What the layer supplies, checks and leaves to you:
     an after fence its later operations after all earlier ones. A managed wait or signal opts
     out of such a fence with `skip_fence="before"|"after"|"both"` and `reason=...`
     (`AFTER_FENCE_COVERED`, `BEFORE_FENCE_COVERED`, `BOTH_FENCES_COVERED`); on `acquire`,
-    `wait` or `span` it also covers the handle's closing signal. The synchronization, the
+    `wait` or `span` only the `before` skip carries over to the handle's closing signal.
+    A named `commit(wait=True)` needs its own `after` skip. The synchronization, the
     channel's declared fences and every check stay. Likewise
     `tmem.skip_teardown_drain("load"|"store"|"both", reason=...)` drops a role's teardown
     waits when every path already completed its accesses of that kind or it issues none:

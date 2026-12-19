@@ -317,6 +317,19 @@ def test_pair_mma_needs_operands_in_both_ctas(cluster, producer):
     _channel_op(cluster, ch, "all", [(1, "leader")], plan=plan).describe()
 
 
+@pytest.mark.parametrize("producer", [Threads, Warps])
+@pytest.mark.parametrize("remote_scope", [None, "cta", "cluster"])
+def test_pair_mma_orders_generic_operand_writes(producer, remote_scope):
+    plan = SmemPlan()
+    ch = Ring(2, producer, Umma, buffer=plan.buffer("operand", cutlass.Int32), remote_scope=remote_scope)
+    op = _channel_op(PAIR, ch, "all", [(1, "leader")], plan=plan)
+    op.describe()
+    assert op.ch.scope.full_targets[1] == (0,)
+    assert op.ch.commit_fence == ("smem_async",)
+    assert op.ch.derived_remote_scope == "cluster"
+    assert op.ch.remote_scope == (remote_scope or "cluster")
+
+
 @pytest.mark.parametrize("reader", ["all", "leader"])
 def test_buffer_requires_consistent_slot_placement(reader):
     class MixedSlots(WarpSpecialized):
@@ -527,6 +540,27 @@ class ThreadsToy(WarpSpecialized):
 def compile_toy(op):
     out = make_fake_compact_tensor(cutlass.Int32, (cute.sym_int(),), assumed_align=4)
     return compile_tvm_ffi(op, out, cutlass.Int32(1), name=op.get_name())
+
+
+def test_buffered_pair_mma_emits_cluster_handoff(tmp_path):
+    """Overriding the proxy fence must not drop the peer release or acquire."""
+    from kernel_ptx import compile_ptx
+
+    class BufferedPair(ClusterToy):
+        def __init__(self):
+            super().__init__(PAIR)
+            self.smem_plan = SmemPlan()
+            operand = self.smem_plan.buffer("operand", cutlass.Int32)
+            self.ch = Slots(2, Threads, Umma, buffer=operand, commit_fence=())
+
+        @cute.kernel
+        def kernel(self, out: cute.Tensor, n: cutlass.Int32):
+            self.begin_roles(layouts={"operand": cute.make_layout((32, 2))})
+            self.run_roles(SimpleNamespace(out=out, n=n))
+
+    ptx = compile_ptx(tmp_path, compile_toy, BufferedPair())
+    assert "mbarrier.arrive.release.cluster.shared::cluster" in ptx
+    assert "mbarrier.try_wait.parity.acquire.cluster.shared::cta" in ptx
 
 
 def test_toy_scopes():

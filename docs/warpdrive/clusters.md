@@ -218,8 +218,10 @@ Channels
 ## Memory scope
 
 `remote_scope` controls the memory scope of cross-CTA remote arrivals and waits, not which CTA's
-memory a load reads. The default is `"cta"` (except multicast `Tma -> Threads/Warps` channels and
-the cluster `work_cluster` relay, which default to `"cluster"`). TMA/UMMA handoffs use their own completion
+memory a load reads. The default is `"cta"` except for multicast `Tma -> Threads/Warps`, buffered
+`Threads/Warps -> Umma` and the `work_cluster` relay, which default to `"cluster"`. A pair's
+MMA issuer needs a cluster acquire of the peer writers' releases as well as their per-thread
+proxy fences. CTA-local channels still use CTA scope. TMA/UMMA handoffs use their own completion
 mechanisms. For ordinary SMEM or global accesses ordered across CTAs (including `st.async` or
 multicast TMA refills read by generic loads), use `remote_scope="cluster"`, which emits
 `.release.cluster` on remote arrivals (keeping local arrivals CTA-scoped) and `.acquire.cluster` on
