@@ -43,10 +43,11 @@ PLANS = [
     ("kda", "split"),
     ("kda", "uncut"),
 ]
-# (prefix, suffix) padding of each slot in elements: the default vLLM-style page (every FP32 row
-# 12 bytes past a 16-byte boundary, BF16 rows at 6 or 14), and a slot stride that walks the rows
-# of slots 0-7 through every offset (FP32: 4, 0, 12, 8, ...; BF16: 2, 8, 14, 4, 10, 0, 6, 12).
-LAYOUTS = {"vllm_page": (11, 17), "slot_stride": (1, 2)}
+# (prefix, suffix) padding of each slot in elements: a slot stride that walks the rows of slots 0-7
+# through every offset from a 16-byte boundary (FP32: 4, 0, 12, 8, ...; BF16: 2, 8, 14, 4, 10, 0,
+# 6, 12; slot 10: FP32 12, BF16 14), including a vLLM page's (FP32 rows at 12 bytes, BF16 rows at 6
+# or 14).
+PREFIX, SUFFIX = 1, 2
 
 
 def _inputs(variant: str, tokens: int, *, dim: int = 128, seed: int = 73) -> tuple[torch.Tensor, ...]:
@@ -76,23 +77,25 @@ def _paged(variant, inputs, pool, routes, cu_seqlens, mask):
         )
 
 
-@pytest.mark.parametrize("layout", LAYOUTS)
 @pytest.mark.parametrize("pool_dtype", [torch.float32, torch.bfloat16])
 # The alignment contract also covers GDN at K=V=64.
 @pytest.mark.parametrize(("variant", "plan"), [*PLANS, ("gdn", "d64")])
-def test_unaligned_pool_matches_aligned_pool(variant: str, plan: str, pool_dtype: torch.dtype, layout: str) -> None:
+def test_unaligned_pool_matches_aligned_pool(variant: str, plan: str, pool_dtype: torch.dtype) -> None:
     """Resumed, fresh, empty and null routes give the aligned pool's outputs and slot bits, and
     the page padding around each slot stays untouched."""
-    num_sequences = _sequence_count(variant, plan, 9)
-    lengths = (17, 0, 0, 19, 40, 0, 33, 21, 64) + (0,) * (num_sequences - 9)
+    num_sequences = _sequence_count(variant, plan, 10)
+    lengths = (17, 0, 0, 19, 40, 0, 33, 21, 64, 23) + (0,) * (num_sequences - 10)
     dim = 64 if plan == "d64" else 128
     inputs = _inputs(variant, sum(lengths), dim=dim)
     cu_seqlens = cumulative_sequence_offsets(lengths)
-    routes = torch.tensor([3, 2, 4, 0, 5, -1, 1, 6, 7] + [0] * (num_sequences - 9), device="cuda", dtype=torch.int32)
+    # Nonempty routes read and write rows at BF16 offsets 4, 0, 8, 6, 12 and 14.
+    routes = torch.tensor(
+        [3, 2, 4, 0, 5, -1, 1, 6, 7, 10] + [0] * (num_sequences - 10), device="cuda", dtype=torch.int32
+    )
     mask = torch.ones(num_sequences, device="cuda", dtype=torch.bool)
     mask[1] = mask[6] = False
-    prefix, suffix = LAYOUTS[layout]
-    storage, pool = strided_state_pool(9, 2, dim, dim, prefix=prefix, suffix=suffix, dtype=pool_dtype)
+    prefix, suffix = PREFIX, SUFFIX
+    storage, pool = strided_state_pool(11, 2, dim, dim, prefix=prefix, suffix=suffix, dtype=pool_dtype)
     storage.mul_(0.01)
     assert paged_state_align(pool) < 16
     original_storage = storage.clone()

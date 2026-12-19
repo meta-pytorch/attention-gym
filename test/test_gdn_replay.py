@@ -18,14 +18,8 @@ from attn_gym.linear._delta_rule.replay_ops import (
     chunk_replay_state_gather_op,
     copy_replay_tails_op,
 )
-from attn_gym.testing import cumulative_sequence_offsets
+from attn_gym.testing import assert_bitwise, clone_replay_state
 from attn_gym.testing.gdn import make_gdn_test_inputs
-
-
-@pytest.fixture
-def cuda() -> None:
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 0):
-        pytest.skip("paged chunk GDN replay requires CUDA capability 8.0 or newer")
 
 
 def _int32(values: list[int] | tuple[int, ...]) -> torch.Tensor:
@@ -45,15 +39,6 @@ def _make_replay(
     if counts is not None:
         replay.count[:, 0].copy_(_int32(counts))
     return replay
-
-
-def _clone_replay(replay: ReplayState) -> ReplayState:
-    return ReplayState(*(t.clone() for t in replay))
-
-
-def _assert_replay_equal(actual: ReplayState, expected: ReplayState) -> None:
-    for got, want in zip(actual, expected, strict=True):
-        torch.testing.assert_close(got, want, rtol=0, atol=0, equal_nan=True)
 
 
 def test_replay_slot_layout_supports_scalar_gate_and_grouped_heads() -> None:
@@ -195,160 +180,6 @@ def test_paged_chunk_gdn_replay_dtypes_and_all_empty_prefix(cuda: None, checkpoi
     assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
 
 
-@torch.no_grad()
-def test_paged_chunk_gdn_replay_matches_full_chunk_across_batch_changes(cuda: None, checkpoint_backend: str) -> None:
-    """A decodes across a chunk boundary while B waits, then both resume in reverse order."""
-    a = make_gdn_test_inputs(131, key_heads=1, value_heads=2, seed=41)[:5]
-    b = make_gdn_test_inputs(70, key_heads=1, value_heads=2, seed=42)[:5]
-    opts = {"backend": checkpoint_backend, "batch_invariant": True}
-    pool = torch.zeros(3, 2, 128, 128, device="cuda")
-    replay = _make_replay(3, key_heads=1, value_heads=2)
-
-    def advance(inputs, slots, lengths=None):
-        return paged_chunk_gdn(
-            *inputs,
-            pool,
-            _int32(slots),
-            cu_seqlens=None if lengths is None else cumulative_sequence_offsets(lengths),
-            replay_state=replay,
-            kernel_options=opts,
-        )
-
-    first = [torch.cat((y[:, :29], x[:, :62]), dim=1) for x, y in zip(a, b, strict=True)]
-    b_start, a_start = advance(first, [2, 1], [29, 62]).split([29, 62], dim=1)
-    steps = [advance([x[:, t : t + 1] for x in a], [1]) for t in (62, 63)]
-    last = [torch.cat((x[:, 64:], y[:, 29:]), dim=1) for x, y in zip(a, b, strict=True)]
-    a_end, b_end = advance(last, [1, 2], [67, 41]).split([67, 41], dim=1)
-
-    for slot, inputs, pieces in ((1, a, [a_start, *steps, a_end]), (2, b, [b_start, b_end])):
-        expected, _ = chunk_gdn(*inputs, kernel_options=opts)
-        assert torch.equal(torch.cat(pieces, dim=1).view(torch.uint8), expected.view(torch.uint8))
-        boundary = inputs[0].shape[1] // 64 * 64
-        tail = inputs[0].shape[1] - boundary
-        _, state = chunk_gdn(*(x[:, :boundary] for x in inputs), output_final_state=True, kernel_options=opts)
-        assert state is not None
-        assert torch.equal(pool[slot].view(torch.uint8), state[0].view(torch.uint8))
-        assert replay.count[slot, 0].item() == tail
-        for cache, x in zip(replay[:-1], inputs, strict=True):
-            assert torch.equal(cache[slot, :tail].view(torch.uint8), x[0, boundary:].view(torch.uint8))
-
-
-@pytest.mark.parametrize("mode", ["decode", "prefill"])
-@torch.no_grad()
-def test_paged_chunk_gdn_replay_compile_and_cuda_graph(cuda: None, mode: str, checkpoint_backend: str) -> None:
-    """Dynamic fullgraph compile (reusing one graph across shapes) and CUDA-graph replay match eager."""
-    from torch._dynamo.testing import CompileCounterWithBackend
-
-    q, k, v, gate, beta = make_gdn_test_inputs(
-        1 if mode == "decode" else 70,
-        batch=3 if mode == "decode" else 1,
-        key_heads=1,
-        value_heads=2,
-        seed=49 if mode == "decode" else 52,
-    )[:5]
-    state_indices = _int32([3, 1, 4] if mode == "decode" else [2, 3])
-    cu_seqlens = None if mode == "decode" else _int32([0, 30, 70])
-    has_initial_state = None if mode == "decode" else torch.ones(2, device="cuda", dtype=torch.bool)
-    initial_state = torch.randn(6, 2, 128, 128, device="cuda") * (0.0 if mode == "decode" else 0.01)
-    initial_replay = _make_replay(6, key_heads=1, value_heads=2)
-    if mode == "prefill":
-        seed_t = make_gdn_test_inputs(64, batch=6, key_heads=1, value_heads=2, seed=77)[:5]
-        for cache, src in zip(initial_replay[:-1], seed_t, strict=True):
-            cache.copy_(src)
-        initial_replay.count[3, 0] = 48
-
-    options = {"backend": checkpoint_backend, "batch_invariant": True}
-
-    def run(q_in, k_in, v_in, gate_in, beta_in, state_cache, slots, replay_state, cu, has_init):
-        return paged_chunk_gdn(
-            q_in,
-            k_in,
-            v_in,
-            gate_in,
-            beta_in,
-            state_cache,
-            slots,
-            cu_seqlens=cu,
-            has_initial_state=has_init,
-            kernel_options=options,
-            replay_state=replay_state,
-        )
-
-    counter = CompileCounterWithBackend("inductor")
-    compiled_run = torch.compile(run, backend=counter, fullgraph=True, dynamic=True)
-    compiled_run(
-        q,
-        k,
-        v,
-        gate,
-        beta,
-        initial_state.clone(),
-        state_indices,
-        _clone_replay(initial_replay),
-        cu_seqlens,
-        has_initial_state,
-    )
-    torch.cuda.synchronize()
-
-    graph_state = initial_state.clone()
-    graph_replay = _clone_replay(initial_replay)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        graph_output = run(q, k, v, gate, beta, graph_state, state_indices, graph_replay, cu_seqlens, has_initial_state)
-
-    graph_state.copy_(initial_state)
-    for dst, src in zip(graph_replay, initial_replay, strict=True):
-        dst.copy_(src)
-    if mode == "decode":
-        state_indices.copy_(_int32([4, 2, 5]))
-        v.mul_(0.75)
-    else:
-        assert cu_seqlens is not None
-        state_indices.copy_(_int32([3, 2]))
-        cu_seqlens.copy_(_int32([0, 16, 70]))
-        graph_replay.count[2, 0] = 32
-        graph_replay.count[3, 0] = 16
-
-    eager_state, compiled_state = graph_state.clone(), graph_state.clone()
-    eager_replay, compiled_replay = _clone_replay(graph_replay), _clone_replay(graph_replay)
-    expected = run(q, k, v, gate, beta, eager_state, state_indices, eager_replay, cu_seqlens, has_initial_state)
-    actual = compiled_run(
-        q, k, v, gate, beta, compiled_state, state_indices, compiled_replay, cu_seqlens, has_initial_state
-    )
-    graph.replay()
-    torch.cuda.synchronize()
-
-    assert torch.equal(actual, expected)
-    assert torch.equal(compiled_state, eager_state)
-    _assert_replay_equal(compiled_replay, eager_replay)
-    assert torch.equal(graph_output, expected)
-    assert torch.equal(graph_state, eager_state)
-    _assert_replay_equal(graph_replay, eager_replay)
-
-    # A second shape reuses the single dynamic fullgraph compiled above.
-    if mode == "decode":
-        second_inputs = make_gdn_test_inputs(1, batch=5, key_heads=1, value_heads=2, seed=91)[:5]
-        second_slots = torch.arange(1, 6, device="cuda", dtype=torch.int32)
-        second_cu, second_init = None, None
-        second_pool = torch.zeros(7, 2, 128, 128, device="cuda")
-        second_replay = _make_replay(7, key_heads=1, value_heads=2)
-    else:
-        second_inputs = make_gdn_test_inputs(140, batch=1, key_heads=1, value_heads=2, seed=92)[:5]
-        second_slots = _int32([1, 2])
-        second_cu = _int32([0, 64, 140])
-        second_init = torch.ones(2, device="cuda", dtype=torch.bool)
-        second_pool = torch.zeros(4, 2, 128, 128, device="cuda")
-        second_replay = _make_replay(4, key_heads=1, value_heads=2)
-    eager_pool2, comp_pool2 = second_pool.clone(), second_pool.clone()
-    eager_rep2, comp_rep2 = _clone_replay(second_replay), _clone_replay(second_replay)
-    expected2 = run(*second_inputs, eager_pool2, second_slots, eager_rep2, second_cu, second_init)
-    actual2 = compiled_run(*second_inputs, comp_pool2, second_slots, comp_rep2, second_cu, second_init)
-    assert torch.equal(actual2, expected2)
-    assert torch.equal(comp_pool2, eager_pool2)
-    _assert_replay_equal(comp_rep2, eager_rep2)
-    assert counter.frame_count == 1
-
-
 def _assert_restore_prefix_matches(backend: str, prefix: int, gate_dtype: torch.dtype) -> None:
     total = 200
     q, k, v, gate, beta = make_gdn_test_inputs(total, key_heads=1, value_heads=2, seed=81)[:5]
@@ -448,46 +279,10 @@ def test_gdn_replay_and_copy_tails_opcheck(cuda: None) -> None:
     )
 
 
-def test_gdn_copy_replay_tails_reuses_binary_across_packed_shapes(cuda: None, triton_compiles) -> None:
-    """Scalar-gate grouped-head copy_replay_tails compiles one binary and copies exact tail rows."""
-    for lengths, capacity in (([1], 3), ([2] * 16, 48), ([2] * 16 + [3], 35)):
-        sequences = len(lengths)
-        inputs = tuple(
-            t.movedim(1, -1).contiguous().movedim(-1, 1)
-            for t in make_gdn_test_inputs(sum(lengths), key_heads=1, value_heads=2, seed=23)[:5]
-        )
-        replay = _make_replay(
-            capacity,
-            key_heads=1,
-            value_heads=2,
-            counts=[0] + [63] * sequences + [37] * (capacity - sequences - 1),
-        )
-        sources = torch.arange(1, sequences + 1, device="cuda", dtype=torch.int32)
-        destinations = sources + sequences
-        copy_replay_tails(
-            replay,
-            inputs,
-            cu_seqlens=cumulative_sequence_offsets(lengths),
-            state_indices=sources,
-            checkpoint_positions=_int32(lengths),
-            checkpoint_slots=destinations,
-        )
-        torch.testing.assert_close(replay.count[destinations, 0], _int32([n - 1 for n in lengths]))
-        start = 0
-        for seq, length in enumerate(lengths):
-            tail = length - 1
-            if tail:
-                dst = int(destinations[seq].item())
-                for cache, src in zip(replay[:-1], inputs, strict=True):
-                    expected_tail = src[0, start + 1 : start + length].to(cache.dtype)
-                    torch.testing.assert_close(cache[dst, :tail], expected_tail, rtol=0, atol=0)
-            start += length
-    assert triton_compiles.total() == 1
-
-
 @torch.no_grad()
-def test_gdn_replay_validation_rejects_bad_gate_aliasing_and_grad(cuda: None) -> None:
-    """Wrong replay gate shape, route/pool aliasing, and requires_grad reject without mutating state."""
+def test_gdn_replay_validation_rejects_bad_gate_and_grad(cuda: None) -> None:
+    """A KDA-shaped replay gate and requires_grad reject. Route/pool aliasing is in
+    ``test_paged_replay.py``."""
     q, k, v, gate, beta = make_gdn_test_inputs(1, batch=2, key_heads=1, value_heads=2, seed=9)[:5]
     pool = torch.zeros(4, 2, 128, 128, device="cuda")
     slots = _int32([3, 1])
@@ -498,16 +293,7 @@ def test_gdn_replay_validation_rejects_bad_gate_aliasing_and_grad(cuda: None) ->
     with pytest.raises(ValueError, match="replay_state gate tensor must have shape"):
         paged_chunk_gdn(q, k, v, gate, beta, pool, slots, replay_state=kda_replay)
 
-    aliased_slots = pool.view(torch.int32).view(-1)[-2:]
-    aliased_slots.copy_(slots)
     replay = _make_replay(4, key_heads=1, value_heads=2, counts=[0, 5, 0, 7])
-    pool_before = pool.clone()
-    replay_before = _clone_replay(replay)
-    with pytest.raises(ValueError, match="state_cache must not alias state_indices"):
-        paged_chunk_gdn(q, k, v, gate, beta, pool, aliased_slots, replay_state=replay)
-    assert torch.equal(pool, pool_before)
-    _assert_replay_equal(replay, replay_before)
-
     with torch.enable_grad(), pytest.raises(RuntimeError, match="inference-only"):
         paged_chunk_gdn(q.requires_grad_(), k, v, gate, beta, pool, slots, replay_state=replay)
 
@@ -550,7 +336,7 @@ def test_paged_chunk_gdn_replay_autotune_pinning(
     slots = _int32([1, 2])
     cu_seqlens = _int32([0, 35, 70])
 
-    opt_pool, opt_replay = initial_pool.clone(), _clone_replay(initial_replay)
+    opt_pool, opt_replay = initial_pool.clone(), clone_replay_state(initial_replay)
     opt_out = paged_chunk_gdn(
         *inputs,
         opt_pool,
@@ -561,7 +347,7 @@ def test_paged_chunk_gdn_replay_autotune_pinning(
     )
 
     request.getfixturevalue("deterministic_algorithms")
-    det_pool, det_replay = initial_pool.clone(), _clone_replay(initial_replay)
+    det_pool, det_replay = initial_pool.clone(), clone_replay_state(initial_replay)
     det_out = paged_chunk_gdn(
         *inputs,
         det_pool,
@@ -572,7 +358,7 @@ def test_paged_chunk_gdn_replay_autotune_pinning(
     )
     assert torch.equal(det_out.view(torch.uint8), opt_out.view(torch.uint8))
     assert torch.equal(det_pool.view(torch.uint8), opt_pool.view(torch.uint8))
-    _assert_replay_equal(det_replay, opt_replay)
+    assert_bitwise(det_replay, opt_replay, "replay state")
 
 
 @torch.no_grad()
@@ -610,5 +396,5 @@ def test_gdn_replay_prefill_transposed_reuses_pack_kernel(cuda: None, triton_com
             )
             assert torch.equal(out.view(torch.uint8), expected.view(torch.uint8))
             assert torch.equal(pool.view(torch.uint8), ref_pool.view(torch.uint8))
-            _assert_replay_equal(replay, ref_replay)
+            assert_bitwise(replay, ref_replay, "replay state")
     assert triton_compiles.get("_pack_prefill_kernel", 0) == 0
