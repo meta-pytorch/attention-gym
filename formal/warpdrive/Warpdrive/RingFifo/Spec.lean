@@ -206,4 +206,24 @@ def WaitsDocumented (low : Lowering) (s : State) : Prop :=
     Targets (s.empty s.pIndex) s.pPhase (s.pLap - 1)) ∧
   (s.holdC = false → Targets (s.full s.cIndex) s.cPhase s.cLap)
 
+/-- The contract for one depth, barrier semantics and lowering, every clause over every
+reachable state. -/
+structure Contract (d : Nat) (B : Barrier) (low : Lowering) : Prop where
+  refines : ∀ s t, Reachable d B low s → Step d B low s t → Fifo.Step d (abstract s) (abstract t)
+  complete : ∀ s a, Reachable d B low s → Fifo.Step d (abstract s) a →
+    ∃ t, Step d B low s t ∧ abstract t = a
+  delivered : ∀ s, Reachable d B low s → Delivered s
+  exclusive : ∀ s, Reachable d B low s → Exclusive s
+  bounded : ∀ s, Reachable d B low s → s.consumed ≤ s.produced ∧ s.produced ≤ s.consumed + d
+  fullWaits : ∀ s, Reachable d B low s → s.holdC = false →
+    Targets (s.full s.cIndex) s.cPhase s.cLap
+  emptyWaits : ∀ s, Reachable d B low s → s.holdP = false → waitsOnEmpty low s = true →
+    (0 < s.pLap ∧ Targets (s.empty s.pIndex) s.pPhase (s.pLap - 1)) ∨
+    (low = .standard ∧ s.pLap = 0 ∧ s.empty s.pIndex = 0 ∧ s.pPhase = 1)
+
+/-- **The ring contract**: it holds for every depth, every barrier semantics that agrees with
+PTX on the documented cases, and both lowerings, given each lowering's assumptions. -/
+def RingContract : Prop :=
+  ∀ d B low, 0 < d → Assumes B low → Contract d B low
+
 end Warpdrive.RingFifo
