@@ -399,9 +399,7 @@ class Channel:
         if self.wait not in WAIT_KINDS:
             raise ValueError(f"channel wait must be one of {WAIT_KINDS}, got {self.wait!r}")
         if self.wait != "suspend" and self.sync == "named":
-            raise ValueError(
-                f"wait={self.wait!r} selects an mbarrier wait; named channels have none"
-            )
+            raise ValueError(f"wait={self.wait!r} selects an mbarrier wait; named channels have none")
         if self.per_role:
             self._check_per_role()
         if self.turnstile is not None and not (self.named and self.rotates):
@@ -988,7 +986,10 @@ class Handle(_Stage):
             trace = self._end._trace
             trace.record(self._end._chan.name, "rendezvous", self._label, order=self.rec.order)
             _fence(self._end._chan.commit_fence)
-            self._end._named_wait(self._end._chan.full_barriers, self.index, "commit", skip)
+            # The opening call's 'after' covered EMPTY, not this FULL rendezvous.
+            self._end._named_wait(
+                self._end._chan.full_barriers, self.index, "commit", skip, skip if skip_fence else None
+            )
         elif signal:
             self._end._signal(self.index, skip=skip)
 
@@ -1387,9 +1388,7 @@ class _End:
         self._trace = trace
         self._bound = bound_slot
         self._state = state
-        self._wrapped = (
-            Boolean(False) if chan.wait == "reuse" and isinstance(self, ProducerEnd) else None
-        )
+        self._wrapped = Boolean(False) if chan.wait == "reuse" and isinstance(self, ProducerEnd) else None
         self._cta = cta
         self._rec = _EndRecord()
         self._views = {}  # {buffer name: StageView} registered with views()
@@ -1407,9 +1406,7 @@ class _End:
         if self._chan.fixed:
             state = Int32(values[0])
         else:
-            state = self._state.__new_from_mlir_values__(
-                values if self._wrapped is None else values[:-1]
-            )
+            state = self._state.__new_from_mlir_values__(values if self._wrapped is None else values[:-1])
         new = self._rebuilt(state, self._views)
         if self._wrapped is not None:
             new._wrapped = Boolean(values[-1])
@@ -1481,13 +1478,13 @@ class _End:
         # Ring stages have consecutive IDs and one count.
         return Int32(barriers[0]._allocated_id()) + index, barriers[0].threads
 
-    def _named_wait(self, barriers, index, op, skip=None):
+    def _named_wait(self, barriers, index, op, before_skip, after_skip):
         """``bar.sync`` on a named channel's slot: an arrival and a wait, so in a tcgen05 role
         it takes both thread-sync fences."""
-        before_sync(self._trace, skip)
+        before_sync(self._trace, before_skip)
         with wait_range(self._trace, f"{self._chan.name}.{op}"):
             _named_sync(*self._named(barriers, index))
-        after_sync(self._trace, skip)
+        after_sync(self._trace, after_skip)
 
     def _named_arrive(self, barriers, index):
         _named_arrive(*self._named(barriers, index))
@@ -1634,10 +1631,18 @@ class _End:
             skip,
         )
 
+    def _signal_fences(self, mech, fence, skip):
+        _fence(fence)
+        if mech is Umma and fence:
+            # The elected commit tracks MMAs, not the other lanes' tcgen05.ld/st.
+            if "tmem_load" in fence or "tmem_store" in fence:
+                before_sync(self._trace, skip)
+            cute.arch.sync_warp()
+
     def _arrive(self, mech, bar, fence, mask, skip=None):
         """Signal ``bar`` in each CTA of ``self.targets``; ``mask``: the ``tcgen05.commit``
         multicast mask (an int, or ``{rank: mask}``)."""
-        _fence(fence)
+        self._signal_fences(mech, fence, skip)
         cluster, targets = self._chan.cluster, self.targets
         if mech is Umma:
             # A tcgen05.commit performs tcgen05.fence::before_thread_sync for its MMAs itself.
@@ -1653,8 +1658,6 @@ class _End:
             )
             if multicast and isinstance(mask, dict):
                 mask = rank_value({r: mask[r] for r in self.ctas}, cluster_rank)
-            if fence:
-                cute.arch.sync_warp()
             with cute.arch.elect_one():
                 if multicast:
                     cute.nvgpu.tcgen05.commit(bar, mask, cluster.cta_group)
@@ -1915,7 +1918,7 @@ class _End:
         if chan.named:
             self._check_turn("producer" if producer else "consumer", op)
             barriers = chan.empty_barriers if producer else chan.full_barriers
-            self._named_wait(barriers, index, op, skip)
+            self._named_wait(barriers, index, op, skip, skip)
         else:
             with wait_range(self._trace, f"{chan.name}.{op}"):
                 bar = self._empty(index) if producer else self._full(index)
@@ -2038,14 +2041,14 @@ class ConsumerEnd(_End):
         handle = self.wait(slot, skip_fence=skip_fence, reason=reason)
         close = handle._close(False, "release")
         # A peek traced *later* may reach this release across a loop backedge. Start fenced;
-        # elide only once the entire role proves this end/slot preview-free. Group just the
-        # optional fences, never the thread-sync or the EMPTY arrival, in removable host IR.
+        # elide only once the entire role proves this end/slot preview-free. Keep the
+        # per-lane fences and their Umma warp sync together, outside the EMPTY arrival.
         kinds = self._chan.fences("consumer", self._role)
         region = None
         if kinds:
             region = scf.ExecuteRegionOp([])
             with ir.InsertionPoint(region.region.blocks.append()):
-                _fence(kinds)
+                self._signal_fences(self._chan.mechanism("consumer", self._role), kinds, handle._skip)
                 scf.YieldOp([])
 
         def elide_if_never_peeked():
