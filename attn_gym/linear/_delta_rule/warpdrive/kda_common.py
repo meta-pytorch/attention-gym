@@ -247,15 +247,6 @@ def load_state(tile, align: cutlass.Constexpr[int] = 16):
 
 
 @cute.jit
-def load_seed(tile, align: cutlass.Constexpr[int], load_initial):
-    # A null route may have no backing pool at all. Zero the operand, not the seed handshake.
-    vals = [Float32(0.0)] * cute.size(tile)
-    if load_initial:
-        vals = load_state(tile, align)
-    return vals
-
-
-@cute.jit
 def store_unaligned_state_32(tile, vals):
     """Store 32 fp32 ``vals`` into the element-aligned global ``tile`` (NOTE [Unaligned state
     rows])."""

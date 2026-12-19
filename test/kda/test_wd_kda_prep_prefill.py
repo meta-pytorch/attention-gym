@@ -100,12 +100,13 @@ def _run(v, records, cu, scale, state=None, final=False, intra_chunk_dtypes="tf3
         ((1, 15, 16, 17, 63, 64, 65, 129), 4, 4, 128, torch.bfloat16, None),
         # Grouped keys, fp16, carried fp32 state in and out.
         ((300, 77), 8, 2, 128, torch.float16, torch.float32),
-        # d_k = 64 (one key half) with a bf16 state.
+        # d_k = 64 with row-wise BF16 and coalesced FP32 seeds.
         ((500, 31), 4, 4, 64, torch.bfloat16, torch.bfloat16),
+        ((1, 17), 2, 2, 64, torch.bfloat16, torch.float32),
         # Many chunks per CTA: every ring wraps its stages and phases; more items than CTAs.
         ((3000, 1000) + (7,) * 40, 2, 1, 128, torch.bfloat16, torch.float32),
     ],
-    ids=["boundaries", "fp16-gqa-state", "d64-bf16-state", "ring-wrap"],
+    ids=["boundaries", "fp16-gqa-state", "d64-bf16-state", "d64-fp32-state", "ring-wrap"],
 )
 @pytest.mark.parametrize("operands", ["tf32", "bf16"])
 def test_kda_prep_prefill_matches_reference(lens, heads, key_heads, d, dtype, state_dtype, operands):
