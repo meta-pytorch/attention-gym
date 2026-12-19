@@ -122,6 +122,9 @@ def chain_forward_host(
         work_items_summary,
         scheduler_all,
         stream,
+        # The summary and prefill each run a CTA per SM: up to one row per SM, order cannot
+        # shorten the critical path, so the tables skip the sort.
+        num_ctas=prefill_op.num_ctas,
     )
     summary_op.launch(
         k,
@@ -190,14 +193,26 @@ def _compile_chain_forward(
     precision: OperandDtypes,
     fastmath: bool = True,
     checkpoint_dtype=None,
+    save_transitions: bool = False,
 ):
     """Compile the chain forward host for one static config over fake tensors that repeat the
     standalone builds' placeholders.  Absent tensors have a None dtype. ``precision`` holds the
     resolved operand dtypes (``kda_common.operand_dtypes``); ``checkpoint_dtype`` is the dtype of
-    the optional checkpoint pool."""
+    the optional checkpoint pool. Without ``save_transitions`` the summary skips each sequence's
+    last piece, which the state chain never reads (NOTE [Dead backward summaries] in
+    ``piece_chain``)."""
     i64 = use_int64_offsets
     io, gate_name = op_dtype_name(io_dtype), op_dtype_name(gate_dtype)
-    summary_op = kda_summary.KdaSummary(io, gate_name, d_k, d_v, num_sm, fastmath, precision=precision)
+    summary_op = kda_summary.KdaSummary(
+        io,
+        gate_name,
+        d_k,
+        d_v,
+        num_sm,
+        fastmath,
+        precision=precision,
+        skip_edges=(False, not save_transitions),
+    )
     prefill_op = kda_prefill.KdaPrefill(
         io,
         gate_name,
@@ -236,6 +251,8 @@ def _compile_chain_forward(
     name += f"_{precision.decay_dtype}_{precision.solve_dtype}" + ("" if fastmath else "_nofm")
     if checkpoint_dtype is not None:
         name += f"_ckpt_{checkpoint_dtype.__name__.lower()}"
+    if save_transitions:
+        name += "_save_m"
 
     extent = cute.sym_int64 if i64 else cute.sym_int
     tensor = partial(make_dynamic_signature_tensor, use_int64_offsets=i64)
@@ -405,10 +422,12 @@ def build_chain_forward(
     intra_chunk_dtypes,
     fastmath=True,
     checkpoints=None,
+    save_transitions=False,
 ):
     """Validate the buffers and return the compiled bundle used by ``run_chain_forward``.
     Dtypes, feature dimensions, state options, chain rows, SM count, offset width, operand
-    precision, fastmath and the checkpoint pool's dtype select the build. Slot, head and sequence
+    precision, fastmath, the checkpoint pool's dtype and ``save_transitions`` (``state_m`` is
+    saved for a backward that may read the last piece's transition) select the build. Slot, head and sequence
     counts and the piece rule (``span_budget``, NOTE [Length-aware pieces] in ``piece_chain``) are runtime
     values. With validated ``checkpoints``, the piece that reaches an active route's selected prefix publishes it."""
     # The prefill fences its final TMEM state loads only when it stores the final state.
@@ -487,6 +506,7 @@ def build_chain_forward(
         operand_dtypes(TORCH_NAMES[q.dtype], intra_chunk_dtypes),
         bool(fastmath),
         floating_tensor_dtype(pool),
+        bool(save_transitions),
     )
 
 
