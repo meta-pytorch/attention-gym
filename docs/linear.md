@@ -357,8 +357,8 @@ too. A layout the kernels cannot store into raises rather than being copied. Row
 autograd version, so a graph that saved it raises on backward (CUDA Graph replay advances none).
 
 Warpdrive GDN and KDA without replay store into `out` directly (KDA when Q/K/V are FP16 or
-BF16). Replay (both families), the fused backend and FP32-input KDA copy their result into `out`
-once.
+BF16), and replay (both families and backends) scatters the new tokens' rows into `out` directly.
+Without replay, the fused backend and FP32-input KDA copy their result into `out` once.
 
 ## Gate Transforms
 
@@ -765,8 +765,10 @@ The current fused KDA kernel requires key and value dimensions of 128; GDN suppo
 A pool may pad the stride between slots, and the count tensor may be shaped `[num_slots, 1]`
 or `[num_slots]`.
 
-Replay runs on either chunk backend. Triton kernels maintain the replay caches for both, and the
-prefix and tail chunk passes run on the backend that `kernel_options["backend"]` selects. The
+Replay runs on either chunk backend. Triton kernels maintain the replay caches for both, and one
+chunk pass over each request's suffix and new tokens runs on the backend that
+`kernel_options["backend"]` selects. Dense decode, ragged decode and speculative verify rows all
+take that path. The
 result reproduces that backend's `chunk_kda` or `chunk_gdn` over the whole stream bit for bit
 when the inputs are equal and both calls run the same plan:
 
@@ -779,12 +781,13 @@ when the inputs are equal and both calls run the same plan:
   and a BF16 pool rounds each completed boundary state before the next call resumes from it.
 - **Kernel configurations:** the fused backend autotunes its kernels per shape/mode bucket
   (for example, the output kernel picks `BK` in `{32, 64}` for KDA and `{32, 64, 128}` for
-  GDN), so a 64-token replay window and a full-stream call can reduce in a different order.
+  GDN), so a replay call and a full-stream call can reduce in a different order.
   Bitwise agreement needs `kernel_options={"batch_invariant": True}` on both calls, or
   matching configurations.
 - **Plans:** apart from those configurations the fused backend has a single plan. warpdrive's plan
   depends on the packed shape and SM count: it may share KDA prep or pick a piece-chain plan
-  ([Batch invariance](#batch-invariance)). Paged replay plans each pass from its own pack. Each
+  ([Batch invariance](#batch-invariance)). Paged replay plans its pass from its own pack and
+  never cuts a sequence into pieces, since it commits each chunk boundary inside one. Each
   choice rounds differently, so a replay step can differ at rounding level from a `chunk_kda`
   or `chunk_gdn` call with a different batch composition or sequence length unless both calls set
   `batch_invariant=True`

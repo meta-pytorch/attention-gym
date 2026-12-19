@@ -15,13 +15,7 @@ import torch
 import torch.nn.functional as F
 
 from attn_gym.linear import ReplayState, chunk_kda, paged_chunk_kda
-from attn_gym.linear._delta_rule.replay_ops import (
-    chunk_replay_commit_op,
-    chunk_replay_prefill_commit_op,
-    chunk_replay_prefill_prepare_op,
-    chunk_replay_prepare_op,
-    chunk_replay_state_gather_op,
-)
+from attn_gym.linear._delta_rule.replay_ops import chunk_replay_pack_op, chunk_replay_unpack_op
 from attn_gym.linear._delta_rule.triton.chunk_scheduler import prepare_ragged_chunk_metadata
 from attn_gym.linear.kda.constants import LOG2_E, MAX_GATE_LOWER_BOUND_MAGNITUDE
 from attn_gym.linear.kda.naive import chunk_cumsum_ref, naive_chunk_kda
@@ -1129,10 +1123,70 @@ def test_paged_chunk_kda_replay_shapes_reuse_compiled_kernels(
     assert {name: triton_compiles[name] for name in replay_kernels & triton_compiles.keys()} == {}
 
 
-@pytest.mark.parametrize("extra", ["state_indices", "has_initial_state"])
-def test_raw_replay_prepare_rejects_extra_route_metadata_before_mutation(extra, monkeypatch):
-    from attn_gym.linear._delta_rule.triton import paged_replay
+def test_raw_replay_pack_rejects_offsets_for_dense_batch_before_mutation():
+    """Explicit offsets index a batch-one pack: on a dense batch, offsets [0, 0, 2] would make
+    the second request read past its row."""
+    inputs = _inputs(batch=2, tokens=1, requires_grad=False)
+    routes = torch.ones(2, device="cuda", dtype=torch.int32)
+    buffers = (torch.zeros(2, 1, 128, 128, device="cuda"), *(t.new_zeros((2, 64, *t.shape[2:])) for t in inputs))
+    buffers = (*buffers, routes.new_zeros(2))
+    before = [t.clone() for t in buffers]
+    offsets = torch.tensor([0, 0, 2], device="cuda", dtype=torch.int32)
+    with pytest.raises(ValueError, match="batch size one"):
+        chunk_replay_pack_op(*inputs, *buffers, routes, None, offsets)
+    for actual, original in zip(buffers, before, strict=True):
+        assert torch.equal(actual, original)
 
+
+def test_raw_replay_pack_rejects_routes_in_pool_storage_before_mutation():
+    """Routes inside the pool's bytes fail before counts advance, as the paged forward would
+    reject them (``tensors_overlap``)."""
+    inputs = _inputs(batch=1, tokens=1, requires_grad=False)
+    pool = torch.zeros(2, 1, 128, 128, device="cuda")
+    routes = pool.view(torch.int32).view(-1)[-1:]
+    routes.fill_(1)
+    count = routes.new_full((2,), 5)
+    replay = [t.new_zeros((2, 64, *t.shape[2:])) for t in inputs]
+    with pytest.raises(ValueError, match="must not alias"):
+        chunk_replay_pack_op(
+            *inputs, pool, *replay, count, routes, None, torch.tensor([0, 1], device="cuda", dtype=torch.int32)
+        )
+    assert count.tolist() == [5, 5]
+
+
+def test_raw_replay_pack_rejects_mismatched_heads_before_mutation():
+    """The pack copies replay-cache-wide rows from each input token, so a two-head replay cache
+    with one-head inputs fails before counts advance rather than reading past the inputs."""
+    inputs = _inputs(batch=1, tokens=1, heads=1, requires_grad=False)
+    wide = _inputs(batch=1, tokens=1, heads=2, requires_grad=False)
+    routes = torch.ones(1, device="cuda", dtype=torch.int32)
+    replay = [t.new_zeros((2, 64, *t.shape[2:])) for t in wide]
+    count = routes.new_full((2,), 5)
+    with pytest.raises(ValueError, match="token rows must match"):
+        chunk_replay_pack_op(
+            *inputs, torch.zeros(2, 1, 128, 128, device="cuda"), *replay, count, routes, None,
+            torch.tensor([0, 1], device="cuda", dtype=torch.int32),
+        )  # fmt: skip
+    assert count.tolist() == [5, 5]
+
+
+def test_raw_replay_pack_rejects_strided_replay_rows_before_mutation():
+    """The pack copies whole replay rows, so a raw caller's strided cache fails before counts advance."""
+    inputs = _inputs(batch=1, tokens=1, requires_grad=False)
+    routes = torch.ones(1, device="cuda", dtype=torch.int32)
+    replay = [t.new_zeros((2, 64, *t.shape[2:])) for t in inputs]
+    replay[0] = inputs[0].new_zeros((2, 64, inputs[0].shape[2], 2 * inputs[0].shape[3]))[..., ::2]
+    count = routes.new_full((2,), 5)
+    with pytest.raises(ValueError, match="dense per-token rows"):
+        chunk_replay_pack_op(
+            *inputs, torch.zeros(2, 1, 128, 128, device="cuda"), *replay, count, routes, None,
+            torch.tensor([0, 1], device="cuda", dtype=torch.int32),
+        )  # fmt: skip
+    assert count.tolist() == [5, 5]
+
+
+@pytest.mark.parametrize("extra", ["state_indices", "has_initial_state"])
+def test_raw_replay_pack_rejects_extra_route_metadata_before_mutation(extra):
     inputs = _inputs(batch=1, tokens=1, requires_grad=False)
     pool = torch.zeros(2, 1, 128, 128, device="cuda")
     routes = torch.ones(2 if extra == "state_indices" else 1, device="cuda", dtype=torch.int32)
@@ -1140,10 +1194,9 @@ def test_raw_replay_prepare_rejects_extra_route_metadata_before_mutation(extra, 
     replay = tuple(t.new_zeros((2, 64, *t.shape[2:])) for t in inputs) + (routes.new_zeros(2),)
     buffers = (pool, *replay)
     before = [t.clone() for t in buffers]
-    # An extra route would make this last gather write beyond its one-row destination.
-    monkeypatch.setattr(paged_replay, "gather_paged_states", lambda *_: pytest.fail("unsafe gather"))
+    # An extra route or mask entry would make the plan kernel read past the request offsets.
     with pytest.raises(ValueError, match=extra):
-        chunk_replay_prepare_op(*inputs, *buffers, routes, mask)
+        chunk_replay_pack_op(*inputs, *buffers, routes, mask, torch.arange(2, device="cuda", dtype=torch.int32))
     for actual, original in zip(buffers, before, strict=True):
         assert torch.equal(actual, original)
 
@@ -1156,7 +1209,9 @@ def test_paged_chunk_kda_replay_custom_op_registration():
         torch.zeros(4, device=q.device, dtype=torch.int32),
     )
     state_indices = torch.tensor([3, 1], device="cuda", dtype=torch.int32)
-    prepare_args = (
+    # Full replay rows fill the pack capacity, so no output holds unwritten rows.
+    replay_state[-1][state_indices] = 63
+    pack_args = (
         q,
         k,
         v,
@@ -1166,47 +1221,15 @@ def test_paged_chunk_kda_replay_custom_op_registration():
         *replay_state,
         state_indices,
         None,
+        None,  # one request per dense batch row; the plan kernel writes the offsets
     )
-    torch.library.opcheck(chunk_replay_prepare_op, prepare_args)
-    prepared = chunk_replay_prepare_op(*prepare_args)
+    torch.library.opcheck(chunk_replay_pack_op, pack_args)
+    torch.library.opcheck(chunk_replay_pack_op, (*pack_args, torch.ones_like(state_indices)))
+    packed_inputs = tuple(t.reshape(1, 2, *t.shape[2:]) for t in (q, k, v, gate, beta))
+    offsets = torch.arange(3, device="cuda", dtype=torch.int32)
+    torch.library.opcheck(chunk_replay_pack_op, (*packed_inputs, *pack_args[5:-1], offsets))
+    packed = chunk_replay_pack_op(*pack_args)
     torch.library.opcheck(
-        chunk_replay_commit_op,
-        (
-            torch.randn_like(prepared[-2]),
-            state_indices,
-            None,
-            prepared[-1],
-            state_cache,
-            replay_state[-1],
-        ),
-    )
-
-    prefill_args = (
-        q,
-        k,
-        v,
-        gate,
-        beta,
-        state_cache,
-        *replay_state,
-        state_indices,
-        None,
-        torch.arange(3, device="cuda", dtype=torch.int32),
-    )
-    torch.library.opcheck(chunk_replay_prefill_prepare_op, prefill_args)
-    torch.library.opcheck(chunk_replay_prefill_prepare_op, (*prefill_args, torch.ones_like(state_indices)))
-    prefill_prepared = chunk_replay_prefill_prepare_op(*prefill_args)
-    torch.library.opcheck(chunk_replay_state_gather_op, (state_cache, state_indices))
-    torch.library.opcheck(
-        chunk_replay_prefill_commit_op,
-        (
-            prefill_prepared[2],
-            prefill_prepared[9],
-            prefill_prepared[6],
-            *prefill_prepared[7:12],
-            prefill_prepared[12],
-            state_indices,
-            *replay_state,
-            v,
-        ),
+        chunk_replay_unpack_op,
+        (torch.randn_like(packed[2]), packed[6], packed[7], *packed[:5], *replay_state[:-1], v.new_empty(2, 2 * 128)),
     )
