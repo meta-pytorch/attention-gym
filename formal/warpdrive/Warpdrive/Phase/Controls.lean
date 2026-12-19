@@ -2,7 +2,8 @@ import Warpdrive.Phase.Execution
 import Warpdrive.Phase.Plans
 import Warpdrive.RingFifo.Controls
 
-/-! Reachable executions and single-change rejection controls. None of these are
+/-! Reachable executions and single-change controls: each mutant reaches a safety
+violation, cannot exit, or is proved harmless. None of these are
 premises of `phaseContract`. The two barrier implementations differ only at (0,1). -/
 namespace Warpdrive.Phase.Controls
 
