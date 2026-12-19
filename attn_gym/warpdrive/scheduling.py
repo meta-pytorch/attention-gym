@@ -11,7 +11,7 @@ grid and the distribution:
   ==================================  ======================================  =====================
   ``OneShot()``                       none (one item per CTA)                 ``total`` (see below)
   ``StaticPersistent()``              ``index + gridDim.x``                   ``min(total, max)``
-  ``TilePersistent(axis)``            ``coordinate + gridDim[axis]``          tiles, axis capped
+  ``TilePersistent(axis)``            ``coordinate + units along axis``       tiles, axis capped
   ``AtomicPersistent(stages)``        ``gridDim.x + atomicAdd(counter, 1)``   ``min(total, max)``
   ``ClusterLaunchControl(stages)``    ``clusterlaunchcontrol.try_cancel``     ``total``
   ==================================  ======================================  =====================
@@ -108,7 +108,8 @@ from attn_gym.warpdrive.protocol import (
 from attn_gym.warpdrive.storage import SmemPlan
 from attn_gym.warpdrive.tracing import pop_if, push_if
 
-AXES = ("m", "n", "l")
+# TilePersistent.axis: the launch-grid dimension carrying the space's first, second or third extent.
+GRID_AXES = ("x", "y", "z")
 INT32_MAX = 2**31 - 1
 MAX_GRID_YZ = 65535  # gridDim.y and gridDim.z limit
 
@@ -749,16 +750,21 @@ class StaticPersistent(IndexSchedule):
 
 @dataclass(frozen=True)
 class TilePersistent(IndexSchedule):
-    """Persistent along one ``axis`` of a plain ``Raster()`` tile space, the other two fixed per
-    CTA.
+    """Persistent along one grid ``axis`` of a plain ``Raster()`` tile space, the other two
+    fixed per CTA.
 
-    The launch grid is the tile space with ``axis`` capped at ``max_ctas`` units:
-    ``(min(m_tiles, max_ctas), n_tiles, l)`` for ``axis="m"``, and likewise for ``"n"`` (on
-    ``gridDim.y``) and ``"l"`` (``gridDim.z``). A CTA reads the two other coordinates from
-    ``blockIdx`` with no division, so address arithmetic on them keeps compile-time strides, and
-    walks its axis coordinate ``c = blockIdx[axis], c + gridDim[axis], ...``. ``max_ctas``
-    therefore caps the units along ``axis`` (per slice of the other two axes), not the total
-    CTA count; it is a runtime value, so changing it does not recompile.
+    ``axis`` names the launch-grid dimension that carries the walked coordinate: ``"x"``,
+    ``"y"`` or ``"z"``, for the space's first, second or third extent (``m_tiles``, ``n_tiles``,
+    ``l``). The launch grid is the tile space with that extent capped at ``max_ctas`` units:
+    ``(min(m_tiles, max_ctas), n_tiles, l)`` for ``axis="x"``, and likewise for ``"y"`` and
+    ``"z"``. A CTA reads the two other coordinates from ``blockIdx`` with no division, so
+    address arithmetic on them keeps compile-time strides, and walks its axis coordinate
+    ``c = blockIdx[axis], c + gridDim[axis], ...``. ``max_ctas`` therefore caps the units along
+    ``axis`` (per slice of the other two axes), not the total CTA count; it is a runtime value,
+    so changing it does not recompile. On a cluster of ``cs`` CTAs (``axis="x"`` only) a unit is
+    a cluster: the grid's x extent is ``min(m_tiles, max(1, max_ctas // cs)) * cs``, every CTA
+    of a cluster walks the same coordinates, from ``blockIdx.x // cs`` in steps of
+    ``gridDim.x // cs``.
 
     ``units`` (a positive int) instead fixes the axis extent of the grid at compile time and makes
     the stride that constant; CTAs past the axis extent run no item, and ``max_ctas`` is not read.
@@ -767,20 +773,23 @@ class TilePersistent(IndexSchedule):
 
     The stream's index is that axis coordinate, and ``total`` is the axis extent (0 for an empty
     space), so a ``Limit`` bounds the coordinate. Items are decoded without division: the words
-    are ``blockIdx`` with the axis coordinate replaced. Needs the plain ``Raster()`` mapping, a
-    single-CTA cluster; ``n_tiles`` and ``l`` must fit ``gridDim.y``/``z`` unless that axis is
-    the capped one.
+    are ``blockIdx`` with the axis coordinate replaced. Needs the plain ``Raster()`` mapping;
+    ``"y"`` and ``"z"`` also need a single-CTA cluster. ``n_tiles`` and ``l`` must fit
+    ``gridDim.y``/``z`` unless that axis is the capped one.
     """
 
-    axis: str = "m"
+    axis: str = "x"
     units: int | None = None
 
     def __post_init__(self):
-        if self.axis not in AXES:
-            raise ValueError(f"TilePersistent.axis must be one of {AXES}, got {self.axis!r}")
+        if self.axis not in GRID_AXES:
+            raise ValueError(
+                f"TilePersistent.axis must be one of {GRID_AXES} (the grid dimension of the space's "
+                f"m, n or l extent), got {self.axis!r}"
+            )
         if self.units is not None and (type(self.units) is not int or self.units < 1):
             raise ValueError(f"TilePersistent.units must be a positive int, got {self.units!r}")
-        if self.units is not None and self.axis != "m" and self.units > MAX_GRID_YZ:
+        if self.units is not None and self.axis != "x" and self.units > MAX_GRID_YZ:
             raise ValueError(
                 f"TilePersistent(axis={self.axis!r}) launches units on gridDim.y/z, limited to "
                 f"{MAX_GRID_YZ}; got units={self.units}"
@@ -804,12 +813,16 @@ class TilePersistent(IndexSchedule):
         return super().launch_units(total, max_units)
 
     def first_index(self, problem):
-        return cute.arch.block_idx()[AXES.index(self.axis)]
+        if self.axis == "x":
+            return problem.first_unit()
+        return cute.arch.block_idx()[GRID_AXES.index(self.axis)]
 
     def next_index(self, index, problem):
         if self.units is not None:
             return index + self.units
-        return index + cute.arch.grid_dim()[AXES.index(self.axis)]
+        if self.axis == "x":
+            return index + problem.units()
+        return index + cute.arch.grid_dim()[GRID_AXES.index(self.axis)]
 
     def _check_stream(self, stream):
         if not _plain_raster(stream.mapping):
@@ -821,36 +834,42 @@ class TilePersistent(IndexSchedule):
     def _assignment(self, stream, space, max_ctas, decode) -> list[list[tuple]]:
         if decode is not None:
             raise ValueError(f"{self.describe()} reads items from blockIdx; drop decode")
-        _check_single_cta(stream, stream.cluster_size)
+        if self.axis != "x":
+            _check_single_cta(stream, stream.cluster_size)
         bound = BoundWork(stream, stream.mapping.bind(space), None, max_ctas)
         total = bound.total
-        k = AXES.index(self.axis)
-        units = _launch_units(self, total, bound.max_ctas, bound.cs)
+        k = GRID_AXES.index(self.axis)
+        cs = bound.cs
+        units = int(_launch_units(self, total, bound.max_ctas, cs))
         dims = self._grid(bound, units)
+        if self.index_limit(int(bound.count64), units, cs) > INT32_MAX:
+            raise ValueError(f"the space's {int(bound.count64)} items exceed what a launch indexes in Int32")
         rows = []
         for z, y, x in itertools.product(*(range(d) for d in reversed(dims))):  # x fastest
-            block = (x, y, z)
+            block = (x // cs, y, z)
             rows.append([(c, block[:k] + (c,) + block[k + 1 :]) for c in range(block[k], total, units)])
         return rows
 
     def _index_count(self, count64, space):
         # The stream's index is the axis coordinate; an empty space has none.
-        extent = space[AXES.index(self.axis)]
+        extent = space[GRID_AXES.index(self.axis)]
         if isinstance(count64, int):
             return extent if count64 > 0 else 0
         return cutlass.select_(count64 > 0, Int64(extent), Int64(0))
 
     def _grid(self, problem, units):
-        _check_single_cta(problem.stream, problem.cs)
-        return _tile_persistent_dims(problem.space, self.axis, units)
+        if self.axis != "x":
+            _check_single_cta(problem.stream, problem.cs)
+        return _tile_persistent_dims(problem.space, self.axis, units, problem.cs)
 
     def _first_words(self, problem):
-        _check_single_cta(problem.stream, problem.cs)
-        return tuple(Int32(b) for b in cute.arch.block_idx())
+        if self.axis != "x":
+            _check_single_cta(problem.stream, problem.cs)
+        return tuple(Int32(b) for b in cute.arch.block_idx())  # _decode replaces the axis word
 
     def _decode(self, index, problem, state):
         # blockIdx with the axis coordinate replaced: no division
-        axis = AXES.index(self.axis)
+        axis = GRID_AXES.index(self.axis)
         words = problem.first_words
         return words[:axis] + (Int32(index),) + words[axis + 1 :], state
 
@@ -1689,17 +1708,23 @@ def _grid_item(mapping, space, m, n, li):
 def _check_single_cta(stream, cs: int):
     if cs != 1:
         raise ProtocolError(
-            f"{stream.schedule.describe()} launches single CTAs; a cluster of {cs} CTAs needs a 1-D schedule"
+            f"{stream.schedule.describe()} launches single CTAs; a cluster of {cs} CTAs needs a "
+            "1-D schedule or TilePersistent('x')"
         )
 
 
-def _tile_persistent_dims(space, axis: str, units):
+def _tile_persistent_dims(space, axis: str, units, cs: int):
     """Launch grid of ``TilePersistent(axis)``: the tile space with ``axis`` replaced by
-    ``units``, or one CTA for an empty space. Static extents past the y/z limit raise; DSL ones
-    are launched as they are, which CUDA rejects."""
-    k = AXES.index(axis)
+    ``units`` (scaled by ``cs`` on ``x``), or one unit for an empty space. Static extents
+    past the y/z limit, or fixed units past Int32 CTAs along x, raise; DSL ones are launched as
+    they are, which CUDA rejects."""
+    k = GRID_AXES.index(axis)
     dims = list(space)
-    dims[k] = units
+    dims[k] = units * cs if k == 0 else units
+    if k == 0 and isinstance(units, int) and units * cs > INT32_MAX:
+        raise ValueError(
+            f"TilePersistent(axis='x', units={units}) launches {units * cs} CTAs on gridDim.x, limited to {INT32_MAX}"
+        )
     # A static y/z extent past the limit raises whatever the other extents are (the axis is
     # capped by its units, checked where they are chosen).
     if any(isinstance(d, int) and d > MAX_GRID_YZ for j, d in enumerate(dims[1:], 1) if j != k):
@@ -1707,11 +1732,12 @@ def _tile_persistent_dims(space, axis: str, units):
             f"TilePersistent(axis={axis!r}) cannot launch the space {tuple(space)}: "
             f"gridDim.y/z are limited to {MAX_GRID_YZ}"
         )
+    empty = (cs, 1, 1)
     if all(isinstance(e, int) for e in (*space, units)):
-        return (1, 1, 1) if min(space) <= 0 else tuple(dims)
+        return empty if min(space) <= 0 else tuple(dims)
     em, en, el = (Int32(e) for e in space)
     nonempty = (em > 0) & (en > 0) & (el > 0)
-    return tuple(Int32(cutlass.select_(nonempty, Int32(d), Int32(1))) for d in dims)
+    return tuple(Int32(cutlass.select_(nonempty, Int32(d), Int32(e))) for d, e in zip(dims, empty))
 
 
 def _tile_grid(stream) -> bool:
