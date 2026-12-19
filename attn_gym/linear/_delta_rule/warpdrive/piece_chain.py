@@ -443,6 +443,11 @@ class ChainTables(TablePrologue):
     def tables(self, a: ChainTableArgs, tidx: Int32):
         sKey, sIdx, sSpread = (self.buffer(name) for name in ("key", "idx", "spread"))
         b_t, heads_out = self.b_t, a.heads_out
+        # Intentional race: with a chunk row table both CTAs build the piece table, storing
+        # identical offsets and row bases (a function of the shared arguments alone) to the same
+        # addresses. Each CTA reads them only after its own block barrier below, so any value it
+        # sees is its own store or the other CTA's identical one. Serializing the build on one CTA
+        # measured about +2 us end to end on chain paths (B300, Hv16 1x16384).
         piece_table_body(
             a.piece_slots, a.span_budget, b_t, heads_out, tidx, a.num_seqs, a.cu_seqlens,
             a.cu_pieces, a.main_rows, a.summary_rows, self.buffer("warp_main"),
