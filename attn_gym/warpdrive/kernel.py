@@ -675,6 +675,24 @@ class WarpSpecialized(metaclass=_KernelType):
             return
         chans = {k: v for k, v in vars(self).items() if isinstance(v, Channel)}
         turns = {k: v for k, v in vars(self).items() if isinstance(v, Turnstile)}
+        # Rebinding changes the counts a collected kernel will initialize. Claim before
+        # clearing any parties; failed collection publishes no plan, so allow a retry.
+        token = object()
+        bindings = (*chans.items(), *turns.items())
+        try:
+            for name, obj in bindings:
+                if vars(obj).setdefault("_binding_owner", token) is not token:
+                    raise ProtocolError(
+                        f"{name}: this {type(obj).__name__} belongs to another kernel; create it in __init__"
+                    )
+            self._collect_roles(chans, turns)
+        finally:
+            if self._ws_roles is None:
+                for _, obj in bindings:
+                    if vars(obj).get("_binding_owner") is token:
+                        del obj._binding_owner
+
+    def _collect_roles(self, chans: dict[str, Channel], turns: dict[str, Turnstile]) -> None:
         raw_bars = {k: v for k, v in vars(self).items() if isinstance(v, Barriers)}
         named_bars = {k: v for k, v in vars(self).items() if isinstance(v, NamedBarrier)}
         groups = {k: v for k, v in vars(self).items() if isinstance(v, NamedBarriers)}
@@ -691,14 +709,7 @@ class WarpSpecialized(metaclass=_KernelType):
             *named_bars.items(),
             *groups.items(),
         )
-        # Rebinding clears the old parties and changes the counts a collected kernel will
-        # initialize. Claim before mutating any declaration; a token avoids a kernel cycle.
-        owner = vars(self).setdefault("_ws_binding_owner", object())
         for name, obj in (*declarations, *streams.items()):
-            if isinstance(obj, (Channel, Turnstile)) and vars(obj).setdefault("_binding_owner", owner) is not owner:
-                raise ProtocolError(
-                    f"{name}: this {type(obj).__name__} belongs to another kernel; create it in __init__"
-                )
             if id(obj) in seen:
                 raise ProtocolError(
                     f"attributes {seen[id(obj)]!r} and {name!r} use the same declaration; "
