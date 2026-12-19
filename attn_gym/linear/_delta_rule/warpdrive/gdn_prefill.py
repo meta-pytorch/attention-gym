@@ -144,7 +144,7 @@ from .common import (
 )
 from .common import GDN_B_T as B_T
 from .gate_scan import log2_cumsum
-from .kda_common import load_state, state_align_suffix, store_tmem_state
+from .kda_common import state_align_suffix, store_tmem_state
 from .ptx import (
     cp_async_4b_zfill,
     f16x2_to_f32,
@@ -161,6 +161,7 @@ from .ptx import (
 )
 from .ragged import make_ragged_tmas
 from .state_checkpoints import CheckpointTensors, item_checkpoint_row, store_checkpoint
+from .state_seed import clear_state, seed_gdn, warp_state
 from .work_item import WorkItem, chunk_rows
 
 BOX_ELEMS = B_T * BOX  # one 64-row x 128-byte swizzled TMA box of 16-bit values
@@ -855,7 +856,8 @@ class GdnPrefill(WarpSpecialized):
     @cute.jit
     def cg1_unit(self, params: PrefillParams, unit, gate, v, state, qs, cg1, o, ticket, tmem, me):
         tid = me.tid  # TMEM lane = d_v row of S^T, QS^T, U^T and O^T
-        lane0 = (32 * (me.tmem_row // 32)) << 16
+        tmem_warp = me.tmem_row // 32
+        lane0 = (32 * tmem_warp) << 16
         state_col = tmem.ptr("state").toint()
         if cutlass.const_expr(self.d_v == 128):
             state_gmem_row = tid
@@ -882,14 +884,18 @@ class GdnPrefill(WarpSpecialized):
                     seed = item.compute_start == 0
                     if cutlass.const_expr(self.paged_state):
                         seed = seed and load_initial
-                    self.seed_state(
-                        params,
-                        seed,
-                        state_gmem_row + v_offset,
-                        head_o,
-                        seed_row,
-                        lane0 + state_col,
-                    )
+                    value_row = state_gmem_row + v_offset
+                    state_tmem = warp_state(tmem.ptr("state"), tmem_warp, self.d_k)
+                    if seed:
+                        seed_gdn(
+                            params.state_in[None, None, head_o, seed_row],
+                            value_row,
+                            state_tmem,
+                            self.d_v,
+                            self.state_align,
+                        )
+                    else:
+                        clear_state(state_tmem)
                 # Chunk 0 (upstream's peel): no state epoch to wait for; with an initial state
                 # it restages the seed, without one it has no state at all.
                 gate, v, state, qs, cg1, o = self.cg1_chunk(
@@ -1015,21 +1021,6 @@ class GdnPrefill(WarpSpecialized):
         cute.arch.fence_view_async_tmem_store()
         tcgen05_before_thread_sync()
         cute.arch.mbarrier_arrive(self.barrier_ptr(name))
-
-    @cute.jit
-    def seed_state(self, params: PrefillParams, seed, row, head_o, seq, taddr):
-        """Seed S^T in TMEM: row ``row`` of ``state_in`` (32 columns per x32 store), or zeros."""
-        if seed:
-            src = params.state_in[row, None, head_o, seq]
-            for i in cutlass.range_constexpr(self.d_k // 32):
-                words = load_state(cute.local_tile(src, (32,), (i,)), self.state_align)
-                tmem_st("32x32b", taddr + i * 32, words)
-            cute.arch.fence_view_async_tmem_store()
-        else:
-            zero = opaque_f32_zero()  # a register: tcgen05.st takes no immediates
-            for i in cutlass.range_constexpr(self.d_k // 32):
-                tmem_st("32x32b", taddr + i * 32, [zero for _ in range(32)])
-            cute.arch.fence_view_async_tmem_store()
 
     @cute.jit
     def empty_state(

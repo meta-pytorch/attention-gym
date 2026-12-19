@@ -114,7 +114,6 @@ from .kda_common import (
     OperandDtypes,
     box128,
     check_operand_dtypes,
-    load_seed,
     load_v,
     next_tile,
     opaque_i32,
@@ -147,6 +146,7 @@ from .ptx import (
 )
 from .ragged import make_ragged_tmas
 from .state_checkpoints import CheckpointTensors, checkpoint_row, store_checkpoint
+from .state_seed import kda_seed_tiles, seed_kda, store_sin
 from .umma import SWIZZLE_128B, MmaDesc, desc_opaque, instr_desc, mma_ts_op, smem_desc
 
 D_V = 64  # value tile width: the driver only runs the prep scheme under the d_v split
@@ -584,7 +584,8 @@ class KdaPrepPrefill(WarpSpecialized):
         ov_row = (lane // 16) * 8 + (lane & 7)
         ov_col = ((lane // 8) & 1) * 8
         lane_base = tmem.base.toint() + ((32 * warp) << 16)  # warp-uniform: this subpartition
-        names = ["state", "sin", "ks", "uin"] + (["y32"] if self.tf32_solve else [])
+        state, sin = kda_seed_tiles(tmem, me.tmem_row // 32, self.d_k)
+        names = ["state", "ks", "uin"] + (["y32"] if self.tf32_solve else [])
         cols = {name: lane_base + tmem.cols(name) for name in names}
         geo = (
             lane,
@@ -628,6 +629,7 @@ class KdaPrepPrefill(WarpSpecialized):
                         tstate,
                         n_ks,
                         geo,
+                        (state, sin),
                         seed,
                         seed_row,
                         head_o,
@@ -644,6 +646,7 @@ class KdaPrepPrefill(WarpSpecialized):
                         n_ks,
                         n_upd,
                         geo,
+                        sin,
                         (compute_start + local) * B_T,
                         seqlen,
                         checkpoint,
@@ -683,6 +686,7 @@ class KdaPrepPrefill(WarpSpecialized):
         tstate,
         n_ks,
         geo,
+        seed_tiles,
         seed,
         seed_row,
         head_o,
@@ -693,22 +697,24 @@ class KdaPrepPrefill(WarpSpecialized):
     ):
         """An item's first chunk: optional seed of both state halves, then Y (V, or V - KS
         of the seeded state)."""
-        lane, cols, ov, _pc, _vd = geo
+        lane, cols, ov, _pc, value_dim = geo
         io = self.io_dtype
         rh = raw.wait()
         rh.access("V", read=True, by="threads")
         rh.access("Diag", read=True, by="threads")
         if cutlass.const_expr(self.use_initial_state):  # noqa: SIM102 (static, then dynamic)
             if seed:
-                self.seed_state(
-                    params,
-                    geo,
-                    tstate,
-                    seed_row,
-                    head_o,
-                    v_offset,
+                s_diag = params.s_diag + rh.index * (self.d_k * 4)
+                seed_kda(
+                    params.state_in[seed_row, head_o, None, None],
+                    value_dim + v_offset,
                     load_initial,
-                    params.s_diag + rh.index * (self.d_k * 4),
+                    seed_tiles,
+                    (tstate + SIN_L, tstate + SIN_R),
+                    lambda col: s_diag + 4 * col,
+                    io,
+                    D_V,
+                    self.state_align,
                 )
         v, _ = load_v(params.s_v, rh.index, ov, None, lane, chunk_start, seqlen, D_V)
         y = []
@@ -739,39 +745,7 @@ class KdaPrepPrefill(WarpSpecialized):
             warp_arrive(tstate + Y32)
 
     @cute.jit
-    def seed_state(self, params, geo, tstate, seed_row, head_o, v_offset, load_initial, s_diag):
-        """Initial state row -> b16 state operand (left half, then right, each published as
-        soon as it is stored) and fp32 state decayed by the first chunk's diag."""
-        _l, cols, _ov, _pc, value_dim = geo
-        io = self.io_dtype
-        src = params.state_in[seed_row, head_o, value_dim + v_offset, None]
-        for half in cutlass.range_constexpr(2):
-            blocks = range(half * (self.d_k // 32), (half + 1) * (self.d_k // 32))
-            tile = cute.local_tile(src, (self.d_k // 2,), (half,))
-            vals = load_seed(tile, self.state_align, load_initial)
-            vecs = [vals[16 * j : 16 * j + 16] for j in range(len(blocks))]
-            for j, i in enumerate(blocks):
-                words = [fp32_to_fp16(vecs[j][2 * p], vecs[j][2 * p + 1], dtype=io) for p in range(8)]
-                tmem_st("32x32b", cols["sin"] + i * 8, words)
-            cute.arch.fence_view_async_tmem_store()
-            warp_arrive(tstate + (SIN_L if half == 0 else SIN_R))
-            for j, i in enumerate(blocks):
-                scaled = []
-                for grp in cutlass.range_constexpr(4):
-                    f = ld_shared_f32(s_diag + 4 * (i * 16 + grp * 4), 4)
-                    for t in cutlass.range_constexpr(2):
-                        s0, s1 = fmul2(
-                            vecs[j][grp * 4 + 2 * t],
-                            vecs[j][grp * 4 + 2 * t + 1],
-                            f[2 * t],
-                            f[2 * t + 1],
-                        )
-                        scaled += [s0, s1]
-                tmem_st("32x32b", cols["state"] + i * 16, scaled)
-        cute.arch.fence_view_async_tmem_store()
-
-    @cute.jit
-    def cg2_chunk(self, params, raw, tstate, n_ks, n_upd, geo, chunk_start, seqlen, checkpoint):
+    def cg2_chunk(self, params, raw, tstate, n_ks, n_upd, geo, sin, chunk_start, seqlen, checkpoint):
         """A chunk after the first: right state half (b16 operand, diag decay), then Y."""
         lane, cols, ov, pack_col, _vd = geo
         io = self.io_dtype
@@ -785,11 +759,7 @@ class KdaPrepPrefill(WarpSpecialized):
         n_upd += 1
         store_checkpoint(checkpoint, chunk_start, cols["state"], lane < 16, d_k // 2, d_k // 2)
         vals = tmem_ld("16x256b", d_k // 16, cols["state"] + d_k // 2)
-        words = []
-        for m in cutlass.range_constexpr(d_k // 16):
-            words.append(fp32_to_fp16(vals[4 * m], vals[4 * m + 1], dtype=io))
-            words.append(fp32_to_fp16(vals[4 * m + 2], vals[4 * m + 3], dtype=io))
-        tmem_st("16x128b", cols["sin"] + d_k // 4, words)
+        store_sin(cute.local_tile(sin, (d_k // 4, 16), (1, 0)), vals, io)
         scaled = []
         for m in cutlass.range_constexpr(d_k // 16):
             f = ld_shared_f32(s_diag + 4 * (d_k // 2 + 8 * m + pack_col), 2)

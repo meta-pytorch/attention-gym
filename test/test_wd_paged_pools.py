@@ -1,8 +1,8 @@
 """Storage contracts for Warpdrive paged state pools.
 
 Serving engines carve recurrent state out of packed byte pages (``strided_state_pool``), so a
-pool base or slot stride may be aligned only to its element size. Narrower row loads and stores
-must preserve the aligned pool's bits and leave page padding untouched. With the same seed, a
+pool base or slot stride may be aligned only to its element size. Strided pools must preserve
+the contiguous pool's bits and leave page padding untouched. With the same seed, a
 BF16 pool must give the FP32 pool's output and round its state to nearest even on writeback.
 """
 
@@ -22,6 +22,7 @@ from attn_gym.linear._delta_rule.warpdrive.contract import paged_state_align
 from attn_gym.linear._delta_rule.warpdrive.drivers.kda import PREP_TILE_FRACTION
 from attn_gym.testing import (
     CHECKPOINT_SENTINEL,
+    assert_bitwise,
     cumulative_sequence_offsets,
     make_gdn_test_inputs,
     sentinel_state_checkpoints,
@@ -46,7 +47,7 @@ PLANS = [
 # (prefix, suffix) padding of each slot in elements: the default vLLM-style page (every FP32 row
 # 12 bytes past a 16-byte boundary, BF16 rows at 6 or 14), and a slot stride that walks the rows
 # of slots 0-7 through every offset (FP32: 4, 0, 12, 8, ...; BF16: 2, 8, 14, 4, 10, 0, 6, 12).
-LAYOUTS = {"vllm_page": (11, 17), "slot_stride": (1, 2)}
+UNALIGNED_LAYOUTS = {"vllm_page": (11, 17), "slot_stride": (1, 2)}
 
 
 def _inputs(variant: str, tokens: int, *, dim: int = 128, seed: int = 73) -> tuple[torch.Tensor, ...]:
@@ -76,12 +77,15 @@ def _paged(variant, inputs, pool, routes, cu_seqlens, mask):
         )
 
 
-@pytest.mark.parametrize("layout", LAYOUTS)
-@pytest.mark.parametrize("pool_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize(
+    ("pool_dtype", "layout"),
+    [(dtype, layout) for dtype in (torch.float32, torch.bfloat16) for layout in UNALIGNED_LAYOUTS]
+    + [(torch.float32, "half_sector")],
+)
 # The alignment contract also covers GDN at K=V=64.
 @pytest.mark.parametrize(("variant", "plan"), [*PLANS, ("gdn", "d64")])
-def test_unaligned_pool_matches_aligned_pool(variant: str, plan: str, pool_dtype: torch.dtype, layout: str) -> None:
-    """Resumed, fresh, empty and null routes give the aligned pool's outputs and slot bits, and
+def test_strided_pool_matches_contiguous_pool(variant: str, plan: str, pool_dtype: torch.dtype, layout: str) -> None:
+    """Resumed, fresh, empty and null routes give the contiguous pool's outputs and slot bits, and
     the page padding around each slot stays untouched."""
     num_sequences = _sequence_count(variant, plan, 9)
     lengths = (17, 0, 0, 19, 40, 0, 33, 21, 64) + (0,) * (num_sequences - 9)
@@ -91,21 +95,26 @@ def test_unaligned_pool_matches_aligned_pool(variant: str, plan: str, pool_dtype
     routes = torch.tensor([3, 2, 4, 0, 5, -1, 1, 6, 7] + [0] * (num_sequences - 9), device="cuda", dtype=torch.int32)
     mask = torch.ones(num_sequences, device="cuda", dtype=torch.bool)
     mask[1] = mask[6] = False
-    prefix, suffix = LAYOUTS[layout]
+    if layout == "half_sector":
+        prefix = suffix = 16 // pool_dtype.itemsize
+    else:
+        prefix, suffix = UNALIGNED_LAYOUTS[layout]
     storage, pool = strided_state_pool(9, 2, dim, dim, prefix=prefix, suffix=suffix, dtype=pool_dtype)
     storage.mul_(0.01)
-    assert paged_state_align(pool) < 16
-    original_storage = storage.clone()
-    aligned = pool.clone()
+    if layout == "half_sector":
+        assert paged_state_align(pool) == 16
+        assert pool.data_ptr() % 32 == 16
+        assert pool.stride(0) * pool.element_size() % 32 == 0
+    else:
+        assert paged_state_align(pool) < 16
+    expected_storage = storage.clone()
+    contiguous = pool.clone()
+    expected = _paged(variant, inputs, contiguous, routes, cu_seqlens, mask)
+    expected_storage[:, prefix : storage.shape[1] - suffix].copy_(contiguous.flatten(1))
 
-    expected = _paged(variant, inputs, aligned, routes, cu_seqlens, mask)
     actual = _paged(variant, inputs, pool, routes, cu_seqlens, mask)
-
-    assert torch.equal(actual, expected)
-    assert torch.equal(pool, aligned)
-    padding = slice(0, prefix), slice(storage.shape[1] - suffix, None)
-    for columns in padding:
-        assert torch.equal(storage[:, columns], original_storage[:, columns])
+    assert_bitwise(actual, expected, "output")
+    assert_bitwise(storage, expected_storage, "state pool including padding")
 
 
 @pytest.mark.parametrize("pool_dtype", [torch.float32, torch.bfloat16])
@@ -307,11 +316,11 @@ def test_pool_dtype_and_alignment_select_the_compiled_abi(variant: str) -> None:
     aligned = torch.zeros(3, 2, 128, 128, device="cuda")
     strided = [
         strided_state_pool(3, 2, 128, 128, prefix=prefix, suffix=suffix)[1]
-        for prefix, suffix in ((0, 32), (11, 17), (3, 25))
+        for prefix, suffix in ((0, 32), (11, 17), (0, 1))
     ]
     assert [paged_state_align(pool) for pool in strided] == [16, 4, 4]
-    # The aligned strided FP32 pool shares the contiguous FP32 ABI; both unaligned
-    # addresses share one additional ABI.
+    # The aligned strided FP32 pool shares the contiguous FP32 ABI. An unaligned base
+    # and an aligned base with an odd slot stride share one additional ABI.
     pools = [aligned, aligned.bfloat16(), *strided]
     lengths = (1, 16, 17, 65)
     for pool, compiled in zip(pools, (1, 2, 2, 3, 3), strict=True):
