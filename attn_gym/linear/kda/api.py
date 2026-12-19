@@ -43,6 +43,7 @@ from attn_gym.linear.kda.impl.warpdrive import chunk_forward as _warpdrive_chunk
 from attn_gym.linear.kda.impl.warpdrive import (
     paged_chunk_forward as _warpdrive_paged_chunk_forward,
 )
+from attn_gym.linear.kda.impl.warpdrive import paged_fast_path, paged_layout_key, remember_paged_layout
 from attn_gym.linear.kda.naive import naive_chunk_kda, naive_recurrent_kda
 from attn_gym.linear.kda.ops import recurrent_decode_forward as _fused_recurrent_decode_forward
 from attn_gym.linear.kda.ops import recurrent_forward as _fused_recurrent_forward
@@ -339,7 +340,30 @@ def paged_chunk_kda(
 
     Returns:
         The output in ``q.dtype``. ``state_cache`` is advanced in place.
+
+    Under ``torch.no_grad()`` or ``torch.inference_mode()``, a warpdrive call validates each
+    tensor layout once and replays later calls of that layout with fewer host checks. Each CUDA
+    stream then keeps the scratch of its last two layouts for reuse.
     """
+    key = paged_layout_key(
+        q,
+        k,
+        v,
+        gate,
+        beta,
+        state_cache,
+        state_indices,
+        cu_seqlens,
+        has_initial_state,
+        kernel_options,
+        replay_state,
+        state_checkpoints,
+    )
+    output = paged_fast_path(
+        key, q, k, v, gate, beta, state_cache, state_indices, cu_seqlens, has_initial_state, state_checkpoints
+    )
+    if output is not None:
+        return output
     validate_kda_inputs(
         q,
         k,
@@ -373,7 +397,8 @@ def paged_chunk_kda(
         replay_state = ReplayState(*replay_state)
         validate_replay_state(replay_state, q, v, state_cache.shape[0])
     if backend == "warpdrive":
-        return _warpdrive_paged_chunk_forward(
+        scale = resolve_scale(None, q.shape[-1])
+        output = _warpdrive_paged_chunk_forward(
             q,
             k,
             v,
@@ -383,12 +408,28 @@ def paged_chunk_kda(
             state_indices,
             cu_seqlens=cu_seqlens,
             has_initial_state=has_initial_state,
-            scale=resolve_scale(None, q.shape[-1]),
+            scale=scale,
             replay_state=replay_state,
             state_checkpoints=state_checkpoints,
             intra_chunk_dtypes=intra_chunk_dtypes,
             batch_invariant=options.batch_invariant,
         )
+        remember_paged_layout(
+            key,
+            q,
+            k,
+            v,
+            gate,
+            beta,
+            state_cache,
+            state_indices,
+            cu_seqlens,
+            has_initial_state,
+            scale=scale,
+            intra_chunk_dtypes=intra_chunk_dtypes,
+            batch_invariant=options.batch_invariant,
+        )
+        return output
     return _fused_paged_chunk_forward(
         q,
         k,

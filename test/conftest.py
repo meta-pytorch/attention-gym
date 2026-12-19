@@ -110,6 +110,15 @@ def _reset_shared_compile_wrapper() -> Iterator[None]:
     reset_code(wrap_inline(len).__code__)
 
 
+@pytest.fixture(autouse=True)
+def _forget_paged_layouts() -> None:
+    """Start each test without remembered paged KDA layouts (NOTE [Paged fast path]): a test that
+    patches the driver must not replay a launch an earlier test built."""
+    from attn_gym.linear.kda.impl.warpdrive import clear_paged_layouts
+
+    clear_paged_layouts()
+
+
 _DELTA = "attn_gym.linear._delta_rule.warpdrive"
 
 

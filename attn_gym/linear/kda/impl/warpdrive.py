@@ -4,7 +4,9 @@
 
 from __future__ import annotations
 
+import threading
 from functools import partial
+from typing import NamedTuple
 
 import torch
 
@@ -18,6 +20,7 @@ from attn_gym.linear._delta_rule.validation import (
 )
 from attn_gym.linear._delta_rule.wd_support import entry_state_rows as _entry_state_rows
 from attn_gym.linear.kda.impl.warpdrive_ops import (
+    _normalize_operands,
     chunk_warpdrive_packed_bwd_with_exit_cotangent_op,
     chunk_warpdrive_packed_bwd_with_state_op,
     chunk_warpdrive_packed_fwd_op,
@@ -339,6 +342,188 @@ def _paged_chunk_state_forward(
         *state_checkpoint_op_args(state_checkpoints),
     )
     return output.reshape(output_shape).to(output_dtype)
+
+
+# NOTE [Paged fast path]
+# An inference engine repeats one paged call layout in every KDA layer of a step. The first call of
+# a layout takes the validated path; when the warpdrive operator used its operands as given (no
+# cast, copy or dense-batch packing), the layout is remembered and later calls skip validation,
+# the registered operator and the launch checks to replay a driver ``PagedForward``. The key holds
+# everything that validation reads: each tensor's shape, strides, dtype, device and base
+# alignment, the options with their types and the active device, so a hit cannot admit an input the
+# validated path rejects. Other layouts are remembered as None. Only aliasing depends on addresses:
+# a hit whose pool shares a storage with an input takes the validated path. Scratch belongs to one
+# thread's stream: each keeps the launches of its last _LAUNCHES_PER_STREAM layouts, and CUDA graph
+# capture allocates its own. Launches hold their compiled bundles past jit_cache's cache_clear();
+# clear_paged_layouts() drops them. Grad mode, compilation, dispatch modes, tensor subclasses and
+# empty tensors take the validated path.
+_MAX_LAYOUTS = 256
+_LAUNCHES_PER_STREAM = 2
+_LAYOUTS: dict = {}
+
+
+class _ThreadLaunches(threading.local):
+    def __init__(self) -> None:
+        self.by_stream: dict[int, dict] = {}
+
+
+_THREAD_LAUNCHES = _ThreadLaunches()
+
+
+class _PagedLayout(NamedTuple):
+    launch: type
+    scale: float
+    intra_chunk_dtypes: str
+    batch_invariant: bool
+    output_shape: torch.Size
+    output_stride: tuple[int, ...]
+
+
+def _tensor_layout(tensor: torch.Tensor | None):
+    if tensor is None:
+        return None
+    return tensor.shape, tensor.stride(), tensor.dtype, tensor.get_device(), tensor.data_ptr() % 128
+
+
+def _storage(tensor: torch.Tensor) -> int:
+    """The address of the storage ``tensor`` views; ``torch._C._overlaps`` compares within one."""
+    return tensor.data_ptr() - tensor.storage_offset() * tensor.element_size()
+
+
+def paged_layout_key(
+    q,
+    k,
+    value,
+    gate,
+    beta,
+    state_cache,
+    state_indices,
+    cu_seqlens,
+    has_initial_state,
+    kernel_options,
+    replay_state,
+    state_checkpoints,
+):
+    """The NOTE [Paged fast path] key of an eligible call, else None."""
+    if (
+        replay_state is not None
+        or cu_seqlens is None
+        or not q.is_cuda
+        or torch.is_grad_enabled()
+        or torch.compiler.is_compiling()
+        or torch._C._len_torch_dispatch_stack()
+        or torch._C._is_torch_function_mode_enabled()
+        or q.get_device() != torch.cuda.current_device()
+        or (state_checkpoints is not None and type(state_checkpoints) is not StateCheckpoints)
+    ):
+        return None
+    tensors = (
+        q,
+        k,
+        value,
+        gate,
+        beta,
+        state_cache,
+        state_indices,
+        cu_seqlens,
+        has_initial_state,
+        *(state_checkpoints or ()),
+    )
+    # An empty view's data pointer does not identify its storage (``_storage``).
+    if any(type(tensor) is not torch.Tensor or not tensor.numel() for tensor in tensors if tensor is not None):
+        return None
+    if kernel_options is not None and type(kernel_options) is not dict:
+        return None
+    # Validation rejects integer flags, which hash like booleans.
+    options = None if kernel_options is None else tuple((n, type(v), v) for n, v in kernel_options.items())
+    try:
+        hash(options)
+    except TypeError:
+        return None
+    return options, state_checkpoints is None, *map(_tensor_layout, tensors)
+
+
+def remember_paged_layout(
+    key,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    value: torch.Tensor,
+    gate: torch.Tensor,
+    beta: torch.Tensor,
+    state_cache: torch.Tensor,
+    state_indices: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    has_initial_state: torch.Tensor | None,
+    *,
+    scale: float,
+    intra_chunk_dtypes: str,
+    batch_invariant: bool,
+) -> None:
+    """Remember the layout of a validated warpdrive call, as None unless it used its operands as
+    given."""
+    if key is None or key in _LAYOUTS:
+        return
+    from attn_gym.linear._delta_rule.warpdrive.drivers.kda import PagedForward
+
+    if len(_LAYOUTS) >= _MAX_LAYOUTS:
+        del _LAYOUTS[next(iter(_LAYOUTS))]
+    operands = (q, k, value, gate, beta, cu_seqlens)
+    kernel_operands = _normalize_operands(*cast_to_kernel_dtypes(q, k, value, gate, beta), cu_seqlens)
+    if any(a is not b or a.data_ptr() % 16 for a, b in zip(operands, kernel_operands)):
+        _LAYOUTS[key] = None
+        return
+    output = torch.empty_like(value[0], device="meta")
+    _LAYOUTS[key] = _PagedLayout(
+        PagedForward, scale, intra_chunk_dtypes, batch_invariant, output.shape, output.stride()
+    )
+
+
+def paged_fast_path(
+    key,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    value: torch.Tensor,
+    gate: torch.Tensor,
+    beta: torch.Tensor,
+    state_cache: torch.Tensor,
+    state_indices: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    has_initial_state: torch.Tensor | None,
+    state_checkpoints: StateCheckpoints | None,
+) -> torch.Tensor | None:
+    """Replay a remembered layout (NOTE [Paged fast path]); None takes the validated path."""
+    layout = _LAYOUTS.get(key)
+    if layout is None:
+        return None
+    read_only = (q, k, value, gate, beta, cu_seqlens, state_indices, has_initial_state)
+    if _storage(state_cache) in {_storage(tensor) for tensor in read_only if tensor is not None}:
+        return None
+    operands = (q[0], k[0], value[0], gate[0], beta[0])
+    output = torch.empty_strided(layout.output_shape, layout.output_stride, dtype=q.dtype, device=q.device)
+    has_initial_state = None if has_initial_state is None else has_initial_state.view(torch.uint8)
+    args = (*operands, output, cu_seqlens, state_cache, state_indices, has_initial_state, state_checkpoints)
+    # Capture allocates the graph's own scratch.
+    capturing = torch.cuda.is_current_stream_capturing()
+    stream = torch._C._cuda_getCurrentRawStream(q.get_device())
+    launches = {} if capturing else _THREAD_LAUNCHES.by_stream.setdefault(stream, {})
+    launch = launches.get(key)
+    if launch is None:
+        if len(launches) >= _LAUNCHES_PER_STREAM:
+            del launches[next(iter(launches))]
+        launch = launches[key] = layout.launch(
+            *args,
+            intra_chunk_dtypes=layout.intra_chunk_dtypes,
+            fastmath=True,
+            batch_invariant=layout.batch_invariant,
+        )
+    launch(*args, layout.scale)
+    return output.unsqueeze(0)
+
+
+def clear_paged_layouts() -> None:
+    """Forget every remembered layout and this thread's launch scratch."""
+    _LAYOUTS.clear()
+    _THREAD_LAUNCHES.by_stream.clear()
 
 
 __all__ = ["chunk_forward", "paged_chunk_forward"]
