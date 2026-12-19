@@ -176,7 +176,8 @@ What the layer supplies, checks and leaves to you:
     Missing fences warn, or raise with `alias_check="strict"`; `"off"` skips analysis.
     The check inserts no fences. Complete TMA stores, raw async copies and TMEM accesses before
     reuse. Ordinary writes read by another CTA need the correct peer address and
-    `remote_scope="cluster"`; neither is inferred.
+    `remote_scope="cluster"`. The [scope defaults](clusters.md#memory-scope) cover some managed
+    handoffs; the layer never supplies peer addressing or sets the scope of raw signals.
 
 8. <a id="aliases"></a>**Aliases.** The alias diagnostic examines annotated conflicting pairs
     of declared SMEM overlaps and TMEM aliases, not arbitrary kernel accesses. A buffer bound

@@ -203,8 +203,8 @@ def test_channel_buffer_must_belong_to_the_kernels_plan():
         Foreign().describe()
 
 
-def test_buffer_keeps_remote_scope_and_pair_channels():
-    """A buffer does not imply DSMEM publication, even for a 2-CTA MMA."""
+def test_buffer_alone_does_not_imply_cluster_scope():
+    """The default depends on the handoff, not just the presence of a buffer."""
     from attn_gym.warpdrive import CtaPair
     from attn_gym.warpdrive.examples.persistent_gemm import PersistentGemm
 
