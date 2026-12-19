@@ -227,7 +227,8 @@ def test_warpdrive_initial_state_without_final_state_returns_no_final_state(monk
     final_states = []
     inputs = _make_inputs(requires_grad=False)
     initial_state_ptr = inputs[5].data_ptr()
-    forward_op = backend.chunk_warpdrive_packed_fwd_op
+    # Eager public calls run the operator's body directly.
+    forward_op = backend.packed_forward
     tensor_clone = torch.Tensor.clone
 
     def reject_state_clone(tensor, *args, **kwargs):
@@ -241,7 +242,7 @@ def test_warpdrive_initial_state_without_final_state_returns_no_final_state(monk
         return result
 
     monkeypatch.setattr(torch.Tensor, "clone", reject_state_clone)
-    monkeypatch.setattr(backend, "chunk_warpdrive_packed_fwd_op", record_final_state)
+    monkeypatch.setattr(backend, "packed_forward", record_final_state)
     output, final_state = chunk_kda(
         *inputs[:6],
         cu_seqlens=inputs[-1],

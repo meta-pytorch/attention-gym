@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
+import importlib
 from functools import partial
 
 import pytest
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from attn_gym.linear import ReplayState, StateCheckpoints, paged_chunk_gdn, paged_chunk_kda
 from attn_gym.linear._delta_rule.paged_state import tensors_overlap
@@ -389,6 +392,197 @@ def test_out_shares_storage_with_disjoint_operands(family, checkpoint_backend, l
     shared_v.copy_(v)
     assert paged(q, k, shared_v, gate, beta, pool, routes, cu_seqlens=cu, kernel_options=opts, out=out) is out
     assert_bitwise((out, pool, shared_v), (expected, expected_pool, v), "output, pool and v")
+
+
+class _PassThroughMode(TorchDispatchMode):
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        return func(*args, **(kwargs or {}))
+
+
+@pytest.mark.parametrize("family", FAMILIES)
+@torch.no_grad()
+def test_eager_call_skips_the_operator_check_only_without_modes(family, requires_blackwell, monkeypatch) -> None:
+    """A public eager call runs the warpdrive operator's body directly: it already checked what the
+    operator checks. A dispatch mode sends the call back through the checked operator, with the
+    same results."""
+    pytest.importorskip("cutlass")
+    module = importlib.import_module(f"attn_gym.linear.{family}.impl.warpdrive_ops")
+    checks = []
+    check = module.validate_paged_operator_call
+    monkeypatch.setattr(module, "validate_paged_operator_call", lambda *a: checks.append(1) or check(*a))
+    inputs = make_paged_test_inputs(family, 64)
+    routes = torch.ones(1, dtype=torch.int32, device="cuda")
+    one = torch.ones(1, dtype=torch.int32, device="cuda")
+    results, initial = [], _pool(2)
+    for mode in (contextlib.nullcontext(), _PassThroughMode()):
+        pool = initial.clone()
+        checkpoints = StateCheckpoints(torch.zeros_like(pool), one * 64, one)
+        with mode:
+            out = _paged(family)(
+                *inputs, pool, routes, kernel_options={"backend": "warpdrive"}, state_checkpoints=checkpoints
+            )
+        results.append((out, pool, checkpoints.state_pool))
+    assert checks == [1]
+    assert_bitwise(results[0], results[1], "output and pools")
+
+
+@pytest.mark.parametrize("bypass", ["eager", "dispatch_mode", "parameter_gate"])
+@pytest.mark.parametrize("family", FAMILIES)
+@torch.no_grad()
+def test_warpdrive_pool_aliasing_an_input_is_rejected(family, requires_blackwell, bypass) -> None:
+    """The warpdrive operator checks the pool against the read-only inputs; an eager public call
+    that runs its body directly checks instead. A gate the call casts out of a tensor subclass
+    must not let the call skip both. Either raises before the pool moves."""
+    pytest.importorskip("cutlass")
+    q, k, _v, gate, beta = make_paged_test_inputs(family, 64)
+    if bypass == "parameter_gate":
+        gate = torch.nn.Parameter(gate.bfloat16(), requires_grad=False)
+    pool = _pool(2)
+    v = _routed_rows(pool)
+    snapshot = pool.clone()
+    mode = _PassThroughMode() if bypass == "dispatch_mode" else contextlib.nullcontext()
+    with mode, pytest.raises(ValueError, match="alias"):
+        _paged(family)(
+            q,
+            k,
+            v,
+            gate,
+            beta,
+            pool,
+            torch.ones(1, dtype=torch.int32, device="cuda"),
+            kernel_options={"backend": "warpdrive"},
+        )
+    assert_bitwise(pool, snapshot, "pool")
+
+
+@pytest.mark.parametrize("family", FAMILIES)
+@torch.no_grad()
+def test_negative_view_routes_take_the_dispatcher(family, requires_blackwell) -> None:
+    """A lazy negative view stores the negated value: only the dispatcher resolves it, so the
+    call must not hand its storage to the kernels directly. Route 1 stored as -1 still advances
+    slot 1."""
+    pytest.importorskip("cutlass")
+    inputs = make_paged_test_inputs(family, 64)
+    routes = torch.ones(1, dtype=torch.int32, device="cuda")
+    negated = torch._neg_view(-routes)
+    assert negated.is_neg() and torch.equal(negated, routes)
+    pool = _pool(2)
+    expected_pool = pool.clone()
+    paged = partial(_paged(family), kernel_options={"backend": "warpdrive"})
+    expected = paged(*inputs, expected_pool, routes)
+    assert_bitwise((paged(*inputs, pool, negated), pool), (expected, expected_pool), "output and pool")
+
+
+@pytest.mark.parametrize("family", FAMILIES)
+@torch.no_grad()
+def test_eager_chunk_call_matches_the_dispatched_operator(family, requires_blackwell, monkeypatch) -> None:
+    """The non-paged chunk forward runs its operator's body directly in eager, and through the
+    checked operator under a dispatch mode, with the same results."""
+    pytest.importorskip("cutlass")
+    from attn_gym.linear import chunk_gdn, chunk_kda
+
+    module = importlib.import_module(f"attn_gym.linear.{family}.impl.warpdrive_ops")
+    checks = []
+    check = module._check_forward
+    monkeypatch.setattr(module, "_check_forward", lambda *a, **kw: checks.append(1) or check(*a, **kw))
+    inputs = make_paged_test_inputs(family, 64)
+    chunk = partial(chunk_gdn if family == "gdn" else chunk_kda, kernel_options={"backend": "warpdrive"})
+    eager = chunk(*inputs, output_final_state=True)
+    with _PassThroughMode():
+        dispatched = chunk(*inputs, output_final_state=True)
+    assert checks == [1]
+    assert_bitwise(eager, dispatched, "output and final state")
+    # A flag of the wrong type takes the operator, whose schema rejects it.
+    flag = {"output_final_state": "yes"} if family == "gdn" else {"fastmath": "false"}
+    with pytest.raises((TypeError, RuntimeError)):
+        chunk(*inputs, **flag)
+
+
+def _spy_runs_eagerly(monkeypatch, module, dispatched: bool) -> list[tuple[set[type], bool]]:
+    """Record the tensor types each ``runs_eagerly`` call in ``module`` sees and its answer, or
+    answer False (``dispatched``) to take the operator."""
+    calls = []
+    decide = module.runs_eagerly
+
+    def spy(*tensors):
+        eager = not dispatched and decide(*tensors)
+        calls.append(({type(tensor) for tensor in tensors if tensor is not None}, eager))
+        return eager
+
+    monkeypatch.setattr(module, "runs_eagerly", spy)
+    return calls
+
+
+@pytest.mark.parametrize("family", FAMILIES)
+@torch.no_grad()
+def test_parameter_operands_run_the_paged_body_directly(family, requires_blackwell, monkeypatch) -> None:
+    """Model weights are ``nn.Parameter``s, which need no dispatcher: a paged call with Parameter
+    operands, pools and output runs the operator's body directly, and matches the dispatched
+    operator in its results and the autograd versions it advances. Grad mode still rejects them."""
+    pytest.importorskip("cutlass")
+    module = importlib.import_module(f"attn_gym.linear.{family}.impl.warpdrive_ops")
+    paged_call = importlib.import_module("attn_gym.linear._delta_rule.paged_call")
+    checks = []
+    check = module.validate_paged_operator_call
+    monkeypatch.setattr(module, "validate_paged_operator_call", lambda *a: checks.append(1) or check(*a))
+    inputs = make_paged_test_inputs(family, 64)
+    routes = torch.ones(1, dtype=torch.int32, device="cuda")
+    one = torch.ones(1, dtype=torch.int32, device="cuda")
+    initial = _pool(2)
+    results, versions = [], []
+    for dispatched in (False, True):
+        calls = _spy_runs_eagerly(monkeypatch, paged_call, dispatched)
+        operands = [torch.nn.Parameter(tensor.clone()) for tensor in inputs]
+        pool = torch.nn.Parameter(initial.clone(), requires_grad=False)
+        checkpoints = StateCheckpoints(
+            torch.nn.Parameter(torch.zeros_like(initial), requires_grad=False), one * 64, one
+        )
+        out = torch.nn.Parameter(torch.full_like(inputs[2], SENTINEL), requires_grad=False)
+        mutated = (out, pool, checkpoints.state_pool)
+        before = [tensor._version for tensor in mutated]
+        result = _paged(family)(
+            *operands, pool, routes, kernel_options={"backend": "warpdrive"}, state_checkpoints=checkpoints, out=out
+        )
+        assert result is out
+        assert calls == [({torch.Tensor, torch.nn.Parameter}, not dispatched)]
+        results.append(mutated)
+        versions.append([tensor._version - start for tensor, start in zip(mutated, before)])
+        with torch.enable_grad(), pytest.raises(RuntimeError, match="inference-only"):
+            _paged(family)(*operands, pool, routes, kernel_options={"backend": "warpdrive"})
+    assert checks == [1]
+    assert_bitwise(results[0], results[1], "output and pools")
+    assert versions[0] == versions[1]
+
+
+@pytest.mark.parametrize("family", FAMILIES)
+def test_trainable_parameters_run_the_chunk_body_directly(family, requires_blackwell, monkeypatch) -> None:
+    """Trainable ``nn.Parameter`` operands in grad mode stay under the autograd Function, whose
+    forward runs the operator's body directly; outputs and gradients match the dispatched operator."""
+    pytest.importorskip("cutlass")
+    from attn_gym.linear import chunk_gdn, chunk_kda
+
+    module = importlib.import_module(f"attn_gym.linear.{family}.impl.warpdrive_ops")
+    impl = importlib.import_module(f"attn_gym.linear.{family}.impl.warpdrive")
+    checks = []
+    check = module._check_forward
+    monkeypatch.setattr(module, "_check_forward", lambda *a, **kw: checks.append(1) or check(*a, **kw))
+    inputs = make_paged_test_inputs(family, 64)
+    d_output = torch.randn_like(inputs[2])
+    chunk = partial(
+        chunk_gdn if family == "gdn" else chunk_kda,
+        cu_seqlens=cumulative_sequence_offsets([64]),
+        kernel_options={"backend": "warpdrive"},
+    )
+    results = []
+    for dispatched in (False, True):
+        calls = _spy_runs_eagerly(monkeypatch, impl, dispatched)
+        weights = [torch.nn.Parameter(tensor.clone()) for tensor in inputs]
+        output, _ = chunk(*weights)
+        assert calls == [({torch.Tensor, torch.nn.Parameter}, not dispatched)]
+        output.backward(d_output)
+        results.append((output.detach(), *(weight.grad for weight in weights)))
+    assert checks == [1]
+    assert_bitwise(results[0], results[1], "output and gradients")
 
 
 @pytest.mark.parametrize("batch", [1, 2])

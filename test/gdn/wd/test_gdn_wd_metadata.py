@@ -24,7 +24,7 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires 
         ("rank", "shape"),
         ("empty", "shape"),
         ("short", "shape"),
-        ("dtype", "contiguous int32"),
+        ("dtype", "int32"),
         ("cpu", "same device"),
     ],
 )

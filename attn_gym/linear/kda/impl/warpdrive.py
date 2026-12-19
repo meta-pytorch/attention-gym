@@ -8,12 +8,14 @@ from functools import partial
 
 import torch
 
+from attn_gym._backends.dispatch import runs_eagerly
+from attn_gym.linear._delta_rule.paged_call import packed_rows
+from attn_gym.linear._delta_rule.paged_state import PagedState, validate_pool_aliasing
 from attn_gym.linear._delta_rule.replay import replay_paged_chunk_forward
 from attn_gym.linear._delta_rule.span import pack_dense_batch
 from attn_gym.linear._delta_rule.state_checkpoints import state_checkpoint_op_args
 from attn_gym.linear._delta_rule.validation import (
     require_inference_only,
-    resolve_scale,
     tracks_grad,
 )
 from attn_gym.linear._delta_rule.wd_support import entry_state_rows as _entry_state_rows
@@ -23,6 +25,8 @@ from attn_gym.linear.kda.impl.warpdrive_ops import (
     chunk_warpdrive_packed_fwd_op,
     chunk_warpdrive_packed_fwd_paged_op,
     chunk_warpdrive_packed_local_bwd_op,
+    packed_forward,
+    paged_forward,
     validate_warpdrive_available,
 )
 from attn_gym.linear.kda.validation import cast_to_kernel_dtypes
@@ -78,7 +82,11 @@ class ChunkKdaWarpdrive(torch.autograd.Function):
         if exact_recompute and differentiated and not (split_forward or split_backward or batch_invariant):
             entry_rows = entry_state_rows(gate, value, cu_seqlens)
         saves_states = entry_rows is not None
-        output, final_state, entry_states = chunk_warpdrive_packed_fwd_op(
+        # ``chunk_kda`` checked what the operator checks (``runs_eagerly``) except its schema's
+        # flag types, which the operator then rejects.
+        flags = type(output_final_state) is bool and type(fastmath) is bool
+        eager = flags and runs_eagerly(q, k, value, gate, beta, initial_state, cu_seqlens)
+        output, final_state, entry_states = (packed_forward if eager else chunk_warpdrive_packed_fwd_op)(
             q,
             k,
             value,
@@ -198,7 +206,7 @@ def chunk_forward(
     initial_state: torch.Tensor | None = None,
     *,
     cu_seqlens: torch.Tensor | None = None,
-    scale: float | None = None,
+    scale: float,
     output_final_state: bool = False,
     fastmath: bool = True,
     split_backward: bool = False,
@@ -207,11 +215,11 @@ def chunk_forward(
     batch_invariant: bool,
     exact_recompute: bool | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Run the optional warpdrive implementation behind the shared ``chunk_kda`` contract.
+    """Run the optional warpdrive implementation behind the shared ``chunk_kda`` contract, with the
+    scale ``chunk_kda`` resolved.
 
     ``exact_recompute=None`` (the option omitted) infers it from grad mode (``KernelOptions``).
     """
-    scale = resolve_scale(scale, q.shape[-1])
     if split_backward and (initial_state is not None or output_final_state):
         raise ValueError("split_backward currently requires a no-state call")
     if split_forward and (initial_state is not None or output_final_state):
@@ -274,11 +282,13 @@ def paged_chunk_forward(
     intra_chunk_dtypes: str,
     batch_invariant: bool,
     out: torch.Tensor | None = None,
+    direct: bool = False,
 ) -> torch.Tensor:
     """Advance selected state-cache slots with the warpdrive KDA kernels, optionally through
     replay-backed decode and prefill; ``batch_invariant`` pins the plans of both. A validated
     caller-owned ``out`` receives the output: the plain paged forward stores into it when the
-    kernels run in its dtype, other paths copy into it."""
+    kernels run in its dtype, other paths copy into it. ``direct`` runs the paged operator's
+    body without dispatching it (``validate_paged_chunk_call``)."""
     require_inference_only(
         (q, k, value, gate, beta, state_cache, *(replay_state or ())),
         "paged_chunk_kda is inference-only; call under torch.no_grad() or torch.inference_mode()",
@@ -299,7 +309,7 @@ def paged_chunk_forward(
         cu_seqlens=cu_seqlens,
         has_initial_state=has_initial_state,
         chunk_forward=partial(chunk_forward, scale=scale, **options),
-        paged_forward=partial(_paged_chunk_state_forward, scale=scale, **options),
+        paged_forward=partial(_paged_chunk_state_forward, scale=scale, direct=direct, **options),
         state_checkpoints=state_checkpoints,
         out=out,
     )
@@ -321,6 +331,7 @@ def _paged_chunk_state_forward(
     batch_invariant: bool,
     state_checkpoints: StateCheckpoints | None = None,
     out: torch.Tensor | None = None,
+    direct: bool = False,
 ) -> torch.Tensor:
     """Advance selected state-cache slots with the paged warpdrive KDA forward, storing into
     ``out`` when the kernels run in its dtype, else into a fresh compact output in the kernels'
@@ -329,6 +340,13 @@ def _paged_chunk_state_forward(
     output = out if out is not None and out.dtype == value.dtype else value.new_empty(value.shape)
     if cu_seqlens is None:
         cu_seqlens, q, k, value, gate, beta = pack_dense_batch(q, k, value, gate, beta)
+    if direct:
+        # ``paged_chunk_kda`` checked what the operator checks.
+        paged = PagedState(state_cache, state_indices, has_initial_state, state_checkpoints)
+        validate_pool_aliasing(paged, (q, k, value, gate, beta, cu_seqlens))
+        rows = packed_rows(output)
+        paged_forward(q, k, value, gate, beta, paged, cu_seqlens, scale, rows, intra_chunk_dtypes, batch_invariant)
+        return output
     chunk_warpdrive_packed_fwd_paged_op(
         q,
         k,

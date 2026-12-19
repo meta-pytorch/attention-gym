@@ -11,12 +11,11 @@ from collections.abc import Callable
 import torch
 
 from attn_gym._backends.cute import normalize_tma_tensor
-from attn_gym._cu_seqlens import validate_packed_offsets
 from attn_gym.linear._delta_rule.operand_layout import (
+    check_packed_forward,
     normalize_cu_seqlens,
     normalize_saved_states,
     normalize_scalar_rows,
-    require_rank4,
 )
 from attn_gym.linear._delta_rule.paged_call import validate_paged_operator_call
 
@@ -76,16 +75,28 @@ def _forward_backend():
         raise ImportError("the warpdrive KDA backend requires CUDA and attn-gym[linear]") from error
 
 
-def _backend(q: torch.Tensor):
-    """Import and preflight the optional backend before launching asynchronous work."""
-    backend = _forward_backend()
-    backend.validate_available(q)
-    return backend
-
-
 def validate_warpdrive_available(q: torch.Tensor) -> None:
     """Fail before caller-side setup when the optional backend cannot run."""
-    _backend(q)
+    _forward_backend().validate_available(q)
+
+
+def _check_forward(q, k, value, gate, beta, cu_seqlens, initial_state, scale, *, split, batch_invariant, final):
+    return check_packed_forward(
+        q,
+        k,
+        value,
+        gate,
+        beta,
+        cu_seqlens,
+        initial_state,
+        scale=scale,
+        split=split,
+        batch_invariant=batch_invariant,
+        output_final_state=final,
+        head_dims=(128,),
+        vector_gate=True,
+        family="KDA",
+    )
 
 
 def _normalize_operands(q, k, value, gate, beta, cu_seqlens, *states):
@@ -135,7 +146,7 @@ def _final_state_shape(q, value, cu_seqlens):
     return (cu_seqlens.shape[0] - 1, value.shape[2], value.shape[3], q.shape[3])
 
 
-def _packed_fwd_cuda(
+def packed_forward(
     q,
     k,
     value,
@@ -153,7 +164,7 @@ def _packed_fwd_cuda(
     exact_recompute,
     entry_rows,
 ):
-    require_rank4(q=q, value=value)
+    """The non-paged forward operator's body, for operands its check accepts (``_check_forward``)."""
     if output_final_state and initial_state is None:
         # The launcher seeds the final state from a buffer. A zero entry state has no cotangent,
         # so the autograd backward still skips every state access.
@@ -163,7 +174,7 @@ def _packed_fwd_cuda(
         q, k, value, gate, beta, cu_seqlens, initial_state
     )
     entry_states = torch.empty(_entry_state_shape(q, value, entry_rows), dtype=torch.float32, device=q.device)
-    output, final_state = _backend(q).run_forward(
+    output, final_state = _forward_backend().run_forward(
         q,
         k,
         value,
@@ -189,6 +200,79 @@ def _packed_fwd_cuda(
     return _restore_layout(output, value, template), final_state, entry_states
 
 
+def _packed_fwd_cuda(
+    q,
+    k,
+    value,
+    gate,
+    beta,
+    initial_state,
+    cu_seqlens,
+    scale,
+    split,
+    batch_invariant,
+    output_final_state,
+    fastmath,
+    nonempty,
+    intra_chunk_dtypes,
+    exact_recompute,
+    entry_rows,
+):
+    """Check a direct call, then run ``packed_forward``."""
+    scale = _check_forward(
+        q,
+        k,
+        value,
+        gate,
+        beta,
+        cu_seqlens,
+        initial_state,
+        scale,
+        split=split,
+        batch_invariant=batch_invariant,
+        final=output_final_state,
+    )
+    return packed_forward(
+        q,
+        k,
+        value,
+        gate,
+        beta,
+        initial_state,
+        cu_seqlens,
+        scale,
+        split,
+        batch_invariant,
+        output_final_state,
+        fastmath,
+        nonempty,
+        intra_chunk_dtypes,
+        exact_recompute,
+        entry_rows,
+    )
+
+
+def paged_forward(q, k, value, gate, beta, paged_state, cu_seqlens, scale, out, intra_chunk_dtypes, batch_invariant):
+    """The paged forward operator's body, for operands, ``[T, H, V]`` output rows and a pool its
+    check accepts (``validate_paged_operator_call``, ``_check_forward``). The pool and ``out``
+    are never copied."""
+    q, k, value, gate, beta, cu_seqlens = _normalize_operands(q, k, value, gate, beta, cu_seqlens)
+    _forward_backend().run_forward(
+        q,
+        k,
+        value,
+        gate,
+        beta,
+        cu_seqlens,
+        paged_state,
+        scale=scale,
+        output_final_state=False,
+        intra_chunk_dtypes=intra_chunk_dtypes,
+        batch_invariant=batch_invariant,
+        out=out,
+    )
+
+
 # The dispatcher drops trailing arguments left at their schema default, so the Python impls and
 # fakes of the ops with defaults repeat them.
 def _packed_fwd_paged_cuda(
@@ -209,8 +293,11 @@ def _packed_fwd_paged_cuda(
     checkpoint_positions=None,
     checkpoint_slots=None,
 ):
-    """Advance selected pool slots in place and store into ``out``; neither is ever copied. The
-    caller's operands are validated before any is normalized into a copy."""
+    """Check a direct call (the operands before any is normalized into a copy), then run
+    ``paged_forward``."""
+    scale = _check_forward(
+        q, k, value, gate, beta, cu_seqlens, None, scale, split=False, batch_invariant=batch_invariant, final=False
+    )
     paged_state, out = validate_paged_operator_call(
         q,
         k,
@@ -226,22 +313,7 @@ def _packed_fwd_paged_cuda(
         checkpoint_positions,
         checkpoint_slots,
     )
-    q, k, value, gate, beta, cu_seqlens = _normalize_operands(q, k, value, gate, beta, cu_seqlens)
-    validate_packed_offsets(cu_seqlens, q.device, require_cuda=True)
-    _backend(q).run_forward(
-        q,
-        k,
-        value,
-        gate,
-        beta,
-        cu_seqlens,
-        paged_state,
-        scale=scale,
-        output_final_state=False,
-        intra_chunk_dtypes=intra_chunk_dtypes,
-        batch_invariant=batch_invariant,
-        out=out,
-    )
+    paged_forward(q, k, value, gate, beta, paged_state, cu_seqlens, scale, out, intra_chunk_dtypes, batch_invariant)
 
 
 def _packed_bwd_cuda(
@@ -540,5 +612,7 @@ __all__ = [
     "chunk_warpdrive_packed_fwd_op",
     "chunk_warpdrive_packed_fwd_paged_op",
     "chunk_warpdrive_packed_local_bwd_op",
+    "packed_forward",
+    "paged_forward",
     "validate_warpdrive_available",
 ]

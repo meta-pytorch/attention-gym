@@ -9,6 +9,9 @@ from functools import partial
 import torch
 from torch import Tensor
 
+from attn_gym._backends.dispatch import runs_eagerly
+from attn_gym.linear._delta_rule.paged_call import packed_rows
+from attn_gym.linear._delta_rule.paged_state import PagedState, validate_pool_aliasing
 from attn_gym.linear._delta_rule.replay import replay_paged_chunk_forward
 from attn_gym.linear._delta_rule.span import pack_dense_batch
 from attn_gym.linear._delta_rule.state_checkpoints import state_checkpoint_op_args
@@ -20,6 +23,8 @@ from attn_gym.linear.gdn.impl.warpdrive_ops import (
     chunk_gdn_warpdrive_packed_bwd_with_state_op,
     chunk_gdn_warpdrive_packed_fwd_op,
     chunk_gdn_warpdrive_packed_fwd_paged_op,
+    packed_forward,
+    paged_forward,
     validate_warpdrive_available,
 )
 from attn_gym.linear.types import ReplayState, StateCheckpoints
@@ -102,7 +107,10 @@ class ChunkGdnWarpdrivePacked(torch.autograd.Function):
         if differentiated and not (split_forward or split_backward or batch_invariant):
             entry_rows = entry_state_rows(gate, value, cu_seqlens)
         saves_states = entry_rows is not None
-        output, final_state, entry_states = chunk_gdn_warpdrive_packed_fwd_op(
+        # ``chunk_gdn`` checked what the operator checks (``runs_eagerly``) except its schema's
+        # flag type, which the operator then rejects.
+        eager = type(output_final_state) is bool and runs_eagerly(q, k, value, gate, beta, initial_state, cu_seqlens)
+        output, final_state, entry_states = (packed_forward if eager else chunk_gdn_warpdrive_packed_fwd_op)(
             q,
             k,
             value,
@@ -183,12 +191,9 @@ def chunk_forward(
     validate_warpdrive_constraints(q, k, value)
 
     differentiated = tracks_grad((q, k, value, gate, beta, initial_state))
-    batch = q.shape[0]
     output_shape = value.shape
     if cu_seqlens is None:
         cu_seqlens, q, k, value, gate, beta = pack_dense_batch(q, k, value, gate, beta)
-    elif batch != 1:
-        raise ValueError("packed cu_seqlens require q to have batch size one")
 
     result = ChunkGdnWarpdrivePacked.apply(
         q,
@@ -227,10 +232,12 @@ def paged_chunk_forward(
     replay_state: ReplayState | None = None,
     state_checkpoints: StateCheckpoints | None = None,
     out: Tensor | None = None,
+    direct: bool = False,
 ) -> Tensor:
     """Advance selected ``state_cache`` slots in place with the warpdrive chunk kernel,
     optionally through replay-backed decode and prefill. A validated caller-owned ``out``
-    receives the output: the plain paged forward stores into it, replay copies into it."""
+    receives the output: the plain paged forward stores into it, replay copies into it.
+    ``direct`` runs the paged operator's body without dispatching it (``validate_paged_chunk_call``)."""
     if not q.is_cuda:
         raise ValueError("the warpdrive GDN backend requires CUDA tensors")
     if not torch.compiler.is_compiling():
@@ -252,7 +259,7 @@ def paged_chunk_forward(
         cu_seqlens=cu_seqlens,
         has_initial_state=has_initial_state,
         chunk_forward=partial(chunk_forward, scale=scale, batch_invariant=batch_invariant),
-        paged_forward=partial(_paged_chunk_state_forward, scale=scale, batch_invariant=batch_invariant),
+        paged_forward=partial(_paged_chunk_state_forward, scale=scale, batch_invariant=batch_invariant, direct=direct),
         state_checkpoints=state_checkpoints,
         out=out,
     )
@@ -273,14 +280,19 @@ def _paged_chunk_state_forward(
     batch_invariant: bool,
     state_checkpoints: StateCheckpoints | None = None,
     out: Tensor | None = None,
+    direct: bool = False,
 ) -> Tensor:
     """Advance selected state-cache slots with the paged warpdrive GDN forward, storing into
     ``out`` or a fresh compact output."""
     output = value.new_empty(value.shape) if out is None else out
     if cu_seqlens is None:
         cu_seqlens, q, k, value, gate, beta = pack_dense_batch(q, k, value, gate, beta)
-    elif q.shape[0] != 1:
-        raise ValueError("packed cu_seqlens require q to have batch size one")
+    if direct:
+        # ``paged_chunk_gdn`` checked what the operator checks.
+        paged = PagedState(state_cache, state_indices, has_initial_state, state_checkpoints)
+        validate_pool_aliasing(paged, (q, k, value, gate, beta, cu_seqlens))
+        paged_forward(q, k, value, gate, beta, paged, cu_seqlens, scale, packed_rows(output), batch_invariant)
+        return output
     chunk_gdn_warpdrive_packed_fwd_paged_op(
         q,
         k,
