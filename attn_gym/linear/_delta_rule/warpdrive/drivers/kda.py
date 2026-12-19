@@ -97,6 +97,7 @@ def kda_forward(
     state_indices: torch.Tensor | None = None,
     has_initial_state: torch.Tensor | None = None,
     state_checkpoints: StateCheckpoints | None = None,
+    commit_boundary: bool = False,
     fastmath: bool = True,
     intra_chunk_dtypes: str,
     nonempty: bool = False,
@@ -145,6 +146,8 @@ def kda_forward(
     else:
         if state_checkpoints is not None:
             raise ValueError("state_checkpoints requires paged state_indices")
+        if commit_boundary:
+            raise ValueError("commit_boundary requires paged state_indices")
         initial_state = None if initial_state is None else align_tensor_base(initial_state.detach())
     tokens, heads_out, dim_k = q.shape
     dim_v = v.shape[-1]
@@ -211,6 +214,7 @@ def kda_forward(
             intra_chunk_dtypes=intra_chunk_dtypes,
             fastmath=fastmath,
             checkpoints=state_checkpoints,
+            commit_boundary=commit_boundary,
             # Only a final-state cotangent makes the backward read the last piece's transition.
             save_transitions="state_m" in saved and output_final_state,
         )
@@ -236,7 +240,7 @@ def kda_forward(
             checkpoint_routes=state_indices if state_checkpoints is not None else None,
         )
         if paged:
-            scatter_paged_states(final_state, o, cu_seqlens, state_indices, pool, has_initial_state)
+            scatter_paged_states(final_state, o, cu_seqlens, state_indices, pool, has_initial_state, commit_boundary)
             return o, None
         return o, final_state
 
@@ -307,6 +311,7 @@ def kda_forward(
         b_t=B_T,
         intra_chunk_dtypes=intra_chunk_dtypes,
         fastmath=fastmath,
+        commit_boundary=commit_boundary,
     )
     run_warmup_forward(
         compiled,

@@ -109,6 +109,7 @@ def gdn_forward(
     state_indices: torch.Tensor | None = None,
     has_initial_state: torch.Tensor | None = None,
     state_checkpoints: StateCheckpoints | None = None,
+    commit_boundary: bool = False,
     batch_invariant: bool = False,
     entry_states: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
@@ -144,6 +145,8 @@ def gdn_forward(
         raise ValueError("has_initial_state requires state_indices")
     elif state_checkpoints is not None:
         raise ValueError("state_checkpoints requires paged state_indices")
+    elif commit_boundary:
+        raise ValueError("commit_boundary requires paged state_indices")
     tokens, _, dim_k = q.shape
     dim_v = v.shape[-1]
     heads_out = gate.shape[1]
@@ -215,6 +218,7 @@ def gdn_forward(
             chain_rows=chain_rows_per_cta(dim_v, dim_k, num_seqs, heads_out, plan.num_sm),
             num_sm=plan.num_sm,
             checkpoints=state_checkpoints,
+            commit_boundary=commit_boundary,
         )
         run_chain_forward(
             launch,
@@ -238,7 +242,7 @@ def gdn_forward(
             checkpoint_routes=state_indices if state_checkpoints is not None else None,
         )
         if paged:
-            scatter_paged_states(final_state, o, cu_seqlens, state_indices, pool, has_initial_state)
+            scatter_paged_states(final_state, o, cu_seqlens, state_indices, pool, has_initial_state, commit_boundary)
             return o, None
         return o, final_state
 
@@ -271,6 +275,7 @@ def gdn_forward(
         num_sm=plan.num_sm,
         b_t=B_T,
         paged_state=paged,
+        commit_boundary=commit_boundary,
     )
     run_warmup_forward(
         compiled,

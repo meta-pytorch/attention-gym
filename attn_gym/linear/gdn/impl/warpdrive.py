@@ -273,6 +273,7 @@ def _paged_chunk_state_forward(
     batch_invariant: bool,
     state_checkpoints: StateCheckpoints | None = None,
     out: Tensor | None = None,
+    commit_boundary: bool = False,
 ) -> Tensor:
     """Advance selected state-cache slots with the paged warpdrive GDN forward, storing into
     ``out`` or a fresh compact output."""
@@ -296,6 +297,7 @@ def _paged_chunk_state_forward(
         output.view(1, -1, *output.shape[2:]),
         batch_invariant,
         *state_checkpoint_op_args(state_checkpoints),
+        commit_boundary,
     )
     return output
 

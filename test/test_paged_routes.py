@@ -10,6 +10,9 @@ zero their output rows and never read or write any slot. Caller-owned outputs li
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from functools import partial
+
 import pytest
 import torch
 
@@ -17,13 +20,16 @@ from attn_gym.testing import (
     assert_bitwise,
     cumulative_sequence_offsets,
     int32_tensor,
+    make_gdn_test_inputs,
     make_paged_test_inputs,
     paged_chunk_reference,
     paged_operations,
+    sentinel_state_checkpoints,
     strided_state_pool,
     token_strided_like,
     uncut_sequence_count,
 )
+from attn_gym.testing.kda import make_kda_test_inputs
 
 FAMILIES = ["gdn", "kda"]
 HEADS = 2
@@ -130,6 +136,155 @@ def test_paged_routes_match_unpaged_chunk(family, checkpoint_backend, case, requ
     assert output.shape == v.shape
     assert_bitwise(output.flatten(0, 1)[:end], expected.flatten(0, 1), "output")
     assert_bitwise(storage, expected_storage, "pool and page padding")
+
+
+def _paged_forward(family: str, backend: str, *, batch_invariant: bool) -> Callable[..., torch.Tensor]:
+    """The internal forward exposes commit_boundary, unlike the public paged operation."""
+    if backend == "warpdrive":
+        from attn_gym.linear.gdn.impl import warpdrive as gdn
+        from attn_gym.linear.kda.impl import warpdrive as kda
+
+        if family == "gdn":
+            return partial(gdn._paged_chunk_state_forward, scale=128**-0.5, batch_invariant=batch_invariant)
+        return partial(
+            kda._paged_chunk_state_forward,
+            scale=128**-0.5,
+            intra_chunk_dtypes="tf32+bf16",
+            batch_invariant=batch_invariant,
+        )
+
+    from attn_gym.linear.gdn import ops
+    from attn_gym.linear.kda.impl import fused
+
+    if family == "gdn":
+        return partial(ops._paged_chunk_state_forward, scale=128**-0.5, autotune=False)
+    return partial(fused._paged_chunk_state_forward, schedule=fused.ScheduleRequest.AUTO, autotune=False)
+
+
+@pytest.mark.parametrize("family", FAMILIES)
+@pytest.mark.parametrize("layout", ["dense", "packed", "busy"])
+@pytest.mark.parametrize("pool_dtype", [torch.float32, torch.bfloat16])
+@torch.no_grad()
+def test_paged_commit_boundary_contract(family, checkpoint_backend, layout, pool_dtype) -> None:
+    """Commit the last complete chunk, not the exit state. Without a complete chunk a resumed
+    slot stays untouched and a fresh slot clears. Outputs and checkpoints still match chunk."""
+    packed = layout != "dense"
+    heads = 4 if family == "gdn" else 1
+    checkpoints = None
+    if layout == "busy":
+        # 64 x 8 heads selects unsplit V on warpdrive. Put both boundaries past Triton's
+        # first wave so the persistent workers, not the primary grid, commit them.
+        heads = 8
+        lengths = [17] * 62 + [65, 64]
+        routes = list(range(1, len(lengths) + 1))
+        resumed = [True] * len(lengths)
+    elif packed:
+        lengths = [64, 96, 128, 32, 32, 0, 0, 64, 160]
+        routes = [1, 2, 3, 4, 5, 6, 7, 0, 8]
+        resumed = [True, False, True, False, True, False, True, True, True]
+        # Slot 2 checkpoints at its commit boundary; slot 3 ends on a boundary; slot 8
+        # checkpoints at 64 and commits 128, two interior boundaries of one sequence.
+        checkpoints = sentinel_state_checkpoints([0, 64, 64, 0, 0, 0, 0, 0, 64], (heads, 128, 128))
+    else:
+        lengths = [96] * 3
+        routes = [1, 2, 0]
+        resumed = [True, False, True]
+
+    tokens, batch = (sum(lengths), 1) if packed else (lengths[0], len(lengths))
+    if family == "gdn":
+        inputs = make_gdn_test_inputs(tokens, batch=batch, key_heads=2, value_heads=heads, seed=123)[:5]
+    else:
+        inputs = make_kda_test_inputs(tokens, batch=batch, heads=heads, seed=127)
+    pool = torch.randn(max(routes) + 2, heads, 128, 128, device="cuda", dtype=pool_dtype) * 0.05
+    for slot, resume in zip(routes, resumed, strict=True):
+        if slot > 0 and not resume:
+            pool[slot].fill_(torch.nan)
+    initial = pool.clone()
+    forward = _paged_forward(family, checkpoint_backend, batch_invariant=True)
+    actual = forward(
+        *inputs,
+        pool,
+        int32_tensor(routes),
+        cu_seqlens=cumulative_sequence_offsets(lengths) if packed else None,
+        has_initial_state=torch.tensor(resumed, device="cuda"),
+        state_checkpoints=checkpoints,
+        commit_boundary=True,
+    )
+
+    _, chunk = paged_operations(family)
+    opts = {"backend": checkpoint_backend, "batch_invariant": True}
+    # Compare each request independently, including requests past the first wave.
+    streams = [x.flatten(0, 1).split(lengths) for x in (*inputs, actual)]
+    for idx, (length, slot, resume) in enumerate(zip(lengths, routes, resumed, strict=True)):
+        *sequence, output = [stream[idx].unsqueeze(0) for stream in streams]
+        if slot <= 0:
+            assert torch.all(output == 0)
+            continue
+        seed = initial[slot : slot + 1].float() if resume else None
+        if length:
+            expected, _ = chunk(*sequence, initial_state=seed, kernel_options=opts)
+            assert_bitwise(output, expected, f"slot {slot} output")
+        boundary = length // 64 * 64
+        if boundary:
+            _, state = chunk(
+                *(x[:, :boundary] for x in sequence), initial_state=seed, output_final_state=True, kernel_options=opts
+            )
+            assert_bitwise(pool[slot], state[0].to(pool_dtype), f"slot {slot} boundary")
+        elif resume:
+            assert_bitwise(pool[slot], initial[slot], f"slot {slot} resumed")
+        else:
+            assert torch.all(pool[slot] == 0)
+        position = 0 if checkpoints is None else int(checkpoints.checkpoint_positions[idx])
+        if position:
+            _, state = chunk(
+                *(x[:, :position] for x in sequence), initial_state=seed, output_final_state=True, kernel_options=opts
+            )
+            saved = checkpoints.state_pool[int(checkpoints.checkpoint_slots[idx])]
+            assert_bitwise(saved, state[0], f"slot {slot} checkpoint")
+    assert_bitwise(pool[[0, -1]], initial[[0, -1]], "guard slots")
+
+
+@pytest.mark.parametrize(
+    ("family", "lengths", "heads", "shared_prep"),
+    [("gdn", [2048 + 33], 1, False), ("kda", [4096 + 33], 1, False), ("kda", [96, 160], 2, True)],
+    ids=["gdn-chain-shape", "kda-chain-shape", "kda-shared-prep"],
+)
+@torch.no_grad()
+def test_warpdrive_commit_boundary_without_batch_invariance(
+    family, lengths, heads, shared_prep, requires_blackwell, monkeypatch
+) -> None:
+    """Unpinned warpdrive commits the state a checkpoint would save under the same plan:
+    shared prep for a small KDA pack, or a piece chain for a long sequence."""
+    pytest.importorskip("cutlass.cute")
+    from attn_gym.linear._delta_rule.warpdrive.drivers import gdn, kda
+
+    if family == "gdn":
+        driver = gdn
+        inputs = make_gdn_test_inputs(lengths, key_heads=1, value_heads=heads, seed=141)[:5]
+    else:
+        driver = kda
+        inputs = make_kda_test_inputs(sum(lengths), heads=heads, seed=141, gate_scale=0.1, normalize_qk=True)
+    plan = driver.ForwardPlan.build(sum(lengths), len(lengths), heads, 128, inputs[0].device)
+    assert (plan.chain is None) == shared_prep
+    routes = int32_tensor(list(range(1, len(lengths) + 1)))
+    pool = torch.randn(len(lengths) + 1, heads, 128, 128, device="cuda") * 0.05
+    common = {"cu_seqlens": cumulative_sequence_offsets(lengths), "has_initial_state": None}
+    committed = pool.clone()
+    forward = _paged_forward(family, "warpdrive", batch_invariant=False)
+    with monkeypatch.context() as patch:
+        if shared_prep:
+            prep_calls = []
+            build = driver.build_warmup_forward
+            patch.setattr(driver, "build_warmup_forward", lambda **kw: prep_calls.append(kw["prep"]) or build(**kw))
+        else:
+            patch.setattr(driver, "build_warmup_forward", lambda **kw: pytest.fail("commit_boundary dropped the chain"))
+        output = forward(*inputs, committed, routes, commit_boundary=True, **common)
+    if shared_prep:
+        assert prep_calls == [True]
+    checkpoints = sentinel_state_checkpoints([n // 64 * 64 for n in lengths], (heads, 128, 128))
+    expected = forward(*inputs, pool.clone(), routes, state_checkpoints=checkpoints, **common)
+    assert_bitwise(output, expected, "output")
+    assert_bitwise(committed[1:], checkpoints.state_pool[1 : len(lengths) + 1], "boundary states")
 
 
 @pytest.mark.parametrize("family", FAMILIES)

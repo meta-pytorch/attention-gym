@@ -1,6 +1,7 @@
 """warpdrive paged KDA and GDN prefill at shapes whose unpaged plan chains (NOTE [Paged piece chain])."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from types import ModuleType
 from typing import NamedTuple
 
@@ -16,15 +17,18 @@ from attn_gym.linear._delta_rule.warpdrive import gdn_prefill, kda_prefill
 from attn_gym.linear._delta_rule.warpdrive.bundles import gdn_chain_forward, kda_chain_forward
 from attn_gym.linear._delta_rule.warpdrive.drivers import gdn, kda
 from attn_gym.linear._delta_rule.warpdrive.drivers.plan import PieceTable
+from attn_gym.linear.gdn.impl.warpdrive import _paged_chunk_state_forward as gdn_forward
+from attn_gym.linear.kda.impl.warpdrive import _paged_chunk_state_forward as kda_forward
 from attn_gym.testing import (
     assert_bitwise,
     cumulative_sequence_offsets,
     int32_tensor,
     make_gdn_test_inputs,
     paged_chunk_reference,
+    sentinel_state_checkpoints,
     strided_state_pool,
 )
-from attn_gym.testing.kda import make_kda_test_inputs
+from attn_gym.testing.kda import assert_matches_fused, make_kda_test_inputs
 
 pytestmark = pytest.mark.skipif(not cuda_runs_sm100_kernels(), reason="warpdrive requires an SM100-family GPU")
 WARPDRIVE = {"backend": "warpdrive"}
@@ -121,6 +125,35 @@ CHECKPOINT_PACKS = {
 }
 
 
+@contextmanager
+def _assert_chain_launch(monkeypatch: pytest.MonkeyPatch, family: Family, *, checked: bool) -> Iterator[None]:
+    """Check the chain cache lookup or, for a fresh checked build, the prefill's trace."""
+    compile_chain = family.chain_bundle._compile_chain_forward
+    if not checked:
+        before = compile_chain.cache_info()
+        yield
+        after = compile_chain.cache_info()
+        assert after.hits + after.misses == before.hits + before.misses + 1
+        return
+
+    make = getattr(family.prefill_module, family.prefill)
+    op = None
+
+    def checked_op(*args, **kwargs):
+        nonlocal op
+        op = make(*args, checked=True, alias_check="strict", **kwargs)
+        return op
+
+    with monkeypatch.context() as patch:
+        patch.setattr(family.prefill_module, family.prefill, checked_op)
+        patch.setattr(compile_chain, "by_args", compile_chain.__wrapped__)
+        yield
+    assert op is not None, "the chain prefill was not built"
+    checks = op.checks()
+    assert checks.liveness not in ("error", "possible deadlock"), op.describe()
+    assert "missing fence" not in checks.fences.values(), op.describe()
+
+
 @pytest.mark.parametrize(
     "table,shared,variant",
     [
@@ -159,33 +192,81 @@ def test_chain_checkpoints(monkeypatch, family, table, shared, variant):
     requests = StateCheckpoints(
         pool, routes.new_tensor(positions), torch.arange(7, 14, device="cuda", dtype=torch.int32)
     )
-    compile_chain = family.chain_bundle._compile_chain_forward
-    op = None
-    if variant == "checked":
-        make = getattr(family.prefill_module, family.prefill)
-
-        def checked_op(*args, **kwargs):
-            nonlocal op
-            op = make(*args, checked=True, alias_check="strict", **kwargs)
-            return op
-
-        monkeypatch.setattr(family.prefill_module, family.prefill, checked_op)
-        monkeypatch.setattr(compile_chain, "by_args", compile_chain.__wrapped__)
-    elif variant == "wide":
+    if variant == "wide":
         monkeypatch.setattr(family.chain_bundle, "requires_int64_abi", lambda *_: True)
-    before = compile_chain.cache_info()
-    actual = family.paged(*inputs, cache, routes, cu_seqlens=cu, state_checkpoints=requests, kernel_options=WARPDRIVE)
-    if op is None:
-        # The checkpointed call ran the chain.
-        after = compile_chain.cache_info()
-        assert after.hits + after.misses == before.hits + before.misses + 1
+    with _assert_chain_launch(monkeypatch, family, checked=variant == "checked"):
+        actual = family.paged(
+            *inputs, cache, routes, cu_seqlens=cu, state_checkpoints=requests, kernel_options=WARPDRIVE
+        )
     assert_bitwise(actual, output, "output")
     assert_bitwise(cache, expected_cache, "cache")
     assert_bitwise(pool, expected_pool, "checkpoints")
-    if op is not None:
-        checks = op.checks()
-        assert checks.liveness not in ("error", "possible deadlock"), op.describe()
-        assert "missing fence" not in checks.fences.values(), op.describe()
+
+
+@pytest.mark.parametrize("family", FAMILIES)
+@pytest.mark.parametrize(
+    "dtype,checked",
+    [(torch.float32, False), (torch.bfloat16, False), (torch.bfloat16, True)],
+    ids=["fp32", "bf16", "bf16-checked"],
+)
+@torch.no_grad()
+def test_chain_commit_boundary(monkeypatch, family, dtype, checked) -> None:
+    # With 22 slots both families cut sequence 0 every 128 tokens: its boundary belongs
+    # to the penultimate piece, not the one-token tail. Sequence 1 commits inside the last
+    # piece (KDA starts it at 224, GDN at 256), and sequence 2 commits its aligned end.
+    lengths = (897, 321, 512, 33, 47, 0, 0, 96)
+    driver = FAMILIES[family].driver
+    plan = driver.ForwardPlan(PieceTable(22), 1, torch.cuda.get_device_properties().multi_processor_count)
+    monkeypatch.setattr(driver.ForwardPlan, "build", lambda *_: plan)
+    if family == "kda":
+        forward = kda_forward
+        inputs = make_kda_test_inputs(sum(lengths), heads=2, seed=7, gate_scale=0.1, normalize_qk=True)
+        options = {"intra_chunk_dtypes": "tf32+bf16"}
+    else:
+        forward = gdn_forward
+        inputs = _gdn_inputs(lengths, 2)
+        options = {}
+    routes = int32_tensor([3, 1, 2, 4, 5, 6, 7, -1])
+    resumed = torch.tensor([True, False, True, True, False, True, False, True], device="cuda")
+    generator = torch.Generator("cuda").manual_seed(5)
+    initial = torch.randn(8, 2, 128, 128, device="cuda", dtype=dtype, generator=generator) * 0.05
+    if dtype == torch.bfloat16:
+        # A resumed short sequence must not round-trip through the chain's FP32 seeds.
+        initial[4].view(torch.int16)[0, 0, 0] = 0x7FC1
+    cu = cumulative_sequence_offsets(lengths)
+
+    def run(positions, *, commit, invariant=False):
+        cache = initial.clone()
+        requests = sentinel_state_checkpoints(positions, (2, 128, 128))
+        output = forward(
+            *inputs,
+            cache,
+            routes,
+            cu_seqlens=cu,
+            has_initial_state=resumed,
+            scale=128**-0.5,
+            state_checkpoints=requests,
+            commit_boundary=commit,
+            batch_invariant=invariant,
+            **options,
+        )
+        return output, cache, requests.state_pool
+
+    positions = [896, 64, 128, 0, 0, 0, 0, 64]
+    reference, _, checkpoints = run(positions, commit=False)
+    _, _, boundaries = run([n // 64 * 64 for n in lengths], commit=False)
+    expected = initial.clone()
+    expected[routes[:3].long()] = boundaries[1:4].to(dtype)
+    expected[5].zero_()
+    expected[7].zero_()
+    with _assert_chain_launch(monkeypatch, FAMILIES[family], checked=checked):
+        output, cache, saved = run(positions, commit=True)
+    assert_bitwise(output, reference, "chain output")
+    assert_bitwise(cache, expected, "committed pool")
+    assert_bitwise(saved, checkpoints, "independent checkpoints")
+    uncut, uncut_cache, _ = run(positions, commit=True, invariant=True)
+    assert_matches_fused(output[:, : sum(lengths[:3])], uncut[:, : sum(lengths[:3])], "chain vs uncut output")
+    assert_matches_fused(cache[1:4], uncut_cache[1:4], "chain vs uncut boundary states")
 
 
 @torch.no_grad()

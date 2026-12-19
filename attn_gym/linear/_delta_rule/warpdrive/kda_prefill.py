@@ -60,6 +60,7 @@ from cuda.bindings import driver as cuda
 from cutlass import Float32, Int32, cute
 from cutlass.cute.nvgpu import cpasync, tcgen05
 
+from attn_gym.linear._delta_rule.constants import DEFAULT_CHUNK_SIZE
 from attn_gym.linear._delta_rule.wd_support import HEAD_DIMS, standalone_dtype
 from attn_gym.warpdrive import (
     AFTER_FENCE_COVERED,
@@ -189,7 +190,7 @@ from .ptx import (
     tmem_st,
 )
 from .ragged import make_ragged_tmas
-from .state_checkpoints import CheckpointTensors, item_checkpoint_row, store_checkpoint
+from .state_checkpoints import CheckpointTensors, chain_commit, item_checkpoint_row, paged_commit, store_checkpoint
 from .state_seed import kda_seed_tiles, seed_kda, store_sin
 from .umma import (
     SWIZZLE_128B,
@@ -268,7 +269,7 @@ class KdaPrefillParams:
     state_indices: cute.Tensor | None
     has_initial_state: cute.Tensor | None
     entry_states: cute.Tensor | None  # (slot, head, d_k // 4, d_v, 4) fp32, see entry_quad
-    cu_seqlens: cute.Tensor | None  # with entry_states, or with a chain's checkpoints
+    cu_seqlens: cute.Tensor | None  # for entry states, chain checkpoints and boundary commits
     pieces: Int32  # the chain backward's pieces per sequence (``piece_chain``)
     work_items: cute.Tensor  # (rows, WORK_ITEM_FIELDS)
     work_count: cute.Tensor  # (1,)
@@ -324,6 +325,7 @@ class KdaPrefill(WarpSpecialized):
         beta_dtype: str | None = None,
         state_dtype: str | None = None,
         entry_states: bool = False,
+        commit_boundary: bool = False,
     ):
         if d_k not in HEAD_DIMS or d_v not in HEAD_DIMS:
             raise ValueError(f"the KDA prefill serves d_k, d_v in {HEAD_DIMS}, got {d_k}, {d_v}")
@@ -333,6 +335,8 @@ class KdaPrefill(WarpSpecialized):
             raise ValueError("paged state routes one pool in and out")
         if paged_state and entry_states:
             raise ValueError("a paged prefill stores no piece entry states")
+        if commit_boundary and not store_final_state:
+            raise ValueError("a boundary commit requires a final state")
         if entry_states and (tiles_per_head != 2 or d_v != 64):
             # A chain backward has two or more slots per sequence, so its uncut forward splits
             # d_v = 128 into two 64-wide tiles (``ForwardPlan.uncut``): only 16x256b rows store.
@@ -344,6 +348,9 @@ class KdaPrefill(WarpSpecialized):
         self.tiles_per_head, self.num_ctas = tiles_per_head, num_ctas
         self.use_initial_state, self.store_final_state = use_initial_state, store_final_state
         self.paged_state, self.fastmath = paged_state, fastmath
+        self.commit_boundary = commit_boundary
+        # The drivers reject unpaged commits; only a chain turns a paged commit into a dense store.
+        self.chain_commit = commit_boundary and not paged_state
         self.state_align = state_align
         # Standalone compiles read these; a bundle's host passes its own tensors (None).
         self.beta_dtype, self.state_dtype = beta_dtype, state_dtype
@@ -496,6 +503,7 @@ class KdaPrefill(WarpSpecialized):
             + ("_e" if self.entry_states else "")
             + precision_suffix(self.io, self.precision)
             + ("" if self.fastmath else "_nofm")
+            + ("_c" if self.commit_boundary else "")
         )
 
     # ---- work decode -------------------------------------------------------------------
@@ -538,6 +546,35 @@ class KdaPrefill(WarpSpecialized):
             head_o,
             row,
         )
+
+    @cute.jit
+    def item_commit(self, params: KdaPrefillParams, batch, start, seqlen, head_o, row):
+        """The pool or dense chain row to commit (NOTE [Boundary commit])."""
+        if cutlass.const_expr(self.chain_commit):
+            position, sequence = chain_commit(params.cu_seqlens, start)
+            return position, sequence, head_o, row
+        return paged_commit(
+            self.commit_boundary,
+            params.state_out,
+            params.state_indices,
+            params.has_initial_state,
+            batch,
+            seqlen,
+            head_o,
+            row,
+        )
+
+    @cute.jit
+    def store_commit(self, params, commit, boundary, taddr, row_valid, first, width):
+        """Form the aligned dense pointer at the chain store. Uncut commits use the
+        element-aligned checkpoint store."""
+        if cutlass.const_expr(self.chain_commit):
+            position, sequence, head_o, row = commit
+            if position == boundary:
+                dst = params.state_out[sequence, head_o, row, None]
+                store_tmem_state(dst, taddr, row_valid, first, width, self.state_align)
+        else:
+            store_checkpoint(commit, boundary, taddr, row_valid, first, width)
 
     @cute.jit
     def item_entry(self, params: KdaPrefillParams, batch, head_o, v_offset, row):
@@ -801,6 +838,7 @@ class KdaPrefill(WarpSpecialized):
                 entry = self.item_entry(params, batch, head_o, v_offset, entry_row)
                 row = (warp % 4) * (self.d_v // 4) + lane % (self.d_v // 4)
                 checkpoint = self.item_checkpoint(params, batch, start, seqlen, head_o, row + v_offset)
+                commit = self.item_commit(params, batch, start, seqlen, head_o, row + v_offset)
                 next_start, piece, starts = Int32(0), Int32(0), cutlass.Boolean(False)
                 n_local = write_end - compute_start
                 for local in cutlass.range((stage + cum_base) & 1, n_local, 2, unroll=1):
@@ -835,6 +873,7 @@ class KdaPrefill(WarpSpecialized):
                         sin_col,
                         (entry, starts, piece),
                         checkpoint,
+                        commit,
                     )
                 cum_base += n_local
                 next_work_item, tile = next_tile(next_work_item, skip_fence="before")
@@ -870,6 +909,7 @@ class KdaPrefill(WarpSpecialized):
         sin_col,
         entry,
         checkpoint,
+        commit,
     ):
         """One chunk; ``entry = (item entry, starts, piece)`` stores the left key half of the
         state entering the chunk when piece ``piece`` starts there."""
@@ -987,6 +1027,7 @@ class KdaPrefill(WarpSpecialized):
                 )
         if local > 0:
             store_checkpoint(checkpoint, chunk_start, state_col, lane < self.d_v // 4, 0, d_k // 2)
+            self.store_commit(params, commit, chunk_start, state_col, lane < self.d_v // 4, 0, d_k // 2)
             state = cute.make_rmem_tensor((d_k // 2,), Float32)
             # The state-operand store and its wait::st order this read before the state update.
             if cutlass.const_expr(self.d_v == 128):
@@ -1111,6 +1152,7 @@ class KdaPrefill(WarpSpecialized):
                     seed_row = slot
                 entry = self.item_entry(params, batch, head_o, v_offset, entry_row)
                 checkpoint = self.item_checkpoint(params, batch, start, seqlen, head_o, value_dim + v_offset)
+                commit = self.item_commit(params, batch, start, seqlen, head_o, value_dim + v_offset)
                 next_start, piece, starts = Int32(0), Int32(0), cutlass.Boolean(False)
                 if cutlass.const_expr(params.entry_states is not None):  # noqa: SIM102 (static, then dynamic)
                     if n_local > 0:
@@ -1157,6 +1199,7 @@ class KdaPrefill(WarpSpecialized):
                         seqlen,
                         (entry, starts, piece),
                         checkpoint,
+                        commit,
                     )
                 n_raw += n_local
                 if n_local > 0:
@@ -1177,8 +1220,12 @@ class KdaPrefill(WarpSpecialized):
                         0,
                         self.d_k,
                     )
-                final_dst = params.work_items[tile, FINAL_DST]
-                if cutlass.const_expr(self.store_final_state):
+                    if cutlass.const_expr(self.chain_commit):
+                        self.store_commit(
+                            params, commit, write_end * B_T, lane_base + cols["state"], row_valid, 0, self.d_k
+                        )
+                if cutlass.const_expr(self.store_final_state and not self.chain_commit):
+                    final_dst = params.work_items[tile, FINAL_DST]
                     self.final_state(
                         params,
                         geo,
@@ -1343,6 +1390,7 @@ class KdaPrefill(WarpSpecialized):
         seqlen,
         entry,
         checkpoint,
+        commit,
     ):
         """A chunk after the first: right state half, the previous chunk's O, Y, U; ``entry`` as
         in ``prepare_qk_chunk`` for the right key half."""
@@ -1358,6 +1406,7 @@ class KdaPrefill(WarpSpecialized):
             )
         n_upd += 1
         store_checkpoint(checkpoint, chunk_start, lane_base + cols["state"], row_valid, d_k // 2, d_k // 2)
+        self.store_commit(params, commit, chunk_start, lane_base + cols["state"], row_valid, d_k // 2, d_k // 2)
         # The state-operand store and its wait::st order this read before the state update.
         if cutlass.const_expr(self.d_v == 128):
             state = cute.make_rmem_tensor((d_k // 2,), Float32)
@@ -1508,7 +1557,13 @@ class KdaPrefill(WarpSpecialized):
         owns = final_dst >= 0
         if cutlass.const_expr(self.paged_state > 0):
             owns = owns and active
-        if seqlen > 0:
+        stores = seqlen > 0
+        if cutlass.const_expr(self.commit_boundary):
+            # A sequence without a complete 64-token chunk (four B_T tiles) clears a fresh
+            # slot (see NOTE [Boundary commit]).
+            stores = stores & (seqlen % DEFAULT_CHUNK_SIZE == 0)
+            clear_empty = clear_empty & (seqlen < DEFAULT_CHUNK_SIZE)
+        if stores:
             if owns:
                 row = final_dst
                 if cutlass.const_expr(self.paged_state > 0):
@@ -2000,9 +2055,9 @@ class KdaPrefill(WarpSpecialized):
         """Launch on ``num_ctas`` CTAs (PDL); callable from another ``@cute.jit`` host such as
         a launch bundle, after a kernel that wrote ``work_items``/``work_count`` and zeroed
         ``scheduler``. ``cu_seqlens`` locates the backward pieces when storing their entry
-        states, or the owning sequence when publishing a chain piece's checkpoint."""
+        states, or the owning sequence for a chain piece's checkpoint or boundary commit."""
         assert (entry_states is not None) == self.entry_states, "entry states follow the op configuration"
-        needs_sequences = self.entry_states or (checkpoints is not None and not self.paged_state)
+        needs_sequences = self.entry_states or self.chain_commit or (checkpoints is not None and not self.paged_state)
         assert not needs_sequences or cu_seqlens is not None, "piece lookups require cu_seqlens"
         pieces = Int32(pieces if self.entry_states else 0)
         io, gdt = self.io_dtype, self.gate_dtype

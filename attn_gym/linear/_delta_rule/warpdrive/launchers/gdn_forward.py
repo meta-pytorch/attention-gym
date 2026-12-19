@@ -115,6 +115,7 @@ def run_forward_on_current_device(
         state_indices=None if paged_state is None else paged_state.indices,
         has_initial_state=None if paged_state is None else paged_state.byte_mask,
         state_checkpoints=None if paged_state is None else paged_state.checkpoints,
+        commit_boundary=paged_state is not None and paged_state.commit_boundary,
         batch_invariant=batch_invariant,
         entry_states=entry_states,
         out=out,

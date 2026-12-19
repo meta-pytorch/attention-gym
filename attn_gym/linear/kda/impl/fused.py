@@ -332,6 +332,7 @@ def _paged_chunk_state_forward(
     schedule: ScheduleRequest,
     state_checkpoints: StateCheckpoints | None = None,
     out: torch.Tensor | None = None,
+    commit_boundary: bool = False,
 ) -> torch.Tensor:
     """Run the original paged state-only chunk path into a fresh BF16 output; the caller copies it
     into ``out`` (``PagedChunkForward``)."""
@@ -364,6 +365,7 @@ def _paged_chunk_state_forward(
         autotune,
         schedule.value,
         *state_checkpoint_op_args(state_checkpoints),
+        commit_boundary,
     )
     return output.reshape(output_shape)
 

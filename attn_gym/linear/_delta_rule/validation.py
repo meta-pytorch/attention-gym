@@ -263,6 +263,7 @@ def validate_paged_state(
     checkpoints: StateCheckpoints | None = None,
     *,
     read_only_inputs: tuple[torch.Tensor, ...] = (),
+    commit_boundary: bool = False,
 ) -> PagedState:
     """Validate the shared mutable ``[slots, H, V, K]`` pool, its routes and mask, and return them
     with ``checkpoints`` (validated by the caller) as a ``PagedState``. A caller holding real tensors
@@ -275,7 +276,7 @@ def validate_paged_state(
     validate_state_pool(state_cache, heads=v.shape[2], value_dim=v.shape[-1], key_dim=q.shape[3], device=device)
     validate_state_indices(state_indices, num_sequences, device)
     validate_has_initial_state(has_initial_state, num_sequences, device)
-    state = PagedState(state_cache, state_indices, has_initial_state, checkpoints)
+    state = PagedState(state_cache, state_indices, has_initial_state, checkpoints, commit_boundary)
     if read_only_inputs and overlaps_any(state_cache, read_only_inputs + state.routing):
         raise ValueError("the paged state pool must not alias read-only inputs")
     return state
