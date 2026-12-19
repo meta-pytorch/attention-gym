@@ -41,4 +41,30 @@ theorem differentOwner :
   dsimp only
   refine ⟨?_, ?_, ?_, ?_, by decide⟩ <;> constructor <;> decide
 
+/-- Programmed and delivered tickets in a one-CTA cluster. -/
+private def tickets (s : Site) (d : Nat := 0) : Nat × Nat :=
+  (programmed [s] d, (arrivals 1 [s]).count d)
+
+private def one : Role := ⟨.warps, ⟨0, 1⟩⟩
+private def two : Role := ⟨.warps, ⟨0, 2⟩⟩
+private def lanes : Role := ⟨.threads, ⟨0, 1⟩⟩
+
+theorem unequalWidth : tickets ⟨two, one, [0]⟩ = (2, 1) := by decide
+
+theorem unequalParticipation : tickets ⟨one, lanes, [0]⟩ = (1, 32) := by decide
+
+/-- A two-warp TMA role breaks the joined count. In a rotation it is the initial
+role's one-ticket credit, not the payer's validity alone, that matters for equality. -/
+theorem wideArm :
+    let arm : Role := ⟨.tma, ⟨0, 2⟩⟩
+    tickets (joined arm [0]) = (1, 2) ∧ tickets ⟨arm, two, [0]⟩ = (1, 2) ∧
+    tickets ⟨two, arm, [0]⟩ = (2, 2) := by decide
+
+/-- Threads pay per entry, but a UMMA mask collapses duplicate destinations. -/
+theorem duplicateTarget :
+    tickets (joined lanes [0, 0]) = (32, 64) ∧
+    tickets { mma with targets := [0, 0] } = (1, 1) := by decide
+
+theorem outsideCluster : tickets { mma with targets := [3] } 3 = (1, 0) := by decide
+
 end Warpdrive.Arrival.Controls

@@ -14,7 +14,7 @@ checked against the real Python code. Grades are those of [Verified.md](Verified
 | [Raster](RasterContract.md) | Raster decode is a bijection from `[0, m·n·l)` onto the tile box, for either orientation and every positive swizzle width. | M | CPU fidelity test against the real `Raster` decode. |
 | [Fences](FenceContract.md) | For every accepted channel declaration, the default fences discharge each modeled cross-proxy SMEM obligation under X1a, X1b and the hardware assumption `mmaReuse`. | H | Enumerates the real `derived_fences` and `Channel.fences` over 190 declarations and 59,250 override/scope settings. |
 | [SMEM stages](SmemStagesContract.md) | Every stage of a profiled buffer is a nonempty, aligned, in-bounds span covering its physical bytes (including SW128), and stages do not overlap. | M | Compared against five real CuTe allocations, including nested aliases. |
-| [Arrivals](ArrivalContract.md) | Per barrier, phase and CTA, the programmed init count equals the arrivals the signal sites deliver, and every UMMA mask bit targets a real rank. | M | CPU replay of the real `_arm` and `_signal` sites, 24,544 plans across 28 cluster geometries. |
+| [Arrivals](ArrivalContract.md) | Per barrier, phase and CTA, the programmed init count equals the arrivals the signal sites deliver, and every UMMA mask bit targets a real rank. | M | CPU replay of `_arm` and `_signal`: 8 kernels, 270 rank/slot checks, 34 distinct Lean claims. |
 
 **Bugs found by this work**, each with a regression test:
 - **Arrivals:** sharing one `Ring` between two kernels silently rewrote the first kernel's
