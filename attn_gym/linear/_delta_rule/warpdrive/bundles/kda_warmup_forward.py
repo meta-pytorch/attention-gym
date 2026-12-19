@@ -159,6 +159,7 @@ def warmup_forward_host(
         rows=prep_rows,
         row_count=prep_row_count,
         rows_b_t=B_T if cutlass.const_expr(prep_op is not None) else 0,
+        commit_boundary=prefill_op.commit_boundary,
     )
     if cutlass.const_expr(prep_op is not None):
         prep_op.launch(

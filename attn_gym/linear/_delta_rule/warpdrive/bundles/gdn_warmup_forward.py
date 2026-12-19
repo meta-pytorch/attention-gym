@@ -108,6 +108,7 @@ def warmup_forward_host(
             work_count,
             stream,
         )
+    prefill_op, prefill_sms = prefill_cfg
     work_tables.launch_work_table(
         B_T,
         cutlass.Int32(gate.shape[1]) * cutlass.Int32(tiles_per_head),
@@ -120,8 +121,8 @@ def warmup_forward_host(
         stream,
         state_indices=seed_indices if cutlass.const_expr(has_initial_state is not None) else None,
         has_initial_state=has_initial_state,
+        commit_boundary=prefill_op.commit_boundary,
     )
-    prefill_op, prefill_sms = prefill_cfg
     prefill_op.launch(
         q,
         k,
