@@ -320,7 +320,7 @@ What the layer supplies, checks and leaves to you:
     reason, site and the instructions it dropped; the layer does not prove the skip safe.
     `ptx_check.check_tcgen05_sync` checks every
     intraprocedural PTX path of a compiled kernel for both fences and the teardown drain; it
-    counts a guarded instruction as possibly skipped, rejects calls, and does not check in-loop
+    counts a guarded instruction as possibly skipped, rejects calls without a summary, and does not check in-loop
     TMEM completion between threads. With `teardown_barrier=TMEM_TEARDOWN_BARRIER_ID` it also
     reports a `copy-drain` finding if a `tcgen05.cp` (SMEM to TMEM) has an issuer path to that
     rendezvous with no identifiable completion handoff. A `tcgen05.commit` by itself is not
