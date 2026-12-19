@@ -215,7 +215,42 @@ def test_blackwell_kda_reuses_kernels_across_batches(capped_kda_inputs, triton_c
     for batch in (1, 2, 4, 5, 32, 33, 48):
         recurrent_kda_decode(qkv[:batch], gate[:, :batch], beta[:, :batch], a, bias, pool, slots[:batch])
     torch.compile(recurrent_kda_decode, fullgraph=True)(qkv, gate, beta, a, bias, pool, slots)
-    assert triton_compiles["_recurrent_delta_rule_decode_kernel"] == 4
+    # With heads=32, batches give 32..1536 sequence-heads: SM100 uses 4 binaries, SM103 uses 2
+    # ((8, 4) and (16, 1, maxnreg=128)), and SM107 uses 3 (adding (8, 1, value_tiles=4) from 512).
+    expected = {(10, 3): 2, (10, 7): 3}.get(torch.cuda.get_device_capability(), 4)
+    assert triton_compiles["_recurrent_delta_rule_decode_kernel"] == expected
+
+
+@pytest.mark.parametrize("value_dim", [128, 96, 48, 24])
+def test_kda_decode_value_tiles_4_matches_reference(monkeypatch, value_dim):
+    """Exercise BV=8, V_TILES=4 (32 value rows/program) on full and masked tail dims for KDA."""
+    from attn_gym.linear._delta_rule import decode as decode_mod
+    from attn_gym.linear._delta_rule.decode import DecodeLaunch
+
+    packed_qkv, raw_gate, raw_beta, A_log, dt_bias, _, pool, state_indices = _decode_inputs(
+        batch=8,
+        heads=16,
+        key_dim=128,
+        value_dim=value_dim,
+        state_dtype=torch.bfloat16,
+    )
+    before = pool.clone()
+    expected, expected_pool = _reference_decode(
+        packed_qkv, raw_gate, raw_beta, A_log, dt_bias, before, state_indices, "bounded", -5.0
+    )
+    calls = []
+
+    def forced_launch(*args, **kwargs):
+        calls.append(1)
+        return DecodeLaunch(8, 1, value_tiles=4)
+
+    monkeypatch.setattr(decode_mod, "_decode_launch_config", forced_launch)
+    output = recurrent_kda_decode(packed_qkv, raw_gate, raw_beta, A_log, dt_bias, pool, state_indices)
+    assert calls
+    # _decode_inputs assigns active slots 1..batch; unused slot 0 must stay untouched bit-for-bit.
+    torch.testing.assert_close(pool[0], before[0], rtol=0, atol=0)
+    torch.testing.assert_close(output.float(), expected.float(), rtol=3e-2, atol=3e-2)
+    torch.testing.assert_close(pool[1:], expected_pool[1:], rtol=3e-2, atol=3e-2)
 
 
 @pytest.mark.parametrize("gate_transform", ["bounded", "softplus"])

@@ -87,7 +87,16 @@ def _decode_launch_config(
             # Four pipelined 8-row tiles per program keep enough state loads in flight to reach
             # HBM bandwidth on B200/GB200.
             return DecodeLaunch(16, 2) if sequence_heads < 512 else DecodeLaunch(8, 1, value_tiles=4)
-        # Other GB200/GB300 decode: BV8 wins up to 1024 sequence-heads and for these smaller GDN head counts.
+        bf16_kda = gate_kind is GateKind.VECTOR and state_dtype is torch.bfloat16
+        if bf16_kda and capability in ((10, 3), (10, 7)):
+            # Measured crossovers: value_tiles=4 wins from 4096 on GB300 (10, 3) and 512 on VR200 (10, 7).
+            tile_floor = 4096 if capability == (10, 3) else 512
+            if sequence_heads >= tile_floor:
+                return DecodeLaunch(8, 1, value_tiles=4)
+            if sequence_heads >= 64 and supports_maxnreg:
+                # Register cap raises occupancy from 64 sequence-heads on both GB300 and VR200.
+                return DecodeLaunch(16, 1, maxnreg=128)
+        # Other SM10x decode: BV8 wins up to 1024 sequence-heads and for these smaller GDN head counts.
         if sequence_heads <= 1024 or (gate_kind is GateKind.SCALAR and heads in (2, 4, 8, 16) and batch <= 256):
             if sequence_heads <= 32:
                 return DecodeLaunch(8, 4)
