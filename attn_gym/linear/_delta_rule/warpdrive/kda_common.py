@@ -17,6 +17,7 @@ from cutlass.cute.arch import inline_ptx
 from cutlass.cute.nvgpu import tcgen05
 
 from attn_gym.warpdrive import AFTER_FENCE_COVERED, BEFORE_FENCE_COVERED
+from attn_gym.warpdrive.cache import make_fake_compact_tensor
 from attn_gym.warpdrive.thread_sync import tcgen05_after_thread_sync, tcgen05_before_thread_sync
 
 from .blockwise_inverse import invert_unit_lower_16x16_fragments, invert_unit_lower_16x16_tf32
@@ -25,6 +26,8 @@ from .common import KDA_B_T as B_T
 from .ptx import (
     elect_sync,
     f16x2_to_f32,
+    fadd2,
+    ffma2,
     fmul2,
     fp32_to_fp16,
     ld_global_v,
@@ -32,6 +35,7 @@ from .ptx import (
     ldmatrix,
     mma_step,
     mma_step_tf32,
+    shfl_bfly,
     st_global_v,
     st_shared_v4,
     stmatrix,
@@ -386,6 +390,10 @@ def ldg_l2_f32(addr, dtype: cutlass.Constexpr):
     )
 
 
+def prefetch_l2(addr):
+    inline_ptx("prefetch.global.L2 [$0];", read_only_args=[Int64(addr)])
+
+
 def gate_tile(d_k: int):
     """Layout of the in-place exp2(g) gate exchange in fp32 elements, indexed by ``(row,
     channel)`` after ``gate_offset``'s segment fold: one ``[16, 32]`` tile of 128-byte rows per
@@ -416,15 +424,143 @@ def segment_gate_offset(row, channel, segment):
     return 4 * (base + col)
 
 
+# NOTE [Fused input prep]
+# Serving models project raw KDA inputs: a gate for the bounded transform, beta logits and
+# unnormalized q and k. ``InputPrep`` selects transforms the forward kernels apply in FP32 as they
+# read each operand, so every kernel of a route (prefill, summary, shared prep) sees the same
+# values:
+#
+#   gate  -> lower_bound * sigmoid(exp(A_log[h]) * (gate + dt_bias[h, d]))   (natural log)
+#   beta  -> sigmoid(beta)
+#   q, k  -> x * rsqrt(sum_d x^2 + 1e-6)                                     (per token and head)
+#
+# These match vLLM's unfused ``fused_kda_gate(lower_bound=...)``, ``beta.float().sigmoid()`` and
+# ``l2norm_fwd`` up to FP32 rounding, except that the unfused path rounds the normalized q and k
+# to the input dtype before the forward and the fused path does not. Transformed betas and gates
+# stay FP32. Without a transform the kernels are unchanged.
+
+
+class InputPrep(NamedTuple):
+    """Static fused input transforms (NOTE [Fused input prep])."""
+
+    bounded_gate: bool = False
+    beta_sigmoid: bool = False
+    qk_l2norm: bool = False
+
+    def suffix(self) -> str:
+        """Kernel-name tag; empty without transforms."""
+        tags = "".join(tag for tag, on in zip("gbn", self) if on)
+        return f"_in{tags}" if tags else ""
+
+
+NO_INPUT_PREP = InputPrep()
+
+
+class BoundedGate(NamedTuple):
+    """Runtime parameters of the bounded gate transform (NOTE [Fused input prep])."""
+
+    a_log: torch.Tensor | cute.Tensor  # (heads,) fp32
+    dt_bias: torch.Tensor | cute.Tensor  # (heads, d_k) fp32
+    lower_bound: float | Float32  # finite, nonpositive
+
+
+def make_bounded_gate_signature(input_prep: InputPrep) -> BoundedGate | None:
+    """Compile signature of the bounded gate's parameters: compact FP32 ``A_log`` and ``dt_bias``
+    and a runtime ``lower_bound``."""
+    if not input_prep.bounded_gate:
+        return None
+    heads = cute.sym_int()
+    return BoundedGate(
+        make_fake_compact_tensor(Float32, (heads,), assumed_align=4),
+        make_fake_compact_tensor(Float32, (heads, cute.sym_int()), assumed_align=4),
+        Float32(0.0),
+    )
+
+
 @cute.jit
-def load_log_gate(s_gate, gate_offsets, dtype: cutlass.Constexpr):
+def sigmoid(x, fastmath: cutlass.Constexpr):
+    return cute.math.rcp(Float32(1.0) + cute.math.exp(-x, fastmath=fastmath), approx=True, ftz=fastmath)
+
+
+@cute.jit
+def gate_lane(bounded_gate: BoundedGate | None, head, channel):
+    """The bounded gate's ``(A_log, dt_bias, lower_bound)`` of key channel ``channel`` of
+    ``head``, or None without it. Loaded at the item start, used after the first input wait."""
+    lane = None
+    if cutlass.const_expr(bounded_gate is not None):
+        lane = (bounded_gate.a_log[head], bounded_gate.dt_bias[head, channel], bounded_gate.lower_bound)
+    return lane
+
+
+# A loader carries each beta from its global load to the shared-memory store of its weight. FP32
+# weights convert on load. Logits stay in their dtype until ``beta_weight`` at the store, so the
+# conversion and sigmoid wait for the load there rather than right after issuing it.
+
+
+def beta_padding(beta_sigmoid: bool, dtype):
+    """The carried beta of a token past the sequence end, whose weight is zero."""
+    return dtype(-float("inf")) if beta_sigmoid else Float32(0.0)
+
+
+@cute.jit
+def beta_carry(value, beta_sigmoid: cutlass.Constexpr):
+    """A loaded beta as carried to its store."""
+    if cutlass.const_expr(not beta_sigmoid):
+        value = value.to(Float32)
+    return value
+
+
+@cute.jit
+def beta_weight(value, beta_sigmoid: cutlass.Constexpr, fastmath: cutlass.Constexpr):
+    """A carried beta as the FP32 weight of the delta rule."""
+    if cutlass.const_expr(beta_sigmoid):
+        value = sigmoid(value.to(Float32), fastmath)
+    return value
+
+
+@cute.jit
+def l2_normalize(vals):
+    """Normalize a token row held as the fragments of eight consecutive lanes (``lane_in_row``):
+    ``x * rsqrt(sum x^2 + 1e-6)`` in FP32."""
+    even, odd = Float32(0.0), Float32(0.0)
+    for i in cutlass.range_constexpr(len(vals) // 2):
+        even, odd = ffma2(vals[2 * i], vals[2 * i + 1], vals[2 * i], vals[2 * i + 1], even, odd)
+    total = even + odd
+    for offset in cutlass.range_constexpr(3):
+        total = total + shfl_bfly(total, 4 >> offset)
+    inv = cute.math.rsqrt(total + Float32(1e-6), fastmath=True)
+    out = []
+    for i in cutlass.range_constexpr(len(vals) // 2):
+        out += fmul2(vals[2 * i], vals[2 * i + 1], inv, inv)
+    return out
+
+
+@cute.jit
+def load_log_gate(s_gate, gate_offsets, dtype: cutlass.Constexpr, gate=None, fastmath: cutlass.Constexpr = True):
+    """This lane's log2 gates over the chunk's rows; ``gate`` holds ``gate_lane``'s bounded-gate
+    parameters, or None for a natural-log gate."""
     g = cute.make_rmem_tensor((B_T,), Float32)
     for row in cutlass.range_constexpr(B_T):
         if cutlass.const_expr(dtype is Float32):
             raw_g = lds_f32(s_gate + 4 * (gate_offsets[row % 8] + row * 32))
         else:
             raw_g = lds_16_f32(s_gate + 2 * (gate_offsets[row % 8] + row * 64), dtype)
-        g[row] = raw_g * Float32(RCP_LN2)
+        if cutlass.const_expr(gate is None):
+            raw_g = raw_g * Float32(RCP_LN2)
+        g[row] = raw_g
+    if cutlass.const_expr(gate is not None):
+        # exp2(c*x + c*dt_bias), c = -exp(A_log)/ln(2), folds a multiply into FMA (~2% at H16×16k on GB200).
+        # Far outside trained values (A_log ≈ 88), c*dt_bias can overflow before cancellation.
+        a_log, dt_bias, lower_bound = gate
+        scale = -cute.math.exp(a_log, fastmath=fastmath) * Float32(RCP_LN2)
+        bias, bound = scale * dt_bias, lower_bound * Float32(RCP_LN2)
+        for pair in cutlass.range_constexpr(B_T // 2):
+            x0, x1 = ffma2(g[2 * pair], g[2 * pair + 1], scale, scale, bias, bias)
+            e0, e1 = cute.math.exp2(x0, fastmath=fastmath), cute.math.exp2(x1, fastmath=fastmath)
+            d0, d1 = fadd2(e0, e1, Float32(1.0), Float32(1.0))
+            s0 = cute.math.rcp(d0, approx=True, ftz=fastmath)
+            s1 = cute.math.rcp(d1, approx=True, ftz=fastmath)
+            g[2 * pair], g[2 * pair + 1] = fmul2(s0, s1, bound, bound)
     return g
 
 
@@ -456,8 +592,9 @@ def load_gate_prefix(
     seqlen,
     dtype: cutlass.Constexpr,
     fastmath: cutlass.Constexpr,
+    gate=None,
 ):
-    g = load_log_gate(s_gate, gate_offsets, dtype)
+    g = load_log_gate(s_gate, gate_offsets, dtype, gate, fastmath)
     if cutlass.const_expr(dtype is Float32):
         # The exp2(g) stores below go in place over this raw gate stage, into slots that
         # only this warp read: the warp sync orders every lane's reads before them.

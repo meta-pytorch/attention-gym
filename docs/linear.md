@@ -329,7 +329,9 @@ Checkpointing writes the **boundary state only**. To make the selected slots res
 operations the same routing and requested positions, with destination slots distinct from all
 active sources. The helper reads each source's pre-call count (zero for a fresh slot), copies
 the trailing Q, K, V, gate and beta inputs and sets the destination count. At an exact boundary
-it only resets the count to zero. Publish the slots after both operations; neither operation
+it only resets the count to zero. For KDA, pass prepared inputs to both calls: the copy stores
+rows verbatim, so replay with checkpoints rejects raw-input transforms.
+Publish the slots after both operations; neither operation
 alone produces a complete replay checkpoint. Resume with `has_initial_state=True` (or omit it).
 See the
 [prefix-cache example](https://github.com/meta-pytorch/attention-gym/blob/main/examples/linear/kda_prefix_cache_checkpoints.py)
@@ -711,7 +713,8 @@ state-cotangent intermediates are still staged in FP16:
 These range limits are not checked at runtime; prefer BF16 if state magnitudes, loss scaling, or
 decays can push intermediates outside FP16 range. The training example uses the Kimi-style FP32
 transform `lower_bound * sigmoid(exp(A_log) * (raw_gate.float() + dt_bias))`, which is model
-policy rather than part of the public KDA API.
+policy rather than part of the public training API; `recurrent_kda_decode` and `paged_chunk_kda`
+take it as `gate_transform="bounded"` for serving.
 
 Both cores select their implementation with `impl`: `"fused"` runs the optimized kernels
 and enforces their constraints (the chunked core requires `head_dim=128` and Ampere or newer,
@@ -728,7 +731,11 @@ channel-major post-convolution QKV (`[Q for all heads | K for all heads | V for 
 heads]`), raw gate and beta projections, and a paged state cache. Q/K normalization,
 gate activation, beta sigmoid, recurrence, output, and state-cache update run in one
 Triton kernel. Callers may provide a stable output buffer for allocation-free CUDA
-Graph replay.
+Graph replay. `paged_chunk_kda` takes the same raw inputs for prefill through
+`gate_transform="bounded"`, `beta_sigmoid=True` and `qk_l2norm=True`; warpdrive applies them in
+its kernels to token-strided views of the projection. Without replay, FP16/BF16 Q/K/V with a
+contiguous inner dimension need only 8-byte row alignment to avoid a copy. The gate and a
+directly written `out=` still require 16-byte row alignment.
 
 ### Replay-backed chunk decode
 

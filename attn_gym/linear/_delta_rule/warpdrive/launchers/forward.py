@@ -14,6 +14,7 @@ from attn_gym._backends.cute import tensor_supports_contiguous_dim, tensor_suppo
 from attn_gym._cu_seqlens import validate_packed_offsets
 from attn_gym.linear._delta_rule.paged_state import PagedState
 from attn_gym.linear._delta_rule.validation import resolve_scale
+from attn_gym.linear._delta_rule.wd_support import KDA_QKV_ALIGNMENT
 
 from ..drivers.kda import kda_forward
 
@@ -47,6 +48,9 @@ def run_forward_on_current_device(
     exact_recompute: bool = False,
     entry_states: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
+    bounded_gate: tuple[torch.Tensor, torch.Tensor, float] | None = None,
+    beta_sigmoid: bool = False,
+    qk_l2norm: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Validate and launch one packed forward invocation.
 
@@ -60,7 +64,8 @@ def run_forward_on_current_device(
     ``exact_recompute`` keeps the plan to the kernels the backward recomputes (``kda_forward``).
     ``entry_states`` receives the piece entry states a chain backward reads (NOTE [Piece entry
     states] in ``drivers.kda``). ``out`` holds optional validated ``[T, H, V]`` output rows
-    (``paged_output_rows``).
+    (``paged_output_rows``). ``bounded_gate``, ``beta_sigmoid`` and ``qk_l2norm`` select the driver's fused
+    input transforms, which also take a raw gate or beta logits in the Q/K/V dtype.
     """
     paged_state = state if isinstance(state, PagedState) else None
     if split and (state is not None or output_final_state):
@@ -81,16 +86,23 @@ def run_forward_on_current_device(
         raise ValueError("beta must have shape [1, T, H]")
     if q.dtype not in _SUPPORTED_IO_DTYPES or k.dtype != q.dtype or value.dtype != q.dtype:
         raise TypeError("q, k, and value must share dtype float16 or bfloat16")
-    if gate.dtype != torch.float32 or beta.dtype != torch.float32:
-        raise TypeError("gate and beta must be float32")
+    raw = (torch.float32, q.dtype)
+    if gate.dtype not in (raw if bounded_gate else raw[:1]) or beta.dtype not in (raw if beta_sigmoid else raw[:1]):
+        raise TypeError("gate and beta must be float32, or in q's dtype when transformed")
     inputs = (q, k, value, gate, beta)
     if any(not tensor.is_cuda for tensor in inputs):
         raise ValueError("all inputs must be CUDA tensors")
     if any(tensor.device != q.device for tensor in inputs[1:]):
         raise ValueError("all inputs must be on q.device")
-    if any(not tensor_supports_tma(tensor) for tensor in (q, k, value, gate)):
-        raise TypeError("q, k, value, and gate require a TMA-compatible inner mode")
-    if not tensor_supports_contiguous_dim(beta, alignment_bytes=4):
+    if paged_state is None:
+        if any(not tensor_supports_tma(tensor) for tensor in (q, k, value, gate)):
+            raise TypeError("q, k, value, and gate require a TMA-compatible inner mode")
+    else:
+        if not tensor_supports_tma(gate):
+            raise TypeError("gate requires a TMA-compatible inner mode")
+        if any(not tensor_supports_contiguous_dim(t, alignment_bytes=KDA_QKV_ALIGNMENT) for t in (q, k, value)):
+            raise TypeError(f"q, k and value require contiguous, {KDA_QKV_ALIGNMENT}-byte aligned rows")
+    if not tensor_supports_contiguous_dim(beta, alignment_bytes=beta.element_size()):
         raise TypeError("beta requires a contiguous, element-aligned inner mode")
     validate_packed_offsets(cu_seqlens, q.device)
 
@@ -130,53 +142,19 @@ def run_forward_on_current_device(
         exact_recompute=exact_recompute,
         entry_states=entry_states,
         out=out,
+        bounded_gate=bounded_gate,
+        beta_sigmoid=beta_sigmoid,
+        qk_l2norm=qk_l2norm,
     )
     return output.unsqueeze(0), final_state
 
 
-def run_forward(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    value: torch.Tensor,
-    gate: torch.Tensor,
-    beta: torch.Tensor,
-    cu_seqlens: torch.Tensor,
-    state: torch.Tensor | PagedState | None,
-    *,
-    scale: float | None,
-    output_final_state: bool,
-    split: bool = False,
-    fastmath: bool = True,
-    intra_chunk_dtypes: str,
-    nonempty: bool = False,
-    batch_invariant: bool = False,
-    exact_recompute: bool = False,
-    entry_states: torch.Tensor | None = None,
-    out: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Launch under the input tensor's CUDA device guard."""
+def run_forward(q: torch.Tensor, *args, **kwargs) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """``run_forward_on_current_device`` under the input tensor's CUDA device guard."""
     if not q.is_cuda:
         raise ValueError("q must be a CUDA tensor")
     with torch.cuda.device(q.device):
-        return run_forward_on_current_device(
-            q,
-            k,
-            value,
-            gate,
-            beta,
-            cu_seqlens,
-            state,
-            scale=scale,
-            output_final_state=output_final_state,
-            split=split,
-            fastmath=fastmath,
-            intra_chunk_dtypes=intra_chunk_dtypes,
-            nonempty=nonempty,
-            batch_invariant=batch_invariant,
-            exact_recompute=exact_recompute,
-            entry_states=entry_states,
-            out=out,
-        )
+        return run_forward_on_current_device(q, *args, **kwargs)
 
 
 __all__ = ["run_forward", "validate_available"]

@@ -4,7 +4,8 @@
 # Derived from cudnn-frontend v1.30.0 (python/cudnn/linear_attention/frost/kernel/
 # kda_prep_f16.py), rewritten by Attention Gym in 2026 on attn_gym.warpdrive roles and channels
 # with CuTeDSL 4.6.2 APIs: one TMA descriptor per tensor replaces the per-sequence descriptor
-# arrays, and the natural-log gate is the only gate form.
+# arrays, and the gate is natural-log or the bounded gate of the optional fused input transforms
+# (with an unrounded beta sigmoid and an eps-added Q/K L2 norm).
 
 """KDA prep (BT = 16, per-key-channel decay) for SM100: the per-(chunk, head) records the
 prep-fed prefill (``kda_prep_prefill``) TMA-loads instead of computing them.
@@ -26,18 +27,18 @@ rows past the sequence end carry no gate increment and zero Q / K / beta)::
 Work: the row table ``rows[r] = (chunk, batch, batch_start, batch_end)`` and ``row_count[0]``
 come from the caller (``work_tables`` in the launch bundle, ``prep_rows``
 standalone); items ``r * heads + head`` split into contiguous blocks, one per CTA, with the
-upstream block formula. Q / K / gate rows past a sequence end load as zeros
-(``ragged_tma.RaggedTma``), as from upstream's per-sequence descriptors.
+upstream block formula. Q / K / gate rows past a sequence end load as zeros, by ragged
+TMA or, for 8-byte-aligned Q/K, ``cp.async`` (``kda_projection``).
 
 Roles: one four-warp ``compute`` role (three CTAs per SM with TF32 decay, four otherwise), with
 all warps sharing phase 1 (the gate scan and the decay operands of the whole chunk), then phase 2:
 warp 0 KK / L / inverse / inverse_beta and the raw loads, warp 2 the a record, warps 1 and 3 the
 two key halves of t (warp 1 also stores the records). The four warps step through each item on
 the ``item_sync`` named barrier (four syncs per item, as upstream); the two-stage ``raw`` ring of
-Q / K / gate TMA loads is managed on its consumer side, and warp 0 drives its producer side raw
+Q / K / gate loads is managed on its consumer side, and warp 0 drives its producer side raw
 (a TMA side binds a single-warp role, and a role cannot hold both ends of a channel)::
 
-    compute warp 0 (raw producer) --raw: 2 x Q,K,Gate (TMA)--> compute (all four warps)
+    compute warp 0 (raw producer) --raw: 2 x Q,K,Gate--> compute (all four warps)
 """
 
 import itertools
@@ -72,9 +73,7 @@ from attn_gym.warpdrive.primitives.ragged_tma import (
     RaggedTma,
     make_fake_tma_slots,
     new_tma_slots,
-    ragged_load,
     ragged_load_boxes,
-    segment_descriptors,
     tma_slot_rows,
 )
 from attn_gym.warpdrive.primitives.tma_tiles import (
@@ -89,15 +88,23 @@ from .common import CUTE_DTYPES, TORCH_NAMES, chunk_series_rows
 from .common import KDA_B_T as B_T
 from .contract import tma_divisibility
 from .kda_common import (
+    NO_INPUT_PREP,
+    BoundedGate,
+    InputPrep,
     OperandDtypes,
     a_record_words,
     as_i32,
+    beta_carry,
+    beta_padding,
+    beta_weight,
     box128,
     check_operand_dtypes,
     decay_fragment_offsets,
     decay_operands,
     gate_fragment,
+    gate_lane,
     invert_solve,
+    l2_normalize,
     lds_f32,
     lds_v4,
     load_gate_prefix,
@@ -105,6 +112,7 @@ from .kda_common import (
     opaque_i32,
     operand_dtypes,
     precision_suffix,
+    prefetch_l2,
     solve_type,
     spin_wait,
     store_gate_prefix,
@@ -114,6 +122,7 @@ from .kda_common import (
     swz32,
     tf32_k_major_tile,
 )
+from .kda_projection import Projection
 from .ptx import (
     f16x2_to_f32,
     fmul2,
@@ -136,8 +145,8 @@ TF32_CTAS_PER_SM = 3
 
 @dataclass(frozen=True)
 class KdaPrepParams:
-    q_load: RaggedTma  # (token, dim, head) loads, zero past each sequence end
-    k_load: RaggedTma
+    q_load: RaggedTma | cute.Tensor
+    k_load: RaggedTma | cute.Tensor
     g_load: RaggedTma
     tma_kd: cute.CopyAtom  # record stores
     tma_qd: cute.CopyAtom
@@ -148,6 +157,7 @@ class KdaPrepParams:
     box_io: cute.ComposedLayout  # one 16 x 64 16-bit swizzled box
     box_g: cute.ComposedLayout  # one 16 x 128-byte gate box
     beta: cute.Tensor  # (token, head)
+    bounded_gate: BoundedGate | None
     a: cute.Tensor  # (row, head, a_record_words) int32
     diag: cute.Tensor  # (row, head, d_k) fp32
     rows: cute.Tensor  # (row, 4) row table
@@ -177,7 +187,8 @@ class KdaPrep(WarpSpecialized):
     any float dtype (its loads follow the traced tensor). ``num_sm`` sizes the grid.
     ``fastmath=False`` exponentiates the gates with the non-flushing ``exp2`` and reciprocal.
     Build KK and A with the decay dtype; use the solve dtype for the inverse and the ``a``
-    record. The ``t`` record feeds the state update and stays in the input dtype."""
+    record. The ``t`` record feeds the state update and stays in the input dtype. ``input_prep``
+    selects the fused input transforms (NOTE [Fused input prep] in kda_common)."""
 
     def __init__(
         self,
@@ -189,6 +200,8 @@ class KdaPrep(WarpSpecialized):
         *,
         precision: OperandDtypes,
         beta_dtype: str | None = None,
+        input_prep: InputPrep = NO_INPUT_PREP,
+        projection: Projection = Projection.TMA,
     ):
         if d_k not in HEAD_DIMS:
             raise ValueError(f"the KDA prep serves d_k in {HEAD_DIMS}, got {d_k}")
@@ -197,6 +210,8 @@ class KdaPrep(WarpSpecialized):
         check_operand_dtypes(io, precision)
         self.io, self.gate, self.d_k, self.num_sm = io, gate, d_k, num_sm
         self.fastmath = fastmath
+        self.input_prep = input_prep
+        self.projection = projection
         self.precision = precision
         self.solve_type = solve_type(precision)
         self.tf32_solve = precision.solve_dtype == "tf32"
@@ -209,7 +224,7 @@ class KdaPrep(WarpSpecialized):
         self.decay_t = Float32 if self.tf32_decay else self.io_dtype
         self.ctas_per_sm = TF32_CTAS_PER_SM if self.tf32_decay else CTAS_PER_SM
         io_t, f32 = self.io_dtype, Float32
-        # Declaration order (and 1024-byte alignment) follows the upstream SharedStorage.
+        # The swizzled buffers follow the upstream SharedStorage's 1024-byte alignment.
         plan = self.smem_plan = SmemPlan()
         buf = {
             "Q": plan.buffer("Q", io_t, align=1024),
@@ -223,9 +238,11 @@ class KdaPrep(WarpSpecialized):
         buf["Kinv"] = plan.buffer("Kinv", self.decay_t, align=1024)
         buf["Krestore"] = plan.buffer("Krestore", io_t, align=1024)
         buf["Inter"] = plan.buffer("Inter", io_t, align=1024)
+        # Fit Beta in the padding after Inter. Otherwise TF32 solve exceeds the 75 KiB
+        # per CTA available to three resident CTAs on SM100/103.
+        buf["Beta"] = plan.buffer("Beta", f32, align=128)
         if self.tf32_solve:  # the a record's operand
             buf["Inter32"] = plan.buffer("Inter32", Float32, align=1024)
-        buf["Beta"] = plan.buffer("Beta", f32, align=128)
         buf["Kdecay"] = plan.buffer("Kdecay", io_t, align=1024)
         buf["Qdecay"] = plan.buffer("Qdecay", io_t, align=1024)
         buf["T"] = plan.buffer("T", io_t, align=1024)
@@ -233,7 +250,8 @@ class KdaPrep(WarpSpecialized):
             for name in ("Kdecay32", "Qdecay32"):
                 buf[name] = plan.buffer(name, f32, align=1024)
         self.buf = buf
-        self.raw_bytes = B_T * d_k * (2 * (io_t.width // 8) + self.gate_dtype.width // 8)
+        qk_bytes = 2 * (io_t.width // 8) if projection.tma else 0
+        self.raw_bytes = B_T * d_k * (qk_bytes + self.gate_dtype.width // 8)
         # Warp 0 of the consumer role drives the producer side raw (see ``load_item``). The TMA
         # check cannot attribute those copies to a producer handle. With an external producer the
         # layer cannot derive the TMA ring's release fence, so it is declared: the consumers read
@@ -242,7 +260,7 @@ class KdaPrep(WarpSpecialized):
             RAW_STAGES,
             consumer=Warps,
             external="producer",
-            override={"full_counts": 1},
+            override={"full_counts": projection.full_counts},
             release_fence="smem_async",
             buffer={k: buf[k] for k in ("Q", "K", "Gate")},
         )
@@ -258,7 +276,7 @@ class KdaPrep(WarpSpecialized):
     def get_name(self) -> str:
         name = f"wd_kda_prep_{self.io}_g{self.gate}_k{self.d_k}_sm{self.num_sm}"
         name += precision_suffix(self.io, self.precision)
-        return name if self.fastmath else f"{name}_nofm"
+        return (name if self.fastmath else f"{name}_nofm") + self.input_prep.suffix() + self.projection.suffix
 
     # ---- work decode -------------------------------------------------------------------
 
@@ -289,7 +307,7 @@ class KdaPrep(WarpSpecialized):
 
     @cute.jit
     def load_item(self, params: KdaPrepParams, raw, epoch, item):
-        """TMA item ``item``'s Q / K / gate boxes into ``raw`` stage ``epoch % 2`` as the ring's
+        """Load item ``item``'s Q / K / gate boxes into ``raw`` stage ``epoch % 2`` as the ring's
         producer: wait for the four warps' releases of epoch ``epoch - 2`` (already ordered by
         ``item_sync``, so the wait passes at once), arm the stage's bytes, issue the copies."""
         _r, head, chunk_start, start, seqlen = self.item(params, item)
@@ -300,8 +318,13 @@ class KdaPrep(WarpSpecialized):
             cute.arch.mbarrier_arrive_and_expect_tx(full, self.raw_bytes)
         rows = (start + chunk_start, cutlass.min(seqlen - chunk_start, B_T))
         loads = (params.q_load, params.k_load, params.g_load)
-        descs = segment_descriptors(loads, start + seqlen, head)
+        descs = self.projection.descriptors(loads, start + seqlen, head)
         self._load_raw(params, stage, full, rows, head, descs)
+        if cutlass.const_expr(self.input_prep.beta_sigmoid):  # warm L2 for strided beta logits
+            lane = cute.arch.lane_idx()
+            if lane < B_T and chunk_start + lane < seqlen:
+                beta = params.beta
+                prefetch_l2((beta.iterator + beta.layout((start + chunk_start + lane, head))).toint())
 
     @cute.jit
     def _load_raw(self, params: KdaPrepParams, stage, full, rows, head, descs):
@@ -315,9 +338,10 @@ class KdaPrep(WarpSpecialized):
             off = qk_stage + kb * (B_T * 128)
             head_q, head_k = head // params.q_ratio, head // params.k_ratio
             q_box = smem_box(io, params.s_q + off, params.box_io)
-            ragged_load(params.q_load, q_box, rows, (kb, head_q), full, q_desc)
+            self.projection.load(params.q_load, q_box, rows, (kb, head_q), full, q_desc)
             k_box = smem_box(io, params.s_k + off, params.box_io)
-            ragged_load(params.k_load, k_box, rows, (kb, head_k), full, k_desc)
+            self.projection.load(params.k_load, k_box, rows, (kb, head_k), full, k_desc)
+        self.projection.arrive(full)
         g_cols = 128 // g_b
         g_stage = stage * (self.d_k * B_T * g_b)
         g_boxes = boxes_at(self.gate_dtype, params.s_g + g_stage, params.box_g, self.d_k // g_cols)
@@ -432,9 +456,11 @@ class KdaPrep(WarpSpecialized):
         tile_row = start // B_T + params.rows[r, 1] + chunk_start // B_T
 
         # ---- the chunk's beta row: gathered by warp 0, stored after the operands ----------
-        beta_value = Float32(0.0)
+        sigmoid = self.input_prep.beta_sigmoid
+        beta_value = beta_padding(sigmoid, params.beta.element_type)
         if warp == 0 and lane < B_T and chunk_start + lane < seqlen:
-            beta_value = params.beta[start + chunk_start + lane, head].to(Float32)
+            beta_value = beta_carry(params.beta[start + chunk_start + lane, head], sigmoid)
+        gate = gate_lane(params.bounded_gate, head, channel)
 
         rh = raw.wait()
         rh.access("Q", read=True, by="threads")
@@ -445,7 +471,7 @@ class KdaPrep(WarpSpecialized):
         s_gate = params.s_g + rh.index * g_stage_bytes
 
         # ---- gate prefix scan (log2 domain), exp2 ------------------------------------------
-        g, ragged = load_gate_prefix(s_gate, gate_offsets, chunk_start, seqlen, self.gate_dtype, self.fastmath)
+        g, ragged = load_gate_prefix(s_gate, gate_offsets, chunk_start, seqlen, self.gate_dtype, self.fastmath, gate)
         s_ex = s_gate if cutlass.const_expr(self.gate == "fp32") else params.s_ex
         store_gate_prefix(s_ex, g, lane, segment, seg_base, col, prefix_offsets, d_k)
         if warp == 1:  # the previous item's record stores have read the record tiles
@@ -479,6 +505,8 @@ class KdaPrep(WarpSpecialized):
             raw_q += [lo, hi]
             lo, hi = f16x2_to_f32(k_words[i], dtype=io)
             raw_k += [lo, hi]
+        if cutlass.const_expr(self.input_prep.qk_l2norm):
+            raw_q, raw_k = l2_normalize(raw_q), l2_normalize(raw_k)
         exp_g = []
         for half in cutlass.range_constexpr(dk_halves):
             exp_g += gate_fragment(s_ex, decay_row, half * 64 + lane_in_row * 8)
@@ -519,7 +547,7 @@ class KdaPrep(WarpSpecialized):
 
         # ---- the chunk's beta; the raw stage is consumed ----------------------------------
         if warp == 0 and lane < B_T:
-            sts_f32(params.s_beta + 4 * lane, beta_value)
+            sts_f32(params.s_beta + 4 * lane, beta_weight(beta_value, sigmoid, self.fastmath))
         rh.release()
         # Publishes K_inv, K_restore, the record operands and beta; every warp has released the
         # raw stage, so warp 0 may refill it.
@@ -672,6 +700,7 @@ class KdaPrep(WarpSpecialized):
         box_io,
         box_g,
         beta,
+        bounded_gate,
         a,
         diag,
         rows,
@@ -698,6 +727,7 @@ class KdaPrep(WarpSpecialized):
             box_io=box_io,
             box_g=box_g,
             beta=beta,
+            bounded_gate=bounded_gate,
             a=a,
             diag=diag,
             rows=rows,
@@ -739,9 +769,11 @@ class KdaPrep(WarpSpecialized):
         row_count: cute.Tensor,  # (1,) int32 valid rows
         tma_slots: cute.Tensor,  # (>= self.tma_slot_rows(heads), 16) int64
         stream: cuda.CUstream,
+        bounded_gate: BoundedGate | None = None,
     ):
-        """Launch (PDL) on up to ``num_sm * 4`` CTAs; callable from another ``@cute.jit`` host
+        """Launch (PDL) on up to ``num_sm * ctas_per_sm`` CTAs; callable from another ``@cute.jit`` host
         such as a launch bundle, after a kernel that wrote ``rows``/``row_count``."""
+        assert (bounded_gate is not None) == self.input_prep.bounded_gate, "the gate follows the op configuration"
         io, gdt = self.io_dtype, self.gate_dtype
         heads = Int32(gate.shape[1])
         box_io = swizzled_box(io, B_T, 64)
@@ -754,7 +786,7 @@ class KdaPrep(WarpSpecialized):
         s2g = cpasync.CopyBulkTensorTileS2GOp()
 
         # clipped at each sequence end, keyed by head
-        q_load, k_load = make_ragged_tmas(g2s, (q, k), box_io, tma_slots, heads)
+        q_load, k_load = self.projection.make_loads(g2s, (q, k), box_io, tma_slots, heads)
         (g_load,) = make_ragged_tmas(g2s, (gate,), box_g, tma_slots, heads, 2)
         tma_kd, mKdecay = cpasync.make_tiled_tma_atom(s2g, rec(k_decay), box_io, (B_T, 64))
         tma_qd, mQdecay = cpasync.make_tiled_tma_atom(s2g, rec(q_decay), box_io, (B_T, 64))
@@ -795,6 +827,7 @@ class KdaPrep(WarpSpecialized):
             box_io,
             box_g,
             beta,
+            bounded_gate,
             a,
             diag,
             rows,
