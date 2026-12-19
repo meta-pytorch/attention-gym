@@ -10,7 +10,7 @@ import itertools
 import pickle
 import sys
 import warnings
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from types import SimpleNamespace
@@ -549,6 +549,9 @@ class _KernelType(type):
         return kernel
 
 
+_Declaration = Channel | Turnstile | Barriers | NamedBarrier | NamedBarriers | WorkStream
+
+
 class WarpSpecialized(metaclass=_KernelType):
     """Base for warp-specialized kernels.
 
@@ -673,26 +676,43 @@ class WarpSpecialized(metaclass=_KernelType):
     def _collect(self):
         if self._ws_roles is not None:
             return
-        chans = {k: v for k, v in vars(self).items() if isinstance(v, Channel)}
-        turns = {k: v for k, v in vars(self).items() if isinstance(v, Turnstile)}
-        # Rebinding changes the counts a collected kernel will initialize. Claim before
-        # clearing any parties; failed collection publishes no plan, so allow a retry.
+        seen = {}
         token = object()
-        bindings = (*chans.items(), *turns.items())
-        try:
-            for name, obj in bindings:
+        claimed = []
+
+        def register(name: str, obj: _Declaration) -> None:
+            if id(obj) in seen:
+                raise ProtocolError(
+                    f"attributes {seen[id(obj)]!r} and {name!r} use the same declaration; "
+                    "give each channel, turnstile, barrier set, named barrier, and stream its "
+                    "own object"
+                )
+            seen[id(obj)] = name
+            if isinstance(obj, (Channel, Turnstile)):
+                # Rebinding changes a collected kernel's barrier counts. Even distinct
+                # declarations can share lists through a shallow copy, so replace them.
                 if vars(obj).setdefault("_binding_owner", token) is not token:
                     raise ProtocolError(
-                        f"{name}: this {type(obj).__name__} belongs to another kernel; create it in __init__"
+                        f"{name}: this {type(obj).__name__} belongs to another kernel; create a fresh declaration"
                     )
-            self._collect_roles(chans, turns)
-        finally:
-            if self._ws_roles is None:
-                for _, obj in bindings:
-                    if vars(obj).get("_binding_owner") is token:
-                        del obj._binding_owner
+                claimed.append(obj)
+                if isinstance(obj, Channel):
+                    obj.producers = []
+                    obj.consumers = []
+                else:
+                    obj.parties = []
+            obj.name = name
 
-    def _collect_roles(self, chans: dict[str, Channel], turns: dict[str, Turnstile]) -> None:
+        try:
+            self._collect_roles(register)
+        finally:
+            if self._ws_roles is None:  # Failed collection publishes no plan; allow a retry.
+                for obj in claimed:
+                    del obj._binding_owner
+
+    def _collect_roles(self, register: Callable[[str, _Declaration], None]) -> None:
+        chans = {k: v for k, v in vars(self).items() if isinstance(v, Channel)}
+        turns = {k: v for k, v in vars(self).items() if isinstance(v, Turnstile)}
         raw_bars = {k: v for k, v in vars(self).items() if isinstance(v, Barriers)}
         named_bars = {k: v for k, v in vars(self).items() if isinstance(v, NamedBarrier)}
         groups = {k: v for k, v in vars(self).items() if isinstance(v, NamedBarriers)}
@@ -701,26 +721,12 @@ class WarpSpecialized(metaclass=_KernelType):
             raise ProtocolError(
                 f"one WorkStream per kernel (every role starts at this CTA's first item), got {list(streams)}"
             )
-        seen = {}
-        declarations = (
-            *chans.items(),
-            *turns.items(),
-            *raw_bars.items(),
-            *named_bars.items(),
-            *groups.items(),
-        )
-        for name, obj in (*declarations, *streams.items()):
-            if id(obj) in seen:
-                raise ProtocolError(
-                    f"attributes {seen[id(obj)]!r} and {name!r} use the same declaration; "
-                    "give each channel, turnstile, barrier set, named barrier, and stream its "
-                    "own object"
-                )
-            seen[id(obj)] = name
+        for declarations in (chans, turns, raw_bars, named_bars, groups, streams):
+            for name, obj in declarations.items():
+                register(name, obj)
         cluster = self.cluster
         scheduler_plan = SmemPlan()
         for name, st in streams.items():
-            st.name = name
             if st.owner is not None and st.owner is not self:
                 # The stream sizes its work unit from its owner's cluster and looks its problem
                 # up there, so a second kernel would read this one's.
@@ -733,20 +739,8 @@ class WarpSpecialized(metaclass=_KernelType):
             st._peer_placement = None
         for name, group in groups.items():  # consecutive IDs: declared as consecutive barriers
             for i, nb in enumerate(group.barriers):
-                named_bars[f"{name}[{i}]"] = nb
-        for name, obj in (
-            *chans.items(),
-            *turns.items(),
-            *raw_bars.items(),
-            *named_bars.items(),
-            *groups.items(),
-        ):
-            obj.name = name
-        for ch in chans.values():
-            ch.producers.clear()
-            ch.consumers.clear()
-        for ts in turns.values():
-            ts.parties.clear()
+                nb.name = f"{name}[{i}]"
+                named_bars[nb.name] = nb
         roles = []
         ctx_types = {}  # annotated context type -> first "role.param" using it
         declared = {
@@ -811,7 +805,7 @@ class WarpSpecialized(metaclass=_KernelType):
         self._ws_ctx_type, self._ws_ctx_site = _context_type(ctx_types)
         fetch_keys = {}
         for name, st in streams.items():
-            keys = self._bind_stream(name, st, roles, chans, cluster, scheduler_plan)
+            keys = self._bind_stream(name, st, roles, chans, cluster, scheduler_plan, register)
             if keys is not None:
                 fetch_keys[name] = keys
         # Keep small scheduler allocations ahead of the kernel's aligned tiles, in the
@@ -857,7 +851,14 @@ class WarpSpecialized(metaclass=_KernelType):
         self._ws_raw_barrier_access = ""
 
     def _bind_stream(
-        self, name: str, st: WorkStream, roles: list, chans: dict, cluster, scheduler_plan: SmemPlan
+        self,
+        name: str,
+        st: WorkStream,
+        roles: list,
+        chans: dict,
+        cluster: Cluster,
+        scheduler_plan: SmemPlan,
+        register: Callable[[str, _Declaration], None],
     ) -> tuple[str, ...] | None:
         """Validate the stream's users and, for broadcast schedules, allocate and wire its
         internal channels, scheduler role, and optional peer-CTA relay role."""
@@ -897,7 +898,7 @@ class WarpSpecialized(metaclass=_KernelType):
             if k in vars(self):
                 raise ProtocolError(f"WorkStream {name}: attribute {k!r} is reserved for its scheduler")
         for k, ch in generated.items():
-            ch.name = k
+            register(k, ch)
             chans[k] = ch
         owned = {w for r in roles for w in r.warps}
         warp = st.scheduler_warp

@@ -1,3 +1,4 @@
+import copy
 import itertools
 import math
 import re
@@ -23,6 +24,7 @@ from attn_gym.warpdrive import (
     OneShot,
     ProtocolError,
     Raster,
+    Ring,
     SingleCta,
     SmemPlan,
     StaticPersistent,
@@ -912,15 +914,57 @@ def test_scheduler_buffers_survive_cache_restore(requires_blackwell, tmp_path, m
     assert warm.describe() == text
 
 
-def test_scheduler_buffer_cannot_shadow_kernel_storage():
+def _schedule_with_channels(**channels):
+    class Schedule(AtomicPersistent):
+        def fetch_channels(self, plan, name):
+            return channels
+
+    return Schedule()
+
+
+def _ticket_counts(op):
+    plan, _ = op._barrier_plan()
+    return next(counts[0] for name, _, counts in plan if name == "work_ticket")
+
+
+def test_scheduler_buffer_conflict_releases_fetch_channel_for_retry():
+    schedule = _schedule_with_channels(ticket=Ring(1))
+
     class Conflict(CountToy):
         def __init__(self):
-            super().__init__(AtomicPersistent())
+            super().__init__(schedule)
             self.smem_plan = SmemPlan()
             self.smem_plan.buffer("work_ring", Int32)
 
     with pytest.raises(ProtocolError, match="work_ring.*reserved for the scheduler"):
         Conflict().describe()
+    op = CountToy(schedule)
+    op.describe()
+    assert _ticket_counts(op) == [32, 32]
+
+
+def test_scheduler_cannot_rebind_a_collected_channel():
+    schedule = _schedule_with_channels(ticket=Ring(1))
+    first = CountToy(schedule)
+    first.describe()
+    with pytest.raises(ProtocolError, match="work_ticket.*belongs to another kernel"):
+        CountToy(schedule).describe()
+    assert _ticket_counts(first) == [32, 32]
+
+
+def test_copied_scheduler_channels_bind_only_their_own_warp():
+    template = Ring(1)
+
+    for _ in range(2):
+        op = CountToy(_schedule_with_channels(ticket=copy.copy(template)))
+        op.describe()
+        assert _ticket_counts(op) == [32, 32]
+
+
+def test_scheduler_cannot_bind_one_channel_twice():
+    ticket = Ring(1)
+    with pytest.raises(ProtocolError, match="work_ticket.*work_other.*same declaration"):
+        CountToy(_schedule_with_channels(ticket=ticket, other=ticket)).describe()
 
 
 def test_schedule_cannot_replace_work_ring():
