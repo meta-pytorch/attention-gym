@@ -65,7 +65,7 @@ torch.library.define(
     "Tensor(a!) state_cache, Tensor state_indices, Tensor? has_initial_state, "
     "Tensor cu_seqlens, Tensor chunk_offsets, SymInt capacity, float scale, bool autotune, "
     "Tensor(b!)? checkpoint_states=None, Tensor? checkpoint_positions=None, "
-    "Tensor? checkpoint_slots=None) "
+    "Tensor? checkpoint_slots=None, bool commit_boundary=False) "
     "-> Tensor",
 )
 _RECURRENT_ARGS = (
@@ -248,6 +248,7 @@ def _chunk_fwd_packed_paged_fake(
     checkpoint_states: torch.Tensor | None = None,
     checkpoint_positions: torch.Tensor | None = None,
     checkpoint_slots: torch.Tensor | None = None,
+    commit_boundary: bool = False,
 ) -> torch.Tensor:
     return torch.empty(v.shape, dtype=q.dtype, device=v.device)
 
@@ -602,6 +603,7 @@ def _paged_chunk_state_forward(
     autotune: bool,
     state_checkpoints: StateCheckpoints | None = None,
     out: torch.Tensor | None = None,
+    commit_boundary: bool = False,
 ) -> torch.Tensor:
     """Run the state-only paged chunk GDN path into a fresh output; the caller copies it into
     ``out`` (``PagedChunkForward``)."""
@@ -628,6 +630,7 @@ def _paged_chunk_state_forward(
         scale,
         autotune,
         *state_checkpoint_op_args(state_checkpoints),
+        commit_boundary,
     )
     return output.reshape(output_shape)
 

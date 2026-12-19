@@ -255,6 +255,7 @@ def validate_paged_state(
     checkpoints: StateCheckpoints | None = None,
     *,
     read_only_inputs: tuple[torch.Tensor, ...] = (),
+    commit_boundary: bool = False,
 ) -> PagedState:
     """Package the shared mutable ``[slots, H, V, K]`` state contract after validating the pool,
     routes and mask (callers validate ``checkpoints`` themselves). Opaque implementations pass
@@ -274,6 +275,7 @@ def validate_paged_state(
         device=q.device,
         read_only_inputs=read_only_inputs,
         checkpoints=checkpoints,
+        commit_boundary=commit_boundary,
     )
 
 

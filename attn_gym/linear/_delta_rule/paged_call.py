@@ -118,6 +118,8 @@ def validate_paged_operator_call(
     checkpoint_states: torch.Tensor | None,
     checkpoint_positions: torch.Tensor | None,
     checkpoint_slots: torch.Tensor | None,
+    *,
+    commit_boundary: bool = False,
 ) -> tuple[PagedState, torch.Tensor]:
     """Validate a raw paged forward operator's real operands before any is normalized into a copy:
     direct callers bypass ``validate_paged_chunk_call``. Returns the paged state and ``out``'s
@@ -135,6 +137,7 @@ def validate_paged_operator_call(
         has_initial_state,
         checkpoints,
         read_only_inputs=(q, k, value, gate, beta, cu_seqlens),
+        commit_boundary=commit_boundary,
     )
     return paged_state, rows
 

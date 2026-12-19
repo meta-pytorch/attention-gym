@@ -321,6 +321,7 @@ def _paged_chunk_state_forward(
     batch_invariant: bool,
     state_checkpoints: StateCheckpoints | None = None,
     out: torch.Tensor | None = None,
+    commit_boundary: bool = False,
 ) -> torch.Tensor:
     """Advance selected state-cache slots with the paged warpdrive KDA forward, storing into
     ``out`` when the kernels run in its dtype, else into a fresh compact output in the kernels'
@@ -345,6 +346,7 @@ def _paged_chunk_state_forward(
         intra_chunk_dtypes,
         batch_invariant,
         *state_checkpoint_op_args(state_checkpoints),
+        commit_boundary,
     )
     return output
 

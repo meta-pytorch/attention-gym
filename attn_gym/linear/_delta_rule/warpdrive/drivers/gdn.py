@@ -109,6 +109,7 @@ def gdn_forward(
     state_indices: torch.Tensor | None = None,
     has_initial_state: torch.Tensor | None = None,
     state_checkpoints: StateCheckpoints | None = None,
+    commit_boundary: bool = False,
     batch_invariant: bool = False,
     entry_states: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
@@ -144,6 +145,8 @@ def gdn_forward(
         raise ValueError("has_initial_state requires state_indices")
     elif state_checkpoints is not None:
         raise ValueError("state_checkpoints requires paged state_indices")
+    elif commit_boundary:
+        raise ValueError("commit_boundary requires paged state_indices")
     tokens, _, dim_k = q.shape
     dim_v = v.shape[-1]
     heads_out = gate.shape[1]
@@ -156,6 +159,9 @@ def gdn_forward(
     if split:
         # The approximate forgetting-horizon split replaces the exact schemes.
         plan = replace(plan, chain=None, tiles_per_head=1)
+    if commit_boundary and plan.chain:
+        # Only the uncut prefill commits inside a sequence (see NOTE [Boundary commit]).
+        plan = ForwardPlan.uncut(num_seqs, heads_out, dim_v, plan.num_sm)
     if entry_states is not None and (paged or split or batch_invariant):
         raise ValueError("only an unsplit, unpaged, unpinned forward saves its chain states")
     o = torch.empty(tokens, heads_out, dim_v, dtype=q.dtype, device=device) if out is None else out
@@ -271,6 +277,7 @@ def gdn_forward(
         num_sm=plan.num_sm,
         b_t=B_T,
         paged_state=paged,
+        commit_boundary=commit_boundary,
     )
     run_warmup_forward(
         compiled,
