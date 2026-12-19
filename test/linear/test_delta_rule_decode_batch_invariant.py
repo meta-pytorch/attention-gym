@@ -16,7 +16,7 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="fused dec
     [
         (torch.float32, 4, 97, 5),  # Padded K/V, generic two-warp to one-warp crossover.
         (torch.bfloat16, 32, 128, 5),  # B200/GB200 BF16 GDN: BV16 with two warps.
-        (torch.bfloat16, 32, 128, 33),  # Blackwell changes BV, warp count, value tiles and register cap or late query.
+        (torch.bfloat16, 32, 128, 33),  # Blackwell can change BV, warp count, value tiles, or register cap.
     ],
 )
 def test_decode_batch_invariant(gate_transform: str | None, dtype: torch.dtype, heads: int, dim: int, batch: int):
