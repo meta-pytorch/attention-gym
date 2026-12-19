@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import functools
 import importlib
 from collections.abc import Callable
 
@@ -66,12 +67,18 @@ torch.library.define(
 )
 
 
-def _backend(q: torch.Tensor):
-    """Import and preflight the optional backend before launching asynchronous work."""
+@functools.cache
+def _forward_backend():
+    """Lazily import the optional forward launcher."""
     try:
-        backend = importlib.import_module("attn_gym.linear._delta_rule.warpdrive.launchers.forward")
+        return importlib.import_module("attn_gym.linear._delta_rule.warpdrive.launchers.forward")
     except ImportError as error:
         raise ImportError("the warpdrive KDA backend requires CUDA and attn-gym[linear]") from error
+
+
+def _backend(q: torch.Tensor):
+    """Import and preflight the optional backend before launching asynchronous work."""
+    backend = _forward_backend()
     backend.validate_available(q)
     return backend
 
