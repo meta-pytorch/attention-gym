@@ -286,7 +286,7 @@ class ForwardPlan:
 
     @classmethod
     def uncut(cls, num_seqs: int, heads_out: int, dim_v: int, num_sm: int):
-        """The unchained plan, for shapes the chain does not serve (paged prefill) or loses on.
+        """The unchained plan, for shapes the chain does not serve or loses on.
 
         Upstream splits d_v only at a slot budget of exactly two; any unchained plan whose two
         CTAs per tile fit in one wave gains (GDN 1x2048: 67 -> 58 us, 1x8192: 220 -> 193 us).

@@ -14,13 +14,8 @@ from dataclasses import replace
 import torch
 
 from attn_gym._backends.cute.utils import align_tensor_base
-from attn_gym.linear._delta_rule.paged_state import (
-    validate_has_initial_state,
-    validate_state_indices,
-    validate_state_pool,
-)
 from attn_gym.linear._delta_rule.triton.group_sum import group_sum
-from attn_gym.linear._delta_rule.triton.paged_state import gather_paged_states, scatter_paged_states
+from attn_gym.linear._delta_rule.triton.paged_state import gather_chain_seeds, scatter_paged_states
 from attn_gym.linear.types import StateCheckpoints
 
 from ..bundles.kda_chain_backward import build_chain_backward, run_chain_backward
@@ -162,17 +157,11 @@ def kda_forward(
     o = torch.empty_like(v)
     final_state = None
     if paged and plan.chain:
-        # NOTE [Paged piece chain]: the chain reads dense FP32 seeds (zero for fresh or null
-        # routes). Its walk consumes them before the prefill writes final states on the same stream.
-        if cu_seqlens.dtype != torch.int32:
-            raise ValueError("paged KDA piece chains require int32 cu_seqlens")
+        # NOTE [Paged piece chain]: the seeds double as the final-state buffer.
         pool = initial_state
-        validate_state_pool(pool, heads=heads_out, value_dim=dim_v, key_dim=dim_k, device=device)
-        validate_state_indices(state_indices, num_seqs, device)
-        validate_has_initial_state(has_initial_state, num_seqs, device, dtype=torch.uint8)
-        initial_state = torch.empty((num_seqs, heads_out, dim_v, dim_k), dtype=torch.float32, device=device)
-        gather_paged_states(pool, state_indices, has_initial_state, initial_state)
-        final_state = initial_state
+        initial_state = final_state = gather_chain_seeds(
+            pool, state_indices, has_initial_state, cu_seqlens, heads=heads_out, dim_v=dim_v, dim_k=dim_k
+        )
     elif output_final_state:
         shape = (num_seqs, heads_out, dim_v, dim_k)
         if initial_state is None:
