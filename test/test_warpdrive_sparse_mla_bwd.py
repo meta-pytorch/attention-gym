@@ -5,11 +5,13 @@ from __future__ import annotations
 import pytest
 import torch
 
-from attn_gym._backends.arch import cuda_runs_sm100_kernels
+from attn_gym.testing.bitwise import assert_bitwise
+from attn_gym.testing.kda import assert_low_precision_accuracy, assert_relative_rms_within
 
 pytest.importorskip("cutlass.cute")
 
 from attn_gym.sparse.gather_attn.impl.warpdrive_mla_bwd import (
+    _balance_det_workers,
     compile_dk_bwd,
     compile_dq_dqv_bwd,
     compile_main_bwd,
@@ -22,10 +24,7 @@ from attn_gym.sparse.gather_attn.impl.warpdrive_mla_bwd.preprocess import (
 )
 from attn_gym.sparse.gather_attn.impl.warpdrive_mla_fwd import sparse_mla_fwd
 
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or not cuda_runs_sm100_kernels(),
-    reason="SM100-family GPU required for warpdrive sparse MLA backward",
-)
+requires_blackwell = pytest.mark.usefixtures("requires_blackwell")
 
 BF16 = torch.bfloat16
 DV = 512
@@ -45,15 +44,15 @@ def _make_operands(q_lead: tuple[int, ...], k_lead: tuple[int, ...], H: int, D: 
     return q, qv, k, v, dout, s, (D + DV) ** -0.5
 
 
-def _ref_mla_bwd_batched(q, qv, k, v, idx, dout, scale, *, causal: bool = False, sink=None):
-    """Exact FP32 autograd reference for batched sparse MLA forward + backward."""
+def _ref_mla_bwd_batched(q, qv, k, v, idx, dout, scale, *, causal: bool = False, sink=None, dtype=torch.float32):
+    """Autograd reference for batched sparse MLA forward + backward."""
     B, Sq, H, _ = qv.shape
     Sk, K = v.shape[1], idx.shape[-1]
-    qv_f = qv.float().detach().requires_grad_(True)
-    v_f = v.float().detach().requires_grad_(True)
-    q_f = q.float().detach().requires_grad_(True) if q is not None else None
-    k_f = k.float().detach().requires_grad_(True) if k is not None else None
-    sink_f = sink.float().detach().requires_grad_(True) if sink is not None else None
+    qv_f = qv.detach().to(dtype).requires_grad_()
+    v_f = v.detach().to(dtype).requires_grad_()
+    q_f = q.detach().to(dtype).requires_grad_() if q is not None else None
+    k_f = k.detach().to(dtype).requires_grad_() if k is not None else None
+    sink_f = sink.detach().to(dtype).requires_grad_() if sink is not None else None
 
     if Sk == 0:
         lse = (
@@ -104,7 +103,7 @@ def _ref_mla_bwd_batched(q, qv, k, v, idx, dout, scale, *, causal: bool = False,
     lse_safe = torch.where(torch.isneginf(lse), torch.zeros_like(lse), lse)
     P = torch.exp(S_scaled - lse_safe.unsqueeze(-1)).masked_fill(~valid.unsqueeze(2), 0.0)
     out_f = torch.einsum("bshk,bskd->bshd", P, v_g)
-    (out_f * dout.float()).sum().backward()
+    (out_f * dout.to(dtype)).sum().backward()
 
     out_bf16 = out_f.to(qv.dtype).detach()
     o_lo = (out_f - out_bf16.float()).to(qv.dtype).detach()
@@ -204,6 +203,7 @@ def _assert_grads_close(dq, dk, dv, dqv, dsink, rq, rk, rv, rqv, rsink):
         (1, 48, 384, 64, 0, 256, False, True, False, True, False),
     ],
 )
+@requires_blackwell
 def test_batched_correctness(B, Sq, Sk, H, D, K, recompute_p, causal, det, use_sink, use_olo):
     torch.manual_seed(100 + H + K + int(det) * 7 + int(causal) * 3)
     q, qv, k, v, dout, sink, scale = _make_operands((B, Sq), (B, Sk), H, D, sink=use_sink)
@@ -253,6 +253,7 @@ def test_batched_correctness(B, Sq, Sk, H, D, K, recompute_p, causal, det, use_s
         (64, False, False, True, None),
     ],
 )
+@requires_blackwell
 def test_varlen_correctness(H, recompute_p, causal, det, token_chunk):
     torch.manual_seed(2026 + H + int(det) * 11 + int(causal) * 5)
     q_lens, k_lens, K = [17, 0, 35, 29], [192, 64, 256, 300], 256
@@ -297,6 +298,7 @@ def test_varlen_correctness(H, recompute_p, causal, det, token_chunk):
 
 @pytest.mark.parametrize("det", [False, True])
 @pytest.mark.parametrize("recompute_p", [True, False])
+@requires_blackwell
 def test_batched_token_chunk_with_causal_k_clamp(det, recompute_p):
     """Chunked batched backward (including early causal chunks where k_end <= 0) matches unchunked."""
     torch.manual_seed(77 + int(det) * 13 + int(recompute_p))
@@ -327,6 +329,7 @@ def test_batched_token_chunk_with_causal_k_clamp(det, recompute_p):
 
 
 @pytest.mark.parametrize("det", [False, True])
+@requires_blackwell
 def test_all_masked_and_extreme_duplicates_and_prealloc(det):
     """Verify all-masked rows, OOB rows, 100% duplicate keys, and preallocated accumulation buffers."""
     torch.manual_seed(999 + int(det))
@@ -370,6 +373,7 @@ def test_all_masked_and_extreme_duplicates_and_prealloc(det):
         (128, True, True, True),
     ],
 )
+@requires_blackwell
 def test_checked_builds(H, recompute_p, det, varlen):
     """Run warpdrive checked=True builds on multi-tile, duplicate-key, and masked inputs."""
     torch.manual_seed(314 + H + int(det) * 3 + int(varlen) * 5)
@@ -423,6 +427,7 @@ def test_checked_builds(H, recompute_p, det, varlen):
     ("H", "recompute_p", "varlen", "token_chunk"),
     [(128, True, False, None), (64, True, False, None), (128, False, False, None), (128, True, True, 47)],
 )
+@requires_blackwell
 def test_bitwise_determinism_10x(H, recompute_p, varlen, token_chunk):
     """Verify 10 consecutive deterministic runs produce bit-identical gradients."""
     torch.manual_seed(1337 + H + int(varlen))
@@ -475,6 +480,50 @@ def test_bitwise_determinism_10x(H, recompute_p, varlen, token_chunk):
                 assert torch.equal(a, b), f"Run {run} differed bitwise on {name}"
 
 
+@requires_blackwell
+@pytest.mark.parametrize("H", [64, 128], ids=["fused-dk", "unfused-dk"])
+def test_balanced_det_workers_gradients(H):
+    torch.manual_seed(42)
+    Sq, Sk, K = 128, 4096, 256
+    q, qv, k, v, dout, sink, scale = _make_operands((1, Sq), (1, Sk), H, sink=True)
+    idx = torch.randint(Sk, (1, Sq, K), device="cuda", dtype=torch.int32)
+    out, lse, _, _, o_lo = sparse_mla_fwd(
+        qv, v, idx, q_rope=q, k_rope=k, softmax_scale=scale, attention_sink=sink, save_o_lo=True
+    )
+
+    def backward():
+        return sparse_mla_bwd(
+            dout,
+            out,
+            qv,
+            v,
+            lse,
+            idx,
+            q=q,
+            k=k,
+            o_lo=o_lo,
+            softmax_scale=scale,
+            attention_sink=sink,
+            deterministic=True,
+        )
+
+    grads = backward()
+    assert_bitwise(backward(), grads, "eager repeat")
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = backward()
+    for _ in range(2):
+        graph.replay()
+        assert_bitwise(captured, grads, "graph replay")
+
+    eager = _ref_mla_bwd_batched(q, qv, k, v, idx, dout, scale, sink=sink, dtype=BF16)[5:]
+    exact = _ref_mla_bwd_batched(q, qv, k, v, idx, dout, scale, sink=sink, dtype=torch.float64)[5:]
+    for name, got, high, low in zip(("dq", "dk", "dv", "dqv", "dsink"), grads, exact, eager, strict=True):
+        assert_low_precision_accuracy(got, high, low, name, source_dtype=BF16)
+        assert_relative_rms_within(got, high, name, max_eps=2.0, source_dtype=BF16)
+
+
+@requires_blackwell
 def test_float16_and_dtype_mismatch_rejected():
     """Sparse MLA backward is BF16-only; float16 and mismatched dtypes must raise ValueError."""
     q, qv, k, v, dout, _, _ = _make_operands((1, 8), (1, 128), 64)
@@ -489,6 +538,7 @@ def test_float16_and_dtype_mismatch_rejected():
 
 @pytest.mark.parametrize("det", [False, True])
 @pytest.mark.parametrize("varlen", [False, True])
+@requires_blackwell
 def test_empty_queries(det, varlen):
     """Empty query inputs return cleanly and preserve preallocated dK/dV buffers untouched."""
     q_lead, k_lead = ((0,), (64,)) if varlen else ((1, 0), (1, 64))
@@ -537,6 +587,7 @@ def test_empty_queries(det, varlen):
 
 
 @pytest.mark.parametrize("det", [False, True])
+@requires_blackwell
 def test_varlen_zero_len_k_doc(det):
     """Varlen document with len_k == 0 and len_q > 0 must mask all keys cleanly."""
     torch.manual_seed(404 + int(det))
@@ -569,6 +620,7 @@ def test_varlen_zero_len_k_doc(det):
     _assert_grads_close(*grads, *refs)
 
 
+@requires_blackwell
 def test_dynamic_shape_compile_reuse():
     """Verify dynamic shapes reuse compiles across non-det, det, varlen, preprocess, dsink, and load-P hdim."""
     caches = (compile_main_bwd, compile_dq_dqv_bwd, compile_dk_bwd, compile_preprocess, compile_dsink_reduce)
@@ -625,6 +677,7 @@ def test_dynamic_shape_compile_reuse():
 
 
 @pytest.mark.parametrize("recompute_p", [True, False])
+@requires_blackwell
 def test_large_logit_recompute_and_load_p(recompute_p):
     """Natural-logit centering before LOG2_E prevents exp2 overflow/underflow at q=kv=16000."""
     B, Sq, Sk, H, D, K, scale = 1, 2, 16, 64, 64, 128, 1.75
@@ -664,6 +717,7 @@ def test_large_logit_recompute_and_load_p(recompute_p):
     )
 
 
+@requires_blackwell
 def test_packed_capacity_tail_nan_does_not_contaminate_dsink():
     """Inactive packed capacity rows (>= live_cu_seqlens_q[-1]) must not poison dSink."""
     qv = torch.zeros((2, 1, DV), device="cuda", dtype=BF16)
@@ -708,6 +762,7 @@ def test_packed_capacity_tail_nan_does_not_contaminate_dsink():
     torch.testing.assert_close(dsink_nan, dsink_clean, atol=0, rtol=0)
 
 
+@requires_blackwell
 def test_score_accumulation_order_matches_forward_under_cancellation():
     """Recompute-P must accumulate RoPE before latent halves so cancelling terms match forward LSE."""
     q = torch.zeros(1, 1, 64, DV, dtype=BF16, device="cuda")
@@ -758,6 +813,7 @@ def test_score_accumulation_order_matches_forward_under_cancellation():
 
 
 @pytest.mark.parametrize("det", [False, True])
+@requires_blackwell
 def test_direct_varlen_packed_tail_past_cu_seqlens_checked(det):
     """Direct launcher with unextended cu_seqlens and extra packed tail rows must not read OOB."""
     torch.manual_seed(77 + int(det))
@@ -803,6 +859,7 @@ def test_direct_varlen_packed_tail_past_cu_seqlens_checked(det):
 
 @pytest.mark.parametrize("saved_p", [False, True], ids=["recompute-p", "saved-p"])
 @pytest.mark.parametrize("token_chunk", [None, 1], ids=["unchunked", "chunk1"])
+@requires_blackwell
 def test_causal_dq_ignores_nan_future_keys(saved_p, token_chunk):
     """dQ/dQv/dK must enforce the same causal upper bound as forward (including chunked causal)."""
     q = torch.ones((1, 2, 1, 64), device="cuda", dtype=BF16)
@@ -838,6 +895,7 @@ def test_causal_dq_ignores_nan_future_keys(saved_p, token_chunk):
     assert torch.count_nonzero(dk[:, 1]) == 0 and torch.count_nonzero(dv[:, 1]) == 0
 
 
+@requires_blackwell
 def test_saved_p_rejects_mismatched_tape_shapes():
     q = torch.zeros((1, 2, 1, DV), device="cuda", dtype=BF16)
     v = torch.zeros((1, 4, 1, DV), device="cuda", dtype=BF16)
@@ -862,6 +920,7 @@ def test_saved_p_rejects_mismatched_tape_shapes():
         )
 
 
+@requires_blackwell
 def test_mla_bwd_64bit_addressing_ptx(tmp_path):
     """Preprocess, dQ/dQv gather, and dK scatter must use 64-bit coordinate math (no 32-bit stride overflow)."""
     import re
@@ -916,6 +975,25 @@ def test_mla_bwd_64bit_addressing_ptx(tmp_path):
             assert not bad_shift_widen.search(ptx), f"{name} emitted 32-bit shifted-stride widening"
 
 
+@pytest.mark.parametrize("num_sms", [148, 152, 160], ids=["sm100", "sm103", "sm107"])
+@pytest.mark.parametrize("knee,ctas,expected", [(128, 2, 29), (200, 2, 37), (256, 1, 86)], ids=["fused", "dv", "dk"])
+def test_balance_det_workers(num_sms, knee, ctas, expected):
+    cap = num_sms // ctas
+    # For a fixed number of queries, a larger key set makes each private slice more expensive.
+    for items in (0, 1, 128, 512, 4097):
+        workers = {
+            keys: _balance_det_workers(items, keys, 512, cap, knee=knee, ctas=ctas)
+            for keys in (0, 512, 4096, 32768, 131072, 1 << 60)
+        }
+        assert list(workers.values()) == sorted(workers.values(), reverse=True)
+        assert all(1 <= w <= min(cap, max(1, items)) for w in workers.values())
+        if items == 128:
+            assert workers[131072] < workers[32768] < cap
+    assert _balance_det_workers(512, 32768, 2048, 1, knee=knee, ctas=ctas) == 1
+    # Measured 512-query sparse case: counts are clusters for Main and single CTAs for dK.
+    assert _balance_det_workers(512, 32768, 2048, cap, knee=knee, ctas=ctas) == expected
+
+
 def test_choose_det_num_workers_bounds():
     from attn_gym.sparse._warpdrive_det_reduce import choose_det_num_workers
 
@@ -931,6 +1009,7 @@ def test_choose_det_num_workers_bounds():
     "num_workers,num_elems,accumulate,checked",
     [(1, 16, False, True), (7, 512, True, True), (5, 13, False, True), (9, 515, True, True), (16, 1024, False, False)],
 )
+@requires_blackwell
 def test_reduce_deterministic_accum_bitwise_oracle(out_dtype, num_workers, num_elems, accumulate, checked):
     from attn_gym.sparse._warpdrive_det_reduce import reduce_deterministic_accum
 
@@ -945,6 +1024,7 @@ def test_reduce_deterministic_accum_bitwise_oracle(out_dtype, num_workers, num_e
     assert torch.equal(out, ref.to(out_dtype))
 
 
+@requires_blackwell
 def test_reduce_deterministic_accum_cache_and_validation():
     from attn_gym.sparse._warpdrive_det_reduce import compile_deterministic_reduce, reduce_deterministic_accum
 
@@ -967,6 +1047,7 @@ def test_reduce_deterministic_accum_cache_and_validation():
         )
 
 
+@requires_blackwell
 def test_reduce_deterministic_accum_ptx_vectorized_and_64bit(tmp_path):
     """Lock in 128-bit TensorSSA vector loads/stores and full 64-bit length ABI."""
     import cutlass
@@ -987,6 +1068,7 @@ def test_reduce_deterministic_accum_ptx_vectorized_and_64bit(tmp_path):
     assert "oi64" in ptx and ".param .u64" in ptx
 
 
+@requires_blackwell
 def test_preallocated_output_overlap_rejected():
     """Preallocated gradient buffers overlapping live inputs or each other must fail loudly."""
     qv = torch.zeros((1, 2, 128, DV), device="cuda", dtype=BF16)
@@ -1022,6 +1104,7 @@ def test_preallocated_output_overlap_rejected():
         )
 
 
+@requires_blackwell
 def test_cuda_graph_capture_and_replay():
     """sparse_mla_bwd launch path is capture-safe and replays cleanly with mutated input buffers."""
     torch.manual_seed(0)
@@ -1049,6 +1132,7 @@ def test_cuda_graph_capture_and_replay():
 @pytest.mark.parametrize("heads", [1, 64, 128])
 @pytest.mark.parametrize("recompute_p", [True, False], ids=["recompute-p", "saved-p"])
 @pytest.mark.parametrize("det", [False, True], ids=["nondet", "det"])
+@requires_blackwell
 def test_extreme_tied_logits_bwd_stats_mozi_repro(heads, recompute_p, det):
     """Tied extreme logits where FP32 LSE absorbs ln(K) must still yield exact 1/K weights."""
     q = torch.full((1, 1, heads, DV), 16000.0, dtype=BF16, device="cuda")
@@ -1089,6 +1173,7 @@ def test_extreme_tied_logits_bwd_stats_mozi_repro(heads, recompute_p, det):
 
 @pytest.mark.parametrize("heads", [1, 64, 128])
 @pytest.mark.parametrize("recompute_p", [True, False], ids=["recompute-p", "saved-p"])
+@requires_blackwell
 def test_extreme_tied_logits_sagan_repro(heads, recompute_p):
     """Two identical KV rows at 4096^2 (FP32 ULP > ln(2)) must yield dKV[..., 1] == 0.5 * H."""
     q = torch.zeros((1, 1, heads, DV), dtype=BF16, device="cuda")
@@ -1133,6 +1218,7 @@ def test_extreme_tied_logits_sagan_repro(heads, recompute_p):
 
 @pytest.mark.parametrize("heads", [1, 64, 128])
 @pytest.mark.parametrize("recompute_p", [True, False], ids=["recompute-p", "saved-p"])
+@requires_blackwell
 def test_extreme_tied_sink_bwd_stats_matches_fp64(heads, recompute_p):
     """Tied extreme attention_sink == raw_max * scale must match FP64 dSink and dKV."""
     scale = 1.75
@@ -1188,6 +1274,7 @@ def test_extreme_tied_sink_bwd_stats_matches_fp64(heads, recompute_p):
 
 @pytest.mark.parametrize("heads", [1, 64, 128])
 @pytest.mark.parametrize("recompute_p", [True, False], ids=["recompute-p", "saved-p"])
+@requires_blackwell
 def test_extreme_tied_sink_fractional_scale_mul_rn(heads, recompute_p):
     """At 12288 * 8192 * 0.1f, contracting sink - raw_max*scale into FMA shifts sink by +0.25 (+28% dSink error)."""
     scale = 0.1

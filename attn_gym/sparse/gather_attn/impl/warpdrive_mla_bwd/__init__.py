@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import warnings
+from math import isqrt
 
 import torch
 
 from attn_gym._backends.arch import SM100_KERNELS_REQUIREMENT, get_device_properties, runs_sm100_kernels
 from attn_gym._backends.cute.utils import cute_dtype, initialized_cuda_device
+from attn_gym.sparse._warpdrive_common import cdiv
 from attn_gym.sparse._warpdrive_det_reduce import (
     choose_det_num_workers,
     reduce_deterministic_accum,
@@ -58,6 +60,19 @@ def _maybe_contiguous(t: torch.Tensor | None) -> torch.Tensor | None:
     if t.data_ptr() % 16 != 0:
         return t.clone(memory_format=torch.contiguous_format)
     return t if t.is_contiguous() else t.contiguous()
+
+
+def _balance_det_workers(items: int, keys: int, top_k: int, cap: int, *, knee: int, ctas: int) -> int:
+    """Balance parallel scatter work against clearing and reducing full key-sized slices."""
+    visits = items * top_k
+    if visits == 0:
+        return 1
+    # GB300 fit: slice count grows with the square root of visits per key, saturating at knee.
+    slices = isqrt(knee * knee * visits // (knee * keys + visits))
+    target = min(cap, max(1, cdiv(slices, ctas)))
+    # Round to whole trips, then use the fewest workers that can finish in that many trips.
+    trips = max(cdiv(items, cap), (items + target // 2) // target)
+    return cdiv(items, trips)
 
 
 def sparse_mla_bwd(
@@ -336,7 +351,6 @@ def sparse_mla_bwd(
             2 * slice_elems_dv,
             workspace_budget_bytes=dv_cap,
         )
-        det_num_cta_slices_dv = 2 * det_num_clusters_dv
         if unfused_dk_active:
             max_dk_workers = max(1, num_sms // max(1, sched_batches))
             det_num_workers_dk = choose_det_num_workers(
@@ -345,6 +359,27 @@ def sparse_mla_bwd(
                 k.numel(),
                 workspace_budget_bytes=dk_cap,
             )
+
+        # Preserve the existing FP32 reduction groups outside fixed-length, recomputed MLA.
+        if (
+            not (varlen or can_chunk or causal)
+            and batch_size == 1
+            and recompute_p
+            and k is not None
+            and nheads in (64, 128)
+            # Smaller grids regressed dense fused scatter on some GB300 placements.
+            and (not fuse_dk_rope or seqlen_q * top_k < 1024 * seqlen_k)
+        ):
+            # At high density, GB300 favored one cluster short of a full 152-SM grid.
+            dv_cap_clusters = min(det_num_clusters_dv, 75) if num_sms == 152 else det_num_clusters_dv
+            det_num_clusters_dv = _balance_det_workers(
+                seqlen_q, seqlen_k, top_k, dv_cap_clusters, knee=128 if fuse_dk_rope else 200, ctas=2
+            )
+            if unfused_dk_active:
+                det_num_workers_dk = _balance_det_workers(
+                    seqlen_q, seqlen_k, top_k, det_num_workers_dk, knee=256, ctas=1
+                )
+        det_num_cta_slices_dv = 2 * det_num_clusters_dv
 
     if not prealloc_dv:
         dv = torch.empty_like(v, dtype=torch.float32) if deterministic else torch.zeros_like(v, dtype=torch.float32)
