@@ -97,6 +97,7 @@ def kda_forward(
     state_indices: torch.Tensor | None = None,
     has_initial_state: torch.Tensor | None = None,
     state_checkpoints: StateCheckpoints | None = None,
+    commit_boundary: bool = False,
     fastmath: bool = True,
     intra_chunk_dtypes: str,
     nonempty: bool = False,
@@ -145,6 +146,8 @@ def kda_forward(
     else:
         if state_checkpoints is not None:
             raise ValueError("state_checkpoints requires paged state_indices")
+        if commit_boundary:
+            raise ValueError("commit_boundary requires paged state_indices")
         initial_state = None if initial_state is None else align_tensor_base(initial_state.detach())
     tokens, heads_out, dim_k = q.shape
     dim_v = v.shape[-1]
@@ -156,6 +159,9 @@ def kda_forward(
         plan = ForwardPlan.build(tokens, num_seqs, heads_out, dim_v, device)
     if split:
         plan = replace(plan, chain=None, tiles_per_head=1)
+    if commit_boundary and plan.chain:
+        # Only the uncut prefill commits inside a sequence (see NOTE [Boundary commit]).
+        plan = ForwardPlan.uncut(num_seqs, heads_out, dim_v, plan.num_sm)
     # A fresh output keeps v's layout, which the operator's fake implementation reports.
     o = torch.empty_like(v) if out is None else out
     final_state = None
@@ -307,6 +313,7 @@ def kda_forward(
         b_t=B_T,
         intra_chunk_dtypes=intra_chunk_dtypes,
         fastmath=fastmath,
+        commit_boundary=commit_boundary,
     )
     run_warmup_forward(
         compiled,

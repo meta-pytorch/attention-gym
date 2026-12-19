@@ -18,7 +18,7 @@ from attn_gym.linear._delta_rule.replay_ops import (
     chunk_replay_state_gather_op,
     copy_replay_tails_op,
 )
-from attn_gym.testing import cumulative_sequence_offsets
+from attn_gym.testing import cumulative_sequence_offsets, sentinel_state_checkpoints
 from attn_gym.testing.gdn import make_gdn_test_inputs
 
 
@@ -612,3 +612,128 @@ def test_gdn_replay_prefill_transposed_reuses_pack_kernel(cuda: None, triton_com
             assert torch.equal(pool.view(torch.uint8), ref_pool.view(torch.uint8))
             _assert_replay_equal(replay, ref_replay)
     assert triton_compiles.get("_pack_prefill_kernel", 0) == 0
+
+
+@pytest.mark.parametrize("packed", [False, True], ids=["dense", "packed"])
+@pytest.mark.parametrize("pool_dtype", [torch.float32, torch.bfloat16])
+@torch.no_grad()
+def test_gdn_paged_commit_boundary_contract(
+    cuda: None, checkpoint_backend: str, packed: bool, pool_dtype: torch.dtype
+) -> None:
+    """commit_boundary stores each slot's last complete 64-token boundary, leaves a resumed slot
+    without one untouched, and zeroes a fresh one; outputs and checkpoints match chunk_gdn."""
+    from attn_gym.linear.gdn.impl.warpdrive import _paged_chunk_state_forward as wd_paged
+    from attn_gym.linear.gdn.ops import _paged_chunk_state_forward as fused_paged
+
+    checkpoints = None
+    if packed:
+        lengths = [64, 96, 128, 32, 32, 0, 0, 64, 160]
+        routes = [1, 2, 3, 4, 5, 6, 7, 0, 8]
+        has_init = torch.tensor([True, False, True, False, True, False, True, True, True], device="cuda")
+        # Slot 2's checkpoint shares its in-sequence commit boundary; slot 3's ends on one; slot 8
+        # stores a checkpoint at 64 and commits 128, two interior boundaries of one sequence.
+        checkpoints = sentinel_state_checkpoints([0, 64, 64, 0, 0, 0, 0, 0, 64], (4, 128, 128))
+    else:
+        lengths = [96] * 3
+        routes = [1, 2, 0]
+        has_init = torch.tensor([True, False, True], device="cuda")
+    cu = cumulative_sequence_offsets(lengths) if packed else None
+    inputs = make_gdn_test_inputs(
+        sum(lengths) if packed else lengths[0],
+        batch=1 if packed else len(lengths),
+        key_heads=2,
+        value_heads=4,
+        seed=123,
+    )[:5]
+    pool = torch.randn(max(routes) + 2, 4, 128, 128, device="cuda", dtype=pool_dtype) * 0.05
+    for idx, slot in enumerate(routes):
+        if slot > 0 and not bool(has_init[idx]):
+            pool[slot].fill_(float("nan"))
+    initial_pool = pool.clone()
+    common = {
+        "cu_seqlens": cu,
+        "has_initial_state": has_init,
+        "scale": inputs[0].shape[-1] ** -0.5,
+        "state_checkpoints": checkpoints,
+        "commit_boundary": True,
+    }
+    if checkpoint_backend == "warpdrive":
+        actual = wd_paged(*inputs, pool, _int32(routes), batch_invariant=True, **common)
+    else:
+        actual = fused_paged(*inputs, pool, _int32(routes), autotune=False, **common)
+
+    opts = {"backend": checkpoint_backend, "batch_invariant": True}
+    starts = [0, *torch.tensor(lengths).cumsum(0).tolist()]
+    for idx, (length, slot) in enumerate(zip(lengths, routes, strict=True)):
+        if packed:
+            seq_in = [x[:, starts[idx] : starts[idx] + length] for x in inputs]
+            actual_seq = actual[:, starts[idx] : starts[idx] + length]
+        else:
+            seq_in = [x[idx : idx + 1] for x in inputs]
+            actual_seq = actual[idx : idx + 1]
+        if slot <= 0:
+            # Null routes zero their output rows.
+            assert torch.all(actual_seq == 0)
+            continue
+        init_s = initial_pool[slot : slot + 1].float() if bool(has_init[idx]) else None
+        if length:
+            expected, _ = chunk_gdn(*seq_in, initial_state=init_s, kernel_options=opts)
+            assert torch.equal(actual_seq.view(torch.uint8), expected.view(torch.uint8))
+        boundary = length // 64 * 64
+        if boundary:
+            _, state = chunk_gdn(
+                *(x[:, :boundary] for x in seq_in), initial_state=init_s, output_final_state=True, kernel_options=opts
+            )
+            assert state is not None
+            assert torch.equal(pool[slot].view(torch.uint8), state[0].to(pool_dtype).view(torch.uint8))
+        elif bool(has_init[idx]):
+            assert torch.equal(pool[slot].view(torch.uint8), initial_pool[slot].view(torch.uint8))
+        else:
+            assert torch.equal(pool[slot], torch.zeros_like(pool[slot]))
+        position = 0 if checkpoints is None else int(checkpoints.checkpoint_positions[idx])
+        if position:
+            _, state = chunk_gdn(
+                *(x[:, :position] for x in seq_in), initial_state=init_s, output_final_state=True, kernel_options=opts
+            )
+            assert state is not None
+            saved = checkpoints.state_pool[int(checkpoints.checkpoint_slots[idx])]
+            assert torch.equal(saved.view(torch.uint8), state[0].view(torch.uint8))
+    assert torch.equal(pool[0].view(torch.uint8), initial_pool[0].view(torch.uint8))
+    assert torch.equal(pool[-1].view(torch.uint8), initial_pool[-1].view(torch.uint8))
+
+
+@torch.no_grad()
+def test_warpdrive_gdn_commit_boundary_forces_uncut_plan(
+    requires_blackwell: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On a shape that would run a piece chain, unpinned warpdrive GDN commits through the uncut
+    plan and stores the same boundary state that a checkpoint at that boundary saves under it."""
+    pytest.importorskip("cutlass")
+    from attn_gym.linear._delta_rule.warpdrive.drivers import gdn as driver
+    from attn_gym.linear.gdn.impl.warpdrive import _paged_chunk_state_forward as wd_paged
+
+    lengths = [2048 + 33]
+    inputs = make_gdn_test_inputs(lengths, key_heads=1, value_heads=1, seed=141)[:5]
+    plan = driver.ForwardPlan.build(sum(lengths), len(lengths), 1, 128, inputs[0].device)
+    assert plan.chain is not None
+    routes = _int32(list(range(1, len(lengths) + 1)))
+    pool = torch.randn(len(lengths) + 1, 1, 128, 128, device="cuda") * 0.05
+    common = {
+        "cu_seqlens": cumulative_sequence_offsets(lengths),
+        "has_initial_state": None,
+        "scale": 128**-0.5,
+        "batch_invariant": False,
+    }
+    committed = pool.clone()
+    with monkeypatch.context() as patch:
+        patch.setattr(driver, "build_chain_forward", lambda **kw: pytest.fail("commit_boundary ran a piece chain"))
+        output = wd_paged(*inputs, committed, routes, state_checkpoints=None, commit_boundary=True, **common)
+    # The reference runs the uncut plan that commit_boundary chose in place of the chain.
+    uncut = driver.ForwardPlan.uncut(len(lengths), 1, 128, plan.num_sm)
+    monkeypatch.setattr(driver.ForwardPlan, "build", staticmethod(lambda *args, **kwargs: uncut))
+    checkpoints = sentinel_state_checkpoints([n // 64 * 64 for n in lengths], (1, 128, 128))
+    expected = wd_paged(*inputs, pool.clone(), routes, state_checkpoints=checkpoints, commit_boundary=False, **common)
+    assert torch.equal(output.view(torch.uint8), expected.view(torch.uint8))
+    for index in range(len(lengths)):
+        saved = checkpoints.state_pool[index + 1]
+        assert torch.equal(committed[index + 1].view(torch.uint8), saved.view(torch.uint8))

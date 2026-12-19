@@ -76,6 +76,7 @@ from cuda.bindings import driver as cuda
 from cutlass import Float32, Int32, cute
 from cutlass.cute.nvgpu import cpasync, tcgen05
 
+from attn_gym.linear._delta_rule.constants import DEFAULT_CHUNK_SIZE
 from attn_gym.linear._delta_rule.wd_support import HEAD_DIMS
 from attn_gym.warpdrive import (
     AFTER_FENCE_COVERED,
@@ -160,7 +161,7 @@ from .ptx import (
     tmem_st,
 )
 from .ragged import make_ragged_tmas
-from .state_checkpoints import CheckpointTensors, item_checkpoint_row, store_checkpoint
+from .state_checkpoints import CheckpointTensors, commit_position, item_checkpoint_row, store_checkpoint
 from .state_seed import clear_state, seed_gdn, warp_state
 from .work_item import WorkItem, chunk_rows
 
@@ -238,6 +239,7 @@ class GdnPrefill(WarpSpecialized):
         store_final_state: bool,
         paged_state: bool,
         state_align: int = 16,
+        commit_boundary: bool = False,
     ):
         if d_k not in HEAD_DIMS or d_v not in HEAD_DIMS:
             raise ValueError(f"GDN prefill serves d_k, d_v in {HEAD_DIMS}")
@@ -245,10 +247,13 @@ class GdnPrefill(WarpSpecialized):
             raise ValueError("the d_v split runs two 64-column tiles per head")
         if paged_state and not (use_initial_state and store_final_state):
             raise ValueError("paged state reads and writes the pool")
+        if commit_boundary and not paged_state:
+            raise ValueError("a boundary commit writes the paged pool")
         self.dtype_name, self.state_dtype_name = dtype_name, state_dtype_name
         self.d_k, self.d_v, self.tiles_per_head = d_k, d_v, tiles_per_head
         self.use_initial_state, self.store_final_state = use_initial_state, store_final_state
         self.paged_state = paged_state
+        self.commit_boundary = commit_boundary
         self.state_align = state_align
         self.io_dtype = CUTE_DTYPES[dtype_name]
         compute = self.tinv_source == "compute"
@@ -323,6 +328,7 @@ class GdnPrefill(WarpSpecialized):
                 ("i", self.use_initial_state),
                 ("f", self.store_final_state),
                 ("p", self.paged_state),
+                ("c", self.commit_boundary),
             )
             if on
         )
@@ -919,6 +925,7 @@ class GdnPrefill(WarpSpecialized):
                 # Folding the item-end store into the same index measured slower on uncut prefills
                 # (benchmarks/paged_gdn_checkpoints.py).
                 split = self.checkpoint_chunk(params, item, head_o, state_gmem_row + v_offset, n_local)
+                commit = self.commit_chunk(item, state_active, n_local)
                 for local in cutlass.range(1, n_local, 1, unroll=1):
                     gate, v, state, qs, cg1, o = self.cg1_chunk(
                         params,
@@ -934,7 +941,7 @@ class GdnPrefill(WarpSpecialized):
                         True,
                         True,
                         state_row_valid,
-                        (local == split, item, head_o, state_gmem_row + v_offset),
+                        (local == split, item, head_o, state_gmem_row + v_offset, local == commit, seed_row),
                     )
                 # The last KV GEMM's state: the final state. The next item's KV GEMMs follow
                 # this item's last loads in compute1's order (§7 items 5-7).
@@ -956,9 +963,25 @@ class GdnPrefill(WarpSpecialized):
                     if cutlass.const_expr(not self.paged_state):
                         final_row = params.work_items[tile, FINAL_DST]
                         store_final = final_row >= 0
+                    length = item.batch_end - item.batch_start
+                    if cutlass.const_expr(self.commit_boundary):
+                        # A boundary inside the sequence was committed at its restage.
+                        store_final = state_active and length % DEFAULT_CHUNK_SIZE == 0
                     if store_final:
                         dst = params.state_out[state_gmem_row + v_offset, None, head_o, final_row]
                         store_tmem_state(dst, lane0 + state_col, state_row_valid, 0, self.d_k, self.state_align)
+                    elif cutlass.const_expr(self.commit_boundary):
+                        if length < DEFAULT_CHUNK_SIZE:  # no complete chunk: zero a fresh slot
+                            self.empty_state(
+                                params,
+                                tile,
+                                state_active,
+                                clear_empty,
+                                state_row_valid,
+                                state_gmem_row + v_offset,
+                                head_o,
+                                seed_row,
+                            )
                 sh.release(signal=False)
             else:
                 if cutlass.const_expr(self.store_final_state):
@@ -989,14 +1012,31 @@ class GdnPrefill(WarpSpecialized):
         return split
 
     @cute.jit
+    def commit_chunk(self, item: WorkItem, state_active, n_local):
+        """The chunk whose restaged state is the last complete boundary strictly inside an active
+        sequence, else n_local (NOTE [Boundary commit]); compared like ``checkpoint_chunk``'s index."""
+        chunk = n_local
+        if cutlass.const_expr(self.commit_boundary):
+            boundary = commit_position(state_active, item.batch_end - item.batch_start)
+            if boundary > 0:  # else -1: the exit store or an empty-sequence rule applies
+                chunk = boundary // B_T - item.compute_start
+        return chunk
+
+    @cute.jit
     def store_chunk_checkpoint(self, params: PrefillParams, checkpoint, taddr, row_valid):
-        """Store the restaged TMEM state when ``checkpoint = (here, item, head_o, row)`` says so,
-        resolving the item's request only then (NOTE [Checkpoint chunk])."""
-        if cutlass.const_expr(checkpoint is not None and params.checkpoints is not None):
-            here, item, head_o, row = checkpoint
-            if here:  # the chunk index already matched the request's position
-                _, dst = self.item_checkpoint(params, item, head_o, row)
-                store_tmem_state(dst, taddr, row_valid, 0, self.d_k, dst.element_type.width // 8)
+        """Store the restaged TMEM state as ``checkpoint = (here, item, head_o, row, commit, slot)``
+        says: to the item's request when ``here``, resolving it only then (NOTE [Checkpoint chunk]),
+        and to pool slot ``slot`` when ``commit`` (NOTE [Boundary commit])."""
+        if cutlass.const_expr(checkpoint is not None):
+            here, item, head_o, row, commit, slot = checkpoint
+            if cutlass.const_expr(params.checkpoints is not None):  # noqa: SIM102 (static, then dynamic)
+                if here:  # the chunk index already matched the request's position
+                    _, dst = self.item_checkpoint(params, item, head_o, row)
+                    store_tmem_state(dst, taddr, row_valid, 0, self.d_k, dst.element_type.width // 8)
+            if cutlass.const_expr(self.commit_boundary):  # noqa: SIM102 (static, then dynamic)
+                if commit:
+                    dst = params.state_out[row, None, head_o, slot]
+                    store_tmem_state(dst, taddr, row_valid, 0, self.d_k, self.state_align)
 
     @cute.jit
     def item_checkpoint(self, params: PrefillParams, item: WorkItem, head_o, row):
@@ -1074,7 +1114,8 @@ class GdnPrefill(WarpSpecialized):
     ):
         """One chunk of compute group 1: restage and rescale S, Y = V - KS, rescale QS, publish
         U and decayed U, and stage O. Returns the endpoints. ``checkpoint`` is
-        ``(here, item, head_o, row)``: when ``here``, store the restaged state to the item's request."""
+        ``(here, item, head_o, row, commit, slot)``: store the restaged state to the item's request
+        when ``here`` and to the pool slot when ``commit`` (``store_chunk_checkpoint``)."""
         dtype = self.io_dtype
         tid, lane = me.tid, me.lane
         warp_lane = 32 * (me.tmem_row // 32)
@@ -1988,6 +2029,7 @@ def bundle_hook(
     tiles_per_head: int = 1,
     paged_state: bool = False,
     state_align: int = 16,
+    commit_boundary: bool = False,
 ) -> tuple[GdnPrefill, int]:
     """``(op, num_sm)`` constexpr for the launch bundles: ``op.launch(..., Int32(num_sm),
     stream)`` inside their ``@cute.jit`` host. The compute variant takes only fp32 beta."""
@@ -2006,6 +2048,7 @@ def bundle_hook(
         store_final_state,
         paged_state,
         state_align,
+        commit_boundary,
     )
     return op, num_sm
 

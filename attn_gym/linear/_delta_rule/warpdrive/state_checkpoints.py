@@ -9,6 +9,7 @@ from attn_gym._backends.cute.device import upper_bound
 from attn_gym.linear._delta_rule.constants import DEFAULT_CHUNK_SIZE
 
 from .bundles.tvm_ffi import make_counter_signature, make_dynamic_signature_tensor
+from .common import resolve_paged_state
 from .kda_common import store_tmem_state
 
 
@@ -41,6 +42,34 @@ def checkpoint_row(checkpoints: CheckpointTensors | None, routes, batch, length,
             cutlass.select_(valid, local, -1),
             checkpoints.state_pool[cutlass.max(slot, 0), head, row, None],
         )
+    return result
+
+
+# NOTE [Boundary commit]: replay keeps each pool slot at its sequence's last complete
+# 64-token boundary and the replay cache holds the tokens after it, so a paged forward with
+# ``commit_boundary`` stores that boundary instead of the exit state. A boundary strictly inside
+# a sequence reuses the checkpoint store; a sequence ending on one keeps the exit store; a
+# sequence without a complete chunk leaves a resumed slot untouched and zeroes a fresh one.
+# The fused Triton recurrence (``COMMIT_BOUNDARY`` in kda/fwd/triton/chunk_delta_h.py) follows
+# the same contract. Only uncut plans commit, so the drivers drop piece chains.
+@cute.jit
+def commit_position(active, length):
+    """The last complete boundary strictly inside an active sequence, else -1; see NOTE [Boundary
+    commit]."""
+    boundary = length - length % DEFAULT_CHUNK_SIZE
+    return cutlass.select_(active & (boundary > 0) & (boundary < length), boundary, -1)
+
+
+@cute.jit
+def paged_commit(
+    enabled: cutlass.Constexpr[bool], state_out, state_indices, has_initial_state, batch, length, head, row
+):
+    """The ``store_checkpoint`` target of ``commit_position`` for row ``row`` of a
+    ``[slots, H, V, K]`` pool, or None when disabled."""
+    result = None
+    if cutlass.const_expr(enabled):
+        slot, active, _, _ = resolve_paged_state(batch, state_indices, has_initial_state)
+        result = commit_position(active, length), state_out[slot, head, row, None]
     return result
 
 

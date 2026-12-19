@@ -158,12 +158,16 @@ class PagedState:
             ``True`` resumes the selected slot. ``False`` starts from zero and
             overwrites the slot; if omitted, every active route resumes.
         checkpoints: Optional validated prefix-cache destinations for a paged chunk forward.
+        commit_boundary: Internal replay mode. Each active slot receives the state at the
+            sequence's last complete 64-token boundary instead of its exit state; with no
+            complete chunk, a resumed slot is left untouched and a fresh one is zeroed.
     """
 
     cache: torch.Tensor
     indices: torch.Tensor
     has_initial_state: torch.Tensor | None
     checkpoints: StateCheckpoints | None = None
+    commit_boundary: bool = False
 
     @classmethod
     def validate(
@@ -179,6 +183,7 @@ class PagedState:
         device: torch.device,
         read_only_inputs: tuple[torch.Tensor, ...] = (),
         checkpoints: StateCheckpoints | None = None,
+        commit_boundary: bool = False,
     ) -> PagedState:
         """Validate the common pool ABI and return its routing metadata. Only opaque
         implementations pass ``read_only_inputs``, which the pool must not alias: the alias check
@@ -186,7 +191,7 @@ class PagedState:
         validate_state_pool(cache, heads=heads, value_dim=value_dim, key_dim=key_dim, device=device)
         validate_state_indices(indices, num_sequences, device)
         validate_has_initial_state(has_initial_state, num_sequences, device)
-        state = cls(cache, indices, has_initial_state, checkpoints)
+        state = cls(cache, indices, has_initial_state, checkpoints, commit_boundary)
         if read_only_inputs and any(tensors_overlap(cache, tensor) for tensor in read_only_inputs + state.routing):
             raise ValueError("the paged state pool must not alias read-only inputs")
         return state

@@ -40,7 +40,7 @@ torch.library.define(
     "(Tensor q, Tensor k, Tensor v, Tensor gate, Tensor beta, Tensor(a!) state_cache, "
     "Tensor state_indices, Tensor? has_initial_state, Tensor cu_seqlens, float scale, Tensor(c!) out, "
     'str intra_chunk_dtypes="bf16", bool batch_invariant=False, Tensor(b!)? checkpoint_states=None, '
-    "Tensor? checkpoint_positions=None, Tensor? checkpoint_slots=None) -> ()",
+    "Tensor? checkpoint_positions=None, Tensor? checkpoint_slots=None, bool commit_boundary=False) -> ()",
 )
 torch.library.define(
     "attn_gym::kda_chunk_warpdrive_packed_local_bwd",
@@ -201,6 +201,7 @@ def _packed_fwd_paged_cuda(
     checkpoint_states=None,
     checkpoint_positions=None,
     checkpoint_slots=None,
+    commit_boundary=False,
 ):
     """Advance selected pool slots in place and store into ``out``; neither is ever copied. The
     caller's operands are validated before any is normalized into a copy."""
@@ -218,6 +219,7 @@ def _packed_fwd_paged_cuda(
         checkpoint_states,
         checkpoint_positions,
         checkpoint_slots,
+        commit_boundary=commit_boundary,
     )
     q, k, value, gate, beta, cu_seqlens = _normalize_operands(q, k, value, gate, beta, cu_seqlens)
     validate_packed_offsets(cu_seqlens, q.device, require_cuda=True)
@@ -446,6 +448,7 @@ def _packed_fwd_paged_fake(
     checkpoint_states=None,
     checkpoint_positions=None,
     checkpoint_slots=None,
+    commit_boundary=False,
 ):
     """The pool, checkpoint and output mutations are declared in the schema."""
     return
