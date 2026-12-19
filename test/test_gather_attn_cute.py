@@ -4,7 +4,7 @@ Tests for the native warpdrive CuTe DSL (SM100 family) backend of gather attenti
 Validates forward and backward precision against an FP64 eager baseline.
 CuTe constraints: head_dim=512, 1 <= nheads <= 128, share_kv=True, dtype=bfloat16, SM100 family.
 
-Compiled training and CUDA graph replay are covered in test_gather_attn_cute_compile.py.
+Additional compiled training and CUDA graph replay cases live in test_gather_attn_cute_compile.py.
 """
 
 import pytest
@@ -12,7 +12,13 @@ import torch
 
 from attn_gym._backends.arch import cuda_runs_sm100_kernels
 from attn_gym.sparse.gather_attn import AuxRequest, Impl, gather_attn
-from attn_gym.testing.gather_attn import assert_matches_low_precision_eager
+from attn_gym.testing.gather_attn import (
+    as_fp64,
+    assert_matches_low_precision_eager,
+    assert_numerics,
+    latent,
+    make_inputs,
+)
 from attn_gym.testing.kda import assert_relative_rms_within
 
 
@@ -323,6 +329,52 @@ def test_cute_recompute_p_precision_vs_fp64(heads, bwd_recompute_p, packed):
         kernel_options=options,
         heads=heads,
     )
+
+
+@pytest.mark.parametrize("heads", [65, 128])
+@pytest.mark.parametrize("rope_dim", [0, 64])
+@pytest.mark.parametrize("packed", [False, True], ids=["dense", "packed"])
+@pytest.mark.usefixtures("fresh_compile_cache")
+def test_cute_gather4_saved_p_training(heads, rope_dim, packed):
+    """The saved tape must survive fullgraph training and refresh on changed-input CUDA graph replay."""
+    _skip_no_sm100()
+    from attn_gym.sparse.gather_attn.impl.warpdrive_mla_fwd_gather4 import (
+        GATHER4_AVAILABLE,
+        compile_sparse_mla_fwd_gather4,
+    )
+
+    if not GATHER4_AVAILABLE:
+        pytest.skip("gather4 requires CuTeDSL 4.8+")
+    inputs = make_inputs(heads=heads, rope_dim=rope_dim, with_docs=packed, batch=1 if packed else 2, local=False)
+    grad = torch.randn_like(latent(inputs.query))
+    options = {"backend": "cute", "bwd_recompute_p": False}
+
+    def step(fn, data, **kwargs):
+        out = fn(**data.kwargs(), sliding_window_size=0, scale=(512 + rope_dim) ** -0.5, **kwargs)
+        return out.detach(), *torch.autograd.grad(out, data.differentiable(), grad.to(out.dtype))
+
+    ref = step(gather_attn, as_fp64(inputs), impl=Impl.REFERENCE)
+    compile_sparse_mla_fwd_gather4.cache_clear()
+    compiled = step(torch.compile(gather_attn, fullgraph=True), inputs, kernel_options=options)
+    assert compile_sparse_mla_fwd_gather4.cache_info().currsize == 1
+    for i, (got, expected) in enumerate(zip(compiled, ref, strict=True)):
+        assert_numerics(got, expected, f"gather4 training result {i}")
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        step(gather_attn, inputs, kernel_options=options)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        captured = step(gather_attn, inputs, kernel_options=options)
+    inputs.kv_indices.fill_(0)
+    eager = step(gather_attn, inputs, kernel_options=options)
+    for tensor in captured:
+        tensor.fill_(torch.nan)
+    graph.replay()
+    for got, expected in zip(captured, eager, strict=True):
+        torch.testing.assert_close(got, expected)
 
 
 # ---------------------------------------------------------------------------

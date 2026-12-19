@@ -1,0 +1,985 @@
+"""2-CTA sparse MLA forward with stationary TMEM Q and a single gather of KV.
+
+A CTA pair owns one query token. Each rank stages 64 heads of both Q halves
+and gathers 64 keys x 256 features per stage. The same bytes are K-major for
+QK and MN-major for PV: the 128x128x256 TS MMA produces two partial scores
+per key, then two 128x256x64 SS MMAs consume the gathered tile again.
+
+Summing the partials changes the association of the dot product. The public
+launcher uses this schedule only when backward can read the saved probabilities
+rather than recomputing scores with a sequential 512-wide reduction.
+"""
+
+import math
+from dataclasses import dataclass
+
+import cutlass
+import cutlass._mlir.dialects.cute as cute_ir
+import cutlass._mlir.dialects.cute_nvgpu as nvgpu_ir
+import cutlass.utils.blackwell_helpers as sm100
+import torch
+from cuda.bindings import driver as cuda
+from cutlass import BFloat16, Float32, Int32, Int64, Uint32, const_expr, cute, pipeline
+from cutlass.cute.arch import inline_ptx
+from cutlass.cute.nvgpu import cpasync, tcgen05
+
+from attn_gym._backends.cute.utils import cute_dtype
+from attn_gym.sparse.gather_attn.impl.warpdrive_mla_fwd import (
+    _as_varlen_batched,
+    _umma,
+    _validate_and_allocate_mla_fwd,
+    resolve_varlen_kv_span,
+)
+from attn_gym.sparse.gather_attn.impl.warpdrive_mla_fwd_1cta import (
+    Mla1CtaParams,
+    SparseMlaFwd1CtaKernel,
+    _layout_e_tmem,
+    _Major,
+    _make_smem_desc_base,
+    _smem_desc_start,
+)
+from attn_gym.warpdrive import (
+    BOTH_FENCES_COVERED,
+    Barriers,
+    ClusterLaunchControl,
+    Consumer,
+    CtaPair,
+    Local,
+    NamedBarrier,
+    NamedBarriers,
+    Producer,
+    Raster,
+    Ring,
+    Slots,
+    SmemPlan,
+    Threads,
+    Tma,
+    Tmem,
+    TmemPlan,
+    Umma,
+    Warps,
+    WarpSpecialized,
+    WorkCursor,
+    WorkStream,
+    advance_state,
+    bulk_commit_group,
+    bulk_wait_group,
+    role,
+    tcgen05_after_thread_sync,
+    unchecked,
+)
+from attn_gym.warpdrive.cache import (
+    compile_tvm_ffi,
+    get_compile_target,
+    jit_cache,
+    make_fake_compact_tensor,
+    make_fake_strided_tensor,
+)
+from attn_gym.warpdrive.cache.target import compile_target_scope, detect_cuda_compile_target
+from attn_gym.warpdrive.compat import cutedsl_version_matches
+from attn_gym.warpdrive.primitives.tma_tiles import tma_partition_tiles
+
+# CuTeDSL 4.6/4.7 lack CopyBulkTensor2DGather4G2SOp even on supported GPUs.
+GATHER4_AVAILABLE = cutedsl_version_matches(">=4.8")
+
+
+@dataclass(frozen=True)
+class MlaGather4Params(Mla1CtaParams):
+    """Dual-GEMM operands with TMA coordinates for Q and P, and gather descriptors for V and K."""
+
+    v_atom: cute.CopyAtom
+    k_atom: cute.CopyAtom | None
+    qv_atom: cute.CopyAtom
+    q_atom: cute.CopyAtom | None
+    qv_layout: cute.Layout
+    qr_layout: cute.Layout | None
+    p_atom: cute.CopyAtom | None
+    p_view: cute.Tensor | None
+
+
+@cutlass.dsl_user_op
+def _descriptor_addr(atom: cute.CopyAtom, *, loc=None, ip=None) -> Int64:
+    """Use the address of the grid-constant gather4 descriptor, not a software copy."""
+    executable = nvgpu_ir.atom_make_exec_tma(atom._trait.value, loc=loc, ip=ip)
+    ptr_type = cute_ir.PtrType.get(nvgpu_ir.TmaDescriptorTiledType.get(), cute.AddressSpace.generic, 64)
+    return nvgpu_ir.get_tma_desc_addr(ptr_type, executable, loc=loc, ip=ip).toint()
+
+
+def _issue_gather4(desc, bar, dst, col, rows):
+    """One elected lane loads four rows into local SMEM, completing against the leader's barrier."""
+    # CuTe's gather4 lowering targets shared::cluster. Use shared::cta for the local
+    # destination and clear the peer bit only on the completion address.
+    inline_ptx(
+        "cp.async.bulk.tensor.2d.shared::cta.global.tile::gather4.mbarrier::complete_tx::bytes.cta_group::2 "
+        "[$0], [$1, {$2, $3, $4, $5, $6}], [$7];",
+        read_only_args=[Int32(dst), desc, Int32(col), *rows, bar.toint() & Int32(~(1 << 24))],
+    )
+
+
+def _make_gather_atom(group, src, indices, layout):
+    # Each tensor map flattens B and Sk. The device computes a global row
+    # only after checking a local index against its document/causal bound.
+    shape = (src.shape[3], src.shape[0] * src.shape[1])
+    data = cute.make_tensor(src.iterator, cute.make_layout(shape, stride=(1, src.stride[1])))
+    idx = cute.make_tensor(indices.iterator, cute.make_layout((src.shape[3], 64), stride=(0, 1)))
+    cols = cute.size(layout, mode=[0, 1]) * cute.size(layout, mode=[2])
+    dst = cute.composition(layout, cute.make_ordered_layout((cols, 64, 4), order=(1, 0, 2)))
+    atom, _ = cpasync.make_tiled_tma_atom(
+        cpasync.CopyBulkTensor2DGather4G2SOp(group), data, dst, (cols, 64), gmem_coord_tensor=idx
+    )
+    return atom
+
+
+@cute.jit
+def _copy_q(tmem_addr, stage, width: cutlass.Constexpr[int], pairs: cutlass.Constexpr[int]):
+    """Adjacent 64-head sectors from opposite Q halves form one UTCCP 128-row tile."""
+    base = const_expr(
+        _make_smem_desc_base(cute.recast_layout(128, 16, stage.layout[0]), stage.iterator.type.swizzle_type, _Major.K)
+    )
+    addr = Int64(base) | Int64(_smem_desc_start(stage.iterator))
+    with cute.arch.elect_one():
+        for pair in cutlass.range_constexpr(pairs):
+            for sub in cutlass.range_constexpr(width // 16):
+                offset = pair * 128 * width // 8 + sub * 2
+                dst = tmem_addr + pair * (width // 2) + sub * 8
+                inline_ptx("tcgen05.cp.cta_group::2.128x256b [$0], $1;", read_only_args=[Int32(dst), addr + offset])
+
+
+def _ts_fragment(mma, tmem, name, layout):
+    frag = mma.get_slice(0).make_fragment_A(cute.make_tensor(tmem.base, layout))
+    return cute.make_tensor(frag.iterator + tmem.cols(name, 0) * 2, frag.layout)[None, None, None, 0]
+
+
+class SparseMlaFwdGather4Kernel(WarpSpecialized):
+    """One query per CTA pair for ``65 <= H <= 128``, scheduled by CLC (warp 10).
+
+    Warp 8 stages Q once per token. Leader warp 9 copies Q to TMEM, then issues
+    QK one block ahead of PV. Warp 11 arms each KV stage and publishes a mask;
+    warps 12-15 each issue gather4 for 16 of the 64 keys. Only PV releases KV.
+    Warps 0-3 exchange and sum partial scores, then publish P for each block.
+    When saving P, two blocks share a running maximum and an async TMA store
+    group. Warps 4-7 rescale O once per maximum update and write the epilogue.
+    """
+
+    _accumulate_row_sum_32 = SparseMlaFwd1CtaKernel._accumulate_row_sum_32
+
+    def __init__(
+        self,
+        nheads: int,
+        has_rope: bool,
+        causal: bool,
+        varlen: bool,
+        store_p: bool,
+        store_o_lo: bool,
+        sink_dtype: type | None,
+        store_bwd_stats: bool = False,
+    ):
+        if not 65 <= nheads <= 128:
+            raise ValueError(f"expected 65 <= H <= 128, got {nheads}")
+        self.nheads = nheads
+        self.has_rope, self.causal, self.varlen = has_rope, causal, varlen
+        self.store_p, self.store_o_lo = store_p, store_o_lo
+        self.sink_dtype = None if sink_dtype is None else cute_dtype(sink_dtype).cute_type
+        self.has_sink = self.sink_dtype is not None
+        self.store_bwd_stats = bool(store_bwd_stats)
+        # Saving a tape requires both halves to stay live through the paired TMA store.
+        self.pstages = 2 if store_p else 1
+        if store_p:
+            self.save_bar = NamedBarrier(128)
+        self.cluster = CtaPair()
+        self.work = WorkStream(mapping=Raster(), schedule=ClusterLaunchControl(stages=1), scheduler_warp=10)
+        self.pair_bar = NamedBarriers(2, threads=64)
+        self.smem_plan = SmemPlan()
+        buf = self.smem_plan.buffer
+        buf("row_max", Float32)
+        final = buf("final", Float32)
+        scale = buf("scale", Float32)
+        mask = buf("bitmask", Uint32)
+        self.qstages = 1 if has_rope else 2
+        self.qv = Ring(self.qstages, Tma(64 * 256 * 2), Umma, buffer=buf("Qv", BFloat16, align=1024))
+        v = buf("V", BFloat16, align=1024)
+        vt = buf("Vt", BFloat16, align=1024, overlaps=v)
+        tiles = {"V": v, "Vt": vt}
+        if has_rope:
+            tiles["K"] = buf("K", BFloat16, align=1024)
+            self.qr = Ring(1, Tma(64 * 64 * 2), Umma, buffer=buf("Qr", BFloat16, align=1024))
+        else:
+            self.qr = Ring(1, Warps, Umma)
+        # Warpdrive doubles the per-rank byte count on the leader. OOB rows still
+        # complete a full box, including each rank's optional 32 RoPE columns.
+        self.kv = Ring(4, Tma(64 * (256 + 32 * has_rope) * 2), Umma, buffer=tiles)
+        prob = buf("P", BFloat16, align=1024)
+        buf("exchange", Float32, align=16)
+        self.utccp_bar = Barriers(1, counts=[1])
+        self.bitmask = Ring(4, Threads, Threads, buffer=mask)
+        self.s = Ring(1, Umma, Threads, release_fence="tmem_load")
+        self.p_ready = Ring(self.pstages, Threads, Umma, buffer=prob)
+        self.o = Slots(2, Umma, Threads, release_fence=("tmem_load", "tmem_store"))
+        self.stats = Ring(2, Threads, Threads, buffer=scale)
+        self.final_stats = Ring(1, Threads, Threads, buffer=final)
+        self.tmem_plan = TmemPlan().region("O", 128, 2).region("S", 64, 1).region("Qv", 128, 1)
+        if has_rope:
+            self.tmem_plan.region("Qr", 16, 1)
+
+    @cute.jit
+    def __call__(
+        self,
+        qv: cute.Tensor,
+        v: cute.Tensor,
+        indices: cute.Tensor,
+        q: cute.Tensor | None,
+        k: cute.Tensor | None,
+        cu_q: cute.Tensor | None,
+        cu_k: cute.Tensor | None,
+        sink: cute.Tensor | None,
+        out: cute.Tensor,
+        lse: cute.Tensor,
+        saved_p: cute.Tensor | None,
+        row_max: cute.Tensor | None,
+        o_lo: cute.Tensor | None,
+        bwd_max: cute.Tensor | None,
+        bwd_inv_sum: cute.Tensor | None,
+        scale: Float32,
+        stream: cuda.CUstream,
+    ):
+        major = cute.nvgpu.OperandMajorMode
+        group = self.cluster.cta_group
+        sd = sm100.make_trivial_tiled_mma(
+            BFloat16, BFloat16, major.K, major.K, Float32, group, (128, 128), tcgen05.OperandSource.TMEM
+        )
+        pv = sm100.make_trivial_tiled_mma(BFloat16, BFloat16, major.K, major.MN, Float32, group, (128, 256))
+        vl = sm100.make_smem_layout_b(sd, (128, 128, 256), BFloat16, 4)
+        vt = sm100.make_smem_layout_b(pv, (128, 256, 64), BFloat16, 4)
+        # Each PV atom reads one of two adjacent 128-feature slices per rank.
+        outer = cute.append(cute.select(vt.outer, mode=[0, 1, 2]), cute.make_layout(4, stride=16384))
+        vtl = cute.make_composed_layout(vt.inner, 0, outer)
+        pl = sm100.make_smem_layout_a(pv, (128, 256, 64), BFloat16, self.pstages)
+        v_atom = _make_gather_atom(group, v, indices, vl)
+        vmnk = self.cluster.layout_vmnk().shape
+
+        def stationary(x, width, sectors, stages):
+            tile = (128, 128, width)
+            box = sm100.make_smem_layout_a(sd, tile, BFloat16, sectors)
+            layout = cute.make_composed_layout(
+                box.inner, 0, cute.append(box.outer, cute.make_layout(stages, stride=sectors * 64 * width))
+            )
+            heads = cute.make_tensor(x.iterator, cute.select(x.layout, mode=[2, 3, 1, 0]))
+            atom, coords = cute.nvgpu.make_tiled_tma_atom_A(
+                cpasync.CopyBulkTensorTileG2SOp(group), heads, cute.select(box, mode=[0, 1, 2]), tile, sd, vmnk
+            )
+            return atom, coords, layout
+
+        qv_atom, qv_view, qvl = stationary(qv, 64, 4, self.qstages)
+        qv_ts = sm100.make_smem_layout_a(sd, (128, 128, 256), BFloat16, 1).outer
+        qr_atom = qr_view = qrl = qr_ts = kl = k_atom = None
+        if const_expr(self.has_rope):
+            kl = sm100.make_smem_layout_b(sd, (128, 128, 32), BFloat16, 4)
+            k_atom = _make_gather_atom(group, k, indices, kl)
+            qr_atom, qr_view, qrl = stationary(q, 32, 2, 1)
+            qr_ts = sm100.make_smem_layout_a(sd, (128, 128, 32), BFloat16, 1).outer
+        p_atom = p_view = None
+        if const_expr(self.store_p):
+            # As for Q, keep H separate from token and batch in the descriptor.
+            # Rank 1's 64x64 box clips at H, never at the end of a flattened H*Sq.
+            dst = cute.make_tensor(saved_p.iterator, cute.select(saved_p.layout, mode=[2, 3, 1, 0]))
+            pl_box = cute.composition(pl, cute.make_ordered_layout((64, 64, 2), order=(0, 1, 2)))
+            p_atom, p_view = cpasync.make_tiled_tma_atom(
+                cpasync.CopyBulkTensorTileS2GOp(), dst, cute.select(pl_box, mode=[0, 1]), (64, 64)
+            )
+        s_layout = sd.make_fragment_C(sd.partition_shape_C((128, 128))).layout
+        o_layout = pv.make_fragment_C(pv.partition_shape_C((128, 256))).layout
+        params = MlaGather4Params(
+            sd,
+            pv,
+            qv_view,
+            v,
+            qr_view,
+            k,
+            indices,
+            cu_q,
+            cu_k,
+            sink,
+            out,
+            lse,
+            saved_p,
+            row_max,
+            o_lo,
+            bwd_max,
+            bwd_inv_sum,
+            scale,
+            s_layout,
+            o_layout,
+            v_atom,
+            k_atom,
+            qv_atom,
+            qr_atom,
+            qv_ts,
+            qr_ts,
+            p_atom,
+            p_view,
+        )
+        bound = self.work.bind((qv.shape[1], 1, qv.shape[0]))
+        self.kernel.set_name_prefix("sparse_mla_fwd_gather4")
+        self.kernel(params, (qvl, vl, vtl, pl, qrl, kl), bound).launch(**self.launch_config(bound), stream=stream)
+
+    @cute.kernel
+    def kernel(self, p: MlaGather4Params, operand_layouts, bound):
+        qvl, vl, vtl, pl, qrl, kl = operand_layouts
+        layouts = {
+            "row_max": cute.make_layout((64, 4)),
+            "final": cute.make_layout((64, 3, 1)),
+            "scale": cute.make_layout((64, 2)),
+            "bitmask": cute.make_layout((2, 4)),
+            "Qv": qvl,
+            "V": vl,
+            "Vt": vtl,
+            "P": pl,
+            "exchange": cute.make_layout((4, 128, 8)),
+        }
+        if const_expr(self.has_rope):
+            layouts["Qr"], layouts["K"] = qrl, kl
+        self.begin_roles(work=bound, layouts=layouts)
+        self.run_roles(p)
+
+    @role(8, regs=112)
+    @cute.jit
+    def load_q(self, p: MlaGather4Params, *, qv: Producer, qr: Producer, work: WorkCursor):
+        """Interleave matching 64-column sectors of the two Q halves for the TMEM copy."""
+        thr = p.sd_mma.get_slice(self.cluster.rank())
+        while work.valid:
+            token, _, batch = work.item
+            g = cute.local_tile(p.qv[None, None, token, batch], (128, 64), (0, None))
+            sq, gq = tma_partition_tiles(p.qv_atom, self.buffer("Qv"), thr.partition_A(g))
+            for part in cutlass.range_constexpr(2):
+                with qv.produce() as h:
+                    h.access(write=True, by="tma")
+                    for j in cutlass.range_constexpr(4):
+                        src = 2 * part + j // 2 + 4 * (j % 2)
+                        cute.copy(p.qv_atom, gq[None, src], sq[None, j, h.index], tma_bar_ptr=h.barrier)
+            if const_expr(self.has_rope):
+                gr = cute.local_tile(p.q[None, None, token, batch], (128, 32), (0, None))
+                sr, gr = tma_partition_tiles(p.q_atom, self.buffer("Qr"), thr.partition_A(gr))
+                with qr.produce() as rh:
+                    rh.access(write=True, by="tma")
+                    for j in cutlass.range_constexpr(2):
+                        cute.copy(p.q_atom, gr[None, j], sr[None, j, 0], tma_bar_ptr=rh.barrier)
+            work.advance()
+        return qv, qr, work
+
+    @cute.jit
+    def _span(self, p, token, batch, lane):
+        if const_expr(self.varlen):
+            base, limit = resolve_varlen_kv_span(p.cu_q, p.cu_k, token, lane, causal=self.causal)
+        else:
+            sk = p.v.shape[1]
+            base = batch * sk
+            limit = sk - p.indices.shape[1] + token + 1 if const_expr(self.causal) else sk
+        return base, limit
+
+    @role(11, regs=112)
+    @cute.jit
+    def masks(self, p: MlaGather4Params, *, kv: Producer, bitmask: Producer, work: WorkCursor, me: Local):
+        """Arm one leader barrier per epoch. Its completion depends on all eight elected issuers."""
+        blocks = p.indices.shape[2] // 64
+        while work.valid:
+            token, _, batch = work.item
+            _, limit = self._span(p, token, batch, me.lane)
+            ids = p.indices[Int64(batch), Int64(token), None]
+            for step in cutlass.range(blocks, unroll=1):
+                block = blocks - 1 - step
+                # This role only arms the barrier; the raw gather4 instructions
+                # live in four other warps and cannot be counted from this handle.
+                with (
+                    unchecked(
+                        "tma",
+                        reason="Per CTA, 4 gather warps issue 16 x 512 B of V and optionally 4 x 256 B of K each",
+                    ),
+                    kv.produce() as h,
+                ):
+                    h.access("V", write=True, by="tma")
+                    if const_expr(self.has_rope):
+                        h.access("K", write=True, by="tma")
+                with bitmask.produce() as bm:
+                    bits = bm.view(write=True)
+                    for word in cutlass.range_constexpr(2):
+                        key = ids[block * 64 + word * 32 + me.lane]
+                        ballot = cute.arch.vote_ballot_sync((key >= 0) & (key < limit))
+                        if me.lane == word:
+                            bits[word] = ballot
+            work.advance()
+        return kv, bitmask, work
+
+    # At 80 or 88 registers, packed gather4 with RoPE spills on sm_107a.
+    @role(range(12, 16), regs=96)
+    @cute.jit
+    def gather(self, p: MlaGather4Params, *, work: WorkCursor, me: Local):
+        """All four warps follow kv's empty parity. A stage cannot be released until every box lands."""
+        rank = self.cluster.rank()
+        kv = self.barrier_ptr("kv")
+        with unchecked(
+            "raw-buffer", reason="Each gather warp waits for KV empty and completes its bytes on the leader's KV full"
+        ):
+            v_base = self.buffer("V").iterator.toint()
+            k_base = self.buffer("K").iterator.toint() if const_expr(self.has_rope) else None
+        desc = _descriptor_addr(p.v_atom)
+        kdesc = _descriptor_addr(p.k_atom) if const_expr(self.has_rope) else None
+        # Reassign the cursor explicitly so both dynamic loops carry the epoch.
+        epoch = Int32(0)
+        blocks = p.indices.shape[2] // 64
+        while work.valid:
+            token, _, batch = work.item
+            base, limit = self._span(p, token, batch, me.lane)
+            ids = p.indices[Int64(batch), Int64(token), None]
+            for step in cutlass.range(blocks, unroll=1):
+                block = blocks - 1 - step
+                idx = cute.make_rmem_tensor((16,), Int32)
+                cute.autovec_copy(cute.local_tile(ids, (16,), (4 * block + me.warp,)), idx)
+                stage = epoch & 3
+                cute.arch.mbarrier_wait(kv + 4 + stage, (epoch >> 2) ^ 1)
+                with cute.arch.elect_one():
+                    for i in cutlass.range_constexpr(4):
+                        row = me.warp * 16 + 4 * i
+                        rows = []
+                        for j in cutlass.range_constexpr(4):
+                            raw = idx[4 * i + j]
+                            rows.append(cutlass.select_((raw >= 0) & (raw < limit), base + raw, Int32(-1)))
+                        if const_expr(self.has_rope):
+                            _issue_gather4(kdesc, kv + stage, k_base + stage * 4096 + row * 64, rank * 32, rows)
+                        for seg in cutlass.range_constexpr(4):
+                            dst = v_base + stage * 32768 + (seg * 64 + row) * 128
+                            _issue_gather4(desc, kv + stage, dst, rank * 256 + seg * 64, rows)
+                epoch = (epoch + 1) & 7
+            work.advance()
+        return work
+
+    def _score(self, p, s, kv, cursor, tmem, q, qr, v, k):
+        # QK peeks one KV ahead. Only the PV consumer below releases its slot.
+        stage = cursor.index
+        with s.produce():
+            cute.arch.mbarrier_wait(kv.full_barrier(stage), cursor.phase)
+            tcgen05_after_thread_sync()
+            acc = cute.make_tensor(tmem.view("S", 0, write=True, by="umma"), p.s_layout)
+            if self.has_rope:
+                tmem.access("Qr", 0, read=True, by="umma")
+                _umma(p.sd_mma, acc, qr, k[None, None, None, stage], False)
+            tmem.access("Qv", 0, read=True, by="umma")
+            _umma(p.sd_mma, acc, q, v[None, None, None, stage], self.has_rope)
+        advance_state(cursor, 1)
+        return s, cursor
+
+    def _pv(self, p, tmem, prob, vt, stage, split, accumulate):
+        acc = cute.make_tensor(tmem.view("O", split, write=True, by="umma"), p.o_layout)
+        _umma(p.pv_mma, acc, prob, vt[split][None, None, None, stage], accumulate)
+
+    def _values(self, p, o, p_ready, kv, tmem, prob, vt, accumulate):
+        with p_ready.consume() as ph, kv.consume() as vh:
+            ph.access(read=True, by="umma")
+            vh.access("Vt", read=True, by="umma")
+            for split in range(2):
+                with o.produce(split):
+                    self._pv(p, tmem, prob[None, None, None, ph.index], vt, vh.index, split, accumulate)
+        return o, p_ready, kv
+
+    @role(9, regs=112, cta="leader")
+    @cute.jit
+    def mma(
+        self,
+        p: MlaGather4Params,
+        *,
+        kv: Consumer,
+        qv: Consumer,
+        qr: Consumer,
+        utccp_bar: Barriers,
+        p_ready: Consumer,
+        s: Producer,
+        o: Producer,
+        tmem: Tmem,
+        work: WorkCursor,
+    ):
+        q = _ts_fragment(p.sd_mma, tmem, "Qv", p.qv_layout)
+        qr_frag = _ts_fragment(p.sd_mma, tmem, "Qr", p.qr_layout) if const_expr(self.has_rope) else None
+        v = p.sd_mma.make_fragment_B(self.buffer("V"))
+        k = p.sd_mma.make_fragment_B(self.buffer("K")) if const_expr(self.has_rope) else None
+        prob = p.pv_mma.make_fragment_A(self.buffer("P"))
+        vt0 = self.buffer("Vt")
+        vt = [p.pv_mma.make_fragment_B(cute.make_tensor(vt0.iterator + 8192 * j, vt0.layout)) for j in range(2)]
+        cursor = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, stages=4)
+        phase = Int32(0)
+        blocks = p.indices.shape[2] // 64
+        while work.valid:
+            for part in cutlass.range_constexpr(2):
+                with qv.consume() as h:
+                    addr = tmem.view("Qv", 0, write=True, by="umma").toint() + part * 64
+                    _copy_q(addr, h.view(read=True, by="umma"), 64, 2)
+            if const_expr(self.has_rope):
+                with qr.consume() as rh:
+                    addr = tmem.view("Qr", 0, write=True, by="umma").toint()
+                    _copy_q(addr, rh.view(read=True, by="umma"), 32, 1)
+            with cute.arch.elect_one():
+                tcgen05.commit(utccp_bar, cta_group=self.cluster.cta_group)
+            cute.arch.mbarrier_wait(utccp_bar, phase)
+            tcgen05_after_thread_sync()
+            phase ^= 1
+            s, cursor = self._score(p, s, kv, cursor, tmem, q, qr_frag, v, k)
+            if const_expr(not self.store_p):
+                for step in cutlass.range(blocks - 1, unroll=1):
+                    s, cursor = self._score(p, s, kv, cursor, tmem, q, qr_frag, v, k)
+                    o, p_ready, kv = self._values(p, o, p_ready, kv, tmem, prob, vt, step != 0)
+                o, p_ready, kv = self._values(p, o, p_ready, kv, tmem, prob, vt, True)
+            else:
+                for g in cutlass.range(blocks // 2, unroll=1):
+                    s, cursor = self._score(p, s, kv, cursor, tmem, q, qr_frag, v, k)
+                    with p_ready.consume() as ph, kv.consume() as vh:
+                        ph.access(read=True, by="umma")
+                        vh.access("Vt", read=True, by="umma")
+                        hi = prob[None, None, None, ph.index]
+                        h0 = o.acquire(0)
+                        self._pv(p, tmem, hi, vt, vh.index, 0, g != 0)
+                        h1 = o.acquire(1)
+                        self._pv(p, tmem, hi, vt, vh.index, 1, g != 0)
+                    if g < blocks // 2 - 1:
+                        s, cursor = self._score(p, s, kv, cursor, tmem, q, qr_frag, v, k)
+                    with p_ready.consume() as ph, kv.consume() as vh:
+                        ph.access(read=True, by="umma")
+                        vh.access("Vt", read=True, by="umma")
+                        lo = prob[None, None, None, ph.index]
+                        self._pv(p, tmem, lo, vt, vh.index, 0, True)
+                        h0.commit()
+                        self._pv(p, tmem, lo, vt, vh.index, 1, True)
+                        h1.commit()
+            work.advance()
+        return kv, qv, qr, p_ready, s, o, work
+
+    @cute.jit
+    def _load_and_mask_scores(self, s, bitmask, tmem, ld, tS0, tS1, r_shape, exchange, pair_idx, tid, half):
+        """Load the retained and exchanged 32-column halves in warp-specific order."""
+        r = cute.make_rmem_tensor(r_shape, Float32)
+        peer = cute.make_rmem_tensor(r_shape, Float32)
+        with bitmask.consume(skip_fence="both", reason=BOTH_FENCES_COVERED) as bm:
+            mask = bm.view(read=True)[half]
+        with s.consume():
+            tmem.access("S", 0, read=True, by="threads")
+            cute.copy(ld, tS0, r)
+            cute.copy(ld, tS1, peer)
+        peer_vec = cute.make_tensor(peer.iterator, cute.make_layout((4, 8)))
+        cute.autovec_copy(peer_vec, exchange[None, tid ^ 64, None])
+        self.pair_bar[pair_idx].sync(skip_fence="both", reason=BOTH_FENCES_COVERED)
+        cute.autovec_copy(exchange[None, tid, None], peer_vec)
+        for j in cutlass.range_constexpr(0, 32, 2):
+            r[j], r[j + 1] = cute.arch.add_packed_f32x2((r[j], r[j + 1]), (peer[j], peer[j + 1]))
+        if mask != Uint32(0xFFFFFFFF):
+            for j in cutlass.range_constexpr(32):
+                r[j] = r[j] if ((mask >> j) & 1) != 0 else -Float32.inf
+        return s, bitmask, r
+
+    @cute.jit
+    def _exp_and_store_p(self, r, safe_max, scale_log2, p_ready, st, tP):
+        for i in cutlass.range_constexpr(0, 32, 2):
+            centered = cute.arch.sub_packed_f32x2((r[i], r[i + 1]), (safe_max, safe_max))
+            a, b = cute.arch.mul_packed_f32x2(centered, (scale_log2, scale_log2))
+            r[i] = cute.math.exp2(a, fastmath=True)
+            r[i + 1] = cute.math.exp2(b, fastmath=True)
+        rP = cute.make_rmem_tensor_like(r, BFloat16)
+        rP.store(r.load().to(BFloat16))
+        with p_ready.produce(skip_fence="both", reason=BOTH_FENCES_COVERED) as ph:
+            ph.access(write=True)
+            cute.copy(st, st.retile(rP), tP[None, None, None, ph.index])
+        return p_ready
+
+    @role(range(4), regs=176)
+    @cute.jit
+    def softmax(
+        self,
+        p: MlaGather4Params,
+        *,
+        s: Consumer,
+        bitmask: Consumer,
+        p_ready: Producer,
+        stats: Producer,
+        final_stats: Producer,
+        work: WorkCursor,
+        tmem: Tmem,
+        me: Local,
+    ):
+        """Softmax role: sum dual-GEMM halves, update exact running max/sum, emit BF16 ``P``."""
+        tid = me.tmem_row
+        row, half = tid % 64, tid // 64
+        head = self.cluster.rank() * 64 + row
+        pair_idx = me.warp % 2
+
+        # One ld per 32-column half, not the full dual-GEMM 64-column layout.
+        half_layout = _layout_e_tmem(64)
+        tSAcc0 = cute.make_tensor(tmem.ptr("S") + half * 32, half_layout)[(None, None), 0, 0]
+        tSAcc1 = cute.make_tensor(tmem.ptr("S") + (1 - half) * 32, half_layout)[(None, None), 0, 0]
+        atom_ld = cute.make_copy_atom(tcgen05.copy.Ld32x32bOp(tcgen05.copy.Repetition(32)), Float32)
+        tiled_ld = tcgen05.make_tmem_copy(atom_ld, tSAcc0)
+        ld = tiled_ld.get_slice(tid)
+        tS0 = ld.partition_S(tSAcc0)
+        tS1 = ld.partition_S(tSAcc1)
+        r_shape = ld.partition_D(cute.make_identity_tensor(tSAcc0.shape)).shape
+
+        atom_st = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), BFloat16, num_bits_per_copy=128)
+        st = cute.make_tiled_copy_D(atom_st, tiled_ld).get_slice(tid)
+        smem_p = cute.composition(self.buffer("P"), cute.make_ordered_layout((64, 64, self.pstages), order=(0, 1, 2)))
+        tP = st.partition_D(smem_p)
+
+        exchange = self.buffer("exchange")
+        row_max_buf = self.buffer("row_max")
+        blocks = p.indices.shape[2] // 64
+        groups = blocks // 2
+        scale_log2 = p.scale * math.log2(math.e)
+        tmem.skip_teardown_drain("store", reason="softmax only loads score accumulators")
+
+        while work.valid:
+            token, _, batch = work.item
+            b64, t64 = Int64(batch), Int64(token)
+            running_max = Float32(-Float32.inf)
+            running_sum = Float32(0.0)
+
+            if const_expr(not self.store_p):
+                for step in cutlass.range(blocks // 2, unroll=1):
+                    for parity in cutlass.range_constexpr(2):
+                        stat = stats.acquire(skip_fence="both", reason=BOTH_FENCES_COVERED)
+                        s, bitmask, r = self._load_and_mask_scores(
+                            s, bitmask, tmem, ld, tS0, tS1, r_shape, exchange, pair_idx, tid, half
+                        )
+                        local_max = (
+                            cute.make_tensor(r.iterator, cute.make_layout(32))
+                            .load()
+                            .reduce(cute.ReductionOp.MAX, running_max, 0)
+                        )
+                        xcol = 2 * parity
+                        row_max_buf[row, xcol + half] = local_max
+                        self.pair_bar[pair_idx].sync(skip_fence="both", reason=BOTH_FENCES_COVERED)
+                        new_max = cute.arch.fmax(row_max_buf[row, xcol], row_max_buf[row, xcol + 1])
+                        safe_max = new_max if new_max != -Float32.inf else Float32(0.0)
+                        delta = (running_max - safe_max) * scale_log2
+                        acc_scale = cute.math.exp2(delta)
+                        running_max = new_max
+                        if half == 0:
+                            stat.view(write=True)[row] = acc_scale
+                        stat.commit()
+                        p_ready = self._exp_and_store_p(r, safe_max, scale_log2, p_ready, st, tP)
+                        running_sum = self._accumulate_row_sum_32(r, running_sum * acc_scale)
+            else:
+                for step in cutlass.range(groups, unroll=1):
+                    group = groups - 1 - step
+                    stat = stats.acquire(skip_fence="both", reason=BOTH_FENCES_COVERED)
+                    s, bitmask, r_hi = self._load_and_mask_scores(
+                        s, bitmask, tmem, ld, tS0, tS1, r_shape, exchange, pair_idx, tid, half
+                    )
+                    local_max = (
+                        cute.make_tensor(r_hi.iterator, cute.make_layout(32))
+                        .load()
+                        .reduce(cute.ReductionOp.MAX, running_max, 0)
+                    )
+                    # Synchronize the pair before loading r_lo so neither partner overwrites
+                    # exchange while the other still reads r_hi's lane-half exchange slot.
+                    self.pair_bar[pair_idx].sync(skip_fence="both", reason=BOTH_FENCES_COVERED)
+                    s, bitmask, r_lo = self._load_and_mask_scores(
+                        s, bitmask, tmem, ld, tS0, tS1, r_shape, exchange, pair_idx, tid, half
+                    )
+                    local_max = (
+                        cute.make_tensor(r_lo.iterator, cute.make_layout(32))
+                        .load()
+                        .reduce(cute.ReductionOp.MAX, local_max, 0)
+                    )
+                    row_max_buf[row, half] = local_max
+                    # The previous pair's TMA store may still read P[0:2].
+                    bulk_wait_group(0, read=True)
+                    self.save_bar.sync(skip_fence="both", reason=BOTH_FENCES_COVERED)
+                    new_max = cute.arch.fmax(row_max_buf[row, 0], row_max_buf[row, 1])
+                    safe_max = new_max if new_max != -Float32.inf else Float32(0.0)
+                    delta = (running_max - safe_max) * scale_log2
+                    acc_scale = cute.math.exp2(delta)
+                    running_max = new_max
+                    if half == 0:
+                        stat.view(write=True)[row] = acc_scale
+                    stat.commit()
+                    if (half == 0) & (head < self.nheads):
+                        p.row_max[b64, t64, Int64(group), Int64(head)] = safe_max
+                    p_ready = self._exp_and_store_p(r_hi, safe_max, scale_log2, p_ready, st, tP)
+                    running_sum = self._accumulate_row_sum_32(r_hi, running_sum * acc_scale)
+                    p_ready = self._exp_and_store_p(r_lo, safe_max, scale_log2, p_ready, st, tP)
+                    running_sum = self._accumulate_row_sum_32(r_lo, running_sum)
+                    # p_ready supplied the per-writer async proxy fence. PV and TMA
+                    # can read the same two slots. Refill waits for both readers.
+                    self.save_bar.sync(skip_fence="both", reason=BOTH_FENCES_COVERED)
+                    if me.warp == 0:
+                        gp = cute.local_tile(p.p_view[None, None, token, batch], (64, 64), (self.cluster.rank(), None))
+                        sm, gm = tma_partition_tiles(p.p_atom, smem_p, gp, tile_rank=2)
+                        cute.copy(p.p_atom, sm[None, 0], gm[None, 2 * group + 1])
+                        cute.copy(p.p_atom, sm[None, 1], gm[None, 2 * group])
+                    bulk_commit_group()
+                bulk_wait_group(0, read=True)
+
+            with final_stats.produce(skip_fence="both", reason=BOTH_FENCES_COVERED) as f:
+                data = f.view(write=True)
+                data[row, half + 1] = running_sum
+                if half == 0:
+                    data[row, 0] = running_max
+            work.advance()
+        return s, bitmask, p_ready, stats, final_stats, work
+
+    # -------------------------------------------------------------------------
+    # Correction / epilogue role (warps 4-7): rescale O, merge sink, store O/LSE
+    # -------------------------------------------------------------------------
+
+    @role(range(4, 8), regs=128)
+    @cute.jit
+    def correction(
+        self,
+        p: MlaGather4Params,
+        *,
+        stats: Consumer,
+        final_stats: Consumer,
+        o: Consumer,
+        work: WorkCursor,
+        tmem: Tmem,
+        me: Local,
+    ):
+        """Correction/epilogue role: rescale TMEM ``O``, merge sink into ``LSE``, store ``O``/``O_lo``."""
+        tid = me.tmem_row
+        row, half = tid % 64, tid // 64
+        head = self.cluster.rank() * 64 + row
+        tiles = [cute.make_tensor(tmem.ptr("O", k), p.o_layout)[(None, None), 0, 0] for k in range(2)]
+        atom_ld = cute.make_copy_atom(tcgen05.copy.Ld32x32bOp(tcgen05.copy.Repetition(32)), Float32)
+        atom_st = cute.make_copy_atom(tcgen05.copy.St32x32bOp(tcgen05.copy.Repetition(32)), Float32)
+        ld = tcgen05.make_tmem_copy(atom_ld, tiles[0]).get_slice(tid)
+        st = tcgen05.make_tmem_copy(atom_st, tiles[0]).get_slice(tid)
+        src = [ld.partition_S(tile) for tile in tiles]
+        dst = [st.partition_D(tile) for tile in tiles]
+        r_shape = ld.partition_D(cute.make_identity_tensor(tiles[0].shape))[None, None, 0].shape
+        epochs = p.indices.shape[2] // 128 if const_expr(self.store_p) else p.indices.shape[2] // 64
+
+        while work.valid:
+            token, _, batch = work.item
+            b64, t64, h64 = Int64(batch), Int64(token), Int64(head)
+            with stats.consume():  # Nothing precedes the first PV.
+                pass
+            for _ in cutlass.range(epochs - 1, unroll=1):
+                with stats.consume() as sh:
+                    factor = sh.view(read=True)[row]
+                rescale = cute.arch.vote_ballot_sync(factor < 1.0) != 0
+                for split in cutlass.range_constexpr(2):
+                    with o.consume(split):
+                        if rescale:
+                            tmem.access("O", split, read=True, write=True)
+                            for chunk in cutlass.range_constexpr(4):
+                                r = cute.make_rmem_tensor(r_shape, Float32)
+                                cute.copy(ld, src[split][None, None, chunk], r)
+                                for i in cutlass.range_constexpr(0, 32, 2):
+                                    r[i], r[i + 1] = cute.arch.mul_packed_f32x2((r[i], r[i + 1]), (factor, factor))
+                                cute.copy(st, r, dst[split][None, None, chunk])
+
+            with final_stats.consume() as f:
+                data = f.view(read=True)
+                raw_max = data[row, 0]
+                denom = data[row, 1] + data[row, 2]
+            row_max_nat = raw_max * p.scale
+            has_keys = denom > 0.0
+            correction = Float32(1.0)
+            sink_nat = -Float32.inf
+            if const_expr(self.has_sink):
+                if head < self.nheads:
+                    sink_nat = Float32(p.sink[h64])
+                if has_keys:
+                    if sink_nat == Float32.inf:
+                        correction = Float32(0.0)
+                        denom = Float32(1.0)
+                        row_max_nat = Float32.inf
+                    elif sink_nat > row_max_nat:
+                        correction = cute.math.exp2((row_max_nat - sink_nat) * math.log2(math.e), fastmath=True)
+                        denom = denom * correction + 1.0
+                        row_max_nat = sink_nat
+                    elif sink_nat != -Float32.inf:
+                        denom += cute.math.exp2((sink_nat - row_max_nat) * math.log2(math.e), fastmath=True)
+            scale = cute.arch.rcp_approx(denom) * correction if has_keys else Float32(0.0)
+            if (half == 0) & (head < self.nheads):
+                lse = sink_nat
+                if has_keys:
+                    lse = (
+                        Float32.inf
+                        if row_max_nat == Float32.inf
+                        else row_max_nat + cute.math.log2(denom, fastmath=True) * math.log(2.0)
+                    )
+                p.lse[b64, t64, h64] = lse
+                if const_expr(self.store_bwd_stats):
+                    p.bwd_max[b64, t64, h64] = raw_max
+                    p.bwd_inv_sum[b64, t64, h64] = scale
+            for split in cutlass.range_constexpr(2):
+                with o.consume(split):
+                    tmem.access("O", split, read=True)
+                    for chunk in cutlass.range_constexpr(4):
+                        tile = src[split][None, None, chunk]
+                        r = cute.make_rmem_tensor(r_shape, Float32)
+                        cute.copy(ld, tile, r)
+                        if head < self.nheads:
+                            rflat = cute.make_tensor(r.iterator, cute.make_layout(32))
+                            scaled = rflat.load() * scale
+                            hi = scaled.to(BFloat16)
+                            col_chunk = half * 8 + split * 4 + chunk
+                            out = cute.local_tile(p.out[b64, t64, h64, None], (32,), (col_chunk,))
+                            out.store(hi)
+                            if const_expr(self.store_o_lo):
+                                lo = cute.local_tile(p.o_lo[b64, t64, h64, None], (32,), (col_chunk,))
+                                lo.store((scaled - hi.to(Float32)).to(BFloat16))
+            work.advance()
+        return stats, final_stats, o, work
+
+
+@jit_cache
+def compile_sparse_mla_fwd_gather4(op: SparseMlaFwdGather4Kernel):
+    """Compile once per protocol, not per batch, sequence length, or gather length."""
+    target = get_compile_target()
+    b, sq, sk = cute.sym_int(), cute.sym_int(), cute.sym_int()
+    top_k = cute.sym_int(divisibility=128)
+    h = op.nheads
+
+    def aligned(shape):
+        return make_fake_strided_tensor(BFloat16, shape, stride_divisibility=8)
+
+    def output(shape):
+        # Fresh contiguous O/O_lo (D=512) and P (K divisible by 128) have 32-byte
+        # aligned rows, enabling STG.E.ENL2.256 and satisfying the P TMA store.
+        return make_fake_strided_tensor(BFloat16, shape, stride_divisibility=16)
+
+    qo, kv = (b, sq, h, 512), (b, sk, 1, 512)
+    cu = make_fake_compact_tensor(Int32, (cute.sym_int(),), assumed_align=4) if op.varlen else None
+    return compile_tvm_ffi(
+        op,
+        aligned(qo),
+        aligned(kv),
+        make_fake_strided_tensor(Int32, (b, sq, top_k), stride_divisibility=8),
+        aligned((b, sq, h, 64)) if op.has_rope else None,
+        aligned((b, sk, 1, 64)) if op.has_rope else None,
+        cu,
+        cu,
+        make_fake_strided_tensor(op.sink_dtype, (h,), contiguous_dim=None) if op.has_sink else None,
+        output(qo),
+        make_fake_strided_tensor(Float32, (b, sq, h)),
+        output((b, sq, h, top_k)) if op.store_p else None,
+        make_fake_strided_tensor(Float32, (b, sq, cute.sym_int(), h)) if op.store_p else None,
+        output(qo) if op.store_o_lo else None,
+        make_fake_strided_tensor(Float32, (b, sq, h)) if op.store_bwd_stats else None,
+        make_fake_strided_tensor(Float32, (b, sq, h)) if op.store_bwd_stats else None,
+        Float32(1.0),
+        name="sparse_mla_fwd_gather4",
+        opt_level=3,
+        gpu_arch=target.gpu_arch,
+    )
+
+
+def supports_gather4_mla_fwd(
+    kv_latent: torch.Tensor, k_rope: torch.Tensor | None, kv_indices: torch.Tensor, *, varlen: bool
+) -> bool:
+    """Check extra gather4 layout requirements without reading device data.
+
+    Index loads use 32-byte vectors. Both KV maps flatten batch and token into
+    a signed int32 row coordinate with a single row pitch. The common launcher
+    separately validates the BF16 operands and allocates contiguous P.
+    """
+    if not GATHER4_AVAILABLE:
+        return False
+    rank = 3 if varlen else 4
+    if kv_indices.ndim != rank - 1 or kv_indices.dtype != torch.int32 or kv_indices.stride(-1) != 1:
+        return False
+    if kv_indices.data_ptr() % 32 or any(s % 8 for s in kv_indices.stride()[:-1]):
+        return False
+    if kv_latent.ndim != rank or math.prod(kv_latent.shape[:-2]) > 2**31 - 1:
+        return False
+    for x in (kv_latent, k_rope):
+        if x is None:
+            continue
+        if x.ndim != rank or not 0 < x.stride(-3) < 2**39:  # TMA byte strides must fit in 40 bits.
+            return False
+        if not varlen and x.shape[0] > 1 and x.stride(0) != x.shape[1] * x.stride(1):
+            return False
+    return True
+
+
+def sparse_mla_fwd_gather4(
+    q_latent: torch.Tensor,
+    kv_latent: torch.Tensor,
+    kv_indices: torch.Tensor,
+    *,
+    q_rope: torch.Tensor | None = None,
+    k_rope: torch.Tensor | None = None,
+    softmax_scale: float | None = None,
+    causal: bool = False,
+    attention_sink: torch.Tensor | None = None,
+    cu_seqlens_q: torch.Tensor | None = None,
+    cu_seqlens_k: torch.Tensor | None = None,
+    return_p: bool = False,
+    bwd_recompute_p: bool = True,
+    save_o_lo: bool | None = None,
+    bwd_max: torch.Tensor | None = None,
+    bwd_inv_sum: torch.Tensor | None = None,
+    checked: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    """Launch the dual-GEMM gather4 pair directly for ``65 <= H <= 128``.
+
+    See :func:`sparse_mla_fwd` for the result contract and the sequential
+    fallback used for recompute-P training and unsupported gather layouts.
+    """
+    result, scale, save, low, varlen, h, empty = _validate_and_allocate_mla_fwd(
+        q_latent,
+        kv_latent,
+        kv_indices,
+        q_rope=q_rope,
+        k_rope=k_rope,
+        softmax_scale=softmax_scale,
+        attention_sink=attention_sink,
+        cu_seqlens_q=cu_seqlens_q,
+        cu_seqlens_k=cu_seqlens_k,
+        return_p=return_p,
+        bwd_recompute_p=bwd_recompute_p,
+        save_o_lo=save_o_lo,
+        bwd_max=bwd_max,
+        bwd_inv_sum=bwd_inv_sum,
+        max_heads=128,
+        allow_int64_indices=False,
+        fn_name="sparse_mla_fwd_gather4",
+    )
+    if h < 65:
+        raise ValueError(f"expected 65 <= H <= 128, got {h}")
+    if empty:
+        return result
+    if not supports_gather4_mla_fwd(kv_latent, k_rope, kv_indices, varlen=varlen):
+        raise ValueError("gather4 requires 32-byte aligned index rows and uniformly pitched int32-addressable KV rows")
+    out, lse, p, maxima, o_lo = result
+    target = detect_cuda_compile_target(q_latent.device.index)
+    sink_type = None if attention_sink is None else cute_dtype(attention_sink.dtype).cute_type
+    op = SparseMlaFwdGather4Kernel.get_or_build(
+        h,
+        q_rope is not None,
+        causal,
+        varlen,
+        save,
+        low,
+        sink_type,
+        store_bwd_stats=bwd_max is not None,
+        checked=checked,
+    )
+    with compile_target_scope(target):
+        kernel = compile_sparse_mla_fwd_gather4(op)
+    with torch.cuda.device_of(q_latent):
+        kernel(
+            _as_varlen_batched(q_latent, varlen),
+            _as_varlen_batched(kv_latent, varlen),
+            _as_varlen_batched(kv_indices, varlen),
+            _as_varlen_batched(q_rope, varlen),
+            _as_varlen_batched(k_rope, varlen),
+            cu_seqlens_q,
+            cu_seqlens_k,
+            attention_sink,
+            _as_varlen_batched(out, varlen),
+            _as_varlen_batched(lse, varlen),
+            _as_varlen_batched(p, varlen),
+            _as_varlen_batched(maxima, varlen),
+            _as_varlen_batched(o_lo, varlen),
+            _as_varlen_batched(bwd_max, varlen),
+            _as_varlen_batched(bwd_inv_sum, varlen),
+            scale,
+        )
+    return result
