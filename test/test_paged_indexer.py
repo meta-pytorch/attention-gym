@@ -239,6 +239,73 @@ def test_workspace_reused_across_slabs():
     assert_paged_indexer_selection(args, actual, 7)
 
 
+@pytest.mark.parametrize(
+    "candidates,topk,mode",
+    [(300, 17, "neg_boundary"), (5000, 131, "zero_boundary"), (600, 23, "low_mantissa_and_signed_zero")],
+)
+def test_triton_radix_topk_boundary_ties_and_signs(candidates, topk, mode):
+    """8-bit MSB radix matches exact tie-breaking across all 4 bytes, signs, and signed zeros."""
+    args = list(make_paged_indexer_test_inputs((1,), (4 * candidates,), heads=2, head_dim=16, page_size=64))
+    q, k_cache, w, table, _, _ = args
+    q.zero_()
+    q[0, 0, 0] = 1.0  # head 0 reads dim 0 (negative weight -> negative scores)
+    q[0, 1, 1] = 1.0  # head 1 reads dim 1 (positive weight -> positive scores)
+    w[0, 0] = -1.0
+    w[0, 1] = 1.0
+    k_cache.zero_()
+    flat_ids = torch.arange(candidates, device="cuda")
+    pages = table[0, flat_ids // 64].long()
+    slots = flat_ids % 64
+    if mode == "neg_boundary":
+        # 5 positive (+2), 5 zero (0), many tied at -1 (boundary), rest at -2.
+        k_cache[pages, slots, 1] = torch.where(flat_ids % 60 == 0, 2.0, 0.0).to(k_cache.dtype)
+        k_cache[pages, slots, 0] = torch.where(
+            (flat_ids % 60 == 0) | (flat_ids % 60 == 1),
+            0.0,
+            torch.where(flat_ids % 2 == 0, 1.0, 2.0),
+        ).to(k_cache.dtype)
+        strict = [i for i in range(candidates) if i % 60 in (0, 1)]
+        boundary = [i for i in range(candidates) if i % 60 not in (0, 1) and i % 2 == 0]
+    elif mode == "zero_boundary":
+        # 100 positive (+2), many tied at 0 (boundary), rest negative (-1).
+        k_cache[pages, slots, 1] = torch.where(flat_ids % 50 == 0, 2.0, 0.0).to(k_cache.dtype)
+        k_cache[pages, slots, 0] = torch.where((flat_ids % 50 != 0) & (flat_ids % 3 == 0), 1.0, 0.0).to(k_cache.dtype)
+        strict = [i for i in range(candidates) if i % 50 == 0]
+        boundary = [i for i in range(candidates) if i % 50 != 0 and i % 3 != 0]
+    else:
+        # Exercise low-byte splits (same exponent byte, differing only in low mantissa bits)
+        # alongside mixed +0.0 / -0.0 keys.
+        q[0, 1, 1] = 1.0
+        q[0, 1, 2] = 1.0
+        w[0, 0] = -1.0
+        w[0, 1] = 1.0
+        # 10 candidates at 1.0 + 2^-6, 30 tied at 1.0 + 2^-7 (boundary), rest at 1.0 or +/-0.0.
+        k_cache[pages, slots, 1] = torch.where(flat_ids % 10 == 0, 1.0, 0.0).to(k_cache.dtype)
+        k_cache[pages, slots, 2] = torch.where(
+            flat_ids % 60 == 0,
+            2.0**-6,
+            torch.where(flat_ids % 20 == 0, 2.0**-7, 0.0),
+        ).to(k_cache.dtype)
+        # Flip sign of zero on odd non-multiple-of-10 ids via negative-zero weights/keys.
+        k_cache[pages, slots, 0] = torch.where((flat_ids % 10 != 0) & (flat_ids % 2 == 1), -0.0, 0.0).to(k_cache.dtype)
+        strict = [i for i in range(candidates) if i % 60 == 0]
+        boundary = [i for i in range(candidates) if i % 60 != 0 and i % 20 == 0]
+    expected = torch.tensor([sorted(strict + boundary[: topk - len(strict)])], device="cuda", dtype=torch.int32)
+    actual = paged_lightning_indexer(*args, topk=topk, kernel_options={"backend": "triton"})
+    assert torch.equal(actual, expected)
+
+
+def test_aligned_triton_paged_score_reuses_compile(triton_compiles):
+    """Non-TMA aligned paged_score_kernel (page_size=13) reuses one compile across batch sizes."""
+    for batch, extra in [(1, 0), (16, 13), (17, 26)]:
+        candidates = 260 + extra
+        args = make_paged_indexer_test_inputs((1,) * batch, (4 * candidates,) * batch, page_size=13)
+        out = paged_lightning_indexer(*args, topk=7, kernel_options={"backend": "triton"})
+        assert_paged_indexer_selection(args, out, 7)
+    assert triton_compiles["paged_score_kernel"] == 1
+    assert triton_compiles["paged_radix_topk_kernel"] == 1
+
+
 @pytest.mark.skipif(
     os.environ.get("ATTN_GYM_RUN_LARGE_INDEXER_TESTS") != "1",
     reason="set ATTN_GYM_RUN_LARGE_INDEXER_TESTS=1 for the 4 GiB active-offset test",
