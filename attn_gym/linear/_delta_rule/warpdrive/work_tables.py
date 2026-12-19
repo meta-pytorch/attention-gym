@@ -134,6 +134,11 @@ DEFAULT_LOG2_THRESHOLD = -10.0 / math.log(2.0)
 # ---- order phase -----------------------------------------------------------------------------
 ORDER_THREADS = 1024
 ORDER_ELEMENTS = 4
+# A uniform uncut table spreads its rows over up to this many CTAs of this many writing
+# threads: each CTA also rechecks the offsets, so the cap bounds that redundant work. At
+# B=128 decode (GB200) the parallel table took 16.9 -> 5.1 us.
+UNCUT_TABLE_CTAS = 16
+UNCUT_TABLE_ROWS = ORDER_THREADS // 2
 ORDER_CAPACITY = ORDER_THREADS * ORDER_ELEMENTS  # past this the rows copy through unsorted
 # A backward's prologue adds one CTA per this many gate cotangent stores, up to the cap, to
 # zero the inactive capacity rows.
@@ -1493,6 +1498,17 @@ def compact_sequences(
 
 
 @cute.jit
+def zero_scheduler(mScheduler: cute.Tensor | None, tidx: Int32):
+    """Thread 0 zeroes the persistent scheduler counters, when passed."""
+    if cutlass.const_expr(mScheduler is not None):
+        if tidx == 0:
+            si = Int32(0)
+            while si < mScheduler.shape[0]:
+                mScheduler[si] = Int32(0)
+                si = si + Int32(1)
+
+
+@cute.jit
 def order_body(
     source: cutlass.Constexpr[str],
     b_t: cutlass.Constexpr[int],
@@ -1522,13 +1538,7 @@ def order_body(
     CTA) and past ``ORDER_CAPACITY`` the rows copy through unsorted. ``sKey`` / ``sIdx`` hold
     ``ORDER_CAPACITY`` Int32 and ``sSpread`` two. One CTA of ``ORDER_THREADS`` threads, all of
     which must call it (CTA barriers inside)."""
-    # ---- zero the scheduler counters ---------------------------------------------------------
-    if cutlass.const_expr(mScheduler is not None):
-        if tidx == 0:
-            si = Int32(0)
-            while si < mScheduler.shape[0]:
-                mScheduler[si] = Int32(0)
-                si = si + Int32(1)
+    zero_scheduler(mScheduler, tidx)
 
     # The uncut table emits no item for a sequence without tokens (unless its fresh paged slot
     # needs clearing), so padded cu_seqlens cost neither sort slots nor main-kernel tiles.
@@ -1803,16 +1813,69 @@ class WorkTableArgs:
 class WorkTable(TablePrologue):
     """The main kernels' table prologue (:func:`launch_work_table`): block 0 orders the
     ``source`` rows (:func:`order_body`), and block 1 (bound ``rows``) builds the chunk row
-    table of ``rows_b_t``-token chunks on its first warp."""
+    table of ``rows_b_t``-token chunks on its first warp. With ``parallel_uncut``, all blocks
+    emit the already ordered rows when the chunk counts are uniform and positive."""
 
     NAME = "wd_work_table"
 
-    def __init__(self, source: str, b_t: int, num_ctas: int, rows_b_t: int):
+    def __init__(self, source: str, b_t: int, num_ctas: int, rows_b_t: int, parallel_uncut: bool = False):
         self.source, self.b_t, self.num_ctas, self.rows_b_t = source, b_t, num_ctas, rows_b_t
+        self.parallel_uncut = parallel_uncut
         super().__init__()
+
+    def launch(self, args, stream) -> None:
+        if not self.parallel_uncut:
+            return super().launch(args, stream)
+        items = Int32(args.cu_seqlens.shape[0] - 1) * args.n_heads_out
+        blocks = cutlass.max(1, cutlass.min(UNCUT_TABLE_CTAS, cute.ceil_div(items, UNCUT_TABLE_ROWS)))
+        self.launch_with(self.launch_config(grid=(blocks, 1, 1)), stream, args)
+
+    @cute.jit
+    def emit_uniform_rows(self, a: WorkTableArgs, tidx: Int32):
+        """Emit the uncut table in parallel if every sequence has the same positive chunk count.
+
+        Each CTA makes the same decision from the checked offsets, with no host readback.
+        Empty or unequal work leaves compaction and longest-first ordering to CTA 0.
+        """
+        n_batch = Int32(a.cu_seqlens.shape[0]) - Int32(1)
+        spread = self.buffer("spread")
+        if tidx == 0:
+            spread[0] = Int32(0)
+        cute.arch.barrier()
+        first_end = cu_at(a.cu_seqlens, cutlass.min(n_batch, 1))  # the first sequence starts at zero
+        chunks = cute.ceil_div(first_end, self.b_t)
+        order = chunks == 0
+        for b in cutlass.range(tidx, n_batch, ORDER_THREADS, unroll=1):
+            order = order or chunks_of(self.b_t, a.cu_seqlens, b) != chunks
+        ballot = cute.arch.vote_ballot_sync(order)
+        if ballot != 0 and tidx % WARP_SIZE == 0:
+            cute.arch.atomic_max(spread.iterator, Int32(1))
+        cute.arch.barrier()
+        uniform = spread[0] == 0
+        cute.arch.barrier()  # order_body may now reuse spread
+        if uniform:
+            block = Int32(cute.arch.block_idx()[0])
+            n = a.n_heads_out * n_batch
+            if block == 0:
+                zero_scheduler(a.scheduler, tidx)
+                if tidx == 0:
+                    a.work_count[0] = n
+            stride = Int32(cute.arch.grid_dim()[0]) * UNCUT_TABLE_ROWS
+            if tidx < UNCUT_TABLE_ROWS:
+                for i in cutlass.range(block * UNCUT_TABLE_ROWS + tidx, n, stride, unroll=1):
+                    write_item("uncut", self.b_t, a.n_heads_out, a.cu_seqlens, None, a.work_items, i, i, None, None)
+        return uniform
 
     @cute.jit
     def tables(self, a: WorkTableArgs, tidx: Int32):
+        if cutlass.const_expr(self.parallel_uncut):
+            if not self.emit_uniform_rows(a, tidx):
+                self.order_tables(a, tidx)
+        else:
+            self.order_tables(a, tidx)
+
+    @cute.jit
+    def order_tables(self, a: WorkTableArgs, tidx: Int32):
         if Int32(cute.arch.block_idx()[0]) == Int32(0):
             sKey, sIdx, sSpread = (self.buffer(name) for name in ("key", "idx", "spread"))
             n_batch = Int32(a.cu_seqlens.shape[0]) - Int32(1)
@@ -1859,6 +1922,7 @@ def launch_work_table(
     row_count: cute.Tensor | None = None,
     rows_b_t: cutlass.Constexpr[int] = 0,
     tail_rows: cute.Tensor | None = None,
+    commit_boundary: cutlass.Constexpr[bool] = False,
     checked: cutlass.Constexpr[bool] = False,
 ) -> None:
     """The main kernels' table prologue: check ``cu_seqlens`` against the ``tokens`` packed
@@ -1883,7 +1947,10 @@ def launch_work_table(
         row_count,
         tail_rows,
     )
-    WorkTable(source, b_t, num_ctas, rows_b_t, checked=checked).launch(args, stream)
+    # Only a plain uncut table spreads: staged sources, shared KDA prep's chunk row table and
+    # tail zeroing CTAs keep the ordered single-CTA build.
+    parallel_uncut = commit_boundary and staging is None and rows is None and tail_rows is None
+    WorkTable(source, b_t, num_ctas, rows_b_t, parallel_uncut, checked=checked).launch(args, stream)
 
 
 @cute.jit

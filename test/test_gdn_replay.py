@@ -621,6 +621,38 @@ def test_gdn_replay_prefill_transposed_reuses_pack_kernel(cuda: None, triton_com
     assert triton_compiles.get("_pack_kernel", 0) == 0
 
 
+@pytest.mark.parametrize("num_sequences", [5, 300, 2100])
+@torch.no_grad()
+def test_warpdrive_gdn_commit_uniform_pack_matches_ordered_table(cuda: None, num_sequences: int) -> None:
+    """Whole 64-token sequences commit their exit state, so a boundary-committing forward, whose
+    work table spreads uniform packs over several CTAs (past 512 and 4096 items here), matches
+    the ordered table of a plain paged forward bit for bit."""
+    from attn_gym.linear.gdn.impl.warpdrive import _paged_chunk_state_forward as wd_paged
+
+    inputs = make_gdn_test_inputs(64 * num_sequences, key_heads=1, value_heads=2, seed=131)[:5]
+    cu = torch.arange(0, 64 * num_sequences + 1, 64, device="cuda", dtype=torch.int32)
+    routes = torch.arange(1, num_sequences + 1, device="cuda", dtype=torch.int32)
+    pool = torch.randn(num_sequences + 1, 2, 128, 128, device="cuda") * 0.05
+    has_init = torch.arange(num_sequences, device="cuda") % 3 != 0
+    outputs, pools = [], []
+    # Fill fresh allocations so a table row the spread build skips cannot reuse the plain run's.
+    previous = (torch.are_deterministic_algorithms_enabled(), torch.utils.deterministic.fill_uninitialized_memory)
+    torch.use_deterministic_algorithms(True)
+    torch.utils.deterministic.fill_uninitialized_memory = True
+    try:
+        for commit in (False, True):
+            pools.append(pool.clone())
+            outputs.append(
+                wd_paged(*inputs, pools[-1], routes, cu_seqlens=cu, has_initial_state=has_init,
+                         scale=128**-0.5, batch_invariant=True, state_checkpoints=None, commit_boundary=commit)
+            )  # fmt: skip
+    finally:
+        torch.use_deterministic_algorithms(previous[0])
+        torch.utils.deterministic.fill_uninitialized_memory = previous[1]
+    assert torch.equal(outputs[0].view(torch.uint8), outputs[1].view(torch.uint8))
+    assert torch.equal(pools[0].view(torch.uint8), pools[1].view(torch.uint8))
+
+
 @pytest.mark.parametrize("packed", [False, True], ids=["dense", "packed"])
 @pytest.mark.parametrize("pool_dtype", [torch.float32, torch.bfloat16])
 @torch.no_grad()
