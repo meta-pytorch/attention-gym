@@ -164,7 +164,7 @@ def test_describe_shows_the_derived_protocol():
 
 def test_describe_shows_the_pair_protocol():
     """The pair: FA4's 2-CTA register split, the leader-only MMA, dQ over S's tail, and the dS
-    handoff joining both CTAs' compute warps and relay warps on the leader's barrier."""
+    handoff joining compute warps locally before both relays signal the leader."""
     op = FlashAttentionBackward2Cta(causal=True)
     text = op.describe()
     for line in (
@@ -176,7 +176,8 @@ def test_describe_shows_the_pair_protocol():
         "xchg  1 mbarriers",
     ):
         assert line in text, text
-    assert op.ds.scope.full_counts[0] == [2 * (8 + 1)]  # compute and relay warps of both CTAs
+    assert op.xchg.counts == [8 + 1]  # local compute warps and the peer copy
+    assert op.ds.scope.full_counts[0] == [2]  # one relay per CTA
     assert op.s.scope.empty_counts[0] == [16] and op.dq.scope.empty_counts[0] == [8]
     assert op.k.scope.tx == 2 * 128 * D * 2  # the leader arms both CTAs' halves
 

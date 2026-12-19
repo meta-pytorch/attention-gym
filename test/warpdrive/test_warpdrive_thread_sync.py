@@ -591,11 +591,11 @@ def compile_toy(op):
     return compile_tvm_ffi(op, out, name="sync_toy")
 
 
-def _ptx_findings(build, op, tmp_path):
+def _ptx_findings(build, op, tmp_path, *, count_only_offsets=()):
     """Checker findings in the PTX of an uncached compile of ``op``."""
     text = compile_ptx(tmp_path, build, op)
     sync = check_tcgen05_sync(text, teardown_barrier=TMEM_TEARDOWN_BARRIER_ID)
-    return text, sync + check_bulk_copies(text)
+    return text, sync + check_bulk_copies(text) + check_cluster_arrivals(text, count_only_offsets=count_only_offsets)
 
 
 def test_toy_hands_tmem_back_and_forth(requires_blackwell):
@@ -708,8 +708,8 @@ def test_gemm_epilogue_completes_its_loads_before_releasing_the_accumulator(requ
 
 @pytest.mark.parametrize("pair", [False, True], ids=["cta", "pair"])
 def test_fa4_bwd_ptx_is_fenced(requires_blackwell, tmp_path, pair):
-    """The pair's raw dS arrival (``signal_ds``) follows the compute role's tcgen05.ld of S,
-    whose tail the MMA role's dQ overwrites."""
+    """Compute signals xchg after its tcgen05.ld of S, whose tail dQ overwrites.
+    Only the relays publish dS at cluster scope."""
     pytest.importorskip("flash_attn.cute")
     from attn_gym.warpdrive.examples.fa4_bwd import (
         FlashAttentionBackward,
@@ -718,5 +718,8 @@ def test_fa4_bwd_ptx_is_fenced(requires_blackwell, tmp_path, pair):
     )
 
     op = FlashAttentionBackward2Cta() if pair else FlashAttentionBackward()
-    _, found = _ptx_findings(compile_fa4_bwd, op, tmp_path)
+    # dp EMPTY publishes TMEM dS to dK, not the sdS stores awaiting their proxy fence.
+    text, found = _ptx_findings(compile_fa4_bwd, op, tmp_path, count_only_offsets={op.barrier_offset("dp", "empty")})
     assert not found, "\n".join(f.describe() for f in found)
+    if pair:
+        assert "mbarrier.arrive.relaxed.cluster.shared::cluster" in text
