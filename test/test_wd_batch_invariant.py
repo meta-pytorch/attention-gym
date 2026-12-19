@@ -268,15 +268,16 @@ def _op_args(family: str, name: str, dtype) -> tuple:
     do, cu, scale = x["do"], cumulative_sequence_offsets([1000]), DIM**-0.5
     state, d_state = _states(1, seed=7)
     pool, slots = _states(2, seed=8)[0], torch.ones(1, dtype=torch.int32, device="cuda")
+    out = torch.empty_like(x["v"])
     if family == "gdn":
         return {
-            "fwd_paged": (*operands, pool, slots, None, cu, scale),
+            "fwd_paged": (*operands, pool, slots, None, cu, scale, out),
             "bwd": (*operands, do, cu, False, scale),
             "bwd_with_state": (*operands, do, state, d_state, cu, scale),
         }[name]
     dtypes = "tf32+fp16" if dtype == torch.float16 else "tf32+bf16"
     return {
-        "fwd_paged": (*operands, pool, slots, None, cu, scale, dtypes),
+        "fwd_paged": (*operands, pool, slots, None, cu, scale, out, dtypes),
         "local_bwd": (*operands, do, cu, False, scale, True, dtypes),
         "bwd_with_state": (*operands, do, cu, state, d_state, scale, True, dtypes),
         "bwd_with_exit_cotangent": (*operands, do, cu, d_state, scale, True, dtypes),
@@ -300,8 +301,11 @@ def test_pre_option_op_calls_bind_as_before(family: str, name: str) -> None:
 
     def results(*extra):
         args = _op_args(family, name, torch.bfloat16)
+        if name == "fwd_paged":  # writes its output rows and the pool
+            op(*args, *extra)
+            return args[10], args[5]
         out = op(*args, *extra)
-        return (out if isinstance(out, tuple) else (out,)) + ((args[5],) if name == "fwd_paged" else ())
+        return out if isinstance(out, tuple) else (out,)
 
     for got, want in zip(results(), results(False), strict=True):
         assert _same_bits(got, want)

@@ -21,7 +21,7 @@ import triton.language as tl
 
 from attn_gym._backends.triton.utils import launch_addressed, offset_strides, ptr_offset
 from attn_gym.linear._delta_rule.constants import DEFAULT_CHUNK_SIZE
-from attn_gym.linear._delta_rule.paged_state import validate_has_initial_state, validate_state_indices
+from attn_gym.linear._delta_rule.paged_state import tensors_overlap, validate_has_initial_state, validate_state_indices
 from attn_gym.linear._delta_rule.state_checkpoints import (
     checkpoint_writes,
     state_checkpoints_from_op_args,
@@ -35,47 +35,6 @@ from attn_gym.linear._delta_rule.validation import replay_pack_capacity
 # Host arithmetic on this value yields ``tl.constexpr`` objects, which Triton treats as
 # compile-time constants even in runtime argument slots; cast such sizes with ``int()``.
 _CHUNK_SIZE = tl.constexpr(DEFAULT_CHUNK_SIZE)
-
-
-def _packed_rows_are_disjoint(left: torch.Tensor, right: torch.Tensor) -> bool:
-    """Prove that two dense-row views of the same paged storage do not overlap."""
-
-    def row_layout(tensor: torch.Tensor) -> tuple[int, int, int, int] | None:
-        if tensor.ndim == 0 or tensor.shape[0] == 0:
-            return None
-        expected_stride = 1
-        for size, stride in reversed(tuple(zip(tensor.shape[1:], tensor.stride()[1:]))):
-            if size != 1 and stride != expected_stride:
-                return None
-            expected_stride *= size
-        element_size = tensor.element_size()
-        return (
-            tensor.storage_offset() * element_size,
-            expected_stride * element_size,
-            tensor.stride(0) * element_size,
-            tensor.shape[0],
-        )
-
-    left_layout = row_layout(left)
-    right_layout = row_layout(right)
-    if left_layout is None or right_layout is None:
-        return False
-    left_start, left_size, left_stride, left_rows = left_layout
-    right_start, right_size, right_stride, right_rows = right_layout
-    left_end = left_start + (left_rows - 1) * left_stride + left_size
-    right_end = right_start + (right_rows - 1) * right_stride + right_size
-    if left_end <= right_start or right_end <= left_start:
-        return True
-    if left_stride <= 0 or left_stride != right_stride:
-        return False
-    if left_size > left_stride or right_size > right_stride:
-        return False
-    right_offset = (right_start - left_start) % left_stride
-    return right_offset >= left_size and left_stride - right_offset >= right_size
-
-
-def _tensors_overlap(left: torch.Tensor, right: torch.Tensor) -> bool:
-    return torch._C._overlaps(left, right) and not _packed_rows_are_disjoint(left, right)
 
 
 def _token_strides(tensor: torch.Tensor) -> tuple[int, ...]:
@@ -92,13 +51,13 @@ def _validate_replay_aliases(
     and the state pool are written while the inputs and routes are still being read."""
     for index, (name, tensor) in enumerate(replay_tensors):
         for other_name, other_tensor in replay_tensors[index + 1 :]:
-            if _tensors_overlap(tensor, other_tensor):
+            if tensors_overlap(tensor, other_tensor):
                 raise ValueError(f"replay_state {name} must not alias replay_state {other_name}")
         for other_name, other_tensor in (("state_cache", state_cache), *read_only_tensors):
-            if other_tensor is not None and _tensors_overlap(tensor, other_tensor):
+            if other_tensor is not None and tensors_overlap(tensor, other_tensor):
                 raise ValueError(f"replay_state {name} must not alias {other_name}")
     for other_name, other_tensor in read_only_tensors:
-        if state_cache is not None and other_tensor is not None and _tensors_overlap(state_cache, other_tensor):
+        if state_cache is not None and other_tensor is not None and tensors_overlap(state_cache, other_tensor):
             raise ValueError(f"state_cache must not alias {other_name}")
 
 

@@ -340,6 +340,26 @@ call so that changing the batch when saving and resuming does not change the num
 
 ::: attn_gym.linear.copy_replay_tails
 
+### Caller-owned paged outputs (GDN and KDA)
+
+`paged_chunk_gdn` and `paged_chunk_kda` accept `out=`, typically a slice of a serving engine's
+preallocated output buffer, and return it. `out` is shaped like `v` in `q.dtype`. Each token's
+`[H, V]` row must be contiguous; the base and token stride must be 16-byte aligned (padding
+between token rows is allowed, overlapping rows are not), and a dense batch must pack its rows
+into one token axis. `out` must not overlap the inputs, the state cache, checkpoints or replay
+state. It may share their allocation when its token rows sit in the gaps between theirs (or theirs
+in its gaps), such as the padding between token rows of a fused projection buffer, even next to a
+`v` whose heads are spaced apart; other layouts sharing an allocation raise even when no element
+overlaps. It must not require grad, and an `out` allocated under `torch.inference_mode()` must
+be passed under it. Every call checks all of this before any state moves, under `torch.compile`
+too. A layout the kernels cannot store into raises rather than being copied. Rows past
+`cu_seqlens[-1]` are unspecified, and rows of null routes are zeroed. Each call advances `out`'s
+autograd version, so a graph that saved it raises on backward (CUDA Graph replay advances none).
+
+Warpdrive GDN and KDA without replay store into `out` directly (KDA when Q/K/V are FP16 or
+BF16). Replay (both families), the fused backend and FP32-input KDA copy their result into `out`
+once.
+
 ## Gate Transforms
 
 `gate_transform` turns a raw gate projection into the FP32 natural-log decay consumed by the

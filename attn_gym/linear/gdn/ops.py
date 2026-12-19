@@ -550,10 +550,12 @@ def paged_chunk_forward(
     batch_invariant: bool,
     replay_state: ReplayState | None = None,
     state_checkpoints: StateCheckpoints | None = None,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Normalize inputs and advance selected state-cache slots with chunk GDN.
 
-    Gate and beta arrive in FP32 (``paged_chunk_gdn`` casts them).
+    Gate and beta arrive in FP32 (``paged_chunk_gdn`` casts them). A validated ``out`` receives
+    a copy of the output.
     """
     _validate_fused_chunk_qkv(q, k, v)
     require_inference_only(
@@ -581,6 +583,7 @@ def paged_chunk_forward(
             batch_invariant=batch_invariant,
         ),
         paged_forward=partial(_paged_chunk_state_forward, scale=scale, autotune=autotune),
+        out=out,
     )
 
 
@@ -598,8 +601,10 @@ def _paged_chunk_state_forward(
     scale: float,
     autotune: bool,
     state_checkpoints: StateCheckpoints | None = None,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Run the state-only paged chunk GDN path."""
+    """Run the state-only paged chunk GDN path into a fresh output; the caller copies it into
+    ``out`` (``PagedChunkForward``)."""
     output_shape = v.shape
     if cu_seqlens is None:
         cu_seqlens, q, k, v, gate, beta = pack_dense_batch(q, k, v, gate, beta)

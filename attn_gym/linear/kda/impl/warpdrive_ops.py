@@ -17,11 +17,7 @@ from attn_gym.linear._delta_rule.operand_layout import (
     normalize_scalar_rows,
     require_rank4,
 )
-from attn_gym.linear._delta_rule.paged_state import PagedState
-from attn_gym.linear._delta_rule.state_checkpoints import (
-    state_checkpoints_from_op_args,
-    validate_state_checkpoints,
-)
+from attn_gym.linear._delta_rule.paged_call import validate_paged_operator_call
 
 # The non-paged forward. An absent ``initial_state`` is zero; without ``output_final_state`` the
 # final state is empty. ``entry_rows`` sizes the piece entry states a chain backward reads (NOTE
@@ -37,12 +33,14 @@ torch.library.define(
 # Append new arguments so existing positional calls still bind. Defaults keep the original
 # operand precision for the Q/K/V dtype and the shape-dependent work plans, not the historical
 # rounding of backward intermediates.
+# The paged forward checks that it can store into ``out``, not that ``out`` aliases nothing, and
+# leaves its autograd version alone: its caller owns both (``paged_call.py``).
 torch.library.define(
     "attn_gym::kda_chunk_warpdrive_packed_fwd_paged",
     "(Tensor q, Tensor k, Tensor v, Tensor gate, Tensor beta, Tensor(a!) state_cache, "
-    "Tensor state_indices, Tensor? has_initial_state, Tensor cu_seqlens, float scale, "
+    "Tensor state_indices, Tensor? has_initial_state, Tensor cu_seqlens, float scale, Tensor(c!) out, "
     'str intra_chunk_dtypes="bf16", bool batch_invariant=False, Tensor(b!)? checkpoint_states=None, '
-    "Tensor? checkpoint_positions=None, Tensor? checkpoint_slots=None) -> Tensor",
+    "Tensor? checkpoint_positions=None, Tensor? checkpoint_slots=None) -> ()",
 )
 torch.library.define(
     "attn_gym::kda_chunk_warpdrive_packed_local_bwd",
@@ -197,32 +195,33 @@ def _packed_fwd_paged_cuda(
     has_initial_state,
     cu_seqlens,
     scale,
+    out,
     intra_chunk_dtypes="bf16",
     batch_invariant=False,
     checkpoint_states=None,
     checkpoint_positions=None,
     checkpoint_slots=None,
 ):
-    template = value
-    # The pool is advanced in place, so it is validated rather than copied.
-    q, k, value, gate, beta, cu_seqlens = _normalize_operands(q, k, value, gate, beta, cu_seqlens)
-    validate_packed_offsets(cu_seqlens, q.device, require_cuda=True)
-    backend = _backend(q)
-    checkpoints = state_checkpoints_from_op_args(checkpoint_states, checkpoint_positions, checkpoint_slots)
-    validate_state_checkpoints(checkpoints, q, value, cu_seqlens)
-    paged_state = PagedState.validate(
+    """Advance selected pool slots in place and store into ``out``; neither is ever copied. The
+    caller's operands are validated before any is normalized into a copy."""
+    paged_state, out = validate_paged_operator_call(
+        q,
+        k,
+        value,
+        gate,
+        beta,
         state_cache,
         state_indices,
         has_initial_state,
-        num_sequences=cu_seqlens.shape[0] - 1,
-        heads=value.shape[2],
-        value_dim=value.shape[3],
-        key_dim=q.shape[3],
-        device=q.device,
-        read_only_inputs=(q, k, value, gate, beta, cu_seqlens),
-        checkpoints=checkpoints,
+        cu_seqlens,
+        out,
+        checkpoint_states,
+        checkpoint_positions,
+        checkpoint_slots,
     )
-    output, _ = backend.run_forward(
+    q, k, value, gate, beta, cu_seqlens = _normalize_operands(q, k, value, gate, beta, cu_seqlens)
+    validate_packed_offsets(cu_seqlens, q.device, require_cuda=True)
+    _backend(q).run_forward(
         q,
         k,
         value,
@@ -234,8 +233,8 @@ def _packed_fwd_paged_cuda(
         output_final_state=False,
         intra_chunk_dtypes=intra_chunk_dtypes,
         batch_invariant=batch_invariant,
+        out=out,
     )
-    return _restore_layout(output, value, template)
 
 
 def _packed_bwd_cuda(
@@ -441,13 +440,15 @@ def _packed_fwd_paged_fake(
     has_initial_state,
     cu_seqlens,
     scale,
+    out,
     intra_chunk_dtypes="bf16",
     batch_invariant=False,
     checkpoint_states=None,
     checkpoint_positions=None,
     checkpoint_slots=None,
 ):
-    return _empty_like_token_operand(value)
+    """The pool, checkpoint and output mutations are declared in the schema."""
+    return
 
 
 def _token_gradients_fake(q, k, value, gate, beta):

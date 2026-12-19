@@ -46,6 +46,7 @@ def run_forward_on_current_device(
     batch_invariant: bool = False,
     exact_recompute: bool = False,
     entry_states: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Validate and launch one packed forward invocation.
 
@@ -58,7 +59,8 @@ def run_forward_on_current_device(
     piece chains and shared KDA prep; it does not forbid splitting the value dimension.
     ``exact_recompute`` keeps the plan to the kernels the backward recomputes (``kda_forward``).
     ``entry_states`` receives the piece entry states a chain backward reads (NOTE [Piece entry
-    states] in ``drivers.kda``).
+    states] in ``drivers.kda``). ``out`` holds optional validated ``[T, H, V]`` output rows
+    (``paged_output_rows``).
     """
     paged_state = state if isinstance(state, PagedState) else None
     if split and (state is not None or output_final_state):
@@ -127,6 +129,7 @@ def run_forward_on_current_device(
         batch_invariant=batch_invariant,
         exact_recompute=exact_recompute,
         entry_states=entry_states,
+        out=out,
     )
     return output.unsqueeze(0), final_state
 
@@ -149,6 +152,7 @@ def run_forward(
     batch_invariant: bool = False,
     exact_recompute: bool = False,
     entry_states: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Launch under the input tensor's CUDA device guard."""
     if not q.is_cuda:
@@ -171,6 +175,7 @@ def run_forward(
             batch_invariant=batch_invariant,
             exact_recompute=exact_recompute,
             entry_states=entry_states,
+            out=out,
         )
 
 

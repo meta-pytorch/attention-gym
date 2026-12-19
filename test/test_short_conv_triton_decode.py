@@ -12,11 +12,12 @@ import functools
 
 import pytest
 import torch
-from short_conv_testing import assert_bitwise, clone_pool, padded_pool
+from short_conv_testing import clone_pool, padded_pool
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 from attn_gym.linear.short_conv import causal_conv1d_decode, fused_decode
 from attn_gym.linear.short_conv.ops import triton_short_conv_decode_op
+from attn_gym.testing import assert_bitwise
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="the Triton decode needs a GPU")
 

@@ -52,7 +52,9 @@ class ChunkForward(Protocol):
 class PagedChunkForward(Protocol):
     """A state-only paged chunk forward that advances ``state_cache`` in place.
 
-    Its optional ``state_checkpoints`` count from each packed sequence's start.
+    Its optional ``state_checkpoints`` count from each packed sequence's start. It returns its
+    output in the kernels' dtype, or a validated caller-owned ``out`` after storing into it; a
+    forward may ignore ``out`` and leave the copy to its caller.
     """
 
     def __call__(
@@ -68,6 +70,7 @@ class PagedChunkForward(Protocol):
         cu_seqlens: torch.Tensor | None,
         has_initial_state: torch.Tensor | None,
         state_checkpoints: StateCheckpoints | None,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor: ...
 
 
@@ -91,6 +94,7 @@ def replay_paged_chunk_forward(
     chunk_forward: ChunkForward,
     paged_forward: PagedChunkForward,
     state_checkpoints: StateCheckpoints | None = None,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run plain paged forward when ``replay_state`` is absent, otherwise replay-backed decode
     (one token per dense batch row) or streaming prefill.
@@ -98,9 +102,12 @@ def replay_paged_chunk_forward(
     Checkpoint positions count new tokens only. With replay, the state pool receives the last
     complete chunk boundary at or before the requested position, if one was completed during
     this call. The caller retains the intervening replay tokens separately.
+
+    The output is in ``q.dtype``; a validated caller-owned ``out`` receives it and is returned.
+    Replay assembles its output from two packs and copies it into ``out`` once.
     """
     if replay_state is None:
-        return paged_forward(
+        output = paged_forward(
             q,
             k,
             v,
@@ -111,7 +118,9 @@ def replay_paged_chunk_forward(
             cu_seqlens=cu_seqlens,
             has_initial_state=has_initial_state,
             state_checkpoints=state_checkpoints,
+            out=out,
         )
+        return _store_output(output, out, q.dtype)
     replay_q, replay_k, replay_v, replay_gate, replay_beta, replay_count = replay_state
     if cu_seqlens is None and q.shape[1] == 1:
         (
@@ -159,7 +168,8 @@ def replay_paged_chunk_forward(
         )
         # A gather, not advanced indexing: it traces with fake CUDA tensors (#890).
         token_indices = active_counts.to(torch.int64).reshape(-1, 1, 1, 1)
-        return output.gather(1, token_indices.expand(-1, 1, output.shape[2], output.shape[3])).to(q.dtype)
+        output = output.gather(1, token_indices.expand(-1, 1, output.shape[2], output.shape[3]))
+        return _store_output(output, out, q.dtype)
 
     if cu_seqlens is None:
         cu_seqlens = dense_cu_seqlens(q.shape[0], q.shape[1], q.device)
@@ -224,7 +234,7 @@ def replay_paged_chunk_forward(
         output_final_state=False,
     )
     # GDN requires matching Q/V dtypes; mixed-dtype KDA has equal heads and K=V=128.
-    return chunk_replay_prefill_commit_op(
+    output = chunk_replay_prefill_commit_op(
         prefix_output,
         tail_output,
         output_route,
@@ -243,6 +253,19 @@ def replay_paged_chunk_forward(
         replay_count,
         v if v.dtype == q.dtype else q,
     )
+    return _store_output(output, out, q.dtype)
+
+
+def _store_output(output: torch.Tensor, out: torch.Tensor | None, dtype: torch.dtype) -> torch.Tensor:
+    """Return ``output`` in ``dtype``, or ``out`` holding it with its autograd version advanced: a
+    forward may already have stored into ``out`` through an operator that does not advance it, and
+    ``copy_`` converts and advances it. Compiled calls advance it too, whatever the backend."""
+    if out is None:
+        return output.to(dtype)
+    if output is not out:
+        return out.copy_(output)
+    torch.autograd.graph.increment_version(out)
+    return out
 
 
 def copy_replay_tails(
