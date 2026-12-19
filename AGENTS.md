@@ -59,6 +59,22 @@ Launch paths run every step and under CUDA Graph capture:
   device. Size buffers from shape-derived capacities and pass the counts to kernels. Never read
   counts back, allocate from them on the host, or synchronize.
 
+## SM10x Kernel Dispatch
+
+- When touching an SM100 path, check SM100 (10.0), SM103 (10.3), and SM107 (10.7). For shared
+  capabilities, include all three in dispatch and test coverage by default; lack of a benchmark
+  or access to a GPU is not evidence of incompatibility.
+- Use the shared `runs_sm100_kernels` or device helper in `attn_gym/_backends/arch.py` for the
+  common CuTeDSL/warpdrive path; it preserves SM107's CuTeDSL version check. Do not copy that
+  toolchain check into Triton-only paths or use `major == 10` as a family-membership test.
+- Split eligibility from tuning. Default to a compatible family launch, then specialize tile
+  sizes, register caps, or crossover thresholds by SKU and shape when measurements justify it.
+  An architecture-specific compiler target, cache key, or tuning table is not an eligibility gate.
+- Keep narrower gates for a documented instruction, resource, toolchain, or dependency limit,
+  or a reproduced failure. Name the constraint and affected target beside the gate. Cover each
+  family member in selector tests where possible, run correctness tests on available targets, and
+  report which targets were not run; simulated dispatch or compilation alone is not a GPU result.
+
 ## Required Reading Before Kernel Work
 
 Before changing a covered subsystem, including ports and changes to existing kernels or
