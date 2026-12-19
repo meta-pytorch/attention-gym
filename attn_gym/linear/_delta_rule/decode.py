@@ -81,20 +81,13 @@ def _decode_launch_config(
     sequence_heads = batch * heads
     if tuned_major == 10:
         bf16_gdn = gate_kind is GateKind.SCALAR and state_dtype is torch.bfloat16
-        if bf16_gdn:
+        if bf16_gdn and capability in ((10, 0), (10, 3), (10, 7)):
+            # Pipeline four tiles to keep enough state loads in flight to reach HBM bandwidth.
+            if sequence_heads >= 512:
+                block_v = 16 if capability == (10, 7) and sequence_heads >= 1024 else 8
+                return DecodeLaunch(block_v, 1, value_tiles=4)
             if capability == (10, 0) and sequence_heads > 128:
-                # Four pipelined 8-row tiles per program keep enough state loads in flight to reach
-                # HBM bandwidth on B200/GB200.
-                return DecodeLaunch(16, 2) if sequence_heads < 512 else DecodeLaunch(8, 1, value_tiles=4)
-            if capability == (10, 3) and sequence_heads >= 512:
-                # Four pipelined 8-row tiles per program saturate HBM3e bandwidth on GB300.
-                # Below 512 sequence_heads, DecodeLaunch(8, 1) wins.
-                return DecodeLaunch(8, 1, value_tiles=4)
-            if capability == (10, 7) and sequence_heads >= 512:
-                # Four pipelined tiles saturate HBM4 on VR200: 8-row from 512, 16-row from 1024.
-                return (
-                    DecodeLaunch(8, 1, value_tiles=4) if sequence_heads < 1024 else DecodeLaunch(16, 1, value_tiles=4)
-                )
+                return DecodeLaunch(16, 2)
         # Other Blackwell decode: BV8 wins up to 1024 sequence_heads and for small FP32 GDN head counts.
         if sequence_heads <= 1024 or (gate_kind is GateKind.SCALAR and heads in (2, 4, 8, 16) and batch <= 256):
             if sequence_heads <= 32:
