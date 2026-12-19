@@ -48,7 +48,7 @@ private theorem mask_lt (select : Nat → Bool) (n : Nat) : mask select n < 2^n 
     rw [mask, Nat.pow_succ]
     split <;> simp <;> omega
 
-private theorem mask_bit (select : Nat → Bool) (n p : Nat) :
+theorem mask_bit (select : Nat → Bool) (n p : Nat) :
     (mask select n).testBit p = true ↔ p < n ∧ select p = true := by
   induction n with
   | zero => simp [mask]

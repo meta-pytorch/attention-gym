@@ -1,0 +1,47 @@
+# Does each barrier get the count it was initialized with?
+
+**Grade M, not independently reviewed.** [`ArrivalContract`](Warpdrive/Arrival/Spec.lean)
+is a closed proposition, proved as [`Warpdrive.Arrival.arrivalContract`](Warpdrive/Arrival/Proof.lean).
+Fix one channel, FULL or EMPTY, one slot and one phase. For any admitted roster of sites
+and any CTA rank `d`, `programmed sites d` equals the number of occurrences of `d` in
+`arrivals size sites`. Every occurrence is in the cluster. Every bit of a derived UMMA
+commit mask selects exactly a listed destination, including no high bits.
+
+| Host account | Modeled signal |
+| --- | --- |
+| `Threads`: `32 × width` | All lanes of each dispatched warp arrive on every target. |
+| `Warps`: thread count divided by 32 | One elected lane per warp arrives on every target. |
+| `Tma`: one per arming CTA | One elected `arrive.expect_tx` per armed target. Copies contribute bytes, not arrivals. |
+| `Umma`: one per issuing CTA | One elected commit pays one ticket per set bit at completion. |
+
+**Input boundary** (Python revision `375cafa5`). `kernel.py:_bind`, role placement,
+`channels.py:Channel.slot_counts` and `cluster.py:derive_scope` resolve a row per sending
+instance/source CTA, with its slot, owner and targets already selected. `Admitted` requires
+nonempty spans, single-warp TMA/UMMA roles, duplicate-free in-range targets and equal width
+and lane participation for the phase owner and the initialization representative. JOIN keeps
+both identical. A rotating or exclusive owner may change warp location, not the local target.
+An inactive rank has no phase: zero in this accounting is **not** a zero `mbarrier.init`;
+Python allocates unused replicas for uniform offsets. The theorem does not establish that a
+waiter has a sender, that the correct roles executed, or that each paid the intended phase.
+It excludes named barriers, raw code, overrides, transaction bytes, visibility and progress.
+
+**Evidence.** [`test_formal_arrival.py`](../../test/warpdrive/test_formal_arrival.py) replays
+`_signal` and `_arm` per warp, replacing device instructions with CPU observations. It checks
+recipients per source and payments against `_barrier_init_runs` for all active waiters, then
+compares the real counts with both Lean functions. Eight profiles cover JointGemm, clustered
+PersistentGemm and scheduler relay, multicast, fixed `Consumer[Instance]`, rotation and exclusive
+ownership (270 active rank/slot checks, 34 distinct Lean comparisons). No PTX or GPU execution.
+[Controls](Warpdrive/Arrival/Controls.lean) drop JointGemm's 129th ticket, charge two idle
+warps, shift the pair mask by one, and exhibit an admitted change of owner.
+
+```bash
+export PATH=$HOME/.elan/bin:$PATH
+(cd formal/warpdrive && lake build)
+.venv/bin/python -m pytest -n 6 test/warpdrive/test_formal_arrival.py
+```
+
+**Reuse.** `RolePlacement.Span` supplies the warp interval and `ClusterTargets.mask_bit`
+proves the encoding. `ClusterTargets.emptyMask_bit` still answers **which** GEMM readers
+belong; a balanced swap can preserve every count. `JoinCounter` and `CountRing` still handle
+pending-count updates and reuse across phases; this result is only the initial total, not
+their authenticated return history.
