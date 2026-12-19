@@ -65,12 +65,21 @@ def test_decode_launch_config(
         (33, 32, 3, torch.bfloat16, torch.float32, GateKind.SCALAR, (16, 1, None)),
         (33, 32, 7, torch.bfloat16, torch.float32, GateKind.SCALAR, (16, 1, None)),
         (33, 32, 3, torch.float16, torch.bfloat16, GateKind.SCALAR, (16, 1, None)),
-        (32, 32, 3, torch.bfloat16, torch.bfloat16, GateKind.VECTOR, (8, 1, None)),
+        (63, 1, 3, torch.bfloat16, torch.bfloat16, GateKind.VECTOR, (8, 2, None)),
+        (64, 1, 3, torch.bfloat16, torch.bfloat16, GateKind.VECTOR, (16, 1, 128)),
+        (32, 32, 3, torch.bfloat16, torch.bfloat16, GateKind.VECTOR, (16, 1, 128)),
         (33, 32, 3, torch.bfloat16, torch.bfloat16, GateKind.VECTOR, (16, 1, 128)),
+        (4095, 1, 3, torch.bfloat16, torch.bfloat16, GateKind.VECTOR, (16, 1, 128)),
+        (4096, 1, 3, torch.bfloat16, torch.bfloat16, GateKind.VECTOR, (8, 1, None, 4)),
         (32, 32, 0, torch.bfloat16, torch.bfloat16, GateKind.VECTOR, (8, 1, None)),
         (33, 32, 0, torch.bfloat16, torch.bfloat16, GateKind.VECTOR, (16, 1, 128)),
         (33, 32, 0, torch.bfloat16, torch.float32, GateKind.VECTOR, (16, 1, None)),
-        (33, 32, 7, torch.bfloat16, torch.bfloat16, GateKind.VECTOR, (16, 1, None)),
+        (63, 1, 7, torch.bfloat16, torch.bfloat16, GateKind.VECTOR, (8, 2, None)),
+        (64, 1, 7, torch.bfloat16, torch.bfloat16, GateKind.VECTOR, (16, 1, 128)),
+        (511, 1, 7, torch.bfloat16, torch.bfloat16, GateKind.VECTOR, (16, 1, 128)),
+        (512, 1, 7, torch.bfloat16, torch.bfloat16, GateKind.VECTOR, (8, 1, None, 4)),
+        (33, 32, 7, torch.bfloat16, torch.bfloat16, GateKind.VECTOR, (8, 1, None, 4)),
+        (33, 32, 7, torch.bfloat16, torch.float32, GateKind.VECTOR, (16, 1, None)),
         (33, 32, 3, torch.bfloat16, torch.float32, GateKind.VECTOR, (16, 1, None)),
         (256, 8, 3, torch.bfloat16, torch.float32, GateKind.SCALAR, (8, 1, None)),
         (257, 8, 3, torch.bfloat16, torch.float32, GateKind.SCALAR, (16, 1, None)),
@@ -122,3 +131,28 @@ def test_kda_cap_requires_measured_dimensions_and_backend(key_dim: int, value_di
         supports_maxnreg=supports_maxnreg,
     )
     assert launch.maxnreg is None
+
+
+@pytest.mark.parametrize(
+    ("batch", "heads", "minor", "expected"),
+    [
+        (32, 32, 3, (8, 1)),
+        (128, 32, 3, (8, 1, None, 4)),
+        (8, 32, 7, (8, 1)),
+        (16, 32, 7, (8, 1, None, 4)),
+    ],
+)
+def test_kda_without_maxnreg_keeps_value_tiles_and_falls_back_on_cap(
+    batch: int, heads: int, minor: int, expected: tuple[int, ...]
+):
+    assert _decode_launch_config(
+        batch,
+        heads,
+        128,
+        128,
+        torch.bfloat16,
+        torch.bfloat16,
+        (10, minor),
+        GateKind.VECTOR,
+        supports_maxnreg=False,
+    ) == DecodeLaunch(*expected)

@@ -80,14 +80,24 @@ def _decode_launch_config(
     tuned_major = capability[0] if measured_shape else None
     sequence_heads = batch * heads
     if tuned_major == 10:
-        bf16_gdn = gate_kind is GateKind.SCALAR and state_dtype is torch.bfloat16
-        if bf16_gdn and capability in ((10, 0), (10, 3), (10, 7)):
-            # Pipeline four tiles to keep enough state loads in flight to reach HBM bandwidth.
-            if sequence_heads >= 512:
-                block_v = 16 if capability == (10, 7) and sequence_heads >= 1024 else 8
-                return DecodeLaunch(block_v, 1, value_tiles=4)
-            if capability == (10, 0) and sequence_heads > 128:
-                return DecodeLaunch(16, 2)
+        if state_dtype is torch.bfloat16 and capability in ((10, 0), (10, 3), (10, 7)):
+            if gate_kind is GateKind.SCALAR:
+                # Pipeline four tiles to keep enough state loads in flight to reach HBM bandwidth.
+                if sequence_heads >= 512:
+                    block_v = 16 if capability == (10, 7) and sequence_heads >= 1024 else 8
+                    return DecodeLaunch(block_v, 1, value_tiles=4)
+                if capability == (10, 0) and sequence_heads > 128:
+                    return DecodeLaunch(16, 2)
+            else:
+                # KDA's per-channel gate shifts the four-tile crossover on GB300 (#1206).
+                if capability != (10, 0):
+                    tile_floor = 4096 if capability == (10, 3) else 512
+                    if sequence_heads >= tile_floor:
+                        return DecodeLaunch(8, 1, value_tiles=4)
+                # B200 benefits even when the uncapped KDA binary already uses 128 registers.
+                cap_floor = 1025 if capability == (10, 0) else 64
+                if supports_maxnreg and sequence_heads >= cap_floor:
+                    return DecodeLaunch(16, 1, maxnreg=128)
         # Other Blackwell decode: BV8 wins up to 1024 sequence_heads and for small FP32 GDN head counts.
         if sequence_heads <= 1024 or (gate_kind is GateKind.SCALAR and heads in (2, 4, 8, 16) and batch <= 256):
             if sequence_heads <= 32:
@@ -95,14 +105,6 @@ def _decode_launch_config(
             if sequence_heads <= 128:
                 return DecodeLaunch(8, 2)
             return DecodeLaunch(8, 1)
-        if (
-            gate_kind is GateKind.VECTOR
-            and state_dtype is torch.bfloat16
-            and capability in ((10, 0), (10, 3))
-            and supports_maxnreg
-        ):
-            # B200 benefits even when the uncapped KDA binary already uses 128 registers.
-            return DecodeLaunch(16, 1, maxnreg=128)
         return DecodeLaunch(16, 1)
 
     if tuned_major == 9 and gate_kind is GateKind.SCALAR:
