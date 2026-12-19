@@ -6,7 +6,7 @@ from typing import TypedDict, overload
 import torch
 from torch import Tensor
 
-from attn_gym._cu_seqlens import validate_paged_metadata
+from attn_gym._backends.dispatch import runs_eagerly
 from attn_gym.types import (
     AuxRequest,
     Impl,
@@ -16,7 +16,7 @@ from attn_gym.types import (
 )
 
 from .impl import reference
-from .ops import decode_op, decode_with_lse_op
+from .ops import check_inputs, check_scalars, decode, decode_op, decode_with_lse_op
 
 
 class PagedSparseDecodeKernelOptions(TypedDict, total=False):
@@ -61,106 +61,6 @@ class PagedSparseDecodeAux:
 
 def _tensors(kv: PagedKV | None) -> tuple[Tensor | None, Tensor | None, Tensor | None]:
     return (None,) * 3 if kv is None else (kv.key_cache, kv.value_cache, kv.block_table)
-
-
-def _check_operand(name: str, tensor: Tensor, device: torch.device, field: str = "") -> None:
-    # Validation runs on every decode call, so callers read query.device once and the full
-    # name is formatted only on failure.
-    if tensor.device != device:
-        raise ValueError(f"{name}{field} must be on the same device as query, got {tensor.device} and {device}.")
-    # A last dimension of size 0 or 1 is never strided over, so its stride is irrelevant.
-    if tensor.stride(-1) != 1 and tensor.shape[-1] > 1:
-        raise ValueError(f"{name}{field} must have a contiguous last dimension.")
-    if tensor.requires_grad:
-        raise ValueError(f"{name}{field} requires grad, but paged_sparse_decode is forward-only.")
-
-
-def _validate_source(name: str, kv: PagedKV, query: Tensor, device: torch.device) -> None:
-    key_cache, value_cache, block_table = kv.key_cache, kv.value_cache, kv.block_table
-    if key_cache.ndim != 4 or value_cache.ndim != 4:
-        raise ValueError(
-            f"{name}.key_cache and {name}.value_cache must have shapes "
-            "[num_pages, page_size, kv_heads, head_dim], got "
-            f"{list(key_cache.shape)} and {list(value_cache.shape)}."
-        )
-    if value_cache.shape[:3] != key_cache.shape[:3]:
-        raise ValueError(
-            f"{name}.value_cache must match {name}.key_cache in pages, page size, and heads, "
-            f"got {list(value_cache.shape)} and {list(key_cache.shape)}."
-        )
-    if key_cache.shape[3] != query.shape[2]:
-        raise ValueError(f"{name}.key_cache head_dim must match query, got {key_cache.shape[3]} and {query.shape[2]}.")
-    if min(key_cache.shape[1:]) <= 0 or value_cache.shape[3] <= 0:
-        raise ValueError(f"{name} caches must have positive page size, heads, and head dims.")
-    if query.shape[1] % key_cache.shape[2] != 0:
-        raise ValueError(
-            f"query heads ({query.shape[1]}) must be a multiple of {name} KV heads ({key_cache.shape[2]})."
-        )
-    _check_operand(name, block_table, device, ".block_table")
-    for field, tensor in ((".key_cache", key_cache), (".value_cache", value_cache)):
-        if tensor.dtype != query.dtype:
-            raise ValueError(f"{name}{field} must have the same dtype as query, got {tensor.dtype} and {query.dtype}.")
-        _check_operand(name, tensor, device, field)
-
-
-def _validate_inputs(
-    query: Tensor,
-    kv: PagedKV,
-    indices: Tensor,
-    cu_seqlens_q: Tensor,
-    seqused_k: Tensor,
-    topk_length: Tensor | None,
-    window_kv: PagedKV | None,
-    attention_sink: Tensor | None,
-    index_block_size: int,
-    window_size: int,
-) -> None:
-    """Validate metadata only: reading tensor contents would synchronize CUDA execution."""
-    if type(index_block_size) is not int or index_block_size < 1:
-        raise ValueError(f"index_block_size must be a positive Python int, got {index_block_size!r}.")
-    if type(window_size) is not int or window_size < 0:
-        raise ValueError(f"window_size must be a non-negative Python int, got {window_size!r}.")
-    if query.ndim != 3 or min(query.shape[1:]) <= 0:
-        raise ValueError(f"query must have shape [tokens, heads, head_dim], got {list(query.shape)}.")
-    if not query.is_floating_point():
-        raise TypeError(f"query must have a floating-point dtype, got {query.dtype}.")
-    device = query.device
-    _check_operand("query", query, device)
-
-    validate_paged_metadata(
-        cu_seqlens_q,
-        seqused_k,
-        ("kv.block_table", kv.block_table),
-        ("window_kv.block_table", None if window_kv is None else window_kv.block_table),
-        device=device,
-        reference_name="query",
-    )
-    _validate_source("kv", kv, query, device)
-    if window_kv is not None:
-        _validate_source("window_kv", window_kv, query, device)
-        if (
-            window_kv.key_cache.shape[2] != kv.key_cache.shape[2]
-            or window_kv.value_cache.shape[3] != kv.value_cache.shape[3]
-        ):
-            raise ValueError("window_kv must have the same KV heads and value head_dim as kv.")
-
-    if indices.ndim != 2 or indices.shape[0] != query.shape[0]:
-        raise ValueError(f"indices must have shape [{query.shape[0]}, topk], got {list(indices.shape)}.")
-    if topk_length is not None and topk_length.shape != (query.shape[0],):
-        raise ValueError(f"topk_length must have shape [{query.shape[0]}], got {list(topk_length.shape)}.")
-    for name, tensor in (("indices", indices), ("topk_length", topk_length)):
-        if tensor is None:
-            continue
-        if tensor.dtype != torch.int32:
-            raise TypeError(f"{name} must be int32, got {tensor.dtype}.")
-        _check_operand(name, tensor, device)
-
-    if attention_sink is not None:
-        if attention_sink.shape != (query.shape[1],):
-            raise ValueError(f"attention_sink must have shape [{query.shape[1]}], got {list(attention_sink.shape)}.")
-        if attention_sink.dtype not in (query.dtype, torch.float32):
-            raise TypeError(f"attention_sink must use the query dtype or float32, got {attention_sink.dtype}.")
-        _check_operand("attention_sink", attention_sink, device)
 
 
 @overload
@@ -291,26 +191,30 @@ def paged_sparse_decode(
     """
     selected_impl = resolve_impl(impl)
     options = validate_kernel_options(kernel_options, KERNEL_OPTION_SPEC, op_name="paged_sparse_decode")
-    _validate_inputs(
+    # The operator schema converts scalars and drops PagedKV, so check both before dispatch.
+    check_scalars(index_block_size, window_size)
+    if window_kv is not None and any(tensor is None for tensor in _tensors(window_kv)):
+        raise ValueError("window_kv must hold key_cache, value_cache and block_table tensors.")
+    if scale is None:
+        # A malformed query keeps a positive placeholder so check_inputs reports its shape.
+        scale = query.shape[-1] ** -0.5 if query.ndim == 3 and query.shape[-1] > 0 else 1.0
+    args = (
         query,
-        kv,
+        *_tensors(kv),
         indices,
         cu_seqlens_q,
         seqused_k,
         topk_length,
-        window_kv,
+        *_tensors(window_kv),
         attention_sink,
         index_block_size,
         window_size,
+        scale,
     )
-    if scale is None:
-        scale = query.shape[-1] ** -0.5
-    if not scale > 0:
-        raise ValueError(f"scale must be greater than 0, got {scale}.")
-
     return_lse = return_aux is not None and return_aux.lse
-    with torch.no_grad():
-        if selected_impl is Impl.REFERENCE:
+    if selected_impl is Impl.REFERENCE:
+        check_inputs(*args, fused=False)
+        with torch.no_grad():
             out, lse = reference.paged_sparse_decode(
                 query,
                 kv,
@@ -324,26 +228,16 @@ def paged_sparse_decode(
                 window_size=window_size,
                 scale=scale,
             )
+    else:
+        if not query.is_cuda:
+            raise ValueError("The fused paged_sparse_decode requires CUDA tensors.")
+        # The operator checks its inputs; plain eager calls skip the dispatcher.
+        if runs_eagerly(*args[:12]):
+            out, lse = decode(*args, return_lse=return_lse, batch_invariant=options["batch_invariant"])
+        elif return_lse:
+            out, lse = decode_with_lse_op(*args, batch_invariant=options["batch_invariant"])
         else:
-            if not query.is_cuda:
-                raise ValueError("The fused paged_sparse_decode requires CUDA tensors.")
-            args = (
-                query,
-                *_tensors(kv),
-                indices,
-                cu_seqlens_q,
-                seqused_k,
-                topk_length,
-                *_tensors(window_kv),
-                attention_sink,
-                index_block_size,
-                window_size,
-                scale,
-            )
-            if return_lse:
-                out, lse = decode_with_lse_op(*args, batch_invariant=options["batch_invariant"])
-            else:
-                out, lse = decode_op(*args, batch_invariant=options["batch_invariant"]), None
+            out, lse = decode_op(*args, batch_invariant=options["batch_invariant"]), None
 
     if return_aux is None:
         return out
