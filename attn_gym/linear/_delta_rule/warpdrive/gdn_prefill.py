@@ -868,7 +868,6 @@ class GdnPrefill(WarpSpecialized):
         while tile < total:
             item = WorkItem(params.work_items, tile)
             head_o, v_offset = self.head(item.head)
-            checkpoint = self.item_checkpoint(params, item, head_o, state_gmem_row + v_offset)
             seed_row = item.batch
             state_active = cutlass.Boolean(True)
             load_initial = cutlass.Boolean(True)
@@ -907,6 +906,13 @@ class GdnPrefill(WarpSpecialized):
                     self.use_initial_state,
                     False,
                 )
+                # NOTE [Checkpoint chunk]: the loop carries only the index of the chunk whose
+                # restage holds the request; that chunk and the item end resolve the destination
+                # again where they store it. Values carried through this loop stay live in registers
+                # across every chunk and slow uncut prefills, so carry nothing beyond the index.
+                # Folding the item-end store into the same index measured slower on uncut prefills
+                # (benchmarks/paged_gdn_checkpoints.py).
+                split = self.checkpoint_chunk(params, item, head_o, state_gmem_row + v_offset, n_local)
                 for local in cutlass.range(1, n_local, 1, unroll=1):
                     gate, v, state, qs, cg1, o = self.cg1_chunk(
                         params,
@@ -921,9 +927,8 @@ class GdnPrefill(WarpSpecialized):
                         state_active,
                         True,
                         True,
-                        checkpoint,
-                        (item.compute_start + local) * B_T,
                         state_row_valid,
+                        (local == split, item, head_o, state_gmem_row + v_offset),
                     )
                 # The last KV GEMM's state: the final state. The next item's KV GEMMs follow
                 # this item's last loads in compute1's order (§7 items 5-7).
@@ -932,7 +937,7 @@ class GdnPrefill(WarpSpecialized):
                 sh = state.wait(skip_fence=skip, reason=AFTER_FENCE_COVERED)
                 tmem.access("state", read=True)
                 store_checkpoint(
-                    checkpoint,
+                    self.item_checkpoint(params, item, head_o, state_gmem_row + v_offset),
                     item.write_end * B_T,
                     lane0 + state_col,
                     state_row_valid,
@@ -963,6 +968,29 @@ class GdnPrefill(WarpSpecialized):
                     )
             tile, ticket = self.next_tile(ticket)
         return gate, v, state, qs, cg1, o, ticket
+
+    @cute.jit
+    def checkpoint_chunk(self, params: PrefillParams, item: WorkItem, head_o, row, n_local):
+        """The chunk below n_local whose restaged state is the item's requested checkpoint (the loop
+        starts at chunk 1, so a smaller one never matches), else n_local (NOTE [Checkpoint chunk])."""
+        split = n_local
+        if cutlass.const_expr(params.checkpoints is not None):
+            position, _ = self.item_checkpoint(params, item, head_o, row)
+            if position > 0:  # else -1: no request; checkpoint_row returns only aligned positions
+                chunk = position // B_T - item.compute_start
+                if chunk < n_local:  # the loop starts at chunk 1, so a smaller one never matches
+                    split = chunk
+        return split
+
+    @cute.jit
+    def store_chunk_checkpoint(self, params: PrefillParams, checkpoint, taddr, row_valid):
+        """Store the restaged TMEM state when ``checkpoint = (here, item, head_o, row)`` says so,
+        resolving the item's request only then (NOTE [Checkpoint chunk])."""
+        if cutlass.const_expr(checkpoint is not None and params.checkpoints is not None):
+            here, item, head_o, row = checkpoint
+            if here:  # the chunk index already matched the request's position
+                _, dst = self.item_checkpoint(params, item, head_o, row)
+                store_tmem_state(dst, taddr, row_valid, 0, self.d_k, dst.element_type.width // 8)
 
     @cute.jit
     def item_checkpoint(self, params: PrefillParams, item: WorkItem, head_o, row):
@@ -1050,12 +1078,12 @@ class GdnPrefill(WarpSpecialized):
         state_active,
         valid_state: cutlass.Constexpr[bool],
         wait_state: cutlass.Constexpr[bool],
-        checkpoint=None,
-        boundary=0,
         row_valid=True,
+        checkpoint=None,
     ):
         """One chunk of compute group 1: restage and rescale S, Y = V - KS, rescale QS, publish
-        U and decayed U, and stage O. Returns the endpoints."""
+        U and decayed U, and stage O. Returns the endpoints. ``checkpoint`` is
+        ``(here, item, head_o, row)``: when ``here``, store the restaged state to the item's request."""
         dtype = self.io_dtype
         tid, lane = me.tid, me.lane
         warp_lane = 32 * (me.tmem_row // 32)
@@ -1088,7 +1116,7 @@ class GdnPrefill(WarpSpecialized):
             if cutlass.const_expr(wait_state):
                 sh = state.wait()
             tmem.access("state", read=True, write=True)
-            store_checkpoint(checkpoint, boundary, lane0 + state_col, row_valid, 0, self.d_k)
+            self.store_chunk_checkpoint(params, checkpoint, lane0 + state_col, row_valid)
             tmem.access("state_in", write=True)  # KS/QS(c - 1) read it before KV(c - 1) (§7 7)
             state_halves = []
             state_regs = [[Float32(0.0) for _ in range(n_ld)] for _ in range(32)]
