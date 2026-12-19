@@ -8,6 +8,7 @@ namespace Warpdrive.Phase
 
 structure Item where
   chunks : Nat
+  /-- Static `use_dstate_in`, not the per-item `seed`. Mixed lists overapproximate a CTA. -/
   seeded : Bool
   deriving Repr
 
@@ -107,6 +108,33 @@ private theorem Ordered.dag {p rank} (o : Ordered p rank) :
   | direct m => exact (o.direct _ _ live m).2
   | join _ => exact o.join _ _ _
 
+/-- Open the projection to externally reported successful waits. Unlike `Step.receive`,
+`external` does not require the matching send. `reports s h` names a possible external
+success at cut `s`, projected once per contributing lane. Both plans have no local
+predecessors on these copies. Ordinary steps retain the closed model's guards. -/
+inductive OpenRun (p : Plan) (isa : IsaLaws) (reports : State → Hop → Prop) : State → Prop where
+  | init : OpenRun p isa reports {}
+  | step {s t} : OpenRun p isa reports s → Step p isa s t → OpenRun p isa reports t
+  | external {s h} : OpenRun p isa reports s → h ∈ p.hops → Node.receive h ∉ s.done →
+      p.prior (.receive h) = [] → reports s h → OpenRun p isa reports (s.mark (.receive h))
+
+/-- Prefix obligation on the reporting system, not a consequence of the plan DAG. -/
+def Matched (p : Plan) (isa : IsaLaws) (reports : State → Hop → Prop) (channel : Nat) : Prop :=
+  ∀ s h, OpenRun p isa reports s → h ∈ p.hops → h.channel = channel → reports s h →
+    Node.send h ∈ s.done
+
+private theorem OpenRun.close {p isa reports s} (run : OpenRun p isa reports s)
+    (matched : ∀ h ∈ p.hops, Matched p isa reports h.channel) : Reachable p isa s := by
+  induction run with
+  | init => exact .init
+  | step _ st ih => exact ih.step st
+  | external run live new prior report ih =>
+    apply ih.step (.receive ⟨live, new, ?_⟩)
+    intro a need _
+    simp [Plan.needs, prior] at need
+    subst a
+    exact matched _ live _ _ run live rfl report
+
 namespace Gdn
 
 /-- `state_dot_done` (EMPTY). k=0 waits fresh. cg2's k-th write pays
@@ -203,9 +231,21 @@ def plan (xs : List Item) := empty (xs.map writes).sum 128
 theorem certified (xs : List Item) : ScopeCompatible (plan xs) ∧ PlanWitness (plan xs) :=
   ⟨(ordered _ _).scope, witness _ _ (by decide)⟩
 
-theorem safe (xs : List Item) (isa : IsaLaws) :
-    ∀ s, Reachable (plan xs) isa s → Safe (plan xs) isa s :=
-  phaseContract _ isa (certified xs).1 (certified xs).2
+/-- Open two-word induction (6542a1ec): cg0's FULL success (:1067) must cover all
+cg2 sends for this generation. The next send itself relies on cg2's EMPTY wait
+(:1891). A physical proof must also account for FULL waiters cg1 (:1379) and MMA
+(:810), which are not nodes in this projection. Only the cg0 consequence is used. -/
+def FullAfterEmpty (xs : List Item) (isa : IsaLaws) (reports : State → Hop → Prop) :=
+  Matched (plan xs) isa reports 0
+
+theorem safe (xs : List Item) (isa : IsaLaws) {reports : State → Hop → Prop}
+    (full : FullAfterEmpty xs isa reports) (s : State) (run : OpenRun (plan xs) isa reports s) :
+    Safe (plan xs) isa s := by
+  apply phaseContract _ isa (certified xs).1 (certified xs).2 s (run.close ?_)
+  intro h live
+  simp [plan, empty] at live
+  rw [live.1]
+  exact full
 
 end Gdn
 
@@ -310,9 +350,22 @@ theorem certified (xs : List Item) (j : Fin 2) :
     ScopeCompatible (plan xs j) ∧ PlanWitness (plan xs j) :=
   ⟨(ordered _ _ _).scope, witness _ _ _ j.isLt (by decide)⟩
 
-theorem safe (xs : List Item) (j : Fin 2) (isa : IsaLaws) :
-    ∀ s, Reachable (plan xs j) isa s → Safe (plan xs j) isa s :=
-  phaseContract _ isa (certified xs j).1 (certified xs j).2
+/-- Open return-path obligations: MMA's NBDY_IN success (:2469) covers every cg1
+payment after SCALE; cg0's decay EMPTY acquire (:935) covers the MMA release
+(:2548), not merely an epilogue payment. Both require the correct lap. -/
+structure ReturnPath (xs : List Item) (j : Fin 2) (isa : IsaLaws) (reports : State → Hop → Prop) : Prop where
+  nbdyIn : Matched (plan xs j) isa reports 0
+  decayEmpty : Matched (plan xs j) isa reports 1
+
+theorem safe (xs : List Item) (j : Fin 2) (isa : IsaLaws) {reports : State → Hop → Prop}
+    (path : ReturnPath xs j isa reports) (s : State) (run : OpenRun (plan xs j) isa reports s) :
+    Safe (plan xs j) isa s := by
+  apply phaseContract _ isa (certified xs j).1 (certified xs j).2 s (run.close ?_)
+  intro h live
+  simp [plan, scale] at live
+  rcases live with live | live
+  · rw [live.1]; exact path.nbdyIn
+  · rw [live.1]; exact path.decayEmpty
 
 end Kda
 end Warpdrive.Phase
