@@ -880,6 +880,12 @@ class _PairMasks(WarpSpecialized):
         return back
 
 
+@pytest.mark.parametrize("op", [_PairMasks(full_mask=0b101), _Overrides(empty_mask=0b11)])
+def test_commit_mask_cannot_target_a_nonexistent_cta(op):
+    with pytest.raises(ProtocolError, match="outside the cluster"):
+        op.describe()
+
+
 def test_pair_mask_override_wins():
     op = _PairMasks(full_mask=0b01)
     text = op.describe()

@@ -286,7 +286,7 @@ The override does not select the arriving lane.
 |---|---|---|
 | `full_counts`, `empty_counts` | Expected arrivals | Positive int, per-stage list, or rank map of either form |
 | `tx` | Bytes armed on FULL | Nonnegative int; requires a TMA channel |
-| `full_mask`, `empty_mask` | UMMA completion masks | Nonnegative int |
+| `full_mask`, `empty_mask` | UMMA completion masks | Nonnegative int with bits only for CTAs in the cluster |
 
 Count lists need one entry per stage; rank maps must cover every CTA rank. Inspect:
 
