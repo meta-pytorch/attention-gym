@@ -390,3 +390,118 @@ def test_cute_lse_matches_manual_computation(sink_dtype, scale):
     assert lse_eager.shape == (batch, heads, seq_len)
     # CuTe operates in bf16/fp32 so allow tolerance comparable to the forward output.
     torch.testing.assert_close(lse_cute.double(), lse_eager, atol=0.05, rtol=0.02)
+
+
+# ---------------------------------------------------------------------------
+# Extreme tied logits (LSE ULP > ln(K)) backward regressions
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("heads", [1, 64, 128])
+@pytest.mark.parametrize("bwd_recompute_p", [True, False], ids=["recompute-p", "saved-p"])
+@pytest.mark.parametrize("det", [False, True], ids=["nondet", "det"])
+def test_cute_extreme_tied_logits_mozi_repro(heads, bwd_recompute_p, det):
+    """Tied extreme logits (Q=KV=16000, scale=1.75, K=128) must produce dKV == H, not 128*H."""
+    _skip_no_sm100()
+    device = torch.device("cuda")
+    was_det = torch.are_deterministic_algorithms_enabled()
+    was_warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+    try:
+        torch.use_deterministic_algorithms(det)
+        q = torch.full((1, heads, 1, 512), 16000.0, dtype=torch.bfloat16, device=device, requires_grad=True)
+        kv = torch.full((1, 1, 1, 512), 16000.0, dtype=torch.bfloat16, device=device, requires_grad=True)
+        idx = torch.zeros((1, 1, 128), dtype=torch.int32, device=device)
+        out = gather_attn(
+            q,
+            None,
+            kv,
+            idx,
+            None,
+            sliding_window_size=0,
+            scale=1.75,
+            kernel_options={"backend": "cute", "bwd_recompute_p": bwd_recompute_p},
+        )
+        dq, dkv = torch.autograd.grad(out, (q, kv), torch.ones_like(out))
+        torch.testing.assert_close(
+            dkv.float(), torch.full_like(dkv, float(heads), dtype=torch.float32), atol=1e-2, rtol=1e-2
+        )
+        torch.testing.assert_close(dq.float(), torch.zeros_like(dq, dtype=torch.float32), atol=1e-2, rtol=1e-2)
+    finally:
+        torch.use_deterministic_algorithms(was_det, warn_only=was_warn_only)
+
+
+@pytest.mark.parametrize("heads", [1, 64, 128])
+@pytest.mark.parametrize("bwd_recompute_p", [True, False], ids=["recompute-p", "saved-p"])
+def test_cute_extreme_tied_logits_sagan_repro(heads, bwd_recompute_p):
+    """Two identical KV rows at 4096^2 (FP32 ULP > ln(2)) must yield dKV[..., 1] == 0.5 * H."""
+    _skip_no_sm100()
+    device = torch.device("cuda")
+    q = torch.zeros((1, heads, 1, 512), dtype=torch.bfloat16, device=device)
+    q[..., 0] = 4096.0
+    q.requires_grad_()
+    kv = torch.zeros((1, 1, 2, 512), dtype=torch.bfloat16, device=device)
+    kv[:, :, :, 0] = 4096.0
+    kv[:, :, :, 1] = 1.0
+    kv.requires_grad_()
+    idx = torch.tensor([[[0, 1]]], dtype=torch.int32, device=device)
+    out = gather_attn(
+        q,
+        None,
+        kv,
+        idx,
+        None,
+        sliding_window_size=0,
+        scale=1.0,
+        kernel_options={"backend": "cute", "bwd_recompute_p": bwd_recompute_p},
+    )
+    dout = torch.zeros_like(out)
+    dout[..., 1] = 1.0
+    (dkv,) = torch.autograd.grad(out, (kv,), dout)
+    expected = torch.full((2,), 0.5 * heads, dtype=torch.float32, device=device)
+    torch.testing.assert_close(dkv[0, 0, :, 1].float(), expected, atol=1e-3, rtol=1e-3)
+
+
+@pytest.mark.parametrize("heads", [1, 64, 128])
+@pytest.mark.parametrize("bwd_recompute_p", [True, False], ids=["recompute-p", "saved-p"])
+def test_cute_extreme_tied_sink_matches_fp64(heads, bwd_recompute_p):
+    """Tied extreme attention_sink == raw_max * scale must match FP64 oracle for dKV and dSink."""
+    _skip_no_sm100()
+    device = torch.device("cuda")
+    scale = 1.75
+    sink_val = 16000.0 * 16000.0 * 512.0 * scale
+    q_lp = torch.full((1, heads, 1, 512), 16000.0, dtype=torch.bfloat16, device=device)
+    kv_lp = torch.full((1, 1, 1, 512), 16000.0, dtype=torch.bfloat16, device=device)
+    sink_lp = torch.full((heads,), sink_val, dtype=torch.float32, device=device)
+    idx = torch.zeros((1, 1, 128), dtype=torch.int32, device=device)
+
+    q = q_lp.clone().requires_grad_()
+    kv = kv_lp.clone().requires_grad_()
+    sink = sink_lp.clone().requires_grad_()
+    out = gather_attn(
+        q,
+        None,
+        kv,
+        idx,
+        sink,
+        sliding_window_size=0,
+        scale=scale,
+        kernel_options={"backend": "cute", "bwd_recompute_p": bwd_recompute_p},
+    )
+    dkv, dsink = torch.autograd.grad(out, (kv, sink), torch.ones_like(out))
+
+    q64 = q_lp.double().requires_grad_()
+    kv64 = kv_lp.double().requires_grad_()
+    sink64 = sink_lp.double().requires_grad_()
+    out64 = gather_attn(
+        q64,
+        None,
+        kv64,
+        idx,
+        sink64,
+        sliding_window_size=0,
+        scale=scale,
+        impl=Impl.REFERENCE,
+    )
+    dkv64, dsink64 = torch.autograd.grad(out64, (kv64, sink64), torch.ones_like(out64))
+    torch.testing.assert_close(dkv.double(), dkv64, atol=0.0, rtol=2e-2)
+    torch.testing.assert_close(dsink.double(), dsink64, atol=0.0, rtol=2e-2)

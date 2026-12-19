@@ -448,6 +448,8 @@ def _gather_attn_fwd_fake(
                 else query.new_empty((*prefix, width // 128, heads), dtype=torch.float32),
                 None if empty_pool else residual,
                 kv_rope,
+                None if empty_pool else query.new_empty((*prefix, heads), dtype=torch.float32),
+                None if empty_pool else query.new_empty((*prefix, heads), dtype=torch.float32),
             ]
     return (
         output,

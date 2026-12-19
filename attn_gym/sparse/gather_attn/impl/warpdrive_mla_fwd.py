@@ -21,6 +21,7 @@ from cutlass.cute.nvgpu import cpasync, tcgen05
 
 from attn_gym._backends.arch import SM100_KERNELS_REQUIREMENT, runs_sm100_kernels
 from attn_gym._backends.cute.utils import cute_dtype, initialized_cuda_device, tensor_supports_tma
+from attn_gym.sparse._warpdrive_det_reduce import has_internal_overlap, tensors_overlap
 from attn_gym.warpdrive import (
     Barriers,
     ClusterLaunchControl,
@@ -148,6 +149,8 @@ class MLAParams:
     saved_p: cute.Tensor | None
     row_max: cute.Tensor | None
     o_lo: cute.Tensor | None
+    bwd_max: cute.Tensor | None
+    bwd_inv_sum: cute.Tensor | None
     scale: Float32
     s_layout: cute.Layout
     o_layout: cute.Layout
@@ -177,6 +180,7 @@ class SparseMlaFwdKernel(WarpSpecialized):
         store_o_lo: bool,
         sink_dtype: type | None,
         use_ldred_rowmax: bool = False,
+        store_bwd_stats: bool = False,
     ):
         if not 1 <= nheads <= 128:
             raise ValueError(f"expected 1 <= H <= 128, got {nheads}")
@@ -186,6 +190,7 @@ class SparseMlaFwdKernel(WarpSpecialized):
         self.sink_dtype = None if sink_dtype is None else cute_dtype(sink_dtype).cute_type
         self.has_sink = self.sink_dtype is not None
         self.use_ldred_rowmax = bool(use_ldred_rowmax)
+        self.store_bwd_stats = bool(store_bwd_stats)
         self.cluster = CtaPair()
         self.work = WorkStream(mapping=Raster(), schedule=ClusterLaunchControl(stages=1), scheduler_warp=10)
         self.softmax_bar = NamedBarrier(128)
@@ -237,6 +242,8 @@ class SparseMlaFwdKernel(WarpSpecialized):
         saved_p: cute.Tensor | None,
         row_max: cute.Tensor | None,
         o_lo: cute.Tensor | None,
+        bwd_max: cute.Tensor | None,
+        bwd_inv_sum: cute.Tensor | None,
         scale: Float32,
         stream: cuda.CUstream,
     ):
@@ -291,6 +298,8 @@ class SparseMlaFwdKernel(WarpSpecialized):
             saved_p,
             row_max,
             o_lo,
+            bwd_max,
+            bwd_inv_sum,
             scale,
             s_layout,
             o_layout,
@@ -853,6 +862,10 @@ class SparseMlaFwdKernel(WarpSpecialized):
                         else row_max_nat + cute.math.log2(denom, fastmath=True) * math.log(2.0)
                     )
                 p.lse[batch, token, head] = lse
+                if cutlass.const_expr(self.store_bwd_stats):
+                    b64, t64, h64 = Int64(batch), Int64(token), Int64(head)
+                    p.bwd_max[b64, t64, h64] = raw_max
+                    p.bwd_inv_sum[b64, t64, h64] = scale
             for split in cutlass.range_constexpr(2):
                 with o.consume(split):
                     tmem.access("O", split, read=True)
@@ -946,6 +959,8 @@ def _validate_and_allocate_mla_fwd(
     return_p: bool,
     bwd_recompute_p: bool,
     save_o_lo: bool | None,
+    bwd_max: torch.Tensor | None,
+    bwd_inv_sum: torch.Tensor | None,
     max_heads: int,
     allow_int64_indices: bool,
     fn_name: str,
@@ -963,6 +978,8 @@ def _validate_and_allocate_mla_fwd(
         raise ValueError("cu_seqlens_q and cu_seqlens_k must be provided together")
     if (q_rope is None) != (k_rope is None):
         raise ValueError("q_rope and k_rope must be provided together")
+    if (bwd_max is None) != (bwd_inv_sum is None):
+        raise ValueError("bwd_max and bwd_inv_sum must be provided together")
     varlen = cu_seqlens_q is not None
     rank = 3 if varlen else 4
     if q_latent.ndim != rank or kv_latent.ndim != rank or kv_indices.ndim != rank - 1:
@@ -1007,12 +1024,31 @@ def _validate_and_allocate_mla_fwd(
         attention_sink.shape != (h,) or attention_sink.dtype not in (torch.float32, torch.bfloat16)
     ):
         raise ValueError("attention_sink must be a float32 or bfloat16 vector of length H")
+    prefix = q_latent.shape[:-2]
+    lse_shape = (*prefix, h)
+    if bwd_max is not None:
+        for name, t in (("bwd_max", bwd_max), ("bwd_inv_sum", bwd_inv_sum)):
+            if t.device != device:
+                raise ValueError("all sparse MLA tensors must be on the same CUDA device")
+            if t.dtype != torch.float32:
+                raise ValueError(f"{name} must have dtype float32, got {t.dtype}")
+            if t.shape != lse_shape:
+                raise ValueError(f"{name}.shape {tuple(t.shape)} must match {lse_shape}")
+            if t.stride(-1) != 1:
+                raise ValueError(f"{name} must be contiguous along the head dimension")
+            if has_internal_overlap(t):
+                raise ValueError(f"{name} must not have internally overlapping elements")
+        if tensors_overlap(bwd_max, bwd_inv_sum):
+            raise ValueError("bwd_max and bwd_inv_sum must not overlap")
+        for out_name, out_t in (("bwd_max", bwd_max), ("bwd_inv_sum", bwd_inv_sum)):
+            for in_t in (*operands, kv_indices, cu_seqlens_q, cu_seqlens_k, attention_sink):
+                if in_t is not None and tensors_overlap(out_t, in_t):
+                    raise ValueError(f"{out_name} must not overlap input tensors")
     scale = _effective_scale(q_rope is not None, softmax_scale)
     save = return_p or not bwd_recompute_p
     low = _saves_o_lo(save_o_lo, save, operands, attention_sink)
-    prefix = q_latent.shape[:-2]
     out = q_latent.new_empty(q_latent.shape)
-    lse = q_latent.new_empty((*prefix, h), dtype=torch.float32)
+    lse = q_latent.new_empty(lse_shape, dtype=torch.float32)
     p = q_latent.new_empty((*prefix, h, top_k)) if save else None
     maxima = lse.new_empty((*prefix, top_k // 128, h)) if save else None
     o_lo = torch.empty_like(out) if low else None
@@ -1028,6 +1064,9 @@ def _validate_and_allocate_mla_fwd(
             lse.fill_(-math.inf)
         else:
             lse.copy_(attention_sink.detach())
+        if bwd_max is not None:
+            bwd_max.fill_(-math.inf)
+            bwd_inv_sum.zero_()
         return result, scale, save, low, varlen, h, True
     return result, scale, save, low, varlen, h, False
 
@@ -1062,6 +1101,8 @@ def compile_sparse_mla_fwd(op: SparseMlaFwdKernel):
         aligned((b, sq, h, top_k)) if op.store_p else None,
         make_fake_strided_tensor(Float32, (b, sq, cute.sym_int(), h)) if op.store_p else None,
         aligned(qo) if op.store_o_lo else None,
+        make_fake_strided_tensor(Float32, (b, sq, h)) if op.store_bwd_stats else None,
+        make_fake_strided_tensor(Float32, (b, sq, h)) if op.store_bwd_stats else None,
         Float32(1.0),
         name="sparse_mla_fwd",
         opt_level=2,
@@ -1084,6 +1125,8 @@ def _sparse_mla_fwd_2cta(
     return_p: bool = False,
     bwd_recompute_p: bool = True,
     save_o_lo: bool | None = None,
+    bwd_max: torch.Tensor | None = None,
+    bwd_inv_sum: torch.Tensor | None = None,
     checked: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
     """Launch the 2-CTA ``SparseMlaFwdKernel`` directly for any ``1 <= H <= 128``."""
@@ -1100,6 +1143,8 @@ def _sparse_mla_fwd_2cta(
         return_p=return_p,
         bwd_recompute_p=bwd_recompute_p,
         save_o_lo=save_o_lo,
+        bwd_max=bwd_max,
+        bwd_inv_sum=bwd_inv_sum,
         max_heads=128,
         allow_int64_indices=False,
         fn_name="sparse_mla_fwd",
@@ -1110,8 +1155,18 @@ def _sparse_mla_fwd_2cta(
     target = detect_compile_target(q_latent.device.index)
     use_ldred_rowmax = _supports_ldred_rowmax(target)
     sink_type = None if attention_sink is None else cute_dtype(attention_sink.dtype).cute_type
+    build_kwargs = {"use_ldred_rowmax": use_ldred_rowmax, "checked": checked}
+    if bwd_max is not None:
+        build_kwargs["store_bwd_stats"] = True
     op = SparseMlaFwdKernel.get_or_build(
-        h, q_rope is not None, causal, varlen, save, low, sink_type, use_ldred_rowmax=use_ldred_rowmax, checked=checked
+        h,
+        q_rope is not None,
+        causal,
+        varlen,
+        save,
+        low,
+        sink_type,
+        **build_kwargs,
     )
     with compile_target_scope(target):
         kernel = compile_sparse_mla_fwd(op)
@@ -1130,6 +1185,8 @@ def _sparse_mla_fwd_2cta(
             _as_varlen_batched(p, varlen),
             _as_varlen_batched(maxima, varlen),
             _as_varlen_batched(o_lo, varlen),
+            _as_varlen_batched(bwd_max, varlen),
+            _as_varlen_batched(bwd_inv_sum, varlen),
             scale,
         )
     return result
@@ -1150,6 +1207,8 @@ def sparse_mla_fwd(
     return_p: bool = False,
     bwd_recompute_p: bool = True,
     save_o_lo: bool | None = None,
+    bwd_max: torch.Tensor | None = None,
+    bwd_inv_sum: torch.Tensor | None = None,
     checked: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
     """Return ``(O, LSE, P, row_max, O_lo)`` for shared-KV sparse MLA.
@@ -1167,14 +1226,17 @@ def sparse_mla_fwd(
     ``return_p`` or ``not bwd_recompute_p`` saves BF16 unnormalized P and the
     unscaled running row maximum for each descending 128-key block. O_lo saves the
     BF16 residual of O before rounding, both in this mode and for grad inputs.
+    Optional preallocated FP32 ``bwd_max`` and ``bwd_inv_sum`` buffers (matching
+    ``LSE`` shape) record the exact unscaled running max and final inverse
+    normalizer for lossless backward softmax reconstruction under extreme logits.
     This is a forward launcher; it does not register an autograd formula.
     """
     rank = 3 if cu_seqlens_q is not None else 4
     # The 1-CTA dual GEMM sums alternating 64-feature slabs independently before adding.
     # For cancellation parity with recompute-P backward, use the same sequential 512-wide reduction.
     save = return_p or not bwd_recompute_p
-    recompute_training = bwd_recompute_p and _saves_o_lo(
-        save_o_lo, save, (q_latent, kv_latent, q_rope, k_rope), attention_sink
+    recompute_training = bwd_recompute_p and (
+        bwd_max is not None or _saves_o_lo(save_o_lo, save, (q_latent, kv_latent, q_rope, k_rope), attention_sink)
     )
     if q_latent.ndim == rank and 1 <= q_latent.shape[-2] <= 64 and not recompute_training:
         from .warpdrive_mla_fwd_1cta import sparse_mla_fwd_1cta
@@ -1193,6 +1255,8 @@ def sparse_mla_fwd(
             return_p=return_p,
             bwd_recompute_p=bwd_recompute_p,
             save_o_lo=save_o_lo,
+            bwd_max=bwd_max,
+            bwd_inv_sum=bwd_inv_sum,
             checked=checked,
         )
     return _sparse_mla_fwd_2cta(
@@ -1209,5 +1273,7 @@ def sparse_mla_fwd(
         return_p=return_p,
         bwd_recompute_p=bwd_recompute_p,
         save_o_lo=save_o_lo,
+        bwd_max=bwd_max,
+        bwd_inv_sum=bwd_inv_sum,
         checked=checked,
     )
