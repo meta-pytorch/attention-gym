@@ -184,6 +184,7 @@ private def materialize (o : Choices) (site : Point → Option Issue) : Mark →
   | .fence => some .proxyFence
 
 structure View where
+  base : Nat
   cursor : Nat × Nat
   wrapped : Bool -- on the consumer this register is untouched
   events : List Event
@@ -191,7 +192,7 @@ structure View where
   deriving DecidableEq, Repr
 
 def view (r : Role) (t : Result) : View :=
-  ⟨nats (r.profile.cursor t.regs), t.regs.p 19, t.events, t.again⟩
+  ⟨(t.regs.r 1).toNat, nats (r.profile.cursor t.regs), t.regs.p 19, t.events, t.again⟩
 
 def continues (r : Role) (s : Regs) := (s.r (if r = .producer then 35 else 38) + 1) != 0
 
@@ -199,7 +200,7 @@ private def sliced (r : Role) (s : Regs) (o : Choices) : Option View := do
   let cursor ← (project reuse r.profile.sites s r.profile.cursor).map nats
   let wrapped ← project reuse r.profile.sites s (fun t => t.p 19)
   let events ← (marks r (s.p 19) o).mapM (materialize o (atSite reuse · s))
-  return ⟨cursor, wrapped, events, continues r s⟩
+  return ⟨(s.r 1).toNat, cursor, wrapped, events, continues r s⟩
 
 -- Normalize closed parser applications once, letting `simp` see constructor-headed
 -- branches. Kernel checking, not trust in this proof optimization, links them to `reuse`.
@@ -265,7 +266,7 @@ advance and the actual backedge predicate. `failedPolls` is arbitrary, not a ret
 theorem reuseTurn (r : Role) (o : Choices) (s : Regs) (fit : (s.r 1).toNat + 32 ≤ 2^32)
     (hi : (r.profile.cursor s).1.toNat < 2) (hp : (r.profile.cursor s).2.toNat < 2) :
     (turn reuse r o s).map (view r) = some
-      ⟨advance 2 (r.profile.cursor s).1.toNat (r.profile.cursor s).2.toNat, nextWrapped r s,
+      ⟨(s.r 1).toNat, advance 2 (r.profile.cursor s).1.toNat (r.profile.cursor s).2.toNat, nextWrapped r s,
        (marks r (s.p 19) o).map (eventFor s o), continues r s⟩ := by
   have depth : r.profile.depth = 2 := by cases r <;> rfl
   have cur := cursorAdvance r.profile s (depth ▸ hi) hp
