@@ -162,33 +162,23 @@ theorem probe (h : Inv p s) (scope : ScopeCompatible p) (cert : PlanWitness p) (
   unfold InWindow at win
   omega
 
-theorem fresh (h : Inv p s) (cert : PlanWitness p) (boot : Bootstrap p isa)
-    (r : Ready p s (.fresh w)) : s.completed = 0 ∧ isa.barrier.passes s.completed 1 := by
-  have zero : s.completed = 0 := by
-    apply Classical.byContradiction
-    intro nz
-    have ran := h.issued _ _ ((h.counts 0 _ cert.positive).mpr (.inl (by omega)))
-    exact r.2.1 (h.path (cert.first w r.1 _ (h.active _ ran)) ran)
-  rw [zero]
-  exact ⟨rfl, boot.fresh (Nat.lt_of_le_of_lt (Nat.zero_le w) r.1)⟩
+theorem fresh (h : Inv p s) (cert : PlanWitness p) (r : Ready p s (.fresh w)) : s.completed = 0 := by
+  apply Classical.byContradiction
+  intro nz
+  have ran := h.issued _ _ ((h.counts 0 _ cert.positive).mpr (.inl (by omega)))
+  exact r.2.1 (h.path (cert.first w r.1 _ (h.active _ ran)) ran)
 
-theorem exit (h : Inv p s) (cert : PlanWitness p) (ret : AtRetirement p s) : TerminalSafe p s := by
-  have done := ret.exit
+theorem exit (h : Inv p s) (ret : AtRetirement p s) : TerminalSafe p s := by
   have bound := h.bound
-  constructor
-  · apply Classical.byContradiction
-    intro ne
-    obtain ⟨i, hi, unpaid⟩ := h.incomplete
-    have live : p.live (.issue s.completed i) := ⟨by omega, hi⟩
-    have pending : Pending p s s.completed i := by
-      refine ⟨live, done.1 _ live, ?_⟩
-      simp [h.counts _ _ hi, unpaid]
-    exact ret.noPendingCommit _ _ (done.2 _ _ pending) pending
-  · intro g hg missing
-    have valid : g < p.phases := by omega
-    rcases cert.balance _ valid with pos | tail
-    · exact absurd ⟨0, done.1 (.pass g 0) ⟨valid, pos⟩⟩ missing
-    · exact ⟨tail, cert.suffix _ valid tail⟩
+  unfold TerminalSafe
+  apply Classical.byContradiction
+  intro ne
+  obtain ⟨i, hi, unpaid⟩ := h.incomplete
+  have live : p.live (.issue s.completed i) := ⟨by omega, hi⟩
+  have pending : Pending p s s.completed i := by
+    refine ⟨live, ret.exit.1 _ live, ?_⟩
+    simp [h.counts _ _ hi, unpaid]
+  exact ret.noPendingCommit _ _ (ret.exit.2 _ _ pending) pending
 
 theorem step (h : Inv p s) (scope : ScopeCompatible p) (cert : PlanWitness p) (st : Step p isa s t) : Inv p t := by
   cases st with
@@ -209,16 +199,23 @@ theorem Reachable.inv (scope : ScopeCompatible p) (cert : PlanWitness p) (run : 
   | init => exact Inv.init cert
   | step _ st ih => exact ih.step scope cert st
 
+/-- The terminal credit policy follows from the role cut alone, without delivery facts. -/
+theorem AtExit.unobserved (done : AtExit p s) (cert : PlanWitness p) (valid : g < p.phases)
+    (missing : ¬ Observed s g) : p.terminal g ∧ g + 1 = p.phases := by
+  rcases cert.balance _ valid with pos | tail
+  · exact absurd ⟨0, done.1 (.pass g 0) ⟨valid, pos⟩⟩ missing
+  · exact ⟨tail, cert.suffix _ valid tail⟩
+
 theorem phaseContract : PhaseContract := by
-  intro p isa scope boot cert s run
+  intro p isa scope cert s run
   have h := run.inv scope cert
   refine {
     tickets := ⟨h.bound, h.counts, fun _ _ => h.delivery cert⟩
     probe := fun _ _ => h.probe scope cert
     retry := ?_
-    bootstrap := fun _ => h.fresh cert boot
+    bootstrap := fun _ => h.fresh cert
     reuse := fun _ _ r => h.reuse cert r.1 (r.needs scope)
-    exit := h.exit cert }
+    exit := h.exit }
   intro g w r fail
   have win := h.window scope cert r
   have ne := mt (h.probe (isa := isa) scope cert r).2.mpr fail
