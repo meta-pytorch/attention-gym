@@ -47,6 +47,27 @@ of 2 returns `(2,1)`; the spec requires `(0,0)`. The counterexamples use the sam
 and interpreter as the positive theorem. Other controls reject wrong operand classes,
 widths, predicates on instructions, concatenated statements and octal-looking literals.
 
+## Which physical barriers are named?
+
+[`PtxEvents.reuseInventory`](Warpdrive/RingFifo/PtxEvents.lean) accounts for every line
+containing `mbarrier` in the entire reuse capture, including the init fence and the TMA
+copy. `reuseSiteOperands` executes the decoded prelude and reads each decoded site's
+operands for arbitrary values of the registers. For stage `i < 2` and a 32-byte arena
+that fits a 32-bit address, FULL is `%r1 + 8*i`, EMPTY is `%r1 + 8*i + 16`, as natural
+byte addresses **without modular wrap**. The roles of the sites are:
+
+| Line | Local operation | Relation to the FIFO step |
+| --- | --- | --- |
+| 46, 48, 50 | initialize FULL to count 1, EMPTY to count 32; init publication fence | Setup, not a FIFO step. The index here is the initializing lane register. |
+| 73 | poll EMPTY, producer phase `%r36` | A successful observation can admit `acquire`; a timeout cannot. |
+| 82, 92 | arm FULL for 8192 bytes; name that FULL in the TMA copy | `commit` is **FULL phase completion**, not either issue or handle close. |
+| 124 | poll FULL, consumer phase `%r39` | Successful observation is the consumer `wait`. |
+| 139 | contribute one arrival to EMPTY | The aggregate `release` requires **all** counted arrivals. |
+
+`wrongPollOperands` distinguishes a validly decoded poll of the wrong physical side and
+a validly decoded poll using the index register as parity. These are operand facts, not
+proofs that a descriptor delivers 8192 bytes or that every counted lane arrives.
+
 ## Evidence and trust
 
 - **Proved for the decoded slices:** the byte/line identity, successful decode, arithmetic,
