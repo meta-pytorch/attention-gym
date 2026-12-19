@@ -124,6 +124,7 @@ _EXPORTS = {
         "Umma",
         "Warps",
         "advance_state",
+        "arrive_cluster",
     ),
     "attn_gym.warpdrive.cluster": ("Cluster", "CtaPair", "SingleCta"),
     "attn_gym.warpdrive.kernel": (
@@ -220,6 +221,7 @@ __all__ = [
     "WorkMap",
     "WorkStream",
     "advance_state",
+    "arrive_cluster",
     "bulk_commit_group",
     "bulk_wait_group",
     "fence_async_shared",

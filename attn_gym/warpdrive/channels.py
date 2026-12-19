@@ -1650,7 +1650,7 @@ class _End:
                 if self.ctas == (c,):
                     mbarrier_arrive(bar)
                 elif scope is not None and c in self.ctas:
-                    _arrive_local_or_remote(bar, c, scope)
+                    arrive_cluster(bar, c)
                 else:
                     mbarrier_arrive(bar, c, scope=scope)
             return
@@ -1664,7 +1664,7 @@ class _End:
             if all(r == t for r, t in by_rank.items()):
                 mbarrier_arrive(bar)
             elif scope is not None and any(r == t for r, t in by_rank.items()):
-                _arrive_local_or_remote(bar, c, scope)
+                arrive_cluster(bar, c)
             else:
                 mbarrier_arrive(bar, c, scope=scope)
 
@@ -2146,12 +2146,16 @@ def _wait_scope(chan: Channel):
 
 
 @cute.jit
-def _arrive_local_or_remote(bar, target, scope: cutlass.Constexpr):
-    """Local CTA-scope arrival when ``cluster_rank() == target``, else remote arrival with ``scope``."""
+def arrive_cluster(bar, target):
+    """Arrive once on rank ``target``'s barrier at this CTA's local pointer ``bar``.
+
+    Release at cluster scope from a peer, at CTA scope on the target itself. Pair with a
+    cluster-scope acquire on the target. The caller handles lane election and fences.
+    """
     if cluster_rank() == Int32(target):
         mbarrier_arrive(bar)
     else:
-        mbarrier_arrive(bar, target, scope=scope)
+        mbarrier_arrive(bar, target, scope=_nvvm.MemScopeKind.CLUSTER)
 
 
 def _wait(bar, phase, ready, mode: str, scope=None):

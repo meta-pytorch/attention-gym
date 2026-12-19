@@ -1,4 +1,4 @@
-"""Static checks of a kernel's PTX: tcgen05 thread-sync fences, the teardown drain, bulk copies.
+"""Static checks of a kernel's PTX: tcgen05 thread-sync fences, teardown, bulk copies and barrier scope.
 
 Besides the standard memory-consistency mechanisms, PTX orders an asynchronous tcgen05
 operation (``mma``, ``cp``, ``shift``, ``ld``, ``st``) of one thread against another thread's
@@ -54,6 +54,10 @@ crosses roles and pairs a store with a skipped wait. A condition on anything els
 ``elect.sync``, a predicate register written twice) is taken both ways. A kernel without a
 one-dimensional ``.reqntid`` is checked on every path.
 
+``check_cluster_arrivals`` reports ``cluster-arrive`` when a plain remote arrival uses CTA
+scope on a barrier waited with ``.acquire.cluster``. This checks scope agreement, not whether
+both sides should have used cluster scope.
+
 ``capture_ptx`` dumps the PTX of the CuTeDSL compiles inside a block.
 """
 
@@ -69,7 +73,7 @@ from pathlib import Path
 
 from attn_gym.warpdrive._copy_drain import UNCHECKED_COPY_DRAIN_FILE
 
-RULES = ("after", "before", "drain", "copy-drain", "proxy", "exit")
+RULES = ("after", "before", "drain", "copy-drain", "proxy", "exit", "cluster-arrive")
 
 _SYNCHRONOUS = tuple(
     f"tcgen05.{name}"
@@ -115,7 +119,8 @@ _AFTER_LOC = re.compile(r"[ \t]*(?:$|[;{}@.]|[\w$]+[.:]|\w+\s*;|(?:bra|call|pmev
 @dataclass(frozen=True)
 class Finding:
     """``rule`` (one of ``RULES``) reported at PTX line ``line`` (``text``), reached from the
-    operation at ``origin`` (``origin_text``). ``source``/``origin_source``: the ``file:line``
+    operation at ``origin`` (``origin_text``), or paired with it for ``cluster-arrive``.
+    ``source``/``origin_source``: the ``file:line``
     of each from the PTX ``.loc`` directives (compile with ``CUTE_DSL_LINEINFO=1``), else ""."""
 
     kernel: str
@@ -134,13 +139,15 @@ class Finding:
             "drain": "TMEM teardown rendezvous with an uncompleted tcgen05.ld/st",
             "copy-drain": "TMEM teardown or exit reachable from tcgen05.cp without a recognized "
             "completion handoff; check the copy's commit and who waits before deallocation",
+            "cluster-arrive": "CTA-scoped remote arrival on a barrier acquired at cluster scope",
             "proxy": "bulk copy reads shared memory after this thread's store without fence.proxy.async",
             "exit": "return while a bulk copy may still read shared memory (no commit_group and wait_group 0)",
         }[self.rule]
         here = f" ({self.source})" if self.source else ""
         there = f" ({self.origin_source})" if self.origin_source else ""
+        relation = "wait at" if self.rule == "cluster-arrive" else "reached from"
         return (
-            f"{self.kernel}: {what}: line {self.line}{here} `{self.text[:80]}`, reached from "
+            f"{self.kernel}: {what}: line {self.line}{here} `{self.text[:80]}`, {relation} "
             f"line {self.origin}{there} `{self.origin_text[:80]}`"
         )
 
@@ -680,7 +687,7 @@ class _BarrierAddress:
     family: tuple[str, int, bool] | None
 
 
-def _barrier_addresses(instrs, accesses: dict[int, str]) -> dict[int, _BarrierAddress]:
+def _barrier_addresses(instrs, accesses: dict[int, str], *, across_ctas: bool = False) -> dict[int, _BarrierAddress]:
     """Match direct addresses and the same SMEM ring base + literal offset + 8*stage.
 
     A ring family can identify a *possible* peer handoff, not a matching stage or phase.
@@ -695,6 +702,8 @@ def _barrier_addresses(instrs, accesses: dict[int, str]) -> dict[int, _BarrierAd
         op = definitions.get(reg)
         if not op or reg in seen:
             return reg, 0, ""
+        if across_ctas and op.opcode.startswith("mapa.shared::cluster."):
+            return parts(op.operands[1], seen | {reg})
         if op.opcode in ("add.s32", "add.u32", "add.s64", "add.u64"):
             a, b = op.operands[1:]
             for base, displacement in ((a, b), (b, a)):
@@ -721,6 +730,37 @@ def _barrier_addresses(instrs, accesses: dict[int, str]) -> dict[int, _BarrierAd
             family = (base, offset + displacement, bool(stage)) if stable else None
             addresses[i] = _BarrierAddress(address[1], displacement, family)
     return addresses
+
+
+def check_cluster_arrivals(ptx: str) -> list[Finding]:
+    """Flag plain remote mbarrier arrivals at CTA scope on a cluster-acquired barrier.
+
+    ``.shared::cluster`` selects the address space, not the release scope (default CTA).
+    Match barrier families across roles via ``mapa`` and SMEM offsets, not ranks or phases.
+    Both addresses must have the same base, literal offset and indexing mode; a fixed stage
+    does not match a dynamic stage, and unresolved aliases are not checked.
+    """
+    files, findings = _files(ptx), []
+    for name, first, body, _ in _kernels(ptx):
+        instrs, _ = _parse(body, first, files)
+        waits, arrivals = {}, {}
+        for i, ins in enumerate(instrs):
+            op = ins.opcode
+            if op.startswith(("mbarrier.try_wait.", "mbarrier.test_wait.")) and ".acquire.cluster." in op:
+                waits[i] = ins.operands[1]
+            # Exclude expect_tx: the work-ring arm precedes the st.async payload, so cannot publish it (PTX §8.8).
+            elif op in ("mbarrier.arrive.shared::cluster.b64", "mbarrier.arrive.release.cta.shared::cluster.b64"):
+                arrivals[i] = ins.operands[1]
+        if waits and arrivals:
+            addresses = _barrier_addresses(instrs, waits | arrivals, across_ctas=True)
+            acquired = {addr.family: i for i, addr in addresses.items() if i in waits and addr.family is not None}
+            found = {
+                (i, "cluster-arrive"): acquired[addr.family]
+                for i, addr in addresses.items()
+                if i in arrivals and addr.family in acquired
+            }
+            findings += _findings(name, instrs, found)
+    return findings
 
 
 def _publication_waits(instrs, labels, waits: dict) -> set[int]:
