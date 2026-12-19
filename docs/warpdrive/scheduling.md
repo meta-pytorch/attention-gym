@@ -31,7 +31,7 @@ Start with `OneShot()`. Use `StaticPersistent()` to reuse each unit for several 
 |---|---|---|
 | `OneShot()` | None: return terminal index `total`; dropped items are not reassigned | Local |
 | `StaticPersistent()` | Start at unit index b, then add the number of launched units | Local |
-| `TilePersistent(axis)` | Step one tile coordinate by `gridDim[axis]` | Local |
+| `TilePersistent(axis)` | Step one tile coordinate by the units launched along `axis` | Local |
 | `AtomicPersistent(stages=2)` | Claim from a global atomic counter after its first index b | Scheduler warp |
 | `ClusterLaunchControl(stages=2)` | Cancel an unlaunched unit and take its work | Scheduler warp |
 
@@ -104,7 +104,8 @@ ignores them. This lets you switch schedules without changing the launch ABI.
 
 Static and atomic persistence require `max_ctas`. It caps **CTAs**, not clusters:
 with cluster size `cs`, they launch `max(1, min(total, max_ctas // cs))` units.
-`TilePersistent` without `units` instead uses it to cap units along its axis.
+`TilePersistent` without `units` instead uses it to cap units along its axis
+(`max(1, max_ctas // cs)` clusters along `"x"`).
 
 `launch_args()` estimates how many CTAs fit in resident clusters: the SM count for single
 CTAs or pairs, fewer for four-CTA clusters (36 clusters on a 152-SM GB300). This is a capacity
@@ -153,14 +154,17 @@ For positive extents Raster is a bijection. Its decode intermediates stay within
 
 ### Tile persistence
 
-`TilePersistent("n")` over `(pairs, chunks, heads)` launches `(pairs, workers, heads)`,
+`TilePersistent("y")` over `(pairs, chunks, heads)` launches `(pairs, workers, heads)`,
 with `workers` capped by `max_ctas`. Each CTA keeps its pair and head from `blockIdx` and
 steps through chunks by `gridDim.y`, without division.
 
-The axis can be `"m"`, `"n"` or `"l"`. `max_ctas` caps that axis per slice of the other two,
-not the total CTA count. The stream index is the axis coordinate and `total` is its extent,
-so a [limit](#a-device-read-limit) bounds that coordinate. This schedule needs plain
-`Raster()` and a single-CTA cluster.
+The axis is the launch-grid dimension that carries the walked coordinate: `"x"`, `"y"` or
+`"z"`, for the space's first, second or third extent (a work item's `m`, `n` or `l`).
+`max_ctas` caps that axis per slice of the other two, not the total CTA count. The stream
+index is the axis coordinate and `total` is its extent, so a [limit](#a-device-read-limit)
+bounds that coordinate. This schedule needs plain `Raster()`. On a cluster of `cs` CTAs,
+`axis="x"` launches `cs` CTAs per worker along x and every CTA of a cluster walks the same
+coordinates; `"y"` and `"z"` need a single-CTA cluster.
 
 `TilePersistent(axis, units=n)` fixes the grid's axis extent and stride at compile time.
 CTAs past the work extent run nothing; `max_ctas` is ignored. Bucket `n` to bound the number
@@ -277,6 +281,7 @@ to the kernel. Before launch, the count must satisfy:
 |---|---|
 | One-shot or CLC | `total * cluster_size <= 2**31 - 1` |
 | Static or atomic persistent | `total + launched_units - 1 <= 2**31 - 1`, including terminal indices |
+| Tile persistent | `axis_extent + launched_units - 1 <= 2**31 - 1`, in units along its axis |
 
 Use `launch_config(bound)` or `bound.grid()` for this check. Failure gives a zero-width grid,
 which CUDA rejects instead of running wrapped work. A hand-built grid is your responsibility.
