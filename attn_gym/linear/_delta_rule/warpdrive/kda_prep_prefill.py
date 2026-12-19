@@ -23,14 +23,13 @@ the records are indexed by chunk row ``sequence_start // 16 + sequence + chunk``
 ``b`` starts at item ``b``; the load warp claims the next item after issuing an item's loads
 and broadcasts it to every role.
 
-V rows past a sequence end load as zeros (``ragged_tma.RaggedTma``), as from upstream's
-per-sequence descriptors (the records are zero there), and O rows past the end are clipped by
-the ragged TMA store view.
+V rows past a sequence end load as zeros by ragged TMA or ``cp.async`` (``kda_projection``).
+The records are zero there and O rows past the end are clipped by the ragged TMA store view.
 
 Roles (15 of 16 warps; warp 12, upstream's scheduler-only warp, is the last warpgroup's
 padding) and their handoffs::
 
-    load (14)   --raw: 8 x V, diag (TMA)-->          cg0 (0-3), cg2 (8-11)
+    load (14)   --raw: 8 x V, diag-->                cg0 (0-3), cg2 (8-11)
                 --rec: 4 x k_decay, q_decay, T, A (TMA)-->  mma (13)
                 --sched: 8 x next item-->            every other role
     mma         --o_acc: 2 x O accumulator-->       cg1 (4-7)
@@ -80,7 +79,6 @@ from attn_gym.warpdrive.primitives.ragged_tma import (
     RaggedTma,
     make_fake_tma_slots,
     new_tma_slots,
-    ragged_load,
     ragged_store,
     segment_descriptors,
     tma_slot_rows,
@@ -135,6 +133,7 @@ from .kda_common import (
     value_residual,
     warp_arrive,
 )
+from .kda_projection import Projection
 from .ptx import (
     elect_sync,
     f16x2_to_f32,
@@ -179,7 +178,7 @@ Y32_COUNT = 4
 
 @dataclass(frozen=True)
 class KdaPrepPrefillParams:
-    v_load: RaggedTma  # (token, dim, head) loads, zero past each sequence end
+    v_load: RaggedTma | cute.Tensor
     tma_kd: cute.CopyAtom
     tma_qd: cute.CopyAtom
     tma_t: cute.CopyAtom
@@ -232,6 +231,7 @@ class KdaPrepPrefill(WarpSpecialized):
         *,
         solve_dtype: str,
         state_dtype: str | None = None,
+        projection: Projection = Projection.TMA,
     ):
         if d_k not in HEAD_DIMS:
             raise ValueError(f"the KDA prep prefill serves d_k in {HEAD_DIMS}, got {d_k}")
@@ -248,6 +248,7 @@ class KdaPrepPrefill(WarpSpecialized):
         self.use_initial_state, self.store_final_state = use_initial_state, store_final_state
         # Standalone compiles read these; a bundle's host passes its own tensors (None).
         self.state_dtype = state_dtype
+        self.projection = projection
         self.paged_state = paged_state
         self.state_align = state_align
         self.io_dtype = io_t = CUTE_DTYPES[io]
@@ -268,8 +269,9 @@ class KdaPrepPrefill(WarpSpecialized):
         # domain_offset / row-sliced views.
         self.raw = Ring(
             RAW_STAGES,
-            Tma(B_T * D_V * io_b + d_k * 4),
+            Tma((B_T * D_V * io_b if projection.tma else 0) + d_k * 4),
             {"cg0": Warps, "cg2": Warps},
+            override=projection.override,
             buffer={k: buf[k] for k in ("V", "Diag")},
         )
         # Upstream frees a record stage on three commits (after QS, the state update and the O
@@ -322,7 +324,7 @@ class KdaPrepPrefill(WarpSpecialized):
         flags = f"{int(self.use_initial_state)}{int(self.store_final_state)}{self.paged_state}"
         return (
             f"wd_kda_prep_prefill_{self.io}_k{self.d_k}_t{self.tiles_per_head}_f{flags}"
-            f"{state_align_suffix(self.state_align)}" + solve_suffix(self.io, self.solve_dtype)
+            f"{state_align_suffix(self.state_align)}" + solve_suffix(self.io, self.solve_dtype) + self.projection.suffix
         )
 
     # ---- work decode -------------------------------------------------------------------
@@ -387,7 +389,7 @@ class KdaPrepPrefill(WarpSpecialized):
         batch, head_o, v_offset, _ws, write_end, compute_start, start, seqlen, head = fields
         head_v = head // params.v_ratio
         moves_rows = write_end > compute_start
-        (v_desc,) = segment_descriptors((params.v_load,), start + seqlen, head, moves_rows)
+        (v_desc,) = self.projection.descriptors((params.v_load,), start + seqlen, head, moves_rows)
         rec_row = chunk_row(start, batch, 0, B_T)  # the sequence's first record row
         for chunk in cutlass.range(compute_start, write_end, 1, unroll=1):
             raw, rec = self.load_chunk(
@@ -405,17 +407,18 @@ class KdaPrepPrefill(WarpSpecialized):
 
     @cute.jit
     def load_chunk(self, params, raw, rec, tokens, row, head_v, head_o, v_offset, v_desc):
-        """TMA one chunk's V box (``tokens = (token, valid)``, zero past them; through ``v_desc``)
+        """Load one chunk's V box (``tokens = (token, valid)``, zero past them)
         and diag row into a ``raw`` stage, then its k_decay, q_decay, T and A records into a
         ``rec`` stage (upstream's order)."""
         io, d_k = self.io_dtype, self.d_k
         with raw.produce() as h:
-            h.access("V", write=True, by="tma")
+            h.access("V", write=True, by="tma" if self.projection.tma else "threads")
             h.access("Diag", write=True, by="tma")
             v_addr = params.s_v + h.index * (B_T * D_V * 2)
             v_col = v_offset // 64
             v_box = smem_box(io, v_addr, params.box_io)
-            ragged_load(params.v_load, v_box, tokens, (v_col, head_v), h.barrier, v_desc)
+            self.projection.load(params.v_load, v_box, tokens, (v_col, head_v), h.barrier, v_desc)
+            self.projection.arrive(h.barrier)
             src = cute.local_tile(params.mDiag[None, head_o, row], (d_k,), (0,))
             # a diag stage is d_k * 4 bytes, so only 128-byte aligned
             dst = smem_box(Float32, params.s_diag + h.index * (d_k * 4), cute.make_layout((d_k,)), align=128)
@@ -1125,7 +1128,7 @@ class KdaPrepPrefill(WarpSpecialized):
         g2s = cpasync.CopyBulkTensorTileG2SOp(tcgen05.CtaGroup.ONE)
 
         # clipped at each sequence end, keyed by tile head
-        (v_load,) = make_ragged_tmas(g2s, (v,), box_io, tma_slots, heads_out)
+        (v_load,) = self.projection.make_loads(g2s, (v,), box_io, tma_slots, heads_out)
         tma_kd, mKd = cpasync.make_tiled_tma_atom(g2s, record(k_decay), box_io, (B_T, 64))
         tma_qd, mQd = cpasync.make_tiled_tma_atom(g2s, record(q_decay), box_io, (B_T, 64))
         tma_t, mT = cpasync.make_tiled_tma_atom(g2s, record(t), box_io, (B_T, 64))

@@ -29,12 +29,14 @@ from attn_gym.linear._delta_rule.recurrent_ops import validate_recurrent_state_m
 from attn_gym.linear._delta_rule.reference import reference_delta_rule
 from attn_gym.linear._delta_rule.replay import copy_replay_tails
 from attn_gym.linear._delta_rule.validation import (
+    require_inference_only,
     resolve_chunk_backend,
     resolve_decode_out,
     resolve_scale,
     validate_decode_inputs,
 )
 from attn_gym.linear.kda.constants import LOG2_E
+from attn_gym.linear.kda.gate import bound_gate
 from attn_gym.linear.kda.impl.fused import chunk_forward as _fused_chunk_forward
 from attn_gym.linear.kda.impl.fused import paged_chunk_forward as _fused_paged_chunk_forward
 from attn_gym.linear.kda.impl.warpdrive import PagedChunkKdaPlan, require_plannable
@@ -47,9 +49,12 @@ from attn_gym.linear.kda.naive import naive_chunk_kda, naive_recurrent_kda
 from attn_gym.linear.kda.ops import recurrent_decode_forward as _fused_recurrent_decode_forward
 from attn_gym.linear.kda.ops import recurrent_forward as _fused_recurrent_forward
 from attn_gym.linear.kda.validation import (
+    NO_TRANSFORMS,
+    InputTransforms,
     kernel_dtype,
     resolve_intra_chunk_dtypes,
     resolve_kernel_options,
+    validate_input_transforms,
     validate_kda_inputs,
 )
 from attn_gym.linear.types import (
@@ -281,6 +286,12 @@ def paged_chunk_kda(
     replay_state: ReplayState | None = None,
     state_checkpoints: StateCheckpoints | None = None,
     out: torch.Tensor | None = None,
+    gate_transform: Literal["bounded"] | None = None,
+    A_log: torch.Tensor | None = None,
+    dt_bias: torch.Tensor | None = None,
+    lower_bound: float = -5.0,
+    beta_sigmoid: bool = False,
+    qk_l2norm: bool = False,
     plan: PagedChunkKdaPlan | None = None,
 ) -> torch.Tensor:
     """Apply inference-only chunk KDA while advancing a paged state cache in place.
@@ -291,10 +302,10 @@ def paged_chunk_kda(
         q: Queries shaped ``[B, T, H, K]``, scaled by ``1/sqrt(K)`` internally.
         k: Keys shaped like ``q``.
         v: Values shaped ``[B, T, H, V]``.
-        gate: Finite, nonpositive per-token natural-log decay shaped like ``q``.
-            Pass per-token values, not cumulative gates; chunking and log-base
-            conversion are internal, matching :func:`chunk_kda`.
-        beta: Per-token write gate shaped ``[B, T, H]``.
+        gate: Finite, nonpositive per-token natural-log decay shaped like ``q``, or its raw
+            projection with ``gate_transform``. Pass per-token values, not cumulative gates;
+            chunking and log-base conversion are internal, matching :func:`chunk_kda`.
+        beta: Per-token write gate shaped ``[B, T, H]``, or its logits with ``beta_sigmoid``.
         state_cache: Mutable FP32 or BF16 state pool shaped ``[num_slots, H, V, K]``.
             Recurrence math remains FP32; BF16 affects persistent storage only. The pool base
             and slot stride need only element alignment.
@@ -345,22 +356,48 @@ def paged_chunk_kda(
             before any state moves. Rows past ``cu_seqlens[-1]`` are unspecified; null routes zero
             their rows. Warpdrive without replay stores into ``out`` directly when
             Q/K/V are FP16 or BF16; other paths copy their result into it.
+        gate_transform: ``"bounded"`` takes ``gate`` as a raw projection in any supported dtype and
+            uses ``lower_bound * sigmoid(exp(A_log) * (gate + dt_bias))`` as the log decay, like
+            :func:`recurrent_kda_decode`. ``None`` (default) takes ``gate`` as the log decay.
+        A_log: Contiguous FP32 per-head log scale shaped ``[H]`` of the bounded transform.
+        dt_bias: Contiguous FP32 bias shaped ``[H, K]`` of the bounded transform.
+        lower_bound: Finite nonpositive floor of the bounded transform.
+        beta_sigmoid: Take ``beta`` as logits and apply a sigmoid.
+        qk_l2norm: Normalize each Q and K row to ``x * rsqrt(sum(x**2) + 1e-6)``.
+
+            The warpdrive backend applies these transforms in FP32 as its kernels read the
+            operands, so raw projections need no prepared copies, and normalized Q and K are not
+            rounded to ``q.dtype``. Other backends and replay apply them before the forward.
+            Replay with state checkpoints requires prepared inputs to both ``copy_replay_tails``
+            and ``paged_chunk_kda``; omit these transforms in that case.
         plan: Optional :class:`PagedChunkKdaPlan` from :func:`paged_chunk_kda_plan`, which
             validates a warpdrive call once so that repeated calls with the same layout (every
-            tensor's type, shape, strides, dtype, device and base alignment, and which optional
-            arguments are given) skip most host checks. A call that differs, or passes a tensor
-            the plan could not take, raises ``ValueError`` naming the first such argument. The
-            plan fixes ``kernel_options`` and excludes ``replay_state``; aliasing and ``out``
-            storage are still checked on every call.
+            tensor's type, shape, strides, dtype, device and base alignment, which optional
+            arguments are given, and the transform options) skip most host checks. A call that
+            differs, or passes a tensor the plan could not take, raises ``ValueError`` naming the
+            first such argument. The plan fixes ``kernel_options`` and excludes ``replay_state``;
+            aliasing and ``out`` storage are still checked on every call.
 
     Returns:
         The output in ``q.dtype`` (``out`` when given). ``state_cache`` is advanced in place.
     """
+    transforms = InputTransforms(gate_transform, A_log, dt_bias, lower_bound, beta_sigmoid, qk_l2norm)
     if plan is not None:
         if kernel_options is not None or replay_state is not None:
             raise ValueError("a planned paged_chunk_kda call takes no kernel_options or replay_state")
         return plan._run(
-            q, k, v, gate, beta, state_cache, state_indices, cu_seqlens, has_initial_state, state_checkpoints, out
+            q,
+            k,
+            v,
+            gate,
+            beta,
+            state_cache,
+            state_indices,
+            cu_seqlens,
+            has_initial_state,
+            state_checkpoints,
+            out,
+            transforms,
         )
     replay_state, options, intra_chunk_dtypes, backend = _validate_paged_call(
         q,
@@ -376,7 +413,11 @@ def paged_chunk_kda(
         replay_state=replay_state,
         state_checkpoints=state_checkpoints,
         out=out,
+        transforms=transforms,
     )
+    if transforms.active and (backend != "warpdrive" or replay_state is not None):
+        q, k, gate, beta = _apply_input_transforms(q, k, gate, beta, transforms)
+        transforms = NO_TRANSFORMS
     if backend == "warpdrive":
         return _warpdrive_paged_chunk_forward(
             q,
@@ -394,6 +435,7 @@ def paged_chunk_kda(
             intra_chunk_dtypes=intra_chunk_dtypes,
             batch_invariant=options.batch_invariant,
             out=out,
+            transforms=transforms,
         )
     return _fused_paged_chunk_forward(
         q,
@@ -428,6 +470,12 @@ def paged_chunk_kda_plan(
     kernel_options: KernelOptions | None = None,
     state_checkpoints: StateCheckpoints | None = None,
     out: torch.Tensor | None = None,
+    gate_transform: Literal["bounded"] | None = None,
+    A_log: torch.Tensor | None = None,
+    dt_bias: torch.Tensor | None = None,
+    lower_bound: float = -5.0,
+    beta_sigmoid: bool = False,
+    qk_l2norm: bool = False,
 ) -> PagedChunkKdaPlan:
     """Validate a warpdrive :func:`paged_chunk_kda` call and plan its launch for
     ``paged_chunk_kda(..., plan=plan)`` calls with the same layout. Planning runs the call's
@@ -438,17 +486,19 @@ def paged_chunk_kda_plan(
     The arguments match :func:`paged_chunk_kda`, except that replay is excluded and
     ``cu_seqlens`` is required. Raises ``ValueError``, before allocating anything, unless the
     backend resolves to warpdrive and its kernels read every operand as given: FP16 or BF16
-    Q/K/V, FP32 gate and beta, layouts and bases they address without a copy, and only strided
-    ``torch.Tensor`` or ``nn.Parameter`` arguments without lazy negation. Plans run eagerly,
-    outside ``torch.compile`` and dispatch modes.
+    Q/K/V, FP32 gate and beta (or in the Q/K/V dtype when transformed), layouts and bases they
+    address without a copy, and only strided ``torch.Tensor`` or ``nn.Parameter`` arguments
+    without lazy negation. Plans run eagerly, outside ``torch.compile`` and dispatch modes.
 
     The plan owns its scratch, allocated on the current stream. Calls of one plan must be
     stream-ordered (CUDA graph replays count as calls). Before a first call on another stream, make
     that stream wait on the building stream. Keep the plan alive until its last call's work
     completes, and as long as any graph that captured a call.
     """
+    transforms = InputTransforms(gate_transform, A_log, dt_bias, lower_bound, beta_sigmoid, qk_l2norm)
     require_plannable(
         (q, k, v, gate, beta, state_cache, state_indices, cu_seqlens, has_initial_state, state_checkpoints, out)
+        + transforms
     )
     _, options, intra_chunk_dtypes, backend = _validate_paged_call(
         q,
@@ -464,6 +514,7 @@ def paged_chunk_kda_plan(
         replay_state=None,
         state_checkpoints=state_checkpoints,
         out=out,
+        transforms=transforms,
     )
     if backend != "warpdrive":
         raise ValueError(f"paged_chunk_kda_plan needs the warpdrive backend; this call resolves to {backend}")
@@ -482,6 +533,7 @@ def paged_chunk_kda_plan(
         intra_chunk_dtypes=intra_chunk_dtypes,
         batch_invariant=options.batch_invariant,
         out=out,
+        transforms=transforms,
     )
 
 
@@ -500,6 +552,7 @@ def _validate_paged_call(
     replay_state: ReplayState | None,
     state_checkpoints: StateCheckpoints | None,
     out: torch.Tensor | None,
+    transforms: InputTransforms,
 ):
     """Validate a ``paged_chunk_kda`` call; return its replay state, options, operand precision and
     backend."""
@@ -514,6 +567,13 @@ def _validate_paged_call(
         op_name="paged_chunk_kda",
         gate_name="gate",
     )
+    validate_input_transforms(transforms, gate)
+    if transforms.active and replay_state is not None and state_checkpoints is not None:
+        raise ValueError("for replay checkpoints, pass prepared inputs to both copy_replay_tails and paged_chunk_kda")
+    require_inference_only(
+        transforms.gate_parameters,
+        "paged_chunk_kda is inference-only; call under torch.no_grad() or torch.inference_mode()",
+    )
     replay_state = validate_paged_chunk_call(
         q,
         k,
@@ -527,6 +587,7 @@ def _validate_paged_call(
         state_checkpoints=state_checkpoints,
         replay_state=replay_state,
         out=out,
+        extra_inputs=transforms.gate_parameters,
     )
     options = resolve_kernel_options(kernel_options, op_name="paged_chunk_kda")
     # Replay runs Q/K/V in BF16, so FP16 replay calls resolve the option as their BF16 cast.
@@ -537,6 +598,19 @@ def _validate_paged_call(
     if options.split_backward or options.split_forward:
         raise ValueError("split schedules are not supported by paged_chunk_kda")
     return replay_state, options, intra_chunk_dtypes, resolve_chunk_backend(options.backend, q)
+
+
+def _apply_input_transforms(q, k, gate, beta, transforms: InputTransforms) -> tuple[torch.Tensor, ...]:
+    """The unfused form of the warpdrive kernels' input transforms."""
+    from attn_gym.linear.kda.fwd.triton.l2norm_fwd import l2norm
+
+    if transforms.gate_transform is not None:
+        gate = bound_gate(gate, transforms.A_log, transforms.dt_bias, lower_bound=transforms.lower_bound)
+    if transforms.beta_sigmoid:
+        beta = beta.float().sigmoid()
+    if transforms.qk_l2norm:
+        q, k = l2norm(q), l2norm(k)
+    return q, k, gate, beta
 
 
 def recurrent_kda(

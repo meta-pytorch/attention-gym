@@ -120,7 +120,18 @@ def _checkpoints(requested: bool):
     return sentinel_state_checkpoints([0], (2, 128, 128)) if requested else None
 
 
-def _run_paged_kda(prefix=0, replay=False, dtype=torch.bfloat16, kernel_options=None, checkpoints=False):
+def _raw_kda_transforms(heads):
+    return {
+        "gate_transform": "bounded",
+        "A_log": torch.randn(heads, device="cuda"),
+        "dt_bias": torch.randn(heads, 128, device="cuda"),
+        "lower_bound": -5.0,
+        "beta_sigmoid": True,
+        "qk_l2norm": True,
+    }
+
+
+def _run_paged_kda(prefix=0, replay=False, dtype=torch.bfloat16, kernel_options=None, checkpoints=False, raw=False):
     _storage, pool, indices = _pool(prefix)
     replay_state = None
     if replay:
@@ -134,7 +145,45 @@ def _run_paged_kda(prefix=0, replay=False, dtype=torch.bfloat16, kernel_options=
             replay_state=replay_state,
             kernel_options=kernel_options,
             state_checkpoints=_checkpoints(checkpoints),
+            **(_raw_kda_transforms(2) if raw else {}),
         )
+
+
+@pytest.mark.parametrize("heads", [8, 12, 16, 24, 32, 48, 64])
+@torch.inference_mode()
+def test_paged_kda_raw_projection_matches_compact(heads):
+    """Auto must handle a fused QKV+beta projection, including the 9240-byte pitch at H12.
+    Off SM10x, compare with the explicit Triton backend on publicly prepared inputs."""
+    tokens, dim = 83, 128
+    projection = torch.randn(tokens, 3 * heads * dim + heads, dtype=torch.bfloat16, device="cuda")
+    q, k, v = (x.reshape(1, tokens, heads, dim) for x in projection[:, :-heads].chunk(3, dim=-1))
+    beta = projection[:, -heads:].unsqueeze(0)
+    gate = torch.randn_like(q)
+    transforms = _raw_kda_transforms(heads)
+    pool = torch.randn(3, heads, dim, dim, device="cuda")
+    expected_pool = pool.clone()
+    slots = torch.tensor([2, 1], dtype=torch.int32, device="cuda")
+    cu = cumulative_sequence_offsets([7, tokens - 7])
+    actual = paged_chunk_kda(q, k, v, gate, beta, pool, slots, cu_seqlens=cu, **transforms)
+    if ON_SM100 and validation._CUTEDSL_INSTALLED:
+        backend = "warpdrive"
+    else:
+        from attn_gym.linear.kda import bound_gate, l2norm
+
+        backend = "fused"
+        gate = bound_gate(gate, transforms["A_log"], transforms["dt_bias"], lower_bound=transforms["lower_bound"])
+        q, k, beta = l2norm(q), l2norm(k), beta.float().sigmoid()
+        transforms = {}
+    expected = paged_chunk_kda(
+        *(x.contiguous() for x in (q, k, v, gate, beta)),
+        expected_pool,
+        slots,
+        cu_seqlens=cu,
+        kernel_options={"backend": backend},
+        **transforms,
+    )
+    assert torch.equal(actual, expected)
+    assert torch.equal(pool, expected_pool)
 
 
 def _run_paged_gdn(prefix=0, replay=False, kernel_options=None, checkpoints=False):
@@ -166,6 +215,7 @@ SERVED = {
     "chunk_gdn d128": lambda: _run_gdn(),
     "chunk_gdn d64": lambda: _run_gdn(dim=64),
     "paged_chunk_kda aligned pool": lambda: _run_paged_kda(),
+    "paged_chunk_kda raw projection": lambda: _run_paged_kda(raw=True),
     "paged_chunk_kda fp16": lambda: _run_paged_kda(dtype=torch.float16),
     "paged_chunk_gdn aligned pool": lambda: _run_paged_gdn(),
     "paged_chunk_kda replay_state": lambda: _run_paged_kda(replay=True),

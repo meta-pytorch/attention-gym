@@ -130,9 +130,9 @@ def tensor_supports_tma_rows(tensor: torch.Tensor) -> bool:
     return tensor.ndim >= 2 and tensor.stride(-2) == tensor.shape[-1] and tensor_supports_tma(tensor)
 
 
-def align_tensor_base(tensor: torch.Tensor) -> torch.Tensor:
-    """Copy only when the base misses the 16-byte alignment promised by the kernel ABI."""
-    return tensor if tensor.data_ptr() % 16 == 0 else tensor.clone()
+def align_tensor_base(tensor: torch.Tensor, alignment_bytes: int = TMA_ALIGNMENT_BYTES) -> torch.Tensor:
+    """Copy only when the base misses the alignment promised by the kernel ABI."""
+    return tensor if tensor.data_ptr() % alignment_bytes == 0 else tensor.clone()
 
 
 def normalize_tma_tensor(tensor: torch.Tensor) -> torch.Tensor:

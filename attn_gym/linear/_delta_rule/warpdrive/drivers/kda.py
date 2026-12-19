@@ -13,9 +13,10 @@ from dataclasses import replace
 
 import torch
 
-from attn_gym._backends.cute.utils import align_tensor_base
+from attn_gym._backends.cute.utils import TMA_ALIGNMENT_BYTES, align_tensor_base
 from attn_gym.linear._delta_rule.triton.group_sum import group_sum
 from attn_gym.linear._delta_rule.triton.paged_state import chain_seed_buffer, gather_paged_states, scatter_paged_states
+from attn_gym.linear._delta_rule.wd_support import KDA_QKV_ALIGNMENT
 from attn_gym.linear.types import StateCheckpoints
 
 from ..bundles.kda_chain_backward import build_chain_backward, run_chain_backward
@@ -24,7 +25,7 @@ from ..bundles.kda_warmup_backward import build_warmup_backward, run_warmup_back
 from ..bundles.kda_warmup_forward import build_warmup_forward, run_warmup_forward
 from ..common import KDA_B_T as B_T
 from ..common import TORCH_NAMES, chunk_series_rows
-from ..kda_common import a_record_words, operand_dtypes
+from ..kda_common import BoundedGate, InputPrep, a_record_words, operand_dtypes
 from ..kda_recompute import checkpoint_rows
 from ..piece_chain import chain_rows_per_cta, piece_table_layout
 from .plan import BackwardPlan as _BackwardPlan
@@ -58,6 +59,9 @@ PREP_TILE_FRACTION = 0.475
 #   python benchmarks/chunk_delta.py --op kda --case=packed_8x{1024,3072,4096}_h16
 #     --case packed_skewed_h16 --case packed_30k_plus7_h16
 LENGTH_AWARE_MIN_MEAN_TOKENS = 3072
+# Base alignment of q, k, v, gate, beta and cu_seqlens that the forward kernels assume; the
+# forward copies an operand that misses it.
+OPERAND_ALIGNMENT = (KDA_QKV_ALIGNMENT,) * 3 + (TMA_ALIGNMENT_BYTES, 1, TMA_ALIGNMENT_BYTES)
 
 
 def _work_count(device) -> torch.Tensor:
@@ -117,6 +121,9 @@ def kda_forward(
     exact_recompute: bool = False,
     entry_states: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
+    bounded_gate: BoundedGate | None = None,
+    beta_sigmoid: bool = False,
+    qk_l2norm: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Packed [T,H,D] KDA; gate is a natural-log channel decay, state is [N,H,V,K].
     ``fastmath=False`` selects the non-flushing gate exponentials. ``intra_chunk_dtypes`` is
@@ -148,15 +155,25 @@ def kda_forward(
       tensor-core walk where the forward took the FMA walk (``chain_rows_per_cta``).
 
     ``kda_backward`` pairs the same plans to read them; otherwise the buffer is left untouched.
+
+    The kernels can transform raw inputs as they read them (NOTE [Fused input prep] in
+    ``kda_common``): ``bounded_gate=(A_log, dt_bias, lower_bound)`` takes ``gate`` as the bounded
+    transform's input, ``beta_sigmoid`` takes ``beta`` as logits and ``qk_l2norm`` normalizes q and
+    k. They serve inference forwards: no split schedule, exact recompute or entry states.
     """
-    q, k, v, gate, beta, cu_seqlens = (align_tensor_base(t.detach()) for t in (q, k, v, gate, beta, cu_seqlens))
+    input_prep = InputPrep(bounded_gate is not None, beta_sigmoid, qk_l2norm)
+    if any(input_prep) and (split or exact_recompute or entry_states is not None):
+        raise ValueError("fused input transforms serve inference forwards without split, recompute or entry states")
+    bounded_gate = _bounded_gate(bounded_gate)
+    operands = (q, k, v, gate, beta, cu_seqlens)
+    q, k, v, gate, beta, cu_seqlens = (align_tensor_base(t.detach(), a) for t, a in zip(operands, OPERAND_ALIGNMENT))
     if state_indices is not None:
         if initial_state is None or output_final_state or split:
             raise ValueError("paged KDA needs a state pool and no final state or split schedule")
         if entry_states is not None or exact_recompute:
             raise ValueError("paged KDA is inference-only: no entry states or exact recompute")
         pool = initial_state.detach()
-        o = torch.empty_like(v) if out is None else out
+        o = v.new_empty(v.shape) if out is None else out
         launch = PagedForward(
             q,
             k,
@@ -172,8 +189,12 @@ def kda_forward(
             intra_chunk_dtypes=intra_chunk_dtypes,
             fastmath=fastmath,
             batch_invariant=batch_invariant,
+            bounded_gate=bounded_gate,
+            beta_sigmoid=beta_sigmoid,
+            qk_l2norm=qk_l2norm,
         )
-        launch(q, k, v, gate, beta, o, cu_seqlens, pool, state_indices, has_initial_state, state_checkpoints, scale)
+        args = (q, k, v, gate, beta, o, cu_seqlens, pool, state_indices, has_initial_state, state_checkpoints)
+        launch(*args, scale, bounded_gate)
         return o, None
     if state_checkpoints is not None:
         raise ValueError("state_checkpoints requires paged state_indices")
@@ -235,6 +256,8 @@ def kda_forward(
             fastmath=fastmath,
             # Only a final-state cotangent makes the backward read the last piece's transition.
             save_transitions="state_m" in saved and output_final_state,
+            bounded_gate=bounded_gate,
+            input_prep=input_prep,
         )
         run_chain_forward(
             launch,
@@ -254,6 +277,7 @@ def kda_forward(
             heads_out=heads_out,
             num_seqs=num_seqs,
             scale=scale,
+            bounded_gate=bounded_gate,
         )
         return o, final_state
 
@@ -297,6 +321,8 @@ def kda_forward(
         b_t=B_T,
         intra_chunk_dtypes=intra_chunk_dtypes,
         fastmath=fastmath,
+        bounded_gate=bounded_gate,
+        input_prep=input_prep,
     )
     run_warmup_forward(
         compiled,
@@ -320,6 +346,7 @@ def kda_forward(
         **prep_scratch,
         entry_states=entry_states,
         pieces=pieces,
+        bounded_gate=bounded_gate,
     )
     return o, final_state
 
@@ -340,6 +367,10 @@ def prep_buffers(
         "prep_rows": torch.empty(chunks, 4, dtype=torch.int32, device=device),
         "prep_row_count": int32(1, device),
     }
+
+
+def _bounded_gate(bounded_gate) -> BoundedGate | None:
+    return None if bounded_gate is None else BoundedGate(bounded_gate[0], bounded_gate[1], float(bounded_gate[2]))
 
 
 class PagedForward:
@@ -368,7 +399,12 @@ class PagedForward:
         intra_chunk_dtypes: str,
         fastmath: bool,
         batch_invariant: bool,
+        bounded_gate: tuple[torch.Tensor, torch.Tensor, float] | None = None,
+        beta_sigmoid: bool = False,
+        qk_l2norm: bool = False,
     ) -> None:
+        bounded_gate = _bounded_gate(bounded_gate)
+        input_prep = InputPrep(bounded_gate is not None, beta_sigmoid, qk_l2norm)
         tokens, heads_out, dim_k = q.shape
         dim_v = v.shape[-1]
         num_seqs = cu_seqlens.shape[0] - 1
@@ -410,6 +446,8 @@ class PagedForward:
                 intra_chunk_dtypes=intra_chunk_dtypes,
                 fastmath=fastmath,
                 checkpoints=checkpoints,
+                bounded_gate=bounded_gate,
+                input_prep=input_prep,
             )
             return
         prep = _shares_prep(plan, num_seqs, heads_out, batch_invariant)
@@ -449,6 +487,8 @@ class PagedForward:
             b_t=B_T,
             intra_chunk_dtypes=intra_chunk_dtypes,
             fastmath=fastmath,
+            bounded_gate=bounded_gate,
+            input_prep=input_prep,
         )
 
     def __call__(
@@ -465,8 +505,10 @@ class PagedForward:
         has_initial_state: torch.Tensor | None,
         checkpoints: StateCheckpoints | None,
         scale: float,
+        bounded_gate: tuple[torch.Tensor, torch.Tensor, float] | None = None,
     ) -> None:
         """Write ``o`` and advance the routed pool slots on the current stream."""
+        bounded_gate = _bounded_gate(bounded_gate)
         if self.chain is None:
             run_warmup_forward(
                 self.compiled,
@@ -491,6 +533,7 @@ class PagedForward:
                 state_indices=state_indices,
                 has_initial_state=has_initial_state,
                 checkpoints=checkpoints,
+                bounded_gate=bounded_gate,
             )
             return
         self.piece_table.zero_()
@@ -515,6 +558,7 @@ class PagedForward:
             scale=scale,
             checkpoints=checkpoints,
             checkpoint_routes=None if checkpoints is None else state_indices,
+            bounded_gate=bounded_gate,
         )
         scatter_paged_states(self.seed, o, cu_seqlens, state_indices, pool, has_initial_state)
 

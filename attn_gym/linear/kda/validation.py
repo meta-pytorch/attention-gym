@@ -18,12 +18,13 @@ from typing import Literal, NamedTuple
 import torch
 
 from attn_gym.linear._delta_rule.chunk_schedule import ScheduleRequest
+from attn_gym.linear._delta_rule.gate import _validate_gate_inputs, _validate_lower_bound
 from attn_gym.linear._delta_rule.validation import (
     resolve_chunk_kernel_options,
     validate_chunk_grid_y,
     validate_delta_rule_inputs,
 )
-from attn_gym.linear.types import KERNEL_OPTION_SPEC, IntraChunkDtypes
+from attn_gym.linear.types import KERNEL_OPTION_SPEC, GateTransform, IntraChunkDtypes
 
 SUPPORTED_INPUT_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 # ``intra_chunk_dtypes`` when the option is omitted.
@@ -110,6 +111,60 @@ def cast_to_kernel_dtypes(
     return (*(tensor.to(dtype) for tensor in (q, k, v)), gate.float(), beta.float())
 
 
+class InputTransforms(NamedTuple):
+    """The raw-input transforms of ``paged_chunk_kda``, in its operator's argument order."""
+
+    gate_transform: str | None = None
+    A_log: torch.Tensor | None = None
+    dt_bias: torch.Tensor | None = None
+    lower_bound: float = -5.0
+    beta_sigmoid: bool = False
+    qk_l2norm: bool = False
+
+    @property
+    def active(self) -> bool:
+        return self.gate_transform is not None or self.beta_sigmoid or self.qk_l2norm
+
+    @property
+    def gate_parameters(self) -> tuple[torch.Tensor, ...]:
+        return tuple(t for t in (self.A_log, self.dt_bias) if t is not None)
+
+    @property
+    def bounded_gate(self) -> tuple[torch.Tensor, torch.Tensor, float] | None:
+        """The bounded gate's ``(A_log, dt_bias, lower_bound)`` as the warpdrive KDA driver takes it."""
+        return None if self.gate_transform is None else (self.A_log, self.dt_bias, float(self.lower_bound))
+
+    def kernel_kwargs(self) -> dict:
+        """The transforms as the warpdrive KDA driver takes them."""
+        return {
+            "bounded_gate": self.bounded_gate,
+            "beta_sigmoid": self.beta_sigmoid,
+            "qk_l2norm": self.qk_l2norm,
+        }
+
+
+NO_TRANSFORMS = InputTransforms()
+
+
+def validate_input_transforms(transforms: InputTransforms, gate: torch.Tensor) -> None:
+    """Accept only ``"bounded"`` gates with contiguous parameters and boolean flags."""
+    gate_transform, A_log, dt_bias, lower_bound, beta_sigmoid, qk_l2norm = transforms
+    if gate_transform is None:
+        if A_log is not None or dt_bias is not None:
+            raise ValueError("A_log and dt_bias require gate_transform='bounded'")
+    elif gate_transform != "bounded":
+        raise ValueError(f"gate_transform must be 'bounded' or None, got {gate_transform!r}")
+    else:
+        if not isinstance(A_log, torch.Tensor) or not isinstance(dt_bias, torch.Tensor):
+            raise TypeError("gate_transform='bounded' requires A_log and dt_bias tensors")
+        _validate_gate_inputs(gate, A_log, dt_bias)
+        if not (A_log.is_contiguous() and dt_bias.is_contiguous()):
+            raise ValueError("A_log and dt_bias must be contiguous")
+        _validate_lower_bound(GateTransform.BOUNDED, lower_bound)
+    if type(beta_sigmoid) is not bool or type(qk_l2norm) is not bool:
+        raise TypeError("beta_sigmoid and qk_l2norm must be bool")
+
+
 def validate_kda_inputs(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -160,11 +215,14 @@ def validate_output_chunk_grid(chunks: int, schedule: ScheduleRequest) -> None:
 __all__ = [
     "DEFAULT_INTRA_CHUNK_DTYPES",
     "FP16_INTRA_CHUNK_DTYPES",
+    "NO_TRANSFORMS",
     "SUPPORTED_INPUT_DTYPES",
+    "InputTransforms",
     "cast_to_kernel_dtypes",
     "kernel_dtype",
     "resolve_intra_chunk_dtypes",
     "resolve_kernel_options",
+    "validate_input_transforms",
     "validate_kda_inputs",
     "validate_output_chunk_grid",
 ]

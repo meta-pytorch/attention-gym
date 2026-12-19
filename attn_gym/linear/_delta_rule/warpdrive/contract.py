@@ -11,6 +11,7 @@ TMA descriptors cannot work. Nothing here traces or launches a kernel.
 """
 
 import functools
+import math
 from collections.abc import Callable, Sequence
 
 import cutlass
@@ -21,6 +22,7 @@ from attn_gym._backends.cute.utils import (
     tensor_supports_contiguous_dim,
     validate_tma_tensor,
 )
+from attn_gym.linear._delta_rule.wd_support import KDA_QKV_ALIGNMENT
 from attn_gym.warpdrive.primitives.ragged_tma import (
     DESCRIPTOR_WORDS,
 )
@@ -213,14 +215,16 @@ def validate_kda_forward_operands(q, k, v, gate, beta, o, cu_seqlens):
         ("q", q, (tokens, None, dim_k)),
         ("k", k, (tokens, None, dim_k)),
         ("v", v, (tokens, None, dim_v)),
-        ("o", o, (tokens, heads_out, dim_v)),
     ):
-        validate_tensor(name, tensor, shape, io, tma=True)
+        validate_tensor(name, tensor, shape, io, align=KDA_QKV_ALIGNMENT)
+        if not tensor_supports_contiguous_dim(tensor, alignment_bytes=KDA_QKV_ALIGNMENT):
+            raise ValueError(f"{name} requires {KDA_QKV_ALIGNMENT}-byte aligned rows")
+    validate_tensor("o", o, (tokens, heads_out, dim_v), io, tma=True)
     for name, heads in (("q", q.shape[1]), ("k", k.shape[1]), ("v", v.shape[1])):
         if heads <= 0 or heads_out % heads:
             raise ValueError(f"{name} heads ({heads}) must divide the output heads ({heads_out})")
     validate_tensor("gate", gate, (tokens, heads_out, dim_k), ("float32", *io), tma=True)
-    validate_tensor("beta", beta, (tokens, heads_out), ("float32", *io))
+    validate_tensor("beta", beta, (tokens, heads_out), ("float32", *io), align=beta.element_size())
     return tokens, heads_out, num_seqs
 
 
@@ -245,6 +249,22 @@ def validate_kda_forward_states(q, v, heads_out, num_seqs, *, align: int = 16, *
                 align=align,
                 min_rows=0 if routed else num_seqs,
             )
+
+
+def validate_input_prep(input_prep, bounded_gate, gate) -> None:
+    """Check the fused input transforms' runtime parameters against the ``[T, H, K]`` gate (NOTE
+    [Fused input prep] in kda_common): FP32 ``A_log [H]`` and ``dt_bias [H, K]``, and a finite,
+    nonpositive ``lower_bound``."""
+    if (bounded_gate is not None) != input_prep.bounded_gate:
+        raise ValueError("the bounded gate's parameters must match input_prep.bounded_gate")
+    if bounded_gate is None:
+        return
+    a_log, dt_bias, lower_bound = bounded_gate
+    validate_cuda_tensors(gate, A_log=a_log, dt_bias=dt_bias)
+    validate_tensor("A_log", a_log, (gate.shape[1],), ("float32",), align=4, compact=True)
+    validate_tensor("dt_bias", dt_bias, gate.shape[1:], ("float32",), align=4, compact=True)
+    if not isinstance(lower_bound, float) or not math.isfinite(lower_bound) or lower_bound > 0:
+        raise ValueError(f"lower_bound must be a finite, nonpositive float, got {lower_bound!r}")
 
 
 # ---- GDN backward ----------------------------------------------------------------------------

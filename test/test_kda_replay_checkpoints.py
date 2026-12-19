@@ -408,6 +408,36 @@ def test_replay_checkpoint_commit_executes_offsets_past_int32() -> None:
     torch.testing.assert_close(final[-1], source[0], rtol=0, atol=0)
 
 
+@torch.no_grad()
+def test_replay_checkpoint_requires_prepared_inputs(cuda: None, checkpoint_backend: str) -> None:
+    # At position 65, one token must be restored from the copied tail, not the boundary state.
+    *inputs, beta = make_kda_test_inputs(128, gate_scale=0.01)
+    replay = replay_buffers([0, 0, 0])
+    pool = torch.zeros(3, 1, 128, 128, device="cuda")
+    saved = StateCheckpoints(pool, int32([65]), int32([2]))
+    offsets, source = int32([0, 128]), int32([1])
+    kwargs = {"replay_state": replay, "kernel_options": options(checkpoint_backend)}
+    with pytest.raises(ValueError, match="prepared inputs to both"):
+        paged_chunk_kda(
+            *inputs, beta, pool, source, cu_seqlens=offsets, beta_sigmoid=True, state_checkpoints=saved, **kwargs
+        )
+    prepared = (*inputs, beta.sigmoid())
+    copy_replay_tails(
+        replay,
+        prepared,
+        cu_seqlens=offsets,
+        state_indices=source,
+        checkpoint_positions=saved.checkpoint_positions,
+        checkpoint_slots=saved.checkpoint_slots,
+    )
+    full = paged_chunk_kda(*prepared, pool, source, cu_seqlens=offsets, state_checkpoints=saved, **kwargs)
+    resumed = paged_chunk_kda(
+        *(x[:, 65:] for x in prepared), pool, saved.checkpoint_slots, cu_seqlens=int32([0, 63]), **kwargs
+    )
+    assert torch.equal(resumed, full[:, 65:])
+    assert torch.equal(pool[2], pool[1])
+
+
 @pytest.mark.parametrize("execution", ["cuda_graph", "fullgraph"])
 def test_batched_copy_replay_tails_reads_new_graph_metadata(cuda: None, execution: str) -> None:
     from torch._dynamo.testing import CompileCounterWithBackend

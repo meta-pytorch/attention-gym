@@ -28,7 +28,7 @@ from attn_gym.linear.kda.impl.warpdrive_ops import (
     plan_paged_forward,
     validate_warpdrive_available,
 )
-from attn_gym.linear.kda.validation import cast_to_kernel_dtypes
+from attn_gym.linear.kda.validation import NO_TRANSFORMS, InputTransforms, cast_to_kernel_dtypes, kernel_dtype
 from attn_gym.linear.types import ReplayState, StateCheckpoints
 
 
@@ -277,6 +277,7 @@ def paged_chunk_forward(
     intra_chunk_dtypes: str,
     batch_invariant: bool,
     out: torch.Tensor | None = None,
+    transforms: InputTransforms = NO_TRANSFORMS,
 ) -> torch.Tensor:
     """Advance selected state-cache slots with the warpdrive KDA kernels, optionally through
     replay-backed decode and prefill; ``batch_invariant`` pins the plans of both. A validated
@@ -296,9 +297,23 @@ def paged_chunk_forward(
         cu_seqlens=cu_seqlens,
         has_initial_state=has_initial_state,
         chunk_forward=partial(chunk_forward, scale=scale, **options),
-        paged_forward=partial(_paged_chunk_state_forward, scale=scale, **options),
+        paged_forward=partial(_paged_chunk_state_forward, scale=scale, transforms=transforms, **options),
         state_checkpoints=state_checkpoints,
         out=out,
+    )
+
+
+def _cast_paged_operands(q, k, value, gate, beta, transforms: InputTransforms) -> tuple[torch.Tensor, ...]:
+    """``cast_to_kernel_dtypes``, except that the kernels also read a raw gate or beta logits in the
+    Q/K/V dtype."""
+    dtype = kernel_dtype(q, k, value)
+    raw = (dtype, torch.float32)
+    keep_gate = transforms.gate_transform is not None and gate.dtype in raw
+    keep_beta = transforms.beta_sigmoid and beta.dtype in raw
+    return (
+        *(tensor.to(dtype) for tensor in (q, k, value)),
+        gate if keep_gate else gate.float(),
+        beta if keep_beta else beta.float(),
     )
 
 
@@ -318,11 +333,12 @@ def _paged_chunk_state_forward(
     batch_invariant: bool,
     state_checkpoints: StateCheckpoints | None = None,
     out: torch.Tensor | None = None,
+    transforms: InputTransforms = NO_TRANSFORMS,
 ) -> torch.Tensor:
     """Advance selected state-cache slots with the paged warpdrive KDA forward, storing into
     ``out`` when the kernels run in its dtype, else into a fresh compact output in the kernels'
     dtype (FP32 Q/K/V compute in BF16)."""
-    q, k, value, gate, beta = cast_to_kernel_dtypes(q, k, value, gate, beta)
+    q, k, value, gate, beta = _cast_paged_operands(q, k, value, gate, beta, transforms)
     output = out if out is not None and out.dtype == value.dtype else value.new_empty(value.shape)
     if cu_seqlens is None:
         cu_seqlens, q, k, value, gate, beta = pack_dense_batch(q, k, value, gate, beta)
@@ -342,6 +358,7 @@ def _paged_chunk_state_forward(
         intra_chunk_dtypes,
         batch_invariant,
         *state_checkpoint_op_args(state_checkpoints),
+        *transforms,
     )
     return output
 
@@ -367,6 +384,7 @@ _PLAN_ARGS = (
     "has_initial_state",
     "state_checkpoints",
     "out",
+    *InputTransforms._fields,
 )
 _PLAN_TYPES = (torch.Tensor, torch.nn.Parameter)
 
@@ -435,19 +453,20 @@ class PagedChunkKdaPlan:
         has_initial_state: torch.Tensor | None,
         state_checkpoints: StateCheckpoints | None,
         out: torch.Tensor | None,
+        transforms: InputTransforms,
     ) -> torch.Tensor:
         """Check the call against the plan, then launch it on the current stream."""
         _require_eager_plan()
         args = (q, k, v, gate, beta, state_cache, state_indices, cu_seqlens, has_initial_state, state_checkpoints, out)
-        layouts = tuple(map(_layout, args))
+        layouts = tuple(map(_layout, (*args, *transforms)))
         if layouts != self._layouts:
             name = next(name for name, got, want in zip(_PLAN_ARGS, layouts, self._layouts) if got != want)
             raise ValueError(f"{name} does not match the plan")
         mutated = (state_cache,) if state_checkpoints is None else (state_cache, state_checkpoints.state_pool)
-        require_inference_only((q, k, v, gate, beta, *mutated), _INFERENCE_ONLY)
+        require_inference_only((q, k, v, gate, beta, *mutated, *transforms.gate_parameters), _INFERENCE_ONLY)
         # The normal path's address checks (``validate_paged_chunk_call``, ``validate_paged_operator_call``).
         state = PagedState(state_cache, state_indices, has_initial_state, state_checkpoints)
-        read_only = (q, k, v, gate, beta, cu_seqlens)
+        read_only = (q, k, v, gate, beta, cu_seqlens, *transforms.gate_parameters)
         validate_pool_aliasing(state_cache, read_only + state.routing)
         if out is None:
             out = v.new_empty(v.shape)
@@ -469,6 +488,7 @@ class PagedChunkKdaPlan:
                 state.byte_mask,
                 state_checkpoints,
                 self._scale,
+                transforms.bounded_gate,
             )
         torch.autograd.graph.increment_version((*mutated, out))
         return out
@@ -490,6 +510,7 @@ def paged_chunk_plan(
     intra_chunk_dtypes: str,
     batch_invariant: bool,
     out: torch.Tensor | None,
+    transforms: InputTransforms,
 ) -> PagedChunkKdaPlan:
     """Plan the plain paged forward of a validated, ``require_plannable`` call like
     ``paged_chunk_forward`` without running it. Raises ``ValueError``, before allocating anything,
@@ -498,7 +519,9 @@ def paged_chunk_plan(
     if cu_seqlens is None:
         raise ValueError("paged_chunk_kda_plan needs cu_seqlens: dense batches are packed into a copy")
     state = PagedState(state_cache, state_indices, has_initial_state, state_checkpoints)
-    validate_pool_aliasing(state_cache, (q, k, value, gate, beta, cu_seqlens) + state.routing)
+    validate_pool_aliasing(
+        state_cache, (q, k, value, gate, beta, cu_seqlens, *transforms.gate_parameters) + state.routing
+    )
     launch = plan_paged_forward(
         q,
         k,
@@ -510,9 +533,10 @@ def paged_chunk_plan(
         intra_chunk_dtypes=intra_chunk_dtypes,
         batch_invariant=batch_invariant,
         out=None if out is None else paged_output_rows(out, value, q.dtype),
+        **transforms.kernel_kwargs(),
     )
     args = (q, k, value, gate, beta, state_cache, state_indices, cu_seqlens, has_initial_state, state_checkpoints, out)
-    return PagedChunkKdaPlan(launch, tuple(map(_layout, args)), scale, q.get_device())
+    return PagedChunkKdaPlan(launch, tuple(map(_layout, (*args, *transforms))), scale, q.get_device())
 
 
 __all__ = ["PagedChunkKdaPlan", "chunk_forward", "paged_chunk_forward", "paged_chunk_plan", "require_plannable"]
