@@ -37,10 +37,16 @@ from functools import partial
 
 import cuda.bindings.driver as cuda
 import cutlass
+import torch
 from cutlass import cute
 from torch import Tensor
 
 from attn_gym._backends.cute.utils import requires_int64_abi
+from attn_gym.linear._delta_rule.paged_state import (
+    validate_has_initial_state,
+    validate_state_indices,
+    validate_state_pool,
+)
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache
 from attn_gym.warpdrive.primitives.ragged_tma import make_fake_tma_slots
 
@@ -70,7 +76,7 @@ from ..kda_common import (
 )
 from ..kda_projection import Projection
 from ..state_checkpoints import CheckpointTensors, make_checkpoint_signature
-from .tvm_ffi import make_counter_signature, make_dynamic_signature_tensor, work_items_signature
+from .tvm_ffi import make_dynamic_signature_tensor, make_paged_route_signatures, work_items_signature
 
 
 @cute.jit
@@ -112,7 +118,8 @@ def chain_forward_host(
     final_state: cute.Tensor | None,
     tma_slots: cute.Tensor,
     checkpoints: CheckpointTensors | None,
-    checkpoint_routes: cute.Tensor | None,
+    state_indices: cute.Tensor | None,
+    has_initial_state: cute.Tensor | None,
     bounded_gate: BoundedGate | None,
     stream: cuda.CUstream,
 ) -> None:
@@ -160,7 +167,7 @@ def chain_forward_host(
         state_h_chain,
         state_m_chain,
         state_x_chain,
-        seed,
+        piece_chain.PagedSeed(seed, state_indices, has_initial_state) if state_indices is not None else seed,
         main_rows,
         None,
         stream,
@@ -174,8 +181,8 @@ def chain_forward_host(
         state_x_prefill,
         o,
         final_state,
-        checkpoint_routes,
-        None,
+        state_indices,
+        has_initial_state,
         work_items,
         main_count,
         scheduler_prefill,
@@ -208,6 +215,7 @@ def _compile_chain_forward(
     save_transitions: bool = False,
     input_prep: InputPrep = NO_INPUT_PREP,
     projection: Projection = Projection.TMA,
+    paged_state: int = 0,
 ):
     """Compile the chain forward host for one static config over fake tensors that repeat the
     standalone builds' placeholders.  Absent tensors have a None dtype. ``precision`` holds the
@@ -230,6 +238,9 @@ def _compile_chain_forward(
         input_prep=input_prep,
         projection=projection,
     )
+    # A chain does one pool store per sequence, not per piece. Use the element-aligned
+    # store (including its aligned fast path) for every pool stride.
+    state_align = final_state_dtype.width // 8 if paged_state else 16
     prefill_op = kda_prefill.KdaPrefill(
         io,
         gate_name,
@@ -238,9 +249,11 @@ def _compile_chain_forward(
         1,
         True,
         final_state_dtype is not None,
-        0,
+        paged_state,
         num_sm,
         fastmath,
+        state_align=state_align,
+        paged_chain=bool(paged_state),
         precision=precision,
         input_prep=input_prep,
         projection=projection,
@@ -248,6 +261,7 @@ def _compile_chain_forward(
     static = (
         final_state_dtype is not None,
         seed_dtype is not None,
+        paged_state,
         d_k,
         d_v,
         chain_rows,
@@ -277,6 +291,9 @@ def _compile_chain_forward(
     extent = cute.sym_int64 if i64 else cute.sym_int
     tensor = partial(make_dynamic_signature_tensor, use_int64_offsets=i64)
     counter = partial(tensor, cutlass.Int32, 1, assumed_align=4)
+    routes = (
+        make_paged_route_signatures(cute.sym_int(), has_initial_state=paged_state == 2) if paged_state else (None, None)
+    )
     return compile_tvm_ffi(
         chain_forward_host,
         summary_op,
@@ -300,12 +317,12 @@ def _compile_chain_forward(
         work_items_signature(extent()),  # work_items_summary
         *(counter() for _ in range(3)),  # all, summary, prefill schedulers
         *(tensor(cutlass.Float32, 4) for _ in range(5)),  # summary H/M, chain H/M/X
-        tensor(seed_dtype, 4, assumed_align=4),
+        tensor(seed_dtype, 4, assumed_align=state_align if paged_state else 4),
         tensor(state_dtype, 4),  # state_x_prefill
-        tensor(final_state_dtype, 4),
+        tensor(final_state_dtype, 4, assumed_align=state_align),
         make_fake_tma_slots(extent()),
         make_checkpoint_signature(checkpoint_dtype, i64),
-        make_counter_signature(cute.sym_int()) if checkpoint_dtype is not None else None,
+        *routes,
         make_bounded_gate_signature(input_prep),
         name=name,
         opt_level=2,
@@ -337,6 +354,8 @@ def _validate_launch(
     state_x,
     seed,
     final_state,
+    state_indices,
+    has_initial_state,
     piece_slots,
     span_budget,
     heads_out,
@@ -354,15 +373,15 @@ def _validate_launch(
     if b_t != B_T:
         raise ValueError(f"the KDA chain runs b_t={B_T} chunks, got {b_t}")
     validate_kda_forward_operands(q, k, v, gate, beta, o, cu_seqlens)
-    validate_kda_forward_states(
-        q,
-        v,
-        heads_out,
-        num_seqs,
-        seed=(seed, False),
-        final_state=(final_state, False),
-    )
     dim_v, dim_k = v.shape[2], q.shape[2]
+    if state_indices is not None:
+        if cu_seqlens.dtype != torch.int32:
+            raise ValueError("paged KDA piece chains require int32 cu_seqlens")
+        validate_state_pool(seed, heads=heads_out, value_dim=dim_v, key_dim=dim_k, device=q.device)
+        validate_state_indices(state_indices, num_seqs, q.device)
+        validate_has_initial_state(has_initial_state, num_seqs, q.device, dtype=torch.uint8)
+    else:
+        validate_kda_forward_states(q, v, heads_out, num_seqs, seed=(seed, False), final_state=(final_state, False))
     tables = {
         "cu_pieces": cu_pieces,
         "main_rows": main_rows,
@@ -443,6 +462,8 @@ def build_chain_forward(
     intra_chunk_dtypes,
     fastmath=True,
     checkpoints=None,
+    state_indices=None,
+    has_initial_state=None,
     save_transitions=False,
     bounded_gate=None,
     input_prep=NO_INPUT_PREP,
@@ -452,13 +473,17 @@ def build_chain_forward(
     precision, fastmath, the checkpoint pool's dtype and ``save_transitions`` (``state_m`` is
     saved for a backward that may read the last piece's transition) select the build. Slot, head and sequence
     counts and the piece rule (``span_budget``, NOTE [Length-aware pieces] in ``piece_chain``) are runtime
-    values. With validated ``checkpoints``, the piece that reaches an active route's selected prefix publishes it.
+    values. With ``state_indices``, ``seed`` and ``final_state`` are the same pool; the walk reads
+    resumed slots and prefill writes final states. With validated ``checkpoints``, the piece that
+    reaches an active route's selected prefix publishes it.
     ``input_prep`` selects the fused input transforms and ``bounded_gate`` holds the bounded gate's
     parameters (NOTE [Fused input prep] in kda_common)."""
     validate_input_prep(input_prep, bounded_gate, gate)
-    # The prefill fences its final TMEM state loads only when it stores the final state.
-    if checkpoints is not None and final_state is None:
-        raise ValueError("chain checkpoints require a final state")
+    paged = state_indices is not None
+    if paged and (seed is None or seed is not final_state):
+        raise ValueError("paged chains read and write one state pool")
+    if not paged and (checkpoints is not None or has_initial_state is not None):
+        raise ValueError("chain checkpoints and fresh-slot masks require state_indices")
     pool = None if checkpoints is None else checkpoints.state_pool
     _validate_launch(
         q=q,
@@ -483,6 +508,8 @@ def build_chain_forward(
         state_x=state_x,
         seed=seed,
         final_state=final_state,
+        state_indices=state_indices,
+        has_initial_state=has_initial_state,
         piece_slots=piece_slots,
         span_budget=span_budget,
         heads_out=heads_out,
@@ -515,6 +542,8 @@ def build_chain_forward(
         seed,
         final_state,
         pool,
+        state_indices,
+        has_initial_state,
     )
     return _compile_chain_forward.by_args(
         get_dtype(q.dtype),
@@ -535,6 +564,7 @@ def build_chain_forward(
         bool(save_transitions),
         input_prep,
         Projection.for_tensors(q, k, v),
+        1 + (has_initial_state is not None) if paged else 0,
     )
 
 
@@ -558,7 +588,8 @@ def run_chain_forward(
     num_seqs: int,
     scale: float,
     checkpoints=None,
-    checkpoint_routes=None,
+    state_indices=None,
+    has_initial_state=None,
     bounded_gate=None,
 ) -> None:
     """Replay the four launches on the current Torch stream, using the build's buffers."""
@@ -595,6 +626,7 @@ def run_chain_forward(
         final_state,
         tma_slots,
         checkpoints,
-        checkpoint_routes,
+        state_indices,
+        has_initial_state,
         bounded_gate,
     )
