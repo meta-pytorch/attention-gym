@@ -52,12 +52,10 @@ from attn_gym.linear.types import GateTransform
 
 
 class DecodeLaunch(NamedTuple):
-    """One-token decode launch: value tile rows, warps, Q read after the state store, register cap, and
-    value tiles per program."""
+    """One-token decode launch: value tile rows, warps, register cap, and value tiles per program."""
 
     block_v: int
     num_warps: int
-    late_query: bool = False
     maxnreg: int | None = None
     value_tiles: int = 1
 
@@ -82,34 +80,31 @@ def _decode_launch_config(
     tuned_major = capability[0] if measured_shape else None
     sequence_heads = batch * heads
     if tuned_major == 10:
-        bf16_gdn = gate_kind is GateKind.SCALAR and state_dtype is torch.bfloat16
-        if bf16_gdn and capability == (10, 0) and sequence_heads > 128:
-            # Four pipelined 8-row tiles per program keep enough state loads in flight to reach
-            # HBM bandwidth on B200/GB200.
-            return DecodeLaunch(16, 2) if sequence_heads < 512 else DecodeLaunch(8, 1, value_tiles=4)
-        bf16_kda = gate_kind is GateKind.VECTOR and state_dtype is torch.bfloat16
-        if bf16_kda and capability in ((10, 3), (10, 7)):
-            # Measured crossovers: value_tiles=4 wins from 4096 on GB300 (10, 3) and 512 on VR200 (10, 7).
-            tile_floor = 4096 if capability == (10, 3) else 512
-            if sequence_heads >= tile_floor:
-                return DecodeLaunch(8, 1, value_tiles=4)
-            if sequence_heads >= 64 and supports_maxnreg:
-                # Register cap raises occupancy from 64 sequence-heads on both GB300 and VR200.
-                return DecodeLaunch(16, 1, maxnreg=128)
-        # Other SM10x decode: BV8 wins up to 1024 sequence-heads and for these smaller GDN head counts.
+        if state_dtype is torch.bfloat16 and capability in ((10, 0), (10, 3), (10, 7)):
+            if gate_kind is GateKind.SCALAR:
+                # Pipeline four tiles to keep enough state loads in flight to reach HBM bandwidth.
+                if sequence_heads >= 512:
+                    block_v = 16 if capability == (10, 7) and sequence_heads >= 1024 else 8
+                    return DecodeLaunch(block_v, 1, value_tiles=4)
+                if capability == (10, 0) and sequence_heads > 128:
+                    return DecodeLaunch(16, 2)
+            else:
+                # KDA's per-channel gate shifts the four-tile crossover on GB300 (#1206).
+                if capability != (10, 0):
+                    tile_floor = 4096 if capability == (10, 3) else 512
+                    if sequence_heads >= tile_floor:
+                        return DecodeLaunch(8, 1, value_tiles=4)
+                # B200 benefits even when the uncapped KDA binary already uses 128 registers.
+                cap_floor = 1025 if capability == (10, 0) else 64
+                if supports_maxnreg and sequence_heads >= cap_floor:
+                    return DecodeLaunch(16, 1, maxnreg=128)
+        # Other Blackwell decode: BV8 wins up to 1024 sequence_heads and for small FP32 GDN head counts.
         if sequence_heads <= 1024 or (gate_kind is GateKind.SCALAR and heads in (2, 4, 8, 16) and batch <= 256):
             if sequence_heads <= 32:
                 return DecodeLaunch(8, 4)
             if sequence_heads <= 128:
                 return DecodeLaunch(8, 2)
             return DecodeLaunch(8, 1)
-        if state_dtype is torch.bfloat16 and capability in ((10, 0), (10, 3)):
-            if gate_kind is GateKind.SCALAR:
-                # Only GB300 GDN reaches this tile; delaying Q on it was measured there.
-                return DecodeLaunch(16, 1, late_query=True)
-            # B200 benefits even when the uncapped KDA binary already uses 128 registers.
-            if supports_maxnreg:
-                return DecodeLaunch(16, 1, maxnreg=128)
         return DecodeLaunch(16, 1)
 
     if tuned_major == 9 and gate_kind is GateKind.SCALAR:
@@ -201,11 +196,9 @@ def _delta_rule_update(b_state, b_k, b_v, raw_beta, token, beta_token_stride, i_
 
 
 @triton.jit
-def _load_query_key(p_qkv, i_hk, o_k, m_k, HK: tl.constexpr, K: tl.constexpr, LATE_QUERY: tl.constexpr):
-    """Load this head's raw q (unless delayed by LATE_QUERY) and k in FP32."""
-    b_q = tl.zeros(o_k.shape, dtype=tl.float32)
-    if not LATE_QUERY:
-        b_q = tl.load(p_qkv + ptr_offset((i_hk, o_k), (K, 1)), mask=m_k, other=0.0).to(tl.float32)
+def _load_query_key(p_qkv, i_hk, o_k, m_k, HK: tl.constexpr, K: tl.constexpr):
+    """Load this head's raw q and k in FP32."""
+    b_q = tl.load(p_qkv + ptr_offset((i_hk, o_k), (K, 1)), mask=m_k, other=0.0).to(tl.float32)
     b_k = tl.load(p_qkv + HK * K + ptr_offset((i_hk, o_k), (K, 1)), mask=m_k, other=0.0).to(tl.float32)
     return b_q, b_k
 
@@ -227,12 +220,10 @@ def _normalize_and_decay(
     K: tl.constexpr,
     USE_LOWER_BOUND: tl.constexpr,
     SCALAR_GATE: tl.constexpr,
-    LATE_QUERY: tl.constexpr,
     BATCH_INVARIANT: tl.constexpr,
 ):
     """L2-normalize q (scaled) and k, and return the state decay for this token and value head."""
-    if not LATE_QUERY:
-        b_q *= _inv_l2_norm(b_q, BATCH_INVARIANT) * scale
+    b_q *= _inv_l2_norm(b_q, BATCH_INVARIANT) * scale
     b_k *= _inv_l2_norm(b_k, BATCH_INVARIANT)
     if SCALAR_GATE:
         b_gate_input = tl.load(raw_gate + i_n * gate_token_stride + i_h).to(tl.float32)
@@ -279,7 +270,6 @@ def _recurrent_delta_rule_decode_kernel(
     USE_LOWER_BOUND: tl.constexpr,
     SCALAR_GATE: tl.constexpr,
     USE_HAS_INITIAL_STATE: tl.constexpr,
-    LATE_QUERY: tl.constexpr,
     BATCH_INVARIANT: tl.constexpr,
     V_TILES: tl.constexpr,
 ):
@@ -310,9 +300,9 @@ def _recurrent_delta_rule_decode_kernel(
     p_qkv = packed_qkv + i_n * qkv_token_stride
     decay_args = (raw_gate, A_log, dt_bias, lower_bound, scale, i_n, i_h, o_k, m_k, gate_token_stride)
     if V_TILES > 1:
-        b_q, b_k = _load_query_key(p_qkv, i_hk, o_k, m_k, HK, K, LATE_QUERY)
+        b_q, b_k = _load_query_key(p_qkv, i_hk, o_k, m_k, HK, K)
         b_q, b_k, b_decay = _normalize_and_decay(
-            b_q, b_k, *decay_args, K, USE_LOWER_BOUND, SCALAR_GATE, LATE_QUERY, BATCH_INVARIANT
+            b_q, b_k, *decay_args, K, USE_LOWER_BOUND, SCALAR_GATE, BATCH_INVARIANT
         )
     # Later tiles' state loads are pipelined behind the current tile's update. A single tile keeps
     # its q/k work between the state and value loads.
@@ -326,23 +316,17 @@ def _recurrent_delta_rule_decode_kernel(
         )
         b_state = tl.load(state_cache + p_state, mask=m_vk & load_initial, other=0.0).to(tl.float32)
         if V_TILES == 1:
-            b_q, b_k = _load_query_key(p_qkv, i_hk, o_k, m_k, HK, K, LATE_QUERY)
+            b_q, b_k = _load_query_key(p_qkv, i_hk, o_k, m_k, HK, K)
         b_v = tl.load(p_qkv + 2 * HK * K + ptr_offset((i_h, o_v_tile), (V, 1)), mask=m_v, other=0.0).to(tl.float32)
         if V_TILES == 1:
             b_q, b_k, b_decay = _normalize_and_decay(
-                b_q, b_k, *decay_args, K, USE_LOWER_BOUND, SCALAR_GATE, LATE_QUERY, BATCH_INVARIANT
+                b_q, b_k, *decay_args, K, USE_LOWER_BOUND, SCALAR_GATE, BATCH_INVARIANT
             )
         b_state *= b_decay
         b_state = _delta_rule_update(b_state, b_k, b_v, raw_beta, i_n, beta_token_stride, i_h, BATCH_INVARIANT)
-        if LATE_QUERY:
-            # Store before loading Q so state loads can issue earlier. The readout still uses FP32.
-            tl.store(state_cache + p_state, b_state, mask=m_vk)
-            b_q = tl.load(p_qkv + ptr_offset((i_hk, o_k), (K, 1)), mask=m_k, other=0.0).to(tl.float32)
-            b_q *= _inv_l2_norm(b_q, BATCH_INVARIANT) * scale
         b_o = _sum_k(b_state * b_q[None, :], BATCH_INVARIANT)
         tl.store(output + ptr_offset((row, o_v_tile), (V, 1)), b_o.to(output.dtype.element_ty), mask=m_v)
-        if not LATE_QUERY:
-            tl.store(state_cache + p_state, b_state, mask=m_vk)
+        tl.store(state_cache + p_state, b_state, mask=m_vk)
 
 
 @triton.jit
@@ -555,7 +539,7 @@ def launch_recurrent_delta_rule_decode(
     heads, value_dim, key_dim = state_cache.shape[1:]
     assert key_heads > 0 and heads % key_heads == 0
     device = get_device_properties(packed_qkv.device)
-    block_v, num_warps, late_query, maxnreg, value_tiles = _decode_launch_config(
+    block_v, num_warps, maxnreg, value_tiles = _decode_launch_config(
         batch,
         heads,
         key_dim,
@@ -592,7 +576,6 @@ def launch_recurrent_delta_rule_decode(
         USE_LOWER_BOUND=gate_transform is GateTransform.BOUNDED,
         SCALAR_GATE=gate_kind is GateKind.SCALAR,
         USE_HAS_INITIAL_STATE=has_initial_state is not None,
-        LATE_QUERY=late_query,
         BATCH_INVARIANT=batch_invariant,
         V_TILES=value_tiles,
         num_warps=num_warps,

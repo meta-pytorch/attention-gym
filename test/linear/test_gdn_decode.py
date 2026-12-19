@@ -9,10 +9,12 @@ import torch.nn.functional as F
 pytest.importorskip("triton")
 
 from attn_gym.linear import SpecDecodeCheckpoints, recurrent_gdn, recurrent_gdn_decode
-from attn_gym.linear._delta_rule.decode import _decode_launch_config, _spec_decode_launch_config
+from attn_gym.linear._delta_rule import decode as decode_mod
+from attn_gym.linear._delta_rule.decode import DecodeLaunch, _decode_launch_config, _spec_decode_launch_config
 from attn_gym.linear._delta_rule.recurrent import GateKind
 from attn_gym.linear.gdn.ops import recurrent_decode_op, recurrent_spec_decode_op
 from attn_gym.testing import strided_state_pool
+from attn_gym.testing.kda import assert_relative_rms_within
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="recurrent_gdn_decode requires CUDA")
 
@@ -210,6 +212,47 @@ def test_blackwell_bf16_decode_reuses_kernels_across_batches(triton_compiles):
 
     # One binary per launch configuration, not per batch.
     assert triton_compiles["_recurrent_delta_rule_decode_kernel"] == len(configs)
+
+
+@pytest.mark.parametrize("value_dim", [128, 96, 48])
+def test_decode_bv16_value_tiles_4_matches_reference(monkeypatch, value_dim):
+    """Exercise BV=16, V_TILES=4 (64 value rows/program) on full and masked tail dims."""
+    inputs = make_decode_inputs(
+        batch=8,
+        heads=16,
+        key_heads=8,
+        key_dim=128,
+        value_dim=value_dim,
+        num_slots=9,
+        dtype=torch.bfloat16,
+        state_dtype=torch.bfloat16,
+    )
+    inputs["state_indices"] = torch.arange(1, 9, device="cuda", dtype=torch.int32)
+    expected, expected_pool = reference_decode(inputs)
+    calls = []
+
+    def forced_launch(*args, **kwargs):
+        calls.append(1)
+        return DecodeLaunch(16, 1, value_tiles=4)
+
+    monkeypatch.setattr(decode_mod, "_decode_launch_config", forced_launch)
+    pool = inputs["state_cache"]
+    output = recurrent_gdn_decode(
+        inputs["packed_qkv"],
+        inputs["raw_gate"],
+        inputs["raw_beta"],
+        inputs["A_log"],
+        inputs["dt_bias"],
+        pool,
+        inputs["state_indices"],
+    )
+    assert calls
+    torch.testing.assert_close(pool[0], expected_pool[0], rtol=0, atol=0)
+    torch.testing.assert_close(output[0].float(), expected, rtol=3e-2, atol=3e-2)
+    torch.testing.assert_close(pool[1:], expected_pool[1:], rtol=3e-2, atol=3e-2)
+    # Allow one BF16 epsilon for rounding the FP32 readout and state update.
+    assert_relative_rms_within(output[0], expected, "output", max_eps=1.0)
+    assert_relative_rms_within(pool[1:], expected_pool[1:], "updated state", max_eps=1.0)
 
 
 def test_decode_readout_uses_unrounded_state():

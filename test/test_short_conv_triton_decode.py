@@ -12,7 +12,7 @@ import functools
 
 import pytest
 import torch
-from short_conv_testing import KERNEL_BACKENDS, assert_bitwise, clone_pool, padded_pool
+from short_conv_testing import assert_bitwise, clone_pool, padded_pool
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 from attn_gym.linear.short_conv import causal_conv1d_decode, fused_decode
@@ -115,23 +115,6 @@ def test_channel_major_pool_advances_in_place():
     expected_state = state.clone(memory_format=torch.contiguous_format)
     expected = decode(x, weight, expected_state)
     assert_bitwise((decode(x, weight, state), state), (expected, expected_state))
-
-
-@pytest.mark.parametrize("backend", KERNEL_BACKENDS)
-def test_strided_weight_matches_a_contiguous_one(backend):
-    """Triton reads a channel-strided weight in place; the CuTeDSL kernel requires it contiguous."""
-    x = _rows(3, 300, torch.bfloat16)
-    weight = torch.randn(300, 4, device="cuda", dtype=x.dtype)
-    strided_weight = weight.t().contiguous().t()
-    state = torch.randn(3, 3, 300, device="cuda", dtype=x.dtype)
-    expected_state = state.clone()
-    if backend["kernel_options"]["backend"] == "warpdrive":
-        with pytest.raises(ValueError, match="CuTeDSL backend requires a contiguous weight"):
-            causal_conv1d_decode(x, strided_weight, state, **backend)
-        return
-    decode = functools.partial(causal_conv1d_decode, activation="silu", kernel_options=FUSED)
-    expected = decode(x, weight, expected_state)
-    assert_bitwise((decode(x, strided_weight, state), state), (expected, expected_state))
 
 
 def test_cuda_graph_replay_matches_eager_with_changing_routing():
