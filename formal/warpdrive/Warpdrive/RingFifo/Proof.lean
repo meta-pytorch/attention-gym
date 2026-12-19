@@ -324,26 +324,37 @@ theorem bounded (r : Reachable d B low s) : s.consumed ≤ s.produced ∧ s.prod
 
 end Contract
 
+theorem Inv.consumerTargets (h : Inv d s) : Targets (s.full s.cIndex) s.cPhase s.cLap :=
+  ⟨h.consumerWait.1, h.consumerWindow, h.cPhase⟩
+
+theorem Inv.producerTargets (h : Inv d s) (lap : 1 ≤ s.pLap) :
+    Targets (s.empty s.pIndex) s.pPhase (s.pLap - 1) :=
+  ⟨h.producerWait.1 lap, h.producerWindow lap, by rw [h.pPhase]; omega⟩
+
+/-- Under either lowering, the consumer's FULL wait always targets the right phase. -/
+theorem fullWaitTargets (hd : 0 < d) (hB : Assumes B low) (r : Reachable d B low s) :
+    Targets (s.full s.cIndex) s.cPhase s.cLap :=
+  (r.inv hd hB).consumerTargets
+
 /-- Under `reuse`, every wait is documented and targets a phase in the window. -/
 theorem reuseWaitsDocumented (hd : 0 < d) (r : Reachable d B .reuse s) :
     WaitsDocumented .reuse s := by
   have h := r.inv hd (show Assumes B .reuse from trivial)
-  refine ⟨fun free waits => ?_, fun _ => ⟨h.consumerWait.1, h.consumerWindow⟩⟩
+  refine ⟨fun free waits => ?_, fun _ => h.consumerTargets⟩
   have lap : 1 ≤ s.pLap := by
     have := h.wrapped
     simp [free] at this
     exact this.mp (by simpa [waitsOnEmpty] using waits)
-  exact ⟨lap, h.producerWait.1 lap, h.producerWindow lap⟩
+  exact ⟨lap, h.producerTargets lap⟩
 
 /-- Under `standard`, the producer's EMPTY wait is documented exactly from the second lap on;
 on the first lap it is the fresh-barrier case `(0 completions, operand 1)`. -/
 theorem standardFirstLap (hd : 0 < d) (hB : Assumes B .standard)
     (r : Reachable d B .standard s) :
-    (1 ≤ s.pLap → Documented (s.empty s.pIndex) s.pPhase ∧
-      InWindow (s.empty s.pIndex) (s.pLap - 1)) ∧
+    (1 ≤ s.pLap → Targets (s.empty s.pIndex) s.pPhase (s.pLap - 1)) ∧
     (s.pLap = 0 → s.empty s.pIndex = 0 ∧ s.pPhase = 1 ∧ ¬ Documented 0 1) := by
   have h := r.inv hd hB
-  refine ⟨fun lap => ⟨h.producerWait.1 lap, h.producerWindow lap⟩, fun lap => ?_⟩
+  refine ⟨h.producerTargets, fun lap => ?_⟩
   obtain ⟨e, p⟩ := h.producerWait.2.1 lap
   exact ⟨e, p, by simp [Documented]⟩
 

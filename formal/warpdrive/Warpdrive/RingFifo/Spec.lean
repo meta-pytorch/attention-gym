@@ -83,6 +83,12 @@ behind would pass on a later phase of the same parity (PTX requires tracking pha
 the barrier's lifetime, §9.7.15.16.19). -/
 def InWindow (completed target : Nat) : Prop := target = completed ∨ target + 1 = completed
 
+/-- A wait on a barrier with `completed` completions, using parity `operand`, correctly
+asks for phase `target`: the operand is documented, the target is in the window, and the
+operand is the target's parity. -/
+def Targets (completed operand target : Nat) : Prop :=
+  Documented completed operand ∧ InWindow completed target ∧ operand = target % 2
+
 /-- A barrier semantics: whether `try_wait.parity` with `operand` passes after `completed`
 completions. Only the documented cases are constrained; anything else is unknown. -/
 structure Barrier where
@@ -197,7 +203,7 @@ phase in the window. The consumer's `cLap`-th use of its stage waits for FULL ph
 the producer's `pLap`-th use waits for EMPTY phase `pLap - 1`, the previous lap's release. -/
 def WaitsDocumented (low : Lowering) (s : State) : Prop :=
   (s.holdP = false → waitsOnEmpty low s = true → 0 < s.pLap ∧
-    Documented (s.empty s.pIndex) s.pPhase ∧ InWindow (s.empty s.pIndex) (s.pLap - 1)) ∧
-  (s.holdC = false → Documented (s.full s.cIndex) s.cPhase ∧ InWindow (s.full s.cIndex) s.cLap)
+    Targets (s.empty s.pIndex) s.pPhase (s.pLap - 1)) ∧
+  (s.holdC = false → Targets (s.full s.cIndex) s.cPhase s.cLap)
 
 end Warpdrive.RingFifo
