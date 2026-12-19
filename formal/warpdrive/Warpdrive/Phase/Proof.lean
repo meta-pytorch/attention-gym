@@ -163,14 +163,14 @@ theorem probe (h : Inv p s) (scope : ScopeCompatible p) (cert : PlanWitness p) (
   omega
 
 theorem fresh (h : Inv p s) (cert : PlanWitness p) (boot : Bootstrap p isa)
-    (r : Ready p s .fresh) : s.completed = 0 ∧ isa.barrier.passes s.completed 1 := by
+    (r : Ready p s (.fresh w)) : s.completed = 0 ∧ isa.barrier.passes s.completed 1 := by
   have zero : s.completed = 0 := by
     apply Classical.byContradiction
     intro nz
     have ran := h.issued _ _ ((h.counts 0 _ cert.positive).mpr (.inl (by omega)))
-    exact r.2.1 (h.path (cert.first r.1 _ (h.active _ ran)) ran)
+    exact r.2.1 (h.path (cert.first w r.1 _ (h.active _ ran)) ran)
   rw [zero]
-  exact ⟨rfl, boot.fresh r.1⟩
+  exact ⟨rfl, boot.fresh (Nat.lt_of_le_of_lt (Nat.zero_le w) r.1)⟩
 
 theorem exit (h : Inv p s) (cert : PlanWitness p) (ret : AtRetirement p s) : TerminalSafe p s := by
   have done := ret.exit
@@ -216,7 +216,7 @@ theorem phaseContract : PhaseContract := by
     tickets := ⟨h.bound, h.counts, fun _ _ => h.delivery cert⟩
     probe := fun _ _ => h.probe scope cert
     retry := ?_
-    bootstrap := h.fresh cert boot
+    bootstrap := fun _ => h.fresh cert boot
     reuse := fun _ _ r => h.reuse cert r.1 (r.needs scope)
     exit := h.exit cert }
   intro g w r fail
