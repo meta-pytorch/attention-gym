@@ -92,6 +92,36 @@ def test_gdn_d64_plans(lengths, heads, forward, backward):
     assert chain(gdn.BackwardPlan.build(tokens, num_seqs, heads, 64, "cuda"), num_seqs) == backward
 
 
+# ---- NOTE [Paired dead-zone chain] ------------------------------------------------------------
+
+
+def test_gdn_saving_plans_pair_on_the_length_aware_table_at_two_slots():
+    """Where the GDN backward chains and its forward does not (two slots per sequence and head),
+    a forward that saves its piece states and the backward reading them both take the
+    length-aware table from ``PAIRED_MIN_MEAN_TOKENS``, so the backward reads the forward's
+    ``X`` and ``M``. Plans built without saved states (inference, paged) keep the uncut
+    forward there, and every other shape plans as before."""
+    paired = gdn.PAIRED_MIN_MEAN_TOKENS
+    grid = itertools.product((1, 2, 3, 4, 8, 16), (2, 4, 8, 16, 19, 32, 38, 64, 76))
+    dead_zone = 0
+    for dim, (num_seqs, heads), mean in itertools.product((64, 128), grid, (256, paired - 1, paired, 16384)):
+        args = (num_seqs * mean, num_seqs, heads, dim, "cuda")
+        forward, backward = gdn.ForwardPlan.build(*args), gdn.BackwardPlan.build(*args)
+        saving = gdn.ForwardPlan.build(*args, True), gdn.BackwardPlan.build(*args, True)
+        slots = NUM_SM // (num_seqs * heads)
+        if not (piece_chain.CHAIN_MIN_PIECES_REVERSE <= slots < piece_chain.CHAIN_MIN_PIECES and mean >= paired):
+            assert saving == (forward, backward), args
+            continue
+        dead_zone += 1
+        budget = NUM_SM // heads
+        table = plan.PieceTable(piece_chain.min_piece_slots(num_seqs, budget), budget)
+        assert forward == gdn.ForwardPlan.uncut(num_seqs, heads, dim, NUM_SM), args
+        assert saving == (gdn.ForwardPlan(table, 1, NUM_SM), gdn.BackwardPlan(table, NUM_SM)), args
+        assert plan.saved_states(*saving, entries=False) == "chain", args
+        assert gdn.saved_state_rows(*args) == 2 * table.slots, args
+    assert dead_zone
+
+
 # ---- NOTE [Length-aware chain plan] -----------------------------------------------------------
 
 
@@ -147,24 +177,29 @@ def test_symbolic_saved_state_rows_hold_every_eager_tape(family, length_aware, n
     Where no shared-wave backward fits, the bound is exact: the length-aware chain's ``X`` and
     ``M`` once the mean length takes that chain, two sentinel rows below it (1024 x 4 tokens at
     16 heads held 2,066 states, 2 GiB, before), and none with a per-head budget under two SMs
-    or the mode off. GDN keeps none at two slots, where only KDA hands entries."""
+    or the mode off. At two slots GDN keeps the paired dead-zone chain's ``X`` and ``M`` from
+    its minimum mean length and two sentinel rows below it."""
     driver = DRIVERS[family]
     monkeypatch.setattr(plan, "_num_sm", lambda device: num_sm)
     if length_aware:
         monkeypatch.setattr(driver, "LENGTH_AWARE_MIN_MEAN_TOKENS", 0)
     mean = driver.LENGTH_AWARE_MIN_MEAN_TOKENS
     edges = (mean - 16, mean) if mean else ()
-    lengths = (4, 64, 96, 512, 1040, 2048, *edges, 8192, 32768, 262144)
+    paired = gdn.PAIRED_MIN_MEAN_TOKENS
+    lengths = (4, 64, 96, 512, 1040, 2048, *edges, paired - 16, paired, 8192, 32768, 262144)
     shapes = itertools.product((1, 2, 3, 4, 8, 16, 1024), (1, 2, 4, 8, 16, 32, 64, 128))
     for (num_seqs, heads), length in itertools.product(shapes, lengths):
         tokens, case = num_seqs * length, (num_seqs, heads, length)
         bound = driver.saved_state_rows_bound(tokens, num_seqs, heads, "cuda")
         assert driver.saved_state_rows(tokens, num_seqs, heads, 128, "cuda") <= bound, case
         slots = num_sm // (num_seqs * heads)
-        if family == "gdn" and slots < piece_chain.CHAIN_MIN_PIECES:
-            # No GDN forward chains below three slots and GDN hands no uncut entries, so a
-            # two-slot pack keeps no tape (an unread one cost 8 MiB at 4 x 16 heads).
-            assert slots < piece_chain.CHAIN_MIN_PIECES_REVERSE or bound == 0, case
+        if family == "gdn" and piece_chain.CHAIN_MIN_PIECES_REVERSE <= slots < piece_chain.CHAIN_MIN_PIECES:
+            # GDN hands no uncut entries, so a two-slot pack below the paired chain's mean keeps
+            # only the two sentinel rows. Nothing reads them: under torch.compile each such layer
+            # holds 2 x H x V x K FP32 states (2 MiB at 16 heads and D=128) so that one graph
+            # trains across the threshold; eager calls keep none.
+            paired_rows = 2 * piece_chain.min_piece_slots(num_seqs, num_sm // heads)
+            assert bound == (paired_rows if length >= paired else 2), case
         if slots >= piece_chain.CHAIN_MIN_PIECES_REVERSE:
             continue
         if mean is None or num_sm // heads < 2:

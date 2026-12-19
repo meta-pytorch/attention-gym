@@ -41,8 +41,8 @@ def _pin_plans(monkeypatch, scheme: str) -> None:
     if SCHEMES[scheme] is None:
         build = gdn.ForwardPlan.build
 
-        def checked(*args):
-            plan = build(*args)
+        def checked(*args, **kwargs):
+            plan = build(*args, **kwargs)
             assert plan.tiles_per_head == 1, "the d_v split serves only D=128"
             return plan
 
@@ -57,12 +57,12 @@ def _pin_plans(monkeypatch, scheme: str) -> None:
     monkeypatch.setattr(
         gdn.ForwardPlan,
         "build",
-        lambda *args: gdn.ForwardPlan(table(args[1], forward_pieces), 1, num_sm),
+        lambda *args, **_: gdn.ForwardPlan(table(args[1], forward_pieces), 1, num_sm),
     )
     monkeypatch.setattr(
         gdn.BackwardPlan,
         "build",
-        lambda *args: gdn.BackwardPlan(table(args[1], backward_pieces), num_sm),
+        lambda *args, **_: gdn.BackwardPlan(table(args[1], backward_pieces), num_sm),
     )
 
 

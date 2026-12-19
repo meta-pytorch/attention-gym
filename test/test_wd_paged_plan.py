@@ -60,3 +60,41 @@ def test_paged_prefill_runs_the_chain_on_a_chained_shape(monkeypatch) -> None:
         )
     assert torch.equal(output, expected)
     assert torch.equal(pool[1:], final)
+
+
+def test_dead_zone_inference_keeps_the_uncut_plan(monkeypatch) -> None:
+    """At two SMs per sequence and head only a forward that saves its piece states for a
+    backward chains (NOTE [Paired dead-zone chain]); a skewed pack there would chain several
+    times faster, a balanced pack of the same shape 1.2x slower. ``paged_chunk_gdn`` and no-grad
+    ``chunk_gdn`` keep the uncut d_v split, the plan before the paired chain, bit for bit."""
+    device = torch.device("cuda")
+    lengths = [12000, 900, 0, 231]
+    heads = torch.cuda.get_device_properties(device).multi_processor_count // (2 * len(lengths))
+    plan_args = (sum(lengths), len(lengths), heads, 128, device)
+    num_sm = torch.cuda.get_device_properties(device).multi_processor_count
+    assert gdn.ForwardPlan.build(*plan_args) == gdn.ForwardPlan.uncut(len(lengths), heads, 128, num_sm)
+    assert gdn.ForwardPlan.build(*plan_args, True).chain
+    builds = []
+    for name in ("build_chain_forward", "build_warmup_forward"):
+        build = getattr(gdn, name)
+        monkeypatch.setattr(gdn, name, lambda *a, _b=build, _n=name, **kw: builds.append(_n) or _b(*a, **kw))
+    q, k, value, gate, beta = make_gdn_test_inputs(lengths, key_heads=1, value_heads=heads)[:5]
+    offsets = cumulative_sequence_offsets(lengths)
+    seed = torch.randn(len(lengths), heads, 128, 128, device=device) * 0.01
+    pool = torch.cat([torch.full_like(seed[:1], float("nan")), seed])  # slot 0 is the null route
+    routes = torch.arange(1, len(lengths) + 1, dtype=torch.int32, device=device)
+    with torch.no_grad():
+        output = paged_chunk_gdn(
+            q, k, value, gate, beta, pool, routes, cu_seqlens=offsets, kernel_options=WARPDRIVE
+        )  # fmt: skip
+        expected, final = chunk_gdn(
+            q, k, value, gate, beta, seed, cu_seqlens=offsets, output_final_state=True, kernel_options=WARPDRIVE
+        )  # fmt: skip
+        # The uncut plan forced explicitly, as the planner chose before the paired chain.
+        monkeypatch.setattr(gdn.ForwardPlan, "build", lambda *a, **kw: gdn.ForwardPlan.uncut(*a[1:3], 128, num_sm))
+        uncut, _ = chunk_gdn(
+            q, k, value, gate, beta, seed, cu_seqlens=offsets, output_final_state=True, kernel_options=WARPDRIVE
+        )  # fmt: skip
+    assert builds == ["build_warmup_forward"] * 3
+    assert torch.equal(output, expected) and torch.equal(expected, uncut)
+    assert torch.equal(pool[1:], final)

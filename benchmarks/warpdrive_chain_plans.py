@@ -48,15 +48,15 @@ def pinned_pieces(driver, forward: int | None, backward: int | None) -> Iterator
     if forward is not None:
         sms = torch.cuda.get_device_properties().multi_processor_count
 
-        def forward_plan(cls, tokens, num_seqs, heads, dim_v, device):
-            auto = builds[0](tokens, num_seqs, heads, dim_v, device)
+        def forward_plan(cls, tokens, num_seqs, heads, dim_v, device, **options):
+            auto = builds[0](tokens, num_seqs, heads, dim_v, device, **options)
             dv = 2 if not forward and dim_v == 128 and num_seqs * heads * 2 <= sms else 1
             return replace(auto, chain=shared_wave(forward, num_seqs), tiles_per_head=dv)
 
         driver.ForwardPlan.build = classmethod(forward_plan)
     if backward is not None:
         driver.BackwardPlan.build = classmethod(
-            lambda cls, *args: replace(builds[1](*args), chain=shared_wave(backward, args[1]))
+            lambda cls, *args, **options: replace(builds[1](*args, **options), chain=shared_wave(backward, args[1]))
         )
     try:
         yield

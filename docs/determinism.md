@@ -234,6 +234,11 @@ for the selection rule. Set `kernel_options={"backend": "fused"}` to use Triton 
   fragments in context parallelism. It does not cover repartitioning a document across ranks.
   A few long sequences lose parallelism; see [Batch invariance](linear.md#batch-invariance)
   for details.
+- **Across grad modes: not guaranteed.** When autograd records a `chunk_gdn` call whose
+  forward saves its piece states for the backward, the forward can chain where the same call
+  under `torch.no_grad` runs uncut (two SMs per sequence and head, mean length of at least 2048
+  tokens), so its output bits differ. `paged_chunk_gdn` plans like the unrecorded call. KDA's
+  `exact_recompute` makes the same trade ([Operand precision](linear.md#operand-precision)).
 - **Across operand precisions: not guaranteed.** For BF16 KDA, `"bf16"` and the default `"tf32+bf16"`
   round decay operands differently in both directions. Native FP16 KDA has a single precision
   ([Operand precision](linear.md#operand-precision)).

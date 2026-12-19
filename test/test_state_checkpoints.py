@@ -221,7 +221,7 @@ def test_compiled_chain_checkpoint_replay(rule: Rule, requires_blackwell, monkey
 
     driver = gdn if rule == "gdn" else kda
     sms = torch.cuda.get_device_properties().multi_processor_count
-    monkeypatch.setattr(driver.ForwardPlan, "build", lambda *_: driver.ForwardPlan(PieceTable(8), 1, sms))
+    monkeypatch.setattr(driver.ForwardPlan, "build", lambda *_, **__: driver.ForwardPlan(PieceTable(8), 1, sms))
     _check_checkpoint_replay(rule, {"backend": "warpdrive"}, "compiled_cuda_graph")
 
 

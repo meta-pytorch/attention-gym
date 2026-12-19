@@ -41,6 +41,9 @@ KIND = {"single": "chain", "ragged": "chain", "entries": "entries"}
 # A skewed pack with an empty sequence at four SMs per head: no exact chain fits, and the
 # length-aware chain (forced on) splits only the long sequence.
 LENGTH_AWARE = [6000, 900, 0, 231]
+# GDN at two SMs per sequence and head (NOTE [Paired dead-zone chain] in the warpdrive plan): a
+# skewed pack with an empty sequence and a balanced one, both past the paired chain's mean length.
+DEAD_ZONE = {"dead_zone_skewed": [12000, 900, 0, 231], "dead_zone_balanced": [2048, 2048]}
 
 
 def _driver(op: str):
@@ -56,8 +59,9 @@ def _pairing(op: str, lengths: list[int], heads: int):
 
     driver, entries, device = _driver(op), op == "kda", torch.device("cuda")
     tokens, num_seqs = sum(lengths), len(lengths)
-    forward = driver.ForwardPlan.build(tokens, num_seqs, heads, 128, device)
-    backward = driver.BackwardPlan.build(tokens, num_seqs, heads, 128, device, *(True,) * entries)
+    # A KDA forward plans without its entries; a GDN forward that saves plans as such.
+    forward = driver.ForwardPlan.build(tokens, num_seqs, heads, 128, device, *(True,) * (not entries))
+    backward = driver.BackwardPlan.build(tokens, num_seqs, heads, 128, device, True)
     kind = plan.saved_states(forward, backward, entries=entries)
     return kind, backward.chain.slots if kind else 0, forward
 
@@ -80,6 +84,12 @@ def _shape(op: str, pack: str, monkeypatch=None) -> tuple[list[int], int, int]:
         kind, slots, forward = _pairing(op, LENGTH_AWARE, heads)
         assert kind == "chain" and forward.chain.span_budget
         return LENGTH_AWARE, heads, slots
+    if pack in DEAD_ZONE:
+        lengths = DEAD_ZONE[pack]
+        heads = torch.cuda.get_device_properties("cuda").multi_processor_count // (2 * len(lengths))
+        kind, slots, forward = _pairing(op, lengths, heads)
+        assert kind == "chain" and forward.chain.span_budget
+        return lengths, heads, slots
     for lengths, heads in POOLS[pack]:
         kind, slots, _ = _pairing(op, lengths, heads)
         if kind == KIND[pack] and (pack != "single" or _equal_walks(heads)):
@@ -141,16 +151,23 @@ def _assert_equal_gradients(actual, expected, context=()):
     [
         *itertools.product(("kda", "gdn"), ("single", "ragged", "length_aware"), (None,)),
         ("gdn", "ragged", "half"),
+        ("gdn", "dead_zone_skewed", None),
+        ("gdn", "dead_zone_balanced", None),
     ],
     ids=lambda value: value or "",
 )
 def test_backward_reads_the_saved_chain_states(op, pack, key_heads, monkeypatch) -> None:
     """The saved ``X`` and ``M`` (two FP32 ``[H, V, K]`` states per piece slot) replace the
     backward's own: through one sequence, a ragged pack with an empty sequence (grouped GDN key
-    heads too), and the length-aware chain's skewed pack, whose two directions build the same
-    table from the lengths. Every gradient, the entry state's included, keeps the rebuilding
-    backward's bits, and overwriting the saved states changes them."""
+    heads too), the length-aware chain's skewed pack, whose two directions build the same
+    table from the lengths, and GDN's paired dead-zone chain on a skewed and a balanced pack.
+    Every gradient, the entry state's included, keeps the rebuilding backward's bits, and
+    overwriting the saved states changes them."""
     lengths, heads, slots = _shape(op, pack, monkeypatch)
+    if pack in DEAD_ZONE:
+        # Only a backward reading saved states takes the paired table; rebuild over the same one.
+        build = _driver(op).BackwardPlan.build
+        monkeypatch.setattr(_driver(op).BackwardPlan, "build", lambda *args, **_: build(*args, with_entries=True))
     operands, state, d_final, d_output, cu = _inputs(op, lengths, heads, heads // 2 if key_heads else None)
     *_, saved = _forward(op, operands, state, cu)
     assert saved.dtype == torch.float32
@@ -206,30 +223,64 @@ def test_saved_tensor_hooks_may_restore_other_strides(op, pack) -> None:
     _assert_equal_gradients(actual, expected)
 
 
-@pytest.mark.parametrize("op", ["kda", "gdn"])
-def test_one_dynamic_graph_trains_every_token_count(op) -> None:
-    """Under ``torch.compile`` the forward saves a row bound sized from the symbolic shape: one
-    dynamic graph trains every token count of a one-sequence pack, those that chain in both
-    directions and those that do not, with the eager output and gradients."""
-    (paired,), heads, _ = _shape(op, "single")
+def _assert_one_graph_trains(op: str, heads: int, packs) -> None:
+    """One dynamic ``torch.compile`` graph trains every pack (a list of sequence lengths) with
+    the eager output and gradients, never recompiling. Multi-sequence packs pass
+    ``cu_seqlens``, so their token and sequence counts are both symbolic."""
     function = _function(op)
     options = {"backend": "warpdrive", "autotune": False}
     torch._dynamo.reset()
     compiled = torch.compile(function, fullgraph=True, dynamic=True)
 
-    def gradients(run, operands, d_output):
+    def gradients(run, operands, cu_seqlens, d_output):
         leaves = clone_kda_inputs(operands, requires_grad=True)
-        output = run(*leaves, kernel_options=options)[0]
+        output = run(*leaves, cu_seqlens=cu_seqlens, kernel_options=options)[0]
         return output.detach(), torch.autograd.grad(output, leaves, d_output)
 
     with torch._dynamo.config.patch(error_on_recompile=True):
-        for tokens in dict.fromkeys((paired, 2048, 32768, 4096)):
-            operands, *_ = _inputs(op, [tokens], heads)
+        for lengths in packs:
+            operands, *_, cu_seqlens = _inputs(op, lengths, heads)
+            cu_seqlens = cu_seqlens if len(lengths) > 1 else None
             d_output = torch.randn_like(operands[2])
-            eager_output, eager = gradients(function, operands, d_output)
-            compiled_output, actual = gradients(compiled, operands, d_output)
-            assert torch.equal(compiled_output, eager_output), tokens
-            _assert_equal_gradients(actual, eager, (tokens,))
+            eager_output, eager = gradients(function, operands, cu_seqlens, d_output)
+            compiled_output, actual = gradients(compiled, operands, cu_seqlens, d_output)
+            assert torch.equal(compiled_output, eager_output), lengths
+            _assert_equal_gradients(actual, eager, (lengths,))
+
+
+@pytest.mark.parametrize(("op", "pack"), [("kda", "single"), ("gdn", "single"), ("gdn", "dead_zone")])
+def test_one_dynamic_graph_trains_every_token_count(op, pack) -> None:
+    """Under ``torch.compile`` the forward saves a row bound sized from the symbolic shape: one
+    dynamic graph trains every token count of a one-sequence pack, those that chain in both
+    directions and those that do not, with the eager output and gradients. At two SMs per head
+    (GDN's paired dead-zone chain) the token counts cross its minimum mean length."""
+    if pack == "dead_zone":
+        paired = 4096
+        heads = torch.cuda.get_device_properties("cuda").multi_processor_count // 2
+        assert _pairing(op, [paired], heads)[0] == "chain" and not _pairing(op, [1024], heads)[0]
+        token_counts = (paired, 1024, 2048, 8192)
+    else:
+        (paired,), heads, _ = _shape(op, pack)
+        token_counts = (paired, 2048, 32768, 4096)
+    _assert_one_graph_trains(op, heads, [[tokens] for tokens in dict.fromkeys(token_counts)])
+
+
+def test_one_dynamic_graph_trains_dead_zone_packs_of_every_sequence_count() -> None:
+    """At two SMs per sequence and head, one dynamic graph trains skewed and balanced packs of
+    three and four sequences on both sides of the paired dead-zone chain's minimum mean length
+    (NOTE [Paired dead-zone chain] in the warpdrive plan): the forward and backward pair exactly
+    on the packs that reach it, and every pack keeps the eager output and gradients."""
+    from attn_gym.linear._delta_rule.warpdrive.drivers import gdn
+
+    num_sm = torch.cuda.get_device_properties("cuda").multi_processor_count
+    heads = num_sm // 8
+    packs = ([12000, 900, 0, 231], [2048] * 3, [3000, 17, 1000], [1024] * 4)
+    for lengths in packs:
+        assert num_sm // (len(lengths) * heads) == 2, lengths
+        kind, _, forward = _pairing("gdn", lengths, heads)
+        paired = sum(lengths) >= gdn.PAIRED_MIN_MEAN_TOKENS * len(lengths)
+        assert (kind == "chain") == paired == bool(forward.chain), lengths
+    _assert_one_graph_trains("gdn", heads, packs)
 
 
 def test_gdn_saved_state_head_compiles_once_across_chain_rows() -> None:
