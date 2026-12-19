@@ -47,9 +47,19 @@ PATH=$HOME/.elan/bin:$PATH .venv/bin/python -m pytest -n 6 test/warpdrive/test_f
 
 ## Review record
 
-- **Verdict:** changes required, addressed in `98bd9e8f`, re-review pending.
-- **Statement revision:** `6cf98438`; reviewed by an independent agent, not the proof
-  author, following [SpecReview.md](SpecReview.md). `98bd9e8f` removed the TMA exclusion.
-- **Sources:** host selector at `b9aa2415`; PTX 9.5 interpretations above, not an ISA audit.
-- **Evidence:** build and CPU enumeration passed. The grade and `mmaReuse` disclosure now
-  match the selector claim. The new premise controls do not test hardware ordering.
+- **Verdict:** accepted for [default derived fences and scope of managed declarations, PTX 9.5
+  interpretations X1a, X1b and the hardware assumption `mmaReuse`; grade H]. Independent
+  re-review, not by the proof author, following [SpecReview.md](SpecReview.md), 2026-12-19 at
+  `b63a5b11`. The first review (statement `6cf98438`) required changes.
+- **Statement revision:** `5b657817`, which dropped the `.tma ∉ c.consumers` premise. The
+  constructors reject TMA consumers, so that only widens the Lean domain.
+- **Sources:** `fences.py` and `channels.py` are unchanged from `b9aa2415` to `b63a5b11`. The
+  PTX rows are interpretations, not an ISA audit; the quotations were not rechecked.
+- **Required items closed:** the README names `mmaReuse`; the grade is H; the source pin is
+  reachable. `externalProducer`, `externalConsumer` and `missingMmaReuse` are the premise
+  controls the first review recommended.
+- **Evidence:** `lake build` passed, with `fenceContract` on `propext` and `Quot.sound` only. The
+  three tests in `test_formal_fence_spec.py` passed without skips. Recounted: 72 pairs, 190
+  declarations, 270 role plans, 59,250 `Slots` cases.
+- **Open, not blocking:** `swapSides` changes two fields. `Fence.ProxyLaws` is not connected to
+  `Ptx94.ProxyLaws`. The `reuse` and `observe` rows restate their premises once the scope holds.
