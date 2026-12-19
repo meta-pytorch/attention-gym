@@ -118,7 +118,8 @@ class ResolvedBuffer:
     """A buffer's tensor and byte layout after ``begin_roles``.
 
     ``nbytes`` and ``stage_span`` are ``None`` when their layout facts are not static.
-    ``stage_span(s)`` is a half-open byte range relative to the root buffer.
+    ``stage_span(s)`` is a half-open byte range relative to the root buffer,
+    or ``None`` for a stage outside the layout.
     """
 
     tensor: object
@@ -130,6 +131,8 @@ class ResolvedBuffer:
     base_ptr: object = None  # byte-0 pointer of the root allocation (unshifted when root has offset)
 
     def stage_span(self, stage: int) -> tuple[int, int] | None:
+        if self.stages is None or not 0 <= stage < self.stages:
+            return None
         if self.stage_stride is None or self.stage_bytes is None:
             return None
         start = stage * self.stage_stride
