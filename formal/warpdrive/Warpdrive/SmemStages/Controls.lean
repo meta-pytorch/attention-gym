@@ -33,6 +33,14 @@ theorem shortPitch : (tiles 16).touches 0 192 ∧ (tiles 16).touches 1 192 ∧
   exact ⟨⟨16,16,0,192,0, .cons (by decide) .nil, .cons (by decide) .nil, rfl, by decide, rfl⟩,
     ⟨0,0,16,192,0, .cons (by decide) .nil, .cons (by decide) .nil, rfl, by decide, rfl⟩, rfl⟩
 
+private def sw128 : View :=
+  ⟨⟨"S",128,256,128⟩, .b8, ⟨[⟨128,1⟩], [⟨2,128⟩], .sw343⟩⟩
+
+theorem wholeBlocks : Profile sw128 ⟨2,128⟩ 128 ∧ Contract sw128 2 128 := by
+  have h : Profile sw128 ⟨2,128⟩ 128 := by
+    constructor <;> first | decide | exact ⟨by decide, by decide, by decide⟩
+  exact ⟨h, stageContract _ _ _ h⟩
+
 /-- Dropping the whole-block rule would certify the plain interval [128,144),
 but SW128 moves the first element pointer to byte 144. -/
 theorem partialBlock :
