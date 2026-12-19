@@ -61,6 +61,10 @@ def test_skipped_summaries_are_never_read(mode, with_final, monkeypatch):
             for name in ("state_h", "state_m", "state_x", "state_g", "state_dx_end"):
                 if buffers[name] is not None and saved.get(name) is None:
                     buffers[name].fill_(torch.nan)
+        else:
+            # A forward writes every piece state it saves and never reads the summaries it skips.
+            for name in {"state_h", "state_m", *saved}:
+                buffers[name].fill_(torch.nan)
         return buffers
 
     monkeypatch.setattr(kda, "chain_buffers", poison)

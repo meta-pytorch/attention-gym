@@ -219,6 +219,8 @@ def kda_forward(
             intra_chunk_dtypes=intra_chunk_dtypes,
             fastmath=fastmath,
             checkpoints=state_checkpoints,
+            # Only a final-state cotangent makes the backward read the last piece's transition.
+            save_transitions="state_m" in saved and output_final_state,
         )
         run_chain_forward(
             launch,
