@@ -49,6 +49,10 @@ def _validate_replay_aliases(
 ) -> None:
     """Reject storage aliasing that would make replay updates order-dependent: the replay buffers
     and the state pool are written while the inputs and routes are still being read."""
+    if not _allocations_may_alias(
+        (*(tensor for _, tensor in replay_tensors), state_cache), tuple(tensor for _, tensor in read_only_tensors)
+    ):
+        return
     for index, (name, tensor) in enumerate(replay_tensors):
         for other_name, other_tensor in replay_tensors[index + 1 :]:
             if tensors_overlap(tensor, other_tensor):
@@ -59,6 +63,37 @@ def _validate_replay_aliases(
     for other_name, other_tensor in read_only_tensors:
         if state_cache is not None and other_tensor is not None and tensors_overlap(state_cache, other_tensor):
             raise ValueError(f"state_cache must not alias {other_name}")
+
+
+def _allocations_may_alias(written: tuple[torch.Tensor | None, ...], read: tuple[torch.Tensor | None, ...]) -> bool:
+    """Whether a written tensor's storage allocation shares a byte with another tensor's on one device.
+
+    One sort over the allocations settles every pairwise ``tensors_overlap`` check in the common
+    case, where each buffer the call writes has its own allocation: tensors in disjoint
+    allocations never overlap. Inputs may share one allocation with each other (a fused QKV
+    projection) without leaving this path. A True result says nothing about the tensors
+    themselves; run the exact checks.
+    """
+    spans = []
+    for is_written, tensors in ((True, written), (False, read)):
+        for tensor in tensors:
+            if tensor is not None and tensor.numel():
+                storage = tensor.untyped_storage()
+                start = storage.data_ptr()
+                spans.append((tensor.get_device(), start, start + storage.nbytes(), is_written))
+    spans.sort()
+    device = None
+    for span_device, start, end, is_written in spans:
+        if span_device != device:
+            device, any_end, written_end = span_device, start, start
+        # Sorted by start, a span intersects an earlier one exactly when it starts before that
+        # span's end; track the furthest end of every span and of the written spans.
+        if start < written_end or (is_written and start < any_end):
+            return True
+        any_end = max(any_end, end)
+        if is_written:
+            written_end = max(written_end, end)
+    return False
 
 
 # debug=True for assert_packed_offsets: this is the first kernel that reads the caller's offsets;

@@ -512,6 +512,87 @@ def test_gdn_replay_validation_rejects_bad_gate_aliasing_and_grad(cuda: None) ->
         paged_chunk_gdn(q.requires_grad_(), k, v, gate, beta, pool, slots, replay_state=replay)
 
 
+def _buffer_view(buffer: torch.Tensor, start: int, size: int, step: int = 1) -> torch.Tensor:
+    return buffer[start : start + size * step : step]
+
+
+@pytest.mark.parametrize(
+    "replay_views, state_view, read_views",
+    [
+        pytest.param([(0, 8), (8, 8)], (16, 8), [(24, 8), (32, 8)], id="disjoint_rows_of_one_buffer"),
+        pytest.param([(0, 8), (8, 8)], (16, 8), [(24, 8), (28, 8)], id="inputs_overlap_each_other"),
+        pytest.param([(0, 8), (4, 8)], (16, 8), [(24, 8)], id="replay_overlaps_replay"),
+        pytest.param([(0, 8), (8, 8)], (16, 8), [(20, 2)], id="input_nested_in_state"),
+        pytest.param([(0, 8), (8, 8)], (16, 8), [(0, 8)], id="input_starts_with_replay"),
+        pytest.param([(0, 8, 2), (1, 8, 2)], (16, 8, 2), [(17, 8, 2)], id="interleaved_rows"),
+        pytest.param([(0, 8, 2), (1, 8, 2)], (16, 8), [(0, 1)], id="single_element_overlap"),
+    ],
+)
+def test_replay_alias_checks_raise_exactly_for_overlapping_bytes(replay_views, state_view, read_views) -> None:
+    """Views of one CPU buffer, so the allocation sweep cannot settle them: the replay alias check
+    raises exactly when a written view and another view share a byte, and never for two inputs."""
+    from attn_gym.linear._delta_rule.paged_state import tensors_overlap
+    from attn_gym.linear._delta_rule.triton.paged_replay import _validate_replay_aliases
+
+    buffer = torch.zeros(64)
+    replay = [_buffer_view(buffer, *view) for view in replay_views]
+    state = _buffer_view(buffer, *state_view)
+    reads = [_buffer_view(buffer, *view) for view in read_views]
+    written = [*replay, state]
+    expected = any(
+        tensors_overlap(left, right) for index, left in enumerate(written) for right in (*written[index + 1 :], *reads)
+    )
+    replay_tensors = tuple((f"r{index}", tensor) for index, tensor in enumerate(replay))
+    read_tensors = tuple((f"x{index}", tensor) for index, tensor in enumerate(reads))
+    if expected:
+        with pytest.raises(ValueError, match="must not alias"):
+            _validate_replay_aliases(replay_tensors, state, read_tensors)
+    else:
+        _validate_replay_aliases(replay_tensors, state, read_tensors)
+    # Separate allocations take the sweep's early return and never raise.
+    _validate_replay_aliases(
+        tuple((name, tensor.clone()) for name, tensor in replay_tensors),
+        state.clone(),
+        tuple((name, tensor.clone()) for name, tensor in read_tensors),
+    )
+
+
+@torch.no_grad()
+def test_gdn_replay_alias_checks_follow_bytes_not_allocations(cuda: None) -> None:
+    """Q/K/V views of one projection and a replay buffer in disjoint bytes of the inputs'
+    allocation give the separate-buffer results; a replay buffer overlapping Q rejects."""
+    lengths = [70, 5]
+    q, k, v, gate, beta = make_gdn_test_inputs(lengths, key_heads=1, value_heads=1, seed=12)[:5]
+    cu_seqlens = cumulative_sequence_offsets(lengths)
+    slots = _int32([2, 1])
+
+    def run(inputs: tuple[torch.Tensor, ...], replay: ReplayState) -> tuple[torch.Tensor, torch.Tensor]:
+        pool = torch.zeros(3, 1, 128, 128, device="cuda")
+        output = paged_chunk_gdn(*inputs, pool, slots, cu_seqlens=cu_seqlens, replay_state=replay)
+        return output, pool
+
+    replay = _make_replay(3, key_heads=1, value_heads=1, counts=[0, 9, 3])
+    expected_replay = _clone_replay(replay)
+    expected, expected_pool = run((q, k, v, gate, beta), expected_replay)
+
+    # One allocation holds Q, K and V in its first rows and the replay V cache after them.
+    tokens = q.shape[1]
+    shared = torch.zeros(3 * tokens * 128 + replay.v.numel(), device="cuda", dtype=torch.bfloat16)
+    fused_qkv = shared[: 3 * tokens * 128].view(1, tokens, 3, 1, 128)
+    fused_qkv.copy_(torch.stack((q, k, v), dim=2))
+    shared_replay = ReplayState(*replay[:2], shared[3 * tokens * 128 :].view_as(replay.v), *replay[3:])
+    shared_replay.v.copy_(replay.v)
+    inputs = (*fused_qkv.unbind(2), gate, beta)
+    output, pool = run(inputs, shared_replay)
+    assert torch.equal(output.view(torch.uint8), expected.view(torch.uint8))
+    assert torch.equal(pool, expected_pool)
+    _assert_replay_equal(shared_replay, expected_replay)
+
+    overlapping = ReplayState(*replay[:2], shared[: replay.v.numel()].view_as(replay.v), *replay[3:])
+    with pytest.raises(ValueError, match="replay_state v must not alias q"):
+        run(inputs, overlapping)
+
+
 @torch.no_grad()
 def test_gdn_replay_fused_grid_limit_preserves_caches(cuda: None) -> None:
     """The first invalid fused replay request count (33,027 -> capacity 65,537) rejects before mutation."""
