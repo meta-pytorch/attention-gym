@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import cutlass
 from cuda.bindings import driver as cuda
 from cutlass import Float32, cute
+from cutlass.cute.arch import inline_ptx
 
 from attn_gym.sparse._warpdrive_common import LOG2_E
 from attn_gym.warpdrive import Local, OneShot, WarpSpecialized, WorkCursor, WorkStream, role
@@ -19,7 +20,7 @@ class PreprocessRows:
 
     out: cute.Tensor
     dout: cute.Tensor
-    lse: cute.Tensor
+    stats: cute.Tensor | tuple[cute.Tensor, cute.Tensor, Float32]  # LSE or (raw max, inverse sum, scale)
     delta: cute.Tensor
     sink: cute.Tensor | None
     dsink: cute.Tensor | None
@@ -37,10 +38,35 @@ class SparseBwdPreprocessKernel(WarpSpecialized):
         rows beyond ``cuq[-1]``).
     """
 
-    def __init__(self, width: int, sink_dtype: type | None = None):
+    def __init__(self, width: int, sink_dtype: type | None = None, has_bwd_stats: bool = False):
         self.width = width
         self.sink_dtype = sink_dtype
+        self.has_bwd_stats = has_bwd_stats
         self.work = WorkStream(schedule=OneShot(grid="1d"))
+
+    @cute.jit
+    def _sink_grad(self, p: PreprocessRows, b, h, t, delta):
+        sink = Float32(p.sink[h])
+        dsink = Float32(0)
+        if cutlass.const_expr(self.has_bwd_stats):
+            bwd_max, bwd_inv_sum, scale = p.stats
+            raw_max = bwd_max[b, h, t]
+            if raw_max > -Float32.inf and raw_max < Float32.inf and sink > -Float32.inf and sink < Float32.inf:
+                # Match the rounded forward center: contraction into FFMA breaks exact sink ties.
+                center = inline_ptx(
+                    "mul.rn.f32 $0, $1, $2;", write_only_types=[Float32], read_only_args=[raw_max, scale]
+                )
+                gap = sink - center
+                # exp(60) dominates even 2**32 keys at FP32 precision. Avoid overflow beyond it.
+                prob = Float32(1)
+                if gap < Float32(60):
+                    prob = cute.math.exp2(gap * LOG2_E, fastmath=True) * bwd_inv_sum[b, h, t]
+                dsink = -delta * prob
+        else:
+            lse = p.stats[b, h, t]
+            if lse > -Float32.inf and lse < Float32.inf:
+                dsink = -delta * cute.math.exp2(cutlass.min((sink - lse) * LOG2_E, Float32(0.0)), fastmath=True)
+        return dsink
 
     @role(range(4))
     @cute.jit
@@ -68,14 +94,7 @@ class SparseBwdPreprocessKernel(WarpSpecialized):
                 if me.lane == 0:
                     p.delta[b, h, t] = total
                     if cutlass.const_expr(p.sink is not None):
-                        lse = p.lse[b, h, t]
-                        sink = Float32(p.sink[h])
-                        dsink = Float32(0)
-                        if lse > -Float32.inf and lse < Float32.inf:
-                            dsink = -total * cute.math.exp2(
-                                cutlass.min((sink - lse) * LOG2_E, Float32(0.0)), fastmath=True
-                            )
-                        p.dsink[b, h, t] = dsink
+                        p.dsink[b, h, t] = self._sink_grad(p, b, h, t, total)
             elif t < p.out.shape[2] and me.lane == 0:
                 # Capacity beyond the last packed document can contain arbitrary forward/dO bits.
                 p.delta[b, h, t] = Float32(0)
@@ -85,12 +104,12 @@ class SparseBwdPreprocessKernel(WarpSpecialized):
         return work
 
     @cute.jit
-    def __call__(self, out, dout, lse, delta, sink, dsink, cuq, stream: cuda.CUstream):
+    def __call__(self, out, dout, stats, delta, sink, dsink, cuq, stream: cuda.CUstream):
         """Bind the 1-D tile grid and launch the preprocessing kernel on ``stream``."""
         b, h, t, _ = out.shape
         bound = self.work.bind((cute.ceil_div(t, 4) * h * b, 1, 1))
         self.kernel.set_name_prefix("wd_sparse_bwd_preprocess")
-        self.kernel(PreprocessRows(out, dout, lse, delta, sink, dsink, cuq), bound).launch(
+        self.kernel(PreprocessRows(out, dout, stats, delta, sink, dsink, cuq), bound).launch(
             **self.launch_config(bound), stream=stream
         )
 
@@ -103,7 +122,7 @@ class SparseBwdPreprocessKernel(WarpSpecialized):
 
 @jit_cache
 def compile_sparse_bwd_preprocess(op: SparseBwdPreprocessKernel):
-    """Compile the row-dot and sink-gradient preprocessing kernel once per ``(width, sink_dtype)``."""
+    """Compile for the value width, sink dtype and saved normalization format."""
     b, h, t = (cute.sym_int() for _ in range(3))
 
     def x():
@@ -118,7 +137,7 @@ def compile_sparse_bwd_preprocess(op: SparseBwdPreprocessKernel):
         op,
         x(),
         x(),
-        row(),
+        (row(), row(), Float32(1)) if op.has_bwd_stats else row(),
         row(),
         sink,
         row() if sink is not None else None,

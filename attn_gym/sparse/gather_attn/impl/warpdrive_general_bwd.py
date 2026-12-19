@@ -1,8 +1,8 @@
 """Native query-major general gather attention backward on SM100/SM103.
 
 One work item owns one query, KV head and tile of query heads. The MMA warp computes
-S = K Qᵀ and dP = V dOᵀ once per 128 selected keys. Compute recovers P from the saved
-LSE, then writes P and scaled dS. The same MMA warp accumulates Kᵀ dS across blocks
+S = K Qᵀ and dP = V dOᵀ once per 128 selected keys. Compute recovers P from centered
+row stats or LSE, then writes P and scaled dS. The same MMA warp accumulates Kᵀ dS across blocks
 in TMEM and streams P dO and dS Q to scatter; shared KV accumulates both into one tile.
 RoPE extends the inner dimension of S and the output dimensions of dQ and dK only.
 """
@@ -107,7 +107,7 @@ class GeneralBwdParams:
     q: cute.Tensor
     qr: cute.Tensor | None
     dout: cute.Tensor
-    lse: cute.Tensor
+    stats: cute.Tensor | tuple[cute.Tensor, cute.Tensor]  # LSE or (raw max, inverse sum)
     delta: cute.Tensor
     dq: cute.Tensor
     dqr: cute.Tensor | None
@@ -170,12 +170,14 @@ class SparseGeneralBwdKernel(WarpSpecialized):
         shared: bool,
         deterministic: bool,
         idx_dtype: type = Int32,
+        has_bwd_stats: bool = False,
     ):
         # Each dKV MMA contracts a full group of 16 query heads, including after SMEM-driven halving.
         assert n in (16, 32, 64), f"unsupported backward MMA head tile: {n}"
         self.d, self.dv, self.r, self.n = d, dv, r, n
         self.shared, self.deterministic = shared, deterministic
         self.idx_dtype = idx_dtype
+        self.has_bwd_stats = has_bwd_stats
         self.ks, self.vs, self.rs = (cdiv(w, 64) for w in (d, dv, r))
         if n == 64:
             # At 64 heads, compute holds both S and dP while scatter transposes a 64-wide slab.
@@ -415,6 +417,16 @@ class SparseGeneralBwdKernel(WarpSpecialized):
                     if h < it.heads:
                         out[it.batch, it.head + h, it.pos, dm * 128 + row] = BFloat16(vals[h])
 
+    @cute.jit
+    def _row_stats(self, p: GeneralBwdParams, it, head):
+        coord = (it.batch, it.head + (head if head < it.heads else 0), it.pos)
+        if cutlass.const_expr(self.has_bwd_stats):
+            bwd_max, bwd_inv_sum = p.stats
+            center, inv_sum = bwd_max[coord], bwd_inv_sum[coord]
+        else:
+            center, inv_sum = p.stats[coord], Float32(1)
+        return center, inv_sum, p.delta[coord]
+
     @role(range(8, 12))
     @cute.jit
     def compute(
@@ -433,13 +445,9 @@ class SparseGeneralBwdKernel(WarpSpecialized):
         row = me.tmem_row
         while work.valid:
             it = self._item(p, work.item, me.lane)
-            stat_h = it.head + (me.lane if me.lane < it.heads else 0)
-            lse0 = Float32(p.lse[it.batch, stat_h, it.pos])
-            delta0 = Float32(p.delta[it.batch, stat_h, it.pos])
+            stats0 = self._row_stats(p, it, me.lane)
             if cutlass.const_expr(self.n > 32):
-                stat_h1 = it.head + (32 + me.lane if 32 + me.lane < it.heads else 0)
-                lse1 = Float32(p.lse[it.batch, stat_h1, it.pos])
-                delta1 = Float32(p.delta[it.batch, stat_h1, it.pos])
+                stats1 = self._row_stats(p, it, 32 + me.lane)
             for _ in cutlass.range(it.blocks, unroll=1):
                 with ids.consume() as ih:
                     valid = ih.view(read=True)[row] >= 0
@@ -450,18 +458,21 @@ class SparseGeneralBwdKernel(WarpSpecialized):
                     swp = wh.view("P", write=True)
                     swds = wh.view("DS", write=True)
                     for h in cutlass.range_constexpr(self.n):
-                        if cutlass.const_expr(h < 32):
-                            lse = cute.arch.shuffle_sync(lse0, h)
-                            delta = cute.arch.shuffle_sync(delta0, h)
+                        lane_center, lane_inv, lane_delta = stats0 if cutlass.const_expr(h < 32) else stats1
+                        center = cute.arch.shuffle_sync(lane_center, h % 32)
+                        delta = cute.arch.shuffle_sync(lane_delta, h % 32)
+                        if cutlass.const_expr(self.has_bwd_stats):
+                            inv_sum = cute.arch.shuffle_sync(lane_inv, h % 32)
+                            active = inv_sum > Float32(0)
+                            shift = (s[h] - center) * p.scale
                         else:
-                            lse = cute.arch.shuffle_sync(lse1, h - 32)
-                            delta = cute.arch.shuffle_sync(delta1, h - 32)
+                            inv_sum = Float32(1)
+                            active = (center > -Float32.inf) & (center < Float32.inf)
+                            shift = s[h] * p.scale - center
                         prob = Float32(0)
                         grad = Float32(0)
-                        if valid and h < it.heads and lse > -Float32.inf and lse < Float32.inf:
-                            prob = cute.math.exp2(
-                                cutlass.min((s[h] * p.scale - lse) * LOG2_E, Float32(0.0)), fastmath=True
-                            )
+                        if valid and h < it.heads and active:
+                            prob = cute.math.exp2(cutlass.min(shift * LOG2_E, Float32(0.0)), fastmath=True) * inv_sum
                             grad = prob * (dp[h] - delta) * p.scale
                         swp[row, h] = BFloat16(prob)
                         swds[row, h] = BFloat16(grad)
@@ -596,7 +607,7 @@ class SparseGeneralBwdKernel(WarpSpecialized):
         q,
         qr,
         dout,
-        lse,
+        stats,
         delta,
         dq,
         dqr,
@@ -632,7 +643,7 @@ class SparseGeneralBwdKernel(WarpSpecialized):
                 q,
                 qr,
                 dout,
-                lse,
+                stats,
                 delta,
                 dq,
                 dqr,
@@ -704,7 +715,7 @@ def compile_sparse_general_bwd(op: SparseGeneralBwdKernel):
         feature(d),
         feature(r) if r else None,
         feature(dv),
-        row(),
+        (row(), row()) if op.has_bwd_stats else row(),
         row(),
         feature(d),
         feature(r) if r else None,
@@ -795,10 +806,18 @@ def sparse_general_bwd(
     local_rope: Tensor | None = None,
     local_v: Tensor | None = None,
     sparse_v: Tensor | None = None,
+    bwd_max: Tensor | None = None,
+    bwd_inv_sum: Tensor | None = None,
     checked: bool = False,
     deterministic: bool = False,
 ):
     """Return gradients of (query, local/sparse K, sink, Q/S/L RoPE, local/sparse V) for a saved forward.
+
+    Supply both FP32 ``[B, H, Sq]`` stats to recover probabilities without subtracting a rounded LSE.
+    ``bwd_max`` is the unscaled maximum over valid sparse and window keys, excluding the sink.
+    ``bwd_inv_sum`` is the reciprocal sum of exponentials centered at that maximum, counting duplicates
+    and including the sink relative to the FP32-rounded scaled maximum. Empty rows use ``(-inf, 0)``.
+    Without the pair, both kernels use the saved natural-log ``lse`` as before.
 
     If both values are their keys (or omitted), the key gradients include the value contribution and
     the value gradient slots are ``None``. Distinct tensor views still get separate gradients.
@@ -831,8 +850,15 @@ def sparse_general_bwd(
     for name, tensor in (("output", output), ("grad_output", grad_output)):
         if tensor.dtype != torch.bfloat16 or tensor.shape != (b, h, sq, dv) or tensor.device != query.device:
             raise ValueError(f"{name} must be bfloat16 with shape {(b, h, sq, dv)} on {query.device}")
-    if lse.dtype != torch.float32 or lse.shape != (b, h, sq) or lse.device != query.device:
-        raise ValueError(f"lse must be float32 with shape {(b, h, sq)} on {query.device}")
+    has_bwd_stats = bwd_max is not None
+    if has_bwd_stats != (bwd_inv_sum is not None):
+        raise ValueError("bwd_max and bwd_inv_sum must both be provided or both None")
+    rows = (("lse", lse),)
+    if has_bwd_stats:
+        rows += (("bwd_max", bwd_max), ("bwd_inv_sum", bwd_inv_sum))
+    for name, stat in rows:
+        if stat is None or stat.dtype != torch.float32 or stat.shape != (b, h, sq) or stat.device != query.device:
+            raise ValueError(f"{name} must be float32 with shape {(b, h, sq)} on {query.device}")
     sliding_window_size = min(sliding_window_size, sq)
     if not b * h * sq or not (kv_indices.shape[-1] and sparse_kv.shape[2] or sliding_window_size):
         operands = (query, local_kv, sparse_kv, attention_sink, query_rope, sparse_rope, local_rope, local_v, sparse_v)
@@ -871,13 +897,17 @@ def sparse_general_bwd(
     idx_type = Int32 if kv_indices.dtype == torch.int32 else Int64
     cuq = cu_seqlens if cu_seqlens is not None else kv_indices.new_empty(1, dtype=torch.int32)
     cuk = cu_seqlens_k if cu_seqlens_k is not None else cuq
-    preprocess_op = SparseBwdPreprocessKernel.get_or_build(dv, sink_type, checked=checked)
-    bwd_op = SparseGeneralBwdKernel.get_or_build(d, dv, r, n, shared, deterministic, idx_type, checked=checked)
+    centered_sink = has_bwd_stats and attention_sink is not None
+    preprocess_op = SparseBwdPreprocessKernel.get_or_build(dv, sink_type, has_bwd_stats=centered_sink, checked=checked)
+    bwd_op = SparseGeneralBwdKernel.get_or_build(
+        d, dv, r, n, shared, deterministic, idx_type, has_bwd_stats=has_bwd_stats, checked=checked
+    )
     with compile_target_scope(detect_compile_target(query.device.index)):
         preprocess_fn = compile_sparse_bwd_preprocess(preprocess_op)
         fn = compile_sparse_general_bwd(bwd_op)
     with initialized_cuda_device(query):
-        preprocess_fn(output, grad_output, lse, delta, attention_sink, part, cuq)
+        sink_stats = (bwd_max, bwd_inv_sum, scale) if centered_sink else lse
+        preprocess_fn(output, grad_output, sink_stats, delta, attention_sink, part, cuq)
         dsink = part.sum(dim=(0, 2)).to(attention_sink.dtype) if part is not None else None
         dq = torch.empty_like(query, memory_format=torch.contiguous_format)
         dqr = torch.empty_like(query_rope, memory_format=torch.contiguous_format) if query_rope is not None else None
@@ -888,7 +918,7 @@ def sparse_general_bwd(
             ensure_16b_aligned(query),
             ensure_16b_aligned(query_rope) if r else None,
             ensure_16b_aligned(grad_output),
-            lse,
+            (bwd_max, bwd_inv_sum) if has_bwd_stats else lse,
             delta,
             dq,
             dqr if r else None,

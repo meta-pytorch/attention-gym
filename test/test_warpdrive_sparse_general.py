@@ -1,5 +1,6 @@
 """Numerical and dynamic-shape contracts of the native SM100 general gather backward kernel."""
 
+import math
 from dataclasses import dataclass
 
 import pytest
@@ -203,11 +204,11 @@ def test_backward_persistent_items(deterministic):
     )
 
 
-def assert_backward_matches_reference(args, case, out, lse, dout, *, checked, deterministic):
+def assert_backward_matches_reference(args, case, out, lse, dout, *, checked, deterministic, **stats):
     _, _, eager = reference(args, torch.bfloat16, dout)
     _, _, exact = reference(args, torch.float64, dout)
     grads = sparse_general_bwd(
-        **args, output=out, lse=lse, grad_output=dout, deterministic=deterministic, checked=checked
+        **args, output=out, lse=lse, grad_output=dout, deterministic=deterministic, checked=checked, **stats
     )
     # Backward uses rounded forward O in delta, plus BF16 P and dS for the GEMMs.
     reductions = (case.dim + case.rope, case.topk + case.window, case.heads * case.tokens)
@@ -285,6 +286,19 @@ def test_empty_query_still_validates_shapes_and_dtypes():
         sparse_general_bwd(**{**args, "kv_indices": args["kv_indices"].float()})
     with pytest.raises(ValueError, match="(?i)head"):
         sparse_general_bwd(**{**args, "sparse_kv": args["sparse_kv"][:, :3]})
+
+
+@pytest.mark.parametrize("name", ["bwd_max", "bwd_inv_sum"])
+def test_centered_stats_validated_before_empty_return(name):
+    args = make_inputs(Case(32, 4, 64, 0))
+    out = args["query"]
+    lse = out[..., 0].float()
+    args.update(output=out, grad_output=out, lse=lse, bwd_max=lse, bwd_inv_sum=lse)
+    with pytest.raises(ValueError, match="bwd_max and bwd_inv_sum"):
+        sparse_general_bwd(**{**args, name: None})
+    for bad in (lse.half(), lse[:, :-1], lse.cpu()):
+        with pytest.raises(ValueError, match=name):
+            sparse_general_bwd(**{**args, name: bad})
 
 
 def test_invalid_operand_dtypes_rejected():
@@ -427,6 +441,88 @@ def test_local_window_with_empty_sparse_pool_and_zero_width_rope():
         for name, grad in zip(GRAD_NAMES, actual, strict=True):
             assert grad.shape == args[name].shape and grad.dtype == args[name].dtype, name
             assert_numerics(grad, grads[name], name)
+
+
+def test_centered_backward_nonuniform_rows():
+    case = Case(40, 1, 64, 3, separate=True, tokens=3)
+    args = make_inputs(case)
+    # Row zero is masked, the other rows count key 1 twice. Head zero has a dominating finite sink.
+    args["kv_indices"][:, 1:] = args["kv_indices"].new_tensor([0, 1, 1])
+    args["attention_sink"][0] = 128
+    keys = args["sparse_kv"][:, :, [0, 1, 1]]
+    scores = args["query"].double() @ keys.double().transpose(-1, -2)
+    scores[:, :, 0] = -torch.inf
+    sink = args["attention_sink"][None, :, None, None].expand(*scores.shape[:-1], 1)
+    probs = torch.cat((scores * args["scale"], sink), dim=-1).softmax(-1)
+    out, lse = saved_forward(args)
+    assert_backward_matches_reference(
+        args,
+        case,
+        out,
+        lse,
+        torch.randn_like(out),
+        checked=True,
+        deterministic=False,
+        bwd_max=scores.amax(-1).float(),
+        # The probability of a maximal key is the inverse centered denominator.
+        bwd_inv_sum=probs[..., :-1].amax(-1).float(),
+    )
+
+
+@pytest.mark.parametrize("separate", [False, True], ids=["shared", "separate"])
+@pytest.mark.parametrize("deterministic", [False, True], ids=["atomic", "det"])
+@pytest.mark.parametrize("query_value, scale", [(8192, 1.0), (-8192, 1.0), (12288, 0.1)])
+def test_centered_backward_exact_sink_ties(separate, deterministic, query_value, scale):
+    # At +/-2**26, FP32 LSE loses log(4). At 12288 * 8192 * 0.1f, contracting
+    # the sink gap into an FFMA spuriously moves the sink above the keys by 0.25.
+    q = torch.zeros((1, 64, 1, 256), device="cuda", dtype=torch.bfloat16)
+    k = q.new_zeros((1, 1, 3, 256))
+    v = torch.zeros_like(k) if separate else k
+    q[..., 0] = query_value
+    k[..., 0] = 8192
+    v[..., 1] = v.new_tensor([0, 1, 3])
+    idx = torch.tensor([[[0, 1, 2, -1]]], device="cuda", dtype=torch.int32)
+    raw_max = torch.full(q.shape[:3], query_value * 8192, device="cuda", dtype=torch.float32)
+    sink = (raw_max * scale).flatten()
+    lse = (sink.double() + math.log(4)).float().view_as(raw_max)
+    out, dout = torch.zeros_like(q), torch.zeros_like(q)
+    if not separate:
+        out[..., 0] = 6144
+    out[..., 1] = dout[..., 1] = 1
+    dq, _, dk, dsink, dqr, dkr, _, _, dv = sparse_general_bwd(
+        q,
+        None,
+        k,
+        idx,
+        out,
+        lse,
+        dout,
+        sink,
+        sparse_v=v if separate else None,
+        query_rope=torch.zeros_like(q[..., :64]),
+        sparse_rope=torch.zeros_like(k[..., :64]),
+        scale=scale,
+        deterministic=deterministic,
+        bwd_max=wide_batch_stride(raw_max),
+        bwd_inv_sum=wide_batch_stride(torch.full_like(raw_max, 0.25)),
+    )
+    # P = 1/4, delta = 1, and dS = [-1, 0, 2] * scale/4 rounded to BF16 before MMA.
+    ds = q.new_tensor(scale / 4).float()
+    expected_dq, expected_dk = torch.zeros_like(q), torch.zeros_like(k)
+    expected_dq[..., 0] = 8192 * ds
+    expected_dk[..., 0] = k.new_tensor([-64, 0, 128]) * (query_value * ds)
+    if separate:
+        expected_dv = torch.zeros_like(v)
+        expected_dv[..., 1] = 16
+        torch.testing.assert_close(dv, expected_dv, rtol=0, atol=0)
+    else:
+        assert dv is None
+        expected_dq[..., 1] = 6 * ds
+        expected_dk[..., 1] = 16
+    torch.testing.assert_close(dq, expected_dq, rtol=0, atol=0)
+    torch.testing.assert_close(dk, expected_dk, rtol=0, atol=0)
+    torch.testing.assert_close(dsink, torch.full_like(sink, -0.25), rtol=0, atol=0)
+    assert torch.count_nonzero(dqr) == torch.count_nonzero(dkr) == 0
 
 
 def test_large_logit_backward_is_finite():
