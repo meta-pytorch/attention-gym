@@ -3,6 +3,7 @@
 from collections.abc import Callable
 from types import ModuleType
 from typing import NamedTuple
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -56,18 +57,6 @@ def _chained(lengths, heads, driver) -> None:
         pytest.skip("the planner does not chain this pack on this GPU")
 
 
-def _poison_allocations(monkeypatch) -> None:
-    """Fill floating ``torch.empty``/``torch.empty_like`` allocations with NaN, so a row the chain skips shows."""
-    for name in ("empty", "empty_like"):
-        allocate = getattr(torch, name)
-
-        def poisoned(*args, allocate=allocate, **kwargs):
-            tensor = allocate(*args, **kwargs)
-            return tensor.fill_(float("nan")) if tensor.is_floating_point() else tensor
-
-        monkeypatch.setattr(torch, name, poisoned)
-
-
 def _unpaged_reference(
     family: Family,
     inputs: tuple[torch.Tensor, ...],
@@ -94,7 +83,7 @@ def _unpaged_reference(
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["resumed", "mixed-graph"])
 @pytest.mark.parametrize("family", FAMILIES)
 @torch.no_grad()
-def test_paged_chain_matches_unpaged_bitwise(family, dtype, monkeypatch) -> None:
+def test_paged_chain_matches_unpaged_bitwise(family, dtype) -> None:
     single = dtype == torch.float32
     lengths = (32768,) if single else (16384, 4096, 8192, 0, 4096, 2048, 0, 1024)
     # The KDA and GDN planners chain the mixed pack at different head counts.
@@ -113,9 +102,11 @@ def test_paged_chain_matches_unpaged_bitwise(family, dtype, monkeypatch) -> None
     initial = storage.clone()
 
     def paged():
-        return family.paged(*inputs, pool, routes, cu_seqlens=cu, has_initial_state=resumed, kernel_options=WARPDRIVE)
+        out = torch.full_like(inputs[2], torch.nan)
+        return family.paged(
+            *inputs, pool, routes, cu_seqlens=cu, has_initial_state=resumed, kernel_options=WARPDRIVE, out=out
+        )
 
-    _poison_allocations(monkeypatch)
     output = paged()
     if resumed is not None:
         graph = torch.cuda.CUDAGraph()
@@ -127,7 +118,6 @@ def test_paged_chain_matches_unpaged_bitwise(family, dtype, monkeypatch) -> None
         resumed.copy_(routes % 2 == 0)
         cu.copy_(cumulative_sequence_offsets((4096, 8192, 1024, 0, 16384, 4096, 0, 2048)))
         graph.replay()
-    monkeypatch.undo()
     expected = initial.clone()
     expected_pool = expected[:, : pool[0].numel()].view_as(pool)
     reference, final = _unpaged_reference(family, inputs, cu, expected_pool, routes, resumed)
@@ -179,7 +169,8 @@ def test_chain_checkpoints(monkeypatch, family, table, shared, variant):
     cache[1].copy_(cache[2])
     pool = cache if shared else cache.float()
     expected_cache = cache.clone()
-    output, final = _unpaged_reference(family, inputs, cu, expected_cache, routes, None)
+    resumed = routes < 4 if family.driver is kda and variant == "checked" else None
+    output, final = _unpaged_reference(family, inputs, cu, expected_cache, routes, resumed)
     expected_pool = expected_cache if shared else pool.clone()
     # Null route 2, unaligned 63, and 64 past an empty sequence publish nothing.
     positions = [stop, 0, 64, 64, 63, 64, lengths[6]]
@@ -204,7 +195,15 @@ def test_chain_checkpoints(monkeypatch, family, table, shared, variant):
     elif variant == "wide":
         monkeypatch.setattr(family.chain_bundle, "requires_int64_abi", lambda *_: True)
     before = compile_chain.cache_info()
-    actual = family.paged(*inputs, cache, routes, cu_seqlens=cu, state_checkpoints=requests, kernel_options=WARPDRIVE)
+    actual = family.paged(
+        *inputs,
+        cache,
+        routes,
+        cu_seqlens=cu,
+        has_initial_state=resumed,
+        state_checkpoints=requests,
+        kernel_options=WARPDRIVE,
+    )
     if op is None:
         # The checkpointed call ran the chain.
         after = compile_chain.cache_info()
@@ -290,6 +289,49 @@ def test_chain_checkpoint_pool_alone_selects_the_wide_abi(monkeypatch, family):
         assert_bitwise(wide_result, narrow_result, name)
 
 
+@torch.no_grad()
+def test_paged_chain_null_pieces_need_no_pool(monkeypatch) -> None:
+    sm = torch.cuda.get_device_properties().multi_processor_count
+    monkeypatch.setattr(kda.ForwardPlan, "build", lambda *_: kda.ForwardPlan(kda.PieceTable(8), 1, sm))
+    lengths = (0, 317, 0, 199)
+    inputs = make_kda_test_inputs(sum(lengths), heads=2, seed=6)
+    pool = torch.empty(0, 2, 128, 128, device="cuda")
+    routes = torch.tensor([-1, 0, 0, -1], device="cuda", dtype=torch.int32)
+    output = paged_chunk_kda(
+        *inputs,
+        pool,
+        routes,
+        cu_seqlens=cumulative_sequence_offsets(lengths),
+        kernel_options=WARPDRIVE,
+        out=torch.full_like(inputs[2], torch.nan),
+    )
+    assert_bitwise(output, torch.zeros_like(output), "null pieces")
+
+
+@pytest.mark.parametrize("heads,dtype", [(2, torch.bfloat16), (4, torch.float32)], ids=["fma", "mma"])
+@torch.no_grad()
+def test_paged_chain_wide_unaligned_pool(monkeypatch, heads, dtype) -> None:
+    sm = torch.cuda.get_device_properties().multi_processor_count
+    monkeypatch.setattr(kda.ForwardPlan, "build", lambda *_: kda.ForwardPlan(kda.PieceTable(8), 1, sm))
+    # Each nonempty sequence shares its start with a null route.
+    lengths = (0, 317, 0, 199)
+    inputs = make_kda_test_inputs(sum(lengths), heads=heads, seed=6)
+    cu = cumulative_sequence_offsets(lengths)
+    routes = torch.tensor([-1, 1, 0, 2], device="cuda", dtype=torch.int32)
+    resumed = routes != 2
+    # Odd element offsets for both the resumed seed and the fresh slot's final store.
+    storage, pool = strided_state_pool(3, heads, 128, 128, prefix=1, suffix=1, dtype=dtype)
+    expected = storage.clone()
+    reference, _ = _unpaged_reference(FAMILIES["kda"], inputs, cu, expected[:, 1:-1].view_as(pool), routes, resumed)
+    with patch.object(kda_chain_forward, "requires_int64_abi", return_value=True) as wide:
+        output = paged_chunk_kda(
+            *inputs, pool, routes, cu_seqlens=cu, has_initial_state=resumed, kernel_options=WARPDRIVE
+        )
+    wide.assert_called()
+    assert_bitwise(output, reference, "output")
+    assert_bitwise(storage, expected, "state pool and padding")
+
+
 @pytest.mark.parametrize("family", FAMILIES)
 @torch.no_grad()
 def test_paged_chain_reuses_its_compiles_across_packs(family, triton_compiles) -> None:
@@ -315,11 +357,10 @@ def test_paged_chain_reuses_its_compiles_across_packs(family, triton_compiles) -
 
 @pytest.mark.parametrize("bad", ["extra_routes", "inner_padding", "mask_dtype", "int64_cu_seqlens"])
 @pytest.mark.parametrize("family", FAMILIES)
-def test_driver_rejects_bad_metadata_before_gather(family, bad, monkeypatch) -> None:
+def test_driver_rejects_bad_chain_metadata(family, bad, monkeypatch) -> None:
     driver = FAMILIES[family].driver
     monkeypatch.setattr(driver.ForwardPlan, "build", lambda *_: driver.ForwardPlan(PieceTable(4), 1, 1))
-    for module in (triton_paged_state, driver):  # KDA binds the gather directly
-        monkeypatch.setattr(module, "gather_paged_states", lambda *_: pytest.fail("unsafe gather"), raising=False)
+    monkeypatch.setattr(triton_paged_state, "gather_paged_states", lambda *_: pytest.fail("unsafe gather"))
     pool = torch.empty(3, 2, 129 if bad == "inner_padding" else 128, 128, device="cuda")[:, :, :128]
     routes = torch.ones(3 if bad == "extra_routes" else 2, device="cuda", dtype=torch.int32)
     mask = torch.ones(2, device="cuda", dtype=torch.bool if bad == "mask_dtype" else torch.uint8)

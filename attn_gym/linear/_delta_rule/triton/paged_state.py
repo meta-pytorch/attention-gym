@@ -128,23 +128,6 @@ def gather_chain_seeds(
     prefill, the next launch on the same stream, writes the final states into the same buffer.
     ``scatter_paged_states`` then stores them through the routes and zeroes null routes' rows.
     """
-    seeds = chain_seed_buffer(pool, state_indices, has_initial_state, cu_seqlens, heads=heads, dim_v=dim_v, dim_k=dim_k)
-    gather_paged_states(pool, state_indices, has_initial_state, seeds)
-    return seeds
-
-
-def chain_seed_buffer(
-    pool: torch.Tensor,
-    state_indices: torch.Tensor,
-    has_initial_state: torch.Tensor | None,
-    cu_seqlens: torch.Tensor,
-    *,
-    heads: int,
-    dim_v: int,
-    dim_k: int,
-) -> torch.Tensor:
-    """Validate a paged call's pool and routes, then allocate, without filling, the seeds
-    ``gather_chain_seeds`` gathers."""
     if cu_seqlens.dtype != torch.int32:
         raise ValueError("paged piece chains require int32 cu_seqlens")
     num_seqs = cu_seqlens.shape[0] - 1
@@ -152,7 +135,9 @@ def chain_seed_buffer(
     validate_state_pool(pool, heads=heads, value_dim=dim_v, key_dim=dim_k, device=device)
     validate_state_indices(state_indices, num_seqs, device)
     validate_has_initial_state(has_initial_state, num_seqs, device, dtype=torch.uint8)
-    return torch.empty((num_seqs, heads, dim_v, dim_k), dtype=torch.float32, device=device)
+    seeds = torch.empty((num_seqs, heads, dim_v, dim_k), dtype=torch.float32, device=device)
+    gather_paged_states(pool, state_indices, has_initial_state, seeds)
+    return seeds
 
 
 def scatter_paged_states(
@@ -184,11 +169,4 @@ def scatter_paged_states(
     )
 
 
-__all__ = [
-    "block_offsets",
-    "chain_seed_buffer",
-    "gather_chain_seeds",
-    "gather_paged_states",
-    "resolve_paged_state",
-    "scatter_paged_states",
-]
+__all__ = ["block_offsets", "gather_chain_seeds", "gather_paged_states", "resolve_paged_state", "scatter_paged_states"]

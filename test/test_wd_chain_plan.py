@@ -18,6 +18,7 @@ from attn_gym.linear._delta_rule.warpdrive import piece_chain
 from attn_gym.linear._delta_rule.warpdrive.drivers import gdn, kda, plan
 
 NUM_SM = 152
+SM_COUNTS = (132, 148, 152, 160, 212)
 DRIVERS = {"gdn": gdn, "kda": kda}
 
 
@@ -69,6 +70,16 @@ def test_backward_chains_low_occupancy_shapes(family, lengths, heads, pieces):
 def test_forward_chains_long_pieces_on_few_tiles(family, lengths, heads, pieces, tiles_per_head):
     built = DRIVERS[family].ForwardPlan.build(sum(lengths), len(lengths), heads, 128, "cuda")
     assert (chain(built, len(lengths)), built.tiles_per_head) == (pieces[family], tiles_per_head)
+
+
+@pytest.mark.parametrize("num_sm", SM_COUNTS)
+def test_kda_chain_walk_fills_one_wave(monkeypatch, num_sm):
+    monkeypatch.setattr(plan, "_num_sm", lambda device: num_sm)
+    # The eight-row FMA walk needs 16 CTAs per head. One more head takes the MMA walk.
+    for heads, rows in ((num_sm // 16, 8), (num_sm // 16 + 1, 16)):
+        built = kda.ForwardPlan.build(32768, 1, heads, 128, "cuda")
+        assert built.chain is not None
+        assert piece_chain.chain_rows_per_cta(128, 128, 1, heads, built.num_sm) == rows
 
 
 @pytest.mark.parametrize(
