@@ -191,13 +191,18 @@ def _launch_forward(
                 .expand(batch, heads, tokens)
                 .clone(memory_format=torch.contiguous_format)
             )
-        return out, lse, (None, indices, cu_q, cu_kv, None, None, None, None)
+        return out, lse, (None, indices, cu_q, cu_kv, None, None, None, None, None, None)
 
     q_in = _ensure_mla_aligned(q.detach())
     kv_in = _ensure_mla_aligned(kv.detach())
     q_rope_in = _ensure_mla_aligned(None if q_rope is None else q_rope.detach())
     kv_rope_in = _ensure_mla_aligned(None if kv_rope is None else kv_rope.detach())
     sink_in = None if attention_sink is None else attention_sink.detach().contiguous()
+    bwd_max = bwd_inv_sum = None
+    if needs_backward:
+        stats_shape = q_in.shape[:-1]
+        bwd_max = q_in.new_empty(stats_shape, dtype=torch.float32)
+        bwd_inv_sum = q_in.new_empty(stats_shape, dtype=torch.float32)
     out, lse, p, row_max, o_lo = warpdrive_mla_fwd.sparse_mla_fwd(
         q_in,
         kv_in,
@@ -211,6 +216,8 @@ def _launch_forward(
         cu_seqlens_k=cu_kv,
         bwd_recompute_p=True if not needs_backward else bwd_recompute_p,
         save_o_lo=needs_backward,
+        bwd_max=bwd_max,
+        bwd_inv_sum=bwd_inv_sum,
     )
     if cu_seqlens is not None:
         out, lse = out.unsqueeze(0), lse.unsqueeze(0)
@@ -228,6 +235,8 @@ def _launch_forward(
             row_max,
             o_lo,
             None if local_kv is None else kv_rope,
+            bwd_max,
+            bwd_inv_sum,
         ),
     )
 
@@ -274,7 +283,7 @@ def _launch_backward(
     from . import warpdrive_mla_bwd
     from .packed_kv import launch_unpack_kv
 
-    kv, indices, cu_q, cu_kv, p, row_max, o_lo, kv_rope = state
+    kv, indices, cu_q, cu_kv, p, row_max, o_lo, kv_rope, bwd_max, bwd_inv_sum = state
     if local_kv is None:
         kv = _sequence_major(sparse_kv, cu_seqlens is not None)
         kv_rope = _sequence_major(sparse_rope, cu_seqlens is not None)
@@ -309,6 +318,8 @@ def _launch_backward(
         p=p,
         row_max=row_max,
         o_lo=o_lo,
+        bwd_max=bwd_max,
+        bwd_inv_sum=bwd_inv_sum,
         softmax_scale=scale,
         causal=False,
         cu_seqlens_q=cu_q,

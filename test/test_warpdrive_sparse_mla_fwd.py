@@ -356,6 +356,65 @@ def test_recomputed_probabilities_save_only_output_residual():
     torch.testing.assert_close(o_lo, torch.full_like(q, 1 / 512), atol=0, rtol=0)
 
 
+@pytest.mark.parametrize(
+    "mode", ["residual", "stats_only", "implicit_grad"], ids=["residual", "stats_only", "implicit_grad"]
+)
+def test_recompute_p_cross_half_cancellation(mode):
+    """The sequential dot product is (2**30 - 2**30) + 1; splitting alternating slabs loses the 1."""
+    from attn_gym.sparse.gather_attn.impl.warpdrive_mla_bwd import sparse_mla_bwd
+
+    q = torch.zeros((1, 1, 1, 512), device="cuda", dtype=BF16)
+    kv = torch.zeros((1, 2, 1, 512), device="cuda", dtype=BF16)
+    q[..., 0], q[..., 64], q[..., 128] = 32768, 32768, 1
+    kv[:, 0, :, 0], kv[:, 0, :, 64], kv[:, 0, :, 128] = 32768, -32768, 1
+    idx = torch.full((1, 1, 128), -1, device="cuda", dtype=torch.int32)
+    idx[..., 0], idx[..., 1] = 0, 1
+    stats = {}
+    fwd_kwargs = {"softmax_scale": 1.0, "bwd_recompute_p": True}
+    if mode == "residual":
+        fwd_kwargs["save_o_lo"] = True
+    elif mode == "stats_only":
+        fwd_kwargs["save_o_lo"] = False
+        stats = {name: q.new_empty(q.shape[:-1], dtype=torch.float32) for name in ("bwd_max", "bwd_inv_sum")}
+    else:
+        q.requires_grad_(True)
+    out, lse, _, _, o_lo = sparse_mla_fwd(q, kv, idx, **fwd_kwargs, **stats)
+    # An unused feature isolates dV = P: both dP and the score-gradient contribution vanish.
+    dout = torch.zeros_like(out)
+    dout[..., 1] = 1
+    _, _, dv, _, _ = sparse_mla_bwd(dout, out, q, kv, lse, idx, softmax_scale=1.0, o_lo=o_lo, recompute_p=True, **stats)
+    values = kv[0, :, 0].double()
+    scores = values @ q.flatten().double()
+    probs = scores.softmax(0)
+    torch.testing.assert_close(lse.squeeze().double(), scores.logsumexp(0), atol=2e-6, rtol=1e-6)
+    torch.testing.assert_close(out.flatten(), (probs @ values).to(BF16), atol=0, rtol=0)
+    torch.testing.assert_close(dv[0, :, 0, 1].double(), probs, atol=0, rtol=torch.finfo(BF16).eps / 2)
+
+
+def test_bwd_stats_rejects_expanded_and_padded_aliasing():
+    """Preallocated bwd_max/bwd_inv_sum reject internally overlapping rows and padded aliases."""
+    h = 4
+    q = torch.zeros((1, 2, h, 512), device="cuda", dtype=BF16)
+    kv = torch.zeros((1, 2, 1, 512), device="cuda", dtype=BF16)
+    idx = torch.zeros((1, 2, 128), device="cuda", dtype=torch.int32)
+    good = torch.empty((1, 2, h), device="cuda", dtype=torch.float32)
+
+    expanded = torch.empty((1, 1, h), device="cuda", dtype=torch.float32).expand(1, 2, h)
+    with pytest.raises(ValueError, match="internally overlapping"):
+        sparse_mla_fwd(q, kv, idx, bwd_max=expanded, bwd_inv_sum=good)
+    with pytest.raises(ValueError, match="internally overlapping"):
+        sparse_mla_fwd(q, kv, idx, bwd_max=good, bwd_inv_sum=expanded)
+
+    backing = torch.empty((1, 2, 16), device="cuda", dtype=torch.float32)
+    a = backing[..., :h]
+    c = backing[..., 8 : 8 + h]
+    with pytest.raises(ValueError, match="must not overlap"):
+        sparse_mla_fwd(q, kv, idx, bwd_max=a, bwd_inv_sum=c)
+    sink = backing[0, 1, :h]
+    with pytest.raises(ValueError, match="must not overlap input"):
+        sparse_mla_fwd(q, kv, idx, attention_sink=sink, bwd_max=a, bwd_inv_sum=good)
+
+
 @pytest.mark.parametrize("bad_dtype_operand", ["q", "kv", "qr", "kr"])
 def test_float16_is_rejected(bad_dtype_operand):
     q, qr = _operands(1, 1, 1, True)
@@ -539,7 +598,7 @@ def test_ldred_rowmax_matches_software_and_emits_hw_load(tmp_path):
         op = SparseMlaFwdKernel.get_or_build(h, False, False, False, False, False, None, use_ldred_rowmax=ldred)
         with compile_target_scope(detect_compile_target(q.device.index)):
             kernel = compile_sparse_mla_fwd(op)
-        kernel(*args, out, lse, None, None, None, 512**-0.5)
+        kernel(*args, out, lse, None, None, None, None, None, 512**-0.5)
         results[ldred] = (out, lse)
     torch.testing.assert_close(results[True][0], results[False][0], atol=0, rtol=0)
     torch.testing.assert_close(results[True][1], results[False][1], atol=0, rtol=0)

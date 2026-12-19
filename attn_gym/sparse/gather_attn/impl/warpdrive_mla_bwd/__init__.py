@@ -88,6 +88,8 @@ def sparse_mla_bwd(
     p: torch.Tensor | None = None,
     row_max: torch.Tensor | None = None,
     o_lo: torch.Tensor | None = None,
+    bwd_max: torch.Tensor | None = None,
+    bwd_inv_sum: torch.Tensor | None = None,
     softmax_scale: float | None = None,
     causal: bool = False,
     cu_seqlens_q: torch.Tensor | None = None,
@@ -124,6 +126,8 @@ def sparse_mla_bwd(
         p: Saved unnormalized attention weights (required when ``recompute_p=False``).
         row_max: Saved per-128-group unscaled row max (required when ``recompute_p=False``).
         o_lo: Optional low-order BF16 compensation term added to ``out`` in ``dPsum``.
+        bwd_max: Optional unscaled forward running max ``(..., H)``, fp32 (must pair with ``bwd_inv_sum``).
+        bwd_inv_sum: Optional forward inverse normalizer ``(..., H)``, fp32 (must pair with ``bwd_max``).
         softmax_scale: Softmax scale; defaults to ``(D_rope + D_v) ** -0.5``.
         causal: Apply bottom-right causal masking.
         cu_seqlens_q: Varlen cumulative query lengths ``(B + 1,)``, int32.
@@ -149,6 +153,9 @@ def sparse_mla_bwd(
         raise ValueError("sparse_mla_bwd: q and k must both be provided or both None")
     if not recompute_p and (p is None or row_max is None):
         raise ValueError("sparse_mla_bwd: p and row_max are required when recompute_p=False")
+    if (bwd_max is None) != (bwd_inv_sum is None):
+        raise ValueError("sparse_mla_bwd: bwd_max and bwd_inv_sum must both be provided or both None")
+    has_bwd_stats = bwd_max is not None
 
     dout = _maybe_contiguous(dout)
     out = _maybe_contiguous(out)
@@ -161,6 +168,8 @@ def sparse_mla_bwd(
     p = _maybe_contiguous(p)
     row_max = _maybe_contiguous(row_max)
     o_lo = _maybe_contiguous(o_lo)
+    bwd_max = _maybe_contiguous(bwd_max)
+    bwd_inv_sum = _maybe_contiguous(bwd_inv_sum)
     cu_seqlens_q = _maybe_contiguous(cu_seqlens_q)
     cu_seqlens_k = _maybe_contiguous(cu_seqlens_k)
     attention_sink = _maybe_contiguous(attention_sink)
@@ -201,6 +210,15 @@ def sparse_mla_bwd(
     lead_q = qv.shape[:-2]
     if o_lo is not None and o_lo.shape != out.shape:
         raise ValueError(f"sparse_mla_bwd: o_lo.shape {tuple(o_lo.shape)} must match out.shape {tuple(out.shape)}")
+    if has_bwd_stats:
+        expected_stats = (*lead_q, nheads)
+        for name, tensor in (("bwd_max", bwd_max), ("bwd_inv_sum", bwd_inv_sum)):
+            if tensor.device != device:
+                raise ValueError(f"sparse_mla_bwd: {name}.device must match v.device ({device}), got {tensor.device}")
+            if tensor.dtype != torch.float32:
+                raise ValueError(f"sparse_mla_bwd: {name}.dtype must be torch.float32, got {tensor.dtype}")
+            if tensor.shape != expected_stats:
+                raise ValueError(f"sparse_mla_bwd: {name}.shape {tuple(tensor.shape)} must match {expected_stats}")
     if not recompute_p:
         expected_p = (*lead_q, nheads, top_k)
         expected_row_max = (*lead_q, top_k // 128, nheads)
@@ -263,6 +281,8 @@ def sparse_mla_bwd(
             ("p", p),
             ("row_max", row_max),
             ("o_lo", o_lo),
+            ("bwd_max", bwd_max),
+            ("bwd_inv_sum", bwd_inv_sum),
             ("attention_sink", attention_sink),
         )
         if tensor is not None
@@ -380,6 +400,8 @@ def sparse_mla_bwd(
         recompute_p=recompute_p,
         row_max=row_max,
         o_lo=o_lo,
+        bwd_max=bwd_max,
+        bwd_inv_sum=bwd_inv_sum,
         live_cu_seqlens_q=live_cu_q,
         checked=checked,
     )
@@ -402,6 +424,9 @@ def sparse_mla_bwd(
         dv_accum_buf = dv
         dk_fused_buf = dk if fuse_dk_rope else None
 
+    main_kwargs = {"checked": checked}
+    if has_bwd_stats and recompute_p:
+        main_kwargs["has_bwd_stats"] = True
     main_op = SparseMlaBwdMainKernel.get_or_build(
         dtype_cute,
         nheads,
@@ -411,7 +436,7 @@ def sparse_mla_bwd(
         recompute_p,
         varlen,
         deterministic,
-        checked=checked,
+        **main_kwargs,
     )
     dq_dqv_op = SparseMlaBwdDqDqvKernel.get_or_build(
         dtype_cute, nheads, head_dim, head_dim_v, varlen, is_causal=causal, checked=checked
@@ -458,6 +483,7 @@ def sparse_mla_bwd(
                     p_c = p[sl] if p is not None else None
                     scale_p_c = scale_p[sl] if scale_p is not None else None
                     lse_log2_c = lse_log2[sl] if lse_log2 is not None else None
+                    inv_sum_c = bwd_inv_sum[sl] if (recompute_p and has_bwd_stats) else None
                 else:
                     # batch_size == 1: .view(1, tok_len, ...) is zero-copy and normalizes stride[0]
                     sl = (slice(None), slice(tok0, tok1))
@@ -473,10 +499,12 @@ def sparse_mla_bwd(
                     p_c = p[sl].view(1, tok_len, nheads, top_k) if p is not None else None
                     scale_p_c = scale_p[sl].view(1, tok_len, *scale_p.shape[2:]) if scale_p is not None else None
                     lse_log2_c = lse_log2[sl].view(1, tok_len, lse_log2.shape[-1]) if lse_log2 is not None else None
+                    inv_sum_c = bwd_inv_sum[sl].view(1, tok_len, nheads) if (recompute_p and has_bwd_stats) else None
             else:
                 dout_c, qv_c, dpsum_c, idx_c = dout, qv, dpsum, gather_kv_indices
                 q_c, dq_c, dqv_c, ds_c = q, dq, dqv, ds
                 p_c, scale_p_c, lse_log2_c = p, scale_p, lse_log2
+                inv_sum_c = bwd_inv_sum if (recompute_p and has_bwd_stats) else None
                 cu_q_c = cu_seqlens_q
 
             # Causal K-clamping shared across main, dQ/dQv, and unfused dK kernels
@@ -532,6 +560,7 @@ def sparse_mla_bwd(
                 q_c if recompute_p else None,
                 k_mk if recompute_p else None,
                 lse_log2_c if recompute_p else None,
+                inv_sum_c if (recompute_p and has_bwd_stats) else None,
                 dk_mk if fuse_dk_rope else None,
                 cu_q_c,
                 cu_k_mk,
@@ -583,7 +612,16 @@ def sparse_mla_bwd(
                 reduce_deterministic_accum(dk_unfused_part, dk_sq, accumulate=prealloc_dk, checked=checked)
 
     dsink = (
-        run_bwd_dsink_reduce(dpsum[..., :nheads], lse, attention_sink, live_cu_seqlens_q=live_cu_q, checked=checked)
+        run_bwd_dsink_reduce(
+            dpsum[..., :nheads],
+            lse,
+            attention_sink,
+            softmax_scale=float(softmax_scale),
+            bwd_max=bwd_max,
+            bwd_inv_sum=bwd_inv_sum,
+            live_cu_seqlens_q=live_cu_q,
+            checked=checked,
+        )
         if attention_sink is not None
         else None
     )

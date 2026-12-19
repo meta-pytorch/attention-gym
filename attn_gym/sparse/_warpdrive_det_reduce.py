@@ -26,6 +26,43 @@ from attn_gym.warpdrive.cache.target import compile_target_scope, detect_compile
 DEFAULT_WORKSPACE_BUDGET_BYTES = 256 * 1024 * 1024  # 256 MiB per gradient buffer
 
 
+def _tensor_byte_span(t: torch.Tensor, nbytes: int | None = None) -> tuple[int, int] | None:
+    """Return the reachable [lo, hi) device byte span of t (or explicit nbytes)."""
+    if nbytes is not None:
+        if nbytes <= 0:
+            return None
+        start = t.data_ptr()
+        return start, start + nbytes
+    if t.numel() == 0:
+        return None
+    itemsize = t.element_size()
+    lo_off = 0
+    hi_off = 0
+    for size, stride in zip(t.shape, t.stride(), strict=True):
+        if size > 1:
+            delta = (size - 1) * stride
+            if delta < 0:
+                lo_off += delta
+            else:
+                hi_off += delta
+    base = t.data_ptr()
+    return base + lo_off * itemsize, base + (hi_off + 1) * itemsize
+
+
+def has_internal_overlap(t: torch.Tensor) -> bool:
+    """Return whether two distinct indices in t map to the same storage element."""
+    if t.numel() <= 1:
+        return False
+    dims = [(abs(stride), size) for size, stride in zip(t.shape, t.stride(), strict=True) if size > 1]
+    dims.sort()
+    span = 1
+    for stride, size in dims:
+        if stride < span:
+            return True
+        span += (size - 1) * stride
+    return False
+
+
 def tensors_overlap(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -33,15 +70,14 @@ def tensors_overlap(
     a_nbytes: int | None = None,
     b_nbytes: int | None = None,
 ) -> bool:
-    """Return whether the active byte ranges of ``a`` and ``b`` overlap on the same device."""
+    """Return whether the reachable byte spans of a and b overlap on the same device."""
     if a.device != b.device:
         return False
-    a_bytes = a.nbytes if a_nbytes is None else a_nbytes
-    b_bytes = b.nbytes if b_nbytes is None else b_nbytes
-    if a_bytes <= 0 or b_bytes <= 0:
+    span_a = _tensor_byte_span(a, a_nbytes)
+    span_b = _tensor_byte_span(b, b_nbytes)
+    if span_a is None or span_b is None:
         return False
-    a_start, b_start = a.data_ptr(), b.data_ptr()
-    return a_start < b_start + b_bytes and b_start < a_start + a_bytes
+    return span_a[0] < span_b[1] and span_b[0] < span_a[1]
 
 
 def choose_det_num_workers(
