@@ -2,17 +2,28 @@
 
 import inspect
 import math
+import shutil
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 import torch
 
 cutlass = pytest.importorskip("cutlass")
 
+from attn_gym._backends.arch import cutedsl_targets_rubin
 from attn_gym.sparse.gather_attn.impl.warpdrive_mla_fwd import (
     SparseMlaFwdKernel,
+    _sparse_mla_fwd_2cta,
     _supports_ldred_rowmax,
     compile_sparse_mla_fwd,
     sparse_mla_fwd,
+)
+from attn_gym.sparse.gather_attn.impl.warpdrive_mla_fwd_1cta import (
+    SparseMlaFwd1CtaKernel,
+    compile_sparse_mla_fwd_1cta,
+    sparse_mla_fwd_1cta,
 )
 from attn_gym.testing.kda import assert_relative_rms_within
 
@@ -138,27 +149,53 @@ def test_batched(h, rope, top_k, causal, sink_dtype, tape, checked):
             [t[i] if t is not None else None for t in outputs],
         )
     if checked:
-        from attn_gym.warpdrive.cache.target import detect_compile_target
-
-        use_ldred = _supports_ldred_rowmax(detect_compile_target(q.device.index))
         dtype = {None: None, BF16: cutlass.BFloat16, torch.float32: cutlass.Float32}[sink_dtype]
-        op = SparseMlaFwdKernel.get_or_build(
-            h, rope, causal, False, tape, tape, dtype, use_ldred_rowmax=use_ldred, checked=True
-        )
-        checks = op.checks()
-        assert checks.liveness in ("verified", "unverified"), op.describe()
-        verified_tma = {"qv": "verified", "q": "verified"} if rope else {"qv": "verified"}
-        assert {name: c.tma for name, c in checks.channels.items() if c.tma} == verified_tma, checks
-        # Fail on any failed or unexpected unverified site; tolerate known-unverified hand-fenced sites.
-        assert set(checks.aliases) <= {("Vt", "V")} and all(
-            v in ("verified", "unverified") for v in checks.aliases.values()
-        ), checks
-        allowed_fences = {("v", "commit_fence"), ("s", "release_fence"), ("o", "release_fence")}
-        if rope:
-            allowed_fences.add(("k", "commit_fence"))
-        assert set(checks.fences) <= allowed_fences and all(
-            v in ("covered", "verified", "unverified") for v in checks.fences.values()
-        ), checks
+        if h <= 64:
+            op = SparseMlaFwd1CtaKernel.get_or_build(
+                h,
+                rope,
+                causal,
+                False,
+                tape,
+                tape,
+                dtype,
+                index_dtype=cutlass.Int32,
+                checked=True,
+            )
+            checks = op.checks()
+            assert checks.liveness in ("verified", "unverified"), op.describe()
+            assert {name: c.tma for name, c in checks.channels.items() if c.tma} == {}, checks
+            allowed_aliases = {("Vd", "V"), ("Vt", "V"), ("Vt", "Vd")}
+            if rope:
+                allowed_aliases.add(("Kd", "K"))
+            assert set(checks.aliases) <= allowed_aliases and all(
+                v in ("verified", "unverified", "no hazard found") for v in checks.aliases.values()
+            ), checks
+            allowed_fences = {("kv", "commit_fence"), ("s", "release_fence"), ("o", "release_fence")}
+            assert set(checks.fences) <= allowed_fences and all(
+                v in ("covered", "verified", "unverified") for v in checks.fences.values()
+            ), checks
+        else:
+            from attn_gym.warpdrive.cache.target import detect_compile_target
+
+            use_ldred = _supports_ldred_rowmax(detect_compile_target(q.device.index))
+            op = SparseMlaFwdKernel.get_or_build(
+                h, rope, causal, False, tape, tape, dtype, use_ldred_rowmax=use_ldred, checked=True
+            )
+            checks = op.checks()
+            assert checks.liveness in ("verified", "unverified"), op.describe()
+            verified_tma = {"qv": "verified", "q": "verified"} if rope else {"qv": "verified"}
+            assert {name: c.tma for name, c in checks.channels.items() if c.tma} == verified_tma, checks
+            # Fail on any failed or unexpected unverified site; tolerate known-unverified hand-fenced sites.
+            assert set(checks.aliases) <= {("Vt", "V")} and all(
+                v in ("verified", "unverified") for v in checks.aliases.values()
+            ), checks
+            allowed_fences = {("v", "commit_fence"), ("s", "release_fence"), ("o", "release_fence")}
+            if rope:
+                allowed_fences.add(("k", "commit_fence"))
+            assert set(checks.fences) <= allowed_fences and all(
+                v in ("covered", "verified", "unverified") for v in checks.fences.values()
+            ), checks
 
 
 @pytest.mark.parametrize("rope,checked", [(False, False), (False, True), (True, False), (True, True)])
@@ -376,13 +413,14 @@ def test_gaussian_training_tape_matches_fa4():
     torch.testing.assert_close(out.float() + o_lo.float(), ref_out.float() + ref_lo.float(), atol=2e-4, rtol=1e-5)
 
 
+@pytest.mark.parametrize("h,compile_fn", [(24, compile_sparse_mla_fwd_1cta), (65, compile_sparse_mla_fwd)])
 @pytest.mark.parametrize("packed", [False, True])
-def test_one_compile_across_dynamic_shapes_and_pipeline_phases(packed):
-    compile_sparse_mla_fwd.cache_clear()
+def test_one_compile_across_dynamic_shapes_and_pipeline_phases(h, compile_fn, packed):
+    compile_fn.cache_clear()
     # 272 query tokens force persistent workers across tiles with odd block counts.
     shapes = [(1, 1, 1, 128), (3, 16, 17, 256), (16, 17, 16, 384), (2, 7, 33, 512)]
     for b, sq, sk, top_k in shapes:
-        q = torch.zeros(b, sq, 24, 512, device="cuda", dtype=BF16)
+        q = torch.zeros(b, sq, h, 512, device="cuda", dtype=BF16)
         kv, _ = _operands(b, sk, 1, False)
         idx = torch.full((b, sq, top_k), -1, device="cuda", dtype=torch.int32)
         local = torch.arange(b * sq, device="cuda").reshape(b, sq) % sk
@@ -399,7 +437,7 @@ def test_one_compile_across_dynamic_shapes_and_pipeline_phases(packed):
         torch.testing.assert_close(out, expected, atol=0, rtol=0)
         torch.testing.assert_close(lse, torch.zeros_like(lse), atol=0, rtol=0)
         assert p is None and row_max is None and o_lo is None
-    info = compile_sparse_mla_fwd.cache_info()
+    info = compile_fn.cache_info()
     assert info.currsize == 1 and info.hits + info.misses == len(shapes), info
 
 
@@ -536,3 +574,271 @@ def test_cuda_graph_capture_and_replay():
     out_e, lse_e, *_ = sparse_mla_fwd(q, kv, idx, q_rope=qr, k_rope=kr, causal=True)
     torch.testing.assert_close(out_g, out_e, atol=0, rtol=0)
     torch.testing.assert_close(lse_g, lse_e, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(
+    "h,rope,top_k,causal,varlen,sink_dtype,store_p,save_o_lo",
+    [
+        (1, False, 128, False, False, None, False, False),
+        (1, True, 256, True, False, torch.float32, True, True),
+        (24, False, 256, True, True, BF16, False, True),
+        (24, True, 384, True, True, torch.float32, True, True),
+        (64, False, 384, False, False, BF16, False, False),
+        (64, True, 512, True, False, torch.float32, True, True),
+        (64, False, 512, True, True, None, True, True),
+    ],
+)
+def test_1cta_parity_vs_2cta_and_fp64(h, rope, top_k, causal, varlen, sink_dtype, store_p, save_o_lo):
+    """1-CTA kernel matches both the 2-CTA kernel and the FP64 oracle across H <= 64 configurations."""
+    torch.manual_seed(100 + h + int(rope) * 7 + int(varlen) * 13 + int(store_p) * 19)
+    scale = (576 if rope else 512) ** -0.5
+    sink = torch.linspace(-10, 10, h, device="cuda").to(sink_dtype) if sink_dtype else None
+    if varlen:
+        qlens, klens = [0, 3, 1, 5, 0], [4, 7, 0, 11, 2]
+        q, qr = _operands(1, sum(qlens), h, rope)
+        kv, kr = _operands(1, sum(klens), 1, rope)
+        idx = torch.cat([_indices(sq, sk, top_k) for sq, sk in zip(qlens, klens)])
+        cu_q, cu_k = [torch.tensor([0, *lens], device="cuda").cumsum(0, dtype=torch.int32) for lens in (qlens, klens)]
+        q_in, kv_in = q[0], kv[0]
+        qr_in, kr_in = (qr[0], kr[0]) if rope else (None, None)
+    else:
+        b, sq, sk = 2, 5, 67
+        q_in, qr_in = _operands(b, sq, h, rope)
+        kv_in, kr_in = _operands(b, sk, 1, rope)
+        idx = torch.stack([_indices(sq, sk, top_k) for _ in range(b)])
+        kv_in[:, -1] = torch.nan
+        if kr_in is not None:
+            kr_in[:, -1] = torch.nan
+        cu_q = cu_k = None
+
+    kwargs = {
+        "q_rope": qr_in,
+        "k_rope": kr_in,
+        "softmax_scale": scale,
+        "causal": causal,
+        "attention_sink": sink,
+        "cu_seqlens_q": cu_q,
+        "cu_seqlens_k": cu_k,
+        "return_p": store_p,
+        "save_o_lo": save_o_lo,
+    }
+    out1 = sparse_mla_fwd_1cta(q_in, kv_in, idx, **kwargs)
+    out2 = _sparse_mla_fwd_2cta(q_in, kv_in, idx, **kwargs)
+
+    # Parity vs 2-CTA on dyadic inputs.
+    torch.testing.assert_close(out1[1], out2[1], atol=2e-6, rtol=1e-6)
+    assert_relative_rms_within(out1[0], out2[0], "1cta_vs_2cta.out", max_eps=2.0, source_dtype=BF16)
+    if store_p:
+        torch.testing.assert_close(out1[3], out2[3], atol=0, rtol=0)
+        torch.testing.assert_close(out1[2], out2[2], atol=0, rtol=0)
+    if save_o_lo or store_p:
+        torch.testing.assert_close(
+            out1[0].float() + out1[4].float(), out2[0].float() + out2[4].float(), atol=2e-4, rtol=1e-5
+        )
+
+    # Parity vs FP64 oracle.
+    if varlen:
+        oq = ok = 0
+        for sq, sk in zip(qlens, klens):
+            qs, ks = slice(oq, oq + sq), slice(ok, ok + sk)
+            if sq:
+                _assert_doc(
+                    q_in[qs],
+                    kv_in[ks],
+                    idx[qs],
+                    qr_in[qs] if rope else None,
+                    kr_in[ks] if rope else None,
+                    sink,
+                    causal,
+                    scale,
+                    [t[qs] if t is not None else None for t in out1],
+                )
+            oq += sq
+            ok += sk
+    else:
+        for i in range(b):
+            _assert_doc(
+                q_in[i],
+                kv_in[i],
+                idx[i],
+                qr_in[i] if rope else None,
+                kr_in[i] if rope else None,
+                sink,
+                causal,
+                scale,
+                [t[i] if t is not None else None for t in out1],
+            )
+
+
+def test_1cta_int64_indices_and_multiwave_gaussian_parity():
+    """1-CTA handles int64 indices (without 32-bit wraparound) and matches 2-CTA across persistent waves."""
+    torch.manual_seed(42)
+    # 1. int64 indices with +/- 2**32 OOB sentinels must be treated as invalid, not wrapped.
+    b, sq, sk, h, top_k = 2, 4, 67, 24, 256
+    q, qr = _operands(b, sq, h, True)
+    kv, kr = _operands(b, sk, 1, True)
+    idx64 = torch.stack([_indices(sq, sk, top_k).to(torch.int64) for _ in range(b)])
+    idx64[:, :, 3::37] = (1 << 32) + 0
+    idx64[:, :, 5::41] = -(1 << 32)
+    out64 = sparse_mla_fwd_1cta(q, kv, idx64, q_rope=qr, k_rope=kr, causal=True, return_p=True, checked=True)
+    # Replace 64-bit OOB sentinels with -1 for the int32 reference check.
+    idx32 = torch.where((idx64 >= 0) & (idx64 < sk), idx64, -1).to(torch.int32)
+    for i in range(b):
+        _assert_doc(q[i], kv[i], idx32[i], qr[i], kr[i], None, True, 576**-0.5, [t[i] for t in out64])
+
+    # 2. Multi-wave Gaussian parity vs 2-CTA (Sq=300 forces persistent CLC waves on GB300).
+    sq_w, sk_w, h_w, k_w = 300, 1024, 64, 512
+    qv = torch.randn((1, sq_w, h_w, 512), dtype=BF16, device="cuda")
+    v = torch.randn((1, sk_w, 1, 512), dtype=BF16, device="cuda")
+    q_r = torch.randn((1, sq_w, h_w, 64), dtype=BF16, device="cuda")
+    k_r = torch.randn((1, sk_w, 1, 64), dtype=BF16, device="cuda")
+    idx_w = torch.randint(0, sk_w, (1, sq_w, k_w), dtype=torch.int32, device="cuda")
+    sink_w = torch.randn((h_w,), dtype=torch.float32, device="cuda")
+    for store_p in (False, True):
+        o1, lse1, p1, rm1, olo1 = sparse_mla_fwd_1cta(
+            qv, v, idx_w, q_rope=q_r, k_rope=k_r, causal=True, attention_sink=sink_w, return_p=store_p, save_o_lo=True
+        )
+        o2, lse2, p2, rm2, olo2 = _sparse_mla_fwd_2cta(
+            qv, v, idx_w, q_rope=q_r, k_rope=k_r, causal=True, attention_sink=sink_w, return_p=store_p, save_o_lo=True
+        )
+        assert_relative_rms_within(o1, o2, f"multiwave.store_p={store_p}", max_eps=2.0, source_dtype=BF16)
+        torch.testing.assert_close(lse1, lse2, atol=2e-5, rtol=1e-5)
+        if store_p:
+            torch.testing.assert_close(rm1, rm2, atol=2e-4, rtol=2e-6)
+            torch.testing.assert_close(p1, p2, atol=0, rtol=torch.finfo(BF16).eps)
+            rel_full = ((o1.float() + olo1.float()) - (o2.float() + olo2.float())).norm() / o2.float().norm()
+            assert rel_full < 2e-3
+
+
+@pytest.mark.parametrize(
+    "h,rope,causal,varlen",
+    [
+        (24, False, False, False),
+        (64, True, True, False),
+        (64, True, True, True),
+    ],
+)
+def test_1cta_store_p_roundtrip_into_sparse_mla_bwd(h, rope, causal, varlen):
+    """1-CTA ``store_p=True`` training tape round-trips cleanly into ``sparse_mla_bwd(recompute_p=False)``."""
+    from attn_gym.sparse.gather_attn.impl.warpdrive_mla_bwd import sparse_mla_bwd
+
+    torch.manual_seed(303 + h + int(rope) * 5 + int(varlen) * 11)
+    top_k = 256
+    scale = (576 if rope else 512) ** -0.5
+    sink = torch.linspace(-2.0, 2.0, h, device="cuda", dtype=torch.float32)
+
+    if varlen:
+        qlens, klens = [7, 0, 11], [64, 32, 96]
+        q_in, qr_in = _operands(1, sum(qlens), h, rope)
+        kv_in, kr_in = _operands(1, sum(klens), 1, rope)
+        q_in, kv_in = q_in[0].contiguous(), kv_in[0].contiguous()
+        qr_in = qr_in[0].contiguous() if rope else None
+        kr_in = kr_in[0].contiguous() if rope else None
+        idx = torch.cat([_indices(sq, sk, top_k) for sq, sk in zip(qlens, klens)])
+        cu_q, cu_k = [torch.tensor([0, *lens], device="cuda").cumsum(0, dtype=torch.int32) for lens in (qlens, klens)]
+    else:
+        b, sq, sk = 2, 8, 96
+        q_in, qr_in = _operands(b, sq, h, rope)
+        kv_in, kr_in = _operands(b, sk, 1, rope)
+        q_in, kv_in = q_in.contiguous(), kv_in.contiguous()
+        qr_in = qr_in.contiguous() if rope else None
+        kr_in = kr_in.contiguous() if rope else None
+        idx = torch.stack([_indices(sq, sk, top_k) for _ in range(b)])
+        cu_q = cu_k = None
+
+    dout = torch.randn_like(q_in) * 0.25
+    out, lse, saved_p, row_max, o_lo = sparse_mla_fwd(
+        q_in,
+        kv_in,
+        idx,
+        q_rope=qr_in,
+        k_rope=kr_in,
+        softmax_scale=scale,
+        causal=causal,
+        attention_sink=sink,
+        cu_seqlens_q=cu_q,
+        cu_seqlens_k=cu_k,
+        return_p=True,
+    )
+    bwd_common = {
+        "q": qr_in,
+        "k": kr_in,
+        "o_lo": o_lo,
+        "softmax_scale": scale,
+        "causal": causal,
+        "attention_sink": sink,
+        "cu_seqlens_q": cu_q,
+        "cu_seqlens_k": cu_k,
+        "deterministic": True,
+    }
+    grads_saved = sparse_mla_bwd(
+        dout, out, q_in, kv_in, lse, idx, p=saved_p, row_max=row_max, recompute_p=False, **bwd_common
+    )
+    grads_recomp = sparse_mla_bwd(dout, out, q_in, kv_in, lse, idx, recompute_p=True, **bwd_common)
+    for name, g_s, g_r in zip(("dq", "dk", "dv", "dqv", "dsink"), grads_saved, grads_recomp, strict=True):
+        if g_r is None:
+            assert g_s is None
+        else:
+            assert torch.isfinite(g_s).all(), f"non-finite {name}"
+            assert_relative_rms_within(g_s, g_r, f"1cta_bwd.{name}", max_eps=2.0, source_dtype=BF16)
+
+
+def test_1cta_constructor_validation():
+    with pytest.raises(ValueError, match="1 <= H <= 64"):
+        SparseMlaFwd1CtaKernel(65, False, False, False, False, False, None)
+    with pytest.raises(ValueError, match="Int32 or Int64"):
+        SparseMlaFwd1CtaKernel(64, False, False, False, False, False, None, index_dtype=cutlass.Float32)
+
+
+def _ptxas_blackwell() -> Path:
+    try:
+        import triton
+    except ModuleNotFoundError:
+        pass
+    else:
+        bundled = Path(triton.__file__).resolve().parent / "backends/nvidia/bin/ptxas-blackwell"
+        if bundled.is_file():
+            return bundled
+    for binary in Path(sys.prefix).glob("lib/python*/site-packages/triton/backends/nvidia/bin/ptxas-blackwell"):
+        if binary.is_file():
+            return binary
+    binary = shutil.which("ptxas-blackwell")
+    if binary is None:
+        pytest.fail("ptxas-blackwell not found in Triton, sys.prefix or PATH; cannot verify stack and spills")
+    return Path(binary)
+
+
+@pytest.mark.parametrize("arch", ["sm_100a", "sm_103a", "sm_107a"])
+@pytest.mark.parametrize(
+    "args,idx_dtype",
+    [
+        pytest.param((64, False, False, False, False, False, None), cutlass.Int32, id="no_rope"),
+        pytest.param((64, True, True, True, True, True, cutlass.BFloat16), cutlass.Int64, id="rope_saved_p_varlen_i64"),
+    ],
+)
+def test_1cta_ptx_sync_bulk_and_zero_spills(tmp_path, arch, args, idx_dtype):
+    from attn_gym.warpdrive.cache.target import CompileTarget, compile_target_scope
+    from attn_gym.warpdrive.named import TMEM_TEARDOWN_BARRIER_ID
+    from attn_gym.warpdrive.ptx_check import capture_ptx, check_bulk_copies, check_tcgen05_sync, read_ptx
+
+    if arch == "sm_107a" and not cutedsl_targets_rubin():
+        pytest.skip("sm_107a requires CuTeDSL 4.8+")
+    op = SparseMlaFwd1CtaKernel.get_or_build(*args, index_dtype=idx_dtype)
+    with compile_target_scope(CompileTarget("cuda", configured_arch=arch)), capture_ptx(tmp_path) as out:
+        compile_sparse_mla_fwd_1cta.__wrapped__(op)
+    ptx_file = next(out.glob("*.ptx"))
+    ptx = read_ptx(ptx_file)
+    assert f".target {arch}" in ptx
+    assert check_tcgen05_sync(ptx, teardown_barrier=TMEM_TEARDOWN_BARRIER_ID) == []
+    assert check_bulk_copies(ptx) == []
+    ptxas = _ptxas_blackwell()
+    res = subprocess.run(
+        [ptxas, "-O3", f"-arch={arch}", "-v", ptx_file, "-o", tmp_path / "out.cubin"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode and f"Value '{arch}' is not defined for option 'gpu-name'" in res.stderr:
+        pytest.skip(f"{ptxas} does not support {arch}")
+    assert res.returncode == 0, res.stderr
+    assert "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads" in res.stderr, res.stderr
