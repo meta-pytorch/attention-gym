@@ -1,6 +1,6 @@
 # One SMEM buffer, all its stages
 
-**Claim (grade M, model only).** [`SmemStages.StageContract`](Warpdrive/SmemStages/Spec.lean)
+**[Grade H](Verified.md):** this proves host allocation geometry, not kernel accesses. [`SmemStages.StageContract`](Warpdrive/SmemStages/Spec.lean)
 is a closed proposition, proved by [`stageContract`](Warpdrive/SmemStages/Proof.lean).
 For every profiled view, every valid stage has a nonempty half-open span in its root,
 with the requested start alignment. The span covers every modeled physical element byte,
@@ -36,8 +36,9 @@ CuTeDSL 4.8.1 in a CPU MLIR context. Lean resolves the same declarations at base
 and checks the observed root, sizes and every span through the first invalid index:
 padded root, first-axis alias, wider nested SW128 alias, overlapping stride and singleton.
 `none` means no certificate, not necessarily a collision. No device instructions run.
-Source baseline `3bfbf9ba` plus this branch's bounds and alignment fixes. Independent
-statement review: **not reviewed**.
+The three certified buffers instantiate `Profile` and `Contract` with the allocator's
+stage count and pitch. The short pitch and singleton fail `Profile`. `wholeBlocks` also
+instantiates SW128 at a nonzero base. Source: `storage.py` at `b29aa08f`.
 
 ```sh
 export PATH=$HOME/.elan/bin:$PATH
