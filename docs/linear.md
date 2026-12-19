@@ -675,7 +675,8 @@ state-cotangent intermediates are still staged in FP16:
 These range limits are not checked at runtime; prefer BF16 if state magnitudes, loss scaling, or
 decays can push intermediates outside FP16 range. The training example uses the Kimi-style FP32
 transform `lower_bound * sigmoid(exp(A_log) * (raw_gate.float() + dt_bias))`, which is model
-policy rather than part of the public KDA API.
+policy rather than part of the public training API; `recurrent_kda_decode` and `paged_chunk_kda`
+take it as `gate_transform="bounded"` for serving.
 
 Both cores select their implementation with `impl`: `"fused"` runs the optimized kernels
 and enforces their constraints (the chunked core requires `head_dim=128` and Ampere or newer,
@@ -692,7 +693,9 @@ channel-major post-convolution QKV (`[Q for all heads | K for all heads | V for 
 heads]`), raw gate and beta projections, and a paged state cache. Q/K normalization,
 gate activation, beta sigmoid, recurrence, output, and state-cache update run in one
 Triton kernel. Callers may provide a stable output buffer for allocation-free CUDA
-Graph replay.
+Graph replay. `paged_chunk_kda` takes the same raw inputs for prefill through
+`gate_transform="bounded"`, `beta_sigmoid=True` and `qk_l2norm=True`; warpdrive applies them in
+its kernels to token-strided views of the projection, and writes `out=` directly.
 
 ### Replay-backed chunk decode
 

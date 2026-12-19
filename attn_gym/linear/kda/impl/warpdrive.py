@@ -30,7 +30,7 @@ from attn_gym.linear.kda.impl.warpdrive_ops import (
     chunk_warpdrive_packed_local_bwd_op,
     validate_warpdrive_available,
 )
-from attn_gym.linear.kda.validation import cast_to_kernel_dtypes
+from attn_gym.linear.kda.validation import NO_TRANSFORMS, InputTransforms, cast_to_kernel_dtypes, kernel_dtype
 from attn_gym.linear.types import ReplayState, StateCheckpoints
 
 
@@ -279,10 +279,11 @@ def paged_chunk_forward(
     intra_chunk_dtypes: str,
     batch_invariant: bool,
     out: torch.Tensor | None = None,
+    transforms: InputTransforms = NO_TRANSFORMS,
 ) -> torch.Tensor:
     """Advance selected state-cache slots with the warpdrive KDA kernels, optionally through
     replay-backed decode and prefill; ``batch_invariant`` pins the plans of both. A replay
-    copies its output into ``out``."""
+    copies its output into ``out`` and takes no ``transforms``."""
     require_inference_only(
         (q, k, value, gate, beta, state_cache, *(replay_state or ())),
         "paged_chunk_kda is inference-only; call under torch.no_grad() or torch.inference_mode()",
@@ -305,6 +306,7 @@ def paged_chunk_forward(
             has_initial_state=has_initial_state,
             state_checkpoints=state_checkpoints,
             out=out,
+            transforms=transforms,
         )
     output = replay_paged_chunk_forward(
         q,
@@ -324,6 +326,20 @@ def paged_chunk_forward(
     return output if out is None else out.copy_(output)
 
 
+def _cast_paged_operands(q, k, value, gate, beta, transforms: InputTransforms) -> tuple[torch.Tensor, ...]:
+    """``cast_to_kernel_dtypes``, except that the kernels also read a raw gate or beta logits in the
+    Q/K/V dtype."""
+    dtype = kernel_dtype(q, k, value)
+    raw = (dtype, torch.float32)
+    keep_gate = transforms.gate_transform is not None and gate.dtype in raw
+    keep_beta = transforms.beta_sigmoid and beta.dtype in raw
+    return (
+        *(tensor.to(dtype) for tensor in (q, k, value)),
+        gate if keep_gate else gate.float(),
+        beta if keep_beta else beta.float(),
+    )
+
+
 def _paged_chunk_state_forward(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -340,11 +356,12 @@ def _paged_chunk_state_forward(
     batch_invariant: bool,
     state_checkpoints: StateCheckpoints | None = None,
     out: torch.Tensor | None = None,
+    transforms: InputTransforms = NO_TRANSFORMS,
 ) -> torch.Tensor:
     """Advance selected state-cache slots with the paged warpdrive KDA forward; the kernels write
     ``out`` unless it needs a cast or the dense batch is packed."""
     output_dtype, output_shape = q.dtype, value.shape
-    q, k, value, gate, beta = cast_to_kernel_dtypes(q, k, value, gate, beta)
+    q, k, value, gate, beta = _cast_paged_operands(q, k, value, gate, beta, transforms)
     if cu_seqlens is None:
         cu_seqlens, q, k, value, gate, beta = pack_dense_batch(q, k, value, gate, beta)
     direct = out is not None and out.dtype == q.dtype and out.shape == value.shape
@@ -364,6 +381,7 @@ def _paged_chunk_state_forward(
         intra_chunk_dtypes,
         batch_invariant,
         *state_checkpoint_op_args(state_checkpoints),
+        *transforms,
     )
     if out is None:
         return output.reshape(output_shape).to(output_dtype)
@@ -430,6 +448,7 @@ def paged_layout_key(
     replay_state,
     state_checkpoints,
     out,
+    transforms: InputTransforms,
 ):
     """The NOTE [Paged fast path] key of an eligible call, else None."""
     if (
@@ -455,6 +474,8 @@ def paged_layout_key(
         cu_seqlens,
         has_initial_state,
         out,
+        transforms.A_log,
+        transforms.dt_bias,
         *(state_checkpoints or ()),
     )
     # An empty view's data pointer does not identify its storage (``_storage``).
@@ -464,11 +485,12 @@ def paged_layout_key(
         return None
     # Validation rejects integer flags, which hash like booleans.
     options = None if kernel_options is None else tuple((n, type(v), v) for n, v in kernel_options.items())
+    scalars = tuple((type(v), v) for v in (transforms.gate_transform, *transforms[3:]))
     try:
-        hash(options)
+        hash((options, scalars))
     except TypeError:
         return None
-    return options, state_checkpoints is None, *map(_tensor_layout, tensors)
+    return options, scalars, state_checkpoints is None, *map(_tensor_layout, tensors)
 
 
 def remember_paged_layout(
@@ -484,6 +506,7 @@ def remember_paged_layout(
     has_initial_state: torch.Tensor | None,
     state_checkpoints: StateCheckpoints | None,
     out: torch.Tensor | None,
+    transforms: InputTransforms,
     *,
     scale: float,
     intra_chunk_dtypes: str,
@@ -498,7 +521,7 @@ def remember_paged_layout(
     if len(_LAYOUTS) >= _MAX_LAYOUTS:
         del _LAYOUTS[next(iter(_LAYOUTS))]
     operands = (q, k, value, gate, beta, cu_seqlens)
-    kernel_operands = _normalize_operands(*cast_to_kernel_dtypes(q, k, value, gate, beta), cu_seqlens)
+    kernel_operands = _normalize_operands(*_cast_paged_operands(q, k, value, gate, beta, transforms), cu_seqlens)
     copied = any(a is not b or a.data_ptr() % 16 for a, b in zip(operands, kernel_operands))
     if copied or (out is not None and not tensor_supports_tma(out)):
         _LAYOUTS[key] = None
@@ -522,12 +545,13 @@ def paged_fast_path(
     has_initial_state: torch.Tensor | None,
     state_checkpoints: StateCheckpoints | None,
     out: torch.Tensor | None,
+    transforms: InputTransforms,
 ) -> torch.Tensor | None:
     """Replay a remembered layout (NOTE [Paged fast path]); None takes the validated path."""
     layout = _LAYOUTS.get(key)
     if layout is None:
         return None
-    read_only = (q, k, value, gate, beta, cu_seqlens, state_indices, has_initial_state)
+    read_only = (q, k, value, gate, beta, cu_seqlens, state_indices, has_initial_state, *transforms[1:3])
     storages = {_storage(tensor) for tensor in read_only if tensor is not None}
     if _storage(state_cache) in storages or (
         out is not None
@@ -546,6 +570,7 @@ def paged_fast_path(
     stream = torch._C._cuda_getCurrentRawStream(q.get_device())
     launches = {} if capturing else _THREAD_LAUNCHES.by_stream.setdefault(stream, {})
     launch = launches.get(key)
+    kernel_kwargs = transforms.kernel_kwargs()
     if launch is None:
         if len(launches) >= _LAUNCHES_PER_STREAM:
             del launches[next(iter(launches))]
@@ -554,8 +579,9 @@ def paged_fast_path(
             intra_chunk_dtypes=layout.intra_chunk_dtypes,
             fastmath=True,
             batch_invariant=layout.batch_invariant,
+            **kernel_kwargs,
         )
-    launch(*args, layout.scale)
+    launch(*args, layout.scale, kernel_kwargs["bounded_gate"])
     return output.unsqueeze(0) if out is None else out
 
 

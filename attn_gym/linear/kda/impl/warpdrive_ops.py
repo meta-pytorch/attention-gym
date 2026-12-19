@@ -23,6 +23,7 @@ from attn_gym.linear._delta_rule.state_checkpoints import (
     validate_state_checkpoints,
 )
 from attn_gym.linear._delta_rule.validation import validate_output_aliases
+from attn_gym.linear.kda.validation import InputTransforms, validate_input_transforms
 
 # The non-paged forward. An absent ``initial_state`` is zero; without ``output_final_state`` the
 # final state is empty. ``entry_rows`` sizes the piece entry states a chain backward reads (NOTE
@@ -43,7 +44,9 @@ torch.library.define(
     "(Tensor q, Tensor k, Tensor v, Tensor gate, Tensor beta, Tensor(a!) state_cache, "
     "Tensor state_indices, Tensor? has_initial_state, Tensor cu_seqlens, float scale, Tensor(c!) output, "
     'str intra_chunk_dtypes="bf16", bool batch_invariant=False, Tensor(b!)? checkpoint_states=None, '
-    "Tensor? checkpoint_positions=None, Tensor? checkpoint_slots=None) -> ()",
+    "Tensor? checkpoint_positions=None, Tensor? checkpoint_slots=None, str? gate_transform=None, "
+    "Tensor? A_log=None, Tensor? dt_bias=None, float lower_bound=-5.0, bool beta_sigmoid=False, "
+    "bool qk_l2norm=False) -> ()",
 )
 torch.library.define(
     "attn_gym::kda_chunk_warpdrive_packed_local_bwd",
@@ -204,8 +207,12 @@ def _packed_fwd_paged_cuda(
     checkpoint_states=None,
     checkpoint_positions=None,
     checkpoint_slots=None,
+    *transforms,
 ):
-    others = (q, k, value, gate, beta, cu_seqlens, state_cache, state_indices, has_initial_state)
+    transforms = InputTransforms(*transforms)
+    validate_input_transforms(transforms, gate)
+    gate_parameters = tuple(tensor for tensor in transforms[1:3] if tensor is not None)
+    others = (q, k, value, gate, beta, cu_seqlens, state_cache, state_indices, has_initial_state, *gate_parameters)
     validate_output_aliases(output, (*others, checkpoint_states, checkpoint_positions, checkpoint_slots))
     # The pool is advanced in place, so it is validated rather than copied.
     q, k, value, gate, beta, cu_seqlens = _normalize_operands(q, k, value, gate, beta, cu_seqlens)
@@ -222,7 +229,7 @@ def _packed_fwd_paged_cuda(
         value_dim=value.shape[3],
         key_dim=q.shape[3],
         device=q.device,
-        read_only_inputs=(q, k, value, gate, beta, cu_seqlens),
+        read_only_inputs=(q, k, value, gate, beta, cu_seqlens, *gate_parameters),
         checkpoints=checkpoints,
     )
     # The launcher writes TMA-compatible rows; any other layout receives a copy.
@@ -240,6 +247,7 @@ def _packed_fwd_paged_cuda(
         intra_chunk_dtypes=intra_chunk_dtypes,
         batch_invariant=batch_invariant,
         output=target,
+        **transforms.kernel_kwargs(),
     )
     if target is not output:
         output.copy_(target)
@@ -454,6 +462,7 @@ def _packed_fwd_paged_fake(
     checkpoint_states=None,
     checkpoint_positions=None,
     checkpoint_slots=None,
+    *transforms,
 ):
     return None
 
