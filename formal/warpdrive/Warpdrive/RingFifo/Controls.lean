@@ -6,7 +6,7 @@ import Warpdrive.RingFifo.Proof
 baseline, `run_reachable` checks every successful event against a constructor of the
 **original** `Step`. Mutants change one guard or cursor update; their traces start from
 exactly the same empty ring. Witnesses and counterexamples are independent of the certificate;
-only `reuse_ignores_fresh` uses its `reuseWaitsDocumented` conclusion. -/
+only `reuse_ignores_fresh` uses its `Contract.fullWaits` and `Contract.emptyWaits` conclusions. -/
 
 namespace Warpdrive.RingFifo.Controls
 
@@ -193,7 +193,10 @@ theorem reuse_ignores_fresh {d s} (hd : 0 < d) :
   intro a b r
   induction r with
   | init => exact .init
-  | step r st ih => exact ih.step (switch_fresh (reuseWaitsDocumented hd r) st)
+  | step r st ih =>
+    have c := ringContract d (barrier a) .reuse hd trivial
+    apply ih.step (switch_fresh ?_ st)
+    exact ⟨fun free w => (c.emptyWaits _ r free w).resolve_right (by simp), c.fullWaits _ r⟩
 
 /-- Phase 1 and phase 3 have the same bit. A stale waiter for 1 cannot justify success at
 completion count 4 by exhibiting only the documented, passing parity of phase 3. -/
@@ -213,5 +216,12 @@ theorem standard_depends_on_fresh :
     (¬ ∃ t, Step 2 (barrier false) .standard {} t ∧ abstract t = { abstract {} with writing := true }) ∧
     (∃ t, Step 2 (barrier true) .standard {} t ∧ abstract t = { abstract {} with writing := true }) := by
   exact ⟨.startWrite rfl (by decide), no_write_refinement rfl, _, .acquire rfl (fun _ => rfl), rfl⟩
+
+/-- Dropping `Assumes` from `RingContract` fails, not just one proposed proof: this instance
+cannot supply `Contract.complete`. The same barrier does satisfy the reuse assumptions. -/
+theorem dropping_bootstrap_rejects_contract :
+    Assumes (barrier false) .reuse ∧ ¬ Contract 2 (barrier false) .standard := by
+  refine ⟨trivial, fun c => ?_⟩
+  exact standard_depends_on_fresh.2.1 (c.complete _ _ .init standard_depends_on_fresh.1)
 
 end Warpdrive.RingFifo.Controls
