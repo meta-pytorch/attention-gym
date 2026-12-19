@@ -232,7 +232,7 @@ def paged_chunk_forward(
 ) -> Tensor:
     """Advance selected ``state_cache`` slots in place with the warpdrive chunk kernel,
     optionally through replay-backed decode and prefill. A validated caller-owned ``out``
-    receives the output: the plain paged forward stores into it, replay copies into it. The plain
+    receives the output: the plain paged forward and replay's unpack store into it. The plain
     paged forward operator checks its operands; replay checks the backend before it moves state."""
     require_inference_only(
         (q, k, value, gate, beta, state_cache, *(replay_state or ())),
@@ -255,13 +255,11 @@ def paged_chunk_forward(
         replay_state,
         cu_seqlens=cu_seqlens,
         has_initial_state=has_initial_state,
-        # Replay's decode and tail packs hold at most one chunk per sequence, which never chains,
-        # so only the paged prefix pack takes device_plan, and only when cu_seqlens can vary.
-        chunk_forward=partial(chunk_forward, scale=scale, batch_invariant=batch_invariant, device_plan=False),
         paged_forward=partial(
             _paged_chunk_state_forward,
             scale=scale,
             batch_invariant=batch_invariant,
+            # Only caller-packed lengths can vary by more than a replay suffix (<64 tokens).
             device_plan=device_plan and cu_seqlens is not None,
         ),
         state_checkpoints=state_checkpoints,

@@ -7,6 +7,8 @@ round exactly like one unsplit chunk call. Family-specific replay cases live in
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import pytest
 import torch
 from torch._dynamo.testing import CompileCounterWithBackend
@@ -17,10 +19,12 @@ from attn_gym.testing import (
     clone_replay_state,
     cumulative_sequence_offsets,
     int32_tensor,
+    make_gdn_test_inputs,
     make_paged_test_inputs,
     paged_operations,
     zero_replay_state,
 )
+from attn_gym.testing.kda import make_kda_test_inputs
 
 FAMILIES = ["gdn", "kda"]
 HEADS = 2
@@ -42,6 +46,26 @@ def _replay(family: str, slots: int) -> ReplayState:
 
 # Pinned plans: GDN's batch-invariant one, and KDA's default non-invariant one (shared prep included).
 PINNED = {"gdn": {"batch_invariant": True}, "kda": {"schedule": "static", "autotune": False}}
+
+
+def _assert_stream_matches_chunk(
+    chunk: Callable,
+    opts: dict[str, object],
+    inputs: tuple[torch.Tensor, ...],
+    pieces: list[torch.Tensor],
+    pool: torch.Tensor,
+    replay: ReplayState,
+    slot: int,
+) -> None:
+    expected, _ = chunk(*inputs, kernel_options=opts)
+    assert_bitwise(torch.cat(pieces, dim=1), expected, f"slot {slot} output")
+    boundary = inputs[0].shape[1] // 64 * 64
+    tail = inputs[0].shape[1] - boundary
+    _, state = chunk(*(x[:, :boundary] for x in inputs), output_final_state=True, kernel_options=opts)
+    assert_bitwise(pool[slot], state[0], f"slot {slot} state")
+    assert replay.count[slot].item() == tail
+    for cache, x in zip(replay[:-1], inputs, strict=True):
+        assert_bitwise(cache[slot, :tail], x[0, boundary:].to(cache.dtype), f"slot {slot} replay tail")
 
 
 @pytest.mark.parametrize("family", FAMILIES)
@@ -66,15 +90,106 @@ def test_replay_matches_full_chunk_across_batch_changes(family, checkpoint_backe
     a_end, b_end = advance(last, [1, 2], [67, 41]).split([67, 41], dim=1)
 
     for slot, inputs, pieces in ((1, a, [a_start, *steps, a_end]), (2, b, [b_start, b_end])):
-        expected, _ = chunk(*inputs, kernel_options=opts)
-        assert_bitwise(torch.cat(pieces, dim=1), expected, f"slot {slot} output")
-        boundary = inputs[0].shape[1] // 64 * 64
-        tail = inputs[0].shape[1] - boundary
-        _, state = chunk(*(x[:, :boundary] for x in inputs), output_final_state=True, kernel_options=opts)
-        assert_bitwise(pool[slot], state[0], f"slot {slot} state")
-        assert replay.count[slot].item() == tail
-        for cache, x in zip(replay[:-1], inputs, strict=True):
-            assert_bitwise(cache[slot, :tail], x[0, boundary:].to(cache.dtype), f"slot {slot} replay tail")
+        _assert_stream_matches_chunk(chunk, opts, inputs, pieces, pool, replay, slot)
+
+
+@pytest.mark.parametrize("failure", ["forward", "output"])
+@torch.no_grad()
+def test_replay_retry_after_failure(monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
+    """Failure to allocate the result or launch the forward must leave a retry undisturbed."""
+    from attn_gym.linear.gdn import ops
+
+    paged, _ = paged_operations("gdn")
+    inputs = _inputs("gdn", 7)
+    routes = int32_tensor([1, 2, 3, 4, 0, -1])
+    offsets = cumulative_sequence_offsets([3, 0, 0, 2, 1, 1])
+    resumed = torch.tensor([True, False, True, False, True, True], device="cuda")
+    pool = torch.randn(6, HEADS, 128, 128, device="cuda")
+    replay = _replay("gdn", 6)
+    replay.count.fill_(62)
+
+    def step(state: torch.Tensor, cache: ReplayState) -> torch.Tensor:
+        return paged(
+            *inputs,
+            state,
+            routes,
+            cu_seqlens=offsets,
+            has_initial_state=resumed,
+            replay_state=cache,
+            kernel_options={"backend": "fused", "batch_invariant": True},
+        )
+
+    empty = torch.empty
+
+    def fail(*args, **kwargs):
+        if failure == "output" and args != (inputs[2].shape,):
+            return empty(*args, **kwargs)
+        raise torch.OutOfMemoryError(failure)
+
+    expected_pool, expected_replay = pool.clone(), clone_replay_state(replay)
+    expected = step(expected_pool, expected_replay)
+    with monkeypatch.context() as patch:
+        if failure == "output":
+            patch.setattr(torch, "empty", fail)
+        else:
+            patch.setattr(ops, "_paged_chunk_state_forward", fail)
+        with pytest.raises(torch.OutOfMemoryError, match=failure):
+            step(pool, replay)
+    actual = step(pool, replay)
+    assert_bitwise((actual, pool, *replay), (expected, expected_pool, *expected_replay), "retry")
+    # Slot zero and the unused slot stay put. Empty fresh and resumed requests differ.
+    assert replay.count.flatten().tolist() == [62, 1, 0, 62, 2, 62]
+
+
+@torch.no_grad()
+def test_gdn_replay_ragged_multi_token_steps_match_chunk(checkpoint_backend) -> None:
+    """Ragged speculative verification steps (0-5 tokens per request) cross chunk boundaries."""
+    paged, chunk = paged_operations("gdn")
+    steps = [[3, 1, 0], [5, 4, 2], [1, 5, 5], [4, 1, 3]] * 7
+    totals = [sum(lengths) for lengths in zip(*steps, strict=True)]
+    streams = [
+        make_gdn_test_inputs(total, key_heads=1, value_heads=HEADS, seed=70 + i)[:5] for i, total in enumerate(totals)
+    ]
+    opts = {"backend": checkpoint_backend, "batch_invariant": True}
+    pool = torch.zeros(4, HEADS, 128, 128, device="cuda")
+    replay = _replay("gdn", 4)
+    slots = [2, 3, 1]
+    routes = int32_tensor(slots)
+    offsets = [0, 0, 0]
+    outputs: list[list[torch.Tensor]] = [[], [], []]
+    for step in steps:
+        pieces = [[x[:, offsets[i] : offsets[i] + step[i]] for x in stream] for i, stream in enumerate(streams)]
+        out = paged(
+            *(torch.cat(rows, dim=1) for rows in zip(*pieces, strict=True)),
+            pool,
+            routes,
+            cu_seqlens=cumulative_sequence_offsets(step),
+            replay_state=replay,
+            kernel_options=opts,
+        )
+        for i, piece in enumerate(out.split(step, dim=1)):
+            outputs[i].append(piece)
+            offsets[i] += step[i]
+    for slot, inputs, pieces in zip(slots, streams, outputs, strict=True):
+        _assert_stream_matches_chunk(chunk, opts, inputs, pieces, pool, replay, slot)
+
+
+@torch.no_grad()
+def test_warpdrive_kda_replay_without_batch_invariance_matches_chunk(requires_blackwell) -> None:
+    """Unpinned warpdrive replay (shared KDA prep may run) matches one whole-stream chunk call."""
+    pytest.importorskip("cutlass.cute")
+    paged, chunk = paged_operations("kda")
+    opts = {"backend": "warpdrive", "batch_invariant": False}
+    inputs = make_kda_test_inputs(300, heads=HEADS, seed=131, gate_scale=0.1, normalize_qk=True)
+    pool = torch.zeros(3, HEADS, 128, 128, device="cuda")
+    replay = _replay("kda", 3)
+    routes = int32_tensor([2])
+    steps = ((0, 150), (150, 151), (151, 200), (200, 203), (203, 300))
+    outputs = [
+        paged(*(x[:, start:end] for x in inputs), pool, routes, kernel_options=opts, replay_state=replay)
+        for start, end in steps
+    ]
+    _assert_stream_matches_chunk(chunk, opts, inputs, outputs, pool, replay, 2)
 
 
 @pytest.mark.parametrize(
@@ -248,7 +363,7 @@ def test_replay_compile_and_cuda_graph(family, checkpoint_backend, mode) -> None
 @torch.no_grad()
 def test_replay_rejects_routes_aliasing_the_state_pool(family) -> None:
     """Replay writes the pool while it still reads the routes, so routes stored inside the pool
-    are rejected before anything is mutated. Both backends share the replay prepare step that
+    are rejected before anything is mutated. Both backends share the replay pack step that
     checks this."""
     paged, _ = paged_operations(family)
     inputs = _inputs(family, 1, batch=2)

@@ -38,15 +38,6 @@ def resolve_paged_state(
     return slot, active, load_initial
 
 
-@triton.jit
-def block_offsets(BLOCK: tl.constexpr, USE_INT64_OFFSETS: tl.constexpr):
-    """Return this program's element offsets, widened before the block product can overflow."""
-    block = tl.program_id(0)
-    if USE_INT64_OFFSETS:
-        block = block.to(tl.int64)
-    return block * BLOCK + tl.arange(0, BLOCK)
-
-
 @triton.jit(do_not_specialize=["slot_stride"])
 def _move_state_tile(
     state_cache,
@@ -142,4 +133,4 @@ def scatter_paged_states(
     )
 
 
-__all__ = ["block_offsets", "gather_paged_states", "resolve_paged_state", "scatter_paged_states"]
+__all__ = ["gather_paged_states", "resolve_paged_state", "scatter_paged_states"]

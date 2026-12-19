@@ -3,54 +3,40 @@
 """Torch-only contracts for shared delta-rule replay cache operators.
 
 Register before graph capture; import Triton launchers only during CUDA dispatch.
-Operators keep their original ``kda_`` names so existing exported graphs and compile caches still resolve them.
+Operators use the ``kda_`` prefix that predates GDN replay support.
 """
 
 from __future__ import annotations
 
 import importlib
+import math
 
 import torch
 
-from attn_gym.linear._delta_rule.constants import DEFAULT_CHUNK_SIZE as _CHUNK_SIZE
-from attn_gym.linear._delta_rule.validation import replay_pack_capacity
+from attn_gym._cu_seqlens import validate_cu_seqlens
+from attn_gym.linear._delta_rule.paged_state import (
+    validate_has_initial_state,
+    validate_sequence_vector,
+    validate_state_indices,
+)
+from attn_gym.linear._delta_rule.validation import has_dense_token_rows, replay_pack_capacity, validate_replay_state
 from attn_gym.linear._lazy import register_lazy_cuda_impls
+from attn_gym.linear.types import ReplayState
 
 torch.library.define(
-    "attn_gym::kda_chunk_replay_prepare",
-    "(Tensor q, Tensor k, Tensor v, Tensor gate, Tensor beta, Tensor state_cache,"
-    " Tensor(a!) replay_q, Tensor(b!) replay_k, Tensor(c!) replay_v,"
-    " Tensor(d!) replay_gate, Tensor(e!) replay_beta, Tensor replay_count,"
-    " Tensor state_indices, Tensor? has_initial_state)"
-    " -> (Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor)",
-)
-torch.library.define(
-    "attn_gym::kda_chunk_replay_commit",
-    "(Tensor final_state, Tensor state_indices, Tensor? has_initial_state,"
-    " Tensor active_counts, Tensor(a!) state_cache, Tensor(b!) replay_count,"
-    " Tensor(c!)? checkpoint_states=None, Tensor? checkpoint_positions=None,"
-    " Tensor? checkpoint_slots=None) -> ()",
-)
-torch.library.define(
-    "attn_gym::kda_chunk_replay_prefill_prepare",
+    "attn_gym::kda_chunk_replay_pack",
     "(Tensor q, Tensor k, Tensor v, Tensor gate, Tensor beta, Tensor state_cache,"
     " Tensor replay_q, Tensor replay_k, Tensor replay_v, Tensor replay_gate,"
     " Tensor replay_beta, Tensor replay_count, Tensor state_indices,"
-    " Tensor? has_initial_state, Tensor input_cu_seqlens, Tensor? checkpoint_positions=None)"
-    " -> (Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor,"
-    " Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor?)",
+    " Tensor? has_initial_state, Tensor? input_cu_seqlens, Tensor? checkpoint_positions=None)"
+    " -> (Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor)",
 )
 torch.library.define(
-    "attn_gym::kda_chunk_replay_state_gather",
-    "(Tensor state_cache, Tensor state_indices) -> Tensor",
-)
-torch.library.define(
-    "attn_gym::kda_chunk_replay_prefill_commit",
-    "(Tensor prefix_output, Tensor tail_output, Tensor output_route,"
-    " Tensor tail_q, Tensor tail_k, Tensor tail_v, Tensor tail_gate, Tensor tail_beta,"
-    " Tensor tail_counts, Tensor state_indices, Tensor(a!) replay_q, Tensor(b!) replay_k,"
-    " Tensor(c!) replay_v, Tensor(d!) replay_gate, Tensor(e!) replay_beta,"
-    " Tensor(f!) replay_count, Tensor output_template) -> Tensor",
+    "attn_gym::kda_chunk_replay_unpack",
+    "(Tensor pack_output, Tensor pack_cu_seqlens, Tensor output_route, Tensor tail_route,"
+    " Tensor pack_q, Tensor pack_k, Tensor pack_v, Tensor pack_gate, Tensor pack_beta,"
+    " Tensor(a!) replay_q, Tensor(b!) replay_k, Tensor(c!) replay_v, Tensor(d!) replay_gate,"
+    " Tensor(e!) replay_beta, Tensor(f!) replay_count, Tensor state_indices, Tensor(g!) out) -> ()",
 )
 torch.library.define(
     "attn_gym::kda_copy_replay_tails",
@@ -75,17 +61,72 @@ register_lazy_cuda_impls(
 register_lazy_cuda_impls(
     _paged_replay_backend,
     {
-        "kda_chunk_replay_prepare": "prepare_paged_chunk_replay",
-        "kda_chunk_replay_commit": "commit_paged_chunk_replay",
-        "kda_chunk_replay_prefill_prepare": "prepare_paged_chunk_prefill",
-        "kda_chunk_replay_state_gather": "gather_paged_chunk_state",
-        "kda_chunk_replay_prefill_commit": "commit_paged_chunk_prefill",
+        "kda_chunk_replay_pack": "pack_paged_chunk_replay",
+        "kda_chunk_replay_unpack": "unpack_paged_chunk_replay",
     },
 )
 
 
-@torch.library.register_fake("attn_gym::kda_chunk_replay_prepare")
-def _chunk_replay_prepare_fake(
+def check_replay_pack(
+    sources: tuple[torch.Tensor, ...],
+    state_cache: torch.Tensor,
+    replay: ReplayState,
+    state_indices: torch.Tensor,
+    has_initial_state: torch.Tensor | None,
+    input_cu_seqlens: torch.Tensor | None,
+    checkpoint_positions: torch.Tensor | None,
+) -> tuple[int, int, int]:
+    """Check the planner's inputs and return the request, input token and packed token capacities."""
+    q, _, v, gate, _ = sources
+    batch, tokens = q.shape[:2]
+    if input_cu_seqlens is None:
+        num_sequences = batch
+    else:
+        validate_cu_seqlens(batch, q.device, cu_seqlens=input_cu_seqlens)
+        num_sequences = input_cu_seqlens.shape[0] - 1
+    validate_state_indices(state_indices, num_sequences, q.device)
+    validate_has_initial_state(has_initial_state, num_sequences, q.device)
+    if checkpoint_positions is not None:
+        validate_sequence_vector("checkpoint_positions", checkpoint_positions, num_sequences, q.device)
+    validate_replay_state(replay, q, v, state_cache.shape[0], scalar_gate=gate.ndim == 3)
+    for name, source, cache in zip(ReplayState._fields[:-1], sources, replay[:-1], strict=True):
+        if source.shape[:2] != (batch, tokens) or source.shape[2:] != cache.shape[2:]:
+            raise ValueError(f"{name} token rows must match q's tokens and the replay_state {name} rows")
+    return num_sequences, batch * tokens, replay_pack_capacity(batch * tokens, num_sequences)
+
+
+def check_replay_unpack(
+    pack_output: torch.Tensor,
+    pack_cu_seqlens: torch.Tensor,
+    output_route: torch.Tensor,
+    tail_route: torch.Tensor,
+    packs: tuple[torch.Tensor, ...],
+    replay_caches: tuple[torch.Tensor, ...],
+    state_indices: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
+    """Check the raw unpack's routes and the rows it reads and writes, without reading storage."""
+    if not pack_output.is_contiguous():
+        raise ValueError("pack_output must be contiguous")
+    tokens, feature_size = out.shape
+    if tokens != output_route.shape[0] or feature_size != math.prod(pack_output.shape[2:]) or out.stride(1) != 1:
+        raise ValueError("out must hold one contiguous output row per input token")
+    if tokens > 1 and out.stride(0) < feature_size:
+        raise ValueError("out token rows must not overlap")
+    if tail_route.shape != output_route.shape:
+        raise ValueError("tail_route must have one entry per input token")
+    validate_state_indices(state_indices, pack_cu_seqlens.shape[0] - 1, out.device)
+    for name, cache, pack in zip(ReplayState._fields[:-1], replay_caches, packs, strict=True):
+        if cache.shape[2:] != pack.shape[2:]:
+            raise ValueError(f"packed {name} rows must match the replay_state {name} rows")
+        if not has_dense_token_rows(cache):
+            raise ValueError(f"replay_state {name} tensor must have dense per-token rows")
+        if not pack.is_contiguous():
+            raise ValueError(f"packed {name} must be contiguous")
+
+
+@torch.library.register_fake("attn_gym::kda_chunk_replay_pack")
+def _chunk_replay_pack_fake(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -100,44 +141,39 @@ def _chunk_replay_prepare_fake(
     replay_count: torch.Tensor,
     state_indices: torch.Tensor,
     has_initial_state: torch.Tensor | None,
+    input_cu_seqlens: torch.Tensor | None,
+    checkpoint_positions: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, ...]:
-    del k, v, gate, beta, replay_count, has_initial_state
-    num_active = q.shape[0]
+    replay = ReplayState(replay_q, replay_k, replay_v, replay_gate, replay_beta, replay_count)
+    num_sequences, output_capacity, pack_capacity = check_replay_pack(
+        (q, k, v, gate, beta),
+        state_cache,
+        replay,
+        state_indices,
+        has_initial_state,
+        input_cu_seqlens,
+        checkpoint_positions,
+    )
     return (
-        replay_q.new_empty((num_active, *replay_q.shape[1:])),
-        replay_k.new_empty((num_active, *replay_k.shape[1:])),
-        replay_v.new_empty((num_active, *replay_v.shape[1:])),
-        replay_gate.new_empty((num_active, *replay_gate.shape[1:])),
-        replay_beta.new_empty((num_active, *replay_beta.shape[1:])),
-        state_cache.new_empty((num_active, *state_cache.shape[1:]), dtype=torch.float32),
-        state_indices.new_empty((num_active,)),
+        *(cache.new_empty((1, pack_capacity, *cache.shape[2:])) for cache in replay[:-1]),
+        replay_count.new_empty((num_sequences + 1,)),
+        q.new_empty((output_capacity,), dtype=torch.int64),
+        q.new_empty((output_capacity,), dtype=torch.int64),
+        replay_count.new_empty((0,)) if checkpoint_positions is None else torch.empty_like(checkpoint_positions),
     )
 
 
-@torch.library.register_fake("attn_gym::kda_chunk_replay_commit")
-def _chunk_replay_commit_fake(
-    final_state: torch.Tensor,
-    state_indices: torch.Tensor,
-    has_initial_state: torch.Tensor | None,
-    active_counts: torch.Tensor,
-    state_cache: torch.Tensor,
-    replay_count: torch.Tensor,
-    checkpoint_states: torch.Tensor | None = None,
-    checkpoint_positions: torch.Tensor | None = None,
-    checkpoint_slots: torch.Tensor | None = None,
-) -> None:
-    del final_state, state_indices, has_initial_state, active_counts, state_cache, replay_count
-    del checkpoint_states, checkpoint_positions, checkpoint_slots
-
-
-@torch.library.register_fake("attn_gym::kda_chunk_replay_prefill_prepare")
-def _chunk_replay_prefill_prepare_fake(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    gate: torch.Tensor,
-    beta: torch.Tensor,
-    state_cache: torch.Tensor,
+@torch.library.register_fake("attn_gym::kda_chunk_replay_unpack")
+def _chunk_replay_unpack_fake(
+    pack_output: torch.Tensor,
+    pack_cu_seqlens: torch.Tensor,
+    output_route: torch.Tensor,
+    tail_route: torch.Tensor,
+    pack_q: torch.Tensor,
+    pack_k: torch.Tensor,
+    pack_v: torch.Tensor,
+    pack_gate: torch.Tensor,
+    pack_beta: torch.Tensor,
     replay_q: torch.Tensor,
     replay_k: torch.Tensor,
     replay_v: torch.Tensor,
@@ -145,27 +181,17 @@ def _chunk_replay_prefill_prepare_fake(
     replay_beta: torch.Tensor,
     replay_count: torch.Tensor,
     state_indices: torch.Tensor,
-    has_initial_state: torch.Tensor | None,
-    input_cu_seqlens: torch.Tensor,
-    checkpoint_positions: torch.Tensor | None = None,
-) -> tuple[torch.Tensor | None, ...]:
-    del k, v, gate, beta, state_cache, has_initial_state, input_cu_seqlens
-    num_sequences = state_indices.shape[0]
-    max_pack_tokens = replay_pack_capacity(q.shape[0] * q.shape[1], num_sequences)
-    prefix_capacity = (max_pack_tokens + _CHUNK_SIZE - 1) // _CHUNK_SIZE * _CHUNK_SIZE
-    return (
-        *(
-            cache.new_empty((1, prefix_capacity, *cache.shape[2:]))
-            for cache in (replay_q, replay_k, replay_v, replay_gate, replay_beta)
-        ),
-        replay_count.new_empty((num_sequences + 1,)),
-        q.new_empty((q.shape[0] * q.shape[1],), dtype=torch.int64),
-        *(
-            cache.new_empty((num_sequences, _CHUNK_SIZE, *cache.shape[2:]))
-            for cache in (replay_q, replay_k, replay_v, replay_gate, replay_beta)
-        ),
-        replay_count.new_empty((num_sequences,)),
-        None if checkpoint_positions is None else torch.empty_like(checkpoint_positions),
+    out: torch.Tensor,
+) -> None:
+    check_replay_unpack(
+        pack_output,
+        pack_cu_seqlens,
+        output_route,
+        tail_route,
+        (pack_q, pack_k, pack_v, pack_gate, pack_beta),
+        (replay_q, replay_k, replay_v, replay_gate, replay_beta),
+        state_indices,
+        out,
     )
 
 
@@ -191,67 +217,8 @@ def _copy_replay_tails_fake(
     return None
 
 
-@torch.library.register_fake("attn_gym::kda_chunk_replay_state_gather")
-def _chunk_replay_state_gather_fake(
-    state_cache: torch.Tensor,
-    state_indices: torch.Tensor,
-) -> torch.Tensor:
-    return state_cache.new_empty((state_indices.shape[0], *state_cache.shape[1:]), dtype=torch.float32)
-
-
-@torch.library.register_fake("attn_gym::kda_chunk_replay_prefill_commit")
-def _chunk_replay_prefill_commit_fake(
-    prefix_output: torch.Tensor,
-    tail_output: torch.Tensor,
-    output_route: torch.Tensor,
-    tail_q: torch.Tensor,
-    tail_k: torch.Tensor,
-    tail_v: torch.Tensor,
-    tail_gate: torch.Tensor,
-    tail_beta: torch.Tensor,
-    tail_counts: torch.Tensor,
-    state_indices: torch.Tensor,
-    replay_q: torch.Tensor,
-    replay_k: torch.Tensor,
-    replay_v: torch.Tensor,
-    replay_gate: torch.Tensor,
-    replay_beta: torch.Tensor,
-    replay_count: torch.Tensor,
-    output_template: torch.Tensor,
-) -> torch.Tensor:
-    del (
-        prefix_output,
-        tail_output,
-        output_route,
-        tail_q,
-        tail_k,
-        tail_v,
-        tail_gate,
-        tail_beta,
-        tail_counts,
-        state_indices,
-        replay_q,
-        replay_k,
-        replay_v,
-        replay_gate,
-        replay_beta,
-        replay_count,
-    )
-    return output_template.new_empty(output_template.shape)
-
-
-chunk_replay_prepare_op = torch.ops.attn_gym.kda_chunk_replay_prepare.default
-chunk_replay_commit_op = torch.ops.attn_gym.kda_chunk_replay_commit.default
-chunk_replay_prefill_prepare_op = torch.ops.attn_gym.kda_chunk_replay_prefill_prepare.default
+chunk_replay_pack_op = torch.ops.attn_gym.kda_chunk_replay_pack.default
+chunk_replay_unpack_op = torch.ops.attn_gym.kda_chunk_replay_unpack.default
 copy_replay_tails_op = torch.ops.attn_gym.kda_copy_replay_tails.default
-chunk_replay_state_gather_op = torch.ops.attn_gym.kda_chunk_replay_state_gather.default
-chunk_replay_prefill_commit_op = torch.ops.attn_gym.kda_chunk_replay_prefill_commit.default
 
-__all__ = [
-    "chunk_replay_commit_op",
-    "chunk_replay_prefill_commit_op",
-    "chunk_replay_prefill_prepare_op",
-    "chunk_replay_prepare_op",
-    "chunk_replay_state_gather_op",
-    "copy_replay_tails_op",
-]
+__all__ = ["chunk_replay_pack_op", "chunk_replay_unpack_op", "copy_replay_tails_op"]
