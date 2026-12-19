@@ -1,5 +1,7 @@
 """CPU coverage for the public gather-attention metadata contract."""
 
+from contextlib import nullcontext
+
 import pytest
 import torch
 
@@ -230,3 +232,133 @@ def test_public_reference_fullgraph_grouped_separate_values(inputs, paired):
     actual_gradients = torch.autograd.grad(actual.square().sum(), differentiable)
     for actual_gradient, expected_gradient in zip(actual_gradients, expected_gradients):
         torch.testing.assert_close(actual_gradient, expected_gradient)
+
+
+def _operator_operands() -> dict[str, object]:
+    """Valid forward-operator arguments: two query heads sharing one KV head."""
+    tensor = torch.randn(1, 1, 4, 16, device="cuda", dtype=torch.bfloat16)
+    return {
+        "query": torch.randn(1, 2, 4, 16, device="cuda", dtype=torch.bfloat16),
+        "sparse_kv": tensor,
+        "local_kv": tensor,
+        "kv_indices": torch.zeros(1, 4, 1, device="cuda", dtype=torch.int32),
+        "attention_sink": None,
+        "cu_seqlens": None,
+        "cu_seqlens_k": None,
+        "sliding_window_size": 2,
+        "share_kv": True,
+        "scale": 0.25,
+        "needs_backward": False,
+        "backend": "triton",
+        "autotune": False,
+    }
+
+
+OPERATOR_REJECTIONS = {
+    "unpaired-values": ({"local_v": torch.ones(1, 1, 4, 16)}, "local_v and sparse_v must be supplied together"),
+    "float-indices": ({"kv_indices": torch.zeros(1, 4, 1)}, "kv_indices must be an integer tensor"),
+    "sink-shape": ({"attention_sink": torch.zeros(3)}, r"attention_sink must have shape \[2\]"),
+    "window-without-local": ({"local_kv": None}, "local_kv=None requires sliding_window_size=0"),
+    "scale": ({"scale": -1.0}, "scale must be greater than 0"),
+    "share-kv-flag": ({"share_kv": False}, "share_kv must be True exactly when sparse_kv has one KV head"),
+    "unpaired-rope": ({"sparse_rope": torch.ones(1, 1, 4, 8)}, "must all be bare or all be paired"),
+    "backend": ({"backend": "auto"}, "require a concrete backend"),
+    "value-width": (
+        {"sparse_v": torch.ones(1, 1, 4, 8), "local_v": torch.ones(1, 1, 4, 8)},
+        "equal key/value widths",
+    ),
+    "batch-invariant-cute": ({"backend": "cute", "batch_invariant": True}, "requires backend='triton'"),
+    "cute-separate-values": (
+        {"backend": "cute", "sparse_v": torch.ones(1, 1, 4, 16), "local_v": torch.ones(1, 1, 4, 16)},
+        "CuTe gather_attn backend requires keys that are",
+    ),
+}
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("fake", [False, True], ids=["cuda", "fake"])
+@pytest.mark.parametrize("case", OPERATOR_REJECTIONS)
+def test_operator_checks_its_operands(case, fake):
+    """Raw callers of the forward operator, eager or traced, get the public operation's errors."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    from attn_gym.sparse.gather_attn.impl.ops import _gather_attn_fwd_op
+
+    changes, match = OPERATOR_REJECTIONS[case]
+    arguments = _operator_operands()
+    for name, value in changes.items():
+        if isinstance(value, torch.Tensor):
+            value = value.cuda() if name == "kv_indices" else value.to("cuda", torch.bfloat16)
+        arguments[name] = value
+    mode = FakeTensorMode() if fake else nullcontext()
+    if fake:
+        arguments = {
+            name: mode.from_tensor(value) if isinstance(value, torch.Tensor) else value
+            for name, value in arguments.items()
+        }
+    with mode, pytest.raises((TypeError, ValueError), match=match):
+        _gather_attn_fwd_op(**arguments)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize(
+    "case,match",
+    [
+        ("value-width", "equal key/value widths"),
+        ("batch-invariant-cute", "requires backend='triton'"),
+    ],
+)
+def test_public_rejects_inputs_no_fused_backend_runs(inputs, case, match):
+    call = {name: tensor.cuda() for name, tensor in inputs.items()}
+    options = {}
+    if case == "value-width":
+        call["local_v"] = torch.ones(1, 1, 4, 2, device="cuda")
+        call["sparse_v"] = torch.ones(1, 1, 2, 2, device="cuda")
+    else:
+        options = {"backend": "cute", "batch_invariant": True}
+    with pytest.raises(ValueError, match=match):
+        gather_attn(**call, kernel_options=options)
+
+
+def test_scale_must_be_positive(inputs):
+    with pytest.raises(ValueError, match="scale must be greater than 0"):
+        gather_attn(**inputs, scale=0.0, impl=Impl.REFERENCE)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_operator_fake_accepts_grouped_meta_operands():
+    """Meta tensors trace the grouped schedule without a GPU to check."""
+    from attn_gym.sparse.gather_attn.impl.ops import _gather_attn_fwd_op
+
+    def meta(*shape, dtype=torch.bfloat16):
+        return torch.empty(shape, device="meta", dtype=dtype)
+
+    pools = {name: meta(1, 2, 4, 16) for name in ("sparse_kv", "local_kv", "sparse_v", "local_v")}
+    arguments = _operator_operands() | pools
+    arguments |= {"query": meta(1, 4, 4, 16), "kv_indices": meta(1, 4, 1, dtype=torch.int32), "share_kv": False}
+    output, lse, _ = _gather_attn_fwd_op(**arguments)
+    assert output.shape == (1, 4, 4, 16) and lse.shape == (1, 4, 4)
+
+
+def test_kv_indices_must_be_a_tensor(inputs):
+    with pytest.raises(TypeError, match="kv_indices must be a torch.Tensor"):
+        gather_attn(**inputs | {"kv_indices": None}, impl=Impl.REFERENCE)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("fake", [False, True], ids=["cuda", "fake"])
+def test_operator_rejects_local_rope_without_local_kv(fake):
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    from attn_gym.sparse.gather_attn.impl.ops import _gather_attn_fwd_op
+
+    arguments = _operator_operands() | {"local_kv": None, "sliding_window_size": 0}
+    arguments["local_rope"] = torch.ones(1, 1, 4, 8, device="cuda", dtype=torch.bfloat16)
+    mode = FakeTensorMode() if fake else nullcontext()
+    if fake:
+        arguments = {
+            name: mode.from_tensor(value) if isinstance(value, torch.Tensor) else value
+            for name, value in arguments.items()
+        }
+    with mode, pytest.raises(ValueError, match="must all be bare or all be paired"):
+        _gather_attn_fwd_op(**arguments)

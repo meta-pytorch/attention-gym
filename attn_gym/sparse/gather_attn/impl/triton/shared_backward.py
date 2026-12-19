@@ -119,6 +119,7 @@ def _gather_attn_bwd_dq_shared(
     WINDOW: tl.constexpr,
     SCALE: tl.constexpr,
     HAS_CU_SEQLENS: tl.constexpr,
+    HAS_SINK: tl.constexpr,
     USE_INT64_OFFSETS: tl.constexpr,
     BLOCK_H: tl.constexpr,
     BLOCK_K: tl.constexpr,
@@ -148,7 +149,8 @@ def _gather_attn_bwd_dq_shared(
     SPARSE_KV_STRIDES = offset_strides(SPARSE_KV_STRIDES, USE_INT64_OFFSETS)
     KV_INDICES_STRIDES = offset_strides(KV_INDICES_STRIDES, USE_INT64_OFFSETS)
     LSE_STRIDES = offset_strides(LSE_STRIDES, USE_INT64_OFFSETS)
-    GRAD_SINK_PARTIALS_STRIDES = offset_strides(GRAD_SINK_PARTIALS_STRIDES, USE_INT64_OFFSETS)
+    if HAS_SINK:
+        GRAD_SINK_PARTIALS_STRIDES = offset_strides(GRAD_SINK_PARTIALS_STRIDES, USE_INT64_OFFSETS)
     if not V_IS_K:
         SPARSE_V_STRIDES = offset_strides(SPARSE_V_STRIDES, USE_INT64_OFFSETS)
     if WINDOW:
@@ -387,14 +389,15 @@ def _gather_attn_bwd_dq_shared(
     if ROPE_DIM:
         tl.store(grad_query_rope_ptr + rope_offsets, grad_query_rope, mask=head_mask[:, None])
 
-    sink = tl.load(attention_sink_ptr + offsets_h, mask=head_mask, other=0.0)
-    sink_probability = tl.where(lse == -float("inf"), 0.0, tl.exp(sink - lse))
-    sink_gradient = -sink_probability * delta
-    tl.store(
-        grad_sink_partials_ptr + ptr_offset((batch, offsets_h, sequence), GRAD_SINK_PARTIALS_STRIDES),
-        sink_gradient,
-        mask=head_mask,
-    )
+    if HAS_SINK:
+        sink = tl.load(attention_sink_ptr + offsets_h, mask=head_mask, other=0.0)
+        sink_probability = tl.where(lse == -float("inf"), 0.0, tl.exp(sink - lse))
+        sink_gradient = -sink_probability * delta
+        tl.store(
+            grad_sink_partials_ptr + ptr_offset((batch, offsets_h, sequence), GRAD_SINK_PARTIALS_STRIDES),
+            sink_gradient,
+            mask=head_mask,
+        )
 
 
 @triton.jit(

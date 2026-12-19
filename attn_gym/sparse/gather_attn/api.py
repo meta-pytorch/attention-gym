@@ -6,7 +6,7 @@ from typing import Literal, NamedTuple, overload
 import torch
 from torch import Tensor
 
-from attn_gym._cu_seqlens import validate_cu_seqlens_pair
+from attn_gym._backends.dispatch import runs_eagerly
 from attn_gym.types import (
     TUNING_OPTION_SPEC,
     AuxRequest,
@@ -17,8 +17,10 @@ from attn_gym.types import (
     validate_kernel_options,
 )
 
+from .impl import cute
 from .impl import gather_attn as fused_gather_attn
-from .impl.routing import require_grouped_schedule, uses_grouped_schedule
+from .impl.ops import check_fused_inputs, check_inputs
+from .impl.routing import uses_grouped_schedule
 
 
 class RopePair(NamedTuple):
@@ -84,126 +86,25 @@ class GatherAttnAux:
     lse: Tensor | None = None
 
 
-def _validate_inputs(
-    query: Tensor,
-    local_kv: Tensor | None,
-    sparse_kv: Tensor,
+def _check_types(
     kv_indices: Tensor,
     attention_sink: Tensor | None,
     sliding_window_size: int,
-    cu_seqlens: Tensor | None,
-    cu_seqlens_k: Tensor | None,
-    local_v: Tensor | None = None,
-    sparse_v: Tensor | None = None,
+    local_v: Tensor | None,
+    sparse_v: Tensor | None,
 ) -> None:
-    """Validate tensor metadata without reading values or skipping compiled callers."""
+    """Report malformed arguments by name before ``check_inputs`` reads their metadata."""
     if type(sliding_window_size) is not int:
         raise TypeError(f"sliding_window_size must be a Python int, got {type(sliding_window_size).__name__}.")
-
-    tensors = {
-        "query": query,
-        "sparse_kv": sparse_kv,
-        "kv_indices": kv_indices,
-    }
-
-    if local_kv is not None:
-        tensors["local_kv"] = local_kv
-    if attention_sink is not None:
-        tensors["attention_sink"] = attention_sink
-    if sparse_v is None and local_v is not None:
-        raise ValueError("local_v and sparse_v must be supplied together")
-    if sparse_v is not None and (local_v is None) != (local_kv is None):
-        if local_kv is None:
-            raise ValueError("local_kv=None requires local_v=None.")
-        raise ValueError("local_v and sparse_v must be supplied together")
-    if sparse_v is not None:
-        tensors["sparse_v"] = sparse_v
-    if local_v is not None:
-        tensors["local_v"] = local_v
-
-    for name, tensor in tensors.items():
-        if not isinstance(tensor, torch.Tensor):
+    if not isinstance(kv_indices, Tensor):
+        raise TypeError(f"kv_indices must be a torch.Tensor, got {type(kv_indices).__name__}.")
+    for name, tensor in (
+        ("attention_sink", attention_sink),
+        ("local_v", local_v),
+        ("sparse_v", sparse_v),
+    ):
+        if tensor is not None and not isinstance(tensor, Tensor):
             raise TypeError(f"{name} must be a torch.Tensor, got {type(tensor).__name__}.")
-
-    kv_tensors = {"local_kv": local_kv, "sparse_kv": sparse_kv}
-    kv_tensors.update(local_v=local_v, sparse_v=sparse_v)
-    for name, tensor in kv_tensors.items():
-        if tensor is None:
-            continue
-        if tensor.dtype != query.dtype:
-            raise ValueError(f"{name} must have the same dtype as query, but got {tensor.dtype} and {query.dtype}.")
-        if tensor.device != query.device:
-            raise ValueError(f"{name} must be on the same device as query, but got {tensor.device} and {query.device}.")
-
-    if query.ndim != 4:
-        raise ValueError("query must have shape [batch, heads, sequence_length, head_dim].")
-    batch, heads, sequence_length, head_dim = query.shape
-    if min(batch, heads, sequence_length, head_dim) <= 0:
-        raise ValueError("query dimensions must all be positive.")
-    if not query.is_floating_point():
-        raise TypeError("Gather attention inputs must have a floating-point dtype.")
-
-    if sliding_window_size < 0:
-        raise ValueError("sliding_window_size must be non-negative.")
-    if local_kv is None and sliding_window_size != 0:
-        raise ValueError("local_kv=None requires sliding_window_size=0.")
-
-    if sparse_kv.ndim != 4 or sparse_kv.shape[0] != batch or sparse_kv.shape[3] != head_dim:
-        raise ValueError(
-            "sparse_kv must have shape [batch, kv_heads, sparse_sequence_length, head_dim], "
-            f"got {list(sparse_kv.shape)}."
-        )
-    kv_heads = sparse_kv.shape[1]
-    if kv_heads <= 0 or heads % kv_heads != 0:
-        raise ValueError(f"sparse_kv must have a KV head count that divides the {heads} query heads, got {kv_heads}.")
-    if local_kv is not None and (
-        local_kv.ndim != 4
-        or local_kv.shape[0] != batch
-        or local_kv.shape[1] != kv_heads
-        or local_kv.shape[2] != sequence_length
-        or local_kv.shape[3] != head_dim
-    ):
-        raise ValueError(
-            f"local_kv must have shape [batch, {kv_heads}, sequence_length, head_dim], got {list(local_kv.shape)}."
-        )
-    for name, values, keys, keys_name in (
-        ("local_v", local_v, local_kv, "local_kv"),
-        ("sparse_v", sparse_v, sparse_kv, "sparse_kv"),
-    ):
-        if values is not None and (values.ndim != 4 or values.shape[:-1] != keys.shape[:-1]):
-            raise ValueError(
-                f"{name} must match the batch, heads, and token dimensions of {keys_name}, "
-                f"got {list(values.shape)} and {list(keys.shape)}."
-            )
-
-    if sparse_v is not None and sparse_v.shape[-1] == 0:
-        raise ValueError("sparse_v must have a positive value width.")
-    if local_v is not None and local_v.shape[-1] != sparse_v.shape[-1]:
-        raise ValueError("local_v and sparse_v must have the same value width.")
-
-    if kv_indices.ndim != 3 or kv_indices.shape[0] != batch or kv_indices.shape[1] != sequence_length:
-        raise ValueError(
-            f"kv_indices must have shape [batch, sequence_length, num_topk], got {list(kv_indices.shape)}."
-        )
-    if kv_indices.dtype not in (torch.int32, torch.int64):
-        raise TypeError(f"kv_indices must be an integer tensor (int32 or int64), got {kv_indices.dtype}.")
-    if kv_indices.device != query.device:
-        raise ValueError(f"kv_indices must be on {query.device}, got {kv_indices.device}.")
-
-    if attention_sink is not None:
-        if attention_sink.dtype not in (query.dtype, torch.float32):
-            raise ValueError(
-                "attention_sink must have the same dtype as query or use torch.float32, "
-                f"but got {attention_sink.dtype} and {query.dtype}."
-            )
-        if attention_sink.device != query.device:
-            raise ValueError(
-                f"attention_sink must be on the same device as query, but got {attention_sink.device} and {query.device}."
-            )
-        if attention_sink.shape != (heads,):
-            raise ValueError(f"attention_sink must have shape [{heads}], got {list(attention_sink.shape)}.")
-
-    validate_cu_seqlens_pair(cu_seqlens, cu_seqlens_k, batch=batch, device=query.device)
 
 
 def _select_backend(
@@ -220,9 +121,7 @@ def _select_backend(
     if torch.are_deterministic_algorithms_enabled() or num_keys == 0:
         return "triton"
 
-    from .impl import cute as cute_backend
-
-    return "cute" if cute_backend.is_supported(query, attention_sink, share_kv, query_rope) else "triton"
+    return "cute" if cute.is_supported(query, attention_sink, share_kv, query_rope) else "triton"
 
 
 @overload
@@ -436,41 +335,30 @@ def gather_attn(
     sparse_latent, sparse_rope = _split_input(sparse_kv, "sparse_kv")
     if (sparse_rope is not None) != paired:
         raise ValueError("sparse_kv must use the same bare/paired form as query.")
-    _validate_inputs(
+    _check_types(kv_indices, attention_sink, sliding_window_size, local_v, sparse_v)
+    check_inputs(
         query_latent,
-        local_latent,
         sparse_latent,
+        local_latent,
         kv_indices,
         attention_sink,
-        sliding_window_size,
         cu_seqlens,
         cu_seqlens_k,
-        local_v,
+        sliding_window_size,
+        scale,
+        query_rope,
+        sparse_rope,
+        local_rope,
         sparse_v,
+        local_v,
     )
+    if paired and scale is None:
+        raise ValueError("Paired attention inputs require an explicit model scale.")
     kv_heads = sparse_latent.shape[1]
     share_kv = kv_heads == 1
-    if paired:
-        for name, latent, rope in (
-            ("query", query_latent, query_rope),
-            ("sparse_kv", sparse_latent, sparse_rope),
-            ("local_kv", local_latent, local_rope),
-        ):
-            if latent is None:
-                continue
-            if rope.ndim != 4 or rope.shape[:-1] != latent.shape[:-1]:
-                raise ValueError(f"{name} rope must match its latent leading dimensions.")
-            if rope.shape[-1] != query_rope.shape[-1]:
-                raise ValueError(f"{name} rope width must match query rope width.")
-            if rope.dtype != query_latent.dtype or rope.device != query_latent.device:
-                raise ValueError(f"{name} rope must match query dtype and device.")
-        if scale is None:
-            raise ValueError("Paired attention inputs require an explicit model scale.")
     if sparse_v is sparse_latent and local_v is local_latent:
         # Values that are the keys themselves keep the shared-value kernels.
         local_v = sparse_v = None
-    if scale is not None and not scale > 0:
-        raise ValueError("scale must be greater than 0.")
     scale = query_latent.shape[-1] ** -0.5 if scale is None else scale
 
     if selected_impl is Impl.REFERENCE:
@@ -501,45 +389,35 @@ def gather_attn(
             sparse_v=sparse_v,
         )
     else:
-        if sparse_v is not None and (paired or sparse_v.shape[-1] != query_latent.shape[-1]):
-            raise ValueError(
-                "Fused gather_attn requires bare inputs and equal key/value widths for separate "
-                "values; use impl='reference'."
-            )
         if query_latent.device.type != "cuda":
             raise ValueError("fused gather_attn requires CUDA tensors; use impl='reference'")
-        if paired and query_rope.shape[-1] > 0 and not share_kv:
-            raise ValueError("Fused paired attention requires a single shared KV head.")
         backend = options["backend"]
-        if options["batch_invariant"]:
-            if backend == "cute":
-                raise ValueError("batch_invariant gather_attn requires backend='triton'")
-            backend = "triton"
-        grouped = uses_grouped_schedule(query_latent.shape[1], kv_heads, sparse_v is not None)
-        if grouped and backend == "cute":
-            raise ValueError(
-                "the CuTe gather_attn backend requires keys that are also the values and "
-                "one KV head; use kernel_options={'backend': 'triton'} or impl='reference'"
-            )
-        if grouped:
-            kv_tensors = (sparse_latent, local_latent, sparse_v, local_v)
-            require_grouped_schedule(
-                query_latent,
-                [tensor for tensor in kv_tensors if tensor is not None],
-                sliding_window_size=sliding_window_size,
-            )
         if backend is None:
-            backend = (
-                "triton"
-                if grouped
-                else _select_backend(
+            if options["batch_invariant"] or uses_grouped_schedule(
+                query_latent.shape[1], kv_heads, sparse_v is not None
+            ):
+                backend = "triton"
+            else:
+                backend = _select_backend(
                     query_latent,
                     attention_sink,
                     share_kv,
                     num_keys=sliding_window_size + kv_indices.shape[-1],
                     query_rope=query_rope,
                 )
-            )
+        tensors = (query_latent, local_latent, sparse_latent, kv_indices, attention_sink, cu_seqlens, cu_seqlens_k)
+        tensors += (query_rope, local_rope, sparse_rope, local_v, sparse_v)
+        check_fused_inputs(
+            query_latent,
+            sparse_latent,
+            local_latent,
+            sliding_window_size,
+            backend,
+            options["batch_invariant"],
+            query_rope,
+            sparse_v,
+            local_v,
+        )
         output, lse = fused_gather_attn(
             query_latent,
             local_latent,
@@ -558,6 +436,8 @@ def gather_attn(
             bwd_recompute_p=options["bwd_recompute_p"],
             autotune=options["autotune"],
             batch_invariant=options["batch_invariant"],
+            # The public checks above cover the operator's, so eager calls skip the dispatcher.
+            direct=runs_eagerly(*tensors),
             local_v=local_v,
             sparse_v=sparse_v,
         )
@@ -565,4 +445,6 @@ def gather_attn(
     if return_aux is None:
         return output
 
-    return output, GatherAttnAux(lse=lse if return_aux.lse else None)
+    # CuTe's operator returns a view of FA4's token-major LSE, which its backward reads; copy only
+    # what the caller asked for.
+    return output, GatherAttnAux(lse=lse.contiguous() if return_aux.lse else None)

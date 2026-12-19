@@ -482,7 +482,7 @@ def test_triton_gather_large_batch(batch_invariant):
     kv = torch.ones_like(query, requires_grad=True)
     indices = torch.zeros(batch, 1, 1, device="cuda", dtype=torch.int32)
     sink = query.new_zeros(1, requires_grad=True)
-    actual = gather_attn(
+    actual, aux = gather_attn(
         query,
         None,
         kv,
@@ -494,8 +494,12 @@ def test_triton_gather_large_batch(batch_invariant):
             "autotune": False,
             "batch_invariant": batch_invariant,
         },
+        return_aux=AuxRequest(lse=True),
     )
     assert torch.equal(actual, 0.5 * kv)
+    # Batch slabs concatenate into the same contiguous LSE as one launch: one zero logit and a zero sink.
+    assert aux.lse.shape == (batch, 1, 1) and aux.lse.is_contiguous()
+    torch.testing.assert_close(aux.lse, torch.full_like(aux.lse, math.log(2)))
     if batch_invariant:
         with pytest.raises(RuntimeError, match="gather_attn backward.*batch_invariant"):
             actual.sum().backward()
@@ -624,3 +628,72 @@ def test_triton_deterministic_sink_gradient():
     for repeated in grads[1:]:
         for actual, first in zip(repeated, grads[0], strict=True):
             torch.testing.assert_close(actual, first, atol=0, rtol=0)
+
+
+def test_triton_reduce_overhead_without_sink_matches_eager():
+    """Sink-less calls under CUDA-graph trees replay eager's outputs."""
+    _skip_no_cuda()
+    inputs = _make_inputs(dtype=torch.bfloat16)
+    inputs["attention_sink"] = None
+    options = {"backend": "triton"}
+    with torch.inference_mode():
+        expected = gather_attn(**inputs, kernel_options=options)
+    compiled = torch.compile(gather_attn, fullgraph=True, mode="reduce-overhead")
+    for _ in range(3):
+        torch.compiler.cudagraph_mark_step_begin()
+        with torch.inference_mode():
+            actual = compiled(**inputs, kernel_options=options).clone()
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+def test_triton_eager_without_sink_replays_under_manual_cuda_graph_capture():
+    """Eager sink-less calls skip the dispatcher and allocate nothing for the sink, so a manually
+    captured graph replays them exactly, on fresh inputs too."""
+    _skip_no_cuda()
+    inputs = _make_inputs(dtype=torch.bfloat16)
+    inputs["attention_sink"] = None
+    options = {"backend": "triton", "autotune": False}
+    with torch.inference_mode():
+        expected = gather_attn(**inputs, kernel_options=options)
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            gather_attn(**inputs, kernel_options=options)
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = gather_attn(**inputs, kernel_options=options)
+        graph.replay()
+        torch.testing.assert_close(captured, expected, atol=0, rtol=0)
+        inputs["query"].copy_(inputs["query"].flip(2))
+        expected = gather_attn(**inputs, kernel_options=options)
+        graph.replay()
+        torch.testing.assert_close(captured, expected, atol=0, rtol=0)
+
+
+def test_triton_default_device_calls_dispatch_like_direct_calls():
+    """``torch.set_default_device`` installs a torch-function mode, so calls under it dispatch the
+    operator instead of running it directly; sink-less outputs, LSE and gradients still match."""
+    _skip_no_cuda()
+    from attn_gym._backends.dispatch import runs_eagerly
+
+    def run():
+        inputs = _make_inputs(dtype=torch.bfloat16)
+        inputs["attention_sink"] = None
+        query = inputs["query"].requires_grad_()
+        output, aux = gather_attn(**inputs, kernel_options={"backend": "triton"}, return_aux=AuxRequest(lse=True))
+        (grad_query,) = torch.autograd.grad(output, query, torch.ones_like(output))
+        return output, aux.lse, grad_query
+
+    expected = run()
+    assert runs_eagerly()
+    torch.set_default_device("cuda")
+    try:
+        assert not runs_eagerly()
+        actual = run()
+    finally:
+        # Restoring "cpu" would leave a device mode installed; None removes it.
+        torch.set_default_device(None)
+    assert runs_eagerly()
+    for got, want in zip(actual, expected, strict=True):
+        torch.testing.assert_close(got, want, atol=0, rtol=0)
