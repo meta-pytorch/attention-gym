@@ -559,6 +559,8 @@ def apply_overrides(chan, scope: Scope, cluster) -> Scope:
             changes[key] = _per_rank_counts(chan, key, value, cluster)
         elif type(value) is not int or value < 0:
             raise ProtocolError(f"channel {chan.name}: override {key} must be an int >= 0")
+        elif key in ("full_mask", "empty_mask") and value >> cluster.size:
+            raise ProtocolError(f"channel {chan.name}: override {key}={value:#b} targets a CTA outside the cluster")
         else:
             changes[key] = value
     if "tx" in changes and scope.tx is None:
