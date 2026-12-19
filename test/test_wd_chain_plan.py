@@ -103,6 +103,47 @@ def test_gdn_d64_plans(lengths, heads, forward, backward):
     assert chain(gdn.BackwardPlan.build(tokens, num_seqs, heads, 64, "cuda"), num_seqs) == backward
 
 
+@pytest.mark.parametrize(
+    ("num_sm", "heads", "turns"),
+    [
+        # 1x16384 at H32 has four pieces up to 159 SMs, five on 160 and six on 212.
+        (132, 32, 3),
+        (148, 32, 2),
+        (152, 32, 2),
+        (160, 32, 0),
+        (212, 32, 0),
+        (152, 8, 0),  # sixteen pieces leave 32 idle SMs for 120 suffixes
+        (152, 22, 3),
+        (152, 24, 0),
+        (152, 33, 2),
+        (152, 34, 3),
+        (132, 28, 2),
+    ],
+)
+def test_paged_kda_summary_turns(num_sm, heads, turns, monkeypatch):
+    monkeypatch.setattr(plan, "_num_sm", lambda device: num_sm)
+    table = kda.ForwardPlan.build(16384, 1, heads, 128, "cuda").chain
+    assert table is not None
+    assert kda.summary_turns(1, table.slots, heads, num_sm) == turns
+
+
+@pytest.mark.parametrize("num_sm", SM_COUNTS)
+def test_paged_kda_summary_split_fits_one_wave(num_sm, monkeypatch):
+    """Every split the planner picks fits the chain launch and ends its suffixes within the
+    turns it budgets; packs never split."""
+    monkeypatch.setattr(plan, "_num_sm", lambda device: num_sm)
+    for heads, tokens in itertools.product(range(1, 65), (4096, 16384, 65536)):
+        table = kda.ForwardPlan.build(tokens, 1, heads, 128, "cuda").chain
+        assert kda.summary_turns(2, 2 * num_sm // heads, heads, num_sm) == 0
+        if table is None:
+            continue
+        turns = kda.summary_turns(1, table.slots, heads, num_sm)
+        live = (table.slots - 1) * heads
+        assert table.slots * heads <= num_sm
+        assert turns == 0 or (turns - 1) * (num_sm - live) < live <= turns * (num_sm - live)
+        assert turns <= kda.MAX_SUMMARY_TURNS
+
+
 # ---- NOTE [Length-aware chain plan] -----------------------------------------------------------
 
 
@@ -149,7 +190,7 @@ def test_length_aware_chain_keeps_every_other_plan(family, monkeypatch):
             assert after.chain == plan.PieceTable(num_seqs + budget, budget), shape
 
 
-@pytest.mark.parametrize("num_sm", [120, 148, 152])
+@pytest.mark.parametrize("num_sm", [120, *SM_COUNTS])
 @pytest.mark.parametrize("length_aware", [False, True], ids=["default", "forced_on"])
 @pytest.mark.parametrize("family", DRIVERS)
 def test_symbolic_saved_state_rows_hold_every_eager_tape(family, length_aware, num_sm, monkeypatch):

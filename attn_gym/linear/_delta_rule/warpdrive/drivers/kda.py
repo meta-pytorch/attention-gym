@@ -26,7 +26,7 @@ from ..common import KDA_B_T as B_T
 from ..common import TORCH_NAMES, chunk_series_rows
 from ..kda_common import BoundedGate, InputPrep, a_record_words, operand_dtypes
 from ..kda_recompute import checkpoint_rows
-from ..piece_chain import chain_rows_per_cta
+from ..piece_chain import chain_rows_per_cta, walk_slots
 from .plan import BackwardPlan as _BackwardPlan
 from .plan import (
     ChainCost,
@@ -366,6 +366,25 @@ def _bounded_gate(bounded_gate) -> BoundedGate | None:
     return None if bounded_gate is None else BoundedGate(bounded_gate[0], bounded_gate[1], float(bounded_gate[2]))
 
 
+# GB200 at 1x16384, H22-36 and emulated 132/148 SMs (pieces of 171-256 chunks): three turns
+# saved 2-9%. Four or more lost to the per-row overhead and the longer walk.
+MAX_SUMMARY_TURNS = 3
+
+
+def summary_turns(num_seqs: int, slots: int, heads: int, num_sm: int) -> int:
+    """Turns in which the idle SMs scan one suffix of every live summary, 0 to keep pieces whole.
+
+    The last prefill piece of a single sequence needs no summary, which leaves SMs idle. Over
+    ``t`` turns, suffixes of ``1 / (t + 1)`` of each piece end with their ``t / (t + 1)``
+    prefixes.
+    """
+    if num_seqs != 1:
+        return 0
+    live = (slots - 1) * heads
+    turns = -(-live // (num_sm - live))
+    return turns if turns <= MAX_SUMMARY_TURNS else 0
+
+
 class PagedForward:
     """The plan, compiled bundle and scratch of a paged forward of one call layout (shapes,
     strides, dtypes, base alignment and options).
@@ -412,7 +431,10 @@ class PagedForward:
         if plan.chain:
             # NOTE [Paged piece chain]: the walk reads each routed seed into dense FP32 piece
             # entries before the prefill writes the last piece's final state back to that slot.
-            self.chain = chain_buffers(num_seqs, plan.chain.slots, heads_out, dim_v, dim_k, device, backward=False)
+            # Only fused Q/K normalization already departs from chunk_kda's rounded inputs.
+            turns = summary_turns(num_seqs, plan.chain.slots, heads_out, plan.num_sm) if input_prep.qk_l2norm else 0
+            slots = walk_slots(plan.chain.slots, turns)
+            self.chain = chain_buffers(num_seqs, slots, heads_out, dim_v, dim_k, device, backward=False)
             # The table views share one zeroed piece table, whose storage later calls zero again.
             self.piece_table, self.zeroed = self.chain["main_rows"].untyped_storage(), True
             self.compiled = build_chain_forward(
@@ -430,6 +452,7 @@ class PagedForward:
                 has_initial_state=has_initial_state,
                 tma_slots=self.slots,
                 piece_slots=plan.chain.slots,
+                summary_turns=turns,
                 span_budget=plan.chain.span_budget,
                 heads_out=heads_out,
                 num_seqs=num_seqs,
