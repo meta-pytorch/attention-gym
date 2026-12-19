@@ -26,6 +26,7 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
+from attn_gym._backends.arch import get_device_properties
 from attn_gym._backends.triton.utils import (
     _document_ids,
     launch_addressed,
@@ -555,8 +556,8 @@ def paged_sparse_decode(
             "impl='reference'."
         )
 
-    out = query.new_empty(num_rows, num_heads, head_dim_v)
     # torch.empty with an explicit device is cheaper per call than Tensor.new_empty here.
+    out = torch.empty(num_rows, num_heads, head_dim_v, dtype=query.dtype, device=query.device)
     lse = torch.empty(num_rows, num_heads, dtype=torch.float32, device=query.device) if return_lse else None
     if num_rows == 0 or seqused_k.shape[0] == 0:
         return out, lse
@@ -580,7 +581,7 @@ def paged_sparse_decode(
         num_splits = num_tiles if single_tile else min(num_tiles, 128)
     else:
         num_splits = _choose_splits(num_programs, num_tiles, _cta_slots(query.device.index, smem_per_cta))
-    use_pdl = num_splits > 1 and torch.cuda.get_device_capability(query.device)[0] >= 9
+    use_pdl = num_splits > 1 and get_device_properties(query.device.index).major >= 9
     if num_splits > 1:
         partial_out = torch.empty(num_splits, num_rows, num_heads, head_dim_v, dtype=torch.float32, device=query.device)
         partial_stats = torch.empty(num_splits, num_rows, num_heads, 2, dtype=torch.float32, device=query.device)
