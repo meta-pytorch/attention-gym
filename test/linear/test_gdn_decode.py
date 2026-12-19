@@ -522,25 +522,21 @@ def reference_spec_decode(inputs, slots, table, cu_seqlens, *, batch_invariant):
 
 
 @pytest.mark.parametrize(
-    ("value_dim", "sequence_heads", "width", "qkv_dtype", "capability", "expected"),
+    ("value_dim", "sequence_heads", "qkv_dtype", "capability", "expected"),
     [
-        (128, 1, 1, torch.bfloat16, (10, 0), (4, 1)),
-        (128, 16, 1, torch.bfloat16, (10, 0), (4, 1)),
-        (128, 16, 2, torch.bfloat16, (10, 0), (2, 1)),
-        (128, 16, 8, torch.bfloat16, (10, 0), (2, 1)),
-        (128, 17, 2, torch.bfloat16, (10, 0), (4, 1)),
-        (128, 127, 8, torch.bfloat16, (10, 0), (4, 1)),
-        (128, 128, 8, torch.bfloat16, (10, 0), (8, 1)),
-        (128, 512, 1, torch.bfloat16, (10, 0), (4, 1)),
-        (128, 1024, 1, torch.bfloat16, (10, 0), (8, 1)),
+        (128, 1, torch.bfloat16, (10, 0), (4, 1, 3)),
+        (128, 63, torch.bfloat16, (10, 0), (4, 1, 3)),
+        (128, 64, torch.bfloat16, (10, 0), (8, 1, 3)),
+        (128, 1024, torch.bfloat16, (10, 0), (8, 1, 3)),
         # Only B200 (SM100) BF16 K = V = 128 was measured; the rest keeps the generic tiles.
-        (128, 1024, 4, torch.bfloat16, (10, 3), (16, 1)),
-        (128, 16, 32, torch.float16, (10, 0), (16, 1)),
-        (24, 8, 32, torch.bfloat16, (10, 0), (8, 4)),
+        (128, 1024, torch.bfloat16, (10, 3), (16, 1, 1)),
+        (128, 8, torch.bfloat16, (10, 3), (16, 2, 1)),
+        (128, 16, torch.float16, (10, 0), (16, 1, 1)),
+        (24, 8, torch.bfloat16, (10, 0), (8, 4, 1)),
     ],
 )
-def test_spec_decode_launch_config(value_dim, sequence_heads, width, qkv_dtype, capability, expected):
-    config = _spec_decode_launch_config(sequence_heads, 1, value_dim, value_dim, width, qkv_dtype, capability)
+def test_spec_decode_launch_config(value_dim, sequence_heads, qkv_dtype, capability, expected):
+    config = _spec_decode_launch_config(sequence_heads, 1, value_dim, value_dim, qkv_dtype, capability)
     assert config == expected
 
 
@@ -565,11 +561,20 @@ def test_spec_decode_launch_config(value_dim, sequence_heads, width, qkv_dtype, 
         (torch.bfloat16, torch.bfloat16),
     ],
 )
+# 128 is the tuned B200/GB200 shape.
+@pytest.mark.parametrize("dim", [24, 128])
 @pytest.mark.parametrize("batch_invariant", [False, True])
-def test_spec_decode_matches_token_reference(key_heads, offsets, accepted, dtype, state_dtype, batch_invariant):
+def test_spec_decode_matches_token_reference(key_heads, offsets, accepted, dtype, state_dtype, batch_invariant, dim):
     """Each sequence resumes its read slot and saves every prefix; others are zero."""
     inputs = make_decode_inputs(
-        batch=8, key_heads=key_heads, num_slots=10, dtype=dtype, state_dtype=state_dtype, seed=11
+        batch=8,
+        key_heads=key_heads,
+        key_dim=dim,
+        value_dim=dim,
+        num_slots=10,
+        dtype=dtype,
+        state_dtype=state_dtype,
+        seed=11,
     )
     # Strided table whose row stride is twice its width, so reading past a row hits the next.
     table = int32([[9, 0, 8, 0, 7, 0, 6, 0], [5, 0, 4, 0, 3, 0, 2, 0]])[:, ::2]
@@ -584,8 +589,9 @@ def test_spec_decode_matches_token_reference(key_heads, offsets, accepted, dtype
     assert run_spec_decode(inputs, slots, table, cu_seqlens, out=out, kernel_options=options) is out
 
     # The kernel keeps state in registers across tokens while the oracle launches once per
-    # token, so FP32 checkpoints can differ by a few ULPs; BF16 checkpoints round once each.
-    torch.testing.assert_close(out[0], expected_output, rtol=1e-5, atol=1e-6)
+    # token, so FP32 results can differ by a few ULPs; 16-bit results round once each.
+    output_tolerance = {"rtol": 1e-5, "atol": 1e-6} if dtype is torch.float32 else {}
+    torch.testing.assert_close(out[0], expected_output, **output_tolerance)
     pool_tolerance = {"rtol": 1e-5, "atol": 5e-7} if state_dtype is torch.float32 else {}
     torch.testing.assert_close(inputs["state_cache"], expected_pool, **pool_tolerance)
 
@@ -668,7 +674,7 @@ def test_spec_decode_reuses_kernels_across_batches_and_widths(triton_compiles):
             strided_16.view(64, 8, 16)[:sequences, :width, 0],
         ):
             run_spec_decode(sliced, table[:, 0].contiguous(), table, cu_seqlens)
-        configs.add(_spec_decode_launch_config(sequences, 4, 128, 128, width, torch.bfloat16, capability))
+        configs.add(_spec_decode_launch_config(sequences, 4, 128, 128, torch.bfloat16, capability))
 
     # One binary per (BV, warps) the heuristic picked, not per batch, width or table stride.
     assert triton_compiles["_recurrent_delta_rule_spec_decode_kernel"] == len(configs)

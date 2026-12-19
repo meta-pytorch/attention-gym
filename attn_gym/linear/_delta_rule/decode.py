@@ -122,28 +122,19 @@ def _spec_decode_launch_config(
     heads: int,
     key_dim: int,
     value_dim: int,
-    speculative_width: int,
     qkv_dtype: torch.dtype,
     capability: tuple[int, int],
-) -> tuple[int, int]:
-    """Select (value tile, warps) for speculative decode."""
+) -> tuple[int, int, int]:
+    """Select (value tile, warps, token pipeline stages) for speculative decode."""
     if value_dim <= 32:
-        return min(triton.next_power_of_2(value_dim), 8), 4
+        return min(triton.next_power_of_2(value_dim), 8), 4, 1
     measured_shape = qkv_dtype is torch.bfloat16 and key_dim == value_dim == 128
     sequence_heads = sequences * heads
     if not measured_shape or capability != (10, 0):
-        return min(triton.next_power_of_2(value_dim), 16), 2 if sequence_heads <= 8 else 1
-    # B200, L2-cold state, FP32 pool: BV8 once the grid is full, BV4 below that, BV2 for a
-    # handful of multi-token sequence-heads. Crossovers follow sequence_heads and
-    # sequence_heads * speculative_width identically across measured H/HK (32/16, 16/8, 8/4).
-    # BF16 pools keep this table: on H/HK = 32/16 it beats the BV16 fallback (geomean 1.055x).
-    if sequence_heads <= 16 and speculative_width >= 2:
-        block_v = 2
-    elif sequence_heads * speculative_width < 1024:
-        block_v = 4
-    else:
-        block_v = 8
-    return block_v, 1
+        return min(triton.next_power_of_2(value_dim), 16), 2 if sequence_heads <= 8 else 1, 1
+    # B200/GB200, FP32 and BF16 pools, 2-4 tokens per row: one-warp 8-row tiles (4-row below 64
+    # sequence-heads), with three stages so the next token's inputs load during this token's update.
+    return 4 if sequence_heads < 64 else 8, 1, 3
 
 
 @triton.jit
@@ -177,18 +168,20 @@ def _log_decay(b_gate_input, b_a, lower_bound, USE_LOWER_BOUND: tl.constexpr):
 
 @triton.jit
 def _delta_rule_update(b_state, b_k, b_v, raw_beta, token, beta_token_stride, i_h, BATCH_INVARIANT: tl.constexpr):
-    """Apply a ``sigmoid(raw_beta[token, i_h])``-gated delta-rule write to a decayed tile."""
-    b_delta = b_v - _sum_k(b_state * b_k[None, :], BATCH_INVARIANT)
+    """Apply a ``sigmoid(raw_beta[token, i_h])``-gated delta-rule write of a ``[K]`` or ``[1, K]`` key to a decayed tile."""
+    if len(b_k.shape) == 1:
+        b_k = b_k[None, :]
+    b_delta = b_v - _sum_k(b_state * b_k, BATCH_INVARIANT)
     b_delta *= tl.sigmoid(tl.load(raw_beta + token * beta_token_stride + i_h).to(tl.float32))
     if BATCH_INVARIANT:
         # Explicit FMA keeps the rank-1 update fused under enable_fp_fusion=False (and Triton 3.10+)
         # without reintroducing layout-dependent implicit fusion or spilling wide-K state tiles.
         return tl.fma(
             tl.broadcast_to(b_delta[:, None], b_state.shape),
-            tl.broadcast_to(b_k[None, :], b_state.shape),
+            tl.broadcast_to(b_k, b_state.shape),
             b_state,
         )
-    return b_state + b_delta[:, None] * b_k[None, :]
+    return b_state + b_delta[:, None] * b_k
 
 
 @triton.jit
@@ -403,6 +396,7 @@ def _recurrent_delta_rule_spec_decode_kernel(
     BV: tl.constexpr,
     BATCH_INVARIANT: tl.constexpr,
     USE_INT64_OFFSETS: tl.constexpr,
+    TOKEN_STAGES: tl.constexpr,
 ):
     """Advance ragged speculative sequences and checkpoint every candidate prefix.
 
@@ -444,15 +438,15 @@ def _recurrent_delta_rule_spec_decode_kernel(
         b_state = tl.load(state_cache + p_state, mask=m_vk, other=0.0).to(tl.float32)
         b_a = tl.exp(tl.load(A_log + i_h).to(tl.float32))
         b_dt_bias = tl.load(dt_bias + i_h).to(tl.float32)
-        for token_offset in range(eos - bos):
+        # Pipelined tokens load q and k as [1, K] rows in the state tile's layout; without pipelining,
+        # converting [K] loads is faster.
+        o_qk = o_k[None, :] if TOKEN_STAGES > 1 else o_k
+        for token_offset in tl.range(eos - bos, num_stages=TOKEN_STAGES):
             token = bos + token_offset
             p_qkv = packed_qkv + token * qkv_token_stride
-            b_q = tl.load(p_qkv + ptr_offset((i_hk, o_k), (K, 1)), mask=m_k, other=0.0).to(tl.float32)
-            b_k = tl.load(
-                p_qkv + HK * K + ptr_offset((i_hk, o_k), (K, 1)),
-                mask=m_k,
-                other=0.0,
-            ).to(tl.float32)
+            p_qk = p_qkv + ptr_offset((i_hk, o_qk), (K, 1))
+            b_q = tl.load(p_qk, mask=o_qk < K, other=0.0).to(tl.float32)
+            b_k = tl.load(p_qk + HK * K, mask=o_qk < K, other=0.0).to(tl.float32)
             b_v = tl.load(
                 p_qkv + 2 * HK * K + ptr_offset((i_h, o_v), (V, 1)),
                 mask=m_v,
@@ -463,7 +457,7 @@ def _recurrent_delta_rule_spec_decode_kernel(
             b_gate_input = tl.load(raw_gate + token * gate_token_stride + i_h).to(tl.float32)
             b_state *= tl.exp(_log_decay(b_gate_input + b_dt_bias, b_a, 0.0, False))
             b_state = _delta_rule_update(b_state, b_k, b_v, raw_beta, token, beta_token_stride, i_h, BATCH_INVARIANT)
-            b_o = _sum_k(b_state * b_q[None, :], BATCH_INVARIANT)
+            b_o = _sum_k(b_state * b_q, BATCH_INVARIANT)
             tl.store(
                 output + ptr_offset((token * H + i_h, o_v), (V, 1)),
                 b_o.to(output.dtype.element_ty),
@@ -633,12 +627,11 @@ def launch_recurrent_delta_rule_spec_decode(
     heads, value_dim, key_dim = state_cache.shape[1:]
     assert key_heads > 0 and heads % key_heads == 0
     device = get_device_properties(packed_qkv.device)
-    block_v, num_warps = _spec_decode_launch_config(
+    block_v, num_warps, token_stages = _spec_decode_launch_config(
         num_sequences,
         heads,
         key_dim,
         value_dim,
-        table_width,
         packed_qkv.dtype,
         (device.major, device.minor),
     )
@@ -672,6 +665,7 @@ def launch_recurrent_delta_rule_spec_decode(
         BK=triton.next_power_of_2(key_dim),
         BV=block_v,
         BATCH_INVARIANT=batch_invariant,
+        TOKEN_STAGES=token_stages,
         num_warps=num_warps,
         **({"enable_fp_fusion": False} if batch_invariant else {}),
     )
