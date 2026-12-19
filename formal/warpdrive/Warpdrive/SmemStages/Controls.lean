@@ -11,6 +11,12 @@ theorem padded : Profile (tiles 64) ⟨3,64⟩ 128 ∧
     (tiles 64).span? 2 = some ⟨640,768⟩ ∧ (tiles 64).span? 3 = none := by
   exact ⟨by constructor <;> first | trivial | decide, rfl, rfl⟩
 
+/-- Requiring adjacent spans to abut would reject the valid padded layout. -/
+theorem notContiguous :
+    ¬ (∀ i r s, (tiles 64).span? i = some r → (tiles 64).span? (i+1) = some s → r.hi = s.lo) := by
+  intro h
+  exact absurd (h 0 ⟨128,256⟩ ⟨384,512⟩ rfl rfl) (by decide)
+
 /-- Using the allocation's alignment alone misses the middle stage. -/
 theorem baseOnly : (tiles 48).root.base % 128 = 0 ∧ (tiles 48).span? 1 = some ⟨320,448⟩ ∧
     ¬ Contract (tiles 48) 3 128 := by
