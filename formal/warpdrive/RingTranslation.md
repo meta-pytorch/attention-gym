@@ -79,7 +79,7 @@ following trace; both continue and exit edges get the actual countdown predicate
 
 | Lane | Local ring trace, in order |
 | --- | --- |
-| Producer | EMPTY poll packet **iff the old `wrapped` bit is true**; arm FULL iff this lane wins election 1; issue the copy to FULL iff it wins election 2. The two winners need not be the same lane. |
+| Producer | EMPTY poll packet **iff the old `wrapped` bit is true**; arm FULL iff this lane wins election 1; issue the copy to FULL iff it wins election 2. The proof lets the two winners differ. PTX guarantees one leader for the same warp and mask (§9.7.15.15), so this over-approximates and does not rely on that guarantee. |
 | Consumer | FULL poll packet; proxy fence; one EMPTY arrival. Both paths through the lane-zero payload read rejoin before the fence. |
 
 [`PtxTrace.prefixReplay`](Warpdrive/RingFifo/PtxTrace.lean) composes those turns. For a
