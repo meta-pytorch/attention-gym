@@ -228,8 +228,10 @@ theorem witness (n width : Nat) (pos : 0 < width) : PlanWitness (empty n width) 
 /-- One CTA lifetime, including any zero-length items between live items. -/
 def plan (xs : List Item) := empty (xs.map writes).sum 128
 
+theorem scope (n width : Nat) : ScopeCompatible (empty n width) := (ordered _ _).scope
+
 theorem certified (xs : List Item) : ScopeCompatible (plan xs) ∧ PlanWitness (plan xs) :=
-  ⟨(ordered _ _).scope, witness _ _ (by decide)⟩
+  ⟨scope _ _, witness _ _ (by decide)⟩
 
 /-- Open two-word induction (6542a1ec): cg0's FULL success (:1067) must cover all
 cg2 sends for this generation. The next send itself relies on cg2's EMPTY wait
@@ -346,9 +348,11 @@ theorem live_epoch (xs : List Item) (j : Fin 2) (g : Nat) :
   simp [plan, scale, Plan.epoch]
   omega
 
+theorem scope (j n width : Nat) : ScopeCompatible (scale j n width) := (ordered _ _ _).scope
+
 theorem certified (xs : List Item) (j : Fin 2) :
     ScopeCompatible (plan xs j) ∧ PlanWitness (plan xs j) :=
-  ⟨(ordered _ _ _).scope, witness _ _ _ j.isLt (by decide)⟩
+  ⟨scope _ _ _, witness _ _ _ j.isLt (by decide)⟩
 
 /-- Open return-path obligations: MMA's NBDY_IN success (:2469) covers every cg1
 payment after SCALE; cg0's decay EMPTY acquire (:935) covers the MMA release
