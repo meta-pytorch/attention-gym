@@ -5,6 +5,10 @@ payment immediately can finish the entire projected plan. This is existence of o
 schedule, not progress of an arbitrary schedule or realizability of the external hops. -/
 namespace Warpdrive.Phase
 
+/-- An extra convention for constructing a retiring schedule, not for safety. -/
+structure Bootstrap (p : Plan) (isa : IsaLaws) : Prop where
+  fresh : 0 < p.bootstrap → RingFifo.FreshPasses isa.barrier
+
 private def nodes (p : Plan) : List Node :=
   (List.range p.bootstrap).map Node.fresh ++
   p.hops.map Node.send ++ p.hops.map Node.receive ++
@@ -42,14 +46,17 @@ private theorem visit (cut : Cut p isa s) (n : Node) (live : p.live n)
   · exact ⟨s, cut, List.Subset.refl _, old⟩
   have r : Ready p s n := ⟨live, old, fun a m _ => deps a (.direct m)⟩
   have inv := cut.run.inv scope cert
-  have safe := phaseContract p isa scope boot cert s cut.run
+  have safe := phaseContract p isa scope cert s cut.run
   have mark (step : Step p isa s (s.mark n)) (other : ∀ g i, n ≠ .issue g i) :
       ∃ t, Cut p isa t ∧ s.done ⊆ t.done ∧ n ∈ t.done :=
     ⟨_, cut.mark step other, List.subset_cons_of_subset _ (List.Subset.refl _), List.mem_cons_self ..⟩
   cases n with
   | send h => exact mark (.send r) (by simp)
   | receive h => exact mark (.receive r) (by simp)
-  | fresh w => exact mark (.fresh r (safe.bootstrap w r).2) (by simp)
+  | fresh w =>
+    apply mark (.fresh r ?_) (by simp)
+    rw [safe.bootstrap w r]
+    exact boot.fresh (Nat.lt_of_le_of_lt (Nat.zero_le w) live)
   | pass g w =>
     obtain ⟨target, ok⟩ := safe.probe _ _ r
     apply mark (.pass r (ok.mpr ?_)) (by simp)

@@ -17,8 +17,8 @@ theorem gdn_wrap : ∃ s, Reachable (Gdn.plan trips) (isa true) s ∧ AtRetireme
   obtain ⟨scope, cert⟩ := Gdn.certified trips
   have boot : Bootstrap (Gdn.plan trips) (isa true) := ⟨fun _ => rfl⟩
   obtain ⟨s, run, ret⟩ := retirement_reachable scope boot cert
-  have safe := phaseContract _ _ scope boot cert s run
-  refine ⟨s, run, ret, (safe.exit ret).1, ⟨0, ret.exit.1 (.pass 2 0) ⟨by decide, by decide⟩⟩, ?_⟩
+  have safe := phaseContract _ _ scope cert s run
+  refine ⟨s, run, ret, safe.exit ret, ⟨0, ret.exit.1 (.pass 2 0) ⟨by decide, by decide⟩⟩, ?_⟩
   rintro ⟨w, mem⟩
   have late : w < 0 := ((run.inv scope cert).active _ mem).2
   omega
@@ -33,7 +33,7 @@ theorem kda_wrap (j : Fin 2) : ∃ s, Reachable (Kda.plan trips j) (isa false) s
   have phases : (Kda.plan trips j).phases = 3 := by
     change (6 + 1 - j.val) / 2 = 3
     omega
-  refine ⟨s, run, ret, ((Kda.safe _ _ _ s run).exit ret).1.trans phases, ?_⟩
+  refine ⟨s, run, ret, Eq.trans ((phaseContract _ _ scope cert s run).exit ret) phases, ?_⟩
   intro g hg
   exact ⟨0, ret.exit.1 (.pass g 0) ⟨phases.symm ▸ hg, Nat.zero_lt_succ _⟩⟩
 
@@ -51,13 +51,12 @@ private def joined : Plan where
     | _ => []
 
 private theorem joined_certified : ScopeCompatible joined ∧ PlanWitness joined := by
-  refine ⟨⟨fun _ _ _ _ => rfl, fun _ _ _ _ _ => .inl rfl, fun _ _ => .inl rfl⟩, ?_⟩
+  refine ⟨⟨fun _ _ _ _ => rfl, fun _ _ => .inl rfl⟩, ?_⟩
   have only (a b : Node) (live : joined.live b) (m : a ∈ joined.needs b) :
       a = .issue 0 0 ∧ b = .issue 0 1 := by
     cases b <;> simp [joined, Plan.live, Plan.needs] at live m ⊢
     split at m <;> simp_all
   refine {
-    stage := by decide
     positive := by decide
     inputs := ?_
     dag := ?_
@@ -209,10 +208,8 @@ private def remote (release : Scope) : Plan :=
     acquire := fun _ => .cluster }
 
 theorem weak_remote_scope : ScopeCompatible (remote .cluster) ∧ ¬ ScopeCompatible (remote .cta) := by
-  refine ⟨⟨?_, ?_, fun _ _ => .inr ⟨rfl, rfl⟩⟩, ?_⟩
+  refine ⟨⟨?_, fun _ _ => .inr ⟨rfl, rfl⟩⟩, ?_⟩
   · simp [remote, odone]
-  · intro g i w _ _
-    exact .inl rfl
   · intro scope
     have bad := scope.handoff ⟨0,0,0,0⟩ (List.mem_cons_self ..)
     simp [remote] at bad

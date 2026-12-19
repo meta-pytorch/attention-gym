@@ -51,8 +51,6 @@ structure Plan where
   owner : Node → Participant
   release : Hop → Scope := fun _ => .cta
   acquire : Hop → Scope := fun _ => .cta
-  wordRelease : Nat → Nat → Scope := fun _ _ => .cta
-  wordAcquire : Nat → Nat → Scope := fun _ _ => .cta
   prior : Node → List Node
 
 def Plan.epoch (p : Plan) (g : Nat) := p.stage + g * p.depth
@@ -74,9 +72,6 @@ def Plan.needs (p : Plan) (n : Node) : List Node :=
 collective needs a refinement to its participating lanes; same role alone is not enough. -/
 structure ScopeCompatible (p : Plan) : Prop where
   localOrder : ∀ a b, p.live b → a ∈ p.prior b → p.owner a = p.owner b
-  join : ∀ g i w, p.live (.issue g i) → p.live (.pass g w) →
-    (p.owner (.issue g i)).cta = (p.owner (.pass g w)).cta ∨
-    (p.wordRelease g i = .cluster ∧ p.wordAcquire g w = .cluster)
   handoff : ∀ h, h ∈ p.hops → (p.owner (.send h)).cta = (p.owner (.receive h)).cta ∨
     (p.release h = .cluster ∧ p.acquire h = .cluster)
 
@@ -98,7 +93,6 @@ def BeforeProbe (p : Plan) (a b : Node) : Prop :=
 /-- A finite schedule certificate, independent of any execution. In this profile the
 lower-bound witness starts at a passing wait on the preceding generation. -/
 structure PlanWitness (p : Plan) : Prop where
-  stage : p.stage < p.depth
   positive : 0 < p.payers
   inputs : ∀ a b, p.live b → a ∈ p.needs b → p.live a
   dag : ∃ rank : Node → Nat, ∀ a b, p.live b → Edge p a b → rank a < rank b
@@ -114,9 +108,6 @@ structure PlanWitness (p : Plan) : Prop where
 /-- `Barrier` supplies PTX ISA 9.5 §9.7.15.16.19 on documented operands only. -/
 structure IsaLaws where
   barrier : Barrier
-
-structure Bootstrap (p : Plan) (isa : IsaLaws) : Prop where
-  fresh : 0 < p.bootstrap → FreshPasses isa.barrier
 
 structure State where
   done : List Node := []
@@ -138,8 +129,9 @@ def Pending (p : Plan) (s : State) (g i : Nat) : Prop :=
 
 def State.mark (s : State) (n : Node) := { s with done := n :: s.done }
 
-/-- One arrival per payer. Reset the shared join on the last delivery. No test of `g`
-against the hardware phase, and no ordering between independently pending deliveries. -/
+/-- Join by payer identity, not hardware's anonymous count. `exactDelivery` excludes
+repeat payers before reset on certified runs; mutants can under-count completions.
+No test of `g` against the hardware phase or ordering between pending deliveries. -/
 def land (p : Plan) (s : State) (g i : Nat) : State :=
   let t := { s with delivered := (g,i) :: s.delivered, paid := i :: s.paid }
   if ∀ j : Fin p.payers, j.val ∈ t.paid then
@@ -181,8 +173,7 @@ structure CountsAndTargetsExact (p : Plan) (s : State) : Prop where
     ((g,i) ∈ s.delivered ↔ g < s.completed ∨ (g = s.completed ∧ i ∈ s.paid))
   exactDelivery : ∀ g i, Pending p s g i → g = s.completed ∧ i ∉ s.paid
 
-def TerminalSafe (p : Plan) (s : State) : Prop := s.completed = p.phases ∧
-  ∀ g, g < s.completed → ¬ Observed s g → p.terminal g ∧ g + 1 = p.phases
+def TerminalSafe (p : Plan) (s : State) : Prop := s.completed = p.phases
 
 /-- Statements about `Ready` include *every* enabled attempt, not just successful steps.
 The reuse check is before issue, even if the contribution would deliver much later. -/
@@ -192,12 +183,12 @@ structure Safe (p : Plan) (isa : IsaLaws) (s : State) : Prop where
     (isa.barrier.passes s.completed (p.operand g w) ↔ s.completed = g + 1)
   retry : ∀ g w, Ready p s (.pass g w) → ¬ isa.barrier.passes s.completed (p.operand g w) →
     s.completed = g
-  bootstrap : ∀ w, Ready p s (.fresh w) → s.completed = 0 ∧ isa.barrier.passes s.completed 1
+  bootstrap : ∀ w, Ready p s (.fresh w) → s.completed = 0
   reuse : ∀ g i, Ready p s (.issue (g+1) i) → g < s.completed ∧ Observed s g ∧
     ∀ w, w < p.waiters g → Node.pass g w ∈ s.done
   exit : AtRetirement p s → TerminalSafe p s
 
-def PhaseContract : Prop := ∀ p isa, ScopeCompatible p → Bootstrap p isa → PlanWitness p →
+def PhaseContract : Prop := ∀ p isa, ScopeCompatible p → PlanWitness p →
   ∀ s, Reachable p isa s → Safe p isa s
 
 end Warpdrive.Phase

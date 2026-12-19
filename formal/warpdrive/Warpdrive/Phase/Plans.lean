@@ -87,7 +87,6 @@ private structure Ordered (p : Plan) (rank : Node → Nat) : Prop where
 
 private theorem Ordered.scope {p rank} (o : Ordered p rank) : ScopeCompatible p where
   localOrder := fun _ _ live mem => (o.prior _ _ live mem).2.1
-  join := fun _ _ _ _ _ => .inl (by rw [o.localCTA, o.localCTA])
   handoff := fun _ _ => .inl (by rw [o.localCTA, o.localCTA])
 
 private theorem Ordered.direct {p rank} (o : Ordered p rank) (a b : Node)
@@ -173,7 +172,6 @@ private theorem viaFull {n width g w i : Nat} (hw : w < width) :
   exact .more (.more (.one a) b) (.direct (List.mem_map.mpr ⟨w, List.mem_range.mpr hw, rfl⟩))
 
 theorem witness (n width : Nat) (pos : 0 < width) : PlanWitness (empty n width) where
-  stage := Nat.zero_lt_succ _
   positive := pos
   inputs := fun a b live m => ((ordered n width).direct a b live m).1
   dag := (ordered n width).dag
@@ -205,9 +203,9 @@ def plan (xs : List Item) := empty (xs.map writes).sum 128
 theorem certified (xs : List Item) : ScopeCompatible (plan xs) ∧ PlanWitness (plan xs) :=
   ⟨(ordered _ _).scope, witness _ _ (by decide)⟩
 
-theorem safe (xs : List Item) (isa : IsaLaws) (fresh : RingFifo.FreshPasses isa.barrier) :
+theorem safe (xs : List Item) (isa : IsaLaws) :
     ∀ s, Reachable (plan xs) isa s → Safe (plan xs) isa s :=
-  phaseContract _ isa (certified xs).1 ⟨fun _ => fresh⟩ (certified xs).2
+  phaseContract _ isa (certified xs).1 (certified xs).2
 
 end Gdn
 
@@ -284,7 +282,6 @@ theorem viaDecay {j n width g w i : Nat} (hw : w < width) :
 
 theorem witness (j n width : Nat) (stage : j < 2) (pos : 0 < width) :
     PlanWitness (scale j n width) where
-  stage := stage
   positive := pos
   inputs := fun a b live m => ((ordered j n width).direct a b live m).1
   dag := (ordered j n width).dag
@@ -315,7 +312,7 @@ theorem certified (xs : List Item) (j : Fin 2) :
 
 theorem safe (xs : List Item) (j : Fin 2) (isa : IsaLaws) :
     ∀ s, Reachable (plan xs j) isa s → Safe (plan xs j) isa s :=
-  phaseContract _ isa (certified xs j).1 ⟨by simp [plan, scale]⟩ (certified xs j).2
+  phaseContract _ isa (certified xs j).1 (certified xs j).2
 
 end Kda
 end Warpdrive.Phase
