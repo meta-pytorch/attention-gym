@@ -22,7 +22,7 @@ def barrier (fresh : Bool) : Barrier where
     simp [passes, h]
 
 inductive Event | acquire | commit | wait | release deriving DecidableEq
-inductive Fault | baseline | neverWait | late | early | noFlip | wrongFull deriving DecidableEq
+inductive Fault | baseline | neverWait | late | early | noFlip | wrongFull | repeatFirst deriving DecidableEq
 
 open Event
 
@@ -41,7 +41,7 @@ private def tick (d : Nat) (fresh : Bool) (low : Lowering) (fault : Fault) (s : 
   | commit =>
     if s.holdP then some { s with
       holdP := false, full := bump s.full s.pIndex
-      slot := fun j => if j = s.pIndex then some s.produced else s.slot j
+      slot := fun j => if j = s.pIndex then some (if fault = .repeatFirst then 0 else s.produced) else s.slot j
       pIndex := (advance d s.pIndex s.pPhase).1
       pPhase := if fault = .noFlip then s.pPhase else (advance d s.pIndex s.pPhase).2
       pLap := if s.pIndex + 1 = d then s.pLap + 1 else s.pLap
@@ -138,6 +138,14 @@ theorem missing_flip_overlaps : ∃ s, run 2 true .reuse .noFlip (fullAndReading
 /-- Waiting on the opposite FULL bit allows a read of `none` before the first write. -/
 theorem wrong_full_reads_unwritten : ∃ s, run 2 true .reuse .wrongFull [wait] = some s ∧
     ¬ Delivered s := by refine ⟨_, rfl, ?_⟩; unfold Delivered; decide
+
+/-- Correct grants and valid (nonempty) slots are insufficient. Publishing item 0 twice
+preserves the FIFO's abstract counters but violates delivery on the second read. -/
+theorem repeated_item_loses_delivery : ∃ s t,
+    run 2 false .reuse .repeatFirst (trip ++ [acquire, commit, wait]) = some s ∧
+    run 2 false .reuse .baseline (trip ++ [acquire, commit, wait]) = some t ∧
+    abstract s = abstract t ∧ s.reads = [some 0, some 0] ∧ ¬ Delivered s := by
+  refine ⟨_, _, rfl, rfl, rfl, rfl, ?_⟩; unfold Delivered; decide
 
 private def offersWrite (d : Nat) (fresh : Bool) (low : Lowering) (fault : Fault) (s : State) :=
   [acquire, commit, wait, release].any fun e =>
