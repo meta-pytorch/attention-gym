@@ -5,6 +5,7 @@ import Warpdrive.Raster.Controls
 import Warpdrive.Fence.Controls
 import Warpdrive.RingFifo.Proof
 import Warpdrive.RingFifo.Controls
+import Warpdrive.Phase.Controls
 import Warpdrive.SmemStages.Controls
 import Warpdrive.TmemLease
 import Warpdrive.Litmus
