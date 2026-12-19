@@ -207,3 +207,16 @@ class LowPAttentionKernelOptions(TypedDict, total=False):
 LOWP_ATTN_KERNEL_OPTION_SPEC: KernelOptionSpec = {
     "backend": (("auto", "flash_attn"), "auto"),
 }
+
+
+class LowPDecodeKernelOptions(TypedDict, total=False):
+    """Kernel-level options for :func:`attn_gym.lowp.mxfp8_decode`."""
+
+    backend: Literal["auto", "warpdrive"]
+    num_splits: int
+
+
+LOWP_DECODE_KERNEL_OPTION_SPEC: KernelOptionSpec = {
+    "backend": (("auto", "warpdrive"), "auto"),
+    "num_splits": (int, 0),
+}

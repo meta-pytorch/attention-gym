@@ -6,7 +6,7 @@
 
 """FP8/MXFP8 low-precision attention, rotations, quantization, and KV-cache primitives."""
 
-from attn_gym.lowp.api import fp8_attention, mxfp8_attention, sdpa_mxfp8
+from attn_gym.lowp.api import fp8_attention, mxfp8_attention, mxfp8_decode, sdpa_mxfp8
 from attn_gym.lowp.impl.flash_attn_glue import FlashAttnFP8Caps, detect_flash_attn_fp8_caps
 from attn_gym.lowp.kv_cache import LowPrecisionKVCache
 from attn_gym.lowp.quant import (
@@ -19,11 +19,13 @@ from attn_gym.lowp.quant import (
 from attn_gym.lowp.types import (
     E4M3_MAX,
     LOWP_ATTN_KERNEL_OPTION_SPEC,
+    LOWP_DECODE_KERNEL_OPTION_SPEC,
     SF_VEC_SIZE,
     BwdMode,
     FP8Tensor,
     KVVLayout,
     LowPAttentionKernelOptions,
+    LowPDecodeKernelOptions,
     MXFP8Tensor,
     PvNormalizer,
     PvPrecision,
@@ -38,12 +40,14 @@ from attn_gym.lowp.types import (
 __all__ = [
     "E4M3_MAX",
     "LOWP_ATTN_KERNEL_OPTION_SPEC",
+    "LOWP_DECODE_KERNEL_OPTION_SPEC",
     "SF_VEC_SIZE",
     "BwdMode",
     "FP8Tensor",
     "FlashAttnFP8Caps",
     "KVVLayout",
     "LowPAttentionKernelOptions",
+    "LowPDecodeKernelOptions",
     "LowPrecisionKVCache",
     "MXFP8Tensor",
     "PvNormalizer",
@@ -60,6 +64,7 @@ __all__ = [
     "fp8_attention",
     "hadamard_transform",
     "mxfp8_attention",
+    "mxfp8_decode",
     "quantize_fp8",
     "quantize_mxfp8",
     "sdpa_mxfp8",
