@@ -29,8 +29,10 @@ from attn_gym.linear.gdn.ops import recurrent_decode_forward
 from attn_gym.linear.gdn.ops import recurrent_forward as fused_recurrent_forward
 from attn_gym.linear.gdn.validation import cast_to_kernel_dtypes, validate_gdn_inputs
 from attn_gym.linear.types import (
+    GDN_DECODE_OPTION_SPEC,
     RECURRENT_OPTION_SPEC,
     SPLIT_OPTION_SPEC,
+    GDNDecodeKernelOptions,
     Impl,
     RecurrentKernelOptions,
     ReplayState,
@@ -39,7 +41,7 @@ from attn_gym.linear.types import (
     resolve_impl,
 )
 from attn_gym.linear.types import SplitOptions as KernelOptions
-from attn_gym.types import BATCH_INVARIANT_OPTION_SPEC, BatchInvariantOptions, validate_kernel_options
+from attn_gym.types import validate_kernel_options
 
 
 def chunk_gdn(
@@ -450,11 +452,11 @@ def recurrent_gdn_decode(
     spec_decode: SpecDecodeCheckpoints | None = None,
     scale: float | None = None,
     out: torch.Tensor | None = None,
-    kernel_options: BatchInvariantOptions | None = None,
+    kernel_options: GDNDecodeKernelOptions | None = None,
 ) -> torch.Tensor:
     """Run ordinary or speculative paged GDN decode with fused preprocessing.
 
-    One Triton kernel slices the post-convolution QKV buffer, computes the gate as
+    One kernel slices the post-convolution QKV buffer, computes the gate as
     ``-exp(A_log) * softplus(raw_gate + dt_bias)`` and the write gate as
     ``sigmoid(raw_beta)``, L2-normalizes q and k, and advances the selected cache
     slots in place, so serving callers launch no separate elementwise kernels.
@@ -473,7 +475,7 @@ def recurrent_gdn_decode(
             Slots may have padding between them but each ``[H, V, K]`` row must be dense.
             Recurrence math remains FP32 and the updated state is cast to the pool dtype.
             ``K`` must be at most 256.
-        state_indices: Contiguous int32 slot indices, one per sequence: ``[B]`` for
+        state_indices: Int32 slot indices (possibly strided), one per sequence: ``[B]`` for
             ordinary decode, ``[N]`` read slots for speculative decode. Non-positive indices
             are padding/null entries: they produce zero output and leave the cache
             untouched. Every positive index must be in ``[1, num_slots)``. Positive slots
@@ -494,8 +496,11 @@ def recurrent_gdn_decode(
         out: Optional caller-owned contiguous output buffer shaped ``[1, T, H, V]`` in
             ``packed_qkv.dtype`` on the same device. When supplied, the kernel writes
             into and returns this exact tensor. It must not alias any input.
-        kernel_options: Set ``{"batch_invariant": True}`` to keep output and checkpoint bits
-            independent of batch size and neighbors. This does not match chunked GDN arithmetic.
+        kernel_options: ``"backend": "auto"`` uses warpdrive on SM100-family GPUs with
+            CuTeDSL, TVM-FFI and ``K = V = 128``, Triton otherwise. Set ``"warpdrive"``
+            or ``"fused"`` (Triton) to require that backend. On either backend, set
+            ``"batch_invariant": True`` to keep output and checkpoint bits independent
+            of batch size and neighbors, not to match another backend or chunked GDN.
 
     Returns:
         Decode output shaped ``[1, T, H, V]`` in ``packed_qkv.dtype``, where ``T`` is
@@ -503,7 +508,7 @@ def recurrent_gdn_decode(
         ``out`` itself when supplied. The operation is inference-only and advances
         ``state_cache`` in place, retaining speculative prefix checkpoints.
     """
-    options = validate_kernel_options(kernel_options, BATCH_INVARIANT_OPTION_SPEC, op_name="recurrent_gdn_decode")
+    options = validate_kernel_options(kernel_options, GDN_DECODE_OPTION_SPEC, op_name="recurrent_gdn_decode")
     cu_seqlens, checkpoint_slots = (None, None) if spec_decode is None else spec_decode
     num_tokens, heads, value_dim, key_dim = validate_decode_inputs(
         packed_qkv,
@@ -515,6 +520,7 @@ def recurrent_gdn_decode(
         state_indices,
         has_initial_state,
         op_name="recurrent_gdn_decode",
+        allow_strided_indices=True,
         cu_seqlens=cu_seqlens,
         checkpoint_slots=checkpoint_slots,
     )
@@ -547,6 +553,7 @@ def recurrent_gdn_decode(
         out,
         scale,
         options["batch_invariant"],
+        options["backend"],
     )
 
 

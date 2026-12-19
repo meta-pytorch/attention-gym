@@ -20,6 +20,12 @@ from attn_gym.types import KernelOptionSpec, validate_kernel_options
 SUPPORTED_ACTIVATION_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 # Probed without importing, so selecting a backend never loads the optional CuTeDSL kernels.
 _CUTEDSL_INSTALLED = importlib.util.find_spec("cutlass") is not None
+_TVM_FFI_INSTALLED = importlib.util.find_spec("tvm_ffi") is not None
+
+
+def warpdrive_installed() -> bool:
+    """CuTeDSL and its separately packaged TVM-FFI launch runtime are both required."""
+    return _CUTEDSL_INSTALLED and _TVM_FFI_INSTALLED
 
 
 def validate_delta_rule_inputs(
@@ -133,7 +139,7 @@ def resolve_chunk_backend(backend: str, q: torch.Tensor) -> Literal["fused", "wa
     """Leave explicit requests unchanged; resolve ``"auto"`` as in NOTE [Default chunk backend]."""
     if backend != "auto":
         return backend
-    warpdrive = _CUTEDSL_INSTALLED and q.is_cuda and cuda_runs_sm100_kernels(q.device)
+    warpdrive = warpdrive_installed() and q.is_cuda and cuda_runs_sm100_kernels(q.device)
     return "warpdrive" if warpdrive else "fused"
 
 
@@ -164,6 +170,7 @@ def validate_decode_inputs(
     has_initial_state: torch.Tensor | None,
     *,
     op_name: str,
+    allow_strided_indices: bool = False,
     cu_seqlens: torch.Tensor | None = None,
     checkpoint_slots: torch.Tensor | None = None,
 ) -> tuple[int, int, int, int]:
@@ -209,8 +216,13 @@ def validate_decode_inputs(
         raise TypeError("state_cache must be contiguous within each [H, V, K] slot")
     if state_cache.stride(0) < heads * key_dim * value_dim:
         raise ValueError("state_cache slots must not overlap")
-    if state_indices.shape != (batch,) or state_indices.dtype != torch.int32 or not state_indices.is_contiguous():
-        raise ValueError(f"state_indices must be contiguous int32 with shape ({batch},)")
+    if (
+        state_indices.shape != (batch,)
+        or state_indices.dtype != torch.int32
+        or (not allow_strided_indices and not state_indices.is_contiguous())
+    ):
+        layout = "" if allow_strided_indices else "contiguous "
+        raise ValueError(f"state_indices must be {layout}int32 with shape ({batch},)")
     validate_has_initial_state(has_initial_state, batch, packed_qkv.device)
     if key_dim > 256:
         raise ValueError(f"{op_name} requires K in [1, 256], got {key_dim}")
@@ -224,6 +236,16 @@ def validate_decode_inputs(
         supported = ", ".join(str(dtype) for dtype in SUPPORTED_ACTIVATION_DTYPES)
         raise TypeError(f"decode activation inputs must use one of {supported}")
     return tokens, heads, value_dim, key_dim
+
+
+def validate_decode_aliases(
+    op_name: str, output: torch.Tensor, state_cache: torch.Tensor, *read_only_inputs: torch.Tensor | None
+) -> None:
+    """Check storage overlap on real tensors, inside the registered decode op."""
+    if any(torch._C._overlaps(output, tensor) for tensor in (*read_only_inputs, state_cache) if tensor is not None):
+        raise ValueError(f"out must not alias any {op_name} input")
+    if any(torch._C._overlaps(state_cache, tensor) for tensor in read_only_inputs if tensor is not None):
+        raise ValueError(f"state_cache must not alias {op_name} read-only inputs")
 
 
 def resolve_decode_out(
