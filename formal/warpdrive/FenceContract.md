@@ -1,12 +1,12 @@
 # The fence contract: default SMEM handoffs
 
 [`FenceContract`](Warpdrive/Fence/Spec.lean) is one closed proposition, proved by
-[`Warpdrive.Fence.fenceContract`](Warpdrive/Fence/Proof.lean). **Grade M, not independently
-reviewed.** For every accepted declaration and every consumer mechanism in it, the default
-plan discharges the following cross-proxy obligations under `ProxyLaws`. The proof reuses
-[`FencePolicy.derived`, `commit_iff` and `release_iff`](FencePolicy.md); it does not
-transcribe a second decision table. Source: `fences.py:derived_fences` and
-`channels.py:Channel.__post_init__`, `Channel.fences` at `4eb4b48c`.
+[`Warpdrive.Fence.fenceContract`](Warpdrive/Fence/Proof.lean). **[Grade H](Verified.md):**
+the selector is a host plan. For every declaration and consumer mechanism in it, the
+default plan discharges the following cross-proxy obligations under `ProxyLaws`. The proof
+uses [`FencePolicy.derived`, `mem_required` and `release_iff`](FencePolicy.md). No ban on
+TMA consumers is needed: one MMA reader suffices for publication. Source:
+`fences.py:derived_fences` and `channels.py:Channel.__post_init__`, `Channel.fences` at `b9aa2415`.
 
 | Same-cell conflict | What orders the proxy crossing | PTX ISA 9.5 interpretation |
 | --- | --- | --- |
@@ -33,7 +33,8 @@ access, explicit overrides, `skip_fence`, or `signal=False`. In particular, an a
 
 **Controls and fidelity.** [Controls](Warpdrive/Fence/Controls.lean) supplies a nontrivial
 interpretation and witnesses. `dropCommit`, `swapSides` and `ctaOnly` fail its obligations,
-not necessarily on hardware. [The CPU test](../../test/warpdrive/test_formal_fence_spec.py)
+not necessarily on hardware. External producers and consumers can omit the needed fence;
+`missingMmaReuse` shows X1a and X1b alone do not order reuse. [The CPU test](../../test/warpdrive/test_formal_fence_spec.py)
 checks 72 ordered access pairs, two all-pairs kind orders, 190 `Ring` declarations and 270
 role plans by Lean reduction. It separately checks 59,250 `Slots` replacement/scope cases
 and the role/skip truth table in Python. Equivalent buffer names, sizes, placements, roles,

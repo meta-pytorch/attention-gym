@@ -20,8 +20,7 @@ theorem witnesses :
     Covers strict copy .threads false true (select copy .threads true) ∧
     select mixed .umma false = ⟨false, false, false⟩ ∧
     select mixed .warps false = ⟨false, true, false⟩ :=
-  ⟨fenceContract _ _ _ _ _ (by decide) (by decide),
-   fenceContract _ _ _ _ _ (by decide) (by decide), rfl, rfl⟩
+  ⟨fenceContract _ _ _ _ _ (by decide), fenceContract _ _ _ _ _ (by decide), rfl, rfl⟩
 
 theorem dropCommit :
     ¬ Covers strict operand .umma true false { select operand .umma false with commit := false } := by
@@ -38,5 +37,32 @@ theorem ctaOnly :
     ¬ Covers strict operand .umma true false { select operand .umma false with cluster := false } := by
   intro h
   exact Bool.noConfusion (h.publish rfl (.inr rfl) rfl (by decide)).1
+
+/-- Even a local publication fails under `strict` when the producer is external. -/
+theorem externalProducer :
+    let c := { operand with external := some .producer }
+    let p := select c .umma false
+    ¬ strict.ordered wr mma p.commit (sufficient p false) := by
+  intro _ _ h
+  exact Bool.noConfusion (h.2 rfl)
+
+theorem externalConsumer :
+    let c := { copy with external := some .consumer }
+    let p := select c .threads false
+    ¬ strict.ordered rd fill p.release (sufficient p false) := by
+  intro _ _ h
+  exact Bool.noConfusion (h.2 rfl)
+
+private def noReuse (a b : Access) (f scope : Bool) : Prop :=
+  strict.ordered a b f scope ∧ a.agent ≠ .umma
+
+/-- X1a and X1b alone allow a refusal of the managed operand's reuse edge. -/
+theorem missingMmaReuse :
+    (∀ a b : Access, a.agent = .threads → b.agent ≠ .threads → noReuse a b true true) ∧
+    (∀ f, noReuse fill rd f true) ∧
+    (let p := select operand .umma false; ¬ noReuse mma wr p.release (sufficient p false)) := by
+  refine ⟨fun a b ha hb => ⟨strict.explicitProxy a b ha hb, ?_⟩,
+    fun f => ⟨strict.bulkCompletion f, by decide⟩, fun h => h.2 rfl⟩
+  simp [ha]
 
 end Warpdrive.Fence.Controls

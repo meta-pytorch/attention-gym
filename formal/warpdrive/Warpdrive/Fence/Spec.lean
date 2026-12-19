@@ -61,7 +61,7 @@ structure Covers (l : ProxyLaws) (c : Channel) (m : Mech) (pair multicast : Bool
 repeated consumer mechanisms and placements the binder rejects. -/
 def FenceContract : Prop :=
   ∀ (l : ProxyLaws) (c : Channel) (m : Mech) (pair multicast : Bool),
-    .tma ∉ c.consumers → m ∈ c.consumers →
+    m ∈ c.consumers →
     Covers l c m pair multicast (select c m multicast)
 
 end Warpdrive.Fence

@@ -7,11 +7,16 @@ private theorem nonempty {ks : List Kind} (h : .smemAsync ∈ ks) : ks.isEmpty =
   cases ks <;> simp_all
 
 theorem fenceContract : FenceContract := by
-  intro l c m pair multicast valid member
+  intro l c m pair multicast member
   have writer (s : c.smem = true) (g : generic c.producer) (u : m = .umma)
       (managed : c.external ≠ some .producer) :
       (select c m multicast).commit = true ∧ sufficient (select c m multicast) pair = true := by
-    have h := (commit_iff c valid).mpr ⟨managed, s, g, u ▸ member⟩
+    -- One MMA operand suffices, regardless of any other consumer mechanisms.
+    have h : .smemAsync ∈ (derived c).1 := by
+      simp only [derived, s, Bool.true_eq_false, and_false, if_false, if_neg managed]
+      apply mem_required.mpr
+      refine ⟨_, List.mem_singleton.mpr rfl, _, List.mem_map.mpr ⟨.umma, u ▸ member, rfl⟩, ?_⟩
+      rcases g with hp | hp <;> rw [hp] <;> decide
     simp [select, Channel.emits, Channel.fences, sufficient, clusterDefault, nonempty h, h]
   have reader (t : c.producer = .tma) (g : generic m) (managed : c.external ≠ some .consumer) :
       (select c m multicast).release = true ∧ sufficient (select c m multicast) multicast = true := by
