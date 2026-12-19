@@ -229,8 +229,8 @@ def paged_chunk_forward(
     out: Tensor | None = None,
 ) -> Tensor:
     """Advance selected ``state_cache`` slots in place with the warpdrive chunk kernel,
-    optionally through replay-backed decode and prefill. A validated caller-owned ``out``
-    receives the output: the plain paged forward stores into it, replay copies into it."""
+    optionally through the replay-backed packed pass. A validated caller-owned ``out``
+    receives the output: the plain paged forward and replay's unpack store into it."""
     if not q.is_cuda:
         raise ValueError("the warpdrive GDN backend requires CUDA tensors")
     if not torch.compiler.is_compiling():
@@ -251,7 +251,6 @@ def paged_chunk_forward(
         replay_state,
         cu_seqlens=cu_seqlens,
         has_initial_state=has_initial_state,
-        chunk_forward=partial(chunk_forward, scale=scale, batch_invariant=batch_invariant),
         paged_forward=partial(_paged_chunk_state_forward, scale=scale, batch_invariant=batch_invariant),
         state_checkpoints=state_checkpoints,
         out=out,

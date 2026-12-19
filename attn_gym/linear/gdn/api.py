@@ -248,8 +248,8 @@ def paged_chunk_gdn(
             not overlap another operand or require grad; see "Caller-owned paged outputs" in
             ``docs/linear.md`` for the full contract. Layouts the kernels cannot store into raise
             before any state moves. Rows past ``cu_seqlens[-1]`` are unspecified; null routes zero
-            their rows. Warpdrive stores into ``out`` directly without replay;
-            replay and the fused backend copy their result into it.
+            their rows. Warpdrive and replay (either backend) store into ``out`` directly; the
+            fused backend without replay copies its result into it.
 
     Returns:
         The output in ``q.dtype`` (``out`` when given). ``state_cache`` is advanced in place.

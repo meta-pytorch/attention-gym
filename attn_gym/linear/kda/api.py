@@ -318,16 +318,15 @@ def paged_chunk_kda(
             after the last complete 64-token chunk, while ``replay_state`` retains the unfinished
             suffix. For example, after 150 tokens they hold the state at token 128 and the final
             22 tokens, respectively. Callers must preserve and pass both across invocations;
-            switching to state-only decode would discard that suffix. When supplied, calls with
-            one token per dense batch row use replay-backed decode; other calls use streaming
-            prefill. Both paths support ``torch.compile`` and CUDA graph capture.
+            switching to state-only decode would discard that suffix. Decode, speculative
+            verify rows and prefill share one path: each request's suffix and new tokens run in
+            one packed forward. It supports ``torch.compile`` and CUDA graph capture.
 
             Persistent storage consists of the five per-slot token caches plus their counts.
-            Replay prefill additionally allocates five prefix buffers with token capacity
-            ``total_input_capacity + 63 * num_requests`` rounded up to a multiple of 64 and five
-            tail buffers shaped ``[num_requests, 64, ...]``, plus routing and compute
+            Each call additionally allocates five packed buffers with token capacity
+            ``total_input_capacity + 63 * num_requests``, plus routing and compute
             intermediates. CUDA graph users such as vLLM must budget this workspace for every
-            captured bucket. The pack capacity (before rounding) must fit signed int32 offsets.
+            captured bucket. The pack capacity must fit signed int32 offsets.
             Graph replay may change packed offsets, slot routing, initialization flags, and replay
             counts while tensor shapes remain fixed to that bucket.
 
@@ -340,8 +339,8 @@ def paged_chunk_kda(
             not overlap another operand or require grad; see "Caller-owned paged outputs" in
             ``docs/linear.md`` for the full contract. Layouts the kernels cannot store into raise
             before any state moves. Rows past ``cu_seqlens[-1]`` are unspecified; null routes zero
-            their rows. Warpdrive without replay stores into ``out`` directly when
-            Q/K/V are FP16 or BF16; other paths copy their result into it.
+            their rows. Replay (either backend) stores into ``out`` directly, as warpdrive without
+            replay does when Q/K/V are FP16 or BF16; other paths copy their result into it.
 
     Returns:
         The output in ``q.dtype`` (``out`` when given). ``state_cache`` is advanced in place.
