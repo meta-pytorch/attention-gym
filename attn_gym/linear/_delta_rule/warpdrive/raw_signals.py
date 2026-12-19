@@ -35,10 +35,6 @@ class RawSignals:
         """Parity mask whose ``names`` bits start at 1: waits that pass on a fresh barrier."""
         return self.parity(sum(1 << self.index[name] for name in set(names)))
 
-    def flip(self, phases, name: str):
-        """``phases`` with signal ``name``'s bit flipped: counts a phase this role never waits."""
-        return phases ^ self.parity(1 << self.index[name])
-
     @cute.jit
     def wait(self, bars, phases, name: cutlass.Constexpr[str], fence: cutlass.Constexpr[bool] = True):
         """Wait for signal ``name`` at this role's parity; returns the flipped mask. A

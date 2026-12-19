@@ -272,7 +272,9 @@ OPT_LEVEL = 2
 #   DBETA_M  regmma's M-term row sums -> cg1; rewritten after DY_SMEM of the next chunk.
 #   DSTATE0  cg1 stored the item's dS -> MMA, before the next item rewrites it.
 #   KDI (2)  K decay / K inv of the decay stage -> mma, regmma, cg2 (early ``decay`` commit).
-#   SCALE (2) 2^g_last of the decay stage -> cg1 (early ``decay`` commit).
+#   SCALE (2) 2^g_last of the decay stage -> cg1 (early ``decay`` commit); rewritten two chunks
+#            later, after cg0's ``decay`` acquire, which follows mma's wait for the NBDY_IN
+#            that cg1 signals after its SCALE wait.
 STATE_K, DU_ACC, U_ACC, DY_ACC, DQ, DKI, DKR = 0, 1, 2, 3, 4, 5, 6
 Y_IN, DU_IN, NBDY_IN, DSTATE_ACC, DSTATE_IN = 7, 8, 9, 10, 11
 U_SMEM, DY_SMEM, DBETA_M, DSTATE0, KDI, SCALE = 12, 13, 14, 15, 16, 18
@@ -1115,8 +1117,10 @@ class KdaBprop(WarpSpecialized):
             while tile < total:
                 batch, head, start, seqlen, write_start, write_end, compute_end = self.item(params, tile)
                 n_chunks = compute_end - write_start
-                if cutlass.const_expr(self.use_dstate_in):  # noqa: SIM102 (static, then dynamic)
-                    if n_chunks > 0:
+                if n_chunks > 0:
+                    # The first chunk's scale: seed_dstate reads it and no capture waits for it.
+                    self.sig_wait("scale", tsig + SCALE + (base & 1), (base >> 1) & 1, fence=False)
+                    if cutlass.const_expr(self.use_dstate_in):
                         dstate = self.seed_dstate(
                             params,
                             dstate,
@@ -1163,10 +1167,8 @@ class KdaBprop(WarpSpecialized):
         item's warmup), as the fp32 accumulator, and ``dstate_in`` itself as the 16-bit MMA operand
         and the SMEM tile."""
         _l, _t, _w, lane_base, _lo, _hi, value_dim, row_valid = geo
-        dh = dstate.acquire(skip_fence="after", reason=AFTER_FENCE_COVERED)
-        stage = n & 1
-        self.sig_wait("scale", tsig + SCALE + stage, (n >> 1) & 1)
-        s_scale = params.s_scale + stage * (self.d_k * 4)
+        dh = dstate.acquire()
+        s_scale = params.s_scale + (n & 1) * (self.d_k * 4)
         src = params.dstate_in
         addr = (src.iterator + src.layout((batch, head, value_dim, 0))).toint()
         dstate_col = self.access_col(tmem, "dstate", write=True)
