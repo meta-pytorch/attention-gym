@@ -169,6 +169,7 @@ def _compile_warmup_forward(
     state_align=16,
     checkpoint_dtype=None,
     work_table=True,
+    commit_boundary=False,
 ):
     """Compile the warmup or uncut forward launch for one static configuration (dtypes, gate and
     state flags, split-table geometry, d_v split, device target); every extent is symbolic.
@@ -196,6 +197,7 @@ def _compile_warmup_forward(
         tiles_per_head=tiles_per_head,
         paged_state=paged_state,
         state_align=state_align,
+        commit_boundary=commit_boundary,
     )
     flags = (
         num_sms,
@@ -218,6 +220,8 @@ def _compile_warmup_forward(
         name += f"_ckpt_{checkpoint_dtype.__name__.lower()}"
     if not work_table:
         name += "_prefill_only"
+    if commit_boundary:
+        name += "_commit"
     return compile_tvm_ffi(
         warmup_forward_host,
         split,
@@ -272,6 +276,7 @@ def build_warmup_forward(
     has_initial_state=None,
     paged_state=False,
     work_table=True,
+    commit_boundary=False,
 ):
     """Return ``(compiled, facts)`` for the warmup or uncut forward over the buffers of one plan:
     the launch is compiled (and persisted) once per static configuration, so every shape-dependent
@@ -309,6 +314,7 @@ def build_warmup_forward(
         paged_state_align(state_in) if paged_state else 16,
         floating_tensor_dtype(pool),
         work_table,
+        commit_boundary,
     )
     return compiled, facts
 

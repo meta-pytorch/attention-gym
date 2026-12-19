@@ -198,9 +198,10 @@ def _compile_chain_forward(
     chain_rows,
     use_int64_offsets,
     checkpoint_dtype=None,
+    commit_boundary: bool = False,
 ):
     """Compile the chain forward launch for one static configuration (dtypes, heads-independent
-    state presence, dims, chain rows, device target); every extent is symbolic.
+    state presence, dims, chain rows, ``commit_boundary``, device target); every extent is symbolic.
     ``use_int64_offsets`` widens the extents for tensors past the int32 ABI (strides are always
     int64, as upstream traced them). ``checkpoint_dtype`` is the dtype of the optional checkpoint
     pool."""
@@ -224,6 +225,7 @@ def _compile_chain_forward(
         use_initial_state=True,
         store_final_state=final_dtype is not None,
         tinv_source="gmem",
+        commit_boundary=commit_boundary,
         d_k=d_k,
         d_v=d_v,
     )
@@ -233,6 +235,8 @@ def _compile_chain_forward(
     name += "_" + "_".join("none" if dtype is None else dtype.__name__.lower() for dtype in dtypes)
     if checkpoint_dtype is not None:
         name += f"_ckpt_{checkpoint_dtype.__name__.lower()}"
+    if commit_boundary:
+        name += "_commit"
     return compile_tvm_ffi(
         chain_forward_host,
         tinv_cfg,
@@ -292,11 +296,12 @@ def build_chain_forward(
     chain_rows,
     num_sm,
     checkpoints=None,
+    commit_boundary=False,
 ):
     """Return the compiled chain forward launch over the buffers of one plan: compiled (and
     persisted) once per static configuration (dtypes, dims, seed and final-state presence,
-    chain rows, device, the checkpoint pool's dtype). With validated ``checkpoints``, the piece
-    that reaches an active route's selected prefix publishes it."""
+    chain rows, device, the checkpoint pool's dtype and ``commit_boundary``). With validated
+    ``checkpoints``, the piece that reaches an active route's selected prefix publishes it."""
     # The prefill fences its final TMEM state loads only when it stores the final state.
     if checkpoints is not None and final_state is None:
         raise ValueError("chain checkpoints require a final state")
@@ -334,6 +339,7 @@ def build_chain_forward(
         int(chain_rows),
         use_int64_offsets,
         floating_tensor_dtype(pool),
+        commit_boundary,
     )
 
 

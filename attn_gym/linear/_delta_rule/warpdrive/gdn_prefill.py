@@ -76,6 +76,7 @@ from cuda.bindings import driver as cuda
 from cutlass import Float32, Int32, cute
 from cutlass.cute.nvgpu import cpasync, tcgen05
 
+from attn_gym.linear._delta_rule.constants import DEFAULT_CHUNK_SIZE
 from attn_gym.linear._delta_rule.wd_support import HEAD_DIMS
 from attn_gym.warpdrive import (
     AFTER_FENCE_COVERED,
@@ -159,7 +160,7 @@ from .ptx import (
     swizzle_xor_128b,
 )
 from .ragged import make_ragged_tmas
-from .state_checkpoints import CheckpointTensors, item_checkpoint_row, store_checkpoint
+from .state_checkpoints import CheckpointTensors, chain_commit, commit_position, item_checkpoint_row, store_checkpoint
 from .state_seed import clear_state, seed_gdn
 from .tmem_tiles import lane_half, load_tmem, pack_operand, store_operand, store_tmem, tmem_tile
 from .work_item import WorkItem, chunk_rows
@@ -194,7 +195,7 @@ class PrefillParams:
     # Paged or with checkpoints: per-sequence pool route, which seeds a paged item and selects
     # where checkpoints publish (a null route never publishes).
     routes: cute.Tensor | None
-    cu_seqlens: cute.Tensor | None  # a chain's checkpoints: locate each piece's sequence
+    cu_seqlens: cute.Tensor | None  # locate each piece's sequence for chain checkpoints and commits
     has_initial_state: object  # paged: uint8 per sequence
     work_items: cute.Tensor  # (rows, 10) int32
     work_count: cute.Tensor  # (1,) int32
@@ -238,6 +239,7 @@ class GdnPrefill(WarpSpecialized):
         store_final_state: bool,
         paged_state: bool,
         state_align: int = 16,
+        commit_boundary: bool = False,
     ):
         if d_k not in HEAD_DIMS or d_v not in HEAD_DIMS:
             raise ValueError(f"GDN prefill serves d_k, d_v in {HEAD_DIMS}")
@@ -245,10 +247,15 @@ class GdnPrefill(WarpSpecialized):
             raise ValueError("the d_v split runs two 64-column tiles per head")
         if paged_state and not (use_initial_state and store_final_state):
             raise ValueError("paged state reads and writes the pool")
+        if commit_boundary and not store_final_state:
+            raise ValueError("a boundary commit requires a final state")
         self.dtype_name, self.state_dtype_name = dtype_name, state_dtype_name
         self.d_k, self.d_v, self.tiles_per_head = d_k, d_v, tiles_per_head
         self.use_initial_state, self.store_final_state = use_initial_state, store_final_state
         self.paged_state = paged_state
+        self.commit_boundary = commit_boundary
+        # The drivers reject unpaged commits; only a chain turns a paged commit into a dense store.
+        self.chain_commit = commit_boundary and not paged_state
         self.state_align = state_align
         self.io_dtype = CUTE_DTYPES[dtype_name]
         compute = self.tinv_source == "compute"
@@ -323,6 +330,7 @@ class GdnPrefill(WarpSpecialized):
                 ("i", self.use_initial_state),
                 ("f", self.store_final_state),
                 ("p", self.paged_state),
+                ("c", self.commit_boundary),
             )
             if on
         )
@@ -917,6 +925,7 @@ class GdnPrefill(WarpSpecialized):
                 # Folding the item-end store into the same index measured slower on uncut prefills
                 # (benchmarks/paged_gdn_checkpoints.py).
                 split = self.checkpoint_chunk(params, item, head_o, state_gmem_row + v_offset, n_local)
+                commit, commit_row = self.commit_chunk(params, item, state_active, seed_row, n_local)
                 for local in cutlass.range(1, n_local, 1, unroll=1):
                     gate, v, state, qs, cg1, o = self.cg1_chunk(
                         params,
@@ -932,7 +941,7 @@ class GdnPrefill(WarpSpecialized):
                         True,
                         True,
                         state_row_valid,
-                        (local == split, item, head_o, state_gmem_row + v_offset),
+                        (local == split, item, head_o, state_gmem_row + v_offset, local == commit, commit_row),
                     )
                 # The last KV GEMM's state: the final state. The next item's KV GEMMs follow
                 # this item's last loads in compute1's order (§7 items 5-7).
@@ -950,16 +959,34 @@ class GdnPrefill(WarpSpecialized):
                 )
                 if cutlass.const_expr(self.store_final_state):
                     store_final = state_active
-                    final_row = seed_row
-                    if cutlass.const_expr(not self.paged_state):
+                    final_row = commit_row
+                    length = item.batch_end - item.batch_start
+                    if cutlass.const_expr(self.chain_commit):
+                        store_final = commit == n_local
+                    elif cutlass.const_expr(not self.paged_state):
                         final_row = params.work_items[tile, FINAL_DST]
                         store_final = final_row >= 0
+                    elif cutlass.const_expr(self.commit_boundary):
+                        # A boundary inside the sequence was committed at its restage.
+                        store_final = state_active and length % DEFAULT_CHUNK_SIZE == 0
                     if store_final:
                         dst = params.state_out[state_gmem_row + v_offset, None, head_o, final_row]
                         store_tmem_state(dst, state_tile, state_row_valid, 0, self.d_k, self.state_align)
+                    elif cutlass.const_expr(self.commit_boundary and self.paged_state):
+                        if length < DEFAULT_CHUNK_SIZE:  # no complete chunk: zero a fresh slot
+                            self.empty_state(
+                                params,
+                                tile,
+                                state_active,
+                                clear_empty,
+                                state_row_valid,
+                                state_gmem_row + v_offset,
+                                head_o,
+                                seed_row,
+                            )
                 sh.release(signal=False)
             else:
-                if cutlass.const_expr(self.store_final_state):
+                if cutlass.const_expr(self.store_final_state and not self.chain_commit):
                     self.empty_state(
                         params,
                         tile,
@@ -987,14 +1014,34 @@ class GdnPrefill(WarpSpecialized):
         return split
 
     @cute.jit
+    def commit_chunk(self, params: PrefillParams, item: WorkItem, state_active, seed_row, n_local):
+        """Chunk and destination row for the restage store (NOTE [Boundary commit]). A chain
+        also matches the item's exit at n_local; an uncut item handles its exit separately."""
+        if cutlass.const_expr(self.chain_commit):
+            position, sequence = chain_commit(params.cu_seqlens, item.batch_start)
+            return position // B_T, sequence
+        chunk = n_local
+        if cutlass.const_expr(self.commit_boundary):
+            boundary = commit_position(state_active, item.batch_end - item.batch_start)
+            if boundary > 0:  # else -1: the exit store or an empty-sequence rule applies
+                chunk = boundary // B_T - item.compute_start
+        return chunk, seed_row
+
+    @cute.jit
     def store_chunk_checkpoint(self, params: PrefillParams, checkpoint, state, row_valid):
-        """Store the restaged TMEM state when ``checkpoint = (here, item, head_o, row)`` says so,
-        resolving the item's request only then (NOTE [Checkpoint chunk])."""
-        if cutlass.const_expr(checkpoint is not None and params.checkpoints is not None):
-            here, item, head_o, row = checkpoint
-            if here:  # the chunk index already matched the request's position
-                _, dst = self.item_checkpoint(params, item, head_o, row)
-                store_tmem_state(dst, state, row_valid, 0, self.d_k, dst.element_type.width // 8)
+        """Store the restaged TMEM state as ``checkpoint = (here, item, head_o, row, commit, slot)``
+        says: to the item's request when ``here``, resolving it only then (NOTE [Checkpoint chunk]),
+        and to pool or dense chain row ``slot`` when ``commit`` (NOTE [Boundary commit])."""
+        if cutlass.const_expr(checkpoint is not None):
+            here, item, head_o, row, commit, slot = checkpoint
+            if cutlass.const_expr(params.checkpoints is not None):  # noqa: SIM102 (static, then dynamic)
+                if here:  # the chunk index already matched the request's position
+                    _, dst = self.item_checkpoint(params, item, head_o, row)
+                    store_tmem_state(dst, state, row_valid, 0, self.d_k, dst.element_type.width // 8)
+            if cutlass.const_expr(self.commit_boundary):  # noqa: SIM102 (static, then dynamic)
+                if commit:
+                    dst = params.state_out[row, None, head_o, slot]
+                    store_tmem_state(dst, state, row_valid, 0, self.d_k, self.state_align)
 
     @cute.jit
     def item_checkpoint(self, params: PrefillParams, item: WorkItem, head_o, row):
@@ -1072,7 +1119,8 @@ class GdnPrefill(WarpSpecialized):
     ):
         """One chunk of compute group 1: restage and rescale S, Y = V - KS, rescale QS, publish
         U and decayed U, and stage O. Returns the endpoints. ``checkpoint`` is
-        ``(here, item, head_o, row)``: when ``here``, store the restaged state to the item's request."""
+        ``(here, item, head_o, row, commit, slot)``: store the restaged state to the item's request
+        when ``here`` and to the pool slot or dense chain row when ``commit`` (``store_chunk_checkpoint``)."""
         dtype = self.io_dtype
         tid, lane = me.tid, me.lane
         # Warp-uniform, so the tile addresses stay in uniform registers: me.tmem_row // 32 cost
@@ -1431,10 +1479,10 @@ class GdnPrefill(WarpSpecialized):
         cu_seqlens: cute.Tensor | None = None,
     ):
         """Launch on ``max_ctas`` CTAs after the item-table prologue; callable from another
-        ``@cute.jit`` host, such as a fused launch bundle. A chain's checkpoints read each
-        sequence's route from ``routes`` and locate its pieces through ``cu_seqlens``."""
-        chain_checkpoints = checkpoints is not None and not self.paged_state
-        assert not chain_checkpoints or cu_seqlens is not None, "chain checkpoints require cu_seqlens"
+        ``@cute.jit`` host, such as a fused launch bundle. Chain checkpoints and boundary commits
+        use ``cu_seqlens`` to find each piece's sequence. Checkpoints also read its ``routes`` entry."""
+        needs_sequences = self.chain_commit or (checkpoints is not None and not self.paged_state)
+        assert not needs_sequences or cu_seqlens is not None, "chain checkpoints and commits require cu_seqlens"
         io = self.io_dtype
         heads_out = Int32(gate.shape[1]) * self.tiles_per_head
         box_layout = swizzled_box(io, B_T, 64)
@@ -1477,7 +1525,7 @@ class GdnPrefill(WarpSpecialized):
             routes if cutlass.const_expr(self.paged_state or checkpoints is not None) else None,
             has_initial_state,
             checkpoints,
-            cu_seqlens if cutlass.const_expr(chain_checkpoints) else None,
+            cu_seqlens if cutlass.const_expr(needs_sequences) else None,
             work_items,
             work_count,
             scheduler,
@@ -1953,6 +2001,7 @@ def bundle_hook(
     tiles_per_head: int = 1,
     paged_state: bool = False,
     state_align: int = 16,
+    commit_boundary: bool = False,
 ) -> tuple[GdnPrefill, int]:
     """``(op, num_sm)`` constexpr for the launch bundles: ``op.launch(..., Int32(num_sm),
     stream)`` inside their ``@cute.jit`` host. The compute variant takes only fp32 beta."""
@@ -1971,6 +2020,7 @@ def bundle_hook(
         store_final_state,
         paged_state,
         state_align,
+        commit_boundary,
     )
     return op, num_sm
 

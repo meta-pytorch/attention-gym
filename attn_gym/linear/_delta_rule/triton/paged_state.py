@@ -10,6 +10,7 @@ import triton
 import triton.language as tl
 
 from attn_gym._backends.triton.utils import ptr_offset
+from attn_gym.linear._delta_rule.constants import DEFAULT_CHUNK_SIZE
 
 _BLOCK = 1024
 
@@ -60,6 +61,7 @@ def _move_state_tile(
     DIM_V: tl.constexpr,
     FEATURES: tl.constexpr,
     BLOCK: tl.constexpr,
+    COMMIT_SIZE: tl.constexpr = 1,
 ):
     """Gather or scatter one state tile. Null scatters zero the corresponding token interval instead."""
     tiles: tl.constexpr = tl.cdiv(STATE_SIZE, BLOCK)
@@ -79,8 +81,10 @@ def _move_state_tile(
         begin = tl.load(cu_seqlens + sequence).to(tl.int64)
         end = tl.load(cu_seqlens + sequence + 1).to(tl.int64)
         if active:
-            # A resumed empty slot must keep its storage bits, even a BF16 NaN payload.
-            if (begin != end) | ~load:
+            # A resumed slot without an update must keep its bits, even a BF16 NaN payload.
+            # Keep the original comparison for identical PTX when boundary commits are off.
+            updated = begin != end if COMMIT_SIZE == 1 else end - begin >= COMMIT_SIZE
+            if updated | ~load:
                 tl.store(pooled, tl.load(dense, mask=offset < STATE_SIZE, other=0), mask=offset < STATE_SIZE)
         else:
             count = (end - begin) * FEATURES
@@ -113,10 +117,12 @@ def scatter_paged_states(
     state_indices: torch.Tensor,
     state_cache: torch.Tensor,
     has_initial_state: torch.Tensor | None,
+    commit_boundary: bool = False,
 ) -> None:
     """Apply paged routes to an unpaged forward's results: store ``final_state[i]`` (contiguous
     ``[N, H, V, K]``) into slot ``state_indices[i]`` of ``state_cache``, converted to its dtype,
-    and zero the ``[T, H, V]`` output rows of sequences with a null route. A resumed empty slot is untouched."""
+    and zero the ``[T, H, V]`` output rows of sequences with a null route. Leave resumed slots
+    untouched for empty sequences, or in boundary mode for any sequence without a full chunk."""
     size = final_state.shape[1:].numel()
     grid = (len(state_indices) * triton.cdiv(size, _BLOCK),)
     _move_state_tile[grid](
@@ -132,6 +138,7 @@ def scatter_paged_states(
         output.shape[2],
         output.shape[1:].numel(),
         _BLOCK,
+        DEFAULT_CHUNK_SIZE if commit_boundary else 1,
     )
 
 

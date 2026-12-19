@@ -142,7 +142,7 @@ from .ptx import (
     stmatrix,
 )
 from .ragged import make_ragged_tmas
-from .state_checkpoints import CheckpointTensors, checkpoint_row, store_checkpoint
+from .state_checkpoints import CheckpointTensors, checkpoint_row, paged_commit, store_checkpoint, store_on_exit
 from .state_seed import kda_seed_tiles, seed_kda
 from .tmem_tiles import lane_half, load_tmem, pack_operand, store_operand, store_tmem, tmem_tile
 from .umma import SWIZZLE_128B, MmaDesc, desc_opaque, instr_desc, mma_ts_op, smem_desc
@@ -230,11 +230,14 @@ class KdaPrepPrefill(WarpSpecialized):
         *,
         solve_dtype: str,
         state_dtype: str | None = None,
+        commit_boundary: bool = False,
     ):
         if d_k not in HEAD_DIMS:
             raise ValueError(f"the KDA prep prefill serves d_k in {HEAD_DIMS}, got {d_k}")
         if paged_state and not (use_initial_state and store_final_state):
             raise ValueError("paged state routes one pool in and out")
+        if commit_boundary and not paged_state:
+            raise ValueError("a boundary commit writes the paged pool")
         check_operand_dtypes(io, OperandDtypes("tf32", solve_dtype))
         self.io, self.d_k, self.tiles_per_head, self.num_ctas = io, d_k, tiles_per_head, num_ctas
         self.solve_dtype = solve_dtype
@@ -247,6 +250,7 @@ class KdaPrepPrefill(WarpSpecialized):
         # Standalone compiles read these; a bundle's host passes its own tensors (None).
         self.state_dtype = state_dtype
         self.paged_state = paged_state
+        self.commit_boundary = commit_boundary
         self.state_align = state_align
         self.io_dtype = io_t = CUTE_DTYPES[io]
         io_b = io_t.width // 8
@@ -320,10 +324,26 @@ class KdaPrepPrefill(WarpSpecialized):
         flags = f"{int(self.use_initial_state)}{int(self.store_final_state)}{self.paged_state}"
         return (
             f"wd_kda_prep_prefill_{self.io}_k{self.d_k}_t{self.tiles_per_head}_f{flags}"
-            f"{state_align_suffix(self.state_align)}" + solve_suffix(self.io, self.solve_dtype)
+            f"{state_align_suffix(self.state_align)}"
+            + solve_suffix(self.io, self.solve_dtype)
+            + ("_c" if self.commit_boundary else "")
         )
 
     # ---- work decode -------------------------------------------------------------------
+
+    @cute.jit
+    def item_commit(self, params: KdaPrepPrefillParams, batch, seqlen, head_o, row):
+        """The paged pool's boundary-commit target (NOTE [Boundary commit]); uncut items only."""
+        return paged_commit(
+            self.commit_boundary,
+            params.state_out,
+            params.state_indices,
+            params.has_initial_state,
+            batch,
+            seqlen,
+            head_o,
+            row,
+        )
 
     @cute.jit
     def item(self, params: KdaPrepPrefillParams, tile):
@@ -477,6 +497,7 @@ class KdaPrepPrefill(WarpSpecialized):
                     head,
                     v_offset + warp * 16 + lane % 16,
                 )
+                commit = self.item_commit(params, batch, seqlen, head, v_offset + warp * 16 + lane % 16)
                 for local in cutlass.range(write_end - compute_start, unroll=1):
                     rh = raw.wait()
                     rh.access("Diag", read=True, by="threads")
@@ -485,14 +506,9 @@ class KdaPrepPrefill(WarpSpecialized):
                         with self.trace_region("sacc_l.wait"):
                             spin_wait(tstate + SACC_L + ((cum - 1) & 3), ((cum - 1) >> 2) & 1)
                     if local > 0:
-                        store_checkpoint(
-                            checkpoint,
-                            (compute_start + local) * B_T,
-                            state,
-                            lane < 16,
-                            0,
-                            d_k // 2,
-                        )
+                        boundary = (compute_start + local) * B_T
+                        store_checkpoint(checkpoint, boundary, state, lane < 16, 0, d_k // 2)
+                        store_checkpoint(commit, boundary, state, lane < 16, 0, d_k // 2)
                         vals = load_tmem(left)
                         store_operand(left_in, vals, io)
                         cute.arch.fence_view_async_tmem_store()
@@ -611,6 +627,7 @@ class KdaPrepPrefill(WarpSpecialized):
                     head_o,
                     v_offset + value_dim,
                 )
+                commit = self.item_commit(params, batch, seqlen, head_o, v_offset + value_dim)
                 slot, active, load_initial, clear_empty = resolve_paged_state(
                     batch, params.state_indices, params.has_initial_state
                 )
@@ -647,6 +664,7 @@ class KdaPrepPrefill(WarpSpecialized):
                         (compute_start + local) * B_T,
                         seqlen,
                         checkpoint,
+                        commit,
                     )
                 if n_local > 0:
                     with self.trace_region("sacc_r.wait"):
@@ -741,7 +759,7 @@ class KdaPrepPrefill(WarpSpecialized):
             warp_arrive(tstate + Y32)
 
     @cute.jit
-    def cg2_chunk(self, params, raw, tstate, n_ks, n_upd, geo, chunk_start, seqlen, checkpoint):
+    def cg2_chunk(self, params, raw, tstate, n_ks, n_upd, geo, chunk_start, seqlen, checkpoint, commit):
         """A chunk after the first: right state half (b16 operand, diag decay), then Y."""
         lane, ov, pack_col, _vd, tiles = geo
         io = self.io_dtype
@@ -754,6 +772,7 @@ class KdaPrepPrefill(WarpSpecialized):
             spin_wait(tstate + SACC_R + (n_upd & 3), (n_upd >> 2) & 1)
         n_upd += 1
         store_checkpoint(checkpoint, chunk_start, tiles["state"], lane < 16, d_k // 2, d_k // 2)
+        store_checkpoint(commit, chunk_start, tiles["state"], lane < 16, d_k // 2, d_k // 2)
         # The right key half of this warp's 16 value rows.
         right = cute.local_tile(tiles["state"], (d_k // 2, 16), (1, 0))
         vals = load_tmem(right)
@@ -789,7 +808,8 @@ class KdaPrepPrefill(WarpSpecialized):
         owns = final_dst >= 0
         if cutlass.const_expr(self.paged_state > 0):
             owns = owns and active
-        if seqlen > 0:
+        stores, clear_empty = store_on_exit(self.commit_boundary, seqlen, clear_empty)
+        if stores:
             if owns:
                 row = final_dst
                 if cutlass.const_expr(self.paged_state > 0):

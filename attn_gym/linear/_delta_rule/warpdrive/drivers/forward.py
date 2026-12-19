@@ -127,12 +127,13 @@ def chain_launch(
     checkpoints: StateCheckpoints | None,
     state_indices: torch.Tensor | None,
     has_initial_state: torch.Tensor | None,
+    commit_boundary: bool,
 ) -> Callable[[], None]:
     """Bind the allocation-free chain launch, including the paged gather and scatter.
 
     NOTE [Paged piece chain]: the state chain consumes the gathered dense FP32 seeds before
-    the prefill writes final states into the same buffer. The scatter publishes those states
-    through the routes and zeroes null routes' output rows.
+    the prefill writes final states (or complete boundaries in commit mode) into the same buffer.
+    The scatter publishes those states through the routes and zeroes null routes' output rows.
     """
     heads_out = gate.shape[1]
     num_seqs = cu_seqlens.shape[0] - 1
@@ -162,6 +163,6 @@ def chain_launch(
             checkpoint_routes=state_indices if checkpoints is not None else None,
         )
         if pool is not None:
-            scatter_paged_states(final_state, o, cu_seqlens, state_indices, pool, has_initial_state)
+            scatter_paged_states(final_state, o, cu_seqlens, state_indices, pool, has_initial_state, commit_boundary)
 
     return run

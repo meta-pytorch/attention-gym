@@ -194,6 +194,7 @@ def _compile_chain_forward(
     fastmath: bool = True,
     checkpoint_dtype=None,
     save_transitions: bool = False,
+    commit_boundary: bool = False,
 ):
     """Compile the chain forward host for one static config over fake tensors that repeat the
     standalone builds' placeholders.  Absent tensors have a None dtype. ``precision`` holds the
@@ -225,6 +226,7 @@ def _compile_chain_forward(
         num_sm,
         fastmath,
         precision=precision,
+        commit_boundary=commit_boundary,
     )
     static = (
         final_state_dtype is not None,
@@ -253,6 +255,8 @@ def _compile_chain_forward(
         name += f"_ckpt_{checkpoint_dtype.__name__.lower()}"
     if save_transitions:
         name += "_save_m"
+    if commit_boundary:
+        name += "_commit"
 
     extent = cute.sym_int64 if i64 else cute.sym_int
     tensor = partial(make_dynamic_signature_tensor, use_int64_offsets=i64)
@@ -415,13 +419,15 @@ def build_chain_forward(
     fastmath=True,
     checkpoints=None,
     save_transitions=False,
+    commit_boundary=False,
 ):
     """Validate the buffers and return the compiled bundle used by ``run_chain_forward``.
     Dtypes, feature dimensions, state options, chain rows, SM count, offset width, operand
-    precision, fastmath, the checkpoint pool's dtype and ``save_transitions`` (``state_m`` is
-    saved for a backward that may read the last piece's transition) select the build. Slot, head and sequence
-    counts and the piece rule (``span_budget``, NOTE [Length-aware pieces] in ``piece_chain``) are runtime
-    values. With validated ``checkpoints``, the piece that reaches an active route's selected prefix publishes it."""
+    precision, fastmath, the checkpoint pool's dtype, ``commit_boundary`` and ``save_transitions``
+    (``state_m`` is saved for a backward that may read the last piece's transition) select the build.
+    Slot, head and sequence counts and the piece rule (``span_budget``, NOTE [Length-aware pieces] in
+    ``piece_chain``) are runtime values. With validated ``checkpoints``, the piece that reaches an
+    active route's selected prefix publishes it."""
     # The prefill fences its final TMEM state loads only when it stores the final state.
     if checkpoints is not None and final_state is None:
         raise ValueError("chain checkpoints require a final state")
@@ -491,6 +497,7 @@ def build_chain_forward(
         bool(fastmath),
         floating_tensor_dtype(pool),
         bool(save_transitions),
+        bool(commit_boundary),
     )
 
 
