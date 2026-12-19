@@ -3,9 +3,10 @@
 import functools
 import math
 import sys
-from dataclasses import astuple
+from dataclasses import astuple, replace
 from itertools import pairwise
 from types import FunctionType
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -42,6 +43,9 @@ from attn_gym.linear.short_conv.ops import (
     short_conv_paged_forward_op as _paged_forward_op,
 )
 from attn_gym.testing.kda import assert_relative_rms_within, relative_rms_error
+from attn_gym.warpdrive import kernel
+from attn_gym.warpdrive.cache import jit
+from attn_gym.warpdrive.cache.jit import fast_key
 
 
 def test_kda_backward_compatibility_exports():
@@ -1827,6 +1831,50 @@ def test_short_conv_activation_registration_contract():
         activations.register_activation("sourceless", namespace["sourceless"], namespace["sourceless"])
     with pytest.raises(ValueError, match="different implementation"):
         activations.register_activation("tanh-contract", activations._silu, activations._silu_derivative)
+
+
+def test_short_conv_runtime_keys_distinguish_static_choices():
+    config = ShortConvConfig(128, 4, 1)
+    dtype = cute_backend.SHORT_CONV_DTYPES[torch.bfloat16]
+    choices = (
+        config,
+        replace(config, threads=256),
+        replace(config, channels_per_thread=2),
+        replace(config, times_per_block=2),
+        replace(config, times_per_block=True),
+        dtype,
+        dtype._replace(name="other"),
+        dtype._replace(cute_type=cute_backend.SHORT_CONV_DTYPES[torch.float16].cute_type),
+        activations.resolve_activation("silu"),
+        activations.resolve_activation(None),
+    )
+    keys = set(map(fast_key, choices))
+    assert None not in keys
+    assert len(keys) == len(choices)
+
+
+@pytest.mark.parametrize("activation", ["silu", None])
+@torch.inference_mode()
+def test_warm_short_conv_skips_canonical_keys(monkeypatch, activation):
+    x, weight = _inputs(tokens=4, channels=512)
+    state = x.new_zeros(4, 3, 512)
+    slots = torch.arange(4, dtype=torch.int32, device=x.device)
+    offsets = torch.arange(5, dtype=torch.int32, device=x.device)
+    options = {"backend": "warpdrive"}
+
+    def launch():
+        causal_conv1d_decode(x[0], weight, state, state_indices=slots, activation=activation, kernel_options=options)
+        paged_causal_conv1d(x, weight, state, slots, cu_seqlens=offsets, activation=activation, kernel_options=options)
+        causal_conv1d(
+            x, weight, cu_seqlens=offsets, activation=activation, kernel_options=options | {"autotune": False}
+        )
+
+    launch()
+    fallbacks = Mock(wraps=kernel.canonical_key), Mock(wraps=jit._make_runtime_key)
+    monkeypatch.setattr(kernel, "canonical_key", fallbacks[0])
+    monkeypatch.setattr(jit, "_make_runtime_key", fallbacks[1])
+    launch()
+    assert [fallback.call_count for fallback in fallbacks] == [0, 0]
 
 
 def test_short_conv_closure_activations_key_on_captured_values():

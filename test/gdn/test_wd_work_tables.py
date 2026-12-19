@@ -10,11 +10,13 @@ CuTeDSL floor.
 from __future__ import annotations
 
 import math
+from unittest.mock import Mock
 
 import pytest
 import torch
 
 from attn_gym._backends.arch import cuda_runs_sm100_kernels
+from attn_gym.warpdrive.cache import jit
 
 pytestmark = pytest.mark.skipif(
     not cuda_runs_sm100_kernels(),
@@ -420,16 +422,19 @@ def test_checked_split_table_agrees(channels, b_t):
     assert items[:n].tolist() == staged_reference(checked[0], n)
 
 
-def test_split_table_reuses_one_compile_across_runtime_shapes():
+def test_split_table_reuses_one_compile_across_runtime_shapes(monkeypatch):
     """Tokens, sequences and heads are runtime values of one specialization per scan-row
     bucket."""
     w = wt()
     w.compile_split_table.cache_clear()
+    fallback = Mock(wraps=jit._make_runtime_key)
+    monkeypatch.setattr(jit, "_make_runtime_key", fallback)
     cases = [([20000, 50], 2), ([3000, 3000, 7000], 3), ([12345], 2), ([900] * 9, 5)]
     buckets = set()
     for lens, heads in cases:
         gate, cu = split_case(lens, heads, 0, torch.float32, 0.1)
         buckets.add(run_split(gate, cu, 64)[3].static.scan_rows)
     info = w.compile_split_table.cache_info()
+    assert fallback.call_count == 0
     assert info.currsize == len(buckets), info
     assert info.hits + info.misses == len(cases), info
