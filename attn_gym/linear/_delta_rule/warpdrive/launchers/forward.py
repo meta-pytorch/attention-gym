@@ -11,11 +11,12 @@ from attn_gym._backends.arch import (
     device_runs_sm100_kernels,
 )
 from attn_gym._backends.cute import tensor_supports_contiguous_dim, tensor_supports_tma
+from attn_gym._backends.cute.utils import TMA_ALIGNMENT_BYTES
 from attn_gym._cu_seqlens import validate_packed_offsets
 from attn_gym.linear._delta_rule.paged_state import PagedState
 from attn_gym.linear._delta_rule.validation import resolve_scale
 
-from ..drivers.kda import kda_forward
+from ..drivers.kda import PagedForward, kda_forward
 
 _SUPPORTED_IO_DTYPES = (torch.float16, torch.bfloat16)
 
@@ -26,6 +27,40 @@ def validate_available(q: torch.Tensor) -> None:
         raise ValueError("the warpdrive KDA backend requires CUDA tensors")
     if not device_runs_sm100_kernels(q.device):
         raise ValueError(f"the warpdrive KDA backend requires {SM100_KERNELS_REQUIREMENT}")
+
+
+def _validate_operands(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    value: torch.Tensor,
+    gate: torch.Tensor,
+    beta: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+) -> None:
+    """Check the device, shapes, dtypes and layouts the kernels read the operands in."""
+    validate_available(q)
+    if q.ndim != 4 or q.shape[0] != 1 or q.shape[-1] != 128:
+        raise ValueError("q must have shape [1, T, H, 128]")
+    if k.shape != q.shape or gate.shape != q.shape:
+        raise ValueError("k and gate must match q")
+    if value.shape != q.shape:
+        raise ValueError("value must match q")
+    if beta.shape != q.shape[:3]:
+        raise ValueError("beta must have shape [1, T, H]")
+    if q.dtype not in _SUPPORTED_IO_DTYPES or k.dtype != q.dtype or value.dtype != q.dtype:
+        raise TypeError("q, k, and value must share dtype float16 or bfloat16")
+    if gate.dtype != torch.float32 or beta.dtype != torch.float32:
+        raise TypeError("gate and beta must be float32")
+    inputs = (q, k, value, gate, beta)
+    if any(not tensor.is_cuda for tensor in inputs):
+        raise ValueError("all inputs must be CUDA tensors")
+    if any(tensor.device != q.device for tensor in inputs[1:]):
+        raise ValueError("all inputs must be on q.device")
+    if any(not tensor_supports_tma(tensor) for tensor in (q, k, value, gate)):
+        raise TypeError("q, k, value, and gate require a TMA-compatible inner mode")
+    if not tensor_supports_contiguous_dim(beta, alignment_bytes=4):
+        raise TypeError("beta requires a contiguous, element-aligned inner mode")
+    validate_packed_offsets(cu_seqlens, q.device)
 
 
 def run_forward_on_current_device(
@@ -69,31 +104,8 @@ def run_forward_on_current_device(
         raise ValueError("batch_invariant excludes the split schedules")
     initial_state = paged_state.cache if paged_state is not None else state
     scale = resolve_scale(scale, q.shape[-1])
-    validate_available(q)
-    if q.ndim != 4 or q.shape[0] != 1 or q.shape[-1] != 128:
-        raise ValueError("q must have shape [1, T, H, 128]")
-    if k.shape != q.shape or gate.shape != q.shape:
-        raise ValueError("k and gate must match q")
+    _validate_operands(q, k, value, gate, beta, cu_seqlens)
     heads = q.shape[2]
-    if value.shape != q.shape:
-        raise ValueError("value must match q")
-    if beta.shape != q.shape[:3]:
-        raise ValueError("beta must have shape [1, T, H]")
-    if q.dtype not in _SUPPORTED_IO_DTYPES or k.dtype != q.dtype or value.dtype != q.dtype:
-        raise TypeError("q, k, and value must share dtype float16 or bfloat16")
-    if gate.dtype != torch.float32 or beta.dtype != torch.float32:
-        raise TypeError("gate and beta must be float32")
-    inputs = (q, k, value, gate, beta)
-    if any(not tensor.is_cuda for tensor in inputs):
-        raise ValueError("all inputs must be CUDA tensors")
-    if any(tensor.device != q.device for tensor in inputs[1:]):
-        raise ValueError("all inputs must be on q.device")
-    if any(not tensor_supports_tma(tensor) for tensor in (q, k, value, gate)):
-        raise TypeError("q, k, value, and gate require a TMA-compatible inner mode")
-    if not tensor_supports_contiguous_dim(beta, alignment_bytes=4):
-        raise TypeError("beta requires a contiguous, element-aligned inner mode")
-    validate_packed_offsets(cu_seqlens, q.device)
-
     num_sequences = cu_seqlens.shape[0] - 1
     if paged_state is not None:
         if output_final_state:
@@ -132,6 +144,48 @@ def run_forward_on_current_device(
         out=out,
     )
     return output.unsqueeze(0), final_state
+
+
+def plan_paged_forward(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    value: torch.Tensor,
+    gate: torch.Tensor,
+    beta: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    state: PagedState,
+    *,
+    intra_chunk_dtypes: str,
+    batch_invariant: bool,
+    out: torch.Tensor | None,
+) -> PagedForward:
+    """Validate a paged ``run_forward`` and build its driver launch without launching it. ``out``
+    holds the output rows the calls write, or ``None`` for fresh outputs. Raises ``ValueError``,
+    before allocating anything, unless the kernels read the operands as given: in their dtypes and
+    layouts, at the bases ``kda_forward`` keeps."""
+    with torch.cuda.device(q.device):
+        try:
+            _validate_operands(q, k, value, gate, beta, cu_seqlens)
+        except TypeError as error:
+            raise ValueError(f"planned operands must run without a cast or copy: {error}") from error
+        if any(tensor.data_ptr() % TMA_ALIGNMENT_BYTES for tensor in (q, k, value, gate, beta, cu_seqlens)):
+            raise ValueError(f"planned operands need {TMA_ALIGNMENT_BYTES}-byte aligned bases")
+        return PagedForward(
+            q[0],
+            k[0],
+            value[0],
+            gate[0],
+            beta[0],
+            value.new_empty(value.shape[1:]) if out is None else out,
+            cu_seqlens,
+            state.cache,
+            state.indices,
+            state.byte_mask,
+            state.checkpoints,
+            intra_chunk_dtypes=intra_chunk_dtypes,
+            fastmath=True,
+            batch_invariant=batch_invariant,
+        )
 
 
 def run_forward(
@@ -179,4 +233,4 @@ def run_forward(
         )
 
 
-__all__ = ["run_forward", "validate_available"]
+__all__ = ["plan_paged_forward", "run_forward", "validate_available"]

@@ -360,6 +360,32 @@ Warpdrive GDN and KDA without replay store into `out` directly (KDA when Q/K/V a
 BF16). Replay (both families), the fused backend and FP32-input KDA copy their result into `out`
 once.
 
+### Planned paged KDA calls
+
+A serving engine calls `paged_chunk_kda` once per layer per step with the same tensor layout, and
+validating it can cost more host time than enqueuing the kernels. `paged_chunk_kda_plan` takes
+the call's arguments (without `replay_state`), runs its validation once and returns a
+`PagedChunkKdaPlan`; pass it as `paged_chunk_kda(..., plan=plan)`. A planned call checks that
+every tensor keeps the plan's type, shape, strides, dtype, device and base alignment, and that the
+same optional arguments are given, raising `ValueError` naming the first that differs. It still
+checks pool aliasing and `out` storage before any state moves. Planning raises `ValueError`, before
+allocating anything, when the call would not run warpdrive on its operands as given (a cast, copy
+or dense-batch packing) or passes a tensor subclass, a non-strided tensor or a lazily negated view.
+
+The plan owns its scratch, allocated on the stream that built it. Calls of one plan must be
+stream-ordered, counting CUDA graph replays; use one plan per concurrent stream. Before a first
+call on another stream, make that stream wait on the building stream. Keep the plan alive until
+its last call's work completes, and as long as any graph that captured a call. Plans run eagerly,
+outside `torch.compile` and dispatch modes.
+
+```python
+plan = paged_chunk_kda_plan(q, k, v, gate, beta, pool, slots, cu_seqlens=cu, out=out)
+for layer in layers:  # each layer refills q, k, v, gate, beta and out in place
+    paged_chunk_kda(q, k, v, gate, beta, layer.pool, slots, cu_seqlens=cu, out=out, plan=plan)
+```
+
+Every layer here passes a pool of the same layout; a different pool layout needs its own plan.
+
 ## Gate Transforms
 
 `gate_transform` turns a raw gate projection into the FP32 natural-log decay consumed by the
@@ -952,6 +978,10 @@ Paged chunk and replay execution use `True`.
 ::: attn_gym.linear.chunk_kda
 
 ::: attn_gym.linear.paged_chunk_kda
+
+::: attn_gym.linear.paged_chunk_kda_plan
+
+::: attn_gym.linear.PagedChunkKdaPlan
 
 ::: attn_gym.linear.recurrent_kda
 

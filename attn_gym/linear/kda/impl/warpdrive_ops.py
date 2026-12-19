@@ -244,6 +244,11 @@ def _packed_fwd_paged_cuda(
     )
 
 
+def plan_paged_forward(q, *args, **kwargs):
+    """Build a paged forward's driver launch without running it (``launchers.forward``)."""
+    return _backend(q).plan_paged_forward(q, *args, **kwargs)
+
+
 def _packed_bwd_cuda(
     q,
     k,
@@ -540,5 +545,6 @@ __all__ = [
     "chunk_warpdrive_packed_fwd_op",
     "chunk_warpdrive_packed_fwd_paged_op",
     "chunk_warpdrive_packed_local_bwd_op",
+    "plan_paged_forward",
     "validate_warpdrive_available",
 ]

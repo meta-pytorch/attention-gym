@@ -14,11 +14,13 @@ from attn_gym.linear._delta_rule.replay import copy_replay_tails
 from attn_gym.linear.gdn import chunk_gdn, paged_chunk_gdn, recurrent_gdn, recurrent_gdn_decode
 from attn_gym.linear.kda import (
     KernelOptions,
+    PagedChunkKdaPlan,
     active_token_mask,
     chunk_kda,
     mask_inactive_token_gradients,
     mask_inactive_tokens,
     paged_chunk_kda,
+    paged_chunk_kda_plan,
     recurrent_kda,
     recurrent_kda_decode,
 )
@@ -41,8 +43,10 @@ if TYPE_CHECKING:
     from attn_gym.linear.short_conv import register_activation
 
 KDA_OPS = [
+    "PagedChunkKdaPlan",
     "chunk_kda",
     "paged_chunk_kda",
+    "paged_chunk_kda_plan",
     "recurrent_kda",
     "recurrent_kda_decode",
 ]

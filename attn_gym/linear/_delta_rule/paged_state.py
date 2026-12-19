@@ -140,6 +140,12 @@ def overlaps_any(tensor: torch.Tensor, others: Iterable[torch.Tensor | None]) ->
     return False
 
 
+def validate_pool_aliasing(cache: torch.Tensor, read_only: Iterable[torch.Tensor | None]) -> None:
+    """Reject a state pool that may share a byte with a read-only operand. Reads data pointers."""
+    if overlaps_any(cache, read_only):
+        raise ValueError("the paged state pool must not alias read-only inputs")
+
+
 def validate_paged_output_alignment(out: torch.Tensor) -> None:
     """Check that paged output rows ``out`` (``[tokens, H, V]``) have the 16-byte aligned base and
     token stride the kernels store through. Reads the data pointer: call it on a real tensor."""
@@ -204,6 +210,7 @@ __all__ = [
     "validate_has_initial_state",
     "validate_paged_output_alignment",
     "validate_paged_output_storage",
+    "validate_pool_aliasing",
     "validate_sequence_vector",
     "validate_state_indices",
     "validate_state_pool",
