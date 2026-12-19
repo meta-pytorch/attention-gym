@@ -13,6 +13,7 @@ import torch
 
 pytest.importorskip("cutlass.cute")
 
+from attn_gym.testing.compile_cache import FakeCompiled
 from attn_gym.warpdrive import (
     AtomicPersistent,
     ClusterLaunchControl,
@@ -21,7 +22,7 @@ from attn_gym.warpdrive import (
     RoleConfig,
     SingleCta,
 )
-from attn_gym.warpdrive.cache import CacheInfo, CompileTarget, compile_many, get_compile_target
+from attn_gym.warpdrive.cache import CacheInfo, CompileTarget, compile_many, get_compile_target, jit_cache
 from attn_gym.warpdrive.cache import _key as cute_key
 from attn_gym.warpdrive.cache.target import compile_target_scope
 from attn_gym.warpdrive.examples.gemm import Gemm, compile_gemm, gemm
@@ -220,6 +221,72 @@ def test_reused_kernel_is_served_from_its_memo(requires_blackwell, monkeypatch):
     with compile_target_scope(target):
         assert compile_gemm(op) is other_fn
     assert compile_gemm(op) is fn and len(keys) == 5
+
+
+def test_frozen_launch_settings_use_typed_keys_unless_they_need_canonicalization():
+    import cutlass
+
+    from attn_gym.warpdrive.cache.jit import fast_key
+
+    @dataclasses.dataclass(frozen=True)
+    class Setting:
+        value: object = dataclasses.field(compare=False)
+
+    class Custom(Setting):
+        def __cute_cache_key__(self):
+            return (self.value, "extra")
+
+    settings = (
+        *(AtomicPersistent(), ClusterLaunchControl(), SingleCta(), CtaPair(), Setting(1), Setting(True)),
+        *(cutlass.Float32, cutlass.BFloat16, cutlass.Int32, Setting(cutlass.Float16)),
+    )
+    keys = set(map(fast_key, settings))
+    assert None not in keys
+    assert len(keys) == len(settings)
+    assert fast_key(Setting(2)) != fast_key(Setting(1))
+    assert fast_key(Setting([1])) is None
+    assert fast_key(Setting(lambda: 1)) is None
+    assert fast_key(Custom(1)) is None
+
+
+def test_positional_tuples_cannot_alias_keyword_arguments():
+    class ConfiguredGemm(Gemm):
+        def __init__(self, shape, options):
+            super().__init__()
+
+    positional = ConfiguredGemm.get_or_build((1,), (("options", 2),))
+    assert ConfiguredGemm.get_or_build(1, options=2) is not positional
+
+
+class SettingGemm(Gemm):
+    def __init__(self, setting):
+        self.setting = setting
+        super().__init__()
+
+
+@dataclasses.dataclass(frozen=True)
+class Setting:
+    value: object
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [(1, True), (0.0, -0.0), (Setting(1), Setting(True)), ([1], [True])],
+    ids=["bool_int", "signed_zero", "frozen_bool_int", "list_bool_int"],
+)
+def test_constructor_values_equal_across_types_build_and_compile_apart(isolated_cache, first, second):
+    """1 and True or 0.0 and -0.0 are different constructor calls, through get_or_build and
+    the compile cache, whether typed keys or canonicalization key them."""
+
+    @jit_cache
+    def compile_setting(op: SettingGemm) -> FakeCompiled:
+        return FakeCompiled(repr(op.setting))
+
+    kernels = [SettingGemm.get_or_build(value) for value in (first, second)]
+    assert kernels[0] is not kernels[1]
+    for value in (first, second, first, second):
+        assert compile_setting(SettingGemm.get_or_build(value))() == repr(value)
+    assert compile_setting.cache_info() == CacheInfo(hits=2, misses=2, currsize=2)
 
 
 def test_get_or_build_reuses_one_kernel_per_constructor_call():

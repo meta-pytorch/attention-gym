@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import dataclasses
+import enum
 import gc
 import importlib.util
+import math
 import multiprocessing
 import os
+import random
 import shutil
 import struct
 import subprocess
@@ -11,10 +15,13 @@ import sys
 import threading
 import time
 import weakref
+from collections import deque, namedtuple
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import NamedTuple
 
 import pytest
+import torch
 
 from attn_gym.testing.compile_cache import (
     CompileConfig,
@@ -242,6 +249,289 @@ def test_runtime_cache_preserves_scalar_representation(isolated_cache, first, se
     for value in (first, second, first, second):
         assert compile_kernel(value)() == describe(value)
     assert compile_kernel.cache_info() == cute_cache.CacheInfo(hits=2, misses=2, currsize=2)
+
+
+class Scale(float):
+    """A float whose code-generation mode is not part of its value."""
+
+    def __new__(cls, value: float, mode: str):
+        scale = super().__new__(cls, value)
+        scale.mode = mode
+        return scale
+
+    def __cute_cache_key__(self) -> tuple[float, str]:
+        return (float(self), self.mode)
+
+
+class FloatLike(float):
+    pass
+
+
+@dataclasses.dataclass(frozen=True)
+class Frozen:
+    value: object
+
+
+@dataclasses.dataclass(frozen=True, eq=False)
+class Unequal:
+    value: object
+
+
+@dataclasses.dataclass
+class Mutable:
+    value: object
+
+
+@dataclasses.dataclass(frozen=True)
+class Keyed:
+    value: object
+
+    def __cute_cache_key__(self) -> tuple:
+        return (self.value, "keyed")
+
+
+class Pair(NamedTuple):
+    value: object
+
+
+class OtherPair(Pair):
+    """Inherits the fields of Pair: only the class tells the two apart."""
+
+
+class Format(namedtuple("Format", "name bits"), enum.Enum):
+    """Enum members that are also named tuples, with equal names but different fields."""
+
+    HALF = ("f", 16)
+    SINGLE = ("f", 32)
+
+
+class Loose(enum.Enum):
+    """Members equal by case-insensitive value, as a string mixin can make them."""
+
+    ONE = "tf32"
+    TWO = "TF32"
+
+    def __eq__(self, other):
+        return isinstance(other, Loose) and self.value.lower() == other.value.lower()
+
+    def __hash__(self):
+        return hash(self.value.lower())
+
+
+class Options(enum.IntFlag):
+    FAST = 1
+
+
+class LooseMeta(type):
+    """Makes every class it creates equal, so only identity or name tells them apart."""
+
+    def __eq__(cls, other):
+        return isinstance(other, LooseMeta)
+
+    def __hash__(cls):
+        return 0
+
+
+class LooseA(metaclass=LooseMeta):
+    pass
+
+
+class LooseB(metaclass=LooseMeta):
+    pass
+
+
+@dataclasses.dataclass(frozen=True)
+class LooseRecordA(metaclass=LooseMeta):
+    value: object
+
+
+@dataclasses.dataclass(frozen=True)
+class LooseRecordB(metaclass=LooseMeta):
+    value: object
+
+
+class UnhashableMeta(type):
+    __hash__ = None
+
+
+@dataclasses.dataclass(frozen=True)
+class UnhashableRecord(metaclass=UnhashableMeta):
+    value: object
+
+
+@dataclasses.dataclass(frozen=True)
+class Hooked:
+    """Supplies its field as its in-memory key, so the key's types must stay tagged."""
+
+    value: object
+
+    def __cute_runtime_key__(self) -> object:
+        return self.value
+
+
+class Pinned(Pair):
+    """A named tuple whose instances can carry their own keys."""
+
+    def __cute_runtime_key__(self) -> object:
+        return self.value
+
+
+def _self_keyed(key: int) -> Pinned:
+    pinned = Pinned(0)
+    pinned.__cute_cache_key__ = pinned.__cute_runtime_key__ = lambda: key
+    return pinned
+
+
+class StaticHook:
+    @staticmethod
+    def __cute_runtime_key__() -> None:
+        return None
+
+
+@dataclasses.dataclass(frozen=True)
+class Plane:
+    first: object
+    second: object
+
+
+class Point(Plane):
+    """An undecorated subclass, whose instances accept attributes that are not fields."""
+
+
+def _without_fields() -> Point:
+    point = Point(1, 2)
+    point.__dataclass_fields__ = {}
+    return point
+
+
+class SelfState:
+    """Pickles itself as its own state, a cycle only pickle's memo resolves."""
+
+    def __getstate__(self):
+        return (self,)
+
+    def __setstate__(self, state):
+        pass
+
+
+def _cyclic_deque() -> deque:
+    cycle = deque()
+    cycle.append(cycle)
+    return cycle
+
+
+def _typed_canonical(value) -> tuple:
+    """The canonical key with every leaf's type spelled out: 1 and True or 0.0 and -0.0 differ."""
+
+    def typed(part):
+        if type(part) is tuple:
+            return tuple(map(typed, part))
+        return (type(part).__module__, type(part).__qualname__, repr(part))
+
+    return typed(cute_key.canonical_key(value))
+
+
+def _key_fuzz_values() -> list:
+    """Admitted and rejected values, alone and nested in tuples and records."""
+    leaves = [
+        *(0, 1, True, False, 0.0, -0.0, 1.0, math.nan, "a", "", None, b"a", torch.float32, torch.bfloat16),
+        *(FloatLike(1.0), FloatLike(-0.0), Scale(1.0, "exp"), Scale(1.0, "exp2")),
+        *(Loose.ONE, Loose.TWO, Options(2), Options(4), Format.HALF, Format.SINGLE),
+        *(int, bool, Pair, LooseA, LooseB),
+        *([1], [True], {1: "a"}, {True: "a"}, _cyclic_deque(), SelfState()),
+        *(_self_keyed(1), _self_keyed(2), StaticHook(), Point(1, 2), _without_fields()),
+    ]
+    records = [Pair, OtherPair, Frozen, Unequal, Mutable, Keyed, Hooked, LooseRecordA, LooseRecordB, UnhashableRecord]
+    rng = random.Random(0)
+
+    def value(depth: int):
+        if depth == 0 or rng.random() < 0.3:
+            return rng.choice(leaves)
+        if rng.random() < 0.3:
+            return tuple(value(depth - 1) for _ in range(rng.randrange(3)))
+        return rng.choice(records)(value(depth - 1))
+
+    return leaves + [value(3) for _ in range(4000)]
+
+
+def test_equal_fast_keys_imply_equal_canonical_keys():
+    """A typed in-memory key never merges values whose canonical keys differ."""
+    canonical_by_key: dict = {}
+    for value in _key_fuzz_values():
+        key = cute_cache.fast_key(value)
+        if key is not None:
+            canonical_by_key.setdefault(key, set()).add(_typed_canonical(value))
+    merged = [canonical for canonical in canonical_by_key.values() if len(canonical) > 1]
+    assert not merged, merged[:3]
+    assert len(canonical_by_key) > 100  # the admitted values span many keys
+
+
+def test_fast_key_falls_back_while_cutlass_imports(monkeypatch):
+    """A class seen while ``cutlass`` is only partly imported takes the canonical key."""
+    import types
+
+    cutlass = pytest.importorskip("cutlass")
+    monkeypatch.setitem(sys.modules, "cutlass", types.ModuleType("cutlass"))
+    assert cute_cache.fast_key(cutlass.Float32) is None
+    monkeypatch.setitem(sys.modules, "cutlass", cutlass)
+    assert cute_cache.fast_key(cutlass.Float32) is not None
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        (Frozen(Scale(1.0, "exp")), Frozen(Scale(1.0, "exp2"))),
+        (Pair(Scale(1.0, "exp")), Pair(Scale(1.0, "exp2"))),
+        (Frozen(1), Frozen(True)),
+        (Pair(0.0), Pair(-0.0)),
+        (Pair(1), OtherPair(1)),
+        (Mutable(1), Mutable(True)),
+        (Frozen(Loose.ONE), Frozen(Loose.TWO)),
+        (Frozen(Format.HALF), Frozen(Format.SINGLE)),
+        (Frozen(LooseA), Frozen(LooseB)),
+        (LooseRecordA(1), LooseRecordB(1)),
+        (Frozen(UnhashableRecord(1)), Frozen(UnhashableRecord(2))),
+    ],
+    ids=[
+        "frozen_custom_float",
+        "named_custom_float",
+        "frozen_bool_int",
+        "named_signed_zero",
+        "named_subclass",
+        "mutable",
+        "frozen_equal_enums",
+        "frozen_named_tuple_enums",
+        "frozen_equal_classes",
+        "records_of_equal_classes",
+        "record_of_unhashable_class",
+    ],
+)
+def test_runtime_cache_compiles_nested_static_choices_apart(isolated_cache, first, second):
+    """Records equal by value but not by type, bits or custom key get builds of their own."""
+
+    def describe(value) -> str:
+        return repr(cute_key.canonical_key(value))
+
+    @cute_cache.jit_cache
+    def compile_kernel(value) -> FakeCompiled:
+        return FakeCompiled(describe(value))
+
+    assert describe(first) != describe(second)
+    for value in (first, second, first, second):
+        assert compile_kernel(value)() == describe(value)
+    assert compile_kernel.cache_info() == cute_cache.CacheInfo(hits=2, misses=2, currsize=2)
+
+
+@pytest.mark.parametrize("make_cyclic", [_cyclic_deque, SelfState], ids=["deque", "own_state"])
+def test_cyclic_opaque_arguments_key_and_hit(isolated_cache, make_cyclic):
+    cyclic = make_cyclic()
+
+    @cute_cache.jit_cache
+    def compile_kernel(value) -> FakeCompiled:
+        return FakeCompiled(type(value).__name__)
+
+    assert compile_kernel(cyclic)() == compile_kernel(cyclic)() == type(cyclic).__name__
+    assert compile_kernel.cache_info() == cute_cache.CacheInfo(hits=1, misses=1, currsize=1)
 
 
 def test_uncached_calls_bypass_both_caches(isolated_cache):

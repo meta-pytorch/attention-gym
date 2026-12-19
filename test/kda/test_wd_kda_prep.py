@@ -6,6 +6,7 @@ Runs on the ``[linear]`` CuTeDSL floor.
 from __future__ import annotations
 
 import math
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -176,6 +177,19 @@ def test_kda_prep_ignores_the_next_sequence_past_a_ragged_tail():
     rows = 37 // B_T + 1  # the first sequence's record rows
     for name in ("k_decay", "q_decay", "t", "a", "diag"):
         assert torch.equal(poisoned[name][:rows], clean[name][:rows]), name
+
+
+def test_warm_kda_prep_skips_canonical_keys(monkeypatch):
+    from attn_gym.warpdrive import kernel
+    from attn_gym.warpdrive.cache import jit
+
+    inputs = _inputs((64,), 2, 2, 2, 128, torch.bfloat16, torch.float32, torch.float32)
+    _run(*inputs)
+    fallbacks = Mock(wraps=kernel.canonical_key), Mock(wraps=jit._make_runtime_key)
+    monkeypatch.setattr(kernel, "canonical_key", fallbacks[0])
+    monkeypatch.setattr(jit, "_make_runtime_key", fallbacks[1])
+    _run(*inputs)
+    assert [fallback.call_count for fallback in fallbacks] == [0, 0]
 
 
 def test_kda_prep_reuses_one_compile_across_runtime_shapes():

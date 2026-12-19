@@ -82,6 +82,16 @@ Compile functions take only the kernel: every compile-time choice, operand dtype
 a constructor argument. Keep the objects a kernel's settings hold (cluster, schedules, maps,
 readiness) immutable, as warpdrive's own frozen dataclasses are.
 
+In memory, `get_or_build` and `jit_cache` key a call without canonicalizing it when every
+argument is a scalar of an exact type, a CUTLASS numeric class, an exact tuple, or a named tuple
+or frozen dataclass of a plain class (no enum or other metaclass) without `__cute_cache_key__`,
+recursively. Records key by their type and all fields. Any other value, such as a list, a mutable
+dataclass, an enum, a callable or a subclass of a scalar type, makes the call take the canonical
+key. An object can implement `__cute_runtime_key__()` to return cheap plain data (scalars,
+bytes, tuples) covering every static choice; the cache adds its type, and `None` asks for the
+canonical key. Warpdrive kernels and the built-in short-convolution activations do. These keys
+never change the disk key.
+
 Any `jit_cache` argument can opt in: a first argument with a `__cute_memo__` dict attribute,
 which the object replaces whenever anything its key reads changes.
 
