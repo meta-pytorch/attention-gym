@@ -259,9 +259,9 @@ Two SMEM handoffs get a default proxy fence:
 A proxy fence acts only in its issuing thread. Every reading/writing thread must run it
 before arrival, including every lane before a `Warps` arrival. See PTX's Memory Consistency
 Model ("Proxies" and the causality axiom) and tcgen05 "Shared Memory Accesses".
-The fence is still required across CTAs and does not change `remote_scope`
-([Memory scope](clusters.md#memory-scope)). TMA stage releases still default to `"cta"`,
-as in CUTLASS.
+Across CTAs the fence is still required, in addition to cluster release/acquire.
+Buffered `Threads/Warps -> Umma` and multicast `Tma -> Threads/Warps` derive
+`remote_scope="cluster"` even if you replace a fence. See [Memory scope](clusters.md#memory-scope).
 
 Use `release_fence=()` only when consumers make no generic access to the filled storage
 (for example, they only issue TMA stores or MMAs), or every reader calls
