@@ -9,7 +9,8 @@ import torch.nn.functional as F
 pytest.importorskip("triton")
 
 from attn_gym.linear import SpecDecodeCheckpoints, recurrent_gdn, recurrent_gdn_decode
-from attn_gym.linear._delta_rule.decode import _spec_decode_launch_config
+from attn_gym.linear._delta_rule.decode import _decode_launch_config, _spec_decode_launch_config
+from attn_gym.linear._delta_rule.recurrent import GateKind
 from attn_gym.linear.gdn.ops import recurrent_decode_op, recurrent_spec_decode_op
 from attn_gym.testing import strided_state_pool
 
@@ -186,7 +187,14 @@ def test_blackwell_bf16_decode_reuses_kernels_across_batches(triton_compiles):
     pool = inputs["state_cache"]
     initial = pool.clone()
     expected, expected_pool = reference_decode(inputs)
+    capability = torch.cuda.get_device_capability()
+    configs = set()
     for batch in (1, 16, 31, 32, 33, 47, 48):
+        configs.add(
+            _decode_launch_config(
+                batch, 32, 128, 128, torch.bfloat16, torch.bfloat16, capability, GateKind.SCALAR, supports_maxnreg=True
+            )
+        )
         pool.copy_(initial)
         output = recurrent_gdn_decode(
             inputs["packed_qkv"][:batch],
@@ -200,8 +208,8 @@ def test_blackwell_bf16_decode_reuses_kernels_across_batches(triton_compiles):
         torch.testing.assert_close(output[0].float(), expected[:batch], rtol=3e-2, atol=3e-2)
         torch.testing.assert_close(pool[1 : batch + 1], expected_pool[1 : batch + 1], rtol=3e-2, atol=3e-2)
 
-    # One binary for each existing (BV, warps): (8, 4), (8, 1), and (16, 1), not per batch.
-    assert triton_compiles["_recurrent_delta_rule_decode_kernel"] == 3
+    # One binary per launch configuration, not per batch.
+    assert triton_compiles["_recurrent_delta_rule_decode_kernel"] == len(configs)
 
 
 def test_decode_readout_uses_unrounded_state():
@@ -244,10 +252,29 @@ def test_decode_readout_uses_unrounded_state():
     torch.testing.assert_close(pool, expected_pool, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize(
+    "decode_kwargs",
+    [
+        pytest.param({}, id="generic"),
+        # Pipelined value tiles on B200/GB200.
+        pytest.param(
+            {
+                "heads": 192,
+                "key_heads": 96,
+                "key_dim": 128,
+                "value_dim": 128,
+                "dtype": torch.bfloat16,
+                "state_dtype": torch.bfloat16,
+            },
+            id="bf16-128",
+        ),
+    ],
+)
 @pytest.mark.parametrize("batch_invariant", [False, True])
-def test_decode_padding_and_fresh_slots(batch_invariant: bool):
+def test_decode_padding_and_fresh_slots(batch_invariant: bool, decode_kwargs: dict[str, object]):
     """Nonpositive slots produce zero output; fresh slots start from zero and overwrite."""
-    inputs = make_decode_inputs()
+    inputs = make_decode_inputs(**decode_kwargs)
+    tolerance = 1e-5 if inputs["state_cache"].dtype is torch.float32 else 2e-2
     inputs["state_indices"] = torch.tensor([0, 2, 4], device="cuda", dtype=torch.int32)
     has_initial_state = torch.tensor([True, False, True], device="cuda")
     original_pool = inputs["state_cache"].clone()
@@ -269,8 +296,9 @@ def test_decode_padding_and_fresh_slots(batch_invariant: bool):
     )
 
     torch.testing.assert_close(output[0, 0], torch.zeros_like(output[0, 0]), rtol=0, atol=0)
-    torch.testing.assert_close(output[0].float(), expected_output, rtol=1e-5, atol=1e-5)
-    torch.testing.assert_close(inputs["state_cache"][2], expected_pool[2], rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(output[0].float(), expected_output, rtol=tolerance, atol=tolerance)
+    torch.testing.assert_close(inputs["state_cache"][2], expected_pool[2], rtol=tolerance, atol=tolerance)
+    torch.testing.assert_close(inputs["state_cache"][4], expected_pool[4], rtol=tolerance, atol=tolerance)
     preserved = [0, 1, 3, 5]
     torch.testing.assert_close(inputs["state_cache"][preserved], original_pool[preserved], rtol=0, atol=0)
 
@@ -371,6 +399,17 @@ def test_decode_custom_op_registration(state_dtype: torch.dtype):
                 "dtype": torch.bfloat16,
             },
             id="blackwell",
+        ),
+        pytest.param(
+            {
+                "batch": 3,
+                "heads": 192,
+                "key_heads": 96,
+                "key_dim": 128,
+                "value_dim": 128,
+                "dtype": torch.bfloat16,
+            },
+            id="blackwell-pipelined",
         ),
     ],
 )

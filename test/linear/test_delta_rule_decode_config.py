@@ -5,7 +5,7 @@ import torch
 
 pytest.importorskip("triton")
 
-from attn_gym.linear._delta_rule.decode import _decode_launch_config
+from attn_gym.linear._delta_rule.decode import DecodeLaunch, _decode_launch_config
 from attn_gym.linear._delta_rule.recurrent import GateKind
 
 
@@ -42,7 +42,7 @@ def test_decode_launch_config(
         (major, 0),
         gate_kind,
         supports_maxnreg=True,
-    ) == (*expected, False, None)
+    ) == DecodeLaunch(*expected)
 
 
 @pytest.mark.parametrize(
@@ -50,7 +50,13 @@ def test_decode_launch_config(
     [
         (32, 32, 3, torch.bfloat16, torch.bfloat16, GateKind.SCALAR, (8, 1, False, None)),
         (33, 32, 3, torch.bfloat16, torch.bfloat16, GateKind.SCALAR, (16, 1, True, None)),
-        (33, 32, 0, torch.bfloat16, torch.bfloat16, GateKind.SCALAR, (16, 1, False, None)),
+        (4, 32, 0, torch.bfloat16, torch.bfloat16, GateKind.SCALAR, (8, 2, False, None)),
+        (5, 32, 0, torch.bfloat16, torch.bfloat16, GateKind.SCALAR, (16, 2, False, None)),
+        (15, 32, 0, torch.bfloat16, torch.bfloat16, GateKind.SCALAR, (16, 2, False, None)),
+        (16, 32, 0, torch.bfloat16, torch.bfloat16, GateKind.SCALAR, (8, 1, False, None, 4)),
+        (64, 8, 0, torch.bfloat16, torch.bfloat16, GateKind.SCALAR, (8, 1, False, None, 4)),
+        (16, 32, 0, torch.bfloat16, torch.float32, GateKind.SCALAR, (8, 1, False, None)),
+        (33, 32, 0, torch.bfloat16, torch.float32, GateKind.SCALAR, (16, 1, False, None)),
         (33, 32, 3, torch.bfloat16, torch.float32, GateKind.SCALAR, (16, 1, False, None)),
         (33, 32, 3, torch.float16, torch.bfloat16, GateKind.SCALAR, (16, 1, False, None)),
         (32, 32, 3, torch.bfloat16, torch.bfloat16, GateKind.VECTOR, (8, 1, False, None)),
@@ -71,22 +77,19 @@ def test_blackwell_decode_dispatch(
     qkv_dtype: torch.dtype,
     state_dtype: torch.dtype,
     gate_kind: GateKind,
-    expected: tuple[int, int, bool, int | None],
+    expected: tuple[int, ...],
 ):
-    assert (
-        _decode_launch_config(
-            batch,
-            heads,
-            128,
-            128,
-            qkv_dtype,
-            state_dtype,
-            (10, minor),
-            gate_kind,
-            supports_maxnreg=True,
-        )
-        == expected
-    )
+    assert _decode_launch_config(
+        batch,
+        heads,
+        128,
+        128,
+        qkv_dtype,
+        state_dtype,
+        (10, minor),
+        gate_kind,
+        supports_maxnreg=True,
+    ) == DecodeLaunch(*expected)
 
 
 @pytest.mark.parametrize(
@@ -94,7 +97,7 @@ def test_blackwell_decode_dispatch(
     [(64, 128, True), (128, 64, True), (128, 128, False)],
 )
 def test_kda_cap_requires_measured_dimensions_and_backend(key_dim: int, value_dim: int, supports_maxnreg: bool):
-    _, _, _, maxnreg = _decode_launch_config(
+    launch = _decode_launch_config(
         33,
         32,
         key_dim,
@@ -105,4 +108,4 @@ def test_kda_cap_requires_measured_dimensions_and_backend(key_dim: int, value_di
         GateKind.VECTOR,
         supports_maxnreg=supports_maxnreg,
     )
-    assert maxnreg is None
+    assert launch.maxnreg is None
