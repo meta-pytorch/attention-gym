@@ -48,9 +48,21 @@ CUTE_DSL_ARCH=sm_100a .venv/bin/python -m pytest -q test/warpdrive/test_formal_s
 
 ## Review record
 
-- **Verdict:** changes required, addressed in `027045c9` and `0f7dc931`, re-review pending.
-- **Statement revision:** `47379f31`; reviewed by an independent agent, not the proof
-  author, following [SpecReview.md](SpecReview.md).
-- **Source:** `storage.py:allocate` at `b29aa08f`; allocator placement excluded.
-- **Evidence:** build and CPU comparisons passed, now including the profile and contract.
-  `wholeBlocks` witnesses SW128; `notContiguous` refutes a no-padding requirement.
+- **Verdict:** accepted for [static, zero-offset, byte-addressable views with one non-unit
+  stage leaf, plain or `S<3,4,3>`, caller-supplied root address and stage alignment; grade H].
+  Independent re-review, not by the proof author, following [SpecReview.md](SpecReview.md),
+  2026-12-19 at `b63a5b11`. The first review required changes.
+- **Statement revision:** `47379f31`, unchanged since the first review.
+- **Source:** `storage.py` at `b63a5b11`. `7ad1e547` changed `allocate` after the `b29aa08f`
+  pin above: `_swizzle_preserves_alignment` replaced the element-misalignment guard. Old and
+  new guards both accept every plain layout and every `S<3,4,3>` layout with elements of at
+  most 16 bytes, so the modeled rows are unaffected. Allocator placement stays excluded.
+- **Required items closed:** the test now proves `Profile` and `Contract` for the three
+  certified allocations and refutes `Profile` for the short pitch and the singleton;
+  `wholeBlocks` instantiates SW128 at base 128; the pin is reachable; the grade is H.
+  `notContiguous` is the wrong-contract control.
+- **Evidence:** `lake build` passed, with `stageContract` on standard axioms only.
+  `test_formal_smem_stages.py` passed without skips.
+- **Open, not blocking:** move the source pin above to `7ad1e547`. `Profile.depth` is still
+  unnecessary: the singleton is rejected by `stage`, not by `depth`. The test's `Profile`
+  instances sit at base zero, so only `wholeBlocks` exercises a nonzero `align ∣ base`.
