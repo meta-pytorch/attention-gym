@@ -122,6 +122,9 @@ def chain_forward_host(
         work_items_summary,
         scheduler_all,
         stream,
+        # The summary and prefill each run a CTA per SM: up to one row per SM, order cannot
+        # shorten the critical path, so the tables skip the sort.
+        num_ctas=prefill_op.num_ctas,
     )
     summary_op.launch(
         k,
