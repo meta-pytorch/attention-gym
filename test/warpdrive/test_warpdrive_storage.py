@@ -88,6 +88,10 @@ class StorageToy(WarpSpecialized):
         y_layout = cute.make_layout((y_rows, stages))
         if cutlass.const_expr(self.mode == "rank1_layout"):
             x_layout = y_layout = cute.make_layout(stages)
+        if cutlass.const_expr(self.mode == "negative_tile"):
+            x_layout = cute.make_layout((32, stages), stride=(-1, 32))
+        if cutlass.const_expr(self.mode == "negative_stage"):
+            y_layout = cute.make_layout((32, stages), stride=(1, -32))
         self.kernel.set_name_prefix("warpdrive_storage_toy")
         self.kernel(out, outf, n, x_layout, y_layout).launch(
             grid=(1, 1, 1), block=(self.num_threads, 1, 1), stream=stream
@@ -130,6 +134,8 @@ def test_buffer_views_project_each_handles_stage(requires_blackwell):
         ("missing_layout", r"needs a layout for each smem_plan buffer \['X', 'Y'\]"),
         ("rank1_layout", r"channel ch buffer 'X': a rank-1 layout is all stage mode"),
         ("overlap_too_big", r"SMEM buffer Y \(768 B\) overlaps X, which has only 384 B"),
+        ("negative_tile", r"SMEM buffer X: layout reaches 31 elements before"),
+        ("negative_stage", r"SMEM buffer Y: layout reaches 64 elements before"),
     ],
 )
 def test_storage_trace_time_errors(mode, message):

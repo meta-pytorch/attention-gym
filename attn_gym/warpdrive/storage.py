@@ -163,6 +163,12 @@ def allocate(smem, buf: SmemBuffer, layout, resolved: dict) -> ResolvedBuffer:
             f"SMEM buffer {buf.name}: composed layout offset {offset} ({offset * width} bits) is not byte-aligned"
         )
     offset_bytes = (offset * width) // 8
+    # cosize counts the distance spanned by negative strides, but does not move
+    # the origin. Only a composed offset can put those coordinates inside the root.
+    modes = zip(cute.flatten((outer.shape,)), cute.flatten((outer.stride,)))
+    before = sum((n - 1) * -d for n, d in modes if isinstance(n, int) and isinstance(d, int) and d < 0)
+    if before > offset:
+        raise ProtocolError(f"SMEM buffer {buf.name}: layout reaches {before - offset} elements before the allocation")
     cosize = cute.cosize(outer)
     span_elems = (offset + cosize) if isinstance(cosize, int) else None
     nbits = span_elems * width if span_elems is not None else None
