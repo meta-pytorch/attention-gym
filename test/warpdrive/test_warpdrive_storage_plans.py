@@ -12,7 +12,7 @@ import cutlass
 from cutlass import cute
 from cutlass._mlir import ir
 
-from attn_gym.warpdrive import Ring, SmemPlan, StageView, TmemPlan, alias
+from attn_gym.warpdrive import ProtocolError, Ring, SmemPlan, StageView, TmemPlan, alias
 from attn_gym.warpdrive.compat import SmemAllocator
 from attn_gym.warpdrive.examples.gemm import Gemm
 from attn_gym.warpdrive.storage import allocate, project, stage_extent
@@ -61,6 +61,30 @@ def test_gemm_barrier_words_across_warp_boundaries():
         runs = op._barrier_init_runs(plan)
         assert all(0 < length <= 32 for _, length, _ in runs)
         assert [(offset + lane, ranks[0]) for offset, length, ranks in runs for lane in range(length)] == words
+
+
+@pytest.mark.parametrize(
+    "align, stride, offset, aligned",
+    [
+        (128, 4, 0, True),  # byte offsets 0, 4, 16, 20 swap the last two elements
+        (128, 2, 0, False),  # byte 8 becomes byte 10
+        (128, 3, 0, False),  # byte 12 is unsafe even though the final byte offset, 16, is safe
+        (128, 4, 1, False),  # offset and first stride together reach byte 8
+        (8, 4, 0, False),  # the base address itself can have bit 3 set
+    ],
+)
+def test_swizzle_alignment_accounts_for_padding_and_base(align, stride, offset, aligned):
+    with ir.Context(), ir.Location.unknown():
+        module = ir.Module.create()
+        with ir.InsertionPoint(module.body):
+            buf = SmemPlan().buffer("X", cutlass.Int32, align=align)
+            outer = cute.make_layout((2, 2), stride=(1, stride))
+            layout = cute.make_composed_layout(cute.make_swizzle(2, 1, 2), offset, outer)
+            if aligned:
+                assert allocate(SmemAllocator(), buf, layout, {}).nbytes == 24
+            else:
+                with pytest.raises(ProtocolError, match="can misalign 4-byte elements"):
+                    allocate(SmemAllocator(), buf, layout, {})
 
 
 def test_smem_stage_footprints_and_cross_stage_diagnostic():

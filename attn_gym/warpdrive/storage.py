@@ -16,8 +16,9 @@ Both use ``h.index``; there is no separate cursor.
 
 ``overlaps=`` reuses another buffer's bytes without adding to SMEM accounting. Several
 channels may bind one buffer. Each CTA owns a copy at the same offset, including in a
-CTA pair where 2-CTA MMA reads the peer's operands. A binding can imply a proxy fence
-for a thread-to-UMMA handoff, but does not publish ordinary memory to a peer CTA.
+CTA pair where 2-CTA MMA reads the peer's operands. Buffered Threads/Warps-to-UMMA
+handoffs default to a proxy fence and cluster-scope ordering so the pair's MMA issuer
+sees both CTAs' writes. Binding does not supply peer addressing.
 """
 
 from __future__ import annotations
@@ -159,6 +160,31 @@ def _swizzle_block_bytes(swizzle) -> int | None:
     return 1 << (swizzle.num_base + max(0, -swizzle.num_shift) + swizzle.num_bits)
 
 
+def _swizzle_preserves_alignment(swizzle, block: int, elem: int, align: int, origin: int, modes: tuple) -> bool:
+    if block == 1 or swizzle.num_shift <= 0:
+        return True
+    # The source bits XORed into the byte lane of an element must stay zero:
+    # every byte address modulo period must be below limit.
+    limit = 1 << (swizzle.num_base + swizzle.num_shift)
+    period = min(block, elem) << swizzle.num_shift
+    if limit >= period or elem >= period:
+        return True
+    if align % period:
+        return False
+    # The safe interval spans at most half a period, so any two safe neighbors
+    # differ by the signed residue of their stride. Bound the resulting linear
+    # layout at its two extreme corners, including carries between modes.
+    lo = hi = origin * elem % period
+    half = period // 2
+    for n, stride in modes:
+        if not isinstance(n, int) or not isinstance(stride, int):
+            return False
+        step = (stride * elem + half) % period - half
+        lo += (n - 1) * min(0, step)
+        hi += (n - 1) * max(0, step)
+    return 0 <= lo and hi < limit
+
+
 def allocate(smem, buf: SmemBuffer, layout, resolved: dict) -> ResolvedBuffer:
     """Allocate or alias one buffer and record its byte layout."""
     outer, inner, offset = split_layout(layout)
@@ -173,7 +199,7 @@ def allocate(smem, buf: SmemBuffer, layout, resolved: dict) -> ResolvedBuffer:
     offset_bytes = (offset * width) // 8
     # cosize counts the distance spanned by negative strides, but does not move
     # the origin. Only a composed offset can put those coordinates inside the root.
-    modes = zip(cute.flatten((outer.shape,)), cute.flatten((outer.stride,)))
+    modes = tuple(zip(cute.flatten((outer.shape,)), cute.flatten((outer.stride,))))
     before = sum((n - 1) * -d for n, d in modes if isinstance(n, int) and isinstance(d, int) and d < 0)
     if before > offset:
         raise ProtocolError(f"SMEM buffer {buf.name}: layout reaches {before - offset} elements before the allocation")
@@ -190,11 +216,8 @@ def allocate(smem, buf: SmemBuffer, layout, resolved: dict) -> ResolvedBuffer:
         raise ProtocolError(
             f"SMEM buffer {buf.name}: cannot bound physical footprint of composed inner layout {swizzle!r}"
         )
-    if block > 1 and swizzle.num_shift > 0:
-        # A right shift can XOR a varying address bit into the byte lane of
-        # an element. E.g. S<1,0,2> sends a 4-byte store at byte 4 to byte 5.
-        if (1 << swizzle.num_base) < width // 8 < (block << swizzle.num_shift):
-            raise ProtocolError(f"SMEM buffer {buf.name}: swizzle {swizzle} can misalign {width // 8}-byte elements")
+    if not _swizzle_preserves_alignment(swizzle, block, width // 8, buf.root.align, offset, modes):
+        raise ProtocolError(f"SMEM buffer {buf.name}: swizzle {swizzle} can misalign {width // 8}-byte elements")
     phys_bytes = ((nbytes + block - 1) // block) * block if nbytes is not None else None
 
     if buf.overlaps is None:
