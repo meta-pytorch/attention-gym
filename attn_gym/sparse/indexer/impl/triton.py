@@ -13,6 +13,7 @@ import triton.language as tl
 from torch import Tensor
 from triton.tools.tensor_descriptor import TensorDescriptor
 
+from attn_gym._backends.arch import get_device_properties
 from attn_gym._backends.triton.utils import (
     _document_ids,
     can_use_tensor_descriptors,
@@ -120,7 +121,7 @@ def launch(
     Gradient-requiring inputs are allowed: selection returns indices, not trainable scores.
     The public registered operator keeps host descriptors outside graph tracing.
     """
-    if torch.version.hip or not q.is_cuda or torch.cuda.get_device_capability(q.device)[0] < 9:
+    if torch.version.hip or get_device_properties(q.device).major < 9:
         raise ValueError("The Triton TMA indexer requires Hopper or newer NVIDIA GPUs.")
     if q.dtype not in (torch.float16, torch.bfloat16):
         raise TypeError("The Triton indexer requires FP16 or BF16 inputs.")
