@@ -8,7 +8,7 @@ import torch
 
 # Datacenter Blackwell (SM100, SM103) and Rubin (SM107) share the tcgen05 MMA, tensor memory,
 # and TMA programming model that the CuTeDSL and warpdrive kernels are written against.
-_SM100_FAMILY = frozenset(((10, 0), (10, 3), (10, 7)))
+SM100_FAMILY = frozenset(((10, 0), (10, 3), (10, 7)))
 _RUBIN = (10, 7)
 # CuTeDSL 4.8 added the sm_107a target; older versions cannot compile for Rubin.
 _RUBIN_MIN_CUTEDSL = (4, 8)
@@ -41,7 +41,7 @@ def runs_sm100_kernels(capability: tuple[int, int] | None) -> bool:
     """
     if capability == _RUBIN:
         return cutedsl_targets_rubin()
-    return capability in _SM100_FAMILY
+    return capability in SM100_FAMILY
 
 
 @functools.lru_cache(maxsize=8)

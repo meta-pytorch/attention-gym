@@ -25,6 +25,7 @@ from attn_gym.linear.kda import (
 from attn_gym.linear.short_conv import causal_conv1d, causal_conv1d_decode, paged_causal_conv1d
 from attn_gym.linear.types import (
     GateTransform,
+    GDNDecodeKernelOptions,
     Impl,
     RecurrentKernelOptions,
     ReplayState,
@@ -48,6 +49,7 @@ KDA_OPS = [
 ]
 
 GDN_OPS = [
+    "GDNDecodeKernelOptions",
     "chunk_gdn",
     "paged_chunk_gdn",
     "recurrent_gdn",
