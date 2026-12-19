@@ -92,6 +92,17 @@ def test_gdn_d64_plans(lengths, heads, forward, backward):
     assert chain(gdn.BackwardPlan.build(tokens, num_seqs, heads, 64, "cuda"), num_seqs) == backward
 
 
+@pytest.mark.parametrize(
+    ("num_sm", "heads", "expected"),
+    [(152, 8, False), (152, 33, True), (152, 34, False), (132, 28, True), (132, 32, False)],
+)
+def test_paged_kda_summary_split_fits_idle_sms(num_sm, heads, expected, monkeypatch):
+    monkeypatch.setattr(plan, "_num_sm", lambda device: num_sm)
+    table = kda.ForwardPlan.build(16384, 1, heads, 128, "cuda").chain
+    assert table is not None
+    assert kda.split_paged_summary(1, table.slots, heads, num_sm) == expected
+
+
 # ---- NOTE [Length-aware chain plan] -----------------------------------------------------------
 
 

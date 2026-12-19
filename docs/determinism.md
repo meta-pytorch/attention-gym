@@ -224,9 +224,9 @@ for the selection rule. Set `kernel_options={"backend": "fused"}` to use Triton 
   work tables; they do not determine the order of a numerical reduction. Repeating a call with
   the same inputs, shape, GPU and software reproduces its outputs, final states and gradients.
 - **Across batch compositions: not guaranteed by default.** The packed shape and SM count can
-  change whether warpdrive chains pieces of a sequence, shares KDA prep or splits staged
-  summaries. A staged `run` reuses the summaries' pieces, so its results can also differ from
-  an ordinary chunk call on the same stream.
+  change whether warpdrive chains pieces of a sequence, shares KDA prep or splits summaries
+  (staged calls and paged KDA with `qk_l2norm=True`). A staged `run` reuses the summaries'
+  pieces, so its results can also differ from an ordinary chunk call on the same stream.
 - **Across batch compositions with `batch_invariant`: bitwise.** Set
   `kernel_options={"backend": "warpdrive", "batch_invariant": True}`. For fixed inputs to a
   sequence, changing its neighbors preserves output, final-state and gradient bits. This also

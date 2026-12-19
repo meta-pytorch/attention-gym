@@ -42,7 +42,8 @@ table's row count) and ``cu_pieces`` int32 ``[piece_slots + 1]`` in real tokens,
 starts followed by the batch end, padded with the batch end to the table's capacity. The main
 table has one row per filled slot and head (slot 0 of an empty sequence included), the summary
 table one per filled slot of the sequences with two or more; the rows of a sequence's last
-filled slot carry ``final_dst`` and those of its first ``dstate_dst``.
+filled slot carry ``final_dst`` and those of its first ``dstate_dst``. A split KDA summary
+uses a finer slot grid for the walk only (see :meth:`ChainTables.split_summaries`).
 """
 
 import math
@@ -90,6 +91,9 @@ from .work_tables import (
     ceil_div,
     emit_chunk_rows,
     order_body,
+    piece_item_bounds,
+    reset_scheduler,
+    write_whole_item,
 )
 
 CHAIN_MIN_PIECES = 3
@@ -148,6 +152,11 @@ def min_piece_slots(num_seqs: int, span_budget: int = 0) -> int:
     ``span_budget`` (NOTE [Length-aware pieces]). The shared-wave rule (``span_budget`` 0)
     fits any wave of at least one slot per sequence."""
     return max(1, num_seqs) + span_budget
+
+
+def walk_slots(piece_slots: int, split_summary: bool) -> int:
+    """Reserve one extra state-chain slot per split piece, excluding the final piece."""
+    return 2 * piece_slots - 1 if split_summary else piece_slots
 
 
 def piece_table_layout(num_seqs: int, piece_slots: int, heads_out: int) -> PieceTableLayout:
@@ -431,13 +440,42 @@ class ChainTables(TablePrologue):
 
     NAME = "wd_chain_tables"
 
-    def __init__(self, b_t: int, rows_b_t: int, num_ctas: int):
+    def __init__(self, b_t: int, rows_b_t: int, num_ctas: int, split_summary: bool = False):
         self.b_t, self.rows_b_t, self.num_ctas = b_t, rows_b_t, num_ctas
+        self.split_summary = split_summary
         super().__init__()
 
     def smem_cells(self) -> dict[str, int]:
         warps = ORDER_THREADS // 32
         return {**super().smem_cells(), "warp_main": warps, "warp_summary": warps}
+
+    @cute.jit
+    def split_summaries(self, a: ChainTableArgs, tidx: Int32):
+        """Split the nonfinal pieces of one sequence into a long prefix and a short suffix.
+
+        Issue all prefixes first, then the suffixes. The walk sees them in token order:
+        piece i starts at slot 2i, so prefill reads every other entry. The last piece has
+        no successor and needs no summary. A short graph replay may not have enough chunks
+        to split even the first piece; keep the original slots then.
+        """
+        reset_scheduler(a.scheduler, tidx)
+        heads, rows = a.heads_out, a.main_count[0]
+        split = rows > heads and a.cu_pieces[1] - a.cu_pieces[0] >= 3 * self.b_t
+        if tidx == 0 and split:
+            a.summary_count[0] = 2 * rows - heads
+        for i in cutlass.range(tidx, rows, ORDER_THREADS):
+            slot, head, start, end, chunks, final, first = piece_item_bounds(
+                self.b_t, heads, a.cu_pieces, a.main_rows, None, i
+            )
+            slot = 2 * slot if split else slot
+            write_whole_item(a.work_items, i, slot, head, start, end, chunks, final, first)
+            if rows > heads:
+                tail = chunks // 3 if split and final < 0 else Int32(0)
+                mid = end - tail * self.b_t
+                items = a.work_items_summary
+                write_whole_item(items, i, slot, head, start, mid, chunks - tail, final, first)
+                if tail > 0:
+                    write_whole_item(items, rows + i, slot + 1, head, mid, end, tail, final, Int32(-1))
 
     @cute.jit
     def tables(self, a: ChainTableArgs, tidx: Int32):
@@ -451,18 +489,21 @@ class ChainTables(TablePrologue):
         cute.arch.barrier()
         n_tiles = heads_out * a.piece_slots
         if Int32(cute.arch.block_idx()[0]) == Int32(0):
-            order_body(
-                "chain", b_t, tidx, heads_out, n_tiles, a.cu_pieces, None, a.main_count,
-                a.work_items, a.scheduler, sKey, sIdx, sSpread, num_ctas=self.num_ctas,
-                mRowBase=a.main_rows,
-            )  # fmt: skip
-            if cutlass.const_expr(a.work_items_summary is not None):
-                cute.arch.barrier()
+            if cutlass.const_expr(self.split_summary):
+                self.split_summaries(a, tidx)
+            else:
                 order_body(
-                    "chain", b_t, tidx, heads_out, n_tiles, a.cu_pieces, None, a.summary_count,
-                    a.work_items_summary, None, sKey, sIdx, sSpread, num_ctas=self.num_ctas,
-                    mRowBase=a.summary_rows, mSlotRows=a.main_rows,
+                    "chain", b_t, tidx, heads_out, n_tiles, a.cu_pieces, None, a.main_count,
+                    a.work_items, a.scheduler, sKey, sIdx, sSpread, num_ctas=self.num_ctas,
+                    mRowBase=a.main_rows,
                 )  # fmt: skip
+                if cutlass.const_expr(a.work_items_summary is not None):
+                    cute.arch.barrier()
+                    order_body(
+                        "chain", b_t, tidx, heads_out, n_tiles, a.cu_pieces, None, a.summary_count,
+                        a.work_items_summary, None, sKey, sIdx, sSpread, num_ctas=self.num_ctas,
+                        mRowBase=a.summary_rows, mSlotRows=a.main_rows,
+                    )  # fmt: skip
         else:
             if cutlass.const_expr(a.rows is not None):
                 if tidx < Int32(32):
@@ -491,6 +532,7 @@ def launch_chain_tables(
     row_count: cute.Tensor | None = None,
     rows_b_t: cutlass.Constexpr[int] = 0,
     num_ctas: cutlass.Constexpr[int] = 0,
+    split_summary: cutlass.Constexpr[bool] = False,
     tail_rows: cute.Tensor | None = None,
     checked: cutlass.Constexpr[bool] = False,
 ) -> None:
@@ -498,7 +540,9 @@ def launch_chain_tables(
     (:func:`~work_tables.check_packed_offsets`), then the piece table of ``cu_seqlens`` in
     ``piece_slots`` slots under the ``span_budget`` rule (:func:`piece_table_body`) and its
     work tables. With at most one row per consuming CTA
-    (``num_ctas``), keep piece/head order rather than sorting by length. ``rows`` optionally
+    (``num_ctas``), keep piece/head order rather than sorting by length. ``split_summary``
+    issues one sequence's summary rows longest first; the walk uses ``summary_rows`` and
+    :func:`walk_slots` slots while prefill still runs the original pieces. ``rows`` optionally
     lists the pieces' ``rows_b_t``-token chunks; ``tail_rows`` zeroes the inactive rows of a
     backward's gate cotangent. Callable from a launch bundle's ``@cute.jit`` host; the next
     launch waits on it through PDL. ``checked`` builds the kernel with index checks."""
@@ -521,7 +565,7 @@ def launch_chain_tables(
         row_count,
         tail_rows,
     )
-    ChainTables(b_t, rows_b_t, num_ctas, checked=checked).launch(args, stream)
+    ChainTables(b_t, rows_b_t, num_ctas, split_summary, checked=checked).launch(args, stream)
 
 
 # ---- state chain -----------------------------------------------------------------------------

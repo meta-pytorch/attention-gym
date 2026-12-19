@@ -85,6 +85,7 @@ def chain_forward_host(
     dim_v: cutlass.Constexpr[int],
     dim_k: cutlass.Constexpr[int],
     chain_rows: cutlass.Constexpr[int],
+    split_summary: cutlass.Constexpr[bool],
     piece_slots: cutlass.Int32,
     span_budget: cutlass.Int32,
     heads_out: cutlass.Int32,
@@ -138,9 +139,8 @@ def chain_forward_host(
         work_items_summary,
         scheduler_all,
         stream,
-        # The summary and prefill each run a CTA per SM: up to one row per SM, order cannot
-        # shorten the critical path, so the tables skip the sort.
         num_ctas=prefill_op.num_ctas,
+        split_summary=split_summary,
     )
     summary_op.launch(
         k,
@@ -167,7 +167,7 @@ def chain_forward_host(
         state_m_chain,
         state_x_chain,
         piece_chain.PagedSeed(seed, state_indices, has_initial_state) if state_indices is not None else seed,
-        main_rows,
+        summary_rows if split_summary else main_rows,
         None,
         stream,
     )
@@ -214,6 +214,7 @@ def _compile_chain_forward(
     save_transitions: bool = False,
     input_prep: InputPrep = NO_INPUT_PREP,
     paged_state: int = 0,
+    split_summary: bool = False,
 ):
     """Compile the chain forward host for one static config over fake tensors that repeat the
     standalone builds' placeholders.  Absent tensors have a None dtype. ``precision`` holds the
@@ -282,6 +283,8 @@ def _compile_chain_forward(
         name += f"_ckpt_{checkpoint_dtype.__name__.lower()}"
     if save_transitions:
         name += "_save_m"
+    if split_summary:
+        name += "_split_summary"
     name += input_prep.suffix()
 
     extent = cute.sym_int64 if i64 else cute.sym_int
@@ -297,6 +300,7 @@ def _compile_chain_forward(
         d_v,
         d_k,
         chain_rows,
+        split_summary,
         *(cutlass.Int32(0) for _ in range(4)),  # piece_slots, span_budget, heads_out, num_seqs
         cutlass.Float32(0),  # scale
         *(tensor(io_dtype, 3) for _ in range(3)),  # q, k, v
@@ -461,12 +465,13 @@ def build_chain_forward(
     state_indices=None,
     has_initial_state=None,
     save_transitions=False,
+    split_summary=False,
     bounded_gate=None,
     input_prep=NO_INPUT_PREP,
 ):
     """Validate the buffers and return the compiled bundle used by ``run_chain_forward``.
     Dtypes, feature dimensions, state options, chain rows, SM count, offset width, operand
-    precision, fastmath, the checkpoint pool's dtype and ``save_transitions`` (``state_m`` is
+    precision, fastmath, the checkpoint pool's dtype, ``split_summary`` and ``save_transitions`` (``state_m`` is
     saved for a backward that may read the last piece's transition) select the build. Slot, head and sequence
     counts and the piece rule (``span_budget``, NOTE [Length-aware pieces] in ``piece_chain``) are runtime
     values. With ``state_indices``, ``seed`` and ``final_state`` are the same pool; the walk reads
@@ -480,6 +485,8 @@ def build_chain_forward(
         raise ValueError("paged chains read and write one state pool")
     if not paged and (checkpoints is not None or has_initial_state is not None):
         raise ValueError("chain checkpoints and fresh-slot masks require state_indices")
+    if split_summary and (num_seqs != 1 or span_budget or save_transitions or piece_slots * heads_out > num_sm):
+        raise ValueError("split KDA summaries require a single one-wave sequence without saved transitions")
     pool = None if checkpoints is None else checkpoints.state_pool
     _validate_launch(
         q=q,
@@ -506,7 +513,7 @@ def build_chain_forward(
         final_state=final_state,
         state_indices=state_indices,
         has_initial_state=has_initial_state,
-        piece_slots=piece_slots,
+        piece_slots=piece_chain.walk_slots(piece_slots, split_summary),
         span_budget=span_budget,
         heads_out=heads_out,
         num_seqs=num_seqs,
@@ -560,6 +567,7 @@ def build_chain_forward(
         bool(save_transitions),
         input_prep,
         1 + (has_initial_state is not None) if paged else 0,
+        split_summary,
     )
 
 

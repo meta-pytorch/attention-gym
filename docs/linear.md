@@ -786,11 +786,16 @@ forward. The
 implementation chooses the split count from the input geometry; no public split-size knob is
 exposed. Split schedules currently require a no-state call, so context parallelism never uses them.
 
-Without replay, warpdrive `paged_chunk_kda` plans like `chunk_kda`, with or without state
-checkpoints. Given the same pack, FP32 entry states, math options and preparation plan, the
-active routes' output rows match bit for bit, and each updated slot holds the unpaged FP32
-final state cast to the pool dtype. Null routes zero their rows; rows past `cu_seqlens[-1]`
-are unspecified. On uncut packs paged KDA uses the inference preparation plan, so setting
+Without replay, warpdrive `paged_chunk_kda` uses the same prefill pieces as `chunk_kda`, with
+or without state checkpoints. Given the same pack, FP32 entry states, math options and preparation
+plan, the active routes' output rows match bit for bit, and each updated slot holds the unpaged
+FP32 final state cast to the pool dtype. With `qk_l2norm=True`, Q/K normalization happens in FP32
+inside the kernel. For a single sequence with idle SMs, warpdrive can also split nonfinal pieces'
+summaries into two maps. Composing these maps in token order preserves the full history but can
+change output and state bits through FP32 rounding.
+
+Null routes zero their rows; rows past `cu_seqlens[-1]` are unspecified. On uncut packs paged
+KDA uses the inference preparation plan, so setting
 `exact_recompute=True` on `chunk_kda` can break equality ([Operand precision](#operand-precision)).
 With replay the pool stores the last complete 64-token boundary, not necessarily the final state.
 Paged KDA does not support forgetting-horizon splits.
