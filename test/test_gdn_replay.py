@@ -512,6 +512,22 @@ def test_gdn_replay_validation_rejects_bad_gate_aliasing_and_grad(cuda: None) ->
         paged_chunk_gdn(q.requires_grad_(), k, v, gate, beta, pool, slots, replay_state=replay)
 
 
+@pytest.mark.parametrize(
+    "operand_elements",
+    [(0, 0, 0, 0, 0), (256, 256, 256, 64, 64), (2**24, 2**24, 2**24, 2**16, 64), (2**25, 0, 2**25 + 1, 2**24, 1)],
+)
+def test_operand_grid_covers_blocks_in_balanced_rows(operand_elements) -> None:
+    """The operand-range grid covers every operand block with at most 2**16 programs per row and
+    fewer idle programs than rows, so no row is left nearly empty."""
+    from attn_gym.linear._delta_rule.triton.paged_replay import _OPERAND_GRID_X, _operand_grid
+
+    block = 256
+    columns, rows = _operand_grid(operand_elements, block)
+    blocks = sum(-(-elements // block) for elements in operand_elements)
+    assert columns <= _OPERAND_GRID_X and rows >= 1
+    assert blocks <= columns * rows < blocks + rows
+
+
 def _buffer_view(buffer: torch.Tensor, start: int, size: int, step: int = 1) -> torch.Tensor:
     return buffer[start : start + size * step : step]
 
