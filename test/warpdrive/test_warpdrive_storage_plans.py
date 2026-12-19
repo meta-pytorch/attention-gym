@@ -12,7 +12,7 @@ import cutlass
 from cutlass import cute
 from cutlass._mlir import ir
 
-from attn_gym.warpdrive import SmemPlan, StageView, TmemPlan, alias
+from attn_gym.warpdrive import Ring, SmemPlan, StageView, TmemPlan, alias
 from attn_gym.warpdrive.compat import SmemAllocator
 from attn_gym.warpdrive.examples.gemm import Gemm
 from attn_gym.warpdrive.storage import allocate, project, stage_extent
@@ -102,5 +102,5 @@ def test_smem_stage_footprints_and_cross_stage_diagnostic():
                     assert (lo, hi) == (i * pitch, i * pitch + 128)
                     assert x.stage_span(i) == (i * 512, (i + 1) * 512)
                     collision |= lo // 512 != i
-                kernel = SimpleNamespace(_ws_results=SimpleNamespace(smem=resolved))
+                kernel = SimpleNamespace(_ws_results=SimpleNamespace(smem=resolved), _ws_chans={"ring": Ring(depth)})
                 assert (alias._stage_alignment(kernel, "X", "Y") is not None) == collision
