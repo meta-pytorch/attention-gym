@@ -1,7 +1,9 @@
 """Correctness and integration tests for the CuTeDSL short convolution."""
 
+import contextlib
 import functools
 import math
+import subprocess
 import sys
 from dataclasses import astuple
 from itertools import pairwise
@@ -2887,6 +2889,26 @@ def test_short_conv_decode_custom_op_registration(paged_short_conv_inputs, dtype
     )
 
 
+@pytest.mark.parametrize("operation", ["paged_causal_conv1d", "causal_conv1d_decode"])
+def test_pool_updates_reject_slots_the_kernels_cannot_advance_in_place(operation):
+    """The CuTeDSL pool updates store each slot as one compact ``[W - 1, C]`` tile through
+    16-byte vectors, and their launchers cannot copy the pool without losing the update."""
+    x = torch.randn(2, 16, device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn(16, 4, device="cuda", dtype=x.dtype)
+    routes = torch.tensor((1, 2), device="cuda", dtype=torch.int32)
+    options = {"backend": "warpdrive"}
+
+    def run(state):
+        if operation == "causal_conv1d_decode":
+            return causal_conv1d_decode(x, weight, state, state_indices=routes, kernel_options=options)
+        return paged_causal_conv1d(x[:, None], weight, state, routes, kernel_options=options)
+
+    with pytest.raises(ValueError, match="contiguous within each"):
+        run(torch.randn(3, 16, 3, device="cuda", dtype=x.dtype).transpose(1, 2))
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        run(torch.randn(3 * 3 * 16 + 1, device="cuda", dtype=x.dtype)[1:].view(3, 3, 16))
+
+
 def test_short_conv_decode_validates_inputs_and_config(paged_short_conv_inputs):
     """Reject malformed tensor contracts and channel-incompatible schedules."""
     x, weight, state, slots = paged_short_conv_inputs(channels=6)
@@ -3516,3 +3538,45 @@ def test_short_conv_initial_state_gradient_folds_sequences_past_grid_limit(monke
     forced = gradient(x, weight, offsets, initial_state, incoming)
     torch.testing.assert_close(forced, actual, rtol=0, atol=0)
     assert compile_fn.cache_info().currsize == specializations + 1
+
+
+@pytest.mark.parametrize("fake", [False, True], ids=["cuda", "fake"])
+@pytest.mark.parametrize(
+    ("operator", "changes", "match"),
+    [
+        ("cute", {"schedule": [33, 1, 1]}, "threads must be a warp multiple"),
+        ("cute", {"schedule": [32, 4, 1]}, "C must be divisible"),
+        ("cute", {"weight": "strided"}, "contiguous"),
+        ("triton", {"activation": "not-an-activation"}, "activation"),
+    ],
+)
+def test_training_forward_operators_check_their_operands(operator, changes, match, fake):
+    """Raw callers of the training forward operators, eager or traced, get the public errors."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    x = torch.randn(1, 8, 66, device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn(66, 4, device="cuda", dtype=x.dtype)
+    if changes.get("weight") == "strided":
+        weight = torch.randn(4, 66, device="cuda", dtype=x.dtype).T
+    mode = FakeTensorMode() if fake else contextlib.nullcontext()
+    if fake:
+        x, weight = mode.from_tensor(x), mode.from_tensor(weight)
+    with mode, pytest.raises((TypeError, ValueError), match=match):
+        if operator == "cute":
+            torch.ops.attn_gym._cute_short_conv_fwd(x, weight, None, None, changes.get("schedule", [128, 2, 1]))
+        else:
+            torch.ops.attn_gym._triton_short_conv_fwd(x, weight, None, None, False, activation=changes["activation"])
+
+
+def test_cute_training_forward_fake_registers_without_the_backend():
+    """The fake exists once the Torch-only operator module loads, before CuTeDSL is imported."""
+    script = (
+        "import sys, torch\n"
+        "import attn_gym.linear.short_conv.ops\n"
+        "assert 'attn_gym.linear.short_conv.cute' not in sys.modules\n"
+        "x = torch.empty(1, 8, 64, device='meta', dtype=torch.bfloat16)\n"
+        "w = torch.empty(64, 4, device='meta', dtype=torch.bfloat16)\n"
+        "assert torch.ops.attn_gym._cute_short_conv_fwd(x, w, None, None, [128, 2, 1]).shape == x.shape\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr

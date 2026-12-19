@@ -700,6 +700,25 @@ def test_read_only_inputs_may_share_memory_with_each_other(implementation):
     assert_bitwise((run(x, weight, state_cache=state), state), (expected, expected_state))
 
 
+@requires_gpu
+@pytest.mark.parametrize("backend", ["cute", "triton"])
+def test_raw_training_forward_operators_check_their_inputs(backend):
+    """Eager public calls skip the dispatcher after their own check, so the registered forward
+    operators check a raw call themselves: a short history would be read out of bounds."""
+    x = torch.randn(1, 8, 16, device="cuda")
+    weight = torch.randn(16, 4, device="cuda")
+    short_history = torch.randn(1, 2, 16, device="cuda")
+    if backend == "cute":
+        pytest.importorskip("cutlass")
+        import attn_gym.linear.short_conv.cute  # noqa: F401  registers the CUDA kernel
+
+        call = functools.partial(short_conv_ops.short_conv_forward_op, schedule=[128, 4, 4])
+    else:
+        call = functools.partial(short_conv_ops.triton_short_conv_forward_op, autotune=False)
+    with pytest.raises(ValueError, match="initial_state must have shape"):
+        call(x, weight, None, short_history)
+
+
 # Each in-place pool update, advancing slot ``routes`` of ``state`` by one ``[1, C]`` token.
 POOL_UPDATES = {
     "paged_causal_conv1d": lambda token, weight, state, routes, **kwargs: paged_causal_conv1d(
@@ -736,6 +755,86 @@ def test_only_an_accepted_update_bumps_the_pool_version(operation, implementatio
         output.sum().backward()
 
 
+@requires_gpu
+@pytest.mark.parametrize("implementation", KERNEL_BACKENDS)
+@pytest.mark.parametrize("operation", POOL_UPDATES)
+def test_parameter_weights_run_directly_like_dispatch(operation, implementation, monkeypatch):
+    """Module weights are ``nn.Parameter``s, which need no dispatcher: an eager call with one runs
+    the kernel directly and matches the dispatched call's output, pool and version bump."""
+    weight = torch.nn.Parameter(torch.randn(16, 4, device="cuda"), requires_grad=False)
+    token = torch.randn(1, 16, device="cuda")
+    routes = torch.ones(1, device="cuda", dtype=torch.int32)
+    initial = torch.randn(2, 3, 16, device="cuda")
+
+    def run():
+        state = initial.clone()
+        version = state._version
+        output = POOL_UPDATES[operation](token, weight, state, routes, **implementation)
+        return output, state, state._version - version
+
+    def dispatched(*args, **kwargs):
+        raise AssertionError("an eager call with a Parameter weight dispatched the operator")
+
+    with monkeypatch.context() as patch:
+        for name in (
+            "short_conv_paged_forward_op",
+            "short_conv_decode_op",
+            "triton_short_conv_paged_forward_op",
+            "triton_short_conv_decode_op",
+        ):
+            patch.setattr(short_conv_ops, name, dispatched)
+        direct = run()
+    monkeypatch.setattr(api, "runs_eagerly", lambda *tensors: False)
+    *expected, expected_bumps = run()
+    *actual, bumps = direct
+    assert_bitwise(actual, expected)
+    assert bumps == expected_bumps == 1
+
+
+@requires_gpu
+@pytest.mark.parametrize("implementation", KERNEL_BACKENDS)
+@pytest.mark.parametrize("operation", POOL_UPDATES)
+def test_default_device_calls_dispatch_like_direct_calls(operation, implementation):
+    """``torch.set_default_device`` installs a torch-function mode, so calls under it dispatch the
+    operator; inputs created there match the direct call's output, pool and version bump."""
+    from attn_gym._backends.dispatch import runs_eagerly
+
+    def run(device):
+        torch.manual_seed(0)
+        weight, token = torch.randn(16, 4, device=device), torch.randn(1, 16, device=device)
+        state = torch.randn(2, 3, 16, device=device)
+        routes = torch.ones(1, device=device, dtype=torch.int32)
+        version = state._version
+        output = POOL_UPDATES[operation](token, weight, state, routes, **implementation)
+        return output, state, state._version - version
+
+    *expected, expected_bumps = run("cuda")
+    assert runs_eagerly()
+    torch.set_default_device("cuda")
+    try:
+        assert not runs_eagerly()
+        *actual, bumps = run(None)
+    finally:
+        # Restoring "cpu" would leave a device mode installed; None removes it.
+        torch.set_default_device(None)
+    assert runs_eagerly()
+    assert_bitwise(actual, expected)
+    assert bumps == expected_bumps == 1
+
+
+def test_only_plain_tensors_and_parameters_run_eagerly():
+    """A Parameter wrapping a tensor subclass keeps the subclass's type, so it still dispatches."""
+    from torch.testing._internal.two_tensor import TwoTensor
+
+    from attn_gym._backends.dispatch import runs_eagerly
+
+    plain = torch.ones(2)
+    assert runs_eagerly(plain, torch.nn.Parameter(plain), None)
+    wrapped = torch.nn.Parameter(TwoTensor(plain, plain.clone()))
+    assert type(wrapped) is TwoTensor
+    assert not runs_eagerly(plain, wrapped)
+
+
 def _fake_cuda_operations(kernel_options=None, backend=None):
     """Run each operation on CUDA metadata; tensors are built at their final shapes because a
     CPU-only PyTorch cannot take views of fake CUDA tensors."""
@@ -769,8 +868,16 @@ def _probe_backends(monkeypatch, calls):
     cute = SimpleNamespace(**{f"{name}_cuda": probe("cutedsl") for name in OPERATIONS})
     monkeypatch.setattr(short_conv, "cute", cute, raising=False)
     monkeypatch.setattr(short_conv_ops, "TritonShortConv", SimpleNamespace(apply=probe("triton")))
-    for name in ("triton_short_conv_paged_forward_op", "triton_short_conv_decode_op"):
+    # Eager calls run the registered kernels directly; other calls dispatch the operators.
+    for name in (
+        "triton_short_conv_paged_forward_op",
+        "triton_short_conv_decode_op",
+        "triton_paged_forward",
+        "triton_decode",
+    ):
         monkeypatch.setattr(short_conv_ops, name, probe("triton"))
+    for name in ("short_conv_paged_forward_op", "short_conv_decode_op"):
+        monkeypatch.setattr(short_conv_ops, name, probe("cutedsl"))
     for name in OPERATIONS:
         monkeypatch.setattr(api.reference, name, probe("pytorch"))
 
