@@ -16,8 +16,29 @@ Three layers, each named so a review can check it separately:
    first-use lowerings. Ghost fields (laps, counts, slot contents, reads) exist only to state
    the contract; the code never reads them.
 
-One producer and one aggregate consumer. Each signal is one barrier completion: refining
-per-lane arrivals to a completion is a separate obligation (`JoinCounter`, `CountRing`). -/
+## Model profile
+
+The contract covers this use of a ring, and claims nothing outside it:
+
+- One producer end and one aggregate consumer end, each with at most one outstanding lease,
+  advancing by one stage per lease through managed `acquire`/`commit` and `wait`/`release`
+  only: no raw state, tokens, `peek`, `span`, `tail` or `consume_unread`.
+- `pIndex`/`cIndex` and the phases are each end's held-or-next cursor, not the registers of
+  the compiled code (`_End._take` advances its register before the wait returns).
+- `commit` is the **publication** of the item: the FULL phase completing. For a `Tma`
+  producer that completion is the transaction bytes landing, not the Python handle closing.
+  Splitting arming from completion, and several outstanding leases, are future work.
+- Each signal is one barrier completion. Refining per-lane arrivals to a completion is a
+  separate obligation (`JoinCounter`, `CountRing`).
+- `wait="reuse"` is restricted by the code to two-stage `Ring(Tma(...), Threads)`; for
+  `d ≠ 2` the reuse results are about the model only.
+
+Outside the model, and so not concluded: memory ordering and data visibility (the PTX memory
+model); barrier initialization and its publication; PTX's requirement that each phase be
+observed by a passing wait before an arrive-on of the next phase (§9.7.15.16.5.1), since an
+aggregate completion is not one arrive-on; wait retries, scheduling fairness and termination.
+Completeness below is single-step: an enabled contract step is taken by some ring step, not
+that a run eventually takes it. -/
 namespace Warpdrive.RingFifo
 
 /-! ## 1. The abstract contract -/
@@ -55,6 +76,12 @@ phase (returns false) and of the **immediately preceding** phase (returns true).
 `completed` phase completions the current phase is `completed`; a preceding phase exists only
 when `completed > 0`. On a fresh barrier, operand 1 names neither. -/
 def Documented (completed operand : Nat) : Prop := 0 < completed ∨ operand = 0
+
+/-- The waiter's intended phase `target` is the current incomplete phase or the immediately
+preceding one. `Documented` constrains only the parity bit; a waiter whose target fell further
+behind would pass on a later phase of the same parity (PTX requires tracking phases across
+the barrier's lifetime, §9.7.15.16.19). -/
+def InWindow (completed target : Nat) : Prop := target = completed ∨ target + 1 = completed
 
 /-- A barrier semantics: whether `try_wait.parity` with `operand` passes after `completed`
 completions. Only the documented cases are constrained; anything else is unknown. -/
@@ -156,17 +183,21 @@ reachable state `s`:
 * **Delivery.** `s.reads = [some 0, some 1, …]`: the consumer receives every item in order,
   exactly once, from the stage the producer wrote it to.
 * **Exclusion.** The producer and the consumer never hold the same stage.
-* **Documented waits.** Under `reuse`, every wait the code issues is a `Documented` case;
-  under `standard`, the only undocumented one is the first lap's EMPTY wait (`FreshPasses`). -/
+* **Documented waits.** Every wait the code issues targets a phase in the window (`InWindow`)
+  and uses a `Documented` operand. Under `standard`, the first lap's EMPTY waits are the
+  exception: fresh barriers, relying on `FreshPasses`. -/
 
 def Delivered (s : State) : Prop :=
   s.reads = (List.range (s.consumed + if s.holdC then 1 else 0)).map some
 
 def Exclusive (s : State) : Prop := s.holdP = true → s.holdC = true → s.pIndex ≠ s.cIndex
 
-/-- Every wait the code would issue next from `s` names a documented case. -/
+/-- Every wait the code would issue next from `s` uses a documented operand for a target
+phase in the window. The consumer's `cLap`-th use of its stage waits for FULL phase `cLap`;
+the producer's `pLap`-th use waits for EMPTY phase `pLap - 1`, the previous lap's release. -/
 def WaitsDocumented (low : Lowering) (s : State) : Prop :=
-  (s.holdP = false → waitsOnEmpty low s = true → Documented (s.empty s.pIndex) s.pPhase) ∧
-  (s.holdC = false → Documented (s.full s.cIndex) s.cPhase)
+  (s.holdP = false → waitsOnEmpty low s = true → 0 < s.pLap ∧
+    Documented (s.empty s.pIndex) s.pPhase ∧ InWindow (s.empty s.pIndex) (s.pLap - 1)) ∧
+  (s.holdC = false → Documented (s.full s.cIndex) s.cPhase ∧ InWindow (s.full s.cIndex) s.cLap)
 
 end Warpdrive.RingFifo
