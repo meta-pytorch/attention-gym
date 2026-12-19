@@ -8,6 +8,7 @@ import torch
 from attn_gym._backends.cute.utils import (
     align_tensor_base,
     cute_dtype,
+    normalize_compact_tensor,
     tensor_supports_contiguous_dim,
 )
 from attn_gym._backends.layout import layout_overlaps
@@ -51,6 +52,25 @@ def test_align_tensor_base_only_copies_a_misaligned_origin():
     copied = align_tensor_base(shifted)
     assert copied.data_ptr() % 16 == 0
     torch.testing.assert_close(copied, shifted)
+
+
+def test_normalize_compact_tensor_copies_only_when_the_copy_changes_the_layout():
+    """A copy is dense with an aligned base; inputs already in that layout come back unchanged."""
+    allocation = torch.arange(4 * 1024 + 32, dtype=torch.float32)
+    storage = allocation[(-allocation.data_ptr() % 128) // 4 :]  # 128-byte aligned origin
+    four_heads = storage[:2048].view(1, 512, 4)  # 16-byte rows no copy can realign
+    assert normalize_compact_tensor(four_heads) is four_heads
+    aligned_rows = storage[:4096].as_strided((1, 32, 128), (32, 128, 1))  # aligned slices, odd size-one stride
+    assert normalize_compact_tensor(aligned_rows) is aligned_rows
+
+    shifted = storage[1:2049].view(1, 512, 4)  # misaligned base
+    odd_unit_stride = storage[:2048].as_strided((1, 512, 4), (7, 4, 1))  # contiguous, size-one stride differs
+    transposed = storage[:2048].view(4, 512).t()
+    for tensor in (shifted, odd_unit_stride, transposed):
+        copied = normalize_compact_tensor(tensor)
+        assert copied.data_ptr() != tensor.data_ptr()
+        assert copied.stride() == torch.empty_like(tensor, memory_format=torch.contiguous_format).stride()
+        assert torch.equal(copied, tensor)
 
 
 def test_make_fake_strided_tensor_keeps_only_one_static_stride():
