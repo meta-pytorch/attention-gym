@@ -119,8 +119,8 @@ revisions, not just re-evaluating the model's arithmetic. No fidelity run is cla
   `Kda.ReturnPath`; this is not a claim that either kernel is safe. No fidelity run exists.
 - **Revision:** `984d50d1`; statement `02833fc6` (`Spec.lean`), controls `a42fcde6`. Fixes reviewed:
   `02833fc6`, `5553aa61`, `b40b07f1`, `a42fcde6`, `984d50d1`. Lean 4.19 build green.
-  `phaseContract`, `retirement_reachable`, `Gdn.safe`, `Kda.safe` and all 21 control theorems use at most
-  only `propext`, `Classical.choice`, `Quot.sound`; `AtExit.unobserved` uses none.
+  `phaseContract`, `retirement_reachable`, `Gdn.safe`, `Kda.safe` and all 21 control theorems use
+  at most `propext`, `Classical.choice`, `Quot.sound`; `AtExit.unobserved` uses none.
 - **Reviewer:** an independent agent, not the proof author, following [SpecReview.md](SpecReview.md).
 - **Per item (numbers from the original review below):**
   1. Resolved. `LapHole` and `FalsePass` are reachable from `init` and conclude `¬ Safe` through
