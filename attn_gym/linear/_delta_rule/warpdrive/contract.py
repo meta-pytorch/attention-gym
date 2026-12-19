@@ -199,10 +199,9 @@ def validate_state_series(name, tensor, rows, heads_out, dim_v, dim_k, dtypes, *
 
 def validate_kda_forward_operands(q, k, v, gate, beta, o, cu_seqlens):
     """Check the packed KDA forward operands: ``[T, H, D]`` q/k/v, ``[T, HO, DV]`` output, the
-    ``[T, HO, DK]`` channel gate and ``[T, HO]`` beta (fp32 or the io dtype); return
-    ``(tokens, heads_out, num_seqs)``."""
+    ``[T, HO, DK]`` channel gate and ``[T, HO]`` beta (fp32 or the io dtype)."""
     validate_cuda_tensors(q, k=k, v=v, gate=gate, beta=beta, o=o, cu_seqlens=cu_seqlens)
-    num_seqs = validate_seqlens(cu_seqlens)
+    validate_seqlens(cu_seqlens)
     if q.ndim != 3 or v.ndim != 3 or gate.ndim != 3:
         raise ValueError("q, k, v and o must be packed [T, H, D] and gate [T, HO, DK]")
     tokens, dim_k, dim_v, heads_out = q.shape[0], q.shape[2], v.shape[2], gate.shape[1]
@@ -221,7 +220,6 @@ def validate_kda_forward_operands(q, k, v, gate, beta, o, cu_seqlens):
             raise ValueError(f"{name} heads ({heads}) must divide the output heads ({heads_out})")
     validate_tensor("gate", gate, (tokens, heads_out, dim_k), ("float32", *io), tma=True)
     validate_tensor("beta", beta, (tokens, heads_out), ("float32", *io))
-    return tokens, heads_out, num_seqs
 
 
 def paged_state_align(pool: torch.Tensor) -> int:
@@ -230,20 +228,14 @@ def paged_state_align(pool: torch.Tensor) -> int:
     return 16 if tensor_supports_contiguous_dim(pool, alignment_bytes=16) else pool.element_size()
 
 
-def validate_kda_forward_states(q, v, heads_out, num_seqs, *, align: int = 16, **states):
-    """Check ``name=(state, routed)`` ``[rows, HO, V, K]`` states: at least ``num_seqs`` rows
-    unless routed through an index table (a paged pool or seed/final indices), and ``align``-byte
-    aligned bases."""
-    validate_cuda_tensors(q, **{name: state for name, (state, _) in states.items()})
-    for name, (state, routed) in states.items():
+def validate_kda_forward_states(q, v, heads_out, num_seqs, **states):
+    """Check optional ``[rows, HO, V, K]`` states with at least ``num_seqs`` rows and 16-byte aligned
+    bases."""
+    validate_cuda_tensors(q, **states)
+    for name, state in states.items():
         if state is not None:
             validate_tensor(
-                name,
-                state,
-                (None, heads_out, v.shape[2], q.shape[2]),
-                STATE_DTYPES,
-                align=align,
-                min_rows=0 if routed else num_seqs,
+                name, state, (None, heads_out, v.shape[2], q.shape[2]), STATE_DTYPES, align=16, min_rows=num_seqs
             )
 
 

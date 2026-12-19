@@ -333,14 +333,7 @@ def _validate_launch(
     if b_t != B_T:
         raise ValueError(f"the KDA chain runs b_t={B_T} chunks, got {b_t}")
     validate_kda_forward_operands(q, k, v, gate, beta, o, cu_seqlens)
-    validate_kda_forward_states(
-        q,
-        v,
-        heads_out,
-        num_seqs,
-        seed=(seed, False),
-        final_state=(final_state, False),
-    )
+    validate_kda_forward_states(q, v, heads_out, num_seqs, seed=seed, final_state=final_state)
     dim_v, dim_k = v.shape[2], q.shape[2]
     tables = {
         "cu_pieces": cu_pieces,
