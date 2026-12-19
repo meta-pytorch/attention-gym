@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+
 import pytest
 import torch
 
@@ -510,6 +512,28 @@ def test_gdn_replay_validation_rejects_bad_gate_aliasing_and_grad(cuda: None) ->
 
     with torch.enable_grad(), pytest.raises(RuntimeError, match="inference-only"):
         paged_chunk_gdn(q.requires_grad_(), k, v, gate, beta, pool, slots, replay_state=replay)
+
+
+@pytest.mark.parametrize(
+    "wrap_separately, views, rejects",
+    [
+        pytest.param(False, ((0, 8), (16, 8), (32, 8)), False, id="disjoint_bytes_of_one_storage"),
+        pytest.param(True, ((0, 8), (16, 8), (20, 2)), True, id="input_inside_state"),
+        pytest.param(True, ((4, 2), (16, 8), (0, 8)), True, id="replay_inside_input"),
+    ],
+)
+def test_replay_alias_checks_follow_bytes_not_allocations(wrap_separately, views, rejects) -> None:
+    """A replay view, state pool and input reject exactly when a written one shares a byte with
+    another: disjoint views of one storage pass, and separately wrapped views (``torch.from_dlpack``),
+    each with its own storage, still reject an overlap."""
+    from attn_gym.linear._delta_rule.triton.paged_replay import _validate_replay_aliases
+
+    buffer = torch.zeros(64)
+    replay, state, read = (buffer[start : start + size] for start, size in views)
+    if wrap_separately:
+        replay, state, read = (torch.from_dlpack(view) for view in (replay, state, read))
+    with pytest.raises(ValueError, match="must not alias") if rejects else contextlib.nullcontext():
+        _validate_replay_aliases((("q", replay),), state, (("q", read),))
 
 
 @torch.no_grad()
