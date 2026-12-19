@@ -17,7 +17,7 @@ from cuda.bindings import driver as cuda
 from cutlass import Float32, Int32, Int64, cute
 
 from attn_gym._backends.arch import get_device_properties
-from attn_gym._backends.cute.utils import cute_dtype, initialized_cuda_device
+from attn_gym._backends.cute.utils import cute_dtype
 from attn_gym.sparse._warpdrive_fwd import (
     GATHER_WARPS,
     LOG2_E,
@@ -46,7 +46,7 @@ from attn_gym.warpdrive import (
     role,
 )
 from attn_gym.warpdrive.cache import compile_tvm_ffi, get_compile_target, jit_cache
-from attn_gym.warpdrive.cache.target import compile_target_scope, detect_compile_target
+from attn_gym.warpdrive.cache.target import compile_target_scope, detect_cuda_compile_target
 from attn_gym.warpdrive.compat import FastDivmodDivisor
 from attn_gym.warpdrive.primitives.gather_copy import (
     cp_async_16b,
@@ -874,12 +874,12 @@ def paged_sparse_decode_warpdrive(
             torch.empty(num_splits, rows, heads, 2, dtype=torch.float32, device=query.device),
         )
         outputs = (None, None)
-    with compile_target_scope(detect_compile_target(query.device.index)):
+    with compile_target_scope(detect_cuda_compile_target(query.device.index)):
         decode = compile_paged_decode(op)
         if split:
             combine = PagedSplitCombineKernel.get_or_build(head_dim_v, sink_dtype, return_lse, checked=checked)
             combine = compile_split_combine(combine)
-    with initialized_cuda_device(query):
+    with torch.cuda.device_of(query):
         decode(
             query,
             key,

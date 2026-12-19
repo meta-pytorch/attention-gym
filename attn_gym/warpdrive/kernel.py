@@ -488,6 +488,7 @@ class TraceResults:
 
 # Kernel.get_or_build(): one instance per class and constructor call.
 _BUILT: dict = {}
+_FLAT_BUILD_TYPES = frozenset({bool, int, str, bytes, type(None), type})
 
 
 @functools.cache
@@ -657,12 +658,18 @@ class WarpSpecialized(metaclass=_KernelType):
         concurrent launches of a broadcast schedule on different streams need instances of
         their own (``Kernel(...)``).
         """
-        key = (
-            cls,
-            fast_key((args, tuple(sorted(kwargs.items())))) if kwargs else fast_key(args),
-        )
-        if key[1] is None:
-            key = (cls, canonical_key((args, kwargs)))
+        names = tuple(sorted(kwargs)) if kwargs else ()
+        values = args + tuple(map(kwargs.__getitem__, names)) if names else args
+        tags = tuple(map(type, values))
+        for tag in tags:
+            if tag not in _FLAT_BUILD_TYPES and not issubclass(tag, type):
+                parts = (args, tuple((name, kwargs[name]) for name in names))
+                static = fast_key(parts)
+                key = (cls, canonical_key((args, kwargs)) if static is None else static)
+                break
+        else:
+            # Names fix the positional/keyword split; four fields cannot alias a fallback pair.
+            key = (cls, names, tags, values)
         kernel = _BUILT.get(key)
         if kernel is None:
             kernel = _BUILT.setdefault(key, cls(*args, **kwargs))

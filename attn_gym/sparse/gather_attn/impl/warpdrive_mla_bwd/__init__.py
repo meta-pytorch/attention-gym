@@ -7,8 +7,8 @@ from math import isqrt
 
 import torch
 
-from attn_gym._backends.arch import SM100_KERNELS_REQUIREMENT, get_device_properties, runs_sm100_kernels
-from attn_gym._backends.cute.utils import cute_dtype, initialized_cuda_device
+from attn_gym._backends.arch import SM100_KERNELS_REQUIREMENT, device_runs_sm100_kernels, get_device_properties
+from attn_gym._backends.cute.utils import cute_dtype
 from attn_gym.sparse._warpdrive_common import cdiv
 from attn_gym.sparse._warpdrive_det_reduce import (
     choose_det_num_workers,
@@ -36,7 +36,7 @@ from attn_gym.sparse.gather_attn.impl.warpdrive_mla_bwd.preprocess import (
     run_bwd_dsink_reduce,
     run_bwd_preprocess,
 )
-from attn_gym.warpdrive.cache.target import compile_target_scope, detect_compile_target
+from attn_gym.warpdrive.cache.target import compile_target_scope, detect_cuda_compile_target
 
 __all__ = [
     "SparseMlaBwdDkKernel",
@@ -175,7 +175,7 @@ def sparse_mla_bwd(
     attention_sink = _maybe_contiguous(attention_sink)
 
     device = v.device
-    if device.type != "cuda" or not runs_sm100_kernels(torch.cuda.get_device_capability(device)):
+    if device.type != "cuda" or not device_runs_sm100_kernels(device.index):
         raise ValueError(f"sparse_mla_bwd requires {SM100_KERNELS_REQUIREMENT}")
     dtype = dout.dtype
     if dtype != torch.bfloat16:
@@ -260,41 +260,42 @@ def sparse_mla_bwd(
     prealloc_outputs = [
         (name, tensor)
         for name, tensor in (
-            ("dq", dq if prealloc_dq and q is not None else None),
-            ("dqv", dqv if prealloc_dqv else None),
-            ("dv", dv if prealloc_dv else None),
-            ("dk", dk if prealloc_dk and k is not None else None),
+            ("dq", dq if q is not None else None),
+            ("dqv", dqv),
+            ("dv", dv),
+            ("dk", dk if k is not None else None),
         )
         if tensor is not None
     ]
-    live_inputs = [
-        (name, tensor)
-        for name, tensor in (
-            ("dout", dout),
-            ("out", out),
-            ("qv", qv),
-            ("v", v),
-            ("lse", lse),
-            ("gather_kv_indices", gather_kv_indices),
-            ("q", q),
-            ("k", k),
-            ("p", p),
-            ("row_max", row_max),
-            ("o_lo", o_lo),
-            ("bwd_max", bwd_max),
-            ("bwd_inv_sum", bwd_inv_sum),
-            ("attention_sink", attention_sink),
-        )
-        if tensor is not None
-    ]
-    for out_name, out_tensor in prealloc_outputs:
-        for in_name, in_tensor in live_inputs:
-            if tensors_overlap(out_tensor, in_tensor):
-                raise ValueError(f"sparse_mla_bwd: preallocated {out_name} must not overlap {in_name}")
-    for i, (name_a, tensor_a) in enumerate(prealloc_outputs):
-        for name_b, tensor_b in prealloc_outputs[i + 1 :]:
-            if tensors_overlap(tensor_a, tensor_b):
-                raise ValueError(f"sparse_mla_bwd: preallocated {name_a} must not overlap {name_b}")
+    if prealloc_outputs:
+        live_inputs = [
+            (name, tensor)
+            for name, tensor in (
+                ("dout", dout),
+                ("out", out),
+                ("qv", qv),
+                ("v", v),
+                ("lse", lse),
+                ("gather_kv_indices", gather_kv_indices),
+                ("q", q),
+                ("k", k),
+                ("p", p),
+                ("row_max", row_max),
+                ("o_lo", o_lo),
+                ("bwd_max", bwd_max),
+                ("bwd_inv_sum", bwd_inv_sum),
+                ("attention_sink", attention_sink),
+            )
+            if tensor is not None
+        ]
+        for out_name, out_tensor in prealloc_outputs:
+            for in_name, in_tensor in live_inputs:
+                if tensors_overlap(out_tensor, in_tensor):
+                    raise ValueError(f"sparse_mla_bwd: preallocated {out_name} must not overlap {in_name}")
+        for i, (name_a, tensor_a) in enumerate(prealloc_outputs):
+            for name_b, tensor_b in prealloc_outputs[i + 1 :]:
+                if tensors_overlap(tensor_a, tensor_b):
+                    raise ValueError(f"sparse_mla_bwd: preallocated {name_a} must not overlap {name_b}")
 
     if total_q == 0:
         if not prealloc_dq and q is not None:
@@ -328,9 +329,9 @@ def sparse_mla_bwd(
     det_num_workers_dk = 1
     unfused_dk_active = (k is not None) and (not fuse_dk_rope)
     if deterministic:
-        num_sms = get_device_properties(device).multi_processor_count
-        total_gpu_mem = torch.cuda.get_device_properties(device).total_memory
-        total_cap = min(16 * (1024**3), max(1024**3, total_gpu_mem // 8))
+        properties = get_device_properties(device.index)
+        num_sms = properties.multi_processor_count
+        total_cap = min(16 * (1024**3), max(1024**3, properties.total_memory // 8))
         tokens_per_sched_batch = min(n_tokens, bwd_chunk) if can_chunk else n_tokens
         sched_batches = 1 if varlen else batch_size
         slice_elems_dv = v.numel() + (k.numel() if fuse_dk_rope else 0)
@@ -448,7 +449,7 @@ def sparse_mla_bwd(
         if unfused_dk_active
         else None
     )
-    with compile_target_scope(detect_compile_target(device.index)):
+    with compile_target_scope(detect_cuda_compile_target(device.index)):
         main_fn = compile_main_bwd(main_op)
         dq_dqv_fn = compile_dq_dqv_bwd(dq_dqv_op)
         dk_fn = compile_dk_bwd(dk_op) if dk_op is not None else None
@@ -468,7 +469,7 @@ def sparse_mla_bwd(
         [(i, min(i + bwd_chunk, n_tokens)) for i in range(0, n_tokens, bwd_chunk)] if can_chunk else [(0, n_tokens)]
     )
 
-    with initialized_cuda_device(v):
+    with torch.cuda.device_of(v):
         for tok0, tok1 in token_ranges:
             tok_len = tok1 - tok0
             if can_chunk:

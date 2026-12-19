@@ -19,8 +19,8 @@ from cuda.bindings import driver as cuda
 from cutlass import BFloat16, Float32, Int32, Int64, Uint32, const_expr, cute
 from cutlass.cute.nvgpu import cpasync, tcgen05
 
-from attn_gym._backends.arch import SM100_KERNELS_REQUIREMENT, runs_sm100_kernels
-from attn_gym._backends.cute.utils import cute_dtype, initialized_cuda_device, tensor_supports_tma
+from attn_gym._backends.arch import SM100_KERNELS_REQUIREMENT, device_runs_sm100_kernels
+from attn_gym._backends.cute.utils import cute_dtype
 from attn_gym.sparse._warpdrive_det_reduce import has_internal_overlap, tensors_overlap
 from attn_gym.warpdrive import (
     Barriers,
@@ -53,7 +53,7 @@ from attn_gym.warpdrive.cache import (
     make_fake_compact_tensor,
     make_fake_strided_tensor,
 )
-from attn_gym.warpdrive.cache.target import compile_target_scope, detect_compile_target
+from attn_gym.warpdrive.cache.target import compile_target_scope, detect_cuda_compile_target
 from attn_gym.warpdrive.primitives.gather_copy import (
     cp_async_16b,
     find_sequence_warp,
@@ -945,6 +945,17 @@ def _saves_o_lo(
     )
 
 
+def _bf16_rows_support_tma(t: torch.Tensor) -> bool:
+    """Check the 16-byte TMA alignment of a BF16 CUDA operand, including singleton strides."""
+    strides = t.stride()
+    if strides[-1] != 1 or t.data_ptr() % 16:
+        return False
+    for stride in strides[:-1]:
+        if stride % 8:
+            return False
+    return True
+
+
 def _validate_and_allocate_mla_fwd(
     q_latent: torch.Tensor,
     kv_latent: torch.Tensor,
@@ -1005,13 +1016,13 @@ def _validate_and_allocate_mla_fwd(
         for t in (*operands, kv_indices, cu_seqlens_q, cu_seqlens_k, attention_sink)
     ):
         raise ValueError("all sparse MLA tensors must be on the same CUDA device")
-    if device.type != "cuda" or not runs_sm100_kernels(torch.cuda.get_device_capability(device)):
+    if device.type != "cuda" or not device_runs_sm100_kernels(device.index):
         raise ValueError(f"{fn_name} requires {SM100_KERNELS_REQUIREMENT}")
     for t in operands:
         if t is not None:
             if t.dtype != torch.bfloat16:
                 raise ValueError(f"{fn_name} requires bfloat16 Q and KV operands")
-            if not tensor_supports_tma(t):
+            if not _bf16_rows_support_tma(t):
                 raise ValueError("Q/KV rows must be contiguous and 16-byte aligned")
     if varlen and (
         cu_seqlens_q.ndim != 1
@@ -1152,7 +1163,7 @@ def _sparse_mla_fwd_2cta(
     if empty:
         return result
     out, lse, p, maxima, o_lo = result
-    target = detect_compile_target(q_latent.device.index)
+    target = detect_cuda_compile_target(q_latent.device.index)
     use_ldred_rowmax = _supports_ldred_rowmax(target)
     sink_type = None if attention_sink is None else cute_dtype(attention_sink.dtype).cute_type
     build_kwargs = {"use_ldred_rowmax": use_ldred_rowmax, "checked": checked}
@@ -1170,7 +1181,7 @@ def _sparse_mla_fwd_2cta(
     )
     with compile_target_scope(target):
         kernel = compile_sparse_mla_fwd(op)
-    with initialized_cuda_device(q_latent):
+    with torch.cuda.device_of(q_latent):
         kernel(
             _as_varlen_batched(q_latent, varlen),
             _as_varlen_batched(kv_latent, varlen),

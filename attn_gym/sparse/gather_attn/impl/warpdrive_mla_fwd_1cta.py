@@ -40,7 +40,7 @@ from cutlass import BFloat16, Boolean, Float32, Int32, Int64, Uint16, Uint32, co
 from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import tcgen05
 
-from attn_gym._backends.cute.utils import cute_dtype, initialized_cuda_device
+from attn_gym._backends.cute.utils import cute_dtype
 from attn_gym.sparse.gather_attn.impl.warpdrive_mla_fwd import (
     _as_varlen_batched,
     _validate_and_allocate_mla_fwd,
@@ -79,7 +79,7 @@ from attn_gym.warpdrive.cache import (
     make_fake_compact_tensor,
     make_fake_strided_tensor,
 )
-from attn_gym.warpdrive.cache.target import compile_target_scope, detect_compile_target
+from attn_gym.warpdrive.cache.target import compile_target_scope, detect_cuda_compile_target
 from attn_gym.warpdrive.primitives.gather_copy import cp_async_16b, swizzled_smem_addr
 
 # -----------------------------------------------------------------------------
@@ -1379,7 +1379,7 @@ def sparse_mla_fwd_1cta(
     if empty:
         return result
     out, lse, p, maxima, o_lo = result
-    target = detect_compile_target(q_latent.device.index)
+    target = detect_cuda_compile_target(q_latent.device.index)
     sink_type = None if attention_sink is None else cute_dtype(attention_sink.dtype).cute_type
     idx_type = Int32 if kv_indices.dtype == torch.int32 else Int64
     build_kwargs = {"index_dtype": idx_type, "checked": checked}
@@ -1397,7 +1397,7 @@ def sparse_mla_fwd_1cta(
     )
     with compile_target_scope(target):
         kernel = compile_sparse_mla_fwd_1cta(op)
-    with initialized_cuda_device(q_latent):
+    with torch.cuda.device_of(q_latent):
         kernel(
             _as_varlen_batched(q_latent, varlen),
             _as_varlen_batched(kv_latent, varlen),
