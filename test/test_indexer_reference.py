@@ -82,3 +82,13 @@ def test_compress_ratio_validation(kwargs, candidates, error, message):
     w = torch.randn(1, 10, 2)
     with pytest.raises(error, match=message):
         lightning_indexer(q, k, w, 1, impl="reference", **kwargs)
+
+
+@pytest.mark.parametrize(
+    "k_shape,w_shape,message",
+    [((2, 10, 8), (1, 10, 2), "k must have shape"), ((1, 10, 8), (1, 10, 3), "weights must have shape")],
+    ids=["k_batch", "weights_heads"],
+)
+def test_operand_shapes_must_agree(k_shape, w_shape, message):
+    with pytest.raises(ValueError, match=message):
+        lightning_indexer(torch.randn(1, 10, 2, 8), torch.randn(k_shape), torch.randn(w_shape), 1, impl="reference")
