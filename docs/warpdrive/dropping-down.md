@@ -286,7 +286,7 @@ The override does not select the arriving lane.
 |---|---|---|
 | `full_counts`, `empty_counts` | Expected arrivals | Positive int, per-stage list, or rank map of either form |
 | `tx` | Bytes armed on FULL | Nonnegative int; requires a TMA channel |
-| `full_mask`, `empty_mask` | UMMA completion masks | Nonnegative int |
+| `full_mask`, `empty_mask` | UMMA completion masks | Nonnegative int with bits only for CTAs in the cluster |
 
 Count lists need one entry per stage; rank maps must cover every CTA rank. Inspect:
 
@@ -295,7 +295,7 @@ Count lists need one entry per stage; rank maps must cover every CTA rank. Inspe
 - `end.targets`: target CTAs for the end's signals.
 
 `describe()` shows overrides beside derived values; it does not validate the raw protocol.
-For example, `tx=0` and a well-typed mask naming a nonexistent rank are accepted.
+For example, a TMA channel accepts `tx=0` even if the copy transfers bytes.
 Named-barrier channels do not accept overrides.
 
 ### Drive a channel end by state and pointer
