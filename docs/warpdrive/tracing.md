@@ -375,8 +375,8 @@ flowchart LR
 **2-CTA FA4 backward** (`FlashAttentionBackward2Cta` in `attn_gym/warpdrive/examples/fa4_bwd.py`): every
 MMA-facing channel is pair-scoped, and the leader-only MMA warp issues for both CTAs. In
 the dS exchange each CTA's compute warps copy half of dS into the peer's SMEM; the copy
-completes on the peer's raw `xchg` barrier, and its `relay` warp forwards that arrival to
-the leader on `ds`. Hence `ds` joins compute and relay.
+completes on the peer's raw `xchg` barrier. Each `relay` warp waits for that copy and eight
+local compute arrivals on `xchg` before signalling the leader on `ds`.
 
 ```mermaid
 %%{init: {"theme": "base", "flowchart": {"wrappingWidth": 400, "curve": "basis"}, "themeVariables": {"fontSize": "13px", "lineColor": "#6a7a6e", "edgeLabelBackground": "#fbf9f4", "primaryColor": "#fbf9f4", "primaryBorderColor": "#1a2e22", "primaryTextColor": "#1a2e22"}}}%%
@@ -388,9 +388,9 @@ flowchart LR
   role_load["load<br>warp 13 · 104 regs · cta all"]
   role_relay["relay<br>warp 14 · 104 regs · cta all"]
   stream_work[["stream work<br>OneShot(), Raster(along=m)<br>decoded locally in every role"]]
-  channel_ds("ds · Ring(1)<br>Warps -#gt; Umma<br>full leader 18<br>empty leader 1, peer 1<br>pair-scoped, release_mask 0b11, remote_scope cluster_smem, tail<br>override commit_fence smem_async -#gt; none  (differs from derived)<br>buffer dS, dSx")
+  channel_ds("ds · Ring(1)<br>Warps -#gt; Umma<br>full leader 2<br>empty leader 1, peer 1<br>pair-scoped, release_mask 0b11, remote_scope cluster_smem, tail<br>override full_counts leader 18, peer 1 -#gt; 2  (differs from derived)<br>override commit_fence smem_async -#gt; none  (differs from derived)<br>buffer dS, dSx")
   named_list_barriers["named barriers<br>compute_sync id 3 · 256 threads<br>reduce_sync id 4 · 128 threads<br>epi_sync_wg0 id 5 · 128 threads<br>epi_sync_wg1 id 6 · 128 threads<br>users known after a compile"]
-  barriers_xchg[("xchg<br>Barriers: 1 mbarriers, layer-initialized [1]<br>user-driven (unchecked)<br>roles reach it through barrier_ptr")]
+  barriers_xchg[("xchg<br>Barriers: 1 mbarriers, layer-initialized [9]<br>user-driven (unchecked)<br>roles reach it through barrier_ptr")]
   storage_aliases["storage aliases<br>smem dKepi overlaps K (k)<br>smem dVepi overlaps V (v)<br>tmem P inside S<br>tmem dS inside dP<br>tmem dQ inside S"]
   role_compute === channel_ds
   role_relay === channel_ds

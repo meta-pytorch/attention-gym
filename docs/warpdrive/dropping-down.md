@@ -123,8 +123,8 @@ and waits. It flags remote arrivals and waits with different scopes in either di
 SMEM bases, byte offsets and indexing modes through `mapa`. A relaxed cluster wait requires
 **every** arrival (even local or transaction-arm) to be relaxed cluster. A relaxed cluster
 arrival also rules out CTA waits. The checker cannot match a fixed stage to a dynamic one or
-verify transaction byte counts. The raw `signal_ds` in 2-CTA FA4 backward needs the
-stacked relay change (#1252): its CTA-scoped remote arrivals fail this check.
+verify transaction byte counts. In [2-CTA FA4 backward](examples.md), `signal_ds` signals
+locally and the managed relay publishes each CTA's operand to the leader.
 
 Even if both sides use CTA scope, `cluster-store` reports a remote arrival reachable from the
 same lane's shared store without an intervening lane fence, membar or cluster release. A CTA
