@@ -2,6 +2,7 @@
 
 import dataclasses
 import os
+import sys
 
 import pytest
 import torch
@@ -259,6 +260,46 @@ SCENARIOS = {
 }
 
 
+@pytest.fixture
+def triton_backend(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Route eligible inputs to Triton for tests of Triton-specific schedules and compiles."""
+    from attn_gym.sparse.paged_decode.impl import routing
+
+    monkeypatch.setattr(routing, "warpdrive_unsupported_reason", lambda *args: "pinned to Triton by the test")
+
+
+@requires_cuda
+def test_fused_runs_triton_without_cutedsl(monkeypatch):
+    """Without CuTeDSL, automatic selection runs Triton and FP16 never imports the CuTe module."""
+    from attn_gym._backends.arch import cuda_runs_sm100_kernels
+
+    module = "attn_gym.sparse.paged_decode.impl.warpdrive"
+    monkeypatch.setitem(sys.modules, "cutlass", None)
+    monkeypatch.delitem(sys.modules, module, raising=False)
+    fp16 = make_paged_sparse_decode_inputs([300, 40], [1, 2], heads=8, kv_heads=1, head_dim=128, dtype=torch.float16)
+    _assert_matches_reference(fp16)
+    assert module not in sys.modules
+    # BF16 MLA D512 meeting the auto-routing threshold (rows * keys >= MIN_D512_WORK) selects
+    # warpdrive when CuTeDSL is importable and must fall back to Triton when it is absent.
+    from attn_gym.sparse.paged_decode.impl import routing
+
+    mla = {"kv_heads": 1, "latent_values": True, "index_block_size": 1, "topk": 256}
+    bf16 = make_paged_sparse_decode_inputs([300, 40], [16, 16], heads=16, head_dim=512, **mla)
+    assert routing.auto_selects_warpdrive(
+        bf16["query"],
+        (bf16["kv"].key_cache, bf16["kv"].value_cache, bf16["kv"].block_table),
+        bf16["indices"],
+        bf16["index_block_size"],
+        bf16["window_size"],
+        True,
+    )
+    _assert_matches_reference(bf16)
+    assert module not in sys.modules
+    if cuda_runs_sm100_kernels():
+        with pytest.raises(ValueError, match="needs CuTeDSL"):
+            paged_sparse_decode(**bf16, kernel_options={"backend": "cute"})
+
+
 @requires_cuda
 @pytest.mark.parametrize("name", SCENARIOS)
 def test_fused_matches_reference(name):
@@ -283,6 +324,7 @@ def test_explicit_window_can_alias_sparse_source(batch_invariant):
 
 
 @requires_cuda
+@pytest.mark.usefixtures("triton_backend")
 @pytest.mark.parametrize("splits", [1, 2, 7, 64])
 def test_split_counts_agree(splits, monkeypatch):
     """Changing the split count preserves attention; empty splits contribute nothing."""
@@ -294,7 +336,7 @@ def test_split_counts_agree(splits, monkeypatch):
 
 
 @pytest.fixture
-def compact_single_split(monkeypatch: pytest.MonkeyPatch) -> None:
+def compact_single_split(monkeypatch: pytest.MonkeyPatch, triton_backend: None) -> None:
     """Exercise selection and tiling with compact inputs below the profitable budget."""
     from attn_gym.sparse.paged_decode.impl import triton, triton_tiles
 
@@ -305,6 +347,7 @@ def compact_single_split(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @requires_cuda
+@pytest.mark.usefixtures("triton_backend")
 def test_query_tiles_use_default_budget_threshold(triton_compiles):
     # Many row/head pairs make it profitable to run without splitting even at the large budget.
     inputs = make_paged_sparse_decode_inputs([768], [768], heads=4, kv_heads=4, head_dim=16, topk=256)
@@ -623,7 +666,7 @@ def test_small_split_decode_replay_skips_empty_requests(sequences):
 
 @requires_cuda
 @pytest.mark.parametrize("topk", [512, 1024, 2048])
-@pytest.mark.usefixtures("fresh_compile_cache")
+@pytest.mark.usefixtures("fresh_compile_cache", "triton_backend")
 def test_compiled_calls_reuse_kernels(triton_compiles, topk):
     """Changing runtime sizes must reuse producer kernels within each tile configuration."""
     compiled = torch.compile(paged_sparse_decode, fullgraph=True, dynamic=True)
@@ -702,6 +745,7 @@ def test_int64_logical_entry_offsets():
 
 
 @requires_cuda
+@pytest.mark.usefixtures("triton_backend")
 @pytest.mark.parametrize("name", ["qsa_tp1", "small_batch_qsa_mtp", "dsv4_compressed_plus_window"])
 def test_forced_int64_matches_default(name, monkeypatch):
     from attn_gym._backends.triton import utils
