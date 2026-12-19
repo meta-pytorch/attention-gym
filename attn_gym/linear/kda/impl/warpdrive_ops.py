@@ -9,7 +9,7 @@ from collections.abc import Callable
 
 import torch
 
-from attn_gym._backends.cute import normalize_tma_tensor
+from attn_gym._backends.cute import normalize_tma_tensor, tensor_supports_contiguous_dim
 from attn_gym._cu_seqlens import validate_packed_offsets
 from attn_gym.linear._delta_rule.operand_layout import (
     normalize_cu_seqlens,
@@ -18,6 +18,8 @@ from attn_gym.linear._delta_rule.operand_layout import (
     require_rank4,
 )
 from attn_gym.linear._delta_rule.paged_call import validate_paged_operator_call
+from attn_gym.linear._delta_rule.wd_support import KDA_QKV_ALIGNMENT
+from attn_gym.linear.kda.validation import InputTransforms, validate_input_transforms
 
 # The non-paged forward. An absent ``initial_state`` is zero; without ``output_final_state`` the
 # final state is empty. ``entry_rows`` sizes the piece entry states a chain backward reads (NOTE
@@ -40,7 +42,9 @@ torch.library.define(
     "(Tensor q, Tensor k, Tensor v, Tensor gate, Tensor beta, Tensor(a!) state_cache, "
     "Tensor state_indices, Tensor? has_initial_state, Tensor cu_seqlens, float scale, Tensor(c!) out, "
     'str intra_chunk_dtypes="bf16", bool batch_invariant=False, Tensor(b!)? checkpoint_states=None, '
-    "Tensor? checkpoint_positions=None, Tensor? checkpoint_slots=None) -> ()",
+    "Tensor? checkpoint_positions=None, Tensor? checkpoint_slots=None, str? gate_transform=None, "
+    "Tensor? A_log=None, Tensor? dt_bias=None, float lower_bound=-5.0, bool beta_sigmoid=False, "
+    "bool qk_l2norm=False) -> ()",
 )
 torch.library.define(
     "attn_gym::kda_chunk_warpdrive_packed_local_bwd",
@@ -81,10 +85,16 @@ def validate_warpdrive_available(q: torch.Tensor) -> None:
     _backend(q)
 
 
-def _normalize_operands(q, k, value, gate, beta, cu_seqlens, *states):
+def _normalize_operands(q, k, value, gate, beta, cu_seqlens, *states, paged: bool = False):
     """Copy only the operands whose layout the launchers reject; ``states`` may hold ``None``."""
     return (
-        *(normalize_tma_tensor(tensor) for tensor in (q, k, value, gate)),
+        *(
+            x
+            if paged and tensor_supports_contiguous_dim(x, alignment_bytes=KDA_QKV_ALIGNMENT)
+            else normalize_tma_tensor(x)
+            for x in (q, k, value)
+        ),
+        normalize_tma_tensor(gate),
         normalize_scalar_rows(beta),
         normalize_cu_seqlens(cu_seqlens),
         *(None if state is None else normalize_tma_tensor(state) for state in states),
@@ -201,9 +211,12 @@ def _packed_fwd_paged_cuda(
     checkpoint_states=None,
     checkpoint_positions=None,
     checkpoint_slots=None,
+    *transforms,
 ):
     """Advance selected pool slots in place and store into ``out``; neither is ever copied. The
     caller's operands are validated before any is normalized into a copy."""
+    transforms = InputTransforms(*transforms)
+    validate_input_transforms(transforms, gate)
     paged_state, out = validate_paged_operator_call(
         q,
         k,
@@ -218,8 +231,9 @@ def _packed_fwd_paged_cuda(
         checkpoint_states,
         checkpoint_positions,
         checkpoint_slots,
+        extra_inputs=transforms.gate_parameters,
     )
-    q, k, value, gate, beta, cu_seqlens = _normalize_operands(q, k, value, gate, beta, cu_seqlens)
+    q, k, value, gate, beta, cu_seqlens = _normalize_operands(q, k, value, gate, beta, cu_seqlens, paged=True)
     validate_packed_offsets(cu_seqlens, q.device, require_cuda=True)
     _backend(q).run_forward(
         q,
@@ -234,6 +248,7 @@ def _packed_fwd_paged_cuda(
         intra_chunk_dtypes=intra_chunk_dtypes,
         batch_invariant=batch_invariant,
         out=out,
+        **transforms.kernel_kwargs(),
     )
 
 
@@ -446,6 +461,7 @@ def _packed_fwd_paged_fake(
     checkpoint_states=None,
     checkpoint_positions=None,
     checkpoint_slots=None,
+    *transforms,
 ):
     """The pool, checkpoint and output mutations are declared in the schema."""
     return

@@ -86,6 +86,7 @@ def validate_paged_chunk_call(
     replay_state: ReplayState | None,
     out: torch.Tensor | None,
     scalar_gate: bool = False,
+    extra_inputs: tuple[torch.Tensor, ...] = (),
 ) -> ReplayState | None:
     """Validate the state, checkpoints, replay state and caller-owned ``out`` of a paged chunk call
     (operands already validated) and return the replay state as a ``ReplayState``.
@@ -99,7 +100,7 @@ def validate_paged_chunk_call(
         validate_replay_state(replay_state, q, v, state_cache.shape[0], scalar_gate=scalar_gate)
     if out is not None:
         rows = paged_output_rows(out, v, q.dtype)
-        operands = [q, k, v, gate, beta, cu_seqlens, *paged_state.operands, *(replay_state or ())]
+        operands = [q, k, v, gate, beta, cu_seqlens, *extra_inputs, *paged_state.operands, *(replay_state or ())]
         _validate_paged_output_op(rows, operands)
     return replay_state
 
@@ -118,6 +119,8 @@ def validate_paged_operator_call(
     checkpoint_states: torch.Tensor | None,
     checkpoint_positions: torch.Tensor | None,
     checkpoint_slots: torch.Tensor | None,
+    *,
+    extra_inputs: tuple[torch.Tensor, ...] = (),
 ) -> tuple[PagedState, torch.Tensor]:
     """Validate a raw paged forward operator's real operands before any is normalized into a copy:
     direct callers bypass ``validate_paged_chunk_call``. Returns the paged state and ``out``'s
@@ -134,7 +137,7 @@ def validate_paged_operator_call(
         state_indices,
         has_initial_state,
         checkpoints,
-        read_only_inputs=(q, k, value, gate, beta, cu_seqlens),
+        read_only_inputs=(q, k, value, gate, beta, cu_seqlens, *extra_inputs),
     )
     return paged_state, rows
 

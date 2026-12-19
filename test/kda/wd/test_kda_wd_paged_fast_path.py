@@ -181,7 +181,13 @@ def test_concurrent_layout_eviction(monkeypatch) -> None:
 
     def remember(key: int) -> None:
         kda_warpdrive.remember_paged_layout(
-            key, *call.inputs, call.cu, scale=1.0, intra_chunk_dtypes="tf32", batch_invariant=False
+            key,
+            *call.inputs,
+            call.cu,
+            kda_warpdrive.NO_TRANSFORMS,
+            scale=1.0,
+            intra_chunk_dtypes="tf32",
+            batch_invariant=False,
         )
 
     with ThreadPoolExecutor(max_workers=4) as workers:

@@ -26,7 +26,8 @@ pytest.importorskip("cutlass.cute")
 
 import cutlass
 
-from attn_gym.linear._delta_rule.warpdrive.kda_common import OperandDtypes
+from attn_gym.linear._delta_rule.warpdrive.kda_common import InputPrep, OperandDtypes
+from attn_gym.linear._delta_rule.warpdrive.kda_projection import Projection
 from attn_gym.warpdrive.fences import FENCE_KINDS
 from attn_gym.warpdrive.named import TMEM_TEARDOWN_BARRIER_ID
 from attn_gym.warpdrive.ptx_check import (
@@ -537,6 +538,36 @@ KERNELS += [
         {"state_dtype": "bf16", "solve_dtype": "tf32"},
     ),
 ]
+# Each producer that mixes cp.async with TMA needs its own protocol check. Standalone
+# kernels have no bounded-gate parameters; the gate still arrives by TMA.
+PROJECTION = {
+    "projection": Projection.CP_ASYNC,
+    "input_prep": InputPrep(beta_sigmoid=True, qk_l2norm=True),
+    "beta_dtype": "bf16",
+    **TF32_BF16,
+}
+KERNELS += [
+    ("kda_prep", "KdaPrep", ("bf16", "bf16", 128, 132), PROJECTION),
+    (
+        "kda_prep_prefill",
+        "KdaPrepPrefill",
+        ("bf16", 128, 2, True, True, 2, 148),
+        {"projection": Projection.CP_ASYNC, "state_dtype": "fp32", "solve_dtype": "bf16"},
+    ),
+    ("kda_summary", "KdaSummary", ("bf16", "bf16", 128, 128, 152), PROJECTION),
+    (
+        "kda_prefill",
+        "KdaPrefill",
+        ("bf16", "bf16", 128, 128, 1, True, True, 2, 160),
+        {"state_dtype": "fp32", **PROJECTION},
+    ),
+    (
+        "kda_prefill",
+        "KdaLoadPairPrefill",
+        ("bf16", "bf16", 128, 64, 2, True, True, 2, 212),
+        {"state_dtype": "fp32", **PROJECTION},
+    ),
+]
 BF16, FP32, I32 = cutlass.BFloat16, cutlass.Float32, cutlass.Int32
 
 
@@ -766,6 +797,19 @@ def test_kda_prefill_graph_labels_raw_state_signals(solve_dtype):
     assert ("slot 10: tf32_output_operand_ready (arrivals: 4)" in graph) == (solve_dtype == "tf32")
 
 
+def _check_kda_forward_budget(op) -> None:
+    """The common SM100/103/107 path needs neither oversized SMEM nor exclusive TMEM."""
+    # begin_roles allocates barriers, a TMEM pointer if needed, then the aligned buffers.
+    _, barriers = op._barrier_plan()
+    size = 8 * barriers + (4 if op.tmem_plan is not None else 0)
+    for name, buf in op.smem_plan.buffers.items():
+        if buf.overlaps is None:
+            size = (size + buf.align - 1) // buf.align * buf.align + op._ws_results.smem[name].nbytes
+    # One KiB per resident CTA is reserved by CUDA. Prep requests multiple CTAs per SM.
+    assert (size + 1024) * getattr(op, "ctas_per_sm", 1) <= 228 * 1024, op.describe()
+    assert op.tmem_plan is None or op.tmem_plan.alloc_cols <= 512, op.describe()
+
+
 @pytest.mark.parametrize("case", KERNELS, ids=_kernel_id)
 def test_kernel_ptx_and_reports(requires_blackwell, tmp_path, case):
     """Every PTX path is fenced and drained; with strict diagnostics (a missing fence or alias
@@ -776,6 +820,8 @@ def test_kernel_ptx_and_reports(requires_blackwell, tmp_path, case):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")  # the reports are asserted below
         _check(tmp_path, getattr(mod, COMPILE[module]), op)
+    if module in {"kda_prep", "kda_prep_prefill", "kda_prefill", "kda_summary"}:
+        _check_kda_forward_budget(op)
     unaudited = _unaudited(module, op)
     assert not unaudited, "\n".join(unaudited)
     assert op.checks().unbound_buffers == (), op.describe()

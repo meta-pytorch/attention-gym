@@ -9,6 +9,8 @@ import torch
 
 # Head dimensions every GDN/KDA kernel compiles for (keys and values alike).
 HEAD_DIMS = (64, 128)
+# The paged KDA forward can fill the TMA boxes with 8-byte cp.async loads instead.
+KDA_QKV_ALIGNMENT = 8
 # Q/K/V dtypes the kernels read, and the names their compile keys use.
 IO_DTYPE_NAMES = {torch.float16: "fp16", torch.bfloat16: "bf16"}
 
