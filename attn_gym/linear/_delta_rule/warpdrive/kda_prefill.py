@@ -275,11 +275,10 @@ class KdaPrefillParams:
     state_in: cute.Tensor | None  # (row, head, d_v, d_k)
     state_out: cute.Tensor | None
     checkpoints: CheckpointTensors | None
-    checkpoint_routes: cute.Tensor | None
     state_indices: cute.Tensor | None
     has_initial_state: cute.Tensor | None
     entry_states: cute.Tensor | None  # (slot, head, d_k // 4, d_v, 4) fp32, see entry_quad
-    cu_seqlens: cute.Tensor | None  # with entry_states, or with a chain's checkpoints
+    cu_seqlens: cute.Tensor | None  # with entry_states, or for a paged piece chain
     pieces: Int32  # the chain backward's pieces per sequence (``piece_chain``)
     work_items: cute.Tensor  # (rows, WORK_ITEM_FIELDS)
     work_count: cute.Tensor  # (1,)
@@ -308,9 +307,10 @@ class KdaPrefill(WarpSpecialized):
 
     ``d_v`` is the tile width (64 under the d_v split, ``tiles_per_head = 2``). The static state
     flags and ``paged_state`` (0 none, 1 routes, 2 routes + fresh-slot mask) select code; the
-    state dtype follows the traced tensors. ``state_align`` is the byte alignment of every state
-    row: below 16 only for a paged pool with unaligned rows (NOTE [Unaligned state rows] in
-    kda_common). ``fastmath=False`` exponentiates the gates with the non-flushing ``exp2`` and
+    state dtype follows the traced tensors. ``state_align`` is the guaranteed byte alignment of
+    state rows (NOTE [Unaligned state rows] in kda_common). A ``paged_chain`` reads aligned
+    FP32 piece entries but stores to the routed pool with ``state_align``.
+    ``fastmath=False`` exponentiates the gates with the non-flushing ``exp2`` and
     reciprocal. ``precision`` holds the operand dtypes of NOTE [KDA operand precision] in
     kda_common (``operand_dtypes`` resolves the public options). ``entry_states`` stores the
     fp32 state entering every piece of a chain backward's piece table (``store_entry``).
@@ -336,14 +336,17 @@ class KdaPrefill(WarpSpecialized):
         beta_dtype: str | None = None,
         state_dtype: str | None = None,
         entry_states: bool = False,
+        paged_chain: bool = False,
         input_prep: InputPrep = NO_INPUT_PREP,
     ):
         if d_k not in HEAD_DIMS or d_v not in HEAD_DIMS:
             raise ValueError(f"the KDA prefill serves d_k, d_v in {HEAD_DIMS}, got {d_k}, {d_v}")
         if gate not in ("fp32", io):
             raise ValueError(f"the gate must be fp32 or the io dtype, got {gate}")
+        if paged_chain and not paged_state:
+            raise ValueError("a paged chain requires state routes")
         if paged_state and not (use_initial_state and store_final_state):
-            raise ValueError("paged state routes one pool in and out")
+            raise ValueError("paged state requires both initial and final states")
         if paged_state and entry_states:
             raise ValueError("a paged prefill stores no piece entry states")
         if entry_states and (tiles_per_head != 2 or d_v != 64):
@@ -351,6 +354,7 @@ class KdaPrefill(WarpSpecialized):
             # d_v = 128 into two 64-wide tiles (``ForwardPlan.uncut``): only 16x256b rows store.
             raise ValueError("piece entry states are stored from 64-wide value tiles only")
         self.entry_states = entry_states
+        self.paged_chain = paged_chain
         self.input_prep = input_prep
         check_operand_dtypes(io, precision)
         self.io, self.gate, self.d_k, self.d_v = io, gate, d_k, d_v
@@ -508,6 +512,7 @@ class KdaPrefill(WarpSpecialized):
             f"wd_kda_prefill_{self.io}_g{self.gate}_k{self.d_k}_v{self.d_v}"
             f"_t{self.tiles_per_head}_f{flags}{state_align_suffix(self.state_align)}"
             + ("_e" if self.entry_states else "")
+            + ("_chain" if self.paged_chain else "")
             + precision_suffix(self.io, self.precision)
             + ("" if self.fastmath else "_nofm")
             + self.input_prep.suffix()
@@ -540,14 +545,22 @@ class KdaPrefill(WarpSpecialized):
         )
 
     @cute.jit
-    def item_checkpoint(self, params: KdaPrefillParams, batch, start, seqlen, head_o, row):
-        """A chain item's batch is a piece slot: find its sequence among the starts (not the end sentinel)."""
+    def item_sequence(self, params: KdaPrefillParams, tile, batch, start):
+        """A paged chain indexes piece entries by batch but routes by sequence. The last
+        piece carries its owner, including empty sequences that can share a start."""
+        if cutlass.const_expr(self.paged_chain):
+            batch = params.work_items[tile, FINAL_DST]
+            if batch < 0:
+                cu = params.cu_seqlens
+                batch = upper_bound(cu, start, Int32(1), Int32(cu.shape[0]) - 1) - 1
+        return batch
+
+    @cute.jit
+    def item_checkpoint(self, params: KdaPrefillParams, sequence, start, seqlen, head_o, row):
         offset = 0
-        if cutlass.const_expr(params.checkpoints is not None and not self.paged_state):
-            cu = params.cu_seqlens
-            batch = upper_bound(cu, start, Int32(1), Int32(cu.shape[0]) - 1) - 1
-            offset = start - Int32(cu[batch])
-        return checkpoint_row(params.checkpoints, params.checkpoint_routes, batch, seqlen, head_o, row, offset)
+        if cutlass.const_expr(params.checkpoints is not None and self.paged_chain):
+            offset = start - Int32(params.cu_seqlens[sequence])
+        return checkpoint_row(params.checkpoints, params.state_indices, sequence, seqlen, head_o, row, offset)
 
     @cute.jit
     def item_entry(self, params: KdaPrefillParams, batch, head_o, v_offset, row):
@@ -814,7 +827,10 @@ class KdaPrefill(WarpSpecialized):
                 entry = self.item_entry(params, batch, head_o, v_offset, entry_row)
                 gate = gate_lane(params.bounded_gate, head_o, channel)
                 row = (warp % 4) * (self.d_v // 4) + lane % (self.d_v // 4)
-                checkpoint = self.item_checkpoint(params, batch, start, seqlen, head_o, row + v_offset)
+                checkpoint = None
+                if cutlass.const_expr(params.checkpoints is not None):
+                    sequence = self.item_sequence(params, tile, batch, start)
+                    checkpoint = self.item_checkpoint(params, sequence, start, seqlen, head_o, row + v_offset)
                 next_start, piece, starts = Int32(0), Int32(0), cutlass.Boolean(False)
                 n_local = write_end - compute_start
                 for local in cutlass.range((stage + cum_base) & 1, n_local, 2, unroll=1):
@@ -1117,17 +1133,20 @@ class KdaPrefill(WarpSpecialized):
             while tile < total:
                 batch, head_o, v_offset, _ws, write_end, compute_start, start, seqlen, _t = self.item(params, tile)
                 n_local = write_end - compute_start
+                sequence = self.item_sequence(params, tile, batch, start)
                 slot, active, load_initial, clear_empty = resolve_paged_state(
-                    batch, params.state_indices, params.has_initial_state
+                    sequence, params.state_indices, params.has_initial_state
                 )
                 seed = cutlass.Boolean(False)
                 if cutlass.const_expr(self.use_initial_state):
                     seed = compute_start == 0
-                seed_row = batch
-                if cutlass.const_expr(self.paged_state > 0):
-                    seed_row = slot
+                seed_row = slot
+                if cutlass.const_expr(self.paged_chain):
+                    # The walk already applied the fresh-slot mask to the first piece.
+                    seed_row = batch
+                    load_initial = cutlass.Boolean(True)
                 entry = self.item_entry(params, batch, head_o, v_offset, entry_row)
-                checkpoint = self.item_checkpoint(params, batch, start, seqlen, head_o, value_dim + v_offset)
+                checkpoint = self.item_checkpoint(params, sequence, start, seqlen, head_o, value_dim + v_offset)
                 next_start, piece, starts = Int32(0), Int32(0), cutlass.Boolean(False)
                 if cutlass.const_expr(params.entry_states is not None):  # noqa: SIM102 (static, then dynamic)
                     if n_local > 0:
@@ -1299,7 +1318,7 @@ class KdaPrefill(WarpSpecialized):
         for half in cutlass.range_constexpr(2):
             blocks = range(half * (self.d_k // 32), (half + 1) * (self.d_k // 32))
             tile = cute.local_tile(src, (self.d_k // 2,), (half,))
-            vals = load_seed(tile, self.state_align, load_initial)
+            vals = load_seed(tile, 16 if self.paged_chain else self.state_align, load_initial)
             vecs = [vals[16 * j : 16 * j + 16] for j in range(len(blocks))]
             for j, i in enumerate(blocks):
                 words = [fp32_to_fp16(vecs[j][2 * p], vecs[j][2 * p + 1], dtype=io) for p in range(8)]
@@ -1986,8 +2005,7 @@ class KdaPrefill(WarpSpecialized):
             state_in=state_in,
             state_out=state_out,
             checkpoints=checkpoints,
-            checkpoint_routes=state_indices,
-            state_indices=state_indices if self.paged_state else None,
+            state_indices=state_indices,
             has_initial_state=has_initial_state,
             entry_states=entry_states,
             cu_seqlens=cu_seqlens,
@@ -2026,7 +2044,7 @@ class KdaPrefill(WarpSpecialized):
         state_in: cute.Tensor | None,  # (rows, heads, d_v x tiles_per_head, d_k)
         o: cute.Tensor,  # (tokens, heads, d_v x tiles_per_head)
         state_out: cute.Tensor | None,
-        state_indices: cute.Tensor | None,  # paged routes (checkpoint publication only in a chain)
+        state_indices: cute.Tensor | None,  # paged routes
         has_initial_state: cute.Tensor | None,  # (sequences,) uint8
         work_items: cute.Tensor,  # (rows, WORK_ITEM_FIELDS) int32
         work_count: cute.Tensor,  # (1,) int32 rows to run
@@ -2044,10 +2062,10 @@ class KdaPrefill(WarpSpecialized):
         """Launch on ``num_ctas`` CTAs (PDL); callable from another ``@cute.jit`` host such as
         a launch bundle, after a kernel that wrote ``work_items``/``work_count`` and zeroed
         ``scheduler``. ``cu_seqlens`` locates the backward pieces when storing their entry
-        states, or the owning sequence when publishing a chain piece's checkpoint."""
+        states, or the owning sequence when routing a paged chain's pool writes."""
         assert (entry_states is not None) == self.entry_states, "entry states follow the op configuration"
         assert (bounded_gate is not None) == self.input_prep.bounded_gate, "the gate follows the op configuration"
-        needs_sequences = self.entry_states or (checkpoints is not None and not self.paged_state)
+        needs_sequences = self.entry_states or self.paged_chain
         assert not needs_sequences or cu_seqlens is not None, "piece lookups require cu_seqlens"
         pieces = Int32(pieces if self.entry_states else 0)
         io, gdt = self.io_dtype, self.gate_dtype

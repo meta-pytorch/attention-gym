@@ -14,13 +14,7 @@ from dataclasses import replace
 import torch
 
 from attn_gym._backends.cute.utils import align_tensor_base
-from attn_gym.linear._delta_rule.paged_state import (
-    validate_has_initial_state,
-    validate_state_indices,
-    validate_state_pool,
-)
 from attn_gym.linear._delta_rule.triton.group_sum import group_sum
-from attn_gym.linear._delta_rule.triton.paged_state import gather_paged_states, scatter_paged_states
 from attn_gym.linear.types import StateCheckpoints
 
 from ..bundles.kda_chain_backward import build_chain_backward, run_chain_backward
@@ -412,15 +406,8 @@ class PagedForward:
         self.slots = tma_slots(tensors=5, b_t=B_T, keys=heads_out * plan.tiles_per_head, device=device)
         self.chain = None
         if plan.chain:
-            # NOTE [Paged piece chain]: the chain reads dense FP32 seeds (zero for fresh or null
-            # routes). Its walk consumes them before the prefill writes final states on the same
-            # stream.
-            if cu_seqlens.dtype != torch.int32:
-                raise ValueError("paged KDA piece chains require int32 cu_seqlens")
-            validate_state_pool(pool, heads=heads_out, value_dim=dim_v, key_dim=dim_k, device=device)
-            validate_state_indices(state_indices, num_seqs, device)
-            validate_has_initial_state(has_initial_state, num_seqs, device, dtype=torch.uint8)
-            self.seed = torch.empty((num_seqs, heads_out, dim_v, dim_k), dtype=torch.float32, device=device)
+            # NOTE [Paged piece chain]: the walk reads each routed seed into dense FP32 piece
+            # entries before the prefill writes the last piece's final state back to that slot.
             self.chain = chain_buffers(num_seqs, plan.chain.slots, heads_out, dim_v, dim_k, device, backward=False)
             # The table views share one zeroed piece table, whose storage later calls zero again.
             self.piece_table, self.zeroed = self.chain["main_rows"].untyped_storage(), True
@@ -433,8 +420,10 @@ class PagedForward:
                 o=o,
                 cu_seqlens=cu_seqlens,
                 **self.chain,
-                seed=self.seed,
-                final_state=self.seed,
+                seed=pool,
+                final_state=pool,
+                state_indices=state_indices,
+                has_initial_state=has_initial_state,
                 tma_slots=self.slots,
                 piece_slots=plan.chain.slots,
                 span_budget=plan.chain.span_budget,
@@ -544,7 +533,6 @@ class PagedForward:
         if not self.zeroed:
             self.piece_table.fill_(0)
         self.zeroed = False
-        gather_paged_states(pool, state_indices, has_initial_state, self.seed)
         run_chain_forward(
             self.compiled,
             q,
@@ -555,8 +543,8 @@ class PagedForward:
             o,
             cu_seqlens,
             self.chain,
-            self.seed,
-            self.seed,
+            pool,
+            pool,
             self.slots,
             piece_slots=self.plan.chain.slots,
             span_budget=self.plan.chain.span_budget,
@@ -564,10 +552,10 @@ class PagedForward:
             num_seqs=self.num_seqs,
             scale=scale,
             checkpoints=checkpoints,
-            checkpoint_routes=None if checkpoints is None else state_indices,
+            state_indices=state_indices,
+            has_initial_state=has_initial_state,
             bounded_gate=bounded_gate,
         )
-        scatter_paged_states(self.seed, o, cu_seqlens, state_indices, pool, has_initial_state)
 
 
 class BackwardPlan(_BackwardPlan):

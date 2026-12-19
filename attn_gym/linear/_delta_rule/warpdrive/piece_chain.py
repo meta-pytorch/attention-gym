@@ -72,7 +72,7 @@ from attn_gym.warpdrive.cache import (
     make_fake_strided_tensor,
 )
 
-from .common import CUTE_DTYPES, STATE_NAMES, WORK_ITEM_FIELDS
+from .common import CUTE_DTYPES, STATE_NAMES, WORK_ITEM_FIELDS, resolve_paged_state
 from .ptx import (
     f16x2_to_f32,
     ld_global_v,
@@ -585,10 +585,28 @@ def element_addr(mT, i0, i1, i2, col):
     return mT.iterator.toint() + offset * Int64(mT.element_type.width // 8)
 
 
+class PagedSeed(NamedTuple):
+    """Pool and per-sequence routes for a paged KDA forward walk."""
+
+    pool: cute.Tensor
+    indices: cute.Tensor
+    has_initial_state: cute.Tensor | None
+
+
+ChainSeed = cute.Tensor | PagedSeed | None
+
+
 @cute.jit
-def seed_row(mSeed, seed_seq, h, row, col0, cols: cutlass.Constexpr[int], bias_rows):
+def seed_row(mSeed: ChainSeed, seed_seq, h, row, col0, cols: cutlass.Constexpr[int], bias_rows):
     """``cols`` seed values of state ``row`` from column ``col0``: ``mSeed``'s, else zero, and
     in a map chain (``bias_rows`` set) the identity on the transition rows below the bias."""
+    if cutlass.const_expr(isinstance(mSeed, PagedSeed)):
+        slot, _, load, _ = resolve_paged_state(seed_seq, mSeed.indices, mSeed.has_initial_state)
+        vals = [Float32(0.0)] * cols
+        if load:
+            # A paged slot may be only element-aligned. Null routes need no backing pool.
+            vals = [Float32(mSeed.pool[slot, h, row, col0 + c]) for c in range(cols)]
+        return vals
     if cutlass.const_expr(mSeed is not None):
         return load_row_f32(mSeed, element_addr(mSeed, seed_seq, h, row, col0), cols)
     if cutlass.const_expr(bias_rows is None):
@@ -660,7 +678,7 @@ def chain_walk_fma(
     mH: cute.Tensor,
     mM: cute.Tensor,
     mX: cute.Tensor | None,
-    mSeed: cute.Tensor | None,
+    mSeed: ChainSeed,
     seed_seq: Int32,
     mFinal: cute.Tensor | None,
     final_seq: Int32,
@@ -914,7 +932,7 @@ def chain_walk_mma(
     mH: cute.Tensor,
     mM: cute.Tensor,
     mX: cute.Tensor | None,
-    mSeed: cute.Tensor | None,
+    mSeed: ChainSeed,
     seed_seq: Int32,
     mFinal: cute.Tensor | None,
     final_seq: Int32,
@@ -1171,7 +1189,7 @@ class ChainParams:
     mH: cute.Tensor
     mM: cute.Tensor
     mX: cute.Tensor | None
-    mSeed: cute.Tensor | None
+    mSeed: ChainSeed
     mMainRows: cute.Tensor
     mSeedIndices: cute.Tensor | None
     mG: cute.Tensor | None
@@ -1306,7 +1324,7 @@ class StateChain(WarpSpecialized):
         mH: cute.Tensor,
         mM: cute.Tensor,
         mX: cute.Tensor | None,
-        mSeed: cute.Tensor | None,
+        mSeed: ChainSeed,
         mMainRows: cute.Tensor,
         mSeedIndices: cute.Tensor | None,
         mG: cute.Tensor | None,
@@ -1332,7 +1350,7 @@ class StateChain(WarpSpecialized):
         mH: cute.Tensor,
         mM: cute.Tensor,
         mX: cute.Tensor | None,
-        mSeed: cute.Tensor | None,
+        mSeed: ChainSeed,
         mMainRows: cute.Tensor,
         mSeedIndices: cute.Tensor | None,
         mG: cute.Tensor | None,
@@ -1368,7 +1386,7 @@ def launch_state_chain(
     mH: cute.Tensor,
     mM: cute.Tensor,
     mX: cute.Tensor | None,
-    mSeed: cute.Tensor | None,
+    mSeed: ChainSeed,
     mMainRows: cute.Tensor,
     mSeedIndices: cute.Tensor | None,
     stream: cuda.CUstream,

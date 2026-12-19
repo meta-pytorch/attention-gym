@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Triton lowering of the shared paged-state routing contract, and the state movement that
-lets an unpaged forward serve a paged call (NOTE [Paged piece chain] in the warpdrive KDA
-driver)."""
+"""Triton paged-state routing and transfers between a state pool and dense sequence states."""
 
 from __future__ import annotations
 

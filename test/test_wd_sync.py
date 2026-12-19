@@ -924,9 +924,14 @@ def test_dropped_tma_audit_fails(restore, audited_tma_channels, monkeypatch, req
             compile_gdn_tinv.__wrapped__(op)
 
 
-@pytest.mark.parametrize("checkpoint_dtype", [None, FP32, BF16])
-def test_chain_checkpoint_ptx_is_fenced(requires_blackwell, tmp_path, checkpoint_dtype):
+@pytest.mark.parametrize(
+    "paged_state,state_dtype,checkpoint_dtype",
+    [(0, FP32, None), (1, BF16, None), (2, FP32, FP32), (2, FP32, BF16)],
+)
+def test_chain_checkpoint_ptx_is_fenced(requires_blackwell, tmp_path, paged_state, state_dtype, checkpoint_dtype):
     from attn_gym.linear._delta_rule.warpdrive.bundles.kda_chain_forward import _compile_chain_forward
 
-    args = (BF16, FP32, FP32, I32, FP32, FP32, FP32, 128, 128, 16, 152, False, OperandDtypes("tf32", "bf16"))
-    _check(tmp_path, _compile_chain_forward, *args, checkpoint_dtype=checkpoint_dtype)
+    args = (BF16, FP32, FP32, I32, FP32, state_dtype, state_dtype, 128, 128, 16, 152, False)
+    _check(
+        tmp_path, _compile_chain_forward, *args, **TF32_BF16, checkpoint_dtype=checkpoint_dtype, paged_state=paged_state
+    )
