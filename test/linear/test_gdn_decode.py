@@ -14,6 +14,7 @@ from attn_gym.linear._delta_rule.decode import DecodeLaunch, _decode_launch_conf
 from attn_gym.linear._delta_rule.recurrent import GateKind
 from attn_gym.linear.gdn.ops import recurrent_decode_op, recurrent_spec_decode_op
 from attn_gym.testing import strided_state_pool
+from attn_gym.testing.kda import assert_relative_rms_within
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="recurrent_gdn_decode requires CUDA")
 
@@ -249,6 +250,9 @@ def test_decode_bv16_value_tiles_4_matches_reference(monkeypatch, value_dim):
     torch.testing.assert_close(pool[0], expected_pool[0], rtol=0, atol=0)
     torch.testing.assert_close(output[0].float(), expected, rtol=3e-2, atol=3e-2)
     torch.testing.assert_close(pool[1:], expected_pool[1:], rtol=3e-2, atol=3e-2)
+    # Allow one BF16 epsilon for rounding the FP32 readout and state update.
+    assert_relative_rms_within(output[0], expected, "output", max_eps=1.0)
+    assert_relative_rms_within(pool[1:], expected_pool[1:], "updated state", max_eps=1.0)
 
 
 def test_decode_readout_uses_unrounded_state():
