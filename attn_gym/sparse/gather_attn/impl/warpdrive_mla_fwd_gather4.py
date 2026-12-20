@@ -155,8 +155,9 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
     """One query per CTA pair for ``65 <= H <= 128``, scheduled by CLC (warp 10).
 
     Warp 8 stages Q once per token. Leader warp 9 copies Q to TMEM, then issues
-    QK one block ahead of PV. Warp 11 arms each KV stage and publishes a mask;
-    warps 12-15 each issue gather4 for 16 of the 64 keys. Only PV releases KV.
+    QK one block ahead of PV. Warp 11 publishes masks independently of KV reuse.
+    Warp 12 arms each KV stage and gathers keys 0-15; warps 13-15 gather keys
+    16-63. Only PV releases KV.
     Warps 0-3 exchange and sum partial scores, then publish P for each block.
     In inference they also correct O before publishing P; warps 4-7 consume
     the final O once per token. When saving P, two blocks share a running
@@ -198,14 +199,16 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
         self.pair_bar = NamedBarriers(2, threads=64)
         self.smem_plan = SmemPlan()
         buf = self.smem_plan.buffer
+        # SmemPlan allocates in declaration order. Keep the 128 KiB gather ring
+        # at the lowest aligned address: placing Q first slows gather4 on SM103.
+        v = buf("V", BFloat16, align=1024)
+        vt = buf("Vt", BFloat16, align=1024, overlaps=v)
         buf("row_max", Float32)
         final = buf("final", Float32)
         scale = buf("scale", Float32)
         mask = buf("bitmask", Uint32)
         self.qstages = 1 if has_rope else 2
         self.qv = Ring(self.qstages, Tma(64 * 256 * 2), Umma, buffer=buf("Qv", BFloat16, align=1024))
-        v = buf("V", BFloat16, align=1024)
-        vt = buf("Vt", BFloat16, align=1024, overlaps=v)
         tiles = {"V": v, "Vt": vt}
         if has_rope:
             tiles["K"] = buf("K", BFloat16, align=1024)
@@ -344,7 +347,7 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
     def kernel(self, p: MlaGather4Params, operand_layouts, bound):
         qvl, vl, vtl, pl, qrl, kl = operand_layouts
         layouts = {
-            "row_max": cute.make_layout((64, 4)),
+            "row_max": cute.make_layout((64, 2)),
             "final": cute.make_layout((64, 3, 1)),
             "scale": cute.make_layout((64, 2)),
             "bitmask": cute.make_layout((2, 4)),
@@ -396,8 +399,8 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
 
     @role(11, regs=112)
     @cute.jit
-    def masks(self, p: MlaGather4Params, *, kv: Producer, bitmask: Producer, work: WorkCursor, me: Local):
-        """Arm one leader barrier per epoch. Its completion depends on all eight elected issuers."""
+    def masks(self, p: MlaGather4Params, *, bitmask: Producer, work: WorkCursor, me: Local):
+        """Publish two validity words per block without waiting for KV reuse."""
         blocks = p.indices.shape[2] // 64
         while work.valid:
             token, _, batch = work.item
@@ -405,8 +408,62 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
             ids = p.indices[Int64(batch), Int64(token), None]
             for step in cutlass.range(blocks, unroll=1):
                 block = blocks - 1 - step
-                # This role only arms the barrier; the raw gather4 instructions
-                # live in four other warps and cannot be counted from this handle.
+                with bitmask.produce() as bm:
+                    bits = bm.view(write=True)
+                    for word in cutlass.range_constexpr(2):
+                        key = ids[block * 64 + word * 32 + me.lane]
+                        ballot = cute.arch.vote_ballot_sync((key >= 0) & (key < limit))
+                        if me.lane == word:
+                            bits[word] = ballot
+            work.advance()
+        return bitmask, work
+
+    def _gather_setup(self, p: MlaGather4Params):
+        kv_bar = self.barrier_ptr("kv")
+        with unchecked(
+            "raw-buffer", reason="Each gather warp waits for KV empty and completes its bytes on the leader's KV full"
+        ):
+            v_base = self.buffer("V").iterator.toint()
+            k_base = self.buffer("K").iterator.toint() if const_expr(self.has_rope) else None
+        desc = _descriptor_addr(p.v_atom)
+        kdesc = _descriptor_addr(p.k_atom) if const_expr(self.has_rope) else None
+        return kv_bar, v_base, k_base, desc, kdesc
+
+    def _issue_gather_boxes(self, idx, warp_idx, stage, base, limit, rank, kv_bar, v_base, k_base, desc, kdesc):
+        with cute.arch.elect_one():
+            for i in range(4):
+                row = warp_idx * 16 + 4 * i
+                rows = []
+                for j in range(4):
+                    raw = idx[4 * i + j]
+                    rows.append(cutlass.select_((raw >= 0) & (raw < limit), base + raw, Int32(-1)))
+                if self.has_rope:
+                    _issue_gather4(kdesc, kv_bar + stage, k_base + stage * 4096 + row * 64, rank * 32, rows)
+                for seg in range(4):
+                    dst = v_base + stage * 32768 + (seg * 64 + row) * 128
+                    _issue_gather4(desc, kv_bar + stage, dst, rank * 256 + seg * 64, rows)
+
+    # At 80 or 88 registers, packed gather4 with RoPE spills on sm_107a.
+    @role(12, regs=96)
+    @cute.jit
+    def gather_arm(self, p: MlaGather4Params, *, kv: Producer, work: WorkCursor, me: Local):
+        """Arm KV on the leader and gather keys 0-15 on both ranks.
+
+        Binding ``kv`` to an actual per-CTA gather issuer guarantees neither rank
+        can have its EMPTY phase flipped before its ``kv.produce()`` wait completes,
+        because leader FULL cannot complete until both ranks issue their boxes.
+        """
+        rank = self.cluster.rank()
+        kv_bar, v_base, k_base, desc, kdesc = self._gather_setup(p)
+        blocks = p.indices.shape[2] // 64
+        while work.valid:
+            token, _, batch = work.item
+            base, limit = self._span(p, token, batch, me.lane)
+            ids = p.indices[Int64(batch), Int64(token), None]
+            for step in cutlass.range(blocks, unroll=1):
+                block = blocks - 1 - step
+                idx = cute.make_rmem_tensor((16,), Int32)
+                cute.autovec_copy(cute.local_tile(ids, (16,), (4 * block,)), idx)
                 with (
                     unchecked(
                         "tma",
@@ -417,30 +474,16 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
                     h.access("V", write=True, by="tma")
                     if const_expr(self.has_rope):
                         h.access("K", write=True, by="tma")
-                with bitmask.produce() as bm:
-                    bits = bm.view(write=True)
-                    for word in cutlass.range_constexpr(2):
-                        key = ids[block * 64 + word * 32 + me.lane]
-                        ballot = cute.arch.vote_ballot_sync((key >= 0) & (key < limit))
-                        if me.lane == word:
-                            bits[word] = ballot
+                    self._issue_gather_boxes(idx, 0, h.index, base, limit, rank, kv_bar, v_base, k_base, desc, kdesc)
             work.advance()
-        return kv, bitmask, work
+        return kv, work
 
-    # At 80 or 88 registers, packed gather4 with RoPE spills on sm_107a.
-    @role(range(12, 16), regs=96)
+    @role(range(13, 16), regs=96)
     @cute.jit
     def gather(self, p: MlaGather4Params, *, work: WorkCursor, me: Local):
-        """All four warps follow kv's empty parity. A stage cannot be released until every box lands."""
+        """Warps 13-15 follow kv's empty parity and gather keys 16-63."""
         rank = self.cluster.rank()
-        kv = self.barrier_ptr("kv")
-        with unchecked(
-            "raw-buffer", reason="Each gather warp waits for KV empty and completes its bytes on the leader's KV full"
-        ):
-            v_base = self.buffer("V").iterator.toint()
-            k_base = self.buffer("K").iterator.toint() if const_expr(self.has_rope) else None
-        desc = _descriptor_addr(p.v_atom)
-        kdesc = _descriptor_addr(p.k_atom) if const_expr(self.has_rope) else None
+        kv_bar, v_base, k_base, desc, kdesc = self._gather_setup(p)
         # Reassign the cursor explicitly so both dynamic loops carry the epoch.
         epoch = Int32(0)
         blocks = p.indices.shape[2] // 64
@@ -451,21 +494,12 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
             for step in cutlass.range(blocks, unroll=1):
                 block = blocks - 1 - step
                 idx = cute.make_rmem_tensor((16,), Int32)
-                cute.autovec_copy(cute.local_tile(ids, (16,), (4 * block + me.warp,)), idx)
+                cute.autovec_copy(cute.local_tile(ids, (16,), (4 * block + me.warp + 1,)), idx)
                 stage = epoch & 3
-                cute.arch.mbarrier_wait(kv + 4 + stage, (epoch >> 2) ^ 1)
-                with cute.arch.elect_one():
-                    for i in cutlass.range_constexpr(4):
-                        row = me.warp * 16 + 4 * i
-                        rows = []
-                        for j in cutlass.range_constexpr(4):
-                            raw = idx[4 * i + j]
-                            rows.append(cutlass.select_((raw >= 0) & (raw < limit), base + raw, Int32(-1)))
-                        if const_expr(self.has_rope):
-                            _issue_gather4(kdesc, kv + stage, k_base + stage * 4096 + row * 64, rank * 32, rows)
-                        for seg in cutlass.range_constexpr(4):
-                            dst = v_base + stage * 32768 + (seg * 64 + row) * 128
-                            _issue_gather4(desc, kv + stage, dst, rank * 256 + seg * 64, rows)
+                cute.arch.mbarrier_wait(kv_bar + 4 + stage, (epoch >> 2) ^ 1)
+                self._issue_gather_boxes(
+                    idx, me.warp + 1, stage, base, limit, rank, kv_bar, v_base, k_base, desc, kdesc
+                )
                 epoch = (epoch + 1) & 7
             work.advance()
         return work
@@ -490,7 +524,9 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
         _umma(p.pv_mma, acc, prob, vt[split][None, None, None, stage], accumulate)
 
     def _values(self, p, po, kv, tmem, prob, vt, accumulate):
-        with po.consume() as ph, kv.consume() as vh:
+        # QK already observed KV-full. Recheck it before the critical PO wait
+        # so PV can issue immediately when the softmax warps publish P.
+        with kv.consume() as vh, po.consume() as ph:
             ph.access(read=True, by="umma")
             vh.access("Vt", read=True, by="umma")
             for split in range(2):
@@ -547,7 +583,7 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
             else:
                 for g in cutlass.range(blocks // 2, unroll=1):
                     s, cursor = self._score(p, s, kv, cursor, tmem, q, qr_frag, v, k)
-                    with po.consume() as ph, kv.consume() as vh:
+                    with kv.consume() as vh, po.consume() as ph:
                         ph.access(read=True, by="umma")
                         vh.access("Vt", read=True, by="umma")
                         hi = prob[None, None, None, ph.index]
@@ -557,7 +593,7 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
                         self._pv(p, tmem, hi, vt, vh.index, 1, g != 0)
                     if g < blocks // 2 - 1:
                         s, cursor = self._score(p, s, kv, cursor, tmem, q, qr_frag, v, k)
-                    with po.consume() as ph, kv.consume() as vh:
+                    with kv.consume() as vh, po.consume() as ph:
                         ph.access(read=True, by="umma")
                         vh.access("Vt", read=True, by="umma")
                         lo = prob[None, None, None, ph.index]

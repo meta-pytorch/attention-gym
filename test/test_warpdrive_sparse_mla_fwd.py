@@ -196,7 +196,7 @@ def test_batched(h, rope, top_k, causal, sink_dtype, tape, checked):
             )
             checks = op.checks()
             assert checks.liveness == "unverified", op.describe()  # CTA pairs are not modeled.
-            # Warp 11 arms KV, but the four gather warps issue raw tile::gather4.
+            # Warp 12 arms KV, and warps 12-15 issue raw tile::gather4.
             expected = {"qv": "verified", "kv": "opted out"}
             if rope:
                 expected["qr"] = "verified"
@@ -1227,8 +1227,8 @@ def test_ptx_sync_bulk_and_zero_spills(tmp_path, arch, args, options):
     ptx = read_ptx(ptx_file)
     assert f".target {arch}" in ptx
     if gather4:
-        # Each of four issuing warps per rank gathers 16 V boxes (+4 for RoPE).
-        assert ptx.count(".tile::gather4.") == (20 if op.has_rope else 16)
+        # Warp 12 (gather_arm) and warps 13-15 (gather) each emit 16 V (+4 RoPE) gather4 sites.
+        assert ptx.count(".tile::gather4.") == 2 * (20 if op.has_rope else 16)
         assert "tcgen05.cp.cta_group::2.128x256b" in ptx
         assert ("cp.async.bulk.tensor.4d.global.shared::cta" in ptx) == op.store_p
     assert check_tcgen05_sync(ptx, teardown_barrier=TMEM_TEARDOWN_BARRIER_ID) == []
