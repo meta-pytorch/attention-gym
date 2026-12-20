@@ -224,28 +224,48 @@ theorem release_without_acquire (law : IsaLaws) : CannotExit extraRelease law �
     ⟨by decide, by decide⟩ (by decide) (.inl rfl) law
 
 /-- Put the first-chunk wait back under the seed guard, keeping the capture waits. -/
-private def skipped (xs : List Item) : Plan :=
+private def skipped (xs : List Item) (j : Fin 2) : Plan :=
   let waits := stream Item.chunks (fun b x => if x.seeded then kdaSites b x else (kdaSites b x).drop 1) 0 xs
-  { Kda.plan xs 0 with waiters := fun g => if 2*g ∈ waits then 128 else 0 }
+  let p := Kda.plan xs j
+  { p with waiters := fun g => if p.epoch g ∈ waits then 128 else 0 }
+
+private def ones (n : Nat) := List.replicate n (Item.mk 1 false)
 
 theorem unseeded_scale_skip (law : IsaLaws) :
-    (CannotExit (skipped [⟨3,false⟩]) law ∧ ¬ PlanWitness (skipped [⟨3,false⟩])) ∧
-    (CannotExit (skipped [⟨1,false⟩, ⟨1,false⟩, ⟨1,false⟩]) law ∧
-      ¬ PlanWitness (skipped [⟨1,false⟩, ⟨1,false⟩, ⟨1,false⟩])) := by
-  constructor <;> apply dangling (a := .pass 0 0) (b := .send ⟨0,0,0,0⟩) <;>
+    (CannotExit (skipped [⟨3,false⟩] 0) law ∧ ¬ PlanWitness (skipped [⟨3,false⟩] 0)) ∧
+    (CannotExit (skipped (ones 3) 0) law ∧ ¬ PlanWitness (skipped (ones 3) 0)) ∧
+    (CannotExit (skipped (ones 4) 1) law ∧ ¬ PlanWitness (skipped (ones 4) 1)) := by
+  refine ⟨?_, ?_, ?_⟩ <;> apply dangling (a := .pass 0 0) (b := .send ⟨0,0,0,0⟩) <;>
     first | exact .inl rfl | unfold Plan.live; decide | decide
 
-/-- If cg1 continues past the skipped first SCALE wait, its NBDY_IN payments
-are no longer gated. Keep the full join and both hops through decay EMPTY. -/
-private def skipThrough (xs : List Item) :=
-  let p := skipped xs
-  { p with prior := fun n => match n with
-    | .send ⟨0,0,_,_⟩ => []
-    | _ => p.prior n }
+/-- Bypass skipped waits on both cg1 successors: NBDY_IN and the next SCALE wait.
+In these two-lap cases a skipped first wait has no earlier wait to inherit. -/
+private def skipThrough (xs : List Item) (j : Fin 2) :=
+  let p := skipped xs j
+  { p with prior := fun n => (p.prior n).filter fun a => match a with
+    | .pass g w => decide (w < p.waiters g)
+    | _ => true }
 
-private theorem skipHole (xs : List Item) (three : (xs.map Item.chunks).sum = 3)
-    (missing : (skipped xs).waiters 0 = 0) : LapHole (skipThrough xs) ∧ ¬ PlanWitness (skipThrough xs) := by
-  let p := skipThrough xs
+theorem skipThrough_inputs (xs : List Item) (j : Fin 2) (a b : Node)
+    (live : (skipThrough xs j).live b) (need : a ∈ (skipThrough xs j).prior b) :
+    (skipThrough xs j).live a := by
+  obtain ⟨prev, kept⟩ := List.mem_filter.mp need
+  have orig : (Kda.plan xs j).live b := by
+    cases b with
+    | pass g w =>
+      simp only [Plan.live, skipThrough, skipped, Kda.plan, Kda.scale] at live ⊢
+      split at live <;> omega
+    | _ => exact live
+  have input := (Kda.certified xs j).2.inputs a b orig (by
+    cases b <;> first | exact prev | exact List.mem_cons_of_mem _ prev)
+  cases a with
+  | pass => exact ⟨input.1, of_decide_eq_true kept⟩
+  | _ => exact input
+
+private theorem skipHole (xs : List Item) (j : Fin 2) (two : (Kda.plan xs j).phases = 2)
+    (missing : (skipped xs j).waiters 0 = 0) : LapHole (skipThrough xs j) ∧ ¬ PlanWitness (skipThrough xs j) := by
+  simp only [Kda.plan, Kda.scale] at two
+  let p := skipThrough xs j
   let nbdy (w : Nat) : Hop := ⟨0,0,w,0⟩
   let decay : Hop := ⟨1,0,0,0⟩
   have join (k : Nat) (bound : k ≤ 128) : ∃ s, Reachable p (isa true) s ∧ s.completed = 0 ∧
@@ -254,13 +274,15 @@ private theorem skipHole (xs : List Item) (three : (xs.map Item.chunks).sum = 3)
     | zero =>
       have r : Reachable p (isa true) {} := .init
       have a := r.step (.issue (g := 0) (i := 0) (by
-        simp [Ready, Plan.live, Plan.needs, p, skipThrough, skipped, Kda.plan, Kda.scale, three]))
+        simp [Ready, Plan.live, Plan.needs, p, skipThrough, skipped, Kda.plan, Kda.scale, two]))
       exact ⟨_, a, rfl, by simp [State.mark]⟩
     | succ k ih =>
       obtain ⟨s, r, zero, mem⟩ := ih (by omega)
       have live : nbdy k ∈ p.hops := by
-        simp [nbdy, p, skipThrough, skipped, Kda.plan, Kda.scale, three, show k < 128 from bound]
-      have a := r.step (.send (h := nbdy k) ⟨live, by simp [mem, nbdy], by simp [Plan.needs, p, skipThrough, nbdy]⟩)
+        simp [nbdy, p, skipThrough, skipped, Kda.plan, Kda.scale, two, show k < 128 from bound]
+      have gate : (skipped xs j).prior (.send (nbdy k)) = [.pass 0 k] := rfl
+      have a := r.step (.send (h := nbdy k) ⟨live, by simp [mem, nbdy], by
+        simp [Plan.needs, p, skipThrough, gate, missing]⟩)
       have b := a.step (.receive (h := nbdy k) ⟨live, by simp [State.mark, mem, nbdy], by
         intro x need _
         have eq : x = .send (nbdy k) := List.mem_singleton.mp need
@@ -270,7 +292,7 @@ private theorem skipHole (xs : List Item) (three : (xs.map Item.chunks).sum = 3)
       simp only [State.mark, List.mem_cons, mem, Nat.lt_succ_iff_lt_or_eq, or_and_right, exists_or,
         exists_eq_left, or_assoc, or_left_comm, or_comm]
   obtain ⟨s, r, zero, mem⟩ := join 128 (Nat.le_refl _)
-  have live : decay ∈ p.hops := by simp [decay, p, skipThrough, skipped, Kda.plan, Kda.scale, three]
+  have live : decay ∈ p.hops := by simp [decay, p, skipThrough, skipped, Kda.plan, Kda.scale, two]
   have a := r.step (.send (h := decay) ⟨live, by simp [mem, nbdy, decay], by
     intro x need _
     obtain ⟨w, hw, rfl⟩ := List.mem_map.mp (show x ∈ (List.range 128).map (fun w => Node.receive (nbdy w)) from need)
@@ -280,19 +302,83 @@ private theorem skipHole (xs : List Item) (three : (xs.map Item.chunks).sum = 3)
     exact List.mem_cons.mpr (.inl (List.mem_singleton.mp need))⟩)
   refine ⟨hole b ?_ zero (by simp [Observed, State.mark, mem]), ?_⟩
   · refine ⟨?_, by simp [State.mark, mem], ?_⟩
-    · simp [Plan.live, p, skipThrough, skipped, Kda.plan, Kda.scale, three]
+    · simp [Plan.live, p, skipThrough, skipped, Kda.plan, Kda.scale, two]
     · intro x need _
       exact List.mem_cons.mpr (.inl (List.mem_singleton.mp need))
   · intro cert
-    have pos : 0 < (skipped xs).waiters 0 := (cert.lap 0 0 (by
-      simp [Plan.live, skipThrough, skipped, Kda.plan, Kda.scale, three])).1
+    have pos : 0 < (skipped xs j).waiters 0 := (cert.lap 0 0 (by
+      simp [Plan.live, skipThrough, skipped, Kda.plan, Kda.scale, two])).1
     omega
 
 theorem unseeded_scale_through :
-    (LapHole (skipThrough [⟨3,false⟩]) ∧ ¬ PlanWitness (skipThrough [⟨3,false⟩])) ∧
-    (LapHole (skipThrough [⟨1,false⟩, ⟨1,false⟩, ⟨1,false⟩]) ∧
-      ¬ PlanWitness (skipThrough [⟨1,false⟩, ⟨1,false⟩, ⟨1,false⟩])) :=
-  ⟨skipHole _ rfl rfl, skipHole _ rfl rfl⟩
+    (LapHole (skipThrough [⟨3,false⟩] 0) ∧ ¬ PlanWitness (skipThrough [⟨3,false⟩] 0)) ∧
+    (LapHole (skipThrough (ones 3) 0) ∧ ¬ PlanWitness (skipThrough (ones 3) 0)) ∧
+    (LapHole (skipThrough (ones 4) 1) ∧ ¬ PlanWitness (skipThrough (ones 4) 1)) :=
+  ⟨skipHole _ _ rfl rfl, skipHole _ _ rfl rfl, skipHole _ _ rfl rfl⟩
+
+/-- No second issue on word 1 of [1,1,1]: the sole phase retires unobserved
+without being declared terminal. This violates balance, not reuse. -/
+def UnobservedExit (p : Plan) (law : IsaLaws) := ¬ PlanWitness p ∧
+  ∃ s, Reachable p law s ∧ AtRetirement p s ∧ s.completed = 1 ∧ ¬ Observed s 0
+
+private theorem singleSkip (law : IsaLaws) (prior : Node → List Node) (first : ∀ i, prior (.issue 0 i) = []) :
+    UnobservedExit { skipped (ones 3) 1 with prior := prior } law := by
+  let p := { skipped (ones 3) 1 with prior := prior }
+  -- A terminal label permits constructing the run; it changes no step.
+  let q := { p with terminal := fun _ => True }
+  have only (n : Node) (live : q.live n) : ∃ i, n = .issue 0 i := by
+    cases n <;> simp [Plan.live, q, p, skipped, ones, Kda.plan, Kda.scale, stream, kdaSites] at live ⊢
+    omega
+  have scope : ScopeCompatible q := by
+    refine ⟨?_, fun _ _ => .inl rfl⟩
+    intro a b live prev
+    obtain ⟨i, rfl⟩ := only b live
+    simp [q, p, first] at prev
+  have cert : PlanWitness q := by
+    refine {
+      positive := Nat.zero_lt_succ _
+      inputs := ?_
+      dag := ⟨fun _ => 0, ?_⟩
+      parity := fun _ _ live => (Nat.not_lt_zero _ live.2).elim
+      balance := fun _ _ => .inr trivial
+      suffix := fun _ hg _ => congrArg Nat.succ (Nat.eq_zero_of_le_zero (Nat.le_of_lt_succ hg))
+      lap := fun _ _ live => (Nat.not_lt_zero _ (Nat.lt_of_succ_lt_succ live.1)).elim
+      lower := fun _ _ live => (Nat.not_lt_zero _ live.2).elim
+      first := fun _ hw => (Nat.not_lt_zero _ hw).elim }
+    · intro a b live prev
+      obtain ⟨i, rfl⟩ := only b live
+      simp [Plan.needs, q, p, first] at prev
+    · intro a b live edge
+      obtain ⟨i, rfl⟩ := only b live
+      cases edge with | direct prev => simp [Plan.needs, q, p, first] at prev
+  obtain ⟨s, run, ret⟩ := retirement_reachable (isa := law) scope ⟨fun h => (Nat.not_lt_zero _ h).elim⟩ cert
+  refine ⟨fun bad => ?_, s, ?_, ⟨ret.exit, ret.noPendingCommit⟩, (phaseContract _ _ scope cert s run).exit ret, ?_⟩
+  · exact (bad.balance 0 (Nat.zero_lt_succ 0)).elim (Nat.lt_irrefl 0) id
+  · change Reachable p law s
+    clear ret
+    induction run with
+    | init => exact .init
+    | step _ st ih =>
+      cases st with
+      | issue r => exact ih.step (.issue r)
+      | deliver pending => exact ih.step (.deliver pending)
+      | retry => exact ih
+      | pass r _ | fresh r _ | send r | receive r => obtain ⟨_, eq⟩ := only _ r.1; contradiction
+  · rintro ⟨w, mem⟩
+    obtain ⟨_, eq⟩ := only _ ((run.inv scope cert).active _ mem)
+    contradiction
+
+theorem unseeded_scale_stage_one (law : IsaLaws) :
+    UnobservedExit (skipped (ones 3) 1) law ∧ UnobservedExit (skipThrough (ones 3) 1) law :=
+  ⟨singleSkip law (skipped (ones 3) 1).prior (fun _ => rfl),
+   singleSkip law (skipThrough (ones 3) 1).prior (fun _ => rfl)⟩
+
+#print axioms skipThrough_inputs
+#print axioms skipHole
+#print axioms unseeded_scale_skip
+#print axioms unseeded_scale_through
+#print axioms singleSkip
+#print axioms unseeded_scale_stage_one
 
 /-- A premature success, not just an operand mismatch. -/
 def FalsePass (p : Plan) (count : Nat) := ∃ s, Reachable p (isa true) s ∧ s.completed = count ∧
