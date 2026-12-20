@@ -118,12 +118,15 @@ soundness, host/DSL fidelity and PTX lowering. Re-run with Lean 4.19:
 ## Device fidelity
 
 t2c7's GB200 per-thread traces of `9eb406f3` matched `Gdn.plan` and `Kda.plan` in
-52/52 runs at both `3721b021` and `520a074d`. `240512c5` mismatched in 44/52 runs
-because of the GDN `state_dot_done` bug and the unseeded KDA SCALE skip. On the
-repair, the per-thread orders required by `Matched` held, with zero late receives
-among roughly 21,000 cross-thread checks. This is necessary evidence only: the trace
-does not observe completion of the asynchronous MMA decay release or the epilogue
-EMPTY payment.
+56/56 runs (14 item tables, seeded and unseeded, plus multi-CTA) at `3721b021`,
+`520a074d` and `9854bddc`. `240512c5` mismatched in 36/56 runs because of the GDN
+`state_dot_done` bug and the unseeded KDA SCALE skip. On `240512c5`, `skipThrough xs 0`
+and `skipThrough xs 1` together match every node, parity and total on five unseeded
+tables, including `[1,1,1]` and `[1,1,1,1]`. `gdn_flip_through` matches except for
+the fresh wait, because main's seed write never waited. On the repair, the per-thread
+orders required by `Matched` held, with zero late receives among 22,224 cross-thread
+checks. This is necessary evidence only: the trace does not observe completion of the
+asynchronous MMA decay release or the epilogue EMPTY payment.
 
 Report: `~/meta/attention-gym-rawphase/agent_space/fidelity/REPORT.md`. In that
 directory, run `./run_all.zsh` or compare saved traces with
