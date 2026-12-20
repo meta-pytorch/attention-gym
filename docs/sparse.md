@@ -484,6 +484,32 @@ launch errors propagate without retrying another backend. The CuTe backend defau
 LSE can be requested with `return_aux=AuxRequest(lse=True)` and is nondifferentiable on fused
 backends. Selection itself remains nondifferentiable.
 
+**CuTe inference rescaling.** `kernel_options={"rescale_threshold": 6.0}` is the default,
+matching FlashMLA. The threshold `T` is a finite, nonnegative float64-range number
+(`0.0 <= T <= sys.float_info.max`) in log₂ units. On eligible gather4 inference calls
+(CuTeDSL 4.8+, `65 <= H <= 128`, uniformly pitched KV and aligned index rows), two numerical
+changes apply relative to the sequential two-CTA inference schedule:
+
+1. **Dual-partial QK reduction:** the single-gather schedule sums two 256-wide partial dot
+   products per key rather than a sequential 512-wide reduction, changing floating-point
+   association (including on adversarial cancellation patterns).
+2. **Delayed accumulator rescaling:** a warp rescales the running sum and output only when
+   any head's maximum rises more than `T` log₂ units above its current softmax center, which
+   changes rounding and can overflow large values before normalization.
+
+**Use `0.0` to restore exact per-block rescaling and the sequential two-CTA reduction** on
+those shapes. Training (gradients required), saved-P requests (`bwd_recompute_p=False` or
+native `return_p=True`), `batch_invariant=True`, other CuTe layouts, Triton and
+`impl="reference"` validate the option but do not delay rescaling.
+
+In a GB300 prototype sweep, `6.0` matched FA4's `8.0` throughput while leaving four times as
+much BF16 headroom. Before normalization a weight can reach `2**T` instead of 1. In a
+power-of-two sweep with `m` equal same-sign payloads at an integer rise `T`, the observed
+finite BF16 limit was `BF16max / (m * 2**T)` (first overflowing powers of two at `T=6`:
+`2**122` for one payload and `2**112` for 1024). This describes that measured sweep, not a
+general guarantee for arbitrary scores or sums; even exact rescaling cannot prevent overflow
+in the dot product or a large sum of values.
+
 Both fused backends support `torch.use_deterministic_algorithms(True)`: the native warpdrive
 CuTe sparse MLA backward switches to a bitwise-deterministic per-worker private-slice
 reduction, and Triton switches to pinned configurations and output-owned sparse reduction.

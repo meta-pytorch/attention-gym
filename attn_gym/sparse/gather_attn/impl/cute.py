@@ -152,6 +152,7 @@ def _launch_forward(
     needs_backward: bool,
     bwd_recompute_p: bool,
     *,
+    rescale_threshold: float = 6.0,
     query_rope: torch.Tensor | None = None,
     sparse_rope: torch.Tensor | None = None,
     local_rope: torch.Tensor | None = None,
@@ -214,7 +215,9 @@ def _launch_forward(
         attention_sink=sink_in,
         cu_seqlens_q=cu_q,
         cu_seqlens_k=cu_kv,
+        # Honor exact rescaling for saved-P requests without allocating an unused inference tape.
         bwd_recompute_p=True if not needs_backward else bwd_recompute_p,
+        rescale_threshold=rescale_threshold if not needs_backward and bwd_recompute_p else 0.0,
         save_o_lo=needs_backward,
         bwd_max=bwd_max,
         bwd_inv_sum=bwd_inv_sum,

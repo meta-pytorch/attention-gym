@@ -53,6 +53,7 @@ class _GatherAttnFunction(torch.autograd.Function):
             local_v,
             autotune=autotune,
             batch_invariant=batch_invariant,
+            rescale_threshold=0.0,
         )
         ctx.save_for_backward(
             query,
@@ -140,6 +141,7 @@ def gather_attn(
     scale: float,
     backend: str,
     bwd_recompute_p: bool = True,
+    rescale_threshold: float = 6.0,
     autotune: bool,
     batch_invariant: bool,
     query_rope: Tensor | None = None,
@@ -152,7 +154,7 @@ def gather_attn(
 
     ``local_v``/``sparse_v`` are separate values; with them, or with 1 < kv_heads < heads,
     the inputs run on the Triton grouped schedule. ``autotune`` lets Triton kernels benchmark
-    candidate configurations; the CuTe backend has one schedule and ignores it.
+    candidate configurations; the CuTe backend selects a schedule without tuning.
     """
     batch, heads = query.shape[:2]
     grid_yz_limit = 65535
@@ -210,6 +212,7 @@ def gather_attn(
             *extras,
             autotune=autotune,
             batch_invariant=batch_invariant,
+            rescale_threshold=rescale_threshold,
         )
         return output, lse
 

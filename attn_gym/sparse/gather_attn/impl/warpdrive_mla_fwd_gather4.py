@@ -6,8 +6,8 @@ QK and MN-major for PV: the 128x128x256 TS MMA produces two partial scores
 per key, then two 128x256x64 SS MMAs consume the gathered tile again.
 
 Summing the partials changes the association of the dot product. The public
-launcher uses this schedule only when backward can read the saved probabilities
-rather than recomputing scores with a sequential 512-wide reduction.
+launcher uses this schedule for delayed-rescale inference and for training
+when backward reads saved probabilities instead of recomputing scores.
 """
 
 import math
@@ -95,6 +95,7 @@ class MlaGather4Params(Mla1CtaParams):
     qr_layout: cute.Layout | None
     p_atom: cute.CopyAtom | None
     p_view: cute.Tensor | None
+    rescale_threshold: Float32
 
 
 @cutlass.dsl_user_op
@@ -157,8 +158,10 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
     QK one block ahead of PV. Warp 11 arms each KV stage and publishes a mask;
     warps 12-15 each issue gather4 for 16 of the 64 keys. Only PV releases KV.
     Warps 0-3 exchange and sum partial scores, then publish P for each block.
-    When saving P, two blocks share a running maximum and an async TMA store
-    group. Warps 4-7 rescale O once per maximum update and write the epilogue.
+    In inference they also correct O before publishing P; warps 4-7 consume
+    the final O once per token. When saving P, two blocks share a running
+    maximum and an async TMA store group. Warps 4-7 then correct each O half
+    separately between groups. Both schedules share the direct-store epilogue.
     """
 
     _accumulate_row_sum_32 = SparseMlaFwd1CtaKernel._accumulate_row_sum_32
@@ -173,7 +176,11 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
         store_o_lo: bool,
         sink_dtype: type | None,
         store_bwd_stats: bool = False,
+        delayed_rescale: bool = False,
     ):
+        if delayed_rescale and (store_p or store_o_lo or store_bwd_stats):
+            raise ValueError("delayed rescaling is inference-only")
+        self.delayed_rescale = delayed_rescale
         if not 65 <= nheads <= 128:
             raise ValueError(f"expected 65 <= H <= 128, got {nheads}")
         self.nheads = nheads
@@ -211,10 +218,19 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
         prob = buf("P", BFloat16, align=1024)
         buf("exchange", Float32, align=16)
         self.utccp_bar = Barriers(1, counts=[1])
-        self.bitmask = Ring(4, Threads, Threads, buffer=mask)
-        self.s = Ring(1, Umma, Threads, release_fence="tmem_load")
-        self.p_ready = Ring(self.pstages, Threads, Umma, buffer=prob)
-        self.o = Slots(2, Umma, Threads, release_fence=("tmem_load", "tmem_store"))
+        wait = "suspend" if store_p else "spin"
+        self.bitmask = Ring(4, Threads, Threads, buffer=mask, wait=wait)
+        self.s = Ring(1, Umma, Threads, release_fence="tmem_load", wait=wait)
+        if store_p:
+            self.po = Ring(2, Threads, Umma, buffer=prob)
+            self.o = Slots(2, Umma, Threads, release_fence=("tmem_load", "tmem_store"))
+        else:
+            # EMPTY completes both PV halves. FULL publishes new SMEM P and
+            # the in-place TMEM correction before either half of the next PV.
+            self.po = Ring(
+                1, Threads, Umma, buffer=prob, commit_fence=("tmem_load", "tmem_store", "smem_async"), wait=wait
+            )
+            self.o = Ring(1, Umma, Threads, release_fence="tmem_load")
         self.stats = Ring(2, Threads, Threads, buffer=scale)
         self.final_stats = Ring(1, Threads, Threads, buffer=final)
         self.tmem_plan = TmemPlan().region("O", 128, 2).region("S", 64, 1).region("Qv", 128, 1)
@@ -240,6 +256,7 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
         bwd_max: cute.Tensor | None,
         bwd_inv_sum: cute.Tensor | None,
         scale: Float32,
+        rescale_threshold: Float32,
         stream: cuda.CUstream,
     ):
         major = cute.nvgpu.OperandMajorMode
@@ -317,6 +334,7 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
             qr_ts,
             p_atom,
             p_view,
+            rescale_threshold,
         )
         bound = self.work.bind((qv.shape[1], 1, qv.shape[0]))
         self.kernel.set_name_prefix("sparse_mla_fwd_gather4")
@@ -471,14 +489,13 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
         acc = cute.make_tensor(tmem.view("O", split, write=True, by="umma"), p.o_layout)
         _umma(p.pv_mma, acc, prob, vt[split][None, None, None, stage], accumulate)
 
-    def _values(self, p, o, p_ready, kv, tmem, prob, vt, accumulate):
-        with p_ready.consume() as ph, kv.consume() as vh:
+    def _values(self, p, po, kv, tmem, prob, vt, accumulate):
+        with po.consume() as ph, kv.consume() as vh:
             ph.access(read=True, by="umma")
             vh.access("Vt", read=True, by="umma")
             for split in range(2):
-                with o.produce(split):
-                    self._pv(p, tmem, prob[None, None, None, ph.index], vt, vh.index, split, accumulate)
-        return o, p_ready, kv
+                self._pv(p, tmem, prob[None, None, None, ph.index], vt, vh.index, split, accumulate)
+        return po, kv
 
     @role(9, regs=112, cta="leader")
     @cute.jit
@@ -490,7 +507,7 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
         qv: Consumer,
         qr: Consumer,
         utccp_bar: Barriers,
-        p_ready: Consumer,
+        po: Consumer,
         s: Producer,
         o: Producer,
         tmem: Tmem,
@@ -522,14 +539,15 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
             phase ^= 1
             s, cursor = self._score(p, s, kv, cursor, tmem, q, qr_frag, v, k)
             if const_expr(not self.store_p):
-                for step in cutlass.range(blocks - 1, unroll=1):
-                    s, cursor = self._score(p, s, kv, cursor, tmem, q, qr_frag, v, k)
-                    o, p_ready, kv = self._values(p, o, p_ready, kv, tmem, prob, vt, step != 0)
-                o, p_ready, kv = self._values(p, o, p_ready, kv, tmem, prob, vt, True)
+                with o.produce():
+                    for step in cutlass.range(blocks - 1, unroll=1):
+                        s, cursor = self._score(p, s, kv, cursor, tmem, q, qr_frag, v, k)
+                        po, kv = self._values(p, po, kv, tmem, prob, vt, step != 0)
+                    po, kv = self._values(p, po, kv, tmem, prob, vt, True)
             else:
                 for g in cutlass.range(blocks // 2, unroll=1):
                     s, cursor = self._score(p, s, kv, cursor, tmem, q, qr_frag, v, k)
-                    with p_ready.consume() as ph, kv.consume() as vh:
+                    with po.consume() as ph, kv.consume() as vh:
                         ph.access(read=True, by="umma")
                         vh.access("Vt", read=True, by="umma")
                         hi = prob[None, None, None, ph.index]
@@ -539,7 +557,7 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
                         self._pv(p, tmem, hi, vt, vh.index, 1, g != 0)
                     if g < blocks // 2 - 1:
                         s, cursor = self._score(p, s, kv, cursor, tmem, q, qr_frag, v, k)
-                    with p_ready.consume() as ph, kv.consume() as vh:
+                    with po.consume() as ph, kv.consume() as vh:
                         ph.access(read=True, by="umma")
                         vh.access("Vt", read=True, by="umma")
                         lo = prob[None, None, None, ph.index]
@@ -548,7 +566,13 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
                         self._pv(p, tmem, lo, vt, vh.index, 1, True)
                         h1.commit()
             work.advance()
-        return kv, qv, qr, p_ready, s, o, work
+        return kv, qv, qr, po, s, o, work
+
+    @cute.jit
+    def _mask_scores(self, r, mask):
+        if mask != Uint32(0xFFFFFFFF):
+            for j in cutlass.range_constexpr(32):
+                r[j] = r[j] if ((mask >> j) & 1) != 0 else -Float32.inf
 
     @cute.jit
     def _load_and_mask_scores(self, s, bitmask, tmem, ld, tS0, tS1, r_shape, exchange, pair_idx, tid, half):
@@ -556,24 +580,33 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
         r = cute.make_rmem_tensor(r_shape, Float32)
         peer = cute.make_rmem_tensor(r_shape, Float32)
         with bitmask.consume(skip_fence="both", reason=BOTH_FENCES_COVERED) as bm:
-            mask = bm.view(read=True)[half]
+            bits = bm.view(read=True)
+            mask = bits[half]
+            peer_mask = bits[1 - half]
         with s.consume():
             tmem.access("S", 0, read=True, by="threads")
             cute.copy(ld, tS0, r)
             cute.copy(ld, tS1, peer)
+        # Mask invalid keys in both partials before exchange: a single warp-uniform
+        # branch is skipped on all-valid blocks (keeping add -> max straight-line)
+        # while neutralizing 0 * nonfinite(Q) = NaN in the exchanged peer partial.
+        if const_expr(not self.store_p):  # noqa: SIM102
+            if (mask & peer_mask) != Uint32(0xFFFFFFFF):
+                for j in cutlass.range_constexpr(32):
+                    r[j] = r[j] if ((mask >> j) & 1) != 0 else -Float32.inf
+                    peer[j] = peer[j] if ((peer_mask >> j) & 1) != 0 else Float32(0.0)
         peer_vec = cute.make_tensor(peer.iterator, cute.make_layout((4, 8)))
         cute.autovec_copy(peer_vec, exchange[None, tid ^ 64, None])
         self.pair_bar[pair_idx].sync(skip_fence="both", reason=BOTH_FENCES_COVERED)
         cute.autovec_copy(exchange[None, tid, None], peer_vec)
         for j in cutlass.range_constexpr(0, 32, 2):
             r[j], r[j + 1] = cute.arch.add_packed_f32x2((r[j], r[j + 1]), (peer[j], peer[j + 1]))
-        if mask != Uint32(0xFFFFFFFF):
-            for j in cutlass.range_constexpr(32):
-                r[j] = r[j] if ((mask >> j) & 1) != 0 else -Float32.inf
+        if const_expr(self.store_p):
+            self._mask_scores(r, mask)
         return s, bitmask, r
 
     @cute.jit
-    def _exp_and_store_p(self, r, safe_max, scale_log2, p_ready, st, tP):
+    def _exp_p(self, r, safe_max, scale_log2):
         for i in cutlass.range_constexpr(0, 32, 2):
             centered = cute.arch.sub_packed_f32x2((r[i], r[i + 1]), (safe_max, safe_max))
             a, b = cute.arch.mul_packed_f32x2(centered, (scale_log2, scale_log2))
@@ -581,10 +614,31 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
             r[i + 1] = cute.math.exp2(b, fastmath=True)
         rP = cute.make_rmem_tensor_like(r, BFloat16)
         rP.store(r.load().to(BFloat16))
-        with p_ready.produce(skip_fence="both", reason=BOTH_FENCES_COVERED) as ph:
-            ph.access(write=True)
-            cute.copy(st, st.retile(rP), tP[None, None, None, ph.index])
-        return p_ready
+        return rP
+
+    def _store_p(self, ph, st, tP, rP):
+        ph.access(write=True)
+        cute.copy(st, st.retile(rP), tP[None, None, None, ph.index])
+
+    def _output_copies(self, p, tmem, tid):
+        tiles = [cute.make_tensor(tmem.ptr("O", k), p.o_layout)[(None, None), 0, 0] for k in range(2)]
+        atom_ld = cute.make_copy_atom(tcgen05.copy.Ld32x32bOp(tcgen05.copy.Repetition(32)), Float32)
+        atom_st = cute.make_copy_atom(tcgen05.copy.St32x32bOp(tcgen05.copy.Repetition(32)), Float32)
+        ld = tcgen05.make_tmem_copy(atom_ld, tiles[0]).get_slice(tid)
+        st = tcgen05.make_tmem_copy(atom_st, tiles[0]).get_slice(tid)
+        src = [ld.partition_S(tile) for tile in tiles]
+        dst = [st.partition_D(tile) for tile in tiles]
+        shape = ld.partition_D(cute.make_identity_tensor(tiles[0].shape))[None, None, 0].shape
+        return ld, st, src, dst, shape
+
+    def _rescale_half(self, tmem, split, factor, ld, st, src, dst, shape):
+        tmem.access("O", split, read=True, write=True)
+        for chunk in range(4):
+            r = cute.make_rmem_tensor(shape, Float32)
+            cute.copy(ld, src[split][None, None, chunk], r)
+            for i in range(0, 32, 2):
+                r[i], r[i + 1] = cute.arch.mul_packed_f32x2((r[i], r[i + 1]), (factor, factor))
+            cute.copy(st, r, dst[split][None, None, chunk])
 
     @role(range(4), regs=176)
     @cute.jit
@@ -594,14 +648,14 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
         *,
         s: Consumer,
         bitmask: Consumer,
-        p_ready: Producer,
+        po: Producer,
         stats: Producer,
         final_stats: Producer,
         work: WorkCursor,
         tmem: Tmem,
         me: Local,
     ):
-        """Softmax role: sum dual-GEMM halves, update exact running max/sum, emit BF16 ``P``."""
+        """Sum dual-GEMM halves, update the softmax center and sum, then publish BF16 P."""
         tid = me.tmem_row
         row, half = tid % 64, tid // 64
         head = self.cluster.rank() * 64 + row
@@ -628,7 +682,11 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
         blocks = p.indices.shape[2] // 64
         groups = blocks // 2
         scale_log2 = p.scale * math.log2(math.e)
-        tmem.skip_teardown_drain("store", reason="softmax only loads score accumulators")
+        if const_expr(self.store_p):
+            tmem.skip_teardown_drain("store", reason="saved-P softmax only loads score accumulators")
+            o_copies = None
+        else:
+            o_copies = self._output_copies(p, tmem, tid)
 
         while work.valid:
             token, _, batch = work.item
@@ -637,30 +695,37 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
             running_sum = Float32(0.0)
 
             if const_expr(not self.store_p):
-                for step in cutlass.range(blocks // 2, unroll=1):
-                    for parity in cutlass.range_constexpr(2):
-                        stat = stats.acquire(skip_fence="both", reason=BOTH_FENCES_COVERED)
-                        s, bitmask, r = self._load_and_mask_scores(
-                            s, bitmask, tmem, ld, tS0, tS1, r_shape, exchange, pair_idx, tid, half
-                        )
-                        local_max = (
-                            cute.make_tensor(r.iterator, cute.make_layout(32))
-                            .load()
-                            .reduce(cute.ReductionOp.MAX, running_max, 0)
-                        )
-                        xcol = 2 * parity
-                        row_max_buf[row, xcol + half] = local_max
-                        self.pair_bar[pair_idx].sync(skip_fence="both", reason=BOTH_FENCES_COVERED)
-                        new_max = cute.arch.fmax(row_max_buf[row, xcol], row_max_buf[row, xcol + 1])
-                        safe_max = new_max if new_max != -Float32.inf else Float32(0.0)
-                        delta = (running_max - safe_max) * scale_log2
-                        acc_scale = cute.math.exp2(delta)
-                        running_max = new_max
-                        if half == 0:
-                            stat.view(write=True)[row] = acc_scale
-                        stat.commit()
-                        p_ready = self._exp_and_store_p(r, safe_max, scale_log2, p_ready, st, tP)
-                        running_sum = self._accumulate_row_sum_32(r, running_sum * acc_scale)
+                for step in cutlass.range(blocks, unroll=1):
+                    s, bitmask, r = self._load_and_mask_scores(
+                        s, bitmask, tmem, ld, tS0, tS1, r_shape, exchange, pair_idx, tid, half
+                    )
+                    local_max = (
+                        cute.make_tensor(r.iterator, cute.make_layout(32))
+                        .load()
+                        .reduce(cute.ReductionOp.MAX, running_max, 0)
+                    )
+                    row_max_buf[row, half] = local_max
+                    self.pair_bar[pair_idx].sync(skip_fence="both", reason=BOTH_FENCES_COVERED)
+                    new_max = cute.arch.fmax(local_max, row_max_buf[row, 1 - half])
+                    # Both partner warps see the same per-head maxima. If any lane
+                    # exceeds the threshold, recenter the entire warp together.
+                    if const_expr(self.delayed_rescale):
+                        update = (new_max - running_max) * scale_log2 > p.rescale_threshold
+                        rescale = cute.arch.vote_ballot_sync(update) != 0
+                        new_max = new_max if rescale else running_max
+                    else:
+                        rescale = cute.arch.vote_ballot_sync(new_max > running_max) != 0
+                    safe_max = new_max if new_max != -Float32.inf else Float32(0.0)
+                    acc_scale = cute.math.exp2((running_max - safe_max) * scale_log2)
+                    running_max = new_max
+                    rP = self._exp_p(r, safe_max, scale_log2)
+                    running_sum = self._accumulate_row_sum_32(r, running_sum * acc_scale)
+                    with po.produce() as ph:
+                        self._store_p(ph, st, tP, rP)
+                        # The first PV overwrites O; the previous token may still be draining it.
+                        if (step != 0) & rescale:
+                            for split in cutlass.range_constexpr(2):
+                                self._rescale_half(tmem, split, acc_scale, *o_copies)
             else:
                 for step in cutlass.range(groups, unroll=1):
                     group = groups - 1 - step
@@ -698,11 +763,15 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
                     stat.commit()
                     if (half == 0) & (head < self.nheads):
                         p.row_max[b64, t64, Int64(group), Int64(head)] = safe_max
-                    p_ready = self._exp_and_store_p(r_hi, safe_max, scale_log2, p_ready, st, tP)
+                    rP = self._exp_p(r_hi, safe_max, scale_log2)
+                    with po.produce(skip_fence="both", reason=BOTH_FENCES_COVERED) as ph:
+                        self._store_p(ph, st, tP, rP)
                     running_sum = self._accumulate_row_sum_32(r_hi, running_sum * acc_scale)
-                    p_ready = self._exp_and_store_p(r_lo, safe_max, scale_log2, p_ready, st, tP)
+                    rP = self._exp_p(r_lo, safe_max, scale_log2)
+                    with po.produce(skip_fence="both", reason=BOTH_FENCES_COVERED) as ph:
+                        self._store_p(ph, st, tP, rP)
                     running_sum = self._accumulate_row_sum_32(r_lo, running_sum)
-                    # p_ready supplied the per-writer async proxy fence. PV and TMA
+                    # po supplied the per-writer async proxy fence. PV and TMA
                     # can read the same two slots. Refill waits for both readers.
                     self.save_bar.sync(skip_fence="both", reason=BOTH_FENCES_COVERED)
                     if me.warp == 0:
@@ -719,7 +788,7 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
                 if half == 0:
                     data[row, 0] = running_max
             work.advance()
-        return s, bitmask, p_ready, stats, final_stats, work
+        return s, bitmask, po, stats, final_stats, work
 
     # -------------------------------------------------------------------------
     # Correction / epilogue role (warps 4-7): rescale O, merge sink, store O/LSE
@@ -742,35 +811,23 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
         tid = me.tmem_row
         row, half = tid % 64, tid // 64
         head = self.cluster.rank() * 64 + row
-        tiles = [cute.make_tensor(tmem.ptr("O", k), p.o_layout)[(None, None), 0, 0] for k in range(2)]
-        atom_ld = cute.make_copy_atom(tcgen05.copy.Ld32x32bOp(tcgen05.copy.Repetition(32)), Float32)
-        atom_st = cute.make_copy_atom(tcgen05.copy.St32x32bOp(tcgen05.copy.Repetition(32)), Float32)
-        ld = tcgen05.make_tmem_copy(atom_ld, tiles[0]).get_slice(tid)
-        st = tcgen05.make_tmem_copy(atom_st, tiles[0]).get_slice(tid)
-        src = [ld.partition_S(tile) for tile in tiles]
-        dst = [st.partition_D(tile) for tile in tiles]
-        r_shape = ld.partition_D(cute.make_identity_tensor(tiles[0].shape))[None, None, 0].shape
-        epochs = p.indices.shape[2] // 128 if const_expr(self.store_p) else p.indices.shape[2] // 64
+        copies = self._output_copies(p, tmem, tid)
+        ld, _, src, _, r_shape = copies
 
         while work.valid:
             token, _, batch = work.item
             b64, t64, h64 = Int64(batch), Int64(token), Int64(head)
-            with stats.consume():  # Nothing precedes the first PV.
-                pass
-            for _ in cutlass.range(epochs - 1, unroll=1):
-                with stats.consume() as sh:
-                    factor = sh.view(read=True)[row]
-                rescale = cute.arch.vote_ballot_sync(factor < 1.0) != 0
-                for split in cutlass.range_constexpr(2):
-                    with o.consume(split):
-                        if rescale:
-                            tmem.access("O", split, read=True, write=True)
-                            for chunk in cutlass.range_constexpr(4):
-                                r = cute.make_rmem_tensor(r_shape, Float32)
-                                cute.copy(ld, src[split][None, None, chunk], r)
-                                for i in cutlass.range_constexpr(0, 32, 2):
-                                    r[i], r[i + 1] = cute.arch.mul_packed_f32x2((r[i], r[i + 1]), (factor, factor))
-                                cute.copy(st, r, dst[split][None, None, chunk])
+            if const_expr(self.store_p):
+                with stats.consume():  # Nothing precedes the first PV.
+                    pass
+                for _ in cutlass.range(p.indices.shape[2] // 128 - 1, unroll=1):
+                    with stats.consume() as sh:
+                        factor = sh.view(read=True)[row]
+                    rescale = cute.arch.vote_ballot_sync(factor < 1.0) != 0
+                    for split in cutlass.range_constexpr(2):
+                        with o.consume(split):
+                            if rescale:
+                                self._rescale_half(tmem, split, factor, *copies)
 
             with final_stats.consume() as f:
                 data = f.view(read=True)
@@ -778,6 +835,7 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
                 denom = data[row, 1] + data[row, 2]
             row_max_nat = raw_max * p.scale
             has_keys = denom > 0.0
+            zero_output = not has_keys
             correction = Float32(1.0)
             sink_nat = -Float32.inf
             if const_expr(self.has_sink):
@@ -785,16 +843,26 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
                     sink_nat = Float32(p.sink[h64])
                 if has_keys:
                     if sink_nat == Float32.inf:
+                        zero_output = True
                         correction = Float32(0.0)
                         denom = Float32(1.0)
                         row_max_nat = Float32.inf
                     elif sink_nat > row_max_nat:
-                        correction = cute.math.exp2((row_max_nat - sink_nat) * math.log2(math.e), fastmath=True)
+                        # Delayed centers can shift sink_nat - row_max_nat into FP32 subnormals;
+                        # disable FTZ on the once-per-query correction when rescaling was delayed.
+                        correction = cute.math.exp2(
+                            (row_max_nat - sink_nat) * math.log2(math.e),
+                            fastmath=const_expr(not self.delayed_rescale),
+                        )
                         denom = denom * correction + 1.0
                         row_max_nat = sink_nat
                     elif sink_nat != -Float32.inf:
                         denom += cute.math.exp2((sink_nat - row_max_nat) * math.log2(math.e), fastmath=True)
-            scale = cute.arch.rcp_approx(denom) * correction if has_keys else Float32(0.0)
+            if const_expr(self.delayed_rescale):
+                # Preserve subnormal reciprocals (e.g. denom >= 2**127 under large thresholds).
+                scale = (correction / denom) if not zero_output else Float32(0.0)
+            else:
+                scale = cute.arch.rcp_approx(denom) * correction if has_keys else Float32(0.0)
             if (half == 0) & (head < self.nheads):
                 lse = sink_nat
                 if has_keys:
@@ -808,22 +876,35 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
                     p.bwd_max[b64, t64, h64] = raw_max
                     p.bwd_inv_sum[b64, t64, h64] = scale
             for split in cutlass.range_constexpr(2):
-                with o.consume(split):
-                    tmem.access("O", split, read=True)
-                    for chunk in cutlass.range_constexpr(4):
-                        tile = src[split][None, None, chunk]
-                        r = cute.make_rmem_tensor(r_shape, Float32)
-                        cute.copy(ld, tile, r)
-                        if head < self.nheads:
+                if const_expr(self.store_p):
+                    oh = o.wait(split)
+                elif const_expr(split == 0):
+                    oh = o.wait()
+                tmem.access("O", split, read=True)
+                for chunk in cutlass.range_constexpr(4):
+                    tile = src[split][None, None, chunk]
+                    r = cute.make_rmem_tensor(r_shape, Float32)
+                    cute.copy(ld, tile, r)
+                    if head < self.nheads:
+                        col_chunk = half * 8 + split * 4 + chunk
+                        out = cute.local_tile(p.out[b64, t64, h64, None], (32,), (col_chunk,))
+                        if zero_output:
+                            zeros = cute.make_rmem_tensor((32,), BFloat16)
+                            zeros.fill(BFloat16(0.0))
+                            out.store(zeros.load())
+                            if const_expr(self.store_o_lo):
+                                lo = cute.local_tile(p.o_lo[b64, t64, h64, None], (32,), (col_chunk,))
+                                lo.store(zeros.load())
+                        else:
                             rflat = cute.make_tensor(r.iterator, cute.make_layout(32))
                             scaled = rflat.load() * scale
                             hi = scaled.to(BFloat16)
-                            col_chunk = half * 8 + split * 4 + chunk
-                            out = cute.local_tile(p.out[b64, t64, h64, None], (32,), (col_chunk,))
                             out.store(hi)
                             if const_expr(self.store_o_lo):
                                 lo = cute.local_tile(p.o_lo[b64, t64, h64, None], (32,), (col_chunk,))
                                 lo.store((scaled - hi.to(Float32)).to(BFloat16))
+                if const_expr(self.store_p or split == 1):
+                    oh.release()
             work.advance()
         return stats, final_stats, o, work
 
@@ -864,6 +945,7 @@ def compile_sparse_mla_fwd_gather4(op: SparseMlaFwdGather4Kernel):
         make_fake_strided_tensor(Float32, (b, sq, h)) if op.store_bwd_stats else None,
         make_fake_strided_tensor(Float32, (b, sq, h)) if op.store_bwd_stats else None,
         Float32(1.0),
+        Float32(0.0),
         name="sparse_mla_fwd_gather4",
         opt_level=3,
         gpu_arch=target.gpu_arch,
@@ -915,6 +997,7 @@ def sparse_mla_fwd_gather4(
     save_o_lo: bool | None = None,
     bwd_max: torch.Tensor | None = None,
     bwd_inv_sum: torch.Tensor | None = None,
+    rescale_threshold: float = 6.0,
     checked: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
     """Launch the dual-GEMM gather4 pair directly for ``65 <= H <= 128``.
@@ -959,6 +1042,7 @@ def sparse_mla_fwd_gather4(
         low,
         sink_type,
         store_bwd_stats=bwd_max is not None,
+        delayed_rescale=not low and bwd_max is None and rescale_threshold > 0.0,
         checked=checked,
     )
     with compile_target_scope(target):
@@ -981,5 +1065,8 @@ def sparse_mla_fwd_gather4(
             _as_varlen_batched(bwd_max, varlen),
             _as_varlen_batched(bwd_inv_sum, varlen),
             scale,
+            # A finite Python threshold must stay below +inf in the FP32 ABI:
+            # the first nonempty block uses an infinite rise to seed its center.
+            min(float(rescale_threshold), torch.finfo(torch.float32).max),
         )
     return result

@@ -190,9 +190,9 @@ def test_batched(h, rope, top_k, causal, sink_dtype, tape, checked):
             assert set(checks.fences) <= allowed_fences and all(
                 v in ("covered", "verified", "unverified") for v in checks.fences.values()
             ), checks
-        elif tape and GATHER4_AVAILABLE:
+        elif GATHER4_AVAILABLE:
             op = SparseMlaFwdGather4Kernel.get_or_build(
-                h, rope, causal, False, True, True, dtype, store_bwd_stats=False, checked=True
+                h, rope, causal, False, tape, tape, dtype, store_bwd_stats=False, delayed_rescale=not tape, checked=True
             )
             checks = op.checks()
             assert checks.liveness == "unverified", op.describe()  # CTA pairs are not modeled.
@@ -202,7 +202,10 @@ def test_batched(h, rope, top_k, causal, sink_dtype, tape, checked):
                 expected["qr"] = "verified"
             assert {name: c.tma for name, c in checks.channels.items() if c.tma} == expected, checks
             assert checks.aliases == {("Vt", "V"): "unverified"}
-            assert checks.fences == {("s", "release_fence"): "covered", ("o", "release_fence"): "covered"}
+            fences = {("s", "release_fence"): "covered", ("o", "release_fence"): "covered"}
+            if not tape:
+                fences["po", "commit_fence"] = "covered"
+            assert checks.fences == fences
         else:
             from attn_gym.warpdrive.cache.target import detect_compile_target
 
@@ -602,12 +605,13 @@ def test_gaussian_training_tape_matches_fa4():
     [
         (24, False, compile_sparse_mla_fwd_1cta),
         (65, False, compile_sparse_mla_fwd),
+        (65, False, compile_sparse_mla_fwd_gather4),
         (65, True, compile_sparse_mla_fwd_gather4),
     ],
 )
 @pytest.mark.parametrize("packed", [False, True])
 def test_one_compile_across_dynamic_shapes_and_pipeline_phases(h, save, compile_fn, packed):
-    if save and not GATHER4_AVAILABLE:
+    if compile_fn is compile_sparse_mla_fwd_gather4 and not GATHER4_AVAILABLE:
         pytest.skip("gather4 requires CuTeDSL 4.8+")
     compile_fn.cache_clear()
     # 272 query tokens force persistent workers across tiles with odd block counts.
@@ -627,7 +631,13 @@ def test_one_compile_across_dynamic_shapes_and_pipeline_phases(h, save, compile_
             q, kv, idx, expected = [t.flatten(0, 1) for t in (q, kv, idx, expected)]
             cu_q, cu_k = [torch.arange(b + 1, dtype=torch.int32, device="cuda") * s for s in (sq, sk)]
         out, lse, p, row_max, o_lo = sparse_mla_fwd(
-            q, kv, idx, cu_seqlens_q=cu_q, cu_seqlens_k=cu_k, bwd_recompute_p=not save
+            q,
+            kv,
+            idx,
+            cu_seqlens_q=cu_q,
+            cu_seqlens_k=cu_k,
+            bwd_recompute_p=not save,
+            rescale_threshold=0.0 if compile_fn is compile_sparse_mla_fwd else 6.0,
         )
         torch.testing.assert_close(out, expected, atol=0, rtol=0)
         torch.testing.assert_close(lse, torch.zeros_like(lse), atol=0, rtol=0)
@@ -681,6 +691,141 @@ def test_inference_large_value_channel_does_not_overflow():
     torch.testing.assert_close(out_inf[0, 0, 0, 1], expected_ch1, atol=0, rtol=0)
     torch.testing.assert_close(out_inf, out_trn, atol=0, rtol=0)
     torch.testing.assert_close(lse_inf, lse_trn, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not GATHER4_AVAILABLE, reason="gather4 requires CuTeDSL 4.8+")
+@pytest.mark.parametrize("count", [1, 1024])
+def test_runtime_rescale_threshold_and_overflow_boundary(count):
+    """An integer log2 rise of T can give a weight of 2**T, but a larger rise forces correction."""
+    from attn_gym.sparse import gather_attn
+
+    q = torch.zeros((1, 65, 1, 512), device="cuda", dtype=BF16)
+    q[..., 0] = 1
+    kv = torch.zeros((1, 1, 2, 512), device="cuda", dtype=BF16)
+    # Seed the center with one zero key before the payloads. Channels 1 and 2
+    # straddle BF16max / (count * 2**6), with a larger value in channel 3.
+    kv[0, 0, 1, 0] = 6
+    kv[0, 0, 1, 1] = torch.finfo(BF16).max / (64 * count)
+    kv[0, 0, 1, 2] = 2.0**122 / count
+    kv[0, 0, 1, 3] = 2.0**124 / count
+    idx = torch.full((1, 1, 2048), -1, device="cuda", dtype=torch.int32)
+    idx[..., -1], idx[..., :count] = 0, 1
+
+    def run(**options):
+        return gather_attn(q, None, kv, idx, sliding_window_size=0, scale=math.log(2), kernel_options=options)
+
+    compile_sparse_mla_fwd_gather4.cache_clear()
+    exact = run(rescale_threshold=0)
+    assert exact.isfinite().all()
+    expected = torch.full_like(exact[..., 3], 2.0**124 * 64 / (64 * count + 1))
+    torch.testing.assert_close(exact[..., 3], expected, atol=0, rtol=0)
+    assert compile_sparse_mla_fwd_gather4.cache_info().currsize == 0
+    default = run()
+    assert default[..., 1].isfinite().all() and default[..., 2:4].isposinf().all()
+    assert torch.equal(default, run(rescale_threshold=6))
+    # A seven-bit rise distinguishes T=6 from T=8 with exactly the same kernel.
+    kv[0, 0, 1, 0] = 7
+    assert run().isfinite().all()
+    assert run(rescale_threshold=8.0)[..., 3].isposinf().all()
+    assert compile_sparse_mla_fwd_gather4.cache_info().currsize == 1
+    assert run(rescale_threshold=8.0, bwd_recompute_p=False).isfinite().all()
+    q.requires_grad_()
+    for recompute in (False, True):
+        assert run(rescale_threshold=8.0, bwd_recompute_p=recompute).isfinite().all()
+
+
+@pytest.mark.skipif(not GATHER4_AVAILABLE, reason="gather4 requires CuTeDSL 4.8+")
+def test_large_finite_threshold_initializes_first_nonempty_block():
+    # Even a threshold larger than FP32max must seed the center, not compare inf > inf.
+    q = torch.full((1, 1, 65, 512), 10.0, device="cuda", dtype=BF16)
+    kv = torch.ones((1, 1, 1, 512), device="cuda", dtype=BF16)
+    idx = torch.full((1, 1, 128), -1, device="cuda", dtype=torch.int32)
+    idx[..., 0] = 0
+    out, lse, *_ = sparse_mla_fwd(q, kv, idx, rescale_threshold=1e40)
+    torch.testing.assert_close(out, torch.ones_like(out), atol=0, rtol=0)
+    torch.testing.assert_close(lse, torch.full_like(lse, 5120 * 512**-0.5))
+
+
+@pytest.mark.skipif(not GATHER4_AVAILABLE, reason="gather4 requires CuTeDSL 4.8+")
+@pytest.mark.parametrize("bad_q", [float("nan"), float("inf")])
+def test_delayed_all_masked_nonfinite_query_returns_zero(bad_q):
+    """Invalid zero-filled keys must stay masked even when Q has NaN/Inf in both halves."""
+    from attn_gym.sparse import gather_attn
+    from attn_gym.types import AuxRequest
+
+    q = torch.zeros((1, 65, 1, 512), device="cuda", dtype=BF16)
+    q[..., 0] = bad_q
+    q[..., 256] = bad_q
+    kv = torch.ones((1, 1, 1, 512), device="cuda", dtype=BF16)
+    idx = torch.full((1, 1, 128), -1, device="cuda", dtype=torch.int32)
+    out, aux = gather_attn(
+        q, None, kv, idx, sliding_window_size=0, return_aux=AuxRequest(lse=True), kernel_options={"backend": "cute"}
+    )
+    assert torch.equal(out, torch.zeros_like(out))
+    assert torch.isneginf(aux.lse).all()
+
+
+@pytest.mark.skipif(not GATHER4_AVAILABLE, reason="gather4 requires CuTeDSL 4.8+")
+def test_delayed_epilogue_preserves_subnormals_and_inf_sink():
+    """Subnormal sink correction / reciprocal must not flush to zero; +inf sink yields exact zero."""
+    from attn_gym.sparse import gather_attn
+
+    # Case 1: T=6 stale center 0 + sink=128*ln(2) -> correction 2**-128 (subnormal) * 2**126 = 0.25.
+    q = torch.zeros((1, 65, 1, 512), device="cuda", dtype=BF16)
+    q[..., 0] = 1.0
+    kv = torch.zeros((1, 1, 2, 512), device="cuda", dtype=BF16)
+    kv[0, 0, 1, 0] = 6.0
+    kv[0, 0, 1, 1] = 2.0**120
+    idx = torch.full((1, 1, 128), -1, device="cuda", dtype=torch.int32)
+    idx[..., 0], idx[..., -1] = 1, 0
+    sink = torch.full((65,), 128.0 * math.log(2.0), device="cuda", dtype=torch.float32)
+    out = gather_attn(q, None, kv, idx, sink, sliding_window_size=0, scale=math.log(2.0))
+    torch.testing.assert_close(out[..., 1], torch.full_like(out[..., 1], 0.25), atol=0, rtol=0)
+
+    # Case 2: T=1e300 stale center 0 + score 127 -> denom 2**127, reciprocal 2**-127 (subnormal).
+    q2 = torch.zeros((1, 65, 1, 512), device="cuda", dtype=BF16)
+    q2[..., 0] = 127.0
+    kv2 = torch.zeros((1, 1, 2, 512), device="cuda", dtype=BF16)
+    kv2[0, 0, 1, 0] = 1.0
+    out2 = gather_attn(
+        q2, None, kv2, idx, sliding_window_size=0, scale=math.log(2.0), kernel_options={"rescale_threshold": 1e300}
+    )
+    torch.testing.assert_close(out2[..., 0], torch.ones_like(out2[..., 0]), atol=0, rtol=0)
+
+    # Case 3: +inf sink with overflowing delayed PV must return exact zero, not inf * 0 = NaN.
+    kv_ovf = kv.clone()
+    kv_ovf[0, 0, 1, 1] = 2.0**124
+    inf_sink = torch.full((65,), float("inf"), device="cuda", dtype=torch.float32)
+    out3 = gather_attn(q, None, kv_ovf, idx, inf_sink, sliding_window_size=0, scale=math.log(2.0))
+    assert torch.equal(out3, torch.zeros_like(out3))
+
+
+@pytest.mark.skipif(not GATHER4_AVAILABLE, reason="gather4 requires CuTeDSL 4.8+")
+def test_delayed_accumulator_correction_nonzero_both_halves():
+    """Nonzero seed in both V halves + mixed warp rises (>T and <=T) across persistent waves."""
+    sq, sk, h, top_k = 160, 256, 96, 256
+    q = torch.zeros((1, sq, h, 512), device="cuda", dtype=BF16)
+    # Head 0 rises by 8 (> T=6), warp neighbor head 1 rises by 3 (<= T=6), head 65 rises by 7 (> T=6).
+    q[:, :, 0, 0] = 8.0
+    q[:, :, 1, 0] = 3.0
+    q[:, :, 2:65, 0] = 1.0
+    q[:, :, 65, 0] = 7.0
+    q[:, :, 66:, 0] = 2.0
+    kv = torch.zeros((1, sk, 1, 512), device="cuda", dtype=BF16)
+    # Key 0: score 0, nonzero payload in both feature halves (cols 10 and 300).
+    kv[0, 0, 0, 10] = 1.5
+    kv[0, 0, 0, 300] = -2.25
+    # Key 1: score = q[..., 0], distinct nonzero payload in both halves.
+    kv[0, 1, 0, 0] = 1.0
+    kv[0, 1, 0, 10] = -3.0
+    kv[0, 1, 0, 300] = 4.5
+    # Block order is descending: block 3 (idx 192..255) seeds key 0, block 0 (idx 0..63) hits key 1.
+    idx = torch.full((1, sq, top_k), -1, device="cuda", dtype=torch.int32)
+    idx[:, :, 255] = 0
+    idx[:, :, 0] = 1
+    scale = math.log(2.0)
+    out, lse, *_ = sparse_mla_fwd(q, kv, idx, softmax_scale=scale, rescale_threshold=6.0)
+    _assert_doc(q[0], kv[0], idx[0], None, None, None, False, scale, (out[0], lse[0], None, None, None))
 
 
 def test_no_grad_with_learnable_sink_skips_o_lo():
@@ -791,6 +936,12 @@ def test_cuda_graph_capture_and_replay():
         (96, False, 128, False, True, BF16, True, True),
         (128, False, 640, True, True, None, True, True),
         (128, True, 128, False, False, None, True, True),
+        (65, False, 128, False, False, BF16, False, False),
+        (65, True, 640, True, True, torch.float32, False, False),
+        (96, True, 640, True, False, torch.float32, False, False),
+        (96, False, 2048, False, True, BF16, False, False),
+        (128, False, 640, True, True, None, False, False),
+        (128, True, 2048, False, False, None, False, False),
     ],
 )
 def test_single_gather_parity_vs_2cta_and_fp64(h, rope, top_k, causal, varlen, sink_dtype, store_p, save_o_lo):
@@ -798,6 +949,8 @@ def test_single_gather_parity_vs_2cta_and_fp64(h, rope, top_k, causal, varlen, s
     torch.manual_seed(100 + h + int(rope) * 7 + int(varlen) * 13 + int(store_p) * 19)
     scale = (576 if rope else 512) ** -0.5
     sink = torch.linspace(-10, 10, h, device="cuda").to(sink_dtype) if sink_dtype else None
+    if sink is not None and h > 64 and not store_p:
+        sink[0], sink[-1] = -torch.inf, torch.inf
     if varlen:
         qlens, klens = [0, 3, 1, 5, 0], [4, 7, 0, 11, 2]
         q, qr = _operands(1, sum(qlens), h, rope)
@@ -824,13 +977,16 @@ def test_single_gather_parity_vs_2cta_and_fp64(h, rope, top_k, causal, varlen, s
         "attention_sink": sink,
         "cu_seqlens_q": cu_q,
         "cu_seqlens_k": cu_k,
-        "return_p": store_p,
+        "bwd_recompute_p": not store_p,
         "save_o_lo": save_o_lo,
     }
     stats = None
     if h <= 64:
         out1 = sparse_mla_fwd_1cta(q_in, kv_in, idx, **kwargs)
         out2 = _sparse_mla_fwd_2cta(q_in, kv_in, idx, **kwargs)
+    elif not store_p:
+        out1 = sparse_mla_fwd(q_in, kv_in, idx, **kwargs, rescale_threshold=6.0, checked=True)
+        out2 = sparse_mla_fwd(q_in, kv_in, idx, **kwargs, rescale_threshold=0.0)
     else:
         stats = [q_in.new_empty(q_in.shape[:-1], dtype=torch.float32) for _ in range(2)]
         ref_stats = [torch.empty_like(t) for t in stats]
@@ -1040,6 +1196,12 @@ def _ptxas_blackwell() -> Path:
             id="rope_saved_p_varlen_i64",
         ),
         pytest.param((128, False, False, False, True, True, None), {}, id="gather4_dense"),
+        pytest.param((128, False, False, False, False, False, None), {"delayed_rescale": True}, id="gather4_delayed"),
+        pytest.param(
+            (65, True, True, True, False, False, cutlass.Float32),
+            {"delayed_rescale": True},
+            id="gather4_delayed_partial_varlen",
+        ),
         pytest.param((96, True, True, False, True, True, None), {}, id="gather4_partial_dense_rope"),
         pytest.param(
             (65, True, True, True, True, True, cutlass.Float32), {"store_bwd_stats": True}, id="gather4_partial_varlen"
@@ -1068,7 +1230,7 @@ def test_ptx_sync_bulk_and_zero_spills(tmp_path, arch, args, options):
         # Each of four issuing warps per rank gathers 16 V boxes (+4 for RoPE).
         assert ptx.count(".tile::gather4.") == (20 if op.has_rope else 16)
         assert "tcgen05.cp.cta_group::2.128x256b" in ptx
-        assert "cp.async.bulk.tensor.4d.global.shared::cta" in ptx
+        assert ("cp.async.bulk.tensor.4d.global.shared::cta" in ptx) == op.store_p
     assert check_tcgen05_sync(ptx, teardown_barrier=TMEM_TEARDOWN_BARRIER_ID) == []
     assert check_bulk_copies(ptx) == []
     ptxas = _ptxas_blackwell()
