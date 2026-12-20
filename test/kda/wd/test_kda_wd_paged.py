@@ -9,10 +9,11 @@ pytest.importorskip("cutlass.cute", reason="the warpdrive backend requires CuTeD
 
 from attn_gym._backends.arch import cuda_runs_sm100_kernels
 from attn_gym.linear import chunk_kda, paged_chunk_kda
+from attn_gym.linear._delta_rule.warpdrive.drivers.kda import kda_forward
 from attn_gym.linear.kda.impl.warpdrive_ops import chunk_warpdrive_packed_fwd_paged_op
 from attn_gym.linear.kda.validation import DEFAULT_INTRA_CHUNK_DTYPES
-from attn_gym.testing import cumulative_sequence_offsets, strided_state_pool
-from attn_gym.testing.kda import make_kda_test_inputs
+from attn_gym.testing import assert_bitwise, cumulative_sequence_offsets, strided_state_pool
+from attn_gym.testing.kda import make_kda_prefill_inputs, make_kda_test_inputs
 
 # Direct kernel calls use the same precision as public calls with BF16 Q/K/V.
 PRECISION = {"intra_chunk_dtypes": DEFAULT_INTRA_CHUNK_DTYPES}
@@ -23,6 +24,29 @@ pytestmark = pytest.mark.skipif(
 )
 
 _WARPDRIVE = {"backend": "warpdrive"}
+
+
+@pytest.mark.parametrize("value_dim", [64, 128], ids=["prefill", "prep-prefill"])
+def test_d64_fp32_seed_matches_unaligned_pool(value_dim: int) -> None:
+    """The internal driver supports 64-wide keys; the public paged KDA API requires 128."""
+    inputs = make_kda_prefill_inputs((17,), 1, 1, 64, torch.bfloat16, value_dim=value_dim)
+    routes = torch.tensor([1], device="cuda", dtype=torch.int32)
+    _, unaligned = strided_state_pool(2, 1, 64, value_dim)
+    aligned = unaligned.clone()
+
+    def run(pool: torch.Tensor) -> torch.Tensor:
+        output, _ = kda_forward(
+            *inputs,
+            scale=64**-0.5,
+            initial_state=pool,
+            state_indices=routes,
+            batch_invariant=value_dim == 64,
+            **PRECISION,
+        )
+        return output
+
+    assert_bitwise(run(aligned), run(unaligned), "output")
+    assert_bitwise(aligned, unaligned, "state pool")
 
 
 @pytest.mark.parametrize("pool_dtype", [torch.float32, torch.bfloat16])
