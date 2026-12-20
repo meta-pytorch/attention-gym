@@ -84,6 +84,8 @@ secondary evidence, not the failure criterion.
   (also `ungated_scope` and `lap_hole_observable`), `gdn_flip_through` and
   `unseeded_scale_through` reach it. The last two bypass the missing wait while
   retaining cg2 send order or all 128 NBDY_IN contributions and the decay hop.
+  For SCALE, cg1 bypasses the skipped wait before both NBDY_IN and its next live
+  wait (`skipThrough_inputs` proves no local predecessor dangles).
   `weak_remote_scope` puts a remote release on that return path: weakening only its
   scope opens the hole. The original isolated transfer could not affect word safety
   and is not counted as a kill.
@@ -95,6 +97,12 @@ secondary evidence, not the failure criterion.
   `release_without_acquire` and `missing_nbdy_or_joined_payer` likewise leave an
   enforced dependency dead. `fresh_premise_needed` blocks exit on the non-passing
   fresh barrier without falsifying safety.
+- Both SCALE controls skip the first unseeded chunk on its own word. On `[3]` and
+  `[1,1,1]`, word 0 is reused. On `[1,1,1]`, word 1 retires with its sole phase
+  unobserved (`unseeded_scale_stage_one`). This fails the plan's balance check but
+  breaks no PTX phase rule: no next arrive follows. Reading SCALE without waiting
+  risks a payload data race, outside this contract. Word 1 first shows `LapHole`
+  (bypass) or `CannotExit` (retained edge) on `[1,1,1,1]`.
 - `item_label_safe` proves that changing only the terminal label is **not** a safety
   kill. `item_end_not_exit` instead exhibits the completed first item where retiring
   early would violate `TerminalSafe`; `AtExit` correctly excludes that cut.
@@ -107,8 +115,19 @@ physical initialization, aliasing, payload visibility, schedule extraction, temp
 soundness, host/DSL fidelity and PTX lowering. Re-run with Lean 4.19:
 `cd formal/warpdrive && PATH=$HOME/.elan/bin:$PATH lake build`.
 
-CPU fidelity is next: the recipe below requires driving the real role loops on two
-revisions, not just re-evaluating the model's arithmetic. No fidelity run is claimed.
+## Device fidelity
+
+t2c7's GB200 per-thread traces of `9eb406f3` matched `Gdn.plan` and `Kda.plan` in
+52/52 runs at both `3721b021` and `520a074d`. `240512c5` mismatched in 44/52 runs
+because of the GDN `state_dot_done` bug and the unseeded KDA SCALE skip. On the
+repair, the per-thread orders required by `Matched` held, with zero late receives
+among roughly 21,000 cross-thread checks. This is necessary evidence only: the trace
+does not observe completion of the asynchronous MMA decay release or the epilogue
+EMPTY payment.
+
+Report: `~/meta/attention-gym-rawphase/agent_space/fidelity/REPORT.md`. In that
+directory, run `./run_all.zsh` or compare saved traces with
+`.venv/bin/python compare.py <SHA> results-<SHA>` for the revisions above.
 
 ## Review record
 
