@@ -13,6 +13,19 @@ import torch
 from attn_gym.linear.types import StateCheckpoints
 
 
+def validate_sequence_vector(
+    name: str, tensor: torch.Tensor, num_sequences: int, device: torch.device, dtype: torch.dtype = torch.int32
+) -> None:
+    """Check a per-sequence device vector: contiguous ``dtype`` of shape ``[N]`` on ``device``."""
+    if (
+        tensor.shape != (num_sequences,)
+        or tensor.dtype != dtype
+        or not tensor.is_contiguous()
+        or tensor.device != device
+    ):
+        raise ValueError(f"{name} must be a contiguous {dtype} tensor of shape ({num_sequences},) on {device}")
+
+
 def validate_has_initial_state(
     has_initial_state: torch.Tensor | None,
     num_sequences: int,
@@ -21,27 +34,12 @@ def validate_has_initial_state(
     dtype: torch.dtype = torch.bool,
 ) -> None:
     """Validate the public bool mask or its byte-oriented driver ABI."""
-    if has_initial_state is None:
-        return
-    if (
-        has_initial_state.shape != (num_sequences,)
-        or has_initial_state.dtype != dtype
-        or not has_initial_state.is_contiguous()
-        or has_initial_state.device != device
-    ):
-        raise ValueError(
-            f"has_initial_state must be a contiguous {dtype} tensor with one entry per sequence on the inputs' device"
-        )
+    if has_initial_state is not None:
+        validate_sequence_vector("has_initial_state", has_initial_state, num_sequences, device, dtype)
 
 
 def validate_state_indices(indices: torch.Tensor, num_sequences: int, device: torch.device) -> None:
-    if (
-        indices.shape != (num_sequences,)
-        or indices.dtype != torch.int32
-        or not indices.is_contiguous()
-        or indices.device != device
-    ):
-        raise ValueError(f"state_indices must be contiguous int32 of shape ({num_sequences},) on {device}")
+    validate_sequence_vector("state_indices", indices, num_sequences, device)
 
 
 def validate_state_pool(
@@ -65,7 +63,7 @@ def validate_state_pool(
     if cache.dtype not in (torch.float32, torch.bfloat16):
         raise TypeError(f"{name} must use float32 or bfloat16")
     if cache.device != device:
-        raise ValueError(f"{name} must be on q.device")
+        raise ValueError(f"{name} must be on the inputs' device")
     dense_strides = (value_dim * key_dim, key_dim, 1)
     if any(
         stride != expected and not (any_unit_dim_stride and size == 1)
@@ -124,6 +122,24 @@ def tensors_overlap(left: torch.Tensor, right: torch.Tensor) -> bool:
     return offset < left_span or stride - offset < right_span
 
 
+def overlaps_any(tensor: torch.Tensor, others: Iterable[torch.Tensor | None]) -> bool:
+    """Whether ``tensor`` may share a byte with any of ``others`` (``tensors_overlap``). Reads
+    ``tensor``'s allocation once and skips every operand in a disjoint allocation, the common case."""
+    if not tensor.numel():
+        return False
+    storage = tensor.untyped_storage()
+    start = storage.data_ptr()
+    end = start + storage.nbytes()
+    for other in others:
+        if other is None or other.device != tensor.device:
+            continue
+        other_storage = other.untyped_storage()
+        other_start = other_storage.data_ptr()
+        if other_start < end and start < other_start + other_storage.nbytes() and tensors_overlap(tensor, other):
+            return True
+    return False
+
+
 def validate_paged_output_alignment(out: torch.Tensor) -> None:
     """Check that paged output rows ``out`` (``[tokens, H, V]``) have the 16-byte aligned base and
     token stride the kernels store through. Reads the data pointer: call it on a real tensor."""
@@ -139,7 +155,7 @@ def validate_paged_output_storage(out: torch.Tensor, operands: Iterable[torch.Te
     if out.is_inference() and not torch.is_inference_mode_enabled():
         raise RuntimeError("an out allocated under torch.inference_mode() must be written under it")
     validate_paged_output_alignment(out)
-    if any(operand is not None and tensors_overlap(out, operand) for operand in operands):
+    if overlaps_any(out, operands):
         raise ValueError("out must not alias the call's inputs, state pool, checkpoints or replay state")
 
 
@@ -165,32 +181,6 @@ class PagedState:
     has_initial_state: torch.Tensor | None
     checkpoints: StateCheckpoints | None = None
 
-    @classmethod
-    def validate(
-        cls,
-        cache: torch.Tensor,
-        indices: torch.Tensor,
-        has_initial_state: torch.Tensor | None,
-        *,
-        num_sequences: int,
-        heads: int,
-        value_dim: int,
-        key_dim: int,
-        device: torch.device,
-        read_only_inputs: tuple[torch.Tensor, ...] = (),
-        checkpoints: StateCheckpoints | None = None,
-    ) -> PagedState:
-        """Validate the common pool ABI and return its routing metadata. Only opaque
-        implementations pass ``read_only_inputs``, which the pool must not alias: the alias check
-        reads data pointers."""
-        validate_state_pool(cache, heads=heads, value_dim=value_dim, key_dim=key_dim, device=device)
-        validate_state_indices(indices, num_sequences, device)
-        validate_has_initial_state(has_initial_state, num_sequences, device)
-        state = cls(cache, indices, has_initial_state, checkpoints)
-        if read_only_inputs and any(tensors_overlap(cache, tensor) for tensor in read_only_inputs + state.routing):
-            raise ValueError("the paged state pool must not alias read-only inputs")
-        return state
-
     @property
     def routing(self) -> tuple[torch.Tensor, ...]:
         """The routes and the optional resume mask."""
@@ -209,10 +199,12 @@ class PagedState:
 
 __all__ = [
     "PagedState",
+    "overlaps_any",
     "tensors_overlap",
     "validate_has_initial_state",
     "validate_paged_output_alignment",
     "validate_paged_output_storage",
+    "validate_sequence_vector",
     "validate_state_indices",
     "validate_state_pool",
 ]

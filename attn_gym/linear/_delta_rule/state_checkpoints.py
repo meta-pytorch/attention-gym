@@ -9,7 +9,7 @@ from typing import NamedTuple
 
 import torch
 
-from attn_gym.linear._delta_rule.paged_state import validate_state_pool
+from attn_gym.linear._delta_rule.paged_state import validate_sequence_vector, validate_state_pool
 from attn_gym.linear._delta_rule.validation import require_inference_only
 from attn_gym.linear.types import StateCheckpoints
 
@@ -68,16 +68,8 @@ def validate_state_checkpoints_metadata(
         name="state_checkpoints.state_pool",
         any_unit_dim_stride=True,
     )
-    for name, tensor in (("checkpoint_positions", positions), ("checkpoint_slots", slots)):
-        if (
-            tensor.shape != (num_sequences,)
-            or tensor.dtype != torch.int32
-            or not tensor.is_contiguous()
-            or tensor.device != device
-        ):
-            raise ValueError(
-                f"state_checkpoints.{name} must be a contiguous int32 tensor of shape [N] on the input device"
-            )
+    validate_sequence_vector("state_checkpoints.checkpoint_positions", positions, num_sequences, device)
+    validate_sequence_vector("state_checkpoints.checkpoint_slots", slots, num_sequences, device)
     require_inference_only(
         (state_pool,),
         "state_checkpoints is inference-only; call under torch.no_grad() or torch.inference_mode()",

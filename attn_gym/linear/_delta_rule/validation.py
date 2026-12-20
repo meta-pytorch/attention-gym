@@ -13,7 +13,13 @@ import torch
 from attn_gym._backends.arch import cuda_runs_sm100_kernels
 from attn_gym._cu_seqlens import validate_cu_seqlens, validate_packed_offsets
 from attn_gym.linear._delta_rule.constants import DEFAULT_CHUNK_SIZE as _CHUNK_SIZE
-from attn_gym.linear._delta_rule.paged_state import PagedState, validate_has_initial_state
+from attn_gym.linear._delta_rule.paged_state import (
+    PagedState,
+    overlaps_any,
+    validate_has_initial_state,
+    validate_state_indices,
+    validate_state_pool,
+)
 from attn_gym.linear.types import ReplayState, StateCheckpoints
 from attn_gym.types import KernelOptionSpec, validate_kernel_options
 
@@ -203,6 +209,8 @@ def validate_decode_inputs(
         raise ValueError(f"state_cache must have nonempty dimensions, got {tuple(state_cache.shape)}")
     if A_log.shape != (heads,) or A_log.dtype != torch.float32 or not A_log.is_contiguous():
         raise ValueError(f"A_log must be contiguous float32 with shape ({heads},)")
+    # Inline rather than ``validate_state_pool``: through the helpers, a 16-sequence decode call took
+    # about 2 us (3%) more eager host time on GB300.
     if state_cache.dtype not in (torch.float32, torch.bfloat16):
         raise TypeError("state_cache must use float32 or bfloat16")
     if state_cache.stride()[1:] != (value_dim * key_dim, key_dim, 1):
@@ -256,25 +264,21 @@ def validate_paged_state(
     *,
     read_only_inputs: tuple[torch.Tensor, ...] = (),
 ) -> PagedState:
-    """Package the shared mutable ``[slots, H, V, K]`` state contract after validating the pool,
-    routes and mask (callers validate ``checkpoints`` themselves). Opaque implementations pass
-    ``read_only_inputs`` for the pool's alias check (``PagedState.validate``).
+    """Validate the shared mutable ``[slots, H, V, K]`` pool, its routes and mask, and return them
+    with ``checkpoints`` (validated by the caller) as a ``PagedState``. A caller holding real tensors
+    passes ``read_only_inputs``, which the pool must not alias: the alias check reads data pointers.
 
     The pool carries one state per value head, so grouped-head callers size ``H`` from ``v``.
     """
     num_sequences = q.shape[0] if cu_seqlens is None else cu_seqlens.shape[0] - 1
-    return PagedState.validate(
-        state_cache,
-        state_indices,
-        has_initial_state,
-        num_sequences=num_sequences,
-        heads=v.shape[2],
-        value_dim=v.shape[-1],
-        key_dim=q.shape[3],
-        device=q.device,
-        read_only_inputs=read_only_inputs,
-        checkpoints=checkpoints,
-    )
+    device = q.device
+    validate_state_pool(state_cache, heads=v.shape[2], value_dim=v.shape[-1], key_dim=q.shape[3], device=device)
+    validate_state_indices(state_indices, num_sequences, device)
+    validate_has_initial_state(has_initial_state, num_sequences, device)
+    state = PagedState(state_cache, state_indices, has_initial_state, checkpoints)
+    if read_only_inputs and overlaps_any(state_cache, read_only_inputs + state.routing):
+        raise ValueError("the paged state pool must not alias read-only inputs")
+    return state
 
 
 def replay_pack_capacity(tokens: int, sequences: int) -> int:

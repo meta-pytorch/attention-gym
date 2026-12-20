@@ -9,6 +9,7 @@ own fixed kernel ABIs and device-side boundary validation.
 
 from __future__ import annotations
 
+import functools
 import importlib
 
 import torch
@@ -66,6 +67,7 @@ torch.library.define(
 )
 
 
+@functools.cache
 def _forward_backend() -> object:
     """Lazily import the optional forward launcher."""
     try:
@@ -74,6 +76,7 @@ def _forward_backend() -> object:
         raise ImportError("the warpdrive GDN backend requires CUDA and attn-gym[linear]") from error
 
 
+@functools.cache
 def _backward_backend() -> object:
     """Lazily import the optional checkpoint-recompute and backward launcher."""
     try:
