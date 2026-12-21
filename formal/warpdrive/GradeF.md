@@ -58,3 +58,76 @@ remove one instruction from the original bytes before decoding.
 
 Run `timeout 180s lake build` here. The five `#print axioms` checks report only `propext, Classical.choice, Quot.sound`.
 [Independent spec review](SpecReview.md): not reviewed.
+
+## Review record
+
+- **Verdict:** changes required. Two blocking items; nothing else found blocks acceptance for
+  [`reuse-second.ptx` alone; one isolated 64-thread CTA; the payload-independent PTX 9.4
+  fragment `S`; grade F].
+- **Blocking:**
+  1. **NaN bits.** `Memory.cvt` sends every BF16 NaN to `0x7fffffff`, and `Reference` calls the
+     same `cvt`: it is not an independent reference (T5), and V5 proves bits that `S` invented.
+     PTX 9.4 §9.7.10.24, unchanged in 9.5: “For cvt.f32.bf16, NaN input yields unspecified NaN.”
+     `Domain` leaves `tile` free. Reviewer scratch, not in the tree: for sampled element
+     `0x7fc1`, `verified` gives a final state whose only output is `0x7fffffff`. Either exclude
+     NaN samples in `Domain`, or let `S` return any FP32 NaN and `Reference` accept any.
+     Verified.md and the README inherit the claim.
+  2. **Statement revision.** `2b41c8ab` is not an ancestor of this branch. The same tree is
+     `0bcb443b`; the statement files last changed at `0bc521e0` (Decode, Interpreter, Spec),
+     `a19377c5` (Memory), `5988a3a4` (Contract) and `dfd02da4` (Semantics).
+- **Revision:** `03e19832`, reviewed 2026-12-21. Lean 4.19.0, `lake build` green. `verified`,
+  the four controls and `binding_all` use `propext`, `Classical.choice`, `Quot.sound`; `decoded`
+  uses `propext`. No `sorry`, `native_decide` or added axiom. The two `unsafe evalTerm`
+  elaborators in Binding only reify literals that `decide +kernel` rechecks. Fixtures unchanged
+  since `b5ce4358`. No device run.
+- **Reviewer:** an independent agent, not the proof author, following [SpecReview.md](SpecReview.md).
+- **Decoding (reviewer scratch):** deleting or duplicating any one of the 150 lines leaves
+  `decode` unchanged only for the 17 comment and blank lines; of the other 133, 90 change the
+  `Program` and 43 are rejected. Operand edits (load displacement, wait parity register, store
+  pointer, expected bytes, init count, coordinates, barrier offsets, branch targets and
+  predicates) are each rejected or change the `Program`; each accepted one changes a lane script,
+  except the `try_wait` time hint. Also ignored: comments and `.reg` counts beyond “> 0”. The
+  after-release capture has other register numbers and decodes through the same function. The
+  import closure of [Spec](Warpdrive/GradeF/Spec.lean) excludes `Plan`, `Names` and every proof
+  module.
+- **What `S` is.** `S.State` is a launch, an occurrence graph and a trace: no registers, no
+  memory. `S.init` runs `script` on each lane to completion for one winner; `S.step` fires one
+  instruction occurrence or one beat of that graph and never reads the program again. That is
+  exact for the decodable operations, because no register effect depends on the schedule: the
+  loaded half feeds only `cvt` then `st`, tokens are tagged, shuffles occur only in the straight
+  prefix, and the retry predicate is scoped. Scratch: load-to-address, payload into a cursor or
+  loop predicate, and a token used as a pointer each emit `fault`. “Instructions (T1)” above
+  discloses this.
+- **Sources,** quotations checked in the archived PTX 9.4 (SHA-256 `e9e398f3…`):
+  - §9.7.15.15: “the same leader thread is elected for the same membermask every time” (the
+    stable winner; `S` quantifies over all 32);
+  - §9.7.10.6 `shfl.sync`; §9.7.15.16.19 wait window (`Window`); §9.7.15.16.5.1 “at least one
+    test_wait or try_wait … which returns True … before an arrive-on operation in the subsequent
+    primary phase” (`CanSignal`); §9.7.10.28.1 read before completion (`Covered`);
+  - §9.7.15.4 `.mbarrier_init` and §9.7.15.1 `bar.sync` (`Ordered.init`);
+  - [OrderAudit](OrderAudit.md) X1a (`reverse`), X1b (`forward`), X2–X6 (`async`, `Pairs`,
+    per-beat cells).
+- **Premises:**
+  - Interpretation, no owner: X1a–X6; init publication, which OrderAudit lists as not covered;
+    barrier operations atomic on their word.
+  - Host (T3): one 64-thread CTA, the 16,512-byte window, an immutable input, and the tensor-map
+    geometry. `S` hardcodes that geometry: 4096 two-byte beats from `input + 2·(64·y + x + k)`.
+  - Built into the machine: a 32-byte barrier arena at the workspace base, init counts 1 or 32,
+    expected bytes 8192, `x = 0`, `y % 64 = 0`, loop fuel `n`, and a lane's k-th use of a barrier
+    is phase k. Each fails closed as undefined. `S` is therefore a profile semantics, not one
+    “fixed independently of the kernel” as Verified.md T1 asks.
+- **Controls:** the four decode through `S.decode` and fail for `interiorContract` from `init` at
+  `exampleLaunch`. The three edits remove exactly lines 137, 67 and 100. They kill V1 and V2
+  only; nothing in the tree kills V3, V4 or V5.
+- **Not blocking, recommended:**
+  - A V5 control. Scratch: `¬ Correct (kernel .good)` for a contract sampling element 1092.
+    `reuse-wrong-source.ptx` and `reuse-wrong-output.ptx` already decode, with every copy at
+    `y = 0` and every store at `out` respectively.
+  - A V4 control. Without line 139 the module still decodes and the producer never passes its
+    first reuse wait; an infinite polling run there would also show `Fair` is satisfiable. V3 is
+    shadowed by the store bound in `Valid`.
+  - State that `S.State` has no registers or memory, cite §9.7.15.15, and say that `forward` and
+    `async` are sound only on `Legal` traces, so V2 is not quotable without V1.
+  - `Exempt`'s same-lane disjunct is subsumed by `Ordered.generic`.
+  - The line above still reads “not reviewed”.
+- **Excluded:** as under Boundary, plus NaN samples until item 1 is resolved.
