@@ -4,7 +4,6 @@ FlexAttention with Flash Backend
 Shows how to use flex_attention with the Flash backend (CUTE-based flash-attn).
 
 Requirements:
-    - PyTorch >= 2.10
     - flash-attn with CuTeDSL support
     - attn_gym
 

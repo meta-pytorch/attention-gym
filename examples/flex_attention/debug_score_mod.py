@@ -253,7 +253,6 @@ def _(mo):
     - `fa._FLEX_ATTENTION_DISABLE_COMPILE_DEBUG = True`
     - Allows breakpoints and prints in score_mod functions
     - Use `unwrap()` to inspect tensor values during debugging
-    - **Requires PyTorch 2.9 nightly or later**
     """
     )
 

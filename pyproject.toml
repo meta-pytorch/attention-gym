@@ -21,7 +21,7 @@ classifiers = [
 ]
 
 dependencies = [
-    "torch",
+    "torch>=2.11",
 ]
 
 [project.optional-dependencies]
@@ -29,6 +29,8 @@ linear = [
     # 4.6.0/4.6.1 hang on a bulk copy issued in elect_one() (see attn_gym/warpdrive/compat.py).
     # 4.9 is not supported yet: it changes FP32 vector rounding and imports cutlass.experimental.
     "nvidia-cutlass-dsl[cu13]>=4.6.2,<4.9; sys_platform == 'linux'",
+    # CuTeDSL already depends on it; attn_gym/_backends/cuda_graph_if.py calls its 13.x runtime API.
+    "cuda-bindings>=13; sys_platform == 'linux'",
     "apache-tvm-ffi>=0.1.11",
     "packaging",
 ]

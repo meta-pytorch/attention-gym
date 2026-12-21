@@ -3,7 +3,7 @@
 ## Prerequisites
 
 - Python 3.10+
-- PyTorch 2.5+ (for FlexAttention support)
+- PyTorch 2.11+ (the `linear` extra needs a CUDA 13 build)
 
 ## Installation
 

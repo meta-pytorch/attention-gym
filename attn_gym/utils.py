@@ -125,11 +125,7 @@ def create_score_mod(
         ctx = nullcontext()
     else:
         # Imported lazily: torch._dynamo adds ~1s to ``import attn_gym``.
-        # TODO: drop the fallback once torch 2.5 is no longer supported.
-        try:
-            from torch._dynamo._trace_wrapped_higher_order_op import TransformGetItemToIndex
-        except ImportError:
-            from torch._higher_order_ops.flex_attention import TransformGetItemToIndex
+        from torch._dynamo._trace_wrapped_higher_order_op import TransformGetItemToIndex
 
         ctx = TransformGetItemToIndex()
 

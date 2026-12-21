@@ -451,6 +451,12 @@ def test_checker_rejects_calls():
     assert _rules(WAIT, "\t@%p1 call.uni __assertfail, (%r2);", LD) == ["after"]
 
 
+def test_conditional_setter_preserves_pending_checks():
+    assert _rules(WAIT, "\tcall.uni cudaGraphSetConditional, (%rd1, %r2);", LD) == ["after"]
+    with pytest.raises(ValueError, match="calls are not supported"):
+        _rules("\tcall.uni cudaGraphSetConditionalOther, (%rd1, %r2);")
+
+
 def test_checker_names_source_lines():
     """``.loc`` directives (``CUTE_DSL_LINEINFO=1``) name each finding's source lines."""
     body = f"{WAIT}\n\t.loc\t1 42 3\n$L__BB0_3:\n\t.loc\t1 43 3\n{LD}"

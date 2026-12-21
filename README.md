@@ -31,7 +31,7 @@ FlexAttention API. It is growing into a broader playground for attention, with t
 
 ### Prerequisites
 
-- PyTorch (version 2.5 or higher)
+- PyTorch (version 2.11 or higher; the `linear` extra needs a CUDA 13 build)
 
 ### Installation
 
@@ -42,7 +42,7 @@ pip install attn-gym
 ```
 
 The base package intentionally keeps its runtime dependency surface small: it depends only on
-PyTorch (unpinned). Optional features live behind extras, so install only what you need:
+PyTorch. Optional features live behind extras, so install only what you need:
 
 ```bash
 pip install "attn-gym[linear]"  # Linear-attention APIs and kernels
