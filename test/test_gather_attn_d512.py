@@ -197,12 +197,12 @@ def test_d512_torch_compile_fullgraph(heads, share_kv, kernel_options):
 @pytest.mark.usefixtures("fresh_compile_cache")
 def test_cute_eligible_auto_fullgraph_training():
     from attn_gym.sparse.gather_attn.api import _select_backend
-    from attn_gym.sparse.gather_attn.impl.cute import _fa4_available
+    from attn_gym.sparse.gather_attn.impl.cute import _cutedsl_available
 
     if not cuda_runs_sm100_kernels():
         pytest.skip("SM100-family GPU required")
-    if not _fa4_available(with_sink=False):
-        pytest.skip("FA4 required to exercise compiled CuTe dispatch")
+    if not _cutedsl_available():
+        pytest.skip("CuTeDSL required to exercise compiled CuTe dispatch")
     torch.manual_seed(0)
     inputs = make_inputs(128, True, torch.bfloat16, seq_len=17, topk=2, with_docs=False)
     assert _select_backend(inputs.query, None, True, num_keys=21) == "cute"

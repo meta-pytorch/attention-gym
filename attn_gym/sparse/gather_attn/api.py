@@ -40,9 +40,10 @@ class GatherAttnKernelOptions(TuningOptions, total=False):
     """
 
     backend: Literal["cute", "triton"]
-    """Override the backend; omit it to prefer eligible CuTe calls, otherwise Triton.
-    Deterministic mode selects Triton automatically, including paired RoPE backward. Explicit
-    requests are honored; execution failures are never retried on another backend."""
+    """Override the backend; omit it to prefer eligible CuTe calls, otherwise Triton. Changes
+    rounding across backends. Both backends support deterministic backward (bitwise-deterministic
+    warpdrive reduction for CuTe, output-owned reduction for Triton). Explicit requests are
+    honored; execution failures are never retried on another backend."""
 
     bwd_recompute_p: bool
     """Defaults to ``True``: CuTe backward recomputes attention probabilities. ``False`` saves
@@ -121,9 +122,9 @@ def _select_backend(
     query_rope: Tensor | None = None,
 ) -> str:
     """Choose a CUDA backend after public input validation; paired metadata is guarded."""
-    # Metadata and determinism remain guarded by Dynamo. Only environment capabilities
-    # are constant for a compiled graph; tape shapes specialize to the selected backend.
-    if torch.are_deterministic_algorithms_enabled() or num_keys == 0:
+    # Metadata remains guarded by Dynamo. Only environment capabilities are constant for a
+    # compiled graph; tape shapes specialize to the selected backend.
+    if num_keys == 0:
         return "triton"
 
     return "cute" if cute.is_supported(query, attention_sink, share_kv, query_rope) else "triton"
