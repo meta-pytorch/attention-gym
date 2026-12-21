@@ -24,6 +24,28 @@ theorem noFlip : S.decode (bytes .noFlip) = some (kernel .noFlip) ∧
     ¬ Defined (kernel .noFlip) interiorContract :=
   ⟨decode_bytes .noFlip, undefined (parser := decode) (run := script) (k := kernel .noFlip) (witness _) (.inr rfl)⟩
 
+/-- Same domain, footprint and widening policy, but one BF16 element to the left. -/
+def wrongElementContract : Contract S :=
+  ⟨Domain, MayWrite, fun l o => ∀ t, t < l.n → ∀ v, o (l.out + 4*t) v ↔ Widen (l.tile t 1092) v⟩
+
+theorem wrongElement : S.decode reuseSecondBytes = some (kernel .good) ∧
+    ¬ Correct (kernel .good) wrongElementContract := by
+  have decodedGood : S.decode reuseSecondBytes = some (kernel .good) := decode_bytes .good
+  refine ⟨decodedGood, ?_⟩
+  intro wrong
+  obtain ⟨k, hk, ok⟩ := verified
+  rw [decodedGood] at hk
+  cases hk
+  let l := {exampleLaunch with tile := fun _ i => if i = 1093 then 0x7fc1 else 0}
+  obtain ⟨s,tr,hr,hf⟩ := ok.inhabited.2 l accepted
+  have first : 0 < l.n := by change 0 < 3; decide
+  have actual := ok.correct l s tr accepted hr hf 0 first 0xffc00001
+  have other := wrong l s tr accepted hr hf 0 first 0xffc00001
+  have nan : Widen 0x7fc1 0xffc00001 := by unfold Widen isF32NaN; decide
+  have zero : ¬ Widen 0 0xffc00001 := by unfold Widen isF32NaN; decide
+  exact zero (other.mp (actual.mpr nan))
+
+#print axioms wrongElement
 #print axioms afterRelease
 #print axioms noFence
 #print axioms noGuard
