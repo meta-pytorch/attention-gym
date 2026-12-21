@@ -9,6 +9,7 @@ from attn_gym._backends.cute.utils import (
     align_tensor_base,
     cute_dtype,
     normalize_compact_tensor,
+    requires_int64_abi,
     tensor_supports_contiguous_dim,
 )
 from attn_gym._backends.layout import layout_overlaps
@@ -129,3 +130,19 @@ def test_views_into_a_packed_map_do_not_overlap():
         assert not layout_overlaps(view.shape, view.stride())
     broadcast = packed[:, :1].expand(5, 3, -1, -1)
     assert layout_overlaps(broadcast.shape, broadcast.stride())
+
+
+@pytest.mark.parametrize(
+    ("shape", "strides", "wide"),
+    [
+        ((2, 2**30), (2**30, 1), False),  # cosize 2**31, the int32 ABI's last fit
+        ((2**31 + 1,), (1,), True),
+        ((3, 4), (2**30, 1), True),  # a reachable offset past it
+        ((1, 4), (2**31, 1), True),  # an unreachable stride TVM-FFI still exposes
+        ((0, 2**31), (2**31, 1), True),
+        ((0, 3), (1, 2**31 - 1), False),  # empty: no offset is reachable
+    ],
+)
+def test_requires_int64_abi_bounds_cosize_and_every_stride(shape, strides, wide):
+    tensor = torch.empty_strided(shape, strides, device="meta")
+    assert requires_int64_abi(None, torch.empty(4, device="meta"), tensor) is wide

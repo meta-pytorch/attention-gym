@@ -64,18 +64,21 @@ def initialized_cuda_device(tensor: torch.Tensor) -> Iterator[None]:
 def requires_int64_abi(*tensors: torch.Tensor | None) -> bool:
     """Check both reachable cosize and every stride exposed through the CuTe ABI.
 
-    Unlike cosize, TVM-FFI must represent a size-1 mode's unreachable stride.
-    Bounded int32 routing arrays may be omitted by callers.
+    Unlike cosize, TVM-FFI must represent a size-1 mode's unreachable stride. Torch strides are
+    nonnegative, so the largest stride and the largest reachable offset bound them all. Callers
+    may omit int32 routing arrays, counters and work tables that are bounded by construction.
     """
     # Builtin reductions instead of generator expressions: this runs on every launch.
     for tensor in tensors:
-        if tensor is None or not tensor.ndim:
+        if tensor is None:
             continue
         strides = tensor.stride()
-        if max(strides) > 2**31 - 1 or min(strides) < 1 - 2**31:
+        if not strides:
+            continue
+        if max(strides) > 2**31 - 1:
             return True
-        cosize = 1 + sum(map(operator.mul, tensor.shape, strides)) - sum(strides)
-        if tensor.numel() and cosize > 2**31:
+        # The cosize is one past the largest reachable offset.
+        if sum(map(operator.mul, tensor.shape, strides)) - sum(strides) >= 2**31 and tensor.numel():
             return True
     return False
 
