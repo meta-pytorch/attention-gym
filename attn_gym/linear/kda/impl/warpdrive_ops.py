@@ -11,14 +11,13 @@ from collections.abc import Callable
 import torch
 
 from attn_gym._backends.cute import normalize_tma_tensor
-from attn_gym._cu_seqlens import validate_packed_offsets
 from attn_gym.linear._delta_rule.operand_layout import (
+    check_packed_forward,
     normalize_cu_seqlens,
     normalize_saved_states,
     normalize_scalar_rows,
-    require_rank4,
 )
-from attn_gym.linear._delta_rule.paged_call import validate_paged_operator_call
+from attn_gym.linear._delta_rule.paged_call import check_paged_operator_call, validate_paged_operator_call
 
 # The non-paged forward. An absent ``initial_state`` is zero; without ``output_final_state`` the
 # final state is empty. ``entry_rows`` sizes the piece entry states a chain backward reads (NOTE
@@ -89,7 +88,7 @@ def validate_warpdrive_available(q: torch.Tensor) -> None:
 
 
 def _normalize_operands(q, k, value, gate, beta, cu_seqlens, *states):
-    """Copy only the operands whose layout the launchers reject; ``states`` may hold ``None``."""
+    """Copy only the operands whose layout the kernels cannot address; ``states`` may hold ``None``."""
     return (
         *(normalize_tma_tensor(tensor) for tensor in (q, k, value, gate)),
         normalize_scalar_rows(beta),
@@ -153,7 +152,9 @@ def _packed_fwd_cuda(
     exact_recompute,
     entry_rows,
 ):
-    require_rank4(q=q, value=value)
+    check_packed_forward(
+        "KDA", q, k, value, gate, beta, initial_state, cu_seqlens, scale, split, batch_invariant, output_final_state
+    )
     if output_final_state and initial_state is None:
         # The launcher seeds the final state from a buffer. A zero entry state has no cotangent,
         # so the autograd backward still skips every state access.
@@ -211,6 +212,7 @@ def _packed_fwd_paged_cuda(
 ):
     """Advance selected pool slots in place and store into ``out``; neither is ever copied. The
     caller's operands are validated before any is normalized into a copy."""
+    check_packed_forward("KDA", q, k, value, gate, beta, None, cu_seqlens, scale, False, batch_invariant, False)
     paged_state, out = validate_paged_operator_call(
         q,
         k,
@@ -227,7 +229,6 @@ def _packed_fwd_paged_cuda(
         checkpoint_slots,
     )
     q, k, value, gate, beta, cu_seqlens = _normalize_operands(q, k, value, gate, beta, cu_seqlens)
-    validate_packed_offsets(cu_seqlens, q.device, require_cuda=True)
     _backend(q).run_forward(
         q,
         k,
@@ -424,6 +425,9 @@ def _packed_fwd_fake(
 ):
     """The final state follows the seed layout, is contiguous FP32 without a seed, or is empty;
     then the FP32 piece entry states."""
+    check_packed_forward(
+        "KDA", q, k, value, gate, beta, initial_state, cu_seqlens, scale, split, batch_invariant, output_final_state
+    )
     final_state = q.new_empty((0,), dtype=torch.float32)
     if output_final_state:
         final_state = (
@@ -455,7 +459,19 @@ def _packed_fwd_paged_fake(
     checkpoint_slots=None,
 ):
     """The pool, checkpoint and output mutations are declared in the schema."""
-    return
+    check_packed_forward("KDA", q, k, value, gate, beta, None, cu_seqlens, scale, False, batch_invariant, False)
+    check_paged_operator_call(
+        q,
+        value,
+        state_cache,
+        state_indices,
+        has_initial_state,
+        cu_seqlens,
+        out,
+        checkpoint_states,
+        checkpoint_positions,
+        checkpoint_slots,
+    )
 
 
 def _token_gradients_fake(q, k, value, gate, beta):

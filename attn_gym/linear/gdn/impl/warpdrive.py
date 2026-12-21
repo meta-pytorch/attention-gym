@@ -171,24 +171,18 @@ def chunk_forward(
 ) -> tuple[Tensor, Tensor | None]:
     """Run scalar GDN through the warpdrive backend behind the shared chunk contract.
 
-    Gate, beta, and the entry state arrive in FP32 (``chunk_gdn`` casts them).
+    Gate, beta, and the entry state arrive in FP32 (``chunk_gdn`` casts them). The forward operator
+    checks the packed operands (``check_packed_forward``).
     """
-    if not q.is_cuda:
+    if not q.is_cuda:  # The operators dispatch only CUDA tensors.
         raise ValueError("the warpdrive GDN backend requires CUDA tensors")
-    for name, enabled in (("split_backward", split_backward), ("split_forward", split_forward)):
-        if enabled and (initial_state is not None or output_final_state):
-            raise ValueError(f"{name} currently requires a no-state call")
-    if not torch.compiler.is_compiling():
-        validate_warpdrive_available(q)
-    validate_warpdrive_constraints(q, k, value)
+    if split_backward and (initial_state is not None or output_final_state):
+        raise ValueError("split_backward currently requires a no-state call")
 
     differentiated = tracks_grad((q, k, value, gate, beta, initial_state))
-    batch = q.shape[0]
     output_shape = value.shape
     if cu_seqlens is None:
         cu_seqlens, q, k, value, gate, beta = pack_dense_batch(q, k, value, gate, beta)
-    elif batch != 1:
-        raise ValueError("packed cu_seqlens require q to have batch size one")
 
     result = ChunkGdnWarpdrivePacked.apply(
         q,
@@ -230,16 +224,18 @@ def paged_chunk_forward(
 ) -> Tensor:
     """Advance selected ``state_cache`` slots in place with the warpdrive chunk kernel,
     optionally through replay-backed decode and prefill. A validated caller-owned ``out``
-    receives the output: the plain paged forward stores into it, replay copies into it."""
-    if not q.is_cuda:
-        raise ValueError("the warpdrive GDN backend requires CUDA tensors")
-    if not torch.compiler.is_compiling():
-        validate_warpdrive_available(q)
+    receives the output: the plain paged forward stores into it, replay copies into it. The plain
+    paged forward operator checks its operands; replay checks the backend before it moves state."""
     require_inference_only(
         (q, k, value, gate, beta, state_cache, *(replay_state or ())),
         "paged_chunk_gdn is inference-only; call under torch.no_grad() or torch.inference_mode()",
     )
-    validate_warpdrive_constraints(q, k, value)
+    if not q.is_cuda:  # The operators dispatch only CUDA tensors.
+        raise ValueError("the warpdrive GDN backend requires CUDA tensors")
+    if replay_state is not None:
+        if not torch.compiler.is_compiling():
+            validate_warpdrive_available(q)
+        validate_warpdrive_constraints(q, k, value)
     return replay_paged_chunk_forward(
         q,
         k,
@@ -279,8 +275,6 @@ def _paged_chunk_state_forward(
     output = value.new_empty(value.shape) if out is None else out
     if cu_seqlens is None:
         cu_seqlens, q, k, value, gate, beta = pack_dense_batch(q, k, value, gate, beta)
-    elif q.shape[0] != 1:
-        raise ValueError("packed cu_seqlens require q to have batch size one")
     chunk_gdn_warpdrive_packed_fwd_paged_op(
         q,
         k,

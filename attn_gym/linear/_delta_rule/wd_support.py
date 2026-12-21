@@ -18,7 +18,11 @@ def entry_state_rows(driver, gate: torch.Tensor, value: torch.Tensor, cu_seqlens
     [Piece entry states] in the warpdrive KDA driver), for the packed ``[1, T, H, ...]`` gate of
     the GDN or KDA ``driver``; None when no such pair of plans runs. Under ``torch.compile`` the
     rows hold any token count's (``saved_state_rows_bound``), so the graph does not guard on
-    it."""
+    it. The operands are checked only by the operator that receives these rows, so shapes no plan
+    covers get None and the operator rejects them."""
+    unplannable = not isinstance(cu_seqlens, torch.Tensor) or cu_seqlens.ndim != 1 or cu_seqlens.shape[0] < 2
+    if unplannable or not gate.is_cuda or value.shape[-1] not in driver.CHAIN_COST_FWD:
+        return None
     tokens, heads, num_seqs = gate.shape[1], gate.shape[2], cu_seqlens.shape[0] - 1
     if torch.compiler.is_compiling():
         return driver.saved_state_rows_bound(tokens, num_seqs, heads, gate.device)

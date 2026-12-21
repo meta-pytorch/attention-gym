@@ -1,19 +1,25 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Operand normalization at the boundary of the registered warpdrive operators.
+"""Operand checks and normalization at the boundary of the registered warpdrive operators.
 
-The warpdrive launchers reject operands their kernels cannot address. The registered GDN and KDA
-operators pass every operand through these helpers (or ``normalize_tma_tensor`` for TMA
-operands), which copy only an operand that violates that ABI, so aligned inputs stay zero-copy.
-This module imports no CuTeDSL; the launchers stay lazily loaded.
+The registered GDN and KDA forward operators and their fakes check their operands once
+(``check_packed_forward``). The operators then pass every operand through these helpers (or
+``normalize_tma_tensor`` for TMA operands), which copy only an operand whose layout the kernels
+cannot address, so aligned inputs stay zero-copy. The forward launchers check nothing. This module
+imports no CuTeDSL; the launchers stay lazily loaded.
 """
 
 from __future__ import annotations
+
+from typing import Literal
 
 import torch
 from torch import Tensor
 
 from attn_gym._backends.cute import normalize_compact_tensor, tensor_supports_contiguous_dim
+from attn_gym._cu_seqlens import validate_packed_offsets
+from attn_gym.linear._delta_rule.validation import resolve_scale
+from attn_gym.linear._delta_rule.wd_support import HEAD_DIMS, IO_DTYPE_NAMES
 
 
 def normalize_scalar_rows(tensor: Tensor) -> Tensor:
@@ -39,11 +45,66 @@ def normalize_saved_states(states: Tensor | None) -> Tensor | None:
     return normalize_compact_tensor(states, alignment_bytes=16)
 
 
-__all__ = ["normalize_cu_seqlens", "normalize_saved_states", "normalize_scalar_rows"]
+def check_packed_forward(
+    family: Literal["GDN", "KDA"],
+    q: Tensor,
+    k: Tensor,
+    value: Tensor,
+    gate: Tensor,
+    beta: Tensor,
+    initial_state: Tensor | None,
+    cu_seqlens: Tensor,
+    scale: float,
+    split: bool,
+    batch_invariant: bool,
+    output_final_state: bool,
+) -> None:
+    """Check a packed ``[1, T, H, D]`` forward operator call, in the operators' argument order, before
+    any operand is normalized.
+    GDN takes ``HEAD_DIMS``, a ``[1, T, H]`` gate and value heads that are a multiple of the query
+    heads; KDA takes ``D = 128``, a gate like ``q`` and equal heads. Layouts are not checked: the
+    operators copy operands the kernels cannot address. Reads only metadata, so the fakes run it
+    too; the operators check the device afterwards (``validate_available``)."""
+    if split and (initial_state is not None or output_final_state):
+        raise ValueError("the split forward schedule requires a no-state call")
+    if split and batch_invariant:
+        raise ValueError("batch_invariant excludes the split schedules")
+    vector_gate = family == "KDA"
+    head_dims = (128,) if vector_gate else HEAD_DIMS
+    if q.ndim != 4 or q.shape[0] != 1 or q.shape[-1] not in head_dims:
+        raise ValueError(f"q must have shape [1, T, HK, K] with K in {head_dims}, got {tuple(q.shape)}")
+    _, tokens, key_heads, key_dim = q.shape
+    if k.shape != q.shape:
+        raise ValueError("k must match q")
+    heads = value.shape[2] if value.ndim == 4 else 0
+    if (
+        value.shape != (1, tokens, heads, key_dim)
+        or not heads
+        or not key_heads
+        or heads % key_heads
+        or (vector_gate and heads != key_heads)
+    ):
+        relation = "equal to" if vector_gate else "a positive multiple of"
+        raise ValueError(f"value must have shape [1, T, H, {key_dim}] with H {relation} the {key_heads} query heads")
+    gate_shape = (1, tokens, heads, key_dim) if vector_gate else (1, tokens, heads)
+    if gate.shape != gate_shape or beta.shape != (1, tokens, heads):
+        raise ValueError(f"gate must have shape {gate_shape} and beta [1, T, H]")
+    if q.dtype not in IO_DTYPE_NAMES or k.dtype != q.dtype or value.dtype != q.dtype:
+        raise TypeError("q, k, and value must share dtype float16 or bfloat16")
+    if gate.dtype != torch.float32 or beta.dtype != torch.float32:
+        raise TypeError("gate and beta must be float32")
+    if any(tensor.device != q.device for tensor in (k, value, gate, beta)):
+        raise ValueError("all inputs must be on q.device")
+    validate_packed_offsets(cu_seqlens, q.device)
+    if initial_state is not None:
+        expected_state = (cu_seqlens.shape[0] - 1, heads, key_dim, key_dim)
+        if initial_state.shape != expected_state:
+            raise ValueError(f"initial_state must have shape {expected_state}, got {tuple(initial_state.shape)}")
+        if initial_state.dtype != torch.float32:
+            raise TypeError("initial_state must be float32")
+        if initial_state.device != q.device:
+            raise ValueError("initial_state must be on q.device")
+    resolve_scale(scale, key_dim)
 
 
-def require_rank4(**tensors: Tensor) -> None:
-    """Name a token-major operand that is not ``[B, T, H, D]`` before shapes are read from it."""
-    for name, tensor in tensors.items():
-        if tensor.dim() != 4:
-            raise ValueError(f"{name} must have shape [B, T, H, D], got {tuple(tensor.shape)}")
+__all__ = ["check_packed_forward", "normalize_cu_seqlens", "normalize_saved_states", "normalize_scalar_rows"]

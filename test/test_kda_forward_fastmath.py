@@ -18,18 +18,14 @@ requires_cuda = pytest.mark.skipif(
 pytestmark = pytest.mark.usefixtures("fused_chunk_default")
 
 
-def test_warpdrive_accepts_both_precision_requests(monkeypatch):
-    warpdrive = importlib.import_module("attn_gym.linear.kda.impl.warpdrive")
-
-    def reached_native(_q):
-        raise RuntimeError("reached native warpdrive dispatch")
-
-    monkeypatch.setattr(warpdrive, "validate_warpdrive_available", reached_native)
+def test_warpdrive_accepts_both_precision_requests():
+    """Both precision requests reach the warpdrive implementation, whose first check rejects
+    these CPU tensors."""
     q = torch.zeros(1, 64, 1, 128, dtype=torch.bfloat16)
     beta = torch.ones(1, 64, 1)
     gate = torch.zeros_like(q, dtype=torch.float32)
     for kwargs in ({}, {"fastmath": True}, {"fastmath": False}):
-        with pytest.raises(RuntimeError, match="reached native warpdrive dispatch"):
+        with pytest.raises(ValueError, match="warpdrive KDA backend requires CUDA tensors"):
             chunk_kda(q, q, q, gate, beta, kernel_options={"backend": "warpdrive"}, **kwargs)
 
 

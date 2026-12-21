@@ -22,7 +22,7 @@ from typing import Literal
 import torch
 
 from attn_gym._backends.autotune import should_autotune
-from attn_gym.backends import dispatch_fused
+from attn_gym.backends import dispatch_fused, get_device_backend
 from attn_gym.linear._delta_rule.constants import DEFAULT_CHUNK_SIZE as _CHUNK_SIZE
 from attn_gym.linear._delta_rule.paged_call import validate_paged_chunk_call
 from attn_gym.linear._delta_rule.recurrent_ops import validate_recurrent_state_mode
@@ -164,6 +164,21 @@ def chunk_kda(
         per logical sequence or ``None``.
     """
     selected_impl = resolve_impl(impl)
+    if selected_impl is Impl.FUSED and get_device_backend("chunk_kda", q.device.type) is None:
+        # The built-in path checks the inputs for the backend it selects.
+        return _chunk_kda_cuda(
+            q,
+            k,
+            v,
+            gate,
+            beta,
+            initial_state,
+            cu_seqlens=cu_seqlens,
+            scale=scale,
+            output_final_state=output_final_state,
+            fastmath=fastmath,
+            kernel_options=kernel_options,
+        )
     validate_kda_inputs(
         q,
         k,
@@ -220,16 +235,30 @@ def _chunk_kda_cuda(
     initial_state: torch.Tensor | None,
     *,
     cu_seqlens: torch.Tensor | None,
-    scale: float,
+    scale: float | None,
     output_final_state: bool,
     fastmath: bool,
     kernel_options: KernelOptions | Mapping[str, object] | None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     options = resolve_kernel_options(kernel_options)
+    warpdrive = resolve_chunk_backend(options.backend, q) == "warpdrive"
+    validate_kda_inputs(
+        q,
+        k,
+        v,
+        gate,
+        beta,
+        initial_state,
+        cu_seqlens,
+        op_name="chunk_kda",
+        gate_name="gate",
+        warpdrive_operator=warpdrive,
+    )
+    scale = resolve_scale(scale, q.shape[-1])
     intra_chunk_dtypes = resolve_intra_chunk_dtypes(
         options.intra_chunk_dtypes, kernel_dtype(q, k, v), op_name="chunk_kda"
     )
-    if resolve_chunk_backend(options.backend, q) == "warpdrive":
+    if warpdrive:
         return _warpdrive_chunk_forward(
             q,
             k,
@@ -346,6 +375,11 @@ def paged_chunk_kda(
     Returns:
         The output in ``q.dtype`` (``out`` when given). ``state_cache`` is advanced in place.
     """
+    options = resolve_kernel_options(kernel_options, op_name="paged_chunk_kda")
+    if options.split_backward or options.split_forward:
+        raise ValueError("split schedules are not supported by paged_chunk_kda")
+    backend = resolve_chunk_backend(options.backend, q)
+    warpdrive_operator = backend == "warpdrive" and replay_state is None
     validate_kda_inputs(
         q,
         k,
@@ -356,6 +390,7 @@ def paged_chunk_kda(
         cu_seqlens,
         op_name="paged_chunk_kda",
         gate_name="gate",
+        warpdrive_operator=warpdrive_operator,
     )
     replay_state = validate_paged_chunk_call(
         q,
@@ -370,16 +405,13 @@ def paged_chunk_kda(
         state_checkpoints=state_checkpoints,
         replay_state=replay_state,
         out=out,
+        warpdrive_operator=warpdrive_operator,
     )
-    options = resolve_kernel_options(kernel_options, op_name="paged_chunk_kda")
     # Replay runs Q/K/V in BF16, so FP16 replay calls resolve the option as their BF16 cast.
     compute_dtype = kernel_dtype(q, k, v) if replay_state is None else torch.bfloat16
     intra_chunk_dtypes = resolve_intra_chunk_dtypes(
         options.intra_chunk_dtypes, compute_dtype, op_name="paged_chunk_kda"
     )
-    if options.split_backward or options.split_forward:
-        raise ValueError("split schedules are not supported by paged_chunk_kda")
-    backend = resolve_chunk_backend(options.backend, q)
     if backend == "warpdrive":
         return _warpdrive_paged_chunk_forward(
             q,

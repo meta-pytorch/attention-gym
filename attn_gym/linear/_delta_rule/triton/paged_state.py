@@ -10,11 +10,6 @@ import triton
 import triton.language as tl
 
 from attn_gym._backends.triton.utils import ptr_offset
-from attn_gym.linear._delta_rule.paged_state import (
-    validate_has_initial_state,
-    validate_state_indices,
-    validate_state_pool,
-)
 
 _BLOCK = 1024
 
@@ -121,21 +116,16 @@ def gather_chain_seeds(
     dim_v: int,
     dim_k: int,
 ) -> torch.Tensor:
-    """Validate a paged call's pool and routes, then gather its dense FP32 ``[N, H, V, K]`` entry
-    states (zero for fresh or null routes) for an unpaged piece chain.
+    """Gather a paged call's dense FP32 ``[N, H, V, K]`` entry states (zero for fresh or null routes)
+    for an unpaged piece chain. The registered paged operator checked the pool, routes, mask and
+    offsets (``validate_paged_operator_call``, ``check_packed_forward``).
 
     NOTE [Paged piece chain]: the state chain reads these seeds and consumes them before the
     prefill, the next launch on the same stream, writes the final states into the same buffer.
     ``scatter_paged_states`` then stores them through the routes and zeroes null routes' rows.
     """
-    if cu_seqlens.dtype != torch.int32:
-        raise ValueError("paged piece chains require int32 cu_seqlens")
     num_seqs = cu_seqlens.shape[0] - 1
-    device = cu_seqlens.device
-    validate_state_pool(pool, heads=heads, value_dim=dim_v, key_dim=dim_k, device=device)
-    validate_state_indices(state_indices, num_seqs, device)
-    validate_has_initial_state(has_initial_state, num_seqs, device, dtype=torch.uint8)
-    seeds = torch.empty((num_seqs, heads, dim_v, dim_k), dtype=torch.float32, device=device)
+    seeds = torch.empty((num_seqs, heads, dim_v, dim_k), dtype=torch.float32, device=cu_seqlens.device)
     gather_paged_states(pool, state_indices, has_initial_state, seeds)
     return seeds
 

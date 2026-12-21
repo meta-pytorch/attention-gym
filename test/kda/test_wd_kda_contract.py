@@ -1,9 +1,7 @@
-"""Launch contracts of the warpdrive KDA backend: op geometry and the forward launch bundles'
-plan buffers, rejected before anything compiles. Runs on the ``[linear]`` CuTeDSL floor."""
+"""Launch contracts of the warpdrive KDA backend: op geometry and the chain forward bundle's plan
+buffers, rejected before anything compiles. Runs on the ``[linear]`` CuTeDSL floor."""
 
 from __future__ import annotations
-
-from dataclasses import replace
 
 import pytest
 import torch
@@ -21,13 +19,12 @@ from attn_gym.linear._delta_rule.warpdrive import (
 )
 from attn_gym.linear._delta_rule.warpdrive.bundles import (
     kda_chain_forward,
-    kda_warmup_forward,
 )
 from attn_gym.linear._delta_rule.warpdrive.drivers import kda
 from attn_gym.linear._delta_rule.warpdrive.kda_common import OperandDtypes
 
 needs_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA tensors")
-TOKENS, HEADS, DIM = 128, 2, 128
+HEADS, DIM = 2, 128
 
 
 def reached_compiler(*args, **kwargs):
@@ -80,28 +77,6 @@ def run_kda_forward(tokens):
     beta = packed(tokens, HEADS, dtype=torch.float32)
     cu = torch.tensor([0, tokens], dtype=torch.int32, device="cuda")
     kda.kda_forward(q, k, v, gate, beta, cu, scale=DIM**-0.5, intra_chunk_dtypes="tf32")
-
-
-@needs_cuda
-@pytest.mark.parametrize("invalid", [None, "n_tiles", "work_rows"])
-def test_kda_warmup_forward_rejects_invalid_plan_buffers(monkeypatch, invalid):
-    """The real uncut plan reaches the compiler; corrupting one of its buffers fails before
-    compiling."""
-    monkeypatch.setattr(kda_warmup_forward, "_compile_warmup_forward", reached_compiler)
-    build_plan = kda.ForwardPlan.build
-    monkeypatch.setattr(kda.ForwardPlan, "build", lambda *a: replace(build_plan(*a), chain=None))
-    build = kda.build_warmup_forward
-
-    def corrupt(**kwargs):
-        if invalid == "n_tiles":
-            kwargs["n_tiles"] += 1
-        elif invalid == "work_rows":
-            kwargs["work_items"] = kwargs["work_items"][:1]
-        return build(**kwargs)
-
-    monkeypatch.setattr(kda, "build_warmup_forward", corrupt)
-    with pytest.raises(RuntimeError if invalid is None else ValueError):
-        run_kda_forward(TOKENS)
 
 
 @needs_cuda
