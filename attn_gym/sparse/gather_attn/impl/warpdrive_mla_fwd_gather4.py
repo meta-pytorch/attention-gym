@@ -60,6 +60,7 @@ from attn_gym.warpdrive import (
     Warps,
     WarpSpecialized,
     WorkCursor,
+    WorkMap,
     WorkStream,
     advance_state,
     bulk_commit_group,
@@ -151,9 +152,55 @@ def _ts_fragment(mma, tmem, name, layout):
     return cute.make_tensor(frag.iterator + tmem.cols(name, 0) * 2, frag.layout)[None, None, None, 0]
 
 
+@cute.jit
+def _prefix_blocks(ids: cute.Tensor, probe: cutlass.Boolean) -> Int32:
+    """Count descending 64-key epochs, retaining at least one complete 128-key group."""
+    # One CLC warp scans up to eight groups per probe. Keep one group even
+    # for an empty row: the first PV initializes O and the epilogue handles it.
+    groups = ids.shape[0] // 128
+    scan = (groups > 1) & probe
+    while scan:
+        # Four lanes per group. Clamp lanes before the beginning of a short
+        # row to vector 0; duplicating low bits cannot change the last live lane.
+        vector = cutlass.max(groups * 4 - 32 + cute.arch.lane_idx(), 0)
+        keys = cute.make_rmem_tensor((32,), Int32)
+        cute.autovec_copy(cute.local_tile(ids, (32,), (vector,)), keys)
+        # The sign bit stays set iff every key is negative. A positive OOB
+        # index can only stop the scan early; the usual masks still apply.
+        sign = keys[0]
+        for j in cutlass.range_constexpr(1, 32):
+            sign &= keys[j]
+        live = cute.arch.vote_ballot_sync(sign >= 0)
+        groups = cutlass.max(groups - Int32(cute.arch.clz(live)) // 4, 1)
+        scan = (live == 0) & (groups > 1)
+    return 2 * groups
+
+
+@dataclass(frozen=True)
+class _PrefixWork(WorkMap):
+    """The CLC scheduler broadcasts the same trimmed epoch count to every role on both ranks."""
+
+    words = 3
+
+    def count64(self, space):
+        indices, _ = space
+        return Int64(indices.shape[0]) * indices.shape[1]
+
+    def decode(self, index, space, state):
+        indices, cutoff = space
+        batch = index // indices.shape[1]
+        token = index - batch * indices.shape[1]
+        blocks = _prefix_blocks(indices[Int64(batch), Int64(token), None], token < cutoff)
+        return True, (token, blocks, batch), state
+
+    def get_key(self) -> str:
+        return "prefix"
+
+
 class SparseMlaFwdGather4Kernel(WarpSpecialized):
     """One query per CTA pair for ``65 <= H <= 128``, scheduled by CLC (warp 10).
 
+    On causal rows warp 10 trims fully negative 128-key suffix groups.
     Warp 8 stages Q once per token. Leader warp 9 copies Q to TMEM, then issues
     QK one block ahead of PV. Warp 11 publishes masks independently of KV reuse.
     Warp 12 arms each KV stage and gathers keys 0-15; warps 13-15 gather keys
@@ -195,7 +242,8 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
         if store_p:
             self.save_bar = NamedBarrier(128)
         self.cluster = CtaPair()
-        self.work = WorkStream(mapping=Raster(), schedule=ClusterLaunchControl(stages=1), scheduler_warp=10)
+        mapping = _PrefixWork() if causal else Raster()
+        self.work = WorkStream(mapping=mapping, schedule=ClusterLaunchControl(stages=1), scheduler_warp=10)
         self.pair_bar = NamedBarriers(2, threads=64)
         self.smem_plan = SmemPlan()
         buf = self.smem_plan.buffer
@@ -339,7 +387,18 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
             p_view,
             rescale_threshold,
         )
-        bound = self.work.bind((qv.shape[1], 1, qv.shape[0]))
+        if const_expr(self.causal):
+            # A dense bottom-right row can fill K slots once Sk - Sq + token + 1 >= K.
+            # Probe only earlier rows, or all packed rows. This is a cost heuristic:
+            # even in the prefix, only a negative-index ballot permits skipping.
+            cutoff = (
+                indices.shape[1]
+                if const_expr(self.varlen)
+                else Int64(indices.shape[1]) - v.shape[1] + indices.shape[2] - 1
+            )
+            bound = self.work.bind((indices, cutoff))
+        else:
+            bound = self.work.bind((qv.shape[1], 1, qv.shape[0]))
         self.kernel.set_name_prefix("sparse_mla_fwd_gather4")
         self.kernel(params, (qvl, vl, vtl, pl, qrl, kl), bound).launch(**self.launch_config(bound), stream=stream)
 
@@ -397,13 +456,16 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
             limit = sk - p.indices.shape[1] + token + 1 if const_expr(self.causal) else sk
         return base, limit
 
+    def _work_item(self, p, item):
+        token, blocks, batch = item
+        return token, blocks if self.causal else p.indices.shape[2] // 64, batch
+
     @role(11, regs=112)
     @cute.jit
     def masks(self, p: MlaGather4Params, *, bitmask: Producer, work: WorkCursor, me: Local):
         """Publish two validity words per block without waiting for KV reuse."""
-        blocks = p.indices.shape[2] // 64
         while work.valid:
-            token, _, batch = work.item
+            token, blocks, batch = self._work_item(p, work.item)
             _, limit = self._span(p, token, batch, me.lane)
             ids = p.indices[Int64(batch), Int64(token), None]
             for step in cutlass.range(blocks, unroll=1):
@@ -455,9 +517,8 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
         """
         rank = self.cluster.rank()
         kv_bar, v_base, k_base, desc, kdesc = self._gather_setup(p)
-        blocks = p.indices.shape[2] // 64
         while work.valid:
-            token, _, batch = work.item
+            token, blocks, batch = self._work_item(p, work.item)
             base, limit = self._span(p, token, batch, me.lane)
             ids = p.indices[Int64(batch), Int64(token), None]
             for step in cutlass.range(blocks, unroll=1):
@@ -486,9 +547,8 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
         kv_bar, v_base, k_base, desc, kdesc = self._gather_setup(p)
         # Reassign the cursor explicitly so both dynamic loops carry the epoch.
         epoch = Int32(0)
-        blocks = p.indices.shape[2] // 64
         while work.valid:
-            token, _, batch = work.item
+            token, blocks, batch = self._work_item(p, work.item)
             base, limit = self._span(p, token, batch, me.lane)
             ids = p.indices[Int64(batch), Int64(token), None]
             for step in cutlass.range(blocks, unroll=1):
@@ -558,8 +618,8 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
         vt = [p.pv_mma.make_fragment_B(cute.make_tensor(vt0.iterator + 8192 * j, vt0.layout)) for j in range(2)]
         cursor = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, stages=4)
         phase = Int32(0)
-        blocks = p.indices.shape[2] // 64
         while work.valid:
+            _, blocks, _ = self._work_item(p, work.item)
             for part in cutlass.range_constexpr(2):
                 with qv.consume() as h:
                     addr = tmem.view("Qv", 0, write=True, by="umma").toint() + part * 64
@@ -715,8 +775,6 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
 
         exchange = self.buffer("exchange")
         row_max_buf = self.buffer("row_max")
-        blocks = p.indices.shape[2] // 64
-        groups = blocks // 2
         scale_log2 = p.scale * math.log2(math.e)
         if const_expr(self.store_p):
             tmem.skip_teardown_drain("store", reason="saved-P softmax only loads score accumulators")
@@ -725,7 +783,7 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
             o_copies = self._output_copies(p, tmem, tid)
 
         while work.valid:
-            token, _, batch = work.item
+            token, blocks, batch = self._work_item(p, work.item)
             b64, t64 = Int64(batch), Int64(token)
             running_max = Float32(-Float32.inf)
             running_sum = Float32(0.0)
@@ -763,6 +821,7 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
                             for split in cutlass.range_constexpr(2):
                                 self._rescale_half(tmem, split, acc_scale, *o_copies)
             else:
+                groups = blocks // 2
                 for step in cutlass.range(groups, unroll=1):
                     group = groups - 1 - step
                     stat = stats.acquire(skip_fence="both", reason=BOTH_FENCES_COVERED)
@@ -830,6 +889,22 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
     # Correction / epilogue role (warps 4-7): rescale O, merge sink, store O/LSE
     # -------------------------------------------------------------------------
 
+    @cute.jit
+    def _clear_skipped_groups(self, p, b64, t64, groups, tid):
+        """Skipped groups precede any valid keys in the descending scan: P and safe_max are zero."""
+        # Correction warps fill only the skipped suffix; TMA stores the disjoint prefix.
+        zeros = cute.make_rmem_tensor((16,), BFloat16)
+        zeros.fill(BFloat16(0.0))
+        for group in cutlass.range(groups, p.indices.shape[2] // 128, unroll=1):
+            for i in cutlass.range_constexpr(4):
+                head = self.cluster.rank() * 64 + i * 16 + tid // 8
+                if head < self.nheads:
+                    dst = p.saved_p[b64, t64, Int64(head), None]
+                    cute.local_tile(dst, (16,), (group * 8 + tid % 8,)).store(zeros.load())
+            head = self.cluster.rank() * 64 + tid
+            if (tid < 64) & (head < self.nheads):
+                p.row_max[b64, t64, Int64(group), Int64(head)] = Float32(0.0)
+
     @role(range(4, 8), regs=128)
     @cute.jit
     def correction(
@@ -851,12 +926,14 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
         ld, _, src, _, r_shape = copies
 
         while work.valid:
-            token, _, batch = work.item
+            token, blocks, batch = self._work_item(p, work.item)
             b64, t64, h64 = Int64(batch), Int64(token), Int64(head)
             if const_expr(self.store_p):
+                if const_expr(self.causal):
+                    self._clear_skipped_groups(p, b64, t64, blocks // 2, tid)
                 with stats.consume():  # Nothing precedes the first PV.
                     pass
-                for _ in cutlass.range(p.indices.shape[2] // 128 - 1, unroll=1):
+                for _ in cutlass.range(blocks // 2 - 1, unroll=1):
                     with stats.consume() as sh:
                         factor = sh.view(read=True)[row]
                     rescale = cute.arch.vote_ballot_sync(factor < 1.0) != 0

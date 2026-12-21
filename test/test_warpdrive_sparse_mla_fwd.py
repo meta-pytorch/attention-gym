@@ -900,6 +900,30 @@ def test_ldred_rowmax_matches_software_and_emits_hw_load(tmp_path):
     )
 
 
+@pytest.mark.skipif(not GATHER4_AVAILABLE, reason="gather4 requires CuTeDSL 4.8+")
+@pytest.mark.parametrize("tape", [False, True])
+def test_causal_gather4_negative_suffix_replay(tape):
+    """A changed tail must not drop isolated live keys or leave stale P/maxima on replay."""
+    q, _ = _operands(1, 8, 65, False)
+    kv, _ = _operands(1, 32, 1, False)
+    idx = torch.zeros(1, 8, 2304, dtype=torch.int32, device="cuda")
+    kwargs = {"causal": True, "return_p": tape, "bwd_recompute_p": not tape}
+    sparse_mla_fwd_gather4(q, kv, idx, **kwargs)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        result = sparse_mla_fwd_gather4(q, kv, idx, **kwargs)
+    graph.replay()
+    # Include all-negative rows, a clamped partial probe (18->10->2 groups), holes and 128-key edges.
+    idx.fill_(-1)
+    idx[:, :, ::17] = torch.iinfo(torch.int32).min
+    for row, last in enumerate((0, 63, 127, 128, 1023, 1024, 2303)):
+        idx[0, row, last] = row
+    graph.replay()
+    tensors = [x[0] if x is not None else None for x in result]
+    _assert_doc(q[0], kv[0], idx[0], None, None, None, True, 512**-0.5, tensors)
+
+
 def test_cuda_graph_capture_and_replay():
     """Launch path is capture-safe and replays cleanly when input buffers are mutated in place."""
     q, qr = _operands(1, 4, 24, True)
