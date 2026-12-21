@@ -6,8 +6,8 @@ base and the status are in `Verified.md`; this module is the normative form.
 A claim is about the **compiled artifact** (the bytes ptxas receives) under a named execution
 semantics, for **every** launch the kernel accepts. Safety clauses quantify over every
 reachable finite trace, including transitions into undefined states; progress quantifies
-over maximal behaviors, so a finite deadlock or an infinite fair run is a failure. Nothing
-here is proved for a real kernel yet: these are the targets. -/
+over maximal behaviors, so a finite deadlock or an infinite fair run is a failure. See
+`Warpdrive.GradeF.verified` for one captured PTX module under a restricted semantics. -/
 namespace Warpdrive.Verified
 
 /-- An execution semantics for compiled kernels, as a labeled transition system. Every field

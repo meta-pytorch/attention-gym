@@ -97,11 +97,11 @@ A verification claim is exactly as strong as the following, and must cite each b
 
 | | Trusted item | Today's instance |
 | --- | --- | --- |
-| T1 | The semantics `S`: decoding, the per-instruction effects, the memory model and its exemptions, the undefined states, completion and the fairness premise. `S` must be fixed independently of the kernel. If `S` lets `orders` be total, `undefined` be empty or a decoder ignore its bytes, then nothing has been verified. | Not yet one Lean object. Pieces: [PTX ISA 9.5](SpecVersions.md) as read in [OrderAudit.md](OrderAudit.md); its named rules X1a–X6, which cover the TMA↔generic fragment audited there; and per-proof operational models (`TmaPhase`, `Device`, `BulkModel`, `MmaHandoff`). |
+| T1 | The semantics `S`: decoding, the per-instruction effects, the memory model and its exemptions, the undefined states, completion and the fairness premise. `S` must be fixed independently of the kernel. If `S` lets `orders` be total, `undefined` be empty or a decoder ignore its bytes, then nothing has been verified. | [GradeF.S](GradeF.md) for InteriorSample. Other models: [PTX ISA 9.5](SpecVersions.md) as read in [OrderAudit.md](OrderAudit.md); its named rules X1a–X6, which cover the TMA↔generic fragment audited there; and per-proof operational models (`TmaPhase`, `Device`, `BulkModel`, `MmaHandoff`). |
 | T2 | That ptxas, the driver and the hardware implement `S`. | Unverifiable here. CUTracer and runtime oracles can refute it, never confirm it. |
 | T3 | The contract's host facts: descriptor contents, allocation sizes and classes, alignment, non-aliasing. | Python host checks, plus premises such as `MapBound` ([Launch.md](Launch.md)). The tensor map is opaque to PTX. |
-| T4 | The fairness premise: weak fairness among threads and engines, and co-residency of CTAs that wait on one another. | Not stated anywhere yet. Only V4 depends on it. |
-| T5 | That `c.spec` captures the intent: an independent reference, with tolerance and NaN policy where relevant. | Not written for any kernel. |
+| T4 | The fairness premise: weak fairness among threads and engines, and co-residency of CTAs that wait on one another. | See `GradeF.Fair` for the single-CTA case. Only V4 depends on it. |
+| T5 | That `c.spec` captures the intent: an independent reference, with tolerance and NaN policy where relevant. | `GradeF.Reference` for InteriorSample. |
 | T6 | The Lean kernel and the standard axioms (`propext`, `Classical.choice`, `Quot.sound`), audited by `#print axioms` on the closed certificate. | Lean 4.19.0. |
 
 ## How Warpdrive is meant to reach it
@@ -149,23 +149,22 @@ Every result in this folder has one of these grades. Only **F** is formal verifi
 
 ## Status at this commit
 
-**No kernel is formally verified, and no clause holds at grade F for any kernel.** There is
-no Lean `S` for PTX yet. What exists is a broad set of grade-M primitive theorems, and
-grade-C bindings of some of them to captured PTX. No primitive has the full chain from
-primitive theorem through lowering theorem to proved conformance.
+[InteriorSample](GradeF.md) has a closed **grade F** proof of V0–V5 for one captured
+module under a restricted PTX semantics. It proves the lane traces directly; it does
+not establish a lowering theorem for a primitive or certify other users.
 
-### By clause
+### By clause outside this artifact
 
 | Clause | Best evidence today | Grade | Blocking gap |
 | --- | --- | --- | --- |
-| V0 | Native runs and replays of the test kernels. | O | No Lean `S`, so nothing proves an accepted launch completes. |
+| V0 | Native runs and replays of the test kernels. | O | No corresponding proof of completion for these kernels. |
 | V1 | Launch bounds for the TMA toy ([Launch.md](Launch.md)); TMEM geometry ([TmemPlan](Warpdrive/TmemPlan.lean)); descriptor decoding for one GEMM tile ([GemmOperand.md](GemmOperand.md)). | M, H, C | **The default lowering's captured PTX has no documented basis for its first EMPTY wait.** On any positive trip count it polls operand 1 on a phase-0 barrier, outside the window PTX documents (`Admission.firstWaitOutsideWindow`, `Bootstrap.firstEmptyUncovered`). Its timed `bra.uni` retry also needs a guard uniformity that PTX does not guarantee. These are missing justifications, not demonstrated failures ([Bootstrap.md](Bootstrap.md)). The opt-in `wait="reuse"` lowering avoids both on its supported profile, but that does not settle V1. |
 | V2 | TMA toy in its model: `Admission.checkedPayload`, conditional on a Lean exact-text recognizer (`Admission.conditional_iff`). Two readers share one theorem ([Reuse.md](Reuse.md)). The compiled `Gemm()` corner CTA of a four-CTA launch ([MmaHandoff.md](MmaHandoff.md)). | M; C for the bindings | No lowering theorem (step 2), no proved conformance (step 3). Generic↔async order rests on X1–X6. For MMA, both payload endpoints are async, and the missing rule is tcgen05 completion-to-causality ([MmaIsa.md](MmaIsa.md)). |
 | V3 | Physical SMEM/TMEM separation of the plan ([SmemPlan.md](SmemPlan.md)). | H | Nothing about role-body stores. |
 | V4 | No stuck prefix for finite, straight-line normalized channel graphs ([Liveness.md](Liveness.md)). | M | Loops, dynamic control, TMA, named rendezvous and T4 are not modeled. |
-| V5 | Tile coverage and output separation (`RasterWork.eachTileOnce`, `outputSeparated`, [RasterBand](RasterBand.md)). Source-tile routing for bounded launches (`ItemRoute.readOrigin`, [Extend.md](Extend.md)). | M, C | No value-level specification for any kernel (T5). No proof touches the arithmetic. |
+| V5 | Tile coverage and output separation (`RasterWork.eachTileOnce`, `outputSeparated`, [RasterBand](RasterBand.md)). Source-tile routing for bounded launches (`ItemRoute.readOrigin`, [Extend.md](Extend.md)). | M, C | No value-level specification for these kernels (T5). |
 
-### By core primitive
+### By core primitive outside this artifact
 
 No primitive has a lowering theorem (step 2), so no entry is above grade C. The middle
 column names the strongest evidence tied to real PTX, where any exists.
@@ -188,14 +187,13 @@ freshness, sharing modes, tails, role placement and barrier storage.
 | Work streams and schedulers | `WorkCoverage.existsUniqueTurn`, `RasterWork`, `RasterBand`, `LocalWork`, `DynamicWork`, `CancelWork` | C: CLC coordinate-guard PTX regression ([CancelWork.md](CancelWork.md)); O: tile-ID replay | That the compiled roles perform each turn; CLC's `Grid.guarded` is a transcription. |
 | `unchecked` and escape hatches | None, by design | None | Everything: an obligation for the author (step 3). |
 
-### What to build, in order
+### What remains for reusable primitive proofs
 
-1. **One Lean `S`** for the typed PTX fragment these kernels actually emit: the mbarrier
+1. **Generalize the Lean `S`** for the typed PTX fragment these kernels actually emit: the mbarrier
    family, the TMA copy, `fence.proxy.async`, generic loads and stores, `elect.sync`,
    branches and cursor arithmetic. X1–X6 become derived facts or explicit fields of `S`
    rather than prose, and the grade-M operational models are rebased onto it.
 2. **A lowering theorem for the managed ring on `wait="reuse"`** against that `S`, for all
    trip counts. That is the first step-2 result.
 3. **Conformance that emits Lean proofs**, together with the role bodies' V1/V3 obligations,
-   for the two-stage TMA→Threads reader and then `Gemm()`. That gives the first kernel Safe
-   at grade F.
+   for the two-stage TMA→Threads reader and then `Gemm()`. That would establish Safe via reusable lowering proofs.
