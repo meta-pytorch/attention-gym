@@ -219,7 +219,7 @@ def lightning_indexer(
     Each descriptor extent must be below 2**31 and each outer byte stride below 2**40.
     Its register-resident selection makes per-tile cost grow with topk.
     CuTe reuses a per-call FP32 score workspace capped at 1024 query rows and the
-    larger of 32 MiB and 256 KiB per SM. For nonzero topk, candidate capacity S must
+    max(32 MiB, min(512 MiB, 2 MiB per SM, total_memory // 256)). For nonzero topk, candidate capacity S must
     be at most 2**22 so one query pair fits 32 MiB. Large inputs use slabs rather
     than an unbounded quadratic score allocation.
     This workspace is additional to the returned indices and is not shared across calls.

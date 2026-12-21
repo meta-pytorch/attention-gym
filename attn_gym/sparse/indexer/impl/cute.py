@@ -1,7 +1,8 @@
 """Bounded-workspace indexer for SM100-family scoring followed by radix Top-K.
 
-A slab contains at most 1024 query rows and max(32 MiB, 256 KiB per SM) of FP32
-scores, independent of batch size and sequence length. Consecutive launches reuse
+A slab contains at most 1024 query rows and a bounded FP32 score workspace
+(max(32 MiB, min(512 MiB, 2 MiB per SM, total_memory // 256))), independent of
+batch size and sequence length. Consecutive launches reuse
 that per-call allocation on the current stream; the only retained result is the INT32 index
 array. Slabs contain whole query pairs, including a masked second row for odd T.
 The registered operator calls this launcher; there is no backend fallback.
@@ -39,11 +40,27 @@ _MAX_SCORE_PAIRS = 512
 _MAX_CANDIDATES = 1 << 22
 # One query pair at the candidate limit: 2 rows * 4 bytes * 2**22.
 _MIN_SCORE_WORKSPACE_BYTES = 32 * 1024 * 1024
-# One pair per SM at 32,768 candidates, so long sequences still fill every SM.
-_SCORE_WORKSPACE_BYTES_PER_SM = 256 * 1024
+_MAX_SCORE_WORKSPACE_BYTES = 512 * 1024 * 1024
+# Two pairs per SM at 131,072 candidates, keeping long uncompressed sequences at >=2 SM waves.
+_SCORE_WORKSPACE_BYTES_PER_SM = 2 * 1024 * 1024
 
 
-def score_workspace_pairs(batch: int, tokens: int, candidates: int, *, sm_count: int) -> int:
+def score_workspace_budget_bytes(*, sm_count: int, total_memory_bytes: int | None = None) -> int:
+    """Transient FP32 score-slab budget, bounded by SM count, hard cap, and device VRAM."""
+    budget = min(_MAX_SCORE_WORKSPACE_BYTES, max(_MIN_SCORE_WORKSPACE_BYTES, sm_count * _SCORE_WORKSPACE_BYTES_PER_SM))
+    if total_memory_bytes is not None:
+        budget = max(_MIN_SCORE_WORKSPACE_BYTES, min(budget, total_memory_bytes // 256))
+    return budget
+
+
+def score_workspace_pairs(
+    batch: int,
+    tokens: int,
+    candidates: int,
+    *,
+    sm_count: int,
+    total_memory_bytes: int | None = None,
+) -> int:
     """Size a slab for positive B/T and ``candidates <= 2**22``.
 
     When the work spans several slabs, a slab larger than ``sm_count`` pairs is rounded down
@@ -52,12 +69,42 @@ def score_workspace_pairs(batch: int, tokens: int, candidates: int, *, sm_count:
     that kernel's grid or occupancy changes.
     """
     total = batch * cdiv(tokens, 2)
-    # The byte budget grows with the SM count, never with batch or sequence length.
-    budget = max(_MIN_SCORE_WORKSPACE_BYTES, sm_count * _SCORE_WORKSPACE_BYTES_PER_SM)
+    # The byte budget grows with SM count / VRAM, never with batch or sequence length.
+    budget = score_workspace_budget_bytes(sm_count=sm_count, total_memory_bytes=total_memory_bytes)
     pairs = min(_MAX_SCORE_PAIRS, total, budget // (8 * candidates))
     if pairs > sm_count and total > pairs:
         pairs = (pairs // sm_count) * sm_count
     return pairs
+
+
+def slab_needs_scores(
+    start: int,
+    count: int,
+    *,
+    tokens: int,
+    candidates: int,
+    topk: int,
+    causal: bool,
+    compress_ratio: int,
+    packed: bool,
+) -> bool:
+    """Whether any query row in slab ``[start, start + count)`` has ``visible > topk``.
+
+    ``IndexerTopKKernel`` emits ``0 .. seg_len - 1`` plus ``-1`` padding without reading
+    ``scores`` whenever ``seg_len <= topk``, so slabs whose rows are all trivially selected
+    can skip the scoring launch using host shape metadata alone.
+    """
+    if packed:
+        return True
+    if not causal:
+        return candidates > topk
+    pairs_per_batch = cdiv(tokens, 2)
+    last = start + count - 1
+    if start // pairs_per_batch != last // pairs_per_batch:
+        max_q = tokens - 1
+    else:
+        max_q = min(2 * (last % pairs_per_batch) + 1, tokens - 1)
+    return (max_q + 1) // compress_ratio > topk
 
 
 @jit_cache
@@ -252,46 +299,66 @@ def launch(
 
     if candidates > _MAX_CANDIDATES:
         raise ValueError("CuTe candidate capacity must be <= 2**22 so one query pair fits a 32 MiB score workspace")
-    sm_count = get_device_properties(q.device).multi_processor_count
-    pairs = score_workspace_pairs(batch, tokens, candidates, sm_count=sm_count)
+    properties = get_device_properties(q.device)
+    pairs = score_workspace_pairs(
+        batch,
+        tokens,
+        candidates,
+        sm_count=properties.multi_processor_count,
+        total_memory_bytes=getattr(properties, "total_memory", None),
+    )
     scores = torch.empty((pairs, 2, candidates), dtype=torch.float32, device=q.device)
     use_int64_offsets = requires_int64_abi(q, k, weights, scores, output, candidate_bounds, q_scale, k_scale)
     integer = cutlass.Int64 if use_int64_offsets else cutlass.Int32
+    total_pairs = batch * cdiv(tokens, 2)
+    any_scores = packed or (tokens // compress_ratio > topk if causal else candidates > topk)
     with compile_target_scope(detect_compile_target(q.device.index)):
         # Packed bounds already contain both mask decisions; neither kernel reads these flags.
         if packed:
             causal, compress_ratio = False, 1
-        score_args = (
-            weights.dtype,
-            heads,
-            head_dim,
-            causal,
-            compress_ratio,
-            use_int64_offsets,
-        )
-        if scaled:
-            assert q_scale is not None and k_scale is not None
-            # Host dispatch only: the ordinary score and selector compiles never trace MX.
-            mx = importlib.import_module(".cute_score_mxfp8", __package__)
-            score_kernel = mx._compile_mxfp8_scores(
-                *score_args,
-                tensor_supports_contiguous_dim(q_scale, alignment_bytes=4),
-                tensor_supports_contiguous_dim(k_scale, alignment_bytes=4),
+        score_kernel = None
+        if any_scores:
+            score_args = (
+                weights.dtype,
+                heads,
+                head_dim,
+                causal,
+                compress_ratio,
+                use_int64_offsets,
             )
-        else:
-            # A unit head stride avoids the generic reducer's measured strided-load overhead.
-            score_kernel = _compile_scores(*score_args, weights.stride(-1) == 1, packed)
+            if scaled:
+                assert q_scale is not None and k_scale is not None
+                # Host dispatch only: the ordinary score and selector compiles never trace MX.
+                mx = importlib.import_module(".cute_score_mxfp8", __package__)
+                score_kernel = mx._compile_mxfp8_scores(
+                    *score_args,
+                    tensor_supports_contiguous_dim(q_scale, alignment_bytes=4),
+                    tensor_supports_contiguous_dim(k_scale, alignment_bytes=4),
+                )
+            else:
+                # A unit head stride avoids the generic reducer's measured strided-load overhead.
+                score_kernel = _compile_scores(*score_args, weights.stride(-1) == 1, packed)
         topk_kernel = _compile_topk(topk, causal, compress_ratio, use_int64_offsets, deterministic, packed)
 
     q, k, weights = q.detach(), k.detach(), weights.detach()
     scale = cutlass.Float32(1.0 / math.sqrt(heads * head_dim))
-    total_pairs = batch * cdiv(tokens, 2)
     operands = (q, k, weights, q_scale, k_scale) if scaled else (q, k, weights)
     bounds = () if scaled else (candidate_bounds,)
     with initialized_cuda_device(q):
         for start in range(0, total_pairs, pairs):
-            active_scores = scores[: min(pairs, total_pairs - start)]
-            score_kernel(*operands, active_scores, integer(start), scale, *bounds)
+            count = min(pairs, total_pairs - start)
+            active_scores = scores[:count]
+            if score_kernel is not None and slab_needs_scores(
+                start,
+                count,
+                tokens=tokens,
+                candidates=candidates,
+                topk=topk,
+                causal=causal,
+                compress_ratio=compress_ratio,
+                packed=packed,
+            ):
+                score_kernel(*operands, active_scores, integer(start), scale, *bounds)
             topk_kernel(active_scores, output, integer(start), candidate_bounds)
     return output
 

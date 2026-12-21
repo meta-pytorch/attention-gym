@@ -24,26 +24,74 @@ CUTE_SUPPORTED = cuda_runs_sm100_kernels()
 @pytest.mark.parametrize("batch", [1, 3, 64])
 @pytest.mark.parametrize("tokens", [1, 65, 1023, 1024, 1025, 4096, 65537, 2**20, 2**22])
 def test_score_workspace_bound(sm_count, batch, tokens):
-    """Score scratch has a row cap and a byte cap that grow with SMs, not with B or T."""
+    """Score scratch has a row cap and a bounded byte cap independent of B and T."""
     pairs = impl.score_workspace_pairs(batch, tokens, tokens, sm_count=sm_count)
+    budget = impl.score_workspace_budget_bytes(sm_count=sm_count)
     assert 1 <= pairs <= min(512, batch * ((tokens + 1) // 2))
-    assert pairs * 2 * tokens * 4 <= max(32 * 1024 * 1024, sm_count * 256 * 1024)
+    assert pairs * 2 * tokens * 4 <= budget
     # Compressed candidates shrink each row, so more pairs fit in the same bytes.
     assert impl.score_workspace_pairs(batch, tokens, max(1, tokens // 4), sm_count=sm_count) >= pairs
 
 
 def test_score_workspace_pairs_fill_sms():
-    """Multi-slab launches fill whole SM waves; the budget keeps one pair per SM up to 32K candidates."""
-    # 148 SMs (37 MiB): 512 -> 444 (3 waves), 296 (2 waves), 148 (1 wave) rather than 128 pairs.
-    assert impl.score_workspace_pairs(1, 32768, 8192, sm_count=148) == 444
-    assert impl.score_workspace_pairs(1, 65536, 16384, sm_count=148) == 296
-    assert impl.score_workspace_pairs(1, 131072, 32768, sm_count=148) == 148
-    # Beyond 32K candidates the bytes, not the SMs, bound the slab.
-    assert impl.score_workspace_pairs(1, 262144, 65536, sm_count=148) == 74
-    # Smaller GPUs keep the 32 MiB floor: 128 pairs, two 64-SM waves.
-    assert impl.score_workspace_pairs(1, 131072, 32768, sm_count=64) == 128
+    """Multi-slab launches fill whole SM waves up to 2 MiB/SM, bounded by VRAM and the 512 MiB cap."""
+    # 152 SMs, 284 GiB (GB300): 304 MiB -> 304 pairs (2 waves) at 128K, 456 pairs (3 waves) at 64K.
+    gb300_mem = 284 * 1024**3
+    assert impl.score_workspace_pairs(1, 131072, 131072, sm_count=152, total_memory_bytes=gb300_mem) == 304
+    assert impl.score_workspace_pairs(1, 65536, 65536, sm_count=152, total_memory_bytes=gb300_mem) == 456
+    # 148 SMs, 180 GiB (B200): 296 MiB -> 296 pairs (2 waves) at 128K, 444 pairs (3 waves) at 64K.
+    b200_mem = 180 * 1024**3
+    assert impl.score_workspace_pairs(1, 131072, 131072, sm_count=148, total_memory_bytes=b200_mem) == 296
+    assert impl.score_workspace_pairs(1, 65536, 65536, sm_count=148, total_memory_bytes=b200_mem) == 444
+    # Smaller-VRAM GPUs clamp to total_memory // 256 (16 GiB -> 64 MiB -> 256 pairs at 32K, 128 at 64K).
+    assert impl.score_workspace_pairs(1, 131072, 32768, sm_count=64, total_memory_bytes=16 * 1024**3) == 256
+    assert impl.score_workspace_pairs(1, 131072, 65536, sm_count=64, total_memory_bytes=16 * 1024**3) == 128
+    # Huge SM count still respects the 512 MiB hard ceiling.
+    assert impl.score_workspace_budget_bytes(sm_count=1024, total_memory_bytes=1024 * 1024**3) == 512 * 1024 * 1024
     # Single-slab work keeps all pairs without splitting into an extra launch.
-    assert impl.score_workspace_pairs(1, 512, 128, sm_count=148) == 256
+    assert impl.score_workspace_pairs(1, 512, 128, sm_count=148, total_memory_bytes=b200_mem) == 256
+
+
+def test_slab_needs_scores_skips_only_all_visible_slabs():
+    """Only dense slabs where every row has visible <= topk may skip scoring."""
+    # Causal C=1, K=2048, T=4096: pairs 0..1023 cover queries 0..2047 (max visible = 2048 <= 2048).
+    assert not impl.slab_needs_scores(
+        0, 456, tokens=4096, candidates=4096, topk=2048, causal=True, compress_ratio=1, packed=False
+    )
+    assert not impl.slab_needs_scores(
+        568, 456, tokens=4096, candidates=4096, topk=2048, causal=True, compress_ratio=1, packed=False
+    )
+    # Pair 1024 covers queries 2048..2049 (visible = 2049..2050 > 2048).
+    assert impl.slab_needs_scores(
+        1024, 456, tokens=4096, candidates=4096, topk=2048, causal=True, compress_ratio=1, packed=False
+    )
+    # Straddling batch boundary includes batch 0's final pair (q = tokens - 1) -> must score.
+    assert impl.slab_needs_scores(
+        2040, 16, tokens=4096, candidates=4096, topk=2048, causal=True, compress_ratio=1, packed=False
+    )
+    # Batch 1 prefix pairs 2048..2503 reset local queries to 0..911 -> skip again.
+    assert not impl.slab_needs_scores(
+        2048, 456, tokens=4096, candidates=4096, topk=2048, causal=True, compress_ratio=1, packed=False
+    )
+    # Compressed C=4, K=1024: queries 0..4095 have visible <= 1024 (pairs 0..2047).
+    assert not impl.slab_needs_scores(
+        0, 456, tokens=16384, candidates=4096, topk=1024, causal=True, compress_ratio=4, packed=False
+    )
+    assert impl.slab_needs_scores(
+        2048, 456, tokens=16384, candidates=4096, topk=1024, causal=True, compress_ratio=4, packed=False
+    )
+    # Odd T=4097, K=2048, batch=2: pairs_per_batch=2049, batch 1 starts at pair 2049.
+    assert not impl.slab_needs_scores(
+        2049, 100, tokens=4097, candidates=4097, topk=2048, causal=True, compress_ratio=1, packed=False
+    )
+    # Noncausal skips iff candidates <= topk; packed never skips from host shapes.
+    assert not impl.slab_needs_scores(
+        0, 32, tokens=64, candidates=128, topk=128, causal=False, compress_ratio=1, packed=False
+    )
+    assert impl.slab_needs_scores(
+        0, 32, tokens=64, candidates=129, topk=128, causal=False, compress_ratio=1, packed=False
+    )
+    assert impl.slab_needs_scores(0, 32, tokens=64, candidates=16, topk=128, causal=True, compress_ratio=1, packed=True)
 
 
 @pytest.fixture
@@ -116,15 +164,32 @@ def test_radix_launches_only_active_pairs(radix_impl, monkeypatch, batch, tokens
         weights.transpose(1, 2).contiguous().transpose(1, 2),
     )
     lightning_indexer(*inputs, 7, causal=True, kernel_options={"backend": "cute"})
-    assert [call.args[3].shape[0] for call in score_kernel.call_args_list] == expected
     assert [call.args[0].shape[0] for call in topk_kernel.call_args_list] == expected
+    topk_by_start = {int(call.args[2]): call.args[0] for call in topk_kernel.call_args_list}
+    expected_score_slabs = [
+        count
+        for start, count in zip(
+            [sum(expected[:i]) for i in range(len(expected))],
+            expected,
+            strict=True,
+        )
+        if radix_impl.slab_needs_scores(
+            start,
+            count,
+            tokens=tokens,
+            candidates=tokens,
+            topk=7,
+            causal=True,
+            compress_ratio=1,
+            packed=False,
+        )
+    ]
+    assert [call.args[3].shape[0] for call in score_kernel.call_args_list] == expected_score_slabs
     for call in score_kernel.call_args_list:
         for actual, original in zip(call.args[:3], inputs):
             assert actual.data_ptr() == original.data_ptr()
             assert actual.stride() == original.stride()
-    assert all(
-        score.args[3] is topk.args[0] for score, topk in zip(score_kernel.call_args_list, topk_kernel.call_args_list)
-    )
+        assert call.args[3] is topk_by_start[int(call.args[4])]
 
 
 def test_radix_rejects_multi_cta_cluster(radix_impl):
