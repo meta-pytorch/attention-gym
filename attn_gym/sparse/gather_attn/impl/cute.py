@@ -1,36 +1,31 @@
-"""CuTe DSL (SM100 family) backend for gather attention.
+"""Native warpdrive CuTe DSL (SM100 family) backend for gather attention.
 
-Launches FlashAttention-4 sparse MLA kernels behind the backend-neutral opaque
-operators. The caller owns the tensor autograd tape; FA4 owns kernel compilation,
-workspace allocation, and backward orchestration.
+Launches Attention Gym's native warpdrive sparse MLA kernels behind the
+backend-neutral opaque operators. The caller owns the tensor autograd tape;
+warpdrive owns kernel compilation, workspace allocation, and backward
+orchestration (both non-deterministic and bitwise-deterministic).
 
 Constraints
 -----------
-- latent width = 512 with independent RoPE width 0 or 64, 1 <= nheads <= 128, one KV
-  head that is also the values (fewer than 128 heads are zero-padded to FA4's 64/128-head
-  tiles in-kernel via TMA out-of-bounds)
+- latent width = 512 with independent RoPE width 0 or 64, 1 <= nheads <= 128,
+  one KV head that is also the values (fewer than 128 heads are zero-padded in
+  the 2-CTA kernel via TMA out-of-bounds)
 - dtype = bfloat16, SM100 family (compute capability 10.0, 10.3, or 10.7)
-- Requires FA4 4.0.0b32+ for sparse MLA attention sinks and, with fewer than 128
-  heads, sparse-MLA head padding; 4.0.0b33+ to recompute probabilities in backward
-  for any head count
 """
 
 from __future__ import annotations
 
-import importlib
-import inspect
-import warnings
 from functools import cache
 
 import torch
 
 from attn_gym._backends.arch import SM100_KERNELS_REQUIREMENT, runs_sm100_kernels
+from attn_gym._backends.cute.utils import normalize_tma_tensor
 
 # ---------------------------------------------------------------------------
 # Validation
 # ---------------------------------------------------------------------------
 
-# FA4's sparse MLA kernels fix the latent (value) width and the key-only RoPE width.
 VALUE_DIM = 512
 ROPE_DIMS = (0, 64)
 
@@ -56,84 +51,44 @@ def _metadata_violation(
     return None
 
 
-def _has_sparse_mla_head_padding() -> bool:
-    """Detect FA4's arbitrary-head sparse MLA kernels; older FA4 requires H=128.
-
-    The tile helper arrived in ``pack_gqa`` and later moved to ``config``.
-    """
-    for module in ("flash_attn.cute.config", "flash_attn.cute.pack_gqa"):
-        try:
-            if hasattr(importlib.import_module(module), "sparse_mla_qhead_tile"):
-                return True
-        except ImportError:
-            continue
-    return False
-
-
 @cache
-def _fa4_available(with_sink: bool, *, padded_heads: bool = False) -> bool:
-    """Probe the optional dependency once, only after tensor metadata qualifies."""
+def _cutedsl_available() -> bool:
+    """Probe CuTeDSL once, only after tensor metadata qualifies."""
     try:
-        from flash_attn.cute.interface import flash_attn_func  # noqa: F401
-
-        if padded_heads and not _has_sparse_mla_head_padding():
-            return False
-
-        if with_sink:
-            from flash_attn.cute.flash_fwd_mla_sm100 import FlashAttentionMLAForwardSm100
-
-            return "learnable_sink" in inspect.signature(FlashAttentionMLAForwardSm100.__call__).parameters
+        import cutlass.cute  # noqa: F401
     except ImportError:
         return False
     return True
 
 
 @torch.compiler.assume_constant_result
-def _environment_supported(device: torch.device, with_sink: bool, padded_heads: bool) -> bool:
-    """Device and installed FA4 capabilities are stable for the lifetime of a compiled graph.
+def _environment_supported(device: torch.device) -> bool:
+    """Device and installed CuTeDSL capabilities are stable for the lifetime of a compiled graph.
 
     Do not pass tensors or hide model sizes/determinism here: the caller guards those.
     """
     if not runs_sm100_kernels(torch.cuda.get_device_capability(device)):
         return False
-    return _fa4_available(with_sink, padded_heads=padded_heads)
+    return _cutedsl_available()
 
 
 def is_supported(query, attention_sink, share_kv, query_rope) -> bool:
-    """Guard tensor metadata; inspect optional FA4 features without tracing its launcher."""
+    """Guard tensor metadata; inspect CuTeDSL availability without tracing its launcher."""
     if query.device.type != "cuda" or _metadata_violation(query, share_kv, query_rope) is not None:
         return False
-    # FA4 requires a unit leading stride. Its contiguous repair skips singleton views,
-    # which PyTorch considers contiguous even when their stride is not one.
-    if attention_sink is not None and attention_sink.numel() == 1 and attention_sink.stride(0) != 1:
-        return False
-    # An explicit branch guards symbolic head counts and passes a concrete bool to the probe.
-    padded_heads = False if query.shape[1] == 128 else True  # noqa: SIM211
-    return _environment_supported(query.device, attention_sink is not None, padded_heads)
+    return _environment_supported(query.device)
 
 
-def _check_backward_mode() -> None:
-    if torch.are_deterministic_algorithms_enabled():
-        message = (
-            "CuTe gather attention does not support deterministic backward; "
-            "use kernel_options={'backend': 'triton'} for the forward call."
-        )
-        if torch.is_deterministic_algorithms_warn_only_enabled():
-            warnings.warn(message, stacklevel=2)
-        else:
-            raise RuntimeError(message)
-
-
-def _sparse_mla_operands(query, kv, query_rope, kv_rope):
-    # The exact same latent KV operand contributes both score and value gradients.
-    return {"qv": query, "v": kv, "q": query_rope, "k": kv_rope}
-
-
-def _sequence_major(tensor, packed):
+def _sequence_major(tensor: torch.Tensor | None, packed: bool) -> torch.Tensor | None:
     if tensor is None:
         return None
     native = tensor.permute(0, 2, 1, 3)
     return native.squeeze(0) if packed else native
+
+
+def _ensure_mla_aligned(tensor: torch.Tensor | None) -> torch.Tensor | None:
+    """Keep zero-copy aligned views; clone any layout violating the 16-byte TMA contract."""
+    return None if tensor is None else normalize_tma_tensor(tensor)
 
 
 def _prepare_inputs(
@@ -148,6 +103,7 @@ def _prepare_inputs(
     from .indices import build_gather_indices
     from .packed_kv import launch_pack_kv
 
+    sliding_window_size = min(sliding_window_size, query.shape[2])
     indices = build_gather_indices(
         kv_indices,
         cu_seqlens,
@@ -206,13 +162,11 @@ def _launch_forward(
         raise ValueError(f"CuTe backend requires {SM100_KERNELS_REQUIREMENT}.")
     if (violation := _metadata_violation(query, share_kv, query_rope, report_heads=True)) is not None:
         raise violation
-    from flash_attn.cute.interface import _flash_attn_fwd
+    from . import warpdrive_mla_fwd
 
     q, kv, indices, cu_q, cu_kv = _prepare_inputs(
         query, local_kv, sparse_kv, kv_indices, cu_seqlens, cu_seqlens_k, sliding_window_size
     )
-    # FA4 decides which tape to allocate from requires_grad, not grad mode. AOT can
-    # supply detached inputs to this opaque launcher; mark a private view explicitly.
     q_rope = _sequence_major(query_rope, cu_seqlens is not None)
     kv_rope = None
     if query_rope is not None:
@@ -223,26 +177,52 @@ def _launch_forward(
         else:
             from .packed_kv import launch_pack_kv
 
-            kv_rope, _, _ = launch_pack_kv(local_rope, sparse_rope, cu_seqlens, cu_seqlens_k)
-    operands = _sparse_mla_operands(q, kv, q_rope, kv_rope)
-    operands = {name: None if tensor is None else tensor.detach() for name, tensor in operands.items()}
-    operands["qv"].requires_grad_(needs_backward)
-    out, lse, p, row_max, o_lo = _flash_attn_fwd(
-        **operands,
+            kv_rope, _, _ = launch_pack_kv(local_rope, sparse_rope, cu_seqlens, cu_seqlens_k, write_offsets=False)
+
+    if local_kv is None and sparse_kv.shape[2] == 0:
+        batch, heads, tokens, dim = query.shape
+        out = query.new_zeros((batch, tokens, heads, dim)).permute(0, 2, 1, 3).detach()
+        if attention_sink is None:
+            lse = query.new_full((batch, heads, tokens), float("-inf"), dtype=torch.float32)
+        else:
+            lse = (
+                attention_sink.detach()
+                .float()[None, :, None]
+                .expand(batch, heads, tokens)
+                .clone(memory_format=torch.contiguous_format)
+            )
+        return out, lse, (None, indices, cu_q, cu_kv, None, None, None, None, None, None)
+
+    q_in = _ensure_mla_aligned(q.detach())
+    kv_in = _ensure_mla_aligned(kv.detach())
+    q_rope_in = _ensure_mla_aligned(None if q_rope is None else q_rope.detach())
+    kv_rope_in = _ensure_mla_aligned(None if kv_rope is None else kv_rope.detach())
+    sink_in = None if attention_sink is None else attention_sink.detach().contiguous()
+    bwd_max = bwd_inv_sum = None
+    if needs_backward:
+        stats_shape = q_in.shape[:-1]
+        bwd_max = q_in.new_empty(stats_shape, dtype=torch.float32)
+        bwd_inv_sum = q_in.new_empty(stats_shape, dtype=torch.float32)
+    out, lse, p, row_max, o_lo = warpdrive_mla_fwd.sparse_mla_fwd(
+        q_in,
+        kv_in,
+        indices,
+        q_rope=q_rope_in,
+        k_rope=kv_rope_in,
+        softmax_scale=scale,
+        causal=False,
+        attention_sink=sink_in,
         cu_seqlens_q=cu_q,
         cu_seqlens_k=cu_kv,
-        gather_kv_indices=indices,
-        softmax_scale=scale,
-        learnable_sink=None if attention_sink is None else attention_sink.detach(),
-        causal=False,
-        pack_gqa=True,
-        return_lse=True,
-        gather_bwd_recompute_p=bwd_recompute_p,
+        bwd_recompute_p=True if not needs_backward else bwd_recompute_p,
+        save_o_lo=needs_backward,
+        bwd_max=bwd_max,
+        bwd_inv_sum=bwd_inv_sum,
     )
     if cu_seqlens is not None:
         out, lse = out.unsqueeze(0), lse.unsqueeze(0)
     return (
-        # Preserve FA4's sequence-major storage without making the custom Function
+        # Preserve sequence-major storage without making the custom Function
         # return a view. The fake advertises the same strides.
         out.permute(0, 2, 1, 3).detach(),
         lse.permute(0, 2, 1).contiguous(),
@@ -255,6 +235,8 @@ def _launch_forward(
             row_max,
             o_lo,
             None if local_kv is None else kv_rope,
+            bwd_max,
+            bwd_inv_sum,
         ),
     )
 
@@ -286,7 +268,6 @@ def _launch_backward(
     torch.Tensor | None,
 ]:
     if local_kv is None and sparse_kv.shape[2] == 0:
-        # FA4 forward returns no probability or residual state for an empty pool.
         return tuple(
             None if tensor is None else tensor.new_zeros(tensor.shape)
             for tensor in (
@@ -299,65 +280,76 @@ def _launch_backward(
                 attention_sink,
             )
         )
-    _check_backward_mode()
-    from flash_attn.cute.interface import _flash_attn_bwd_sparse_mla
-
+    from . import warpdrive_mla_bwd
     from .packed_kv import launch_unpack_kv
 
-    kv, indices, cu_q, cu_kv, p, row_max, o_lo, kv_rope = state
+    kv, indices, cu_q, cu_kv, p, row_max, o_lo, kv_rope, bwd_max, bwd_inv_sum = state
     if local_kv is None:
         kv = _sequence_major(sparse_kv, cu_seqlens is not None)
         kv_rope = _sequence_major(sparse_rope, cu_seqlens is not None)
-    q = query.permute(0, 2, 1, 3)
-    out = output.permute(0, 2, 1, 3)
-    dout = grad_output.permute(0, 2, 1, 3)
+    q = _sequence_major(query, cu_seqlens is not None)
+    out = _sequence_major(output, cu_seqlens is not None)
+    dout = _sequence_major(grad_output, cu_seqlens is not None)
     native_lse = lse.permute(0, 2, 1)
     if cu_seqlens is not None:
-        q = q.squeeze(0)
-        out, dout, native_lse = out.squeeze(0), dout.squeeze(0), native_lse.squeeze(0)
-    # FA4 writes each query-component gradient directly into its final-layout buffer.
-    grad_query = query.new_empty(query.shape)
-    native_grad_query = grad_query.permute(0, 2, 1, 3)
-    if cu_seqlens is not None:
-        native_grad_query = native_grad_query.squeeze(0)
-    grad_query_rope = None if query_rope is None else query_rope.new_empty(query_rope.shape)
-    _, dk, dv, _, dsink = _flash_attn_bwd_sparse_mla(
-        **_sparse_mla_operands(q, kv, _sequence_major(query_rope, cu_seqlens is not None), kv_rope),
-        out=out,
+        native_lse = native_lse.squeeze(0)
+
+    # Preallocate contiguous sequence-major storage for dQv and dQ so the backward
+    # kernel writes directly into the returned gradient view without an extra copy.
+    batch, heads, tokens, dim = query.shape
+    grad_query = query.new_empty((batch, tokens, heads, dim)).permute(0, 2, 1, 3).detach()
+    native_grad_query = _sequence_major(grad_query, cu_seqlens is not None)
+    grad_query_rope = None
+    native_grad_query_rope = None
+    if query_rope is not None:
+        rope_dim = query_rope.shape[-1]
+        grad_query_rope = query_rope.new_empty((batch, tokens, heads, rope_dim)).permute(0, 2, 1, 3).detach()
+        native_grad_query_rope = _sequence_major(grad_query_rope, cu_seqlens is not None)
+
+    _, dk, dv, _, dsink = warpdrive_mla_bwd.sparse_mla_bwd(
         dout=dout,
+        out=out,
+        qv=q,
+        v=kv,
         lse=native_lse,
+        gather_kv_indices=indices,
+        q=_sequence_major(query_rope, cu_seqlens is not None),
+        k=kv_rope,
         p=p,
         row_max=row_max,
         o_lo=o_lo,
-        gather_kv_indices=indices,
-        learnable_sink=attention_sink,
+        bwd_max=bwd_max,
+        bwd_inv_sum=bwd_inv_sum,
         softmax_scale=scale,
+        causal=False,
         cu_seqlens_q=cu_q,
         cu_seqlens_k=cu_kv,
+        live_cu_seqlens_q=cu_seqlens,
+        attention_sink=attention_sink,
         recompute_p=bwd_recompute_p,
+        deterministic=torch.are_deterministic_algorithms_enabled(),
         dqv=native_grad_query,
-        dq=_sequence_major(grad_query_rope, cu_seqlens is not None),
+        dq=native_grad_query_rope,
     )
 
-    # FA4 may return FP32 scatter accumulators. The public autograd wrapper normally
-    # casts these to each leaf's dtype; our opaque backward must do that explicitly.
     def split_grad(grad, local, sparse):
         if grad is None:
             return (
                 None if local is None else local.new_zeros(local.shape),
                 None if sparse is None else sparse.new_zeros(sparse.shape),
             )
-        grad = grad.to(sparse.dtype)
         if local is None:
             native = grad.unsqueeze(0) if cu_seqlens is not None else grad
-            return None, native.permute(0, 2, 1, 3).clone(memory_format=torch.contiguous_format)
+            return None, native.permute(0, 2, 1, 3).to(
+                dtype=sparse.dtype, memory_format=torch.contiguous_format, copy=True
+            )
         if cu_seqlens is None:
             grad = grad.permute(0, 2, 1, 3)
             return (
-                grad[:, :, : local.shape[2]].clone(memory_format=torch.contiguous_format),
-                grad[:, :, local.shape[2] :].clone(memory_format=torch.contiguous_format),
+                grad[:, :, : local.shape[2]].to(dtype=sparse.dtype, memory_format=torch.contiguous_format, copy=True),
+                grad[:, :, local.shape[2] :].to(dtype=sparse.dtype, memory_format=torch.contiguous_format, copy=True),
             )
-        return launch_unpack_kv(grad, local.shape, sparse.shape, cu_seqlens, cu_seqlens_k)
+        return launch_unpack_kv(grad, local.shape, sparse.shape, cu_seqlens, cu_seqlens_k, out_dtype=sparse.dtype)
 
     grad_local, grad_sparse = split_grad(dv, local_kv, sparse_kv)
     grad_local_rope, grad_sparse_rope = split_grad(dk, local_rope, sparse_rope)
