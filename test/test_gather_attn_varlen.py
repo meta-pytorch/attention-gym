@@ -16,9 +16,9 @@ def _device(backend):
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
     if backend == "cute":
-        pytest.importorskip("flash_attn.cute.interface")
+        pytest.importorskip("cutlass.cute")
         if not cuda_runs_sm100_kernels():
-            pytest.skip("FA4 gather requires an SM100-family GPU")
+            pytest.skip("CuTe gather requires an SM100-family GPU")
     return "cuda"
 
 
@@ -395,25 +395,25 @@ def test_reverse_map_preserves_local_selection_multiplicity(packed, dtype):
 
 
 def test_packed_cute_native_varlen_replays_offsets_and_gradients(monkeypatch):
-    """Packed calls must use FA4's native document-relative entry point, including replay."""
+    """Packed calls must use native warpdrive document-relative entry point, including replay."""
     _device("cute")
-    from flash_attn.cute import interface
+    from attn_gym.sparse.gather_attn.impl import warpdrive_mla_fwd
 
-    native = interface._flash_attn_fwd
+    native = warpdrive_mla_fwd.sparse_mla_fwd
     called = False
 
     @wraps(native)
-    def check_native(*args, **kwargs):
+    def check_native(q_latent, kv_latent, kv_indices, *args, **kwargs):
         nonlocal called
         called = True
-        assert kwargs["qv"].ndim == 3
-        assert kwargs["gather_kv_indices"].ndim == 2
+        assert q_latent.ndim == 3
+        assert kv_indices.ndim == 2
         assert kwargs["cu_seqlens_q"] is not None
         assert kwargs["cu_seqlens_k"] is not None
-        assert kwargs["q"] is None and kwargs["k"] is None
-        return native(*args, **kwargs)
+        assert kwargs["q_rope"] is None and kwargs["k_rope"] is None
+        return native(q_latent, kv_latent, kv_indices, *args, **kwargs)
 
-    monkeypatch.setattr(interface, "_flash_attn_fwd", check_native)
+    monkeypatch.setattr(warpdrive_mla_fwd, "sparse_mla_fwd", check_native)
     tensors, indices, cu_q, cu_k = _inputs("cuda", torch.bfloat16, head_dim=512, capacity=3)
     q, local, sparse, sink = tensors
     grad = torch.randn_like(q) * 0.2
@@ -458,18 +458,18 @@ def test_packed_cute_native_varlen_replays_offsets_and_gradients(monkeypatch):
 def test_packed_cute_query_batch_view_has_zero_copy_backward(monkeypatch):
     """Dropping the singleton batch must not allocate and copy a full query gradient."""
     _device("cute")
-    from flash_attn.cute import interface
+    from attn_gym.sparse.gather_attn.impl import warpdrive_mla_bwd
 
-    native = interface._flash_attn_bwd_sparse_mla
+    native = warpdrive_mla_bwd.sparse_mla_bwd
     native_gradients = []
 
     @wraps(native)
     def capture_gradient(*args, **kwargs):
         result = native(*args, **kwargs)
-        native_gradients.append(result[3])  # dQv in FA4's sequence-major layout.
+        native_gradients.append(result[3])  # dQv in sequence-major layout.
         return result
 
-    monkeypatch.setattr(interface, "_flash_attn_bwd_sparse_mla", capture_gradient)
+    monkeypatch.setattr(warpdrive_mla_bwd, "sparse_mla_bwd", capture_gradient)
     tensors, indices, cu_q, cu_k = _inputs("cuda", torch.bfloat16, head_dim=512)
     query, local, sparse, sink = tensors
     output = gather_attn(
@@ -487,3 +487,66 @@ def test_packed_cute_query_batch_view_has_zero_copy_backward(monkeypatch):
     native_gradient = native_gradients[0]
     torch.testing.assert_close(grad_query, native_gradient.transpose(0, 1).unsqueeze(0))
     assert grad_query.untyped_storage().data_ptr() == native_gradient.untyped_storage().data_ptr()
+
+
+def test_packed_cute_inactive_tail_nan_does_not_poison_dsink_and_misaligned_slice():
+    """Inactive packed capacity tail must not contaminate dSink; 1-elem-offset slices align safely."""
+    _device("cute")
+    cu = torch.tensor([0, 1], device="cuda", dtype=torch.int32)
+    q = torch.zeros((1, 1, 2, 512), device="cuda", dtype=torch.bfloat16)
+    loc = torch.ones((1, 1, 2, 512), device="cuda", dtype=torch.bfloat16)
+    sp = torch.ones((1, 1, 2, 512), device="cuda", dtype=torch.bfloat16)
+    idx = torch.zeros((1, 2, 1), device="cuda", dtype=torch.int32)
+    sink = torch.zeros((1,), device="cuda", dtype=torch.float32, requires_grad=True)
+
+    out1 = gather_attn(
+        q, loc, sp, idx, sink, sliding_window_size=1, cu_seqlens=cu, cu_seqlens_k=cu, kernel_options={"backend": "cute"}
+    )
+    (ds1,) = torch.autograd.grad(out1[:, :, :1].sum(), sink)
+
+    q_nan = q.clone()
+    loc_nan = loc.clone()
+    q_nan[:, :, 1] = float("nan")
+    loc_nan[:, :, 1] = float("nan")
+    sink2 = torch.zeros((1,), device="cuda", dtype=torch.float32, requires_grad=True)
+    out2 = gather_attn(
+        q_nan,
+        loc_nan,
+        sp,
+        idx,
+        sink2,
+        sliding_window_size=1,
+        cu_seqlens=cu,
+        cu_seqlens_k=cu,
+        kernel_options={"backend": "cute"},
+    )
+    (ds2,) = torch.autograd.grad(out2[:, :, :1].sum(), sink2)
+    assert torch.isfinite(ds2).all()
+    torch.testing.assert_close(ds1, ds2, atol=0, rtol=0)
+
+    # 1-element storage offset contiguous BF16 slice (data_ptr % 16 == 2) with 2 distinct keys so dQ != 0.
+    torch.manual_seed(0)
+    buf = torch.randn(513, device="cuda", dtype=torch.bfloat16)
+    q_off = buf[1:].view(1, 1, 1, 512).requires_grad_()
+    assert q_off.is_contiguous() and q_off.data_ptr() % 16 == 2
+    sp_off = torch.randn((1, 1, 2, 512), device="cuda", dtype=torch.bfloat16)
+    idx2 = torch.tensor([[[0, 1]]], device="cuda", dtype=torch.int32)
+    out_off = gather_attn(q_off, None, sp_off, idx2, sliding_window_size=0, kernel_options={"backend": "cute"})
+    q_ref = q_off.detach().clone().requires_grad_()
+    out_ref = gather_attn(q_ref, None, sp_off, idx2, sliding_window_size=0, impl="reference")
+    torch.testing.assert_close(out_off, out_ref, rtol=3e-2, atol=2e-2)
+    grad_out = torch.randn_like(out_off)
+    (dq_off,) = torch.autograd.grad(out_off, q_off, grad_out)
+    (dq_ref,) = torch.autograd.grad(out_ref, q_ref, grad_out)
+    assert dq_ref.abs().max() > 0
+    torch.testing.assert_close(dq_off, dq_ref, rtol=5e-2, atol=5e-2)
+
+    # Contiguous tensor whose size-1 outer batch stride is 1 (fails TMA 16B outer-stride check unless cloned).
+    q_base = torch.randn((1, 2, 3, 512), device="cuda", dtype=torch.bfloat16)
+    q_bad_outer = q_base.as_strided((1, 2, 3, 512), (1, 1536, 512, 1))
+    assert q_bad_outer.is_contiguous() and q_bad_outer.stride(0) == 1
+    sp3 = torch.randn((1, 1, 4, 512), device="cuda", dtype=torch.bfloat16)
+    idx3 = torch.tensor([[[0, 1], [1, 2], [2, 3]]], device="cuda", dtype=torch.int32)
+    out_outer = gather_attn(q_bad_outer, None, sp3, idx3, sliding_window_size=0, kernel_options={"backend": "cute"})
+    out_outer_ref = gather_attn(q_base, None, sp3, idx3, sliding_window_size=0, impl="reference")
+    torch.testing.assert_close(out_outer, out_outer_ref, rtol=3e-2, atol=2e-2)

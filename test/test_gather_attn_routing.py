@@ -1,7 +1,6 @@
 """CPU-only dispatch coverage using CUDA fake tensors, without launching kernels."""
 
 import sys
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -15,8 +14,8 @@ from attn_gym.sparse.gather_attn.impl import cute
 
 
 @pytest.fixture(autouse=True)
-def clear_fa4_probe():
-    probe = cute._fa4_available
+def clear_cutedsl_probe():
+    probe = cute._cutedsl_available
     probe.cache_clear()
     yield
     probe.cache_clear()
@@ -35,22 +34,30 @@ def cuda_inputs():
 
 
 @pytest.fixture(params=[(10, 0), (10, 3), (10, 7)], ids=["sm100", "sm103", "sm107"])
-def fa4_available(monkeypatch, request):
+def cutedsl_available(monkeypatch, request):
     monkeypatch.setattr(cute, "device_runs_sm100_kernels", lambda device: arch.runs_sm100_kernels(request.param))
     monkeypatch.setattr(arch, "cutedsl_targets_rubin", lambda: True)
     available = Mock(return_value=True)
-    monkeypatch.setattr(cute, "_fa4_available", available)
+    monkeypatch.setattr(cute, "_cutedsl_available", available)
     return available
 
 
 @pytest.mark.parametrize("rope_dim", [0, 64], ids=["bare", "paired"])
 @pytest.mark.parametrize("heads", [1, 24, 64, 96, 127, 128])
-def test_default_prefers_cute(cuda_inputs, fa4_available, heads, rope_dim):
+def test_default_prefers_cute(cuda_inputs, cutedsl_available, heads, rope_dim):
     query = cuda_inputs["query"][:, :heads]
     sink = cuda_inputs["attention_sink"][:heads]
     rope = query[..., :rope_dim] if rope_dim else None
     assert _select_backend(query, sink, True, num_keys=6, query_rope=rope) == "cute"
-    fa4_available.assert_called_once_with(True, padded_heads=heads != 128)
+    cutedsl_available.assert_called_once_with()
+
+
+@pytest.mark.parametrize("rope_dim", [0, 64], ids=["bare", "paired"])
+def test_deterministic_mode_keeps_cute(cuda_inputs, cutedsl_available, monkeypatch, rope_dim):
+    monkeypatch.setattr(torch, "are_deterministic_algorithms_enabled", lambda: True)
+    query = cuda_inputs["query"]
+    rope = query[..., :rope_dim] if rope_dim else None
+    assert _select_backend(query, cuda_inputs["attention_sink"], True, num_keys=6, query_rope=rope) == "cute"
 
 
 @pytest.mark.parametrize(
@@ -66,13 +73,13 @@ def test_default_prefers_cute(cuda_inputs, fa4_available, heads, rope_dim):
         (128, 512, torch.bfloat16, 1, (10, 7)),  # with a CuTeDSL that cannot target SM107
     ],
 )
-def test_unsupported_metadata_uses_triton(monkeypatch, fa4_available, heads, head_dim, dtype, kv_heads, capability):
+def test_unsupported_metadata_uses_triton(monkeypatch, cutedsl_available, heads, head_dim, dtype, kv_heads, capability):
     monkeypatch.setattr(cute, "device_runs_sm100_kernels", lambda device: arch.runs_sm100_kernels(capability))
     monkeypatch.setattr(arch, "cutedsl_targets_rubin", lambda: False)
     with FakeTensorMode():
         query = torch.empty(1, heads, 8, head_dim, device="cuda", dtype=dtype)
     assert _select_backend(query, None, kv_heads == 1, num_keys=6) == "triton"
-    fa4_available.assert_not_called()
+    cutedsl_available.assert_not_called()
 
 
 def test_compiled_fallback_keeps_unsupported_head_counts_dynamic(cuda_inputs):
@@ -84,23 +91,21 @@ def test_compiled_fallback_keeps_unsupported_head_counts_dynamic(cuda_inputs):
 
 
 @pytest.mark.parametrize("rope_dim", [0, 64], ids=["bare", "paired"])
-@pytest.mark.parametrize("constraint", ["deterministic", "missing_fa4", "empty_keys"])
-def test_auto_fallback_selects_triton(cuda_inputs, fa4_available, monkeypatch, constraint, rope_dim):
-    if constraint == "deterministic":
-        monkeypatch.setattr(torch, "are_deterministic_algorithms_enabled", lambda: True)
-    elif constraint == "missing_fa4":
-        fa4_available.return_value = False
+@pytest.mark.parametrize("constraint", ["missing_cutedsl", "empty_keys"])
+def test_auto_fallback_selects_triton(cuda_inputs, cutedsl_available, constraint, rope_dim):
+    if constraint == "missing_cutedsl":
+        cutedsl_available.return_value = False
     num_keys = 0 if constraint == "empty_keys" else 6
     query = cuda_inputs["query"]
     rope = query[..., :rope_dim] if rope_dim else None
     assert _select_backend(query, cuda_inputs["attention_sink"], True, num_keys=num_keys, query_rope=rope) == "triton"
-    if constraint != "missing_fa4":
-        fa4_available.assert_not_called()
+    if constraint != "missing_cutedsl":
+        cutedsl_available.assert_not_called()
 
 
 @pytest.mark.parametrize("rope_dim", [0, 64], ids=["bare", "paired"])
 @pytest.mark.parametrize("backend", [None, "triton", "cute"])
-def test_fused_fake_outputs_have_no_cpu_bookkeeping(cuda_inputs, fa4_available, backend, rope_dim):
+def test_fused_fake_outputs_have_no_cpu_bookkeeping(cuda_inputs, cutedsl_available, backend, rope_dim):
     """Common output metadata is CUDA-only, so Inductor can capture the opaque boundary."""
     options = None if backend is None else {"backend": backend}
     inputs = cuda_inputs.copy()
@@ -128,16 +133,14 @@ def test_backend_request_is_forwarded(cuda_inputs, monkeypatch, backend):
 
 
 @pytest.mark.parametrize("recorded", [True, False], ids=["train", "no-grad"])
-@pytest.mark.parametrize("route", ["explicit", "missing-fa4", "deterministic", "grouped"])
+@pytest.mark.parametrize("route", ["explicit", "unsupported-arch", "grouped"])
 def test_triton_rejects_saved_probabilities_when_autograd_records(cuda_inputs, monkeypatch, route, recorded):
     """Triton has no saved-P backward. A call without a tape saves nothing, so it still runs."""
     options = {"bwd_recompute_p": False}
     if route == "explicit":
         options["backend"] = "triton"
-    elif route == "missing-fa4":
+    elif route == "unsupported-arch":
         monkeypatch.setattr(cute, "_environment_supported", lambda *args: False)
-    elif route == "deterministic":
-        monkeypatch.setattr(torch, "are_deterministic_algorithms_enabled", lambda: True)
     else:
         # Separate values run on the grouped schedule, which takes narrower heads.
         narrow = {name: x[..., :256] for name, x in cuda_inputs.items() if name in ("query", "local_kv", "sparse_kv")}
@@ -152,12 +155,9 @@ def test_triton_rejects_saved_probabilities_when_autograd_records(cuda_inputs, m
             assert gather_attn(**cuda_inputs, kernel_options=options).shape == query.shape
 
 
-@pytest.mark.parametrize("fallback", ["missing-fa4", "deterministic"])
-def test_auto_fallback_reserves_only_triton_tape(monkeypatch, fallback):
-    """A fallback must not retain the GB-sized FA4 tape it will never consume."""
+def test_auto_fallback_reserves_only_triton_tape(monkeypatch):
+    """A Triton fallback must not retain the GB-sized CuTe tape it will never consume."""
     monkeypatch.setattr(cute, "_environment_supported", lambda *args: False)
-    if fallback == "deterministic":
-        monkeypatch.setattr(torch, "are_deterministic_algorithms_enabled", lambda: True)
     saved = []
 
     def save(tensor):
@@ -179,7 +179,7 @@ def test_auto_fallback_reserves_only_triton_tape(monkeypatch, fallback):
     assert len(maps) == 2
     assert all(t.device.type == "cuda" for t in saved)
     assert sum(t.numel() * t.element_size() for t in maps) == (8192 * 32 + 8192 + 1) * 4
-    # Q, local KV, sparse KV, output only: no additional BF16 FA4 KV/residual/P buffers.
+    # Q, local KV, sparse KV, output only: no additional BF16 CuTe KV/residual/P buffers.
     assert sum(t.dtype == torch.bfloat16 for t in saved) == 4
 
 
@@ -197,7 +197,7 @@ def test_reverse_map_tape_widths(tokens, offset_dtype):
     assert (queries.dtype, offsets.dtype) == (torch.int32, offset_dtype)
 
 
-def test_reference_implementation_is_honored(cuda_inputs, fa4_available, monkeypatch):
+def test_reference_implementation_is_honored(cuda_inputs, cutedsl_available, monkeypatch):
     from attn_gym.sparse.gather_attn.impl import reference
 
     query = cuda_inputs["query"]
@@ -205,89 +205,30 @@ def test_reference_implementation_is_honored(cuda_inputs, fa4_available, monkeyp
     monkeypatch.setattr(reference, "gather_attn", launch)
     assert gather_attn(**cuda_inputs, impl=Impl.REFERENCE) is query
     launch.assert_called_once()
-    fa4_available.assert_not_called()
+    cutedsl_available.assert_not_called()
 
 
-def test_invalid_inputs_are_not_hidden(cuda_inputs, fa4_available):
+def test_invalid_inputs_are_not_hidden(cuda_inputs, cutedsl_available):
     """Backend selection reads metadata before the forward operator checks it, so a malformed
-    call may probe FA4; whichever backend it picks, the operator still reports the input."""
+    call may probe CuTeDSL; whichever backend it picks, the operator still reports the input."""
     with pytest.raises(ValueError, match="sliding_window_size must be non-negative"):
         gather_attn(**cuda_inputs, sliding_window_size=-1)
 
 
-def test_missing_fa4_import(monkeypatch):
-    monkeypatch.setitem(sys.modules, "flash_attn.cute.interface", None)
-    assert not cute._fa4_available(with_sink=False)
+def test_missing_cutedsl_import(monkeypatch):
+    monkeypatch.setitem(sys.modules, "cutlass.cute", None)
+    assert not cute._cutedsl_available()
 
 
-@pytest.mark.parametrize("supports_sink", [False, True])
-def test_fa4_sink_feature_probe(monkeypatch, supports_sink):
-    def current_kernel(learnable_sink):
-        pass
-
-    def old_kernel():
-        pass
-
-    monkeypatch.setitem(sys.modules, "flash_attn.cute.interface", SimpleNamespace(flash_attn_func=Mock()))
-    monkeypatch.setitem(
-        sys.modules,
-        "flash_attn.cute.flash_fwd_mla_sm100",
-        SimpleNamespace(
-            FlashAttentionMLAForwardSm100=SimpleNamespace(__call__=current_kernel if supports_sink else old_kernel)
-        ),
-    )
-    assert cute._fa4_available(with_sink=True) is supports_sink
-
-
-def test_missing_sink_feature_uses_triton(cuda_inputs, fa4_available):
-    fa4_available.side_effect = lambda with_sink, **kwargs: not with_sink
-    assert (
-        _select_backend(
-            cuda_inputs["query"],
-            cuda_inputs["attention_sink"],
-            True,
-            num_keys=6,
-        )
-        == "triton"
-    )
-    assert _select_backend(cuda_inputs["query"], None, True, num_keys=6) == "cute"
-
-
-@pytest.mark.parametrize("heads,expected", [(1, "triton"), (64, "triton"), (128, "cute")])
-def test_old_fa4_head_limit(cuda_inputs, fa4_available, heads, expected):
-    fa4_available.side_effect = lambda with_sink, *, padded_heads: not padded_heads
-    query = cuda_inputs["query"][:, :heads]
-    assert _select_backend(query, None, True, num_keys=6) == expected
-
-
-def test_singleton_strided_sink_uses_triton(cuda_inputs, fa4_available):
+def test_singleton_strided_sink_supported_by_cute(cuda_inputs, cutedsl_available):
     query = cuda_inputs["query"][:, :1]
     sink = cuda_inputs["attention_sink"][::2][:1]
     assert sink.is_contiguous() and sink.stride(0) == 2
-    assert _select_backend(query, sink, True, num_keys=6) == "triton"
-    fa4_available.assert_not_called()
-
-
-def test_probe_old_fa4_head_limit(monkeypatch):
-    monkeypatch.setitem(sys.modules, "flash_attn.cute.interface", SimpleNamespace(flash_attn_func=Mock()))
-    monkeypatch.setitem(sys.modules, "flash_attn.cute.pack_gqa", None)
-    monkeypatch.setitem(sys.modules, "flash_attn.cute.config", None)
-    assert cute._fa4_available(False)
-    assert not cute._fa4_available(False, padded_heads=True)
-
-
-@pytest.mark.parametrize("module", ["flash_attn.cute.pack_gqa", "flash_attn.cute.config"])
-def test_probe_finds_head_padding_in_either_fa4_module(monkeypatch, module):
-    """FA4 moved sparse_mla_qhead_tile from pack_gqa to config; both releases pad heads."""
-    monkeypatch.setitem(sys.modules, "flash_attn.cute.interface", SimpleNamespace(flash_attn_func=Mock()))
-    for name in ("flash_attn.cute.pack_gqa", "flash_attn.cute.config"):
-        monkeypatch.setitem(sys.modules, name, SimpleNamespace())
-    monkeypatch.setitem(sys.modules, module, SimpleNamespace(sparse_mla_qhead_tile=Mock()))
-    assert cute._fa4_available(False, padded_heads=True)
+    assert _select_backend(query, sink, True, num_keys=6) == "cute"
 
 
 def test_reference_does_not_require_kernel_dependencies():
-    """Importing the shared schemas must not import Triton or FA4 for CPU users."""
+    """Importing the shared schemas must not import Triton, CuTeDSL, or flash_attn for CPU users."""
     import subprocess
 
     subprocess.run(
@@ -298,6 +239,7 @@ def test_reference_does_not_require_kernel_dependencies():
 import sys
 import torch
 sys.modules['triton'] = None
+sys.modules['cutlass'] = None
 sys.modules['flash_attn'] = None
 from attn_gym.sparse import gather_attn
 q = torch.ones(1, 1, 1, 2)
@@ -311,3 +253,61 @@ torch.testing.assert_close(actual, q)
         text=True,
         timeout=30,
     )
+
+
+def test_gather_attn_backward_ignores_post_forward_option_mutation(cuda_inputs, monkeypatch):
+    """Mutating caller's kernel_options after forward must not alter backward's policy."""
+    import importlib
+
+    gather_impl = importlib.import_module("attn_gym.sparse.gather_attn.impl")
+    ops = importlib.import_module("attn_gym.sparse.gather_attn.impl.ops")
+
+    seen = []
+    real_bwd = ops._gather_attn_bwd_op
+
+    def spy_bwd(*args, **kwargs):
+        # args[14] is backend, args[15] is bwd_recompute_p
+        seen.append((args[14], args[15]))
+        return real_bwd(*args, **kwargs)
+
+    monkeypatch.setattr(ops, "_gather_attn_bwd_op", spy_bwd)
+    monkeypatch.setattr(gather_impl, "_gather_attn_bwd_op", spy_bwd)
+    options = {"backend": "triton", "bwd_recompute_p": True}
+    query = cuda_inputs["query"].detach().requires_grad_()
+    out = gather_attn(
+        query, cuda_inputs["local_kv"], cuda_inputs["sparse_kv"], cuda_inputs["kv_indices"], kernel_options=options
+    )
+    options["backend"] = "cute"
+    options["bwd_recompute_p"] = False
+    out.sum().backward()
+    assert seen == [("triton", True)]
+
+
+def test_gather_attn_fake_clamps_sliding_window_to_tokens():
+    """Fake metadata clamps sliding_window_size to query tokens, matching CuTe's forward tape."""
+    from attn_gym.sparse.gather_attn.impl import ops
+
+    batch, heads, tokens, dim = 1, 16, 4, 512
+    q = torch.randn(batch, heads, tokens, dim, device="meta", dtype=torch.bfloat16)
+    kv = torch.randn(batch, 1, tokens, dim, device="meta", dtype=torch.bfloat16)
+    idx = torch.zeros(batch, tokens, 1, device="meta", dtype=torch.int32)
+    _, _, state = ops._gather_attn_fwd_metadata(
+        q,
+        kv,
+        kv,
+        idx,
+        None,
+        None,
+        None,
+        sliding_window_size=256,
+        share_kv=True,
+        scale=1.0,
+        needs_backward=True,
+        backend="cute",
+        bwd_recompute_p=False,
+        autotune=False,
+    )
+    # state[1] is saved indices (*prefix, width); state[4] is saved P (*prefix, heads, width).
+    # Clamped window min(256, 4) + 1 = 5 pads to width=128, not (256+1)->384.
+    assert state[1].shape == (batch, tokens, 128)
+    assert state[4].shape == (batch, tokens, heads, 128)
