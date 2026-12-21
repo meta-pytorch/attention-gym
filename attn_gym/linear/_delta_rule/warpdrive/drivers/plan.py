@@ -470,14 +470,18 @@ def chain_buffers(
     summary_scheduler: bool = True,
     state_x: torch.Tensor | None = None,
     state_m: torch.Tensor | None = None,
+    piece_table: torch.Tensor | None = None,
 ) -> dict:
     """Piece table, work-item tables, scheduler rings and FP32 piece states of an exact chain
     of ``piece_slots`` slots (``PieceTable.slots``). ``state_x`` and ``state_m`` place the
     piece entry states and transitions in buffers the caller keeps (``saved_state_views``):
     those a forward saves for its backward, or the backward reading them, which then builds no
-    ``H`` (NOTE [Piece entry states] in ``drivers.kda``)."""
+    ``H`` (NOTE [Piece entry states] in ``drivers.kda``). ``piece_table`` places the table in the
+    caller's int32 buffer of ``piece_table_layout(...).nbytes // 4`` words, which the caller zeroes
+    before each launch."""
     table = piece_table_layout(num_seqs, piece_slots, heads_out)
-    piece_table = torch.zeros(table.nbytes // 4, dtype=torch.int32, device=device)
+    if piece_table is None:
+        piece_table = torch.zeros(table.nbytes // 4, dtype=torch.int32, device=device)
 
     def words(offset: int, count: int) -> torch.Tensor:
         return piece_table[offset // 4 : offset // 4 + count]

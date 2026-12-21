@@ -8,6 +8,8 @@ from functools import partial
 
 import torch
 
+from attn_gym.linear._delta_rule.paged_call import paged_output_rows
+from attn_gym.linear._delta_rule.paged_state import PagedState, validate_paged_output_storage, validate_pool_aliasing
 from attn_gym.linear._delta_rule.replay import replay_paged_chunk_forward
 from attn_gym.linear._delta_rule.span import pack_dense_batch
 from attn_gym.linear._delta_rule.state_checkpoints import state_checkpoint_op_args
@@ -23,6 +25,7 @@ from attn_gym.linear.kda.impl.warpdrive_ops import (
     chunk_warpdrive_packed_fwd_op,
     chunk_warpdrive_packed_fwd_paged_op,
     chunk_warpdrive_packed_local_bwd_op,
+    plan_paged_forward,
     validate_warpdrive_available,
 )
 from attn_gym.linear.kda.validation import cast_to_kernel_dtypes
@@ -279,13 +282,7 @@ def paged_chunk_forward(
     replay-backed decode and prefill; ``batch_invariant`` pins the plans of both. A validated
     caller-owned ``out`` receives the output: the plain paged forward stores into it when the
     kernels run in its dtype, other paths copy into it."""
-    require_inference_only(
-        (q, k, value, gate, beta, state_cache, *(replay_state or ())),
-        "paged_chunk_kda is inference-only; call under torch.no_grad() or torch.inference_mode()",
-    )
-    if not torch.compiler.is_compiling():
-        validate_warpdrive_available(q)
-    validate_warpdrive_constraints(q, value)
+    _validate_paged_forward(q, value, (q, k, value, gate, beta, state_cache, *(replay_state or ())))
     options = {"intra_chunk_dtypes": intra_chunk_dtypes, "batch_invariant": batch_invariant}
     return replay_paged_chunk_forward(
         q,
@@ -349,4 +346,173 @@ def _paged_chunk_state_forward(
     return output
 
 
-__all__ = ["chunk_forward", "paged_chunk_forward"]
+def _validate_paged_forward(q: torch.Tensor, value: torch.Tensor, inputs: tuple[torch.Tensor | None, ...]) -> None:
+    require_inference_only(inputs, _INFERENCE_ONLY)
+    if not torch.compiler.is_compiling():
+        validate_warpdrive_available(q)
+    validate_warpdrive_constraints(q, value)
+
+
+_INFERENCE_ONLY = "paged_chunk_kda is inference-only; call under torch.no_grad() or torch.inference_mode()"
+# The arguments a planned call must lay out like its plan, in the order of ``paged_chunk_kda``.
+_PLAN_ARGS = (
+    "q",
+    "k",
+    "v",
+    "gate",
+    "beta",
+    "state_cache",
+    "state_indices",
+    "cu_seqlens",
+    "has_initial_state",
+    "state_checkpoints",
+    "out",
+)
+_PLAN_TYPES = (torch.Tensor, torch.nn.Parameter)
+
+
+def _require_eager_plan() -> None:
+    """Plans launch the kernels directly, which neither torch.compile nor a dispatch mode sees."""
+    if torch.compiler.is_compiling() or torch._C._len_torch_dispatch_stack():
+        raise RuntimeError("paged_chunk_kda plans run eagerly, outside torch.compile and dispatch modes")
+
+
+def _plannable(tensor: torch.Tensor) -> bool:
+    """Plans hand storage to the kernels without the dispatcher, so they take only exact strided
+    tensors whose storage holds their values: no lazy negation."""
+    return type(tensor) in _PLAN_TYPES and tensor.layout == torch.strided and not tensor.is_neg()
+
+
+def _layout(arg):
+    """Type, shape, strides, dtype, device and base alignment of a plannable tensor or each tensor of
+    a container, else the typed value; ``None`` for another tensor, which matches no plan. The
+    residue matches the launch-contract memo (``contract._ALIGNMENT_RESIDUE``)."""
+    if isinstance(arg, tuple):
+        return type(arg), *map(_layout, arg)
+    if not isinstance(arg, torch.Tensor):
+        return type(arg), arg
+    if not _plannable(arg):
+        return None
+    return type(arg), arg.shape, arg.stride(), arg.dtype, arg.device, arg.data_ptr() % 128
+
+
+def require_plannable(args: tuple) -> None:
+    """Raise unless ``paged_chunk_kda_plan`` can plan arguments ``args`` (in ``_PLAN_ARGS`` order)
+    before reading them: eagerly, and only ``_plannable`` tensors."""
+    _require_eager_plan()
+    for name, arg in zip(_PLAN_ARGS, args):
+        for tensor in arg if isinstance(arg, tuple) else (arg,):
+            if isinstance(tensor, torch.Tensor) and not _plannable(tensor):
+                raise ValueError(
+                    "paged_chunk_kda_plan takes only strided torch.Tensor and nn.Parameter arguments without "
+                    f"lazy negation; {name} is not"
+                )
+
+
+class PagedChunkKdaPlan:
+    """A validated warpdrive launch of one ``paged_chunk_kda`` call layout, built by
+    :func:`~attn_gym.linear.paged_chunk_kda_plan` and run by ``paged_chunk_kda(..., plan=plan)``.
+
+    The plan owns the launch's scratch, allocated on the stream that built it. Its calls must be
+    stream-ordered (CUDA graph replays count as calls); use one plan per concurrent stream. Before a
+    first call on another stream, make that stream wait on the building stream. Keep the plan alive
+    until its last call's work completes, and as long as any graph that captured a call.
+    """
+
+    def __init__(self, launch, layouts: tuple, scale: float, device: int) -> None:
+        self._launch, self._layouts, self._scale, self._device = launch, layouts, scale, device
+
+    def _run(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        gate: torch.Tensor,
+        beta: torch.Tensor,
+        state_cache: torch.Tensor,
+        state_indices: torch.Tensor,
+        cu_seqlens: torch.Tensor | None,
+        has_initial_state: torch.Tensor | None,
+        state_checkpoints: StateCheckpoints | None,
+        out: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Check the call against the plan, then launch it on the current stream."""
+        _require_eager_plan()
+        args = (q, k, v, gate, beta, state_cache, state_indices, cu_seqlens, has_initial_state, state_checkpoints, out)
+        layouts = tuple(map(_layout, args))
+        if layouts != self._layouts:
+            name = next(name for name, got, want in zip(_PLAN_ARGS, layouts, self._layouts) if got != want)
+            raise ValueError(f"{name} does not match the plan")
+        mutated = (state_cache,) if state_checkpoints is None else (state_cache, state_checkpoints.state_pool)
+        require_inference_only((q, k, v, gate, beta, *mutated), _INFERENCE_ONLY)
+        # The normal path's address checks (``validate_paged_chunk_call``, ``validate_paged_operator_call``).
+        state = PagedState(state_cache, state_indices, has_initial_state, state_checkpoints)
+        read_only = (q, k, v, gate, beta, cu_seqlens)
+        validate_pool_aliasing(state_cache, read_only + state.routing)
+        if out is None:
+            out = v.new_empty(v.shape)
+            rows = out[0]
+        else:
+            rows = paged_output_rows(out, v, q.dtype)
+            validate_paged_output_storage(rows, read_only + state.operands)
+        with torch.cuda.device(self._device):
+            self._launch(
+                q[0],
+                k[0],
+                v[0],
+                gate[0],
+                beta[0],
+                rows,
+                cu_seqlens,
+                state_cache,
+                state_indices,
+                state.byte_mask,
+                state_checkpoints,
+                self._scale,
+            )
+        torch.autograd.graph.increment_version((*mutated, out))
+        return out
+
+
+def paged_chunk_plan(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    value: torch.Tensor,
+    gate: torch.Tensor,
+    beta: torch.Tensor,
+    state_cache: torch.Tensor,
+    state_indices: torch.Tensor,
+    *,
+    cu_seqlens: torch.Tensor | None,
+    has_initial_state: torch.Tensor | None,
+    scale: float,
+    state_checkpoints: StateCheckpoints | None,
+    intra_chunk_dtypes: str,
+    batch_invariant: bool,
+    out: torch.Tensor | None,
+) -> PagedChunkKdaPlan:
+    """Plan the plain paged forward of a validated, ``require_plannable`` call like
+    ``paged_chunk_forward`` without running it. Raises ``ValueError``, before allocating anything,
+    unless the kernels read every operand as given: no cast, copy or dense-batch packing."""
+    _validate_paged_forward(q, value, (q, k, value, gate, beta, state_cache))
+    if cu_seqlens is None:
+        raise ValueError("paged_chunk_kda_plan needs cu_seqlens: dense batches are packed into a copy")
+    state = PagedState(state_cache, state_indices, has_initial_state, state_checkpoints)
+    validate_pool_aliasing(state_cache, (q, k, value, gate, beta, cu_seqlens) + state.routing)
+    launch = plan_paged_forward(
+        q,
+        k,
+        value,
+        gate,
+        beta,
+        cu_seqlens,
+        state,
+        intra_chunk_dtypes=intra_chunk_dtypes,
+        batch_invariant=batch_invariant,
+        out=None if out is None else paged_output_rows(out, value, q.dtype),
+    )
+    args = (q, k, value, gate, beta, state_cache, state_indices, cu_seqlens, has_initial_state, state_checkpoints, out)
+    return PagedChunkKdaPlan(launch, tuple(map(_layout, args)), scale, q.get_device())
+
+
+__all__ = ["PagedChunkKdaPlan", "chunk_forward", "paged_chunk_forward", "paged_chunk_plan", "require_plannable"]

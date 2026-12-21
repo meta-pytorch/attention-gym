@@ -15,10 +15,12 @@ and the naive oracles in
 from attn_gym.linear._lazy import lazy_exports
 from attn_gym.linear.kda.api import (
     KernelOptions,
+    PagedChunkKdaPlan,
     ReplayState,
     chunk_kda,
     copy_replay_tails,
     paged_chunk_kda,
+    paged_chunk_kda_plan,
     recurrent_kda,
     recurrent_kda_decode,
 )
@@ -55,6 +57,7 @@ __getattr__ = lazy_exports(__name__, _BACKEND_EXPORTS | _SHORT_CONV_BC, requirem
 __all__ = sorted(  # noqa: PLE0605 -- backend exports resolve lazily
     [
         "KernelOptions",
+        "PagedChunkKdaPlan",
         "ReplayState",
         "MAX_GATE_LOWER_BOUND_MAGNITUDE",
         "WARPDRIVE_MAX_GATE_LOWER_BOUND_MAGNITUDE",
@@ -65,6 +68,7 @@ __all__ = sorted(  # noqa: PLE0605 -- backend exports resolve lazily
         "mask_inactive_token_gradients",
         "mask_inactive_tokens",
         "paged_chunk_kda",
+        "paged_chunk_kda_plan",
         "recurrent_kda",
         "recurrent_kda_decode",
         *_BACKEND_EXPORTS,
