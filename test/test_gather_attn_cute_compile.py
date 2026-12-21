@@ -504,3 +504,59 @@ def test_compiled_deterministic_fixed_length_occurrence_int64_indices(cute_launc
             assert torch.equal(g1, gr)
     finally:
         torch.use_deterministic_algorithms(enabled, warn_only=old_warn)
+
+
+def test_compiled_training_with_auto_ds_chunking(monkeypatch, cute_launches):
+    """Fullgraph dynamic torch.compile training matches eager when dS auto-chunking splits backward."""
+    import importlib
+
+    bwd_mod = importlib.import_module("attn_gym.sparse.gather_attn.impl.warpdrive_mla_bwd")
+    monkeypatch.setattr(bwd_mod, "DEFAULT_DS_BUDGET_BYTES", 8 * 64 * 128 * 2)
+    seen_ds: list[tuple[int, ...]] = []
+    orig_compile_main = bwd_mod.compile_main_bwd
+
+    def _spy(op):
+        fn = orig_compile_main(op)
+
+        def _w(*args, **kwargs):
+            seen_ds.append(tuple(args[5].shape))
+            return fn(*args, **kwargs)
+
+        return _w
+
+    monkeypatch.setattr(bwd_mod, "compile_main_bwd", _spy)
+
+    def run(fn, tensors):
+        out = fn(
+            **tensors.kwargs(),
+            sliding_window_size=0,
+            scale=0.0625,
+            kernel_options={"backend": "cute", "bwd_recompute_p": True},
+        )
+        grad_out = torch.randn_like(out)
+        out.backward(grad_out)
+        leaves = [
+            tensors.query.latent,
+            tensors.query.rope,
+            tensors.sparse_kv.latent,
+            tensors.sparse_kv.rope,
+            tensors.attention_sink,
+        ]
+        return out, [t.grad for t in leaves]
+
+    torch.manual_seed(123)
+    eager_data = make_inputs(batch=2, seq_len=24, heads=64, rope_dim=64, topk=128, with_docs=False, local=False)
+    eager_out, eager_grads = run(gather_attn, eager_data)
+
+    seen_ds.clear()
+    torch.manual_seed(123)
+    compiled_data = make_inputs(batch=2, seq_len=24, heads=64, rope_dim=64, topk=128, with_docs=False, local=False)
+    compiled = torch.compile(gather_attn, fullgraph=True, dynamic=True)
+    comp_out, comp_grads = run(compiled, compiled_data)
+
+    assert seen_ds == [(1, 8, 64, 128)] * 6
+    assert cute_launches["sparse_mla_fwd"] >= 2
+    assert cute_launches["sparse_mla_bwd"] >= 2
+    torch.testing.assert_close(comp_out.float(), eager_out.float(), atol=5e-3, rtol=5e-3)
+    for cg, eg in zip(comp_grads, eager_grads, strict=True):
+        torch.testing.assert_close(cg.float(), eg.float(), atol=5e-3, rtol=5e-3)
