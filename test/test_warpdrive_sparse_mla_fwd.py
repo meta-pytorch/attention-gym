@@ -134,6 +134,7 @@ def _assert_doc(q, kv, idx, qr, kr, sink, causal, scale, result, *, bwd_stats=No
         (1, False, 128, False, None, True),
         (24, True, 256, True, BF16, False),
         (64, False, 384, False, torch.float32, False),
+        (65, False, 384, True, torch.float32, False),
         (65, True, 512, True, None, True),
         (96, False, 2048, True, torch.float32, True),
         (128, True, 2048, False, BF16, True),
@@ -201,7 +202,10 @@ def test_batched(h, rope, top_k, causal, sink_dtype, tape, checked):
             if rope:
                 expected["qr"] = "verified"
             assert {name: c.tma for name, c in checks.channels.items() if c.tma} == expected, checks
-            assert checks.aliases == {("Vt", "V"): "unverified"}
+            aliases = {("Vt", "V"): "unverified"}
+            if op.tma_output:
+                aliases[("O_write", "Qv")] = "unverified"
+            assert checks.aliases == aliases
             fences = {("s", "release_fence"): "covered", ("o", "release_fence"): "covered"}
             if not tape:
                 fences["po", "commit_fence"] = "covered"
@@ -924,6 +928,24 @@ def test_causal_gather4_negative_suffix_replay(tape):
     _assert_doc(q[0], kv[0], idx[0], None, None, None, True, 512**-0.5, tensors)
 
 
+@pytest.mark.skipif(not GATHER4_AVAILABLE, reason="gather4 requires CuTeDSL 4.8+")
+def test_causal_tma_output_multiwave_previous_item_handoff():
+    """Multiwave causal Dr=0 inference exercises repeated previous-item 5D TMA O handoffs."""
+    b, sq, sk, h, top_k = 2, 157, 160, 65, 384
+    q, _ = _operands(b, sq, h, False)
+    kv, _ = _operands(b, sk, 1, False)
+    idx = torch.full((b, sq, top_k), -1, dtype=torch.int32, device="cuda")
+    for bi in range(b):
+        for ti in range(sq):
+            live = ((ti * 73 + bi * 31) % top_k) + 1
+            if ti % 19 == 0:
+                continue  # Keep all-negative rows mixed across waves.
+            idx[bi, ti, :live] = (torch.arange(live, device="cuda", dtype=torch.int32) + ti + bi) % sk
+    out, lse, *_ = sparse_mla_fwd(q, kv, idx, causal=True, rescale_threshold=6.0)
+    for bi in range(b):
+        _assert_doc(q[bi], kv[bi], idx[bi], None, None, None, True, 512**-0.5, (out[bi], lse[bi], None, None, None))
+
+
 def test_cuda_graph_capture_and_replay():
     """Launch path is capture-safe and replays cleanly when input buffers are mutated in place."""
     q, qr = _operands(1, 4, 24, True)
@@ -1222,6 +1244,11 @@ def _ptxas_blackwell() -> Path:
         pytest.param((128, False, False, False, True, True, None), {}, id="gather4_dense"),
         pytest.param((128, False, False, False, False, False, None), {"delayed_rescale": True}, id="gather4_delayed"),
         pytest.param(
+            (65, False, True, True, False, False, cutlass.Float32),
+            {"delayed_rescale": True},
+            id="gather4_delayed_tma_out_causal_varlen",
+        ),
+        pytest.param(
             (65, True, True, True, False, False, cutlass.Float32),
             {"delayed_rescale": True},
             id="gather4_delayed_partial_varlen",
@@ -1255,6 +1282,7 @@ def test_ptx_sync_bulk_and_zero_spills(tmp_path, arch, args, options):
         assert ptx.count(".tile::gather4.") == 2 * (20 if op.has_rope else 16)
         assert "tcgen05.cp.cta_group::2.128x256b" in ptx
         assert ("cp.async.bulk.tensor.4d.global.shared::cta" in ptx) == op.store_p
+        assert ("cp.async.bulk.tensor.5d.global.shared::cta" in ptx) == op.tma_output
     assert check_tcgen05_sync(ptx, teardown_barrier=TMEM_TEARDOWN_BARRIER_ID) == []
     assert check_bulk_copies(ptx) == []
     ptxas = _ptxas_blackwell()

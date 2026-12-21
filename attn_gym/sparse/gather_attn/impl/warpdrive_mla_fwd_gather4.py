@@ -50,6 +50,7 @@ from attn_gym.warpdrive import (
     Producer,
     Raster,
     Ring,
+    RoleConfig,
     Slots,
     SmemPlan,
     Threads,
@@ -97,6 +98,8 @@ class MlaGather4Params(Mla1CtaParams):
     p_atom: cute.CopyAtom | None
     p_view: cute.Tensor | None
     rescale_threshold: Float32
+    o_atom: cute.CopyAtom | None
+    o_view: cute.Tensor | None
 
 
 @cutlass.dsl_user_op
@@ -209,7 +212,8 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
     In inference they also correct O before publishing P; warps 4-7 consume
     the final O once per token. When saving P, two blocks share a running
     maximum and an async TMA store group. Warps 4-7 then correct each O half
-    separately between groups. Both schedules share the direct-store epilogue.
+    separately between groups. Without RoPE or a tape, the two Qv slots
+    double as the previous token's TMA output tile. Other paths store directly.
     """
 
     _accumulate_row_sum_32 = SparseMlaFwd1CtaKernel._accumulate_row_sum_32
@@ -256,7 +260,24 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
         scale = buf("scale", Float32)
         mask = buf("bitmask", Uint32)
         self.qstages = 1 if has_rope else 2
-        self.qv = Ring(self.qstages, Tma(64 * 256 * 2), Umma, buffer=buf("Qv", BFloat16, align=1024))
+        qbytes = buf("Qv", BFloat16, align=1024)
+        self.qv = Ring(self.qstages, Tma(64 * 256 * 2), Umma, buffer=qbytes)
+        # A 64-head O tile needs both 32 KiB Qv slots. Keep the direct stores
+        # when RoPE leaves just one slot, or when training also writes an O residual.
+        self.tma_output = not (has_rope or store_p or store_o_lo)
+        output = None
+        if self.tma_output:
+            output = buf("O_write", BFloat16, align=1024, overlaps=qbytes)
+            self.write_bar = NamedBarrier(128)
+            self.roles = {
+                "softmax": RoleConfig(range(4), regs=160),
+                "correction": RoleConfig(range(4, 8), regs=160),
+                "load_q": RoleConfig(8, regs=96),
+                "mma": RoleConfig(9, regs=96, cta="leader"),
+                "masks": RoleConfig(11, regs=96),
+            }
+        self.q_used = Ring(1, Umma, Threads)
+        self.reuse = Ring(1, Threads, Threads, buffer=output)
         tiles = {"V": v, "Vt": vt}
         if has_rope:
             tiles["K"] = buf("K", BFloat16, align=1024)
@@ -338,6 +359,19 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
             return atom, coords, layout
 
         qv_atom, qv_view, qvl = stationary(qv, 64, 4, self.qstages)
+        o_atom = o_view = None
+        if const_expr(self.tma_output):
+            # Keep H independent of Sq so the last 64-head box clips at H.
+            o_tile = (64, 64, 8)
+            obox = cute.make_composed_layout(qvl.inner, 0, cute.make_layout(o_tile))
+            odata = cute.make_tensor(
+                out.iterator,
+                cute.make_layout(
+                    (64, self.nheads, 8, out.shape[1], out.shape[0]),
+                    stride=(1, out.stride[2], 64, out.stride[1], out.stride[0]),
+                ),
+            )
+            o_atom, o_view = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileS2GOp(), odata, obox, o_tile)
         qv_ts = sm100.make_smem_layout_a(sd, (128, 128, 256), BFloat16, 1).outer
         qr_atom = qr_view = qrl = qr_ts = kl = k_atom = None
         if const_expr(self.has_rope):
@@ -386,6 +420,8 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
             p_atom,
             p_view,
             rescale_threshold,
+            o_atom,
+            o_view,
         )
         if const_expr(self.causal):
             # A dense bottom-right row can fill K slots once Sk - Sq + token + 1 >= K.
@@ -418,16 +454,20 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
         }
         if const_expr(self.has_rope):
             layouts["Qr"], layouts["K"] = qrl, kl
+        if const_expr(self.tma_output):
+            layouts["O_write"] = cute.make_composed_layout(qvl.inner, 0, cute.make_layout((64, 64, 8, 1)))
         self.begin_roles(work=bound, layouts=layouts)
         self.run_roles(p)
 
     @role(8, regs=112)
     @cute.jit
-    def load_q(self, p: MlaGather4Params, *, qv: Producer, qr: Producer, work: WorkCursor):
+    def load_q(self, p: MlaGather4Params, *, qv: Producer, qr: Producer, reuse: Producer, work: WorkCursor):
         """Interleave matching 64-column sectors of the two Q halves for the TMEM copy."""
         thr = p.sd_mma.get_slice(self.cluster.rank())
         while work.valid:
             token, _, batch = work.item
+            if const_expr(self.tma_output):
+                credit = reuse.acquire()
             g = cute.local_tile(p.qv[None, None, token, batch], (128, 64), (0, None))
             sq, gq = tma_partition_tiles(p.qv_atom, self.buffer("Qv"), thr.partition_A(g))
             for part in cutlass.range_constexpr(2):
@@ -436,6 +476,8 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
                     for j in cutlass.range_constexpr(4):
                         src = 2 * part + j // 2 + 4 * (j % 2)
                         cute.copy(p.qv_atom, gq[None, src], sq[None, j, h.index], tma_bar_ptr=h.barrier)
+            if const_expr(self.tma_output):
+                credit.commit()
             if const_expr(self.has_rope):
                 gr = cute.local_tile(p.q[None, None, token, batch], (128, 32), (0, None))
                 sr, gr = tma_partition_tiles(p.q_atom, self.buffer("Qr"), thr.partition_A(gr))
@@ -444,7 +486,7 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
                     for j in cutlass.range_constexpr(2):
                         cute.copy(p.q_atom, gr[None, j], sr[None, j, 0], tma_bar_ptr=rh.barrier)
             work.advance()
-        return qv, qr, work
+        return qv, qr, reuse, work
 
     @cute.jit
     def _span(self, p, token, batch, lane):
@@ -601,6 +643,7 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
         *,
         kv: Consumer,
         qv: Consumer,
+        q_used: Producer,
         qr: Consumer,
         utccp_bar: Barriers,
         po: Consumer,
@@ -620,10 +663,14 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
         phase = Int32(0)
         while work.valid:
             _, blocks, _ = self._work_item(p, work.item)
+            if const_expr(self.tma_output):
+                copied = q_used.acquire()
             for part in cutlass.range_constexpr(2):
                 with qv.consume() as h:
                     addr = tmem.view("Qv", 0, write=True, by="umma").toint() + part * 64
                     _copy_q(addr, h.view(read=True, by="umma"), 64, 2)
+            if const_expr(self.tma_output):
+                copied.commit()
             if const_expr(self.has_rope):
                 with qr.consume() as rh:
                     addr = tmem.view("Qr", 0, write=True, by="umma").toint()
@@ -662,7 +709,7 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
                         self._pv(p, tmem, lo, vt, vh.index, 1, True)
                         h1.commit()
             work.advance()
-        return kv, qv, qr, po, s, o, work
+        return kv, qv, qr, q_used, po, s, o, work
 
     @cute.jit
     def _mask_scores(self, r, mask):
@@ -913,24 +960,22 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
         *,
         stats: Consumer,
         final_stats: Consumer,
+        q_used: Consumer,
+        reuse: Consumer,
         o: Consumer,
         work: WorkCursor,
         tmem: Tmem,
         me: Local,
     ):
         """Correction/epilogue role: rescale TMEM ``O``, merge sink into ``LSE``, store ``O``/``O_lo``."""
-        tid = me.tmem_row
-        row, half = tid % 64, tid // 64
-        head = self.cluster.rank() * 64 + row
-        copies = self._output_copies(p, tmem, tid)
-        ld, _, src, _, r_shape = copies
-
+        row = me.tmem_row % 64
+        copies = self._output_copies(p, tmem, me.tmem_row)
+        previous, previous_batch = Int32(-1), Int32(0)
         while work.valid:
             token, blocks, batch = self._work_item(p, work.item)
-            b64, t64, h64 = Int64(batch), Int64(token), Int64(head)
             if const_expr(self.store_p):
                 if const_expr(self.causal):
-                    self._clear_skipped_groups(p, b64, t64, blocks // 2, tid)
+                    self._clear_skipped_groups(p, Int64(batch), Int64(token), blocks // 2, me.tmem_row)
                 with stats.consume():  # Nothing precedes the first PV.
                     pass
                 for _ in cutlass.range(blocks // 2 - 1, unroll=1):
@@ -942,84 +987,146 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
                             if rescale:
                                 self._rescale_half(tmem, split, factor, *copies)
 
-            with final_stats.consume() as f:
-                data = f.view(read=True)
-                raw_max = data[row, 0]
-                denom = data[row, 1] + data[row, 2]
-            row_max_nat = raw_max * p.scale
-            has_keys = denom > 0.0
-            zero_output = not has_keys
-            correction = Float32(1.0)
-            sink_nat = -Float32.inf
-            if const_expr(self.has_sink):
-                if head < self.nheads:
-                    sink_nat = Float32(p.sink[h64])
-                if has_keys:
-                    if sink_nat == Float32.inf:
-                        zero_output = True
-                        correction = Float32(0.0)
-                        denom = Float32(1.0)
-                        row_max_nat = Float32.inf
-                    elif sink_nat > row_max_nat:
-                        # Delayed centers can shift sink_nat - row_max_nat into FP32 subnormals;
-                        # disable FTZ on the once-per-query correction when rescaling was delayed.
-                        correction = cute.math.exp2(
-                            (row_max_nat - sink_nat) * math.log2(math.e),
-                            fastmath=const_expr(not self.delayed_rescale),
+            if const_expr(self.tma_output):
+                # Q(i) can load while O(i-1) drains from TMEM. Its two slots
+                # return to load_q only after the O store finishes reading them.
+                with reuse.consume() as credit:
+                    if previous >= 0:
+                        credit.access(write=True)
+                        final_stats, o, q_used = self._write_output(
+                            p, previous, previous_batch, final_stats, o, q_used, tmem, me, copies, False
                         )
-                        denom = denom * correction + 1.0
-                        row_max_nat = sink_nat
-                    elif sink_nat != -Float32.inf:
-                        denom += cute.math.exp2((sink_nat - row_max_nat) * math.log2(math.e), fastmath=True)
-            if const_expr(self.delayed_rescale):
-                # Preserve subnormal reciprocals (e.g. denom >= 2**127 under large thresholds).
-                scale = (correction / denom) if not zero_output else Float32(0.0)
+                    else:
+                        with q_used.consume():
+                            pass
+                previous, previous_batch = token, batch
             else:
-                scale = cute.arch.rcp_approx(denom) * correction if has_keys else Float32(0.0)
-            if (half == 0) & (head < self.nheads):
-                lse = sink_nat
-                if has_keys:
-                    lse = (
-                        Float32.inf
-                        if row_max_nat == Float32.inf
-                        else row_max_nat + cute.math.log2(denom, fastmath=True) * math.log(2.0)
-                    )
-                p.lse[b64, t64, h64] = lse
-                if const_expr(self.store_bwd_stats):
-                    p.bwd_max[b64, t64, h64] = raw_max
-                    p.bwd_inv_sum[b64, t64, h64] = scale
-            for split in cutlass.range_constexpr(2):
-                if const_expr(self.store_p):
-                    oh = o.wait(split)
-                elif const_expr(split == 0):
-                    oh = o.wait()
-                tmem.access("O", split, read=True)
-                for chunk in cutlass.range_constexpr(4):
-                    tile = src[split][None, None, chunk]
-                    r = cute.make_rmem_tensor(r_shape, Float32)
-                    cute.copy(ld, tile, r)
-                    if head < self.nheads:
-                        col_chunk = half * 8 + split * 4 + chunk
-                        out = cute.local_tile(p.out[b64, t64, h64, None], (32,), (col_chunk,))
-                        if zero_output:
-                            zeros = cute.make_rmem_tensor((32,), BFloat16)
-                            zeros.fill(BFloat16(0.0))
-                            out.store(zeros.load())
-                            if const_expr(self.store_o_lo):
-                                lo = cute.local_tile(p.o_lo[b64, t64, h64, None], (32,), (col_chunk,))
-                                lo.store(zeros.load())
-                        else:
-                            rflat = cute.make_tensor(r.iterator, cute.make_layout(32))
-                            scaled = rflat.load() * scale
-                            hi = scaled.to(BFloat16)
-                            out.store(hi)
-                            if const_expr(self.store_o_lo):
-                                lo = cute.local_tile(p.o_lo[b64, t64, h64, None], (32,), (col_chunk,))
-                                lo.store((scaled - hi.to(Float32)).to(BFloat16))
-                if const_expr(self.store_p or split == 1):
-                    oh.release()
+                final_stats, o, q_used = self._write_output(
+                    p, token, batch, final_stats, o, q_used, tmem, me, copies, True
+                )
             work.advance()
-        return stats, final_stats, o, work
+        if const_expr(self.tma_output):  # noqa: SIM102
+            if previous >= 0:
+                # The last output has no successor Q to wait for.
+                final_stats, o, q_used = self._write_output(
+                    p, previous, previous_batch, final_stats, o, q_used, tmem, me, copies, True
+                )
+        return stats, final_stats, o, q_used, reuse, work
+
+    @cute.jit
+    def _write_output(self, p, token, batch, final_stats, o, q_used, tmem, me, copies, last: cutlass.Constexpr):
+        tid = me.tmem_row
+        row, half = tid % 64, tid // 64
+        head = self.cluster.rank() * 64 + row
+        ld, _, src, _, r_shape = copies
+        if const_expr(self.tma_output):
+            with unchecked(
+                "raw-buffer", reason="q_used orders both ranks' Qv reads before O_write; reuse guards the next fill"
+            ):
+                so = self.buffer("O_write")[None, None, None, 0]
+        b64, t64, h64 = Int64(batch), Int64(token), Int64(head)
+        with final_stats.consume() as f:
+            data = f.view(read=True)
+            raw_max = data[row, 0]
+            denom = data[row, 1] + data[row, 2]
+        row_max_nat = raw_max * p.scale
+        has_keys = denom > 0.0
+        zero_output = not has_keys
+        correction = Float32(1.0)
+        sink_nat = -Float32.inf
+        if const_expr(self.has_sink):
+            if head < self.nheads:
+                sink_nat = Float32(p.sink[h64])
+            if has_keys:
+                if sink_nat == Float32.inf:
+                    zero_output = True
+                    correction = Float32(0.0)
+                    denom = Float32(1.0)
+                    row_max_nat = Float32.inf
+                elif sink_nat > row_max_nat:
+                    # Delayed centers can shift sink_nat - row_max_nat into FP32 subnormals;
+                    # disable FTZ on the once-per-query correction when rescaling was delayed.
+                    correction = cute.math.exp2(
+                        (row_max_nat - sink_nat) * math.log2(math.e),
+                        fastmath=const_expr(not self.delayed_rescale),
+                    )
+                    denom = denom * correction + 1.0
+                    row_max_nat = sink_nat
+                elif sink_nat != -Float32.inf:
+                    denom += cute.math.exp2((sink_nat - row_max_nat) * math.log2(math.e), fastmath=True)
+        if const_expr(self.delayed_rescale):
+            # Preserve subnormal reciprocals (e.g. denom >= 2**127 under large thresholds).
+            scale = (correction / denom) if not zero_output else Float32(0.0)
+        else:
+            scale = cute.arch.rcp_approx(denom) * correction if has_keys else Float32(0.0)
+        if (half == 0) & (head < self.nheads):
+            lse = sink_nat
+            if has_keys:
+                lse = (
+                    Float32.inf
+                    if row_max_nat == Float32.inf
+                    else row_max_nat + cute.math.log2(denom, fastmath=True) * math.log(2.0)
+                )
+            p.lse[b64, t64, h64] = lse
+            if const_expr(self.store_bwd_stats):
+                p.bwd_max[b64, t64, h64] = raw_max
+                p.bwd_inv_sum[b64, t64, h64] = scale
+        for split in cutlass.range_constexpr(2):
+            if const_expr(self.store_p):
+                oh = o.wait(split)
+            elif const_expr(split == 0):
+                oh = o.wait()
+            tmem.access("O", split, read=True)
+            for chunk in cutlass.range_constexpr(4):
+                tile = src[split][None, None, chunk]
+                r = cute.make_rmem_tensor(r_shape, Float32)
+                cute.copy(ld, tile, r)
+                if const_expr(self.tma_output):
+                    scaled = cute.make_tensor(r.iterator, cute.make_layout(32)).load() * scale
+                    hi = scaled.to(BFloat16)
+                    if const_expr(split == 0 and chunk == 0 and not last):
+                        with q_used.consume():
+                            pass
+                    vec = cute.make_rmem_tensor((32,), BFloat16)
+                    if zero_output:
+                        vec.fill(BFloat16(0.0))
+                    else:
+                        vec.store(hi)
+                    line = so[None, row, half * 4 + split * 2 + chunk // 2]
+                    cute.autovec_copy(vec, cute.local_tile(line, (32,), (chunk % 2,)))
+                elif head < self.nheads:
+                    col_chunk = half * 8 + split * 4 + chunk
+                    out = cute.local_tile(p.out[b64, t64, h64, None], (32,), (col_chunk,))
+                    if zero_output:
+                        zeros = cute.make_rmem_tensor((32,), BFloat16)
+                        zeros.fill(BFloat16(0.0))
+                        out.store(zeros.load())
+                        if const_expr(self.store_o_lo):
+                            lo = cute.local_tile(p.o_lo[b64, t64, h64, None], (32,), (col_chunk,))
+                            lo.store(zeros.load())
+                    else:
+                        rflat = cute.make_tensor(r.iterator, cute.make_layout(32))
+                        scaled = rflat.load() * scale
+                        hi = scaled.to(BFloat16)
+                        out.store(hi)
+                        if const_expr(self.store_o_lo):
+                            lo = cute.local_tile(p.o_lo[b64, t64, h64, None], (32,), (col_chunk,))
+                            lo.store((scaled - hi.to(Float32)).to(BFloat16))
+            if const_expr(self.store_p or split == 1):
+                oh.release()
+        if const_expr(self.tma_output):
+            cute.arch.fence_view_async_shared()
+            self.write_bar.sync()
+            if me.warp == 0:
+                dst = cute.local_tile(
+                    p.o_view[None, None, None, token, batch], (64, 64, 8), (0, self.cluster.rank(), 0)
+                )
+                sm, gm = tma_partition_tiles(p.o_atom, so, dst)
+                cute.copy(p.o_atom, sm, gm)
+            bulk_commit_group()
+            bulk_wait_group(0, read=True)
+            self.write_bar.sync()
+        return final_stats, o, q_used
 
 
 @jit_cache
