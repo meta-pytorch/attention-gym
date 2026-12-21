@@ -66,7 +66,14 @@ theorem Evidence.published (h : Evidence .good a tr) (nx : Named .good a x)
     obtain ⟨b,n,hi⟩ := init
     cases nx <;> simp [sh,fi,ei,pub,join,pw,el,arm,cp,cw,ld,st,fx,ar] at hi
     all_goals exact ⟨rfl,by simp⟩
-  exact .init _ _ (join y.tid) init rfl rfl rfl
-    (h.po hs.2.2.2.1 (by intro e; cases e) nx rfl hf.1 rfl hf.2) hs rfl q.1 rfl q.2
+  refine .init _ _ (join y.tid) init rfl rfl rfl
+    (h.po hs.2.2.2.1 (by intro e; cases e) nx rfl hf.1 rfl hf.2) hs rfl q.1 rfl q.2 ?_
+  intro beat
+  have issued := (hy.prior y.issue (.inl ⟨beat,rfl⟩)).1
+  have hn := hy.name
+  cases hn <;> try exact (beat rfl).elim
+  · rename_i t b ht
+    exact h.po issued (by intro e; cases e) (.join _) rfl rfl rfl
+      (by change 6 < tick .good a (cp a t none); simp [prodRank]; omega)
 
 end Warpdrive.GradeF
