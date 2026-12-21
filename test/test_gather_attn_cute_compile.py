@@ -72,7 +72,7 @@ def test_compiled_training_uses_cute(cute_launches, rope_dim, packed, with_sink,
             batch=1 if packed else 2,
             local=window != 0,
         )
-        options = {"bwd_recompute_p": recompute}
+        options = {"bwd_recompute_p": recompute, "rescale_threshold": 8.0}
         if backend is not None:
             options["backend"] = backend
         kwargs = {"sliding_window_size": window, "scale": 0.0625}
@@ -188,7 +188,7 @@ def test_cute_operator_contracts(cute_launches, rope_dim, packed, recompute, wit
         torch.library.opcheck(
             _gather_attn_fwd_op,
             (*args, needs_backward, "cute", recompute, *ropes),
-            {"autotune": True},
+            {"autotune": True, "rescale_threshold": 8.0},
         )
     out, lse, tape = _gather_attn_fwd_op(*args, True, "cute", recompute, *ropes, autotune=True)
     grad = torch.randn_like(out).transpose(-1, -2).contiguous().transpose(-1, -2)
@@ -215,6 +215,58 @@ def test_cute_operator_contracts(cute_launches, rope_dim, packed, recompute, wit
         ),
         {"autotune": True},
     )
+
+
+@torch.no_grad()
+def test_cute_delayed_rescale_inference(cute_launches):
+    """Fullgraph, fake metadata and changed-input replay exercise the gather4 inference launch."""
+    from attn_gym.sparse.gather_attn.impl.ops import _gather_attn_fwd_op
+    from attn_gym.sparse.gather_attn.impl.warpdrive_mla_fwd_gather4 import (
+        GATHER4_AVAILABLE,
+        compile_sparse_mla_fwd_gather4,
+    )
+
+    if not GATHER4_AVAILABLE:
+        pytest.skip("gather4 requires CuTeDSL 4.8+")
+    data = make_inputs(heads=65, rope_dim=0, topk=257, local=False)
+    q, kv, idx, sink = data.query.detach(), data.sparse_kv.detach(), data.kv_indices, data.attention_sink.detach()
+    args = (q, kv, None, idx, sink, data.cu_seqlens, data.cu_seqlens_k, 0, True, 0.0625, False, "cute")
+    torch.library.opcheck(_gather_attn_fwd_op, args, {"autotune": False, "rescale_threshold": 8.0})
+
+    def step(fn, threshold=8.0):
+        out, aux = fn(
+            **data.kwargs(),
+            sliding_window_size=0,
+            scale=0.0625,
+            return_aux=AuxRequest(lse=True),
+            kernel_options={"backend": "cute", "rescale_threshold": threshold},
+        )
+        return out, aux.lse
+
+    compile_sparse_mla_fwd_gather4.cache_clear()
+    compiled = torch.compile(gather_attn, fullgraph=True, dynamic=True)
+    actual, lse = step(compiled, 6.0)
+    actual_t8, lse_t8 = step(compiled, 8.0)
+    actual_t0, lse_t0 = step(compiled, 0.0)
+    assert compile_sparse_mla_fwd_gather4.cache_info().currsize == 1
+    with pytest.raises((ValueError, torch._dynamo.exc.Unsupported), match="rescale_threshold"):
+        step(compiled, float("inf"))
+    ref, aux = gather_attn(
+        **as_fp64(data).kwargs(), sliding_window_size=0, scale=0.0625, impl="reference", return_aux=AuxRequest(lse=True)
+    )
+    for label, got, got_lse in (("T=6", actual, lse), ("T=8", actual_t8, lse_t8), ("T=0", actual_t0, lse_t0)):
+        assert_numerics(got, ref, f"gather4 inference {label}")
+        torch.testing.assert_close(got_lse.double(), aux.lse, atol=1e-5, rtol=1e-5)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = step(gather_attn)
+    idx.fill_(0)
+    expected = step(gather_attn)
+    for t in captured:
+        t.fill_(torch.nan)
+    graph.replay()
+    for got, want in zip(captured, expected, strict=True):
+        torch.testing.assert_close(got, want, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("recompute", [True, False], ids=["recompute-p", "save-p"])

@@ -48,7 +48,8 @@ class TuningOptions(TypedDict, total=False):
 KernelOptionSpec = Mapping[str, tuple[type | tuple[str, ...], object]]
 """Map each ``kernel_options`` key to an ``(accepted, default)`` pair.
 
-``accepted`` is ``bool``, a tuple of allowed strings, or a class checked with ``isinstance``.
+``accepted`` is a tuple of allowed strings or a class checked with ``isinstance``.
+Boolean options require ``bool``; float options also accept integers, but not booleans.
 """
 
 BATCH_INVARIANT_OPTION_SPEC: KernelOptionSpec = {"batch_invariant": (bool, False)}
@@ -78,6 +79,9 @@ def validate_kernel_options(
                 *leading, last = map(repr, accepted)
                 separator = ", or " if len(leading) > 1 else " or "
                 raise ValueError(f"kernel_options[{name!r}] must be {', '.join(leading)}{separator}{last}")
+        elif accepted is float:
+            if type(value) is bool or not isinstance(value, (int, float)):
+                raise TypeError(f"kernel_options[{name!r}] must be a float or int")
         elif not (type(value) is bool if accepted is bool else isinstance(value, accepted)):
             raise TypeError(f"kernel_options[{name!r}] must be a {accepted.__name__}")
     return {name: options.get(name, default) for name, (_, default) in spec.items()}

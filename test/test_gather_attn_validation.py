@@ -86,6 +86,14 @@ def test_fused_requires_cuda(inputs, impl):
         ),
         ({"bwd_recompute_p": None}, TypeError, "'bwd_recompute_p'. must be a bool"),
         ({"bwd_recompute_p": 1}, TypeError, "'bwd_recompute_p'. must be a bool"),
+        ({"rescale_threshold": True}, TypeError, "rescale_threshold"),
+        ({"rescale_threshold": False}, TypeError, "rescale_threshold"),
+        ({"rescale_threshold": "6"}, TypeError, "rescale_threshold"),
+        ({"rescale_threshold": -1.0}, ValueError, "rescale_threshold"),
+        ({"rescale_threshold": float("nan")}, ValueError, "rescale_threshold"),
+        ({"rescale_threshold": float("inf")}, ValueError, "rescale_threshold"),
+        ({"rescale_threshold": float("-inf")}, ValueError, "rescale_threshold"),
+        ({"rescale_threshold": 10**400}, ValueError, "rescale_threshold"),
     ],
 )
 def test_invalid_kernel_options(inputs, options, error, message):
@@ -93,6 +101,23 @@ def test_invalid_kernel_options(inputs, options, error, message):
         gather_attn(**inputs, kernel_options=options)
     with pytest.raises(error, match=message):
         gather_attn(**inputs, impl=Impl.REFERENCE, kernel_options=options)
+
+
+@pytest.mark.parametrize("threshold", [0.0, 6.0, 8.0, 0, 6, 0.5, 1e300])
+def test_reference_ignores_rescale_threshold(inputs, threshold):
+    expected = gather_attn(**inputs, impl=Impl.REFERENCE)
+    actual = gather_attn(**inputs, impl=Impl.REFERENCE, kernel_options={"rescale_threshold": threshold})
+    assert torch.equal(actual, expected)
+
+
+def test_compiled_dynamic_rejects_invalid_rescale_threshold_after_warmup(inputs):
+    """Dynamo must not fold away the finite bound on symbolic float reuse."""
+    fn = torch.compile(gather_attn, backend="eager", fullgraph=True, dynamic=True)
+    out = fn(**inputs, impl=Impl.REFERENCE, kernel_options={"rescale_threshold": 6.0})
+    assert out.shape == inputs["query"].shape
+    for bad in (float("inf"), float("-inf"), float("nan"), -1.0):
+        with pytest.raises((ValueError, torch._dynamo.exc.Unsupported), match="rescale_threshold"):
+            fn(**inputs, impl=Impl.REFERENCE, kernel_options={"rescale_threshold": bad})
 
 
 @pytest.mark.parametrize("options", [{"bwd_recompute_p": False}, {"backend": "cute", "bwd_recompute_p": True}])
