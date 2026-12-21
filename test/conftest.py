@@ -248,7 +248,7 @@ def fused_chunk_default(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep chunk tests that omit the backend on Triton, even when auto would select warpdrive."""
     from attn_gym.linear import types
 
-    for spec in (types.SPLIT_OPTION_SPEC, types.KERNEL_OPTION_SPEC):
+    for spec in (types.SPLIT_OPTION_SPEC, types.GDN_KERNEL_OPTION_SPEC, types.KERNEL_OPTION_SPEC):
         accepted, _ = spec["backend"]
         monkeypatch.setitem(spec, "backend", (accepted, "fused"))
 

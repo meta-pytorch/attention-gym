@@ -37,7 +37,7 @@ torch.library.define(
     "attn_gym::gdn_chunk_warpdrive_packed_fwd",
     "(Tensor q, Tensor k, Tensor value, Tensor gate, Tensor beta, Tensor? initial_state, "
     "Tensor cu_seqlens, float scale, bool split, bool batch_invariant, bool output_final_state, "
-    "SymInt entry_rows) -> (Tensor, Tensor, Tensor)",
+    "SymInt entry_rows, bool device_plan=False) -> (Tensor, Tensor, Tensor)",
 )
 # The dispatcher omits trailing arguments set to their schema defaults, so the Python
 # implementations and fakes below need those defaults too.
@@ -48,7 +48,7 @@ torch.library.define(
     "(Tensor q, Tensor k, Tensor value, Tensor gate, Tensor beta, Tensor(a!) state_cache, "
     "Tensor state_indices, Tensor? has_initial_state, Tensor cu_seqlens, float scale, Tensor(c!) out, "
     "bool batch_invariant=False, Tensor(b!)? checkpoint_states=None, "
-    "Tensor? checkpoint_positions=None, Tensor? checkpoint_slots=None) -> ()",
+    "Tensor? checkpoint_positions=None, Tensor? checkpoint_slots=None, bool device_plan=False) -> ()",
 )
 torch.library.define(
     "attn_gym::gdn_chunk_warpdrive_packed_bwd",
@@ -106,11 +106,24 @@ def _packed_fwd_cuda(
     batch_invariant: bool,
     output_final_state: bool,
     entry_rows: int,
+    device_plan: bool = False,
 ) -> tuple[Tensor, Tensor, Tensor]:
     """Check the operands, then run the fixed-arity forward launcher; its prologue kernel checks
     the packed boundaries."""
     check_packed_forward(
-        "GDN", q, k, value, gate, beta, initial_state, cu_seqlens, scale, split, batch_invariant, output_final_state
+        "GDN",
+        q,
+        k,
+        value,
+        gate,
+        beta,
+        initial_state,
+        cu_seqlens,
+        scale,
+        split,
+        batch_invariant,
+        output_final_state,
+        device_plan,
     )
     validate_warpdrive_available(q)
     q, k, value = (normalize_tma_tensor(tensor) for tensor in (q, k, value))
@@ -131,6 +144,7 @@ def _packed_fwd_cuda(
         output_final_state=output_final_state,
         split=split,
         batch_invariant=batch_invariant,
+        device_plan=device_plan,
         # The driver views a non-None buffer as the chain's states, so an empty one stays out.
         entry_states=entry_states if entry_rows else None,
     )
@@ -155,10 +169,13 @@ def _packed_fwd_paged_cuda(
     checkpoint_states: Tensor | None = None,
     checkpoint_positions: Tensor | None = None,
     checkpoint_slots: Tensor | None = None,
+    device_plan: bool = False,
 ) -> None:
     """Advance selected pool slots in place and store into ``out``; neither is ever copied. The
     caller's operands are validated before any is normalized into a copy."""
-    check_packed_forward("GDN", q, k, value, gate, beta, None, cu_seqlens, scale, False, batch_invariant, False)
+    check_packed_forward(
+        "GDN", q, k, value, gate, beta, None, cu_seqlens, scale, False, batch_invariant, False, device_plan
+    )
     validate_warpdrive_available(q)
     paged_state, out = validate_paged_operator_call(
         q,
@@ -189,6 +206,7 @@ def _packed_fwd_paged_cuda(
         scale=scale,
         output_final_state=False,
         batch_invariant=batch_invariant,
+        device_plan=device_plan,
         out=out,
     )
 
@@ -293,9 +311,22 @@ def _packed_fwd_fake(
     batch_invariant: bool,
     output_final_state: bool,
     entry_rows: int,
+    device_plan: bool = False,
 ) -> tuple[Tensor, Tensor, Tensor]:
     check_packed_forward(
-        "GDN", q, k, value, gate, beta, initial_state, cu_seqlens, scale, split, batch_invariant, output_final_state
+        "GDN",
+        q,
+        k,
+        value,
+        gate,
+        beta,
+        initial_state,
+        cu_seqlens,
+        scale,
+        split,
+        batch_invariant,
+        output_final_state,
+        device_plan,
     )
     final_shape = _state_shape(q, value, cu_seqlens.shape[0] - 1) if output_final_state else (0,)
     final_state = q.new_empty(final_shape, dtype=torch.float32)
@@ -320,9 +351,12 @@ def _packed_fwd_paged_fake(
     checkpoint_states: Tensor | None = None,
     checkpoint_positions: Tensor | None = None,
     checkpoint_slots: Tensor | None = None,
+    device_plan: bool = False,
 ) -> None:
     """The pool, checkpoint and output mutations are declared in the schema."""
-    check_packed_forward("GDN", q, k, value, gate, beta, None, cu_seqlens, scale, False, batch_invariant, False)
+    check_packed_forward(
+        "GDN", q, k, value, gate, beta, None, cu_seqlens, scale, False, batch_invariant, False, device_plan
+    )
     check_paged_operator_call(
         q,
         value,

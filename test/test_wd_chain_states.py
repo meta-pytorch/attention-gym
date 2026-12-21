@@ -18,6 +18,7 @@ pytest.importorskip("cutlass.cute", reason="the warpdrive backend requires CuTeD
 
 from attn_gym._backends.arch import cuda_runs_sm100_kernels
 from attn_gym.linear import chunk_gdn, chunk_kda
+from attn_gym.testing import assert_bitwise
 from attn_gym.testing.kda import (
     clone_kda_inputs,
     cumulative_sequence_offsets,
@@ -186,6 +187,38 @@ def test_backward_reads_the_saved_chain_states(op, pack, key_heads, monkeypatch)
 
 def _function(op: str):
     return chunk_kda if op == "kda" else chunk_gdn
+
+
+@pytest.mark.parametrize("op", ["kda", "gdn"])
+def test_chain_reads_no_unwritten_table_word(op, monkeypatch) -> None:
+    """Chain buffers leave the piece table and schedulers uninitialized: poisoning them changes no
+    bit of a length-aware chained training step, whose table pads its piece offsets."""
+    from attn_gym.linear._delta_rule.warpdrive.drivers import gdn, kda
+
+    lengths, heads, _ = _shape(op, "length_aware", monkeypatch)
+    operands, _, _, d_output, cu = _inputs(op, lengths, heads)
+    options = {"backend": "warpdrive", "autotune": False}
+
+    def step():
+        leaves = clone_kda_inputs(operands, requires_grad=True)
+        output = _function(op)(*leaves, cu_seqlens=cu, kernel_options=options)[0]
+        return output, *torch.autograd.grad(output, leaves, d_output)
+
+    expected = step()
+    driver = kda if op == "kda" else gdn
+    allocate = driver.chain_buffers
+    directions = []
+
+    def poison(*args, backward, **kwargs):
+        buffers = allocate(*args, backward=backward, **kwargs)
+        directions.append(backward)
+        for name in ("cu_pieces", "main_rows", "summary_rows", "main_count", "summary_count", "scheduler_all"):
+            buffers[name].fill_(-7)
+        return buffers
+
+    monkeypatch.setattr(driver, "chain_buffers", poison)
+    assert_bitwise(step(), expected, "poisoned chain buffers")
+    assert directions == [False, True]
 
 
 @pytest.mark.parametrize("op", ["kda", "gdn"])
