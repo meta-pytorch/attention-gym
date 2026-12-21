@@ -92,6 +92,11 @@ def packed_chunk_routes(
     )
 
 
+def int32_tensor(values: Sequence[int]) -> torch.Tensor:
+    """A CUDA int32 vector, as routes, positions and other paged metadata take."""
+    return torch.tensor(values, device="cuda", dtype=torch.int32)
+
+
 def strided_state_pool(
     num_slots: int,
     heads: int,
@@ -119,6 +124,17 @@ def strided_state_pool(
     assert not state.is_contiguous()
     assert state.stride()[1:] == (value_dim * key_dim, key_dim, 1)
     return storage, state
+
+
+def token_strided_like(tensor: torch.Tensor) -> torch.Tensor:
+    """Copy into aligned storage with padding between otherwise compact token rows, as a slice of a
+    fused projection has."""
+    batch, tokens, heads, dim = tensor.shape
+    storage = torch.empty(batch, tokens, heads * dim + 8, dtype=tensor.dtype, device=tensor.device)
+    result = storage[..., : heads * dim].view(tensor.shape)
+    result.copy_(tensor)
+    assert result.stride() == (tokens * (heads * dim + 8), heads * dim + 8, dim, 1)
+    return result
 
 
 def swap_middle_storage(tensor: torch.Tensor) -> torch.Tensor:
