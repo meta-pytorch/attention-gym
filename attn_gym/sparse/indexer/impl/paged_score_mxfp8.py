@@ -22,7 +22,7 @@ physical pages as the keys. Roles and channels of one work item ``(c, row, 0)``:
 one per visited tile. The scale warp looks each tile's pages up like the loader, clamping a
 trailing page slot past the visible prefix to the last visible page, so it reads no unused
 table entry. It packs four logical scale bytes per row into the native scale-factor layout;
-rows past ``visible``, a page ID outside the cache and the heads padding N to 16 take the
+rows past ``visible``, a page ID outside the cache and the heads padding N to ``head_tile`` (16, 32, or 64) take the
 neutral scale (E8M0 byte 127). Its ``Warps -> Umma`` handoff proxy-fences the generic stores.
 MMA copies the Q scales into TMEM once per item and each tile's K scales into the TMEM
 columns of that tile's accumulator stage, so acquiring the accumulator stage also orders the
@@ -67,11 +67,12 @@ from attn_gym.warpdrive.cache import compile_tvm_ffi, get_compile_target, jit_ca
 from .mxfp8_mma import SCALE_GROUP, scale_layouts, scale_tensor, score_tile
 from .mxfp8_scale_copy import copy_scales
 from .paged_score_warpdrive import (
-    _HEAD_TILE,
+    _MAX_HEAD_TILE,
     _TILE_CANDIDATES,
     PagedScoreParams,
     PagedWarpdriveScore,
     _ctas_per_row,
+    _head_tile_for,
 )
 
 _HEAD_DIM = 128  # four scale groups: one 32-bit scale word per row
@@ -106,8 +107,8 @@ class PagedMXFP8Score(PagedWarpdriveScore):
         page_size: int,
         explicit_positions: bool,
     ):
-        if heads > _HEAD_TILE or heads % 4:
-            raise ValueError(f"PagedMXFP8Score requires H in 4..{_HEAD_TILE}, H % 4 == 0")
+        if not 0 < heads <= _MAX_HEAD_TILE or heads % 4:
+            raise ValueError(f"PagedMXFP8Score requires H in 4..{_MAX_HEAD_TILE}, H % 4 == 0")
         if head_dim != _HEAD_DIM:
             raise ValueError(f"PagedMXFP8Score requires D={_HEAD_DIM}")
         if page_size not in (32, 64, 128):
@@ -117,11 +118,12 @@ class PagedMXFP8Score(PagedWarpdriveScore):
         if self.weight_dtype not in (cutlass.BFloat16, Float32):
             raise ValueError(f"PagedMXFP8Score weights must be BF16 or FP32, got {weight_dtype}")
         self.heads = heads
+        self.head_tile = _head_tile_for(heads)
         self.head_dim = head_dim
         self.page_size = page_size
         self.explicit_positions = explicit_positions
         self.pages_per_tile = _TILE_CANDIDATES // page_size
-        self.mma_tile = (_TILE_CANDIDATES, _HEAD_TILE, head_dim)
+        self.mma_tile = (_TILE_CANDIDATES, self.head_tile, head_dim)
         self.smem_plan = SmemPlan()
         self.k = Ring(
             self.k_stages,
@@ -131,7 +133,7 @@ class PagedMXFP8Score(PagedWarpdriveScore):
         )
         self.q = Ring(
             self.q_stages,
-            Tma(_HEAD_TILE * head_dim),
+            Tma(self.head_tile * head_dim),
             Umma,
             buffer=self.smem_plan.buffer("Q", self.dtype, align=1024),
         )
@@ -150,24 +152,25 @@ class PagedMXFP8Score(PagedWarpdriveScore):
         self.acc = Ring(self.acc_stages, Umma, Threads, release_fence="tmem_load")
         self.tmem_plan = (
             TmemPlan()
-            .region("acc", _HEAD_TILE * self.acc_stages)  # The handle selects its slot at runtime.
+            .region("acc", self.head_tile * self.acc_stages)  # The handle selects its slot at runtime.
             .region("Ksf", self.sf_cols, self.acc_stages)
             .region("Qsf", self.sf_cols)
         )
         self.work = WorkStream(schedule=OneShot())
 
     def resident_ctas(self, device: torch.device) -> int:
-        """CTAs that fit on the device at once, bounded by SMEM as in the BF16 kernel; every
-        native scale stage spans 128 rows of 4 bytes, including Q's padded heads."""
+        """CTAs that fit on the device at once, bounded by SMEM and SM100 512-col TMEM."""
         properties = get_device_properties(device)
         scale_bytes = _TILE_CANDIDATES * self.sf_cols
         cta_bytes = (
             self.k_stages * (_TILE_CANDIDATES * self.head_dim + scale_bytes)
-            + _HEAD_TILE * self.head_dim
+            + self.head_tile * self.head_dim
             + scale_bytes
             + 2048
         )
-        per_sm = max(1, properties.shared_memory_per_multiprocessor // cta_bytes)
+        per_sm_smem = properties.shared_memory_per_multiprocessor // cta_bytes
+        per_sm_tmem = 512 // self.tmem_plan.alloc_cols
+        per_sm = max(1, min(per_sm_smem, per_sm_tmem))
         return properties.multi_processor_count * per_sm
 
     def get_name(self) -> str:
@@ -207,13 +210,12 @@ class PagedMXFP8Score(PagedWarpdriveScore):
                         cute.recast_ptr(h.view("Qsf", write=True, by="threads").iterator, dtype=Uint32),
                         (4, 32),
                     )
-                    # H <= 16, so only the first row group holds heads.
-                    value = Uint32(_NEUTRAL_SCALES)
-                    if lane < self.heads:
-                        value = q_words[share.row, lane, 0]
-                    native[0, lane] = value
-                    for row_group in cutlass.range_constexpr(1, 4):
-                        native[row_group, lane] = Uint32(_NEUTRAL_SCALES)
+                    for row_group in cutlass.range_constexpr(4):
+                        row = 32 * row_group + lane
+                        value = Uint32(_NEUTRAL_SCALES)
+                        if row < self.heads:
+                            value = q_words[share.row, row, 0]
+                        native[row_group, lane] = value
                 page = Int32(0)
                 for i in cutlass.range(share.tiles, unroll=0):
                     slot = i % tiles_per_batch
@@ -401,7 +403,7 @@ class PagedMXFP8Score(PagedWarpdriveScore):
             tcgen05.MmaMXF8F6F4Op(
                 self.dtype,
                 self.dtype,
-                (_TILE_CANDIDATES, _HEAD_TILE, SCALE_GROUP),
+                (_TILE_CANDIDATES, self.head_tile, SCALE_GROUP),
                 tcgen05.CtaGroup.ONE,
                 tcgen05.OperandSource.SMEM,
                 OperandMajorMode.K,
@@ -429,7 +431,7 @@ class PagedMXFP8Score(PagedWarpdriveScore):
             cute.slice_(k_page_layout, (None, None, 0, 0)),
             (self.page_size, self.head_dim),
         )
-        # TMA zero-fills heads H .. 15 of the N16 operand; their scales are neutral.
+        # TMA zero-fills padded heads H .. head_tile - 1; their scales are neutral.
         q_hdt = cute.make_tensor(query.iterator, cute.select(query.layout, mode=[1, 2, 0]))
         tma_atom_q, q_tma = cute.nvgpu.make_tiled_tma_atom_B(
             tma_load,
