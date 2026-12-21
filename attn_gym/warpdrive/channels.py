@@ -259,13 +259,15 @@ class Channel:
     by their own completion mechanisms (such as ``Tma -> Umma``). ``"cluster"`` pairs
     cluster-scope remote releases (``mbarrier.arrive.release.cluster.shared::cluster``; local
     arrivals stay CTA-scoped) with cluster-scope acquire waits
-    (``mbarrier.try_wait.parity.acquire.cluster.shared::cta``), as required by PTX ISA 9.5
-    §9.7.15.16.19 Example 4 to order generic-memory accesses across CTAs. Multicast
-    ``Tma -> Threads/Warps`` channels derive ``"cluster"``; other channels default to ``"cta"``.
-    **Rule:** any cross-CTA channel whose signal publishes or protects ordinary memory (SMEM
-    filled via ``st.async`` or multicast TMA and read by generic loads, DSMEM, or global memory)
-    across CTAs must use ``remote_scope="cluster"``. This does not turn a local SMEM view into a
-    peer address.
+    (``mbarrier.try_wait.parity.acquire.cluster.shared::cta``). Unlike PTX ISA 9.5
+    §9.7.15.16.19 Example 4, mixed local/remote arrivals rely on the hardware assumption
+    in docs/warpdrive/clusters.md. Multicast ``Tma -> Threads/Warps`` and buffered thread
+    producers with both ``Umma`` and thread consumers derive ``"cluster"``. Buffered
+    ``Threads/Warps -> Umma`` channels derive ``"cluster_smem"``: relaxed cluster arrivals and
+    waits paired with restricted fences (PTX §9.7.15.4) publish only the signalling CTA's shared
+    memory on FULL. EMPTY waits for MMA completion at CTA scope. Other channels default to
+    ``"cta"``. Use ``"cluster"`` for global memory or peer writes outside the
+    signaller's local SMEM. No scope turns a local SMEM view into a peer address.
 
     ``override``: replace derived values of the channel's ``cluster.Scope``. The user value
     wins, and ``describe()`` prints it next to the derived one, flagging differences. Keys:
@@ -363,8 +365,8 @@ class Channel:
             )
         if isinstance(self.producer, Tma) and self.commit_fence:
             raise ValueError("TMA producers do not arrive, so they have no commit to fence")
-        if self.remote_scope not in (None, "cta", "cluster"):
-            raise ValueError(f"remote_scope must be 'cta' or 'cluster', got {self.remote_scope!r}")
+        if self.remote_scope not in (None, "cta", "cluster", "cluster_smem"):
+            raise ValueError(f"remote_scope must be 'cta', 'cluster' or 'cluster_smem', got {self.remote_scope!r}")
         if self.buffer is not None:
             named = {self.buffer.name: self.buffer} if isinstance(self.buffer, SmemBuffer) else self.buffer
             if (
@@ -470,17 +472,20 @@ class Channel:
         unknown = set(self.override or {}) - set(SCOPE_OVERRIDES)
         if unknown:
             raise ValueError(f"unknown override keys {sorted(unknown)}; one of {SCOPE_OVERRIDES}")
-        consumer_mechs = set(self.consumer.values()) if self.per_role else {self.consumer}
-        self.derived_remote_scope = (
-            "cluster"
-            if isinstance(self.producer, Tma) and self.producer.multicast and (consumer_mechs & {Threads, Warps})
-            else "cta"
-        )
+        self.derived_commit_fence, self.derived_release_fence = derived_fences(self)
+        # Peer writers publish both CTAs' operands to the MMA issuer. The lane-local
+        # proxy fence cannot replace a cluster release/acquire across that handoff.
+        multicast = isinstance(self.producer, Tma) and self.producer.multicast
+        mma_only = self.producer in (Threads, Warps) and set(self.mechanisms("consumer")) == {Umma}
+        if self.remote_scope == "cluster_smem" and not mma_only:
+            raise ValueError("remote_scope='cluster_smem' requires Threads/Warps -> Umma")
+        if self.derived_commit_fence:
+            self.derived_remote_scope = "cluster_smem" if mma_only else "cluster"
+        elif multicast and self.derived_release_fence:
+            self.derived_remote_scope = "cluster"
         self.remote_scope_overridden = self.remote_scope is not None
         if self.remote_scope is None:
             self.remote_scope = self.derived_remote_scope
-        # The proxy rules behind both defaults are fences.RULES.
-        self.derived_commit_fence, self.derived_release_fence = derived_fences(self)
         if not self.release_fence_overridden:
             self.release_fence = self.derived_release_fence
         if not self.commit_fence_overridden:
@@ -830,9 +835,9 @@ class Handle(_Stage):
     its barriers at the same offsets). ``commit(signal=False)``/``release(signal=False)`` close
     the handle for the checker while the caller signals the barrier itself.
 
-    ``skip_fence=..., reason=...`` on the call that opened the handle (``acquire``, ``wait``,
-    ``span``) also covers its closing signal, which a ``with`` block runs implicitly; a
-    ``commit``/``release`` that passes its own replaces it.
+    Only the ``before`` part of ``skip_fence`` on ``acquire``, ``wait`` or ``span`` carries
+    over to the closing signal, which a ``with`` block runs implicitly. An explicit skip on
+    ``commit`` or ``release`` replaces it.
     """
 
     _closed_hint = (
@@ -847,7 +852,7 @@ class Handle(_Stage):
         self.phase = phase
         self._label = label
         self._is_producer = is_producer
-        self._skip = skip  # the opening call's FenceSkip, which also covers the close
+        self._skip = skip  # the opening call's FenceSkip
         # Trace-time lifetime record, shared by loop-carried copies of this handle.
         key = index if end._chan.fixed else None
         self.rec = HandleRecord(
@@ -967,7 +972,10 @@ class Handle(_Stage):
             trace = self._end._trace
             trace.record(self._end._chan.name, "rendezvous", self._label, order=self.rec.order)
             _fence(self._end._chan.commit_fence)
-            self._end._named_wait(self._end._chan.full_barriers, self.index, "commit", skip)
+            # The opening call's 'after' covered EMPTY, not this FULL rendezvous.
+            self._end._named_wait(
+                self._end._chan.full_barriers, self.index, "commit", skip, skip if skip_fence else None
+            )
         elif signal:
             self._end._signal(self.index, skip=skip)
 
@@ -1097,7 +1105,7 @@ class Span(Handle):
         def wait():
             bar = end._empty(self.index) if self._is_producer else end._full(self.index)
             with wait_range(end._trace, f"{end._chan.name}.{op}"):
-                _parity_wait(bar, self.phase, end._chan.wait, _wait_scope(end._chan))
+                _parity_wait(bar, self.phase, end._chan.wait, end._wait_scope())
             after_sync(end._trace, self._skip)
 
         if_generate(i == 0, wait)
@@ -1436,13 +1444,13 @@ class _End:
         # Ring stages have consecutive IDs and one count.
         return Int32(barriers[0]._allocated_id()) + index, barriers[0].threads
 
-    def _named_wait(self, barriers, index, op, skip=None):
+    def _named_wait(self, barriers, index, op, before_skip, after_skip):
         """``bar.sync`` on a named channel's slot: an arrival and a wait, so in a tcgen05 role
         it takes both thread-sync fences."""
-        before_sync(self._trace, skip)
+        before_sync(self._trace, before_skip)
         with wait_range(self._trace, f"{self._chan.name}.{op}"):
             _named_sync(*self._named(barriers, index))
-        after_sync(self._trace, skip)
+        after_sync(self._trace, after_skip)
 
     def _named_arrive(self, barriers, index):
         _named_arrive(*self._named(barriers, index))
@@ -1469,6 +1477,16 @@ class _End:
                     self._named_arrive(self._chan.empty_barriers, j)
             else:
                 _named_arrive_if(cond, *self._named(self._chan.empty_barriers, j))
+
+    def _wait_scope(self) -> str:
+        if not self._chan.scope.pair:
+            return "cta"
+        scope = self._chan.remote_scope
+        # Only FULL publishes generic SMEM. EMPTY observes tcgen05.commit's completion
+        # signal on this CTA's own barrier (PTX 9.5 §9.7.18.12.1).
+        if scope == "cluster_smem" and isinstance(self, ProducerEnd):
+            return "cta"
+        return scope
 
     def _full(self, index):
         return self._bars + index
@@ -1588,10 +1606,18 @@ class _End:
             skip,
         )
 
+    def _signal_fences(self, mech, fence, skip):
+        _fence(fence)
+        if mech is Umma and fence:
+            # The elected commit tracks MMAs, not the other lanes' tcgen05.ld/st.
+            if "tmem_load" in fence or "tmem_store" in fence:
+                before_sync(self._trace, skip)
+            cute.arch.sync_warp()
+
     def _arrive(self, mech, bar, fence, mask, skip=None):
         """Signal ``bar`` in each CTA of ``self.targets``; ``mask``: the ``tcgen05.commit``
         multicast mask (an int, or ``{rank: mask}``)."""
-        _fence(fence)
+        self._signal_fences(mech, fence, skip)
         cluster, targets = self._chan.cluster, self.targets
         if mech is Umma:
             # A tcgen05.commit performs tcgen05.fence::before_thread_sync for its MMAs itself.
@@ -1607,8 +1633,6 @@ class _End:
             )
             if multicast and isinstance(mask, dict):
                 mask = rank_value({r: mask[r] for r in self.ctas}, cluster_rank)
-            if fence:
-                cute.arch.sync_warp()
             with cute.arch.elect_one():
                 if multicast:
                     cute.nvgpu.tcgen05.commit(bar, mask, cluster.cta_group)
@@ -1631,17 +1655,17 @@ class _End:
         if not self._chan.scope.pair:
             cute.arch.mbarrier_arrive(bar)
             return
-        # See Channel.remote_scope: cluster-scope releases on remote arrivals (paired with
-        # cluster-scope acquire waits) order generic-memory accesses across CTAs; local arrivals
-        # to this CTA's own barrier stay CTA-scoped.
-        scope = _nvvm.MemScopeKind.CLUSTER if self._chan.remote_scope == "cluster" else None
+        scope = self._chan.remote_scope
+        # All restricted arrivals, including the leader's, must be mutually strong (§8.7).
+        # A mapped address works for either rank; split only to avoid a full local GPU membar.
+        local_scope = "cta" if scope == "cluster" else scope
         shared = set(targets.values())
         if len(shared) == 1:  # every CTA of the role signals the same ranks
             for c in shared.pop():
                 if self.ctas == (c,):
-                    mbarrier_arrive(bar)
-                elif scope is not None and c in self.ctas:
-                    _arrive_local_or_remote(bar, c, scope)
+                    mbarrier_arrive(bar, scope=local_scope)
+                elif scope != local_scope and c in self.ctas:
+                    _arrive_local_or_remote(bar, c)
                 else:
                     mbarrier_arrive(bar, c, scope=scope)
             return
@@ -1653,9 +1677,9 @@ class _End:
             by_rank = {r: cs[k] for r, cs in targets.items()}
             c = rank_value(by_rank, rank)
             if all(r == t for r, t in by_rank.items()):
-                mbarrier_arrive(bar)
-            elif scope is not None and any(r == t for r, t in by_rank.items()):
-                _arrive_local_or_remote(bar, c, scope)
+                mbarrier_arrive(bar, scope=local_scope)
+            elif scope != local_scope and any(r == t for r, t in by_rank.items()):
+                _arrive_local_or_remote(bar, c)
             else:
                 mbarrier_arrive(bar, c, scope=scope)
 
@@ -1778,7 +1802,7 @@ class _End:
         self._check_slot(slot, op)
         index, phase, label = self._current(slot)
         self._trace.record(self._chan.name, op, label)
-        token = Token(self, slot, mbarrier_try_wait(bar(index), phase, scope=_wait_scope(self._chan)))
+        token = Token(self, slot, mbarrier_try_wait(bar(index), phase, scope=self._wait_scope()))
         token._minted = True
         return token
 
@@ -1866,11 +1890,11 @@ class _End:
         if chan.named:
             self._check_turn("producer" if producer else "consumer", op)
             barriers = chan.empty_barriers if producer else chan.full_barriers
-            self._named_wait(barriers, index, op, skip)
+            self._named_wait(barriers, index, op, skip, skip)
         else:
             with wait_range(self._trace, f"{chan.name}.{op}"):
                 bar = self._empty(index) if producer else self._full(index)
-                _wait(bar, phase, ready, chan.wait, _wait_scope(chan))
+                _wait(bar, phase, ready, chan.wait, self._wait_scope())
             after_sync(self._trace, skip)
         return index, phase, label
 
@@ -1937,7 +1961,7 @@ class ProducerEnd(_End):
         self._check_current()
         self._trace.record(self._chan.name, "tail", None)
         n = self._chan.n
-        scope = _wait_scope(self._chan)
+        scope = self._wait_scope()
         with wait_range(self._trace, f"{self._chan.name}.tail"):
             if self._chan.fixed:
                 # Only slots this end acquired: another instance's slot keeps its own parity.
@@ -1981,14 +2005,14 @@ class ConsumerEnd(_End):
         handle = self.wait(slot, skip_fence=skip_fence, reason=reason)
         close = handle._close(False, "release")
         # A peek traced *later* may reach this release across a loop backedge. Start fenced;
-        # elide only once the entire role proves this end/slot preview-free. Group just the
-        # optional fences, never the thread-sync or the EMPTY arrival, in removable host IR.
+        # elide only once the entire role proves this end/slot preview-free. Keep the
+        # per-lane fences and their Umma warp sync together, outside the EMPTY arrival.
         kinds = self._chan.fences("consumer", self._role)
         region = None
         if kinds:
             region = scf.ExecuteRegionOp([])
             with ir.InsertionPoint(region.region.blocks.append()):
-                _fence(kinds)
+                self._signal_fences(self._chan.mechanism("consumer", self._role), kinds, handle._skip)
                 scf.YieldOp([])
 
         def elide_if_never_peeked():
@@ -2050,7 +2074,7 @@ class ConsumerEnd(_End):
         self._check_hold(slot, "peek")
         self._trace.record(self._chan.name, "peek", label)
         with wait_range(self._trace, f"{self._chan.name}.peek"):
-            _parity_wait(self._full(index), phase, self._chan.wait, _wait_scope(self._chan))
+            _parity_wait(self._full(index), phase, self._chan.wait, self._wait_scope())
         after_sync(self._trace, skip)
         preview = Preview(self, index, phase, slot)
         self._rec.previews.append(preview)
@@ -2131,21 +2155,15 @@ def advance_state(state: pipeline.PipelineState, count: int | Int32) -> pipeline
     return state
 
 
-def _wait_scope(chan: Channel):
-    """Acquire scope for mbarrier waits on ``chan``: cluster when ``remote_scope=='cluster'``."""
-    return _nvvm.MemScopeKind.CLUSTER if (chan.scope.pair and chan.remote_scope == "cluster") else None
-
-
 @cute.jit
-def _arrive_local_or_remote(bar, target, scope: cutlass.Constexpr):
-    """Local CTA-scope arrival when ``cluster_rank() == target``, else remote arrival with ``scope``."""
+def _arrive_local_or_remote(bar, target):
     if cluster_rank() == Int32(target):
         mbarrier_arrive(bar)
     else:
-        mbarrier_arrive(bar, target, scope=scope)
+        mbarrier_arrive(bar, target, scope="cluster")
 
 
-def _wait(bar, phase, ready, mode: str, scope=None):
+def _wait(bar, phase, ready, mode: str, scope: str):
     """Blocking parity wait on ``bar``; with a probe's ``ready``, only if the probe failed."""
     if ready is None:
         _parity_wait(bar, phase, mode, scope)
@@ -2153,7 +2171,7 @@ def _wait(bar, phase, ready, mode: str, scope=None):
         if_generate(ready == 0, lambda: _parity_wait(bar, phase, mode, scope))
 
 
-def _parity_wait(bar, phase, mode: str, scope=None):
+def _parity_wait(bar, phase, mode: str, scope: str):
     """Wait for ``bar`` to complete phase ``phase``: ``"suspend"`` with the suspend-time hint,
     ``"spin"`` by retrying a hint-less ``try_wait`` (``Channel.wait``)."""
     if mode == "spin":
@@ -2163,7 +2181,7 @@ def _parity_wait(bar, phase, mode: str, scope=None):
 
 
 @cute.jit
-def _spin_wait(bar, phase, scope: cutlass.Constexpr = None):
+def _spin_wait(bar, phase, scope: cutlass.Constexpr):
     # The peeled first probe is the fast path of a satisfied wait: a single-site loop is smaller
     # but made the GDN backward summary 4% slower (229.0 vs 220.9 us at 1x131072 H2).
     ready = mbarrier_try_wait(bar, phase, scope=scope)

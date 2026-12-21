@@ -114,26 +114,24 @@ if cutedsl_version_matches(">=4.7"):
 
     # The legacy FastDivmodDivisor warns from 4.7; the divmod arithmetic is the same.
     FastDivmodDivisor = cute.FastDivmodDivisorV2
-    mbarrier_arrive = cute.arch.mbarrier_arrive
+    _mbarrier_arrive = cute.arch.mbarrier_arrive
 else:
     from cutlass.base_dsl.arch import Arch
 
     FastDivmodDivisor = cute.FastDivmodDivisor
 
     @dsl_user_op
-    def mbarrier_arrive(
+    def _mbarrier_arrive(
         mbar_ptr: cute.Pointer,
         peer_cta_rank_in_cluster: int | Int32 | None = None,
         arrive_count: int | Int32 = 1,
         *,
+        relaxed: bool = False,
         scope: nvvm.MemScopeKind | None = None,
         loc=None,
         ip=None,
     ) -> None:
-        """Backport ``cute.arch.mbarrier_arrive(scope=...)``, defaulting to CTA scope.
-
-        CuTeDSL 4.6's wrapper fixes CTA scope, but its NVVM op accepts a scope.
-        """
+        """CuTeDSL 4.6 exposes scope and relaxed ordering on the NVVM op only."""
         if peer_cta_rank_in_cluster is None:
             addr = mbar_ptr.to_llvm_ptr(loc=loc, ip=ip)
         else:
@@ -144,9 +142,21 @@ else:
             addr,
             count=Int32(arrive_count).ir_value(loc=loc, ip=ip),
             scope=nvvm.MemScopeKind.CTA if scope is None else scope,
+            relaxed=relaxed,
             loc=loc,
             ip=ip,
         )
+
+
+def mbarrier_arrive(mbar_ptr: cute.Pointer, target: int | Int32 | None = None, *, scope: str = "cta") -> None:
+    """Arrive with the requested release semantics, independent of the target address."""
+    if scope == "cta":
+        _mbarrier_arrive(mbar_ptr, target)
+        return
+    # PTX 9.5 §9.7.15.4: release local SMEM via the generic proxy before the strong write.
+    if scope == "cluster_smem":
+        nvvm.fence_sync_restrict(order=nvvm.MemOrderKind.RELEASE)
+    _mbarrier_arrive(mbar_ptr, target, scope=nvvm.MemScopeKind.CLUSTER, relaxed=scope == "cluster_smem")
 
 
 @dsl_user_op
@@ -154,56 +164,32 @@ def mbarrier_try_wait(
     mbar_ptr: cute.Pointer,
     phase: int | Int32,
     *,
-    scope: nvvm.MemScopeKind | None = None,
+    scope: str = "cta",
+    timeout_ns: int | None = None,
     loc=None,
     ip=None,
 ) -> Boolean:
-    """``mbarrier.try_wait.parity`` with an optional memory scope (default CTA)."""
-    if scope is None:
+    """Probe with the channel's acquire semantics. Only cluster waits use the suspend hint."""
+    if scope == "cta":
         return cute.arch.mbarrier_try_wait(mbar_ptr, phase, loc=loc, ip=ip)
-    return Boolean(
-        nvvm.mbarrier_wait_parity(
-            mbar_ptr.to_llvm_ptr(loc=loc, ip=ip),
-            Int32(phase).ir_value(loc=loc, ip=ip),
-            nvvm.MBarrierWaitKind.TRY,
-            scope=scope,
-            loc=loc,
-            ip=ip,
+    addr = mbar_ptr.to_llvm_ptr(loc=loc, ip=ip)
+    parity = Int32(phase).ir_value(loc=loc, ip=ip)
+    order = nvvm.MemOrderKind.RELAXED if scope == "cluster_smem" else nvvm.MemOrderKind.ACQUIRE
+    if timeout_ns is not None:
+        if not hasattr(nvvm, "mbarrier_try_wait_parity_timelimit"):
+            raise NotImplementedError("timeout_ns requires NVVM mbarrier_try_wait_parity_timelimit")
+        ticks = Int32(timeout_ns).ir_value(loc=loc, ip=ip)
+        ready = nvvm.mbarrier_try_wait_parity_timelimit(
+            addr, parity, ticks, scope=nvvm.MemScopeKind.CLUSTER, order=order, loc=loc, ip=ip
         )
-    )
-
-
-@dsl_user_op
-def _mbarrier_try_wait_timelimit(
-    mbar_ptr: cute.Pointer,
-    phase: int | Int32,
-    timeout_ns: int | Int32,
-    *,
-    scope: nvvm.MemScopeKind,
-    loc=None,
-    ip=None,
-) -> Boolean:
-    if hasattr(nvvm, "mbarrier_try_wait_parity_timelimit"):
-        return Boolean(
-            nvvm.mbarrier_try_wait_parity_timelimit(
-                mbar_ptr.to_llvm_ptr(loc=loc, ip=ip),
-                Int32(phase).ir_value(loc=loc, ip=ip),
-                Int32(timeout_ns).ir_value(loc=loc, ip=ip),
-                scope=scope,
-                loc=loc,
-                ip=ip,
-            )
+    else:
+        ready = nvvm.mbarrier_wait_parity(
+            addr, parity, nvvm.MBarrierWaitKind.TRY, scope=nvvm.MemScopeKind.CLUSTER, order=order, loc=loc, ip=ip
         )
-    return Boolean(
-        nvvm.mbarrier_wait_parity(
-            mbar_ptr.to_llvm_ptr(loc=loc, ip=ip),
-            Int32(phase).ir_value(loc=loc, ip=ip),
-            nvvm.MBarrierWaitKind.TRY,
-            scope=scope,
-            loc=loc,
-            ip=ip,
-        )
-    )
+    # Only a successful probe observes the release. A fence after a miss acquires nothing.
+    if scope == "cluster_smem":
+        nvvm.fence_sync_restrict(order=nvvm.MemOrderKind.ACQUIRE, loc=loc, ip=ip)
+    return Boolean(ready)
 
 
 @cute.jit
@@ -211,17 +197,16 @@ def mbarrier_wait(
     mbar_ptr: cute.Pointer,
     phase: int | Int32,
     *,
-    scope: cutlass.Constexpr = None,
+    scope: cutlass.Constexpr = "cta",
 ) -> None:
     """Blocking parity wait on ``mbar_ptr`` with an optional memory scope (default CTA)."""
-    if cutlass.const_expr(scope is None):
+    if cutlass.const_expr(scope == "cta"):
         cute.arch.mbarrier_wait(mbar_ptr, phase)
     else:
         # 10 ms suspend-time hint, matching cute.arch.mbarrier_wait.
-        suspend_hint_ns = Int32(10_000_000)
-        ready = _mbarrier_try_wait_timelimit(mbar_ptr, phase, suspend_hint_ns, scope=scope)
+        ready = mbarrier_try_wait(mbar_ptr, phase, scope=scope, timeout_ns=10_000_000)
         while not ready:
-            ready = _mbarrier_try_wait_timelimit(mbar_ptr, phase, suspend_hint_ns, scope=scope)
+            ready = mbarrier_try_wait(mbar_ptr, phase, scope=scope, timeout_ns=10_000_000)
 
 
 __all__ = [

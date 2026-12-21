@@ -388,7 +388,7 @@ flowchart LR
   role_load["load<br>warp 13 · 104 regs · cta all"]
   role_relay["relay<br>warp 14 · 104 regs · cta all"]
   stream_work[["stream work<br>OneShot(), Raster(along=m)<br>decoded locally in every role"]]
-  channel_ds("ds · Ring(1)<br>Warps -#gt; Umma<br>full leader 18<br>empty leader 1, peer 1<br>pair-scoped, release_mask 0b11, remote_scope cta, tail<br>override commit_fence smem_async -#gt; none  (differs from derived)<br>buffer dS, dSx")
+  channel_ds("ds · Ring(1)<br>Warps -#gt; Umma<br>full leader 18<br>empty leader 1, peer 1<br>pair-scoped, release_mask 0b11, remote_scope cluster_smem, tail<br>override commit_fence smem_async -#gt; none  (differs from derived)<br>buffer dS, dSx")
   named_list_barriers["named barriers<br>compute_sync id 3 · 256 threads<br>reduce_sync id 4 · 128 threads<br>epi_sync_wg0 id 5 · 128 threads<br>epi_sync_wg1 id 6 · 128 threads<br>users known after a compile"]
   barriers_xchg[("xchg<br>Barriers: 1 mbarriers, layer-initialized [1]<br>user-driven (unchecked)<br>roles reach it through barrier_ptr")]
   storage_aliases["storage aliases<br>smem dKepi overlaps K (k)<br>smem dVepi overlaps V (v)<br>tmem P inside S<br>tmem dS inside dP<br>tmem dQ inside S"]

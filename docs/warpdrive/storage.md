@@ -127,7 +127,8 @@ ring does not add: read stage 0 -> overwrite overlapping bytes in stage 1
 Each CTA in a cluster allocates its own copy at the same offset. Pair-scoped channels can
 bind buffers, but `h.data` still selects local SMEM. Binding derives `commit_fence="smem_async"` for
 `Threads`/`Warps` → `Umma` ([Storage and fences](channels.md#storage-and-fences)); it adds
-no DSMEM publication. `remote_scope` still defaults to `"cta"`. For ordinary memory read
+no DSMEM addressing. That handoff defaults to `remote_scope="cluster_smem"` so a pair's MMA
+issuer sees both CTAs' writes. For ordinary memory read
 by a peer, follow the [pair memory-scope rules](clusters.md#memory-scope).
 
 ## Check declared aliases

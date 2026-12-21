@@ -112,6 +112,30 @@ This supplies **only** the local arrival, not fences or remote targets. `Threads
 from every bound thread. Other sparse counts need an override and your own participation
 and ordering argument.
 
+### Raw signals across CTAs
+
+A raw remote arrival must match the channel's [memory scope](clusters.md#memory-scope).
+Where possible, have the writers signal a local barrier and let a relay perform the managed
+cluster release. Lane fences and election remain yours.
+
+`ptx_check.check_cluster_arrivals(ptx)` checks restricted fences around relaxed cluster arrivals
+and waits. It flags remote arrivals and waits with different scopes in either direction, matching
+SMEM bases, byte offsets and indexing modes through `mapa`. A relaxed cluster wait requires
+**every** arrival (even local or transaction-arm) to be relaxed cluster. A relaxed cluster
+arrival also rules out CTA waits. The checker cannot match a fixed stage to a dynamic one or
+verify transaction byte counts. The raw `signal_ds` in 2-CTA FA4 backward needs the
+stacked relay change (#1252): its CTA-scoped remote arrivals fail this check.
+
+Even if both sides use CTA scope, `cluster-store` reports a remote arrival reachable from the
+same lane's shared store without an intervening lane fence, membar or cluster release. A CTA
+release alone does not drain those stores on SM100. The check follows the same thread paths as
+`check_bulk_copies`; it cannot identify another lane's stores or prove async-proxy ordering.
+For a barrier that publishes no SMEM (e.g. releasing a TMEM accumulator), use
+`check_cluster_arrivals(ptx, count_only_offsets={op.barrier_offset("dp", "empty")})`.
+`op.barrier_offset(name, "full" | "empty")` gives the first stage's byte offset. The exemption
+matches that literal offset on **any** base register and indexing mode, including a whole
+indexed ring. It skips only the store check and does not clear stores for later signals.
+
 ### tcgen05 thread-sync fences on raw synchronization
 
 Besides the standard memory-consistency mechanisms, PTX orders one thread's `tcgen05` operation

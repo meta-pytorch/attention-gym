@@ -218,12 +218,31 @@ Channels
 ## Memory scope
 
 `remote_scope` controls the memory scope of cross-CTA remote arrivals and waits, not which CTA's
-memory a load reads. The default is `"cta"` (except multicast `Tma -> Threads/Warps` channels and
-the cluster `work_cluster` relay, which default to `"cluster"`). TMA/UMMA handoffs use their own completion
-mechanisms. For ordinary SMEM or global accesses ordered across CTAs (including `st.async` or
-multicast TMA refills read by generic loads), use `remote_scope="cluster"`, which emits
-`.release.cluster` on remote arrivals (keeping local arrivals CTA-scoped) and `.acquire.cluster` on
-waits. Prefer `Warps` over `Threads` on cluster-scoped consumer rings so one elected lane per warp
+memory a load reads. CTA-local channels stay CTA-scoped.
+
+- `"cta"` (default): count only across CTAs. TMA/UMMA handoffs use their own completion mechanisms.
+- `"cluster_smem"` (buffered `Threads/Warps -> Umma`): publish the signalling CTA's local shared
+  memory to the pair's MMA issuer. In addition to each writer's proxy fence, **both local and
+  remote** signallers run `fence.release.sync_restrict::shared::cta.cluster` before `mbarrier.arrive.relaxed.cluster`.
+  The FULL waiter runs `fence.acquire.sync_restrict::shared::cluster.cluster` after each
+  `mbarrier.try_wait.parity.relaxed.cluster` (PTX ISA 9.5 §§8.8, 9.7.15.4). This does not publish
+  global memory or order accesses to a peer's SMEM by the signaller. Even the local acquire
+  covers only SMEM. Only `Threads/Warps -> Umma` channels accept this scope.
+
+  EMPTY needs only MMA completion, not a thread's SMEM publication. `tcgen05.commit`
+  multicasts a cluster-scope arrive-on to each target CTA's own barrier **after** the tracked
+  MMAs complete (PTX 9.5 §9.7.18.12.1). As on other commit-only barriers, each producer waits
+  locally at CTA scope. This relies on the [MMA reuse assumption](guarantees.md#hardware-assumptions),
+  not on CTA scope ordering generic accesses between CTAs.
+- `"cluster"` (multicast `Tma -> Threads/Warps`, `work_cluster`, and buffered thread producers
+  with both `Umma` and thread consumers): `.release.cluster` on remote
+  arrivals and `.acquire.cluster` on waits. Use this full form for global memory or peer writes.
+  Local arrivals retain `.release.cta` to avoid a `MEMBAR.ALL.GPU` on SM100. When both kinds
+  contribute to one phase, this relies on hardware preserving a peer release through a later
+  local arrival. Unlike the restricted handoff, the mixed scopes do not establish a chain of
+  mutually strong RMWs under PTX §§8.7, 8.9.2 (compare §9.7.15.16.19 Example 4).
+
+Prefer `Warps` over `Threads` on cluster-scoped consumer rings so one elected lane per warp
 issues the remote arrival.
 
 Each CTA allocates its own copy of every `SmemPlan` buffer at matching offsets. A consumer's
