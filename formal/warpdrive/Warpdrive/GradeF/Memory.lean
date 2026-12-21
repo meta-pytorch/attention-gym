@@ -2,10 +2,6 @@ import Warpdrive.GradeF.Barrier
 
 namespace Warpdrive.GradeF
 
-/-- Global addresses are normalized so that the immutable map starts at this
-address. Each of the 64 rows of a tile is contiguous (128 bytes). -/
-def inputBase : Nat := 2^63
-
 inductive Cell where
   | shared (byte : Nat)
   | global (byte : Nat)
@@ -30,7 +26,7 @@ def initializes (x : Node) := ∃ b n, x.op = .init b n
 def beatAt (x : Node) (addr : Nat) :=
   ∃ dst b u y k, x.op = .copy dst b u y ∧ x.beat = some k ∧ addr = dst + 2*k.val
 
-def reads (e : Event) (c : Cell) : Prop :=
+def reads (inputBase : Nat) (e : Event) (c : Cell) : Prop :=
   let x := e.node
   (atomic x ∧ word x c) ∨
   (∃ addr j, x.op = .load addr ∧ c = .shared j ∧ span addr 2 j) ∨
