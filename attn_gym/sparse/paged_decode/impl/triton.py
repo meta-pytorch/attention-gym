@@ -36,6 +36,7 @@ from attn_gym._backends.triton.utils import (
 
 from . import triton_tiles
 from ._triton_common import finish_attention, natural_lse, selection_budget, window_start
+from .routing import triton_unsupported_reason
 
 # log2(e) and ln(2) stay literals: Triton rechecks every module global a kernel reads on each
 # launch, and reading the shared LOG2_E/LN_2 constexprs added about 5 us of host time per call
@@ -549,12 +550,9 @@ def paged_sparse_decode(
     group = num_heads // kv_heads
     head_dim_v = value_cache.shape[-1]
     block_m = max(16, triton.next_power_of_2(group))
-    if block_m * max(head_dim, head_dim_v) > 64 * 256:
-        raise ValueError(
-            f"The fused paged_sparse_decode keeps {group} query heads per KV head of width "
-            f"{max(head_dim, head_dim_v)} in registers, which exceeds its 16K-element tile; use "
-            "impl='reference'."
-        )
+    reason = triton_unsupported_reason(query, value_cache, kv_heads)
+    if reason is not None:
+        raise ValueError(f"The fused paged_sparse_decode {reason}; use impl='reference'.")
 
     # torch.empty with an explicit device is cheaper per call than Tensor.new_empty here.
     out = torch.empty(num_rows, num_heads, head_dim_v, dtype=query.dtype, device=query.device)
