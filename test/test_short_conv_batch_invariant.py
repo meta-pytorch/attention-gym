@@ -59,6 +59,32 @@ def test_dense_training_checks_packed_gradient_halo():
             causal_conv1d(x, weight, kernel_options=INVARIANT)
 
 
+def test_dense_training_checks_the_layout_packing_would_hide():
+    """Packing copies strided channels into a contiguous tensor the operator would accept."""
+    with FakeTensorMode():
+        x = torch.empty(2, 8, 4, device="cuda").transpose(1, 2)
+        weight = torch.empty(8, 4, device="cuda", requires_grad=True)
+        with pytest.raises(ValueError, match="contiguous channels"):
+            causal_conv1d(x, weight, kernel_options=INVARIANT)
+
+
+@pytest.mark.parametrize(
+    "fields,error,match",
+    [((32, 2, 0), ValueError, "times_per_block must be positive"), ((32, 2.0, 1), TypeError, "must be integers")],
+)
+def test_forward_schedule_is_checked_before_use(fields, error, match):
+    """The batch-invariant tile check divides by the forward schedule, and the operator schema
+    would convert a non-integer field."""
+    from attn_gym.linear.short_conv import ShortConvConfig
+
+    with FakeTensorMode():
+        x = torch.empty(1, 8, 4, device="cuda")
+        weight = torch.empty(4, 4, device="cuda")
+        options = {"backend": "warpdrive", "forward_config": ShortConvConfig(*fields), **INVARIANT}
+        with pytest.raises(error, match=match):
+            causal_conv1d(x, weight, kernel_options=options)
+
+
 @pytest.mark.parametrize(
     "channels,with_history,activation,dtype",
     [
@@ -209,3 +235,16 @@ def test_decode_rebatching_across_channel_groups_and_launch_modes():
         actual = causal_conv1d_decode(x[-batch:], weight, state, state_indices=slots, **opts)
         _assert_bits(actual[-1], expected[0])
         _assert_bits(state[1], alone[0])
+
+
+def test_decode_schedule_fields_are_checked_before_dispatch():
+    """The decode operator schema would convert a non-integer schedule field."""
+    from attn_gym.linear.short_conv import ShortConvConfig
+
+    with FakeTensorMode():
+        x = torch.empty(2, 64, device="cuda")
+        weight = torch.empty(64, 4, device="cuda")
+        state = torch.empty(2, 3, 64, device="cuda")
+        options = {"backend": "warpdrive", "forward_config": ShortConvConfig(64, 2.0, 8)}
+        with pytest.raises(TypeError, match="must be integers"):
+            causal_conv1d_decode(x, weight, state, kernel_options=options)

@@ -142,6 +142,11 @@ _META_SCRIPT = textwrap.dedent(
         assert output.shape == q.shape
         assert final_state.shape == (state.shape if final else (0,))
         assert entry_states.shape == (saved, heads, 32, 128, 4)
+
+    from attn_gym.linear.short_conv import ops as short_conv_ops
+
+    x, weight = torch.empty(1, 8, 64, device="meta"), torch.empty(64, 4, device="meta")
+    assert short_conv_ops.short_conv_forward_op(x, weight, None, None, [128, 2, 1]).shape == x.shape
     print("ok")
     """
 )

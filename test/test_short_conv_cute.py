@@ -2921,6 +2921,26 @@ def test_short_conv_decode_custom_op_registration(paged_short_conv_inputs, dtype
     )
 
 
+@pytest.mark.parametrize("operation", ["paged_causal_conv1d", "causal_conv1d_decode"])
+def test_pool_updates_reject_slots_the_kernels_cannot_advance_in_place(operation):
+    """The CuTeDSL pool updates store each slot as one compact ``[W - 1, C]`` tile through
+    16-byte vectors, and their launchers cannot copy the pool without losing the update."""
+    x = torch.randn(2, 16, device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn(16, 4, device="cuda", dtype=x.dtype)
+    routes = torch.tensor((1, 2), device="cuda", dtype=torch.int32)
+    options = {"backend": "warpdrive"}
+
+    def run(state):
+        if operation == "causal_conv1d_decode":
+            return causal_conv1d_decode(x, weight, state, state_indices=routes, kernel_options=options)
+        return paged_causal_conv1d(x[:, None], weight, state, routes, kernel_options=options)
+
+    with pytest.raises(ValueError, match="contiguous within each"):
+        run(torch.randn(3, 16, 3, device="cuda", dtype=x.dtype).transpose(1, 2))
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        run(torch.randn(3 * 3 * 16 + 1, device="cuda", dtype=x.dtype)[1:].view(3, 3, 16))
+
+
 def test_short_conv_decode_validates_inputs_and_config(paged_short_conv_inputs):
     """Reject malformed tensor contracts and channel-incompatible schedules."""
     x, weight, state, slots = paged_short_conv_inputs(channels=6)

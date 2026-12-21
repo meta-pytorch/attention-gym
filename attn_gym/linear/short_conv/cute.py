@@ -68,6 +68,7 @@ from attn_gym.linear.short_conv.validation import (
     validate_compact_slots,
     validate_config,
     validate_contiguous,
+    validate_cute_forward,
     validate_decode_inputs,
     validate_inputs,
     validate_paged_inputs,
@@ -757,10 +758,12 @@ def _cute_short_conv_fwd_cuda(
     activation: str | None = None,
     batch_invariant: bool = False,
 ) -> torch.Tensor:
+    """Check a raw operator call, then launch the forward."""
+    config = validate_cute_forward(x, weight, cu_seqlens, initial_state, schedule)
     return _launch_forward(
         x,
         weight,
-        ShortConvConfig(*schedule),
+        config,
         cu_seqlens,
         initial_state,
         activation=activation,
@@ -910,6 +913,7 @@ def _decode_fake(x, weight, state, state_indices, schedule=None, *, activation=N
     validate_compact_slots(state)
     validate_contiguous(weight=weight)
     _validate_cuda_input(x, allow_meta=True)
+    resolve_activation(activation)
     if schedule is not None:
         validate_config(ShortConvConfig(*schedule), x.shape[1], "forward_config")
     return x.new_empty(x.shape)
@@ -921,6 +925,7 @@ def _paged_forward_fake(x, weight, state, state_indices, has_initial_state, cu_s
     validate_compact_slots(state)
     validate_contiguous(weight=weight)
     _validate_cuda_input(x, allow_meta=True)
+    resolve_activation(activation)
     return x.new_empty(x.shape)
 
 
@@ -975,21 +980,22 @@ def causal_conv1d_cuda(
     activation: str | None,
     options: Mapping[str, Any],
 ) -> torch.Tensor:
-    """Run :func:`attn_gym.linear.short_conv.causal_conv1d` on validated inputs.
+    """Run :func:`attn_gym.linear.short_conv.causal_conv1d` through its training operators.
 
-    ``initial_state`` is None for width one, and ``options`` are validated kernel options.
+    ``initial_state`` is None for width one, and ``options`` are validated kernel options. The
+    forward operator checks the tensors.
     """
-    validate_contiguous(weight=weight, initial_state=initial_state)
     persistent_tma_input_gradient = options["persistent_tma_input_gradient"]
+    # Traced graphs reject an unknown activation here; the opaque forward resolves it again.
     resolve_activation(activation)
     channels = x.shape[2]
-    defaults = ShortConvTunedConfig.default(
-        x.dtype,
-        packed=cu_seqlens is not None,
-    )
-    forward = options["forward_config"] or _compatible_config(defaults.forward, channels)
-    input_grad = options["input_grad_config"] or _compatible_config(defaults.input_gradient, channels)
-    weight_grad = options["weight_grad_config"] or _compatible_config(defaults.weight_gradient, channels)
+    # The forward operator rejects unsupported dtypes.
+    default_forward, default_input_grad, default_weight_grad = _DEFAULT_SCHEDULES[
+        x.dtype == torch.float32, cu_seqlens is not None
+    ]
+    forward = options["forward_config"] or _compatible_config(default_forward, channels)
+    input_grad = options["input_grad_config"] or _compatible_config(default_input_grad, channels)
+    weight_grad = options["weight_grad_config"] or _compatible_config(default_weight_grad, channels)
     if options["batch_invariant"]:
         # The kernels form int32 time indices before masking the last tile. dX also
         # reads up to W-1 future gradients. Dense training can pack B*T close to 2**31.
@@ -1018,50 +1024,6 @@ def causal_conv1d_cuda(
         weight_grad,
         persistent_tma_input_gradient,
         options["batch_invariant"],
-    )
-
-
-def paged_causal_conv1d_cuda(
-    x: torch.Tensor,
-    weight: torch.Tensor,
-    state_cache: torch.Tensor,
-    state_indices: torch.Tensor,
-    has_initial_state: torch.Tensor | None,
-    cu_seqlens: torch.Tensor | None,
-    activation: str | None,
-) -> torch.Tensor:
-    """Run :func:`attn_gym.linear.short_conv.paged_causal_conv1d` through its custom op, which checks the inputs."""
-    resolve_activation(activation)
-    return short_conv_ops.short_conv_paged_forward_op(
-        x,
-        weight,
-        state_cache,
-        state_indices,
-        has_initial_state,
-        cu_seqlens,
-        activation=activation,
-    )
-
-
-def causal_conv1d_decode_cuda(
-    x: torch.Tensor,
-    weight: torch.Tensor,
-    state: torch.Tensor,
-    state_indices: torch.Tensor | None,
-    has_initial_state: torch.Tensor | None,
-    activation: str | None,
-    forward_config: ShortConvConfig | None,
-) -> torch.Tensor:
-    """Run :func:`attn_gym.linear.short_conv.causal_conv1d_decode` through its custom op, which checks the inputs."""
-    resolve_activation(activation)
-    return short_conv_ops.short_conv_decode_op(
-        x,
-        weight,
-        state,
-        state_indices,
-        None if forward_config is None else forward_config.as_tuple(),
-        activation=activation,
-        has_initial_state=has_initial_state,
     )
 
 

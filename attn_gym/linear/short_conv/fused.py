@@ -39,6 +39,7 @@ from attn_gym._backends.triton.utils import (
     offset_strides,
     ptr_offset,
 )
+from attn_gym.linear.short_conv.validation import validate_inputs, validate_triton_activation
 
 # Rows per weight-gradient partial. Fixed, not tuned: it sets where the FP32 reduction splits.
 WEIGHT_GRAD_CHUNK = 64
@@ -445,35 +446,42 @@ def backward_programs(batch: int, tokens: int, channels: int, meta) -> tuple[int
     return (batch * triton.cdiv(tokens, WEIGHT_GRAD_CHUNK) * triton.cdiv(channels, meta["BLOCK_C"]),)
 
 
-def grid_violations(programs, configs: list[triton.Config], x: torch.Tensor) -> list[str | None]:
+class Candidates(list):
+    """Tuning candidates with their bounding launch: the smallest tiles on the most warps."""
+
+    def __init__(self, configs: list[triton.Config]):
+        super().__init__(configs)
+        self.smallest = {name: min(config.kwargs[name] for config in configs) for name in configs[0].kwargs}
+        self.most_warps = max(config.num_warps for config in configs)
+
+
+def grid_violations(programs, configs: Candidates, x: torch.Tensor) -> list[str | None]:
     """Each candidate's first launch-limit violation over ``x``, or None where its grid fits.
 
-    A grid shrinks as its tiles grow, so when the smallest tiles on the most warps fit, every
-    candidate does and none is checked alone.
+    A grid shrinks as its tiles grow, so when the bounding launch fits, every candidate does and
+    none is checked alone.
     """
 
     def violation(meta, num_warps: int) -> str | None:
         return grid_limit_violation(programs(*x.shape, meta), x.device, num_warps)
 
-    smallest = {name: min(config.kwargs[name] for config in configs) for name in configs[0].kwargs}
-    if violation(smallest, max(config.num_warps for config in configs)) is None:
+    if violation(configs.smallest, configs.most_warps) is None:
         return [None] * len(configs)
     return [violation(config.kwargs, config.num_warps) for config in configs]
 
 
-def launchable_candidates(programs, configs: list[triton.Config], x: torch.Tensor) -> list[triton.Config]:
+def launchable_candidates(programs, configs: Candidates, x: torch.Tensor) -> list[triton.Config]:
     """Keep each candidate whose grid fits, preferring the channel tiles ``x`` needs (at least the
     narrowest) when any of them fits; raise ValueError if none does."""
     violations = grid_violations(programs, configs, x)
     if all(violations):
         raise ValueError(f"causal_conv1d(backend='fused') needs {violations[0]}; split the call")
     fitting = [config for config, violation in zip(configs, violations, strict=True) if violation is None]
-    narrowest = min(config.kwargs["BLOCK_C"] for config in configs)
-    width = max(triton.next_power_of_2(x.shape[2]), narrowest)
+    width = max(triton.next_power_of_2(x.shape[2]), configs.smallest["BLOCK_C"])
     return [config for config in fitting if config.kwargs["BLOCK_C"] <= width] or fitting
 
 
-def candidate_tuner(kernel, programs, configs: list[triton.Config]) -> TritonTuner:
+def candidate_tuner(kernel, programs, configs: Candidates) -> TritonTuner:
     """Tune ``kernel`` over its ``launchable_candidates``; the key records which candidates fit."""
 
     def key(args) -> tuple:
@@ -485,20 +493,22 @@ def candidate_tuner(kernel, programs, configs: list[triton.Config]) -> TritonTun
         return (x.dtype, args["C"], args["W"], args["SILU"], *presence, rows, fits)
 
     return TritonTuner(
-        kernel, configs, key=key, prune=lambda configs, args: launchable_candidates(programs, configs, args["x"])
+        kernel, configs, key=key, prune=lambda _, args: launchable_candidates(programs, configs, args["x"])
     )
 
 
 # Every candidate computes the same bits: tiles only regroup independent fixed-order sums.
-FORWARD_CONFIGS = [
-    triton.Config({"BLOCK_T": 32, "BLOCK_C": 128}, num_warps=4),
-    triton.Config({"BLOCK_T": 16, "BLOCK_C": 128}, num_warps=4),
-    triton.Config({"BLOCK_T": 64, "BLOCK_C": 64}, num_warps=4),
-    triton.Config({"BLOCK_T": 32, "BLOCK_C": 256}, num_warps=8),
-    triton.Config({"BLOCK_T": 64, "BLOCK_C": 128}, num_warps=8),
-    triton.Config({"BLOCK_T": 16, "BLOCK_C": 64}, num_warps=2),
-    triton.Config({"BLOCK_T": 32, "BLOCK_C": 32}, num_warps=1),
-]
+FORWARD_CONFIGS = Candidates(
+    [
+        triton.Config({"BLOCK_T": 32, "BLOCK_C": 128}, num_warps=4),
+        triton.Config({"BLOCK_T": 16, "BLOCK_C": 128}, num_warps=4),
+        triton.Config({"BLOCK_T": 64, "BLOCK_C": 64}, num_warps=4),
+        triton.Config({"BLOCK_T": 32, "BLOCK_C": 256}, num_warps=8),
+        triton.Config({"BLOCK_T": 64, "BLOCK_C": 128}, num_warps=8),
+        triton.Config({"BLOCK_T": 16, "BLOCK_C": 64}, num_warps=2),
+        triton.Config({"BLOCK_T": 32, "BLOCK_C": 32}, num_warps=1),
+    ]
+)
 forward_tuner = candidate_tuner(short_conv_fwd_kernel, forward_programs, FORWARD_CONFIGS)
 # Rows the forward's last time tile reaches past the input: the widest candidate tile.
 FORWARD_PADDING = max(config.kwargs["BLOCK_T"] for config in FORWARD_CONFIGS)
@@ -507,14 +517,16 @@ FORWARD_PADDING = max(config.kwargs["BLOCK_T"] for config in FORWARD_CONFIGS)
 # On GB300 (BF16, B=1, T=16384, C=12288, SiLU) the pinned first candidate was the fastest for 16 and
 # 1024 packed sequences (0.599 and 0.608 ms; the next took 0.689 and 0.700 ms) and within 1% of the
 # fastest for a dense batch (0.574 ms against 0.570 ms for 256 channels on one warp).
-BACKWARD_CONFIGS = [
-    triton.Config({"BLOCK_C": 256}, num_warps=2),
-    triton.Config({"BLOCK_C": 128}, num_warps=1),
-    triton.Config({"BLOCK_C": 256}, num_warps=1),
-    triton.Config({"BLOCK_C": 512}, num_warps=2),
-    triton.Config({"BLOCK_C": 1024}, num_warps=4),
-    triton.Config({"BLOCK_C": 64}, num_warps=1),
-]
+BACKWARD_CONFIGS = Candidates(
+    [
+        triton.Config({"BLOCK_C": 256}, num_warps=2),
+        triton.Config({"BLOCK_C": 128}, num_warps=1),
+        triton.Config({"BLOCK_C": 256}, num_warps=1),
+        triton.Config({"BLOCK_C": 512}, num_warps=2),
+        triton.Config({"BLOCK_C": 1024}, num_warps=4),
+        triton.Config({"BLOCK_C": 64}, num_warps=1),
+    ]
+)
 backward_tuner = candidate_tuner(short_conv_bwd_kernel, backward_programs, BACKWARD_CONFIGS)
 # Warps of the history gradient's fixed launch, one program per sequence and channel block.
 STATE_GRAD_WARPS = 4
@@ -570,6 +582,9 @@ def triton_short_conv_fwd_cuda(
     *,
     activation: str | None = None,
 ) -> torch.Tensor:
+    """Check the operands, then launch the forward."""
+    validate_inputs(x, weight, cu_seqlens, initial_state)
+    validate_triton_activation(activation)
     # Raise from shape metadata before allocating.
     launchable_candidates(forward_programs, FORWARD_CONFIGS, x)
     output = x.new_empty(x.shape)
