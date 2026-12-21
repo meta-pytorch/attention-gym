@@ -698,6 +698,47 @@ def test_inference_large_value_channel_does_not_overflow():
 
 
 @pytest.mark.skipif(not GATHER4_AVAILABLE, reason="gather4 requires CuTeDSL 4.8+")
+@pytest.mark.parametrize("count", [1, 1024])
+def test_runtime_rescale_threshold_and_overflow_boundary(count):
+    """An integer log2 rise of T can give a weight of 2**T, but a larger rise forces correction."""
+    from attn_gym.sparse import gather_attn
+
+    q = torch.zeros((1, 65, 1, 512), device="cuda", dtype=BF16)
+    q[..., 0] = 1
+    kv = torch.zeros((1, 1, 2, 512), device="cuda", dtype=BF16)
+    # Seed the center with one zero key before the payloads. Channels 1 and 2
+    # straddle BF16max / (count * 2**6), with a larger value in channel 3.
+    kv[0, 0, 1, 0] = 6
+    kv[0, 0, 1, 1] = torch.finfo(BF16).max / (64 * count)
+    kv[0, 0, 1, 2] = 2.0**122 / count
+    kv[0, 0, 1, 3] = 2.0**124 / count
+    idx = torch.full((1, 1, 2048), -1, device="cuda", dtype=torch.int32)
+    idx[..., -1], idx[..., :count] = 0, 1
+
+    def run(**options):
+        return gather_attn(q, None, kv, idx, sliding_window_size=0, scale=math.log(2), kernel_options=options)
+
+    compile_sparse_mla_fwd_gather4.cache_clear()
+    exact = run(rescale_threshold=0)
+    assert exact.isfinite().all()
+    expected = torch.full_like(exact[..., 3], 2.0**124 * 64 / (64 * count + 1))
+    torch.testing.assert_close(exact[..., 3], expected, atol=0, rtol=0)
+    assert compile_sparse_mla_fwd_gather4.cache_info().currsize == 0
+    default = run()
+    assert default[..., 1].isfinite().all() and default[..., 2:4].isposinf().all()
+    assert torch.equal(default, run(rescale_threshold=6))
+    # A seven-bit rise distinguishes T=6 from T=8 with exactly the same kernel.
+    kv[0, 0, 1, 0] = 7
+    assert run().isfinite().all()
+    assert run(rescale_threshold=8.0)[..., 3].isposinf().all()
+    assert compile_sparse_mla_fwd_gather4.cache_info().currsize == 1
+    assert run(rescale_threshold=8.0, bwd_recompute_p=False).isfinite().all()
+    q.requires_grad_()
+    for recompute in (False, True):
+        assert run(rescale_threshold=8.0, bwd_recompute_p=recompute).isfinite().all()
+
+
+@pytest.mark.skipif(not GATHER4_AVAILABLE, reason="gather4 requires CuTeDSL 4.8+")
 def test_large_finite_threshold_initializes_first_nonempty_block():
     # Even a threshold larger than FP32max must seed the center, not compare inf > inf.
     q = torch.full((1, 1, 65, 512), 10.0, device="cuda", dtype=BF16)
@@ -707,6 +748,60 @@ def test_large_finite_threshold_initializes_first_nonempty_block():
     out, lse, *_ = sparse_mla_fwd(q, kv, idx, rescale_threshold=1e40)
     torch.testing.assert_close(out, torch.ones_like(out), atol=0, rtol=0)
     torch.testing.assert_close(lse, torch.full_like(lse, 5120 * 512**-0.5))
+
+
+@pytest.mark.skipif(not GATHER4_AVAILABLE, reason="gather4 requires CuTeDSL 4.8+")
+@pytest.mark.parametrize("bad_q", [float("nan"), float("inf")])
+def test_delayed_all_masked_nonfinite_query_returns_zero(bad_q):
+    """Invalid zero-filled keys must stay masked even when Q has NaN/Inf in both halves."""
+    from attn_gym.sparse import gather_attn
+    from attn_gym.types import AuxRequest
+
+    q = torch.zeros((1, 65, 1, 512), device="cuda", dtype=BF16)
+    q[..., 0] = bad_q
+    q[..., 256] = bad_q
+    kv = torch.ones((1, 1, 1, 512), device="cuda", dtype=BF16)
+    idx = torch.full((1, 1, 128), -1, device="cuda", dtype=torch.int32)
+    out, aux = gather_attn(
+        q, None, kv, idx, sliding_window_size=0, return_aux=AuxRequest(lse=True), kernel_options={"backend": "cute"}
+    )
+    assert torch.equal(out, torch.zeros_like(out))
+    assert torch.isneginf(aux.lse).all()
+
+
+@pytest.mark.skipif(not GATHER4_AVAILABLE, reason="gather4 requires CuTeDSL 4.8+")
+def test_delayed_epilogue_preserves_subnormals_and_inf_sink():
+    """Subnormal sink correction / reciprocal must not flush to zero; +inf sink yields exact zero."""
+    from attn_gym.sparse import gather_attn
+
+    # Case 1: T=6 stale center 0 + sink=128*ln(2) -> correction 2**-128 (subnormal) * 2**126 = 0.25.
+    q = torch.zeros((1, 65, 1, 512), device="cuda", dtype=BF16)
+    q[..., 0] = 1.0
+    kv = torch.zeros((1, 1, 2, 512), device="cuda", dtype=BF16)
+    kv[0, 0, 1, 0] = 6.0
+    kv[0, 0, 1, 1] = 2.0**120
+    idx = torch.full((1, 1, 128), -1, device="cuda", dtype=torch.int32)
+    idx[..., 0], idx[..., -1] = 1, 0
+    sink = torch.full((65,), 128.0 * math.log(2.0), device="cuda", dtype=torch.float32)
+    out = gather_attn(q, None, kv, idx, sink, sliding_window_size=0, scale=math.log(2.0))
+    torch.testing.assert_close(out[..., 1], torch.full_like(out[..., 1], 0.25), atol=0, rtol=0)
+
+    # Case 2: T=1e300 stale center 0 + score 127 -> denom 2**127, reciprocal 2**-127 (subnormal).
+    q2 = torch.zeros((1, 65, 1, 512), device="cuda", dtype=BF16)
+    q2[..., 0] = 127.0
+    kv2 = torch.zeros((1, 1, 2, 512), device="cuda", dtype=BF16)
+    kv2[0, 0, 1, 0] = 1.0
+    out2 = gather_attn(
+        q2, None, kv2, idx, sliding_window_size=0, scale=math.log(2.0), kernel_options={"rescale_threshold": 1e300}
+    )
+    torch.testing.assert_close(out2[..., 0], torch.ones_like(out2[..., 0]), atol=0, rtol=0)
+
+    # Case 3: +inf sink with overflowing delayed PV must return exact zero, not inf * 0 = NaN.
+    kv_ovf = kv.clone()
+    kv_ovf[0, 0, 1, 1] = 2.0**124
+    inf_sink = torch.full((65,), float("inf"), device="cuda", dtype=torch.float32)
+    out3 = gather_attn(q, None, kv_ovf, idx, inf_sink, sliding_window_size=0, scale=math.log(2.0))
+    assert torch.equal(out3, torch.zeros_like(out3))
 
 
 @pytest.mark.skipif(not GATHER4_AVAILABLE, reason="gather4 requires CuTeDSL 4.8+")

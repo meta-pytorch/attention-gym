@@ -26,7 +26,7 @@ torch.library.define(
     "int sliding_window_size, bool share_kv, float scale, bool needs_backward, "
     "str backend, bool bwd_recompute_p=True, Tensor? query_rope=None, "
     "Tensor? sparse_rope=None, Tensor? local_rope=None, Tensor? sparse_v=None, "
-    "Tensor? local_v=None, *, bool autotune, bool batch_invariant=False) "
+    "Tensor? local_v=None, *, bool autotune, bool batch_invariant=False, float rescale_threshold=6.0) "
     "-> (Tensor, Tensor, Tensor?[])",
 )
 torch.library.define(
@@ -283,6 +283,7 @@ def _check_forward_operands(
     *,
     autotune: bool,
     batch_invariant: bool = False,
+    rescale_threshold: float = 6.0,
 ) -> None:
     """Run both operand checks on the forward operator's full argument list."""
     check_inputs(
@@ -331,6 +332,7 @@ def gather_attn_forward(
     *,
     autotune: bool,
     batch_invariant: bool = False,
+    rescale_threshold: float = 6.0,
 ) -> tuple[Tensor, Tensor, list[Tensor | None]]:
     """Run the forward operator on operands that passed ``_check_forward_operands``."""
     with on_tensor_device(query):
@@ -359,6 +361,7 @@ def gather_attn_forward(
                 scale,
                 needs_backward,
                 bwd_recompute_p,
+                rescale_threshold=rescale_threshold,
                 query_rope=query_rope,
                 sparse_rope=sparse_rope,
                 local_rope=local_rope,
@@ -576,6 +579,7 @@ def _gather_attn_fwd_metadata(
     *,
     autotune: bool,
     batch_invariant: bool = False,
+    rescale_threshold: float = 6.0,
 ) -> tuple[Tensor, Tensor, list[Tensor | None]]:
     batch, heads, tokens, head_dim = query.shape
     sparse_tokens = sparse_kv.shape[2]

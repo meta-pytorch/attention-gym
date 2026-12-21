@@ -1221,7 +1221,7 @@ def sparse_mla_fwd(
     save_o_lo: bool | None = None,
     bwd_max: torch.Tensor | None = None,
     bwd_inv_sum: torch.Tensor | None = None,
-    rescale_threshold: float = 0.0,
+    rescale_threshold: float = 6.0,
     checked: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
     """Return ``(O, LSE, P, row_max, O_lo)`` for shared-KV sparse MLA.
