@@ -28,6 +28,7 @@ from attn_gym.sparse.gather_attn.impl.warpdrive_mla_bwd.main import (
     SparseMlaBwdMainKernel,
     compile_main_bwd,
 )
+from attn_gym.sparse.gather_attn.impl.warpdrive_mla_bwd.occurrence import invert_indices, reduce_occurrences
 from attn_gym.sparse.gather_attn.impl.warpdrive_mla_bwd.preprocess import (
     SparseMlaBwdDsinkReduceKernel,
     SparseMlaBwdPreprocessKernel,
@@ -344,13 +345,34 @@ def sparse_mla_bwd(
             stacklevel=2,
         )
 
-    fuse_dk_rope = recompute_p and q is not None and nheads <= 64
-    unfused_dk_active = k is not None and not fuse_dk_rope
-    det_num_cta_slices_dv = 2
-    det_num_workers_dk = 1
+    # A slot per gather avoids both key-sized clears and an underfilled static grid.
+    # Keep the existing gradient scratch budget, and bound the sort and row coordinates
+    # to int32. At higher density the private slices need much less memory on GB300.
+    use_occurrences = False
     if deterministic:
         properties = get_device_properties(device.index)
         total_cap = min(16 * (1024**3), max(1024**3, properties.total_memory // 8))
+        visits = seqlen_q * top_k
+        use_occurrences = (
+            not (varlen or can_chunk or causal)
+            and batch_size == 1
+            and nheads in (64, 128)
+            and k is not None
+            and 8192 <= seqlen_k < 2**31 - 1
+            and visits <= 512 * seqlen_k
+            and visits * head_dim_v * 4 <= total_cap
+        )
+
+    # Keep just one gradient workspace live. Even at 64 heads, reduce and free dV
+    # before computing dK when using per-occurrence storage.
+    fuse_dk_rope = recompute_p and q is not None and nheads <= 64 and not use_occurrences
+    unfused_dk_active = k is not None and not fuse_dk_rope
+    private_slices = deterministic and not use_occurrences
+    det_num_cta_slices_dv = 2
+    det_num_workers_dk = 1
+    if use_occurrences:
+        inverse = invert_indices(gather_kv_indices, seqlen_k)
+    elif private_slices:
         num_sms = properties.multi_processor_count
         tokens_per_sched_batch = min(n_tokens, bwd_chunk) if can_chunk else n_tokens
         sched_batches = 1 if varlen else batch_size
@@ -407,7 +429,7 @@ def sparse_mla_bwd(
     if not prealloc_dk and k is not None:
         dk = (
             torch.empty_like(k, dtype=torch.float32)
-            if (deterministic and (fuse_dk_rope or det_num_workers_dk > 1))
+            if (deterministic and (use_occurrences or fuse_dk_rope or det_num_workers_dk > 1))
             else torch.zeros_like(k, dtype=torch.float32)
         )
 
@@ -435,7 +457,11 @@ def sparse_mla_bwd(
         ds = torch.empty(batch_size, ds_tokens, nheads, top_k, dtype=dtype, device=device)
 
     if deterministic:
-        dv_accum_buf = torch.zeros((det_num_cta_slices_dv, *dv.shape), dtype=torch.float32, device=device)
+        dv_accum_buf = (
+            torch.empty((1, visits, 1, head_dim_v), dtype=torch.float32, device=device)
+            if use_occurrences
+            else torch.zeros((det_num_cta_slices_dv, *dv.shape), dtype=torch.float32, device=device)
+        )
         dk_fused_buf = (
             torch.zeros((det_num_cta_slices_dv, *dk.shape), dtype=torch.float32, device=device)
             if fuse_dk_rope
@@ -445,7 +471,7 @@ def sparse_mla_bwd(
         dv_accum_buf = dv
         dk_fused_buf = dk if fuse_dk_rope else None
 
-    main_kwargs = {"checked": checked}
+    main_kwargs = {"checked": checked, "store_occurrences": use_occurrences}
     if has_bwd_stats and recompute_p:
         main_kwargs["has_bwd_stats"] = True
     main_op = SparseMlaBwdMainKernel.get_or_build(
@@ -456,7 +482,7 @@ def sparse_mla_bwd(
         causal,
         recompute_p,
         varlen,
-        deterministic,
+        private_slices,
         **main_kwargs,
     )
     dq_dqv_op = SparseMlaBwdDqDqvKernel.get_or_build(
@@ -468,9 +494,10 @@ def sparse_mla_bwd(
             nheads,
             head_dim,
             varlen,
-            deterministic,
+            private_slices,
             is_causal=causal,
             checked=checked,
+            store_occurrences=use_occurrences,
         )
         if unfused_dk_active
         else None
@@ -594,7 +621,10 @@ def sparse_mla_bwd(
             )
 
             # Reduce & free main deterministic partials before allocating unfused dK workspace
-            if deterministic and not can_chunk:
+            if use_occurrences:
+                reduce_occurrences(dv_accum_buf, inverse, dv, accumulate=prealloc_dv, checked=checked)
+                dv_accum_buf = dv_mk = None
+            elif deterministic and not can_chunk:
                 reduce_deterministic_accum(dv_accum_buf, dv, accumulate=prealloc_dv, checked=checked)
                 if fuse_dk_rope:
                     reduce_deterministic_accum(dk_fused_buf, dk, accumulate=prealloc_dk, checked=checked)
@@ -615,7 +645,11 @@ def sparse_mla_bwd(
 
             # Kernel 3: Unfused dK_rope scatter-GEMM
             if unfused_dk_active:
-                if deterministic:
+                if use_occurrences:
+                    dk_part = torch.empty((1, visits, head_dim), dtype=torch.float32, device=device)
+                    dk_fn(ds_c, idx_c, q_c, dk_part, cu_q_c, cu_k_mk)
+                    reduce_occurrences(dk_part, inverse, dk, accumulate=prealloc_dk, checked=checked)
+                elif deterministic:
                     if not can_chunk:
                         dk_unfused_part = (
                             torch.zeros((det_num_workers_dk, *dk_sq.shape), dtype=torch.float32, device=device)
