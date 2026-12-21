@@ -7,6 +7,7 @@ chain with an fp64 recurrence; both run on the ``[linear]`` CuTeDSL floor.
 
 from __future__ import annotations
 
+import itertools
 import math
 
 import pytest
@@ -20,6 +21,7 @@ from test_wd_work_tables import (
 )
 
 from attn_gym._backends.arch import cuda_runs_sm100_kernels
+from attn_gym.testing.gdn import device_plan_terms
 from attn_gym.testing.kda import relative_rms_error
 
 pytestmark = pytest.mark.skipif(
@@ -216,6 +218,30 @@ def test_length_aware_chain_tables_split_only_long_sequences():
     cu, buf = assert_tables_match_model(balanced, slots, 16, 64, span_budget=9)
     assert buf["cu_pieces"].tolist() == cu.tolist() + [cu[-1].item()] * 9
     assert buf["summary_rows"].tolist() == [0] * 9
+
+
+def test_device_plan_rule_prices_the_length_aware_table():
+    """The device plan's rule (``device_plan_terms``, which the work table mirrors) prices the
+    pieces the length-aware chain builds: its longest piece, and at least the slots they fill."""
+    from attn_gym.linear._delta_rule.warpdrive.drivers import gdn
+    from attn_gym.linear._delta_rule.warpdrive.drivers.plan import PlanRule
+
+    sms = torch.cuda.get_device_properties(0).multi_processor_count
+    rule = PlanRule(gdn.CHAIN_COST_FWD[128], sms, gdn.B_T)
+    cases = [([32768, 0], 32), ([16384, 16384], 32), ([4096, *[100] * 14], 4), ([3712, 0, *[64] * 6], 8)]
+    gen = torch.Generator().manual_seed(0)
+    for _ in range(40):
+        num_seqs = int(torch.randint(2, 5, (1,), generator=gen))
+        cases.append((torch.randint(1, 12000, (num_seqs,), generator=gen).tolist(), sms // (2 * num_seqs)))
+    for lens, heads in cases:
+        budget = sms // heads
+        _, buf = assert_tables_match_model(lens, pc().min_piece_slots(len(lens), budget), heads, gdn.B_T, budget)
+        pieces = buf["main_rows"][-1].item() // heads
+        starts = buf["cu_pieces"][: pieces + 1].tolist()
+        longest, piece, filled = device_plan_terms(rule, lens, heads)
+        assert longest == max(math.ceil(n / gdn.B_T) for n in lens), lens
+        assert piece == max(math.ceil((b - a) / gdn.B_T) for a, b in itertools.pairwise(starts)), lens
+        assert filled >= pieces, lens
 
 
 @pytest.mark.parametrize(

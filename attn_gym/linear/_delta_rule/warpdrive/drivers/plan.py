@@ -15,10 +15,13 @@ import math
 from dataclasses import dataclass
 from typing import NamedTuple
 
+import cutlass
 import torch
 
 from attn_gym._backends.arch import get_device_properties
 from attn_gym._backends.cute.utils import align_tensor_base
+from attn_gym.utils import cdiv
+from attn_gym.warpdrive.cache import module_source_digest
 from attn_gym.warpdrive.primitives.ragged_tma import DESCRIPTOR_WORDS, tma_slot_rows
 
 from ..piece_chain import (
@@ -95,8 +98,61 @@ DV_SPLIT_TILES = 2
 # (the long sequence no longer scans serially) and, from a minimum mean length, on balanced ones.
 # A forward that saves nothing never takes it: lengths stay on the device, and there a balanced
 # pack runs the d_v split 1.2-1.6x faster than any chain while a skewed pack of the same shape
-# runs the chain several times faster, so no shape rule serves both.
+# runs the chain several times faster, so no shape rule serves both (NOTE [Device plan rule]).
 CHAIN_FILL_COST = 1.5
+
+# NOTE [Device plan rule]
+# In the dead zone (two slots per sequence and head, NOTE [Chain plans]) the best forward plan
+# depends on the lengths, which only the device knows. So the work table can choose there
+# (``work_tables.choose_device_plan``): scan every sequence whole (uncut), or cut the long ones
+# into pieces and chain them. Two packs of one shape, on 152 SMs with 32 heads at D=128:
+#
+#             256 + 0 chunks                               128 + 128 chunks
+#     uncut   [==============================] 256         [==============] 128
+#                                                          [==============]
+#     chain   [======]                                     [======]
+#             [======]                                     [======]
+#             [======]                                     [======]
+#             [======] 64, costs 217                       [======] 64, costs 202
+#             217 < 256: chain                             202 > 128: uncut
+#
+# Pieces follow NOTE [Length-aware pieces] in piece_chain:
+#
+#     budget = num_sm // heads_out                  SMs per head            152 // 32 = 4
+#     span   = max(1, ceil(total_chunks / budget))  shortest piece allowed  256 / 4 = 64
+#     count  = max(1, chunks // span)               pieces of one sequence  256 // 64 = 4
+#     piece  = ceil(chunks / count)                 chunks in each of them  256 / 4 = 64
+#
+# Each plan costs its longest serial run, in chunks; the chain also pays NOTE [Chain plans]'s price:
+#
+#     uncut = longest sequence
+#     chain = longest piece * (cost.piece + CHAIN_FILL_COST * fill)
+#             + cost.overhead_tokens / b_t + cost.device_margin_chunks
+#     fill  = min(1, sum(count) * heads_out / num_sm)      (an upper bound: a sequence may fill fewer)
+#
+# The chain must be cheaper; a tie stays uncut. ``PlanRule`` compares these exactly, so the host
+# and the device always agree.
+#
+# Host gate (``chain_can_win``). The host knows only the capacity C = ceil(T / b_t): cu_seqlens may
+# end earlier (CUDA-graph padding). It settles on uncut when no pack of up to C chunks can chain.
+# Say the longest sequence has m chunks in k pieces. The gate tries only the best case for each k:
+#
+#   - 2 <= k <= min(budget, C). One piece saves nothing (cost.piece >= 1), and m // span
+#     never exceeds budget.
+#   - Longest piece ceil(m / k) and num_seqs - 1 + k pieces in all. Neither can be smaller, and
+#     the chain only costs more as they grow.
+#   - m = C or the last multiple of k. The saving climbs with m until ceil(m / k) steps up, and if
+#     any peak wins, the last one does:
+#
+#         saving           /|
+#                   /|    / |  /  m = C
+#            /|    / |   /  | /
+#           / |   /  |  /   |/
+#          /  |  /   | /
+#         ----k------2k-----3k---- m
+#
+# The gate can't use C's own span: a shorter pack can have a shorter span and so finer pieces (132
+# active chunks have span 33 and cut into four 33s; 133 have span 34 and cut into three 45s).
 
 
 class ChainCost(NamedTuple):
@@ -105,6 +161,47 @@ class ChainCost(NamedTuple):
     piece: float  # unchained tokens per chain token on an idle grid
     overhead_tokens: int
     two_piece: tuple[float, int] | None = None  # (full-wave fill charge, fixed tokens)
+    device_margin_chunks: int = 0  # only for the conditional chain, never the host plan
+
+
+class PlanRule(NamedTuple):
+    """Decides whether the chain beats the uncut plan (NOTE [Device plan rule]). The host gate and
+    the work-table kernel, which is compiled for one rule, both run :meth:`chain_wins`."""
+
+    cost: ChainCost
+    num_sm: int
+    b_t: int  # tokens per chunk
+
+    def chain_wins(self, longest, piece, filled, heads_out):
+        """Whether the chain is cheaper: ``longest`` and ``piece`` in chunks, ``filled`` slots per
+        head. Python ints on the host, Float64 in the kernel.
+
+        The fill is a share of the SMs. Multiplying both sides by ``num_sm`` avoids that division,
+        and the fitted costs are multiples of 1/8, so doubles hold every term exactly and the host
+        and the GPU agree even on ties."""
+        cost, num_sm = self.cost, self.num_sm
+        fixed_tokens = cost.overhead_tokens + self.b_t * cost.device_margin_chunks
+        busy_sms = cutlass.min(filled * heads_out, num_sm)
+        uncut = longest * self.b_t * num_sm
+        chain = piece * self.b_t * (cost.piece * num_sm + CHAIN_FILL_COST * busy_sms) + fixed_tokens * num_sm
+        return uncut > chain
+
+    def __cute_cache_key__(self):
+        # The work table traces chain_wins from this module, outside its own imports.
+        return tuple(self), module_source_digest(__name__)
+
+
+def chain_can_win(tokens: int, num_seqs: int, heads_out: int, rule: PlanRule) -> bool:
+    """Whether a pack of ``num_seqs`` sequences within ``tokens`` tokens (``cu_seqlens`` may end
+    before them) might let the device rule pick the chain. False rules that out for every such
+    pack and settles the uncut plan on the host; True can be conservative (NOTE [Device plan
+    rule])."""
+    capacity = cdiv(tokens, rule.b_t)
+    for count in range(2, min(rule.num_sm // heads_out, capacity) + 1):
+        for longest in (capacity, capacity - capacity % count):
+            if rule.chain_wins(longest, cdiv(longest, count), num_seqs - 1 + count, heads_out):
+                return True
+    return False
 
 
 # NOTE [Summary split cost]
