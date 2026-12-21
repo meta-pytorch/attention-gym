@@ -360,8 +360,8 @@ gradients. Tuple construction stores references only; it does not concatenate or
 With `impl="reference"`, pass `local_v` and `sparse_v` to use independent values for bare or
 split Q/K inputs. Values share each key pool's batch, KV heads and token count. The two value
 pools share a feature width, which sets the output width. For example, QSA can score a
-192-wide base plus a 64-wide rotary component and return 256-wide values. Fused backends
-require bare Q/K and equal key/value widths for the separate-value path.
+192-wide base plus a 64-wide rotary component and return 256-wide values. The Triton backend requires bare Q/K and equal key/value widths for the separate-value path;
+the SM100-family CuTe general path also supports paired Q/K and unequal 64-aligned `V <= D <= 256`.
 
 ### DeepSeek-V4: bare tensors
 
@@ -420,25 +420,27 @@ the query's bare/paired form, even when the local window is zero.
 
 ### Backends and compilation
 
-Automatic fused selection prefers eligible native warpdrive CuTe calls on SM100-family GPUs,
-otherwise it selects Triton. This is **not a general paired-input fallback**: nonempty rotary
-components run only on the CuTe sparse MLA kernel or the restricted Triton shared-KV schedule
-below. In particular, nonempty paired FP16 calls are not supported by either fused backend;
-use the reference implementation for those inputs.
+Automatic fused selection prefers eligible native warpdrive CuTe MLA calls (and CuTe general
+calls where Triton cannot run or falls back off its shared-KV schedule, including unequal
+`V < D`, paired GQA/separate-V/wide-D, and bare shared-KV MQA at `D in {192, 256}`) on
+SM100-family GPUs, otherwise it selects Triton. Nonempty paired FP16 calls are not supported
+by either fused backend; use the reference implementation for those inputs.
 
 Here `H` is the query head count, `D` the latent width, `R` the rotary width, and `W` the local
 window size. All query/KV components must share a dtype and device; the optional sink can
 also use FP32. Local and sparse pools must have the same KV head count, which must divide `H`.
-In fused mode, separate values or `1 < kv_heads < H` use the Triton grouped schedule: SM100-family hardware,
-BF16, `D <= 256` divisible by 16, unit KV feature strides, and `W <= 2048`.
+On Triton, separate values or `1 < kv_heads < H` use the grouped schedule: SM100-family hardware,
+BF16, equal `D = V <= 256` divisible by 16, unit KV feature strides, and `W <= 2048`. Explicit
+`backend="cute"` (and automatic selection when Triton cannot run) routes eligible BF16 64-aligned
+`0 < V <= D <= 256`, `R` in `{0, 64, 128}` shapes to the native warpdrive general kernels.
 For a nonempty selection or local window the Triton call supports at most
 65,535 query heads, the CUDA grid Y/Z limit. A batch with `batch_size * H > 65535` and `H <= 65535`
 runs in batch slabs; it does not split a single sequence's heads.
 
-| Input form | CuTe (native warpdrive sparse MLA) | Triton |
+| Input form | CuTe (native warpdrive MLA & general) | Triton |
 |---|---|---|
-| Bare tensors | SM100-family GPU, BF16, one KV head used for both keys and values, `1 <= H <= 128`, `D = 512`; no additional window-size bound in the adapter | With shared values and one or `H` KV heads, the generic CUDA path supports FP16/BF16/FP32 with no fixed `D` or `W` eligibility bounds. A specialized BF16 shared-KV schedule requires `16 <= H <= 128` and uses the same GPU, `D`, `W`, and latent-stride constraints as nonempty pairs below, without rotary requirements. Other inputs use the grouped schedule above. |
-| Nonempty `(latent, rope)` pairs (`R > 0`) | Same CuTe constraints as bare, with `R = 64` | Compute capability major >= 8 (Ampere or newer, including Hopper and SM120), BF16, one shared KV head, `1 <= H <= 128`, `D` in `{16, 32, ..., 128, 512}`, `R` in `{16, 32, 64, 128}`, `0 <= W <= 2048`; shared-schedule stride requirements below must hold. Head tiles are padded to at least 16 rows. No generic paired path. |
+| Bare tensors | SM100-family GPU, BF16: dedicated MLA path for `kv_heads = 1`, `V = K`, `1 <= H <= 128`, `D = 512`; general warpdrive path for GQA/MQA and separate/unequal values with 64-aligned `0 < V <= D <= 256` (`bwd_recompute_p=True`; auto-selected when `V != D`) | With shared values and one or `H` KV heads, the generic CUDA path supports FP16/BF16/FP32 with no fixed `D` or `W` eligibility bounds. A specialized BF16 shared-KV schedule requires `16 <= H <= 128` and uses the same GPU, `D`, `W`, and latent-stride constraints as nonempty pairs below, without rotary requirements. Other equal-width inputs use the grouped schedule above. |
+| Nonempty `(latent, rope)` pairs (`R > 0`) | SM100-family GPU, BF16: dedicated MLA path for `D = 512, R = 64, kv_heads = 1, V = K, 1 <= H <= 128`; general warpdrive path for `R` in `{64, 128}`, 64-aligned `0 < V <= D <= 256`, any dividing `kv_heads`, and separate/unequal values (auto-selected when Triton cannot run) | Compute capability major >= 8 (Ampere or newer, including Hopper and SM120), BF16, one shared KV head, `1 <= H <= 128`, `D` in `{16, 32, ..., 128, 512}`, `R` in `{16, 32, 64, 128}`, `0 <= W <= 2048`; shared-schedule stride requirements below must hold. Head tiles are padded to at least 16 rows. No generic paired path. |
 | Zero-width pairs (`R = 0`) | Same eligibility as bare tensors | Same eligibility as bare tensors with shared values, including grouped KV heads; rotary operands are omitted from the kernels and their gradients have empty feature dimensions. |
 
 Zero-width pairs retain paired-form validation and require explicit `scale`; they do not gain
@@ -463,9 +465,10 @@ positive width can launch.
   zero-width fallback.
 - CuTe's eligibility predicate does not impose query/KV stride bounds. The warpdrive adapter
   preserves zero-copy 16-byte-aligned row-contiguous views and materializes only incompatible
-  layouts. Attention sinks (including singleton strided views), arbitrary `1 <= H <= 128`,
-  and `bwd_recompute_p=True|False` are supported natively via `cutlass.cute` with no external
-  `flash-attn` dependency.
+  layouts. Attention sinks (including singleton strided views) and native forward/backward are supported
+  via `cutlass.cute` with no external `flash-attn` dependency. The dedicated MLA path supports
+  `1 <= H <= 128` and `bwd_recompute_p=True|False`; the general path requires `bwd_recompute_p=True`
+  for training and rejects any explicit `rescale_threshold`.
 
 Pool rows that no query selects must be finite on Triton's grouped schedule (separate values or
 `1 < kv_heads < H`). With `W = 0`, tiles of nearby queries whose selections fall in a short
@@ -488,9 +491,9 @@ is guarded; device and installed CuTeDSL capabilities are constant for a compile
 
 Use `kernel_options={"backend": "cute"}` or `{"backend": "triton"}` to require a backend;
 launch errors propagate without retrying another backend. The CuTe backend defaults to
-`bwd_recompute_p=True`, recomputing probabilities in backward; set it to `False` to save them.
-Triton always recomputes, so `False` raises there when autograd records the call, even if Triton was
-the automatic choice (grouped heads, separate values, or an unsupported GPU/layout).
+`bwd_recompute_p=True`, recomputing probabilities in backward; set it to `False` to save them on
+the dedicated MLA path. Triton and the general CuTe path always recompute, so `False` raises there
+when autograd records the call, even when chosen automatically.
 LSE can be requested with `return_aux=AuxRequest(lse=True)` and is nondifferentiable on fused
 backends. Selection itself remains nondifferentiable.
 
@@ -509,10 +512,11 @@ changes apply relative to the sequential two-CTA inference schedule:
 
 **Use `0.0` to restore exact per-block rescaling** (and the sequential two-CTA reduction for
 `65 <= H <= 128`). Omitting `rescale_threshold` uses `6.0` on eligible `1 <= H <= 128` MLA
-inference and `0.0` elsewhere. Passing an explicit value to Triton (including automatic Triton
-fallback or `batch_invariant=True`), or an explicit positive value to CuTe when autograd records
-the call or `65 <= H <= 128` gather4 delayed rescaling is ineligible (older CuTeDSL or
-unsupported layout), raises `ValueError`. `impl="reference"` validates and ignores the option.
+inference and `0.0` elsewhere. Passing an explicit value to Triton, CuTe general, or CuTe
+`batch_invariant=True` (including automatic routing), or an explicit positive value to CuTe MLA
+when autograd records the call or `65 <= H <= 128` gather4 delayed rescaling is ineligible (older
+CuTeDSL or unsupported layout), raises `ValueError`. `impl="reference"` validates and ignores
+the option.
 
 In a GB300 prototype sweep, `6.0` matched FA4's `8.0` throughput while leaving four times as
 much BF16 headroom. Before normalization a weight can reach `2**T` instead of 1. In a

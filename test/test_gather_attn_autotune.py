@@ -51,7 +51,7 @@ def test_autotune_false_and_deterministic_mode_launch_the_same_pinned_forward(sh
     output, lse, *_ = _forward_and_backward(shape, {"backend": "triton", "autotune": False})
     request.getfixturevalue("deterministic_algorithms")
     # Deterministic mode also switches backward schedules, so only the forward is comparable.
-    deterministic_output, deterministic_lse, *_ = _forward_and_backward(shape, None)
+    deterministic_output, deterministic_lse, *_ = _forward_and_backward(shape, {"backend": "triton"})
     assert torch.equal(deterministic_output, output)
     assert torch.equal(deterministic_lse, lse)
 
