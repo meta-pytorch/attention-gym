@@ -153,7 +153,8 @@ def gather_attn(
     """Flatten independent operands into one common opaque operator contract.
 
     ``local_v``/``sparse_v`` are separate values; with them, or with 1 < kv_heads < heads,
-    the inputs run on the Triton grouped schedule. ``autotune`` lets Triton kernels benchmark
+    inputs run on the Triton grouped schedule or the SM100-family CuTe general path.
+    ``autotune`` lets Triton kernels benchmark
     candidate configurations; the CuTe backend selects a schedule without tuning.
     """
     batch, heads = query.shape[:2]
@@ -216,7 +217,9 @@ def gather_attn(
         )
         return output, lse
 
-    if not triton_work or batch * heads <= grid_yz_limit:
+    # Triton binds (batch * heads) to grid.y/z; CuTe deterministic backward binds batch to grid.z.
+    max_batch = grid_yz_limit // heads if triton_work else grid_yz_limit
+    if batch <= max_batch:
         return run(batched, shared)
 
     # Each slab's operator sees only its own batch and the FP32 sink, so check the whole call.
@@ -238,7 +241,6 @@ def gather_attn(
     )
     # Split each batched tensor once so its backward concatenates slab gradients. The sink is
     # shared, so accumulate its slab gradients in FP32 before casting to the caller's dtype.
-    max_batch = grid_yz_limit // heads
     sink, cu_q, cu_k = shared
     shared = (None if sink is None else sink.float(), cu_q, cu_k)
     slabs = zip(*(repeat(None) if x is None else x.split(max_batch) for x in batched))

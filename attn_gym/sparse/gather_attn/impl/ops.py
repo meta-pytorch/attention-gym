@@ -14,7 +14,11 @@ from torch import Tensor
 from attn_gym._backends.autotune import should_autotune
 from attn_gym._backends.device import on_tensor_device
 from attn_gym._cu_seqlens import validate_cu_seqlens_pair
-from attn_gym.sparse._warpdrive_routing import bi_unsupported_reason
+from attn_gym.sparse._warpdrive_routing import (
+    bi_unsupported_reason,
+    general_unsupported_reason,
+    is_mla_cute_shape,
+)
 
 from . import cute
 from .routing import query_map_offset_dtype, require_grouped_schedule, uses_grouped_schedule
@@ -193,32 +197,44 @@ def check_fused_inputs(
     query_rope: Tensor | None = None,
     sparse_v: Tensor | None = None,
     local_v: Tensor | None = None,
+    *,
+    has_work: bool = True,
 ) -> None:
     """Check what the fused backends add to ``check_inputs`` for a concrete backend choice."""
     if backend not in ("cute", "triton"):
         raise ValueError(f"gather-attention operators require a concrete backend, got {backend!r}")
-    if sparse_v is not None and (query_rope is not None or sparse_v.shape[-1] != query.shape[-1]):
-        raise ValueError(
-            "Fused gather_attn requires bare inputs and equal key/value widths for separate "
-            "values; use impl='reference'."
-        )
+    if not has_work:
+        return
     kv_heads = sparse_kv.shape[1]
-    if query_rope is not None and query_rope.shape[-1] > 0 and kv_heads != 1:
-        raise ValueError("Fused paired attention requires a single shared KV head.")
-    if uses_grouped_schedule(query.shape[1], kv_heads, sparse_v is not None) and not (
-        batch_invariant and backend == "cute"
-    ):
-        if backend == "cute":
+    head_dim = query.shape[-1]
+    head_dim_v = head_dim if sparse_v is None else sparse_v.shape[-1]
+    rope_dim = 0 if query_rope is None else query_rope.shape[-1]
+    grouped = uses_grouped_schedule(query.shape[1], kv_heads, sparse_v is not None)
+    if backend != "cute":
+        if sparse_v is not None and (query_rope is not None or head_dim_v != head_dim):
             raise ValueError(
-                "the CuTe gather_attn backend requires keys that are also the values and "
-                "one KV head; use kernel_options={'backend': 'triton'} or impl='reference'"
+                "Fused gather_attn requires bare inputs and equal key/value widths for separate "
+                "values unless routed to the SM100 CuTe backend; use impl='reference'."
             )
-        kv_tensors = (sparse_kv, local_kv, sparse_v, local_v)
-        require_grouped_schedule(
-            query,
-            [tensor for tensor in kv_tensors if tensor is not None],
-            sliding_window_size=sliding_window_size,
-        )
+        if query_rope is not None and rope_dim > 0 and kv_heads != 1:
+            raise ValueError(
+                "Triton paired gather_attn requires a single shared KV head; "
+                "use kernel_options={'backend': 'cute'} on SM100-family GPUs or impl='reference'."
+            )
+        if grouped:
+            kv_tensors = (sparse_kv, local_kv, sparse_v, local_v)
+            require_grouped_schedule(
+                query,
+                [tensor for tensor in kv_tensors if tensor is not None],
+                sliding_window_size=sliding_window_size,
+            )
+    elif not batch_invariant and not is_mla_cute_shape(query, kv_heads, sparse_v, query_rope):
+        reason = general_unsupported_reason(query, head_dim, head_dim_v, rope_dim, kv_heads)
+        if reason is not None:
+            raise ValueError(
+                f"the CuTe gather_attn backend {reason}; "
+                "use kernel_options={'backend': 'triton'} or impl='reference'."
+            )
 
 
 @cache
@@ -229,11 +245,48 @@ def _triton_launchers():
     return forward, backward
 
 
-def _output_buffer(query: Tensor, backend: str) -> Tensor:
+def _output_buffer(query: Tensor, backend: str, head_dim_v: int | None = None) -> Tensor:
     batch, heads, tokens, dim = query.shape
+    out_dim = dim if head_dim_v is None else head_dim_v
     if backend == "cute":
-        return query.new_empty((batch, tokens, heads, dim)).permute(0, 2, 1, 3).detach()
-    return query.new_empty(query.shape)
+        return query.new_empty((batch, tokens, heads, out_dim)).permute(0, 2, 1, 3).detach()
+    return query.new_empty((batch, heads, tokens, out_dim))
+
+
+def _use_general_cute(
+    query: Tensor,
+    sparse_kv: Tensor,
+    sparse_v: Tensor | None,
+    query_rope: Tensor | None,
+    batch_invariant: bool,
+) -> bool:
+    return not batch_invariant and not is_mla_cute_shape(query, sparse_kv.shape[1], sparse_v, query_rope)
+
+
+def _validate_warpdrive_gather_fwd(
+    query: Tensor,
+    sparse_kv: Tensor,
+    head_dim_v: int,
+    query_rope: Tensor | None,
+    *,
+    batch_invariant: bool,
+    needs_backward: bool,
+    bwd_recompute_p: bool,
+) -> str:
+    rope_dim = 0 if query_rope is None else query_rope.shape[-1]
+    if batch_invariant:
+        reason = bi_unsupported_reason(query, query.shape[-1], head_dim_v, rope_dim, sparse_kv.shape[1])
+        label = "backend='cute' batch_invariant gather_attn"
+    else:
+        reason = general_unsupported_reason(query, query.shape[-1], head_dim_v, rope_dim, sparse_kv.shape[1])
+        label = "backend='cute' general gather_attn"
+        if needs_backward and not bwd_recompute_p:
+            raise ValueError(
+                "backend='cute' general gather_attn does not support bwd_recompute_p=False; set bwd_recompute_p=True."
+            )
+    if reason is not None:
+        raise ValueError(f"{label} {reason}.")
+    return label
 
 
 def _lse_buffer(query: Tensor, backend: str) -> Tensor:
@@ -307,7 +360,16 @@ def _check_forward_operands(
         local_v,
     )
     check_fused_inputs(
-        query, sparse_kv, local_kv, sliding_window_size, backend, batch_invariant, query_rope, sparse_v, local_v
+        query,
+        sparse_kv,
+        local_kv,
+        sliding_window_size,
+        backend,
+        batch_invariant,
+        query_rope,
+        sparse_v,
+        local_v,
+        has_work=sliding_window_size != 0 or kv_indices.shape[-1] != 0,
     )
     # The kernels index unexpanded pools by query head, so a wrong flag reads past one-head pools.
     if share_kv != (sparse_kv.shape[1] == 1):
@@ -342,8 +404,9 @@ def gather_attn_forward(
     with on_tensor_device(query):
         if _empty_rope(query_rope):
             query_rope = sparse_rope = local_rope = None
+        head_dim_v = query.shape[-1] if sparse_v is None else sparse_v.shape[-1]
         if sliding_window_size == 0 and kv_indices.shape[-1] == 0:
-            output = _output_buffer(query, backend).zero_()
+            output = _output_buffer(query, backend, head_dim_v).zero_()
             lse = _lse_buffer(query, backend)
             if attention_sink is None:
                 lse.fill_(float("-inf"))
@@ -352,25 +415,28 @@ def gather_attn_forward(
             return output, lse, []
         state = ()
         if backend == "cute":
-            if batch_invariant:
-                val_pool = sparse_kv if sparse_v is None else sparse_v
-                rope_dim = 0 if query_rope is None else query_rope.shape[-1]
-                reason = bi_unsupported_reason(query, query.shape[-1], val_pool.shape[-1], rope_dim, sparse_kv.shape[1])
-                if reason is not None:
-                    raise ValueError(f"backend='cute' batch_invariant gather_attn {reason}.")
+            general_cute = _use_general_cute(query, sparse_kv, sparse_v, query_rope, batch_invariant)
+            if batch_invariant or general_cute:
+                label = _validate_warpdrive_gather_fwd(
+                    query,
+                    sparse_kv,
+                    head_dim_v,
+                    query_rope,
+                    batch_invariant=batch_invariant,
+                    needs_backward=needs_backward,
+                    bwd_recompute_p=bwd_recompute_p,
+                )
                 try:
-                    launch_bi_forward = importlib.import_module(
+                    launch_general_forward = importlib.import_module(
                         "..._warpdrive_batch_invariant", __package__
                     ).gather_forward
                 except ImportError as error:
                     if (error.name or "").partition(".")[0] not in ("cutlass", "cuda", "tvm_ffi"):
                         raise
-                    raise ValueError(
-                        "backend='cute' batch_invariant gather_attn needs CuTeDSL (nvidia-cutlass-dsl); "
-                        "use backend='triton'."
-                    ) from error
+                    raise ValueError(f"{label} needs CuTeDSL (nvidia-cutlass-dsl); use backend='triton'.") from error
 
-                output, lse = launch_bi_forward(
+                save_bwd_stats = general_cute and needs_backward
+                fwd_result = launch_general_forward(
                     query,
                     sparse_kv,
                     local_kv,
@@ -386,8 +452,14 @@ def gather_attn_forward(
                     query_rope=query_rope,
                     sparse_rope=sparse_rope,
                     local_rope=local_rope,
+                    return_bwd_stats=save_bwd_stats,
                 )
-                state = ()
+                if save_bwd_stats:
+                    output, lse, bwd_max, bwd_inv_sum = fwd_result
+                    state = (bwd_max, bwd_inv_sum)
+                else:
+                    output, lse = fwd_result
+                    state = ()
             else:
                 output, lse, state = cute._launch_forward(
                     query,
@@ -519,25 +591,54 @@ def _gather_attn_bwd_cuda(
             query_rope = sparse_rope = local_rope = None
         # Autograd passes the forward's concrete choice, even if determinism changes.
         if backend == "cute":
-            dq, dsparse, dlocal, dqr, dsr, dlr, dsink = cute._launch_backward(
-                query,
-                local_kv,
-                sparse_kv,
-                attention_sink,
-                cu_seqlens,
-                cu_seqlens_k,
-                output,
-                lse,
-                grad_output,
-                state,
-                scale,
-                bwd_recompute_p,
-                query_rope=query_rope,
-                sparse_rope=sparse_rope,
-                local_rope=local_rope,
-            )
-            # CuTe runs only shared values, so there are no value gradients.
-            dsparse_v = dlocal_v = None
+            if _use_general_cute(query, sparse_kv, sparse_v, query_rope, batch_invariant):
+                from .warpdrive_general_bwd import sparse_general_bwd
+
+                bwd_max, bwd_inv_sum = state if len(state) == 2 else (None, None)
+                # Preserve distinct value-gradient slots if a direct op caller passed sparse_v is sparse_kv.
+                bwd_sparse_v = sparse_v.view_as(sparse_v) if sparse_v is sparse_kv else sparse_v
+                bwd_local_v = local_v.view_as(local_v) if (local_v is not None and local_v is local_kv) else local_v
+                dq, dlocal, dsparse, dsink, dqr, dsr, dlr, dlocal_v, dsparse_v = sparse_general_bwd(
+                    query,
+                    local_kv,
+                    sparse_kv,
+                    kv_indices,
+                    output,
+                    lse,
+                    grad_output,
+                    attention_sink,
+                    sliding_window_size=sliding_window_size,
+                    cu_seqlens=cu_seqlens,
+                    cu_seqlens_k=cu_seqlens_k,
+                    scale=scale,
+                    query_rope=query_rope,
+                    sparse_rope=sparse_rope,
+                    local_rope=local_rope,
+                    local_v=bwd_local_v,
+                    sparse_v=bwd_sparse_v,
+                    bwd_max=bwd_max,
+                    bwd_inv_sum=bwd_inv_sum,
+                )
+            else:
+                dq, dsparse, dlocal, dqr, dsr, dlr, dsink = cute._launch_backward(
+                    query,
+                    local_kv,
+                    sparse_kv,
+                    attention_sink,
+                    cu_seqlens,
+                    cu_seqlens_k,
+                    output,
+                    lse,
+                    grad_output,
+                    state,
+                    scale,
+                    bwd_recompute_p,
+                    query_rope=query_rope,
+                    sparse_rope=sparse_rope,
+                    local_rope=local_rope,
+                )
+                # MLA CuTe runs only shared values, so there are no value gradients.
+                dsparse_v = dlocal_v = None
         else:
             _, triton_backward = _triton_launchers()
             selected_queries, block_offsets = state
@@ -623,19 +724,31 @@ def _gather_attn_fwd_metadata(
     rescale_threshold: float = 6.0,
 ) -> tuple[Tensor, Tensor, list[Tensor | None]]:
     batch, heads, tokens, head_dim = query.shape
+    head_dim_v = head_dim if sparse_v is None else sparse_v.shape[-1]
     sparse_tokens = sparse_kv.shape[2]
-    output = _output_buffer(query, backend)
+    output = _output_buffer(query, backend, head_dim_v)
     state = []
     if _empty_rope(query_rope):
         query_rope = None
-    if (sliding_window_size != 0 or kv_indices.shape[-1] != 0) and backend == "cute" and batch_invariant:
-        val_pool = sparse_kv if sparse_v is None else sparse_v
-        rope_dim = 0 if query_rope is None else query_rope.shape[-1]
-        reason = bi_unsupported_reason(query, head_dim, val_pool.shape[-1], rope_dim, sparse_kv.shape[1])
-        if reason is not None:
-            raise ValueError(f"backend='cute' batch_invariant gather_attn {reason}.")
+    has_work = sliding_window_size != 0 or kv_indices.shape[-1] != 0
+    general_cute = backend == "cute" and _use_general_cute(query, sparse_kv, sparse_v, query_rope, batch_invariant)
+    if has_work and backend == "cute" and (batch_invariant or general_cute):
+        _validate_warpdrive_gather_fwd(
+            query,
+            sparse_kv,
+            head_dim_v,
+            query_rope,
+            batch_invariant=batch_invariant,
+            needs_backward=needs_backward,
+            bwd_recompute_p=bwd_recompute_p,
+        )
     sliding_window_size = min(sliding_window_size, tokens)
-    if needs_backward and (sliding_window_size != 0 or kv_indices.shape[-1] != 0):
+    if needs_backward and has_work and backend == "cute" and general_cute:
+        state = [
+            query.new_empty((batch, heads, tokens), dtype=torch.float32),
+            query.new_empty((batch, heads, tokens), dtype=torch.float32),
+        ]
+    elif needs_backward and (sliding_window_size != 0 or kv_indices.shape[-1] != 0):
         if backend == "cute" and batch_invariant:
             state = []
         elif backend == "triton" and uses_grouped_schedule(heads, sparse_kv.shape[1], sparse_v is not None):
@@ -730,13 +843,16 @@ def _gather_attn_bwd_fake(
 ) -> tuple[Tensor | None, ...]:
     empty_pool = local_kv is None and sparse_kv.shape[2] == 0
     empty_keys = sliding_window_size == 0 and kv_indices.shape[-1] == 0
-    grad_query = query.new_empty(query.shape) if empty_pool or empty_keys else _output_buffer(query, backend)
+    rope_for_route = None if _empty_rope(query_rope) else query_rope
+    general_cute = backend == "cute" and _use_general_cute(query, sparse_kv, sparse_v, rope_for_route, batch_invariant)
+    contiguous_q_grad = empty_pool or empty_keys or general_cute
+    grad_query = query.new_empty(query.shape) if contiguous_q_grad else _output_buffer(query, backend)
     grad_query_rope = (
         None
         if query_rope is None
         else (
             query_rope.new_empty(query_rope.shape)
-            if empty_pool or empty_keys or _empty_rope(query_rope)
+            if contiguous_q_grad or _empty_rope(query_rope)
             else _output_buffer(query_rope, backend)
         )
     )

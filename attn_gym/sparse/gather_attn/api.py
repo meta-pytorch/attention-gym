@@ -17,10 +17,15 @@ from attn_gym.types import (
     validate_kernel_options,
 )
 
+from .._warpdrive_routing import general_unsupported_reason
 from .impl import cute
 from .impl import gather_attn as fused_gather_attn
 from .impl.ops import check_inputs
-from .impl.routing import uses_grouped_schedule
+from .impl.routing import (
+    grouped_schedule_violation,
+    shared_kv_schedule_supported,
+    uses_grouped_schedule,
+)
 
 
 class RopePair(NamedTuple):
@@ -48,8 +53,9 @@ class GatherAttnKernelOptions(TuningOptions, total=False):
 
     bwd_recompute_p: bool
     """Defaults to ``True``: CuTe backward recomputes attention probabilities. ``False`` saves
-    them in forward instead (BF16, tokens x heads x keys, with backend padding). Triton always
-    recomputes and ignores this option."""
+    them in forward instead (BF16, tokens x heads x keys, with backend padding) on the dedicated
+    CuTe MLA path; general CuTe training requires ``True``. Triton always recomputes and ignores
+    this option."""
 
     rescale_threshold: float
     """Maximum rise in log2 units before eligible CuTe inference rescales its accumulator.
@@ -247,8 +253,9 @@ def gather_attn(
             tensor or pair matching query's form. The latent shape is
             (batch_size, kv_heads, sparse_sequence_length, latent_dim); the paired
             RoPE shape has the same leading dimensions and query's rope_dim.
-            sparse_sequence_length may be zero. Fused paired inputs with nonzero
-            rope_dim require kv_heads=1. Zero-width pairs support the same KV head
+            sparse_sequence_length may be zero. Triton paired inputs with nonzero
+            rope_dim require kv_heads=1; SM100-family CuTe general gather supports paired
+            GQA/MQA with 64-aligned widths up to 256 and rope_dim in {64, 128}. Zero-width pairs support the same KV head
             counts as bare inputs, including grouped heads under the ``sparse_v`` limits.
             The reference allows any kv_heads dividing num_heads. See docs/sparse.md for
             backend-specific dtype, shape, and layout limits.
@@ -311,12 +318,12 @@ def gather_attn(
         sparse_v: Values for the indexing branch, matching the batch, heads and tokens of sparse_kv.
             Omit both values to reuse the keys (latent components for paired inputs).
             Impl.REFERENCE accepts separate values of any positive width, including with
-            paired inputs. The fused separate-value path requires bare inputs and equal key
-            and value widths. Separate values and 1 < kv_heads < num_heads also run on
-            the Triton backend with an SM100-family GPU,
-            bfloat16 inputs, head_dim <= 256 and divisible by 16, unit inner strides,
-            and sliding_window_size <= 2048; other inputs raise. The CuTe backend
-            requires shared values and one KV head. Passing the key tensor objects
+            paired inputs. Triton's separate-value path requires bare inputs and equal key
+            and value widths (SM100-family GPU, bfloat16, 16-aligned head_dim <= 256,
+            unit inner strides, sliding_window_size <= 2048). The SM100-family CuTe general
+            backend supports separate/unequal values (64-aligned 0 < V <= D <= 256), grouped
+            KV heads, and paired rope_dim in {64, 128} with bwd_recompute_p=True; the
+            dedicated CuTe MLA path (D=512) requires shared values and one KV head. Passing the key tensor objects
             themselves as both values (local_v is local_kv and sparse_v is sparse_kv)
             runs them as shared values; other aliases, such as views, count as separate
             values. With kv_heads == num_heads, separate values run one query head per
@@ -427,20 +434,71 @@ def gather_attn(
         if query_latent.device.type != "cuda":
             raise ValueError("fused gather_attn requires CUDA tensors; use impl='reference'")
         backend = options["backend"]
-
         if backend is None:
-            if options["batch_invariant"] or uses_grouped_schedule(
-                query_latent.shape[1], kv_heads, sparse_v is not None
-            ):
+            batch_invariant = options["batch_invariant"]
+            grouped = uses_grouped_schedule(query_latent.shape[1], kv_heads, sparse_v is not None)
+            has_work = sliding_window_size != 0 or kv_indices.shape[-1] != 0
+            if batch_invariant:
                 backend = "triton"
-            else:
-                backend = _select_backend(
-                    query_latent,
-                    attention_sink,
-                    share_kv,
-                    num_keys=sliding_window_size + kv_indices.shape[-1],
-                    query_rope=query_rope,
+            elif has_work:
+                rope_dim = 0 if query_rope is None else query_rope.shape[-1]
+                head_dim = query_latent.shape[-1]
+                head_dim_v = head_dim if sparse_v is None else sparse_v.shape[-1]
+                kv_tensors = [
+                    tensor for tensor in (sparse_latent, local_latent, sparse_v, local_v) if tensor is not None
+                ]
+                prefer_general_cute = (
+                    (sparse_v is not None and (paired or head_dim_v != head_dim))
+                    or (paired and rope_dim > 0 and not share_kv)
+                    or (
+                        paired
+                        and rope_dim > 0
+                        and share_kv
+                        and not shared_kv_schedule_supported(
+                            query_latent,
+                            sparse_latent,
+                            local_latent,
+                            sliding_window_size,
+                            query_rope,
+                            sparse_rope,
+                            local_rope,
+                            require_unit_query_stride=False,
+                        )
+                    )
+                    or (
+                        grouped
+                        and grouped_schedule_violation(
+                            query_latent, kv_tensors, sliding_window_size=sliding_window_size
+                        )
+                        is not None
+                    )
+                    or query_latent.shape[1] > 65535
+                    or (
+                        not paired
+                        and share_kv
+                        and not grouped
+                        and head_dim in (192, 256)
+                        and options["bwd_recompute_p"]
+                    )
                 )
+                if (
+                    prefer_general_cute
+                    and general_unsupported_reason(query_latent, head_dim, head_dim_v, rope_dim, kv_heads) is None
+                    and cute._environment_supported(query_latent.device)
+                ):
+                    backend = "cute"
+                elif grouped:
+                    backend = "triton"
+                else:
+                    backend = _select_backend(
+                        query_latent,
+                        attention_sink,
+                        share_kv,
+                        num_keys=sliding_window_size + kv_indices.shape[-1],
+                        query_rope=query_rope,
+                    )
+            else:
+                backend = "triton"
         # The forward operator checks the operands for this backend.
         output, lse = fused_gather_attn(
             query_latent,
