@@ -58,8 +58,8 @@ manufacture credit. Keep an external watchdog for stalled kernels or drains.
 | Release S = READY or FREE | `st.release.sys.global.u64 [S], v;` or `fence.acq_rel.sys; st.relaxed.sys.global.u64 [S], v;` |
 | Acquire S | Loop `ld.acquire.sys.global.u64 v, [S];` until equal, or loop `ld.relaxed.sys.global.u64 v, [S];` then `fence.acq_rel.sys;` **on success** |
 | Generic | FREE acquire → `st.global.u32` per word → READY release; READY acquire → `ld.global.u32` per word → FREE release. If striped, fan out acquire and join all lanes before release. |
-| Bulk put | FREE acquire → `fence.proxy.async.global;` for reuse → `cp.async.bulk.global.shared::cta.bulk_group [slot], [src], bytes; cp.async.bulk.commit_group; cp.async.bulk.wait_group 0;` → READY release |
-| Bulk get | READY acquire → `fence.proxy.async.global;` → `mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 state, [bar], bytes; cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [dst], [slot], bytes, [bar];` → loop `mbarrier.try_wait.acquire.cta.shared::cta.b64 done, [bar], state;` until true → FREE release |
+| Bulk put | FREE acquire (end of acquire pattern) → `fence.proxy.async.global;` → `cp.async.bulk.global.shared::cta.bulk_group [slot], [src], bytes; cp.async.bulk.commit_group; cp.async.bulk.wait_group 0;` → READY release |
+| Bulk get | READY acquire (end of acquire pattern) → `fence.proxy.async.global;` → `mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 state, [bar], bytes; cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [dst], [slot], bytes, [bar];` → loop `mbarrier.try_wait.acquire.cta.shared::cta.b64 done, [bar], state;` until true → FREE release |
 
 - §§9.7.10.8, .11 and 9.7.15.4 give the signal forms. §§8.5, 8.7–8.9 require mutually
   inclusive scopes on **both** the observed strong pair and pattern endpoints. Base
@@ -73,6 +73,17 @@ manufacture credit. Keep an external watchdog for stalled kernels or drains.
   complete-tx release isn't system synchronization. Cross-GPU composition of observed
   effects, system signaling and the subsequent explicit proxy fence is a
   [model assumption](SysCommContract.md), not a derivation from §8.9.5 alone.
+- **Virtual-address aliasing (PyTorch `symm_mem`):** `map_block` (`CUDASymmetricMemoryUtils.cpp:346`)
+  reserves each peer mapping with no address hint, so two ranks access the same physical cell
+  through different virtual addresses. Under PTX 9.5 §§8.6–8.7, aliased generic/signal accesses
+  are not morally strong and §8.9.5 clause 1 does not order the payload; use
+  `fence.proxy.alias.release.sys` / `fence.proxy.alias.acquire.sys` (PTX 9.4+, §9.7.15.4, §8.6.1)
+  around aliased cross-GPU handoffs, or prove identical virtual addresses.
+- **Ownership, first use, and CUDA graphs:** async-groups are per-thread, so the same elected
+  lane must issue, commit, wait, and release. Treat first use as epoch 0 after a collective reset
+  (no unmodeled skip exemptions). For CUDA-graph replay, store the running epoch cursor in device
+  state or reset the signal pad collectively between replays rather than capturing a scalar kernel
+  argument.
 
 ## Proposed `ptx_check.check_sys_comm(ptx, sites)`
 
@@ -86,9 +97,8 @@ including predicates and backedges. Report a `Finding` at the sink with offendin
   first dependent access. A failed poll or fence from another iteration cannot count.
 - `sys-drain`: track issued → grouped → fully waited. Reject READY/exit with any debt;
   only same-issuer commit then unmodified `wait_group 0` clears it. Require matching
-  load phase/bytes and successful acquire wait before FREE. Existing `exit` accepts
+  load phase/bytes and a successful acquire `try_wait` **after** the current iteration's bulk-load issue before FREE. Existing `exit` accepts
   `.read` for SMEM reuse; don't reuse its clearance for publication.
-- `sys-proxy`: require global or unqualified async fence between successful acquire and
-  bulk issue on both directions (except virgin put); SMEM-only doesn't count. Keep
+- `sys-proxy`: require global or unqualified async fence **after the end of the acquire pattern** (after `fence.acq_rel.sys` on a relaxed poll) and before bulk issue on both directions; SMEM-only doesn't count. Keep
   existing SMEM `proxy` checks. No explicit post-drain global fence required. This is a
   conservative template check, not proof of peer mapping, reads-from, or scheduling.
