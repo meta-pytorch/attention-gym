@@ -5,9 +5,10 @@ from typing import Literal, NamedTuple, TypedDict
 import torch
 from torch import Tensor
 
+from attn_gym._backends.dispatch import runs_eagerly
 from attn_gym.types import Impl, KernelOptionSpec, resolve_impl, validate_kernel_options
 
-from .ops import _indexer_op
+from .ops import _indexer_op, indexer_cuda
 from .validation import check_indexer, unpack_block_scales
 
 
@@ -207,4 +208,7 @@ def lightning_indexer(
         return reference.launch(q, k, weights, topk, causal, compress_ratio, cu_seqlens, cu_seqlens_k, q_scale, k_scale)
     if not q.is_cuda:
         raise ValueError("the fused lightning_indexer requires CUDA tensors")
+    # The operator checks its inputs; plain eager calls skip the dispatcher.
+    if runs_eagerly(q, k, weights, cu_seqlens, cu_seqlens_k, q_scale, k_scale):
+        return indexer_cuda(*args, batch_invariant=batch_invariant)
     return _indexer_op(*args, batch_invariant=batch_invariant)

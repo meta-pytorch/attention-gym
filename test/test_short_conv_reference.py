@@ -8,9 +8,11 @@ sequence independently in FP64 from its explicit history.
 import contextlib
 import functools
 import sys
+from collections import UserString
 from itertools import pairwise
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 import torch.nn.functional as F
@@ -714,8 +716,9 @@ def test_read_only_inputs_may_share_memory_with_each_other(implementation):
     ],
 )
 def test_raw_training_forward_operators_check_their_inputs(backend, changes, match, fake):
-    """The registered forward operators check raw callers, eager or traced: a short history would
-    be read out of bounds."""
+    """The registered forward operators check raw callers, eager or traced, as they check public
+    calls that run their kernels without the dispatcher: a short history would be read out of
+    bounds."""
     if backend == "cute":
         pytest.importorskip("cutlass")
         import attn_gym.linear.short_conv.cute  # noqa: F401  registers the CUDA kernel
@@ -772,6 +775,70 @@ def test_only_an_accepted_update_bumps_the_pool_version(operation, implementatio
         output.sum().backward()
 
 
+@requires_gpu
+@pytest.mark.parametrize("implementation", KERNEL_BACKENDS)
+@pytest.mark.parametrize("operation", POOL_UPDATES)
+def test_parameter_weights_run_directly_like_dispatch(operation, implementation, monkeypatch):
+    """Module weights are ``nn.Parameter``s, which need no dispatcher: an eager call with one runs
+    the kernel directly and matches a call under a ``torch.device`` context, whose mode dispatches
+    the operator, in output, pool and version bump."""
+    weight = torch.nn.Parameter(torch.randn(16, 4, device="cuda"), requires_grad=False)
+    token = torch.randn(1, 16, device="cuda")
+    routes = torch.ones(1, device="cuda", dtype=torch.int32)
+    initial = torch.randn(2, 3, 16, device="cuda")
+
+    def run():
+        state = initial.clone()
+        version = state._version
+        output = POOL_UPDATES[operation](token, weight, state, routes, **implementation)
+        return output, state, state._version - version
+
+    def dispatched(*args, **kwargs):
+        raise AssertionError("an eager call with a Parameter weight dispatched the operator")
+
+    with monkeypatch.context() as patch:
+        for name in (
+            "short_conv_paged_forward_op",
+            "short_conv_decode_op",
+            "triton_short_conv_paged_forward_op",
+            "triton_short_conv_decode_op",
+        ):
+            patch.setattr(short_conv_ops, name, dispatched)
+        *actual, bumps = run()
+    with torch.device("cuda"):
+        *expected, expected_bumps = run()
+    assert_bitwise(actual, expected)
+    assert bumps == expected_bumps == 1
+
+
+@requires_gpu
+@pytest.mark.parametrize("implementation", KERNEL_BACKENDS)
+@pytest.mark.parametrize("operation", POOL_UPDATES)
+def test_activation_the_schema_rejects_takes_the_operator(operation, implementation):
+    """An activation equal to a built-in name but not a ``str`` takes the operator, whose schema
+    rejects it, instead of reaching the kernel directly."""
+    weight, token = torch.randn(16, 4, device="cuda"), torch.randn(1, 16, device="cuda")
+    state, routes = torch.randn(2, 3, 16, device="cuda"), torch.ones(1, device="cuda", dtype=torch.int32)
+    with pytest.raises(RuntimeError, match="Expected a value of type"):
+        POOL_UPDATES[operation](token, weight, state, routes, activation=UserString("silu"), **implementation)
+
+
+@requires_gpu
+def test_numpy_integer_schedule_runs_like_ints():
+    """``validate_config`` admits any integer schedule fields; a direct decode passes them to the kernel
+    as the plain ints the operator schema would."""
+    pytest.importorskip("cutlass")
+    weight, token = torch.randn(16, 4, device="cuda"), torch.randn(1, 16, device="cuda")
+    routes, initial = torch.ones(1, device="cuda", dtype=torch.int32), torch.randn(2, 3, 16, device="cuda")
+
+    def run(*fields):
+        state = initial.clone()
+        options = {"backend": "warpdrive", "forward_config": ShortConvConfig(*fields)}
+        return causal_conv1d_decode(token, weight, state, state_indices=routes, kernel_options=options), state
+
+    assert_bitwise(run(np.int64(32), np.int64(1), True), run(32, 1, 1))
+
+
 def _fake_cuda_operations(kernel_options=None, backend=None):
     """Run each operation on CUDA metadata; tensors are built at their final shapes because a
     CPU-only PyTorch cannot take views of fake CUDA tensors."""
@@ -805,7 +872,7 @@ def _probe_backends(monkeypatch, calls):
     cute = SimpleNamespace(**{f"{name}_cuda": probe("cutedsl") for name in OPERATIONS})
     monkeypatch.setattr(short_conv, "cute", cute, raising=False)
     monkeypatch.setattr(short_conv_ops, "TritonShortConv", SimpleNamespace(apply=probe("triton")))
-    # The pool updates call their operators.
+    # Calls under FakeTensorMode dispatch the operators.
     for name in ("triton_short_conv_paged_forward_op", "triton_short_conv_decode_op"):
         monkeypatch.setattr(short_conv_ops, name, probe("triton"))
     for name in ("short_conv_paged_forward_op", "short_conv_decode_op"):

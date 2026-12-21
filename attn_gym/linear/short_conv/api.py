@@ -12,6 +12,7 @@ from typing import Literal
 
 import torch
 
+from attn_gym._backends.dispatch import runs_eagerly
 from attn_gym.linear._delta_rule.span import pack_dense_batch
 from attn_gym.linear._delta_rule.validation import require_inference_only, tracks_grad
 from attn_gym.linear.short_conv import ops as short_conv_ops
@@ -163,7 +164,7 @@ def causal_conv1d(
         # Otherwise the registered forward operators check the tensors; the shapes read before
         # they run need their ranks, so this raises for malformed ones.
         validate_inputs(x, weight, cu_seqlens, initial_state)
-    # Schedules are checked before the operator schema converts their fields to ints.
+    # Schedules are checked before ``as_tuple`` converts their fields to ints.
     validate_schedules(options, x.shape[2], packed=cu_seqlens is not None)
     width = weight.shape[1]
     history = None if width == 1 else initial_state
@@ -259,30 +260,36 @@ def paged_causal_conv1d(
     selected_impl = resolve_impl(impl)
     options = resolve_kernel_options(kernel_options, PAGED_KERNEL_OPTION_SPEC, op_name="paged_causal_conv1d")
     require_inference_only((x, weight, state_cache), _inference_only_message("paged_causal_conv1d"))
-    # The registered operators check the tensor contract.
+    # The registered operators check the tensor contract. Eager calls run their kernels directly,
+    # unless the schema would convert or reject the activation.
+    direct = (activation is None or type(activation) is str) and runs_eagerly(
+        x, weight, state_cache, state_indices, has_initial_state, cu_seqlens
+    )
     match _select_backend(
         selected_impl, options["backend"], x, "paged_causal_conv1d", batch_invariant=options["batch_invariant"]
     ):
         case "triton":
-            return short_conv_ops.triton_short_conv_paged_forward_op(
-                x, weight, state_cache, state_indices, has_initial_state, cu_seqlens, activation=activation
-            )
+            run = short_conv_ops.triton_paged_forward if direct else short_conv_ops.triton_short_conv_paged_forward_op
         case "cutedsl":
-            _import_cutedsl("paged_causal_conv1d")
+            cute = _import_cutedsl("paged_causal_conv1d")
             _validate_invariant_activation(options["batch_invariant"], activation)
-            return short_conv_ops.short_conv_paged_forward_op(
-                x, weight, state_cache, state_indices, has_initial_state, cu_seqlens, activation=activation
+            run = cute.paged_causal_conv1d_cuda if direct else short_conv_ops.short_conv_paged_forward_op
+        case "reference":
+            validate_paged_inputs(x, weight, state_cache, state_indices, has_initial_state, cu_seqlens)
+            return reference.paged_causal_conv1d(
+                x,
+                weight,
+                state_cache,
+                state_indices,
+                activation=activation,
+                cu_seqlens=cu_seqlens,
+                has_initial_state=has_initial_state,
             )
-    validate_paged_inputs(x, weight, state_cache, state_indices, has_initial_state, cu_seqlens)
-    return reference.paged_causal_conv1d(
-        x,
-        weight,
-        state_cache,
-        state_indices,
-        activation=activation,
-        cu_seqlens=cu_seqlens,
-        has_initial_state=has_initial_state,
-    )
+    output = run(x, weight, state_cache, state_indices, has_initial_state, cu_seqlens, activation=activation)
+    if direct:
+        # The operators' ADInplaceOrView kernel bumps the pool's version (ops._bump_state_after).
+        torch.autograd.graph.increment_version(state_cache)
+    return output
 
 
 def causal_conv1d_decode(
@@ -351,40 +358,44 @@ def causal_conv1d_decode(
     selected_impl = resolve_impl(impl)
     options = resolve_kernel_options(kernel_options, DECODE_KERNEL_OPTION_SPEC, op_name="causal_conv1d_decode")
     require_inference_only((x, weight, state), _inference_only_message("causal_conv1d_decode"))
-    # The registered operators check the tensor contract and the schedule.
+    # The registered operators check the tensor contract and the schedule. Eager calls run their
+    # kernels directly, unless the schema would convert or reject the activation.
+    direct = (activation is None or type(activation) is str) and runs_eagerly(
+        x, weight, state, state_indices, has_initial_state
+    )
     match _select_backend(
         selected_impl, options["backend"], x, "causal_conv1d_decode", batch_invariant=options["batch_invariant"]
     ):
         case "triton":
-            return short_conv_ops.triton_short_conv_decode_op(
-                x, weight, state, state_indices, has_initial_state, activation=activation
-            )
+            run = short_conv_ops.triton_decode if direct else short_conv_ops.triton_short_conv_decode_op
+            output = run(x, weight, state, state_indices, has_initial_state, activation=activation)
         case "cutedsl":
-            _import_cutedsl("causal_conv1d_decode")
+            cute = _import_cutedsl("causal_conv1d_decode")
             _validate_invariant_activation(options["batch_invariant"], activation)
+            run = cute.causal_conv1d_decode_cuda if direct else short_conv_ops.short_conv_decode_op
             config = options["forward_config"]
             if config is not None:
-                # Checked before the operator schema converts its fields to ints.
+                # Checked before ``as_tuple`` converts its fields to ints.
                 validate_config(config, x.shape[-1], "forward_config")
-            return short_conv_ops.short_conv_decode_op(
+            schedule = None if config is None else config.as_tuple()
+            output = run(
+                x, weight, state, state_indices, schedule, activation=activation, has_initial_state=has_initial_state
+            )
+        case "reference":
+            validate_decode_inputs(x, weight, state, state_indices, has_initial_state)
+            validate_schedules(options, x.shape[1])
+            return reference.causal_conv1d_decode(
                 x,
                 weight,
                 state,
-                state_indices,
-                None if config is None else config.as_tuple(),
                 activation=activation,
+                state_indices=state_indices,
                 has_initial_state=has_initial_state,
             )
-    validate_decode_inputs(x, weight, state, state_indices, has_initial_state)
-    validate_schedules(options, x.shape[1])
-    return reference.causal_conv1d_decode(
-        x,
-        weight,
-        state,
-        activation=activation,
-        state_indices=state_indices,
-        has_initial_state=has_initial_state,
-    )
+    if direct:
+        # The operators' ADInplaceOrView kernel bumps the pool's version (ops._bump_state_after).
+        torch.autograd.graph.increment_version(state)
+    return output
 
 
 __all__ = ["causal_conv1d", "causal_conv1d_decode", "paged_causal_conv1d"]

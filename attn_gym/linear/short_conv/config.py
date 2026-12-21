@@ -18,7 +18,9 @@ class ShortConvConfig:
     times_per_block: int
 
     def as_tuple(self) -> tuple[int, int, int]:
-        return self.threads, self.channels_per_thread, self.times_per_block
+        """The fields as plain ints, as the operator schemas pass them; ``validate_config`` admits
+        any integer type."""
+        return int(self.threads), int(self.channels_per_thread), int(self.times_per_block)
 
     def __cute_runtime_key__(self) -> tuple[int, int, int]:
-        return self.as_tuple()
+        return self.threads, self.channels_per_thread, self.times_per_block

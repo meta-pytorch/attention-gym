@@ -6,6 +6,7 @@ from typing import Literal, NamedTuple, overload
 import torch
 from torch import Tensor
 
+from attn_gym._backends.dispatch import runs_eagerly
 from attn_gym.types import (
     TUNING_OPTION_SPEC,
     AuxRequest,
@@ -414,7 +415,10 @@ def gather_attn(
                     num_keys=sliding_window_size + kv_indices.shape[-1],
                     query_rope=query_rope,
                 )
-        # The forward operator checks the operands for this backend.
+        tensors = (query_latent, local_latent, sparse_latent, kv_indices, attention_sink, cu_seqlens, cu_seqlens_k)
+        tensors += (query_rope, local_rope, sparse_rope, local_v, sparse_v)
+        # The forward operator checks the operands for this backend; plain eager calls run it
+        # without the dispatcher, unless the schema would convert the scale.
         output, lse = fused_gather_attn(
             query_latent,
             local_latent,
@@ -433,6 +437,7 @@ def gather_attn(
             bwd_recompute_p=options["bwd_recompute_p"],
             autotune=options["autotune"],
             batch_invariant=options["batch_invariant"],
+            direct=runs_eagerly(*tensors) and type(scale) is float,
             local_v=local_v,
             sparse_v=sparse_v,
         )

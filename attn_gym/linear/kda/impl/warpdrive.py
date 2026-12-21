@@ -8,6 +8,7 @@ from functools import partial
 
 import torch
 
+from attn_gym._backends.dispatch import runs_eagerly
 from attn_gym.linear._delta_rule.replay import replay_paged_chunk_forward
 from attn_gym.linear._delta_rule.span import pack_dense_batch
 from attn_gym.linear._delta_rule.state_checkpoints import state_checkpoint_op_args
@@ -22,6 +23,8 @@ from attn_gym.linear.kda.impl.warpdrive_ops import (
     chunk_warpdrive_packed_fwd_op,
     chunk_warpdrive_packed_fwd_paged_op,
     chunk_warpdrive_packed_local_bwd_op,
+    packed_fwd_cuda,
+    packed_fwd_paged_cuda,
     validate_warpdrive_available,
 )
 from attn_gym.linear.kda.validation import cast_to_kernel_dtypes
@@ -79,7 +82,11 @@ class ChunkKdaWarpdrive(torch.autograd.Function):
         if exact_recompute and differentiated and not (split_forward or split_backward or batch_invariant):
             entry_rows = entry_state_rows(gate, value, cu_seqlens)
         saves_states = entry_rows is not None
-        output, final_state, entry_states = chunk_warpdrive_packed_fwd_op(
+        # Plain eager calls run the operator's implementation, which checks the operands, without
+        # the dispatcher, unless the schema would convert or reject a flag or the dtype choice.
+        flags = type(output_final_state) is bool and type(fastmath) is bool and type(intra_chunk_dtypes) is str
+        direct = flags and runs_eagerly(q, k, value, gate, beta, initial_state, cu_seqlens)
+        output, final_state, entry_states = (packed_fwd_cuda if direct else chunk_warpdrive_packed_fwd_op)(
             q,
             k,
             value,
@@ -278,12 +285,14 @@ def paged_chunk_forward(
     batch_invariant: bool,
     device_plan: bool,
     out: torch.Tensor | None = None,
+    direct: bool = False,
 ) -> torch.Tensor:
     """Advance selected state-cache slots with the warpdrive KDA kernels, optionally through
     the replay-backed packed pass; ``batch_invariant`` pins its plan. A validated
     caller-owned ``out`` receives the output: the plain paged forward stores into it when the
     kernels run in its dtype, replay's unpack stores into it and other paths copy into it. The plain
-    paged forward operator checks its operands; replay checks the backend before it moves state."""
+    paged forward operator checks its operands; replay checks the backend before it moves state.
+    ``direct`` runs the paged operator without the dispatcher (``validate_paged_chunk_call``)."""
     require_inference_only(
         (q, k, value, gate, beta, state_cache, *(replay_state or ())),
         "paged_chunk_kda is inference-only; call under torch.no_grad() or torch.inference_mode()",
@@ -312,6 +321,7 @@ def paged_chunk_forward(
             batch_invariant=batch_invariant,
             # Only caller-packed lengths can vary by more than a replay suffix (<64 tokens).
             device_plan=device_plan and cu_seqlens is not None,
+            direct=direct,
         ),
         state_checkpoints=state_checkpoints,
         out=out,
@@ -336,6 +346,7 @@ def _paged_chunk_state_forward(
     state_checkpoints: StateCheckpoints | None = None,
     out: torch.Tensor | None = None,
     commit_boundary: bool = False,
+    direct: bool = False,
 ) -> torch.Tensor:
     """Advance selected state-cache slots with the paged warpdrive KDA forward, storing into
     ``out`` when the kernels run in its dtype, else into a fresh compact output in the kernels'
@@ -344,25 +355,15 @@ def _paged_chunk_state_forward(
     output = out if out is not None and out.dtype == value.dtype else value.new_empty(value.shape)
     if cu_seqlens is None:
         cu_seqlens, q, k, value, gate, beta = pack_dense_batch(q, k, value, gate, beta)
-    chunk_warpdrive_packed_fwd_paged_op(
-        q,
-        k,
-        value,
-        gate,
-        beta,
-        state_cache,
-        state_indices,
-        has_initial_state,
-        cu_seqlens,
-        scale,
-        # Dense batches pack their output rows into one token axis (``paged_output_rows``).
-        output.view(1, -1, *output.shape[2:]),
-        intra_chunk_dtypes,
-        batch_invariant,
-        *state_checkpoint_op_args(state_checkpoints),
-        device_plan,
-        commit_boundary,
-    )
+    operands = (q, k, value, gate, beta, state_cache, state_indices, has_initial_state, cu_seqlens)
+    # Dense batches pack their output rows into one token axis (``paged_output_rows``).
+    rows = output.view(1, -1, *output.shape[2:])
+    checkpoints = state_checkpoint_op_args(state_checkpoints)
+    # The implementation checks the operands, as the operator does; the schema would convert or
+    # reject a dtype choice that is not a ``str``.
+    direct = direct and type(intra_chunk_dtypes) is str
+    forward = packed_fwd_paged_cuda if direct else chunk_warpdrive_packed_fwd_paged_op
+    forward(*operands, scale, rows, intra_chunk_dtypes, batch_invariant, *checkpoints, device_plan, commit_boundary)
     return output
 
 

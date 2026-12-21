@@ -96,7 +96,7 @@ def _state_shape(q: Tensor, value: Tensor, rows) -> tuple:
     return (rows, value.shape[2], value.shape[3], q.shape[3])
 
 
-def _packed_fwd_cuda(
+def packed_fwd_cuda(
     q: Tensor,
     k: Tensor,
     value: Tensor,
@@ -156,7 +156,7 @@ def _packed_fwd_cuda(
     return output, final_state, entry_states
 
 
-def _packed_fwd_paged_cuda(
+def packed_fwd_paged_cuda(
     q: Tensor,
     k: Tensor,
     value: Tensor,
@@ -292,8 +292,10 @@ def _packed_bwd_with_state_cuda(
     )
 
 
-torch.library.impl("attn_gym::gdn_chunk_warpdrive_packed_fwd", "CUDA", _packed_fwd_cuda)
-torch.library.impl("attn_gym::gdn_chunk_warpdrive_packed_fwd_paged_v2", "CUDA", _packed_fwd_paged_cuda)
+# Eager public calls run the two forward implementations, which check their operands, without the
+# dispatcher (``runs_eagerly``).
+torch.library.impl("attn_gym::gdn_chunk_warpdrive_packed_fwd", "CUDA", packed_fwd_cuda)
+torch.library.impl("attn_gym::gdn_chunk_warpdrive_packed_fwd_paged_v2", "CUDA", packed_fwd_paged_cuda)
 torch.library.impl("attn_gym::gdn_chunk_warpdrive_packed_bwd", "CUDA", _run_packed_bwd)
 torch.library.impl(
     "attn_gym::gdn_chunk_warpdrive_packed_bwd_with_state",
@@ -437,5 +439,7 @@ __all__ = [
     "chunk_gdn_warpdrive_packed_bwd_with_state_op",
     "chunk_gdn_warpdrive_packed_fwd_op",
     "chunk_gdn_warpdrive_packed_fwd_paged_op",
+    "packed_fwd_cuda",
+    "packed_fwd_paged_cuda",
     "validate_warpdrive_available",
 ]

@@ -394,7 +394,7 @@ def paged_chunk_kda(
         gate_name="gate",
         warpdrive_operator=warpdrive_operator,
     )
-    replay_state = validate_paged_chunk_call(
+    replay_state, direct = validate_paged_chunk_call(
         q,
         k,
         v,
@@ -432,6 +432,7 @@ def paged_chunk_kda(
             batch_invariant=options.batch_invariant,
             device_plan=options.device_plan,
             out=out,
+            direct=direct,
         )
     return _fused_paged_chunk_forward(
         q,

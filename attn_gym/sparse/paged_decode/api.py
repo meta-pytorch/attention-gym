@@ -6,6 +6,7 @@ from typing import TypedDict, overload
 import torch
 from torch import Tensor
 
+from attn_gym._backends.dispatch import runs_eagerly
 from attn_gym.types import (
     AuxRequest,
     Impl,
@@ -15,7 +16,7 @@ from attn_gym.types import (
 )
 
 from .impl import reference
-from .ops import check_inputs, check_scalar_types, decode_op, decode_with_lse_op
+from .ops import check_inputs, check_scalar_types, decode, decode_op, decode_with_lse_op
 
 
 class PagedSparseDecodeKernelOptions(TypedDict, total=False):
@@ -229,8 +230,11 @@ def paged_sparse_decode(
     else:
         if not query.is_cuda:
             raise ValueError("The fused paged_sparse_decode requires CUDA tensors.")
-        # The operator checks its inputs.
-        if return_lse:
+        # The operator checks its inputs. Plain eager calls skip the dispatcher, unless the schema
+        # would convert the scale.
+        if runs_eagerly(*tensors) and type(scale) is float:
+            out, lse = decode(*args, return_lse=return_lse, batch_invariant=options["batch_invariant"])
+        elif return_lse:
             out, lse = decode_with_lse_op(*args, batch_invariant=options["batch_invariant"])
         else:
             out, lse = decode_op(*args, batch_invariant=options["batch_invariant"]), None

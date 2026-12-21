@@ -132,7 +132,7 @@ def decode(
     *,
     return_lse: bool,
 ) -> tuple[Tensor, Tensor | None]:
-    """The CUDA operators' implementation."""
+    """The CUDA operators' implementation; the public API calls it directly in plain eager."""
     args = (q_latent, q_rope, latent_cache, rope_cache, block_table, cu_seqlens_q, seqused_k)
     check_inputs(*args, max_seqlen_q, max_seqlen_k, scale)
     options = {"max_seqlen_q": max_seqlen_q, "scale": scale, "return_lse": return_lse}

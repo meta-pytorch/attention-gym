@@ -631,8 +631,8 @@ def test_triton_deterministic_sink_gradient():
 
 
 def test_triton_eager_without_sink_replays_under_manual_cuda_graph_capture():
-    """Eager sink-less calls allocate nothing for the sink, so a manually captured graph replays
-    them exactly, on fresh inputs too."""
+    """Eager sink-less calls skip the dispatcher and allocate nothing for the sink, so a manually
+    captured graph replays them exactly, on fresh inputs too."""
     _skip_no_cuda()
     inputs = _make_inputs(dtype=torch.bfloat16)
     inputs["attention_sink"] = None
@@ -653,3 +653,34 @@ def test_triton_eager_without_sink_replays_under_manual_cuda_graph_capture():
         expected = gather_attn(**inputs, kernel_options=options)
         graph.replay()
         torch.testing.assert_close(captured, expected, atol=0, rtol=0)
+
+
+def test_triton_device_context_calls_dispatch_like_direct_calls():
+    """A ``torch.device`` context installs a torch-function mode, so calls under it dispatch the
+    operator instead of running it directly; sink-less outputs, LSE and gradients still match."""
+    _skip_no_cuda()
+
+    def run():
+        inputs = _make_inputs(dtype=torch.bfloat16)
+        inputs["attention_sink"] = None
+        query = inputs["query"].requires_grad_()
+        output, aux = gather_attn(**inputs, kernel_options={"backend": "triton"}, return_aux=AuxRequest(lse=True))
+        (grad_query,) = torch.autograd.grad(output, query, torch.ones_like(output))
+        return output, aux.lse, grad_query
+
+    expected = run()
+    with torch.device("cuda"):
+        actual = run()
+    for got, want in zip(actual, expected, strict=True):
+        torch.testing.assert_close(got, want, atol=0, rtol=0)
+
+
+def test_triton_host_scalar_scale_dispatches_like_a_float():
+    """The operator schema converts a host scalar tensor scale to a float, which the kernel takes
+    as a constant, so eager calls with one take the dispatcher instead of passing the tensor."""
+    _skip_no_cuda()
+    inputs = _make_inputs(dtype=torch.bfloat16)
+    options = {"backend": "triton", "autotune": False}
+    expected = gather_attn(**inputs, scale=0.125, kernel_options=options)
+    actual = gather_attn(**inputs, scale=torch.tensor(0.125), kernel_options=options)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)

@@ -549,7 +549,7 @@ def test_only_a_recorded_forward_stores_entry_states(monkeypatch) -> None:
     inputs = make_gaussian_kda_inputs(tokens, heads)
     options = {**WARPDRIVE, "exact_recompute": True}
     stores = []
-    forward_op = impl.chunk_warpdrive_packed_fwd_op
+    forward_op = impl.packed_fwd_cuda
 
     def recording_op(*args):
         result = forward_op(*args)
@@ -557,7 +557,7 @@ def test_only_a_recorded_forward_stores_entry_states(monkeypatch) -> None:
             stores.append(result[2].shape[0])
         return result
 
-    monkeypatch.setattr(impl, "chunk_warpdrive_packed_fwd_op", recording_op)
+    monkeypatch.setattr(impl, "packed_fwd_cuda", recording_op)
     leaves = clone_kda_inputs(inputs, requires_grad=True)
     recorded = chunk_kda(*leaves, kernel_options=options)[0].detach()
     assert len(stores) == 1

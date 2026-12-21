@@ -9,6 +9,7 @@ from functools import partial
 import torch
 from torch import Tensor
 
+from attn_gym._backends.dispatch import runs_eagerly
 from attn_gym.linear._delta_rule.replay import replay_paged_chunk_forward
 from attn_gym.linear._delta_rule.span import pack_dense_batch
 from attn_gym.linear._delta_rule.state_checkpoints import state_checkpoint_op_args
@@ -20,6 +21,8 @@ from attn_gym.linear.gdn.impl.warpdrive_ops import (
     chunk_gdn_warpdrive_packed_bwd_with_state_op,
     chunk_gdn_warpdrive_packed_fwd_op,
     chunk_gdn_warpdrive_packed_fwd_paged_op,
+    packed_fwd_cuda,
+    packed_fwd_paged_cuda,
     validate_warpdrive_available,
 )
 from attn_gym.linear.types import ReplayState, StateCheckpoints
@@ -105,7 +108,10 @@ class ChunkGdnWarpdrivePacked(torch.autograd.Function):
         if differentiated and not (split_forward or split_backward or batch_invariant):
             entry_rows = entry_state_rows(gate, value, cu_seqlens)
         saves_states = entry_rows is not None
-        output, final_state, entry_states = chunk_gdn_warpdrive_packed_fwd_op(
+        # Plain eager calls run the operator's implementation, which checks the operands, without
+        # the dispatcher, unless the schema would convert or reject the flag.
+        direct = type(output_final_state) is bool and runs_eagerly(q, k, value, gate, beta, initial_state, cu_seqlens)
+        output, final_state, entry_states = (packed_fwd_cuda if direct else chunk_gdn_warpdrive_packed_fwd_op)(
             q,
             k,
             value,
@@ -229,11 +235,13 @@ def paged_chunk_forward(
     replay_state: ReplayState | None = None,
     state_checkpoints: StateCheckpoints | None = None,
     out: Tensor | None = None,
+    direct: bool = False,
 ) -> Tensor:
     """Advance selected ``state_cache`` slots in place with the warpdrive chunk kernel,
     optionally through replay-backed decode and prefill. A validated caller-owned ``out``
     receives the output: the plain paged forward and replay's unpack store into it. The plain
-    paged forward operator checks its operands; replay checks the backend before it moves state."""
+    paged forward operator checks its operands; replay checks the backend before it moves state.
+    ``direct`` runs the paged operator without the dispatcher (``validate_paged_chunk_call``)."""
     require_inference_only(
         (q, k, value, gate, beta, state_cache, *(replay_state or ())),
         "paged_chunk_gdn is inference-only; call under torch.no_grad() or torch.inference_mode()",
@@ -261,6 +269,7 @@ def paged_chunk_forward(
             batch_invariant=batch_invariant,
             # Only caller-packed lengths can vary by more than a replay suffix (<64 tokens).
             device_plan=device_plan and cu_seqlens is not None,
+            direct=direct,
         ),
         state_checkpoints=state_checkpoints,
         out=out,
@@ -284,30 +293,20 @@ def _paged_chunk_state_forward(
     state_checkpoints: StateCheckpoints | None = None,
     out: Tensor | None = None,
     commit_boundary: bool = False,
+    direct: bool = False,
 ) -> Tensor:
     """Advance selected state-cache slots with the paged warpdrive GDN forward, storing into
     ``out`` or a fresh compact output."""
     output = value.new_empty(value.shape) if out is None else out
     if cu_seqlens is None:
         cu_seqlens, q, k, value, gate, beta = pack_dense_batch(q, k, value, gate, beta)
-    chunk_gdn_warpdrive_packed_fwd_paged_op(
-        q,
-        k,
-        value,
-        gate,
-        beta,
-        state_cache,
-        state_indices,
-        has_initial_state,
-        cu_seqlens,
-        scale,
-        # Dense batches pack their output rows into one token axis (``paged_output_rows``).
-        output.view(1, -1, *output.shape[2:]),
-        batch_invariant,
-        *state_checkpoint_op_args(state_checkpoints),
-        device_plan,
-        commit_boundary,
-    )
+    operands = (q, k, value, gate, beta, state_cache, state_indices, has_initial_state, cu_seqlens)
+    # Dense batches pack their output rows into one token axis (``paged_output_rows``).
+    rows = output.view(1, -1, *output.shape[2:])
+    checkpoints = state_checkpoint_op_args(state_checkpoints)
+    # The implementation checks the operands, as the operator does.
+    forward = packed_fwd_paged_cuda if direct else chunk_gdn_warpdrive_packed_fwd_paged_op
+    forward(*operands, scale, rows, batch_invariant, *checkpoints, device_plan, commit_boundary)
     return output
 
 

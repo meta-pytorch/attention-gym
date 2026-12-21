@@ -73,7 +73,7 @@ def test_backend_dispatch_uses_input_device(monkeypatch, capability, backend, ex
             SimpleNamespace(launch=launch if name == expected else other),
         )
     args = q, k, weights, 1, True, 1
-    assert ops._indexer_cuda(*args, backend) is launch.return_value
+    assert ops.indexer_cuda(*args, backend) is launch.return_value
     metadata = (deterministic, None, None, None) if expected == "cute" else (None, None)
     launch.assert_called_once_with(*args, *metadata)
     if backend == "auto":
@@ -84,7 +84,7 @@ def test_backend_dispatch_uses_input_device(monkeypatch, capability, backend, ex
     # Once selected, a launch error propagates unchanged; neither backend is retried.
     launch.side_effect = failure = RuntimeError("selected backend failed")
     with pytest.raises(RuntimeError) as exc:
-        ops._indexer_cuda(*args, backend)
+        ops.indexer_cuda(*args, backend)
     assert exc.value is failure
     assert launch.call_args_list == [call(*args, *metadata)] * 2
     assert device_capability.call_args_list == [call(q.device)] * (2 if backend == "auto" else 0)
@@ -96,7 +96,7 @@ def test_mxfp8_dispatch_rejects_triton_before_launch(monkeypatch, backend):
     monkeypatch.setattr(ops, "device_runs_sm100_kernels", lambda device: False)
     q, k, w, qs, ks = make_indexer_mxfp8_test_inputs(1, 32, 128, torch.bfloat16, device="cpu")
     with pytest.raises(ValueError, match="Triton does not support MXFP8"):
-        ops._indexer_cuda(q, k, w, 1, False, 1, backend, q_scale=qs, k_scale=ks)
+        ops.indexer_cuda(q, k, w, 1, False, 1, backend, q_scale=qs, k_scale=ks)
 
 
 @pytest.mark.parametrize("backend", ["triton", "cute"])
@@ -104,7 +104,7 @@ def test_private_dispatch_rejects_scales_on_bf16_without_backend(monkeypatch, ba
     monkeypatch.setitem(sys.modules, f"attn_gym.sparse.indexer.impl.{backend}", None)
     q, k, w = make_indexer_test_inputs(1, 32, 128, torch.bfloat16, device="cpu")
     with pytest.raises(ValueError, match="q_scale and k_scale are only supported for MXFP8"):
-        ops._indexer_cuda(q, k, w, 0, False, 1, backend, q_scale=torch.ones(1))
+        ops.indexer_cuda(q, k, w, 0, False, 1, backend, q_scale=torch.ones(1))
 
 
 def test_fake_operators_check_metadata():
@@ -318,6 +318,6 @@ def test_operator_rejects_packed_unscaled_e4m3fn_before_launch(monkeypatch, devi
         for shape in ((1, 32, 4, 128), (1, 32, 128), (1, 32, 4))
     )
     offsets = torch.tensor([0, 32], device=device, dtype=torch.int32)
-    operator = ops._indexer_cuda if device == "cpu" else ops._indexer_op
+    operator = ops.indexer_cuda if device == "cpu" else ops._indexer_op
     with pytest.raises(ValueError, match="MXFP8 indexing does not support packed cu_seqlens"):
         operator(q, k, w, 1, False, 1, "triton", offsets, offsets)

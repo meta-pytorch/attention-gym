@@ -279,7 +279,7 @@ def paged_chunk_gdn(
     backend = resolve_chunk_backend(options["backend"], q)
     warpdrive_operator = backend == "warpdrive" and replay_state is None
     validate_gdn_inputs(q, k, v, gate, beta, None, cu_seqlens, warpdrive_operator=warpdrive_operator)
-    replay_state = validate_paged_chunk_call(
+    replay_state, direct = validate_paged_chunk_call(
         q,
         k,
         v,
@@ -313,6 +313,7 @@ def paged_chunk_gdn(
             replay_state=replay_state,
             state_checkpoints=state_checkpoints,
             out=out,
+            direct=direct,
         )
     return fused_paged_chunk_forward(
         q,

@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import importlib
+from collections import UserString
 from functools import partial
+from unittest.mock import Mock
 
 import pytest
 import torch
 
 from attn_gym.linear import StateCheckpoints, paged_chunk_kda
+from attn_gym.linear._delta_rule import paged_call
 from attn_gym.linear._delta_rule.paged_state import tensors_overlap
 from attn_gym.testing import (
     assert_bitwise,
@@ -415,6 +419,109 @@ def test_out_shares_storage_with_disjoint_operands(family, checkpoint_backend, l
     shared_v.copy_(v)
     assert paged(q, k, shared_v, gate, beta, pool, routes, cu_seqlens=cu, kernel_options=opts, out=out) is out
     assert_bitwise((out, pool, shared_v), (expected, expected_pool, v), "output, pool and v")
+
+
+# The registered warpdrive (chunk, paged) forward operators each implementation module dispatches.
+FORWARD_OPS = {
+    "gdn": ("chunk_gdn_warpdrive_packed_fwd_op", "chunk_gdn_warpdrive_packed_fwd_paged_op"),
+    "kda": ("chunk_warpdrive_packed_fwd_op", "chunk_warpdrive_packed_fwd_paged_op"),
+}
+
+
+def _run_direct_then_dispatched(monkeypatch, family: str, paged: bool, call) -> list:
+    """Run ``call`` eagerly with the warpdrive forward operator (and the paged ``out`` check)
+    forbidden, so it must run their implementations directly, then under a ``torch.device``
+    context, whose torch-function mode must send it through the operators."""
+    pytest.importorskip("cutlass.cute")
+    impl = importlib.import_module(f"attn_gym.linear.{family}.impl.warpdrive")
+    name = FORWARD_OPS[family][paged]
+    ops = [(impl, name), (paged_call, "_validate_paged_output_op")] if paged else [(impl, name)]
+    with monkeypatch.context() as patch:
+        for module, attribute in ops:
+            patch.setattr(module, attribute, Mock(side_effect=AssertionError(f"an eager call dispatched {attribute}")))
+        direct = call()
+    spies = [Mock(wraps=getattr(module, attribute)) for module, attribute in ops]
+    for (module, attribute), spy in zip(ops, spies, strict=True):
+        monkeypatch.setattr(module, attribute, spy)
+    with torch.device("cuda"):
+        dispatched = call()
+    for spy in spies:
+        spy.assert_called_once()
+    return [direct, dispatched]
+
+
+@pytest.mark.parametrize("family", FAMILIES)
+@torch.no_grad()
+def test_eager_paged_call_runs_the_operator_directly(family, requires_blackwell, monkeypatch) -> None:
+    """Plain eager calls run the paged operator and the ``out`` check without the dispatcher, with
+    ``nn.Parameter`` pools and output alike, and advance the same autograd versions as dispatched
+    calls."""
+    inputs = make_paged_test_inputs(family, 64)
+    routes = int32_tensor([1])
+    initial = _pool(2)
+
+    def call():
+        pool = torch.nn.Parameter(initial.clone(), requires_grad=False)
+        checkpoint_pool = torch.nn.Parameter(torch.zeros_like(initial), requires_grad=False)
+        checkpoints = StateCheckpoints(checkpoint_pool, int32_tensor([64]), int32_tensor([1]))
+        out = torch.nn.Parameter(torch.full_like(inputs[2], SENTINEL), requires_grad=False)
+        mutated = (out, pool, checkpoint_pool)
+        before = [tensor._version for tensor in mutated]
+        result = _paged(family)(
+            *inputs, pool, routes, kernel_options={"backend": "warpdrive"}, state_checkpoints=checkpoints, out=out
+        )
+        assert result is out
+        return mutated, [tensor._version - start for tensor, start in zip(mutated, before, strict=True)]
+
+    (direct, direct_versions), (dispatched, dispatched_versions) = _run_direct_then_dispatched(
+        monkeypatch, family, True, call
+    )
+    assert_bitwise(direct, dispatched, "output and pools")
+    assert direct_versions == dispatched_versions
+
+
+@pytest.mark.parametrize("family", FAMILIES)
+@torch.no_grad()
+def test_eager_replay_call_into_out_runs_the_operator_directly(family, requires_blackwell, monkeypatch) -> None:
+    """Replay's one boundary-committing paged forward takes the route that the ``out`` check did."""
+    inputs = make_paged_test_inputs(family, 100)  # leaves an unfinished chunk
+    routes, initial = int32_tensor([1]), _pool(2)
+
+    def call():
+        pool, replay, out = initial.clone(), zero_replay_state(family, 2), torch.empty_like(inputs[2])
+        options = {"backend": "warpdrive"}
+        _paged(family)(*inputs, pool, routes, kernel_options=options, replay_state=replay, out=out)
+        return out, pool, *replay
+
+    direct, dispatched = _run_direct_then_dispatched(monkeypatch, family, True, call)
+    assert_bitwise(direct, dispatched, "output, pool and replay")
+
+
+@pytest.mark.parametrize("family", FAMILIES)
+def test_eager_chunk_call_runs_the_operator_directly(family, requires_blackwell, monkeypatch) -> None:
+    """The chunk forward's autograd Function runs its operator without the dispatcher in eager, with
+    trainable ``nn.Parameter`` operands too; outputs and gradients match the dispatched operator's.
+    A flag or dtype choice of the wrong type takes the operator, whose schema rejects it."""
+    inputs = make_paged_test_inputs(family, 64)
+    d_output = torch.randn_like(inputs[2])
+    chunk = partial(paged_operations(family)[1], kernel_options={"backend": "warpdrive"})
+
+    def call():
+        weights = [torch.nn.Parameter(tensor.clone()) for tensor in inputs[:2]]
+        operands = [*weights, *(tensor.clone().requires_grad_() for tensor in inputs[2:])]
+        output, final_state = chunk(*operands, output_final_state=True)
+        output.backward(d_output)
+        return (output.detach(), final_state, *(operand.grad for operand in operands))
+
+    direct, dispatched = _run_direct_then_dispatched(monkeypatch, family, False, call)
+    assert_bitwise(direct, dispatched, "output, final state and gradients")
+    flag = {"output_final_state": "yes"} if family == "gdn" else {"fastmath": "false"}
+    with pytest.raises(RuntimeError, match="Expected a value of type 'bool'"):
+        chunk(*inputs, **flag)
+    if family == "kda":
+        options = {"backend": "warpdrive", "intra_chunk_dtypes": UserString("bf16")}
+        with pytest.raises(RuntimeError, match="Expected a value of type 'str'"):
+            chunk(*inputs, kernel_options=options)
 
 
 @pytest.mark.parametrize("batch", [1, 2])

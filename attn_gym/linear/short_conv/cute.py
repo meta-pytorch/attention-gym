@@ -33,6 +33,7 @@ from attn_gym._backends.cute.utils import (
     requires_int64_abi,
     tensor_supports_contiguous_dim,
 )
+from attn_gym._backends.dispatch import runs_eagerly
 from attn_gym._backends.tune import tune
 from attn_gym.linear._delta_rule.validation import tracks_grad
 from attn_gym.linear.short_conv import ops as short_conv_ops
@@ -774,7 +775,7 @@ def _cute_short_conv_fwd_cuda(
 torch.library.impl("attn_gym::_cute_short_conv_fwd", "CUDA", _cute_short_conv_fwd_cuda)
 
 
-def _cute_short_conv_paged_fwd_cuda(
+def paged_causal_conv1d_cuda(
     x: torch.Tensor,
     weight: torch.Tensor,
     state: torch.Tensor,
@@ -784,7 +785,10 @@ def _cute_short_conv_paged_fwd_cuda(
     *,
     activation: str | None = None,
 ) -> torch.Tensor:
-    """Launch paged prefill with the measured default schedule."""
+    """Check a paged prefill and launch it with the measured default schedule.
+
+    The registered operator's kernel; eager public calls run it without the dispatcher.
+    """
     validate_paged_inputs(x, weight, state, state_indices, has_initial_state, cu_seqlens, reject_aliasing=True)
     validate_compact_slots(state)
     validate_contiguous(weight=weight)
@@ -800,10 +804,10 @@ def _cute_short_conv_paged_fwd_cuda(
     )
 
 
-torch.library.impl("attn_gym::_cute_short_conv_paged_fwd", "CUDA", _cute_short_conv_paged_fwd_cuda)
+torch.library.impl("attn_gym::_cute_short_conv_paged_fwd", "CUDA", paged_causal_conv1d_cuda)
 
 
-def _cute_short_conv_decode_cuda(
+def causal_conv1d_decode_cuda(
     x: torch.Tensor,
     weight: torch.Tensor,
     state: torch.Tensor,
@@ -813,6 +817,7 @@ def _cute_short_conv_decode_cuda(
     activation: str | None = None,
     has_initial_state: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    """Check a decode step and launch it; eager public calls run it without the dispatcher."""
     validate_decode_inputs(x, weight, state, state_indices, has_initial_state, reject_aliasing=True)
     validate_compact_slots(state)
     validate_contiguous(weight=weight)
@@ -832,7 +837,7 @@ def _cute_short_conv_decode_cuda(
     )
 
 
-torch.library.impl("attn_gym::_cute_short_conv_decode", "CUDA", _cute_short_conv_decode_cuda)
+torch.library.impl("attn_gym::_cute_short_conv_decode", "CUDA", causal_conv1d_decode_cuda)
 
 
 def _cute_short_conv_bwd_cuda(
@@ -947,7 +952,11 @@ class _ShortConv(torch.autograd.Function):
         ctx.save_for_backward(x, weight, cu_seqlens, initial_state)
         ctx.backward_kwargs = {"activation": activation, "batch_invariant": batch_invariant}
         ctx.backward_config = (input_grad.as_tuple(), weight_grad.as_tuple(), persistent)
-        return short_conv_ops.short_conv_forward_op(
+        # The operator's kernel checks the operands; plain eager calls run it without the dispatcher,
+        # unless the schema would convert or reject the activation.
+        direct = (activation is None or type(activation) is str) and runs_eagerly(x, weight, cu_seqlens, initial_state)
+        run = _cute_short_conv_fwd_cuda if direct else short_conv_ops.short_conv_forward_op
+        return run(
             x,
             weight,
             cu_seqlens,

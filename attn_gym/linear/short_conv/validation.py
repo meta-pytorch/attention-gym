@@ -171,7 +171,11 @@ def validate_config(config: ShortConvConfig, channels: int, name: str) -> None:
 
     Every CuTeDSL training forward checks its schedule, so plain ints skip the ABC check.
     """
-    threads, channels_per_thread, times_per_block = fields = config.as_tuple()
+    threads, channels_per_thread, times_per_block = fields = (
+        config.threads,
+        config.channels_per_thread,
+        config.times_per_block,
+    )
     if not type(threads) is type(channels_per_thread) is type(times_per_block) is int and not all(
         isinstance(field, Integral) for field in fields
     ):

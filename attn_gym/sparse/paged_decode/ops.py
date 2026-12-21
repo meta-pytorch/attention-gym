@@ -210,7 +210,7 @@ def decode(
     return_lse: bool,
     batch_invariant: bool = False,
 ) -> tuple[Tensor, Tensor | None]:
-    """The CUDA operators' implementation."""
+    """The CUDA operators' implementation; the public API calls it directly in plain eager."""
     check_inputs(
         query,
         key,

@@ -4,7 +4,8 @@
 
 Every check runs before the call moves any state. Structural checks read shapes and strides, so
 they trace under `torch.compile`. The output checks that need the real tensor (inference mode,
-alignment and aliasing) run in an opaque operator, so compiled calls make them too.
+alignment and aliasing) run in an opaque operator, so compiled calls make them too; plain eager calls
+run them without the dispatcher (``runs_eagerly``).
 
 The public check owns a caller-owned ``out``'s relation to the call (aliasing, inference mode); the
 raw operators own only what makes their stores safe (``paged_output_rows`` and alignment), so the
@@ -17,6 +18,7 @@ from __future__ import annotations
 import torch
 from torch._higher_order_ops.effects import _EffectType
 
+from attn_gym._backends.dispatch import runs_eagerly
 from attn_gym.linear._delta_rule.paged_state import (
     PagedState,
     overlaps_any,
@@ -88,10 +90,11 @@ def validate_paged_chunk_call(
     replay_state: ReplayState | None,
     out: torch.Tensor | None,
     warpdrive_operator: bool = False,
-) -> ReplayState | None:
+) -> tuple[ReplayState | None, bool]:
     """Validate the state, checkpoints, replay state and caller-owned ``out`` of a paged chunk call
-    (operands already validated) and return the replay state as a ``ReplayState``.
-    The replay pack checks the replay buffers and routes before the plan kernel reads them.
+    (operands already validated). Return the replay state as a ``ReplayState``, and whether the
+    warpdrive paged operator may run without the dispatcher (``runs_eagerly``), as the ``out``
+    check did. The replay pack checks the replay buffers and routes before the plan kernel reads them.
     Without replay, the registered warpdrive operator checks the state and checkpoints itself.
     Check the caller's output here, before any forward can change the pool."""
     if warpdrive_operator:
@@ -100,9 +103,7 @@ def validate_paged_chunk_call(
             not isinstance(state_checkpoints, StateCheckpoints) or state_checkpoints.state_pool is None
         ):
             raise TypeError("state_checkpoints must be a StateCheckpoints instance of tensors")
-        paged_state = (
-            None if out is None else PagedState(state_cache, state_indices, has_initial_state, state_checkpoints)
-        )
+        paged_state = PagedState(state_cache, state_indices, has_initial_state, state_checkpoints)
     elif replay_state is not None:
         replay_state = ReplayState(*replay_state)
         # Pack sizes the replay caches from the pool and translates the checkpoint positions.
@@ -114,11 +115,15 @@ def validate_paged_chunk_call(
         paged_state = validate_paged_state(
             q, v, state_cache, cu_seqlens, state_indices, has_initial_state, state_checkpoints
         )
+    if out is None and not warpdrive_operator:
+        return replay_state, False
+    operands = [q, k, v, gate, beta, cu_seqlens, *paged_state.operands, *(replay_state or ())]
+    # Decided once, on the caller's tensors: the implementations cast and pack them.
+    direct = runs_eagerly(out, *operands)
     if out is not None:
         rows = paged_output_rows(out, v, q.dtype)
-        operands = [q, k, v, gate, beta, cu_seqlens, *paged_state.operands, *(replay_state or ())]
-        _validate_paged_output_op(rows, operands)
-    return replay_state
+        (validate_paged_output_storage if direct else _validate_paged_output_op)(rows, operands)
+    return replay_state, direct
 
 
 def check_paged_operator_call(

@@ -5,7 +5,7 @@ from itertools import repeat
 import torch
 from torch import Tensor
 
-from .ops import _gather_attn_bwd_op, _gather_attn_fwd_op, check_inputs
+from .ops import _gather_attn_bwd_op, _gather_attn_fwd_op, check_inputs, gather_attn_fwd_cuda
 
 
 class _GatherAttnFunction(torch.autograd.Function):
@@ -31,8 +31,10 @@ class _GatherAttnFunction(torch.autograd.Function):
         local_v: Tensor | None,
         autotune: bool,
         batch_invariant: bool,
+        direct: bool,
     ) -> tuple[Tensor, Tensor]:
-        output, lse, state = _gather_attn_fwd_op(
+        forward = gather_attn_fwd_cuda if direct else _gather_attn_fwd_op
+        output, lse, state = forward(
             query,
             sparse_kv,
             sparse_kv if local_kv is None and sliding_window_size else local_kv,
@@ -123,6 +125,7 @@ class _GatherAttnFunction(torch.autograd.Function):
             *(dqr, dsr, dlr, dsv, dlv),
             None,
             None,
+            None,
         )
 
 
@@ -142,6 +145,7 @@ def gather_attn(
     bwd_recompute_p: bool = True,
     autotune: bool,
     batch_invariant: bool,
+    direct: bool,
     query_rope: Tensor | None = None,
     sparse_rope: Tensor | None = None,
     local_rope: Tensor | None = None,
@@ -152,7 +156,9 @@ def gather_attn(
 
     ``local_v``/``sparse_v`` are separate values; with them, or with 1 < kv_heads < heads,
     the inputs run on the Triton grouped schedule. ``autotune`` lets Triton kernels benchmark
-    candidate configurations; the CuTe backend has one schedule and ignores it.
+    candidate configurations; the CuTe backend has one schedule and ignores it. ``direct``
+    runs the forward operator's CUDA implementation, which checks the operands, without the
+    dispatcher: the public operation decides it once, on the caller's tensors.
     """
     batch, heads = query.shape[:2]
     grid_yz_limit = 65535
@@ -201,8 +207,11 @@ def gather_attn(
         q, sparse, local, indices, *extras = slab
         inputs = (q, sparse, local, indices, *shared, sliding_window_size, share_kv, scale)
         if needs_tape:
-            return _GatherAttnFunction.apply(*inputs, backend, bwd_recompute_p, *extras, autotune, batch_invariant)
-        output, lse, _ = _gather_attn_fwd_op(
+            return _GatherAttnFunction.apply(
+                *inputs, backend, bwd_recompute_p, *extras, autotune, batch_invariant, direct
+            )
+        forward = gather_attn_fwd_cuda if direct else _gather_attn_fwd_op
+        output, lse, _ = forward(
             *inputs,
             False,
             backend,

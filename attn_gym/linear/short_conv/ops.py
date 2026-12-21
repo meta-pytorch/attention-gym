@@ -20,7 +20,8 @@ from types import ModuleType
 import torch
 
 from attn_gym._backends.autotune import should_autotune
-from attn_gym.linear._lazy import register_lazy_cuda_impls
+from attn_gym._backends.dispatch import runs_eagerly
+from attn_gym.linear._lazy import lazy_cuda_launcher, register_lazy_cuda_impls
 from attn_gym.linear.short_conv.validation import (
     validate_cute_forward,
     validate_decode_inputs,
@@ -143,11 +144,17 @@ def _register_triton_kernels(module: str, *ops: str) -> None:
     )
 
 
-_register_triton_kernels(
-    "fused", "_triton_short_conv_fwd", "_triton_short_conv_bwd", "_triton_short_conv_bwd_with_state_grad"
+_register_triton_kernels("fused", "_triton_short_conv_bwd", "_triton_short_conv_bwd_with_state_grad")
+# Eager public calls run these registered kernels, which check their operands, without the
+# dispatcher; the pool updates then bump the pool's version themselves.
+triton_forward = lazy_cuda_launcher(functools.partial(_triton_module, "fused"), "triton_short_conv_fwd_cuda")
+triton_paged_forward = lazy_cuda_launcher(
+    functools.partial(_triton_module, "fused_paged"), "triton_short_conv_paged_fwd_cuda"
 )
-_register_triton_kernels("fused_paged", "_triton_short_conv_paged_fwd")
-_register_triton_kernels("fused_decode", "_triton_short_conv_decode")
+triton_decode = lazy_cuda_launcher(functools.partial(_triton_module, "fused_decode"), "triton_short_conv_decode_cuda")
+torch.library.impl("attn_gym::_triton_short_conv_fwd", "CUDA", triton_forward)
+torch.library.impl("attn_gym::_triton_short_conv_paged_fwd", "CUDA", triton_paged_forward)
+torch.library.impl("attn_gym::_triton_short_conv_decode", "CUDA", triton_decode)
 
 # Keeps the ADInplaceOrView registrations below alive.
 _LIBRARY = torch.library.Library("attn_gym", "FRAGMENT")
@@ -197,14 +204,15 @@ class TritonShortConv(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x, weight, cu_seqlens, initial_state, activation, autotune):
-        # The forward operator checks the tensors and the activation.
+        # The forward operator's kernel checks the tensors and the activation; plain eager calls
+        # run it without the dispatcher, unless the schema would convert or reject the activation.
         ctx.save_for_backward(x, weight, cu_seqlens, initial_state)
         ctx.activation = activation
         # Backward resolves the request again: deterministic mode may change in between.
         ctx.autotune = autotune
-        return triton_short_conv_forward_op(
-            x, weight, cu_seqlens, initial_state, should_autotune(autotune), activation=activation
-        )
+        direct = (activation is None or type(activation) is str) and runs_eagerly(x, weight, cu_seqlens, initial_state)
+        forward = triton_forward if direct else triton_short_conv_forward_op
+        return forward(x, weight, cu_seqlens, initial_state, should_autotune(autotune), activation=activation)
 
     @staticmethod
     @torch.autograd.function.once_differentiable
@@ -228,6 +236,9 @@ __all__ = [
     "short_conv_decode_op",
     "short_conv_forward_op",
     "short_conv_paged_forward_op",
+    "triton_decode",
+    "triton_forward",
+    "triton_paged_forward",
     "triton_short_conv_backward_op",
     "triton_short_conv_backward_with_state_grad_op",
     "triton_short_conv_decode_op",

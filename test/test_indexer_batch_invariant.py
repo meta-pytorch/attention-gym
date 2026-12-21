@@ -65,11 +65,11 @@ def test_indexer_invariant_auto_uses_lower_ids_on_nonzero_ties():
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float8_e4m3fn])
 def test_empty_invariant_output_checks_fused_precision(dtype):
-    from attn_gym.sparse.indexer.ops import _indexer_cuda
+    from attn_gym.sparse.indexer.ops import indexer_cuda
 
     q = torch.zeros(1, 2, 1, 16).to(dtype)
     with pytest.raises(TypeError, match="requires FP16 or BF16"):
-        _indexer_cuda(q, q[:, :, 0], q[..., 0], 0, False, 1, "triton", batch_invariant=True)
+        indexer_cuda(q, q[:, :, 0], q[..., 0], 0, False, 1, "triton", batch_invariant=True)
 
 
 def test_dense_indexer_query_offsets_cover_final_sequence():

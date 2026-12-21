@@ -7,6 +7,7 @@ import torch
 from torch import Tensor
 
 from attn_gym._backends.autotune import should_autotune
+from attn_gym._backends.dispatch import runs_eagerly
 from attn_gym.types import (
     BATCH_INVARIANT_OPTION_SPEC,
     AuxRequest,
@@ -19,7 +20,7 @@ from attn_gym.types import (
 )
 
 from .impl import reference
-from .ops import check_bound_types, check_inputs, decode_op, decode_with_lse_op
+from .ops import check_bound_types, check_inputs, decode, decode_op, decode_with_lse_op
 
 
 class PagedMLADecodeKernelOptions(TuningOptions, BatchInvariantOptions, total=False):
@@ -180,8 +181,11 @@ def paged_mla_decode(
             should_autotune(options["autotune"]),
             options["batch_invariant"],
         )
-        # The operator checks its inputs.
-        if return_lse:
+        # The operator checks its inputs. Plain eager calls skip the dispatcher, unless the schema
+        # would convert the scale.
+        if runs_eagerly(*tensors) and type(scale) is float:
+            out, lse = decode(*args, return_lse=return_lse)
+        elif return_lse:
             out, lse = decode_with_lse_op(*args)
         else:
             out, lse = decode_op(*args), None

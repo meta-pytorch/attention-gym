@@ -412,7 +412,7 @@ def gather_attn_forward(
         return output, lse, list(state) if needs_backward else []
 
 
-def _gather_attn_fwd_cuda(*args, **kwargs) -> tuple[Tensor, Tensor, list[Tensor | None]]:
+def gather_attn_fwd_cuda(*args, **kwargs) -> tuple[Tensor, Tensor, list[Tensor | None]]:
     _check_forward_operands(*args, **kwargs)
     return gather_attn_forward(*args, **kwargs)
 
@@ -549,7 +549,7 @@ def _gather_attn_bwd_cuda(
         )
 
 
-torch.library.impl("attn_gym::_gather_attn_fwd_v2", "CUDA", _gather_attn_fwd_cuda)
+torch.library.impl("attn_gym::_gather_attn_fwd_v2", "CUDA", gather_attn_fwd_cuda)
 torch.library.impl("attn_gym::_gather_attn_bwd", "CUDA", _gather_attn_bwd_cuda)
 
 

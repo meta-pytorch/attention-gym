@@ -4,9 +4,10 @@ from typing import Literal, TypedDict
 
 from torch import Tensor
 
+from attn_gym._backends.dispatch import runs_eagerly
 from attn_gym.types import Impl, KernelOptionSpec, resolve_impl, validate_kernel_options
 
-from .ops import _paged_indexer_op
+from .ops import _paged_indexer_op, paged_indexer_cuda
 from .validation import check_paged_indexer, unpack_block_scales
 
 
@@ -166,4 +167,7 @@ def paged_lightning_indexer(
         )
     if not query.is_cuda:
         raise ValueError("the fused paged_lightning_indexer requires CUDA tensors.")
+    # The operator checks its inputs; plain eager calls skip the dispatcher.
+    if runs_eagerly(query, key_cache, weights, block_table, cu_seqlens_q, seqused_k, query_positions, q_scale, k_scale):
+        return paged_indexer_cuda(*args, batch_invariant=batch_invariant)
     return _paged_indexer_op(*args, batch_invariant=batch_invariant)

@@ -3,7 +3,7 @@
 Dispatch happens on real CUDA tensors, outside Dynamo tracing. This keeps CuTeDSL
 compilation and Triton's host TMA descriptors behind one fake-tensor contract.
 Each operator's CUDA implementation is its family check followed by ``run_*``; the fake runs
-the same check.
+the same check. Public eager calls run the CUDA implementations without the dispatcher.
 """
 
 import torch
@@ -77,12 +77,12 @@ def run_indexer(
     )
 
 
-def _indexer_cuda(*args, **kwargs) -> Tensor:
+def indexer_cuda(*args, **kwargs) -> Tensor:
     check_indexer(*args, fused=True, **kwargs)
     return run_indexer(*args, **kwargs)
 
 
-torch.library.impl("attn_gym::_indexer", "CUDA", _indexer_cuda)
+torch.library.impl("attn_gym::_indexer", "CUDA", indexer_cuda)
 
 
 @torch.library.register_fake("attn_gym::_indexer")
@@ -142,12 +142,12 @@ def run_paged_indexer(
     )
 
 
-def _paged_indexer_cuda(*args, **kwargs) -> Tensor:
+def paged_indexer_cuda(*args, **kwargs) -> Tensor:
     check_paged_indexer(*args, **kwargs)
     return run_paged_indexer(*args, **kwargs)
 
 
-torch.library.impl("attn_gym::_paged_indexer", "CUDA", _paged_indexer_cuda)
+torch.library.impl("attn_gym::_paged_indexer", "CUDA", paged_indexer_cuda)
 
 
 @torch.library.register_fake("attn_gym::_paged_indexer")

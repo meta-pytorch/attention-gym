@@ -135,7 +135,7 @@ def _final_state_shape(q, value, cu_seqlens):
     return (cu_seqlens.shape[0] - 1, value.shape[2], value.shape[3], q.shape[3])
 
 
-def _packed_fwd_cuda(
+def packed_fwd_cuda(
     q,
     k,
     value,
@@ -207,7 +207,7 @@ def _packed_fwd_cuda(
 
 # The dispatcher drops trailing arguments left at their schema default, so the Python impls and
 # fakes of the ops with defaults repeat them.
-def _packed_fwd_paged_cuda(
+def packed_fwd_paged_cuda(
     q,
     k,
     value,
@@ -414,8 +414,10 @@ def _packed_bwd_with_exit_cotangent_cuda(
     )[:5]
 
 
-torch.library.impl("attn_gym::kda_chunk_warpdrive_packed_fwd", "CUDA", _packed_fwd_cuda)
-torch.library.impl("attn_gym::kda_chunk_warpdrive_packed_fwd_paged_v2", "CUDA", _packed_fwd_paged_cuda)
+# Eager public calls run the two forward implementations, which check their operands, without the
+# dispatcher (``runs_eagerly``).
+torch.library.impl("attn_gym::kda_chunk_warpdrive_packed_fwd", "CUDA", packed_fwd_cuda)
+torch.library.impl("attn_gym::kda_chunk_warpdrive_packed_fwd_paged_v2", "CUDA", packed_fwd_paged_cuda)
 torch.library.impl("attn_gym::kda_chunk_warpdrive_packed_local_bwd", "CUDA", _packed_local_bwd_cuda)
 torch.library.impl("attn_gym::kda_chunk_warpdrive_packed_bwd_with_state", "CUDA", _packed_bwd_with_state_cuda)
 torch.library.impl(
@@ -594,5 +596,7 @@ __all__ = [
     "chunk_warpdrive_packed_fwd_op",
     "chunk_warpdrive_packed_fwd_paged_op",
     "chunk_warpdrive_packed_local_bwd_op",
+    "packed_fwd_cuda",
+    "packed_fwd_paged_cuda",
     "validate_warpdrive_available",
 ]
