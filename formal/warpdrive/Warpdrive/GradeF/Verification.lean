@@ -100,7 +100,14 @@ theorem extract {events : List Located} (hd : Domain l) (hr : Reach (semantics p
   exact hn.1
 
 def exampleLaunch : Launch := ⟨3,0,0,65536,fun _ _ => 0⟩
-theorem accepted : Domain exampleLaunch := by unfold Domain; decide
+theorem accepted : Domain exampleLaunch := by simp [Domain, exampleLaunch]
+
+/-- The descriptor's signed height bound is the only restriction on trip count. -/
+theorem admits (n : Nat) (hn : 64*n < 2^31) : ∃ l, Domain l ∧ l.n = n := by
+  refine ⟨⟨n,0,4096,2^40,fun _ _ => 0⟩,?_,rfl⟩
+  unfold Domain
+  dsimp only
+  refine ⟨hn, by simp, ?_, by simp, by simp, by simp, ?_, by simp, by simp, .inl ?_⟩ <;> omega
 
 theorem located_conflict (l : Launch) (tr : Trace) (i j : Nat) :
     Conflict (S := semantics parser run) (located l tr) i j ↔

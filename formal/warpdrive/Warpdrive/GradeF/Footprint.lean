@@ -100,7 +100,7 @@ private theorem conflict {w : Bool} (hd : Domain l) (ha : Conforms l a)
     (hne : x ≠ y) (hx : Access a l.input true x c) (hy : Access a l.input w y c) :
     Exempt x y ∨ Overlap a x y ∨ Overlap a y x := by
   have disj : a.out + 4*a.n ≤ l.input ∨ l.input + 8192*a.n ≤ a.out := by
-    obtain ⟨_,_,_,_,_,_,_,disj⟩ := hd
+    obtain ⟨_,_,_,_,_,_,_,_,_,disj⟩ := hd
     obtain ⟨_,hn,_,ho,_⟩ := ha
     rwa [hn,ho] at disj
   cases hx <;> cases hy <;> simp only [span, empty, full, dest] at * <;> try omega
