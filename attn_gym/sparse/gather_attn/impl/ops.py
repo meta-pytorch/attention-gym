@@ -635,6 +635,8 @@ def _gather_attn_fwd_metadata(
                 else query.new_empty((*prefix, width // 128, heads), dtype=torch.float32),
                 None if empty_pool else residual,
                 kv_rope,
+                None if empty_pool else query.new_empty((*prefix, heads), dtype=torch.float32),
+                None if empty_pool else query.new_empty((*prefix, heads), dtype=torch.float32),
             ]
     return output, _lse_buffer(query, backend), state
 
@@ -672,11 +674,23 @@ def _gather_attn_bwd_fake(
     autotune: bool,
     batch_invariant: bool = False,
 ) -> tuple[Tensor | None, ...]:
+    empty_pool = local_kv is None and sparse_kv.shape[2] == 0
+    empty_keys = sliding_window_size == 0 and kv_indices.shape[-1] == 0
+    grad_query = query.new_empty(query.shape) if empty_pool or empty_keys else _output_buffer(query, backend)
+    grad_query_rope = (
+        None
+        if query_rope is None
+        else (
+            query_rope.new_empty(query_rope.shape)
+            if empty_pool or empty_keys or _empty_rope(query_rope)
+            else _output_buffer(query_rope, backend)
+        )
+    )
     return (
-        query.new_empty(query.shape),
+        grad_query,
         sparse_kv.new_empty(sparse_kv.shape),
         None if local_kv is None else local_kv.new_empty(local_kv.shape),
-        None if query_rope is None else query_rope.new_empty(query_rope.shape),
+        grad_query_rope,
         None if sparse_rope is None else sparse_rope.new_empty(sparse_rope.shape),
         None if local_rope is None else local_rope.new_empty(local_rope.shape),
         None if attention_sink is None else attention_sink.new_empty(attention_sink.shape),
