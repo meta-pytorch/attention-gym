@@ -17,6 +17,7 @@ from attn_gym._cu_seqlens import validate_packed_offsets
 from attn_gym.linear._delta_rule.triton.group_sum import group_sum
 from attn_gym.linear._delta_rule.triton.paged_state import gather_chain_seeds, scatter_paged_states
 from attn_gym.linear.types import StateCheckpoints
+from attn_gym.utils import cdiv
 
 from .. import gdn_bprop
 from ..bundles.gdn_chain_backward import build_chain_backward, run_chain_backward
@@ -54,7 +55,10 @@ B_T = GDN_B_T
 # 1x1024 H16 70 vs 96 us.
 CHAIN_COST_FWD = {
     64: ChainCost(piece=1.125, overhead_tokens=768),
-    128: ChainCost(piece=1.25, overhead_tokens=1664),
+    # GB300 BF16 dense graph replay, Hv32, 2026-12-18: uncut took 201 -> 736 us for
+    # 8192+0 -> 32768+0 (~46 tokens/us). At 8192+0 the forced plans tied but picking
+    # the chain cost another 20 us. Cover dispatch and model error, not just the IF node.
+    128: ChainCost(piece=1.25, overhead_tokens=1664, device_margin_chunks=cdiv(20 * 46, B_T)),
 }
 # Exact-chain backward cost. Two long pieces can win where the general D=128 backward fit always
 # predicts a loss. Fit: GB200 (152 SMs), 2026-12-13, BF16 stateless CUDA-graph train steps, 52–76

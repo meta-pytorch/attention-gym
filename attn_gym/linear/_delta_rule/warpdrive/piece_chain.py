@@ -55,6 +55,7 @@ from cuda.bindings import driver as cuda
 from cutlass import Float32, Int32, Int64, cute
 from cutlass._mlir.dialects import nvvm as mlir_nvvm
 
+from attn_gym.utils import cdiv
 from attn_gym.warpdrive import (
     Local,
     OneShot,
@@ -87,7 +88,6 @@ from .work_tables import (
     OPT_LEVEL,
     ORDER_THREADS,
     TablePrologue,
-    ceil_div,
     emit_chunk_rows,
     order_body,
 )
@@ -121,7 +121,7 @@ def choose_pieces(*, num_seqs, heads_out, num_sm, total_tokens, b_t, reverse=Fal
     span, ``ceil(total_chunks / (num_seqs * pieces))`` chunks."""
     num_seqs = max(1, int(num_seqs))
     tiles = num_seqs * max(1, int(heads_out))
-    total_chunks = ceil_div(int(total_tokens), int(b_t))
+    total_chunks = cdiv(int(total_tokens), int(b_t))
     pieces = min(
         int(num_sm) // tiles,
         CHAIN_MAX_PIECES,
@@ -155,10 +155,10 @@ def piece_table_layout(num_seqs: int, piece_slots: int, heads_out: int) -> Piece
     ``main_count`` / ``summary_count`` cell) and ``cu_pieces`` int32 ``[piece_slots + 1]``,
     each 16-byte aligned; 256-byte aligned total."""
     num_seqs = int(num_seqs)
-    rows_bytes = ceil_div(4 * (num_seqs + 1), 16) * 16
+    rows_bytes = cdiv(4 * (num_seqs + 1), 16) * 16
     cu_pieces = 2 * rows_bytes
-    cu_bytes = ceil_div(4 * (int(piece_slots) + 1), 16) * 16
-    nbytes = ceil_div(cu_pieces + cu_bytes, PIECE_TABLE_ALIGN) * PIECE_TABLE_ALIGN
+    cu_bytes = cdiv(4 * (int(piece_slots) + 1), 16) * 16
+    nbytes = cdiv(cu_pieces + cu_bytes, PIECE_TABLE_ALIGN) * PIECE_TABLE_ALIGN
     return PieceTableLayout(
         0,
         rows_bytes,

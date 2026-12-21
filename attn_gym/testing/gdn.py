@@ -141,4 +141,21 @@ def gdn_reference_vjp(
     return outputs, grads
 
 
-__all__ = ["gdn_reference_vjp", "make_gdn_test_inputs"]
+def device_plan_terms(rule, lengths: Sequence[int], heads_out: int) -> tuple[int, int, int]:
+    """``(longest, piece, filled)`` of ``PlanRule.chain_wins`` (``drivers.plan``) for a pack of
+    sequence ``lengths`` in tokens: the length-aware chain's geometry (NOTE [Length-aware pieces])
+    as the device plan's work table computes it."""
+    chunks = [math.ceil(length / rule.b_t) for length in lengths]
+    total_chunks = math.ceil(sum(lengths) / rule.b_t)
+    span = max(1, math.ceil(total_chunks / (rule.num_sm // heads_out)))
+    counts = [max(1, c // span) for c in chunks]
+    piece = max(math.ceil(c / count) for c, count in zip(chunks, counts))
+    return max(chunks), piece, sum(counts)
+
+
+def device_plan_picks_chain(rule, lengths: Sequence[int], heads_out: int) -> bool:
+    """The device plan's decision on a pack of sequence ``lengths`` in tokens, on the host."""
+    return bool(rule.chain_wins(*device_plan_terms(rule, lengths, heads_out), heads_out))
+
+
+__all__ = ["device_plan_picks_chain", "device_plan_terms", "gdn_reference_vjp", "make_gdn_test_inputs"]
