@@ -29,7 +29,7 @@ def check_forward(
     source_output, source_state = reference(torch.float32)
     high_output, high_state = reference(torch.float64)
     output, state = run_forward(
-        *inputs[:5], inputs[6], initial_state, scale=None, output_final_state=output_final_state
+        *inputs[:5], inputs[6], initial_state, scale=inputs[0].shape[-1] ** -0.5, output_final_state=output_final_state
     )
     assert_low_precision_accuracy(
         output[:, tokens],

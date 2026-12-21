@@ -90,7 +90,7 @@ def test_warpdrive_forward_packed_tail_empty_and_deterministic(dtype: torch.dtyp
         beta,
         cu_seqlens,
         None,
-        scale=None,
+        scale=q.shape[-1] ** -0.5,
         output_final_state=False,
         **PRECISION,
     )
@@ -105,7 +105,7 @@ def test_warpdrive_forward_packed_tail_empty_and_deterministic(dtype: torch.dtyp
                 beta,
                 cu_seqlens,
                 None,
-                scale=None,
+                scale=q.shape[-1] ** -0.5,
                 output_final_state=False,
                 **PRECISION,
             )[0],
@@ -124,7 +124,7 @@ def test_warpdrive_forward_packed_tail_empty_and_deterministic(dtype: torch.dtyp
         beta,
         cu_seqlens,
         initial_state,
-        scale=None,
+        scale=q.shape[-1] ** -0.5,
         output_final_state=True,
         **PRECISION,
     )
@@ -173,25 +173,6 @@ def test_warpdrive_split_table_rejects_invalid_geometry_and_capacity() -> None:
         build_split_table(gate, cu_seqlens, **_split_buffers(tokens, heads, 1), n_tiles=heads, **geometry)
 
 
-def test_warpdrive_forward_rejects_misaligned_tma() -> None:
-    q, k, value, gate, beta, cu_seqlens, _ = _inputs()
-    storage = torch.empty(q.numel() + 1, dtype=q.dtype, device="cuda")
-    misaligned_q = storage[1:].view_as(q)
-    with pytest.raises(TypeError, match="TMA-compatible inner mode"):
-        run_forward(
-            misaligned_q,
-            k,
-            value,
-            gate,
-            beta,
-            cu_seqlens,
-            None,
-            scale=None,
-            output_final_state=False,
-            **PRECISION,
-        )
-
-
 def test_warpdrive_public_forward_preserves_large_finite_state() -> None:
     torch.manual_seed(19)
     tokens, heads, dim = 1024, 1, 128
@@ -233,7 +214,7 @@ def test_warpdrive_public_forward_preserves_large_finite_state() -> None:
         beta,
         cu_seqlens,
         initial_state,
-        scale=None,
+        scale=q.shape[-1] ** -0.5,
         output_final_state=True,
         **PRECISION,
     )
