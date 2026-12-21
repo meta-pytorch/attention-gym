@@ -583,7 +583,26 @@ keeps its original order.
 
 - `impl="reference"` materializes each row's key sets on CPU or CUDA as a correctness oracle.
   It accepts head dimensions outside the fused kernel's restrictions below.
-- `impl="fused"` (default) runs a Triton producer and, when splitting, a merge kernel on CUDA.
+- `impl="fused"` (default) runs Triton, or the warpdrive (CuTe) kernel on eligible inputs
+  where Triton cannot run or warpdrive measured faster on GB300: head dimensions that are not
+  powers of two (576/512) or more than 32 query heads per KV head at `head_dim = 512`;
+  `head_dim = 512` with more than one query row, at least 64 keys per row and 8192 row-keys
+  (1.1-2.3x); and `head_dim = 128` prefill that Triton would run as query tiles over at least
+  2048 selected entries (1.5-4.7x). Triton stays faster for D128/D256 decode, single-row or
+  lightly loaded D512, and D256 prefill: the warpdrive gather issues 16-byte `cp.async`
+  copies through the LSU at about 45 GB/s per CTA. Routing reads only tensor metadata and
+  imports CuTeDSL only once it chooses warpdrive, so installs without CuTeDSL run Triton.
+  `kernel_options={"backend": "cute"}` or `{"backend": "triton"}` overrides the choice, and
+  `"cute"` raises for ineligible inputs. The warpdrive kernel
+  (`attn_gym/sparse/paged_decode/impl/warpdrive.py`) needs an SM100-family GPU, BF16, head
+  dimensions that are multiples of 64 with `head_dim <= 576` and
+  `head_dim_v <= min(head_dim, 512)` (so DeepSeek V3.2's 576/512 latent runs fused), and 16-byte
+  aligned query and cache rows; it does not support `batch_invariant`. Each CTA gathers 128
+  entries per step with `cp.async` into swizzled SMEM and runs QK and PV on `tcgen05` with the
+  query heads in the MMA's N dimension; small grids split each row's blocks and merge the FP32
+  partials in ascending split order. Batch, query length, page size, index block size and topk
+  are runtime values. It does not reuse K/V across prefill queries.
+- The Triton backend runs a producer and, when splitting, a merge kernel on CUDA.
   The producer launches over packed query rows and looks up each row’s request in
   `cu_seqlens_q` on the GPU. The same CUDA Graph can replay different mixtures of prefill and
   decode at fixed capacities without a host-side length bound.
@@ -600,7 +619,9 @@ keeps its original order.
   least 16, and at most 16K elements in `padded_group * max(head_dim, head_dim_v)` per KV head.
   Here `padded_group` is the number of query heads per KV head, rounded up to a power of two
   of at least 16 (for example 64 x 256 or 32 x 512). Quantized caches (FP8/FP4 DeepSeek
-  formats) are not supported yet; DeepSeek V3.2's 576-wide latent needs the reference path.
+  formats) are not supported yet. On SM100-family GPUs with BF16 inputs, the warpdrive backend
+  above runs some shapes outside these limits, such as DeepSeek V3.2's 576-wide latent;
+  elsewhere they need the reference path.
 
 The fused backend accepts caches with a contiguous feature dimension and arbitrary outer strides,
 including layouts whose relative offsets require int64 addressing. With other compile-time
