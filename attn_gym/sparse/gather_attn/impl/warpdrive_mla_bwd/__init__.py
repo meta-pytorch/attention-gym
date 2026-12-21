@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-import warnings
-from math import isqrt
+from math import isqrt, prod
 
 import torch
 
@@ -63,6 +62,9 @@ def _maybe_contiguous(t: torch.Tensor | None) -> torch.Tensor | None:
     return t if t.is_contiguous() else t.contiguous()
 
 
+DEFAULT_DS_BUDGET_BYTES = 4 * (1024**3)
+
+
 def _balance_det_workers(items: int, keys: int, top_k: int, cap: int, *, knee: int, ctas: int) -> int:
     """Balance parallel scatter work against clearing and reducing full key-sized slices."""
     visits = items * top_k
@@ -74,6 +76,96 @@ def _balance_det_workers(items: int, keys: int, top_k: int, cap: int, *, knee: i
     # Round to whole trips, then use the fewest workers that can finish in that many trips.
     trips = max(cdiv(items, cap), (items + target // 2) // target)
     return cdiv(items, trips)
+
+
+def _select_det_workers(
+    *,
+    num_sms: int,
+    total_cap: int,
+    batch_size: int,
+    batch_chunk: int,
+    seqlen_q: int,
+    seqlen_k: int,
+    tok_chunk: int,
+    top_k: int,
+    nheads: int,
+    varlen: bool,
+    causal: bool,
+    recompute_p: bool,
+    has_k: bool,
+    fuse_dk_rope: bool,
+    unfused_dk_active: bool,
+    chunked_tokens: bool,
+    v_numel: int,
+    k_numel: int,
+    slice_elems_dv: int,
+    slice_elems_dk: int,
+    ds_saved_bytes: int,
+) -> tuple[int, int]:
+    """Select deterministic (dV clusters, dK workers) without raising peak HBM above unchunked."""
+    sched_batches = 1 if varlen else batch_chunk
+    max_clusters = max(1, (num_sms // 2) // max(1, sched_batches))
+    max_dk_workers = max(1, num_sms // max(1, sched_batches))
+    balance_eligible = (
+        not (varlen or causal)
+        and batch_size == 1
+        and recompute_p
+        and has_k
+        and nheads in (64, 128)
+        and (not fuse_dk_rope or seqlen_q * top_k < 1024 * seqlen_k)
+    )
+
+    def _pick(
+        tokens: int, max_c: int, max_k: int, dv_el: int, dk_el: int, dv_budget: int, dk_budget: int
+    ) -> tuple[int, int]:
+        c = choose_det_num_workers(tokens, max_c, 2 * dv_el, workspace_budget_bytes=dv_budget)
+        w = choose_det_num_workers(tokens, max_k, dk_el, workspace_budget_bytes=dk_budget) if unfused_dk_active else 1
+        if balance_eligible:
+            c_cap = min(c, 75) if num_sms == 152 else c
+            c = _balance_det_workers(seqlen_q, seqlen_k, top_k, c_cap, knee=128 if fuse_dk_rope else 200, ctas=2)
+            if unfused_dk_active:
+                w = _balance_det_workers(seqlen_q, seqlen_k, top_k, w, knee=256, ctas=1)
+        return c, w
+
+    if not chunked_tokens and batch_chunk == batch_size:
+        return _pick(tok_chunk, max_clusters, max_dk_workers, slice_elems_dv, slice_elems_dk, total_cap, total_cap)
+
+    # Compute the exact unchunked gradient peak so dS_chunk + live gradient scratch never exceeds
+    # dS_unchunked + max(dV_unchunked, dK_unchunked) on any batch-chunked or token-chunked plan.
+    un_batches = 1 if varlen else batch_size
+    un_max_c = max(1, (num_sms // 2) // max(1, un_batches))
+    un_max_k = max(1, num_sms // max(1, un_batches))
+    un_dv_el = v_numel + (k_numel if fuse_dk_rope else 0)
+    un_c, un_w = _pick(seqlen_q, un_max_c, un_max_k, un_dv_el, k_numel, total_cap, total_cap)
+    un_grad_bytes = max(2 * un_c * un_dv_el * 4, (un_w * k_numel * 4) if (unfused_dk_active and un_w > 1) else 0)
+
+    if not (chunked_tokens and unfused_dk_active):
+        # Sequential scratch (batch-only shares one buffer; fused/no-RoPE has one gradient buffer).
+        seq_cap = min(total_cap, un_grad_bytes + ds_saved_bytes)
+        return _pick(tok_chunk, max_clusters, max_dk_workers, slice_elems_dv, slice_elems_dk, seq_cap, seq_cap)
+
+    # Token-chunked unfused dK keeps dV and dK partials live simultaneously across chunks,
+    # allowing dK up to total_cap // 4 from saved dS bytes so large-sequence dV keeps full SM parallelism.
+    coexist_ceiling = min(total_cap + min(total_cap // 4, ds_saved_bytes), un_grad_bytes + ds_saved_bytes)
+
+    dv_c, _ = _pick(
+        tok_chunk,
+        max_clusters,
+        max_dk_workers,
+        slice_elems_dv,
+        slice_elems_dk,
+        min(total_cap, coexist_ceiling),
+        total_cap,
+    )
+    dv_live_bytes = 2 * dv_c * slice_elems_dv * 4
+    dk_rem_bytes = max(0, coexist_ceiling - dv_live_bytes)
+    dk_budget = min(total_cap // 4, dk_rem_bytes)
+    if dk_budget < 2 * slice_elems_dk * 4:
+        # Single-worker dK writes directly into dk_sq (0 extra scratch bytes).
+        dk_w = 1
+    else:
+        _, dk_w = _pick(tok_chunk, max_clusters, max_dk_workers, slice_elems_dv, slice_elems_dk, total_cap, dk_budget)
+    return dv_c, dk_w
 
 
 def sparse_mla_bwd(
@@ -136,10 +228,15 @@ def sparse_mla_bwd(
         attention_sink: Optional per-head learnable sink ``(H,)``.
         recompute_p: Recompute ``P`` on the fly from ``S`` + ``lse`` (default ``True``).
         token_chunk: Optional query-token chunk size to bound transient ``dS`` memory.
+            ``None`` (default) automatically chunks ``dS`` to ``<= 4 GiB`` (with a one-token
+            floor, across tokens for ``B=1``/``varlen`` and across batch/tokens for ``B > 1``);
+            ``0`` disables chunking; positive integers set an explicit token chunk size.
         deterministic: Use a fixed FP32 reduction order. For sparse fixed-length inputs,
             write one partial per gather occurrence, then reduce in stable key order. Otherwise
-            reduce private ``TilePersistent("x")`` slices in worker order. Both use a gradient
-            scratch budget of ``min(16 GiB, max(1 GiB, total_mem // 8))``; the occurrence path
+            reduce private ``TilePersistent("x")`` slices in worker order. Both use a per-workspace
+            gradient scratch budget of ``min(16 GiB, max(1 GiB, total_mem // 8))`` (token-chunked
+            unfused ``dK`` may borrow up to ``total_cap // 4`` from saved ``dS`` bytes while keeping
+            total ``dS`` + gradient scratch within the unchunked peak); the occurrence path
             additionally builds an inverse index and key offsets on device.
         dq, dk, dv, dqv: Optional contiguous preallocated output buffers. ``dq``/``dqv`` are
             overwritten (``dq`` must not alias ``q`` when ``dK`` runs unfused); ``dk``/``dv``
@@ -158,6 +255,10 @@ def sparse_mla_bwd(
         raise ValueError("sparse_mla_bwd: p and row_max are required when recompute_p=False")
     if (bwd_max is None) != (bwd_inv_sum is None):
         raise ValueError("sparse_mla_bwd: bwd_max and bwd_inv_sum must both be provided or both None")
+    if token_chunk is not None and (
+        isinstance(token_chunk, bool) or not isinstance(token_chunk, int) or token_chunk < 0
+    ):
+        raise ValueError(f"sparse_mla_bwd: token_chunk must be a non-negative int or None, got {token_chunk!r}")
     has_bwd_stats = bwd_max is not None
 
     dout = _maybe_contiguous(dout)
@@ -200,6 +301,8 @@ def sparse_mla_bwd(
     head_dim_v = qv.shape[-1]
     head_dim = q.shape[-1] if q is not None else 0
     top_k = gather_kv_indices.shape[-1]
+    if nheads <= 0:
+        raise ValueError(f"sparse_mla_bwd: nheads must be positive, got {nheads}")
     if head_dim not in (0, 64):
         raise ValueError(f"sparse_mla_bwd: head_dim must be 0 or 64, got {head_dim}")
     if head_dim_v != 512:
@@ -336,18 +439,37 @@ def sparse_mla_bwd(
     if not prealloc_dqv:
         dqv = torch.empty_like(qv)
 
-    bwd_chunk = token_chunk if token_chunk is not None else 0
     n_tokens = total_q if varlen else seqlen_q
-    can_chunk = bwd_chunk > 0 and (varlen or batch_size == 1) and n_tokens > bwd_chunk
-    if bwd_chunk > 0 and not can_chunk and n_tokens > bwd_chunk:
-        warnings.warn(
-            "token_chunk requires varlen or batch_size == 1; running sparse_mla_bwd unchunked.",
-            stacklevel=2,
-        )
+    ds_bytes_per_token = nheads * top_k * 2
+    if token_chunk is None:
+        max_ds_tokens = max(1, DEFAULT_DS_BUDGET_BYTES // ds_bytes_per_token)
+        if varlen:
+            batch_chunk = 1
+            tok_chunk = min(n_tokens, max_ds_tokens)
+        elif total_q <= max_ds_tokens:
+            batch_chunk = batch_size
+            tok_chunk = seqlen_q
+        elif seqlen_q <= max_ds_tokens:
+            batch_chunk = max(1, max_ds_tokens // seqlen_q)
+            tok_chunk = seqlen_q
+        else:
+            batch_chunk = 1
+            tok_chunk = max_ds_tokens
+    elif token_chunk == 0:
+        batch_chunk = 1 if varlen else batch_size
+        tok_chunk = n_tokens
+    else:
+        tok_chunk = min(n_tokens, token_chunk)
+        batch_chunk = 1 if (varlen or tok_chunk < seqlen_q) else batch_size
+    chunked_batch = (not varlen) and batch_chunk < batch_size
+    chunked_tokens = tok_chunk < n_tokens
+    can_chunk = chunked_batch or chunked_tokens
 
     # A slot per gather avoids both key-sized clears and an underfilled static grid.
     # Keep the existing gradient scratch budget, and bound the sort and row coordinates
     # to int32. At higher density the private slices need much less memory on GB300.
+    # Note: visits * 512 * 4 <= 16 GiB implies dS <= 2 GiB < 4 GiB, so auto-chunking
+    # never disables per-occurrence mode.
     use_occurrences = False
     if deterministic:
         properties = get_device_properties(device.index)
@@ -363,65 +485,45 @@ def sparse_mla_bwd(
             and visits * head_dim_v * 4 <= total_cap
         )
 
-    # Keep just one gradient workspace live. Even at 64 heads, reduce and free dV
-    # before computing dK when using per-occurrence storage.
+    # Keep one gradient workspace live except token-chunked unfused dK (which borrows from saved dS).
+    # Even at 64 heads, reduce and free dV before computing dK when using per-occurrence storage.
     fuse_dk_rope = recompute_p and q is not None and nheads <= 64 and not use_occurrences
     unfused_dk_active = k is not None and not fuse_dk_rope
     private_slices = deterministic and not use_occurrences
     det_num_cta_slices_dv = 2
     det_num_workers_dk = 1
+    dv_chunk_shape = v.shape if varlen else (batch_chunk, *v.shape[1:])
+    dk_chunk_shape = (k.shape if varlen else (batch_chunk, *k.shape[1:])) if k is not None else None
+    slice_elems_dv = prod(dv_chunk_shape) + (prod(dk_chunk_shape) if fuse_dk_rope else 0)
+    slice_elems_dk = prod(dk_chunk_shape) if dk_chunk_shape is not None else 0
     if use_occurrences:
         inverse = invert_indices(gather_kv_indices, seqlen_k)
     elif private_slices:
-        num_sms = properties.multi_processor_count
-        tokens_per_sched_batch = min(n_tokens, bwd_chunk) if can_chunk else n_tokens
-        sched_batches = 1 if varlen else batch_size
-        slice_elems_dv = v.numel() + (k.numel() if fuse_dk_rope else 0)
-        if can_chunk and unfused_dk_active:
-            dv_share = max(1, slice_elems_dv)
-            dk_share = max(1, k.numel())
-            dv_cap = max(2 * slice_elems_dv * 4, (total_cap * dv_share) // (dv_share + dk_share))
-            dk_cap = max(k.numel() * 4, total_cap - dv_cap)
-        else:
-            dv_cap = total_cap
-            dk_cap = total_cap
-
-        # Each 2-CTA cluster owns 2 private slices (factor 2 in slice_elems); cap per batch
-        max_clusters_per_batch = max(1, (num_sms // 2) // max(1, sched_batches))
-        det_num_clusters_dv = choose_det_num_workers(
-            tokens_per_sched_batch,
-            max_clusters_per_batch,
-            2 * slice_elems_dv,
-            workspace_budget_bytes=dv_cap,
+        ds_chunk_tokens = tok_chunk if varlen else batch_chunk * tok_chunk
+        ds_saved_bytes = max(0, total_q - ds_chunk_tokens) * ds_bytes_per_token
+        det_num_clusters_dv, det_num_workers_dk = _select_det_workers(
+            num_sms=properties.multi_processor_count,
+            total_cap=total_cap,
+            batch_size=batch_size,
+            batch_chunk=batch_chunk,
+            seqlen_q=n_tokens,
+            seqlen_k=v.shape[0] if varlen else seqlen_k,
+            tok_chunk=tok_chunk,
+            top_k=top_k,
+            nheads=nheads,
+            varlen=varlen,
+            causal=causal,
+            recompute_p=recompute_p,
+            has_k=k is not None,
+            fuse_dk_rope=fuse_dk_rope,
+            unfused_dk_active=unfused_dk_active,
+            chunked_tokens=chunked_tokens,
+            v_numel=v.numel(),
+            k_numel=k.numel() if k is not None else 0,
+            slice_elems_dv=slice_elems_dv,
+            slice_elems_dk=slice_elems_dk,
+            ds_saved_bytes=ds_saved_bytes,
         )
-        if unfused_dk_active:
-            max_dk_workers = max(1, num_sms // max(1, sched_batches))
-            det_num_workers_dk = choose_det_num_workers(
-                tokens_per_sched_batch,
-                max_dk_workers,
-                k.numel(),
-                workspace_budget_bytes=dk_cap,
-            )
-
-        # Preserve the existing FP32 reduction groups outside fixed-length, recomputed MLA.
-        if (
-            not (varlen or can_chunk or causal)
-            and batch_size == 1
-            and recompute_p
-            and k is not None
-            and nheads in (64, 128)
-            # Smaller grids regressed dense fused scatter on some GB300 placements.
-            and (not fuse_dk_rope or seqlen_q * top_k < 1024 * seqlen_k)
-        ):
-            # At high density, GB300 favored one cluster short of a full 152-SM grid.
-            dv_cap_clusters = min(det_num_clusters_dv, 75) if num_sms == 152 else det_num_clusters_dv
-            det_num_clusters_dv = _balance_det_workers(
-                seqlen_q, seqlen_k, top_k, dv_cap_clusters, knee=128 if fuse_dk_rope else 200, ctas=2
-            )
-            if unfused_dk_active:
-                det_num_workers_dk = _balance_det_workers(
-                    seqlen_q, seqlen_k, top_k, det_num_workers_dk, knee=256, ctas=1
-                )
         det_num_cta_slices_dv = 2 * det_num_clusters_dv
 
     if not prealloc_dv:
@@ -450,20 +552,30 @@ def sparse_mla_bwd(
     )
 
     # 2. Allocate transient dS (sized to one chunk when chunked) and deterministic partials
-    ds_tokens = bwd_chunk if can_chunk else n_tokens
     if varlen:
-        ds = torch.empty(ds_tokens, nheads, top_k, dtype=dtype, device=device)
+        ds = torch.empty(tok_chunk, nheads, top_k, dtype=dtype, device=device)
     else:
-        ds = torch.empty(batch_size, ds_tokens, nheads, top_k, dtype=dtype, device=device)
+        ds = torch.empty(batch_chunk, tok_chunk, nheads, top_k, dtype=dtype, device=device)
 
+    share_batch_det_scratch = (
+        private_slices and chunked_batch and not chunked_tokens and unfused_dk_active and det_num_workers_dk > 1
+    )
+    det_shared_scratch = None
     if deterministic:
-        dv_accum_buf = (
-            torch.empty((1, visits, 1, head_dim_v), dtype=torch.float32, device=device)
-            if use_occurrences
-            else torch.zeros((det_num_cta_slices_dv, *dv.shape), dtype=torch.float32, device=device)
-        )
+        if share_batch_det_scratch:
+            shared_elems = max(det_num_cta_slices_dv * prod(dv_chunk_shape), det_num_workers_dk * slice_elems_dk)
+            det_shared_scratch = torch.empty(shared_elems, dtype=torch.float32, device=device)
+            dv_accum_buf = det_shared_scratch[: det_num_cta_slices_dv * prod(dv_chunk_shape)].view(
+                det_num_cta_slices_dv, *dv_chunk_shape
+            )
+        else:
+            dv_accum_buf = (
+                torch.empty((1, visits, 1, head_dim_v), dtype=torch.float32, device=device)
+                if use_occurrences
+                else torch.zeros((det_num_cta_slices_dv, *dv_chunk_shape), dtype=torch.float32, device=device)
+            )
         dk_fused_buf = (
-            torch.zeros((det_num_cta_slices_dv, *dk.shape), dtype=torch.float32, device=device)
+            torch.zeros((det_num_cta_slices_dv, *dk_chunk_shape), dtype=torch.float32, device=device)
             if fuse_dk_rope
             else None
         )
@@ -511,36 +623,100 @@ def sparse_mla_bwd(
     k_sq = k.squeeze(-2) if k is not None else None
     dk_sq = dk.squeeze(-2) if k is not None else None
     dk_unfused_part = None
-    if deterministic and can_chunk and unfused_dk_active:
-        dk_unfused_part = (
-            torch.zeros((det_num_workers_dk, *dk_sq.shape), dtype=torch.float32, device=device)
-            if det_num_workers_dk > 1
-            else dk_sq.unsqueeze(0)
-        )
+    if private_slices and chunked_tokens and unfused_dk_active and det_num_workers_dk > 1:
+        dk_sq_chunk_shape = dk_sq.shape if varlen else (batch_chunk, *dk_sq.shape[1:])
+        dk_unfused_part = torch.zeros((det_num_workers_dk, *dk_sq_chunk_shape), dtype=torch.float32, device=device)
 
+    batch_ranges = (
+        [(0, 1)] if varlen else [(b0, min(b0 + batch_chunk, batch_size)) for b0 in range(0, batch_size, batch_chunk)]
+    )
     token_ranges = (
-        [(i, min(i + bwd_chunk, n_tokens)) for i in range(0, n_tokens, bwd_chunk)] if can_chunk else [(0, n_tokens)]
+        [(i, min(i + tok_chunk, n_tokens)) for i in range(0, n_tokens, tok_chunk)]
+        if chunked_tokens
+        else [(0, n_tokens)]
     )
 
     with torch.cuda.device_of(v):
-        for tok0, tok1 in token_ranges:
-            tok_len = tok1 - tok0
-            if can_chunk:
-                if varlen:
-                    sl = (slice(tok0, tok1),)
-                    ds_c = ds[:tok_len]
-                    cu_q_c = (cu_seqlens_q - tok0).clamp_(0, tok_len)
-                    dout_c, qv_c, dpsum_c, idx_c = dout[sl], qv[sl], dpsum[sl], gather_kv_indices[sl]
-                    q_c = q[sl] if q is not None else None
-                    dq_c = dq[sl] if dq is not None else None
-                    dqv_c = dqv[sl]
-                    p_c = p[sl] if p is not None else None
-                    scale_p_c = scale_p[sl] if scale_p is not None else None
-                    lse_log2_c = lse_log2[sl] if lse_log2 is not None else None
-                    inv_sum_c = bwd_inv_sum[sl] if (recompute_p and has_bwd_stats) else None
+        for b0, b1 in batch_ranges:
+            b_len = b1 - b0
+            if varlen:
+                v_b, dv_b, k_b, dk_b = v, dv, k, dk
+                v_sq_b, k_sq_b, dk_sq_b = v_sq, k_sq, dk_sq
+                dv_acc_b = dv_accum_buf
+                dk_fused_b = dk_fused_buf
+                dk_unfused_b = (
+                    dk_unfused_part
+                    if dk_unfused_part is not None
+                    else (
+                        dk_sq.unsqueeze(0)
+                        if (private_slices and unfused_dk_active and det_num_workers_dk == 1)
+                        else None
+                    )
+                )
+            else:
+                bsl = slice(b0, b1)
+                v_b, dv_b = v[bsl], dv[bsl]
+                k_b = k[bsl] if k is not None else None
+                dk_b = dk[bsl] if dk is not None else None
+                v_sq_b = v_sq[bsl]
+                k_sq_b = k_sq[bsl] if k_sq is not None else None
+                dk_sq_b = dk_sq[bsl] if dk_sq is not None else None
+                if private_slices:
+                    # Contiguous zero-copy views so tail batch chunks (b_len < batch_chunk)
+                    # remain compact for reduce_deterministic_accum.
+                    dv_acc_b = dv_accum_buf.view(-1)[: det_num_cta_slices_dv * dv_b.numel()].view(
+                        det_num_cta_slices_dv, *dv_b.shape
+                    )
+                    if share_batch_det_scratch or b0 > 0:
+                        dv_acc_b.zero_()
+                    dk_fused_b = (
+                        dk_fused_buf.view(-1)[: det_num_cta_slices_dv * dk_b.numel()].view(
+                            det_num_cta_slices_dv, *dk_b.shape
+                        )
+                        if fuse_dk_rope
+                        else None
+                    )
+                    if dk_fused_b is not None and b0 > 0:
+                        dk_fused_b.zero_()
+                    if dk_unfused_part is not None:
+                        dk_unfused_b = dk_unfused_part.view(-1)[: det_num_workers_dk * dk_sq_b.numel()].view(
+                            det_num_workers_dk, *dk_sq_b.shape
+                        )
+                        if b0 > 0:
+                            dk_unfused_b.zero_()
+                    elif unfused_dk_active and det_num_workers_dk == 1:
+                        dk_unfused_b = dk_sq_b.unsqueeze(0)
+                    else:
+                        dk_unfused_b = None
                 else:
-                    # batch_size == 1: .view(1, tok_len, ...) is zero-copy and normalizes stride[0]
-                    sl = (slice(None), slice(tok0, tok1))
+                    dv_acc_b = dv_accum_buf if use_occurrences else dv_b
+                    dk_fused_b = dk_b if fuse_dk_rope else None
+                    dk_unfused_b = None
+
+            for tok0, tok1 in token_ranges:
+                tok_len = tok1 - tok0
+                if varlen:
+                    if chunked_tokens:
+                        sl = (slice(tok0, tok1),)
+                        ds_c = ds[:tok_len]
+                        cu_q_c = (cu_seqlens_q - tok0).clamp_(0, tok_len)
+                        dout_c, qv_c, dpsum_c, idx_c = dout[sl], qv[sl], dpsum[sl], gather_kv_indices[sl]
+                        q_c = q[sl] if q is not None else None
+                        dq_c = dq[sl] if dq is not None else None
+                        dqv_c = dqv[sl]
+                        p_c = p[sl] if p is not None else None
+                        scale_p_c = scale_p[sl] if scale_p is not None else None
+                        lse_log2_c = lse_log2[sl] if lse_log2 is not None else None
+                        inv_sum_c = bwd_inv_sum[sl] if (recompute_p and has_bwd_stats) else None
+                    else:
+                        dout_c, qv_c, dpsum_c, idx_c = dout, qv, dpsum, gather_kv_indices
+                        q_c, dq_c, dqv_c, ds_c = q, dq, dqv, ds
+                        p_c, scale_p_c, lse_log2_c = p, scale_p, lse_log2
+                        inv_sum_c = bwd_inv_sum if (recompute_p and has_bwd_stats) else None
+                        cu_q_c = cu_seqlens_q
+                elif chunked_tokens:
+                    # b_len == 1: .view(1, tok_len, ...) is zero-copy and normalizes stride[0]
+                    sl = (slice(b0, b1), slice(tok0, tok1))
                     ds_c = ds.view(-1)[: tok_len * nheads * top_k].view(1, tok_len, nheads, top_k)
                     cu_q_c = None
                     dout_c = dout[sl].view(1, tok_len, nheads, head_dim_v)
@@ -554,123 +730,148 @@ def sparse_mla_bwd(
                     scale_p_c = scale_p[sl].view(1, tok_len, *scale_p.shape[2:]) if scale_p is not None else None
                     lse_log2_c = lse_log2[sl].view(1, tok_len, lse_log2.shape[-1]) if lse_log2 is not None else None
                     inv_sum_c = bwd_inv_sum[sl].view(1, tok_len, nheads) if (recompute_p and has_bwd_stats) else None
-            else:
-                dout_c, qv_c, dpsum_c, idx_c = dout, qv, dpsum, gather_kv_indices
-                q_c, dq_c, dqv_c, ds_c = q, dq, dqv, ds
-                p_c, scale_p_c, lse_log2_c = p, scale_p, lse_log2
-                inv_sum_c = bwd_inv_sum if (recompute_p and has_bwd_stats) else None
-                cu_q_c = cu_seqlens_q
+                elif chunked_batch:
+                    bsl = slice(b0, b1)
+                    ds_c = ds[:b_len]
+                    cu_q_c = None
+                    dout_c, qv_c, dpsum_c, idx_c = dout[bsl], qv[bsl], dpsum[bsl], gather_kv_indices[bsl]
+                    q_c = q[bsl] if q is not None else None
+                    dq_c = dq[bsl] if dq is not None else None
+                    dqv_c = dqv[bsl]
+                    p_c = p[bsl] if p is not None else None
+                    scale_p_c = scale_p[bsl] if scale_p is not None else None
+                    lse_log2_c = lse_log2[bsl] if lse_log2 is not None else None
+                    inv_sum_c = bwd_inv_sum[bsl] if (recompute_p and has_bwd_stats) else None
+                else:
+                    dout_c, qv_c, dpsum_c, idx_c = dout, qv, dpsum, gather_kv_indices
+                    q_c, dq_c, dqv_c, ds_c = q, dq, dqv, ds
+                    p_c, scale_p_c, lse_log2_c = p, scale_p, lse_log2
+                    inv_sum_c = bwd_inv_sum if (recompute_p and has_bwd_stats) else None
+                    cu_q_c = cu_seqlens_q
 
-            # Causal K-clamping shared across main, dQ/dQv, and unfused dK kernels
-            v_mk, dv_mk = v, dv_accum_buf
-            k_mk = k if recompute_p else None
-            dk_mk = dk_fused_buf
-            k_sq_mk, v_sq_mk, dk_sq_mk = k_sq, v_sq, dk_sq
-            dk_unfused_mk = dk_unfused_part
-            cu_k_mk = cu_seqlens_k
-            skip_main = False
-            if can_chunk and causal:
-                if not varlen:
-                    k_end = min(seqlen_k, seqlen_k - seqlen_q + tok1)
-                    if k_end <= 0:
-                        skip_main = True
+                # Causal K-clamping shared across main, dQ/dQv, and unfused dK kernels
+                v_mk, dv_mk = v_b, dv_acc_b
+                k_mk = k_b if recompute_p else None
+                dk_mk = dk_fused_b
+                k_sq_mk, v_sq_mk, dk_sq_mk = k_sq_b, v_sq_b, dk_sq_b
+                dk_unfused_mk = dk_unfused_b
+                cu_k_mk = cu_seqlens_k
+                skip_main = False
+                if chunked_tokens and causal:
+                    if not varlen:
+                        k_end = min(seqlen_k, seqlen_k - seqlen_q + tok1)
+                        if k_end <= 0:
+                            skip_main = True
+                        else:
+                            v_mk = v_b[:, :k_end]
+                            dv_mk = dv_acc_b[:, :, :k_end] if deterministic else dv_b[:, :k_end]
+                            k_mk = k_b[:, :k_end] if (recompute_p and k_b is not None) else None
+                            dk_mk = (
+                                (dk_fused_b[:, :, :k_end] if deterministic else dk_b[:, :k_end])
+                                if fuse_dk_rope
+                                else None
+                            )
+                            v_sq_mk = v_sq_b[:, :k_end]
+                            k_sq_mk = k_sq_b[:, :k_end] if k_sq_b is not None else None
+                            dk_sq_mk = dk_sq_b[:, :k_end] if dk_sq_b is not None else None
+                            if dk_unfused_b is not None:
+                                dk_unfused_mk = dk_unfused_b[:, :, :k_end]
                     else:
-                        v_mk = v[:, :k_end]
-                        dv_mk = dv_accum_buf[:, :, :k_end] if deterministic else dv[:, :k_end]
-                        k_mk = k[:, :k_end] if (recompute_p and k is not None) else None
-                        dk_mk = (
-                            (dk_fused_buf[:, :, :k_end] if deterministic else dk[:, :k_end]) if fuse_dk_rope else None
-                        )
-                        v_sq_mk = v_sq[:, :k_end]
-                        k_sq_mk = k_sq[:, :k_end] if k_sq is not None else None
-                        dk_sq_mk = dk_sq[:, :k_end] if dk_sq is not None else None
-                        if dk_unfused_part is not None:
-                            dk_unfused_mk = dk_unfused_part[:, :, :k_end]
-                else:
-                    len_q_doc = cu_seqlens_q[1:] - cu_seqlens_q[:-1]
-                    len_k_doc = cu_seqlens_k[1:] - cu_seqlens_k[:-1]
-                    q1_doc = torch.minimum((tok1 - cu_seqlens_q[:-1]).clamp_(min=0), len_q_doc)
-                    len_k_eff = (len_k_doc - len_q_doc + q1_doc).clamp_(min=0)
-                    cu_k_mk = torch.cat([cu_seqlens_k[:1], cu_seqlens_k[:-1] + len_k_eff])
+                        len_q_doc = cu_seqlens_q[1:] - cu_seqlens_q[:-1]
+                        len_k_doc = cu_seqlens_k[1:] - cu_seqlens_k[:-1]
+                        q1_doc = torch.minimum((tok1 - cu_seqlens_q[:-1]).clamp_(min=0), len_q_doc)
+                        len_k_eff = (len_k_doc - len_q_doc + q1_doc).clamp_(min=0)
+                        cu_k_mk = torch.cat([cu_seqlens_k[:1], cu_seqlens_k[:-1] + len_k_eff])
 
-            if skip_main:
-                if dq_c is not None:
-                    dq_c.zero_()
-                dqv_c.zero_()
-                continue
+                if skip_main:
+                    if dq_c is not None:
+                        dq_c.zero_()
+                    dqv_c.zero_()
+                    continue
 
-            # Kernel 1: Main 2-CTA backward (dP, S recompute, dS, dV, optional fused dK_rope)
-            main_fn(
-                dout_c,
-                v_mk,
-                qv_c,
-                p_c if not recompute_p else None,
-                dv_mk,
-                ds_c,
-                idx_c,
-                float(softmax_scale),
-                scale_p_c if not recompute_p else None,
-                dpsum_c,
-                q_c if recompute_p else None,
-                k_mk if recompute_p else None,
-                lse_log2_c if recompute_p else None,
-                inv_sum_c if (recompute_p and has_bwd_stats) else None,
-                dk_mk if fuse_dk_rope else None,
-                cu_q_c,
-                cu_k_mk,
-            )
+                # Kernel 1: Main 2-CTA backward (dP, S recompute, dS, dV, optional fused dK_rope)
+                main_fn(
+                    dout_c,
+                    v_mk,
+                    qv_c,
+                    p_c if not recompute_p else None,
+                    dv_mk,
+                    ds_c,
+                    idx_c,
+                    float(softmax_scale),
+                    scale_p_c if not recompute_p else None,
+                    dpsum_c,
+                    q_c if recompute_p else None,
+                    k_mk if recompute_p else None,
+                    lse_log2_c if recompute_p else None,
+                    inv_sum_c if (recompute_p and has_bwd_stats) else None,
+                    dk_mk if fuse_dk_rope else None,
+                    cu_q_c,
+                    cu_k_mk,
+                )
 
-            # Reduce & free main deterministic partials before allocating unfused dK workspace
-            if use_occurrences:
-                reduce_occurrences(dv_accum_buf, inverse, dv, accumulate=prealloc_dv, checked=checked)
-                dv_accum_buf = dv_mk = None
-            elif deterministic and not can_chunk:
-                reduce_deterministic_accum(dv_accum_buf, dv, accumulate=prealloc_dv, checked=checked)
-                if fuse_dk_rope:
-                    reduce_deterministic_accum(dk_fused_buf, dk, accumulate=prealloc_dk, checked=checked)
-                dv_accum_buf = dv_mk = None
-                dk_fused_buf = dk_mk = None
-
-            # Kernel 2: Unified dQ / dQv gather-GEMM
-            dq_dqv_fn(
-                ds_c,
-                k_sq_mk,
-                v_sq_mk,
-                dq_c,
-                dqv_c,
-                idx_c,
-                cu_q_c,
-                cu_k_mk,
-            )
-
-            # Kernel 3: Unfused dK_rope scatter-GEMM
-            if unfused_dk_active:
+                # Reduce & free main deterministic partials before allocating unfused dK workspace
                 if use_occurrences:
-                    dk_part = torch.empty((1, visits, head_dim), dtype=torch.float32, device=device)
-                    dk_fn(ds_c, idx_c, q_c, dk_part, cu_q_c, cu_k_mk)
-                    reduce_occurrences(dk_part, inverse, dk, accumulate=prealloc_dk, checked=checked)
-                elif deterministic:
-                    if not can_chunk:
-                        dk_unfused_part = (
-                            torch.zeros((det_num_workers_dk, *dk_sq.shape), dtype=torch.float32, device=device)
-                            if det_num_workers_dk > 1
-                            else dk_sq.unsqueeze(0)
-                        )
-                        dk_unfused_mk = dk_unfused_part
-                    dk_fn(ds_c, idx_c, q_c, dk_unfused_mk, cu_q_c, cu_k_mk)
-                    if not can_chunk:
-                        if det_num_workers_dk > 1:
-                            reduce_deterministic_accum(dk_unfused_part, dk_sq, accumulate=prealloc_dk, checked=checked)
-                        dk_unfused_part = None
-                else:
-                    dk_fn(ds_c, idx_c, q_c, dk_sq_mk, cu_q_c, cu_k_mk)
+                    reduce_occurrences(dv_accum_buf, inverse, dv, accumulate=prealloc_dv, checked=checked)
+                    dv_accum_buf = dv_acc_b = dv_mk = None
+                elif private_slices and not chunked_tokens:
+                    reduce_deterministic_accum(dv_acc_b, dv_b, accumulate=prealloc_dv, checked=checked)
+                    if fuse_dk_rope:
+                        reduce_deterministic_accum(dk_fused_b, dk_b, accumulate=prealloc_dk, checked=checked)
+                    if not chunked_batch:
+                        dv_accum_buf = dv_acc_b = dv_mk = None
+                        dk_fused_buf = dk_fused_b = dk_mk = None
 
-        if deterministic and can_chunk:
-            reduce_deterministic_accum(dv_accum_buf, dv, accumulate=prealloc_dv, checked=checked)
-            if fuse_dk_rope:
-                reduce_deterministic_accum(dk_fused_buf, dk, accumulate=prealloc_dk, checked=checked)
-            if dk_unfused_part is not None and det_num_workers_dk > 1:
-                reduce_deterministic_accum(dk_unfused_part, dk_sq, accumulate=prealloc_dk, checked=checked)
+                # Kernel 2: Unified dQ / dQv gather-GEMM
+                dq_dqv_fn(
+                    ds_c,
+                    k_sq_mk,
+                    v_sq_mk,
+                    dq_c,
+                    dqv_c,
+                    idx_c,
+                    cu_q_c,
+                    cu_k_mk,
+                )
+
+                # Kernel 3: Unfused dK_rope scatter-GEMM
+                if unfused_dk_active:
+                    if use_occurrences:
+                        dk_part = torch.empty((1, visits, head_dim), dtype=torch.float32, device=device)
+                        dk_fn(ds_c, idx_c, q_c, dk_part, cu_q_c, cu_k_mk)
+                        reduce_occurrences(dk_part, inverse, dk, accumulate=prealloc_dk, checked=checked)
+                    elif private_slices:
+                        if not chunked_tokens:
+                            if share_batch_det_scratch:
+                                dk_unfused_b = det_shared_scratch[: det_num_workers_dk * dk_sq_b.numel()].view(
+                                    det_num_workers_dk, *dk_sq_b.shape
+                                )
+                                dk_unfused_b.zero_()
+                            else:
+                                dk_unfused_b = (
+                                    torch.zeros(
+                                        (det_num_workers_dk, *dk_sq_b.shape), dtype=torch.float32, device=device
+                                    )
+                                    if det_num_workers_dk > 1
+                                    else dk_sq_b.unsqueeze(0)
+                                )
+                            dk_unfused_mk = dk_unfused_b
+                        dk_fn(ds_c, idx_c, q_c, dk_unfused_mk, cu_q_c, cu_k_mk)
+                        if not chunked_tokens:
+                            if det_num_workers_dk > 1:
+                                reduce_deterministic_accum(
+                                    dk_unfused_b, dk_sq_b, accumulate=prealloc_dk, checked=checked
+                                )
+                            dk_unfused_b = None
+                    else:
+                        dk_fn(ds_c, idx_c, q_c, dk_sq_mk, cu_q_c, cu_k_mk)
+
+            if private_slices and chunked_tokens:
+                reduce_deterministic_accum(dv_acc_b, dv_b, accumulate=prealloc_dv, checked=checked)
+                if fuse_dk_rope:
+                    reduce_deterministic_accum(dk_fused_b, dk_b, accumulate=prealloc_dk, checked=checked)
+                if dk_unfused_b is not None and det_num_workers_dk > 1:
+                    reduce_deterministic_accum(dk_unfused_b, dk_sq_b, accumulate=prealloc_dk, checked=checked)
 
     dsink = (
         run_bwd_dsink_reduce(

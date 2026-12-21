@@ -515,7 +515,10 @@ CuTe sparse MLA backward uses a bitwise-deterministic reduction in fixed FP32 or
 stable per-occurrence reduction (building an on-device inverse index and collapsing aligned
 1024-occurrence runs of the same key before final summation) for eligible fixed-length sparse
 inputs within the 16 GiB gradient-scratch cap, and per-worker private-slice reduction
-otherwise — while Triton switches to pinned configurations and output-owned sparse reduction.
+otherwise — and automatically chunks the transient BF16 `dS` workspace to `<= 4 GiB` (with a
+one-token floor) across query tokens and batches on long sequences (leaving occurrence-eligible
+inputs single-chunk, and capping coexisting token-chunked `dV`+`dK` deterministic partials so
+peak `dS`+gradient scratch never exceeds the unchunked path), while Triton switches to pinned configurations and output-owned sparse reduction.
 The Triton kernels autotune by default, and their candidates differ in floating-point order,
 so the winner picked by timing decides the output bits. Deterministic algorithms, or
 `kernel_options={"autotune": False}`, launch each Triton kernel's pinned configuration

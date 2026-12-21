@@ -2031,3 +2031,524 @@ def test_bwd_ptx_sync_bulk_and_zero_spills(tmp_path, arch):
         assert "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads" in res.stderr, (
             f"{name} {arch}: {res.stderr}"
         )
+
+
+def _assert_rel_rms(actual: torch.Tensor, expected: torch.Tensor, *, tol: float = 5e-3) -> None:
+    diff = actual.float() - expected.float()
+    rms_err = diff.pow(2).mean().sqrt().item()
+    rms_ref = expected.float().pow(2).mean().sqrt().item()
+    assert rms_err <= tol * max(rms_ref, 1e-6), f"rel RMS {rms_err / max(rms_ref, 1e-6):.4e} > {tol}"
+
+
+def test_auto_ds_chunking_worker_peak_hbm_invariant_cpu():
+    """CPU invariant: auto 4 GiB chunking never raises peak (dS + det gradient scratch) above unchunked."""
+    import importlib
+
+    bwd_mod = importlib.import_module("attn_gym.sparse.gather_attn.impl.warpdrive_mla_bwd")
+    gb = 1024**3
+    cases = [
+        (1, 8193, 8193, 128, 2048, True, False),
+        (1, 12288, 53248, 128, 2048, True, False),
+        (1, 65536, 65536, 128, 2048, True, False),
+        (1, 131072, 131072, 128, 2048, True, False),
+        (1, 262144, 262144, 128, 2048, True, False),
+        (2, 4097, 131072, 128, 2048, True, False),
+        (16, 544, 32768, 128, 2048, True, False),
+        (16, 1088, 32768, 64, 2048, True, True),
+        (16, 544, 32768, 128, 2048, False, False),
+    ]
+    for B, Sq, Sk, H, K, has_k, fuse_dk in cases:
+        unfused_dk = has_k and not fuse_dk
+        total_q = B * Sq
+        ds_bpt = H * K * 2
+        max_tok = max(1, bwd_mod.DEFAULT_DS_BUDGET_BYTES // ds_bpt)
+        if total_q <= max_tok:
+            bc, tc = B, Sq
+        elif Sq <= max_tok:
+            bc, tc = max(1, max_tok // Sq), Sq
+        else:
+            bc, tc = 1, max_tok
+        chunked_tok = tc < Sq
+        v_n = B * Sk * 512
+        k_n = (B * Sk * 64) if has_k else 0
+        un_dv_el = v_n + (k_n if fuse_dk else 0)
+        dv_el = bc * Sk * 512 + ((bc * Sk * 64) if fuse_dk else 0)
+        dk_el = (bc * Sk * 64) if has_k else 0
+        un_c, un_w = bwd_mod._select_det_workers(
+            num_sms=152,
+            total_cap=16 * gb,
+            batch_size=B,
+            batch_chunk=B,
+            seqlen_q=Sq,
+            seqlen_k=Sk,
+            tok_chunk=Sq,
+            top_k=K,
+            nheads=H,
+            varlen=False,
+            causal=False,
+            recompute_p=True,
+            has_k=has_k,
+            fuse_dk_rope=fuse_dk,
+            unfused_dk_active=unfused_dk,
+            chunked_tokens=False,
+            v_numel=v_n,
+            k_numel=k_n,
+            slice_elems_dv=un_dv_el,
+            slice_elems_dk=k_n,
+            ds_saved_bytes=0,
+        )
+        ds_un = total_q * ds_bpt
+        peak_un = ds_un + max(2 * un_c * un_dv_el * 4, (un_w * k_n * 4) if (unfused_dk and un_w > 1) else 0)
+        ds_ch = bc * tc * ds_bpt
+        ch_c, ch_w = bwd_mod._select_det_workers(
+            num_sms=152,
+            total_cap=16 * gb,
+            batch_size=B,
+            batch_chunk=bc,
+            seqlen_q=Sq,
+            seqlen_k=Sk,
+            tok_chunk=tc,
+            top_k=K,
+            nheads=H,
+            varlen=False,
+            causal=False,
+            recompute_p=True,
+            has_k=has_k,
+            fuse_dk_rope=fuse_dk,
+            unfused_dk_active=unfused_dk,
+            chunked_tokens=chunked_tok,
+            v_numel=v_n,
+            k_numel=k_n,
+            slice_elems_dv=dv_el,
+            slice_elems_dk=dk_el,
+            ds_saved_bytes=ds_un - ds_ch,
+        )
+        dv_ch = 2 * ch_c * dv_el * 4
+        dk_ch = (ch_w * dk_el * 4) if (unfused_dk and ch_w > 1) else 0
+        peak_ch = ds_ch + (dv_ch + dk_ch if (chunked_tok and unfused_dk) else max(dv_ch, dk_ch))
+        assert peak_ch <= peak_un, f"Peak regression on {(B, Sq, Sk, H, has_k, fuse_dk)}: {peak_ch} > {peak_un}"
+
+
+@requires_blackwell
+@pytest.mark.parametrize("recompute_p", [True, False], ids=["recompute", "saved_p"])
+@pytest.mark.parametrize("causal", [False, True], ids=["noncausal", "causal"])
+@pytest.mark.parametrize("det", [False, True], ids=["nondet", "det"])
+def test_auto_ds_chunking_b1(monkeypatch, recompute_p, causal, det):
+    """Auto 4 GiB dS chunking on B=1 actually splits launches, matches unchunked, and stays deterministic."""
+    import importlib
+
+    bwd_mod = importlib.import_module("attn_gym.sparse.gather_attn.impl.warpdrive_mla_bwd")
+
+    torch.manual_seed(42)
+    B, Sq, Sk, H, K, D = 1, 48, 64, 64, 128, 64
+    scale = (D + DV) ** -0.5
+    qv = torch.randn(B, Sq, H, DV, device="cuda", dtype=BF16) * 0.25
+    v = torch.randn(B, Sk, 1, DV, device="cuda", dtype=BF16) * 0.25
+    q = torch.randn(B, Sq, H, D, device="cuda", dtype=BF16) * 0.25
+    k = torch.randn(B, Sk, 1, D, device="cuda", dtype=BF16) * 0.25
+    dout = torch.randn(B, Sq, H, DV, device="cuda", dtype=BF16) * 0.25
+    idx = torch.randint(0, Sk, (B, Sq, K), device="cuda", dtype=torch.int32)
+    sink = torch.randn(H, device="cuda", dtype=torch.float32) * 0.25
+
+    bwd_max = torch.empty((B, Sq, H), device="cuda", dtype=torch.float32)
+    bwd_inv_sum = torch.empty_like(bwd_max)
+    out, lse, p_buf, rm, o_lo = sparse_mla_fwd(
+        qv,
+        v,
+        idx,
+        q_rope=q,
+        k_rope=k,
+        softmax_scale=scale,
+        causal=causal,
+        attention_sink=sink,
+        bwd_recompute_p=recompute_p,
+        save_o_lo=True,
+        bwd_max=bwd_max,
+        bwd_inv_sum=bwd_inv_sum,
+    )
+    kw = {
+        "q": q,
+        "k": k,
+        "p": None if recompute_p else p_buf,
+        "row_max": None if recompute_p else rm,
+        "o_lo": o_lo,
+        "bwd_max": bwd_max if recompute_p else None,
+        "bwd_inv_sum": bwd_inv_sum if recompute_p else None,
+        "attention_sink": sink,
+        "softmax_scale": scale,
+        "causal": causal,
+        "recompute_p": recompute_p,
+        "deterministic": det,
+    }
+    orig_compile_main = bwd_mod.compile_main_bwd
+    seen_ds_shapes: list[tuple[int, ...]] = []
+
+    def _spy_compile_main(op):
+        fn = orig_compile_main(op)
+
+        def _wrapped(*args, **kwargs):
+            seen_ds_shapes.append(tuple(args[5].shape))
+            return fn(*args, **kwargs)
+
+        return _wrapped
+
+    monkeypatch.setattr(bwd_mod, "compile_main_bwd", _spy_compile_main)
+
+    # Exact-boundary budget (== full dS) stays single-launch; token_chunk=0 stays single-launch.
+    monkeypatch.setattr(bwd_mod, "DEFAULT_DS_BUDGET_BYTES", Sq * H * K * 2)
+    seen_ds_shapes.clear()
+    g_un = sparse_mla_bwd(dout, out, qv, v, lse, idx, token_chunk=None, **kw)
+    assert seen_ds_shapes == [(1, Sq, H, K)]
+
+    # Budget 1 token below Sq splits into 2 chunks; 16 tokens splits into 3 chunks of 16.
+    monkeypatch.setattr(bwd_mod, "DEFAULT_DS_BUDGET_BYTES", 16 * H * K * 2)
+    seen_ds_shapes.clear()
+    g_auto = sparse_mla_bwd(dout, out, qv, v, lse, idx, token_chunk=None, **kw)
+    assert seen_ds_shapes == [(1, 16, H, K)] * 3
+
+    # token_chunk=0 overrides auto budget and stays single-launch.
+    seen_ds_shapes.clear()
+    g_zero = sparse_mla_bwd(dout, out, qv, v, lse, idx, token_chunk=0, **kw)
+    assert seen_ds_shapes == [(1, Sq, H, K)]
+
+    # dQ / dQv are per-token (no cross-chunk reduction order change); dK / dV / dsink match closely.
+    for a, b in zip(g_auto[:5], g_zero[:5], strict=True):
+        _assert_rel_rms(a, b, tol=2e-3)
+        torch.testing.assert_close(a.float(), b.float(), atol=5e-3, rtol=5e-3)
+    for a, b in zip(g_un[:5], g_zero[:5], strict=True):
+        torch.testing.assert_close(a.float(), b.float(), atol=5e-3, rtol=5e-3)
+    if det:
+        g_auto2 = sparse_mla_bwd(dout, out, qv, v, lse, idx, token_chunk=None, **kw)
+        for a, b in zip(g_auto[:5], g_auto2[:5], strict=True):
+            assert torch.equal(a, b)
+
+
+@requires_blackwell
+@pytest.mark.parametrize("mode", ["batch_tail", "batch_and_tokens", "token_chunk_1"])
+@pytest.mark.parametrize("causal", [False, True], ids=["noncausal", "causal"])
+@pytest.mark.parametrize("det", [False, True], ids=["nondet", "det"])
+def test_auto_ds_chunking_batched(monkeypatch, mode, causal, det):
+    """B > 1 auto-chunking handles tail batch chunks, token chunking, token_chunk=1 det single-worker dK, and prealloc."""
+    import importlib
+    import warnings
+
+    bwd_mod = importlib.import_module("attn_gym.sparse.gather_attn.impl.warpdrive_mla_bwd")
+
+    torch.manual_seed(77)
+    D = 64
+    if mode == "batch_tail":
+        B, Sq, Sk, H, K = 5, 16, 32, 128, 128
+    elif mode == "batch_and_tokens":
+        B, Sq, Sk, H, K = 3, 40, 48, 128, 128
+    else:
+        B, Sq, Sk, H, K = 2, 4, 32, 128, 128
+    scale = (D + DV) ** -0.5
+    qv = torch.randn(B, Sq, H, DV, device="cuda", dtype=BF16) * 0.25
+    v = torch.randn(B, Sk, 1, DV, device="cuda", dtype=BF16) * 0.25
+    q = torch.randn(B, Sq, H, D, device="cuda", dtype=BF16) * 0.25
+    k = torch.randn(B, Sk, 1, D, device="cuda", dtype=BF16) * 0.25
+    dout = torch.randn(B, Sq, H, DV, device="cuda", dtype=BF16) * 0.25
+    idx = torch.randint(0, Sk, (B, Sq, K), device="cuda", dtype=torch.int32)
+    sink = torch.randn(H, device="cuda", dtype=torch.float32) * 0.2
+
+    bwd_max = torch.empty((B, Sq, H), device="cuda", dtype=torch.float32)
+    bwd_inv_sum = torch.empty_like(bwd_max)
+    out, lse, _, _, o_lo = sparse_mla_fwd(
+        qv,
+        v,
+        idx,
+        q_rope=q,
+        k_rope=k,
+        softmax_scale=scale,
+        causal=causal,
+        attention_sink=sink,
+        bwd_recompute_p=True,
+        save_o_lo=True,
+        bwd_max=bwd_max,
+        bwd_inv_sum=bwd_inv_sum,
+    )
+    kw = {
+        "q": q,
+        "k": k,
+        "o_lo": o_lo,
+        "bwd_max": bwd_max,
+        "bwd_inv_sum": bwd_inv_sum,
+        "attention_sink": sink,
+        "softmax_scale": scale,
+        "causal": causal,
+        "recompute_p": True,
+        "deterministic": det,
+    }
+    g_un = sparse_mla_bwd(dout, out, qv, v, lse, idx, token_chunk=0, **kw)
+
+    orig_compile_main = bwd_mod.compile_main_bwd
+    orig_compile_dk = bwd_mod.compile_dk_bwd
+    seen_ds_shapes: list[tuple[int, ...]] = []
+    seen_dv_ptrs: list[int] = []
+    seen_dk_ptrs: list[int] = []
+
+    def _spy_compile_main(op):
+        fn = orig_compile_main(op)
+
+        def _wrapped(*args, **kwargs):
+            seen_dv_ptrs.append(args[4].data_ptr())
+            seen_ds_shapes.append(tuple(args[5].shape))
+            return fn(*args, **kwargs)
+
+        return _wrapped
+
+    def _spy_compile_dk(op):
+        fn = orig_compile_dk(op)
+
+        def _wrapped(*args, **kwargs):
+            seen_dk_ptrs.append(args[3].data_ptr())
+            return fn(*args, **kwargs)
+
+        return _wrapped
+
+    monkeypatch.setattr(bwd_mod, "compile_main_bwd", _spy_compile_main)
+    monkeypatch.setattr(bwd_mod, "compile_dk_bwd", _spy_compile_dk)
+
+    # batch_tail: budget=2*Sq -> batch_chunk=2 over B=5 (chunks 2, 2, 1 tail)
+    # batch_and_tokens: budget=16 (< Sq=40) -> batch_chunk=1, tok_chunk=16 (16, 16, 8 per batch)
+    # token_chunk_1: explicit token_chunk=1 exercises single-worker dK (det_num_workers_dk == 1)
+    budget_tokens = 2 * Sq if mode == "batch_tail" else 16
+    monkeypatch.setattr(bwd_mod, "DEFAULT_DS_BUDGET_BYTES", budget_tokens * H * K * 2)
+    tc_arg = 1 if mode == "token_chunk_1" else None
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        g_auto = sparse_mla_bwd(dout, out, qv, v, lse, idx, token_chunk=tc_arg, **kw)
+    assert not caught, f"unexpected warnings: {[str(w.message) for w in caught]}"
+    if mode == "batch_tail":
+        assert seen_ds_shapes == [(2, Sq, H, K), (2, Sq, H, K), (1, Sq, H, K)]
+        if det:
+            # Batch-only deterministic path reuses one flat FP32 scratch buffer across dV and dK.
+            assert len(set(seen_dv_ptrs)) == 1 and seen_dk_ptrs == seen_dv_ptrs
+    elif mode == "batch_and_tokens":
+        assert seen_ds_shapes == [(1, 16, H, K), (1, 16, H, K), (1, 8, H, K)] * B
+    else:
+        assert seen_ds_shapes == [(1, 1, H, K)] * (B * Sq)
+
+    for a, b in zip(g_auto[:5], g_un[:5], strict=True):
+        _assert_rel_rms(a, b, tol=2e-3)
+        torch.testing.assert_close(a.float(), b.float(), atol=5e-3, rtol=5e-3)
+
+    # Verify preallocated accumulation + explicit positive token_chunk on B > 1 (no warning)
+    dv_init = torch.randn_like(v, dtype=torch.float32) * 0.1
+    dk_init = torch.randn_like(k, dtype=torch.float32) * 0.1
+    dv_pre, dk_pre = dv_init.clone(), dk_init.clone()
+    with warnings.catch_warnings(record=True) as caught2:
+        warnings.simplefilter("always")
+        g_pre = sparse_mla_bwd(
+            dout,
+            out,
+            qv,
+            v,
+            lse,
+            idx,
+            token_chunk=None if mode == "batch_tail" else (1 if mode == "token_chunk_1" else 16),
+            dv=dv_pre,
+            dk=dk_pre,
+            **kw,
+        )
+    assert not caught2
+    _assert_rel_rms(g_pre[1], g_un[1] + dk_init, tol=2e-3)
+    _assert_rel_rms(g_pre[2], g_un[2] + dv_init, tol=2e-3)
+    torch.testing.assert_close(g_pre[1], g_un[1] + dk_init, atol=5e-3, rtol=5e-3)
+    torch.testing.assert_close(g_pre[2], g_un[2] + dv_init, atol=5e-3, rtol=5e-3)
+
+    if det:
+        g_auto2 = sparse_mla_bwd(dout, out, qv, v, lse, idx, token_chunk=tc_arg, **kw)
+        for a, b in zip(g_auto[:5], g_auto2[:5], strict=True):
+            assert torch.equal(a, b)
+
+
+@requires_blackwell
+def test_auto_ds_chunking_varlen_validation_occurrence_lifetime_and_cuda_graph(monkeypatch):
+    """Auto-chunking on varlen, input validation (incl. Sq=0 & H=0), occurrence dV free before dK, and CUDA Graphs."""
+    import importlib
+    import weakref
+
+    bwd_mod = importlib.import_module("attn_gym.sparse.gather_attn.impl.warpdrive_mla_bwd")
+
+    torch.manual_seed(101)
+    H, K, D = 64, 128, 64
+    scale = (D + DV) ** -0.5
+
+    # Empty-query validation must still reject bad token_chunk, and H=0 must raise ValueError (not ZeroDivisionError).
+    empty_qv = torch.empty((1, 0, H, DV), device="cuda", dtype=BF16)
+    empty_v = torch.empty((1, 16, 1, DV), device="cuda", dtype=BF16)
+    empty_lse = torch.empty((1, 0, H), device="cuda", dtype=torch.float32)
+    empty_idx = torch.empty((1, 0, K), device="cuda", dtype=torch.int32)
+    for bad in (-1, True, 1.5):
+        with pytest.raises(ValueError, match="token_chunk"):
+            sparse_mla_bwd(empty_qv, empty_qv, empty_qv, empty_v, empty_lse, empty_idx, token_chunk=bad)
+    zero_h_qv = torch.empty((1, 4, 0, DV), device="cuda", dtype=BF16)
+    zero_h_lse = torch.empty((1, 4, 0), device="cuda", dtype=torch.float32)
+    zero_h_idx = torch.zeros((1, 4, K), device="cuda", dtype=torch.int32)
+    with pytest.raises(ValueError, match="nheads"):
+        sparse_mla_bwd(zero_h_qv, zero_h_qv, zero_h_qv, empty_v, zero_h_lse, zero_h_idx)
+
+    cu_q = torch.tensor([0, 19, 43], device="cuda", dtype=torch.int32)
+    cu_k = torch.tensor([0, 32, 80], device="cuda", dtype=torch.int32)
+    total_q, total_k = 43, 80
+    qv = torch.randn(total_q, H, DV, device="cuda", dtype=BF16) * 0.25
+    v = torch.randn(total_k, 1, DV, device="cuda", dtype=BF16) * 0.25
+    q = torch.randn(total_q, H, D, device="cuda", dtype=BF16) * 0.25
+    k = torch.randn(total_k, 1, D, device="cuda", dtype=BF16) * 0.25
+    dout = torch.randn(total_q, H, DV, device="cuda", dtype=BF16) * 0.25
+    idx = torch.randint(0, 32, (total_q, K), device="cuda", dtype=torch.int32)
+
+    out, lse, _, _, o_lo = sparse_mla_fwd(
+        qv, v, idx, q_rope=q, k_rope=k, cu_seqlens_q=cu_q, cu_seqlens_k=cu_k, softmax_scale=scale, bwd_recompute_p=True
+    )
+    monkeypatch.setattr(bwd_mod, "DEFAULT_DS_BUDGET_BYTES", 16 * H * K * 2)
+    orig_varlen_main = bwd_mod.compile_main_bwd
+    varlen_ds_shapes: list[tuple[int, ...]] = []
+
+    def _spy_varlen_main(op):
+        fn = orig_varlen_main(op)
+
+        def _w(*args, **kwargs):
+            varlen_ds_shapes.append(tuple(args[5].shape))
+            return fn(*args, **kwargs)
+
+        return _w
+
+    monkeypatch.setattr(bwd_mod, "compile_main_bwd", _spy_varlen_main)
+    for det in (False, True):
+        varlen_ds_shapes.clear()
+        g_un = sparse_mla_bwd(
+            dout,
+            out,
+            qv,
+            v,
+            lse,
+            idx,
+            q=q,
+            k=k,
+            o_lo=o_lo,
+            cu_seqlens_q=cu_q,
+            cu_seqlens_k=cu_k,
+            softmax_scale=scale,
+            recompute_p=True,
+            deterministic=det,
+            token_chunk=0,
+        )
+        g_auto = sparse_mla_bwd(
+            dout,
+            out,
+            qv,
+            v,
+            lse,
+            idx,
+            q=q,
+            k=k,
+            o_lo=o_lo,
+            cu_seqlens_q=cu_q,
+            cu_seqlens_k=cu_k,
+            softmax_scale=scale,
+            recompute_p=True,
+            deterministic=det,
+            token_chunk=None,
+        )
+        assert varlen_ds_shapes == [(43, H, K), (16, H, K), (16, H, K), (11, H, K)]
+        for a, b in zip(g_auto[:4], g_un[:4], strict=True):
+            _assert_rel_rms(a, b, tol=2e-3)
+            torch.testing.assert_close(a.float(), b.float(), atol=5e-3, rtol=5e-3)
+    monkeypatch.setattr(bwd_mod, "compile_main_bwd", orig_varlen_main)
+
+    # Occurrence-mode lifetime regression: dV occurrence scratch must be freed BEFORE dK launches.
+    occ_sq, occ_sk, occ_h, occ_k = 16, 8192, 64, 128
+    qv_o = torch.randn(1, occ_sq, occ_h, DV, device="cuda", dtype=BF16) * 0.25
+    v_o = torch.randn(1, occ_sk, 1, DV, device="cuda", dtype=BF16) * 0.25
+    q_o = torch.randn(1, occ_sq, occ_h, D, device="cuda", dtype=BF16) * 0.25
+    k_o = torch.randn(1, occ_sk, 1, D, device="cuda", dtype=BF16) * 0.25
+    dout_o = torch.randn(1, occ_sq, occ_h, DV, device="cuda", dtype=BF16) * 0.25
+    idx_o = torch.randint(0, occ_sk, (1, occ_sq, occ_k), device="cuda", dtype=torch.int32)
+    out_o, lse_o, _, _, o_lo_o = sparse_mla_fwd(qv_o, v_o, idx_o, q_rope=q_o, k_rope=k_o, softmax_scale=scale)
+    monkeypatch.setattr(bwd_mod, "DEFAULT_DS_BUDGET_BYTES", 4 * (1024**3))
+    dv_occ_ref: list[weakref.ref[torch.Tensor]] = []
+    dv_alive_at_dk: list[bool] = []
+    orig_main = bwd_mod.compile_main_bwd
+    orig_dk = bwd_mod.compile_dk_bwd
+
+    def _spy_occ_main(op):
+        fn = orig_main(op)
+
+        def _w(*args, **kwargs):
+            dv_occ_ref.append(weakref.ref(args[4]))
+            return fn(*args, **kwargs)
+
+        return _w
+
+    def _spy_occ_dk(op):
+        fn = orig_dk(op)
+
+        def _w(*args, **kwargs):
+            dv_alive_at_dk.append(dv_occ_ref[-1]() is not None)
+            return fn(*args, **kwargs)
+
+        return _w
+
+    monkeypatch.setattr(bwd_mod, "compile_main_bwd", _spy_occ_main)
+    monkeypatch.setattr(bwd_mod, "compile_dk_bwd", _spy_occ_dk)
+    sparse_mla_bwd(
+        dout_o, out_o, qv_o, v_o, lse_o, idx_o, q=q_o, k=k_o, o_lo=o_lo_o, softmax_scale=scale, deterministic=True
+    )
+    assert dv_alive_at_dk == [False], "occurrence dV scratch was still alive when dK launched"
+    monkeypatch.setattr(bwd_mod, "compile_main_bwd", orig_main)
+    monkeypatch.setattr(bwd_mod, "compile_dk_bwd", orig_dk)
+
+    # CUDA Graph capture + replay for BOTH batch-tail (H=128 unfused dK) and token-chunked (H=128 unfused dK).
+    for case_name, B, Sq, Sk, budget_tokens in (
+        ("batch_tail", 3, 16, 32, 32),
+        ("token_chunk", 1, 32, 48, 16),
+    ):
+        H_g = 128
+        qv_b = torch.randn(B, Sq, H_g, DV, device="cuda", dtype=BF16) * 0.25
+        v_b = torch.randn(B, Sk, 1, DV, device="cuda", dtype=BF16) * 0.25
+        q_b = torch.randn(B, Sq, H_g, D, device="cuda", dtype=BF16) * 0.25
+        k_b = torch.randn(B, Sk, 1, D, device="cuda", dtype=BF16) * 0.25
+        dout_b = torch.randn(B, Sq, H_g, DV, device="cuda", dtype=BF16) * 0.25
+        idx_b = torch.randint(0, Sk, (B, Sq, K), device="cuda", dtype=torch.int32)
+        out_b, lse_b, _, _, o_lo_b = sparse_mla_fwd(
+            qv_b, v_b, idx_b, q_rope=q_b, k_rope=k_b, softmax_scale=scale, bwd_recompute_p=True, save_o_lo=True
+        )
+        monkeypatch.setattr(bwd_mod, "DEFAULT_DS_BUDGET_BYTES", budget_tokens * H_g * K * 2)
+        s = torch.cuda.Stream()
+        s.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(s):
+            ref = sparse_mla_bwd(
+                dout_b,
+                out_b,
+                qv_b,
+                v_b,
+                lse_b,
+                idx_b,
+                q=q_b,
+                k=k_b,
+                o_lo=o_lo_b,
+                softmax_scale=scale,
+                deterministic=True,
+            )
+        torch.cuda.current_stream().wait_stream(s)
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            cap = sparse_mla_bwd(
+                dout_b,
+                out_b,
+                qv_b,
+                v_b,
+                lse_b,
+                idx_b,
+                q=q_b,
+                k=k_b,
+                o_lo=o_lo_b,
+                softmax_scale=scale,
+                deterministic=True,
+            )
+        g.replay()
+        torch.cuda.synchronize()
+        for a, b in zip(cap[:4], ref[:4], strict=True):
+            assert torch.equal(a, b), f"CUDA Graph mismatch for {case_name}"
