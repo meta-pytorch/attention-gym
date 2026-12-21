@@ -57,6 +57,8 @@ def check_inputs(
     local_rope: Tensor | None = None,
     sparse_v: Tensor | None = None,
     local_v: Tensor | None = None,
+    *,
+    allow_empty_work: bool = False,
 ) -> None:
     """Check the operand contract both implementations share, reading metadata only.
 
@@ -94,7 +96,7 @@ def check_inputs(
     if query.ndim != 4:
         raise ValueError("query must have shape [batch, heads, sequence_length, head_dim].")
     batch, heads, sequence_length, head_dim = query.shape
-    if min(batch, heads, sequence_length, head_dim) <= 0:
+    if min(heads, head_dim) <= 0 or (not allow_empty_work and min(batch, sequence_length) <= 0):
         raise ValueError("query dimensions must all be positive.")
     if not query.is_floating_point():
         raise TypeError("Gather attention inputs must have a floating-point dtype.")
