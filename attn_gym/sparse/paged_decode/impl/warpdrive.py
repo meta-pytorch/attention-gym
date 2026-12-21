@@ -74,8 +74,8 @@ class DecodeParams:
     wkey: cute.Tensor | None
     wvalue: cute.Tensor | None
     wtable: cute.Tensor | None
-    indices: cute.Tensor  # (T, topk)
-    topk_length: cute.Tensor | None
+    indices: cute.Tensor  # (T, topk) or (T, KV, topk)
+    topk_length: cute.Tensor | None  # same leading modes as indices
     cu_q: cute.Tensor
     seqused: cute.Tensor
     sink: cute.Tensor | None
@@ -139,7 +139,7 @@ class PagedSparseDecodeKernel(SwapABSparseFwdBase):
           subtiles ``(64 x 128)`` into SMEM rings.
 
     Static choices: ``group`` (query heads per KV head), head dims, whether the item writes
-    split partials, a separate window source, ``topk_length``, the sink (and its dtype) and
+    split partials, a separate window source, per-KV-head routing, ``topk_length``, the sink (and its dtype) and
     LSE output. Batch, rows, sequences, heads, caches, tables, ``page_size``,
     ``index_block_size``, ``topk``, window size and split count are runtime values.
     """
@@ -155,6 +155,7 @@ class PagedSparseDecodeKernel(SwapABSparseFwdBase):
         sink_dtype: str | None,
         return_lse: bool,
         share_kv: bool = False,
+        routed: bool = False,
     ):
         if head_dim % TILE_K or not 0 < head_dim <= 576:
             raise ValueError(f"head_dim must be a multiple of {TILE_K} up to 576, got {head_dim}")
@@ -165,6 +166,7 @@ class PagedSparseDecodeKernel(SwapABSparseFwdBase):
         self.head_dim = head_dim
         self.separate_window = separate_window
         self.has_topk_length = has_topk_length
+        self.routed = routed
         self.init_swapab_9warp(
             group,
             head_dim,
@@ -186,6 +188,7 @@ class PagedSparseDecodeKernel(SwapABSparseFwdBase):
                 ("ovpr", self.overlap_p_rope),
                 ("split", self.split),
                 ("sepwin", self.separate_window),
+                ("routed", self.routed),
                 ("topklen", self.has_topk_length),
                 ("lse", self.return_lse),
             )
@@ -219,7 +222,11 @@ class PagedSparseDecodeKernel(SwapABSparseFwdBase):
         if position >= 0:
             width = Int32(params.indices.shape[-1])
             if cutlass.const_expr(self.has_topk_length):
-                width = cutlass.min(cutlass.max(params.topk_length[row], Int32(0)), width)
+                if cutlass.const_expr(self.routed):
+                    length = params.topk_length[row, kv_head]
+                else:
+                    length = params.topk_length[row]
+                width = cutlass.min(cutlass.max(length, Int32(0)), width)
             num_sparse = width * params.index_block
             win_start = cutlass.max(position + 1 - params.window_size, Int32(0))
             if cutlass.const_expr(self.separate_window):
@@ -266,7 +273,10 @@ class PagedSparseDecodeKernel(SwapABSparseFwdBase):
             flat = block * TILE_M + t
             if flat < w.num_sparse:
                 slot, within = divmod(flat, params.block_div)
-                block_id = params.indices[w.row, slot]
+                if cutlass.const_expr(self.routed):
+                    block_id = params.indices[w.row, w.kv_head, slot]
+                else:
+                    block_id = params.indices[w.row, slot]
                 if block_id >= 0 and block_id < w.max_block:
                     entry = Int64(block_id) * Int64(params.index_block) + Int64(within)
                     if entry < Int64(w.sparse_limit):
@@ -719,6 +729,7 @@ def compile_paged_decode(op: PagedSparseDecodeKernel):
     rows, heads, kv_heads, seqs, topk, splits = (cute.sym_int() for _ in range(6))
     pages, page_size, width = cute.sym_int64(), cute.sym_int(), cute.sym_int()
     d, dv = op.head_dim, op.head_dim_v
+    selection_rows = (rows, kv_heads) if op.routed else (rows,)
 
     def cache(dim):
         return strided_fake(bf16, (pages, page_size, kv_heads, dim), divisibility=8)
@@ -746,8 +757,8 @@ def compile_paged_decode(op: PagedSparseDecodeKernel):
         None if op.share_kv else cache(dv),
         strided_fake(i32, (seqs, width), contiguous=False),
         *window,
-        strided_fake(i32, (rows, topk), contiguous=False),
-        strided_fake(i32, (rows,), contiguous=False) if op.has_topk_length else None,
+        strided_fake(i32, (*selection_rows, topk), contiguous=False),
+        strided_fake(i32, selection_rows, contiguous=False) if op.has_topk_length else None,
         strided_fake(i32, (cute.sym_int(),), contiguous=False),
         strided_fake(i32, (seqs,), contiguous=False),
         sink,
@@ -854,6 +865,12 @@ def paged_sparse_decode_warpdrive(
         raise ValueError(f"num_splits must be in [1, {MAX_SPLITS}], got {num_splits}")
     split = num_splits > 1
     sink_dtype = None if attention_sink is None else cute_dtype(attention_sink.dtype).name
+    build_kwargs = {"checked": checked}
+    if indices.ndim == 3:
+        build_kwargs["routed"] = True
+        if topk_length is not None and topk_length.ndim == 1:
+            # Share the routed prefix ABI with [rows, KV] via a zero-stride view.
+            topk_length = topk_length[:, None].expand(indices.shape[:-1])
     op = PagedSparseDecodeKernel.get_or_build(
         group,
         head_dim,
@@ -864,7 +881,7 @@ def paged_sparse_decode_warpdrive(
         sink_dtype if not split else None,
         return_lse and not split,
         share_kv,
-        checked=checked,
+        **build_kwargs,
     )
     partials = (None, None)
     outputs = (out, lse)

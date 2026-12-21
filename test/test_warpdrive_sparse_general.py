@@ -181,6 +181,20 @@ def test_padded_value_dimension_and_outer_strides(layout):
     assert_backward_matches_reference(args, case, out, lse, dout, checked=True, deterministic=False)
 
 
+@pytest.mark.parametrize("deterministic", [False, True], ids=["atomic", "det"])
+def test_checked_routed_backward(deterministic):
+    case = Case(10, 2, 192, 259, separate=True, value_dim=128, rope=64, window=3, packed=True)
+    args = make_inputs(case)
+    indices = args["kv_indices"]
+    routed = torch.stack((indices, indices.flip(-1)), dim=1)
+    routed[:, 1, :, 1::2] = -1
+    args["kv_indices"] = wide_batch_stride(routed.transpose(-1, -2).contiguous().transpose(-1, -2))
+    out, lse = saved_forward(args)
+    assert_backward_matches_reference(
+        args, case, out, lse, torch.randn_like(out), checked=True, deterministic=deterministic
+    )
+
+
 @pytest.mark.parametrize("case", CASES)
 @pytest.mark.parametrize("deterministic", [False, True], ids=["atomic", "det"])
 @pytest.mark.parametrize("checked", [False, True], ids=["production", "checked"])

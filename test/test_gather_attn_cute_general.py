@@ -474,9 +474,15 @@ def test_general_cute_empty_zero_work_and_alias():
     q96 = torch.randn(1, 8, 16, 96, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     k96 = torch.randn(1, 2, 32, 96, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     idx0_96 = torch.empty(1, 16, 0, device="cuda", dtype=torch.int32)
+    idx0_96_routed = torch.empty(1, 2, 16, 0, device="cuda", dtype=torch.int32)
+    q16 = q96.half().detach().requires_grad_(True)
+    k16 = k96.half().detach().requires_grad_(True)
     for opts in (None, {"backend": "cute"}, {"backend": "triton"}):
-        out0_96 = gather_attn(q96, None, k96, idx0_96, sliding_window_size=0, kernel_options=opts)
-        assert out0_96.shape == (1, 8, 16, 96) and (out0_96 == 0).all()
+        for idx_empty in (idx0_96, idx0_96_routed):
+            out0_96 = gather_attn(q96, None, k96, idx_empty, sliding_window_size=0, kernel_options=opts)
+            assert out0_96.shape == (1, 8, 16, 96) and (out0_96 == 0).all()
+            out0_16 = gather_attn(q16, None, k16, idx_empty, sliding_window_size=0, kernel_options=opts)
+            assert out0_16.shape == (1, 8, 16, 96) and (out0_16 == 0).all()
 
     # 2. Zero work (W=0, K=0) with unequal V=128 vs D=192 and paired GQA across auto/triton/cute
     q = torch.randn(1, 8, 16, 192, device="cuda", dtype=torch.bfloat16, requires_grad=True)

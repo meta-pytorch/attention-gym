@@ -10,8 +10,7 @@ import importlib
 
 import torch
 
-from attn_gym._backends.arch import device_runs_sm100_kernels
-from attn_gym.sparse._warpdrive_routing import INT32_LIMIT, TILE_K, TILE_M, tile_hq_for
+from attn_gym.sparse._warpdrive_routing import INT32_LIMIT, TILE_K, TILE_M, bi_unsupported_reason, tile_hq_for
 
 TRITON_TILE_ELEMENTS = 64 * 256
 # Automatic-selection thresholds where Triton can also run, from GB300 measurements; see
@@ -45,10 +44,10 @@ def triton_unsupported_reason(
     return None
 
 
-def _aligned(tensor: torch.Tensor) -> bool:
+def _aligned(tensor: torch.Tensor, *, check_pointer: bool) -> bool:
     """16-byte rows: a 16-byte base and outer strides in multiples of 8 bf16 elements."""
     return (
-        tensor.data_ptr() % 16 == 0
+        (not check_pointer or tensor.data_ptr() % 16 == 0)
         and tensor.stride(-1) == 1
         and all(stride % 8 == 0 for size, stride in zip(tensor.shape[:-1], tensor.stride()[:-1]) if size > 1)
     )
@@ -60,24 +59,23 @@ def warpdrive_unsupported_reason(
     indices: torch.Tensor,
     window_kv: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None,
     index_block_size: int,
+    *,
+    check_pointer: bool = True,
 ) -> str | None:
     """Return why the warpdrive kernel cannot run these inputs, or None when it can.
 
-    ``window_kv`` is the separate window source, or None when shared.
+    ``window_kv`` is the separate window source, or None when shared. Fake tensors
+    can check row strides but have no runtime base address, so skip only the pointer check.
     """
     key, value, _ = kv
-    if not query.is_cuda or not device_runs_sm100_kernels(query.device):
-        return "needs an SM100-family GPU"
-    if query.dtype != torch.bfloat16:
-        return f"needs bfloat16 inputs, got {query.dtype}"
-    head_dim, head_dim_v = query.shape[-1], value.shape[-1]
-    if head_dim % TILE_K or head_dim > 576 or head_dim_v % TILE_K or head_dim_v > min(head_dim, 512):
-        return f"needs head_dim a multiple of 64 up to 576 and head_dim_v <= min(head_dim, 512), got {head_dim}/{head_dim_v}"
-    group = query.shape[1] // key.shape[2]
-    if key.shape[2] * -(-group // tile_hq_for(group)) > 65535:
-        return "needs at most 65535 KV head tiles"
+    # Normal and batch-invariant decode have the same MMA shapes and grid limits.
+    reason = bi_unsupported_reason(query, query.shape[-1], value.shape[-1], 0, key.shape[2])
+    if reason is not None:
+        return reason
     sources = [kv] if window_kv is None else [kv, window_kv]
-    if not all(_aligned(t) for t in (query, *(c for source in sources for c in source[:2]))):
+    if not all(
+        _aligned(t, check_pointer=check_pointer) for t in (query, *(c for source in sources for c in source[:2]))
+    ):
         return "needs 16-byte aligned query and cache rows"
     for source in sources:
         if source[2].shape[1] * source[0].shape[1] + index_block_size > INT32_LIMIT:
@@ -117,7 +115,7 @@ def auto_selects_warpdrive(
     which sustained about 45 GB/s per CTA, so small grids stay latency-bound.
     """
     key, value, table = kv
-    if triton_unsupported_reason(query, value, key.shape[2]) is not None:
+    if indices.ndim == 3 or triton_unsupported_reason(query, value, key.shape[2]) is not None:
         return True
     head_dim, head_dim_v, rows = query.shape[-1], value.shape[-1], query.shape[0]
     selected = indices.shape[-1] * index_block_size

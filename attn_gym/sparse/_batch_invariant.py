@@ -19,6 +19,7 @@ from attn_gym._backends.triton.utils import (
     ptr_offset,
 )
 
+from ._routing_spec import paged_bi_sizes
 from .gather_attn.impl.triton.primitives import online_softmax_update, resolve_selected_rows
 
 
@@ -452,7 +453,7 @@ def gather_forward(
     return out, lse
 
 
-@triton.jit(do_not_specialize=["TOPK", "N", "CAPACITY", "WCAPACITY", "I_STRIDE"])
+@triton.jit(do_not_specialize=["TOPK", "N", "CAPACITY", "WCAPACITY", "I_STRIDE", "I_ROUTE_STRIDE"])
 def _paged_rows(
     Indices,
     Length,
@@ -466,6 +467,8 @@ def _paged_rows(
     CAPACITY,
     WCAPACITY,
     I_STRIDE,
+    I_ROUTE_STRIDE,
+    ROUTED_LENGTH: tl.constexpr,
     INDEX_BLOCK: tl.constexpr,
     WINDOW: tl.constexpr,
     SHARED: tl.constexpr,
@@ -482,7 +485,13 @@ def _paged_rows(
     window_end = tl.maximum(window_start, window_end)
     window_end = tl.where(active, window_end, window_start)
     limit = window_start if SHARED else CAPACITY
-    n = TOPK if Length is None else tl.minimum(tl.maximum(tl.load(Length + row), 0), TOPK)
+    selection = row
+    if I_ROUTE_STRIDE is not None:
+        route = tl.program_id(1).to(tl.int64)
+        Indices += route * I_ROUTE_STRIDE
+        selection = row * tl.num_programs(1) + route
+    length_row = selection if ROUTED_LENGTH else row
+    n = TOPK if Length is None else tl.minimum(tl.maximum(tl.load(Length + length_row), 0), TOPK)
     n = tl.where(active, n, 0).to(tl.int64)
     count = 0
     for start in range(0, n * INDEX_BLOCK, 256):
@@ -491,12 +500,58 @@ def _paged_rows(
         entry = block * INDEX_BLOCK + column % INDEX_BLOCK
         valid = (column < n * INDEX_BLOCK) & (block >= 0) & (entry < limit)
         rank = tl.cumsum(valid.to(tl.int32)) - 1
-        tl.store(Rows + row * TOPK * INDEX_BLOCK + count + rank, entry, valid)
+        tl.store(Rows + selection * TOPK * INDEX_BLOCK + count + rank, entry, valid)
         count += tl.sum(valid.to(tl.int32), 0)
-    tl.store(Counts + row, count)
-    tl.store(Meta + row * 3, sequence)
-    tl.store(Meta + row * 3 + 1, window_start)
-    tl.store(Meta + row * 3 + 2, window_end)
+    tl.store(Counts + selection, count)
+    # Only one program owns each query's metadata, even with per-head selections.
+    if I_ROUTE_STRIDE is None or tl.program_id(1) == 0:
+        tl.store(Meta + row * 3, sequence)
+        tl.store(Meta + row * 3 + 1, window_start)
+        tl.store(Meta + row * 3 + 2, window_end)
+
+
+def prepare_paged_rows(
+    indices: torch.Tensor,
+    topk_length: torch.Tensor | None,
+    cu_q: torch.Tensor,
+    used: torch.Tensor,
+    kv: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    window_kv: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    index_block_size: int,
+    window: int,
+    shared_window: bool,
+    *,
+    allow_wide_entries: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compact block prefixes per (query, route), keeping one window per query."""
+    tokens, *routes, topk = indices.shape
+    capacity, window_capacity, expanded_width = paged_bi_sizes(
+        indices, index_block_size, kv, window_kv, allow_wide_entries=allow_wide_entries
+    )
+    rows = indices.new_empty((tokens, *routes, expanded_width), dtype=torch.int32 if capacity < 2**31 else torch.int64)
+    counts = indices.new_empty((tokens, *routes))
+    metadata = indices.new_empty((tokens, 3), dtype=torch.int64)
+    _paged_rows[(tokens, *routes)](
+        indices,
+        topk_length,
+        cu_q,
+        used,
+        rows,
+        counts,
+        metadata,
+        topk,
+        used.numel(),
+        capacity,
+        window_capacity,
+        indices.stride(0),
+        indices.stride(1) if routes else None,
+        ROUTED_LENGTH=topk_length is not None and topk_length.ndim == 2,
+        INDEX_BLOCK=index_block_size,
+        WINDOW=window,
+        SHARED=shared_window,
+        num_warps=4,
+    )
+    return rows, counts, metadata
 
 
 def paged_forward(
@@ -522,36 +577,17 @@ def paged_forward(
     lse = query.new_empty((tokens, heads), dtype=torch.float32) if return_lse else None
     if tokens == 0 or used.numel() == 0:
         return out, lse
-    capacity = table.shape[1] * key.shape[1]
-    window_capacity = window_table.shape[1] * window_key.shape[1]
-    expanded_width = indices.shape[-1] * index_block_size
-    # Repeated blocks count separately in the int32 per-query count, even for a small cache.
-    if expanded_width >= 2**31:
-        raise ValueError("batch-invariant paged decode: topk * index_block_size must fit in int32.")
-    rows = torch.empty(
-        (1, tokens, expanded_width),
-        device=query.device,
-        dtype=torch.int32 if capacity < 2**31 else torch.int64,
-    )
-    counts = torch.empty((tokens,), device=query.device, dtype=torch.int32)
-    metadata = torch.empty((tokens, 3), device=query.device, dtype=torch.int64)
-    _paged_rows[(tokens,)](
+    rows, counts, metadata = prepare_paged_rows(
         indices,
         topk_length,
         cu_q,
         used,
-        rows,
-        counts,
-        metadata,
-        indices.shape[-1],
-        used.numel(),
-        capacity,
-        window_capacity,
-        indices.stride(0),
-        INDEX_BLOCK=index_block_size,
-        WINDOW=window,
-        SHARED=shared_window,
-        num_warps=4,
+        kv,
+        window_kv,
+        index_block_size,
+        window,
+        shared_window,
+        allow_wide_entries=True,
     )
     _launch(
         query.permute(1, 0, 2).unsqueeze(0),

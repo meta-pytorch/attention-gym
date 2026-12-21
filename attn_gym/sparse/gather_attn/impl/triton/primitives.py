@@ -253,6 +253,7 @@ def online_softmax_update(accumulator, running_max, running_sum, logits, values,
     do_not_specialize=[
         "num_documents",
         "KV_INDICES_BATCH_STRIDE",
+        "KV_INDICES_ROUTE_STRIDE",
         "KV_INDICES_QUERY_STRIDE",
         "S",
         "SPARSE_SEQ_LEN",
@@ -269,6 +270,7 @@ def _resolve_selected_rows(
     cu_seqlens_k_ptr,
     num_documents,
     KV_INDICES_BATCH_STRIDE,
+    KV_INDICES_ROUTE_STRIDE,
     KV_INDICES_QUERY_STRIDE,
     KV_INDICES_SLOT_STRIDE,
     S,
@@ -293,6 +295,10 @@ def _resolve_selected_rows(
     row = tl.program_id(0).to(tl.int64)
     batch = row // S
     query_position = row % S
+    if KV_INDICES_ROUTE_STRIDE is not None:
+        route = tl.program_id(1).to(tl.int64)
+        kv_indices_ptr += route * KV_INDICES_ROUTE_STRIDE
+        row = row * tl.num_programs(1) + route
     candidate_start = 0
     candidate_end = SPARSE_SEQ_LEN
     if HAS_CU_SEQLENS:
@@ -362,31 +368,35 @@ def resolve_selected_rows(
     unspecified and never read. The grouped kernels then skip per-gather document checks and
     loop over full tiles of rows without masks, masking only the last, partial tile.
 
+    Routed indices [B, J, S, topk] produce rows [B, S, J, topk] and counts [B, S, J],
+    so the first two axes flatten to the same query row as window metadata.
+
     With ``mask_words``, ``masks`` [B, S, mask_words] int32 holds each query's selection
     bitmap over document-local positions and ``spans`` [B, S, 2] its selection span (see
     ``_resolve_selected_rows``); both feed ``plan_dense_tiles``. Otherwise they are None.
     """
-    batch, seq_len, topk = kv_indices.shape
+    batch, *routes, seq_len, topk = kv_indices.shape
+    row_shape = (batch, seq_len, *routes)
     device = kv_indices.device
     if topk > 2**31 - SELECTION_BLOCK:
         raise ValueError("Gather's block-rounded per-query selection count must fit in int32.")
     rows = torch.empty(
-        (batch, seq_len, topk),
+        (*row_shape, topk),
         device=device,
         dtype=torch.int32 if sparse_seq_len < 2**31 else torch.int64,
     )
     # The kernel writes every count and span; only the bitmaps accumulate.
-    counts = torch.empty((batch, seq_len), device=device, dtype=torch.int32)
+    counts = torch.empty(row_shape, device=device, dtype=torch.int32)
     if topk == 0:
         # dense_tile_shape plans no dense tiles, hence no bitmaps, without selections.
         return rows, counts.zero_(), None, None
     masks = spans = None
     if mask_words:
-        masks = torch.zeros((batch, seq_len, mask_words), device=device, dtype=torch.int32)
-        spans = torch.empty((batch, seq_len, 2), device=device, dtype=torch.int32)
+        masks = torch.zeros((*row_shape, mask_words), device=device, dtype=torch.int32)
+        spans = torch.empty((*row_shape, 2), device=device, dtype=torch.int32)
     has_cu_seqlens = cu_seqlens is not None
     launch_addressed(
-        _resolve_selected_rows[(batch * seq_len,)],
+        _resolve_selected_rows[(batch * seq_len, *routes)],
         kv_indices,
         rows,
         counts,
@@ -396,8 +406,9 @@ def resolve_selected_rows(
         cu_seqlens_k,
         cu_seqlens.numel() - 1 if has_cu_seqlens else 0,
         KV_INDICES_BATCH_STRIDE=kv_indices.stride(0),
-        KV_INDICES_QUERY_STRIDE=kv_indices.stride(1),
-        KV_INDICES_SLOT_STRIDE=kv_indices.stride(2),
+        KV_INDICES_ROUTE_STRIDE=kv_indices.stride(1) if routes else None,
+        KV_INDICES_QUERY_STRIDE=kv_indices.stride(-2),
+        KV_INDICES_SLOT_STRIDE=kv_indices.stride(-1),
         S=seq_len,
         SPARSE_SEQ_LEN=sparse_seq_len,
         TOPK=topk,

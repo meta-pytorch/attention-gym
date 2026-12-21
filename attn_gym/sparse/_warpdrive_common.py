@@ -75,7 +75,7 @@ class Item:
 
 @cute.jit
 def item_meta(
-    batch, kv, pos, tile_id, tile_heads: cutlass.Constexpr[int], group, cuq, cuk, nseq, seqlen_k, topk, window, lane
+    batch, kv, pos, tile_id, tile_heads: cutlass.Constexpr[int], group, cuq, cuk, nseq, seqlen_k, idx, window, lane
 ) -> Item:
     """Resolve one work item's head slice, packed document bounds, and sparse/local block counts."""
     qstart, kstart, klen = Int32(0), Int32(0), seqlen_k
@@ -89,7 +89,8 @@ def item_meta(
             klen = cuk[seq + 1] - kstart
     wstart = cutlass.max(qstart, pos - window + 1)
     local_blocks = cute.ceil_div(pos + 1 - wstart, 128) if active else Int32(0)
-    sparse_blocks = cute.ceil_div(topk, 128) if klen > 0 else Int32(0)
+    # All roles walk the raw slot capacity, including holes, before the local window.
+    sparse_blocks = cute.ceil_div(Int32(idx.shape[-1]), 128) if klen > 0 else Int32(0)
     start_h = tile_id * tile_heads
     return Item(
         batch,
@@ -111,8 +112,11 @@ def block_token(idx: cute.Tensor, it: Item, block: Int32, tid: Int32) -> Int32:
     token = Int32(-1)
     if block < it.sparse_blocks:
         slot = block * 128 + tid
-        if slot < idx.shape[2]:
-            raw = Int64(idx[it.batch, it.pos, slot])
+        if slot < idx.shape[-1]:
+            if cutlass.const_expr(cute.rank(idx) == 4):
+                raw = Int64(idx[Int64(it.batch), Int64(it.kv), Int64(it.pos), Int64(slot)])
+            else:
+                raw = Int64(idx[it.batch, it.pos, slot])
             # Narrow only after checking the full-width sentinel / document-local index.
             if raw >= 0 and raw < Int64(it.klen):
                 token = it.kstart + Int32(raw)

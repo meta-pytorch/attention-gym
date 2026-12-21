@@ -36,7 +36,6 @@ from attn_gym.sparse._warpdrive_fwd import (
     strided_fake,
 )
 from attn_gym.sparse._warpdrive_routing import (
-    INT32_LIMIT,
     TILE_K,
     TILE_M,
 )
@@ -80,8 +79,8 @@ class BatchInvariantParams:
     wkey_rope: cute.Tensor | None  # (wpages, wpage_size, KV, Dr)
     table: cute.Tensor | None  # (B, max_pages) int32
     wtable: cute.Tensor | None  # (B, max_wpages) int32
-    rows_idx: cute.Tensor  # (R, width) int32/int64
-    counts: cute.Tensor  # (R,) int32
+    rows_idx: cute.Tensor  # (rows, [KV,] width) int32/int64
+    counts: cute.Tensor  # (rows, [KV]) int32
     meta: cute.Tensor  # (R, 3) int64: (sequence, window_start, window_end)
     sink: cute.Tensor | None  # (H,) f32/bf16
     out: cute.Tensor  # (R, H, Dv) bf16
@@ -154,6 +153,7 @@ class WarpdriveBatchInvariantAttnKernel(SwapABSparseFwdBase):
         return_lse: bool,
         share_kv: bool = False,
         store_bwd_stats: bool = False,
+        routed: bool = False,
     ):
         if share_kv and head_dim_v > head_dim:
             raise ValueError(f"share_kv=True requires head_dim_v <= head_dim, got {head_dim_v} > {head_dim}")
@@ -161,6 +161,7 @@ class WarpdriveBatchInvariantAttnKernel(SwapABSparseFwdBase):
         self.rope_dim = rope_dim
         self.total_k_dim = head_dim + rope_dim
         self.paged = paged
+        self.routed = routed
         self.idx_bits = idx_bits
         self.k_tiles_lat = head_dim // TILE_K
         self.k_tiles_rope = rope_dim // TILE_K
@@ -185,6 +186,7 @@ class WarpdriveBatchInvariantAttnKernel(SwapABSparseFwdBase):
         flags = "".join(
             f"_{name}"
             for name, on in (
+                ("routed", self.routed),
                 ("shkv", self.share_kv),
                 ("ovpr", self.overlap_p_rope),
                 ("lse", self.return_lse),
@@ -206,7 +208,10 @@ class WarpdriveBatchInvariantAttnKernel(SwapABSparseFwdBase):
         row64 = Int64(row)
         kv_head = y // self.head_blocks
         head_block = y - kv_head * self.head_blocks
-        count = Int64(params.counts[row64])
+        if cutlass.const_expr(self.routed):
+            count = Int64(params.counts[row64, Int64(kv_head)])
+        else:
+            count = Int64(params.counts[row64])
         seq = params.meta[row64, 0]
         win_start = params.meta[row64, 1]
         win_end = params.meta[row64, 2]
@@ -235,7 +240,10 @@ class WarpdriveBatchInvariantAttnKernel(SwapABSparseFwdBase):
         kv_head = Int64(w.kv_head)
         if col < w.total:
             if col < w.count:
-                entry = Int64(params.rows_idx[Int64(w.row), col])
+                if cutlass.const_expr(self.routed):
+                    entry = Int64(params.rows_idx[Int64(w.row), kv_head, col])
+                else:
+                    entry = Int64(params.rows_idx[Int64(w.row), col])
                 if cutlass.const_expr(self.paged):
                     page_idx, page_slot = divmod(Int32(entry), params.page_div)
                     page = Int64(params.table[w.seq, Int64(page_idx)])
@@ -579,6 +587,7 @@ def compile_batch_invariant_attn(op: WarpdriveBatchInvariantAttnKernel):
     wpages, wpage_size = cute.sym_int64(), cute.sym_int()
     d, dv, dr = op.head_dim, op.head_dim_v, op.rope_dim
     idx_ty = i32 if op.idx_bits == 32 else i64
+    selection_shape = (rows, kv_heads) if op.routed else (rows,)
 
     def cache(p, ps, dim):
         return strided_fake(bf16, (p, ps, kv_heads, dim), divisibility=8)
@@ -598,8 +607,8 @@ def compile_batch_invariant_attn(op: WarpdriveBatchInvariantAttnKernel):
         cache(wpages, wpage_size, dr) if dr > 0 else None,
         table,
         wtable,
-        strided_fake(idx_ty, (rows, width), contiguous=False),
-        strided_fake(i32, (rows,), contiguous=False),
+        strided_fake(idx_ty, (*selection_shape, width), contiguous=False),
+        strided_fake(i32, selection_shape, contiguous=False),
         compact_fake(i64, (rows, 3)),
         sink,
         compact_fake(bf16, (rows, heads, dv)),
@@ -674,7 +683,7 @@ def _launch_warpdrive(
         and is_prefix_alias(wkey, wvalue)
         and can_share_kv(group, head_dim + rope_dim, head_dim_v, addr_arrays=2 if rope_dim > 0 else 1)
     )
-    build_kwargs = {"checked": checked}
+    build_kwargs = {"checked": checked, "routed": counts.ndim == 2}
     if return_bwd_stats:
         build_kwargs["store_bwd_stats"] = True
     op = WarpdriveBatchInvariantAttnKernel.get_or_build(
@@ -831,8 +840,8 @@ def gather_forward(
             lk,
             lv,
             lkr,
-            rows_idx.view(total_rows, -1),
-            counts.view(total_rows),
+            rows_idx.flatten(0, 1),
+            counts.flatten(0, 1),
             meta,
             sink,
             table=None,
@@ -873,7 +882,7 @@ def paged_forward(
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Native warpdrive batch-invariant forward for ``paged_sparse_decode``."""
     # Host-only prep kernel: keep Triton batch-invariant module out of the CuTe compile-key closure.
-    paged_rows = importlib.import_module("._batch_invariant", __package__)._paged_rows
+    prepare_paged_rows = importlib.import_module("._batch_invariant", __package__).prepare_paged_rows
 
     key, value, table = kv
     wkey, wvalue, wtable = window_kv
@@ -888,34 +897,18 @@ def paged_forward(
         lse = query.new_empty((tokens, heads), dtype=torch.float32) if return_lse else None
         return out, lse
 
-    capacity = table.shape[1] * key.shape[1]
-    wcapacity = wtable.shape[1] * wkey.shape[1]
-    if capacity > INT32_LIMIT or wcapacity > INT32_LIMIT:
-        raise ValueError("backend='cute' batch_invariant paged_sparse_decode needs block-table capacities < 2**31.")
-    expanded_width = indices.shape[-1] * index_block_size
-    if expanded_width > INT32_LIMIT:
-        raise ValueError("batch-invariant paged decode: topk * index_block_size must fit in int32.")
     with initialized_cuda_device(query):
-        rows_idx = torch.empty((tokens, expanded_width), device=query.device, dtype=torch.int32)
-        counts = torch.empty((tokens,), device=query.device, dtype=torch.int32)
-        meta = torch.empty((tokens, 3), device=query.device, dtype=torch.int64)
-        paged_rows[(tokens,)](
+        rows_idx, counts, meta = prepare_paged_rows(
             indices,
             topk_length,
             cu_q,
             used,
-            rows_idx,
-            counts,
-            meta,
-            indices.shape[-1],
-            used.numel(),
-            capacity,
-            wcapacity,
-            indices.stride(0),
-            INDEX_BLOCK=index_block_size,
-            WINDOW=window,
-            SHARED=shared_window,
-            num_warps=4,
+            kv,
+            window_kv,
+            index_block_size,
+            window,
+            shared_window,
+            allow_wide_entries=False,
         )
         out, lse, _, _ = _launch_warpdrive(
             query,

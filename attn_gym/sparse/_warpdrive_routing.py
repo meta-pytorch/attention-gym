@@ -18,6 +18,16 @@ MLA_ROPE_DIMS = (0, 64)
 MLA_MAX_HEADS = 128
 
 
+def per_kv_head_backend(backend: str | None) -> str:
+    """Only warpdrive consumes multiple selection lists, independent of KV strides."""
+    if backend not in (None, "cute"):
+        raise ValueError(
+            "Per-KV-head routing is not yet supported by Triton; "
+            "use backend='cute' on an SM100-family GPU or impl='reference'."
+        )
+    return "cute"
+
+
 def tile_hq_for(group: int) -> int:
     """Warpdrive MMA N: query heads of one KV head, at least 16 (M128 UMMA) and at most 64 (TMEM)."""
     return min(64, max(16, 1 << (group - 1).bit_length()))
@@ -106,5 +116,6 @@ __all__ = [
     "bi_unsupported_reason",
     "general_unsupported_reason",
     "is_mla_cute_shape",
+    "per_kv_head_backend",
     "tile_hq_for",
 ]

@@ -16,6 +16,7 @@ from attn_gym.types import (
 )
 
 from .._routing_spec import RoutingSpec, routing_spec
+from .._warpdrive_routing import per_kv_head_backend
 from .impl import reference
 from .ops import decode_op, decode_with_lse_op
 
@@ -27,7 +28,8 @@ class PagedSparseDecodeKernelOptions(TypedDict, total=False):
     """Override the backend. The warpdrive (CuTe) kernel needs an SM100-family GPU, bfloat16,
     head dims that are multiples of 64 with ``head_dim <= 576`` and
     ``head_dim_v <= min(head_dim, 512)``, and 16-byte aligned rows; explicit ``"cute"`` raises
-    otherwise or without CuTeDSL. With ``batch_invariant=True``, ``backend="cute"`` launches
+    otherwise or without CuTeDSL. Per-KV-head lists with more than one KV head always use
+    warpdrive. For shared lists, with ``batch_invariant=True``, ``backend="cute"`` launches
     the shared native warpdrive batch-invariant kernel (bit-identical to ``gather_attn`` with
     ``backend="cute", batch_invariant=True``); automatic selection with ``batch_invariant=True``
     prefers Triton where supported and falls back to warpdrive where Triton cannot run (such as
@@ -267,7 +269,7 @@ def paged_sparse_decode(
         kv: Paged source that ``indices`` address. See :class:`PagedKV`.
         indices: int32 sequence-local block IDs with a contiguous last dimension,
             [N, K] shared across heads or [N, Hkv, K] with one list per KV head and
-            its query group. The latter requires impl="reference" when Hkv > 1;
+            its query group. For Hkv > 1, fused per-head lists use the CuTe backend;
             Hkv = 1 is equivalent to shared routing.
         cu_seqlens_q: Contiguous int32 ``[num_sequences + 1]`` packed query offsets.
         seqused_k: Contiguous int32 ``[num_sequences]`` key count per sequence within the
@@ -346,7 +348,6 @@ def paged_sparse_decode(
                 scale=scale,
             )
         else:
-            routes.require_shared()
             if not query.is_cuda:
                 raise ValueError("The fused paged_sparse_decode requires CUDA tensors.")
             args = (
@@ -362,7 +363,10 @@ def paged_sparse_decode(
                 window_size,
                 scale,
             )
-            flags = {"batch_invariant": options["batch_invariant"], "backend": options["backend"]}
+            backend = options["backend"]
+            if routes.num_routes > 1:
+                backend = per_kv_head_backend(backend)
+            flags = {"batch_invariant": options["batch_invariant"], "backend": backend}
             if return_lse:
                 out, lse = decode_with_lse_op(*args, **flags)
             else:

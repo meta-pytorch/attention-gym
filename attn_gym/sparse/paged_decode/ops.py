@@ -12,8 +12,8 @@ import importlib
 import torch
 from torch import Tensor
 
-from .._routing_spec import routing_spec
-from .._warpdrive_routing import bi_unsupported_reason
+from .._routing_spec import paged_bi_sizes, routing_spec
+from .._warpdrive_routing import bi_unsupported_reason, per_kv_head_backend
 from .impl import routing
 
 # Top-level packages whose absence means CuTeDSL is not installed (or not importable).
@@ -40,7 +40,7 @@ def _warpdrive_module(*, required: bool):
             raise
         if required:
             raise ValueError(
-                "backend='cute' paged_sparse_decode needs CuTeDSL (nvidia-cutlass-dsl); use backend='triton'."
+                "backend='cute' paged_sparse_decode needs CuTeDSL (nvidia-cutlass-dsl); use impl='reference'."
             ) from error
         return None
 
@@ -54,7 +54,7 @@ def _warpdrive_bi_module(*, required: bool):
             raise
         if required:
             raise ValueError(
-                "backend='cute' paged_sparse_decode needs CuTeDSL (nvidia-cutlass-dsl); use backend='triton'."
+                "backend='cute' paged_sparse_decode needs CuTeDSL (nvidia-cutlass-dsl); use impl='reference'."
             ) from error
         return None
 
@@ -82,7 +82,8 @@ def _decode_cuda(
 ) -> tuple[Tensor, Tensor | None]:
     if indices.ndim != 2:
         routes = routing_spec(query, key.shape[2], indices, topk_length)
-        routes.require_shared()
+        if routes.num_routes > 1:
+            backend = per_kv_head_backend(backend)
         indices, topk_length = routes.indices, routes.topk_length
     kv = key, value, table
     # An explicitly supplied window is a distinct source even when its tensors alias KV.
@@ -91,23 +92,26 @@ def _decode_cuda(
     window_kv = kv if shared_window or window_size == 0 else (window_key, window_value, window_table)
     args = (query, kv, indices, cu_q, used, topk_length, window_kv, sink, index_block_size, window_size, scale)
     with torch.cuda.device(query.get_device()):
-        if batch_invariant:
-            triton_reason = routing.triton_unsupported_reason(query, value, key.shape[2], register_tile=False)
-            if backend == "cute" or (backend is None and triton_reason is not None):
-                reason = bi_unsupported_reason(query, query.shape[-1], value.shape[-1], 0, key.shape[2])
-                if reason is None:
-                    wd_bi = _warpdrive_bi_module(required=backend == "cute")
-                    if wd_bi is not None:
-                        return wd_bi.paged_forward(*args, shared_window=shared_window, return_lse=return_lse)
-                elif backend == "cute":
-                    fallback = "backend='triton'" if triton_reason is None else "impl='reference'"
-                    raise ValueError(f"backend='cute' batch_invariant paged_sparse_decode {reason}; use {fallback}.")
+        if batch_invariant and (
+            backend == "cute"
+            or (
+                backend is None
+                and routing.triton_unsupported_reason(query, value, key.shape[2], register_tile=False) is not None
+            )
+        ):
+            reason = bi_unsupported_reason(query, query.shape[-1], value.shape[-1], 0, key.shape[2])
+            if reason is None:
+                wd_bi = _warpdrive_bi_module(required=backend == "cute")
+                if wd_bi is not None:
+                    return wd_bi.paged_forward(*args, shared_window=shared_window, return_lse=return_lse)
+            elif backend == "cute":
+                raise ValueError(f"backend='cute' batch_invariant paged_sparse_decode {reason}; use impl='reference'.")
         if not batch_invariant and backend != "triton":
             reason = routing.warpdrive_unsupported_reason(
                 query, kv, indices, None if shared_window else window_kv, index_block_size
             )
             if reason is not None and backend == "cute":
-                raise ValueError(f"backend='cute' paged_sparse_decode {reason}; use backend='triton'.")
+                raise ValueError(f"backend='cute' paged_sparse_decode {reason}; use impl='reference'.")
             if backend == "cute" or (
                 reason is None
                 and routing.auto_selects_warpdrive(query, kv, indices, index_block_size, window_size, shared_window)
@@ -150,18 +154,45 @@ def _decode_fake(
     cu_q,
     used,
     topk_length,
-    *args,
+    window_key,
+    window_value,
+    window_table,
+    sink,
+    index_block_size,
+    window_size,
+    scale,
+    *,
     batch_invariant=False,
     backend=None,
 ) -> torch.Tensor:
     if indices.ndim != 2:
-        routing_spec(query, key_cache.shape[2], indices, topk_length).require_shared()
+        routes = routing_spec(query, key_cache.shape[2], indices, topk_length)
+        if routes.num_routes > 1:
+            per_kv_head_backend(backend)
+            kv = key_cache, value_cache, block_table
+            window_kv = None if window_key is None or not window_size else (window_key, window_value, window_table)
+            if batch_invariant:
+                reason = bi_unsupported_reason(query, query.shape[-1], value_cache.shape[-1], 0, key_cache.shape[2])
+                if reason is None and query.shape[0] and used.numel():
+                    paged_bi_sizes(indices, index_block_size, kv, window_kv or kv, allow_wide_entries=False)
+            else:
+                reason = routing.warpdrive_unsupported_reason(
+                    query,
+                    kv,
+                    indices,
+                    window_kv,
+                    index_block_size,
+                    check_pointer=False,
+                )
+            if reason is not None:
+                raise ValueError(f"backend='cute' paged_sparse_decode {reason}; use impl='reference'.")
     return query.new_empty(*query.shape[:2], value_cache.shape[-1])
 
 
 @torch.library.register_fake("attn_gym::paged_sparse_decode_with_lse")
 def _decode_with_lse_fake(query, *args, batch_invariant=False, backend=None) -> tuple[torch.Tensor, torch.Tensor]:
-    return _decode_fake(query, *args), query.new_empty(query.shape[:2], dtype=torch.float32)
+    out = _decode_fake(query, *args, batch_invariant=batch_invariant, backend=backend)
+    return out, query.new_empty(query.shape[:2], dtype=torch.float32)
 
 
 decode_op = torch.ops.attn_gym.paged_sparse_decode.default

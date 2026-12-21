@@ -13,10 +13,25 @@ class RoutingSpec(NamedTuple):
     topk_length: Tensor | None
     num_routes: int
 
-    def require_shared(self) -> Tensor:
-        if self.num_routes > 1:
-            raise ValueError("Per-KV-head routing is not supported by impl='fused'; use impl='reference'.")
-        return self.indices
+
+def paged_bi_sizes(
+    indices: Tensor,
+    index_block_size: int,
+    kv: tuple[Tensor, Tensor, Tensor],
+    window_kv: tuple[Tensor, Tensor, Tensor],
+    *,
+    allow_wide_entries: bool,
+) -> tuple[int, int, int]:
+    """Bound logical IDs and per-list counts independently of the number of routes."""
+    capacity = kv[2].shape[1] * kv[0].shape[1]
+    window_capacity = window_kv[2].shape[1] * window_kv[0].shape[1]
+    if not allow_wide_entries and max(capacity, window_capacity) >= 2**31:
+        raise ValueError("backend='cute' batch_invariant paged_sparse_decode needs block-table capacities < 2**31.")
+    # Repeated blocks count separately, even for a small cache.
+    expanded_width = indices.shape[-1] * index_block_size
+    if expanded_width >= 2**31:
+        raise ValueError("batch-invariant paged decode: topk * index_block_size must fit in int32.")
+    return capacity, window_capacity, expanded_width
 
 
 def routing_spec(query: Tensor, kv_heads: int, indices: Tensor, topk_length: Tensor | None = None) -> RoutingSpec:

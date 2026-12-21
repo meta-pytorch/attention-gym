@@ -17,6 +17,7 @@ from attn_gym.sparse._warpdrive_routing import (
     bi_unsupported_reason,
     general_unsupported_reason,
     is_mla_cute_shape,
+    per_kv_head_backend,
 )
 
 from .routing import query_map_offset_dtype, uses_grouped_schedule
@@ -42,6 +43,17 @@ torch.library.define(
     "Tensor? local_v=None, *, bool autotune, bool batch_invariant=False) "
     "-> (Tensor, Tensor, Tensor?, Tensor?, Tensor?, Tensor?, Tensor?, Tensor?, Tensor?)",
 )
+
+
+def _canonical_indices(query: Tensor, sparse_kv: Tensor, kv_indices: Tensor, backend: str) -> Tensor:
+    if backend not in ("cute", "triton"):
+        raise ValueError(f"gather-attention operators require a concrete backend, got {backend!r}")
+    if kv_indices.ndim == 3:
+        return kv_indices
+    routes = routing_spec(query, sparse_kv.shape[1], kv_indices)
+    if routes.num_routes > 1:
+        per_kv_head_backend(backend)
+    return routes.indices
 
 
 def _output_buffer(query: Tensor, backend: str, head_dim_v: int | None = None) -> Tensor:
@@ -133,15 +145,24 @@ def _gather_attn_fwd_cuda(
     batch_invariant: bool = False,
     rescale_threshold: float = 6.0,
 ) -> tuple[Tensor, Tensor, list[Tensor | None]]:
-    if kv_indices.ndim != 3:
-        kv_indices = routing_spec(query, sparse_kv.shape[1], kv_indices).require_shared()
+    kv_indices = _canonical_indices(query, sparse_kv, kv_indices, backend)
     with torch.cuda.device(query.device):
-        if backend not in ("cute", "triton"):
-            raise ValueError(f"gather-attention operators require a concrete backend, got {backend!r}")
         if _empty_rope(query_rope):
             query_rope = sparse_rope = local_rope = None
         head_dim_v = query.shape[-1] if sparse_v is None else sparse_v.shape[-1]
-        if sliding_window_size == 0 and kv_indices.shape[-1] == 0:
+        has_work = sliding_window_size != 0 or kv_indices.shape[-1] != 0
+        general_cute = backend == "cute" and _use_general_cute(query, sparse_kv, sparse_v, query_rope, batch_invariant)
+        if has_work and backend == "cute" and (batch_invariant or general_cute):
+            label = _validate_warpdrive_gather_fwd(
+                query,
+                sparse_kv,
+                head_dim_v,
+                query_rope,
+                batch_invariant=batch_invariant,
+                needs_backward=needs_backward,
+                bwd_recompute_p=bwd_recompute_p,
+            )
+        if not has_work:
             output = _output_buffer(query, backend, head_dim_v).zero_()
             if attention_sink is None:
                 lse = query.new_full(query.shape[:3], float("-inf"), dtype=torch.float32)
@@ -154,17 +175,7 @@ def _gather_attn_fwd_cuda(
             return output, lse, []
         state = ()
         if backend == "cute":
-            general_cute = _use_general_cute(query, sparse_kv, sparse_v, query_rope, batch_invariant)
             if batch_invariant or general_cute:
-                label = _validate_warpdrive_gather_fwd(
-                    query,
-                    sparse_kv,
-                    head_dim_v,
-                    query_rope,
-                    batch_invariant=batch_invariant,
-                    needs_backward=needs_backward,
-                    bwd_recompute_p=bwd_recompute_p,
-                )
                 try:
                     launch_general_forward = importlib.import_module(
                         "..._warpdrive_batch_invariant", __package__
@@ -172,7 +183,7 @@ def _gather_attn_fwd_cuda(
                 except ImportError as error:
                     if (error.name or "").partition(".")[0] not in ("cutlass", "cuda", "tvm_ffi"):
                         raise
-                    raise ValueError(f"{label} needs CuTeDSL (nvidia-cutlass-dsl); use backend='triton'.") from error
+                    raise ValueError(f"{label} needs CuTeDSL (nvidia-cutlass-dsl); use impl='reference'.") from error
 
                 save_bwd_stats = general_cute and needs_backward
                 fwd_result = launch_general_forward(
@@ -304,8 +315,7 @@ def _gather_attn_bwd_cuda(
             "Fused gather_attn backward does not support batch_invariant=True. "
             "Disable batch_invariant in the forward call to compute gradients."
         )
-    if kv_indices.ndim != 3:
-        kv_indices = routing_spec(query, sparse_kv.shape[1], kv_indices).require_shared()
+    kv_indices = _canonical_indices(query, sparse_kv, kv_indices, backend)
     with torch.cuda.device(query.device):
         if sliding_window_size == 0 and kv_indices.shape[-1] == 0:
             return tuple(
@@ -467,10 +477,7 @@ def _gather_attn_fwd_fake(
     batch_invariant: bool = False,
     rescale_threshold: float = 6.0,
 ) -> tuple[Tensor, Tensor, list[Tensor | None]]:
-    if backend not in ("cute", "triton"):
-        raise ValueError(f"gather-attention operators require a concrete backend, got {backend!r}")
-    if kv_indices.ndim != 3:
-        routing_spec(query, sparse_kv.shape[1], kv_indices).require_shared()
+    kv_indices = _canonical_indices(query, sparse_kv, kv_indices, backend)
     batch, heads, tokens, head_dim = query.shape
     head_dim_v = head_dim if sparse_v is None else sparse_v.shape[-1]
     sparse_tokens = sparse_kv.shape[2]
@@ -587,8 +594,7 @@ def _gather_attn_bwd_fake(
     autotune: bool,
     batch_invariant: bool = False,
 ) -> tuple[Tensor | None, ...]:
-    if kv_indices.ndim != 3:
-        routing_spec(query, sparse_kv.shape[1], kv_indices).require_shared()
+    kv_indices = _canonical_indices(query, sparse_kv, kv_indices, backend)
     empty_pool = local_kv is None and sparse_kv.shape[2] == 0
     empty_keys = sliding_window_size == 0 and kv_indices.shape[-1] == 0
     rope_for_route = None if _empty_rope(query_rope) else query_rope

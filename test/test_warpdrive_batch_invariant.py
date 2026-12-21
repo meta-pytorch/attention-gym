@@ -326,7 +326,8 @@ def test_gather_cute_batch_invariant_fullgraph_and_backward_rejected(mode):
 
 
 @_REQUIRE_SM100
-def test_checked_build_and_compile_cache_reuse():
+@pytest.mark.parametrize("routed", [False, True])
+def test_checked_gather_build(routed):
     from attn_gym.sparse import _warpdrive_batch_invariant as wbi
 
     # Checked build across true 0-block (window=0 + all -1), 1-block, and multi-block wrap rows.
@@ -347,6 +348,9 @@ def test_checked_build_and_compile_cache_reuse():
     inputs.pop("local_v", None)
     inputs["kv_indices"][:, 0, :] = -1
     inputs["kv_indices"][:, 1, 1:] = -1
+    if routed:
+        ids = inputs["kv_indices"]
+        inputs["kv_indices"] = torch.stack((ids, ids.roll(2, dims=1)), dim=1)
     out, lse = wbi.gather_forward(
         inputs["query"],
         inputs["sparse_kv"],
@@ -363,7 +367,7 @@ def test_checked_build_and_compile_cache_reuse():
         checked=True,
     )
     op = wbi.WarpdriveBatchInvariantAttnKernel.get_or_build(
-        8, 128, 128, 0, False, 32, "bf16", True, False, checked=True
+        8, 128, 128, 0, False, 32, "bf16", True, False, checked=True, routed=routed
     )
     checks = op.checks()
     assert checks.liveness not in ("error", "possible deadlock"), checks
@@ -373,6 +377,12 @@ def test_checked_build_and_compile_cache_reuse():
     torch.testing.assert_close(out, ref, rtol=3e-2, atol=2e-2)
     torch.testing.assert_close(lse, ra.lse, rtol=1e-4, atol=1e-4)
 
+
+@_REQUIRE_SM100
+def test_checked_build_and_compile_cache_reuse():
+    from attn_gym.sparse import _warpdrive_batch_invariant as wbi
+
+    torch.manual_seed(5)
     # Checked shared-KV MLA build with separate key_rope (G64 D512+R64, overlap_p_rope=True, addr_arrays=2).
     mla = make_inputs(heads=64, latent_dim=512, rope_dim=64, seq_len=12, topk=140, local=True).kwargs()
     mla["kv_indices"][:, 0, :] = -1
@@ -396,7 +406,7 @@ def test_checked_build_and_compile_cache_reuse():
         checked=True,
     )
     op_m = wbi.WarpdriveBatchInvariantAttnKernel.get_or_build(
-        64, 512, 512, 64, False, 32, "fp32", True, True, checked=True
+        64, 512, 512, 64, False, 32, "fp32", True, True, checked=True, routed=False
     )
     assert op_m.overlap_p_rope
     checks_m = op_m.checks()

@@ -171,12 +171,14 @@ class SparseGeneralBwdKernel(WarpSpecialized):
         deterministic: bool,
         idx_dtype: type = Int32,
         has_bwd_stats: bool = False,
+        routed: bool = False,
     ):
         # Each dKV MMA contracts a full group of 16 query heads, including after SMEM-driven halving.
         assert n in (16, 32, 64), f"unsupported backward MMA head tile: {n}"
         self.d, self.dv, self.r, self.n = d, dv, r, n
         self.shared, self.deterministic = shared, deterministic
         self.idx_dtype = idx_dtype
+        self.routed = routed
         self.has_bwd_stats = has_bwd_stats
         self.ks, self.vs, self.rs = (cdiv(w, 64) for w in (d, dv, r))
         if n == 64:
@@ -238,7 +240,7 @@ class SparseGeneralBwdKernel(WarpSpecialized):
             p.cuk,
             p.nseq,
             Int32(p.sparse.k.shape[2]),
-            Int32(p.idx.shape[2]),
+            p.idx,
             p.window,
             lane,
         )
@@ -708,7 +710,8 @@ def compile_sparse_general_bwd(op: SparseGeneralBwdKernel):
     def row():
         return make_fake_strided_tensor(Float32, tuple(cute.sym_int() for _ in range(3)), contiguous_dim=None)
 
-    idx = make_fake_strided_tensor(op.idx_dtype, tuple(cute.sym_int() for _ in range(3)), contiguous_dim=None)
+    idx_shape = tuple(cute.sym_int() for _ in range(4 if op.routed else 3))
+    idx = make_fake_strided_tensor(op.idx_dtype, idx_shape, contiguous_dim=None)
     cu = make_fake_strided_tensor(Int32, (cute.sym_int(),))
     return compile_tvm_ffi(
         op,
@@ -784,7 +787,7 @@ def _validate_general_inputs(
         raise ValueError("paired attention inputs require an explicit model scale")
     if scale is not None and not scale > 0:
         raise ValueError("scale must be greater than 0")
-    return (d**-0.5 if scale is None else scale), routes.require_shared()
+    return (d**-0.5 if scale is None else scale), routes.indices
 
 
 def sparse_general_bwd(
@@ -900,7 +903,16 @@ def sparse_general_bwd(
     centered_sink = has_bwd_stats and attention_sink is not None
     preprocess_op = SparseBwdPreprocessKernel.get_or_build(dv, sink_type, has_bwd_stats=centered_sink, checked=checked)
     bwd_op = SparseGeneralBwdKernel.get_or_build(
-        d, dv, r, n, shared, deterministic, idx_type, has_bwd_stats=has_bwd_stats, checked=checked
+        d,
+        dv,
+        r,
+        n,
+        shared,
+        deterministic,
+        idx_type,
+        has_bwd_stats=has_bwd_stats,
+        routed=kv_indices.ndim == 4,
+        checked=checked,
     )
     with compile_target_scope(detect_compile_target(query.device.index)):
         preprocess_fn = compile_sparse_bwd_preprocess(preprocess_op)

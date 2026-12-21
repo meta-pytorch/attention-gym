@@ -504,6 +504,93 @@ def test_explicit_backends_and_ineligible_inputs(monkeypatch):
         paged_sparse_decode(**make_paged_sparse_decode_inputs([100], [1], head_dim=96), kernel_options=CUTE)
 
 
+def _routed_inputs(tokens: int, width: int, *, separate: bool = False) -> dict:
+    inputs = make_paged_sparse_decode_inputs(
+        [721, 53],
+        [tokens, 2],
+        heads=6,
+        kv_heads=2,
+        head_dim=192,
+        head_dim_v=128,
+        page_size=13,
+        topk=width,
+        index_block_size=4,
+        window_size=5,
+        attention_sink=True,
+        compress_ratio=2 if separate else 1,
+        window_page_size=7,
+    )
+    # Permuted physical pages and a dense, non-contiguous [N, J, K] view.
+    ids = inputs["indices"]
+    routes = torch.stack((ids, ids.flip(-1))).transpose(0, 1)
+    routes[:, 0, 1] = -1
+    routes[:, 0, 2] = routes[:, 0, 0]
+    routes[:, 1, :4] = ids.new_tensor([1, 1, 2**31 - 1, 2])
+    inputs["indices"] = routes
+    lengths = inputs["topk_length"]
+    budgets = torch.stack((lengths, lengths // 2), dim=1)
+    budgets[:2, 1] = ids.new_tensor([-1, width + 1])
+    inputs["topk_length"] = budgets
+    return inputs
+
+
+@pytest.mark.parametrize("splits", [1, 3], indirect=True)
+@pytest.mark.parametrize("source, budget", [("shared", "row"), ("separate", "route"), ("alias", "none")])
+def test_routed_paged_decode(splits, source, budget):
+    inputs = _routed_inputs(3, 139, separate=source == "separate")
+    if source == "alias":
+        inputs["window_kv"] = inputs["kv"]
+    if budget == "row":
+        inputs["topk_length"] = inputs["topk_length"][:, 0].contiguous()
+    elif budget == "none":
+        inputs["topk_length"] = None
+    _check(inputs)
+    if budget == "route":
+        out, lse = _launch(inputs, num_splits=splits, checked=True)
+        _assert_close_to_reference(inputs, out, lse)
+
+
+@pytest.mark.parametrize("permuted", [False, True])
+def test_routed_paged_opcheck(permuted):
+    inputs = _routed_inputs(3, 17)
+    kv = inputs["kv"]
+
+    def layout(x: torch.Tensor) -> torch.Tensor:
+        return x.transpose(0, 1).contiguous().transpose(0, 1) if permuted else x.contiguous()
+
+    inputs["query"] = layout(inputs["query"])
+    inputs["kv"] = PagedKV(layout(kv.key_cache), layout(kv.value_cache), kv.block_table)
+    inputs["indices"] = layout(inputs["indices"])
+    for op in (decode_op, decode_with_lse_op):
+        torch.library.opcheck(op, paged_decode_op_args(inputs), CUTE)
+
+
+@pytest.mark.usefixtures("fresh_compile_cache")
+@pytest.mark.parametrize("batch_invariant", [False, True])
+def test_routed_paged_compile_and_replay(monkeypatch, batch_invariant):
+    from attn_gym.sparse import _warpdrive_batch_invariant as wbi
+
+    monkeypatch.setattr(_wd(), "_choose_splits", lambda *args: 3)
+    compiler = wbi.compile_batch_invariant_attn if batch_invariant else _wd().compile_paged_decode
+    compiler.cache_clear()
+    compiled = torch.compile(paged_sparse_decode, fullgraph=True, dynamic=True)
+    options = {"batch_invariant": batch_invariant}
+    for tokens, width in ((1, 7), (16, 16), (5, 139)):
+        inputs = _routed_inputs(tokens, width)
+        out, aux = compiled(**inputs, kernel_options=options, return_aux=AuxRequest(lse=True))
+        _assert_close_to_reference(inputs, out, aux.lse)
+    assert compiler.cache_info().currsize == 1
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out, aux = paged_sparse_decode(**inputs, kernel_options=options, return_aux=AuxRequest(lse=True))
+    inputs["indices"].copy_(inputs["indices"].flip(1))
+    inputs["topk_length"].copy_(inputs["topk_length"].flip(1))
+    inputs["kv"].block_table.copy_(inputs["kv"].block_table.flip(1))
+    graph.replay()
+    _assert_close_to_reference(inputs, out, aux.lse)
+
+
 @pytest.mark.parametrize("return_lse", [False, True])
 @pytest.mark.parametrize("splits", [1, 2], indirect=True, ids=["unsplit", "split2"])
 def test_opcheck(return_lse, splits):

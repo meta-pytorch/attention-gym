@@ -20,7 +20,7 @@ each launch 512 times when `0 < topk < 32,768`.
 
 `gather_attn` and `paged_sparse_decode` also accept `batch_invariant`. They preserve output and
 LSE bits for identical Q/K/V, scale, sink, and ordered keys, including across the two APIs
-under the same backend (`backend="triton"`, the default, or native warpdrive `backend="cute"`
+under the same backend (`backend="triton"` for shared lists, or native warpdrive `backend="cute"`
 on SM100-family GPUs for BF16 64-aligned head dims, including `head_dim=576/head_dim_v=512`
 where `paged_sparse_decode` automatically selects warpdrive). Under `backend="cute"`, both APIs
 share one unsplit `WarpdriveBatchInvariantAttnKernel` (`attn_gym/sparse/_warpdrive_batch_invariant.py`)
@@ -30,12 +30,18 @@ owns up to 16 query heads; tiles depend on the device, dtype and feature widths,
 Selection padding is compacted, preserving order and duplicates, followed by the local window.
 Qwen's caller expands four-token block IDs and appends the incomplete tail on the gather side.
 
-Batch-invariant paged decode allocates scratch for `tokens × topk × index_block_size`
+With per-KV-head lists, both APIs automatically use CuTe. Match the ordered stream **per KV
+head**: for a shared window cache, expand the selected blocks, discard entries at or after the
+aligned window start, then append the window through the query position. Pass that stream to
+`gather_attn` with `sliding_window_size=0` to avoid counting the window twice.
+
+Batch-invariant paged decode allocates scratch for `tokens × routes × topk × index_block_size`
 expanded entry IDs, even when `topk_length` is small or the selection is all padding.
-For a nonempty launch, `topk × index_block_size` must fit in the per-query signed int32 count.
+Here `routes` is 1 for shared lists and `Hkv` for per-KV-head lists. For a nonempty launch,
+`topk × index_block_size` must fit in the signed int32 count for one list.
 Each ID costs 4 bytes (or 8 bytes on Triton when a sparse page-table row can address at least `2**31` entries; `backend="cute"` requires block-table capacities below `2**31`),
-plus 28 bytes per query row for its count and window metadata. For example, 131,072 rows,
-512 selected blocks per row and four entries per block need 1 GiB for int32 IDs alone.
+plus 4 bytes per list for its count and 24 bytes per query row for window metadata. For example,
+131,072 rows, 512 shared blocks per row and four entries per block need 1 GiB for int32 IDs alone.
 
 ```python
 options = {"batch_invariant": True}
@@ -49,7 +55,7 @@ output = paged_sparse_decode(
 )
 ```
 
-Gather defaults to Triton in this mode and also accepts explicit `backend="cute"` on
+With shared lists, gather defaults to Triton in this mode and also accepts explicit `backend="cute"` on
 SM100-family GPUs for BF16 64-aligned head dimensions (shared-KV MLA and general grouped/separate
 K/V). Triton supports FP16/BF16/FP32, head dimensions up to 512, and nonempty key-only RoPE up to
 128 on the existing BF16 shared-KV schedule. Separate values or `1 < kv_heads < heads` on Triton
@@ -318,8 +324,12 @@ their multiplicity. The caller is responsible for sparse causality.
 
 Pass `kv_indices` as `[B, T, K]` for one list per token, or `[B, Hkv, T, K]` for one
 list per KV head and token. Query head `h` reads the list and both pools at KV head
-`h // (H // Hkv)`. With more than one KV head, the explicit head axis currently requires
-`impl="reference"`. For MQA, `[B, 1, T, K]` is equivalent to the shared form on both implementations.
+`h // (H // Hkv)`. This includes MHA (one list per query head); different lists within a
+single GQA group are not supported. For MQA, `[B, 1, T, K]` is equivalent to the shared form.
+With `Hkv > 1`, fused per-KV-head lists automatically select the CuTe general backend for
+forward and backward, or CuTe batch-invariant forward. The route axis controls selection even
+when the KV tensors are expanded views with zero head stride. Triton accepts shared lists only;
+use `impl="reference"` if the CuTe requirements below are not met.
 
 Inputs can be either:
 
@@ -419,7 +429,7 @@ the query's bare/paired form, even when the local window is zero.
 
 ### Backends and compilation
 
-Automatic fused selection prefers eligible native warpdrive CuTe MLA calls (and CuTe general
+For shared lists, automatic fused selection prefers eligible native warpdrive CuTe MLA calls (and CuTe general
 calls where Triton cannot run or falls back off its shared-KV schedule, including unequal
 `V < D`, paired GQA/separate-V/wide-D, and bare shared-KV MQA at `D in {192, 256}`) on
 SM100-family GPUs, otherwise it selects Triton. Nonempty paired FP16 calls are not supported
@@ -520,8 +530,10 @@ finite BF16 limit was `BF16max / (m * 2**T)` (first overflowing powers of two at
 general guarantee for arbitrary scores or sums; even exact rescaling cannot prevent overflow
 in the dot product or a large sum of values.
 
-Both fused backends support `torch.use_deterministic_algorithms(True)`: the native warpdrive
-CuTe sparse MLA backward uses a bitwise-deterministic reduction in fixed FP32 order —
+Both fused backends support `torch.use_deterministic_algorithms(True)`. General CuTe backward,
+including per-KV-head routing, then accumulates into private FP32 worker slices and reduces
+those slices in ascending worker order instead of scattering with unordered atomics.
+The native warpdrive CuTe sparse MLA backward uses a bitwise-deterministic reduction in fixed FP32 order —
 stable per-occurrence reduction (building an on-device inverse index and collapsing aligned
 1024-occurrence runs of the same key before final summation) for eligible fixed-length sparse
 inputs within the 16 GiB gradient-scratch cap, and per-worker private-slice reduction
@@ -548,16 +560,18 @@ PyTorch does not allow changing deterministic mode between a compiled forward an
 
 ## Paged sparse decode
 
-`paged_sparse_decode` runs decode attention directly on paged KV caches. Its fused kernel
+`paged_sparse_decode` runs decode attention directly on paged KV caches. Its default non-batch-invariant kernel
 translates sequence-local block ids into physical pages and slots, without allocating an
 expanded entry list or physical-address list per step. See the
 [API reference below](#attn_gym.sparse.paged_decode.paged_sparse_decode) for the full key-set,
 query-position, shared/separate window, and attention-sink contracts.
 
 For `N` packed query rows, `indices` is either `[N, K]` (shared) or `[N, Hkv, K]` (one block
-list per KV head). As in gather attention, the explicit axis requires `impl="reference"`
-when `Hkv > 1`. The page tables and sequence lengths are still per sequence. Each query
-head uses the same KV head for its sparse list, translated cache entries and window.
+list per KV head). As in gather attention, `[N, 1, K]` is equivalent to shared routing for MQA.
+With `Hkv > 1`, both regular and batch-invariant fused decode automatically select CuTe for
+per-KV-head lists. Triton accepts shared lists only. The page tables and sequence lengths
+remain per sequence. Each query head uses the same KV head for its sparse list, translated
+cache entries and window.
 
 `topk_length` is contiguous int32 on the query device, shaped `[N]` for all routes or
 `[N, Hkv]` for explicit per-KV-head lists. Clamp each length to `[0, K]` (default `K`)
@@ -588,7 +602,7 @@ out = paged_sparse_decode(
 
 ### Reusing K/V during prefill
 
-On SM100-family GPUs, eligible BF16 prefills with a shared cache reuse K/V across queries.
+On SM100-family GPUs, eligible BF16 Triton prefills with shared lists and a shared cache reuse K/V across queries.
 The GPU checks each query’s selection before its causal window. If every earlier block appears
 once, the query attends to the full prefix. If some are missing, their values are masked out.
 If an earlier block appears twice, the per-row kernel counts it twice, as usual. No caller flag
@@ -599,7 +613,7 @@ keeps its original order.
 
 - `impl="reference"` materializes each row's key sets on CPU or CUDA as a correctness oracle.
   It accepts head dimensions outside the fused kernel's restrictions below.
-- `impl="fused"` (default) runs Triton, or the warpdrive (CuTe) kernel on eligible inputs
+- With shared lists, `impl="fused"` (default) runs Triton, or the warpdrive (CuTe) kernel on eligible inputs
   where Triton cannot run or warpdrive measured faster on GB300: head dimensions that are not
   powers of two (576/512) or more than 32 query heads per KV head at `head_dim = 512`;
   `head_dim = 512` with more than one query row, at least 64 keys per row and 8192 row-keys
@@ -607,7 +621,8 @@ keeps its original order.
   2048 selected entries (1.5-4.7x). Triton stays faster for D128/D256 decode, single-row or
   lightly loaded D512, and D256 prefill: the warpdrive gather issues 16-byte `cp.async`
   copies through the LSU at about 45 GB/s per CTA. Routing reads only tensor metadata and
-  imports CuTeDSL only once it chooses warpdrive, so installs without CuTeDSL run Triton.
+  imports CuTeDSL only once it chooses warpdrive. Without CuTeDSL, shared lists use Triton
+  where supported; per-KV-head lists require `impl="reference"`.
   `kernel_options={"backend": "cute"}` or `{"backend": "triton"}` overrides the choice, and
   `"cute"` raises for ineligible inputs. The warpdrive kernel
   (`attn_gym/sparse/paged_decode/impl/warpdrive.py`) needs an SM100-family GPU, BF16, head

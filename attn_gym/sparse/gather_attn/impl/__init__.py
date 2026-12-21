@@ -167,7 +167,10 @@ def gather_attn(
                 "use impl='reference' for larger head counts."
             )
         query = query.contiguous()
-    kv_indices = kv_indices.contiguous()
+    # Warpdrive reads routed lists with their original strides. Save the caller's
+    # view so autograd detects an in-place route change between forward and backward.
+    if kv_indices.ndim == 3:
+        kv_indices = kv_indices.contiguous()
     if attention_sink is not None:
         attention_sink = attention_sink.contiguous()
     if (
