@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import operator
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -96,16 +97,16 @@ def tensor_supports_contiguous_dim(
     alignment for the general scalar/gather path and a vector width such as 16 for a
     vectorized specialization.
     """
-    if tensor.ndim == 0 or not -tensor.ndim <= dim < tensor.ndim or not 1 <= alignment_bytes:
+    strides = tensor.stride()
+    if not -len(strides) <= dim < len(strides) or not 1 <= alignment_bytes:
         return False
-    dim %= tensor.ndim
-    element_size = tensor.element_size()
+    dim %= len(strides)
+    # Each other byte stride is a multiple of the alignment exactly when their gcd is.
+    others = math.gcd(*strides[:dim], *strides[dim + 1 :])
     return (
-        tensor.stride(dim) == 1
+        strides[dim] == 1
         and tensor.data_ptr() % alignment_bytes == 0
-        and all(
-            index == dim or stride * element_size % alignment_bytes == 0 for index, stride in enumerate(tensor.stride())
-        )
+        and others * tensor.element_size() % alignment_bytes == 0
     )
 
 
