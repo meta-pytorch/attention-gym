@@ -141,6 +141,7 @@ class SparseMlaBwdDkKernel(WarpSpecialized):
         varlen: bool,
         deterministic: bool,
         is_causal: bool = False,
+        store_occurrences: bool = False,
     ):
         assert dim == 64, f"SparseMlaBwdDkKernel supports dim=64, got {dim}"
         assert dtype_cute.width == 16
@@ -152,6 +153,9 @@ class SparseMlaBwdDkKernel(WarpSpecialized):
         self.varlen = varlen
         self.is_causal = is_causal
         self.deterministic = deterministic
+        if store_occurrences and (deterministic or varlen or is_causal):
+            raise ValueError("Per-occurrence dK storage requires fixed-length, noncausal CLC")
+        self.store_occurrences = store_occurrences
 
         self.tile_m = 128
         self.tile_n = dim  # 64
@@ -556,46 +560,48 @@ class SparseMlaBwdDkKernel(WarpSpecialized):
             )
 
             m_tile_cnt = live_groups(params.mI_ml[None, token], self.is_causal or self.varlen)
-            # Prefetch m_tile 0 indices via cp.async
-            self.i_bar.sync()
-            cute.copy(tiled_copy_I, tIgI[None, None, 0, token], tIsI[None, None, 0])
-            cute.arch.cp_async_commit_group()
-            sI_read = Int32(0)
-            sI_write = Int32(1)
+            if const_expr(not self.store_occurrences):
+                # Prefetch m_tile 0 indices via cp.async
+                self.i_bar.sync()
+                cute.copy(tiled_copy_I, tIgI[None, None, 0, token], tIsI[None, None, 0])
+                cute.arch.cp_async_commit_group()
+                sI_read = Int32(0)
+                sI_write = Int32(1)
 
             for m_tile in cutlass.range(m_tile_cnt, unroll=1):
-                if m_tile + Int32(1) < m_tile_cnt:
-                    cute.copy(
-                        tiled_copy_I,
-                        tIgI[None, None, m_tile + Int32(1), token],
-                        tIsI[None, None, sI_write],
-                    )
-                cute.arch.cp_async_commit_group()
-                sI_write = sI_write ^ Int32(1)
-                cute.arch.cp_async_wait_group(self.num_i_stages - 1)
-                self.i_bar.sync()
+                if const_expr(not self.store_occurrences):
+                    if m_tile + Int32(1) < m_tile_cnt:
+                        cute.copy(
+                            tiled_copy_I,
+                            tIgI[None, None, m_tile + Int32(1), token],
+                            tIsI[None, None, sI_write],
+                        )
+                    cute.arch.cp_async_commit_group()
+                    sI_write = sI_write ^ Int32(1)
+                    cute.arch.cp_async_wait_group(self.num_i_stages - 1)
+                    self.i_bar.sync()
 
-                sI_tile = params.sI[None, sI_read]
-                rIdx = cute.make_rmem_tensor((rows_per_thread,), Int32)
-                rDupInfo = cute.make_rmem_tensor((rows_per_thread,), Int32)
-                cta_has_dup = Int32(0)
+                    sI_tile = params.sI[None, sI_read]
+                    rIdx = cute.make_rmem_tensor((rows_per_thread,), Int32)
+                    rDupInfo = cute.make_rmem_tensor((rows_per_thread,), Int32)
+                    cta_has_dup = Int32(0)
 
-                for r in cutlass.range_constexpr(rows_per_thread):
-                    rIdx[r] = sI_tile[tSR_cC[0, r, 0][0]]
-
-                if const_expr(self.deterministic):
-                    cta_has_dup = build_smem_dup_chain(
-                        sI_tile,
-                        params.sEpiDupInfo,
-                        params.sEpiHasDup,
-                        self.tile_m,
-                        tidx,
-                        self.epi_bar,
-                        seqlen_k_limit,
-                        sync_after=False,
-                    )
                     for r in cutlass.range_constexpr(rows_per_thread):
-                        rDupInfo[r] = params.sEpiDupInfo[tSR_cC[0, r, 0][0]]
+                        rIdx[r] = sI_tile[tSR_cC[0, r, 0][0]]
+
+                    if const_expr(self.deterministic):
+                        cta_has_dup = build_smem_dup_chain(
+                            sI_tile,
+                            params.sEpiDupInfo,
+                            params.sEpiHasDup,
+                            self.tile_m,
+                            tidx,
+                            self.epi_bar,
+                            seqlen_k_limit,
+                            sync_after=False,
+                        )
+                        for r in cutlass.range_constexpr(rows_per_thread):
+                            rDupInfo[r] = params.sEpiDupInfo[tSR_cC[0, r, 0][0]]
 
                 h_acc = acc.wait()
                 tTR_tAcc = cute.group_modes(tTR_tAcc_base[None, None, None, None, None, h_acc.index], 3, 5)
@@ -616,7 +622,13 @@ class SparseMlaBwdDkKernel(WarpSpecialized):
                     cute.copy(tiled_copy_s2r, tSR_sC[None, None, None, c_buf], tSR_rC)
                     col_offset = Int32(sub * self.epi_tile_width) + col_in_subtile
 
-                    if const_expr(self.deterministic):
+                    if const_expr(self.store_occurrences):
+                        first = token * params.mI_ml.shape[0] + m_tile * self.tile_m
+                        for r in cutlass.range_constexpr(rows_per_thread):
+                            row = first + tSR_cC[0, r, 0][0]
+                            dst = cute.local_tile(mdK_cur[Int64(row), None], (4,), (col_offset // 4,))
+                            cute.autovec_copy(tSR_rC[None, r, 0], dst)
+                    elif const_expr(self.deterministic):
                         if cta_has_dup != Int32(0):
                             for r in cutlass.range_constexpr(rows_per_thread):
                                 k_idx = rIdx[r]
@@ -651,9 +663,11 @@ class SparseMlaBwdDkKernel(WarpSpecialized):
                     cute.arch.fence_acq_rel_cta()
                     self.epi_bar.sync()
 
-                sI_read = sI_read ^ Int32(1)
+                if const_expr(not self.store_occurrences):
+                    sI_read = sI_read ^ Int32(1)
 
-            cute.arch.cp_async_wait_group(0)
+            if const_expr(not self.store_occurrences):
+                cute.arch.cp_async_wait_group(0)
             work.advance()
         return acc, work
 
@@ -673,7 +687,11 @@ def compile_dk_bwd(op: SparseMlaBwdDkKernel):
     mI = make_compact_fake(Int32, (*q_lead, top_k), div32)
     mQ = make_compact_fake(dtype_cute, (*q_lead, op.nheads, op.dim), div16)
     dk_shape = (det_w, *k_lead, op.dim) if op.deterministic else (*k_lead, op.dim)
-    mdK = make_strided_fake(Float32, dk_shape, div32)
+    mdK = (
+        make_compact_fake(Float32, dk_shape, div32)
+        if op.store_occurrences
+        else make_strided_fake(Float32, dk_shape, div32)
+    )
     mCuQ = make_compact_fake(Int32, (b_plus_1,), 1) if op.varlen else None
     mCuK = make_compact_fake(Int32, (b_plus_1,), 1) if op.varlen else None
 
