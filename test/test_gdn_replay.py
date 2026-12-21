@@ -216,6 +216,21 @@ def test_gdn_replay_validation_rejects_bad_gate_and_grad(cuda: None) -> None:
 
 
 @pytest.mark.parametrize(
+    "operand_elements, blocks",
+    [((2**24, 2**24, 2**24 + 1, 2**16, 64), 196_866)],
+)
+def test_operand_grid_covers_blocks_in_balanced_rows(operand_elements, blocks) -> None:
+    """The operand-range grid covers every operand block with at most 2**16 programs per row and
+    fewer idle programs than rows, so no row is left nearly empty."""
+    from attn_gym.linear._delta_rule.triton.paged_replay import _OPERAND_GRID_X, _operand_grid
+
+    block = 256
+    columns, rows = _operand_grid(operand_elements, block)
+    assert columns <= _OPERAND_GRID_X
+    assert blocks <= columns * rows < blocks + rows
+
+
+@pytest.mark.parametrize(
     "wrap_separately, views, rejects",
     [
         pytest.param(False, ((0, 8), (16, 8), (32, 8)), False, id="disjoint_bytes_of_one_storage"),
