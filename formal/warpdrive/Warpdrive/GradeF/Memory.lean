@@ -77,8 +77,12 @@ def Exempt (x y : Node) :=
 
 def exempt (tr : Trace) (i j : Nat) := OnTrace Exempt tr i j
 
-def cvt (x : BitVec 16) : BitVec 32 :=
-  if (x &&& 0x7fff) > 0x7f80 then 0x7fffffff else x.zeroExtend 32 <<< 16
+def isF32NaN (v : BitVec 32) : Prop :=
+  (v &&& 0x7f800000) = 0x7f800000 ∧ (v &&& 0x007fffff) ≠ 0
+
+/-- PTX §9.7.10.24: a NaN input yields an unspecified NaN. -/
+def cvt (x : BitVec 16) (v : BitVec 32) : Prop :=
+  if (x &&& 0x7fff) > 0x7f80 then isF32NaN v else v = x.zeroExtend 32 <<< 16
 
 /-- Which write is last in a given prefix? Race freedom is proved *separately*;
 linearizing an unordered write in the value semantics never orders it for V2. -/
@@ -93,6 +97,6 @@ def observe (s : State) : Observation := fun addr value =>
     Last s.tr (fun z => z.tid = store.tid ∧ ∃ p, z.op = .load p) (time s.tr store) load ∧
     load.op = .load r ∧ Last s.tr (fun z => beatAt z r) (time s.tr load) beat ∧
     beat.op = .copy dst b u y ∧ beat.beat = some k ∧
-    value = cvt (s.launch.tile (y/64) (u + k.val))
+    cvt (s.launch.tile (y/64) (u + k.val)) value
 
 end Warpdrive.GradeF
