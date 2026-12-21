@@ -39,10 +39,11 @@ class ChunkKdaWarpdrive(torch.autograd.Function):
     One forward operator serves every state mode; the entry and exit states determine which
     backward operator is called. Forward and backward normally choose their own plans from the
     packed shape. When the forward pins its plan with ``batch_invariant``, the backward also
-    runs unchained. ``exact_recompute`` keeps the forward off the shared prep, so the backward
-    recomputes the forward's states bit for bit. When autograd records the call
-    (``differentiated``), the forward also saves the piece states a chain backward reads (NOTE
-    [Piece entry states] in the warpdrive KDA driver); no backward reads them otherwise. With an
+    runs unchained. ``exact_recompute`` keeps the forward off the shared prep and the
+    replay-time device plan, so the backward recomputes the forward's states bit for bit. When
+    autograd records the call (``differentiated``), the forward also saves the piece states a
+    chain backward reads (NOTE [Piece entry states] in the warpdrive KDA driver); no backward
+    reads them otherwise. With an
     entry state the backward carries the state cotangent in FP32 across chunks, pieces and work
     items.
     """
@@ -67,6 +68,7 @@ class ChunkKdaWarpdrive(torch.autograd.Function):
         batch_invariant: bool,
         exact_recompute: bool,
         differentiated: bool,
+        device_plan: bool,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         # Rebuild the forward's operands at the same precision during backward.
         ctx.split_backward = split_backward
@@ -94,6 +96,7 @@ class ChunkKdaWarpdrive(torch.autograd.Function):
             intra_chunk_dtypes,
             exact_recompute,
             entry_rows if saves_states else 0,
+            device_plan,
         )
         ctx.save_for_backward(
             q,
@@ -166,7 +169,7 @@ class ChunkKdaWarpdrive(torch.autograd.Function):
                 ctx.batch_invariant,
                 entry_states,
             )
-        return *gradients, *(None,) * 11
+        return *gradients, *(None,) * 12
 
 
 def entry_state_rows(gate: torch.Tensor, value: torch.Tensor, cu_seqlens: torch.Tensor):
@@ -204,6 +207,7 @@ def chunk_forward(
     split_forward: bool = False,
     intra_chunk_dtypes: str,
     batch_invariant: bool,
+    device_plan: bool,
     exact_recompute: bool | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Run the optional warpdrive implementation behind the shared ``chunk_kda`` contract, with the
@@ -227,6 +231,7 @@ def chunk_forward(
     nonempty = cu_seqlens is None and q.shape[1] > 0
     if cu_seqlens is None:
         cu_seqlens, q, k, value, gate, beta = pack_dense_batch(q, k, value, gate, beta)
+        device_plan = False  # Equal rows in every replay: nothing to choose.
     if initial_state is not None:
         initial_state = initial_state.float()
         if initial_state.stride(-1) != 1:
@@ -249,6 +254,7 @@ def chunk_forward(
         batch_invariant,
         exact_recompute,
         differentiated,
+        device_plan,
     )
     output, final_state = result if output_final_state else (result, None)
     return output.reshape(output_shape).to(output_dtype), final_state
@@ -270,6 +276,7 @@ def paged_chunk_forward(
     state_checkpoints: StateCheckpoints | None = None,
     intra_chunk_dtypes: str,
     batch_invariant: bool,
+    device_plan: bool,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Advance selected state-cache slots with the warpdrive KDA kernels, optionally through
@@ -299,8 +306,15 @@ def paged_chunk_forward(
         replay_state,
         cu_seqlens=cu_seqlens,
         has_initial_state=has_initial_state,
-        chunk_forward=partial(chunk_forward, scale=scale, **options),
-        paged_forward=partial(_paged_chunk_state_forward, scale=scale, **options),
+        # Only the prefix can chain, and only cu_seqlens varies it; replay's decode and tail packs
+        # hold at most 64 tokens per sequence.
+        chunk_forward=partial(chunk_forward, scale=scale, device_plan=False, **options),
+        paged_forward=partial(
+            _paged_chunk_state_forward,
+            scale=scale,
+            device_plan=device_plan and cu_seqlens is not None,
+            **options,
+        ),
         state_checkpoints=state_checkpoints,
         out=out,
     )
@@ -320,6 +334,7 @@ def _paged_chunk_state_forward(
     scale: float,
     intra_chunk_dtypes: str,
     batch_invariant: bool,
+    device_plan: bool,
     state_checkpoints: StateCheckpoints | None = None,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
@@ -346,6 +361,7 @@ def _paged_chunk_state_forward(
         intra_chunk_dtypes,
         batch_invariant,
         *state_checkpoint_op_args(state_checkpoints),
+        device_plan,
     )
     return output
 

@@ -7,7 +7,7 @@
 """Types shared by public linear-attention operations."""
 
 from enum import Enum
-from typing import Literal, NamedTuple, get_args
+from typing import Literal, NamedTuple, TypedDict, get_args
 
 import torch
 
@@ -157,9 +157,8 @@ class SplitOptions(BackendOptions, total=False):
     See "Batch invariance" in ``docs/linear.md``."""
 
 
-class GDNKernelOptions(SplitOptions, total=False):
-    """warpdrive plan options of ``chunk_gdn`` and ``paged_chunk_gdn``
-    (``attn_gym.linear.gdn.KernelOptions``)."""
+class DevicePlanOptions(TypedDict, total=False):
+    """Replay-time scheduling shared by the non-staged chunk operations."""
 
     device_plan: bool
     """Under CUDA-graph capture, allow each replay to choose its forward schedule on the GPU
@@ -170,16 +169,21 @@ class GDNKernelOptions(SplitOptions, total=False):
     Default ``False``. Capture-only: eager calls accept and ignore it, and shapes where one
     schedule always wins still capture a single plan. Forward outputs, final states,
     checkpoints, and updated cache slots match the chosen schedule bit for bit, so they may
-    round differently from ``device_plan=False``; backward is unaffected. Captures that branch
-    on device allocate scratch for both schedules. Requires explicit ``"backend": "warpdrive"``
-    and excludes ``batch_invariant`` and ``split_forward``. See "Device plan choice" in
-    ``docs/linear.md``."""
+    round differently from ``device_plan=False``; backward is unaffected. ``chunk_kda`` with
+    ``exact_recompute=True`` (the default when autograd records it) also keeps a single plan.
+    Captures that branch on device allocate scratch for both schedules. Requires explicit
+    ``"backend": "warpdrive"`` and excludes ``batch_invariant`` and ``split_forward``.
+    See "Device plan choice" in ``docs/linear.md``."""
+
+
+class GDNKernelOptions(SplitOptions, DevicePlanOptions, total=False):
+    """Plan options of ``chunk_gdn`` and ``paged_chunk_gdn``."""
 
 
 IntraChunkDtypes = Literal["tf32+bf16", "tf32", "bf16"]
 
 
-class KernelOptions(SplitOptions, total=False):
+class KDAStagedOptions(SplitOptions, total=False):
     """KDA backend controls and experimental scheduling options."""
 
     schedule: Literal["auto", "static", "persistent"]
@@ -218,6 +222,10 @@ class KernelOptions(SplitOptions, total=False):
     backward, and other backends ignore it. See "Operand precision" in ``docs/linear.md``."""
 
 
+class KernelOptions(KDAStagedOptions, DevicePlanOptions, total=False):
+    """Options of ``chunk_kda`` and ``paged_chunk_kda``."""
+
+
 class L2NormKernelOptions(TuningOptions, BatchInvariantOptions, total=False):
     """L2 normalization always fixes forward order. Batch invariance also pins backward."""
 
@@ -242,8 +250,9 @@ SPLIT_OPTION_SPEC: KernelOptionSpec = {
     "split_forward": (bool, False),
     **BATCH_INVARIANT_OPTION_SPEC,
 }
-GDN_KERNEL_OPTION_SPEC: KernelOptionSpec = {**SPLIT_OPTION_SPEC, "device_plan": (bool, False)}
-KERNEL_OPTION_SPEC: KernelOptionSpec = {
+DEVICE_PLAN_OPTION_SPEC: KernelOptionSpec = {"device_plan": (bool, False)}
+GDN_KERNEL_OPTION_SPEC: KernelOptionSpec = {**SPLIT_OPTION_SPEC, **DEVICE_PLAN_OPTION_SPEC}
+KDA_STAGED_OPTION_SPEC: KernelOptionSpec = {
     **SPLIT_OPTION_SPEC,
     "schedule": (("auto", "static", "persistent"), "auto"),
     # ``None``: the default by input dtype (``resolve_intra_chunk_dtypes``, ``kda/validation.py``).
@@ -251,6 +260,7 @@ KERNEL_OPTION_SPEC: KernelOptionSpec = {
     # ``None``: inferred from grad mode at the call (``chunk_forward``, ``chunk_kda_prepare``).
     "exact_recompute": (bool, None),
 }
+KERNEL_OPTION_SPEC: KernelOptionSpec = {**KDA_STAGED_OPTION_SPEC, **DEVICE_PLAN_OPTION_SPEC}
 RECURRENT_OPTION_SPEC: KernelOptionSpec = {**TUNING_OPTION_SPEC, **BATCH_INVARIANT_OPTION_SPEC}
 L2NORM_OPTION_SPEC: KernelOptionSpec = {**TUNING_OPTION_SPEC, **BATCH_INVARIANT_OPTION_SPEC}
 
@@ -280,6 +290,7 @@ __all__ = [
     "GDNKernelOptions",
     "GateTransform",
     "Impl",
+    "KDAStagedOptions",
     "KernelOptions",
     "L2NormKernelOptions",
     "RecurrentKernelOptions",

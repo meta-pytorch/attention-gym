@@ -12,7 +12,7 @@ import pytest
 
 pytest.importorskip("cutlass.cute", reason="the warpdrive drivers require CuTeDSL")
 
-from attn_gym.linear._delta_rule.warpdrive.drivers import gdn
+from attn_gym.linear._delta_rule.warpdrive.drivers import gdn, kda
 from attn_gym.linear._delta_rule.warpdrive.drivers.plan import ChainCost, PlanRule, chain_can_win, dead_zone
 from attn_gym.testing.gdn import device_plan_picks_chain
 
@@ -66,6 +66,16 @@ def test_gate_across_branch_cost_boundary():
         if can_chain:
             assert chain_can_win(chunks * 64, 2, 32, rule)
     assert can_chain
+
+
+def test_kda_dispatch_margin():
+    """The B300 calibration's marginal 8K chain loses after dispatch: its saving equals the
+    margin, and one more chunk chains. 32K still wins."""
+    rule = PlanRule(kda.CHAIN_COST_FWD[128], 148, kda.B_T)
+    assert not device_plan_picks_chain(rule, [8192] + [0] * 7, 8)
+    assert device_plan_picks_chain(rule, [8192 + kda.B_T] + [0] * 7, 8)
+    assert device_plan_picks_chain(rule, [32768] + [0] * 7, 8)
+    assert chain_can_win(32768, 8, 8, rule)
 
 
 def test_padded_pack_past_a_span_step_is_left_to_the_device():

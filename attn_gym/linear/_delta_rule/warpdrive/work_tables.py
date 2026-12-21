@@ -1807,14 +1807,16 @@ def choose_device_plan(rule: cutlass.Constexpr, tidx, cu_seqlens, heads_out: Int
 
 class TablePrologue(TableKernel):
     """Base of the table prologues (:class:`WorkTable`, :class:`~piece_chain.ChainTables`).
-    Every block checks ``cu_seqlens`` against ``tokens``; the table blocks (one, or two with a
-    chunk row table) run :meth:`tables`, and with ``tail_rows`` bound the blocks after them zero
+    Every block checks ``cu_seqlens`` against ``tokens``; the table blocks (one, or two when
+    ``separate_rows`` gives a chunk row table its own block) run :meth:`tables`, and with ``tail_rows`` bound the blocks after them zero
     the gate cotangent's inactive rows (:func:`zero_inactive_rows`). The subclass's arguments
     include ``tokens``, ``cu_seqlens``, ``rows`` and ``tail_rows``.
 
     One raw role of ``ORDER_THREADS`` threads, opened by the programmatic-launch wait and early
     trigger. Its SMEM buffers (:meth:`smem_cells`) belong to no channel: the order phase and the
     piece table order their accesses with the CTA barriers inside them."""
+
+    separate_rows = True
 
     def __init__(self):
         self.smem_plan = SmemPlan()
@@ -1835,7 +1837,7 @@ class TablePrologue(TableKernel):
         check_packed_offsets(a.cu_seqlens, a.tokens, tidx, ORDER_THREADS)
         in_tables = cutlass.Boolean(True)
         if cutlass.const_expr(a.tail_rows is not None):
-            table_ctas = Int32(1 if cutlass.const_expr(a.rows is None) else 2)
+            table_ctas = Int32(1 if cutlass.const_expr(a.rows is None or not self.separate_rows) else 2)
             tail_block = Int32(cute.arch.block_idx()[0]) - table_ctas
             in_tables = tail_block < Int32(0)
             if tail_block >= Int32(0):
@@ -1851,7 +1853,7 @@ class TablePrologue(TableKernel):
         self.run_roles(args, entry_sync=False)
 
     def launch(self, args, stream) -> None:
-        ctas = prologue_ctas(args.tokens, args.rows, args.tail_rows)
+        ctas = prologue_ctas(args.tokens, args.rows if self.separate_rows else None, args.tail_rows)
         self.launch_with(self.launch_config(grid=(ctas, 1, 1)), stream, args)
 
 
@@ -1880,13 +1882,16 @@ class WorkTable(TablePrologue):
     ``drivers.plan.PlanRule``) block 0 first decides between the uncut table and the chain
     (:func:`choose_device_plan`), sets the CUDA-graph conditional ``cond_handle`` to the choice
     (1: chain; handle 0: no capture), and on a chain leaves the table empty (no items, scheduler
-    zeroed)."""
+    zeroed). The deciding block also owns KDA's prep rows instead of block 1: only it knows
+    whether to emit them or zero their count. Neither uncut kernel can then claim a descriptor
+    slot while the chain uses it."""
 
     NAME = "wd_work_table"
 
     def __init__(self, source: str, b_t: int, num_ctas: int, rows_b_t: int, plan=None):
         self.source, self.b_t, self.num_ctas, self.rows_b_t = source, b_t, num_ctas, rows_b_t
         self.plan = plan
+        self.separate_rows = plan is None
         super().__init__()
 
     @cute.jit
@@ -1901,8 +1906,13 @@ class WorkTable(TablePrologue):
                     set_graph_conditional(a.cond_handle, Uint32(chain))
                 if chain == Int32(0):
                     self.order(a, tidx)
+                    if cutlass.const_expr(a.rows is not None):
+                        if tidx < Int32(32):
+                            emit_chunk_rows(self.rows_b_t, a.cu_seqlens, a.rows, a.row_count, tidx)
                 elif tidx == Int32(0):
                     a.work_count[0] = Int32(0)
+                    if cutlass.const_expr(a.rows is not None):
+                        a.row_count[0] = Int32(0)
                     if cutlass.const_expr(a.scheduler is not None):
                         zero_words(a.scheduler)
         else:

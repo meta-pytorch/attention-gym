@@ -131,7 +131,7 @@ REFERENCE_OPTIONS = {
     "chunk_kda": (
         linear.chunk_kda,
         kda_inputs,
-        {"autotune": False, "backend": "warpdrive", "exact_recompute": True},
+        {"autotune": False, "backend": "warpdrive", "exact_recompute": True, "device_plan": True},
     ),
     "recurrent_kda": (
         linear.recurrent_kda,

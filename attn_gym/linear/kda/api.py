@@ -158,6 +158,8 @@ def chunk_kda(
             piece splitting, without changing the backend.
             ``"exact_recompute"`` (omit to infer it from grad mode) keeps a warpdrive forward
             off the shared prep that the backward's recompute does not reproduce.
+            ``"device_plan": True`` lets CUDA-graph replays choose the warpdrive forward plan
+            from their lengths. Eager calls and exact recomputation keep the host plan.
 
     Returns:
         The output in ``q.dtype`` and either an FP32 final state with one entry
@@ -275,6 +277,7 @@ def _chunk_kda_cuda(
             intra_chunk_dtypes=intra_chunk_dtypes,
             batch_invariant=options.batch_invariant,
             exact_recompute=options.exact_recompute,
+            device_plan=options.device_plan,
         )
     return _fused_chunk_forward(
         q,
@@ -334,7 +337,7 @@ def paged_chunk_kda(
         has_initial_state: Optional contiguous boolean mask, one per logical sequence.
             False entries ignore the selected cache contents and start from zero before
             advancing that slot. This is useful when a slot has just been assigned.
-        kernel_options: Backend, schedule, precision and batch invariance follow ``chunk_kda``.
+        kernel_options: Backend, schedule, precision, batch invariance and ``device_plan`` follow ``chunk_kda``.
             Replay casts Q/K/V to BF16 before choosing operand precision. Paged execution does
             not support split schedules. ``"autotune"`` only tunes Triton kernels. Static Triton
             schedules launch one program per 64-token chunk slot and raise ``ValueError`` past
@@ -428,6 +431,7 @@ def paged_chunk_kda(
             state_checkpoints=state_checkpoints,
             intra_chunk_dtypes=intra_chunk_dtypes,
             batch_invariant=options.batch_invariant,
+            device_plan=options.device_plan,
             out=out,
         )
     return _fused_paged_chunk_forward(

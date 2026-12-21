@@ -72,7 +72,7 @@ from attn_gym.linear.kda.validation import (
     resolve_kernel_options,
     validate_kda_inputs,
 )
-from attn_gym.linear.types import KernelOptions
+from attn_gym.linear.types import KDA_STAGED_OPTION_SPEC, KDAStagedOptions
 
 if TYPE_CHECKING:
     from attn_gym.linear._delta_rule.warpdrive.drivers.staged import (
@@ -384,7 +384,7 @@ def chunk_kda_prepare(
     cu_seqlens: torch.Tensor | None = None,
     scale: float | None = None,
     fastmath: bool = True,
-    kernel_options: KernelOptions | None = None,
+    kernel_options: KDAStagedOptions | None = None,
 ) -> ChunkKDAPrepared | ChunkKDAWarpdrivePrepared:
     """Run the factor half of ``chunk_kda`` and return a handle for summaries and output.
 
@@ -395,13 +395,13 @@ def chunk_kda_prepare(
     ``fastmath`` follows ``chunk_kda`` and applies to preparation, summaries, and ``run``.
     Pass the same value to ``chunk_kda_prepare_backward``. Backend selection, autotuning and
     operand precision follow ``chunk_kda`` for both the local pass and summaries. The staged API
-    does not accept split schedules. ``batch_invariant`` keeps
+    does not accept split schedules or ``device_plan``. ``batch_invariant`` keeps
     a sequence's summaries and local ``run`` bitwise independent of its neighbors.
     ``exact_recompute`` is inferred from grad mode here, at ``prepare``. A caller that
     differentiates ``run`` inside its own autograd function, where grad mode is off, passes
     ``"exact_recompute": True`` so the backward's recompute reproduces exactly what ``run`` ran.
     """
-    options = resolve_kernel_options(kernel_options, op_name="chunk_kda_prepare")
+    options = resolve_kernel_options(kernel_options, KDA_STAGED_OPTION_SPEC, op_name="chunk_kda_prepare")
     backend, autotune, schedule = options.backend, options.autotune, options.schedule
     if options.split_backward or options.split_forward:
         raise ValueError("split schedules are not supported by chunk_kda_prepare")
@@ -660,7 +660,7 @@ def chunk_kda_prepare_backward(
     *,
     scale: float,
     fastmath: bool = True,
-    kernel_options: KernelOptions | None = None,
+    kernel_options: KDAStagedOptions | None = None,
 ) -> ChunkKDABackward | ChunkKDAWarpdriveBackward:
     """Recompute the local backward tensors before any reverse-summary exchange.
 
@@ -683,6 +683,7 @@ def chunk_kda_prepare_backward(
     warpdrive = isinstance(saved, ChunkKDAWarpdriveSaved)
     options = resolve_kernel_options(
         kernel_options,
+        KDA_STAGED_OPTION_SPEC,
         op_name="chunk_kda_prepare_backward",
         tape=("warpdrive" if warpdrive else "fused", saved.batch_invariant),
     )

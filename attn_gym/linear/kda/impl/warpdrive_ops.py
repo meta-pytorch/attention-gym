@@ -28,7 +28,7 @@ torch.library.define(
     "(Tensor q, Tensor k, Tensor v, Tensor gate, Tensor beta, Tensor? initial_state, "
     "Tensor cu_seqlens, float scale, bool split, bool batch_invariant, bool output_final_state, "
     "bool fastmath, bool nonempty, str intra_chunk_dtypes, bool exact_recompute, "
-    "SymInt entry_rows) -> (Tensor, Tensor, Tensor)",
+    "SymInt entry_rows, bool device_plan=False) -> (Tensor, Tensor, Tensor)",
 )
 # Append new arguments so existing positional calls still bind. Defaults keep the original
 # operand precision for the Q/K/V dtype and the shape-dependent work plans, not the historical
@@ -40,7 +40,7 @@ torch.library.define(
     "(Tensor q, Tensor k, Tensor v, Tensor gate, Tensor beta, Tensor(a!) state_cache, "
     "Tensor state_indices, Tensor? has_initial_state, Tensor cu_seqlens, float scale, Tensor(c!) out, "
     'str intra_chunk_dtypes="bf16", bool batch_invariant=False, Tensor(b!)? checkpoint_states=None, '
-    "Tensor? checkpoint_positions=None, Tensor? checkpoint_slots=None) -> ()",
+    "Tensor? checkpoint_positions=None, Tensor? checkpoint_slots=None, bool device_plan=False) -> ()",
 )
 torch.library.define(
     "attn_gym::kda_chunk_warpdrive_packed_local_bwd",
@@ -151,9 +151,22 @@ def _packed_fwd_cuda(
     intra_chunk_dtypes,
     exact_recompute,
     entry_rows,
+    device_plan: bool = False,
 ):
     check_packed_forward(
-        "KDA", q, k, value, gate, beta, initial_state, cu_seqlens, scale, split, batch_invariant, output_final_state
+        "KDA",
+        q,
+        k,
+        value,
+        gate,
+        beta,
+        initial_state,
+        cu_seqlens,
+        scale,
+        split,
+        batch_invariant,
+        output_final_state,
+        device_plan,
     )
     if output_final_state and initial_state is None:
         # The launcher seeds the final state from a buffer. A zero entry state has no cotangent,
@@ -180,6 +193,7 @@ def _packed_fwd_cuda(
         nonempty=nonempty,
         batch_invariant=batch_invariant,
         exact_recompute=exact_recompute,
+        device_plan=device_plan,
         # The driver views a non-None buffer as the chain's states, so an empty one stays out.
         entry_states=entry_states if entry_rows else None,
     )
@@ -209,10 +223,13 @@ def _packed_fwd_paged_cuda(
     checkpoint_states=None,
     checkpoint_positions=None,
     checkpoint_slots=None,
+    device_plan: bool = False,
 ):
     """Advance selected pool slots in place and store into ``out``; neither is ever copied. The
     caller's operands are validated before any is normalized into a copy."""
-    check_packed_forward("KDA", q, k, value, gate, beta, None, cu_seqlens, scale, False, batch_invariant, False)
+    check_packed_forward(
+        "KDA", q, k, value, gate, beta, None, cu_seqlens, scale, False, batch_invariant, False, device_plan
+    )
     paged_state, out = validate_paged_operator_call(
         q,
         k,
@@ -242,6 +259,7 @@ def _packed_fwd_paged_cuda(
         intra_chunk_dtypes=intra_chunk_dtypes,
         batch_invariant=batch_invariant,
         out=out,
+        device_plan=device_plan,
     )
 
 
@@ -422,11 +440,24 @@ def _packed_fwd_fake(
     intra_chunk_dtypes,
     exact_recompute,
     entry_rows,
+    device_plan: bool = False,
 ):
     """The final state follows the seed layout, is contiguous FP32 without a seed, or is empty;
     then the FP32 piece entry states."""
     check_packed_forward(
-        "KDA", q, k, value, gate, beta, initial_state, cu_seqlens, scale, split, batch_invariant, output_final_state
+        "KDA",
+        q,
+        k,
+        value,
+        gate,
+        beta,
+        initial_state,
+        cu_seqlens,
+        scale,
+        split,
+        batch_invariant,
+        output_final_state,
+        device_plan,
     )
     final_state = q.new_empty((0,), dtype=torch.float32)
     if output_final_state:
@@ -457,9 +488,12 @@ def _packed_fwd_paged_fake(
     checkpoint_states=None,
     checkpoint_positions=None,
     checkpoint_slots=None,
+    device_plan: bool = False,
 ):
     """The pool, checkpoint and output mutations are declared in the schema."""
-    check_packed_forward("KDA", q, k, value, gate, beta, None, cu_seqlens, scale, False, batch_invariant, False)
+    check_packed_forward(
+        "KDA", q, k, value, gate, beta, None, cu_seqlens, scale, False, batch_invariant, False, device_plan
+    )
     check_paged_operator_call(
         q,
         value,

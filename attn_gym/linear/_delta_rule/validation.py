@@ -116,7 +116,7 @@ def resolve_chunk_kernel_options(
 ) -> dict[str, Any]:
     """Resolve chunk options using ``SPLIT_OPTION_SPEC`` or an extension of it.
 
-    Split schedules and ``device_plan`` (GDN only) require explicit warpdrive. Batch invariance
+    Split schedules and ``device_plan`` require explicit warpdrive. Batch invariance
     pins Triton tiles and excludes split schedules, whose work tables follow the stream's shape.
     ``device_plan`` excludes ``batch_invariant``, since its pick depends on the neighbors' lengths,
     and ``split_forward``, which replaces the plans it picks between.
