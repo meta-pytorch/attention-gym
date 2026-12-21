@@ -101,7 +101,7 @@ A verification claim is exactly as strong as the following, and must cite each b
 | T2 | That ptxas, the driver and the hardware implement `S`. | Unverifiable here. CUTracer and runtime oracles can refute it, never confirm it. |
 | T3 | The contract's host facts: descriptor contents, allocation sizes and classes, alignment, non-aliasing. | Python host checks, plus premises such as `MapBound` ([Launch.md](Launch.md)). The tensor map is opaque to PTX. |
 | T4 | The fairness premise: weak fairness among threads and engines, and co-residency of CTAs that wait on one another. | See `GradeF.Fair` for the single-CTA case. Only V4 depends on it. |
-| T5 | That `c.spec` captures the intent: an independent reference, with tolerance and NaN policy where relevant. | `GradeF.Reference` for InteriorSample. |
+| T5 | That `c.spec` captures the intent: an independent reference, with tolerance and NaN policy where relevant. | `GradeF.Reference` for InteriorSample: exact BF16→FP32 widening for non-NaNs; any FP32 NaN for a BF16 NaN. |
 | T6 | The Lean kernel and the standard axioms (`propext`, `Classical.choice`, `Quot.sound`), audited by `#print axioms` on the closed certificate. | Lean 4.19.0. |
 
 ## How Warpdrive is meant to reach it

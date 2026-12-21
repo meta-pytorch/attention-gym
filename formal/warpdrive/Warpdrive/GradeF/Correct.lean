@@ -66,11 +66,19 @@ private theorem lastBeat (h : Evidence .good a tr) (ht : t < a.n) (hl : retired 
   · exact Nat.le_refl _
   · exact (Nat.lt_asymm hp.2 (h.loadBeforeBeat hgt hu he 1093 hp.1).2).elim
 
+private theorem cvt_iff (x : BitVec 16) (v : BitVec 32) : cvt x v ↔ Widen x v := by
+  have shift : x.zeroExtend 32 <<< 16 = x ++ 0#16 := by
+    apply BitVec.eq_of_toNat_eq
+    rw [BitVec.toNat_shiftLeft, BitVec.zeroExtend_eq_setWidth, BitVec.toNat_setWidth, BitVec.toNat_append]
+    simp [Nat.shiftLeft_eq]
+    omega
+  simp only [cvt, Widen, shift, gt_iff_lt, ← BitVec.not_le, ite_not]
+
 theorem correct {a : Args} {s : State} (h : Evidence .good a s.tr) (ha : Conforms s.launch a)
     (hf : ∀ x, Named .good a x → retired s.tr x) : Reference s.launch (observe s) := by
   intro t ht value
   rw [ha.2.1] at ht
-  rw [ha.2.2.2.1]
+  rw [ha.2.2.2.1, ← cvt_iff]
   have hs := lastStore h (hf _ (.st t ht))
   have hl := lastLoad h ht hs.2.1.1
   have hb := lastBeat h ht hl.2.1.1

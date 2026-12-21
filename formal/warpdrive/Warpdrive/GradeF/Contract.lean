@@ -12,7 +12,12 @@ def MayWrite (l : Launch) : Cell → Prop
   | .shared j => span l.base 16512 j
   | .global j => span l.out (4*l.n) j
 
+/-- BF16 has the FP32 sign and exponent and seven fraction bits. Widening
+appends sixteen zero fraction bits, except that any NaN may represent a NaN. -/
+def Widen (x : BitVec 16) (v : BitVec 32) : Prop :=
+  if (x &&& 0x7fff) ≤ 0x7f80 then v = x ++ 0#16 else isF32NaN v
+
 def Reference (l : Launch) (o : Observation) : Prop :=
-  ∀ t, t < l.n → ∀ value, o (l.out + 4*t) value ↔ value = cvt (l.tile t 1093)
+  ∀ t, t < l.n → ∀ value, o (l.out + 4*t) value ↔ Widen (l.tile t 1093) value
 
 end Warpdrive.GradeF
