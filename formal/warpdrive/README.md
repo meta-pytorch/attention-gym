@@ -1,6 +1,6 @@
 # Kernel contracts for Warpdrive
 
-**Definition first: [what "formally verified" means for a Warpdrive kernel](Verified.md)** ([Lean](Warpdrive/Verified.lean)). It fixes the clauses, the trusted base and the evidence grades, and records the status at this commit: no kernel is formally verified yet.
+**Definition first: [what "formally verified" means for a Warpdrive kernel](Verified.md)** ([Lean](Warpdrive/Verified.lean)). It fixes the clauses, the trusted base and the evidence grades, and records the status at this commit: [one captured InteriorSample module](GradeF.md) is verified under a restricted PTX semantics.
 
 ## Contracts
 
