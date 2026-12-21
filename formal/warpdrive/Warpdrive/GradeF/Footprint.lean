@@ -16,7 +16,7 @@ inductive Overlap (a : Args) : Node → Node → Prop where
 private inductive Access (a : Args) (inputBase : Nat) : Bool → Node → Cell → Prop where
   | fi {i : Thread} {j} : i.val < 2 → span (full a i.val) 8 j → Access a inputBase true (GradeF.fi a i) (.shared j)
   | ei {i : Thread} {j} : i.val < 2 → span (empty a i.val) 8 j → Access a inputBase true (GradeF.ei a i) (.shared j)
-  | atom {w x s j} : atomic x → s < 4 → barrierAddr x.op = some (a.base + 8*s) →
+  | atom {w x s j} : Named .good a x → atomic x → s < 4 → barrierAddr x.op = some (a.base + 8*s) →
       span (a.base + 8*s) 8 j → Access a inputBase w x (.shared j)
   | beat {t j} {k : Fin 4096} : t < a.n → span (dest a t + 2*k.val) 2 j →
       Access a inputBase true (cp a t (some k)) (.shared j)
@@ -31,7 +31,7 @@ private theorem atomAccess {w : Bool} (hn : Named .good a x) (hx : atomic x) (hc
   obtain ⟨b,j,hb,rfl,hs⟩ := hc
   suffices ∃ s, s < 4 ∧ b = a.base + 8*s by
     obtain ⟨s,hs',rfl⟩ := this
-    exact .atom hx hs' hb hs
+    exact .atom hn hx hs' hb hs
   cases hn <;> simp [sh, fi, ei, pub, join, pw, el, arm, cp, cw, ld, st, fx, ar, barrierAddr, empty, full] at hb
   all_goals exact ⟨(b - a.base)/8, by omega, by omega⟩
 
@@ -75,6 +75,27 @@ theorem confined {a : Args} {tr : Trace} {l : Launch} {i : Nat} {e : Event} {c :
   generalize e.node = x at hw'
   cases hw' <;> simp only [MayWrite, span, empty, full, dest] at * <;> constructor <;> omega
 
+private theorem engineWord {p : Nat} (hx : Named .good a x) (hp : beatAt x p) :
+    ∃ t k, t < a.n ∧ x = cp a t (some k) ∧ p = dest a t + 2*k.val := by
+  obtain ⟨dst,b,u,y,k,op,hk,rfl⟩ := hp
+  cases hx <;> simp [sh,fi,ei,pub,join,pw,el,arm,cp,cw,ld,st,fx,ar] at op
+  case cp t beat ht =>
+    obtain ⟨rfl,_⟩ := op
+    change beat = some k at hk
+    exact ⟨t,k,ht,by rw [hk],rfl⟩
+
+private theorem refill {t u j : Nat} {k m : Fin 4096} (ht : t < a.n) (hu : u < a.n)
+    (hs : span (dest a t + 2*k.val) 2 j) (hr : span (dest a u + 2*m.val) 2 j)
+    (hne : cp a t (some k) ≠ cp a u (some m)) :
+    Overlap a (cp a t (some k)) (cp a u (some m)) ∨ Overlap a (cp a u (some m)) (cp a t (some k)) := by
+  unfold span dest at hs hr
+  have eq : k = m := by omega
+  subst m
+  rcases Nat.lt_trichotomy t u with lt | eq | gt
+  · exact .inl (.refill _ _ _ lt hu (by omega))
+  · exact (hne (by rw [eq])).elim
+  · exact .inr (.refill _ _ _ gt ht (by omega))
+
 private theorem conflict {w : Bool} (hd : Domain l) (ha : Conforms l a)
     (hne : x ≠ y) (hx : Access a l.input true x c) (hy : Access a l.input w y c) :
     Exempt x y ∨ Overlap a x y ∨ Overlap a y x := by
@@ -87,16 +108,15 @@ private theorem conflict {w : Bool} (hd : Domain l) (ha : Conforms l a)
   case ei.ei => exact (hne (congrArg (ei a) (Fin.ext (by omega)))).elim
   case fi.atom | ei.atom => exact .inr (.inl (.init ⟨_,_,rfl⟩ (by assumption)))
   case atom.fi | atom.ei => exact .inr (.inr (.init ⟨_,_,rfl⟩ (by assumption)))
-  case atom.atom s _ _ _ ax bx r _ ay by' _ =>
-    exact .inl (.inl ⟨ax,ay,by rw [bx,by',show s = r by omega]⟩)
+  case atom.atom s _ _ _ nx ax bx r _ ny ay by' _ =>
+    by_cases hazard : sharedPayload x y
+    · obtain ⟨p,q,j,hp,hq,sp,sq⟩ := hazard
+      obtain ⟨t,k,ht,rfl,rfl⟩ := engineWord nx hp
+      obtain ⟨u,m,hu,rfl,rfl⟩ := engineWord ny hq
+      exact .inr (refill ht hu sp sq hne)
+    · exact .inl (.inl ⟨ax,ay,by rw [bx,by',show s = r by omega],hazard⟩)
   case beat.load => exact .inr (.inl (.load _ _ _ (by assumption) (by assumption) (by omega)))
-  case beat.beat t j k ht hs u m hu hr =>
-    have eq : k = m := by omega
-    subst m
-    rcases Nat.lt_trichotomy t u with lt | eq | gt
-    · exact .inr (.inl (.refill _ _ _ lt hu (by omega)))
-    · exact (hne (by rw [eq])).elim
-    · exact .inr (.inr (.refill _ _ _ gt ht (by omega)))
+  case beat.beat t j k ht hs u m hu hr => exact .inr (refill (j := j) ht hu hs hr hne)
   case store.store => exact (hne (congrArg (st a) (by omega))).elim
 
 theorem classify {a : Args} {tr : Trace} {l : Launch} {i j : Nat} {e f : Event} {c : Cell}

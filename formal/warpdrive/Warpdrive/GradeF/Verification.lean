@@ -41,8 +41,9 @@ private theorem ordered {l : Launch} {c : Cell} (h : Evidence .good a tr) (hd : 
 private theorem exempt_symm (h : exempt tr j i) : exempt tr i j := by
   obtain ⟨f,e,hf,he,ex⟩ := h
   refine ⟨e,f,he,hf,?_⟩
-  rcases ex with ⟨x,y,eq⟩ | ⟨x,y,t,eq⟩
-  · exact .inl ⟨y,x,eq.symm⟩
+  rcases ex with ⟨x,y,eq,no⟩ | ⟨x,y,t,eq⟩
+  · exact .inl ⟨y,x,eq.symm,by
+    rintro ⟨p,q,j,hp,hq,sp,sq⟩; exact no ⟨q,p,j,hq,hp,sq,sp⟩⟩
   · exact .inr ⟨y,x,t.symm,eq.symm⟩
 
 open Warpdrive.Verified

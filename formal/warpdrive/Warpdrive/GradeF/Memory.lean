@@ -53,7 +53,8 @@ X2: async operations enter only at endpoints, never as transitive PO edges. -/
 inductive Ordered (tr : Trace) (i j : Nat) (x y : Node) : Prop where
   | generic : x.beat = none → y.beat = none → x.tid = y.tid → i < j → Ordered tr i j x y
   | init (f s t : Node) : initializes x → f.op = .initFence → s.op = .sync → t.op = .sync →
-      PO tr x f → PO tr f s → s.seq = t.seq → retired tr t → t.tid = y.tid → time tr t < j → Ordered tr i j x y
+      PO tr x f → PO tr f s → s.seq = t.seq → retired tr t → t.tid = y.tid → time tr t < j →
+      (y.beat ≠ none → PO tr t y.issue) → Ordered tr i j x y
   | forward (acq : Node) : x.beat ≠ none → y.beat = none → Pairs x acq → PO tr acq y → Ordered tr i j x y
   | reverse (f rel : Node) : y.beat ≠ none → f.op = .fence → PO tr x f → PO tr f rel →
       Bridge tr rel y.issue → Ordered tr i j x y
@@ -65,8 +66,13 @@ def OnTrace (P : Node → Node → Prop) (tr : Trace) (i j : Nat) :=
 
 def orders (tr : Trace) (i j : Nat) := OnTrace (Ordered tr i j) tr i j
 
+/-- An engine beat also contributes to a barrier word. Atomicity of the
+contribution cannot excuse a race on the payload of that same pair of events. -/
+def sharedPayload (x y : Node) :=
+  ∃ p q j, beatAt x p ∧ beatAt y q ∧ span p 2 j ∧ span q 2 j
+
 def Exempt (x y : Node) :=
-  (atomic x ∧ atomic y ∧ barrierAddr x.op = barrierAddr y.op) ∨
+  (atomic x ∧ atomic y ∧ barrierAddr x.op = barrierAddr y.op ∧ ¬ sharedPayload x y) ∨
   (x.beat = none ∧ y.beat = none ∧ x.tid = y.tid ∧ x.op = y.op)
 
 def exempt (tr : Trace) (i j : Nat) := OnTrace Exempt tr i j
