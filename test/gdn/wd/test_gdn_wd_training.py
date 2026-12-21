@@ -821,3 +821,25 @@ def test_gdn_wd_exact_chain_matches_uncut_with_state(monkeypatch, lengths, key_h
         assert actual.isfinite().all()
         error = (actual.float() - expected.float()).norm() / expected.float().norm()
         assert error < 1e-2
+
+
+@pytest.mark.parametrize(
+    "lengths", [pytest.param((6144, 1024, 0, 1024), id="skewed"), pytest.param((2048, 2048), id="balanced")]
+)
+def test_gdn_wd_paired_dead_zone_chain_matches_reference(lengths) -> None:
+    """At two SMs per sequence and head, a recorded forward and its backward pair on the
+    length-aware table (NOTE [Chain plans] in the warpdrive plan): the forward saves
+    its ``X`` and ``M``, and output, final state and every gradient match the reference."""
+    from attn_gym.linear._delta_rule.warpdrive.drivers import gdn as gdn_driver
+    from attn_gym.linear._delta_rule.warpdrive.drivers import plan
+
+    heads = torch.cuda.get_device_properties("cuda").multi_processor_count // (2 * len(lengths))
+    inputs = make_gdn_test_inputs(lengths, key_heads=1, value_heads=heads, requires_grad=True, seed=461)
+    *operands, cu_seqlens = inputs
+    plan_args = (sum(lengths), len(lengths), heads, 128, cu_seqlens.device)
+    forward, backward = gdn_driver.ForwardPlan.build(*plan_args, True), gdn_driver.BackwardPlan.build(*plan_args, True)
+    assert forward.chain.span_budget and plan.saved_states(forward, backward, entries=False) == "chain"
+    outputs = chunk_gdn(*operands, cu_seqlens=cu_seqlens, output_final_state=True, impl="fused")
+    d_output, d_final = torch.randn_like(outputs[0]), torch.randn_like(outputs[1])
+    gradients = torch.autograd.grad(outputs, operands, (d_output, d_final))
+    _check_forward_and_vjp(tuple(operands), outputs, gradients, d_output, d_final_state=d_final, cu_seqlens=cu_seqlens)

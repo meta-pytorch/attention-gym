@@ -138,7 +138,7 @@ def test_gdn_warmup_backward_rejects_invalid_plan_buffers(monkeypatch, invalid):
     compiling."""
     monkeypatch.setattr(gdn_warmup_backward, "_compile_warmup_backward", reached_compiler)
     build_plan = gdn.BackwardPlan.build
-    monkeypatch.setattr(gdn.BackwardPlan, "build", lambda *a: replace(build_plan(*a), chain=None))
+    monkeypatch.setattr(gdn.BackwardPlan, "build", lambda *a, **kw: replace(build_plan(*a, **kw), chain=None))
     build = gdn.build_warmup_backward
 
     def corrupt(**kwargs):

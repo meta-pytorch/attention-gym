@@ -1,4 +1,4 @@
-"""The warpdrive length-aware piece chain (NOTE [Length-aware chain plan] in
+"""The warpdrive length-aware piece chain (NOTE [Chain plans] in
 ``attn_gym/linear/_delta_rule/warpdrive/drivers/plan.py``).
 
 A pack of more (sequence, head) tiles than half the SMs gives no sequence two slots of one wave,
