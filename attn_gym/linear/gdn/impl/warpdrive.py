@@ -171,24 +171,18 @@ def chunk_forward(
 ) -> tuple[Tensor, Tensor | None]:
     """Run scalar GDN through the warpdrive backend behind the shared chunk contract.
 
-    Gate, beta, and the entry state arrive in FP32 (``chunk_gdn`` casts them).
+    Gate, beta, and the entry state arrive in FP32 (``chunk_gdn`` casts them). The forward operator
+    checks the packed operands (``check_packed_forward``).
     """
-    if not q.is_cuda:
+    if not q.is_cuda:  # The operators dispatch only CUDA tensors.
         raise ValueError("the warpdrive GDN backend requires CUDA tensors")
-    for name, enabled in (("split_backward", split_backward), ("split_forward", split_forward)):
-        if enabled and (initial_state is not None or output_final_state):
-            raise ValueError(f"{name} currently requires a no-state call")
-    if not torch.compiler.is_compiling():
-        validate_warpdrive_available(q)
-    validate_warpdrive_constraints(q, k, value)
+    if split_backward and (initial_state is not None or output_final_state):
+        raise ValueError("split_backward currently requires a no-state call")
 
     differentiated = tracks_grad((q, k, value, gate, beta, initial_state))
-    batch = q.shape[0]
     output_shape = value.shape
     if cu_seqlens is None:
         cu_seqlens, q, k, value, gate, beta = pack_dense_batch(q, k, value, gate, beta)
-    elif batch != 1:
-        raise ValueError("packed cu_seqlens require q to have batch size one")
 
     result = ChunkGdnWarpdrivePacked.apply(
         q,

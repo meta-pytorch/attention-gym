@@ -41,13 +41,30 @@ def validate_delta_rule_inputs(
     gate_name: str,
     vector_gate: bool,
     allow_grouped_heads: bool,
+    warpdrive_operator: bool = False,
 ) -> None:
-    """Validate structural invariants shared by scalar- and vector-gated delta rules."""
+    """Validate structural invariants shared by scalar- and vector-gated delta rules.
+
+    With ``warpdrive_operator``, the call reaches a registered warpdrive forward operator, which
+    checks the packed operands itself (``check_packed_forward``). Only what the implementation reads
+    before it is checked here: nonempty operands of the right ranks, and that a dense batch's
+    operands share q's ``[B, T]``, which packing them into one row would hide.
+    """
     if q.ndim != 4:
         raise ValueError(f"q must have shape [B, T, H, K], got {tuple(q.shape)}")
     batch, tokens, key_heads, key_dim = q.shape
     if batch == 0 or tokens == 0 or key_heads == 0 or key_dim == 0:
         raise ValueError(f"q must have nonempty dimensions, got {tuple(q.shape)}")
+    if warpdrive_operator:
+        ranks = {"k": (k, 4), "v": (v, 4), gate_name: (gate, 4 if vector_gate else 3), "beta": (beta, 3)}
+        for name, (tensor, rank) in ranks.items():
+            if tensor.ndim != rank or 0 in tensor.shape or (cu_seqlens is None and tensor.shape[:2] != (batch, tokens)):
+                raise ValueError(
+                    f"{name} must have shape [{batch}, {tokens}, ...] of rank {rank}, got {tuple(tensor.shape)}"
+                )
+        if initial_state is not None and initial_state.ndim != 4:
+            raise ValueError(f"initial_state must have shape [N, H, V, K], got {tuple(initial_state.shape)}")
+        return
     if k.shape != q.shape:
         raise ValueError(f"k must have shape {tuple(q.shape)}, got {tuple(k.shape)}")
     if v.ndim != 4 or v.shape[:2] != (batch, tokens) or v.shape[-1] < 1:

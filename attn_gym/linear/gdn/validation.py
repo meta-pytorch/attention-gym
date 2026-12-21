@@ -26,8 +26,12 @@ def validate_gdn_inputs(
     beta: torch.Tensor,
     initial_state: torch.Tensor | None,
     cu_seqlens: torch.Tensor | None = None,
+    *,
+    warpdrive_operator: bool = False,
 ) -> None:
-    """Validate backend-independent gated delta rule tensor invariants."""
+    """Validate backend-independent gated delta rule tensor invariants. With ``warpdrive_operator``
+    (``validate_delta_rule_inputs``), the operator checks Q/K/V and the shapes; the dtypes that
+    ``cast_to_kernel_dtypes`` hides are checked here."""
     validate_delta_rule_inputs(
         q,
         k,
@@ -40,11 +44,14 @@ def validate_gdn_inputs(
         gate_name="gate",
         vector_gate=False,
         allow_grouped_heads=True,
+        warpdrive_operator=warpdrive_operator,
     )
-    tensors = (q, k, v, gate, beta) + (() if initial_state is None else (initial_state,))
+    tensors = (
+        (() if warpdrive_operator else (q, k, v)) + (gate, beta) + (() if initial_state is None else (initial_state,))
+    )
     if not all(tensor.is_floating_point() for tensor in tensors):
         raise ValueError("all inputs must have floating-point dtypes")
-    if k.dtype != q.dtype or v.dtype != q.dtype:
+    if not warpdrive_operator and (k.dtype != q.dtype or v.dtype != q.dtype):
         raise ValueError("q, k, and v must have the same dtype")
 
     compute_dtype = torch.promote_types(q.dtype, torch.float32)

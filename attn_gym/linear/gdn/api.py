@@ -7,7 +7,7 @@ from collections.abc import Mapping
 import torch
 
 from attn_gym._backends.autotune import should_autotune
-from attn_gym.backends import dispatch_fused
+from attn_gym.backends import dispatch_fused, get_device_backend
 from attn_gym.linear._delta_rule.paged_call import validate_paged_chunk_call
 from attn_gym.linear._delta_rule.recurrent_ops import validate_recurrent_state_mode
 from attn_gym.linear._delta_rule.reference import reference_delta_rule
@@ -106,6 +106,20 @@ def chunk_gdn(
         The output in ``q.dtype`` and either the final recurrent state or ``None``.
     """
     selected_impl = resolve_impl(impl)
+    if selected_impl is Impl.FUSED and get_device_backend("chunk_gdn", q.device.type) is None:
+        # The built-in path checks the inputs for the backend it selects.
+        return _chunk_gdn_cuda(
+            q,
+            k,
+            v,
+            gate,
+            beta,
+            initial_state,
+            cu_seqlens=cu_seqlens,
+            scale=scale,
+            output_final_state=output_final_state,
+            kernel_options=kernel_options,
+        )
     validate_gdn_inputs(q, k, v, gate, beta, initial_state, cu_seqlens)
     scale = resolve_scale(scale, q.shape[-1])
     if selected_impl is Impl.FUSED:
@@ -150,13 +164,16 @@ def _chunk_gdn_cuda(
     initial_state: torch.Tensor | None,
     *,
     cu_seqlens: torch.Tensor | None,
-    scale: float,
+    scale: float | None,
     output_final_state: bool,
     kernel_options: KernelOptions | Mapping[str, object] | None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     options = resolve_chunk_kernel_options(kernel_options, SPLIT_OPTION_SPEC, op_name="chunk_gdn")
+    warpdrive = resolve_chunk_backend(options["backend"], q) == "warpdrive"
+    validate_gdn_inputs(q, k, v, gate, beta, initial_state, cu_seqlens, warpdrive_operator=warpdrive)
+    scale = resolve_scale(scale, q.shape[-1])
     gate, beta, initial_state = cast_to_kernel_dtypes(gate, beta, initial_state)
-    if resolve_chunk_backend(options["backend"], q) == "warpdrive":
+    if warpdrive:
         return warpdrive_chunk_forward(
             q,
             k,

@@ -425,7 +425,7 @@ def test_warpdrive_split_schedules_reject_stateful_calls(option: str) -> None:
     from attn_gym.linear import chunk_kda
 
     inputs = _make_inputs(requires_grad=False)
-    with pytest.raises(ValueError, match=f"{option} currently requires a no-state call"):
+    with pytest.raises(ValueError, match="split.*requires a no-state call"):
         chunk_kda(
             *inputs[:6],
             cu_seqlens=inputs[-1],

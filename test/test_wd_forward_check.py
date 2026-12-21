@@ -1,5 +1,6 @@
 """The registered warpdrive GDN/KDA forward operators and their fakes reject malformed operands
-before any reaches the unchecked launchers. Runs on any CUDA GPU: the device check comes last."""
+before any reaches the unchecked launchers, and the public calls reject what packing would hide
+from them. Runs on any CUDA GPU: the device check comes last."""
 
 from __future__ import annotations
 
@@ -10,6 +11,7 @@ import pytest
 import torch
 from torch._subclasses.fake_tensor import FakeTensorMode
 
+from attn_gym.linear import chunk_gdn, chunk_kda
 from attn_gym.testing import make_paged_test_inputs
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA tensors")
@@ -111,3 +113,26 @@ def test_paged_forward_operator_rejects_malformed_operands(family, monkeypatch) 
     routes = torch.ones(1, dtype=torch.int32, device="cuda")
     call = lambda: op(q, k.half(), value, gate, beta, pool, routes, None, cu, DIM**-0.5, torch.empty_like(value))
     _rejects(module, call, TypeError, "share dtype", monkeypatch)
+
+
+@pytest.mark.parametrize("family", ["gdn", "kda"])
+def test_warpdrive_call_rejects_dense_operands_that_pack_alike(family) -> None:
+    """Packing ``[2, 4]`` and ``[4, 2]`` token grids gives the operator the same ``[1, 8]`` row, so
+    the public call checks the dense split before packing."""
+    q, k, value, gate, beta = make_paged_test_inputs(family, 4, batch=2, heads=HEADS)
+    value = value.reshape(4, 2, *value.shape[2:])
+    chunk = chunk_gdn if family == "gdn" else chunk_kda
+    with pytest.raises(ValueError, match=r"v must have shape \[2, 4, ...\]"):
+        chunk(q, k, value, gate, beta, kernel_options={"backend": "warpdrive"})
+
+
+@pytest.mark.parametrize("family", ["gdn", "kda"])
+def test_warpdrive_training_call_checks_operands_before_planning(family) -> None:
+    """A recorded call plans its saved states from the operands, so it checks them first."""
+    shape = (1, TOKENS, HEADS, 32)  # no warpdrive kernel takes K = V = 32
+    q, k, value = (torch.randn(shape, device="cuda", dtype=torch.bfloat16, requires_grad=True) for _ in range(3))
+    gate = -torch.rand(shape if family == "kda" else shape[:3], device="cuda", requires_grad=True)
+    beta = torch.rand(shape[:3], device="cuda", requires_grad=True)
+    chunk = chunk_gdn if family == "gdn" else chunk_kda
+    with pytest.raises(ValueError, match="q must have shape"):
+        chunk(q, k, value, gate, beta, kernel_options={"backend": "warpdrive"})

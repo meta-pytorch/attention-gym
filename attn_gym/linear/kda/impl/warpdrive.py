@@ -13,7 +13,6 @@ from attn_gym.linear._delta_rule.span import pack_dense_batch
 from attn_gym.linear._delta_rule.state_checkpoints import state_checkpoint_op_args
 from attn_gym.linear._delta_rule.validation import (
     require_inference_only,
-    resolve_scale,
     tracks_grad,
 )
 from attn_gym.linear._delta_rule.wd_support import entry_state_rows as _entry_state_rows
@@ -198,7 +197,7 @@ def chunk_forward(
     initial_state: torch.Tensor | None = None,
     *,
     cu_seqlens: torch.Tensor | None = None,
-    scale: float | None = None,
+    scale: float,
     output_final_state: bool = False,
     fastmath: bool = True,
     split_backward: bool = False,
@@ -207,18 +206,16 @@ def chunk_forward(
     batch_invariant: bool,
     exact_recompute: bool | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Run the optional warpdrive implementation behind the shared ``chunk_kda`` contract.
+    """Run the optional warpdrive implementation behind the shared ``chunk_kda`` contract, with the
+    scale ``chunk_kda`` resolved. The forward operator checks the packed operands
+    (``check_packed_forward``).
 
     ``exact_recompute=None`` (the option omitted) infers it from grad mode (``KernelOptions``).
     """
-    scale = resolve_scale(scale, q.shape[-1])
+    if not q.is_cuda:  # The operators dispatch only CUDA tensors.
+        raise ValueError("the warpdrive KDA backend requires CUDA tensors")
     if split_backward and (initial_state is not None or output_final_state):
         raise ValueError("split_backward currently requires a no-state call")
-    if split_forward and (initial_state is not None or output_final_state):
-        raise ValueError("split_forward currently requires a no-state call")
-    if not torch.compiler.is_compiling():
-        validate_warpdrive_available(q)
-    validate_warpdrive_constraints(q, value)
 
     # Inferred while tracing under torch.compile; inference and no_grad keep the shared prep.
     differentiated = tracks_grad((q, k, value, gate, beta, initial_state))
