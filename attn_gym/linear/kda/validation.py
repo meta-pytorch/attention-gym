@@ -24,6 +24,7 @@ from attn_gym.linear._delta_rule.validation import (
     validate_delta_rule_inputs,
 )
 from attn_gym.linear.types import KERNEL_OPTION_SPEC, IntraChunkDtypes
+from attn_gym.types import KernelOptionSpec
 
 SUPPORTED_INPUT_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 # ``intra_chunk_dtypes`` when the option is omitted.
@@ -46,22 +47,25 @@ class ResolvedKernelOptions(NamedTuple):
     intra_chunk_dtypes: IntraChunkDtypes | None
     # ``None`` when omitted: inferred from grad mode where the forward runs.
     exact_recompute: bool | None
+    device_plan: bool = False
 
 
 def resolve_kernel_options(
     kernel_options: Mapping[str, object] | None,
+    spec: KernelOptionSpec = KERNEL_OPTION_SPEC,
     *,
     op_name: str = "chunk_kda",
     tape: tuple[str, bool] | None = None,
 ) -> ResolvedKernelOptions:
-    """Validate chunk options, using the saved forward backend for a staged backward."""
+    """Validate chunk options, using the saved forward backend for a staged backward. The staged
+    operations pass ``KDA_STAGED_OPTION_SPEC``, which has no ``device_plan``."""
     if kernel_options is not None and (kernel_options.get("intra_chunk_dtypes") == FP16_INTRA_CHUNK_DTYPES):
         raise ValueError(
             f"{op_name}: kernel_options['intra_chunk_dtypes']={FP16_INTRA_CHUNK_DTYPES!r} is no "
             "longer an option value: FP16 q/k/v have one fixed kernel set, so omit the option; "
             "BF16 (or FP32 or mixed) q/k/v take 'tf32+bf16' (default), 'tf32' or 'bf16'"
         )
-    options = resolve_chunk_kernel_options(kernel_options, KERNEL_OPTION_SPEC, op_name=op_name, tape=tape)
+    options = resolve_chunk_kernel_options(kernel_options, spec, op_name=op_name, tape=tape)
     # warpdrive accepts every schedule and ignores it: its grids already stride over active work.
     options["schedule"] = ScheduleRequest(options["schedule"])
     return ResolvedKernelOptions(**options)

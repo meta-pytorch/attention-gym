@@ -26,8 +26,8 @@ def warpdrive_forward_args(
     exact_recompute: bool = False,
     entry_rows: int = 0,
 ) -> tuple:
-    """Positional arguments of ``attn_gym::kda_chunk_warpdrive_packed_fwd``, which has no
-    defaults; these follow the launcher's (``run_forward``)."""
+    """Positional arguments of ``attn_gym::kda_chunk_warpdrive_packed_fwd`` up to
+    ``entry_rows``, which have no defaults there; these follow the launcher's (``run_forward``)."""
     return (
         q,
         k,

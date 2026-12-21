@@ -40,6 +40,7 @@ def run_forward_on_current_device(
     nonempty: bool = False,
     batch_invariant: bool = False,
     exact_recompute: bool = False,
+    device_plan: bool = False,
     entry_states: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -54,6 +55,7 @@ def run_forward_on_current_device(
     batches), so the final state needs no seeding for empty sequences. ``batch_invariant`` skips
     piece chains and shared KDA prep; it does not forbid splitting the value dimension.
     ``exact_recompute`` keeps the plan to the kernels the backward recomputes (``kda_forward``).
+    ``device_plan`` lets a captured forward choose from replayed lengths unless recomputing exactly.
     ``entry_states`` receives the piece entry states a chain backward reads (NOTE [Piece entry
     states] in ``drivers.kda``). ``out`` holds optional validated ``[T, H, V]`` output rows
     (``paged_output_rows``).
@@ -79,6 +81,7 @@ def run_forward_on_current_device(
         nonempty=nonempty,
         batch_invariant=batch_invariant,
         exact_recompute=exact_recompute,
+        device_plan=device_plan,
         entry_states=entry_states,
         out=out,
     )
@@ -102,6 +105,7 @@ def run_forward(
     nonempty: bool = False,
     batch_invariant: bool = False,
     exact_recompute: bool = False,
+    device_plan: bool = False,
     entry_states: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -123,6 +127,7 @@ def run_forward(
             nonempty=nonempty,
             batch_invariant=batch_invariant,
             exact_recompute=exact_recompute,
+            device_plan=device_plan,
             entry_states=entry_states,
             out=out,
         )

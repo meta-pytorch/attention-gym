@@ -28,7 +28,9 @@
 
 """One compiled launch for the KDA warmup and uncut forwards: the split-K table (plan, scan and
 walk, warmup only), the work-table prologue (with the prep's chunk row table), the shared prep and
-the prefill issued from a single host, so the Python side crosses into the DSL once per call.
+the prefill issued from a single host, so the Python side crosses into the DSL once per call. A
+device plan launches its work table on its own (``work_tables.build_work_table``) and this bundle
+with the prep and prefill alone.
 Every kernel is a warpdrive kernel (``work_tables``, ``kda_prep``, ``kda_prefill`` /
 ``kda_prep_prefill``) addressing every sequence through ``ragged_tma`` descriptors."""
 
@@ -70,6 +72,7 @@ from .tvm_ffi import (
 @cute.jit
 def warmup_forward_host(
     split: cutlass.Constexpr,
+    work_table: cutlass.Constexpr[bool],
     prefill_op: cutlass.Constexpr,
     prep_op: cutlass.Constexpr,
     tiles_per_head: cutlass.Constexpr[int],
@@ -114,6 +117,7 @@ def warmup_forward_host(
 ) -> None:
     """``split`` is the split table's :class:`~work_tables.SplitStatic` (None: the uncut
     table); the eight scalars after ``num_sms`` are its runtime values (zeros when uncut).
+    Without ``work_table``, the device plan already built both tables.
     ``prep_op`` (None without the shared prep) runs the prep ahead of the prep-fed prefill.
     With ``entry_states`` the prefill stores the state entering each piece of a
     ``pieces``-piece chain backward."""
@@ -135,24 +139,25 @@ def warmup_forward_host(
             work_count,
             stream,
         )
-    # Up to one item per CTA runs unsorted (num_ctas): the prefills claim one item per CTA there.
-    work_tables.launch_work_table(
-        B_T,
-        cutlass.Int32(gate.shape[1]) * cutlass.Int32(tiles_per_head),
-        cutlass.Int32(gate.shape[0]),
-        cu_seqlens,
-        item_scratch,
-        work_count,
-        work_items,
-        scheduler,
-        stream,
-        num_ctas=num_sms,
-        state_indices=state_indices,
-        has_initial_state=has_initial_state,
-        rows=prep_rows,
-        row_count=prep_row_count,
-        rows_b_t=B_T if cutlass.const_expr(prep_op is not None) else 0,
-    )
+    if cutlass.const_expr(work_table):
+        # Up to one item per CTA runs unsorted (num_ctas): the prefills claim one item per CTA there.
+        work_tables.launch_work_table(
+            B_T,
+            cutlass.Int32(gate.shape[1]) * cutlass.Int32(tiles_per_head),
+            cutlass.Int32(gate.shape[0]),
+            cu_seqlens,
+            item_scratch,
+            work_count,
+            work_items,
+            scheduler,
+            stream,
+            num_ctas=num_sms,
+            state_indices=state_indices,
+            has_initial_state=has_initial_state,
+            rows=prep_rows,
+            row_count=prep_row_count,
+            rows_b_t=B_T if cutlass.const_expr(prep_op is not None) else 0,
+        )
     if cutlass.const_expr(prep_op is not None):
         prep_op.launch(
             q,
@@ -235,13 +240,15 @@ def _compile_warmup_forward(
     state_align: int = 16,
     entry_states: bool = False,
     checkpoint_dtype=None,
+    work_table=True,
 ):
     """Compile the warmup / uncut forward host for one static config over fake tensors that repeat
     the standalone builds' placeholders; absent tensors have a None dtype. ``paged_state`` is 0
     without paged routing, 1 with per-sequence routes and 2 with routes plus the fresh-slot byte
     mask; ``state_align`` is the state rows' byte alignment (``paged_state_align``).
     ``precision`` holds the resolved operand dtypes (``kda_common.operand_dtypes``).
-    ``entry_states`` stores a chain backward's piece entry states (per-tile prefill only)."""
+    ``entry_states`` stores a chain backward's piece entry states (per-tile prefill only).
+    Without ``work_table`` the launch runs only the prep and prefill."""
     if entry_states and (prep or split is not None or paged_state):
         raise ValueError("only the uncut per-tile prefill stores piece entry states")
     i64 = use_int64_offsets
@@ -328,9 +335,12 @@ def _compile_warmup_forward(
     )
     if checkpoint_dtype is not None:
         name += f"_ckpt_{checkpoint_dtype.__name__.lower()}"
+    if not work_table:
+        name += "_prefill_only"
     return compile_tvm_ffi(
         warmup_forward_host,
         split,
+        work_table,
         prefill_op,
         prep_op,
         tiles_per_head,
@@ -398,6 +408,7 @@ def build_warmup_forward(
     fastmath=True,
     entry_states=None,
     pieces=0,
+    work_table=True,
 ):
     """Compile (persisted per static config: dtypes, dims, the split-K
     geometry, the d_v split, state presence, the int64 ABI) the warmup or uncut forward launch over
@@ -469,6 +480,7 @@ def build_warmup_forward(
         state_align,
         entry_states is not None,
         floating_tensor_dtype(pool),
+        work_table,
     )
     return compiled, facts
 

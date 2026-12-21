@@ -12,8 +12,13 @@ pytest.importorskip("cutlass.cute", reason="the warpdrive backend requires CuTeD
 from attn_gym._backends.arch import cuda_runs_sm100_kernels
 from attn_gym.linear import StateCheckpoints
 from attn_gym.linear._delta_rule.warpdrive import work_tables
-from attn_gym.linear._delta_rule.warpdrive.bundles import gdn_chain_forward, gdn_warmup_forward
-from attn_gym.linear._delta_rule.warpdrive.drivers import gdn
+from attn_gym.linear._delta_rule.warpdrive.bundles import (
+    gdn_chain_forward,
+    gdn_warmup_forward,
+    kda_chain_forward,
+    kda_warmup_forward,
+)
+from attn_gym.linear._delta_rule.warpdrive.drivers import gdn, kda
 from attn_gym.linear._delta_rule.warpdrive.drivers.plan import PieceTable, PlanRule, dead_zone
 from attn_gym.linear._delta_rule.warpdrive.piece_chain import min_piece_slots
 from attn_gym.testing import (
@@ -24,12 +29,13 @@ from attn_gym.testing import (
     zero_replay_state,
 )
 from attn_gym.testing.gdn import device_plan_picks_chain
+from attn_gym.testing.kda import make_gaussian_kda_inputs
 
 pytestmark = pytest.mark.skipif(not cuda_runs_sm100_kernels(), reason="warpdrive requires an SM100-family GPU")
 
 WARPDRIVE = {"backend": "warpdrive"}
 DEVICE_PLAN = {"backend": "warpdrive", "device_plan": True}
-FAMILIES = {"gdn": gdn}
+FAMILIES = {"gdn": gdn, "kda": kda}
 HEADS, TOKENS = 8, 12288
 # Eight sequences of eight heads: two SMs per sequence and head on 148- and 152-SM GPUs. The rule
 # chains the skewed pack (with an empty sequence) and leaves the balanced one uncut.
@@ -54,6 +60,8 @@ def require_flip(family, chained=SKEWED, uncut=BALANCED, dim=128, heads=HEADS) -
 
 def make_inputs(family, dim=128, tokens=TOKENS, heads=HEADS, key_heads=None):
     """Slow gates keep every piece's entry state in its outputs, so the two plans round apart."""
+    if family == "kda":
+        return make_gaussian_kda_inputs(tokens, heads, gate_scale=0.01)
     return make_gdn_test_inputs(
         tokens, key_heads=key_heads or heads // 2, value_heads=heads, key_dim=dim, gate_pattern="near_zero",
         value_scale=1.0, sigmoid_beta=True,
@@ -122,7 +130,7 @@ def dense_call(family, dim=128, *, stateful=True, final=True, heads=HEADS, lengt
     return cu, call
 
 
-@pytest.mark.parametrize(("family", "dim", "stateful"), [("gdn", 128, False), ("gdn", 64, True)])
+@pytest.mark.parametrize(("family", "dim", "stateful"), [("gdn", 128, False), ("gdn", 64, True), ("kda", 128, False)])
 @torch.no_grad()
 def test_dense_replays(family, dim, stateful) -> None:
     check_flips(family, *dense_call(family, dim, stateful=stateful), dim=dim, stateful=stateful)
@@ -139,10 +147,12 @@ def test_deterministic_mode(family, deterministic_algorithms) -> None:
 @pytest.mark.parametrize("family", FAMILIES)
 @torch.no_grad()
 def test_padded_pack_past_a_span_step(family) -> None:
-    """The 132 active chunks chain in four 33-chunk slots, though the capacity would give spans of
-    34. The nearly balanced replay has unequal chunk counts, so the forced uncut table sorts by
-    length while the device plan keeps input order."""
+    """The active chunks chain at a shorter span than the capacity's. The nearly balanced GDN pack has
+    unequal chunk counts, so its forced uncut table sorts by length while the device plan keeps
+    input order. The KDA pack fills the wave without the shared prep."""
     heads, chained, uncut = 32, (8448, 0), (4223, 4225)
+    if family == "kda":
+        heads, chained, uncut = num_sm() // 8, (12288, 0, 0, 0), (3071, 3073, 3072, 3072)
     cu, call = dense_call(family, heads=heads, lengths=chained, padding=64)
     check_flips(family, cu, call, heads=heads, packs=(chained, uncut, chained))
 
@@ -153,6 +163,8 @@ def test_padded_pack_past_a_span_step(family) -> None:
         ("gdn", 128, torch.float32, False),
         ("gdn", 64, torch.bfloat16, False),
         ("gdn", 128, torch.float32, True),
+        ("kda", 128, torch.bfloat16, False),
+        ("kda", 128, torch.float32, True),
     ],
 )
 @torch.no_grad()
@@ -254,11 +266,15 @@ def test_two_calls_in_one_graph_decide_separately() -> None:
 
 @pytest.mark.parametrize("family", FAMILIES)
 def test_captured_training_step_keeps_gradients(family) -> None:
-    """The option changes only the forward's plan: gradients match the step without the option."""
+    """The option changes only GDN's forward plan: gradients match the step without the option. KDA
+    exact recomputation keeps the host forward too: its two-piece backward reads the uncut scan's
+    entry states."""
     _, chunk = paged_operations(family)
-    tokens = TOKENS
+    tokens = 16384 if family == "kda" else TOKENS
     skewed, balanced = (tokens - sum(SKEWED[1:]), *SKEWED[1:]), (tokens // 8,) * 8
     require_flip(family, skewed, balanced)
+    if family == "kda":
+        assert kda.saved_state_rows(tokens, len(skewed), HEADS, 128, "cuda") == 2 * len(skewed)
     inputs = tuple(t.requires_grad_() for t in make_inputs(family, tokens=tokens))
     cu, cotangent = cumulative_sequence_offsets(skewed), torch.randn_like(inputs[2])
 
@@ -274,7 +290,8 @@ def test_captured_training_step_keeps_gradients(family) -> None:
         cu.copy_(cumulative_sequence_offsets(lengths))
         graph.replay()
         output, *gradients = step(WARPDRIVE)
-        output = run_plan(family, picks_chain(family, lengths), forward, len(lengths))
+        if family == "gdn":
+            output = run_plan(family, picks_chain(family, lengths), forward, len(lengths))
         assert_bitwise(actual, (output, *gradients), f"{lengths}")
 
 
@@ -337,6 +354,8 @@ def test_dead_zone_shapes_add_no_compile_keys(family) -> None:
     require_flip(family)
     _, chunk = paged_operations(family)
     warmup, chain = gdn_warmup_forward, gdn_chain_forward
+    if family == "kda":
+        warmup, chain = kda_warmup_forward, kda_chain_forward
     caches = (work_tables.compile_work_table, warmup._compile_warmup_forward, chain._compile_chain_forward)
     inputs = make_inputs(family, tokens=TOKENS + 1024)
 
@@ -345,8 +364,14 @@ def test_dead_zone_shapes_add_no_compile_keys(family) -> None:
         cu = cumulative_sequence_offsets(lengths)
         capture(lambda: chunk(*(t[:, :tokens] for t in inputs), cu_seqlens=cu, kernel_options=DEVICE_PLAN))
 
-    packs = ((TOKENS, 0, 1, 63, 64, 65, 100, 7), (1600,) * 7, (TOKENS, 17, 0, 0, 0, 0, 0), (600,) * 9)
-    others = [pack for pack in packs if dead_zone(len(pack), HEADS, num_sm())]
+    def shares_prep(lengths) -> bool:
+        """KDA's shared prep is its own specialization, chosen by the sequence count."""
+        return family == "kda" and len(lengths) * HEADS <= int(kda.PREP_TILE_FRACTION * num_sm())
+
+    packs = (
+        (TOKENS, 0, 1, 63, 64, 65, 100, 7), (1500,) * 8, (1600,) * 7, (TOKENS, 17, 0, 0, 0, 0, 0), (600,) * 9,
+    )  # fmt: skip
+    others = [p for p in packs if dead_zone(len(p), HEADS, num_sm()) and shares_prep(p) == shares_prep(SKEWED)]
     if len(others) < 2:
         pytest.skip("fewer than two other packs are in the dead zone on this GPU")
     capture_pack(SKEWED)
@@ -380,21 +405,15 @@ def test_rejects_invalid_device_plan(family, options, error, match) -> None:
             call(*inputs, kernel_options=options)
 
 
-def test_other_operations_reject_device_plan() -> None:
-    """KDA and the staged GDN path (behind context_parallel_gdn) reject the key as unknown."""
-    from attn_gym.linear import chunk_kda, paged_chunk_kda
+@pytest.mark.parametrize("family", FAMILIES)
+def test_staged_operations_reject_device_plan(family) -> None:
     from attn_gym.linear.gdn import chunk_gdn_prepare
+    from attn_gym.linear.kda import chunk_kda_prepare
 
-    q, k, v, gate, beta = make_inputs("gdn", tokens=128, heads=2, key_heads=2)
-    pool, routes = torch.zeros(2, 2, 128, 128, device="cuda"), torch.ones(1, dtype=torch.int32, device="cuda")
-    kda_gate = gate[..., None].expand(*gate.shape, 128).contiguous()
-    for operation, *args in (
-        (chunk_kda, q, k, v, kda_gate, beta),
-        (paged_chunk_kda, q, k, v, kda_gate, beta, pool, routes),
-        (chunk_gdn_prepare, q, k, v, gate, beta),
-    ):
-        with pytest.raises(ValueError, match=f"unsupported {operation.__name__}.* kernel options: device_plan"):
-            operation(*args, kernel_options=DEVICE_PLAN)
+    prepare = chunk_kda_prepare if family == "kda" else chunk_gdn_prepare
+    inputs = make_inputs(family, tokens=128, heads=2, key_heads=2)
+    with pytest.raises(ValueError, match=f"unsupported chunk_{family}_prepare.* kernel options: device_plan"):
+        prepare(*inputs, kernel_options=DEVICE_PLAN)
 
 
 @pytest.mark.parametrize("family", FAMILIES)
@@ -409,12 +428,16 @@ def test_split_backward_is_allowed(family) -> None:
 def test_raw_operators(family, permuted) -> None:
     """opcheck with the flag set, and the conflicts the operators themselves reject."""
     from attn_gym.linear.gdn.impl import warpdrive_ops as gdn_ops
+    from attn_gym.linear.kda.impl import warpdrive_ops as kda_ops
 
     dense, paged, tail = (
         gdn_ops.chunk_gdn_warpdrive_packed_fwd_op,
         gdn_ops.chunk_gdn_warpdrive_packed_fwd_paged_op,
         (0,),
     )
+    if family == "kda":
+        dense, paged = kda_ops.chunk_warpdrive_packed_fwd_op, kda_ops.chunk_warpdrive_packed_fwd_paged_op
+        tail = (True, False, "bf16", False, 0)
     inputs = small_inputs(family)
     if permuted:
         inputs = tuple(x.movedim(1, -1).contiguous().movedim(-1, 1) for x in inputs)

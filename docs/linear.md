@@ -211,31 +211,33 @@ necessarily the final state ([Replay-backed chunk decode](#replay-backed-chunk-d
 
 #### Device plan choice
 
-Warpdrive plans a GDN forward from the packed shape (`T`, sequence count, heads and SM count),
-not from the sequence lengths. At two SMs per sequence and head that shape cannot decide: a
+Warpdrive plans GDN and KDA forwards from the packed shape (`T`, sequence count, heads and SM
+count), not from the sequence lengths. At two SMs per sequence and head that shape cannot decide: a
 skewed pack runs faster as a length-aware piece chain, a balanced pack of the same shape as the
-uncut scan, and the default runs the uncut scan there (except for training forwards long enough
+uncut scan, and the default runs the uncut scan there (except for GDN training forwards long enough
 to pair their chain with the backward's). CUDA-graph replays of a variable-length step keep one
 shape while their `cu_seqlens` change, so the host cannot choose per replay.
 
 `kernel_options={"backend": "warpdrive", "device_plan": True}` lets each replay choose. It is
 opt-in and capture-only:
 
-- `chunk_gdn` and `paged_chunk_gdn` accept it, with or without state checkpoints, `out=`,
-  entry and final states, and under `torch.compile`. `chunk_gdn` chooses per replay with
-  `mode="reduce-overhead"`. That mode skips CUDA graphs for a paged call that updates a state pool
-  passed as an argument, which then runs the host plan; capture such calls with
-  `torch.cuda.graph` instead. It requires the explicit warpdrive backend and rejects
-  `batch_invariant` and `split_forward`.
-  KDA, `chunk_gdn_prepare` and context parallelism reject it as an unknown option.
-- With `replay_state`, `paged_chunk_gdn` chooses on device for its prefix pack of completed
-  chunks, whose lengths change with each replay. The decode and tail packs hold at most one chunk
-  per sequence, never chain, and run as without the option.
+- `chunk_gdn`, `chunk_kda` and their paged variants accept it, including under `torch.compile`.
+  Unpaged calls choose per replay with `mode="reduce-overhead"`. That mode skips CUDA graphs for a
+  paged call that updates a state pool passed as an argument, which then runs the host plan;
+  capture such calls with `torch.cuda.graph` instead. Unpaged calls support initial and final
+  states; paged calls support checkpoints and `out=`. It requires the explicit warpdrive backend
+  and rejects `batch_invariant` and `split_forward`. Staged calls and context parallelism reject
+  it as an unknown option.
+- `chunk_kda` with `exact_recompute=True` (the default when autograd records it) keeps the
+  host plan. A chain backward can rely on the uncut forward's saved piece entry states, which
+  a length-aware chain would not produce. Paged KDA has no backward and ignores that option.
+- With `replay_state`, only the prefix pack of completed chunks can choose on device. Decode
+  and tail packs hold at most 64 tokens per sequence and never chain.
 - Under capture, on packs where the chain can win, the graph holds both plans. The work-table
   kernel decides from `cu_seqlens` on every replay and sets the condition of a CUDA-graph IF node
-  around the chain; on a chain pick the uncut scan beside it finds no work. Calls without
-  `cu_seqlens` keep the default plan: their rows have equal lengths in every replay. Other shapes, and
-  every eager call, run the default plan: eager calls accept and ignore the option.
+  around the chain; on a chain pick the uncut scan and any shared KDA prep find no work. Calls
+  without `cu_seqlens` keep the default plan: their rows have equal lengths in every replay. Other
+  shapes, and every eager call, run the default plan: eager calls accept and ignore the option.
 - An eager warmup therefore cannot compile the plans the graph selects on device, so the first
   capture compiles any that the on-disk compile cache does not hold yet. CUDA allows loading
   modules during capture; expect a slower first capture on a cold cache.
@@ -243,13 +245,20 @@ opt-in and capture-only:
   that plan forced. An uncut pick is bit-identical to the call without the option; a chain pick
   rounds differently, within the usual reference bounds. The option leaves the backward and the
   saved-state policy alone, so gradients match for the same incoming cotangents.
-- On a B300 (148 SMs, BF16 inputs, D=128, FP32 state, 8K–32K tokens; Modal run
+- For GDN on a B300 (148 SMs, BF16 inputs, D=128, FP32 state, 8K–32K tokens; Modal run
   dpgdn-20261218-194202-33e3ac03b5 on 2026-12-18, an earlier revision of the commit that added
   the option, which still stored a plan flag), the median cost over the faster forced plan was
   2.05 us dense and 1.52 us paged on balanced, uncut picks, and 20.37 us dense and 16.96 us
   paged on chain picks. The latter still saved 39–522 us per call over the default uncut
   scan. A shared GB300 (152 SMs) gave similar medians: 2.01/2.21 us for uncut and
   20.29/16.74 us for chain (dense/paged).
+- For KDA on the same B300 configuration (8, 16 and 32 heads, 8K and 32K tokens; Modal run
+  kdadp-final-20261221-123304-187c2b918a on 2026-12-21), only 32K packs gained. One full sequence
+  among empty ones ran 2.4–2.5x faster than the default at 8 heads and 1.6x at 16, and about
+  even at 32. The margin, calibrated on these 148 SMs, avoids every slower chain measured but
+  gives up every faster one at 8K. Where the graph holds both plans, an uncut pick costs about
+  4 us (at most 6.2 us). That is 5–6% on a balanced 8K pack with 8 heads, a shape that never
+  chained in these runs; 8K packs with 16 or 32 heads skip the device choice and its cost.
 - The cost includes work-table construction, state setup and branch scheduling, not just the
   IF node. At D=128 the chain must clear a margin for dispatch cost and model error. For
   example, with 32 value heads and two sequences, the host leaves an 8192-token pack uncut
@@ -870,6 +879,11 @@ backward computes the exact unsplit recurrence's gradient rather than the deriva
 forward. The
 implementation chooses the split count from the input geometry; no public split-size knob is
 exposed. Split schedules currently require a no-state call, so context parallelism never uses them.
+
+For skewed packs, `kernel_options={"backend": "warpdrive", "device_plan": True}` lets each
+CUDA-graph replay choose between the uncut scan and the length-aware chain from `cu_seqlens`
+([Device plan choice](#device-plan-choice)). The option leaves eager calls and exact
+recomputation on the host plan.
 
 Without replay, warpdrive `paged_chunk_kda` plans like `chunk_kda`, with or without state
 checkpoints. Given the same pack, FP32 entry states, math options and preparation plan, the

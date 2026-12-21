@@ -254,18 +254,19 @@ def test_work_table_reuses_one_compile_across_runtime_shapes():
 # ---- device plan -------------------------------------------------------------------------------
 
 
-def plan_rule(dim):
-    from attn_gym.linear._delta_rule.warpdrive.drivers import gdn
+def plan_rule(dim, family="gdn"):
+    from attn_gym.linear._delta_rule.warpdrive.drivers import gdn, kda
     from attn_gym.linear._delta_rule.warpdrive.drivers.plan import PlanRule
 
-    return PlanRule(gdn.CHAIN_COST_FWD[dim], num_sms(), 64)
+    driver = kda if family == "kda" else gdn
+    return PlanRule(driver.CHAIN_COST_FWD[dim], num_sms(), driver.B_T)
 
 
 def run_device_plan(lens, heads, rule, tokens=None, tiles=1, **kwargs):
     """The table of a device plan over a ``heads``-head pack whose uncut plan runs ``tiles`` d_v
     tiles per head; ``tokens`` past the lengths pads ``cu_seqlens`` as a CUDA-graph capacity does."""
     tokens = sum(lens) if tokens is None else tokens
-    return run_uncut(cu_of(lens), heads * tiles, 64, plan=rule, plan_heads=heads, tokens=tokens, **kwargs)
+    return run_uncut(cu_of(lens), heads * tiles, rule.b_t, plan=rule, plan_heads=heads, tokens=tokens, **kwargs)
 
 
 def device_plan_packs(rule):
@@ -286,9 +287,9 @@ def device_plan_packs(rule):
     for num_seqs in (2, 4):
         heads_in_zone = [h for h in range(1, sms) if dead_zone(num_seqs, h, sms)]
         for heads in (heads_in_zone[0], heads_in_zone[-1]):
-            packs = [[64 * c, *[0] * (num_seqs - 1)] for c in range(400)]
+            packs = [[rule.b_t * c, *[0] * (num_seqs - 1)] for c in range(25600 // rule.b_t)]
             picks = [device_plan_picks_chain(rule, pack, heads) for pack in packs]
-            flips = [c for c in range(1, 400) if picks[c] != picks[c - 1]][:3]
+            flips = [c for c in range(1, len(picks)) if picks[c] != picks[c - 1]][:3]
             cases += [(packs[i], heads, None) for i in dict.fromkeys(i for c in flips for i in (c - 1, c))]
     gen = torch.Generator().manual_seed(0)
     for _ in range(100):
@@ -299,18 +300,31 @@ def device_plan_packs(rule):
     return cases
 
 
-@pytest.mark.parametrize("dim", [64, 128])
-def test_device_plan_table_follows_the_rule(dim):
+@pytest.mark.parametrize(("family", "dim"), [("gdn", 64), ("gdn", 128), ("kda", 128)])
+def test_device_plan_table_follows_the_rule(family, dim):
     """Block 0 builds the uncut table, or where the rule picks the chain an empty one with the
     scheduler zeroed. A chain pick shows as an empty table where the uncut table has items."""
-    rule = plan_rule(dim)
+    rule = plan_rule(dim, family)
     tiles = dim // 64  # the dead zone's d_v split: the table takes tiles, the rule prices heads
     picked = set()
     for lens, heads, tokens in device_plan_packs(rule):
-        items, count, sched = run_device_plan(lens, heads, rule, tokens, tiles)
-        n, rows = uncut_reference(cu_of(lens), heads * tiles, 64)
-        assert sched.tolist() == [0] * 4
+        cu = cu_of(lens)
         chain = device_plan_picks_chain(rule, lens, heads)
+        prep = {}
+        if family == "kda":
+            # Prep claims descriptor slots by row count, independently of work_count.
+            chunks = chunk_rows_reference(cu, rule.b_t)
+            prep_rows = torch.full((len(chunks) + 1, 4), SENTINEL, dtype=torch.int32, device="cuda")
+            row_count = torch.full((1,), SENTINEL, dtype=torch.int32, device="cuda")
+            prep = {"rows": prep_rows, "row_count": row_count, "rows_b_t": rule.b_t}
+        items, count, sched = run_device_plan(lens, heads, rule, tokens, tiles, **prep)
+        if prep:
+            expected = [] if chain else chunks
+            assert row_count.item() == len(expected)
+            assert prep_rows[: len(expected)].tolist() == expected
+            assert (prep_rows[len(expected) :] == SENTINEL).all()
+        n, rows = uncut_reference(cu, heads * tiles, rule.b_t)
+        assert sched.tolist() == [0] * 4
         if n:
             picked.add(chain)
         if chain:
@@ -321,12 +335,15 @@ def test_device_plan_table_follows_the_rule(dim):
 
 
 @pytest.mark.parametrize("checked", [False, True])
-def test_device_plan_table_ptx(tmp_path, checked):
+@pytest.mark.parametrize("family", ["gdn", "kda"])
+def test_device_plan_table_ptx(tmp_path, checked, family):
     """Both builds use the driver setter and remain analyzable across that call."""
     from attn_gym.warpdrive.ptx_check import capture_ptx, check_bulk_copies, check_tcgen05_sync, read_ptx
 
     with capture_ptx(tmp_path) as out:
-        wt().compile_work_table.__wrapped__(False, 64, num_sms(), True, False, 0, False, checked, plan_rule(128))
+        rule = plan_rule(128, family)
+        rows_b_t = rule.b_t if family == "kda" else 0
+        wt().compile_work_table.__wrapped__(False, rule.b_t, num_sms(), True, False, rows_b_t, False, checked, rule)
     (path,) = out.glob("*.ptx")
     ptx = read_ptx(path)
     assert "cudaGraphSetConditional" in ptx
@@ -346,6 +363,23 @@ def test_checked_device_plan_table_agrees():
     ]:
         for x, y in zip(run_device_plan(lens, heads, rule), run_device_plan(lens, heads, rule, checked=True)):
             assert torch.equal(x, y)
+
+
+def test_checked_device_plan_prep_rows_agree():
+    """The index-checked build also emits KDA's prep rows, or zeroes their count on a chain."""
+    rule = plan_rule(128, "kda")
+    picks = set()
+    for lens in ([32768, 0], [16384, 16001]):
+        picks.add(device_plan_picks_chain(rule, lens, 32))
+        results = []
+        for checked in (False, True):
+            rows = torch.full((sum(lens) // rule.b_t + 3, 4), SENTINEL, dtype=torch.int32, device="cuda")
+            row_count = torch.full((1,), SENTINEL, dtype=torch.int32, device="cuda")
+            table = run_device_plan(lens, 32, rule, rows=rows, row_count=row_count, rows_b_t=rule.b_t, checked=checked)
+            results.append((*table, rows, row_count))
+        for unchecked, checked in zip(*results, strict=True):
+            assert torch.equal(unchecked, checked)
+    assert picks == {False, True}
 
 
 def test_device_plan_table_reuses_one_compile_across_dead_zone_shapes():

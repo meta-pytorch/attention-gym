@@ -552,9 +552,10 @@ def test_only_a_recorded_forward_stores_entry_states(monkeypatch) -> None:
     forward_op = impl.chunk_warpdrive_packed_fwd_op
 
     def recording_op(*args):
-        if args[-1]:  # entry_rows
-            stores.append(args[-1])
-        return forward_op(*args)
+        result = forward_op(*args)
+        if result[2].numel():  # the piece entry states
+            stores.append(result[2].shape[0])
+        return result
 
     monkeypatch.setattr(impl, "chunk_warpdrive_packed_fwd_op", recording_op)
     leaves = clone_kda_inputs(inputs, requires_grad=True)

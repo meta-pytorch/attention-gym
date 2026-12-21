@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Forward launches shared by the warpdrive drivers."""
+"""Forward launches shared by the warpdrive GDN and KDA drivers."""
 
 from __future__ import annotations
 
@@ -52,6 +52,9 @@ def capture_device_plan(
     has_initial_state: torch.Tensor | None,
     run_uncut: Callable[[], None],
     run_chain: Callable[[], None],
+    *,
+    prep_rows: torch.Tensor | None = None,
+    prep_row_count: torch.Tensor | None = None,
 ) -> None:
     """Capture both launches, with the deciding table as their common predecessor.
 
@@ -59,10 +62,11 @@ def capture_device_plan(
     Under CUDA-graph capture with ``device_plan``, a dead-zone pack that might chain
     (``ForwardPlan.device_chain``) captures both plans, and each replay runs one. The work table
     launches alone: it decides from cu_seqlens (NOTE [Device plan rule] in plan.py), sets the
-    condition of an IF node that depends on it, and on a chain leaves the uncut table empty, so
-    the uncut prefill beside the IF node claims no work (nor descriptor slots, which the chain
-    shares). The IF body holds the ordinary chain launch (``chain_launch``, with the paged seed
-    gather and scatter), which the graph skips on an uncut pick.
+    condition of an IF node that depends on it, and on a chain leaves the uncut table and KDA's
+    prep rows empty, so the uncut prep and prefill beside the IF node claim no work (nor
+    descriptor slots, which the chain shares). The IF body holds the ordinary chain launch
+    (``chain_launch``, with the paged seed gather and scatter), which the graph skips on an uncut
+    pick.
 
     Every buffer of both plans is allocated before the work table launches: ``GraphIf.fork`` takes
     the stream's last node as the decision, and the body may not allocate. Uncut leaves the final
@@ -82,6 +86,9 @@ def capture_device_plan(
             work_count,
             n_heads_out=heads_out * plan.tiles_per_head,
             b_t=rule.b_t,
+            rows=prep_rows,
+            row_count=prep_row_count,
+            rows_b_t=rule.b_t if prep_rows is not None else 0,
             # The dead zone fits even the two d_v tiles in one wave. Keep compacted
             # sequence/head order: sorting by length cannot shorten that wave.
             num_ctas=plan.num_sm,
@@ -121,8 +128,12 @@ def chain_launch(
     state_indices: torch.Tensor | None,
     has_initial_state: torch.Tensor | None,
 ) -> Callable[[], None]:
-    """Bind the allocation-free chain launch, including the paged gather and scatter (NOTE [Paged
-    piece chain] in ``triton.paged_state``)."""
+    """Bind the allocation-free chain launch, including the paged gather and scatter.
+
+    NOTE [Paged piece chain]: the state chain consumes the gathered dense FP32 seeds before
+    the prefill writes final states into the same buffer. The scatter publishes those states
+    through the routes and zeroes null routes' output rows.
+    """
     heads_out = gate.shape[1]
     num_seqs = cu_seqlens.shape[0] - 1
 

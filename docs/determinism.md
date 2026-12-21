@@ -246,8 +246,8 @@ for the selection rule. Set `kernel_options={"backend": "fused"}` to use Triton 
   respectively. GDN uses 64-token chunks on both but rounds differently in the two kernels.
 - **CUDA-graph replay: bitwise** for the same inputs. A graph captured at a larger capacity
   keeps the plan of its captured shape, so its replays need not match an eager call at the
-  replayed size bit for bit. With GDN's `device_plan` option, replays of some packed shapes
-  choose their plan from `cu_seqlens` instead
+  replayed size bit for bit. With `device_plan`, GDN and KDA replays of some packed
+  shapes choose their plan from `cu_seqlens` instead
   ([Device plan choice](linear.md#device-plan-choice)).
 
 
