@@ -32,9 +32,12 @@ Use this workflow whenever adding a backend under `attn_gym/linear/<variant>/imp
 3. **CuTeDSL or external implementation:** use a private registered operator
    (`torch.library.define`/`impl`, below) when the launcher cannot be traced correctly.
 
-The documented public function remains an ordinary Python function that owns semantic validation,
-mode selection, and backend dispatch. Compiling only a private launcher does not prove that the
-public operation is compile-friendly.
+The documented public function remains an ordinary Python function that owns argument types,
+`kernel_options`, mode selection and backend dispatch. The forward operator owns the operand
+checks: its CUDA implementation and its fake call one shared function ("Check Inputs Once" in
+`AGENTS.md`; `check_packed_forward` in `attn_gym/linear/_delta_rule/operand_layout.py` is the
+reference shape). Compiling only a private launcher does not prove that the public operation is
+compile-friendly.
 
 ## Operator boundary CPU overhead
 
@@ -202,6 +205,9 @@ The fake implementation describes output metadata without running the kernel. It
   contiguous offsets writes the wrong elements;
 - avoid reading tensor values, storage, data pointers, or calling `.item()`;
 - use symbolic shape arithmetic rather than data-dependent Python branches.
+
+When an existing operator's output dtype or strides change, also give it a new name (`_v2`):
+Inductor's on-disk cache does not key on fakes (see Failure triage).
 
 For genuinely data-dependent output dimensions, use `torch.library.get_ctx()` and
 `new_dynamic_size()` rather than inspecting input data.
