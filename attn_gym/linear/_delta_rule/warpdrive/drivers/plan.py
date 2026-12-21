@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Plans and scratch buffers shared by the GDN and KDA drivers.
+"""Plans, scratch buffers and kernel operands shared by the GDN and KDA drivers.
 
-Everything here is a pure function of one call's shapes and device. The plan schemes are
-memoized on the full shape (and SM count); a call's scratch buffers are views of one allocation
-(``carve``). The compiled launches are cached by the kernel builders on their static
+The plans and scratch buffers are pure functions of one call's shapes and device. The plan
+schemes are memoized on the full shape (and SM count); a call's scratch buffers are views of one
+allocation (``carve``). The compiled launches are cached by the kernel builders on their static
 configuration.
 """
 
@@ -18,6 +18,7 @@ from typing import NamedTuple
 import torch
 
 from attn_gym._backends.arch import get_device_properties
+from attn_gym._backends.cute.utils import align_tensor_base
 from attn_gym.warpdrive.primitives.ragged_tma import DESCRIPTOR_WORDS, tma_slot_rows
 
 from ..piece_chain import (
@@ -178,6 +179,13 @@ def _scratch_layout(specs: tuple[Spec | None, ...]) -> tuple[int, tuple]:
         layout.append((dtype, shape, tuple(reversed(strides)), start // dtype.itemsize))
         end = start + math.prod(shape) * dtype.itemsize
     return -(-end // SCRATCH_ALIGN) * SCRATCH_ALIGN, tuple(layout)
+
+
+def kernel_operands(*tensors: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    """The operands as the kernels read them: detached from autograd, which never differentiates
+    them (inference operands arrive untracked and skip the alias), on 16-byte aligned bases
+    (``align_tensor_base``)."""
+    return tuple(align_tensor_base(t.detach() if t.requires_grad else t) for t in tensors)
 
 
 def int32(n: int, device) -> torch.Tensor:

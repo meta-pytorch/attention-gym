@@ -35,6 +35,7 @@ from .plan import (
     carve,
     chain_buffers,
     counters,
+    kernel_operands,
     saved_rows,
     saved_rows_bound,
     saved_state_views,
@@ -132,7 +133,7 @@ def kda_forward(
     ``kda_backward`` pairs the same plans to read them; otherwise the buffer is left untouched.
     """
     paged = state_indices is not None
-    q, k, v, gate, beta, cu_seqlens = (align_tensor_base(t.detach()) for t in (q, k, v, gate, beta, cu_seqlens))
+    q, k, v, gate, beta, cu_seqlens = kernel_operands(q, k, v, gate, beta, cu_seqlens)
     if paged:
         if initial_state is None or output_final_state or split:
             raise ValueError("paged KDA needs a state pool and no final state or split schedule")
@@ -411,9 +412,7 @@ def kda_backward(
     derivative nor the composed BT64 cumulative-gate reverse scan is needed here. The bprop
     stores dq/dk/dv per output (gate) head; grouped q/k/v heads are summed over their groups.
     """
-    q, k, v, gate, beta, d_output, cu_seqlens = (
-        align_tensor_base(t.detach()) for t in (q, k, v, gate, beta, d_output, cu_seqlens)
-    )
+    q, k, v, gate, beta, d_output, cu_seqlens = kernel_operands(q, k, v, gate, beta, d_output, cu_seqlens)
     initial_state = None if initial_state is None else align_tensor_base(initial_state.detach())
     d_final_state = None if d_final_state is None else align_tensor_base(d_final_state.detach())
     tokens, _, dim_k = q.shape

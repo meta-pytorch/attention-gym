@@ -13,7 +13,6 @@ from dataclasses import replace
 
 import torch
 
-from attn_gym._backends.cute.utils import align_tensor_base
 from attn_gym._cu_seqlens import validate_packed_offsets
 from attn_gym.linear._delta_rule.triton.group_sum import group_sum
 from attn_gym.linear._delta_rule.triton.paged_state import gather_chain_seeds, scatter_paged_states
@@ -34,6 +33,7 @@ from .plan import (
     carve,
     chain_buffers,
     counters,
+    kernel_operands,
     saved_rows,
     saved_rows_bound,
     saved_state_views,
@@ -129,7 +129,7 @@ def gdn_forward(
     written in place of a fresh allocation and returned.
     """
     # The kernels never differentiate.
-    q, k, v, gate, beta, cu_seqlens = (align_tensor_base(t.detach()) for t in (q, k, v, gate, beta, cu_seqlens))
+    q, k, v, gate, beta, cu_seqlens = kernel_operands(q, k, v, gate, beta, cu_seqlens)
     initial_state = None if initial_state is None else initial_state.detach()
     paged = state_indices is not None
     if paged:
@@ -359,9 +359,7 @@ def gdn_backward(
     """
     # Validate the caller's offsets before the alignment copy, which would hide a strided layout.
     validate_packed_offsets(cu_seqlens, q.device, require_cuda=True)
-    q, k, v, gate, beta, d_output, cu_seqlens = (
-        align_tensor_base(t.detach()) for t in (q, k, v, gate, beta, d_output, cu_seqlens)
-    )
+    q, k, v, gate, beta, d_output, cu_seqlens = kernel_operands(q, k, v, gate, beta, d_output, cu_seqlens)
     initial_state = None if initial_state is None else initial_state.detach()
     d_final_state = None if d_final_state is None else d_final_state.detach()
     tokens, key_heads, dim_k = q.shape
