@@ -11,7 +11,6 @@ pytest.importorskip("cutlass.cute", reason="the warpdrive backend requires CuTeD
 
 from attn_gym._backends.arch import cuda_runs_sm100_kernels
 from attn_gym.linear import StateCheckpoints, chunk_gdn, chunk_kda, paged_chunk_gdn, paged_chunk_kda
-from attn_gym.linear._delta_rule.triton import paged_state as triton_paged_state
 from attn_gym.linear._delta_rule.warpdrive import gdn_prefill, kda_prefill
 from attn_gym.linear._delta_rule.warpdrive.bundles import gdn_chain_forward, kda_chain_forward
 from attn_gym.linear._delta_rule.warpdrive.drivers import gdn, kda
@@ -281,27 +280,3 @@ def test_paged_chain_reuses_its_compiles_across_packs(family, triton_compiles) -
     assert after.currsize == before.currsize
     assert after.hits + after.misses == before.hits + before.misses + len(packs) - 1
     assert not triton_compiles, dict(triton_compiles)
-
-
-# Both drivers validate in the shared ``gather_chain_seeds``; each runs two of the four kinds.
-@pytest.mark.parametrize(
-    ("family", "bad"),
-    [("gdn", "extra_routes"), ("kda", "inner_padding"), ("gdn", "mask_dtype"), ("kda", "int64_cu_seqlens")],
-)
-def test_driver_rejects_bad_metadata_before_gather(family, bad, monkeypatch) -> None:
-    driver = FAMILIES[family].driver
-    monkeypatch.setattr(driver.ForwardPlan, "build", lambda *_: driver.ForwardPlan(PieceTable(4), 1, 1))
-    monkeypatch.setattr(triton_paged_state, "gather_paged_states", lambda *_: pytest.fail("unsafe gather"))
-    pool = torch.empty(3, 2, 129 if bad == "inner_padding" else 128, 128, device="cuda")[:, :, :128]
-    routes = torch.ones(3 if bad == "extra_routes" else 2, device="cuda", dtype=torch.int32)
-    mask = torch.ones(2, device="cuda", dtype=torch.bool if bad == "mask_dtype" else torch.uint8)
-    cu = cumulative_sequence_offsets((32, 32))
-    if bad == "int64_cu_seqlens":
-        cu = cu.long()
-    inputs = tuple(t[0] for t in FAMILIES[family].make_inputs((32, 32), 2))
-    paged = {"scale": 128**-0.5, "initial_state": pool, "state_indices": routes, "has_initial_state": mask}
-    with pytest.raises((ValueError, TypeError), match="paged state pool|state_indices|has_initial_state|cu_seqlens"):
-        if family == "kda":
-            kda.kda_forward(*inputs, cu, intra_chunk_dtypes="bf16", **paged)
-        else:
-            gdn.gdn_forward(*inputs, cu, **paged)

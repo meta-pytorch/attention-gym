@@ -30,12 +30,10 @@ def validate_has_initial_state(
     has_initial_state: torch.Tensor | None,
     num_sequences: int,
     device: torch.device,
-    *,
-    dtype: torch.dtype = torch.bool,
 ) -> None:
-    """Validate the public bool mask or its byte-oriented driver ABI."""
+    """Validate the public bool mask."""
     if has_initial_state is not None:
-        validate_sequence_vector("has_initial_state", has_initial_state, num_sequences, device, dtype)
+        validate_sequence_vector("has_initial_state", has_initial_state, num_sequences, device, torch.bool)
 
 
 def validate_state_indices(indices: torch.Tensor, num_sequences: int, device: torch.device) -> None:

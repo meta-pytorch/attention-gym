@@ -22,7 +22,7 @@ from attn_gym.linear._delta_rule.operand_layout import (
     normalize_saved_states,
     normalize_scalar_rows,
 )
-from attn_gym.linear._delta_rule.paged_call import validate_paged_operator_call
+from attn_gym.linear._delta_rule.paged_call import check_paged_operator_call, validate_paged_operator_call
 
 # All results are compact whatever the operand strides: the launchers allocate them so, and
 # reproducing a caller's gapped token rows (V unbound from a fused QKV projection) would cost
@@ -322,7 +322,19 @@ def _packed_fwd_paged_fake(
     checkpoint_slots: Tensor | None = None,
 ) -> None:
     """The pool, checkpoint and output mutations are declared in the schema."""
-    return
+    check_packed_forward("GDN", q, k, value, gate, beta, None, cu_seqlens, scale, False, batch_invariant, False)
+    check_paged_operator_call(
+        q,
+        value,
+        state_cache,
+        state_indices,
+        has_initial_state,
+        cu_seqlens,
+        out,
+        checkpoint_states,
+        checkpoint_positions,
+        checkpoint_slots,
+    )
 
 
 def _compact_gradients(q: Tensor, k: Tensor, value: Tensor, gate: Tensor, beta: Tensor) -> tuple[Tensor, ...]:

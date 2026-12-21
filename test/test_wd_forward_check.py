@@ -11,7 +11,7 @@ import pytest
 import torch
 from torch._subclasses.fake_tensor import FakeTensorMode
 
-from attn_gym.linear import chunk_gdn, chunk_kda
+from attn_gym.linear import chunk_gdn, chunk_kda, paged_chunk_gdn
 from attn_gym.testing import make_paged_test_inputs
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA tensors")
@@ -113,6 +113,49 @@ def test_paged_forward_operator_rejects_malformed_operands(family, monkeypatch) 
     routes = torch.ones(1, dtype=torch.int32, device="cuda")
     call = lambda: op(q, k.half(), value, gate, beta, pool, routes, None, cu, DIM**-0.5, torch.empty_like(value))
     _rejects(module, call, TypeError, "share dtype", monkeypatch)
+
+
+@torch.no_grad()
+def test_plain_warpdrive_paged_call_rejects_unpacked_checkpoints() -> None:
+    """The paged operator receives checkpoints flattened, so the public call checks their container."""
+    q, k, value, gate, beta, _, cu = _operands("gdn").values()
+    pool = torch.zeros(2, HEADS, DIM, DIM, device="cuda")
+    routes = torch.ones(1, dtype=torch.int32, device="cuda")
+    checkpoints = (torch.zeros_like(pool), routes * TOKENS, routes)
+    with pytest.raises(TypeError, match="StateCheckpoints"):
+        paged_chunk_gdn(
+            q,
+            k,
+            value,
+            gate,
+            beta,
+            pool,
+            routes,
+            cu_seqlens=cu,
+            state_checkpoints=checkpoints,
+            kernel_options={"backend": "warpdrive"},
+        )
+
+
+@pytest.mark.parametrize("family", ["gdn", "kda"])
+def test_paged_forward_fake_rejects_malformed_pool(family) -> None:
+    """A compiled plain paged call leaves the pool to the operator, whose fake checks it."""
+    module = importlib.import_module(f"attn_gym.linear.{family}.impl.warpdrive_ops")
+    op = (
+        module.chunk_gdn_warpdrive_packed_fwd_paged_op
+        if family == "gdn"
+        else module.chunk_warpdrive_packed_fwd_paged_op
+    )
+    q, k, value, gate, beta, _, cu = _operands(family).values()
+    pool = torch.zeros(2, HEADS, DIM, DIM // 2, device="cuda")
+    routes = torch.ones(1, dtype=torch.int32, device="cuda")
+    out = torch.empty_like(value)
+    with FakeTensorMode() as mode:
+        q, k, value, gate, beta, pool, routes, cu, out = (
+            mode.from_tensor(t) for t in (q, k, value, gate, beta, pool, routes, cu, out)
+        )
+        with pytest.raises(ValueError, match="paged state pool must have shape"):
+            op(q, k, value, gate, beta, pool, routes, None, cu, DIM**-0.5, out)
 
 
 @pytest.mark.parametrize("family", ["gdn", "kda"])

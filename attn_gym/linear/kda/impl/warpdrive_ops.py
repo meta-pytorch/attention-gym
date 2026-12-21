@@ -17,7 +17,7 @@ from attn_gym.linear._delta_rule.operand_layout import (
     normalize_saved_states,
     normalize_scalar_rows,
 )
-from attn_gym.linear._delta_rule.paged_call import validate_paged_operator_call
+from attn_gym.linear._delta_rule.paged_call import check_paged_operator_call, validate_paged_operator_call
 
 # The non-paged forward. An absent ``initial_state`` is zero; without ``output_final_state`` the
 # final state is empty. ``entry_rows`` sizes the piece entry states a chain backward reads (NOTE
@@ -459,7 +459,19 @@ def _packed_fwd_paged_fake(
     checkpoint_slots=None,
 ):
     """The pool, checkpoint and output mutations are declared in the schema."""
-    return
+    check_packed_forward("KDA", q, k, value, gate, beta, None, cu_seqlens, scale, False, batch_invariant, False)
+    check_paged_operator_call(
+        q,
+        value,
+        state_cache,
+        state_indices,
+        has_initial_state,
+        cu_seqlens,
+        out,
+        checkpoint_states,
+        checkpoint_positions,
+        checkpoint_slots,
+    )
 
 
 def _token_gradients_fake(q, k, value, gate, beta):

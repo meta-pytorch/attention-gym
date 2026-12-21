@@ -15,7 +15,6 @@ from attn_gym._cu_seqlens import validate_cu_seqlens, validate_packed_offsets
 from attn_gym.linear._delta_rule.constants import DEFAULT_CHUNK_SIZE as _CHUNK_SIZE
 from attn_gym.linear._delta_rule.paged_state import (
     PagedState,
-    overlaps_any,
     validate_has_initial_state,
     validate_state_indices,
     validate_state_pool,
@@ -278,12 +277,9 @@ def validate_paged_state(
     state_indices: torch.Tensor,
     has_initial_state: torch.Tensor | None = None,
     checkpoints: StateCheckpoints | None = None,
-    *,
-    read_only_inputs: tuple[torch.Tensor, ...] = (),
 ) -> PagedState:
     """Validate the shared mutable ``[slots, H, V, K]`` pool, its routes and mask, and return them
-    with ``checkpoints`` (validated by the caller) as a ``PagedState``. A caller holding real tensors
-    passes ``read_only_inputs``, which the pool must not alias: the alias check reads data pointers.
+    with ``checkpoints`` (validated by the caller) as a ``PagedState``.
 
     The pool carries one state per value head, so grouped-head callers size ``H`` from ``v``.
     """
@@ -292,10 +288,7 @@ def validate_paged_state(
     validate_state_pool(state_cache, heads=v.shape[2], value_dim=v.shape[-1], key_dim=q.shape[3], device=device)
     validate_state_indices(state_indices, num_sequences, device)
     validate_has_initial_state(has_initial_state, num_sequences, device)
-    state = PagedState(state_cache, state_indices, has_initial_state, checkpoints)
-    if read_only_inputs and overlaps_any(state_cache, read_only_inputs + state.routing):
-        raise ValueError("the paged state pool must not alias read-only inputs")
-    return state
+    return PagedState(state_cache, state_indices, has_initial_state, checkpoints)
 
 
 def replay_pack_capacity(tokens: int, sequences: int) -> int:

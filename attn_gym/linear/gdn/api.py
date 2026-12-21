@@ -274,7 +274,9 @@ def paged_chunk_gdn(
     options = resolve_chunk_kernel_options(kernel_options, SPLIT_OPTION_SPEC, op_name="paged_chunk_gdn")
     if options["split_backward"] or options["split_forward"]:
         raise ValueError("split schedules are not supported by paged_chunk_gdn")
-    validate_gdn_inputs(q, k, v, gate, beta, None, cu_seqlens)
+    backend = resolve_chunk_backend(options["backend"], q)
+    warpdrive_operator = backend == "warpdrive" and replay_state is None
+    validate_gdn_inputs(q, k, v, gate, beta, None, cu_seqlens, warpdrive_operator=warpdrive_operator)
     replay_state = validate_paged_chunk_call(
         q,
         k,
@@ -289,8 +291,8 @@ def paged_chunk_gdn(
         replay_state=replay_state,
         out=out,
         scalar_gate=True,
+        warpdrive_operator=warpdrive_operator,
     )
-    backend = resolve_chunk_backend(options["backend"], q)
     scale = resolve_scale(scale, q.shape[-1])
     gate, beta, _ = cast_to_kernel_dtypes(gate, beta, None)
     if backend == "warpdrive":

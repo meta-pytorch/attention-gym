@@ -375,6 +375,11 @@ def paged_chunk_kda(
     Returns:
         The output in ``q.dtype`` (``out`` when given). ``state_cache`` is advanced in place.
     """
+    options = resolve_kernel_options(kernel_options, op_name="paged_chunk_kda")
+    if options.split_backward or options.split_forward:
+        raise ValueError("split schedules are not supported by paged_chunk_kda")
+    backend = resolve_chunk_backend(options.backend, q)
+    warpdrive_operator = backend == "warpdrive" and replay_state is None
     validate_kda_inputs(
         q,
         k,
@@ -385,6 +390,7 @@ def paged_chunk_kda(
         cu_seqlens,
         op_name="paged_chunk_kda",
         gate_name="gate",
+        warpdrive_operator=warpdrive_operator,
     )
     replay_state = validate_paged_chunk_call(
         q,
@@ -399,16 +405,13 @@ def paged_chunk_kda(
         state_checkpoints=state_checkpoints,
         replay_state=replay_state,
         out=out,
+        warpdrive_operator=warpdrive_operator,
     )
-    options = resolve_kernel_options(kernel_options, op_name="paged_chunk_kda")
     # Replay runs Q/K/V in BF16, so FP16 replay calls resolve the option as their BF16 cast.
     compute_dtype = kernel_dtype(q, k, v) if replay_state is None else torch.bfloat16
     intra_chunk_dtypes = resolve_intra_chunk_dtypes(
         options.intra_chunk_dtypes, compute_dtype, op_name="paged_chunk_kda"
     )
-    if options.split_backward or options.split_forward:
-        raise ValueError("split schedules are not supported by paged_chunk_kda")
-    backend = resolve_chunk_backend(options.backend, q)
     if backend == "warpdrive":
         return _warpdrive_paged_chunk_forward(
             q,

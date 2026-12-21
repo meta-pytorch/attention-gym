@@ -275,14 +275,18 @@ def paged_chunk_forward(
     """Advance selected state-cache slots with the warpdrive KDA kernels, optionally through
     replay-backed decode and prefill; ``batch_invariant`` pins the plans of both. A validated
     caller-owned ``out`` receives the output: the plain paged forward stores into it when the
-    kernels run in its dtype, other paths copy into it."""
+    kernels run in its dtype, other paths copy into it. The plain paged forward operator checks its
+    operands; replay checks the backend before it moves state."""
     require_inference_only(
         (q, k, value, gate, beta, state_cache, *(replay_state or ())),
         "paged_chunk_kda is inference-only; call under torch.no_grad() or torch.inference_mode()",
     )
-    if not torch.compiler.is_compiling():
-        validate_warpdrive_available(q)
-    validate_warpdrive_constraints(q, value)
+    if replay_state is not None:
+        if not torch.compiler.is_compiling():
+            validate_warpdrive_available(q)
+        validate_warpdrive_constraints(q, value)
+    elif not q.is_cuda:  # The operators dispatch only CUDA tensors.
+        raise ValueError("the warpdrive KDA backend requires CUDA tensors")
     options = {"intra_chunk_dtypes": intra_chunk_dtypes, "batch_invariant": batch_invariant}
     return replay_paged_chunk_forward(
         q,
