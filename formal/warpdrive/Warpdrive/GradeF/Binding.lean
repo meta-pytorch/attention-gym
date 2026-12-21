@@ -72,6 +72,18 @@ theorem decoded (v : Variant) : Warpdrive.GradeF.decode (bytes v) = some (kernel
   rw [Warpdrive.GradeF.decode, Parse.parse, split]
   cases v <;> decide +kernel
 
+/-- This mutation removes all EMPTY signals. Check its script at the
+counterexample launch rather than extend the ranked plan to a missing signal. -/
+def noArriveBytes := dropLine "\tmbarrier.arrive.shared.b64 %rd5, [%r8+16], %r32;"
+def noArriveKernel : Program := ptx% (Warpdrive.GradeF.decode noArriveBytes)
+private def noArriveLines := lines% (Parse.lines noArriveBytes)
+
+theorem decodedNoArrive : Warpdrive.GradeF.decode noArriveBytes = some noArriveKernel := by
+  have lines : Parse.lines noArriveBytes = noArriveLines := by
+    rw [noArriveBytes, dropLine, original]; decide +kernel
+  rw [Warpdrive.GradeF.decode, Parse.parse, lines]
+  decide +kernel
+
 #print axioms decoded
 
 end Warpdrive.GradeF

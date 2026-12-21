@@ -66,6 +66,7 @@ its neighbor is zero, and `0xffc00001` is a possible output only for the former.
 | `noFence` | delete `fence.proxy.async.shared::cta` | ¬ RaceFree: same conflict without the reader fence |
 | `noGuard` | delete the first-lap skip branch | ¬ Defined: parity 1 on fresh EMPTY |
 | `noFlip` | delete producer phase XOR | ¬ Defined: parity 1 on first reuse before EMPTY completes |
+| `noArrive` | delete the EMPTY arrival (line 139) | ¬ Terminates: [fair infinite polling](Warpdrive/GradeF/NoArrive.lean) after all enabled work retires |
 | `wrongElement` | original bytes, request element 1092 | ¬ Correct: the load samples 1093 |
 
 Run `timeout 180s lake build` here. The `#print axioms` checks for `verified` and the controls
