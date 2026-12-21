@@ -35,8 +35,10 @@ Gather threads publish every ``q``/``k``/``v`` stage via :meth:`SwapABSparseFwdB
 (draining their ``cp.async`` group and emitting warpdrive's derived writer-side ``smem_async``
 commit fence before arriving on the full barrier).
 
-Scores, maxima, sinks and split statistics stay in scaled natural-logit units; only a centered
-difference such as ``score - max`` is multiplied by ``log2(e)`` before ``exp2``.
+Scores, maxima, sinks and split statistics stay in scaled natural-logit units (except
+``store_bwd_stats=True``, which tracks unscaled maxima and scales centered differences by
+``scale * log2(e)`` to match general backward's ``mul.rn.f32`` center); only a centered
+difference is multiplied by ``log2(e)`` before ``exp2``.
 """
 
 from __future__ import annotations
@@ -48,6 +50,7 @@ import cutlass
 import cutlass.utils.blackwell_helpers as sm100_utils
 import torch
 from cutlass import Float32, Int32, Int64, cute
+from cutlass.cute.arch import inline_ptx
 from cutlass.cute.nvgpu import OperandMajorMode, tcgen05
 
 from attn_gym._backends.cute.utils import cute_dtype
@@ -276,6 +279,7 @@ class SwapABSparseFwdBase(WarpSpecialized):
         split: bool = False,
         sink_dtype: str | None = None,
         return_lse: bool = False,
+        store_bwd_stats: bool = False,
     ) -> None:
         """Configure tile geometry, SMEM/TMEM plans, rings, work stream, and N=64 role budgets."""
         self.group = group
@@ -283,6 +287,7 @@ class SwapABSparseFwdBase(WarpSpecialized):
         self.split = split
         self.sink_dtype = None if sink_dtype is None else cute_dtype(sink_dtype).name
         self.return_lse = return_lse
+        self.store_bwd_stats = store_bwd_stats
         self.n = tile_hq_for(group)
         self.head_blocks = -(-group // self.n)
         self.k_tiles = total_k_dim // TILE_K
@@ -692,8 +697,9 @@ class SwapABSparseFwdBase(WarpSpecialized):
                 valid = params.sValid[tidx, mh.index] != 0
                 mh.release()
                 if valid:
-                    for h in cutlass.range_constexpr(n):
-                        scores[h] = scores[h] * params.scale
+                    if cutlass.const_expr(not self.store_bwd_stats):
+                        for h in cutlass.range_constexpr(n):
+                            scores[h] = scores[h] * params.scale
                 else:
                     scores.fill(-Float32.inf)
                 for h in cutlass.range_constexpr(n):
@@ -713,11 +719,17 @@ class SwapABSparseFwdBase(WarpSpecialized):
                         safe = Float32(0.0)
                     params.sMax[tidx] = new
                     params.sMaxSafe[tidx] = safe
-                    params.sAlpha[tidx] = cute.math.exp2((old - safe) * LOG2_E, fastmath=True)
+                    diff = (old - safe) * params.scale if cutlass.const_expr(self.store_bwd_stats) else (old - safe)
+                    params.sAlpha[tidx] = cute.math.exp2(diff * LOG2_E, fastmath=True)
                 self.softmax_sync.sync()
                 probs = cute.make_rmem_tensor(tSrP_layout, cutlass.BFloat16)
                 for h in cutlass.range_constexpr(n):
-                    prob = cute.math.exp2((scores[h] - params.sMaxSafe[h]) * LOG2_E, fastmath=True)
+                    shift = (
+                        (scores[h] - params.sMaxSafe[h]) * params.scale
+                        if cutlass.const_expr(self.store_bwd_stats)
+                        else (scores[h] - params.sMaxSafe[h])
+                    )
+                    prob = cute.math.exp2(shift * LOG2_E, fastmath=True)
                     row_sum[h] = row_sum[h] * params.sAlpha[h] + prob
                     probs[h] = prob.to(cutlass.BFloat16)
                 with p.produce() as ph:
@@ -777,11 +789,24 @@ class SwapABSparseFwdBase(WarpSpecialized):
                 if cutlass.const_expr(self.sink_dtype is not None):  # noqa: SIM102 (static)
                     if owns:
                         sink = params.sink[head].to(Float32)
-                inv, lse = finalize_row_stats(row_max, total, sink, has_sink=self.sink_dtype is not None)
+                scaled_max = row_max
+                if cutlass.const_expr(self.store_bwd_stats):  # noqa: SIM102 (static)
+                    if row_max > -Float32.inf and row_max < Float32.inf:
+                        # Exact rounded scaled center matching wd_general_bwd_preprocess.py.
+                        scaled_max = inline_ptx(
+                            "mul.rn.f32 $0, $1, $2;",
+                            write_only_types=[Float32],
+                            read_only_args=[row_max, params.scale],
+                        )
+                inv, lse = finalize_row_stats(scaled_max, total, sink, has_sink=self.sink_dtype is not None)
                 params.sAlpha[tidx] = inv
                 if cutlass.const_expr(self.return_lse):  # noqa: SIM102 (static)
                     if owns:
                         params.lse[w.row, head] = lse
+                if cutlass.const_expr(self.store_bwd_stats):  # noqa: SIM102 (static)
+                    if owns:
+                        params.bwd_max[w.row, head] = row_max
+                        params.bwd_inv_sum[w.row, head] = inv
         self.softmax_sync.sync()
         for dt in cutlass.range_constexpr(self.d_tiles):
             acc = cute.make_rmem_tensor(vec_layout, Float32)

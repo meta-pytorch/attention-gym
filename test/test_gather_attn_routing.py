@@ -8,6 +8,7 @@ import torch
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 from attn_gym._backends import arch
+from attn_gym.sparse import _warpdrive_routing
 from attn_gym.sparse.gather_attn import Impl, RopePair, api, gather_attn
 from attn_gym.sparse.gather_attn.api import _select_backend
 from attn_gym.sparse.gather_attn.impl import cute
@@ -37,6 +38,11 @@ def cuda_inputs():
 def cutedsl_available(monkeypatch, request):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: request.param)
     monkeypatch.setattr(arch, "cutedsl_targets_rubin", lambda: True)
+    monkeypatch.setattr(
+        _warpdrive_routing,
+        "device_runs_sm100_kernels",
+        lambda device: arch.runs_sm100_kernels(request.param),
+    )
     available = Mock(return_value=True)
     monkeypatch.setattr(cute, "_cutedsl_available", available)
     return available
@@ -231,3 +237,43 @@ torch.testing.assert_close(actual, q)
         text=True,
         timeout=30,
     )
+
+
+@pytest.mark.parametrize(
+    "heads,head_dim", [(32, 192), (64, 256), (65536, 64)], ids=["mqa_d192", "mqa_d256", "mqa_h65536"]
+)
+def test_auto_promotes_bare_shared_mqa_triton_fallbacks_to_cute(cutedsl_available, monkeypatch, heads, head_dim):
+    """Bare BF16 shared-KV MQA at D in {192, 256} or H > 65535 auto-routes to CuTe on SM100/103/107."""
+    with FakeTensorMode():
+        q = torch.empty(1, heads, 8, head_dim, device="cuda", dtype=torch.bfloat16)
+        k = torch.empty(1, 1, 16, head_dim, device="cuda", dtype=torch.bfloat16)
+        idx = torch.empty(1, 8, 4, device="cuda", dtype=torch.int32)
+        launch = Mock(return_value=(q, None))
+        monkeypatch.setattr(api, "fused_gather_attn", launch)
+        assert gather_attn(q, None, k, idx, sliding_window_size=0) is q
+        assert launch.call_args.kwargs["backend"] == "cute"
+
+
+def test_bare_shared_mqa_d256_bwd_recompute_p_false_keeps_triton_auto(cutedsl_available, monkeypatch):
+    """Auto-promotion does not break callers passing bwd_recompute_p=False on bare MQA D=256."""
+    with FakeTensorMode():
+        q = torch.empty(1, 64, 8, 256, device="cuda", dtype=torch.bfloat16)
+        k = torch.empty(1, 1, 16, 256, device="cuda", dtype=torch.bfloat16)
+        idx = torch.empty(1, 8, 4, device="cuda", dtype=torch.int32)
+        launch = Mock(return_value=(q, None))
+        monkeypatch.setattr(api, "fused_gather_attn", launch)
+        gather_attn(q, None, k, idx, sliding_window_size=0, kernel_options={"bwd_recompute_p": False})
+        assert launch.call_args.kwargs["backend"] == "triton"
+
+
+def test_h_gt_65535_grouped_auto_promotes_to_cute(cutedsl_available, monkeypatch):
+    """H > 65535 auto-promotes to CuTe general even for GQA / separate-value inputs."""
+    with FakeTensorMode():
+        q = torch.empty(1, 65536, 1, 64, device="cuda", dtype=torch.bfloat16)
+        k = torch.empty(1, 16, 4, 64, device="cuda", dtype=torch.bfloat16)
+        v = torch.empty(1, 16, 4, 64, device="cuda", dtype=torch.bfloat16)
+        idx = torch.empty(1, 1, 2, device="cuda", dtype=torch.int32)
+        launch = Mock(return_value=(q, None))
+        monkeypatch.setattr(api, "fused_gather_attn", launch)
+        gather_attn(q, None, k, idx, sliding_window_size=0, sparse_v=v)
+        assert launch.call_args.kwargs["backend"] == "cute"

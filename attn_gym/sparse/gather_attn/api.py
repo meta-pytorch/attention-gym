@@ -18,8 +18,14 @@ from attn_gym.types import (
     validate_kernel_options,
 )
 
+from .._warpdrive_routing import general_unsupported_reason, is_mla_cute_shape
 from .impl import gather_attn as fused_gather_attn
-from .impl.routing import require_grouped_schedule, uses_grouped_schedule
+from .impl.routing import (
+    grouped_schedule_violation,
+    require_grouped_schedule,
+    shared_kv_schedule_supported,
+    uses_grouped_schedule,
+)
 
 
 class RopePair(NamedTuple):
@@ -47,8 +53,9 @@ class GatherAttnKernelOptions(TuningOptions, total=False):
 
     bwd_recompute_p: bool
     """Defaults to ``True``: CuTe backward recomputes attention probabilities. ``False`` saves
-    them in forward instead (BF16, tokens x heads x keys, with backend padding). Triton always
-    recomputes and ignores this option."""
+    them in forward instead (BF16, tokens x heads x keys, with backend padding) on the dedicated
+    CuTe MLA path; general CuTe training requires ``True``. Triton always recomputes and ignores
+    this option."""
 
     rescale_threshold: float
     """Maximum rise in log2 units before eligible CuTe inference rescales its accumulator.
@@ -347,8 +354,9 @@ def gather_attn(
             tensor or pair matching query's form. The latent shape is
             (batch_size, kv_heads, sparse_sequence_length, latent_dim); the paired
             RoPE shape has the same leading dimensions and query's rope_dim.
-            sparse_sequence_length may be zero. Fused paired inputs with nonzero
-            rope_dim require kv_heads=1. Zero-width pairs support the same KV head
+            sparse_sequence_length may be zero. Triton paired inputs with nonzero
+            rope_dim require kv_heads=1; SM100-family CuTe general gather supports paired
+            GQA/MQA with 64-aligned widths up to 256 and rope_dim in {64, 128}. Zero-width pairs support the same KV head
             counts as bare inputs, including grouped heads under the ``sparse_v`` limits.
             The reference allows any kv_heads dividing num_heads. See docs/sparse.md for
             backend-specific dtype, shape, and layout limits.
@@ -411,12 +419,12 @@ def gather_attn(
         sparse_v: Values for the indexing branch, matching the batch, heads and tokens of sparse_kv.
             Omit both values to reuse the keys (latent components for paired inputs).
             Impl.REFERENCE accepts separate values of any positive width, including with
-            paired inputs. The fused separate-value path requires bare inputs and equal key
-            and value widths. Separate values and 1 < kv_heads < num_heads also run on
-            the Triton backend with an SM100-family GPU,
-            bfloat16 inputs, head_dim <= 256 and divisible by 16, unit inner strides,
-            and sliding_window_size <= 2048; other inputs raise. The CuTe backend
-            requires shared values and one KV head. Passing the key tensor objects
+            paired inputs. Triton's separate-value path requires bare inputs and equal key
+            and value widths (SM100-family GPU, bfloat16, 16-aligned head_dim <= 256,
+            unit inner strides, sliding_window_size <= 2048). The SM100-family CuTe general
+            backend supports separate/unequal values (64-aligned 0 < V <= D <= 256), grouped
+            KV heads, and paired rope_dim in {64, 128} with bwd_recompute_p=True; the
+            dedicated CuTe MLA path (D=512) requires shared values and one KV head. Passing the key tensor objects
             themselves as both values (local_v is local_kv and sparse_v is sparse_kv)
             runs them as shared values; other aliases, such as views, count as separate
             values. With kv_heads == num_heads, separate values run one query head per
@@ -529,32 +537,91 @@ def gather_attn(
             sparse_v=sparse_v,
         )
     else:
-        if sparse_v is not None and (paired or sparse_v.shape[-1] != query_latent.shape[-1]):
-            raise ValueError(
-                "Fused gather_attn requires bare inputs and equal key/value widths for separate "
-                "values; use impl='reference'."
-            )
         if query_latent.device.type != "cuda":
             raise ValueError("fused gather_attn requires CUDA tensors; use impl='reference'")
-        if paired and query_rope.shape[-1] > 0 and not share_kv:
-            raise ValueError("Fused paired attention requires a single shared KV head.")
         backend = options["backend"]
         batch_invariant = options["batch_invariant"]
         if batch_invariant and backend is None:
             backend = "triton"
         grouped = uses_grouped_schedule(query_latent.shape[1], kv_heads, sparse_v is not None)
-        if grouped and backend == "cute" and not batch_invariant:
-            raise ValueError(
-                "the CuTe gather_attn backend requires keys that are also the values and "
-                "one KV head; use kernel_options={'backend': 'triton'} or impl='reference'"
+        has_work = sliding_window_size != 0 or kv_indices.shape[-1] != 0
+        if has_work:
+            rope_dim = 0 if query_rope is None else query_rope.shape[-1]
+            head_dim = query_latent.shape[-1]
+            head_dim_v = head_dim if sparse_v is None else sparse_v.shape[-1]
+            kv_tensors = [tensor for tensor in (sparse_latent, local_latent, sparse_v, local_v) if tensor is not None]
+            triton_unsupported_separate_v = sparse_v is not None and (paired or head_dim_v != head_dim)
+            triton_unsupported_paired_gqa = paired and rope_dim > 0 and not share_kv
+            triton_unsupported_paired_shared = (
+                paired
+                and rope_dim > 0
+                and share_kv
+                and not shared_kv_schedule_supported(
+                    query_latent,
+                    sparse_latent,
+                    local_latent,
+                    sliding_window_size,
+                    query_rope,
+                    sparse_rope,
+                    local_rope,
+                    require_unit_query_stride=False,
+                )
             )
-        if grouped and not (batch_invariant and backend == "cute"):
-            kv_tensors = (sparse_latent, local_latent, sparse_v, local_v)
-            require_grouped_schedule(
-                query_latent,
-                [tensor for tensor in kv_tensors if tensor is not None],
-                sliding_window_size=sliding_window_size,
+            triton_unsupported_grouped = (
+                grouped
+                and grouped_schedule_violation(query_latent, kv_tensors, sliding_window_size=sliding_window_size)
+                is not None
             )
+            triton_unsupported_head_count = query_latent.shape[1] > 65535
+            # Bare shared-KV MQA at D in {192, 256} misses Triton's shared-KV schedule (D <= 128 or 512)
+            # and falls back to per-head TMA (~43-86x slower on GB300).
+            triton_fallback_bare_shared = (
+                not paired and share_kv and not grouped and head_dim in (192, 256) and options["bwd_recompute_p"]
+            )
+            auto_selected_general_cute = False
+            if backend is None and (
+                triton_unsupported_separate_v
+                or triton_unsupported_paired_gqa
+                or triton_unsupported_paired_shared
+                or triton_unsupported_grouped
+                or triton_unsupported_head_count
+                or triton_fallback_bare_shared
+            ):
+                from .impl import cute as cute_backend
+
+                if general_unsupported_reason(
+                    query_latent, head_dim, head_dim_v, rope_dim, kv_heads
+                ) is None and cute_backend._environment_supported(query_latent.device):
+                    backend = "cute"
+                    auto_selected_general_cute = True
+            if backend != "cute":
+                if triton_unsupported_separate_v:
+                    raise ValueError(
+                        "Fused gather_attn requires bare inputs and equal key/value widths for separate "
+                        "values unless routed to the SM100 CuTe backend; use impl='reference'."
+                    )
+                if triton_unsupported_paired_gqa:
+                    raise ValueError(
+                        "Triton paired gather_attn requires a single shared KV head; "
+                        "use kernel_options={'backend': 'cute'} on SM100-family GPUs or impl='reference'."
+                    )
+                if grouped:
+                    require_grouped_schedule(
+                        query_latent,
+                        kv_tensors,
+                        sliding_window_size=sliding_window_size,
+                    )
+            elif (
+                not batch_invariant
+                and not auto_selected_general_cute
+                and not is_mla_cute_shape(query_latent, kv_heads, sparse_v, query_rope)
+            ):
+                reason = general_unsupported_reason(query_latent, head_dim, head_dim_v, rope_dim, kv_heads)
+                if reason is not None:
+                    raise ValueError(
+                        f"the CuTe gather_attn backend {reason}; "
+                        "use kernel_options={'backend': 'triton'} or impl='reference'."
+                    )
         if backend is None:
             backend = (
                 "triton"
