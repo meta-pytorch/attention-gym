@@ -196,16 +196,16 @@ def _gather_attn_bwd_dq(
         matrix_mask,
     )
 
-    # Sink gradient
-    sink = tl.load(attention_sink_ptr + head)
-    sink_probability = tl.where(lse == -float("inf"), 0.0, tl.exp(sink - lse))
-    sink_gradient = tl.where(query_mask, -sink_probability * delta, 0.0)
-    # Output-owned per-block partials, reduced in a fixed order on the host, keep the
-    # sink gradient deterministic; atomics across query blocks would not be.
-    tl.store(
-        grad_sink_ptr + batch_head * tl.cdiv(S, BLOCK_M) + query_block,
-        tl.sum(sink_gradient, axis=0),
-    )
+    if attention_sink_ptr is not None:
+        sink = tl.load(attention_sink_ptr + head)
+        sink_probability = tl.where(lse == -float("inf"), 0.0, tl.exp(sink - lse))
+        sink_gradient = tl.where(query_mask, -sink_probability * delta, 0.0)
+        # Output-owned per-block partials, reduced afterwards in a fixed order, keep the
+        # sink gradient deterministic; atomics across query blocks would not be.
+        tl.store(
+            grad_sink_ptr + batch_head * tl.cdiv(S, BLOCK_M) + query_block,
+            tl.sum(sink_gradient, axis=0),
+        )
 
 
 @triton.jit(do_not_specialize_on_alignment=["num_documents"])
@@ -819,6 +819,11 @@ GENERIC_DLOCAL_KV_TILES = (
 )
 
 
+def _sink_partials(attention_sink: torch.Tensor | None, query: torch.Tensor, *shape: int) -> torch.Tensor | None:
+    """FP32 sink-gradient partials for a separate fixed-order reduction; kernels store none without a sink."""
+    return None if attention_sink is None else torch.empty(shape, dtype=torch.float32, device=query.device)
+
+
 def _launch_backward(
     query: torch.Tensor,
     sparse_kv: torch.Tensor,
@@ -826,7 +831,7 @@ def _launch_backward(
     kv_indices: torch.Tensor,
     selected_queries: torch.Tensor | None,
     block_offsets: torch.Tensor | None,
-    attention_sink: torch.Tensor,
+    attention_sink: torch.Tensor | None,
     cu_seqlens: torch.Tensor | None,
     cu_seqlens_k: torch.Tensor | None,
     output: torch.Tensor,
@@ -917,7 +922,7 @@ def _launch_backward(
     if use_shared_schedule:
         block_h = 16 if head_dim == 512 else max(16, min(32, triton.next_power_of_2(heads)))
         block_k = 16 if head_dim == 512 else max(16, min(64, triton.next_power_of_2(topk)))
-        grad_sink_partials = torch.empty(batch, heads, seq_len, device=query.device, dtype=torch.float32)
+        grad_sink_partials = _sink_partials(attention_sink, query, batch, heads, seq_len)
         launch_addressed(
             BWD_DQ_SHARED[(seq_len, batch, triton.cdiv(heads, block_h))],
             query,
@@ -951,7 +956,7 @@ def _launch_backward(
             KV_INDICES_STRIDES=kv_indices.stride(),
             num_documents=num_documents,
             LSE_STRIDES=lse.stride(),
-            GRAD_SINK_PARTIALS_STRIDES=grad_sink_partials.stride(),
+            GRAD_SINK_PARTIALS_STRIDES=optional_strides(grad_sink_partials),
             H=heads,
             KV_HEADS=1,
             V_IS_K=True,
@@ -980,13 +985,7 @@ def _launch_backward(
             else select_tiles(GENERIC_DQ_TILES, block_d, query.element_size(), query.device)
         )
         num_local_key_tiles = triton.cdiv(window + block_m - 1, block_n) if window else 0
-        grad_sink_partials = torch.empty(
-            batch,
-            heads,
-            triton.cdiv(seq_len, block_m),
-            device=query.device,
-            dtype=torch.float32,
-        )
+        grad_sink_partials = _sink_partials(attention_sink, query, batch, heads, triton.cdiv(seq_len, block_m))
         launch_addressed(
             _gather_attn_bwd_dq[(triton.cdiv(seq_len, block_m), batch * heads)],
             query,
@@ -1023,7 +1022,7 @@ def _launch_backward(
             num_warps=num_warps,
             num_stages=num_stages,
         )
-    grad_sink_fp32 = grad_sink_partials.sum(dim=(0, 2))
+    grad_sink = None if attention_sink is None else grad_sink_partials.sum(dim=(0, 2)).to(attention_sink.dtype)
 
     if window:
         # Key-only RoPE adds a second operand tile; size the tiles for both.
@@ -1282,7 +1281,7 @@ def _launch_backward(
         grad_query_rope,
         grad_sparse_rope,
         grad_local_rope,
-        grad_sink_fp32.to(attention_sink.dtype),
+        grad_sink,
         None,
         None,
     )
@@ -1313,7 +1312,7 @@ def _launch_grouped_backward(
     sparse_kv: torch.Tensor,
     local_kv: torch.Tensor | None,
     kv_indices: torch.Tensor,
-    attention_sink: torch.Tensor,
+    attention_sink: torch.Tensor | None,
     cu_seqlens: torch.Tensor | None,
     cu_seqlens_k: torch.Tensor | None,
     output: torch.Tensor,
@@ -1374,7 +1373,7 @@ def _launch_grouped_backward(
     # tl.dot needs at least 16 rows; partial head tiles are masked.
     block_h = 16 if head_dim > 128 else max(16, min(32, triton.next_power_of_2(group)))
     grad_query = torch.empty(query.shape, dtype=query.dtype, device=query.device)
-    grad_sink_partials = torch.empty((batch, heads, seq_len), dtype=torch.float32, device=query.device)
+    grad_sink_partials = _sink_partials(attention_sink, query, batch, heads, seq_len)
     dense_shape = dense_tile_shape(heads, kv_heads, topk, sliding_window_size)
     tile_queries, mask_words = dense_shape or (0, 0)
     # Recomputed rather than saved from the forward: about 2% of a QSA step against holding
@@ -1394,6 +1393,7 @@ def _launch_grouped_backward(
         num_dense_tiles = tile_spans.shape[1]
     if dense_shape is not None:
         dense_rows = tile_queries * group
+        sink_strides = optional_strides(grad_sink_partials) or (None, None, None)
         launch_addressed(
             BWD_DQ_DENSE[
                 lambda meta: (
@@ -1422,9 +1422,9 @@ def _launch_grouped_backward(
             LSE_BATCH_STRIDE=lse.stride(0),
             LSE_HEAD_STRIDE=lse.stride(1),
             LSE_STRIDES=lse.stride()[2:],
-            GRAD_SINK_PARTIALS_BATCH_STRIDE=grad_sink_partials.stride(0),
-            GRAD_SINK_PARTIALS_HEAD_STRIDE=grad_sink_partials.stride(1),
-            GRAD_SINK_PARTIALS_STRIDES=grad_sink_partials.stride()[2:],
+            GRAD_SINK_PARTIALS_BATCH_STRIDE=sink_strides[0],
+            GRAD_SINK_PARTIALS_HEAD_STRIDE=sink_strides[1],
+            GRAD_SINK_PARTIALS_STRIDES=sink_strides[2:],
             num_documents=num_documents,
             num_tiles=num_dense_tiles,
             H=heads,
@@ -1473,7 +1473,7 @@ def _launch_grouped_backward(
         KV_INDICES_STRIDES=selected_rows.stride(),
         num_documents=num_documents,
         LSE_STRIDES=lse.stride(),
-        GRAD_SINK_PARTIALS_STRIDES=grad_sink_partials.stride(),
+        GRAD_SINK_PARTIALS_STRIDES=optional_strides(grad_sink_partials),
         H=heads,
         KV_HEADS=kv_heads,
         V_IS_K=v_is_k,
@@ -1494,7 +1494,7 @@ def _launch_grouped_backward(
         DENSE_TILE_QUERIES=tile_queries,
         autotune=autotune,
     )
-    grad_sink = grad_sink_partials.sum(dim=(0, 2)).to(attention_sink.dtype)
+    grad_sink = None if attention_sink is None else grad_sink_partials.sum(dim=(0, 2)).to(attention_sink.dtype)
 
     local_shape = (batch, kv_heads, seq_len, head_dim)
     if not window:

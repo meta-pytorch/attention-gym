@@ -5,7 +5,7 @@ from itertools import repeat
 import torch
 from torch import Tensor
 
-from .ops import _gather_attn_bwd_op, _gather_attn_fwd_op
+from .ops import _gather_attn_bwd_op, _gather_attn_fwd_op, check_inputs
 
 
 class _GatherAttnFunction(torch.autograd.Function):
@@ -216,6 +216,23 @@ def gather_attn(
     if not triton_work or batch * heads <= grid_yz_limit:
         return run(batched, shared)
 
+    # Each slab's operator sees only its own batch and the FP32 sink, so check the whole call.
+    check_inputs(
+        query,
+        sparse_kv,
+        sparse_kv if local_kv is None and sliding_window_size else local_kv,
+        kv_indices,
+        attention_sink,
+        cu_seqlens,
+        cu_seqlens_k,
+        sliding_window_size,
+        scale,
+        query_rope,
+        sparse_rope,
+        local_rope,
+        sparse_v,
+        local_v,
+    )
     # Split each batched tensor once so its backward concatenates slab gradients. The sink is
     # shared, so accumulate its slab gradients in FP32 before casting to the caller's dtype.
     max_batch = grid_yz_limit // heads

@@ -1,5 +1,7 @@
 """CPU coverage for the public gather-attention metadata contract."""
 
+from contextlib import nullcontext
+
 import pytest
 import torch
 
@@ -230,3 +232,183 @@ def test_public_reference_fullgraph_grouped_separate_values(inputs, paired):
     actual_gradients = torch.autograd.grad(actual.square().sum(), differentiable)
     for actual_gradient, expected_gradient in zip(actual_gradients, expected_gradients):
         torch.testing.assert_close(actual_gradient, expected_gradient)
+
+
+def _operator_operands(device: str = "cuda") -> dict[str, object]:
+    """Valid forward-operator arguments: two query heads sharing one KV head."""
+    tensor = torch.randn(1, 1, 4, 16, device=device, dtype=torch.bfloat16)
+    return {
+        "query": torch.randn(1, 2, 4, 16, device=device, dtype=torch.bfloat16),
+        "sparse_kv": tensor,
+        "local_kv": tensor,
+        "kv_indices": torch.zeros(1, 4, 1, device=device, dtype=torch.int32),
+        "attention_sink": None,
+        "cu_seqlens": None,
+        "cu_seqlens_k": None,
+        "sliding_window_size": 2,
+        "share_kv": True,
+        "scale": 0.25,
+        "needs_backward": False,
+        "backend": "triton",
+        "autotune": False,
+    }
+
+
+# Operator-only checks, shared checks no public test reaches, and one fused-backend limit.
+OPERATOR_REJECTIONS = {
+    "float-indices": ({"kv_indices": torch.zeros(1, 4, 1)}, "kv_indices must be an integer tensor"),
+    "window-without-local": ({"local_kv": None}, "local_kv=None requires sliding_window_size=0"),
+    "share-kv-flag": ({"share_kv": False}, "share_kv must be True exactly when sparse_kv has one KV head"),
+    "unpaired-rope": ({"sparse_rope": torch.ones(1, 1, 4, 8)}, "sparse_kv must use the same bare/paired form"),
+    "local-rope-without-local": (
+        {"local_kv": None, "sliding_window_size": 0, "local_rope": torch.ones(1, 1, 4, 8)},
+        "local_kv must use the same bare/paired form",
+    ),
+    "backend": ({"backend": "auto"}, "require a concrete backend"),
+    "value-width": (
+        {"sparse_v": torch.ones(1, 1, 4, 8), "local_v": torch.ones(1, 1, 4, 8)},
+        "equal key/value widths",
+    ),
+}
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("fake", [False, True], ids=["cuda", "fake"])
+@pytest.mark.parametrize("case", OPERATOR_REJECTIONS)
+def test_operator_checks_its_operands(case, fake):
+    """Raw callers of the forward operator, eager or traced, get the public operation's errors."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    from attn_gym.sparse.gather_attn.impl.ops import _gather_attn_fwd_op
+
+    changes, match = OPERATOR_REJECTIONS[case]
+    arguments = _operator_operands()
+    for name, value in changes.items():
+        if isinstance(value, torch.Tensor):
+            value = value.cuda() if name == "kv_indices" else value.to("cuda", torch.bfloat16)
+        arguments[name] = value
+    mode = FakeTensorMode() if fake else nullcontext()
+    if fake:
+        arguments = {
+            name: mode.from_tensor(value) if isinstance(value, torch.Tensor) else value
+            for name, value in arguments.items()
+        }
+    with mode, pytest.raises((TypeError, ValueError), match=match):
+        _gather_attn_fwd_op(**arguments)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize(
+    "case,match",
+    [
+        ("value-width", "equal key/value widths"),
+        ("batch-invariant-cute", "requires backend='triton'"),
+    ],
+)
+def test_public_rejects_inputs_no_fused_backend_runs(inputs, case, match):
+    call = {name: tensor.cuda() for name, tensor in inputs.items()}
+    options = {}
+    if case == "value-width":
+        call["local_v"] = torch.ones(1, 1, 4, 2, device="cuda")
+        call["sparse_v"] = torch.ones(1, 1, 2, 2, device="cuda")
+    else:
+        options = {"backend": "cute", "batch_invariant": True}
+    with pytest.raises(ValueError, match=match):
+        gather_attn(**call, kernel_options=options)
+
+
+def _fused_case(case: str) -> tuple[dict[str, object], str]:
+    """Fake CUDA calls whose malformed metadata the fused path would otherwise read, rewrite or split."""
+    dtype = torch.bfloat16
+
+    def empty(*shape, dtype=dtype):
+        return torch.empty(shape, device="cuda", dtype=dtype)
+
+    call = {
+        "query": empty(2, 2, 4, 16),
+        "local_kv": empty(2, 1, 4, 16),
+        "sparse_kv": empty(2, 1, 4, 16),
+        "kv_indices": empty(2, 4, 1, dtype=torch.int32),
+        "kernel_options": {"backend": "triton"},
+    }
+    if case == "window-without-local":
+        call["query"].requires_grad_()
+        call |= {"local_kv": None, "sliding_window_size": 1}
+        return call, "local_kv=None requires sliding_window_size=0"
+    if case == "zero-width-query":
+        call["query"] = empty(2, 2, 4, 0)
+        return call, "query dimensions must all be positive"
+    if case == "scalar-sink":
+        # Automatic selection reads the sink's layout when CuTe may run these shapes.
+        widths = {"query": (2, 2, 4), "local_kv": (2, 1, 4), "sparse_kv": (2, 1, 4)}
+        call |= {name: empty(*shape, 512) for name, shape in widths.items()}
+        call |= {"attention_sink": empty(), "kernel_options": {}}
+        return call, "attention_sink must have shape"
+    if case == "non-tensor-offsets":
+        call["cu_seqlens"] = [0, 4]
+        return call, "cu_seqlens must be a torch.Tensor"
+    # One head per batch row and 65536 rows split into slabs, so each slab sees part of the call.
+    call |= {
+        "query": empty(65536, 1, 1, 16),
+        "local_kv": None,
+        "sliding_window_size": 0,
+        "sparse_kv": empty(65536, 1, 4, 16),
+        "kv_indices": empty(65536, 1, 1, dtype=torch.int32),
+    }
+    if case == "split-batch-mismatch":
+        call["sparse_kv"] = empty(65535, 1, 4, 16)
+        return call, "sparse_kv must have shape"
+    if case == "split-integer-sink":
+        call["attention_sink"] = empty(1, dtype=torch.int32)
+        return call, "attention_sink must have the same dtype"
+    # Two batch rows of 32768 heads split into single-row slabs, each of which may pack.
+    call |= {
+        "query": empty(2, 32768, 1, 16),
+        "sparse_kv": empty(2, 1, 4, 16),
+        "kv_indices": empty(2, 1, 1, dtype=torch.int32),
+        "cu_seqlens": empty(2, dtype=torch.int32),
+        "cu_seqlens_k": empty(2, dtype=torch.int32),
+    }
+    return call, "batch size one"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize(
+    "case",
+    [
+        "window-without-local",
+        "zero-width-query",
+        "scalar-sink",
+        "non-tensor-offsets",
+        "split-batch-mismatch",
+        "split-integer-sink",
+        "split-packed-batch",
+    ],
+)
+def test_fused_checks_what_it_reads_rewrites_or_splits(case):
+    """The fused path reads shapes, stands the sparse pool in for a missing local pool and splits
+    large batches before the forward operator checks each call, so those inputs are checked first."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    with FakeTensorMode():
+        call, match = _fused_case(case)
+        with pytest.raises((TypeError, ValueError), match=match):
+            gather_attn(**call)
+
+
+def test_scale_must_be_positive(inputs):
+    with pytest.raises(ValueError, match="scale must be greater than 0"):
+        gather_attn(**inputs, scale=0.0, impl=Impl.REFERENCE)
+
+
+def test_operator_fake_accepts_grouped_meta_operands():
+    """Meta tensors trace the grouped schedule without a GPU to check."""
+    from attn_gym.sparse.gather_attn.impl.ops import _gather_attn_fwd_op
+
+    def meta(*shape, dtype=torch.bfloat16):
+        return torch.empty(shape, device="meta", dtype=dtype)
+
+    pools = {name: meta(1, 2, 4, 16) for name in ("sparse_kv", "local_kv", "sparse_v", "local_v")}
+    arguments = _operator_operands("meta") | pools | {"query": meta(1, 4, 4, 16), "share_kv": False}
+    output, lse, _ = _gather_attn_fwd_op(**arguments)
+    assert output.shape == (1, 4, 4, 16) and lse.shape == (1, 4, 4)

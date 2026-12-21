@@ -5,14 +5,16 @@ GPU tensor state. Returning the native buffers avoids packing/copying backward w
 no worst-case scratch reservation or CPU bookkeeping output is needed.
 """
 
-from functools import partial
+from functools import cache, partial
 
 import torch
 from torch import Tensor
 
 from attn_gym._backends.autotune import should_autotune
+from attn_gym._cu_seqlens import validate_cu_seqlens_pair
 
-from .routing import query_map_offset_dtype, uses_grouped_schedule
+from . import cute
+from .routing import query_map_offset_dtype, require_grouped_schedule, uses_grouped_schedule
 
 torch.library.define(
     "attn_gym::_gather_attn_fwd",
@@ -37,11 +39,202 @@ torch.library.define(
 )
 
 
+def check_inputs(
+    query: Tensor,
+    sparse_kv: Tensor,
+    local_kv: Tensor | None,
+    kv_indices: Tensor,
+    attention_sink: Tensor | None,
+    cu_seqlens: Tensor | None,
+    cu_seqlens_k: Tensor | None,
+    sliding_window_size: int,
+    scale: float | None,
+    query_rope: Tensor | None = None,
+    sparse_rope: Tensor | None = None,
+    local_rope: Tensor | None = None,
+    sparse_v: Tensor | None = None,
+    local_v: Tensor | None = None,
+) -> None:
+    """Check the operand contract both implementations share, reading metadata only.
+
+    ``scale=None`` stands for the public bare-input default, which is positive.
+
+    The public operation runs it for the reference; the fused operator's CUDA and fake
+    implementations run it with ``check_fused_inputs`` so raw operator callers and
+    traced graphs are checked too. Operand types are the caller's: the operator schema
+    enforces them.
+    """
+    paired = query_rope is not None
+    for name, latent, rope in (("sparse_kv", sparse_kv, sparse_rope), ("local_kv", local_kv, local_rope)):
+        if (rope is not None) != (paired and latent is not None):
+            raise ValueError(f"{name} must use the same bare/paired form as query.")
+    if sparse_v is None and local_v is not None:
+        raise ValueError("local_v and sparse_v must be supplied together")
+    if sparse_v is not None and (local_v is None) != (local_kv is None):
+        if local_kv is None:
+            raise ValueError("local_kv=None requires local_v=None.")
+        raise ValueError("local_v and sparse_v must be supplied together")
+
+    for name, tensor in (
+        ("local_kv", local_kv),
+        ("sparse_kv", sparse_kv),
+        ("local_v", local_v),
+        ("sparse_v", sparse_v),
+    ):
+        if tensor is None:
+            continue
+        if tensor.dtype != query.dtype:
+            raise ValueError(f"{name} must have the same dtype as query, but got {tensor.dtype} and {query.dtype}.")
+        if tensor.device != query.device:
+            raise ValueError(f"{name} must be on the same device as query, but got {tensor.device} and {query.device}.")
+
+    if query.ndim != 4:
+        raise ValueError("query must have shape [batch, heads, sequence_length, head_dim].")
+    batch, heads, sequence_length, head_dim = query.shape
+    if min(batch, heads, sequence_length, head_dim) <= 0:
+        raise ValueError("query dimensions must all be positive.")
+    if not query.is_floating_point():
+        raise TypeError("Gather attention inputs must have a floating-point dtype.")
+
+    if sliding_window_size < 0:
+        raise ValueError("sliding_window_size must be non-negative.")
+    if local_kv is None and sliding_window_size != 0:
+        raise ValueError("local_kv=None requires sliding_window_size=0.")
+
+    if sparse_kv.ndim != 4 or sparse_kv.shape[0] != batch or sparse_kv.shape[3] != head_dim:
+        raise ValueError(
+            "sparse_kv must have shape [batch, kv_heads, sparse_sequence_length, head_dim], "
+            f"got {list(sparse_kv.shape)}."
+        )
+    kv_heads = sparse_kv.shape[1]
+    if kv_heads <= 0 or heads % kv_heads != 0:
+        raise ValueError(f"sparse_kv must have a KV head count that divides the {heads} query heads, got {kv_heads}.")
+    if local_kv is not None and (
+        local_kv.ndim != 4
+        or local_kv.shape[0] != batch
+        or local_kv.shape[1] != kv_heads
+        or local_kv.shape[2] != sequence_length
+        or local_kv.shape[3] != head_dim
+    ):
+        raise ValueError(
+            f"local_kv must have shape [batch, {kv_heads}, sequence_length, head_dim], got {list(local_kv.shape)}."
+        )
+    for name, values, keys, keys_name in (
+        ("local_v", local_v, local_kv, "local_kv"),
+        ("sparse_v", sparse_v, sparse_kv, "sparse_kv"),
+    ):
+        if values is not None and (values.ndim != 4 or values.shape[:-1] != keys.shape[:-1]):
+            raise ValueError(
+                f"{name} must match the batch, heads, and token dimensions of {keys_name}, "
+                f"got {list(values.shape)} and {list(keys.shape)}."
+            )
+
+    if sparse_v is not None and sparse_v.shape[-1] == 0:
+        raise ValueError("sparse_v must have a positive value width.")
+    if local_v is not None and local_v.shape[-1] != sparse_v.shape[-1]:
+        raise ValueError("local_v and sparse_v must have the same value width.")
+
+    if kv_indices.ndim != 3 or kv_indices.shape[0] != batch or kv_indices.shape[1] != sequence_length:
+        raise ValueError(
+            f"kv_indices must have shape [batch, sequence_length, num_topk], got {list(kv_indices.shape)}."
+        )
+    if kv_indices.dtype not in (torch.int32, torch.int64):
+        raise TypeError(f"kv_indices must be an integer tensor (int32 or int64), got {kv_indices.dtype}.")
+    if kv_indices.device != query.device:
+        raise ValueError(f"kv_indices must be on {query.device}, got {kv_indices.device}.")
+
+    if attention_sink is not None:
+        if attention_sink.dtype not in (query.dtype, torch.float32):
+            raise ValueError(
+                "attention_sink must have the same dtype as query or use torch.float32, "
+                f"but got {attention_sink.dtype} and {query.dtype}."
+            )
+        if attention_sink.device != query.device:
+            raise ValueError(
+                f"attention_sink must be on the same device as query, but got {attention_sink.device} and {query.device}."
+            )
+        if attention_sink.shape != (heads,):
+            raise ValueError(f"attention_sink must have shape [{heads}], got {list(attention_sink.shape)}.")
+
+    validate_cu_seqlens_pair(cu_seqlens, cu_seqlens_k, batch=batch, device=query.device)
+
+    if paired:
+        for name, latent, rope in (
+            ("query", query, query_rope),
+            ("sparse_kv", sparse_kv, sparse_rope),
+            ("local_kv", local_kv, local_rope),
+        ):
+            if latent is None:
+                continue
+            if rope.ndim != 4 or rope.shape[:-1] != latent.shape[:-1]:
+                raise ValueError(f"{name} rope must match its latent leading dimensions.")
+            if rope.shape[-1] != query_rope.shape[-1]:
+                raise ValueError(f"{name} rope width must match query rope width.")
+            if rope.dtype != query.dtype or rope.device != query.device:
+                raise ValueError(f"{name} rope must match query dtype and device.")
+    if scale is not None and not scale > 0:
+        raise ValueError("scale must be greater than 0.")
+
+
+def check_fused_inputs(
+    query: Tensor,
+    sparse_kv: Tensor,
+    local_kv: Tensor | None,
+    sliding_window_size: int,
+    backend: str,
+    batch_invariant: bool,
+    query_rope: Tensor | None = None,
+    sparse_v: Tensor | None = None,
+    local_v: Tensor | None = None,
+) -> None:
+    """Check what the fused backends add to ``check_inputs`` for a concrete backend choice."""
+    if backend not in ("cute", "triton"):
+        raise ValueError(f"gather-attention operators require a concrete backend, got {backend!r}")
+    if sparse_v is not None and (query_rope is not None or sparse_v.shape[-1] != query.shape[-1]):
+        raise ValueError(
+            "Fused gather_attn requires bare inputs and equal key/value widths for separate "
+            "values; use impl='reference'."
+        )
+    kv_heads = sparse_kv.shape[1]
+    if query_rope is not None and query_rope.shape[-1] > 0 and kv_heads != 1:
+        raise ValueError("Fused paired attention requires a single shared KV head.")
+    if batch_invariant and backend == "cute":
+        raise ValueError("batch_invariant gather_attn requires backend='triton'")
+    if uses_grouped_schedule(query.shape[1], kv_heads, sparse_v is not None):
+        if backend == "cute":
+            raise ValueError(
+                "the CuTe gather_attn backend requires keys that are also the values and "
+                "one KV head; use kernel_options={'backend': 'triton'} or impl='reference'"
+            )
+        kv_tensors = (sparse_kv, local_kv, sparse_v, local_v)
+        require_grouped_schedule(
+            query,
+            [tensor for tensor in kv_tensors if tensor is not None],
+            sliding_window_size=sliding_window_size,
+        )
+
+
+@cache
+def _triton_launchers():
+    """Import the Triton backend once, on first use: CPU-only users never import Triton."""
+    from .triton import backward, forward
+
+    return forward, backward
+
+
 def _output_buffer(query: Tensor, backend: str) -> Tensor:
     batch, heads, tokens, dim = query.shape
     if backend == "cute":
         return query.new_empty((batch, tokens, heads, dim)).permute(0, 2, 1, 3).detach()
     return query.new_empty(query.shape)
+
+
+def _lse_buffer(query: Tensor, backend: str) -> Tensor:
+    """FP32 LSE shaped [batch, heads, tokens]; CuTe keeps FA4's token-major storage."""
+    batch, heads, tokens, _ = query.shape
+    if backend == "cute":
+        return query.new_empty((batch, tokens, heads), dtype=torch.float32).permute(0, 2, 1).detach()
+    return query.new_empty((batch, heads, tokens), dtype=torch.float32)
 
 
 def _empty_rope(query_rope: Tensor | None) -> bool:
@@ -55,17 +248,65 @@ def _triton_operands(
     share_kv: bool,
     sparse_kv: Tensor,
     *optional_pools: Tensor | None,
-) -> tuple[Tensor, Tensor, Tensor, int, tuple[Tensor | None, ...]]:
+) -> tuple[Tensor, Tensor, Tensor | None, int, tuple[Tensor | None, ...]]:
     kv_heads = sparse_kv.shape[1]
     pools = (sparse_kv, *optional_pools)
     if share_kv:
         heads = query.shape[1]
         pools = tuple(None if pool is None else pool.expand(-1, heads, -1, -1) for pool in pools)
-    sink = query.new_full((query.shape[1],), float("-inf")) if attention_sink is None else attention_sink.contiguous()
+    sink = None if attention_sink is None else attention_sink.contiguous()
     return query.contiguous(), kv_indices.contiguous(), sink, kv_heads, pools
 
 
-def _gather_attn_fwd_cuda(
+def _check_forward_operands(
+    query: Tensor,
+    sparse_kv: Tensor,
+    local_kv: Tensor | None,
+    kv_indices: Tensor,
+    attention_sink: Tensor | None,
+    cu_seqlens: Tensor | None,
+    cu_seqlens_k: Tensor | None,
+    sliding_window_size: int,
+    share_kv: bool,
+    scale: float,
+    needs_backward: bool,
+    backend: str,
+    bwd_recompute_p: bool = True,
+    query_rope: Tensor | None = None,
+    sparse_rope: Tensor | None = None,
+    local_rope: Tensor | None = None,
+    sparse_v: Tensor | None = None,
+    local_v: Tensor | None = None,
+    *,
+    autotune: bool,
+    batch_invariant: bool = False,
+) -> None:
+    """Run both operand checks on the forward operator's full argument list."""
+    check_inputs(
+        query,
+        sparse_kv,
+        local_kv,
+        kv_indices,
+        attention_sink,
+        cu_seqlens,
+        cu_seqlens_k,
+        sliding_window_size,
+        scale,
+        query_rope,
+        sparse_rope,
+        local_rope,
+        sparse_v,
+        local_v,
+    )
+    check_fused_inputs(
+        query, sparse_kv, local_kv, sliding_window_size, backend, batch_invariant, query_rope, sparse_v, local_v
+    )
+    # The kernels index unexpanded pools by query head, so a wrong flag reads past one-head pools.
+    if share_kv != (sparse_kv.shape[1] == 1):
+        raise ValueError(f"share_kv must be True exactly when sparse_kv has one KV head, got {share_kv}.")
+
+
+def gather_attn_forward(
     query: Tensor,
     sparse_kv: Tensor,
     local_kv: Tensor | None,
@@ -88,26 +329,20 @@ def _gather_attn_fwd_cuda(
     autotune: bool,
     batch_invariant: bool = False,
 ) -> tuple[Tensor, Tensor, list[Tensor | None]]:
+    """Run the forward operator on operands that passed ``_check_forward_operands``."""
     with torch.cuda.device(query.device):
-        if backend not in ("cute", "triton"):
-            raise ValueError(f"gather-attention operators require a concrete backend, got {backend!r}")
         if sliding_window_size == 0 and kv_indices.shape[-1] == 0:
             output = _output_buffer(query, backend).zero_()
+            lse = _lse_buffer(query, backend)
             if attention_sink is None:
-                lse = query.new_full(query.shape[:3], float("-inf"), dtype=torch.float32)
+                lse.fill_(float("-inf"))
             else:
-                lse = (
-                    attention_sink.float()[None, :, None]
-                    .expand(query.shape[:3])
-                    .clone(memory_format=torch.contiguous_format)
-                )
+                lse.copy_(attention_sink[None, :, None])
             return output, lse, []
         if _empty_rope(query_rope):
             query_rope = sparse_rope = local_rope = None
         state = ()
         if backend == "cute":
-            from . import cute
-
             output, lse, state = cute._launch_forward(
                 query,
                 local_kv,
@@ -126,9 +361,7 @@ def _gather_attn_fwd_cuda(
                 local_rope=local_rope,
             )
         else:
-            from .triton.backward import _build_index_query_map
-            from .triton.forward import _launch_forward
-
+            triton_forward, triton_backward = _triton_launchers()
             query, kv_indices, sink, kv_heads, pools = _triton_operands(
                 query,
                 kv_indices,
@@ -145,7 +378,7 @@ def _gather_attn_fwd_cuda(
             if batch_invariant:
                 from ..._batch_invariant import gather_forward as launch_forward
             else:
-                launch_forward = partial(_launch_forward, autotune=should_autotune(autotune))
+                launch_forward = partial(triton_forward._launch_forward, autotune=should_autotune(autotune))
             output, lse = launch_forward(
                 query,
                 sparse_kv,
@@ -170,11 +403,16 @@ def _gather_attn_fwd_cuda(
                     query.shape[1], kv_heads, sparse_v is not None
                 )
                 state = (
-                    _build_index_query_map(kv_indices, sparse_kv.shape[2], cu_seqlens, cu_seqlens_k)
+                    triton_backward._build_index_query_map(kv_indices, sparse_kv.shape[2], cu_seqlens, cu_seqlens_k)
                     if needs_map
                     else (None, None)
                 )
         return output, lse, list(state) if needs_backward else []
+
+
+def _gather_attn_fwd_cuda(*args, **kwargs) -> tuple[Tensor, Tensor, list[Tensor | None]]:
+    _check_forward_operands(*args, **kwargs)
+    return gather_attn_forward(*args, **kwargs)
 
 
 def _gather_attn_bwd_cuda(
@@ -234,8 +472,6 @@ def _gather_attn_bwd_cuda(
             query_rope = sparse_rope = local_rope = None
         # Autograd passes the forward's concrete choice, even if determinism changes.
         if backend == "cute":
-            from . import cute
-
             dq, dsparse, dlocal, dqr, dsr, dlr, dsink = cute._launch_backward(
                 query,
                 local_kv,
@@ -256,8 +492,7 @@ def _gather_attn_bwd_cuda(
             # CuTe runs only shared values, so there are no value gradients.
             dsparse_v = dlocal_v = None
         else:
-            from .triton.backward import _launch_backward
-
+            _, triton_backward = _triton_launchers()
             selected_queries, block_offsets = state
             query, kv_indices, sink, kv_heads, pools = _triton_operands(
                 query,
@@ -272,7 +507,7 @@ def _gather_attn_bwd_cuda(
                 local_rope,
             )
             sparse_kv, local_kv, sparse_v, local_v, sparse_rope, local_rope = pools
-            dq, dsparse, dlocal, dqr, dsr, dlr, dsink, dsparse_v, dlocal_v = _launch_backward(
+            dq, dsparse, dlocal, dqr, dsr, dlr, dsink, dsparse_v, dlocal_v = triton_backward._launch_backward(
                 query,
                 sparse_kv,
                 local_kv,
@@ -316,8 +551,7 @@ torch.library.impl("attn_gym::_gather_attn_fwd", "CUDA", _gather_attn_fwd_cuda)
 torch.library.impl("attn_gym::_gather_attn_bwd", "CUDA", _gather_attn_bwd_cuda)
 
 
-@torch.library.register_fake("attn_gym::_gather_attn_fwd")
-def _gather_attn_fwd_fake(
+def _gather_attn_fwd_metadata(
     query: Tensor,
     sparse_kv: Tensor,
     local_kv: Tensor | None,
@@ -340,8 +574,6 @@ def _gather_attn_fwd_fake(
     autotune: bool,
     batch_invariant: bool = False,
 ) -> tuple[Tensor, Tensor, list[Tensor | None]]:
-    if backend not in ("cute", "triton"):
-        raise ValueError(f"gather-attention operators require a concrete backend, got {backend!r}")
     batch, heads, tokens, head_dim = query.shape
     sparse_tokens = sparse_kv.shape[2]
     output = _output_buffer(query, backend)
@@ -401,11 +633,13 @@ def _gather_attn_fwd_fake(
                 None if empty_pool else residual,
                 kv_rope,
             ]
-    return (
-        output,
-        query.new_empty((batch, heads, tokens), dtype=torch.float32),
-        state,
-    )
+    return output, _lse_buffer(query, backend), state
+
+
+@torch.library.register_fake("attn_gym::_gather_attn_fwd")
+def _gather_attn_fwd_fake(*args, **kwargs) -> tuple[Tensor, Tensor, list[Tensor | None]]:
+    _check_forward_operands(*args, **kwargs)
+    return _gather_attn_fwd_metadata(*args, **kwargs)
 
 
 @torch.library.register_fake("attn_gym::_gather_attn_bwd")
