@@ -72,7 +72,7 @@ its neighbor is zero, and `0xffc00001` is a possible output only for the former.
 
 Run `timeout 180s lake build` here. The `#print axioms` checks for `verified` and the controls
 report only `propext, Classical.choice, Quot.sound`.
-The [independent spec review](SpecReview.md) below records the pre-fix statement.
+The [independent spec review](SpecReview.md) below records the re-review acceptance and the retained original review.
 
 ## Review record
 
