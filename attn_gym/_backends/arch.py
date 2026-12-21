@@ -52,5 +52,16 @@ def device_runs_sm100_kernels(device: torch.device | int) -> bool:
 
 
 def cuda_runs_sm100_kernels(device: torch.device | int | None = None) -> bool:
-    """Return whether CUDA is available and ``device`` runs the SM100-family kernels."""
+    """Return whether CUDA is available and ``device`` (default: the current one) runs the
+    SM100-family kernels. An indexed CUDA device of an initialized runtime, which a CUDA
+    tensor's device is, takes the cached per-device answer (``device_runs_sm100_kernels``)
+    except while compiling, where Dynamo traces the uncached query instead of the cache."""
+    if (
+        not torch.compiler.is_compiling()
+        and isinstance(device, torch.device)
+        and device.type == "cuda"
+        and device.index is not None
+        and torch.cuda.is_initialized()
+    ):
+        return device_runs_sm100_kernels(device)
     return torch.cuda.is_available() and runs_sm100_kernels(torch.cuda.get_device_capability(device))
