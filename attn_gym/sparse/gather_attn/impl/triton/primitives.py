@@ -15,6 +15,7 @@ from attn_gym._backends.triton.utils import (
     offset_strides,
     ptr_offset,
 )
+from attn_gym.sparse.gather_attn.impl.routing import shared_kv_schedule_supported
 from attn_gym.utils import cdiv, next_power_of_2
 
 
@@ -34,35 +35,15 @@ def can_use_shared_kv_schedule(
     RoPE tensors add a second logit dot; with RoPE, ``sparse_rope`` (and ``local_rope`` under a
     window) must be given.
     """
-    _, heads, _, head_dim = query.shape
-    rope_tensors = (sparse_rope, local_rope) if sliding_window_size else (sparse_rope,)
-    rope_ok = query_rope is None or (
-        query_rope.shape[-1] in (16, 32, 64, 128)
-        and query_rope.dtype == torch.bfloat16
-        and all(
-            rope is not None
-            and rope.dtype == torch.bfloat16
-            and rope.shape[-1] == query_rope.shape[-1]
-            and (rope.shape[1] == 1 or rope.stride(1) == 0)
-            for rope in rope_tensors
-        )
-    )
-    return (
-        query.dtype == torch.bfloat16
-        and (sparse_kv.shape[1] == 1 or sparse_kv.stride(1) == 0)
-        and query.stride(-1) == 1
-        and sparse_kv.stride(-1) == 1
-        # Without a window the kernels never read local KV, so it may be absent.
-        and (
-            sliding_window_size == 0
-            or ((local_kv.shape[1] == 1 or local_kv.stride(1) == 0) and local_kv.stride(-1) == 1)
-        )
-        and (1 if query_rope is not None else 16) <= heads <= 128
-        and head_dim % 16 == 0
-        and (head_dim <= 128 or head_dim == 512)
-        and rope_ok
-        and sliding_window_size <= 2048
-        and get_device_properties(query.device).major >= 8
+    return shared_kv_schedule_supported(
+        query,
+        sparse_kv,
+        local_kv,
+        sliding_window_size,
+        query_rope,
+        sparse_rope,
+        local_rope,
+        require_unit_query_stride=True,
     )
 
 

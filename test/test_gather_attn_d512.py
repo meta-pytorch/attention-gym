@@ -1,7 +1,6 @@
 """D=512 training coverage for portable and shared-KV Triton schedules."""
 
 from collections.abc import Callable
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -237,7 +236,7 @@ def test_shared_schedule_head_dimensions(monkeypatch, head_dim):
     pytest.importorskip("triton")
     from attn_gym.sparse.gather_attn.impl.triton import primitives
 
-    monkeypatch.setattr(primitives, "get_device_properties", lambda device: SimpleNamespace(major=10))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (10, 0))
     query = torch.empty(1, 16, 1, head_dim, dtype=torch.bfloat16, device="meta")
     kv = torch.empty(1, 1, 1, head_dim, dtype=query.dtype, device="meta").expand(-1, 16, -1, -1)
     eligible = primitives.can_use_shared_kv_schedule(query, kv, kv, 128)
