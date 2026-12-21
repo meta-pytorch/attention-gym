@@ -13,3 +13,4 @@ import Warpdrive.SharedReaderRun
 import Warpdrive.Portfolio
 import Warpdrive.RingFifo.PtxAdmission
 import Warpdrive.RingFifo.PtxTrace
+import Warpdrive.SysComm.Controls
