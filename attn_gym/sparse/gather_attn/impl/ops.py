@@ -27,7 +27,7 @@ torch.library.define(
     "int sliding_window_size, bool share_kv, float scale, bool needs_backward, "
     "str backend, bool bwd_recompute_p=True, Tensor? query_rope=None, "
     "Tensor? sparse_rope=None, Tensor? local_rope=None, Tensor? sparse_v=None, "
-    "Tensor? local_v=None, *, bool autotune, bool batch_invariant=False) "
+    "Tensor? local_v=None, *, bool autotune, bool batch_invariant=False, float? rescale_threshold=None) "
     "-> (Tensor, Tensor, Tensor?[])",
 )
 torch.library.define(
@@ -284,6 +284,7 @@ def _check_forward_operands(
     *,
     autotune: bool,
     batch_invariant: bool = False,
+    rescale_threshold: float | None = None,
 ) -> None:
     """Run both operand checks on the forward operator's full argument list."""
     check_inputs(
@@ -311,6 +312,27 @@ def _check_forward_operands(
             "gather_attn runs on the 'triton' backend here, which always recomputes probabilities in backward and "
             "cannot honor kernel_options['bwd_recompute_p']=False. Omit it, or set 'backend' to 'cute'"
         )
+    if rescale_threshold is not None:
+        if backend == "triton":
+            raise ValueError(
+                "gather_attn runs on the 'triton' backend here, which cannot honor "
+                f"kernel_options['rescale_threshold']={rescale_threshold!r}. Omit it, or set 'backend' to 'cute'"
+            )
+        if rescale_threshold > 0.0:
+            if needs_backward:
+                raise ValueError(
+                    "gather_attn runs on the 'cute' backend with autograd recording here, which requires exact "
+                    f"per-block rescaling and cannot honor kernel_options['rescale_threshold']={rescale_threshold!r}. "
+                    "Omit it, or pass 0.0"
+                )
+            if (sliding_window_size or kv_indices.shape[-1]) and not cute._can_delay_rescale(
+                query, local_kv, sparse_kv, cu_seqlens
+            ):
+                raise ValueError(
+                    "gather_attn runs on the 'cute' backend here, which cannot honor "
+                    f"kernel_options['rescale_threshold']={rescale_threshold!r} (delayed rescaling requires "
+                    "1 <= H <= 64 or eligible gather4 inference for 65 <= H <= 128). Omit it, or pass 0.0"
+                )
     # The kernels index unexpanded pools by query head, so a wrong flag reads past one-head pools.
     if share_kv != (sparse_kv.shape[1] == 1):
         raise ValueError(f"share_kv must be True exactly when sparse_kv has one KV head, got {share_kv}.")
@@ -338,6 +360,7 @@ def gather_attn_forward(
     *,
     autotune: bool,
     batch_invariant: bool = False,
+    rescale_threshold: float | None = None,
 ) -> tuple[Tensor, Tensor, list[Tensor | None]]:
     """Run the forward operator on operands that passed ``_check_forward_operands``."""
     with on_tensor_device(query):
@@ -366,6 +389,7 @@ def gather_attn_forward(
                 scale,
                 needs_backward,
                 bwd_recompute_p,
+                rescale_threshold=rescale_threshold,
                 query_rope=query_rope,
                 sparse_rope=sparse_rope,
                 local_rope=local_rope,
@@ -583,6 +607,7 @@ def _gather_attn_fwd_metadata(
     *,
     autotune: bool,
     batch_invariant: bool = False,
+    rescale_threshold: float | None = None,
 ) -> tuple[Tensor, Tensor, list[Tensor | None]]:
     batch, heads, tokens, head_dim = query.shape
     sparse_tokens = sparse_kv.shape[2]

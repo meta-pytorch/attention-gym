@@ -311,3 +311,101 @@ def test_gather_attn_fake_clamps_sliding_window_to_tokens():
     # Clamped window min(256, 4) + 1 = 5 pads to width=128, not (256+1)->384.
     assert state[1].shape == (batch, tokens, 128)
     assert state[4].shape == (batch, tokens, heads, 128)
+
+
+@pytest.mark.parametrize("threshold", [0.0, 6.0])
+@pytest.mark.parametrize("route", ["explicit", "unsupported-arch", "grouped", "batch-invariant"])
+def test_triton_rejects_explicit_rescale_threshold(cuda_inputs, monkeypatch, route, threshold):
+    """Triton has no delayed rescaling, so any explicit rescale_threshold raises while omitted runs."""
+    options = {"rescale_threshold": threshold}
+    if route == "explicit":
+        options["backend"] = "triton"
+    elif route == "unsupported-arch":
+        monkeypatch.setattr(cute, "_environment_supported", lambda *args: False)
+    elif route == "batch-invariant":
+        options["batch_invariant"] = True
+    else:
+        narrow = {name: x[..., :256] for name, x in cuda_inputs.items() if name in ("query", "local_kv", "sparse_kv")}
+        values = {"local_v": narrow["local_kv"].clone(), "sparse_v": narrow["sparse_kv"].clone()}
+        cuda_inputs = {**cuda_inputs, **narrow, **values}
+    with torch.no_grad():
+        with pytest.raises(ValueError, match=r"'triton' backend.*kernel_options\['rescale_threshold'\]"):
+            gather_attn(**cuda_inputs, kernel_options=options)
+        omitted = {k: v for k, v in options.items() if k != "rescale_threshold"}
+        assert gather_attn(**cuda_inputs, kernel_options=omitted).shape == cuda_inputs["query"].shape
+
+
+def test_cute_rejects_positive_rescale_threshold_when_ineligible(cuda_inputs, monkeypatch):
+    """CuTe rejects explicit positive rescale_threshold on training or missing gather4 for H>64, and accepts H<=64 inference."""
+    monkeypatch.setattr(cute, "_environment_supported", lambda *args: True)
+    monkeypatch.setattr(cute, "_gather4_available", lambda: True)
+    query = cuda_inputs["query"].detach().requires_grad_()
+    with torch.enable_grad():
+        with pytest.raises(ValueError, match=r"'cute' backend.*autograd.*kernel_options\['rescale_threshold'\]"):
+            gather_attn(
+                query,
+                cuda_inputs["local_kv"],
+                cuda_inputs["sparse_kv"],
+                cuda_inputs["kv_indices"],
+                kernel_options={"backend": "cute", "rescale_threshold": 6.0},
+            )
+        assert (
+            gather_attn(
+                query,
+                cuda_inputs["local_kv"],
+                cuda_inputs["sparse_kv"],
+                cuda_inputs["kv_indices"],
+                kernel_options={"backend": "cute", "rescale_threshold": 0.0},
+            ).shape
+            == query.shape
+        )
+    q_h64 = cuda_inputs["query"][:, :64].contiguous()
+    with torch.enable_grad():
+        q_h64_grad = q_h64.detach().requires_grad_()
+        with pytest.raises(ValueError, match=r"'cute' backend.*autograd.*kernel_options\['rescale_threshold'\]"):
+            gather_attn(
+                q_h64_grad,
+                cuda_inputs["local_kv"],
+                cuda_inputs["sparse_kv"],
+                cuda_inputs["kv_indices"],
+                kernel_options={"backend": "cute", "rescale_threshold": 6.0},
+            )
+    with torch.no_grad():
+        assert (
+            gather_attn(
+                q_h64,
+                cuda_inputs["local_kv"],
+                cuda_inputs["sparse_kv"],
+                cuda_inputs["kv_indices"],
+                kernel_options={"backend": "cute", "rescale_threshold": 6.0},
+            ).shape
+            == q_h64.shape
+        )
+        assert (
+            gather_attn(
+                q_h64,
+                cuda_inputs["local_kv"],
+                cuda_inputs["sparse_kv"],
+                cuda_inputs["kv_indices"],
+                kernel_options={"backend": "cute", "rescale_threshold": 0.0},
+            ).shape
+            == q_h64.shape
+        )
+        assert (
+            gather_attn(**cuda_inputs, kernel_options={"backend": "cute", "rescale_threshold": 6.0}).shape
+            == cuda_inputs["query"].shape
+        )
+        monkeypatch.setattr(cute, "_gather4_available", lambda: False)
+        # 1-CTA H<=64 delayed rescaling does not require gather4.
+        assert (
+            gather_attn(
+                q_h64,
+                cuda_inputs["local_kv"],
+                cuda_inputs["sparse_kv"],
+                cuda_inputs["kv_indices"],
+                kernel_options={"backend": "cute", "rescale_threshold": 6.0},
+            ).shape
+            == q_h64.shape
+        )
+        with pytest.raises(ValueError, match=r"'cute' backend.*kernel_options\['rescale_threshold'\]"):
+            gather_attn(**cuda_inputs, kernel_options={"backend": "cute", "rescale_threshold": 6.0})
