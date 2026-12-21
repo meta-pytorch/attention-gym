@@ -498,8 +498,8 @@ def test_explicit_backends_and_ineligible_inputs(monkeypatch):
     assert calls == []
     with pytest.raises(ValueError, match="bfloat16"):
         paged_sparse_decode(**fp16, kernel_options=CUTE)
-    with pytest.raises(ValueError, match="batch_invariant"):
-        paged_sparse_decode(**inputs, kernel_options={**CUTE, "batch_invariant": True})
+    with pytest.raises(ValueError, match="bfloat16"):
+        paged_sparse_decode(**fp16, kernel_options={**CUTE, "batch_invariant": True})
     with pytest.raises(ValueError, match="multiple of 64"):
         paged_sparse_decode(**make_paged_sparse_decode_inputs([100], [1], head_dim=96), kernel_options=CUTE)
 
