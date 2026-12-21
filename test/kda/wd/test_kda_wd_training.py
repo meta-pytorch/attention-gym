@@ -443,17 +443,11 @@ def _split_forward_pair(
     """
     from attn_gym.linear import chunk_kda
     from attn_gym.linear._delta_rule.warpdrive.drivers import kda as driver
+    from attn_gym.testing.warpdrive import record_work_counts
 
     inputs = make_kda_test_inputs(8192, seed=107, normalize_qk=True, sigmoid_beta=True, dtype=dtype, **gate)
     unsplit, _ = chunk_kda(*inputs, kernel_options={"backend": "warpdrive"})
-    counts = []
-    allocate_count = driver._work_count
-
-    def recording_count(device):
-        counts.append(allocate_count(device))
-        return counts[-1]
-
-    monkeypatch.setattr(driver, "_work_count", recording_count)
+    counts = record_work_counts(monkeypatch, driver)
     split, _ = chunk_kda(*inputs, kernel_options={"backend": "warpdrive", "split_forward": True})
     torch.cuda.synchronize()
     (recorded,) = counts

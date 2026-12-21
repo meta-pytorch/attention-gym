@@ -26,6 +26,7 @@ from attn_gym.testing.kda import (
     cumulative_sequence_offsets,
     relative_rms_error,
 )
+from attn_gym.testing.warpdrive import record_work_counts
 
 pytestmark = pytest.mark.skipif(
     not cuda_runs_sm100_kernels(),
@@ -628,18 +629,13 @@ def _split_work_items(monkeypatch, gate_pattern: str) -> tuple[tuple, list[int]]
     q, k, value, gate, beta, _state, _ = make_gdn_test_inputs(8192, gate_pattern=gate_pattern, seed=337)
     inputs = tuple(tensor.requires_grad_() for tensor in (q, k, value, gate, beta))
     d_output = torch.randn_like(value)
-    work_counts = []
-
-    def recording_work_count(device):
-        work_counts.append(torch.empty(1, dtype=torch.int32, device=device))
-        return work_counts[-1]
 
     def run(options):
         output, _ = public_chunk_gdn(*inputs, kernel_options=options)
         return (output, *torch.autograd.grad(output, inputs, d_output))
 
     exact = run({"backend": "warpdrive"})
-    monkeypatch.setattr(gdn_driver, "_work_count", recording_work_count)
+    work_counts = record_work_counts(monkeypatch, gdn_driver)
     split = run({"backend": "warpdrive", "split_forward": True, "split_backward": True})
     return (exact, split), [int(count.item()) for count in work_counts]
 
@@ -675,13 +671,7 @@ def test_gdn_wd_padding_is_bitwise_and_emits_no_empty_work(monkeypatch) -> None:
         [compact[:1], compact[:2], compact[1:2].expand(1058), compact[1:], compact[-1:].expand(5)]
     ).contiguous()
     d_output = torch.randn_like(value)
-    work_counts = []
-
-    def recording_work_count(device):
-        work_counts.append(torch.empty(1, dtype=torch.int32, device=device))
-        return work_counts[-1]
-
-    monkeypatch.setattr(gdn_driver, "_work_count", recording_work_count)
+    work_counts = record_work_counts(monkeypatch, gdn_driver)
     results = []
     for cu_seqlens in (compact, padded):
         inputs = tuple(t.detach().clone().requires_grad_() for t in (q, k, value, gate, beta))

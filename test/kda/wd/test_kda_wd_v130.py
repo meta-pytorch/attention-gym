@@ -234,23 +234,17 @@ def test_warpdrive_compaction_keeps_empty_state_cotangents(monkeypatch, with_exi
     """Compaction drops empty intervals from the work table (the count stays at 4 items) while
     their states pass through the forward and their exit cotangents through the backward."""
     from attn_gym.linear._delta_rule.warpdrive.drivers import kda as driver
+    from attn_gym.testing.warpdrive import record_work_counts
 
     inputs = tuple(t[0] for t in make_kda_test_inputs(32, heads=2, seed=433, normalize_qk=True))
     state = torch.randn(4, 2, 128, 128, device="cuda") / 100
     dstate = torch.randn_like(state) if with_exit else None
     do = torch.randn_like(inputs[2])
     keep = torch.tensor([True, False, True, False], device="cuda")
-    counts = []
     sms = torch.cuda.get_device_properties().multi_processor_count
     monkeypatch.setattr(driver.ForwardPlan, "build", lambda *args: driver.ForwardPlan(None, 1, sms))
     monkeypatch.setattr(driver.BackwardPlan, "build", lambda *args: driver.BackwardPlan(None, sms))
-
-    def work_count(device):
-        count = torch.empty(1, device=device, dtype=torch.int32)
-        counts.append(count)
-        return count
-
-    monkeypatch.setattr(driver, "_work_count", work_count)
+    counts = record_work_counts(monkeypatch, driver)
     results = []
     for padded in (False, True):
         cu = cumulative_sequence_offsets([16, 0, 16, 0] if padded else [16, 16])
