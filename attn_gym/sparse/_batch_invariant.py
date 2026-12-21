@@ -12,6 +12,7 @@ import torch
 import triton
 import triton.language as tl
 
+from attn_gym._backends.arch import get_device_properties
 from attn_gym._backends.triton.utils import (
     _document_ids,
     launch_addressed,
@@ -355,7 +356,7 @@ def _launch(
         *(stride for tensor in (*qkv, *ropes, out) for stride in tensor.stride()),
         *((0, 0, 0) if lse is None else lse.stride()),
     )
-    shared_memory = torch.cuda.get_device_properties(query.device).shared_memory_per_block_optin
+    shared_memory = get_device_properties(query.device.index).shared_memory_per_block_optin
     block_d = max(16, triton.next_power_of_2(dim))
     block_v = max(16, triton.next_power_of_2(dim_v))
     block_n = _key_tile(query.dtype, block_d, block_v, shared_memory)

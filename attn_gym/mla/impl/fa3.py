@@ -13,6 +13,10 @@ Constraints
 
 from __future__ import annotations
 
+import functools
+from collections.abc import Callable
+from typing import Any
+
 import torch
 
 SUPPORTED_CAPABILITIES = ((9, 0),)
@@ -27,6 +31,14 @@ def _validate_inputs(q_latent: torch.Tensor, q_rope: torch.Tensor) -> None:
             "FA3 paged MLA decode requires latent_dim=512 and rope_dim=64, "
             f"got {q_latent.shape[-1]} and {q_rope.shape[-1]}."
         )
+
+
+@functools.cache
+def _flash_attn_with_kvcache() -> Callable[..., Any]:
+    # FA3 is optional, so it imports on first launch.
+    from flash_attn_interface import flash_attn_with_kvcache
+
+    return flash_attn_with_kvcache
 
 
 def paged_mla_decode(
@@ -44,9 +56,7 @@ def paged_mla_decode(
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Run FA3's absorbed MLA forward over the paged latent cache."""
     _validate_inputs(q_latent, q_rope)
-    from flash_attn_interface import flash_attn_with_kvcache
-
-    result = flash_attn_with_kvcache(
+    result = _flash_attn_with_kvcache()(
         q_rope,
         rope_cache.unsqueeze(2),
         latent_cache.unsqueeze(2),

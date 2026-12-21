@@ -22,6 +22,7 @@ Constraints
 
 from __future__ import annotations
 
+import functools
 import inspect
 import math
 import statistics
@@ -239,6 +240,24 @@ class PagedMLADecodeFA4:
         return out, lse
 
 
+@functools.cache
+def _batch_invariant_config() -> Any:
+    from flash_attn.cute.config import MlaFwdConfig
+
+    # Pin the full config: even with one split, FA4 can change the kernel and
+    # key tile with batch size and max_seqlen_q. The 128-key path serves all heads.
+    return MlaFwdConfig(
+        kernel="1cta",
+        tile_m=128,
+        tile_n=128,
+        q_stage=1,
+        num_splits=1,
+        pack_gqa=True,
+        use_clc_scheduler=False,
+        s_ahead=False,
+    )
+
+
 def paged_mla_decode(
     q_latent: torch.Tensor,
     q_rope: torch.Tensor,
@@ -270,22 +289,7 @@ def paged_mla_decode(
         scale,
         return_lse,
     )
-    config = None
-    if batch_invariant:
-        from flash_attn.cute.config import MlaFwdConfig
-
-        # Pin the full config: even with one split, FA4 can change the kernel and
-        # key tile with batch size and max_seqlen_q. The 128-key path serves all heads.
-        config = MlaFwdConfig(
-            kernel="1cta",
-            tile_m=128,
-            tile_n=128,
-            q_stage=1,
-            num_splits=1,
-            pack_gqa=True,
-            use_clc_scheduler=False,
-            s_ahead=False,
-        )
+    config = _batch_invariant_config() if batch_invariant else None
     return run_tunable(
         PagedMLADecodeFA4,
         args,
